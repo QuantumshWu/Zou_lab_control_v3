@@ -28,6 +28,18 @@ impl Sums {
         (Sums { slots, nodes, sums }, Work(MOVED * (slots * nodes * n * n) as f64))
     }
 
+    /// Adds another set of sums of the same shape (a panel taken after its law was read). Work: `MOVED` per element.
+    pub fn merge(&mut self, other: &Sums) -> Work {
+        let mut count = 0usize;
+        for (s, o) in self.sums.iter_mut().zip(&other.sums) {
+            for (e, x) in s.data.iter_mut().zip(&o.data) {
+                *e += *x;
+            }
+            count += o.data.len();
+        }
+        Work(MOVED * count as f64)
+    }
+
     /// Adds one quadrature point: the weight w·τ (µs), the Lagrange values ℓ_j(s), the slots' phases at s and x.
     /// Work: n² `COMPLEX` for ρ, n² `COMPLEX` per (slot, node).
     pub fn add(&mut self, weight: f64, lagrange: &[f64], phases: &[C64], x: &[C64]) -> Work {

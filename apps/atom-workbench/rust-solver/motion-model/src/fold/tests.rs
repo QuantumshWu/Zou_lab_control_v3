@@ -190,7 +190,6 @@ fn fold_point_matches_the_second_order_formula() {
     let f = scene.frequency(&probe.frequency);
     // At rest the bond still carries the recoil shift, w = ħ|k|²/2m (`12_structure_fold.md` §5.2).
     let recoil = scene.doppler(&probe.frequency, &[0.0; 3]);
-    eprintln!("DEBUG recoil {recoil} key {:?} f {f}", probe.frequency);
     let x = &probe.matrix;
     // G₀ on the excited states (Q): H0 + T − (i/2)(Γ + Γ_tw), as the plan's affine generator at s = 1 (outside forms
     // at the focus are in H0 already: bare + O(0) = H0).
@@ -318,5 +317,41 @@ fn fold_tweezer_still_on_r1_tweezer() {
         }
         assert!(estimate < 0.0 && still.0[g] < 0.0, "{g}: {} against {estimate}", still.0[g]);
         assert!((still.0[g] / estimate - 1.0).abs() < 1e-3, "{g}: {} against {estimate}", still.0[g]);
+    }
+}
+
+/// `Tabled::scales`' largest moduli hold the direct terms (`13_node.md` §3): on the explicit candidate of the
+/// ground states and the D2 F′ = 3 cluster, in travelling, standing-1d and tweezer-beam, the generator class's largest
+/// is at least every direct term's modulus at the point, s₂′ = numerator/largest at most one (measured on travelling:
+/// largest 2.74e4, numerator 1.25, s₂′ 4.6e-5; without the direct terms the largest was the table terms' 3e-4 alone),
+/// and the tables are bought.
+#[test]
+fn fold_scales_hold_the_direct_terms() {
+    for name in ["travelling", "standing-1d", "tweezer-beam"] {
+        let (scene, atom, tweezer, frame) = setup(name);
+        let cluster = atom.clusters.iter().find(|c| c.line == motion_atom::Manifold::D2 && c.states.iter().any(|&s| atom.states[s].f == 3)).expect("F′ = 3").clone();
+        let mut states: Vec<usize> = (0..GROUND).chain(cluster.states.iter().copied()).collect();
+        states.sort_unstable();
+        let p = Retained { states };
+        let (structure, _) = Structure::of(&tweezer, &frame, &p).unwrap();
+        let (rs, _) = Rs::of(tweezer.clone(), &structure, &p).unwrap();
+        let (point, _) = Point::of(&scene, &rs.legs, &[0.0; 3], &[0.0; 3], 0.0).unwrap();
+        let (fixed, _) = rs.plan.fixed_at(&rs.legs, point.s, 1).unwrap();
+        let (scales, _) = rs.class_scales(&point, &fixed);
+        let mut direct = 0.0_f64;
+        for d in rs.plan.direct.iter().filter(|d| !d.channel && d.slot.is_some()) {
+            let leg = &rs.legs.hamiltonian[d.leg];
+            let (c, _) = point.coef(leg.coef, 0);
+            direct = direct.max((c * leg.matrix[(rs.plan.kept[d.row], rs.plan.kept[d.column])]).abs());
+        }
+        let generator = scales.iter().find(|c| c.class == crate::tables::ElementClass::Generator).expect("the generator class");
+        let s2 = crate::tables::s2(generator);
+        eprintln!("MEASURED {name}: direct {direct:.3e} largest {:.3e} numerator {:.3e} s2' {s2:.3e}", generator.largest, generator.numerator);
+        assert!(generator.largest >= direct, "{name}: {} < {direct}", generator.largest);
+        assert!(s2 <= 1.0, "{name}: s2' = {s2}");
+        let (reach, _) = crate::tables::Reach::of(&rs, structure.draft.kappa_escape).unwrap();
+        let samples = [[1.0, 1.0, 1.0], [1.0, -1.0, 1.0], [-1.0, 1.0, 1.0], [1.0, 1.0, -1.0]];
+        let (plan, _) = crate::tables::Plan::buy(&rs, reach, &samples).expect("the purchase");
+        assert!(plan.is_some(), "{name}: no tables");
     }
 }

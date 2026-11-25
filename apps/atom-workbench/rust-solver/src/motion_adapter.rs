@@ -20,15 +20,16 @@
 //! mean velocity's standard error and target and the push (the held atoms' mean acceleration over T's window,
 //! motion_stats::estimate, the push) with its standard error and target, per lab axis (m/s, m/s²; null where unread,
 //! and no push at t = 0); the trap's frequencies; the loss; `classical`; the momentum and position distributions; the
-//! trajectories and the run's step. The ledger's totals hold the populations' (absolute) and T's, the mean velocity's
-//! and the push's as shares (`motion_solve::Shares`: relative, against the relative target 0.1). The result's notes
+//! trajectories and the run's step. The ledger's totals (`motion_solve::Totals`) hold the populations' (absolute), T's
+//! (relative to T), the mean velocity's (m/s) and the push's (m/s², the solve's µm/µs² times `PUSH_MPS2`), as before
+//! the new solver. The result's notes
 //! (`Solution::notes`: the model's range of validity and the run record's items for the user) follow the ledger's
 //! `note`; the run record itself (`Solution::record`) goes to stderr, the lane's log, once per solve -- it is no part
 //! of the result. Every output but the loss describes the atom still held.
 use crate::{lattice_core_adapter, Device, Model, Options};
 use motion_atom::{Request, STATES};
 use motion_core::units::POPULATION_TARGET;
-use motion_solve::{self as engine, Message, Shares, Solution, Stage};
+use motion_solve::{self as engine, Message, Solution, Stage, Totals};
 use motion_stats::{Distributions, Ledger, Total};
 use atom_population_core::lattice::accuracy;
 use atom_population_core::lattice::pipeline;
@@ -52,10 +53,12 @@ fn per_axis<T: serde::Serialize + Copy>(values: &[[T; 3]]) -> Value {
 fn distributions(d: &[Distributions; 3], grid: &str) -> Value {
     json!(AXES.iter().zip(d).map(|(name, x)| (name.to_string(), json!({grid: x.grid, "samples": x.samples, "probabilities": x.probabilities}))).collect::<serde_json::Map<String, Value>>())
 }
-/// The ledger in the contract's shape, its totals the solution's (`Shares`) and its note followed by the result's notes.
-fn approximations(ledger: &Ledger, totals: &Shares, notes: &[String]) -> Value {
+/// The ledger in the contract's shape, its totals the solution's (`Totals`) and its note followed by the result's notes.
+fn approximations(ledger: &Ledger, totals: &Totals, notes: &[String]) -> Value {
     let total = |t: &Total| json!({"error": t.error, "target": t.target});
-    let mut out = json!({"totals": {"population": total(&totals.population), "temperature": total(&totals.temperature), "velocity": total(&totals.velocity), "push": total(&totals.push)},
+    // The push in m/s² (the solve's µm/µs², 10⁶ m/s²).
+    let push = Total { error: PUSH_MPS2 * totals.push.error, target: PUSH_MPS2 * totals.push.target };
+    let mut out = json!({"totals": {"population": total(&totals.population), "temperature": total(&totals.temperature), "velocity": total(&totals.velocity), "push": total(&push)},
         "items": ledger.items.iter().map(|i| json!({"label": i.label, "estimate": i.estimate, "action": i.action})).collect::<Vec<_>>()});
     if let Some(reason) = &ledger.flagged {
         out["flagged"] = json!(reason);
@@ -154,27 +157,75 @@ fn stage(stage: &Stage) -> Value {
 pub fn solve(model: &Model, line: &Value, options: &Options, publish: &mut dyn FnMut(&Value), staged: &mut dyn FnMut(&Value)) -> Result<Value, String> {
     let started = Instant::now();
     let request = Request::from_native(line)?;
+    solve_request(model, &request, options.device == Device::Gpu, started, publish, staged)
+}
+
+/// The solve of a mapped request in the protocol (`solve`): the checkpoints published, the stages handed on, the final
+/// result returned.
+fn solve_request(model: &Model, request: &Request, gpu: bool, started: Instant, publish: &mut dyn FnMut(&Value), staged: &mut dyn FnMut(&Value)) -> Result<Value, String> {
     let (_, groups) = lattice_core_adapter::groups(model)?;
     let initial: Vec<f64> = (0..STATES).map(|i| request.initial_density[(i, i)].re).collect();
-    let gpu = options.device == Device::Gpu;
     let mut failure: Option<String> = None;
     let mut observe = |message: Message| {
         if failure.is_some() {
             return;
         }
         match message {
-            Message::Checkpoint(checkpoint, remaining) => match result(&request, &initial, &checkpoint, &groups, Some(remaining), gpu, started) {
+            Message::Checkpoint(checkpoint, remaining) => match result(request, &initial, &checkpoint, &groups, Some(remaining), gpu, started) {
                 Ok(value) => publish(&value),
                 Err(e) => failure = Some(e),
             },
             Message::Stage(s) => staged(&stage(&s)),
         }
     };
-    let solution = engine::solve(&request, &mut observe)?;
+    let solution = engine::solve(request, &mut observe)?;
     if let Some(e) = failure {
         return Err(e);
     }
     // The run record, once per solve, to the lane's log (stderr; `20_ownership.md` §3).
     eprintln!("motion run record: {:?}", solution.record);
-    result(&request, &initial, &solution, &groups, None, gpu, started)
+    result(request, &initial, &solution, &groups, None, gpu, started)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The protocol end to end on the testing scene two-level-rest (2 µs, 3 outputs): the stages in order with their
+    /// steps, the checkpoints marked, the final result in the one contract -- the rows before the projection summing
+    /// to one, row 0 the initial diagonal, the sample errors' largest the estimated maximum, the state the engine's
+    /// verdict, the ledger's four totals, the motion block's keys.
+    #[test]
+    fn a_testing_scene_goes_through_the_protocol() {
+        let mut request = motion_atom::testing::scene("two-level-rest");
+        request.times_us = vec![0.0, 1.0, 2.0];
+        let model: Model = serde_json::from_value(json!({"dimension": 32, "states": request.states, "hReal": [], "hImag": [], "collapse": []})).unwrap();
+        let (mut checkpoints, mut stages) = (Vec::new(), Vec::new());
+        let out = solve_request(&model, &request, true, Instant::now(), &mut |v| checkpoints.push(v.clone()), &mut |v| stages.push(v.clone())).unwrap();
+        let steps: Vec<&str> = stages.iter().map(|s| s["step"].as_str().unwrap()).collect();
+        assert_eq!(steps.first(), Some(&"model"));
+        assert_eq!(steps.last(), Some(&"product"));
+        assert!(stages.iter().filter(|s| ["scout", "pilot", "product"].contains(&s["step"].as_str().unwrap())).all(|s| s["stepUs"].as_f64().unwrap() > 0.0));
+        assert!(checkpoints.iter().all(|c| c["progress"] == json!(true)));
+        assert!(out["progress"].is_null());
+        let rows: Vec<Vec<f64>> = out["populations"].as_array().unwrap().iter().map(|r| r.as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect()).collect();
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|r| (r.iter().sum::<f64>() - 1.0).abs() <= 5e-6 && r.iter().all(|p| (0.0..=1.0).contains(p))));
+        assert!(out["diagnostics"]["initialStateError"].as_f64().unwrap() <= 1e-10);
+        let accuracy = &out["populationAccuracy"];
+        let errors: Vec<f64> = accuracy["sampleErrors"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+        assert_eq!(accuracy["estimatedMaximumError"].as_f64().unwrap(), errors.iter().fold(0.0_f64, |a, &b| a.max(b)));
+        assert_eq!(accuracy["requestedTolerance"], json!(POPULATION_TARGET));
+        assert_eq!(accuracy["status"] == json!("estimated-partial"), accuracy["beyond"].is_array());
+        let totals = &out["diagnostics"]["approximations"]["totals"];
+        for key in ["population", "temperature", "velocity", "push"] {
+            assert!(totals[key]["error"].is_number() && totals[key]["target"].is_number(), "{key}: {totals}");
+        }
+        assert_eq!(out["diagnostics"]["deviceNote"], json!(GPU_ABSENT));
+        let motion = out["motion"].as_object().unwrap();
+        for key in ["temperatureUK", "temperatureTotalUK", "lossProbability", "classical", "momentum", "position", "trajectories", "timeStepUs", "trapFrequencyKHz"] {
+            assert!(motion.contains_key(key), "{key}");
+        }
+        assert!(motion["trajectories"].as_u64().unwrap() > 0);
+    }
 }

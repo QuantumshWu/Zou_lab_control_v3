@@ -17,6 +17,8 @@ motion-select = { path = "../motion-select" }
 rayon = "=1.12.0"
 
 [dev-dependencies]
+# The end-to-end report reads a contract request's JSON file (tests::report, ZLC_REQUEST).
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
 motion-atom = { path = "../motion-atom", features = ["testing"] }
 
 [features]

@@ -14,6 +14,7 @@ mod kick;
 mod noise;
 mod photon;
 mod picture;
+mod prof;
 mod quadrature;
 mod reference;
 mod step;
@@ -21,4 +22,6 @@ mod trajectory;
 
 pub use reference::{stable, Stability};
 pub use step::{Refused, Step};
+#[cfg(feature = "prof")]
+pub use prof::take as prof_take;
 pub use trajectory::{Checkpoint, Fate, Outcome, Reading, Reads, State, Trajectory, Window};
