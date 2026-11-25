@@ -284,31 +284,23 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
         let g_hat: Vec<(usize, Vec<C64>)> = block_axes.iter().map(|&a| (a, sandwich(&|i, j| dg[i * d + j].1[a]))).collect();
         work += Work(COMPLEX * (2 * d * d * d * (1 + g_hat.len())) as f64);
         stage(1, &mut clock, work, &mut last);
-        // Λ_k′ = L_k′·V per leg sum on this block (the unit leg: V).
-        let mut lambda: Vec<(usize, Vec<Vec<C64>>)> = Vec::new();
+        // Λ_k′ = L_k′·V per leg sum on this block (the unit leg: V), one product each on split parts (each entry sums
+        // its k in order, L's zeros skipped, as the complex loop did).
+        let mut lambda_soa: Vec<(usize, Vec<(Vec<f64>, Vec<f64>)>)> = Vec::new();
         for (wi, wsum) in plan.legs.iter().enumerate().filter(|(_, w)| w.block as usize == xi) {
             let rows = wsum.rows.len();
-            let l: Vec<Vec<C64>> = wsum
+            let l: Vec<(Vec<f64>, Vec<f64>)> = wsum
                 .basis
                 .iter()
                 .map(|u| {
-                    let mut o = vec![C64::ZERO; rows * d];
-                    for b in 0..rows {
-                        for k in 0..d {
-                            let x = u[b * d + k];
-                            if x == C64::ZERO {
-                                continue;
-                            }
-                            for j in 0..d {
-                                o[b * d + j] += x * v[(k, j)];
-                            }
-                        }
-                    }
+                    let us = (u.iter().map(|z| z.re).collect::<Vec<f64>>(), u.iter().map(|z| z.im).collect::<Vec<f64>>());
+                    let mut o = (vec![0.0; rows * d], vec![0.0; rows * d]);
+                    cgemm(&us, (&v_soa0.0, &v_soa0.1), &mut o, rows, d, d);
                     o
                 })
                 .collect();
             work += Work(COMPLEX * (wsum.basis.len() * rows * d * d) as f64);
-            lambda.push((wi, l));
+            lambda_soa.push((wi, l));
         }
         stage(2, &mut clock, work, &mut last);
         let vrows: Vec<C64> = v.data.clone();
@@ -321,7 +313,6 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
         let mut tmp = vec![C64::ZERO; d];
         // Λ per leg sum as split real and imaginary rows (rows × d each basis vector); the unit leg is V.
         let split = |m: &[C64]| -> (Vec<f64>, Vec<f64>) { (m.iter().map(|z| z.re).collect(), m.iter().map(|z| z.im).collect()) };
-        let lambda_soa: Vec<(usize, Vec<(Vec<f64>, Vec<f64>)>)> = lambda.iter().map(|(w, l)| (*w, l.iter().map(|x| split(x)).collect())).collect();
         // |Λ_k′| elementwise per jump leg sum, once per block (x_W's member sums).
         let lambda_abs: Vec<(usize, Vec<Vec<f64>>)> = lambda_soa
             .iter()

@@ -484,6 +484,19 @@ fn fold_point_pgc3d_time() {
     eat(q_node.deviation[0]);
     eat(q_node.deviation[1]);
     eprintln!("POINT digest {digest:016x}");
+    for (xi, blk) in q_plan.blocks.iter().enumerate() {
+        let inside = |s: u16| blk.states.binary_search(&(s as usize)).is_ok();
+        let outs: Vec<usize> = q_plan.atoms.atoms.iter().enumerate().filter(|(_, a)| matches!(a.kind, crate::fold::AtomKind::Outside { .. }) && a.matrix.iter().any(|e| inside(e.0) && inside(e.1))).map(|(i, _)| i).collect();
+        let mut cells = std::collections::BTreeSet::new();
+        for &a in &outs {
+            for e in &q_plan.atoms.atoms[a].matrix {
+                if inside(e.0) && inside(e.1) {
+                    cells.insert((e.0, e.1));
+                }
+            }
+        }
+        eprintln!("POINT block {xi} (d {}): outside atoms reaching it {}, Delta G cells {}", blk.states.len(), outs.len(), cells.len());
+    }
     eprintln!("POINT Q only: {:.1} us per node (the stages' batch); work {:.3e}; elements per order {}; segments {}", staged * 1e6 / reps as f64, work.0, q_plan.elements_per_order(), q_plan.segments.len());
     for i in 0..n {
         eprintln!("POINT diag {i}: new {:?} old {:?}", a[i * n + i], b[i * n + i]);
