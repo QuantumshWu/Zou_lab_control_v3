@@ -326,7 +326,7 @@ pub(crate) fn notes(record: &RunRecord) -> Vec<String> {
         notes.push(format!("删去的拍：{} 个，Y = {y:.3e}，界 D = {d:.3e}", prefix.len()));
     }
     if let Some(split) = &record.split {
-        notes.push(format!("拆块：最小 κ_split/κ_max = {:.3}", split.least_ratio));
+        notes.push(format!("拆块：最小 κ_split/κ_max = {:.3}，折叠后结构点的三阶余项 η = {:.2e}", split.least_ratio, split.remainder));
     }
     if record.top_ups > 0 {
         notes.push(format!("侦察补跑 {} 条轨迹", record.top_ups));
@@ -335,7 +335,10 @@ pub(crate) fn notes(record: &RunRecord) -> Vec<String> {
         notes.push("做了复判：在先导的轨迹上重算了模型误差".to_string());
     }
     if let Some(t) = &record.tables {
-        notes.push(format!("节点表：份额 ({:.2e}, {:.2e})，项数 ({}, {})，表拒 {} 次", t.shares.0, t.shares.1, t.terms.0, t.terms.1, t.refused));
+        notes.push(format!(
+            "节点表：份额 ({:.2e}, {:.2e})，项数 ({}, {})，表拒 {} 次，超份额或项数不够照实记账 {} 次",
+            t.shares.0, t.shares.1, t.terms.0, t.terms.1, t.refused, t.beyond
+        ));
     }
     notes.push(format!("慢集 {} 个态，{} 个能级簇", record.slow_set.len(), record.clusters.len()));
     for e in &record.events {

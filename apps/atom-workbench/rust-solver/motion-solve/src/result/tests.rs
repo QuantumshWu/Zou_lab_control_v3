@@ -40,3 +40,13 @@ fn notes_say_the_range_of_validity_first() {
     let n = notes(&RunRecord::default());
     assert!(n[0].contains("点粒子"));
 }
+
+#[test]
+fn notes_carry_the_tables_beyond_count_and_the_split_remainder() {
+    let mut r = RunRecord::default();
+    r.tables = Some(motion_model::TableRecord { shares: (1e-3, 2e-3), terms: (4, 5), refused: 2, beyond: 7 });
+    r.split = Some(motion_model::SplitRecord { least_gap: vec![], least_ratio: 0.5, terms: vec![], remainder: 3e-4 });
+    let n = notes(&r).join("\n");
+    assert!(n.contains("照实记账 7 次"));
+    assert!(n.contains("3.00e-4"));
+}
