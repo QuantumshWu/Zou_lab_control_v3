@@ -149,6 +149,55 @@ impl Checkpoint {
     }
 }
 
+/// The step grid (spec 14 §9): a time as its step index and whether it is that index's grid point t_k = k·τ (within the
+/// time's rounding), else the index of the step it lies inside. The one conversion of times to steps: the readings'
+/// steps, `state_at`, the resumed runs.
+pub(crate) fn locate(t: f64, tau: f64) -> (u64, bool) {
+    let x = t / tau;
+    let k = x.round();
+    if k >= 0.0 && (t - grid(k as u64, tau)).abs() <= rounding(4) * t.abs().max(tau) {
+        (k as u64, true)
+    } else {
+        (x.floor().max(0.0) as u64, false)
+    }
+}
+
+/// t_k = k·τ, the grid's one expression.
+pub(crate) fn grid(k: u64, tau: f64) -> f64 {
+    k as f64 * tau
+}
+
+/// The step that reads a stop: one on t_k is read by step k − 1 (at its end), one inside step k by step k.
+fn owner(s: f64, tau: f64) -> u64 {
+    match locate(s, tau) {
+        (k, true) => k.saturating_sub(1),
+        (k, false) => k,
+    }
+}
+
+/// The steps a run to t takes: to the grid point at or past it.
+fn steps_to(t: f64, tau: f64) -> u64 {
+    match locate(t, tau) {
+        (k, true) => k,
+        (k, false) => k + 1,
+    }
+}
+
+impl<'m> Run<'m> {
+    /// The next top-level step (index `steps`) with the stops it reads; after it the state's time is the grid's.
+    fn step_on_grid(&mut self, reads: &Reads, stops: &[f64]) -> Option<Fate> {
+        let (j, tau) = (self.steps, self.tau);
+        let here: Vec<f64> = stops[self.next_stop.min(stops.len())..].iter().copied().take_while(|&s| owner(s, tau) <= j).collect();
+        self.state.t = grid(j, tau);
+        let fate = self.advance(reads, &here, tau);
+        if fate.is_none() {
+            self.steps += 1;
+            self.state.t = grid(self.steps, tau);
+        }
+        fate
+    }
+}
+
 /// A run in progress: the state, the paths, the windows' sums and what has been read.
 struct Run<'m> {
     ctx: Context<'m>,
@@ -246,13 +295,9 @@ impl<'m> Run<'m> {
 
     /// A stretch of length h from the state, halved where the scheme refuses (spec §9). Returns the fate when the
     /// trajectory ends in it.
-    fn advance(&mut self, reads: &Reads, stops: &[f64], h: f64) -> Option<Fate> {
+    fn advance(&mut self, reads: &Reads, inside: &[f64], h: f64) -> Option<Fate> {
         let t0 = self.state.t;
-        // The stops of this stretch by index (each read once, its t the stop itself): those up to its end and a rounding
-        // past it, so a stop on a step end is never lost to the accumulated time.
-        let t1 = t0 + h;
-        let edge = t1 + rounding(4) * t1.abs();
-        let inside: Vec<f64> = stops[self.next_stop.min(stops.len())..].iter().copied().take_while(|&s| s <= edge).collect();
+        let inside = inside.to_vec();
         let before = (self.state.clone(), self.brownian.branch.clone());
         self.ctx.budget = self.budget - self.work;
         match (Step { tau: h }).attempt(&self.ctx, &mut self.state, &mut self.brownian, &inside) {
@@ -272,7 +317,18 @@ impl<'m> Run<'m> {
                     self.over = true;
                     return Some(Fate::Failed { t: t0, reason: "over the budget of counted work".into() });
                 }
-                self.advance(reads, stops, 0.5 * h).or_else(|| self.advance(reads, stops, 0.5 * h))
+                // The halves take the stops of their own spans (the first up to its end and a rounding past it).
+                let middle = t0 + 0.5 * h;
+                let edge = middle + rounding(4) * middle.abs().max(h);
+                let split = inside.iter().position(|&s| s > edge).unwrap_or(inside.len());
+                let (first, second) = inside.split_at(split);
+                let second = second.to_vec();
+                if let Some(f) = self.advance(reads, first, 0.5 * h) {
+                    return Some(f);
+                }
+                // The second half starts at the step's start plus the half, one expression (14 §9), not the first half's end.
+                self.state.t = t0 + 0.5 * h;
+                self.advance(reads, &second, 0.5 * h)
             }
             Ok(stepped) => {
                 self.work += stepped.work.0;
@@ -425,12 +481,12 @@ impl Trajectory {
         }
         let mut checkpoints = vec![run.checkpoint(reads)];
         let mut fate = Fate::Held;
-        while run.state.t < self.end - rounding(4) * self.end {
-            if let Some(f) = run.advance(reads, stops, tau) {
+        let total = steps_to(self.end, tau);
+        while run.steps < total {
+            if let Some(f) = run.step_on_grid(reads, stops) {
                 fate = f;
                 break;
             }
-            run.steps += 1;
             if run.steps % every == 0 {
                 checkpoints.push(run.checkpoint(reads));
             }
@@ -474,15 +530,12 @@ impl Trajectory {
     fn replay_run<'m>(&self, model: &'m Model, checkpoint: &Checkpoint, to: f64, until: f64, reads: &Reads) -> (Run<'m>, Fate) {
         let mut run = self.begin(model, checkpoint.tau, reads, Some(checkpoint));
         let stops = [to];
-        let until = until.min(self.end);
+        let total = steps_to(until.min(self.end), checkpoint.tau);
         let mut fate = Fate::Held;
-        while run.state.t < until - rounding(4) * until.abs() {
-            match run.advance(reads, &stops, checkpoint.tau) {
-                None => run.steps += 1,
-                Some(f) => {
-                    fate = f;
-                    break;
-                }
+        while run.steps < total {
+            if let Some(f) = run.step_on_grid(reads, &stops) {
+                fate = f;
+                break;
             }
         }
         (run, fate)
@@ -536,12 +589,16 @@ impl Trajectory {
         if ended.is_some_and(|e| t > e) || t > self.end {
             return Err(format!("no state at {t} µs: the trajectory ended at {} µs ({:?})", ended.unwrap_or(self.end), outcome.fate));
         }
-        let checkpoint = outcome.checkpoints.iter().filter(|c| c.t() <= t).last().ok_or("no checkpoint before the time")?;
-        if checkpoint.t() == t {
+        // t on the step grid (`locate`, the one conversion): a grid point's state is that step end's, a time inside a
+        // step the bystander's there.
+        let tau = outcome.checkpoints.first().map_or(f64::NAN, |c| c.tau);
+        let (k, on_end) = locate(t, tau);
+        let checkpoint = outcome.checkpoints.iter().filter(|c| c.steps <= k).last().ok_or("no checkpoint before the time")?;
+        if on_end && checkpoint.steps == k {
             return Ok((checkpoint.state.clone(), Work(0.0)));
         }
         let (run, fate) = self.replay_run(model, checkpoint, t, t, &Reads::default());
-        if run.state.t == t && !matches!(fate, Fate::Lost { .. }) {
+        if on_end && run.steps == k && !matches!(fate, Fate::Lost { .. }) {
             return Ok((run.state.clone(), Work(run.work)));
         }
         match run.states.iter().find(|s| s.t == t) {
