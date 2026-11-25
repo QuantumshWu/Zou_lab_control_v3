@@ -419,9 +419,23 @@ fn node(t: f64) -> Node {
                 *z = z.scale(0.1 * (i + 1) as f64);
             }
         }
-        node.channels.push(Channel { class, axis: 0, components: vec![ChannelPart { slot: 0, value: l, gradient }] });
+        let mut components = vec![ChannelPart { slot: 0, value: l.clone(), gradient }];
+        if class == 0 {
+            // A beat component on slot 1 (Ω₁ = 7): the same jump at 0.3 of its amplitude, its gradient nought.
+            let mut part = l.clone();
+            for z in part.data.iter_mut() {
+                *z = z.scale(0.3);
+            }
+            components.push(ChannelPart { slot: 1, value: part, gradient: std::array::from_fn(|_| Mat::zeros(N, N)) });
+        }
+        node.channels.push(Channel { class, axis: 0, components });
     }
-    node.set_decay(&|a, b| if a == b { Some(0) } else { None });
+    // The decay's products by their beats: L⁽⁰⁾†L⁽¹⁾ turns at Ω₁ − Ω₀ = 7 (slot 1), L⁽¹⁾†L⁽⁰⁾ at −7 (no slot: dropped).
+    node.set_decay(&|a, b| match (a, b) {
+        (x, y) if x == y => Some(0),
+        (0, 1) => Some(1),
+        _ => None,
+    });
     node
 }
 
@@ -441,13 +455,22 @@ fn composed(node: &Node, t: f64, x: f64, v: [f64; 3]) -> (Mat, Vec<Mat>) {
     }
     let mut ls = Vec::new();
     for ch in node.channels() {
-        let part = &ch.components[0];
-        let mut l = part.value.clone();
-        for i in 0..3 {
-            l.add_scaled(C64::real(x * v[i]), &part.gradient[i]);
+        // L(t, x) = Σ_k e^{−iΩ_k t}(L⁽ᵏ⁾ + x·v·∇L⁽ᵏ⁾); the decay moves with the channels' positions only, its beats in the
+        // slots: −(i/2)·(Γ(t, x) − Γ(t, 0)) of the composed channels.
+        let (mut l, mut l0) = (Mat::zeros(N, N), Mat::zeros(N, N));
+        for part in &ch.components {
+            let ph = C64::cis(-node.beats()[part.slot] * t);
+            let mut p = part.value.clone();
+            l0.add_scaled(ph, &p);
+            for i in 0..3 {
+                if part.gradient[i].rows == N {
+                    p.add_scaled(C64::real(x * v[i]), &part.gradient[i]);
+                }
+            }
+            l.add_scaled(ph, &p);
         }
         let (now, _) = Mat::adjoint_mul(&l, &l);
-        let (then, _) = Mat::adjoint_mul(&part.value, &part.value);
+        let (then, _) = Mat::adjoint_mul(&l0, &l0);
         g.add_scaled(c(0.0, -0.5), &now);
         g.add_scaled(c(0.0, 0.5), &then);
         ls.push(l);
