@@ -407,11 +407,11 @@ fn fold_point_pgc3d_time() {
     let mut buf = crate::fold::FoldScratch::default();
     let (r, kappa) = ([0.05, 0.01, -0.02], [1.0, -1.0, 0.5]);
     let making = crate::node::flat::Making { lift: false, probes: false };
-    let work = crate::fold::point_into(&plan, &scene, r, kappa, 0.0, making, None, &mut buf, &mut node).unwrap();
+    let work = crate::fold::point_into(&plan, None, &scene, r, kappa, 0.0, making, None, &mut buf, &mut node).unwrap();
     let reps = 200;
     let t = std::time::Instant::now();
     for _ in 0..reps {
-        crate::fold::point_into(&plan, &scene, r, kappa, 0.0, making, None, &mut buf, &mut node).unwrap();
+        crate::fold::point_into(&plan, None, &scene, r, kappa, 0.0, making, None, &mut buf, &mut node).unwrap();
     }
     eprintln!("POINT {:.1} us per node; work {:.3e}; slots {}; jump elements {}", t.elapsed().as_secs_f64() * 1e6 / reps as f64, work.0, layout.beats.len(), layout.jump_len);
     // Against the old fold on the rest slot (values and the decay).
@@ -436,11 +436,15 @@ fn fold_point_pgc3d_time() {
     let mut q_node = crate::node::flat::Node::template(&q_layout);
     // A scratch of its own: the scratch's lookups are laid for one plan (`FoldScratch`, per model).
     let mut buf = crate::fold::FoldScratch::default();
-    let work = crate::fold::point_into(&q_plan, &scene, r, kappa, 0.0, making, None, &mut buf, &mut q_node).unwrap();
+    // The road the stages time: the s table's with MFOLD_ROAD=table, else the whole road.
+    let q_tables = crate::fold::SpectralTables::of(&q_plan, &atom).0;
+    let road = if std::env::var("MFOLD_ROAD").as_deref() == Ok("table") { Some(&q_tables) } else { None };
+    eprintln!("POINT road: {}", if road.is_some() { "table" } else { "whole" });
+    let work = crate::fold::point_into(&q_plan, road, &scene, r, kappa, 0.0, making, None, &mut buf, &mut q_node).unwrap();
     super::point::STAGES.with(|s| *s.borrow_mut() = [(0.0, 0.0); 20]);
     let t = std::time::Instant::now();
     for _ in 0..reps {
-        crate::fold::point_into(&q_plan, &scene, r, kappa, 0.0, making, None, &mut buf, &mut q_node).unwrap();
+        crate::fold::point_into(&q_plan, road, &scene, r, kappa, 0.0, making, None, &mut buf, &mut q_node).unwrap();
     }
     let staged = t.elapsed().as_secs_f64();
     // The least of ten batches (the machine's other load only adds).
@@ -448,7 +452,7 @@ fn fold_point_pgc3d_time() {
     for _ in 0..10 {
         let t = std::time::Instant::now();
         for _ in 0..20 {
-            crate::fold::point_into(&q_plan, &scene, r, kappa, 0.0, making, None, &mut buf, &mut q_node).unwrap();
+            crate::fold::point_into(&q_plan, road, &scene, r, kappa, 0.0, making, None, &mut buf, &mut q_node).unwrap();
         }
         least = least.min(t.elapsed().as_secs_f64() * 1e6 / 20.0);
     }
@@ -494,7 +498,7 @@ fn fold_point_pgc3d_time() {
         let mut b2 = crate::fold::FoldScratch::default();
         let sn2 = q_layout.beats.len() * q_layout.n * q_layout.n;
         for (r, kappa) in points {
-            crate::fold::point_into(&q_plan, &scene, r, kappa, 0.0, making, None, &mut b2, &mut node).unwrap();
+            crate::fold::point_into(&q_plan, None, &scene, r, kappa, 0.0, making, None, &mut b2, &mut node).unwrap();
             for z in node.elements.iter().chain(&node.jump) {
                 numbers.push(z.re);
                 numbers.push(z.im);
@@ -674,7 +678,7 @@ fn fold_point_gradient_by_differences() {
     // Per node: the Hermitian parts of the slots and the jumps, then the gradients the node gives of the same.
     let values = |r: [f64; 3], buf: &mut crate::fold::FoldScratch| -> (Vec<C64>, Vec<[C64; 3]>) {
         let mut node = crate::node::flat::Node::template(&layout);
-        crate::fold::point_into(&plan, &scene, r, [1.0, -1.0, 0.5], 0.0, making, None, buf, &mut node).unwrap();
+        crate::fold::point_into(&plan, None, &scene, r, [1.0, -1.0, 0.5], 0.0, making, None, buf, &mut node).unwrap();
         let mut v = Vec::new();
         let mut g = Vec::new();
         for k in 0..slots {
@@ -721,5 +725,137 @@ fn fold_point_gradient_by_differences() {
         }
         eprintln!("GRADIENT at {r:?}: generator {:.3e} (most {most_h:.3e}), jumps {:.3e} (most {most_l:.3e})", worst[0], worst[1]);
         assert!(worst[0] < 1e-7 && worst[1] < 1e-7, "{worst:?}");
+    }
+}
+
+/// The s table's road on PGC 3D's Q block (spec §7.2 N3, §7.5; the eleventh ruling): the table made, the share of
+/// nodes on it, the booked shifted against the largest difference from the whole road (both over the class's largest
+/// modulus, every class: generator values, gradients, jumps, jump gradients) at points across the trap, which must hold
+/// (the bound is strict); the time per node on each road, the least of ten batches. Ignored: a measurement.
+#[test]
+#[ignore]
+fn fold_point_table_road_pgc3d() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../motion/refs/requests/PGC3D_1ms.json");
+    let mut line: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    if let Some(forms) = line["model"]["motion"]["outsideForms"].as_array_mut() {
+        for form in forms {
+            form.as_object_mut().unwrap().entry("transitions").or_insert(serde_json::json!([]));
+        }
+    }
+    let request = motion_atom::Request::from_native(&line).unwrap();
+    let (scene, atom, tweezer, frame) = setup_request(request);
+    let atoms = crate::fold::Atoms::of(&scene, &atom, &tweezer, &frame, 1);
+    let mut blocks = crate::fold::FoldPlan::blocks(&atoms, &frame, &ground());
+    blocks.blocks.retain(|b| b.of_q);
+    let reach = crate::tables::Reach { kappa_escape: 0.0, boxes: Vec::new() };
+    let (plan, _) = crate::fold::FoldPlan::draft(&scene, atoms, &frame, blocks, &reach);
+    let t = std::time::Instant::now();
+    let (tables, work) = crate::fold::SpectralTables::of(&plan, &atom);
+    eprintln!("TABLE made in {:.3} s, work {:.3e}; why not {:?}", t.elapsed().as_secs_f64(), work.0, tables.why);
+    for (x, b) in tables.blocks.iter().enumerate() {
+        if let Some(b) = b {
+            eprintln!("TABLE block {x}: d {}, clusters {:?}, pieces {:?}", b.d, b.clusters.iter().map(|c| c.states.len()).collect::<Vec<_>>(), b.pieces.iter().map(|p| (p.a, p.b, p.degree, p.tail)).collect::<Vec<_>>());
+        }
+    }
+    assert!(tables.blocks.iter().all(|b| b.is_some()), "PGC 3D's Q block is tabled");
+    let layout = Arc::new(crate::structure::layout_of_plan(&plan, 8.0, &[], None));
+    let making = crate::node::flat::Making::default();
+    let numbers = |node: &crate::node::flat::Node| -> [Vec<C64>; 4] {
+        let sn2 = layout.beats.len() * layout.n * layout.n;
+        [node.elements[..sn2].to_vec(), node.elements[sn2..4 * sn2].to_vec(), node.jump.clone(), node.jump_grad.iter().flat_map(|g| g.iter().copied()).collect()]
+    };
+    let mut on = crate::fold::FoldScratch::default();
+    let mut whole = crate::fold::FoldScratch::default();
+    let (mut worst_ratio, mut worst_diff, mut worst_shift) = (0.0_f64, 0.0_f64, 0.0_f64);
+    let mut count = 0u64;
+    for (i, r) in [[0.0, 0.0, 0.0], [0.05, 0.01, -0.02], [0.3, -0.2, 0.1], [-0.4, 0.25, 0.6], [0.8, 0.0, -0.5], [0.0, 1.2, 0.3]].iter().enumerate() {
+        for kappa in [[0.0, 0.0, 0.0], [1.0, -1.0, 0.5], [20.0, 5.0, -10.0]] {
+            let mut a = crate::node::flat::Node::template(&layout);
+            let mut b = crate::node::flat::Node::template(&layout);
+            crate::fold::point_into(&plan, Some(&tables), &scene, *r, kappa, 0.0, making, None, &mut on, &mut a).unwrap();
+            crate::fold::point_into(&plan, None, &scene, *r, kappa, 0.0, making, None, &mut whole, &mut b).unwrap();
+            count += 1;
+            let (na, nb) = (numbers(&a), numbers(&b));
+            let mut diff = 0.0_f64;
+            for (x, y) in na.iter().zip(&nb) {
+                let most = y.iter().fold(0.0_f64, |m, z| m.max(z.abs()));
+                let d = x.iter().zip(y).map(|(p, q)| (*p - *q).abs()).fold(0.0, f64::max);
+                diff = diff.max(if most > 0.0 { d / most } else { 0.0 });
+            }
+            let shift = a.deviation()[0] - b.deviation()[0];
+            worst_diff = worst_diff.max(diff);
+            worst_shift = worst_shift.max(shift);
+            worst_ratio = worst_ratio.max(diff / shift.max(f64::MIN_POSITIVE));
+            if i == 1 {
+                eprintln!("TABLE r {r:?} κ {kappa:?}: difference {diff:.3e}, booked {shift:.3e}");
+            }
+            assert!(diff <= shift, "r {r:?} κ {kappa:?}: difference {diff:.3e} beyond the booked {shift:.3e}");
+        }
+    }
+    eprintln!("TABLE {count} points: refused {} blocks; largest difference {worst_diff:.3e}, largest booked {worst_shift:.3e}, largest difference/booked {worst_ratio:.3e}", on.refusals);
+    for (name, spectra) in [("table", Some(&tables)), ("whole", None)] {
+        let mut buf = crate::fold::FoldScratch::default();
+        let mut node = crate::node::flat::Node::template(&layout);
+        let (r, kappa) = ([0.05, 0.01, -0.02], [1.0, -1.0, 0.5]);
+        crate::fold::point_into(&plan, spectra, &scene, r, kappa, 0.0, making, None, &mut buf, &mut node).unwrap();
+        let mut least = f64::INFINITY;
+        for _ in 0..10 {
+            let t = std::time::Instant::now();
+            for _ in 0..20 {
+                crate::fold::point_into(&plan, spectra, &scene, r, kappa, 0.0, making, None, &mut buf, &mut node).unwrap();
+            }
+            least = least.min(t.elapsed().as_secs_f64() * 1e6 / 20.0);
+        }
+        eprintln!("TABLE {name} road: {least:.1} us per node (least of ten batches)");
+    }
+}
+
+/// The s table's road on the testing scenes (spec §7.2 N3, §7.5): every folded block tabled or saying why; at points
+/// across the trap the table road's node differs from the whole road's by no more than the shifted it books (every
+/// class, over the class's largest modulus).
+#[test]
+fn fold_point_table_road_holds() {
+    for name in ["tweezer-beam", "standing-1d", "travelling"] {
+        let (scene, atom, tweezer, frame) = setup(name);
+        let atoms = crate::fold::Atoms::of(&scene, &atom, &tweezer, &frame, 1);
+        let blocks = crate::fold::FoldPlan::blocks(&atoms, &frame, &ground());
+        let reach = crate::tables::Reach { kappa_escape: 0.0, boxes: Vec::new() };
+        let (plan, _) = crate::fold::FoldPlan::draft(&scene, atoms, &frame, blocks, &reach);
+        let (tables, _) = crate::fold::SpectralTables::of(&plan, &atom);
+        let tabled = tables.blocks.iter().filter(|b| b.is_some()).count();
+        assert_eq!(tabled + tables.why.len(), plan.blocks.len());
+        let layout = Arc::new(crate::structure::layout_of_plan(&plan, 8.0, &[], None));
+        let making = crate::node::flat::Making::default();
+        let (mut on, mut whole) = (crate::fold::FoldScratch::default(), crate::fold::FoldScratch::default());
+        let sn2 = layout.beats.len() * layout.n * layout.n;
+        for r in [[0.0, 0.0, 0.0], [0.2, -0.1, 0.3], [-0.5, 0.4, 0.1]] {
+            let (mut a, mut b) = (crate::node::flat::Node::template(&layout), crate::node::flat::Node::template(&layout));
+            crate::fold::point_into(&plan, Some(&tables), &scene, r, [2.0, -1.0, 0.5], 0.0, making, None, &mut on, &mut a).unwrap();
+            crate::fold::point_into(&plan, None, &scene, r, [2.0, -1.0, 0.5], 0.0, making, None, &mut whole, &mut b).unwrap();
+            let classes: [(Vec<C64>, Vec<C64>); 4] = [
+                (a.elements[..sn2].to_vec(), b.elements[..sn2].to_vec()),
+                (a.elements[sn2..4 * sn2].to_vec(), b.elements[sn2..4 * sn2].to_vec()),
+                (a.jump.clone(), b.jump.clone()),
+                (a.jump_grad.iter().flat_map(|g| g.iter().copied()).collect(), b.jump_grad.iter().flat_map(|g| g.iter().copied()).collect()),
+            ];
+            // Per class: the difference against the booked shift times the class's largest modulus, plus the class's
+            // rounding floor n·u times the scale it is made at (a gradient's: its value class's times the largest wave
+            // number -- at a point of symmetry a gradient is rounding alone).
+            let booked = a.deviation()[0] - b.deviation()[0];
+            let kmax = scene.light().field.beams().iter().map(|b| b.wave_number).fold(0.0, f64::max);
+            let most: Vec<f64> = classes.iter().map(|(_, y)| y.iter().fold(0.0_f64, |m, z| m.max(z.abs()))).collect();
+            let scale = [most[0], most[0] * kmax, most[2], most[2] * kmax];
+            let n = layout.n as f64;
+            let mut diff = 0.0_f64;
+            for (ci, (x, y)) in classes.iter().enumerate() {
+                let d = x.iter().zip(y).map(|(p, q)| (*p - *q).abs()).fold(0.0, f64::max);
+                let floor = n * motion_core::units::UNIT_ROUNDOFF * scale[ci];
+                if most[ci] > 0.0 {
+                    diff = diff.max(d / most[ci]);
+                }
+                assert!(d <= booked * most[ci] + floor, "{name} r {r:?} class {ci}: {d:e} beyond {booked:e}·{:e} + {floor:e}", most[ci]);
+            }
+            eprintln!("TABLE {name} r {r:?}: tabled {tabled}/{}, difference {diff:.3e}, booked {booked:.3e}", plan.blocks.len());
+        }
     }
 }

@@ -302,7 +302,7 @@ fn model_split_flat_folds_as_old() {
     let (r, kappa) = ([0.05, 0.01, -0.02], [1.0, -1.0, 0.5]);
     let mut node = crate::node::flat::Node::template(&layout);
     let mut buf = FoldScratch::default();
-    point_into(&plan, &scene, r, kappa, 0.0, Making::default(), Some(&split), &mut buf, &mut node).unwrap();
+    point_into(&plan, None, &scene, r, kappa, 0.0, Making::default(), Some(&split), &mut buf, &mut node).unwrap();
     let mut old_split = model.split().clone();
     old_split.folded = vec![0];
     let mut old = model.rs.point(&r, &kappa, 0.0).unwrap().0;

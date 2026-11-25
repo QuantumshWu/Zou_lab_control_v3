@@ -9,7 +9,7 @@
 //! there (`12_structure_fold.md` §6.4); the tables (`Plan::buy`). Every node the model gives, table or point fold, is
 //! split in place where the model splits (`split_into`).
 
-use crate::fold::{point_into, Atoms, Blocks, FoldPlan, FoldPoint, FoldScratch, Rs, Tweezer};
+use crate::fold::{point_into, SpectralTables, Atoms, Blocks, FoldPlan, FoldPoint, FoldScratch, Rs, Tweezer};
 use crate::node::flat::{forget_buffers, next_model, take_node, with_buffers, Making, NodeLayout, NodeRef};
 use crate::structure::{factor, layout_of_plan, sup_norms_plan, Account, LayoutSplit};
 use crate::node::{Class, Node};
@@ -53,6 +53,9 @@ pub struct Model {
     /// The fold's plan after the drop (B8, B11, B12) and the node layout (B10): the new node's path.
     fold: Arc<FoldPlan>,
     layout: Arc<NodeLayout>,
+    /// The folded blocks' spectra tabled in s (`12_structure_fold.md` §7.5), made once with the model; every point
+    /// fold of the model reads it.
+    spectra: Arc<SpectralTables>,
     /// The model's number for the per-thread buffers; the last clone's drop forgets this thread's.
     id: Arc<ModelId>,
 }
@@ -66,7 +69,7 @@ impl Drop for ModelId {
     }
 }
 
-//// The new path's model pieces (B5–B13): the plan, the structure, the layout and what the split needs of them.
+/// The new path's model pieces (B5–B13): the plan, the structure, the layout and what the split needs of them.
 struct FoldPath {
     plan: Arc<FoldPlan>,
     layout: Arc<NodeLayout>,
@@ -119,7 +122,7 @@ fn fold_path(
         let layout = Arc::new(layout_of_plan(plan, absorbed, gone, None));
         let mut node = crate::node::flat::Node::template(&layout);
         let mut buf = FoldScratch::default();
-        Ok(point_into(plan, scene, [0.0; 3], [0.0; 3], 0.0, Making::default(), None, &mut buf, &mut node)?.0)
+        Ok(point_into(plan, None, scene, [0.0; 3], [0.0; 3], 0.0, Making::default(), None, &mut buf, &mut node)?.0)
     };
     let (draft, w) = FoldPlan::draft(scene, atoms.clone(), frame, blocks.clone(), reach);
     work += w;
@@ -190,7 +193,7 @@ fn fold_path(
 fn split_path(path: &mut FoldPath, split: &mut Split, scene: &Scene, memory: &dyn Fn(&Node) -> f64, duration: f64) -> Result<Work, String> {
     let mut node = crate::node::flat::Node::template(&path.layout);
     let mut buf = FoldScratch::default();
-    let mut work = point_into(&path.plan, scene, [0.0; 3], [0.0; 3], 0.0, Making::default(), None, &mut buf, &mut node)?;
+    let mut work = point_into(&path.plan, None, scene, [0.0; 3], [0.0; 3], 0.0, Making::default(), None, &mut buf, &mut node)?;
     let tau = memory(&node);
     let (folded, w) = second_order_flat(split, &node, tau, duration);
     split.folded = folded.clone();
@@ -327,6 +330,9 @@ impl Model {
             work += split_path(&mut path, &mut split, &scene, &|node: &Node| memory(node, &blocks), duration)?;
         }
         let FoldPath { plan: fold, layout, structure, .. } = path;
+        let (spectra, w) = SpectralTables::of(&fold, &atom);
+        work += w;
+        let spectra = Arc::new(spectra);
         let plan = None;
         let classes = classes_of(&layout);
         let kinematics = Kinematics::of(&scene, reach.kappa_escape);
@@ -338,7 +344,7 @@ impl Model {
         let state_frames: Vec<Vec<i64>> = p.states.iter().map(|&s| frame.states[s].clone()).collect();
         let state_waves: Vec<Vec3> = state_frames.iter().map(|theta| frame_wave(&scene, &frame, theta)).collect();
         let id = Arc::new(ModelId(next_model()));
-        Ok((Model { scene, atom, tweezer, p, structure, rs, split, plan, kinematics, account, duration, classes, directions, reach, clusters, frame, state_frames, state_waves, fold, layout, id }, work))
+        Ok((Model { scene, atom, tweezer, p, structure, rs, split, plan, kinematics, account, duration, classes, directions, reach, clusters, frame, state_frames, state_waves, fold, layout, spectra, id }, work))
     }
     /// What the tables' purchase and read take of the model (`tables::ModelSide`), handed to `f`.
     fn with_side<R>(&self, f: impl FnOnce(&ModelSide) -> R) -> R {
@@ -389,7 +395,7 @@ impl Model {
         with_buffers(self.id.0, |b| {
             let any = b.fold.get_or_insert_with(|| Box::new(FoldScratch::default()));
             let scratch = any.downcast_mut::<FoldScratch>().expect("the fold's scratch");
-            point_into(&self.fold, &self.scene, r, kappa, t, making, Some(&self.split), scratch, &mut node)
+            point_into(&self.fold, Some(&self.spectra), &self.scene, r, kappa, t, making, Some(&self.split), scratch, &mut node)
         })?;
         Ok(node)
     }
@@ -405,6 +411,14 @@ impl Model {
     /// The fold's plan (B8–B12), which the tables buy on (`Plan::buy`).
     pub fn fold_plan(&self) -> &Arc<FoldPlan> {
         &self.fold
+    }
+    /// The folded blocks' s tables (§7.5).
+    pub fn spectra(&self) -> &SpectralTables {
+        &self.spectra
+    }
+    /// The blocks the s table refused on this thread's point folds of the model so far (x ≥ 1 or a failed read).
+    pub fn point_refusals(&self) -> u64 {
+        with_buffers(self.id.0, |b| b.fold.as_mut().and_then(|f| f.downcast_mut::<FoldScratch>()).map_or(0, |f| f.refusals))
     }
     /// The node layout (B10).
     pub fn layout(&self) -> &Arc<NodeLayout> {

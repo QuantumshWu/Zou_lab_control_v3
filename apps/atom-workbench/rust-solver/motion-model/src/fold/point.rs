@@ -7,6 +7,8 @@ use super::dense::{from_fn, Spectrum};
 use super::fold_plan::*;
 use crate::node::flat::{Making, Node};
 use crate::split::Split;
+use super::spectra::SpectralTables;
+use motion_core::Mat;
 use crate::tables::kernel::{sum_terms, KernelSource, Slopes, Term, ROWS};
 use motion_atom::Scene;
 use motion_core::{Vec3, Work, C64, COMPLEX, DIVISION};
@@ -26,6 +28,8 @@ pub struct FoldScratch {
     terms: Vec<Term>,
     /// The plan's fixed lookups, made on first use (the plan is the model's, fixed for the scratch's life).
     cache: Option<Cache>,
+    /// The blocks the s table refused at a node (x ≥ 1, or the read failed), counted (as the table node's refusals).
+    pub refusals: u64,
 }
 
 /// What the point fold looks up per node, laid once per model.
@@ -34,6 +38,8 @@ struct Cache {
     outside: Vec<Vec<(usize, Vec<(usize, usize, C64)>)>>,
     /// Per state of P its outside atoms' diagonal entries: (atom, x).
     diagonal: Vec<Vec<(usize, C64)>>,
+    /// Per block its outside atoms' Frobenius norms on it (ΔG's bound, `13_node.md` §3.3's N per group).
+    outside_norms: Vec<Vec<(usize, f64)>>,
     /// Per amplitude sum its tables: [without the lift, with it].
     tables: Vec<[Vec<usize>; 2]>,
 }
@@ -42,7 +48,7 @@ impl Cache {
     fn of(plan: &FoldPlan) -> Cache {
         let atoms = &plan.atoms.atoms;
         let outside_atoms: Vec<usize> = (0..atoms.len()).filter(|&a| matches!(atoms[a].kind, AtomKind::Outside { .. })).collect();
-        let outside = plan
+        let outside: Vec<Vec<(usize, Vec<(usize, usize, C64)>)>> = plan
             .blocks
             .iter()
             .map(|blk| {
@@ -64,7 +70,8 @@ impl Cache {
                 [all.iter().copied().filter(|&t| plan.tables[t].target != TableTarget::Lift).collect(), all]
             })
             .collect();
-        Cache { outside, diagonal, tables }
+        let outside_norms = outside.iter().map(|b: &Vec<(usize, Vec<(usize, usize, C64)>)>| b.iter().map(|(a, e)| (*a, e.iter().map(|x| x.2.norm_sqr()).sum::<f64>().sqrt())).collect()).collect();
+        Cache { outside, diagonal, outside_norms, tables }
     }
 }
 
@@ -151,7 +158,7 @@ fn stage(_: usize, _: &mut std::time::Instant, _: Work, _: &mut f64) {}
 /// Guarantee: every cell the plan's formula at the point, up to rounding and the booked span (`dropped`). Work: counted
 /// (§7.3).
 #[allow(clippy::too_many_arguments)]
-pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, making: Making, split: Option<&Split>, buf: &mut FoldScratch, node: &mut Node) -> Result<Work, String> {
+pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, making: Making, split: Option<&Split>, buf: &mut FoldScratch, node: &mut Node) -> Result<Work, String> {
     let mut work = node.start(r, kappa, t, making);
     let (point, w) = Point::of(plan, scene, r, kappa, t);
     work += w;
@@ -232,33 +239,142 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
     // Per jump element Σ_m |A_m|, the members' moduli summed (spec §5.10's x_W): bounded per table by
     // Σ_k′ |φ_k′|·(|Λ_k′|·Σ_m |y_m|)[b, a] (the triangle inequality on F = Λ_k′·y), per direct by its modulus.
     let mut members_abs = vec![0.0_f64; plan.jump_elements.len()];
+    // The table road's booked shifts per generator value cell and per jump element: (ε-part, g-part) (N8).
+    let mut shifted_h = vec![(0.0_f64, 0.0_f64); if spectra.is_some() { sn2 } else { 0 }];
+    let mut shifted_j = vec![(0.0_f64, 0.0_f64); if spectra.is_some() { plan.jump_elements.len() } else { 0 }];
     for (xi, blk) in plan.blocks.iter().enumerate() {
         let zs: Vec<usize> = (0..plan.amplitudes.len()).filter(|&z| plan.amplitudes[z].block as usize == xi).collect();
         if zs.is_empty() {
             continue;
         }
         let d = blk.states.len();
-        let mut dg = vec![(C64::ZERO, [C64::ZERO; 3]); d * d];
-        for (ai, entries) in &cache.outside[xi] {
-            let (x, gx) = change[*ai];
-            for &(i, j, y) in entries {
-                let o = &mut dg[i * d + j];
-                o.0 += x * y;
-                for a in 0..3 {
-                    o.1[a] += gx[a] * y;
+        // ---- N3: the block's spectrum, off its s table where it reads (the table road), else decomposed whole.
+        // The table road (spec §7.2 N3, §7.5; the eleventh ruling): G₀ = B + s·S on the table's spectrum, ΔG and ΔE out
+        // of the denominator, booked by x = r·(‖ΔG‖ + |ΔE|), ε = x/(1 − x), g = r·(‖∇ΔG‖ + |∇ΔE|) per amplitude sum,
+        // r(s) the table's Neumann bound inflated by the members' offsets, r/(1 − |f_m|·r). x ≥ 1 for a sum: refused.
+        // The table's decomposition is the exact one of G₀ up to its residual: with N = V⁻¹V and M = V⁻¹G₀V as made,
+        // (z − G₀)⁻¹ = V(zN − M)⁻¹V⁻¹ exactly, so against V(z − Λ)⁻¹V⁻¹ the change is booked by
+        // x2 = max|D|·(max|z|·‖N − 1‖ + ‖M − Λ‖), ε2 = x2/(1 − x2), on the eigenbasis's size ‖V‖‖V⁻¹‖·max|D|; here
+        // ‖M − Λ‖ ≤ ‖V⁻¹‖·‖G₀V − VΛ‖.
+        // Per amplitude sum: (ε, g, r, ε2, ‖V‖‖V⁻¹‖·max|D|).
+        let mut road: Option<(super::spectra::Read, Vec<(f64, f64, f64, f64, f64)>)> = None;
+        if let Some(table) = spectra.and_then(|t| t.blocks.get(xi)).and_then(|b| b.as_ref()) {
+            match table.read(point.s) {
+                Ok((read, w)) => {
+                    work += w;
+                    let g0 = from_fn(d, d, |i, j| blk.b[i * d + j] + blk.s[i * d + j] * point.s);
+                    let soa = |m: &Mat| (m.data.iter().map(|z| z.re).collect::<Vec<f64>>(), m.data.iter().map(|z| z.im).collect::<Vec<f64>>());
+                    let (rs, ls, gs) = (soa(&read.right), soa(&read.left), soa(&g0));
+                    let mut nn = (vec![0.0; d * d], vec![0.0; d * d]);
+                    cgemm(&ls, (&rs.0, &rs.1), &mut nn, d, d, d);
+                    let mut gv = (vec![0.0; d * d], vec![0.0; d * d]);
+                    cgemm(&gs, (&rs.0, &rs.1), &mut gv, d, d, d);
+                    work += Work(COMPLEX * (2 * d * d * d) as f64);
+                    let n_off: Vec<C64> = (0..d * d).map(|k| C64::new(nn.0[k], nn.1[k]) - if k / d == k % d { C64::ONE } else { C64::ZERO }).collect();
+                    // ‖M − Λ‖ = ‖V⁻¹(G₀V − VΛ)‖ ≤ ‖V⁻¹‖·‖G₀V − VΛ‖: one product fewer.
+                    let gv_off: Vec<C64> = (0..d * d).map(|k| C64::new(gv.0[k], gv.1[k]) - read.right.data[k] * read.values[k % d]).collect();
+                    let (n_res, m_res) = (norm_bound(&n_off, d), norm_bound(&read.left.data, d) * norm_bound(&gv_off, d));
+                    let vw = norm_bound(&read.right.data, d) * norm_bound(&read.left.data, d);
+                    // ‖ΔG‖ and ‖∇ΔG‖ by the outside atoms' Frobenius norms on the block, at this point's changes.
+                    let (mut dg_norm, mut dg_grad) = (0.0_f64, 0.0_f64);
+                    for &(ai, n) in &cache.outside_norms[xi] {
+                        let (x, gx) = change[ai];
+                        dg_norm += x.abs() * n;
+                        dg_grad += gx.iter().map(|z| z.abs()).fold(0.0, f64::max) * n;
+                    }
+                    let mut bounds = Vec::with_capacity(zs.len());
+                    let mut held = true;
+                    for (q, &zi) in zs.iter().enumerate() {
+                        let z = &plan.amplitudes[zi];
+                        let zf = &plan.families[z.family as usize];
+                        let mm = zf.members.max(1) as usize;
+                        let far = (0..mm)
+                            .map(|m| {
+                                let off = zf.member.iter().position(|&x| x as usize == m).map_or(0.0, |a| -zf.shifts[a]);
+                                (off + point.members[z.family as usize].get(m).copied().unwrap_or(0.0)).abs()
+                            })
+                            .fold(0.0, f64::max);
+                        let r0 = read.norms[q];
+                        let r = if far * r0 < 1.0 { r0 / (1.0 - far * r0) } else { f64::INFINITY };
+                        // max|D| and max|z| over the sum's columns and members, z = z_a(s) + f_m (the table road's).
+                        let (mut dmax, mut zmax) = (0.0_f64, 0.0_f64);
+                        for e in &z.energies {
+                            for m in 0..mm {
+                                let off = zf.member.iter().position(|&x| x as usize == m).map_or(0.0, |a| -zf.shifts[a]);
+                                let zz = e[0] + e[1] * point.s + off + point.members[z.family as usize].get(m).copied().unwrap_or(0.0);
+                                zmax = zmax.max(zz.abs());
+                                for l in &read.values {
+                                    dmax = dmax.max(1.0 / (C64::real(zz) - *l).abs());
+                                }
+                            }
+                        }
+                        let x2 = dmax * (zmax * n_res + m_res);
+                        let (mut de, mut dde) = (0.0_f64, 0.0_f64);
+                        for &col in &z.columns {
+                            let (mut e, mut g) = (C64::ZERO, [C64::ZERO; 3]);
+                            for &(atom, y) in &cache.diagonal[col as usize] {
+                                let (x, gx) = change[atom];
+                                e += x * y;
+                                for a in 0..3 {
+                                    g[a] += gx[a] * y;
+                                }
+                            }
+                            de = de.max(e.re.abs());
+                            dde = dde.max(g.iter().map(|z| z.re.abs()).fold(0.0, f64::max));
+                        }
+                        let x = r * (dg_norm + de);
+                        if !(x < 1.0 && x2 < 1.0) {
+                            held = false;
+                            break;
+                        }
+                        bounds.push((x / (1.0 - x), r * (dg_grad + dde), r, x2 / (1.0 - x2), vw * dmax));
+                    }
+                    work += Work(4.0 * (cache.outside_norms[xi].len() + zs.len()) as f64);
+                    if held {
+                        road = Some((read, bounds));
+                    } else {
+                        buf.refusals += 1;
+                    }
                 }
+                Err(_) => buf.refusals += 1,
             }
-            work += Work(4.0 * COMPLEX * entries.len() as f64);
         }
-        let g = from_fn(d, d, |i, j| blk.b[i * d + j] + blk.s[i * d + j] * point.s + dg[i * d + j].0);
-        stage(7, &mut clock, work, &mut last);
-        let (sp, w) = Spectrum::of_no_kappa(&g).map_err(|e| format!("a folded block's spectrum did not converge ({e:?})"))?;
-        work += w;
-        stage(6, &mut clock, work, &mut last);
-        let (lam, v, wl) = (&sp.eig.values, &sp.eig.right, &sp.eig.left);
+        let on_table = road.is_some();
+        let mut dg = vec![(C64::ZERO, [C64::ZERO; 3]); if on_table { 0 } else { d * d }];
+        let (lam, v, wl, s_hat, g_hat): (Vec<C64>, Mat, Mat, Vec<C64>, Vec<(usize, Vec<C64>)>);
+        if let Some((read, _)) = &road {
+            lam = read.values.clone();
+            v = read.right.clone();
+            wl = read.left.clone();
+            s_hat = read.s_hat.clone();
+            g_hat = Vec::new();
+            stage(6, &mut clock, work, &mut last);
+        } else {
+            for (ai, entries) in &cache.outside[xi] {
+                let (x, gx) = change[*ai];
+                for &(i, j, y) in entries {
+                    let o = &mut dg[i * d + j];
+                    o.0 += x * y;
+                    for a in 0..3 {
+                        o.1[a] += gx[a] * y;
+                    }
+                }
+                work += Work(4.0 * COMPLEX * entries.len() as f64);
+            }
+            let g = from_fn(d, d, |i, j| blk.b[i * d + j] + blk.s[i * d + j] * point.s + dg[i * d + j].0);
+            stage(7, &mut clock, work, &mut last);
+            let (sp, w) = Spectrum::of_no_kappa(&g).map_err(|e| format!("a folded block's spectrum did not converge ({e:?})"))?;
+            work += w;
+            stage(6, &mut clock, work, &mut last);
+            lam = sp.eig.values.clone();
+            v = sp.eig.right.clone();
+            wl = sp.eig.left.clone();
+            s_hat = Vec::new();
+            g_hat = Vec::new();
+        }
         let nvw = norm_bound(&v.data, d) * norm_bound(&wl.data, d);
         work += Work(4.0 * (d * d) as f64);
-        // Ŝ = W S V, Ĝ_i = W ∂ΔG_i V.
+        // Ŝ = W S V, Ĝ_i = W ∂ΔG_i V (the whole road).
         let w_soa = (wl.data.iter().map(|z| z.re).collect::<Vec<f64>>(), wl.data.iter().map(|z| z.im).collect::<Vec<f64>>());
         let v_soa0 = (v.data.iter().map(|z| z.re).collect::<Vec<f64>>(), v.data.iter().map(|z| z.im).collect::<Vec<f64>>());
         let sandwich = |m: &dyn Fn(usize, usize) -> C64| -> Vec<C64> {
@@ -270,12 +386,76 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
             cgemm(&tmp, (&v_soa0.0, &v_soa0.1), &mut out, d, d, d);
             out.0.iter().zip(&out.1).map(|(&r, &i)| C64::new(r, i)).collect()
         };
-        let s_hat = sandwich(&|i, j| blk.s[i * d + j]);
-        // Only where ΔG reaches this block (its outside atoms' entries).
-        let block_axes: &[usize] = if cache.outside[xi].is_empty() { &[] } else { &axes };
-        let g_hat: Vec<(usize, Vec<C64>)> = block_axes.iter().map(|&a| (a, sandwich(&|i, j| dg[i * d + j].1[a]))).collect();
-        work += Work(COMPLEX * (2 * d * d * d * (1 + g_hat.len())) as f64);
+        let (s_hat, g_hat) = if on_table {
+            (s_hat, g_hat)
+        } else {
+            let sh = sandwich(&|i, j| blk.s[i * d + j]);
+            // Only where ΔG reaches this block (its outside atoms' entries).
+            let block_axes: &[usize] = if cache.outside[xi].is_empty() { &[] } else { &axes };
+            let gh: Vec<(usize, Vec<C64>)> = block_axes.iter().map(|&a| (a, sandwich(&|i, j| dg[i * d + j].1[a]))).collect();
+            work += Work(COMPLEX * (2 * d * d * d * (1 + gh.len())) as f64);
+            (sh, gh)
+        };
+        let lam = &lam;
         stage(1, &mut clock, work, &mut last);
+        // The table road's booking per table of the block (N8's shifted), elementwise by |L R A| ≤ ‖L_b‖‖R‖‖A_a‖ with
+        // L = Σ_k′ |φ_k′|·n_k′ and A = Σ_a |c_a|·n_a (their gradients' likewise):
+        // - values: (ε·r + ε2·ρ)·L·A, ρ = ‖V‖‖V⁻¹‖·max|D| (the eigenbasis's size);
+        // - gradients: g·r·L·A (∇ΔG, ∇ΔE out), and each resolvent's change in the gradient's terms, ((1 + ε)² − 1)·S_g(r)
+        //   + ((1 + ε2)² − 1)·S_g(ρ), S_g(R) = R·(L_g·A + L·A_g) + R²·L·A·‖S‖·max|∂_is|.
+        // An H place takes ½ of it, its conjugate place ½; a jump element whole (× W_e at N8).
+        if let Some((_, bounds)) = &road {
+            let s_norm = norm_bound(&blk.s, d);
+            let ds = point.grad_s.iter().map(|x| x.abs()).fold(0.0, f64::max);
+            for (q, &zi) in zs.iter().enumerate() {
+                let z = &plan.amplitudes[zi];
+                let zf = &plan.families[z.family as usize];
+                let (eps, g, r, eps2, rho) = bounds[q];
+                let (mut amp, mut amp_g) = (0.0_f64, 0.0_f64);
+                for (&a, &n) in zf.atoms.iter().zip(&z.column_norms) {
+                    let (c, gc) = point.atom(&atoms.atoms[a as usize]);
+                    amp += c.abs() * n;
+                    amp_g += gc.iter().map(|x| x.abs()).fold(0.0, f64::max) * n;
+                }
+                for &ti in &cache.tables[zi][making.lift as usize] {
+                    let t = &plan.tables[ti];
+                    let (leg, leg_g) = match t.leg {
+                        Some(w) => {
+                            let wsum = &plan.legs[w as usize];
+                            let f = &buf.phi[wsum.family as usize];
+                            (
+                                f.iter().zip(&wsum.row_norms).map(|(p, &n)| p.0.abs() * n).sum::<f64>(),
+                                f.iter().zip(&wsum.row_norms).map(|(p, &n)| p.1.iter().map(|x| x.abs()).fold(0.0, f64::max) * n).sum::<f64>(),
+                            )
+                        }
+                        None => (1.0, 0.0),
+                    };
+                    let sg = |rr: f64| rr * (leg_g * amp + leg * amp_g) + rr * rr * leg * amp * s_norm * ds;
+                    let value = (eps * r + eps2 * rho) * leg * amp;
+                    let grad = g * r * leg * amp + ((1.0 + eps).powi(2) - 1.0) * sg(r) + ((1.0 + eps2).powi(2) - 1.0) * sg(rho);
+                    match t.target {
+                        TableTarget::Generator => {
+                            for (k, &p) in t.place.iter().enumerate() {
+                                if p == u32::MAX {
+                                    continue;
+                                }
+                                for c in [p, t.conjugate_place[k]] {
+                                    shifted_h[c as usize].0 += 0.5 * value;
+                                    shifted_h[c as usize].1 += 0.5 * grad;
+                                }
+                            }
+                        }
+                        TableTarget::Jump => {
+                            for &p in t.place.iter().filter(|&&p| p != u32::MAX) {
+                                shifted_j[p as usize].0 += value;
+                                shifted_j[p as usize].1 += grad;
+                            }
+                        }
+                        TableTarget::Lift => {}
+                    }
+                }
+            }
+        }
         let v_soa = (v_soa0.0.clone(), v_soa0.1.clone());
         let s_soa = (s_hat.iter().map(|z| z.re).collect::<Vec<f64>>(), s_hat.iter().map(|z| z.im).collect::<Vec<f64>>());
         let g_soa: Vec<(usize, (Vec<f64>, Vec<f64>))> = g_hat.iter().map(|(a, g)| (*a, (g.iter().map(|z| z.re).collect(), g.iter().map(|z| z.im).collect()))).collect();
@@ -318,12 +498,13 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
                     }
                 }
                 let [c0, c1] = z.energies[ai];
-                let za = c0 + c1 * point.s + de.re;
+                // The table road keeps ΔE out of the denominator (booked in ε, g).
+                let za = c0 + c1 * point.s + if on_table { 0.0 } else { de.re };
                 for m in 0..mm {
                     let c = col0[q] + ai * mm + m;
                     zc[c] = za + offsets[m] + point.members[z.family as usize].get(m).copied().unwrap_or(0.0);
                     ec[c] = c1;
-                    dec[c] = dde.map(|x| x.re);
+                    dec[c] = if on_table { [0.0; 3] } else { dde.map(|x| x.re) };
                 }
             }
             // Each entry (i, (a, m)) sums its k in order: U_k's zeros skipped once per (k, i, a).
@@ -651,7 +832,25 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
         }
         work += Work(8.0 * members_abs.len() as f64);
     }
-    let x = plan.dropped + direct_h.max(direct_l) + folded + x_w;
+    // The table road's shifted (spec §7.2 N8): its booked shifts over the class's largest value and gradient.
+    let mut shifted = 0.0_f64;
+    if spectra.is_some() {
+        // A gradient class's size is at least its rounding floor, n·u times its values' largest modulus times the
+        // largest wave number (at a point of symmetry the gradients are rounding alone).
+        let kmax = scene.light().field.beams().iter().map(|b| b.wave_number).fold(0.0, f64::max);
+        let floor = n as f64 * motion_core::units::UNIT_ROUNDOFF * kmax;
+        let most_hg = node.elements[sn2..4 * sn2].iter().map(|z| z.norm_sqr()).fold(0.0, f64::max).sqrt().max(floor * most_h);
+        let most_lg = node.jump_grad.iter().flat_map(|g| g.iter()).map(|z| z.norm_sqr()).fold(0.0, f64::max).sqrt().max(floor * most_l);
+        let over = |x: f64, m: f64| if x == 0.0 { 0.0 } else if m > 0.0 { x / m } else { f64::INFINITY };
+        for &(e, g) in &shifted_h {
+            shifted = shifted.max(over(e, most_h)).max(over(g, most_hg));
+        }
+        for (p, &(e, g)) in shifted_j.iter().enumerate() {
+            shifted = shifted.max(over(e * weights[p], most_l)).max(over(g * weights[p], most_lg));
+        }
+        work += Work(2.0 * (shifted_h.len() + shifted_j.len()) as f64);
+    }
+    let x = plan.dropped + direct_h.max(direct_l) + folded + x_w + shifted;
     work += Work((2 * (sn2 + node.jump.len())) as f64);
     node.deviation = [x, x];
     stage(16, &mut clock, work, &mut last);
