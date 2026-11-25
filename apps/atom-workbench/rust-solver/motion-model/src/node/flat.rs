@@ -154,6 +154,8 @@ pub struct Node {
     /// The probes: allocated once, `probes_made` where this node made them.
     pub(crate) probes: Probes,
     pub(crate) probes_made: bool,
+    /// The decay's row lists (`finish_decay`): per row its first entry of the right component, per entry the next.
+    rows: Vec<u32>,
 }
 
 impl Node {
@@ -174,6 +176,7 @@ impl Node {
             work: Work(0.0),
             probes: Probes::default(),
             probes_made: false,
+            rows: Vec::new(),
         }
     }
 
@@ -302,6 +305,8 @@ impl Node {
         let layout = self.layout.clone();
         let probes = self.probes_made && !layout.patterns.is_empty();
         let mut count = 0usize;
+        const END: u32 = u32::MAX;
+        let mut rows = std::mem::take(&mut self.rows);
         for pair in &layout.decay_pairs {
             let Some(slot) = pair.slot else { continue };
             let class = &layout.classes[pair.left.0 as usize];
@@ -309,12 +314,20 @@ impl Node {
             let r = &layout.classes[pair.right.0 as usize].components[pair.right.1 as usize];
             let base = slot as usize * n * n;
             let k2 = class.class.wave_number * class.class.wave_number;
+            // The right component's entries by row, each row's in their own order: [head per row | next per entry].
+            rows.clear();
+            rows.resize(n + r.entries.len(), END);
+            for (ir, &(br, _)) in r.entries.iter().enumerate().rev() {
+                rows[n + ir] = rows[br as usize];
+                rows[br as usize] = ir as u32;
+            }
             for (il, &(bl, al)) in l.entries.iter().enumerate() {
                 let (x, gx) = (self.jump[l.start as usize + il], self.jump_grad[l.start as usize + il]);
-                for (ir, &(br, ar)) in r.entries.iter().enumerate() {
-                    if br != bl {
-                        continue;
-                    }
+                let mut next = rows[bl as usize];
+                while next != END {
+                    let ir = next as usize;
+                    next = rows[n + ir];
+                    let ar = r.entries[ir].1;
                     let (y, gy) = (self.jump[r.start as usize + ir], self.jump_grad[r.start as usize + ir]);
                     let at = base + al as usize * n + ar as usize;
                     let xy = x.conj() * y;
@@ -335,6 +348,7 @@ impl Node {
                 }
             }
         }
+        self.rows = rows;
         if probes {
             let slots = self.slots();
             let half_i = C64::new(0.0, 0.5);
