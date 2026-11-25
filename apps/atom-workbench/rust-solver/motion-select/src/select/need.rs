@@ -60,14 +60,14 @@ impl Spreads {
         e.and_then(|e| e.se).map(|se| se * (*n as f64).sqrt())
     }
 
-    /// The trajectories the looks need, N = max (z·σ/R)², R² = ε² − A², A each look's read at its far end (`low`
-    /// false) or near end (`low` true), or none (`zero`: A = 0, the prototype's need₀). Infinite where a look's A
-    /// leaves no room; one at least.
-    pub(crate) fn need(&self, looks: &[Look], low: bool, zero: bool) -> f64 {
+    /// The trajectories the looks need, N = max (z·σ/R)², R² = ε² − A², A of each look by `a_of` (its read's far or
+    /// near end; the booked part alone for the prototype's need₀). Infinite where a look's A leaves no room; one at
+    /// least.
+    pub(crate) fn need(&self, looks: &[Look], a_of: &dyn Fn(&Look) -> f64) -> f64 {
         let q = CONFIDENCE;
         let mut most: f64 = 1.0;
         for l in looks {
-            let a = if zero { 0.0 } else if low { l.read.least(q) } else { l.read.most(q) };
+            let a = a_of(l);
             let r2 = l.target * l.target - a * a;
             if r2 <= 0.0 {
                 return f64::INFINITY;

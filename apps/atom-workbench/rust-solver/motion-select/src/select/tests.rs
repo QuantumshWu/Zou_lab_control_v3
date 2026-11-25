@@ -138,8 +138,9 @@ mod on_a_scene {
             let o = trajectory(0).run(candidate, TAU, &stops(), &Reads { windows: Vec::new() });
             Ok((o.work.0 / RUN, o.work))
         }
-        fn first_rung_cost(&mut self, candidate: &Model) -> Result<(f64, Work), String> {
-            self.scout_cost(candidate)
+        fn first_rung_cost(&mut self, candidate: &Model) -> Result<(f64, f64, Work), String> {
+            let (price, work) = self.scout_cost(candidate)?;
+            Ok((price, 0.0, work))
         }
     }
     /// The replays with a first-rung price of nothing (the tests' way to have every nominee's least W stand below).
@@ -151,10 +152,39 @@ mod on_a_scene {
         fn scout_cost(&mut self, candidate: &Model) -> Result<(f64, Work), String> {
             self.0.scout_cost(candidate)
         }
-        fn first_rung_cost(&mut self, _: &Model) -> Result<(f64, Work), String> {
-            Ok((0.0, Work::default()))
+        fn first_rung_cost(&mut self, _: &Model) -> Result<(f64, f64, Work), String> {
+            Ok((0.0, 0.0, Work::default()))
         }
     }
+    /// The replays with every model taking no step from half its states (the share booked whole).
+    struct HalfStuck<'a>(Replays<'a>);
+    impl Walks for HalfStuck<'_> {
+        fn state_at(&self, run: &(Trajectory, Outcome), t: f64) -> Result<WalkState, String> {
+            self.0.state_at(run, t)
+        }
+        fn scout_cost(&mut self, candidate: &Model) -> Result<(f64, Work), String> {
+            self.0.scout_cost(candidate)
+        }
+        fn first_rung_cost(&mut self, _: &Model) -> Result<(f64, f64, Work), String> {
+            Ok((1.0, 0.5, Work::default()))
+        }
+    }
+    #[test]
+    fn a_model_that_takes_no_step_from_half_its_states_is_not_complete() {
+        // The share 0.5 booked whole on every shown row: past the population target, so G is incomplete and so is every
+        // nominee; none complete, the chain's top.
+        let (reference, g) = models(SCENE, RUN);
+        let chain = Chain { models: vec![g.retained().clone(), reference.retained().clone()] };
+        let build = builder(SCENE, RUN);
+        let floors = Floors { t_sc: 0.0, half_width: 0.5 };
+        let mut s = scouted(&g, runs(&g));
+        let (choice, _) = select(&mut s, &chain, &[], &build, &mut NoTopUp, &mut HalfStuck(Replays { model: &g }), &floors).unwrap();
+        let g_verdict = choice.record.iter().find(|r| r.0.p == *g.retained()).map(|r| r.1);
+        assert_eq!(g_verdict, Some(Judgement::Incomplete));
+        assert!(choice.record.iter().all(|r| r.1 != Judgement::Complete));
+        assert_eq!(choice.p, *reference.retained());
+    }
+
     struct NoTopUp;
     impl TopUp for NoTopUp {
         fn top_up(&mut self, _: &mut Scouted, _: usize) -> Result<Work, String> {
@@ -257,6 +287,16 @@ mod on_a_scene {
         let mut s = scouted(&g, runs);
         assert!(select(&mut s, &chain, &[], &none, &mut NoTopUp, &mut Replays { model: &g }, &floors).is_err());
     }
+}
+
+#[test]
+fn a_share_no_step_leaves_is_booked_whole_on_what_is_shown() {
+    assert_eq!(unstepped(Quantity::Row(3), 0.2, 50.0), 0.2);
+    assert_eq!(unstepped(Quantity::Loss, 0.2, 50.0), 0.2);
+    assert_eq!(unstepped(Quantity::Push(0), 0.2, 50.0), 0.0);
+    let t = unstepped(Quantity::Temperature, 0.2, 50.0);
+    assert!(t > 0.0 && t == motion_stats::Estimate::moved(0.2, 50.0, 0.0));
+    assert_eq!(unstepped(Quantity::Temperature, 0.0, 50.0), 0.0);
 }
 
 #[test]

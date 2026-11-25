@@ -37,10 +37,10 @@ fn look(x: f64) -> Look {
 #[test]
 fn the_need_is_in_real_trajectories_from_the_scouts_spread() {
     let s = Spreads::of(&runs(), &[1.0], 1.0);
-    let n0 = s.need(&[look(0.0)], false, true);
+    let n0 = s.need(&[look(0.0)], &|_| 0.0);
     // σ per trajectory about 0.1: N = (2σ/0.05)² of order 10², not the relative z² = 4.
     assert!(n0 > 4.0 && n0.is_finite(), "{n0}");
     // A model error leaves less room: more trajectories; none at all where it fills the target.
-    assert!(s.need(&[look(0.03)], false, false) > n0);
-    assert!(s.need(&[look(0.06)], false, false).is_infinite());
+    assert!(s.need(&[look(0.03)], &|l| l.read.most(CONFIDENCE)) > n0);
+    assert!(s.need(&[look(0.06)], &|l| l.read.most(CONFIDENCE)).is_infinite());
 }

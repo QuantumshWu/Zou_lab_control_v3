@@ -25,7 +25,7 @@ fn a_choice_without_context_is_not_rechecked() {
         fn scout_cost(&mut self, _: &motion_model::Model) -> Result<(f64, Work), String> {
             Err("no scout".into())
         }
-        fn first_rung_cost(&mut self, _: &motion_model::Model) -> Result<(f64, Work), String> {
+        fn first_rung_cost(&mut self, _: &motion_model::Model) -> Result<(f64, f64, Work), String> {
             Err("no scout".into())
         }
     }
