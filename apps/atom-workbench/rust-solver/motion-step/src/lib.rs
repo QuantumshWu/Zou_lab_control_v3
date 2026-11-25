@@ -8,6 +8,7 @@
 //! The public surface is what is re-exported here (`03_engineering.md` §1; `14_step.md` §11).
 
 mod brownian;
+mod cut;
 mod domain;
 mod jump;
 mod kick;
@@ -24,4 +25,4 @@ pub use reference::{stable, Stability};
 pub use step::{Refused, Step};
 #[cfg(feature = "prof")]
 pub use prof::take as prof_take;
-pub use trajectory::{Checkpoint, Fate, Outcome, Reading, Reads, State, Trajectory, Window};
+pub use trajectory::{probe_step, Checkpoint, Fate, Outcome, Reading, Reads, State, Trajectory, Window};

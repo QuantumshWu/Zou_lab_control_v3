@@ -104,16 +104,9 @@ impl Look {
     /// The account as the evidence reads it among `looks` looks at the family tail `tail` (spec §3): S at its least,
     /// the interval at one look times the SE's lower end over its SE (`Spread::interval_low`), no more than S itself.
     fn evidence(&self, tail: f64, looks: usize) -> Account {
-        let least = if self.read.se == 0.0 {
-            0.0
-        } else {
-            let t = if self.read.nu == f64::INFINITY || self.read.nu >= 1.0 {
-                student_t_quantile(self.read.nu, 0.5 * tail)
-            } else {
-                f64::INFINITY
-            };
-            t * Spread { se: self.read.se, nu: self.read.nu }.interval_low(tail, looks)
-        };
+        let low = Spread { se: self.read.se, nu: self.read.nu }.interval_low(tail, looks);
+        // A lower end of none (no SE, or below one degree of freedom) is no evidence; else ν ≥ 1 or ∞.
+        let least = if low == 0.0 { 0.0 } else { student_t_quantile(self.read.nu, 0.5 * tail) * low };
         Account { statistics: self.account.statistics.min(least), ..self.account }
     }
     /// Beyond its target by the evidence: the account with S at its least exceeds the target, or is no number.

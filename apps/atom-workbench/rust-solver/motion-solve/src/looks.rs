@@ -161,8 +161,13 @@ impl Strict {
 }
 
 /// The evidence of a look (spec intro).
+/// A look without an SE (fewer than two groups read it) carries no evidence: an infinite SE, its degrees of freedom
+/// infinite too, so the ledger reads it as no number and flags it, never as a χ² quantile at ν = 0.
 pub(crate) fn evidence(model: f64, step: f64, estimate: &Estimate) -> Read {
-    Read { x: model.hypot(step), se: estimate.se.unwrap_or(f64::INFINITY), nu: estimate.groups.saturating_sub(1) as f64 }
+    match estimate.se {
+        Some(se) if estimate.groups >= 2 => Read { x: model.hypot(step), se, nu: (estimate.groups - 1) as f64 },
+        _ => Read { x: model.hypot(step), se: f64::INFINITY, nu: f64::INFINITY },
+    }
 }
 
 #[cfg(test)]

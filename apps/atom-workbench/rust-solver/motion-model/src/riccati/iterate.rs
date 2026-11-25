@@ -8,9 +8,9 @@
 //!   plan's 0.4, "≥ 0.4 就再映射一次"), the last change at round-off (≤ γ_d·‖x‖, `units::rounding`), or the caller's
 //!   count of steps (`fold_maps`). Both the last iterate x_{k+1} and the one before, x_k, are handed back, with what g
 //!   made at x_k beside its value (the map's Z_S, so Λ_k comes with no product of its own; the dual's V). The error is
-//!   read k against k + 1: d_k = ‖x_{k+1} − x_k‖ relative to x_k, the ratio c to the change before, booked
-//!   d_k·max(1, c/(1 − c)) (`grown`; spec §3.2, §7.4). The map and the dual take x_k (PLAN_FINAL l.364: the value X̃₁,
-//!   Λ₁, X̃₂ only for q̂); a solve of 𝒮 takes x_{k+1}.
+//!   read k against k + 1: d_k = ‖x_{k+1} − x_k‖ relative to x_k, the ratio c to the change before. The map and the
+//!   dual take x_k (PLAN_FINAL l.364: the value X̃₁, Λ₁, X̃₂ only for q̂), booked d_k/(1 − max(c, 0.4)) (`before_last`:
+//!   the change and the geometric tail beyond it at the stop's bound on the tail's ratio); a solve of 𝒮 takes x_{k+1}, booked d_k·max(1, c/(1 − c)) (`grown`).
 //! - **Not converged** (the node unseparated): an iterate not finite, or no new least change over four whole Anderson
 //!   windows, 4·(m + 1) = 24 steps: the span is counted in Anderson(5)'s memory length m + 1 = 6 (the iterates one
 //!   least-squares step mixes) -- Anderson's change need not fall every step (its window restarts), and on R4's walks
@@ -43,8 +43,9 @@ pub(super) fn frobenius(x: &[C64]) -> f64 {
     x.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt()
 }
 
-/// A converging iteration's error from its last relative change x and its last ratio c: x·max(1, c/(1 − c)),
-/// without bound where c ≥ 1 (spec §3.3).
+/// The error of a converging iteration's last iterate x_{k+1} from its last relative change x and its last ratio c:
+/// the geometric tail x·c/(1 − c), with x itself as the floor, x·max(1, c/(1 − c)) (spec §3.3; PLAN_FINAL §3.7 "取
+/// A_{k+1}"), without bound where c ≥ 1.
 pub(super) fn grown(x: f64, c: f64) -> f64 {
     if x == 0.0 {
         0.0
@@ -52,6 +53,20 @@ pub(super) fn grown(x: f64, c: f64) -> f64 {
         f64::INFINITY
     } else {
         x * (c / (1.0 - c)).max(1.0)
+    }
+}
+
+/// The error of the iterate before the last, x_k, from the same x and c: the last change and the tail beyond it,
+/// bounded by the stop's own guarantee on the tail's ratio -- every ratio past the stop below `MAP_AGAIN`, and the
+/// last read c where it is larger -- x/(1 − max(c, MAP_AGAIN)) (the coordinator's ruling of 2026-11-25: at k = 1 the
+/// read c is q̂, the first step's size, not the tail's ratio), without bound where c ≥ 1.
+pub(super) fn before_last(x: f64, c: f64) -> f64 {
+    if x == 0.0 {
+        0.0
+    } else if c >= 1.0 {
+        f64::INFINITY
+    } else {
+        x / (1.0 - c.max(MAP_AGAIN))
     }
 }
 

@@ -315,40 +315,6 @@ fn frobenius(m: &Mat) -> f64 {
     m.data.iter().map(|x| x.norm_sqr()).sum::<f64>().sqrt()
 }
 
-/// The graph Z of frame `from`'s slow manifold seen in frame `to`'s basis (spec §7.2: the manifold's time Taylor
-/// read between nodes in one basis): each column [e_j; Z e_j] taken to the lab, into `to`'s coordinates, split
-/// [A; B], Z′ = B·A⁻¹. Precondition: both slow, equal s. Work: s unembeds and embeds, one s × s LU, counted.
-pub(crate) fn transfer_graph(from: &Base, fs: &Slow, z: &Mat, to: &Base, ts: &Slow) -> Result<(Mat, Work), String> {
-    let mut work = Work::default();
-    let s = fs.p.len();
-    let d = from.sector.dimension;
-    let (sp, sq) = (ts.p.len(), ts.q.len());
-    let mut a = Mat::zeros(sp, s);
-    let mut b = Mat::zeros(sq, s);
-    for j in 0..s {
-        let mut xp = vec![C64::ZERO; s];
-        xp[j] = C64::ONE;
-        let xq: Vec<C64> = (0..fs.q.len()).map(|r| z[(r, j)]).collect();
-        let full = super::parts::assemble(d, &fs.p, &fs.q, &xp, &xq);
-        let (rho, w) = from.sector.unembed(&full);
-        work += w;
-        let (v, w) = to.sector.embed(&rho);
-        work += w;
-        for (r, &i) in ts.p.iter().enumerate() {
-            a[(r, j)] = v[i];
-        }
-        for (r, &i) in ts.q.iter().enumerate() {
-            b[(r, j)] = v[i];
-        }
-    }
-    let (lu, w) = motion_core::Lu::factor(&a.adjoint()).map_err(|_| "the manifolds do not meet".to_string())?;
-    work += w;
-    // Z′ = B·A⁻¹ = (A⁻†·B†)†.
-    let (zt, w) = lu.solve(&b.adjoint());
-    work += w;
-    Ok((zt.adjoint(), work))
-}
-
 /// L̂̇ of frame `m` at its time, applied to columns given in frame `to`'s coordinates and read back in them: each
 /// column taken to the lab and into m's coordinates, L̂̇_m·(that) by `Sector::derivative`, back to `to`'s. Work: two
 /// unembeds and embeds per column, the derivative's, counted.

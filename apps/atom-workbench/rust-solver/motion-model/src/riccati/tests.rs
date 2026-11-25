@@ -217,11 +217,10 @@ fn fold_solves_the_riccati_equation_and_keeps_the_slow_spectrum() {
     // X and Y against the exact ones: the true error no more than the booked k/k+1 error.
     let (xs, ys) = exact(&s, &p, &q);
     let (ex, ey) = (relative(&f.x, &xs), relative(&f.dual.as_ref().unwrap().y, &ys));
-    // The value is X̃_k (PLAN_FINAL l.364), its true error about |D_k|/(1 − c), the booked |D_k|·max(1, c/(1 − c)):
-    // below c = 0.5 the booking is low by 1/(1 − c) at most (5/3 at the stop's c < 0.4).
+    // The value is X̃_k (PLAN_FINAL l.364), booked |D_k|/(1 − max(c, MAP_AGAIN)).
     eprintln!("X: true/booked {:.4}, c {:.4}; Y: true/booked {:.4}", ex / f.errors.map, f.errors.map_ratio, ey / f.errors.dual);
-    assert!(ex <= f.errors.map / (1.0 - f.errors.map_ratio), "X: true {ex:e}, booked {:e}", f.errors.map);
-    assert!(ey <= f.errors.dual / (1.0 - MAP_AGAIN), "Y: true {ey:e}, booked {:e}", f.errors.dual);
+    assert!(ex <= f.errors.map, "X: true {ex:e}, booked {:e}", f.errors.map);
+    assert!(ey <= f.errors.dual, "Y: true {ey:e}, booked {:e}", f.errors.dual);
     assert!(f.errors.map_ratio < MAP_AGAIN && f.errors.q_hat > 0.0, "{:?}", f.errors);
     // (Λ_{k+1} − Λ_k)ρ_P = L_PQ·(X̃_{k+1} − X̃_k)·ρ_P, dense.
     let l = dense(&s);
@@ -420,9 +419,23 @@ fn node(t: f64) -> Node {
                 *z = z.scale(0.1 * (i + 1) as f64);
             }
         }
-        node.channels.push(Channel { class, axis: 0, components: vec![ChannelPart { slot: 0, value: l, gradient }] });
+        let mut components = vec![ChannelPart { slot: 0, value: l.clone(), gradient }];
+        if class == 0 {
+            // A beat component on slot 1 (Ω₁ = 7): the same jump at 0.3 of its amplitude, its gradient nought.
+            let mut part = l.clone();
+            for z in part.data.iter_mut() {
+                *z = z.scale(0.3);
+            }
+            components.push(ChannelPart { slot: 1, value: part, gradient: std::array::from_fn(|_| Mat::zeros(N, N)) });
+        }
+        node.channels.push(Channel { class, axis: 0, components });
     }
-    node.set_decay(&|a, b| if a == b { Some(0) } else { None });
+    // The decay's products by their beats: L⁽⁰⁾†L⁽¹⁾ turns at Ω₁ − Ω₀ = 7 (slot 1), L⁽¹⁾†L⁽⁰⁾ at −7 (no slot: dropped).
+    node.set_decay(&|a, b| match (a, b) {
+        (x, y) if x == y => Some(0),
+        (0, 1) => Some(1),
+        _ => None,
+    });
     node
 }
 
@@ -442,13 +455,22 @@ fn composed(node: &Node, t: f64, x: f64, v: [f64; 3]) -> (Mat, Vec<Mat>) {
     }
     let mut ls = Vec::new();
     for ch in node.channels() {
-        let part = &ch.components[0];
-        let mut l = part.value.clone();
-        for i in 0..3 {
-            l.add_scaled(C64::real(x * v[i]), &part.gradient[i]);
+        // L(t, x) = Σ_k e^{−iΩ_k t}(L⁽ᵏ⁾ + x·v·∇L⁽ᵏ⁾); the decay moves with the channels' positions only, its beats in the
+        // slots: −(i/2)·(Γ(t, x) − Γ(t, 0)) of the composed channels.
+        let (mut l, mut l0) = (Mat::zeros(N, N), Mat::zeros(N, N));
+        for part in &ch.components {
+            let ph = C64::cis(-node.beats()[part.slot] * t);
+            let mut p = part.value.clone();
+            l0.add_scaled(ph, &p);
+            for i in 0..3 {
+                if part.gradient[i].rows == N {
+                    p.add_scaled(C64::real(x * v[i]), &part.gradient[i]);
+                }
+            }
+            l.add_scaled(ph, &p);
         }
         let (now, _) = Mat::adjoint_mul(&l, &l);
-        let (then, _) = Mat::adjoint_mul(&part.value, &part.value);
+        let (then, _) = Mat::adjoint_mul(&l0, &l0);
         g.add_scaled(c(0.0, -0.5), &now);
         g.add_scaled(c(0.0, 0.5), &then);
         ls.push(l);
@@ -524,7 +546,7 @@ fn fold_maps_stops_early_and_books_k_against_k_plus_one() {
         assert!(f.errors.q_hat > 0.0, "{:?}", f.errors);
         // X_{k+1} taken, d_k booked: the true error Σ_{j≥k+1} d_j ≈ d_k·c/(1 − c) no more than it.
         eprintln!("maps {maps}: true/booked {:.4}, c {:.4}", frob / f.errors.map, f.errors.map_ratio);
-        assert!(frob <= f.errors.map / (1.0 - f.errors.map_ratio), "maps {maps}: the true error {frob:e} (max {truth:e}) over the booked {:e}", f.errors.map);
+        assert!(frob <= f.errors.map, "maps {maps}: the true error {frob:e} (max {truth:e}) over the booked {:e}", f.errors.map);
         before = f.errors.map;
         let mut draw = Draw(3);
         let probes = [draw.mat(N, true), draw.mat(N, true), draw.mat(N, true)];

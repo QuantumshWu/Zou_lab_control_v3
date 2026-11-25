@@ -4,23 +4,38 @@ use motion_core::units::GROUP;
 use motion_step::Fate;
 
 #[test]
-fn ladder_halves_from_half_the_run_and_takes_the_largest_stable_rung_within_the_prior() {
-    let l = ladder_by(64.0, 5.0, &|tau| tau < 9.0).unwrap();
-    assert_eq!(&l.rungs[..4], &[32.0, 16.0, 8.0, 4.0]);
+fn ladder_takes_the_largest_even_divisor_within_the_prior_and_the_edge_then_halves() {
+    // ω = 0.1: the first turn ends at τ = 10π ≈ 31.4; the prior 5.
+    let inside = |tau: f64| 0.1 * tau < std::f64::consts::PI;
+    let l = ladder_by(64.0, 5.0, &inside, 0.1).unwrap();
+    assert_eq!(l.rungs[l.first], 64.0 / 14.0, "L/(2n) with n = ⌈64/10⌉ = 7: the largest even divisor within the prior");
     for w in l.rungs.windows(2) {
         assert_eq!(w[1], w[0] / 2.0);
     }
     assert!(64.0 / l.rungs.last().unwrap() <= MOST_STEPS as f64);
-    // 8 is stable but its double 16 is not; 4 lies within the prior 5 and its double 8 is stable.
-    assert_eq!(l.rungs[l.first], 4.0);
     assert_eq!(l.onto(100.0), Some(l.first), "never above the first level");
-    assert_eq!(l.rungs[l.onto(3.0).unwrap()], 2.0);
-    assert_eq!(l.rungs[l.below(l.first).unwrap()], 2.0);
+    assert_eq!(l.rungs[l.onto(2.0).unwrap()], 64.0 / 56.0);
+    assert_eq!(l.below(l.first), Some(1));
 }
 
 #[test]
 fn ladder_refuses_when_unstable_to_the_bottom() {
-    assert!(ladder_by(1.0, f64::INFINITY, &|_| false).is_err());
+    assert!(ladder_by(1.0, f64::INFINITY, &|_| false, 1.0).is_err());
+}
+
+#[test]
+fn the_first_rung_is_never_past_the_edge_nor_above_half_the_run() {
+    // R1 at its own length: L = 1041.9 µs, no pattern (an infinite prior). The periodic test alone passes at L/2; the
+    // first turn, ωτ < π for the rung's double, keeps the rung inside the edge.
+    let stability = Stability { omega: 0.6, kick_curvature: 0.0 };
+    let l = ladder(1041.9, f64::INFINITY, &stability).unwrap();
+    let tau = l.rungs[l.first];
+    assert!(stable(1041.9 / 2.0, &stability), "the periodic test passes past the edge");
+    assert!(tau <= 1041.9 / 2.0 && 2.0 * tau * 0.6 < std::f64::consts::PI, "{tau}");
+    assert!(inside(tau, &stability) && inside(2.0 * tau, &stability));
+    let n = (1041.9 / (2.0 * tau)).round();
+    assert_eq!(1041.9 / (2.0 * n), tau, "an even divisor of the run");
+    assert!(!inside(2.0 * 1041.9 / (2.0 * (n - 1.0)), &stability), "the next larger even divisor is outside");
 }
 
 #[test]

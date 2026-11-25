@@ -110,7 +110,7 @@ impl Rs {
                     block: run.block,
                     offset,
                     z: plan.energy[col] + r.frequency,
-                    energy_slope: 0.0,
+                    energy_slope: plan.slope[col],
                     doppler: hm * k_abs,
                     drift,
                     wobble: wobble.clone(),

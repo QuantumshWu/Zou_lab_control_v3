@@ -56,7 +56,7 @@ fn the_slow_block_separates_and_the_start_lands_on_the_scouts_ground_block() {
     let (s, _) = slow(&b, b.order.len());
     let s = s.expect("the hand node separates on its ground-like pairs");
     // At rest without beats L̂̇ = 0: Ẋ = X¹ = 0.
-    assert!(parts::max_abs(&s.x1) < 1e-14);
+    assert!(s.x1.data.iter().all(|x| x.abs() < 1e-14));
     let frame = Frame { base: b, slow: Some(s) };
     let (st, _) = start::start(&frame, &ground_zero()).unwrap();
     let (full, _) = advance::lift(&frame, &st.rho, Some(&advance::graph(frame.slow.as_ref().unwrap(), 0.0, false)));
@@ -128,16 +128,6 @@ fn a_landing_on_the_slow_manifold_has_no_excess_photons() {
     bare[(0, 0)] = C64::ONE;
     let (l, _) = crate::Landing::at(&b.sector, s.fold.full.as_ref().unwrap(), &bare).unwrap();
     assert!(l.excess.is_finite() && l.error >= 0.0);
-}
-
-#[test]
-fn a_graph_moved_to_its_own_frame_is_itself() {
-    let b = hand_base(0.0);
-    let (s, _) = slow(&b, b.order.len());
-    let s = s.unwrap();
-    let (z, _) = frame::transfer_graph(&b, &s, &s.fold.x, &b, &s).unwrap();
-    let gap = z.data.iter().zip(&s.fold.x.data).map(|(a, b)| (*a - *b).abs()).fold(0.0, f64::max);
-    assert!(gap < 1e-10, "{gap}");
 }
 
 #[test]
