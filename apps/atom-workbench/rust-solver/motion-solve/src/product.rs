@@ -59,7 +59,7 @@ fn step_of(list: Option<&Vec<(Quantity, f64)>>, q: Quantity) -> f64 {
 }
 
 /// The ledger of the outputs (and the analysis times' outputs) and every look's need of trajectories (spec §4,
-/// `15_stats.md` §6). A quantity whose model error the selection did not measure is flagged `UNMEASURED`, never
+/// `15_stats.md` §6), and the stop's verdict over the looks a trajectory count can bring within (room > 0). A quantity whose model error the selection did not measure is flagged `UNMEASURED`, never
 /// booked as zero. Work: none counted beyond the estimates already paid for.
 pub(crate) fn ledger(
     schedule: &Schedule,
@@ -68,7 +68,7 @@ pub(crate) fn ledger(
     outputs: &[Outputs],
     analysis: &[Outputs],
     hbar_over_mass: f64,
-) -> (Ledger, Vec<f64>) {
+) -> (Ledger, Vec<f64>, Verdict) {
     let scales = Scales::of(photon_k2(runs), schedule.context.trap_frequencies, hbar_over_mass);
     let n = runs.len().max(1);
     let deviation = runs.iter().fold((0.0, 0.0), |a, (_, o)| (a.0 + o.deviation.0, a.1 + o.deviation.1));
@@ -116,6 +116,7 @@ pub(crate) fn ledger(
     let m = pending.len();
     let tail = two_sided_tail();
     let mut looks = Vec::with_capacity(m);
+    let mut chased = Vec::with_capacity(m);
     let mut needs = vec![unseen_count()];
     let mut unmeasured: Vec<&'static str> = Vec::new();
     for p in pending {
@@ -129,13 +130,20 @@ pub(crate) fn ledger(
         if room > 0.0 && s.is_finite() {
             needs.push(n as f64 * s * s / room);
         }
-        looks.push(Look {
+        let look = Look {
             output: p.output,
             quantity: p.quantity,
             account: Account { model: a, step: p.step, statistics: s, target: p.target },
             read: evidence(a, p.step, &p.estimate),
-        });
+        };
+        if room > 0.0 {
+            chased.push(look);
+        }
+        looks.push(look);
     }
+    // The stop's family: the looks trajectories can bring within (spec §4); one with A² + c² ≥ ε² is not chased, the
+    // full ledger flags it.
+    let stop = Ledger::new(chased).stop();
     let mut ledger = Ledger::new(looks);
     ledger.items = items(ledger.looks());
     ledger.items.extend(fast_items(fast_parts));
@@ -148,7 +156,7 @@ pub(crate) fn ledger(
             None => flag,
         });
     }
-    (ledger, needs)
+    (ledger, needs, stop)
 }
 
 /// The fast part's items (the old engine's "optical" items, `Outcome::fast_account`): each T's relative error, only
@@ -209,7 +217,7 @@ pub(crate) fn interim(
         return;
     }
     let (outs, _) = outputs(runner.setup, runner.schedule, runs);
-    let (ledger, _) = ledger(runner.schedule, accounting, runs, &outs, &[], runner.setup.hbar_over_mass);
+    let (ledger, _, _) = ledger(runner.schedule, accounting, runs, &outs, &[], runner.setup.hbar_over_mass);
     let solution = assemble(runner.setup, runner.schedule, assembly, runs, &outs, &ledger, tau);
     if let Some(s) = progress.next(solution, crate::observe::groups_of(runs)) {
         outbox.checkpoint(s, None);
@@ -250,8 +258,8 @@ pub(crate) fn product(
             work += w;
             analysis.push(o);
         }
-        let (ledger, needs) = ledger(schedule, &accounting, &runs, &outs, &analysis, setup.hbar_over_mass);
-        let stopped = ledger.stop() == Verdict::Within || runs.len() as u64 >= MOST_TRAJECTORIES;
+        let (ledger, needs, stop) = ledger(schedule, &accounting, &runs, &outs, &analysis, setup.hbar_over_mass);
+        let stopped = stop == Verdict::Within || runs.len() as u64 >= MOST_TRAJECTORIES;
         let size = if stopped { 0 } else { batch_size(runs.len(), &needs) };
         if size == 0 {
             return Ok((Run { runs, ledger, outputs: outs }, work));
