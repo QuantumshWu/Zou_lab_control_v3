@@ -40,6 +40,7 @@ pub use kinematics::Kinematics;
 mod buy;
 mod fit;
 mod read;
+mod purchase;
 mod lay;
 mod reach;
 

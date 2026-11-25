@@ -103,7 +103,7 @@ pub(crate) enum Refused {
 }
 
 /// The kinds a node's elements fall in.
-const KINDS: usize = 3;
+pub(crate) const KINDS: usize = 3;
 
 fn kind_of(target: TableTarget) -> usize {
     match target {
@@ -481,13 +481,16 @@ fn kinds(fold: &FoldPlan, node: &Node) -> [[f64; 2]; KINDS] {
     most
 }
 
-/// The node's strict interpolation bound per kind (spec §3.4): [values over most_value, gradients over most_gradient],
-/// the largest over each kind's groups. Work: per table and term 6.
-fn interpolation(fold: &FoldPlan, tables: &Tables, piece: usize, point: &Point, sc: &TableScratch, j_node: usize, most: &[[f64; 2]; KINDS], making: Making) -> [f64; 2] {
+/// The node's strict interpolation bound per kind (spec §3.4): [values over most_value, gradients over most_gradient,
+/// of the gradients the part through the values' bounds, the part through the slopes'], the largest over each kind's
+/// groups. Work: per table and term 6.
+fn interpolation(fold: &FoldPlan, tables: &Tables, piece: usize, point: &Point, sc: &TableScratch, j_node: usize, most: &[[f64; 2]; KINDS], making: Making) -> [f64; 4] {
     let p = &tables.pieces[piece];
     let counts = group_counts(fold);
     let mut ival: Vec<Vec<f64>> = counts.iter().map(|&c| vec![0.0; c]).collect();
     let mut igrad: Vec<Vec<f64>> = counts.iter().map(|&c| vec![0.0; c]).collect();
+    let mut ithrough: Vec<Vec<f64>> = counts.iter().map(|&c| vec![0.0; c]).collect();
+    let mut islope: Vec<Vec<f64>> = counts.iter().map(|&c| vec![0.0; c]).collect();
     let ds = point.grad_s.iter().map(|x| x.abs()).fold(0.0, f64::max);
     for (ti, t) in fold.tables.iter().enumerate() {
         let kind = kind_of(t.target);
@@ -516,16 +519,22 @@ fn interpolation(fold: &FoldPlan, tables: &Tables, piece: usize, point: &Point, 
             });
             let [e, ep] = p.bounds[ti * tables.held + j];
             ival[kind][g] += w_t * phi * psi * e;
-            igrad[kind][g] += w_t * ((dphi * psi + phi * dpsi) * e + phi * psi * ep * ds);
+            let (through, slope) = (w_t * (dphi * psi + phi * dpsi) * e, w_t * phi * psi * ep * ds);
+            igrad[kind][g] += through + slope;
+            ithrough[kind][g] += through;
+            islope[kind][g] += slope;
         }
     }
-    let mut out = [0.0f64; 2];
+    let mut out = [0.0f64; 4];
+    let top = |v: &Vec<f64>| v.iter().copied().fold(0.0, f64::max);
     for k in 0..KINDS {
         if most[k][0] > 0.0 {
-            out[0] = out[0].max(ival[k].iter().copied().fold(0.0, f64::max) / most[k][0]);
+            out[0] = out[0].max(top(&ival[k]) / most[k][0]);
         }
         if most[k][1] > 0.0 {
-            out[1] = out[1].max(igrad[k].iter().copied().fold(0.0, f64::max) / most[k][1]);
+            out[1] = out[1].max(top(&igrad[k]) / most[k][1]);
+            out[2] = out[2].max(top(&ithrough[k]) / most[k][1]);
+            out[3] = out[3].max(top(&islope[k]) / most[k][1]);
         }
     }
     out
@@ -564,9 +573,13 @@ pub(crate) enum TermsRule {
 pub(crate) struct Made {
     pub tail: [f64; 2],
     pub shifted: f64,
-    pub interpolation: [f64; 2],
+    /// The node's interpolation bound [values, gradients, gradients through the values, through the slopes].
+    pub interpolation: [f64; 4],
     pub terms: usize,
     pub beyond: bool,
+    /// The piece read and the kinds' largest [value, gradient] (generator, jump, lift).
+    pub piece: usize,
+    pub most: [[f64; 2]; KINDS],
 }
 
 /// D2–D12 (spec §8): the table node at the point into `node` (taken from the pool and started by the caller). Refused
@@ -696,7 +709,7 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     }
     work += node.finish_decay();
     node.work += work;
-    Ok(Made { tail, shifted, interpolation, terms: j, beyond })
+    Ok(Made { tail, shifted, interpolation, terms: j, beyond, piece, most })
 }
 
 #[cfg(test)]
@@ -772,4 +785,41 @@ mod tests {
         let mut sc = TableScratch::default();
         assert_eq!(node_into(&fold, &tables, &point(0.3, x), Making::default(), TermsRule::Exactly(2), &inputs, &mut sc, &mut node), Err(Refused::Below));
     }
+}
+
+/// The node's tails [rates at J, friction at J − 1] at any J, past the table's terms too (spec §2.4 `terms_for`: the
+/// tails are geometric in J), from the scratch a node at the point left (its norms, ρ, atom values, φ) and its kinds'
+/// largest. Work: Σ_z Σ_a 4 + Σ_t 4.
+pub(crate) fn tails_at(fold: &FoldPlan, point: &Point, sc: &TableScratch, j: usize, most: &[[f64; 2]; KINDS], making: Making) -> [f64; 2] {
+    let side = |n: usize| -> f64 {
+        let counts = group_counts(fold);
+        let mut grouped: Vec<Vec<f64>> = counts.iter().map(|&c| vec![0.0; c]).collect();
+        let power: Vec<f64> = fold
+            .amplitudes
+            .iter()
+            .enumerate()
+            .map(|(z, sum)| {
+                let f = sum.family as usize;
+                fold.families[f].atoms.iter().enumerate().fold(0.0, |acc, (i, &a)| {
+                    let x = sc.x[a as usize].0.abs() * sum.column_norms.get(i).copied().unwrap_or(0.0);
+                    let ra = shift_at(fold, point, f, i).abs() * sc.norms[z];
+                    if ra < 1.0 {
+                        acc + x * ra.powi(n as i32) / (1.0 - ra)
+                    } else {
+                        f64::INFINITY
+                    }
+                })
+            })
+            .collect();
+        for (ti, t) in fold.tables.iter().enumerate() {
+            let kind = kind_of(t.target);
+            let w_t = if kind == 1 { sc.weights.get(t.group as usize).copied().unwrap_or(1.0) } else { 1.0 };
+            grouped[kind][t.group as usize] += w_t * sc.scale[ti] * power[t.amplitude as usize];
+        }
+        (0..KINDS)
+            .filter(|&k| k != 2 || making.lift)
+            .map(|k| if most[k][0] > 0.0 { grouped[k].iter().copied().fold(0.0, f64::max) / most[k][0] } else { 0.0 })
+            .fold(0.0, f64::max)
+    };
+    [side(j), side(j.saturating_sub(1))]
 }
