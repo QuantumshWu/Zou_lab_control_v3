@@ -224,14 +224,14 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
     };
     let wanted = |s: &SegmentShape| s.target != TableTarget::Lift || making.lift;
     for (si, s) in plan.segments.iter().enumerate() {
+        // Laid zero once per length: every node writes each of its tables' elements for every k′ (the tables tile the
+        // segment), and the padding past them stays zero.
         let len = if wanted(s) { terms_of(s) * 2 * s.padded as usize } else { 0 };
-        for v in [&mut buf.f[si], &mut buf.fs[si]] {
-            v.clear();
-            v.resize(len, 0.0);
-        }
-        for v in buf.fi[si].iter_mut() {
-            v.clear();
-            v.resize(len, 0.0);
+        for v in [&mut buf.f[si], &mut buf.fs[si]].into_iter().chain(buf.fi[si].iter_mut()) {
+            if v.len() != len {
+                v.clear();
+                v.resize(len, 0.0);
+            }
         }
     }
     // ---- N3–N5 per block
@@ -359,27 +359,31 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
                 ea[ai] = c1;
                 dea[ai] = dde.map(|x| x.re);
             }
+            stage(18, &mut clock, work, &mut last);
             let mut inv = vec![C64::ZERO; d * nm];
             let mut fr: Vec<(Vec<f64>, Vec<f64>)> = Vec::new();
             let mut xr = vec![0.0; d * 4 * nm];
             let mut xi_ = vec![0.0; d * 4 * nm];
-            for ai in 0..cols {
-                for m in 0..mm {
-                    for k in 0..rz {
-                        let (q, gq) = psi[k * mm + m];
-                        for i in 0..d {
-                            let u = z.basis[k][i * cols + ai];
-                            if u == C64::ZERO {
-                                continue;
-                            }
+            // Each entry (i, (a, m)) sums its k in order (the loops over k outermost keep it): U_k's zeros skipped once.
+            for k in 0..rz {
+                let basis = &z.basis[k];
+                for i in 0..d {
+                    let row = i * 4 * nm;
+                    for ai in 0..cols {
+                        let u = basis[i * cols + ai];
+                        if u == C64::ZERO {
+                            continue;
+                        }
+                        for m in 0..mm {
+                            let (q, gq) = psi[k * mm + m];
                             let c = ai * mm + m;
                             let v0 = q * u;
-                            xr[i * 4 * nm + c] += v0.re;
-                            xi_[i * 4 * nm + c] += v0.im;
+                            xr[row + c] += v0.re;
+                            xi_[row + c] += v0.im;
                             for a in 0..3 {
                                 let v1 = gq[a] * u;
-                                xr[i * 4 * nm + (1 + a) * nm + c] += v1.re;
-                                xi_[i * 4 * nm + (1 + a) * nm + c] += v1.im;
+                                xr[row + (1 + a) * nm + c] += v1.re;
+                                xi_[row + (1 + a) * nm + c] += v1.im;
                             }
                         }
                     }

@@ -434,12 +434,25 @@ fn fold_point_pgc3d_time() {
     let (q_plan, _) = crate::fold::FoldPlan::draft(&scene, atoms.clone(), &frame, blocks, &reach);
     let q_layout = Arc::new(crate::structure::layout_of_plan(&q_plan, 8.0, &[], None));
     let mut q_node = crate::node::flat::Node::template(&q_layout);
+    // A scratch of its own: the scratch's lookups are laid for one plan (`FoldScratch`, per model).
+    let mut buf = crate::fold::FoldScratch::default();
     let work = crate::fold::point_into(&q_plan, &scene, r, kappa, 0.0, making, None, &mut buf, &mut q_node).unwrap();
     super::point::STAGES.with(|s| *s.borrow_mut() = [(0.0, 0.0); 20]);
     let t = std::time::Instant::now();
     for _ in 0..reps {
         crate::fold::point_into(&q_plan, &scene, r, kappa, 0.0, making, None, &mut buf, &mut q_node).unwrap();
     }
+    let staged = t.elapsed().as_secs_f64();
+    // The least of ten batches (the machine's other load only adds).
+    let mut least = f64::INFINITY;
+    for _ in 0..10 {
+        let t = std::time::Instant::now();
+        for _ in 0..20 {
+            crate::fold::point_into(&q_plan, &scene, r, kappa, 0.0, making, None, &mut buf, &mut q_node).unwrap();
+        }
+        least = least.min(t.elapsed().as_secs_f64() * 1e6 / 20.0);
+    }
+    eprintln!("POINT Q only least of ten batches: {least:.1} us per node");
     let mut n5 = 0usize;
     for tb in &q_plan.tables {
         let z = &q_plan.amplitudes[tb.amplitude as usize];
@@ -449,7 +462,7 @@ fn fold_point_pgc3d_time() {
         n5 += (tb.rows * tb.cols) as usize * rw * zf.rank as usize * zf.members as usize * d * 5;
     }
     eprintln!("POINT Q only N5 F products {:.3e}; families {:?}", n5 as f64, q_plan.families.iter().map(|f| (f.kind, f.atoms.len(), f.rank, f.members, f.sums.len())).collect::<Vec<_>>());
-    let names = ["N1-N2", "sandwich S^, G^_i", "Lambda = L V", "block tail", "N6 kernel", "N7 write + decay", "eig", "Delta G and set-up", "D and y", "S^y, G^_i y", "sum over members", "leg cgemm", "x build", "W [x, dx] cgemm", "sum_m |y_m|", "|Lambda| |y| (x_W)", "N8", "F copy"];
+    let names = ["N1-N2", "sandwich S^, G^_i", "Lambda = L V", "block tail", "N6 kernel", "N7 write + decay", "eig", "Delta G and set-up", "D and y", "S^y, G^_i y", "sum over members", "leg cgemm", "x build", "W [x, dx] cgemm", "sum_m |y_m|", "|Lambda| |y| (x_W)", "N8", "F copy", "per-z set-up"];
     super::point::STAGES.with(|s| for (k, (time, w)) in s.borrow().iter().enumerate().take(names.len()) { eprintln!("POINT stage {k:2} {:<22}: {:6.1} us, work {:.3e}", names[k], time * 1e6 / reps as f64, w / reps as f64); });
     // A digest of every number the node gives (FNV-1a over the bits): equal digests, equal nodes bit for bit.
     let mut digest = 0xcbf29ce484222325_u64;
@@ -471,7 +484,7 @@ fn fold_point_pgc3d_time() {
     eat(q_node.deviation[0]);
     eat(q_node.deviation[1]);
     eprintln!("POINT digest {digest:016x}");
-    eprintln!("POINT Q only: {:.1} us per node; work {:.3e}; elements per order {}; segments {}", t.elapsed().as_secs_f64() * 1e6 / reps as f64, work.0, q_plan.elements_per_order(), q_plan.segments.len());
+    eprintln!("POINT Q only: {:.1} us per node (the stages' batch); work {:.3e}; elements per order {}; segments {}", staged * 1e6 / reps as f64, work.0, q_plan.elements_per_order(), q_plan.segments.len());
     for i in 0..n {
         eprintln!("POINT diag {i}: new {:?} old {:?}", a[i * n + i], b[i * n + i]);
     }
