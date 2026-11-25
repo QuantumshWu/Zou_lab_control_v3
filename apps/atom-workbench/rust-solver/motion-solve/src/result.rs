@@ -1,17 +1,35 @@
 //! The result (spec `18_solve.md` §7; owner of "`Solution`、运行记录", `20_ownership.md` §1).
 //!
-//! - `Solution`'s fields as the contract (`..\contract.md` §2.2).
-//! - **The result's notes**: the model's range of validity (`01_principles.md` §1 item 4: the point particle runs
-//!   colder in the cooling directions; PLAN §4.2's table copied into the notes' documentation, nothing about it read,
-//!   computed or reported at run time) and the run record's items for the user (`20_ownership.md` §3).
-//! - **The run record** (`20_ownership.md` §3), each item with its reader, registered in
-//!   `crates/zlc-core/src/record_fields.json`: the dipole fit's residual; the drop tier's prefix, Y, D; the split; the
-//!   scout's top-ups; the recheck; the tables' shares, (J_r*, J_f*) and refusals; the photon classes' wave-number
-//!   spread; the slow set and the clusters; the selection's candidates with their accounts, work and outcome, and
-//!   every stage's time. Journal events (written when they happen): a node fell back to the whole sector; the model
-//!   choice changed; the failed trajectories' count and start times.
+//! - `Solution`'s fields as the contract (`..\contract.md` §2.2). Row 0 is the request's initial diagonal exactly; the
+//!   rows are the held atom's p = P/(1 − L); where every atom is lost from some output on, the rows, T and the
+//!   distributions keep the last held values and `classical` reads false (contract §2.2). The loss is the estimate,
+//!   carried non-decreasing (the true L never decreases, so the running maximum is no further from it).
+//! - **The result's notes** (`notes`): the model's range of validity (`01_principles.md` §1 item 4) and the run
+//!   record's items for the user (`20_ownership.md` §3). The range of validity, PLAN §4.2's table, belongs to the
+//!   notes' documentation and is not read, computed or reported at run time: the notes say it in one sentence.
+//! - **The run record** (`20_ownership.md` §3), one per run: the dipole fit's residual; the drop tier's prefix, Y, D;
+//!   the split; the scout's top-ups; the recheck; the tables' shares, (J_r*, J_f*) and refusals; the photon classes'
+//!   wave-number spread; the slow set and the clusters; the selection's candidates with their accounts, work and
+//!   outcome, and every stage's time. Journal events (written when they happen, `events`): the model choice changed
+//!   (the recheck); the failed trajectories' count and start times. ("A node fell back to the whole sector" is the
+//!   node's own event and reaches the run as the model's.) The adapter maps the record and the events to the
+//!   protocol's homes (`src/motion_adapter.rs`, registered in `record_fields.json` there).
+//! - **The distributions** (contract §2.2): at most `DISTRIBUTION_TIMES` outputs, t = 0 and the last among them, evenly
+//!   spread; per lab axis one grid symmetric about 0 holding every held atom of those outputs, its bins' centres,
+//!   ⌊√n⌋ bins made odd and three at least (n the fullest listed output's held atoms) -- for the display alone, no
+//!   estimate reads them. A listed output with no held atom carries the one before.
 
-use motion_stats::{Distributions, Ledger};
+use crate::looks::{relative_target, Scales};
+use crate::observe::{photon_k2, reading_at, Schedule};
+use crate::setup::Setup;
+use motion_core::units::{CLASSICAL, KT_PER_UK, MOST_TRAJECTORIES, POPULATION_TARGET, TEMPERATURE_TARGET};
+use motion_core::Vec3;
+use motion_stats::{Distributions, Ledger, Outputs, Quantity, Total};
+use motion_step::{Outcome, Trajectory};
+use std::f64::consts::TAU;
+
+/// The outputs the distributions are given at, at most (contract §3.4: 21, t = 0 and the last among them).
+pub(crate) const DISTRIBUTION_TIMES: usize = 21;
 
 /// A solve's result at every output time, per lab axis x, y, z (contract §2.2). Everything but the loss describes the
 /// atom still held.
@@ -54,6 +72,13 @@ pub struct Solution {
     /// The outputs the evidence puts beyond the target (`Ledger::beyond`).
     pub beyond: Vec<usize>,
     pub approximations: Ledger,
+    /// The ledger's totals as the UI shows them (spec intro): the rows and the loss absolute, T, the velocity and the
+    /// push relative.
+    pub totals: Shares,
+    /// The result's notes (Chinese, for the user): the range of validity and the run record's items (spec intro).
+    pub notes: Vec<String>,
+    /// The run record (the adapter's to persist, `20_ownership.md` §3).
+    pub record: RunRecord,
 }
 
 /// The run record (`20_ownership.md` §3), one per run (skeleton-added: its items' types are the owners').
@@ -67,12 +92,254 @@ pub struct RunRecord {
     pub split: Option<motion_model::SplitRecord>,
     /// The scout's top-ups (reader: the result's notes).
     pub top_ups: usize,
-    /// Whether the recheck ran (reader: the result's notes).
-    pub recheck: bool,
+    /// Whether the recheck ran, and the A before and after (reader: the result's notes).
+    pub recheck: Option<(Vec<motion_select::ModelErrors>, Vec<motion_select::ModelErrors>)>,
     /// The tables (reader: the result's notes).
     pub tables: Option<motion_model::TableRecord>,
     /// The photon classes' wave-number spreads (rad/µm) (reader: the result's notes).
     pub class_spreads: Vec<f64>,
+    /// The slow set P (model states) and the clusters (reader: the result's notes).
+    pub slow_set: Vec<usize>,
+    pub clusters: Vec<Vec<usize>>,
+    /// The selection's candidates: their explicit clusters, verdict and work (reader: the result's notes).
+    pub candidates: Vec<(Vec<usize>, String, f64)>,
     /// Every stage's time (ms) (reader: the result's notes).
     pub stage_times_ms: Vec<(String, f64)>,
+    /// The journal events, written when they happened (readers: the result's notes, the progress display).
+    pub events: Vec<String>,
 }
+
+/// The ledger's totals as shares (spec intro): per kind the look whose a-priori part √(A² + c²) takes the most of its
+/// target, the population absolute, the others relative -- the share of the target times `TEMPERATURE_TARGET`, the
+/// relative target of every one of them (`01_principles.md` §2), so a floored target reads as its share.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shares {
+    pub population: Total,
+    pub temperature: Total,
+    pub velocity: Total,
+    pub push: Total,
+}
+
+/// The totals of the looks (`Shares`).
+pub(crate) fn shares(looks: &[motion_stats::Look]) -> Shares {
+    let worst = |of: &dyn Fn(Quantity) -> bool| {
+        looks.iter().filter(|l| of(l.quantity)).map(|l| (l.account.model.hypot(l.account.step), l.account.target)).max_by(|a, b| (a.0 / a.1).total_cmp(&(b.0 / b.1)))
+    };
+    let relative = |w: Option<(f64, f64)>| w.map_or(Total { error: 0.0, target: TEMPERATURE_TARGET }, |(e, t)| Total { error: e / t * TEMPERATURE_TARGET, target: TEMPERATURE_TARGET });
+    Shares {
+        population: worst(&|q| matches!(q, Quantity::Row(_) | Quantity::Loss)).map_or(Total { error: 0.0, target: POPULATION_TARGET }, |(e, t)| Total { error: e, target: t }),
+        temperature: relative(worst(&|q| q == Quantity::Temperature)),
+        velocity: relative(worst(&|q| matches!(q, Quantity::Velocity(_)))),
+        push: relative(worst(&|q| matches!(q, Quantity::Push(_)))),
+    }
+}
+
+/// What the assembly takes beside the estimates (skeleton-added).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Assembly {
+    /// The method's description (Chinese).
+    pub method: String,
+    pub notes: Vec<String>,
+    pub record: RunRecord,
+}
+
+/// The listed outputs of the distributions (spec intro).
+pub(crate) fn listed(outputs: usize) -> Vec<usize> {
+    let last = outputs - 1;
+    let count = outputs.min(DISTRIBUTION_TIMES);
+    let mut l: Vec<usize> = (0..count).map(|i| ((i * last) as f64 / (count - 1).max(1) as f64).round() as usize).collect();
+    l.dedup();
+    l
+}
+
+/// The histograms of one coordinate (spec intro). `samples` per listed output the held atoms' values.
+pub(crate) fn histograms(samples: &[Vec<f64>], outputs: &[usize]) -> Distributions {
+    let reach = samples.iter().flatten().map(|x| x.abs()).fold(f64::MIN_POSITIVE, f64::max);
+    let most = samples.iter().map(Vec::len).max().unwrap_or(0);
+    let bins = ((most as f64).sqrt() as usize | 1).max(3);
+    let width = 2.0 * reach / bins as f64;
+    let middle = (bins / 2) as isize;
+    let grid: Vec<f64> = (0..bins).map(|i| (i as isize - middle) as f64 * width).collect();
+    let mut last: Vec<f64> = (0..bins).map(|i| if i as isize == middle { 1.0 } else { 0.0 }).collect();
+    let probabilities = samples
+        .iter()
+        .map(|s| {
+            if !s.is_empty() {
+                let mut counts = vec![0usize; bins];
+                for x in s {
+                    counts[((x / width).round() as isize + middle).clamp(0, bins as isize - 1) as usize] += 1;
+                }
+                last = counts.iter().map(|&c| c as f64 / s.len() as f64).collect();
+            }
+            last.clone()
+        })
+        .collect();
+    Distributions { grid, samples: outputs.to_vec(), probabilities }
+}
+
+/// The result of the runs (spec §7). Precondition: `outputs` the runs' at every output time; `ledger` their accounts.
+/// Guarantee: the contract's shapes; row 0 the request's diagonal; the loss non-decreasing. Work: none counted (the
+/// estimates are paid for).
+pub(crate) fn assemble(
+    setup: &Setup,
+    schedule: &Schedule,
+    assembly: &Assembly,
+    runs: &[(Trajectory, Outcome)],
+    outputs: &[Outputs],
+    ledger: &Ledger,
+    tau: f64,
+) -> Solution {
+    let n = outputs.len();
+    let omega = schedule.context.trap_frequencies;
+    let scales = Scales::of(photon_k2(runs), omega, setup.hbar_over_mass);
+    let initial = setup.initial();
+    let mut s = Solution {
+        populations: Vec::with_capacity(n),
+        estimated_errors: vec![0.0; n],
+        temperature_uk: Vec::with_capacity(n),
+        temperature_errors_uk: Vec::with_capacity(n),
+        temperature_total_uk: Vec::with_capacity(n),
+        temperature_total_errors_uk: Vec::with_capacity(n),
+        mean_velocity_mps: Vec::with_capacity(n),
+        mean_velocity_errors_mps: Vec::with_capacity(n),
+        mean_velocity_targets_mps: Vec::with_capacity(n),
+        push: Vec::with_capacity(n),
+        push_errors: Vec::with_capacity(n),
+        push_targets: Vec::with_capacity(n),
+        mean_occupation: Vec::with_capacity(n),
+        trap_frequency_khz: omega.map(|w| w * 1e3 / TAU),
+        loss_probability: Vec::with_capacity(n),
+        velocity: Default::default(),
+        position: Default::default(),
+        classical: Vec::with_capacity(n),
+        trajectories: runs.len() as u64,
+        time_step_us: tau,
+        method: assembly.method.clone(),
+        reason: None,
+        beyond: ledger.beyond(),
+        approximations: ledger.clone(),
+        totals: shares(ledger.looks()),
+        notes: assembly.notes.clone(),
+        record: assembly.record.clone(),
+    };
+    let (mut rows, mut t_axes, mut t_total, mut occupation, mut loss) = (initial.clone(), [0.0; 3], 0.0, [0.0; 3], 0.0_f64);
+    for (k, o) in outputs.iter().enumerate() {
+        let held = 1.0 - o.loss.value;
+        let any_held = held > 0.0 && o.temperature_total.is_some() || k == 0;
+        if k == 0 {
+            rows = initial.clone();
+        } else if held > 0.0 {
+            rows = o.rows.iter().map(|e| e.value / held).collect();
+        }
+        s.populations.push(rows.clone());
+        for a in 0..3 {
+            if let Some(e) = o.temperature[a] {
+                t_axes[a] = e.value;
+            }
+            if let Some(x) = o.occupation[a] {
+                occupation[a] = x;
+            }
+        }
+        if let Some(e) = o.temperature_total {
+            t_total = e.value;
+        }
+        s.temperature_uk.push(t_axes);
+        s.temperature_errors_uk.push(o.temperature.map(|e| e.and_then(|e| e.se)));
+        s.temperature_total_uk.push(t_total);
+        s.temperature_total_errors_uk.push(o.temperature_total.and_then(|e| e.se));
+        s.mean_velocity_mps.push(o.velocity.map(|e| e.map_or(0.0, |e| e.value)));
+        s.mean_velocity_errors_mps.push(o.velocity.map(|e| e.and_then(|e| e.se)));
+        s.mean_velocity_targets_mps.push(o.velocity.map(|e| e.map(|e| relative_target(e.value, scales.v_sc))));
+        s.push.push(o.push.map(|e| e.map(|e| e.value)));
+        s.push_errors.push(o.push.map(|e| e.and_then(|e| e.se)));
+        let h = schedule.halves[k];
+        s.push_targets.push([0, 1, 2].map(|a| o.push[a].map(|e| relative_target(e.value, scales.v_sc / h[a]))));
+        s.mean_occupation.push(occupation);
+        loss = loss.max(o.loss.value);
+        s.loss_probability.push(loss);
+        s.classical.push([0, 1, 2].map(|a| any_held && t_axes[a] * KT_PER_UK >= CLASSICAL * omega[a]));
+    }
+    for look in ledger.looks() {
+        if matches!(look.quantity, Quantity::Row(_) | Quantity::Loss) && look.output < n {
+            s.estimated_errors[look.output] = s.estimated_errors[look.output].max(look.account.total());
+        }
+    }
+    s.reason = reason(ledger, &s.beyond, schedule, runs.len() as u64);
+
+    // The distributions at the listed outputs.
+    let list = listed(n);
+    let mut velocity: [Vec<Vec<f64>>; 3] = Default::default();
+    let mut position: [Vec<Vec<f64>>; 3] = Default::default();
+    for &k in &list {
+        let t = schedule.times[k];
+        let held: Vec<(Vec3, Vec3)> = runs
+            .iter()
+            .filter_map(|(tr, o)| {
+                if t == 0.0 {
+                    Some((tr.start.r, tr.start.kappa))
+                } else {
+                    reading_at(o, t).filter(|r| r.held).map(|r| (r.r, r.kappa))
+                }
+            })
+            .collect();
+        for a in 0..3 {
+            velocity[a].push(held.iter().map(|(_, kappa)| setup.hbar_over_mass * kappa[a]).collect());
+            position[a].push(held.iter().map(|(r, _)| r[a]).collect());
+        }
+    }
+    s.velocity = [0, 1, 2].map(|a| histograms(&velocity[a], &list));
+    s.position = [0, 1, 2].map(|a| histograms(&position[a], &list));
+    s
+}
+
+/// The worst output's reason (Chinese) where the evidence puts an output beyond the target (contract §2.3).
+fn reason(ledger: &Ledger, beyond: &[usize], schedule: &Schedule, trajectories: u64) -> Option<String> {
+    if beyond.is_empty() {
+        return None;
+    }
+    let worst = ledger.looks().iter().filter(|l| beyond.contains(&l.output)).max_by(|a, b| {
+        (a.account.total() / a.account.target).total_cmp(&(b.account.total() / b.account.target))
+    })?;
+    let ratio = worst.account.total() / worst.account.target;
+    let t = schedule.times[worst.output];
+    if trajectories >= MOST_TRAJECTORIES {
+        Some(format!("统计误差为目标的 {ratio:.2} 倍：轨迹数已达上限 {MOST_TRAJECTORIES}（最坏在 t = {t} µs）"))
+    } else {
+        let what = match worst.quantity {
+            Quantity::Row(_) | Quantity::Loss => format!("布居误差为目标（{POPULATION_TARGET}）的 {ratio:.2} 倍"),
+            Quantity::Temperature => format!("温度误差为目标的 {ratio:.2} 倍"),
+            Quantity::Push(_) => format!("推力误差为目标的 {ratio:.2} 倍"),
+            Quantity::Velocity(_) => format!("平均速度误差为目标的 {ratio:.2} 倍"),
+        };
+        Some(format!("t = {t} µs 估计误差超出目标：{what}"))
+    }
+}
+
+/// The result's notes (spec intro): the range of validity, then the run record's items for the user.
+pub(crate) fn notes(record: &RunRecord) -> Vec<String> {
+    let mut notes = vec!["点粒子模型：在冷却方向上温度会偏低（量级见文档的适用范围表）。t = 0 显示的是初始系综的动能温度。".to_string()];
+    notes.push(format!("偶极基拟合残差 {:.1e}", record.dipole_residual));
+    if let Some((prefix, y, d)) = &record.dropped {
+        notes.push(format!("删去的拍：{} 个，Y = {y:.3e}，界 D = {d:.3e}", prefix.len()));
+    }
+    if let Some(split) = &record.split {
+        notes.push(format!("拆块：最小 κ_split/κ_max = {:.3}", split.least_ratio));
+    }
+    if record.top_ups > 0 {
+        notes.push(format!("侦察补跑 {} 条轨迹", record.top_ups));
+    }
+    if record.recheck.is_some() {
+        notes.push("做了复判：在先导的轨迹上重算了模型误差".to_string());
+    }
+    if let Some(t) = &record.tables {
+        notes.push(format!("节点表：份额 ({:.2e}, {:.2e})，项数 ({}, {})，表拒 {} 次", t.shares.0, t.shares.1, t.terms.0, t.terms.1, t.refused));
+    }
+    notes.push(format!("慢集 {} 个态，{} 个能级簇", record.slow_set.len(), record.clusters.len()));
+    for e in &record.events {
+        notes.push(e.clone());
+    }
+    notes
+}
+
+#[cfg(test)]
+mod tests;

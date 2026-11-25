@@ -1,0 +1,191 @@
+//! The run's schedule and the readings as the estimators take them (skeleton-added file: `18_solve.md` §2–§4 read
+//! the outputs on every level; the window table and the conversion of `motion_step::Reading` to
+//! `motion_stats::Observation` live here, the estimators themselves in `motion_stats::estimate`).
+//!
+//! - **The windows** (`15_stats.md` §2.1): per output t_k and lab axis a, half a trap period of the reported trap's
+//!   axis frequency ω_a on either side, cut at t = 0 so that it stays centred: h = min(π/ω_a, t_k); the origin of the
+//!   time powers the output itself; the degree `motion_stats::shape_degree(ω_a·h)`.
+//! - **The run's end**: the last output plus its longest half window, so that every window closes inside the run:
+//!   end = t_last + min(max_a π/ω_a, t_last).
+//! - **The checkpoints' spacing** (`14_step.md` §10): the largest end/2^j at or below a quarter of the shortest
+//!   window (one period of the fastest axis).
+//! - **t = 0** shows the initial ensemble (`15_stats.md` §1): its rows the request's diagonal, its windows the instant
+//!   at the start -- the integrals of the constant initial κ over a unit span, degree 0 -- so T there is the
+//!   ensemble's kinetic temperature and no push is read.
+//! - **Counting** (`15_stats.md` §2.3): a trajectory counts at an output where it has a result there, held or lost; a
+//!   lost one before the output is lost there; unresolved and failed ones are uncounted after they ended.
+
+use crate::setup::Setup;
+use motion_atom::Trap;
+use motion_core::units::GROUP;
+use motion_core::{Vec3, Work};
+use motion_stats::{estimate, shape_degree, AxisWindow, Context, Observation, Outputs, Status};
+use motion_step::{Fate, Outcome, Reads, Reading, Trajectory, Window};
+use std::f64::consts::PI;
+
+/// The output times, their windows, the run's end and the checkpoints' spacing (spec intro).
+#[derive(Clone, Debug)]
+pub(crate) struct Schedule {
+    /// The request's output times (µs), t₀ = 0.
+    pub times: Vec<f64>,
+    /// Per output and lab axis the window's half width h (µs).
+    pub halves: Vec<[f64; 3]>,
+    /// The run's end (µs).
+    pub end: f64,
+    /// The shortest window (µs): one period of the fastest lab axis.
+    pub window: f64,
+    /// The checkpoints' spacing (µs).
+    pub spacing: f64,
+    /// The reading times: every output after t = 0.
+    pub stops: Vec<f64>,
+    /// The window table.
+    pub reads: Reads,
+    /// The estimators' context: ħ/m and the reported trap's lab-axis frequencies.
+    pub context: Context,
+}
+
+impl Schedule {
+    /// The schedule of the output times on the reported trap (spec intro). Precondition: times from 0, ascending,
+    /// at least two; the trap's frequencies positive. Work: none counted (set-up).
+    pub fn new(times: &[f64], reported: &Trap, hbar_over_mass: f64) -> Schedule {
+        let omega = reported.frequencies;
+        let last = *times.last().expect("at least two output times");
+        let halves: Vec<[f64; 3]> = times.iter().map(|&t| omega.map(|w| (PI / w).min(t))).collect();
+        let longest = omega.iter().fold(0.0_f64, |m, &w| m.max(PI / w));
+        let end = last + longest.min(last);
+        let window = 2.0 * PI / omega.iter().fold(0.0_f64, |m, &w| m.max(w));
+        let mut spacing = end;
+        while spacing > window / 4.0 {
+            spacing *= 0.5;
+        }
+        let stops: Vec<f64> = times.iter().copied().filter(|&t| t > 0.0).collect();
+        let mut windows = Vec::new();
+        for (k, &t) in times.iter().enumerate() {
+            if t > 0.0 {
+                for axis in 0..3 {
+                    let h = halves[k][axis];
+                    windows.push(Window { at: t, axis, lower: t - h, upper: t + h, origin: t, degree: shape_degree(omega[axis] * h) });
+                }
+            }
+        }
+        Schedule {
+            times: times.to_vec(),
+            halves,
+            end,
+            window,
+            spacing,
+            stops,
+            reads: Reads { windows },
+            context: Context { hbar_over_mass, trap_frequencies: omega },
+        }
+    }
+}
+
+/// The group of a trajectory number.
+pub(crate) fn group_of(trajectory: u64) -> usize {
+    (trajectory / GROUP as u64) as usize
+}
+
+/// The observation of one trajectory at the output k (spec intro, # Counting).
+/// `initial` the request's diagonal (32), the rows at t = 0.
+pub(crate) fn observation(initial: &[f64], schedule: &Schedule, run: &(Trajectory, Outcome), k: usize) -> Observation {
+    let (trajectory, outcome) = run;
+    let group = group_of(trajectory.start.trajectory);
+    let t = schedule.times[k];
+    if t == 0.0 {
+        return at_start(initial, trajectory, group);
+    }
+    match reading_at(outcome, t) {
+        Some(r) => from_reading(r, group),
+        None => {
+            let status = match outcome.fate {
+                Fate::Lost { t: lost } if lost <= t => Status::Lost,
+                _ => Status::Uncounted,
+            };
+            Observation { group, status, rows: vec![], r: [0.0; 3], kappa: [0.0; 3], windows: [None, None, None] }
+        }
+    }
+}
+
+/// The observation of a reading (replayed ones too).
+pub(crate) fn from_reading(r: &Reading, group: usize) -> Observation {
+    let status = if r.held { Status::Held } else { Status::Lost };
+    Observation { group, status, rows: r.rows.clone(), r: r.r, kappa: r.kappa, windows: r.windows.clone() }
+}
+
+/// The reading of an outcome at the time t, where the trajectory reached it.
+pub(crate) fn reading_at(outcome: &Outcome, t: f64) -> Option<&Reading> {
+    outcome.readings.binary_search_by(|r| r.t.total_cmp(&t)).ok().map(|i| &outcome.readings[i])
+}
+
+/// t = 0: the request's diagonal and the instant window of the initial κ (spec intro).
+fn at_start(initial: &[f64], trajectory: &Trajectory, group: usize) -> Observation {
+    let rows = initial.to_vec();
+    let kappa = trajectory.start.kappa;
+    let instant = |k: f64| Some(AxisWindow { lower: 0.0, origin: 0.0, one: 1.0, kappa: k, kappa2: k * k, moments: vec![k] });
+    Observation { group, status: Status::Held, rows, r: trajectory.start.r, kappa, windows: [instant(kappa[0]), instant(kappa[1]), instant(kappa[2])] }
+}
+
+/// The groups the runs read: the distinct groups of their trajectories.
+pub(crate) fn groups_of(runs: &[(Trajectory, Outcome)]) -> usize {
+    let mut groups: Vec<usize> = runs.iter().map(|(t, _)| group_of(t.start.trajectory)).collect();
+    groups.sort_unstable();
+    groups.dedup();
+    groups.len()
+}
+
+/// Every output from the runs (spec intro): one `motion_stats::estimate` per output time. Work: the estimators'.
+pub(crate) fn outputs(setup: &Setup, schedule: &Schedule, runs: &[(Trajectory, Outcome)]) -> (Vec<Outputs>, Work) {
+    let groups = groups_of(runs);
+    let initial = setup.initial();
+    let mut work = Work::default();
+    let mut all = Vec::with_capacity(schedule.times.len());
+    for (k, &t) in schedule.times.iter().enumerate() {
+        let observations: Vec<Observation> = runs.iter().map(|run| observation(&initial, schedule, run, k)).collect();
+        let (o, w) = estimate(t, &observations, groups, &schedule.context);
+        work += w;
+        all.push(o);
+    }
+    (all, work)
+}
+
+/// The mean emitted photon k² over the runs' jumps (rad²/µm²), none without a jump (`01_principles.md` §2, T_sc).
+pub(crate) fn photon_k2(runs: &[(Trajectory, Outcome)]) -> Option<f64> {
+    let jumps: u64 = runs.iter().map(|(_, o)| o.jumps).sum();
+    let sum: f64 = runs.iter().map(|(_, o)| o.photon_k2).sum();
+    (jumps > 0).then(|| sum / jumps as f64)
+}
+
+/// The time a trajectory ran (µs): to its end, or to where it ended.
+pub(crate) fn time_run(trajectory: &Trajectory, outcome: &Outcome) -> f64 {
+    match outcome.fate {
+        Fate::Held => trajectory.end,
+        Fate::Lost { t } | Fate::Unresolved { t } | Fate::Failed { t, .. } => t,
+    }
+}
+
+/// The root-mean-square κ per lab axis over the held readings of the runs (1/µm): the walked momenta of the tables'
+/// four sample points (`13_node.md` §2.3).
+pub(crate) fn rms_kappa<'a>(kappas: impl Iterator<Item = &'a Vec3>) -> Vec3 {
+    let (mut sum, mut n) = ([0.0; 3], 0usize);
+    for k in kappas {
+        for a in 0..3 {
+            sum[a] += k[a] * k[a];
+        }
+        n += 1;
+    }
+    if n == 0 {
+        return [0.0; 3];
+    }
+    sum.map(|s| (s / n as f64).sqrt())
+}
+
+/// The four sample points of the tables: the three components together, the four independent sign choices
+/// (`13_node.md` §2.3).
+pub(crate) fn samples(rms: Vec3) -> [Vec3; 4] {
+    let [x, y, z] = rms;
+    [[x, y, z], [x, y, -z], [x, -y, z], [-x, y, z]]
+}
+
+#[cfg(test)]
+mod tests;
