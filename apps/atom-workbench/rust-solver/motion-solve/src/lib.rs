@@ -35,7 +35,7 @@ use messages::{Clock, Outbox};
 use motion_atom::Request;
 use motion_core::units::SEED;
 use motion_core::{Mat, Vec3, C64};
-use motion_model::{decompose, nodes_made, riccati, Model, Node, Retained};
+use motion_model::{decompose, nodes_made, riccati, Class, Model, Node, Retained};
 use motion_select::{paths, recheck, select, Chain, Choice, Judgement};
 use motion_stats::draw_group;
 use motion_step::{Fate, Outcome, Trajectory};
@@ -104,10 +104,10 @@ fn key(request: &Request) -> String {
 /// τ_mem of a node for the split's second-order prior (`12_structure_fold.md` §6.4): the node's exact fold read by
 /// the selection's one `paths::memory`. `riccati::Sector::of` takes the decomposition of the node's generator at its
 /// own time, the beat slots composed, Ĝ(t) = Σ_k Ĝ_k·e^{−iΩ_k t} (Ω_k the node's `beats()`, the rest slot at 0, the
-/// sector's own convention); it is decomposed on one block, the node carrying no block partition of its own (the
-/// structure's exact blocks are not at hand inside `Model::build`, which calls this), and the sector's ground-like
-/// pairs are the slow set. Where the fold cannot be made or the sectors do not separate, no memory is read: infinite.
-fn memory(node: &Node) -> f64 {
+/// sector's own convention); it is decomposed on the structure's exact blocks `Model::build` hands in, and the
+/// sector's ground-like pairs are the slow set. Where the fold cannot be made or the sectors do not separate, no memory
+/// is read: infinite. (Until the selection's own `paths::memory_at` is public, which this then calls.)
+fn memory(node: &Node, blocks: &[Vec<usize>], _classes: &[Class]) -> f64 {
     let n = node.dimension();
     let mut generator = Mat::zeros(n, n);
     for (k, &omega) in node.beats().iter().enumerate() {
@@ -116,8 +116,7 @@ fn memory(node: &Node) -> f64 {
             *e = e.mul_add(*x, phase);
         }
     }
-    let all: Vec<usize> = (0..n).collect();
-    let Ok((eig, _)) = decompose(&generator, &[all]) else { return f64::INFINITY };
+    let Ok((eig, _)) = decompose(&generator, blocks) else { return f64::INFINITY };
     let Ok((sector, _)) = riccati::Sector::of(node, &eig, node.t) else { return f64::INFINITY };
     let slow: Vec<usize> = (0..sector.dimension).filter(|&i| sector.ground_like[i]).collect();
     match riccati::fold(&sector, &slow) {
@@ -147,18 +146,14 @@ fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution, String> {
     record.clusters = setup.atom.clusters.iter().map(|c| c.states.clone()).collect();
     let chain = Chain::of(&setup.atom);
     let duration = *request.times_us.last().unwrap();
-    let build = |p: &Retained, at: &[Vec3; 4], errors: Option<&[(f64, f64, bool)]>| -> Result<Model, String> {
-        Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), p.clone(), at, errors, duration, &memory).map(|(m, _)| m)
+    let build = |p: &Retained, errors: Option<&[(f64, f64, bool)]>| -> Result<Model, String> {
+        Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), p.clone(), errors, duration, &memory).map(|(m, _)| m)
     };
 
-    // G's tables are bought on the momenta the scout's starts walk first (`13_node.md` §2.3).
-    let components = setup.components();
-    let starts: Vec<Vec3> = (0..scout::SCOUT_GROUPS as u64)
-        .map(|g| draw_group(SEED, g, &components, request.temperature_uk, setup.hbar_over_mass).0[0].kappa)
-        .collect();
-    let first_samples = samples(rms_kappa(starts.iter()));
+    // The scout's model buys no tables: they are bought on the nodes the trajectories walked before (`13_node.md`
+    // §2.3), the scout's; its trajectories, the selection's paths, stay on the point fold they ran on.
     let mut level = 0;
-    let mut scout_model = build(&chain.models[0], &first_samples, None)?;
+    let mut scout_model = build(&chain.models[0], None)?;
     let (reported, _) = setup.reported(&scout_model)?;
     let schedule = Schedule::new(&request.times_us, &reported, setup.hbar_over_mass);
     let (ladder, _) = scout::ladder_of(&setup, &schedule)?;
@@ -172,7 +167,7 @@ fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution, String> {
         if scout::ran_away(&scouted.0.runs) && level + 1 < chain.models.len() {
             level += 1;
             outbox.stage(Stage::Model);
-            scout_model = build(&chain.models[level], &first_samples, None)?;
+            scout_model = build(&chain.models[level], None)?;
             continue;
         }
         break scouted;
@@ -181,6 +176,14 @@ fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution, String> {
     record.stage_times_ms.push(("侦察".into(), ms(t0)));
     record.stage_work.push(("侦察".into(), scout_work.0));
     let walked = samples(rms_kappa(scouted.runs.iter().flat_map(|(_, o)| o.readings.iter().filter(|r| r.held).map(|r| &r.kappa))));
+    // The tables' low end: the least tweezer intensity the scout's nodes reached (`Plan::buy_over`). The trajectories'
+    // record of it is still to come (step); until then the whole [0, 1].
+    let low = 0.0;
+    // A model with its tables bought on the scout's walk (`Model::buy_tables`).
+    let tabled = |mut model: Model| -> Result<Model, String> {
+        model.buy_tables(&walked, low)?;
+        Ok(model)
+    };
     let chain = Chain { models: chain.models[level..].to_vec() };
 
     let mut exclude: Vec<Retained> = Vec::new();
@@ -193,7 +196,7 @@ fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution, String> {
             (Some(c), true) => c.clone(),
             _ => {
                 outbox.restage(Stage::Select);
-                let candidate = |p: &Retained| build(p, &walked, None);
+                let candidate = |p: &Retained| tabled(build(p, None)?);
                 let (choice, w) = select(&mut scouted, &chain, &exclude, &candidate, &mut top_up, &mut scout_walks, &floors)?;
                 record.stage_work.push(("选态".into(), w.0));
                 choice
@@ -201,12 +204,8 @@ fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution, String> {
         };
         record.stage_times_ms.push(("选态".into(), ms(t1)));
         let errors = drop_readings(&choice, &setup, &schedule, &scouted.runs);
-        let model = if &choice.p == scout_model.retained() {
-            scout_model.clone()
-        } else {
-            outbox.stage(Stage::Model);
-            build(&choice.p, &walked, Some(&errors))?
-        };
+        outbox.stage(Stage::Model);
+        let model = tabled(build(&choice.p, Some(&errors))?)?;
         let t2 = Instant::now();
         let (settled, w) = pilot::pilot(&runner, &model, &ladder, &scouted, &choice, &mut outbox)?;
         record.stage_times_ms.push(("先导".into(), ms(t2)));
