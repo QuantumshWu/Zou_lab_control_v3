@@ -183,7 +183,6 @@ impl Tabled for Toy {
 /// The purchase covers [0, 1] with pieces end to end, chooses a pair of the candidates, and every held piece's
 /// interpolants agree with the exact fixed matrices within the laying share times ‖R‖^{J+1}.
 #[test]
-#[ignore = "waits for motion-core::Lu, Mat::norm2, Chebyshev, C64 arithmetic"]
 fn tables_buy_lays_pieces_within_share() {
     let toy = Toy::new();
     let reach = Reach { kappa_escape: 1.0, boxes: Vec::new() };
@@ -215,7 +214,6 @@ fn tables_buy_lays_pieces_within_share() {
 /// A table node agrees with the point fold's (the same contraction on the exact fixed matrices, many terms) within
 /// its own deviation, relative to the class's largest element.
 #[test]
-#[ignore = "waits for motion-core::Lu, Mat::norm2, Chebyshev, C64 arithmetic"]
 fn tables_node_within_its_deviation() {
     let toy = Toy::new();
     let reach = Reach { kappa_escape: 1.0, boxes: Vec::new() };
@@ -234,7 +232,6 @@ fn tables_node_within_its_deviation() {
 
 /// The reach's boxes cover [0, 1] and every amplitude bound holds the exact |R(s)·X| at points of its box.
 #[test]
-#[ignore = "waits for motion-core::Lu, C64 arithmetic"]
 fn tables_reach_bounds_amplitudes() {
     let toy = Toy::new();
     let (reach, _) = reach_with(&toy, 1.0).unwrap();
