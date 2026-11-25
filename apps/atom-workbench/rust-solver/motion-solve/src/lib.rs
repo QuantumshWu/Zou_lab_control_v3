@@ -145,8 +145,9 @@ fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution, String> {
     record.dipole_residual = setup.atom.dipole_residual;
     record.clusters = setup.atom.clusters.iter().map(|c| c.states.clone()).collect();
     let chain = Chain::of(&setup.atom);
-    let build = |p: &Retained, at: &[Vec3; 4], errors: Option<&[f64]>| -> Result<Model, String> {
-        Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), p.clone(), at, errors, &memory).map(|(m, _)| m)
+    let duration = *request.times_us.last().unwrap();
+    let build = |p: &Retained, at: &[Vec3; 4], errors: Option<&[(f64, f64, bool)]>| -> Result<Model, String> {
+        Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), p.clone(), at, errors, duration, &memory).map(|(m, _)| m)
     };
 
     // G's tables are bought on the momenta the scout's starts walk first (`13_node.md` §2.3).
@@ -195,7 +196,7 @@ fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution, String> {
             }
         };
         record.stage_times_ms.push(("选态".into(), ms(t1)));
-        let errors: Vec<f64> = choice.at(*request.times_us.last().unwrap()).entries.iter().map(|(_, a, e)| a + e).collect();
+        let errors = drop_readings(&choice, &setup, &schedule, &scouted.runs);
         let model = if &choice.p == scout_model.retained() {
             scout_model.clone()
         } else {
@@ -225,6 +226,7 @@ fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution, String> {
 
     record.dropped = Some((model.structure().dropped_bound.prefix.clone(), model.structure().dropped_bound.y, model.structure().dropped_bound.distance(schedule.end)));
     record.split = Some(model.split().record.clone());
+    record.tables = model.tables().map(|plan| plan.record());
     record.class_spreads = model.classes().iter().map(|c| c.spread).collect();
     record.slow_set = choice.p.states.clone();
     record.candidates = choice.record.iter().map(|(c, j, w)| (c.clusters.clone(), format!("{j:?}"), w.0)).collect();
@@ -248,6 +250,30 @@ fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution, String> {
     let mut solution = assemble(&setup, &schedule, &assembly, &run.runs, &run.outputs, &run.ledger, settled.tau);
     solution.method = format!("{}；{} 条轨迹", solution.method, solution.trajectories);
     Ok(solution)
+}
+
+/// The drop tier's readings (`DropBound::choose`): per quantity under a target at the last output, (its target E,
+/// the selection's A, whether it is the temperature), A and E in one unit -- the temperature's as shares of T, its
+/// target δT/T and A/T. The targets are read on the scout's trajectories at the last output (the estimates there, the
+/// floors by `looks::Scales`); a quantity the selection gives no A for is left out, its error not measured (the ledger
+/// flags it). Work: the scout outputs' estimates, not counted into a decision.
+fn drop_readings(choice: &Choice, setup: &Setup, schedule: &Schedule, scout_runs: &[(Trajectory, Outcome)]) -> Vec<(f64, f64, bool)> {
+    let k = schedule.times.len() - 1;
+    let (outs, _) = observe::outputs(setup, schedule, scout_runs);
+    let scales = looks::Scales::of(observe::photon_k2(scout_runs), schedule.context.trap_frequencies, setup.hbar_over_mass);
+    let errors = choice.at(schedule.times[k]);
+    let mut readings = Vec::new();
+    for (q, e, target) in looks::quantities(&outs[k], schedule.halves[k], &scales) {
+        let Some(a) = looks::model_error(&errors, q) else { continue };
+        if q == motion_stats::Quantity::Temperature {
+            if e.value > 0.0 {
+                readings.push((target / e.value, a / e.value, true));
+            }
+        } else {
+            readings.push((target, a, false));
+        }
+    }
+    readings
 }
 
 /// The refusal where every trajectory failed before the first output after t = 0 (`18_solve.md` §5), with the
