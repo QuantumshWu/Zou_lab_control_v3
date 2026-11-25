@@ -859,3 +859,39 @@ fn fold_point_table_road_holds() {
         }
     }
 }
+
+/// The table road's booking near a point of symmetry (round 12, item 4), with the table node's denominators (each
+/// class's largest modulus): per radius the largest booked term's class, numerator and denominator, and the measured
+/// difference of that class. Ignored: a look.
+#[test]
+#[ignore]
+fn fold_point_table_road_near_symmetry() {
+    let (scene, atom, tweezer, frame) = setup("tweezer-beam");
+    let atoms = crate::fold::Atoms::of(&scene, &atom, &tweezer, &frame, 1);
+    let blocks = crate::fold::FoldPlan::blocks(&atoms, &frame, &ground());
+    let reach = crate::tables::Reach { kappa_escape: 0.0, boxes: Vec::new() };
+    let (plan, _) = crate::fold::FoldPlan::draft(&scene, atoms, &frame, blocks, &reach);
+    let (tables, _) = crate::fold::SpectralTables::of(&plan, &atom);
+    let layout = Arc::new(crate::structure::layout_of_plan(&plan, 8.0, &[], None));
+    let making = crate::node::flat::Making::default();
+    let sn2 = layout.beats.len() * layout.n * layout.n;
+    let (mut on, mut whole) = (crate::fold::FoldScratch::default(), crate::fold::FoldScratch::default());
+    for x in [0.0, 1e-4, 1e-3, 1e-2, 1e-1, 0.3] {
+        let r = [x, 0.5 * x, -0.3 * x];
+        let (mut a, mut b) = (crate::node::flat::Node::template(&layout), crate::node::flat::Node::template(&layout));
+        crate::fold::point_into(&plan, Some(&tables), &scene, r, [2.0, -1.0, 0.5], 0.0, making, None, &mut on, &mut a).unwrap();
+        let (class, num, den) = super::point::SHIFTED.with(|c| c.get());
+        crate::fold::point_into(&plan, None, &scene, r, [2.0, -1.0, 0.5], 0.0, making, None, &mut whole, &mut b).unwrap();
+        let pick = |n: &crate::node::flat::Node| -> Vec<C64> {
+            match class {
+                0 => n.elements[..sn2].to_vec(),
+                1 => n.elements[sn2..4 * sn2].to_vec(),
+                2 => n.jump.clone(),
+                _ => n.jump_grad.iter().flat_map(|g| g.iter().copied()).collect(),
+            }
+        };
+        let (pa, pb) = (pick(&a), pick(&b));
+        let diff = pa.iter().zip(&pb).map(|(p, q)| (*p - *q).abs()).fold(0.0, f64::max);
+        eprintln!("NEAR r {r:?}: deviation {:.3e}; largest term class {class}: numerator {num:.3e}, denominator {den:.3e}, ratio {:.3e}; measured |difference| {diff:.3e} ({:.3e} of the denominator)", a.deviation()[0], num / den, diff / den);
+    }
+}

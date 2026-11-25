@@ -141,6 +141,11 @@ thread_local! {
     pub(crate) static STAGES: std::cell::RefCell<[(f64, f64); 20]> = const { std::cell::RefCell::new([(0.0, 0.0); 20]) };
 }
 #[cfg(test)]
+thread_local! {
+    /// The table road's largest booked term of the last node: (class, numerator, denominator) -- the tests' look.
+    pub(crate) static SHIFTED: std::cell::Cell<(usize, f64, f64)> = const { std::cell::Cell::new((0, 0.0, 0.0)) };
+}
+#[cfg(test)]
 fn stage(k: usize, clock: &mut std::time::Instant, work: Work, last: &mut f64) {
     let now = std::time::Instant::now();
     STAGES.with(|s| {
@@ -826,19 +831,30 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
     // The table road's shifted (spec §7.2 N8): its booked shifts over the class's largest value and gradient.
     let mut shifted = 0.0_f64;
     if spectra.is_some() {
-        // A gradient class's size is at least its rounding floor, n·u times its values' largest modulus times the
-        // largest wave number (at a point of symmetry the gradients are rounding alone).
-        let kmax = scene.light().field.beams().iter().map(|b| b.wave_number).fold(0.0, f64::max);
-        let floor = n as f64 * motion_core::units::UNIT_ROUNDOFF * kmax;
-        let most_hg = node.elements[sn2..4 * sn2].iter().map(|z| z.norm_sqr()).fold(0.0, f64::max).sqrt().max(floor * most_h);
-        let most_lg = node.jump_grad.iter().flat_map(|g| g.iter()).map(|z| z.norm_sqr()).fold(0.0, f64::max).sqrt().max(floor * most_l);
+        // The classes' largest moduli as the table node takes them (13 §3.2: one class per kind of node element, its
+        // gradients each a class of their own).
+        let most_hg = node.elements[sn2..4 * sn2].iter().map(|z| z.norm_sqr()).fold(0.0, f64::max).sqrt();
+        let most_lg = node.jump_grad.iter().flat_map(|g| g.iter()).map(|z| z.norm_sqr()).fold(0.0, f64::max).sqrt();
         let over = |x: f64, m: f64| if x == 0.0 { 0.0 } else if m > 0.0 { x / m } else { f64::INFINITY };
+        let mut worst = (0usize, 0.0_f64, 0.0_f64);
+        let mut note = |class: usize, x: f64, m: f64, shifted: &mut f64| {
+            let r = over(x, m);
+            if r > *shifted {
+                *shifted = r;
+                worst = (class, x, m);
+            }
+        };
         for &(e, g) in &shifted_h {
-            shifted = shifted.max(over(e, most_h)).max(over(g, most_hg));
+            note(0, e, most_h, &mut shifted);
+            note(1, g, most_hg, &mut shifted);
         }
         for (p, &(e, g)) in shifted_j.iter().enumerate() {
-            shifted = shifted.max(over(e * weights[p], most_l)).max(over(g * weights[p], most_lg));
+            note(2, e * weights[p], most_l, &mut shifted);
+            note(3, g * weights[p], most_lg, &mut shifted);
         }
+        #[cfg(test)]
+        SHIFTED.with(|c| c.set(worst));
+        let _ = worst;
         work += Work(2.0 * (shifted_h.len() + shifted_j.len()) as f64);
     }
     let x = plan.dropped + direct_h.max(direct_l) + folded + x_w + shifted;
