@@ -158,18 +158,25 @@ fn generator(plan: &FoldPlan, x: usize, s: f64) -> Mat {
     from_fn(d, d, |i, j| blk.b[i * d + j] + blk.s[i * d + j] * s)
 }
 
-/// A block's sample at s (impl-n fold_table.rs `sample`, l.359–480), of G₀(s) shaken by `shake`·max|G₀|·(ξ + iη)
-/// elementwise where `shake` > 0 (`shake`: the samples' accuracy measured). Err where the spectrum does not converge
-/// or the eigenpairs do not match the clusters' states.
+/// A block's sample at s (impl-n fold_table.rs `sample`, l.359–480). G₀(s) decomposed about its centre c = mean Re g_ii
+/// (round 17: the eigensolver's backward error u·‖G₀ − c‖, not u·‖G₀‖; the eigenvectors are those of G₀), that matrix
+/// shaken by `shake`·max|G₀ − c|·(ξ + iη) elementwise where `shake` > 0 (`accuracy`); the products of G₀ itself. Err
+/// where the spectrum does not converge or the eigenpairs do not match the clusters' states.
 pub(super) fn sample(plan: &FoldPlan, x: usize, clusters: &[TableCluster], s: f64, shake: f64) -> Result<(Vec<C64>, Work), String> {
     let blk = &plan.blocks[x];
     let d = blk.states.len();
     let d2 = d * d;
     let mut work = Work::default();
-    let mut g = generator(plan, x, s);
+    let g = generator(plan, x, s);
+    let mut e = g.clone();
+    let centre = (0..d).map(|i| g[(i, i)].re).sum::<f64>() / d as f64;
+    for i in 0..d {
+        e[(i, i)] -= C64::real(centre);
+    }
+    work += Work((2 * d) as f64);
+    let most = e.data.iter().map(|z| z.abs()).fold(0.0, f64::max);
     if shake > 0.0 {
-        let most = g.data.iter().map(|z| z.abs()).fold(0.0, f64::max);
-        for (k, z) in g.data.iter_mut().enumerate() {
+        for (k, z) in e.data.iter_mut().enumerate() {
             *z += C64::new(jitter(SHAKE_SEED, s, 2 * k as u64), jitter(SHAKE_SEED, s, 2 * k as u64 + 1)).scale(shake * most);
         }
     }
@@ -177,13 +184,12 @@ pub(super) fn sample(plan: &FoldPlan, x: usize, clusters: &[TableCluster], s: f6
     {
         let (dg, _, seed) = PERTURB.with(|p| p.get());
         if dg > 0.0 {
-            let most = g.data.iter().map(|z| z.abs()).fold(0.0, f64::max);
-            for (k, z) in g.data.iter_mut().enumerate() {
+            for (k, z) in e.data.iter_mut().enumerate() {
                 *z += C64::new(jitter(seed, s, 2 * k as u64), jitter(seed, s, 2 * k as u64 + 1)).scale(dg * most);
             }
         }
     }
-    let (sp, w) = Spectrum::of_no_kappa(&g).map_err(|e| format!("s = {s}: no spectrum ({e:?})"))?;
+    let (sp, w) = Spectrum::of_no_kappa(&e).map_err(|e| format!("s = {s}: no spectrum ({e:?})"))?;
     work += w;
     let (v, vi) = (&sp.eig.right, &sp.eig.left);
     // Each eigenpair to the cluster its projector's diagonal weighs most.
@@ -347,11 +353,11 @@ fn moduli_by_degree(coefficients: &[C64], width: usize, degree: usize, range: (u
     (0..=degree).map(|k| coefficients[k * width + range.0..k * width + range.1].iter().map(|z| z.abs()).fold(0.0, f64::max)).collect()
 }
 
-/// Per quantity the samples' relative accuracy, measured (round 16, item 1): each sample made again of G₀ shaken
-/// normwise by u·max|G₀| (the eigensolver's backward error), the largest change over the quantity's largest modulus,
-/// at least `CHOP_TOL`. A sample's error is the eigensolver's u·‖G₀‖ through the clusters' projectors, whose condition
-/// is ‖G₀‖ over the clusters' gap (PGC 3D's Q block: 4.5·10⁷/416, its W 4·10⁵ u, its B_c 10⁶–10⁷ u), not the d·u of
-/// the products a sample is made of. Work: the samples again, counted.
+/// Per quantity the samples' relative accuracy, measured (round 16, item 1; round 17): each sample made again with the
+/// matrix it decomposes, G₀ − c, shaken normwise by u·max|G₀ − c| (the eigensolver's backward error), the largest
+/// change over the quantity's largest modulus, at least `CHOP_TOL`. A sample's error is the eigensolver's u·‖G₀ − c‖
+/// through the clusters' projectors, whose condition is ‖G₀ − c‖ over the clusters' gap (PGC 3D's Q block: about
+/// 3·10⁷/416, its W 3·10⁵ u), not the d·u of the products a sample is made of. Work: the samples again, counted.
 fn accuracy(plan: &FoldPlan, x: usize, clusters: &[TableCluster], points: &[f64], rows: &[Vec<C64>], rg: &[(usize, usize)], work: &mut Work) -> Result<Vec<f64>, String> {
     let mut scale = vec![0.0_f64; rg.len()];
     let mut change = vec![0.0_f64; rg.len()];

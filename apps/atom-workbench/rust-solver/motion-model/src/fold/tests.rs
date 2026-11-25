@@ -1006,6 +1006,7 @@ fn fold_table_sample_noise_pgc3d() {
     let p = &bt.pieces[0];
     eprintln!("NOISE table made in {:.3} s: degree {}, tail {:.3e}, residuals {:?}", t0.elapsed().as_secs_f64(), p.degree, p.tail, p.residual);
     let d = bt.d;
+    eprintln!("NOISE clusters (size, centre): {:?}; off-diagonal max|G0| at s = 1: {:.3e}", bt.clusters.iter().map(|c| (c.states.len(), c.centre)).collect::<Vec<_>>(), { let blk = &plan.blocks[0]; (0..d * d).filter(|k| k / d != k % d).map(|k| (blk.b[k] + blk.s[k]).abs()).fold(0.0, f64::max) });
     let rg = super::spectra::ranges(d, &bt.clusters);
     let names: Vec<String> = (0..rg.len()).map(|q| if q == 0 { "W".into() } else if q == 1 { "W~".into() } else if q == rg.len() - 1 { "T^".into() } else { format!("B_{}", q - 2) }).collect();
     let u = motion_core::units::UNIT_ROUNDOFF;
