@@ -778,9 +778,10 @@ fn fold_point_table_road_pgc3d() {
     assert!(tables.blocks.iter().all(|b| b.is_some()), "PGC 3D's Q block is tabled");
     {
         let b = tables.blocks[0].as_ref().unwrap();
+        let mut rs = super::spectra::ReadScratch::default();
         let t = std::time::Instant::now();
         for _ in 0..1000 {
-            std::hint::black_box(b.read(0.37).unwrap());
+            std::hint::black_box(b.read(0.37, &mut rs).unwrap());
         }
         eprintln!("TABLE read {:.1} us", t.elapsed().as_secs_f64() * 1e3);
         let m = 7;

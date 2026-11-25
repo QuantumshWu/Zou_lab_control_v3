@@ -21,6 +21,8 @@ pub struct FoldScratch {
     psi: Vec<Vec<(C64, [C64; 3])>>,
     /// The plan's fixed lookups, made on first use (the plan is the model's, fixed for the scratch's life).
     cache: Option<Cache>,
+    /// The s table's read scratch (the clusters' spectra).
+    read: super::spectra::ReadScratch,
     /// The blocks the s table refused at a node (x ≥ 1, or the read failed), counted (as the table node's refusals).
     pub refusals: u64,
 }
@@ -306,7 +308,7 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
         // Per amplitude sum: (ε, g, r, ε2, ‖V‖‖V⁻¹‖·max|D|).
         let mut road: Option<(super::spectra::Read, Vec<(f64, f64, f64, f64, f64)>)> = None;
         if let Some(table) = spectra.and_then(|t| t.blocks.get(xi)).and_then(|b| b.as_ref()) {
-            match table.read(point.s) {
+            match table.read(point.s, &mut buf.read) {
                 Ok((read, w)) => {
                     work += w;
                     stage(19, &mut clock, work, &mut last);
