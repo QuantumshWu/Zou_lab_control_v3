@@ -97,9 +97,20 @@ pub trait Walks {
     /// The work per µs of a short scout of `candidate` at its own first-level step (`17_select.md` §4 step 3).
     fn scout_cost(&mut self, candidate: &Model) -> Result<(f64, Work), String>;
     /// `candidate` priced at the ladder's first rung, the longest step its own scout may stand at (the prototype's
-    /// `priced_with`, solve.rs l.2733): its work per µs; the share of the states it takes no step from (a fold that
-    /// runs away there, `14_step.md` §8), in [0, 1], weighed by dwell as the price is; and this pricing's counted work.
-    fn first_rung_cost(&mut self, candidate: &Model) -> Result<(f64, f64, Work), String>;
+    /// `priced_with`, solve.rs l.2733), against the cap `cap` (work per µs; ∞ for none): below it, its work per µs; the
+    /// share of the states it takes no step from (a fold that runs away there, `14_step.md` §8), in [0, 1], weighed by
+    /// dwell as the price is; and this pricing's counted work. Past it, the work spent to know so -- the pricing may stop
+    /// there (the price only decides whether a least W stands below the least found, spec 17 §4 step 3).
+    fn first_rung_cost(&mut self, candidate: &Model, cap: f64) -> Result<Price, String>;
+}
+
+/// A first-rung price against its cap (`Walks::first_rung_cost`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Price {
+    /// Below the cap: the work per µs, the share no step is taken from, the pricing's counted work.
+    Below { per_us: f64, share: f64, work: Work },
+    /// At or past the cap: the counted work spent to know so.
+    Above { work: Work },
 }
 
 /// The floors of the targets (`01_principles.md` §2), computed by the solve from the scout (the photons' mean k²
@@ -385,13 +396,27 @@ pub fn select(
         let per_us_t = scouted.work_per_us.0 * run_length;
         // One candidate walked and judged against the reference and G (its model index 2; G itself is model 1 of
         // `first`).
-        // A nominee's model and its first-rung price (`Walks::first_rung_cost`): the price a µs and the share no step
-        // leaves.
-        let priced = |c: &Candidate, walks: &mut dyn Walks, work: &mut Work| -> Result<(Model, f64, f64), String> {
+        // A nominee's model and its first-rung price against `cap` (`Walks::first_rung_cost`): the price a µs and the
+        // share no step leaves, None past the cap.
+        let priced = |c: &Candidate, cap: f64, walks: &mut dyn Walks, work: &mut Work| -> Result<(Model, Option<(f64, f64)>), String> {
             let model = if c.p == scouted.p { scout_model.clone() } else { build(&c.p)? };
-            let (price, share, w) = walks.first_rung_cost(&model)?;
-            *work += w;
-            Ok((model, price, share))
+            match walks.first_rung_cost(&model, cap)? {
+                Price::Below { per_us, share, work: w } => {
+                    *work += w;
+                    Ok((model, Some((per_us, share))))
+                }
+                Price::Above { work: w } => {
+                    *work += w;
+                    Ok((model, None))
+                }
+            }
+        };
+        // Priced with no cap (the scan to the first complete reads the share): past none is no price.
+        let unbounded = |priced: Result<(Model, Option<(f64, f64)>), String>| -> Result<(Model, f64, f64), String> {
+            match priced? {
+                (model, Some((price, share))) => Ok((model, price, share)),
+                (_, None) => Err("priced past no cap".to_string()),
+            }
         };
         let assess = |c: &Candidate, model: Model, share: f64, work: &mut Work| -> Result<Assessed, String> {
             let (model, accounts, m, path_work) = if c.p == scouted.p {
@@ -437,7 +462,7 @@ pub fn select(
         while next < nominations.len() {
             let k = next;
             next += 1;
-            let a = match priced(&nominations[k], &mut *walks, &mut work).and_then(|(model, price, share)| {
+            let a = match unbounded(priced(&nominations[k], f64::INFINITY, &mut *walks, &mut work)).and_then(|(model, price, share)| {
                 if nominations[k].p == scouted.p {
                     g_price = Some((price, share));
                 }
@@ -507,7 +532,7 @@ pub fn select(
                 while next < nominations.len() {
                     let j = next;
                     next += 1;
-                    let b = match priced(&nominations[j], &mut *walks, &mut work).and_then(|(model, _, share)| assess(&nominations[j], model, share, &mut work)) {
+                    let b = match unbounded(priced(&nominations[j], f64::INFINITY, &mut *walks, &mut work)).and_then(|(model, _, share)| assess(&nominations[j], model, share, &mut work)) {
                         Ok(b) => b,
                         Err(reason) => {
                             record.push((nominations[j].clone(), Judgement::Incomplete, Work(0.0)));
@@ -559,11 +584,21 @@ pub fn select(
             // No nominee can cost less where the scouted model's own least W is no less than the least found (the
             // premise at `least_w`); each later one is judged while its own least W stands below the least found.
             let scouts = scouted.runs.len();
+            // The cap: the price a µs at which the least W stands at the least found, at the share nought -- need₀
+            // grows with the share, so no price at or past it leaves a least W below (`least_w` is linear in it).
+            let cap_of = |best: f64| best / least_w(need0(0.0), 1.0, run_length, scouts);
+            let found_w = chosen.as_ref().map_or(f64::INFINITY, |x| x.2);
             let floor = match g_price {
                 Some((price, share)) => Ok(least_w(need0(share), price, run_length, scouts)),
-                None => walks.first_rung_cost(&scout_model).map(|(price, share, w)| {
-                    work += w;
-                    least_w(need0(share), price, run_length, scouts)
+                None => walks.first_rung_cost(&scout_model, cap_of(found_w)).map(|p| match p {
+                    Price::Below { per_us, share, work: w } => {
+                        work += w;
+                        least_w(need0(share), per_us, run_length, scouts)
+                    }
+                    Price::Above { work: w } => {
+                        work += w;
+                        f64::INFINITY
+                    }
                 }),
             };
             let above: &[Candidate] = match floor {
@@ -576,8 +611,9 @@ pub fn select(
             };
             for (j, c) in above.iter().enumerate().map(|(j, c)| (j + k + 1, c)) {
                 let best = chosen.as_ref().map_or(f64::INFINITY, |x| x.2);
-                let (model, share, low) = match priced(c, &mut *walks, &mut work) {
-                    Ok((model, price, share)) => (model, share, least_w(need0(share), price, run_length, scouts)),
+                let (model, share, low) = match priced(c, cap_of(best), &mut *walks, &mut work) {
+                    Ok((model, Some((price, share)))) => (model, share, least_w(need0(share), price, run_length, scouts)),
+                    Ok((model, None)) => (model, 0.0, f64::INFINITY),
                     Err(reason) => {
                         record.push((c.clone(), Judgement::Incomplete, Work(0.0)));
                         failures.push((c.p.clone(), reason));

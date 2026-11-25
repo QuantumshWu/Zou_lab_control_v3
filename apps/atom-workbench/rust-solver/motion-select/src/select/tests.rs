@@ -138,9 +138,9 @@ mod on_a_scene {
             let o = trajectory(0).run(candidate, TAU, &stops(), &Reads { windows: Vec::new() });
             Ok((o.work.0 / RUN, o.work))
         }
-        fn first_rung_cost(&mut self, candidate: &Model) -> Result<(f64, f64, Work), String> {
-            let (price, work) = self.scout_cost(candidate)?;
-            Ok((price, 0.0, work))
+        fn first_rung_cost(&mut self, candidate: &Model, cap: f64) -> Result<Price, String> {
+            let (per_us, work) = self.scout_cost(candidate)?;
+            Ok(if per_us < cap { Price::Below { per_us, share: 0.0, work } } else { Price::Above { work } })
         }
     }
     /// The replays with a first-rung price of nothing (the tests' way to have every nominee's least W stand below).
@@ -152,8 +152,8 @@ mod on_a_scene {
         fn scout_cost(&mut self, candidate: &Model) -> Result<(f64, Work), String> {
             self.0.scout_cost(candidate)
         }
-        fn first_rung_cost(&mut self, _: &Model) -> Result<(f64, f64, Work), String> {
-            Ok((0.0, 0.0, Work::default()))
+        fn first_rung_cost(&mut self, _: &Model, _: f64) -> Result<Price, String> {
+            Ok(Price::Below { per_us: 0.0, share: 0.0, work: Work::default() })
         }
     }
     /// The replays with every model taking no step from half its states (the share booked whole).
@@ -165,8 +165,8 @@ mod on_a_scene {
         fn scout_cost(&mut self, candidate: &Model) -> Result<(f64, Work), String> {
             self.0.scout_cost(candidate)
         }
-        fn first_rung_cost(&mut self, _: &Model) -> Result<(f64, f64, Work), String> {
-            Ok((1.0, 0.5, Work::default()))
+        fn first_rung_cost(&mut self, _: &Model, cap: f64) -> Result<Price, String> {
+            Ok(if 1.0 < cap { Price::Below { per_us: 1.0, share: 0.5, work: Work::default() } } else { Price::Above { work: Work::default() } })
         }
     }
     #[test]
@@ -185,11 +185,11 @@ mod on_a_scene {
         assert_eq!(choice.p, *reference.retained());
     }
 
-    /// The replays with G's first-rung price nothing and every nominee's past any W, the calls counted: a nominee as
-    /// dear to price as R1_TWEEZER's first (an explicit excited state 25 THz off, 2026-11-25) priced once, never again.
+    /// The replays with G's first-rung price nothing and every nominee's past any W, the caps asked counted: a nominee
+    /// as dear to price as R1_TWEEZER's first (an explicit excited state 25 THz off, 2026-11-25) priced once, to its cap.
     struct Rising<'a> {
         replays: Replays<'a>,
-        priced: usize,
+        caps: Vec<f64>,
     }
     impl Walks for Rising<'_> {
         fn state_at(&self, run: &(Trajectory, Outcome), t: f64) -> Result<WalkState, String> {
@@ -198,9 +198,10 @@ mod on_a_scene {
         fn scout_cost(&mut self, candidate: &Model) -> Result<(f64, Work), String> {
             self.replays.scout_cost(candidate)
         }
-        fn first_rung_cost(&mut self, candidate: &Model) -> Result<(f64, f64, Work), String> {
-            self.priced += 1;
-            Ok((if candidate.retained() == self.replays.model.retained() { 0.0 } else { f64::MAX }, 0.0, Work::default()))
+        fn first_rung_cost(&mut self, candidate: &Model, cap: f64) -> Result<Price, String> {
+            self.caps.push(cap);
+            let per_us = if candidate.retained() == self.replays.model.retained() { 0.0 } else { f64::MAX };
+            Ok(if per_us < cap { Price::Below { per_us, share: 0.0, work: Work::default() } } else { Price::Above { work: Work::default() } })
         }
     }
     #[test]
@@ -212,10 +213,13 @@ mod on_a_scene {
         let build = builder(SCENE, RUN);
         let floors = Floors { t_sc: 0.0, half_width: 0.5 };
         let mut s = scouted(&g, runs(&g));
-        let mut walks = Rising { replays: Replays { model: &g }, priced: 0 };
+        let mut walks = Rising { replays: Replays { model: &g }, caps: Vec::new() };
         let (choice, _) = select(&mut s, &chain, &[], &build, &mut NoTopUp, &mut walks, &floors).unwrap();
         assert_eq!(choice.p, *g.retained(), "G complete and chosen");
-        assert_eq!(walks.priced, 2, "G and the first nominee above it, no more");
+        assert_eq!(walks.caps.len(), 2, "G and the first nominee above it, no more");
+        // G read to the first complete with no cap; the nominee against the price at which its least W stands at G's W.
+        assert_eq!(walks.caps[0], f64::INFINITY);
+        assert!(walks.caps[1].is_finite() && walks.caps[1] > 0.0, "{}", walks.caps[1]);
     }
 
     struct NoTopUp;
