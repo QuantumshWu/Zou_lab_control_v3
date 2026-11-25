@@ -79,6 +79,17 @@ pub fn eig(a: &Mat) -> Result<(Eig, Work), EigError> {
     general::eig(a, true)
 }
 
+/// The strict upper bound of κ₂(V) = ‖V‖₂‖V⁻¹‖₂ from V and its computed inverse W (spec §3.3a "κ₂'s bound"): every
+/// rounding counted, the inverse's error ‖WV − I‖₂ included; ∞ where that error's bound reaches 1. `eig`'s `kappa2`
+/// is this of its V and W; a caller that assembles V and W from parts (`motion-model`'s block-diagonal spectra) calls
+/// it on the whole. Precondition: V and W n × n. Work: three n³ `COMPLEX` products, the moduli and the power
+/// iterations' steps.
+pub fn kappa2_up(v: &Mat, w: &Mat) -> (f64, Work) {
+    assert!(v.rows == v.cols && w.rows == v.rows && w.cols == v.cols, "κ₂'s bound of a {}x{} V and a {}x{} W", v.rows, v.cols, w.rows, w.cols);
+    let (kappa, work, _) = kappa::kappa2_steps(v, w);
+    (kappa, work)
+}
+
 /// `eig` without κ₂: the same decomposition (λ, V, W = V⁻¹, each value's condition) by the same implementation, its
 /// `kappa2` NaN -- for the callers no one reads κ₂ of (its bound, three n³ products and the power iterations, is
 /// about a quarter of `eig`'s work at n = 34). Precondition, guarantee: as `eig` but κ₂. Work: `eig`'s less κ₂'s
