@@ -63,6 +63,9 @@ pub struct Scouted {
     pub work_per_us: (f64, f64),
     /// Every trajectory's loss time (µs), none where held.
     pub loss_times: Vec<Option<f64>>,
+    /// The walked nodes' reduction (`18_solve.md` §2: every trajectory's `Outcome::walked` reduced in trajectory order
+    /// by the solve, for the tables' purchase, `13_node.md` §2.4). The selection does not read it.
+    pub walked: motion_model::Walked,
 }
 
 /// The scout's top-up (skeleton-added: `17_select.md` §5 calls `scout`'s same function, owned by motion-solve).

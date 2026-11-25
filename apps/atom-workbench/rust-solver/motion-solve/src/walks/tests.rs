@@ -55,7 +55,7 @@ fn first_rung_price_on_a_small_scene() {
     let (ladder, _) = crate::scout::ladder_of(&setup, &schedule).unwrap();
     let runner = Runner::new(&setup, &schedule, SEED, 2.0 * ladder.rungs[ladder.first]);
     let (runs, _) = runner.run(&g, &[0, 8], ladder.rungs[ladder.first]);
-    let walks = Replays { runner: &runner, model: &g, ladder: &ladder, runs: &runs };
+    let walks = Replays { runner: &runner, model: &g, before: None, ladder: &ladder, runs: &runs };
     let below = |p: Price| match p {
         Price::Below { per_us, share, work } => (per_us, share, work),
         Price::Above { .. } => panic!("an uncapped price is below"),
