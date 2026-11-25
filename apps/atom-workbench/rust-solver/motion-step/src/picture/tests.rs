@@ -87,21 +87,26 @@ fn a_far_tone_s_light_shift_is_followed() {
 }
 
 #[test]
-fn the_envelope_bound_holds_only_the_components_that_reach_the_quotients() {
+fn the_envelope_bound_holds_only_the_pairs_that_reach_the_quotients() {
     let g0 = Mat { rows: 2, cols: 2, data: vec![C64::ZERO, C64::ZERO, C64::ZERO, C64::real(100.0)] };
     let (alone, _) = Picture::new(&g0, &[vec![0], vec![1]], Vec::new(), 1.0).unwrap();
-    let mut reached = vec![false; 2];
-    let (nu, _) = alone.envelope(&[C64::ONE, C64::ZERO], 1.0, &mut reached);
-    assert_eq!((nu, reached.clone()), (0.0, vec![true, false]));
-    // Warm within the step: a later skip keeps what an earlier one reached.
-    let (nu, _) = alone.envelope(&[C64::ZERO, C64::ONE], 1.0, &mut reached);
-    assert_eq!(nu, 200.0);
-    // A coupling feeds the empty component: it counts.
-    let mut c = Mat { rows: 2, cols: 2, data: vec![C64::ZERO; 4] };
-    c[(1, 0)] = C64::real(0.1);
-    let term = Term { coefficients: [Some(c), None, None], phase: C64::ONE, nu: 0.0, partner: None };
-    let (coupled, _) = Picture::new(&g0, &[vec![0, 1]], vec![term], 1.0).unwrap();
-    let mut reached = vec![false; 2];
-    let (nu, _) = coupled.envelope(&[C64::ONE, C64::ZERO], 1.0, &mut reached);
-    assert!((nu - 200.0).abs() < 1e-9, "{nu}");
+    let (bound, _) = alone.form_bound(&[]);
+    let mut amplitudes = vec![0.0; 2];
+    let (nu, _) = alone.envelope(&[C64::ONE, C64::ZERO], 1.0, &mut amplitudes, &bound);
+    assert_eq!(nu, 0.0);
+    // Warm within the step, a later skip keeps the earlier amplitudes; no form joins the two, so no oscillation.
+    let (nu, _) = alone.envelope(&[C64::ZERO, C64::ONE], 1.0, &mut amplitudes, &bound);
+    assert_eq!((nu, amplitudes.clone()), (0.0, vec![1.0, 1.0]));
+    // A coupling feeds the empty component and a form joins the pair: it counts; fed below round-off, it does not.
+    let form = [C64::ZERO, C64::ONE, C64::ONE, C64::ZERO];
+    for (size, expected) in [(0.1, 200.0), (1e-20, 0.0)] {
+        let mut c = Mat { rows: 2, cols: 2, data: vec![C64::ZERO; 4] };
+        c[(1, 0)] = C64::real(size);
+        let term = Term { coefficients: [Some(c), None, None], phase: C64::ONE, nu: 0.0, partner: None };
+        let (coupled, _) = Picture::new(&g0, &[vec![0, 1]], vec![term], 1.0).unwrap();
+        let (bound, _) = coupled.form_bound(&[&form]);
+        let mut amplitudes = vec![0.0; 2];
+        let (nu, _) = coupled.envelope(&[C64::ONE, C64::ZERO], 1.0, &mut amplitudes, &bound);
+        assert!((nu - expected).abs() < 1e-9, "{size}: {nu}");
+    }
 }
