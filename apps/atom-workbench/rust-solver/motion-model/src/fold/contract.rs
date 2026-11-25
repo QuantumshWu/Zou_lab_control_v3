@@ -18,7 +18,7 @@ use super::legs::{Coef, Point};
 use super::plan::Output;
 use super::Rs;
 use crate::node::{Channel, ChannelPart, Node};
-use crate::tables::{ClassScale, ElementClass, FixedSource, Terms};
+use crate::tables::{ClassScale, ElementClass, Fixed, FixedSource, Terms};
 use motion_atom::{photon_weight, STATES};
 use motion_core::{Mat, Work, C64, COMPLEX, ELEMENTARY};
 use std::collections::BTreeMap;
@@ -61,6 +61,13 @@ impl Rs {
 
     /// The node at the point from the fixed matrices (module documentation; `Tabled::contract`).
     pub(crate) fn contract_node(&self, point: &Point, fixed: &dyn FixedSource, terms: Terms) -> Result<Node, String> {
+        self.contract_with(point, fixed, terms, None)
+    }
+
+    /// The contraction with, for the point fold, the folded blocks' own position dependence beyond s: per axis the
+    /// derivative runs' ℓ·Σ_k R^{k+1}(∂_iΔG − ∂_iΔE_a)R^{J+1−k}·r (`Plan::fixed_inner`), added to the gradients beside
+    /// ∇s times the s-derivative (the product rule's whole ∂M = R(∂H + (∂G₀ − ∂E_a)M) and its Doppler powers).
+    pub(crate) fn contract_with(&self, point: &Point, fixed: &dyn FixedSource, terms: Terms, inner: Option<&[Fixed; 3]>) -> Result<Node, String> {
         let plan = &self.plan;
         let n = plan.kept.len();
         let n2 = n * n;
@@ -153,7 +160,8 @@ impl Rs {
                                 if run.derivative {
                                     let g = a_grad[k].get_or_insert_with(|| [zero(), zero(), zero()]);
                                     for i in 0..3 {
-                                        g[i][(b, a)] += cl * cr * x * point.ds[i];
+                                        let own = inner.map_or(C64::ZERO, |f| f[i].matrices[si][j][o]);
+                                        g[i][(b, a)] += cl * cr * (x * point.ds[i] + own);
                                     }
                                 } else {
                                     if j < rate_terms {
@@ -194,7 +202,8 @@ impl Rs {
                                     let entry = channels.entry((class, l.axis)).or_default().entry(k).or_insert_with(|| (zero(), [zero(), zero(), zero()]));
                                     if run.derivative {
                                         for i in 0..3 {
-                                            entry.1[i][(b, a)] += cl * cr * x * point.ds[i];
+                                            let own = inner.map_or(C64::ZERO, |f| f[i].matrices[si][j][o]) * weight;
+                                            entry.1[i][(b, a)] += cl * cr * (x * point.ds[i] + own);
                                         }
                                     } else {
                                         if j < rate_terms {

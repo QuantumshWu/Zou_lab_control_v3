@@ -6,7 +6,11 @@ use motion_atom::testing;
 
 /// The scene, its atom, the tweezer reference and the frame of a named scene.
 pub(crate) fn setup(name: &str) -> (Arc<Scene>, Arc<Atom>, Arc<Tweezer>, Floquet) {
-    let request = testing::scene(name);
+    setup_request(testing::scene(name))
+}
+
+/// The same of a request.
+pub(crate) fn setup_request(request: motion_atom::Request) -> (Arc<Scene>, Arc<Atom>, Arc<Tweezer>, Floquet) {
     request.validate().expect("a valid test scene");
     let atom = Arc::new(Atom::of(&request).expect("the atom").0);
     let scene = Arc::new(Scene::of(&request, &atom).expect("the scene").0);
@@ -231,6 +235,50 @@ fn fold_point_matches_the_second_order_formula() {
             let direct = if a == b { C64::real(atom.energies[a] + rs.plan.frame_diagonal[a]) } else { C64::ZERO } + tweezer.unit.pair[(b, a)];
             let residual = h[b * n + a] - direct - pair;
             assert!(residual.abs() <= 1e-8 * largest + 256.0 * UNIT_ROUNDOFF * direct.abs(), "({b}, {a}): {:?} vs {:?} + {pair:?}", h[b * n + a], direct);
+        }
+    }
+}
+
+/// The point fold's gradient holds the folded blocks' own position dependence beyond s (R·(∇ΔG − ∇ΔE)·R): on a
+/// standing wave whose outside form differs from state to state, ∂_i H against the central difference at r ± h,
+/// Richardson-extrapolated (h and h/2), at a point between the wave's nodes.
+#[test]
+fn fold_point_gradient_holds_the_outside_forms_change() {
+    let mut request = testing::scene("standing-1d");
+    let probe = request.beams.iter().position(|b| b.id != request.beams[request.trap_beam].id).unwrap();
+    let index = request.beams[probe].frequency_index.clone();
+    let form = request.outside_forms.iter_mut().find(|o| o.frequency_index == index).expect("the probe's form");
+    // A state-dependent |E_{-1}|², |E_0|², |E_{+1}|² form: the excited states shift apart from the ground ones.
+    for q in 0..3 {
+        for s in 0..STATES {
+            form.matrices[q][(s, s)] = C64::real(1e-4 * (1.0 + s as f64));
+        }
+    }
+    let (_, _, tweezer, frame) = setup_request(request);
+    let p = ground();
+    let (structure, _) = Structure::of(&tweezer, &frame, &p).unwrap();
+    let (rs, _) = Rs::of(tweezer, &structure, &p).unwrap();
+    let r = [0.07, -0.05, 0.11];
+    let kappa = [0.0; 3];
+    let (node, _) = rs.point(&r, &kappa, 0.0).unwrap();
+    let n = node.dimension();
+    let difference = |i: usize, h: f64| -> Vec<C64> {
+        let mut plus = r;
+        let mut minus = r;
+        plus[i] += h;
+        minus[i] -= h;
+        let hp = hamiltonian(&rs.point(&plus, &kappa, 0.0).unwrap().0, 0);
+        let hm = hamiltonian(&rs.point(&minus, &kappa, 0.0).unwrap().0, 0);
+        hp.iter().zip(&hm).map(|(a, b)| (*a - *b) * (0.5 / h)).collect()
+    };
+    let h = 2e-3;
+    for i in 0..3 {
+        let (d1, d2) = (difference(i, h), difference(i, 0.5 * h));
+        let g = node.gradient(i, 0);
+        let scale = g.iter().map(|z| z.abs()).fold(0.0, f64::max).max(1e-30);
+        for k in 0..n * n {
+            let fd = (d2[k] * 4.0 - d1[k]) * (1.0 / 3.0);
+            assert!((fd - g[k]).abs() <= 1e-8 * scale + 1e-9, "axis {i} element {k}: {fd:?} vs {:?}", g[k]);
         }
     }
 }

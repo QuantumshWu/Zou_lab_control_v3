@@ -304,8 +304,8 @@ impl Rs {
 
     /// The fold at one point (r, κ, t) (spec §5.1, §5.4; `13_node.md` §5): the exact point value of what the tables
     /// list, its folded blocks' generator the point's own (the affine one with ΔG, the columns' energies with ΔE), in
-    /// the same contraction as the tables'. Its gradient carries the generator's ∇s·S; the other forms' ∇ΔG inside
-    /// the resolvent is left out (the gradient side of `residual`, `13_node.md` §3). Owner: "折叠（H_eff、通道、梯度）".
+    /// the same contraction as the tables'. Its gradient is the exact derivative: the generator's ∇s·(S − e) and its own
+    /// ∇ΔG − ∇ΔE inside the resolvent (`Plan::fixed_inner`). Owner: "折叠（H_eff、通道、梯度）".
     /// Precondition: r, κ finite. Guarantee: the node of the formula above,
     /// the Doppler series to the strict tail bound (ρ^J/(1 − ρ) ≤ u, ρ = max|δ|·κ₂(V)·max|1/(z − λ)|, the friction
     /// side one term more); its deviation zero. Work: the coefficients, the folded blocks' spectra and the
@@ -332,7 +332,26 @@ impl Rs {
         let terms = Terms { rate: j, friction: j + 1 };
         let (fixed, w) = self.plan.fixed_from(&self.legs, &spectra, s, Some(&shift), terms.friction);
         work += w;
-        let mut node = self.contract_node(&point, &fixed, terms)?;
+        // The folded blocks' own position dependence beyond s, ∂_iΔG and ∂_iΔE, in the eigenbases.
+        let (dg, w) = self.legs.delta_g_gradient(&point);
+        work += w;
+        let mut inner: Vec<Fixed> = Vec::with_capacity(3);
+        for d in &dg {
+            let mut hats = Vec::with_capacity(spectra.len());
+            for (blk, (sp, _)) in self.plan.blocks.iter().zip(&spectra) {
+                let (a, _) = dense::sub(d, &blk.states, &blk.states);
+                let (wa, w1) = Mat::mul(&sp.eig.left, &a);
+                let (hat, w2) = Mat::mul(&wa, &sp.eig.right);
+                work += w1 + w2;
+                hats.push(hat);
+            }
+            let offset: Vec<f64> = (0..STATES).map(|x| d[(x, x)].re).collect();
+            let (f, w) = self.plan.fixed_inner(&self.legs, &spectra, s, &shift, &hats, &offset, terms.friction);
+            work += w;
+            inner.push(f);
+        }
+        let inner: [Fixed; 3] = inner.try_into().map_err(|_| "three axes")?;
+        let mut node = self.contract_with(&point, &fixed, terms, Some(&inner))?;
         node.work += work;
         let total = node.work;
         Ok((node, total))

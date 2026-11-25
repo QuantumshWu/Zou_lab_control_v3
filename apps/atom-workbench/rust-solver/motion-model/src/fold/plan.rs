@@ -415,9 +415,27 @@ impl Plan {
 
     /// The fixed matrices from the spectra at s (`fixed_at`'s second half). Work: counted.
     pub(crate) fn fixed_from(&self, legs: &Legs, spectra: &[(Spectrum, Mat)], s: f64, shift: Option<&[f64]>, terms: usize) -> (Fixed, Work) {
+        self.fixed_general(legs, spectra, s, shift, None, terms)
+    }
+
+    /// The derivative runs' matrices with another inner matrix than the block's intensity part: per block its
+    /// eigenbasis form Ŵ·A·V of A = ∂_iΔG_BB, per state the offset ∂_iΔE_a -- the folded blocks' own position
+    /// dependence beyond s, ℓ·Σ_k R^{k+1}(∂_iΔG − ∂_iΔE_a)R^{J+1−k}·r (the point fold's, `Rs::point`); the other
+    /// runs' entries empty. Work: counted.
+    pub(crate) fn fixed_inner(&self, legs: &Legs, spectra: &[(Spectrum, Mat)], s: f64, shift: &[f64], inner: &[Mat], offset: &[f64], terms: usize) -> (Fixed, Work) {
+        self.fixed_general(legs, spectra, s, Some(shift), Some((inner, offset)), terms)
+    }
+
+    /// `fixed_from` and `fixed_inner` (one loop).
+    #[allow(clippy::too_many_arguments)]
+    fn fixed_general(&self, legs: &Legs, spectra: &[(Spectrum, Mat)], s: f64, shift: Option<&[f64]>, inner: Option<(&[Mat], &[f64])>, terms: usize) -> (Fixed, Work) {
         let mut work = Work::default();
         let mut matrices = Vec::with_capacity(self.runs.len());
         for run in &self.runs {
+            if inner.is_some() && !run.derivative {
+                matrices.push(Vec::new());
+                continue;
+            }
             let blk = &self.blocks[run.block];
             let (sp, hat) = &spectra[run.block];
             let d = blk.states.len();
@@ -449,14 +467,19 @@ impl Plan {
                     let u: Vec<C64> = if !run.derivative {
                         wd.iter().zip(&rho).map(|(&x, &p)| x * pow(p, j + 1)).collect()
                     } else {
-                        // Σ_k diag(ρ^{k+1})·Ŝ·diag(ρ^{J+1−k})·Wd, Ŝ = W·(S − e)·V the block's intensity part.
+                        // Σ_k diag(ρ^{k+1})·(Ŝ − c)·diag(ρ^{J+1−k})·Wd: Ŝ = W·(S − e)·V the block's intensity part
+                        // (c = 0), or the inner matrix given with its column offset c.
+                        let (inner_hat, c) = match inner {
+                            Some((m, o)) => (&m[run.block], o[col]),
+                            None => (hat, 0.0),
+                        };
                         let mut acc = vec![C64::ZERO; d];
                         for k in 0..=j {
                             let y: Vec<C64> = wd.iter().zip(&rho).map(|(&x, &p)| x * pow(p, j + 1 - k)).collect();
-                            let (mut sy, w) = hat.apply(&y);
+                            let (mut sy, w) = inner_hat.apply(&y);
                             work += w;
                             for (i, z) in sy.iter_mut().enumerate() {
-                                *z *= pow(rho[i], k + 1);
+                                *z = (*z - y[i] * c) * pow(rho[i], k + 1);
                                 acc[i] += *z;
                             }
                         }
