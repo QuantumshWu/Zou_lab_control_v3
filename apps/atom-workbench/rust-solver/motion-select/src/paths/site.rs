@@ -216,9 +216,14 @@ impl Site {
         let mut made = Made::Unseparated;
         if !whole {
             let p = slow_set(&sector, k);
-            let (m, w) = slow(&sector, &op, op2.as_ref(), &p, dual_wanted);
-            work += w;
-            made = m;
+            if p.len() == sector.dimension {
+                // P every place, Q empty: no fold, the whole sector itself (structure, not cost).
+                made = Made::Dearer;
+            } else {
+                let (m, w) = slow(&sector, &op, op2.as_ref(), &p, dual_wanted);
+                work += w;
+                made = m;
+            }
         }
         let sep = !matches!(made, Made::Unseparated);
         if !sep && !whole && can_grow {
