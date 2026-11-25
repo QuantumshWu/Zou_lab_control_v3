@@ -271,6 +271,24 @@ impl Legs {
         }
         (out, work)
     }
+
+    /// ∂_i ΔG at a point (32 × 32 each, rad/µs/µm): Σ over the other forms' legs of ∂_i x_i(r)·O_i. Work: 32²
+    /// `COMPLEX` per leg and axis.
+    pub(crate) fn delta_g_gradient(&self, point: &Point) -> ([Mat; 3], Work) {
+        let mut out: [Mat; 3] = std::array::from_fn(|_| zeros(STATES, STATES));
+        let mut work = Work::default();
+        for l in &self.hamiltonian {
+            if let Coef::Outside { form, i } = l.coef {
+                for (a, o) in out.iter_mut().enumerate() {
+                    let d = point.outside[form].1[a][i];
+                    if d != 0.0 {
+                        work += o.add_scaled(C64::real(d), &l.matrix);
+                    }
+                }
+            }
+        }
+        (out, work)
+    }
 }
 
 /// The coefficients at one point (r, κ, t) (`Tabled::Point`).

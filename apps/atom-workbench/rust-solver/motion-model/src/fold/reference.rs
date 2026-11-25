@@ -12,6 +12,7 @@
 //! Λ⁽²⁾_â[b, a] = [Λ_â·(E_b + f̄ − G₀†)⁻¹·R_tw]†[b, a]; the outside scattering κ_C·Σ_b α^O_{âb}·Ê_b on the ground
 //! block. The Doppler shifts of the tweezer's keys are the point's (`Rs`), here at rest.
 
+use super::bounds::resolvent_moduli;
 use super::dense::{from_fn, nonzero, zeros, Spectrum};
 use crate::structure::zero;
 use motion_atom::{Atom, Depths, Scene, GROUND, STATES};
@@ -67,14 +68,27 @@ pub(crate) fn cartesian(w: &[[C64; 3]; 3], e: [C64; 3]) -> [C64; 3] {
 }
 
 /// Σ_a A_a†·A_a of three matrices.
+/// Its algebraic zeros -- the axes' products cancelling where the polarizations do (the Cartesian axes' Δm = 2 terms) --
+/// by γ_K·S, S = Σ_a |A_a|†|A_a| the terms' moduli, K = 3n + 2 (`structure::zero`).
 pub(crate) fn decay_of(c: &[Mat; 3]) -> (Mat, Work) {
     let n = c[0].cols;
     let mut out = zeros(n, n);
+    let mut scale = vec![0.0_f64; n * n];
     let mut work = Work::default();
     for m in c {
         work += Mat::mul_add(&mut out, C64::ONE, &m.adjoint(), m);
+        for i in 0..n {
+            for j in 0..n {
+                scale[i * n + j] += (0..m.rows).map(|k| m[(k, i)].abs() * m[(k, j)].abs()).sum::<f64>();
+            }
+        }
     }
-    (out, work)
+    for (x, s) in out.data.iter_mut().zip(&scale) {
+        if *x != C64::ZERO && zero(*x, *s, 3 * n + 2) {
+            *x = C64::ZERO;
+        }
+    }
+    (out, work + Work((3 * n * n * n) as f64))
 }
 
 impl Unit {
@@ -105,6 +119,9 @@ impl Unit {
         let rh = r.adjoint();
         // A = Σ_c H⁽ᶜ⁾†·R(E_a + f_c)·H⁽ᶜ⁾ over the four components (c, f_c): X at f_co, X† at −f_co, R at f̄, R† at −f̄.
         let mut a = zeros(STATES, STATES);
+        // The sum of the terms' moduli of every element the unit fold makes, Σ|H†||R||H|: its algebraic zeros (the
+        // polarizations' and the paths' cancellations) are the elements within γ_K of it (`structure::zero`).
+        let mut a_scale = vec![0.0_f64; STATES * STATES];
         let mut slope = 0.0_f64;
         for (h, f) in [(&x, f_co), (&xh, -f_co), (&r, f_counter), (&rh, -f_counter)] {
             if !nonzero(h) {
@@ -126,6 +143,9 @@ impl Unit {
                 for i in 0..STATES {
                     a[(i, col)] += out[i];
                 }
+                let (rm, w) = resolvent_moduli(&spectrum.eig.right, &spectrum.eig.left, &rho);
+                work += w;
+                add_scale(&mut a_scale, col, &moduli_rows(&hd), &rm, &v);
                 largest_r2 = largest_r2.max(rho.iter().map(|z| z.re * z.re + z.im * z.im).fold(0.0, f64::max));
             }
             let (hn, w) = h.norm2_bound();
@@ -133,12 +153,18 @@ impl Unit {
             slope += hn * hn * largest_r2 * spectrum.eig.kappa2;
         }
         let ah = a.adjoint();
-        let pair = from_fn(STATES, STATES, |i, j| (a[(i, j)] + ah[(i, j)]) * 0.5);
+        let terms = 2 * STATES + 3;
+        let pair = from_fn(STATES, STATES, |i, j| {
+            let x = (a[(i, j)] + ah[(i, j)]) * 0.5;
+            let scale = 0.5 * (a_scale[i * STATES + j] + a_scale[j * STATES + i]);
+            if zero(x, scale, terms) { C64::ZERO } else { x }
+        });
         work += Work(COMPLEX * (STATES * STATES) as f64);
         // The channels at unit amplitude, per axis.
         let lambda = &atom.reduced_emission;
         let e_tw = cartesian(atom.lab_map(), scene.light().field.beams()[tw].field);
         let mut channels: [Mat; 3] = std::array::from_fn(|_| zeros(STATES, STATES));
+        let mut channel_scales: [Vec<f64>; 3] = std::array::from_fn(|_| vec![0.0; STATES * STATES]);
         for (axis, l) in lambda.iter().enumerate() {
             let l = from_fn(l.rows, l.cols, |g, e| if emission[axis][(g, e)] == C64::ZERO { C64::ZERO } else { l[(g, e)] });
             // Co-rotating: Λ_â·R(E_a + f_tw)·X_tw[:, a], a ground.
@@ -156,6 +182,9 @@ impl Unit {
                 for i in 0..GROUND {
                     channels[axis][(i, col)] += out[i];
                 }
+                let (rm, w) = resolvent_moduli(&spectrum.eig.right, &spectrum.eig.left, &rho);
+                work += w;
+                add_scale(&mut channel_scales[axis], col, &moduli_rows(&l), &rm, &v);
             }
             // Kramers–Heisenberg's second term: Λ⁽²⁾[b, a] = conj((Λ·(E_b + f̄ − G₀†)⁻¹·R_tw)[a, b]), b ground, the
             // resolvent of G₀† through G₀'s spectrum: (z − G₀†)⁻¹ = W†·diag(1/(z − λ̄))·V†.
@@ -176,6 +205,24 @@ impl Unit {
                 for a in 0..GROUND {
                     channels[axis][(b, a)] += out[a].conj();
                 }
+                // Its terms' moduli: |Λ[a, x]|·|R(z_b)[y, x]|·|R_tw[y, b]| (z real: |(z − G₀†)⁻¹| = |R(z)|ᵀ).
+                let rho_b: Vec<C64> = spectrum.eig.values.iter().map(|&l| C64::ONE / (z - l)).collect();
+                let (rm, w) = resolvent_moduli(&spectrum.eig.right, &spectrum.eig.left, &rho_b);
+                work += w;
+                let lm = moduli_rows(&l);
+                for a in 0..GROUND {
+                    let mut sum = 0.0;
+                    for x in 0..STATES {
+                        let la = lm[a * STATES + x];
+                        if la == 0.0 {
+                            continue;
+                        }
+                        for y in 0..STATES {
+                            sum += la * rm[y * STATES + x] * u[y].abs();
+                        }
+                    }
+                    channel_scales[axis][b * STATES + a] += sum;
+                }
             }
             // The outside scattering: κ_C·Σ_b α^O_{âb}·Ê_b on the ground block.
             for (bax, alpha) in atom.outside_polarizability[axis].iter().enumerate() {
@@ -183,9 +230,17 @@ impl Unit {
                 for i in 0..GROUND {
                     for j in 0..GROUND {
                         channels[axis][(i, j)] += alpha[(i, j)] * c;
+                        channel_scales[axis][i * STATES + j] += alpha[(i, j)].abs() * c.abs();
                     }
                 }
                 work += Work(COMPLEX * (GROUND * GROUND) as f64);
+            }
+        }
+        for (c, s) in channels.iter_mut().zip(&channel_scales) {
+            for (k, x) in c.data.iter_mut().enumerate() {
+                if *x != C64::ZERO && zero(*x, s[k], terms) {
+                    *x = C64::ZERO;
+                }
             }
         }
         let unit = Unit {
@@ -203,6 +258,19 @@ impl Unit {
     /// Every ground state's light shift at unit intensity: Re T_gg (`Tweezer::still`).
     pub(crate) fn still(&self) -> Depths {
         Depths(std::array::from_fn(|g| self.pair[(g, g)].re))
+    }
+}
+
+/// |M| elementwise, row-major.
+fn moduli_rows(m: &Mat) -> Vec<f64> {
+    m.data.iter().map(|z| z.abs()).collect()
+}
+
+/// scale[i, col] += Σ_{x,y} |left[i, x]|·|R[x, y]|·|v[y]| (left 32 × 32 moduli, R 32 × 32 moduli, v the column).
+fn add_scale(scale: &mut [f64], col: usize, left: &[f64], r: &[f64], v: &[C64]) {
+    let y: Vec<f64> = (0..STATES).map(|x| (0..STATES).map(|k| r[x * STATES + k] * v[k].abs()).sum()).collect();
+    for i in 0..STATES {
+        scale[i * STATES + col] += (0..STATES).map(|x| left[i * STATES + x] * y[x]).sum::<f64>();
     }
 }
 
