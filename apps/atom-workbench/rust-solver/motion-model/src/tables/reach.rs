@@ -44,8 +44,7 @@ impl Reach {
     /// escape energy. Guarantee: every amplitude bound holds on the whole box at every κ ≤ κ_max(s). Work: per box
     /// the centre's Neumann series and the change bound, counted.
     pub fn of(rs: &Rs, kappa_escape: f64) -> Result<(Reach, Work), String> {
-        // Connected at the merge, once fold.rs has `impl Tabled for Rs`: `reach_with(rs, kappa_escape)`.
-        todo!("waits for motion-model::fold `impl Tabled for Rs`")
+        reach_with(rs, kappa_escape)
     }
 }
 
