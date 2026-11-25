@@ -30,7 +30,7 @@
 //! None (no tables) where no pair has a finite W or the fold gives no legs.
 
 use super::lay::{self, bounded_least, lay, Bounded, Ctx, Unbounded};
-use super::{base, chebyshev_slope, most, s2, tail, weight, ClassInterpolation, ClassScale, ElementClass, Fixed, Piece, Plan, Reach, TableRecord, Tabled, Terms, CANDIDATE_TERMS};
+use super::{base, most, s2, tail, weight, ClassInterpolation, ClassScale, ElementClass, Fixed, Piece, Plan, Reach, TableRecord, Tabled, Terms, CANDIDATE_TERMS};
 use crate::node::{Deviation, Node};
 use motion_core::units::rounding;
 use motion_core::{Vec3, Work, C64};
@@ -107,6 +107,46 @@ fn at_s(samples: &[f64], norms: &[f64], drift: f64, s: f64) -> f64 {
         .fold(f64::INFINITY, f64::min)
 }
 
+/// The piece's interpolants and their slopes at s (the prototype's `chebyshev` basis then one sum per entry): the basis
+/// T_k(u) and its slope T_k′(u)·2/(b − a) made once for the piece -- every interpolant of a piece has the piece's
+/// points --, each entry's value and slope Σ_k c_k T_k, Σ_k c_k T_k′. Work: the basis 6 per point, then per entry and
+/// part 2·m multiply-adds.
+fn evaluate(fit: &super::PieceFit, held: usize, piece: &Piece, s: f64) -> (Fixed, Work) {
+    let m = fit.samples.len();
+    let (a, b) = (piece.s_lo, piece.s_hi);
+    let u = if b > a { (2.0 * s - a - b) / (b - a) } else { 0.0 };
+    let scale = if b > a { 2.0 / (b - a) } else { 0.0 };
+    // T_k and U_{k−1} by their recurrences; T_k′ = k·U_{k−1}.
+    let (mut t, mut dt) = (vec![0.0f64; m], vec![0.0f64; m]);
+    let (mut t0, mut t1, mut u0, mut u1) = (1.0f64, u, 0.0f64, 1.0f64);
+    for k in 0..m {
+        t[k] = t0;
+        dt[k] = k as f64 * u0 * scale;
+        let (tn, un) = (2.0 * u * t1 - t0, 2.0 * u * u1 - u0);
+        (t0, t1) = (t1, tn);
+        (u0, u1) = (u1, un);
+    }
+    let dot = |c: &[f64], w: &[f64]| c.iter().zip(w).map(|(x, y)| x * y).sum::<f64>();
+    let mut fixed = Fixed { terms: held, matrices: Vec::with_capacity(fit.interpolants.len()), slopes: Vec::with_capacity(fit.interpolants.len()) };
+    let mut count = 0usize;
+    for orders in &fit.interpolants {
+        let (mut by_j, mut slopes_j) = (Vec::with_capacity(orders.len()), Vec::with_capacity(orders.len()));
+        for elements in orders {
+            let (mut values, mut slopes) = (Vec::with_capacity(elements.len()), Vec::with_capacity(elements.len()));
+            for (re, im) in elements {
+                values.push(C64::new(dot(&re.coefficients, &t), dot(&im.coefficients, &t)));
+                slopes.push(C64::new(dot(&re.coefficients, &dt), dot(&im.coefficients, &dt)));
+                count += 1;
+            }
+            by_j.push(values);
+            slopes_j.push(slopes);
+        }
+        fixed.matrices.push(by_j);
+        fixed.slopes.push(slopes_j);
+    }
+    (fixed, Work((6 * m) as f64 + (8 * m * count) as f64))
+}
+
 /// The largest tail base·ρⁿ over the value classes.
 fn side_tail(scales: &[ClassScale], norm: f64, rho: f64, n: usize) -> f64 {
     scales.iter().filter(|c| c.class.is_rate()).map(|c| tail(norm, s2(c), rho, n)).fold(0.0, most)
@@ -151,24 +191,8 @@ fn read<T: Tabled>(t: &T, laid: View, r: &Vec3, kappa: &Vec3, time: f64, rule: R
         return None;
     }
     work += Work(6.0 * fit.samples.len() as f64);
-    let mut fixed = Fixed { terms: laid.held, matrices: Vec::with_capacity(fit.interpolants.len()), slopes: Vec::with_capacity(fit.interpolants.len()) };
-    for orders in &fit.interpolants {
-        let (mut by_j, mut slopes_j) = (Vec::with_capacity(orders.len()), Vec::with_capacity(orders.len()));
-        for elements in orders {
-            let (mut values, mut slopes) = (Vec::with_capacity(elements.len()), Vec::with_capacity(elements.len()));
-            for (re, im) in elements {
-                let (x, w1) = re.eval(s);
-                let (y, w2) = im.eval(s);
-                work += w1 + w2 + Work(4.0 * (re.coefficients.len() + im.coefficients.len()) as f64);
-                values.push(C64::new(x, y));
-                slopes.push(C64::new(chebyshev_slope(re, s), chebyshev_slope(im, s)));
-            }
-            by_j.push(values);
-            slopes_j.push(slopes);
-        }
-        fixed.matrices.push(by_j);
-        fixed.slopes.push(slopes_j);
-    }
+    let (fixed, w) = evaluate(fit, laid.held, laid.piece_at(s)?, s);
+    work += w;
     let (scales, w) = t.scales(&point, &fixed);
     work += w;
     let tails = |j: usize| [side_tail(&scales, norm, rho, j), side_tail(&scales, norm, rho, j.saturating_sub(1))];
@@ -218,13 +242,8 @@ fn terms_for<T: Tabled>(t: &T, laid: View, kappa: &Vec3, share: [f64; 2], work: 
     if !(rho < 1.0) || !(share[0] > 0.0 && share[1] > 0.0) {
         return None;
     }
-    let mut fixed = Fixed { terms: 1, matrices: Vec::with_capacity(fit.interpolants.len()), slopes: Vec::with_capacity(fit.interpolants.len()) };
-    for orders in &fit.interpolants {
-        let values = orders[0].iter().map(|(re, im)| C64::new(re.eval(s).0, im.eval(s).0)).collect();
-        let slopes = orders[0].iter().map(|(re, im)| C64::new(chebyshev_slope(re, s), chebyshev_slope(im, s))).collect();
-        fixed.matrices.push(vec![values]);
-        fixed.slopes.push(vec![slopes]);
-    }
+    let (fixed, w) = evaluate(fit, laid.held, laid.piece_at(s)?, s);
+    *work += w;
     let (scales, w) = t.scales(&point, &fixed);
     *work += w;
     // The tails fall as ρ^J: the first J at both sides within the share.
