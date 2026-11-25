@@ -84,6 +84,7 @@ fn model_time_pgc3d_nodes() {
     let t = Instant::now();
     let (mut model, _) = Model::build(scene.clone(), atom, tweezer, ground(), None, 3.0, &|_, _, _| 0.0).unwrap();
     model.buy_tables(&samples, 0.0).unwrap();
+    eprintln!("TIME dropped {:?}", model.structure().dropped_bound);
     eprintln!("TIME build {:.3} s; tables {}; split {}; beats {}; segments {}; blocks {:?}", t.elapsed().as_secs_f64(), model.tables().is_some(), model.split().split, model.structure().beats.len(), model.rs.plan.segments.len(), model.rs.plan.blocks.iter().map(|b| b.states.len()).collect::<Vec<_>>());
     if let Some(p) = model.tables() {
         eprintln!("TIME record {:?}", p.record());

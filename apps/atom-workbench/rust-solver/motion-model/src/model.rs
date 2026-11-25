@@ -12,10 +12,10 @@
 use crate::fold::{Rs, Tweezer};
 use crate::node::{Class, Node};
 use crate::split::{certify, second_order, split_into, Split};
-use crate::structure::{DropBound, Retained, Structure};
+use crate::structure::{DropBound, DropCandidate, Retained, Structure};
 use crate::tables::{Plan, Reach};
 use motion_atom::{Atom, Cluster, Depths, Floquet, Quadratic, Scene, GROUND};
-use motion_core::units::{ORDER, UNIT_ROUNDOFF};
+use motion_core::units::{ORDER, POPULATION_TARGET, TEMPERATURE_TARGET, UNIT_ROUNDOFF};
 use motion_core::{Vec3, Work, COMPLEX};
 use std::sync::Arc;
 
@@ -102,17 +102,35 @@ impl Model {
         work += w;
         let (mut reach, w) = Reach::of(&rs, structure.draft.kappa_escape)?;
         work += w;
-        if let Some(readings) = model_errors {
+        // The drop tier, beats and K's sideband parts alike (spec 12 §3), at the selection's readings, or before the
+        // selection at the targets with no model error yet.
+        let before = [(POPULATION_TARGET, 0.0, false), (TEMPERATURE_TARGET, 0.0, true)];
+        let readings: &[(f64, f64, bool)] = model_errors.unwrap_or(&before);
+        {
             let (candidates, w) = DropBound::sup_norms(&structure, &reach);
             work += w;
-            // The work per step with the first k candidates dropped: the slots it carries, n² `COMPLEX` each.
+            // The work per step with the first k candidates dropped: the slots it carries (n² `COMPLEX` each), and per
+            // fold segment its elements' contraction (value and slope, two terms) and per block its spectrum.
             let n = p.states.len() as f64;
-            let mut slots = structure.beats.len() as f64;
-            let mut per_prefix = vec![slots * n * n * COMPLEX];
-            for &(k, _) in &candidates {
-                let minus: Vec<i32> = structure.beats[k].coordinates.iter().map(|x| -x).collect();
-                slots -= if structure.beats.iter().any(|b| b.coordinates == minus) && minus != structure.beats[k].coordinates { 2.0 } else { 1.0 };
-                per_prefix.push(slots * n * n * COMPLEX);
+            let plan = &structure.draft.plan;
+            let block_work = |b: usize| -> f64 {
+                let d = plan.blocks[b].states.len() as f64;
+                let elements: usize = plan.segments.iter().filter(|s| s.block == b).map(|s| s.rows * s.cols).sum();
+                4.0 * COMPLEX * elements as f64 + 10.0 * d * d * d * COMPLEX
+            };
+            let slots = structure.beats.len() as f64;
+            let mut current = slots * n * n * COMPLEX + (0..plan.blocks.len()).map(block_work).sum::<f64>();
+            let mut per_prefix = vec![current];
+            for &(c, _) in &candidates {
+                match c {
+                    DropCandidate::Beat(k) => {
+                        let minus: Vec<i32> = structure.beats[k].coordinates.iter().map(|x| -x).collect();
+                        let gone = if structure.beats.iter().any(|b| b.coordinates == minus) && minus != structure.beats[k].coordinates { 2.0 } else { 1.0 };
+                        current -= gone * n * n * COMPLEX;
+                    }
+                    DropCandidate::Part(b) => current -= block_work(b),
+                }
+                per_prefix.push(current.max(0.0));
             }
             let sups: Vec<f64> = candidates.iter().map(|c| c.1).collect();
             let bound = DropBound::choose(&sups, &per_prefix, readings, duration, ORDER, 1.0);

@@ -29,7 +29,7 @@
 mod drop;
 mod judge;
 
-pub use drop::DropBound;
+pub use drop::{DropBound, DropCandidate};
 pub(crate) use drop::least_work_measure;
 
 use crate::fold::Draft;
