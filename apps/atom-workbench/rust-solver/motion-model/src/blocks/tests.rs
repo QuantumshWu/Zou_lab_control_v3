@@ -51,14 +51,14 @@ fn residual(g: &Mat, block: &[usize], e: &Eig, shift: f64) -> f64 {
 fn decompose_satisfies_each_block() {
     let (g, blocks) = generator();
     let (be, work) = decompose(&g, &blocks).unwrap();
-    assert_eq!(be.kappa2.len(), blocks.len());
+    assert_eq!(be.eig.eigs.len(), blocks.len());
     assert_eq!(be.shift, 0.0);
     assert!(work.0 > 0.0);
     let norm = 4.3e4;
     for (k, b) in blocks.iter().enumerate() {
         let r = residual(&g, b, &be.eig.eigs[k], 0.0);
         assert!(r <= 10.0 * b.len() as f64 * f64::EPSILON * norm, "block {k}: residual {r:e}");
-        assert!(be.kappa2[k] >= 1.0);
+        assert!(be.eig.eigs[k].kappa2.is_nan(), "no κ₂ made");
     }
 }
 

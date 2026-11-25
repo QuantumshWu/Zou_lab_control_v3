@@ -21,7 +21,8 @@ use crate::work::{Work, COMPLEX, DIVISION};
 /// The relative precision LAPACK's tests read ('P' = ε·base): f64::EPSILON.
 const ULP: f64 = f64::EPSILON;
 
-pub(super) fn eig(a: &Mat) -> Result<(Eig, Work), EigError> {
+/// `kappa`: whether κ₂ is computed (its two 2-norms); NaN where not.
+pub(super) fn eig(a: &Mat, kappa: bool) -> Result<(Eig, Work), EigError> {
     let n = a.rows;
     assert_eq!(n, a.cols, "the eigen-decomposition of a {}x{} matrix", a.rows, a.cols);
     if n == 0 {
@@ -84,6 +85,9 @@ pub(super) fn eig(a: &Mat) -> Result<(Eig, Work), EigError> {
         })
         .collect();
     work.0 += (n * n) as f64 * (6.0 + COMPLEX) + n as f64 * 3.0 * DIVISION;
+    if !kappa {
+        return Ok((Eig { values, right, left, cond, kappa2: f64::NAN }, work));
+    }
     let (vn, w) = right.norm2()?;
     work += w;
     let (wn, w) = left.norm2()?;

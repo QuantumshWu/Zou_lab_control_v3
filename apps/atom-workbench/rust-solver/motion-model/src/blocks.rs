@@ -14,16 +14,14 @@
 //! 记号), so a block's ground states are its indices below `GROUND`.
 
 use motion_atom::GROUND;
-use motion_core::{eig_blocks, Eig, EigBlocks, EigError, Lu, Mat, Work, COMPLEX, C64, DIVISION, MOVED};
+use motion_core::{eig_blocks_no_kappa, eig_no_kappa, Eig, EigBlocks, EigError, Lu, Mat, Work, COMPLEX, C64, DIVISION, MOVED};
 
 /// A block-diagonal decomposition of a node's rest generator (spec §6).
 #[derive(Clone, Debug)]
 pub struct BlockEig {
-    /// Per block its decomposition (Λ, V, W on the block's own indices) and the partition. The values are those of
-    /// Ĝ₀ − `shift`·I (rad/µs).
+    /// Per block its decomposition (Λ, V, W on the block's own indices, each value's condition) and the partition.
+    /// The values are those of Ĝ₀ − `shift`·I (rad/µs). κ₂ is not made (`eig_blocks_no_kappa`): nothing reads it.
     pub eig: EigBlocks,
-    /// Per block κ₂(V).
-    pub kappa2: Vec<f64>,
     /// The real shift the values are taken against (rad/µs): 0 from `decompose`; c_g, the mean of the ground
     /// diagonals (`16_refold_paths.md` §2), after `refine_ground`, so that the ground-like values stand near zero and
     /// μ = ν_a + ν_b* takes no difference of large numbers. A real shift moves no eigenvector.
@@ -32,11 +30,10 @@ pub struct BlockEig {
 
 /// The block eigen-decomposition of Ĝ₀ on the given blocks (spec §6). Owner: "块本征分解". Precondition: the
 /// blocks partition P and Ĝ₀ has no element between them. Guarantee: `eig`'s per block, A·V = V·Λ to n·u·‖A‖ on
-/// each block; `shift` 0. Work: `eig_blocks`'.
+/// each block; `shift` 0; no κ₂. Work: `eig_blocks_no_kappa`'.
 pub fn decompose(generator: &Mat, blocks: &[Vec<usize>]) -> Result<(BlockEig, Work), EigError> {
-    let (eig, work) = eig_blocks(generator, blocks)?;
-    let kappa2 = eig.eigs.iter().map(|e| e.kappa2).collect();
-    Ok((BlockEig { eig, kappa2, shift: 0.0 }, work))
+    let (eig, work) = eig_blocks_no_kappa(generator, blocks)?;
+    Ok((BlockEig { eig, shift: 0.0 }, work))
 }
 
 /// The reference's refinement on the ground-like invariant subspace (spec §6; `16_refold_paths.md` §2): one Newton
@@ -44,7 +41,7 @@ pub fn decompose(generator: &Mat, blocks: &[Vec<usize>]) -> Result<(BlockEig, Wo
 /// `generator` on its blocks; `ground_like` per block the number n_g of ground-like dressed states, which is the
 /// block's count of ground states (its indices below `GROUND`). Guarantee: the subspace invariant to the Newton
 /// step's quadratic order; the values re-taken against c_g (`shift` = c_g, the mean of Re Ĝ₀ over every ground
-/// diagonal), W = V⁻¹ again, each value's condition and κ₂ anew. Work: per block the residuals, the step, the Ritz
+/// diagonal), W = V⁻¹ again, each value's condition anew. Work: per block the residuals, the step, the Ritz
 /// problem's `eig`, the inverse and the norms, counted.
 ///
 /// With A = Ĝ₀ − c_g on the block, g the ground-like columns, e the others:
@@ -126,7 +123,7 @@ pub fn refine_ground(eig: &mut BlockEig, generator: &Mat, ground_like: &[usize])
             }
         }
         work += Work(COMPLEX * (ng * ng * nb) as f64);
-        let (small, w) = motion_core::eig(&gm)?;
+        let (small, w) = eig_no_kappa(&gm)?;
         work += w;
         for (kk, &col) in g.iter().enumerate() {
             let mut x = vec![C64::ZERO; nb];
@@ -149,8 +146,7 @@ pub fn refine_ground(eig: &mut BlockEig, generator: &Mat, ground_like: &[usize])
         let (inv, w) = lu.inverse();
         work += w;
         e.left = inv;
-        work += conditions(e)?;
-        eig.kappa2[k] = e.kappa2;
+        work += conditions(e);
     }
     eig.shift = centre;
     Ok(work)
@@ -212,8 +208,8 @@ fn residuals(a: &Mat, cols: &[Vec<C64>], values: &[C64]) -> (Vec<Vec<C64>>, Work
     (out, work)
 }
 
-/// Each value's condition ‖w_k‖‖v_k‖/|w_k·v_k| and κ₂(V) = ‖V‖₂‖W‖₂, of a decomposition whose V and W changed.
-fn conditions(e: &mut Eig) -> Result<Work, EigError> {
+/// Each value's condition ‖w_k‖‖v_k‖/|w_k·v_k| of a decomposition whose V and W changed (κ₂ not made: no reader).
+fn conditions(e: &mut Eig) -> Work {
     let n = e.values.len();
     let mut work = Work::default();
     for k in 0..n {
@@ -226,12 +222,7 @@ fn conditions(e: &mut Eig) -> Result<Work, EigError> {
         e.cond[k] = (wn * vn).sqrt() / dot.abs();
     }
     work += Work((COMPLEX + 6.0) * (n * n) as f64 + 3.0 * DIVISION * n as f64);
-    let (nv, w) = e.right.norm2()?;
-    work += w;
-    let (nw, w) = e.left.norm2()?;
-    work += w;
-    e.kappa2 = nv * nw;
-    Ok(work)
+    work
 }
 
 #[cfg(test)]
