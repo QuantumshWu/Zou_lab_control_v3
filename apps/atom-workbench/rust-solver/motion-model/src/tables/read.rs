@@ -6,7 +6,7 @@ use super::fit::ranks;
 use super::kernel::{sum_terms, KernelSource, Slopes, Term, ROWS};
 use crate::fold::{FoldPlan, FoldPoint as Point, TableTarget};
 use crate::node::flat::{Making, Node};
-use motion_core::{Work, C64, COMPLEX, MOVED};
+use motion_core::{Work, C64, COMPLEX, ELEMENTARY, MOVED};
 use std::sync::atomic::AtomicU64;
 
 /// One piece of the bought tables (spec §2.5).
@@ -412,7 +412,7 @@ pub(crate) fn lay(fold: &FoldPlan, sums: &[Vec<f64>], segments_padded: &[usize],
 
 /// D6's direct terms (spec 12 §5.9): each direct output's value Σ_k (Σ_atoms coords·x)·basis_k at its places (every
 /// element its own place, a jump element times its W_e, as the point fold writes them; a masked place skipped). `c`
-/// the coefficients' buffer. Work: per atom and basis vector one `COMPLEX`, per element and basis vector one.
+/// the coefficients' buffer. Work: per atom and basis vector, and per element and basis vector, four `COMPLEX` (the value and three gradients).
 pub(crate) fn direct_into(fold: &FoldPlan, x: &[(C64, [C64; 3])], we: &[f64], c: &mut Vec<(C64, [C64; 3])>, node: &mut Node) -> Work {
     let (n2, slots) = (node.dimension() * node.dimension(), node.slots());
     let mut work = 0usize;
@@ -429,7 +429,7 @@ pub(crate) fn direct_into(fold: &FoldPlan, x: &[(C64, [C64; 3])], we: &[f64], c:
                     c[k].1[j] += q * g[j];
                 }
             }
-            work += r;
+            work += 4 * r;
         }
         for (e, &place) in d.places.iter().enumerate() {
             if place == u32::MAX {
@@ -443,7 +443,7 @@ pub(crate) fn direct_into(fold: &FoldPlan, x: &[(C64, [C64; 3])], we: &[f64], c:
                     g[j] += c[k].1[j] * b;
                 }
             }
-            work += r;
+            work += 4 * r;
             let place = place as usize;
             match d.target {
                 TableTarget::Generator => {
@@ -515,8 +515,8 @@ fn most_values(fold: &FoldPlan, cells: &[u32], sums: &[Vec<f64>], padded: &[usiz
 /// most (spec §3.2, the s₂′ denominator; PLAN l.265): the largest moduli per kind [value, gradient] on the node as
 /// written, the tables' and directs' terms in and before θ and the decay -- the generator's entries the tables (places
 /// and conjugate places) and directs write, the jump elements (weighed), the lift. One pass over the written places,
-/// the largest |z|² taken and its root once (the prototype's `largest`, impl-n fold_tabled.rs l.455–476). Work: none
-/// counted.
+/// the largest |z|² taken and its root once (the prototype's `largest`, impl-n fold_tabled.rs l.455–476). Work: three
+/// per number scanned (counted by the caller, `node_into`).
 pub(crate) fn kinds(cells: &[u32], node: &Node) -> [[f64; 2]; KINDS] {
     let (n2, slots) = (node.dimension() * node.dimension(), node.slots());
     let sn2 = slots * n2;
@@ -559,7 +559,8 @@ fn written_cells(fold: &FoldPlan) -> Vec<u32> {
 
 /// The node's strict interpolation bound per kind (spec §3.4): [values over most_value, gradients over most_gradient,
 /// of the gradients the part through the values' bounds, the part through the slopes'], the largest over each kind's
-/// groups. Work: per table and term 6.
+/// groups. Work: per family coordinate and term four `ELEMENTARY` (the moduli), per table and term twelve (counted by
+/// the caller, `node_into`).
 fn interpolation(fold: &FoldPlan, tables: &Tables, piece: usize, point: &Point, sc: &mut TableScratch, j_node: usize, most: &[[f64; 2]; KINDS], making: Making) -> [f64; 4] {
     let p = &tables.pieces[piece];
     let counts = group_counts(fold);
@@ -712,6 +713,12 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
         sc.cells = written_cells(fold);
         sc.cells_of = fold as *const FoldPlan as usize;
     }
+    // The counted work of the passes that only compare and add (most₀, most, D11's moduli and groups), by their sizes.
+    let non_lift: usize = fold.tables.iter().filter(|t| making.lift || t.target != TableTarget::Lift).map(|t| (t.rows * t.cols) as usize).sum();
+    let values = node.slots() * node.dimension() * node.dimension();
+    let (cells, jumps) = (sc.cells.len(), node.jump.len());
+    let most0_work = Work(MOVED * (values + jumps) as f64 + (3.0 + MOVED) * non_lift as f64 + 3.0 * (cells + jumps) as f64);
+    let most_work = Work(3.0 * (4 * (cells + jumps) + node.lift.len()) as f64);
     // D2.
     let piece = match tables.piece_at(point.s) {
         Some(p) => p,
@@ -725,8 +732,8 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     work += coords(fold, point, sc, 0, 1, tables.held);
     stage(13, &mut clock, work, &mut last);
     group_weights(fold, point, sc);
-    stage(14, &mut clock, work, &mut last);
     work += Work(24.0 * node.jump.len() as f64);
+    stage(14, &mut clock, work, &mut last);
     // D4 needs ψ at J = 0 only (its powers are of the atoms' shifts).
     work += tail_prep(fold, tables, point, sc);
     stage(1, &mut clock, work, &mut last);
@@ -754,6 +761,7 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
         most
     };
     let most0 = most_with(sc, node);
+    work += most0_work;
     let tails = |sc: &TableScratch, most: &[[f64; 2]; KINDS], j: usize| -> [f64; 2] {
         let mut x = [0.0f64; 2];
         for k in 0..KINDS {
@@ -792,6 +800,7 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     let mut beyond = false;
     let most = loop {
         let most = kinds(&sc.cells, node);
+        work += most_work;
         stage(11, &mut clock, work, &mut last);
         match rule {
             TermsRule::Share(share) => {
@@ -817,6 +826,13 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     // D11: the deviation (spec §4).
     let tail = tails(sc, &most, j);
     let interpolation = interpolation(fold, tables, piece, point, sc, j, &most, making);
+    {
+        // Per family and term its moduli (four a coordinate), per table and term twelve.
+        let terms = j.min(tables.held);
+        let coordinates: usize = fold.families.iter().map(|f| f.rank as usize * if matches!(f.kind, crate::fold::FamilyKind::Leg) { 1 } else { terms }).sum();
+        let tabled = fold.tables.iter().filter(|t| making.lift || t.target != TableTarget::Lift).count();
+        work += Work(4.0 * ELEMENTARY * coordinates as f64 + 12.0 * (tabled * terms) as f64);
+    }
     let r_p = p.sample_norms.iter().copied().fold(0.0, f64::max);
     let x_tw = r_p * point.s * inputs.truncation[0];
     let eps = p.moved[0] + if x_tw < 1.0 { x_tw / (1.0 - x_tw) } else { f64::INFINITY };
