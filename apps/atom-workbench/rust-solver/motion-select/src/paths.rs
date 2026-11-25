@@ -214,27 +214,47 @@ fn marked(paths: &Paths, path: &Path) -> Vec<usize> {
     out
 }
 
-/// P0 (§9.2): the cut at every `CUT_EVERY`-th node, the majority; and the number of ground-like pairs. Work: per such
-/// node the point node, the block decomposition with the refinement, and the sector (`Sector::of`: its C is made too,
-/// the one constructor of the pairs' μ). Err where a node cannot be made.
-fn pre_scan(path: &Path, model: &Model, reference: bool) -> Result<(usize, usize, Work), String> {
+/// The cut's inputs at one node (§4.3): the ground-like pairs' |μ| ascending, the populations' largest |μ| (the
+/// floor) and the optical gap.
+struct CutInputs {
+    moduli: Vec<f64>,
+    floor: f64,
+    gap: f64,
+}
+
+impl CutInputs {
+    /// A sector's.
+    fn of(sector: &Sector) -> CutInputs {
+        let (order, moduli) = ground_order(sector);
+        let pairs = sector.pairs();
+        let floor = order.iter().filter(|&&i| pairs[i].0 == pairs[i].1).map(|&i| sector.mu[i].abs()).fold(0.0, f64::max);
+        let gap = (0..sector.dimension).filter(|&i| !sector.ground_like[i]).map(|i| sector.mu[i].abs()).fold(f64::INFINITY, f64::min);
+        CutInputs { moduli, floor, gap }
+    }
+}
+
+/// The majority over the pre-scan's nodes of their cuts above `above` pairs (P0's with 0; §9.10's `cut_above`); none
+/// where every node's P holds all its ground-like pairs already.
+fn majority_above(inputs: &[CutInputs], above: usize) -> Option<usize> {
+    let cuts: Vec<usize> = inputs.iter().filter_map(|c| cut(&c.moduli, c.floor, c.gap, above)).collect();
+    (!cuts.is_empty()).then(|| majority(&cuts))
+}
+
+/// P0 (§9.2): the cut's inputs at every `CUT_EVERY`-th node. Work: per such node the point node, the block
+/// decomposition with the refinement, and the sector (`Sector::of`: its C is made too, the one constructor of the
+/// pairs' μ). Err where a node cannot be made.
+fn pre_scan(path: &Path, model: &Model, reference: bool) -> Result<(Vec<CutInputs>, Work), String> {
     let mut work = Work::default();
     let mut cuts = Vec::new();
-    let mut most = usize::MAX;
     let making = site_making(model, reference);
     for &(t, r, kappa) in path.nodes.iter().step_by(CUT_EVERY) {
         let node = model.point_node(&r, &kappa, t)?;
         work += node.work();
         let (sector, w) = node_sector(&node, &making)?;
         work += w;
-        let (order, moduli) = ground_order(&sector);
-        let pairs = sector.pairs();
-        let floor = order.iter().filter(|&&i| pairs[i].0 == pairs[i].1).count();
-        let gap = (0..sector.dimension).filter(|&i| !sector.ground_like[i]).map(|i| sector.mu[i].abs()).fold(f64::INFINITY, f64::min);
-        cuts.push(cut(&moduli, floor, gap));
-        most = most.min(order.len());
+        cuts.push(CutInputs::of(&sector));
     }
-    Ok((majority(&cuts), most, work))
+    Ok((cuts, work))
 }
 
 /// A model's making (`site::Making`).
@@ -313,15 +333,17 @@ fn run_one(paths: &Paths, path: &Path, model: &Model, reference: bool) -> Result
         return Err("a path without nodes".into());
     }
     let landing = marked(paths, path);
-    let (mut k, most, mut work) = pre_scan(path, model, reference)?;
+    let (inputs, mut work) = pre_scan(path, model, reference)?;
+    let mut k = majority_above(&inputs, 0).ok_or("no cut at the path's nodes")?;
     let mut whole = false;
-    let mut s = scan(paths, path, model, reference, k, whole, k < most, 0, Begin::Scout(path.ground.clone()), &landing, None)?;
-    // P2: grow P from the earliest unusable window's entry, the whole sector once P holds every ground-like pair;
-    // bounded by their count.
+    let grows = |k: usize| majority_above(&inputs, k).is_some();
+    let mut s = scan(paths, path, model, reference, k, whole, grows(k), 0, Begin::Scout(path.ground.clone()), &landing, None)?;
+    // P2: grow P from the earliest unusable window's entry by the cut above it (§9.10 `cut_above`: the same rule over
+    // the larger cuts, the majority), the whole sector once P holds every ground-like pair; bounded by their count.
     while let Some(at) = slow_set::usable(paths, path, &s) {
         let old_k = (k, whole);
-        if k < most {
-            k += 1;
+        if let Some(above) = majority_above(&inputs, k) {
+            k = above;
         } else if !whole {
             whole = true;
         } else {
@@ -332,7 +354,7 @@ fn run_one(paths: &Paths, path: &Path, model: &Model, reference: bool) -> Result
             Some((wi, e)) if e[V].0 > 0 => {
                 let e: [(usize, Vec<C64>); VARIANTS] = e.try_into().expect("one per variant");
                 let from = e[V].0;
-                let new = scan(paths, path, model, reference, k, whole, k < most, from, Begin::Entry(e.clone()), &landing, Some(old_k))?;
+                let new = scan(paths, path, model, reference, k, whole, grows(k), from, Begin::Entry(e.clone()), &landing, Some(old_k))?;
                 let bridge = new.bridge.clone();
                 s = merge(s, new, &e, wi);
                 if let Some((hand, u_in)) = bridge {
@@ -345,7 +367,7 @@ fn run_one(paths: &Paths, path: &Path, model: &Model, reference: bool) -> Result
                 }
             }
             _ => {
-                s = scan(paths, path, model, reference, k, whole, k < most, 0, Begin::Scout(path.ground.clone()), &landing, None)?;
+                s = scan(paths, path, model, reference, k, whole, grows(k), 0, Begin::Scout(path.ground.clone()), &landing, None)?;
             }
         }
     }
@@ -626,11 +648,9 @@ pub fn memory_at(node: Node, blocks: &[Vec<usize>], classes: &[motion_model::Cla
     let ground: Vec<usize> = blocks.iter().map(|b| b.iter().filter(|&&i| i < motion_atom::GROUND).count()).collect();
     let making = site::Making { blocks, ground: Some(ground), classes, hbar_over_mass };
     let Ok((sector, _)) = node_sector(&node, &making) else { return f64::INFINITY };
-    let (order, moduli) = ground_order(&sector);
-    let pairs = sector.pairs();
-    let floor = order.iter().filter(|&&i| pairs[i].0 == pairs[i].1).count();
-    let gap = (0..sector.dimension).filter(|&i| !sector.ground_like[i]).map(|i| sector.mu[i].abs()).fold(f64::INFINITY, f64::min);
-    let p = site::slow_set(&sector, cut(&moduli, floor, gap));
+    let c = CutInputs::of(&sector);
+    let Some(k) = cut(&c.moduli, c.floor, c.gap, 0) else { return f64::INFINITY };
+    let p = site::slow_set(&sector, k);
     let Ok((fold, _)) = riccati::fold_slow(&sector, &p) else { return f64::INFINITY };
     match riccati::separated(&fold, &[]) {
         (true, Some(e), _) => riccati::memory(&e.values),

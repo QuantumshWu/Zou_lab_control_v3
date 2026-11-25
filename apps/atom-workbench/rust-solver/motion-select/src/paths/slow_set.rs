@@ -9,38 +9,39 @@
 //!    optical gap ÷ P's largest |μ|"; the cut of largest ratio. It parts the ground-like pairs of one frequency
 //!    cluster from the coherences across clusters; where those are near resonance (GMD1C) there is no gap and all go
 //!    into P.
-//! 4. A path's P: the cut every 4 nodes, the majority.
+//! 4. A path's P: the cut every `CUT_EVERY` nodes, the majority; P grown by the same rule above it (`cut_above`).
 //! 5. Whether the cut is usable by three measured accounts: the per-node check (an unseparated node takes the whole
 //!    sector itself, `riccati::separated`), e_fold's last ratio, e_ad's q̂ < 1 with its booked value within its share
 //!    (§7.4–§7.5), window by window. Not usable: from that window's entry P grows along the ground-like pairs' order,
 //!    else the whole sector (§9.10). e_fibre beyond its share likewise. 【REVIEW_LOG 160–180, 877–883】
 
-/// The cut at one node (spec §4.3). Owner: "慢集 P". Inputs: `moduli` the ground-like pairs' |μ| sorted ascending
-/// (1/µs; the zero mode first), `floor` the number of ground-like populations (the least cut), `optical_gap` the
-/// least |μ| of the pairs that are not ground-like (1/µs). Returns the number of ground-like pairs in P, in
-/// `floor..=moduli.len()`. Guarantee: the cut of largest ratio at or above the floor; among equal ratios the
-/// smallest cut; P's largest |μ| exactly zero gives an infinite ratio. Work: 3 per pair.
-pub(crate) fn cut(moduli: &[f64], floor: usize, optical_gap: f64) -> usize {
+/// The cut at one node (spec §4.3), above a slow set of `above` pairs (§9.10 `cut_above`; 0 for P0's cut). Owner:
+/// "慢集 P". Inputs: `moduli` the ground-like pairs' |μ| sorted ascending (1/µs; the zero mode first), `floor` the
+/// largest |μ| of the ground-like populations (1/µs: every cut holds them all, P's largest |μ| no less than it),
+/// `optical_gap` the least |μ| of the pairs that are not ground-like (1/µs). Returns the number of ground-like pairs
+/// in P: of the cuts at or above the floor holding more than `above` pairs, the one of largest ratio (Q's least |μ|,
+/// the next pair's or past the last the optical gap, over P's largest); among equal ratios the smallest; P's largest
+/// |μ| exactly zero an infinite ratio. None where no such cut is (`above` holds every pair). Work: 3 per pair.
+pub(crate) fn cut(moduli: &[f64], floor: f64, optical_gap: f64, above: usize) -> Option<usize> {
     let n = moduli.len();
-    if n == 0 {
-        return 0;
-    }
-    let floor = floor.clamp(1, n);
-    let mut best = n;
+    let mut best: Option<usize> = None;
     let mut best_ratio = f64::NEG_INFINITY;
-    for k in floor..=n {
+    for k in (above + 1).max(1)..=n {
         let largest = moduli[k - 1];
+        if largest < floor {
+            continue;
+        }
         let next = if k < n { moduli[k] } else { optical_gap };
         let ratio = if largest > 0.0 { next / largest } else { f64::INFINITY };
         if ratio > best_ratio {
             best_ratio = ratio;
-            best = k;
+            best = Some(k);
         }
     }
     best
 }
 
-/// A path's P: the cut read every 4 nodes, the majority (spec §4.4). Guarantee: the most frequent cut; a tie goes to
+/// A path's P: the cut read every `CUT_EVERY` nodes, the majority (spec §4.4). Guarantee: the most frequent cut; a tie goes to
 /// the larger cut (the larger P keeps more of the slow modes, the safe side of rule 1). Precondition: `cuts` not
 /// empty. Work: none counted.
 pub(crate) fn majority(cuts: &[usize]) -> usize {
