@@ -176,9 +176,9 @@ fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution, String> {
     record.stage_times_ms.push(("侦察".into(), ms(t0)));
     record.stage_work.push(("侦察".into(), scout_work.0));
     let walked = samples(rms_kappa(scouted.runs.iter().flat_map(|(_, o)| o.readings.iter().filter(|r| r.held).map(|r| &r.kappa))));
-    // The tables' low end: the least tweezer intensity the scout's nodes reached (`Plan::buy_over`). The trajectories'
-    // record of it is still to come (step); until then the whole [0, 1].
-    let low = 0.0;
+    // The tables' low end: the least tweezer intensity the scout's nodes reached (`Outcome::least_intensity`, +∞ for a
+    // trajectory that took no step), over the scout's trajectories.
+    let low = scouted.runs.iter().map(|(_, o)| o.least_intensity).fold(f64::INFINITY, f64::min);
     // A model with its tables bought on the scout's walk (`Model::buy_tables`), once, right after it is built; none
     // where the walk never left the focus (low ≥ 1: no stretch of s to table).
     let tabled = |mut model: Model| -> Result<Model, String> {
