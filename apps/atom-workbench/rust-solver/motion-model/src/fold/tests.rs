@@ -546,7 +546,7 @@ fn fold_member_spread_bit_for_bit() {
     assert!(plan.jump_elements.iter().any(|e| e.keys.len() > 1), "members to spread");
     for kappa in [[0.0, 0.0, 0.0], [1.0, -1.0, 0.5], [30.0, -20.0, 10.0], [-7.3, 0.001, 123.4]] {
         for e in 0..plan.jump_elements.len() {
-            let (x, y) = (plan.member_spread(&scene, e, &kappa), before(e, &kappa));
+            let (x, y) = (plan.member_spread(e, &kappa), before(e, &kappa));
             assert_eq!(x.to_bits(), y.to_bits(), "element {e} at {kappa:?}: {x:e} vs {y:e}");
         }
     }

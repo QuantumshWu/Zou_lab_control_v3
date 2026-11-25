@@ -32,7 +32,7 @@ pub(crate) struct ModelSide<'a> {
 /// the largest over the jump elements (`FoldPlan::member_spread`).
 pub(crate) fn inputs_at(side: &ModelSide, point: &Point) -> ([f64; 2], f64) {
     let (_, truncation) = side.tweezer.truncation(point.tweezer_terms as usize, point.tweezer_delta);
-    let spread = (0..side.fold.jump_elements.len()).map(|e| side.fold.member_spread(side.scene, e, &point.kappa)).fold(0.0, f64::max);
+    let spread = (0..side.fold.jump_elements.len()).map(|e| side.fold.member_spread(e, &point.kappa)).fold(0.0, f64::max);
     (truncation, spread)
 }
 

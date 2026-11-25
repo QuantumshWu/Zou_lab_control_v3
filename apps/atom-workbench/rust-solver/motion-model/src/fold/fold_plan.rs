@@ -305,8 +305,8 @@ pub struct DopplerTerm {
 }
 
 /// A key's Doppler terms (`Scene::doppler`'s, laid once): per nonzero coordinate c on generator g, c·ħ/m, k_g and
-/// ½|k_g|², k_g the beam's wave vector as the scene makes it ((d/|d|)·k, |d| = √(d·d); the carrier's zero). Work: none
-/// counted (once per model).
+/// ½|k_g|², k_g the beam's wave vector (`Beam::wave_vector`, the scene's own; the carrier's zero). Work: none counted
+/// (once per model).
 pub(crate) fn doppler_terms(scene: &Scene, key: &[i32]) -> Vec<DopplerTerm> {
     let beams = scene.light().field.beams();
     let hm = scene.hbar_over_mass();
@@ -314,13 +314,7 @@ pub(crate) fn doppler_terms(scene: &Scene, key: &[i32]) -> Vec<DopplerTerm> {
         .enumerate()
         .filter(|(_, &c)| c != 0)
         .map(|(g, &c)| {
-            let k: Vec3 = if g < beams.len() {
-                let d = beams[g].direction;
-                let length = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-                d.map(|x| x / length).map(|x| x * beams[g].wave_number)
-            } else {
-                [0.0; 3]
-            };
+            let k: Vec3 = if g < beams.len() { beams[g].wave_vector() } else { [0.0; 3] };
             let k2 = k[0] * k[0] + k[1] * k[1] + k[2] * k[2];
             DopplerTerm { scale: f64::from(c) * hm, wave: k, half: 0.5 * k2 }
         })
@@ -443,8 +437,8 @@ impl FoldPlan {
 
     /// X of a jump element at κ (§5.10): max over its members' keys of |w_m − w̄|/ω_e, ω_e = rest − w̄; +∞ where
     /// ω_e ≤ 0; w_m from the members' Doppler terms laid at the draft (`JumpElement::members`), bit for bit
-    /// `Scene::doppler`'s (`scene` unused, kept for the callers). Work: per member its terms, twice.
-    pub fn member_spread(&self, _scene: &Scene, element: usize, kappa: &Vec3) -> f64 {
+    /// `Scene::doppler`'s. Work: per member its terms, twice.
+    pub fn member_spread(&self, element: usize, kappa: &Vec3) -> f64 {
         let e = &self.jump_elements[element];
         let w = |m: &Vec<DopplerTerm>| doppler_at(m, kappa);
         let mean = e.members.iter().map(w).sum::<f64>() / e.members.len().max(1) as f64;
