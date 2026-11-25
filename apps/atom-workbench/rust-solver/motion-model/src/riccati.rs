@@ -271,12 +271,15 @@ pub fn fold_slow(sector: &Sector, p: &[usize]) -> Result<(Fold, Work), Unseparat
         }
     }
     work += Work((DIVISION + 2.0 * COMPLEX) * (q * s) as f64);
+    // The map's buffers, reused over its steps (the products written in place, round 16).
+    let (mut xm, mut wm, mut zf, mut xz) = (Mat::zeros(q, s), Mat::default(), Mat::default(), Mat::default());
     let map = |x: &[C64]| -> (Vec<C64>, Mat, Work) {
-        let xm = Mat { rows: q, cols: s, data: x.to_vec() };
-        let (mut wm, mut w) = Mat::mul(&c_f, &xm);
+        xm.data.copy_from_slice(x);
+        let mut w = Mat::mul_into(&c_f, &xm, &mut wm);
         w += wm.add_scaled(C64::ONE, &c_s);
-        let (zs, zf, w1) = basis.land_parts(&wm, p, &f);
-        let (xz, w2) = Mat::mul(&xm, &zs);
+        let mut zs = Mat::default();
+        let w1 = basis.land_parts_into(&wm, p, &f, &mut zs, &mut zf);
+        let w2 = Mat::mul_into(&xm, &zs, &mut xz);
         let next = xz.data.iter().zip(&zf.data).zip(&den).map(|((a, b), r)| (*a - *b) * *r).collect();
         (next, zs, w + w1 + w2 + Work(2.0 * COMPLEX * (q * s) as f64))
     };
@@ -325,12 +328,15 @@ pub fn solve_s(fold: &Fold, rhs: &Mat, scale: f64) -> Result<(Solved, Work), Uns
     debug_assert!(!fold.den.is_empty() || q * s == 0, "a fold not slimmed");
     let mut work = Work::default();
     // N(Y) = (B·C_F·Y)_F − X·(B·C_F·Y)_S − Y·Z_S; its (B·C_F·Y)_S handed back beside.
+    // The step's buffers, reused over its steps (the products written in place, round 16).
+    let (mut ym, mut u, mut nf, mut xn, mut yz) = (Mat::zeros(q, s), Mat::default(), Mat::default(), Mat::default(), Mat::default());
     let jacobi = |y: &[C64]| -> (Vec<C64>, Mat, Work) {
-        let ym = Mat { rows: q, cols: s, data: y.to_vec() };
-        let (u, mut w) = Mat::mul(&fold.c_f, &ym);
-        let (ns, nf, w1) = fold.basis.land_parts(&u, &fold.p, &fold.f);
-        let (xn, w3) = Mat::mul(&fold.x, &ns);
-        let (yz, w4) = Mat::mul(&ym, &fold.z_s);
+        ym.data.copy_from_slice(y);
+        let mut w = Mat::mul_into(&fold.c_f, &ym, &mut u);
+        let mut ns = Mat::default();
+        let w1 = fold.basis.land_parts_into(&u, &fold.p, &fold.f, &mut ns, &mut nf);
+        let w3 = Mat::mul_into(&fold.x, &ns, &mut xn);
+        let w4 = Mat::mul_into(&ym, &fold.z_s, &mut yz);
         w += w1 + w3 + w4;
         let next = (0..q * s).map(|k| (rhs.data[k] - (nf.data[k] - xn.data[k] - yz.data[k])) * fold.den[k]).collect();
         (next, ns, w + Work((COMPLEX + 3.0 * MOVED) * (q * s) as f64))

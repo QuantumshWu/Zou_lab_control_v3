@@ -912,7 +912,7 @@ fn measure_pgc3d_node() {
     fn best<T>(mut f: impl FnMut() -> T) -> (T, f64) {
         let mut least = f64::INFINITY;
         let mut out = None;
-        for _ in 0..5 {
+        for _ in 0..20 {
             let t = Instant::now();
             let v = f();
             least = least.min(t.elapsed().as_secs_f64() * 1e3);

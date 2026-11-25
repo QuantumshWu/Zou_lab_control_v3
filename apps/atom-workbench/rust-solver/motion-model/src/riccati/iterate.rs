@@ -128,8 +128,8 @@ impl Anderson {
     }
 
     /// The next iterate from x and g(x): plain g(x) where no difference is held yet (the first step) or the normal
-    /// equations are singular (the window then restarts). Work: the differences, the Gram matrix k²·len and the k × k
-    /// solve, counted.
+    /// equations are singular (the window then restarts). Work: the differences, the Gram matrix with its right-hand
+    /// side k·(k + 1)·len (one product) and the k × k solve, counted.
     fn next(&mut self, x: &[C64], g: &[C64]) -> (Vec<C64>, Work) {
         let n = x.len();
         let mut work = Work(MOVED * 2.0 * n as f64);
@@ -143,24 +143,30 @@ impl Anderson {
         if k == 0 {
             return (g.to_vec(), work);
         }
-        let dr: Vec<Vec<C64>> = (0..k).map(|j| (0..n).map(|i| self.rs[j + 1][i] - self.rs[j][i]).collect()).collect();
+        // The differences ΔR (k × len, conjugated, rows) and [ΔR, r_k] (len × (k + 1)); the Gram matrix and the
+        // right-hand side as one product ΔR†·[ΔR, r_k].
+        let mut left = Mat::zeros(k, n);
+        let mut right = Mat::zeros(n, k + 1);
+        for j in 0..k {
+            for i in 0..n {
+                let z = self.rs[j + 1][i] - self.rs[j][i];
+                left.data[j * n + i] = z.conj();
+                right.data[i * (k + 1) + j] = z;
+            }
+        }
+        for i in 0..n {
+            right.data[i * (k + 1) + k] = self.rs[k][i];
+        }
+        let (gram, w) = Mat::mul(&left, &right);
+        work += w + Work(MOVED * (2 * k * n + n) as f64);
         let mut a = Mat::zeros(k, k);
         let mut rhs = Mat::zeros(k, 1);
         for p in 0..k {
             for q in 0..k {
-                let mut s = C64::ZERO;
-                for (u, v) in dr[p].iter().zip(&dr[q]) {
-                    s = s.mul_add(u.conj(), *v);
-                }
-                a[(p, q)] = s;
+                a[(p, q)] = gram[(p, q)];
             }
-            let mut s = C64::ZERO;
-            for (u, v) in dr[p].iter().zip(&self.rs[k]) {
-                s = s.mul_add(u.conj(), *v);
-            }
-            rhs[(p, 0)] = s;
+            rhs[(p, 0)] = gram[(p, k)];
         }
-        work += Work(MOVED * (k * n) as f64 + COMPLEX * ((k * k + k) * n) as f64);
         let gamma = match Lu::factor(&a) {
             Ok((lu, w)) => {
                 work += w;

@@ -36,7 +36,8 @@ fn dense_shapes_identity_adjoint() {
     assert_eq!(r.data, vec![0.0, 0.0, 3.0, 0.0]);
 }
 
-/// The blocked products are the plain loop's bit for bit (shapes across the 8 × 8 blocks and the groups of four);
+/// The products are the plain loop's to rounding (the kernel, `dense/gemm.rs`; shapes across its 3 × 4 tiles), their
+/// _into forms the same numbers on a reused buffer;
 /// the adjoint product is the product with the adjoint; the multiply-add, apply and add_scaled agree; the work is
 /// n·k·m `COMPLEX`.
 #[test]
@@ -44,11 +45,18 @@ fn dense_products_are_the_plain_loop_s() {
     for (n, k, m) in [(1, 1, 1), (3, 5, 2), (13, 11, 17), (16, 8, 24), (9, 20, 7)] {
         let (a, b) = (random(n, k, 2), random(k, m, 3));
         let (c, w) = Mat::mul(&a, &b);
-        assert_eq!(c, naive(&a, &b), "{n}x{k}x{m}");
+        let near = |x: &Mat, y: &Mat| x.data.iter().zip(&y.data).all(|(p, q)| (*p - *q).abs() <= 8.0 * k as f64 * UNIT_ROUNDOFF * (1.0 + q.abs()));
+        assert!(near(&c, &naive(&a, &b)), "{n}x{k}x{m}");
         assert_eq!(w, Work((n * k * m) as f64 * COMPLEX));
         let at = random(k, n, 4);
         let (d, _) = Mat::adjoint_mul(&at, &b);
-        assert_eq!(d, naive(&at.adjoint(), &b));
+        assert!(near(&d, &naive(&at.adjoint(), &b)));
+        // The _into forms on a reused buffer: the same numbers.
+        let mut reuse = Mat::zeros(1, 1);
+        Mat::mul_into(&a, &b, &mut reuse);
+        assert_eq!(reuse, c);
+        Mat::adjoint_mul_into(&at, &b, &mut reuse);
+        assert_eq!(reuse, d);
         let mut e = random(n, m, 5);
         let start = e.clone();
         let alpha = C64::new(0.5, -1.25);
@@ -132,4 +140,68 @@ fn dense_lu_factor_solve_inverse() {
     let col0 = Mat { rows: 3, cols: 3, data: vec![C64::ZERO, C64::ONE, C64::ONE, C64::ZERO, C64::ONE, C64::real(2.0), C64::ZERO, C64::ONE, C64::real(3.0)] };
     assert_eq!(Lu::factor(&col0).unwrap_err(), Singular { column: 0 });
     assert!(Lu::factor(&s).is_err());
+}
+
+/// The kernel (`dense/gemm.rs`) against the scalar loop it replaced (`product_reference`), plain and adjoint, on the
+/// fold's shapes and on edge shapes (rows and columns not multiples of the 3 × 4 tile, k of 1 and 0, one row, one
+/// column): each element within k·u of its own Σ_k|a_ik||b_kj|; the work the same n·k·m `COMPLEX`.
+#[test]
+fn dense_gemm_is_the_scalar_loop_to_rounding() {
+    let shapes = [(64, 542, 34), (542, 34, 34), (34, 542, 34), (24, 24, 816), (816, 24, 24), (816, 8, 24), (1, 1, 1), (1, 7, 1), (2, 3, 5), (3, 1, 4), (4, 5, 3), (7, 1, 9), (5, 0, 3), (3, 4, 0), (0, 4, 3), (31, 33, 35), (1, 100, 13), (13, 100, 1)];
+    let mut worst: f64 = 0.0;
+    for (s, &(m, k, n)) in shapes.iter().enumerate() {
+        for adjoint in [false, true] {
+            let a = if adjoint { random(k, m, 900 + s as u64) } else { random(m, k, 900 + s as u64) };
+            let b = random(k, n, 950 + s as u64);
+            let (got, w) = if adjoint { Mat::adjoint_mul(&a, &b) } else { Mat::mul(&a, &b) };
+            assert_eq!(w.0, (m * k * n) as f64 * COMPLEX);
+            let mut want = Mat::zeros(m, n);
+            product_reference(&mut want, &a, &b, adjoint);
+            for i in 0..m {
+                for j in 0..n {
+                    let scale: f64 = (0..k).map(|kk| if adjoint { a[(kk, i)].abs() } else { a[(i, kk)].abs() } * b[(kk, j)].abs()).sum();
+                    let e = (got[(i, j)] - want[(i, j)]).abs();
+                    assert!(e <= (k.max(1) as f64) * UNIT_ROUNDOFF * 2.0 * scale, "{m}x{k}x{n} adjoint {adjoint} ({i}, {j}): {e:e} of {scale:e}");
+                    if scale > 0.0 {
+                        worst = worst.max(e / scale);
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("the kernel against the scalar loop: largest difference {worst:.2e} of the elements' Σ|a||b|");
+}
+
+/// The kernel's speed against the scalar loop it replaced, and `mul` against `mul_into` on a reused buffer (run by
+/// name, `--release --nocapture`).
+#[test]
+#[ignore = "measure: the kernel's speed (run by name, --release --nocapture)"]
+fn measure_dense_gemm() {
+    for (m, k, n) in [(64, 542, 34), (542, 34, 34), (34, 542, 34), (24, 24, 816), (816, 24, 24), (64, 64, 64), (32, 32, 32)] {
+        let (a, b) = (random(m, k, 1), random(k, n, 2));
+        let best = |f: &mut dyn FnMut()| {
+            let mut least = f64::INFINITY;
+            for _ in 0..30 {
+                let t = std::time::Instant::now();
+                f();
+                least = least.min(t.elapsed().as_secs_f64());
+            }
+            least
+        };
+        let old = best(&mut || {
+            let mut c = Mat::zeros(m, n);
+            product_reference(&mut c, &a, &b, false);
+            std::hint::black_box(&c);
+        });
+        let new = best(&mut || {
+            std::hint::black_box(Mat::mul(&a, &b));
+        });
+        let mut out = Mat::default();
+        let into = best(&mut || {
+            Mat::mul_into(&a, &b, &mut out);
+            std::hint::black_box(&out);
+        });
+        let macs = (m * k * n) as f64;
+        eprintln!("{m}x{k}x{n}: scalar loop {:.1} µs ({:.2} GMAC/s); mul {:.1} µs ({:.2}); mul_into {:.1} µs ({:.2})", old * 1e6, macs / old * 1e-9, new * 1e6, macs / new * 1e-9, into * 1e6, macs / into * 1e-9);
+    }
 }

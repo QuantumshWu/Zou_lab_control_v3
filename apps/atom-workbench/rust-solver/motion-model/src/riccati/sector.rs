@@ -534,72 +534,85 @@ pub(super) struct Refill<'a> {
 /// R_(ij),(ab) = Σ_c Σ_pairs w·(left_cV)_ia·(right_cV)_jb* on the sector's ground pairs (i, j) and places (a, b): the
 /// refill's C (left = right = L_c) and its derivatives (spec 16 §2), channel by channel on its nonzeros (the
 /// coordinator's ruling, round 14): each matrix's rows R_c times V from its nonzeros (n per nonzero), then a pair
-/// adds only on the ground pairs (i, j) with i, j ∈ R_c, d places each. Work: Σ_c (nnz_c·n per matrix + |R_c|²·d per
-/// pair) `COMPLEX`, the ground pairs off the sector skipped uncounted.
+/// adds only on the ground pairs (i, j) with i, j ∈ R_c, d places each -- per ground pair and member block pair one
+/// matrix product over the pairs that reach it (round 16). Work: Σ_c (nnz_c·n per matrix + |R_c|²·d per
+/// pair) `COMPLEX` and the gathers' moves, the ground pairs off the sector skipped uncounted.
 fn refill(basis: &Basis, terms: &[Refill<'_>]) -> (Mat, Work) {
     let (n, g) = (basis.n, basis.g);
     let d = basis.full.len();
     let r = basis.ground.len();
     let mut out = Mat::zeros(r, d);
     let mut work = 0.0;
-    let mut slot = vec![usize::MAX; g];
-    let mut conj = vec![C64::ZERO; n];
+    // Per term: the slot of each ground row in R_c (usize::MAX off it) and each matrix's rows R_c times V,
+    // m[x, a] = Σ_k M_(R_x)k V_ka.
+    let mut slots: Vec<Vec<usize>> = Vec::with_capacity(terms.len());
+    let mut products: Vec<Vec<Vec<C64>>> = Vec::with_capacity(terms.len());
     for term in terms {
-        let mut rows: Vec<usize> = term.at.iter().map(|x| x.0).collect();
-        rows.dedup();
-        debug_assert!(rows.iter().all(|&i| i < g), "a channel's row past the ground states");
-        for (x, &i) in rows.iter().enumerate() {
-            slot[i] = x;
-        }
-        let nr = rows.len();
-        // Each matrix's rows R_c times V: m[x, a] = Σ_k M_(R_x)k V_ka.
-        let products: Vec<Vec<C64>> = term
-            .mats
-            .iter()
-            .map(|vals| {
-                let mut m = vec![C64::ZERO; nr * n];
-                for (&(i, k), &z) in term.at.iter().zip(vals.iter()) {
-                    let (row, v) = (&mut m[slot[i] * n..(slot[i] + 1) * n], &basis.v.data[k * n..(k + 1) * n]);
-                    for (e, x) in row.iter_mut().zip(v) {
-                        *e = e.mul_add(z, *x);
-                    }
-                }
-                m
-            })
-            .collect();
-        work += COMPLEX * (term.mats.len() * term.at.len() * n) as f64;
-        for &(left, right, w) in &term.pairs {
-            let (ml, mr) = (&products[left], &products[right]);
-            for (x, &i) in rows.iter().enumerate() {
-                for (y, &j) in rows.iter().enumerate() {
-                    let gi = basis.ground_at[i * g + j];
-                    if gi == usize::MAX {
-                        continue;
-                    }
-                    let lrow = &ml[x * n..(x + 1) * n];
-                    for (z, r) in conj.iter_mut().zip(&mr[y * n..(y + 1) * n]) {
-                        *z = r.conj();
-                    }
-                    let row = &mut out.data[gi * d..(gi + 1) * d];
-                    // Per member block pair its places (a, b) row-major: an outer product, a contiguous row a time.
-                    for &(bx_, by_, offset) in &basis.pair_blocks {
-                        let ((sx, lx), (sy, ly)) = (basis.blocks[bx_], basis.blocks[by_]);
-                        let right = &conj[sy..sy + ly];
-                        for la in 0..lx {
-                            let u = if w == 1.0 { lrow[sx + la] } else { lrow[sx + la].scale(w) };
-                            let dst = &mut row[offset + la * ly..offset + (la + 1) * ly];
-                            for (e, z) in dst.iter_mut().zip(right) {
-                                *e = e.mul_add(u, *z);
-                            }
-                        }
-                    }
-                    work += COMPLEX * d as f64;
-                }
+        let mut slot = vec![usize::MAX; g];
+        let mut nr = 0;
+        for &(i, _) in term.at {
+            debug_assert!(i < g, "a channel's row past the ground states");
+            if slot[i] == usize::MAX {
+                slot[i] = nr;
+                nr += 1;
             }
         }
-        for &i in &rows {
-            slot[i] = usize::MAX;
+        products.push(
+            term.mats
+                .iter()
+                .map(|vals| {
+                    let mut m = vec![C64::ZERO; nr * n];
+                    for (&(i, k), &z) in term.at.iter().zip(vals.iter()) {
+                        let (row, v) = (&mut m[slot[i] * n..(slot[i] + 1) * n], &basis.v.data[k * n..(k + 1) * n]);
+                        for (e, x) in row.iter_mut().zip(v) {
+                            *e = e.mul_add(z, *x);
+                        }
+                    }
+                    m
+                })
+                .collect(),
+        );
+        work += COMPLEX * (term.mats.len() * term.at.len() * n) as f64;
+        slots.push(slot);
+    }
+    // Per sector ground pair (i, j): the terms' pairs with i, j ∈ R_c, then per member block pair one product
+    // A·B, A[a, c] = w·(left_cV)_ia (b_X × the pairs), B[c, b] = (right_cV)_jb* (the pairs × b_Y).
+    let mut picked: Vec<(&[C64], &[C64], f64)> = Vec::new();
+    let (mut a, mut b, mut prod) = (Mat::default(), Mat::default(), Mat::default());
+    for (gi, &fg) in basis.ground.iter().enumerate() {
+        let (i, j) = (fg / g, fg % g);
+        picked.clear();
+        for (t, term) in terms.iter().enumerate() {
+            let (x, y) = (slots[t][i], slots[t][j]);
+            if x == usize::MAX || y == usize::MAX {
+                continue;
+            }
+            for &(left, right, w) in &term.pairs {
+                picked.push((&products[t][left][x * n..(x + 1) * n], &products[t][right][y * n..(y + 1) * n], w));
+            }
         }
+        if picked.is_empty() {
+            continue;
+        }
+        let k = picked.len();
+        let row = &mut out.data[gi * d..(gi + 1) * d];
+        for &(bx_, by_, offset) in &basis.pair_blocks {
+            let ((sx, lx), (sy, ly)) = (basis.blocks[bx_], basis.blocks[by_]);
+            (a.rows, a.cols, b.rows, b.cols) = (lx, k, k, ly);
+            a.data.resize(lx * k, C64::ZERO);
+            b.data.resize(k * ly, C64::ZERO);
+            for (c, &(lrow, rrow, w)) in picked.iter().enumerate() {
+                for la in 0..lx {
+                    a.data[la * k + c] = if w == 1.0 { lrow[sx + la] } else { lrow[sx + la].scale(w) };
+                }
+                for lb in 0..ly {
+                    b.data[c * ly + lb] = rrow[sy + lb].conj();
+                }
+            }
+            Mat::mul_into(&a, &b, &mut prod);
+            row[offset..offset + lx * ly].copy_from_slice(&prod.data);
+        }
+        work += (COMPLEX * d as f64 + MOVED * (2 * n) as f64) * k as f64;
     }
     (out, Work(work))
 }
