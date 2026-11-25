@@ -5,7 +5,7 @@
 //!   trajectory ends failed (`Fate::Failed`), counted.
 //! - **Readings are bystanders**: a reading time inside a step takes the state as the step's propagation passes it,
 //!   the position the step's path's value at that moment: the smooth in-step path (`step::Path`) and the Brownian
-//!   bridge of the step's increment at that time, drawn from the `Place(time)` stream. A reading changes nothing of the
+//!   bridge at that time conditioned on the step's ΔW and ΔZ, drawn from the `Place(time)` stream. A reading changes nothing of the
 //!   trajectory. It reads ρ/tr ρ, (r, κ) and its windows' values (`motion_stats::AxisWindow`, `15_stats.md` §1,
 //!   §2.1): the trajectory sums each window of the window table (`Reads`) over its own span alone, on the in-step
 //!   path's Gauss–Legendre points.
@@ -18,7 +18,7 @@
 //!   sums). Any reading time's state is replayed from the last checkpoint before it, bit-equal to the original; the
 //!   replay reads and changes nothing.
 
-use crate::brownian::{Branch, Brownian};
+use crate::brownian::{split, Branch, Brownian};
 use crate::quadrature::fewest;
 use crate::step::{ground_populations, Context, Path, State, Step, StepError, Stepped};
 use motion_atom::GROUND;
@@ -116,6 +116,10 @@ pub struct Outcome {
     /// Σ k_c² over the emitted photons (rad²/µm²): with `jumps`, the mean k² of T_sc's recoil temperature
     /// (`01_principles.md` §2).
     pub photon_k2: f64,
+    /// The explicit model's fast-part account ∫x dt (µs), as the node deviation's (`13_node.md` §4): the K_f map's
+    /// relative error and the white-noise approximation's (ν/κ_F,min)², each summed over the steps times τ
+    /// (`14_step.md` §7 step 7); zero on all-ground models. Reader: motion-solve's ledger, the optical item.
+    pub fast_account: (f64, f64),
 }
 
 /// One trajectory: its start, its streams and its Brownian lattice (spec §9).
@@ -148,6 +152,7 @@ struct Run<'m> {
     sums: Vec<Option<AxisWindow>>,
     readings: Vec<Reading>,
     deviation: (f64, f64),
+    fast_account: (f64, f64),
     work: f64,
     photons: (u64, f64),
     steps: u64,
@@ -193,17 +198,22 @@ impl<'m> Run<'m> {
         }
     }
 
-    /// The readings of a step on its path: (r, κ) from the path and the bridge of the step's increment at t.
+    /// The readings of a step on its path: (r, κ) from the path, and the momentum's Brownian part at t exactly: the
+    /// step's (ΔW, ΔZ) split at t by the bridge (`brownian::split`, from `Place(t)`), conditioned on both, its ΔW₁
+    /// less the share σΔW the path spreads linearly, through Λ.
     fn read(&mut self, stepped: &Stepped, path: &Path) {
         for (t, rows) in &stepped.readings {
             let (r, mut kappa, w) = path.at(*t);
             let sigma = (t - path.t0) / path.tau;
-            let mut stream = Stream::new(self.ctx.seed, Purpose::Place(*t), self.ctx.trajectory);
-            let b: Vec3 = std::array::from_fn(|_| (path.tau * sigma * (1.0 - sigma)).max(0.0).sqrt() * stream.normal());
-            for (a, k) in kappa.iter_mut().enumerate() {
-                *k += path.factor[a][0] * b[0] + path.factor[a][1] * b[1] + path.factor[a][2] * b[2];
+            if sigma > 0.0 && sigma < 1.0 {
+                let mut stream = Stream::new(self.ctx.seed, Purpose::Place(*t), self.ctx.trajectory);
+                let (first, _) = split(path.tau, sigma * path.tau, &[path.increment, path.moment], &mut stream);
+                let b: Vec3 = std::array::from_fn(|a| first[0][a] - sigma * path.increment[a]);
+                for (a, k) in kappa.iter_mut().enumerate() {
+                    *k += path.factor[a][0] * b[0] + path.factor[a][1] * b[1] + path.factor[a][2] * b[2];
+                }
             }
-            self.work += w.0 + 100.0;
+            self.work += w.0 + 600.0;
             self.rows = rows.clone();
             self.readings.push(Reading { t: *t, held: true, rows: rows.clone(), r, kappa, windows: [None, None, None] });
         }
@@ -238,6 +248,7 @@ impl<'m> Run<'m> {
             Ok(stepped) => {
                 self.work += stepped.work.0;
                 self.deviation = (self.deviation.0 + stepped.deviation.0, self.deviation.1 + stepped.deviation.1);
+                self.fast_account = (self.fast_account.0 + stepped.fast_account.0, self.fast_account.1 + stepped.fast_account.1);
                 for k in &stepped.photons {
                     self.photons = (self.photons.0 + 1, self.photons.1 + k * k);
                 }
@@ -245,12 +256,10 @@ impl<'m> Run<'m> {
                     return Some(Fate::Unresolved { t: t0 });
                 }
                 if let Some(t) = stepped.lost {
-                    // The readings before the jump are on no path (the step did not end): their place is r_h.
-                    for (rt, rows) in &stepped.readings {
-                        self.rows = rows.clone();
-                        self.readings.push(Reading { t: *rt, held: true, rows: rows.clone(), r: self.state.r, kappa: self.state.kappa, windows: [None, None, None] });
-                    }
-                    let _ = t;
+                    // The stretch before the jump on its path: the windows to the loss, the readings before it.
+                    let path = stepped.path.clone().expect("a lost step has its path to the jump");
+                    self.sum_windows(reads, &path, t0, t);
+                    self.read(&stepped, &path);
                     return Some(Fate::Lost { t });
                 }
                 let path = stepped.path.clone().expect("a finished step has its path");
@@ -299,7 +308,7 @@ impl Trajectory {
                 (State { t: 0.0, r: self.start.r, kappa: self.start.kappa, psi, jumps: 0, log_norm: 0.0 }, (0, 0.0), 0)
             }
         };
-        Run { ctx, state, brownian, sums, readings: Vec::new(), deviation: (0.0, 0.0), work: 0.0, photons, steps, rows: Vec::new() }
+        Run { ctx, state, brownian, sums, readings: Vec::new(), deviation: (0.0, 0.0), fast_account: (0.0, 0.0), work: 0.0, photons, steps, rows: Vec::new() }
     }
 
     /// The run to the end at the constant step τ, reading at `stops` (spec §9). Precondition: τ inside the stability
@@ -353,6 +362,7 @@ impl Trajectory {
             steps: run.steps,
             jumps: run.photons.0,
             photon_k2: run.photons.1,
+            fast_account: run.fast_account,
         }
     }
 
