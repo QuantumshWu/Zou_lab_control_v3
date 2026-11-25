@@ -52,39 +52,19 @@ pub struct ClassLayout {
     pub components: Vec<ComponentLayout>,
 }
 
-/// One decay product ℓ_l†ℓ_r's pair of components of one channel and the slots it lands on (spec 12 §8): `forward` the
-/// slot of beat_r − beat_l for ℓ_l†ℓ_r, `backward` that of its opposite for ℓ_r†ℓ_l (l ≠ r); None where that beat has
-/// no slot (structurally zero or dropped).
+/// One decay product ℓ_l†ℓ_r of two components of one channel, as an ordered pair (spec 12 §8): the slot of
+/// beat_r − beat_l it falls on, none where that beat has no slot (structurally zero or dropped). Both orders of two
+/// components are two pairs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DecayPair {
     /// (class, component) of ℓ_l and ℓ_r.
     pub left: (u32, u32),
     pub right: (u32, u32),
-    pub forward: Option<u32>,
-    pub backward: Option<u32>,
+    pub slot: Option<u32>,
 }
 
-/// One lift group (spec 12 §8 `lift_groups`): its key and slow beat, Q × P flat.
-#[derive(Clone, Debug, PartialEq)]
-pub struct LiftGroup {
-    pub key: Vec<i32>,
-    pub beat: u32,
-    /// Its Q rows (model states).
-    pub rows: Vec<u32>,
-}
-
-/// The split's pre-laid targets (spec 12 §6.2).
-#[derive(Clone, Debug, PartialEq, Default)]
-pub struct SplitLayout {
-    /// Per folded beat k: its slot and the flat positions P_k of its between-parts elements (b, a).
-    pub folded: Vec<(u32, Vec<(u16, u16)>)>,
-    /// Per product (k, k′): the slot κ(k, k′) it lands on.
-    pub products: Vec<(u32, u32, u32)>,
-    /// Per dressing (component slot m, k): the slot it lands on.
-    pub dressings: Vec<(u32, u32, u32)>,
-}
-
-/// The node layout (spec 12 §8), made by the model (B10; the drop re-lays it, B11–B12); the one definition.
+/// The node layout (spec 12 §8), made by the model (B10; the drop re-lays it, B11–B12); the one definition. The split's
+/// pre-laid targets are the split's own (`split.rs`); the lift's targets lie per element in the fold plan's tables.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct NodeLayout {
     /// n = |P|.
@@ -94,17 +74,13 @@ pub struct NodeLayout {
     /// The photon classes, each its components (class → axis → component).
     pub classes: Vec<ClassLayout>,
     /// Σ jump elements over every component.
-    pub jump_elements: u32,
+    pub jump_len: usize,
     pub decay_pairs: Vec<DecayPair>,
-    pub lift_groups: Vec<LiftGroup>,
     /// n_Q, the lift's rows.
     pub n_q: usize,
-    pub split: Option<SplitLayout>,
     /// The flat indices into `elements` a node of this run writes (generator and gradient cells, θ and decay cells, the
-    /// split's new cells), cleared before each node; the decay and the jump elements are cleared whole.
+    /// split's new cells), cleared before each node; the decay, the jump elements and the lift are cleared whole.
     pub clears: Vec<u32>,
-    /// The lift's cells (cleared on read-out steps only).
-    pub lift_clears: Vec<u32>,
 }
 
 /// A node (spec §1.1).
@@ -138,8 +114,8 @@ impl Node {
             layout: layout.clone(),
             elements: vec![C64::ZERO; 4 * s * n * n],
             decay: vec![C64::ZERO; s * n * n],
-            jump: vec![C64::ZERO; layout.jump_elements as usize],
-            jump_grad: vec![[C64::ZERO; 3]; layout.jump_elements as usize],
+            jump: vec![C64::ZERO; layout.jump_len],
+            jump_grad: vec![[C64::ZERO; 3]; layout.jump_len],
             lift: Vec::new(),
             deviation: [0.0; 2],
             work: Work(0.0),
@@ -222,35 +198,27 @@ impl Node {
         self.work
     }
 
-    /// Γ = Σ_c L_c†L_c into `decay` per the layout's decay pairs (ℓ_l†ℓ_r on `forward`, ℓ_r†ℓ_l on `backward`), and
-    /// every slot's generator less (i/2)Γ (spec §1: the one implementation, once per node). Precondition: `decay`
-    /// cleared since the node started (`start`). Work: one `COMPLEX` per element pair sharing a row, plus n² `COMPLEX` per
-    /// slot.
+    /// Γ = Σ_c L_c†L_c into `decay` per the layout's ordered decay pairs, and every slot's generator less (i/2)Γ (spec
+    /// §1: the one implementation, once per node). Precondition: `decay` cleared since the node started (`start`).
+    /// Work: one `COMPLEX` per element pair sharing a row, plus n² `COMPLEX` per slot.
     pub(crate) fn finish_decay(&mut self) -> Work {
         let n = self.layout.n;
         let layout = self.layout.clone();
         let mut count = 0usize;
         for pair in &layout.decay_pairs {
+            let Some(slot) = pair.slot else { continue };
             let l = &layout.classes[pair.left.0 as usize].components[pair.left.1 as usize];
             let r = &layout.classes[pair.right.0 as usize].components[pair.right.1 as usize];
-            let same = pair.left == pair.right;
+            let base = slot as usize * n * n;
             for (il, &(bl, al)) in l.entries.iter().enumerate() {
-                let x = self.jump[l.start as usize + il];
+                let x = self.jump[l.start as usize + il].conj();
                 for (ir, &(br, ar)) in r.entries.iter().enumerate() {
                     if br != bl {
                         continue;
                     }
                     let y = self.jump[r.start as usize + ir];
-                    if let Some(slot) = pair.forward {
-                        self.decay[slot as usize * n * n + al as usize * n + ar as usize] += x.conj() * y;
-                        count += 1;
-                    }
-                    if !same {
-                        if let Some(slot) = pair.backward {
-                            self.decay[slot as usize * n * n + ar as usize * n + al as usize] += y.conj() * x;
-                            count += 1;
-                        }
-                    }
+                    self.decay[base + al as usize * n + ar as usize] += x * y;
+                    count += 1;
                 }
             }
         }
@@ -349,11 +317,12 @@ mod tests {
         let class = Class { wave_number: 1.0, spread: 0.0, absorbed: 0.0 };
         let classes = vec![ClassLayout { class, components: vec![comp(0, 0, vec![(0, 0), (0, 1)]), comp(1, 2, vec![(0, 1)])] }];
         let pairs = vec![
-            DecayPair { left: (0, 0), right: (0, 0), forward: Some(0), backward: Some(0) },
-            DecayPair { left: (0, 1), right: (0, 1), forward: Some(0), backward: Some(0) },
-            DecayPair { left: (0, 0), right: (0, 1), forward: Some(1), backward: None },
+            DecayPair { left: (0, 0), right: (0, 0), slot: Some(0) },
+            DecayPair { left: (0, 1), right: (0, 1), slot: Some(0) },
+            DecayPair { left: (0, 0), right: (0, 1), slot: Some(1) },
+            DecayPair { left: (0, 1), right: (0, 0), slot: None },
         ];
-        Arc::new(NodeLayout { n: 2, beats: vec![rest, up], classes, jump_elements: 3, decay_pairs: pairs, lift_groups: Vec::new(), n_q: 1, split: None, clears: (0..32).collect(), lift_clears: Vec::new() })
+        Arc::new(NodeLayout { n: 2, beats: vec![rest, up], classes, jump_len: 3, decay_pairs: pairs, n_q: 1, clears: (0..32).collect() })
     }
 
     /// The flat layout's accessors read their ranges; the lift only with `Making { lift: true }`.
@@ -392,7 +361,7 @@ mod tests {
         assert_eq!(rest[1], a.conj() * b);
         assert_eq!(rest[2], b.conj() * a);
         assert_eq!(rest[3], b.conj() * b + c.conj() * c);
-        // Slot 1: ℓ_0†ℓ_1 (forward); its opposite has no slot.
+        // Slot 1: ℓ_0†ℓ_1; the opposite pair has no slot.
         assert_eq!(node.decay(1)[1], a.conj() * c);
         assert_eq!(node.decay(1)[3], b.conj() * c);
         assert_eq!(node.generator(0)[3], C64::new(0.0, -0.5) * rest[3]);
