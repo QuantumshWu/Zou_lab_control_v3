@@ -135,14 +135,14 @@ impl Model {
             let tau = memory(&node);
             work += second_order(&mut split, &node, tau, duration);
         }
-        // Tables that cannot be bought within the targets are no failure of the model: its nodes are then the point
-        // fold's, exact, everywhere (a fold that fails at a point reports it there).
+        // Tables that cannot be bought within the targets are no failure of the model (`Ok(None)`): its nodes are then
+        // the point fold's, exact, everywhere. A fold that fails while buying is the model's failure.
         let plan = match Plan::buy(&rs, reach.clone(), samples) {
             Ok((plan, w)) => {
                 work += w;
-                Some(plan)
+                plan
             }
-            Err(_) => None,
+            Err(e) => return Err(e),
         };
         let clusters: Vec<Cluster> = atom.clusters.iter().filter(|c| c.states.iter().all(|s| p.states.binary_search(s).is_ok())).cloned().collect();
         let state_frames: Vec<Vec<i64>> = p.states.iter().map(|&s| frame.states[s].clone()).collect();

@@ -297,9 +297,11 @@ impl Clone for Plan {
 impl Plan {
     /// Buys the tables for the model's fold at the run's own momenta (spec §2.2–§2.3). Owner: "对积表、片、项数 J、
     /// 份额". Precondition: `samples` the four sign combinations of the walked nodes' rms momentum. Guarantee: every
-    /// piece held within its share or void; (J_r*, J_f*) the least W of the 16 pairs. Work: the pieces' fixed
-    /// matrices and interpolations, counted.
-    pub fn buy(rs: &Rs, reach: Reach, samples: &[Vec3; 4]) -> Result<(Plan, Work), String> {
+    /// piece held within its share or void; (J_r*, J_f*) the least W of the 16 pairs; where no pair keeps the
+    /// deviation within the targets, `Ok(None)`: no tables this run, every node the point fold (spec §5; a normal
+    /// outcome, the tables are a fast way only). Err only where the fold itself fails (at a sample or a piece's
+    /// point). Work: the samples, the pieces' fixed matrices and interpolations, counted (also when none is bought).
+    pub fn buy(rs: &Rs, reach: Reach, samples: &[Vec3; 4]) -> Result<(Option<Plan>, Work), String> {
         buy_with(rs, reach, samples)
     }
     /// The node at (r, κ, t) read from the tables (spec §2): none where its piece is void (the caller then takes
@@ -461,9 +463,9 @@ fn largest(samples: &[Sample], rate: bool, f: impl Fn(&Sample, &ClassScale) -> f
 /// four momenta, t = 0) the exact fixed matrices, ‖R‖₂, ρ, the class scales and the contraction's work of every
 /// pair; (2) per pair its shares -- the largest tails at J_r, J_f − 1 over the samples --, its deviation the tails,
 /// the laying share (the rate share) and the ΔG bound over [0, 1], its work the samples' mean, its W; the least W;
-/// (3) the pieces laid to the rate share (`lay::pieces`), J = 0..max(J_r*, J_f*) + 1 held (a faster atom takes one
-/// term more). Work: all of it counted.
-pub(crate) fn buy_with<T: Tabled>(t: &T, reach: Reach, samples: &[Vec3; 4]) -> Result<(Plan, Work), String> {
+/// none where no pair has a finite W (no tables: `Ok(None)`); (3) the pieces laid to the rate share
+/// (`lay::pieces`), J = 0..max(J_r*, J_f*) + 1 held (a faster atom takes one term more). Work: all of it counted.
+pub(crate) fn buy_with<T: Tabled>(t: &T, reach: Reach, samples: &[Vec3; 4]) -> Result<(Option<Plan>, Work), String> {
     let mut work = Work(0.0);
     let (blocks, segments) = (t.blocks(), t.segments());
     let mut drift = 0.0_f64;
@@ -514,13 +516,14 @@ pub(crate) fn buy_with<T: Tabled>(t: &T, reach: Reach, samples: &[Vec3; 4]) -> R
         }
     }
     let Some((_, jr, jf, share_r, share_f)) = best else {
-        return Err("tables: no pair of terms keeps the tables' deviation within the targets".into());
+        // No pair keeps the deviation within the targets: no tables this run, every node the point fold (spec §5).
+        return Ok((None, work));
     };
     let held = jr.max(jf) + 1;
     let (pieces, w) = lay::pieces(t, drift, share_r, held, offset)?;
     work += w;
     let record = TableRecord { shares: (share_r, share_f), terms: (jr, jf), refused: 0, beyond: 0 };
-    Ok((Plan { reach, record, pieces, held, refused: AtomicU64::new(0), beyond: AtomicU64::new(0) }, work))
+    Ok((Some(Plan { reach, record, pieces, held, refused: AtomicU64::new(0), beyond: AtomicU64::new(0) }), work))
 }
 
 /// `Plan::node` on the fold's side `t` (spec §2–§4): the point's coefficients; its piece (void: refused); the
