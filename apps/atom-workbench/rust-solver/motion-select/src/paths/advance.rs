@@ -219,7 +219,8 @@ pub(crate) struct Sweep {
 }
 
 /// The operator O_y of a coordinate functional y on a frame: the full functional (y(I − YX)⁻¹, −y(I − YX)⁻¹Y) on the
-/// slow block, then O_ji = y_full·embed(E_ij). Work: n² embeds and the dots, counted.
+/// slow block, then its lab operator by `Sector::operator` (the functional's inverse). Work: the s × s solve and
+/// two n³ products, counted.
 fn operator_of(f: &Frame, y: &[C64]) -> Result<(Mat, Work), String> {
     let mut work = Work::default();
     let sector = &f.base.sector;
@@ -247,18 +248,8 @@ fn operator_of(f: &Frame, y: &[C64]) -> Result<(Mat, Work), String> {
             assemble(d, &s.p, &s.q, &yp.data, &yq)
         }
     };
-    let n = f.base.lab.n;
-    let mut o = Mat::zeros(n, n);
-    for i in 0..n {
-        for j in 0..n {
-            let mut e = Mat::zeros(n, n);
-            e[(i, j)] = C64::ONE;
-            let (v, w) = sector.embed(&e);
-            work += w;
-            o[(j, i)] = dot(&full, &v, &mut work);
-        }
-    }
-    Ok((o, work))
+    let (o, w) = sector.operator(&full);
+    Ok((o, work + w))
 }
 
 /// Var_ρ of an operator's Hermitian part H = (O + O†)/2: tr(H²ρ) − tr(Hρ)². Work: one n³ product, counted.
