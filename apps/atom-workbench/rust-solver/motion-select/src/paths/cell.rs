@@ -277,9 +277,10 @@ impl Cell {
         let mut y = half(x);
         // e^{Ω̃}·y by Taylor in segments.
         let norm = (0..k).map(|i| (0..k).map(|j| om[(i, j)].abs()).sum::<f64>()).fold(0.0, f64::max);
-        // The Taylor's least counted work, a segment's first product: past the other form's budget, none.
+        // The Taylor's least counted work, a segment's first product on k columns (the same verdict for a map and for
+        // one state, so every variant of a stretch takes one form): past the other form's budget, none.
         let segments_f = norm.ceil().max(1.0);
-        if !norm.is_finite() || segments_f * COMPLEX * (k * k * x.cols) as f64 > budget {
+        if !norm.is_finite() || segments_f * COMPLEX * (k * k * k) as f64 > budget {
             return None;
         }
         let segments = segments_f as usize;
@@ -315,11 +316,7 @@ impl Cell {
         if !m.data.iter().all(|z| z.re.is_finite() && z.im.is_finite()) {
             return None;
         }
-        let f = self.frozen.get()?.as_ref().ok()?;
-        let k = self.dim();
-        let per_sub = f.made.0 + 4.0 * COMPLEX * (k * k * k) as f64;
-        let other = substeps.max(1) as f64 * per_sub;
-        (w.0 <= other + f.made.0).then_some((m, r, w))
+        Some((m, r, w))
     }
 
     /// The node-frozen form of `map`/`advance` on columns x (k × m). Work: counted.
