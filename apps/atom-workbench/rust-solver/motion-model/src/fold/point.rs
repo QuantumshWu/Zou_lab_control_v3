@@ -37,6 +37,8 @@ struct Cache {
     residual: super::fold_plan::ResidualAtoms,
     /// Per amplitude sum its tables: [without the lift, with it].
     tables: Vec<[Vec<usize>; 2]>,
+    /// Per amplitude sum its family's atoms' entries on it: (atom, member, [(row in the block, column in the sum, x)]).
+    amplitude_entries: Vec<Vec<(u32, u16, Vec<(u16, u16, C64)>)>>,
 }
 
 impl Cache {
@@ -68,7 +70,31 @@ impl Cache {
             })
             .collect();
         let outside_norms = residual.blocks.iter().map(|b| residual.atoms.iter().copied().zip(b.iter().copied()).filter(|(_, n)| *n > 0.0).collect()).collect();
-        Cache { outside, diagonal, outside_norms, residual, tables }
+        let amplitude_entries = plan
+            .amplitudes
+            .iter()
+            .map(|z| {
+                let blk = &plan.blocks[z.block as usize];
+                let fam = &plan.families[z.family as usize];
+                fam.atoms
+                    .iter()
+                    .zip(&fam.member)
+                    .map(|(&a, &m)| {
+                        let entries = atoms[a as usize]
+                            .matrix
+                            .iter()
+                            .filter_map(|&(i, j, v)| {
+                                let row = blk.states.binary_search(&(i as usize)).ok()?;
+                                let col = z.columns.iter().position(|&c| plan.k[c as usize] == j as usize)?;
+                                Some((row as u16, col as u16, v))
+                            })
+                            .collect();
+                        (a, m, entries)
+                    })
+                    .collect()
+            })
+            .collect();
+        Cache { outside, diagonal, outside_norms, residual, tables, amplitude_entries }
     }
 }
 
@@ -496,32 +522,26 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
                     dec[c] = if on_table { [0.0; 3] } else { dde.map(|x| x.re) };
                 }
             }
-            // Each entry (i, (a, m)) sums its k in order: U_k's zeros skipped once per (k, i, a).
-            for k in 0..rz {
-                let basis = &z.basis[k];
-                for i in 0..d {
+            // X from the family's atoms' own sparse entries at their point coefficients (impl-n fold.rs l.1158–1176:
+            // each `rest` entry onto its column, its factor's three gradients beside), not through the span's basis.
+            let _ = (rz, psi);
+            for (atom, m, entries) in &cache.amplitude_entries[zi] {
+                let (c, g) = point.atom(&atoms.atoms[*atom as usize]);
+                for &(i, ai, v) in entries {
+                    let (i, ai) = (i as usize, ai as usize);
                     let row = i * w4;
-                    for ai in 0..cols {
-                        let u = basis[i * cols + ai];
-                        if u == C64::ZERO {
-                            continue;
-                        }
-                        for m in 0..mm {
-                            let (p, gq) = psi[k * mm + m];
-                            let c = col0[q] + ai * mm + m;
-                            let v0 = p * u;
-                            xr[row + c] += v0.re;
-                            xi_[row + c] += v0.im;
-                            for a in 0..3 {
-                                let v1 = gq[a] * u;
-                                xr[row + (1 + a) * nc + c] += v1.re;
-                                xi_[row + (1 + a) * nc + c] += v1.im;
-                            }
-                        }
+                    let col = col0[q] + ai * mm + *m as usize;
+                    let v0 = c * v;
+                    xr[row + col] += v0.re;
+                    xi_[row + col] += v0.im;
+                    for a in 0..3 {
+                        let v1 = g[a] * v;
+                        xr[row + (1 + a) * nc + col] += v1.re;
+                        xi_[row + (1 + a) * nc + col] += v1.im;
                     }
                 }
+                work += Work(COMPLEX * (4 * entries.len()) as f64);
             }
-            work += Work(COMPLEX * (4 * rz * d * cols * mm) as f64);
         }
         stage(12, &mut clock, work, &mut last);
         let mut what = (vec![0.0; d * w4], vec![0.0; d * w4]);
