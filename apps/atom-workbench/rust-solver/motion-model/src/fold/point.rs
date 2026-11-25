@@ -40,6 +40,8 @@ struct Cache {
     diagonal: Vec<Vec<(usize, C64)>>,
     /// Per block its outside atoms' Frobenius norms on it (ΔG's bound, `13_node.md` §3.3's N per group).
     outside_norms: Vec<Vec<(usize, f64)>>,
+    /// ΔG's atoms and norms (`FoldPlan::residual_atoms`, the one implementation).
+    residual: super::fold_plan::ResidualAtoms,
     /// Per amplitude sum its tables: [without the lift, with it].
     tables: Vec<[Vec<usize>; 2]>,
 }
@@ -47,7 +49,9 @@ struct Cache {
 impl Cache {
     fn of(plan: &FoldPlan) -> Cache {
         let atoms = &plan.atoms.atoms;
-        let outside_atoms: Vec<usize> = (0..atoms.len()).filter(|&a| matches!(atoms[a].kind, AtomKind::Outside { .. })).collect();
+        // ΔG's atoms (the outside forms' changes and the tweezer's Doppler powers j ≥ 1), entries times their scale.
+        let residual = plan.residual_atoms();
+        let outside_atoms = residual.atoms.clone();
         let outside: Vec<Vec<(usize, Vec<(usize, usize, C64)>)>> = plan
             .blocks
             .iter()
@@ -58,20 +62,20 @@ impl Cache {
                 }
                 outside_atoms
                     .iter()
-                    .map(|&a| (a, atoms[a].matrix.iter().filter(|e| at[e.0 as usize] != usize::MAX && at[e.1 as usize] != usize::MAX).map(|e| (at[e.0 as usize], at[e.1 as usize], e.2)).collect::<Vec<_>>()))
+                    .map(|&a| (a, atoms[a].matrix.iter().filter(|e| at[e.0 as usize] != usize::MAX && at[e.1 as usize] != usize::MAX).map(|e| (at[e.0 as usize], at[e.1 as usize], atoms[a].scale * e.2)).collect::<Vec<_>>()))
                     .filter(|(_, v)| !v.is_empty())
                     .collect()
             })
             .collect();
-        let diagonal = plan.k.iter().map(|&s| outside_atoms.iter().filter_map(|&a| atoms[a].matrix.iter().find(|e| e.0 as usize == s && e.1 as usize == s).map(|e| (a, e.2))).collect()).collect();
+        let diagonal = plan.k.iter().map(|&s| outside_atoms.iter().filter_map(|&a| atoms[a].matrix.iter().find(|e| e.0 as usize == s && e.1 as usize == s).map(|e| (a, atoms[a].scale * e.2))).collect()).collect();
         let tables = (0..plan.amplitudes.len())
             .map(|z| {
                 let all: Vec<usize> = (0..plan.tables.len()).filter(|&t| plan.tables[t].amplitude as usize == z).collect();
                 [all.iter().copied().filter(|&t| plan.tables[t].target != TableTarget::Lift).collect(), all]
             })
             .collect();
-        let outside_norms = outside.iter().map(|b: &Vec<(usize, Vec<(usize, usize, C64)>)>| b.iter().map(|(a, e)| (*a, e.iter().map(|x| x.2.norm_sqr()).sum::<f64>().sqrt())).collect()).collect();
-        Cache { outside, diagonal, outside_norms, tables }
+        let outside_norms = residual.blocks.iter().map(|b| residual.atoms.iter().copied().zip(b.iter().copied()).filter(|(_, n)| *n > 0.0).collect()).collect();
+        Cache { outside, diagonal, outside_norms, residual, tables }
     }
 }
 
@@ -199,20 +203,28 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
     }
     stage(0, &mut clock, work, &mut last);
     // ΔG on the 32 states (the other forms' change from rest) and its gradient, as sparse sums over the outside atoms.
-    let outside: Vec<(usize, C64, [C64; 3])> = atoms
-        .atoms
-        .iter()
-        .enumerate()
-        .filter(|(_, a)| matches!(a.kind, AtomKind::Outside { .. }))
-        .map(|(i, a)| {
-            let (x, g) = point.factors[a.factor as usize];
-            (i, x - atoms.rest[a.factor as usize], g)
-        })
-        .collect();
     if buf.cache.is_none() {
         buf.cache = Some(Cache::of(plan));
     }
     let cache = buf.cache.take().expect("the cache");
+    // Each ΔG atom's change at the point (its scale in the entries): an outside atom's factor less its rest value, a
+    // Doppler power's coefficient times its factor (spec §7.2 N3: ΔG holds Σ_{1≤j<j_pt} δ_tw^j·s·T_j).
+    let outside: Vec<(usize, C64, [C64; 3])> = cache
+        .residual
+        .atoms
+        .iter()
+        .map(|&i| {
+            let a = &atoms.atoms[i];
+            let (x, g) = point.factors[a.factor as usize];
+            match a.kind {
+                AtomKind::Outside { .. } => (i, x - atoms.rest[a.factor as usize], g),
+                _ => {
+                    let c = point.coefficients[a.coefficient as usize];
+                    (i, x.scale(c), g.map(|y| y.scale(c)))
+                }
+            }
+        })
+        .collect();
     // Per outside atom its factor's change from rest and its gradient.
     let mut change = vec![(C64::ZERO, [C64::ZERO; 3]); atoms.atoms.len()];
     for &(ai, x, g) in &outside {

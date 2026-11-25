@@ -632,3 +632,36 @@ fn model_force_moment_is_the_probes() {
     }
 }
 
+
+/// The table node's ΔG bound before the shared atoms (round 12, item 5): PGC 3D's model plan, per block the outside
+/// atoms' Frobenius norms summed with key zero (what `Residuals::of` took) and with a nonzero key (what it left out).
+/// Ignored: a look.
+#[test]
+#[ignore]
+fn model_residual_atoms_by_key() {
+    let (scene, atom, tweezer) = pgc3d();
+    let (model, _) = Model::build(scene, atom, tweezer, ground(), None, 3.0, &|_, _| 0.0).unwrap();
+    let plan = model.fold_plan();
+    let res = plan.residual_atoms();
+    for (x, norms) in res.blocks.iter().enumerate() {
+        let (mut zero, mut other, mut powers) = (0.0, 0.0, 0.0);
+        let (mut nz, mut no) = (0, 0);
+        for (i, &a) in res.atoms.iter().enumerate() {
+            let at = &plan.atoms.atoms[a];
+            let rest = plan.atoms.rest[at.factor as usize].abs();
+            let w = (1.0 + rest) * norms[i];
+            match at.kind {
+                crate::fold::AtomKind::Outside { .. } if at.key.iter().all(|&c| c == 0) => {
+                    zero += w;
+                    nz += 1;
+                }
+                crate::fold::AtomKind::Outside { .. } => {
+                    other += w;
+                    no += 1;
+                }
+                _ => powers += norms[i],
+            }
+        }
+        eprintln!("RESIDUAL block {x} (d {}): key zero {nz} atoms Σ(1+|rest|)‖O‖ {zero:.3e}; nonzero key {no} atoms {other:.3e}; powers Σ‖T_j‖ {powers:.3e}", plan.blocks[x].states.len());
+    }
+}
