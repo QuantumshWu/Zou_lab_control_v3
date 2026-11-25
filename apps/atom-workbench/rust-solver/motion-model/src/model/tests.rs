@@ -256,7 +256,7 @@ fn model_pgc3d_fold_path() {
     eprintln!("PATH J_tw {} (coefficients {}), r_tw {:.3e}", plan.atoms.terms, plan.atoms.coefficients, plan.atoms.radius);
     let by_target = |t: crate::fold::TableTarget| -> usize { plan.tables.iter().filter(|x| x.target == t).map(|x| { let rz = plan.families[plan.amplitudes[x.amplitude as usize].family as usize].rank as usize; let rw = x.leg.map_or(1, |w| plan.families[plan.legs[w as usize].family as usize].rank as usize); (x.rows * x.cols) as usize * rw * rz }).sum() };
     eprintln!("PATH elements per order: H {} jump {} lift {}; split record {:?}", by_target(crate::fold::TableTarget::Generator), by_target(crate::fold::TableTarget::Jump), by_target(crate::fold::TableTarget::Lift), model.split().record);
-    eprintln!("PATH split {} folded {:?} products {} dressings {} jump elements {}; dropped beats {} parts {:?} y {:.3e}; exact blocks {:?}", model.split().split, model.split().layout.folded.iter().map(|f| (f.0, f.1.len())).collect::<Vec<_>>(), model.split().layout.product_terms.len(), model.split().layout.dressing_terms.len(), plan.jump_elements.len(), model.structure().dropped_bound.beats.len(), model.structure().dropped_bound.parts, model.structure().dropped_bound.y, model.structure().blocks);
+    eprintln!("PATH split {} folded {:?} products {} dressings {} jump elements {}; dropped beats {} parts {:?} y {:.3e}; exact blocks {:?}", model.split().split, model.split().layout.folded.iter().map(|f| (f.0, f.1.len())).collect::<Vec<_>>(), model.split().layout.product_terms.len(), model.split().layout.dressing_terms.len(), plan.jump_elements.len(), model.fold_structure().dropped_bound.beats.len(), model.fold_structure().dropped_bound.parts, model.fold_structure().dropped_bound.y, model.fold_structure().blocks);
     let (r, kappa) = ([0.05, 0.01, -0.02], [1.0, -1.0, 0.5]);
     let making = crate::node::flat::Making { lift: false, probes: false };
     drop(model.point_node_flat(r, kappa, 0.0, making).unwrap());
@@ -323,7 +323,7 @@ fn model_split_flat_folds_as_old() {
     assert!(model.split().split, "PGC 3D's all-ground model splits");
     let mut split = model.split().clone();
     let mut plan = (**model.fold_plan()).clone();
-    let gone = model.structure().dropped_bound.beats.clone();
+    let gone = model.fold_structure().dropped_bound.beats.clone();
     let cells = crate::split::lay_split(&mut split, &mut plan, &[0], &gone);
     assert!(!split.layout.folded.is_empty() && !split.layout.product_terms.is_empty() && !split.layout.dressing_terms.is_empty());
     let absorbed = scene.light().field.beams().iter().map(|b| b.wave_number).fold(0.0, f64::max);
@@ -365,7 +365,8 @@ fn model_structure_of_plan() {
     for name in ["tweezer-beam", "standing-1d", "PGC3D"] {
         let (scene, atom, tweezer) = if name == "PGC3D" { pgc3d() } else { let (s, a, t, _) = setup(name); (s, a, t) };
         let (model, _) = Model::build(scene, atom, tweezer, ground(), None, 100.0, &|_, _, _| 10.0).expect("the model");
-        let s = model.structure();
+        let s = model.fold_structure();
+        assert_eq!(s.beats, model.layout().beats, "{name}: the beats are the layout's slots");
         // Every new block within one old block: the old path's Cartesian emission axes link m and m ± 2 through
         // decay products that cancel over the three axes; the spherical axes (`Atoms::of`) do not carry them.
         for blk in &s.blocks {

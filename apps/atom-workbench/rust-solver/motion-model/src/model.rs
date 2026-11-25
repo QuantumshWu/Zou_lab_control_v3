@@ -28,9 +28,10 @@ pub struct Model {
     atom: Arc<Atom>,
     tweezer: Arc<Tweezer>,
     p: Retained,
-    /// The structure (B9, B11) of the new path.
+    /// The structure (B9, B11, B13) of the new path: its beats the layout's slots (`point_node_flat`'s).
     structure: Structure,
-    /// The old path's structure, which `rs` and the split's certificate read until the switch.
+    /// The old path's structure, which `rs`, the split's certificate and `structure()` give until the switch: its beats
+    /// are the slots of `node`'s and `point_node`'s nodes.
     legacy: Structure,
     rs: Rs,
     split: Split,
@@ -190,6 +191,8 @@ fn split_path(path: &mut FoldPath, split: &mut Split, scene: &Scene, memory: f64
     let mut plan = (*path.plan).clone();
     let cells = lay_split(split, &mut plan, &folded, &gone);
     path.layout = Arc::new(layout_of_plan(&plan, path.absorbed, &gone, Some(LayoutSplit { parts: &split.layout.parts, cells: &cells })));
+    // The products' and dressings' slots enter Ĝ(t): beats the step reads by node slot (spec §1).
+    path.structure.set_beats(&path.layout.beats);
     path.plan = Arc::new(plan);
     Ok(work)
 }
@@ -409,7 +412,14 @@ impl Model {
     pub fn is_explicit(&self) -> bool {
         self.p.states.len() > GROUND
     }
+    /// The structure whose beats are the slots of the nodes `node` and `point_node` give (the step's Doppler frame and
+    /// bandwidth bound index the beats by node slot): the old path's until the switch to the new node.
     pub fn structure(&self) -> &Structure {
+        &self.legacy
+    }
+    /// The new path's structure (B9–B13), its beats the slots of `point_node_flat`'s nodes (`layout().beats`); the
+    /// switch makes it `structure()`.
+    pub fn fold_structure(&self) -> &Structure {
         &self.structure
     }
     pub fn split(&self) -> &Split {
