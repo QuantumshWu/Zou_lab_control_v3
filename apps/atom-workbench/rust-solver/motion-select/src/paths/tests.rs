@@ -332,11 +332,10 @@ mod site_memory {
                 eat(x);
             }
             let lab = &site.lab;
+            // The jumps as the dense matrices they were (round 18 keeps them sparse; nought elsewhere).
+            let dense: Vec<Mat> = lab.jumps.iter().flat_map(|j| [j.dense(None), j.dense(Some(0)), j.dense(Some(1)), j.dense(Some(2))]).collect();
             let mut mats: Vec<&Mat> = vec![&lab.decay];
-            for j in &lab.jumps {
-                mats.push(&j.value);
-                mats.extend(j.gradient.iter());
-            }
+            mats.extend(dense.iter());
             mats.extend(lab.force.iter().flatten());
             mats.extend(lab.diffusion.iter().flatten());
             for m in mats {
@@ -347,6 +346,87 @@ mod site_memory {
             }
         }
         eprintln!("the eight Sites' bits: {hash:016x}");
+        // The readings' jump loops (round 18) on a Site's own state: the record's (ρL†, L·ρL†, the rate and kicks as
+        // traces) and the landing's (the kick, Lρ, LρL†), dense as before against the jumps' nonzeros -- the same bits,
+        // and the time of each.
+        {
+            let (site, _) = Site::make(&made[4].0, Some(&made[3].1), &made[4].1, Some(&made[5].1), &making, k, false, false, false).unwrap();
+            let site = site.unwrap();
+            let n = site.lab.n;
+            let mut draw = 0x9e3779b97f4a7c15u64;
+            let mut next = || {
+                draw = draw.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((draw >> 11) as f64 / (1u64 << 53) as f64) - 0.5
+            };
+            let a = Mat { rows: n, cols: n, data: (0..n * n).map(|_| C64::new(next(), next())).collect() };
+            let (rho, _) = Mat::adjoint_mul(&a, &a);
+            let dense_record = |j: &lab::Jump| {
+                let (v, g) = (j.dense(None), [j.dense(Some(0)), j.dense(Some(1)), j.dense(Some(2))]);
+                let (a_mat, _) = Mat::mul(&rho, &v.adjoint());
+                let (lrl, _) = Mat::mul(&v, &a_mat);
+                let tr = |x: &Mat| (0..n).fold(C64::ZERO, |s, i| (0..n).fold(s, |s, jj| s.mul_add(x[(i, jj)], a_mat[(jj, i)])));
+                let (rate, kicks) = (tr(&v), [tr(&g[0]), tr(&g[1]), tr(&g[2])]);
+                (a_mat, lrl, rate, kicks)
+            };
+            let sparse_record = |j: &lab::Jump| {
+                let mut w = Work::default();
+                let (a_mat, _) = j.mul_adjoint(&rho);
+                let (lrl, _) = j.mul(None, &a_mat);
+                let rate = j.trace_with(None, &a_mat, &mut w);
+                let kicks = [0, 1, 2].map(|i| j.trace_with(Some(i), &a_mat, &mut w));
+                (a_mat, lrl, rate, kicks)
+            };
+            let dense_landing = |j: &lab::Jump| {
+                let v = j.dense(None);
+                let (lr, _) = Mat::mul(&v, &rho);
+                let rate = lab::trace_adjoint(&v, &lr, &mut Work::default());
+                let kicks = [0, 1, 2].map(|i| {
+                    let (gr, _) = Mat::mul(&j.dense(Some(i)), &rho);
+                    lab::trace_adjoint(&v, &gr, &mut Work::default())
+                });
+                let (lrl, _) = Mat::mul(&lr, &v.adjoint());
+                (lr, lrl, rate, kicks)
+            };
+            let sparse_landing = |j: &lab::Jump| {
+                let mut w = Work::default();
+                let (lr, _) = j.mul(None, &rho);
+                let rate = j.trace_adjoint(None, &lr, &mut w);
+                let kicks = [0, 1, 2].map(|i| {
+                    let (gr, _) = j.mul(Some(i), &rho);
+                    j.trace_adjoint(None, &gr, &mut w)
+                });
+                let (lrl, _) = j.mul_adjoint(&lr);
+                (lr, lrl, rate, kicks)
+            };
+            for j in &site.lab.jumps {
+                let (x, y) = (dense_record(j), sparse_record(j));
+                assert!(x.0 == y.0 && x.1 == y.1 && x.2 == y.2 && x.3 == y.3, "the record's jump loop bit for bit");
+                let (x, y) = (dense_landing(j), sparse_landing(j));
+                assert!(x.0 == y.0 && x.1 == y.1 && x.2 == y.2 && x.3 == y.3, "the landing's jump loop bit for bit");
+            }
+            let time = |f: &dyn Fn()| {
+                let mut least = f64::INFINITY;
+                for _ in 0..20 {
+                    let t = std::time::Instant::now();
+                    f();
+                    least = least.min(t.elapsed().as_secs_f64());
+                }
+                least * 1e6
+            };
+            let jumps = &site.lab.jumps;
+            let places: usize = jumps.iter().map(|j| j.at.len()).sum();
+            eprintln!(
+                "readings' jump loops over {} channels ({places} places): the record's dense {:.1} µs, sparse {:.1} µs; the landing's dense {:.1} µs, sparse {:.1} µs",
+                jumps.len(),
+                time(&|| jumps.iter().for_each(|j| { std::hint::black_box(dense_record(j)); })),
+                time(&|| jumps.iter().for_each(|j| { std::hint::black_box(sparse_record(j)); })),
+                time(&|| jumps.iter().for_each(|j| { std::hint::black_box(dense_landing(j)); })),
+                time(&|| jumps.iter().for_each(|j| { std::hint::black_box(sparse_landing(j)); })),
+            );
+            let before = crate::memory::live();
+            drop(site);
+            eprintln!("a Site freed: {:.2} MB", (before - crate::memory::live()) as f64 / 1e6);
+        }
         // Thread CPU a Site: one thread, then eight at once.
         let one = make_all(&model, 3);
         let eight: Vec<f64> = std::thread::scope(|scope| {
@@ -355,5 +435,45 @@ mod site_memory {
         });
         let mean = eight.iter().sum::<f64>() / 8.0;
         eprintln!("thread CPU a Site: one thread {one:.2} ms; eight at once {mean:.2} ms (each: {:?})", eight.iter().map(|x| format!("{x:.1}")).collect::<Vec<_>>());
+    }
+}
+
+/// The jumps' products on their nonzeros (round 18) are the product kernel's on the dense matrices bit for bit (the
+/// AVX2/FMA build; to rounding otherwise): L·ρ, ∂_iL·ρ, A·L†, and the traces tr(L†B), tr(LB), on the hand node's
+/// channels and a random state.
+#[test]
+fn the_jumps_products_on_their_nonzeros_are_the_dense_ones() {
+    let (lab, _) = lab::at(&hand_node(0.3), 0.3);
+    let n = lab.n;
+    let mut x = 0x2545f4914f6cdd1du64;
+    let mut next = || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x >> 11) as f64 / (1u64 << 53) as f64 - 0.5
+    };
+    let rho = Mat { rows: n, cols: n, data: (0..n * n).map(|_| C64::new(next(), next())).collect() };
+    let same = |a: &Mat, b: &Mat| {
+        if cfg!(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma")) {
+            a == b
+        } else {
+            a.data.iter().zip(&b.data).all(|(p, q)| (*p - *q).abs() <= 1e-14 * (1.0 + q.abs()))
+        }
+    };
+    assert!(!lab.jumps.is_empty());
+    for j in &lab.jumps {
+        for which in [None, Some(0), Some(1), Some(2)] {
+            let d = j.dense(which);
+            let (got, _) = j.mul(which, &rho);
+            assert!(same(&got, &Mat::mul(&d, &rho).0), "M·ρ");
+            let mut w = Work::default();
+            let t = j.trace_adjoint(which, &rho, &mut w);
+            assert_eq!(t, lab::trace_adjoint(&d, &rho, &mut Work::default()), "tr(M†ρ)");
+            let t = j.trace_with(which, &rho, &mut w);
+            let want = (0..n).fold(C64::ZERO, |s, i| (0..n).fold(s, |s, k| s.mul_add(d[(i, k)], rho[(k, i)])));
+            assert_eq!(t, want, "tr(Mρ)");
+        }
+        let (got, _) = j.mul_adjoint(&rho);
+        assert!(same(&got, &Mat::mul(&rho, &j.dense(None).adjoint()).0), "ρ·L†");
     }
 }

@@ -91,7 +91,7 @@ pub fn channel_views(node: &Node) -> Vec<ChannelView<'_>> {
 }
 
 /// The union of places, row-major ascending.
-pub(crate) fn union(places: impl Iterator<Item = (usize, usize)>) -> Vec<(usize, usize)> {
+pub fn union(places: impl Iterator<Item = (usize, usize)>) -> Vec<(usize, usize)> {
     let mut at: Vec<(usize, usize)> = places.collect();
     at.sort_unstable();
     at.dedup();
