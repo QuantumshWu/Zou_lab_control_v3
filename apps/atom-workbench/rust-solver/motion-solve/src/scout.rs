@@ -2,62 +2,198 @@
 //! `20_ownership.md` §1).
 //!
 //! - **The model**: G; where G runs away at every start, up the structural chain (`17_select.md` §1).
-//! - **The step ladder**: rungs the run's length over even numbers, below a rung its half; the companion level's step
-//!   twice the run level's, the run's length a whole multiple of the companion step. The first level: the largest rung
-//!   within the physical prior's step with itself and its double inside the stability edge (`motion_step::stable`);
-//!   the prior -- T's step error goes as (k·v_T·τ)², v_T the initial ensemble's thermal speed, k the light pattern's
-//!   largest wave number left in the trajectory model's Doppler frame -- takes `STEP_SHARE` of T's allowance. The
-//!   ladder's bottom the step of `MOST_STEPS` steps; still unstable there, the request is refused with its message.
-//! - **What runs**: the first trajectory of each of the first 11 groups, in pairs at τ₀ and 2τ₀ -- the same
-//!   trajectory, the same jumps' draws, the same Brownian path; 11 groups match the pilot's 88 trajectories 【R2 §2.3】.
-//!   The pair reads the step error per window (the pilot's same function, §3) and the work per µs w_µs(τ₀), w_µs(2τ₀).
+//! - **The step ladder**: rungs the run's length over even numbers, below a rung its half: the rungs L/2, L/4, L/8, …,
+//!   each the half of the one above, so the companion level's step (twice the run level's) is a rung too and the run's
+//!   length a whole multiple of it, and every companion step end is a dyadic point of the run (the analysis times'
+//!   candidates, `15_stats.md` §5). The first level: the largest rung within the physical prior's step with itself and
+//!   its double inside the stability edge (`motion_step::stable`); the prior -- T's step error goes as (k·v_T·τ)², v_T
+//!   the initial ensemble's thermal speed, k the light pattern's largest wave number left in the trajectory model's
+//!   Doppler frame -- takes `STEP_SHARE` of T's allowance (`setup.rs`). The ladder's bottom the last rung of at most
+//!   `MOST_STEPS` steps; still unstable there, the request is refused with its message.
+//! - **What runs**: the first trajectory of each of the first `SCOUT_GROUPS` = 11 groups, in pairs at τ₀ and 2τ₀ -- the
+//!   same trajectory, the same jumps' draws, the same Brownian path; 11 groups match the pilot's 88 trajectories
+//!   【R2 §2.3】. The pair reads the step error per look (the pilot's same function, `pilot::pair`) and the work per µs
+//!   w_µs(τ₀), w_µs(2τ₀).
 //! - **`Scouted`**: the trajectories with stored states (the selection's paths and walks), the τ/2τ readings and the
-//!   G step τ*_G they predict, w_µs, every trajectory's loss time.
+//!   G step τ*_G they predict (taken onto the ladder), w_µs, every trajectory's loss time. Its `runs` hold the scout's
+//!   trajectories first (as many as `companions`, at τ₀), then the top-up's (at τ*_G, single stratum).
 //! - **The top-up**: where the selection's doubling needs more paths than there are trajectories
 //!   (`17_select.md` §5), G runs more single-stratum trajectories at τ*_G by the same function, numbered on as a group
-//!   prefix, the random numbers by count, so bit-for-bit reproducible. With P = G the topped-up trajectories count as
-//!   the pilot's, which adds their 2τ* stratum.
+//!   prefix -- the scout's groups completed first (their places 1..GROUP in group order, which are the pilot's own
+//!   trajectories), then whole groups after them --, the random numbers by count, so bit-for-bit reproducible. With
+//!   P = G the topped-up trajectories count as the pilot's, which adds their 2τ* stratum.
 
+use crate::checkpoint::Progress;
+use crate::messages::{Outbox, Stage};
+use crate::product::{interim, Accounting};
+use crate::result::Assembly;
+use crate::observe::{time_run, Schedule};
+use crate::pilot::{pair, predicted};
+use crate::runs::Runner;
+use crate::setup::Setup;
+use motion_core::units::{GROUP, MOST_STEPS};
 use motion_core::Work;
 use motion_model::Model;
 use motion_select::{Scouted, TopUp};
-use motion_step::Stability;
+use motion_step::{stable, Fate, Outcome, Stability, Trajectory};
+
+/// The scout's groups: 11, the pilot's 88 trajectories 【R2 §2.3】 (a constant derived from the pilot's size).
+pub(crate) const SCOUT_GROUPS: usize = 11;
 
 /// The step ladder (spec §2).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Ladder {
     /// The run's length (µs).
     pub length: f64,
-    /// The rungs (µs), descending, to the bottom `length / MOST_STEPS`.
+    /// The rungs (µs), descending, L/2 halved to the last of at most `MOST_STEPS` steps.
     pub rungs: Vec<f64>,
+    /// Per rung whether it and its double are inside the stability edge.
+    pub stable: Vec<bool>,
     /// The first level (an index into `rungs`).
     pub first: usize,
 }
 
+impl Ladder {
+    /// The rung a step is taken onto (spec §2, §3): the first pair-stable rung at or below τ, no higher than the first
+    /// level; none where no rung below is stable.
+    pub fn onto(&self, tau: f64) -> Option<usize> {
+        (self.first..self.rungs.len()).find(|&i| self.stable[i] && self.rungs[i] <= tau)
+    }
+    /// The next pair-stable rung below `rung`.
+    pub fn below(&self, rung: usize) -> Option<usize> {
+        (rung + 1..self.rungs.len()).find(|&i| self.stable[i])
+    }
+}
+
 /// The ladder and its first level (spec §2). Owner: "梯子、第一级". Precondition: `prior` the physical prior's step
 /// (µs). Guarantee: the first level and its double inside the stability edge; refused when the bottom is still
-/// unstable. Work: per rung one `stable`.
+/// unstable. Work: per rung two `stable` (a few `ELEMENTARY`, counted as `Work(0)`: set-up).
 pub(crate) fn ladder(length: f64, prior: f64, stability: &Stability) -> Result<Ladder, String> {
-    todo!()
+    ladder_by(length, prior, &|tau| stable(tau, stability))
+}
+
+/// `ladder` on a stability test given as a function (the one test is `motion_step::stable`).
+pub(crate) fn ladder_by(length: f64, prior: f64, stable: &dyn Fn(f64) -> bool) -> Result<Ladder, String> {
+    let (mut rungs, mut flags) = (Vec::new(), Vec::new());
+    let mut steps: u64 = 2;
+    while steps <= MOST_STEPS {
+        let tau = length / steps as f64;
+        rungs.push(tau);
+        flags.push(stable(tau) && stable(2.0 * tau));
+        steps *= 2;
+    }
+    let first = (0..rungs.len()).find(|&i| rungs[i] <= prior && flags[i]).ok_or_else(|| {
+        format!("步长到 {MOST_STEPS} 步仍在稳定边以外：这个场景的阱或冲量太陡，无法计算")
+    })?;
+    Ok(Ladder { length, rungs, stable: flags, first })
+}
+
+/// The scout's trajectory numbers: the first trajectory of each of the first `SCOUT_GROUPS` groups.
+pub(crate) fn scout_numbers() -> Vec<u64> {
+    (0..SCOUT_GROUPS).map(|g| (g * GROUP) as u64).collect()
+}
+
+/// The top-up's numbers after `done` top-ups, the next `n` (spec intro): the scout's groups completed first, then
+/// whole groups.
+pub(crate) fn top_up_numbers(done: usize, n: usize) -> Vec<u64> {
+    let per = GROUP - 1;
+    (done..done + n)
+        .map(|i| {
+            if i < SCOUT_GROUPS * per {
+                ((i / per) * GROUP + 1 + i % per) as u64
+            } else {
+                (SCOUT_GROUPS * GROUP + (i - SCOUT_GROUPS * per)) as u64
+            }
+        })
+        .collect()
+}
+
+/// The work per µs of runs (spec §2): their counted work over the time they ran.
+pub(crate) fn work_per_us(runs: &[(Trajectory, Outcome)]) -> f64 {
+    let work: f64 = runs.iter().map(|(_, o)| o.work.0).sum();
+    let time: f64 = runs.iter().map(|(t, o)| time_run(t, o)).sum();
+    if time > 0.0 {
+        work / time
+    } else {
+        0.0
+    }
+}
+
+/// Whether every trajectory ran away from its start (`14_step.md` §8): the structural chain's step up
+/// (`17_select.md` §1).
+pub(crate) fn ran_away(runs: &[(Trajectory, Outcome)]) -> bool {
+    !runs.is_empty() && runs.iter().all(|(_, o)| matches!(o.fate, Fate::Unresolved { .. }))
+}
+
+/// The loss time of a run.
+pub(crate) fn loss_time(outcome: &Outcome) -> Option<f64> {
+    match outcome.fate {
+        Fate::Lost { t } => Some(t),
+        _ => None,
+    }
 }
 
 /// The scout on the model (G or the chain's next) (spec §2). Owner: "侦察". Precondition: the ladder's first level.
 /// Guarantee: 11 pairs at τ₀ and 2τ₀ with common random numbers; the readings, τ*_G, w_µs and loss times. Work: the
 /// trajectories', counted.
-pub(crate) fn scout(model: &Model, ladder: &Ladder, seed: u64) -> Result<(Scouted, Work), String> {
-    todo!()
+pub(crate) fn scout(runner: &Runner, model: &Model, ladder: &Ladder, outbox: &mut Outbox) -> Result<(Scouted, Work), String> {
+    let rung = ladder.first;
+    outbox.stage(Stage::Scout { rung });
+    let tau = ladder.rungs[rung];
+    let numbers = scout_numbers();
+    let assembly = Assembly { method: "侦察中".into(), ..Assembly::default() };
+    let accounting = Accounting { model, choice: None, settled: None };
+    let mut progress = Progress::default();
+    let mut runs = Vec::new();
+    let mut work = runner.run_chunked(model, &numbers, tau, &mut runs, &mut |done| {
+        interim(runner, &accounting, &assembly, done, tau, &mut progress, outbox)
+    });
+    let (companions, w) = runner.run(model, &numbers, 2.0 * tau);
+    work += w;
+    let companions: Vec<Outcome> = companions.into_iter().map(|(_, o)| o).collect();
+    let paired: Vec<(Trajectory, Outcome)> = runs.iter().map(|(t, _)| t.clone()).zip(companions.iter().cloned()).collect();
+    let read = pair(&runner.setup.initial(), runner.setup.hbar_over_mass, runner.schedule, &runs, &paired, None);
+    work += read.work;
+    let tau_star = ladder.rungs[ladder.onto(predicted(tau, &read.reads)).unwrap_or(rung)];
+    let loss_times = runs.iter().map(|(_, o)| loss_time(o)).collect();
+    let work_per_us = (work_per_us(&runs), work_per_us(&paired));
+    Ok((
+        Scouted { p: model.retained().clone(), runs, companions, tau, step_reads: read.reads, tau_star, work_per_us, loss_times },
+        work,
+    ))
 }
 
 /// The top-up of the scout on G at τ*_G (spec §2; owner "侦察的补跑"; the selection's `TopUp`).
 pub(crate) struct ScoutTopUp<'a> {
+    pub runner: &'a Runner<'a>,
     pub model: &'a Model,
-    pub seed: u64,
+    /// The trajectories topped up so far (the run record's "侦察：补跑了几条").
+    pub done: usize,
 }
 
 impl TopUp for ScoutTopUp<'_> {
     /// n more single-stratum G trajectories at τ*_G, numbered on as a group prefix. Guarantee: bit-for-bit
     /// reproducible. Work: the trajectories'.
     fn top_up(&mut self, scouted: &mut Scouted, n: usize) -> Result<Work, String> {
-        todo!()
+        let numbers = top_up_numbers(self.done, n);
+        let (runs, work) = self.runner.run(self.model, &numbers, scouted.tau_star);
+        self.done += n;
+        scouted.loss_times.extend(runs.iter().map(|(_, o)| loss_time(o)));
+        scouted.runs.extend(runs);
+        Ok(work)
     }
 }
+
+/// The schedule's length is the ladder's: a convenience for the stages.
+pub(crate) fn length(schedule: &Schedule) -> f64 {
+    schedule.end
+}
+
+/// The setup's prior and stability make the ladder (spec §2). Work: the stability inputs'.
+pub(crate) fn ladder_of(setup: &Setup, schedule: &Schedule) -> Result<(Ladder, Work), String> {
+    let (stability, work) = setup.stability()?;
+    Ok((ladder(length(schedule), setup.prior(), &stability)?, work))
+}
+
+#[cfg(test)]
+mod tests;
