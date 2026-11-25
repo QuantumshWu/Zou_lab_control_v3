@@ -55,7 +55,7 @@ mod sector;
 
 pub use kron::FastBlock;
 
-use iterate::{fixed_point, frobenius, grown};
+use iterate::{before_last, fixed_point, frobenius, grown};
 use motion_core::{eig, units, Herm, Lu, Mat, Work, COMPLEX, C64, DIVISION, MOVED};
 use std::sync::Arc;
 
@@ -124,9 +124,10 @@ impl Basis {
 /// The errors a fold carries (spec §3.2–§3.4), each relative to the iterate's own size.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct FoldErrors {
-    /// The map's k against k+1 error: |D_k| = ‖X̃_{k+1} − X̃_k‖/‖X̃_k‖ × max(1, c/(1 − c)).
+    /// The map's k against k+1 error of its value X̃_k: |D_k|/(1 − c), |D_k| = ‖X̃_{k+1} − X̃_k‖/‖X̃_k‖, c the last ratio
+    /// of successive changes (the change and the geometric tail beyond it).
     pub map: f64,
-    /// The dual's k against k+1 error, the same way; NaN until the dual is made (`fold_slow`).
+    /// The dual's k against k+1 error of its value Y_k, the same way; NaN until the dual is made (`fold_slow`).
     pub dual: f64,
     /// q̂ = ‖X̃₂ − X̃₁‖/‖X̃₁‖, the map's ratio at its second step (spec §7.4: the caller maps again where it is
     /// `MAP_AGAIN` or more).
@@ -257,7 +258,7 @@ impl Fold {
 /// (`iterate.rs`: closed first map, the second plain, Anderson(5) from the third, on while the ratio of successive
 /// changes is `MAP_AGAIN` or more), the value the iterate X̃_k before the last, Λ_k from the map's own Z_S at it,
 /// X̃_{k+1} kept only for the k/k+1 reading (`x_step`, `lambda_step`; PLAN_FINAL l.364), its error
-/// |D_k|·max(1, q̂/(1 − q̂)) booked; the dual (Y_k, Λ_F at Y_k) made; `errors.separation` the dual's reading (or +∞); `Unseparated`
+/// |D_k|/(1 − c) booked; the dual (Y_k, Λ_F at Y_k) made; `errors.separation` the dual's reading (or +∞); `Unseparated`
 /// where the map or the dual does not converge, or a fast place's μ equals a slow one's or is zero. Work: `fold_slow`'s
 /// and `dual`'s.
 pub fn fold(sector: &Sector, p: &[usize]) -> Result<(Fold, Work), Unseparated> {
@@ -280,7 +281,7 @@ pub fn fold_slow(sector: &Sector, p: &[usize]) -> Result<(Fold, Work), Unseparat
 /// only where that account decides a judgement). Owner: "精确折叠 X、Y、Λ", the same iteration as `fold` with the
 /// caller's count. Precondition: as `fold`; maps ≥ 1. Guarantee: X = X̃_k, k = maps at most (fewer where the ratio
 /// falls below `MAP_AGAIN` or round-off comes first), Y likewise, X̃_{k+1} only for the reading; `errors.map`,
-/// `errors.dual` read k against k+1, |D_k|·max(1, c/(1 − c)) (spec 16 §3.2; for k = 1 c = q̂, §7.4); `errors.q_hat`
+/// `errors.dual` read k against k+1, |D_k|/(1 − c) (for k = 1 c = q̂, spec 16 §7.4); `errors.q_hat`
 /// and `errors.map_ratio` for the caller's "≥ 0.4 maps again"; Λ at X̃_k, Λ_F at Y_k; `fast_noise` takes it as it
 /// takes `fold`'s. Work: as `fold`'s per map made.
 pub fn fold_maps(sector: &Sector, p: &[usize], maps: usize) -> Result<(Fold, Work), Unseparated> {
@@ -338,7 +339,7 @@ pub fn dual(fold: &mut Fold) -> Result<Work, Unseparated> {
     if input > units::rounding(d.max(1)) * scale && made > 0.0 {
         fold.errors.separation = fold.errors.separation.min(input / made);
     }
-    fold.errors.dual = grown(dualled.relative, dualled.ratio);
+    fold.errors.dual = before_last(dualled.relative, dualled.ratio);
     fold.dual = Some(Dual { y, lambda_f });
     Ok(work)
 }
@@ -406,7 +407,7 @@ fn folded(sector: &Sector, p: &[usize], steps: Option<usize>) -> Result<(Fold, W
         lambda[(i, i)] = lambda[(i, i)] + *m;
     }
     let errors = FoldErrors {
-        map: grown(mapped.relative, mapped.ratio),
+        map: before_last(mapped.relative, mapped.ratio),
         dual: f64::NAN,
         q_hat: mapped.first_ratio,
         map_ratio: mapped.ratio,
