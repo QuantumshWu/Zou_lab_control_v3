@@ -387,9 +387,9 @@ impl Rs {
     /// Each element class's scales at the point (`Tabled::scales`, `13_node.md` §3): per position the numerator --
     /// the segments' left-leg row norms times the right legs' column norms times the coefficients' moduli (the value
     /// class |φ||ψ|, the gradient class |∇φ||ψ| + |φ||∇ψ| + |φ||ψ||∇s|), summed over the segments landing there -- and
-    /// the element as the J = 0 table terms and the direct terms write it (the value; the gradient's largest axis,
-    /// the source's slope in), before θ and the decay products; per class the largest numerator and the largest
-    /// element modulus. The coefficients are the contraction's (`coefficients`), the direct terms its writers'. Work:
+    /// the element as the direct terms and the J = 0 table terms write it, at the positions the tables write (the
+    /// prototype's `h_places`, impl-n `selected.rs` l.575–590; the value, the gradient's largest axis with the source's
+    /// slope), before θ and the decay products; per class the largest numerator and the largest element modulus. The coefficients are the contraction's (`coefficients`), the direct terms its writers'. Work:
     /// counted.
     pub(crate) fn class_scales(&self, point: &Point, fixed: &dyn FixedSource) -> (Vec<ClassScale>, Work) {
         let plan = &self.plan;
@@ -423,15 +423,22 @@ impl Rs {
             }
             work += Work(4.0 * COMPLEX * (run.rows.len() * cols) as f64);
         }
+        // The direct terms where the tables write (the prototype's `h_places`, impl-n `selected.rs` l.575–590: the
+        // largest over the positions the tables write, of the node's value there -- the direct entries first, then the
+        // tables'); a position the tables do not write is not in the class's largest.
+        let mut add = |key: (ElementClass, usize, usize, usize), value: C64| {
+            if let Some(e) = sums.get_mut(&key) {
+                e.1 += value;
+            }
+        };
+        let axis_largest = |g: [C64; 3]| g.iter().copied().fold(C64::ZERO, |m, z| if z.abs() > m.abs() { z } else { m });
         work += self.direct_generator(point, &mut |row, column, k, value, gradient| {
-            sums.entry((ElementClass::Generator, row, column, k)).or_insert((0.0, C64::ZERO)).1 += value;
-            let g = gradient.iter().copied().fold(C64::ZERO, |m, z| if z.abs() > m.abs() { z } else { m });
-            sums.entry((ElementClass::GeneratorGradient, row, column, k)).or_insert((0.0, C64::ZERO)).1 += g;
+            add((ElementClass::Generator, row, column, k), value);
+            add((ElementClass::GeneratorGradient, row, column, k), axis_largest(gradient));
         });
         work += self.direct_channels(point, &mut |_, _, row, column, k, value, gradient| {
-            sums.entry((ElementClass::Jump, row, column, k)).or_insert((0.0, C64::ZERO)).1 += value;
-            let g = gradient.iter().copied().fold(C64::ZERO, |m, z| if z.abs() > m.abs() { z } else { m });
-            sums.entry((ElementClass::JumpGradient, row, column, k)).or_insert((0.0, C64::ZERO)).1 += g;
+            add((ElementClass::Jump, row, column, k), value);
+            add((ElementClass::JumpGradient, row, column, k), axis_largest(gradient));
         });
         let mut out: BTreeMap<ElementClass, ClassScale> = BTreeMap::new();
         for ((class, ..), (num, val)) in sums {
