@@ -114,58 +114,74 @@ pub(super) fn fixed_point<A>(
     }
 }
 
-/// Anderson(m)'s mixing of a fixed-point iteration (Walker–Ni 2011): the last m + 1 iterates and their residuals
-/// g(x) − x; the next iterate the least-squares combination of the last m differences, by its normal equations.
+/// Anderson(m)'s mixing of a fixed-point iteration (Walker–Ni 2011): of the last m + 1 iterates, their images
+/// g_j = x_j + r_j (r_j = g(x_j) − x_j) and the residuals' differences Δr_j = r_{j+1} − r_j beside the last residual,
+/// as the columns [Δr_0 … Δr_{k−1}, r_k] of one len × (k + 1) matrix; the next iterate the least-squares combination
+/// of the last k differences, by its normal equations ΔR†ΔR γ = ΔR†r_k, read off the one product [ΔR, r_k]†[ΔR, r_k].
+/// The memory held is the 2(m + 1) vectors of the window and nothing per step (round 17: the reference node's live
+/// heap).
 struct Anderson {
     m: usize,
-    xs: Vec<Vec<C64>>,
-    rs: Vec<Vec<C64>>,
+    /// g_j, oldest first.
+    gs: std::collections::VecDeque<Vec<C64>>,
+    /// [Δr_0 … Δr_{k−1}, r_k], len × (k + 1) row-major; empty before the first step.
+    right: Mat,
+    /// The product [ΔR, r_k]†[ΔR, r_k], (k + 1) × (k + 1).
+    gram: Mat,
 }
 
 impl Anderson {
     fn new(m: usize) -> Anderson {
-        Anderson { m, xs: Vec::new(), rs: Vec::new() }
+        Anderson { m, gs: std::collections::VecDeque::new(), right: Mat::default(), gram: Mat::default() }
+    }
+
+    /// Forgets the window (the normal equations singular: it restarts).
+    fn clear(&mut self) {
+        self.gs.clear();
+        self.right = Mat::default();
     }
 
     /// The next iterate from x and g(x): plain g(x) where no difference is held yet (the first step) or the normal
-    /// equations are singular (the window then restarts). Work: the differences, the Gram matrix with its right-hand
-    /// side k·(k + 1)·len (one product) and the k × k solve, counted.
+    /// equations are singular (the window then restarts). Work: the residual and the window's moves, the product
+    /// (k + 1)²·len and the k × k solve, counted.
     fn next(&mut self, x: &[C64], g: &[C64]) -> (Vec<C64>, Work) {
         let n = x.len();
-        let mut work = Work(MOVED * 2.0 * n as f64);
-        self.xs.push(x.to_vec());
-        self.rs.push((0..n).map(|i| g[i] - x[i]).collect());
-        if self.xs.len() > self.m + 1 {
-            self.xs.remove(0);
-            self.rs.remove(0);
+        let mut work = Work::default();
+        // r = g − x; the window's columns [Δr…, r] grown by the new difference, the oldest let go past m + 1 iterates.
+        let held = self.gs.len();
+        let width = self.right.cols;
+        let keep_from = usize::from(held >= self.m + 1);
+        let cols = if held == 0 { 1 } else { width - keep_from + 1 };
+        let mut next = Mat::zeros(n, cols);
+        for i in 0..n {
+            let r = g[i] - x[i];
+            let new = &mut next.data[i * cols..(i + 1) * cols];
+            if held > 0 {
+                let old = &self.right.data[i * width..(i + 1) * width];
+                // The kept differences, then Δr = r − r_k, then r.
+                new[..width - 1 - keep_from].copy_from_slice(&old[keep_from..width - 1]);
+                new[cols - 2] = r - old[width - 1];
+            }
+            new[cols - 1] = r;
         }
-        let k = self.xs.len() - 1;
+        self.right = next;
+        self.gs.push_back((0..n).map(|i| x[i] + (g[i] - x[i])).collect());
+        if self.gs.len() > self.m + 1 {
+            self.gs.pop_front();
+        }
+        work += Work((MOVED * cols as f64 + 3.0) * n as f64);
+        let k = self.gs.len() - 1;
         if k == 0 {
             return (g.to_vec(), work);
         }
-        // The differences ΔR (k × len, conjugated, rows) and [ΔR, r_k] (len × (k + 1)); the Gram matrix and the
-        // right-hand side as one product ΔR†·[ΔR, r_k].
-        let mut left = Mat::zeros(k, n);
-        let mut right = Mat::zeros(n, k + 1);
-        for j in 0..k {
-            for i in 0..n {
-                let z = self.rs[j + 1][i] - self.rs[j][i];
-                left.data[j * n + i] = z.conj();
-                right.data[i * (k + 1) + j] = z;
-            }
-        }
-        for i in 0..n {
-            right.data[i * (k + 1) + k] = self.rs[k][i];
-        }
-        let (gram, w) = Mat::mul(&left, &right);
-        work += w + Work(MOVED * (2 * k * n + n) as f64);
+        work += Mat::adjoint_mul_into(&self.right, &self.right, &mut self.gram);
         let mut a = Mat::zeros(k, k);
         let mut rhs = Mat::zeros(k, 1);
         for p in 0..k {
             for q in 0..k {
-                a[(p, q)] = gram[(p, q)];
+                a[(p, q)] = self.gram[(p, q)];
             }
-            rhs[(p, 0)] = gram[(p, k)];
+            rhs[(p, 0)] = self.gram[(p, k)];
         }
         let gamma = match Lu::factor(&a) {
             Ok((lu, w)) => {
@@ -175,21 +191,19 @@ impl Anderson {
                 sol
             }
             Err(_) => {
-                self.xs.clear();
-                self.rs.clear();
+                self.clear();
                 return (g.to_vec(), work);
             }
         };
         if gamma.data.iter().any(|z| !z.re.is_finite() || !z.im.is_finite()) {
-            self.xs.clear();
-            self.rs.clear();
+            self.clear();
             return (g.to_vec(), work);
         }
         let out = (0..n)
             .map(|i| {
-                let mut v = self.xs[k][i] + self.rs[k][i];
+                let mut v = self.gs[k][i];
                 for j in 0..k {
-                    let step = (self.xs[j + 1][i] + self.rs[j + 1][i]) - (self.xs[j][i] + self.rs[j][i]);
+                    let step = self.gs[j + 1][i] - self.gs[j][i];
                     v = v - step * gamma[(j, 0)];
                 }
                 v
