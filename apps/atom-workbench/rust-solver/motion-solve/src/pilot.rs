@@ -12,9 +12,10 @@
 //!   `order_check` reads not asymptotic is not within.
 //! - **The analysis times** (`15_stats.md` §5): the candidates are the companion level's step ends m·2τ; each read
 //!   holds the run level's loss, shown rows and every axis's T, and each one's level error; the halving
-//!   reads only the points it checks (the intervals' midpoints and quarter points), each replayed from the
-//!   trajectories' stored states on both levels (`14_step.md` §10), until `analysis_times` splits no interval whose
-//!   checked points are not yet read -- so the readings grow with the points checked, not with the candidates.
+//!   reads only the points it checks (the intervals' midpoints and quarter points), a round's points together by
+//!   one more pass of each trajectory on both levels with those points among its reading times (`Runner::observe_points`,
+//!   bit-equal to the run), until `analysis_times` splits no interval whose checked points are not yet read -- so the
+//!   passes grow with the halving's rounds, not with the points or the candidates.
 //! - **The verdict**: beyond -- the next level; within -- settled; unclear -- by W, more trajectories (the groups
 //!   doubled, at τ and 2τ) where that work is less than the next level's pair, else the next level.
 //! - **The step by W ∝ N(τ)·w_µs(τ)**: N = max over the looks of n·(S/√(ε² − A² − c²))², S the look's interval, A the
@@ -57,6 +58,8 @@ pub struct Settled {
     /// The analysis times (µs) and their looks' c (the loss and the shown rows).
     pub analysis: Vec<f64>,
     pub analysis_errors: Vec<Vec<(Quantity, f64)>>,
+    /// The run-level trajectories' observations at the analysis times, `[time][run]`.
+    pub analysis_observations: Vec<Vec<Observation>>,
     /// The pilot's run-level trajectories and outcomes, kept in the result.
     pub runs: Vec<(Trajectory, Outcome)>,
     /// The groups the pilot ran.
@@ -225,18 +228,6 @@ pub(crate) fn predicted(tau: f64, reads: &[Read]) -> f64 {
     }
 }
 
-/// The observations at a time t of runs at τ, replayed from their stored states (`Runner::observe_at`).
-fn replayed(runner: &Runner, model: &Model, tau: f64, runs: &[(Trajectory, Outcome)], t: f64, work: &mut Work) -> Vec<Observation> {
-    use rayon::prelude::*;
-    let read: Vec<(Observation, Work)> = runs.par_iter().map(|run| runner.observe_at(model, tau, run, t)).collect();
-    let mut out = Vec::with_capacity(read.len());
-    for (o, w) in read {
-        *work += w;
-        out.push(o);
-    }
-    out
-}
-
 /// The analysis times of a pair and their looks (spec intro). Work: the replays' and the estimators'.
 pub(crate) fn analyse(
     runner: &Runner,
@@ -244,7 +235,7 @@ pub(crate) fn analyse(
     tau: f64,
     fine: &[(Trajectory, Outcome)],
     coarse: &[(Trajectory, Outcome)],
-) -> (Vec<f64>, PairRead) {
+) -> (Vec<f64>, PairRead, Vec<Vec<Observation>>) {
     let schedule = runner.schedule;
     let step = 2.0 * tau;
     let snap = |x: f64| ((x / step).round() * step).clamp(step, schedule.end);
@@ -254,14 +245,21 @@ pub(crate) fn analyse(
     let nu = groups.len().saturating_sub(1) as f64;
     let scales = Scales::of(photon_k2(fine), schedule.context.trap_frequencies, runner.setup.hbar_over_mass);
     let mut work = Work::default();
-    // Per point read: the reading for analysis_times and the pair's levels.
-    let mut points: HashMap<u64, (AnalysisReading, Outputs, Vec<Outputs>, Outputs, Vec<Outputs>)> = HashMap::new();
-    let read_point = |t: f64, work: &mut Work, points: &mut HashMap<u64, _>| {
-        if points.contains_key(&t.to_bits()) {
-            return;
+    // Per point read: the reading for analysis_times, the pair's levels and the run level's observations. The points
+    // of one round are read together, one pass of each run (`Runner::observe_points`).
+    let mut points: HashMap<u64, (AnalysisReading, Outputs, Vec<Outputs>, Outputs, Vec<Outputs>, Vec<Observation>)> = HashMap::new();
+    let read_points = |ts: Vec<f64>, work: &mut Work, points: &mut HashMap<u64, _>| {
+        let mut ts: Vec<f64> = ts.into_iter().filter(|t| !points.contains_key(&t.to_bits())).collect();
+        ts.sort_by(f64::total_cmp);
+        ts.dedup();
+        if ts.is_empty() {
+            return false;
         }
-        let of = replayed(runner, model, tau, fine, t, work);
-        let oc = replayed(runner, model, step, coarse, t, work);
+        let (at_fine, w1) = runner.observe_points(model, tau, fine, &ts);
+        let (at_coarse, w2) = runner.observe_points(model, step, coarse, &ts);
+        *work += w1;
+        *work += w2;
+        for ((&t, of), oc) in ts.iter().zip(at_fine).zip(at_coarse) {
         let (f, fl, w1) = with_leave_outs(t, &of, &groups, schedule);
         let (c, cl, w2) = with_leave_outs(t, &oc, &groups, schedule);
         *work += w1;
@@ -279,7 +277,9 @@ pub(crate) fn analyse(
                 _ => unread,
             });
         }
-        points.insert(t.to_bits(), (AnalysisReading { t, values }, f, fl, c, cl));
+        points.insert(t.to_bits(), (AnalysisReading { t, values }, f, fl, c, cl, of));
+        }
+        true
     };
     let ends = (step, schedule.end);
     let checked = |a: f64, b: f64| -> Vec<f64> {
@@ -287,31 +287,21 @@ pub(crate) fn analyse(
         v.retain(|&x| x > a && x < b);
         v
     };
-    read_point(ends.0, &mut work, &mut points);
-    read_point(ends.1, &mut work, &mut points);
-    for x in checked(ends.0, ends.1) {
-        read_point(x, &mut work, &mut points);
-    }
+    let mut first = vec![ends.0, ends.1];
+    first.extend(checked(ends.0, ends.1));
+    read_points(first, &mut work, &mut points);
     let times = loop {
         let mut readings: Vec<AnalysisReading> = points.values().map(|p| p.0.clone()).collect();
         readings.sort_by(|a, b| a.t.total_cmp(&b.t));
         let times = analysis_times(&readings, schedule.window);
-        let mut added = false;
-        for pair in times.windows(2) {
-            for x in checked(pair[0], pair[1]) {
-                if !points.contains_key(&x.to_bits()) {
-                    read_point(x, &mut work, &mut points);
-                    added = true;
-                }
-            }
-        }
-        if !added {
+        let next: Vec<f64> = times.windows(2).flat_map(|pair| checked(pair[0], pair[1])).collect();
+        if !read_points(next, &mut work, &mut points) {
             break times;
         }
     };
     let mut read = PairRead { work, ..PairRead::default() };
     for &t in &times {
-        let Some((_, f, fl, c, cl)) = points.get(&t.to_bits()) else { continue };
+        let Some((_, f, fl, c, cl, _)) = points.get(&t.to_bits()) else { continue };
         for (q, e, target) in analysis_quantities(f, &scales) {
             if let Some(r) = read_look(q, target, (f, fl), (c, cl), nu) {
                 read.looks.push(PairLook { output: None, t, quantity: q, estimate: e, target });
@@ -320,7 +310,8 @@ pub(crate) fn analyse(
             }
         }
     }
-    (times, read)
+    let observed = times.iter().map(|t| points.get(&t.to_bits()).map_or_else(Vec::new, |p| p.5.clone())).collect();
+    (times, read, observed)
 }
 
 /// W of a level read (spec intro): N(τ)·w_µs(τ)·L, N from the looks' needs. Work: none counted (a few per look).
@@ -378,7 +369,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         let missing: Vec<u64> = numbers.iter().copied().filter(|n| !made.contains_key(&(tau.to_bits(), *n))).collect();
         if !missing.is_empty() {
             let mut runs = Vec::new();
-            *work += runner.run_chunked(model, &missing, tau, &mut runs, &mut |done| {
+            *work += runner.run_chunked(model, &missing, tau, &[], &mut runs, &mut |done| {
                 interim(runner, &accounting, &assembly, done, tau, &mut progress, outbox)
             });
             for run in runs {
@@ -399,7 +390,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         let coarsest_key = (4.0 * tau).to_bits();
         let coarsest: Option<Vec<(Trajectory, Outcome)>> = numbers_of_groups(0, groups).iter().map(|n| made.get(&(coarsest_key, *n)).cloned()).collect();
         let mut read = pair(&setup.initial(), setup.hbar_over_mass, schedule, &fine, &coarse, coarsest.as_deref());
-        let (analysis, at_times) = analyse(runner, model, tau, &fine, &coarse);
+        let (analysis, at_times, observed) = analyse(runner, model, tau, &fine, &coarse);
         read.append(at_times);
         work += read.work;
         let per_us = work_per_us(&fine);
@@ -426,7 +417,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
                 let w = level_work(&read, choice, n, per_us, schedule.end, false);
                 let step_errors = step_errors_by_output(&read, schedule.times.len());
                 let analysis_errors = analysis.iter().map(|&t| (0..read.looks.len()).filter(|&i| read.looks[i].output.is_none() && read.looks[i].t == t).map(|i| (read.looks[i].quantity, read.step_error(i))).collect()).collect();
-                settled.push((w, Settled { tau, rung, step_errors, analysis, analysis_errors, runs: fine, groups }));
+                settled.push((w, Settled { tau, rung, step_errors, analysis, analysis_errors, analysis_observations: observed, runs: fine, groups }));
                 let least = settled.iter().map(|s| s.0).fold(f64::INFINITY, f64::min);
                 let finer_lower = level_work(&read, choice, n, 2.0 * per_us, schedule.end, true);
                 match ladder.below(rung) {
