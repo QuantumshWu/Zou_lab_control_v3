@@ -1,8 +1,10 @@
 //! The start of a path (spec `16_refold_paths.md` §10; owner of "起点", `20_ownership.md` §1).
 //!
-//! - The scout's state is a ground block. Each model's start is the point on its own manifold, lifted by X + X¹,
-//!   whose ground block equals the scout's on P's ground pairs: one s × s linear solve (the normal equations of the
-//!   ground block's entries on the slow coordinates; exact where P represents the block).
+//! - The scout's state is a ground block. Each model's start is the point on its own manifold whose lift equals the
+//!   scout's dressed coordinates ρ̂ = WρW† on P's s dressed places: M_v·σ_v = ρ̂_scout|_P, one exact s × s solve (the
+//!   coordinator's decision of 2026-11-25 on spec §10, its option (b): compared on the dressed places, no pairing of
+//!   dressed and bare ground states). Every lift is [σ; Z_v·σ] on the sector's places, so M_v is the identity on P
+//!   and σ_v = ρ̂_scout|_P for every variant v; the remainder d = ρ̂_scout − lift_V(σ) lies on Q alone.
 //! - **e_fibre**: the scout state's remainder d that P cannot represent (e.g. the F=1/F=2 coherences where P holds no
 //!   cross-cluster coherence); it evolves freely on the fast fibre and enters no slow block; its effect on a reading
 //!   is at most |r[Y; I]·b_d|; booked as e_fibre; beyond its share the path grows P, else the whole sector.
@@ -12,9 +14,9 @@
 use super::advance::{graph, lift};
 use motion_model::riccati;
 use super::frame::Frame;
-use super::parts::{column, dot, slow_functional, take};
+use super::parts::{column, dot, take};
 use motion_atom::GROUND;
-use motion_core::{Lu, Mat, Work, C64, COMPLEX};
+use motion_core::{Lu, Mat, Work, C64};
 
 /// A model's start on a path (spec §10).
 #[derive(Clone, Debug, PartialEq)]
@@ -26,9 +28,9 @@ pub(crate) struct Start {
 }
 
 /// The start on `frame` from the scout's ground block (GROUND × GROUND, row-major, trace one) (spec §10). Owner:
-/// "起点". Precondition: the node separated, or the frame on the whole sector. Guarantee: the lifted ground block
-/// equals the scout's on what P represents, by least squares on the block's entries; the remainder's bound booked.
-/// Work: the s × s normal equations' LU, the embed of the remainder and the readings, counted.
+/// "起点". Precondition: the node separated, or the frame on the whole sector. Guarantee: the lifted state equals the
+/// scout's dressed coordinates on P's places exactly; the remainder's bound booked. Work: the embed, the remainder,
+/// the dual and the readings, counted.
 pub(crate) fn start(frame: &Frame, ground: &[C64]) -> Result<(Start, Work), String> {
     let mut work = Work::default();
     let base = &frame.base;
@@ -40,41 +42,21 @@ pub(crate) fn start(frame: &Frame, ground: &[C64]) -> Result<(Start, Work), Stri
             lab[(i, j)] = ground[i * GROUND + j];
         }
     }
+    let (hat, w) = base.sector.embed(&lab);
+    work += w;
     let Some(s) = &frame.slow else {
-        let (w, wk) = base.sector.embed(&lab);
-        return Ok((Start { rho: w, e_fibre: 0.0 }, work + wk));
+        return Ok((Start { rho: hat, e_fibre: 0.0 }, work));
     };
     let z = graph(s, 0.0, false);
+    // σ = ρ̂_scout|_P (M_v = I on P); the remainder d = [0; ρ̂_Q − Z·σ].
     let sdim = s.p.len();
-    // A (g² × s): the ground entries' slow functionals; the normal equations A†A x = A†b.
-    let a: Vec<Vec<C64>> = base.functionals.ground.iter().map(|f| slow_functional(f, &s.p, &s.q, &z, &mut work)).collect();
-    let target = |e: usize| ground[(e / g) * GROUND + e % g];
-    let mut ata = Mat::zeros(sdim, sdim);
-    let mut atb = vec![C64::ZERO; sdim];
-    for (e, row) in a.iter().enumerate() {
-        let b = target(e);
-        for i in 0..sdim {
-            let ci = row[i].conj();
-            atb[i] = atb[i].mul_add(ci, b);
-            for j in 0..sdim {
-                ata[(i, j)] = ata[(i, j)].mul_add(ci, row[j]);
-            }
-        }
+    let rho = take(&hat, &s.p);
+    let (zs, w) = z.apply(&rho);
+    work += w;
+    let mut wv = vec![C64::ZERO; base.sector.dimension];
+    for ((&i, h), x) in s.q.iter().zip(take(&hat, &s.q)).zip(&zs) {
+        wv[i] = h - *x;
     }
-    work += Work(COMPLEX * (a.len() * sdim * (sdim + 1)) as f64);
-    let (lu, w) = Lu::factor(&ata).map_err(|_| "the slow set does not reach the ground block".to_string())?;
-    work += w;
-    let (x, w) = lu.solve(&column(&atb));
-    work += w;
-    let rho = x.data;
-    // The remainder d = scout − lifted ground block, and its fast coordinates b_d.
-    let mut rest = Mat::zeros(n, n);
-    for (e, row) in a.iter().enumerate() {
-        let fitted = dot(row, &rho, &mut work);
-        rest[(e / g, e % g)] = target(e) - fitted;
-    }
-    let (wv, w) = base.sector.embed(&rest);
-    work += w;
     // The remainder's fast coordinates along the fibre: ρ_P = (I − YX)⁻¹(w_P − Y·w_Q), b = w_Q − X·ρ_P (spec §10, §12;
     // T = [[I, Y], [X, I]]), the start node's dual made here.
     let mut full = s.fold.full.clone().ok_or("the start node keeps its whole fold")?;
