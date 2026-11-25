@@ -423,11 +423,11 @@ pub(crate) mod testing {
         };
         let z = AmplitudeSum { block: 0, family: 0, class: [0, 0], group: 0, columns: vec![0], energies: vec![[0.0, 0.1]], column_norms: vec![1.0], basis: vec![vec![c(h, 0.0), c(h, 0.0)]], gap_one: 1.0 };
         let w = LegSum { block: 0, family: 1, class: [0, 0], group: 0, rows: vec![0], channel: None, basis: vec![vec![c(h, 0.0), c(0.0, h)]], row_norms: vec![1.0] };
-        let fam = |kind, sums: Vec<u32>| Family { kind, sums, atoms: vec![0], rank: 1, coords: vec![vec![C64::ONE]], shifts: vec![0.0], member: vec![0], members: 1, member_beams: vec![0], reference: 0.0, dropped: 0.0 };
+        let fam = |kind, sums: Vec<u32>| Family { kind, sums, atoms: vec![0], rank: 1, coords: vec![vec![C64::ONE]], shifts: vec![0.0], member: vec![0], members: 1, member_keys: vec![Vec::new()], reference: 0.0, dropped: 0.0 };
         let table = Table { target: TableTarget::Generator, leg: Some(0), amplitude: 0, rows: 1, cols: 1, segment: 0, offset: 0, group: 0, place: vec![0], conjugate_place: vec![0] };
         let seg = SegmentShape { leg_family: Some(1), amplitude_family: 0, target: TableTarget::Generator, tables: vec![0], elements: 1, padded: 4, hermitian_half: false };
         FoldPlan {
-            atoms: Arc::new(Atoms { atoms: Vec::new(), factors: 1, coefficients: 1 }),
+            atoms: Arc::new(Atoms::empty()),
             blocks: vec![block],
             k: vec![0],
             amplitudes: vec![z],
@@ -442,6 +442,8 @@ pub(crate) mod testing {
             parts: Vec::new(),
             h_groups: 1,
             jump_groups: 0,
+            lift_groups: 0,
+            q: Vec::new(),
             dropped: 0.0,
         }
     }

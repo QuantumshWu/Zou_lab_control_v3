@@ -355,3 +355,35 @@ fn fold_scales_hold_the_direct_terms() {
         assert!(plan.is_some(), "{name}: no tables");
     }
 }
+
+/// PGC3D's all-ground plan (spec 12 §5.6–§5.8): elements per order, segments, families and ranks, against the spec's
+/// 1198 elements and 28 segments. Ignored: it prints, a measurement.
+#[test]
+#[ignore]
+fn fold_plan_pgc3d_counts() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../motion/refs/requests/PGC3D_1ms.json");
+    let mut line: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    if let Some(forms) = line["model"]["motion"]["outsideForms"].as_array_mut() {
+        for form in forms {
+            form.as_object_mut().unwrap().entry("transitions").or_insert(serde_json::json!([]));
+        }
+    }
+    let request = motion_atom::Request::from_native(&line).unwrap();
+    let (scene, atom, tweezer, frame) = setup_request(request);
+    let t = std::time::Instant::now();
+    let atoms = crate::fold::Atoms::of(&scene, &atom, &tweezer, &frame);
+    let blocks = crate::fold::FoldPlan::blocks(&atoms, &frame, &ground());
+    let reach = crate::tables::Reach { kappa_escape: 0.0, boxes: Vec::new() };
+    let (plan, _) = crate::fold::FoldPlan::draft(&scene, atoms.clone(), &frame, blocks, &reach);
+    eprintln!("PLAN draft {:.3} s; atoms {}; blocks {:?}", t.elapsed().as_secs_f64(), atoms.atoms.len(), plan.blocks.iter().map(|b| (b.states.len(), b.part, b.of_q)).collect::<Vec<_>>());
+    eprintln!("PLAN elements per order {}; segments {}; tables {}; amplitude sums {}; leg sums {}; directs {}; jump elements {}; groups h {} jump {} lift {}; dropped {:.2e}",
+        plan.elements_per_order(), plan.segments.len(), plan.tables.len(), plan.amplitudes.len(), plan.legs.len(), plan.directs.len(), plan.jump_elements.len(), plan.h_groups, plan.jump_groups, plan.lift_groups, plan.dropped);
+    for (i, f) in plan.families.iter().enumerate() {
+        eprintln!("PLAN family {i} {:?} atoms {} rank {} members {} sums {}", f.kind, f.atoms.len(), f.rank, f.members, f.sums.len());
+    }
+    for (i, s) in plan.segments.iter().enumerate() {
+        let rz = plan.families[s.amplitude_family as usize].rank as u32;
+        let rw = s.leg_family.map_or(1, |w| plan.families[w as usize].rank as u32);
+        eprintln!("PLAN segment {i} {:?} wf {:?} zf {} tables {} elements {} r_w {rw} r_z {rz} -> {} herm {}", s.target, s.leg_family, s.amplitude_family, s.tables.len(), s.elements, s.elements * rw * rz, s.hermitian_half);
+    }
+}
