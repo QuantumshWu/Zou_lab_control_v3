@@ -11,7 +11,9 @@ use crate::fold::tests::{ground, setup};
 fn model_build_and_nodes() {
     let (scene, atom, tweezer, _) = setup("tweezer-beam");
     let samples = [[1.0, 1.0, 1.0], [1.0, -1.0, 1.0], [-1.0, 1.0, 1.0], [1.0, 1.0, -1.0]];
-    let (model, work) = Model::build(scene, atom, tweezer, ground(), &samples, None, 100.0, &|_| 10.0).expect("the model");
+    let (mut model, mut work) = Model::build(scene, atom, tweezer, ground(), None, 100.0, &|_, _, _| 10.0).expect("the model");
+    assert!(model.tables().is_none(), "no tables before they are bought");
+    work += model.buy_tables(&samples, 0.0).expect("the purchase");
     assert!(work.0 > 0.0);
     assert!(model.tables().is_some());
     assert!(!model.is_explicit());
@@ -41,7 +43,8 @@ fn model_explicit_builds() {
     states.sort_unstable();
     let p = Retained { states };
     let samples = [[0.5, 0.5, 0.5], [0.5, -0.5, 0.5], [-0.5, 0.5, 0.5], [0.5, 0.5, -0.5]];
-    let (model, _) = Model::build(scene, atom, tweezer, p.clone(), &samples, None, 10.0, &|_| 1.0).expect("the explicit model");
+    let (mut model, _) = Model::build(scene, atom, tweezer, p.clone(), None, 10.0, &|_, _, _| 1.0).expect("the explicit model");
+    model.buy_tables(&samples, 0.0).expect("the purchase");
     assert!(model.is_explicit());
     let node = model.point_node(&[0.0; 3], &[0.0; 3], 0.0).unwrap();
     assert_eq!(node.dimension(), p.states.len());
@@ -55,7 +58,8 @@ fn model_builds_on_r1_tweezer() {
     let request = motion_atom::Request::from_native(&line).expect("R1_TWEEZER");
     let (scene, atom, tweezer, _) = crate::fold::tests::setup_request(request);
     let samples = [[1.0, 1.0, 1.0], [1.0, -1.0, 1.0], [-1.0, 1.0, 1.0], [1.0, 1.0, -1.0]];
-    let (model, _) = Model::build(scene, atom, tweezer, ground(), &samples, None, 1000.0, &|_| 10.0).expect("the model");
+    let (mut model, _) = Model::build(scene, atom, tweezer, ground(), None, 1000.0, &|_, _, _| 10.0).expect("the model");
+    model.buy_tables(&samples, 0.0).expect("the purchase");
     let node = model.node(&[0.0; 3], &[0.0; 3], 0.0).expect("the node");
     assert!(node.generator(0).iter().all(|z| z.re.is_finite() && z.im.is_finite()));
     assert!(model.depths().0.iter().all(|d| d.is_finite() && *d < 0.0));
@@ -78,7 +82,8 @@ fn model_time_pgc3d_nodes() {
     let (scene, atom, tweezer, _) = crate::fold::tests::setup_request(request);
     let samples = [[1.0, 1.0, 1.0], [-1.0, 1.0, 1.0], [1.0, -1.0, 1.0], [1.0, 1.0, -1.0]];
     let t = Instant::now();
-    let (model, _) = Model::build(scene.clone(), atom, tweezer, ground(), &samples, None, 3.0, &|_| 0.0).unwrap();
+    let (mut model, _) = Model::build(scene.clone(), atom, tweezer, ground(), None, 3.0, &|_, _, _| 0.0).unwrap();
+    model.buy_tables(&samples, 0.0).unwrap();
     eprintln!("TIME build {:.3} s; tables {}; split {}; beats {}; segments {}; blocks {:?}", t.elapsed().as_secs_f64(), model.tables().is_some(), model.split().split, model.structure().beats.len(), model.rs.plan.segments.len(), model.rs.plan.blocks.iter().map(|b| b.states.len()).collect::<Vec<_>>());
     if let Some(p) = model.tables() {
         eprintln!("TIME record {:?}", p.record());
