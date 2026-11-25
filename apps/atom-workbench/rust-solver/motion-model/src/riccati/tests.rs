@@ -217,12 +217,10 @@ fn fold_solves_the_riccati_equation_and_keeps_the_slow_spectrum() {
     // X and Y against the exact ones: the true error no more than the booked k/k+1 error.
     let (xs, ys) = exact(&s, &p, &q);
     let (ex, ey) = (relative(&f.x, &xs), relative(&f.dual.as_ref().unwrap().y, &ys));
-    // The value is X̃_k (PLAN_FINAL l.364), its true error about |D_k|/(1 − c), as booked.
+    // The value is X̃_k (PLAN_FINAL l.364), booked |D_k|/(1 − max(c, MAP_AGAIN)).
     eprintln!("X: true/booked {:.4}, c {:.4}; Y: true/booked {:.4}", ex / f.errors.map, f.errors.map_ratio, ey / f.errors.dual);
     assert!(ex <= f.errors.map, "X: true {ex:e}, booked {:e}", f.errors.map);
-    // Y at k = 1 reads 1.007 of its booking: its c is q̂ = ‖Y₂ − Y₁‖/‖Y₁‖, not the tail's own ratio (≈ 0.008 here
-    // against q̂ = 0.0013; escalated 2026-11-25). Held to the tail ratio the stop guarantees, below `MAP_AGAIN`.
-    assert!(ey <= f.errors.dual / (1.0 - MAP_AGAIN), "Y: true {ey:e}, booked {:e}", f.errors.dual);
+    assert!(ey <= f.errors.dual, "Y: true {ey:e}, booked {:e}", f.errors.dual);
     assert!(f.errors.map_ratio < MAP_AGAIN && f.errors.q_hat > 0.0, "{:?}", f.errors);
     // (Λ_{k+1} − Λ_k)ρ_P = L_PQ·(X̃_{k+1} − X̃_k)·ρ_P, dense.
     let l = dense(&s);

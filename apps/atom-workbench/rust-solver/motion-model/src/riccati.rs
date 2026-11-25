@@ -124,8 +124,9 @@ impl Basis {
 /// The errors a fold carries (spec §3.2–§3.4), each relative to the iterate's own size.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct FoldErrors {
-    /// The map's k against k+1 error of its value X̃_k: |D_k|/(1 − c), |D_k| = ‖X̃_{k+1} − X̃_k‖/‖X̃_k‖, c the last ratio
-    /// of successive changes (the change and the geometric tail beyond it).
+    /// The map's k against k+1 error of its value X̃_k: |D_k|/(1 − max(c, `MAP_AGAIN`)), |D_k| = ‖X̃_{k+1} − X̃_k‖/‖X̃_k‖,
+    /// c the last ratio of successive changes (the change and the geometric tail beyond it, at the stop's bound on the
+    /// tail's ratio).
     pub map: f64,
     /// The dual's k against k+1 error of its value Y_k, the same way; NaN until the dual is made (`fold_slow`).
     pub dual: f64,
@@ -258,7 +259,7 @@ impl Fold {
 /// (`iterate.rs`: closed first map, the second plain, Anderson(5) from the third, on while the ratio of successive
 /// changes is `MAP_AGAIN` or more), the value the iterate X̃_k before the last, Λ_k from the map's own Z_S at it,
 /// X̃_{k+1} kept only for the k/k+1 reading (`x_step`, `lambda_step`; PLAN_FINAL l.364), its error
-/// |D_k|/(1 − c) booked; the dual (Y_k, Λ_F at Y_k) made; `errors.separation` the dual's reading (or +∞); `Unseparated`
+/// |D_k|/(1 − max(c, `MAP_AGAIN`)) booked; the dual (Y_k, Λ_F at Y_k) made; `errors.separation` the dual's reading (or +∞); `Unseparated`
 /// where the map or the dual does not converge, or a fast place's μ equals a slow one's or is zero. Work: `fold_slow`'s
 /// and `dual`'s.
 pub fn fold(sector: &Sector, p: &[usize]) -> Result<(Fold, Work), Unseparated> {
@@ -281,7 +282,7 @@ pub fn fold_slow(sector: &Sector, p: &[usize]) -> Result<(Fold, Work), Unseparat
 /// only where that account decides a judgement). Owner: "精确折叠 X、Y、Λ", the same iteration as `fold` with the
 /// caller's count. Precondition: as `fold`; maps ≥ 1. Guarantee: X = X̃_k, k = maps at most (fewer where the ratio
 /// falls below `MAP_AGAIN` or round-off comes first), Y likewise, X̃_{k+1} only for the reading; `errors.map`,
-/// `errors.dual` read k against k+1, |D_k|/(1 − c) (for k = 1 c = q̂, spec 16 §7.4); `errors.q_hat`
+/// `errors.dual` read k against k+1, |D_k|/(1 − max(c, `MAP_AGAIN`)) (for k = 1 c = q̂, spec 16 §7.4); `errors.q_hat`
 /// and `errors.map_ratio` for the caller's "≥ 0.4 maps again"; Λ at X̃_k, Λ_F at Y_k; `fast_noise` takes it as it
 /// takes `fold`'s. Work: as `fold`'s per map made.
 pub fn fold_maps(sector: &Sector, p: &[usize], maps: usize) -> Result<(Fold, Work), Unseparated> {
