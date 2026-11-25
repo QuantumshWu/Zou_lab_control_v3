@@ -109,8 +109,9 @@ pub(crate) struct Draft {
 }
 
 /// The one truncation rule (spec 12 §5.2): j_pt = min(J_tw, the least j with |δ|^j·size_j < u·size_0) for both sizes
-/// (T and Λ^tw), and the relative tails |δ|^j_pt·size_j_pt/(1 − |δ|·r_tw)/size_0. Work: a few per power.
-pub(crate) fn truncation_of(sizes: &[Vec<f64>; 2], radius: f64, terms: usize, delta: f64) -> (usize, [f64; 2]) {
+/// (T and Λ^tw), and the relative tails |δ|^j_pt·size_j_pt/(1 − |δ|·r_tw)/size_0 plus the recoil's share. Work: a few
+/// per power.
+pub(crate) fn truncation_of(sizes: &[Vec<f64>; 2], radius: f64, recoil: f64, terms: usize, delta: f64) -> (usize, [f64; 2]) {
     let [t, l] = sizes;
     let d = delta.abs();
     let mut j_pt = terms.max(1);
@@ -121,7 +122,10 @@ pub(crate) fn truncation_of(sizes: &[Vec<f64>; 2], radius: f64, terms: usize, de
         }
     }
     let tail = |a: &[f64]| if a[0] > 0.0 && j_pt < a.len() { d.powi(j_pt as i32) * a[j_pt] / (1.0 - d * radius).max(f64::MIN_POSITIVE) / a[0] } else { 0.0 };
-    (j_pt, [tail(t), tail(l)])
+    // The n_tw = −1 components take −δ where their shift is −δ + 2r (the prototype's, impl-n model/rs.rs l.955–975):
+    // the resolvent's relative change at most 2r·r_tw/(1 − (|δ| + 2r)·r_tw), booked with the tails (spec 12 §5.2).
+    let recoil_share = if recoil > 0.0 { 2.0 * recoil * radius / (1.0 - (d + 2.0 * recoil) * radius).max(f64::MIN_POSITIVE) } else { 0.0 };
+    (j_pt, [tail(t) + recoil_share, tail(l) + recoil_share])
 }
 
 /// The photon frequency of the element b ← a (states of the 32) on a bond of rest frequency f and Doppler shift w
@@ -241,7 +245,14 @@ impl Tweezer {
     /// [Δ_T, Δ_Λ] after them (spec §5.2, N8; the table node reads the same).
     pub fn truncation(&self, terms: usize, delta: f64) -> (usize, [f64; 2]) {
         let (t, l) = self.sizes();
-        truncation_of(&[t, l], self.unit.radius, terms, delta)
+        truncation_of(&[t, l], self.unit.radius, self.recoil(), terms, delta)
+    }
+    /// r = (ħ/m)|k_tw|²/2, the co-rotating key's Doppler at rest (rad/µs).
+    pub(crate) fn recoil(&self) -> f64 {
+        let n = self.scene.generators();
+        let mut key = self.unit.co_key.clone();
+        key.resize(n, 0);
+        self.scene.doppler(&key, &[0.0; 3]).abs()
     }
     /// r_tw (µs/rad).
     pub(crate) fn radius(&self) -> f64 {
