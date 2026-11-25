@@ -154,6 +154,20 @@ pub(crate) struct ClassScale {
     pub largest: f64,
 }
 
+/// One value class's interpolation bound at a node (spec §3; the prototype's `Interpolated`, impl-n
+/// `fold_tabled.rs`): given each segment's and term's entry bounds E (value) and E′ (slope in s), absolute, the largest
+/// over the class's node positions of the sums over the segments landing there -- `values` Σ|φ||ψ|E on the elements;
+/// `through_values` Σ(|∇φ||ψ| + |φ||∇ψ|)E and `slopes` Σ|φ||ψ|E′|∇s| on their gradients (φ, ψ the contraction's
+/// leg and amplitude coefficients at the node, at its terms).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ClassInterpolation {
+    /// The value class (Generator, Jump or Lift); its gradients are the matching gradient class.
+    pub class: ElementClass,
+    pub values: f64,
+    pub through_values: f64,
+    pub slopes: f64,
+}
+
 /// The bounds on one piece [s_lo, s_hi] of the small position-dependent factors the s axis leaves out (ΔG, spec
 /// §2.2, §3), over the reach, once per run.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -229,6 +243,34 @@ pub(crate) trait Tabled {
     /// Every folded block column's reach data (`ReachColumn`) and the length of the fold's amplitude order
     /// (`IntensityBox::amplitude_bounds`'s length) (spec §3).
     fn reach_columns(&self) -> (Vec<ReachColumn>, usize);
+    /// Segment `segment`'s legs: L (rows × d, its outputs' left legs in the block's states; for a lift the identity's
+    /// rows) and U (d × cols, its columns' right legs), so that its fixed matrix of order J is L·R(z₀, s)^{J+1}·U (J = 0
+    /// of a `hermitian_half` segment the Hermitian half of that). The interpolation's entry bound reads ‖(LV)_row‖ and
+    /// ‖(V⁻¹U)_col‖ on each sample's eigenbasis V (spec §3; the prototype's `bernstein`). None where the fold does not
+    /// give them yet: the tables are then not bought.
+    fn legs(&self, segment: usize) -> Option<(&Mat, &Mat)> {
+        let _ = segment;
+        None
+    }
+    /// The node's interpolation bound per value class (`ClassInterpolation`) at `terms`, from the entry bounds
+    /// `bounds[segment][J]` = [E, E′] (absolute; the same for every entry of a segment and term). The gradient classes'
+    /// largest moduli are `scales`'s. None where the fold does not give it yet: the tables are then not bought. Work:
+    /// counted.
+    fn interpolated(&self, point: &Self::Point, bounds: &[Vec<[f64; 2]>], terms: Terms) -> Option<(Vec<ClassInterpolation>, Work)> {
+        let _ = (point, bounds, terms);
+        None
+    }
+    /// The spans' dropped share (the prototype's `Tables::dropped`): the largest over the families of what their bases
+    /// leave out, relative to each class's largest element; zero where the families' bases are their physical rank
+    /// (PLAN_FINAL l.43: "物理秩的对积表" in place of "按舍入的张成").
+    fn dropped(&self) -> f64 {
+        0.0
+    }
+    /// The unit wave vectors of the beams (the directions `terms_for` reads the reach's momentum along, beside the lab
+    /// axes; the prototype's `scene.geometry`).
+    fn directions(&self) -> Vec<Vec3> {
+        Vec::new()
+    }
 }
 
 /// The tables' run record (spec §2.2–§2.3; readers: the result's notes, `20_ownership.md` §3).
@@ -308,7 +350,13 @@ impl Plan {
     /// outcome, the tables are a fast way only). Err only where the fold itself fails (at a sample or a piece's
     /// point). Work: the samples, the pieces' fixed matrices and interpolations, counted (also when none is bought).
     pub fn buy(rs: &Rs, reach: Reach, samples: &[Vec3; 4]) -> Result<(Option<Plan>, Work), String> {
-        buy_with(rs, reach, samples)
+        Plan::buy_over(rs, reach, samples, motion_core::units::REGION_INTENSITY)
+    }
+    /// `buy` on [low, 1]: `low` the least tweezer intensity s of the walked nodes (the prototype's `Tabling::low`), the
+    /// lowest s the tables are to cover and where `measured` reads its outermost points. (`buy` passes the trap region's
+    /// edge until the caller passes the walked one.)
+    pub fn buy_over(rs: &Rs, reach: Reach, samples: &[Vec3; 4], low: f64) -> Result<(Option<Plan>, Work), String> {
+        buy_with(rs, reach, samples, low)
     }
     /// The node at (r, κ, t) read from the tables (spec §2): none where its piece is void (the caller then takes
     /// the point fold; the refusal is counted here). Guarantee: its deviation the strict bound of §4. Work: the
@@ -499,7 +547,8 @@ fn largest(samples: &[Sample], rate: bool, f: impl Fn(&Sample, &ClassScale) -> f
 /// samples' largest base over the value classes, the pieces laid to laying share ÷ measure (`lay::pieces`),
 /// J = 0..max(J_r*, J_f*) + 1 held (a faster atom takes one term more). As the prototype (`selected.rs` # The tables'
 /// budget), except that the measure is read on the four samples alone. Work: all of it counted.
-pub(crate) fn buy_with<T: Tabled>(t: &T, reach: Reach, samples: &[Vec3; 4]) -> Result<(Option<Plan>, Work), String> {
+pub(crate) fn buy_with<T: Tabled>(t: &T, reach: Reach, samples: &[Vec3; 4], low: f64) -> Result<(Option<Plan>, Work), String> {
+    let _ = low;
     let mut work = Work(0.0);
     let (blocks, segments) = (t.blocks(), t.segments());
     let mut drift = 0.0_f64;

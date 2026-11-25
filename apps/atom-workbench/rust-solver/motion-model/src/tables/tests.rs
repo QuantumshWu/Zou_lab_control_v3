@@ -190,7 +190,7 @@ fn tables_buy_lays_pieces_within_share() {
     let toy = Toy::new();
     let reach = Reach { kappa_escape: 1.0, boxes: Vec::new() };
     let samples = [[0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [0.0, 1.0, 1.0], [1.0, 0.0, -1.0]];
-    let (plan, work) = buy_with(&toy, reach, &samples).unwrap();
+    let (plan, work) = buy_with(&toy, reach, &samples, 0.05).unwrap();
     let plan = plan.expect("tables bought");
     assert!(work.0 > 0.0);
     let (jr, jf) = plan.record().terms;
@@ -222,7 +222,7 @@ fn tables_node_within_its_deviation() {
     let toy = Toy::new();
     let reach = Reach { kappa_escape: 1.0, boxes: Vec::new() };
     let samples = [[0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [0.0, 1.0, 1.0], [1.0, 0.0, -1.0]];
-    let plan = buy_with(&toy, reach, &samples).unwrap().0.expect("tables bought");
+    let plan = buy_with(&toy, reach, &samples, 0.05).unwrap().0.expect("tables bought");
     for (r, kz) in [([0.0, 0.0, 0.0], 0.7), ([1.0, 0.5, 0.0], -1.3), ([2.0, 1.0, 0.0], 0.2)] {
         let (node, work) = node_with(&plan, &toy, &r, &[0.0, 0.0, kz], 0.0).expect("a held piece");
         assert_eq!(work, node.work());
@@ -264,7 +264,7 @@ fn tables_buy_without_a_pair_gives_no_tables() {
     let toy = Toy::new();
     let reach = Reach { kappa_escape: 1.0, boxes: Vec::new() };
     let samples = [[0.0, 0.0, 500.0], [0.0, 0.0, -500.0], [0.0, 1.0, 500.0], [1.0, 0.0, -500.0]];
-    let (plan, work) = buy_with(&toy, reach, &samples).unwrap();
+    let (plan, work) = buy_with(&toy, reach, &samples, 0.05).unwrap();
     assert!(plan.is_none());
     assert!(work.0 > 0.0);
 }
