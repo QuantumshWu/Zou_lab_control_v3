@@ -81,6 +81,10 @@ pub struct Sector {
     pub c: Mat,
     /// Per pair whether it is ground-like (both dressed states ground-like).
     pub ground_like: Vec<bool>,
+    /// The bound of the refill the Kraus compression drops (1/µs): the trace norm of Σ_c L_cρL_c† − Σ_k K_kρK_k† on a
+    /// unit-trace ρ is no more (`sector.rs` `kraus`); the caller books it with the fold's errors. Nought where the
+    /// channels' rank is full at round-off.
+    pub kraus_dropped: f64,
     /// The dressed basis: n, V, W, the pairs (shared with the folds made of this sector).
     basis: Arc<Basis>,
     /// The node's time the generator was composed at (µs), read again by `derivative`.
@@ -103,6 +107,8 @@ struct Basis {
     /// Per sector ground pair its index i·g + j among the g² bare ground pairs; and back (usize::MAX off the sector).
     ground: Vec<usize>,
     ground_at: Vec<usize>,
+    /// The channels' Kraus mixing T (channels × m, `sector.rs` `kraus`): the compressed channels K_k = Σ_c L_c·T_ck.
+    kraus: Mat,
 }
 
 impl Basis {
