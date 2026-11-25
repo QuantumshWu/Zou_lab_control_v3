@@ -20,8 +20,8 @@ fn window_means_take_the_nodes_inside() {
         )
     };
     let reads = vec![read(10.0, 1.0), read(11.0, 3.0), read(12.0, 100.0)];
-    assert_eq!(window_rows(&reads, 10.0, (0.0, 1.0)), Some(vec![2.0]));
-    assert_eq!(window_rows(&reads, 10.0, (5.0, 6.0)), None);
+    assert_eq!(window_rows(&reads, (10.0, 11.0)), Some(vec![2.0]));
+    assert_eq!(window_rows(&reads, (15.0, 16.0)), None);
     assert_eq!(row_gap(&[1.0, 2.0], &[1.5, 0.0]), 2.0);
 }
 

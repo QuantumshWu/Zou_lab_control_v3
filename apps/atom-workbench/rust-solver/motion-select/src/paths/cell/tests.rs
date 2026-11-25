@@ -45,7 +45,7 @@ fn quad(w: C64, f: impl Fn(f64) -> f64) -> C64 {
 fn the_kernels_match_their_integrals_on_both_sides_of_the_switch() {
     for &w in &[C64::new(-1.0, 0.0), C64::new(-0.6, 0.8), C64::new(0.0, 1.0), C64::new(-3.0, 2.0), C64::new(-0.2, -0.1)] {
         for &w in &[w.scale(1.0 - 1e-12), w.scale(1.0 + 1e-12)] {
-            let (phi, psi) = kernels(w);
+            let (phi, psi, _) = kernels_counted(w);
             for m in 0..3 {
                 let want_phi = quad(w, |x| x.powi(m as i32));
                 let want_psi = quad(w, |x| (1.0 - x).powi(m as i32));
@@ -117,5 +117,43 @@ fn a_stiff_cell_stays_bounded() {
     for m in [1, 2, 16] {
         let (u, _, _) = c.map(0.0, 1.0, m).unwrap();
         assert!(u.data.iter().all(|x| x.re.is_finite() && x.im.is_finite() && x.abs() < 10.0), "{u:?}");
+    }
+}
+
+#[test]
+fn a_stiff_cell_takes_the_per_sub_step_form_and_a_mild_one_the_frozen_form() {
+    // Decays 0 and −2000/µs over a half cell of 1 µs: the frozen form's Ω̃ overflows, the per-sub-step form is taken.
+    let g = Mat { rows: 2, cols: 2, data: vec![C64::ZERO, C64::new(0.3, 0.0), C64::new(0.0, 0.0), C64::new(-2000.0, 5.0)] };
+    let gd = Mat { rows: 2, cols: 2, data: vec![C64::new(0.0, 0.1), C64::new(0.2, 0.0), C64::new(0.4, 0.0), C64::new(1.0, 0.0)] };
+    let (c, _) = cells(&g, &gd, &Mat::zeros(2, 2)).unwrap();
+    assert!(c.frozen_or_not(&Mat::identity(2), 0.0, 1.0, 1).is_none());
+    // A mild generator: the frozen form stands and agrees with the per-sub-step form to the scheme's order.
+    let g0 = mat2([-1.0, 0.5, 0.5, -2.0]);
+    let g1 = mat2([0.0, 0.8, -0.8, 0.3]);
+    let (c, _) = cells(&g0, &g1, &Mat::zeros(2, 2)).unwrap();
+    let (frozen, _, _) = c.frozen_or_not(&Mat::identity(2), 0.0, 0.1, 1).expect("the frozen form");
+    let want = exact([&g0, &g1, &Mat::zeros(2, 2)], 0.0, 0.1);
+    let err = frozen.data.iter().zip(&want.data).map(|(a, b)| (*a - *b).abs()).fold(0.0, f64::max);
+    assert!(err < 1e-4, "{err}");
+}
+
+#[test]
+fn a_sub_steps_omega_is_made_once_for_its_map_and_its_advances() {
+    let g0 = mat2([-1.0, 0.5, 0.5, -2.0]);
+    let g1 = mat2([0.0, 0.8, -0.8, 0.3]);
+    let (c, _) = cells(&g0, &g1, &Mat::zeros(2, 2)).unwrap();
+    let (m, _, w_map) = c.map(0.0, 0.2, 2).unwrap();
+    assert_eq!(c.omegas.lock().unwrap().len(), 2);
+    let x = vec![C64::new(0.3, 0.1), C64::new(-0.2, 0.4)];
+    let (y, _, w_adv) = c.advance(&x, 0.0, 0.2, 2).unwrap();
+    // No Ω̃ made again; the advance's work is its products alone, below the map's (which made both Ω̃).
+    assert_eq!(c.omegas.lock().unwrap().len(), 2);
+    assert!(w_adv.0 < w_map.0, "{} {}", w_adv.0, w_map.0);
+    let (again, _, _) = c.advance(&x, 0.0, 0.2, 2).unwrap();
+    assert_eq!(again, y);
+    // The advance is the map applied, to the products' round-off.
+    for i in 0..2 {
+        let want = m[(i, 0)] * x[0] + m[(i, 1)] * x[1];
+        assert!((want - y[i]).abs() < 1e-14, "{want:?} {:?}", y[i]);
     }
 }

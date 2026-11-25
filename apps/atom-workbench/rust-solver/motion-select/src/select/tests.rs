@@ -45,6 +45,7 @@ fn the_velocity_and_push_references_read_the_walks_and_the_reference() {
         walk: 0,
         group: 0,
         lost: lost_at.is_some(),
+        late: false,
         weight,
         start: 0.0,
         nodes: Vec::new(),
@@ -52,7 +53,7 @@ fn the_velocity_and_push_references_read_the_walks_and_the_reference() {
         history: vec![(0.0, 0.0, [v, 0.0, 0.0]), (1.0, 0.0, [v, 0.0, 0.0])],
         lost_at,
     };
-    let paths = Paths { set: PathSet { paths: vec![path(1.0, 2.0, None), path(3.0, 6.0, Some(0.5))] }, spacing: 1.0, length: 1.0, windows: vec![(0.0, 1.0)], run: 1.0, substeps: 1 };
+    let paths = Paths { set: PathSet { paths: vec![path(1.0, 2.0, None), path(3.0, 6.0, Some(0.5))] }, spacing: 1.0, length: 1.0, windows: vec![(0.0, 1.0)], window_ids: vec![0], run: 1.0, late: None, substeps: 1 };
     let w = |path: usize, f: f64| WalkWindow { path, model: 0, force: [f, 0.0, 0.0], ..WalkWindow::default() };
     let accounts = Accounts { walks: vec![w(0, 1.0), w(1, 3.0)], paths: Some(paths), hbar_over_mass: 0.5, ..Accounts::default() };
     let v = errors::walked_velocity(&accounts, &[0.0, 1.0]);
@@ -251,7 +252,7 @@ mod on_a_scene {
         let runs = runs(&g);
         assert!(runs.iter().all(|(_, o)| o.readings.len() == stops().len()), "the walks read at every stop");
         let replays = Replays { model: &g };
-        let paths = crate::select::draw(&runs, &g, &replays, WALKS, RUN, RUN, 0.0).unwrap();
+        let paths = crate::select::draw(&runs, &g, &replays, WALKS, RUN, RUN, 0.0, 0.0).unwrap();
         assert_eq!(paths.set.paths.len(), WALKS);
         let (accounts, work) = paths::run(&paths, &[&reference, &g]).unwrap();
         assert!(work.0 > 0.0);
@@ -298,6 +299,65 @@ mod on_a_scene {
             choice.record.iter().map(|(c, j, w)| (c.p.states.len(), *j, w.0)).collect::<Vec<_>>(),
             rechecked.done
         );
+    }
+
+    #[test]
+    fn an_extended_start_segment_is_the_long_walk_bit_for_bit() {
+        let (reference, g) = models(SCENE, RUN);
+        let runs = runs(&g);
+        let replays = Replays { model: &g };
+        let short = crate::select::draw(&runs, &g, &replays, WALKS, 1.0, RUN, 0.0, 0.0).unwrap();
+        let long = crate::select::draw(&runs, &g, &replays, WALKS, RUN, RUN, 0.0, 0.0).unwrap();
+        // The short paths' nodes are the long ones' first (the same walks, the same readings).
+        for (s, l) in short.set.paths.iter().zip(&long.set.paths) {
+            assert!(s.nodes.len() < l.nodes.len() && l.nodes[..s.nodes.len()] == s.nodes[..]);
+        }
+        for (model, reference_like) in [(&reference, true), (&g, false)] {
+            let (_, kept, _) = paths::walk_kept(&short, model, reference_like, None).unwrap();
+            let (extended, kept_ext, w_ext) = paths::walk_kept(&long, model, reference_like, Some(kept)).unwrap();
+            let (direct, kept_direct, w_direct) = paths::walk_kept(&long, model, reference_like, None).unwrap();
+            assert_eq!(kept_ext.cuts(), kept_direct.cuts(), "the majority stands as the path grows");
+            assert!(w_ext.0 < w_direct.0, "the extension walks less: {} against {}", w_ext.0, w_direct.0);
+            let (a, _) = paths::combine(&long, &[model], vec![extended]).unwrap();
+            let (b, _) = paths::combine(&long, &[model], vec![direct]).unwrap();
+            assert_eq!(a.walks, b.walks, "bit for bit");
+            assert_eq!(a.models, b.models, "bit for bit");
+        }
+    }
+
+    #[test]
+    fn the_run_end_is_walked_again_from_its_new_start_when_l_grows() {
+        let (_, g) = models(SCENE, RUN);
+        let runs = runs(&g);
+        let replays = Replays { model: &g };
+        let at = |length: f64| crate::select::with_late(&crate::select::draw(&runs, &g, &replays, WALKS, length, RUN, 0.0, 0.0).unwrap(), &runs, &g, &replays, 0.0, 0.0).unwrap();
+        let (before, after) = (at(0.5), at(0.75));
+        assert_eq!(after.late, Some(RUN - 0.75));
+        assert!(after.set.paths.iter().filter(|p| p.late).all(|p| p.start == RUN - 0.75) && after.set.paths.iter().any(|p| p.late));
+        let (_, kept, _) = paths::walk_kept(&before, &g, false, None).unwrap();
+        let (again, _, _) = paths::walk_kept(&after, &g, false, Some(kept)).unwrap();
+        let (direct, _, _) = paths::walk_kept(&after, &g, false, None).unwrap();
+        let (a, _) = paths::combine(&after, &[&g], vec![again]).unwrap();
+        let (b, _) = paths::combine(&after, &[&g], vec![direct]).unwrap();
+        assert_eq!(a.walks, b.walks, "the run's end from T − L again, as a walk from there");
+        assert_eq!(a.models, b.models);
+    }
+
+    #[test]
+    fn a_path_extended_on_a_p_other_than_its_new_majority_passes_p2_in_every_window() {
+        let (reference, g) = models(SCENE, RUN);
+        let runs = runs(&g);
+        let replays = Replays { model: &g };
+        let short = crate::select::draw(&runs, &g, &replays, WALKS, 1.0, RUN, 0.0, 0.0).unwrap();
+        let long = crate::select::draw(&runs, &g, &replays, WALKS, RUN, RUN, 0.0, 0.0).unwrap();
+        let (_, kept, _) = paths::walk_kept(&short, &reference, true, None).unwrap();
+        // As if the short paths' majority were one pair above the long ones' (on this scene it stands, 8 at every L):
+        // the short paths walked from that P and extended on it (k_P not taken again), P2 judges every window.
+        let k = kept.cuts().into_iter().max().unwrap();
+        let kept = paths::Kept::walked_at(&short, &reference, true, k + 1).unwrap();
+        let (_, kept, _) = paths::walk_kept(&long, &reference, true, Some(kept)).unwrap();
+        assert!(kept.cuts().iter().all(|&c| c >= k + 1), "P kept: {:?}", kept.cuts());
+        assert!(kept.usable(&long), "every window passes P2 after the extension");
     }
 
     #[test]
@@ -349,4 +409,28 @@ fn the_least_w_is_the_no_error_need_at_the_first_rung_with_the_overhead() {
     assert!((w - (100.0 * 20.0 + 1.5 * 88.0 * 20.0 + 1.5 * 11.0 * 20.0)).abs() < 1e-9, "{w}");
     // A dearer price a µs never lowers it (the premise's monotone order).
     assert!(least_w(100.0, 3.0, 10.0, 11) > w);
+}
+
+#[test]
+fn an_output_time_reads_its_segments_windows() {
+    use crate::paths::{PathSet, Paths};
+    // Start windows [0.25, 1.25], [1.25, 2.25]; L = 2.25, T = 6, the run's end from 3.75 with its window [4, 5].
+    let paths = Paths {
+        set: PathSet::default(),
+        spacing: 0.25,
+        length: 2.25,
+        windows: vec![(0.25, 1.25), (1.25, 2.25), (4.0, 5.0)],
+        window_ids: vec![0, 1, 1 << 32],
+        run: 6.0,
+        late: Some(3.75),
+        substeps: 1,
+    };
+    assert_eq!(errors::windows_of(&paths, 0.1), vec![0], "before the first window, the first");
+    assert_eq!(errors::windows_of(&paths, 1.0), vec![0]);
+    assert_eq!(errors::windows_of(&paths, 2.0), vec![1]);
+    assert_eq!(errors::windows_of(&paths, 3.0), vec![1, 2], "between: both segments' last windows, the larger read");
+    assert_eq!(errors::windows_of(&paths, 3.8), vec![2], "past T − L the run's end alone");
+    assert_eq!(errors::windows_of(&paths, 5.5), vec![2]);
+    let one = Paths { late: None, windows: vec![(0.25, 1.25), (1.25, 2.25)], window_ids: vec![0, 1], ..paths };
+    assert_eq!(errors::windows_of(&one, 3.0), vec![1], "one segment: the last before");
 }

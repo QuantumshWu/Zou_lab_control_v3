@@ -15,12 +15,11 @@
 //! sweeps per axis); J_lin(u) = 2·Re y_a(u)·src_a(u); the J_M bound 2√(Var_ρ F_a·Var_ρ y_a).
 
 use super::cell::{tangent, times};
-use super::lab;
 use super::parts::{slow_functional, take};
 use super::read::Read;
 use super::site::{Kind, Site, V};
 use motion_core::units::KT_PER_UK;
-use motion_core::{Mat, Vec3, Work, C64, COMPLEX};
+use motion_core::{Mat, Vec3, Work, C64, COMPLEX, MOVED};
 use motion_model::Model;
 
 /// One visited node's record (module text).
@@ -161,12 +160,21 @@ pub(crate) fn record(site: &Site, x: &[C64], read: &Read, model: &Model) -> (Rec
     // and L_cρL_c† (no axis in it) made once.
     let mut src = [Mat::zeros(n, n), Mat::zeros(n, n), Mat::zeros(n, n)];
     let mut mean = [0.0; 3];
+    // Per channel one product A = ρL†, and L_cρL_c† = L·A from it; its rate tr(LρL†) = tr(L·A) and its kick
+    // b_a = Im tr(ρL†∂_aL)/rate = Im tr(∂_aL·A)/rate (cyclic) as traces of A -- two n³ a channel, not `lab::kick`'s four
+    // and the source's two.
     for j in &site.lab.jumps {
-        let (bk, rate, w) = lab::kick(j, rho);
-        work += w;
-        let (lr, w1) = Mat::mul(&j.value, rho);
-        let (lrl, w2) = Mat::mul(&lr, &j.value.adjoint());
-        work += w1 + w2;
+        let (adj, w0) = (j.value.adjoint(), Work(MOVED * (n * n) as f64));
+        let (a_mat, w1) = Mat::mul(rho, &adj);
+        let (lrl, w2) = Mat::mul(&j.value, &a_mat);
+        work += w0 + w1 + w2;
+        let rate = trace_with(&j.value, &a_mat, &mut work).re;
+        let mut bk = [0.0; 3];
+        if rate > 0.0 {
+            for (a, b) in bk.iter_mut().enumerate() {
+                *b = trace_with(&j.gradient[a], &a_mat, &mut work).im / rate;
+            }
+        }
         for a in 0..3 {
             mean[a] += bk[a] * rate;
             work += src[a].add_scaled(C64::real(bk[a]), &lrl);

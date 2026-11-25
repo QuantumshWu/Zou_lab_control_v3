@@ -4,7 +4,7 @@
 
 use crate::convert::{self, ModelErrors};
 use crate::nominate::decays;
-use crate::paths::Accounts;
+use crate::paths::{Accounts, Paths};
 use super::Floors;
 use motion_atom::Atom;
 use motion_core::units::{CONFIDENCE, KT_PER_UK, POPULATION_TARGET, TEMPERATURE_TARGET};
@@ -33,10 +33,26 @@ pub(crate) struct Look {
     pub asymptotic: bool,
 }
 
-/// The window of an output time: the one holding it (the windows are offsets from a path's start), else the last
-/// before it, else the first.
-fn window_of(windows: &[(f64, f64)], t: f64) -> usize {
-    windows.iter().position(|w| w.0 <= t && t <= w.1).or_else(|| windows.iter().rposition(|w| w.1 < t)).unwrap_or(0)
+/// The windows an output time reads (spec 16 §9.1; V3 select.rs l.133–136; the windows are times on the run, their
+/// segment in their id): the one holding it; before a segment's first window, that window; past the run's-end
+/// segment's start T − L its windows alone; between the start segment's last window and T − L both segments' last
+/// windows, the larger read by the caller; else the last before it.
+pub(super) fn windows_of(paths: &Paths, t: f64) -> Vec<usize> {
+    let late = |wi: usize| paths.window_ids[wi] >> 32 == 1;
+    let pick = |of: &dyn Fn(usize) -> bool| -> Option<usize> {
+        let ws: Vec<usize> = (0..paths.windows.len()).filter(|&i| of(i)).collect();
+        ws.iter().copied().find(|&i| paths.windows[i].0 <= t && t <= paths.windows[i].1).or_else(|| ws.iter().copied().rev().find(|&i| paths.windows[i].1 < t)).or_else(|| ws.first().copied())
+    };
+    match paths.late {
+        Some(from) if t >= from => pick(&late).into_iter().collect(),
+        Some(_) => {
+            let start = pick(&|i| !late(i));
+            let inside = start.is_some_and(|i| t <= paths.windows[i].1);
+            let end_last = (0..paths.windows.len()).rev().find(|&i| late(i));
+            start.into_iter().chain(end_last.filter(|_| !inside)).collect()
+        }
+        None => pick(&|_| true).into_iter().collect(),
+    }
 }
 
 /// The relative scattering difference of model m to the reference, Σ_e Γ_e(n_e^m − n_e^ref)/Σ_e Γ_e n_e^ref over
@@ -201,19 +217,22 @@ pub(crate) fn errors(accounts: &Accounts, m: usize, times: &[f64], of_g: &OfG) -
     let dt_series: Vec<(f64, f64)> = times.iter().copied().zip(dt.iter().copied()).collect();
     let mut out = Vec::with_capacity(times.len());
     let mut looks = Vec::new();
+    let parts_of = |wi: usize| {
+        acc.e_fold.get(wi).copied().unwrap_or(0.0) + acc.e_nodes.get(wi).copied().unwrap_or(0.0) + acc.e_ad.get(wi).copied().unwrap_or(0.0) + acc.e_fibre.get(wi).copied().unwrap_or(0.0)
+    };
+    let a_of = |wi: usize, s: usize| mean[wi][s].abs() + if se[wi][s].is_finite() { q * se[wi][s] } else { 0.0 } + parts_of(wi);
+    // Of the windows an output time reads, row s's larger (spec 16 §9.1).
+    let read_at = |u: f64, s: usize| -> usize { windows_of(paths, u).into_iter().max_by(|&x, &y| a_of(x, s).total_cmp(&a_of(y, s))).unwrap_or(0) };
     for (k, &t) in times.iter().enumerate() {
-        let wi = window_of(&paths.windows, t);
-        let parts = acc.e_fold.get(wi).copied().unwrap_or(0.0)
-            + acc.e_nodes.get(wi).copied().unwrap_or(0.0)
-            + acc.e_ad.get(wi).copied().unwrap_or(0.0)
-            + acc.e_fibre.get(wi).copied().unwrap_or(0.0);
         let rel_t = of_g.relative_t.get(k).copied().unwrap_or(0.0);
         let mut entries = Vec::with_capacity(rows + 8);
         for s in 0..rows {
-            let series: Vec<(f64, f64)> = times.iter().map(|&u| (u, mean[window_of(&paths.windows, u)][s])).collect();
+            let wi = read_at(t, s);
+            let parts = parts_of(wi);
+            let series: Vec<(f64, f64)> = times.iter().map(|&u| (u, mean[read_at(u, s)][s])).collect();
             let (_, e_path) = convert::second_order(0.0, 0.0, &series, t, false, of_g.x, rel_t);
             let d = mean[wi][s].abs();
-            let a = d + if se[wi][s].is_finite() { q * se[wi][s] } else { 0.0 } + parts;
+            let a = a_of(wi, s);
             entries.push((Quantity::Row(s), a, e_path));
             looks.push(Look {
                 quantity: Quantity::Row(s),

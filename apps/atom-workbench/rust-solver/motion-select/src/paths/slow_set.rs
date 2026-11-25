@@ -76,19 +76,19 @@ pub(crate) fn usable(paths: &Paths, path: &Path, s: &Scanned) -> Option<Option<u
     // window, the path's.
     let failed: Vec<f64> = s.checked.iter().filter(|(&i, &ok)| !ok && i >= s.start).map(|(&i, _)| path.nodes[i].0).collect();
     if let Some(&t) = failed.first() {
-        if t - path.start < paths.windows.first().map_or(f64::INFINITY, |w| w.0) {
+        if t < paths.windows.first().map_or(f64::INFINITY, |w| w.0) {
             return Some(None);
         }
     }
     for (wi, &win) in paths.windows.iter().enumerate() {
-        if failed.iter().any(|&t| inside(t, path.start, win)) {
+        if failed.iter().any(|&t| inside(t, win)) {
             return Some(Some(wi));
         }
-        let rows: Option<Vec<Vec<f64>>> = [N, A, V].iter().map(|&v| window_rows(&s.reads[v], path.start, win)).collect();
+        let rows: Option<Vec<Vec<f64>>> = [N, A, V].iter().map(|&v| window_rows(&s.reads[v], win)).collect();
         if let Some(z) = rows {
             let a1 = row_gap(&z[1], &z[0]);
             let e_ad = row_gap(&z[2], &z[1]);
-            let round = window_round(&[&s.reads[N], &s.reads[A], &s.reads[V]], path.start, win);
+            let round = window_round(&[&s.reads[N], &s.reads[A], &s.reads[V]], win);
             let floor = round * z[2].iter().fold(0.0f64, |m, x| m.max(x.abs()));
             if a1 > floor || e_ad > floor {
                 let q = if a1 > 0.0 { e_ad / a1 } else { f64::INFINITY };
@@ -98,7 +98,7 @@ pub(crate) fn usable(paths: &Paths, path: &Path, s: &Scanned) -> Option<Option<u
             }
         }
         let t_of = |c: &Check| path.nodes[c.node].0;
-        if s.checks.iter().any(|c| inside(t_of(c), path.start, win) && !(c.ratio < 1.0)) {
+        if s.checks.iter().any(|c| inside(t_of(c), win) && !(c.ratio < 1.0)) {
             return Some(Some(wi));
         }
     }
@@ -108,10 +108,10 @@ pub(crate) fn usable(paths: &Paths, path: &Path, s: &Scanned) -> Option<Option<u
 /// Whether a variant's rows left the densities on the path (a window row outside [0, 1] by more than the share and
 /// the window's lattice rounding): h is halved (spec 16 §11, the coordinator's rulings of 2026-11-25; the node
 /// spacing's own accounts are the probe's, `paths::probe`). Work: none counted.
-pub(crate) fn coarse(paths: &Paths, path: &Path, s: &Scanned) -> bool {
+pub(crate) fn coarse(paths: &Paths, s: &Scanned) -> bool {
     paths.windows.iter().any(|&win| {
-        let round = window_round(&[&s.reads[N], &s.reads[A], &s.reads[V]], path.start, win);
-        (0..VARIANTS).any(|v| window_rows(&s.reads[v], path.start, win).is_some_and(|z| z.iter().any(|&x| x < -(share() + round) || x > 1.0 + share() + round)))
+        let round = window_round(&[&s.reads[N], &s.reads[A], &s.reads[V]], win);
+        (0..VARIANTS).any(|v| window_rows(&s.reads[v], win).is_some_and(|z| z.iter().any(|&x| x < -(share() + round) || x > 1.0 + share() + round)))
     })
 }
 

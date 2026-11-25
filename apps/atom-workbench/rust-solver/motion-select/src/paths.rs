@@ -17,6 +17,12 @@
 //! - P3 the temperature's two backward sweeps per axis on the records alone (`record.rs`);
 //! - P4 the windows' accounts (§11); the landings (§12) once every model has walked the path (`landed.rs`).
 //!
+//! **Longer paths** (§6, §9.1; the coordinator's rulings of 2026-11-25, round 12): a model's walks are kept (`Kept`)
+//! while L may grow. A start segment is extended from each variant's last station before its old last node
+//! (`scan::Station`): the Sites from the earliest station made again, the old last node's with its new neighbour, what
+//! the variants read past their stations read again, P as it stood, then P2 over every window (`extend_path`). A
+//! run's end whose start T − L moved is walked whole again.
+//!
 //! **Errors** (§11): e_nodes -- A at h (V) and 2h (V₂), once more at 4h (V₄), `order_check`: asymptotic |ΔA|/3
 //! (`richardson`), otherwise |ΔA|; e_steps V against V_F at second order in the sub-steps; e_fold §7.4; e_ad = |A_V − A_A| with
 //! a₁ = |A_A − A_N|, booked e_ad·max(1, q̂/(1 − q̂)); e_fibre §10. Each per window, the paths' weighted mean; A's
@@ -43,7 +49,7 @@ use motion_stats::{order_check, richardson, Order};
 use rayon::prelude::*;
 use read::Read;
 use record::Record;
-use scan::{scan, Begin, Check, Landed, Scanned};
+use scan::{scan, Begin, Check, Landed, Scanned, Station};
 use site::{ground_order, A, N, V, V2, V4, VARIANTS, VF};
 use slow_set::{cut, majority};
 use std::collections::BTreeMap;
@@ -60,9 +66,11 @@ pub struct Path {
     pub group: usize,
     /// Whether its stratum is the lost one.
     pub lost: bool,
+    /// Whether it is its walk's run's-end segment [T − L, T] (spec §9.1), not its start segment.
+    pub late: bool,
     /// Its weight (its stratum's share over the stratum's paths).
     pub weight: f64,
-    /// The path's start time on its walk (µs).
+    /// The path's start time on its walk (µs): its first reading's for the start segment, T − L for the run's end.
     pub start: f64,
     /// Its nodes (t µs, r µm, κ 1/µm), every h, from the start.
     pub nodes: Vec<(f64, Vec3, Vec3)>,
@@ -88,8 +96,14 @@ pub struct Paths {
     pub spacing: f64,
     /// L = min(T, 5τ_mem) (µs).
     pub length: f64,
-    /// The windows (start, end) (µs), offsets from each path's start, from τ_mem on.
+    /// The windows (start, end), times on the run (µs): the grid anchored at the first τ_mem τ₀ of each segment,
+    /// the read ones -- from the current τ_mem on (spec §9.1).
     pub windows: Vec<(f64, f64)>,
+    /// Per window its place in the grid, the segment (0 the start, 1 the run's end) × 2³² + j: the landings' seed
+    /// and the entries' key (spec §9.1, §12).
+    pub window_ids: Vec<u64>,
+    /// The run's-end segment's start T − L (µs), where its paths are walked (spec §9.1).
+    pub late: Option<f64>,
     /// The run's length T (µs).
     pub run: f64,
     /// V's sub-steps a half cell, every model's (spec §9.5; the probe's, `probe`).
@@ -191,15 +205,14 @@ fn row_gap(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0, f64::max)
 }
 
-/// Whether a node's time (an offset from the path's start) is inside a window.
-fn inside(t: f64, start: f64, w: (f64, f64)) -> bool {
-    let o = t - start;
-    o >= w.0 && o <= w.1
+/// Whether a time on the run is inside a window (the windows are times on the run, spec §9.1).
+fn inside(t: f64, w: (f64, f64)) -> bool {
+    t >= w.0 && t <= w.1
 }
 
 /// The mean rows of a variant's reads inside a window.
-fn window_rows(reads: &[(usize, Read)], start: f64, w: (f64, f64)) -> Option<Vec<f64>> {
-    let inner: Vec<&Read> = reads.iter().map(|(_, r)| r).filter(|r| inside(r.t, start, w)).collect();
+fn window_rows(reads: &[(usize, Read)], w: (f64, f64)) -> Option<Vec<f64>> {
+    let inner: Vec<&Read> = reads.iter().map(|(_, r)| r).filter(|r| inside(r.t, w)).collect();
     let first = inner.first()?;
     let c = inner.len() as f64;
     let mut m = vec![0.0; first.rows.len()];
@@ -212,8 +225,8 @@ fn window_rows(reads: &[(usize, Read)], start: f64, w: (f64, f64)) -> Option<Vec
 }
 
 /// The window mean of a variant's [photon rate, F_x, F_y, F_z]; none where the window holds no read.
-fn window_motion(reads: &[(usize, Read)], start: f64, w: (f64, f64)) -> Option<[f64; 4]> {
-    let inner: Vec<&Read> = reads.iter().map(|(_, r)| r).filter(|r| inside(r.t, start, w)).collect();
+fn window_motion(reads: &[(usize, Read)], w: (f64, f64)) -> Option<[f64; 4]> {
+    let inner: Vec<&Read> = reads.iter().map(|(_, r)| r).filter(|r| inside(r.t, w)).collect();
     if inner.is_empty() {
         return None;
     }
@@ -306,8 +319,8 @@ pub(crate) fn probe(paths: &Paths, reference: &Model, pilot: &Model) -> Result<(
 
 /// The lattice rounding of a window (relative): the largest accumulated rounding of the given variants' reads in it
 /// (spec §7.4 "同窗格子舍入"); 0 where the window holds none.
-fn window_round(reads: &[&[(usize, Read)]], start: f64, w: (f64, f64)) -> f64 {
-    reads.iter().flat_map(|r| r.iter()).map(|(_, r)| r).filter(|r| inside(r.t, start, w)).map(|r| r.round).fold(0.0, f64::max)
+fn window_round(reads: &[&[(usize, Read)]], w: (f64, f64)) -> f64 {
+    reads.iter().flat_map(|r| r.iter()).map(|(_, r)| r).filter(|r| inside(r.t, w)).map(|r| r.round).fold(0.0, f64::max)
 }
 
 /// The landing nodes marked before the scan (§12): per window the node nearest its drawn time and the next one.
@@ -354,14 +367,14 @@ fn majority_above(inputs: &[CutInputs], above: usize) -> Option<usize> {
     (!cuts.is_empty()).then(|| majority(&cuts))
 }
 
-/// P0 (§9.2): the cut's inputs at every `CUT_EVERY`-th node. Work: per such node the point node, the block
-/// decomposition with the refinement, and the sector's μ part (`Sector::spectrum`, no C). Err where a node cannot be
-/// made.
-fn pre_scan(path: &Path, model: &Model, reference: bool) -> Result<(Vec<CutInputs>, Work), String> {
+/// P0 (§9.2): the cut's inputs at every `CUT_EVERY`-th node from node `from` on (0, or an extension's first new node).
+/// Work: per such node the point node, the block decomposition with the refinement, and the sector's μ part
+/// (`Sector::spectrum`, no C). Err where a node cannot be made.
+fn pre_scan(path: &Path, model: &Model, reference: bool, from: usize) -> Result<(Vec<CutInputs>, Work), String> {
     let mut work = Work::default();
     let mut cuts = Vec::new();
     let making = site_making(model, reference);
-    for &(t, r, kappa) in path.nodes.iter().step_by(CUT_EVERY) {
+    for &(t, r, kappa) in path.nodes.iter().enumerate().filter(|(i, _)| *i >= from && i % CUT_EVERY == 0).map(|(_, n)| n) {
         let node = model.point_node(r, kappa, t, site::BARE)?;
         work += node.work();
         let (spectrum, w) = node_spectrum(&node, &making)?;
@@ -419,15 +432,15 @@ fn node_eig(node: &Node, making: &site::Making<'_>) -> Result<(motion_model::Blo
 }
 
 /// The rescan's merge (§9.10): what the first scan left before the entry, the rescan's from it on.
-fn merge(old: Scanned, new: Scanned, entry: &[(usize, Vec<C64>); VARIANTS], window: usize) -> Scanned {
+fn merge(old: Scanned, new: Scanned, entry: &[(usize, Vec<C64>); VARIANTS], window: u64) -> Scanned {
     let from = entry[V].0;
     let mut reads: [Vec<(usize, Read)>; VARIANTS] = Default::default();
     for (v, (o, n)) in old.reads.into_iter().zip(new.reads).enumerate() {
         reads[v] = o.into_iter().filter(|(i, _)| *i < entry[v].0).chain(n).collect();
     }
     let mut entries = new.entries;
-    for (wi, e) in old.entries.into_iter().enumerate().take(window) {
-        entries[wi] = e;
+    for (id, e) in old.entries.into_iter().filter(|(id, _)| *id < window) {
+        entries.insert(id, e);
     }
     let mut separated = old.separated;
     separated.retain(|&i, _| i < from);
@@ -453,43 +466,58 @@ fn merge(old: Scanned, new: Scanned, entry: &[(usize, Vec<C64>); VARIANTS], wind
         work: old.work + new.work,
         bridge: None,
         pending_in: None,
+        stations: new.stations,
     }
 }
 
 /// One model along one path (spec §9.2): P0–P3 and the windows' parts (P4 but the landings). Work: counted.
 fn run_one(paths: &Paths, path: &Path, model: &Model, reference: bool) -> Result<(PathModel, Work), String> {
-    if path.nodes.is_empty() {
-        return Err("a path without nodes".into());
-    }
-    let landing = marked(paths, path);
-    let (inputs, mut work) = pre_scan(path, model, reference)?;
-    let mut k = majority_above(&inputs, 0).ok_or("no cut at the path's nodes")?;
-    let mut whole = false;
-    let grows = |k: usize| majority_above(&inputs, k).is_some();
+    let pw = walk_path(paths, path, model, reference)?;
+    finish(paths, path, model, &pw)
+}
+
+/// One model's walk of one path as it stands (spec §6, §9.2): the scan, the cut's pre-scan inputs, P, the path's
+/// node count, and the work so far -- what an extension goes on from. Let go once the paths are final.
+pub(crate) struct PathWalk {
+    s: Scanned,
+    inputs: Vec<CutInputs>,
+    k: usize,
+    whole: bool,
+    coarse: bool,
+    nodes: usize,
+    /// The path's start (µs): a run's-end segment whose start moved is walked whole again (spec §9.1).
+    start: f64,
+    work: Work,
+}
+
+/// P2 (§9.2, §9.10) on a scan: grow P from the earliest unusable window's entry by the cut above it (`cut_above`: the
+/// same rule over the larger cuts, the majority), the whole sector once P holds every ground-like pair; bounded by
+/// their count. The densities first (h halved by the caller where a variant left them), then the structure's
+/// accounts. Work: the rescans', in the scan's.
+fn settle(paths: &Paths, path: &Path, model: &Model, reference: bool, landing: &[usize], pw: &mut PathWalk) -> Result<(), String> {
     let base = paths.substeps.max(1);
-    let mut s = scan(paths, path, model, reference, k, whole, grows(k), base, 0, Begin::Scout(path.ground.clone()), &landing, None)?;
-    // P2: grow P from the earliest unusable window's entry by the cut above it (§9.10 `cut_above`: the same rule over
-    // the larger cuts, the majority), the whole sector once P holds every ground-like pair; bounded by their count.
-    // P2: h first (the discretization's accounts, §11), then the cut.
-    // The densities first (h halved by the caller where a variant left them), then the structure's accounts.
-    let mut coarse = slow_set::coarse(paths, path, &s);
-    while let Some(at) = if coarse { None } else { slow_set::usable(paths, path, &s) } {
-        let old_k = (k, whole);
-        if let Some(above) = majority_above(&inputs, k) {
-            k = above;
-        } else if !whole {
-            whole = true;
+    let inputs = &pw.inputs;
+    let grows = |k: usize| majority_above(inputs, k).is_some();
+    let mut coarse = slow_set::coarse(paths, &pw.s);
+    while let Some(at) = if coarse { None } else { slow_set::usable(paths, path, &pw.s) } {
+        let old_k = (pw.k, pw.whole);
+        if let Some(above) = majority_above(inputs, pw.k) {
+            pw.k = above;
+        } else if !pw.whole {
+            pw.whole = true;
         } else {
             break;
         }
-        let entry = at.and_then(|wi| s.entries[wi].iter().cloned().collect::<Option<Vec<_>>>().map(|e| (wi, e)));
-        match entry {
-            Some((wi, e)) if e[V].0 > 0 => {
+        let (k, whole) = (pw.k, pw.whole);
+        let entry = at.and_then(|wi| pw.s.entries.get(&paths.window_ids[wi])?.iter().cloned().collect::<Option<Vec<_>>>().map(|e| (paths.window_ids[wi], e)));
+        let s = std::mem::replace(&mut pw.s, empty_scan());
+        pw.s = match entry {
+            Some((id, e)) if e[V].0 > 0 => {
                 let e: [(usize, Vec<C64>); VARIANTS] = e.try_into().expect("one per variant");
                 let from = e[V].0;
-                let new = scan(paths, path, model, reference, k, whole, grows(k), base, from, Begin::Entry(e.clone()), &landing, Some(old_k))?;
+                let new = scan(paths, path, model, reference, k, whole, grows(k), base, from, Begin::Entry(e.clone()), landing, Some(old_k))?;
                 let bridge = new.bridge.clone();
-                s = merge(s, new, &e, wi);
+                let mut s = merge(s, new, &e, id);
                 if let Some((hand, u_in)) = bridge {
                     if let Some((_, r)) = s.records.iter_mut().rev().find(|(i, _)| *i + 1 == from) {
                         r.hand = Some(hand);
@@ -498,18 +526,154 @@ fn run_one(paths: &Paths, path: &Path, model: &Model, reference: bool) -> Result
                         r.u_in = Some(u_in);
                     }
                 }
+                s
             }
             _ => {
-                s = scan(paths, path, model, reference, k, whole, grows(k), base, 0, Begin::Scout(path.ground.clone()), &landing, None)?;
+                let new = scan(paths, path, model, reference, k, whole, grows(k), base, 0, Begin::Scout(path.ground.clone()), landing, None)?;
+                Scanned { work: s.work + new.work, ..new }
+            }
+        };
+        coarse = slow_set::coarse(paths, &pw.s);
+    }
+    pw.coarse = coarse;
+    Ok(())
+}
+
+/// A scan holding nothing (a placeholder while P2 takes the scan apart).
+fn empty_scan() -> Scanned {
+    Scanned {
+        reads: Default::default(),
+        records: Vec::new(),
+        checks: Vec::new(),
+        landed: Vec::new(),
+        entries: BTreeMap::new(),
+        separated: BTreeMap::new(),
+        slow_k: BTreeMap::new(),
+        checked: BTreeMap::new(),
+        bridge: None,
+        e_fibre: 0.0,
+        start: 0,
+        memory: 0.0,
+        work: Work::default(),
+        pending_in: None,
+        stations: Default::default(),
+    }
+}
+
+/// P0–P2 of one model along one path (spec §9.2). Work: counted, in the walk.
+fn walk_path(paths: &Paths, path: &Path, model: &Model, reference: bool) -> Result<PathWalk, String> {
+    walk_path_at(paths, path, model, reference, None)
+}
+
+/// `walk_path` from P0's majority, or from `cut` (a test's stand-in for a majority other than the path's own).
+fn walk_path_at(paths: &Paths, path: &Path, model: &Model, reference: bool, cut: Option<usize>) -> Result<PathWalk, String> {
+    if path.nodes.is_empty() {
+        return Err("a path without nodes".into());
+    }
+    let landing = marked(paths, path);
+    let (inputs, work) = pre_scan(path, model, reference, 0)?;
+    let k = match cut {
+        Some(k) => k,
+        None => majority_above(&inputs, 0).ok_or("no cut at the path's nodes")?,
+    };
+    let s = scan(paths, path, model, reference, k, false, majority_above(&inputs, k).is_some(), paths.substeps.max(1), 0, Begin::Scout(path.ground.clone()), &landing, None)?;
+    let mut pw = PathWalk { s, inputs, k, whole: false, coarse: false, nodes: path.nodes.len(), start: path.start, work };
+    settle(paths, path, model, reference, &landing, &mut pw)?;
+    Ok(pw)
+}
+
+/// An extension of a walked path (spec §6, the coordinator's rulings of 2026-11-25, round 12): `path` the longer path,
+/// its first nodes the walked path's but its last (made again with its new neighbour). The pre-scan on the new nodes
+/// alone, P as it stood (k_P not taken again: the new windows go through P2); each variant on from its last station
+/// before the old last node (`Scanned::stations`), the Sites from the earliest station made again (the same as before
+/// but the old last node's, which now has its next neighbour), the reads, records, checks and landings past each
+/// station dropped and read again; then P2 over every window. Where a station is missing the path is walked whole
+/// again. Precondition: `path` the walked path extended along its walk. Work: the new nodes' and the stretches' again,
+/// counted (the latter in `again` too).
+fn extend_path(paths: &Paths, path: &Path, model: &Model, reference: bool, mut pw: PathWalk) -> Result<PathWalk, String> {
+    if path.nodes.len() <= pw.nodes {
+        // Nothing new on this path (its walk ends here): the windows' parts are read again by `finish` alone.
+        return Ok(pw);
+    }
+    let Some(stations) = pw.s.stations.iter().cloned().collect::<Option<Vec<Station>>>() else {
+        return walk_path(paths, path, model, reference);
+    };
+    let stations: [Station; VARIANTS] = stations.try_into().expect("one per variant");
+    let landing = marked(paths, path);
+    let (more, w) = pre_scan(path, model, reference, pw.nodes)?;
+    pw.inputs.extend(more);
+    pw.work += w;
+    let from = stations.iter().map(|s| s.at).min().expect("variants");
+    let mut old = std::mem::replace(&mut pw.s, empty_scan());
+    // Drop what each variant read past its station; V's record at its station loses its U_out and T (the next
+    // stretch writes them).
+    for v in 0..VARIANTS {
+        let at = stations[v].at;
+        old.reads[v].retain(|(i, _)| *i <= at);
+        for e in old.entries.values_mut() {
+            if e[v].as_ref().is_some_and(|(i, _)| *i > at) {
+                e[v] = None;
             }
         }
-        coarse = slow_set::coarse(paths, path, &s);
     }
-    work += s.work;
+    let v_at = stations[V].at;
+    old.records.retain(|(i, _)| *i <= v_at);
+    old.checks.retain(|c| c.node <= v_at);
+    old.landed.retain(|l| l.node <= v_at);
+    let record = old.records.pop().filter(|(i, _)| *i == v_at).map(|(i, mut r)| {
+        r.u_out = None;
+        r.hand = None;
+        (i, r)
+    });
+    let grows = majority_above(&pw.inputs, pw.k).is_some();
+    let start = old.start;
+    let new = scan(paths, path, model, reference, pw.k, pw.whole, grows, paths.substeps.max(1), from, Begin::Resume { stations, start, record }, &landing, None)?;
+    let mut entries = old.entries;
+    for (id, e) in new.entries {
+        let held = entries.entry(id).or_insert_with(Default::default);
+        for v in 0..VARIANTS {
+            if held[v].is_none() {
+                held[v] = e[v].clone();
+            }
+        }
+    }
+    let keep = |m: BTreeMap<usize, bool>, n: BTreeMap<usize, bool>| -> BTreeMap<usize, bool> { m.into_iter().filter(|(i, _)| *i < from).chain(n).collect() };
+    let mut reads = old.reads;
+    for (r, n) in reads.iter_mut().zip(new.reads) {
+        r.extend(n);
+    }
+    pw.s = Scanned {
+        reads,
+        records: old.records.into_iter().chain(new.records).collect(),
+        checks: old.checks.into_iter().chain(new.checks).collect(),
+        landed: old.landed.into_iter().chain(new.landed).collect(),
+        entries,
+        separated: keep(old.separated, new.separated),
+        slow_k: old.slow_k.into_iter().filter(|(i, _)| *i < from).chain(new.slow_k).collect(),
+        checked: keep(old.checked, new.checked),
+        bridge: None,
+        e_fibre: old.e_fibre,
+        start,
+        memory: old.memory.max(new.memory),
+        work: old.work + new.work,
+        pending_in: None,
+        stations: new.stations,
+    };
+    pw.nodes = path.nodes.len();
+    settle(paths, path, model, reference, &landing, &mut pw)?;
+    Ok(pw)
+}
+
+/// P3–P4 of a walked path (spec §9.2): the temperature's sweeps on the records and the windows' parts (the landings
+/// but). Work: the sweeps', counted, beside the walk's.
+fn finish(paths: &Paths, path: &Path, model: &Model, pw: &PathWalk) -> Result<(PathModel, Work), String> {
+    let s = &pw.s;
+    let mut work = pw.work + s.work;
     // P3: the temperature's sweeps on the records.
     let records: Vec<Record> = s.records.iter().map(|(_, r)| r.clone()).collect();
     let (sweep, w) = record::sweep(&records, model.scene().hbar_over_mass())?;
     work += w;
+    let coarse = pw.coarse;
     // P4: the windows.
     let c_hat = s.checks.iter().map(|c| c.ratio).fold(0.0, f64::max);
     let grown = 1.0 / (1.0 - c_hat.max(riccati::MAP_AGAIN));
@@ -532,25 +696,25 @@ fn run_one(paths: &Paths, path: &Path, model: &Model, reference: bool) -> Result
         landed: s.landed.clone(),
     };
     for &win in &paths.windows {
-        let rows: Option<Vec<Vec<f64>>> = [N, A, V].iter().map(|&v| window_rows(&s.reads[v], path.start, win)).collect();
+        let rows: Option<Vec<Vec<f64>>> = [N, A, V].iter().map(|&v| window_rows(&s.reads[v], win)).collect();
         let a1 = rows.as_ref().map_or(0.0, |z| row_gap(&z[1], &z[0]));
         pm.rows.push(rows.map(|z| [z[0].clone(), z[1].clone(), z[2].clone()]));
-        pm.rows_2h.push(window_rows(&s.reads[V2], path.start, win));
-        pm.rows_4h.push(window_rows(&s.reads[V4], path.start, win));
-        pm.rows_sub.push(window_rows(&s.reads[VF], path.start, win));
+        pm.rows_2h.push(window_rows(&s.reads[V2], win));
+        pm.rows_4h.push(window_rows(&s.reads[V4], win));
+        pm.rows_sub.push(window_rows(&s.reads[VF], win));
         for (slot, &v) in [V, V2, V4, VF].iter().enumerate() {
-            pm.motion[slot].push(window_motion(&s.reads[v], path.start, win));
+            pm.motion[slot].push(window_motion(&s.reads[v], win));
         }
-        pm.round.push(window_round(&[&s.reads[N], &s.reads[A], &s.reads[V]], path.start, win));
+        pm.round.push(window_round(&[&s.reads[N], &s.reads[A], &s.reads[V]], win));
         // e_fold = max d_k/(1 − max(ĉ, MAP_AGAIN)) + e_solve·a₁ (§7.4).
-        let inner: Vec<&Check> = s.checks.iter().filter(|c| inside(path.nodes[c.node].0, path.start, win)).collect();
+        let inner: Vec<&Check> = s.checks.iter().filter(|c| inside(path.nodes[c.node].0, win)).collect();
         let d = inner.iter().map(|c| c.d).fold(0.0, f64::max);
         let solve = inner.iter().map(|c| c.solve).fold(0.0, f64::max);
         pm.e_fold.push(if c_hat < 1.0 { d * grown + solve * a1 } else { f64::INFINITY });
         let mut ww = WalkWindow::default();
         let mut count = 0.0;
         for (k, (i, r)) in s.records.iter().enumerate() {
-            if !inside(r.t, path.start, win) {
+            if !inside(r.t, win) {
                 continue;
             }
             let read = s.reads[V].iter().find(|(j, _)| j == i).map(|(_, x)| x);
@@ -601,13 +765,15 @@ fn difference(c: &[f64], r: &[f64]) -> Vec<f64> {
 
 /// The reference and every candidate advanced along the paths (spec §9–§12, §13). Precondition: `models[0]` the
 /// 32-state reference. Guarantee: every model on the same paths, nodes and readings; the parts booked per window;
-/// bit-for-bit reproducible (parallel between paths and within a path's blocks, reduced in fixed order). Work: the
+/// bit-for-bit reproducible (parallel between the models and between paths, reduced in fixed order). Work: the
 /// nodes', cells', folds' and solves' counted work.
 pub fn run(paths: &Paths, models: &[&Model]) -> Result<(Accounts, Work), String> {
+    // The models walked side by side (spec §9.8), collected in their order.
+    let walked: Vec<Result<(ModelWalk, Work), String>> = models.par_iter().enumerate().map(|(m, model)| walk_model(paths, model, m == 0)).collect();
     let mut work = Work::default();
     let mut walks = Vec::with_capacity(models.len());
-    for (m, model) in models.iter().enumerate() {
-        let (w, wk) = walk_model(paths, model, m == 0)?;
+    for r in walked {
+        let (w, wk) = r?;
         work += wk;
         walks.push(w);
     }
@@ -632,15 +798,66 @@ impl ModelWalk {
 /// One model along every path, parallel between paths, in path order. `reference`: the 32-state reference (its
 /// ground refinement). Work: the paths', counted.
 pub(crate) fn walk_model(paths: &Paths, model: &Model, reference: bool) -> Result<(ModelWalk, Work), String> {
-    let per_path: Vec<Result<(PathModel, Work), String>> = paths.set.paths.par_iter().map(|path| run_one(paths, path, model, reference)).collect();
+    let (walk, _, work) = walk_kept(paths, model, reference, None)?;
+    Ok((walk, work))
+}
+
+/// A model's walks of the paths kept for an extension (spec §6), path by path as `Paths::set` lists them. Let go once
+/// the paths are final.
+pub(crate) struct Kept {
+    per_path: Vec<((u64, bool), PathWalk)>,
+}
+
+#[cfg(test)]
+impl Kept {
+    /// Per path its P (k_P) and its scan's last-station nodes.
+    pub(crate) fn cuts(&self) -> Vec<usize> {
+        self.per_path.iter().map(|(_, p)| p.k).collect()
+    }
+    /// The paths walked from P = `k` ground-like pairs instead of P0's majority (a test's stand-in for a majority
+    /// that moves as the path grows), kept.
+    pub(crate) fn walked_at(paths: &Paths, model: &Model, reference: bool, k: usize) -> Result<Kept, String> {
+        let per_path = paths.set.paths.iter().map(|p| Ok(((p.walk, p.late), walk_path_at(paths, p, model, reference, Some(k))?))).collect::<Result<Vec<_>, String>>()?;
+        Ok(Kept { per_path })
+    }
+    /// Whether P2 finds every window of every path usable.
+    pub(crate) fn usable(&self, paths: &Paths) -> bool {
+        self.per_path.iter().zip(&paths.set.paths).all(|((_, p), path)| slow_set::usable(paths, path, &p.s).is_none())
+    }
+}
+
+/// One model along every path, kept for an extension (spec §6): each path the kept walk of the same walk and segment
+/// extended (`extend_path`), a new one walked (`walk_path`); then P3–P4 on each. Parallel between paths, in path
+/// order. Work: the paths' new work, counted (an extended path's what the extension added).
+pub(crate) fn walk_kept(paths: &Paths, model: &Model, reference: bool, kept: Option<Kept>) -> Result<(ModelWalk, Kept, Work), String> {
+    let mut old: BTreeMap<(u64, bool), PathWalk> = kept.map(|k| k.per_path.into_iter().collect()).unwrap_or_default();
+    let jobs: Vec<(&Path, Option<PathWalk>)> = paths.set.paths.iter().map(|p| (p, old.remove(&(p.walk, p.late)))).collect();
+    let per_path: Vec<Result<(PathModel, PathWalk, Work), String>> = jobs
+        .into_par_iter()
+        .map(|(path, before)| {
+            let had = before.as_ref().map_or(Work::default(), |b| b.work + b.s.work);
+            // A run's end whose start moved with L is walked whole again (spec §9.1: the replay's state at the new
+            // T − L is not the model's own there); a path along the same start goes on.
+            let had = if before.as_ref().is_some_and(|b| b.start == path.start) { had } else { Work::default() };
+            let pw = match before.filter(|b| b.start == path.start) {
+                Some(b) => extend_path(paths, path, model, reference, b)?,
+                None => walk_path(paths, path, model, reference)?,
+            };
+            let (pm, w) = finish(paths, path, model, &pw)?;
+            // What this call added: the walk's growth and the sweeps (made again on every finish).
+            Ok((pm, pw, Work(w.0 - had.0)))
+        })
+        .collect();
     let mut work = Work::default();
     let mut out = Vec::with_capacity(per_path.len());
-    for r in per_path {
-        let (pm, w) = r?;
+    let mut keep = Vec::with_capacity(per_path.len());
+    for (r, p) in per_path.into_iter().zip(&paths.set.paths) {
+        let (pm, pw, w) = r?;
         work += w;
         out.push(pm);
+        keep.push(((p.walk, p.late), pw));
     }
-    Ok((ModelWalk { per_path: out }, work))
+    Ok((ModelWalk { per_path: out }, Kept { per_path: keep }, work))
 }
 
 /// The landings and the accounts of walked models (`run`'s second half). Precondition: `walks[m]` of `models[m]`

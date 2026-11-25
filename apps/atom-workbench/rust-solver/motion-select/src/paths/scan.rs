@@ -25,11 +25,23 @@ use motion_core::{Mat, Vec3, Work, C64};
 use motion_model::Model;
 use std::collections::BTreeMap;
 
-/// Where the variants begin: the scout's ground block at the path's first separated node, or a rescan's entry (per
-/// variant its node and lifted state, §9.10).
+/// Where the variants begin: the scout's ground block at the path's first separated node, a rescan's entry (per
+/// variant its node and lifted state, §9.10), or an extension's stations (§6: per variant its last station before the
+/// old path's last node, the path's start node, and V's record at its station, whose U_out and T the next stretch
+/// writes).
 pub(crate) enum Begin {
     Scout(Vec<C64>),
     Entry([(usize, Vec<C64>); VARIANTS]),
+    Resume { stations: [Station; VARIANTS], start: usize, record: Option<(usize, Record)> },
+}
+
+/// A variant's state at a node it stood at (spec §6, §14 "路径末端的态"): the node, the state (s, or d on the whole
+/// sector) and the lattice rounding accumulated from the start.
+#[derive(Clone, Debug)]
+pub(crate) struct Station {
+    pub at: usize,
+    pub x: Vec<C64>,
+    pub round: f64,
 }
 
 /// The sufficiency check at one of V's nodes (§7.4): d_k, the node's 𝒮 solve error and the map's last ratio c_k.
@@ -58,9 +70,9 @@ pub(crate) struct Scanned {
     pub records: Vec<(usize, Record)>,
     pub checks: Vec<Check>,
     pub landed: Vec<Landed>,
-    /// Per window, per variant the entry (node, lifted state) where the window holds one of the variant's
-    /// separated nodes.
-    pub entries: Vec<[Option<(usize, Vec<C64>)>; VARIANTS]>,
+    /// Per window (by its place in the grid, `Paths::window_ids`), per variant the entry (node, lifted state) where
+    /// the window holds one of the variant's separated nodes.
+    pub entries: BTreeMap<u64, [Option<(usize, Vec<C64>)>; VARIANTS]>,
     /// Per node made whether it is on its slow block (a landing can read it), and its slow set's size (none on the
     /// whole sector).
     pub separated: BTreeMap<usize, bool>,
@@ -78,6 +90,10 @@ pub(crate) struct Scanned {
     pub work: Work,
     /// V's map into the node it is handed to, until it is read there.
     pub(crate) pending_in: Option<(usize, Mat)>,
+    /// Per variant its last station before the path's last node (where it stood at the last node, the one before),
+    /// kept for an extension alone (§6, §9.10); none where the scan stopped short or the variant never stood before
+    /// the last node.
+    pub stations: [Option<Station>; VARIANTS],
 }
 
 /// One variant on its way.
@@ -87,6 +103,8 @@ struct Walker {
     done: bool,
     /// The lattice rounding accumulated from the start (relative).
     round: f64,
+    /// Its station before the last advance.
+    prev: Option<Station>,
 }
 
 /// The scan of `model` along `path` from node `from` on, with the slow set of `k` ground-like pairs (all the sector
@@ -120,7 +138,7 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
         records: Vec::new(),
         checks: Vec::new(),
         landed: Vec::new(),
-        entries: vec![Default::default(); paths.windows.len()],
+        entries: BTreeMap::new(),
         separated: BTreeMap::new(),
         slow_k: BTreeMap::new(),
         checked: BTreeMap::new(),
@@ -130,13 +148,21 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
         memory: 0.0,
         work: Work::default(),
         pending_in: None,
+        stations: Default::default(),
     };
     let mut walkers: Option<Vec<Walker>> = None;
     let mut entry_states: Option<[(usize, Vec<C64>); VARIANTS]> = match &begin {
         Begin::Entry(e) => Some(e.clone()),
-        Begin::Scout(_) => None,
+        Begin::Scout(_) | Begin::Resume { .. } => None,
     };
     let mut t_start = nodes[from].0;
+    // An extension goes on from its stations as they stood (no entry solved: the same P, the same states).
+    if let Begin::Resume { stations, start, record } = &begin {
+        walkers = Some(stations.iter().map(|s| Walker { at: s.at, x: s.x.clone(), done: false, round: s.round, prev: None }).collect());
+        out.start = *start;
+        t_start = nodes[*start].0;
+        out.records.extend(record.iter().cloned());
+    }
     // The bridge's node before the entry, on the old slow set.
     let mut before: Option<Site> = None;
     if let (Some((ok, ow)), true) = (bridge, from > 0) {
@@ -248,12 +274,12 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
                                 if v == V {
                                     out.e_fibre = e_fibre;
                                 }
-                                ws.push(Walker { at: i, x, done: false, round: 0.0 });
+                                ws.push(Walker { at: i, x, done: false, round: 0.0, prev: None });
                             }
                             out.start = i;
                             t_start = nodes[i].0;
                             walkers = Some(ws);
-                            arrive_all(&mut out, &sites, walkers.as_mut().expect("set"), path, paths, model, t_start, landing, &mut work)?;
+                            arrive_all(&mut out, &sites, walkers.as_mut().expect("set"), paths, model, t_start, landing, &mut work)?;
                         }
                         None if stopped => {
                             out.work = work;
@@ -266,6 +292,7 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
                         }
                     }
                 }
+                Begin::Resume { .. } => return Err("an extension's stations not set".into()),
                 Begin::Entry(_) => {
                     let states = entry_states.take().expect("once");
                     let mut ws = Vec::with_capacity(VARIANTS);
@@ -284,10 +311,10 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
                             out.e_fibre = e_fibre;
                             out.start = i;
                         }
-                        ws.push(Walker { at: i, x, done: false, round: 0.0 });
+                        ws.push(Walker { at: i, x, done: false, round: 0.0, prev: None });
                     }
                     walkers = Some(ws);
-                    arrive_all(&mut out, &sites, walkers.as_mut().expect("set"), path, paths, model, t_start, landing, &mut work)?;
+                    arrive_all(&mut out, &sites, walkers.as_mut().expect("set"), paths, model, t_start, landing, &mut work)?;
                 }
             }
         }
@@ -308,10 +335,11 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
                 }
                 let (x, round, w) = advance(&sites, &mut out, v, ws[v].at, next, &ws[v].x, base)?;
                 work += w;
+                ws[v].prev = Some(Station { at: ws[v].at, x: ws[v].x.clone(), round: ws[v].round });
                 ws[v].at = next;
                 ws[v].x = x;
                 ws[v].round += round;
-                work += arrive(&mut out, &sites, v, next, &ws[v].x, ws[v].round, path, paths, model, t_start, landing)?;
+                work += arrive(&mut out, &sites, v, next, &ws[v].x, ws[v].round, paths, model, t_start, landing)?;
             }
         }
         // Let go of the sites no variant needs (and of the folds no start or landing reads).
@@ -323,15 +351,23 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
             }
         }
     }
+    // The stations an extension goes on from (§6): each variant's last before the path's last node.
+    if !stopped {
+        if let Some(ws) = walkers {
+            for (v, w) in ws.into_iter().enumerate() {
+                out.stations[v] = if w.at == path_end { w.prev } else { Some(Station { at: w.at, x: w.x, round: w.round }) };
+            }
+        }
+    }
     out.work = work;
     Ok(out)
 }
 
 /// The first reads of every variant at its start node.
 #[allow(clippy::too_many_arguments)]
-fn arrive_all(out: &mut Scanned, sites: &BTreeMap<usize, Site>, ws: &mut [Walker], path: &Path, paths: &Paths, model: &Model, t_start: f64, landing: &[usize], work: &mut Work) -> Result<(), String> {
+fn arrive_all(out: &mut Scanned, sites: &BTreeMap<usize, Site>, ws: &mut [Walker], paths: &Paths, model: &Model, t_start: f64, landing: &[usize], work: &mut Work) -> Result<(), String> {
     for (v, w) in ws.iter().enumerate() {
-        *work += arrive(out, sites, v, w.at, &w.x, w.round, path, paths, model, t_start, landing)?;
+        *work += arrive(out, sites, v, w.at, &w.x, w.round, paths, model, t_start, landing)?;
     }
     Ok(())
 }
@@ -386,7 +422,7 @@ fn cell(site: &Site, o: usize) -> &super::cell::Cell {
 
 /// Variant v read at node i (§9.9); V's record, sufficiency and landing; the window entries. Work: counted.
 #[allow(clippy::too_many_arguments)]
-fn arrive(out: &mut Scanned, sites: &BTreeMap<usize, Site>, v: usize, i: usize, x: &[C64], round: f64, path: &Path, paths: &Paths, model: &Model, t_start: f64, landing: &[usize]) -> Result<Work, String> {
+fn arrive(out: &mut Scanned, sites: &BTreeMap<usize, Site>, v: usize, i: usize, x: &[C64], round: f64, paths: &Paths, model: &Model, t_start: f64, landing: &[usize]) -> Result<Work, String> {
     let mut work = Work::default();
     let site = &sites[&i];
     let o = order_of(v);
@@ -400,10 +436,12 @@ fn arrive(out: &mut Scanned, sites: &BTreeMap<usize, Site>, v: usize, i: usize, 
     read.round = round;
     work += wk;
     // The window entries: the first separated node of each window the variant reads.
-    let offset = site.t - path.start;
     for (wi, win) in paths.windows.iter().enumerate() {
-        if offset >= win.0 && offset <= win.1 && site.separated() && out.entries[wi][v].is_none() {
-            out.entries[wi][v] = Some((i, w.clone()));
+        if site.t >= win.0 && site.t <= win.1 && site.separated() {
+            let held = out.entries.entry(paths.window_ids[wi]).or_insert_with(Default::default);
+            if held[v].is_none() {
+                held[v] = Some((i, w.clone()));
+            }
         }
     }
     if v == V {

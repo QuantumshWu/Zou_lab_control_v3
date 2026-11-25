@@ -1,14 +1,15 @@
-//! The paths drawn from run-level trajectories (spec `16_refold_paths.md` §6, §9): the scout's (the selection) or the
-//! pilot's (the recheck). Two strata by dwell -- held to the end, lost --, half the paths each (all from one where the
-//! other is empty), each weighted by its stratum's share over its paths; each path cut to L from a start drawn
-//! uniformly on its walk by the `Resample` stream, nodes at the walk's readings, the windows 4 readings wide (the
-//! readings are spaced no more than a quarter of the shortest temperature window, `15_stats.md` §5) from τ_mem on.
+//! The paths drawn from run-level trajectories (spec `16_refold_paths.md` §6, §9.1): the scout's (the selection) or
+//! the pilot's (the recheck). Two strata by dwell -- held to the end, lost --, half the walks each (all from one where
+//! the other is empty), each weighted by its stratum's share over its walks; each walk's start segment from its first
+//! reading to L and, where T > 2L, its run's end [T − L, T] (`with_late`); nodes at the walk's readings; the windows 4
+//! readings wide (the readings are spaced no more than a quarter of the shortest temperature window, `15_stats.md` §5)
+//! on a grid anchored at τ₀, read from the current τ_mem on (`grid`).
 
 use crate::paths::{Path, PathSet, Paths};
 use motion_atom::GROUND;
-use motion_core::units::{GROUP, SEED};
+use motion_core::units::GROUP;
 use super::Walks;
-use motion_core::{Purpose, Stream, Vec3};
+use motion_core::Vec3;
 use motion_model::Model;
 use motion_step::{Fate, Outcome, Trajectory};
 
@@ -35,9 +36,47 @@ pub(crate) fn spacing(runs: &[(Trajectory, Outcome)]) -> f64 {
     runs.iter().find_map(|(_, o)| (o.readings.len() >= 2).then(|| o.readings[1].t - o.readings[0].t)).unwrap_or(1.0)
 }
 
-/// n paths of length `length` from the runs on `model` (the model they ran on; its scene and depths give the loss
-/// energies), the run's length `run` and τ_mem `memory`. Guarantee: a pure function of its inputs (the starts by
-/// the `Resample` stream of each walk). Work: none counted (the loss energies' few per reading).
+/// The window grid of one segment (spec §9.1): [origin + τ₀ + j·w, origin + τ₀ + (j + 1)·w], w = 4 reading spacings
+/// `h`, the windows that end by origin + `length` (within half a spacing, the last cut there), those starting at or
+/// past origin + τ (`memory`, the current τ_mem) read; ids `segment`·2³² + j. One window over the segment where none
+/// fits (its id j = 2³² − 1).
+pub(crate) fn grid(origin: f64, anchor: f64, memory: f64, length: f64, h: f64, segment: u64) -> Vec<((f64, f64), u64)> {
+    let width = 4.0 * h;
+    let mut out = Vec::new();
+    let mut j = 0u64;
+    loop {
+        let w0 = anchor.min(length) + width * j as f64;
+        if w0 + width > length + 0.5 * h {
+            break;
+        }
+        if w0 >= memory.min(length) {
+            out.push(((origin + w0, origin + (w0 + width).min(length)), (segment << 32) | j));
+        }
+        j += 1;
+    }
+    if out.is_empty() {
+        out.push(((origin, origin + length), (segment << 32) | u64::from(u32::MAX)));
+    }
+    out
+}
+
+/// The paths' windows (spec §9.1): the start segment's grid from the run's origin, the run's end's from T − L where
+/// its paths are walked. `anchor` τ₀, `memory` the current τ_mem.
+pub(crate) fn windows(paths: &mut Paths, runs: &[(Trajectory, Outcome)], anchor: f64, memory: f64) {
+    let h = spacing(runs);
+    let mut all = grid(0.0, anchor, memory, paths.length, h, 0);
+    if let Some(late) = paths.late {
+        all.extend(grid(late, anchor, memory, paths.length, h, 1));
+    }
+    paths.windows = all.iter().map(|x| x.0).collect();
+    paths.window_ids = all.iter().map(|x| x.1).collect();
+}
+
+/// n start-segment paths of length `length` from the runs on `model` (the model they ran on; its scene and depths give
+/// the loss energies), the run's length `run`, τ₀ `anchor` and the current τ_mem `memory` (spec §9.1: each from its
+/// walk's first reading to L, nodes at the walk's readings; the run's end's are `with_late`'s). Guarantee: a pure
+/// function of its inputs. Work: none counted (the loss energies' few per reading).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn draw(
     runs: &[(Trajectory, Outcome)],
     model: &Model,
@@ -45,6 +84,7 @@ pub(crate) fn draw(
     n: usize,
     length: f64,
     run: f64,
+    anchor: f64,
     memory: f64,
 ) -> Result<Paths, String> {
     let held: Vec<usize> = (0..runs.len()).filter(|&i| lost_at(&runs[i].1).is_none() && runs[i].1.readings.len() >= 2).collect();
@@ -64,29 +104,50 @@ pub(crate) fn draw(
         }
         let share = stratum.len() as f64 / total;
         for &i in stratum.iter().take(take) {
-            set.paths.push(path(&runs[i], model, walks, share / take as f64, lost_stratum, length)?);
+            if let Some(p) = path(&runs[i], model, walks, share / take as f64, lost_stratum, None, length)? {
+                set.paths.push(p);
+            }
         }
     }
-    let h = spacing(runs);
-    let width = 4.0 * h;
-    let mut windows = Vec::new();
-    let mut w0 = memory.min(length);
-    while w0 + width <= length + 0.5 * h {
-        windows.push((w0, (w0 + width).min(length)));
-        w0 += width;
-    }
-    if windows.is_empty() {
-        windows.push((0.0, length));
-    }
-    Ok(Paths { set, spacing: h, length, windows, run, substeps: 1 })
+    let mut paths = Paths { set, spacing: spacing(runs), length, windows: Vec::new(), window_ids: Vec::new(), run, late: None, substeps: 1 };
+    windows(&mut paths, runs, anchor, memory);
+    Ok(paths)
 }
 
-/// One path of a walk (spec §9–§10).
-fn path(run: &(Trajectory, Outcome), model: &Model, walks: &dyn Walks, weight: f64, lost: bool, length: f64) -> Result<Path, String> {
+/// The paths with their walks' run's-end segments [T − L, T] beside the start segments where T > 2L (spec §9.1): one
+/// for each start segment's walk that holds its atom past T − L, to its loss or T, its start state the walk's replay
+/// at T − L, its weight and group its walk's; the windows again. None added where T ≤ 2L. Precondition: no run's-end
+/// segment yet. Work: none counted (the replays are the solve's).
+pub(crate) fn with_late(paths: &Paths, runs: &[(Trajectory, Outcome)], model: &Model, walks: &dyn Walks, anchor: f64, memory: f64) -> Result<Paths, String> {
+    let mut out = paths.clone();
+    if !(paths.run > 2.0 * paths.length) {
+        return Ok(out);
+    }
+    let from = paths.run - paths.length;
+    for p in paths.set.paths.iter().filter(|p| !p.late) {
+        let run = runs.iter().find(|(t, _)| t.start.trajectory == p.walk).ok_or("a path's walk is not among the runs")?;
+        if let Some(late) = path(run, model, walks, p.weight, p.lost, Some(from), paths.length)? {
+            out.set.paths.push(late);
+        }
+    }
+    out.late = Some(from);
+    windows(&mut out, runs, anchor, memory);
+    Ok(out)
+}
+
+/// The stretch [from, to] of walk `walk` as a path (the probe's, spec §11): its start state the walk's replay at
+/// `from`, nodes at the walk's readings; none where the walk holds no reading there. Work: none counted.
+pub(crate) fn stretch(runs: &[(Trajectory, Outcome)], model: &Model, walks: &dyn Walks, walk: u64, from: f64, to: f64) -> Result<Option<Path>, String> {
+    let run = runs.iter().find(|(t, _)| t.start.trajectory == walk).ok_or("a path's walk is not among the runs")?;
+    Ok(path(run, model, walks, 1.0, false, Some(from), to - from)?.map(|p| Path { late: false, ..p }))
+}
+
+/// One path of a walk (spec §9–§10): its start segment (`from` none: from its first reading to L) or its run's end
+/// (from T − L to T); none where the walk holds no reading there.
+fn path(run: &(Trajectory, Outcome), model: &Model, walks: &dyn Walks, weight: f64, lost: bool, from: Option<f64>, length: f64) -> Result<Option<Path>, String> {
     let (traj, outcome) = run;
     let depths = model.depths();
     let hm = model.scene().hbar_over_mass();
-    let end = lost_at(outcome).unwrap_or_else(|| outcome.readings.last().map_or(0.0, |r| r.t));
     let history: Vec<(f64, f64, Vec3)> = outcome
         .readings
         .iter()
@@ -96,28 +157,41 @@ fn path(run: &(Trajectory, Outcome), model: &Model, walks: &dyn Walks, weight: f
             (r.t, loss.energy, [hm * r.kappa[0], hm * r.kappa[1], hm * r.kappa[2]])
         })
         .collect();
-    // The start drawn uniformly on [first reading, end − L] (the lost stratum's paths thereby reach their loss when
-    // the walk is short).
-    let first = outcome.readings.first().map_or(0.0, |r| r.t);
-    let room = (end - length - first).max(0.0);
-    let mut stream = Stream::new(SEED, Purpose::Resample, traj.start.trajectory);
-    let start = first + room * stream.uniform();
-    let nodes: Vec<(f64, Vec3, Vec3)> =
-        outcome.readings.iter().filter(|r| r.held && r.t >= start && r.t <= start + length).map(|r| (r.t, r.r, r.kappa)).collect();
-    let start = nodes.first().map_or(start, |n| n.0);
-    // The ground block at the start, coherences included, by the walk's replay (spec §10).
+    let (lo, hi) = match from {
+        None => (outcome.readings.first().map_or(0.0, |r| r.t), length),
+        Some(f) => (f, f + length),
+    };
+    let mut nodes: Vec<(f64, Vec3, Vec3)> = outcome.readings.iter().filter(|r| r.held && r.t >= lo && r.t <= hi).map(|r| (r.t, r.r, r.kappa)).collect();
+    // The run's end starts at T − L itself, its state the walk's replay there (spec §9.1, §10).
+    let start = match from {
+        None => match nodes.first() {
+            Some(n) => n.0,
+            None => return Ok(None),
+        },
+        Some(f) => {
+            let s = walks.state_at(run, f)?;
+            if !s.held || nodes.is_empty() {
+                return Ok(None);
+            }
+            if nodes[0].0 > f {
+                nodes.insert(0, (s.t, s.r, s.kappa));
+            }
+            f
+        }
+    };
     let block = walks.state_at(run, start)?.ground;
-    Ok(Path {
+    Ok(Some(Path {
         walk: traj.start.trajectory,
         group: traj.start.trajectory as usize / GROUP,
         lost,
+        late: from.is_some(),
         weight,
         start,
         nodes,
         ground: block,
         history,
         lost_at: lost_at(outcome),
-    })
+    }))
 }
 
 /// The paths at the node spacing h and V's sub-steps `substeps` (the probe's, `select::probe_spacing`): a node every h
