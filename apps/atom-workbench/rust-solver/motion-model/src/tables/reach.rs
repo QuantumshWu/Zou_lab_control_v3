@@ -138,14 +138,36 @@ fn column(block: &super::Affine, col: &ReachColumn, s_lo: f64, s_hi: f64, kappa_
 /// `Reach::of` on the fold's side `t` (module documentation). Work: every box's columns, counted.
 pub(crate) fn reach_with<T: Tabled>(t: &T, kappa_escape: f64) -> Result<(Reach, Work), String> {
     let (columns, length) = t.reach_columns();
-    let blocks = t.blocks();
+    boxes_of(t.blocks(), &columns, length, kappa_escape)
+}
+
+impl Reach {
+    /// B7 (spec §3.5, 12 §0): the reach's boxes and the folded block amplitudes' elementwise bounds, on the kinematic
+    /// part and the folded blocks. `columns` are the fold's block columns (block, its K state's z and slope, the
+    /// coefficients' parts, |X|), `length` the amplitude order's length; the blocks' generators G₀(s) = B + s·S.
+    /// Guarantee: every bound holds on its box at every κ ≤ κ_esc·√s. Work: per box and column the LU, N and the
+    /// Neumann sweeps.
+    pub(crate) fn boxes(kinematics: &super::Kinematics, blocks: &[crate::fold::FoldBlock], columns: &[ReachColumn], length: usize) -> Result<(Reach, Work), String> {
+        let affine: Vec<super::Affine> = blocks
+            .iter()
+            .map(|b| {
+                let d = b.states.len();
+                super::Affine { b: Mat { rows: d, cols: d, data: b.b.clone() }, s: Mat { rows: d, cols: d, data: b.s.clone() } }
+            })
+            .collect();
+        boxes_of(&affine, columns, length, kinematics.kappa_escape)
+    }
+}
+
+/// The boxes over [0, 1] (module documentation) on the blocks and columns.
+fn boxes_of(blocks: &[super::Affine], columns: &[ReachColumn], length: usize, kappa_escape: f64) -> Result<(Reach, Work), String> {
     let mut work = Work(0.0);
     let mut boxes = Vec::new();
     let mut stack = vec![(0.0_f64, 1.0_f64, f64::INFINITY)];
     while let Some((lo, hi, parent)) = stack.pop() {
         let mut bounds = vec![0.0_f64; length];
         let (mut worst, mut held) = (0.0_f64, true);
-        for col in &columns {
+        for col in columns {
             let (bound, w, wk) = column(&blocks[col.block], col, lo, hi, kappa_escape);
             work += wk;
             worst = worst.max(w);
