@@ -63,7 +63,6 @@ fn node_nodes_made_counts() {
 /// The decay is Σ L†L per slot, the cross products on the beat differences, and the generator's anti-Hermitian part
 /// is −(i/2)Γ on every slot, also after the channels change and the decay is set again.
 #[test]
-#[ignore = "waits for motion-core::Mat::adjoint_mul, Mat::add_scaled, C64 arithmetic"]
 fn node_decay_is_sum_of_channel_products() {
     let mut node = Node::empty([0.0; 3], [0.0; 3], 0.0, 2, vec![0.0, 2.0, -2.0], 2);
     let l0 = mat(2, |i, j| C64::new((i + 2 * j) as f64 * 0.3, 0.1 * i as f64));
