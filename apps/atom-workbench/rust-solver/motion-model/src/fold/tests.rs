@@ -452,9 +452,6 @@ fn fold_point_pgc3d_time() {
         n5 += (tb.rows * tb.cols) as usize * rw * zf.rank as usize * zf.members as usize * d * 5;
     }
     eprintln!("POINT Q only N5 F products {:.3e}; families {:?}", n5 as f64, q_plan.families.iter().map(|f| (f.kind, f.atoms.len(), f.rank, f.members, f.sums.len())).collect::<Vec<_>>());
-    for tb in &q_plan.tables {
-        eprintln!("POINT table {:?} leg {:?} z {} rows {} cols {}", tb.target, tb.leg, tb.amplitude, tb.rows, tb.cols);
-    }
     super::point::STAGES.with(|s| for (k, (time, w)) in s.borrow().iter().enumerate() { eprintln!("POINT stage {k}: {:.1} us, work {:.3e}", time * 1e6 / reps as f64, w / reps as f64); });
     eprintln!("POINT Q only: {:.1} us per node; work {:.3e}; elements per order {}; segments {}", t.elapsed().as_secs_f64() * 1e6 / reps as f64, work.0, q_plan.elements_per_order(), q_plan.segments.len());
     for i in 0..n {

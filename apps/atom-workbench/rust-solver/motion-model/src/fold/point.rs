@@ -24,6 +24,48 @@ pub struct FoldScratch {
     /// The kernel's sums, [10][padded] per segment.
     sums: Vec<Vec<f64>>,
     terms: Vec<Term>,
+    /// The plan's fixed lookups, made on first use (the plan is the model's, fixed for the scratch's life).
+    cache: Option<Cache>,
+}
+
+/// What the point fold looks up per node, laid once per model.
+struct Cache {
+    /// Per block its outside atoms' entries within the block: (atom, [(i, j, x)]) (local indices).
+    outside: Vec<Vec<(usize, Vec<(usize, usize, C64)>)>>,
+    /// Per state of P its outside atoms' diagonal entries: (atom, x).
+    diagonal: Vec<Vec<(usize, C64)>>,
+    /// Per amplitude sum its tables: [without the lift, with it].
+    tables: Vec<[Vec<usize>; 2]>,
+}
+
+impl Cache {
+    fn of(plan: &FoldPlan) -> Cache {
+        let atoms = &plan.atoms.atoms;
+        let outside_atoms: Vec<usize> = (0..atoms.len()).filter(|&a| matches!(atoms[a].kind, AtomKind::Outside { .. })).collect();
+        let outside = plan
+            .blocks
+            .iter()
+            .map(|blk| {
+                let mut at = vec![usize::MAX; 64];
+                for (i, &s) in blk.states.iter().enumerate() {
+                    at[s] = i;
+                }
+                outside_atoms
+                    .iter()
+                    .map(|&a| (a, atoms[a].matrix.iter().filter(|e| at[e.0 as usize] != usize::MAX && at[e.1 as usize] != usize::MAX).map(|e| (at[e.0 as usize], at[e.1 as usize], e.2)).collect::<Vec<_>>()))
+                    .filter(|(_, v)| !v.is_empty())
+                    .collect()
+            })
+            .collect();
+        let diagonal = plan.k.iter().map(|&s| outside_atoms.iter().filter_map(|&a| atoms[a].matrix.iter().find(|e| e.0 as usize == s && e.1 as usize == s).map(|e| (a, e.2))).collect()).collect();
+        let tables = (0..plan.amplitudes.len())
+            .map(|z| {
+                let all: Vec<usize> = (0..plan.tables.len()).filter(|&t| plan.tables[t].amplitude as usize == z).collect();
+                [all.iter().copied().filter(|&t| plan.tables[t].target != TableTarget::Lift).collect(), all]
+            })
+            .collect();
+        Cache { outside, diagonal, tables }
+    }
 }
 
 impl Point {
@@ -150,20 +192,15 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
             (i, x - atoms.rest[a.factor as usize], g)
         })
         .collect();
-    let delta_at = |i: usize, j: usize| -> (C64, [C64; 3]) {
-        let mut v = C64::ZERO;
-        let mut g = [C64::ZERO; 3];
-        for &(ai, x, gx) in &outside {
-            if let Ok(p) = atoms.atoms[ai].matrix.binary_search_by(|e| (e.0 as usize, e.1 as usize).cmp(&(i, j))) {
-                let y = atoms.atoms[ai].matrix[p].2;
-                v += x * y;
-                for a in 0..3 {
-                    g[a] += gx[a] * y;
-                }
-            }
-        }
-        (v, g)
-    };
+    if buf.cache.is_none() {
+        buf.cache = Some(Cache::of(plan));
+    }
+    let cache = buf.cache.take().expect("the cache");
+    // Per outside atom its factor's change from rest and its gradient.
+    let mut change = vec![(C64::ZERO, [C64::ZERO; 3]); atoms.atoms.len()];
+    for &(ai, x, g) in &outside {
+        change[ai] = (x, g);
+    }
     let axes: Vec<usize> = (0..3).filter(|&i| outside.iter().any(|o| o.2[i] != C64::ZERO)).collect();
     // ---- segments' buffers
     let nseg = plan.segments.len();
@@ -197,15 +234,19 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
         }
         let d = blk.states.len();
         let mut dg = vec![(C64::ZERO, [C64::ZERO; 3]); d * d];
-        if !outside.is_empty() {
-            for i in 0..d {
-                for j in 0..d {
-                    dg[i * d + j] = delta_at(blk.states[i], blk.states[j]);
+        for (ai, entries) in &cache.outside[xi] {
+            let (x, gx) = change[*ai];
+            for &(i, j, y) in entries {
+                let o = &mut dg[i * d + j];
+                o.0 += x * y;
+                for a in 0..3 {
+                    o.1[a] += gx[a] * y;
                 }
             }
+            work += Work(4.0 * COMPLEX * entries.len() as f64);
         }
         let g = from_fn(d, d, |i, j| blk.b[i * d + j] + blk.s[i * d + j] * point.s + dg[i * d + j].0);
-        let (sp, w) = Spectrum::of(&g).map_err(|e| format!("a folded block's spectrum did not converge ({e:?})"))?;
+        let (sp, w) = Spectrum::of_no_kappa(&g).map_err(|e| format!("a folded block's spectrum did not converge ({e:?})"))?;
         work += w;
         let (lam, v, wl) = (&sp.eig.values, &sp.eig.right, &sp.eig.left);
         // Ŝ = W S V, Ĝ_i = W ∂ΔG_i V.
@@ -280,10 +321,16 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
             let cols = z.columns.len();
             // Per member its rest offset from f₀ (−shift of one of its atoms).
             let offsets: Vec<f64> = (0..mm).map(|m| zf.member.iter().position(|&x| x as usize == m).map_or(0.0, |a| -zf.shifts[a])).collect();
-            let tables: Vec<usize> = (0..plan.tables.len()).filter(|&t| plan.tables[t].amplitude as usize == zi && wanted(&plan.segments[plan.tables[t].segment as usize])).collect();
+            let tables = &cache.tables[zi][making.lift as usize];
             for (ai, &col) in z.columns.iter().enumerate() {
-                let state = plan.k[col as usize];
-                let (de, dde) = dg_diag(&delta_at, state, outside.is_empty());
+                let (mut de, mut dde) = (C64::ZERO, [C64::ZERO; 3]);
+                for &(ai, y) in &cache.diagonal[col as usize] {
+                    let (x, gx) = change[ai];
+                    de += x * y;
+                    for a in 0..3 {
+                        dde[a] += gx[a] * y;
+                    }
+                }
                 let [c0, c1] = z.energies[ai];
                 let za = c0 + c1 * point.s + de.re;
                 for k in 0..rz {
@@ -320,7 +367,7 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
                         }
                         work += Work((DIVISION + COMPLEX) * d as f64 * (2 + g_hat.len()) as f64 + COMPLEX * (d * d * (1 + g_hat.len())) as f64);
                         // F per table, row and leg basis vector.
-                        for &ti in &tables {
+                        for &ti in tables {
                             let t = &plan.tables[ti];
                             let seg = &plan.segments[t.segment as usize];
                             let padded = seg.padded as usize;
@@ -366,6 +413,7 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
         }
     }
     stage(3, &mut clock, work, &mut last);
+    buf.cache = Some(cache);
     // ---- N6: the kernel per segment
     let one = [1.0];
     for (si, s) in plan.segments.iter().enumerate() {
@@ -490,11 +538,6 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
     node.deviation = [plan.dropped, plan.dropped];
     node.work = work;
     Ok(work)
-}
-
-/// ΔE_a = ΔG_aa and its gradient.
-fn dg_diag(delta_at: &dyn Fn(usize, usize) -> (C64, [C64; 3]), state: usize, none: bool) -> (C64, [C64; 3]) {
-    if none { (C64::ZERO, [C64::ZERO; 3]) } else { delta_at(state, state) }
 }
 
 /// out = M·x (d × d row-major).
