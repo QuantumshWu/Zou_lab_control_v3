@@ -399,7 +399,7 @@ fn model_table_most_by_definition() {
     crate::tables::keep_before_d12(true);
     for name in ["tweezer-beam", "PGC3D"] {
         let (scene, atom, tweezer) = if name == "PGC3D" { pgc3d() } else { let (s, a, t, _) = setup(name); (s, a, t) };
-        let (mut model, _) = Model::build(scene, atom, tweezer, ground(), None, 100.0, &|_, _, _| 10.0).expect("the model");
+        let (mut model, _) = Model::build(scene, atom, tweezer, ground(), None, 100.0, &|_, _| 10.0).expect("the model");
         model.buy(&walked(2.0, 0.0)).expect("the purchase");
         if model.tables().is_none() {
             continue;
@@ -457,7 +457,7 @@ fn model_force_probe_signs() {
     let read = |name: &str, r: Vec3| -> (Vec3, f64, f64) {
         let (scene, atom, tweezer, _) = setup(name);
         let k_probe = scene.light().field.beams().iter().enumerate().filter(|(i, _)| *i != scene.light().trap_beam).map(|(_, b)| b.wave_number).fold(0.0, f64::max);
-        let (model, _) = Model::build(scene, atom, tweezer, ground(), None, 100.0, &|_, _, _| 10.0).expect("the model");
+        let (model, _) = Model::build(scene, atom, tweezer, ground(), None, 100.0, &|_, _| 10.0).expect("the model");
         let node = model.point_node(r, [0.0; 3], 0.0, Making { lift: false, probes: true }).unwrap();
         let (n, slots) = (node.dimension(), node.slots());
         let probes = node.probes().expect("the probes");
