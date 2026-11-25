@@ -5,7 +5,9 @@
 use std::ops::{Add, AddAssign, Div, Mul, MulAssign, Neg, Sub, SubAssign};
 
 /// A complex number re + i·im (f64 parts).
+/// Laid out as two f64 side by side, re first (`repr(C)`): the vector kernels read it so (`eig::general::simd`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
 pub struct C64 {
     pub re: f64,
     pub im: f64,

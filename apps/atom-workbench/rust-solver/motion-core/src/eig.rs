@@ -12,6 +12,10 @@
 
 mod general;
 mod hermitian;
+#[cfg(test)]
+mod reference;
+
+pub use general::{eig_in, EigOptions, EigScratch};
 
 use crate::complex::C64;
 use crate::dense::Mat;
@@ -27,7 +31,7 @@ pub struct Eigh {
 }
 
 /// The general decomposition A·V = V·Λ, W·A = Λ·W, W = V⁻¹.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Eig {
     /// λ_k, in the order of the Schur form's diagonal (the order the QR leaves them in).
     pub values: Vec<C64>,
@@ -96,6 +100,13 @@ pub fn eig_blocks_no_kappa(a: &Mat, blocks: &[Vec<usize>]) -> Result<(EigBlocks,
 
 /// `eig_blocks` and `eig_blocks_no_kappa`, one implementation.
 fn blocks_by(a: &Mat, blocks: &[Vec<usize>], kappa: bool) -> Result<(EigBlocks, Work), EigError> {
+    eig_blocks_in(a, blocks, EigOptions { kappa, centre: false }, &mut EigScratch::new())
+}
+
+/// `eig_blocks` on the caller's scratch (`eig_in` block by block, the scratch shared by the blocks), each block's
+/// decomposition with `options` (κ₂, a centre of its own). Precondition, guarantee: `eig_blocks`'s. Work: the blocks'
+/// `eig_in` and their copies.
+pub fn eig_blocks_in(a: &Mat, blocks: &[Vec<usize>], options: EigOptions, scratch: &mut EigScratch) -> Result<(EigBlocks, Work), EigError> {
     assert_eq!(a.rows, a.cols, "the eigen-decomposition of a {}x{} matrix", a.rows, a.cols);
     debug_assert!(
         {
@@ -106,15 +117,17 @@ fn blocks_by(a: &Mat, blocks: &[Vec<usize>], kappa: bool) -> Result<(EigBlocks, 
     );
     let mut eigs = Vec::with_capacity(blocks.len());
     let mut work = Work(0.0);
+    let mut block = Mat::default();
     for states in blocks {
         let m = states.len();
-        let mut block = Mat::zeros(m, m);
-        for (i, &s) in states.iter().enumerate() {
-            for (j, &t) in states.iter().enumerate() {
-                block.data[i * m + j] = a[(s, t)];
-            }
+        block.rows = m;
+        block.cols = m;
+        block.data.clear();
+        for &s in states {
+            block.data.extend(states.iter().map(|&t| a[(s, t)]));
         }
-        let (e, w) = general::eig(&block, kappa)?;
+        let mut e = Eig::default();
+        let w = general::eig_in(&block, options, scratch, &mut e)?;
         work += w + Work((m * m) as f64 * crate::work::MOVED);
         eigs.push(e);
     }
