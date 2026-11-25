@@ -144,6 +144,9 @@ pub struct Accounts {
     pub hbar_over_mass: f64,
     /// The longest τ_mem over the path nodes of every model (µs) (spec §6).
     pub memory: f64,
+    /// Whether the node spacing h is too coarse on some path of some model (§11 before §7.4): the selection halves h
+    /// and walks again before it reads the accounts.
+    pub coarse: bool,
     /// Per model its counted work on the paths (the selection's W and doubling read it).
     pub work: Vec<Work>,
 }
@@ -163,6 +166,8 @@ struct PathModel {
     windows: Vec<Option<WalkWindow>>,
     memory: f64,
     work: Work,
+    /// Whether h is too coarse on this path (`slow_set::coarse`): the caller halves h before reading the rest.
+    coarse: bool,
     /// Per node made: its slow set's size (none on the whole sector) and whether it separated; V's ρ_lab per node;
     /// the landings read at the marked nodes.
     slow_at: BTreeMap<usize, (Option<usize>, bool)>,
@@ -349,7 +354,9 @@ fn run_one(paths: &Paths, path: &Path, model: &Model, reference: bool) -> Result
     let mut s = scan(paths, path, model, reference, k, whole, grows(k), 0, Begin::Scout(path.ground.clone()), &landing, None)?;
     // P2: grow P from the earliest unusable window's entry by the cut above it (§9.10 `cut_above`: the same rule over
     // the larger cuts, the majority), the whole sector once P holds every ground-like pair; bounded by their count.
-    while let Some(at) = slow_set::usable(paths, path, &s) {
+    // P2: h first (the discretization's accounts, §11), then the cut.
+    let mut coarse = slow_set::coarse(paths, path, &s);
+    while let Some(at) = if coarse { None } else { slow_set::usable(paths, path, &s) } {
         let old_k = (k, whole);
         if let Some(above) = majority_above(&inputs, k) {
             k = above;
@@ -379,6 +386,7 @@ fn run_one(paths: &Paths, path: &Path, model: &Model, reference: bool) -> Result
                 s = scan(paths, path, model, reference, k, whole, grows(k), 0, Begin::Scout(path.ground.clone()), &landing, None)?;
             }
         }
+        coarse = slow_set::coarse(paths, path, &s);
     }
     work += s.work;
     // P3: the temperature's sweeps on the records.
@@ -399,6 +407,7 @@ fn run_one(paths: &Paths, path: &Path, model: &Model, reference: bool) -> Result
         e_fibre: s.e_fibre,
         windows: Vec::with_capacity(nw),
         memory: s.memory,
+        coarse,
         work,
         slow_at: s.separated.iter().map(|(&i, &sep)| (i, (s.slow_k.get(&i).copied().flatten(), sep))).collect(),
         rho_at: s.reads[V].iter().map(|(i, r)| (*i, r.rho.clone())).collect(),
@@ -563,6 +572,7 @@ pub(crate) fn combine(paths: &Paths, models: &[&Model], walks: Vec<ModelWalk>) -
         escape: 0.0,
         hbar_over_mass: models.first().map(|m| m.scene().hbar_over_mass()).unwrap_or(0.0),
         memory: 0.0,
+        coarse: all.iter().flatten().any(|pm| pm.coarse),
         work: per_model,
     };
     for (pi, pms) in all.iter().enumerate() {

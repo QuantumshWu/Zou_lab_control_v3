@@ -105,9 +105,35 @@ pub(crate) fn usable(paths: &Paths, path: &Path, s: &Scanned) -> Option<Option<u
     None
 }
 
+/// Whether the node spacing h is too coarse for the path (spec 16 §11 with §7.4's order, the coordinator's ruling of
+/// 2026-11-25: the discretization's two accounts are judged before the structure's, and h halved first): in some
+/// window e_steps (V against V_F, first order in the sub-steps) or e_nodes (V, V₂, V₄ by `order_check`, |ΔA|/3 where
+/// asymptotic, |ΔA| otherwise) of this model's own rows past the share. Work: none counted.
+pub(crate) fn coarse(paths: &Paths, path: &Path, s: &Scanned) -> bool {
+    for &win in &paths.windows {
+        let round = window_round(&[&s.reads[N], &s.reads[A], &s.reads[V]], path.start, win);
+        let (Some(v1), Some(v2)) = (window_rows(&s.reads[V], path.start, win), window_rows(&s.reads[V2], path.start, win)) else { continue };
+        let v4 = window_rows(&s.reads[V4], path.start, win);
+        let e_nodes = match &v4 {
+            Some(v4) => v1.iter().zip(&v2).zip(v4).map(|((a, b), c)| match order_check(*a, *b, *c) {
+                Order::Asymptotic => richardson(a - b, 2.0, 2.0).abs(),
+                Order::NotAsymptotic => (a - b).abs(),
+            }).fold(0.0, f64::max),
+            None => row_gap(&v1, &v2),
+        };
+        let e_steps = window_rows(&s.reads[VF], path.start, win).map_or(0.0, |f| row_gap(&v1, &f));
+        let floor = round * v1.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+        if e_nodes.max(e_steps) > share() + floor {
+            return true;
+        }
+    }
+    false
+}
+
 use super::scan::{Check, Scanned};
-use super::site::{A, N, V};
+use super::site::{A, N, V, V2, V4, VF};
 use super::{inside, row_gap, share, window_round, window_rows, Path, Paths};
+use motion_stats::{order_check, richardson, Order};
 
 #[cfg(test)]
 mod tests;

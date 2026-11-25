@@ -382,6 +382,11 @@ pub fn select(
         work += w;
         let (first, w) = paths::combine(&paths, &[&reference, &scout_model], vec![ref_walk.clone(), g_walk.clone()])?;
         work += w;
+        // h halved first where it is too coarse on some path (spec 16 §11 before §7.4), down to the walks' own step.
+        if first.coarse && 0.5 * paths.spacing >= scouted.tau {
+            halvings += 1;
+            continue;
+        }
         // Longer paths where the longest τ_mem asks (spec §6).
         if first.memory.is_finite() && 5.0 * first.memory > length && length < run_length {
             memory = first.memory;
