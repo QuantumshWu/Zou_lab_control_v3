@@ -9,6 +9,7 @@
 //! - kept per slot without its phase: Ĝ_k, a_k and the decay's Γ_k; per channel component L_c⁽ᵏ⁾ and ℓ_c⁽ᵏ⁾ -- the
 //!   amplitudes the neighbours' L̈ differences (`Sector::second_derivative_op`).
 
+use super::gemm;
 use crate::node::Node;
 use motion_core::{Mat, Work, COMPLEX, C64, ELEMENTARY, MOVED};
 
@@ -135,8 +136,8 @@ impl Rates {
     /// (n per nonzero) and L̇†·P (n per nonzero), `COMPLEX`, counted (the coordinator's ruling, round 14).
     pub fn adjoint(&self, o: &Mat) -> (Mat, Work) {
         let n = o.rows;
-        let (go, w1) = Mat::adjoint_mul(&self.gdot, o);
-        let (og, w2) = Mat::mul(o, &self.gdot);
+        let (go, w1) = gemm::adjoint_mul(&self.gdot, o);
+        let (og, w2) = gemm::mul(o, &self.gdot);
         let mut work = w1 + w2;
         let mut out = Mat::zeros(n, n);
         work += out.add_scaled(C64::I, &go);
