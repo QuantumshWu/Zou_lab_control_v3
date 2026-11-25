@@ -11,7 +11,7 @@ fn model(name: &str) -> Model {
     let tweezer = Arc::new(Tweezer::of(scene.clone(), atom.clone()).unwrap().0);
     let p = Retained { states: (0..GROUND).collect() };
     let samples = [[0.1, 0.1, 0.1], [-0.1, 0.1, 0.1], [0.1, -0.1, 0.1], [0.1, 0.1, -0.1]];
-    Model::build(scene, atom, tweezer, p, &samples, None, &|_| 0.0).unwrap().0
+    Model::build(scene, atom, tweezer, p, &samples, None, 2.0, &|_| 0.0).unwrap().0
 }
 
 fn trajectory() -> Trajectory {
@@ -29,7 +29,6 @@ fn windows() -> Reads {
 }
 
 #[test]
-#[ignore = "waits for motion-model::Model::build"]
 fn two_runs_are_bit_for_bit_the_same() {
     let model = model("tweezer-beam");
     let (a, b) = (trajectory().run(&model, 0.1, &[0.35, 1.0, 2.0], &windows()), trajectory().run(&model, 0.1, &[0.35, 1.0, 2.0], &windows()));
@@ -38,7 +37,6 @@ fn two_runs_are_bit_for_bit_the_same() {
 }
 
 #[test]
-#[ignore = "waits for motion-model::Model::build"]
 fn readings_are_bystanders_and_replays_are_bit_equal() {
     let model = model("tweezer-beam");
     let reads = windows();
@@ -52,7 +50,6 @@ fn readings_are_bystanders_and_replays_are_bit_equal() {
 }
 
 #[test]
-#[ignore = "waits for motion-model::Model::build"]
 fn a_replay_on_an_appended_table_keeps_the_old_windows_and_sums_the_new() {
     let model = model("tweezer-beam");
     let (tau, stops) = (0.1, [0.35, 1.0, 2.0]);
@@ -73,7 +70,6 @@ fn a_replay_on_an_appended_table_keeps_the_old_windows_and_sums_the_new() {
 }
 
 #[test]
-#[ignore = "waits for motion-model::Model::build"]
 fn state_at_is_the_direct_run_s_state_bit_for_bit() {
     let model = model("tweezer-beam");
     let tau = 0.1;
@@ -90,3 +86,4 @@ fn state_at_is_the_direct_run_s_state_bit_for_bit() {
     let s: f64 = a.unnormalized().iter().map(|c| c.norm_sqr()).sum();
     assert!((s.ln() - a.log_norm).abs() < 1e-12);
 }
+

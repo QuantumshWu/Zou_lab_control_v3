@@ -136,8 +136,8 @@ pub(crate) struct Context<'m> {
     pub depths: Depths,
     /// The reference state's ground populations (V_ref's weights).
     pub reference: [f64; GROUND],
-    /// Per P state its frame vector (`Scene::frame`).
-    pub frames: Vec<Vec<i32>>,
+    /// Per P state its frame wave vector K_s (rad/µm, `Model::state_waves`), the Doppler frame's K_s·v.
+    pub waves: Vec<Vec3>,
     /// Per beat slot its integer vector and its partner, the slot of the opposite beat.
     pub beats: Vec<(Vec<i32>, Option<usize>)>,
     /// The decomposition's blocks (the split's parts when split, else the structure's exact blocks).
@@ -156,9 +156,7 @@ impl<'m> Context<'m> {
     pub fn of(model: &'m Model, seed: u64, trajectory: u64, state: usize) -> Context<'m> {
         let scene = model.scene();
         let structure = model.structure();
-        // The states' frame vectors come from the model's frame (Floquet::choose after the tweezer's fold); the
-        // model's accessor is being added (impl/INTERFACES.md). Until then the context cannot be made.
-        let frames: Vec<Vec<i32>> = todo!("waits for the model's frame accessor");
+        let waves = model.state_waves().to_vec();
         let coordinates: Vec<Vec<i32>> = structure.beats.iter().map(|b| b.coordinates.clone()).collect();
         let beats = coordinates
             .iter()
@@ -177,7 +175,7 @@ impl<'m> Context<'m> {
             hbar_over_mass: scene.hbar_over_mass(),
             depths: model.depths(),
             reference,
-            frames,
+            waves,
             beats,
             blocks,
             parts,
@@ -305,7 +303,7 @@ impl Step {
         let kp: Vec3 = std::array::from_fn(|a| kh[a] + 0.5 * predicted[a]);
         let v: Vec3 = kp.map(|k| hm * k);
         // The Doppler frame: K_s·v per state, K_k·v per slot.
-        let state_doppler: Vec<f64> = ctx.frames.iter().map(|f| ctx.doppler(f, &kp)).collect();
+        let state_doppler: Vec<f64> = ctx.waves.iter().map(|k| k[0] * v[0] + k[1] * v[1] + k[2] * v[2]).collect();
         let nu: Vec<f64> = (0..slots).map(|k| beats[k] - ctx.beats.get(k).map_or(0.0, |(c, _)| ctx.doppler(c, &kp))).collect();
         work += 10.0 * (n + slots) as f64;
         let to_x = |psi: &[C64], s: f64| -> Vec<C64> { psi.iter().zip(&state_doppler).map(|(c, d)| *c * C64::cis(-d * tau * s)).collect() };
