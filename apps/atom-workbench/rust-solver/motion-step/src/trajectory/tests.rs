@@ -292,3 +292,37 @@ fn state_at_takes_every_grid_point_bit_for_bit() {
         assert_eq!(state.t, t);
     }
 }
+
+/// PGC3D's all-ground model (no tables bought: every node a point fold): one trajectory over 210 µs at τ = 0.474 µs
+/// with checkpoints every 1 µs at most, and 210 `state_at` at the middles of a path's nodes 0.948 µs apart.
+#[cfg(feature = "prof")]
+#[test]
+#[ignore = "profile: run by name with --features prof"]
+fn profile_state_at_on_pgc3d() {
+    let request = native("PGC3D_1ms.json");
+    let atom = Arc::new(Atom::of(&request).unwrap().0);
+    let scene = Arc::new(Scene::of(&request, &atom).unwrap().0);
+    let tweezer = Arc::new(Tweezer::of(scene.clone(), atom.clone()).unwrap().0);
+    let g = (0..GROUND).max_by(|&a, &b| request.initial_density[(a, a)].re.total_cmp(&request.initial_density[(b, b)].re)).unwrap();
+    let (model, _) = Model::build(scene, atom, tweezer, Retained { states: (0..GROUND).collect() }, None, 210.0, &|_, _| 0.0).unwrap();
+    let tau = 0.4741346189956611;
+    let end = 446.0 * tau;
+    let trajectory = Trajectory { start: Start { trajectory: 3, state: g, r: [0.05, 0.0, 0.0], kappa: [1.0, -1.0, 0.5] }, seed: 1, lattice: 2.0 * tau, end, spacing: 1.0 };
+    let t = std::time::Instant::now();
+    let outcome = trajectory.run(&model, tau, &[end], &Reads::default());
+    let run = t.elapsed().as_secs_f64();
+    eprintln!("run {:.3} s, {} steps ({:.1} µs a step), {} checkpoints, fate {:?}", run, outcome.steps, run / outcome.steps as f64 * 1e6, outcome.checkpoints.len(), outcome.fate);
+    let h = 2.0 * tau;
+    let t = std::time::Instant::now();
+    let mut done = 0;
+    for k in 0..210 {
+        let at = (k as f64 + 0.5) * h;
+        if at >= end {
+            break;
+        }
+        trajectory.state_at(&model, &outcome, at).unwrap();
+        done += 1;
+    }
+    let total = t.elapsed().as_secs_f64();
+    eprintln!("state_at: {done} calls, {:.3} s, {:.2} ms a call", total, total / done as f64 * 1e3);
+}
