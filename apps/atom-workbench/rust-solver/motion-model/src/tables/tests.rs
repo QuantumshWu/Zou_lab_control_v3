@@ -40,17 +40,19 @@ fn tables_s2_scale() {
     assert_eq!(s2(&c(1.0, 0.0)), f64::INFINITY);
 }
 
-/// A class's deviation is base·(ρⁿ + laying + ε) with base = ‖R‖·s₂′/(1 − ρ), plus base·r_p‖∇ΔG‖ on gradient
-/// classes only.
+/// A side's deviation is the largest tail base·ρⁿ over the value classes, plus the interpolation booked, plus the
+/// largest ΔG part base·ε_p (base = ‖R‖·s₂′/(1 − ρ)); gradient classes take no part; a NaN is infinite.
 #[test]
-fn tables_class_deviation_parts() {
-    let rate = ClassScale { class: ElementClass::Generator, numerator: 2.0, largest: 1.0 };
-    let grad = ClassScale { class: ElementClass::GeneratorGradient, numerator: 2.0, largest: 1.0 };
+fn tables_side_deviation_parts() {
+    let a = ClassScale { class: ElementClass::Generator, numerator: 2.0, largest: 1.0 };
+    let b = ClassScale { class: ElementClass::Jump, numerator: 1.0, largest: 1.0 };
+    let g = ClassScale { class: ElementClass::GeneratorGradient, numerator: 9.0, largest: 1.0 };
     let base = 3.0 * 2.0 / (1.0 - 0.5);
-    let want = base * (0.25 + 1e-3 + 1e-4);
-    assert!((class_deviation(&rate, 3.0, 0.5, 2, 1e-3, 1e-4, 7e-2) - want).abs() <= 1e-15 * want);
-    let want = base * (0.25 + 1e-3 + 1e-4 + 7e-2);
-    assert!((class_deviation(&grad, 3.0, 0.5, 2, 1e-3, 1e-4, 7e-2) - want).abs() <= 1e-15 * want);
+    let want = base * 0.25 + 1e-3 + base * 1e-4;
+    let got = side_deviation(&[a, b, g], 3.0, 0.5, 2, 1e-3, 1e-4);
+    assert!((got - want).abs() <= 1e-15 * want, "{got} vs {want}");
+    let nan = ClassScale { class: ElementClass::Lift, numerator: f64::NAN, largest: 1.0 };
+    assert_eq!(side_deviation(&[a, nan], 3.0, 0.5, 2, 0.0, 0.0), f64::INFINITY);
     assert!(ElementClass::Lift.is_rate() && !ElementClass::JumpGradient.is_rate());
 }
 
@@ -181,13 +183,14 @@ impl Tabled for Toy {
 }
 
 /// The purchase covers [0, 1] with pieces end to end, chooses a pair of the candidates, and every held piece's
-/// interpolants agree with the exact fixed matrices within the laying share times ‖R‖^{J+1}.
+/// interpolants agree with the exact fixed matrices within the tolerance (the laying share ÷ the samples' largest
+/// base) times ‖R‖^{J+1}.
 #[test]
 fn tables_buy_lays_pieces_within_share() {
     let toy = Toy::new();
     let reach = Reach { kappa_escape: 1.0, boxes: Vec::new() };
     let samples = [[0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [0.0, 1.0, 1.0], [1.0, 0.0, -1.0]];
-    let (plan, work) = buy_with(&toy, reach, &samples).unwrap();
+    let (plan, work) = buy_with(&toy, reach, &samples, 0.05).unwrap();
     let plan = plan.expect("tables bought");
     assert!(work.0 > 0.0);
     let (jr, jf) = plan.record().terms;
@@ -197,7 +200,7 @@ fn tables_buy_lays_pieces_within_share() {
     for w in plan.pieces.windows(2) {
         assert_eq!(w[0].s_hi, w[1].s_lo);
     }
-    let share = plan.record().shares.0;
+    let share = plan.record().shares.0.min(plan.record().shares.1) / plan.measure;
     for p in &plan.pieces {
         let Some(fit) = &p.fit else { continue };
         for k in 0..=8 {
@@ -219,7 +222,7 @@ fn tables_node_within_its_deviation() {
     let toy = Toy::new();
     let reach = Reach { kappa_escape: 1.0, boxes: Vec::new() };
     let samples = [[0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [0.0, 1.0, 1.0], [1.0, 0.0, -1.0]];
-    let plan = buy_with(&toy, reach, &samples).unwrap().0.expect("tables bought");
+    let plan = buy_with(&toy, reach, &samples, 0.05).unwrap().0.expect("tables bought");
     for (r, kz) in [([0.0, 0.0, 0.0], 0.7), ([1.0, 0.5, 0.0], -1.3), ([2.0, 1.0, 0.0], 0.2)] {
         let (node, work) = node_with(&plan, &toy, &r, &[0.0, 0.0, kz], 0.0).expect("a held piece");
         assert_eq!(work, node.work());
@@ -261,7 +264,7 @@ fn tables_buy_without_a_pair_gives_no_tables() {
     let toy = Toy::new();
     let reach = Reach { kappa_escape: 1.0, boxes: Vec::new() };
     let samples = [[0.0, 0.0, 500.0], [0.0, 0.0, -500.0], [0.0, 1.0, 500.0], [1.0, 0.0, -500.0]];
-    let (plan, work) = buy_with(&toy, reach, &samples).unwrap();
+    let (plan, work) = buy_with(&toy, reach, &samples, 0.05).unwrap();
     assert!(plan.is_none());
     assert!(work.0 > 0.0);
 }
