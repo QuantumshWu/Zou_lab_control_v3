@@ -229,7 +229,7 @@ fn model_time_pgc3d_reference() {
 }
 
 /// The old engine's PGC 3D request (`refs/requests/PGC3D_1ms.json`).
-fn pgc3d() -> (Arc<Scene>, Arc<Atom>, Arc<Tweezer>) {
+pub(crate) fn pgc3d() -> (Arc<Scene>, Arc<Atom>, Arc<Tweezer>) {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../motion/refs/requests/PGC3D_1ms.json");
     let mut line: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     if let Some(forms) = line["model"]["motion"]["outsideForms"].as_array_mut() {

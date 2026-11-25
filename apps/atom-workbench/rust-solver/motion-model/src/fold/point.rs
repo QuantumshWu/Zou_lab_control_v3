@@ -237,6 +237,9 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
     // ---- N3–N5 per block
     // r = max over the blocks of ‖V‖·‖W‖·max|D| (‖·‖ as √(‖·‖₁‖·‖∞)): the fold's resolvent size for x_tw (spec §5.2).
     let mut r_fold = 0.0_f64;
+    // Per jump element Σ_m |A_m|, the members' moduli summed (spec §5.10's x_W): bounded per table by
+    // Σ_k′ |φ_k′|·(|Λ_k′|·Σ_m |y_m|)[b, a] (the triangle inequality on F = Λ_k′·y), per direct by its modulus.
+    let mut members_abs = vec![0.0_f64; plan.jump_elements.len()];
     for (xi, blk) in plan.blocks.iter().enumerate() {
         let zs: Vec<usize> = (0..plan.amplitudes.len()).filter(|&z| plan.amplitudes[z].block as usize == xi).collect();
         if zs.is_empty() {
@@ -433,6 +436,17 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
                 }
             }
             work += Work(COMPLEX * (d * nm * (6 + 2 * pg.len())) as f64);
+            // Σ_m |y_m| per (state, column), for the jump tables' member sums.
+            let has_jump = tables.iter().any(|&ti| plan.tables[ti].target == TableTarget::Jump);
+            let mut yabs = vec![0.0_f64; if has_jump { d * cols } else { 0 }];
+            if has_jump {
+                for i in 0..d {
+                    for ai in 0..cols {
+                        yabs[i * cols + ai] = (0..mm).map(|m| { let at = i * nm + ai * mm + m; yr[at].hypot(yim[at]) }).sum();
+                    }
+                }
+                work += Work(4.0 * (d * nm) as f64);
+            }
             stage(10, &mut clock, work, &mut last);
             // F = Λ_k′·YY per table, every column and the five kinds at once; the term is k′ alone (ψ is in F).
             for &ti in tables {
@@ -455,6 +469,19 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
                         cgemm(l, (&yy[kind].0, &yy[kind].1), out, rows, d, cols);
                     }
                     work += Work(COMPLEX * (5 * rows * d * cols) as f64);
+                    if t.target == TableTarget::Jump {
+                        let phi = t.leg.map_or(1.0, |w| buf.phi[plan.legs[w as usize].family as usize][kp].0.abs());
+                        for b in 0..rows {
+                            for ai in 0..cols {
+                                let x: f64 = (0..d).map(|x| l.0[b * d + x].hypot(l.1[b * d + x]) * yabs[x * cols + ai]).sum();
+                                let p = t.place[b * cols + ai];
+                                if p != u32::MAX {
+                                    members_abs[p as usize] += phi * x;
+                                }
+                            }
+                        }
+                        work += Work(4.0 * (rows * d * cols) as f64);
+                    }
                     let base = kp * 2 * padded;
                     for b in 0..rows {
                         for ai in 0..cols {
@@ -584,6 +611,7 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
                 TableTarget::Jump => {
                     let we = plan.photon_weight_at(p, &point);
                     w_most = w_most.max(we);
+                    members_abs[p] += v.abs();
                     node.jump[p] += v.scale(we);
                     for i in 0..3 {
                         node.jump_grad[p][i] += g[i].scale(we);
@@ -614,16 +642,34 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
         _ => node.finish_decay(),
     };
     stage(5, &mut clock, work, &mut last);
-    // ---- N8: the deviation (spec §5.2, §7.2 N8): the span's dropped share and the tweezer's truncation, its direct
-    // part s·Δ_T/most_H and √s·W·Δ_Λ/most_L (the larger) and through the folded blocks ε_tw = x_tw/(1 − x_tw),
-    // x_tw = r·s·Δ_T. The most are the node's largest generator value and jump element (before the decay). (x_W joins
-    // with §5.10's ε_W.)
+    // ---- N8: the deviation (spec §5.2, §5.10, §7.2 N8): the span's dropped share; the tweezer's truncation, its
+    // direct part s·Δ_T/most_H and √s·W·Δ_Λ/most_L (the larger) and through the folded blocks ε_tw = x_tw/(1 − x_tw),
+    // x_tw = r·s·Δ_T; the members' W spread x_W. The most are the node's largest generator value and jump element
+    // (before the decay).
     let (_, tail) = super::truncation_of(&atoms.power_sizes, &atoms.power_coefficients, atoms.radius, atoms.recoil, atoms.terms, point.tweezer_delta);
     let direct_h = if most_h > 0.0 { point.s * tail[0] / most_h } else { 0.0 };
     let direct_l = if most_l > 0.0 { point.s.sqrt() * w_most * tail[1] / most_l } else { 0.0 };
     let x_tw = r_fold * point.s * tail[0];
     let folded = if x_tw < 1.0 { x_tw / (1.0 - x_tw) } else { f64::INFINITY };
-    let x = plan.dropped + direct_h.max(direct_l) + folded;
+    // x_W (spec §5.10): per jump element ε_W·W_e·Σ_m|A_m|/most_L, ε_W = (3/2)X√(1 + X), X its members' spread at κ
+    // (`FoldPlan::member_spread`); an element with X ≥ 1 is not bounded so (the exact W per member is not made here):
+    // +∞.
+    let mut x_w = 0.0_f64;
+    if most_l > 0.0 {
+        for (e, &a) in members_abs.iter().enumerate() {
+            let we = plan.photon_weight_at(e, &point);
+            if a == 0.0 || we == 0.0 {
+                continue;
+            }
+            let spread = plan.member_spread(scene, e, &kappa);
+            let eps = if spread < 1.0 { 1.5 * spread * (1.0 + spread).sqrt() } else { f64::INFINITY };
+            if eps > 0.0 {
+                x_w = x_w.max(eps * we * a / most_l);
+            }
+        }
+        work += Work(8.0 * members_abs.len() as f64);
+    }
+    let x = plan.dropped + direct_h.max(direct_l) + folded + x_w;
     work += Work((2 * (sn2 + node.jump.len())) as f64);
     node.deviation = [x, x];
     node.work = work;

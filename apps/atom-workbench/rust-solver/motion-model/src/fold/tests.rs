@@ -509,3 +509,20 @@ fn fold_dipole_patterns_on_the_lab_axes() {
         }
     }
 }
+
+/// The point fold's x_W (spec §5.10, §7.2 N8): finite and nonnegative on a scene whose jump elements carry several
+/// members (PGC 3D's six cooling beams of one frequency), larger at a larger momentum (the members' Doppler spread
+/// grows with κ), and small at thermal momenta (X ~ v/c).
+#[test]
+fn fold_point_members_weight_spread() {
+    let (scene, atom, tweezer) = crate::model::tests::pgc3d();
+    let (model, _) = crate::model::Model::build(scene, atom, tweezer, ground(), None, 3.0, &|_, _, _| 0.0).unwrap();
+    let making = crate::node::flat::Making::default();
+    let r = [0.05, 0.01, -0.02];
+    let small = model.point_node_flat(r, [0.0, 0.0, 0.0], 0.0, making).unwrap().deviation()[0];
+    let large = model.point_node_flat(r, [30.0, -20.0, 10.0], 0.0, making).unwrap().deviation()[0];
+    eprintln!("X_W deviation at rest {small:.3e}, at κ = (30, −20, 10) {large:.3e}");
+    assert!(small.is_finite() && small >= 0.0 && large.is_finite());
+    assert!(large > small);
+    assert!(large < 1e-3);
+}
