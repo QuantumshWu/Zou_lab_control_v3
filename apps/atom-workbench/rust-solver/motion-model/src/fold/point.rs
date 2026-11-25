@@ -132,7 +132,7 @@ impl Point {
 #[cfg(test)]
 thread_local! {
     /// Per stage (N1–N2, N3, N4, N5, N6, N7) its time and work, the tests' profile.
-    pub(crate) static STAGES: std::cell::RefCell<[(f64, f64); 12]> = const { std::cell::RefCell::new([(0.0, 0.0); 12]) };
+    pub(crate) static STAGES: std::cell::RefCell<[(f64, f64); 20]> = const { std::cell::RefCell::new([(0.0, 0.0); 20]) };
 }
 #[cfg(test)]
 fn stage(k: usize, clock: &mut std::time::Instant, work: Work, last: &mut f64) {
@@ -322,6 +322,12 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
         // Λ per leg sum as split real and imaginary rows (rows × d each basis vector); the unit leg is V.
         let split = |m: &[C64]| -> (Vec<f64>, Vec<f64>) { (m.iter().map(|z| z.re).collect(), m.iter().map(|z| z.im).collect()) };
         let lambda_soa: Vec<(usize, Vec<(Vec<f64>, Vec<f64>)>)> = lambda.iter().map(|(w, l)| (*w, l.iter().map(|x| split(x)).collect())).collect();
+        // |Λ_k′| elementwise per jump leg sum, once per block (x_W's member sums).
+        let lambda_abs: Vec<(usize, Vec<Vec<f64>>)> = lambda_soa
+            .iter()
+            .filter(|(w, _)| plan.legs[*w].channel.is_some())
+            .map(|(w, l)| (*w, l.iter().map(|(re, im)| re.iter().zip(im).map(|(a, b)| a.hypot(*b)).collect()).collect()))
+            .collect();
         let v_soa = split(&vrows);
         let s_soa = split(&s_hat);
         let g_soa: Vec<(usize, (Vec<f64>, Vec<f64>))> = g_hat.iter().map(|(a, g)| (*a, split(g))).collect();
@@ -379,8 +385,10 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
                     }
                 }
             }
+            stage(12, &mut clock, work, &mut last);
             let mut what = (vec![0.0; d * 4 * nm], vec![0.0; d * 4 * nm]);
             cgemm(&w_soa, (&xr, &xi_), &mut what, d, d, 4 * nm);
+            stage(13, &mut clock, work, &mut last);
             // D per (a, m) and y = D ∘ ŵ.
             let (mut yr, mut yim) = (vec![0.0; d * nm], vec![0.0; d * nm]);
             for ai in 0..cols {
@@ -436,6 +444,7 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
                 }
             }
             work += Work(COMPLEX * (d * nm * (6 + 2 * pg.len())) as f64);
+            stage(10, &mut clock, work, &mut last);
             // Σ_m |y_m| per (state, column), for the jump tables' member sums.
             let has_jump = tables.iter().any(|&ti| plan.tables[ti].target == TableTarget::Jump);
             let mut yabs = vec![0.0_f64; if has_jump { d * cols } else { 0 }];
@@ -447,7 +456,7 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
                 }
                 work += Work(4.0 * (d * nm) as f64);
             }
-            stage(10, &mut clock, work, &mut last);
+            stage(14, &mut clock, work, &mut last);
             // F = Λ_k′·YY per table, every column and the five kinds at once; the term is k′ alone (ψ is in F).
             for &ti in tables {
                 let t = &plan.tables[ti];
@@ -469,11 +478,13 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
                         cgemm(l, (&yy[kind].0, &yy[kind].1), out, rows, d, cols);
                     }
                     work += Work(COMPLEX * (5 * rows * d * cols) as f64);
+                    stage(11, &mut clock, work, &mut last);
                     if t.target == TableTarget::Jump {
                         let phi = t.leg.map_or(1.0, |w| buf.phi[plan.legs[w as usize].family as usize][kp].0.abs());
+                        let la = &lambda_abs.iter().find(|x| Some(x.0 as u32) == t.leg).expect("a jump leg's moduli").1[kp];
                         for b in 0..rows {
                             for ai in 0..cols {
-                                let x: f64 = (0..d).map(|x| l.0[b * d + x].hypot(l.1[b * d + x]) * yabs[x * cols + ai]).sum();
+                                let x: f64 = (0..d).map(|x| la[b * d + x] * yabs[x * cols + ai]).sum();
                                 let p = t.place[b * cols + ai];
                                 if p != u32::MAX {
                                     members_abs[p as usize] += phi * x;
@@ -482,6 +493,7 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
                         }
                         work += Work(4.0 * (rows * d * cols) as f64);
                     }
+                    stage(15, &mut clock, work, &mut last);
                     let base = kp * 2 * padded;
                     for b in 0..rows {
                         for ai in 0..cols {
@@ -499,7 +511,7 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
                     }
                 }
             }
-            stage(11, &mut clock, work, &mut last);
+            stage(17, &mut clock, work, &mut last);
         }
     }
     stage(3, &mut clock, work, &mut last);
@@ -535,6 +547,8 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
     // ---- N7: the write
     let half = 0.5;
     let mut w_most = 0.0_f64;
+    // W_e per jump element at the point (`photon_weight_at`), once: the write and N8's x_W read it.
+    let weights: Vec<f64> = (0..plan.jump_elements.len()).map(|e| plan.photon_weight_at(e, &point)).collect();
     for t in &plan.tables {
         let s = &plan.segments[t.segment as usize];
         if !wanted(s) {
@@ -562,7 +576,7 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
                     }
                 }
                 TableTarget::Jump => {
-                    let we = plan.photon_weight_at(p, &point);
+                    let we = weights[p];
                     w_most = w_most.max(we);
                     node.jump[p] += v.scale(we);
                     for i in 0..3 {
@@ -609,7 +623,7 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
             let p = place as usize;
             match dct.target {
                 TableTarget::Jump => {
-                    let we = plan.photon_weight_at(p, &point);
+                    let we = weights[p];
                     w_most = w_most.max(we);
                     members_abs[p] += v.abs();
                     node.jump[p] += v.scale(we);
@@ -657,8 +671,11 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
     let mut x_w = 0.0_f64;
     if most_l > 0.0 {
         for (e, &a) in members_abs.iter().enumerate() {
-            let we = plan.photon_weight_at(e, &point);
-            if a == 0.0 || we == 0.0 {
+            if a == 0.0 {
+                continue;
+            }
+            let we = weights[e];
+            if we == 0.0 {
                 continue;
             }
             let spread = plan.member_spread(e, &kappa);
@@ -672,6 +689,7 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
     let x = plan.dropped + direct_h.max(direct_l) + folded + x_w;
     work += Work((2 * (sn2 + node.jump.len())) as f64);
     node.deviation = [x, x];
+    stage(16, &mut clock, work, &mut last);
     node.work = work;
     Ok(work)
 }
