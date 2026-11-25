@@ -30,7 +30,7 @@ fn the_first_rung_is_never_past_the_edge_nor_above_half_the_run() {
     let stability = Stability { omega: 0.6, kick_curvature: 0.0 };
     let l = ladder(1041.9, f64::INFINITY, &stability).unwrap();
     let tau = l.rungs[l.first];
-    assert!(stable(1041.9 / 2.0, &stability), "the periodic test passes past the edge");
+    assert!(!stable(1041.9 / 2.0, &stability), "past the first turn the test fails");
     assert!(tau <= 1041.9 / 2.0 && 2.0 * tau * 0.6 < std::f64::consts::PI, "{tau}");
     assert!(inside(tau, &stability) && inside(2.0 * tau, &stability));
     let n = (1041.9 / (2.0 * tau)).round();
