@@ -95,6 +95,9 @@ pub trait Walks {
     fn state_at(&self, run: &(Trajectory, Outcome), t: f64) -> Result<WalkState, String>;
     /// The work per µs of a short scout of `candidate` at its own first-level step (`17_select.md` §4 step 3).
     fn scout_cost(&mut self, candidate: &Model) -> Result<(f64, Work), String>;
+    /// The work per µs of `candidate` at the ladder's first rung, the longest step its own scout may stand at (the
+    /// prototype's `price(model, first)`, solve.rs l.3152–3160, l.3250–3260): the price its W's lower end is read at.
+    fn first_rung_cost(&mut self, candidate: &Model) -> Result<(f64, Work), String>;
 }
 
 /// The floors of the targets (`01_principles.md` §2), computed by the solve from the scout (the photons' mean k²
@@ -478,9 +481,11 @@ pub fn select(
                     w_us
                 })
             };
+            let own = nominations[k].p == scouted.p;
             match per_us {
                 Ok(per_us) => {
-                    let w = work_of(&a.looks, per_us * run_length, false);
+                    let w = work_of(&a.looks, per_us * run_length, false)
+                        + if own { 0.0 } else { overhead(per_us, run_length, scouted.runs.len()) };
                     if let Some(r) = record.iter_mut().find(|r| r.0 == nominations[k]) {
                         r.2 = Work(w);
                     }
@@ -493,9 +498,27 @@ pub fn select(
                     failures.push((nominations[k].p.clone(), reason));
                 }
             }
-            for (j, c) in nominations.iter().enumerate().skip(k + 1) {
+            // No nominee can cost less where the scouted model's own least W is no less than the least found (the
+            // premise at `least_w`); each later one is judged while its own least W stands below the least found.
+            let scouts = scouted.runs.len();
+            let floor = walks.first_rung_cost(&scout_model).map(|(price, w)| {
+                work += w;
+                least_w(price, run_length, scouts)
+            });
+            let above: &[Candidate] = match floor {
+                Ok(f) if f < chosen.as_ref().map_or(f64::INFINITY, |x| x.2) => &nominations[k + 1..],
+                Ok(_) => &[],
+                Err(reason) => {
+                    failures.push((scouted.p.clone(), reason));
+                    &[]
+                }
+            };
+            for (j, c) in above.iter().enumerate().map(|(j, c)| (j + k + 1, c)) {
                 let best = chosen.as_ref().map_or(f64::INFINITY, |x| x.2);
-                let low = build(&c.p).and_then(|model| lower_work(&model, &scout_model, &paths, per_us_t));
+                let low = build(&c.p).and_then(|model| walks.first_rung_cost(&model)).map(|(price, w)| {
+                    work += w;
+                    least_w(price, run_length, scouts)
+                });
                 let low = match low {
                     Ok(low) => low,
                     Err(reason) => {
@@ -520,7 +543,7 @@ pub fn select(
                     match walks.scout_cost(&b.model) {
                         Ok((w_us, w)) => {
                             work += w;
-                            wb = work_of(&b.looks, w_us * run_length, false);
+                            wb = work_of(&b.looks, w_us * run_length, false) + overhead(w_us, run_length, scouts);
                         }
                         Err(reason) => {
                             b.verdict = Judgement::Incomplete;
@@ -562,14 +585,21 @@ struct Assessed {
     per_trajectory: f64,
 }
 
-/// A candidate's W lower end before it is walked (spec §4 step 3: no model error, at the first level): G's work per
-/// trajectory scaled by one point node's work of the candidate against G's, at the first path's first node.
-fn lower_work(candidate: &Model, g: &Model, paths: &paths::Paths, g_per_trajectory: f64) -> Result<f64, String> {
-    let Some(&(t, r, k)) = paths.set.paths.first().and_then(|p| p.nodes.first()) else { return Ok(0.0) };
-    let c = candidate.point_node(&r, &k, t)?.work().0;
-    let gw = g.point_node(&r, &k, t)?.work().0.max(f64::MIN_POSITIVE);
-    // With no model error N ∝ (zε)²/ε² = z² (`work_of` at A = 0).
-    Ok(CONFIDENCE * CONFIDENCE * g_per_trajectory * c / gw)
+/// A candidate's W lower end (the prototype's "least W", solve.rs l.484–489, l.3152–3160, l.3250–3260): at no model
+/// error -- need₀ = z² in `work_of`'s measure --, at its price a µs at the ladder's first rung, over the run, with the
+/// scout's and the pilot's again on it (`overhead`). Its premise, the prototype's own words: "A model with more states
+/// works no less a µs at the same step than the pilot's (its states more): at the ladder's first rung -- the longest
+/// its own scout may stand at --, at no model error, its pilot again, its W is no less than that bound."
+fn least_w(price: f64, length: f64, scouts: usize) -> f64 {
+    CONFIDENCE * CONFIDENCE * price * length + overhead(price, length, scouts)
+}
+
+/// The scout's and the pilot's again on a model not the scouted one, at its price a µs (the prototype's `again` and
+/// `scout_of`, solve.rs l.2993, l.3260: 1.5 × the pilot's trajectories -- the scout's groups × GROUP -- and 1.5 × the
+/// scout's, over the run; two levels, the companion's at most half the run level's work).
+fn overhead(price: f64, length: f64, scouts: usize) -> f64 {
+    let pilot = (scouts * motion_core::units::GROUP) as f64;
+    1.5 * pilot * price * length + 1.5 * scouts as f64 * price * length
 }
 
 #[cfg(test)]
