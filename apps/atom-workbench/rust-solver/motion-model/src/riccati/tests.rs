@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::blocks::{decompose, ground_locals, refine_ground};
-use crate::node::{Channel, ChannelPart, Node};
+use crate::node::{Channel, ChannelPart, Class, LegacyNode, Node};
 use motion_core::{eig, Mat, C64};
 
 const N: usize = 10;
@@ -426,7 +426,7 @@ fn fast_noise_is_the_fast_resolvent_of_the_probes() {
 /// on H (within the blocks) and on the channels. Ĝ per slot through `set_decay`.
 fn node(t: f64) -> Node {
     let (h, channels, _) = model();
-    let mut node = Node::empty([0.0; 3], [0.0; 3], t, N, vec![0.0, 7.0], 32);
+    let mut node = LegacyNode::empty([0.0; 3], [0.0; 3], t, N, vec![0.0, 7.0], 32);
     let r0 = node.elements_of(0);
     node.elements[r0].copy_from_slice(&h.data);
     let r1 = node.elements_of(1);
@@ -478,15 +478,15 @@ fn node(t: f64) -> Node {
         (0, 1) => Some(1),
         _ => None,
     });
-    node
+    Node::from_legacy(&node, Class { wave_number: 0.0, spread: 0.0, absorbed: 0.0 })
 }
 
 /// The node's Ĝ(t) and channels at (t, x·v): its slots composed, the gradients times x along v, the decay moving
 /// with the channels.
 fn composed(node: &Node, t: f64, x: f64, v: [f64; 3]) -> (Mat, Vec<Mat>) {
     let mut g = Mat::zeros(N, N);
-    for (k, &w) in node.beats().iter().enumerate() {
-        let ph = C64::cis(-w * t);
+    for (k, w) in node.beats().iter().enumerate() {
+        let ph = C64::cis(-w.value * t);
         for idx in 0..N * N {
             let mut e = node.generator(k)[idx];
             for i in 0..3 {
@@ -501,7 +501,7 @@ fn composed(node: &Node, t: f64, x: f64, v: [f64; 3]) -> (Mat, Vec<Mat>) {
         // slots: −(i/2)·(Γ(t, x) − Γ(t, 0)) of the composed channels.
         let (mut l, mut l0) = (Mat::zeros(N, N), Mat::zeros(N, N));
         for part in &ch.components {
-            let ph = C64::cis(-node.beats()[part.slot] * t);
+            let ph = C64::cis(-node.beats()[part.slot].value * t);
             let mut p = part.value.clone();
             l0.add_scaled(ph, &p);
             for i in 0..3 {
@@ -711,7 +711,7 @@ fn at(m: &[Mat; 3], tau: f64) -> Mat {
 }
 
 fn poly_node(p: &Poly, tau: f64) -> Node {
-    let mut node = Node::empty([tau, 0.0, 0.0], [0.0; 3], tau, N, vec![0.0, 7.0], 32);
+    let mut node = LegacyNode::empty([tau, 0.0, 0.0], [0.0; 3], tau, N, vec![0.0, 7.0], 32);
     for k in 0..2 {
         let r = node.elements_of(k);
         node.elements[r].copy_from_slice(&at(&p.h[k], tau).data);
@@ -736,7 +736,7 @@ fn poly_node(p: &Poly, tau: f64) -> Node {
         (0, 1) => Some(1),
         _ => None,
     });
-    node
+    Node::from_legacy(&node, Class { wave_number: 0.0, spread: 0.0, absorbed: 0.0 })
 }
 
 #[test]
@@ -751,8 +751,8 @@ fn second_derivative_is_exact_on_quadratic_amplitudes_with_a_beating_decay() {
     // The sector at t on the composed generator.
     let (_, _, blocks) = model();
     let mut g = Mat::zeros(N, N);
-    for (k, &w) in n0.beats().iter().enumerate() {
-        g.add_scaled(C64::cis(-w * t), &Mat { rows: N, cols: N, data: n0.generator(k).to_vec() });
+    for (k, w) in n0.beats().iter().enumerate() {
+        g.add_scaled(C64::cis(-w.value * t), &Mat { rows: N, cols: N, data: n0.generator(k).to_vec() });
     }
     let (be, _) = decompose(&g, &blocks).unwrap();
     let (s, _) = Sector::of(&n0, &be, t).unwrap();
@@ -865,7 +865,7 @@ fn measure_pgc3d_node() {
     let v = [0.1, 0.0, 0.0];
     let kappa = [v[0] / hm, 0.0, 0.0];
     let dt = 0.25;
-    let mk = |t: f64| model.point_node(&[0.13 + v[0] * t, -0.07, 0.04], &kappa, t).expect("the node");
+    let mk = |t: f64| model.point_node([0.13 + v[0] * t, -0.07, 0.04], kappa, t, crate::Making::default()).expect("the node");
     let (nm, n0, np) = (mk(-dt), mk(0.0), mk(dt));
     let n = n0.dimension();
     let blocks = model.structure().blocks.clone();

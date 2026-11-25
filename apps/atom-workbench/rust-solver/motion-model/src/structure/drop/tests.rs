@@ -5,10 +5,10 @@ use super::*;
 /// `distance`'s guarantee: ½(e^{2YT} − 1), with its small-argument digits, zero for nothing dropped.
 #[test]
 fn drop_distance_is_the_trace_bound() {
-    let b = DropBound { prefix: vec![0], y: 0.25 };
+    let b = DropBound { prefix: vec![0], y: 0.25, ..DropBound::default() };
     assert!((b.distance(2.0) - 0.5 * (1.0f64.exp() - 1.0)).abs() <= 4.0 * f64::EPSILON);
     assert_eq!(DropBound::default().distance(10.0), 0.0);
-    let tiny = DropBound { prefix: vec![0], y: 1e-12 };
+    let tiny = DropBound { prefix: vec![0], y: 1e-12, ..DropBound::default() };
     assert!((tiny.distance(1.0) / 1e-12 - 1.0).abs() < 1e-11);
 }
 

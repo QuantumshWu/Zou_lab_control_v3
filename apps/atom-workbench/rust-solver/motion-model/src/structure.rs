@@ -27,12 +27,18 @@
 //! those whose fold coordinates are all zero.
 
 mod drop;
+mod drop_plan;
 mod judge;
+mod layout;
+mod of_plan;
 
-pub use drop::DropBound;
+pub use drop::{factor, Account, DropBound, DropCandidate};
+pub use drop_plan::sup_norms_plan;
+#[allow(unused_imports)]
+pub(crate) use layout::{layout_of, layout_of_plan, LayoutSplit};
 pub(crate) use drop::least_work_measure;
 
-use crate::fold::Draft;
+use crate::fold::{Draft, FoldPlan};
 use std::sync::Arc;
 use motion_core::units::rounding;
 use motion_core::C64;
@@ -93,10 +99,20 @@ pub struct Structure {
     /// The drop tier's choice and its bound.
     pub dropped_bound: DropBound,
     pub frame: Frame,
-    /// The fold's draft with the output side's zeros masked (crate-internal; `Rs::of` reads it).
-    pub(crate) draft: Arc<Draft>,
+    /// The old path's fold draft with the output side's zeros masked (crate-internal; `Rs::of` reads it); None on
+    /// the new path's structure (`of_plan`).
+    pub(crate) draft: Option<Arc<Draft>>,
+    /// The fold's plan the structure was judged on (B8/B12; spec §1 `plan`); None on the old path's structure.
+    pub plan: Option<Arc<FoldPlan>>,
     /// ħ/m (µm²/µs), the scene's.
     pub(crate) hbar_over_mass: f64,
+}
+
+impl Structure {
+    /// The old path's draft. Precondition: a structure of `Structure::of`.
+    pub(crate) fn draft(&self) -> &Draft {
+        self.draft.as_deref().expect("the old path's draft")
+    }
 }
 
 /// The one structural-zero judgement on a fixed matrix's element (spec §2; judgement "结构零"): zero iff

@@ -18,7 +18,7 @@
 use super::legs::{Coef, Point};
 use super::plan::{Output, Run};
 use super::Rs;
-use crate::node::{Channel, ChannelPart, Node};
+use crate::node::{Channel, ChannelPart, LegacyNode as Node};
 use crate::tables::{ClassInterpolation, ClassScale, ElementClass, FixedSource, Terms};
 use motion_atom::{photon_weight, STATES};
 use motion_core::{Mat, Work, C64, COMPLEX, ELEMENTARY};
