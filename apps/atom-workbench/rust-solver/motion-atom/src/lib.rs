@@ -18,4 +18,4 @@ pub mod testing;
 pub use atom::{photon_weight, Atom, Cluster, Symmetry};
 pub use field::{Amplitude, Field, FieldValue, Light};
 pub use request::{Beam, Level, Manifold, OutsideForm, Request, Transition, GROUND, STATES};
-pub use scene::{Coupling, Depths, Loss, Quadratic, Scene, Trap};
+pub use scene::{Coupling, Depths, Floquet, Loss, Quadratic, Scene, Trap};

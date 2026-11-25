@@ -31,7 +31,7 @@ pub use trap::Trap;
 
 use crate::atom::Atom;
 use crate::field::Light;
-use crate::request::{Request, GROUND};
+use crate::request::{OutsideForm, Request, GROUND};
 use motion_core::{Mat, Mat3, Vec3, Work};
 
 /// The tweezer fold's light shift of every ground state at unit intensity (rad/µs), `Tweezer::still`
@@ -74,6 +74,38 @@ pub struct Coupling {
     pub frequency: Vec<i32>,
 }
 
+/// The floquet frame (spec `12_structure_fold.md` §4), built as `motion/src/floquet/frame.rs` builds it (the frame's
+/// choice: the strong couplings static, α from pairs of the strong ones on one ground level, β per level from its
+/// strongest coupling, a Raman pair's second order where it is the stronger, each state then settled on the lattice point
+/// nearest its energy along φ). Everything in it is exact integers: the model reads an element b ← a on a component of
+/// key c as fast by n = n_c − n_b + n_a (`Floquet::fast`), and its beat from the frame vectors.
+///
+/// The coordinates are the scene's generators (`Scene::generators`: one per beam, then the carrier ν) and, last, the
+/// frame's own rate α where the frame has one (`Floquet::alpha`); a coupling's frequency vector (`Coupling::frequency`)
+/// reads as one over these coordinates with a zero α component.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Floquet {
+    /// θ_s for every model state (`STATES` of them, the basis order): one integer component per coordinate.
+    pub states: Vec<Vec<i32>>,
+    /// Per coordinate (each generator, then α if present) its fast coordinates (n_φ, n_tw): n_φ the ground hyperfine
+    /// φ's count, n_tw the tweezer's photons. Exact integers.
+    pub coordinates: Vec<[i32; 2]>,
+    /// Per coordinate its rest-frame value (rad/µs): the generators' `Scene::frequency` of their unit vectors, then α.
+    pub values: Vec<f64>,
+    /// Whether the last coordinate is the frame's rate α (a frame with fewer than two strong couplings on one ground
+    /// level has none).
+    pub alpha: bool,
+}
+
+impl Floquet {
+    /// The fast part (n_φ, n_tw) of an integer vector over the coordinates, Σ_g c_g·coordinates_g; a vector shorter than
+    /// the coordinates (a coupling's, without α) is read with zeros beyond its end. Guarantee: exact (integer sums).
+    /// Work: none counted (integer bookkeeping).
+    pub fn fast(&self, vector: &[i32]) -> [i32; 2] {
+        todo!()
+    }
+}
+
 /// The scene: every term of H(r, t) (spec §4.1).
 #[derive(Clone, Debug)]
 pub struct Scene {
@@ -81,8 +113,10 @@ pub struct Scene {
     bare: Mat,
     /// Every coupling term, co-rotating per beam, then the tweezer's counter-rotating one.
     couplings: Vec<Coupling>,
-    /// Per state its frame's integer frequency vector.
-    frame: Vec<Vec<i32>>,
+    /// The floquet frame: every state's frame vector and every coordinate's fast part.
+    frame: Floquet,
+    /// One outside form per distinct frequency, as the request gives it.
+    outside_forms: Vec<OutsideForm>,
     /// The generators' frequencies at rest (rad/µs), one per beam, then the carrier ν.
     generators: Vec<f64>,
     /// Per generator its wave vector (rad/µm) (zero for the carrier).
@@ -111,8 +145,14 @@ impl Scene {
     pub fn outside(&self, r: &Vec3) -> (Mat, [Mat; 3], Work) {
         todo!()
     }
-    /// Per state its frame's integer frequency vector.
-    pub fn frame(&self) -> &[Vec<i32>] {
+    /// The floquet frame (`Floquet`): every state's frame vector θ_s and every coordinate's fast part (n_φ, n_tw), exact
+    /// integers. Made once with the scene.
+    pub fn frame(&self) -> &Floquet {
+        todo!()
+    }
+    /// The outside forms, one per distinct frequency of the beams, as the request gives them: the 9 fixed matrices O_i
+    /// of each (the zero tier judges on them, `12_structure_fold.md` §2).
+    pub fn outside_forms(&self) -> &[OutsideForm] {
         todo!()
     }
     /// The number of frequency generators: one per beam and the carrier.
