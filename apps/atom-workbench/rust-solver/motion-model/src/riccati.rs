@@ -35,6 +35,7 @@
 //!
 //! **K_f** (§8): `fast_noise` from (X, Y, Λ_F) in closed form (`14_step.md` §7 step 5).
 
+mod gemm;
 mod iterate;
 mod kron;
 mod rates;
@@ -273,10 +274,10 @@ pub fn fold_slow(sector: &Sector, p: &[usize]) -> Result<(Fold, Work), Unseparat
     work += Work((DIVISION + 2.0 * COMPLEX) * (q * s) as f64);
     let map = |x: &[C64]| -> (Vec<C64>, Mat, Work) {
         let xm = Mat { rows: q, cols: s, data: x.to_vec() };
-        let (mut wm, mut w) = Mat::mul(&c_f, &xm);
+        let (mut wm, mut w) = gemm::mul(&c_f, &xm);
         w += wm.add_scaled(C64::ONE, &c_s);
         let (zs, zf, w1) = basis.land_parts(&wm, p, &f);
-        let (xz, w2) = Mat::mul(&xm, &zs);
+        let (xz, w2) = gemm::mul(&xm, &zs);
         let next = xz.data.iter().zip(&zf.data).zip(&den).map(|((a, b), r)| (*a - *b) * *r).collect();
         (next, zs, w + w1 + w2 + Work(2.0 * COMPLEX * (q * s) as f64))
     };
@@ -327,10 +328,10 @@ pub fn solve_s(fold: &Fold, rhs: &Mat, scale: f64) -> Result<(Solved, Work), Uns
     // N(Y) = (B·C_F·Y)_F − X·(B·C_F·Y)_S − Y·Z_S; its (B·C_F·Y)_S handed back beside.
     let jacobi = |y: &[C64]| -> (Vec<C64>, Mat, Work) {
         let ym = Mat { rows: q, cols: s, data: y.to_vec() };
-        let (u, mut w) = Mat::mul(&fold.c_f, &ym);
+        let (u, mut w) = gemm::mul(&fold.c_f, &ym);
         let (ns, nf, w1) = fold.basis.land_parts(&u, &fold.p, &fold.f);
-        let (xn, w3) = Mat::mul(&fold.x, &ns);
-        let (yz, w4) = Mat::mul(&ym, &fold.z_s);
+        let (xn, w3) = gemm::mul(&fold.x, &ns);
+        let (yz, w4) = gemm::mul(&ym, &fold.z_s);
         w += w1 + w3 + w4;
         let next = (0..q * s).map(|k| (rhs.data[k] - (nf.data[k] - xn.data[k] - yz.data[k])) * fold.den[k]).collect();
         (next, ns, w + Work((COMPLEX + 3.0 * MOVED) * (q * s) as f64))
@@ -369,7 +370,7 @@ pub fn dual(fold: &Fold) -> Result<(Dual, Work), Unseparated> {
     };
     let (b_s, c_s, c_f, f) = (&fold.b_s, &fold.c_s, &fold.c_f, &fold.f);
     let fibre = |y: &Mat, work: &mut Work| -> Mat {
-        let (mut vm, w) = Mat::mul(c_s, y);
+        let (mut vm, w) = gemm::mul(c_s, y);
         *work += w;
         *work += vm.add_scaled(C64::ONE, c_f);
         vm
@@ -381,18 +382,18 @@ pub fn dual(fold: &Fold) -> Result<(Dual, Work), Unseparated> {
         let (yb, w1) = basis.land_t(&ym, f);
         let mut lead = b_s.clone();
         let w2 = lead.add_scaled(-C64::ONE, &yb);
-        let (top, w3) = Mat::mul(&lead, &vm);
+        let (top, w3) = gemm::mul(&lead, &vm);
         let next = (0..s * q).map(|k| top.data[k] * den[(k % q) * s + k / q]).collect();
         (next, vm, w + w1 + w2 + w3 + Work(COMPLEX * (q * s) as f64))
     };
-    let (top, w) = Mat::mul(b_s, c_f);
+    let (top, w) = gemm::mul(b_s, c_f);
     work += w;
     let first: Vec<C64> = (0..s * q).map(|k| top.data[k] * den[(k % q) * s + k / q]).collect();
     work += Work(COMPLEX * (q * s) as f64);
     let dualled = fixed_point(first, d, 2, &mut work, map).ok_or(Unseparated { what: Stage::Dual })?;
     let y = Mat { rows: s, cols: q, data: dualled.x };
     let vm = dualled.aux;
-    let (bsv, w) = Mat::mul(b_s, &vm);
+    let (bsv, w) = gemm::mul(b_s, &vm);
     work += w;
     let (input, made) = (frobenius(&bsv.data), frobenius(&y.data));
     let scale = frobenius(&b_s.data) * frobenius(&vm.data);
@@ -490,7 +491,7 @@ pub fn fast_noise_places(fold: &Fold, dual: &Dual, f: &[Vec<C64>; 3]) -> Result<
         }
     }
     let yt = transpose(&dual.y);
-    let (ytf, w) = Mat::mul(&yt, &fp);
+    let (ytf, w) = gemm::mul(&yt, &fp);
     work += w;
     work += fq.add_scaled(C64::ONE, &ytf);
     // w = (−Λ_F)⁻ᵀ·rhs = −Λ_F⁻ᵀ·rhs.
@@ -501,22 +502,22 @@ pub fn fast_noise_places(fold: &Fold, dual: &Dual, f: &[Vec<C64>; 3]) -> Result<
     }
     // k_Q = w + Yᵀ(I − YX)⁻ᵀXᵀw; k_P = −Xᵀk_Q.
     let xt = transpose(&fold.x);
-    let (yx, w) = Mat::mul(&dual.y, &fold.x);
+    let (yx, w) = gemm::mul(&dual.y, &fold.x);
     work += w;
     let mut small = Mat::identity(s);
     work += small.add_scaled(-C64::ONE, &yx);
     let small = transpose(&small);
     let (lu_s, w) = Lu::factor(&small).map_err(|_| Unseparated { what: Stage::Solve })?;
     work += w;
-    let (xtw, w) = Mat::mul(&xt, &wv);
+    let (xtw, w) = gemm::mul(&xt, &wv);
     work += w;
     let (z, w) = lu_s.solve(&xtw);
     work += w;
-    let (ytz, w) = Mat::mul(&yt, &z);
+    let (ytz, w) = gemm::mul(&yt, &z);
     work += w;
     let mut kq = wv;
     work += kq.add_scaled(C64::ONE, &ytz);
-    let (mut kp, w) = Mat::mul(&xt, &kq);
+    let (mut kp, w) = gemm::mul(&xt, &kq);
     work += w;
     for v in kp.data.iter_mut() {
         *v = -*v;
@@ -579,8 +580,8 @@ fn transpose(m: &Mat) -> Mat {
 /// The reading's row vector f_(ab) = (V†OV)_ba on a basis (`Sector::functional`'s body, shared with `fast_noise`).
 fn functional_of(basis: &Basis, o: &Mat) -> (Vec<C64>, Work) {
     let n = basis.n;
-    let (vo, w1) = Mat::adjoint_mul(&basis.v, o);
-    let (m, w2) = Mat::mul(&vo, &basis.v);
+    let (vo, w1) = gemm::adjoint_mul(&basis.v, o);
+    let (m, w2) = gemm::mul(&vo, &basis.v);
     let f = basis.full.iter().map(|&k| m[(k % n, k / n)]).collect();
     (f, w1 + w2 + Work(MOVED * basis.full.len() as f64))
 }
@@ -595,8 +596,8 @@ fn operator_of(basis: &Basis, f: &[C64]) -> (Mat, Work) {
     for (&k, x) in basis.full.iter().zip(f) {
         ft[(k % n, k / n)] = *x;
     }
-    let (wf, w1) = Mat::adjoint_mul(&basis.w, &ft);
-    let (o, w2) = Mat::mul(&wf, &basis.w);
+    let (wf, w1) = gemm::adjoint_mul(&basis.w, &ft);
+    let (o, w2) = gemm::mul(&wf, &basis.w);
     (o, w1 + w2 + Work(MOVED * (n * n) as f64))
 }
 

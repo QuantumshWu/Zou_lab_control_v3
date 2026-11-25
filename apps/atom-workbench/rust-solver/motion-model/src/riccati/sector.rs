@@ -16,6 +16,7 @@
 //!   B (d × r), B_(ab),(ij) = W_ai·W_bj*, takes it to the dressed places -- the Kronecker form of W's ground columns,
 //!   never stored dense (`kron.rs`).
 
+use super::gemm;
 use super::rates::Rates;
 use super::rates::{pattern, Part};
 use super::{Basis, Sector, Spectrum};
@@ -274,8 +275,8 @@ impl Sector {
     /// Guarantee: `unembed(embed(ρ))` = ρ to n·u·κ₂(V)² for ρ in the sector (its blocks' entries on member pairs).
     /// Work: two n × n × n products.
     pub fn embed(&self, rho: &Mat) -> (Vec<C64>, Work) {
-        let (wr, w1) = Mat::mul(&self.basis.w, rho);
-        let (out, w2) = Mat::mul(&wr, &self.basis.w.adjoint());
+        let (wr, w1) = gemm::mul(&self.basis.w, rho);
+        let (out, w2) = gemm::mul(&wr, &self.basis.w.adjoint());
         (self.basis.gather(&out.data), w1 + w2 + Work(MOVED * self.dimension as f64))
     }
 
@@ -284,8 +285,8 @@ impl Sector {
     pub fn unembed(&self, v: &[C64]) -> (Mat, Work) {
         let n = self.basis.n;
         let sigma = Mat { rows: n, cols: n, data: self.basis.scatter(v) };
-        let (vs, w1) = Mat::mul(&self.basis.v, &sigma);
-        let (out, w2) = Mat::mul(&vs, &self.basis.v.adjoint());
+        let (vs, w1) = gemm::mul(&self.basis.v, &sigma);
+        let (out, w2) = gemm::mul(&vs, &self.basis.v.adjoint());
         (out, w1 + w2 + Work(2.0 * MOVED * (n * n) as f64))
     }
 
@@ -459,8 +460,8 @@ impl Sector {
                     mx[(i, j)] = C64::new(z.im, -z.re);
                 }
             }
-            let (wm, w1) = Mat::mul(&wx, &mx);
-            let (a, w2) = Mat::mul(&wm, &vx);
+            let (wm, w1) = gemm::mul(&wx, &mx);
+            let (a, w2) = gemm::mul(&wm, &vx);
             work += w1 + w2 + Work(3.0 * MOVED * (len * len) as f64);
             out.push(a);
         }
@@ -501,8 +502,8 @@ impl DerivOp {
                     }
                 }
             }
-            let (left, w1) = Mat::mul(&self.ahat[x], &wide);
-            let (right, w2) = Mat::mul(&tall, &self.ahat[y].adjoint());
+            let (left, w1) = gemm::mul(&self.ahat[x], &wide);
+            let (right, w2) = gemm::mul(&tall, &self.ahat[y].adjoint());
             work += w1 + w2 + Work(3.0 * MOVED * (bx * by * k) as f64);
             for a in 0..bx {
                 for b in 0..by {
@@ -512,7 +513,7 @@ impl DerivOp {
                 }
             }
         }
-        let (cm, w) = Mat::mul(&self.c, m);
+        let (cm, w) = gemm::mul(&self.c, m);
         work += w;
         let every: Vec<usize> = (0..d).collect();
         let (landed, w) = basis.land(&cm, &every);
@@ -534,72 +535,83 @@ pub(super) struct Refill<'a> {
 /// R_(ij),(ab) = Σ_c Σ_pairs w·(left_cV)_ia·(right_cV)_jb* on the sector's ground pairs (i, j) and places (a, b): the
 /// refill's C (left = right = L_c) and its derivatives (spec 16 §2), channel by channel on its nonzeros (the
 /// coordinator's ruling, round 14): each matrix's rows R_c times V from its nonzeros (n per nonzero), then a pair
-/// adds only on the ground pairs (i, j) with i, j ∈ R_c, d places each. Work: Σ_c (nnz_c·n per matrix + |R_c|²·d per
-/// pair) `COMPLEX`, the ground pairs off the sector skipped uncounted.
+/// adds only on the ground pairs (i, j) with i, j ∈ R_c, d places each -- per ground pair and member block pair one
+/// matrix product over the pairs that reach it (`gemm`, round 16). Work: Σ_c (nnz_c·n per matrix + |R_c|²·d per
+/// pair) `COMPLEX` and the gathers' moves, the ground pairs off the sector skipped uncounted.
 fn refill(basis: &Basis, terms: &[Refill<'_>]) -> (Mat, Work) {
     let (n, g) = (basis.n, basis.g);
     let d = basis.full.len();
     let r = basis.ground.len();
     let mut out = Mat::zeros(r, d);
     let mut work = 0.0;
-    let mut slot = vec![usize::MAX; g];
-    let mut conj = vec![C64::ZERO; n];
+    // Per term: the slot of each ground row in R_c (usize::MAX off it) and each matrix's rows R_c times V,
+    // m[x, a] = Σ_k M_(R_x)k V_ka.
+    let mut slots: Vec<Vec<usize>> = Vec::with_capacity(terms.len());
+    let mut products: Vec<Vec<Vec<C64>>> = Vec::with_capacity(terms.len());
     for term in terms {
-        let mut rows: Vec<usize> = term.at.iter().map(|x| x.0).collect();
-        rows.dedup();
-        debug_assert!(rows.iter().all(|&i| i < g), "a channel's row past the ground states");
-        for (x, &i) in rows.iter().enumerate() {
-            slot[i] = x;
-        }
-        let nr = rows.len();
-        // Each matrix's rows R_c times V: m[x, a] = Σ_k M_(R_x)k V_ka.
-        let products: Vec<Vec<C64>> = term
-            .mats
-            .iter()
-            .map(|vals| {
-                let mut m = vec![C64::ZERO; nr * n];
-                for (&(i, k), &z) in term.at.iter().zip(vals.iter()) {
-                    let (row, v) = (&mut m[slot[i] * n..(slot[i] + 1) * n], &basis.v.data[k * n..(k + 1) * n]);
-                    for (e, x) in row.iter_mut().zip(v) {
-                        *e = e.mul_add(z, *x);
-                    }
-                }
-                m
-            })
-            .collect();
-        work += COMPLEX * (term.mats.len() * term.at.len() * n) as f64;
-        for &(left, right, w) in &term.pairs {
-            let (ml, mr) = (&products[left], &products[right]);
-            for (x, &i) in rows.iter().enumerate() {
-                for (y, &j) in rows.iter().enumerate() {
-                    let gi = basis.ground_at[i * g + j];
-                    if gi == usize::MAX {
-                        continue;
-                    }
-                    let lrow = &ml[x * n..(x + 1) * n];
-                    for (z, r) in conj.iter_mut().zip(&mr[y * n..(y + 1) * n]) {
-                        *z = r.conj();
-                    }
-                    let row = &mut out.data[gi * d..(gi + 1) * d];
-                    // Per member block pair its places (a, b) row-major: an outer product, a contiguous row a time.
-                    for &(bx_, by_, offset) in &basis.pair_blocks {
-                        let ((sx, lx), (sy, ly)) = (basis.blocks[bx_], basis.blocks[by_]);
-                        let right = &conj[sy..sy + ly];
-                        for la in 0..lx {
-                            let u = if w == 1.0 { lrow[sx + la] } else { lrow[sx + la].scale(w) };
-                            let dst = &mut row[offset + la * ly..offset + (la + 1) * ly];
-                            for (e, z) in dst.iter_mut().zip(right) {
-                                *e = e.mul_add(u, *z);
-                            }
-                        }
-                    }
-                    work += COMPLEX * d as f64;
-                }
+        let mut slot = vec![usize::MAX; g];
+        let mut nr = 0;
+        for &(i, _) in term.at {
+            debug_assert!(i < g, "a channel's row past the ground states");
+            if slot[i] == usize::MAX {
+                slot[i] = nr;
+                nr += 1;
             }
         }
-        for &i in &rows {
-            slot[i] = usize::MAX;
+        products.push(
+            term.mats
+                .iter()
+                .map(|vals| {
+                    let mut m = vec![C64::ZERO; nr * n];
+                    for (&(i, k), &z) in term.at.iter().zip(vals.iter()) {
+                        let (row, v) = (&mut m[slot[i] * n..(slot[i] + 1) * n], &basis.v.data[k * n..(k + 1) * n]);
+                        for (e, x) in row.iter_mut().zip(v) {
+                            *e = e.mul_add(z, *x);
+                        }
+                    }
+                    m
+                })
+                .collect(),
+        );
+        work += COMPLEX * (term.mats.len() * term.at.len() * n) as f64;
+        slots.push(slot);
+    }
+    // Per sector ground pair (i, j): the terms' pairs with i, j ∈ R_c, then per member block pair one product
+    // A·B, A[a, c] = w·(left_cV)_ia (b_X × the pairs), B[c, b] = (right_cV)_jb* (the pairs × b_Y).
+    let mut picked: Vec<(&[C64], &[C64], f64)> = Vec::new();
+    for (gi, &fg) in basis.ground.iter().enumerate() {
+        let (i, j) = (fg / g, fg % g);
+        picked.clear();
+        for (t, term) in terms.iter().enumerate() {
+            let (x, y) = (slots[t][i], slots[t][j]);
+            if x == usize::MAX || y == usize::MAX {
+                continue;
+            }
+            for &(left, right, w) in &term.pairs {
+                picked.push((&products[t][left][x * n..(x + 1) * n], &products[t][right][y * n..(y + 1) * n], w));
+            }
         }
+        if picked.is_empty() {
+            continue;
+        }
+        let k = picked.len();
+        let row = &mut out.data[gi * d..(gi + 1) * d];
+        for &(bx_, by_, offset) in &basis.pair_blocks {
+            let ((sx, lx), (sy, ly)) = (basis.blocks[bx_], basis.blocks[by_]);
+            let mut a = Mat::zeros(lx, k);
+            let mut b = Mat::zeros(k, ly);
+            for (c, &(lrow, rrow, w)) in picked.iter().enumerate() {
+                for la in 0..lx {
+                    a.data[la * k + c] = if w == 1.0 { lrow[sx + la] } else { lrow[sx + la].scale(w) };
+                }
+                for lb in 0..ly {
+                    b.data[c * ly + lb] = rrow[sy + lb].conj();
+                }
+            }
+            let (prod, _) = gemm::mul(&a, &b);
+            row[offset..offset + lx * ly].copy_from_slice(&prod.data);
+        }
+        work += (COMPLEX * d as f64 + MOVED * (2 * n) as f64) * k as f64;
     }
     (out, Work(work))
 }
@@ -696,7 +708,7 @@ pub(super) fn refill_by(basis: &Basis, left: &[Mat], right: &[Mat], outer_way: O
         let rows = |src: &[Mat], work: &mut Work| -> Vec<Mat> {
             src.iter().map(|l| {
                 let top = Mat { rows: g, cols: n, data: l.data[..g * n].to_vec() };
-                let (m, w) = Mat::mul(&top, &basis.v);
+                let (m, w) = gemm::mul(&top, &basis.v);
                 *work += w;
                 m
             }).collect()
@@ -718,7 +730,7 @@ pub(super) fn refill_by(basis: &Basis, left: &[Mat], right: &[Mat], outer_way: O
             let (bx, by) = (basis.blocks[x].1, basis.blocks[y].1);
             let a = gather(&lv, x);
             let b = gather(&rv, y);
-            let (prod, w) = Mat::mul(&a, &b.adjoint());
+            let (prod, w) = gemm::mul(&a, &b.adjoint());
             work += w + Work(MOVED * (g * (bx + by) * nc) as f64);
             for (gi, &fg) in basis.ground.iter().enumerate() {
                 let (i, j) = (fg / g, fg % g);
@@ -773,8 +785,8 @@ pub(super) fn refill_by(basis: &Basis, left: &[Mat], right: &[Mat], outer_way: O
                     rxy[(u, w)] = row[basis.states[sx + u] * n + basis.states[sy + w]];
                 }
             }
-            let (t, w1) = Mat::mul(&vxt, &rxy);
-            let (cxy, w2) = Mat::mul(&t, &vyc);
+            let (t, w1) = gemm::mul(&vxt, &rxy);
+            let (cxy, w2) = gemm::mul(&t, &vyc);
             work += w1 + w2 + Work(MOVED * (bx * by) as f64);
             out.data[gi * d + offset..gi * d + offset + bx * by].copy_from_slice(&cxy.data);
         }
