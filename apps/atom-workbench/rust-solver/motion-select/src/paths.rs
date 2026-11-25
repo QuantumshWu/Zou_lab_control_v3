@@ -873,9 +873,18 @@ pub(crate) fn walk_kept_many(paths: &Paths, mut models: Vec<(&Model, bool, Optio
     }
     type Done = Result<(PathModel, PathWalk, Work), String>;
     let results: Vec<std::sync::Mutex<Option<Done>>> = (0..jobs.len()).map(|_| std::sync::Mutex::new(None)).collect();
-    // Each path's Sites made this many at once on the same pool: the threads the path jobs leave (spec 16 §9.7, the
-    // coordinator's ruling of 2026-11-25, round 17 supplement), one at least, taken again at every hand-out.
-    let width = rayon::current_num_threads().div_ceil(jobs.len().max(1)).max(1);
+    // Each path's Sites made this many at once on the same pool: the threads the paths to advance leave -- a job
+    // counts where its path has nodes to walk (new, longer, or its start moved), not one whose kept walk only takes P2
+    // again (spec 16 §9.7, the coordinator's rulings of 2026-11-25, round 17 supplements 1–2) --, one at least, taken
+    // again at every hand-out.
+    let advancing = jobs
+        .iter()
+        .filter(|(_, pi, before)| {
+            let path = &paths.set.paths[*pi];
+            before.as_ref().is_none_or(|b| b.start != path.start || path.nodes.len() > b.nodes)
+        })
+        .count();
+    let width = rayon::current_num_threads().div_ceil(advancing.max(1)).max(1);
     rayon::scope_fifo(|scope| {
         for (slot, (m, pi, before)) in jobs.into_iter().enumerate() {
             let (model, reference) = (models[m].0, models[m].1);
