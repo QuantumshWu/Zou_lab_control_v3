@@ -198,25 +198,28 @@ pub(crate) fn bounded<T: Tabled>(ctx: &Ctx<T>, a: f64, b: f64, orders: usize, m:
     Ok((Bounded { range: [a, b], samples, sample_norms, fixed, r_p: r_most, ratio, measure, moved, worst, bounds, drift }, work))
 }
 
-/// The piece at the least points within `target` (module documentation): m = 2, 3, … while one point more lowers its
-/// worst, the first within the target. Work: every try's.
+/// The piece at the least points within `target` (spec §2.4 `bounded_least`): m = 2, 3, …; the first within the target
+/// with its resolvent bounded; else, where one point more lowers none of the sides still above the target, the one
+/// before (halving decides). Work: every try's.
 pub(crate) fn bounded_least<T: Tabled>(ctx: &Ctx<T>, a: f64, b: f64, orders: usize, target: [f64; 2]) -> Result<(Bounded, Work), Unbounded> {
     let mut work = Work(0.0);
-    let (mut best, w) = bounded(ctx, a, b, orders, 2)?;
-    work += w;
-    let within = |p: &Bounded| p.worst[0] <= target[0] && p.worst[1] <= target[1];
+    let mut prev: Option<Bounded> = None;
     let mut m = 2;
-    while !within(&best) {
-        m += 1;
-        let (next, w) = bounded(ctx, a, b, orders, m)?;
+    loop {
+        let (piece, w) = bounded(ctx, a, b, orders, m)?;
         work += w;
-        let lower = (0..2).any(|k| best.worst[k] > target[k] && next.worst[k] < best.worst[k]);
-        if !lower {
-            break;
+        if piece.worst[0] <= target[0] && piece.worst[1] <= target[1] && piece.moved[0].is_finite() {
+            return Ok((piece, work));
         }
-        best = next;
+        // Only the sides still above the target decide: one point more that lowers none of them is no use.
+        if let Some(p) = &prev {
+            if (0..2).filter(|&k| piece.worst[k] > target[k]).all(|k| piece.worst[k] >= p.worst[k]) {
+                return Ok((prev.expect("held"), work));
+            }
+        }
+        prev = Some(piece);
+        m += 1;
     }
-    Ok((best, work))
 }
 
 /// The laying (module documentation): the pieces held, the halves set aside with `top`, and the work.

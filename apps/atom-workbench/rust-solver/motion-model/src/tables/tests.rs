@@ -281,3 +281,22 @@ fn tables_chebyshev_slope_is_the_derivative() {
         assert!((chebyshev_slope(&ch, s) - df(s)).abs() <= 1e-12, "{s}");
     }
 }
+
+/// The walks reduce in order: sums add, the counts add, the least s is the least of the non-empty ones; an empty one
+/// (the default) adds nothing; κ̄ is the root mean square and the four points carry its signs.
+#[test]
+fn tables_walked_reduces() {
+    let mut a = Walked::default();
+    a.note(&[1.0, 2.0, 3.0], 0.5);
+    a.note(&[3.0, 0.0, -1.0], 0.2);
+    let mut b = Walked::default();
+    b.note(&[0.0, 2.0, 0.0], 0.7);
+    let all = Walked::reduce([&a, &Walked::default(), &b]);
+    assert_eq!(all.nodes, 3);
+    assert_eq!(all.sum_k2, [10.0, 8.0, 10.0]);
+    assert_eq!(all.least_s, 0.2);
+    let k = all.rms();
+    assert!((k[0] - (10.0f64 / 3.0).sqrt()).abs() <= 1e-15);
+    assert_eq!(all.points()[1][2], -k[2]);
+    assert_eq!(Walked::default().rms(), [0.0; 3]);
+}
