@@ -19,7 +19,7 @@ use super::{Basis, Sector};
 use crate::blocks::{ground_centre, ground_like_of, ground_locals, BlockEig};
 use crate::node::Node;
 use motion_atom::GROUND;
-use motion_core::{units, Mat, Work, COMPLEX, C64, ELEMENTARY, MOVED};
+use motion_core::{Mat, Work, COMPLEX, C64, ELEMENTARY, MOVED};
 use std::sync::Arc;
 
 impl Sector {
@@ -190,14 +190,9 @@ impl Sector {
             }
         }
         work += Work(COMPLEX * (d * r) as f64);
-        // The channels by their Kraus rank (`kraus`): K_k = Σ_c L_c·T_ck, Σ_k K_kρK_k† = Σ_c L_cρL_c† to the dropped part.
-        let (kraus, kraus_dropped, wk) = kraus(channels, n);
-        work += wk;
-        let (compressed, wk) = mix(channels, &kraus, n);
-        work += wk;
-        // C (r × d): C_(ij),(ab) = Σ_k (K_kV)_ia·(K_kV)_jb*, one product over the channels (`refill`), read on the sector.
-        let mut lv = Vec::with_capacity(compressed.len());
-        for l in &compressed {
+        // C (r × d): C_(ij),(ab) = Σ_c (L_cV)_ia·(L_cV)_jb*, one product over the channels (`refill`), read on the sector.
+        let mut lv = Vec::with_capacity(channels.len());
+        for l in channels {
             let (m, wk) = Mat::mul(l, &v);
             work += wk;
             lv.push(m);
@@ -211,13 +206,8 @@ impl Sector {
             }
         }
         work += Work(MOVED * (r * d) as f64);
-        let basis = Arc::new(Basis { n, g: ng, v, w, pairs, full, ground, ground_at, kraus });
-        Ok((Sector { dimension: d, mu, b: bm, c: cm, ground_like, kraus_dropped, basis, t }, work))
-    }
-
-    /// The Kraus compression's numbers: the channels, the rank kept and the dropped part's bound (the tests' print).
-    pub fn kraus_report(&self) -> String {
-        format!("Kraus: {} channels kept {}, dropped ≤ {:.3e} /µs", self.basis.kraus.rows, self.basis.kraus.cols, self.kraus_dropped)
+        let basis = Arc::new(Basis { n, g: ng, v, w, pairs, full, ground, ground_at });
+        Ok((Sector { dimension: d, mu, b: bm, c: cm, ground_like, basis, t }, work))
     }
 
     /// The pairs (a, b) of dressed-state indices in place order: the sector's block pairs (X, Y) in order, each
@@ -412,7 +402,9 @@ impl Sector {
             }
         }
         work += Work((3.0 * COMPLEX) * (phases.len() * n * n) as f64);
-        let (mut ls, mut beats_c, mut grads) = (Vec::new(), Vec::new(), Vec::new());
+        let mut lc = Vec::new();
+        let mut ldot = Vec::new();
+        let half = C64::new(0.0, -0.5);
         for c in node.channels() {
             let l = compose(n, c.components.iter().map(|p| (p.slot, &p.value)), &phases, &mut work);
             let mut beat = Mat::zeros(n, n);
@@ -434,27 +426,17 @@ impl Sector {
                 }
             }
             work += Work(3.0 * COMPLEX * (c.components.len() * n * n) as f64);
-            ls.push(l);
-            beats_c.push(beat);
-            grads.push(grad);
-        }
-        // The sector's Kraus mixing (`kraus`, made at its t): exact on the channels, their beats and gradients alike.
-        let (lc, w1) = mix(&ls, &self.basis.kraus, n);
-        let (mut ldot, w2) = mix(&beats_c, &self.basis.kraus, n);
-        work += w1 + w2;
-        if jumps {
-            let (gs, w) = mix(&grads, &self.basis.kraus, n);
-            work += w;
-            let half = C64::new(0.0, -0.5);
-            for ((l, grad), d) in lc.iter().zip(&gs).zip(ldot.iter_mut()) {
-                let (p1, w1) = Mat::adjoint_mul(grad, l);
-                let (p2, w2) = Mat::adjoint_mul(l, grad);
+            if jumps {
+                let (p1, w1) = Mat::adjoint_mul(&grad, &l);
+                let (p2, w2) = Mat::adjoint_mul(&l, &grad);
                 work += w1 + w2;
                 for idx in 0..n * n {
                     gdot.data[idx] = gdot.data[idx].mul_add(half, p1.data[idx] + p2.data[idx]);
                 }
-                work += d.add_scaled(C64::ONE, grad) + Work(COMPLEX * (n * n) as f64);
+                work += beat.add_scaled(C64::ONE, &grad) + Work(COMPLEX * (n * n) as f64);
             }
+            lc.push(l);
+            ldot.push(beat);
         }
         (gdot, lc, ldot, work)
     }
@@ -469,9 +451,9 @@ impl Sector {
         let t = self.t;
         let phases: Vec<C64> = node.beats().iter().map(|&w| C64::cis(-w * t)).collect();
         let mut work = Work(ELEMENTARY * phases.len() as f64);
-        let (mut ls, mut grads) = (Vec::new(), Vec::new());
+        let mut sum = 0.0;
         for c in node.channels() {
-            ls.push(compose(n, c.components.iter().map(|p| (p.slot, &p.value)), &phases, &mut work));
+            let l = compose(n, c.components.iter().map(|p| (p.slot, &p.value)), &phases, &mut work);
             let mut grad = Mat::zeros(n, n);
             for p in &c.components {
                 let ph = phases[p.slot];
@@ -483,17 +465,9 @@ impl Sector {
                     grad.data[idx] = grad.data[idx].mul_add(x, ph);
                 }
             }
-            work += Work(3.0 * COMPLEX * (c.components.len() * n * n) as f64);
-            grads.push(grad);
-        }
-        let (lc, w1) = mix(&ls, &self.basis.kraus, n);
-        let (gs, w2) = mix(&grads, &self.basis.kraus, n);
-        work += w1 + w2;
-        let mut sum = 0.0;
-        for (l, grad) in lc.iter().zip(&gs) {
             let (nl, w1) = l.norm2_bound();
             let (ng, w2) = grad.norm2_bound();
-            work += w1 + w2;
+            work += w1 + w2 + Work(3.0 * COMPLEX * (c.components.len() * n * n) as f64);
             sum += 4.0 * nl * ng;
         }
         let (nv, w1) = self.basis.v.norm2_bound();
@@ -531,103 +505,6 @@ fn refill(left: &[Mat], right: &[Mat], n: usize, g: usize) -> (Mat, Work) {
         }
     }
     (out, work + Work(MOVED * (3 * g * n * nc + g * g * n * n) as f64))
-}
-
-/// The channels' Kraus mixing T (channels × m) by their numerical rank (the coordinator's ruling of 2026-11-25; the
-/// prototype's Gram–Schmidt, S §12.2, without its picked 1e-6): T an orthonormal basis of the span of u_j, u_j the
-/// conjugated j-th entries of the channels side by side (the rows of A†, A's columns the vectorized channels), by
-/// pivoted Gram–Schmidt twice over (CGS2); a remaining residual of norm ≤ γ_n·σ₁ (σ₁ the first pivot's norm, no
-/// more than A's largest singular value) ends it. Then K = A·T keeps K·K† = A·A†, the refill Σ_c L_cρL_c†, exactly
-/// on A·T·T† = A, and every product of one channel with another's beat or gradient alike. The dropped part: the
-/// residuals' Σ‖r_j‖² = ‖A(I − TT†)‖_F², which bounds the dropped refill's trace norm on a unit-trace state (1/µs).
-/// Work: per pivot two passes over the nonzero u_j, counted.
-fn kraus(channels: &[Mat], n: usize) -> (Mat, f64, Work) {
-    let nc = channels.len();
-    let mut work = Work::default();
-    let mut cols: Vec<Vec<C64>> = Vec::new();
-    for j in 0..n * n {
-        let u: Vec<C64> = channels.iter().map(|l| l.data[j].conj()).collect();
-        if u.iter().any(|z| *z != C64::ZERO) {
-            cols.push(u);
-        }
-    }
-    work += Work(MOVED * (n * n * nc) as f64);
-    let norm = |u: &[C64]| u.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
-    let mut basis: Vec<Vec<C64>> = Vec::new();
-    let mut first = 0.0;
-    let tol = units::rounding(n.max(1));
-    while basis.len() < nc {
-        let (mut best, mut at) = (0.0, usize::MAX);
-        for (j, u) in cols.iter().enumerate() {
-            let x = norm(u);
-            if x > best {
-                (best, at) = (x, j);
-            }
-        }
-        work += Work(3.0 * (cols.len() * nc) as f64);
-        if basis.is_empty() {
-            first = best;
-        }
-        if at == usize::MAX || best <= tol * first {
-            break;
-        }
-        let q: Vec<C64> = cols[at].iter().map(|z| z.scale(1.0 / best)).collect();
-        // Two passes: every residual less its part along q.
-        for _ in 0..2 {
-            for u in cols.iter_mut() {
-                let mut dot = C64::ZERO;
-                for (a, b) in q.iter().zip(u.iter()) {
-                    dot = dot.mul_add(a.conj(), *b);
-                }
-                for (b, a) in u.iter_mut().zip(&q) {
-                    *b = *b - *a * dot;
-                }
-            }
-        }
-        work += Work(4.0 * COMPLEX * (cols.len() * nc) as f64);
-        // q itself against the basis (its rounding), and normalized.
-        let mut q = q;
-        for _ in 0..2 {
-            for e in &basis {
-                let mut dot = C64::ZERO;
-                for (a, b) in e.iter().zip(q.iter()) {
-                    dot = dot.mul_add(a.conj(), *b);
-                }
-                for (b, a) in q.iter_mut().zip(e) {
-                    *b = *b - *a * dot;
-                }
-            }
-        }
-        let x = norm(&q);
-        basis.push(q.into_iter().map(|z| z.scale(1.0 / x)).collect());
-    }
-    let dropped: f64 = cols.iter().map(|u| u.iter().map(|z| z.norm_sqr()).sum::<f64>()).sum();
-    let m = basis.len();
-    let mut t = Mat::zeros(nc, m);
-    for (k, e) in basis.iter().enumerate() {
-        for c in 0..nc {
-            t[(c, k)] = e[c];
-        }
-    }
-    (t, dropped, work)
-}
-
-/// K_k = Σ_c X_c·T_ck of matrices X_c (n × n each) by the Kraus mixing T (`kraus`). Work: n²·channels·m `COMPLEX`.
-fn mix(xs: &[Mat], t: &Mat, n: usize) -> (Vec<Mat>, Work) {
-    let m = t.cols;
-    let mut out = vec![Mat::zeros(n, n); m];
-    for (c, x) in xs.iter().enumerate() {
-        for (k, o) in out.iter_mut().enumerate() {
-            let w = t[(c, k)];
-            if w == C64::ZERO {
-                continue;
-            }
-            for (a, b) in o.data.iter_mut().zip(&x.data) {
-                *a = a.mul_add(*b, w);
-            }
-        }
-    }
-    (out, Work(COMPLEX * (n * n * xs.len() * m) as f64))
 }
 
 /// A channel at time t: Σ_k L_c⁽ᵏ⁾e^{−iΩ_k t} of its components (slot, value). Work: n² `COMPLEX` a component.
