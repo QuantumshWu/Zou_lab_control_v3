@@ -8,7 +8,8 @@
 //! - **Decomposition**: Ĥ(s) = Ĥ₀ + D(s), Ĥ₀ the step middle node's rest group with the Doppler diagonal, D(s) the
 //!   change along the path and the model's exact tones, written as terms (C + sA + s²B)·e^{−iΩ t_m}·e^{−iν τ s},
 //!   ν = Ω − K·v, s ∈ [−½, ½] the step fraction.
-//! - **Ĥ₀ exactly**: the block decomposition (`motion_model::decompose`); in the eigenbasis z = W x phases and decays
+//! - **Ĥ₀ exactly**: the block decomposition (`motion_core::eig_blocks_in` about each block's centre, on the thread's
+//!   workspace); in the eigenbasis z = W x phases and decays
 //!   are factors.
 //! - **D in the interaction picture**: Magnus's first term over a hop [a, u], its elements' rotation integrated exactly
 //!   (`moments`: polynomial times exponential in closed form), exp(Ω̃) applied by `motion_core::expmv`. The skips run
@@ -35,7 +36,13 @@
 
 use motion_core::units::UNIT_ROUNDOFF;
 use motion_core::{expmv, Mat, Work, C64, COMPLEX, ELEMENTARY, MOVED};
-use motion_model::decompose;
+use motion_core::{eig_blocks_in, EigOptions, EigScratch};
+use std::cell::RefCell;
+
+thread_local! {
+    /// The block decomposition's workspace, kept by the thread from step to step (`eig_blocks_in`).
+    static EIG_SCRATCH: RefCell<EigScratch> = RefCell::new(EigScratch::new());
+}
 
 /// One element's way through a skip (spec §2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -192,27 +199,21 @@ impl Picture {
     /// to its values: the QR's deflation and the eigenpairs' residual then stand at the round-off of the block's own
     /// spread, not of the frame's offset (the prototype's traceless Ĥ₀, impl-t spectral.rs l.1390–1410; on PGC3D's
     /// blocks at −4.3e4 rad/µs with a spread of 1.2, |AV − VΛ| 1.8e-11 uncentred, 3.6e-16 centred). Err: the
-    /// decomposition did not converge. Work: `decompose`'s, the centring (n), the blocks' assembly and 2n³ `COMPLEX`
-    /// per coefficient.
+    /// decomposition did not converge. The centre is `EigOptions::centre`'s; the workspace the thread's. Work:
+    /// `eig_blocks_in`'s (the centring with it), the blocks' assembly and 2n³ `COMPLEX` per coefficient.
     pub fn new(g0: &Mat, blocks: &[Vec<usize>], terms: Vec<Term>, tau: f64) -> Result<(Picture, Work), String> {
         let _p = crate::prof::section(crate::prof::Id::Picture);
         let n = g0.rows;
-        let mut centred = g0.clone();
-        let mut centre = vec![0.0; n];
-        for block in blocks {
-            let c = block.iter().map(|&i| g0[(i, i)].re).sum::<f64>() / block.len().max(1) as f64;
-            for &i in block {
-                centred[(i, i)] -= C64::real(c);
-                centre[i] = c;
-            }
-        }
-        let (eig, w) = decompose(&centred, blocks).map_err(|e| format!("the rest group has no eigen-decomposition ({e:?})"))?;
-        let mut work = w.0 + (2 * n) as f64;
+        let options = EigOptions { kappa: false, centre: true };
+        let (eig, w) = EIG_SCRATCH
+            .with(|scratch| eig_blocks_in(g0, blocks, options, &mut scratch.borrow_mut()))
+            .map_err(|e| format!("the rest group has no eigen-decomposition ({e:?})"))?;
+        let mut work = w.0;
         let mut lambda = vec![C64::ZERO; n];
         let (mut right, mut left) = (Mat { rows: n, cols: n, data: vec![C64::ZERO; n * n] }, Mat { rows: n, cols: n, data: vec![C64::ZERO; n * n] });
-        for (block, e) in eig.eig.blocks.iter().zip(&eig.eig.eigs) {
+        for (block, e) in eig.blocks.iter().zip(&eig.eigs) {
             for (k, &i) in block.iter().enumerate() {
-                lambda[i] = e.values[k] + C64::real(centre[i]);
+                lambda[i] = e.values[k];
                 for (l, &j) in block.iter().enumerate() {
                     right[(j, i)] = e.right[(l, k)];
                     left[(i, j)] = e.left[(k, l)];
