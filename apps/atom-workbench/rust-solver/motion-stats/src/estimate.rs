@@ -25,6 +25,7 @@
 //! 1 − (1 − p)^{1/m} for m looks; evidence by the SE's lower end s·√(ν/q), q the χ²_ν quantile at the Šidák tail
 //! (`Spread::interval_low`); the unseen share by Wilson's far end, z²/(N + z²) at n = 0 -- the one way it is written.
 
+use motion_core::units::UNIT_ROUNDOFF;
 use motion_core::{Vec3, Work};
 
 /// Whether a trajectory has a result at an output (spec §2.3).
@@ -36,15 +37,59 @@ pub enum Status {
     Uncounted,
 }
 
-/// One axis's temperature window as read for one trajectory (spec §2.1).
+/// One axis's temperature window as one trajectory's window table gives it (spec §2.1): the window's values, the
+/// integrals of 1, κ and κ² over it and of κ times the powers of the time about the window's origin, to the degree p
+/// (`shape_degree`). The estimators take the window's Legendre coefficients from them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AxisWindow {
-    /// The window's half width h (µs), after the cut at t = 0.
-    pub half_width: f64,
-    /// ⟨κ²⟩ over the window (1/µm²).
-    pub mean_square: f64,
-    /// The Legendre coefficients c_ℓ of κ on the window, ℓ = 0..=p (1/µm).
-    pub legendre: Vec<f64>,
+    /// The window's lower end (µs), after the cut at t = 0.
+    pub lower: f64,
+    /// The origin o of the time powers (µs).
+    pub origin: f64,
+    /// ∫1 dt over the window (µs): its length 2h.
+    pub one: f64,
+    /// ∫κ dt (µs/µm).
+    pub kappa: f64,
+    /// ∫κ² dt (µs/µm²).
+    pub kappa2: f64,
+    /// ∫κ·(t − o)^j dt, j = 0..=p (µs^{j+1}/µm).
+    pub moments: Vec<f64>,
+}
+
+/// The degree p of a window's Legendre series at the phase ν = ωh, ω the highest frequency the window resolves (its
+/// axis's) and h its half width (spec §2.1; `21_open.md` item 3; the rule of the old `motion/src/estimate.rs`
+/// `shape_degree`). Owner: "温度窗 Legendre 次数 p". The least p ≥ 1 at which the Legendre series of e^{iνx} on
+/// [−1, 1], Σ_ℓ (2ℓ + 1)·i^ℓ·j_ℓ(ν)·P_ℓ(x), leaves no more than the unit round-off of its mean square:
+/// Σ_{ℓ > p} (2ℓ + 1)·j_ℓ(ν)² ≤ u, through |j_ℓ(ν)| ≤ ν^ℓ/(2ℓ + 1)!! (Poisson's integral of j_ℓ with |cos| ≤ 1).
+/// Past ℓ ≥ ν the terms fall by ν²/((2ℓ + 1)(2ℓ + 3)) < 1/4 a degree, so the terms are summed until one is below u²
+/// (the rest, at most 4/3 of it, below the round-off of u) beyond ν. Precondition: ν ≥ 0 finite. Guarantee: p = 13
+/// at ν = π, a whole period over the window. Work: none counted (a constant of the window, a few dozen operations).
+pub fn shape_degree(phase: f64) -> usize {
+    let u = UNIT_ROUNDOFF;
+    // terms[ℓ] = (2ℓ + 1)·(ν^ℓ/(2ℓ + 1)!!)².
+    let (mut bound, mut terms) = (1.0_f64, vec![1.0_f64]);
+    let mut l = 0usize;
+    loop {
+        l += 1;
+        bound *= phase / (2 * l + 1) as f64;
+        let term = (2 * l + 1) as f64 * bound * bound;
+        terms.push(term);
+        if (l as f64) >= phase && term <= u * u {
+            break;
+        }
+    }
+    // The tails Σ_{ℓ > p} from the far end (the last term counted 4/3 for what lies beyond it).
+    let last = terms.len() - 1;
+    let mut tail = terms[last] / 3.0;
+    let mut degree = last;
+    for p in (1..last).rev() {
+        tail += terms[p + 1];
+        if tail > u {
+            break;
+        }
+        degree = p;
+    }
+    degree
 }
 
 /// One trajectory's reading at one output time, as the estimators take it (skeleton-added: motion-step's `Reading`
