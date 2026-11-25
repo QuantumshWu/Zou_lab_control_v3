@@ -1,6 +1,7 @@
 //! Dense matrices (spec `10_core.md` §2): `Mat`, the n × m complex matrix stored row-major; `RMat`, the real one;
-//! `Vec3` = [f64; 3] and `Mat3` = [[f64; 3]; 3] for the lab axes. Products, adjoint products and multiply-adds in
-//! 8 × 8 blocks with four complex numbers per inner group (n up to about 1100: the selection's whole-sector lattice);
+//! `Vec3` = [f64; 3] and `Mat3` = [[f64; 3]; 3] for the lab axes. Products, adjoint products and multiply-adds by one
+//! register-blocked kernel on 256-bit vectors with fused multiply-add (`dense/gemm.rs`; n up to about 1100: the
+//! selection's whole-sector lattice);
 //! the LU factorization with partial pivoting and its solve; the 2-norm's bound √(‖A‖₁‖A‖∞) and its exact value from
 //! the largest eigenvalue of A†A. Every function counts its work (§5) and returns it.
 
@@ -79,18 +80,37 @@ impl Mat {
     /// within γ_k·Σ|a||b| of the exact; each element's k terms summed in ascending k, whatever the blocking. Work:
     /// n·k·m `COMPLEX`.
     pub fn mul(a: &Mat, b: &Mat) -> (Mat, Work) {
-        assert_eq!(a.cols, b.rows, "the product of a {}x{} and a {}x{} matrix", a.rows, a.cols, b.rows, b.cols);
-        let mut c = Mat::zeros(a.rows, b.cols);
-        let work = product(&mut c, a, b, false);
+        let mut c = Mat::default();
+        let work = Mat::mul_into(a, b, &mut c);
         (c, work)
+    }
+    /// A·B into `out`, shaped a.rows × b.cols on its own buffer (no allocation where its capacity holds the product;
+    /// the coordinator's ruling, round 16). Precondition: a.cols = b.rows. Guarantee and work as `mul`.
+    pub fn mul_into(a: &Mat, b: &Mat, out: &mut Mat) -> Work {
+        assert_eq!(a.cols, b.rows, "the product of a {}x{} and a {}x{} matrix", a.rows, a.cols, b.rows, b.cols);
+        out.shape(a.rows, b.cols);
+        product(out, a, b, false)
     }
     /// The adjoint product A†·B (A k × n, B k × m), without forming A†. Precondition: a.rows = b.rows. Guarantee and
     /// work as `mul`.
     pub fn adjoint_mul(a: &Mat, b: &Mat) -> (Mat, Work) {
-        assert_eq!(a.rows, b.rows, "the adjoint product of a {}x{} and a {}x{} matrix", a.rows, a.cols, b.rows, b.cols);
-        let mut c = Mat::zeros(a.cols, b.cols);
-        let work = product(&mut c, a, b, true);
+        let mut c = Mat::default();
+        let work = Mat::adjoint_mul_into(a, b, &mut c);
         (c, work)
+    }
+    /// A†·B into `out`, shaped a.cols × b.cols on its own buffer, A read in place (no allocation where `out`'s capacity
+    /// holds the product). Precondition: a.rows = b.rows. Guarantee and work as `adjoint_mul`.
+    pub fn adjoint_mul_into(a: &Mat, b: &Mat, out: &mut Mat) -> Work {
+        assert_eq!(a.rows, b.rows, "the adjoint product of a {}x{} and a {}x{} matrix", a.rows, a.cols, b.rows, b.cols);
+        out.shape(a.cols, b.cols);
+        product(out, a, b, true)
+    }
+    /// Shapes the matrix rows × cols on its own buffer (grown where needed, never shrunk), the elements left for the
+    /// caller to overwrite. Work: none counted.
+    fn shape(&mut self, rows: usize, cols: usize) {
+        self.rows = rows;
+        self.cols = cols;
+        self.data.resize(rows * cols, C64::ZERO);
     }
     /// C += α·A·B in place: the product A·B (`mul`), then C += α·(AB). Precondition: the shapes agree. Guarantee as
     /// `mul`. Work: n·k·m `COMPLEX` + n·m `COMPLEX`.
@@ -302,13 +322,24 @@ pub(crate) fn larger(a: f64, b: f64) -> f64 {
     }
 }
 
-/// The blocks' side of the products (spec §2).
+/// op(A)·B into C (n × m, overwritten), op(A) = A (n × k) or, `adjoint`, A† of A (k × n), read in place: the kernel
+/// (`gemm::product`), no allocation. Work: n·k·m `COMPLEX`.
+fn product(c: &mut Mat, a: &Mat, b: &Mat, adjoint: bool) -> Work {
+    let (n, m) = (c.rows, c.cols);
+    let k = if adjoint { a.rows } else { a.cols };
+    let left = if adjoint { gemm::Left { data: &a.data, rows: 1, cols: a.cols, conj: true } } else { gemm::Left { data: &a.data, rows: a.cols, cols: 1, conj: false } };
+    gemm::product(n, m, k, left, &b.data, &mut c.data);
+    Work((n * k * m) as f64 * COMPLEX)
+}
+
+/// The blocks' side of the scalar loop the kernel replaced (the tests' reference).
+#[cfg(test)]
 const BLOCK: usize = 8;
 
-/// C += op(A)·B onto C (n × m), op(A) = A (n × k) or, `adjoint`, A† of A (k × n): blocked 8 × 8 over (i, k, j), the
-/// inner rows four complex numbers a group. Each element sums its k terms in ascending k whatever the blocking (the k
-/// blocks run in order), so the result is the plain loop's bit for bit. Work: n·k·m `COMPLEX`.
-fn product(c: &mut Mat, a: &Mat, b: &Mat, adjoint: bool) -> Work {
+/// The scalar loop the kernel replaced, C += op(A)·B blocked 8 × 8 over (i, k, j), each element summed in ascending k
+/// (the tests' reference of `product`, which it equals to rounding).
+#[cfg(test)]
+pub(crate) fn product_reference(c: &mut Mat, a: &Mat, b: &Mat, adjoint: bool) {
     let (n, m) = (c.rows, c.cols);
     let k = if adjoint { a.rows } else { a.cols };
     for ib in (0..n).step_by(BLOCK) {
@@ -320,15 +351,7 @@ fn product(c: &mut Mat, a: &Mat, b: &Mat, adjoint: bool) -> Work {
                     for kk in kb..(kb + BLOCK).min(k) {
                         let x = if adjoint { a.data[kk * a.cols + i].conj() } else { a.data[i * a.cols + kk] };
                         let from = &b.data[kk * m + jb..kk * m + je];
-                        let mut rows = row.chunks_exact_mut(4);
-                        let mut froms = from.chunks_exact(4);
-                        for (r, f) in (&mut rows).zip(&mut froms) {
-                            r[0] = r[0].mul_add(x, f[0]);
-                            r[1] = r[1].mul_add(x, f[1]);
-                            r[2] = r[2].mul_add(x, f[2]);
-                            r[3] = r[3].mul_add(x, f[3]);
-                        }
-                        for (r, f) in rows.into_remainder().iter_mut().zip(froms.remainder()) {
+                        for (r, f) in row.iter_mut().zip(from) {
                             *r = r.mul_add(x, *f);
                         }
                     }
@@ -336,8 +359,9 @@ fn product(c: &mut Mat, a: &Mat, b: &Mat, adjoint: bool) -> Work {
             }
         }
     }
-    Work((n * k * m) as f64 * COMPLEX)
 }
+
+mod gemm;
 
 #[cfg(test)]
 pub(crate) mod tests;
