@@ -34,7 +34,7 @@ pub use scout::Ladder;
 use messages::{Clock, Outbox};
 use motion_atom::Request;
 use motion_core::units::SEED;
-use motion_model::{nodes_made, Class, Model, Node, Retained};
+use motion_model::{nodes_made, Model, Node, Retained};
 use motion_select::{paths, recheck, select, Chain, Choice, Judgement};
 use motion_step::{Fate, Outcome, Trajectory};
 use observe::Schedule;
@@ -101,9 +101,8 @@ fn key(request: &Request) -> String {
 
 /// τ_mem of a node for the split's second-order prior (`12_structure_fold.md` §6.4, PLAN_FINAL l.297): the
 /// selection's own construction at a node at hand, `paths::memory_at` on the structure's blocks `Model::build` hands
-/// in (the photon classes it also hands are not read there) -- one construction, not a second (the audit of
-/// 2026-11-25, item 26).
-fn memory(node: &Node, blocks: &[Vec<usize>], _classes: &[Class], hbar_over_mass: f64) -> f64 {
+/// in -- one construction, not a second (the audit of 2026-11-25, item 26).
+fn memory(node: &Node, blocks: &[Vec<usize>], hbar_over_mass: f64) -> f64 {
     paths::memory_at(node, blocks, hbar_over_mass)
 }
 
@@ -129,7 +128,7 @@ fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution, String> {
     let chain = Chain::of(&setup.atom);
     let duration = *request.times_us.last().unwrap();
     let build = |p: &Retained, errors: Option<&[(f64, f64, bool)]>| -> Result<Model, String> {
-        let at = |node: &Node, blocks: &[Vec<usize>], classes: &[Class]| memory(node, blocks, classes, setup.hbar_over_mass);
+        let at = |node: &Node, blocks: &[Vec<usize>]| memory(node, blocks, setup.hbar_over_mass);
         Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), p.clone(), errors, duration, &at).map(|(m, _)| m)
     };
 
