@@ -382,8 +382,11 @@ pub fn select(
         work += w;
         let (first, w) = paths::combine(&paths, &[&reference, &scout_model], vec![ref_walk.clone(), g_walk.clone()])?;
         work += w;
-        // h halved first where it is too coarse on some path (spec 16 §11 before §7.4), down to the walks' own step.
-        if first.coarse && 0.5 * paths.spacing >= scouted.tau {
+        // h halved first where it is too coarse on some path (spec 16 §11 before §7.4). Its least is set by the h/2h
+        // accounts alone: the path nodes are the walks' states replayed (`Walks::state_at`) at any time, so the walks'
+        // own step bounds nothing; only the run's time round-off does.
+        let halvable = 0.5 * paths.spacing > motion_core::units::rounding(1) * run_length;
+        if first.coarse && halvable {
             halvings += 1;
             continue;
         }
@@ -498,9 +501,9 @@ pub fn select(
                 Judgement::Incomplete => {}
             }
         }
-        // h halved where e_nodes decides a verdict and its 4h check is not asymptotic (spec 16 §11), down to the
-        // walks' own step.
-        if nodes_decide && 0.5 * paths.spacing >= scouted.tau {
+        // h halved where e_nodes decides a verdict and its 4h check is not asymptotic (spec 16 §11), its least set by
+        // the accounts alone (above).
+        if nodes_decide && halvable {
             halvings += 1;
             continue;
         }
