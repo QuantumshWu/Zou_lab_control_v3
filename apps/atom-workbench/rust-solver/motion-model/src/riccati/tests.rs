@@ -565,6 +565,44 @@ fn sector_of_a_node_with_beats_and_its_derivative() {
     assert!((ta - tb).abs() <= 1e-6 * ta.abs().max(1.0), "𝓛̇†: {ta:?} against {tb:?}");
 }
 
+/// The μ part (`Sector::spectrum`) is the sector's: its places, μ and ground-like places bit for bit those of
+/// `Sector::of`, and those of the sector closed also under the composed channels (the closure before the split,
+/// `Sector::build` with the channels and their components and gradients), on a node with beats.
+#[test]
+fn spectrum_is_the_sectors_mu_part_bit_for_bit() {
+    for t in [0.0, 0.3] {
+        let node = node(t);
+        let (_, _, blocks) = model();
+        let n = node.dimension();
+        // Ĝ(t) and the channels composed as `Sector::spectrum` and `Sector::of` compose them.
+        let phases: Vec<C64> = node.beats().iter().map(|w| C64::cis(-w.value * t)).collect();
+        let mut g = Mat::zeros(n, n);
+        for (k, ph) in phases.iter().enumerate() {
+            for (e, x) in g.data.iter_mut().zip(node.generator(k)) {
+                *e = e.mul_add(*x, *ph);
+            }
+        }
+        let mut work = Work::default();
+        let channels: Vec<Mat> = node.channels().iter().map(|c| sector::compose(n, c.components.iter().map(|p| (p.slot, &p.value)), &phases, &mut work)).collect();
+        let dense = node.channels();
+        let reach: Vec<&Mat> = dense.iter().flat_map(|c| c.components.iter().flat_map(|p| std::iter::once(&p.value).chain(p.gradient.iter()))).collect();
+        let (mut be, _) = decompose(&g, &blocks).unwrap();
+        let n_g: Vec<usize> = blocks.iter().map(|b| ground_locals(b).len()).collect();
+        refine_ground(&mut be, &g, &n_g).unwrap();
+        let (sp, ws) = Sector::spectrum(&node, &be, t).unwrap();
+        let (s, w) = Sector::of(&node, &be, t).unwrap();
+        let (old, _) = Sector::build(&g, &channels, &be, t, &reach).unwrap();
+        assert!(ws.0 > 0.0 && w.0 > ws.0, "the work: {ws:?} within {w:?}");
+        let bits = |m: &[C64]| m.iter().map(|z| (z.re.to_bits(), z.im.to_bits())).collect::<Vec<_>>();
+        for (name, other_pairs, other_mu, other_like) in [("of", s.pairs(), &s.mu, &s.ground_like), ("closed under the composed channels", old.pairs(), &old.mu, &old.ground_like)] {
+            assert_eq!(sp.pairs(), other_pairs, "t {t}: the places against {name}");
+            assert_eq!(bits(&sp.mu), bits(other_mu), "t {t}: μ against {name}");
+            assert_eq!(&sp.ground_like, other_like, "t {t}: the ground-like places against {name}");
+        }
+        assert_eq!(sp.dimension, s.dimension);
+    }
+}
+
 #[test]
 fn a_channel_off_the_ground_states_is_refused() {
     let (h, mut channels, blocks) = model();
@@ -898,6 +936,8 @@ fn measure_pgc3d_node() {
     rows.push(("F3 eig + refine", w.0, ms));
     let ((s, w), ms) = best(|| Sector::of(&n0, &be, 0.0).unwrap());
     rows.push(("F4 Sector::of", w.0, ms));
+    let ((_, w), ms) = best(|| Sector::spectrum(&n0, &be, 0.0).unwrap());
+    rows.push(("F4a Sector::spectrum (the pre-scan's)", w.0, ms));
     // The cut's P: the 34 ground-like places of least |μ| (PGC3D's s, spec 16 §14).
     let mut like: Vec<usize> = (0..s.dimension).filter(|&k| s.ground_like[k]).collect();
     like.sort_by(|&a, &b| s.mu[a].abs().total_cmp(&s.mu[b].abs()));

@@ -17,7 +17,7 @@
 //!   never stored dense (`kron.rs`).
 
 use super::rates::Rates;
-use super::{Basis, Sector};
+use super::{Basis, Sector, Spectrum};
 use crate::blocks::{ground_centre, ground_like_of, ground_locals, BlockEig};
 use crate::node::Node;
 use motion_atom::GROUND;
@@ -25,16 +25,33 @@ use motion_core::{Mat, Work, COMPLEX, C64, ELEMENTARY, MOVED};
 use std::sync::Arc;
 
 impl Sector {
-    /// The sector of a node's states in its dressed basis (spec §2). Precondition: `eig` the node's block
-    /// decomposition, refined for the reference. Guarantee: L̂ = diag(μ) + B·C with c_g cancelled exactly. Work: the
-    /// basis change of the channels, counted.
+    /// The sector of a node's states in its dressed basis (spec §2): its μ part (`spectrum`), then C on it.
+    /// Precondition: `eig` the node's block decomposition, refined for the reference. Guarantee: L̂ = diag(μ) + B·C
+    /// with c_g cancelled exactly; μ, the places and the ground-like places those of `spectrum`, bit for bit. Work:
+    /// `spectrum`'s, the channels' composition and C's (`refill`), counted.
     ///
-    /// The generator is the node's at time t: the beat slots composed, Ĝ(t) = Σ_k Ĝ_k e^{−iΩ_k t} (Ω_k the node's
-    /// `beats()`, the rest slot k = 0 at Ω₀ = 0), its channels likewise (the crate's convention, module
-    /// documentation; on scenes with beats the nodes are laid by the beat, each one a static node, spec §9).
-    /// Precondition also: every channel lands on the ground states (rows of node states < `GROUND` alone); `Err`
-    /// otherwise, and where the blocks do not number the node's n states.
+    /// The channels are the node's at time t, Σ_k L_c⁽ᵏ⁾e^{−iΩ_k t} (Ω_k the node's `beats()`, the rest slot k = 0 at
+    /// Ω₀ = 0; the crate's convention, module documentation; on scenes with beats the nodes are laid by the beat, each
+    /// one a static node, spec §9). `Err` where `spectrum` errs.
     pub fn of(node: &Node, eig: &BlockEig, t: f64) -> Result<(Sector, Work), String> {
+        let (spectrum, mut work) = Sector::spectrum(node, eig, t)?;
+        let n = node.dimension();
+        let phases: Vec<C64> = node.beats().iter().map(|w| C64::cis(-w.value * t)).collect();
+        let channels: Vec<Mat> = node.channels().iter().map(|c| compose(n, c.components.iter().map(|p| (p.slot, &p.value)), &phases, &mut work)).collect();
+        let (sector, w) = Sector::with_c(spectrum, &channels);
+        Ok((sector, work + w))
+    }
+
+    /// The μ part of a node's sector (spec §2; the prototype's dressed basis, s:refold.rs l.267–343): the places, μ
+    /// and the ground-like places, without C -- what the cut reads (spec §9.2 P0). The one constructor of μ.
+    /// Precondition: as `of`. Guarantee: the sector's closure judged on the channels' beat components and their
+    /// gradients (the composed channels' entries lie among their components', so the closure is the composed one's
+    /// too). Work: the generator's composition, the closure's reads and μ, counted.
+    ///
+    /// The generator is the node's at time t, Ĝ(t) = Σ_k Ĝ_k e^{−iΩ_k t}. `Err` where a channel's component lands
+    /// off the ground states (rows of node states < `GROUND` alone; then so does the composed channel), and where
+    /// the blocks do not number the node's n states.
+    pub fn spectrum(node: &Node, eig: &BlockEig, t: f64) -> Result<(Spectrum, Work), String> {
         let n = node.dimension();
         let phases: Vec<C64> = node.beats().iter().map(|w| C64::cis(-w.value * t)).collect();
         let mut work = Work(ELEMENTARY * phases.len() as f64);
@@ -46,10 +63,14 @@ impl Sector {
         }
         work += Work(COMPLEX * (phases.len() * n * n) as f64);
         let dense = node.channels();
-        let channels: Vec<Mat> = dense.iter().map(|c| compose(n, c.components.iter().map(|p| (p.slot, &p.value)), &phases, &mut work)).collect();
+        for (c, ch) in dense.iter().enumerate() {
+            for p in &ch.components {
+                lands_on_ground(c, &p.value)?;
+            }
+        }
         let reach: Vec<&Mat> = dense.iter().flat_map(|c| c.components.iter().flat_map(|p| std::iter::once(&p.value).chain(p.gradient.iter()))).collect();
-        let (sector, w) = Sector::build(&g, &channels, eig, t, &reach)?;
-        Ok((sector, work + w))
+        let (spectrum, w) = spectrum_of(&g, eig, t, &reach)?;
+        Ok((spectrum, work + w))
     }
 
     /// The sector of the generator `g` (n × n, at time t) and the channels' values `channels` on the dressed basis
@@ -57,154 +78,174 @@ impl Sector {
     /// channels' beat components and gradients, so that the derivative's refill stays in the sector). Crate-internal:
     /// the tests' entry with hand-made matrices.
     pub(crate) fn build(g: &Mat, channels: &[Mat], eig: &BlockEig, t: f64, reach: &[&Mat]) -> Result<(Sector, Work), String> {
-        let n = g.rows;
-        let mut work = Work::default();
-        // The dressed states, block after block, and V, W on the node's states.
-        let total: usize = eig.eig.blocks.iter().map(|b| b.len()).sum();
-        if total != n {
-            return Err(format!("the blocks number {total} dressed states, the node {n}"));
-        }
-        let nb = eig.eig.blocks.len();
-        let mut v = Mat::zeros(n, n);
-        let mut w = Mat::zeros(n, n);
-        let mut values = Vec::with_capacity(n);
-        let mut like = Vec::with_capacity(n);
-        let mut base = Vec::with_capacity(nb);
-        let mut block_of = vec![usize::MAX; n];
-        let mut at = 0;
-        for (k, block) in eig.eig.blocks.iter().enumerate() {
-            let e = &eig.eig.eigs[k];
-            base.push(at);
-            for (li, &i) in block.iter().enumerate() {
-                if i >= n {
-                    return Err(format!("block {k} holds state {i} of a node of {n}"));
-                }
-                block_of[i] = k;
-                for la in 0..block.len() {
-                    v[(i, at + la)] = e.right[(li, la)];
-                    w[(at + la, i)] = e.left[(la, li)];
-                }
-            }
-            values.extend_from_slice(&e.values);
-            like.extend(ground_like_of(e, &ground_locals(block)));
-            at += block.len();
-        }
-        work += Work(2.0 * MOVED * (n * n) as f64);
-        // Every channel lands on the ground states.
-        let ng = GROUND.min(n);
         for (c, l) in channels.iter().enumerate() {
-            for i in ng..n {
-                if (0..n).any(|j| l[(i, j)] != C64::ZERO) {
-                    return Err(format!("channel {c} lands on state {i}, not a ground state"));
-                }
-            }
-        }
-        // The sector: the diagonal pairs (X, X) of the blocks holding a ground state, closed under the jumps -- a
-        // channel takes (X, Y) to (blk(i), blk(j)) for every i it reaches from X and j it reaches from Y (spec §2;
-        // the prototype's sector, S §11: PGC3D's 32 states 576 places, not 1024).
-        let holds: Vec<bool> = eig.eig.blocks.iter().map(|b| b.iter().any(|&i| i < GROUND)).collect();
-        let mut member = vec![false; nb * nb];
-        let mut queue: Vec<(usize, usize)> = (0..nb).filter(|&x| holds[x]).map(|x| (x, x)).collect();
-        for &(x, y) in &queue {
-            member[x * nb + y] = true;
+            lands_on_ground(c, l)?;
         }
         let maps: Vec<&Mat> = channels.iter().chain(reach.iter().copied()).collect();
-        // targets[c][X]: the blocks channel c reaches from block X.
-        let targets: Vec<Vec<Vec<usize>>> = maps
-            .iter()
-            .map(|l| {
-                (0..nb)
-                    .map(|x| {
-                        let mut to = vec![false; nb];
-                        for &a in &eig.eig.blocks[x] {
-                            for i in 0..n {
-                                if l[(i, a)] != C64::ZERO {
-                                    to[block_of[i]] = true;
-                                }
-                            }
-                        }
-                        (0..nb).filter(|&k| to[k]).collect()
-                    })
-                    .collect()
-            })
-            .collect();
-        work += Work((maps.len() * n * n) as f64);
-        while let Some((x, y)) = queue.pop() {
-            for t in &targets {
-                for &tx in &t[x] {
-                    for &ty in &t[y] {
-                        if !member[tx * nb + ty] {
-                            member[tx * nb + ty] = true;
-                            queue.push((tx, ty));
-                        }
-                    }
-                }
-            }
-        }
-        // The places: the member pairs in order (X, Y), each row-major in its dressed states.
-        let mut pairs = Vec::new();
-        let mut full = Vec::new();
-        for x in 0..nb {
-            for y in 0..nb {
-                if !member[x * nb + y] {
-                    continue;
-                }
-                let (bx, by) = (eig.eig.blocks[x].len(), eig.eig.blocks[y].len());
-                for la in 0..bx {
-                    for lb in 0..by {
-                        let (a, b) = (base[x] + la, base[y] + lb);
-                        pairs.push((a, b));
-                        full.push(a * n + b);
-                    }
-                }
-            }
-        }
-        let d = pairs.len();
-        // The ground pairs (i, j) of the sector: i, j < g whose blocks' pair is a member.
-        let mut ground = Vec::new();
-        let mut ground_at = vec![usize::MAX; ng * ng];
-        for i in 0..ng {
-            for j in 0..ng {
-                if member[block_of[i] * nb + block_of[j]] {
-                    ground_at[i * ng + j] = ground.len();
-                    ground.push(i * ng + j);
-                }
-            }
-        }
-        // ν = −i(λ + shift − c_g).
-        let moved = eig.shift - ground_centre(g);
-        let nu: Vec<C64> = values
-            .iter()
-            .map(|&l| {
-                let z = if moved == 0.0 { l } else { l + C64::real(moved) };
-                C64::new(z.im, -z.re)
-            })
-            .collect();
-        let mu: Vec<C64> = pairs.iter().map(|&(a, b)| nu[a] + nu[b].conj()).collect();
-        let ground_like: Vec<bool> = pairs.iter().map(|&(a, b)| like[a] && like[b]).collect();
-        work += Work(MOVED * 3.0 * d as f64);
-        // The blocks (dressed labels start, length), their node states, and the member pairs with their offsets.
-        let blocks: Vec<(usize, usize)> = eig.eig.blocks.iter().zip(&base).map(|(b, &s)| (s, b.len())).collect();
-        let states: Vec<usize> = eig.eig.blocks.iter().flatten().copied().collect();
-        let mut pair_blocks = Vec::new();
-        let mut offset = 0;
-        for x in 0..nb {
-            for y in 0..nb {
-                if member[x * nb + y] {
-                    pair_blocks.push((x, y, offset));
-                    offset += blocks[x].1 * blocks[y].1;
-                }
-            }
-        }
-        let mut basis = Basis { n, g: ng, v, w, pairs, full, ground, ground_at, blocks, states, pair_blocks };
-        // C (r × d): C_(ij),(ab) = Σ_c (L_cV)_ia·(L_cV)_jb*, pair by pair over the channels (`refill`), not thresholded.
-        let (cm, wk) = refill(&basis, channels, channels);
-        work += wk;
-        basis.pairs.shrink_to_fit();
-        let basis = Arc::new(basis);
-        Ok((Sector { dimension: d, mu, c: cm, ground_like, basis, t }, work))
+        let (spectrum, work) = spectrum_of(g, eig, t, &maps)?;
+        let (sector, w) = Sector::with_c(spectrum, channels);
+        Ok((sector, work + w))
     }
 
+    /// The C part on a sector's μ part: C (r × d), C_(ij),(ab) = Σ_c (L_cV)_ia·(L_cV)_jb*, pair by pair over the
+    /// channels (`refill`), not thresholded. Work: `refill`'s.
+    fn with_c(spectrum: Spectrum, channels: &[Mat]) -> (Sector, Work) {
+        let (c, work) = refill(&spectrum.basis, channels, channels);
+        let Spectrum { dimension, mu, ground_like, basis, t } = spectrum;
+        (Sector { dimension, mu, c, ground_like, basis, t }, work)
+    }
+}
+
+/// `Err` where the channel `c`'s matrix `l` has an entry on a row of a node state ≥ `GROUND` (the refill lands on the
+/// ground states alone, spec §2).
+fn lands_on_ground(c: usize, l: &Mat) -> Result<(), String> {
+    for i in GROUND.min(l.rows)..l.rows {
+        if (0..l.cols).any(|j| l[(i, j)] != C64::ZERO) {
+            return Err(format!("channel {c} lands on state {i}, not a ground state"));
+        }
+    }
+    Ok(())
+}
+
+/// The μ part of the generator `g` (n × n, at time t) on the dressed basis `eig`, the closure following `maps`'
+/// structure (`Sector::spectrum`, `Sector::build`). Work: counted.
+fn spectrum_of(g: &Mat, eig: &BlockEig, t: f64, maps: &[&Mat]) -> Result<(Spectrum, Work), String> {
+    let n = g.rows;
+    let mut work = Work::default();
+    // The dressed states, block after block, and V, W on the node's states.
+    let total: usize = eig.eig.blocks.iter().map(|b| b.len()).sum();
+    if total != n {
+        return Err(format!("the blocks number {total} dressed states, the node {n}"));
+    }
+    let nb = eig.eig.blocks.len();
+    let mut v = Mat::zeros(n, n);
+    let mut w = Mat::zeros(n, n);
+    let mut values = Vec::with_capacity(n);
+    let mut like = Vec::with_capacity(n);
+    let mut base = Vec::with_capacity(nb);
+    let mut block_of = vec![usize::MAX; n];
+    let mut at = 0;
+    for (k, block) in eig.eig.blocks.iter().enumerate() {
+        let e = &eig.eig.eigs[k];
+        base.push(at);
+        for (li, &i) in block.iter().enumerate() {
+            if i >= n {
+                return Err(format!("block {k} holds state {i} of a node of {n}"));
+            }
+            block_of[i] = k;
+            for la in 0..block.len() {
+                v[(i, at + la)] = e.right[(li, la)];
+                w[(at + la, i)] = e.left[(la, li)];
+            }
+        }
+        values.extend_from_slice(&e.values);
+        like.extend(ground_like_of(e, &ground_locals(block)));
+        at += block.len();
+    }
+    work += Work(2.0 * MOVED * (n * n) as f64);
+    let ng = GROUND.min(n);
+    // The sector: the diagonal pairs (X, X) of the blocks holding a ground state, closed under the jumps -- a
+    // channel takes (X, Y) to (blk(i), blk(j)) for every i it reaches from X and j it reaches from Y (spec §2;
+    // the prototype's sector, S §11: PGC3D's 32 states 576 places, not 1024).
+    let holds: Vec<bool> = eig.eig.blocks.iter().map(|b| b.iter().any(|&i| i < GROUND)).collect();
+    let mut member = vec![false; nb * nb];
+    let mut queue: Vec<(usize, usize)> = (0..nb).filter(|&x| holds[x]).map(|x| (x, x)).collect();
+    for &(x, y) in &queue {
+        member[x * nb + y] = true;
+    }
+    // targets[c][X]: the blocks channel c reaches from block X.
+    let targets: Vec<Vec<Vec<usize>>> = maps
+        .iter()
+        .map(|l| {
+            (0..nb)
+                .map(|x| {
+                    let mut to = vec![false; nb];
+                    for &a in &eig.eig.blocks[x] {
+                        for i in 0..n {
+                            if l[(i, a)] != C64::ZERO {
+                                to[block_of[i]] = true;
+                            }
+                        }
+                    }
+                    (0..nb).filter(|&k| to[k]).collect()
+                })
+                .collect()
+        })
+        .collect();
+    work += Work((maps.len() * n * n) as f64);
+    while let Some((x, y)) = queue.pop() {
+        for t in &targets {
+            for &tx in &t[x] {
+                for &ty in &t[y] {
+                    if !member[tx * nb + ty] {
+                        member[tx * nb + ty] = true;
+                        queue.push((tx, ty));
+                    }
+                }
+            }
+        }
+    }
+    // The places: the member pairs in order (X, Y), each row-major in its dressed states.
+    let mut pairs = Vec::new();
+    let mut full = Vec::new();
+    for x in 0..nb {
+        for y in 0..nb {
+            if !member[x * nb + y] {
+                continue;
+            }
+            let (bx, by) = (eig.eig.blocks[x].len(), eig.eig.blocks[y].len());
+            for la in 0..bx {
+                for lb in 0..by {
+                    let (a, b) = (base[x] + la, base[y] + lb);
+                    pairs.push((a, b));
+                    full.push(a * n + b);
+                }
+            }
+        }
+    }
+    let d = pairs.len();
+    // The ground pairs (i, j) of the sector: i, j < g whose blocks' pair is a member.
+    let mut ground = Vec::new();
+    let mut ground_at = vec![usize::MAX; ng * ng];
+    for i in 0..ng {
+        for j in 0..ng {
+            if member[block_of[i] * nb + block_of[j]] {
+                ground_at[i * ng + j] = ground.len();
+                ground.push(i * ng + j);
+            }
+        }
+    }
+    // ν = −i(λ + shift − c_g).
+    let moved = eig.shift - ground_centre(g);
+    let nu: Vec<C64> = values
+        .iter()
+        .map(|&l| {
+            let z = if moved == 0.0 { l } else { l + C64::real(moved) };
+            C64::new(z.im, -z.re)
+        })
+        .collect();
+    let mu: Vec<C64> = pairs.iter().map(|&(a, b)| nu[a] + nu[b].conj()).collect();
+    let ground_like: Vec<bool> = pairs.iter().map(|&(a, b)| like[a] && like[b]).collect();
+    work += Work(MOVED * 3.0 * d as f64);
+    // The blocks (dressed labels start, length), their node states, and the member pairs with their offsets.
+    let blocks: Vec<(usize, usize)> = eig.eig.blocks.iter().zip(&base).map(|(b, &s)| (s, b.len())).collect();
+    let states: Vec<usize> = eig.eig.blocks.iter().flatten().copied().collect();
+    let mut pair_blocks = Vec::new();
+    let mut offset = 0;
+    for x in 0..nb {
+        for y in 0..nb {
+            if member[x * nb + y] {
+                pair_blocks.push((x, y, offset));
+                offset += blocks[x].1 * blocks[y].1;
+            }
+        }
+    }
+    let mut basis = Basis { n, g: ng, v, w, pairs, full, ground, ground_at, blocks, states, pair_blocks };
+    basis.pairs.shrink_to_fit();
+    Ok((Spectrum { dimension: d, mu, ground_like, basis: Arc::new(basis), t }, work))
+}
+
+impl Sector {
     /// The pairs (a, b) of dressed-state indices in place order: the sector's block pairs (X, Y) in order, each
     /// row-major in its dressed states. Work: none.
     pub fn pairs(&self) -> &[(usize, usize)] {

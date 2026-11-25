@@ -74,6 +74,30 @@ pub struct Sector {
     t: f64,
 }
 
+/// A sector's μ part (`Sector::spectrum`, spec §2): its places, μ and the ground-like places on the dressed basis,
+/// without C -- what the cut reads (the selection's pre-scan, spec §9.2 P0), as the prototype's dressed basis
+/// (s:refold.rs l.267–343). `Sector::of` makes this first and C on it; μ is made nowhere else.
+#[derive(Clone, Debug)]
+pub struct Spectrum {
+    /// d, the sector's dimension: Σ b_X·b_Y over its member block pairs.
+    pub dimension: usize,
+    /// μ = ν_a + ν_b* per place (1/µs).
+    pub mu: Vec<C64>,
+    /// Per place whether it is ground-like (both dressed states ground-like).
+    pub ground_like: Vec<bool>,
+    /// The dressed basis (the sector's, once C is made on it).
+    basis: Arc<Basis>,
+    /// The node's time the generator was composed at (µs).
+    t: f64,
+}
+
+impl Spectrum {
+    /// The places (a, b) in order, as `Sector::pairs`. Work: none.
+    pub fn pairs(&self) -> &[(usize, usize)] {
+        &self.basis.pairs
+    }
+}
+
 /// The dressed basis of a sector (private): n the node's states; V (n × n, row i a node state, column a a dressed
 /// state) and W = V⁻¹ (row a a dressed state, column i a node state), both block-diagonal up to the numbering.
 #[derive(Clone, Debug)]
