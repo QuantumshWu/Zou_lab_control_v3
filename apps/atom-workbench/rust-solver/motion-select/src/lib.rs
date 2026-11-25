@@ -20,4 +20,4 @@ pub use landing::Landing;
 pub use nominate::{nominate, Candidate, Chain};
 pub use paths::{Account, Accounts, Path, PathSet, Paths};
 pub use recheck::{recheck, Recheck};
-pub use select::{judge, paths_needed, select, Choice, Judgement, Scouted, TopUp};
+pub use select::{judge, paths_needed, select, Choice, Floors, Judgement, Scouted, TopUp, WalkState, Walks};

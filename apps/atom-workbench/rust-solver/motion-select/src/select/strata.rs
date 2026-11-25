@@ -7,7 +7,8 @@
 use crate::paths::{Path, PathSet, Paths};
 use motion_atom::GROUND;
 use motion_core::units::{GROUP, SEED};
-use motion_core::{Purpose, Stream, Vec3, C64};
+use super::Walks;
+use motion_core::{Purpose, Stream, Vec3};
 use motion_model::Model;
 use motion_step::{Fate, Outcome, Trajectory};
 
@@ -37,7 +38,15 @@ pub(crate) fn spacing(runs: &[(Trajectory, Outcome)]) -> f64 {
 /// n paths of length `length` from the runs on `model` (the model they ran on; its scene and depths give the loss
 /// energies), the run's length `run` and τ_mem `memory`. Guarantee: a pure function of its inputs (the starts by
 /// the `Resample` stream of each walk). Work: none counted (the loss energies' few per reading).
-pub(crate) fn draw(runs: &[(Trajectory, Outcome)], model: &Model, n: usize, length: f64, run: f64, memory: f64) -> Paths {
+pub(crate) fn draw(
+    runs: &[(Trajectory, Outcome)],
+    model: &Model,
+    walks: &dyn Walks,
+    n: usize,
+    length: f64,
+    run: f64,
+    memory: f64,
+) -> Result<Paths, String> {
     let held: Vec<usize> = (0..runs.len()).filter(|&i| lost_at(&runs[i].1).is_none() && runs[i].1.readings.len() >= 2).collect();
     let lost: Vec<usize> = (0..runs.len()).filter(|&i| lost_at(&runs[i].1).is_some() && runs[i].1.readings.len() >= 2).collect();
     let total = (held.len() + lost.len()).max(1) as f64;
@@ -55,7 +64,7 @@ pub(crate) fn draw(runs: &[(Trajectory, Outcome)], model: &Model, n: usize, leng
         }
         let share = stratum.len() as f64 / total;
         for &i in stratum.iter().take(take) {
-            set.paths.push(path(&runs[i], model, share / take as f64, lost_stratum, length));
+            set.paths.push(path(&runs[i], model, walks, share / take as f64, lost_stratum, length)?);
         }
     }
     let h = spacing(runs);
@@ -69,11 +78,11 @@ pub(crate) fn draw(runs: &[(Trajectory, Outcome)], model: &Model, n: usize, leng
     if windows.is_empty() {
         windows.push((0.0, length));
     }
-    Paths { set, spacing: h, length, windows, run }
+    Ok(Paths { set, spacing: h, length, windows, run })
 }
 
 /// One path of a walk (spec §9–§10).
-fn path(run: &(Trajectory, Outcome), model: &Model, weight: f64, lost: bool, length: f64) -> Path {
+fn path(run: &(Trajectory, Outcome), model: &Model, walks: &dyn Walks, weight: f64, lost: bool, length: f64) -> Result<Path, String> {
     let (traj, outcome) = run;
     let depths = model.depths();
     let hm = model.scene().hbar_over_mass();
@@ -95,17 +104,10 @@ fn path(run: &(Trajectory, Outcome), model: &Model, weight: f64, lost: bool, len
     let start = first + room * stream.uniform();
     let nodes: Vec<(f64, Vec3, Vec3)> =
         outcome.readings.iter().filter(|r| r.held && r.t >= start && r.t <= start + length).map(|r| (r.t, r.r, r.kappa)).collect();
-    let at_start = outcome.readings.iter().find(|r| r.held && r.t >= start);
-    // The ground block at the start: the reading's ground populations (its coherences are not read).
-    let mut block = vec![C64::ZERO; GROUND * GROUND];
-    if let Some(r) = at_start {
-        let p = ground(&r.rows);
-        for g in 0..GROUND {
-            block[g * GROUND + g] = C64::real(p[g]);
-        }
-    }
     let start = nodes.first().map_or(start, |n| n.0);
-    Path {
+    // The ground block at the start, coherences included, by the walk's replay (spec §10).
+    let block = walks.state_at(run, start)?.ground;
+    Ok(Path {
         walk: traj.start.trajectory,
         group: traj.start.trajectory as usize / GROUP,
         lost,
@@ -115,5 +117,5 @@ fn path(run: &(Trajectory, Outcome), model: &Model, weight: f64, lost: bool, len
         ground: block,
         history,
         lost_at: lost_at(outcome),
-    }
+    })
 }
