@@ -190,7 +190,7 @@ fn measured(pur: &Purchase, tables: &Tables, j: usize) -> [f64; 3] {
     let mut ratios = [1.0f64, 0.0, 1.0];
     let mut sc = TableScratch::default();
     for &(r, k) in &at {
-        for making in [Making { lift: false, probes: false }, Making { lift: true, probes: false }] {
+        for making in [Making { lift: false, probes: crate::node::Probing::NONE }, Making { lift: true, probes: crate::node::Probing::NONE }] {
             let Some((made, _, _)) = node_at(pur, tables, r, k, making, TermsRule::Exactly(j), &mut sc) else { continue };
             let worst = tables.pieces[made.piece].worst;
             let i = made.interpolation;

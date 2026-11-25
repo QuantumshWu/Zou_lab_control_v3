@@ -334,7 +334,7 @@ impl Step {
         // The middle node: with the lift on a reading step; with the probes only on an explicit model (K_f's force
         // operators); the second moment is read on the state (`Node::gradient_moment`) [prototype int:selected.rs
         // l.3894–3907].
-        let mid = node_at(model, &rh, &kh, tm, Making { lift: !stops.is_empty(), probes: ctx.explicit }).map_err(StepError::Failed)?;
+        let mid = node_at(model, &rh, &kh, tm, Making { lift: !stops.is_empty(), probes: if ctx.explicit { motion_model::Probing::FORCE } else { motion_model::Probing::NONE } }).map_err(StepError::Failed)?;
         work += mid.work().0;
         let (n, slots) = (mid.dimension(), mid.beats().len());
         let beats: Vec<f64> = mid.beats().iter().map(|b| b.value).collect();
@@ -364,8 +364,8 @@ impl Step {
         work += n as f64 * (ELEMENTARY + COMPLEX);
         // The nodes: the middle, and the ends on explicit models.
         let ends = if ctx.explicit {
-            let minus = node_at(model, &std::array::from_fn(|a| rh[a] - v[a] * half), &kh, t0, Making { lift: false, probes: true }).map_err(StepError::Failed)?;
-            let plus = node_at(model, &std::array::from_fn(|a| rh[a] + v[a] * half), &kh, t0 + tau, Making { lift: false, probes: true }).map_err(StepError::Failed)?;
+            let minus = node_at(model, &std::array::from_fn(|a| rh[a] - v[a] * half), &kh, t0, Making { lift: false, probes: motion_model::Probing::FORCE }).map_err(StepError::Failed)?;
+            let plus = node_at(model, &std::array::from_fn(|a| rh[a] + v[a] * half), &kh, t0 + tau, Making { lift: false, probes: motion_model::Probing::FORCE }).map_err(StepError::Failed)?;
             work += minus.work().0 + plus.work().0;
             Some((minus, plus))
         } else {

@@ -49,7 +49,7 @@ use motion_core::{Herm, Mat, Vec3, Work, C64};
 /// The node's flat layout, pool and buffers (spec 13 §1.1, §9); crate-internal until the switch-over.
 pub(crate) mod flat;
 
-pub use flat::{tensor_index, ClassLayout, ComponentLayout, DecayPair, Making, Node, NodeLayout, NodeRef, Probes};
+pub use flat::{tensor_index, ClassLayout, ComponentLayout, DecayPair, Making, Node, NodeLayout, NodeRef, Probes, Probing};
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};

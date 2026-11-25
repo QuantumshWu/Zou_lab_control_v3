@@ -367,7 +367,7 @@ fn the_second_moment_on_the_state_is_the_probes_one() {
     use motion_core::C64;
     let model = model("tweezer-beam");
     for (r, kappa, t) in [([0.05, -0.02, 0.1], [1.0, -2.0, 0.5], 0.3), ([0.3, 0.1, -0.2], [0.0, 4.0, -1.0], 1.7)] {
-        let node = model.node(r, kappa, t, motion_model::Making { lift: false, probes: true }).unwrap();
+        let node = model.node(r, kappa, t, motion_model::Making { lift: false, probes: motion_model::Probing::ALL }).unwrap();
         let n = node.dimension();
         let phases: Vec<C64> = node.beats().iter().map(|b| C64::cis(-b.value * t)).collect();
         let x: Vec<C64> = (0..n).map(|p| C64::new(0.3 + 0.1 * p as f64, 0.05 * (p as f64 - 2.0))).collect();
