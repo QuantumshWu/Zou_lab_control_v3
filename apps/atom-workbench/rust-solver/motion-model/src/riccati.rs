@@ -113,9 +113,9 @@ impl Basis {
     }
 }
 
-/// The ratio of successive changes past which a node maps again (spec 10 §1 `MAP_AGAIN`); its callers read `Fold::c`
-/// against it.
-pub const MAP_AGAIN: f64 = iterate::MAP_AGAIN;
+/// The ratio of successive changes past which a node maps again (`motion_core::units::MAP_AGAIN`, spec 10 §1); its
+/// callers read `Fold::c` against it.
+pub use motion_core::units::MAP_AGAIN;
 
 /// The exact fold of a sector on the slow set P (spec §3.2), with what the node's solves, its sufficiency reading,
 /// a dual made later and its landing need.
