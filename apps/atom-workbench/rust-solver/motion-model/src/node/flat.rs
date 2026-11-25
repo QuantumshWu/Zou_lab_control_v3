@@ -41,8 +41,6 @@ pub struct ComponentLayout {
     pub end: u32,
     /// Per element (b, a), indices into P, in the order they lie in `Node::jump`.
     pub entries: Vec<(u16, u16)>,
-    /// Per element its plane wave's wave vector (1/µm).
-    pub waves: Vec<Vec3>,
 }
 
 /// One photon class with its components (spec 12 §8 `classes`).
@@ -313,7 +311,7 @@ mod tests {
     fn layout() -> Arc<NodeLayout> {
         let rest = Beat { coordinates: vec![0], value: 0.0 };
         let up = Beat { coordinates: vec![1], value: 2.0 };
-        let comp = |slot: u32, start: u32, entries: Vec<(u16, u16)>| ComponentLayout { axis: 0, slot, reference: 0, start, end: start + entries.len() as u32, waves: vec![[0.0; 3]; entries.len()], entries };
+        let comp = |slot: u32, start: u32, entries: Vec<(u16, u16)>| ComponentLayout { axis: 0, slot, reference: 0, start, end: start + entries.len() as u32, entries };
         let class = Class { wave_number: 1.0, spread: 0.0, absorbed: 0.0 };
         let classes = vec![ClassLayout { class, components: vec![comp(0, 0, vec![(0, 0), (0, 1)]), comp(1, 2, vec![(0, 1)])] }];
         let pairs = vec![
