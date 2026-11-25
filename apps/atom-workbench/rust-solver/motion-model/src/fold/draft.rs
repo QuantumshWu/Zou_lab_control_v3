@@ -101,21 +101,18 @@ pub(crate) fn blocks_of(atoms: &Atoms, frame: &Frame, p: &Retained) -> Blocks {
 }
 
 /// The span of a set of vectors (§5.7): Gram–Schmidt (two passes, Frobenius) in the order of ‖v_a‖·b_a descending,
-/// a residual kept as a new direction where ‖r‖·b_a > n·u·top, or, given the gradients' bounds g_a and their top
-/// (`gradient`), where ‖r‖·g_a > n·u·top_g; its share dropped otherwise, the larger of Σ‖r‖·b_a/top and
-/// Σ‖r‖·g_a/top_g (the values' and the gradients' alike, §5.9). Returns the orthonormal basis, every vector's
-/// coordinates on it and the dropped share. Work: n²·length `COMPLEX`.
-pub(crate) fn span(vectors: &[Vec<C64>], bounds: &[f64], top: f64, gradient: Option<(&[f64], f64)>) -> (Vec<Vec<C64>>, Vec<Vec<C64>>, f64, Work) {
+/// a residual kept as a new direction where ‖r‖·b_a > n·u·top or ‖r‖·g_a > n·u·top_g (g_a the atom's gradient bound,
+/// `gradient` = (g, top_g)); its share dropped otherwise, the larger of Σ‖r‖·b_a/top and Σ‖r‖·g_a/top_g: the values
+/// and the gradients alike, the one truncation rule of the families' span and the direct terms' (§5.7, §5.9).
+/// Returns the orthonormal basis, every vector's coordinates on it and the dropped share. Work: n²·length `COMPLEX`.
+pub(crate) fn span(vectors: &[Vec<C64>], bounds: &[f64], top: f64, gradient: (&[f64], f64)) -> (Vec<Vec<C64>>, Vec<Vec<C64>>, f64, Work) {
     let n = vectors.len();
     let len = vectors.first().map_or(0, Vec::len);
     let norm = |v: &[C64]| v.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by(|&a, &b| (norm(&vectors[b]) * bounds[b]).total_cmp(&(norm(&vectors[a]) * bounds[a])).then(a.cmp(&b)));
     let tolerance = n as f64 * UNIT_ROUNDOFF * top;
-    let (gbounds, top_g) = match gradient {
-        Some((g, t)) => (g, t),
-        None => (bounds, 0.0),
-    };
+    let (gbounds, top_g) = gradient;
     let tolerance_g = n as f64 * UNIT_ROUNDOFF * top_g;
     let mut dropped_g = 0.0;
     let mut basis: Vec<Vec<C64>> = Vec::new();
@@ -329,8 +326,12 @@ pub(crate) fn draft_of(scene: &Scene, atoms: Arc<Atoms>, frame: &Frame, blocks: 
         v
     };
     let fro = |v: &[C64]| v.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
-    let z_top = amplitudes.iter().map(|z| families[z.family as usize].atoms.iter().map(|&a| fro(&amp_matrix(a as usize, z)) * bound_of(a as usize)).fold(0.0, f64::max) / z.gap_one).fold(0.0, f64::max);
-    let w_top = legs.iter().map(|w| families[w.family as usize].atoms.iter().map(|&a| fro(&leg_matrix(a as usize, w)) * bound_of(a as usize)).fold(0.0, f64::max)).fold(0.0, f64::max);
+    // The tops over the values' bounds b_a and over the gradients' g_a = b_a·G_a alike (the span's one rule).
+    let gbound_of = |a: usize| bound_of(a) * gradient_of(a);
+    let z_top_with = |b: &dyn Fn(usize) -> f64| amplitudes.iter().map(|z| families[z.family as usize].atoms.iter().map(|&a| fro(&amp_matrix(a as usize, z)) * b(a as usize)).fold(0.0, f64::max) / z.gap_one).fold(0.0, f64::max);
+    let w_top_with = |b: &dyn Fn(usize) -> f64| legs.iter().map(|w| families[w.family as usize].atoms.iter().map(|&a| fro(&leg_matrix(a as usize, w)) * b(a as usize)).fold(0.0, f64::max)).fold(0.0, f64::max);
+    let (z_top, w_top) = (z_top_with(&bound_of), w_top_with(&bound_of));
+    let (z_top_g, w_top_g) = (z_top_with(&gbound_of), w_top_with(&gbound_of));
     let mut dropped = 0.0_f64;
     for fi in 0..families.len() {
         let fam = families[fi].clone();
@@ -341,11 +342,15 @@ pub(crate) fn draft_of(scene: &Scene, atoms: Arc<Atoms>, frame: &Frame, blocks: 
             .collect();
         let vectors: Vec<Vec<C64>> = pieces.iter().map(|p| p.concat()).collect();
         let bounds: Vec<f64> = atoms_f.iter().map(|&a| bound_of(a)).collect();
-        let top = match fam.kind {
-            FamilyKind::Amplitude => fam.sums.iter().map(|&s| z_top * amplitudes[s as usize].gap_one).fold(f64::INFINITY, f64::min),
-            FamilyKind::Leg => w_top,
+        let gbounds: Vec<f64> = atoms_f.iter().map(|&a| gbound_of(a)).collect();
+        let (top, top_g) = match fam.kind {
+            FamilyKind::Amplitude => {
+                let least = |t: f64| fam.sums.iter().map(|&s| t * amplitudes[s as usize].gap_one).fold(f64::INFINITY, f64::min);
+                (least(z_top), least(z_top_g))
+            }
+            FamilyKind::Leg => (w_top, w_top_g),
         };
-        let (basis, coords, drop_f, w) = span(&vectors, &bounds, top, None);
+        let (basis, coords, drop_f, w) = span(&vectors, &bounds, top, (&gbounds, top_g));
         work += w;
         dropped = dropped.max(drop_f);
         let rank = basis.len();
@@ -531,7 +536,7 @@ pub(crate) fn draft_of(scene: &Scene, atoms: Arc<Atoms>, frame: &Frame, blocks: 
         // The gradients' bounds alike: the node writes Σ_a ∇x_a·v_a with the same coordinates (§5.9).
         let gbounds: Vec<f64> = list.iter().map(|&a| bound_of(a) * gradient_of(a)).collect();
         let top_g = vectors.iter().zip(&gbounds).map(|(v, g)| fro(v) * g).fold(0.0, f64::max);
-        let (basis, coords, drop_d, w) = span(&vectors, &bounds, top, Some((&gbounds, top_g)));
+        let (basis, coords, drop_d, w) = span(&vectors, &bounds, top, (&gbounds, top_g));
         work += w;
         dropped = dropped.max(drop_d);
         let target = if matches!(l, Landing::H(_)) { TableTarget::Generator } else { TableTarget::Jump };
