@@ -24,47 +24,47 @@ use motion_core::units::rounding;
 use motion_core::{Herm, Mat, Mat3, Vec3, Work, C64, COMPLEX, DIVISION};
 use motion_model::riccati::{self, Dual, Fold, Rates, Sector};
 use motion_atom::GROUND;
-use motion_model::{decompose, BlockEig, Class, Node};
+use motion_model::{decompose, tensor_index, BlockEig, Class, Node};
 
 /// The step's momentum diffusion on the middle state x (spec §7). Owner: "动量扩散的二次型". Precondition:
-/// `channels` the middle's channels (a source each (class, part), `photon::sources`); `fast` the step's K_f with the
-/// probes F_tot (n × n, `total_force`) on explicit models, none on all-ground ones. Returns the second moment's rate
+/// `channels` the middle's channels (a source each (class, part), `photon::sources`); `gradient` the channels' second
+/// moment ½Σ_c sym(∂_aL_c†∂_bL_c) on x, the node's one implementation (`Probes::gradient` read by `second_moment`); `fast`
+/// the step's K_f with the probes F_tot (n × n, `Probes::force`) on explicit models, none on all-ground ones. Returns the second moment's rate
 /// C = 2D (1/µm²/µs, symmetric positive semidefinite to round-off), the force F_s the jumps do not carry (1/µm/µs), and
 /// the size its entries are summed from (for `factor`'s rounding). Work: per source and axis n² `COMPLEX` products,
 /// the K_f terms' 6n² `COMPLEX`.
 pub(crate) fn diffusion(
     channels: &[ChannelAt],
     classes: &[Class],
+    gradient: &Mat3,
     fast: Option<(&[Herm; 3], &[Mat; 3])>,
     x: &[C64],
 ) -> (Mat3, Vec3, f64, Work) {
     let _p = crate::prof::section("diffusion");
     let n = x.len();
     let norm: f64 = x.iter().map(|c| c.norm_sqr()).sum();
-    let mut c2 = [[0.0; 3]; 3];
+    // The second moment's rate C = 2·½Σ sym(∂L†∂L), the node's.
+    let mut c2 = gradient.map(|row| row.map(|v| 2.0 * v));
+    let mut scale = (0..3).map(|a| c2[a][a].abs()).fold(0.0_f64, f64::max);
     let mut drift = [0.0; 3];
-    let mut scale = 0.0_f64;
     let mut work = 0.0;
     for (class, part) in sources(channels) {
         let cl = &classes[class];
         {
-            let (mut r, mut m, mut c) = (0.0, [0.0; 3], [[0.0; 3]; 3]);
+            let (mut r, mut m) = (0.0, [0.0; 3]);
             for ch in channels.iter().filter(|ch| ch.class == class && ch.part == part) {
                 let u = ch.value.apply(x).0;
                 let du: [Vec<C64>; 3] = std::array::from_fn(|i| ch.gradient[i].apply(x).0);
                 r += u.iter().map(|z| z.norm_sqr()).sum::<f64>();
                 for i in 0..3 {
                     m[i] += inner(&u, &du[i]).im;
-                    for j in 0..3 {
-                        c[i][j] += inner(&du[i], &du[j]).re;
-                    }
                 }
-                work += COMPLEX * (4 * n * n + 13 * n) as f64;
+                work += COMPLEX * (4 * n * n + 4 * n) as f64;
             }
             if r == 0.0 {
                 continue;
             }
-            let (r, m, c) = (r / norm, m.map(|v| v / norm), c.map(|row| row.map(|v| v / norm)));
+            let (r, m) = (r / norm, m.map(|v| v / norm));
             let mut k = m.map(|v| v / r);
             let size = dot(&k, &k).sqrt();
             if size > cl.absorbed {
@@ -73,14 +73,14 @@ pub(crate) fn diffusion(
             for i in 0..3 {
                 drift[i] += m[i] - r * k[i];
                 for j in 0..3 {
-                    c2[i][j] += c[i][j] - r * k[i] * k[j];
-                    scale = scale.max(c[i][i].abs() + r * k[i] * k[i]);
+                    c2[i][j] -= r * k[i] * k[j];
+                    scale = scale.max(r * k[i] * k[i]);
                 }
             }
         }
     }
     if let Some((fast, force)) = fast {
-        // F_tot,b x, the probes of `total_force`.
+        // F_tot,b x, the node's force probes.
         let ftot: [Vec<C64>; 3] = std::array::from_fn(|b| force[b].apply(x).0);
         work += 3.0 * COMPLEX * (n * n) as f64;
         let kx: [Vec<C64>; 3] = std::array::from_fn(|a| fast[a].0.apply(x).0);
@@ -110,31 +110,52 @@ pub(crate) fn diffusion(
     (c2, drift, scale, Work(work + 60.0))
 }
 
-/// F_tot,b = −Σ_k e^{−iΩ_k t}∂_bĜ_k − (i/2)Σ_c(L_c†∂_bL_c − ∂_bL_c†L_c) on a node at the channels' time (n × n,
-/// Hermitian), the force probes of K_f (spec §7 step 5). Work: per channel two n³ products per axis.
-pub(crate) fn total_force(node: &Node, phases: &[C64], channels: &[ChannelAt]) -> ([Mat; 3], Work) {
-    let _p = crate::prof::section("kf: probes");
+/// A node's per-slot n × n parts (`Probes::force`, `gradient`; the layout of `decay`) composed at the slots' phases:
+/// Σ_k e^{−iΩ_k t}·P_k (n × n). Work: S·n² `COMPLEX`.
+pub(crate) fn composed(parts: &[C64], phases: &[C64], n: usize) -> (Mat, Work) {
+    let mut out = Mat { rows: n, cols: n, data: vec![C64::ZERO; n * n] };
+    for (k, ph) in phases.iter().enumerate() {
+        for (e, v) in out.data.iter_mut().zip(&parts[k * n * n..(k + 1) * n * n]) {
+            *e = e.mul_add(*ph, *v);
+        }
+    }
+    (out, Work(COMPLEX * (phases.len() * n * n) as f64))
+}
+
+/// The channels' second moment ½Σ_c sym(∂_aL_c†∂_bL_c) on the state x (1/µm²/µs; the node's `Probes::gradient`, its
+/// six parts composed at the slots' phases, the real part of ⟨x|·|x⟩/‖x‖²). Precondition: the node made with
+/// `Making { probes: true }`. Work: per part `composed`'s and n² `COMPLEX`.
+pub(crate) fn second_moment(node: &Node, phases: &[C64], x: &[C64]) -> Result<(Mat3, Work), String> {
+    let probes = node.probes().ok_or("the node was made without its probes")?;
+    let n = node.dimension();
+    let norm: f64 = x.iter().map(|c| c.norm_sqr()).sum();
+    let mut out = [[0.0; 3]; 3];
+    let mut work = 0.0;
+    for a in 0..3 {
+        for b in a..3 {
+            let (m, w) = composed(&probes.gradient[tensor_index(a, b)], phases, n);
+            let (mx, w1) = m.apply(x);
+            let v = inner(x, &mx).re / norm;
+            out[a][b] = v;
+            out[b][a] = v;
+            work += w.0 + w1.0 + COMPLEX * n as f64;
+        }
+    }
+    Ok((out, Work(work)))
+}
+
+/// F_tot on a node at its slots' phases (n × n per lab axis): the node's `Probes::force` composed (`composed`).
+/// Precondition: the node made with `Making { probes: true }`. Work: 3 `composed`.
+pub(crate) fn total_force(node: &Node, phases: &[C64]) -> Result<([Mat; 3], Work), String> {
+    let probes = node.probes().ok_or("the node was made without its probes")?;
     let n = node.dimension();
     let mut work = 0.0;
-    let out = std::array::from_fn(|b| {
-        let mut f = Mat { rows: n, cols: n, data: vec![C64::ZERO; n * n] };
-        for (k, p) in phases.iter().enumerate() {
-            for (e, g) in f.data.iter_mut().zip(node.gradient(b, k)) {
-                *e = e.mul_add(-*p, *g);
-            }
-        }
-        for c in channels {
-            let (a1, w1) = Mat::adjoint_mul(&c.value, &c.gradient[b]);
-            let (a2, w2) = Mat::adjoint_mul(&c.gradient[b], &c.value);
-            work += w1.0 + w2.0;
-            for ((e, x), y) in f.data.iter_mut().zip(&a1.data).zip(&a2.data) {
-                *e = e.mul_add(C64::new(0.0, -0.5), *x - *y);
-            }
-        }
-        work += COMPLEX * ((phases.len() + channels.len()) * n * n) as f64;
-        f
+    let out = std::array::from_fn(|a| {
+        let (m, w) = composed(&probes.force[a], phases, n);
+        work += w.0;
+        m
     });
-    (out, Work(work))
+    Ok((out, Work(work)))
 }
 
 /// One node's fast part (`fast_part`): K_f, the fold, its sector and dressed basis (for the first order), the map's

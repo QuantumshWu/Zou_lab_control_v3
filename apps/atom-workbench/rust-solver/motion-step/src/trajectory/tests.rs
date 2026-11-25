@@ -37,11 +37,15 @@ fn two_runs_are_bit_for_bit_the_same() {
 
 #[test]
 fn readings_are_bystanders_and_replays_are_bit_equal() {
+    // 14 §9: a reading step makes its middle node with the lift (and may take a term more), so a trajectory is the
+    // same bit for bit up to its first reading step; a replay takes the reading step as the run did, bit for bit.
     let model = model("tweezer-beam");
     let reads = windows();
-    let with = trajectory().run(&model, 0.1, &[0.35, 1.0, 2.0], &reads);
+    let with = trajectory().run(&model, 0.1, &[1.0, 2.0], &reads);
     let without = trajectory().run(&model, 0.1, &[2.0], &reads);
-    assert_eq!(with.readings.last().unwrap(), without.readings.last().unwrap());
+    let before = |o: &Outcome| o.checkpoints.iter().filter(|c| c.t() < 1.0 - 1e-9).map(|c| c.state.clone()).collect::<Vec<_>>();
+    assert!(!before(&with).is_empty());
+    assert_eq!(before(&with), before(&without));
     let at = with.readings.iter().find(|r| r.t == 1.0).unwrap();
     let checkpoint = with.checkpoints.iter().filter(|c| c.t() < 1.0).last().unwrap();
     let (replayed, _) = trajectory().replay(&model, 0.1, checkpoint, 1.0, &reads);
@@ -155,7 +159,7 @@ fn profile_an_explicit_step() {
     let t = std::time::Instant::now();
     let (model, _) = Model::build(scene, atom, tweezer, Retained { states }, None, 10.0, &|_, _, _| 0.0).unwrap();
     eprintln!("model {:.3} s, explicit {}", t.elapsed().as_secs_f64(), model.is_explicit());
-    let node = model.node(&[0.01, 0.0, 0.0], &[0.1, 0.0, 0.0], 0.0).unwrap();
+    let node = model.node([0.01, 0.0, 0.0], [0.1, 0.0, 0.0], 0.0, motion_model::Making::default()).unwrap();
     let n = node.dimension();
     eprintln!("n {n}, beats {:?}", node.beats());
     eprintln!("diag {:?}", (0..n).map(|p| node.generator(0)[p * n + p]).map(|c| (c.re, c.im)).collect::<Vec<_>>());
