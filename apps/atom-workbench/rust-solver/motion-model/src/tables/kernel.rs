@@ -57,74 +57,142 @@ pub(crate) fn sum_terms(src: &KernelSource, terms: &[Term], sums: &mut [f64]) ->
     let (m, padded) = (src.m, src.padded);
     let term_span = m * 2 * padded;
     let given_span = 2 * padded;
-    let grads = true;
-    for e0 in (0..padded).step_by(4) {
-        let mut acc = [[0.0f64; 4]; ROWS];
-        for (row, a) in acc.iter_mut().enumerate() {
-            a.copy_from_slice(&sums[row * padded + e0..row * padded + e0 + 4]);
-        }
+    assert!(padded % 4 == 0 && src.t.len() >= m && sums.len() >= ROWS * padded);
+    assert!(terms.iter().all(|t| (t.index + 1) * term_span <= src.table.len()));
+    match src.slopes {
+        Slopes::Basis(dt) => assert!(dt.len() >= m),
+        Slopes::Given(f) => assert!(terms.iter().all(|t| (t.index + 1) * given_span <= f.len())),
+        Slopes::None => {}
+    }
+    if let Some(inner) = src.inner {
+        assert!(inner.iter().all(|f| terms.iter().all(|t| (t.index + 1) * given_span <= f.len())));
+    }
+    // SAFETY: every load and store lies within the slices (the assertions above: a term's numbers within the table, its
+    // slopes and inner terms within theirs, the ten sums within `sums`, e0 + 4 ≤ padded); the build has AVX2 and FMA
+    // (apps/atom-workbench/.cargo/config.toml).
+    unsafe { lanes(src, terms, sums) };
+    let per = if matches!(src.slopes, Slopes::None) { m as f64 / 2.0 + 4.0 } else { m as f64 + 5.0 };
+    Work(per * COMPLEX * (padded * terms.len()) as f64 + 4.0 * terms.len() as f64)
+}
+
+/// The kernel's lanes: four elements at a time, their ten sums held in registers over every term and written once;
+/// vectors of four reals with fused multiply-adds (the prototype's `kernel`, impl-n fold_tabled.rs l.1418–1461).
+/// Safety: the caller's bounds (`sum_terms`).
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+unsafe fn lanes(src: &KernelSource, terms: &[Term], sums: &mut [f64]) {
+    use std::arch::x86_64::{__m256d, _mm256_fmadd_pd, _mm256_loadu_pd, _mm256_set1_pd, _mm256_setzero_pd, _mm256_storeu_pd};
+    // y ← y + c·x on split reals: re += c.re·x.re − c.im·x.im, im += c.re·x.im + c.im·x.re.
+    #[inline(always)]
+    unsafe fn onto(y: &mut (__m256d, __m256d), c: C64, x: (__m256d, __m256d)) {
+        let (cr, ci, nci) = (_mm256_set1_pd(c.re), _mm256_set1_pd(c.im), _mm256_set1_pd(-c.im));
+        y.0 = _mm256_fmadd_pd(cr, x.0, _mm256_fmadd_pd(nci, x.1, y.0));
+        y.1 = _mm256_fmadd_pd(cr, x.1, _mm256_fmadd_pd(ci, x.0, y.1));
+    }
+    let (m, padded) = (src.m, src.padded);
+    let term_span = m * 2 * padded;
+    let given_span = 2 * padded;
+    let (tp, ap) = (src.table.as_ptr(), sums.as_mut_ptr());
+    let (basis, given, none) = match src.slopes {
+        Slopes::Basis(dt) => (Some(dt.as_ptr()), None, false),
+        Slopes::Given(f) => (None, Some(f.as_ptr()), false),
+        Slopes::None => (None, None, true),
+    };
+    let inner = src.inner.map(|f| [f[0].as_ptr(), f[1].as_ptr(), f[2].as_ptr()]);
+    let t = src.t.as_ptr();
+    let mut e0 = 0;
+    while e0 < padded {
+        let at = |k: usize| ap.add(k * padded + e0);
+        let mut acc: [(__m256d, __m256d); 5] = std::array::from_fn(|k| (_mm256_loadu_pd(at(2 * k)), _mm256_loadu_pd(at(2 * k + 1))));
         for term in terms {
-            let base = term.index * term_span;
-            // x and y: Σ_d over the degrees, real and imaginary parts apart.
-            let (mut xr, mut xi, mut yr, mut yi) = ([0.0f64; 4], [0.0f64; 4], [0.0f64; 4], [0.0f64; 4]);
-            for d in 0..m {
-                let at = base + d * 2 * padded + e0;
-                let (re, im) = (&src.table[at..at + 4], &src.table[at + padded..at + padded + 4]);
-                let td = src.t[d];
-                for l in 0..4 {
-                    xr[l] += td * re[l];
-                    xi[l] += td * im[l];
-                }
-                if let Slopes::Basis(dt) = src.slopes {
-                    let dd = dt[d];
-                    for l in 0..4 {
-                        yr[l] += dd * re[l];
-                        yi[l] += dd * im[l];
+            let base = tp.add(term.index * term_span + e0);
+            let (mut xr, mut xi, mut yr, mut yi) = (_mm256_setzero_pd(), _mm256_setzero_pd(), _mm256_setzero_pd(), _mm256_setzero_pd());
+            match basis {
+                Some(dt) => {
+                    for d in 0..m {
+                        let (re, im) = (_mm256_loadu_pd(base.add(d * 2 * padded)), _mm256_loadu_pd(base.add(d * 2 * padded + padded)));
+                        let (td, tdd) = (_mm256_set1_pd(*t.add(d)), _mm256_set1_pd(*dt.add(d)));
+                        xr = _mm256_fmadd_pd(td, re, xr);
+                        xi = _mm256_fmadd_pd(td, im, xi);
+                        yr = _mm256_fmadd_pd(tdd, re, yr);
+                        yi = _mm256_fmadd_pd(tdd, im, yi);
                     }
+                }
+                None => {
+                    for d in 0..m {
+                        let (re, im) = (_mm256_loadu_pd(base.add(d * 2 * padded)), _mm256_loadu_pd(base.add(d * 2 * padded + padded)));
+                        let td = _mm256_set1_pd(*t.add(d));
+                        xr = _mm256_fmadd_pd(td, re, xr);
+                        xi = _mm256_fmadd_pd(td, im, xi);
+                    }
+                    if let Some(f) = given {
+                        let g = f.add(term.index * given_span + e0);
+                        (yr, yi) = (_mm256_loadu_pd(g), _mm256_loadu_pd(g.add(padded)));
+                    }
+                }
+            }
+            onto(&mut acc[0], term.c, (xr, xi));
+            if !none {
+                onto(&mut acc[1], term.c, (yr, yi));
+            }
+            for i in 0..3 {
+                onto(&mut acc[2 + i], term.grad[i], (xr, xi));
+            }
+            if let Some(f) = inner {
+                for i in 0..3 {
+                    let g = f[i].add(term.index * given_span + e0);
+                    onto(&mut acc[2 + i], term.c, (_mm256_loadu_pd(g), _mm256_loadu_pd(g.add(padded))));
+                }
+            }
+        }
+        for (k, (re, im)) in acc.into_iter().enumerate() {
+            _mm256_storeu_pd(at(2 * k), re);
+            _mm256_storeu_pd(at(2 * k + 1), im);
+        }
+        e0 += 4;
+    }
+}
+
+/// The kernel's lanes without AVX2 and FMA: the same sums, element by element (the order of the operations per
+/// element the same, unfused). Safety: the caller's bounds (`sum_terms`).
+#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma")))]
+unsafe fn lanes(src: &KernelSource, terms: &[Term], sums: &mut [f64]) {
+    let (m, padded) = (src.m, src.padded);
+    let term_span = m * 2 * padded;
+    let given_span = 2 * padded;
+    let onto = |sums: &mut [f64], row: usize, e: usize, c: C64, x: (f64, f64)| {
+        sums[row * padded + e] += c.re * x.0 - c.im * x.1;
+        sums[(row + 1) * padded + e] += c.re * x.1 + c.im * x.0;
+    };
+    for e in 0..padded {
+        for term in terms {
+            let base = term.index * term_span + e;
+            let (mut x, mut y) = ((0.0, 0.0), (0.0, 0.0));
+            for d in 0..m {
+                let (re, im) = (src.table[base + d * 2 * padded], src.table[base + d * 2 * padded + padded]);
+                x = (x.0 + src.t[d] * re, x.1 + src.t[d] * im);
+                if let Slopes::Basis(dt) = src.slopes {
+                    y = (y.0 + dt[d] * re, y.1 + dt[d] * im);
                 }
             }
             if let Slopes::Given(f) = src.slopes {
-                let at = term.index * given_span + e0;
-                yr.copy_from_slice(&f[at..at + 4]);
-                yi.copy_from_slice(&f[at + padded..at + padded + 4]);
+                let g = term.index * given_span + e;
+                y = (f[g], f[g + padded]);
             }
-            let c = term.c;
-            for l in 0..4 {
-                acc[0][l] += c.re * xr[l] - c.im * xi[l];
-                acc[1][l] += c.re * xi[l] + c.im * xr[l];
-            }
+            onto(sums, 0, e, term.c, x);
             if !matches!(src.slopes, Slopes::None) {
-                for l in 0..4 {
-                    acc[2][l] += c.re * yr[l] - c.im * yi[l];
-                    acc[3][l] += c.re * yi[l] + c.im * yr[l];
-                }
+                onto(sums, 2, e, term.c, y);
             }
-            if grads {
+            for i in 0..3 {
+                onto(sums, 4 + 2 * i, e, term.grad[i], x);
+            }
+            if let Some(f) = src.inner {
                 for i in 0..3 {
-                    let g = term.grad[i];
-                    for l in 0..4 {
-                        acc[4 + 2 * i][l] += g.re * xr[l] - g.im * xi[l];
-                        acc[5 + 2 * i][l] += g.re * xi[l] + g.im * xr[l];
-                    }
-                }
-                if let Some(inner) = src.inner {
-                    for (i, f) in inner.iter().enumerate() {
-                        let at = term.index * given_span + e0;
-                        let (fr, fi) = (&f[at..at + 4], &f[at + padded..at + padded + 4]);
-                        for l in 0..4 {
-                            acc[4 + 2 * i][l] += c.re * fr[l] - c.im * fi[l];
-                            acc[5 + 2 * i][l] += c.re * fi[l] + c.im * fr[l];
-                        }
-                    }
+                    let g = term.index * given_span + e;
+                    onto(sums, 4 + 2 * i, e, term.c, (f[i][g], f[i][g + padded]));
                 }
             }
-        }
-        for (row, a) in acc.iter().enumerate() {
-            sums[row * padded + e0..row * padded + e0 + 4].copy_from_slice(a);
         }
     }
-    let per = if matches!(src.slopes, Slopes::None) { m as f64 / 2.0 + 4.0 } else { m as f64 + 5.0 };
-    Work(per * COMPLEX * (padded * terms.len()) as f64 + 4.0 * terms.len() as f64)
 }
 
 #[cfg(test)]
