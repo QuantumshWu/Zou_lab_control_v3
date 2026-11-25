@@ -62,15 +62,18 @@ fn photon_k2_time_run_samples_and_rms() {
 #[test]
 fn analysis_windows_are_centred_and_cut_at_both_ends() {
     let s = Schedule::new(&[0.0, 10.0], &trap([2.0, 1.0, 0.5]), 1e-3);
-    let (at, w) = analysis_windows(&s, 5.0);
+    let w = analysis_windows(&s, 5.0);
     assert_eq!(w.len(), 3);
     for x in &w {
-        assert_eq!(x.origin, 5.0);
+        assert_eq!((x.origin, x.at), (5.0, 5.0));
         assert!((x.upper - 5.0 - (5.0 - x.lower)).abs() < 1e-12);
-        assert!(x.upper <= at && x.upper <= s.end);
+        assert!(x.upper <= s.end);
     }
     assert_eq!(w[2].upper - w[2].lower, 10.0, "the slow axis cut at t = 0");
-    let (_, near_end) = analysis_windows(&s, s.end - 0.25);
-    assert!(near_end.iter().all(|x| (x.upper - s.end).abs() < 1e-12 || x.upper < s.end));
-    assert!(near_end.iter().all(|x| x.upper - x.lower <= 0.5 + 1e-12));
+    let near_end = analysis_windows(&s, s.end - 0.25);
+    assert!(near_end.iter().all(|x| x.upper <= s.end + 1e-12 && x.upper - x.lower <= 0.5 + 1e-12));
+    // The points join the reading times; an output time among them keeps its own windows.
+    let (stops, reads) = s.with_points(&[5.0, 10.0]);
+    assert_eq!(stops, vec![5.0, 10.0]);
+    assert_eq!(reads.windows.len(), s.reads.windows.len() + 3);
 }

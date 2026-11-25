@@ -16,15 +16,18 @@
 //!   the maximum of every second derivative, and of the Hessian's norm. Hence ω_k² = (ħ/m)·max_g|c_g − c_ref|·
 //!   ‖∇∇I(0)‖₂, read at the structure point (the focus, at rest). The other light's and the explicit states' wells are
 //!   not in it: the step check reads them (the pilot's τ/2τ, `18_solve.md` §3).
-//! - **The physical prior** (`18_solve.md` §2): T's step error goes as (k·v_T·τ)², v_T = √(k_BT/m) the initial
-//!   ensemble's thermal speed and k the light pattern's largest wave number left in the trajectory model's Doppler
-//!   frame. A beam's own phase e^{ik·r} is taken out by the frame (every slot's tone is followed at the atom's own
-//!   Doppler shift, `12_structure_fold.md` §5.2), so what is left in one slot is the interference of beams of one
-//!   frequency: k = max |k_l − k_l′| over the pairs of beams with the same frequency coordinates. Its share of T's
-//!   relative target: (k·v_T·τ)² = `STEP_SHARE`·`TEMPERATURE_TARGET`. No such pair: no prior bound (infinite).
-
+//! - **The physical prior** (`18_solve.md` §2; the old engine's `solve.rs` `prior`, `prior_step`,
+//!   `pattern_wave_number`): T's step error, relative, goes as the square of the phase the light's pattern advances
+//!   along an atom's path in a step, (k·v_T·τ)², and the step takes its share of T's allowance:
+//!   k·v_T·τ = √(`STEP_SHARE`·δT/T), δT/T = √(`TEMPERATURE_TARGET`² + (T_sc/T)²) at the request's temperature T, T_sc
+//!   the recoil part alone (`SUB_DOPPLER_RECOILS`·T_rec at one photon of the largest wave number of the beams of every
+//!   frequency but the tweezer's; no zero point, the trap not yet known). k is the largest wave number of the pattern
+//!   the trajectory model's Doppler frame leaves: a lone running wave's phase the frame takes away exactly, so only a
+//!   beam that interferes with another beam of its own frequency counts (every beam of a standing wave, a lattice, six
+//!   beams' cooling), at its own wave number. v_T = √(k_BT/m). No bound where no such beam is or the atoms have no
+//!   speed; at most half the run (the request's last output).
 use motion_atom::{Atom, Depths, Quadratic, Request, Scene, Trap, GROUND};
-use motion_core::units::{hbar_over_mass, KT_PER_UK, STEP_SHARE, TEMPERATURE_TARGET};
+use motion_core::units::{hbar_over_mass, KT_PER_UK, STEP_SHARE, SUB_DOPPLER_RECOILS, TEMPERATURE_TARGET};
 use motion_core::{eigh, Mat, Mat3, Vec3, Work, C64};
 use motion_model::{Model, Tweezer};
 use motion_stats::{Component, Envelope, EnvelopeBeam, Well};
@@ -159,21 +162,23 @@ impl Setup {
         Ok((Stability { omega, kick_curvature: self.hbar_over_mass * spread * norm }, work))
     }
 
-    /// The physical prior's step (µs) (spec intro): √(STEP_SHARE·TEMPERATURE_TARGET)/(k·v_T), infinite without a pair
-    /// of beams of one frequency. Work: none counted (set-up, a few per pair of beams).
+    /// The physical prior's step (µs) (spec intro). Work: none counted (set-up, a few per pair of beams).
     pub fn prior(&self) -> f64 {
         let beams = &self.request.beams;
-        let mut k = 0.0_f64;
-        for (i, a) in beams.iter().enumerate() {
-            for b in &beams[i + 1..] {
-                if a.frequency_index == b.frequency_index {
-                    let (ka, kb) = (wave_vector(a.direction, a.wave_number), wave_vector(b.direction, b.wave_number));
-                    k = k.max(norm(&[ka[0] - kb[0], ka[1] - kb[1], ka[2] - kb[2]]));
-                }
-            }
-        }
-        let thermal = (KT_PER_UK * self.request.temperature_uk * self.hbar_over_mass).sqrt();
-        prior_step(k, thermal)
+        let trap = self.request.trap_beam;
+        let others = || beams.iter().enumerate().filter(|&(l, _)| l != trap).map(|(_, b)| b);
+        // The pattern's k: a non-tweezer beam with a partner of its own frequency; the recoil's: any non-tweezer beam.
+        let pattern = others()
+            .filter(|a| others().filter(|b| b.frequency_index == a.frequency_index).count() > 1)
+            .map(|a| a.wave_number)
+            .fold(0.0_f64, f64::max);
+        let recoil = others().map(|b| b.wave_number).fold(0.0_f64, f64::max);
+        let temperature = self.request.temperature_uk;
+        let t_sc = SUB_DOPPLER_RECOILS * self.hbar_over_mass * recoil * recoil / KT_PER_UK;
+        let allowance = if temperature > 0.0 { TEMPERATURE_TARGET.hypot(t_sc / temperature) } else { f64::INFINITY };
+        let thermal = (KT_PER_UK * temperature * self.hbar_over_mass).sqrt();
+        let half_run = 0.5 * self.request.times_us.last().copied().unwrap_or(0.0);
+        prior_step(pattern, thermal, allowance).min(half_run)
     }
 
     /// The reported trap (`11_atom_scene.md` §4.2–§4.3): the reference state's trap-light potential plus the other
@@ -217,12 +222,12 @@ pub(crate) fn components(request: &Request) -> Vec<(usize, f64)> {
     (0..GROUND).map(|g| (g, request.initial_density[(g, g)].re)).filter(|&(_, w)| w > 0.0).collect()
 }
 
-/// The prior's step (µs) at the light's residual wave number k (rad/µm) and the thermal speed v_T (µm/µs):
-/// √(STEP_SHARE·TEMPERATURE_TARGET)/(k·v_T); infinite where k·v_T = 0.
-pub(crate) fn prior_step(k: f64, thermal: f64) -> f64 {
+/// The prior's step (µs) at the pattern's wave number k (rad/µm), the thermal speed v_T (µm/µs) and T's relative
+/// allowance δT/T: √(STEP_SHARE·δT/T)/(k·v_T); infinite where k·v_T = 0.
+pub(crate) fn prior_step(k: f64, thermal: f64, allowance: f64) -> f64 {
     let rate = k * thermal;
     if rate > 0.0 {
-        (STEP_SHARE * TEMPERATURE_TARGET).sqrt() / rate
+        (STEP_SHARE * allowance).sqrt() / rate
     } else {
         f64::INFINITY
     }
@@ -257,10 +262,6 @@ fn envelope_beam(beam: &motion_atom::Beam) -> Result<EnvelopeBeam, String> {
     let e1 = unit(cross(&n, &axis));
     let e2 = cross(&n, &e1);
     Ok(EnvelopeBeam { frame: [e1, e2, n], focus: [0.0; 3], waist, rayleigh: 0.5 * beam.wave_number * waist * waist })
-}
-
-fn wave_vector(direction: Vec3, k: f64) -> Vec3 {
-    unit(direction).map(|x| x * k)
 }
 
 fn norm(v: &Vec3) -> f64 {
