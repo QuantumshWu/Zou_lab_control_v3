@@ -20,6 +20,9 @@ pub(crate) struct Read {
     pub populations: [f64; GROUND],
     /// The state's trace before the normalization.
     pub trace: f64,
+    /// The variant's accumulated lattice rounding to here, relative (the cells' estimates summed, spec §9.5): the
+    /// floor below which §7.4's q̂ is not read.
+    pub round: f64,
 }
 
 /// The rows (lift·ρ·lift†)_ss of the unnormalized lab density of a full dressed coordinate w, and Re tr ρ. Work: the
@@ -84,5 +87,5 @@ pub(crate) fn reading(site: &Site, w: &[C64]) -> (Read, Work) {
     for (i, p) in populations.iter_mut().enumerate().take(g) {
         *p = rho[(i, i)].re / total;
     }
-    (Read { t: site.t, rows, force, diffusion, rho, populations, trace: tr }, work)
+    (Read { t: site.t, rows, force, diffusion, rho, populations, trace: tr, round: 0.0 }, work)
 }

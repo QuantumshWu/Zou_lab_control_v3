@@ -156,6 +156,8 @@ struct PathModel {
     rows_2h: Vec<Option<Vec<f64>>>,
     rows_4h: Vec<Option<Vec<f64>>>,
     rows_sub: Vec<Option<Vec<f64>>>,
+    /// Per window the lattice rounding of N, A and V (relative).
+    round: Vec<f64>,
     e_fold: Vec<f64>,
     e_fibre: f64,
     windows: Vec<Option<WalkWindow>>,
@@ -198,6 +200,12 @@ fn window_rows(reads: &[(usize, Read)], start: f64, w: (f64, f64)) -> Option<Vec
         }
     }
     Some(m)
+}
+
+/// The lattice rounding of a window (relative): the largest accumulated rounding of the given variants' reads in it
+/// (spec §7.4 "同窗格子舍入"); 0 where the window holds none.
+fn window_round(reads: &[&[(usize, Read)]], start: f64, w: (f64, f64)) -> f64 {
+    reads.iter().flat_map(|r| r.iter()).map(|(_, r)| r).filter(|r| inside(r.t, start, w)).map(|r| r.round).fold(0.0, f64::max)
 }
 
 /// The landing nodes marked before the scan (§12): per window the node nearest its drawn time and the next one.
@@ -385,6 +393,7 @@ fn run_one(paths: &Paths, path: &Path, model: &Model, reference: bool) -> Result
         rows_2h: Vec::with_capacity(nw),
         rows_4h: Vec::with_capacity(nw),
         rows_sub: Vec::with_capacity(nw),
+        round: Vec::with_capacity(nw),
         e_fold: Vec::with_capacity(nw),
         e_fibre: s.e_fibre,
         windows: Vec::with_capacity(nw),
@@ -401,6 +410,7 @@ fn run_one(paths: &Paths, path: &Path, model: &Model, reference: bool) -> Result
         pm.rows_2h.push(window_rows(&s.reads[V2], path.start, win));
         pm.rows_4h.push(window_rows(&s.reads[V4], path.start, win));
         pm.rows_sub.push(window_rows(&s.reads[VF], path.start, win));
+        pm.round.push(window_round(&[&s.reads[N], &s.reads[A], &s.reads[V]], path.start, win));
         // e_fold = max d_k/(1 − max(ĉ, MAP_AGAIN)) + e_solve·a₁ (§7.4).
         let inner: Vec<&Check> = s.checks.iter().filter(|c| inside(path.nodes[c.node].0, path.start, win)).collect();
         let d = inner.iter().map(|c| c.d).fold(0.0, f64::max);
@@ -606,8 +616,15 @@ pub(crate) fn combine(paths: &Paths, models: &[&Model], walks: Vec<ModelWalk>) -
                 let (a_n, a_a) = (difference(&cr[0], &rr[0]), difference(&cr[1], &rr[1]));
                 let e_ad = row_gap(&d1, &a_a);
                 let a1 = row_gap(&a_a, &a_n);
-                let q = if a1 > 0.0 { e_ad / a1 } else { 0.0 };
-                let e_ad = if q < 1.0 { e_ad * (q / (1.0 - q)).max(1.0) } else { f64::INFINITY };
+                // q̂ not read where both are within the window lattice's rounding (§7.4), both models'.
+                let largest = cr[2].iter().chain(&rr[2]).fold(0.0f64, |m, x| m.max(x.abs()));
+                let floor = (c.round[wi] + r.round[wi]) * largest;
+                let e_ad = if a1 <= floor && e_ad <= floor {
+                    e_ad
+                } else {
+                    let q = if a1 > 0.0 { e_ad / a1 } else { f64::INFINITY };
+                    if q < 1.0 { e_ad * (q / (1.0 - q)).max(1.0) } else { f64::INFINITY }
+                };
                 let e_fold = c.e_fold[wi] + r.e_fold[wi];
                 let e_fibre = c.e_fibre + r.e_fibre;
                 let wgt = paths.set.paths[pi].weight;

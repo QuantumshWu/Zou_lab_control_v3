@@ -88,8 +88,8 @@ pub(crate) fn usable(paths: &Paths, path: &Path, s: &Scanned) -> Option<Option<u
         if let Some(z) = rows {
             let a1 = row_gap(&z[1], &z[0]);
             let e_ad = row_gap(&z[2], &z[1]);
-            let count = s.reads[V].iter().filter(|(_, r)| inside(r.t, path.start, win)).count();
-            let floor = motion_core::units::rounding(count) * z[2].iter().fold(0.0f64, |m, x| m.max(x.abs()));
+            let round = window_round(&[&s.reads[N], &s.reads[A], &s.reads[V]], path.start, win);
+            let floor = round * z[2].iter().fold(0.0f64, |m, x| m.max(x.abs()));
             if a1 > floor || e_ad > floor {
                 let q = if a1 > 0.0 { e_ad / a1 } else { f64::INFINITY };
                 if q >= 1.0 || e_ad * (q / (1.0 - q)).max(1.0) > share() {
@@ -107,7 +107,7 @@ pub(crate) fn usable(paths: &Paths, path: &Path, s: &Scanned) -> Option<Option<u
 
 use super::scan::{Check, Scanned};
 use super::site::{A, N, V};
-use super::{inside, row_gap, share, window_rows, Path, Paths};
+use super::{inside, row_gap, share, window_round, window_rows, Path, Paths};
 
 #[cfg(test)]
 mod tests;

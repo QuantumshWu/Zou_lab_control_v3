@@ -83,6 +83,8 @@ struct Walker {
     at: usize,
     x: Vec<C64>,
     done: bool,
+    /// The lattice rounding accumulated from the start (relative).
+    round: f64,
 }
 
 /// The scan of `model` along `path` from node `from` on, with the slow set of `k` ground-like pairs (all the sector
@@ -243,7 +245,7 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
                                 if v == V {
                                     out.e_fibre = e_fibre;
                                 }
-                                ws.push(Walker { at: i, x, done: false });
+                                ws.push(Walker { at: i, x, done: false, round: 0.0 });
                             }
                             out.start = i;
                             t_start = nodes[i].0;
@@ -279,7 +281,7 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
                             out.e_fibre = e_fibre;
                             out.start = i;
                         }
-                        ws.push(Walker { at: i, x, done: false });
+                        ws.push(Walker { at: i, x, done: false, round: 0.0 });
                     }
                     walkers = Some(ws);
                     arrive_all(&mut out, &sites, walkers.as_mut().expect("set"), path, paths, model, t_start, landing, &mut work)?;
@@ -301,11 +303,12 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
                 if next >= made {
                     break;
                 }
-                let (x, w) = advance(&sites, &mut out, v, ws[v].at, next, &ws[v].x)?;
+                let (x, round, w) = advance(&sites, &mut out, v, ws[v].at, next, &ws[v].x)?;
                 work += w;
                 ws[v].at = next;
                 ws[v].x = x;
-                work += arrive(&mut out, &sites, v, next, &ws[v].x, path, paths, model, t_start, landing)?;
+                ws[v].round += round;
+                work += arrive(&mut out, &sites, v, next, &ws[v].x, ws[v].round, path, paths, model, t_start, landing)?;
             }
         }
         // Let go of the sites no variant needs (and of the folds no start or landing reads).
@@ -325,14 +328,14 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
 #[allow(clippy::too_many_arguments)]
 fn arrive_all(out: &mut Scanned, sites: &BTreeMap<usize, Site>, ws: &mut [Walker], path: &Path, paths: &Paths, model: &Model, t_start: f64, landing: &[usize], work: &mut Work) -> Result<(), String> {
     for (v, w) in ws.iter().enumerate() {
-        *work += arrive(out, sites, v, w.at, &w.x, path, paths, model, t_start, landing)?;
+        *work += arrive(out, sites, v, w.at, &w.x, w.round, path, paths, model, t_start, landing)?;
     }
     Ok(())
 }
 
 /// Variant v from node a to node b: a's cell to the boundary, the hand-over, b's cell to b (§9.5, §9.6); V's maps
 /// recorded. Work: counted.
-fn advance(sites: &BTreeMap<usize, Site>, out: &mut Scanned, v: usize, a: usize, b: usize, x: &[C64]) -> Result<(Vec<C64>, Work), String> {
+fn advance(sites: &BTreeMap<usize, Site>, out: &mut Scanned, v: usize, a: usize, b: usize, x: &[C64]) -> Result<(Vec<C64>, f64, Work), String> {
     let mut work = Work::default();
     let (sa, sb) = (&sites[&a], &sites[&b]);
     let delta = 0.5 * (sb.t - sa.t);
@@ -345,6 +348,7 @@ fn advance(sites: &BTreeMap<usize, Site>, out: &mut Scanned, v: usize, a: usize,
     };
     let (t, w) = Transfer::of(sa, sb)?;
     work += w;
+    let round = cell_a.rounding(0.0, delta) + cell_b.rounding(-delta, 0.0);
     if v == V {
         let (u_out, w1) = cell_a.map(0.0, delta, n_sub);
         let (hand, w2) = matrix(&t, sa, z.as_ref());
@@ -359,14 +363,14 @@ fn advance(sites: &BTreeMap<usize, Site>, out: &mut Scanned, v: usize, a: usize,
             r.hand = Some(hand);
         }
         out.pending_in = Some((b, u_in));
-        return Ok((x3, work));
+        return Ok((x3, round, work));
     }
     let (x1, _, w1) = cell_a.advance(x, 0.0, delta, n_sub);
     let (wf, w2) = full(sa, &x1, z.as_ref());
     let (x2, w3) = t.apply(&wf);
     let (x3, _, w4) = cell_b.advance(&x2, -delta, 0.0, n_sub);
     work += w1 + w2 + w3 + w4;
-    Ok((x3, work))
+    Ok((x3, round, work))
 }
 
 /// A site's cell for the lift order o (the whole sector's one cell for every variant).
@@ -379,7 +383,7 @@ fn cell(site: &Site, o: usize) -> &super::cell::Cell {
 
 /// Variant v read at node i (§9.9); V's record, sufficiency and landing; the window entries. Work: counted.
 #[allow(clippy::too_many_arguments)]
-fn arrive(out: &mut Scanned, sites: &BTreeMap<usize, Site>, v: usize, i: usize, x: &[C64], path: &Path, paths: &Paths, model: &Model, t_start: f64, landing: &[usize]) -> Result<Work, String> {
+fn arrive(out: &mut Scanned, sites: &BTreeMap<usize, Site>, v: usize, i: usize, x: &[C64], round: f64, path: &Path, paths: &Paths, model: &Model, t_start: f64, landing: &[usize]) -> Result<Work, String> {
     let mut work = Work::default();
     let site = &sites[&i];
     let o = order_of(v);
@@ -389,7 +393,8 @@ fn arrive(out: &mut Scanned, sites: &BTreeMap<usize, Site>, v: usize, i: usize, 
     };
     let (w, wk) = full(site, x, z.as_ref());
     work += wk;
-    let (read, wk) = reading(site, &w);
+    let (mut read, wk) = reading(site, &w);
+    read.round = round;
     work += wk;
     // The window entries: the first separated node of each window the variant reads.
     let offset = site.t - path.start;
