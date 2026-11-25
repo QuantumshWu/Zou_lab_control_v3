@@ -39,6 +39,10 @@ struct Cache {
     tables: Vec<[Vec<usize>; 2]>,
     /// Per amplitude sum its family's atoms' entries on it: (atom, member, [(row in the block, column in the sum, x)]).
     amplitude_entries: Vec<Vec<(u32, u16, Vec<(u16, u16, C64)>)>>,
+    /// Per jump element its members' set (an index into `member_sets`), and per set an element of it: the members'
+    /// moments made once per set at a node (`FoldPlan::member_moments`).
+    member_set: Vec<usize>,
+    member_sets: Vec<usize>,
 }
 
 impl Cache {
@@ -94,7 +98,17 @@ impl Cache {
                     .collect()
             })
             .collect();
-        Cache { outside, diagonal, outside_norms, residual, tables, amplitude_entries }
+        let mut member_sets: Vec<usize> = Vec::new();
+        let member_set = (0..plan.jump_elements.len())
+            .map(|e| match member_sets.iter().position(|&r| plan.jump_elements[r].members == plan.jump_elements[e].members) {
+                Some(k) => k,
+                None => {
+                    member_sets.push(e);
+                    member_sets.len() - 1
+                }
+            })
+            .collect();
+        Cache { outside, diagonal, outside_norms, residual, tables, amplitude_entries, member_set, member_sets }
     }
 }
 
@@ -811,6 +825,8 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
     // +∞.
     let mut x_w = 0.0_f64;
     if most_l > 0.0 {
+        let cache = buf.cache.as_ref().expect("the cache");
+        let moments: Vec<(f64, f64)> = cache.member_sets.iter().map(|&e| plan.member_moments(e, &kappa)).collect();
         for (e, &a) in members_abs.iter().enumerate() {
             if a == 0.0 {
                 continue;
@@ -819,7 +835,10 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
             if we == 0.0 {
                 continue;
             }
-            let spread = plan.member_spread(e, &kappa);
+            // `FoldPlan::member_spread`, its moments once per members' set.
+            let (mean, deviation) = moments[cache.member_set[e]];
+            let omega = plan.jump_elements[e].rest_frequency - mean;
+            let spread = if omega > 0.0 { deviation / omega } else { f64::INFINITY };
             let eps = if spread < 1.0 { 1.5 * spread * (1.0 + spread).sqrt() } else { f64::INFINITY };
             if eps > 0.0 {
                 x_w = x_w.max(eps * we * a / most_l);
