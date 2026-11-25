@@ -100,14 +100,19 @@ fn model_time_pgc3d_nodes() {
     if let Some(p) = model.tables() {
         eprintln!("TIME record {:?}", p.record());
     }
-    let reps = 400;
+    // The least over batches of the mean per call (one thread, one process: the load's share least).
+    let (batches, reps) = (40, 50);
     let time = |label: &str, f: &mut dyn FnMut()| {
         f();
-        let t = Instant::now();
-        for _ in 0..reps {
-            f();
+        let mut least = f64::INFINITY;
+        for _ in 0..batches {
+            let t = Instant::now();
+            for _ in 0..reps {
+                f();
+            }
+            least = least.min(t.elapsed().as_secs_f64() / reps as f64 * 1e6);
         }
-        eprintln!("TIME {label:28} {:9.2} µs", t.elapsed().as_secs_f64() / reps as f64 * 1e6);
+        eprintln!("TIME {label:28} {:9.2} µs", least);
     };
     let making = Making { lift: false, probes: false };
     for (r, kappa) in [([0.05, 0.01, -0.02], [1.0, -1.0, 0.5]), ([0.2, -0.1, 0.3], [4.0, 2.0, -3.0])] {
@@ -135,13 +140,49 @@ fn model_time_pgc3d_nodes() {
             let mut node = crate::node::flat::take_node(model.id.0, model.layout());
             node.start(r, kappa, 0.0, making);
         });
-        crate::tables::read_stages_reset();
+        {
+            let node = model.node(r, kappa, 0.0, making).unwrap();
+            let mut copy: crate::node::Node = (*node).clone();
+            time("finish_decay alone", &mut || {
+                copy.finish_decay();
+            });
+            let pairs = model.layout().decay_pairs.len();
+            let comps: usize = model.layout().classes.iter().map(|c| c.components.len()).sum();
+            let ent: Vec<usize> = model.layout().classes.iter().flat_map(|c| c.components.iter().map(|x| x.entries.len())).collect();
+            let f = model.fold_plan();
+            eprintln!("TIME directs {}: atoms·r {}, places·r {}, places {}", f.directs.len(), f.directs.iter().map(|d| d.atoms.len() * d.basis.len()).sum::<usize>(), f.directs.iter().map(|d| d.places.len() * d.basis.len()).sum::<usize>(), f.directs.iter().map(|d| d.places.len()).sum::<usize>());
+            eprintln!("TIME decay pairs {pairs}, components {comps}, entries {:?}", ent);
+        }
+        time("take_node + drop", &mut || {
+            drop(crate::node::flat::take_node(model.id.0, model.layout()));
+        });
+        time("node_into alone", &mut || {
+            let mut node = crate::node::flat::take_node(model.id.0, model.layout());
+            node.start(r, kappa, 0.0, making);
+            model.with_side(|side| crate::tables::node_into_for_tests(side, model.plan.as_ref().unwrap(), &point, making, model.id.0, &mut node));
+        });
         time("table_node (D2-D12)", &mut || {
             model.with_side(|side| drop(crate::tables::table_node(model.id.0, side, model.plan.as_ref().unwrap(), &point, making).unwrap()));
         });
-        let st = crate::tables::read_stages_reset();
-        let per = |x: f64| x / (reps + 1) as f64 * 1e6;
-        eprintln!("TIME stages µs: D2 {:.2} D3-4 {:.2} D5 {:.2} D6 {:.2} D7 {:.2} D8 {:.2} D9 {:.2} D10 + most + D11 check {:.2} D11 {:.2} D12 {:.2}", per(st[0]), per(st[1]), per(st[2]), per(st[3]), per(st[4]), per(st[5]), per(st[6]), per(st[7]), per(st[8]), per(st[9]));
+        // The stages: per batch the mean per node, the least per stage over the batches; the counted work per node.
+        let mut least = [f64::INFINITY; 16];
+        let mut work = [0.0; 16];
+        for _ in 0..batches {
+            crate::tables::read_stages_reset();
+            for _ in 0..reps {
+                model.with_side(|side| drop(crate::tables::table_node(model.id.0, side, model.plan.as_ref().unwrap(), &point, making).unwrap()));
+            }
+            let st = crate::tables::read_stages_reset();
+            for k in 0..16 {
+                least[k] = least[k].min(st[k].0 / reps as f64 * 1e6);
+                work[k] = st[k].1 / reps as f64;
+            }
+        }
+        let names = ["D2", "D3-D4", "D5", "D6", "D7", "D8", "D9", "D11 check (tails)", "D11", "D12", "D10 lay", "most (kinds)", "D3 atoms", "D3 coords", "weights", "-"];
+        for k in 0..16 {
+            eprintln!("TIME   stage {:20} {:7.2} µs  work {:9.0} ({:.2} Gwork/s)", names[k], least[k], work[k], work[k] / least[k] * 1e-3);
+        }
+        eprintln!("TIME   stages sum {:.2} µs, work {:.0}", least.iter().sum::<f64>(), work.iter().sum::<f64>());
     }
     if let Some(p) = model.tables() {
         eprintln!("TIME record after {:?}", p.record());
@@ -394,7 +435,7 @@ fn model_structure_beats_are_node_slots() {
 }
 
 /// most (spec 13 §3.2, PLAN l.265), read in the pass that writes the node: on the written node before D12 it equals
-/// its definition bit for bit -- per kind the largest modulus of the values and of the gradients over the generator
+/// its definition bit for bit -- per kind the root of the largest |z|² of the values and of the gradients over the generator
 /// cells the tables (their places and conjugate places) and the directs write, over every jump element, over the lift
 /// --, at points of different terms, on a scene that splits and one that does not.
 #[test]
@@ -421,9 +462,9 @@ fn model_table_most_by_definition() {
                         return;
                     }
                     let p = p as usize;
-                    want[0][0] = want[0][0].max(node.elements[p].abs());
+                    want[0][0] = want[0][0].max(node.elements[p].norm_sqr());
                     for i in 0..3 {
-                        want[0][1] = want[0][1].max(node.elements[(1 + i) * slots * n2 + p].abs());
+                        want[0][1] = want[0][1].max(node.elements[(1 + i) * slots * n2 + p].norm_sqr());
                     }
                 };
                 for t in fold.tables.iter().filter(|t| t.target == crate::fold::TableTarget::Generator) {
@@ -433,16 +474,17 @@ fn model_table_most_by_definition() {
                     d.places.iter().for_each(|&p| cell(p));
                 }
                 for (v, g) in node.jump.iter().zip(&node.jump_grad) {
-                    want[1][0] = want[1][0].max(v.abs());
+                    want[1][0] = want[1][0].max(v.norm_sqr());
                     for x in g {
-                        want[1][1] = want[1][1].max(x.abs());
+                        want[1][1] = want[1][1].max(x.norm_sqr());
                     }
                 }
                 let q = node.lift.len() / 4;
                 for (k, x) in node.lift.iter().enumerate() {
                     let i = usize::from(k >= q);
-                    want[2][i] = want[2][i].max(x.abs());
+                    want[2][i] = want[2][i].max(x.norm_sqr());
                 }
+                let want = want.map(|k| k.map(f64::sqrt));
                 assert_eq!(most, want, "{name} at {r:?}, {kappa:?}, {making:?}");
             }
         }
