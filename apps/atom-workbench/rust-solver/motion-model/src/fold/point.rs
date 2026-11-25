@@ -712,6 +712,7 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
         // l.1737–1743), M₀ = V·Y apart; and |V|·Σ_m|M_m| for x_W's member sums.
         let mut m_all = (vec![0.0; d * y4], vec![0.0; d * y4]);
         cgemm(&v_soa, (&yr, &yim), &mut m_all, d, d, y4);
+        stage(21, &mut clock, work, &mut last);
         let mut vabs = vec![0.0_f64; d * ny];
         for i in 0..d {
             for k in 0..d {
@@ -727,6 +728,7 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
         // ---- The legs, summed at the point (impl-n Out::legs, l.1841–1876): X = Σ_k′ φ_k′ L_k′, ∂X = Σ_k′ ∂φ_k′ L_k′;
         // one product of the leg sum with the block's M side by side, ∂X·M₀ where it moves (impl-n l.1878–1892); the
         // unit leg is the identity (M itself).
+        stage(22, &mut clock, work, &mut last);
         // The legs summed once each; their products per (leg sum, amplitude sum) it pairs with.
         let unit = plan.legs.len();
         let mut legs_at: Vec<Option<LegX>> = vec![None; plan.legs.len() + 1];
