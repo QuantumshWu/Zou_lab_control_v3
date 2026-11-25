@@ -33,7 +33,7 @@ use crate::runs::Runner;
 use crate::setup::Setup;
 use motion_core::units::{GROUP, MOST_STEPS};
 use motion_core::Work;
-use motion_model::Model;
+use motion_model::{Model, Walked};
 use motion_select::{Scouted, TopUp};
 use motion_step::{stable, Fate, Outcome, Stability, Trajectory};
 
@@ -176,8 +176,11 @@ pub(crate) fn scout(runner: &Runner, model: &Model, ladder: &Ladder, outbox: &mu
     let tau_star = ladder.rungs[ladder.onto(predicted(tau, &read.reads)).unwrap_or(rung)];
     let loss_times = runs.iter().map(|(_, o)| loss_time(o)).collect();
     let work_per_us = (work_per_us(&runs), work_per_us(&paired));
+    // The walked nodes of the scout's trajectories, reduced in their numbers' order (`18_solve.md` §2): the tables'
+    // samples and low end.
+    let walked = Walked::reduce(runs.iter().map(|(_, o)| &o.walked));
     Ok((
-        Scouted { p: model.retained().clone(), runs, companions, tau, step_reads: read.reads, tau_star, work_per_us, loss_times },
+        Scouted { p: model.retained().clone(), runs, companions, tau, step_reads: read.reads, tau_star, work_per_us, loss_times, walked },
         work,
     ))
 }

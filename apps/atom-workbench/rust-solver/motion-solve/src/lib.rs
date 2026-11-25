@@ -37,7 +37,7 @@ use motion_core::units::SEED;
 use motion_model::{nodes_made, Class, Model, Node, Retained};
 use motion_select::{paths, recheck, select, Chain, Choice, Judgement};
 use motion_step::{Fate, Outcome, Trajectory};
-use observe::{rms_kappa, samples, Schedule};
+use observe::{samples, Schedule};
 use result::{assemble, notes, Assembly};
 use runs::Runner;
 use setup::Setup;
@@ -157,24 +157,27 @@ fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution, String> {
     refuse_if_all_failed(&scouted.runs, &schedule)?;
     record.stage_times_ms.push(("侦察".into(), ms(t0)));
     record.stage_work.push(("侦察".into(), scout_work.0));
-    let walked = samples(rms_kappa(scouted.runs.iter().flat_map(|(_, o)| o.readings.iter().filter(|r| r.held).map(|r| &r.kappa))));
-    // The tables' low end: the least tweezer intensity the scout's nodes reached (`Outcome::least_intensity`, +∞ for a
-    // trajectory that took no step), over the scout's trajectories.
-    let low = scouted.runs.iter().map(|(_, o)| o.least_intensity).fold(f64::INFINITY, f64::min);
-    // A model with its tables bought on the scout's walk (`Model::buy_tables`), once, right after it is built; none
-    // where the walk never left the focus (low ≥ 1: no stretch of s to table).
+    // The tables are bought on the scout's walked nodes (`Scouted::walked`, reduced in trajectory order; 13 §2.3):
+    // their root-mean-square momenta the four samples, their least s the low end.
+    let walked = samples(scouted.walked.rms());
+    let low = if scouted.walked.nodes > 0 { scouted.walked.least_s } else { f64::INFINITY };
+    // A model with its tables bought on the scout's walk, once; none where the walk never left the focus (low ≥ 1).
+    // TODO(Model::buy): `model.buy(&scouted.walked)` (13 §2.4, `&self`, a write-once cell) once it reaches int.
     let tabled = |mut model: Model| -> Result<Model, String> {
         if low < 1.0 {
             model.buy_tables(&walked, low)?;
         }
         Ok(model)
     };
+    // G buys after the scout and keeps them (18 §2); the scout's trajectories ran before, on the point fold, so their
+    // replays take the copy of G made before the purchase (`Replays::before`), the top-ups' the bought G.
+    let g_bought = tabled(scout_model.clone())?;
     let chain = Chain { models: chain.models[level..].to_vec() };
 
     let mut exclude: Vec<Retained> = Vec::new();
-    let mut top_up = scout::ScoutTopUp { runner: &runner, model: &scout_model, done: 0 };
+    let mut top_up = scout::ScoutTopUp { runner: &runner, model: &g_bought, done: 0 };
     let scout_runs = scouted.runs.clone();
-    let mut scout_walks = walks::Replays { runner: &runner, model: &scout_model, ladder: &ladder, runs: &scout_runs };
+    let mut scout_walks = walks::Replays { runner: &runner, model: &g_bought, before: Some(&scout_model), ladder: &ladder, runs: &scout_runs };
     let floors = walks::floors(&scouted.runs, &schedule, setup.hbar_over_mass);
     let (choice, model, settled) = loop {
         let t1 = Instant::now();
@@ -182,7 +185,9 @@ fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution, String> {
             (Some(c), true) => c.clone(),
             _ => {
                 outbox.restage(Stage::Select);
-                let candidate = |p: &Retained| tabled(build(p, None)?);
+                // The selection's candidates walk the paths on the point fold and buy no tables (18 §2).
+                // TODO(Model::buy): the candidates that run a short scout buy, before it, in `Walks::scout_cost`.
+                let candidate = |p: &Retained| build(p, None);
                 let (choice, w) = select(&mut scouted, &chain, &exclude, &candidate, &mut top_up, &mut scout_walks, &floors)?;
                 record.stage_work.push(("选态".into(), w.0));
                 choice
@@ -190,13 +195,18 @@ fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution, String> {
         };
         record.stage_times_ms.push(("选态".into(), ms(t1)));
         let errors = drop_readings(&choice, &setup, &schedule, &scouted.runs);
-        outbox.stage(Stage::Model);
-        let model = tabled(build(&choice.p, Some(&errors))?)?;
+        let is_g = &choice.p == scout_model.retained();
+        let model = if is_g {
+            g_bought.clone()
+        } else {
+            outbox.stage(Stage::Model);
+            tabled(build(&choice.p, Some(&errors))?)?
+        };
         let t2 = Instant::now();
-        let (settled, w) = pilot::pilot(&runner, &model, &ladder, &scouted, &choice, &mut outbox)?;
+        let (settled, w) = pilot::pilot(&runner, &model, is_g, &ladder, &scouted, &choice, &mut outbox)?;
         record.stage_times_ms.push(("先导".into(), ms(t2)));
         record.stage_work.push(("先导".into(), w.0));
-        let pilot_walks = walks::Replays { runner: &runner, model: &model, ladder: &ladder, runs: &settled.runs };
+        let pilot_walks = walks::Replays { runner: &runner, model: &model, before: None, ladder: &ladder, runs: &settled.runs };
         let (rechecked, w) = recheck(&choice, &settled.runs, &pilot_walks)?;
         if rechecked.done {
             record.stage_work.push(("复判".into(), w.0));
