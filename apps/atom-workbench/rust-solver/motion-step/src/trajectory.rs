@@ -392,8 +392,12 @@ impl Trajectory {
         let (state, photons, steps) = match from {
             Some(cp) => {
                 brownian.branch = cp.branch.clone();
+                // The open windows the given table holds; a shorter table (an empty one: no readings wanted, `state_at`)
+                // reads none of the others.
                 for (i, s) in &cp.open {
-                    sums[*i] = Some(s.clone());
+                    if let Some(slot) = sums.get_mut(*i) {
+                        *slot = Some(s.clone());
+                    }
                 }
                 (cp.state.clone(), cp.photons, cp.steps)
             }
