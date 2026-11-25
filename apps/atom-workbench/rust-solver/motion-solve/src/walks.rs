@@ -67,9 +67,8 @@ impl Walks for Replays<'_> {
         Ok((work_per_us(&at_own), work))
     }
 
-    fn first_rung_cost(&mut self, candidate: &Model) -> Result<(f64, Work), String> {
-        // The share no step is taken from goes with the price once the trait carries it (sent to the selection).
-        self.price(candidate).map(|(price, _, work)| (price, work))
+    fn first_rung_cost(&mut self, candidate: &Model) -> Result<(f64, f64, Work), String> {
+        self.price(candidate)
     }
 }
 
