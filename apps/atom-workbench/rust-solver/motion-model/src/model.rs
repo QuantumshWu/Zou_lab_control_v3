@@ -11,7 +11,7 @@
 
 use crate::fold::{point_into, Atoms, Blocks, FoldPlan, FoldScratch, Rs, Tweezer};
 use crate::node::flat::{forget_buffers, next_model, take_node, with_buffers, Making, NodeLayout, NodeRef};
-use crate::structure::{factor, layout_of_plan, Account, LayoutSplit};
+use crate::structure::{factor, layout_of_plan, sup_norms_plan, Account, LayoutSplit};
 use crate::node::{Class, Node};
 use crate::split::{certify, lay_split, second_order, second_order_flat, split_into, Split};
 use crate::structure::{DropBound, DropCandidate, Retained, Structure};
@@ -85,9 +85,9 @@ fn pair_of(lab: &[i32]) -> [Vec<i32>; 2] {
 
 /// B5–B12 on the new path (spec 12 §0): the atoms, the folded blocks, the draft, the drop in two steps (beats, then
 /// K's sideband parts; `drop::factor` on the point fold's counted work at the structure point, times the nodes per
-/// step), the re-formed plan, its structure (B9) and its layout (B10). `beats` the drop tier's candidates (Y per pair
-/// ±Ω by one beat's lab vector), `parts` K's sideband parts (Y per fast part), each sorted by Y ascending. Work: the
-/// drafts and the prefixes' point folds.
+/// step), the re-formed plan, its structure (B9) and its layout (B10). The candidates' Y on the reach's boxes over the
+/// draft's columns (B7, `Reach::boxes`; `sup_norms_plan`): per pair ±Ω and per K sideband part, each sorted by Y
+/// ascending. Work: the reach, the drafts and the prefixes' point folds.
 #[allow(clippy::too_many_arguments)]
 fn fold_path(
     scene: &Scene,
@@ -96,8 +96,6 @@ fn fold_path(
     frame: &Floquet,
     p: &Retained,
     reach: &Reach,
-    beats: &[(Vec<i32>, f64)],
-    parts: &[([i64; 2], f64)],
     account: &Account,
     duration: f64,
     per_step: f64,
@@ -118,6 +116,12 @@ fn fold_path(
     };
     let (draft, w) = FoldPlan::draft(scene, atoms.clone(), frame, blocks.clone(), reach);
     work += w;
+    // B7 on the draft's columns, and the candidates' Y (spec §3).
+    let (boxes, w) = Reach::boxes(&kinematics, &draft.blocks, &draft.reach_columns(scene))?;
+    work += w;
+    let (beats, parts, w) = sup_norms_plan(&draft, &kinematics, &boxes);
+    work += w;
+    let (beats, parts) = (&beats[..], &parts[..]);
     let gone_of = |q: usize| -> Vec<Vec<i32>> { beats[..q].iter().flat_map(|b| pair_of(&b.0)).collect() };
     // Step 1: the beats.
     let mut best = (f64::INFINITY, 0usize);
@@ -256,21 +260,6 @@ impl Model {
         // selection at the targets with no model error yet.
         let before = [(POPULATION_TARGET, 0.0, false), (TEMPERATURE_TARGET, 0.0, true)];
         let readings: &[(f64, f64, bool)] = model_errors.unwrap_or(&before);
-        // The new path's drop candidates: the same Y's, by lab vector (beats) and fast part (K's sideband parts).
-        let (new_candidates, w) = DropBound::sup_norms(&structure, &reach);
-        work += w;
-        let mut beat_ys: Vec<(Vec<i32>, f64)> = Vec::new();
-        let mut part_ys: Vec<([i64; 2], f64)> = Vec::new();
-        for &(c, y) in &new_candidates {
-            match c {
-                DropCandidate::Beat(k) => beat_ys.push((structure.beats[k].coordinates.clone(), y)),
-                DropCandidate::Part(b) => {
-                    if let Some(part) = structure.draft().plan.blocks[b].part {
-                        part_ys.push((part, y));
-                    }
-                }
-            }
-        }
         {
             let (candidates, w) = DropBound::sup_norms(&structure, &reach);
             work += w;
@@ -316,7 +305,7 @@ impl Model {
             temperature: readings.iter().filter(|r| r.2).map(|r| r.1).fold(0.0, f64::max),
         };
         let per_step = if p.states.len() > GROUND { 3.0 } else { 1.0 };
-        let (mut path, w) = fold_path(&scene, &atom, &tweezer, &frame, &p, &reach, &beat_ys, &part_ys, &account, duration, per_step)?;
+        let (mut path, w) = fold_path(&scene, &atom, &tweezer, &frame, &p, &reach, &account, duration, per_step)?;
         work += w;
         // The split's certificate on the reach (the old path's boxes until `Reach::boxes` reads the fold's columns).
         let (mut split, w) = certify(&structure, &reach);
