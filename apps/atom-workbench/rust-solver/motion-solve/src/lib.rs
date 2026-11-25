@@ -179,9 +179,12 @@ fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution, String> {
     // The tables' low end: the least tweezer intensity the scout's nodes reached (`Plan::buy_over`). The trajectories'
     // record of it is still to come (step); until then the whole [0, 1].
     let low = 0.0;
-    // A model with its tables bought on the scout's walk (`Model::buy_tables`).
+    // A model with its tables bought on the scout's walk (`Model::buy_tables`), once, right after it is built; none
+    // where the walk never left the focus (low ≥ 1: no stretch of s to table).
     let tabled = |mut model: Model| -> Result<Model, String> {
-        model.buy_tables(&walked, low)?;
+        if low < 1.0 {
+            model.buy_tables(&walked, low)?;
+        }
         Ok(model)
     };
     let chain = Chain { models: chain.models[level..].to_vec() };
