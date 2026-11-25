@@ -59,5 +59,5 @@ pub(crate) fn layout_of_plan(plan: &FoldPlan, absorbed: f64) -> NodeLayout {
     }
     let slots = plan.beats.len();
     let clears: Vec<u32> = (0..(4 * slots * n * n) as u32).collect();
-    NodeLayout { n, beats: plan.beats.clone(), classes, jump_len: plan.jump_elements.len(), decay_pairs, n_q: plan.q.len(), clears }
+    NodeLayout { n, beats: plan.beats.clone(), classes, jump_len: plan.jump_elements.len(), decay_pairs, n_q: plan.q.len(), patterns: Vec::new(), clears }
 }
