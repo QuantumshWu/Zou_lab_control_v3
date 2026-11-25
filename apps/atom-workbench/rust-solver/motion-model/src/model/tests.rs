@@ -446,3 +446,37 @@ fn model_table_most_by_definition() {
     crate::tables::keep_before_d12(false);
     assert!(seen > 0, "a table node read");
 }
+
+/// The force probe's sign (17 §2.3, F_tot = −∂H − (i/2)Σ(L†∂L − ∂L†L), the Lindbladian's d⟨p⟩/dt): on the ground
+/// states evenly filled, at rest and t = 0 (every slot), the travelling probe adds to the bare tweezer's Tr(ρ·F_tot) its
+/// radiation pressure -- along its +k (+x), k_probe times the scattering rate it adds, Tr(ρ·ΣL†L), the absorbed
+/// momentum of a plane wave --; and in the bare tweezer the conservative part −∂H points to the trap's centre from
+/// either side across the beam.
+#[test]
+fn model_force_probe_signs() {
+    let read = |name: &str, r: Vec3| -> (Vec3, f64, f64) {
+        let (scene, atom, tweezer, _) = setup(name);
+        let k_probe = scene.light().field.beams().iter().enumerate().filter(|(i, _)| *i != scene.light().trap_beam).map(|(_, b)| b.wave_number).fold(0.0, f64::max);
+        let (model, _) = Model::build(scene, atom, tweezer, ground(), None, 100.0, &|_, _, _| 10.0).expect("the model");
+        let node = model.point_node(r, [0.0; 3], 0.0, Making { lift: false, probes: true }).unwrap();
+        let (n, slots) = (node.dimension(), node.slots());
+        let probes = node.probes().expect("the probes");
+        // Tr(ρ·X) summed over the slots, X per slot n × n back to back.
+        let trace = |x: &[C64]| (0..slots).map(|k| (0..n).map(|g| x[k * n * n + g * n + g].re).sum::<f64>()).sum::<f64>() / n as f64;
+        let decay: Vec<C64> = (0..slots).flat_map(|k| node.decay(k).to_vec()).collect();
+        let force = std::array::from_fn(|a| trace(&probes.force[a]));
+        (force, trace(&decay), k_probe)
+    };
+    let (bare, rate0, _) = read("tweezer", [0.0; 3]);
+    let (with, rate1, k) = read("travelling", [0.0; 3]);
+    let push = with[0] - bare[0];
+    let want = k * (rate1 - rate0);
+    eprintln!("FORCE probe's push {push:.6e} against k·ΔR {want:.6e} (bare {bare:?}, with {with:?})");
+    assert!(push > 0.0, "the radiation pressure along +k (+x): {push:e}");
+    assert!((push - want).abs() <= 1e-6 * want.abs(), "the absorbed momentum k per scattered photon: {push:e} against {want:e}");
+    assert!(with[1].abs() <= 1e-12 * push && with[2].abs() <= 1e-12 * push, "along the beam: {with:?}");
+    for side in [1.0, -1.0] {
+        let (f, _, _) = read("tweezer", [0.0, 0.3 * side, 0.0]);
+        assert!(f[1] * side < 0.0, "towards the trap's centre: {f:?}");
+    }
+}

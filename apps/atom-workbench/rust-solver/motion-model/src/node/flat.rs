@@ -31,7 +31,8 @@ pub struct Making {
 
 /// The node's probes per lab axis a and beat slot (spec `17_select.md` §2.3), n × n row-major each, slots one after
 /// another ([S·n²] per axis), made once per node where `Making::probes`:
-/// - `force[a]` = F_tot,a = ∂_aH_eff − (i/2)Σ_c (L_c†∂_aL_c − ∂_aL_c†L_c), the force probe with the channels' gradients;
+/// - `force[a]` = F_tot,a = −∂_aH_eff − (i/2)Σ_c (L_c†∂_aL_c − ∂_aL_c†L_c), the force probe with the channels' gradients
+///   (the Lindbladian's adjoint on p = −i∂: F = −∂H the force, the channels' part the absorbed momentum; 17 §2.3);
 /// - `emission[ab]` = Σ_c k_c²·⟨n_a n_b⟩_c·L_c†L_c (1/µm²/µs): the emitted recoil by the class's wave number and its
 ///   axis's dipole pattern (`NodeLayout::patterns`);
 /// - `gradient[ab]` = ½Σ_c sym(∂_aL_c†∂_bL_c) = ¼Σ_c (∂_aL_c†∂_bL_c + ∂_bL_c†∂_aL_c): the absorbed recoil, the channels'
@@ -340,7 +341,7 @@ impl Node {
                     let g = ((1 + a) * slots + slot) * n * n;
                     for k in 0..n * n {
                         let at = slot * n * n + k;
-                        self.probes.force[a][at] = self.elements[g + k] - half_i * self.probes.force[a][at];
+                        self.probes.force[a][at] = -self.elements[g + k] - half_i * self.probes.force[a][at];
                     }
                 }
             }
@@ -558,7 +559,7 @@ mod tests {
 mod probe_tests {
     use super::*;
 
-    /// The probes equal their definitions summed component pair by component pair: F_tot = ∂H − (i/2)Σ(L†∂L − ∂L†L),
+    /// The probes equal their definitions summed component pair by component pair: F_tot = −∂H − (i/2)Σ(L†∂L − ∂L†L),
     /// D_loc = Σ k²⟨n_a²⟩L†L + ½Σ∂L†∂L on the pairs' slots; none without `Making::probes`.
     #[test]
     fn flat_node_probes_by_definition() {
@@ -604,7 +605,7 @@ mod probe_tests {
         for i in 0..2 {
             for j in 0..2 {
                 for a in 0..3 {
-                    let f = grad0[a * 4 + i * 2 + j] - C64::new(0.0, 0.5) * (prod(&lm, &dms[a], i, j) - prod(&dms[a], &lm, i, j));
+                    let f = -grad0[a * 4 + i * 2 + j] - C64::new(0.0, 0.5) * (prod(&lm, &dms[a], i, j) - prod(&dms[a], &lm, i, j));
                     assert!((probes.force[a][i * 2 + j] - f).abs() <= 1e-14, "F axis {a} ({i},{j})");
                 }
                 for a in 0..3 {
