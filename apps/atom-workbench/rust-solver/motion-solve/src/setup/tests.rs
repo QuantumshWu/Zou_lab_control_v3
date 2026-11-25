@@ -3,9 +3,9 @@ use motion_atom::Beam;
 
 #[test]
 fn prior_step_takes_the_step_share_of_the_temperature_target() {
-    let tau = prior_step(2.0, 0.5);
-    assert!(((2.0 * 0.5 * tau).powi(2) - STEP_SHARE * TEMPERATURE_TARGET).abs() < 1e-15);
-    assert_eq!(prior_step(0.0, 1.0), f64::INFINITY);
+    let tau = prior_step(2.0, 0.5, 0.375);
+    assert!(((2.0 * 0.5 * tau).powi(2) - STEP_SHARE * 0.375).abs() < 1e-15);
+    assert_eq!(prior_step(0.0, 1.0, 0.1), f64::INFINITY);
 }
 
 #[test]

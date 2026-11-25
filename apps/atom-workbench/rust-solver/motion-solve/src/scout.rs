@@ -6,7 +6,7 @@
 //!   each the half of the one above, so the companion level's step (twice the run level's) is a rung too and the run's
 //!   length a whole multiple of it, and every companion step end is a dyadic point of the run (the analysis times'
 //!   candidates, `15_stats.md` §5). The first level: the largest rung within the physical prior's step with itself and
-//!   its double inside the stability edge (`motion_step::stable`); the prior -- T's step error goes as (k·v_T·τ)², v_T
+//!   its double inside the stability edge (`inside`: on the reference's first turn, ωτ < π, and `motion_step::stable`); the prior -- T's step error goes as (k·v_T·τ)², v_T
 //!   the initial ensemble's thermal speed, k the light pattern's largest wave number left in the trajectory model's
 //!   Doppler frame -- takes `STEP_SHARE` of T's allowance (`setup.rs`). The ladder's bottom the last rung of at most
 //!   `MOST_STEPS` steps; still unstable there, the request is refused with its message.
@@ -65,27 +65,47 @@ impl Ladder {
     }
 }
 
-/// The ladder and its first level (spec §2). Owner: "梯子、第一级". Precondition: `prior` the physical prior's step
-/// (µs). Guarantee: the first level and its double inside the stability edge; refused when the bottom is still
-/// unstable. Work: per rung two `stable` (a few `ELEMENTARY`, counted as `Work(0)`: set-up).
+/// The ladder and its first level (spec §2; the old engine's `solve.rs` `first_rung`, `stable`). Owner: "梯子、第一级".
+/// Precondition: `prior` the physical prior's step (µs). Guarantee: the first level the largest rung L/(2n) -- the
+/// run's length over an even number, its double a whole part of the run too -- within the prior and inside the
+/// stability edge with its double; below it, each rung the half of the one above, to the last of at most `MOST_STEPS`
+/// steps; refused when no rung down to the bottom is inside the edge. Work: per rung tried two `stable` (set-up).
 pub(crate) fn ladder(length: f64, prior: f64, stability: &Stability) -> Result<Ladder, String> {
-    ladder_by(length, prior, &|tau| stable(tau, stability))
+    ladder_by(length, prior, &|tau| inside(tau, stability), stability.omega)
 }
 
-/// `ladder` on a stability test given as a function (the one test is `motion_step::stable`).
-pub(crate) fn ladder_by(length: f64, prior: f64, stable: &dyn Fn(f64) -> bool) -> Result<Ladder, String> {
-    let (mut rungs, mut flags) = (Vec::new(), Vec::new());
-    let mut steps: u64 = 2;
-    while steps <= MOST_STEPS {
-        let tau = length / steps as f64;
-        rungs.push(tau);
-        flags.push(stable(tau) && stable(2.0 * tau));
-        steps *= 2;
+/// Whether a step is inside the stability edge (`14_step.md` §1, the old engine's `stable`): on the reference's first
+/// turn, ωτ < π, and `motion_step::stable` there. The test cos ωτ − (ω_k²τ²/2)·sin(ωτ)/(ωτ) > −1 is periodic in ωτ and
+/// passes again past its first edge; only the first stretch is inside it.
+pub(crate) fn inside(tau: f64, stability: &Stability) -> bool {
+    stability.omega * tau < std::f64::consts::PI && stable(tau, stability)
+}
+
+/// `ladder` on the edge's test given as a function and the trap's largest frequency ω (rad/µs): the count of pairs n
+/// starts where a rung can first be one, each bound read off its condition -- within the prior, L/(2n) ≤ prior; on the
+/// first turn for the rung's double, n > Lω/π -- and counts up to the first n whose rung and its double are inside.
+pub(crate) fn ladder_by(length: f64, prior: f64, inside: &dyn Fn(f64) -> bool, omega: f64) -> Result<Ladder, String> {
+    let refused = || format!("步长到 {MOST_STEPS} 步仍在稳定边以外：这个场景的阱或冲量太陡，无法计算");
+    if !omega.is_finite() || !prior.is_finite() && !(prior > 0.0) {
+        return Err(refused());
     }
-    let first = (0..rungs.len()).find(|&i| rungs[i] <= prior && flags[i]).ok_or_else(|| {
-        format!("步长到 {MOST_STEPS} 步仍在稳定边以外：这个场景的阱或冲量太陡，无法计算")
-    })?;
-    Ok(Ladder { length, rungs, stable: flags, first })
+    let least = [(length / (2.0 * prior)).ceil(), (length * omega / std::f64::consts::PI).floor(), 1.0].into_iter().fold(1.0_f64, f64::max);
+    let most = (MOST_STEPS / 2) as f64;
+    if !(least <= most) {
+        return Err(refused());
+    }
+    let first = (least as u64..=MOST_STEPS / 2)
+        .map(|pairs| length / (2 * pairs) as f64)
+        .find(|&tau| inside(tau) && inside(2.0 * tau))
+        .ok_or_else(refused)?;
+    let (mut rungs, mut flags) = (Vec::new(), Vec::new());
+    let mut tau = first;
+    while length / tau <= MOST_STEPS as f64 * (1.0 + f64::EPSILON) {
+        rungs.push(tau);
+        flags.push(inside(tau) && inside(2.0 * tau));
+        tau *= 0.5;
+    }
+    Ok(Ladder { length, rungs, stable: flags, first: 0 })
 }
 
 /// The scout's trajectory numbers: the first trajectory of each of the first `SCOUT_GROUPS` groups.
