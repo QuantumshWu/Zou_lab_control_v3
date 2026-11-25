@@ -1,15 +1,26 @@
 //! One step A(τ/2)·B(τ)·A(τ/2) (spec `14_step.md` §1–§8; the `step` module of `03_engineering.md` §1, owner of the
-//! judgement "一步是否被拒" (`Step::attempt`), `20_ownership.md` §2). Skeleton-added file: the spec's step-to-file
-//! table names the parts' files; the step itself, `Step` and `attempt`, live here.
+//! judgement "一步是否被拒" (`Step::attempt`), `20_ownership.md` §2).
 //!
-//! The step: the reference's first half flow (`reference.rs`); the internal propagation with its quadrature, kick,
-//! jumps, photons and diffusion at r_h (`picture.rs`, `quadrature.rs`, `kick.rs`, `jump.rs`, `photon.rs`,
-//! `noise.rs`); the second half flow. A step depends on its own inputs alone, no state across steps
-//! (`01_principles.md` §3.8).
+//! The step: the reference's half flow to (r_h, κ_h) (`reference.rs`); the middle node at (r_h, κ_h, t_m); the path's
+//! momentum κ_p = κ_h + Δκ/2 predicted from the force on the start state at the middle node, its velocity
+//! v = (ħ/m)κ_p for the Doppler frame and the end nodes' places r_h ± vτ/2 (explicit models); the propagation B with
+//! its quadrature, jumps and photons (`picture.rs`, `quadrature.rs`, `jump.rs`, `photon.rs`); the kick (`kick.rs`) and
+//! the diffusion (`noise.rs`, `brownian.rs`) at r_h; the second half flow. The nodes are made at κ_h (κ enters the fold
+//! only through its denominators); the path's own Doppler is the frame's (`picture.rs`). A step depends on its own
+//! inputs alone, no state across steps (`01_principles.md` §3.8).
 
 use crate::brownian::Brownian;
-use motion_core::{Vec3, Work, C64};
-use motion_model::Model;
+use crate::domain::{fastest_decay, resolved};
+use crate::jump::find;
+use crate::kick::{kick, Sums};
+use crate::noise::{diffusion, factor, fast_noise_on_step, spreading, through, total_force};
+use crate::photon::{channels_at, emit};
+use crate::picture::{Picture, Term};
+use crate::quadrature::lay;
+use crate::reference::Reference;
+use motion_atom::{Depths, Quadratic, GROUND};
+use motion_core::{Herm, Mat, Purpose, Stream, Vec3, Work, C64, COMPLEX, ELEMENTARY};
+use motion_model::{Model, Node};
 
 /// The scheme's own refusal of a step (spec §9): the step is halved; refused down to the time's round-off, the
 /// trajectory fails.
@@ -21,17 +32,25 @@ pub struct Refused {
     pub reason: String,
 }
 
+/// Why a step gave no result: refused by the scheme (halve it), or the model gave no number (the trajectory fails,
+/// `18_solve.md` §5).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum StepError {
+    Refused(Refused),
+    Failed(String),
+}
+
 /// A trajectory's state between steps: (r, κ, ψ) at t (spec intro of `14_step.md`).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct State {
     pub t: f64,
     pub r: Vec3,
     pub kappa: Vec3,
-    /// ψ, the cluster's unnormalized state between two jumps, on P.
+    /// ψ, the cluster's state between two jumps, on P, in the node's frame (`motion_model::Node`), normalized.
     pub psi: Vec<C64>,
     /// The jumps so far (the next one draws `Jump(jumps)`).
     pub jumps: u64,
-    /// ln N at the last jump.
+    /// The survival law 𝓛 since the last jump (ln of the norm the law gives).
     pub log_norm: f64,
 }
 
@@ -42,31 +61,472 @@ pub struct Step {
     pub tau: f64,
 }
 
-/// What one step did (skeleton-added).
+/// The step's in-step path the readings and windows take (spec §9): the reference flow from the start with the
+/// step's momentum change spread as a constant force.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Path {
+    pub reference: Reference,
+    pub t0: f64,
+    pub tau: f64,
+    pub r0: Vec3,
+    pub kappa0: Vec3,
+    /// The step's momentum change over τ (1/µm/µs).
+    pub drive: Vec3,
+    /// The diffusion's factor Λ and the step's increment ΔW (for a reading's bridge, `Place(t)`).
+    pub factor: [[f64; 3]; 3],
+    pub increment: Vec3,
+    pub hbar_over_mass: f64,
+}
+
+impl Path {
+    /// (r, κ) at t ∈ [t0, t0 + τ] on the smooth path. Work: a flow's.
+    pub fn at(&self, t: f64) -> (Vec3, Vec3, Work) {
+        self.reference.driven(&self.r0, &self.kappa0, t - self.t0, self.hbar_over_mass, &self.drive)
+    }
+}
+
+/// What one step did.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Stepped {
     /// The largest node deviation times the step, added to ∫x dt: (x_pop, x_T)·τ.
     pub deviation: (f64, f64),
-    /// Whether the domain stopped it ("unresolved").
+    /// Whether the domain stopped it ("unresolved"): the state is kept as it was.
     pub unresolved: bool,
+    /// Lost at a jump at this time (µs): the state is the jump's.
+    pub lost: Option<f64>,
+    /// The readings inside the step: their times and shown rows.
+    pub readings: Vec<(f64, Vec<f64>)>,
+    /// The emitted photons' wave numbers.
+    pub photons: Vec<f64>,
+    pub path: Option<Path>,
     pub work: Work,
+}
+
+/// What a run fixes once for its steps: the model's layout, the frame vectors, the reference state, the streams.
+pub(crate) struct Context<'m> {
+    pub model: &'m Model,
+    pub hbar_over_mass: f64,
+    pub depths: Depths,
+    /// The reference state's ground populations (V_ref's weights).
+    pub reference: [f64; GROUND],
+    /// Per P state its frame vector (`Scene::frame`).
+    pub frames: Vec<Vec<i32>>,
+    /// Per beat slot its integer vector and its partner, the slot of the opposite beat.
+    pub beats: Vec<(Vec<i32>, Option<usize>)>,
+    /// The decomposition's blocks (the split's parts when split, else the structure's exact blocks).
+    pub blocks: Vec<Vec<usize>>,
+    /// The split's parts as the photons draw them.
+    pub parts: Option<Vec<Vec<usize>>>,
+    /// The domain's fastest decay (1/µs).
+    pub limit: f64,
+    pub explicit: bool,
+    pub seed: u64,
+    pub trajectory: u64,
+}
+
+impl<'m> Context<'m> {
+    /// The context of a model for one trajectory. Work: none counted (set-up).
+    pub fn of(model: &'m Model, seed: u64, trajectory: u64, state: usize) -> Context<'m> {
+        let scene = model.scene();
+        let structure = model.structure();
+        let frames = model.retained().states.iter().map(|&s| scene.frame()[s].clone()).collect();
+        let coordinates: Vec<Vec<i32>> = structure.beats.iter().map(|b| b.coordinates.clone()).collect();
+        let beats = coordinates
+            .iter()
+            .map(|c| {
+                let opposite: Vec<i32> = c.iter().map(|x| -x).collect();
+                (c.clone(), coordinates.iter().position(|d| *d == opposite))
+            })
+            .collect();
+        let split = model.split();
+        let parts: Option<Vec<Vec<usize>>> = split.split.then(|| split.parts.iter().flatten().cloned().collect());
+        let blocks = parts.clone().unwrap_or_else(|| structure.blocks.clone());
+        let mut reference = [0.0; GROUND];
+        reference[state.min(GROUND - 1)] = 1.0;
+        Context {
+            model,
+            hbar_over_mass: scene.hbar_over_mass(),
+            depths: model.depths(),
+            reference,
+            frames,
+            beats,
+            blocks,
+            parts,
+            limit: fastest_decay(&model.atom().emission, GROUND),
+            explicit: model.is_explicit(),
+            seed,
+            trajectory,
+        }
+    }
+
+    /// V_ref's expansion at r: Σ_g p_g W_g. Work: `trap_potential`'s + 13·GROUND.
+    pub fn potential(&self, r: &Vec3) -> (Quadratic, Work) {
+        let (w, work) = self.model.scene().trap_potential(&self.depths, r);
+        let mut q = Quadratic::default();
+        for (g, p) in self.reference.iter().enumerate() {
+            if *p == 0.0 {
+                continue;
+            }
+            q.value += p * w[g].value;
+            for a in 0..3 {
+                q.gradient[a] += p * w[g].gradient[a];
+                for b in 0..3 {
+                    q.hessian[a][b] += p * w[g].hessian[a][b];
+                }
+            }
+        }
+        (q, Work(work.0 + 13.0 * GROUND as f64))
+    }
+
+    /// K·v of an integer frequency vector at the path's momentum (rad/µs): the Doppler shift's linear part.
+    fn doppler(&self, coordinates: &[i32], kappa: &Vec3) -> f64 {
+        let scene = self.model.scene();
+        scene.doppler(coordinates, kappa) - scene.doppler(coordinates, &[0.0; 3])
+    }
+
+    /// The shown rows of x through the nodes' lifts (Lagrange-weighted), |·|² normalized. Work: per node 32n
+    /// `COMPLEX`.
+    pub fn rows(nodes: &[&Node], lagrange: &[f64], x: &[C64]) -> (Vec<f64>, Work) {
+        let mut amplitude: Vec<C64> = vec![C64::ZERO; nodes[0].lift().rows];
+        let mut work = 0.0;
+        for (node, &l) in nodes.iter().zip(lagrange) {
+            if l == 0.0 {
+                continue;
+            }
+            let (a, w) = node.lift().apply(x);
+            work += w.0;
+            for (e, v) in amplitude.iter_mut().zip(&a) {
+                *e = e.mul_add(C64::real(l), *v);
+            }
+        }
+        let rows: Vec<f64> = amplitude.iter().map(|c| c.norm_sqr()).collect();
+        let total: f64 = rows.iter().sum();
+        (rows.iter().map(|r| r / total).collect(), Work(work + 4.0 * rows.len() as f64))
+    }
+}
+
+/// The ground populations of shown rows, normalized to Σ = 1 (the loss energy's weights).
+pub(crate) fn ground_populations(rows: &[f64]) -> [f64; GROUND] {
+    let total: f64 = rows[..GROUND].iter().sum();
+    std::array::from_fn(|g| if total > 0.0 { rows[g] / total } else { 1.0 / GROUND as f64 })
+}
+
+/// The three nodes' Lagrange polynomials at −½, 0, ½ (one node: 1).
+fn lagrange(explicit: bool, s: f64) -> Vec<f64> {
+    if explicit {
+        vec![2.0 * s * s - s, 1.0 - 4.0 * s * s, 2.0 * s * s + s]
+    } else {
+        vec![1.0]
+    }
+}
+
+/// ⟨x|M|x⟩ of a row-major n × n slice.
+fn form(m: &[C64], x: &[C64]) -> C64 {
+    let n = x.len();
+    let mut s = C64::ZERO;
+    for p in 0..n {
+        let mut row = C64::ZERO;
+        for q in 0..n {
+            row = row.mul_add(m[p * n + q], x[q]);
+        }
+        s = s.mul_add(x[p].conj(), row);
+    }
+    s
+}
+
+/// A matrix from a row-major n × n slice.
+fn matrix(n: usize, data: &[C64]) -> Mat {
+    Mat { rows: n, cols: n, data: data.to_vec() }
 }
 
 impl Step {
     /// One step from `state` (spec §1–§8; judgement "一步是否被拒"). Precondition: `brownian` the trajectory's paths;
-    /// `stops` the reading times inside the step, at which `read` is called with the state there. Guarantee: second
-    /// order; self-reversible in its conservative part; the readings bystanders that change nothing; `Refused` by the
-    /// scheme's own conditions alone. Work: the parts' counted work.
-    pub(crate) fn attempt(
-        &self,
-        model: &Model,
-        state: &mut State,
-        brownian: &mut Brownian,
-        seed: u64,
-        trajectory: u64,
-        stops: &[f64],
-        read: &mut dyn FnMut(&State),
-    ) -> Result<Stepped, Refused> {
-        todo!()
+    /// `stops` the reading times in (t, t + τ]. Guarantee: second order; self-reversible in its conservative part; the
+    /// readings bystanders that change nothing; `Refused` by the scheme's own conditions alone (the reference's fixed
+    /// point, the decomposition, a state that is no number); `Failed` where the model gives no number. On success the
+    /// state is the step's end, or the lost jump's moment, or unchanged when unresolved. Work: the parts' counted work.
+    pub(crate) fn attempt(&self, ctx: &Context, state: &mut State, brownian: &mut Brownian, stops: &[f64]) -> Result<Stepped, StepError> {
+        let (tau, model, hm) = (self.tau, ctx.model, ctx.hbar_over_mass);
+        let (half, t0) = (0.5 * tau, state.t);
+        let tm = t0 + half;
+        let refuse = |reason: String| StepError::Refused(Refused { t: t0, reason });
+        let mut work = 0.0;
+        // A: the reference and the half flow.
+        let (reference, (rh, kh), w) = Reference::at(&|p| ctx.potential(p), &state.r, &state.kappa, half, hm).map_err(refuse)?;
+        work += w.0;
+        let mid = model.node(&rh, &kh, tm).map_err(StepError::Failed)?;
+        work += mid.work().0;
+        let (n, slots) = (mid.dimension(), mid.beats().len());
+        let beats: Vec<f64> = mid.beats().to_vec();
+        let at_middle: Vec<C64> = beats.iter().map(|b| C64::cis(-b * tm)).collect();
+        work += slots as f64 * ELEMENTARY;
+        // The path's momentum from the force on the start state at the middle node.
+        let norm0: f64 = state.psi.iter().map(|c| c.norm_sqr()).sum();
+        let reference_gradient = reference.force_at(&rh);
+        let mut predicted = [0.0; 3];
+        for (i, p) in predicted.iter_mut().enumerate() {
+            let mut f = 0.0;
+            for k in 0..slots {
+                f += (at_middle[k] * form(mid.gradient(i, k), &state.psi)).re;
+            }
+            *p = tau * (-f / norm0 + reference_gradient[i]);
+        }
+        work += 3.0 * slots as f64 * COMPLEX * (n * n + n) as f64;
+        let kp: Vec3 = std::array::from_fn(|a| kh[a] + 0.5 * predicted[a]);
+        let v: Vec3 = kp.map(|k| hm * k);
+        // The Doppler frame: K_s·v per state, K_k·v per slot.
+        let state_doppler: Vec<f64> = ctx.frames.iter().map(|f| ctx.doppler(f, &kp)).collect();
+        let nu: Vec<f64> = (0..slots).map(|k| beats[k] - ctx.beats.get(k).map_or(0.0, |(c, _)| ctx.doppler(c, &kp))).collect();
+        work += 10.0 * (n + slots) as f64;
+        let to_x = |psi: &[C64], s: f64| -> Vec<C64> { psi.iter().zip(&state_doppler).map(|(c, d)| *c * C64::cis(-d * tau * s)).collect() };
+        let to_psi = |x: &[C64], s: f64| -> Vec<C64> { x.iter().zip(&state_doppler).map(|(c, d)| *c * C64::cis(d * tau * s)).collect() };
+        let x0 = to_x(&state.psi, -0.5);
+        work += n as f64 * (ELEMENTARY + COMPLEX);
+        // The nodes: the middle, and the ends on explicit models.
+        let ends = if ctx.explicit {
+            let minus = model.node(&std::array::from_fn(|a| rh[a] - v[a] * half), &kh, t0).map_err(StepError::Failed)?;
+            let plus = model.node(&std::array::from_fn(|a| rh[a] + v[a] * half), &kh, t0 + tau).map_err(StepError::Failed)?;
+            work += minus.work().0 + plus.work().0;
+            Some((minus, plus))
+        } else {
+            None
+        };
+        let nodes: Vec<&Node> = match &ends {
+            Some((minus, plus)) => vec![minus, &mid, plus],
+            None => vec![&mid],
+        };
+        let lag = |s: f64| lagrange(ctx.explicit, s);
+        let phases = |s: f64| -> Vec<C64> { (0..slots).map(|k| at_middle[k] * C64::cis(-nu[k] * tau * s)).collect() };
+        // The domain, on the start state at the middle.
+        let hazard = |x: &[C64], s: f64| -> f64 {
+            let (l, ph) = (lag(s), phases(s));
+            let norm: f64 = x.iter().map(|c| c.norm_sqr()).sum();
+            let mut h = 0.0;
+            for (node, lj) in nodes.iter().zip(&l) {
+                for (k, p) in ph.iter().enumerate() {
+                    h += lj * (*p * form(&node.decay(k).data, x)).re;
+                }
+            }
+            h / norm
+        };
+        let hazard_work = (nodes.len() * slots) as f64 * COMPLEX * (n * n + n) as f64 + 2.0 * slots as f64 * ELEMENTARY;
+        let (intensity, w) = model.scene().light().intensity_share(&rh);
+        work += w.0 + hazard_work;
+        let split = model.split();
+        let certificate = split.split.then(|| (model.reach(), split.kappa_split.as_slice()));
+        if !resolved(ctx.limit, certificate, hazard(&x0, 0.0), intensity, &kh) {
+            return Ok(Stepped { deviation: (0.0, 0.0), unresolved: true, lost: None, readings: Vec::new(), photons: Vec::new(), path: None, work: Work(work) });
+        }
+        // B: Ĥ₀ with the Doppler diagonal, D's terms.
+        let mut g0 = matrix(n, mid.generator(0));
+        for (s, d) in state_doppler.iter().enumerate() {
+            g0[(s, s)] += C64::real(*d);
+        }
+        let mut terms = Vec::new();
+        for k in 0..slots {
+            let at = |node: &Node| matrix(n, node.generator(k));
+            let c0 = (k > 0).then(|| at(&mid));
+            let (c1, c2) = match &ends {
+                Some((minus, plus)) => {
+                    let (gm, g, gp) = (at(minus), at(&mid), at(plus));
+                    let c1 = Mat { rows: n, cols: n, data: gp.data.iter().zip(&gm.data).map(|(a, b)| *a - *b).collect() };
+                    let c2 = Mat { rows: n, cols: n, data: (0..n * n).map(|e| (gp.data[e] + gm.data[e] - g.data[e].scale(2.0)).scale(2.0)).collect() };
+                    work += 4.0 * MOVED_C * (n * n) as f64;
+                    (Some(c1), Some(c2))
+                }
+                None => (None, None),
+            };
+            if c0.is_none() && c1.is_none() {
+                continue;
+            }
+            let partner = ctx.beats.get(k).and_then(|(_, p)| *p);
+            terms.push(Term { coefficients: [c0, c1, c2], phase: at_middle[k], nu: nu[k], partner });
+        }
+        // The partners point at slots; the picture's terms are those kept, renumbered.
+        let kept: Vec<usize> = (0..slots).filter(|&k| k > 0 || ends.is_some()).collect();
+        for t in &mut terms {
+            t.partner = t.partner.and_then(|p| kept.iter().position(|&k| k == p));
+        }
+        let (picture, w) = Picture::new(&g0, &ctx.blocks, terms, tau).map_err(refuse)?;
+        work += w.0;
+        let bandwidth = picture.bandwidth();
+        const DEGREE: usize = 4;
+        // The jumps' stream and threshold.
+        let mut stream = Stream::new(ctx.seed, Purpose::Jump(state.jumps), ctx.trajectory);
+        let mut log_threshold = stream.uniform().ln();
+        work += ELEMENTARY;
+        let (mut sums, w) = Sums::new(slots, nodes.len(), n);
+        work += w.0;
+        let (mut s_a, mut x_a, mut law_a) = (-0.5, x0, state.log_norm);
+        let (mut x_mid, mut jump_kick, mut photons) = (None, [0.0; 3], Vec::new());
+        let mut readings = Vec::new();
+        let mut next_stop = 0usize;
+        let fraction = |t: f64| (t - tm) / tau;
+        for &(lo, hi) in &[(-0.5, 0.0), (0.0, 0.5)] {
+            if s_a < lo {
+                s_a = lo;
+            }
+            while s_a < hi {
+                let (skip, w) = picture.begin(s_a, hi, &x_a);
+                work += w.0;
+                let norm_a: f64 = x_a.iter().map(|c| c.norm_sqr()).sum();
+                let mut counted = 0.0;
+                let found = {
+                    let mut law = |u: f64| -> (f64, f64, Work) {
+                        let (panels, w0) = lay(s_a, u, tau, bandwidth, DEGREE);
+                        let (points, w1) = panels.nodes();
+                        let mut value = law_a;
+                        let mut c = w0.0 + w1.0;
+                        for (s, wt) in points {
+                            let (x, w) = picture.state_at(&skip, s);
+                            value -= wt * tau * hazard(&x, s);
+                            c += w.0 + hazard_work;
+                        }
+                        let (x, w) = picture.state_at(&skip, u);
+                        (value, tau * hazard(&x, u), Work(c + w.0 + hazard_work))
+                    };
+                    let mut log_norm = |u: f64| -> (f64, Work) {
+                        let (x, w) = picture.state_at(&skip, u);
+                        let norm: f64 = x.iter().map(|c| c.norm_sqr()).sum();
+                        (law_a + (norm / norm_a).ln(), Work(w.0 + ELEMENTARY))
+                    };
+                    let (found, w) = find(s_a, hi, log_threshold, &mut law, &mut log_norm);
+                    counted += w.0;
+                    found
+                };
+                work += counted;
+                let end = found.map_or(hi, |j| j.u);
+                // The kick's sums and the law on panels to the root (or the stretch's end).
+                let (panels, w) = lay(s_a, end, tau, bandwidth, DEGREE);
+                let (points, w1) = panels.nodes();
+                work += w.0 + w1.0;
+                for (s, wt) in points {
+                    let (x, w) = picture.state_at(&skip, s);
+                    work += w.0 + sums.add(wt * tau, &lag(s), &phases(s), &x).0 + hazard_work;
+                    law_a -= wt * tau * hazard(&x, s);
+                }
+                // The readings in this stretch, bystanders.
+                while next_stop < stops.len() && fraction(stops[next_stop]) <= end {
+                    let s = fraction(stops[next_stop]).max(s_a);
+                    let (x, w) = picture.state_at(&skip, s);
+                    let (rows, w1) = Context::rows(&nodes, &lag(s), &x);
+                    work += w.0 + w1.0;
+                    readings.push((stops[next_stop], rows));
+                    next_stop += 1;
+                }
+                let (x_end, w) = picture.state_at(&skip, end);
+                work += w.0;
+                if !x_end.iter().all(|c| c.re.is_finite() && c.im.is_finite()) {
+                    return Err(refuse("the propagated state is not a number".into()));
+                }
+                match found {
+                    None => {
+                        x_a = x_end;
+                        s_a = hi;
+                    }
+                    Some(j) => {
+                        let (channels, w) = channels_at(&nodes, &lag(j.u), &phases(j.u), ctx.parts.as_deref());
+                        work += w.0;
+                        let (photon, w) = emit(&channels, model.classes(), &x_end, &mut stream).map_err(StepError::Failed)?;
+                        work += w.0;
+                        for a in 0..3 {
+                            jump_kick[a] += photon.recoil[a] + photon.absorbed[a];
+                        }
+                        photons.push(photon.wave_number);
+                        state.jumps += 1;
+                        stream = Stream::new(ctx.seed, Purpose::Jump(state.jumps), ctx.trajectory);
+                        log_threshold = stream.uniform().ln();
+                        x_a = photon.state;
+                        law_a = 0.0;
+                        s_a = j.u;
+                        // The loss, a first passage after the jump, at r_h.
+                        let (rows, w) = Context::rows(&nodes, &lag(j.u), &x_a);
+                        let at_jump: Vec3 = std::array::from_fn(|a| kh[a] + jump_kick[a]);
+                        let (loss, w1) = model.scene().loss_energy(&ctx.depths, &rh, &at_jump, &ground_populations(&rows));
+                        work += w.0 + w1.0 + ELEMENTARY;
+                        if loss.energy > loss.escape {
+                            let t = tm + tau * j.u;
+                            *state = State { t, r: rh, kappa: at_jump, psi: to_psi(&x_a, j.u), jumps: state.jumps, log_norm: 0.0 };
+                            return Ok(Stepped { deviation: deviation(&nodes, tau), unresolved: false, lost: Some(t), readings, photons, path: None, work: Work(work) });
+                        }
+                    }
+                }
+            }
+            if lo == -0.5 {
+                x_mid = Some(x_a.clone());
+            }
+        }
+        // The kick at r_h.
+        let (dk, w) = kick(&sums, &|i, k, j| nodes[j].gradient(i, k), &reference_gradient, tau);
+        work += w.0;
+        // The diffusion on the middle state.
+        let x_m = x_mid.expect("the middle is passed");
+        let (channels, w) = channels_at(&[&mid], &[1.0], &at_middle, ctx.parts.as_deref());
+        work += w.0;
+        // The explicit model's fast part: the probes F_tot on each node at its own time, K_f by the folds.
+        let mut fast_k: Option<([Herm; 3], [Mat; 3])> = None;
+        if let Some((minus, plus)) = &ends {
+            let times = [t0, tm, t0 + tau];
+            let own = |node: &Node, t: f64| -> ([Mat; 3], Work) {
+                let ph: Vec<C64> = beats.iter().map(|b| C64::cis(-b * t)).collect();
+                let (ch, w0) = channels_at(&[node], &[1.0], &ph, ctx.parts.as_deref());
+                let (f, w1) = total_force(node, &ph, &ch);
+                (f, Work(w0.0 + w1.0))
+            };
+            let ((fm, w0), (f0, w1), (fp, w2)) = (own(minus, times[0]), own(&mid, times[1]), own(plus, times[2]));
+            work += w0.0 + w1.0 + w2.0;
+            let (k, w) = fast_noise_on_step(&[minus, &mid, plus], &times, &ctx.blocks, &[fm, f0.clone(), fp], tau).map_err(StepError::Failed)?;
+            work += w.0;
+            fast_k = Some((k, f0));
+        }
+        let fast = fast_k.as_ref().map(|(k, f)| (k, f));
+        let (rate, drift, scale, w) = diffusion(&channels, model.classes(), fast, &x_m);
+        work += w.0;
+        let (lambda, w) = factor(&rate, scale, 4 * n + 13);
+        work += w.0;
+        let (dw, dz, w) = brownian.increment(t0, t0 + tau);
+        work += w.0;
+        let (push, shift) = spreading(&reference, hm, tau, &through(&lambda, &dw), &through(&lambda, &dz));
+        work += 6.0 * ELEMENTARY + 60.0;
+        let change: Vec3 = std::array::from_fn(|a| dk[a] + jump_kick[a] + tau * drift[a] + push[a]);
+        let k_mid: Vec3 = std::array::from_fn(|a| kh[a] + change[a]);
+        let r_mid: Vec3 = std::array::from_fn(|a| rh[a] - hm * shift[a]);
+        let (r1, k1, w) = reference.flow(&r_mid, &k_mid, half, hm);
+        work += w.0;
+        let psi = to_psi(&x_a, 0.5);
+        let norm: f64 = psi.iter().map(|c| c.norm_sqr()).sum();
+        if !(norm > 0.0 && norm.is_finite()) || !r1.iter().chain(&k1).all(|x| x.is_finite()) {
+            return Err(refuse("the step's end is not a number".into()));
+        }
+        let scale = 1.0 / norm.sqrt();
+        let path = Path {
+            reference,
+            t0,
+            tau,
+            r0: state.r,
+            kappa0: state.kappa,
+            drive: change.map(|c| c / tau),
+            factor: lambda,
+            increment: dw,
+            hbar_over_mass: hm,
+        };
+        *state = State { t: t0 + tau, r: r1, kappa: k1, psi: psi.iter().map(|c| c.scale(scale)).collect(), jumps: state.jumps, log_norm: law_a };
+        work += n as f64 * (ELEMENTARY + 2.0 * COMPLEX);
+        Ok(Stepped { deviation: deviation(&nodes, tau), unresolved: false, lost: None, readings, photons, path: Some(path), work: Work(work) })
     }
 }
+
+/// A complex move.
+const MOVED_C: f64 = motion_core::MOVED;
+
+/// The step's largest node deviation times τ.
+fn deviation(nodes: &[&Node], tau: f64) -> (f64, f64) {
+    let (mut p, mut t) = (0.0_f64, 0.0_f64);
+    for node in nodes {
+        let d = node.deviation();
+        p = p.max(d.x_pop);
+        t = t.max(d.x_t);
+    }
+    (p * tau, t * tau)
+}
+
