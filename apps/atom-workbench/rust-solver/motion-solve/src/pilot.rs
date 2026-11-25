@@ -351,7 +351,8 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
     let mut work = Work::default();
     // Runs already made on this model: (τ bits, number) -> run.
     let mut made: HashMap<(u64, u64), (Trajectory, Outcome)> = HashMap::new();
-    if &scouted.p == model.retained() {
+    // The scout's runs are this model's only where it is the scout's own: the same P and no tables bought since.
+    if &scouted.p == model.retained() && model.tables().is_none() {
         let scouted_n = scouted.companions.len();
         for (i, run) in scouted.runs.iter().enumerate() {
             let tau = if i < scouted_n { scouted.tau } else { scouted.tau_star };

@@ -10,6 +10,13 @@
 //!   pair (`pilot::pair`): the first `WALKS` trajectories of the scout (the first of each of the first groups) at τ₀
 //!   and 2τ₀ on the candidate, its own step τ*_P predicted from that pair and taken onto the ladder, and the same
 //!   trajectories run at τ*_P where it is another rung; the work per µs read there.
+//! - **A candidate's price at the first rung** (`first_rung_cost`; the prototype's `price(model, first)`,
+//!   `priced_with`): the walks' states at their stored states' times (`Runner::walked_states`, each weighed by the time
+//!   it stands for), each moved onto the candidate's P -- its place, momentum, time, jumps and survival law kept, its
+//!   internal state the ground state of its largest population -- and stepped once at the ladder's first rung
+//!   (`motion_step::probe_step`: the refused attempts' and the loss check's work in, the length the stretch covered);
+//!   a state's price its work over that length plus its jump power, the price the states' weighted mean. A state no
+//!   step is taken from is left out of the mean.
 //! - **The floors**: T_sc from the scout's photons (`Outcome::photon_k2`/`jumps`) and the reported trap
 //!   (`looks::Scales`); the shortest temperature window's half width, π over the fastest lab-axis frequency.
 
@@ -23,13 +30,15 @@ use motion_core::units::WALKS;
 use motion_core::{Work, C64};
 use motion_model::Model;
 use motion_select::{Floors, WalkState, Walks};
-use motion_step::{Outcome, Trajectory};
+use motion_step::{probe_step, Outcome, State, Trajectory};
 
 /// The walks of one set of runs: the model they ran on (their step is in their stored states) (spec intro).
 pub(crate) struct Replays<'a> {
     pub runner: &'a Runner<'a>,
     pub model: &'a Model,
     pub ladder: &'a Ladder,
+    /// The runs the walks are (the scout's, or the pilot's run level), whose states `first_rung_cost` prices from.
+    pub runs: &'a [(Trajectory, Outcome)],
 }
 
 impl Walks for Replays<'_> {
@@ -57,6 +66,48 @@ impl Walks for Replays<'_> {
         work += w;
         Ok((work_per_us(&at_own), work))
     }
+
+    fn first_rung_cost(&mut self, candidate: &Model) -> Result<(f64, Work), String> {
+        let tau = self.ladder.rungs[self.ladder.first];
+        let own = candidate.retained() == self.model.retained();
+        let states = self.runner.walked_states(self.model, self.runs)?;
+        let mut work = Work::default();
+        let priced: Vec<Option<(f64, f64, Work)>> = states
+            .iter()
+            .map(|(trajectory, state, weight)| {
+                let from = if own { state.clone() } else { onto(candidate, state)? };
+                let (length, w, jumping) = probe_step(candidate, &from, tau, self.runner.seed, *trajectory, self.runner.lattice).ok()?;
+                Some((w.0 / length + jumping, *weight, w))
+            })
+            .collect();
+        let (mut sum, mut weights, mut refused) = (0.0, 0.0, 0.0);
+        for (p, (_, _, weight)) in priced.iter().zip(&states) {
+            match p {
+                Some((price, w, counted)) => {
+                    sum += price * w;
+                    weights += w;
+                    work += *counted;
+                }
+                None => refused += weight,
+            }
+        }
+        if !(weights > 0.0) {
+            return Err(format!("no walked state takes a step of {tau} µs on the candidate of {} states", candidate.retained().states.len()));
+        }
+        let _ = refused; // The share no step is taken from: the trait carries none yet (see the run's status).
+        Ok((sum / weights, work))
+    }
+}
+
+/// A walked state on a candidate's P (the prototype's `priced_with`): its place, momentum, time, jumps and survival
+/// law as they are, its internal state the ground state of its largest population there (P holds every ground state).
+/// None where the candidate's P lacks it.
+fn onto(candidate: &Model, state: &State) -> Option<State> {
+    let g = (0..GROUND.min(state.psi.len())).max_by(|&a, &b| state.psi[a].norm_sqr().total_cmp(&state.psi[b].norm_sqr()))?;
+    let place = candidate.retained().states.iter().position(|&s| s == g)?;
+    let mut psi = vec![C64::ZERO; candidate.retained().states.len()];
+    psi[place] = C64::ONE;
+    Some(State { psi, ..state.clone() })
 }
 
 /// The ground block of ρ = ψψ† (ψ on P, its ground states first), GROUND × GROUND row-major, normalized to trace one.
