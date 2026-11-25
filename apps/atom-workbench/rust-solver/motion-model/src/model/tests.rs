@@ -408,7 +408,7 @@ fn model_split_flat_folds_as_old() {
     let (r, kappa) = ([0.05, 0.01, -0.02], [1.0, -1.0, 0.5]);
     let mut node = crate::node::flat::Node::template(&layout);
     let mut buf = FoldScratch::default();
-    point_into(&plan, &scene, r, kappa, 0.0, Making::default(), Some(&split), &mut buf, &mut node).unwrap();
+    point_into(&plan, None, &scene, r, kappa, 0.0, Making::default(), Some(&split), &mut buf, &mut node).unwrap();
     let mut old_split = model.split().clone();
     old_split.folded = vec![0];
     let mut old = model.rs.point(&r, &kappa, 0.0).unwrap().0;
@@ -701,3 +701,36 @@ fn model_probes_part_by_part() {
     assert!(at(Probing::NONE).probes().is_none());
 }
 
+
+/// The table node's ΔG bound before the shared atoms (round 12, item 5): PGC 3D's model plan, per block the outside
+/// atoms' Frobenius norms summed with key zero (what `Residuals::of` took) and with a nonzero key (what it left out).
+/// Ignored: a look.
+#[test]
+#[ignore]
+fn model_residual_atoms_by_key() {
+    let (scene, atom, tweezer) = pgc3d();
+    let (model, _) = Model::build(scene, atom, tweezer, ground(), None, 3.0, &|_, _| 0.0).unwrap();
+    let plan = model.fold_plan();
+    let res = plan.residual_atoms();
+    for (x, norms) in res.blocks.iter().enumerate() {
+        let (mut zero, mut other, mut powers) = (0.0, 0.0, 0.0);
+        let (mut nz, mut no) = (0, 0);
+        for (i, &a) in res.atoms.iter().enumerate() {
+            let at = &plan.atoms.atoms[a];
+            let rest = plan.atoms.rest[at.factor as usize].abs();
+            let w = (1.0 + rest) * norms[i];
+            match at.kind {
+                crate::fold::AtomKind::Outside { .. } if at.key.iter().all(|&c| c == 0) => {
+                    zero += w;
+                    nz += 1;
+                }
+                crate::fold::AtomKind::Outside { .. } => {
+                    other += w;
+                    no += 1;
+                }
+                _ => powers += norms[i],
+            }
+        }
+        eprintln!("RESIDUAL block {x} (d {}): key zero {nz} atoms Σ(1+|rest|)‖O‖ {zero:.3e}; nonzero key {no} atoms {other:.3e}; powers Σ‖T_j‖ {powers:.3e}", plan.blocks[x].states.len());
+    }
+}

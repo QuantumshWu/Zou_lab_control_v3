@@ -333,6 +333,21 @@ fn doppler_at(terms: &[DopplerTerm], kappa: &Vec3) -> f64 {
         .sum()
 }
 
+/// ΔG's atoms (spec 12 §7.2 N3, `13_node.md` §3.3), the one implementation the point fold and the table node both read:
+/// every atom the folded blocks' denominator G₀ = B + s·S leaves the variation of out -- every outside atom of any key
+/// (B holds it at its rest value, ΔG its change x − x_rest) and every tweezer intensity part of Doppler power j ≥ 1
+/// (neither B nor S holds it, ΔG its whole δ_tw^j·s·T_j) -- with per block its Frobenius norm there and per state of P
+/// its diagonal modulus, |scale| in both. The caller weights each by its own bound on the atom's change.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct ResidualAtoms {
+    /// The atoms (into `Atoms::atoms`), ascending.
+    pub atoms: Vec<usize>,
+    /// Per block, per listed atom (in `atoms`' order) |scale|·‖M‖_F on the block.
+    pub blocks: Vec<Vec<f64>>,
+    /// Per state of P, per listed atom |scale|·|M_aa|.
+    pub diagonal: Vec<Vec<f64>>,
+}
+
 /// One folded column as the reach's boxes read it (`13_node.md` §3.5; `Reach::boxes`): per amplitude sum and column.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReachColumn {
@@ -447,6 +462,32 @@ impl FoldPlan {
             return f64::INFINITY;
         }
         e.members.iter().map(|m| (w(m) - mean).abs()).fold(0.0, f64::max) / omega
+    }
+
+    /// ΔG's atoms and their norms (`ResidualAtoms`). Work: none counted (once per model).
+    pub fn residual_atoms(&self) -> ResidualAtoms {
+        let atoms = &self.atoms.atoms;
+        let list: Vec<usize> = (0..atoms.len())
+            .filter(|&a| matches!(atoms[a].kind, AtomKind::Outside { .. }) || matches!(atoms[a].kind, AtomKind::Intensity { power } if power >= 1))
+            .collect();
+        let blocks = self
+            .blocks
+            .iter()
+            .map(|blk| {
+                list.iter()
+                    .map(|&a| {
+                        let f2: f64 = atoms[a].matrix.iter().filter(|(i, j, _)| blk.states.binary_search(&(*i as usize)).is_ok() && blk.states.binary_search(&(*j as usize)).is_ok()).map(|(_, _, v)| v.norm_sqr()).sum();
+                        atoms[a].scale.abs() * f2.sqrt()
+                    })
+                    .collect()
+            })
+            .collect();
+        let diagonal = self
+            .k
+            .iter()
+            .map(|&st| list.iter().map(|&a| atoms[a].scale.abs() * atoms[a].matrix.iter().filter(|(i, j, _)| *i as usize == st && *j as usize == st).map(|(_, _, v)| v.abs()).sum::<f64>()).collect())
+            .collect();
+        ResidualAtoms { atoms: list, blocks, diagonal }
     }
 
     /// E = Σ_tables rows·cols·r_w·r_z, the elements per order (§5.8); the unit leg's rank is 1.
