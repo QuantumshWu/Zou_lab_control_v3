@@ -98,14 +98,7 @@ impl Structure {
         let blocks = crate::fold::components_of(&states, &|i, j| i != j && linked.contains(&(i.min(j), i.max(j))));
         work += n2;
         let beats: Vec<Beat> = plan.beats.clone();
-        let mut tones: Vec<Beat> = Vec::new();
-        for b in beats.iter().skip(1) {
-            for c in [b.clone(), Beat { coordinates: b.coordinates.iter().map(|x| -x).collect(), value: -b.value }] {
-                if !tones.iter().any(|t| t.coordinates == c.coordinates) {
-                    tones.push(c);
-                }
-            }
-        }
+        let tones = tones_of(&beats);
         let structure = Structure {
             tiers,
             blocks,
@@ -119,4 +112,27 @@ impl Structure {
         };
         (structure, Work(work as f64))
     }
+}
+
+impl Structure {
+    /// The beats a node carries set to the layout's slots (spec §1: every slot that enters Ĝ(t) is a beat the step
+    /// reads -- its Doppler frame and bandwidth bound index the beats by node slot), the tones with them. Used where
+    /// the split opens slots for its products and dressings (B13). Work: none counted.
+    pub(crate) fn set_beats(&mut self, beats: &[Beat]) {
+        self.beats = beats.to_vec();
+        self.tones = tones_of(&self.beats);
+    }
+}
+
+/// The tones (spec §1): the beats but the rest one, with their opposites.
+fn tones_of(beats: &[Beat]) -> Vec<Beat> {
+    let mut tones: Vec<Beat> = Vec::new();
+    for b in beats.iter().skip(1) {
+        for c in [b.clone(), Beat { coordinates: b.coordinates.iter().map(|x| -x).collect(), value: -b.value }] {
+            if !tones.iter().any(|t| t.coordinates == c.coordinates) {
+                tones.push(c);
+            }
+        }
+    }
+    tones
 }

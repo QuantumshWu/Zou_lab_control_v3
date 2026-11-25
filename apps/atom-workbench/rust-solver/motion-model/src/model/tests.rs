@@ -173,7 +173,7 @@ fn model_time_pgc3d_reference() {
 }
 
 /// The old engine's PGC 3D request (`refs/requests/PGC3D_1ms.json`).
-fn pgc3d() -> (Arc<Scene>, Arc<Atom>, Arc<Tweezer>) {
+pub(crate) fn pgc3d() -> (Arc<Scene>, Arc<Atom>, Arc<Tweezer>) {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../motion/refs/requests/PGC3D_1ms.json");
     let mut line: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     if let Some(forms) = line["model"]["motion"]["outsideForms"].as_array_mut() {
@@ -200,7 +200,7 @@ fn model_pgc3d_fold_path() {
     eprintln!("PATH J_tw {} (coefficients {}), r_tw {:.3e}", plan.atoms.terms, plan.atoms.coefficients, plan.atoms.radius);
     let by_target = |t: crate::fold::TableTarget| -> usize { plan.tables.iter().filter(|x| x.target == t).map(|x| { let rz = plan.families[plan.amplitudes[x.amplitude as usize].family as usize].rank as usize; let rw = x.leg.map_or(1, |w| plan.families[plan.legs[w as usize].family as usize].rank as usize); (x.rows * x.cols) as usize * rw * rz }).sum() };
     eprintln!("PATH elements per order: H {} jump {} lift {}; split record {:?}", by_target(crate::fold::TableTarget::Generator), by_target(crate::fold::TableTarget::Jump), by_target(crate::fold::TableTarget::Lift), model.split().record);
-    eprintln!("PATH split {} folded {:?} products {} dressings {} jump elements {}; dropped beats {} parts {:?}; exact blocks {:?}", model.split().split, model.split().layout.folded.iter().map(|f| (f.0, f.1.len())).collect::<Vec<_>>(), model.split().layout.product_terms.len(), model.split().layout.dressing_terms.len(), plan.jump_elements.len(), model.structure().dropped_bound.beats.len(), model.structure().dropped_bound.parts, model.structure().blocks);
+    eprintln!("PATH split {} folded {:?} products {} dressings {} jump elements {}; dropped beats {} parts {:?} y {:.3e}; exact blocks {:?}", model.split().split, model.split().layout.folded.iter().map(|f| (f.0, f.1.len())).collect::<Vec<_>>(), model.split().layout.product_terms.len(), model.split().layout.dressing_terms.len(), plan.jump_elements.len(), model.structure().dropped_bound.beats.len(), model.structure().dropped_bound.parts, model.structure().dropped_bound.y, model.structure().blocks);
     let (r, kappa) = ([0.05, 0.01, -0.02], [1.0, -1.0, 0.5]);
     let making = crate::node::flat::Making { lift: false, probes: false };
     drop(model.point_node(r, kappa, 0.0, making).unwrap());
@@ -212,7 +212,7 @@ fn model_pgc3d_fold_path() {
     eprintln!("PATH point fold {:.1} us per node", t.elapsed().as_secs_f64() * 1e6 / reps as f64);
 }
 
-/// B13 on the new path: where an all-ground model splits, the split flat node (`point_node_flat`: the point fold,
+/// B13 on the new path: where an all-ground model splits, the split flat node (`point_node`: the point fold,
 /// `split_into_flat`, the decay after the dressing) agrees with the old path's split node slot by slot (matched by
 /// beat value), generator and decay, to the two folds' difference (rounding of their different orders); every cell
 /// between parts zero on every slot.
@@ -308,12 +308,14 @@ fn model_split_flat_folds_as_old() {
 fn model_structure_of_plan() {
     for name in ["tweezer-beam", "standing-1d", "PGC3D"] {
         let (scene, atom, tweezer) = if name == "PGC3D" { pgc3d() } else { let (s, a, t, _) = setup(name); (s, a, t) };
+        let (old, _) = Structure::of(&tweezer, &Floquet::choose(&scene, &tweezer.energies()), &ground()).unwrap();
         let (model, _) = Model::build(scene, atom, tweezer, ground(), None, 100.0, &|_, _, _| 10.0).expect("the model");
         let s = model.structure();
+        assert_eq!(s.beats, model.layout().beats, "{name}: the beats are the layout's slots");
         // Every new block within one old block: the old path's Cartesian emission axes link m and m ± 2 through
         // decay products that cancel over the three axes; the spherical axes (`Atoms::of`) do not carry them.
         for blk in &s.blocks {
-            assert!(model.legacy.blocks.iter().any(|o| blk.iter().all(|i| o.contains(i))), "{name}: block {blk:?} across the old blocks {:?}", model.legacy.blocks);
+            assert!(old.blocks.iter().any(|o| blk.iter().all(|i| o.contains(i))), "{name}: block {blk:?} across the old blocks {:?}", old.blocks);
         }
         let mut all: Vec<usize> = s.blocks.iter().flatten().copied().collect();
         all.sort_unstable();
@@ -332,4 +334,30 @@ fn model_structure_of_plan() {
         assert!(s.tiers.iter().any(|t| t.1 == Tier::Folded), "{name}: the folded tier");
         eprintln!("STRUCTURE {name}: blocks {:?}, beats {}, tones {}, kept {}, folded {}", s.blocks, s.beats.len(), s.tones.len(), kept.len(), s.tiers.iter().filter(|t| t.1 == Tier::Folded).count());
     }
+}
+
+/// The step reads `Structure::beats` by node slot: on every scene, split or not, with tables and without, the model's
+/// structure's beats are the slots of the nodes `node` and `point_node` give, in order (the split's product and
+/// dressing slots among them).
+#[test]
+fn model_structure_beats_are_node_slots() {
+    let mut split_seen = 0;
+    for name in ["tweezer-beam", "travelling", "standing-1d", "PGC3D"] {
+        let (scene, atom, tweezer) = if name == "PGC3D" { pgc3d() } else { let (s, a, t, _) = setup(name); (s, a, t) };
+        let (mut model, _) = Model::build(scene, atom, tweezer, ground(), None, 100.0, &|_, _, _| 10.0).expect("the model");
+        split_seen += model.split().split as usize;
+        let (r, kappa) = ([0.05, 0.01, -0.02], [1.0, -1.0, 0.5]);
+        let check = |model: &Model, what: &str| {
+            let beats = &model.structure().beats;
+            assert_eq!(beats, model.layout().beats.as_slice(), "{name}: the structure's beats against the layout's slots");
+            for node in [model.node(r, kappa, 0.0, Making::default()).unwrap(), model.point_node(r, kappa, 0.0, Making::default()).unwrap()] {
+                assert_eq!(node.beats(), beats.as_slice(), "{name} ({what}): the node's slots against the structure's beats");
+                assert_eq!(node.slots(), beats.len());
+            }
+        };
+        check(&model, "no tables");
+        model.buy(&walked(1.0, 0.0)).expect("the purchase");
+        check(&model, if model.tables().is_some() { "tables" } else { "no tables bought" });
+    }
+    assert!(split_seen > 0, "a split model among the scenes");
 }
