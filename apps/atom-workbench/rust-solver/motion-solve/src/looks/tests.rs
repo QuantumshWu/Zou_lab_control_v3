@@ -72,4 +72,6 @@ fn strict_bounds_on_probabilities() {
 fn evidence_reads_the_estimates_se() {
     let r = evidence(3.0, 4.0, &Estimate { value: 1.0, se: Some(0.5), groups: 11 });
     assert_eq!((r.x, r.se, r.nu), (5.0, 0.5, 10.0));
+    let none = evidence(3.0, 4.0, &Estimate { value: 1.0, se: None, groups: 1 });
+    assert_eq!((none.se, none.nu), (f64::INFINITY, f64::INFINITY));
 }
