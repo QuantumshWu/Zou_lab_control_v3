@@ -19,11 +19,7 @@ pub const STATES: usize = 32;
 /// The ground states (5S₁/₂, F = 1 and 2), the first `GROUND` of the basis.
 pub const GROUND: usize = 8;
 
-/// The wavelengths (µm) light other than the tweezer may have: the band of the D1 (795 nm) and D2 (780 nm) lines,
-/// 765–810 nm. Source: the contract's legal input range for the allowed approximation that the other light couples the
-/// 32 states on D1/D2 alone (the user, 2026-11-19). An input range, not a model tolerance. (A contract definition that
-/// belongs in `motion_core::units`; held here until that crate holds it.)
-pub(crate) const D_LINES_UM: (f64, f64) = (0.765, 0.810);
+use motion_core::units::D_LINES_UM;
 
 /// Why a motion block along an axis or in a plane is refused (contract §2.4; shown in the app).
 pub(crate) const ONLY_3D: &str = "运动只按三维计算（半经典）：不计算沿单个轴或在平面内的运动";

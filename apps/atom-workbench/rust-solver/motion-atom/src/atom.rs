@@ -95,6 +95,8 @@ pub struct Atom {
     /// The clusters of levels, the nomination's units (`17_select.md` §1), per line in the order of their lowest
     /// energy, D1's first.
     pub clusters: Vec<Cluster>,
+    /// W, the request's spherical components' map to the lab axes (`Atom::lab_map`).
+    lab_map: [[C64; 3]; 3],
 }
 
 /// The symmetry basis (spec §2.1).
@@ -182,8 +184,20 @@ impl Atom {
             kappa_c: frame.kappa,
             symmetry,
             clusters,
+            lab_map: frame.w,
         };
         Ok((atom, work))
+    }
+
+    /// W, the map of the request's spherical components to the lab axes, read off the data (module documentation,
+    /// # The emission's fill): `w[a][q]`, row a the lab axis x, y, z, column q the spherical component −1, 0, +1.
+    /// A field's lab components are E_a = Σ_q W_aq·E_q and its spherical ones E_q = Σ_a W_aq*·E_a (W unitary); the
+    /// emission's axes Λ_a = κ_C Σ_q W_aq·D_q†; α^O is moved to the lab axes with it (`outside_polarizability`).
+    /// W = Q·E, E's columns the standard spherical vectors e_{−1} = (x̂ − iŷ)/√2, e_0 = ẑ, e_{+1} = −(x̂ + iŷ)/√2 and Q
+    /// the rotation of the request's quantization frame (the identity where the quantization axis is the lab's z).
+    /// The one map: every conversion between the spherical components and the lab axes uses it.
+    pub fn lab_map(&self) -> &[[C64; 3]; 3] {
+        &self.lab_map
     }
 }
 

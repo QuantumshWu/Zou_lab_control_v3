@@ -66,7 +66,7 @@ fn the_dipole_basis_reproduces_every_beam_and_fills_from_the_emission() {
 }
 
 /// κ_C and the frame's map (spec §2.1, §2.2): Λ_a = κ_C Σ_q W_aq D_q† on every element to 1e-12 of its largest, W
-/// unitary, the model's misfit on the spanned directions within 1e-12; Λ·W(ω_eg) = C with ω_eg > 0 from H0 and the
+/// unitary and `lab_map` (the lab components of the tweezer's field and back; π along z untilted), the model's misfit on the spanned directions within 1e-12; Λ·W(ω_eg) = C with ω_eg > 0 from H0 and the
 /// frames.
 #[test]
 fn the_reduced_emission_is_the_dipole_on_the_lab_axes() {
@@ -78,6 +78,20 @@ fn the_reduced_emission_is_the_dipole_on_the_lab_axes() {
         eprintln!("{name}: κ_C {:.6e}, the frame's misfit {:.1e}, spanned {}", frame.kappa, frame.misfit, fit.spanned.len());
         assert!(frame.misfit <= 1e-12, "{name}: the frame's misfit {:e}", frame.misfit);
         assert_eq!(frame.kappa, atom.kappa_c);
+        assert_eq!(&frame.w, atom.lab_map());
+        // A field's lab components and back: E_a = Σ_q W_aq E_q, E_q = Σ_a W_aq* E_a; the tweezer's π field along the
+        // lab z where the axis is not tilted.
+        let w = atom.lab_map();
+        let e_q = request.beams[0].field;
+        let lab: [C64; 3] = std::array::from_fn(|a| (0..3).fold(C64::ZERO, |s, q| s + w[a][q] * e_q[q]));
+        let back: [C64; 3] = std::array::from_fn(|q| (0..3).fold(C64::ZERO, |s, a| s + w[a][q].conj() * lab[a]));
+        for q in 0..3 {
+            assert!((back[q] - e_q[q]).abs() <= 1e-14 * e_q.iter().map(|z| z.abs()).fold(0.0, f64::max));
+        }
+        if !name.contains("tilt") && !name.contains("ellip") {
+            let size = lab.iter().map(|z| z.abs()).fold(0.0, f64::max);
+            assert!(lab[0].abs() <= 1e-12 * size && lab[1].abs() <= 1e-12 * size, "{name}: the tweezer's π along z: {lab:?}");
+        }
         for a in 0..3 {
             for b in 0..3 {
                 let inner = (0..3).fold(C64::ZERO, |s, q| s + frame.w[a][q] * frame.w[b][q].conj());
