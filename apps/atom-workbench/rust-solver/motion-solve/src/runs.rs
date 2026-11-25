@@ -15,7 +15,7 @@ use motion_core::units::GROUP;
 use motion_core::Work;
 use motion_model::Model;
 use motion_stats::{draw_group, Observation, Start};
-use motion_step::{Outcome, Trajectory};
+use motion_step::{Outcome, State, Trajectory};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -139,6 +139,28 @@ impl<'a> Runner<'a> {
             work += o.work;
         }
         (points.iter().map(|&p| again.iter().map(|run| observation_at(run, p)).collect()).collect(), work)
+    }
+}
+
+impl Runner<'_> {
+    /// The walks' states for pricing (`walks::Replays::first_rung_cost`): each run's state at its stored states' times
+    /// after t = 0 within the time it ran (`Trajectory::state_at` on the model it ran on), weighed by the lattice's
+    /// spacing, the time each stands for; with the trajectory's number. Work: the replays', not counted (a price).
+    pub fn walked_states(&self, model: &Model, runs: &[(Trajectory, Outcome)]) -> Result<Vec<(u64, State, f64)>, String> {
+        let per: Vec<Vec<(u64, State, f64)>> = runs
+            .par_iter()
+            .map(|(trajectory, outcome)| {
+                let ran = crate::observe::time_run(trajectory, outcome);
+                outcome
+                    .checkpoints
+                    .iter()
+                    .map(|c| c.t())
+                    .filter(|&t| t > 0.0 && t < ran)
+                    .filter_map(|t| trajectory.state_at(model, outcome, t).ok().map(|(s, _)| (trajectory.start.trajectory, s, trajectory.spacing)))
+                    .collect()
+            })
+            .collect();
+        Ok(per.into_iter().flatten().collect())
     }
 }
 

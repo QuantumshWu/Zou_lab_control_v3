@@ -173,7 +173,8 @@ fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution, String> {
 
     let mut exclude: Vec<Retained> = Vec::new();
     let mut top_up = scout::ScoutTopUp { runner: &runner, model: &scout_model, done: 0 };
-    let mut scout_walks = walks::Replays { runner: &runner, model: &scout_model, ladder: &ladder };
+    let scout_runs = scouted.runs.clone();
+    let mut scout_walks = walks::Replays { runner: &runner, model: &scout_model, ladder: &ladder, runs: &scout_runs };
     let floors = walks::floors(&scouted.runs, &schedule, setup.hbar_over_mass);
     let (choice, model, settled) = loop {
         let t1 = Instant::now();
@@ -195,7 +196,7 @@ fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution, String> {
         let (settled, w) = pilot::pilot(&runner, &model, &ladder, &scouted, &choice, &mut outbox)?;
         record.stage_times_ms.push(("先导".into(), ms(t2)));
         record.stage_work.push(("先导".into(), w.0));
-        let pilot_walks = walks::Replays { runner: &runner, model: &model, ladder: &ladder };
+        let pilot_walks = walks::Replays { runner: &runner, model: &model, ladder: &ladder, runs: &settled.runs };
         let (rechecked, w) = recheck(&choice, &settled.runs, &pilot_walks)?;
         if rechecked.done {
             record.stage_work.push(("复判".into(), w.0));
