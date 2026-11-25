@@ -124,7 +124,7 @@ pub(crate) fn composed(parts: &[C64], phases: &[C64], n: usize) -> (Mat, Work) {
 
 /// The channels' second moment ½Σ_c sym(∂_aL_c†∂_bL_c) on the state x (1/µm²/µs; the node's `Probes::gradient`, its
 /// six parts composed at the slots' phases, the real part of ⟨x|·|x⟩/‖x‖²). Precondition: the node made with
-/// `Making { probes: true }`. Work: per part `composed`'s and n² `COMPLEX`.
+/// `Making { probes: motion_model::Probing::ALL }`. Work: per part `composed`'s and n² `COMPLEX`.
 pub(crate) fn second_moment(node: &Node, phases: &[C64], x: &[C64]) -> Result<(Mat3, Work), String> {
     let probes = node.probes().ok_or("the node was made without its probes")?;
     let n = node.dimension();
@@ -145,7 +145,7 @@ pub(crate) fn second_moment(node: &Node, phases: &[C64], x: &[C64]) -> Result<(M
 }
 
 /// F_tot on a node at its slots' phases (n × n per lab axis): the node's `Probes::force` composed (`composed`).
-/// Precondition: the node made with `Making { probes: true }`. Work: 3 `composed`.
+/// Precondition: the node made with `Making { probes: motion_model::Probing::ALL }`. Work: 3 `composed`.
 pub(crate) fn total_force(node: &Node, phases: &[C64]) -> Result<([Mat; 3], Work), String> {
     let probes = node.probes().ok_or("the node was made without its probes")?;
     let n = node.dimension();

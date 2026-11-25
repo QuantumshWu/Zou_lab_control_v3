@@ -406,7 +406,7 @@ fn fold_point_pgc3d_time() {
     let mut node = crate::node::flat::Node::template(&layout);
     let mut buf = crate::fold::FoldScratch::default();
     let (r, kappa) = ([0.05, 0.01, -0.02], [1.0, -1.0, 0.5]);
-    let making = crate::node::flat::Making { lift: false, probes: false };
+    let making = crate::node::flat::Making { lift: false, probes: crate::node::Probing::NONE };
     let work = crate::fold::point_into(&plan, &scene, r, kappa, 0.0, making, None, &mut buf, &mut node).unwrap();
     let reps = 200;
     let t = std::time::Instant::now();

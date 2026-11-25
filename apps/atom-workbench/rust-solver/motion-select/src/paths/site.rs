@@ -65,11 +65,11 @@ pub(crate) struct Making<'a> {
 
 /// The making of a scanned node (spec 16 §9.9): every variant reads its rows there (the lift) and the value variant its
 /// force and D_loc for the temperature (the probes).
-pub(crate) const READ: NodeMaking = NodeMaking { lift: true, probes: true };
+pub(crate) const READ: NodeMaking = NodeMaking { lift: true, probes: motion_model::Probing::ALL };
 
 /// The making of a node nothing reads on (the cut's pre-scan, a rescan's bridge, a landing made again): no lift, no
 /// probes.
-pub(crate) const BARE: NodeMaking = NodeMaking { lift: false, probes: false };
+pub(crate) const BARE: NodeMaking = NodeMaking { lift: false, probes: motion_model::Probing::NONE };
 
 /// The shown rows' lift (32 × n): P's state p its own row e_p, Q's state q the node's lift row (`Node::lift`, n_Q × n),
 /// none where the node holds no lift. Work: none counted (copies).
