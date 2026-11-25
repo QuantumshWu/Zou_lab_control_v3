@@ -15,7 +15,7 @@ mod ledger;
 
 pub use analysis::{analysis_times, AnalysisReading};
 pub use decide::{order_check, richardson, Order, Read, Verdict};
-pub use ensemble::{draw_group, AxisSums, Component, Cumulants, Start, Well};
+pub use ensemble::{draw_group, AxisSums, Component, Cumulants, Envelope, EnvelopeBeam, Start, Well};
 pub use estimate::{
     chi_square_quantile, estimate, jackknife, sidak, student_t_quantile, u_statistic, unseen, AxisWindow, Context,
     Distributions, Estimate, Observation, Outputs, Spread, Status,
