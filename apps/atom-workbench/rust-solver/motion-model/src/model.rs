@@ -1,14 +1,22 @@
 //! The run model of one P (spec `13_node.md` §7; `02_pipeline.md` step 5): the structure, the fold, the split and
 //! the tables, built once and read-only. Skeleton-added file: the spec names `Model` and its methods in §7 without a
 //! file of its own.
+//!
+//! The build, in order: the frame on the tweezer reference's static energies (`Floquet::choose`); the structure
+//! (`Structure::of`); the fold (`Rs::of`); the reach (`Reach::of`); with the selection's errors, the drop tier
+//! (`DropBound::sup_norms`, `choose`) and the fold again on the dropped structure; the split's certificate and, where
+//! it splits, its second-order prior at the structure point (trap centre, atom at rest) with the selection's τ_mem
+//! there (`12_structure_fold.md` §6.4); the tables (`Plan::buy`). Every node the model gives, table or point fold, is
+//! split in place where the model splits (`split_into`).
 
 use crate::fold::{Rs, Tweezer};
 use crate::node::{Class, Node};
-use crate::split::Split;
-use crate::structure::{Retained, Structure};
+use crate::split::{certify, second_order, split_into, Split};
+use crate::structure::{DropBound, Retained, Structure};
 use crate::tables::{Plan, Reach};
-use motion_atom::{Atom, Cluster, Depths, Quadratic, Scene};
-use motion_core::{Vec3, Work};
+use motion_atom::{Atom, Cluster, Depths, Floquet, Quadratic, Scene, GROUND};
+use motion_core::units::{ORDER, UNIT_ROUNDOFF};
+use motion_core::{Vec3, Work, COMPLEX};
 use std::sync::Arc;
 
 /// One P's run model (spec §7).
@@ -22,76 +30,246 @@ pub struct Model {
     rs: Rs,
     split: Split,
     plan: Plan,
-    classes: Vec<Class>,
+    clusters: Vec<Cluster>,
+    frame: Floquet,
+    /// P's states' frame vectors θ_s, in P's order.
+    state_frames: Vec<Vec<i64>>,
+    /// P's states' frame wave vectors K_s = Σ_g θ_s,g·k_g (rad/µm), in P's order.
+    state_waves: Vec<Vec3>,
+}
+
+/// K = Σ_g θ_g·k_g over the generators (a beam's wave vector, the carrier's zero), α's coordinate by its exact
+/// rational combination of the generators, α = Σ_g p_g·ω_g/d (`Floquet::alpha`): k_α = Σ_g p_g·k_g/d.
+fn frame_wave(scene: &Scene, frame: &Floquet, theta: &[i64]) -> Vec3 {
+    let beams = scene.light().field.beams();
+    let wave = |g: usize| -> Vec3 {
+        if g >= beams.len() {
+            return [0.0; 3];
+        }
+        let b = &beams[g];
+        let norm = (b.direction[0].powi(2) + b.direction[1].powi(2) + b.direction[2].powi(2)).sqrt();
+        std::array::from_fn(|i| b.wave_number * b.direction[i] / norm)
+    };
+    let generators = beams.len() + 1;
+    let mut k = [0.0; 3];
+    for (g, &c) in theta.iter().enumerate() {
+        if c == 0 {
+            continue;
+        }
+        if g < generators {
+            let w = wave(g);
+            for i in 0..3 {
+                k[i] += c as f64 * w[i];
+            }
+        } else if let Some((p, d)) = &frame.alpha {
+            for (h, &ph) in p.iter().enumerate() {
+                let w = wave(h);
+                for i in 0..3 {
+                    k[i] += c as f64 * ph as f64 * w[i] / *d as f64;
+                }
+            }
+        }
+    }
+    k
 }
 
 impl Model {
-    /// The model of P: structure, fold, reach, split and tables (`02_pipeline.md` step 5). Precondition: `tweezer`
-    /// the scene's full reference; `samples` the walked momenta for the tables (`13_node.md` §2.3); `model_errors`
-    /// the selection's A per reading for the drop tier (none before the selection); `memory` the selection's
-    /// `paths::memory` on a node (its exact fold's τ_mem), which the split's second-order prior reads at the structure
-    /// point (`12_structure_fold.md` §6.4; passed in, motion-model cannot depend on motion-select). Guarantee: the
-    /// drop tier, the split and the tables chosen by their own rules. Work: the parts' work summed.
+    /// The model of P: structure, fold, reach, drop tier, split and tables (`02_pipeline.md` step 5). Precondition:
+    /// `tweezer` the scene's full reference; `samples` the walked momenta for the tables (`13_node.md` §2.3);
+    /// `model_errors` the selection's readings for the drop tier, per reading (target E_l, A_l, whether it is the
+    /// temperature) as `DropBound::choose` reads them (none before the selection: nothing dropped); `duration` the
+    /// run's length T (µs, the last output time); `memory` the selection's `paths::memory` on a node (its exact
+    /// fold's τ_mem), which the split's second-order prior reads at the structure point (`12_structure_fold.md` §6.4;
+    /// passed in, motion-model cannot depend on motion-select). Guarantee: the drop tier, the split and the tables
+    /// chosen by their own rules (the drop with held share 1). Work: the parts' work summed.
+    #[allow(clippy::too_many_arguments)]
     pub fn build(
         scene: Arc<Scene>,
         atom: Arc<Atom>,
         tweezer: Arc<Tweezer>,
         p: Retained,
         samples: &[Vec3; 4],
-        model_errors: Option<&[f64]>,
+        model_errors: Option<&[(f64, f64, bool)]>,
+        duration: f64,
         memory: &dyn Fn(&Node) -> f64,
     ) -> Result<(Model, Work), String> {
-        todo!()
+        let frame = Floquet::choose(&scene, &tweezer.energies());
+        let (mut structure, mut work) = Structure::of(&tweezer, &frame, &p)?;
+        let (mut rs, w) = Rs::of(tweezer.clone(), &structure, &p)?;
+        work += w;
+        let (mut reach, w) = Reach::of(&rs, structure.draft.kappa_escape)?;
+        work += w;
+        if let Some(readings) = model_errors {
+            let (candidates, w) = DropBound::sup_norms(&structure, &reach);
+            work += w;
+            // The work per step with the first k candidates dropped: the slots it carries, n² `COMPLEX` each.
+            let n = p.states.len() as f64;
+            let mut slots = structure.beats.len() as f64;
+            let mut per_prefix = vec![slots * n * n * COMPLEX];
+            for &(k, _) in &candidates {
+                let minus: Vec<i32> = structure.beats[k].coordinates.iter().map(|x| -x).collect();
+                slots -= if structure.beats.iter().any(|b| b.coordinates == minus) && minus != structure.beats[k].coordinates { 2.0 } else { 1.0 };
+                per_prefix.push(slots * n * n * COMPLEX);
+            }
+            let sups: Vec<f64> = candidates.iter().map(|c| c.1).collect();
+            let bound = DropBound::choose(&sups, &per_prefix, readings, duration, ORDER, 1.0);
+            if !bound.prefix.is_empty() {
+                structure = structure.dropping(&candidates, bound);
+                let (r, w) = Rs::of(tweezer.clone(), &structure, &p)?;
+                work += w;
+                rs = r;
+                let (r, w) = Reach::of(&rs, structure.draft.kappa_escape)?;
+                work += w;
+                reach = r;
+            } else {
+                structure.dropped_bound = bound;
+            }
+        }
+        let (mut split, w) = certify(&structure, &reach);
+        work += w;
+        if split.split {
+            let (node, w) = rs.point(&[0.0; 3], &[0.0; 3], 0.0)?;
+            work += w;
+            let tau = memory(&node);
+            work += second_order(&mut split, &node, tau, duration);
+        }
+        let (plan, w) = Plan::buy(&rs, reach, samples)?;
+        work += w;
+        let clusters: Vec<Cluster> = atom.clusters.iter().filter(|c| c.states.iter().all(|s| p.states.binary_search(s).is_ok())).cloned().collect();
+        let state_frames: Vec<Vec<i64>> = p.states.iter().map(|&s| frame.states[s].clone()).collect();
+        let state_waves: Vec<Vec3> = state_frames.iter().map(|theta| frame_wave(&scene, &frame, theta)).collect();
+        Ok((Model { scene, atom, tweezer, p, structure, rs, split, plan, clusters, frame, state_frames, state_waves }, work))
     }
     /// The node at (r, κ, t): from the tables, or the point fold where they refuse (spec §2, §5). Guarantee: the
     /// split applied when the model splits. Work: `Node::work()`.
     pub fn node(&self, r: &Vec3, kappa: &Vec3, t: f64) -> Result<Node, String> {
-        todo!()
+        let mut node = match self.plan.node(&self.rs, r, kappa, t) {
+            Some((n, _)) => n,
+            None => self.rs.point(r, kappa, t)?.0,
+        };
+        if self.split.split {
+            split_into(&mut node, &self.split);
+        }
+        Ok(node)
     }
-    /// The point fold's node at (r, κ, t) (spec §5). Work: `Node::work()`.
+    /// The point fold's node at (r, κ, t) (spec §5). Guarantee: the split applied when the model splits. Work:
+    /// `Node::work()`.
     pub fn point_node(&self, r: &Vec3, kappa: &Vec3, t: f64) -> Result<Node, String> {
-        todo!()
+        let (mut node, _) = self.rs.point(r, kappa, t)?;
+        if self.split.split {
+            split_into(&mut node, &self.split);
+        }
+        Ok(node)
     }
     /// The reach bound (`Plan::reach`).
     pub fn reach(&self) -> &Reach {
-        todo!()
+        self.plan.reach()
+    }
+    /// The bought tables, whose `record()` the run record reads (shares, the term pair, the refusals, beyond); the
+    /// model always buys them, so this is Some after `build`.
+    pub fn tables(&self) -> Option<&Plan> {
+        Some(&self.plan)
     }
     /// The photon classes.
     pub fn classes(&self) -> &[Class] {
-        todo!()
+        &self.rs.classes
     }
-    /// The explicit clusters of P.
+    /// The explicit clusters of P: the atom's clusters whose states P holds.
     pub fn clusters(&self) -> &[Cluster] {
-        todo!()
+        &self.clusters
     }
     /// P.
     pub fn retained(&self) -> &Retained {
-        todo!()
+        &self.p
     }
     /// Whether P holds an excited state (an explicit model: three nodes a step, K_f on its nodes).
     pub fn is_explicit(&self) -> bool {
-        todo!()
+        self.p.states.len() > GROUND
     }
     pub fn structure(&self) -> &Structure {
-        todo!()
+        &self.structure
     }
     pub fn split(&self) -> &Split {
-        todo!()
+        &self.split
     }
     pub fn scene(&self) -> &Arc<Scene> {
-        todo!()
+        &self.scene
     }
     pub fn atom(&self) -> &Arc<Atom> {
-        todo!()
+        &self.atom
     }
     /// The tweezer fold's `still`, for the scene's potentials.
     pub fn depths(&self) -> Depths {
-        todo!()
+        self.tweezer.still()
+    }
+    /// The floquet frame the model is in (`Floquet::choose` on the tweezer reference's energies).
+    pub fn frame(&self) -> &Floquet {
+        &self.frame
+    }
+    /// P's states' frame vectors θ_s (over the generators, then α), in P's order: ψ_s = e^{−i f(θ_s) t}·x_s.
+    pub fn state_frames(&self) -> &[Vec<i64>] {
+        &self.state_frames
+    }
+    /// P's states' frame wave vectors K_s = Σ_g θ_s,g·k_g (rad/µm), in P's order: the step's Doppler frame reads
+    /// K_s·v, the one place it is made.
+    pub fn state_waves(&self) -> &[Vec3] {
+        &self.state_waves
     }
     /// The other light's smooth light shift of the populations at r, its second-order expansion (skeleton-added:
-    /// `running_potential`, which the reported trap adds to the trap light's potential, `11_atom_scene.md` §4.2).
-    /// Work: one node's, counted.
+    /// `running_potential`, which the reported trap adds to the trap light's potential, `11_atom_scene.md` §4.2). The
+    /// shift of ground state g is the point fold's rest diagonal Re Ĝ₀_gg at rest less the bare level, the frame and
+    /// the trap light's s·Re S_gg (and their gradients); the value and gradient are the node's, the Hessian the
+    /// central difference of the gradient at h = u^{1/3}/max k_l (relative error O(u^{2/3}); for the reported trap
+    /// alone). Precondition: `populations` the GROUND ground populations. Work: seven point folds, counted.
     pub fn running_potential(&self, r: &Vec3, populations: &[f64]) -> Result<(Quadratic, Work), String> {
-        todo!()
+        let plan = &self.rs.plan;
+        let n = plan.kept.len();
+        let light = self.scene.light();
+        let tw = &light.field.beams()[light.trap_beam];
+        let shift = |at: &Vec3| -> Result<(f64, Vec3, Work), String> {
+            let (node, w) = self.rs.point(at, &[0.0; 3], 0.0)?;
+            let (a, _) = tw.amplitude(at);
+            let s = a.a.re * a.a.re + a.a.im * a.a.im;
+            let ds: [f64; 3] = std::array::from_fn(|i| 2.0 * (a.a.conj() * a.gradient[i]).re);
+            let g0 = node.generator(0);
+            let mut value = 0.0;
+            let mut gradient = [0.0; 3];
+            for (g, &p) in populations.iter().enumerate().take(GROUND) {
+                let state = plan.kept[g];
+                value += p * (g0[g * n + g].re - plan.energy[state] - plan.frame_diagonal[state] - s * plan.slope[state]);
+                for i in 0..3 {
+                    gradient[i] += p * (node.gradient(i, 0)[g * n + g].re - ds[i] * plan.slope[state]);
+                }
+            }
+            Ok((value, gradient, w))
+        };
+        let (value, gradient, mut work) = shift(r)?;
+        let k = light.field.beams().iter().map(|b| b.wave_number).fold(0.0, f64::max);
+        let h = UNIT_ROUNDOFF.cbrt() / k;
+        let mut hessian = [[0.0; 3]; 3];
+        for j in 0..3 {
+            let mut plus = *r;
+            let mut minus = *r;
+            plus[j] += h;
+            minus[j] -= h;
+            let (_, gp, w1) = shift(&plus)?;
+            let (_, gm, w2) = shift(&minus)?;
+            work += w1 + w2;
+            for i in 0..3 {
+                hessian[i][j] = (gp[i] - gm[i]) / (2.0 * h);
+            }
+        }
+        // The exact Hessian is symmetric: the difference's two halves averaged.
+        for i in 0..3 {
+            for j in (i + 1)..3 {
+                let m = 0.5 * (hessian[i][j] + hessian[j][i]);
+                hessian[i][j] = m;
+                hessian[j][i] = m;
+            }
+        }
+        Ok((Quadratic { value, gradient, hessian }, work))
     }
 }
+
+#[cfg(test)]
+mod tests;
