@@ -772,7 +772,7 @@ fn fold_point_table_road_pgc3d() {
     eprintln!("TABLE made in {:.3} s, work {:.3e}; why not {:?}", t.elapsed().as_secs_f64(), work.0, tables.why);
     for (x, b) in tables.blocks.iter().enumerate() {
         if let Some(b) = b {
-            eprintln!("TABLE block {x}: d {}, clusters {:?}, pieces {:?}", b.d, b.clusters.iter().map(|c| c.states.len()).collect::<Vec<_>>(), b.pieces.iter().map(|p| (p.a, p.b, p.degree, p.tail, p.residual)).collect::<Vec<_>>());
+            eprintln!("TABLE block {x}: d {}, clusters {:?}, pieces {:?}", b.d, b.clusters.iter().map(|c| c.states.len()).collect::<Vec<_>>(), b.pieces.iter().map(|p| (p.a, p.b, p.degree, p.tail, p.residual, p.shifted.clone())).collect::<Vec<_>>());
         }
     }
     assert!(tables.blocks.iter().all(|b| b.is_some()), "PGC 3D's Q block is tabled");
@@ -831,6 +831,8 @@ fn fold_point_table_road_pgc3d() {
         }
     }
     eprintln!("TABLE {count} points: refused {} blocks; largest difference {worst_diff:.3e}, largest booked {worst_shift:.3e}, largest difference/booked {worst_ratio:.3e}", on.refusals);
+    let [xa, xb] = super::point::X2_TERMS.with(|c| c.get());
+    eprintln!("TABLE x2's terms, the largest over the points: max|D|·|z − c|·‖N − 1‖ {xa:.3e}, max|D|·‖M − Λ‖ {xb:.3e}");
     for (name, spectra) in [("table", Some(&tables)), ("whole", None)] {
         let mut buf = crate::fold::FoldScratch::default();
         let mut node = crate::node::flat::Node::template(&layout);
@@ -983,9 +985,9 @@ fn fold_table_chop_stable() {
         let (t, _) = crate::fold::SpectralTables::of(&plan, &atom);
         super::spectra::PERTURB.with(|p| p.set((0.0, 0.0, 0)));
         let p = &t.blocks[0].as_ref().expect("the Q block tabled").pieces[0];
-        eprintln!("CHOP seed {seed}: degree {} (unperturbed {}), tail {:.3e} ({:.3e}), residuals {:?} ({:?})", p.degree, p0.degree, p.tail, p0.tail, p.residual, p0.residual);
+        eprintln!("CHOP seed {seed}: degree {} (unperturbed {}), tail {:.3e} ({:.3e}), residuals {:?} {:?} ({:?} {:?})", p.degree, p0.degree, p.tail, p0.tail, p.residual, p.shifted, p0.residual, p0.shifted);
         if p.degree != p0.degree {
-            for (a, b) in p.residual.iter().zip(&p0.residual) {
+            for (a, b) in p.residual.iter().chain(&p.shifted).zip(p0.residual.iter().chain(&p0.shifted)) {
                 assert!((a - b).abs() <= 0.1 * b.max(*a), "seed {seed}: residual {a:e} against {b:e}");
             }
         }
@@ -1004,7 +1006,7 @@ fn fold_table_sample_noise_pgc3d() {
     let (tables, _) = crate::fold::SpectralTables::of(&plan, &atom);
     let bt = tables.blocks[0].as_ref().expect("the Q block tabled");
     let p = &bt.pieces[0];
-    eprintln!("NOISE table made in {:.3} s: degree {}, tail {:.3e}, residuals {:?}", t0.elapsed().as_secs_f64(), p.degree, p.tail, p.residual);
+    eprintln!("NOISE table made in {:.3} s: degree {}, tail {:.3e}, residuals {:?}, about the sums' centres {:?}", t0.elapsed().as_secs_f64(), p.degree, p.tail, p.residual, p.shifted);
     let d = bt.d;
     eprintln!("NOISE clusters (size, centre): {:?}; off-diagonal max|G0| at s = 1: {:.3e}", bt.clusters.iter().map(|c| (c.states.len(), c.centre)).collect::<Vec<_>>(), { let blk = &plan.blocks[0]; (0..d * d).filter(|k| k / d != k % d).map(|k| (blk.b[k] + blk.s[k]).abs()).fold(0.0, f64::max) });
     let rg = super::spectra::ranges(d, &bt.clusters);
