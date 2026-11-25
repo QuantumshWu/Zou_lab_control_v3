@@ -81,47 +81,41 @@ fn places(site: &Site) -> Vec<usize> {
     }
 }
 
-/// The two forms M (Hermitian) and K (symmetric) of Var_ρ(y) on a site's coordinates (module text). Work: per
-/// coordinate one `Sector::operator` and two n³ products, the k²·n² traces, counted.
+/// The two forms M (Hermitian) and K (symmetric) of Var_ρ(y) on a site's coordinates (module text), by the rank-one
+/// factors of each coordinate's unit functional, E_j = u_j·v_j† (`Sector::unit_factors`):
+/// K_ab = tr(E_aE_bρ) = (v_a†u_b)·(v_b†ρu_a), M_ab = tr(E_bE_a†ρ) + tr(E_a†E_bρ) = (v_b†v_a)·(u_a†ρu_b) + (u_a†u_b)·(v_b†ρv_a).
+/// Work: the factors, ρu_j and ρv_j (2k·n²), the six k²·n inner products, counted.
 pub(crate) fn forms(site: &Site, rho: &Mat) -> (Mat, Mat, Work) {
     let mut work = Work::default();
-    let d = site.sector.dimension;
     let at = places(site);
     let k = at.len();
-    let mut ops = Vec::with_capacity(k);
-    let mut left = Vec::with_capacity(k);
-    let mut right = Vec::with_capacity(k);
-    for &place in &at {
-        let mut f = vec![C64::ZERO; d];
-        f[place] = C64::ONE;
-        let (e, w) = site.sector.operator(&f);
-        work += w;
-        let (er, w1) = Mat::mul(&e, rho);
-        let (re, w2) = Mat::mul(rho, &e);
-        work += w1 + w2;
-        ops.push(e);
-        left.push(er);
-        right.push(re);
-    }
     let n = rho.rows;
+    let mut u = Vec::with_capacity(k);
+    let mut v = Vec::with_capacity(k);
+    let mut ru = Vec::with_capacity(k);
+    let mut rv = Vec::with_capacity(k);
+    for &place in &at {
+        let (uj, vj, w) = site.sector.unit_factors(place);
+        work += w;
+        let (a, w1) = rho.apply(&uj);
+        let (b, w2) = rho.apply(&vj);
+        work += w1 + w2;
+        u.push(uj);
+        v.push(vj);
+        ru.push(a);
+        rv.push(b);
+    }
+    // x†y.
+    let dot = |x: &[C64], y: &[C64]| x.iter().zip(y).fold(C64::ZERO, |acc, (a, b)| acc.mul_add(a.conj(), *b));
     let mut m = Mat::zeros(k, k);
     let mut kk = Mat::zeros(k, k);
     for a in 0..k {
         for b in 0..k {
-            // M_ab = Σ conj(E_a) ⊙ (ρE_b + E_bρ); K_ab = tr(E_aE_bρ) = Σ_ij E_a[i, j]·(E_bρ)[j, i].
-            let mut s = C64::ZERO;
-            let mut t = C64::ZERO;
-            for i in 0..n {
-                for j in 0..n {
-                    s = s.mul_add(ops[a][(i, j)].conj(), right[b][(i, j)] + left[b][(i, j)]);
-                    t = t.mul_add(ops[a][(i, j)], left[b][(j, i)]);
-                }
-            }
-            m[(a, b)] = s;
-            kk[(a, b)] = t;
+            kk[(a, b)] = dot(&v[a], &u[b]) * dot(&v[b], &ru[a]);
+            m[(a, b)] = dot(&v[b], &v[a]) * dot(&u[a], &ru[b]) + dot(&u[a], &u[b]) * dot(&v[b], &rv[a]);
         }
     }
-    work += Work(3.0 * COMPLEX * (k * k * n * n) as f64);
+    work += Work(6.0 * COMPLEX * (k * k * n) as f64);
     (m, kk, work)
 }
 
