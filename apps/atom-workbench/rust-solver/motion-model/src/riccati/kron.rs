@@ -43,6 +43,21 @@ impl Basis {
             }
         }
         let (t, mut work) = Mat::mul(&u, &wide);
+        if 4 * rows.len() < n * n {
+            // Few places (the slow set): each read directly, Σ_l T[a][j·g + l]·U[b][l]*, rows·k·g `COMPLEX`.
+            let mut out = Mat::zeros(rows.len(), k);
+            for (row, &place) in rows.iter().enumerate() {
+                let (a, b) = (place / n, place % n);
+                for j in 0..k {
+                    let mut s = C64::ZERO;
+                    for l in 0..g {
+                        s = s.mul_add(t[(a, j * g + l)], u[(b, l)].conj());
+                    }
+                    out[(row, j)] = s;
+                }
+            }
+            return (out, work + Work(COMPLEX * (rows.len() * k * g) as f64 + MOVED * (g * g * k + n * g) as f64));
+        }
         // [T_1; …; T_k]: n·k × g, row j·n + a = T[a][j·g ..].
         let mut tall = Mat::zeros(n * k, g);
         for a in 0..n {

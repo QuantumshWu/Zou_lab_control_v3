@@ -199,7 +199,7 @@ fn fold_solves_the_riccati_equation_and_keeps_the_slow_spectrum() {
     assert_eq!(p.len() + q.len(), s.dimension);
     // X and Y against the exact ones: the true error no more than the booked k/k+1 error.
     let (xs, ys) = exact(&s, &p, &q);
-    let (ex, ey) = (relative(&f.x, &xs), relative(&f.y, &ys));
+    let (ex, ey) = (relative(&f.x, &xs), relative(&f.dual.as_ref().unwrap().y, &ys));
     assert!(ex <= f.errors.map, "X: true {ex:e}, booked {:e}", f.errors.map);
     assert!(ey <= f.errors.dual, "Y: true {ey:e}, booked {:e}", f.errors.dual);
     assert!(f.errors.map_ratio < MAP_AGAIN && f.errors.q_hat > 0.0, "{:?}", f.errors);
@@ -228,14 +228,15 @@ fn dual_spans_the_fast_fibre() {
     let q = f.fast().to_vec();
     let l = dense(&s);
     // Rows P: L_PP·Y + L_PQ = Y·Λ_F; rows Q: L_QP·Y + L_QQ = Λ_F.
-    let (a, _) = Mat::mul(&part(&l, &p, &p), &f.y);
-    let (lf, _) = f.lambda_f.dense();
-    let (b, _) = Mat::mul(&f.y, &lf);
+    let du = f.dual.as_ref().unwrap();
+    let (a, _) = Mat::mul(&part(&l, &p, &p), &du.y);
+    let (lf, _) = du.lambda_f.dense();
+    let (b, _) = Mat::mul(&du.y, &lf);
     let mut top = part(&l, &p, &q);
     top.add_scaled(C64::ONE, &a);
     top.add_scaled(-C64::ONE, &b);
     let _ = top;
-    let (c2, _) = Mat::mul(&part(&l, &q, &p), &f.y);
+    let (c2, _) = Mat::mul(&part(&l, &q, &p), &du.y);
     let mut bottom = part(&l, &q, &q);
     bottom.add_scaled(C64::ONE, &c2);
     bottom.add_scaled(-C64::ONE, &lf);
@@ -246,13 +247,13 @@ fn dual_spans_the_fast_fibre() {
     for z in x.data.iter_mut() {
         *z = c(draw.next(), draw.next());
     }
-    let (sx, _) = f.lambda_f.solve(&x);
+    let (sx, _) = du.lambda_f.solve(&x);
     let (back, _) = Mat::mul(&lf, &sx);
     assert!(largest(&minus(&back.data, &x.data)) <= 1e-11, "Λ_F⁻¹");
-    let (tx, _) = f.lambda_f.solve_transposed(&x);
+    let (tx, _) = du.lambda_f.solve_transposed(&x);
     let (back, _) = Mat::mul(&transpose(&lf), &tx);
     assert!(largest(&minus(&back.data, &x.data)) <= 1e-11, "Λ_F⁻ᵀ");
-    let (ax, _) = f.lambda_f.apply(&x);
+    let (ax, _) = du.lambda_f.apply(&x);
     let (want, _) = Mat::mul(&lf, &x);
     assert!(largest(&minus(&ax.data, &want.data)) <= 1e-11, "Λ_F·x");
     assert!(f.errors.separation.is_finite() && f.errors.separation > 0.0);
@@ -543,12 +544,14 @@ fn big() -> (Sector, Node, BlockEig) {
             h[(e, g)] = z.conj();
         }
     }
+    // PGC3D's model has 30 jump channels (S §12.2); ZLC_PROFILE_C overrides.
+    let count: usize = std::env::var("ZLC_PROFILE_C").ok().and_then(|v| v.parse().ok()).unwrap_or(30);
     let mut channels = Vec::new();
-    for _ in 0..3 {
+    for _ in 0..count {
         let mut l = Mat::zeros(n, n);
         for g in 0..8 {
             for e in 8..n {
-                l[(g, e)] = c(draw.next(), draw.next()).scale(0.5);
+                l[(g, e)] = c(draw.next(), draw.next()).scale(0.5 / (count as f64 / 3.0).sqrt());
             }
         }
         channels.push(l);
@@ -589,10 +592,15 @@ fn profile_reference_node() {
         }
         (out.unwrap(), least)
     }
-    let t = Instant::now();
     let (s, node, be) = big();
-    eprintln!("node + decompose + refine + Sector::of: {:.3} ms", t.elapsed().as_secs_f64() * 1e3);
-    let p: Vec<usize> = (0..s.dimension).filter(|&k| s.ground_like[k]).collect();
+    let ((_, w), ms) = best(|| Sector::of(&node, &be, 0.0).unwrap());
+    eprintln!("Sector::of ({} channels): {ms:.3} ms, work {:.3e}", node.channels().len(), w.0);
+    // PGC3D's slow set has s = 34 (PLAN_FINAL §3.7): the 34 ground-like pairs of least |μ|; ZLC_PROFILE_S overrides.
+    let want: usize = std::env::var("ZLC_PROFILE_S").ok().and_then(|v| v.parse().ok()).unwrap_or(34);
+    let mut like: Vec<usize> = (0..s.dimension).filter(|&k| s.ground_like[k]).collect();
+    like.sort_by(|&a, &b| s.mu[a].abs().total_cmp(&s.mu[b].abs()));
+    let mut p: Vec<usize> = like[..want.min(like.len())].to_vec();
+    p.sort_unstable();
     let (q, sn, r) = (s.dimension - p.len(), p.len(), s.b.cols);
     let a = Mat::zeros(q, r);
     let b = Mat::zeros(r, sn);
@@ -602,6 +610,11 @@ fn profile_reference_node() {
     }
     let (_, ms) = best(|| Mat::mul(&a, &b));
     eprintln!("one q·r·s product ({q}×{r}×{sn}): {ms:.3} ms");
+    let xm = Mat::zeros(q, sn);
+    let zs = Mat::zeros(sn, sn);
+    let cf = Mat::zeros(r, q);
+    let (_, ms) = best(|| (Mat::mul(&cf, &xm), Mat::mul(&xm, &zs)));
+    eprintln!("one map's two products (C_F·X, X·Z_S): {ms:.3} ms");
     let all: Vec<usize> = (0..s.dimension).collect();
     let wm = Mat::zeros(r, sn);
     let (_, ms) = best(|| s.basis.land(&wm, &all));
@@ -616,6 +629,8 @@ fn profile_reference_node() {
     eprintln!("cols_of C_F: {:.3} ms", t.elapsed().as_secs_f64() * 1e3);
     let ((f, w), ms) = best(|| fold(&s, &p).unwrap());
     eprintln!("fold: {ms:.3} ms, work {:.3e}, errors {:?}", w.0, f.errors);
+    let ((_, w), ms) = best(|| fold_slow(&s, &p).unwrap());
+    eprintln!("fold_slow (no dual): {ms:.3} ms, work {:.3e}", w.0);
     let mut draw = Draw(1);
     let mut rhs = Mat::zeros(q, sn);
     for z in rhs.data.iter_mut() {
@@ -644,4 +659,24 @@ fn profile_reference_node() {
     let probes = [draw.mat(32, true), draw.mat(32, true), draw.mat(32, true)];
     let ((_, w), ms) = best(|| fast_noise(&f, &probes).unwrap());
     eprintln!("fast_noise: {ms:.3} ms, work {:.3e}", w.0);
+}
+
+#[test]
+fn fold_slow_then_dual_is_fold() {
+    let (s, _, _) = sector();
+    let p = slow_set(&s);
+    let (whole, _) = fold(&s, &p).unwrap();
+    let (mut slow, w) = fold_slow(&s, &p).unwrap();
+    assert!(w.0 > 0.0);
+    assert!(slow.dual.is_none() && slow.errors.dual.is_nan() && slow.errors.separation.is_infinite());
+    assert_eq!(slow.x, whole.x);
+    assert_eq!(slow.lambda, whole.lambda);
+    let mut draw = Draw(3);
+    let probes = [draw.mat(N, true), draw.mat(N, true), draw.mat(N, true)];
+    assert!(fast_noise(&slow, &probes).is_err(), "no dual, no K_f");
+    let w = dual(&mut slow).unwrap();
+    assert!(w.0 > 0.0);
+    assert_eq!(slow.dual.as_ref().unwrap().y, whole.dual.as_ref().unwrap().y);
+    assert_eq!(slow.errors, whole.errors);
+    assert_eq!(dual(&mut slow).unwrap().0, 0.0, "made once");
 }
