@@ -41,6 +41,45 @@ fn kappa(w: C64) -> C64 {
     (e * (w - C64::real(2.0)) + w + C64::real(2.0)) / (w * w).scale(2.0)
 }
 
+/// κ₂(w) = ∫₀¹ (x − ½)²·e^{wx} dx for Re w ≤ 0: the series Σ_{n≥0} wⁿ/n!·(1/(n + 3) − 1/(n + 2) + 1/(4(n + 1)))
+/// summed to round-off where |w| ≤ 1, the closed form ∫(x² − x + ¼)e^{wx} beyond. Work: a few `ELEMENTARY`.
+fn kappa2(w: C64) -> C64 {
+    if w.abs() <= 1.0 {
+        let mut sum = C64::ZERO;
+        let mut power = C64::ONE; // wⁿ/n!
+        let mut n = 0.0;
+        loop {
+            let add = power.scale(1.0 / (n + 3.0) - 1.0 / (n + 2.0) + 0.25 / (n + 1.0));
+            sum += add;
+            if add.abs() <= UNIT_ROUNDOFF * sum.abs() && n > 0.0 {
+                return sum;
+            }
+            n += 1.0;
+            power = (power * w).scale(1.0 / n);
+        }
+    }
+    let e = w.exp();
+    let one = C64::ONE;
+    let inv = one / w;
+    let (i0, i1, i2) = {
+        let i0 = (e - one) * inv;
+        let i1 = (e - i0) * inv;
+        let i2 = (e - i1.scale(2.0)) * inv;
+        (i0, i1, i2)
+    };
+    i2 - i1 + i0.scale(0.25)
+}
+
+/// ∫_{−c/2}^{c/2} τ²·e^{a(c/2 − τ) + b(c/2 + τ)} dτ with the slower decay taken out: e^{bc}·c³κ₂((a − b)c) where
+/// Re b ≥ Re a, e^{ac}·c³κ₂((b − a)c) otherwise. Work: `ELEMENTARY`s, a few.
+fn carried2(a: C64, b: C64, c: f64) -> C64 {
+    if b.re >= a.re {
+        (b.scale(c).exp() * kappa2((a - b).scale(c))).scale(c * c * c)
+    } else {
+        (a.scale(c).exp() * kappa2((b - a).scale(c))).scale(c * c * c)
+    }
+}
+
 /// ∫_{−c/2}^{c/2} τ·e^{a(c/2 − τ) + b(c/2 + τ)} dτ with the slower decay taken out: e^{bc}·(−c²κ((a − b)c)) where
 /// Re b ≥ Re a, e^{ac}·c²κ((b − a)c) otherwise; bounded by c²·e^{max(Re a, Re b)·c}. Work: `ELEMENTARY`s, a few.
 fn carried(a: C64, b: C64, c: f64) -> C64 {
@@ -51,11 +90,12 @@ fn carried(a: C64, b: C64, c: f64) -> C64 {
     }
 }
 
-/// The propagator of one cell [t_m − c/2, t_m + c/2] for G_m and Ġ (k × k each), by `substeps` equal sub-steps
-/// (spec §9). Each sub-step: G_m′'s decomposition, U = V·(diag(e^{λc′}) + Ê)·V⁻¹ (module text). Guarantee: exact for
-/// Ġ = 0; Magnus's first term to its order otherwise; every element bounded by the cell's slowest decay, for any
-/// cell length. Work: per sub-step one eigen-decomposition, the products, counted.
-pub(crate) fn propagator(g_mid: &Mat, g_dot: &Mat, c: f64, substeps: usize) -> Result<(Mat, Work), String> {
+/// The propagator of one cell [t_m − c/2, t_m + c/2] for G(t_m + τ) = G_m + τĠ + ½τ²G̈ (k × k each), by `substeps`
+/// equal sub-steps (spec §9: "余下的 δ·一阶 + ½δ²·二阶"). Each sub-step about its own middle: the frozen part's
+/// decomposition, U = V·(diag(e^{λc′}) + Ê)·V⁻¹, Ê_ij = (V⁻¹ĠV)_ij·∫τ e^{…} + ½(V⁻¹G̈V)_ij·∫τ² e^{…} (module text).
+/// Guarantee: exact for Ġ = G̈ = 0; Magnus's first term to its order otherwise; every element bounded by the cell's
+/// slowest decay, for any cell length. Work: per sub-step one eigen-decomposition, the products, counted.
+pub(crate) fn propagator(g_mid: &Mat, g_dot: &Mat, g_ddot: &Mat, c: f64, substeps: usize) -> Result<(Mat, Work), String> {
     let k = g_mid.rows;
     let mut work = Work::default();
     let mut u = Mat::identity(k);
@@ -65,14 +105,20 @@ pub(crate) fn propagator(g_mid: &Mat, g_dot: &Mat, c: f64, substeps: usize) -> R
         let offset = -0.5 * c + (j as f64 + 0.5) * sub;
         let mut g = g_mid.clone();
         work += g.add_scaled(C64::real(offset), g_dot);
+        work += g.add_scaled(C64::real(0.5 * offset * offset), g_ddot);
+        let mut gd = g_dot.clone();
+        work += gd.add_scaled(C64::real(offset), g_ddot);
         let (e, w) = eig(&g).map_err(|e| format!("a cell's decomposition did not converge ({e:?})"))?;
         work += w;
-        let (a, w1) = Mat::mul(&e.left, g_dot);
+        let (a, w1) = Mat::mul(&e.left, &gd);
         let (mut m, w2) = Mat::mul(&a, &e.right);
-        work += w1 + w2;
+        let (a2, w3) = Mat::mul(&e.left, g_ddot);
+        let (m2, w4) = Mat::mul(&a2, &e.right);
+        work += w1 + w2 + w3 + w4;
         for i in 0..k {
             for l in 0..k {
-                m[(i, l)] = m[(i, l)] * carried(e.values[i], e.values[l], sub);
+                let (x, y) = (e.values[i], e.values[l]);
+                m[(i, l)] = m[(i, l)] * carried(x, y, sub) + (m2[(i, l)] * carried2(x, y, sub)).scale(0.5);
             }
             m[(i, i)] += e.values[i].scale(sub).exp();
         }

@@ -8,7 +8,7 @@ use super::lab;
 use super::parts::{assemble, dot, sum, take};
 use motion_atom::GROUND;
 use motion_core::units::KT_PER_UK;
-use motion_core::{Lu, Mat, Vec3, Work, C64};
+use motion_core::{Mat, Vec3, Work, C64};
 use motion_model::Model;
 
 /// The readings at one visited node (spec §9).
@@ -75,22 +75,14 @@ pub(crate) fn lift(f: &Frame, x: &[C64], z: Option<&Mat>) -> (Vec<C64>, Work) {
     }
 }
 
-/// The coordinates on a frame of a full dressed coordinate w: on the slow block the projection along the fast fibre,
-/// ρ_P = (I − YX)⁻¹(w_P − Y·w_Q) (spec §3.4, §12: T = [[I, Y], [X, I]]); the whole sector w itself. Work: one s × s
-/// LU and the products, counted.
+/// The coordinates on a frame of a full dressed coordinate w: its slow components w_P on the slow block (the
+/// prototype's `refold.rs`: lifted to the bare sector, taken to the next node's dressed basis, the slow places read
+/// directly; no fast fibre, so no dual at the walk's nodes), w itself on the whole sector. Work: none counted.
 pub(crate) fn project(f: &Frame, w: &[C64]) -> Result<(Vec<C64>, Work), String> {
-    let Some(s) = &f.slow else { return Ok((w.to_vec(), Work::default())) };
-    let mut work = Work::default();
-    let (yw, w1) = s.fold.y.apply(&take(w, &s.q));
-    let (yx, w2) = Mat::mul(&s.fold.y, &s.fold.x);
-    work += w1 + w2;
-    let mut m = Mat::identity(s.p.len());
-    work += m.add_scaled(C64::real(-1.0), &yx);
-    let rhs: Vec<C64> = take(w, &s.p).iter().zip(&yw).map(|(a, b)| *a - *b).collect();
-    let (lu, w3) = Lu::factor(&m).map_err(|_| "the fast fibre meets the slow block".to_string())?;
-    let (x, w4) = lu.solve(&super::parts::column(&rhs));
-    work += w3 + w4;
-    Ok((x.data, work))
+    match &f.slow {
+        Some(s) => Ok((take(w, &s.p), Work::default())),
+        None => Ok((w.to_vec(), Work::default())),
+    }
 }
 
 /// The readings of a state x at a frame (spec §9: read on P, lifted by X + X¹). Work: the lifts, the functionals'
@@ -130,33 +122,44 @@ fn read(f: &Frame, x: &[C64]) -> Result<(NodeRead, Work), String> {
     Ok((NodeRead { t: f.base.t, rows, force, diffusion, rho, populations }, work))
 }
 
-/// The generator and its derivative of a frame's coordinates: Λ_lag and Λ̇ on the slow block; L̂ = diag(μ) + B·C and
-/// L̂̇ on the whole sector. Work: the B·C product, counted.
-fn generator(f: &Frame) -> (Mat, Mat, Work) {
+/// The generator's Taylor about a frame's node: Λ_lag, Λ̃₁, Λ̃₂ on the slow block (Λ̃₂ zero where the path gives no
+/// L̈); on the whole sector L̂ = diag(μ) + B·C and L̂̇ = L̂̇·I by `Sector::derivative`, its L̈ not read (zero). Work: the
+/// B·C product and the derivative, counted.
+fn generator(f: &Frame) -> (Mat, Mat, Mat, Work) {
     match &f.slow {
-        Some(s) => (s.lambda_lag.clone(), s.lambda_dot.clone(), Work::default()),
+        Some(s) => {
+            let k = s.lambda_lag.rows;
+            let g2 = s.lambda_ddot.clone().unwrap_or_else(|| Mat::zeros(k, k));
+            (s.lambda_lag.clone(), s.lambda_dot.clone(), g2, Work::default())
+        }
         None => {
             let sector = &f.base.sector;
+            let d = sector.dimension;
             let (mut l, w) = Mat::mul(&sector.b, &sector.c);
             for (i, m) in sector.mu.iter().enumerate() {
                 l[(i, i)] += *m;
             }
-            (l, f.base.l_dot.clone().expect("a whole-sector node keeps its L̂̇"), w)
+            let (l_dot, w2) = sector.derivative(&f.base.node, &f.base.eig, f.base.v, &Mat::identity(d));
+            (l, l_dot, Mat::zeros(d, d), w + w2)
         }
     }
 }
 
 /// The map of one cell from frame a to frame b (spec §9): the propagator in a's coordinates by its generator's
-/// first-order Taylor about a, then each column lifted by a's graph at the cell's end, taken to the lab, into b's
+/// second-order Taylor about a, then each column lifted by a's graph at the cell's end, taken to the lab, into b's
 /// coordinates. Work: the propagator's, the columns' unembeds and embeds and projections, counted.
 fn cell_map(fa: &Frame, fb: &Frame, substeps: usize) -> Result<(Mat, Work), String> {
     let mut work = Work::default();
     let c = fb.base.t - fa.base.t;
-    let (g, g_dot, w) = generator(fa);
+    let (g, g_dot, g_ddot, w) = generator(fa);
     work += w;
+    // About the cell's middle: G + (c/2)Ġ + ½(c/2)²G̈, Ġ + (c/2)G̈, G̈.
     let mut g_mid = g;
     work += g_mid.add_scaled(C64::real(0.5 * c), &g_dot);
-    let (u, w) = propagator(&g_mid, &g_dot, c, substeps)?;
+    work += g_mid.add_scaled(C64::real(0.125 * c * c), &g_ddot);
+    let mut g_dot_mid = g_dot;
+    work += g_dot_mid.add_scaled(C64::real(0.5 * c), &g_ddot);
+    let (u, w) = propagator(&g_mid, &g_dot_mid, &g_ddot, c, substeps)?;
     work += w;
     let (na, nb) = (dim(fa), dim(fb));
     let z_end = fa.slow.as_ref().map(|s| graph(s, c, false));
@@ -218,38 +221,16 @@ pub(crate) struct Sweep {
     pub trap_force: Vec<Vec3>,
 }
 
-/// The operator O_y of a coordinate functional y on a frame: the full functional (y(I − YX)⁻¹, −y(I − YX)⁻¹Y) on the
-/// slow block, then its lab operator by `Sector::operator` (the functional's inverse). Work: the s × s solve and
-/// two n³ products, counted.
+/// The operator O_y of a coordinate functional y on a frame: on the slow block the coordinates are the slow places
+/// (`project`), so y's full functional is y on P and zero on Q; its lab operator by `Sector::operator` (the
+/// functional's inverse). Work: two n³ products, counted.
 fn operator_of(f: &Frame, y: &[C64]) -> Result<(Mat, Work), String> {
-    let mut work = Work::default();
     let sector = &f.base.sector;
-    let d = sector.dimension;
     let full = match &f.slow {
         None => y.to_vec(),
-        Some(s) => {
-            let (yx, w) = Mat::mul(&s.fold.y, &s.fold.x);
-            work += w;
-            let mut m = Mat::identity(s.p.len());
-            work += m.add_scaled(C64::real(-1.0), &yx);
-            // y(I − YX)⁻¹ = ((I − YX)⁻ᵀ yᵀ)ᵀ.
-            let mt = Mat { rows: m.cols, cols: m.rows, data: (0..m.cols * m.rows).map(|k| m[(k % m.rows, k / m.rows)]).collect() };
-            let (lu, w) = Lu::factor(&mt).map_err(|_| "the fast fibre meets the slow block".to_string())?;
-            work += w;
-            let (yp, w) = lu.solve(&super::parts::column(y));
-            work += w;
-            // −y(I − YX)⁻¹·Y.
-            let mut yq = vec![C64::ZERO; s.q.len()];
-            for (r, &a) in yp.data.iter().enumerate() {
-                for (c, o) in yq.iter_mut().enumerate() {
-                    *o = o.mul_add(-a, s.fold.y[(r, c)]);
-                }
-            }
-            assemble(d, &s.p, &s.q, &yp.data, &yq)
-        }
+        Some(s) => assemble(sector.dimension, &s.p, &s.q, y, &vec![C64::ZERO; s.q.len()]),
     };
-    let (o, w) = sector.operator(&full);
-    Ok((o, work + w))
+    Ok(sector.operator(&full))
 }
 
 /// Var_ρ of an operator's Hermitian part H = (O + O†)/2: tr(H²ρ) − tr(Hρ)². Work: one n³ product, counted.

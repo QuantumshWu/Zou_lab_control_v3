@@ -76,7 +76,7 @@ fn the_walk_on_a_static_path_follows_the_exact_flow() {
     let make = |t: f64, _: Vec3, _: Vec3| Ok((hand_base(t), Work::default()));
     let (frames, _) = frame::frames(&nodes, &make, usize::MAX, false).unwrap();
     // Slimmed as made: no separated node keeps its d × d L̂̇ or its whole fold.
-    assert!(frames.iter().all(|f| f.base.l_dot.is_none() && f.slow.as_ref().is_some_and(|s| s.fold.full.is_none())));
+    assert!(frames.iter().skip(1).all(|f| f.slow.as_ref().is_some_and(|s| s.fold.full.is_none() && s.l_dot_ix.data.is_empty())));
     assert!(frames.iter().all(|f| f.slow.is_some()));
     let (st, _) = start::start(&frames[0], &ground_zero()).unwrap();
     let (walked, _) = walk(&frames, st.rho.clone(), 1, 1).unwrap();
@@ -90,13 +90,15 @@ fn the_walk_on_a_static_path_follows_the_exact_flow() {
         l[(i, i)] += *m;
     }
     let (e, _) = motion_core::eig(&l).unwrap();
+    let booked = frames.iter().filter_map(|f| f.slow.as_ref()).map(|s| s.fold.errors.map).fold(0.0, f64::max);
     for (k, read) in walked.reads.iter().enumerate() {
         let (u, _) = expm_eig(&e, read.t);
         let (x, _) = u.apply(&full0);
         let tr = parts::dot(&f0.base.functionals.trace, &x, &mut Work::default()).re;
         for s in 0..N {
             let want = parts::dot(&f0.base.functionals.rows[s], &x, &mut Work::default()).re / tr;
-            assert!((read.rows[1][s] - want).abs() < 1e-8, "node {k} row {s}: {} against {want}", read.rows[1][s]);
+            // To the fold's booked k/k+1 error (the maps stop by riccati's rule, not at round-off).
+            assert!((read.rows[1][s] - want).abs() < 1e-8 + booked, "node {k} row {s}: {} against {want} ({booked})", read.rows[1][s]);
         }
     }
     // The stride and the sub-steps change nothing on a frozen generator.
@@ -110,7 +112,8 @@ fn the_walk_on_a_static_path_follows_the_exact_flow() {
 fn a_landing_on_the_slow_manifold_has_no_excess_photons() {
     let b = hand_base(0.0);
     let (s, _) = slow(&b, b.order.len());
-    let s = s.unwrap();
+    let mut s = s.unwrap();
+    motion_model::riccati::dual(s.fold.full.as_mut().unwrap()).unwrap();
     let (full, _) = {
         let frame = Frame { base: hand_base(0.0), slow: Some(s.clone()) };
         let mut x = vec![C64::ZERO; s.p.len()];

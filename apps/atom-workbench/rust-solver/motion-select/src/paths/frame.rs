@@ -8,7 +8,7 @@ use super::parts::{sub, sum, take};
 use motion_atom::GROUND;
 use motion_core::{Mat, Vec3, Work, C64};
 use motion_model::riccati::{self, Fold, FoldErrors, Sector};
-use motion_model::{decompose, refine_ground, Model, Node};
+use motion_model::{decompose, refine_ground, BlockEig, Model, Node};
 
 /// The readings' functionals at a node (d each, place order).
 #[derive(Clone, Debug)]
@@ -32,12 +32,13 @@ pub(crate) struct Base {
     pub kappa: Vec3,
     /// The path's velocity there (µm/µs).
     pub v: Vec3,
+    /// The node and its block decomposition: L̂̇·m is read through them (`Sector::derivative`), here and from the
+    /// neighbours (L̈, spec §7.2).
+    pub node: Node,
+    pub eig: BlockEig,
     pub sector: Sector,
     pub lab: Lab,
     pub functionals: Functionals,
-    /// L̂̇ = ∂ₜL̂ + v·∇L̂ (d × d): needed to make the slow block, and by the whole sector's cells; dropped by `slim`
-    /// once the node's slow block stands (a d × d per node is what the walk must not hold, spec §9).
-    pub l_dot: Option<Mat>,
     /// The ground-like pairs sorted by |μ| ascending, and their |μ|.
     pub order: Vec<usize>,
     pub moduli: Vec<f64>,
@@ -46,12 +47,11 @@ pub(crate) struct Base {
     pub gap: f64,
 }
 
-/// What the walk reads of a node's exact fold: X, Y, Λ and the errors; the whole `Fold` (its fast block Λ_F,
-/// q × q, and the map's factors) only until the node's solves are done (`slim`).
+/// What the walk reads of a node's exact fold: X, Λ and the errors; the whole `Fold` only until the node's solves
+/// are done (`slim`), and at the path's start node, whose dual the start reads (spec §10).
 #[derive(Clone, Debug)]
 pub(crate) struct Folded {
     pub x: Mat,
-    pub y: Mat,
     pub lambda: Mat,
     pub errors: FoldErrors,
     pub full: Option<Fold>,
@@ -63,16 +63,20 @@ pub(crate) struct Slow {
     pub p: Vec<usize>,
     pub q: Vec<usize>,
     pub fold: Folded,
-    /// L_PQ (s × q).
+    /// L_PQ (s × q), until `slim`.
     pub l_pq: Mat,
-    /// Ẋ (q × s), X¹ = 𝒮⁻¹(Ẋ) (q × s), and from the neighbours Ẍ and Z² (q × s).
+    /// L̂̇·[I; X] (d × s), until the neighbours have read L̈ (`slim`).
+    pub l_dot_ix: Mat,
+    /// Ẋ = −𝒮⁻¹Ric(L̇), X¹ = 𝒮⁻¹(Ẋ) (q × s); Ẍ and Z² by 𝒮 once the neighbours give L̈ (q × s).
     pub x_dot: Mat,
     pub x1: Mat,
     pub x_ddot: Option<Mat>,
     pub z2: Option<Mat>,
-    /// Λ_lag = Λ + L_PQ·X¹ and its time derivative along the path L̇_PP + L̇_PQ·X + L_PQ·Ẋ (s × s).
+    /// Λ_lag = Λ + L_PQ·X¹, Λ̃₁ = (L̇[I; X])_P + L_PQ·Ẋ and Λ̃₂ = (L̈[I; X])_P + 2(L̇[0; Ẋ])_P + L_PQ·Ẍ (s × s): the slow
+    /// generator's Taylor along the path about the node (spec §9).
     pub lambda_lag: Mat,
     pub lambda_dot: Mat,
+    pub lambda_ddot: Option<Mat>,
     /// The largest 𝒮 solve error at this node (`FoldErrors::solves`, spec §3.3).
     pub solve_error: f64,
 }
@@ -145,8 +149,6 @@ pub(crate) fn base_of(
         }
     }
     let v = [hbar_over_mass * kappa[0], hbar_over_mass * kappa[1], hbar_over_mass * kappa[2]];
-    let (l_dot, w) = sector.derivative(&node, &eig, v);
-    work += w;
     // The cut's inputs (spec §4.3).
     let pairs = sector.pairs();
     let mut order: Vec<usize> = (0..sector.dimension).filter(|&i| sector.ground_like[i]).collect();
@@ -156,19 +158,64 @@ pub(crate) fn base_of(
     let floor = order.iter().filter(|&&i| pairs[i].0 == pairs[i].1).count();
     let gap = (0..sector.dimension).filter(|&i| !sector.ground_like[i]).map(|i| abs[i]).fold(f64::INFINITY, f64::min);
     let functionals = Functionals { trace, rows, force, diffusion, ground };
-    Ok((Base { t, r, kappa, v, sector, lab, functionals, l_dot: Some(l_dot), order, moduli, floor, gap }, work))
+    Ok((Base { t, r, kappa, v, node, eig, sector, lab, functionals, order, moduli, floor, gap }, work))
 }
 
-/// The slow block of a base on the first k ground-like pairs by |μ| (spec §3, §5, §7.1): the fold, Ẋ = −𝒮⁻¹Ric(L̇),
-/// X¹ = 𝒮⁻¹(Ẋ) (each solve handed to the fold's sep_node), the per-node check, Λ_lag and its derivative. `None`
-/// where the node is unseparated (the map, a solve or the check). Work: the fold's, the solves' and the products',
-/// counted.
+/// The columns of [I; Z] (d × s) on the sector's places: P's unit columns, Q's rows Z (q × s; none for [I; 0]).
+pub(crate) fn stacked(d: usize, p: &[usize], q: &[usize], z: Option<&Mat>) -> Mat {
+    let s = p.len();
+    let mut m = Mat::zeros(d, s);
+    for (j, &i) in p.iter().enumerate() {
+        m[(i, j)] = C64::ONE;
+    }
+    if let Some(z) = z {
+        for (r, &i) in q.iter().enumerate() {
+            for j in 0..s {
+                m[(i, j)] = z[(r, j)];
+            }
+        }
+    }
+    m
+}
+
+/// [0; Z] (d × s): Q's rows Z, P's zero.
+fn lower(d: usize, s: usize, q: &[usize], z: &Mat) -> Mat {
+    let mut m = Mat::zeros(d, s);
+    for (r, &i) in q.iter().enumerate() {
+        for j in 0..s {
+            m[(i, j)] = z[(r, j)];
+        }
+    }
+    m
+}
+
+/// The P and Q rows of a d × s matrix.
+fn rows_pq(m: &Mat, p: &[usize], q: &[usize]) -> (Mat, Mat) {
+    let all: Vec<usize> = (0..m.cols).collect();
+    (sub(m, p, &all), sub(m, q, &all))
+}
+
+/// a − b·c (shapes agreeing). Work: the product, counted.
+fn minus_product(a: &Mat, b: &Mat, c: &Mat, work: &mut Work) -> Mat {
+    let (bc, w) = Mat::mul(b, c);
+    *work += w;
+    Mat { rows: a.rows, cols: a.cols, data: a.data.iter().zip(&bc.data).map(|(x, y)| *x - *y).collect() }
+}
+
+/// The slow block of a base on the first k ground-like pairs by |μ| (spec §3, §5, §7.1): the fold without its dual
+/// (`riccati::fold_slow`: the maps by riccati's one rule, the first closed, the second read for q̂, on while the ratio
+/// is `MAP_AGAIN` or more; PLAN_FINAL §3.7 映射与次数 -- the walk reads no fast fibre, the dual is made where a start
+/// or a landing reads it),
+/// L̂̇·[I; X] by `Sector::derivative`, Ẋ = −𝒮⁻¹Ric(L̇), Ric(L̇) = (L̇[I; X])_Q − X(L̇[I; X])_P, X¹ = 𝒮⁻¹(Ẋ) (each solve
+/// handed to the fold's sep_node), the per-node check, Λ_lag and Λ̃₁. `None` where the node is unseparated (the map, a
+/// solve or the check). Work: the fold's, the derivative's, the solves' and the products', counted.
 pub(crate) fn slow(base: &Base, k: usize) -> (Option<Slow>, Work) {
     let mut work = Work::default();
     let sector = &base.sector;
+    let d = sector.dimension;
     let mut p: Vec<usize> = base.order[..k.min(base.order.len())].to_vec();
     p.sort_unstable();
-    let (mut fold, w) = match riccati::fold(sector, &p) {
+    let (mut fold, w) = match riccati::fold_slow(sector, &p) {
         Ok(x) => x,
         Err(_) => return (None, work),
     };
@@ -178,19 +225,13 @@ pub(crate) fn slow(base: &Base, k: usize) -> (Option<Slow>, Work) {
     let all_r: Vec<usize> = (0..sector.b.cols).collect();
     let (l_pq, w) = Mat::mul(&sub(&sector.b, &p, &all_r), &sub(&sector.c, &all_r, &q));
     work += w;
-    // Ric(L̇) = L̇_QP + L̇_QQ·X − X·L̇_PP − X·L̇_PQ·X.
-    let Some(ld) = base.l_dot.as_ref() else { return (None, work) };
-    let l_qp = sub(ld, &q, &p);
-    let (qq_x, w1) = Mat::mul(&sub(ld, &q, &q), &fold.x);
-    let (x_pp, w2) = Mat::mul(&fold.x, &sub(ld, &p, &p));
-    let (pq_x, w3) = Mat::mul(&sub(ld, &p, &q), &fold.x);
-    let (x_pq_x, w4) = Mat::mul(&fold.x, &pq_x);
-    work += w1 + w2 + w3 + w4;
-    let scale = [&l_qp, &qq_x, &x_pp, &x_pq_x].iter().map(|m| frobenius(m)).sum::<f64>();
-    let mut minus_ric = l_qp;
-    for (((m, a), b), c) in minus_ric.data.iter_mut().zip(&qq_x.data).zip(&x_pp.data).zip(&x_pq_x.data) {
-        *m = -(*m + *a - *b - *c);
-    }
+    let (l_dot_ix, w) = sector.derivative(&base.node, &base.eig, base.v, &stacked(d, &p, &q, Some(&fold.x)));
+    work += w;
+    let (a_p, a_q) = rows_pq(&l_dot_ix, &p, &q);
+    // −Ric(L̇) = −(A_Q − X·A_P).
+    let ric = minus_product(&a_q, &fold.x, &a_p, &mut work);
+    let scale = frobenius(&a_q) + frobenius(&fold.x) * frobenius(&a_p);
+    let minus_ric = Mat { rows: ric.rows, cols: ric.cols, data: ric.data.iter().map(|x| -*x).collect() };
     let (x_dot, e, w) = match riccati::solve_s(&fold, &minus_ric) {
         Ok(x) => x,
         Err(_) => return (None, work),
@@ -211,13 +252,26 @@ pub(crate) fn slow(base: &Base, k: usize) -> (Option<Slow>, Work) {
     let (lag, w) = Mat::mul(&l_pq, &x1);
     work += w;
     let lambda_lag = sum(&fold.lambda, &lag);
-    let (a, w1) = Mat::mul(&sub(ld, &p, &q), &fold.x);
-    let (b, w2) = Mat::mul(&l_pq, &x_dot);
-    work += w1 + w2;
-    let lambda_dot = sum(&sum(&sub(ld, &p, &p), &a), &b);
+    let (b, w) = Mat::mul(&l_pq, &x_dot);
+    work += w;
+    let lambda_dot = sum(&a_p, &b);
     let solve_error = fold.errors.solves;
-    let fold = Folded { x: fold.x.clone(), y: fold.y.clone(), lambda: fold.lambda.clone(), errors: fold.errors, full: Some(fold) };
-    let slow = Slow { p, q, fold, l_pq, x_dot, x1, x_ddot: None, z2: None, lambda_lag, lambda_dot, solve_error };
+    let fold = Folded { x: fold.x.clone(), lambda: fold.lambda.clone(), errors: fold.errors, full: Some(fold) };
+    let slow = Slow {
+        p,
+        q,
+        fold,
+        l_pq,
+        l_dot_ix,
+        x_dot,
+        x1,
+        x_ddot: None,
+        z2: None,
+        lambda_lag,
+        lambda_dot,
+        lambda_ddot: None,
+        solve_error,
+    };
     (Some(slow), work)
 }
 
@@ -260,97 +314,150 @@ pub(crate) fn transfer_graph(from: &Base, fs: &Slow, z: &Mat, to: &Base, ts: &Sl
     Ok((zt.adjoint(), work))
 }
 
-/// Ẍ and Z² of frame `i` from its neighbours (spec §7.2–§7.3): in frame i's basis, Ẍ by the second difference of the
-/// graphs X, Ż¹ by the first difference of the transferred X + X¹ less X, then 𝒮(Z²) = Ż¹ + X¹·L_PQ·X¹. Neighbours
-/// absent at a path's end take the one side. Work: the transfers, one solve, counted.
+/// L̂̇ of frame `m` at its time, applied to columns given in frame `to`'s coordinates and read back in them: each
+/// column taken to the lab and into m's coordinates, L̂̇_m·(that) by `Sector::derivative`, back to `to`'s. Work: two
+/// unembeds and embeds per column, the derivative's, counted.
+fn derivative_seen(m: &Base, to: &Base, columns: &Mat, work: &mut Work) -> Mat {
+    let d = to.sector.dimension;
+    let mut there = Mat::zeros(d, columns.cols);
+    for j in 0..columns.cols {
+        let col: Vec<C64> = (0..d).map(|i| columns[(i, j)]).collect();
+        let (rho, w) = to.sector.unembed(&col);
+        *work += w;
+        let (v, w) = m.sector.embed(&rho);
+        *work += w;
+        for (i, x) in v.into_iter().enumerate() {
+            there[(i, j)] = x;
+        }
+    }
+    let (dm, w) = m.sector.derivative(&m.node, &m.eig, m.v, &there);
+    *work += w;
+    let mut back = Mat::zeros(d, columns.cols);
+    for j in 0..columns.cols {
+        let col: Vec<C64> = (0..d).map(|i| dm[(i, j)]).collect();
+        let (rho, w) = m.sector.unembed(&col);
+        *work += w;
+        let (v, w) = to.sector.embed(&rho);
+        *work += w;
+        for (i, x) in v.into_iter().enumerate() {
+            back[(i, j)] = x;
+        }
+    }
+    back
+}
+
+/// Ẍ, Ẋ¹, Z² and Λ̃₂ of frame `i` by the operator 𝒮 (spec §7.2–§7.3; the prototype's `refold.rs`: the Riccati
+/// equation differentiated twice). L̈[I; X] is the one quantity the neighbours give: their L̂̇ read in this node's
+/// coordinates, the centred difference (one-sided at a path's end). Then
+/// 𝒮(Ẍ) = −Ric(L̈) − 2[(L̇[0; Ẋ])_Q − X(L̇[0; Ẋ])_P − Ẋ(L̇[I; X])_P] + 2Ẋ·L_PQ·Ẋ;
+/// 𝒮(Ẋ¹) = Ẍ − 𝒮̇(X¹), 𝒮̇(Y) = (L̇[0; Y])_Q − X(L̇[0; Y])_P − Ẋ·L_PQ·Y − Y·Λ̃₁;
+/// 𝒮(Z²) = Ẋ¹ + X¹·L_PQ·X¹; Λ̃₂ = (L̈[I; X])_P + 2(L̇[0; Ẋ])_P + L_PQ·Ẍ. Every solve handed to sep_node. A path of one
+/// node gives no L̈: none of them is read there. A solve that does not converge leaves the node unseparated (§3.3).
+/// Work: the derivatives', the transfers', the solves', counted.
 pub(crate) fn neighbours(frames: &mut [Frame], i: usize) -> Work {
     let mut work = Work::default();
     let lo = if i > 0 { i - 1 } else { i };
     let hi = if i + 1 < frames.len() { i + 1 } else { i };
-    if lo == hi {
+    if lo == hi || frames[i].slow.is_none() {
         return work;
     }
-    let read = |k: usize, with_x1: bool, work: &mut Work| -> Option<Mat> {
-        let (fk, fi) = (&frames[k], &frames[i]);
-        let (sk, si) = (fk.slow.as_ref()?, fi.slow.as_ref()?);
-        if sk.p.len() != si.p.len() {
-            return None;
-        }
-        let z = if with_x1 { sum(&sk.fold.x, &sk.x1) } else { sk.fold.x.clone() };
-        if k == i {
-            return Some(z);
-        }
-        let (zt, w) = transfer_graph(&fk.base, sk, &z, &fi.base, si).ok()?;
-        *work += w;
-        Some(zt)
-    };
-    let (x_lo, x_hi, z_lo, z_hi) =
-        match (read(lo, false, &mut work), read(hi, false, &mut work), read(lo, true, &mut work), read(hi, true, &mut work)) {
-            (Some(a), Some(b), Some(c), Some(e)) => (a, b, c, e),
-            _ => return work,
-        };
-    let (t_lo, t_i, t_hi) = (frames[lo].base.t, frames[i].base.t, frames[hi].base.t);
-    let Some(si) = frames[i].slow.as_ref() else { return work };
-    // Ẍ: the non-uniform second difference on (lo, i, hi); at an end the first difference has no second, none.
-    let x_ddot = if lo < i && i < hi {
-        let (h1, h2) = (t_i - t_lo, t_hi - t_i);
-        let c_lo = 2.0 / (h1 * (h1 + h2));
-        let c_i = -2.0 / (h1 * h2);
-        let c_hi = 2.0 / (h2 * (h1 + h2));
-        let data = x_lo.data.iter().zip(&si.fold.x.data).zip(&x_hi.data)
-            .map(|((a, b), c)| a.scale(c_lo) + b.scale(c_i) + c.scale(c_hi)).collect();
-        Some(Mat { rows: x_lo.rows, cols: x_lo.cols, data })
-    } else {
-        None
-    };
-    // Ż¹ = d(X + X¹ − X)/dt by the centred (or one-sided) difference.
-    let dt = t_hi - t_lo;
-    let z1_dot = Mat {
-        rows: z_lo.rows,
-        cols: z_lo.cols,
-        data: z_hi.data.iter().zip(&x_hi.data).zip(z_lo.data.iter().zip(&x_lo.data))
-            .map(|((zh, xh), (zl, xl))| ((*zh - *xh) - (*zl - *xl)).scale(1.0 / dt)).collect(),
-    };
-    let (a, w1) = Mat::mul(&si.l_pq, &si.x1);
-    let (b, w2) = Mat::mul(&si.x1, &a);
-    work += w1 + w2;
-    let scale = frobenius(&z1_dot) + frobenius(&b);
-    let rhs = sum(&z1_dot, &b);
+    let fi = &frames[i];
+    let d = fi.base.sector.dimension;
+    let si = fi.slow.as_ref().expect("separated");
     let Some(full) = si.fold.full.as_ref() else { return work };
-    let z2 = match riccati::solve_s(full, &rhs) {
-        Ok((z2, e, w)) => {
-            work += w;
-            if let Some(s) = frames[i].slow.as_mut() {
-                if let Some(full) = s.fold.full.as_mut() {
-                    full.read_separation(&e, scale);
-                    s.fold.errors = full.errors;
-                }
-                s.solve_error = s.fold.errors.solves;
-            }
-            Some(z2)
-        }
-        Err(_) => {
-            // A solve that does not converge: the node is unseparated (spec §3.3).
-            frames[i].slow = None;
-            return work;
-        }
+    let (p, q, x, s) = (&si.p, &si.q, &si.fold.x, si.p.len());
+    let ix = stacked(d, p, q, Some(x));
+    // L̂̇ at the two ends, in this node's coordinates (this node's own where the end is itself).
+    let at = |k: usize, work: &mut Work| if k == i { si.l_dot_ix.clone() } else { derivative_seen(&frames[k].base, &fi.base, &ix, work) };
+    let e_lo = at(lo, &mut work);
+    let e_hi = at(hi, &mut work);
+    let dt = frames[hi].base.t - frames[lo].base.t;
+    let l2 = Mat { rows: d, cols: s, data: e_hi.data.iter().zip(&e_lo.data).map(|(a, b)| (*a - *b).scale(1.0 / dt)).collect() };
+    let (l2_p, l2_q) = rows_pq(&l2, p, q);
+    let (a_p, _) = rows_pq(&si.l_dot_ix, p, q);
+    let derive = |m: &Mat, work: &mut Work| {
+        let (r, w) = fi.base.sector.derivative(&fi.base.node, &fi.base.eig, fi.base.v, &lower(d, s, q, m));
+        *work += w;
+        rows_pq(&r, p, q)
     };
-    if let Some(s) = frames[i].slow.as_mut() {
-        s.x_ddot = x_ddot;
-        s.z2 = z2;
+    let mut errors: Vec<(riccati::SolveError, f64)> = Vec::new();
+    let mut solve = |rhs: &Mat, scale: f64, work: &mut Work| -> Option<Mat> {
+        let (y, e, w) = riccati::solve_s(full, rhs).ok()?;
+        *work += w;
+        errors.push((e, scale));
+        Some(y)
+    };
+    // 𝒮(Ẍ).
+    let (f_p, f_q) = derive(&si.x_dot, &mut work);
+    let ric2 = minus_product(&l2_q, x, &l2_p, &mut work);
+    let inner = {
+        let a = minus_product(&f_q, x, &f_p, &mut work);
+        minus_product(&a, &si.x_dot, &a_p, &mut work)
+    };
+    let (lx, w1) = Mat::mul(&si.l_pq, &si.x_dot);
+    let (xlx, w2) = Mat::mul(&si.x_dot, &lx);
+    work += w1 + w2;
+    let rhs = Mat {
+        rows: ric2.rows,
+        cols: ric2.cols,
+        data: ric2.data.iter().zip(&inner.data).zip(&xlx.data).map(|((r, n), m)| -*r - n.scale(2.0) + m.scale(2.0)).collect(),
+    };
+    let scale = frobenius(&ric2) + 2.0 * frobenius(&inner) + 2.0 * frobenius(&xlx);
+    let Some(x_ddot) = solve(&rhs, scale, &mut work) else {
+        frames[i].slow = None;
+        return work;
+    };
+    // 𝒮(Ẋ¹) = Ẍ − 𝒮̇(X¹).
+    let (g_p, g_q) = derive(&si.x1, &mut work);
+    let (lx1, w) = Mat::mul(&si.l_pq, &si.x1);
+    work += w;
+    let s_dot = {
+        let a = minus_product(&g_q, x, &g_p, &mut work);
+        let b = minus_product(&a, &si.x_dot, &lx1, &mut work);
+        minus_product(&b, &si.x1, &si.lambda_dot, &mut work)
+    };
+    let rhs1 = Mat { rows: s_dot.rows, cols: s_dot.cols, data: x_ddot.data.iter().zip(&s_dot.data).map(|(a, b)| *a - *b).collect() };
+    let Some(x1_dot) = solve(&rhs1, frobenius(&x_ddot) + frobenius(&s_dot), &mut work) else {
+        frames[i].slow = None;
+        return work;
+    };
+    // 𝒮(Z²) = Ẋ¹ + X¹·L_PQ·X¹.
+    let (x1lx1, w) = Mat::mul(&si.x1, &lx1);
+    work += w;
+    let Some(z2) = solve(&sum(&x1_dot, &x1lx1), frobenius(&x1_dot) + frobenius(&x1lx1), &mut work) else {
+        frames[i].slow = None;
+        return work;
+    };
+    // Λ̃₂.
+    let (lxdd, w) = Mat::mul(&si.l_pq, &x_ddot);
+    work += w;
+    let two_f = Mat { rows: f_p.rows, cols: f_p.cols, data: f_p.data.iter().map(|x| x.scale(2.0)).collect() };
+    let lambda_ddot = sum(&sum(&l2_p, &two_f), &lxdd);
+    let s = frames[i].slow.as_mut().expect("separated");
+    if let Some(full) = s.fold.full.as_mut() {
+        for (e, scale) in &errors {
+            full.read_separation(e, *scale);
+        }
+        s.fold.errors = full.errors;
     }
+    s.solve_error = s.fold.errors.solves;
+    s.x_ddot = Some(x_ddot);
+    s.z2 = Some(z2);
+    s.lambda_ddot = Some(lambda_ddot);
     work
 }
 
 /// A frame as the walk keeps it (spec §9: the walk needs a node's slow block, its readings and its basis, not the
 /// matrices it was made of): on a separated node the d × d L̂̇, the whole `Fold` (Λ_F and the map's factors), L_PQ and
 /// the refill's factors B, C are dropped; the whole sector's node keeps them for its cells. `keep_ground`: the ground
-/// block's functionals stay (the start's node). Work: none.
+/// block's functionals and the whole fold stay (the start's node). Work: none.
 pub(crate) fn slim(frame: &mut Frame, keep_ground: bool) {
     if let Some(s) = frame.slow.as_mut() {
-        s.fold.full = None;
+        if !keep_ground {
+            s.fold.full = None;
+        }
         s.l_pq = Mat::default();
-        frame.base.l_dot = None;
+        s.l_dot_ix = Mat::default();
         frame.base.sector.b = Mat::default();
         frame.base.sector.c = Mat::default();
     }
@@ -362,7 +469,8 @@ pub(crate) fn slim(frame: &mut Frame, keep_ground: bool) {
 /// The frames of one model on a path's nodes at the slow set of k ground-like pairs (or all on the whole sector),
 /// made one node after the other: node i's Ẍ and Z² read once node i + 1 stands, then node i slimmed (`slim`), so
 /// at most two nodes hold their whole folds and L̂̇ at once (spec §7.2–§7.3, §9). The first separated node keeps its
-/// ground functionals (the start, §10). Work: the nodes', the folds', the solves' and the transfers', counted.
+/// ground functionals and its whole fold (the start, §10). Work: the nodes', the folds', the solves' and the
+/// transfers', counted.
 pub(crate) fn frames(
     nodes: &[(f64, Vec3, Vec3)],
     make: &dyn Fn(f64, Vec3, Vec3) -> Result<(Base, Work), String>,
