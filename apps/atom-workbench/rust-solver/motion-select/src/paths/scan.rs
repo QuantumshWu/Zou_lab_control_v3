@@ -25,6 +25,7 @@ use super::{Path, Paths};
 use crate::landing::Landing;
 use motion_core::{Mat, Vec3, Work, C64};
 use motion_model::Model;
+use rayon::prelude::*;
 use std::collections::BTreeMap;
 
 /// Where the variants begin: the scout's ground block at the path's first separated node, a rescan's entry (per
@@ -115,14 +116,17 @@ struct Walker {
 /// it (its check kept false: P grows from its window's entry, §4.5, §9.10). Err where a node cannot be made, or where
 /// no node separates and P cannot grow. Work: every node's, cell's, hand-over's and reading's, counted.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k: usize, whole: bool, can_grow: bool, base: usize, from: usize, begin: Begin, landing: &[usize], bridge: Option<(usize, bool)>) -> Result<Scanned, String> {
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k: usize, whole: bool, can_grow: bool, base: usize, from: usize, begin: Begin, landing: &[usize], bridge: Option<(usize, bool)>, width: usize) -> Result<Scanned, String> {
     let nodes = &path.nodes;
     let path_end = nodes.len().checked_sub(1).ok_or("a path without nodes")?;
     // The scan's last node: the path's, or the one before a node that failed its check while P can grow.
     let mut last = path_end;
     let mut stopped = false;
-    // F7's least look-ahead (the next node's Rates made before a node's Site), whatever the pool (spec 16 §9.7).
-    let block = 2;
+    // The block: `width` Sites made at once (the threads the path jobs leave, `walk_kept_many`), F7's least look-ahead
+    // 2 at least (the next node's Rates made before a node's Site) (spec 16 §9.7).
+    let block = width.max(2);
+    let wide = width > 1;
     let blocks = &model.structure().blocks;
     let states = &model.retained().states;
     let making = Making {
@@ -193,32 +197,30 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
         if made <= last && !stopped {
             let upto = (made + block).min(last + 1);
             let need: Vec<usize> = (made.saturating_sub(1)..=upto.min(last)).filter(|i| !made_nodes.contains_key(i)).collect();
-            let built: Vec<Result<((NodeRef, Rates), Work), String>> = need
-                .iter()
-                .map(|&i| {
-                    let (t, r, kappa) = nodes[i];
-                    let node = model.point_node(r, kappa, t, super::site::READ)?;
-                    let mut work = node.work();
-                    let (rates, w) = Rates::of(&node, kappa.map(|k| making.hbar_over_mass * k), t);
-                    work += w;
-                    Ok(((node, rates), work))
-                })
-                .collect();
+            let build = |&i: &usize| -> Result<((NodeRef, Rates), Work), String> {
+                let (t, r, kappa) = nodes[i];
+                let node = model.point_node(r, kappa, t, super::site::READ)?;
+                let mut work = node.work();
+                let (rates, w) = Rates::of(&node, kappa.map(|k| making.hbar_over_mass * k), t);
+                work += w;
+                Ok(((node, rates), work))
+            };
+            // The nodes and the Sites of a block made at once where the pool has threads to spare (each its own node's:
+            // the same result as one after another), gathered in node order.
+            let built: Vec<Result<((NodeRef, Rates), Work), String>> = if wide { need.par_iter().map(build).collect() } else { need.iter().map(build).collect() };
             for (&i, r) in need.iter().zip(built) {
                 let (r, w) = r?;
                 work += w;
                 made_nodes.insert(i, r);
             }
             let range: Vec<usize> = (made..upto).collect();
-            let made_sites: Vec<Result<(Option<Site>, Work), String>> = range
-                .iter()
-                .map(|&i| {
-                    let (node, at) = &made_nodes[&i];
-                    let lo = if i > 0 { made_nodes.get(&(i - 1)).map(|x| &x.1) } else { None };
-                    let hi = if i < last { made_nodes.get(&(i + 1)).map(|x| &x.1) } else { None };
-                    Site::make(node, lo, at, hi, &making, k, whole, i == from || landing.contains(&i), can_grow)
-                })
-                .collect();
+            let make = |&i: &usize| -> Result<(Option<Site>, Work), String> {
+                let (node, at) = &made_nodes[&i];
+                let lo = if i > 0 { made_nodes.get(&(i - 1)).map(|x| &x.1) } else { None };
+                let hi = if i < last { made_nodes.get(&(i + 1)).map(|x| &x.1) } else { None };
+                Site::make(node, lo, at, hi, &making, k, whole, i == from || landing.contains(&i), can_grow)
+            };
+            let made_sites: Vec<Result<(Option<Site>, Work), String>> = if wide { range.par_iter().map(make).collect() } else { range.iter().map(make).collect() };
             for (&i, s) in range.iter().zip(made_sites) {
                 let (s, w) = s?;
                 work += w;
