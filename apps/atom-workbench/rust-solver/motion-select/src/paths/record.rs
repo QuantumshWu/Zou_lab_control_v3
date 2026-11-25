@@ -19,7 +19,7 @@ use super::parts::{slow_functionals, take};
 use super::read::Read;
 use super::site::{Kind, Site, V};
 use motion_core::units::KT_PER_UK;
-use motion_core::{Mat, Vec3, Work, C64, COMPLEX, MOVED};
+use motion_core::{Mat, Vec3, Work, C64, COMPLEX};
 use motion_model::Model;
 
 /// One visited node's record (module text).
@@ -168,15 +168,15 @@ pub(crate) fn record(site: &Site, x: &[C64], read: &Read, model: &Model) -> (Rec
     // b_a = Im tr(ρL†∂_aL)/rate = Im tr(∂_aL·A)/rate (cyclic) as traces of A -- two n³ a channel, not `lab::kick`'s four
     // and the source's two.
     for j in &site.lab.jumps {
-        let (adj, w0) = (j.value.adjoint(), Work(MOVED * (n * n) as f64));
-        let (a_mat, w1) = Mat::mul(rho, &adj);
-        let (lrl, w2) = Mat::mul(&j.value, &a_mat);
-        work += w0 + w1 + w2;
-        let rate = trace_with(&j.value, &a_mat, &mut work).re;
+        // On the jump's nonzeros (round 18), each sum as the product kernel makes it on the dense matrices.
+        let (a_mat, w1) = j.mul_adjoint(rho);
+        let (lrl, w2) = j.mul(None, &a_mat);
+        work += w1 + w2;
+        let rate = j.trace_with(None, &a_mat, &mut work).re;
         let mut bk = [0.0; 3];
         if rate > 0.0 {
             for (a, b) in bk.iter_mut().enumerate() {
-                *b = trace_with(&j.gradient[a], &a_mat, &mut work).im / rate;
+                *b = j.trace_with(Some(a), &a_mat, &mut work).im / rate;
             }
         }
         for a in 0..3 {
