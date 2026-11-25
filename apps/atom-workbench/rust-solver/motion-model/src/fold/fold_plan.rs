@@ -10,9 +10,10 @@
 use crate::structure::Beat;
 use crate::tables::Reach;
 use motion_atom::{Atom, Floquet as Frame, Scene};
-use motion_core::{Vec3, Work, C64};
+use motion_core::{Mat, Vec3, Work, C64};
 use std::sync::Arc;
 
+use super::atoms::Factor;
 use super::Tweezer;
 use crate::structure::Retained;
 
@@ -67,13 +68,29 @@ pub struct Atoms {
     pub factors: usize,
     /// How many coefficients a point carries (1 + J_tw).
     pub coefficients: usize,
+    /// Per factor what it is at a point.
+    pub factor_kinds: Vec<Factor>,
+    /// Per factor its value at rest at the trap centre (r = 0).
+    pub rest: Vec<C64>,
+    /// The folded generator's affine parts on the 32 states (§5.4): B = bare + the other forms at r = 0 − (i/2)Γ_phys,
+    /// S = the intensity part j = 0 − (i/2)Γ_tw; G₀(s) = B + s·S.
+    pub generator: [Mat; 2],
+    /// E_s of the request and F_e = ν (rad/µs), for the photon frequencies (`photon_frequency`).
+    pub energies: Vec<f64>,
+    pub carrier: f64,
 }
 
 impl Atoms {
+    /// No atom (a test's hand-made plan).
+    pub fn empty() -> Atoms {
+        let zero = Mat { rows: 0, cols: 0, data: Vec::new() };
+        Atoms { atoms: Vec::new(), factors: 1, coefficients: 1, factor_kinds: vec![Factor::One], rest: vec![C64::ONE], generator: [zero.clone(), zero], energies: Vec::new(), carrier: 0.0 }
+    }
+
     /// B5 (§5.5). Precondition: the input side's zero tier judged (§2); `tweezer` with its j ≥ 1 part (B3).
     /// Guarantee: Σ_atoms factor × coefficient × matrix is the whole H and every channel, element by element.
     pub fn of(scene: &Scene, atom: &Atom, tweezer: &Tweezer, frame: &Frame) -> Arc<Atoms> {
-        todo!("B5 Atoms::of")
+        Arc::new(Atoms::build(scene, atom, tweezer, frame))
     }
 }
 
@@ -147,7 +164,7 @@ pub struct LegSum {
 }
 
 /// Amplitude or leg family.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum FamilyKind {
     Amplitude,
     Leg,
@@ -170,8 +187,8 @@ pub struct Family {
     /// Per atom its member m (< `members`): the beams of one frequency with their own Doppler (§5.6, §5.10).
     pub member: Vec<u16>,
     pub members: u16,
-    /// Per member the lab beam whose Doppler it carries (into `Point::members[family]`).
-    pub member_beams: Vec<u32>,
+    /// Per member its key (over the generators): δ_m = −w(key_m) at a point (`Point::members[family]`).
+    pub member_keys: Vec<Vec<i32>>,
     /// The family's reference frequency f₀ (rad/µs).
     pub reference: f64,
     /// The share the span dropped (§5.7).
@@ -245,10 +262,13 @@ pub struct Direct {
 /// One jump element's photon data (§5.10).
 #[derive(Clone, Debug, PartialEq)]
 pub struct JumpElement {
-    /// Its amplitude family (None: a direct channel element).
-    pub family: Option<u32>,
-    /// ω_e without the Doppler: f₀ + (E_a + F_a) − (E_b + F_b) + F_e[a ground] (rad/µs) at rest.
+    /// Row b and column a (model states).
+    pub b: u32,
+    pub a: u32,
+    /// ω_e at rest: f(key) + (E_a + F_a) − (E_b + F_b) + F_e[a ground] (rad/µs).
     pub rest_frequency: f64,
+    /// The total keys of the members that reach it (one for a direct element): w̄ = their mean Doppler (§5.10).
+    pub keys: Vec<Vec<i32>>,
 }
 
 /// The fold's plan of one P (§5.4–§5.10, §9).
@@ -273,6 +293,9 @@ pub struct FoldPlan {
     pub parts: Vec<[i64; 2]>,
     pub h_groups: u32,
     pub jump_groups: u32,
+    pub lift_groups: u32,
+    /// n_Q and Q's states (model states, ascending): the lift's rows.
+    pub q: Vec<usize>,
     /// max over families and directs of the span's dropped share (§5.7).
     pub dropped: f64,
 }
@@ -280,12 +303,26 @@ pub struct FoldPlan {
 impl FoldPlan {
     /// B6 (§5.4). Precondition: `p` ascending. Guarantee: G₀(s) = B + s·S exactly on every block. Work: integer.
     pub fn blocks(atoms: &Atoms, frame: &Frame, p: &Retained) -> Blocks {
-        todo!("B6 FoldPlan::blocks")
+        super::draft::blocks_of(atoms, frame, p)
     }
 
     /// B8 (§5.6–§5.9): sums, slow pairs only, families with the span basis, segments, directs, positions, groups.
-    pub fn draft(atoms: Arc<Atoms>, frame: &Frame, blocks: Blocks, reach: &Reach) -> (Arc<FoldPlan>, Work) {
-        todo!("B8 FoldPlan::draft")
+    /// `scene` gives the slots' lab vectors (`Slots::of`).
+    pub fn draft(scene: &Scene, atoms: Arc<Atoms>, frame: &Frame, blocks: Blocks, reach: &Reach) -> (Arc<FoldPlan>, Work) {
+        let (plan, work) = super::draft::draft_of(scene, atoms, frame, blocks, reach);
+        (Arc::new(plan), work)
+    }
+
+    /// E = Σ_tables rows·cols·r_w·r_z, the elements per order (§5.8); the unit leg's rank is 1.
+    pub fn elements_per_order(&self) -> usize {
+        self.tables
+            .iter()
+            .map(|t| {
+                let rz = self.families[self.amplitudes[t.amplitude as usize].family as usize].rank as usize;
+                let rw = t.leg.map_or(1, |w| self.families[self.legs[w as usize].family as usize].rank as usize);
+                (t.rows * t.cols) as usize * rw * rz
+            })
+            .sum()
     }
 
     /// B12 (§5.7): re-form the family basis and the segments on the kept sums.

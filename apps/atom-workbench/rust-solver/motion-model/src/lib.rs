@@ -20,7 +20,7 @@ mod tables;
 
 pub use blocks::{decompose, refine_ground, BlockEig};
 pub use fold::{
-    AmplitudeSum, AtomKind, AtomTerm, Atoms, Blocks, Direct, Family, FamilyKind, FoldBlock, FoldPlan, FoldPoint, JumpElement,
+    AmplitudeSum, AtomKind, AtomTerm, Atoms, Blocks, Direct, Factor, Family, FamilyKind, FoldBlock, FoldPlan, FoldPoint, JumpElement,
     LegSum, Rs, SegmentShape, Table, TableTarget, Tweezer,
 };
 pub use model::Model;

@@ -46,9 +46,11 @@
 //! (`photon_frequency`); the tweezer's focus field goes to the lab axes by the atom's one map (`Atom::lab_map`); the
 //! node's `fast_noise` is left None (the step makes the explicit model's K_f at its middle by `riccati`).
 
+mod atoms;
 mod bounds;
 mod contract;
 mod dense;
+mod draft;
 mod fold_plan;
 mod legs;
 mod plan;
@@ -58,6 +60,7 @@ mod slots;
 pub(crate) use dense::from_fn;
 pub(crate) use legs::{Coef, Legs, Point};
 pub(crate) use plan::{components as components_of, Output, Plan as DraftPlan};
+pub use atoms::Factor;
 pub use fold_plan::{
     AmplitudeSum, AtomKind, AtomTerm, Atoms, Blocks, Direct, Family, FamilyKind, FoldBlock, FoldPlan, JumpElement, LegSum,
     Point as FoldPoint, SegmentShape, Table, TableTarget,
@@ -177,6 +180,14 @@ impl Tweezer {
     /// chooses the frame on.
     pub(crate) fn energies(&self) -> Vec<f64> {
         (0..STATES).map(|s| self.atom.energies[s] + self.unit.pair[(s, s)].re).collect()
+    }
+    /// T_j, j = 0 … J_tw: the tweezer pair's Doppler powers at unit intensity (spec §5.2; B3 fills j ≥ 1).
+    pub(crate) fn pair_powers(&self) -> Vec<Mat> {
+        vec![self.unit.pair.clone()]
+    }
+    /// Λ^tw_{â,j}, j = 0 … J_tw, per axis (spec §5.2; B3 fills j ≥ 1).
+    pub(crate) fn channel_powers(&self) -> Vec<[Mat; 3]> {
+        vec![self.unit.channels.clone()]
     }
     pub(crate) fn scene(&self) -> &Arc<Scene> {
         &self.scene
