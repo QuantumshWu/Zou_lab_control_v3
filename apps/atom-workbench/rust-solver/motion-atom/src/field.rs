@@ -74,6 +74,11 @@ impl Field {
     pub fn at(&self, omega: usize, r: &Vec3) -> (FieldValue, Work) {
         todo!()
     }
+    /// The beams, as the request gives them, in its order: every beam's geometry (direction, wave number, waist) and
+    /// focus field E_l, for the folds that read each beam's a_l, ∇a_l and the tweezer's focus field.
+    pub fn beams(&self) -> &[Beam] {
+        todo!()
+    }
     /// The number of distinct frequencies.
     pub fn frequencies(&self) -> usize {
         todo!()
