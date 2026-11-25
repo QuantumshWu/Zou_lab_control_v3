@@ -512,7 +512,7 @@ fn fold_dipole_patterns_on_the_lab_axes() {
 #[test]
 fn fold_point_members_weight_spread() {
     let (scene, atom, tweezer) = crate::model::tests::pgc3d();
-    let (model, _) = crate::model::Model::build(scene, atom, tweezer, ground(), None, 3.0, &|_, _, _| 0.0).unwrap();
+    let (model, _) = crate::model::Model::build(scene, atom, tweezer, ground(), None, 3.0, &|_, _| 0.0).unwrap();
     let making = crate::node::flat::Making::default();
     let r = [0.05, 0.01, -0.02];
     let small = model.point_node(r, [0.0, 0.0, 0.0], 0.0, making).unwrap().deviation()[0];

@@ -860,7 +860,7 @@ fn measure_pgc3d_node() {
     let request = motion_atom::Request::from_native(&line).expect("PGC3D_1ms");
     let (scene, atom, tweezer, _) = crate::fold::tests::setup_request(request);
     let all = crate::structure::Retained { states: (0..motion_atom::STATES).collect() };
-    let (model, _) = crate::Model::build(scene, atom, tweezer, all, None, 1000.0, &|_, _, _| 10.0).expect("the model");
+    let (model, _) = crate::Model::build(scene, atom, tweezer, all, None, 1000.0, &|_, _| 10.0).expect("the model");
     let hm = model.scene().hbar_over_mass();
     let v = [0.1, 0.0, 0.0];
     let kappa = [v[0] / hm, 0.0, 0.0];
