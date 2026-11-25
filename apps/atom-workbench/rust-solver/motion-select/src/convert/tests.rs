@@ -1,0 +1,21 @@
+use super::*;
+
+#[test]
+fn second_order_of_an_instantaneous_reading_is_its_clock_shift() {
+    // R_c(t) = t on the outputs: at t = 10 with x̄_G = 0.25, R(10) − R(8) = 2; e_stat 0.1·10 = 1 is smaller.
+    let series: Vec<(f64, f64)> = (0..=10).map(|k| (k as f64, k as f64)).collect();
+    let (xd, e_path) = second_order(0.2, -3.0, &series, 10.0, false, 0.25, 0.1);
+    assert!((xd - 0.6).abs() < 1e-15);
+    assert!((e_path - 2.0).abs() < 1e-12, "{e_path}");
+}
+
+#[test]
+fn second_order_of_an_integral_reading_reads_its_slope() {
+    // A_c(t) = t² (ḡ = 2t): at t = 4 the slope on [3, 4] is 7, so x̄_G·|t·ḡ − A| = 0.1·|28 − 16| = 1.2;
+    // e_stat 0.5·16 = 8 is larger and stands.
+    let series: Vec<(f64, f64)> = (0..=5).map(|k| (k as f64, (k * k) as f64)).collect();
+    let (_, e_path) = second_order(0.0, 0.0, &series, 4.0, true, 0.1, 0.0);
+    assert!((e_path - 1.2).abs() < 1e-12, "{e_path}");
+    let (_, e_path) = second_order(0.0, 0.0, &series, 4.0, true, 0.1, 0.5);
+    assert!((e_path - 8.0).abs() < 1e-12, "{e_path}");
+}

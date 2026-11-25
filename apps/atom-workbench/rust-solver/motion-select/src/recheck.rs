@@ -9,8 +9,10 @@
 //! - Called by motion-solve after the pilot (`18_solve.md` §3).
 
 use crate::convert::ModelErrors;
-use crate::select::{Choice, Judgement};
+use crate::paths;
+use crate::select::{errors, judge, of_model, Choice, Judgement, Look};
 use motion_core::Work;
+use motion_stats::Read;
 use motion_step::{Outcome, Trajectory};
 
 /// The recheck's result (spec §6).
@@ -24,9 +26,41 @@ pub struct Recheck {
     pub judgement: Judgement,
 }
 
-/// The recheck on the pilot's run-level trajectories (spec §6; judgement "复不复判"). Precondition: `pilot_walks` P's
-/// pilot trajectories with stored states. Guarantee: done exactly when the condition holds; the A recomputed with
-/// e_path by x_P. Work: the paths' counted work.
-pub fn recheck(choice: &Choice, pilot_walks: &[(Trajectory, Outcome)]) -> Result<(Recheck, Work), String> {
-    todo!()
+/// The looks' reads with e_path added or not.
+fn reads(looks: &[Look], e_path: Option<&[f64]>) -> (Vec<Read>, Vec<f64>) {
+    let r = looks.iter().enumerate().map(|(i, l)| Read { x: l.read.x + e_path.map_or(0.0, |e| e[i]), ..l.read }).collect();
+    (r, looks.iter().map(|l| l.target).collect())
 }
+
+/// Whether the recheck's condition holds (spec §6; judgement "复不复判"): complete without e_path and not with it.
+pub(crate) fn wanted(accounts: &[ModelErrors], looks: &[Look], e_path: &[f64]) -> bool {
+    let (without, targets) = reads(looks, None);
+    let (with, _) = reads(looks, Some(e_path));
+    judge(accounts, &without, &targets) == Judgement::Complete && judge(accounts, &with, &targets) != Judgement::Complete
+}
+
+/// The recheck on the pilot's run-level trajectories (spec §6; judgement "复不复判"). Precondition: `pilot_walks` P's
+/// pilot trajectories with their readings. Guarantee: done exactly when the condition holds; the A recomputed on
+/// paths drawn from them, e_path by x_P. Work: the paths' counted work.
+pub fn recheck(choice: &Choice, pilot_walks: &[(Trajectory, Outcome)]) -> Result<(Recheck, Work), String> {
+    let not_done = |j| Recheck { done: false, before: Vec::new(), after: Vec::new(), judgement: j };
+    let Some(ctx) = choice.context.as_ref() else { return Ok((not_done(Judgement::Complete), Work::default())) };
+    if !wanted(&choice.accounts, &ctx.looks, &ctx.e_path) {
+        return Ok((not_done(Judgement::Complete), Work::default()));
+    }
+    let drawn = crate::select::draw(pilot_walks, &ctx.chosen, ctx.n, ctx.length, ctx.run, ctx.memory);
+    let (accounts, work) = paths::run(&drawn, &[&ctx.reference, &ctx.chosen])?;
+    // e_path now by x_P: P's own terms (spec §6).
+    let of_p = of_model(&accounts, &ctx.atom, 1, &ctx.times);
+    let (after, looks) = errors(&accounts, 1, &ctx.times, &of_p);
+    let e_path: Vec<f64> = looks
+        .iter()
+        .map(|l| after[l.output].entries.iter().find(|e| e.0 == l.quantity).map_or(0.0, |e| e.2))
+        .collect();
+    let (r, targets) = reads(&looks, Some(&e_path));
+    let judgement = judge(&after, &r, &targets);
+    Ok((Recheck { done: true, before: choice.accounts.clone(), after, judgement }, work))
+}
+
+#[cfg(test)]
+mod tests;
