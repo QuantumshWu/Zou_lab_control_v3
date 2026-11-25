@@ -15,6 +15,8 @@ motion-stats = { path = "../motion-stats" }
 
 [dev-dependencies]
 motion-atom = { path = "../motion-atom", features = ["testing"] }
+# The profile tests read the old engine's native reference requests (`prof` only).
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
 
 [features]
 # Profiling counters, measurement only: off in every released build (03_engineering.md §1).

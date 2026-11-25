@@ -94,8 +94,10 @@ fn the_envelope_bound_holds_only_the_components_that_reach_the_quotients() {
     let (nu, _) = alone.envelope(&[C64::ONE, C64::ZERO], 1.0, &mut reached);
     assert_eq!((nu, reached.clone()), (0.0, vec![true, false]));
     // Warm within the step: a later skip keeps what an earlier one reached.
+    // Warm within the step, a later skip keeps what an earlier one reached; the two are apart in their blocks, so
+    // their pair puts no oscillation in the quotients.
     let (nu, _) = alone.envelope(&[C64::ZERO, C64::ONE], 1.0, &mut reached);
-    assert_eq!(nu, 200.0);
+    assert_eq!((nu, reached.clone()), (0.0, vec![true, true]));
     // A coupling feeds the empty component: it counts.
     let mut c = Mat { rows: 2, cols: 2, data: vec![C64::ZERO; 4] };
     c[(1, 0)] = C64::real(0.1);

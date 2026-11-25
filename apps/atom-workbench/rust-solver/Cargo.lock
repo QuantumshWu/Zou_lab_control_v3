@@ -138,6 +138,7 @@ dependencies = [
  "motion-core",
  "motion-model",
  "motion-stats",
+ "serde_json",
 ]
 
 [[package]]

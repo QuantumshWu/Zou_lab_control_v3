@@ -122,6 +122,9 @@ pub(crate) struct Picture {
     pub left: Mat,
     /// D's terms, their coefficients in the eigenbasis W·c·V.
     pub terms: Vec<Term>,
+    /// Per state its exact block (an index into the blocks): the forms the quotients read hold no element between
+    /// two blocks, so a pair of different blocks puts no oscillation in them.
+    pub block_of: Vec<usize>,
 }
 
 /// A skip's start: its start a, the state z = W·x at a and the routes' secular second order per state.
@@ -138,14 +141,17 @@ impl Picture {
     /// blocks; every term's coefficients n × n, with no element between the blocks. Err: the decomposition did not
     /// converge. Work: `decompose`'s, the blocks' assembly and 2n³ `COMPLEX` per coefficient.
     pub fn new(g0: &Mat, blocks: &[Vec<usize>], terms: Vec<Term>, tau: f64) -> Result<(Picture, Work), String> {
+        let _p = crate::prof::section("picture: decompose + transform");
         let n = g0.rows;
         let (eig, w) = decompose(g0, blocks).map_err(|e| format!("the rest group has no eigen-decomposition ({e:?})"))?;
         let mut work = w.0;
         let mut lambda = vec![C64::ZERO; n];
+        let mut block_of = vec![0usize; n];
         let (mut right, mut left) = (Mat { rows: n, cols: n, data: vec![C64::ZERO; n * n] }, Mat { rows: n, cols: n, data: vec![C64::ZERO; n * n] });
-        for (block, e) in eig.eig.blocks.iter().zip(&eig.eig.eigs) {
+        for (b, (block, e)) in eig.eig.blocks.iter().zip(&eig.eig.eigs).enumerate() {
             for (k, &i) in block.iter().enumerate() {
                 lambda[i] = e.values[k];
+                block_of[i] = b;
                 for (l, &j) in block.iter().enumerate() {
                     right[(j, i)] = e.right[(l, k)];
                     left[(i, j)] = e.left[(k, l)];
@@ -166,7 +172,7 @@ impl Picture {
             }
             transformed.push(Term { coefficients, ..term });
         }
-        Ok((Picture { tau, n, lambda, right, left, terms: transformed }, Work(work)))
+        Ok((Picture { tau, n, lambda, right, left, terms: transformed, block_of }, Work(work)))
     }
 
     /// The counted work of one dense-output point (`state_at`): per element and term the moments' closed form and four
@@ -183,9 +189,11 @@ impl Picture {
     /// largest over the skip's width w (both ends: the ratio of two exponentials is monotone), stands above u of the
     /// largest, and every component D's terms couple to them (the closure of D's graph, which is what can feed an empty
     /// component). `reached` carries the components of the step's earlier skips: the set only grows within the step and
-    /// is never carried across steps. ν_Q is `bandwidth`'s rule on the reached set. Work: n² + n per term's coupling
+    /// is never carried across steps. ν_Q = 2(spread + max|ν|) + max|ν| on the reached set's pairs within a block: a pair
+    /// of two blocks counts for nothing, the quotients' forms (∇H, Γ, the lift) holding no element between them. Work: n² + n per term's coupling
     /// scan, 4n `ELEMENTARY`.
     pub fn envelope(&self, z: &[C64], w: f64, reached: &mut [bool]) -> (f64, Work) {
+        let _p = crate::prof::section("quadrature: envelope");
         let (n, tau) = (self.n, self.tau);
         let mut work = 4.0 * ELEMENTARY * n as f64;
         for end in [0.0, w] {
@@ -220,7 +228,7 @@ impl Picture {
         }
         let mut spread = 0.0_f64;
         for p in (0..n).filter(|&p| reached[p]) {
-            for q in (0..n).filter(|&q| reached[q]) {
+            for q in (0..n).filter(|&q| reached[q] && self.block_of[q] == self.block_of[p]) {
                 spread = spread.max((self.lambda[p] - self.lambda[q]).abs());
             }
         }
@@ -239,6 +247,7 @@ impl Picture {
     /// A skip from x at a toward b (spec §2): z = W·x, the routes of every element and the followed second order.
     /// Work: n² `COMPLEX` and per element and term the routes' 8 + 12.
     pub fn begin(&self, a: f64, b: f64, x: &[C64]) -> (Skip, Work) {
+        let _p = crate::prof::section("propagate: begin (routes)");
         let (z, w) = self.left.apply(x);
         let mut work = w.0;
         let (n, tau, w_s) = (self.n, self.tau, b - a);
@@ -280,6 +289,7 @@ impl Picture {
     /// z(s) = e^{−iτλ(s − a)} ⊙ exp(Ω̃)·z(a), x = V·z. Guarantee: the step's order (module documentation). Work: per
     /// element and term `moments`' and 3 `COMPLEX`, `expmv`'s, n `ELEMENTARY` and n² `COMPLEX`.
     pub fn state_at(&self, skip: &Skip, s: f64) -> (Vec<C64>, Work) {
+        let _p = crate::prof::section("propagate: state_at");
         let (n, tau) = (self.n, self.tau);
         let w_s = s - skip.a;
         let mut omega = Mat { rows: n, cols: n, data: vec![C64::ZERO; n * n] };

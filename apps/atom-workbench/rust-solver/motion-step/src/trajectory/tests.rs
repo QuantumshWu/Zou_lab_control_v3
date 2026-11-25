@@ -87,3 +87,90 @@ fn state_at_is_the_direct_run_s_state_bit_for_bit() {
     assert!((s.ln() - a.log_norm).abs() < 1e-12);
 }
 
+
+/// A native request of the old engine's reference folder (`motion/refs/requests`), read as the old stepcost reads it.
+#[cfg(feature = "prof")]
+fn native(file: &str) -> motion_atom::Request {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../motion/refs/requests").join(file);
+    let mut line: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    line["options"]["device"] = serde_json::json!("cpu");
+    if let Some(forms) = line["model"]["motion"]["outsideForms"].as_array_mut() {
+        for form in forms {
+            form.as_object_mut().unwrap().entry("transitions").or_insert(serde_json::json!([]));
+        }
+    }
+    motion_atom::Request::from_native(&line).unwrap()
+}
+
+/// One trajectory's run on `model` with every section's time.
+#[cfg(feature = "prof")]
+fn profile_run(model: &Model, start: Start, tau: f64, end: f64) {
+    crate::prof::take();
+    let trajectory = Trajectory { start, seed: 1, lattice: 2.0 * tau, end, spacing: 0.5 };
+    let t = std::time::Instant::now();
+    let outcome = trajectory.run(model, tau, &[end], &Reads::default());
+    let total = t.elapsed().as_secs_f64();
+    eprintln!("run {total:.3} s, {} steps ({:.1} µs a step), {} jumps, fate {:?}, work {:.3e} ({:.3e} a step)", outcome.steps, total / outcome.steps as f64 * 1e6, outcome.jumps, outcome.fate, outcome.work.0, outcome.work.0 / outcome.steps as f64);
+    let mut table = crate::prof::take();
+    table.sort_by(|a, b| b.1.total_cmp(&a.1));
+    for (name, s, calls) in table {
+        eprintln!("{name:42} {:9.2} ms  {:6.1} %  {calls:8} calls  {:8.1} µs/call", s * 1e3, 100.0 * s / total, s / calls as f64 * 1e6);
+    }
+}
+
+/// PGC 3D's request on its all-ground model, 3 µs at the old table's τ = 0.474 µs.
+#[cfg(feature = "prof")]
+#[test]
+#[ignore = "profile: run by name with --features prof"]
+fn profile_pgc3d() {
+    let request = native("PGC3D_1ms.json");
+    let atom = Arc::new(Atom::of(&request).unwrap().0);
+    let scene = Arc::new(Scene::of(&request, &atom).unwrap().0);
+    let tweezer = Arc::new(Tweezer::of(scene.clone(), atom.clone()).unwrap().0);
+    let g = (0..GROUND).max_by(|&a, &b| request.initial_density[(a, a)].re.total_cmp(&request.initial_density[(b, b)].re)).unwrap();
+    let samples = [[1.0, 1.0, 1.0], [-1.0, 1.0, 1.0], [1.0, -1.0, 1.0], [1.0, 1.0, -1.0]];
+    let t = std::time::Instant::now();
+    let (model, _) = Model::build(scene, atom, tweezer, Retained { states: (0..GROUND).collect() }, &samples, None, 3.0, &|_| 0.0).unwrap();
+    eprintln!("model {:.3} s, explicit {}", t.elapsed().as_secs_f64(), model.is_explicit());
+    profile_run(&model, Start { trajectory: 3, state: g, r: [0.05, 0.0, 0.0], kappa: [1.0, -1.0, 0.5] }, 0.4741346189956611, 3.0);
+}
+
+/// The explicit model of two-level-rest (P: every ground state and the cluster of F′ = 3, the seven states), one
+/// trajectory over 10 µs at τ = 0.078 µs, every section's time (`prof`). Run alone, pinned, single-threaded.
+#[cfg(feature = "prof")]
+#[test]
+#[ignore = "profile: run by name with --features prof"]
+fn profile_an_explicit_step() {
+    let request = testing::scene("two-level-rest");
+    let atom = Arc::new(Atom::of(&request).unwrap().0);
+    let scene = Arc::new(Scene::of(&request, &atom).unwrap().0);
+    let tweezer = Arc::new(Tweezer::of(scene.clone(), atom.clone()).unwrap().0);
+    // The excited state and ground state the probe (the co-rotating coupling of beam 1) joins most strongly.
+    let g = (0..GROUND).max_by(|&a, &b| request.initial_density[(a, a)].re.total_cmp(&request.initial_density[(b, b)].re)).unwrap();
+    let probe = scene.couplings().iter().find(|c| c.beam != request.trap_beam && !c.counter).unwrap();
+    let e = (GROUND..32).max_by(|&a, &b| probe.matrix[(a, g)].abs().total_cmp(&probe.matrix[(b, g)].abs())).unwrap();
+    eprintln!("probe beam {}: excited {e}, ground {g}", probe.beam);
+    let cluster = atom.clusters.iter().find(|c| c.states.contains(&e)).unwrap();
+    let mut states: Vec<usize> = (0..GROUND).collect();
+    states.extend(&cluster.states);
+    states.sort();
+    let samples = [[0.1, 0.1, 0.1], [-0.1, 0.1, 0.1], [0.1, -0.1, 0.1], [0.1, 0.1, -0.1]];
+    let t = std::time::Instant::now();
+    let (model, _) = Model::build(scene, atom, tweezer, Retained { states }, &samples, None, 10.0, &|_| 0.0).unwrap();
+    eprintln!("model {:.3} s, explicit {}", t.elapsed().as_secs_f64(), model.is_explicit());
+    let node = model.node(&[0.01, 0.0, 0.0], &[0.1, 0.0, 0.0], 0.0).unwrap();
+    let n = node.dimension();
+    eprintln!("n {n}, beats {:?}", node.beats());
+    eprintln!("diag {:?}", (0..n).map(|p| node.generator(0)[p * n + p]).map(|c| (c.re, c.im)).collect::<Vec<_>>());
+    crate::prof::take();
+    let trajectory = Trajectory { start: Start { trajectory: 0, state: g, r: [0.01, 0.0, 0.0], kappa: [0.1, 0.0, 0.0] }, seed: 1, lattice: 0.156, end: 10.0, spacing: 0.5 };
+    let t = std::time::Instant::now();
+    let outcome = trajectory.run(&model, 0.078, &[10.0], &Reads::default());
+    let total = t.elapsed().as_secs_f64();
+    eprintln!("run {total:.3} s, {} steps, {} jumps, fate {:?}, work {:.3e}", outcome.steps, outcome.jumps, outcome.fate, outcome.work.0);
+    let mut table = crate::prof::take();
+    table.sort_by(|a, b| b.1.total_cmp(&a.1));
+    for (name, s, calls) in table {
+        eprintln!("{name:42} {:9.2} ms  {:6.1} %  {calls:8} calls  {:8.1} µs/call", s * 1e3, 100.0 * s / total, s / calls as f64 * 1e6);
+    }
+}
