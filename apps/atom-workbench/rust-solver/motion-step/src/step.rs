@@ -304,7 +304,7 @@ impl Step {
         let mut work = 0.0;
         // A: the reference and the half flow.
         let _pr = crate::prof::section("reference");
-        let (reference, (rh, kh), w) = Reference::at(&|p| ctx.potential(p), &state.r, &state.kappa, half, hm).map_err(|e| refuse(e, 0.0))?;
+        let (reference, (rh, kh), w) = Reference::at(&|p| ctx.potential(p), &state.r, &state.kappa, half, hm).map_err(|(e, spent)| refuse(e, spent.0))?;
         work += w.0;
         drop(_pr);
         let mid = node_at(model, &rh, &kh, tm).map_err(StepError::Failed)?;

@@ -89,3 +89,11 @@ fn the_middle_is_a_fixed_point_of_the_half_flow() {
         assert!((reference.p[a] - rh[a]).abs() < 1e-12);
     }
 }
+
+#[test]
+fn a_refused_middle_hands_back_the_work_it_spent() {
+    // A gradient that is no number: the first round's reach is none, refused with that round's work.
+    let q = |_: &Vec3| (Quadratic { value: 0.0, gradient: [f64::NAN, 0.0, 0.0], hessian: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] }, Work(5.0));
+    let Err((reason, spent)) = Reference::at(&q, &[0.0; 3], &[0.0; 3], 0.1, 1.0) else { panic!("refused") };
+    assert!(reason.contains("not a number") && spent.0 > 5.0, "{reason} {spent:?}");
+}
