@@ -818,6 +818,10 @@ fn fold_point_table_road_pgc3d() {
             }
             let shift = a.deviation()[0] - b.deviation()[0];
             worst_diff = worst_diff.max(diff);
+            if shift > worst_shift {
+                let (class, num, den) = super::point::SHIFTED.with(|c| c.get());
+                eprintln!("TABLE largest so far at r {r:?} κ {kappa:?}: booked {shift:.4e}; its largest term class {class}, numerator {num:.4e}, denominator {den:.4e}");
+            }
             worst_shift = worst_shift.max(shift);
             worst_ratio = worst_ratio.max(diff / shift.max(f64::MIN_POSITIVE));
             if i == 1 {
