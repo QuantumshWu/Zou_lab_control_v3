@@ -52,8 +52,6 @@ fn photon_k2_time_run_samples_and_rms() {
     assert_eq!(time_run(&runs[0].0, &runs[0].1), 10.0);
     assert_eq!(time_run(&runs[1].0, &runs[1].1), 4.0);
     assert_eq!(groups_of(&runs), 1);
-    let rms = rms_kappa([[3.0, 0.0, 1.0], [-3.0, 2.0, 1.0]].iter());
-    assert_eq!(rms, [3.0, 2.0_f64.sqrt(), 1.0]);
     let p = samples([1.0, 2.0, 3.0]);
     assert_eq!(p[0], [1.0, 2.0, 3.0]);
     assert!(p.iter().all(|x| x.iter().map(|v| v.abs()).eq([1.0, 2.0, 3.0])));

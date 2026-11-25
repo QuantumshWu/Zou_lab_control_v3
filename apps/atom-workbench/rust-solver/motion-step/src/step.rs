@@ -21,7 +21,7 @@ use crate::quadrature::lay;
 use crate::reference::Reference;
 use motion_atom::{Depths, Quadratic, GROUND};
 use motion_core::{Herm, Mat, Purpose, Stream, Vec3, Work, C64, COMPLEX, ELEMENTARY};
-use motion_model::{Model, Node};
+use motion_model::{Model, Node, Walked};
 
 /// The scheme's own refusal of a step (spec §9): the step is halved; refused down to the time's round-off, the
 /// trajectory fails.
@@ -129,11 +129,8 @@ pub(crate) struct Stepped {
     pub photons: Vec<f64>,
     /// The fast part's account times τ (µs): the map's error and the white-noise approximation's (ν/κ_F,min)².
     pub fast_account: (f64, f64),
-    /// The least tweezer intensity share s over the step's nodes.
-    pub least_intensity: f64,
-    /// The step's nodes' Σ κ_a² per lab axis and their count (the walked range, `13_node.md` §2.3).
-    pub walked_k2: [f64; 3],
-    pub walked_nodes: u64,
+    /// The step's nodes noted (`Walked::note`: each node's κ and tweezer intensity share s; `13_node.md` §2.3).
+    pub walked: Walked,
     /// The hazard λ (1/µs) of the start state at the middle node, and one jump's counted work there (`probe_step`'s
     /// jump power λ·w).
     pub hazard: f64,
@@ -391,17 +388,20 @@ impl Step {
         let hazard_work = (nodes.len() * slots) as f64 * COMPLEX * (n * n + n) as f64 + 2.0 * slots as f64 * ELEMENTARY;
         let (intensity, w) = model.scene().light().intensity_share(&rh);
         work += w.0 + hazard_work;
-        // The least tweezer intensity share over the step's nodes (the run's `Outcome::least_intensity`).
-        let mut least_intensity = intensity;
-        let walked_nodes = nodes.len() as u64;
-        let walked_k2: [f64; 3] = std::array::from_fn(|a| walked_nodes as f64 * kh[a] * kh[a]);
-        if let Some((minus, plus)) = &ends {
-            for node in [minus, plus] {
-                let (s, w) = model.scene().light().intensity_share(&node.r);
-                work += w.0;
-                least_intensity = least_intensity.min(s);
-            }
+        // The step's nodes noted for the walked range (the run's `Outcome::walked`): each its κ and its s.
+        let mut walked = Walked::default();
+        if let Some((minus, _)) = &ends {
+            let (s, w) = model.scene().light().intensity_share(&minus.r);
+            work += w.0 + 7.0;
+            walked.note(&minus.kappa, s);
         }
+        walked.note(&mid.kappa, intensity);
+        if let Some((_, plus)) = &ends {
+            let (s, w) = model.scene().light().intensity_share(&plus.r);
+            work += w.0 + 7.0;
+            walked.note(&plus.kappa, s);
+        }
+        work += 7.0;
         let split = model.split();
         let certificate = split.split.then(|| (model.reach(), split.kappa_split.as_slice()));
         let start_hazard = hazard(&x0, 0.0);
@@ -415,7 +415,7 @@ impl Step {
             + 12.0 * n as f64
             + 2.0 * ELEMENTARY;
         if !resolved(ctx.limit, certificate, start_hazard, intensity, &kh) {
-            return Ok(Stepped { deviation: (0.0, 0.0), unresolved: true, lost: None, readings: Vec::new(), photons: Vec::new(), fast_account: (0.0, 0.0), least_intensity, walked_k2, walked_nodes, hazard: start_hazard, jump_work, path: None, work: Work(work) });
+            return Ok(Stepped { deviation: (0.0, 0.0), unresolved: true, lost: None, readings: Vec::new(), photons: Vec::new(), fast_account: (0.0, 0.0), walked, hazard: start_hazard, jump_work, path: None, work: Work(work) });
         }
         // B: Ĥ₀ with the Doppler diagonal, D's terms.
         let mut g0 = matrix(n, mid.generator(0));
@@ -714,7 +714,7 @@ impl Step {
                             *state = State { t, r: rh, kappa: at_jump, psi: to_psi(&x_a, j.u), jumps: state.jumps, log_norm: 0.0 };
                             // The step before the jump on the reference flow alone (the windows and readings take it).
                             let path = Path { reference, t0, tau, r0: r_start, kappa0: kappa_start, drive: [0.0; 3], factor: [[0.0; 3]; 3], increment: [0.0; 3], moment: [0.0; 3], hbar_over_mass: hm };
-                            return Ok(Stepped { deviation: deviation(&nodes, tau), unresolved: false, lost: Some(t), readings, photons, fast_account: (0.0, 0.0), least_intensity, walked_k2, walked_nodes, hazard: start_hazard, jump_work, path: Some(path), work: Work(work) });
+                            return Ok(Stepped { deviation: deviation(&nodes, tau), unresolved: false, lost: Some(t), readings, photons, fast_account: (0.0, 0.0), walked, hazard: start_hazard, jump_work, path: Some(path), work: Work(work) });
                         }
                     }
                 }
@@ -800,7 +800,7 @@ impl Step {
         };
         *state = State { t: t0 + tau, r: r1, kappa: k1, psi: psi.iter().map(|c| c.scale(scale)).collect(), jumps: state.jumps, log_norm: law_a };
         work += n as f64 * (ELEMENTARY + 2.0 * COMPLEX);
-        Ok(Stepped { deviation: deviation(&nodes, tau), unresolved: false, lost: None, readings, photons, fast_account, least_intensity, walked_k2, walked_nodes, hazard: start_hazard, jump_work, path: Some(path), work: Work(work) })
+        Ok(Stepped { deviation: deviation(&nodes, tau), unresolved: false, lost: None, readings, photons, fast_account, walked, hazard: start_hazard, jump_work, path: Some(path), work: Work(work) })
     }
 }
 
