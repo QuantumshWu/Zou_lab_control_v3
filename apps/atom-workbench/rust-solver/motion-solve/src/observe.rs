@@ -20,7 +20,7 @@
 use crate::setup::Setup;
 use motion_atom::Trap;
 use motion_core::units::GROUP;
-use motion_core::{Vec3, Work};
+use motion_core::Work;
 use motion_stats::{estimate, shape_degree, AxisWindow, Context, Observation, Outputs, Status};
 use motion_step::{Fate, Outcome, Reads, Reading, Trajectory, Window};
 use std::f64::consts::PI;
@@ -201,13 +201,6 @@ pub(crate) fn time_run(trajectory: &Trajectory, outcome: &Outcome) -> f64 {
         Fate::Held => trajectory.end,
         Fate::Lost { t } | Fate::Unresolved { t } | Fate::Failed { t, .. } => t,
     }
-}
-
-/// The four sample points of the tables: the three components together, the four independent sign choices
-/// (`13_node.md` §2.3).
-pub(crate) fn samples(rms: Vec3) -> [Vec3; 4] {
-    let [x, y, z] = rms;
-    [[x, y, z], [x, y, -z], [x, -y, z], [-x, y, z]]
 }
 
 #[cfg(test)]

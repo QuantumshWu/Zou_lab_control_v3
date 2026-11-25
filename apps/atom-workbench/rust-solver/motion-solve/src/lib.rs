@@ -34,10 +34,10 @@ pub use scout::Ladder;
 use messages::{Clock, Outbox};
 use motion_atom::Request;
 use motion_core::units::SEED;
-use motion_model::{nodes_made, Class, Model, Node, Retained};
+use motion_model::{nodes_made, Model, Node, Retained};
 use motion_select::{paths, recheck, select, Chain, Choice, Judgement};
 use motion_step::{Fate, Outcome, Trajectory};
-use observe::{samples, Schedule};
+use observe::Schedule;
 use result::{assemble, notes, Assembly};
 use runs::Runner;
 use setup::Setup;
@@ -100,10 +100,10 @@ fn key(request: &Request) -> String {
 }
 
 /// τ_mem of a node for the split's second-order prior (`12_structure_fold.md` §6.4, PLAN_FINAL l.297): the
-/// selection's own construction at a node at hand, `paths::memory_at` on the structure's blocks and the photon classes
-/// `Model::build` hands in -- one construction, not a second (the audit of 2026-11-25, item 26).
-fn memory(node: &Node, blocks: &[Vec<usize>], classes: &[Class], hbar_over_mass: f64) -> f64 {
-    paths::memory_at(node.clone(), blocks, classes, hbar_over_mass)
+/// selection's own construction at a node at hand, `paths::memory_at` on the structure's blocks `Model::build` hands
+/// in -- one construction, not a second (the audit of 2026-11-25, item 26).
+fn memory(node: &Node, blocks: &[Vec<usize>], hbar_over_mass: f64) -> f64 {
+    paths::memory_at(node, blocks, hbar_over_mass)
 }
 
 /// The milliseconds since an instant (the run record's stage times; decides nothing).
@@ -128,7 +128,7 @@ fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution, String> {
     let chain = Chain::of(&setup.atom);
     let duration = *request.times_us.last().unwrap();
     let build = |p: &Retained, errors: Option<&[(f64, f64, bool)]>| -> Result<Model, String> {
-        let at = |node: &Node, blocks: &[Vec<usize>], classes: &[Class]| memory(node, blocks, classes, setup.hbar_over_mass);
+        let at = |node: &Node, blocks: &[Vec<usize>]| memory(node, blocks, setup.hbar_over_mass);
         Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), p.clone(), errors, duration, &at).map(|(m, _)| m)
     };
 
@@ -157,16 +157,12 @@ fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution, String> {
     refuse_if_all_failed(&scouted.runs, &schedule)?;
     record.stage_times_ms.push(("侦察".into(), ms(t0)));
     record.stage_work.push(("侦察".into(), scout_work.0));
-    // The tables are bought on the scout's walked nodes (`Scouted::walked`, reduced in trajectory order; 13 §2.3):
-    // their root-mean-square momenta the four samples, their least s the low end.
-    let walked = samples(scouted.walked.rms());
-    let low = if scouted.walked.nodes > 0 { scouted.walked.least_s } else { f64::INFINITY };
-    // A model with its tables bought on the scout's walk, once; none where the walk never left the focus (low ≥ 1).
-    // TODO(Model::buy): `model.buy(&scouted.walked)` (13 §2.4, `&self`, a write-once cell) once it reaches int.
+    // The tables are bought on the scout's walked nodes (`Scouted::walked`, reduced in trajectory order; 13 §2.3,
+    // §2.4), once per model that runs trajectories, between batches; where they cannot be bought the model keeps the
+    // point fold (`Model::buy`).
+    let walked = scouted.walked.clone();
     let tabled = |mut model: Model| -> Result<Model, String> {
-        if low < 1.0 {
-            model.buy_tables(&walked, low)?;
-        }
+        model.buy(&walked)?;
         Ok(model)
     };
     // G buys after the scout and keeps them (18 §2); the scout's trajectories ran before, on the point fold, so their
@@ -177,7 +173,7 @@ fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution, String> {
     let mut exclude: Vec<Retained> = Vec::new();
     let mut top_up = scout::ScoutTopUp { runner: &runner, model: &g_bought, done: 0 };
     let scout_runs = scouted.runs.clone();
-    let mut scout_walks = walks::Replays { runner: &runner, model: &g_bought, before: Some(&scout_model), ladder: &ladder, runs: &scout_runs };
+    let mut scout_walks = walks::Replays { runner: &runner, model: &g_bought, before: Some(&scout_model), ladder: &ladder, runs: &scout_runs, walked: &walked };
     let floors = walks::floors(&scouted.runs, &schedule, setup.hbar_over_mass);
     let (choice, model, settled) = loop {
         let t1 = Instant::now();
@@ -185,8 +181,8 @@ fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution, String> {
             (Some(c), true) => c.clone(),
             _ => {
                 outbox.restage(Stage::Select);
-                // The selection's candidates walk the paths on the point fold and buy no tables (18 §2).
-                // TODO(Model::buy): the candidates that run a short scout buy, before it, in `Walks::scout_cost`.
+                // The selection's candidates walk the paths on the point fold and buy no tables (18 §2); one
+                // that runs a short scout buys on its copy first (`Walks::scout_cost`).
                 let candidate = |p: &Retained| build(p, None);
                 let (choice, w) = select(&mut scouted, &chain, &exclude, &candidate, &mut top_up, &mut scout_walks, &floors)?;
                 record.stage_work.push(("选态".into(), w.0));
@@ -206,7 +202,7 @@ fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution, String> {
         let (settled, w) = pilot::pilot(&runner, &model, is_g, &ladder, &scouted, &choice, &mut outbox)?;
         record.stage_times_ms.push(("先导".into(), ms(t2)));
         record.stage_work.push(("先导".into(), w.0));
-        let pilot_walks = walks::Replays { runner: &runner, model: &model, before: None, ladder: &ladder, runs: &settled.runs };
+        let pilot_walks = walks::Replays { runner: &runner, model: &model, before: None, ladder: &ladder, runs: &settled.runs, walked: &walked };
         let (rechecked, w) = recheck(&choice, &settled.runs, &pilot_walks)?;
         if rechecked.done {
             record.stage_work.push(("复判".into(), w.0));

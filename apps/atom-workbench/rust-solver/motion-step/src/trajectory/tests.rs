@@ -10,7 +10,7 @@ fn model(name: &str) -> Model {
     let scene = Arc::new(Scene::of(&request, &atom).unwrap().0);
     let tweezer = Arc::new(Tweezer::of(scene.clone(), atom.clone()).unwrap().0);
     let p = Retained { states: (0..GROUND).collect() };
-    Model::build(scene, atom, tweezer, p, None, 2.0, &|_, _, _| 0.0).unwrap().0
+    Model::build(scene, atom, tweezer, p, None, 2.0, &|_, _| 0.0).unwrap().0
 }
 
 fn trajectory() -> Trajectory {
@@ -132,7 +132,7 @@ fn profile_pgc3d() {
     let tweezer = Arc::new(Tweezer::of(scene.clone(), atom.clone()).unwrap().0);
     let g = (0..GROUND).max_by(|&a, &b| request.initial_density[(a, a)].re.total_cmp(&request.initial_density[(b, b)].re)).unwrap();
     let t = std::time::Instant::now();
-    let (model, _) = Model::build(scene, atom, tweezer, Retained { states: (0..GROUND).collect() }, None, 3.0, &|_, _, _| 0.0).unwrap();
+    let (model, _) = Model::build(scene, atom, tweezer, Retained { states: (0..GROUND).collect() }, None, 3.0, &|_, _| 0.0).unwrap();
     eprintln!("model {:.3} s, explicit {}", t.elapsed().as_secs_f64(), model.is_explicit());
     profile_run(&model, Start { trajectory: 3, state: g, r: [0.05, 0.0, 0.0], kappa: [1.0, -1.0, 0.5] }, 0.4741346189956611, 3.0);
 }
@@ -157,7 +157,7 @@ fn profile_an_explicit_step() {
     states.extend(&cluster.states);
     states.sort();
     let t = std::time::Instant::now();
-    let (model, _) = Model::build(scene, atom, tweezer, Retained { states }, None, 10.0, &|_, _, _| 0.0).unwrap();
+    let (model, _) = Model::build(scene, atom, tweezer, Retained { states }, None, 10.0, &|_, _| 0.0).unwrap();
     eprintln!("model {:.3} s, explicit {}", t.elapsed().as_secs_f64(), model.is_explicit());
     let node = model.node([0.01, 0.0, 0.0], [0.1, 0.0, 0.0], 0.0, motion_model::Making::default()).unwrap();
     let n = node.dimension();
@@ -189,7 +189,7 @@ fn profile_r1_tweezer() {
     let scene = Arc::new(Scene::of(&request, &atom).unwrap().0);
     let tweezer = Arc::new(Tweezer::of(scene.clone(), atom.clone()).unwrap().0);
     let g = (0..GROUND).max_by(|&a, &b| request.initial_density[(a, a)].re.total_cmp(&request.initial_density[(b, b)].re)).unwrap();
-    let (model, _) = Model::build(scene, atom, tweezer, Retained { states: (0..GROUND).collect() }, None, 20.0, &|_, _, _| 0.0).unwrap();
+    let (model, _) = Model::build(scene, atom, tweezer, Retained { states: (0..GROUND).collect() }, None, 20.0, &|_, _| 0.0).unwrap();
     let start = Start { trajectory: 3, state: g, r: [0.05, 0.0, 0.0], kappa: [1.0, -1.0, 0.5] };
     profile_run(&model, start, 0.5, 20.0);
     profile_run(&model, start, 520.9571372219456, 20.0);
