@@ -12,6 +12,7 @@
 
 mod general;
 mod hermitian;
+mod kappa;
 #[cfg(test)]
 mod reference;
 
@@ -41,7 +42,8 @@ pub struct Eig {
     pub left: Mat,
     /// Per eigenvalue its condition number ‖w_k‖·‖v_k‖/|w_k†v_k|.
     pub cond: Vec<f64>,
-    /// The whole set's κ₂(V) = ‖V‖₂‖V⁻¹‖₂; NaN from `eig_no_kappa`, which does not compute it.
+    /// A strict upper bound of the whole set's κ₂(V) = ‖V‖₂‖V⁻¹‖₂ (every rounding counted, the LU inverse's error
+    /// included; spec §3.3a), ∞ where ‖WV − I‖₂ may reach 1; NaN from `eig_no_kappa`, which does not compute it.
     pub kappa2: f64,
 }
 
@@ -72,16 +74,15 @@ pub fn eigh(a: &Mat) -> Result<(Eigh, Work), EigError> {
 
 /// The general complex eigen-decomposition of A (spec §3.2). Owner: "本征分解". Precondition: A square. Guarantee:
 /// ‖AV − VΛ‖ ≤ n·u·‖A‖, W·V = I to n·u·κ₂; `EigError` past 30n QR iterations or where V is not a basis. Work: the
-/// Hessenberg reduction, the QR sweeps, the back substitution, the LU inverse and the 2-norms of κ₂, counted as they
-/// run.
+/// Hessenberg reduction, the QR sweeps, the back substitution, the LU inverse and κ₂'s bound, counted as they run.
 pub fn eig(a: &Mat) -> Result<(Eig, Work), EigError> {
     general::eig(a, true)
 }
 
 /// `eig` without κ₂: the same decomposition (λ, V, W = V⁻¹, each value's condition) by the same implementation, its
-/// `kappa2` NaN -- for the callers no one reads κ₂ of (its two 2-norms, A†A products and Hermitian decompositions,
-/// are about a third of `eig`'s work at n = 34). Precondition, guarantee: as `eig` but κ₂. Work: `eig`'s less the
-/// two 2-norms.
+/// `kappa2` NaN -- for the callers no one reads κ₂ of (its bound, three n³ products and the power iterations, is
+/// about a quarter of `eig`'s work at n = 34). Precondition, guarantee: as `eig` but κ₂. Work: `eig`'s less κ₂'s
+/// bound.
 pub fn eig_no_kappa(a: &Mat) -> Result<(Eig, Work), EigError> {
     general::eig(a, false)
 }

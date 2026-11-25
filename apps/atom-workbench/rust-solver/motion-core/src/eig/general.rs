@@ -11,7 +11,7 @@
 //!    - past 30n iterations in all: `EigError`.
 //! 3. T's right eigenvectors by back substitution upwards (LAPACK ztrevc): x_k = 1, x_j = −Σ_{l>j} t_jl x_l/(t_jj − t_kk),
 //!    a denominator below max(ε·|t_kk|, the safe minimum's scale) taken at it; V = Q·X, its columns of unit 2-norm.
-//! 4. W = V⁻¹ by LU; the conditions ‖w_k‖‖v_k‖/|w_k v_k| and κ₂ = ‖V‖₂‖W‖₂ (exact 2-norms).
+//! 4. W = V⁻¹ by LU; the conditions ‖w_k‖‖v_k‖/|w_k v_k| and κ₂ = ‖V‖₂‖V⁻¹‖₂ as a strict upper bound (`kappa`).
 //!
 //! **The working memory** (`EigScratch`; the prototype's `Eigen::decompose` on buffers of its own 【原型 t:linalg.rs
 //! l.989–1053】【判定 第十四轮】): H row by row, Q column by column (a column's numbers side by side, as the rotations
@@ -189,11 +189,9 @@ pub fn eig_in(a: &Mat, options: EigOptions, scratch: &mut EigScratch, out: &mut 
     }
     out.kappa2 = f64::NAN;
     if options.kappa {
-        let (vn, w) = out.right.norm2()?;
+        let (kappa, w, _) = super::kappa::kappa2_up(&out.right, &out.left);
         work += w;
-        let (wn, w) = out.left.norm2()?;
-        work += w;
-        out.kappa2 = vn * wn;
+        out.kappa2 = kappa;
     }
     Ok(work)
 }

@@ -284,3 +284,110 @@ fn eig_in_about_the_centre_is_the_shift_by_hand() {
         assert_eq!(bits(e), bits(&one));
     }
 }
+
+/// κ₂'s bound where κ₂ is known in closed form: V = [[1, b], [0, 1]] (b exact), Ŵ = V⁻¹ = [[1, −b], [0, 1]] exactly,
+/// κ₂ = σ_max/σ_min = σ_max² = ((√(b² + 4) + |b|)/2)² (det V = 1). G = VᵀV is non-negative, so |G| = G and the bound
+/// is the tightest it gets: it must stand above κ₂ (by the counted rounding, a few tens of u) and within 1e-12 of it
+/// but for the inverse check's rounding, about 3u·κ₂.
+/// A Ŵ off the inverse by 1e-6/(1 + b) (‖ŴV − I‖ about 1e-6) still bounds the true κ₂ (the inverse's error enters); a Ŵ off by 1 gives ∞.
+#[test]
+fn kappa2_bound_holds_where_kappa_is_known() {
+    for b in [0.0, 2f64.powi(-20), 1.0, 3.0, 1000.0, 2f64.powi(20)] {
+        let v = Mat { rows: 2, cols: 2, data: vec![C64::ONE, C64::real(b), C64::ZERO, C64::ONE] };
+        let w = Mat { rows: 2, cols: 2, data: vec![C64::ONE, C64::real(-b), C64::ZERO, C64::ONE] };
+        let s = ((b * b + 4.0).sqrt() + b) / 2.0;
+        let exact = s * s;
+        let (bound, _, steps) = super::kappa::kappa2_up(&v, &w);
+        println!("b {b:e}: κ₂ {exact:.17e}, bound {bound:.17e}, bound/κ₂ − 1 = {:.2e} ({:.1} u), steps {steps:?}", bound / exact - 1.0, (bound / exact - 1.0) / UNIT_ROUNDOFF);
+        // Above by the counted rounding; within 1e-12 but for ŴV's own rounding, γ₃‖|Ŵ||V|‖ ≈ 3u·κ₂ (the check of
+        // the inverse cannot know ŴV − I is exactly 0 here).
+        assert!(bound >= exact * (1.0 + 4.0 * UNIT_ROUNDOFF) && bound <= exact * (1.0 + 1e-12) * (1.0 + 8.0 * UNIT_ROUNDOFF * exact), "b {b}: {bound} against {exact}");
+        let mut off = w.clone();
+        off.data[1] = off.data[1] + C64::real(1e-6 / (1.0 + b));
+        let (bound, _, _) = super::kappa::kappa2_up(&v, &off);
+        assert!(bound >= exact && bound <= exact * (1.0 + 1e-5) * (1.0 + 8.0 * UNIT_ROUNDOFF * exact), "b {b}: Ŵ off by 1e-6/(1 + b): {bound} against {exact}");
+        off.data[0] = off.data[0] + C64::ONE;
+        assert_eq!(super::kappa::kappa2_up(&v, &off).0, f64::INFINITY);
+    }
+    // A diagonal matrix: V = I, Ŵ = I, κ₂ = 1.
+    let mut d = Mat::zeros(6, 6);
+    for i in 0..6 {
+        d[(i, i)] = C64::new(i as f64, 0.5 * i as f64);
+    }
+    let (e, _) = eig(&d).unwrap();
+    assert!(e.kappa2 >= 1.0 && e.kappa2 <= 1.0 + 1e-13, "{}", e.kappa2);
+}
+
+/// The test's κ₂ of V by the 2-norms (A†A's largest eigenvalue, `Mat::norm2`) of V and of Ŵ refined by one Newton
+/// step Ŵ(2I − VŴ) (its error then of the order of the square of Ŵ's), the residual's ‖ŴV − I‖_F bracketing the true
+/// ‖V⁻¹‖₂ ∈ ‖Ŵ‖₂·[1/(1 + ε), 1/(1 − ε)]: the bracket's upper end, and its relative width.
+fn kappa2_reference(v: &Mat, w: &Mat) -> (f64, f64) {
+    let n = v.rows;
+    let (vw, _) = Mat::mul(v, w);
+    let mut two = Mat::zeros(n, n);
+    for i in 0..n {
+        for j in 0..n {
+            two[(i, j)] = if i == j { C64::real(2.0) } else { C64::ZERO } - vw[(i, j)];
+        }
+    }
+    let (refined, _) = Mat::mul(w, &two);
+    let (e, _) = Mat::mul(&refined, v);
+    let eps = (0..n).flat_map(|i| (0..n).map(move |j| (i, j))).map(|(i, j)| (e[(i, j)] - if i == j { C64::ONE } else { C64::ZERO }).norm_sqr()).sum::<f64>().sqrt();
+    let k = norm2(v) * norm2(&refined);
+    (k / (1.0 - eps), 2.0 * eps)
+}
+
+/// κ₂'s bound against the reference (`kappa2_reference`) at the timed sizes, on random matrices (V far from unitary)
+/// and on near-Hermitian ones (H + 10⁻³·R: V near unitary, the tight case): the bound ≥ the reference's upper end;
+/// the ratio bound/κ₂ and the power iterations' steps printed (run with --nocapture to read them).
+#[test]
+fn kappa2_bound_is_above_the_reference_kappa() {
+    for n in SIZES {
+        for (kind, a) in [("random", random(n, n, 700 + n as u64)), ("near-Hermitian", {
+            let mut h = hermitian(n, 800 + n as u64);
+            let r = random(n, n, 900 + n as u64);
+            for (x, y) in h.data.iter_mut().zip(&r.data) {
+                *x = *x + y.scale(1e-3);
+            }
+            h
+        })] {
+            let (e, _) = eig(&a).unwrap();
+            let (_, _, steps) = super::kappa::kappa2_up(&e.right, &e.left);
+            let (reference, width) = kappa2_reference(&e.right, &e.left);
+            println!("n {n:2} {kind:14}: κ₂ {reference:.6e} (bracket {width:.1e}), bound {:.6e}, bound/κ₂ {:.4}, steps {steps:?}", e.kappa2, e.kappa2 / reference);
+            assert!(width < 1e-10, "n {n} {kind}: the reference's bracket {width:e}");
+            assert!(e.kappa2 >= reference, "n {n} {kind}: bound {} below κ₂ {reference}", e.kappa2);
+        }
+    }
+}
+
+/// µs per call of `eig` with κ₂: before round 14 (`reference`), at round 14 (`eig_no_kappa` and the two 2-norms, A†A's
+/// eigenvalues) and with the bound, per timed size (a measurement, ignored; run by name with --release --nocapture).
+#[test]
+#[ignore = "a measurement, run by name"]
+fn kappa2_timing() {
+    for n in SIZES {
+        let a = random(n, n, 500 + n as u64);
+        let reps = (1_000_000 / (n * n * n)).max(20);
+        let t_old = least_us(reps, &mut || {
+            std::hint::black_box(super::reference::eig(&a, true).unwrap());
+        });
+        let t_bare = least_us(reps, &mut || {
+            std::hint::black_box(eig_no_kappa(&a).unwrap());
+        });
+        // Round 14's eig with κ₂: the decomposition and the two 2-norms.
+        let t_norms = least_us(reps, &mut || {
+            let (e, _) = eig_no_kappa(&a).unwrap();
+            std::hint::black_box(e.right.norm2().unwrap().0 * e.left.norm2().unwrap().0);
+        });
+        let t_new = least_us(reps, &mut || {
+            std::hint::black_box(eig(&a).unwrap());
+        });
+        let (old, _) = super::reference::eig(&a, true).unwrap();
+        let (new, _) = eig(&a).unwrap();
+        println!(
+            "n {n:2}: eig with κ₂ before round 14 {t_old:8.2} µs, round 14 (2-norms) {t_norms:8.2} µs, the bound {t_new:8.2} µs (without κ₂ {t_bare:8.2} µs); κ₂ {:.6e} → bound {:.6e}",
+            old.kappa2, new.kappa2
+        );
+    }
+}
