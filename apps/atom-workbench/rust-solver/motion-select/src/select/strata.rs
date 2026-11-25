@@ -78,7 +78,7 @@ pub(crate) fn draw(
     if windows.is_empty() {
         windows.push((0.0, length));
     }
-    Ok(Paths { set, spacing: h, length, windows, run })
+    Ok(Paths { set, spacing: h, length, windows, run, substeps: 1 })
 }
 
 /// One path of a walk (spec §9–§10).
@@ -118,6 +118,44 @@ fn path(run: &(Trajectory, Outcome), model: &Model, walks: &dyn Walks, weight: f
         history,
         lost_at: lost_at(outcome),
     })
+}
+
+/// The paths at the node spacing h and V's sub-steps `substeps` (the probe's, `select::probe_spacing`): a node every h
+/// from each path's start to its length, its state by the walk's replay (`Walks::state_at`, any time on the walk), the
+/// windows as they were. Precondition: every path's walk among `runs`. Work: none counted here (the replays are the
+/// solve's).
+pub(crate) fn at_spacing(paths: &Paths, runs: &[(Trajectory, Outcome)], walks: &dyn Walks, h: f64, substeps: usize) -> Result<Paths, String> {
+    let mut out = paths.clone();
+    for p in out.set.paths.iter_mut() {
+        let run = runs.iter().find(|(t, _)| t.start.trajectory == p.walk).ok_or("a path's walk is not among the runs")?;
+        let end = p.nodes.last().map_or(p.start, |n| n.0);
+        let mut nodes = Vec::new();
+        let mut k = 0usize;
+        loop {
+            let t = p.start + h * k as f64;
+            if t > end + motion_core::units::rounding(1) * end.abs().max(1.0) {
+                break;
+            }
+            // The path's last node is its walk's own reading; a time within the round-off of it reads that node.
+            let near_end = (end - t).abs() <= motion_core::units::rounding(4) * end.abs().max(1.0);
+            if near_end {
+                if let Some(&last) = p.nodes.last() {
+                    nodes.push(last);
+                }
+                break;
+            }
+            let s = walks.state_at(run, t)?;
+            if !s.held {
+                break;
+            }
+            nodes.push((s.t, s.r, s.kappa));
+            k += 1;
+        }
+        p.nodes = nodes;
+    }
+    out.spacing = h;
+    out.substeps = substeps;
+    Ok(out)
 }
 
 /// The paths with h halved (spec §11: where e_nodes decides a verdict and its 4h check is not asymptotic): a node at

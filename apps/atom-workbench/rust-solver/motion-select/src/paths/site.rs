@@ -5,7 +5,7 @@
 //! does not separate or its slow cells cost more (F12); what the scan does not read is let go here (F13: `Site`
 //! holds only §9.7's list).
 
-use super::cell::{cell_of, cells, Cell};
+use super::cell::{cells, Cell};
 use super::lab::{self, Lab};
 use super::parts::{sub, sum};
 use motion_atom::GROUND;
@@ -31,12 +31,15 @@ pub(crate) fn stride(v: usize) -> usize {
     }
 }
 
-/// A variant's sub-steps a cell (V_F twice V's).
-pub(crate) fn substeps(v: usize) -> usize {
-    if v == VF {
-        2
-    } else {
-        1
+/// A variant's sub-steps a half cell, V's being `base` (doubled while e_steps asks, §9.5).
+pub(crate) fn substeps(v: usize, base: usize) -> usize {
+    // The sub-step as long as V's in every variant (the coordinator's ruling of 2026-11-25 on §9.4): V₂'s and V₄'s
+    // half cells are 2 and 4 times V's, so 2 and 4 sub-steps; V_F twice V's. e_nodes then reads the node spacing
+    // alone, e_steps the sub-steps alone.
+    base * match v {
+        V2 | VF => 2,
+        V4 => 4,
+        _ => 1,
     }
 }
 
@@ -457,24 +460,12 @@ fn slow(sector: &Sector, op: &DerivOp, op2: Option<&DerivOp>, p: &[usize], dual_
     work += w;
     let Some(e_k) = e_k.filter(|_| separated) else { return (Made::Unseparated, work) };
     fold.slim();
-    // F11: the cells, N's on F9's decomposition; the whole sector's where the slow ones cost more.
-    let mut cell_work = Work::default();
-    let cell = |g0: Option<&Mat>, work: &mut Work| -> Option<Cell> {
-        let made = match g0 {
-            Some(g0) => cells(g0, &l_tilde1, &l_tilde2),
-            None => cell_of(&e_k, &l_tilde1, &l_tilde2),
-        };
-        let (c, w) = made.ok()?;
-        *work += w;
-        Some(c)
-    };
-    let (Some(cv), Some(ca), Some(cn)) = (cell(Some(&lambda_z2), &mut cell_work), cell(Some(&lambda_lag), &mut cell_work), cell(None, &mut cell_work)) else {
-        return (Made::Unseparated, work + cell_work);
-    };
-    work += cell_work;
-    // The whole sector's one cell against the three slow ones: a cell's decomposition and products scale as k³.
-    let whole_estimate = cell_work.0 / 3.0 * (d as f64 / s as f64).powi(3);
-    if cell_work.0 > whole_estimate {
+    // F11: the three cells (each sub-step decomposes its own middle's generator, §9.5); the whole sector's one cell
+    // where the slow ones cost more: a sub-step's decomposition and products scale as k³, three slow cells of s against
+    // one of d.
+    let made = [cells(&lambda_z2, &l_tilde1, &l_tilde2), cells(&lambda_lag, &l_tilde1, &l_tilde2), cells(&fold.lambda, &l_tilde1, &l_tilde2)];
+    let [Ok((cv, _)), Ok((ca, _)), Ok((cn, _))] = made else { return (Made::Unseparated, work) };
+    if 3.0 * (s as f64).powi(3) > (d as f64).powi(3) {
         return (Made::Dearer, work);
     }
     let memory = riccati::memory(&e_k.values);
