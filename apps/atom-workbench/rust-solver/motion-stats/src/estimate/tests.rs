@@ -174,7 +174,6 @@ fn the_estimate_is_reproducible() {
 
 /// The normal's tail at z = 2 and its quantile, the χ² quantile against scipy, and the SE's lower end.
 #[test]
-#[ignore = "waits for motion-core::gamma_upper"]
 fn tails_through_the_incomplete_gamma() {
     assert!(close(normal_tail(2.0).0, 0.045_500_263_896_358_4, 1e-13));
     assert!(close(student_t_quantile(f64::INFINITY, 0.025), 1.959_963_984_540_054_5, 1e-13));

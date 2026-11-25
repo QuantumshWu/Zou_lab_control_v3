@@ -15,7 +15,6 @@ fn an_account_totals_in_quadrature() {
 /// interval alone exceeds the target but whose SE's lower end does not is no evidence. The flagged outputs ascend,
 /// each once; the totals are the a-priori parts where they take the most of their targets.
 #[test]
-#[ignore = "waits for motion-core::gamma_upper"]
 fn the_stop_and_the_flags_go_by_the_evidence() {
     // S = 2.1·se, its least about 1.4·se at 16 groups among few looks: S beyond the target, its least not.
     let unclear = look(1, Quantity::Loss, 0.0, 0.06, 0.05, 0.06 / 2.13);

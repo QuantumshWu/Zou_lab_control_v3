@@ -47,7 +47,6 @@ fn beam() -> Beam {
 /// The draws of a deep well (200 k_BT) hold the Boltzmann momenta: (ħ/m)⟨κ_a²⟩ = k_BT·s_a² (the Wigner scale) to
 /// the statistics of 4096 draws, every draw bound; the trajectories are numbered group·GROUP + member.
 #[test]
-#[ignore = "waits for motion-core::Stream, gamma_lower, gamma_upper, ln_gamma"]
 fn deep_well_draws_hold_the_boltzmann_momenta() {
     let well = beam();
     let t = 5.0;
@@ -77,7 +76,6 @@ fn deep_well_draws_hold_the_boltzmann_momenta() {
 
 /// A group is a pure function of (seed, group): the same twice, another group or seed another draw.
 #[test]
-#[ignore = "waits for motion-core::Stream, gamma_lower, gamma_upper, ln_gamma"]
 fn a_group_is_reproducible() {
     let well = beam();
     let components = [Component { state: 0, weight: 1.0, well: &well }];
@@ -89,7 +87,6 @@ fn a_group_is_reproducible() {
 
 /// The kept momenta against their defining integral by the midpoint rule, both branches (k below and above s + 1).
 #[test]
-#[ignore = "waits for motion-core::gamma_upper, ln_gamma"]
 fn the_kept_momenta_are_their_integral() {
     for (s, y, k) in [(1.5, 3.0, 1.0), (1.5, 6.0, 4.0), (2.5, 5.0, 4.5), (1.5, 1e-3, 1e-3)] {
         let steps = 200_000;
