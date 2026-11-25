@@ -131,6 +131,9 @@ pub struct Fold {
     pub c: f64,
     /// q̂ = ‖X₂ − X₁‖/‖X₁‖ (§7.4).
     pub q_hat: f64,
+    /// The map's k/k+1 error of X̃ = X_k, relative to it: |D_k|/(1 − max(c_k, MAP_AGAIN)), |D_k| = ‖ΔX̃‖/‖X̃‖ (§3.2,
+    /// the one place it is computed; the step's K_f reads it).
+    pub err: f64,
     /// B_S (s × r), the landing's slow rows (dense: s·r).
     pub b_s: Mat,
     /// C_S (r × s), C_F (r × q): C's slow and fast columns.
@@ -205,7 +208,7 @@ impl Fold {
 
 /// The map part of the exact fold on the slow set p (spec §3.2). Owner: "精确折叠 X、Λ" and the judgement "一个节点再
 /// 不再映射". Precondition: p the sector's places of P, ascending, distinct, holding the zero mode. Guarantee: the
-/// module's rule, X̃ = X_k and Λ_k, ΔX̃, c_k, q̂; `Unseparated` where the map does not converge or a fast place's μ
+/// module's rule, X̃ = X_k and Λ_k, ΔX̃, c_k, q̂, err; `Unseparated` where the map does not converge or a fast place's μ
 /// equals a slow one's. Work: closed form L_B(s) + q·s, per map r·q·s + L_B(s) + q·s², the extraction, counted.
 pub fn fold_slow(sector: &Sector, p: &[usize]) -> Result<(Fold, Work), Unseparated> {
     let d = sector.dimension;
@@ -272,6 +275,7 @@ pub fn fold_slow(sector: &Sector, p: &[usize]) -> Result<(Fold, Work), Unseparat
         dx,
         c: mapped.ratio,
         q_hat: mapped.first_ratio,
+        err: before_last(mapped.relative, mapped.ratio),
         b_s,
         c_s,
         c_f,

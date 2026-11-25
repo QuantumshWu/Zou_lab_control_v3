@@ -244,6 +244,7 @@ fn fold_solves_the_riccati_equation_and_keeps_the_slow_spectrum() {
     let (xs, ys) = exact(&s, &p, &q);
     let (ex, ey) = (relative(&f.x, &xs), relative(&du.y, &ys));
     let em = map_error(&f);
+    assert!((f.err - em).abs() <= 1e-15 * em, "Fold::err the booked error");
     eprintln!("X: true/booked {:.4}, c {:.4}; Y: true/booked {:.4}", ex / em, f.c, ey / du.err);
     assert!(ex <= em, "X: true {ex:e}, booked {em:e}");
     assert!(ey <= du.err, "Y: true {ey:e}, booked {:e}", du.err);
