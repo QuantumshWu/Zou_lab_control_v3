@@ -1,6 +1,5 @@
 //! The fold's side of the strict bounds (`13_node.md` §2.2, §3): ΔG and its gradient on a piece (`residual`), the
-//! reach's per-column data (`reach_columns`), and the scales of the structure's output-side zero judgement
-//! (`zero_scales`, `12_structure_fold.md` §2).
+//! reach's per-column data (`reach_columns`), and the resolvent's moduli the unit fold's zero scales read.
 //!
 //! - **ΔG**: what the s axis leaves out of a folded block's generator -- every other frequency's outside form,
 //!   x_i(E_ω(r)) − x_i(E_ω(0)) with |x_i| at most its largest (`Legs::bounds`), so ‖ΔG‖ ≤ Σ 2·x̄_i·‖O_i,BB‖, and the
@@ -122,22 +121,6 @@ impl Rs {
         }
         (out, offset)
     }
-}
-
-/// The output-side zero scale of a segment's outputs at s (`12_structure_fold.md` §2): per output (row, column)
-/// Σ_{i,j} |ℓ_bi|·|R_ij(z_a)|·|r_ja|, the moduli of the terms its fixed matrix sums, R = V·diag(ρ)·W made explicit.
-/// Work: per column d³ `COMPLEX`, counted.
-pub(crate) fn zero_scales(left: &[f64], rows: usize, d: usize, resolvent_moduli: &[Vec<f64>], right: &[Vec<f64>]) -> (Vec<f64>, Work) {
-    let cols = right.len();
-    let mut out = vec![0.0; rows * cols];
-    for (c, (rm, rv)) in resolvent_moduli.iter().zip(right).enumerate() {
-        // y = |R|·|r| (d), then |ℓ|·y.
-        let y: Vec<f64> = (0..d).map(|i| (0..d).map(|j| rm[i * d + j] * rv[j]).sum()).collect();
-        for b in 0..rows {
-            out[b * cols + c] = (0..d).map(|i| left[b * d + i] * y[i]).sum();
-        }
-    }
-    (out, Work((2 * d * d * cols + rows * d * cols) as f64))
 }
 
 /// |R(z)| elementwise, R = V·diag(ρ)·W (d × d row-major). Work: d³ `COMPLEX` + d² `DIVISION`.

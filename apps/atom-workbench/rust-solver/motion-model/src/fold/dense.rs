@@ -43,10 +43,42 @@ pub(crate) struct Spectrum {
 }
 
 impl Spectrum {
-    /// The spectrum of the d × d block generator G (`motion_core::eig`). Work: `eig`'s.
+    /// The spectrum of the d × d block generator G, decomposed per connected component of its graph (the
+    /// off-diagonal exact nonzeros): V and W block-diagonal with exact zeros between components, so the resolvent keeps
+    /// the generator's block structure exactly (`motion_core::eig` per component). κ₂ ≤ ‖V‖₂‖W‖₂ of the whole.
+    /// Work: the components' `eig`s and the two 2-norms.
     pub(crate) fn of(g: &Mat) -> Result<(Spectrum, Work), EigError> {
-        let (e, w) = eig(g)?;
-        Ok((Spectrum { eig: e }, w))
+        let d = g.rows;
+        let local: Vec<usize> = (0..d).collect();
+        let parts = super::plan::components(&local, &|i, j| i != j && g[(i, j)] != C64::ZERO);
+        let mut work = Work((d * d) as f64);
+        if parts.len() == 1 {
+            let (e, w) = eig(g)?;
+            return Ok((Spectrum { eig: e }, work + w));
+        }
+        let mut values = vec![C64::ZERO; d];
+        let mut cond = vec![0.0; d];
+        let mut right = zeros(d, d);
+        let mut left = zeros(d, d);
+        for part in &parts {
+            let (b, w) = sub(g, part, part);
+            work += w;
+            let (e, w) = eig(&b)?;
+            work += w;
+            // Eigenvalue k of the part takes the slot of its k-th state.
+            for (k, &sk) in part.iter().enumerate() {
+                values[sk] = e.values[k];
+                cond[sk] = e.cond[k];
+                for (i, &si) in part.iter().enumerate() {
+                    right[(si, sk)] = e.right[(i, k)];
+                    left[(sk, si)] = e.left[(k, i)];
+                }
+            }
+        }
+        let (nv, w1) = right.norm2()?;
+        let (nw, w2) = left.norm2()?;
+        work += w1 + w2;
+        Ok((Spectrum { eig: Eig { values, right, left, cond, kappa2: nv * nw } }, work))
     }
 
     /// ρ_i = 1/(z − λ_i) per eigenvalue: the resolvent's eigenvalues at z. Work: `DIVISION` + 2·`COMPLEX` each.

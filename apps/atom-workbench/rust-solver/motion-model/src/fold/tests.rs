@@ -40,8 +40,16 @@ fn hamiltonian(node: &Node, slot: usize) -> Vec<C64> {
 /// (852 nm, red of both lines) lowers every ground state; the channels on the ground block alone.
 #[test]
 fn fold_tweezer_unit_fold() {
-    let (_, _, tweezer, _) = setup("tweezer");
+    let (_, atom, tweezer, _) = setup("tweezer");
     let t = &tweezer.unit.pair;
+    // π light conserves m: the unit fold's Δm ≠ 0 elements are its algebraic zeros, zero exactly (γ_K·S).
+    for i in 0..STATES {
+        for j in 0..STATES {
+            if atom.states[i].m != atom.states[j].m {
+                assert_eq!(t[(i, j)], C64::ZERO, "Δm ≠ 0 at ({i}, {j})");
+            }
+        }
+    }
     let scale = t.data.iter().map(|z| z.abs()).fold(0.0, f64::max);
     for i in 0..STATES {
         for j in 0..STATES {

@@ -54,7 +54,6 @@ mod plan;
 mod reference;
 mod slots;
 
-pub(crate) use bounds::{resolvent_moduli, zero_scales};
 pub(crate) use dense::from_fn;
 pub(crate) use legs::{Coef, Legs, Point};
 pub(crate) use plan::{components as components_of, Output, Plan as FoldPlan};
