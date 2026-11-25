@@ -95,8 +95,9 @@ pub struct Atom {
     /// The clusters of levels, the nomination's units (`17_select.md` §1), per line in the order of their lowest
     /// energy, D1's first.
     pub clusters: Vec<Cluster>,
-    /// W, the request's spherical components' map to the lab axes (`Atom::lab_map`).
-    lab_map: [[C64; 3]; 3],
+    /// W, the request's spherical components' map to the lab axes, `[a][q]` (`Atom::lab_map`, its reader; public so
+    /// that the tests of the crates above can make a small atom by hand).
+    pub lab_map: [[C64; 3]; 3],
 }
 
 /// The symmetry basis (spec §2.1).
