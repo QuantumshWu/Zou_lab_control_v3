@@ -18,7 +18,8 @@
 //! X ← (X·Z_S − Z_F) ⊘ (μ_f − μ_s) -- every product through the refill's rank r, d·s·r `COMPLEX` a map; Λ = diag(μ_S)
 //! + Z_S. The first map is the second-order fold, the fixed point the exact fold; Anderson(5) from the second map;
 //! iterated to round-off (`iterate.rs`, the one rule of the map, the solves and the dual), its k against k+1 error
-//! booked in `FoldErrors::map`. The trace is exact at the fixed point alone (ℓ_kᵀ·Λ_k = −1_Qᵀ·Ric(X_k)); the readings
+//! booked in `FoldErrors::map`; `fold_maps` stops it after a given count instead, its error read k against k+1 (the
+//! step's explicit-model K_f, `14_step.md` §7 step 4). The trace is exact at the fixed point alone (ℓ_kᵀ·Λ_k = −1_Qᵀ·Ric(X_k)); the readings
 //! normalize by the lifted trace and the memory time removes the trace mode (the callers', `paths`).
 //!
 //! **𝒮** (§3.3): 𝒮(Y) = (L_QQ − X·L_PQ)·Y − Y·Λ = diag(μ_F)·Y − Y·diag(μ_S) + N(Y),
@@ -196,6 +197,24 @@ impl Fold {
 /// `Unseparated` where the map or the dual does not converge, or a fast place's μ equals a slow one's. Work: per map
 /// d·s·r `COMPLEX` and per dual map d·q·r, Λ_F's q²·r, counted.
 pub fn fold(sector: &Sector, p: &[usize]) -> Result<(Fold, Work), Unseparated> {
+    folded(sector, p, None)
+}
+
+/// The fold of the sector on p made with at most `maps` maps, the dual with at most as many (`14_step.md` §7 step 4:
+/// the step's explicit-model K_f makes the first map and books its k against k+1 difference, mapping again only
+/// where that account decides a judgement). Owner: "精确折叠 X、Y、Λ", the same iteration as `fold` stopped early.
+/// Precondition: as `fold`; maps ≥ 1. Guarantee: X the k-th map's (k = maps, or fewer where round-off comes first),
+/// Y likewise; `errors.map` and `errors.dual` read k against k+1 -- one more plain map of X_k, its change relative to
+/// X_k times max(1, c/(1 − c)), c its ratio to the k-th map's change (spec 16 §3.3's form; for k = 1 c = q̂ =
+/// ‖X̃₂ − X̃₁‖/‖X̃₁‖, §7.4); Λ = L_PP + L_PQ·X_k and Λ_F at Y_k; `fast_noise` takes it as it takes `fold`'s.
+/// `Unseparated` where an iterate is not finite or a fast μ equals a slow one. Work: as `fold`'s, per map made, plus
+/// the one reading map each.
+pub fn fold_maps(sector: &Sector, p: &[usize], maps: usize) -> Result<(Fold, Work), Unseparated> {
+    folded(sector, p, Some(maps.max(1)))
+}
+
+/// `fold` and `fold_maps`: to round-off, or to at most `maps` maps.
+fn folded(sector: &Sector, p: &[usize], maps: Option<usize>) -> Result<(Fold, Work), Unseparated> {
     let d = sector.dimension;
     debug_assert!(!p.is_empty() && p.windows(2).all(|w| w[0] < w[1]) && p.iter().all(|&k| k < d), "a slow set within the sector");
     let mut in_p = vec![false; d];
@@ -235,7 +254,7 @@ pub fn fold(sector: &Sector, p: &[usize]) -> Result<(Fold, Work), Unseparated> {
         let next = xz.data.iter().zip(&zf.data).zip(&den).map(|((a, b), r)| (*a - *b) * *r).collect();
         (next, w + w1 + w2 + w3 + Work(2.0 * COMPLEX * (q * s) as f64))
     };
-    let mapped = fixed_point(q * s, d, &mut work, map).ok_or(Unseparated { what: Stage::Map })?;
+    let mapped = fixed_point(q * s, d, maps, &mut work, map).ok_or(Unseparated { what: Stage::Map })?;
     let x = Mat { rows: q, cols: s, data: mapped.x };
     let (mut wm, w) = Mat::mul(&c_f, &x);
     work += w;
@@ -259,7 +278,7 @@ pub fn fold(sector: &Sector, p: &[usize]) -> Result<(Fold, Work), Unseparated> {
         let next = (0..s * q).map(|k| top.data[k] * den[(k % q) * s + k / q]).collect();
         (next, w + w1 + w2 + w3 + Work(COMPLEX * (q * s) as f64))
     };
-    let dualled = fixed_point(s * q, d, &mut work, dual).ok_or(Unseparated { what: Stage::Dual })?;
+    let dualled = fixed_point(s * q, d, maps, &mut work, dual).ok_or(Unseparated { what: Stage::Dual })?;
     let y = Mat { rows: s, cols: q, data: dualled.x };
     let (mut vm, w) = Mat::mul(&c_s, &y);
     work += w;
@@ -318,7 +337,7 @@ pub fn solve_s(fold: &Fold, rhs: &Mat) -> Result<(Mat, SolveError, Work), Unsepa
         let next = (0..q * s).map(|k| (rhs.data[k] - (nf.data[k] - xn.data[k] - yz.data[k])) * fold.den[k]).collect();
         (next, w + Work((COMPLEX + 3.0 * MOVED) * (q * s) as f64))
     };
-    let solved = fixed_point(q * s, fold.dimension, &mut work, jacobi).ok_or(Unseparated { what: Stage::Solve })?;
+    let solved = fixed_point(q * s, fold.dimension, None, &mut work, jacobi).ok_or(Unseparated { what: Stage::Solve })?;
     let input = frobenius(&rhs.data);
     let solution = frobenius(&solved.x);
     work += Work(6.0 * (q * s) as f64);

@@ -417,3 +417,25 @@ fn a_channel_off_the_ground_states_is_refused() {
     let (be, _) = decompose(&g, &blocks).unwrap();
     assert!(Sector::build(&g, &channels, &be, 0.0).is_err());
 }
+
+#[test]
+fn fold_maps_stops_early_and_books_k_against_k_plus_one() {
+    let (s, _, _) = sector();
+    let p = slow_set(&s);
+    let (exact, _) = fold(&s, &p).unwrap();
+    let mut before = f64::INFINITY;
+    for maps in 1..=3 {
+        let (f, work) = fold_maps(&s, &p, maps).unwrap();
+        assert!(work.0 > 0.0);
+        let truth = largest(&minus(&f.x.data, &exact.x.data)) / largest(&f.x.data);
+        let frob = frobenius(&minus(&f.x.data, &exact.x.data)) / frobenius(&f.x.data);
+        assert!(f.errors.map > 0.0 && f.errors.map < before, "maps {maps}: {:?}", f.errors);
+        // The k/k+1 reading is an estimate of the leading order, not a bound: true over booked within a factor 2.
+        let ratio = frob / f.errors.map;
+        assert!((0.5..=2.0).contains(&ratio), "maps {maps}: the true error {frob:e} (max {truth:e}) over the booked {:e}", f.errors.map);
+        before = f.errors.map;
+        let mut draw = Draw(3);
+        let probes = [draw.mat(N, true), draw.mat(N, true), draw.mat(N, true)];
+        assert!(fast_noise(&f, &probes).is_ok());
+    }
+}

@@ -7,8 +7,10 @@
 //! - **Converged**: from the second step on, the last change ≤ γ_d·‖x‖ (`units::rounding`, d the sector's
 //!   dimension): the iterate at its rounding (`01_principles.md` §3.6, the first of the two allowed stops).
 //! - **Not converged** (the node unseparated): an iterate not finite, or no new least change over four whole Anderson
-//!   windows, 4·(m + 1) steps -- Anderson's change need not fall every step (its window restarts), and on R4's walks a
-//!   converging node reached a new least within that span while one window was too short (S.status 升级 1).
+//!   windows, 4·(m + 1) = 24 steps: the span is counted in Anderson(5)'s memory length m + 1 = 6 (the iterates one
+//!   least-squares step mixes) -- Anderson's change need not fall every step (its window restarts), and on R4's walks
+//!   a converging node reached a new least within four windows while one window was too short (S.status 升级 1).
+//! - **Stopped at k steps** (`fold_maps` only): the k-th iterate, its error read k against k + 1 (`fixed_point`).
 //! - The error it hands over, k against k + 1: the last change relative to x and the ratio c of the last two changes
 //!   (`grown`: x·max(1, c/(1 − c))).
 
@@ -44,9 +46,20 @@ pub(super) fn grown(x: f64, c: f64) -> f64 {
 }
 
 /// The fixed point of x ← g(x) on vectors of `len` from x = 0 by the module's rule, d the sector's dimension (the
-/// rounding γ_d). `g` returns its value and counted work. None where the iteration does not converge. Work: g's and
-/// Anderson's, added to `work`.
-pub(super) fn fixed_point(len: usize, d: usize, work: &mut Work, mut g: impl FnMut(&[C64]) -> (Vec<C64>, Work)) -> Option<Iterated> {
+/// rounding γ_d), to round-off -- or, with `steps_at_most` Some(k), stopped after k steps where round-off is not
+/// reached first (`fold_maps`, `14_step.md` §7 step 4). A stopped iteration's error is read k against k + 1: one
+/// more plain g of the k-th iterate x_k (not taken), its change ‖g(x_k) − x_k‖ relative to x_k, the ratio c to the
+/// k-th step's change (for k = 1 that is q̂ = ‖X̃₂ − X̃₁‖/‖X̃₁‖, `16_refold_paths.md` §7.4); x_k is what it returns.
+/// `g` returns its value and counted work. None where the iteration does not converge. Work: g's and Anderson's (and
+/// the reading's one g), added to `work`.
+pub(super) fn fixed_point(
+    len: usize,
+    d: usize,
+    steps_at_most: Option<usize>,
+    work: &mut Work,
+    mut g: impl FnMut(&[C64]) -> (Vec<C64>, Work),
+) -> Option<Iterated> {
+    debug_assert!(steps_at_most.map_or(true, |k| k >= 1), "at least one step");
     let gamma = units::rounding(d.max(1));
     let mut x = vec![C64::ZERO; len];
     let mut anderson = Anderson::new(ANDERSON);
@@ -82,6 +95,23 @@ pub(super) fn fixed_point(len: usize, d: usize, work: &mut Work, mut g: impl FnM
         if steps >= 2 && change <= gamma * size {
             let relative = if size > 0.0 { change / size } else { 0.0 };
             let ratio = if change == 0.0 { 0.0 } else { ratio };
+            return Some(Iterated { x, relative, ratio, steps });
+        }
+        if steps_at_most == Some(steps) {
+            // k against k + 1: one more plain step read, not taken.
+            let (probe, w) = g(&x);
+            *work += w;
+            let mut next2 = 0.0;
+            for (a, b) in probe.iter().zip(&x) {
+                next2 += (*a - *b).norm_sqr();
+            }
+            let next = next2.sqrt();
+            *work += Work((MOVED + 3.0) * len as f64);
+            if !next.is_finite() {
+                return None;
+            }
+            let relative = if size > 0.0 { next / size } else { 0.0 };
+            let ratio = if change > 0.0 { next / change } else { 0.0 };
             return Some(Iterated { x, relative, ratio, steps });
         }
         if since >= 4 * (ANDERSON + 1) {
