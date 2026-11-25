@@ -15,9 +15,11 @@
 //! - `elements_of(slot)`, `waves_of(class)`: the flat layout's accessors.
 //!
 //! **Beats and frames** (the crate's convention): a slow element b ← a on component c lies on the beat
-//! v = c − θ_b + θ_a (θ the states' frame vectors, `Scene::frame`); a slot's value at the node is
-//! frequency(v) − doppler(v, κ); the rest slot's diagonal holds −(frequency(θ_s) − doppler(θ_s, κ)): the node gives
-//! the generator in the frame ψ_s = e^{−i f(θ_s) t}·x_s.
+//! v = c − θ_b + θ_a (θ the states' frame vectors, `Scene::frame`); a slot's value at the node is the rest-frame
+//! frequency(v), independent of κ (the Doppler shift enters the fold's denominators alone -- `12_structure_fold.md`
+//! §5.2's δ, the tables' Doppler moments -- and the step's Doppler frame and spatial phase, never a beat's value); the
+//! rest slot's diagonal holds −frequency(θ_s): the node gives the generator in the frame ψ_s = e^{−i f(θ_s) t}·x_s.
+//! Slots are told apart by lab frequency: beams of one frequency share one slot.
 //! A slot of value Ω_k varies in time as Ĝ_k·e^{−iΩ_k t} (the fold's H⁽ᶜ⁾e^{−if_c t} sign; ∂ₜ gives −iΩ_k), a
 //! channel's component likewise. Every node is made by `Node::empty` (it counts the node,
 //! `nodes_made`) and filled in place by the fold, the split and the tables.

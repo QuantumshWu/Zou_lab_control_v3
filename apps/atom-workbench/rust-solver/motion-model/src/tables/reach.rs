@@ -4,11 +4,18 @@
 //!
 //! - The reach: intensity s ∈ [0, 1], momentum κ ≤ κ_max(s) = κ_esc·√s, κ_esc the escape energy's momentum.
 //! - Boxes in intensity; at each box centre a Neumann series, the change within the box
-//!   |Δ| ≤ Σ_σ h_σ|e_aσ − G_σ| + δ_c(s_hi) + Σ_k c̄_k(|g_ak| + |G_k|).
+//!   |Δ| ≤ Σ_σ h_σ|e_aσ − G_σ| + δ_c(s_hi) + Σ_k c̄_k(|g_ak| + |G_k|) (the symbols defined at `ReachColumn`).
+//! - Per column, with R_c = A_c⁻¹ at the box's centre and N = E·|R_c|: where every row sum of N is below 1,
+//!   |R| ≤ |R_c|·Σ_k N^k elementwise (the Neumann series of (1 + ΔR_c)⁻¹; its spectral radius is below N's row-sum
+//!   norm) and the column's amplitude bound is |R_c|·y, y = Σ_k N^k·|X| summed until no entry changes (to round-off).
+//! - A box where some column's N is not so is halved while the largest row sum still falls against its parent box's;
+//!   where it no longer falls (a true singularity on the reach) or the box cannot be halved in floating point, the
+//!   failing columns' bounds on that box are infinite. The boxes are common to all columns.
 //! - It gives every folded block amplitude's elementwise upper bound.
 
+use super::{ReachColumn, Tabled};
 use crate::fold::Rs;
-use motion_core::Work;
+use motion_core::{Lu, Mat, Work, C64, DIVISION, MOVED};
 
 /// One intensity box of the reach (spec §3).
 #[derive(Clone, Debug, PartialEq)]
@@ -18,7 +25,8 @@ pub struct IntensityBox {
     pub s_hi: f64,
     /// κ_max(s_hi) = κ_esc·√s_hi (1/µm).
     pub kappa_max: f64,
-    /// The folded block amplitudes' elementwise upper bounds on the box, flat in the fold's amplitude order.
+    /// The folded block amplitudes' elementwise upper bounds on the box, flat in the fold's amplitude order
+    /// (`ReachColumn::offset`); infinite where the box holds a true singularity.
     pub amplitude_bounds: Vec<f64>,
 }
 
@@ -27,6 +35,7 @@ pub struct IntensityBox {
 pub struct Reach {
     /// κ_esc (1/µm).
     pub kappa_escape: f64,
+    /// Sorted by s_lo, covering [0, 1].
     pub boxes: Vec<IntensityBox>,
 }
 
@@ -35,6 +44,135 @@ impl Reach {
     /// escape energy. Guarantee: every amplitude bound holds on the whole box at every κ ≤ κ_max(s). Work: per box
     /// the centre's Neumann series and the change bound, counted.
     pub fn of(rs: &Rs, kappa_escape: f64) -> Result<(Reach, Work), String> {
-        todo!()
+        // Connected at the merge, once fold.rs has `impl Tabled for Rs`: `reach_with(rs, kappa_escape)`.
+        todo!("waits for motion-model::fold `impl Tabled for Rs`")
     }
+}
+
+/// y ← N·y + x from y = x until no entry changes (N d × d row-major, nonnegative, row sums below 1). Work: d² per
+/// sweep.
+fn neumann_sum(n: &[f64], x: &[f64]) -> (Vec<f64>, Work) {
+    let d = x.len();
+    let mut out = x.to_vec();
+    let mut term = x.to_vec();
+    let mut next = vec![0.0; d];
+    let mut work = Work(0.0);
+    loop {
+        for i in 0..d {
+            next[i] = (0..d).map(|k| n[i * d + k] * term[k]).sum();
+        }
+        work += Work((d * d + d) as f64);
+        let mut moved = false;
+        for (o, t) in out.iter_mut().zip(&next) {
+            let before = *o;
+            *o += *t;
+            moved |= *o != before;
+        }
+        std::mem::swap(&mut term, &mut next);
+        if !moved {
+            return (out, work);
+        }
+    }
+}
+
+/// One column on one box: its bounds (d entries) and N's largest row sum; none where A_c is singular (the box holds
+/// the singularity: its row sum infinite).
+fn column(block: &super::Affine, col: &ReachColumn, s_lo: f64, s_hi: f64, kappa_escape: f64) -> (Option<Vec<f64>>, f64, Work) {
+    let d = block.b.rows;
+    let (s_c, h) = (0.5 * (s_lo + s_hi), 0.5 * (s_hi - s_lo));
+    let z = col.z + col.energy_slope * s_c;
+    let mut a = Mat { rows: d, cols: d, data: Vec::with_capacity(d * d) };
+    for k in 0..d * d {
+        a.data.push(-(block.b.data[k] + block.s.data[k] * s_c));
+    }
+    for i in 0..d {
+        a.data[i * d + i] += C64::real(z);
+    }
+    let mut work = Work((d * d) as f64 * (2.0 + MOVED) + d as f64);
+    let Ok((lu, w)) = Lu::factor(&a) else { return (None, f64::INFINITY, work) };
+    work += w;
+    let (inverse, w) = lu.inverse();
+    work += w;
+    let r_abs: Vec<f64> = inverse.data.iter().map(|z| z.abs()).collect();
+    work += Work((d * d) as f64 * (DIVISION + 3.0));
+    if r_abs.iter().any(|v| !v.is_finite()) {
+        return (None, f64::INFINITY, work);
+    }
+    // E = h·|e_a·1 − G_s| + (δ_c(s_hi) + drift)·1 + wobble.
+    let scalar = col.doppler * kappa_escape * s_hi.sqrt() + col.drift;
+    let mut e = vec![0.0; d * d];
+    for i in 0..d {
+        for j in 0..d {
+            let mut g = -block.s.data[i * d + j];
+            if i == j {
+                g += C64::real(col.energy_slope);
+                e[i * d + j] += scalar;
+            }
+            e[i * d + j] += h * g.abs() + col.wobble[i * d + j];
+        }
+    }
+    work += Work((d * d) as f64 * (DIVISION + 8.0) + DIVISION);
+    // N = E·|R_c|.
+    let mut n = vec![0.0; d * d];
+    for i in 0..d {
+        for k in 0..d {
+            let eik = e[i * d + k];
+            if eik != 0.0 {
+                for j in 0..d {
+                    n[i * d + j] += eik * r_abs[k * d + j];
+                }
+            }
+        }
+    }
+    work += Work((d * d * d) as f64);
+    let worst = (0..d).map(|i| n[i * d..(i + 1) * d].iter().sum::<f64>()).fold(0.0, f64::max);
+    if !(worst < 1.0) {
+        return (None, worst, work);
+    }
+    let (y, w) = neumann_sum(&n, &col.coupling);
+    work += w;
+    let bound: Vec<f64> = (0..d).map(|i| (0..d).map(|k| r_abs[i * d + k] * y[k]).sum()).collect();
+    work += Work((d * d) as f64);
+    (Some(bound), worst, work)
+}
+
+/// `Reach::of` on the fold's side `t` (module documentation). Work: every box's columns, counted.
+pub(crate) fn reach_with<T: Tabled>(t: &T, kappa_escape: f64) -> Result<(Reach, Work), String> {
+    let (columns, length) = t.reach_columns();
+    let blocks = t.blocks();
+    let mut work = Work(0.0);
+    let mut boxes = Vec::new();
+    let mut stack = vec![(0.0_f64, 1.0_f64, f64::INFINITY)];
+    while let Some((lo, hi, parent)) = stack.pop() {
+        let mut bounds = vec![0.0_f64; length];
+        let (mut worst, mut held) = (0.0_f64, true);
+        for col in &columns {
+            let (bound, w, wk) = column(&blocks[col.block], col, lo, hi, kappa_escape);
+            work += wk;
+            worst = worst.max(w);
+            let d = blocks[col.block].b.rows;
+            match bound {
+                Some(b) => {
+                    for (k, v) in b.into_iter().enumerate() {
+                        bounds[col.offset + k] = v;
+                    }
+                }
+                None => {
+                    held = false;
+                    for v in &mut bounds[col.offset..col.offset + d] {
+                        *v = f64::INFINITY;
+                    }
+                }
+            }
+        }
+        let mid = 0.5 * (lo + hi);
+        if held || !(parent.is_infinite() || worst < parent) || !(mid > lo && mid < hi) {
+            boxes.push(IntensityBox { s_lo: lo, s_hi: hi, kappa_max: kappa_escape * hi.sqrt(), amplitude_bounds: bounds });
+        } else {
+            stack.push((mid, hi, worst));
+            stack.push((lo, mid, worst));
+        }
+    }
+    boxes.sort_by(|p, q| p.s_lo.total_cmp(&q.s_lo));
+    Ok((Reach { kappa_escape, boxes }, work))
 }
