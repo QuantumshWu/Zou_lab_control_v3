@@ -1,8 +1,6 @@
 //! The bought tables' data and the table node (spec `13_node.md` §2.5, §3.1–§3.4, §4, §8, §9): D2–D12 on the fold's
 //! plan, the point's coefficients (D1) given. The point fold writes through the same functions (`direct_into`, `lay`,
 //! `finish`; 12 §7.2 N7).
-//!
-//! Crate-internal until the switch-over replaces the old `Plan` (the model's `buy` and `node` then call these).
 
 use super::fit::ranks;
 use super::kernel::{sum_terms, KernelSource, Slopes, Term, ROWS};
@@ -43,22 +41,26 @@ pub(crate) struct SegmentTable {
 
 /// The bought tables (spec §2.5).
 #[derive(Debug)]
-pub(crate) struct Tables {
+pub struct Tables {
     /// O, the terms held (J = 0..O).
-    pub held: usize,
-    pub low: f64,
-    pub pieces: Vec<TablePiece>,
-    pub segments: Vec<SegmentTable>,
-    pub dropped: f64,
+    pub(crate) held: usize,
+    pub(crate) low: f64,
+    pub(crate) pieces: Vec<TablePiece>,
+    pub(crate) segments: Vec<SegmentTable>,
+    pub(crate) dropped: f64,
     /// The tail share [rates, friction] (C11).
-    pub share: [f64; 2],
+    pub(crate) share: [f64; 2],
     /// (J_r*, J_f*).
-    pub pair: [usize; 2],
-    pub refused: AtomicU64,
-    pub beyond: AtomicU64,
+    pub(crate) pair: [usize; 2],
+    pub(crate) refused: AtomicU64,
+    pub(crate) beyond: AtomicU64,
 }
 
 impl Tables {
+    /// The run record, its counters as they stand (a snapshot: the nodes are made in parallel; spec 20 §3).
+    pub fn record(&self) -> super::TableRecord {
+        super::glue::record(self)
+    }
     /// The piece holding s; none below `low` or on a void piece.
     pub fn piece_at(&self, s: f64) -> Option<usize> {
         if !(s >= self.low) || self.pieces.is_empty() {
@@ -358,6 +360,9 @@ pub(crate) fn lay(fold: &FoldPlan, sums: &[Vec<f64>], segments_padded: &[usize],
         let sum = &sums[t.segment as usize];
         let size = (t.rows * t.cols) as usize;
         for e in 0..size {
+            if t.place[e] == u32::MAX {
+                continue;
+            }
             let (v, g) = element(sum, padded, t.offset as usize + e, grad_s);
             let place = t.place[e] as usize;
             match t.target {
@@ -391,8 +396,9 @@ pub(crate) fn lay(fold: &FoldPlan, sums: &[Vec<f64>], segments_padded: &[usize],
     Work((3.0 + 8.0 * MOVED) * count as f64)
 }
 
-/// D6's direct terms (spec 12 §5.9): each direct output's value Σ_k (Σ_atoms coords·x)·basis_k at its places, H by
-/// halves as the tables. Work: per atom and basis vector one `COMPLEX`, per element and basis vector one.
+/// D6's direct terms (spec 12 §5.9): each direct output's value Σ_k (Σ_atoms coords·x)·basis_k at its places (every
+/// element its own place, as the point fold writes them; a masked place skipped). Work: per atom and basis vector one `COMPLEX`, per element and
+/// basis vector one.
 pub(crate) fn direct_into(fold: &FoldPlan, x: &[(C64, [C64; 3])], node: &mut Node) -> Work {
     let (n2, slots) = (node.dimension() * node.dimension(), node.slots());
     let mut work = 0usize;
@@ -411,6 +417,9 @@ pub(crate) fn direct_into(fold: &FoldPlan, x: &[(C64, [C64; 3])], node: &mut Nod
             work += r;
         }
         for (e, &place) in d.places.iter().enumerate() {
+            if place == u32::MAX {
+                continue;
+            }
             let (mut v, mut g) = (C64::ZERO, [C64::ZERO; 3]);
             for k in 0..r {
                 let b = d.basis[k][e];
@@ -423,13 +432,9 @@ pub(crate) fn direct_into(fold: &FoldPlan, x: &[(C64, [C64; 3])], node: &mut Nod
             let place = place as usize;
             match d.target {
                 TableTarget::Generator => {
-                    let conj = d.conjugate_places[e] as usize;
-                    node.elements[place] += v * 0.5;
-                    node.elements[conj] += v.conj() * 0.5;
+                    node.elements[place] += v;
                     for i in 0..3 {
-                        let off = (1 + i) * slots * n2;
-                        node.elements[off + place] += g[i] * 0.5;
-                        node.elements[off + conj] += g[i].conj() * 0.5;
+                        node.elements[(1 + i) * slots * n2 + place] += g[i];
                     }
                 }
                 TableTarget::Jump => {
@@ -474,6 +479,9 @@ fn most_values(fold: &FoldPlan, sums: &[Vec<f64>], padded: &[usize], making: Mak
         }
         let (sum, pd) = (&sums[t.segment as usize], padded[t.segment as usize]);
         for e in 0..(t.rows * t.cols) as usize {
+            if t.place[e] == u32::MAX {
+                continue;
+            }
             let at = t.offset as usize + e;
             let v = C64::new(sum[at], sum[pd + at]);
             let place = t.place[e] as usize;
@@ -489,12 +497,12 @@ fn most_values(fold: &FoldPlan, sums: &[Vec<f64>], padded: &[usize], making: Mak
     }
     let mut most = [[0.0f64; 2]; KINDS];
     for t in fold.tables.iter().filter(|t| t.target == TableTarget::Generator) {
-        for &p in &t.place {
+        for &p in t.place.iter().filter(|&&p| p != u32::MAX) {
             most[0][0] = most[0][0].max(aside[p as usize].abs());
         }
     }
     for d in fold.directs.iter().filter(|d| d.target == TableTarget::Generator) {
-        for &p in &d.places {
+        for &p in d.places.iter().filter(|&&p| p != u32::MAX) {
             most[0][0] = most[0][0].max(aside[p as usize].abs());
         }
     }
@@ -515,10 +523,10 @@ fn kinds(fold: &FoldPlan, node: &Node) -> [[f64; 2]; KINDS] {
         }
     };
     for t in fold.tables.iter().filter(|t| t.target == TableTarget::Generator) {
-        t.place.iter().for_each(|&p| look(p as usize));
+        t.place.iter().filter(|&&p| p != u32::MAX).for_each(|&p| look(p as usize));
     }
     for d in fold.directs.iter().filter(|d| d.target == TableTarget::Generator) {
-        d.places.iter().for_each(|&p| look(p as usize));
+        d.places.iter().filter(|&&p| p != u32::MAX).for_each(|&p| look(p as usize));
     }
     for (v, g) in node.jump.iter().zip(&node.jump_grad) {
         most[1][0] = most[1][0].max(v.abs());
@@ -635,8 +643,10 @@ pub(crate) struct Made {
 }
 
 /// D2–D12 (spec §8): the table node at the point into `node` (taken from the pool and started by the caller). Refused
-/// where the tables do not read the point. Work: the node's `work`.
-pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making: Making, rule: TermsRule, inputs: &NodeInputs, sc: &mut TableScratch, node: &mut Node) -> Result<Made, Refused> {
+/// where the tables do not read the point. `split` the model's split where it splits: D12 then hands the node, at −θ
+/// and without the decay, to `split_into_flat`, which makes the decay after the dressing. Work: the node's `work`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making: Making, rule: TermsRule, inputs: &NodeInputs, split: Option<&crate::split::Split>, sc: &mut TableScratch, node: &mut Node) -> Result<Made, Refused> {
     let mut work = Work(0.0);
     // D2.
     let piece = match tables.piece_at(point.s) {
@@ -768,7 +778,13 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     for (a, &f) in fold.frame_diagonal.iter().enumerate().take(n) {
         node.elements[a * n + a] += C64::real(f);
     }
-    work += node.finish_decay();
+    work += match split {
+        Some(sp) if sp.split => {
+            let layout = node.layout.clone();
+            crate::split::split_into_flat(sp, &layout, node)
+        }
+        _ => node.finish_decay(),
+    };
     node.work += work;
     Ok(Made { tail, shifted, interpolation, terms: j, beyond, piece, most })
 }
@@ -835,7 +851,7 @@ mod tests {
                 let mut node = Node::template(&layout);
                 node.start([0.0; 3], [0.0; 3], 0.0, Making::default());
                 let mut sc = TableScratch::default();
-                let made = node_into(&fold, &tables, &pt, Making::default(), rule, &inputs, &mut sc, &mut node).unwrap();
+                let made = node_into(&fold, &tables, &pt, Making::default(), rule, &inputs, None, &mut sc, &mut node).unwrap();
                 let got = node.elements[0].re;
                 let err = (got - truth).abs();
                 let most = node.elements[0].abs();
@@ -844,7 +860,7 @@ mod tests {
         }
         let mut node = Node::template(&layout);
         let mut sc = TableScratch::default();
-        assert_eq!(node_into(&fold, &tables, &point(0.3, x), Making::default(), TermsRule::Exactly(2), &inputs, &mut sc, &mut node), Err(Refused::Below));
+        assert_eq!(node_into(&fold, &tables, &point(0.3, x), Making::default(), TermsRule::Exactly(2), &inputs, None, &mut sc, &mut node), Err(Refused::Below));
     }
 }
 

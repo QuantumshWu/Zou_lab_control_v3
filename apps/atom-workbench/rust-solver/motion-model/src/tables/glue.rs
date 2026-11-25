@@ -23,6 +23,8 @@ pub(crate) struct ModelSide<'a> {
     pub tweezer: &'a crate::fold::Tweezer,
     pub scene: &'a motion_atom::Scene,
     pub factor: &'a dyn Fn([f64; 2]) -> f64,
+    /// The split, where the model splits (D12 then `split_into_flat` in place of the decay).
+    pub split: Option<&'a crate::split::Split>,
 }
 
 /// A node's extra inputs at a point (spec 12 §5.2, §5.10): the tweezer's truncation after the point's terms, absolute
@@ -70,7 +72,7 @@ pub(crate) fn table_node(model: u64, side: &ModelSide, tables: &Tables, point: &
     let made = with_buffers(model, |b| {
         let sc = b.table.get_or_insert_with(|| Box::new(TableScratch::default()));
         let sc = sc.downcast_mut::<TableScratch>().expect("the table scratch");
-        node_into(side.fold, tables, point, making, rule, &inputs, sc, &mut node)
+        node_into(side.fold, tables, point, making, rule, &inputs, side.split, sc, &mut node)
     });
     match made {
         Ok(m) => {

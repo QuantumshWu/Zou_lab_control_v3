@@ -349,10 +349,6 @@ fn fold_scales_hold_the_direct_terms() {
         eprintln!("MEASURED {name}: direct {direct:.3e} largest {:.3e} numerator {:.3e} s2' {s2:.3e}", generator.largest, generator.numerator);
         assert!(generator.largest >= direct, "{name}: {} < {direct}", generator.largest);
         assert!(s2 <= 1.0, "{name}: s2' = {s2}");
-        let (reach, _) = crate::tables::Reach::of(&rs, structure.draft().kappa_escape).unwrap();
-        let samples = [[1.0, 1.0, 1.0], [1.0, -1.0, 1.0], [-1.0, 1.0, 1.0], [1.0, 1.0, -1.0]];
-        let (plan, _) = crate::tables::Plan::buy(&rs, reach, &samples).expect("the purchase");
-        assert!(plan.is_some(), "{name}: no tables");
     }
 }
 

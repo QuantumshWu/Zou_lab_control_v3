@@ -247,6 +247,37 @@ impl Node {
         let q = self.layout.n_q * self.layout.n;
         Some((&self.lift[..q], [&self.lift[q..2 * q], &self.lift[2 * q..3 * q], &self.lift[3 * q..4 * q]]))
     }
+    /// The channels as dense matrices (a view made on call): per (class, emission axis) one `Channel`, its components
+    /// by slot with their values and gradients n × n. For readers that need whole matrices (the exact fold's sector);
+    /// the step reads the sparse components (`component`). Work: none counted (a copy).
+    pub fn channels(&self) -> Vec<crate::node::Channel> {
+        use crate::node::{Channel, ChannelPart};
+        use motion_core::Mat;
+        let n = self.layout.n;
+        let zero = || Mat { rows: n, cols: n, data: vec![C64::ZERO; n * n] };
+        let mut out: Vec<Channel> = Vec::new();
+        for (ci, class) in self.layout.classes.iter().enumerate() {
+            for c in &class.components {
+                let at = match out.iter().position(|ch| ch.class == ci && ch.axis == c.axis as usize) {
+                    Some(i) => i,
+                    None => {
+                        out.push(Channel { class: ci, axis: c.axis as usize, components: Vec::new() });
+                        out.len() - 1
+                    }
+                };
+                let mut part = ChannelPart { slot: c.slot as usize, value: zero(), gradient: [zero(), zero(), zero()] };
+                for (e, &(b, a)) in c.entries.iter().enumerate() {
+                    let k = b as usize * n + a as usize;
+                    part.value.data[k] = self.jump[c.start as usize + e];
+                    for i in 0..3 {
+                        part.gradient[i].data[k] = self.jump_grad[c.start as usize + e][i];
+                    }
+                }
+                out[at].components.push(part);
+            }
+        }
+        out
+    }
     /// The probes (F_tot, D_loc per axis and slot), where the node was made with `Making::probes`.
     pub fn probes(&self) -> Option<&Probes> {
         self.probes_made.then_some(&self.probes)
@@ -396,6 +427,54 @@ impl Drop for NodeRef {
             let model = self.model;
             let _ = BUFFERS.try_with(|b| b.borrow_mut().entry(model).or_default().pool.push(node));
         }
+    }
+}
+
+/// A hand-made legacy node as a flat node (tests only: the tests that build their nodes by hand or compare the two
+/// paths): its own layout with every channel component dense (n² entries), the decay copied per slot, the lift's
+/// values with zero gradients; classes by the legacy channels' class index, each `class` given.
+#[cfg(test)]
+impl Node {
+    pub(crate) fn from_legacy(old: &crate::node::LegacyNode, class: Class) -> Node {
+        let n = old.dimension;
+        let beats: Vec<Beat> = old.beats.iter().map(|&value| Beat { coordinates: Vec::new(), value }).collect();
+        let mut classes: Vec<ClassLayout> = Vec::new();
+        let mut jump = Vec::new();
+        let mut jump_grad = Vec::new();
+        for ch in &old.channels {
+            while classes.len() <= ch.class {
+                classes.push(ClassLayout { class: class.clone(), components: Vec::new() });
+            }
+            for part in &ch.components {
+                let start = jump.len() as u32;
+                let mut entries = Vec::with_capacity(n * n);
+                for b in 0..n {
+                    for a in 0..n {
+                        entries.push((b as u16, a as u16));
+                        jump.push(part.value.data[b * n + a]);
+                        jump_grad.push(std::array::from_fn(|i| if part.gradient[i].rows == n { part.gradient[i].data[b * n + a] } else { C64::ZERO }));
+                    }
+                }
+                classes[ch.class].components.push(ComponentLayout { axis: ch.axis as u8, slot: part.slot as u32, reference: 0, start, end: jump.len() as u32, entries });
+            }
+        }
+        let n_q = if old.lift.data.is_empty() { 0 } else { old.lift.rows };
+        let layout = Arc::new(NodeLayout { n, beats, classes, jump_len: jump.len(), decay_pairs: Vec::new(), n_q, patterns: Vec::new(), clears: Vec::new() });
+        let mut node = Node::template(&layout);
+        (node.r, node.kappa, node.t) = (old.r, old.kappa, old.t);
+        node.elements.copy_from_slice(&old.elements);
+        for (k, d) in old.decay.iter().enumerate() {
+            node.decay[k * n * n..(k + 1) * n * n].copy_from_slice(&d.data);
+        }
+        node.jump = jump;
+        node.jump_grad = jump_grad;
+        if n_q > 0 {
+            node.lift = old.lift.data.clone();
+            node.lift.resize(4 * n_q * n, C64::ZERO);
+        }
+        node.deviation = [old.deviation.x_pop, old.deviation.x_t];
+        node.work = old.work;
+        node
     }
 }
 

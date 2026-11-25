@@ -49,6 +49,8 @@ use motion_core::{Herm, Mat, Vec3, Work, C64};
 /// The node's flat layout, pool and buffers (spec 13 §1.1, §9); crate-internal until the switch-over.
 pub(crate) mod flat;
 
+pub use flat::{tensor_index, ClassLayout, ComponentLayout, DecayPair, Making, Node, NodeLayout, NodeRef, Probes};
+
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -137,7 +139,7 @@ pub struct Deviation {
 
 /// A node (spec §1): the model at (r, κ, t), stored flat.
 #[derive(Clone, Debug)]
-pub struct Node {
+pub(crate) struct LegacyNode {
     /// The point (µm, 1/µm, µs).
     pub r: Vec3,
     pub kappa: Vec3,
@@ -158,17 +160,17 @@ pub struct Node {
     pub(crate) work: Work,
 }
 
-impl Node {
+impl LegacyNode {
     /// A node with every element zero (and counted in `nodes_made`): n states, the beat slots `beats` (the rest beat first), a lift of `lift_rows`
     /// × n, no channel, no fast noise, zero deviation and work (crate-internal; the fold, the split and the tables fill
     /// it in place, `13_node.md` §1, §5). Precondition: `beats` non-empty. Work: none counted (the filler counts its
     /// own).
-    pub(crate) fn empty(r: Vec3, kappa: Vec3, t: f64, dimension: usize, beats: Vec<f64>, lift_rows: usize) -> Node {
+    pub(crate) fn empty(r: Vec3, kappa: Vec3, t: f64, dimension: usize, beats: Vec<f64>, lift_rows: usize) -> LegacyNode {
         debug_assert!(!beats.is_empty(), "a node carries the rest beat at least");
         NODES_MADE.fetch_add(1, Ordering::Relaxed);
         let n2 = dimension * dimension;
         let slots = beats.len();
-        Node {
+        LegacyNode {
             r,
             kappa,
             t,
@@ -236,7 +238,7 @@ impl Node {
     /// returned.
     pub(crate) fn set_decay(&mut self, pair: &dyn Fn(usize, usize) -> Option<usize>) -> Work {
         let n = self.dimension;
-        let (gamma, mut work) = Node::decay_of(&self.channels, n, self.slots(), pair);
+        let (gamma, mut work) = LegacyNode::decay_of(&self.channels, n, self.slots(), pair);
         let half_i = C64::new(0.0, 0.5);
         for (slot, g) in gamma.iter().enumerate() {
             let range = self.elements_of(slot);

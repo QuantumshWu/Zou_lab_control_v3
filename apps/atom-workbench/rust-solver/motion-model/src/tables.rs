@@ -37,23 +37,21 @@ pub(crate) mod kernel;
 mod kinematics;
 
 pub use kinematics::Kinematics;
-mod buy;
 mod fit;
 mod read;
 mod purchase;
 mod glue;
-mod lay;
 mod reach;
 
-pub(crate) use buy::{buy_with, node_with};
+pub use read::Tables as Plan;
+pub(crate) use glue::{buy_tables, table_node, ModelSide};
 
 pub use reach::{IntensityBox, Reach};
 
-use crate::fold::Rs;
-use crate::node::Node;
+use crate::node::LegacyNode as Node;
 use motion_core::units::{ORDER, POPULATION_TARGET, TEMPERATURE_TARGET};
 use motion_core::{Chebyshev, Lu, Mat, Vec3, Work, C64, MOVED};
-use std::sync::atomic::{AtomicU64, Ordering};
+
 
 // ---------------------------------------------------------------------------------------------------------------------
 // The fold's side of the tables: `Tabled` (crate-internal interface; the fold `Rs` implements it in fold.rs, the
@@ -368,118 +366,6 @@ pub struct TableRecord {
     pub refused: u64,
     /// The nodes beyond their share or needing more terms than the table holds, booked as they are (spec §2.3).
     pub beyond: u64,
-}
-
-/// One piece [s_lo, s_hi] of the tables (spec §2.2).
-#[derive(Clone, Debug)]
-pub(crate) struct Piece {
-    pub s_lo: f64,
-    pub s_hi: f64,
-    /// None for a void piece ("表拒": its nodes take the point fold).
-    pub fit: Option<PieceFit>,
-}
-
-/// A held piece's interpolants and bounds (spec §2.2, §3; `lay::bounded`).
-#[derive(Clone, Debug)]
-pub(crate) struct PieceFit {
-    /// r_p, the piece's Neumann bound of ‖R(z₀, s)‖₂ over its segments (µs).
-    pub r_p: f64,
-    /// ε_p = x/(1 − x), x = r_p·(‖ΔG‖ + |ΔE|).
-    pub epsilon: f64,
-    /// r_p·‖∇ΔG‖ (the record's; the deviation books ΔG on the values, as the prototype).
-    pub gradient: f64,
-    /// The samples s_i, each one's largest exact ‖R_i‖₂ over the segments, and the largest ‖S‖₂: the node's own bound
-    /// of ‖R(s)‖₂ (`buy::at_s`).
-    pub samples: Vec<f64>,
-    pub sample_norms: Vec<f64>,
-    pub drift: f64,
-    /// `bounds[segment][J]` = [E, E′], each entry's interpolation bound, absolute.
-    pub bounds: Vec<Vec<[f64; 2]>>,
-    /// The piece's own bound [values, slopes], relative to the entries' scales.
-    pub worst: [f64; 2],
-    /// What its interpolation books at a node: [q·worst₀, a·worst₀ + b·worst₁] (the prototype's `Tables::book`).
-    pub booked: [f64; 2],
-    /// `interpolants[segment][J][element]` = (Re, Im) Chebyshev interpolants on [s_lo, s_hi].
-    pub interpolants: Vec<Vec<Vec<(Chebyshev, Chebyshev)>>>,
-}
-
-/// A bought table plan (spec §2).
-#[derive(Debug)]
-pub struct Plan {
-    reach: Reach,
-    record: TableRecord,
-    /// Sorted by s_lo, covering [low, 1].
-    pieces: Vec<Piece>,
-    /// The terms the table holds, J = 0..held.
-    held: usize,
-    /// The lowest s the tables cover.
-    low: f64,
-    /// The spans' dropped share (`Tabled::dropped`).
-    dropped: f64,
-    /// The counters of `TableRecord::refused` and `beyond` (nodes are made in parallel; sums are order-free).
-    refused: AtomicU64,
-    beyond: AtomicU64,
-}
-
-impl Clone for Plan {
-    fn clone(&self) -> Plan {
-        Plan {
-            reach: self.reach.clone(),
-            record: self.record.clone(),
-            pieces: self.pieces.clone(),
-            held: self.held,
-            low: self.low,
-            dropped: self.dropped,
-            refused: AtomicU64::new(self.refused.load(Ordering::Relaxed)),
-            beyond: AtomicU64::new(self.beyond.load(Ordering::Relaxed)),
-        }
-    }
-}
-
-impl Plan {
-    /// Buys the tables for the model's fold at the run's own momenta (spec §2.2–§2.3), as the prototype buys them
-    /// (`buy::buy_with`). Owner: "对积表、片、项数 J、份额". Precondition: `samples` the four sign combinations of the
-    /// walked nodes' rms momentum. Guarantee: every piece held within its target or void; (J_r*, J_f*) the least W of
-    /// the 16 pairs; where no pair keeps the
-    /// deviation within the targets, `Ok(None)`: no tables this run, every node the point fold (spec §5; a normal
-    /// outcome, the tables are a fast way only). Err only where the fold itself fails (at a sample or a piece's
-    /// point). Work: the samples, the pieces' fixed matrices and interpolations, counted (also when none is bought).
-    pub fn buy(rs: &Rs, reach: Reach, samples: &[Vec3; 4]) -> Result<(Option<Plan>, Work), String> {
-        Plan::buy_over(rs, reach, samples, motion_core::units::REGION_INTENSITY)
-    }
-    /// `buy` on [low, 1]: `low` the least tweezer intensity s of the walked nodes (the prototype's `Tabling::low`), the
-    /// lowest s the tables are to cover and where `measured` reads its outermost points. (`buy` passes the trap region's
-    /// edge until the caller passes the walked one.)
-    pub fn buy_over(rs: &Rs, reach: Reach, samples: &[Vec3; 4], low: f64) -> Result<(Option<Plan>, Work), String> {
-        buy_with(rs, reach, samples, low)
-    }
-    /// The node at (r, κ, t) read from the tables (spec §2): none where its piece is void (the caller then takes
-    /// the point fold; the refusal is counted here). Guarantee: its deviation the strict bound of §4. Work: the
-    /// coefficients and the contractions at the node's J, counted.
-    pub fn node(&self, rs: &Rs, r: &Vec3, kappa: &Vec3, t: f64) -> Option<(Node, Work)> {
-        node_with(self, rs, r, kappa, t)
-    }
-    /// The reach bound, the one in the solver (spec §3; owner "可达范围界").
-    pub fn reach(&self) -> &Reach {
-        &self.reach
-    }
-    /// The run record, its counters as they stand (a snapshot: the nodes are made in parallel).
-    pub fn record(&self) -> TableRecord {
-        TableRecord {
-            refused: self.refused.load(Ordering::Relaxed),
-            beyond: self.beyond.load(Ordering::Relaxed),
-            ..self.record.clone()
-        }
-    }
-
-    /// The piece holding s, none below the tables (s < low).
-    fn piece_at(&self, s: f64) -> Option<&Piece> {
-        if !(s >= self.low) || self.pieces.is_empty() {
-            return None;
-        }
-        let i = self.pieces.partition_point(|p| p.s_hi < s);
-        Some(&self.pieces[i.min(self.pieces.len() - 1)])
-    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

@@ -41,7 +41,7 @@
 //! drawn by (class, part) as the channels come.
 
 use crate::fold::Draft;
-use crate::node::{Channel, ChannelPart, Node};
+use crate::node::{Channel, ChannelPart, LegacyNode as Node};
 use crate::structure::{least_work_measure, Structure};
 use crate::tables::Reach;
 use motion_core::units::{rounding, ORDER, POPULATION_TARGET};

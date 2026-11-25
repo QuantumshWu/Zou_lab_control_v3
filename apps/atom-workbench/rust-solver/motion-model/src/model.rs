@@ -9,13 +9,13 @@
 //! there (`12_structure_fold.md` §6.4); the tables (`Plan::buy`). Every node the model gives, table or point fold, is
 //! split in place where the model splits (`split_into`).
 
-use crate::fold::{point_into, Atoms, Blocks, FoldPlan, FoldScratch, Rs, Tweezer};
+use crate::fold::{point_into, Atoms, Blocks, FoldPlan, FoldPoint, FoldScratch, Rs, Tweezer};
 use crate::node::flat::{forget_buffers, next_model, take_node, with_buffers, Making, NodeLayout, NodeRef};
 use crate::structure::{factor, layout_of_plan, Account, LayoutSplit};
 use crate::node::{Class, Node};
-use crate::split::{certify, lay_split, second_order, second_order_flat, split_into, Split};
+use crate::split::{certify, lay_split, second_order_flat, Split};
 use crate::structure::{DropBound, DropCandidate, Retained, Structure};
-use crate::tables::{Plan, Reach};
+use crate::tables::{buy_tables, table_node, Kinematics, ModelSide, Plan, Reach, Walked};
 use motion_atom::{Atom, Cluster, Depths, Floquet, Quadratic, Scene, GROUND};
 use motion_core::units::{ORDER, POPULATION_TARGET, TEMPERATURE_TARGET, UNIT_ROUNDOFF};
 use motion_core::{Vec3, Work, COMPLEX};
@@ -30,12 +30,19 @@ pub struct Model {
     p: Retained,
     /// The structure (B9, B11) of the new path.
     structure: Structure,
-    /// The old path's structure, which `rs` and the split's certificate read until the switch.
+    /// The old path's structure, which `rs` (the reach, the running potential) and the split's certificate read.
     legacy: Structure,
     rs: Rs,
     split: Split,
     /// The tables, or none where they cannot be bought within the targets (every node then the point fold).
-    plan: Option<Plan>,
+    plan: Option<Arc<Plan>>,
+    /// The reach's kinematic part (the purchase's κ_esc and the beams' directions).
+    kinematics: Kinematics,
+    /// The model-error account and the run's length T (µs) the tables' W factor reads with the drop's Y.
+    account: Account,
+    duration: f64,
+    /// The photon classes (the layout's).
+    classes: Vec<Class>,
     reach: Reach,
     clusters: Vec<Cluster>,
     frame: Floquet,
@@ -176,11 +183,13 @@ fn fold_path(
 /// B13 on the new path (spec §6.2, §6.4): the second-order terms chosen on the structure point's node of the unsplit
 /// layout (trap centre, at rest, t = 0; τ_mem `memory` there), the split's targets laid, the plan regrouped by part
 /// and the layout laid again with them. Precondition: `split.split`. Work: the structure point's node and the choice.
-fn split_path(path: &mut FoldPath, split: &mut Split, scene: &Scene, memory: f64, duration: f64) -> Result<Work, String> {
+fn split_path(path: &mut FoldPath, split: &mut Split, scene: &Scene, memory: &dyn Fn(&Node) -> f64, duration: f64) -> Result<Work, String> {
     let mut node = crate::node::flat::Node::template(&path.layout);
     let mut buf = FoldScratch::default();
     let mut work = point_into(&path.plan, scene, [0.0; 3], [0.0; 3], 0.0, Making::default(), None, &mut buf, &mut node)?;
-    let (folded, w) = second_order_flat(split, &node, memory, duration);
+    let tau = memory(&node);
+    let (folded, w) = second_order_flat(split, &node, tau, duration);
+    split.folded = folded.clone();
     work += w;
     let gone = path.structure.dropped_bound.beats.clone();
     let mut plan = (*path.plan).clone();
@@ -321,66 +330,87 @@ impl Model {
         // The split's certificate on the reach (the old path's boxes until `Reach::boxes` reads the fold's columns).
         let (mut split, w) = certify(&structure, &reach);
         work += w;
+        let classes_of = |layout: &NodeLayout| -> Vec<Class> { layout.classes.iter().map(|c| c.class.clone()).collect() };
         if split.split {
-            let (node, w) = rs.point(&[0.0; 3], &[0.0; 3], 0.0)?;
-            work += w;
-            let tau = memory(&node, &structure.blocks, &rs.classes);
-            work += second_order(&mut split, &node, tau, duration);
-            work += split_path(&mut path, &mut split, &scene, tau, duration)?;
+            let classes = classes_of(&path.layout);
+            let blocks = structure.blocks.clone();
+            work += split_path(&mut path, &mut split, &scene, &|node: &Node| memory(node, &blocks, &classes), duration)?;
         }
         let legacy = structure;
         let FoldPath { plan: fold, layout, structure, .. } = path;
         let plan = None;
+        let classes = classes_of(&layout);
+        let kinematics = Kinematics::of(&scene, reach.kappa_escape);
         let clusters: Vec<Cluster> = atom.clusters.iter().filter(|c| c.states.iter().all(|s| p.states.binary_search(s).is_ok())).cloned().collect();
         let state_frames: Vec<Vec<i64>> = p.states.iter().map(|&s| frame.states[s].clone()).collect();
         let state_waves: Vec<Vec3> = state_frames.iter().map(|theta| frame_wave(&scene, &frame, theta)).collect();
         let id = Arc::new(ModelId(next_model()));
-        Ok((Model { scene, atom, tweezer, p, structure, legacy, rs, split, plan, reach, clusters, frame, state_frames, state_waves, fold, layout, id }, work))
+        Ok((Model { scene, atom, tweezer, p, structure, legacy, rs, split, plan, kinematics, account, duration, classes, reach, clusters, frame, state_frames, state_waves, fold, layout, id }, work))
     }
-    /// Buys the tables (`13_node.md` §2.3) at the run's own momenta: `samples` the four sign combinations of the walked
-    /// nodes' rms momentum, `low` the least tweezer intensity share the walked nodes reached (the tables are laid on
-    /// [low, 1]; below it every node takes the point fold). Until then (and where they cannot be bought within the
-    /// targets, `Ok(None)`) the model's nodes are the point fold's, exact. A fold that fails while buying is the
-    /// model's failure. Work: `Plan::buy`'s.
-    pub fn buy_tables(&mut self, samples: &[Vec3; 4], low: f64) -> Result<Work, String> {
-        let _ = low; // `Plan::buy_over(.., low)` once the tables take it (mnode); the whole [0, 1] until then.
-        let (plan, work) = Plan::buy(&self.rs, self.reach.clone(), samples)?;
+    /// What the tables' purchase and read take of the model (`tables::ModelSide`), handed to `f`.
+    fn with_side<R>(&self, f: impl FnOnce(&ModelSide) -> R) -> R {
+        let directions: Vec<Vec3> = self.scene.light().field.beams().iter().map(|b| {
+            let norm = (b.direction[0].powi(2) + b.direction[1].powi(2) + b.direction[2].powi(2)).sqrt();
+            b.direction.map(|x| x / norm)
+        }).collect();
+        let point = |r: Vec3, kappa: Vec3| FoldPoint::of(&self.fold, &self.scene, r, kappa, 0.0).0;
+        let y = self.structure.dropped_bound.y;
+        let factor = |whole: [f64; 2]| {
+            let account = Account { population: self.account.population + whole[0], temperature: self.account.temperature + whole[1] };
+            crate::structure::factor(&account, y, self.duration, 1.0)
+        };
+        let side = ModelSide {
+            fold: &self.fold,
+            layout: &self.layout,
+            kinematics: &self.kinematics,
+            directions,
+            point: &point,
+            tweezer: &self.tweezer,
+            scene: &self.scene,
+            factor: &factor,
+            split: if self.split.split { Some(&self.split) } else { None },
+        };
+        f(&side)
+    }
+    /// Buys the tables (`13_node.md` §2.4, C1–C12) on the scout's walk: its nodes' rms momentum and least tweezer
+    /// intensity share (`Walked`). Until then (and where they cannot be bought within the targets) the model's nodes
+    /// are the point fold's, exact. A fold that fails while buying is the model's failure. Work: the purchase's.
+    pub fn buy(&mut self, walked: &Walked) -> Result<Work, String> {
+        let (plan, work) = self.with_side(|side| buy_tables(side, walked))?;
         self.plan = plan;
         Ok(work)
     }
-    /// The node at (r, κ, t): from the tables, or the point fold where they refuse or were not bought (spec §2, §5). Guarantee: the
-    /// split applied when the model splits. Work: `Node::work()`.
-    pub fn node(&self, r: &Vec3, kappa: &Vec3, t: f64) -> Result<Node, String> {
-        let table = self.plan.as_ref().and_then(|plan| plan.node(&self.rs, r, kappa, t));
-        let mut node = match table {
-            Some((n, _)) => n,
-            None => self.rs.point(r, kappa, t)?.0,
-        };
-        if self.split.split {
-            split_into(&mut node, &self.split);
+    /// The node at (r, κ, t) from this thread's pool (spec 13 §8, §9): off the tables, or the point fold where they
+    /// refuse (counted) or were not bought. Guarantee: the split applied when the model splits. Work: `Node::work()`.
+    pub fn node(&self, r: Vec3, kappa: Vec3, t: f64, making: Making) -> Result<NodeRef, String> {
+        if let Some(tables) = &self.plan {
+            let (point, w) = FoldPoint::of(&self.fold, &self.scene, r, kappa, t);
+            if let Ok(mut node) = self.with_side(|side| table_node(self.id.0, side, tables, &point, making)) {
+                node.work += w;
+                return Ok(node);
+            }
         }
-        Ok(node)
-    }
-    /// The point fold's node at (r, κ, t) (spec §5). Guarantee: the split applied when the model splits. Work:
-    /// `Node::work()`.
-    pub fn point_node(&self, r: &Vec3, kappa: &Vec3, t: f64) -> Result<Node, String> {
-        let (mut node, _) = self.rs.point(r, kappa, t)?;
-        if self.split.split {
-            split_into(&mut node, &self.split);
-        }
-        Ok(node)
+        self.point_node(r, kappa, t, making)
     }
     /// The point fold's node at (r, κ, t) on the new path (spec 12 §7): a node from this thread's pool of the model,
     /// filled by `fold::point_into` with this thread's `FoldScratch`; split in place where the model splits (B13,
-    /// `split_into_flat`, the decay made after the dressing). Work:
-    /// `Node::work()`.
-    pub fn point_node_flat(&self, r: Vec3, kappa: Vec3, t: f64, making: Making) -> Result<NodeRef, String> {
+    /// `split_into_flat`, the decay made after the dressing). Work: `Node::work()`.
+    pub fn point_node(&self, r: Vec3, kappa: Vec3, t: f64, making: Making) -> Result<NodeRef, String> {
         let mut node = take_node(self.id.0, &self.layout);
         with_buffers(self.id.0, |b| {
             let any = b.fold.get_or_insert_with(|| Box::new(FoldScratch::default()));
             let scratch = any.downcast_mut::<FoldScratch>().expect("the fold's scratch");
             point_into(&self.fold, &self.scene, r, kappa, t, making, Some(&self.split), scratch, &mut node)
         })?;
+        Ok(node)
+    }
+    /// The old path's point node (the legacy fold), for the tests that compare the two paths.
+    #[cfg(test)]
+    pub(crate) fn legacy_point_node(&self, r: &Vec3, kappa: &Vec3, t: f64) -> Result<crate::node::LegacyNode, String> {
+        let (mut node, _) = self.rs.point(r, kappa, t)?;
+        if self.split.split {
+            crate::split::split_into(&mut node, &self.split);
+        }
         Ok(node)
     }
     /// The fold's plan (B8–B12), which the tables buy on (`Plan::buy`).
@@ -402,11 +432,11 @@ impl Model {
     /// The bought tables, whose `record()` the run record reads (shares, the term pair, the refusals, beyond); None
     /// where they could not be bought within the targets (every node then the point fold).
     pub fn tables(&self) -> Option<&Plan> {
-        self.plan.as_ref()
+        self.plan.as_deref()
     }
-    /// The photon classes.
+    /// The photon classes (the layout's).
     pub fn classes(&self) -> &[Class] {
-        &self.rs.classes
+        &self.classes
     }
     /// The explicit clusters of P: the atom's clusters whose states P holds.
     pub fn clusters(&self) -> &[Cluster] {

@@ -48,7 +48,7 @@ impl Rates {
     /// quantities. Work: per slot and component 3n², per channel two n³ products, counted.
     pub fn of(node: &Node, velocity: [f64; 3], t: f64) -> (Rates, Work) {
         let n = node.dimension();
-        let beats = node.beats().to_vec();
+        let beats: Vec<f64> = node.beats().iter().map(|b| b.value).collect();
         let phases: Vec<C64> = beats.iter().map(|&w| C64::cis(-w * t)).collect();
         let mut work = Work(ELEMENTARY * phases.len() as f64);
         let mut gdot = Mat::zeros(n, n);
@@ -70,11 +70,11 @@ impl Rates {
             work += Work(5.0 * COMPLEX * (n * n) as f64);
             g.push(gk);
             a.push(ak);
-            decay.push(node.decay(k).clone());
+            decay.push(Mat { rows: n, cols: n, data: node.decay(k).to_vec() });
         }
         let (mut l, mut ldot, mut parts) = (Vec::new(), Vec::new(), Vec::new());
         let half = C64::new(0.0, -0.5);
-        for c in node.channels() {
+        for c in &node.channels() {
             let lc = compose(n, c.components.iter().map(|p| (p.slot, &p.value)), &phases, &mut work);
             let mut beat = Mat::zeros(n, n);
             let mut grad = Mat::zeros(n, n);

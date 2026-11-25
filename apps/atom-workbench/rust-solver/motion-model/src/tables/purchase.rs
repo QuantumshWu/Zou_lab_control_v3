@@ -128,7 +128,7 @@ fn node_at(pur: &Purchase, tables: &Tables, r: Vec3, kappa: Vec3, making: Making
     let inputs = NodeInputs { truncation, member_spread: spread };
     let mut node = Node::template(pur.layout);
     node.start(r, kappa, 0.0, making);
-    let made = node_into(pur.fold, tables, &point, making, rule, &inputs, sc, &mut node).ok()?;
+    let made = node_into(pur.fold, tables, &point, making, rule, &inputs, None, sc, &mut node).ok()?;
     Some((made, node, point))
 }
 

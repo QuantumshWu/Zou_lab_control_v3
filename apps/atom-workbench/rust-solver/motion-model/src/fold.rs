@@ -69,7 +69,7 @@ pub use fold_plan::{
 };
 pub(crate) use slots::Slots;
 
-use crate::node::{Class, Node};
+use crate::node::{Class, LegacyNode as Node};
 use crate::structure::{Retained, Structure};
 use crate::tables::{Affine, ClassInterpolation, ClassScale, Fixed, FixedSource, ReachColumn, Residual, Segment, Tabled, Terms};
 use motion_atom::{Atom, Depths, Floquet, Scene, GROUND, STATES};
@@ -408,7 +408,7 @@ impl Rs {
     /// every column at its own frequency with each beam's own Doppler shift, one resolvent per family member (no
     /// series); its deviation zero. Work: the coefficients, the folded blocks' spectra and the
     /// contractions, counted (the node's `work`).
-    pub fn point(&self, r: &Vec3, kappa: &Vec3, t: f64) -> Result<(Node, Work), String> {
+    pub(crate) fn point(&self, r: &Vec3, kappa: &Vec3, t: f64) -> Result<(Node, Work), String> {
         let (point, mut work) = Point::of(&self.tweezer.scene, &self.legs, r, kappa, t)?;
         let s = point.s.clamp(0.0, 1.0);
         // The exact generator at the point: the affine one with ΔG, the columns' energies with its diagonal.

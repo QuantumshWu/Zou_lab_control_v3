@@ -1,9 +1,14 @@
 //! Tests of the run model (`13_node.md` §7, `02_pipeline.md` step 5).
 
 use super::*;
-use motion_core::{Mat, C64};
+use motion_core::C64;
 use crate::fold::tests::{ground, setup};
 use crate::structure::{Term, Tier};
+
+/// A scout's walk of `nodes` nodes at rms momentum `k` per axis, its least tweezer intensity share `low`.
+fn walked(k: f64, low: f64) -> Walked {
+    Walked { sum_k2: [k * k * 16.0; 3], nodes: 16, least_s: low }
+}
 
 /// `Model::build`'s guarantees on the tweezer and a beam, all-ground P: the tables bought; the node from the tables
 /// within its own deviation of the point fold's; the frame's vectors per state of P; the classes the fold's; nothing
@@ -11,10 +16,9 @@ use crate::structure::{Term, Tier};
 #[test]
 fn model_build_and_nodes() {
     let (scene, atom, tweezer, _) = setup("tweezer-beam");
-    let samples = [[1.0, 1.0, 1.0], [1.0, -1.0, 1.0], [-1.0, 1.0, 1.0], [1.0, 1.0, -1.0]];
     let (mut model, mut work) = Model::build(scene, atom, tweezer, ground(), None, 100.0, &|_, _, _| 10.0).expect("the model");
     assert!(model.tables().is_none(), "no tables before they are bought");
-    work += model.buy_tables(&samples, 0.0).expect("the purchase");
+    work += model.buy(&walked(1.0, 0.0)).expect("the purchase");
     assert!(work.0 > 0.0);
     assert!(model.tables().is_some());
     assert!(!model.is_explicit());
@@ -24,11 +28,11 @@ fn model_build_and_nodes() {
     assert!(model.structure().dropped_bound.prefix.is_empty());
     let r = [0.05, -0.02, 0.01];
     let kappa = [0.5, 0.2, -0.1];
-    let table = model.node(&r, &kappa, 0.0).expect("the node");
-    let point = model.point_node(&r, &kappa, 0.0).expect("the point node");
+    let table = model.node(r, kappa, 0.0, Making::default()).expect("the node");
+    let point = model.point_node(r, kappa, 0.0, Making::default()).expect("the point node");
     let n = table.dimension();
     let scale = point.generator(0).iter().map(|z| z.abs()).fold(0.0, f64::max);
-    let x = table.deviation().x_pop.max(table.deviation().x_t);
+    let x = table.deviation()[0].max(table.deviation()[1]);
     for k in 0..n * n {
         let d = (table.generator(0)[k] - point.generator(0)[k]).abs();
         assert!(d <= (x + 1e-9) * scale, "element {k}: {d} against {x}·{scale}");
@@ -43,13 +47,12 @@ fn model_explicit_builds() {
     let mut states: Vec<usize> = (0..GROUND).chain(cluster.states.iter().copied()).collect();
     states.sort_unstable();
     let p = Retained { states };
-    let samples = [[0.5, 0.5, 0.5], [0.5, -0.5, 0.5], [-0.5, 0.5, 0.5], [0.5, 0.5, -0.5]];
     let (mut model, _) = Model::build(scene, atom, tweezer, p.clone(), None, 10.0, &|_, _, _| 1.0).expect("the explicit model");
-    model.buy_tables(&samples, 0.0).expect("the purchase");
+    model.buy(&walked(0.5, 0.0)).expect("the purchase");
     assert!(model.is_explicit());
-    let node = model.point_node(&[0.0; 3], &[0.0; 3], 0.0).unwrap();
+    let node = model.point_node([0.0; 3], [0.0; 3], 0.0, Making::default()).unwrap();
     assert_eq!(node.dimension(), p.states.len());
-    assert!(node.decay(0).data.iter().any(|z| z.re > 0.0), "the explicit excited states decay");
+    assert!(node.decay(0).iter().any(|z| z.re > 0.0), "the explicit excited states decay");
 }
 
 /// On the app's R1_TWEEZER the model builds -- with or without tables -- and its node at the focus is finite.
@@ -58,119 +61,60 @@ fn model_builds_on_r1_tweezer() {
     let line: serde_json::Value = serde_json::from_str(include_str!("../../../motion/refs/scenes/R1_TWEEZER.json")).unwrap();
     let request = motion_atom::Request::from_native(&line).expect("R1_TWEEZER");
     let (scene, atom, tweezer, _) = crate::fold::tests::setup_request(request);
-    let samples = [[1.0, 1.0, 1.0], [1.0, -1.0, 1.0], [-1.0, 1.0, 1.0], [1.0, 1.0, -1.0]];
     let (mut model, _) = Model::build(scene, atom, tweezer, ground(), None, 1000.0, &|_, _, _| 10.0).expect("the model");
-    model.buy_tables(&samples, 0.0).expect("the purchase");
-    let node = model.node(&[0.0; 3], &[0.0; 3], 0.0).expect("the node");
+    model.buy(&walked(1.0, 0.0)).expect("the purchase");
+    let node = model.node([0.0; 3], [0.0; 3], 0.0, Making::default()).expect("the node");
     assert!(node.generator(0).iter().all(|z| z.re.is_finite() && z.im.is_finite()));
     assert!(model.depths().0.iter().all(|d| d.is_finite() && *d < 0.0));
 }
 
-/// PGC 3D's all-ground model (the old engine's reference request): whether the tables are bought, and the node's
-/// time by part -- a timing (run by name, `--release`).
+/// PGC 3D's all-ground model on the new path (spec 13 §2.4, §8): the purchase's time and record, the table node's and
+/// the point fold's time per node from the pool, against spec 13's ~20–26 µs a table node. The walk: `PGC3D_WALK`
+/// = "k low" (rms momentum per axis, 1/µm; least share), default "6 0.5". A timing (run by name, `--release`).
 #[test]
 #[ignore = "timing: run by name with --release"]
 fn model_time_pgc3d_nodes() {
     use std::time::Instant;
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../motion/refs/requests/PGC3D_1ms.json");
-    let mut line: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-    if let Some(forms) = line["model"]["motion"]["outsideForms"].as_array_mut() {
-        for form in forms {
-            form.as_object_mut().unwrap().entry("transitions").or_insert(serde_json::json!([]));
-        }
-    }
-    let request = motion_atom::Request::from_native(&line).unwrap();
-    let (scene, atom, tweezer, _) = crate::fold::tests::setup_request(request);
-    let samples = [[1.0, 1.0, 1.0], [-1.0, 1.0, 1.0], [1.0, -1.0, 1.0], [1.0, 1.0, -1.0]];
+    let (scene, atom, tweezer) = pgc3d();
+    let walk = std::env::var("PGC3D_WALK").unwrap_or_else(|_| "6 0.5".into());
+    let w: Vec<f64> = walk.split_whitespace().map(|x| x.parse().unwrap()).collect();
     let t = Instant::now();
-    let (mut model, _) = Model::build(scene.clone(), atom, tweezer, ground(), None, 3.0, &|_, _, _| 0.0).unwrap();
-    model.buy_tables(&samples, 0.0).unwrap();
-    eprintln!("TIME dropped {:?}", model.structure().dropped_bound);
-    eprintln!("TIME build {:.3} s; tables {}; split {}; beats {}; segments {}; blocks {:?}", t.elapsed().as_secs_f64(), model.tables().is_some(), model.split().split, model.structure().beats.len(), model.rs.plan.segments.len(), model.rs.plan.blocks.iter().map(|b| b.states.len()).collect::<Vec<_>>());
+    let (mut model, _) = Model::build(scene, atom, tweezer, ground(), None, 3.0, &|_, _, _| 0.0).unwrap();
+    let plan = model.fold_plan();
+    eprintln!("TIME build {:.3} s; split {}; slots {}; elements per order {}; segments {}; dropped {:?}", t.elapsed().as_secs_f64(), model.split().split, model.layout().beats.len(), plan.elements_per_order(), plan.segments.len(), model.structure().dropped_bound);
+    let t = Instant::now();
+    let work = model.buy(&walked(w[0], w[1])).unwrap();
+    eprintln!("TIME buy {:.3} s (work {:.3e}); tables {}", t.elapsed().as_secs_f64(), work.0, model.tables().is_some());
     if let Some(p) = model.tables() {
         eprintln!("TIME record {:?}", p.record());
     }
-    let per: usize = model.rs.plan.segments.iter().map(|s| s.rows * s.cols).sum();
-    eprintln!("TIME elements per order {per}; families {}; hamiltonian legs {:?}; channel legs {}", model.rs.legs.families.len(), model.rs.legs.hamiltonian.iter().map(|l| l.coef).collect::<Vec<_>>(), model.rs.legs.channels.len());
-    let mut by: std::collections::BTreeMap<String, (usize, usize)> = Default::default();
-    for run in &model.rs.plan.runs {
-        let seg = &model.rs.plan.segments[run.segment];
-        let key = format!("{:?} block {}", match run.output { crate::fold::Output::Pair(_) => "pair", crate::fold::Output::Jump(_) => "jump", crate::fold::Output::Lift => "lift" }, run.block);
-        let e = by.entry(key).or_insert((0, 0));
-        e.0 += 1;
-        e.1 += seg.rows * seg.cols;
-    }
-    for (k, (n, el)) in by {
-        eprintln!("TIME   {k}: segments {n} elements {el}");
-    }
-    let r = [0.05, 0.01, -0.02];
-    let kappa = [1.0, -1.0, 0.5];
-    let reps = 200;
+    let reps = 400;
     let time = |label: &str, f: &mut dyn FnMut()| {
         f();
         let t = Instant::now();
         for _ in 0..reps {
             f();
         }
-        eprintln!("TIME {label:28} {:9.1} µs", t.elapsed().as_secs_f64() / reps as f64 * 1e6);
+        eprintln!("TIME {label:28} {:9.2} µs", t.elapsed().as_secs_f64() / reps as f64 * 1e6);
     };
-    time("model.node", &mut || {
-        model.node(&r, &kappa, 0.0).unwrap();
-    });
-    time("model.point_node", &mut || {
-        model.point_node(&r, &kappa, 0.0).unwrap();
-    });
-    if let Some(p) = model.tables() {
-        time("plan.node (tables)", &mut || {
-            p.node(&model.rs, &r, &kappa, 0.0);
+    let making = Making { lift: false, probes: false };
+    for (r, kappa) in [([0.05, 0.01, -0.02], [1.0, -1.0, 0.5]), ([0.2, -0.1, 0.3], [4.0, 2.0, -3.0])] {
+        eprintln!("TIME at r {r:?} κ {kappa:?}");
+        time("model.node", &mut || {
+            drop(model.node(r, kappa, 0.0, making).unwrap());
         });
+        time("model.node (probes)", &mut || {
+            drop(model.node(r, kappa, 0.0, Making { lift: false, probes: true }).unwrap());
+        });
+        time("model.point_node", &mut || {
+            drop(model.point_node(r, kappa, 0.0, making).unwrap());
+        });
+        let node = model.node(r, kappa, 0.0, making).unwrap();
+        eprintln!("TIME node deviation {:?}, work {:.3e}", node.deviation(), node.work().0);
     }
-    let rs = &model.rs;
-    let (point, _) = crate::fold::Point::of(&scene, &rs.legs, &r, &kappa, 0.0).unwrap();
-    time("point: coefficients", &mut || {
-        crate::fold::Point::of(&scene, &rs.legs, &r, &kappa, 0.0).unwrap();
-    });
-    let (delta, _) = rs.legs.delta_g(&point);
-    time("point: delta G", &mut || {
-        rs.legs.delta_g(&point);
-    });
-    let shift: Vec<f64> = (0..32).map(|x| delta[(x, x)].re).collect();
-    time("point: spectra", &mut || {
-        rs.plan.spectra_with(point.s, Some(&delta)).unwrap();
-    });
-    let (spectra, _) = rs.plan.spectra_with(point.s, Some(&delta)).unwrap();
-    time("point: fixed (J = 2)", &mut || {
-        rs.plan.fixed_general(&rs.legs, &spectra, point.s, Some(&shift), None, 2, None);
-    });
-    let fixed = rs.plan.fixed_general(&rs.legs, &spectra, point.s, Some(&shift), None, 2, None).0.fixed;
-    time("point: contraction", &mut || {
-        rs.contract_node(&point, &fixed, crate::tables::Terms { rate: 1, friction: 2 }).unwrap();
-    });
-    time("scales (J = 0)", &mut || {
-        rs.class_scales(&point, &fixed);
-    });
-    let bounds: Vec<Vec<[f64; 2]>> = rs.plan.segments.iter().map(|_| vec![[1.0, 1.0]; 2]).collect();
-    time("interpolated (J = 2)", &mut || {
-        rs.class_interpolations(&point, &bounds, crate::tables::Terms { rate: 2, friction: 2 });
-    });
-    let elements: usize = rs.plan.segments.iter().map(|s| s.rows * s.cols).sum();
-    eprintln!("TIME segment elements per order {elements} in {} segments, runs {}", rs.plan.segments.len(), rs.plan.runs.len());
-    time("point: resolvent bound", &mut || {
-        rs.plan.resolvent_bound(&rs.legs, &spectra, point.s, Some(&shift));
-    });
-    let (dg, _) = rs.legs.delta_g_gradient(&point);
-    eprintln!("TIME dg scalar? {:?}", dg.iter().map(|d| (0..32).all(|i| (0..32).all(|j| d[(i, j)] == if i == j { d[(0, 0)] } else { C64::ZERO }))).collect::<Vec<_>>());
-    let hats: Vec<Mat> = rs.plan.blocks.iter().map(|b| Mat { rows: b.states.len(), cols: b.states.len(), data: vec![C64::ZERO; b.states.len() * b.states.len()] }).collect();
-    time("point: fixed with one inner axis", &mut || {
-        rs.plan.fixed_general(&rs.legs, &spectra, point.s, Some(&shift), Some(&[(hats.clone(), vec![0.0; 32]), (Vec::new(), Vec::new()), (Vec::new(), Vec::new())]), 2, None);
-    });
-    let base = rs.point(&r, &kappa, 0.0).unwrap().0;
-    time("split_into", &mut || {
-        let mut n = base.clone();
-        crate::split::split_into(&mut n, model.split());
-    });
-    let node = model.node(&r, &kappa, 0.0).unwrap();
-    eprintln!("TIME node n {} slots {} channels {}", node.dimension(), node.beats().len(), node.channels().len());
+    if let Some(p) = model.tables() {
+        eprintln!("TIME record after {:?}", p.record());
+    }
 }
 
 /// PGC 3D's selection reference (P all 32 states, nothing folded but the tweezer): the point fold's time by part (run
@@ -224,7 +168,7 @@ fn model_time_pgc3d_reference() {
     eprintln!("TIME ref node slots {} channels {} components {}", node.beats().len(), node.channels().len(), comps);
     let pair = |a: usize, b: usize| if a == b { Some(0) } else { None };
     time("ref decay products", &mut || {
-        crate::node::Node::decay_of(node.channels(), 32, node.beats().len(), &pair);
+        crate::node::LegacyNode::decay_of(node.channels(), 32, node.beats().len(), &pair);
     });
 }
 
@@ -259,11 +203,11 @@ fn model_pgc3d_fold_path() {
     eprintln!("PATH split {} folded {:?} products {} dressings {} jump elements {}; dropped beats {} parts {:?}; exact blocks {:?}", model.split().split, model.split().layout.folded.iter().map(|f| (f.0, f.1.len())).collect::<Vec<_>>(), model.split().layout.product_terms.len(), model.split().layout.dressing_terms.len(), plan.jump_elements.len(), model.structure().dropped_bound.beats.len(), model.structure().dropped_bound.parts, model.structure().blocks);
     let (r, kappa) = ([0.05, 0.01, -0.02], [1.0, -1.0, 0.5]);
     let making = crate::node::flat::Making { lift: false, probes: false };
-    drop(model.point_node_flat(r, kappa, 0.0, making).unwrap());
+    drop(model.point_node(r, kappa, 0.0, making).unwrap());
     let reps = 200;
     let t = Instant::now();
     for _ in 0..reps {
-        drop(model.point_node_flat(r, kappa, 0.0, making).unwrap());
+        drop(model.point_node(r, kappa, 0.0, making).unwrap());
     }
     eprintln!("PATH point fold {:.1} us per node", t.elapsed().as_secs_f64() * 1e6 / reps as f64);
 }
@@ -284,8 +228,8 @@ fn model_split_flat_matches_old() {
         }
         split_seen += 1;
         let (r, kappa) = ([0.05, 0.01, -0.02], [1.0, -1.0, 0.5]);
-        let old = model.point_node(&r, &kappa, 0.0).unwrap();
-        let new = model.point_node_flat(r, kappa, 0.0, crate::node::flat::Making::default()).unwrap();
+        let old = model.legacy_point_node(&r, &kappa, 0.0).unwrap();
+        let new = model.point_node(r, kappa, 0.0, crate::node::flat::Making::default()).unwrap();
         let n = new.dimension();
         let parts = &model.split().layout.parts;
         let scale = old.generator(0).iter().map(|z| z.abs()).fold(0.0, f64::max);
@@ -335,7 +279,7 @@ fn model_split_flat_folds_as_old() {
     let mut old_split = model.split().clone();
     old_split.folded = vec![0];
     let mut old = model.rs.point(&r, &kappa, 0.0).unwrap().0;
-    split_into(&mut old, &old_split);
+    crate::split::split_into(&mut old, &old_split);
     let n = node.dimension();
     let scale = old.generator(0).iter().map(|z| z.abs()).fold(0.0, f64::max);
     let mut largest = 0.0_f64;
