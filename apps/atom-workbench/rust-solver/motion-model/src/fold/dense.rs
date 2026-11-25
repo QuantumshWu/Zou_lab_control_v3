@@ -1,7 +1,7 @@
 //! Small dense helpers of the fold: matrices built element by element, the resolvent from a spectrum. Nothing here is
 //! a quantity of the solver's; the products and decompositions are `motion_core`'s.
 
-use motion_core::{eig, eig_no_kappa, Eig, EigError, Mat, Work, C64, COMPLEX, DIVISION, MOVED};
+use motion_core::{eig, eig_no_kappa, kappa2_up, Eig, EigError, Mat, Work, C64, COMPLEX, DIVISION, MOVED};
 
 /// The rows × cols matrix of `f(i, j)`. Work: none counted (set-up).
 pub(crate) fn from_fn(rows: usize, cols: usize, f: impl Fn(usize, usize) -> C64) -> Mat {
@@ -53,8 +53,9 @@ pub(crate) struct Spectrum {
 impl Spectrum {
     /// The spectrum of the d × d block generator G, decomposed per connected component of its graph (the
     /// off-diagonal exact nonzeros): V and W block-diagonal with exact zeros between components, so the resolvent keeps
-    /// the generator's block structure exactly (`motion_core::eig` per component). κ₂ ≤ ‖V‖₂‖W‖₂ of the whole.
-    /// Work: the components' `eig`s and the two 2-norms.
+    /// the generator's block structure exactly (`motion_core::eig` per component). κ₂ the strict upper bound of the
+    /// whole V's ‖V‖₂‖V⁻¹‖₂ (`motion_core::kappa2_up`, every rounding counted; `12_structure_fold.md` §5.4).
+    /// Work: the components' `eig`s and κ₂'s bound.
     pub(crate) fn of(g: &Mat) -> Result<(Spectrum, Work), EigError> {
         let d = g.rows;
         let local: Vec<usize> = (0..d).collect();
@@ -83,10 +84,9 @@ impl Spectrum {
                 }
             }
         }
-        let (nv, w1) = right.norm2()?;
-        let (nw, w2) = left.norm2()?;
-        work += w1 + w2;
-        Ok((Spectrum { eig: Eig { values, right, left, cond, kappa2: nv * nw } }, work))
+        let (kappa2, w) = kappa2_up(&right, &left);
+        work += w;
+        Ok((Spectrum { eig: Eig { values, right, left, cond, kappa2 } }, work))
     }
 
     /// `of` without κ₂ (`motion_core::eig_no_kappa`), for the readers of λ, V and W alone (the point fold N3, the

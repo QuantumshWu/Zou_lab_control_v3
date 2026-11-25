@@ -406,12 +406,15 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
         let on_table = road.is_some();
         let mut dg = vec![(C64::ZERO, [C64::ZERO; 3]); if on_table { 0 } else { d * d }];
         let (lam, v, wl, s_hat, g_hat): (Vec<C64>, Mat, Mat, Vec<C64>, Vec<(usize, Vec<C64>)>);
-        if let Some((read, _)) = &road {
-            lam = read.values.clone();
-            v = read.right.clone();
-            wl = read.left.clone();
-            s_hat = read.s_hat.clone();
+        let mut road_bounds = None;
+        if let Some((read, bounds)) = road {
+            // The table's read moved in, not copied.
+            lam = read.values;
+            v = read.right;
+            wl = read.left;
+            s_hat = read.s_hat;
             g_hat = Vec::new();
+            road_bounds = Some(bounds);
             stage(6, &mut clock, work, &mut last);
         } else {
             for (ai, entries) in &cache.outside[xi] {
@@ -430,9 +433,9 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
             let (sp, w) = Spectrum::of_no_kappa(&g).map_err(|e| format!("a folded block's spectrum did not converge ({e:?})"))?;
             work += w;
             stage(6, &mut clock, work, &mut last);
-            lam = sp.eig.values.clone();
-            v = sp.eig.right.clone();
-            wl = sp.eig.left.clone();
+            lam = sp.eig.values;
+            v = sp.eig.right;
+            wl = sp.eig.left;
             s_hat = Vec::new();
             g_hat = Vec::new();
         }
@@ -468,7 +471,7 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
         // - gradients: g·r·L·A (∇ΔG, ∇ΔE out), and each resolvent's change in the gradient's terms, ((1 + ε)² − 1)·S_g(r)
         //   + ((1 + ε2)² − 1)·S_g(ρ), S_g(R) = R·(L_g·A + L·A_g) + R²·L·A·‖S‖·max|∂_is|.
         // An H place takes ½ of it, its conjugate place ½; a jump element whole (× W_e at N8).
-        if let Some((_, bounds)) = &road {
+        if let Some(bounds) = &road_bounds {
             let s_norm = norm_bound(&blk.s, d);
             let ds = point.grad_s.iter().map(|x| x.abs()).fold(0.0, f64::max);
             for (q, &zi) in zs.iter().enumerate() {
@@ -520,7 +523,7 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
                 }
             }
         }
-        let v_soa = (v_soa0.0.clone(), v_soa0.1.clone());
+        let v_soa = &v_soa0;
         let s_soa = (s_hat.iter().map(|z| z.re).collect::<Vec<f64>>(), s_hat.iter().map(|z| z.im).collect::<Vec<f64>>());
         let g_soa: Vec<(usize, (Vec<f64>, Vec<f64>))> = g_hat.iter().map(|(a, g)| (*a, (g.iter().map(|z| z.re).collect(), g.iter().map(|z| z.im).collect()))).collect();
         stage(2, &mut clock, work, &mut last);
@@ -711,7 +714,7 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
         // ---- The amplitudes taken to the states' basis once per block, M = V·[Y | ∂Y] (impl-n Out::contract, M = V Ẑ,
         // l.1737–1743), M₀ = V·Y apart; and |V|·Σ_m|M_m| for x_W's member sums.
         let mut m_all = (vec![0.0; d * y4], vec![0.0; d * y4]);
-        cgemm(&v_soa, (&yr, &yim), &mut m_all, d, d, y4);
+        cgemm(v_soa, (&yr, &yim), &mut m_all, d, d, y4);
         stage(21, &mut clock, work, &mut last);
         let mut vabs = vec![0.0_f64; d * ny];
         for i in 0..d {

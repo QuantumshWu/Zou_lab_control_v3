@@ -297,17 +297,17 @@ fn kappa2_bound_holds_where_kappa_is_known() {
         let w = Mat { rows: 2, cols: 2, data: vec![C64::ONE, C64::real(-b), C64::ZERO, C64::ONE] };
         let s = ((b * b + 4.0).sqrt() + b) / 2.0;
         let exact = s * s;
-        let (bound, _, steps) = super::kappa::kappa2_up(&v, &w);
+        let (bound, _, steps) = super::kappa::kappa2_steps(&v, &w);
         println!("b {b:e}: κ₂ {exact:.17e}, bound {bound:.17e}, bound/κ₂ − 1 = {:.2e} ({:.1} u), steps {steps:?}", bound / exact - 1.0, (bound / exact - 1.0) / UNIT_ROUNDOFF);
         // Above by the counted rounding; within 1e-12 but for ŴV's own rounding, γ₃‖|Ŵ||V|‖ ≈ 3u·κ₂ (the check of
         // the inverse cannot know ŴV − I is exactly 0 here).
         assert!(bound >= exact * (1.0 + 4.0 * UNIT_ROUNDOFF) && bound <= exact * (1.0 + 1e-12) * (1.0 + 8.0 * UNIT_ROUNDOFF * exact), "b {b}: {bound} against {exact}");
         let mut off = w.clone();
         off.data[1] = off.data[1] + C64::real(1e-6 / (1.0 + b));
-        let (bound, _, _) = super::kappa::kappa2_up(&v, &off);
+        let (bound, _, _) = super::kappa::kappa2_steps(&v, &off);
         assert!(bound >= exact && bound <= exact * (1.0 + 1e-5) * (1.0 + 8.0 * UNIT_ROUNDOFF * exact), "b {b}: Ŵ off by 1e-6/(1 + b): {bound} against {exact}");
         off.data[0] = off.data[0] + C64::ONE;
-        assert_eq!(super::kappa::kappa2_up(&v, &off).0, f64::INFINITY);
+        assert_eq!(super::kappa::kappa2_steps(&v, &off).0, f64::INFINITY);
     }
     // A diagonal matrix: V = I, Ŵ = I, κ₂ = 1.
     let mut d = Mat::zeros(6, 6);
@@ -352,7 +352,7 @@ fn kappa2_bound_is_above_the_reference_kappa() {
             h
         })] {
             let (e, _) = eig(&a).unwrap();
-            let (_, _, steps) = super::kappa::kappa2_up(&e.right, &e.left);
+            let (_, _, steps) = super::kappa::kappa2_steps(&e.right, &e.left);
             let (reference, width) = kappa2_reference(&e.right, &e.left);
             println!("n {n:2} {kind:14}: κ₂ {reference:.6e} (bracket {width:.1e}), bound {:.6e}, bound/κ₂ {:.4}, steps {steps:?}", e.kappa2, e.kappa2 / reference);
             assert!(width < 1e-10, "n {n} {kind}: the reference's bracket {width:e}");
