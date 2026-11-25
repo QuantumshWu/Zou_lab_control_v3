@@ -47,6 +47,12 @@ impl Spreads {
         Spreads { outputs }
     }
 
+    /// The scout's cloud path per lab axis at output k (`Outputs::path`, the held atoms' mean motion on each axis's
+    /// window): the ‖x̄_P‖ the share-move bound takes; none without a held atom.
+    pub(crate) fn path(&self, k: usize) -> [Option<f64>; 3] {
+        self.outputs.get(k).map_or([None; 3], |(o, _)| o.path)
+    }
+
     /// A look's per-trajectory spread σ = SE·√n on the scout, none where it has no SE.
     fn sigma(&self, look: &Look) -> Option<f64> {
         let (o, n) = self.outputs.get(look.output)?;
