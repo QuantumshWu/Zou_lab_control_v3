@@ -271,6 +271,7 @@ impl Chebyshev {
         (Chebyshev { a, b, coefficients }, Work((n * n) as f64 * 2.0 + (2 * big) as f64 * ELEMENTARY))
     }
     /// The interpolant's value at x ∈ [a, b] by Clenshaw. Work: 2n multiply-adds.
+    #[inline]
     pub fn eval(&self, x: f64) -> (f64, Work) {
         let c = &self.coefficients;
         let u = (2.0 * x - self.a - self.b) / (self.b - self.a);

@@ -84,6 +84,7 @@ impl Stream {
         Stream { key, counter: [0, trajectory as u32, event as u32, (event >> 32) as u32], buffer: [0; 4], used: 4 }
     }
     /// The next 32 random bits. Work: one Philox block (10 rounds) per four draws.
+    #[inline]
     pub fn next_u32(&mut self) -> u32 {
         if self.used == 4 {
             self.buffer = philox(self.counter, self.key);
@@ -94,6 +95,7 @@ impl Stream {
         self.buffer[self.used - 1]
     }
     /// A uniform draw in the open interval (0, 1), 53 bits: (m + ½)·2⁻⁵³ of the 53-bit m. Work: two `next_u32`.
+    #[inline]
     pub fn uniform(&mut self) -> f64 {
         let high = self.next_u32() as u64;
         let bits = ((high << 32) | self.next_u32() as u64) >> 11;
