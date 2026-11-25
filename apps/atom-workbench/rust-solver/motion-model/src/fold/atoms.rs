@@ -11,8 +11,9 @@
 //! - the physical emission Λ_â (key 0, factor 1); the tweezer channels Λ^tw_{â,j} (key c_tw, factor a_tw,
 //!   coefficient δ_tw^j).
 //!
-//! The emission's axes are the lab Cartesian axes of `Atom::reduced_emission`: the step's photon draws its dipole
-//! pattern on them (`14_step.md` §6). (The spec's "the spherical basis with the fewest elements" is escalated.)
+//! The emission's axes are the spherical components q of the quantization frame (spec §5.5, the coordinator's ruling
+//! of 11-25): Λ_q = Σ_a W_aq*·Λ_a = κ_C·D_q†, W the atom's lab map (`Atom::lab_map`); a q component reaches the Δm = q
+//! elements alone. The step draws the photon's pattern from the spherical dipole tensor.
 
 use super::dense::{from_fn, nonzero, zeros};
 use super::fold_plan::{AtomKind, AtomTerm, Atoms};
@@ -37,6 +38,23 @@ pub enum Factor {
     Product(u32, u32),
     /// The tweezer's amplitude a_tw.
     Tweezer,
+}
+
+/// Three Cartesian channel matrices on the spherical components: M_q = Σ_a W_aq*·M_a, an element zero where it is
+/// within the rounding of its terms' moduli (`structure::zero`, 3 terms): the rotation's cancellations.
+pub(crate) fn spherical(m: &[Mat; 3], w: &[[C64; 3]; 3]) -> [Mat; 3] {
+    std::array::from_fn(|q| {
+        from_fn(m[0].rows, m[0].cols, |i, j| {
+            let mut x = C64::ZERO;
+            let mut scale = 0.0;
+            for a in 0..3 {
+                let y = w[a][q].conj() * m[a][(i, j)];
+                x += y;
+                scale += y.abs();
+            }
+            if crate::structure::zero(x, scale, 3) { C64::ZERO } else { x }
+        })
+    })
 }
 
 /// The sparse nonzero entries of a 32 × 32 matrix.
@@ -205,14 +223,17 @@ impl Atoms {
             }
         }
         // The channels.
-        let emission = judged_emission(&atom.emission);
+        let w = atom.lab_map();
+        let emission = judged_emission(&spherical(&atom.emission, w));
+        let reduced = spherical(&atom.reduced_emission, w);
         for axis in 0..3 {
-            let l = from_fn(STATES, STATES, |g, e| if emission[axis][(g, e)] == C64::ZERO { C64::ZERO } else { atom.reduced_emission[axis][(g, e)] });
+            let l = from_fn(STATES, STATES, |g, e| if emission[axis][(g, e)] == C64::ZERO { C64::ZERO } else { reduced[axis][(g, e)] });
             push(&mut atoms, AtomKind::Emission { axis: axis as u8 }, zero_key.clone(), 0, 0, &l);
         }
         let co_key = padded(&unit.co_key, n);
         let ft = factor(&mut kinds, Factor::Tweezer);
         for (j, channels) in tweezer.channel_powers().iter().enumerate() {
+            let channels = spherical(channels, w);
             for axis in 0..3 {
                 push(&mut atoms, AtomKind::TweezerChannel { axis: axis as u8, power: j as u32 }, co_key.clone(), ft, j as u32, &channels[axis]);
             }
