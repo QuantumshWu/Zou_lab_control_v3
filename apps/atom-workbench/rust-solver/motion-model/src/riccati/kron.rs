@@ -9,7 +9,6 @@
 //! Woodbury through r, Λ_F⁻¹ = D⁻¹ − D⁻¹B_F·K⁻¹·V·D⁻¹, K = I_r + V·D⁻¹·B_F (D = diag(μ_F)); its transpose with Kᵀ.
 //! No q × q matrix is made (the prototype's "every product through the recycling's rank, none F × F").
 
-use super::gemm;
 use super::Basis;
 use motion_core::{Lu, Mat, Work, COMPLEX, C64, DIVISION, MOVED};
 use std::sync::Arc;
@@ -81,6 +80,14 @@ impl Basis {
     /// B·w on the slow places `p` and the fast places `f` apart, one landing for both, each place's row put straight
     /// into its part (`land_full`). Work: `land_full`'s.
     pub(super) fn land_parts(&self, w: &Mat, p: &[usize], f: &[usize]) -> (Mat, Mat, Work) {
+        let (mut ps, mut fs) = (Mat::default(), Mat::default());
+        let work = self.land_parts_into(w, p, f, &mut ps, &mut fs);
+        (ps, fs, work)
+    }
+
+    /// `land_parts` into the caller's `ps` and `fs` (shaped on their own buffers, reused over a fixed point's steps).
+    /// Work: `land_full`'s.
+    pub(super) fn land_parts_into(&self, w: &Mat, p: &[usize], f: &[usize], ps: &mut Mat, fs: &mut Mat) -> Work {
         let k = w.cols;
         let d = self.full.len();
         // Per place: its part (0 slow, 1 fast) and row there.
@@ -91,8 +98,13 @@ impl Basis {
         for (row, &place) in f.iter().enumerate() {
             at[place] = (1, row);
         }
-        let (mut ps, mut fs) = (Mat::zeros(p.len(), k), Mat::zeros(f.len(), k));
-        let work = self.land_full(w, |place, values| {
+        for (m, rows) in [(&mut *ps, p.len()), (&mut *fs, f.len())] {
+            m.rows = rows;
+            m.cols = k;
+            m.data.clear();
+            m.data.resize(rows * k, C64::ZERO);
+        }
+        self.land_full(w, |place, values| {
             let (part, row) = at[place];
             let dst = match part {
                 0 => &mut ps.data,
@@ -100,8 +112,7 @@ impl Basis {
                 _ => return,
             };
             dst[row * k..(row + 1) * k].copy_from_slice(values);
-        });
-        (ps, fs, work)
+        })
     }
 
     /// Per block its ground states (node indices below g).
@@ -139,7 +150,7 @@ impl Basis {
                 }
             }
         }
-        let (t, w1) = gemm::mul(&self.u_of(x, grounds), &wide);
+        let (t, w1) = Mat::mul(&self.u_of(x, grounds), &wide);
         (t, w1 + Work(MOVED * (gx.len() * gy.len() * k) as f64))
     }
 
@@ -169,14 +180,14 @@ impl Basis {
                 *z = z.conj();
             }
             let mut ta = Mat::zeros(ng, k);
+            let mut block = Mat::default();
             for a in 0..bx {
                 for j in 0..k {
                     for l in 0..ng {
                         ta.data[l * k + j] = t.data[a * ng * k + j * ng + l];
                     }
                 }
-                let (block, w2) = gemm::mul(&uyc, &ta);
-                work += w2;
+                work += Mat::mul_into(&uyc, &ta, &mut block);
                 for b in 0..by {
                     put(offset + a * by + b, &block.data[b * k..(b + 1) * k]);
                 }
@@ -298,7 +309,7 @@ impl FastBlock {
                 z[(r, c)] = z[(r, c)] * self.dinv[r];
             }
         }
-        let (t, mut work) = gemm::mul(&self.v, &z);
+        let (t, mut work) = Mat::mul(&self.v, &z);
         let (t, w) = k.solve(&t);
         work += w;
         let (u, w) = self.basis.land(&t, &self.f);
@@ -329,7 +340,7 @@ impl FastBlock {
         let (t, w) = kt.solve(&super::transpose(&bt));
         work += w;
         // Vᵀ·t.
-        let (u, w) = gemm::mul(&super::transpose(&self.v), &t);
+        let (u, w) = Mat::mul(&super::transpose(&self.v), &t);
         work += w;
         for r in 0..q {
             for c in 0..x.cols {
@@ -342,7 +353,7 @@ impl FastBlock {
     /// Λ_F·x (x q × k). Work: V·x, B_F· and the diagonal, counted.
     pub fn apply(&self, x: &Mat) -> (Mat, Work) {
         let q = self.f.len();
-        let (t, mut work) = gemm::mul(&self.v, x);
+        let (t, mut work) = Mat::mul(&self.v, x);
         let (mut u, w) = self.basis.land(&t, &self.f);
         work += w;
         for r in 0..q {

@@ -16,7 +16,6 @@
 //!   B (d × r), B_(ab),(ij) = W_ai·W_bj*, takes it to the dressed places -- the Kronecker form of W's ground columns,
 //!   never stored dense (`kron.rs`).
 
-use super::gemm;
 use super::rates::Rates;
 use super::rates::{pattern, Part};
 use super::{Basis, Sector, Spectrum};
@@ -275,8 +274,8 @@ impl Sector {
     /// Guarantee: `unembed(embed(ρ))` = ρ to n·u·κ₂(V)² for ρ in the sector (its blocks' entries on member pairs).
     /// Work: two n × n × n products.
     pub fn embed(&self, rho: &Mat) -> (Vec<C64>, Work) {
-        let (wr, w1) = gemm::mul(&self.basis.w, rho);
-        let (out, w2) = gemm::mul(&wr, &self.basis.w.adjoint());
+        let (wr, w1) = Mat::mul(&self.basis.w, rho);
+        let (out, w2) = Mat::mul(&wr, &self.basis.w.adjoint());
         (self.basis.gather(&out.data), w1 + w2 + Work(MOVED * self.dimension as f64))
     }
 
@@ -285,8 +284,8 @@ impl Sector {
     pub fn unembed(&self, v: &[C64]) -> (Mat, Work) {
         let n = self.basis.n;
         let sigma = Mat { rows: n, cols: n, data: self.basis.scatter(v) };
-        let (vs, w1) = gemm::mul(&self.basis.v, &sigma);
-        let (out, w2) = gemm::mul(&vs, &self.basis.v.adjoint());
+        let (vs, w1) = Mat::mul(&self.basis.v, &sigma);
+        let (out, w2) = Mat::mul(&vs, &self.basis.v.adjoint());
         (out, w1 + w2 + Work(2.0 * MOVED * (n * n) as f64))
     }
 
@@ -460,8 +459,8 @@ impl Sector {
                     mx[(i, j)] = C64::new(z.im, -z.re);
                 }
             }
-            let (wm, w1) = gemm::mul(&wx, &mx);
-            let (a, w2) = gemm::mul(&wm, &vx);
+            let (wm, w1) = Mat::mul(&wx, &mx);
+            let (a, w2) = Mat::mul(&wm, &vx);
             work += w1 + w2 + Work(3.0 * MOVED * (len * len) as f64);
             out.push(a);
         }
@@ -502,8 +501,8 @@ impl DerivOp {
                     }
                 }
             }
-            let (left, w1) = gemm::mul(&self.ahat[x], &wide);
-            let (right, w2) = gemm::mul(&tall, &self.ahat[y].adjoint());
+            let (left, w1) = Mat::mul(&self.ahat[x], &wide);
+            let (right, w2) = Mat::mul(&tall, &self.ahat[y].adjoint());
             work += w1 + w2 + Work(3.0 * MOVED * (bx * by * k) as f64);
             for a in 0..bx {
                 for b in 0..by {
@@ -513,7 +512,7 @@ impl DerivOp {
                 }
             }
         }
-        let (cm, w) = gemm::mul(&self.c, m);
+        let (cm, w) = Mat::mul(&self.c, m);
         work += w;
         let every: Vec<usize> = (0..d).collect();
         let (landed, w) = basis.land(&cm, &every);
@@ -536,7 +535,7 @@ pub(super) struct Refill<'a> {
 /// refill's C (left = right = L_c) and its derivatives (spec 16 §2), channel by channel on its nonzeros (the
 /// coordinator's ruling, round 14): each matrix's rows R_c times V from its nonzeros (n per nonzero), then a pair
 /// adds only on the ground pairs (i, j) with i, j ∈ R_c, d places each -- per ground pair and member block pair one
-/// matrix product over the pairs that reach it (`gemm`, round 16). Work: Σ_c (nnz_c·n per matrix + |R_c|²·d per
+/// matrix product over the pairs that reach it (round 16). Work: Σ_c (nnz_c·n per matrix + |R_c|²·d per
 /// pair) `COMPLEX` and the gathers' moves, the ground pairs off the sector skipped uncounted.
 fn refill(basis: &Basis, terms: &[Refill<'_>]) -> (Mat, Work) {
     let (n, g) = (basis.n, basis.g);
@@ -579,6 +578,7 @@ fn refill(basis: &Basis, terms: &[Refill<'_>]) -> (Mat, Work) {
     // Per sector ground pair (i, j): the terms' pairs with i, j ∈ R_c, then per member block pair one product
     // A·B, A[a, c] = w·(left_cV)_ia (b_X × the pairs), B[c, b] = (right_cV)_jb* (the pairs × b_Y).
     let mut picked: Vec<(&[C64], &[C64], f64)> = Vec::new();
+    let (mut a, mut b, mut prod) = (Mat::default(), Mat::default(), Mat::default());
     for (gi, &fg) in basis.ground.iter().enumerate() {
         let (i, j) = (fg / g, fg % g);
         picked.clear();
@@ -598,8 +598,9 @@ fn refill(basis: &Basis, terms: &[Refill<'_>]) -> (Mat, Work) {
         let row = &mut out.data[gi * d..(gi + 1) * d];
         for &(bx_, by_, offset) in &basis.pair_blocks {
             let ((sx, lx), (sy, ly)) = (basis.blocks[bx_], basis.blocks[by_]);
-            let mut a = Mat::zeros(lx, k);
-            let mut b = Mat::zeros(k, ly);
+            (a.rows, a.cols, b.rows, b.cols) = (lx, k, k, ly);
+            a.data.resize(lx * k, C64::ZERO);
+            b.data.resize(k * ly, C64::ZERO);
             for (c, &(lrow, rrow, w)) in picked.iter().enumerate() {
                 for la in 0..lx {
                     a.data[la * k + c] = if w == 1.0 { lrow[sx + la] } else { lrow[sx + la].scale(w) };
@@ -608,7 +609,7 @@ fn refill(basis: &Basis, terms: &[Refill<'_>]) -> (Mat, Work) {
                     b.data[c * ly + lb] = rrow[sy + lb].conj();
                 }
             }
-            let (prod, _) = gemm::mul(&a, &b);
+            Mat::mul_into(&a, &b, &mut prod);
             row[offset..offset + lx * ly].copy_from_slice(&prod.data);
         }
         work += (COMPLEX * d as f64 + MOVED * (2 * n) as f64) * k as f64;
@@ -708,7 +709,7 @@ pub(super) fn refill_by(basis: &Basis, left: &[Mat], right: &[Mat], outer_way: O
         let rows = |src: &[Mat], work: &mut Work| -> Vec<Mat> {
             src.iter().map(|l| {
                 let top = Mat { rows: g, cols: n, data: l.data[..g * n].to_vec() };
-                let (m, w) = gemm::mul(&top, &basis.v);
+                let (m, w) = Mat::mul(&top, &basis.v);
                 *work += w;
                 m
             }).collect()
@@ -730,7 +731,7 @@ pub(super) fn refill_by(basis: &Basis, left: &[Mat], right: &[Mat], outer_way: O
             let (bx, by) = (basis.blocks[x].1, basis.blocks[y].1);
             let a = gather(&lv, x);
             let b = gather(&rv, y);
-            let (prod, w) = gemm::mul(&a, &b.adjoint());
+            let (prod, w) = Mat::mul(&a, &b.adjoint());
             work += w + Work(MOVED * (g * (bx + by) * nc) as f64);
             for (gi, &fg) in basis.ground.iter().enumerate() {
                 let (i, j) = (fg / g, fg % g);
@@ -785,8 +786,8 @@ pub(super) fn refill_by(basis: &Basis, left: &[Mat], right: &[Mat], outer_way: O
                     rxy[(u, w)] = row[basis.states[sx + u] * n + basis.states[sy + w]];
                 }
             }
-            let (t, w1) = gemm::mul(&vxt, &rxy);
-            let (cxy, w2) = gemm::mul(&t, &vyc);
+            let (t, w1) = Mat::mul(&vxt, &rxy);
+            let (cxy, w2) = Mat::mul(&t, &vyc);
             work += w1 + w2 + Work(MOVED * (bx * by) as f64);
             out.data[gi * d + offset..gi * d + offset + bx * by].copy_from_slice(&cxy.data);
         }

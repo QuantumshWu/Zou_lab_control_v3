@@ -16,7 +16,6 @@
 //!   least-squares step mixes) -- Anderson's change need not fall every step (its window restarts), and on R4's walks
 //!   a converging node reached a new least within four windows while one window was too short (S.status 升级 1).
 
-use super::gemm;
 use motion_core::{units, Lu, Mat, Work, COMPLEX, C64, MOVED};
 
 /// The constants of the rule (`motion_core::units`, spec 10 §1).
@@ -145,7 +144,7 @@ impl Anderson {
             return (g.to_vec(), work);
         }
         // The differences ΔR (k × len, conjugated, rows) and [ΔR, r_k] (len × (k + 1)); the Gram matrix and the
-        // right-hand side as one product ΔR†·[ΔR, r_k] (`gemm`).
+        // right-hand side as one product ΔR†·[ΔR, r_k].
         let mut left = Mat::zeros(k, n);
         let mut right = Mat::zeros(n, k + 1);
         for j in 0..k {
@@ -158,7 +157,7 @@ impl Anderson {
         for i in 0..n {
             right.data[i * (k + 1) + k] = self.rs[k][i];
         }
-        let (gram, w) = gemm::mul(&left, &right);
+        let (gram, w) = Mat::mul(&left, &right);
         work += w + Work(MOVED * (2 * k * n + n) as f64);
         let mut a = Mat::zeros(k, k);
         let mut rhs = Mat::zeros(k, 1);
