@@ -203,6 +203,18 @@ impl<'m> Context<'m> {
         }
     }
 
+    /// The ground populations of a state on P, Σ = 1: P's states below GROUND in the model basis (the loss energy's
+    /// weights; the lift's folded excited share is not a ground population). Work: 4n.
+    pub fn ground_populations(&self, x: &[C64]) -> [f64; GROUND] {
+        let mut rows = vec![0.0; GROUND];
+        for (p, &s) in self.model.retained().states.iter().enumerate() {
+            if s < GROUND {
+                rows[s] = x[p].norm_sqr();
+            }
+        }
+        ground_populations(&rows)
+    }
+
     /// V_ref's expansion at r: Σ_g p_g W_g. Work: `trap_potential`'s + 13·GROUND.
     pub fn potential(&self, r: &Vec3) -> (Quadratic, Work) {
         let (w, work) = self.model.scene().trap_potential(&self.depths, r);
@@ -693,10 +705,10 @@ impl Step {
                         law_a = 0.0;
                         s_a = j.u;
                         // The loss, a first passage after the jump, at r_h.
-                        let (rows, w) = Context::rows(&nodes, &lag(j.u), &x_a);
+                        // The ground populations of the landing state itself (P's ground states; no lift: only a reading step has one).
                         let at_jump: Vec3 = std::array::from_fn(|a| kh[a] + jump_kick[a]);
-                        let (loss, w1) = model.scene().loss_energy(&ctx.depths, &rh, &at_jump, &ground_populations(&rows));
-                        work += w.0 + w1.0 + ELEMENTARY;
+                        let (loss, w1) = model.scene().loss_energy(&ctx.depths, &rh, &at_jump, &ctx.ground_populations(&x_a));
+                        work += w1.0 + ELEMENTARY + 4.0 * n as f64;
                         if loss.energy > loss.escape {
                             let t = tm + tau * j.u;
                             *state = State { t, r: rh, kappa: at_jump, psi: to_psi(&x_a, j.u), jumps: state.jumps, log_norm: 0.0 };

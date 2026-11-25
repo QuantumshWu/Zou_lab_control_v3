@@ -20,7 +20,7 @@
 
 use crate::brownian::{split, Branch, Brownian};
 use crate::quadrature::fewest;
-use crate::step::{ground_populations, Context, Path, Step, StepError, Stepped};
+use crate::step::{Context, Path, Step, StepError, Stepped};
 pub use crate::step::State;
 use motion_atom::GROUND;
 use motion_core::units::rounding;
@@ -248,13 +248,7 @@ impl<'m> Run<'m> {
 
     /// The ground populations of ψ, Σ = 1: P's states below GROUND in the model basis.
     fn populations(&self) -> [f64; GROUND] {
-        let mut rows = vec![0.0; GROUND];
-        for (p, &s) in self.ctx.model.retained().states.iter().enumerate() {
-            if s < GROUND {
-                rows[s] = self.state.psi[p].norm_sqr();
-            }
-        }
-        ground_populations(&rows)
+        self.ctx.ground_populations(&self.state.psi)
     }
 
     /// A stretch of length h from the state, halved where the scheme refuses (spec §9). Returns the fate when the
