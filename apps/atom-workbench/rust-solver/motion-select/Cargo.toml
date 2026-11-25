@@ -23,4 +23,7 @@ serde_json = { version = "1.0", features = ["float_roundtrip"] }
 [features]
 # Profiling counters, measurement only: off in every released build (03_engineering.md §1).
 prof = []
+# Tests elsewhere only (motion-solve's dev-dependency): `Choice::given`, a choice made without the selection, for the
+# product run's measurement while the selection is not there. Never in a released build.
+testing = []
 
