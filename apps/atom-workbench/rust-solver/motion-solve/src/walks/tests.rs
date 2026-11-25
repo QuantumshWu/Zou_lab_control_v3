@@ -41,12 +41,12 @@ fn first_rung_price_on_a_small_scene() {
     use crate::runs::Runner;
     use crate::setup::Setup;
     use motion_core::units::SEED;
-    use motion_model::{Class, Model, Node, Retained};
+    use motion_model::{Model, Node, Retained};
     use motion_select::Chain;
     let mut request = motion_atom::testing::scene("two-level-rest");
     request.times_us = vec![0.0, 1.0, 2.0];
     let (setup, _) = Setup::of(&request).unwrap();
-    let memory = |node: &Node, blocks: &[Vec<usize>], classes: &[Class]| crate::memory(node, blocks, classes, setup.hbar_over_mass);
+    let memory = |node: &Node, blocks: &[Vec<usize>]| crate::memory(node, blocks, setup.hbar_over_mass);
     let build = |p: &Retained| Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), p.clone(), None, 2.0, &memory).unwrap().0;
     let chain = Chain::of(&setup.atom);
     let g = build(&chain.models[0]);
@@ -55,7 +55,8 @@ fn first_rung_price_on_a_small_scene() {
     let (ladder, _) = crate::scout::ladder_of(&setup, &schedule).unwrap();
     let runner = Runner::new(&setup, &schedule, SEED, 2.0 * ladder.rungs[ladder.first]);
     let (runs, _) = runner.run(&g, &[0, 8], ladder.rungs[ladder.first]);
-    let walks = Replays { runner: &runner, model: &g, before: None, ladder: &ladder, runs: &runs };
+    let walked = motion_model::Walked::reduce(runs.iter().map(|(_, o)| &o.walked));
+    let walks = Replays { runner: &runner, model: &g, before: None, ladder: &ladder, runs: &runs, walked: &walked };
     let below = |p: Price| match p {
         Price::Below { per_us, share, work } => (per_us, share, work),
         Price::Above { .. } => panic!("an uncapped price is below"),
