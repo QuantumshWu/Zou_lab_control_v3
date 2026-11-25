@@ -1,0 +1,88 @@
+//! The model's side of the tables, ready for the switch-over (spec `13_node.md` §2.4, §7, §8, §9): `Model::buy` calls
+//! `buy_tables`, `Model::node` calls `table_node` and falls back to the point fold where it is refused.
+
+use super::fit::Residuals;
+use super::purchase::{buy, Purchase};
+use super::read::{node_into, NodeInputs, Refused, TableScratch, Tables, TermsRule};
+use super::{Kinematics, Walked};
+use crate::fold::{FoldPlan, FoldPoint as Point};
+use crate::node::flat::{take_node, with_buffers, Making, NodeLayout, NodeRef};
+use motion_core::{Vec3, Work};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+/// What the model hands the purchase (crate-internal): its plan and layout, the kinematics, the beams' directions, the
+/// point maker, the per-point truncation and member spread, the frame frequencies, the account's factor.
+pub(crate) struct ModelSide<'a> {
+    pub fold: &'a FoldPlan,
+    pub layout: &'a Arc<NodeLayout>,
+    pub kinematics: &'a Kinematics,
+    pub directions: Vec<Vec3>,
+    pub point: &'a dyn Fn(Vec3, Vec3) -> Point,
+    pub inputs: &'a dyn Fn(&Point) -> ([f64; 2], f64),
+    pub theta: &'a [f64],
+    pub factor: &'a dyn Fn([f64; 2]) -> f64,
+}
+
+/// `Model::buy` (spec §2.4): the residuals, then C1–C12 on the scout's walk. `Ok(None)` is no tables (the model's nodes
+/// all the point fold); Err where the fold fails. Work: all of it.
+pub(crate) fn buy_tables(side: &ModelSide, walked: &Walked) -> Result<(Option<Arc<Tables>>, Work), String> {
+    let (residuals, mut work) = Residuals::of(side.fold, side.kinematics);
+    if walked.nodes == 0 {
+        return Ok((None, work));
+    }
+    let pur = Purchase {
+        fold: side.fold,
+        residuals: &residuals,
+        layout: side.layout,
+        points: walked.points(),
+        low: walked.least_s,
+        kappa_escape: side.kinematics.kappa_escape,
+        directions: side.directions.clone(),
+        point: side.point,
+        inputs: side.inputs,
+        theta: side.theta,
+        factor: side.factor,
+    };
+    let (out, w) = buy(&pur)?;
+    work += w;
+    Ok((out.ok().map(Arc::new), work))
+}
+
+/// `Model::node` off the tables (spec §8, §9): a node from this thread's pool, D2–D12 at the run's share; refused
+/// (counted) where the tables do not read the point -- the caller then takes the point fold. The scratch lives in the
+/// thread's buffers of `model`.
+pub(crate) fn table_node(model: u64, side: &ModelSide, tables: &Tables, point: &Point, making: Making) -> Result<NodeRef, Refused> {
+    let mut node = take_node(model, side.layout);
+    node.start(point.r, point.kappa, point.t, making);
+    let (truncation, member_spread) = (side.inputs)(point);
+    let inputs = NodeInputs { theta: side.theta, truncation, member_spread };
+    let rule = TermsRule::Share(tables.share);
+    let made = with_buffers(model, |b| {
+        let sc = b.table.get_or_insert_with(|| Box::new(TableScratch::default()));
+        let sc = sc.downcast_mut::<TableScratch>().expect("the table scratch");
+        node_into(side.fold, tables, point, making, rule, &inputs, sc, &mut node)
+    });
+    match made {
+        Ok(m) => {
+            if m.beyond {
+                tables.beyond.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(node)
+        }
+        Err(e) => {
+            tables.refused.fetch_add(1, Ordering::Relaxed);
+            Err(e)
+        }
+    }
+}
+
+/// The tables' run record (spec 20 §3): the shares, the pair, the refusals and the nodes beyond.
+pub(crate) fn record(tables: &Tables) -> super::TableRecord {
+    super::TableRecord {
+        shares: (tables.share[0], tables.share[1]),
+        terms: (tables.pair[0], tables.pair[1]),
+        refused: tables.refused.load(Ordering::Relaxed),
+        beyond: tables.beyond.load(Ordering::Relaxed),
+    }
+}

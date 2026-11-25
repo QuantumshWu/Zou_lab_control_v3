@@ -41,6 +41,7 @@ mod buy;
 mod fit;
 mod read;
 mod purchase;
+mod glue;
 mod lay;
 mod reach;
 
