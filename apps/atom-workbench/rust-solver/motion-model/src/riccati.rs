@@ -43,9 +43,15 @@ use motion_core::{Herm, Mat, Work, C64};
 
 /// A Liouville sector in the dressed basis: L̂ = diag(μ) + B·C (spec §2). Skeleton-added type (the spec names the
 /// argument "sector").
+///
+/// **The basis and the change of coordinates are owned here alone** (the coordinator, 2026-11-24), shared by the
+/// selection and the step's fast part. The sector holds every one of the n² pairs of dressed states: a pair (a, b)
+/// is a pair of dressed-state indices, the dressed states numbered block after block in `BlockEig`'s block order
+/// (within a block in its `Eig`'s order); `pairs()` gives the order, row-major in (a, b): place a·n + b. The dressed
+/// coordinate of a lab density ρ is ρ̂ = WρW† (W = V⁻¹, block-diagonal), ρ = Vρ̂V†.
 #[derive(Clone, Debug)]
 pub struct Sector {
-    /// d, the sector's dimension (pairs of dressed states).
+    /// d, the sector's dimension (pairs of dressed states): n².
     pub dimension: usize,
     /// μ = ν_a + ν_b* per pair (1/µs).
     pub mu: Vec<C64>,
@@ -55,6 +61,21 @@ pub struct Sector {
     pub c: Mat,
     /// Per pair whether it is ground-like (both dressed states ground-like).
     pub ground_like: Vec<bool>,
+    /// The dressed basis: n, V, W, the pairs (shared with the folds made of this sector).
+    basis: std::sync::Arc<Basis>,
+    /// The node's time the generator was composed at (µs), read again by `derivative`.
+    t: f64,
+}
+
+/// The dressed basis of a sector (private): n the node's states; V (n × n, row i a node state, column a a dressed
+/// state) and W = V⁻¹ (row a a dressed state, column i a node state), both block-diagonal up to the numbering; the
+/// pairs (a, b) in place order.
+#[derive(Clone, Debug)]
+struct Basis {
+    n: usize,
+    v: Mat,
+    w: Mat,
+    pairs: Vec<(usize, usize)>,
 }
 
 /// The errors a fold carries (spec §3.2–§3.4).
@@ -114,7 +135,43 @@ impl Sector {
     /// The sector of a node's states in its dressed basis (spec §2). Precondition: `eig` the node's block
     /// decomposition, refined for the reference. Guarantee: L̂ = diag(μ) + B·C with c_g cancelled exactly. Work: the
     /// basis change of the channels, counted.
-    pub fn of(node: &Node, eig: &BlockEig) -> Result<(Sector, Work), String> {
+    ///
+    /// The generator is the node's at time t: the beat slots composed, Ĝ(t) = Σ_k Ĝ_k e^{iΩ_k t} (Ω_k the node's
+    /// `beats()`, the rest slot k = 0 at Ω₀ = 0), with every channel L_c (the coordinator, 2026-11-24: on scenes with
+    /// beats the nodes are laid by the beat, each one a static node, spec §9). Precondition also: every channel lands
+    /// on the ground states (rows of node states < `GROUND` alone); `Err` otherwise.
+    pub fn of(node: &Node, eig: &BlockEig, t: f64) -> Result<(Sector, Work), String> {
+        todo!()
+    }
+
+    /// The pairs (a, b) of dressed-state indices in place order (row-major: place a·n + b). Work: none.
+    pub fn pairs(&self) -> &[(usize, usize)] {
+        todo!()
+    }
+
+    /// The dressed coordinate ρ̂ = WρW† of a lab density ρ (n × n, the node's states), in place order. Guarantee:
+    /// `unembed(embed(ρ))` = ρ to n·u·κ₂(V)². Work: two n × n × n products.
+    pub fn embed(&self, rho: &Mat) -> (Vec<C64>, Work) {
+        todo!()
+    }
+
+    /// The lab density ρ = Vρ̂V† (n × n) of a dressed coordinate ρ̂ (d, place order). Work: two n × n × n products.
+    pub fn unembed(&self, v: &[C64]) -> (Mat, Work) {
+        todo!()
+    }
+
+    /// The row vector f (d, place order) of the reading tr(Oρ) on the dressed coordinate: tr(Oρ) = Σ_(ab) f_(ab) ρ̂_(ab),
+    /// f_(ab) = (V†OV)_ba. The trace is the reading of O = I. Used for the shown rows, the force and the channels'
+    /// second moments. Work: two n × n × n products.
+    pub fn functional(&self, o: &Mat) -> (Vec<C64>, Work) {
+        todo!()
+    }
+
+    /// L̂̇ = ∂ₜL̂ + v·∇L̂ at the time t the sector was made at (d × d, place order, dense), in this sector's dressed basis: ∂ₜ by each
+    /// beat slot's iΩ_k, ∇ by the node's gradients ∂_iH_eff (per slot) and its channels' gradients ∂_iL_c (the
+    /// decay's ∇Γ = Σ(∇L†L + L†∇L), the refill's ∇L ρ L† + L ρ ∇L†). `velocity` (µm/µs) the path's v. Precondition:
+    /// the sector made of this node and `eig` at this t. Work: the products, counted.
+    pub fn derivative(&self, node: &Node, eig: &BlockEig, velocity: [f64; 3]) -> (Mat, Work) {
         todo!()
     }
 }
