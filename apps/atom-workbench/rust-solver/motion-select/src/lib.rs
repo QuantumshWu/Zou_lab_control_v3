@@ -5,8 +5,6 @@
 //! The public surface is what is re-exported here (`03_engineering.md` §1). `paths` is a public module because the
 //! spec calls its functions by the module's name (`paths::run`, `paths::memory`).
 
-// Skeleton: the bodies are `todo!()`; remove this line when the crate is implemented.
-#![allow(dead_code, unused_variables)]
 
 mod convert;
 mod landing;
@@ -14,6 +12,8 @@ mod nominate;
 pub mod paths;
 mod recheck;
 mod select;
+#[cfg(test)]
+mod testing;
 
 pub use convert::ModelErrors;
 pub use landing::Landing;
