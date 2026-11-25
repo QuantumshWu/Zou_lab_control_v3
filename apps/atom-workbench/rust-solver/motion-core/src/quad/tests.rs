@@ -25,7 +25,8 @@ fn quad_gauss_legendre_is_exact_to_its_degree() {
         assert!((integral - exact).abs() <= 8.0 * n as f64 * UNIT_ROUNDOFF, "n {n}: {integral} against {exact}");
         let odd: f64 = rule.nodes.iter().zip(&rule.weights).map(|(x, w)| w * x.powi(degree as i32 + 1)).sum();
         assert!(odd.abs() <= 8.0 * n as f64 * UNIT_ROUNDOFF);
-        assert!(std::ptr::eq(rule, gauss_legendre(n)));
+        let (Cow::Borrowed(a), Cow::Borrowed(b)) = (&rule, gauss_legendre(n)) else { panic!("n {n} not cached") };
+        assert!(std::ptr::eq(*a, b));
     }
 }
 
@@ -62,6 +63,25 @@ fn quad_gauss_legendre_beyond_a_hundred_is_newton_s() {
         let (y, v) = (rule.nodes[n - 1 - j], rule.weights[n - 1 - j]);
         assert!((y - x).abs() <= 4.0 * ulp(x) && (v - w).abs() <= 4.0 * ulp(w), "n {n} node {j}: {y}, {v}");
     }
+}
+
+/// Within the Newton bound every rule is the cache's, borrowed, bit for bit the rule Newton's method makes; beyond it
+/// the rule is made at the call and owned, the same bits each call, and the cache holds no order above the bound.
+#[test]
+fn quad_gauss_legendre_caches_only_the_newton_rules() {
+    let bits = |r: &Rule| r.nodes.iter().chain(&r.weights).map(|x| x.to_bits()).collect::<Vec<u64>>();
+    for n in 1..=GAUSS_LEGENDRE_NEWTON {
+        let rule = gauss_legendre(n);
+        assert!(matches!(rule, Cow::Borrowed(_)), "n {n} not cached");
+        assert_eq!(bits(&rule), bits(&make(n)), "n {n}");
+    }
+    for n in [GAUSS_LEGENDRE_NEWTON + 1, 150, 543, 4097] {
+        let (rule, again) = (gauss_legendre(n), gauss_legendre(n));
+        assert!(matches!(rule, Cow::Owned(_)), "n {n} cached");
+        assert_eq!(bits(&rule), bits(&again), "n {n}");
+    }
+    let cache = CACHE.get().expect("the cache made").lock().unwrap_or_else(|e| e.into_inner());
+    assert!(cache.keys().all(|&n| n <= GAUSS_LEGENDRE_NEWTON), "orders beyond the bound kept");
 }
 
 /// ln Γ at known values and its recurrence ln Γ(a + 1) = ln Γ(a) + ln a.

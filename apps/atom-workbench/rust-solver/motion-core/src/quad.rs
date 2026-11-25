@@ -2,8 +2,10 @@
 //! `20_ownership.md` §1).
 //!
 //! - Gauss–Legendre on [−1, 1]: n ≤ 100 by Newton's method on the three-term recurrence's P_n from Tricomi's initial
-//!   values, to round-off; n > 100 by Bogaert's FastGL asymptotics (`fastgl.rs`), O(1) per node. Cached per n in a
-//!   process-wide table.
+//!   values, to round-off; n > 100 by Bogaert's FastGL asymptotics (`fastgl.rs`), O(1) per node. The Newton rules
+//!   are cached per n in a process-wide table, bounded by the orders (at most 100 rules, 5050 nodes); the FastGL rules
+//!   are made at each call and not kept (they iterate nothing, and a cache of them grows with every order asked: 3.6 GB
+//!   on R5_PUMP's old runs).
 //! - The regularized incomplete Γ: the lower series (A&S 6.5.29) and the upper continued fraction (A&S 6.5.31), as
 //!   Numerical Recipes §6.2's gser and gcf, each summed to round-off. Used for the normal's tails, the χ² quantiles
 //!   (`15_stats.md`) and the lowered isothermal distribution's moments (`15_stats.md` §1).
@@ -23,6 +25,7 @@
 
 use crate::units::UNIT_ROUNDOFF;
 use crate::work::{Work, DIVISION, ELEMENTARY};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::f64::consts::PI;
 use std::sync::{Mutex, OnceLock};
@@ -45,24 +48,32 @@ pub struct Chebyshev {
     pub coefficients: Vec<f64>,
 }
 
-/// The largest n made by Newton's method; FastGL's expansion beyond (it reaches the round-off from 101 nodes on).
-const NEWTON: usize = 100;
+/// The largest n made by Newton's method; FastGL's expansion beyond (it reaches the round-off from 101 nodes on). The
+/// bound of the cached orders (`gauss_legendre`), and of any table of the iterated rules a caller keeps.
+pub const GAUSS_LEGENDRE_NEWTON: usize = 100;
+const NEWTON: usize = GAUSS_LEGENDRE_NEWTON;
+
+/// The Newton rules made so far, by n ≤ `NEWTON`, each kept for the process.
+static CACHE: OnceLock<Mutex<HashMap<usize, &'static Rule>>> = OnceLock::new();
 
 /// The n-point Gauss–Legendre rule on [−1, 1] (spec §4). Owner: "Gauss–Legendre 规则". Precondition: n ≥ 1.
 /// Guarantee: nodes and weights to round-off; exact for polynomials of degree ≤ 2n − 1 to round-off; the same rule
-/// (bit for bit) for every call with n, from the process-wide cache. Work: the first call per n O(n²) for n ≤ 100,
-/// O(n) beyond; later calls none.
-pub fn gauss_legendre(n: usize) -> &'static Rule {
+/// (bit for bit) for every call with n. For n ≤ `GAUSS_LEGENDRE_NEWTON` it is borrowed from the process-wide cache
+/// (at most that many rules); beyond, it is made anew and owned by the caller, nothing kept. Work: n ≤ 100 the first
+/// call per n O(n²), later calls none; beyond O(n) each call.
+pub fn gauss_legendre(n: usize) -> Cow<'static, Rule> {
     assert!(n >= 1, "a Gauss–Legendre rule of {n} nodes");
-    static CACHE: OnceLock<Mutex<HashMap<usize, &'static Rule>>> = OnceLock::new();
+    if n > NEWTON {
+        return Cow::Owned(make(n));
+    }
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(rule) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&n) {
-        return rule;
+        return Cow::Borrowed(rule);
     }
     // Made outside the lock: two threads making the same n make the same rule, and the first one kept is returned.
     let rule = make(n);
     let mut table = cache.lock().unwrap_or_else(|e| e.into_inner());
-    table.entry(n).or_insert_with(|| Box::leak(Box::new(rule)))
+    Cow::Borrowed(table.entry(n).or_insert_with(|| Box::leak(Box::new(rule))))
 }
 
 /// The rule of n nodes, ascending: node i is node k = n − i from the largest.
