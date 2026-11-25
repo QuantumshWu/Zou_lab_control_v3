@@ -135,6 +135,13 @@ pub(crate) fn with_late(paths: &Paths, runs: &[(Trajectory, Outcome)], model: &M
     Ok(out)
 }
 
+/// The stretch [from, to] of walk `walk` as a path (the probe's, spec §11): its start state the walk's replay at
+/// `from`, nodes at the walk's readings; none where the walk holds no reading there. Work: none counted.
+pub(crate) fn stretch(runs: &[(Trajectory, Outcome)], model: &Model, walks: &dyn Walks, walk: u64, from: f64, to: f64) -> Result<Option<Path>, String> {
+    let run = runs.iter().find(|(t, _)| t.start.trajectory == walk).ok_or("a path's walk is not among the runs")?;
+    Ok(path(run, model, walks, 1.0, false, Some(from), to - from)?.map(|p| Path { late: false, ..p }))
+}
+
 /// One path of a walk (spec §9–§10): its start segment (`from` none: from its first reading to L) or its run's end
 /// (from T − L to T); none where the walk holds no reading there.
 fn path(run: &(Trajectory, Outcome), model: &Model, walks: &dyn Walks, weight: f64, lost: bool, from: Option<f64>, length: f64) -> Result<Option<Path>, String> {

@@ -385,7 +385,7 @@ pub fn select(
         let read_from = if memory.is_finite() { memory } else { 0.0 };
         let drawn = strata::draw(&scouted.runs, &scout_model, &*walks, n, length, run_length, anchor, read_from)?;
         if spacing.is_none() {
-            let (h, sub, w) = probe_spacing(scouted, &reference, &scout_model, &*walks, &drawn, if memory.is_finite() { memory } else { length })?;
+            let (h, sub, w) = probe_spacing(scouted, &reference, &scout_model, &*walks, &drawn)?;
             work += w;
             spacing = Some((h, sub));
         }
@@ -742,18 +742,20 @@ pub fn select(
 const FINEST_LEVEL: i32 = 6;
 
 /// The paths' node spacing and sub-steps (spec 16 §11; the prototype's `spacing`, impl-s select.rs l.746–774): on the
-/// probe -- the longest path's first τ_mem -- the reference and the pilot's model advanced at h from the walks' step τ
+/// probe -- the longest walk's first read window [τ_mem, τ_mem + its width] of its start segment, from the walk's
+/// replay there (the coordinator's ruling of 2026-11-25, round 15: the opening's transient before τ_mem is not read,
+/// so it does not set h; what it carries into the read windows each path's own h/2h holds) -- the reference and the
+/// pilot's model advanced at h from the walks' step τ
 /// doubled while eight nodes are left, the sub-steps doubled while the pilot's A's e_steps is past its shares (h kept),
 /// h halved until its e_nodes with e_steps is within them (the shown rows' `share`, the rate's and the force's
 /// `motion_share`, relative) and no larger than half the coarser level's; down to τ·2^−FINEST_LEVEL at most. Every path
 /// and candidate take it. Work: the probe's walks, counted.
-fn probe_spacing(scouted: &Scouted, reference: &Model, pilot: &Model, walks: &dyn Walks, paths: &crate::paths::Paths, memory: f64) -> Result<(f64, usize, Work), String> {
+fn probe_spacing(scouted: &Scouted, reference: &Model, pilot: &Model, walks: &dyn Walks, paths: &crate::paths::Paths) -> Result<(f64, usize, Work), String> {
     let mut work = Work::default();
     let longest = paths.set.paths.iter().max_by(|a, b| a.nodes.len().cmp(&b.nodes.len())).ok_or("no path to probe on")?;
-    let span = memory.min(paths.length).max(f64::MIN_POSITIVE);
-    let mut one = longest.clone();
-    one.nodes.retain(|n| n.0 - one.start <= span);
-    let window = (one.start, one.start + span);
+    let window = *paths.windows.first().ok_or("no window to probe on")?;
+    let span = (window.1 - window.0).max(f64::MIN_POSITIVE);
+    let one = strata::stretch(&scouted.runs, pilot, walks, longest.walk, window.0, window.1)?.ok_or("the probe's walk holds no reading in its window")?;
     let probe = crate::paths::Paths { set: crate::paths::PathSet { paths: vec![one] }, spacing: paths.spacing, length: span, windows: vec![window], window_ids: vec![0], run: paths.run, late: None, substeps: 1 };
     let step = scouted.tau;
     let mut h = step;
