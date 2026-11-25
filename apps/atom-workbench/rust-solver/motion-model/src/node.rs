@@ -70,6 +70,27 @@ pub struct Class {
     pub absorbed: f64,
 }
 
+impl Class {
+    /// The class of a jump source's elements from their photon frequencies ω (rad/µs, by energy conservation, spec
+    /// §1) and the bound of the absorbed wave number one jump carries (rad/µm). Owner: "光子类、波数、散布". The wave
+    /// numbers k = ω/c (c in µm/µs); elements of ω ≤ 0 carry W = 0, a structural zero, and are not in the class.
+    /// Guarantee: `wave_number` the middle and `spread` the half width of the elements' k; none for a class without
+    /// an element of ω > 0. Work: 2 per element + `DIVISION`.
+    pub(crate) fn of(frequencies: &[f64], absorbed: f64) -> Option<Class> {
+        let c = motion_core::units::SPEED_OF_LIGHT; // m/s = µm/µs
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for &w in frequencies.iter().filter(|&&w| w > 0.0) {
+            lo = lo.min(w);
+            hi = hi.max(w);
+        }
+        if !(lo <= hi) {
+            return None;
+        }
+        let (k_lo, k_hi) = (lo / c, hi / c);
+        Some(Class { wave_number: 0.5 * (k_lo + k_hi), spread: 0.5 * (k_hi - k_lo), absorbed })
+    }
+}
+
 /// One channel at a node (spec §1): a jump operator L_c(t) = Σ_k L_c⁽ᵏ⁾·e^{−iΩ_k t}, its components on the node's
 /// beat slots (a channel whose elements all oscillate at the rest beat has the one component on slot 0).
 #[derive(Clone, Debug, PartialEq)]
