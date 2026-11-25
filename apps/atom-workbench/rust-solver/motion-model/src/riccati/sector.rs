@@ -12,9 +12,11 @@
 //!   prototype's, S §11), d = Σ b_X·b_Y over its member block pairs; its places the member pairs in order, each
 //!   row-major in its dressed states;
 //! - the refill lands on the sector's bare ground pairs (i, j), i, j < `GROUND` (r of them, in (i, j) order):
-//!   C (r × d), C_(ij),(ab) = Σ_c (L_cV)_ia·(L_cV)_jb*, takes ρ̂ to the landed ground block; B (d × r),
-//!   B_(ab),(ij) = W_ai·W_bj*, takes it to the dressed places -- a Kronecker form of W's ground columns, stored dense.
+//!   C (r × d), C_(ij),(ab) = Σ_c (L_cV)_ia·(L_cV)_jb*, takes ρ̂ to the landed ground block, made pair by pair;
+//!   B (d × r), B_(ab),(ij) = W_ai·W_bj*, takes it to the dressed places -- the Kronecker form of W's ground columns,
+//!   never stored dense (`kron.rs`).
 
+use super::rates::Rates;
 use super::{Basis, Sector};
 use crate::blocks::{ground_centre, ground_like_of, ground_locals, BlockEig};
 use crate::node::Node;
@@ -168,7 +170,6 @@ impl Sector {
                 }
             }
         }
-        let r = ground.len();
         // ν = −i(λ + shift − c_g).
         let moved = eig.shift - ground_centre(g);
         let nu: Vec<C64> = values
@@ -181,33 +182,26 @@ impl Sector {
         let mu: Vec<C64> = pairs.iter().map(|&(a, b)| nu[a] + nu[b].conj()).collect();
         let ground_like: Vec<bool> = pairs.iter().map(|&(a, b)| like[a] && like[b]).collect();
         work += Work(MOVED * 3.0 * d as f64);
-        // B (d × r): B_(ab),(ij) = W_ai·W_bj*.
-        let mut bm = Mat::zeros(d, r);
-        for (place, &(a, b)) in pairs.iter().enumerate() {
-            for (gi, &fg) in ground.iter().enumerate() {
-                let (i, j) = (fg / ng, fg % ng);
-                bm[(place, gi)] = w[(a, i)] * w[(b, j)].conj();
+        // The blocks (dressed labels start, length), their node states, and the member pairs with their offsets.
+        let blocks: Vec<(usize, usize)> = eig.eig.blocks.iter().zip(&base).map(|(b, &s)| (s, b.len())).collect();
+        let states: Vec<usize> = eig.eig.blocks.iter().flatten().copied().collect();
+        let mut pair_blocks = Vec::new();
+        let mut offset = 0;
+        for x in 0..nb {
+            for y in 0..nb {
+                if member[x * nb + y] {
+                    pair_blocks.push((x, y, offset));
+                    offset += blocks[x].1 * blocks[y].1;
+                }
             }
         }
-        work += Work(COMPLEX * (d * r) as f64);
-        // C (r × d): C_(ij),(ab) = Σ_c (L_cV)_ia·(L_cV)_jb*, one product over the channels (`refill`), read on the sector.
-        let mut lv = Vec::with_capacity(channels.len());
-        for l in channels {
-            let (m, wk) = Mat::mul(l, &v);
-            work += wk;
-            lv.push(m);
-        }
-        let (all, wk) = refill(&lv, &lv, n, ng);
+        let mut basis = Basis { n, g: ng, v, w, pairs, full, ground, ground_at, blocks, states, pair_blocks };
+        // C (r × d): C_(ij),(ab) = Σ_c (L_cV)_ia·(L_cV)_jb*, pair by pair over the channels (`refill`), not thresholded.
+        let (cm, wk) = refill(&basis, channels, channels);
         work += wk;
-        let mut cm = Mat::zeros(r, d);
-        for (gi, &fg) in ground.iter().enumerate() {
-            for (place, &fp) in full.iter().enumerate() {
-                cm[(gi, place)] = all[(fg, fp)];
-            }
-        }
-        work += Work(MOVED * (r * d) as f64);
-        let basis = Arc::new(Basis { n, g: ng, v, w, pairs, full, ground, ground_at });
-        Ok((Sector { dimension: d, mu, b: bm, c: cm, ground_like, basis, t }, work))
+        basis.pairs.shrink_to_fit();
+        let basis = Arc::new(basis);
+        Ok((Sector { dimension: d, mu, c: cm, ground_like, basis, t }, work))
     }
 
     /// The pairs (a, b) of dressed-state indices in place order: the sector's block pairs (X, Y) in order, each
@@ -249,201 +243,343 @@ impl Sector {
         super::operator_of(&self.basis, f)
     }
 
-    /// L̂̇·m, L̂̇ = ∂ₜL̂ + v·∇L̂ at the time t the sector was made at, on the caller's columns m (d × k, place order) in
-    /// this sector's dressed basis (`16_refold_paths.md` §7.1: L̇ = ∂ₜL + v·∇L). ∂ₜ by each beat slot's −iΩ_k (generator
-    /// and channels), ∇ by the node's gradients ∂_iH_eff (per slot) and its channels' gradients ∂_iL_c⁽ᵏ⁾ -- the
-    /// decay's v·∇Γ = Σ_c(v·∇L_c†L_c + L_c†v·∇L_c), the refill's L̇_cρL_c† + L_cρL̇_c†, L_c and L̇_c composed at t
-    /// (`rates`, shared with `derivative_adjoint`). L̂̇ keeps L̂'s form: Â ⊕ Â* (Â = W(−iĠ)V) plus the refill's
-    /// rank r, B·Ċ, Ċ_(ij),(ab) = Σ_c[(L̇_cV)_ia(L_cV)_jb* + (L_cV)_ia(L̇_cV)_jb*], B by its Kronecker form; the d × d
-    /// matrix is never made. `velocity` (µm/µs) the path's v. Precondition: the sector made of this node and `eig` at
-    /// its t. Guarantee: column j of the result is W(L̇ρ_j)W† of ρ_j = unembed(m_j), to round-off of the products.
-    /// Work: the construction of the rates and the dressing (n³ per operator), Ċ's r·d per channel, per column
-    /// 2n³ + r·d and the landing, counted.
-    pub fn derivative(&self, node: &Node, eig: &BlockEig, velocity: [f64; 3], m: &Mat) -> (Mat, Work) {
-        let n = self.basis.n;
-        let nn = n * n;
-        let d = self.dimension;
-        let g = self.basis.g;
-        debug_assert_eq!(eig.eig.blocks.iter().map(|b| b.len()).sum::<usize>(), n, "the sector's own decomposition");
-        debug_assert_eq!(m.rows, d, "columns on the sector's places");
-        let (gdot, lc, ldot, mut work) = self.rates(node, velocity);
-        // Â = W(−iĠ)V.
-        let (wg, w1) = Mat::mul(&self.basis.w, &gdot);
-        let (mut ahat, w2) = Mat::mul(&wg, &self.basis.v);
-        work += w1 + w2;
-        for z in ahat.data.iter_mut() {
-            *z = C64::new(z.im, -z.re);
-        }
-        let ahat_adj = ahat.adjoint();
-        // Ċ (r × d): Σ_c [(L̇_cV)_ia(L_cV)_jb* + (L_cV)_ia(L̇_cV)_jb*], one product over both halves (`refill`).
-        let (mut left, mut right) = (Vec::with_capacity(2 * lc.len()), Vec::with_capacity(2 * lc.len()));
-        for (l, ld) in lc.iter().zip(&ldot) {
-            let (lv, w1) = Mat::mul(l, &self.basis.v);
-            let (ldv, w2) = Mat::mul(ld, &self.basis.v);
-            work += w1 + w2;
-            left.push(ldv.clone());
-            right.push(lv.clone());
-            left.push(lv);
-            right.push(ldv);
-        }
-        let (all, w) = refill(&left, &right, n, g);
+    /// L̂̇ = ∂ₜL̂ + v·∇L̂ at the sector's t, made once a node (spec 16 §9.3 F6): Â_X = W_X·(−iĠ_lab|_X)·V_X per block and
+    /// Ċ (r × d) = Σ_c [(L̇_cV)⊗conj(L_cV) + (L_cV)⊗conj(L̇_cV)] on the ground rows, from the node's `Rates` (its Ġ_lab,
+    /// L_c, L̇_c; the jumps' gradients always in, 16 §7.1). `DerivOp::apply` takes it to columns. Precondition: `rates`
+    /// of this sector's node at its t. Work: 2b_X³ per block, the L_cV, L̇_cV, the per-pair refill products, counted.
+    pub fn derivative_op(&self, rates: &Rates) -> (DerivOp, Work) {
+        let (ahat, mut work) = self.dressed_blocks(&rates.gdot);
+        // L̇⊗L̄ + L⊗L̇̄ as one sum over [L̇, L]·[L, L̇]†.
+        let left: Vec<Mat> = rates.ldot.iter().chain(&rates.l).cloned().collect();
+        let right: Vec<Mat> = rates.l.iter().chain(&rates.ldot).cloned().collect();
+        let (c, w) = refill(&self.basis, &left, &right);
         work += w;
-        let full = &self.basis.full;
-        let mut cdot = Mat::zeros(self.basis.ground.len(), d);
-        for (gi, &fg) in self.basis.ground.iter().enumerate() {
-            for (place, &fp) in full.iter().enumerate() {
-                cdot[(gi, place)] = all[(fg, fp)];
-            }
-        }
-        // Â·σ + σ·Â† on every column at once: Â·[σ_1 … σ_k] (n × n·k) and [σ_1; …; σ_k]·Â† (n·k × n), plus B·(Ċ·m).
-        let k = m.cols;
-        let mut wide = Mat::zeros(n, n * k);
-        let mut tall = Mat::zeros(n * k, n);
-        for (place, &fp) in full.iter().enumerate() {
-            let (a, b) = (fp / n, fp % n);
-            for j in 0..k {
-                let x = m[(place, j)];
-                wide[(a, j * n + b)] = x;
-                tall[(j * n + a, b)] = x;
-            }
-        }
-        let (left, w1) = Mat::mul(&ahat, &wide);
-        let (right, w2) = Mat::mul(&tall, &ahat_adj);
-        work += w1 + w2 + Work(2.0 * MOVED * (d * k) as f64);
-        let mut out = Mat::zeros(d, k);
-        for (place, &fp) in full.iter().enumerate() {
-            let (a, b) = (fp / n, fp % n);
-            for j in 0..k {
-                out[(place, j)] = left[(a, j * n + b)] + right[(j * n + a, b)];
-            }
-        }
-        let _ = nn;
-        let (cm, w) = Mat::mul(&cdot, m);
-        work += w;
-        let every: Vec<usize> = (0..d).collect();
-        let (landed, w) = self.basis.land(&cm, &every);
-        work += w;
-        work += out.add_scaled(C64::ONE, &landed);
-        work += Work(3.0 * MOVED * (d * k) as f64);
-        (out, work)
+        (DerivOp { ahat, c }, work)
     }
 
-    /// 𝓛̇†O in the lab basis (n × n): the adjoint derivative of the generator on an observable O (n × n),
-    /// 𝓛̇†O = i(Ġ†O − O·Ġ) + Σ_c(L̇_c†·O·L_c + L_c†·O·L̇_c), Ġ and L̇_c at the sector's t as in `derivative` (`rates`, the
-    /// one construction). Precondition: as `derivative`. Guarantee: tr(O·L̇ρ) = tr((𝓛̇†O)·ρ) for every ρ, to round-off
-    /// of the products. Work: the rates' construction, 2 + 4 n³ products per channel, counted.
-    pub fn derivative_adjoint(&self, node: &Node, eig: &BlockEig, velocity: [f64; 3], o: &Mat) -> (Mat, Work) {
+    /// L̂̈ at the sector's t, made once a node (spec 16 §9.3 F7), from the Rates of the node and its neighbours (`prev`,
+    /// `next`; at a path's end the one there is, one-sided). Per beat slot the phases are differentiated exactly and
+    /// the amplitudes by the three nodes' central difference (non-uniform spacing), the decay's slots alike
+    /// (the coordinator's ruling of 2026-11-25: Γ's slot amplitudes, never the composed Γ(t), whose phases a
+    /// difference would differentiate too):
+    /// G̈ = Σ_k e^{−iΩ_k t}[(−iΩ_k)²Ĝ_k + 2(−iΩ_k)·Ġ_k + G̈_k], Ġ_k = a_k − (i/2)Γ′_k, G̈_k = ȧ_k − (i/2)Γ″_k
+    /// (a_k = v·∇H_k exact, ȧ_k its difference; Γ′_k, Γ″_k the slot amplitude's first and second differences);
+    /// L̈_c = Σ_k e^{−iΩ_k t}[(−iΩ_k)²L_c⁽ᵏ⁾ + 2(−iΩ_k)ℓ_c⁽ᵏ⁾ + ℓ̇_c⁽ᵏ⁾]; the refill's C̈ = Σ_c [L̈⊗L̄ + 2L̇⊗L̇̄ + L⊗L̈̄]
+    /// on the ground rows. `Err` where neither neighbour is given, or the neighbours' slots and channels differ from
+    /// the node's. Work: the differences n² per slot and component, the dressing, the refill products, counted.
+    pub fn second_derivative_op(&self, prev: Option<&Rates>, cur: &Rates, next: Option<&Rates>) -> Result<(DerivOp, Work), String> {
         let n = self.basis.n;
-        debug_assert_eq!(eig.eig.blocks.iter().map(|b| b.len()).sum::<usize>(), n, "the sector's own decomposition");
-        let (gdot, lc, ldot, mut work) = self.rates(node, velocity);
-        let (go, w1) = Mat::adjoint_mul(&gdot, o);
-        let (og, w2) = Mat::mul(o, &gdot);
-        work += w1 + w2;
-        let mut out = Mat::zeros(n, n);
-        work += out.add_scaled(C64::I, &go);
-        work += out.add_scaled(-C64::I, &og);
-        for (l, ld) in lc.iter().zip(&ldot) {
-            let (ol, w1) = Mat::mul(o, l);
-            let (old, w2) = Mat::mul(o, ld);
-            let (a, w3) = Mat::adjoint_mul(ld, &ol);
-            let (b, w4) = Mat::adjoint_mul(l, &old);
-            work += w1 + w2 + w3 + w4;
-            work += out.add_scaled(C64::ONE, &a);
-            work += out.add_scaled(C64::ONE, &b);
+        if prev.is_none() && next.is_none() {
+            return Err("the second derivative wants a neighbouring node".into());
         }
-        (out, work)
-    }
-
-    /// Ġ, L_c and L̇_c at the sector's t in the lab (n × n each): Ġ = Σ_k e^{−iΩ_k t}(−iΩ_k Ĝ_k + v·∇H_k)
-    /// − (i/2)Σ_c(∇_vL_c†L_c + L_c†∇_vL_c), L_c = Σ_k L_c⁽ᵏ⁾e^{−iΩ_k t}, L̇_c = Σ_k e^{−iΩ_k t}(−iΩ_k L_c⁽ᵏ⁾ + ∇_vL_c⁽ᵏ⁾),
-    /// ∇_v = v·∇. The decay's beats are in Ĝ_k's own slots (−(i/2)Γ_k, `Node::set_decay`), so only its v·∇ comes from
-    /// the channels: ∂ₜ of the channels enters the refill alone. The one construction `derivative` and
-    /// `derivative_adjoint` share. Work: per slot and component 3n², per channel two n³ products, counted.
-    fn rates(&self, node: &Node, velocity: [f64; 3]) -> (Mat, Vec<Mat>, Vec<Mat>, Work) {
-        let n = self.basis.n;
-        let t = self.t;
-        let beats = node.beats();
-        let phases: Vec<C64> = beats.iter().map(|&w| C64::cis(-w * t)).collect();
-        let mut work = Work(ELEMENTARY * phases.len() as f64);
-        let mut gdot = Mat::zeros(n, n);
-        for (k, ph) in phases.iter().enumerate() {
-            let rate = C64::new(0.0, -beats[k]);
-            let gk = node.generator(k);
-            for idx in 0..n * n {
-                let mut x = rate * gk[idx];
-                for (i, &vi) in velocity.iter().enumerate() {
-                    x = x + node.gradient(i, k)[idx].scale(vi);
-                }
-                gdot.data[idx] = gdot.data[idx].mul_add(x, *ph);
+        for other in [prev, next].into_iter().flatten() {
+            if other.g.len() != cur.g.len() || other.parts.len() != cur.parts.len() || other.parts.iter().zip(&cur.parts).any(|(a, b)| a.len() != b.len()) {
+                return Err("the neighbouring node's slots or channels differ".into());
             }
         }
-        work += Work((3.0 * COMPLEX) * (phases.len() * n * n) as f64);
-        let mut lc = Vec::new();
-        let mut ldot = Vec::new();
-        let half = C64::new(0.0, -0.5);
-        for c in node.channels() {
-            let l = compose(n, c.components.iter().map(|p| (p.slot, &p.value)), &phases, &mut work);
-            let mut beat = Mat::zeros(n, n);
-            let mut grad = Mat::zeros(n, n);
-            for p in &c.components {
-                let ph = phases[p.slot];
-                let rate = C64::new(0.0, -beats[p.slot]);
-                for idx in 0..n * n {
-                    beat.data[idx] = beat.data[idx].mul_add(rate * p.value.data[idx], ph);
-                    let mut x = C64::ZERO;
-                    for (i, &vi) in velocity.iter().enumerate() {
-                        x = x + p.gradient[i].data[idx].scale(vi);
+        let mut work = Work::default();
+        // The first and second differences of an amplitude f at the three nodes.
+        let diff = |f: &dyn Fn(&Rates) -> &Mat, second: bool, work: &mut Work| -> Mat {
+            let f0 = f(cur);
+            let mut out = Mat::zeros(n, n);
+            match (prev, next) {
+                (Some(p), Some(q)) => {
+                    let (h1, h2) = (cur.t - p.t, q.t - cur.t);
+                    let den = h1 * h2 * (h1 + h2);
+                    let (fm, fp) = (f(p), f(q));
+                    for idx in 0..n * n {
+                        let (up, down) = (fp.data[idx] - f0.data[idx], f0.data[idx] - fm.data[idx]);
+                        out.data[idx] = if second {
+                            (up.scale(h1) - down.scale(h2)).scale(2.0 / den)
+                        } else {
+                            (up.scale(h1 * h1) + down.scale(h2 * h2)).scale(1.0 / den)
+                        };
                     }
-                    grad.data[idx] = grad.data[idx].mul_add(x, ph);
+                }
+                (Some(p), None) if !second => {
+                    let h = cur.t - p.t;
+                    for idx in 0..n * n {
+                        out.data[idx] = (f0.data[idx] - f(p).data[idx]).scale(1.0 / h);
+                    }
+                }
+                (None, Some(q)) if !second => {
+                    let h = q.t - cur.t;
+                    for idx in 0..n * n {
+                        out.data[idx] = (f(q).data[idx] - f0.data[idx]).scale(1.0 / h);
+                    }
+                }
+                _ => {}
+            }
+            *work += Work(4.0 * COMPLEX * (n * n) as f64);
+            out
+        };
+        let half = C64::new(0.0, -0.5);
+        let mut gdd = Mat::zeros(n, n);
+        for k in 0..cur.g.len() {
+            let rate = C64::new(0.0, -cur.beats[k]);
+            let ph = cur.phases[k];
+            let a_dot = diff(&|r: &Rates| &r.a[k], false, &mut work);
+            let g1 = diff(&|r: &Rates| &r.decay[k], false, &mut work);
+            let g2 = diff(&|r: &Rates| &r.decay[k], true, &mut work);
+            for idx in 0..n * n {
+                let gk_dot = cur.a[k].data[idx] + half * g1.data[idx];
+                let gk_ddot = a_dot.data[idx] + half * g2.data[idx];
+                let x = rate * rate * cur.g[k].data[idx] + (rate * gk_dot).scale(2.0) + gk_ddot;
+                gdd.data[idx] = gdd.data[idx].mul_add(x, ph);
+            }
+            work += Work(6.0 * COMPLEX * (n * n) as f64);
+        }
+        let (ahat, w) = self.dressed_blocks(&gdd);
+        work += w;
+        // L̈_c.
+        let (mut left, mut right) = (Vec::new(), Vec::new());
+        for (c, comps) in cur.parts.iter().enumerate() {
+            let mut ldd = Mat::zeros(n, n);
+            for (j, part) in comps.iter().enumerate() {
+                let rate = C64::new(0.0, -cur.beats[part.slot]);
+                let ph = cur.phases[part.slot];
+                let l_dot = diff(&|r: &Rates| &r.parts[c][j].grad, false, &mut work);
+                for idx in 0..n * n {
+                    let x = rate * rate * part.value.data[idx] + (rate * part.grad.data[idx]).scale(2.0) + l_dot.data[idx];
+                    ldd.data[idx] = ldd.data[idx].mul_add(x, ph);
+                }
+                work += Work(5.0 * COMPLEX * (n * n) as f64);
+            }
+            // L̈⊗L̄ + 2L̇⊗L̇̄ + L⊗L̈̄ as one sum over [L̈, √2L̇, L]·[L, √2L̇, L̈]†.
+            let mut root2 = cur.ldot[c].clone();
+            for z in root2.data.iter_mut() {
+                *z = z.scale(std::f64::consts::SQRT_2);
+            }
+            left.extend([ldd.clone(), root2.clone(), cur.l[c].clone()]);
+            right.extend([cur.l[c].clone(), root2, ldd]);
+        }
+        let (c, w) = refill(&self.basis, &left, &right);
+        work += w;
+        Ok((DerivOp { ahat, c }, work))
+    }
+
+    /// Â_X = W_X·(−i·M|_X)·V_X per block of a lab generator derivative M (n × n). Work: 2b_X³ per block.
+    fn dressed_blocks(&self, m: &Mat) -> (Vec<Mat>, Work) {
+        let mut work = Work::default();
+        let mut out = Vec::with_capacity(self.basis.blocks.len());
+        for &(start, len) in &self.basis.blocks {
+            let take = |src: &Mat, rows: bool| {
+                // V_X: node rows of the block's states, the block's dressed columns; W_X the other way.
+                let mut x = Mat::zeros(len, len);
+                for i in 0..len {
+                    for j in 0..len {
+                        x[(i, j)] = if rows { src[(self.basis.states[start + i], start + j)] } else { src[(start + i, self.basis.states[start + j])] };
+                    }
+                }
+                x
+            };
+            let (vx, wx) = (take(&self.basis.v, true), take(&self.basis.w, false));
+            let mut mx = Mat::zeros(len, len);
+            for i in 0..len {
+                for j in 0..len {
+                    let z = m[(self.basis.states[start + i], self.basis.states[start + j])];
+                    mx[(i, j)] = C64::new(z.im, -z.re);
                 }
             }
-            work += Work(4.0 * COMPLEX * (c.components.len() * n * n) as f64);
-            // −(i/2)·v·∇Γ into Ġ, from the gradients alone.
-            let (p1, w1) = Mat::adjoint_mul(&grad, &l);
-            let (p2, w2) = Mat::adjoint_mul(&l, &grad);
-            work += w1 + w2;
-            for idx in 0..n * n {
-                gdot.data[idx] = gdot.data[idx].mul_add(half, p1.data[idx] + p2.data[idx]);
-            }
-            work += beat.add_scaled(C64::ONE, &grad) + Work(COMPLEX * (n * n) as f64);
-            lc.push(l);
-            ldot.push(beat);
+            let (wm, w1) = Mat::mul(&wx, &mx);
+            let (a, w2) = Mat::mul(&wm, &vx);
+            work += w1 + w2 + Work(3.0 * MOVED * (len * len) as f64);
+            out.push(a);
         }
-        (gdot, lc, ldot, work)
+        (out, work)
     }
 }
 
-/// R_(ij),(ab) = Σ_c left_c[i][a]·right_c[j][b]* on the ground rows i, j < g (r × d, r = g²): one product
-/// A·B† of A_(ia),c = left_c[i][a] and B_(jb),c = right_c[j][b] ((g·n) × channels each), read at ((i, j), (a, b)).
-/// The refill's C (left = right = L_cV) and its derivative Ċ. Work: (g·n)²·channels `COMPLEX` and the moves.
-fn refill(left: &[Mat], right: &[Mat], n: usize, g: usize) -> (Mat, Work) {
-    let nc = left.len();
-    let mut a = Mat::zeros(g * n, nc);
-    let mut b = Mat::zeros(g * n, nc);
-    for c in 0..nc {
-        for i in 0..g {
-            for x in 0..n {
-                a[(i * n + x, c)] = left[c][(i, x)];
-                b[(i * n + x, c)] = right[c][(i, x)];
+/// A derivative of the dressed generator, L̂̇ or L̂̈ (spec 16 §9.3 F6, F7): its block part Â_X (one per block, b_X × b_X,
+/// acting as Â_X·m_XY + m_XY·Â_Y† on a pair's places) and its refill's rows (r × d) landed by B. Made once a node,
+/// applied many times; dropped after F8.
+#[derive(Clone, Debug)]
+pub struct DerivOp {
+    ahat: Vec<Mat>,
+    c: Mat,
+}
+
+impl DerivOp {
+    /// The operator on the columns m (d × k, the sector's places): per member pair (X, Y) of the sector
+    /// Â_X·m_XY + m_XY·Â_Y† on all k columns at once, plus B·(Ċ·m). Precondition: made of this sector. Work:
+    /// Σ_pairs (b_X²·b_Y + b_X·b_Y²)·k, r·d·k and the landing, counted.
+    pub fn apply(&self, sector: &Sector, m: &Mat) -> (Mat, Work) {
+        let basis = &sector.basis;
+        let d = sector.dimension;
+        let k = m.cols;
+        debug_assert_eq!(m.rows, d, "columns on the sector's places");
+        let mut out = Mat::zeros(d, k);
+        let mut work = Work::default();
+        for &(x, y, offset) in &basis.pair_blocks {
+            let (bx, by) = (basis.blocks[x].1, basis.blocks[y].1);
+            let mut wide = Mat::zeros(bx, by * k);
+            let mut tall = Mat::zeros(bx * k, by);
+            for a in 0..bx {
+                for b in 0..by {
+                    for j in 0..k {
+                        let z = m[(offset + a * by + b, j)];
+                        wide[(a, j * by + b)] = z;
+                        tall[(j * bx + a, b)] = z;
+                    }
+                }
             }
-        }
-    }
-    let (prod, work) = Mat::mul(&a, &b.adjoint());
-    let mut out = Mat::zeros(g * g, n * n);
-    for i in 0..g {
-        for j in 0..g {
-            for x in 0..n {
-                for y in 0..n {
-                    out[(i * g + j, x * n + y)] = prod[(i * n + x, j * n + y)];
+            let (left, w1) = Mat::mul(&self.ahat[x], &wide);
+            let (right, w2) = Mat::mul(&tall, &self.ahat[y].adjoint());
+            work += w1 + w2 + Work(3.0 * MOVED * (bx * by * k) as f64);
+            for a in 0..bx {
+                for b in 0..by {
+                    for j in 0..k {
+                        out[(offset + a * by + b, j)] = left[(a, j * by + b)] + right[(j * bx + a, b)];
+                    }
                 }
             }
         }
+        let (cm, w) = Mat::mul(&self.c, m);
+        work += w;
+        let every: Vec<usize> = (0..d).collect();
+        let (landed, w) = basis.land(&cm, &every);
+        work += w;
+        work += out.add_scaled(C64::ONE, &landed);
+        (out, work)
     }
-    (out, work + Work(MOVED * (3 * g * n * nc + g * g * n * n) as f64))
+}
+
+/// R_(ij),(ab) = Σ_c (left_cV)_ia·(right_cV)_jb* on the sector's ground pairs (i, j) and places (a, b), of lab
+/// matrices landing on the ground states (rows i < g alone): the refill's C (left = right = L_c) and its derivatives
+/// (spec 16 §2, by block, not by the whole n). Of the two ways the one of fewer counts:
+/// - by the outer product: the ground rows times V, g·n² a matrix, then per member pair (X, Y) one product
+///   A_X·B_Y† of A_X[(i, a), c] = (left_cV)_ia, B_Y[(j, b), c] = (right_cV)_jb: Σ_pairs g²·b_X·b_Y = g²·d a matrix;
+/// - by the bare rows: R_(ij),(kl) = Σ_c left_c[i][k]·right_c[j][l]* from the nonzero entries (the channels are
+///   sparse: a dipole's few), then per row and pair V_Xᵀ·R_XY·V̄_Y: Σ nnz_l·nnz_r + r·T_blk, T_blk = Σ_pairs
+///   (b_X²·b_Y + b_X·b_Y²).
+/// Work: the chosen way's, counted.
+fn refill(basis: &Basis, left: &[Mat], right: &[Mat]) -> (Mat, Work) {
+    refill_by(basis, left, right, None)
+}
+
+/// `refill` by the way of fewer counts, or by the outer product (`Some(true)`) or the bare rows (`Some(false)`) where
+/// told (the tests', which check one against the other).
+pub(super) fn refill_by(basis: &Basis, left: &[Mat], right: &[Mat], outer_way: Option<bool>) -> (Mat, Work) {
+    let (n, g) = (basis.n, basis.g);
+    let d = basis.full.len();
+    let r = basis.ground.len();
+    let nc = left.len();
+    let nonzero = |m: &Mat| -> Vec<(usize, usize, C64)> {
+        let mut out = Vec::new();
+        for i in 0..g {
+            for k in 0..n {
+                let z = m[(i, k)];
+                if z != C64::ZERO {
+                    out.push((i, k, z));
+                }
+            }
+        }
+        out
+    };
+    let nz_l: Vec<Vec<(usize, usize, C64)>> = left.iter().map(nonzero).collect();
+    let nz_r: Vec<Vec<(usize, usize, C64)>> = right.iter().map(nonzero).collect();
+    let mut work = Work((2 * nc * g * n) as f64);
+    let t_blk: usize = basis.pair_blocks.iter().map(|&(x, y, _)| {
+        let (bx, by) = (basis.blocks[x].1, basis.blocks[y].1);
+        bx * bx * by + bx * by * by
+    }).sum();
+    let pairs_nz: usize = nz_l.iter().zip(&nz_r).map(|(a, b)| a.len() * b.len()).sum();
+    let outer = 2 * nc * g * n * n + g * g * d * nc;
+    let bare = pairs_nz + r * t_blk;
+    let mut out = Mat::zeros(r, d);
+    if outer_way.unwrap_or(outer <= bare) {
+        // The ground rows times V.
+        let rows = |src: &[Mat], work: &mut Work| -> Vec<Mat> {
+            src.iter().map(|l| {
+                let top = Mat { rows: g, cols: n, data: l.data[..g * n].to_vec() };
+                let (m, w) = Mat::mul(&top, &basis.v);
+                *work += w;
+                m
+            }).collect()
+        };
+        let (lv, rv) = (rows(left, &mut work), rows(right, &mut work));
+        let gather = |src: &[Mat], x: usize| {
+            let (start, len) = basis.blocks[x];
+            let mut m = Mat::zeros(g * len, nc);
+            for (c, l) in src.iter().enumerate() {
+                for i in 0..g {
+                    for a in 0..len {
+                        m[(i * len + a, c)] = l[(i, start + a)];
+                    }
+                }
+            }
+            m
+        };
+        for &(x, y, offset) in &basis.pair_blocks {
+            let (bx, by) = (basis.blocks[x].1, basis.blocks[y].1);
+            let a = gather(&lv, x);
+            let b = gather(&rv, y);
+            let (prod, w) = Mat::mul(&a, &b.adjoint());
+            work += w + Work(MOVED * (g * (bx + by) * nc) as f64);
+            for (gi, &fg) in basis.ground.iter().enumerate() {
+                let (i, j) = (fg / g, fg % g);
+                for la in 0..bx {
+                    for lb in 0..by {
+                        out[(gi, offset + la * by + lb)] = prod[(i * bx + la, j * by + lb)];
+                    }
+                }
+            }
+            work += Work(MOVED * (r * bx * by) as f64);
+        }
+        return (out, work);
+    }
+    // The bare rows from the nonzero entries.
+    let mut bare_rows = vec![C64::ZERO; r * n * n];
+    for (a, b) in nz_l.iter().zip(&nz_r) {
+        for &(i, k, x) in a {
+            for &(j, l, y) in b {
+                let gi = basis.ground_at[i * g + j];
+                if gi == usize::MAX {
+                    continue;
+                }
+                let at = gi * n * n + k * n + l;
+                bare_rows[at] = bare_rows[at].mul_add(x, y.conj());
+            }
+        }
+    }
+    work += Work(COMPLEX * pairs_nz as f64);
+    // Per pair the blocks' V (node states × the block's labels), then per row V_Xᵀ·R_XY·V̄_Y.
+    for &(x, y, offset) in &basis.pair_blocks {
+        let ((sx, bx), (sy, by)) = (basis.blocks[x], basis.blocks[y]);
+        let block_v = |start: usize, len: usize| {
+            let mut m = Mat::zeros(len, len);
+            for u in 0..len {
+                for a in 0..len {
+                    m[(u, a)] = basis.v[(basis.states[start + u], start + a)];
+                }
+            }
+            m
+        };
+        let (vx, vy) = (block_v(sx, bx), block_v(sy, by));
+        let vxt = super::transpose(&vx);
+        let mut vyc = vy.clone();
+        for z in vyc.data.iter_mut() {
+            *z = z.conj();
+        }
+        for gi in 0..r {
+            let mut rxy = Mat::zeros(bx, by);
+            let row = &bare_rows[gi * n * n..(gi + 1) * n * n];
+            for u in 0..bx {
+                for w in 0..by {
+                    rxy[(u, w)] = row[basis.states[sx + u] * n + basis.states[sy + w]];
+                }
+            }
+            let (t, w1) = Mat::mul(&vxt, &rxy);
+            let (cxy, w2) = Mat::mul(&t, &vyc);
+            work += w1 + w2 + Work(MOVED * (bx * by) as f64);
+            out.data[gi * d + offset..gi * d + offset + bx * by].copy_from_slice(&cxy.data);
+        }
+    }
+    (out, work)
 }
 
 /// A channel at time t: Σ_k L_c⁽ᵏ⁾e^{−iΩ_k t} of its components (slot, value). Work: n² `COMPLEX` a component.
-fn compose<'a>(n: usize, parts: impl Iterator<Item = (usize, &'a Mat)>, phases: &[C64], work: &mut Work) -> Mat {
+pub(super) fn compose<'a>(n: usize, parts: impl Iterator<Item = (usize, &'a Mat)>, phases: &[C64], work: &mut Work) -> Mat {
     let mut m = Mat::zeros(n, n);
     for (slot, value) in parts {
         let ph = phases[slot];
