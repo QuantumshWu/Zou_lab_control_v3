@@ -78,6 +78,39 @@ pub(crate) fn fewest(nu: f64, width: f64, least: usize, degree: usize) -> usize 
     (hi.max(1) + degree).div_ceil(2).max(least)
 }
 
+/// The fewest points S of a panel whose interpolant at its Gauss–Legendre nodes, integrated against any phase
+/// exactly (`cut::phase_weights`), takes an envelope entire at the bandwidth ν (rad/µs) times a polynomial of `degree`
+/// to the round-off: the interpolant is exact on P_l up to l = S − 1 and errs on a P_l beyond by at most 4 against any
+/// phase, so the least S with Σ_{l ≥ S − degree}(2l + 1)|j_l(κ)| within half the round-off (the old engine's
+/// `resolved`, interpolated), not fewer than degree + 2. Work: none counted (the bound's few dozen operations).
+pub(crate) fn fewest_interpolated(nu: f64, width: f64, degree: usize) -> usize {
+    let kappa = 0.5 * nu * width.abs();
+    let floor = degree + 2;
+    if !(kappa > 0.0) {
+        return floor;
+    }
+    if !kappa.is_finite() {
+        return usize::MAX;
+    }
+    let first = (kappa - 0.5).ceil().max(0.0) as usize;
+    let holds = |l: usize| tail(kappa, l) <= 0.5 * UNIT_ROUNDOFF;
+    let (mut lo, mut hi, mut step) = (first, first, 1);
+    while !holds(hi) {
+        lo = hi + 1;
+        hi = first + step;
+        step *= 2;
+    }
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if holds(mid) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    (hi + degree).max(floor)
+}
+
 /// The counted price of one `fewest`: its bracketing search, about eight evaluations of the tail bound (two
 /// `ELEMENTARY`, two `DIVISION` and a dozen operations each).
 const FEWEST_WORK: f64 = 8.0 * (2.0 * ELEMENTARY + 2.0 * DIVISION + 12.0);

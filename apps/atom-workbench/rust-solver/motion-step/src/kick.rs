@@ -28,6 +28,19 @@ impl Sums {
         (Sums { slots, nodes, sums }, Work(MOVED * (slots * nodes * n * n) as f64))
     }
 
+    /// Adds c·a·b† to S_{slot,node} (the cut's pair (g, q): a = x̂_g, b = x̂_q). Work: n² `COMPLEX`.
+    pub fn add_outer(&mut self, slot: usize, node: usize, c: C64, a: &[C64], b: &[C64]) -> Work {
+        let n = a.len();
+        let s = &mut self.sums[slot * self.nodes + node];
+        for i in 0..n {
+            let ci = c * a[i];
+            for j in 0..n {
+                s.data[i * n + j] = s.data[i * n + j].mul_add(ci, b[j].conj());
+            }
+        }
+        Work(COMPLEX * (n * n + n) as f64)
+    }
+
     /// Adds another set of sums of the same shape (a panel taken after its law was read). Work: `MOVED` per element.
     pub fn merge(&mut self, other: &Sums) -> Work {
         let mut count = 0usize;

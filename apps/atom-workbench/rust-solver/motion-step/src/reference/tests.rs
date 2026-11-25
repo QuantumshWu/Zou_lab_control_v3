@@ -40,6 +40,8 @@ fn stable_is_the_edge_cos_minus_kick_above_minus_one() {
     // Exact flow, no kick: cos ωτ > −1 everywhere but at ωτ = π.
     let exact = Stability { omega: 1.0, kick_curvature: 0.0 };
     assert!(stable(3.0, &exact) && !stable(std::f64::consts::PI, &exact));
+    // Past the half turn ωτ = π the map aliases, whatever the cosine says (ωτ = 2π − 0.1: cos > −1).
+    assert!(!stable(2.0 * std::f64::consts::PI - 0.1, &exact));
 }
 
 #[test]
@@ -86,4 +88,12 @@ fn the_middle_is_a_fixed_point_of_the_half_flow() {
     for a in 0..3 {
         assert!((reference.p[a] - rh[a]).abs() < 1e-12);
     }
+}
+
+#[test]
+fn a_refused_middle_hands_back_the_work_it_spent() {
+    // A gradient that is no number: the first round's reach is none, refused with that round's work.
+    let q = |_: &Vec3| (Quadratic { value: 0.0, gradient: [f64::NAN, 0.0, 0.0], hessian: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] }, Work(5.0));
+    let Err((reason, spent)) = Reference::at(&q, &[0.0; 3], &[0.0; 3], 0.1, 1.0) else { panic!("refused") };
+    assert!(reason.contains("not a number") && spent.0 > 5.0, "{reason} {spent:?}");
 }
