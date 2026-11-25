@@ -720,3 +720,74 @@ fn fold_slow_then_dual_is_fold() {
     assert_eq!(slow.errors, whole.errors);
     assert_eq!(dual(&mut slow).unwrap().0, 0.0, "made once");
 }
+
+/// The step's explicit cluster at rest, two-level-like: ground 0..8, the driven excited state 8 coupled to ground 0;
+/// three decay channels from 8, each onto two ground states (so the closure holds coherences across the ground
+/// blocks).
+fn cluster() -> Sector {
+    let n = 9;
+    let mut h = Mat::zeros(n, n);
+    for i in 0..8 {
+        h[(i, i)] = c(0.1 * i as f64, 0.0);
+    }
+    h[(8, 8)] = c(-10.0, 0.0);
+    h[(0, 8)] = c(1.5, 0.0);
+    h[(8, 0)] = c(1.5, 0.0);
+    let mut channels = Vec::new();
+    for &(a, b) in &[(0usize, 1usize), (0, 2), (1, 3)] {
+        let mut l = Mat::zeros(n, n);
+        l[(a, 8)] = c(1.0, 0.0);
+        l[(b, 8)] = c(0.7, 0.0);
+        channels.push(l);
+    }
+    let mut g = h.clone();
+    for l in &channels {
+        let (p, _) = Mat::adjoint_mul(l, l);
+        g.add_scaled(c(0.0, -0.5), &p);
+    }
+    let mut blocks = vec![vec![0, 8]];
+    blocks.extend((1..8).map(|i| vec![i]));
+    let (be, _) = decompose(&g, &blocks).unwrap();
+    Sector::build(&g, &channels, &be, 0.0, &[]).unwrap().0
+}
+
+#[test]
+fn the_fast_block_of_a_small_cluster_is_solved_directly() {
+    let s = cluster();
+    let p: Vec<usize> = (0..s.dimension).filter(|&k| s.ground_like[k]).collect();
+    let (f, _) = fold(&s, &p).unwrap();
+    let du = f.dual.as_ref().unwrap();
+    let q = f.fast().len();
+    assert!(q < s.b.cols, "q {q} below r {}: the direct factorization", s.b.cols);
+    let (lf, _) = du.lambda_f.dense();
+    let mut draw = Draw(37);
+    let mut x = Mat::zeros(q, 3);
+    for z in x.data.iter_mut() {
+        *z = c(draw.next(), draw.next());
+    }
+    let (sx, _) = du.lambda_f.solve(&x);
+    let (back, _) = Mat::mul(&lf, &sx);
+    assert!(largest(&minus(&back.data, &x.data)) <= 1e-12, "Λ_F⁻¹");
+    let (tx, _) = du.lambda_f.solve_transposed(&x);
+    let (back, _) = Mat::mul(&transpose(&lf), &tx);
+    assert!(largest(&minus(&back.data, &x.data)) <= 1e-12, "Λ_F⁻ᵀ");
+}
+
+#[test]
+#[ignore = "profile: the step's explicit cluster, n = 9 (run by name, --nocapture)"]
+fn profile_explicit_cluster() {
+    let n = 9;
+    let s = cluster();
+    let w = Work::default();
+    let p: Vec<usize> = (0..s.dimension).filter(|&k| s.ground_like[k]).collect();
+    eprintln!("d {}, s {}, q {}, r {}", s.dimension, p.len(), s.dimension - p.len(), s.b.cols);
+    let _ = w;
+    let (f, w) = fold_maps(&s, &p, 2).unwrap();
+    eprintln!("fold_maps(2): work {:.3e}, {:?}", w.0, f.errors);
+    let (_, w) = fold_slow(&s, &p).unwrap();
+    eprintln!("its map part: work {:.3e}", w.0);
+    let mut draw = Draw(2);
+    let probes = [draw.mat(n, true), draw.mat(n, true), draw.mat(n, true)];
+    let (_, w) = fast_noise(&f, &probes).unwrap();
+    eprintln!("fast_noise: work {:.3e}", w.0);
+}

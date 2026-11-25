@@ -139,21 +139,41 @@ pub struct FastBlock {
     dinv: Vec<C64>,
     /// V (r × q).
     v: Mat,
-    /// The LU of K = I + V·D⁻¹·B_F and of Kᵀ (r × r).
-    k: Lu,
-    kt: Lu,
+    /// How it is solved: by Woodbury, the LU of K = I + V·D⁻¹·B_F and of Kᵀ (r × r); or, where that counts more
+    /// than the q × q matrix itself (q below r: the step's small explicit clusters), the LU of Λ_F and of Λ_Fᵀ.
+    solver: Solver,
     basis: Arc<Basis>,
 }
 
+/// `FastBlock`'s factorizations.
+#[derive(Clone, Debug)]
+enum Solver {
+    Woodbury { k: Lu, kt: Lu },
+    Direct { lu: Lu, lut: Lu },
+}
+
 impl FastBlock {
-    /// The block of μ_F, V on the places `f`; none where a μ_F is zero or K is singular. Work: V·D⁻¹, the r × r
-    /// Kronecker product and two r-dimensional LUs, counted.
+    /// The block of μ_F, V on the places `f`; none where a μ_F is zero or the factor is singular. The cheaper of the
+    /// two by count: Woodbury's r·q·r + (4/3)r³ against the dense q·q·r + (4/3)q³. Work: the chosen one's, counted.
     pub(super) fn new(basis: Arc<Basis>, f: Vec<usize>, mu_f: &[C64], v: Mat) -> Option<(FastBlock, Work)> {
         let q = f.len();
         if mu_f.iter().any(|m| *m == C64::ZERO) {
             return None;
         }
         let dinv: Vec<C64> = mu_f.iter().map(|m| C64::ONE / *m).collect();
+        let r = v.rows;
+        let (qf, rf) = (q as f64, r as f64);
+        if qf * qf * rf + 4.0 / 3.0 * qf * qf * qf < rf * rf * qf + 4.0 / 3.0 * rf * rf * rf {
+            let (mut m, mut work) = basis.land(&v, &f);
+            for i in 0..q {
+                m[(i, i)] = m[(i, i)] + mu_f[i];
+            }
+            let mt = super::transpose(&m);
+            let (lu, w1) = Lu::factor(&m).ok()?;
+            let (lut, w2) = Lu::factor(&mt).ok()?;
+            work += w1 + w2 + Work((DIVISION + 2.0 * COMPLEX) * qf + MOVED * qf * qf);
+            return Some((FastBlock { f, dinv, v, solver: Solver::Direct { lu, lut }, basis }, work));
+        }
         let mut vd = v.clone();
         for r in 0..vd.rows {
             for c in 0..q {
@@ -170,11 +190,15 @@ impl FastBlock {
         let (k, w1) = Lu::factor(&k).ok()?;
         let (kt, w2) = Lu::factor(&kt).ok()?;
         work += w1 + w2;
-        Some((FastBlock { f, dinv, v, k, kt, basis }, work))
+        Some((FastBlock { f, dinv, v, solver: Solver::Woodbury { k, kt }, basis }, work))
     }
 
     /// Λ_F⁻¹·x (x q × k). Work: 2 q·k divisions' products, V·, the r-dimensional solve and B_F·, counted.
     pub fn solve(&self, x: &Mat) -> (Mat, Work) {
+        let k = match &self.solver {
+            Solver::Direct { lu, .. } => return lu.solve(x),
+            Solver::Woodbury { k, .. } => k,
+        };
         let q = self.f.len();
         let mut z = x.clone();
         for r in 0..q {
@@ -183,7 +207,7 @@ impl FastBlock {
             }
         }
         let (t, mut work) = Mat::mul(&self.v, &z);
-        let (t, w) = self.k.solve(&t);
+        let (t, w) = k.solve(&t);
         work += w;
         let (u, w) = self.basis.land(&t, &self.f);
         work += w;
@@ -197,6 +221,10 @@ impl FastBlock {
 
     /// Λ_F⁻ᵀ·x (x q × k): Λ_Fᵀ = D + Vᵀ·B_Fᵀ, so D⁻¹x − D⁻¹Vᵀ·K⁻ᵀ·B_Fᵀ·D⁻¹x. Work: as `solve`.
     pub fn solve_transposed(&self, x: &Mat) -> (Mat, Work) {
+        let kt = match &self.solver {
+            Solver::Direct { lut, .. } => return lut.solve(x),
+            Solver::Woodbury { kt, .. } => kt,
+        };
         let q = self.f.len();
         let mut z = x.clone();
         for r in 0..q {
@@ -206,7 +234,7 @@ impl FastBlock {
         }
         // B_Fᵀ·z = (zᵀ·B_F)ᵀ.
         let (bt, mut work) = self.basis.land_t(&super::transpose(&z), &self.f);
-        let (t, w) = self.kt.solve(&super::transpose(&bt));
+        let (t, w) = kt.solve(&super::transpose(&bt));
         work += w;
         // Vᵀ·t.
         let (u, w) = Mat::mul(&super::transpose(&self.v), &t);
