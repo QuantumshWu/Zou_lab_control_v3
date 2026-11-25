@@ -74,7 +74,7 @@ fn the_walk_on_a_static_path_follows_the_exact_flow() {
     // e^{L̂t} of the whole sector to round-off.
     let nodes: Vec<(f64, Vec3, Vec3)> = (0..9).map(|k| (0.5 * k as f64, [0.0; 3], [0.0; 3])).collect();
     let make = |t: f64, _: Vec3, _: Vec3| Ok((hand_base(t), Work::default()));
-    let (frames, _) = frame::frames(&nodes, &make, usize::MAX, false).unwrap();
+    let (frames, _) = frame::frames(&nodes, &make, usize::MAX, false, None).unwrap();
     // Slimmed as made: no separated node keeps its d × d L̂̇ or its whole fold.
     assert!(frames.iter().skip(1).all(|f| f.slow.as_ref().is_some_and(|s| s.fold.full.is_none() && s.l_dot_ix.data.is_empty())));
     assert!(frames.iter().all(|f| f.slow.is_some()));
