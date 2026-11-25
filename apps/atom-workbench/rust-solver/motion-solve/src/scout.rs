@@ -145,7 +145,7 @@ pub(crate) fn scout(runner: &Runner, model: &Model, ladder: &Ladder, outbox: &mu
     let accounting = Accounting { model, choice: None, settled: None };
     let mut progress = Progress::default();
     let mut runs = Vec::new();
-    let mut work = runner.run_chunked(model, &numbers, tau, &mut runs, &mut |done| {
+    let mut work = runner.run_chunked(model, &numbers, tau, &[], &mut runs, &mut |done| {
         interim(runner, &accounting, &assembly, done, tau, &mut progress, outbox)
     });
     let (companions, w) = runner.run(model, &numbers, 2.0 * tau);

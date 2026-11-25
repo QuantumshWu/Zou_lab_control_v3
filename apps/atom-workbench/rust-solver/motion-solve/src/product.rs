@@ -2,8 +2,8 @@
 //!
 //! - Whole groups in batches at the settled τ, one level, every trajectory to the run's end; the pilot's run-level
 //!   trajectories are the first groups.
-//! - After each batch: read at the analysis and output times (the analysis times' states replayed from the stored
-//!   states, `14_step.md` §10); the stop by `15_stats.md` §6 (`Ledger::stop`).
+//! - After each batch: read at the analysis and output times (the new runs read the analysis times as they run,
+//!   `Runner::run_at`; the pilot's come from its analysis); the stop by `15_stats.md` §6 (`Ledger::stop`).
 //! - **A batch's size**: the trajectories each look needs, n·(S/√(ε² − A² − c²))², at most doubling the total a batch;
 //!   on the shown quantities no fewer than the unseen share gives (`pilot::unseen_count`). Where the needs are met and
 //!   the evidence still undecided, one group.
@@ -12,7 +12,7 @@
 
 use crate::looks::{analysis_quantities, evidence, kind, model_error, quantities, two_sided_tail, Scales, Strict, UNMEASURED};
 use crate::messages::{Outbox, Stage};
-use crate::observe::{outputs, photon_k2, Schedule};
+use crate::observe::{observation_at, outputs, photon_k2, Schedule};
 use crate::pilot::{unseen_count, Settled};
 use crate::result::{assemble, Assembly};
 use crate::runs::{numbers_of_groups, Runner};
@@ -193,18 +193,6 @@ fn slope(outputs: &[Outputs], k: usize, q: Quantity) -> f64 {
     most
 }
 
-/// The observations of a run at the analysis times, replayed from its stored states (`Runner::observe_at`).
-pub(crate) fn analysis_observations(runner: &Runner, model: &Model, tau: f64, run: &(Trajectory, Outcome), times: &[f64], work: &mut Work) -> Vec<Observation> {
-    times
-        .iter()
-        .map(|&t| {
-            let (o, w) = runner.observe_at(model, tau, run, t);
-            *work += w;
-            o
-        })
-        .collect()
-}
-
 /// A checkpoint in a stage that runs trajectories (spec §6, `checkpoint.rs`): where one falls due, the result of the
 /// runs so far -- the model's A and the pilot's c where known -- through `Progress`. Work: the estimators', not
 /// counted into any decision.
@@ -246,11 +234,8 @@ pub(crate) fn product(
     let accounting = Accounting { model, choice: Some(choice), settled: Some(settled) };
     let mut work = Work::default();
     let mut runs = settled.runs.clone();
-    let mut at_analysis: Vec<Vec<Observation>> = Vec::with_capacity(runs.len());
-    for run in &runs {
-        let o = analysis_observations(runner, model, tau, run, &settled.analysis, &mut work);
-        at_analysis.push(o);
-    }
+    // `[time][run]`: the pilot's from its analysis, each new run's read at the analysis times as it runs.
+    let mut at_analysis: Vec<Vec<Observation>> = settled.analysis_observations.clone();
     let mut next_group = settled.groups;
     let mut progress = Progress::default();
     let started = Instant::now();
@@ -261,8 +246,7 @@ pub(crate) fn product(
         work += w;
         let mut analysis = Vec::with_capacity(settled.analysis.len());
         for (i, &t) in settled.analysis.iter().enumerate() {
-            let obs: Vec<Observation> = at_analysis.iter().map(|o| o[i].clone()).collect();
-            let (o, w) = estimate(t, &obs, groups, &schedule.context);
+            let (o, w) = estimate(t, &at_analysis[i], groups, &schedule.context);
             work += w;
             analysis.push(o);
         }
@@ -284,12 +268,11 @@ pub(crate) fn product(
         let numbers = numbers_of_groups(next_group, next_group + size / GROUP);
         next_group += size / GROUP;
         let start = runs.len();
-        work += runner.run_chunked(model, &numbers, tau, &mut runs, &mut |done| {
+        work += runner.run_chunked(model, &numbers, tau, &settled.analysis, &mut runs, &mut |done| {
             interim(runner, &accounting, assembly, done, tau, &mut progress, outbox)
         });
-        for run in &runs[start..] {
-            let o = analysis_observations(runner, model, tau, run, &settled.analysis, &mut work);
-            at_analysis.push(o);
+        for (i, &t) in settled.analysis.iter().enumerate() {
+            at_analysis[i].extend(runs[start..].iter().map(|run| observation_at(run, t)));
         }
     }
 }
