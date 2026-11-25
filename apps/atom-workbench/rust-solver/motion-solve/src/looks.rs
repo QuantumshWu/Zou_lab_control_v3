@@ -81,10 +81,14 @@ pub(crate) fn quantities(o: &Outputs, halves: [f64; 3], scales: &Scales) -> Vec<
     all
 }
 
-/// The shown rows and the loss alone: what an analysis time reads (`15_stats.md` §5).
-pub(crate) fn probabilities(o: &Outputs) -> Vec<(Quantity, Estimate, f64)> {
+/// The quantities under a target an analysis time looks at (`15_stats.md` §5–§6): the shown rows, the loss and the
+/// total T (its axes are read there too; only the total has a target).
+pub(crate) fn analysis_quantities(o: &Outputs, scales: &Scales) -> Vec<(Quantity, Estimate, f64)> {
     let mut all: Vec<(Quantity, Estimate, f64)> = o.rows.iter().enumerate().map(|(s, e)| (Quantity::Row(s), *e, POPULATION_TARGET)).collect();
     all.push((Quantity::Loss, o.loss, POPULATION_TARGET));
+    if let Some(t) = o.temperature_total {
+        all.push((Quantity::Temperature, t, temperature_target(t.value, scales.t_sc)));
+    }
     all
 }
 

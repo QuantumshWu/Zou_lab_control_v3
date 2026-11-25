@@ -9,13 +9,13 @@
 //! - Trajectories run in parallel, collected in the order of their numbers (`01_principles.md` §3.8); the work is
 //!   summed in that order. Between chunks of whole groups the caller may send a checkpoint (`18_solve.md` §6).
 
-use crate::observe::Schedule;
+use crate::observe::{analysis_windows, from_reading, group_of, time_run, Schedule};
 use crate::setup::Setup;
 use motion_core::units::GROUP;
 use motion_core::Work;
 use motion_model::Model;
-use motion_stats::{draw_group, Start};
-use motion_step::{Outcome, Reading, Trajectory};
+use motion_stats::{draw_group, Observation, Start, Status};
+use motion_step::{Fate, Outcome, Trajectory};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -107,12 +107,36 @@ impl<'a> Runner<'a> {
         work
     }
 
-    /// The reading at t of a run, replayed from its last checkpoint before t (`14_step.md` §10). Precondition: the run
-    /// at τ on the model; t in (0, end]. Guarantee: bit-equal to the original's state at t. Work: the replay's.
-    pub fn replay(&self, model: &Model, tau: f64, run: &(Trajectory, Outcome), t: f64) -> Option<(Reading, Work)> {
+    /// The observation of a run at an analysis time t (`15_stats.md` §5), replayed from its stored states
+    /// (`14_step.md` §10): the state at t from the last checkpoint at or before t; each axis's temperature window
+    /// about t (`observe::analysis_windows`) from the last checkpoint at or before the windows' lower ends, on the
+    /// run's window table with the analysis windows added after it, read at the time they close. A run that ended
+    /// before t is lost or uncounted there; one that ended inside the windows has none. Guarantee: bit-equal to the
+    /// original's state. Work: the replays'.
+    pub fn observe_at(&self, model: &Model, tau: f64, run: &(Trajectory, Outcome), t: f64) -> (Observation, Work) {
         let (trajectory, outcome) = run;
-        let checkpoint = outcome.checkpoints.iter().take_while(|c| c.t() < t).last()?;
-        Some(trajectory.replay(model, tau, checkpoint, t, &self.schedule.reads))
+        let group = group_of(trajectory.start.trajectory);
+        let none = |status| Observation { group, status, rows: vec![], r: [0.0; 3], kappa: [0.0; 3], windows: [None, None, None] };
+        if time_run(trajectory, outcome) < t {
+            let status = if matches!(outcome.fate, Fate::Lost { .. }) { Status::Lost } else { Status::Uncounted };
+            return (none(status), Work::default());
+        }
+        let before = |at: f64| outcome.checkpoints.iter().take_while(|c| c.t() <= at).last();
+        let Some(checkpoint) = before(t) else { return (none(Status::Uncounted), Work::default()) };
+        let (reading, mut work) = trajectory.replay(model, tau, checkpoint, t, &self.schedule.reads);
+        let mut observation = from_reading(&reading, group);
+        if reading.held {
+            let (at, windows) = analysis_windows(self.schedule, t);
+            let lower = windows.iter().map(|w| w.lower).fold(t, f64::min);
+            if let (Some(checkpoint), true) = (before(lower), time_run(trajectory, outcome) >= at) {
+                let mut reads = self.schedule.reads.clone();
+                reads.windows.extend(windows);
+                let (closed, w) = trajectory.replay(model, tau, checkpoint, at, &reads);
+                work += w;
+                observation.windows = closed.windows;
+            }
+        }
+        (observation, work)
     }
 }
 

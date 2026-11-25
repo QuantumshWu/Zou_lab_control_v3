@@ -10,7 +10,8 @@
 //!   relative to it. The family over every look: `Read::family` (any beyond refines, within only when every look is).
 //!   A third level 4τ, where it has been run, counts only where its own level is asymptotic: a look whose three levels
 //!   `order_check` reads not asymptotic is not within.
-//! - **The analysis times** (`15_stats.md` §5): the candidates are the companion level's step ends m·2τ; the halving
+//! - **The analysis times** (`15_stats.md` §5): the candidates are the companion level's step ends m·2τ; each read
+//!   holds the run level's loss, shown rows and every axis's T, and each one's level error; the halving
 //!   reads only the points it checks (the intervals' midpoints and quarter points), each replayed from the
 //!   trajectories' stored states on both levels (`14_step.md` §10), until `analysis_times` splits no interval whose
 //!   checked points are not yet read -- so the readings grow with the points checked, not with the candidates.
@@ -26,12 +27,12 @@
 //! - **The recheck** (`lib.rs`): after the pilot, where `17_select.md` §6's condition holds, `recheck` on the pilot's
 //!   run-level trajectories; failing, back to the selection with that P excluded, the stage Select sent.
 
-use crate::looks::{model_error, probabilities, quantile, quantities, two_sided_tail, Scales};
+use crate::looks::{analysis_quantities, model_error, quantile, quantities, two_sided_tail, Scales};
 use crate::checkpoint::Progress;
 use crate::messages::{Outbox, Stage};
 use crate::product::{interim, Accounting};
 use crate::result::Assembly;
-use crate::observe::{from_reading, observation, photon_k2, time_run, Schedule};
+use crate::observe::{observation, photon_k2, Schedule};
 use crate::runs::{numbers_of_groups, Runner};
 use crate::scout::{work_per_us, Ladder, SCOUT_GROUPS};
 use motion_core::units::{CONFIDENCE, MOST_TRAJECTORIES, ORDER, POPULATION_TARGET, STEP_SHARE};
@@ -40,9 +41,9 @@ use motion_model::Model;
 use motion_select::{Choice, Scouted};
 use motion_stats::{
     analysis_times, estimate, jackknife, order_check, richardson, unseen, AnalysisReading, Estimate, Observation, Order,
-    Outputs, Quantity, Read, Status, Verdict,
+    Outputs, Quantity, Read, Verdict,
 };
-use motion_step::{Fate, Outcome, Trajectory};
+use motion_step::{Outcome, Trajectory};
 use std::collections::HashMap;
 
 /// The settled step (spec §3).
@@ -107,6 +108,15 @@ impl PairRead {
         self.not_asymptotic.extend(other.not_asymptotic);
         self.work += other.work;
     }
+}
+
+/// What an analysis time reads of the outputs, in one fixed order (`15_stats.md` §5): the loss, the shown rows, each
+/// lab axis's T.
+pub(crate) fn analysed(o: &Outputs) -> Vec<Option<Estimate>> {
+    let mut v: Vec<Option<Estimate>> = vec![Some(o.loss)];
+    v.extend(o.rows.iter().map(|e| Some(*e)));
+    v.extend(o.temperature.iter().copied());
+    v
 }
 
 /// The estimate of a quantity in the outputs.
@@ -215,23 +225,10 @@ pub(crate) fn predicted(tau: f64, reads: &[Read]) -> f64 {
     }
 }
 
-/// The observations at a time t of runs at τ, replayed from their stored states where they reached t.
+/// The observations at a time t of runs at τ, replayed from their stored states (`Runner::observe_at`).
 fn replayed(runner: &Runner, model: &Model, tau: f64, runs: &[(Trajectory, Outcome)], t: f64, work: &mut Work) -> Vec<Observation> {
     use rayon::prelude::*;
-    let read: Vec<(Observation, Work)> = runs
-        .par_iter()
-        .map(|run| {
-            let group = crate::observe::group_of(run.0.start.trajectory);
-            if time_run(&run.0, &run.1) < t {
-                let status = if matches!(run.1.fate, Fate::Lost { .. }) { Status::Lost } else { Status::Uncounted };
-                return (Observation { group, status, rows: vec![], r: [0.0; 3], kappa: [0.0; 3], windows: [None, None, None] }, Work::default());
-            }
-            match runner.replay(model, tau, run, t) {
-                Some((reading, w)) => (from_reading(&reading, group), w),
-                None => (Observation { group, status: Status::Uncounted, rows: vec![], r: [0.0; 3], kappa: [0.0; 3], windows: [None, None, None] }, Work::default()),
-            }
-        })
-        .collect();
+    let read: Vec<(Observation, Work)> = runs.par_iter().map(|run| runner.observe_at(model, tau, run, t)).collect();
     let mut out = Vec::with_capacity(read.len());
     for (o, w) in read {
         *work += w;
@@ -255,6 +252,7 @@ pub(crate) fn analyse(
     groups.sort_unstable();
     groups.dedup();
     let nu = groups.len().saturating_sub(1) as f64;
+    let scales = Scales::of(photon_k2(fine), schedule.context.trap_frequencies, runner.setup.hbar_over_mass);
     let mut work = Work::default();
     // Per point read: the reading for analysis_times and the pair's levels.
     let mut points: HashMap<u64, (AnalysisReading, Outputs, Vec<Outputs>, Outputs, Vec<Outputs>)> = HashMap::new();
@@ -268,13 +266,18 @@ pub(crate) fn analyse(
         let (c, cl, w2) = with_leave_outs(t, &oc, &groups, schedule);
         *work += w1;
         *work += w2;
-        let mut values: Vec<Estimate> = probabilities(&f).into_iter().map(|(_, e, _)| e).collect();
-        for (q, _, _) in probabilities(&f) {
-            let r = 2.0;
-            let e = richardson(value_of(&f, q).unwrap_or(0.0) - value_of(&c, q).unwrap_or(0.0), r, ORDER as f64);
-            let leave: Vec<f64> = fl.iter().zip(&cl).map(|(a, b)| richardson(value_of(a, q).unwrap_or(0.0) - value_of(b, q).unwrap_or(0.0), r, ORDER as f64)).collect();
-            let se = (leave.len() >= 2).then(|| jackknife(&leave));
-            values.push(Estimate { value: e, se, groups: groups.len() });
+        // The run level's loss, rows and each axis's T, then each one's level error (`15_stats.md` §5); a quantity not
+        // read there (no held atom) is a read with no SE, which splits nothing.
+        let unread = Estimate { value: 0.0, se: None, groups: 0 };
+        let read_of = |o: &Outputs, i: usize| -> Option<f64> { analysed(o).get(i).copied().flatten().map(|e| e.value) };
+        let mut values: Vec<Estimate> = analysed(&f).into_iter().map(|e| e.unwrap_or(unread)).collect();
+        for i in 0..values.len() {
+            let level = |a: &Outputs, b: &Outputs| Some(richardson(read_of(a, i)? - read_of(b, i)?, 2.0, ORDER as f64));
+            let leave: Option<Vec<f64>> = fl.iter().zip(&cl).map(|(a, b)| level(a, b)).collect();
+            values.push(match (level(&f, &c), leave) {
+                (Some(e), Some(leave)) if leave.len() >= 2 => Estimate { value: e, se: Some(jackknife(&leave)), groups: groups.len() },
+                _ => unread,
+            });
         }
         points.insert(t.to_bits(), (AnalysisReading { t, values }, f, fl, c, cl));
     };
@@ -309,7 +312,7 @@ pub(crate) fn analyse(
     let mut read = PairRead { work, ..PairRead::default() };
     for &t in &times {
         let Some((_, f, fl, c, cl)) = points.get(&t.to_bits()) else { continue };
-        for (q, e, target) in probabilities(f) {
+        for (q, e, target) in analysis_quantities(f, &scales) {
             if let Some(r) = read_look(q, target, (f, fl), (c, cl), nu) {
                 read.looks.push(PairLook { output: None, t, quantity: q, estimate: e, target });
                 read.reads.push(r);
