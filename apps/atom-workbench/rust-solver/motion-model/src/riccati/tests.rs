@@ -430,9 +430,8 @@ fn fold_maps_stops_early_and_books_k_against_k_plus_one() {
         let truth = largest(&minus(&f.x.data, &exact.x.data)) / largest(&f.x.data);
         let frob = frobenius(&minus(&f.x.data, &exact.x.data)) / frobenius(&f.x.data);
         assert!(f.errors.map > 0.0 && f.errors.map < before, "maps {maps}: {:?}", f.errors);
-        // The k/k+1 reading is an estimate of the leading order, not a bound: true over booked within a factor 2.
-        let ratio = frob / f.errors.map;
-        assert!((0.5..=2.0).contains(&ratio), "maps {maps}: the true error {frob:e} (max {truth:e}) over the booked {:e}", f.errors.map);
+        // X_{k+1} taken, d_k booked: the true error Σ_{j≥k+1} d_j ≈ d_k·c/(1 − c) no more than it.
+        assert!(frob <= f.errors.map, "maps {maps}: the true error {frob:e} (max {truth:e}) over the booked {:e}", f.errors.map);
         before = f.errors.map;
         let mut draw = Draw(3);
         let probes = [draw.mat(N, true), draw.mat(N, true), draw.mat(N, true)];

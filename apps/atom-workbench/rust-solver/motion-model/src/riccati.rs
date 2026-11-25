@@ -203,12 +203,13 @@ pub fn fold(sector: &Sector, p: &[usize]) -> Result<(Fold, Work), Unseparated> {
 /// The fold of the sector on p made with at most `maps` maps, the dual with at most as many (`14_step.md` §7 step 4:
 /// the step's explicit-model K_f makes the first map and books its k against k+1 difference, mapping again only
 /// where that account decides a judgement). Owner: "精确折叠 X、Y、Λ", the same iteration as `fold` stopped early.
-/// Precondition: as `fold`; maps ≥ 1. Guarantee: X the k-th map's (k = maps, or fewer where round-off comes first),
-/// Y likewise; `errors.map` and `errors.dual` read k against k+1 -- one more plain map of X_k, its change relative to
-/// X_k times max(1, c/(1 − c)), c its ratio to the k-th map's change (spec 16 §3.3's form; for k = 1 c = q̂ =
-/// ‖X̃₂ − X̃₁‖/‖X̃₁‖, §7.4); Λ = L_PP + L_PQ·X_k and Λ_F at Y_k; `fast_noise` takes it as it takes `fold`'s.
-/// `Unseparated` where an iterate is not finite or a fast μ equals a slow one. Work: as `fold`'s, per map made, plus
-/// the one reading map each.
+/// Precondition: as `fold`; maps ≥ 1. Guarantee: X = X_{k+1}, the plain map of the k-th iterate (k = maps; the
+/// fixed point where round-off comes first), Y likewise; `errors.map` and `errors.dual` read k against k+1 --
+/// d_k = ‖X_{k+1} − X_k‖/‖X_{k+1}‖ times max(1, c/(1 − c)), c its ratio to the k-th map's change (spec 16 §3.2's
+/// form; for k = 1 c = q̂ = ‖X̃₂ − X̃₁‖/‖X̃₁‖, §7.4), no less than X_{k+1}'s true error ≈ d_k·c/(1 − c); Λ =
+/// L_PP + L_PQ·X_{k+1} and Λ_F at Y_{k+1}; `fast_noise` takes it as it takes `fold`'s.
+/// `Unseparated` where an iterate is not finite or a fast μ equals a slow one. Work: as `fold`'s, per map made
+/// (maps + 1 each).
 pub fn fold_maps(sector: &Sector, p: &[usize], maps: usize) -> Result<(Fold, Work), Unseparated> {
     folded(sector, p, Some(maps.max(1)))
 }
