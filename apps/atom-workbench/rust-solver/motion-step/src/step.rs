@@ -14,7 +14,7 @@ use crate::cut;
 use crate::domain::{fastest_decay, resolved};
 use crate::jump::find;
 use crate::kick::{kick, Sums};
-use crate::noise::{diffusion, factor, fast_noise_on_step, second_moment, spreading, through, total_force};
+use crate::noise::{diffusion, factor, fast_noise_on_step, spreading, through, total_force};
 use crate::photon::{channels_at, emit};
 use crate::picture::{Picture, Term};
 use crate::quadrature::lay;
@@ -331,7 +331,10 @@ impl Step {
         let (reference, (rh, kh), w) = Reference::at(&|p| ctx.potential(p), &state.r, &state.kappa, half, hm).map_err(|(e, spent)| refuse(e, spent.0))?;
         work += w.0;
         drop(_pr);
-        let mid = node_at(model, &rh, &kh, tm, Making { lift: !stops.is_empty(), probes: true }).map_err(StepError::Failed)?;
+        // The middle node: with the lift on a reading step; with the probes only on an explicit model (K_f's force
+        // operators); the second moment is read on the state (`Node::gradient_moment`) [prototype int:selected.rs
+        // l.3894–3907].
+        let mid = node_at(model, &rh, &kh, tm, Making { lift: !stops.is_empty(), probes: ctx.explicit }).map_err(StepError::Failed)?;
         work += mid.work().0;
         let (n, slots) = (mid.dimension(), mid.beats().len());
         let beats: Vec<f64> = mid.beats().iter().map(|b| b.value).collect();
@@ -747,7 +750,7 @@ impl Step {
         let (channels, w) = channels_at(&[&mid], &[1.0], &at_middle, model.split());
         work += w.0;
         // The channels' second moment, the node's (`Probes::gradient`).
-        let (gradient, w) = second_moment(&mid, &at_middle, &x_m).map_err(StepError::Failed)?;
+        let (gradient, w) = mid.gradient_moment(&at_middle, &x_m);
         work += w.0;
         // The explicit model's fast part: the probes F_tot on each node at its own time, K_f by the folds.
         let mut fast_k: Option<([Herm; 3], [Mat; 3])> = None;

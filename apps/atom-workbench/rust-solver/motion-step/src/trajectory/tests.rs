@@ -326,3 +326,65 @@ fn profile_state_at_on_pgc3d() {
     let total = t.elapsed().as_secs_f64();
     eprintln!("state_at: {done} calls, {:.3} s, {:.2} ms a call", total, total / done as f64 * 1e3);
 }
+
+/// PGC3D's all-ground model per step: a 446-step trajectory at τ = 0.474 µs on point folds, the tables bought on its
+/// walked range, the same trajectory again on the tables (the plan's 45–60 µs a step).
+#[cfg(feature = "prof")]
+#[test]
+#[ignore = "profile: run by name with --features prof"]
+fn profile_pgc3d_step() {
+    let request = native("PGC3D_1ms.json");
+    let atom = Arc::new(Atom::of(&request).unwrap().0);
+    let scene = Arc::new(Scene::of(&request, &atom).unwrap().0);
+    let tweezer = Arc::new(Tweezer::of(scene.clone(), atom.clone()).unwrap().0);
+    let g = (0..GROUND).max_by(|&a, &b| request.initial_density[(a, a)].re.total_cmp(&request.initial_density[(b, b)].re)).unwrap();
+    let (mut model, _) = Model::build(scene, atom, tweezer, Retained { states: (0..GROUND).collect() }, None, 210.0, &|_, _| 0.0).unwrap();
+    let tau = 0.4741346189956611;
+    let end = 446.0 * tau;
+    let trajectory = Trajectory { start: Start { trajectory: 3, state: g, r: [0.05, 0.0, 0.0], kappa: [1.0, -1.0, 0.5] }, seed: 1, lattice: 2.0 * tau, end, spacing: 1.0 };
+    let timed = |model: &Model, what: &str| {
+        crate::prof::take();
+        let t = std::time::Instant::now();
+        let outcome = trajectory.run(model, tau, &[end], &Reads::default());
+        let s = t.elapsed().as_secs_f64();
+        eprintln!("{what}: {} steps, {:.1} µs a step, fate {:?}", outcome.steps, s / outcome.steps as f64 * 1e6, outcome.fate);
+        let mut table = crate::prof::take();
+        table.sort_by(|a, b| b.1.total_cmp(&a.1));
+        for (name, secs, calls) in table.iter().take(8) {
+            eprintln!("  {name:40} {:8.1} µs a step  {calls} calls", secs / outcome.steps as f64 * 1e6);
+        }
+        outcome
+    };
+    let first = timed(&model, "point folds");
+    model.buy(&first.walked).unwrap();
+    timed(&model, "tables");
+}
+
+#[test]
+fn the_second_moment_on_the_state_is_the_probes_one() {
+    // 14 §7, judgement round 11: the middle reads ½Σ sym(∂L†∂L) on its state (`Node::gradient_moment`), not from the
+    // probes; against the probes composed at the same phases, the largest relative difference within 1e-12.
+    use motion_core::C64;
+    let model = model("tweezer-beam");
+    for (r, kappa, t) in [([0.05, -0.02, 0.1], [1.0, -2.0, 0.5], 0.3), ([0.3, 0.1, -0.2], [0.0, 4.0, -1.0], 1.7)] {
+        let node = model.node(r, kappa, t, motion_model::Making { lift: false, probes: true }).unwrap();
+        let n = node.dimension();
+        let phases: Vec<C64> = node.beats().iter().map(|b| C64::cis(-b.value * t)).collect();
+        let x: Vec<C64> = (0..n).map(|p| C64::new(0.3 + 0.1 * p as f64, 0.05 * (p as f64 - 2.0))).collect();
+        let (got, _) = node.gradient_moment(&phases, &x);
+        let probes = node.probes().unwrap();
+        let norm: f64 = x.iter().map(|c| c.norm_sqr()).sum();
+        let mut largest = 0.0_f64;
+        let scale = (0..3).map(|a| got[a][a].abs()).fold(0.0, f64::max);
+        for a in 0..3 {
+            for b in 0..3 {
+                let (m, _) = crate::noise::composed(&probes.gradient[motion_model::tensor_index(a, b)], &phases, n);
+                let (mx, _) = m.apply(&x);
+                let want = crate::photon::inner(&x, &mx).re / norm;
+                largest = largest.max((got[a][b] - want).abs() / scale);
+            }
+        }
+        eprintln!("second moment: largest relative difference {largest:.2e} (scale {scale:.3e})");
+        assert!(largest <= 1e-12, "{largest}");
+    }
+}
