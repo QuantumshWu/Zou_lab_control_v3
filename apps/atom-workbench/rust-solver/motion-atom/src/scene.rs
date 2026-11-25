@@ -74,8 +74,8 @@ pub struct Coupling {
     pub frequency: Vec<i32>,
 }
 
-/// The floquet frame (spec `12_structure_fold.md` §4), built as `motion/src/floquet/frame.rs` builds it (the frame's
-/// choice: the strong couplings static, α from pairs of the strong ones on one ground level, β per level from its
+/// The floquet frame (spec `12_structure_fold.md` §4), chosen by `Floquet::choose` as `motion/src/floquet/frame.rs`
+/// builds it (the frame's choice: the strong couplings static, α from pairs of the strong ones on one ground level, β per level from its
 /// strongest coupling, a Raman pair's second order where it is the stronger, each state then settled on the lattice point
 /// nearest its energy along φ). Everything in it is exact integers: the model reads an element b ← a on a component of
 /// key c as fast by n = n_c − n_b + n_a (`Floquet::fast`), and its beat from the frame vectors.
@@ -98,6 +98,19 @@ pub struct Floquet {
 }
 
 impl Floquet {
+    /// The frame of the scene at rest (spec `12_structure_fold.md` §4), the algorithm of `motion/src/floquet/frame.rs`
+    /// `Frame::new` with the coordinates above: the couplings of the beams other than the tweezer ranked by their
+    /// first-order amplitude |V|/|E_e − E_g − f − iΓ_e/2|, α from pairs of the strong ones on one ground level, β per
+    /// level from its strongest coupling (a Raman pair's second order where that is the stronger), then every state
+    /// settled on the lattice point nearest its energy along φ. Owner: the frame vectors and the fast coordinates.
+    /// Precondition: `energies` the static energy of every model state (`STATES`, rad/µs, the basis order) of the
+    /// reference the frame is chosen on -- the 32 states with the tweezer folded (motion-model's `Tweezer`), given by
+    /// the caller since motion-atom does not fold. Guarantee: every component an exact integer; any choice is an exact
+    /// change of variables, the choice only keeps the strong couplings static. Work: none counted (made once, integer
+    /// and ranking bookkeeping).
+    pub fn choose(scene: &Scene, energies: &[f64]) -> Floquet {
+        todo!()
+    }
     /// The fast part (n_φ, n_tw) of an integer vector over the coordinates, Σ_g c_g·coordinates_g; a vector shorter than
     /// the coordinates (a coupling's, without α) is read with zeros beyond its end. Guarantee: exact (integer sums).
     /// Work: none counted (integer bookkeeping).
@@ -113,8 +126,6 @@ pub struct Scene {
     bare: Mat,
     /// Every coupling term, co-rotating per beam, then the tweezer's counter-rotating one.
     couplings: Vec<Coupling>,
-    /// The floquet frame: every state's frame vector and every coordinate's fast part.
-    frame: Floquet,
     /// One outside form per distinct frequency, as the request gives it.
     outside_forms: Vec<OutsideForm>,
     /// The generators' frequencies at rest (rad/µs), one per beam, then the carrier ν.
@@ -143,11 +154,6 @@ impl Scene {
     /// Σ_ω O_ω(E_ω(r)) and its gradient on the lab axes (rad/µs, rad/µs/µm; 32 × 32 each). Work: per frequency
     /// `Field::at` + 9 × 32² `COMPLEX` and three times that for the gradient.
     pub fn outside(&self, r: &Vec3) -> (Mat, [Mat; 3], Work) {
-        todo!()
-    }
-    /// The floquet frame (`Floquet`): every state's frame vector θ_s and every coordinate's fast part (n_φ, n_tw), exact
-    /// integers. Made once with the scene.
-    pub fn frame(&self) -> &Floquet {
         todo!()
     }
     /// The outside forms, one per distinct frequency of the beams, as the request gives them: the 9 fixed matrices O_i
