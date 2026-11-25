@@ -599,6 +599,22 @@ pub(crate) fn initial_memory(model: &Model, t: f64, r: Vec3, kappa: Vec3) -> (f6
     }
 }
 
+/// τ_mem at a node at hand, by the selection's own node frame (spec §6; the split's prior reads it at the structure
+/// point, `12_structure_fold.md` §6.4; the audit of 2026-11-25, item 26: one construction, not a second): the node's
+/// base on its blocks with the reference's ground refinement (each block's ground count, its node states below
+/// `GROUND`), the slow set by the cut (§4.3), its exact fold, `memory` on its Λ. Infinite where the node does not
+/// separate. Precondition: the node's states P ground first (the reference's at the structure point). Work: the
+/// node's frame and fold, not returned (the caller's prior counts none).
+pub fn memory_at(node: motion_model::Node, blocks: &[Vec<usize>], classes: &[motion_model::Class], hbar_over_mass: f64) -> f64 {
+    let ground: Vec<usize> = blocks.iter().map(|b| b.iter().filter(|&&i| i < motion_atom::GROUND).count()).collect();
+    let Ok((b, _)) = frame::base_of(node, blocks, Some(&ground), classes, hbar_over_mass) else { return f64::INFINITY };
+    let (s, _) = slow(&b, cut(&b.moduli, b.floor, b.gap));
+    match s {
+        Some(s) => memory_of_generator(&s.fold.lambda).0,
+        None => f64::INFINITY,
+    }
+}
+
 /// τ_mem = 1/(Λ's slowest nonzero decay rate), the trace mode removed (spec §6). Owner: "τ_mem", the one
 /// implementation. Precondition: `fold` a node's exact fold. Guarantee: finite and > 0 where Λ has a nonzero decay
 /// beside its trace mode (the eigenvalue of least modulus), else infinite. Work: one s-dimensional eigen-decomposition.

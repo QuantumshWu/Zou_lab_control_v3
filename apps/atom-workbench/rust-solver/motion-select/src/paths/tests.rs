@@ -145,3 +145,16 @@ fn the_share_is_the_fourth_power_of_the_step_share_of_the_target() {
     // s = √(1/5): s⁴ = 1/25 of 0.05.
     assert!((share() - 0.05 / 25.0).abs() < 1e-15, "{}", share());
 }
+
+#[test]
+fn memory_at_reads_the_node_frames_fold() {
+    // The hand node: its frame's own fold on the cut, τ_mem finite (its slow block decays) and the same as `memory` on
+    // that fold.
+    let (blocks, counts) = hand_blocks();
+    let m = memory_at(hand_node(0.0), &blocks, &hand_classes(), 1.0);
+    let b = frame::base_of(hand_node(0.0), &blocks, Some(&counts), &hand_classes(), 1.0).unwrap().0;
+    let (s, _) = slow(&b, cut(&b.moduli, b.floor, b.gap));
+    let want = memory_of_generator(&s.unwrap().fold.lambda).0;
+    assert!(m.is_finite() && m > 0.0, "{m}");
+    assert_eq!(m, want);
+}
