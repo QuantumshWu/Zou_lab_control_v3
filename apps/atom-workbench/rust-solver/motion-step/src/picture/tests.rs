@@ -110,3 +110,36 @@ fn the_envelope_bound_holds_only_the_pairs_that_reach_the_quotients() {
         assert!((nu - expected).abs() < 1e-9, "{size}: {nu}");
     }
 }
+
+#[test]
+fn a_block_far_off_the_frame_is_decomposed_about_its_centre() {
+    // Judgement round 13: a 5-state block with a spread of 1 rad/µs and decays of 0.01–0.06, 4.3e4 rad/µs off the
+    // frame (PGC3D's F = 2 part). Decomposed about its centre, the decays (Im λ, which a real shift does not move) and
+    // the eigenvectors are the block's at the frame's centre to the round-off of the spread, not of the offset.
+    let m = 5;
+    let mut b = Mat { rows: m, cols: m, data: vec![C64::ZERO; m * m] };
+    for i in 0..m {
+        b[(i, i)] = C64::new(-0.75 + 0.3125 * i as f64, -0.01 - 0.01 * i as f64);
+        for j in 0..m {
+            if i != j {
+                b[(i, j)] = C64::new(0.05 / (1 + i + j) as f64, 0.002 * (i as f64 - j as f64));
+            }
+        }
+    }
+    // Dyadic diagonals: A = B + offset·I exact; the centre's rounding is a real shift, which moves no Im λ.
+    let offset = -43078.8125;
+    let mut a = b.clone();
+    for i in 0..m {
+        a[(i, i)] += C64::real(offset);
+    }
+    let blocks = [(0..m).collect::<Vec<_>>()];
+    let (far, _) = Picture::new(&a, &blocks, Vec::new(), 0.5).unwrap();
+    let (near, _) = Picture::new(&b, &blocks, Vec::new(), 0.5).unwrap();
+    for k in 0..m {
+        let p = (0..m).min_by(|&p, &q| (near.lambda[p].im - far.lambda[k].im).abs().total_cmp(&(near.lambda[q].im - far.lambda[k].im).abs())).unwrap();
+        // n·u·‖B‖ the decomposition's own round-off, twice (both sides).
+        assert!((far.lambda[k].im - near.lambda[p].im).abs() <= 2.0 * m as f64 * f64::EPSILON, "{k}: {} {}", far.lambda[k].im, near.lambda[p].im);
+        let (dot, _) = (0..m).fold((C64::ZERO, ()), |(s, _), i| (s + far.right[(i, k)].conj() * near.right[(i, p)], ()));
+        assert!((dot.abs() - 1.0).abs() <= 1e-14, "{k}: {}", dot.abs());
+    }
+}

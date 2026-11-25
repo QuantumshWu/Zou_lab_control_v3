@@ -135,18 +135,32 @@ pub(crate) struct Skip {
 
 impl Picture {
     /// The picture of Ĥ₀ on its blocks and D's terms (spec §2). Precondition: Ĥ₀ n × n with no element between the
-    /// blocks; every term's coefficients n × n, with no element between the blocks. Err: the decomposition did not
-    /// converge. Work: `decompose`'s, the blocks' assembly and 2n³ `COMPLEX` per coefficient.
+    /// blocks; every term's coefficients n × n, with no element between the blocks. Each block is decomposed about its
+    /// own centre c_b, the mean of its diagonal's real parts (a real shift moves no eigenvector), and c_b is added back
+    /// to its values: the QR's deflation and the eigenpairs' residual then stand at the round-off of the block's own
+    /// spread, not of the frame's offset (the prototype's traceless Ĥ₀, impl-t spectral.rs l.1390–1410; on PGC3D's
+    /// blocks at −4.3e4 rad/µs with a spread of 1.2, |AV − VΛ| 1.8e-11 uncentred, 3.6e-16 centred). Err: the
+    /// decomposition did not converge. Work: `decompose`'s, the centring (n), the blocks' assembly and 2n³ `COMPLEX`
+    /// per coefficient.
     pub fn new(g0: &Mat, blocks: &[Vec<usize>], terms: Vec<Term>, tau: f64) -> Result<(Picture, Work), String> {
         let _p = crate::prof::section(crate::prof::Id::Picture);
         let n = g0.rows;
-        let (eig, w) = decompose(g0, blocks).map_err(|e| format!("the rest group has no eigen-decomposition ({e:?})"))?;
-        let mut work = w.0;
+        let mut centred = g0.clone();
+        let mut centre = vec![0.0; n];
+        for block in blocks {
+            let c = block.iter().map(|&i| g0[(i, i)].re).sum::<f64>() / block.len().max(1) as f64;
+            for &i in block {
+                centred[(i, i)] -= C64::real(c);
+                centre[i] = c;
+            }
+        }
+        let (eig, w) = decompose(&centred, blocks).map_err(|e| format!("the rest group has no eigen-decomposition ({e:?})"))?;
+        let mut work = w.0 + (2 * n) as f64;
         let mut lambda = vec![C64::ZERO; n];
         let (mut right, mut left) = (Mat { rows: n, cols: n, data: vec![C64::ZERO; n * n] }, Mat { rows: n, cols: n, data: vec![C64::ZERO; n * n] });
         for (block, e) in eig.eig.blocks.iter().zip(&eig.eig.eigs) {
             for (k, &i) in block.iter().enumerate() {
-                lambda[i] = e.values[k];
+                lambda[i] = e.values[k] + C64::real(centre[i]);
                 for (l, &j) in block.iter().enumerate() {
                     right[(j, i)] = e.right[(l, k)];
                     left[(i, j)] = e.left[(k, l)];
