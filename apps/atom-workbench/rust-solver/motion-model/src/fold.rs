@@ -49,6 +49,7 @@
 mod bounds;
 mod contract;
 mod dense;
+mod fold_plan;
 mod legs;
 mod plan;
 mod reference;
@@ -56,7 +57,11 @@ mod slots;
 
 pub(crate) use dense::from_fn;
 pub(crate) use legs::{Coef, Legs, Point};
-pub(crate) use plan::{components as components_of, Output, Plan as FoldPlan};
+pub(crate) use plan::{components as components_of, Output, Plan as DraftPlan};
+pub use fold_plan::{
+    AmplitudeSum, AtomKind, AtomTerm, Atoms, Blocks, Direct, Family, FamilyKind, FoldBlock, FoldPlan, JumpElement, LegSum,
+    Point as FoldPoint, SegmentShape, Table, TableTarget,
+};
 pub(crate) use slots::Slots;
 
 use crate::node::{Class, Node};
@@ -90,7 +95,7 @@ pub struct Tweezer {
 #[derive(Clone, Debug)]
 pub(crate) struct Draft {
     pub legs: Legs,
-    pub plan: FoldPlan,
+    pub plan: DraftPlan,
     /// κ_esc (1/µm), the reach's (`13_node.md` §3).
     pub kappa_escape: f64,
     /// E_s of the request (rad/µs) and F_e = ν, for the photon frequencies.
@@ -120,7 +125,7 @@ pub struct Rs {
     tweezer: Arc<Tweezer>,
     p: Retained,
     pub(crate) legs: Legs,
-    pub(crate) plan: FoldPlan,
+    pub(crate) plan: DraftPlan,
     /// E_s of the request (rad/µs), for the photon frequencies.
     pub(crate) energies: Vec<f64>,
     pub(crate) carrier: f64,
@@ -188,7 +193,7 @@ impl Draft {
         let scene = &tweezer.scene;
         let (legs, mut work) = Legs::of(scene, &tweezer.atom, &tweezer.unit, frame);
         let (b, s) = plan::generators(&legs, &tweezer.unit.decay, &tweezer.channel_decay);
-        let plan = FoldPlan::draft(&legs, frame, &p.states, &b, &s, Slots::of(scene, frame));
+        let plan = DraftPlan::draft(&legs, frame, &p.states, &b, &s, Slots::of(scene, frame));
         // κ_esc: the largest over the pure ground states of √(2(escape − V(0))/(ħ/m)) at the focus, the brightest point.
         let mut kappa_escape = 0.0_f64;
         for g in 0..GROUND {
