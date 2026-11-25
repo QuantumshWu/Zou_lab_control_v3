@@ -26,14 +26,14 @@ impl Add for Work {
     type Output = Work;
     /// The sum of two counts. Work: none counted.
     fn add(self, other: Work) -> Work {
-        todo!()
+        Work(self.0 + other.0)
     }
 }
 
 impl AddAssign for Work {
     /// Adds a count. Work: none counted.
     fn add_assign(&mut self, other: Work) {
-        todo!()
+        self.0 += other.0;
     }
 }
 
@@ -41,7 +41,7 @@ impl Mul<f64> for Work {
     type Output = Work;
     /// A count repeated `times` times (times ≥ 0). Work: none counted.
     fn mul(self, times: f64) -> Work {
-        todo!()
+        Work(self.0 * times)
     }
 }
 
@@ -49,6 +49,9 @@ impl Sum for Work {
     /// The sum of counts, in the iterator's order (a fixed order keeps the sum bit-for-bit reproducible,
     /// `01_principles.md` §3.8). Work: none counted.
     fn sum<I: Iterator<Item = Work>>(iter: I) -> Work {
-        todo!()
+        iter.fold(Work(0.0), |sum, w| sum + w)
     }
 }
+
+#[cfg(test)]
+mod tests;
