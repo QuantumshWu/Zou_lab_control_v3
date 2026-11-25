@@ -23,7 +23,7 @@
 //!   its total key ℓ.key + r.key − θ_b + θ_a, the lab-frequency slot, `slots.rs`) or none: a fast pair (fourth order,
 //!   not in the model), a structural zero, a dropped beat.
 
-use super::dense::{from_fn, zeros, Spectrum};
+use super::dense::{from_fn, times, zeros, Spectrum};
 use super::legs::{Leg, Legs};
 use super::slots::Slots;
 use crate::tables::{Affine, ElementClass, Fixed, Segment};
@@ -402,11 +402,16 @@ impl Plan {
         for run in self.runs.iter().filter(|r| r.output == Output::Lift) {
             let (sp, _) = &spectra[run.block];
             let r = &legs.hamiltonian[run.right];
+            let blk = &self.blocks[run.block];
             for &a in &run.columns {
                 let dz = shift.map_or(0.0, |d| d[self.kept[a]]);
                 let (rho, w) = sp.rho(C64::real(self.z(a, r, s) + dz));
                 work += w;
-                let largest = rho.iter().map(|z| z.abs()).fold(0.0, f64::max);
+                // Over the components the column's leg reaches alone (`dense::times`).
+                let v: Vec<C64> = blk.states.iter().map(|&x| r.matrix[(x, self.kept[a])]).collect();
+                let (wd, w) = sp.eig.left.apply(&v);
+                work += w;
+                let largest = rho.iter().zip(&wd).filter(|(_, x)| **x != C64::ZERO).map(|(z, _)| z.abs()).fold(0.0, f64::max);
                 most = most.max(sp.eig.kappa2 * largest);
             }
         }
@@ -465,7 +470,7 @@ impl Plan {
                 work += w;
                 for (j, out) in per_j.iter_mut().enumerate() {
                     let u: Vec<C64> = if !run.derivative {
-                        wd.iter().zip(&rho).map(|(&x, &p)| x * pow(p, j + 1)).collect()
+                        wd.iter().zip(&rho).map(|(&x, &p)| times(x, pow(p, j + 1))).collect()
                     } else {
                         // Σ_k diag(ρ^{k+1})·(Ŝ − c)·diag(ρ^{J+1−k})·Wd: Ŝ = W·(S − e)·V the block's intensity part
                         // (c = 0), or the inner matrix given with its column offset c.
@@ -475,11 +480,11 @@ impl Plan {
                         };
                         let mut acc = vec![C64::ZERO; d];
                         for k in 0..=j {
-                            let y: Vec<C64> = wd.iter().zip(&rho).map(|(&x, &p)| x * pow(p, j + 1 - k)).collect();
+                            let y: Vec<C64> = wd.iter().zip(&rho).map(|(&x, &p)| times(x, pow(p, j + 1 - k))).collect();
                             let (mut sy, w) = inner_hat.apply(&y);
                             work += w;
                             for (i, z) in sy.iter_mut().enumerate() {
-                                *z = (*z - y[i] * c) * pow(rho[i], k + 1);
+                                *z = times(*z - y[i] * c, pow(rho[i], k + 1));
                                 acc[i] += *z;
                             }
                         }
