@@ -140,25 +140,46 @@ fn model_time_pgc3d_nodes() {
             let mut node = crate::node::flat::take_node(model.id.0, model.layout());
             node.start(r, kappa, 0.0, making);
         });
+        {
+            let node = model.node(r, kappa, 0.0, making).unwrap();
+            let mut copy: crate::node::Node = (*node).clone();
+            time("finish_decay alone", &mut || {
+                copy.finish_decay();
+            });
+            let pairs = model.layout().decay_pairs.len();
+            let comps: usize = model.layout().classes.iter().map(|c| c.components.len()).sum();
+            let ent: Vec<usize> = model.layout().classes.iter().flat_map(|c| c.components.iter().map(|x| x.entries.len())).collect();
+            let f = model.fold_plan();
+            eprintln!("TIME directs {}: atoms·r {}, places·r {}, places {}", f.directs.len(), f.directs.iter().map(|d| d.atoms.len() * d.basis.len()).sum::<usize>(), f.directs.iter().map(|d| d.places.len() * d.basis.len()).sum::<usize>(), f.directs.iter().map(|d| d.places.len()).sum::<usize>());
+            eprintln!("TIME decay pairs {pairs}, components {comps}, entries {:?}", ent);
+        }
+        time("take_node + drop", &mut || {
+            drop(crate::node::flat::take_node(model.id.0, model.layout()));
+        });
+        time("node_into alone", &mut || {
+            let mut node = crate::node::flat::take_node(model.id.0, model.layout());
+            node.start(r, kappa, 0.0, making);
+            model.with_side(|side| crate::tables::node_into_for_tests(side, model.plan.as_ref().unwrap(), &point, making, model.id.0, &mut node));
+        });
         time("table_node (D2-D12)", &mut || {
             model.with_side(|side| drop(crate::tables::table_node(model.id.0, side, model.plan.as_ref().unwrap(), &point, making).unwrap()));
         });
         // The stages: per batch the mean per node, the least per stage over the batches; the counted work per node.
-        let mut least = [f64::INFINITY; 12];
-        let mut work = [0.0; 12];
+        let mut least = [f64::INFINITY; 16];
+        let mut work = [0.0; 16];
         for _ in 0..batches {
             crate::tables::read_stages_reset();
             for _ in 0..reps {
                 model.with_side(|side| drop(crate::tables::table_node(model.id.0, side, model.plan.as_ref().unwrap(), &point, making).unwrap()));
             }
             let st = crate::tables::read_stages_reset();
-            for k in 0..12 {
+            for k in 0..16 {
                 least[k] = least[k].min(st[k].0 / reps as f64 * 1e6);
                 work[k] = st[k].1 / reps as f64;
             }
         }
-        let names = ["D2", "D3-D4", "D5", "D6", "D7", "D8", "D9", "D11 check (tails)", "D11", "D12", "D10 lay", "most (kinds)"];
-        for k in 0..12 {
+        let names = ["D2", "D3-D4", "D5", "D6", "D7", "D8", "D9", "D11 check (tails)", "D11", "D12", "D10 lay", "most (kinds)", "D3 atoms", "D3 coords", "weights", "-"];
+        for k in 0..16 {
             eprintln!("TIME   stage {:20} {:7.2} µs  work {:9.0} ({:.2} Gwork/s)", names[k], least[k], work[k], work[k] / least[k] * 1e-3);
         }
         eprintln!("TIME   stages sum {:.2} µs, work {:.0}", least.iter().sum::<f64>(), work.iter().sum::<f64>());
