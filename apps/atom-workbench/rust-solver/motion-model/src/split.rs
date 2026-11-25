@@ -80,9 +80,11 @@ pub struct Split {
     pub parts: Vec<Vec<Vec<usize>>>,
     /// κ_split(box) per box (1/µm), the step's domain reads it (`14_step.md` §8).
     pub kappa_split: Vec<f64>,
-    /// The second-order terms folded (indices into the candidates).
+    /// The second-order terms folded (indices into the candidates): the old path's node slots.
     pub folded: Vec<usize>,
     pub record: SplitRecord,
+    /// The new path's pre-laid targets (spec §6.2; B13), laid by `lay_split`; empty where the run does not split.
+    pub layout: SplitLayout,
 }
 
 impl Split {
@@ -200,10 +202,10 @@ fn far(draft: &Draft, part: &[[i64; 2]], bounds: &[f64]) -> (Vec<f64>, Work) {
 /// block holds κ_split(box) ≥ κ_max(s_hi) on every box (and g_box > 0 for its elements without a wave vector);
 /// otherwise the whole run does not split. Work: per box and element 6 + one `parts_gap`.
 pub fn certify(structure: &Structure, reach: &Reach) -> (Split, Work) {
-    let draft = structure.draft.as_ref();
+    let draft = structure.draft();
     let plan = &draft.plan;
     let n = plan.kept.len();
-    let none = || Split { split: false, parts: Vec::new(), kappa_split: Vec::new(), folded: Vec::new(), record: SplitRecord::default() };
+    let none = || Split { split: false, parts: Vec::new(), kappa_split: Vec::new(), folded: Vec::new(), record: SplitRecord::default(), layout: SplitLayout::default() };
     if n != motion_atom::GROUND {
         return (none(), Work::default());
     }
@@ -266,9 +268,9 @@ pub fn certify(structure: &Structure, reach: &Reach) -> (Split, Work) {
     }
     let record = SplitRecord { least_gap, least_ratio, terms: Vec::new(), remainder: 0.0 };
     if !ok {
-        return (Split { split: false, parts: Vec::new(), kappa_split: Vec::new(), folded: Vec::new(), record }, work);
+        return (Split { split: false, parts: Vec::new(), kappa_split: Vec::new(), folded: Vec::new(), record, layout: SplitLayout::default() }, work);
     }
-    (Split { split: true, parts, kappa_split, folded: Vec::new(), record }, work)
+    (Split { split: true, parts, kappa_split, folded: Vec::new(), record, layout: SplitLayout::default() }, work)
 }
 
 /// Which second-order terms to fold (spec §6.4; judgement "二阶项折不折"). Precondition: `structure_point` the node
@@ -281,13 +283,25 @@ pub fn second_order(split: &mut Split, structure_point: &Node, memory: f64, t: f
     let node = structure_point;
     let n = node.dimension;
     let slots = node.beats.len();
+    let h: Vec<Vec<C64>> = (0..slots).map(|k| hamiltonian(node, k)).collect();
+    let channels: usize = node.channels.iter().map(|c| c.components.len()).sum();
+    let (folded, work) = choose_terms(split, &h, &node.beats, n, channels, node.work.0, memory, t);
+    split.folded = folded;
+    work
+}
+
+/// §6.4's choice on the slots' H_k = Ĝ_k + (i/2)Γ_k at the structure point (`second_order`, `second_order_flat`):
+/// the record's terms and remainder written, the folded slots returned. `channels` the node's channel components,
+/// `base` its work.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn choose_terms(split: &mut Split, h: &[Vec<C64>], beats: &[f64], n: usize, channels: usize, base: f64, memory: f64, t: f64) -> (Vec<usize>, Work) {
+    let slots = beats.len();
     let part = part_of(split, n);
     let mut work = Work::default();
-    let h: Vec<Vec<C64>> = (0..slots).map(|k| hamiltonian(node, k)).collect();
     // The radii r_a within a's part over every slot, and ω_in, the largest within-part off-diagonal modulus.
     let mut radii = vec![0.0; n];
     let mut omega_in = 0.0_f64;
-    for hk in &h {
+    for hk in h {
         for a in 0..n {
             for b in 0..n {
                 if b != a && part[a] == part[b] {
@@ -318,7 +332,7 @@ pub fn second_order(split: &mut Split, structure_point: &Node, memory: f64, t: f
         let elements: Vec<GapElement> = (0..n)
             .flat_map(|a| (0..n).map(move |b| (a, b)))
             .filter(|&(a, b)| part[a] != part[b] && v[(a, b)] != C64::ZERO)
-            .map(|(a, b)| GapElement { a, b, denominator: (d[a] - d[b] - node.beats[k]).abs() })
+            .map(|(a, b)| GapElement { a, b, denominator: (d[a] - d[b] - beats[k]).abs() })
             .collect();
         all.extend(elements.iter().copied());
         let mu = parts_gap(&elements, &radii);
@@ -331,12 +345,10 @@ pub fn second_order(split: &mut Split, structure_point: &Node, memory: f64, t: f
             f64::INFINITY
         };
         estimates.push(estimate);
-        let channels: usize = node.channels.iter().map(|c| c.components.len()).sum();
         costs.push((nonzero as f64) * (n as f64) * (2.0 * slots as f64 + channels as f64 + 1.0) * COMPLEX);
     }
     let mut order: Vec<usize> = (0..slots).collect();
     order.sort_by(|&x, &y| estimates[x].total_cmp(&estimates[y]).then(x.cmp(&y)));
-    let base = node.work.0;
     let mut best: Option<(f64, usize)> = None;
     for k in 0..=slots {
         let error: f64 = order[..k].iter().map(|&i| estimates[i]).sum();
@@ -355,8 +367,7 @@ pub fn second_order(split: &mut Split, structure_point: &Node, memory: f64, t: f
     let (v_norm, w) = v_total.norm2().unwrap_or_else(|_| v_total.norm2_bound());
     work += w;
     split.record.remainder = if v_norm == 0.0 { 0.0 } else { v_norm * v_norm / (mu_eff * omega_in) };
-    split.folded = folded;
-    work + Work(4.0 * (slots * (slots + 1)) as f64)
+    (folded, work + Work(4.0 * (slots * (slots + 1)) as f64))
 }
 
 /// The split applied to a node in place (spec §6.2; owner "拆块的二阶项与缀饰"). Precondition: `split.split`; the
@@ -513,7 +524,7 @@ pub fn split_into(node: &mut Node, split: &Split) -> Work {
 
 /// Every state's part (a global part number), from the split's blocks and parts; a state in no listed part is one of
 /// its own.
-fn part_of(split: &Split, n: usize) -> Vec<usize> {
+pub(crate) fn part_of(split: &Split, n: usize) -> Vec<usize> {
     let mut part = vec![usize::MAX; n];
     let mut number = 0;
     for block in &split.parts {
@@ -554,7 +565,7 @@ fn rest_diagonal(h0: &[C64], n: usize) -> Vec<f64> {
 }
 
 /// A slot's elements between parts as a matrix (zero within parts) and how many are nonzero.
-fn between(h: &[C64], n: usize, part: &[usize]) -> (Mat, usize) {
+pub(crate) fn between(h: &[C64], n: usize, part: &[usize]) -> (Mat, usize) {
     let mut v = zeros(n);
     let mut nonzero = 0;
     for a in 0..n {
@@ -579,17 +590,30 @@ fn slot_of(beats: &[f64], omega: f64) -> Option<usize> {
     beats.iter().position(|&b| (b - omega).abs() <= rounding(4) * (b.abs() + omega.abs()))
 }
 
-/// The split's pre-laid targets (spec `12_structure_fold.md` §6.2), laid at model build by integer beats; owned by
-/// `Split`, not by the node layout.
+/// The split's pre-laid targets (spec `12_structure_fold.md` §6.2), laid at model build by integer beats (`lay_split`);
+/// owned by `Split`, not by the node layout. Every index is the new path's: slots into the node layout's beats, value
+/// cells slot·n² + row·n + column, jump elements into the node's flat jumps.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct SplitLayout {
-    /// Per folded beat k: its slot and the between-parts elements (b, a) on P, P_k.
+    /// Per folded beat k: its slot and P_k, the between-parts cells (row, column) on it, in S's order (S_k's entries lie
+    /// one after another, the folded beats in turn).
     pub folded: Vec<(u32, Vec<(u16, u16)>)>,
-    /// Per product (k, k′): the slot κ(k, k′) it lands on.
+    /// Per product (k, k′) of folded beats (indices into `folded`): the slot κ(k, k′) of Ω_k + Ω_k′.
     pub products: Vec<(u32, u32, u32)>,
-    /// Per dressing (component slot m, k): the slot it lands on.
+    /// Per dressing (component slot m, folded beat k into `folded`): the slot of Ω_m + Ω_k.
     pub dressings: Vec<(u32, u32, u32)>,
+    /// The products' terms, ½(S_k V_k′ − V_k′ S_k) element by element: (target value cell, S entry, V value cell, ±½).
+    pub product_terms: Vec<(u32, u32, u32, f64)>,
+    /// The dressings' terms, L′ = L − L·S element by element: (target jump element, source jump element, S entry).
+    pub dressing_terms: Vec<(u32, u32, u32)>,
+    /// Every between-parts generator value cell on every slot, zeroed (values and gradients) after the products.
+    pub between: Vec<u32>,
+    /// Per state of P its part (numbered over every exact block's parts).
+    pub parts: Vec<u32>,
 }
+
+mod flat;
+pub use flat::{lay_split, second_order_flat, split_into_flat};
 
 #[cfg(test)]
 mod tests;

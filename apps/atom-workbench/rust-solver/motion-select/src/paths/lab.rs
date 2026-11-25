@@ -44,11 +44,6 @@ fn phase(omega: f64, t: f64) -> C64 {
     }
 }
 
-/// A flat n × n slice as a `Mat`.
-pub(crate) fn mat_of(n: usize, data: &[C64]) -> Mat {
-    Mat { rows: n, cols: n, data: data.to_vec() }
-}
-
 /// Σ_k c_k·M_k into one matrix. Work: n² `COMPLEX` per term.
 fn compose<'a>(n: usize, terms: impl Iterator<Item = (C64, &'a [C64])>, work: &mut Work) -> Mat {
     let mut out = Mat::zeros(n, n);
@@ -107,20 +102,6 @@ pub(crate) fn at(node: &Node, classes: &[Class], t: f64) -> (Lab, Work) {
         }
     }
     (Lab { n, jumps, force, diffusion }, work)
-}
-
-/// The shown row s's operator lift†·e_s·e_s†·lift (n × n), its reading tr(Oρ) = (lift·ρ·lift†)_ss. Work: n²
-/// `COMPLEX`.
-pub(crate) fn row(lift: &Mat, s: usize) -> (Mat, Work) {
-    let n = lift.cols;
-    let mut o = Mat::zeros(n, n);
-    for a in 0..n {
-        let la = lift[(s, a)].conj();
-        for b in 0..n {
-            o[(a, b)] = la * lift[(s, b)];
-        }
-    }
-    (o, Work(COMPLEX * (n * n) as f64))
 }
 
 /// The jump's mean kick per jump along each axis on ρ, b_a = Im tr(ρL†∂_aL)/tr(ρL†L) (1/µm), and its rate tr(ρL†L)

@@ -44,6 +44,11 @@ pub struct DropBound {
     pub prefix: Vec<usize>,
     /// Y = Σ_dropped sup‖G_k‖ over the reach (rad/µs).
     pub y: f64,
+    /// The beats dropped, each pair's beats by lab vector (spec §3.2's `Dropped::beats`; the layout keeps no decay
+    /// product on them).
+    pub beats: Vec<Vec<i32>>,
+    /// K's sideband parts dropped, by fast part (spec §3.2's `Dropped::parts`).
+    pub parts: Vec<[i64; 2]>,
 }
 
 /// √(‖S‖₁‖S‖∞) of an n × n elementwise bound.
@@ -66,7 +71,7 @@ impl DropBound {
     /// `Plan::reach`. Guarantee: (beat index into `structure.beats`, sup), sorted by sup ascending (ties by index);
     /// an upper bound on the whole reach. Work: per box its cells' element bounds and one √(‖S‖₁‖S‖∞) per beat.
     pub fn sup_norms(structure: &Structure, reach: &Reach) -> (Vec<(DropCandidate, f64)>, Work) {
-        let draft = structure.draft.as_ref();
+        let draft = structure.draft();
         let plan = &draft.plan;
         let legs = &draft.legs;
         let n = plan.kept.len();
@@ -247,7 +252,7 @@ impl DropBound {
             }
         }
         match best {
-            Some((_, k, y)) => DropBound { prefix: (0..k).collect(), y },
+            Some((_, k, y)) => DropBound { prefix: (0..k).collect(), y, ..DropBound::default() },
             None => DropBound::default(),
         }
     }

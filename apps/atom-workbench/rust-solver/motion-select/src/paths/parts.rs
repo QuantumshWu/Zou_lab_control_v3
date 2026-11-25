@@ -32,16 +32,6 @@ pub(crate) fn assemble(d: usize, p: &[usize], q: &[usize], xp: &[C64], xq: &[C64
     v
 }
 
-/// Σ a_i·b_i (no conjugate: a functional on a coordinate). Work: n `COMPLEX`.
-pub(crate) fn dot(a: &[C64], b: &[C64], work: &mut Work) -> C64 {
-    let mut s = C64::ZERO;
-    for (x, y) in a.iter().zip(b) {
-        s = s.mul_add(*x, *y);
-    }
-    *work += Work(COMPLEX * a.len() as f64);
-    s
-}
-
 /// The slow block's functional of a reading f (d) on the manifold lifted by Z (q × s): f_P + f_Q·Z (s).
 /// Work: q·s `COMPLEX`.
 pub(crate) fn slow_functional(f: &[C64], p: &[usize], q: &[usize], z: &Mat, work: &mut Work) -> Vec<C64> {

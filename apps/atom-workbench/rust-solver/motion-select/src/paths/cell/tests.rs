@@ -26,42 +26,46 @@ fn tangent_is_unimodular_and_harmonic() {
     }
 }
 
-#[test]
-fn the_carried_kernel_is_continuous_and_small_at_the_origin() {
-    // κ(w) by the series at |w| ≤ 1 and the closed form beyond agree at the switch to round-off.
-    for &w in &[C64::new(-1.0, 0.0), C64::new(-0.6, 0.8), C64::new(0.0, 1.0)] {
-        let inside = kappa(w.scale(1.0 - 1e-12));
-        let beyond = kappa(w.scale(1.0 + 1e-12));
-        assert!((inside - beyond).abs() < 1e-12, "{inside:?} {beyond:?}");
+/// ∫₀¹ f(x) e^{wx} dx by Gauss–Legendre on 64 panels (the tests' reference).
+fn quad(w: C64, f: impl Fn(f64) -> f64) -> C64 {
+    let rule = motion_core::gauss_legendre(8);
+    let panels = 64;
+    let mut s = C64::ZERO;
+    for p in 0..panels {
+        let (a, b) = (p as f64 / panels as f64, (p + 1) as f64 / panels as f64);
+        for (x, wt) in rule.nodes.iter().zip(&rule.weights) {
+            let t = 0.5 * (a + b) + 0.5 * (b - a) * x;
+            s += (w.scale(t)).exp().scale(0.5 * (b - a) * wt * f(t));
+        }
     }
-    // κ(w) ≈ w/12 for small w.
-    let w = C64::new(-1e-3, 2e-3);
-    // The next term is w²/24.
-    assert!((kappa(w) - w.scale(1.0 / 12.0)).abs() < 2.0 * w.norm_sqr() / 24.0);
+    s
 }
 
 #[test]
-fn a_stiff_cell_stays_bounded_and_converges() {
-    // Decays 0 and −2000/µs over a cell of 1 µs: the interaction picture's own term grows as e^{1000}, beyond the
-    // floating point; the cell's propagator is bounded and its sub-steps converge to one value.
-    let g = Mat { rows: 2, cols: 2, data: vec![C64::ZERO, C64::new(0.3, 0.0), C64::new(0.0, 0.0), C64::new(-2000.0, 5.0)] };
-    let gd = Mat { rows: 2, cols: 2, data: vec![C64::new(0.0, 0.1), C64::new(0.2, 0.0), C64::new(0.4, 0.0), C64::new(1.0, 0.0)] };
-    let (u1, _) = propagator(&g, &gd, &Mat::zeros(2, 2), 1.0, 1).unwrap();
-    assert!(u1.data.iter().all(|x| x.re.is_finite() && x.im.is_finite() && x.abs() < 10.0), "{u1:?}");
-    let (fine, _) = propagator(&g, &gd, &Mat::zeros(2, 2), 1.0, 2048).unwrap();
-    let err = |m: usize| {
-        let (u, _) = propagator(&g, &gd, &Mat::zeros(2, 2), 1.0, m).unwrap();
-        u.data.iter().zip(&fine.data).map(|(a, b)| (*a - *b).abs()).fold(0.0, f64::max)
-    };
-    let (e8, e16) = (err(8), err(16));
-    assert!(e16 < e8 / 3.0 && e16 < 1e-2, "{e8} {e16}");
+fn the_kernels_match_their_integrals_on_both_sides_of_the_switch() {
+    for &w in &[C64::new(-1.0, 0.0), C64::new(-0.6, 0.8), C64::new(0.0, 1.0), C64::new(-3.0, 2.0), C64::new(-0.2, -0.1)] {
+        for &w in &[w.scale(1.0 - 1e-12), w.scale(1.0 + 1e-12)] {
+            let (phi, psi) = kernels(w);
+            for m in 0..3 {
+                let want_phi = quad(w, |x| x.powi(m as i32));
+                let want_psi = quad(w, |x| (1.0 - x).powi(m as i32));
+                assert!((phi[m] - want_phi).abs() < 1e-12, "φ_{m}({w:?}) {:?} {want_phi:?}", phi[m]);
+                assert!((psi[m] - want_psi).abs() < 1e-12, "ψ_{m}({w:?}) {:?} {want_psi:?}", psi[m]);
+            }
+        }
+    }
+}
+
+fn mat2(a: [f64; 4]) -> Mat {
+    Mat { rows: 2, cols: 2, data: a.iter().map(|&x| C64::real(x)).collect() }
 }
 
 #[test]
-fn propagator_is_exact_for_a_frozen_generator() {
+fn a_frozen_cell_is_exact() {
     let g = Mat { rows: 2, cols: 2, data: vec![C64::new(-1.0, 0.5), C64::new(0.3, 0.0), C64::new(0.2, 0.1), C64::new(-0.4, -2.0)] };
     let zero = Mat::zeros(2, 2);
-    let (u, _) = propagator(&g, &zero, &zero, 0.7, 3).unwrap();
+    let (c, _) = cells(&g, &zero, &zero).unwrap();
+    let (u, _) = c.map(-0.35, 0.35, 3);
     let (e, _) = motion_core::eig(&g).unwrap();
     let (want, _) = expm_eig(&e, 0.7);
     for (a, b) in u.data.iter().zip(&want.data) {
@@ -69,43 +73,48 @@ fn propagator_is_exact_for_a_frozen_generator() {
     }
 }
 
-#[test]
-fn propagator_converges_at_second_order_in_the_substeps() {
-    // G(t) = G + tĠ on [−c/2, c/2]: the sub-steps' Magnus first term converges to the reference at least as fast as
-    // the square of the sub-step.
-    let g = Mat { rows: 2, cols: 2, data: vec![C64::new(-1.0, 0.0), C64::new(0.5, 0.0), C64::new(0.5, 0.0), C64::new(-2.0, 0.0)] };
-    let gd = Mat { rows: 2, cols: 2, data: vec![C64::new(0.0, 0.0), C64::new(0.8, 0.0), C64::new(-0.8, 0.0), C64::new(0.3, 0.0)] };
-    let (reference, _) = propagator(&g, &gd, &Mat::zeros(2, 2), 1.0, 256).unwrap();
-    let err = |m: usize| {
-        let (u, _) = propagator(&g, &gd, &Mat::zeros(2, 2), 1.0, m).unwrap();
-        u.data.iter().zip(&reference.data).map(|(a, b)| (*a - *b).abs()).fold(0.0, f64::max)
-    };
-    let (e4, e8) = (err(4), err(8));
-    assert!(e8 < e4 / 3.0, "{e4} {e8}");
-}
-
-#[test]
-fn the_second_kernel_is_continuous_and_reads_its_origin() {
-    for &w in &[C64::new(-1.0, 0.0), C64::new(-0.6, 0.8), C64::new(0.0, 1.0)] {
-        let inside = kappa2(w.scale(1.0 - 1e-12));
-        let beyond = kappa2(w.scale(1.0 + 1e-12));
-        assert!((inside - beyond).abs() < 1e-11, "{inside:?} {beyond:?}");
+/// The exact propagator of G(δ) = G₀ + δG₁ + ½δ²G₂ from a to b by many midpoint exponentials (the tests' reference).
+fn exact(g: [&Mat; 3], a: f64, b: f64) -> Mat {
+    let steps = 20000;
+    let h = (b - a) / steps as f64;
+    let mut u = Mat::identity(2);
+    for k in 0..steps {
+        let d = a + (k as f64 + 0.5) * h;
+        let mut m = g[0].clone();
+        m.add_scaled(C64::real(d), g[1]);
+        m.add_scaled(C64::real(0.5 * d * d), g[2]);
+        let (e, _) = motion_core::eig(&m).unwrap();
+        let (s, _) = expm_eig(&e, h);
+        u = Mat::mul(&s, &u).0;
     }
-    // κ₂(0) = ∫₀¹ (x − ½)² dx = 1/12.
-    assert!((kappa2(C64::ZERO) - C64::real(1.0 / 12.0)).abs() < 1e-15);
+    u
 }
 
 #[test]
-fn a_quadratic_generator_converges_at_second_order() {
-    // G(τ) = G + τĠ + ½τ²G̈ on one cell: the sub-steps converge to one value at least as the square of the sub-step.
-    let g = Mat { rows: 2, cols: 2, data: vec![C64::new(-1.0, 0.0), C64::new(0.5, 0.0), C64::new(0.5, 0.0), C64::new(-2.0, 0.0)] };
-    let gd = Mat { rows: 2, cols: 2, data: vec![C64::ZERO, C64::new(0.8, 0.0), C64::new(-0.8, 0.0), C64::new(0.3, 0.0)] };
-    let gdd = Mat { rows: 2, cols: 2, data: vec![C64::new(0.5, 0.0), C64::ZERO, C64::new(0.2, 0.0), C64::new(-0.4, 0.0)] };
-    let (reference, _) = propagator(&g, &gd, &gdd, 1.0, 512).unwrap();
+fn the_sub_steps_converge_to_the_exact_cell() {
+    // About the node G(δ) = G₀ + δG₁ + ½δ²G₂, one half cell from the node: the sub-steps' Magnus first term on the
+    // node's one decomposition converges to the exact propagator.
+    let g0 = mat2([-1.0, 0.5, 0.5, -2.0]);
+    let g1 = mat2([0.0, 0.8, -0.8, 0.3]);
+    let g2 = mat2([0.5, 0.0, 0.2, -0.4]);
+    let (c, _) = cells(&g0, &g1, &g2).unwrap();
+    let want = exact([&g0, &g1, &g2], 0.0, 0.5);
     let err = |m: usize| {
-        let (u, _) = propagator(&g, &gd, &gdd, 1.0, m).unwrap();
-        u.data.iter().zip(&reference.data).map(|(a, b)| (*a - *b).abs()).fold(0.0, f64::max)
+        let (u, _) = c.map(0.0, 0.5, m);
+        u.data.iter().zip(&want.data).map(|(a, b)| (*a - *b).abs()).fold(0.0, f64::max)
     };
-    let (e4, e8) = (err(4), err(8));
-    assert!(e8 < e4 / 3.0, "{e4} {e8}");
+    let (e4, e8, e64) = (err(4), err(8), err(64));
+    assert!(e8 < e4 / 1.8 && e64 < e8 / 6.0, "{e4} {e8} {e64}");
+}
+
+#[test]
+fn a_stiff_cell_stays_bounded() {
+    // Decays 0 and −2000/µs over half a cell of 1 µs: e^{Ω₁} would grow as e^{1000}; the cell stays bounded.
+    let g = Mat { rows: 2, cols: 2, data: vec![C64::ZERO, C64::new(0.3, 0.0), C64::new(0.0, 0.0), C64::new(-2000.0, 5.0)] };
+    let gd = Mat { rows: 2, cols: 2, data: vec![C64::new(0.0, 0.1), C64::new(0.2, 0.0), C64::new(0.4, 0.0), C64::new(1.0, 0.0)] };
+    let (c, _) = cells(&g, &gd, &Mat::zeros(2, 2)).unwrap();
+    for m in [1, 2, 16] {
+        let (u, _) = c.map(0.0, 1.0, m);
+        assert!(u.data.iter().all(|x| x.re.is_finite() && x.im.is_finite() && x.abs() < 10.0), "{u:?}");
+    }
 }

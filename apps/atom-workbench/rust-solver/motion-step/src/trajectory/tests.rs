@@ -10,8 +10,7 @@ fn model(name: &str) -> Model {
     let scene = Arc::new(Scene::of(&request, &atom).unwrap().0);
     let tweezer = Arc::new(Tweezer::of(scene.clone(), atom.clone()).unwrap().0);
     let p = Retained { states: (0..GROUND).collect() };
-    let samples = [[0.1, 0.1, 0.1], [-0.1, 0.1, 0.1], [0.1, -0.1, 0.1], [0.1, 0.1, -0.1]];
-    Model::build(scene, atom, tweezer, p, &samples, None, 2.0, &|_| 0.0).unwrap().0
+    Model::build(scene, atom, tweezer, p, None, 2.0, &|_, _, _| 0.0).unwrap().0
 }
 
 fn trajectory() -> Trajectory {
@@ -128,9 +127,8 @@ fn profile_pgc3d() {
     let scene = Arc::new(Scene::of(&request, &atom).unwrap().0);
     let tweezer = Arc::new(Tweezer::of(scene.clone(), atom.clone()).unwrap().0);
     let g = (0..GROUND).max_by(|&a, &b| request.initial_density[(a, a)].re.total_cmp(&request.initial_density[(b, b)].re)).unwrap();
-    let samples = [[1.0, 1.0, 1.0], [-1.0, 1.0, 1.0], [1.0, -1.0, 1.0], [1.0, 1.0, -1.0]];
     let t = std::time::Instant::now();
-    let (model, _) = Model::build(scene, atom, tweezer, Retained { states: (0..GROUND).collect() }, &samples, None, 3.0, &|_| 0.0).unwrap();
+    let (model, _) = Model::build(scene, atom, tweezer, Retained { states: (0..GROUND).collect() }, None, 3.0, &|_, _, _| 0.0).unwrap();
     eprintln!("model {:.3} s, explicit {}", t.elapsed().as_secs_f64(), model.is_explicit());
     profile_run(&model, Start { trajectory: 3, state: g, r: [0.05, 0.0, 0.0], kappa: [1.0, -1.0, 0.5] }, 0.4741346189956611, 3.0);
 }
@@ -154,9 +152,8 @@ fn profile_an_explicit_step() {
     let mut states: Vec<usize> = (0..GROUND).collect();
     states.extend(&cluster.states);
     states.sort();
-    let samples = [[0.1, 0.1, 0.1], [-0.1, 0.1, 0.1], [0.1, -0.1, 0.1], [0.1, 0.1, -0.1]];
     let t = std::time::Instant::now();
-    let (model, _) = Model::build(scene, atom, tweezer, Retained { states }, &samples, None, 10.0, &|_| 0.0).unwrap();
+    let (model, _) = Model::build(scene, atom, tweezer, Retained { states }, None, 10.0, &|_, _, _| 0.0).unwrap();
     eprintln!("model {:.3} s, explicit {}", t.elapsed().as_secs_f64(), model.is_explicit());
     let node = model.node(&[0.01, 0.0, 0.0], &[0.1, 0.0, 0.0], 0.0).unwrap();
     let n = node.dimension();
@@ -188,8 +185,7 @@ fn profile_r1_tweezer() {
     let scene = Arc::new(Scene::of(&request, &atom).unwrap().0);
     let tweezer = Arc::new(Tweezer::of(scene.clone(), atom.clone()).unwrap().0);
     let g = (0..GROUND).max_by(|&a, &b| request.initial_density[(a, a)].re.total_cmp(&request.initial_density[(b, b)].re)).unwrap();
-    let samples = [[1.0, 1.0, 1.0], [-1.0, 1.0, 1.0], [1.0, -1.0, 1.0], [1.0, 1.0, -1.0]];
-    let (model, _) = Model::build(scene, atom, tweezer, Retained { states: (0..GROUND).collect() }, &samples, None, 20.0, &|_| 0.0).unwrap();
+    let (model, _) = Model::build(scene, atom, tweezer, Retained { states: (0..GROUND).collect() }, None, 20.0, &|_, _, _| 0.0).unwrap();
     let start = Start { trajectory: 3, state: g, r: [0.05, 0.0, 0.0], kappa: [1.0, -1.0, 0.5] };
     profile_run(&model, start, 0.5, 20.0);
     profile_run(&model, start, 520.9571372219456, 20.0);
@@ -214,9 +210,10 @@ fn the_least_intensity_is_the_walked_nodes_least() {
     let start = trajectory().start;
     let outcome = trajectory().run(&model, 0.1, &[2.0], &Reads::default());
     let (at_start, _) = model.scene().light().intensity_share(&start.r);
-    assert!(outcome.least_intensity > 0.0 && outcome.least_intensity <= 1.0, "{}", outcome.least_intensity);
+    let least = outcome.walked.least_s;
+    assert!(least > 0.0 && least <= 1.0, "{least}");
     // The first node is a half step from the start: the least is near the start's share or below it.
-    assert!(outcome.least_intensity <= at_start + 0.05, "{} {at_start}", outcome.least_intensity);
+    assert!(least <= at_start + 0.05, "{least} {at_start}");
 }
 
 #[test]
@@ -246,4 +243,31 @@ fn a_probe_step_is_the_run_s_first_step() {
     // The wrong P is refused.
     let short = State { psi: vec![motion_core::C64::ONE], ..state };
     assert!(probe_step(&model, &short, 0.1, t.seed, t.start.trajectory, t.lattice, f64::INFINITY).is_err());
+}
+
+#[test]
+fn the_walked_range_sums_every_node_s_momentum() {
+    let model = model("tweezer-beam");
+    let outcome = trajectory().run(&model, 0.1, &[2.0], &Reads::default());
+    // An all-ground model: one node a step.
+    assert_eq!(outcome.walked.nodes, outcome.steps);
+    let k2 = outcome.walked.sum_k2;
+    assert!(k2.iter().all(|k| k.is_finite() && *k >= 0.0) && k2.iter().sum::<f64>() > 0.0);
+}
+
+#[test]
+fn a_checkpoint_with_open_windows_resumes_on_an_empty_table() {
+    // A window open across the checkpoint at 0.8 (spacing 0.5: every fourth step of 0.1): resumed with the table and with none, the state at a
+    // later time is the same, bit for bit; the empty table reads nothing and does not fail.
+    let model = model("tweezer-beam");
+    let reads = Reads { windows: vec![Window { at: 1.0, axis: 0, lower: 0.3, upper: 1.5, origin: 1.0, degree: 3 }] };
+    let outcome = trajectory().run(&model, 0.1, &[1.0, 2.0], &reads);
+    let checkpoint = outcome.checkpoints.iter().find(|c| (c.t() - 0.8).abs() < 1e-9).expect("a checkpoint at 0.8");
+    assert!(!checkpoint.open.is_empty());
+    let (with, _) = trajectory().replay_run(&model, checkpoint, 1.2, 1.2, &reads);
+    let (without, _) = trajectory().replay_run(&model, checkpoint, 1.2, 1.2, &Reads::default());
+    assert_eq!(with.state, without.state);
+    let (state, _) = trajectory().state_at(&model, &outcome, 1.2).unwrap();
+    // 1.2 is a step end: state_at hands the step's end state, the resumed run's.
+    assert_eq!(state, without.state);
 }

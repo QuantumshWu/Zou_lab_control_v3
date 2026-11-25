@@ -6,6 +6,7 @@ use super::atoms::Factor;
 use super::dense::{from_fn, Spectrum};
 use super::fold_plan::*;
 use crate::node::flat::{Making, Node};
+use crate::split::Split;
 use crate::tables::kernel::{sum_terms, KernelSource, Slopes, Term, ROWS};
 use motion_atom::Scene;
 use motion_core::{Vec3, Work, C64, COMPLEX, DIVISION};
@@ -114,7 +115,7 @@ impl Point {
         let members = plan.families.iter().map(|f| f.member_keys.iter().map(|k| -scene.doppler(k, &kappa)).collect()).collect();
         // The tweezer's Doppler powers δ_tw^j, j < j_pt (spec §5.2); zero beyond.
         let delta = if atoms.tweezer_key.is_empty() { 0.0 } else { scene.doppler(&atoms.tweezer_key, &kappa) };
-        let (j_pt, _) = super::truncation_of(&atoms.power_sizes, atoms.radius, atoms.terms, delta);
+        let (j_pt, _) = super::truncation_of(&atoms.power_sizes, &atoms.power_coefficients, atoms.radius, atoms.recoil, atoms.terms, delta);
         let coefficients: Vec<f64> = (0..atoms.coefficients.max(1)).map(|j| if j < j_pt { delta.powi(j as i32) } else { 0.0 }).collect();
         let point = Point { r, kappa, t, s, grad_s, factors, coefficients, members, tweezer_delta: delta, tweezer_terms: j_pt as u32 };
         (point, work)
@@ -150,7 +151,8 @@ fn stage(_: usize, _: &mut std::time::Instant, _: Work, _: &mut f64) {}
 /// The point fold into `node` (§7.2). Precondition: `node` started on this model's layout, its slots the plan's beats.
 /// Guarantee: every cell the plan's formula at the point, up to rounding and the booked span (`dropped`). Work: counted
 /// (§7.3).
-pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, making: Making, buf: &mut FoldScratch, node: &mut Node) -> Result<Work, String> {
+#[allow(clippy::too_many_arguments)]
+pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, making: Making, split: Option<&Split>, buf: &mut FoldScratch, node: &mut Node) -> Result<Work, String> {
     let mut work = node.start(r, kappa, t, making);
     let (point, w) = Point::of(plan, scene, r, kappa, t);
     work += w;
@@ -233,6 +235,8 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
         }
     }
     // ---- N3–N5 per block
+    // r = max over the blocks of ‖V‖·‖W‖·max|D| (‖·‖ as √(‖·‖₁‖·‖∞)): the fold's resolvent size for x_tw (spec §5.2).
+    let mut r_fold = 0.0_f64;
     for (xi, blk) in plan.blocks.iter().enumerate() {
         let zs: Vec<usize> = (0..plan.amplitudes.len()).filter(|&z| plan.amplitudes[z].block as usize == xi).collect();
         if zs.is_empty() {
@@ -257,6 +261,8 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
         work += w;
         stage(6, &mut clock, work, &mut last);
         let (lam, v, wl) = (&sp.eig.values, &sp.eig.right, &sp.eig.left);
+        let nvw = norm_bound(&v.data, d) * norm_bound(&wl.data, d);
+        work += Work(4.0 * (d * d) as f64);
         // Ŝ = W S V, Ĝ_i = W ∂ΔG_i V.
         let w_soa = (wl.data.iter().map(|z| z.re).collect::<Vec<f64>>(), wl.data.iter().map(|z| z.im).collect::<Vec<f64>>());
         let v_soa0 = (v.data.iter().map(|z| z.re).collect::<Vec<f64>>(), v.data.iter().map(|z| z.im).collect::<Vec<f64>>());
@@ -380,6 +386,7 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
                     for i in 0..d {
                         let c = ai * mm + m;
                         let dn = C64::ONE / (C64::real(za[ai] + fm) - lam[i]);
+                        r_fold = r_fold.max(nvw * dn.norm_sqr().sqrt());
                         inv[i * cols * mm + c] = dn;
                         let y = C64::new(what.0[i * 4 * nm + c], what.1[i * 4 * nm + c]) * dn;
                         yr[i * nm + c] = y.re;
@@ -500,6 +507,7 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
     stage(4, &mut clock, work, &mut last);
     // ---- N7: the write
     let half = 0.5;
+    let mut w_most = 0.0_f64;
     for t in &plan.tables {
         let s = &plan.segments[t.segment as usize];
         if !wanted(s) {
@@ -528,6 +536,7 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
                 }
                 TableTarget::Jump => {
                     let we = plan.photon_weight_at(p, &point);
+                    w_most = w_most.max(we);
                     node.jump[p] += v.scale(we);
                     for i in 0..3 {
                         node.jump_grad[p][i] += g[i].scale(we);
@@ -574,6 +583,7 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
             match dct.target {
                 TableTarget::Jump => {
                     let we = plan.photon_weight_at(p, &point);
+                    w_most = w_most.max(we);
                     node.jump[p] += v.scale(we);
                     for i in 0..3 {
                         node.jump_grad[p][i] += g[i].scale(we);
@@ -592,11 +602,29 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
     for (s, &f) in plan.frame_diagonal.iter().enumerate() {
         node.elements[s * n + s] += C64::real(f);
     }
-    work += node.finish_decay();
+    // N8's sizes: the largest generator value and jump element before the decay.
+    let most_h = node.elements[..sn2].iter().map(|z| z.norm_sqr()).fold(0.0, f64::max).sqrt();
+    let most_l = node.jump.iter().map(|z| z.norm_sqr()).fold(0.0, f64::max).sqrt();
+    // The decay once: Σ L†L here, or where the run splits after the dressing (spec §6.2, `13_node.md` §8 D12).
+    work += match split {
+        Some(sp) if sp.split => {
+            let layout = node.layout.clone();
+            crate::split::split_into_flat(sp, &layout, node)
+        }
+        _ => node.finish_decay(),
+    };
     stage(5, &mut clock, work, &mut last);
-    // ---- N8: the deviation (the span's dropped share; the tweezer's truncation and x_W join with B3 and §5.10's ε_W)
-    let (_, tail) = super::truncation_of(&atoms.power_sizes, atoms.radius, atoms.terms, point.tweezer_delta);
-    let x = plan.dropped + tail[0] + tail[1];
+    // ---- N8: the deviation (spec §5.2, §7.2 N8): the span's dropped share and the tweezer's truncation, its direct
+    // part s·Δ_T/most_H and √s·W·Δ_Λ/most_L (the larger) and through the folded blocks ε_tw = x_tw/(1 − x_tw),
+    // x_tw = r·s·Δ_T. The most are the node's largest generator value and jump element (before the decay). (x_W joins
+    // with §5.10's ε_W.)
+    let (_, tail) = super::truncation_of(&atoms.power_sizes, &atoms.power_coefficients, atoms.radius, atoms.recoil, atoms.terms, point.tweezer_delta);
+    let direct_h = if most_h > 0.0 { point.s * tail[0] / most_h } else { 0.0 };
+    let direct_l = if most_l > 0.0 { point.s.sqrt() * w_most * tail[1] / most_l } else { 0.0 };
+    let x_tw = r_fold * point.s * tail[0];
+    let folded = if x_tw < 1.0 { x_tw / (1.0 - x_tw) } else { f64::INFINITY };
+    let x = plan.dropped + direct_h.max(direct_l) + folded;
+    work += Work((2 * (sn2 + node.jump.len())) as f64);
     node.deviation = [x, x];
     node.work = work;
     Ok(work)
@@ -631,4 +659,11 @@ fn mat_vec(m: &[C64], x: &[C64], out: &mut [C64], d: usize) {
         }
         out[i] = acc;
     }
+}
+
+/// √(‖M‖₁‖M‖∞) of a d × d row-major matrix, an upper bound on ‖M‖₂. Work: 2d² (the caller counts).
+fn norm_bound(m: &[C64], d: usize) -> f64 {
+    let one = (0..d).map(|j| (0..d).map(|i| m[i * d + j].abs()).sum::<f64>()).fold(0.0, f64::max);
+    let inf = (0..d).map(|i| m[i * d..(i + 1) * d].iter().map(|z| z.abs()).sum::<f64>()).fold(0.0, f64::max);
+    (one * inf).sqrt()
 }
