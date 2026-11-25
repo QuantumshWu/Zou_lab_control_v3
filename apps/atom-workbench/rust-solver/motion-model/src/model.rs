@@ -9,7 +9,9 @@
 //! there (`12_structure_fold.md` §6.4); the tables (`Plan::buy`). Every node the model gives, table or point fold, is
 //! split in place where the model splits (`split_into`).
 
-use crate::fold::{Rs, Tweezer};
+use crate::fold::{point_into, Atoms, Blocks, FoldPlan, FoldScratch, Rs, Tweezer};
+use crate::node::flat::{forget_buffers, next_model, take_node, with_buffers, Making, NodeLayout, NodeRef};
+use crate::structure::{factor, layout_of_plan, Account};
 use crate::node::{Class, Node};
 use crate::split::{certify, second_order, split_into, Split};
 use crate::structure::{DropBound, DropCandidate, Retained, Structure};
@@ -38,6 +40,97 @@ pub struct Model {
     state_frames: Vec<Vec<i64>>,
     /// P's states' frame wave vectors K_s = Σ_g θ_s,g·k_g (rad/µm), in P's order.
     state_waves: Vec<Vec3>,
+    /// The fold's plan after the drop (B8, B11, B12) and the node layout (B10): the new node's path.
+    fold: Arc<FoldPlan>,
+    layout: Arc<NodeLayout>,
+    /// The model's number for the per-thread buffers; the last clone's drop forgets this thread's.
+    id: Arc<ModelId>,
+}
+
+/// A model's buffer number; dropping it forgets the dropping thread's buffers of it.
+#[derive(Debug)]
+struct ModelId(u64);
+impl Drop for ModelId {
+    fn drop(&mut self) {
+        forget_buffers(self.0);
+    }
+}
+
+/// B5–B12 on the new path (spec 12 §0): the atoms, the folded blocks, the draft, the drop in two steps (beats, then
+/// K's sideband parts; `drop::factor` on the point fold's counted work at the structure point, times the nodes per
+/// step), the re-formed plan and its layout. `candidates` the drop tier's (Y per beat by lab vector, per part by fast
+/// part), sorted by Y ascending. Work: the drafts and the prefixes' point folds.
+#[allow(clippy::too_many_arguments)]
+fn fold_path(
+    scene: &Scene,
+    atom: &Atom,
+    tweezer: &Tweezer,
+    frame: &Floquet,
+    p: &Retained,
+    reach: &Reach,
+    beats: &[(Vec<i32>, f64)],
+    parts: &[([i64; 2], f64)],
+    account: &Account,
+    duration: f64,
+    per_step: f64,
+) -> Result<(Arc<FoldPlan>, Arc<NodeLayout>, Work), String> {
+    let mut work = Work::default();
+    let atoms: Arc<Atoms> = Atoms::of(scene, atom, tweezer, frame);
+    let blocks: Blocks = FoldPlan::blocks(&atoms, frame, p);
+    let absorbed = scene.light().field.beams().iter().map(|b| b.wave_number).fold(0.0, f64::max);
+    // The structure point's node work of a plan: trap centre, at rest, t = 0.
+    let node_work = |plan: &FoldPlan| -> Result<f64, String> {
+        let layout = Arc::new(layout_of_plan(plan, absorbed));
+        let mut node = crate::node::flat::Node::template(&layout);
+        let mut buf = FoldScratch::default();
+        Ok(point_into(plan, scene, [0.0; 3], [0.0; 3], 0.0, Making::default(), &mut buf, &mut node)?.0)
+    };
+    let (draft, w) = FoldPlan::draft(scene, atoms.clone(), frame, blocks.clone(), reach);
+    work += w;
+    // Step 1: the beats.
+    let mut best = (f64::INFINITY, 0usize);
+    let mut y = 0.0;
+    for q in 0..=beats.len() {
+        if q > 0 {
+            y += beats[q - 1].1;
+        }
+        let mut plan = (*draft).clone();
+        plan.mask_beats(&beats[..q].iter().map(|b| b.0.clone()).collect::<Vec<_>>());
+        let w = node_work(&plan)?;
+        work += Work(w);
+        let measure = w * per_step * factor(account, y, duration, 1.0);
+        if measure < best.0 {
+            best = (measure, q);
+        }
+    }
+    let gone_beats: Vec<Vec<i32>> = beats[..best.1].iter().map(|b| b.0.clone()).collect();
+    let y_beats: f64 = beats[..best.1].iter().map(|b| b.1).sum();
+    // Step 2: K's sideband parts, on top of the beats dropped.
+    let mut best = (f64::INFINITY, 0usize);
+    let mut y = y_beats;
+    for q in 0..=parts.len() {
+        if q > 0 {
+            y += parts[q - 1].1;
+        }
+        let gone: Vec<[i64; 2]> = parts[..q].iter().map(|x| x.0).collect();
+        let (plan, w) = FoldPlan::reform(scene, atoms.clone(), frame, &blocks, &gone, reach);
+        work += w;
+        let mut plan = (*plan).clone();
+        plan.mask_beats(&gone_beats);
+        let w = node_work(&plan)?;
+        work += Work(w);
+        let measure = w * per_step * factor(account, y, duration, 1.0);
+        if measure < best.0 {
+            best = (measure, q);
+        }
+    }
+    let gone: Vec<[i64; 2]> = parts[..best.1].iter().map(|x| x.0).collect();
+    let (plan, w) = FoldPlan::reform(scene, atoms, frame, &blocks, &gone, reach);
+    work += w;
+    let mut plan = (*plan).clone();
+    plan.mask_beats(&gone_beats);
+    let layout = Arc::new(layout_of_plan(&plan, absorbed));
+    Ok((Arc::new(plan), layout, work))
 }
 
 /// K = Σ_g θ_g·k_g over the generators (a beam's wave vector, the carrier's zero), α's coordinate by its exact
@@ -106,6 +199,21 @@ impl Model {
         // selection at the targets with no model error yet.
         let before = [(POPULATION_TARGET, 0.0, false), (TEMPERATURE_TARGET, 0.0, true)];
         let readings: &[(f64, f64, bool)] = model_errors.unwrap_or(&before);
+        // The new path's drop candidates: the same Y's, by lab vector (beats) and fast part (K's sideband parts).
+        let (new_candidates, w) = DropBound::sup_norms(&structure, &reach);
+        work += w;
+        let mut beat_ys: Vec<(Vec<i32>, f64)> = Vec::new();
+        let mut part_ys: Vec<([i64; 2], f64)> = Vec::new();
+        for &(c, y) in &new_candidates {
+            match c {
+                DropCandidate::Beat(k) => beat_ys.push((structure.beats[k].coordinates.clone(), y)),
+                DropCandidate::Part(b) => {
+                    if let Some(part) = structure.draft.plan.blocks[b].part {
+                        part_ys.push((part, y));
+                    }
+                }
+            }
+        }
         {
             let (candidates, w) = DropBound::sup_norms(&structure, &reach);
             work += w;
@@ -146,6 +254,13 @@ impl Model {
                 structure.dropped_bound = bound;
             }
         }
+        let account = Account {
+            population: readings.iter().filter(|r| !r.2).map(|r| r.1).fold(0.0, f64::max),
+            temperature: readings.iter().filter(|r| r.2).map(|r| r.1).fold(0.0, f64::max),
+        };
+        let per_step = if p.states.len() > GROUND { 3.0 } else { 1.0 };
+        let (fold, layout, w) = fold_path(&scene, &atom, &tweezer, &frame, &p, &reach, &beat_ys, &part_ys, &account, duration, per_step)?;
+        work += w;
         let (mut split, w) = certify(&structure, &reach);
         work += w;
         if split.split {
@@ -158,7 +273,8 @@ impl Model {
         let clusters: Vec<Cluster> = atom.clusters.iter().filter(|c| c.states.iter().all(|s| p.states.binary_search(s).is_ok())).cloned().collect();
         let state_frames: Vec<Vec<i64>> = p.states.iter().map(|&s| frame.states[s].clone()).collect();
         let state_waves: Vec<Vec3> = state_frames.iter().map(|theta| frame_wave(&scene, &frame, theta)).collect();
-        Ok((Model { scene, atom, tweezer, p, structure, rs, split, plan, reach, clusters, frame, state_frames, state_waves }, work))
+        let id = Arc::new(ModelId(next_model()));
+        Ok((Model { scene, atom, tweezer, p, structure, rs, split, plan, reach, clusters, frame, state_frames, state_waves, fold, layout, id }, work))
     }
     /// Buys the tables (`13_node.md` §2.3) at the run's own momenta: `samples` the four sign combinations of the walked
     /// nodes' rms momentum, `low` the least tweezer intensity share the walked nodes reached (the tables are laid on
@@ -192,6 +308,30 @@ impl Model {
             split_into(&mut node, &self.split);
         }
         Ok(node)
+    }
+    /// The point fold's node at (r, κ, t) on the new path (spec 12 §7): a node from this thread's pool of the model,
+    /// filled by `fold::point_into` with this thread's `FoldScratch`. (The split, B13, is not applied yet.) Work:
+    /// `Node::work()`.
+    pub fn point_node_flat(&self, r: Vec3, kappa: Vec3, t: f64, making: Making) -> Result<NodeRef, String> {
+        let mut node = take_node(self.id.0, &self.layout);
+        with_buffers(self.id.0, |b| {
+            let any = b.fold.get_or_insert_with(|| Box::new(FoldScratch::default()));
+            let scratch = any.downcast_mut::<FoldScratch>().expect("the fold's scratch");
+            point_into(&self.fold, &self.scene, r, kappa, t, making, scratch, &mut node)
+        })?;
+        Ok(node)
+    }
+    /// The fold's plan (B8–B12), which the tables buy on (`Plan::buy`).
+    pub fn fold_plan(&self) -> &Arc<FoldPlan> {
+        &self.fold
+    }
+    /// The node layout (B10).
+    pub fn layout(&self) -> &Arc<NodeLayout> {
+        &self.layout
+    }
+    /// Per state of P −f(θ_s), the rest slot's diagonal frame term (rad/µs; `13_node.md` §8 D12).
+    pub fn frame_diagonal(&self) -> &[f64] {
+        &self.fold.frame_diagonal
     }
     /// The reach bound (`Plan::reach`).
     pub fn reach(&self) -> &Reach {

@@ -253,6 +253,30 @@ impl DropBound {
     }
 }
 
+/// The model-error account the W factor reads (spec 12 §3.1): the populations' and losses' A (absolute) and the
+/// temperature's A_T (a share of T). Before the selection both are 0.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct Account {
+    pub population: f64,
+    pub temperature: f64,
+}
+
+/// The W factor, the one implementation (spec 12 §3.1; read by the drop, the split's second order and the tables'
+/// terms): room_pop = POPULATION_TARGET² − (A_pop + D)², room_T = 1 − ((A_T + D/(held − D))/TEMPERATURE_TARGET)²,
+/// D = ½(e^{2yt} − 1); factor = max_l room_l^{−(1 + 1/2p)}, +∞ where a room is not positive. Work: `ELEMENTARY`·3.
+pub fn factor(account: &Account, y: f64, t: f64, held: f64) -> f64 {
+    use motion_core::units::{ORDER, POPULATION_TARGET, TEMPERATURE_TARGET};
+    let d = distance(y, t);
+    let room_pop = POPULATION_TARGET * POPULATION_TARGET - (account.population + d).powi(2);
+    let moved = if d < held { d / (held - d) } else { f64::INFINITY };
+    let room_t = 1.0 - ((account.temperature + moved) / TEMPERATURE_TARGET).powi(2);
+    if !(room_pop > 0.0 && room_t > 0.0) {
+        return f64::INFINITY;
+    }
+    let e = -(1.0 + 1.0 / (2.0 * f64::from(ORDER)));
+    room_pop.powf(e).max(room_t.powf(e))
+}
+
 /// D(T) ≤ ½(e^{2YT} − 1) (spec §3), by expm1 so that a small 2YT keeps its digits. Work: `ELEMENTARY` + 3.
 pub(crate) fn distance(y: f64, t: f64) -> f64 {
     0.5 * (2.0 * y * t).exp_m1()

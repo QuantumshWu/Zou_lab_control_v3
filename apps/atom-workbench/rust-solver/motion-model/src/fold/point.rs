@@ -454,6 +454,9 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
         let sums = &buf.sums[t.segment as usize];
         let padded = s.padded as usize;
         for (k, &place) in t.place.iter().enumerate() {
+            if place == u32::MAX {
+                continue;
+            }
             let e = t.offset as usize + k;
             let v = C64::new(sums[e], sums[padded + e]);
             let slope = C64::new(sums[2 * padded + e], sums[3 * padded + e]);
@@ -501,6 +504,9 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
             }
         }
         for (e, &place) in dct.places.iter().enumerate() {
+            if place == u32::MAX {
+                continue;
+            }
             let mut v = C64::ZERO;
             let mut g = [C64::ZERO; 3];
             for k in 0..r {

@@ -334,9 +334,35 @@ impl FoldPlan {
             .sum()
     }
 
-    /// B12 (§5.7): re-form the family basis and the segments on the kept sums.
-    pub fn reform(&self, reach: &Reach) -> (Arc<FoldPlan>, Work) {
-        todo!("B12 FoldPlan::reform")
+    /// B11's second step and B12 (§3.2, §5.7): the plan without K's sideband parts `gone` -- their blocks, sums,
+    /// pairs and segments --, the families' basis and the segments formed again on the kept sums (the draft of the
+    /// kept blocks). Work: the draft's.
+    pub fn reform(scene: &Scene, atoms: Arc<Atoms>, frame: &Frame, blocks: &Blocks, gone: &[[i64; 2]], reach: &Reach) -> (Arc<FoldPlan>, Work) {
+        let mut kept = blocks.clone();
+        kept.blocks.retain(|b| b.of_q || !gone.contains(&b.part));
+        FoldPlan::draft(scene, atoms, frame, kept, reach)
+    }
+
+    /// B11's first step (§3.2): the generator places on the dropped beats' slots (lab vectors `gone`) masked out of
+    /// the tables and the direct terms (u32::MAX, skipped by the write). The slots stay (the layout's).
+    pub fn mask_beats(&mut self, gone: &[Vec<i32>]) {
+        let n2 = self.k.len() * self.k.len();
+        let slots: Vec<usize> = self.beats.iter().enumerate().filter(|(_, b)| gone.contains(&b.coordinates)).map(|(i, _)| i).collect();
+        let hit = |p: u32| p != u32::MAX && slots.contains(&(p as usize / n2));
+        for t in self.tables.iter_mut().filter(|t| t.target == TableTarget::Generator) {
+            for k in 0..t.place.len() {
+                if hit(t.place[k]) || hit(t.conjugate_place[k]) {
+                    t.place[k] = u32::MAX;
+                }
+            }
+        }
+        for d in self.directs.iter_mut().filter(|d| d.target == TableTarget::Generator) {
+            for p in d.places.iter_mut() {
+                if hit(*p) {
+                    *p = u32::MAX;
+                }
+            }
+        }
     }
 
     /// W_e = W(ω_e) of jump element `element` at `point` (§5.10): ω_e = rest − w̄, w̄ the family's mean member
