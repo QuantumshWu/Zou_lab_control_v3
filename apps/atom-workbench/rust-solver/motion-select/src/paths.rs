@@ -43,7 +43,7 @@ mod start;
 pub(crate) use site::ground_pairs;
 
 use motion_core::{Mat, Vec3, Work, C64};
-use motion_model::riccati::{self, Sector};
+use motion_model::riccati::{self, Sector, Spectrum};
 use motion_model::{decompose, refine_ground, Model, Node};
 use motion_stats::{order_check, richardson, Order};
 use rayon::prelude::*;
@@ -346,12 +346,16 @@ struct CutInputs {
 }
 
 impl CutInputs {
-    /// A sector's.
-    fn of(sector: &Sector) -> CutInputs {
-        let (order, moduli) = ground_order(sector);
-        let pairs = sector.pairs();
-        let floor = order.iter().filter(|&&i| pairs[i].0 == pairs[i].1).map(|&i| sector.mu[i].abs()).fold(0.0, f64::max);
-        let gap = (0..sector.dimension).filter(|&i| !sector.ground_like[i]).map(|i| sector.mu[i].abs()).fold(f64::INFINITY, f64::min);
+    /// A sector's μ part's (`Sector::spectrum`, the pre-scan's).
+    fn of(spectrum: &Spectrum) -> CutInputs {
+        CutInputs::of_places(spectrum.pairs(), &spectrum.mu, &spectrum.ground_like)
+    }
+
+    /// The places' (a, b), their μ and which are ground-like (a spectrum's, or a whole sector's at hand).
+    fn of_places(pairs: &[(usize, usize)], mu: &[C64], ground_like: &[bool]) -> CutInputs {
+        let (order, moduli) = ground_order(mu, ground_like);
+        let floor = order.iter().filter(|&&i| pairs[i].0 == pairs[i].1).map(|&i| mu[i].abs()).fold(0.0, f64::max);
+        let gap = (0..mu.len()).filter(|&i| !ground_like[i]).map(|i| mu[i].abs()).fold(f64::INFINITY, f64::min);
         CutInputs { moduli, floor, gap }
     }
 }
@@ -363,9 +367,9 @@ fn majority_above(inputs: &[CutInputs], above: usize) -> Option<usize> {
     (!cuts.is_empty()).then(|| majority(&cuts))
 }
 
-/// P0 (§9.2): the cut's inputs at every `CUT_EVERY`-th node from node `from` on (0, or an extension's first new node). Work: per such node the point node, the block
-/// decomposition with the refinement, and the sector (`Sector::of`: its C is made too, the one constructor of the
-/// pairs' μ). Err where a node cannot be made.
+/// P0 (§9.2): the cut's inputs at every `CUT_EVERY`-th node from node `from` on (0, or an extension's first new node).
+/// Work: per such node the point node, the block decomposition with the refinement, and the sector's μ part
+/// (`Sector::spectrum`, no C). Err where a node cannot be made.
 fn pre_scan(path: &Path, model: &Model, reference: bool, from: usize) -> Result<(Vec<CutInputs>, Work), String> {
     let mut work = Work::default();
     let mut cuts = Vec::new();
@@ -373,9 +377,9 @@ fn pre_scan(path: &Path, model: &Model, reference: bool, from: usize) -> Result<
     for &(t, r, kappa) in path.nodes.iter().enumerate().filter(|(i, _)| *i >= from && i % CUT_EVERY == 0).map(|(_, n)| n) {
         let node = model.point_node(r, kappa, t, site::BARE)?;
         work += node.work();
-        let (sector, w) = node_sector(&node, &making)?;
+        let (spectrum, w) = node_spectrum(&node, &making)?;
         work += w;
-        cuts.push(CutInputs::of(&sector));
+        cuts.push(CutInputs::of(&spectrum));
     }
     Ok((cuts, work))
 }
@@ -395,6 +399,21 @@ fn site_making(model: &Model, reference: bool) -> site::Making<'_> {
 
 /// A node's Ĝ(t) decomposition (refined where the making says) and its sector. Work: counted.
 fn node_sector(node: &Node, making: &site::Making<'_>) -> Result<(Sector, Work), String> {
+    let (eig, work) = node_eig(node, making)?;
+    let (sector, w) = Sector::of(node, &eig, node.t)?;
+    Ok((sector, work + w))
+}
+
+/// A node's Ĝ(t) decomposition (refined where the making says) and its sector's μ part (the pre-scan's). Work:
+/// counted.
+fn node_spectrum(node: &Node, making: &site::Making<'_>) -> Result<(Spectrum, Work), String> {
+    let (eig, work) = node_eig(node, making)?;
+    let (spectrum, w) = Sector::spectrum(node, &eig, node.t)?;
+    Ok((spectrum, work + w))
+}
+
+/// A node's Ĝ(t) decomposition, refined where the making says. Work: counted.
+fn node_eig(node: &Node, making: &site::Making<'_>) -> Result<(motion_model::BlockEig, Work), String> {
     let n = node.dimension();
     let mut g0 = Mat::zeros(n, n);
     for (slot, b) in node.beats().iter().enumerate() {
@@ -409,8 +428,7 @@ fn node_sector(node: &Node, making: &site::Making<'_>) -> Result<(Sector, Work),
     if let Some(ground) = &making.ground {
         work += refine_ground(&mut eig, &g0, ground).map_err(|e| format!("the ground refinement did not converge ({e:?})"))?;
     }
-    let (sector, w) = Sector::of(node, &eig, node.t)?;
-    Ok((sector, work + w))
+    Ok((eig, work))
 }
 
 /// The rescan's merge (§9.10): what the first scan left before the entry, the rescan's from it on.
@@ -999,7 +1017,7 @@ pub fn memory_at(node: &Node, blocks: &[Vec<usize>], hbar_over_mass: f64) -> f64
     let ground: Vec<usize> = blocks.iter().map(|b| b.iter().filter(|&&i| i < motion_atom::GROUND).count()).collect();
     let making = site::Making { blocks, ground: Some(ground), hbar_over_mass, p_states: &[], q_states: &[] };
     let Ok((sector, _)) = node_sector(node, &making) else { return f64::INFINITY };
-    let c = CutInputs::of(&sector);
+    let c = CutInputs::of_places(sector.pairs(), &sector.mu, &sector.ground_like);
     let Some(k) = cut(&c.moduli, c.floor, c.gap, 0) else { return f64::INFINITY };
     let p = site::slow_set(&sector, k);
     let Ok((fold, _)) = riccati::fold_slow(&sector, &p) else { return f64::INFINITY };

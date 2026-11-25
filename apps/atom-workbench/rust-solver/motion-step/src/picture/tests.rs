@@ -110,3 +110,73 @@ fn the_envelope_bound_holds_only_the_pairs_that_reach_the_quotients() {
         assert!((nu - expected).abs() < 1e-9, "{size}: {nu}");
     }
 }
+
+#[test]
+fn a_block_far_off_the_frame_is_decomposed_about_its_centre() {
+    // Judgement round 13: a 5-state block with a spread of 1 rad/µs and decays of 0.01–0.06, 4.3e4 rad/µs off the
+    // frame (PGC3D's F = 2 part). Decomposed about its centre, the decays (Im λ, which a real shift does not move) and
+    // the eigenvectors are the block's at the frame's centre to the round-off of the spread, not of the offset.
+    let m = 5;
+    let mut b = Mat { rows: m, cols: m, data: vec![C64::ZERO; m * m] };
+    for i in 0..m {
+        b[(i, i)] = C64::new(-0.75 + 0.3125 * i as f64, -0.01 - 0.01 * i as f64);
+        for j in 0..m {
+            if i != j {
+                b[(i, j)] = C64::new(0.05 / (1 + i + j) as f64, 0.002 * (i as f64 - j as f64));
+            }
+        }
+    }
+    // Dyadic diagonals: A = B + offset·I exact; the centre's rounding is a real shift, which moves no Im λ.
+    let offset = -43078.8125;
+    let mut a = b.clone();
+    for i in 0..m {
+        a[(i, i)] += C64::real(offset);
+    }
+    let blocks = [(0..m).collect::<Vec<_>>()];
+    let (far, _) = Picture::new(&a, &blocks, Vec::new(), 0.5).unwrap();
+    let (near, _) = Picture::new(&b, &blocks, Vec::new(), 0.5).unwrap();
+    for k in 0..m {
+        let p = (0..m).min_by(|&p, &q| (near.lambda[p].im - far.lambda[k].im).abs().total_cmp(&(near.lambda[q].im - far.lambda[k].im).abs())).unwrap();
+        // n·u·‖B‖ the decomposition's own round-off, twice (both sides).
+        assert!((far.lambda[k].im - near.lambda[p].im).abs() <= 2.0 * m as f64 * f64::EPSILON, "{k}: {} {}", far.lambda[k].im, near.lambda[p].im);
+        let (dot, _) = (0..m).fold((C64::ZERO, ()), |(s, _), i| (s + far.right[(i, k)].conj() * near.right[(i, p)], ()));
+        assert!((dot.abs() - 1.0).abs() <= 1e-14, "{k}: {}", dot.abs());
+    }
+}
+
+#[test]
+fn the_dense_output_s_quintic_holds_the_hop_within_its_bound() {
+    // Spec §2 (judgement round 14): hopped diagonal terms (no partner: nothing followed) -- a slope and a tone that
+    // turns -- commute at all times, so a hop straight to any point is m itself (Magnus's first term exact); the stops'
+    // quintic holds it within its bound relative to m, and at the stops it is the hops' own value.
+    let g0 = Mat { rows: 2, cols: 2, data: vec![C64::ZERO, C64::ZERO, C64::ZERO, C64::new(3.0, -0.2)] };
+    let mut c0 = Mat { rows: 2, cols: 2, data: vec![C64::ZERO; 4] };
+    c0[(0, 0)] = C64::new(0.8, -0.1);
+    c0[(1, 1)] = C64::real(-0.6);
+    let mut c1 = Mat { rows: 2, cols: 2, data: vec![C64::ZERO; 4] };
+    c1[(0, 0)] = C64::real(0.5);
+    c1[(1, 1)] = C64::real(-0.3);
+    let terms = vec![Term { coefficients: [None, Some(c1), None], phase: C64::ONE, nu: 0.0, partner: None }, Term { coefficients: [Some(c0), None, None], phase: C64::ONE, nu: 6.0, partner: None }];
+    let tau = 0.8;
+    let (picture, _) = Picture::new(&g0, &[vec![0, 1]], terms, tau).unwrap();
+    let x0 = [C64::new(0.6, 0.1), C64::new(-0.3, 0.7)];
+    let (a, b) = (-0.5, 0.0);
+    let (skip, _) = picture.begin(a, b, &x0);
+    assert!(skip.followed.is_empty() && skip.bound > 0.0);
+    let norm = x0.iter().map(|c| c.norm_sqr()).sum::<f64>().sqrt();
+    let mut largest = 0.0_f64;
+    for k in 0..=20 {
+        let s = a + (b - a) * k as f64 / 20.0;
+        let (z, _) = picture.eigen_at(&skip, s);
+        let (omega, _) = picture.exponent(a, &skip.shift, &skip.follow, s - a);
+        let (m, _) = expmv(&omega, 1.0, &skip.z);
+        let turn = |p: usize| C64::new(picture.lambda[p].im * tau * (s - a), -picture.lambda[p].re * tau * (s - a)).exp();
+        let error = (0..2).map(|p| (z[p] - turn(p) * m[p]).abs()).fold(0.0, f64::max);
+        assert!(error <= skip.bound * norm + 1e-15, "s {s}: {error:.3e} against {:.3e}", skip.bound);
+        largest = largest.max(error);
+        if k % 10 == 0 {
+            assert!(error <= 1e-15, "a stop: {error:.3e}");
+        }
+    }
+    eprintln!("quintic: largest {largest:.3e}, bound {:.3e}", skip.bound * norm);
+}

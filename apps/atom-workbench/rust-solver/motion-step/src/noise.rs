@@ -24,11 +24,11 @@ use motion_core::units::rounding;
 use motion_core::{Herm, Mat, Mat3, Vec3, Work, C64, COMPLEX, DIVISION};
 use motion_model::riccati::{self, Dual, Fold, Rates, Sector};
 use motion_atom::GROUND;
-use motion_model::{decompose, tensor_index, Class, Node};
+use motion_model::{decompose, Class, Node};
 
 /// The step's momentum diffusion on the middle state x (spec §7). Owner: "动量扩散的二次型". Precondition:
 /// `channels` the middle's channels (a source each (class, part), `photon::sources`); `gradient` the channels' second
-/// moment ½Σ_c sym(∂_aL_c†∂_bL_c) on x, the node's one implementation (`Probes::gradient` read by `second_moment`); `fast`
+/// moment ½Σ_c sym(∂_aL_c†∂_bL_c) on x, the node's one implementation (`Node::gradient_moment`, read on x); `fast`
 /// the step's K_f with the probes F_tot (n × n, `Probes::force`) on explicit models, none on all-ground ones. Returns the second moment's rate
 /// C = 2D (1/µm²/µs, symmetric positive semidefinite to round-off), the force F_s the jumps do not carry (1/µm/µs), and
 /// the size its entries are summed from (for `factor`'s rounding). Work: per source and axis n² `COMPLEX` products,
@@ -40,7 +40,7 @@ pub(crate) fn diffusion(
     fast: Option<(&[Herm; 3], &[Mat; 3])>,
     x: &[C64],
 ) -> (Mat3, Vec3, f64, Work) {
-    let _p = crate::prof::section("diffusion");
+    let _p = crate::prof::section(crate::prof::Id::Diffusion);
     let n = x.len();
     let norm: f64 = x.iter().map(|c| c.norm_sqr()).sum();
     // The second moment's rate C = 2·½Σ sym(∂L†∂L), the node's.
@@ -122,30 +122,8 @@ pub(crate) fn composed(parts: &[C64], phases: &[C64], n: usize) -> (Mat, Work) {
     (out, Work(COMPLEX * (phases.len() * n * n) as f64))
 }
 
-/// The channels' second moment ½Σ_c sym(∂_aL_c†∂_bL_c) on the state x (1/µm²/µs; the node's `Probes::gradient`, its
-/// six parts composed at the slots' phases, the real part of ⟨x|·|x⟩/‖x‖²). Precondition: the node made with
-/// `Making { probes: true }`. Work: per part `composed`'s and n² `COMPLEX`.
-pub(crate) fn second_moment(node: &Node, phases: &[C64], x: &[C64]) -> Result<(Mat3, Work), String> {
-    let probes = node.probes().ok_or("the node was made without its probes")?;
-    let n = node.dimension();
-    let norm: f64 = x.iter().map(|c| c.norm_sqr()).sum();
-    let mut out = [[0.0; 3]; 3];
-    let mut work = 0.0;
-    for a in 0..3 {
-        for b in a..3 {
-            let (m, w) = composed(&probes.gradient[tensor_index(a, b)], phases, n);
-            let (mx, w1) = m.apply(x);
-            let v = inner(x, &mx).re / norm;
-            out[a][b] = v;
-            out[b][a] = v;
-            work += w.0 + w1.0 + COMPLEX * n as f64;
-        }
-    }
-    Ok((out, Work(work)))
-}
-
 /// F_tot on a node at its slots' phases (n × n per lab axis): the node's `Probes::force` composed (`composed`).
-/// Precondition: the node made with `Making { probes: true }`. Work: 3 `composed`.
+/// Precondition: the node made with `Making { probes: motion_model::Probing::FORCE }` (or a set with the force). Work: 3 `composed`.
 pub(crate) fn total_force(node: &Node, phases: &[C64]) -> Result<([Mat; 3], Work), String> {
     let probes = node.probes().ok_or("the node was made without its probes")?;
     let n = node.dimension();
@@ -178,13 +156,13 @@ pub(crate) struct FastPart {
 pub(crate) fn fast_part(node: &Node, blocks: &[Vec<usize>], t: f64, probes: &[Mat; 3]) -> Result<(FastPart, Work), String> {
     let n = node.dimension();
     let g0 = Mat { rows: n, cols: n, data: node.generator(0).to_vec() };
-    let _p = crate::prof::section("kf: decompose");
+    let _p = crate::prof::section(crate::prof::Id::KfDecompose);
     let (eig, w0) = decompose(&g0, blocks).map_err(|e| format!("the fast part's decomposition failed ({e:?})"))?;
     drop(_p);
-    let _p = crate::prof::section("kf: sector");
+    let _p = crate::prof::section(crate::prof::Id::KfSector);
     let (sector, w1) = Sector::of(node, &eig, t)?;
     drop(_p);
-    let _p = crate::prof::section("kf: fold_slow");
+    let _p = crate::prof::section(crate::prof::Id::KfFoldSlow);
     let mut work = w0.0 + w1.0;
     let slow: Vec<usize> = (0..sector.dimension).filter(|&k| sector.ground_like[k]).collect();
     let made = match riccati::fold_slow(&sector, &slow) {
@@ -217,7 +195,7 @@ pub(crate) fn fast_part(node: &Node, blocks: &[Vec<usize>], t: f64, probes: &[Ma
     let (fold, w2) = made;
     let (dual, wd) = riccati::dual(&fold).map_err(|e| format!("the fast part's dual is unseparated ({:?})", e.what))?;
     work += wd.0;
-    let _p = crate::prof::section("kf: fast_noise");
+    let _p = crate::prof::section(crate::prof::Id::KfFastNoise);
     let (k, w3) = riccati::fast_noise(&fold, &dual, probes).map_err(|e| format!("the fast part is unseparated ({:?})", e.what))?;
     drop(_p);
     let in_p: std::collections::HashSet<usize> = fold.p.iter().copied().collect();
@@ -248,7 +226,7 @@ pub(crate) fn fast_noise_on_step(
     beat: f64,
 ) -> Result<([Herm; 3], (f64, f64), Work), String> {
     let (mid, w0) = fast_part(node, blocks, t, probes)?;
-    let _p = crate::prof::section("kf: first order");
+    let _p = crate::prof::section(crate::prof::Id::KfFirstOrder);
     let (rates, wr) = Rates::of(node, velocity, t);
     let mut work = w0.0 + wr.0;
     let mut source: [Mat; 3] = std::array::from_fn(|_| Mat::default());
@@ -258,13 +236,23 @@ pub(crate) fn fast_noise_on_step(
         source[a] = Mat { rows: lk.rows, cols: lk.cols, data: lk.data.iter().zip(&probe_slope[a].data).map(|(x, y)| *x + *y).collect() };
     }
     let unseparated = |e: motion_model::riccati::Unseparated| format!("the fast part's first order is unseparated ({:?})", e.what);
-    let (kdot, w2) = riccati::fast_noise(&mid.fold, &mid.dual, &source).map_err(unseparated)?;
-    let kdot: [Mat; 3] = std::array::from_fn(|a| kdot[a].0.clone());
-    let (first, w3) = riccati::fast_noise(&mid.fold, &mid.dual, &kdot).map_err(unseparated)?;
-    let k = std::array::from_fn(|a| {
+    // The source's functional once an axis (Ḟ with 𝓛̇†K, composed in the lab basis), K̇ kept on the places and the
+    // second closed form taken on them (judgement round 14: no round trip through the lab basis), K⁽¹⁾ to the lab once.
+    let mut f: [Vec<C64>; 3] = Default::default();
+    for (slot, o) in f.iter_mut().zip(&source) {
+        let (v, w) = riccati::functional(&mid.fold, o);
+        work += w.0;
+        *slot = v;
+    }
+    let (kdot, w2) = riccati::fast_noise_places(&mid.fold, &mid.dual, &f).map_err(unseparated)?;
+    let (first, w3) = riccati::fast_noise_places(&mid.fold, &mid.dual, &kdot).map_err(unseparated)?;
+    let mut k: [Herm; 3] = std::array::from_fn(|_| Herm(Mat::default()));
+    for (a, slot) in k.iter_mut().enumerate() {
+        let (h, w) = riccati::operator(&mid.fold, &first[a]);
+        work += w.0;
         let km = &mid.k[a].0;
-        Herm(Mat { rows: km.rows, cols: km.cols, data: km.data.iter().zip(&first[a].0.data).map(|(x, y)| *x + *y).collect() })
-    });
+        *slot = Herm(Mat { rows: km.rows, cols: km.cols, data: km.data.iter().zip(&h.0.data).map(|(x, y)| *x + *y).collect() });
+    }
     let white = if mid.slowest > 0.0 { (beat / mid.slowest).powi(2) } else { f64::INFINITY };
     Ok((k, (mid.map_error, white), Work(work + w2.0 + w3.0 + 10.0)))
 }

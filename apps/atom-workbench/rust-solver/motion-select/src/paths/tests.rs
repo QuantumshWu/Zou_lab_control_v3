@@ -149,3 +149,23 @@ fn memory_at_reads_the_node_folds_decay() {
     assert!(m.is_finite() && m > 0.0, "{m}");
 }
 
+
+/// The pre-scan's cut inputs from the μ part (`node_spectrum`) are bit for bit those of the whole sector the pre-scan
+/// made before the split (`node_sector`, `Sector::of`): the ground-like |μ| in order, the floor and the gap.
+#[test]
+fn the_pre_scans_cut_inputs_from_the_spectrum_are_the_sectors() {
+    let (blocks, _) = hand_blocks();
+    let ground: Vec<usize> = blocks.iter().map(|b| b.iter().filter(|&&i| i < motion_atom::GROUND).count()).collect();
+    for (t, refined) in [(0.0, true), (0.4, true), (0.4, false)] {
+        let making = Making { blocks: &blocks, ground: refined.then(|| ground.clone()), hbar_over_mass: 1.0, p_states: &[], q_states: &[] };
+        let node = hand_node(t);
+        let (spectrum, ws) = node_spectrum(&node, &making).unwrap();
+        let (sector, w) = node_sector(&node, &making).unwrap();
+        assert!(ws.0 < w.0, "t {t}: the pre-scan's work {ws:?} against the sector's {w:?}");
+        let (a, b) = (CutInputs::of(&spectrum), CutInputs::of_places(sector.pairs(), &sector.mu, &sector.ground_like));
+        let bits = |x: &[f64]| x.iter().map(|v| v.to_bits()).collect::<Vec<u64>>();
+        assert!(!a.moduli.is_empty());
+        assert_eq!(bits(&a.moduli), bits(&b.moduli), "t {t}: the moduli");
+        assert_eq!((a.floor.to_bits(), a.gap.to_bits()), (b.floor.to_bits(), b.gap.to_bits()), "t {t}: the floor and the gap");
+    }
+}

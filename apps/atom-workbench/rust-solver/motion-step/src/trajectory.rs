@@ -24,7 +24,7 @@ use crate::step::{Context, Path, Step, StepError, Stepped};
 pub use crate::step::State;
 use motion_atom::GROUND;
 use motion_core::units::rounding;
-use motion_core::{gauss_legendre, Purpose, Stream, Vec3, Work, C64};
+use motion_core::{Purpose, Stream, Vec3, Work, C64};
 use motion_model::{Model, Walked};
 use motion_stats::{AxisWindow, Start};
 
@@ -245,7 +245,7 @@ impl<'m> Run<'m> {
                 continue;
             }
             let m = fewest(4.0 * rate, hi - lo, 1, window.degree + 2);
-            let rule = gauss_legendre(m);
+            let rule = crate::quadrature::rule(m);
             let sums = self.sums[i].get_or_insert_with(|| empty(window));
             let (c, h) = (0.5 * (lo + hi), 0.5 * (hi - lo));
             for k in 0..rule.nodes.len() {
@@ -284,7 +284,7 @@ impl<'m> Run<'m> {
             self.work += w.0 + 600.0;
             self.rows = seen.rows.clone();
             self.readings.push(Reading { t: *t, held: true, rows: seen.rows.clone(), r, kappa, windows: [None, None, None] });
-            self.states.push(State { t: *t, r, kappa, psi: seen.psi.clone(), jumps: seen.jumps, log_norm: seen.log_norm });
+            self.states.push(State { t: *t, r, kappa, psi: seen.psi.clone(), jumps: seen.jumps, log_norm: seen.log_norm, cut: None });
         }
     }
 
@@ -462,7 +462,7 @@ impl Trajectory {
                 if let Some(p) = retained.iter().position(|&s| s == self.start.state) {
                     psi[p] = C64::ONE;
                 }
-                (State { t: 0.0, r: self.start.r, kappa: self.start.kappa, psi, jumps: 0, log_norm: 0.0 }, (0, 0.0), 0)
+                (State { t: 0.0, r: self.start.r, kappa: self.start.kappa, psi, jumps: 0, log_norm: 0.0, cut: None }, (0, 0.0), 0)
             }
         };
         Run { ctx, state, brownian, sums, readings: Vec::new(), deviation: (0.0, 0.0), fast_account: (0.0, 0.0), walked: Walked::default(), work: 0.0, photons, steps, rows: Vec::new(), states: Vec::new(), tau, next_stop: 0, jump_power: None, budget: f64::INFINITY, over: false }
@@ -473,6 +473,7 @@ impl Trajectory {
     /// inputs, whatever the threads; the loss a first passage by `Scene::loss_energy`; the fate one of held, lost,
     /// unresolved, failed; each window summed over its own span. Work: the steps' counted work.
     pub fn run(&self, model: &Model, tau: f64, stops: &[f64], reads: &Reads) -> Outcome {
+        crate::quadrature::tabled_rules();
         let mut run = self.begin(model, tau, reads, None);
         // The binary lattice: every 2^j-th step, τ·2^j the largest within the spacing.
         let mut every = 1u64;

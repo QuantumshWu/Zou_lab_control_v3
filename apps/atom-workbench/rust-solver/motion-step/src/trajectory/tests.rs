@@ -91,8 +91,30 @@ fn state_at_is_the_direct_run_s_state_bit_for_bit() {
 }
 
 
+#[test]
+fn a_run_with_jumps_replays_bit_for_bit() {
+    // 14 §5, §9; judgement round 12: the jump search integrates the law piece by piece from its known points and the
+    // sums take the chain's points; a replay from a coarse lattice's checkpoint after several jumps is the fine run's
+    // state bit for bit (PGC 3D's all-ground model on point folds, 60 steps of 0.474 µs).
+    let request = native("PGC3D_1ms.json");
+    let atom = Arc::new(Atom::of(&request).unwrap().0);
+    let scene = Arc::new(Scene::of(&request, &atom).unwrap().0);
+    let tweezer = Arc::new(Tweezer::of(scene.clone(), atom.clone()).unwrap().0);
+    let (model, _) = Model::build(scene, atom, tweezer, Retained { states: (0..GROUND).collect() }, None, 30.0, &|_, _| 0.0).unwrap();
+    let tau = 0.4741346189956611;
+    let end = 60.0 * tau;
+    let coarse = Trajectory { start: Start { trajectory: 3, state: 4, r: [0.05, 0.0, 0.0], kappa: [1.0, -1.0, 0.5] }, seed: 1, lattice: 2.0 * tau, end, spacing: 16.0 * tau };
+    let fine = Trajectory { spacing: tau, ..coarse.clone() };
+    let (a, b) = (coarse.run(&model, tau, &[end], &Reads::default()), fine.run(&model, tau, &[end], &Reads::default()));
+    assert!(a.jumps >= 3, "{} jumps", a.jumps);
+    assert_eq!((a.jumps, &a.readings), (b.jumps, &b.readings));
+    let direct = b.checkpoints.iter().rev().find(|c| c.t() < end - 1e-9).expect("a checkpoint");
+    let (state, _) = coarse.state_at(&model, &a, direct.t()).unwrap();
+    assert!(state.jumps >= 3);
+    assert_eq!(&state, &direct.state);
+}
+
 /// A native request of the old engine's reference folder (`motion/refs/requests`), read as the old stepcost reads it.
-#[cfg(feature = "prof")]
 fn native(file: &str) -> motion_atom::Request {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../motion/refs/requests").join(file);
     let mut line: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
@@ -227,7 +249,7 @@ fn a_probe_step_is_the_run_s_first_step() {
     let p = model.retained().states.iter().position(|&s| s == t.start.state).unwrap();
     let mut psi = vec![motion_core::C64::ZERO; model.retained().states.len()];
     psi[p] = motion_core::C64::ONE;
-    let state = State { t: 0.0, r: t.start.r, kappa: t.start.kappa, psi, jumps: 0, log_norm: 0.0 };
+    let state = State { t: 0.0, r: t.start.r, kappa: t.start.kappa, psi, jumps: 0, log_norm: 0.0, cut: None };
     let Probe::Priced { length, work, jump_power: power } = probe_step(&model, &state, 0.1, t.seed, t.start.trajectory, t.lattice, f64::INFINITY).unwrap() else { panic!("priced") };
     assert_eq!(length, 0.1);
     assert!(work.0 > 0.0 && power >= 0.0 && power.is_finite());
@@ -290,5 +312,126 @@ fn state_at_takes_every_grid_point_bit_for_bit() {
         let direct = fine.checkpoints.iter().find(|c| c.steps == k).expect("a checkpoint every step");
         assert_eq!(state, direct.state, "k = {k}");
         assert_eq!(state.t, t);
+    }
+}
+
+/// PGC3D's all-ground model (no tables bought: every node a point fold): one trajectory over 210 µs at τ = 0.474 µs
+/// with checkpoints every 1 µs at most, and 210 `state_at` at the middles of a path's nodes 0.948 µs apart.
+#[cfg(feature = "prof")]
+#[test]
+#[ignore = "profile: run by name with --features prof"]
+fn profile_state_at_on_pgc3d() {
+    let request = native("PGC3D_1ms.json");
+    let atom = Arc::new(Atom::of(&request).unwrap().0);
+    let scene = Arc::new(Scene::of(&request, &atom).unwrap().0);
+    let tweezer = Arc::new(Tweezer::of(scene.clone(), atom.clone()).unwrap().0);
+    let g = (0..GROUND).max_by(|&a, &b| request.initial_density[(a, a)].re.total_cmp(&request.initial_density[(b, b)].re)).unwrap();
+    let (model, _) = Model::build(scene, atom, tweezer, Retained { states: (0..GROUND).collect() }, None, 210.0, &|_, _| 0.0).unwrap();
+    let tau = 0.4741346189956611;
+    let end = 446.0 * tau;
+    let trajectory = Trajectory { start: Start { trajectory: 3, state: g, r: [0.05, 0.0, 0.0], kappa: [1.0, -1.0, 0.5] }, seed: 1, lattice: 2.0 * tau, end, spacing: 1.0 };
+    let t = std::time::Instant::now();
+    let outcome = trajectory.run(&model, tau, &[end], &Reads::default());
+    let run = t.elapsed().as_secs_f64();
+    eprintln!("run {:.3} s, {} steps ({:.1} µs a step), {} checkpoints, fate {:?}", run, outcome.steps, run / outcome.steps as f64 * 1e6, outcome.checkpoints.len(), outcome.fate);
+    let h = 2.0 * tau;
+    let t = std::time::Instant::now();
+    let mut done = 0;
+    for k in 0..210 {
+        let at = (k as f64 + 0.5) * h;
+        if at >= end {
+            break;
+        }
+        trajectory.state_at(&model, &outcome, at).unwrap();
+        done += 1;
+    }
+    let total = t.elapsed().as_secs_f64();
+    eprintln!("state_at: {done} calls, {:.3} s, {:.2} ms a call", total, total / done as f64 * 1e3);
+}
+
+/// PGC3D's all-ground model per step: a 446-step trajectory at τ = 0.474 µs on point folds, the tables bought on its
+/// walked range, the same trajectory again on the tables (the plan's 45–60 µs a step).
+#[cfg(feature = "prof")]
+#[test]
+#[ignore = "profile: run by name with --features prof"]
+fn profile_pgc3d_step() {
+    let request = native("PGC3D_1ms.json");
+    let atom = Arc::new(Atom::of(&request).unwrap().0);
+    let scene = Arc::new(Scene::of(&request, &atom).unwrap().0);
+    let tweezer = Arc::new(Tweezer::of(scene.clone(), atom.clone()).unwrap().0);
+    let g = (0..GROUND).max_by(|&a, &b| request.initial_density[(a, a)].re.total_cmp(&request.initial_density[(b, b)].re)).unwrap();
+    let (mut model, _) = Model::build(scene, atom, tweezer, Retained { states: (0..GROUND).collect() }, None, 210.0, &|_, _| 0.0).unwrap();
+    let tau = 0.4741346189956611;
+    let end = 446.0 * tau;
+    let trajectory = Trajectory { start: Start { trajectory: 3, state: g, r: [0.05, 0.0, 0.0], kappa: [1.0, -1.0, 0.5] }, seed: 1, lattice: 2.0 * tau, end, spacing: 1.0 };
+    let timed = |model: &Model, what: &str| {
+        crate::prof::take();
+        let t = std::time::Instant::now();
+        let outcome = trajectory.run(model, tau, &[end], &Reads::default());
+        let s = t.elapsed().as_secs_f64();
+        eprintln!("{what}: {} steps, {:.1} µs a step, fate {:?}", outcome.steps, s / outcome.steps as f64 * 1e6, outcome.fate);
+        let mut table = crate::prof::take();
+        table.sort_by(|a, b| b.1.total_cmp(&a.1));
+        for (name, secs, calls) in table.iter().take(20) {
+            eprintln!("  {name:40} {:8.1} µs a step  {calls} calls", secs / outcome.steps as f64 * 1e6);
+        }
+        outcome
+    };
+    let first = timed(&model, "point folds");
+    model.buy(&first.walked).unwrap();
+    timed(&model, "tables");
+}
+
+/// PGC3D's all-ground model per step on the tables, with or without the `prof` feature: the same 446-step trajectory
+/// as `profile_pgc3d_step`, run fifteen times, the least time a step (the two builds' difference is the sections' cost).
+#[test]
+#[ignore = "timing: run by name, with and without --features prof"]
+fn time_pgc3d_step() {
+    let request = native("PGC3D_1ms.json");
+    let atom = Arc::new(Atom::of(&request).unwrap().0);
+    let scene = Arc::new(Scene::of(&request, &atom).unwrap().0);
+    let tweezer = Arc::new(Tweezer::of(scene.clone(), atom.clone()).unwrap().0);
+    let g = (0..GROUND).max_by(|&a, &b| request.initial_density[(a, a)].re.total_cmp(&request.initial_density[(b, b)].re)).unwrap();
+    let (mut model, _) = Model::build(scene, atom, tweezer, Retained { states: (0..GROUND).collect() }, None, 210.0, &|_, _| 0.0).unwrap();
+    let tau = 0.4741346189956611;
+    let end = 446.0 * tau;
+    let trajectory = Trajectory { start: Start { trajectory: 3, state: g, r: [0.05, 0.0, 0.0], kappa: [1.0, -1.0, 0.5] }, seed: 1, lattice: 2.0 * tau, end, spacing: 1.0 };
+    let first = trajectory.run(&model, tau, &[end], &Reads::default());
+    model.buy(&first.walked).unwrap();
+    let mut least = f64::INFINITY;
+    for _ in 0..15 {
+        let t = std::time::Instant::now();
+        let outcome = trajectory.run(&model, tau, &[end], &Reads::default());
+        least = least.min(t.elapsed().as_secs_f64() / outcome.steps as f64);
+    }
+    eprintln!("tables, prof {}: least {:.1} µs a step over fifteen runs", cfg!(feature = "prof"), least * 1e6);
+}
+
+#[test]
+fn the_second_moment_on_the_state_is_the_probes_one() {
+    // 14 §7, judgement round 11: the middle reads ½Σ sym(∂L†∂L) on its state (`Node::gradient_moment`), not from the
+    // probes; against the probes composed at the same phases, the largest relative difference within 1e-12.
+    use motion_core::C64;
+    let model = model("tweezer-beam");
+    for (r, kappa, t) in [([0.05, -0.02, 0.1], [1.0, -2.0, 0.5], 0.3), ([0.3, 0.1, -0.2], [0.0, 4.0, -1.0], 1.7)] {
+        let node = model.node(r, kappa, t, motion_model::Making { lift: false, probes: motion_model::Probing::ALL }).unwrap();
+        let n = node.dimension();
+        let phases: Vec<C64> = node.beats().iter().map(|b| C64::cis(-b.value * t)).collect();
+        let x: Vec<C64> = (0..n).map(|p| C64::new(0.3 + 0.1 * p as f64, 0.05 * (p as f64 - 2.0))).collect();
+        let (got, _) = node.gradient_moment(&phases, &x);
+        let probes = node.probes().unwrap();
+        let norm: f64 = x.iter().map(|c| c.norm_sqr()).sum();
+        let mut largest = 0.0_f64;
+        let scale = (0..3).map(|a| got[a][a].abs()).fold(0.0, f64::max);
+        for a in 0..3 {
+            for b in 0..3 {
+                let (m, _) = crate::noise::composed(&probes.gradient[motion_model::tensor_index(a, b)], &phases, n);
+                let (mx, _) = m.apply(&x);
+                let want = crate::photon::inner(&x, &mx).re / norm;
+                largest = largest.max((got[a][b] - want).abs() / scale);
+            }
+        }
+        eprintln!("second moment: largest relative difference {largest:.2e} (scale {scale:.3e})");
+        assert!(largest <= 1e-12, "{largest}");
     }
 }

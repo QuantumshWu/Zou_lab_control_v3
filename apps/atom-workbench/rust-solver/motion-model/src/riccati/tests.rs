@@ -565,6 +565,44 @@ fn sector_of_a_node_with_beats_and_its_derivative() {
     assert!((ta - tb).abs() <= 1e-6 * ta.abs().max(1.0), "𝓛̇†: {ta:?} against {tb:?}");
 }
 
+/// The μ part (`Sector::spectrum`) is the sector's: its places, μ and ground-like places bit for bit those of
+/// `Sector::of`, and those of the sector closed also under the composed channels (the closure before the split,
+/// `Sector::build` with the channels and their components and gradients), on a node with beats.
+#[test]
+fn spectrum_is_the_sectors_mu_part_bit_for_bit() {
+    for t in [0.0, 0.3] {
+        let node = node(t);
+        let (_, _, blocks) = model();
+        let n = node.dimension();
+        // Ĝ(t) and the channels composed as `Sector::spectrum` and `Sector::of` compose them.
+        let phases: Vec<C64> = node.beats().iter().map(|w| C64::cis(-w.value * t)).collect();
+        let mut g = Mat::zeros(n, n);
+        for (k, ph) in phases.iter().enumerate() {
+            for (e, x) in g.data.iter_mut().zip(node.generator(k)) {
+                *e = e.mul_add(*x, *ph);
+            }
+        }
+        let mut work = Work::default();
+        let channels: Vec<Mat> = node.channels().iter().map(|c| sector::compose(n, c.components.iter().map(|p| (p.slot, &p.value)), &phases, &mut work)).collect();
+        let dense = node.channels();
+        let reach: Vec<&Mat> = dense.iter().flat_map(|c| c.components.iter().flat_map(|p| std::iter::once(&p.value).chain(p.gradient.iter()))).collect();
+        let (mut be, _) = decompose(&g, &blocks).unwrap();
+        let n_g: Vec<usize> = blocks.iter().map(|b| ground_locals(b).len()).collect();
+        refine_ground(&mut be, &g, &n_g).unwrap();
+        let (sp, ws) = Sector::spectrum(&node, &be, t).unwrap();
+        let (s, w) = Sector::of(&node, &be, t).unwrap();
+        let (old, _) = Sector::build(&g, &channels, &be, t, &reach).unwrap();
+        assert!(ws.0 > 0.0 && w.0 > ws.0, "the work: {ws:?} within {w:?}");
+        let bits = |m: &[C64]| m.iter().map(|z| (z.re.to_bits(), z.im.to_bits())).collect::<Vec<_>>();
+        for (name, other_pairs, other_mu, other_like) in [("of", s.pairs(), &s.mu, &s.ground_like), ("closed under the composed channels", old.pairs(), &old.mu, &old.ground_like)] {
+            assert_eq!(sp.pairs(), other_pairs, "t {t}: the places against {name}");
+            assert_eq!(bits(&sp.mu), bits(other_mu), "t {t}: μ against {name}");
+            assert_eq!(&sp.ground_like, other_like, "t {t}: the ground-like places against {name}");
+        }
+        assert_eq!(sp.dimension, s.dimension);
+    }
+}
+
 #[test]
 fn a_channel_off_the_ground_states_is_refused() {
     let (h, mut channels, blocks) = model();
@@ -898,6 +936,8 @@ fn measure_pgc3d_node() {
     rows.push(("F3 eig + refine", w.0, ms));
     let ((s, w), ms) = best(|| Sector::of(&n0, &be, 0.0).unwrap());
     rows.push(("F4 Sector::of", w.0, ms));
+    let ((_, w), ms) = best(|| Sector::spectrum(&n0, &be, 0.0).unwrap());
+    rows.push(("F4a Sector::spectrum (the pre-scan's)", w.0, ms));
     // The cut's P: the 34 ground-like places of least |μ| (PGC3D's s, spec 16 §14).
     let mut like: Vec<usize> = (0..s.dimension).filter(|&k| s.ground_like[k]).collect();
     like.sort_by(|&a, &b| s.mu[a].abs().total_cmp(&s.mu[b].abs()));
@@ -1022,4 +1062,183 @@ fn unit_factors_are_the_unit_functionals_operator() {
         let tr = (0..N).fold(C64::ZERO, |z, i| z + er[(i, i)]);
         assert!((tr - sigma[j]).abs() <= 1e-12 * largest(&sigma).max(1.0));
     }
+}
+
+/// A channel's values on its pattern as a dense n × n matrix.
+fn dense_of(n: usize, at: &[(usize, usize)], vals: &[C64]) -> Mat {
+    let mut m = Mat::zeros(n, n);
+    for (&(i, k), &z) in at.iter().zip(vals) {
+        m[(i, k)] = z;
+    }
+    m
+}
+
+/// The dense reference of `Rates::of` (its form before the channels were taken on their nonzeros): Ġ_lab, L_c and L̇_c
+/// as n × n matrices.
+fn dense_rates(node: &Node, v: [f64; 3], t: f64) -> (Mat, Vec<Mat>, Vec<Mat>) {
+    let n = node.dimension();
+    let beats: Vec<f64> = node.beats().iter().map(|b| b.value).collect();
+    let phases: Vec<C64> = beats.iter().map(|&w| C64::cis(-w * t)).collect();
+    let mut gdot = Mat::zeros(n, n);
+    for (k, ph) in phases.iter().enumerate() {
+        let rate = C64::new(0.0, -beats[k]);
+        for idx in 0..n * n {
+            let mut a = C64::ZERO;
+            for (i, &vi) in v.iter().enumerate() {
+                a = a + node.gradient(i, k)[idx].scale(vi);
+            }
+            gdot.data[idx] = gdot.data[idx] + (rate * node.generator(k)[idx] + a) * *ph;
+        }
+    }
+    let (mut ls, mut lds) = (Vec::new(), Vec::new());
+    for chan in node.channels() {
+        let (mut l, mut beat, mut grad) = (Mat::zeros(n, n), Mat::zeros(n, n), Mat::zeros(n, n));
+        for p in &chan.components {
+            let (ph, rate) = (phases[p.slot], C64::new(0.0, -beats[p.slot]));
+            l.add_scaled(ph, &p.value);
+            beat.add_scaled(rate * ph, &p.value);
+            for (i, &vi) in v.iter().enumerate() {
+                if p.gradient[i].rows == n {
+                    grad.add_scaled(ph.scale(vi), &p.gradient[i]);
+                }
+            }
+        }
+        let (p1, _) = Mat::adjoint_mul(&grad, &l);
+        let (p2, _) = Mat::adjoint_mul(&l, &grad);
+        gdot.add_scaled(c(0.0, -0.5), &p1);
+        gdot.add_scaled(c(0.0, -0.5), &p2);
+        beat.add_scaled(C64::ONE, &grad);
+        ls.push(l);
+        lds.push(beat);
+    }
+    (gdot, ls, lds)
+}
+
+/// `Rates::of` on the channels' nonzeros against the dense reference, element by element to round-off, on a node with
+/// beats and gradients; L and L̇ on one pattern.
+#[test]
+fn sparse_rates_are_the_dense_ones() {
+    for (t, v) in [(0.3, [0.3, -0.2, 0.5]), (0.0, [0.0, 0.0, 1.0])] {
+        let node = node(t);
+        let (rates, work) = Rates::of(&node, v, t);
+        assert!(work.0 > 0.0);
+        let (gdot, ls, lds) = dense_rates(&node, v, t);
+        let scale = largest(&gdot.data).max(1.0);
+        assert!(largest(&minus(&rates.gdot.data, &gdot.data)) <= 1e-13 * scale, "t {t}: Ġ_lab");
+        assert_eq!(rates.channels.len(), ls.len());
+        for (ch, (l, ld)) in rates.channels.iter().zip(ls.iter().zip(&lds)) {
+            assert_eq!(ch.l.len(), ch.at.len());
+            assert_eq!(ch.ldot.len(), ch.at.len());
+            assert!(ch.at.windows(2).all(|w| w[0] < w[1]), "the pattern row-major ascending");
+            let (gl, gld) = (dense_of(N, &ch.at, &ch.l), dense_of(N, &ch.at, &ch.ldot));
+            assert!(largest(&minus(&gl.data, &l.data)) <= 1e-14 * largest(&l.data).max(1.0), "t {t}: L_c");
+            assert!(largest(&minus(&gld.data, &ld.data)) <= 1e-14 * largest(&ld.data).max(1.0), "t {t}: L̇_c");
+        }
+    }
+}
+
+/// `Rates::adjoint` on the channels' nonzeros against the dense i(Ġ†O − OĠ) + Σ_c(L̇_c†OL_c + L_c†OL̇_c), element by
+/// element to round-off; its count below the dense 4n³ per channel.
+#[test]
+fn sparse_adjoint_is_the_dense_one() {
+    let t = 0.3;
+    let v = [0.3, -0.2, 0.5];
+    let node = node(t);
+    let (rates, _) = Rates::of(&node, v, t);
+    let (gdot, ls, lds) = dense_rates(&node, v, t);
+    let mut draw = Draw(29);
+    let o = draw.mat(N, false);
+    let (got, work) = rates.adjoint(&o);
+    let mut want = Mat::zeros(N, N);
+    let (go, _) = Mat::adjoint_mul(&gdot, &o);
+    let (og, _) = Mat::mul(&o, &gdot);
+    want.add_scaled(C64::I, &go);
+    want.add_scaled(-C64::I, &og);
+    for (l, ld) in ls.iter().zip(&lds) {
+        let (ol, _) = Mat::mul(&o, l);
+        let (old, _) = Mat::mul(&o, ld);
+        let (a, _) = Mat::adjoint_mul(ld, &ol);
+        let (b, _) = Mat::adjoint_mul(l, &old);
+        want.add_scaled(C64::ONE, &a);
+        want.add_scaled(C64::ONE, &b);
+    }
+    assert!(largest(&minus(&got.data, &want.data)) <= 1e-13 * largest(&want.data).max(1.0), "𝓛̇†O");
+    let dense_count = (2 + 4 * ls.len()) as f64 * COMPLEX * (N * N * N) as f64;
+    assert!(work.0 < dense_count, "{} against the dense {dense_count}", work.0);
+}
+
+/// C on the channels' nonzeros against the dense refill (both of its ways), element by element to round-off: the
+/// sector's C (dense channels and the model's sparse ones), L̂̇'s Ċ and L̂̈'s C̈ (the latter against the dense refill
+/// of the same L̈, L̇, L).
+#[test]
+fn sparse_c_is_the_dense_refill() {
+    let (h, sparse, blocks) = model();
+    let mut draw = Draw(61);
+    let mut dense_channels = Vec::new();
+    for _ in 0..4 {
+        let mut l = Mat::zeros(N, N);
+        for i in 0..8 {
+            for &k in &[0usize, 1, 8] {
+                l[(i, k)] = c(draw.next(), draw.next()).scale(0.3);
+            }
+        }
+        dense_channels.push(l);
+    }
+    for channels in [dense_channels, sparse] {
+        let g = generator(&h, &channels);
+        let (be, _) = decompose(&g, &blocks).unwrap();
+        let (s, _) = Sector::build(&g, &channels, &be, 0.0, &[]).unwrap();
+        for way in [Some(true), Some(false)] {
+            let (want, _) = sector::refill_by(&s.basis, &channels, &channels, way);
+            assert!(largest(&minus(&s.c.data, &want.data)) <= 1e-13 * largest(&want.data), "C, d {}", s.dimension);
+        }
+    }
+    // Ċ on a node with beats: [L̇, L]·[L, L̇]† densely.
+    let t = 0.3;
+    let v = [0.3, -0.2, 0.5];
+    let node = node(t);
+    let (_, _, blocks) = model();
+    let (g, _) = composed(&node, t, 0.0, [0.0; 3]);
+    let (be, _) = decompose(&g, &blocks).unwrap();
+    let (s, _) = Sector::of(&node, &be, t).unwrap();
+    let (rates, _) = Rates::of(&node, v, t);
+    let (op, _) = s.derivative_op(&rates);
+    let l: Vec<Mat> = rates.channels.iter().map(|ch| dense_of(N, &ch.at, &ch.l)).collect();
+    let ld: Vec<Mat> = rates.channels.iter().map(|ch| dense_of(N, &ch.at, &ch.ldot)).collect();
+    let left: Vec<Mat> = ld.iter().chain(&l).cloned().collect();
+    let right: Vec<Mat> = l.iter().chain(&ld).cloned().collect();
+    let (want, _) = sector::refill_dense(&s.basis, &left, &right);
+    assert!(largest(&minus(&op.c.data, &want.data)) <= 1e-13 * largest(&want.data).max(1.0), "Ċ");
+    // The sector's own C against the dense refill of the composed channels.
+    let (want, _) = sector::refill_dense(&s.basis, &l, &l);
+    assert!(largest(&minus(&s.c.data, &want.data)) <= 1e-13 * largest(&want.data).max(1.0), "C of the node");
+}
+
+/// `fast_noise` is its three public parts: `functional` per probe, `fast_noise_places`, `operator` per axis -- the same
+/// numbers bit for bit and the same work.
+#[test]
+fn fast_noise_is_its_three_parts() {
+    let (s, _, _) = sector();
+    let p = slow_set(&s);
+    let (f, du) = folded(&s, &p);
+    let mut draw = Draw(3);
+    let probes = [draw.mat(N, true), draw.mat(N, true), draw.mat(N, true)];
+    let (k, work) = fast_noise(&f, &du, &probes).unwrap();
+    let mut total = Work::default();
+    let mut fs: [Vec<C64>; 3] = Default::default();
+    for (slot, probe) in fs.iter_mut().zip(&probes) {
+        let (v, w) = functional(&f, probe);
+        total += w;
+        *slot = v;
+        let (want, _) = s.functional(probe);
+        assert_eq!(*slot, want, "functional is the sector's");
+    }
+    let (places, w) = fast_noise_places(&f, &du, &fs).unwrap();
+    total += w;
+    for (a, kv) in places.iter().enumerate() {
+        let (h, w) = operator(&f, kv);
+        total += w;
+        assert_eq!(h.0.data, k[a].0.data, "axis {a}");
+    }
+    assert_eq!(total.0, work.0);
 }

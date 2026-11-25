@@ -236,10 +236,12 @@ fn outside(request: &Request, w: &[[C64; 3]; 3]) -> ([[Mat; 3]; 3], Work) {
 
 /// W(ω) = (ω/c)^{3/2} for the photon frequency ω (rad/µs; c in µm/µs, so ω/c in rad/µm), zero for ω ≤ 0 (spec
 /// §2.2). Owner: "光子频率的权重 W(ω)". Precondition: ω finite. Guarantee: W ≥ 0, W = 0 exactly at ω ≤ 0 (a
-/// structural zero). Work: `ELEMENTARY` + 1.
+/// structural zero). The power as x·√x (correctly rounded root, within an ulp or two of x^{3/2}; a node takes one per
+/// jump element). Work: `ELEMENTARY` + 1.
 pub fn photon_weight(omega: f64) -> f64 {
     if omega > 0.0 {
-        (omega / SPEED_OF_LIGHT).powf(1.5)
+        let x = omega / SPEED_OF_LIGHT;
+        x * x.sqrt()
     } else {
         0.0
     }

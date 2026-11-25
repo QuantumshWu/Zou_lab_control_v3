@@ -100,23 +100,34 @@ fn model_time_pgc3d_nodes() {
     if let Some(p) = model.tables() {
         eprintln!("TIME record {:?}", p.record());
     }
-    let reps = 400;
+    // The least over batches of the mean per call (one thread, one process: the load's share least).
+    let (batches, reps) = (40, 50);
     let time = |label: &str, f: &mut dyn FnMut()| {
         f();
-        let t = Instant::now();
-        for _ in 0..reps {
-            f();
+        let mut least = f64::INFINITY;
+        for _ in 0..batches {
+            let t = Instant::now();
+            for _ in 0..reps {
+                f();
+            }
+            least = least.min(t.elapsed().as_secs_f64() / reps as f64 * 1e6);
         }
-        eprintln!("TIME {label:28} {:9.2} µs", t.elapsed().as_secs_f64() / reps as f64 * 1e6);
+        eprintln!("TIME {label:28} {:9.2} µs", least);
     };
-    let making = Making { lift: false, probes: false };
+    let making = Making { lift: false, probes: crate::node::Probing::NONE };
     for (r, kappa) in [([0.05, 0.01, -0.02], [1.0, -1.0, 0.5]), ([0.2, -0.1, 0.3], [4.0, 2.0, -3.0])] {
         eprintln!("TIME at r {r:?} κ {kappa:?}");
         time("model.node", &mut || {
             drop(model.node(r, kappa, 0.0, making).unwrap());
         });
         time("model.node (probes)", &mut || {
-            drop(model.node(r, kappa, 0.0, Making { lift: false, probes: true }).unwrap());
+            drop(model.node(r, kappa, 0.0, Making { lift: false, probes: crate::node::Probing::ALL }).unwrap());
+        });
+        time("model.node (probes: force)", &mut || {
+            drop(model.node(r, kappa, 0.0, Making { lift: false, probes: crate::node::Probing::FORCE }).unwrap());
+        });
+        time("model.node (probes: diffusion)", &mut || {
+            drop(model.node(r, kappa, 0.0, Making { lift: false, probes: crate::node::Probing { force: false, gradient: true, emission: true } }).unwrap());
         });
         time("model.point_node", &mut || {
             drop(model.point_node(r, kappa, 0.0, making).unwrap());
@@ -135,13 +146,104 @@ fn model_time_pgc3d_nodes() {
             let mut node = crate::node::flat::take_node(model.id.0, model.layout());
             node.start(r, kappa, 0.0, making);
         });
-        crate::tables::read_stages_reset();
+        {
+            let node = model.node(r, kappa, 0.0, making).unwrap();
+            let mut copy: crate::node::Node = (*node).clone();
+            time("finish_decay alone", &mut || {
+                copy.finish_decay();
+            });
+            let pairs = model.layout().decay_pairs.len();
+            let comps: usize = model.layout().classes.iter().map(|c| c.components.len()).sum();
+            let ent: Vec<usize> = model.layout().classes.iter().flat_map(|c| c.components.iter().map(|x| x.entries.len())).collect();
+            let f = model.fold_plan();
+            eprintln!("TIME directs {}: atoms·r {}, places·r {}, places {}", f.directs.len(), f.directs.iter().map(|d| d.atoms.len() * d.basis.len()).sum::<usize>(), f.directs.iter().map(|d| d.places.len() * d.basis.len()).sum::<usize>(), f.directs.iter().map(|d| d.places.len()).sum::<usize>());
+            eprintln!("TIME decay pairs {pairs}, components {comps}, entries {:?}", ent);
+        }
+        {
+            let node = model.node(r, kappa, 0.0, making).unwrap();
+            let phases: Vec<C64> = node.beats().iter().map(|b| C64::cis(-b.value * 0.3)).collect();
+            let x: Vec<C64> = (0..node.dimension()).map(|i| C64::new(0.3 + 0.1 * i as f64, -0.2)).collect();
+            time("gradient_moment on a state", &mut || {
+                std::hint::black_box(node.gradient_moment(&phases, std::hint::black_box(&x)));
+            });
+            time("force_moment on a state", &mut || {
+                std::hint::black_box(node.force_moment(&phases, std::hint::black_box(&x)));
+            });
+        }
+        time("node.start (probes)", &mut || {
+            let mut node = crate::node::flat::take_node(model.id.0, model.layout());
+            node.start(r, kappa, 0.0, Making { lift: false, probes: crate::node::Probing::ALL });
+        });
+        {
+            let node = model.node(r, kappa, 0.0, Making { lift: false, probes: crate::node::Probing::ALL }).unwrap();
+            let mut copy: crate::node::Node = (*node).clone();
+            time("finish_decay (probes)", &mut || {
+                copy.finish_decay();
+            });
+        }
+        {
+            // The tables a node reads at J* (the kernel's numbers: per segment and term m·2·padded reals) and the
+            // node cold: 8 MB written between two nodes.
+            let t = model.plan.as_ref().unwrap();
+            let piece = t.piece_at(point.s).unwrap();
+            let m = t.pieces[piece].m;
+            let j = t.pair[0].max(t.pair[1]);
+            let (mut bytes, mut lines) = (0usize, 0usize);
+            for (k, seg) in model.fold_plan().segments.iter().enumerate() {
+                if seg.target == crate::fold::TableTarget::Lift {
+                    continue;
+                }
+                let st = &t.segments[k];
+                let terms = st.rank_w * st.rank_z * j;
+                let b = terms * m * 2 * st.padded * 8;
+                bytes += b;
+                // Each term's block contiguous (m·2·padded reals); the blocks of one (k′, k) at J = 0..j side by side.
+                lines += st.rank_w * st.rank_z * (j * m * 2 * st.padded * 8).div_ceil(64);
+            }
+            eprintln!("TIME tables read a node: {} segments, m {m}, J {j}: {bytes} bytes, {lines} cache lines", t.segments.len());
+            let mut flush = vec![0u8; 8 << 20];
+            let mut least = f64::INFINITY;
+            for i in 0..200 {
+                for (k, x) in flush.iter_mut().enumerate().step_by(64) {
+                    *x = (i + k) as u8;
+                }
+                std::hint::black_box(&flush);
+                let t0 = Instant::now();
+                drop(model.node(r, kappa, 0.0, making).unwrap());
+                least = least.min(t0.elapsed().as_secs_f64() * 1e6);
+            }
+            eprintln!("TIME model.node cold (8 MB between) {least:9.2} µs");
+        }
+        time("take_node + drop", &mut || {
+            drop(crate::node::flat::take_node(model.id.0, model.layout()));
+        });
+        time("node_into alone", &mut || {
+            let mut node = crate::node::flat::take_node(model.id.0, model.layout());
+            node.start(r, kappa, 0.0, making);
+            model.with_side(|side| crate::tables::node_into_for_tests(side, model.plan.as_ref().unwrap(), &point, making, model.id.0, &mut node));
+        });
         time("table_node (D2-D12)", &mut || {
             model.with_side(|side| drop(crate::tables::table_node(model.id.0, side, model.plan.as_ref().unwrap(), &point, making).unwrap()));
         });
-        let st = crate::tables::read_stages_reset();
-        let per = |x: f64| x / (reps + 1) as f64 * 1e6;
-        eprintln!("TIME stages µs: D2 {:.2} D3-4 {:.2} D5 {:.2} D6 {:.2} D7 {:.2} D8 {:.2} D9 {:.2} D10 + most + D11 check {:.2} D11 {:.2} D12 {:.2}", per(st[0]), per(st[1]), per(st[2]), per(st[3]), per(st[4]), per(st[5]), per(st[6]), per(st[7]), per(st[8]), per(st[9]));
+        // The stages: per batch the mean per node, the least per stage over the batches; the counted work per node.
+        let mut least = [f64::INFINITY; 16];
+        let mut work = [0.0; 16];
+        for _ in 0..batches {
+            crate::tables::read_stages_reset();
+            for _ in 0..reps {
+                model.with_side(|side| drop(crate::tables::table_node(model.id.0, side, model.plan.as_ref().unwrap(), &point, making).unwrap()));
+            }
+            let st = crate::tables::read_stages_reset();
+            for k in 0..16 {
+                least[k] = least[k].min(st[k].0 / reps as f64 * 1e6);
+                work[k] = st[k].1 / reps as f64;
+            }
+        }
+        let names = ["D2", "D3-D4", "D5", "D6", "D7", "D8", "D9", "D11 check (tails)", "D11", "D12", "D10 lay", "most (kinds)", "D3 atoms", "D3 coords", "weights", "-"];
+        for k in 0..16 {
+            eprintln!("TIME   stage {:20} {:7.2} µs  work {:9.0} ({:.2} Gwork/s)", names[k], least[k], work[k], work[k] / least[k] * 1e-3);
+        }
+        eprintln!("TIME   stages sum {:.2} µs, work {:.0}", least.iter().sum::<f64>(), work.iter().sum::<f64>());
     }
     if let Some(p) = model.tables() {
         eprintln!("TIME record after {:?}", p.record());
@@ -233,7 +335,7 @@ fn model_pgc3d_fold_path() {
     eprintln!("PATH elements per order: H {} jump {} lift {}; split record {:?}", by_target(crate::fold::TableTarget::Generator), by_target(crate::fold::TableTarget::Jump), by_target(crate::fold::TableTarget::Lift), model.split().record);
     eprintln!("PATH split {} folded {:?} products {} dressings {} jump elements {}; dropped beats {} parts {:?} y {:.3e}; exact blocks {:?}", model.split().split, model.split().layout.folded.iter().map(|f| (f.0, f.1.len())).collect::<Vec<_>>(), model.split().layout.product_terms.len(), model.split().layout.dressing_terms.len(), plan.jump_elements.len(), model.structure().dropped_bound.beats.len(), model.structure().dropped_bound.parts, model.structure().dropped_bound.y, model.structure().blocks);
     let (r, kappa) = ([0.05, 0.01, -0.02], [1.0, -1.0, 0.5]);
-    let making = crate::node::flat::Making { lift: false, probes: false };
+    let making = crate::node::flat::Making { lift: false, probes: crate::node::Probing::NONE };
     drop(model.point_node(r, kappa, 0.0, making).unwrap());
     let reps = 200;
     let t = Instant::now();
@@ -306,7 +408,7 @@ fn model_split_flat_folds_as_old() {
     let (r, kappa) = ([0.05, 0.01, -0.02], [1.0, -1.0, 0.5]);
     let mut node = crate::node::flat::Node::template(&layout);
     let mut buf = FoldScratch::default();
-    point_into(&plan, &scene, r, kappa, 0.0, Making::default(), Some(&split), &mut buf, &mut node).unwrap();
+    point_into(&plan, None, &scene, r, kappa, 0.0, Making::default(), Some(&split), &mut buf, &mut node).unwrap();
     let mut old_split = model.split().clone();
     old_split.folded = vec![0];
     let mut old = model.rs.point(&r, &kappa, 0.0).unwrap().0;
@@ -394,7 +496,7 @@ fn model_structure_beats_are_node_slots() {
 }
 
 /// most (spec 13 §3.2, PLAN l.265), read in the pass that writes the node: on the written node before D12 it equals
-/// its definition bit for bit -- per kind the largest modulus of the values and of the gradients over the generator
+/// its definition bit for bit -- per kind the root of the largest |z|² of the values and of the gradients over the generator
 /// cells the tables (their places and conjugate places) and the directs write, over every jump element, over the lift
 /// --, at points of different terms, on a scene that splits and one that does not.
 #[test]
@@ -410,7 +512,7 @@ fn model_table_most_by_definition() {
         }
         let fold = model.fold_plan().clone();
         for (r, kappa) in [([0.0; 3], [0.0; 3]), ([0.05, 0.01, -0.02], [1.0, -1.0, 0.5]), ([0.3, -0.2, 0.4], [6.0, 3.0, -4.0])] {
-            for making in [Making::default(), Making { lift: true, probes: false }] {
+            for making in [Making::default(), Making { lift: true, probes: crate::node::Probing::NONE }] {
                 drop(model.node(r, kappa, 0.0, making).unwrap());
                 let Some((node, most)) = crate::tables::before_d12() else { continue };
                 seen += 1;
@@ -421,9 +523,9 @@ fn model_table_most_by_definition() {
                         return;
                     }
                     let p = p as usize;
-                    want[0][0] = want[0][0].max(node.elements[p].abs());
+                    want[0][0] = want[0][0].max(node.elements[p].norm_sqr());
                     for i in 0..3 {
-                        want[0][1] = want[0][1].max(node.elements[(1 + i) * slots * n2 + p].abs());
+                        want[0][1] = want[0][1].max(node.elements[(1 + i) * slots * n2 + p].norm_sqr());
                     }
                 };
                 for t in fold.tables.iter().filter(|t| t.target == crate::fold::TableTarget::Generator) {
@@ -433,16 +535,17 @@ fn model_table_most_by_definition() {
                     d.places.iter().for_each(|&p| cell(p));
                 }
                 for (v, g) in node.jump.iter().zip(&node.jump_grad) {
-                    want[1][0] = want[1][0].max(v.abs());
+                    want[1][0] = want[1][0].max(v.norm_sqr());
                     for x in g {
-                        want[1][1] = want[1][1].max(x.abs());
+                        want[1][1] = want[1][1].max(x.norm_sqr());
                     }
                 }
                 let q = node.lift.len() / 4;
                 for (k, x) in node.lift.iter().enumerate() {
                     let i = usize::from(k >= q);
-                    want[2][i] = want[2][i].max(x.abs());
+                    want[2][i] = want[2][i].max(x.norm_sqr());
                 }
+                let want = want.map(|k| k.map(f64::sqrt));
                 assert_eq!(most, want, "{name} at {r:?}, {kappa:?}, {making:?}");
             }
         }
@@ -462,7 +565,7 @@ fn model_force_probe_signs() {
         let (scene, atom, tweezer, _) = setup(name);
         let k_probe = scene.light().field.beams().iter().enumerate().filter(|(i, _)| *i != scene.light().trap_beam).map(|(_, b)| b.wave_number).fold(0.0, f64::max);
         let (model, _) = Model::build(scene, atom, tweezer, ground(), None, 100.0, &|_, _| 10.0).expect("the model");
-        let node = model.point_node(r, [0.0; 3], 0.0, Making { lift: false, probes: true }).unwrap();
+        let node = model.point_node(r, [0.0; 3], 0.0, Making { lift: false, probes: crate::node::Probing::ALL }).unwrap();
         let (n, slots) = (node.dimension(), node.slots());
         let probes = node.probes().expect("the probes");
         // Tr(ρ·X) summed over the slots, X per slot n × n back to back.
@@ -482,5 +585,152 @@ fn model_force_probe_signs() {
     for side in [1.0, -1.0] {
         let (f, _, _) = read("tweezer", [0.0, 0.3 * side, 0.0]);
         assert!(f[1] * side < 0.0, "towards the trap's centre: {f:?}");
+    }
+}
+
+/// `Node::gradient_moment` against the probes' `gradient` composed at the slots' phases and read on the state: equal
+/// to rounding (relative 1e-12) on PGC 3D's all-ground node (split) and the tweezer-beam's, at a time with every slot's
+/// phase turned and an arbitrary state.
+#[test]
+fn model_gradient_moment_is_the_probes() {
+    for name in ["tweezer-beam", "PGC3D"] {
+        let (scene, atom, tweezer) = if name == "PGC3D" { pgc3d() } else { let (s, a, t, _) = setup(name); (s, a, t) };
+        let (model, _) = Model::build(scene, atom, tweezer, ground(), None, 100.0, &|_, _| 10.0).expect("the model");
+        let node = model.point_node([0.05, 0.01, -0.02], [1.0, -1.0, 0.5], 0.3, Making { lift: false, probes: crate::node::Probing::ALL }).unwrap();
+        let n = node.dimension();
+        let phases: Vec<C64> = node.beats().iter().map(|b| C64::cis(-b.value * 0.3)).collect();
+        let x: Vec<C64> = (0..n).map(|i| C64::new(0.3 + 0.1 * i as f64, -0.2 + 0.05 * (i % 3) as f64)).collect();
+        let norm: f64 = x.iter().map(|c| c.norm_sqr()).sum();
+        let probes = node.probes().unwrap();
+        let (got, _) = node.gradient_moment(&phases, &x);
+        let mut largest = 0.0f64;
+        let mut want = [[0.0; 3]; 3];
+        for a in 0..3 {
+            for b in 0..3 {
+                let part = &probes.gradient[crate::node::tensor_index(a, b)];
+                let mut v = C64::ZERO;
+                for (k, ph) in phases.iter().enumerate() {
+                    for i in 0..n {
+                        for j in 0..n {
+                            v += x[i].conj() * part[k * n * n + i * n + j] * x[j] * *ph;
+                        }
+                    }
+                }
+                want[a][b] = v.re / norm;
+                largest = largest.max(want[a][b].abs());
+            }
+        }
+        for a in 0..3 {
+            for b in 0..3 {
+                assert!((got[a][b] - want[a][b]).abs() <= 1e-12 * largest, "{name} ({a},{b}): {} against {}", got[a][b], want[a][b]);
+            }
+        }
+        eprintln!("MOMENT {name}: {got:?}");
+    }
+}
+
+/// `Node::force_moment` against the probes' `force` composed at the slots' phases and read on the state: equal to
+/// rounding (relative 1e-12 of the largest component) on PGC 3D's explicit model (the ground states and its largest
+/// excited cluster) and tweezer-beam's all-ground one, at a time with every slot's phase turned and an arbitrary state.
+#[test]
+fn model_force_moment_is_the_probes() {
+    for name in ["tweezer-beam", "PGC3D"] {
+        let (scene, atom, tweezer) = if name == "PGC3D" { pgc3d() } else { let (s, a, t, _) = setup(name); (s, a, t) };
+        let p = if name == "PGC3D" {
+            let cluster = atom.clusters.iter().max_by_key(|c| c.states.len()).unwrap().clone();
+            let mut states: Vec<usize> = (0..GROUND).chain(cluster.states.iter().copied()).collect();
+            states.sort_unstable();
+            states.dedup();
+            Retained { states }
+        } else {
+            ground()
+        };
+        let (model, _) = Model::build(scene, atom, tweezer, p, None, 100.0, &|_, _| 10.0).expect("the model");
+        let node = model.point_node([0.05, 0.01, -0.02], [1.0, -1.0, 0.5], 0.3, Making { lift: false, probes: crate::node::Probing::ALL }).unwrap();
+        let n = node.dimension();
+        let phases: Vec<C64> = node.beats().iter().map(|b| C64::cis(-b.value * 0.3)).collect();
+        let x: Vec<C64> = (0..n).map(|i| C64::new(0.3 + 0.1 * i as f64, -0.2 + 0.05 * (i % 3) as f64)).collect();
+        let norm: f64 = x.iter().map(|c| c.norm_sqr()).sum();
+        let probes = node.probes().unwrap();
+        let (got, _) = node.force_moment(&phases, &x);
+        let want: [f64; 3] = std::array::from_fn(|a| {
+            let mut v = C64::ZERO;
+            for (k, ph) in phases.iter().enumerate() {
+                for i in 0..n {
+                    for j in 0..n {
+                        v += x[i].conj() * probes.force[a][k * n * n + i * n + j] * x[j] * *ph;
+                    }
+                }
+            }
+            v.re / norm
+        });
+        let largest = want.iter().map(|v| v.abs()).fold(0.0, f64::max);
+        let worst = (0..3).map(|a| (got[a] - want[a]).abs() / largest).fold(0.0, f64::max);
+        eprintln!("FORCE MOMENT {name} (n {n}): {got:?} against {want:?}, largest relative difference {worst:.2e}");
+        assert!(worst <= 1e-12, "{name}: {got:?} against {want:?}");
+    }
+}
+
+/// The probes part by part (`Probing`, 【判定 第十二轮】): a node made with some parts holds those, bit for bit the
+/// ones a node made with all of them holds, and the others empty; with none, no probes.
+#[test]
+fn model_probes_part_by_part() {
+    use crate::node::Probing;
+    let (scene, atom, tweezer, _) = setup("tweezer-beam");
+    let (model, _) = Model::build(scene, atom, tweezer, ground(), None, 100.0, &|_, _| 10.0).expect("the model");
+    let at = |probes: Probing| model.point_node([0.05, 0.01, -0.02], [1.0, -1.0, 0.5], 0.3, Making { lift: false, probes }).unwrap();
+    let all = at(Probing::ALL);
+    let full = all.probes().unwrap().clone();
+    assert!(full.force.iter().chain(&full.gradient).chain(&full.emission).all(|v| !v.is_empty()));
+    for parts in [Probing::FORCE, Probing { force: false, gradient: true, emission: false }, Probing { force: false, gradient: false, emission: true }, Probing { force: false, gradient: true, emission: true }] {
+        let node = at(parts);
+        assert_eq!(node.probing(), parts);
+        let p = node.probes().unwrap();
+        for (made, (got, want)) in [(parts.force, (&p.force[..], &full.force[..])), (parts.gradient, (&p.gradient[..], &full.gradient[..])), (parts.emission, (&p.emission[..], &full.emission[..]))] {
+            for (g, w) in got.iter().zip(want) {
+                if made {
+                    assert_eq!(g, w, "{parts:?}: a part made as with all");
+                } else {
+                    assert!(g.is_empty(), "{parts:?}: a part not asked is empty");
+                }
+            }
+        }
+        assert_eq!(node.generator(0), all.generator(0));
+        assert_eq!(node.decay(0), all.decay(0));
+    }
+    assert!(at(Probing::NONE).probes().is_none());
+}
+
+
+/// The table node's ΔG bound before the shared atoms (round 12, item 5): PGC 3D's model plan, per block the outside
+/// atoms' Frobenius norms summed with key zero (what `Residuals::of` took) and with a nonzero key (what it left out).
+/// Ignored: a look.
+#[test]
+#[ignore]
+fn model_residual_atoms_by_key() {
+    let (scene, atom, tweezer) = pgc3d();
+    let (model, _) = Model::build(scene, atom, tweezer, ground(), None, 3.0, &|_, _| 0.0).unwrap();
+    let plan = model.fold_plan();
+    let res = plan.residual_atoms();
+    for (x, norms) in res.blocks.iter().enumerate() {
+        let (mut zero, mut other, mut powers) = (0.0, 0.0, 0.0);
+        let (mut nz, mut no) = (0, 0);
+        for (i, &a) in res.atoms.iter().enumerate() {
+            let at = &plan.atoms.atoms[a];
+            let rest = plan.atoms.rest[at.factor as usize].abs();
+            let w = (1.0 + rest) * norms[i];
+            match at.kind {
+                crate::fold::AtomKind::Outside { .. } if at.key.iter().all(|&c| c == 0) => {
+                    zero += w;
+                    nz += 1;
+                }
+                crate::fold::AtomKind::Outside { .. } => {
+                    other += w;
+                    no += 1;
+                }
+                _ => powers += norms[i],
+            }
+        }
+        eprintln!("RESIDUAL block {x} (d {}): key zero {nz} atoms Σ(1+|rest|)‖O‖ {zero:.3e}; nonzero key {no} atoms {other:.3e}; powers Σ‖T_j‖ {powers:.3e}", plan.blocks[x].states.len());
     }
 }

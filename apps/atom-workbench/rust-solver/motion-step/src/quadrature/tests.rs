@@ -32,3 +32,14 @@ fn the_panels_integrate_an_oscillation_to_round_off() {
     let exact = 2.0 * (0.5 * nu * tau).sin() / (nu * tau);
     assert!((sum - exact).abs() < 1e-14);
 }
+
+#[test]
+fn the_tabled_rules_are_gauss_legendre_s_bit_for_bit() {
+    // T.report §5 R2: the bounded table holds every order made by Newton's iteration, the same rules; beyond, the
+    // rule read is gauss_legendre's own.
+    let table = tabled_rules();
+    assert_eq!(table.len(), TABLED);
+    for m in 1..=TABLED + 3 {
+        assert_eq!(rule(m), gauss_legendre(m), "{m}");
+    }
+}

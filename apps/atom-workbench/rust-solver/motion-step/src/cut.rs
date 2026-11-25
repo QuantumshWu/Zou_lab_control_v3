@@ -20,7 +20,8 @@
 use crate::picture::{Picture, Skip};
 use crate::quadrature::{fewest, fewest_interpolated};
 use motion_core::units::UNIT_ROUNDOFF;
-use motion_core::{gauss_legendre, Mat, Work, C64, COMPLEX, ELEMENTARY};
+use crate::quadrature::rule;
+use motion_core::{Mat, Work, C64, COMPLEX, ELEMENTARY};
 
 /// A cut: the groups of eigencomponents, their centres (rad/µs) and the envelopes' bandwidth bound (rad/µs).
 #[derive(Clone, Debug, PartialEq)]
@@ -96,7 +97,7 @@ pub(crate) fn bessels(kappa: f64, count: usize) -> Vec<f64> {
 /// w_k Σ_{l<S} (2l + 1) P_l(t_k) i^l j_l(κ). Exact for an envelope of degree < S. Work: S² (the Legendre values) + S
 /// Bessel terms.
 pub(crate) fn phase_weights(points: usize, kappa: f64) -> (Vec<C64>, Work) {
-    let rule = gauss_legendre(points);
+    let rule = rule(points);
     let j = bessels(kappa, points);
     let il = [C64::ONE, C64::I, -C64::ONE, -C64::I];
     let mut out = Vec::with_capacity(points);
@@ -117,10 +118,35 @@ pub(crate) fn phase_weights(points: usize, kappa: f64) -> (Vec<C64>, Work) {
     (out, Work((4 * points * points + 8 * points) as f64))
 }
 
+/// The cut as last weighed, carried to the next stretch (`14_step.md` §3 "选切"; T.report l.186: the ground
+/// cluster's cut is set by its eigencomponents' structure, kept from the step before and weighed again where the cost
+/// moves): the flat rule's count and the reaching components' count it was weighed at, and the groups chosen (0: the
+/// flat rule). Reader: the next stretch's `choose`, through `State::cut`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Weighed {
+    pub flat: usize,
+    pub reach: usize,
+    pub groups: usize,
+}
+
+/// The search's counted price before it is made: the metric V†V (n³ `COMPLEX`), the reaching components (3n²) and per
+/// group count tried, at most n − 1, the others' assignment (n²), the exactness check (n²(2 + 4T), T the terms) and
+/// the envelopes' rule on one panel and the next (2 × 8(2 `ELEMENTARY` + 12)) -- the counts `choose` adds as it goes.
+fn search_price(n: usize, terms: usize) -> f64 {
+    let n2 = (n * n) as f64;
+    COMPLEX * n2 * n as f64 + 3.0 * n2 + n.saturating_sub(1) as f64 * (n2 * (3 + 4 * terms) as f64 + 16.0 * (2.0 * ELEMENTARY + 12.0))
+}
+
 /// The cut of a skip over [a, b] by cost (module documentation). Inputs: the step's picture and skip, the
-/// components' amplitude bounds and the forms' bound (`Picture::envelope`, `form_bound`), the flat rule's bandwidth
-/// and cost (points × `point_work`), the extra work a point and pair costs (`pair_work`), the polynomial degree of the
-/// envelopes. Returns the cheapest cut where it is exact and beats the flat rule, else none. Work: the search's.
+/// components' amplitude bounds and the forms' bound (`Picture::envelope`, `form_bound`), the flat rule's count and
+/// bandwidth, the fixed work a point costs (`point_work`) and the extra work a point and pair of groups costs
+/// (`pair_work`), the polynomial degree of the envelopes, and the cut weighed last (`carried`). The search is made only
+/// where the flat rule exceeds the least any cut can cost -- `fewest_interpolated`'s floor of degree + 2 points, each
+/// with at least two groups' four pairs -- by more than the search's price (`search_price`). Where the carried weighing
+/// was made at the same flat count and reaching count, its choice stands: the flat rule at once, or its group count
+/// alone built and checked (exact and cheaper than the flat rule), else the whole search. Returns the cheapest exact
+/// cut that beats the flat rule, else none, and the weighing to carry (none where nothing was weighed). Work: the
+/// search's, counted.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn choose(
     picture: &Picture,
@@ -132,19 +158,20 @@ pub(crate) fn choose(
     point_work: f64,
     pair_work: f64,
     degree: usize,
-) -> (Option<Cut>, Work) {
+    carried: Option<Weighed>,
+) -> (Option<Cut>, Option<Weighed>, Work) {
     let (n, tau) = (picture.n, picture.tau);
     let width = (b - skip.a) * tau;
     let mut work = 0.0;
     let flat_cost = flat.0 as f64 * point_work;
-    // The least any cut can cost: a point a panel at the fixed work; the search's price, a sort and a rule per count.
-    let search = (n as f64).max(1.0) * (n as f64 + 8.0 * (2.0 * ELEMENTARY + 12.0));
-    if flat_cost - point_work <= search {
-        return (None, Work(4.0));
+    let active = picture.terms.iter().filter(|t| t.coefficients.iter().any(|c| c.is_some())).count();
+    let least_cut = (degree + 2) as f64 * (point_work + 4.0 * pair_work);
+    if flat_cost - least_cut <= search_price(n, active) {
+        return (None, None, Work(8.0));
     }
     let largest = amplitudes.iter().copied().fold(0.0, f64::max);
     if largest == 0.0 {
-        return (None, Work(4.0));
+        return (None, None, Work(8.0));
     }
     // The reaching components, by Re λ.
     let size: f64 = (0..n).map(|p| (0..n).map(|q| bound[p * n + q] * amplitudes[p] * amplitudes[q]).sum::<f64>()).sum();
@@ -152,7 +179,11 @@ pub(crate) fn choose(
     reach.sort_by(|&p, &q| picture.lambda[p].re.total_cmp(&picture.lambda[q].re));
     work += (n * n * 3) as f64;
     if reach.len() < 2 {
-        return (None, Work(work));
+        return (None, None, Work(work));
+    }
+    let carried = carried.filter(|c| c.flat == flat.0 && c.reach == reach.len());
+    if carried.is_some_and(|c| c.groups == 0) {
+        return (None, carried, Work(work));
     }
     let (metric, w) = Mat::adjoint_mul(&picture.right, &picture.right);
     work += w.0;
@@ -161,8 +192,8 @@ pub(crate) fn choose(
     // Gaps between neighbours, widest first.
     let mut gaps: Vec<(f64, usize)> = (1..reach.len()).map(|i| (picture.lambda[reach[i]].re - picture.lambda[reach[i - 1]].re, i)).collect();
     gaps.sort_by(|x, y| y.0.total_cmp(&x.0));
-    let mut best: Option<(f64, Cut)> = None;
-    for g in 2..=reach.len() {
+    // The cut of g groups at the g − 1 widest gaps, where it is exact: its cost and itself.
+    let candidate = |g: usize, work: &mut f64| -> Option<(f64, Cut)> {
         let mut at: Vec<usize> = gaps[..g - 1].iter().map(|x| x.1).collect();
         at.sort_unstable();
         let mut groups: Vec<Vec<usize>> = Vec::with_capacity(g);
@@ -181,6 +212,7 @@ pub(crate) fn choose(
                 .expect("a group");
             groups[near].push(p);
         }
+        *work += (n * n) as f64;
         let group_of = {
             let mut v = vec![0usize; n];
             for (k, gr) in groups.iter().enumerate() {
@@ -223,9 +255,9 @@ pub(crate) fn choose(
                 }
             }
         }
-        work += (n * n * (2 + 4 * picture.terms.len())) as f64;
+        *work += (n * n * (2 + 4 * picture.terms.len())) as f64;
         if !exact {
-            continue;
+            return None;
         }
         // The envelopes' bandwidth: a pair's is its two groups' spreads (with the decays), every pair's at most twice
         // the widest.
@@ -246,15 +278,31 @@ pub(crate) fn choose(
             panels += 1;
             points = m(panels);
         }
-        work += 8.0 * (2.0 * ELEMENTARY + 12.0) * (panels + 1) as f64;
+        *work += 8.0 * (2.0 * ELEMENTARY + 12.0) * (panels + 1) as f64;
         let cost = (panels * points) as f64 * per_point;
-        if best.as_ref().is_none_or(|(c, _)| cost < *c) {
-            best = Some((cost, Cut { groups, centres, envelope, panels, points }));
+        Some((cost, Cut { groups, centres, envelope, panels, points }))
+    };
+    if let Some(c) = carried {
+        if c.groups <= reach.len() {
+            if let Some((cost, cut)) = candidate(c.groups, &mut work) {
+                if cost < flat_cost {
+                    return (Some(cut), Some(c), Work(work));
+                }
+            }
         }
     }
+    let mut best: Option<(f64, usize, Cut)> = None;
+    for g in 2..=reach.len() {
+        if let Some((cost, cut)) = candidate(g, &mut work) {
+            if best.as_ref().is_none_or(|(c, _, _)| cost < *c) {
+                best = Some((cost, g, cut));
+            }
+        }
+    }
+    let weighed = |groups: usize| Some(Weighed { flat: flat.0, reach: reach.len(), groups });
     match best {
-        Some((cost, cut)) if cost + search < flat_cost => (Some(cut), Work(work)),
-        _ => (None, Work(work)),
+        Some((cost, g, cut)) if cost + search_price(n, active) < flat_cost => (Some(cut), weighed(g), Work(work)),
+        _ => (None, weighed(0), Work(work)),
     }
 }
 

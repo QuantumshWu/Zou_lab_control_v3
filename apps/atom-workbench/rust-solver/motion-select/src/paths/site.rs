@@ -65,11 +65,11 @@ pub(crate) struct Making<'a> {
 
 /// The making of a scanned node (spec 16 §9.9): every variant reads its rows there (the lift) and the value variant its
 /// force and D_loc for the temperature (the probes).
-pub(crate) const READ: NodeMaking = NodeMaking { lift: true, probes: true };
+pub(crate) const READ: NodeMaking = NodeMaking { lift: true, probes: motion_model::Probing::ALL };
 
 /// The making of a node nothing reads on (the cut's pre-scan, a rescan's bridge, a landing made again): no lift, no
 /// probes.
-pub(crate) const BARE: NodeMaking = NodeMaking { lift: false, probes: false };
+pub(crate) const BARE: NodeMaking = NodeMaking { lift: false, probes: motion_model::Probing::NONE };
 
 /// The shown rows' lift (32 × n): P's state p its own row e_p, Q's state q the node's lift row (`Node::lift`, n_Q × n),
 /// none where the node holds no lift. Work: none counted (copies).
@@ -244,16 +244,17 @@ impl Site {
 
 /// The first k ground-like pairs by |μ| ascending (spec §4.3), ascending by place. Work: none counted.
 pub(crate) fn slow_set(sector: &Sector, k: usize) -> Vec<usize> {
-    let (order, _) = ground_order(sector);
+    let (order, _) = ground_order(&sector.mu, &sector.ground_like);
     let mut p: Vec<usize> = order[..k.min(order.len())].to_vec();
     p.sort_unstable();
     p
 }
 
-/// The ground-like pairs sorted by |μ| ascending and their |μ|. Work: none counted.
-pub(crate) fn ground_order(sector: &Sector) -> (Vec<usize>, Vec<f64>) {
-    let abs: Vec<f64> = sector.mu.iter().map(|m| m.abs()).collect();
-    let mut order: Vec<usize> = (0..sector.dimension).filter(|&i| sector.ground_like[i]).collect();
+/// The ground-like places (of μ `mu`, ground-like where `ground_like`) sorted by |μ| ascending and their |μ|. Work:
+/// none counted.
+pub(crate) fn ground_order(mu: &[C64], ground_like: &[bool]) -> (Vec<usize>, Vec<f64>) {
+    let abs: Vec<f64> = mu.iter().map(|m| m.abs()).collect();
+    let mut order: Vec<usize> = (0..mu.len()).filter(|&i| ground_like[i]).collect();
     order.sort_by(|&a, &b| abs[a].total_cmp(&abs[b]).then(a.cmp(&b)));
     let moduli = order.iter().map(|&i| abs[i]).collect();
     (order, moduli)

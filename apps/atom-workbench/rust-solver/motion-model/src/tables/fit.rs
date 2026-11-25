@@ -46,36 +46,31 @@ impl Residuals {
     pub(crate) fn of(plan: &FoldPlan, kinematics: &super::Kinematics) -> (Residuals, Work) {
         use crate::fold::AtomKind;
         let mut out = Residuals { delta_g: vec![[0.0; 2]; plan.blocks.len()], gradient: vec![0.0; plan.blocks.len()], delta_e: vec![[0.0; 2]; plan.k.len()] };
+        // ΔG's atoms and norms, the one implementation the point fold reads too (`FoldPlan::residual_atoms`): every
+        // outside atom of any key, every Doppler power j ≥ 1.
+        let residual = plan.residual_atoms();
         let mut work = 0usize;
-        for atom in &plan.atoms.atoms {
+        for (i, &a) in residual.atoms.iter().enumerate() {
+            let atom = &plan.atoms.atoms[a];
             let (size, grad, with_s) = match atom.kind {
-                AtomKind::Outside { left, right } if atom.key.iter().all(|&c| c == 0) => {
+                AtomKind::Outside { left, right } => {
                     let rest = plan.atoms.rest.get(atom.factor as usize).map_or(1.0, |x| x.abs());
                     (1.0 + rest, kinematics.product_gradient(&[left as usize, right as usize]), false)
                 }
-                AtomKind::Intensity { power } if power >= 1 => {
+                AtomKind::Intensity { power } => {
                     let c = kinematics.coefficient(power as usize);
                     (c, c * kinematics.intensity_gradient(), true)
                 }
                 _ => continue,
             };
-            let scale = atom.scale.abs();
-            for (x, blk) in plan.blocks.iter().enumerate() {
-                let f2: f64 = atom
-                    .matrix
-                    .iter()
-                    .filter(|(i, j, _)| blk.states.contains(&(*i as usize)) && blk.states.contains(&(*j as usize)))
-                    .map(|(_, _, v)| v.norm_sqr())
-                    .sum();
-                let n = scale * f2.sqrt();
-                out.delta_g[x][usize::from(with_s)] += size * n;
-                out.gradient[x] += grad * n;
-                work += atom.matrix.len();
+            for (x, norms) in residual.blocks.iter().enumerate() {
+                out.delta_g[x][usize::from(with_s)] += size * norms[i];
+                out.gradient[x] += grad * norms[i];
             }
-            for (a, &state) in plan.k.iter().enumerate() {
-                let d: f64 = atom.matrix.iter().filter(|(i, j, _)| *i as usize == state && *j as usize == state).map(|(_, _, v)| v.abs()).sum();
-                out.delta_e[a][usize::from(with_s)] += size * scale * d;
+            for (k, diag) in residual.diagonal.iter().enumerate() {
+                out.delta_e[k][usize::from(with_s)] += size * diag[i];
             }
+            work += atom.matrix.len();
         }
         (out, Work(4.0 * work as f64))
     }
