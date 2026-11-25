@@ -141,7 +141,8 @@ fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution, String> {
         outbox.stage(Stage::Select);
     }
     outbox.stage(Stage::Model);
-    let (setup, _) = Setup::of(request)?;
+    let (setup, w) = Setup::of(request)?;
+    record.stage_work.push(("场景".into(), w.0));
     record.dipole_residual = setup.atom.dipole_residual;
     record.clusters = setup.atom.clusters.iter().map(|c| c.states.clone()).collect();
     let chain = Chain::of(&setup.atom);
@@ -166,7 +167,7 @@ fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution, String> {
 
     // The scout, up the structural chain where G runs away at every start (`17_select.md` §1).
     let t0 = Instant::now();
-    let (mut scouted, _) = loop {
+    let (mut scouted, scout_work) = loop {
         let scouted = scout::scout(&runner, &scout_model, &ladder, &mut outbox)?;
         if scout::ran_away(&scouted.0.runs) && level + 1 < chain.models.len() {
             level += 1;
@@ -178,6 +179,7 @@ fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution, String> {
     };
     refuse_if_all_failed(&scouted.runs, &schedule)?;
     record.stage_times_ms.push(("侦察".into(), ms(t0)));
+    record.stage_work.push(("侦察".into(), scout_work.0));
     let walked = samples(rms_kappa(scouted.runs.iter().flat_map(|(_, o)| o.readings.iter().filter(|r| r.held).map(|r| &r.kappa))));
     let chain = Chain { models: chain.models[level..].to_vec() };
 
@@ -192,7 +194,9 @@ fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution, String> {
             _ => {
                 outbox.restage(Stage::Select);
                 let candidate = |p: &Retained| build(p, &walked, None);
-                select(&mut scouted, &chain, &exclude, &candidate, &mut top_up, &mut scout_walks, &floors)?.0
+                let (choice, w) = select(&mut scouted, &chain, &exclude, &candidate, &mut top_up, &mut scout_walks, &floors)?;
+                record.stage_work.push(("选态".into(), w.0));
+                choice
             }
         };
         record.stage_times_ms.push(("选态".into(), ms(t1)));
@@ -204,10 +208,14 @@ fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution, String> {
             build(&choice.p, &walked, Some(&errors))?
         };
         let t2 = Instant::now();
-        let (settled, _) = pilot::pilot(&runner, &model, &ladder, &scouted, &choice, &mut outbox)?;
+        let (settled, w) = pilot::pilot(&runner, &model, &ladder, &scouted, &choice, &mut outbox)?;
         record.stage_times_ms.push(("先导".into(), ms(t2)));
+        record.stage_work.push(("先导".into(), w.0));
         let pilot_walks = walks::Replays { runner: &runner, model: &model, ladder: &ladder };
-        let (rechecked, _) = recheck(&choice, &settled.runs, &pilot_walks)?;
+        let (rechecked, w) = recheck(&choice, &settled.runs, &pilot_walks)?;
+        if rechecked.done {
+            record.stage_work.push(("复判".into(), w.0));
+        }
         if rechecked.done {
             record.recheck = Some((rechecked.before.clone(), rechecked.after.clone()));
             if rechecked.judgement != Judgement::Complete {
@@ -240,12 +248,13 @@ fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution, String> {
     assembly.notes = notes(&record);
 
     let t3 = Instant::now();
-    let (run, _) = product::product(&runner, &model, &settled, &choice, &assembly, &mut outbox)?;
+    let (run, w) = product::product(&runner, &model, &settled, &choice, &assembly, &mut outbox)?;
     refuse_if_all_failed(&run.runs, &schedule)?;
     if let Some(event) = failures(&run.runs) {
         assembly.record.events.push(event);
     }
     assembly.record.stage_times_ms.push(("正式运行".into(), ms(t3)));
+    assembly.record.stage_work.push(("正式运行".into(), w.0));
     assembly.notes = notes(&assembly.record);
     let mut solution = assemble(&setup, &schedule, &assembly, &run.runs, &run.outputs, &run.ledger, settled.tau);
     solution.method = format!("{}；{} 条轨迹", solution.method, solution.trajectories);

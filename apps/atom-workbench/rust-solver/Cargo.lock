@@ -6,8 +6,11 @@ version = 4
 name = "atom-lindblad"
 version = "0.1.0"
 dependencies = [
- "atom-motion",
  "atom-population-core",
+ "motion-atom",
+ "motion-core",
+ "motion-solve",
+ "motion-stats",
  "rayon",
  "serde",
  "serde_json",

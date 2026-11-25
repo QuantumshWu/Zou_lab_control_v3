@@ -392,7 +392,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
     let mut groups = SCOUT_GROUPS;
     let mut settled: Vec<(f64, Settled)> = Vec::new();
     loop {
-        outbox.stage(Stage::Pilot { rung });
+        outbox.stage(Stage::Pilot { rung, tau: ladder.rungs[rung] });
         let tau = ladder.rungs[rung];
         let fine = level_runs(tau, groups, &mut work, &mut made, outbox);
         let coarse = level_runs(2.0 * tau, groups, &mut work, &mut made, outbox);

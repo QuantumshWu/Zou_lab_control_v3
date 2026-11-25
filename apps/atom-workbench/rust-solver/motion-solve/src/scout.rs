@@ -138,7 +138,7 @@ pub(crate) fn loss_time(outcome: &Outcome) -> Option<f64> {
 /// trajectories', counted.
 pub(crate) fn scout(runner: &Runner, model: &Model, ladder: &Ladder, outbox: &mut Outbox) -> Result<(Scouted, Work), String> {
     let rung = ladder.first;
-    outbox.stage(Stage::Scout { rung });
+    outbox.stage(Stage::Scout { rung, tau: ladder.rungs[rung] });
     let tau = ladder.rungs[rung];
     let numbers = scout_numbers();
     let assembly = Assembly { method: "侦察中".into(), ..Assembly::default() };
