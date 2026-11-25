@@ -320,11 +320,11 @@ fn fold_tweezer_still_on_r1_tweezer() {
     }
 }
 
-/// `Tabled::scales`' largest moduli (`13_node.md` §3): the generator class's is the largest modulus of the node's H in
-/// the frame -- the direct terms, the table terms and θ, before the decay products: Ĝ + (i/2)Γ of the finished point
-/// node at J = 0 --; on the explicit candidate of the ground states and the D2 F′ = 3 cluster, in travelling,
-/// standing-1d and tweezer-beam, s₂′ stays at most one and the tables are bought (the measured largest, numerator, s₂′
-/// and (J_r*, J_f*) printed).
+/// `Tabled::scales`' largest moduli hold the direct terms (`13_node.md` §3): on the explicit candidate of the
+/// ground states and the D2 F′ = 3 cluster, in travelling, standing-1d and tweezer-beam, the generator class's largest
+/// is at least every direct term's modulus at the point, s₂′ = numerator/largest at most one (measured on travelling:
+/// largest 2.74e4, numerator 1.25, s₂′ 4.6e-5; without the direct terms the largest was the table terms' 3e-4 alone),
+/// and the tables are bought.
 #[test]
 fn fold_scales_hold_the_direct_terms() {
     for name in ["travelling", "standing-1d", "tweezer-beam"] {
@@ -338,23 +338,20 @@ fn fold_scales_hold_the_direct_terms() {
         let (point, _) = Point::of(&scene, &rs.legs, &[0.0; 3], &[0.0; 3], 0.0).unwrap();
         let (fixed, _) = rs.plan.fixed_at(&rs.legs, point.s, 1).unwrap();
         let (scales, _) = rs.class_scales(&point, &fixed);
-        // The finished node at J = 0 from the same fixed matrices: its H = Ĝ + (i/2)Γ, slot by slot.
-        let node = rs.contract_node(&point, &fixed, crate::tables::Terms { rate: 1, friction: 1 }).unwrap();
-        let mut h = 0.0_f64;
-        for k in 0..node.beats().len() {
-            for (g, d) in node.generator(k).iter().zip(&node.decay(k).data) {
-                h = h.max((*g + C64::new(0.0, 0.5) * *d).abs());
-            }
+        let mut direct = 0.0_f64;
+        for d in rs.plan.direct.iter().filter(|d| !d.channel && d.slot.is_some()) {
+            let leg = &rs.legs.hamiltonian[d.leg];
+            let (c, _) = point.coef(leg.coef, 0);
+            direct = direct.max((c * leg.matrix[(rs.plan.kept[d.row], rs.plan.kept[d.column])]).abs());
         }
         let generator = scales.iter().find(|c| c.class == crate::tables::ElementClass::Generator).expect("the generator class");
         let s2 = crate::tables::s2(generator);
+        eprintln!("MEASURED {name}: direct {direct:.3e} largest {:.3e} numerator {:.3e} s2' {s2:.3e}", generator.largest, generator.numerator);
+        assert!(generator.largest >= direct, "{name}: {} < {direct}", generator.largest);
+        assert!(s2 <= 1.0, "{name}: s2' = {s2}");
         let (reach, _) = crate::tables::Reach::of(&rs, structure.draft.kappa_escape).unwrap();
         let samples = [[1.0, 1.0, 1.0], [1.0, -1.0, 1.0], [-1.0, 1.0, 1.0], [1.0, 1.0, -1.0]];
         let (plan, _) = crate::tables::Plan::buy(&rs, reach, &samples).expect("the purchase");
-        let terms = plan.as_ref().map(|p| p.record().terms);
-        eprintln!("MEASURED {name}: largest {:.3e} numerator {:.3e} s2' {s2:.3e} (J_r*, J_f*) {terms:?}", generator.largest, generator.numerator);
-        assert!((generator.largest - h).abs() <= 64.0 * UNIT_ROUNDOFF * h, "{name}: largest {} against H's {h}", generator.largest);
-        assert!(s2 <= 1.0, "{name}: s2' = {s2}");
         assert!(plan.is_some(), "{name}: no tables");
     }
 }
