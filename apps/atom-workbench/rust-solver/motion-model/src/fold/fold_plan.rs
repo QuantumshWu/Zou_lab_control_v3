@@ -78,19 +78,24 @@ pub struct Atoms {
     /// E_s of the request and F_e = ν (rad/µs), for the photon frequencies (`photon_frequency`).
     pub energies: Vec<f64>,
     pub carrier: f64,
+    /// The tweezer's co-rotating key (δ_tw = its Doppler shift), its powers' sizes [T, Λ] per j, r_tw and J_tw (B3).
+    pub tweezer_key: Vec<i32>,
+    pub power_sizes: [Vec<f64>; 2],
+    pub radius: f64,
+    pub terms: usize,
 }
 
 impl Atoms {
     /// No atom (a test's hand-made plan).
     pub fn empty() -> Atoms {
         let zero = Mat { rows: 0, cols: 0, data: Vec::new() };
-        Atoms { atoms: Vec::new(), factors: 1, coefficients: 1, factor_kinds: vec![Factor::One], rest: vec![C64::ONE], generator: [zero.clone(), zero], energies: Vec::new(), carrier: 0.0 }
+        Atoms { atoms: Vec::new(), factors: 1, coefficients: 1, factor_kinds: vec![Factor::One], rest: vec![C64::ONE], generator: [zero.clone(), zero], energies: Vec::new(), carrier: 0.0, tweezer_key: Vec::new(), power_sizes: [vec![1.0], vec![1.0]], radius: 0.0, terms: 1 }
     }
 
     /// B5 (§5.5). Precondition: the input side's zero tier judged (§2); `tweezer` with its j ≥ 1 part (B3).
     /// Guarantee: Σ_atoms factor × coefficient × matrix is the whole H and every channel, element by element.
-    pub fn of(scene: &Scene, atom: &Atom, tweezer: &Tweezer, frame: &Frame) -> Arc<Atoms> {
-        Arc::new(Atoms::build(scene, atom, tweezer, frame))
+    pub fn of(scene: &Scene, atom: &Atom, tweezer: &Tweezer, frame: &Frame, terms: usize) -> Arc<Atoms> {
+        Arc::new(Atoms::build(scene, atom, tweezer, frame, terms))
     }
 }
 

@@ -75,7 +75,10 @@ fn fold_path(
     per_step: f64,
 ) -> Result<(Arc<FoldPlan>, Arc<NodeLayout>, Work), String> {
     let mut work = Work::default();
-    let atoms: Arc<Atoms> = Atoms::of(scene, atom, tweezer, frame);
+    // B2–B3: δ_max from the kinematics, J_tw from the tweezer's powers.
+    let kinematics = crate::tables::Kinematics::of(scene, reach.kappa_escape);
+    let terms = tweezer.powers(kinematics.delta_max)?;
+    let atoms: Arc<Atoms> = Atoms::of(scene, atom, tweezer, frame, terms);
     let blocks: Blocks = FoldPlan::blocks(&atoms, frame, p);
     let absorbed = scene.light().field.beams().iter().map(|b| b.wave_number).fold(0.0, f64::max);
     // The structure point's node work of a plan: trap centre, at rest, t = 0.

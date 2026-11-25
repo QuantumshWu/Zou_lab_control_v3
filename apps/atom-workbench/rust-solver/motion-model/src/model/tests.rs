@@ -246,6 +246,7 @@ fn model_pgc3d_fold_path() {
     let (model, _) = Model::build(scene, atom, tweezer, ground(), None, 3.0, &|_, _, _| 0.0).unwrap();
     let plan = model.fold_plan();
     eprintln!("PATH build {:.2} s; blocks {:?}; elements per order {}; segments {}; slots {}", t.elapsed().as_secs_f64(), plan.blocks.iter().map(|b| (b.states.len(), b.part, b.of_q)).collect::<Vec<_>>(), plan.elements_per_order(), plan.segments.len(), model.layout().beats.len());
+    eprintln!("PATH J_tw {} (coefficients {}), r_tw {:.3e}", plan.atoms.terms, plan.atoms.coefficients, plan.atoms.radius);
     let (r, kappa) = ([0.05, 0.01, -0.02], [1.0, -1.0, 0.5]);
     let making = crate::node::flat::Making { lift: false };
     drop(model.point_node_flat(r, kappa, 0.0, making).unwrap());

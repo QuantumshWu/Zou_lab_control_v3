@@ -35,7 +35,17 @@ pub(crate) struct Unit {
     /// The bound Σ_c ‖H⁽ᶜ⁾‖²·max_a ‖R(E_a ± f_c)²‖ of T's change per unit Doppler shift (rad/µs per rad/µs): the
     /// tweezer pair's Doppler dependence the s axis leaves to ΔG (`13_node.md` §2.2).
     pub doppler_slope: f64,
+    /// The Doppler powers (spec 12 §5.2, B3; the prototype's `ORDERS`, impl-n model/rs.rs l.44–47, l.751–754): T_j and
+    /// Λ^tw_{â,j} for j = 1 … POWERS − 1, the j-th of (z − w_c)⁻¹ = Σ_j w_c^j R^{j+1}, w_c = s_c·δ (s_c the sign of the
+    /// component's tweezer coordinate, δ = w(c_tw) the co-rotating key's Doppler shift at the point).
+    pub pair_powers: Vec<Mat>,
+    pub channel_powers: Vec<[Mat; 3]>,
+    /// r_tw = max over the folded columns of max_i |1/(z − λ_i)| (µs/rad): the series' radius is 1/r_tw.
+    pub radius: f64,
 }
+
+/// The Doppler powers the unit fold makes (j < POWERS); B3 keeps the first J_tw of them.
+pub(crate) const POWERS: usize = 8;
 
 /// The input side's zero rule on a coupling element (spec §2): the first-order amplitude
 /// |M_ij|/|E_i − E_j − f + i(Γ_i + Γ_j)/2| within the format's rounding is zero (`structure::zero` at one operation,
@@ -123,7 +133,9 @@ impl Unit {
         // polarizations' and the paths' cancellations) are the elements within γ_K of it (`structure::zero`).
         let mut a_scale = vec![0.0_f64; STATES * STATES];
         let mut slope = 0.0_f64;
-        for (h, f) in [(&x, f_co), (&xh, -f_co), (&r, f_counter), (&rh, -f_counter)] {
+        let mut powers: Vec<Mat> = (1..POWERS).map(|_| zeros(STATES, STATES)).collect();
+        let mut radius = 0.0_f64;
+        for (h, f, sign) in [(&x, f_co, 1.0), (&xh, -f_co, -1.0), (&r, f_counter, -1.0), (&rh, -f_counter, 1.0)] {
             if !nonzero(h) {
                 continue;
             }
@@ -143,6 +155,21 @@ impl Unit {
                 for i in 0..STATES {
                     a[(i, col)] += out[i];
                 }
+                radius = radius.max(rho.iter().map(|z| z.abs()).fold(0.0, f64::max));
+                let mut rho_j = rho.clone();
+                for j in 1..POWERS {
+                    for (r, base) in rho_j.iter_mut().zip(&rho) {
+                        *r *= *base;
+                    }
+                    let (m, w) = resolve(&spectrum, &rho_j, &v);
+                    work += w;
+                    let (out, w) = hd.apply(&m);
+                    work += w;
+                    let s = sign_power(sign, j);
+                    for i in 0..STATES {
+                        powers[j - 1][(i, col)] += out[i].scale(s);
+                    }
+                }
                 let (rm, w) = resolvent_moduli(&spectrum.eig.right, &spectrum.eig.left, &rho);
                 work += w;
                 add_scale(&mut a_scale, col, &moduli_rows(&hd), &rm, &v);
@@ -152,6 +179,15 @@ impl Unit {
             work += w;
             slope += hn * hn * largest_r2 * spectrum.eig.kappa2;
         }
+        // T_j = ½(A_j + A_j†), an element zero where T_0's is (the selection rules are the same at every power).
+        let pair_powers: Vec<Mat> = powers
+            .iter()
+            .map(|aj| {
+                let h = aj.adjoint();
+                from_fn(STATES, STATES, |i, j| if a_scale[i * STATES + j] == 0.0 { C64::ZERO } else { (aj[(i, j)] + h[(i, j)]) * 0.5 })
+            })
+            .collect();
+        let mut channel_power: Vec<[Mat; 3]> = (1..POWERS).map(|_| std::array::from_fn(|_| zeros(STATES, STATES))).collect();
         let ah = a.adjoint();
         let terms = 2 * STATES + 3;
         let pair = from_fn(STATES, STATES, |i, j| {
@@ -182,6 +218,19 @@ impl Unit {
                 for i in 0..GROUND {
                     channels[axis][(i, col)] += out[i];
                 }
+                let mut rho_j = rho.clone();
+                for j in 1..POWERS {
+                    for (r, base) in rho_j.iter_mut().zip(&rho) {
+                        *r *= *base;
+                    }
+                    let (m, w) = resolve(&spectrum, &rho_j, &v);
+                    work += w;
+                    let (out, w) = l.apply(&m);
+                    work += w;
+                    for i in 0..GROUND {
+                        channel_power[j - 1][axis][(i, col)] += out[i];
+                    }
+                }
                 let (rm, w) = resolvent_moduli(&spectrum.eig.right, &spectrum.eig.left, &rho);
                 work += w;
                 add_scale(&mut channel_scales[axis], col, &moduli_rows(&l), &rm, &v);
@@ -197,6 +246,25 @@ impl Unit {
                 let (vu, w) = spectrum.eig.right.adjoint().apply(&u);
                 work += w;
                 let scaled: Vec<C64> = vu.iter().zip(&spectrum.eig.values).map(|(&x, &l)| times(x, C64::ONE / (z - l.conj()))).collect();
+                // Its powers: the counter-rotating component's shift −δ, (z − G₀†)^{−(j+1)} with the sign (−1)^j.
+                for j in 1..POWERS {
+                    let sc: Vec<C64> = vu.iter().zip(&spectrum.eig.values).map(|(&x, &l)| {
+                        let r = C64::ONE / (z - l.conj());
+                        let mut p = r;
+                        for _ in 0..j {
+                            p = p * r;
+                        }
+                        times(x, p)
+                    }).collect();
+                    let (y, w) = spectrum.eig.left.adjoint().apply(&sc);
+                    work += w;
+                    let (out, w) = l.apply(&y);
+                    work += w;
+                    let s = sign_power(-1.0, j);
+                    for a in 0..GROUND {
+                        channel_power[j - 1][axis][(b, a)] += out[a].conj().scale(s);
+                    }
+                }
                 work += Work((DIVISION + 2.0 * COMPLEX) * STATES as f64);
                 let (y, w) = spectrum.eig.left.adjoint().apply(&scaled);
                 work += w;
@@ -251,6 +319,9 @@ impl Unit {
             channels,
             decay,
             doppler_slope: slope,
+            pair_powers,
+            channel_powers: channel_power,
+            radius,
         };
         Ok((unit, work))
     }
@@ -259,6 +330,11 @@ impl Unit {
     pub(crate) fn still(&self) -> Depths {
         Depths(std::array::from_fn(|g| self.pair[(g, g)].re))
     }
+}
+
+/// s^j for s = ±1.
+fn sign_power(s: f64, j: usize) -> f64 {
+    if s < 0.0 && j % 2 == 1 { -1.0 } else { 1.0 }
 }
 
 /// |M| elementwise, row-major.

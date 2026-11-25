@@ -371,7 +371,7 @@ fn fold_plan_pgc3d_counts() {
     let request = motion_atom::Request::from_native(&line).unwrap();
     let (scene, atom, tweezer, frame) = setup_request(request);
     let t = std::time::Instant::now();
-    let atoms = crate::fold::Atoms::of(&scene, &atom, &tweezer, &frame);
+    let atoms = crate::fold::Atoms::of(&scene, &atom, &tweezer, &frame, 1);
     let blocks = crate::fold::FoldPlan::blocks(&atoms, &frame, &ground());
     let reach = crate::tables::Reach { kappa_escape: 0.0, boxes: Vec::new() };
     let (plan, _) = crate::fold::FoldPlan::draft(&scene, atoms.clone(), &frame, blocks, &reach);
@@ -402,7 +402,7 @@ fn fold_point_pgc3d_time() {
     }
     let request = motion_atom::Request::from_native(&line).unwrap();
     let (scene, atom, tweezer, frame) = setup_request(request);
-    let atoms = crate::fold::Atoms::of(&scene, &atom, &tweezer, &frame);
+    let atoms = crate::fold::Atoms::of(&scene, &atom, &tweezer, &frame, 1);
     let blocks = crate::fold::FoldPlan::blocks(&atoms, &frame, &ground());
     let reach = crate::tables::Reach { kappa_escape: 0.0, boxes: Vec::new() };
     let (plan, _) = crate::fold::FoldPlan::draft(&scene, atoms.clone(), &frame, blocks, &reach);

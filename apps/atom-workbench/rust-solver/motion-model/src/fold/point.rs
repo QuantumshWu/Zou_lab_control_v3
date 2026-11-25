@@ -112,7 +112,11 @@ impl Point {
         let s = a.norm_sqr();
         let grad_s = std::array::from_fn(|i| 2.0 * (a.conj() * g[i]).re);
         let members = plan.families.iter().map(|f| f.member_keys.iter().map(|k| -scene.doppler(k, &kappa)).collect()).collect();
-        let point = Point { r, kappa, t, s, grad_s, factors, coefficients: vec![1.0; atoms.coefficients.max(1)], members, tweezer_delta: 0.0, tweezer_terms: 0 };
+        // The tweezer's Doppler powers δ_tw^j, j < j_pt (spec §5.2); zero beyond.
+        let delta = if atoms.tweezer_key.is_empty() { 0.0 } else { scene.doppler(&atoms.tweezer_key, &kappa) };
+        let (j_pt, _) = super::truncation_of(&atoms.power_sizes, atoms.radius, atoms.terms, delta);
+        let coefficients: Vec<f64> = (0..atoms.coefficients.max(1)).map(|j| if j < j_pt { delta.powi(j as i32) } else { 0.0 }).collect();
+        let point = Point { r, kappa, t, s, grad_s, factors, coefficients, members, tweezer_delta: delta, tweezer_terms: j_pt as u32 };
         (point, work)
     }
 
@@ -591,7 +595,9 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
     work += node.finish_decay();
     stage(5, &mut clock, work, &mut last);
     // ---- N8: the deviation (the span's dropped share; the tweezer's truncation and x_W join with B3 and §5.10's ε_W)
-    node.deviation = [plan.dropped, plan.dropped];
+    let (_, tail) = super::truncation_of(&atoms.power_sizes, atoms.radius, atoms.terms, point.tweezer_delta);
+    let x = plan.dropped + tail[0] + tail[1];
+    node.deviation = [x, x];
     node.work = work;
     Ok(work)
 }
