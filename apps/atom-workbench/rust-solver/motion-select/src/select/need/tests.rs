@@ -23,9 +23,7 @@ fn runs() -> Vec<(Trajectory, Outcome)> {
                 jumps: 0,
                 photon_k2: 0.0,
                 fast_account: (0.0, 0.0),
-                least_intensity: 1.0,
-                walked_k2: [0.0; 3],
-                walked_nodes: 0,
+                walked: motion_model::Walked::default(),
             };
             (Trajectory { start, seed: 0, lattice: 1.0, end: 1.0, spacing: 1.0 }, o)
         })
