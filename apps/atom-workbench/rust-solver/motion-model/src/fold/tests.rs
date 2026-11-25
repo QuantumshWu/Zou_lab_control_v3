@@ -290,3 +290,33 @@ fn fold_point_gradient_holds_the_outside_forms_change() {
         }
     }
 }
+
+/// The app's own reference scene R1_TWEEZER (the default tweezer alone, `motion/refs/scenes`): `Tweezer::still` is
+/// finite, negative (a red tweezer lowers every ground state) and of the size of the two-level light shift
+/// |Ω|²/4Δ summed over the excited states, Σ_e |X_eg|²/(E_g + f − E_e) over the co- and counter-rotating terms.
+#[test]
+fn fold_tweezer_still_on_r1_tweezer() {
+    let line: serde_json::Value = serde_json::from_str(include_str!("../../../motion/refs/scenes/R1_TWEEZER.json")).unwrap();
+    let request = motion_atom::Request::from_native(&line).expect("R1_TWEEZER");
+    let (scene, atom, tweezer, _) = setup_request(request);
+    let still = tweezer.still();
+    let co = scene.couplings().iter().find(|c| c.beam == scene.light().trap_beam && !c.counter).unwrap();
+    let counter = scene.couplings().iter().find(|c| c.beam == scene.light().trap_beam && c.counter).unwrap();
+    for g in 0..GROUND {
+        assert!(still.0[g].is_finite(), "ground state {g}: {}", still.0[g]);
+        // The estimate: Σ_e |H_eg|²/(E_g + f − E_e) for both components (the decay negligible at the tweezer's
+        // detuning).
+        let mut estimate = 0.0;
+        for c in [co, counter] {
+            let f = scene.frequency(&c.frequency);
+            for e in GROUND..STATES {
+                let x = c.matrix[(e, g)];
+                if x != C64::ZERO {
+                    estimate += x.norm_sqr() / (atom.energies[g] + f - atom.energies[e]);
+                }
+            }
+        }
+        assert!(estimate < 0.0 && still.0[g] < 0.0, "{g}: {} against {estimate}", still.0[g]);
+        assert!((still.0[g] / estimate - 1.0).abs() < 1e-3, "{g}: {} against {estimate}", still.0[g]);
+    }
+}

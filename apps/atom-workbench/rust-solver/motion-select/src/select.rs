@@ -144,6 +144,10 @@ pub struct Choice {
     /// The run record of the selection (`20_ownership.md` §3; reader: the result's notes): every candidate judged,
     /// its verdict and its work W (none for a candidate not complete).
     pub record: Vec<(Candidate, Judgement, Work)>,
+    /// The candidates judged incomplete because their model, walk or short scout could not be made, each with the
+    /// reason (English; reader: the result's notes, through the run record's candidates). A candidate the
+    /// selection cannot make is its own verdict, not the solve's failure (`01_principles.md` §3.2).
+    pub failures: Vec<(Retained, String)>,
     /// What the recheck reads (none for a choice that needs none, e.g. the 32-state top).
     pub(crate) context: Option<Arc<Context>>,
 }
@@ -372,6 +376,7 @@ pub fn select(
         // In the nomination's order to the first complete; an undecided one stops the scan for the doubling (spec §4
         // steps 1–2).
         let mut record: Vec<(Candidate, Judgement, Work)> = Vec::new();
+        let mut failures: Vec<(Retained, String)> = Vec::new();
         let mut found: Option<(usize, Assessed)> = None;
         let mut undecided: Option<(usize, Assessed)> = None;
         let mut nodes_decide = false;
@@ -380,7 +385,14 @@ pub fn select(
         while next < nominations.len() {
             let k = next;
             next += 1;
-            let a = assess(&nominations[k], &mut work)?;
+            let a = match assess(&nominations[k], &mut work) {
+                Ok(a) => a,
+                Err(reason) => {
+                    record.push((nominations[k].clone(), Judgement::Incomplete, Work(0.0)));
+                    failures.push((nominations[k].p.clone(), reason));
+                    continue;
+                }
+            };
             judged_work += a.path_work;
             nodes_decide |= a.nodes;
             record.push((nominations[k].clone(), a.verdict, Work(0.0)));
@@ -438,7 +450,14 @@ pub fn select(
                 while next < nominations.len() {
                     let j = next;
                     next += 1;
-                    let b = assess(&nominations[j], &mut work)?;
+                    let b = match assess(&nominations[j], &mut work) {
+                        Ok(b) => b,
+                        Err(reason) => {
+                            record.push((nominations[j].clone(), Judgement::Incomplete, Work(0.0)));
+                            failures.push((nominations[j].p.clone(), reason));
+                            continue;
+                        }
+                    };
                     record.push((nominations[j].clone(), b.verdict, Work(0.0)));
                     if b.verdict == Judgement::Complete {
                         found = Some((j, b));
@@ -452,30 +471,62 @@ pub fn select(
         let mut chosen: Option<(usize, Assessed, f64)> = None;
         if let Some((k, a)) = found {
             let per_us = if nominations[k].p == scouted.p {
-                scouted.work_per_us.0
+                Ok(scouted.work_per_us.0)
             } else {
-                let (w_us, w) = walks.scout_cost(&a.model)?;
-                work += w;
-                w_us
+                walks.scout_cost(&a.model).map(|(w_us, w)| {
+                    work += w;
+                    w_us
+                })
             };
-            let w = work_of(&a.looks, per_us * run_length, false);
-            if let Some(r) = record.iter_mut().find(|r| r.0 == nominations[k]) {
-                r.2 = Work(w);
+            match per_us {
+                Ok(per_us) => {
+                    let w = work_of(&a.looks, per_us * run_length, false);
+                    if let Some(r) = record.iter_mut().find(|r| r.0 == nominations[k]) {
+                        r.2 = Work(w);
+                    }
+                    chosen = Some((k, a, w));
+                }
+                Err(reason) => {
+                    if let Some(r) = record.iter_mut().find(|r| r.0 == nominations[k]) {
+                        r.1 = Judgement::Incomplete;
+                    }
+                    failures.push((nominations[k].p.clone(), reason));
+                }
             }
-            chosen = Some((k, a, w));
             for (j, c) in nominations.iter().enumerate().skip(k + 1) {
                 let best = chosen.as_ref().map_or(f64::INFINITY, |x| x.2);
-                let model = build(&c.p)?;
-                let low = lower_work(&model, &scout_model, &paths, per_us_t)?;
+                let low = build(&c.p).and_then(|model| lower_work(&model, &scout_model, &paths, per_us_t));
+                let low = match low {
+                    Ok(low) => low,
+                    Err(reason) => {
+                        record.push((c.clone(), Judgement::Incomplete, Work(0.0)));
+                        failures.push((c.p.clone(), reason));
+                        continue;
+                    }
+                };
                 if low >= best {
                     continue;
                 }
-                let b = assess(c, &mut work)?;
+                let mut b = match assess(c, &mut work) {
+                    Ok(b) => b,
+                    Err(reason) => {
+                        record.push((c.clone(), Judgement::Incomplete, Work(0.0)));
+                        failures.push((c.p.clone(), reason));
+                        continue;
+                    }
+                };
                 let mut wb = 0.0;
                 if b.verdict == Judgement::Complete {
-                    let (w_us, w) = walks.scout_cost(&b.model)?;
-                    work += w;
-                    wb = work_of(&b.looks, w_us * run_length, false);
+                    match walks.scout_cost(&b.model) {
+                        Ok((w_us, w)) => {
+                            work += w;
+                            wb = work_of(&b.looks, w_us * run_length, false);
+                        }
+                        Err(reason) => {
+                            b.verdict = Judgement::Incomplete;
+                            failures.push((c.p.clone(), reason));
+                        }
+                    }
                 }
                 record.push((c.clone(), b.verdict, Work(wb)));
                 if b.verdict == Judgement::Complete && wb < best {
@@ -493,7 +544,7 @@ pub fn select(
         };
         let e_path = e_path_of(&errs, &looks);
         let context = Context { reference, chosen: model, atom, times, n, length, run: run_length, memory, floors: *floors, looks, e_path };
-        return Ok((Choice { p, accounts: errs, record, context: Some(Arc::new(context)) }, work));
+        return Ok((Choice { p, accounts: errs, record, failures, context: Some(Arc::new(context)) }, work));
     }
 }
 

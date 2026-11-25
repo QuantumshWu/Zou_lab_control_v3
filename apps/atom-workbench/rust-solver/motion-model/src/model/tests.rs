@@ -46,3 +46,16 @@ fn model_explicit_builds() {
     assert_eq!(node.dimension(), p.states.len());
     assert!(node.decay(0).data.iter().any(|z| z.re > 0.0), "the explicit excited states decay");
 }
+
+/// On the app's R1_TWEEZER the model builds -- with or without tables -- and its node at the focus is finite.
+#[test]
+fn model_builds_on_r1_tweezer() {
+    let line: serde_json::Value = serde_json::from_str(include_str!("../../../motion/refs/scenes/R1_TWEEZER.json")).unwrap();
+    let request = motion_atom::Request::from_native(&line).expect("R1_TWEEZER");
+    let (scene, atom, tweezer, _) = crate::fold::tests::setup_request(request);
+    let samples = [[1.0, 1.0, 1.0], [1.0, -1.0, 1.0], [-1.0, 1.0, 1.0], [1.0, 1.0, -1.0]];
+    let (model, _) = Model::build(scene, atom, tweezer, ground(), &samples, None, 1000.0, &|_| 10.0).expect("the model");
+    let node = model.node(&[0.0; 3], &[0.0; 3], 0.0).expect("the node");
+    assert!(node.generator(0).iter().all(|z| z.re.is_finite() && z.im.is_finite()));
+    assert!(model.depths().0.iter().all(|d| d.is_finite() && *d < 0.0));
+}
