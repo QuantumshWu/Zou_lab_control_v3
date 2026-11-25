@@ -119,3 +119,51 @@ fn two_lasers_on_the_two_ground_levels_set_the_hyperfine_axis() {
         }
     }
 }
+
+/// The frame's rate α as an exact combination of the generators (`Floquet::alpha`): a π and a σ beam of two
+/// frequencies 3 MHz apart on the same ground level give α = (f_a − f_b)/(Δm_a − Δm_b); its numerators over its least
+/// denominator read back the value of α's coordinate, Σ_g p_g·ω_g/d, within the rounding of the sums; it is None
+/// exactly where α is zero.
+#[test]
+fn the_frame_rate_is_an_exact_combination_of_the_generators() {
+    let mut request = scene("travelling");
+    let sigma = scene("six-beam-3d").beams.into_iter().find(|b| b.id == "plus-z").unwrap();
+    let carrier = request.frequencies_mhz.pop().unwrap();
+    let cooling = request.frequencies_mhz[1];
+    request.frequencies_mhz.extend([cooling + 3.0, carrier]);
+    for b in request.beams.iter_mut() {
+        b.frequency_index.insert(2, 0);
+    }
+    for f in request.outside_forms.iter_mut() {
+        f.frequency_index.insert(2, 0);
+    }
+    let mut beam = sigma;
+    beam.frequency_index = vec![0, 0, 1, 0];
+    let mut form = request.outside_forms[1].clone();
+    form.frequency_index = beam.frequency_index.clone();
+    request.beams.push(beam);
+    request.outside_forms.push(form);
+    request.validate().unwrap();
+    let atom = Atom::of(&request).unwrap().0;
+    let s = Scene::of(&request, &atom).unwrap().0;
+    let energies: Vec<f64> = (0..STATES).map(|i| s.bare()[(i, i)].re).collect();
+    let f = Floquet::choose(&s, &energies);
+    let (p, d) = f.alpha.clone().expect("two strong couplings of one ground level at two frequencies and Δm: an α");
+    assert!(d > 0 && p.len() == s.generators());
+    let gcd = p.iter().fold(d, |g, &x| {
+        let (mut a, mut b) = (g.abs(), x.abs());
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a
+    });
+    assert_eq!(gcd, 1, "the least denominator");
+    let n = s.generators();
+    let value: f64 = p.iter().zip(&f.values).map(|(&k, w)| k as f64 * w).sum::<f64>() / d as f64;
+    let alpha = f.values[n];
+    let scale: f64 = p.iter().zip(&f.values).map(|(&k, w)| (k as f64 * w).abs()).sum::<f64>() / d as f64;
+    eprintln!("α {alpha:e} rad/µs = {p:?}/{d}: {value:e}");
+    assert!(alpha != 0.0 && (value - alpha).abs() <= motion_core::units::rounding(2 * n + 2) * scale, "{value:e} against {alpha:e}");
+    let (_, _, one) = made("travelling");
+    assert_eq!(one.alpha.is_none(), one.values[one.values.len() - 1] == 0.0, "None exactly where α is zero");
+}
