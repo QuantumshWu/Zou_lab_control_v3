@@ -25,7 +25,6 @@ use super::{Path, Paths};
 use crate::landing::Landing;
 use motion_core::{Mat, Vec3, Work, C64};
 use motion_model::Model;
-use rayon::prelude::*;
 use std::collections::BTreeMap;
 
 /// Where the variants begin: the scout's ground block at the path's first separated node, a rescan's entry (per
@@ -123,10 +122,9 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
     // The scan's last node: the path's, or the one before a node that failed its check while P can grow.
     let mut last = path_end;
     let mut stopped = false;
-    // The block: `width` Sites made at once (the threads the path jobs leave, `walk_kept_many`), F7's least look-ahead
-    // 2 at least (the next node's Rates made before a node's Site) (spec 16 §9.7).
+    // The pipeline's reach: `width` Sites in the making at once (the threads the path jobs leave, `walk_kept_many`),
+    // F7's least look-ahead 2 at least (the next node's Rates made before a node's Site) (spec 16 §9.7).
     let block = width.max(2);
-    let wide = width > 1;
     let blocks = &model.structure().blocks;
     let states = &model.retained().states;
     let making = Making {
@@ -190,171 +188,229 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
         before = site;
         made_nodes.retain(|&i, _| i + 1 >= from);
     }
-    loop {
-        if walkers.as_ref().is_some_and(|w| w.iter().all(|w| w.done)) {
-            break;
-        }
-        if made <= last && !stopped {
-            let upto = (made + block).min(last + 1);
-            let need: Vec<usize> = (made.saturating_sub(1)..=upto.min(last)).filter(|i| !made_nodes.contains_key(i)).collect();
-            let build = |&i: &usize| -> Result<((NodeRef, Rates), Work), String> {
-                let (t, r, kappa) = nodes[i];
-                let node = model.point_node(r, kappa, t, super::site::READ)?;
-                let mut work = node.work();
-                let (rates, w) = Rates::of(&node, kappa.map(|k| making.hbar_over_mass * k), t);
-                work += w;
-                Ok(((node, rates), work))
-            };
-            // The nodes and the Sites of a block made at once where the pool has threads to spare (each its own node's:
-            // the same result as one after another), gathered in node order.
-            let built: Vec<Result<((NodeRef, Rates), Work), String>> = if wide { need.par_iter().map(build).collect() } else { need.iter().map(build).collect() };
-            for (&i, r) in need.iter().zip(built) {
-                let (r, w) = r?;
-                work += w;
-                made_nodes.insert(i, r);
+    // The nodes and their Sites made ahead as a pipeline on the pool (spec 16 §9.7; the coordinator's ruling of
+    // 2026-11-25, round 17 supplement 3): a node's point node and Rates (stage A), then its Site once its neighbours'
+    // Rates stand (stage B), at most `block` Sites ahead of the variants; each taken in node order as soon as it is
+    // made, no block waiting for its slowest. Each Site depends on its own node and its neighbours' Rates alone, and
+    // the work is booked in node order: the result is the one made one by one, bit for bit.
+    type Point = std::sync::Arc<(NodeRef, Rates)>;
+    type MadeSite = Result<(Option<Site>, Work), String>;
+    let count = nodes.len();
+    let stage_a: Vec<std::sync::Mutex<Option<Result<(Point, Work), String>>>> = (0..count).map(|_| std::sync::Mutex::new(None)).collect();
+    let stage_b: Vec<std::sync::Mutex<Option<MadeSite>>> = (0..count).map(|_| std::sync::Mutex::new(None)).collect();
+    let mut points: BTreeMap<usize, Point> = made_nodes.into_iter().map(|(i, p)| (i, std::sync::Arc::new(p))).collect();
+    let mut spawned_a: Vec<bool> = (0..count).map(|i| points.contains_key(&i)).collect();
+    let mut spawned_b = vec![false; count];
+    let making_ref = &making;
+    let early = rayon::scope(|scope| -> Result<bool, String> {
+        let (stage_a, stage_b) = (&stage_a, &stage_b);
+        loop {
+            if walkers.as_ref().is_some_and(|w| w.iter().all(|w| w.done)) {
+                break;
             }
-            let range: Vec<usize> = (made..upto).collect();
-            let make = |&i: &usize| -> Result<(Option<Site>, Work), String> {
-                let (node, at) = &made_nodes[&i];
-                let lo = if i > 0 { made_nodes.get(&(i - 1)).map(|x| &x.1) } else { None };
-                let hi = if i < last { made_nodes.get(&(i + 1)).map(|x| &x.1) } else { None };
-                Site::make(node, lo, at, hi, &making, k, whole, i == from || landing.contains(&i), can_grow)
-            };
-            let made_sites: Vec<Result<(Option<Site>, Work), String>> = if wide { range.par_iter().map(make).collect() } else { range.iter().map(make).collect() };
-            for (&i, s) in range.iter().zip(made_sites) {
-                let (s, w) = s?;
-                work += w;
-                let Some(s) = s else {
-                    out.checked.insert(i, false);
-                    stopped = true;
-                    last = i.saturating_sub(1);
-                    break;
-                };
-                out.separated.insert(i, s.slow());
-                out.slow_k.insert(i, if let Kind::Slow(sl) = &s.kind { Some(sl.p().len()) } else { None });
-                if !whole {
-                    out.checked.insert(i, s.separated());
-                }
-                if let Kind::Slow(sl) = &s.kind {
-                    if sl.memory.is_finite() {
-                        out.memory = out.memory.max(sl.memory);
+            let mut progressed = false;
+            if made <= last && !stopped {
+                // Stage A: the points from the node before `made` up to `block` + 1 ahead, in order.
+                let ahead = (made + block).min(last);
+                for i in made.saturating_sub(1)..=ahead {
+                    if !spawned_a[i] {
+                        spawned_a[i] = true;
+                        let (t, r, kappa) = nodes[i];
+                        scope.spawn(move |_| {
+                            let made = (|| -> Result<(Point, Work), String> {
+                                let node = model.point_node(r, kappa, t, super::site::READ)?;
+                                let mut work = node.work();
+                                let (rates, w) = Rates::of(&node, kappa.map(|k| making_ref.hbar_over_mass * k), t);
+                                work += w;
+                                Ok((std::sync::Arc::new((node, rates)), work))
+                            })();
+                            *stage_a[i].lock().expect("a point's slot") = Some(made);
+                        });
                     }
                 }
-                sites.insert(i, s);
+                // The points made, taken in order (their work booked in node order).
+                for i in made.saturating_sub(1)..=ahead {
+                    if points.contains_key(&i) {
+                        continue;
+                    }
+                    let Some(done) = stage_a[i].lock().expect("a point's slot").take() else { break };
+                    let (p, w) = done?;
+                    work += w;
+                    points.insert(i, p);
+                    progressed = true;
+                }
+                // Stage B: the Sites whose neighbours' points stand, at most `block` ahead.
+                for i in made..(made + block).min(last + 1) {
+                    if spawned_b[i] {
+                        continue;
+                    }
+                    let lo = if i > 0 { points.get(&(i - 1)).cloned() } else { None };
+                    let hi = if i < last { points.get(&(i + 1)).cloned() } else { None };
+                    let (Some(at), true, true) = (points.get(&i).cloned(), i == 0 || lo.is_some(), i >= last || hi.is_some()) else { continue };
+                    spawned_b[i] = true;
+                    let dual = i == from || landing.contains(&i);
+                    scope.spawn(move |_| {
+                        let made = Site::make(&at.0, lo.as_ref().map(|p| &p.1), &at.1, hi.as_ref().map(|p| &p.1), making_ref, k, whole, dual, can_grow);
+                        *stage_b[i].lock().expect("a Site's slot") = Some(made);
+                    });
+                }
+                // The Sites made, taken in node order as they come.
+                while made <= last {
+                    let Some(done) = stage_b[made].lock().expect("a Site's slot").take() else { break };
+                    progressed = true;
+                    let i = made;
+                    let (s, w) = done?;
+                    work += w;
+                    let Some(s) = s else {
+                        out.checked.insert(i, false);
+                        stopped = true;
+                        last = i.saturating_sub(1);
+                        made = last + 1;
+                        break;
+                    };
+                    out.separated.insert(i, s.slow());
+                    out.slow_k.insert(i, if let Kind::Slow(sl) = &s.kind { Some(sl.p().len()) } else { None });
+                    if !whole {
+                        out.checked.insert(i, s.separated());
+                    }
+                    if let Kind::Slow(sl) = &s.kind {
+                        if sl.memory.is_finite() {
+                            out.memory = out.memory.max(sl.memory);
+                        }
+                    }
+                    sites.insert(i, s);
+                    made = i + 1;
+                }
+                points.retain(|&i, _| i + 1 >= made);
+                if stopped && sites.keys().next().map_or(true, |&i| i > last) {
+                    // Nothing before the failed node to walk.
+                    out.work = work;
+                    return Ok(true);
+                }
+                if let (Some(b), Some(sb)) = (before.take(), sites.get(&from)) {
+                    let delta = 0.5 * (sb.t - b.t);
+                    let z = match &b.kind {
+                        Kind::Slow(sl) => Some(sl.lift(0, delta, &mut work)),
+                        Kind::Whole(_) => None,
+                    };
+                    let (t, w) = Transfer::of(&b, sb)?;
+                    work += w;
+                    let (hand, w) = matrix(&t, &b, z.as_ref());
+                    work += w;
+                    let (u_in, _, w) = cell(sb, 0).map(-delta, 0.0, substeps(V, base))?;
+                    work += w;
+                    out.bridge = Some((hand, u_in));
+                }
             }
-            made_nodes.retain(|&i, _| i + 1 >= upto);
-            made = if stopped { last + 1 } else { upto };
-            if stopped && sites.keys().next().map_or(true, |&i| i > last) {
-                // Nothing before the failed node to walk.
-                out.work = work;
-                return Ok(out);
+            if !progressed && walkers.is_none() && made <= last && !stopped && !sites.contains_key(&made.saturating_sub(1)) {
+                // Nothing made yet to start from: help the pool, then look again.
+                if rayon::yield_now().is_none() {
+                    std::thread::yield_now();
+                }
+                continue;
             }
-            if let (Some(b), Some(sb)) = (before.take(), sites.get(&from)) {
-                let delta = 0.5 * (sb.t - b.t);
-                let z = match &b.kind {
-                    Kind::Slow(sl) => Some(sl.lift(0, delta, &mut work)),
-                    Kind::Whole(_) => None,
-                };
-                let (t, w) = Transfer::of(&b, sb)?;
-                work += w;
-                let (hand, w) = matrix(&t, &b, z.as_ref());
-                work += w;
-                let (u_in, _, w) = cell(sb, 0).map(-delta, 0.0, substeps(V, base))?;
-                work += w;
-                out.bridge = Some((hand, u_in));
-            }
-        }
-        // The start: the first separated node (any node on the whole sector), or each variant's entry.
-        if walkers.is_none() {
-            match &begin {
-                Begin::Scout(ground) => {
-                    let first = sites.iter().find(|(_, s)| s.separated() || whole).map(|(&i, _)| i);
-                    match first {
-                        Some(i) => {
-                            let site = sites.get_mut(&i).expect("made");
-                            let mut ws = Vec::with_capacity(VARIANTS);
-                            for v in 0..VARIANTS {
-                                let (x, e_fibre, wk) = enter(site, Target::Ground(ground), order_of(v), v == V)?;
-                                work += wk;
-                                if v == V {
-                                    out.e_fibre = e_fibre;
+            // The start: the first separated node (any node on the whole sector), or each variant's entry.
+            if walkers.is_none() {
+                match &begin {
+                    Begin::Scout(ground) => {
+                        let first = sites.iter().find(|(_, s)| s.separated() || whole).map(|(&i, _)| i);
+                        match first {
+                            Some(i) => {
+                                let site = sites.get_mut(&i).expect("made");
+                                let mut ws = Vec::with_capacity(VARIANTS);
+                                for v in 0..VARIANTS {
+                                    let (x, e_fibre, wk) = enter(site, Target::Ground(ground), order_of(v), v == V)?;
+                                    work += wk;
+                                    if v == V {
+                                        out.e_fibre = e_fibre;
+                                    }
+                                    ws.push(Walker { at: i, x, done: false, round: 0.0, prev: None });
                                 }
-                                ws.push(Walker { at: i, x, done: false, round: 0.0, prev: None });
+                                out.start = i;
+                                t_start = nodes[i].0;
+                                walkers = Some(ws);
+                                arrive_all(&mut out, &sites, walkers.as_mut().expect("set"), paths, model, t_start, landing, &mut work)?;
                             }
-                            out.start = i;
-                            t_start = nodes[i].0;
-                            walkers = Some(ws);
-                            arrive_all(&mut out, &sites, walkers.as_mut().expect("set"), paths, model, t_start, landing, &mut work)?;
-                        }
-                        None if stopped => {
-                            out.work = work;
-                            return Ok(out);
-                        }
-                        None if made > last => return Err("a path without a separated node".into()),
-                        None => {
-                            sites.clear();
-                            continue;
-                        }
-                    }
-                }
-                Begin::Resume { .. } => return Err("an extension's stations not set".into()),
-                Begin::Entry(_) => {
-                    let states = entry_states.take().expect("once");
-                    let mut ws = Vec::with_capacity(VARIANTS);
-                    for (v, (i, w)) in states.into_iter().enumerate() {
-                        if !sites.contains_key(&i) {
-                            if stopped {
+                            None if stopped => {
                                 out.work = work;
-                                return Ok(out);
+                                return Ok(true);
                             }
-                            return Err("a rescan's entry beyond its first block".into());
+                            None if made > last => return Err("a path without a separated node".into()),
+                            None => {
+                                sites.clear();
+                                continue;
+                            }
                         }
-                        let site = sites.get_mut(&i).expect("made");
-                        let (x, e_fibre, wk) = enter(site, Target::Full(&w), order_of(v), v == V)?;
-                        work += wk;
-                        if v == V {
-                            out.e_fibre = e_fibre;
-                            out.start = i;
-                        }
-                        ws.push(Walker { at: i, x, done: false, round: 0.0, prev: None });
                     }
-                    walkers = Some(ws);
-                    arrive_all(&mut out, &sites, walkers.as_mut().expect("set"), paths, model, t_start, landing, &mut work)?;
+                    Begin::Resume { .. } => return Err("an extension's stations not set".into()),
+                    Begin::Entry(_) => {
+                        let states = entry_states.take().expect("once");
+                        let mut ws = Vec::with_capacity(VARIANTS);
+                        for (v, (i, w)) in states.into_iter().enumerate() {
+                            if !sites.contains_key(&i) {
+                                if stopped {
+                                    out.work = work;
+                                    return Ok(true);
+                                }
+                                return Err("a rescan's entry beyond its first block".into());
+                            }
+                            let site = sites.get_mut(&i).expect("made");
+                            let (x, e_fibre, wk) = enter(site, Target::Full(&w), order_of(v), v == V)?;
+                            work += wk;
+                            if v == V {
+                                out.e_fibre = e_fibre;
+                                out.start = i;
+                            }
+                            ws.push(Walker { at: i, x, done: false, round: 0.0, prev: None });
+                        }
+                        walkers = Some(ws);
+                        arrive_all(&mut out, &sites, walkers.as_mut().expect("set"), paths, model, t_start, landing, &mut work)?;
+                    }
+                }
+            }
+            let ws = walkers.as_mut().expect("started");
+            for v in 0..VARIANTS {
+                loop {
+                    let w = &ws[v];
+                    if w.done {
+                        break;
+                    }
+                    let next = w.at + stride(v);
+                    if next > last {
+                        ws[v].done = true;
+                        break;
+                    }
+                    if next >= made {
+                        break;
+                    }
+                    let (x, round, w) = advance(&sites, &mut out, v, ws[v].at, next, &ws[v].x, base)?;
+                    work += w;
+                    ws[v].prev = Some(Station { at: ws[v].at, x: ws[v].x.clone(), round: ws[v].round });
+                    ws[v].at = next;
+                    ws[v].x = x;
+                    ws[v].round += round;
+                    work += arrive(&mut out, &sites, v, next, &ws[v].x, ws[v].round, paths, model, t_start, landing)?;
+                }
+            }
+            // Let go of the sites no variant needs (and of the folds no start or landing reads).
+            let keep_from = ws.iter().filter(|w| !w.done).map(|w| w.at).min().unwrap_or(usize::MAX);
+            sites.retain(|&i, _| i >= keep_from);
+            for (&i, s) in sites.iter_mut() {
+                if i != out.start && !landing.contains(&i) {
+                    s.dual = None;
+                }
+            }
+            if !progressed && !stopped && made <= last {
+                // Waiting for the next Site: help the pool, then look again.
+                if rayon::yield_now().is_none() {
+                    std::thread::yield_now();
                 }
             }
         }
-        let ws = walkers.as_mut().expect("started");
-        for v in 0..VARIANTS {
-            loop {
-                let w = &ws[v];
-                if w.done {
-                    break;
-                }
-                let next = w.at + stride(v);
-                if next > last {
-                    ws[v].done = true;
-                    break;
-                }
-                if next >= made {
-                    break;
-                }
-                let (x, round, w) = advance(&sites, &mut out, v, ws[v].at, next, &ws[v].x, base)?;
-                work += w;
-                ws[v].prev = Some(Station { at: ws[v].at, x: ws[v].x.clone(), round: ws[v].round });
-                ws[v].at = next;
-                ws[v].x = x;
-                ws[v].round += round;
-                work += arrive(&mut out, &sites, v, next, &ws[v].x, ws[v].round, paths, model, t_start, landing)?;
-            }
-        }
-        // Let go of the sites no variant needs (and of the folds no start or landing reads).
-        let keep_from = ws.iter().filter(|w| !w.done).map(|w| w.at).min().unwrap_or(usize::MAX);
-        sites.retain(|&i, _| i >= keep_from);
-        for (&i, s) in sites.iter_mut() {
-            if i != out.start && !landing.contains(&i) {
-                s.dual = None;
-            }
-        }
+        Ok(false)
+    })?;
+    if early {
+        return Ok(out);
     }
     // The stations an extension goes on from (§6): each variant's last before the path's last node.
     if !stopped {

@@ -360,18 +360,22 @@ mod on_a_scene {
     }
 
     #[test]
-    fn the_sites_made_several_at_once_are_the_ones_made_one_by_one_bit_for_bit() {
+    fn the_sites_made_ahead_in_a_pipeline_are_the_ones_made_one_by_one_bit_for_bit() {
         let (reference, g) = models(SCENE, RUN);
         let runs = runs(&g);
         let replays = Replays { model: &g };
         let paths = crate::select::draw(&runs, &g, &replays, WALKS, RUN, RUN, 0.0, 0.0).unwrap();
         for (model, reference_like) in [(&reference, true), (&g, false)] {
+            // The pipeline at one Site ahead (beside the look-ahead) and at three and eight: the Sites taken in node
+            // order whenever each is made.
             let one = paths::Kept::walked_with_width(&paths, model, reference_like, 1).unwrap();
-            let four = paths::Kept::walked_with_width(&paths, model, reference_like, 4).unwrap();
             let (a, _) = paths::combine(&paths, &[model], vec![one]).unwrap();
-            let (b, _) = paths::combine(&paths, &[model], vec![four]).unwrap();
-            assert_eq!(a.walks, b.walks, "bit for bit");
-            assert_eq!(a.models, b.models, "bit for bit");
+            for width in [3, 8] {
+                let more = paths::Kept::walked_with_width(&paths, model, reference_like, width).unwrap();
+                let (b, _) = paths::combine(&paths, &[model], vec![more]).unwrap();
+                assert_eq!(a.walks, b.walks, "width {width}: bit for bit");
+                assert_eq!(a.models, b.models, "width {width}: bit for bit");
+            }
         }
     }
 
