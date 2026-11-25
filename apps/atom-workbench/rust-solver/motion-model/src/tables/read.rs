@@ -813,7 +813,8 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
         _ => node.finish_decay(),
     };
     stage(9, &mut clock);
-    node.work += work;
+    // The node's work is this sum (D12's decay, which also counts itself on the node, once).
+    node.work = work;
     Ok(Made { tail, shifted, interpolation, terms: j, beyond, piece, most })
 }
 
