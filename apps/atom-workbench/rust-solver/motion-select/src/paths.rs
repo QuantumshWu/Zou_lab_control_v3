@@ -839,40 +839,75 @@ impl Kept {
     }
 }
 
-/// One model along every path, kept for an extension (spec §6): each path the kept walk of the same walk and segment
-/// extended (`extend_path`), a new one walked (`walk_path`); then P3–P4 on each. Parallel between paths, in path
-/// order. Work: the paths' new work, counted (an extended path's what the extension added).
+/// One model along every path, kept for an extension (spec §6): `walk_kept_many` of one model.
 pub(crate) fn walk_kept(paths: &Paths, model: &Model, reference: bool, kept: Option<Kept>) -> Result<(ModelWalk, Kept, Work), String> {
-    let mut old: BTreeMap<(u64, bool), PathWalk> = kept.map(|k| k.per_path.into_iter().collect()).unwrap_or_default();
-    let jobs: Vec<(&Path, Option<PathWalk>)> = paths.set.paths.iter().map(|p| (p, old.remove(&(p.walk, p.late)))).collect();
-    let per_path: Vec<Result<(PathModel, PathWalk, Work), String>> = jobs
-        .into_par_iter()
-        .map(|(path, before)| {
-            let had = before.as_ref().map_or(Work::default(), |b| b.work + b.s.work);
-            // A run's end whose start moved with L is walked whole again (spec §9.1: the replay's state at the new
-            // T − L is not the model's own there); a path along the same start goes on.
-            let had = if before.as_ref().is_some_and(|b| b.start == path.start) { had } else { Work::default() };
-            let pw = match before.filter(|b| b.start == path.start) {
-                Some(b) => extend_path(paths, path, model, reference, b)?,
-                None => walk_path(paths, path, model, reference)?,
-            };
-            let (pm, w) = finish(paths, path, model, &pw)?;
-            // What this call added: the walk's growth and the sweeps (made again on every finish).
-            Ok((pm, pw, Work(w.0 - had.0)))
-        })
-        .collect();
-    let mut work = Work::default();
-    let mut out = Vec::with_capacity(per_path.len());
-    let mut keep = Vec::with_capacity(per_path.len());
-    for (r, p) in per_path.into_iter().zip(&paths.set.paths) {
-        let (pm, pw, w) = r?;
-        work += w;
-        out.push(pm);
-        keep.push(((p.walk, p.late), pw));
+    walk_kept_many(paths, vec![(model, reference, kept)]).pop().expect("one model")
+}
+
+/// Several models along every path, kept for an extension (spec §6): each path the kept walk of the same walk and
+/// segment extended (`extend_path`) -- a run's end whose start moved with L walked whole again (§9.1: the replay's
+/// state at the new T − L is not the model's own there) --, a new one walked (`walk_path`); then P3–P4 on each. One
+/// job a model's path, handed to the pool first in first out in the given order (the coordinator's ruling of
+/// 2026-11-25, round 17: the heavy jobs -- the reference's, given first -- taken first). Per model in its order, in
+/// path order. Work: per model the paths' new work, counted (an extended path's what the extension added).
+pub(crate) fn walk_kept_many(paths: &Paths, mut models: Vec<(&Model, bool, Option<Kept>)>) -> Vec<Result<(ModelWalk, Kept, Work), String>> {
+    let np = paths.set.paths.len();
+    let mut olds: Vec<BTreeMap<(u64, bool), PathWalk>> = Vec::with_capacity(models.len());
+    let mut jobs: Vec<(usize, usize, Option<PathWalk>)> = Vec::with_capacity(models.len() * np);
+    for (m, (_, _, kept)) in models.iter_mut().enumerate() {
+        let mut old: BTreeMap<(u64, bool), PathWalk> = kept.take().map(|k| k.per_path.into_iter().collect()).unwrap_or_default();
+        for (pi, p) in paths.set.paths.iter().enumerate() {
+            jobs.push((m, pi, old.remove(&(p.walk, p.late))));
+        }
+        olds.push(old);
     }
-    // The kept walks of paths not in this set stay kept (a start-segment walk leaves the run's ends for the next).
-    keep.extend(old);
-    Ok((ModelWalk { per_path: out }, Kept { per_path: keep }, work))
+    type Done = Result<(PathModel, PathWalk, Work), String>;
+    let results: Vec<std::sync::Mutex<Option<Done>>> = (0..jobs.len()).map(|_| std::sync::Mutex::new(None)).collect();
+    rayon::scope_fifo(|scope| {
+        for (slot, (m, pi, before)) in jobs.into_iter().enumerate() {
+            let (model, reference) = (models[m].0, models[m].1);
+            let results = &results;
+            scope.spawn_fifo(move |_| {
+                let path = &paths.set.paths[pi];
+                let run = || -> Done {
+                    let had = before.as_ref().filter(|b| b.start == path.start).map_or(Work::default(), |b| b.work + b.s.work);
+                    let pw = match before.filter(|b| b.start == path.start) {
+                        Some(b) => extend_path(paths, path, model, reference, b)?,
+                        None => walk_path(paths, path, model, reference)?,
+                    };
+                    let (pm, w) = finish(paths, path, model, &pw)?;
+                    // What this call added: the walk's growth and the sweeps (made again on every finish).
+                    Ok((pm, pw, Work(w.0 - had.0)))
+                };
+                *results[slot].lock().expect("a job's slot") = Some(run());
+            });
+        }
+    });
+    let mut results = results.into_iter().map(|r| r.into_inner().expect("a job's slot").expect("every job ran"));
+    let mut out = Vec::with_capacity(models.len());
+    for old in olds {
+        let mut walk = Vec::with_capacity(np);
+        let mut keep = Vec::with_capacity(np);
+        let mut work = Work::default();
+        let mut failed = None;
+        for p in &paths.set.paths {
+            match results.next().expect("one a path") {
+                Ok((pm, pw, w)) => {
+                    work += w;
+                    walk.push(pm);
+                    keep.push(((p.walk, p.late), pw));
+                }
+                Err(e) => failed = failed.or(Some(e)),
+            }
+        }
+        // The kept walks of paths not in this set stay kept (a start-segment walk leaves the run's ends for the next).
+        keep.extend(old);
+        out.push(match failed {
+            Some(e) => Err(e),
+            None => Ok((ModelWalk { per_path: walk }, Kept { per_path: keep }, work)),
+        });
+    }
+    out
 }
 
 /// The landings and the accounts of walked models (`run`'s second half). Precondition: `walks[m]` of `models[m]`

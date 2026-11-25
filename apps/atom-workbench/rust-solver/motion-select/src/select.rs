@@ -405,8 +405,8 @@ pub fn select(
             Ok(p)
         };
         let mut paths = noded(&drawn)?;
-        // The reference and G walked side by side (the prototype's `rayon::join`, impl-s select.rs l.764), kept for
-        // the extensions.
+        // The reference and G walked side by side (the prototype's `rayon::join`, impl-s select.rs l.764), the
+        // reference's paths handed to the pool first (round 17), kept for the extensions.
         let (ref_before, g_before) = match kept.take() {
             Some((at, r, g)) if at == paths.spacing => (Some(r), Some(g)),
             _ => {
@@ -414,7 +414,7 @@ pub fn select(
                 (None, None)
             }
         };
-        let (r, g) = rayon::join(|| paths::walk_kept(&paths, &reference, true, ref_before), || paths::walk_kept(&paths, &scout_model, false, g_before));
+        let (r, g) = two(paths::walk_kept_many(&paths, vec![(&reference, true, ref_before), (&scout_model, false, g_before)]));
         let ((mut ref_walk, mut ref_kept, w1), (mut g_walk, mut g_kept, w2)) = (r?, g?);
         work += w1 + w2;
         let (mut first, w) = paths::combine(&paths, &[&reference, &scout_model], vec![ref_walk.clone(), g_walk.clone()])?;
@@ -434,7 +434,7 @@ pub fn select(
             memory = first.memory;
             length = length_of(memory, run_length, width);
             paths = noded(&strata::draw(&scouted.runs, &scout_model, &*walks, n, length, run_length, anchor, memory)?)?;
-            let (r, g) = rayon::join(|| paths::walk_kept(&paths, &reference, true, Some(ref_kept)), || paths::walk_kept(&paths, &scout_model, false, Some(g_kept)));
+            let (r, g) = two(paths::walk_kept_many(&paths, vec![(&reference, true, Some(ref_kept)), (&scout_model, false, Some(g_kept))]));
             let ((rw, rk, w1), (gw, gk, w2)) = (r?, g?);
             (ref_walk, ref_kept, g_walk, g_kept) = (rw, rk, gw, gk);
             work += w1 + w2;
@@ -458,7 +458,7 @@ pub fn select(
             paths.set.paths.extend(late_noded.set.paths);
             paths.late = late.late;
             strata::windows(&mut paths, &scouted.runs, anchor, memory);
-            let (r, g) = rayon::join(|| paths::walk_kept(&paths, &reference, true, Some(ref_kept)), || paths::walk_kept(&paths, &scout_model, false, Some(g_kept)));
+            let (r, g) = two(paths::walk_kept_many(&paths, vec![(&reference, true, Some(ref_kept)), (&scout_model, false, Some(g_kept))]));
             let ((rw, rk, w1), (gw, gk, w2)) = (r?, g?);
             (ref_walk, ref_kept, g_walk, g_kept) = (rw, rk, gw, gk);
             work += w1 + w2;
@@ -791,6 +791,13 @@ pub fn select(
 /// The levels below the walks' step the probe goes to at most (the prototype's `FINEST_LEVEL`, impl-s select.rs l.570:
 /// a bound on the work, not on the accuracy; a level still short of its shares there is taken as it is).
 const FINEST_LEVEL: i32 = 6;
+
+/// The reference's and G's walks of `walk_kept_many`, in that order.
+fn two<T>(mut v: Vec<T>) -> (T, T) {
+    let g = v.pop().expect("G's");
+    let r = v.pop().expect("the reference's");
+    (r, g)
+}
 
 /// L of a τ_mem (spec §6, §9.1, the coordinator's ruling of 2026-11-25, round 15 supplement 4): MEMORIES·τ_mem rounded
 /// up to a whole number of windows `width`, at most the run T; T where τ_mem is not finite. Rounded up, the memory is

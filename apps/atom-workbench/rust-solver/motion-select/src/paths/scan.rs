@@ -1,7 +1,9 @@
 //! One forward scan of one model along one path (spec `16_refold_paths.md` §9.2 P1, §9.4–§9.9): every variant at
-//! once; the nodes made in blocks of B = 2 × the pool's threads and taken in node order; a node's Rates kept with it
-//! until the next block's Site needs it; a Site let go once the slowest variant has passed it, so at most 4 + 1 + B are
-//! held (§9.7). One layer of parallelism only, between the paths (`walk_model`): with the blocks in parallel too the
+//! once; the nodes made in blocks of B = 2 -- F7's least look-ahead, whatever the pool (the coordinator's ruling of
+//! 2026-11-25, round 17: the blocks are made in sequence, so a larger B only held more Sites: PGC3D's run's end at 16
+//! threads 66.9 s with B = 32, 24.6 s with B = 8) -- and taken in node order; a node's Rates kept with it until the
+//! next block's Site needs it; a Site let go once the slowest variant has passed it, so at most 4 + 1 + B are held
+//! (§9.7). One layer of parallelism only, between the paths (`walk_model`): with the blocks in parallel too the
 //! pool was oversubscribed (PGC3D, 2026-11-25: a slow Site 0.70 s of thread time with both layers, 0.115 s serial;
 //! in 150 s the paths alone reached h = 2.5 µs at 0.093 s a Site, the blocks alone h = 5 µs at 0.13 s), the
 //! coordinator's ruling: the one layer of least total time.
@@ -119,7 +121,8 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
     // The scan's last node: the path's, or the one before a node that failed its check while P can grow.
     let mut last = path_end;
     let mut stopped = false;
-    let block = 2 * rayon::current_num_threads();
+    // F7's least look-ahead (the next node's Rates made before a node's Site), whatever the pool (spec 16 §9.7).
+    let block = 2;
     let blocks = &model.structure().blocks;
     let states = &model.retained().states;
     let making = Making {
