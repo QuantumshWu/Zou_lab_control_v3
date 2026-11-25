@@ -300,15 +300,13 @@ impl Plan {
     /// piece held within its share or void; (J_r*, J_f*) the least W of the 16 pairs. Work: the pieces' fixed
     /// matrices and interpolations, counted.
     pub fn buy(rs: &Rs, reach: Reach, samples: &[Vec3; 4]) -> Result<(Plan, Work), String> {
-        // Connected at the merge, once fold.rs has `impl Tabled for Rs`: `buy_with(rs, reach, samples)`.
-        todo!("waits for motion-model::fold `impl Tabled for Rs`")
+        buy_with(rs, reach, samples)
     }
     /// The node at (r, κ, t) read from the tables (spec §2): none where its piece is void (the caller then takes
     /// the point fold; the refusal is counted here). Guarantee: its deviation the strict bound of §4. Work: the
     /// coefficients and the contractions at the node's J, counted.
     pub fn node(&self, rs: &Rs, r: &Vec3, kappa: &Vec3, t: f64) -> Option<(Node, Work)> {
-        // Connected at the merge: `node_with(self, rs, r, kappa, t)`.
-        todo!("waits for motion-model::fold `impl Tabled for Rs`")
+        node_with(self, rs, r, kappa, t)
     }
     /// The reach bound, the one in the solver (spec §3; owner "可达范围界").
     pub fn reach(&self) -> &Reach {
