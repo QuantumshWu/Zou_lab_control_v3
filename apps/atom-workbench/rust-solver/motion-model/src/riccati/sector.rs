@@ -150,7 +150,7 @@ impl Sector {
             }
             work += Work(COMPLEX * (r * d) as f64);
         }
-        let basis = Arc::new(Basis { n, v, w, pairs });
+        let basis = Arc::new(Basis { n, g: ng, v, w, pairs });
         Ok((Sector { dimension: d, mu, b: bm, c: cm, ground_like, basis, t }, work))
     }
 
@@ -190,20 +190,125 @@ impl Sector {
         super::operator_of(&self.basis, f)
     }
 
-    /// L̂̇ = ∂ₜL̂ + v·∇L̂ at the time t the sector was made at (d × d, place order, dense), in this sector's dressed
-    /// basis: ∂ₜ by each beat slot's −iΩ_k (generator and channels), ∇ by the node's gradients ∂_iH_eff (per slot)
-    /// and its channels' gradients ∂_iL_c⁽ᵏ⁾ -- the decay's v·∇Γ = Σ_c(v·∇L_c†L_c + L_c†v·∇L_c), the refill's
-    /// L̇_cρL_c† + L_cρL̇_c†, L_c and L̇_c composed at t. `velocity` (µm/µs) the path's v. Precondition: the sector made
-    /// of this node and `eig` at its t. Guarantee: L̂̇ρ̂ = W(L̇ρ)W† for every ρ, to round-off of the products. Work:
-    /// the products, n⁴ `COMPLEX` per channel and two for A's part.
-    pub fn derivative(&self, node: &Node, eig: &BlockEig, velocity: [f64; 3]) -> (Mat, Work) {
+    /// L̂̇·m, L̂̇ = ∂ₜL̂ + v·∇L̂ at the time t the sector was made at, on the caller's columns m (d × k, place order) in
+    /// this sector's dressed basis (`16_refold_paths.md` §7.1: L̇ = ∂ₜL + v·∇L). ∂ₜ by each beat slot's −iΩ_k (generator
+    /// and channels), ∇ by the node's gradients ∂_iH_eff (per slot) and its channels' gradients ∂_iL_c⁽ᵏ⁾ -- the
+    /// decay's v·∇Γ = Σ_c(v·∇L_c†L_c + L_c†v·∇L_c), the refill's L̇_cρL_c† + L_cρL̇_c†, L_c and L̇_c composed at t
+    /// (`rates`, shared with `derivative_adjoint`). L̂̇ keeps L̂'s form: Â ⊕ Â* (Â = W(−iĠ)V) plus the refill's
+    /// rank r, B·Ċ, Ċ_(ij),(ab) = Σ_c[(L̇_cV)_ia(L_cV)_jb* + (L_cV)_ia(L̇_cV)_jb*], B by its Kronecker form; the d × d
+    /// matrix is never made. `velocity` (µm/µs) the path's v. Precondition: the sector made of this node and `eig` at
+    /// its t. Guarantee: column j of the result is W(L̇ρ_j)W† of ρ_j = unembed(m_j), to round-off of the products.
+    /// Work: the construction of the rates and the dressing (n³ per operator), Ċ's r·d per channel, per column
+    /// 2n³ + r·d and the landing, counted.
+    pub fn derivative(&self, node: &Node, eig: &BlockEig, velocity: [f64; 3], m: &Mat) -> (Mat, Work) {
+        let n = self.basis.n;
+        let d = n * n;
+        let g = self.basis.g;
+        debug_assert_eq!(eig.eig.blocks.iter().map(|b| b.len()).sum::<usize>(), n, "the sector's own decomposition");
+        debug_assert_eq!(m.rows, d, "columns on the sector's places");
+        let (gdot, lc, ldot, mut work) = self.rates(node, velocity);
+        // Â = W(−iĠ)V.
+        let (wg, w1) = Mat::mul(&self.basis.w, &gdot);
+        let (mut ahat, w2) = Mat::mul(&wg, &self.basis.v);
+        work += w1 + w2;
+        for z in ahat.data.iter_mut() {
+            *z = C64::new(z.im, -z.re);
+        }
+        let ahat_adj = ahat.adjoint();
+        // Ċ (r × d).
+        let r = g * g;
+        let mut cdot = Mat::zeros(r, d);
+        for (l, ld) in lc.iter().zip(&ldot) {
+            let (lv, w1) = Mat::mul(l, &self.basis.v);
+            let (ldv, w2) = Mat::mul(ld, &self.basis.v);
+            work += w1 + w2;
+            for i in 0..g {
+                for j in 0..g {
+                    let row = i * g + j;
+                    for a in 0..n {
+                        let (x1, x2) = (ldv[(i, a)], lv[(i, a)]);
+                        if x1 == C64::ZERO && x2 == C64::ZERO {
+                            continue;
+                        }
+                        for b in 0..n {
+                            let at = (row, a * n + b);
+                            cdot[at] = cdot[at].mul_add(x1, lv[(j, b)].conj()).mul_add(x2, ldv[(j, b)].conj());
+                        }
+                    }
+                }
+            }
+            work += Work(2.0 * COMPLEX * (r * d) as f64);
+        }
+        // Â·σ + σ·Â† on every column at once: Â·[σ_1 … σ_k] (n × n·k) and [σ_1; …; σ_k]·Â† (n·k × n), plus B·(Ċ·m).
+        let k = m.cols;
+        let mut wide = Mat::zeros(n, n * k);
+        let mut tall = Mat::zeros(n * k, n);
+        for a in 0..n {
+            for b in 0..n {
+                for j in 0..k {
+                    let x = m[(a * n + b, j)];
+                    wide[(a, j * n + b)] = x;
+                    tall[(j * n + a, b)] = x;
+                }
+            }
+        }
+        let (left, w1) = Mat::mul(&ahat, &wide);
+        let (right, w2) = Mat::mul(&tall, &ahat_adj);
+        work += w1 + w2 + Work(2.0 * MOVED * (d * k) as f64);
+        let mut out = Mat::zeros(d, k);
+        for a in 0..n {
+            for b in 0..n {
+                for j in 0..k {
+                    out[(a * n + b, j)] = left[(a, j * n + b)] + right[(j * n + a, b)];
+                }
+            }
+        }
+        let (cm, w) = Mat::mul(&cdot, m);
+        work += w;
+        let all: Vec<usize> = (0..d).collect();
+        let (landed, w) = self.basis.land(&cm, &all);
+        work += w;
+        work += out.add_scaled(C64::ONE, &landed);
+        work += Work(3.0 * MOVED * (d * k) as f64);
+        (out, work)
+    }
+
+    /// 𝓛̇†O in the lab basis (n × n): the adjoint derivative of the generator on an observable O (n × n),
+    /// 𝓛̇†O = i(Ġ†O − O·Ġ) + Σ_c(L̇_c†·O·L_c + L_c†·O·L̇_c), Ġ and L̇_c at the sector's t as in `derivative` (`rates`, the
+    /// one construction). Precondition: as `derivative`. Guarantee: tr(O·L̇ρ) = tr((𝓛̇†O)·ρ) for every ρ, to round-off
+    /// of the products. Work: the rates' construction, 2 + 4 n³ products per channel, counted.
+    pub fn derivative_adjoint(&self, node: &Node, eig: &BlockEig, velocity: [f64; 3], o: &Mat) -> (Mat, Work) {
         let n = self.basis.n;
         debug_assert_eq!(eig.eig.blocks.iter().map(|b| b.len()).sum::<usize>(), n, "the sector's own decomposition");
+        let (gdot, lc, ldot, mut work) = self.rates(node, velocity);
+        let (go, w1) = Mat::adjoint_mul(&gdot, o);
+        let (og, w2) = Mat::mul(o, &gdot);
+        work += w1 + w2;
+        let mut out = Mat::zeros(n, n);
+        work += out.add_scaled(C64::I, &go);
+        work += out.add_scaled(-C64::I, &og);
+        for (l, ld) in lc.iter().zip(&ldot) {
+            let (ol, w1) = Mat::mul(o, l);
+            let (old, w2) = Mat::mul(o, ld);
+            let (a, w3) = Mat::adjoint_mul(ld, &ol);
+            let (b, w4) = Mat::adjoint_mul(l, &old);
+            work += w1 + w2 + w3 + w4;
+            work += out.add_scaled(C64::ONE, &a);
+            work += out.add_scaled(C64::ONE, &b);
+        }
+        (out, work)
+    }
+
+    /// Ġ, L_c and L̇_c at the sector's t in the lab (n × n each): Ġ = Σ_k e^{−iΩ_k t}(−iΩ_k Ĝ_k + v·∇H_k)
+    /// − (i/2)Σ_c(L̇_c†L_c + L_c†L̇_c) (v·∇ of the decay through the channels), L_c = Σ_k L_c⁽ᵏ⁾e^{−iΩ_k t},
+    /// L̇_c = Σ_k e^{−iΩ_k t}(−iΩ_k L_c⁽ᵏ⁾ + v·∇L_c⁽ᵏ⁾). The one construction `derivative` and `derivative_adjoint`
+    /// share. Work: per slot and component 3n², per channel two n³ products, counted.
+    fn rates(&self, node: &Node, velocity: [f64; 3]) -> (Mat, Vec<Mat>, Vec<Mat>, Work) {
+        let n = self.basis.n;
         let t = self.t;
         let beats = node.beats();
         let phases: Vec<C64> = beats.iter().map(|&w| C64::cis(-w * t)).collect();
         let mut work = Work(ELEMENTARY * phases.len() as f64);
-        // Ġ without the decay's gradient: Σ_k e^{−iΩ_k t}(−iΩ_k Ĝ_k + v·∇H_k).
         let mut gdot = Mat::zeros(n, n);
         for (k, ph) in phases.iter().enumerate() {
             let rate = C64::new(0.0, -beats[k]);
@@ -217,7 +322,6 @@ impl Sector {
             }
         }
         work += Work((3.0 * COMPLEX) * (phases.len() * n * n) as f64);
-        // The channels and their derivatives at t.
         let mut lc = Vec::new();
         let mut ldot = Vec::new();
         for c in node.channels() {
@@ -237,7 +341,6 @@ impl Sector {
             work += Work(3.0 * COMPLEX * (c.components.len() * n * n) as f64);
             ldot.push(d);
         }
-        // −(i/2)·v·∇Γ into Ġ.
         let half = C64::new(0.0, -0.5);
         for (l, d) in lc.iter().zip(&ldot) {
             let (p1, w1) = Mat::adjoint_mul(d, l);
@@ -248,51 +351,7 @@ impl Sector {
             }
             work += Work(COMPLEX * (n * n) as f64);
         }
-        // Â = W(−iĠ)V; N_c = W L_c V, Ṅ_c = W L̇_c V.
-        let dress = |m: &Mat, work: &mut Work| -> Mat {
-            let (wm, w1) = Mat::mul(&self.basis.w, m);
-            let (out, w2) = Mat::mul(&wm, &self.basis.v);
-            *work += w1 + w2;
-            out
-        };
-        let mut ahat = dress(&gdot, &mut work);
-        for z in ahat.data.iter_mut() {
-            *z = C64::new(z.im, -z.re);
-        }
-        let d = n * n;
-        let mut out = Mat::zeros(d, d);
-        for a in 0..n {
-            for b in 0..n {
-                let row = a * n + b;
-                for a2 in 0..n {
-                    let x = ahat[(a, a2)];
-                    out[(row, a2 * n + b)] = out[(row, a2 * n + b)] + x;
-                }
-                for b2 in 0..n {
-                    let x = ahat[(b, b2)].conj();
-                    out[(row, a * n + b2)] = out[(row, a * n + b2)] + x;
-                }
-            }
-        }
-        work += Work(2.0 * MOVED * (d * n) as f64);
-        for (l, ld) in lc.iter().zip(&ldot) {
-            let nn = dress(l, &mut work);
-            let nd = dress(ld, &mut work);
-            for a in 0..n {
-                for b in 0..n {
-                    let row = a * n + b;
-                    for a2 in 0..n {
-                        let (x1, x2) = (nd[(a, a2)], nn[(a, a2)]);
-                        for b2 in 0..n {
-                            let at = (row, a2 * n + b2);
-                            out[at] = out[at].mul_add(x1, nn[(b, b2)].conj()).mul_add(x2, nd[(b, b2)].conj());
-                        }
-                    }
-                }
-            }
-            work += Work(2.0 * COMPLEX * (d * d) as f64);
-        }
-        (out, work)
+        (gdot, lc, ldot, work)
     }
 }
 
