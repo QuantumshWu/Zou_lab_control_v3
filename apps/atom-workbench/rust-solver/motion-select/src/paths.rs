@@ -32,6 +32,7 @@ mod advance;
 mod cell;
 mod frame;
 mod lab;
+mod landed;
 mod parts;
 mod slow_set;
 mod start;
@@ -99,6 +100,8 @@ pub struct Account {
     pub e_fold: Vec<f64>,
     pub e_ad: Vec<f64>,
     pub e_fibre: Vec<f64>,
+    /// Per window whether every path's 4h order check of e_nodes was asymptotic (spec §11).
+    pub nodes_asymptotic: Vec<bool>,
     /// Per window, per path the path's own A (for the statistics between paths).
     pub per_window: Vec<Vec<f64>>,
 }
@@ -152,6 +155,9 @@ struct PathModel {
     windows: Vec<Option<WalkWindow>>,
     memory: f64,
     work: Work,
+    /// The slow set's size and the visited nodes (for the landings, `landed.rs`).
+    k: usize,
+    states: Vec<landed::NodeState>,
 }
 
 /// Whether a read's time (an offset from the path's start) is inside a window.
@@ -295,66 +301,17 @@ fn path_model(paths: &Paths, path: &Path, model: &Model, reference: bool) -> Res
             }
         }
         let mut pm = summarize(paths, path, &frames, &main, &w2, &w4, &ws, &sw, st.e_fibre);
-        // The landing's white part into each window's local diffusion (spec §12).
-        let hm = model.scene().hbar_over_mass();
-        for (wi, ww) in pm.windows.iter_mut().enumerate() {
-            let Some(ww) = ww.as_mut() else { continue };
-            let (d, w) = landing_diffusion(&frames, &main, path, paths.windows[wi], wi as u64);
-            work += w;
-            for a in 0..3 {
-                ww.heating[a] += hm * 2.0 * d[a] / motion_core::units::KT_PER_UK;
-            }
-        }
+        pm.k = k;
+        pm.states = main
+            .visited
+            .iter()
+            .zip(&main.reads)
+            .map(|(&i, r)| landed::NodeState { t: r.t, separated: frames[i].slow.is_some(), rho: r.rho.clone() })
+            .collect();
         pm.memory = longest;
         pm.work = work;
         return Ok((pm, work));
     }
-}
-
-/// The landing's white diffusion in a window (spec §12; `17_select.md` §2.3): the landing time drawn uniformly in
-/// the window by the `Landing(window)` stream of the walk, on the nearest visited node where the model is separated;
-/// ρ_L = Σ_c L_cρL_c†/λ; D_a = Σ_c b_c,a²·λ_c·n_opt, the directed kicks' extra variance by the excess photons (the
-/// rate at the drawn point, so the window's ∫rate·Q dt is unbiased). Zero where no node of the window separates.
-/// Work: one landing's, counted.
-fn landing_diffusion(frames: &[Frame], main: &Walked, path: &Path, win: (f64, f64), window: u64) -> (Vec3, Work) {
-    let mut work = Work::default();
-    let mut stream = motion_core::Stream::new(motion_core::units::SEED, motion_core::Purpose::Landing(window), path.walk);
-    let at = path.start + win.0 + (win.1 - win.0) * stream.uniform();
-    let nearest = main
-        .visited
-        .iter()
-        .enumerate()
-        .filter(|(_, &i)| frames[i].slow.is_some())
-        .filter(|(k, _)| inside(&main.reads[*k], path.start, win))
-        .min_by(|a, b| (main.reads[a.0].t - at).abs().total_cmp(&(main.reads[b.0].t - at).abs()));
-    let Some((k, &i)) = nearest else { return ([0.0; 3], work) };
-    let f = &frames[i];
-    let Some(s) = &f.slow else { return ([0.0; 3], work) };
-    let rho = &main.reads[k].rho;
-    let n = rho.rows;
-    let mut landed = motion_core::Mat::zeros(n, n);
-    let mut rate = 0.0;
-    let mut kicks = Vec::with_capacity(f.base.lab.jumps.len());
-    for j in &f.base.lab.jumps {
-        let (b, lambda, w) = lab::kick(j, rho);
-        work += w;
-        let (lr, w1) = motion_core::Mat::mul(&j.value, rho);
-        let (lrl, w2) = motion_core::Mat::mul(&lr, &j.value.adjoint());
-        work += w1 + w2;
-        work += landed.add_scaled(C64::ONE, &lrl);
-        rate += lambda;
-        kicks.push((b, lambda));
-    }
-    if rate <= 0.0 {
-        return ([0.0; 3], work);
-    }
-    for x in landed.data.iter_mut() {
-        *x = x.scale(1.0 / rate);
-    }
-    let Ok((l, w)) = crate::landing::Landing::at(&f.base.sector, &s.fold, &landed) else { return ([0.0; 3], work) };
-    work += w;
-    let d = [0, 1, 2].map(|a| kicks.iter().map(|(b, lambda)| b[a] * b[a] * lambda).sum::<f64>() * l.excess);
-    (d, work)
 }
 
 /// The windows' means of one model's walks on one path.
@@ -381,6 +338,8 @@ fn summarize(
         windows: Vec::with_capacity(nw),
         memory: 0.0,
         work: Work::default(),
+        k: 0,
+        states: Vec::new(),
     };
     for (wi, &win) in paths.windows.iter().enumerate() {
         let lifted: Option<Vec<Vec<f64>>> = (0..3).map(|l| window_rows(&main.reads, path.start, win, l)).collect();
@@ -465,6 +424,28 @@ pub fn run(paths: &Paths, models: &[&Model]) -> Result<(Accounts, Work), String>
                 work += w;
                 out.push(pm);
             }
+            // The landings, every model at the same separated node (spec §12).
+            let lw: Vec<landed::Walk<'_>> = models
+                .iter()
+                .zip(out.iter_mut())
+                .enumerate()
+                .map(|(m, (model, pm))| {
+                    let make = move |t: f64, r: Vec3, kappa: Vec3| base(model, m == 0, t, r, kappa);
+                    landed::Walk { make: Box::new(make), k: pm.k, nodes: std::mem::take(&mut pm.states) }
+                })
+                .collect();
+            let (d, w) = landed::diffusions(path, &paths.windows, &lw);
+            work += w;
+            for (m, per_window) in d.into_iter().enumerate() {
+                let hm = models[m].scene().hbar_over_mass();
+                for (wi, x) in per_window.into_iter().enumerate() {
+                    let (Some((white, error)), Some(ww)) = (x, out[m].windows[wi].as_mut()) else { continue };
+                    for a in 0..3 {
+                        ww.heating[a] += hm * 2.0 * white[a] / motion_core::units::KT_PER_UK;
+                        ww.memory_bound[a] += hm * 2.0 * error[a] / motion_core::units::KT_PER_UK;
+                    }
+                }
+            }
             Ok((out, work))
         })
         .collect();
@@ -512,6 +493,7 @@ pub fn run(paths: &Paths, models: &[&Model]) -> Result<(Accounts, Work), String>
         for wi in 0..nw {
             let mut sums = [0.0f64; 6];
             let mut total = 0.0;
+            let mut window_asymptotic = true;
             for pi in 0..np {
                 let (r, c) = (&all[pi][0], &all[pi][mi]);
                 let (Some(rr), Some(cr)) = (&r.rows[wi], &c.rows[wi]) else { continue };
@@ -522,19 +504,15 @@ pub fn run(paths: &Paths, models: &[&Model]) -> Result<(Accounts, Work), String>
                     _ => None,
                 };
                 // e_nodes: h, 2h, 4h by `order_check` (spec §11).
-                let e_nodes = match (level(&c.rows_2h[wi], &r.rows_2h[wi]), level(&c.rows_4h[wi], &r.rows_4h[wi])) {
-                    (Some(d2), Some(d4)) => d1
-                        .iter()
-                        .zip(&d2)
-                        .zip(&d4)
-                        .map(|((a, b), c)| match order_check(*a, *b, *c) {
-                            Order::Asymptotic => richardson(a - b, 2.0, 2.0).abs(),
-                            Order::NotAsymptotic => (a - b).abs(),
-                        })
-                        .fold(0.0, f64::max),
-                    (Some(d2), None) => row_gap(&d1, &d2),
-                    _ => 0.0,
+                let (e_nodes, asymptotic) = match (level(&c.rows_2h[wi], &r.rows_2h[wi]), level(&c.rows_4h[wi], &r.rows_4h[wi])) {
+                    (Some(d2), Some(d4)) => d1.iter().zip(&d2).zip(&d4).fold((0.0f64, true), |(e, all), ((a, b), c)| match order_check(*a, *b, *c) {
+                        Order::Asymptotic => (e.max(richardson(a - b, 2.0, 2.0).abs()), all),
+                        Order::NotAsymptotic => (e.max((a - b).abs()), false),
+                    }),
+                    (Some(d2), None) => (row_gap(&d1, &d2), false),
+                    _ => (0.0, true),
                 };
+                window_asymptotic &= asymptotic;
                 // e_steps: one against two sub-steps a cell, h/2h alike.
                 let e_steps = match level(&c.rows_sub[wi], &r.rows_sub[wi]) {
                     Some(ds) => ds.iter().zip(&d1).map(|(a, b)| richardson(b - a, 2.0, 2.0).abs()).fold(0.0, f64::max),
@@ -562,6 +540,7 @@ pub fn run(paths: &Paths, models: &[&Model]) -> Result<(Accounts, Work), String>
             acc.e_fold.push(mean(sums[3]));
             acc.e_ad.push(mean(sums[4]));
             acc.e_fibre.push(mean(sums[5]));
+            acc.nodes_asymptotic.push(window_asymptotic);
         }
         accounts.models.push(acc);
     }

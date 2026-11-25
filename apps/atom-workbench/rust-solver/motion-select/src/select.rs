@@ -211,6 +211,20 @@ pub fn paths_needed(n: usize, mean: f64, account: f64, se: f64, q: f64, target: 
     Some(next)
 }
 
+/// Whether e_nodes decides a verdict (spec 16 §11): the verdict with the looks' non-asymptotic e_nodes taken out
+/// differs from the verdict with it.
+fn decided_by_nodes(errors: &[ModelErrors], looks: &[Look], reads: &[Read], targets: &[f64], verdict: Judgement) -> bool {
+    if looks.iter().all(|l| l.asymptotic || l.nodes == 0.0) {
+        return false;
+    }
+    let less: Vec<Read> = looks
+        .iter()
+        .zip(reads)
+        .map(|(l, r)| if l.asymptotic { *r } else { Read { x: r.x - l.nodes, ..*r } })
+        .collect();
+    judge(errors, &less, targets) != verdict
+}
+
 /// The looks' reads and targets.
 fn reads_of(looks: &[Look], with: Option<&[f64]>) -> (Vec<Read>, Vec<f64>) {
     let reads = looks
@@ -231,9 +245,9 @@ fn e_path_of(errors: &[ModelErrors], looks: &[Look]) -> Vec<f64> {
 
 /// The terms of G (or of the chosen P, for the recheck) the second order reads: x and |A_T|/T_ref per output, from
 /// model m's own temperature A (spec §2.5).
-pub(crate) fn of_model(accounts: &Accounts, atom: &Atom, m: usize, times: &[f64]) -> OfG {
+pub(crate) fn of_model(accounts: &Accounts, atom: &Atom, m: usize, times: &[f64], floors: &Floors) -> OfG {
     let x = relative_scattering(accounts, atom, m);
-    let (first, _) = errors(accounts, m, times, &OfG { x, relative_t: Vec::new() });
+    let (first, _) = errors(accounts, m, times, &OfG { x, relative_t: Vec::new(), floors: *floors });
     let t_ref = errors::walked_temperature(accounts, times);
     let relative_t = first
         .iter()
@@ -247,7 +261,7 @@ pub(crate) fn of_model(accounts: &Accounts, atom: &Atom, m: usize, times: &[f64]
             }
         })
         .collect();
-    OfG { x, relative_t }
+    OfG { x, relative_t, floors: *floors }
 }
 
 /// The relative trajectories a complete candidate needs and its work W (spec §3): N from R² = ε² − A² at its
@@ -302,11 +316,15 @@ pub fn select(
     }
     let mut length = if memory.is_finite() { run_length.min(5.0 * memory) } else { run_length };
     let mut n = WALKS;
+    let mut halvings = 0;
     loop {
         if scouted.runs.len() < n {
             work += top_up.top_up(scouted, n - scouted.runs.len())?;
         }
-        let paths = strata::draw(&scouted.runs, &scout_model, &*walks, n, length, run_length, if memory.is_finite() { memory } else { 0.0 })?;
+        let mut paths = strata::draw(&scouted.runs, &scout_model, &*walks, n, length, run_length, if memory.is_finite() { memory } else { 0.0 })?;
+        for _ in 0..halvings {
+            paths = strata::refine(&paths, &scouted.runs, &*walks)?;
+        }
         let (first, w) = paths::run(&paths, &[&reference, &scout_model])?;
         work += w;
         // Longer paths where the longest τ_mem asks (spec §6).
@@ -340,7 +358,7 @@ pub fn select(
                 next += 1;
             }
         }
-        let of_g = of_model(&accounts, &atom, 1, &times);
+        let of_g = of_model(&accounts, &atom, 1, &times, floors);
         let per_model: Vec<f64> = accounts.work.iter().map(|w| w.0).collect();
         let g_work = per_model.get(1).copied().unwrap_or(1.0).max(f64::MIN_POSITIVE);
         // The work per trajectory before the short scouts: G's per µs, scaled by the models' path work (the order's
@@ -349,11 +367,13 @@ pub fn select(
         let mut record: Vec<(Candidate, Judgement, Work)> = Vec::new();
         let mut complete: Vec<(usize, usize, f64, Vec<ModelErrors>, Vec<Look>)> = Vec::new();
         let mut undecided: Option<(usize, Vec<Look>)> = None;
+        let mut nodes_decide = false;
         for (k, c) in nominations.iter().enumerate() {
             let m = index[k];
             let (errs, looks) = errors(&accounts, m, &times, &of_g);
             let (reads, targets) = reads_of(&looks, Some(&e_path_of(&errs, &looks)));
             let verdict = judge(&errs, &reads, &targets);
+            nodes_decide |= decided_by_nodes(&errs, &looks, &reads, &targets, verdict);
             let w = if verdict == Judgement::Complete { work_of(&looks, per_trajectory(m), false) } else { 0.0 };
             record.push((c.clone(), verdict, Work(w)));
             match verdict {
@@ -364,6 +384,12 @@ pub fn select(
             if verdict != Judgement::Incomplete && complete.is_empty() && undecided.is_some() {
                 break;
             }
+        }
+        // h halved where e_nodes decides a verdict and its 4h check is not asymptotic (spec 16 §11), down to the
+        // walks' own step.
+        if nodes_decide && 0.5 * paths.spacing >= scouted.tau {
+            halvings += 1;
+            continue;
         }
         // The doubling (spec §5): an undecided nomination before the first complete one.
         if let Some((m, looks)) = &undecided {

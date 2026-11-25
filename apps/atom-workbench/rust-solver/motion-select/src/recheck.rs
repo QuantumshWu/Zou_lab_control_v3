@@ -51,7 +51,7 @@ pub fn recheck(choice: &Choice, pilot_walks: &[(Trajectory, Outcome)], walks: &d
     let drawn = crate::select::draw(pilot_walks, &ctx.chosen, walks, ctx.n, ctx.length, ctx.run, ctx.memory)?;
     let (accounts, work) = paths::run(&drawn, &[&ctx.reference, &ctx.chosen])?;
     // e_path now by x_P: P's own terms (spec §6).
-    let of_p = of_model(&accounts, &ctx.atom, 1, &ctx.times);
+    let of_p = of_model(&accounts, &ctx.atom, 1, &ctx.times, &ctx.floors);
     let (after, looks) = errors(&accounts, 1, &ctx.times, &of_p);
     let e_path: Vec<f64> = looks
         .iter()
