@@ -63,7 +63,8 @@ fn quantities_list_rows_loss_and_motion_with_their_targets() {
 
 #[test]
 fn strict_bounds_on_probabilities() {
-    let s = Strict { uncounted: 0.01, dropped: 0.002, deviation: (0.5, 0.0), rate: (0.0, 0.0), kinetic: 1.0 };
+    let s = Strict { uncounted: 0.01, dropped: 0.002, deviation: (0.5, 0.0), rate: (0.0, 0.0), kinetic: 1.0, fast: 0.3 };
+    assert!((s.bound(Quantity::Temperature, 10.0, 0.0, [0.0; 3], [0.0; 3]) - (Estimate::moved(0.01 + 0.002 / 0.998, 1.0, 0.0) + 3.0)).abs() < 1e-12);
     assert!((s.bound(Quantity::Loss, 0.1, 0.004, [0.0; 3], [0.0; 3]) - 0.014).abs() < 1e-15);
 }
 

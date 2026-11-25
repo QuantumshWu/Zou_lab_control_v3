@@ -74,6 +74,9 @@ pub(crate) fn ledger(
     let deviation = runs.iter().fold((0.0, 0.0), |a, (_, o)| (a.0 + o.deviation.0, a.1 + o.deviation.1));
     let deviation = (deviation.0 / n as f64, deviation.1 / n as f64);
     let rate = (deviation.0 / schedule.end, deviation.1 / schedule.end);
+    let fast_sum = runs.iter().fold((0.0, 0.0), |a, (_, o)| (a.0 + o.fast_account.0, a.1 + o.fast_account.1));
+    let fast_parts = (fast_sum.0 / n as f64 / schedule.end, fast_sum.1 / n as f64 / schedule.end);
+    let fast = fast_parts.0 + fast_parts.1;
     let kinetic = 0.5 * hbar_over_mass * accounting.model.reach().kappa_escape.powi(2);
     let dropped = &accounting.model.structure().dropped_bound;
 
@@ -94,7 +97,7 @@ pub(crate) fn ledger(
         }
         let push = o.push.map(|p| p.map_or(0.0, |e| e.value.abs()));
         let path = o.path.map(|p| p.unwrap_or(0.0));
-        let strict = Strict { uncounted: o.uncounted, dropped: dropped.distance(o.t), deviation, rate, kinetic };
+        let strict = Strict { uncounted: o.uncounted, dropped: dropped.distance(o.t), deviation, rate, kinetic, fast };
         for (q, e, target) in quantities(o, schedule.halves[k], &scales) {
             let slope = slope(outputs, k, q);
             let step = step_of(accounting.settled.and_then(|s| s.step_errors.get(k)), q);
@@ -103,7 +106,7 @@ pub(crate) fn ledger(
     }
     for (i, o) in analysis.iter().enumerate() {
         let k = schedule.times.partition_point(|&t| t < o.t).min(schedule.times.len() - 1);
-        let strict = Strict { uncounted: o.uncounted, dropped: dropped.distance(o.t), deviation, rate, kinetic };
+        let strict = Strict { uncounted: o.uncounted, dropped: dropped.distance(o.t), deviation, rate, kinetic, fast };
         let path = o.path.map(|p| p.unwrap_or(0.0));
         for (q, e, target) in analysis_quantities(o, &scales) {
             let step = step_of(accounting.settled.and_then(|s| s.analysis_errors.get(i)), q);
@@ -135,6 +138,7 @@ pub(crate) fn ledger(
     }
     let mut ledger = Ledger::new(looks);
     ledger.items = items(ledger.looks());
+    ledger.items.extend(fast_items(fast_parts));
     if !unmeasured.is_empty() {
         // The quantities whose model error the selection did not measure (before the selection, every one): flagged,
         // their accounts without it (`18_solve.md` §7; the old engine's # The model).
@@ -145,6 +149,19 @@ pub(crate) fn ledger(
         });
     }
     (ledger, needs)
+}
+
+/// The fast part's items (the old engine's "optical" items, `Outcome::fast_account`): each T's relative error, only
+/// on a model whose trajectories drew a fast part.
+pub(crate) fn fast_items(parts: (f64, f64)) -> Vec<Item> {
+    let mut v = Vec::new();
+    if parts.0 > 0.0 {
+        v.push(Item { label: "显式模型力噪声快部分：K_f 映射误差".into(), estimate: parts.0, action: "每步按映射 k 对 k+1 的相对差乘步长累计，对时间平均后按 x·T 计入温度的模型误差".into() });
+    }
+    if parts.1 > 0.0 {
+        v.push(Item { label: "显式模型力噪声快部分：白噪声近似".into(), estimate: parts.1, action: "每步按 (ν/κ_F,min)² 乘步长累计，对时间平均后按 x·T 计入温度的模型误差".into() });
+    }
+    v
 }
 
 /// The ledger's items (the contract's `items`, shown as a table: 近似 | 估计误差 | 处理): each part of the accounts at

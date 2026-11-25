@@ -68,6 +68,11 @@ pub struct Floquet {
     pub state_fast: Vec<[i64; 2]>,
     /// Per generator the fast part (n_φ, n_tw) of its unit vector.
     pub generator_fast: Vec<[i64; 2]>,
+    /// The frame's rate α as an exact rational combination of the generators, α = Σ_g p_g·ω_g / d: the numerators p_g
+    /// (one per generator) and the least positive denominator d; None where the frame has no α (its value zero). It is
+    /// (f_a − f_b)/(m_a − m_b) of the two strong couplings it came from, (e_a − e_b)/(Δm_a − Δm_b) over the generators,
+    /// exact. With it the α coordinate of a frame vector reads back on the generators.
+    pub alpha: Option<(Vec<i64>, i64)>,
 }
 
 /// An exact rational number, normalized (den > 0, gcd 1).
@@ -394,6 +399,10 @@ impl Floquet {
         }
         let (_, chosen, bet, _) = best.expect("the zero candidate");
         let (_, alpha_value, alpha) = candidates.swap_remove(chosen);
+        let exact = (alpha.iter().any(|r| r.num != 0)).then(|| {
+            let d = alpha.iter().fold(1i64, |l, r| l / gcd(l, r.den) * r.den);
+            (alpha.iter().map(|r| r.num * (d / r.den)).collect::<Vec<i64>>(), d)
+        });
         splitter.alpha = alpha;
         let mut theta: Vec<Vec<i64>> = levels
             .iter()
@@ -425,7 +434,7 @@ impl Floquet {
                 splitter.split(&v)
             })
             .collect();
-        Floquet { states: theta, values, state_fast, generator_fast }
+        Floquet { states: theta, values, state_fast, generator_fast, alpha: exact }
     }
 
     /// The fast part (n_φ, n_tw) of a coupling's key over the generators (α = 0), Σ_g c_g·`generator_fast`_g. Guarantee:

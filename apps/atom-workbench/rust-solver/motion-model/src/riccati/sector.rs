@@ -183,6 +183,13 @@ impl Sector {
         super::functional_of(&self.basis, o)
     }
 
+    /// The lab operator O (n × n) of a row vector f (d, place order) on the dressed coordinate, the inverse of
+    /// `functional`: tr(Oρ) = Σ_(ab) f_(ab)ρ̂_(ab) for every ρ, O = W†·f̃ᵀ·W with f̃_ab = f_(ab). Guarantee:
+    /// `functional(operator(f))` = f and `operator(functional(O))` = O to n·u·κ₂(V)². Work: two n × n × n products.
+    pub fn operator(&self, f: &[C64]) -> (Mat, Work) {
+        super::operator_of(&self.basis, f)
+    }
+
     /// L̂̇ = ∂ₜL̂ + v·∇L̂ at the time t the sector was made at (d × d, place order, dense), in this sector's dressed
     /// basis: ∂ₜ by each beat slot's −iΩ_k (generator and channels), ∇ by the node's gradients ∂_iH_eff (per slot)
     /// and its channels' gradients ∂_iL_c⁽ᵏ⁾ -- the decay's v·∇Γ = Σ_c(v·∇L_c†L_c + L_c†v·∇L_c), the refill's

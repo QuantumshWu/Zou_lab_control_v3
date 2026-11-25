@@ -40,41 +40,167 @@
 //!
 //! **Node deviation** (§2.6): the table nodes' ∫x dt converted as `13_node.md` §4, beside A.
 
+mod dual;
+mod pool;
+mod relax;
+
 use crate::paths::Accounts;
+use dual::Walk;
 use motion_core::Work;
-use motion_stats::Quantity;
+use motion_stats::{jackknife, Quantity};
 
 /// Every reading's model error A at one time (skeleton-added type: `Choice::at(t)` returns it; the spec calls it
 /// "Accounts", the name `paths::run`'s output also has).
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct ModelErrors {
     pub t: f64,
-    /// Per quantity its A, with e_path (the part from G's paths) apart for the recheck.
+    /// Per quantity its A (without e_path) and e_path (the part from G's paths) apart, for the recheck.
     pub entries: Vec<(Quantity, f64, f64)>,
 }
 
-/// The loss's A per output time by the first-order dual (spec §2.2). Owner: "丢失的对偶式". Precondition: `accounts`
-/// of the reference and one candidate; `times` the outputs. Guarantee: δL(t) per output with its jackknife SE and
-/// the self-check's term. Work: bins × time points × a constant, counted.
-pub fn loss(accounts: &Accounts, candidate: usize, times: &[f64]) -> (Vec<(f64, f64)>, Work) {
-    todo!()
+/// The groups of the paths (the jackknife's units), ascending.
+fn groups(accounts: &Accounts) -> Vec<usize> {
+    let mut g: Vec<usize> = accounts.paths.as_ref().map(|p| p.set.paths.iter().map(|x| x.group).collect()).unwrap_or_default();
+    g.sort_unstable();
+    g.dedup();
+    g
+}
+
+/// The walks of the paths kept.
+fn walks<'a>(accounts: &'a Accounts, keep: &dyn Fn(usize) -> bool) -> Vec<Walk<'a>> {
+    let Some(paths) = accounts.paths.as_ref() else { return Vec::new() };
+    paths
+        .set
+        .paths
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| keep(*i))
+        .map(|(_, p)| Walk { weight: p.weight, history: &p.history, lost_at: p.lost_at })
+        .collect()
+}
+
+/// The whole conversion `once` and its delete-a-group jackknife: per output its value and SE (infinite with fewer
+/// than two groups). Each group left out redoes `once` on the other paths (spec §2: the statistics always so).
+fn with_jackknife<const K: usize>(
+    accounts: &Accounts,
+    times: &[f64],
+    once: &dyn Fn(&dyn Fn(usize) -> bool) -> Vec<[f64; K]>,
+) -> Vec<[(f64, f64); K]> {
+    let all = once(&|_| true);
+    let g = groups(accounts);
+    let group_of = |i: usize| accounts.paths.as_ref().map(|p| p.set.paths[i].group).unwrap_or(0);
+    let loo: Vec<Vec<[f64; K]>> =
+        if g.len() >= 2 { g.iter().map(|&out| once(&|i| group_of(i) != out)).collect() } else { Vec::new() };
+    (0..times.len())
+        .map(|k| {
+            std::array::from_fn(|j| {
+                let se = if loo.is_empty() {
+                    f64::INFINITY
+                } else {
+                    jackknife(&loo.iter().map(|v| v[k][j]).collect::<Vec<f64>>())
+                };
+                (all[k][j], se)
+            })
+        })
+        .collect()
+}
+
+/// The readings' time lattice: the walks' reading spacing, else the outputs'.
+fn lattice(accounts: &Accounts, times: &[f64]) -> f64 {
+    let from_walks = accounts
+        .paths
+        .as_ref()
+        .and_then(|p| p.set.paths.iter().find(|x| x.history.len() >= 2).map(|x| x.history[1].0 - x.history[0].0));
+    from_walks.or_else(|| times.windows(2).next().map(|w| w[1] - w[0])).filter(|&s| s > 0.0).unwrap_or(1.0)
+}
+
+/// The loss's A per output time by the first-order dual (spec §2.2). Owner: "丢失的对偶式". Precondition:
+/// `accounts` of the reference (model 0), the scouted model G (model 1) and the candidate; `times` the outputs.
+/// Guarantee: per output (|δL| + the self-check's |ΔL|/L·|δL|, its jackknife SE), and the signed δL. Work: bins ×
+/// time points × a constant (negligible, not counted).
+pub fn loss(accounts: &Accounts, candidate: usize, times: &[f64]) -> (Vec<(f64, f64)>, Vec<f64>, Work) {
+    let length = accounts.paths.as_ref().map(|p| p.run).unwrap_or(0.0).max(times.iter().copied().fold(0.0, f64::max));
+    let step = lattice(accounts, times);
+    let once = |keep: &dyn Fn(usize) -> bool| -> Vec<[f64; 2]> {
+        let w = walks(accounts, keep);
+        let s = pool::samples(accounts, candidate, keep);
+        let b = pool::bins(&s);
+        let Ok(back) = dual::backward(&b, accounts.escape, length, step) else { return vec![[0.0, 0.0]; times.len()] };
+        let dl = dual::delta_loss(&b, &back, &w, times);
+        // The self-check: the pooled model's L against the scout's curve on G mapped to the reference.
+        let bg = pool::bins(&pool::samples(accounts, 1, keep));
+        let dl_g = dual::delta_loss(&bg, &back, &w, times);
+        let l_model = dual::model_loss(&back, &w, times);
+        let l_walk = dual::walked_loss(&w, times);
+        (0..times.len())
+            .map(|k| {
+                let gap = (l_model[k] - (l_walk[k] - dl_g[k])).abs();
+                let check = if l_model[k] > 0.0 { gap / l_model[k] * dl[k].abs() } else { 0.0 };
+                [dl[k].abs() + check, dl[k]]
+            })
+            .collect()
+    };
+    let out = with_jackknife(accounts, times, &once);
+    (out.iter().map(|v| v[0]).collect(), out.iter().map(|v| v[1].0).collect(), Work::default())
 }
 
 /// The total temperature's A per output time (spec §2.3). Owner: "温度的 D_loc、J_lin、W，J_M 的上界，切线 α̃".
-/// Guarantee: δT(t) by the general form with the J_M bounds added. Work: the sweeps' counted work.
-pub fn temperature(accounts: &Accounts, candidate: usize, times: &[f64]) -> (Vec<(f64, f64)>, Work) {
-    todo!()
+/// Guarantee: per output (|δT| + the converted J_M bounds (µK), its jackknife SE), and the signed δT. Work: the
+/// regressions' (negligible, not counted; the sweeps' work is `paths::run`'s).
+pub fn temperature(accounts: &Accounts, candidate: usize, times: &[f64]) -> (Vec<(f64, f64)>, Vec<f64>, Work) {
+    let once = |keep: &dyn Fn(usize) -> bool| -> Vec<[f64; 2]> {
+        let w = walks(accounts, keep);
+        let s = pool::samples(accounts, candidate, keep);
+        let b = pool::bins(&s);
+        relax::temperature(&b, &s, &w, times).into_iter().map(|(dt, bound)| [dt.abs() + bound, dt]).collect()
+    };
+    let out = with_jackknife(accounts, times, &once);
+    (out.iter().map(|v| v[0]).collect(), out.iter().map(|v| v[1].0).collect(), Work::default())
 }
 
-/// The push's and the mean velocity's A per axis and output time (spec §2.4). Owner: "推力与速度的换算". Work:
-/// the regressions', counted.
+/// The push's and the mean velocity's A per axis and output time (spec §2.4): [push x, y, z, velocity x, y, z], each
+/// (A, SE). Owner: "推力与速度的换算". Work: the regressions' (negligible, not counted).
 pub fn motion(accounts: &Accounts, candidate: usize, times: &[f64]) -> (Vec<[(f64, f64); 6]>, Work) {
-    todo!()
+    let once = |keep: &dyn Fn(usize) -> bool| -> Vec<[f64; 6]> {
+        let w = walks(accounts, keep);
+        let s = pool::samples(accounts, candidate, keep);
+        relax::motion(&s, &w, times, accounts.hbar_over_mass)
+    };
+    (with_jackknife(accounts, times, &once), Work::default())
 }
 
-/// The second-order terms x·|δ| and e_path of one reading's first-order A (spec §2.5). Owner: "二阶项 x·|δ|、
-/// e_path". Inputs: the measured x, δ, the reading's kind (instantaneous or integral), x̄_G(t), A_T,G/T_ref and the
-/// reading's windows. Work: negligible, a few per window.
-pub fn second_order(x: f64, delta: f64, integral: bool, x_g: f64, relative_t_error: f64, windows: &[(f64, f64)]) -> (f64, f64) {
-    todo!()
+/// The second-order terms of one reading's first-order A at time t (spec §2.5): x·|δ|, and e_path =
+/// max(e_clock, e_stat). `series` the reading's signed first-order values per output time (t, value), ascending:
+/// instantaneous R_c(t), or integral A_c(t) = ∫₀ᵗ ḡ_c. e_clock: instantaneous |R_c(t) − R_c(t/(1 + x̄_G))|; integral
+/// x̄_G·|t·ḡ_c(t) − A_c(t)|, ḡ_c(t) the series' slope on the stretch holding t; the value at t/(1 + x̄_G) linear
+/// between the outputs. e_stat = (|A_T,G|/T_ref)·|A_c(t)|. Owner: "二阶项 x·|δ|、e_path". Work: negligible, a few.
+pub fn second_order(x: f64, delta: f64, series: &[(f64, f64)], t: f64, integral: bool, x_g: f64, relative_t_error: f64) -> (f64, f64) {
+    let value = |s: f64| -> f64 {
+        match series.iter().position(|p| p.0 >= s) {
+            None => series.last().map_or(0.0, |p| p.1),
+            Some(0) => series[0].1,
+            Some(i) => {
+                let (a, b) = (series[i - 1], series[i]);
+                a.1 + (s - a.0) / (b.0 - a.0) * (b.1 - a.1)
+            }
+        }
+    };
+    let here = value(t);
+    let e_clock = if integral {
+        let n = series.len();
+        let slope = if n < 2 {
+            0.0
+        } else {
+            let i = series.iter().position(|p| p.0 >= t).unwrap_or(n - 1).clamp(1, n - 1);
+            (series[i].1 - series[i - 1].1) / (series[i].0 - series[i - 1].0)
+        };
+        x_g * (t * slope - here).abs()
+    } else {
+        (here - value(t / (1.0 + x_g))).abs()
+    };
+    let e_stat = relative_t_error * here.abs();
+    (x * delta.abs(), e_clock.max(e_stat))
 }
+
+#[cfg(test)]
+mod tests;

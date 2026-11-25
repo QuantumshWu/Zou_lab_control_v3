@@ -426,16 +426,15 @@ pub fn fast_noise(fold: &Fold, probes: &[Mat; 3]) -> Result<([Herm; 3], Work), U
     // Back to the lab: tr(Kρ) = Σ k_(ab)ρ̂_(ab), ρ̂ = WρW†, so K = W†·k̃ᵀ·W, k̃_ab = k_(ab).
     let mut out: [Herm; 3] = Default::default();
     for (a, slot) in out.iter_mut().enumerate() {
-        let mut kt = Mat::zeros(n, n);
+        let mut kv = vec![C64::ZERO; n * n];
         for (i, &k) in fold.p.iter().enumerate() {
-            kt[(k % n, k / n)] = kp[(i, a)];
+            kv[k] = kp[(i, a)];
         }
         for (i, &k) in fold.f.iter().enumerate() {
-            kt[(k % n, k / n)] = kq[(i, a)];
+            kv[k] = kq[(i, a)];
         }
-        let (wk, w1) = Mat::adjoint_mul(&fold.basis.w, &kt);
-        let (k, w2) = Mat::mul(&wk, &fold.basis.w);
-        work += w1 + w2;
+        let (k, w) = operator_of(&fold.basis, &kv);
+        work += w;
         let mut h = Mat::zeros(n, n);
         for i in 0..n {
             for j in 0..n {
@@ -491,6 +490,23 @@ fn functional_of(basis: &Basis, o: &Mat) -> (Vec<C64>, Work) {
         }
     }
     (f, w1 + w2 + Work(MOVED * (n * n) as f64))
+}
+
+/// The lab operator O of a row vector f on the dressed coordinate: tr(Oρ) = Σ_(ab) f_(ab)ρ̂_(ab), ρ̂ = WρW†, so
+/// O = W†·f̃ᵀ·W, f̃_ab = f_(ab) -- the inverse of `functional_of` (`Sector::operator`'s body, shared with
+/// `fast_noise`).
+fn operator_of(basis: &Basis, f: &[C64]) -> (Mat, Work) {
+    let n = basis.n;
+    debug_assert_eq!(f.len(), n * n, "a row on the n² places");
+    let mut ft = Mat::zeros(n, n);
+    for a in 0..n {
+        for b in 0..n {
+            ft[(b, a)] = f[a * n + b];
+        }
+    }
+    let (wf, w1) = Mat::adjoint_mul(&basis.w, &ft);
+    let (o, w2) = Mat::mul(&wf, &basis.w);
+    (o, w1 + w2 + Work(MOVED * (n * n) as f64))
 }
 
 #[cfg(test)]
