@@ -12,8 +12,9 @@
 //!   F_tot = −∇H_eff − (i/2)Σ(L†∇L − ∇L†L) (`total_force`), K_a once a step on the middle node (`fast_noise_on_step`):
 //!   the sector of the node's states in its own dressed basis, the slow set every ground-like pair, the first map
 //!   with its k/k+1 account (`riccati::fold_maps`), the closed form `riccati::fast_noise`, and the first order along the
-//!   path from the three nodes' slopes (the node's own `fast_noise()` is never filled and not read). The account
-//!   (the map's error and (ν/κ_F,min)²) has no field to the ledger yet (status file).
+//!   path from the three nodes' slopes (the node's own `fast_noise()` is never filled and not read); saturated to
+//!   unseparated, the driven–spectator coherences moved into the fast set once. The account -- the map's error and
+//!   (ν/κ_F,min)², relative, per unit time -- goes to the trajectory's `Outcome::fast_account`.
 //! - The rate is factored (`factor`) and put through the step's Brownian increment and first moment in the reference's
 //!   flow (`spreading`).
 
@@ -22,6 +23,7 @@ use crate::reference::{dot, stumpff, stumpff3, Reference};
 use motion_core::units::rounding;
 use motion_core::{Herm, Mat, Mat3, Vec3, Work, C64, COMPLEX, DIVISION};
 use motion_model::riccati::{self, Fold, Sector};
+use motion_atom::GROUND;
 use motion_model::{decompose, Class, Node};
 
 /// The step's momentum diffusion on the middle state x (spec §7). Owner: "动量扩散的二次型". Precondition:
@@ -133,41 +135,81 @@ pub(crate) fn total_force(node: &Node, phases: &[C64], channels: &[ChannelAt]) -
     (out, Work(work))
 }
 
-/// K_f of one node at time t (spec §7 steps 1–5): the sector of the node's states in its own dressed basis (its rest
-/// group's block decomposition, `motion_model::decompose`), the slow set every ground-like pair, the exact fold
-/// (`riccati::fold_maps` with one map more than the first, its k/k+1 account in `Fold::errors`) and the closed form
-/// `riccati::fast_noise` on the probes. Returns K and the fold (for K_f⁽¹⁾'s solve). Err: unseparated, or the node's
-/// sector not made -- the trajectory fails ("快部分的光子不成", `18_solve.md` §5). Work: the parts', counted.
-pub(crate) fn fast_part(node: &Node, blocks: &[Vec<usize>], t: f64, probes: &[Mat; 3]) -> Result<([Herm; 3], Fold, Work), String> {
+/// One node's fast part (`fast_part`): K_f, the fold its first order solves on, the map's relative error and κ_F,min,
+/// the slowest decay of the fast set (1/µs).
+pub(crate) struct FastPart {
+    pub k: [Herm; 3],
+    pub fold: Fold,
+    pub map_error: f64,
+    pub slowest: f64,
+}
+
+/// K_f of one node at time t (spec §7 steps 1–5, 9): the sector of the node's states in its own dressed basis (its
+/// rest group's block decomposition, `motion_model::decompose`), the slow set every ground-like pair, the first map with
+/// its k/k+1 account (`riccati::fold_maps(…, 1)`, `Fold::errors`) and the closed form `riccati::fast_noise` on the
+/// probes. Saturated to unseparated (step 9): the coherences between driven states (ground-like dressed states of a
+/// block that holds an excited state) and spectators (those of an all-ground block) are moved into the fast set and the
+/// fold made once more. Err: unseparated again, or the node's sector not made -- the trajectory fails ("快部分的光子
+/// 不成", `18_solve.md` §5). Work: the parts', counted.
+pub(crate) fn fast_part(node: &Node, blocks: &[Vec<usize>], t: f64, probes: &[Mat; 3]) -> Result<(FastPart, Work), String> {
     let n = node.dimension();
     let g0 = Mat { rows: n, cols: n, data: node.generator(0).to_vec() };
     let (eig, w0) = decompose(&g0, blocks).map_err(|e| format!("the fast part's decomposition failed ({e:?})"))?;
     let (sector, w1) = Sector::of(node, &eig, t)?;
-    let p: Vec<usize> = (0..sector.dimension).filter(|&k| sector.ground_like[k]).collect();
-    let (fold, w2) = riccati::fold_maps(&sector, &p, 1).map_err(|e| format!("the fast part is unseparated ({:?})", e.what))?;
+    let mut work = w0.0 + w1.0;
+    let slow: Vec<usize> = (0..sector.dimension).filter(|&k| sector.ground_like[k]).collect();
+    let made = match riccati::fold_maps(&sector, &slow, 1) {
+        Ok(made) => made,
+        Err(_) => {
+            // The dressed states block after block (the sector's numbering): driven where the block holds an excited state.
+            let driven: Vec<bool> = eig.eig.blocks.iter().flat_map(|b| {
+                let excited = b.iter().any(|&i| i >= GROUND);
+                std::iter::repeat(excited).take(b.len())
+            }).collect();
+            let pairs = sector.pairs();
+            let narrowed: Vec<usize> = slow.iter().copied().filter(|&k| {
+                let (a, b) = pairs[k];
+                driven[a] == driven[b]
+            }).collect();
+            work += 4.0 * sector.dimension as f64;
+            riccati::fold_maps(&sector, &narrowed, 1).map_err(|e| format!("the fast part is unseparated ({:?})", e.what))?
+        }
+    };
+    let (fold, w2) = made;
     let (k, w3) = riccati::fast_noise(&fold, probes).map_err(|e| format!("the fast part is unseparated ({:?})", e.what))?;
-    Ok((k, fold, Work(w0.0 + w1.0 + w2.0 + w3.0)))
+    let in_p: std::collections::HashSet<usize> = fold.p.iter().copied().collect();
+    let slowest = (0..sector.dimension).filter(|k| !in_p.contains(k)).map(|k| -sector.mu[k].re).fold(f64::INFINITY, f64::min);
+    let map_error = fold.errors.map.max(fold.errors.dual);
+    work += w2.0 + w3.0 + 2.0 * sector.dimension as f64;
+    Ok((FastPart { k, fold, map_error, slowest }, Work(work)))
 }
 
-/// The explicit model's K_f on the step's middle with its first order along the path (spec §7 steps 1–6):
+/// The explicit model's K_f on the step's middle with its first order along the path (spec §7 steps 1–7):
 /// K = K_f(middle) − 𝓡_f†[K̇_f], K̇_f = (K_f(+) − K_f(−))/τ from the end nodes' own folds -- the past's
 /// F(t − s) ≈ F(t) − sḞ under ∫₀^∞ e^{𝓛s}ds = 𝓡 gives −𝓡²Ḟ = −𝓡[K̇] to first order; 𝓡_f†[·] is `fast_noise` on the
-/// middle's fold with K̇ as the probes. Work: three folds and four closed forms, counted.
-pub(crate) fn fast_noise_on_step(nodes: &[&Node; 3], times: &[f64; 3], blocks: &[Vec<usize>], probes: &[[Mat; 3]; 3], tau: f64) -> Result<([Herm; 3], Work), String> {
-    let (k_mid, fold, w0) = fast_part(nodes[1], blocks, times[1], &probes[1])?;
-    let (k_minus, _, w1) = fast_part(nodes[0], blocks, times[0], &probes[0])?;
-    let (k_plus, _, w2) = fast_part(nodes[2], blocks, times[2], &probes[2])?;
+/// middle's fold with K̇ as the probes. Returns K and the step's account (relative, per unit time): the map's error
+/// (the three nodes' largest) and the white-noise approximation's (ν/κ_F,min)², ν the step's largest beat rate
+/// `beat`. Work: three folds and four closed forms, counted.
+pub(crate) fn fast_noise_on_step(nodes: &[&Node; 3], times: &[f64; 3], blocks: &[Vec<usize>], probes: &[[Mat; 3]; 3], tau: f64, beat: f64) -> Result<([Herm; 3], (f64, f64), Work), String> {
+    let (mid, w0) = fast_part(nodes[1], blocks, times[1], &probes[1])?;
+    let (minus, w1) = fast_part(nodes[0], blocks, times[0], &probes[0])?;
+    let (plus, w2) = fast_part(nodes[2], blocks, times[2], &probes[2])?;
+    let k_mid = &mid.k;
     let slope: [Mat; 3] = std::array::from_fn(|a| Mat {
         rows: k_mid[a].0.rows,
         cols: k_mid[a].0.cols,
-        data: k_plus[a].0.data.iter().zip(&k_minus[a].0.data).map(|(p, m)| (*p - *m).scale(1.0 / tau)).collect(),
+        data: plus.k[a].0.data.iter().zip(&minus.k[a].0.data).map(|(p, m)| (*p - *m).scale(1.0 / tau)).collect(),
     });
-    let (first, w3) = riccati::fast_noise(&fold, &slope).map_err(|e| format!("the fast part's first order is unseparated ({:?})", e.what))?;
+    let (first, w3) = riccati::fast_noise(&mid.fold, &slope).map_err(|e| format!("the fast part's first order is unseparated ({:?})", e.what))?;
     let k = std::array::from_fn(|a| {
         Herm(Mat { rows: k_mid[a].0.rows, cols: k_mid[a].0.cols, data: k_mid[a].0.data.iter().zip(&first[a].0.data).map(|(x, y)| *x - *y).collect() })
     });
-    Ok((k, Work(w0.0 + w1.0 + w2.0 + w3.0)))
+    let map = mid.map_error.max(minus.map_error).max(plus.map_error);
+    let slowest = mid.slowest.min(minus.slowest).min(plus.slowest);
+    let white = if slowest > 0.0 { (beat / slowest).powi(2) } else { f64::INFINITY };
+    Ok((k, (map, white), Work(w0.0 + w1.0 + w2.0 + w3.0 + 10.0)))
 }
+
 /// A factor Λ of a second-moment rate C, ΛΛᵀ = C (positive semidefinite): the Cholesky factor with complete
 /// pivoting, ended at a pivot within its rounding -- C's entries err by at most γ_N·S (S = `scale`, N = `links` the
 /// operations behind an entry), so ‖ΔC‖₂ ≤ 3γ_N S, and after r columns a pivot moves by at most ‖ΔC‖₂(1 + ‖W‖₂²),
