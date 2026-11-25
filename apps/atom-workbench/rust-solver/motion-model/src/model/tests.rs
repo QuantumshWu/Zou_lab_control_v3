@@ -153,6 +153,14 @@ fn model_time_pgc3d_nodes() {
             eprintln!("TIME directs {}: atoms·r {}, places·r {}, places {}", f.directs.len(), f.directs.iter().map(|d| d.atoms.len() * d.basis.len()).sum::<usize>(), f.directs.iter().map(|d| d.places.len() * d.basis.len()).sum::<usize>(), f.directs.iter().map(|d| d.places.len()).sum::<usize>());
             eprintln!("TIME decay pairs {pairs}, components {comps}, entries {:?}", ent);
         }
+        {
+            let node = model.node(r, kappa, 0.0, making).unwrap();
+            let phases: Vec<C64> = node.beats().iter().map(|b| C64::cis(-b.value * 0.3)).collect();
+            let x: Vec<C64> = (0..node.dimension()).map(|i| C64::new(0.3 + 0.1 * i as f64, -0.2)).collect();
+            time("gradient_moment on a state", &mut || {
+                std::hint::black_box(node.gradient_moment(&phases, std::hint::black_box(&x)));
+            });
+        }
         time("take_node + drop", &mut || {
             drop(crate::node::flat::take_node(model.id.0, model.layout()));
         });
@@ -526,3 +534,45 @@ fn model_force_probe_signs() {
         assert!(f[1] * side < 0.0, "towards the trap's centre: {f:?}");
     }
 }
+
+/// `Node::gradient_moment` against the probes' `gradient` composed at the slots' phases and read on the state: equal
+/// to rounding (relative 1e-12) on PGC 3D's all-ground node (split) and the tweezer-beam's, at a time with every slot's
+/// phase turned and an arbitrary state.
+#[test]
+fn model_gradient_moment_is_the_probes() {
+    for name in ["tweezer-beam", "PGC3D"] {
+        let (scene, atom, tweezer) = if name == "PGC3D" { pgc3d() } else { let (s, a, t, _) = setup(name); (s, a, t) };
+        let (model, _) = Model::build(scene, atom, tweezer, ground(), None, 100.0, &|_, _| 10.0).expect("the model");
+        let node = model.point_node([0.05, 0.01, -0.02], [1.0, -1.0, 0.5], 0.3, Making { lift: false, probes: true }).unwrap();
+        let n = node.dimension();
+        let phases: Vec<C64> = node.beats().iter().map(|b| C64::cis(-b.value * 0.3)).collect();
+        let x: Vec<C64> = (0..n).map(|i| C64::new(0.3 + 0.1 * i as f64, -0.2 + 0.05 * (i % 3) as f64)).collect();
+        let norm: f64 = x.iter().map(|c| c.norm_sqr()).sum();
+        let probes = node.probes().unwrap();
+        let (got, _) = node.gradient_moment(&phases, &x);
+        let mut largest = 0.0f64;
+        let mut want = [[0.0; 3]; 3];
+        for a in 0..3 {
+            for b in 0..3 {
+                let part = &probes.gradient[crate::node::tensor_index(a, b)];
+                let mut v = C64::ZERO;
+                for (k, ph) in phases.iter().enumerate() {
+                    for i in 0..n {
+                        for j in 0..n {
+                            v += x[i].conj() * part[k * n * n + i * n + j] * x[j] * *ph;
+                        }
+                    }
+                }
+                want[a][b] = v.re / norm;
+                largest = largest.max(want[a][b].abs());
+            }
+        }
+        for a in 0..3 {
+            for b in 0..3 {
+                assert!((got[a][b] - want[a][b]).abs() <= 1e-12 * largest, "{name} ({a},{b}): {} against {}", got[a][b], want[a][b]);
+            }
+        }
+        eprintln!("MOMENT {name}: {got:?}");
+    }
+}
+

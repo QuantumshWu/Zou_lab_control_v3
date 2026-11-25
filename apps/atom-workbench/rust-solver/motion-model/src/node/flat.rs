@@ -245,6 +245,61 @@ impl Node {
         let range = c.start as usize..c.end as usize;
         (c, &self.jump[range.clone()], &self.jump_grad[range])
     }
+    /// The channels' absorbed-recoil second moment on a state, Re⟨x|Σ_k e_k·gradient[ab]_k|x⟩/‖x‖² (`Probes::gradient`
+    /// composed at the slots' phases `phases` and read on x), without the probes: per component its ∂_aℓ·x (n per
+    /// axis), then per decay pair with a slot ¼Σ_b (conj(∂_aℓ_l x)_b (∂_bℓ_r x)_b + conj(∂_bℓ_l x)_b (∂_aℓ_r x)_b) at
+    /// its slot's phase -- the probes' sum in another order (equal to rounding). The node need not be made with the
+    /// probes. Work: per entry 3 `COMPLEX`, per pair 18n `COMPLEX`.
+    pub fn gradient_moment(&self, phases: &[C64], x: &[C64]) -> ([[f64; 3]; 3], Work) {
+        let n = self.layout.n;
+        let norm: f64 = x.iter().map(|c| c.norm_sqr()).sum();
+        // Per component (in the classes' order) its ∂_aℓ·x, [component][axis][row] in one buffer.
+        let comps: usize = self.layout.classes.iter().map(|c| c.components.len()).sum();
+        let mut u = vec![C64::ZERO; comps * 3 * n];
+        let mut first = Vec::with_capacity(self.layout.classes.len());
+        let (mut at, mut entries) = (0usize, 0usize);
+        for class in &self.layout.classes {
+            first.push(at);
+            for c in &class.components {
+                let v = &mut u[at * 3 * n..(at + 1) * 3 * n];
+                for (e, &(b, a)) in c.entries.iter().enumerate() {
+                    let (g, xa) = (self.jump_grad[c.start as usize + e], x[a as usize]);
+                    for i in 0..3 {
+                        v[i * n + b as usize] += g[i] * xa;
+                    }
+                }
+                entries += c.entries.len();
+                at += 1;
+            }
+        }
+        let mut m = [[C64::ZERO; 3]; 3];
+        let mut pairs = 0usize;
+        for pair in &self.layout.decay_pairs {
+            let Some(slot) = pair.slot else { continue };
+            let (li, ri) = (first[pair.left.0 as usize] + pair.left.1 as usize, first[pair.right.0 as usize] + pair.right.1 as usize);
+            let (l, r) = (&u[li * 3 * n..(li + 1) * 3 * n], &u[ri * 3 * n..(ri + 1) * 3 * n]);
+            let ph = phases[slot as usize];
+            for a in 0..3 {
+                for b in a..3 {
+                    let (la, lb, ra, rb) = (&l[a * n..(a + 1) * n], &l[b * n..(b + 1) * n], &r[a * n..(a + 1) * n], &r[b * n..(b + 1) * n]);
+                    let mut sum = C64::ZERO;
+                    for row in 0..n {
+                        sum += la[row].conj() * rb[row] + lb[row].conj() * ra[row];
+                    }
+                    m[a][b] += ph * sum * 0.25;
+                }
+            }
+            pairs += 1;
+        }
+        let mut out = [[0.0; 3]; 3];
+        for a in 0..3 {
+            for b in a..3 {
+                out[a][b] = m[a][b].re / norm;
+                out[b][a] = out[a][b];
+            }
+        }
+        (out, Work(COMPLEX * (3 * entries + 18 * n * pairs) as f64))
+    }
     /// The lift (n_Q × n row-major) and its three gradients, none unless the node was made with the lift.
     pub fn lift(&self) -> Option<(&[C64], [&[C64]; 3])> {
         if self.lift.is_empty() {
