@@ -563,5 +563,17 @@ fn slot_of(beats: &[f64], omega: f64) -> Option<usize> {
     beats.iter().position(|&b| (b - omega).abs() <= rounding(4) * (b.abs() + omega.abs()))
 }
 
+/// The split's pre-laid targets (spec `12_structure_fold.md` §6.2), laid at model build by integer beats; owned by
+/// `Split`, not by the node layout.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct SplitLayout {
+    /// Per folded beat k: its slot and the between-parts elements (b, a) on P, P_k.
+    pub folded: Vec<(u32, Vec<(u16, u16)>)>,
+    /// Per product (k, k′): the slot κ(k, k′) it lands on.
+    pub products: Vec<(u32, u32, u32)>,
+    /// Per dressing (component slot m, k): the slot it lands on.
+    pub dressings: Vec<(u32, u32, u32)>,
+}
+
 #[cfg(test)]
 mod tests;

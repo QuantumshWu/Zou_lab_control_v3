@@ -25,6 +25,6 @@ pub use fold::{
 };
 pub use model::Model;
 pub use node::{nodes_made, Channel, ChannelPart, Class, Deviation, FastNoise, Node};
-pub use split::{parts_gap, GapElement, Split, SplitRecord};
-pub use structure::{zero, Beat, DropBound, DropCandidate, Frame, Retained, SplitLayout, Structure, Term, Tier};
+pub use split::{parts_gap, GapElement, Split, SplitLayout, SplitRecord};
+pub use structure::{zero, Beat, DropBound, DropCandidate, Frame, Retained, Structure, Term, Tier};
 pub use tables::{IntensityBox, Plan, Reach, TableRecord, Walked};

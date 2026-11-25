@@ -31,7 +31,7 @@ mod judge;
 mod layout;
 
 pub use drop::{DropBound, DropCandidate};
-pub use layout::{ClassLayout, ComponentLayout, DecayPair, LiftGroup, NodeLayout, SplitLayout};
+pub(crate) use layout::layout_of;
 pub(crate) use drop::least_work_measure;
 
 use crate::fold::Draft;
