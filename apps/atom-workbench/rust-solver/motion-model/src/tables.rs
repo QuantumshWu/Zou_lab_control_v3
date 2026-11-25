@@ -463,8 +463,8 @@ fn largest(samples: &[Sample], rate: bool, f: impl Fn(&Sample, &ClassScale) -> f
 /// four momenta, t = 0) the exact fixed matrices, ‖R‖₂, ρ, the class scales and the contraction's work of every
 /// pair; (2) per pair its shares -- the largest tails at J_r, J_f − 1 over the samples --, its deviation the tails,
 /// the laying share (the rate share) and the ΔG bound over [0, 1], its work the samples' mean, its W; the least W;
-/// none where no pair has a finite W (no tables: `Ok(None)`); (3) the pieces laid to the rate share (`lay::pieces`), J = 0..max(J_r*, J_f*) + 1 held (a faster atom takes one
-/// term more). Work: all of it counted.
+/// none where no pair has a finite W (no tables: `Ok(None)`); (3) the pieces laid to the rate share
+/// (`lay::pieces`), J = 0..max(J_r*, J_f*) + 1 held (a faster atom takes one term more). Work: all of it counted.
 pub(crate) fn buy_with<T: Tabled>(t: &T, reach: Reach, samples: &[Vec3; 4]) -> Result<(Option<Plan>, Work), String> {
     let mut work = Work(0.0);
     let (blocks, segments) = (t.blocks(), t.segments());
