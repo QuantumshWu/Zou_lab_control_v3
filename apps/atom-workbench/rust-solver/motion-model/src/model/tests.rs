@@ -111,6 +111,21 @@ fn model_time_pgc3d_nodes() {
         });
         let node = model.node(r, kappa, 0.0, making).unwrap();
         eprintln!("TIME node deviation {:?}, work {:.3e}", node.deviation(), node.work().0);
+        drop(node);
+        time("D1 FoldPoint::of", &mut || {
+            FoldPoint::of(model.fold_plan(), model.scene(), r, kappa, 0.0);
+        });
+        let (point, _) = FoldPoint::of(model.fold_plan(), model.scene(), r, kappa, 0.0);
+        time("inputs_at", &mut || {
+            model.with_side(|side| crate::tables::glue_inputs_at(side, &point));
+        });
+        crate::tables::read_stages_reset();
+        time("table_node (D2-D12)", &mut || {
+            model.with_side(|side| drop(crate::tables::table_node(model.id.0, side, model.plan.as_ref().unwrap(), &point, making).unwrap()));
+        });
+        let st = crate::tables::read_stages_reset();
+        let per = |x: f64| x / (reps + 1) as f64 * 1e6;
+        eprintln!("TIME stages µs: D2 {:.2} D3-4 {:.2} D5 {:.2} D6 {:.2} D7 {:.2} D8 {:.2} D9-11 loop {:.2} D10 {:.2} D11 {:.2} D12 {:.2}", per(st[0]), per(st[1]), per(st[2]), per(st[3]), per(st[4]), per(st[5]), per(st[6]), per(st[7]), per(st[8]), per(st[9]));
     }
     if let Some(p) = model.tables() {
         eprintln!("TIME record after {:?}", p.record());

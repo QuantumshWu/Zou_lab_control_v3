@@ -45,6 +45,13 @@ mod reach;
 
 pub use read::Tables as Plan;
 pub(crate) use glue::{buy_tables, table_node, ModelSide};
+#[cfg(test)]
+pub(crate) use glue::inputs_at as glue_inputs_at;
+/// The table node's stage times so far (seconds), reset to zero (tests' profile).
+#[cfg(test)]
+pub(crate) fn read_stages_reset() -> [f64; 10] {
+    read::STAGES.with(|s| std::mem::take(&mut *s.borrow_mut()))
+}
 
 pub use reach::{IntensityBox, Reach};
 

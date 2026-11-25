@@ -642,18 +642,38 @@ pub(crate) struct Made {
     pub most: [[f64; 2]; KINDS],
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Per stage of the table node (D2, D3–D4, D5, D6, D7, D8, D9–D11's loop, D10, D11, D12) its time, the tests'
+    /// profile.
+    pub(crate) static STAGES: std::cell::RefCell<[f64; 10]> = const { std::cell::RefCell::new([0.0; 10]) };
+}
+#[cfg(test)]
+fn stage(k: usize, clock: &mut std::time::Instant) {
+    let now = std::time::Instant::now();
+    STAGES.with(|s| s.borrow_mut()[k] += (now - *clock).as_secs_f64());
+    *clock = now;
+}
+#[cfg(not(test))]
+fn stage(_: usize, _: &mut ()) {}
+
 /// D2–D12 (spec §8): the table node at the point into `node` (taken from the pool and started by the caller). Refused
 /// where the tables do not read the point. `split` the model's split where it splits: D12 then hands the node, at −θ
 /// and without the decay, to `split_into_flat`, which makes the decay after the dressing. Work: the node's `work`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making: Making, rule: TermsRule, inputs: &NodeInputs, split: Option<&crate::split::Split>, sc: &mut TableScratch, node: &mut Node) -> Result<Made, Refused> {
     let mut work = Work(0.0);
+    #[cfg(test)]
+    let mut clock = std::time::Instant::now();
+    #[cfg(not(test))]
+    let mut clock = ();
     // D2.
     let piece = match tables.piece_at(point.s) {
         Some(p) => p,
         None => return Err(if point.s < tables.low { Refused::Below } else { Refused::Void }),
     };
     work += read_norms(fold, tables, piece, point, sc)?;
+    stage(0, &mut clock);
     // D3 (J = 0), the weights, D4.
     work += atom_values(fold, point, &mut sc.x);
     work += coords(fold, point, sc, 0, 1, tables.held);
@@ -661,15 +681,19 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     work += Work(24.0 * node.jump.len() as f64);
     // D4 needs ψ at J = 0 only (its powers are of the atoms' shifts).
     work += tail_prep(fold, tables, point, sc);
+    stage(1, &mut clock);
     // D5.
     let p = &tables.pieces[piece];
     let (mut t, mut dt) = (std::mem::take(&mut sc.t), std::mem::take(&mut sc.dt));
     work += chebyshev_at(p.range, p.m, point.s, &mut t, &mut dt);
     (sc.t, sc.dt) = (t, dt);
+    stage(2, &mut clock);
     // D6.
     work += direct_into(fold, &sc.x, node);
+    stage(3, &mut clock);
     // D7.
     work += sum_range(fold, tables, piece, sc, making, 0, 1);
+    stage(4, &mut clock);
     let padded: Vec<usize> = tables.segments.iter().map(|s| s.padded).collect();
     let row = tables.held + 2;
     // most₀: the values with the first term laid aside.
@@ -708,6 +732,7 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
             }
         }
     };
+    stage(5, &mut clock);
     // D9, D11's check, D9 again while short.
     work += coords(fold, point, sc, 1, j, tables.held);
     work += sum_range(fold, tables, piece, sc, making, 1, j);
@@ -732,6 +757,7 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
             TermsRule::Exactly(_) => break most,
         }
     };
+    stage(6, &mut clock);
     // D10.
     work += lay(fold, &sc.sums, &padded, making, &point.grad_s, node);
     work += weigh(&sc.we, node);
@@ -744,6 +770,7 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
         }
         m
     };
+    stage(7, &mut clock);
     // D11: the deviation (spec §4).
     let tail = tails(sc, &most, j);
     let interpolation = interpolation(fold, tables, piece, point, sc, j, &most, making);
@@ -773,6 +800,7 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     };
     let whole = shifted + tables.dropped + x_w + direct_tw;
     node.deviation = [tail[0] + interpolation[0] + whole, tail[1] + interpolation[1] + whole];
+    stage(8, &mut clock);
     // D12.
     let n = node.dimension();
     for (a, &f) in fold.frame_diagonal.iter().enumerate().take(n) {
@@ -785,6 +813,7 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
         }
         _ => node.finish_decay(),
     };
+    stage(9, &mut clock);
     node.work += work;
     Ok(Made { tail, shifted, interpolation, terms: j, beyond, piece, most })
 }
