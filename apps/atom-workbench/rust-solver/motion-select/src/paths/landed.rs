@@ -46,7 +46,7 @@ fn drawn_at(paths: &Paths, path: &Path, window: usize) -> Option<(f64, (usize, O
 /// A landing made again at node i of a model on its slow set there (§12's rare case). Work: the node's, counted.
 fn again(model: &Model, reference: bool, path: &Path, i: usize, k: usize, rho: &Mat) -> (Option<Landed>, Work) {
     let (t, r, kappa) = path.nodes[i];
-    let Ok(node) = model.point_node(&r, &kappa, t) else { return (None, Work::default()) };
+    let Ok(node) = model.point_node(r, kappa, t, super::site::BARE) else { return (None, Work::default()) };
     let mut work = node.work();
     let making = site_making(model, reference);
     let (rates, w) = Rates::of(&node, kappa.map(|x| making.hbar_over_mass * x), t);

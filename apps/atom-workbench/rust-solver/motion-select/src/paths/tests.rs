@@ -1,5 +1,5 @@
 use super::*;
-use crate::testing::{hand_blocks, hand_classes, hand_node, N};
+use crate::testing::{hand_blocks, hand_node, N};
 use hand::{full, Transfer};
 use motion_core::{expm_eig, Mat};
 use motion_model::riccati::Rates;
@@ -28,8 +28,8 @@ fn window_means_take_the_nodes_inside() {
 /// The hand node's Site at time t on all its ground-like pairs (the reference's refinement on), static (no neighbours).
 fn hand_site(t: f64, dual: bool) -> Site {
     let (blocks, counts) = hand_blocks();
-    let classes = hand_classes();
-    let making = Making { blocks: &blocks, ground: Some(counts), classes: &classes, hbar_over_mass: 1.0 };
+    let shown: Vec<usize> = (0..N).collect();
+    let making = Making { blocks: &blocks, ground: Some(counts), hbar_over_mass: 1.0, p_states: &shown, q_states: &[] };
     let node = hand_node(t);
     let (rates, _) = Rates::of(&node, [0.0; 3], t);
     Site::make(&node, None, &rates, None, &making, usize::MAX, false, dual, false).unwrap().0.expect("made")
@@ -145,7 +145,7 @@ fn a_landing_on_the_slow_manifold_has_no_excess_photons() {
 #[test]
 fn memory_at_reads_the_node_folds_decay() {
     let (blocks, _) = hand_blocks();
-    let m = memory_at(hand_node(0.0), &blocks, &hand_classes(), 1.0);
+    let m = memory_at(&hand_node(0.0), &blocks, 1.0);
     assert!(m.is_finite() && m > 0.0, "{m}");
 }
 

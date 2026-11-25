@@ -154,7 +154,8 @@ pub(crate) fn record(site: &Site, x: &[C64], read: &Read, model: &Model) -> (Rec
             _ => f,
         }
     };
-    let force = [0, 1, 2].map(|a| covector(&site.lab.force[a], &mut work));
+    let probes = site.lab.force.as_ref().expect("a scanned node holds its probes");
+    let force = [0, 1, 2].map(|a| covector(&probes[a], &mut work));
     let at = places(site);
     // The J_lin sources src_a = Σ_c b_c,a·L_cρL_c† − (Σ_c b_c,a·λ_c)·ρ: each channel's kick (its three axes at once)
     // and L_cρL_c† (no axis in it) made once.
@@ -177,7 +178,7 @@ pub(crate) fn record(site: &Site, x: &[C64], read: &Read, model: &Model) -> (Rec
         work += w;
         take(&wv, &at)
     });
-    let var_force = [0, 1, 2].map(|a| variance(&site.lab.force[a], rho, &mut work));
+    let var_force = [0, 1, 2].map(|a| variance(&probes[a], rho, &mut work));
     let (m, k, w) = forms(site, rho);
     work += w;
     let depths = model.depths();

@@ -256,7 +256,7 @@ fn pre_scan(path: &Path, model: &Model, reference: bool) -> Result<(Vec<CutInput
     let mut cuts = Vec::new();
     let making = site_making(model, reference);
     for &(t, r, kappa) in path.nodes.iter().step_by(CUT_EVERY) {
-        let node = model.point_node(&r, &kappa, t)?;
+        let node = model.point_node(r, kappa, t, site::BARE)?;
         work += node.work();
         let (sector, w) = node_sector(&node, &making)?;
         work += w;
@@ -272,8 +272,9 @@ fn site_making(model: &Model, reference: bool) -> site::Making<'_> {
     site::Making {
         blocks,
         ground: reference.then(|| blocks.iter().map(|b| b.iter().filter(|&&i| states[i] < motion_atom::GROUND).count()).collect()),
-        classes: model.classes(),
         hbar_over_mass: model.scene().hbar_over_mass(),
+        p_states: states,
+        q_states: &model.fold_plan().q,
     }
 }
 
@@ -281,8 +282,8 @@ fn site_making(model: &Model, reference: bool) -> site::Making<'_> {
 fn node_sector(node: &Node, making: &site::Making<'_>) -> Result<(Sector, Work), String> {
     let n = node.dimension();
     let mut g0 = Mat::zeros(n, n);
-    for (slot, &w) in node.beats().iter().enumerate() {
-        let ph = C64::cis(-w * node.t);
+    for (slot, b) in node.beats().iter().enumerate() {
+        let ph = C64::cis(-b.value * node.t);
         for (e, x) in g0.data.iter_mut().zip(node.generator(slot)) {
             *e = e.mul_add(*x, ph);
         }
@@ -651,20 +652,20 @@ pub(crate) fn combine(paths: &Paths, models: &[&Model], walks: Vec<ModelWalk>) -
 /// τ_mem at one node of a model (spec §6: the selection's first estimate, at the scout's start): `memory_at` on the
 /// model's own point node. Work: the node's, counted (the frame's not returned by `memory_at`).
 pub(crate) fn initial_memory(model: &Model, t: f64, r: Vec3, kappa: Vec3) -> (f64, Work) {
-    let Ok(node) = model.point_node(&r, &kappa, t) else { return (f64::INFINITY, Work::default()) };
+    let Ok(node) = model.point_node(r, kappa, t, site::BARE) else { return (f64::INFINITY, Work::default()) };
     let work = node.work();
     let blocks = &model.structure().blocks;
-    (memory_at(node, blocks, model.classes(), model.scene().hbar_over_mass()), work)
+    (memory_at(&node, blocks, model.scene().hbar_over_mass()), work)
 }
 
 /// τ_mem at a node at hand (spec §6; the split's prior reads it at the structure point, `12_structure_fold.md` §6.4):
 /// the node's decomposition with the reference's ground refinement (each block's ground count, its node states below
 /// `GROUND`), the sector, the slow set by the cut (§4.3), the fold, the node check and `riccati::memory` on eig(Λ_k).
 /// Infinite where the node does not separate. Precondition: the node's states P ground first. Work: not returned.
-pub fn memory_at(node: Node, blocks: &[Vec<usize>], classes: &[motion_model::Class], hbar_over_mass: f64) -> f64 {
+pub fn memory_at(node: &Node, blocks: &[Vec<usize>], hbar_over_mass: f64) -> f64 {
     let ground: Vec<usize> = blocks.iter().map(|b| b.iter().filter(|&&i| i < motion_atom::GROUND).count()).collect();
-    let making = site::Making { blocks, ground: Some(ground), classes, hbar_over_mass };
-    let Ok((sector, _)) = node_sector(&node, &making) else { return f64::INFINITY };
+    let making = site::Making { blocks, ground: Some(ground), hbar_over_mass, p_states: &[], q_states: &[] };
+    let Ok((sector, _)) = node_sector(node, &making) else { return f64::INFINITY };
     let c = CutInputs::of(&sector);
     let Some(k) = cut(&c.moduli, c.floor, c.gap, 0) else { return f64::INFINITY };
     let p = site::slow_set(&sector, k);

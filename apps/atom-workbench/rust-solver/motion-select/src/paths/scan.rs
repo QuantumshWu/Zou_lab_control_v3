@@ -14,7 +14,7 @@ use super::read::{reading, rows_of, Read};
 use super::record::{record, Record};
 use super::site::{order_of, stride, substeps, Kind, Making, Site, V, VARIANTS};
 use motion_model::riccati::Rates;
-use motion_model::Node;
+use motion_model::NodeRef;
 use super::start::{enter, Target};
 use super::{Path, Paths};
 use crate::landing::Landing;
@@ -105,11 +105,12 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
     let making = Making {
         blocks,
         ground: reference.then(|| blocks.iter().map(|b| b.iter().filter(|&&i| states[i] < motion_atom::GROUND).count()).collect()),
-        classes: model.classes(),
         hbar_over_mass: model.scene().hbar_over_mass(),
+        p_states: states,
+        q_states: &model.fold_plan().q,
     };
     let mut work = Work::default();
-    let mut made_nodes: BTreeMap<usize, (Node, Rates)> = BTreeMap::new();
+    let mut made_nodes: BTreeMap<usize, (NodeRef, Rates)> = BTreeMap::new();
     let mut sites: BTreeMap<usize, Site> = BTreeMap::new();
     let mut made = from;
     let mut out = Scanned {
@@ -140,7 +141,7 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
         let lo = from.saturating_sub(2);
         for i in lo..=from.min(path_end) {
             let (t, r, kappa) = nodes[i];
-            let node = model.point_node(&r, &kappa, t)?;
+            let node = model.point_node(r, kappa, t, if i >= from { super::site::READ } else { super::site::BARE })?;
             work += node.work();
             let (rates, w) = Rates::of(&node, kappa.map(|x| making.hbar_over_mass * x), t);
             work += w;
@@ -161,11 +162,11 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
         if made <= last && !stopped {
             let upto = (made + block).min(last + 1);
             let need: Vec<usize> = (made.saturating_sub(1)..=upto.min(last)).filter(|i| !made_nodes.contains_key(i)).collect();
-            let built: Vec<Result<((Node, Rates), Work), String>> = need
+            let built: Vec<Result<((NodeRef, Rates), Work), String>> = need
                 .par_iter()
                 .map(|&i| {
                     let (t, r, kappa) = nodes[i];
-                    let node = model.point_node(&r, &kappa, t)?;
+                    let node = model.point_node(r, kappa, t, super::site::READ)?;
                     let mut work = node.work();
                     let (rates, w) = Rates::of(&node, kappa.map(|k| making.hbar_over_mass * k), t);
                     work += w;
@@ -393,7 +394,7 @@ fn arrive(out: &mut Scanned, sites: &BTreeMap<usize, Site>, v: usize, i: usize, 
     };
     let (w, wk) = full(site, x, z.as_ref());
     work += wk;
-    let (mut read, wk) = reading(site, &w);
+    let (mut read, wk) = reading(site, &w, v == V);
     read.round = round;
     work += wk;
     // The window entries: the first separated node of each window the variant reads.
