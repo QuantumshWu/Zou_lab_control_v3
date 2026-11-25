@@ -38,8 +38,8 @@ fn majority_is_the_most_frequent_cut_ties_to_the_larger() {
 fn scanned(rows: &[f64], v: &[f64], v2: &[f64]) -> (crate::paths::Paths, crate::paths::Path, Scanned) {
     use crate::paths::read::Read;
     use crate::paths::site::{V, V2, VARIANTS};
-    let path = crate::paths::Path { walk: 0, group: 0, lost: false, weight: 1.0, start: 0.0, nodes: vec![(0.0, [0.0; 3], [0.0; 3]), (1.0, [0.0; 3], [0.0; 3])], ground: Vec::new(), history: Vec::new(), lost_at: None };
-    let paths = crate::paths::Paths { set: crate::paths::PathSet { paths: vec![path.clone()] }, spacing: 1.0, length: 1.0, windows: vec![(0.0, 1.0)], run: 1.0, substeps: 1 };
+    let path = crate::paths::Path { walk: 0, group: 0, lost: false, late: false, weight: 1.0, start: 0.0, nodes: vec![(0.0, [0.0; 3], [0.0; 3]), (1.0, [0.0; 3], [0.0; 3])], ground: Vec::new(), history: Vec::new(), lost_at: None };
+    let paths = crate::paths::Paths { set: crate::paths::PathSet { paths: vec![path.clone()] }, spacing: 1.0, length: 1.0, windows: vec![(0.0, 1.0)], window_ids: vec![0], run: 1.0, late: None, substeps: 1 };
     let read = |t: f64, r: &[f64]| Read { t, rows: r.to_vec(), force: [0.0; 3], diffusion: [0.0; 3], rho: motion_core::Mat::zeros(1, 1), populations: [0.0; motion_atom::GROUND], trace: 1.0, rate: 0.0, round: 0.0 };
     let mut reads: [Vec<(usize, Read)>; VARIANTS] = Default::default();
     for (variant, out) in reads.iter_mut().enumerate() {
@@ -51,7 +51,7 @@ fn scanned(rows: &[f64], v: &[f64], v2: &[f64]) -> (crate::paths::Paths, crate::
         records: Vec::new(),
         checks: Vec::new(),
         landed: Vec::new(),
-        entries: vec![Default::default()],
+        entries: Default::default(),
         separated: Default::default(),
         slow_k: Default::default(),
         checked: Default::default(),
@@ -61,6 +61,7 @@ fn scanned(rows: &[f64], v: &[f64], v2: &[f64]) -> (crate::paths::Paths, crate::
         memory: 0.0,
         work: motion_core::Work::default(),
         pending_in: None,
+        stations: Default::default(),
     };
     (paths, path, s)
 }
@@ -68,16 +69,13 @@ fn scanned(rows: &[f64], v: &[f64], v2: &[f64]) -> (crate::paths::Paths, crate::
 #[test]
 fn rows_that_left_the_densities_halve_h() {
     let fine = [0.5, 0.5];
-    let (paths, path, s) = scanned(&fine, &fine, &fine);
-    assert!(!coarse(&paths, path_ref(&path), &s));
+    let (paths, _, s) = scanned(&fine, &fine, &fine);
+    assert!(!coarse(&paths, &s));
     // A row out of [0, 1] by more than the share: no density.
-    let (paths, path, s) = scanned(&fine, &[1.3, -0.3], &[1.3, -0.3]);
-    assert!(coarse(&paths, path_ref(&path), &s));
+    let (paths, _, s) = scanned(&fine, &[1.3, -0.3], &[1.3, -0.3]);
+    assert!(coarse(&paths, &s));
     // V against V₂ apart but both densities: the probe's account, not this one.
-    let (paths, path, s) = scanned(&fine, &[0.5, 0.5], &[0.51, 0.49]);
-    assert!(!coarse(&paths, path_ref(&path), &s));
+    let (paths, _, s) = scanned(&fine, &[0.5, 0.5], &[0.51, 0.49]);
+    assert!(!coarse(&paths, &s));
 }
 
-fn path_ref(p: &crate::paths::Path) -> &crate::paths::Path {
-    p
-}

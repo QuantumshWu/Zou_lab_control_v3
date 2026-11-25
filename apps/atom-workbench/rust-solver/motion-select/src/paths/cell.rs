@@ -81,14 +81,6 @@ struct Sub {
     h: f64,
 }
 
-/// φ_m(w) = ∫₀¹ x^m e^{wx} dx and ψ_m(w) = ∫₀¹ (1 − x)^m e^{wx} dx for m = 0, 1, 2 and Re w ≤ 0: the series
-/// φ_m = Σ wⁿ/(n!(n + m + 1)), ψ_m = Σ wⁿ·m!/(n + m + 1)! to round-off where |w| ≤ 1 (`kernel_series`); beyond, the recursions
-/// φ₀ = ψ₀ = (e^w − 1)/w, φ_m = (e^w − m·φ_{m−1})/w, ψ_m = (m·ψ_{m−1} − 1)/w, whose leading terms do not cancel there.
-/// Work: none returned (`kernels_counted` returns it).
-pub(crate) fn kernels(w: C64) -> ([C64; 3], [C64; 3]) {
-    let (phi, psi, _) = kernels_counted(w);
-    (phi, psi)
-}
 
 /// The series' coefficients of `kernels_counted`, φ_m: 1/(n!(n + m + 1)), ψ_m: m!/(n + m + 1)!, n = 0 … N, and N:
 /// the least with 2/(N + 1)! ≤ u·cos(1)/(3e). For |w| ≤ 1 and Re w ≤ 0 each term is at most 1/n!, so the tail past N
@@ -130,8 +122,11 @@ fn kernel_series() -> &'static [[[f64; 3]; 2]] {
 /// each), five subtractions, two scalings.
 const KERNEL_RECURSION: f64 = ELEMENTARY + 5.0 * (DIVISION + 2.0 * COMPLEX) + 5.0 * MOVED + COMPLEX;
 
-/// `kernels` and its work: the six series by Horner on `kernel_series`'s coefficients where |w| ≤ 1, else the
-/// recursions. Work: counted as performed (six Horner steps a coefficient, or the recursions').
+/// φ_m(w) = ∫₀¹ x^m e^{wx} dx and ψ_m(w) = ∫₀¹ (1 − x)^m e^{wx} dx for m = 0, 1, 2 and Re w ≤ 0: the series
+/// φ_m = Σ wⁿ/(n!(n + m + 1)), ψ_m = Σ wⁿ·m!/(n + m + 1)! to round-off where |w| ≤ 1 (`kernel_series`); beyond, the recursions
+/// φ₀ = ψ₀ = (e^w − 1)/w, φ_m = (e^w − m·φ_{m−1})/w, ψ_m = (m·ψ_{m−1} − 1)/w, whose leading terms do not cancel there.
+/// The six series by Horner on `kernel_series`'s coefficients where |w| ≤ 1, else the recursions. Work: counted as
+/// performed (six Horner steps a coefficient, or the recursions').
 pub(crate) fn kernels_counted(w: C64) -> ([C64; 3], [C64; 3], Work) {
     if w.abs() <= 1.0 {
         let c = kernel_series();

@@ -35,9 +35,10 @@ pub(crate) fn drawn(paths: &Paths, path: &Path, window: usize) -> Option<(usize,
 /// The drawn time and `drawn`'s nodes.
 fn drawn_at(paths: &Paths, path: &Path, window: usize) -> Option<(f64, (usize, Option<usize>))> {
     let win = paths.windows[window];
-    let mut stream = Stream::new(SEED, Purpose::Landing(window as u64), path.walk);
-    let t = path.start + win.0 + (win.1 - win.0) * stream.uniform();
-    let inner: Vec<usize> = (0..path.nodes.len()).filter(|&i| super::inside(path.nodes[i].0, path.start, win)).collect();
+    // Seeded by the window's place in the grid (spec §9.1, §12): its draw stands as the windows before it go unread.
+    let mut stream = Stream::new(SEED, Purpose::Landing(paths.window_ids[window]), path.walk);
+    let t = win.0 + (win.1 - win.0) * stream.uniform();
+    let inner: Vec<usize> = (0..path.nodes.len()).filter(|&i| super::inside(path.nodes[i].0, win)).collect();
     let near = inner.iter().copied().min_by(|&a, &b| (path.nodes[a].0 - t).abs().total_cmp(&(path.nodes[b].0 - t).abs()).then(a.cmp(&b)))?;
     let next = (near + 1 < path.nodes.len()).then_some(near + 1);
     Some((t, (near, next)))
@@ -70,7 +71,7 @@ pub(crate) fn diffusions(paths: &Paths, path: &Path, models: &[&Model], seen: &[
         let (first, second): (usize, Option<usize>) = if all_separated(near) && seen.iter().all(|s| read(s, near).is_some()) {
             (near, next.filter(|&j| all_separated(j)))
         } else {
-            let mut inner: Vec<usize> = (0..path.nodes.len()).filter(|&i| super::inside(path.nodes[i].0, path.start, win) && all_separated(i)).collect();
+            let mut inner: Vec<usize> = (0..path.nodes.len()).filter(|&i| super::inside(path.nodes[i].0, win) && all_separated(i)).collect();
             inner.sort_by(|&a, &b| (path.nodes[a].0 - t_drawn).abs().total_cmp(&(path.nodes[b].0 - t_drawn).abs()).then(a.cmp(&b)));
             let Some(&f) = inner.first() else { continue };
             (f, (f + 1 < path.nodes.len() && all_separated(f + 1)).then_some(f + 1))

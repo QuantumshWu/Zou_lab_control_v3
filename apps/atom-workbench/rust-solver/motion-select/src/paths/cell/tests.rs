@@ -45,7 +45,7 @@ fn quad(w: C64, f: impl Fn(f64) -> f64) -> C64 {
 fn the_kernels_match_their_integrals_on_both_sides_of_the_switch() {
     for &w in &[C64::new(-1.0, 0.0), C64::new(-0.6, 0.8), C64::new(0.0, 1.0), C64::new(-3.0, 2.0), C64::new(-0.2, -0.1)] {
         for &w in &[w.scale(1.0 - 1e-12), w.scale(1.0 + 1e-12)] {
-            let (phi, psi) = kernels(w);
+            let (phi, psi, _) = kernels_counted(w);
             for m in 0..3 {
                 let want_phi = quad(w, |x| x.powi(m as i32));
                 let want_psi = quad(w, |x| (1.0 - x).powi(m as i32));
