@@ -186,12 +186,14 @@ impl Mat {
 impl Index<(usize, usize)> for Mat {
     type Output = C64;
     /// Element (i, j). Precondition: i < rows, j < cols.
+    #[inline]
     fn index(&self, (i, j): (usize, usize)) -> &C64 {
         &self.data[i * self.cols + j]
     }
 }
 
 impl IndexMut<(usize, usize)> for Mat {
+    #[inline]
     fn index_mut(&mut self, (i, j): (usize, usize)) -> &mut C64 {
         &mut self.data[i * self.cols + j]
     }
@@ -206,12 +208,14 @@ impl RMat {
 
 impl Index<(usize, usize)> for RMat {
     type Output = f64;
+    #[inline]
     fn index(&self, (i, j): (usize, usize)) -> &f64 {
         &self.data[i * self.cols + j]
     }
 }
 
 impl IndexMut<(usize, usize)> for RMat {
+    #[inline]
     fn index_mut(&mut self, (i, j): (usize, usize)) -> &mut f64 {
         &mut self.data[i * self.cols + j]
     }
@@ -313,6 +317,7 @@ impl Lu {
 
 /// The larger of a and b, NaN where either is NaN: a maximum folded with it carries a NaN to whatever reads it
 /// (`f64::max` would drop it).
+#[inline]
 #[inline]
 pub(crate) fn larger(a: f64, b: f64) -> f64 {
     if a.is_nan() || b.is_nan() {
