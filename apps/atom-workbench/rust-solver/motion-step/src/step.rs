@@ -382,7 +382,10 @@ impl Step {
         let (picture, w) = Picture::new(&g0, &ctx.blocks, terms, tau).map_err(refuse)?;
         work += w.0;
         // The envelope bound's reached components, warm within this step alone.
-        let mut reached = vec![false; n];
+        let mut amplitudes = vec![0.0_f64; n];
+        let forms: Vec<&[C64]> = nodes.iter().flat_map(|node| (0..slots).flat_map(move |k| [node.gradient(0, k), node.gradient(1, k), node.gradient(2, k), node.decay(k).data.as_slice()])).collect();
+        let (bound, w) = picture.form_bound(&forms);
+        work += w.0;
         let point_work = picture.point_work() + hazard_work + COMPLEX * ((1 + slots * nodes.len()) * n * n) as f64;
         const DEGREE: usize = 4;
         // The jumps' stream and threshold.
@@ -403,47 +406,87 @@ impl Step {
             while s_a < hi {
                 let (skip, w) = picture.begin(s_a, hi, &x_a);
                 work += w.0;
-                let (bandwidth, w) = picture.envelope(&skip.z, hi - s_a, &mut reached);
+                let (bandwidth, w) = picture.envelope(&skip.z, hi - s_a, &mut amplitudes, &bound);
                 work += w.0;
                 let norm_a: f64 = x_a.iter().map(|c| c.norm_sqr()).sum();
-                let mut counted = 0.0;
-                let found = {
-                    let mut law = |u: f64| -> (f64, f64, Work) {
-                        let (panels, w0) = lay(s_a, u, tau, bandwidth, DEGREE, point_work);
-                        let (points, w1) = panels.nodes();
-                        let mut value = law_a;
-                        let mut c = w0.0 + w1.0;
-                        for (s, wt) in points {
-                            let (x, w) = picture.state_at(&skip, s);
-                            value -= wt * tau * hazard(&x, s);
-                            c += w.0 + hazard_work;
-                        }
-                        let (x, w) = picture.state_at(&skip, u);
-                        (value, tau * hazard(&x, u), Work(c + w.0 + hazard_work))
-                    };
-                    let mut log_norm = |u: f64| -> (f64, Work) {
-                        let (x, w) = picture.state_at(&skip, u);
-                        let norm: f64 = x.iter().map(|c| c.norm_sqr()).sum();
-                        (law_a + (norm / norm_a).ln(), Work(w.0 + ELEMENTARY))
-                    };
-                    let _pj = crate::prof::section("jump: search");
-                    let (found, w) = find(s_a, hi, log_threshold, &mut law, &mut log_norm);
-                    drop(_pj);
-                    counted += w.0;
-                    found
+                // The law from `from` (its value `start` there) to u by its own panels, and the norm's guess.
+                let law_from = |from: f64, start: f64, u: f64| -> (f64, f64, Work) {
+                    let (panels, w0) = lay(from, u, tau, bandwidth, DEGREE, point_work);
+                    let (points, w1) = panels.nodes();
+                    let mut value = start;
+                    let mut c = w0.0 + w1.0;
+                    for (s, wt) in points {
+                        let (x, w) = picture.state_at(&skip, s);
+                        value -= wt * tau * hazard(&x, s);
+                        c += w.0 + hazard_work;
+                    }
+                    let (x, w) = picture.state_at(&skip, u);
+                    (value, tau * hazard(&x, u), Work(c + w.0 + hazard_work))
                 };
-                work += counted;
-                let end = found.map_or(hi, |j| j.u);
+                let log_norm = |u: f64| -> (f64, Work) {
+                    let (x, w) = picture.state_at(&skip, u);
+                    let norm: f64 = x.iter().map(|c| c.norm_sqr()).sum();
+                    (law_a + (norm / norm_a).ln(), Work(w.0 + ELEMENTARY))
+                };
                 let law_start = law_a;
-                // The kick's sums and the law on panels to the root (or the stretch's end).
+                // The kick's sums and the law on panels (spec §5 "time first, then the points"): where the norm has
+                // not crossed the threshold by the stretch's end, one pass lays the panels, the law read at each
+                // panel's end (edge 1); a panel the law crosses in is not taken, its root found within it.
+                let (crossed, w) = log_norm(hi);
+                work += w.0;
+                let mut found = None;
+                let mut end = hi;
                 let _pq = crate::prof::section("quadrature: panels (states, sums, law)");
-                let (panels, w) = lay(s_a, end, tau, bandwidth, DEGREE, point_work);
-                let (points, w1) = panels.nodes();
-                work += w.0 + w1.0;
-                for (s, wt) in points {
-                    let (x, w) = picture.state_at(&skip, s);
-                    work += w.0 + sums.add(wt * tau, &lag(s), &phases(s), &x).0 + hazard_work;
-                    law_a -= wt * tau * hazard(&x, s);
+                let mut from = s_a;
+                if crossed > log_threshold {
+                    let (panels, w) = lay(s_a, hi, tau, bandwidth, DEGREE, point_work);
+                    let (points, w1) = panels.nodes();
+                    work += w.0 + w1.0;
+                    let mut k = 0usize;
+                    for &panel_end in &panels.ends {
+                        let m = points.len() / panels.ends.len();
+                        let (mut part, w) = Sums::new(slots, nodes.len(), n);
+                        work += w.0;
+                        let mut law = law_a;
+                        for &(s, wt) in &points[k..k + m] {
+                            let (x, w) = picture.state_at(&skip, s);
+                            work += w.0 + part.add(wt * tau, &lag(s), &phases(s), &x).0 + hazard_work;
+                            law -= wt * tau * hazard(&x, s);
+                        }
+                        k += m;
+                        if law > log_threshold {
+                            sums.merge(&part);
+                            law_a = law;
+                            from = panel_end;
+                            continue;
+                        }
+                        // Edge 1: the root in this panel, by Newton back from its end.
+                        let (start, at) = (law_a, from);
+                        let _pj = crate::prof::section("jump: search");
+                        let (root, w) = find(at, panel_end, log_threshold, &mut |u| law_from(at, start, u), &mut |_| (f64::NEG_INFINITY, Work(0.0)));
+                        drop(_pj);
+                        work += w.0;
+                        found = root;
+                        end = root.map_or(panel_end, |j| j.u);
+                        break;
+                    }
+                } else {
+                    let _pj = crate::prof::section("jump: search");
+                    let (root, w) = find(s_a, hi, log_threshold, &mut |u| law_from(s_a, law_a, u), &mut |u| log_norm(u));
+                    drop(_pj);
+                    work += w.0;
+                    found = root;
+                    end = root.map_or(hi, |j| j.u);
+                }
+                if from < end {
+                    let (panels, w) = lay(from, end, tau, bandwidth, DEGREE, point_work);
+                    let (points, w1) = panels.nodes();
+                    work += w.0 + w1.0;
+                    for (s, wt) in points {
+                        let (x, w) = picture.state_at(&skip, s);
+                        work += w.0 + sums.add(wt * tau, &lag(s), &phases(s), &x).0 + hazard_work;
+                        law_a -= wt * tau * hazard(&x, s);
+                    }
                 }
                 drop(_pq);
                 // The readings in this stretch, bystanders.

@@ -43,7 +43,13 @@ mod on {
 #[cfg(feature = "prof")]
 pub use on::{section, take};
 
+/// No profiling: an empty section (not `Copy`, so a `drop` of it says what it means).
+#[cfg(not(feature = "prof"))]
+pub struct Section;
+
 /// No profiling: nothing.
 #[cfg(not(feature = "prof"))]
 #[inline(always)]
-pub fn section(_name: &'static str) {}
+pub fn section(_name: &'static str) -> Section {
+    Section
+}

@@ -174,3 +174,23 @@ fn profile_an_explicit_step() {
         eprintln!("{name:42} {:9.2} ms  {:6.1} %  {calls:8} calls  {:8.1} µs/call", s * 1e3, 100.0 * s / total, s / calls as f64 * 1e6);
     }
 }
+
+/// R1_TWEEZER (the tweezer alone) on its all-ground model: one trajectory at the scout's first rung τ = 520.96 µs
+/// over the run's 20 µs, and at τ = 0.5 µs.
+#[cfg(feature = "prof")]
+#[test]
+#[ignore = "profile: run by name with --features prof"]
+fn profile_r1_tweezer() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../motion/refs/scenes/R1_TWEEZER.json");
+    let line: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let request = motion_atom::Request::from_native(&line).unwrap();
+    let atom = Arc::new(Atom::of(&request).unwrap().0);
+    let scene = Arc::new(Scene::of(&request, &atom).unwrap().0);
+    let tweezer = Arc::new(Tweezer::of(scene.clone(), atom.clone()).unwrap().0);
+    let g = (0..GROUND).max_by(|&a, &b| request.initial_density[(a, a)].re.total_cmp(&request.initial_density[(b, b)].re)).unwrap();
+    let samples = [[1.0, 1.0, 1.0], [-1.0, 1.0, 1.0], [1.0, -1.0, 1.0], [1.0, 1.0, -1.0]];
+    let (model, _) = Model::build(scene, atom, tweezer, Retained { states: (0..GROUND).collect() }, &samples, None, 20.0, &|_| 0.0).unwrap();
+    let start = Start { trajectory: 3, state: g, r: [0.05, 0.0, 0.0], kappa: [1.0, -1.0, 0.5] };
+    profile_run(&model, start, 0.5, 20.0);
+    profile_run(&model, start, 520.9571372219456, 20.0);
+}

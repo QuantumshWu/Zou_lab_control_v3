@@ -122,9 +122,6 @@ pub(crate) struct Picture {
     pub left: Mat,
     /// D's terms, their coefficients in the eigenbasis W·c·V.
     pub terms: Vec<Term>,
-    /// Per state its exact block (an index into the blocks): the forms the quotients read hold no element between
-    /// two blocks, so a pair of different blocks puts no oscillation in them.
-    pub block_of: Vec<usize>,
 }
 
 /// A skip's start: its start a, the state z = W·x at a and the routes' secular second order per state.
@@ -146,12 +143,10 @@ impl Picture {
         let (eig, w) = decompose(g0, blocks).map_err(|e| format!("the rest group has no eigen-decomposition ({e:?})"))?;
         let mut work = w.0;
         let mut lambda = vec![C64::ZERO; n];
-        let mut block_of = vec![0usize; n];
         let (mut right, mut left) = (Mat { rows: n, cols: n, data: vec![C64::ZERO; n * n] }, Mat { rows: n, cols: n, data: vec![C64::ZERO; n * n] });
-        for (b, (block, e)) in eig.eig.blocks.iter().zip(&eig.eig.eigs).enumerate() {
+        for (block, e) in eig.eig.blocks.iter().zip(&eig.eig.eigs) {
             for (k, &i) in block.iter().enumerate() {
                 lambda[i] = e.values[k];
-                block_of[i] = b;
                 for (l, &j) in block.iter().enumerate() {
                     right[(j, i)] = e.right[(l, k)];
                     left[(i, j)] = e.left[(k, l)];
@@ -172,7 +167,7 @@ impl Picture {
             }
             transformed.push(Term { coefficients, ..term });
         }
-        Ok((Picture { tau, n, lambda, right, left, terms: transformed, block_of }, Work(work)))
+        Ok((Picture { tau, n, lambda, right, left, terms: transformed }, Work(work)))
     }
 
     /// The counted work of one dense-output point (`state_at`): per element and term the moments' closed form and four
@@ -184,56 +179,79 @@ impl Picture {
         terms * n2 * (ELEMENTARY + 10.0 * COMPLEX) + 11.0 * n2 * COMPLEX + self.n as f64 * (ELEMENTARY + COMPLEX)
     }
 
-    /// The envelope bound of a skip's quotients' bandwidth ν_Q (rad/µs, spec §3), warm-started within the step: the
-    /// components that reach the quotients above round-off are those whose amplitude, with its decay relative to the
-    /// largest over the skip's width w (both ends: the ratio of two exponentials is monotone), stands above u of the
-    /// largest, and every component D's terms couple to them (the closure of D's graph, which is what can feed an empty
-    /// component). `reached` carries the components of the step's earlier skips: the set only grows within the step and
-    /// is never carried across steps. ν_Q = 2(spread + max|ν|) + max|ν| on the reached set's pairs within a block: a pair
-    /// of two blocks counts for nothing, the quotients' forms (∇H, Γ, the lift) holding no element between them. Work: n² + n per term's coupling
-    /// scan, 4n `ELEMENTARY`.
-    pub fn envelope(&self, z: &[C64], w: f64, reached: &mut [bool]) -> (f64, Work) {
-        let _p = crate::prof::section("quadrature: envelope");
-        let (n, tau) = (self.n, self.tau);
-        let mut work = 4.0 * ELEMENTARY * n as f64;
-        for end in [0.0, w] {
-            let size: Vec<f64> = (0..n).map(|p| z[p].abs() * (self.lambda[p].im * tau * end).exp()).collect();
-            let largest = size.iter().copied().fold(0.0, f64::max);
-            for p in 0..n {
-                if size[p] > UNIT_ROUNDOFF * largest {
-                    reached[p] = true;
-                }
+    /// The quotients' forms' elementwise bound in the eigenbasis: B_pq = max over the forms O of |(V†OV)_pq|, the
+    /// metric V†V among them (the denominator ‖x‖² = z†V†Vz). Precondition: the forms n × n on P (∇H per axis, slot
+    /// and node; Γ per slot and node). Work: per form two n³ `COMPLEX` products and n² comparisons.
+    pub fn form_bound(&self, forms: &[&[C64]]) -> (Vec<f64>, Work) {
+        let n = self.n;
+        let mut bound = vec![0.0_f64; n * n];
+        let (metric, w) = Mat::adjoint_mul(&self.right, &self.right);
+        let mut work = w.0;
+        for (e, b) in metric.data.iter().zip(bound.iter_mut()) {
+            *b = b.max(e.abs());
+        }
+        for o in forms {
+            let m = Mat { rows: n, cols: n, data: o.to_vec() };
+            let (vo, w1) = Mat::adjoint_mul(&self.right, &m);
+            let (f, w2) = Mat::mul(&vo, &self.right);
+            work += w1.0 + w2.0 + 4.0 * (n * n) as f64;
+            for (e, b) in f.data.iter().zip(bound.iter_mut()) {
+                *b = b.max(e.abs());
             }
         }
-        // The closure under D's couplings.
-        loop {
-            let mut grew = false;
-            for term in &self.terms {
-                for c in term.coefficients.iter().flatten() {
-                    for p in 0..n {
-                        for q in 0..n {
-                            if reached[p] != reached[q] && (c[(p, q)] != C64::ZERO || c[(q, p)] != C64::ZERO) {
-                                reached[p] = true;
-                                reached[q] = true;
-                                grew = true;
+        (bound, Work(work))
+    }
+
+    /// The envelope bound of a skip's quotients' bandwidth ν_Q (rad/µs, spec §3), warm-started within the step. Each
+    /// component's amplitude bound a_p over the skip's width w: its own at both ends with its decay (the ratio of two
+    /// exponentials is monotone), and what D's terms can feed it from the others to first order,
+    /// Σ_q |d_pq|·a_q·min(h, 2/|β_pq|) (|d| ≤ |c₀| + |c₁|/2 + |c₂|/4, h = τw), twice over. A pair (p, q) puts its
+    /// oscillation λ_p − λ_q into the quotients by at most B_pq·a_p·a_q (`form_bound`; zero between exact blocks); the
+    /// pairs above the round-off of the quotients' size Σ B_pq a_p a_q count, the rest sit below it unresolved. ν_Q =
+    /// 2(spread + max|ν|) + max|ν| over the counting pairs. `amplitudes` carries the step's earlier skips' bounds (the
+    /// largest kept: warm within the step, never carried across steps). Work: n² per pass and term, n² `ELEMENTARY`.
+    pub fn envelope(&self, z: &[C64], w: f64, amplitudes: &mut [f64], bound: &[f64]) -> (f64, Work) {
+        let _p = crate::prof::section("quadrature: envelope");
+        let (n, tau) = (self.n, self.tau);
+        let h = tau * w;
+        let mut work = 4.0 * ELEMENTARY * n as f64;
+        for p in 0..n {
+            let decay = (self.lambda[p].im * h).exp().max(1.0);
+            amplitudes[p] = amplitudes[p].max(z[p].abs() * decay);
+        }
+        for _ in 0..2 {
+            let fed: Vec<f64> = (0..n)
+                .map(|p| {
+                    let mut s = 0.0;
+                    for term in &self.terms {
+                        for q in (0..n).filter(|&q| q != p && amplitudes[q] > 0.0) {
+                            let c = |j: usize| term.coefficients[j].as_ref().map_or(0.0, |m| m[(p, q)].abs());
+                            let d = c(0) + 0.5 * c(1) + 0.25 * c(2);
+                            if d > 0.0 {
+                                let beta = (self.lambda[p] - self.lambda[q] - C64::real(term.nu)).abs();
+                                s += d * amplitudes[q] * if beta > 0.0 { h.min(2.0 / beta) } else { h };
                             }
                         }
                     }
-                    work += (n * n) as f64;
-                }
-            }
-            if !grew {
-                break;
+                    s
+                })
+                .collect();
+            work += (self.terms.len() * n * n * 8) as f64;
+            for p in 0..n {
+                amplitudes[p] = amplitudes[p].max(fed[p]);
             }
         }
+        let size: f64 = (0..n).map(|p| (0..n).map(|q| bound[p * n + q] * amplitudes[p] * amplitudes[q]).sum::<f64>()).sum();
         let mut spread = 0.0_f64;
-        for p in (0..n).filter(|&p| reached[p]) {
-            for q in (0..n).filter(|&q| reached[q] && self.block_of[q] == self.block_of[p]) {
-                spread = spread.max((self.lambda[p] - self.lambda[q]).abs());
+        for p in 0..n {
+            for q in 0..n {
+                if bound[p * n + q] * amplitudes[p] * amplitudes[q] > UNIT_ROUNDOFF * size {
+                    spread = spread.max((self.lambda[p] - self.lambda[q]).abs());
+                }
             }
         }
         let tone = self.terms.iter().map(|t| t.nu.abs()).fold(0.0, f64::max);
-        (2.0 * (spread + tone) + tone, Work(work + (n * n) as f64))
+        (2.0 * (spread + tone) + tone, Work(work + 6.0 * (n * n) as f64))
     }
 
     /// The envelope of term `t`'s element (p, q) re-expanded about the skip's start a: (e₀, e₁, e₂) with
