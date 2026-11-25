@@ -117,15 +117,15 @@ impl Toy {
     fn new() -> Toy {
         let b = Mat { rows: 2, cols: 2, data: vec![c(-3.0, -0.5), c(0.4, 0.0), c(0.4, 0.0), c(-5.0, -0.3)] };
         let s = Mat { rows: 2, cols: 2, data: vec![c(-1.0, 0.0), c(0.2, 0.0), c(0.2, 0.0), c(-0.6, 0.0)] };
-        let seg = Segment { block: 0, columns: vec![(0.0, 0.0)], column_offset: 0.0, rows: 1, cols: 1, hermitian_half: false, class: ElementClass::Generator, leg_row_norms: vec![1.0] };
+        let seg = Segment { block: 0, z0: 0.0, column_offset: 0.0, rows: 1, cols: 1, hermitian_half: false, class: ElementClass::Generator, leg_row_norms: vec![1.0] };
         Toy { blocks: vec![Affine { b, s }], segments: vec![seg] }
     }
     /// ℓ†R^{J+1}d with ℓ = d = (1, 1)/√2, by repeated solves.
     fn exact(&self, s: f64, j: usize) -> C64 {
         let blk = &self.blocks[0];
         let mut a = Mat { rows: 2, cols: 2, data: (0..4).map(|k| -(blk.b.data[k] + blk.s.data[k] * s)).collect() };
-        a.data[0] += C64::real(self.segments[0].z(0, s));
-        a.data[3] += C64::real(self.segments[0].z(0, s));
+        a.data[0] += C64::real(self.segments[0].z0);
+        a.data[3] += C64::real(self.segments[0].z0);
         let (lu, _) = Lu::factor(&a).unwrap();
         let h = std::f64::consts::FRAC_1_SQRT_2;
         let mut v = Mat { rows: 2, cols: 1, data: vec![C64::real(h), C64::real(h)] };
@@ -145,7 +145,7 @@ impl Tabled for Toy {
         &self.segments
     }
     fn fixed_at(&self, s: f64, terms: usize) -> Result<(Fixed, Work), String> {
-        Ok((Fixed { terms, matrices: vec![(0..terms).map(|j| vec![self.exact(s, j)]).collect()], slopes: vec![vec![vec![C64::ZERO]; terms]] }, Work(1.0)))
+        Ok((Fixed { terms, matrices: vec![(0..terms).map(|j| vec![self.exact(s, j)]).collect()] }, Work(1.0)))
     }
     fn point(&self, r: &Vec3, kappa: &Vec3, _t: f64) -> Result<(ToyPoint, Work), String> {
         let s = (-(r[0] * r[0] + r[1] * r[1]) / 4.0).exp();
@@ -190,7 +190,7 @@ fn tables_buy_lays_pieces_within_share() {
     let toy = Toy::new();
     let reach = Reach { kappa_escape: 1.0, boxes: Vec::new() };
     let samples = [[0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [0.0, 1.0, 1.0], [1.0, 0.0, -1.0]];
-    let (plan, work) = buy_with(&toy, reach, &samples, 0.05).unwrap();
+    let (plan, work) = buy_with(&toy, reach, &samples).unwrap();
     let plan = plan.expect("tables bought");
     assert!(work.0 > 0.0);
     let (jr, jf) = plan.record().terms;
@@ -222,7 +222,7 @@ fn tables_node_within_its_deviation() {
     let toy = Toy::new();
     let reach = Reach { kappa_escape: 1.0, boxes: Vec::new() };
     let samples = [[0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [0.0, 1.0, 1.0], [1.0, 0.0, -1.0]];
-    let plan = buy_with(&toy, reach, &samples, 0.05).unwrap().0.expect("tables bought");
+    let plan = buy_with(&toy, reach, &samples).unwrap().0.expect("tables bought");
     for (r, kz) in [([0.0, 0.0, 0.0], 0.7), ([1.0, 0.5, 0.0], -1.3), ([2.0, 1.0, 0.0], 0.2)] {
         let (node, work) = node_with(&plan, &toy, &r, &[0.0, 0.0, kz], 0.0).expect("a held piece");
         assert_eq!(work, node.work());
@@ -264,7 +264,7 @@ fn tables_buy_without_a_pair_gives_no_tables() {
     let toy = Toy::new();
     let reach = Reach { kappa_escape: 1.0, boxes: Vec::new() };
     let samples = [[0.0, 0.0, 500.0], [0.0, 0.0, -500.0], [0.0, 1.0, 500.0], [1.0, 0.0, -500.0]];
-    let (plan, work) = buy_with(&toy, reach, &samples, 0.05).unwrap();
+    let (plan, work) = buy_with(&toy, reach, &samples).unwrap();
     assert!(plan.is_none());
     assert!(work.0 > 0.0);
 }

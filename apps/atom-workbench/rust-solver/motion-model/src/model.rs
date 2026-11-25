@@ -76,25 +76,24 @@ fn frame_wave(scene: &Scene, frame: &Floquet, theta: &[i64]) -> Vec3 {
 }
 
 impl Model {
-    /// The model of P: structure, fold, reach, drop tier and split (`02_pipeline.md` step 5); no tables yet -- every
-    /// node the point fold until `buy_tables` (`13_node.md` §2.3: the tables are bought on the run's own walked
-    /// momenta and intensities, which only a walk gives). Precondition: `tweezer` the scene's full reference;
+    /// The model of P: structure, fold, reach, drop tier, split and tables (`02_pipeline.md` step 5). Precondition:
+    /// `tweezer` the scene's full reference; `samples` the walked momenta for the tables (`13_node.md` §2.3);
     /// `model_errors` the selection's readings for the drop tier, per reading (target E_l, A_l, whether it is the
     /// temperature) as `DropBound::choose` reads them (none before the selection: nothing dropped); `duration` the
-    /// run's length T (µs, the last output time); `memory` the selection's `paths::memory_at` on a node with the
-    /// structure's exact blocks and the photon classes (its exact fold's τ_mem), which the split's second-order prior
-    /// reads at the structure point (`12_structure_fold.md` §6.4; passed in, motion-model cannot depend on
-    /// motion-select). Guarantee: the drop tier and the split chosen by their own rules (the drop with held share 1).
-    /// Work: the parts' work summed.
+    /// run's length T (µs, the last output time); `memory` the selection's `paths::memory` on a node (its exact
+    /// fold's τ_mem), which the split's second-order prior reads at the structure point (`12_structure_fold.md` §6.4;
+    /// passed in, motion-model cannot depend on motion-select). Guarantee: the drop tier, the split and the tables
+    /// chosen by their own rules (the drop with held share 1). Work: the parts' work summed.
     #[allow(clippy::too_many_arguments)]
     pub fn build(
         scene: Arc<Scene>,
         atom: Arc<Atom>,
         tweezer: Arc<Tweezer>,
         p: Retained,
+        samples: &[Vec3; 4],
         model_errors: Option<&[(f64, f64, bool)]>,
         duration: f64,
-        memory: &dyn Fn(&Node, &[Vec<usize>], &[Class]) -> f64,
+        memory: &dyn Fn(&Node) -> f64,
     ) -> Result<(Model, Work), String> {
         let frame = Floquet::choose(&scene, &tweezer.energies());
         let (mut structure, mut work) = Structure::of(&tweezer, &frame, &p)?;
@@ -133,25 +132,22 @@ impl Model {
         if split.split {
             let (node, w) = rs.point(&[0.0; 3], &[0.0; 3], 0.0)?;
             work += w;
-            let tau = memory(&node, &structure.blocks, &rs.classes);
+            let tau = memory(&node);
             work += second_order(&mut split, &node, tau, duration);
         }
-        let plan = None;
+        // Tables that cannot be bought within the targets are no failure of the model (`Ok(None)`): its nodes are then
+        // the point fold's, exact, everywhere. A fold that fails while buying is the model's failure.
+        let plan = match Plan::buy(&rs, reach.clone(), samples) {
+            Ok((plan, w)) => {
+                work += w;
+                plan
+            }
+            Err(e) => return Err(e),
+        };
         let clusters: Vec<Cluster> = atom.clusters.iter().filter(|c| c.states.iter().all(|s| p.states.binary_search(s).is_ok())).cloned().collect();
         let state_frames: Vec<Vec<i64>> = p.states.iter().map(|&s| frame.states[s].clone()).collect();
         let state_waves: Vec<Vec3> = state_frames.iter().map(|theta| frame_wave(&scene, &frame, theta)).collect();
         Ok((Model { scene, atom, tweezer, p, structure, rs, split, plan, reach, clusters, frame, state_frames, state_waves }, work))
-    }
-    /// Buys the tables (`13_node.md` §2.3) at the run's own momenta: `samples` the four sign combinations of the walked
-    /// nodes' rms momentum, `low` the least tweezer intensity share the walked nodes reached (the tables are laid on
-    /// [low, 1]; below it every node takes the point fold). Until then (and where they cannot be bought within the
-    /// targets, `Ok(None)`) the model's nodes are the point fold's, exact. A fold that fails while buying is the
-    /// model's failure. Work: `Plan::buy`'s.
-    pub fn buy_tables(&mut self, samples: &[Vec3; 4], low: f64) -> Result<Work, String> {
-        let _ = low; // `Plan::buy_over(.., low)` once the tables take it (mnode); the whole [0, 1] until then.
-        let (plan, work) = Plan::buy(&self.rs, self.reach.clone(), samples)?;
-        self.plan = plan;
-        Ok(work)
     }
     /// The node at (r, κ, t): from the tables, or the point fold where they refuse or were not bought (spec §2, §5). Guarantee: the
     /// split applied when the model splits. Work: `Node::work()`.
