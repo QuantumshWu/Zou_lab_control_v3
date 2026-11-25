@@ -33,6 +33,7 @@
 //! reach (`Reach`, `tables/reach.rs`).
 
 mod bound;
+mod kernel;
 mod buy;
 mod lay;
 mod reach;
