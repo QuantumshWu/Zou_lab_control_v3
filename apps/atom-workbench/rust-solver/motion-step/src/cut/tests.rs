@@ -1,4 +1,5 @@
 use super::*;
+use motion_core::gauss_legendre;
 
 #[test]
 fn the_spherical_bessels_both_ways() {
@@ -104,4 +105,45 @@ fn a_quotient_by_groups_is_the_flat_rule_s() {
         }
     }
     assert!((grouped - flat).abs() < 1e-12 * flat.abs(), "{grouped:?} {flat:?}");
+}
+
+#[test]
+fn a_carried_weighing_stands_at_its_counts() {
+    use crate::picture::Picture;
+    // 14 §3 "选切"; T.report l.186: two pairs 1000 rad/µs apart, the cut of two groups chosen by the search; carried at
+    // the same flat and reaching counts it is built alone (no search, less work) or, carried flat, the flat rule at once;
+    // at another flat count the whole search again. Where no cut can pay its least cost and the search's price, none.
+    let mut g0 = Mat { rows: 4, cols: 4, data: vec![C64::ZERO; 16] };
+    for (i, e) in [0.0, 3.0, 1000.0, 1004.0].iter().enumerate() {
+        g0[(i, i)] = C64::new(*e, -0.01 * i as f64);
+    }
+    g0[(0, 1)] = C64::real(0.7);
+    g0[(1, 0)] = C64::real(0.7);
+    g0[(2, 3)] = C64::real(0.5);
+    g0[(3, 2)] = C64::real(0.5);
+    let (picture, _) = Picture::new(&g0, &[vec![0, 1], vec![2, 3]], Vec::new(), 0.3).unwrap();
+    let x0 = [C64::new(0.6, 0.0), C64::new(0.0, 0.3), C64::new(0.5, 0.1), C64::real(0.2)];
+    let (skip, _) = picture.begin(-0.5, 0.5, &x0);
+    let amplitudes: Vec<f64> = skip.z.iter().map(|z| z.abs()).collect();
+    let bound = vec![1.0; 16];
+    let bandwidth = 2.0 * 1004.0;
+    let flat = (flat_points(bandwidth, 0.3, 4), bandwidth);
+    let (point_work, pair_work) = (1000.0, 100.0);
+    let (searched, weighed, w0) = choose(&picture, &skip, 0.5, &amplitudes, &bound, flat, point_work, pair_work, 4, None);
+    let cut = searched.expect("the two groups pay");
+    let weighed = weighed.expect("weighed");
+    assert_eq!((weighed.flat, weighed.reach, weighed.groups), (flat.0, 4, 2));
+    assert_eq!(cut.groups.len(), 2);
+    let (again, carried, w1) = choose(&picture, &skip, 0.5, &amplitudes, &bound, flat, point_work, pair_work, 4, Some(weighed));
+    assert_eq!(again.as_ref(), Some(&cut));
+    assert_eq!(carried, Some(weighed));
+    assert!(w1.0 < w0.0, "{} {}", w1.0, w0.0);
+    let flat_kept = Weighed { groups: 0, ..weighed };
+    let (none, carried, w2) = choose(&picture, &skip, 0.5, &amplitudes, &bound, flat, point_work, pair_work, 4, Some(flat_kept));
+    assert!(none.is_none() && carried == Some(flat_kept) && w2.0 < w1.0);
+    let elsewhere = Weighed { flat: flat.0 + 1, ..flat_kept };
+    let (anew, carried, _) = choose(&picture, &skip, 0.5, &amplitudes, &bound, flat, point_work, pair_work, 4, Some(elsewhere));
+    assert_eq!((anew.as_ref(), carried), (Some(&cut), Some(weighed)));
+    let (few, nothing, _) = choose(&picture, &skip, 0.5, &amplitudes, &bound, (8, bandwidth), point_work, pair_work, 4, None);
+    assert!(few.is_none() && nothing.is_none());
 }

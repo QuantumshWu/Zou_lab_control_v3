@@ -15,7 +15,32 @@
 //!   the flat rule is the cheapest cut whenever the search's price is not recovered; see the status file.)
 
 use motion_core::units::UNIT_ROUNDOFF;
-use motion_core::{gauss_legendre, Work, DIVISION, ELEMENTARY};
+use motion_core::{gauss_legendre, Rule, Work, DIVISION, ELEMENTARY};
+use std::sync::OnceLock;
+
+/// The orders the table holds: those `motion_core::gauss_legendre` makes by Newton's iteration, O(m²) a rule
+/// (its documentation: n ≤ 100 by Newton, beyond by FastGL's expansion, O(1) a node with no iteration). Pending
+/// motion-core's export of the bound (its `quad.rs` NEWTON), the step reads it here.
+const TABLED: usize = 100;
+
+static RULES: OnceLock<Vec<Rule>> = OnceLock::new();
+
+/// The table of the Gauss–Legendre rules of 1 … `TABLED` points (T.report §5 R2: a bounded table, made once), made
+/// at a run's start (`tabled_rules`) and read without a lock. Its size is fixed by the orders, not by the runs: 5050
+/// nodes and weights.
+pub(crate) fn tabled_rules() -> &'static [Rule] {
+    RULES.get_or_init(|| (1..=TABLED).map(|m| gauss_legendre(m).clone()).collect())
+}
+
+/// The m-point Gauss–Legendre rule on [−1, 1]: the table's up to `TABLED` points, beyond it `gauss_legendre`'s
+/// (FastGL, no iteration). Bit for bit `gauss_legendre(m)`. Work: none counted (a read).
+pub(crate) fn rule(m: usize) -> &'static Rule {
+    if m >= 1 && m <= TABLED {
+        &tabled_rules()[m - 1]
+    } else {
+        gauss_legendre(m)
+    }
+}
 
 /// One step's panels: per panel its interval and Gauss–Legendre order (spec §3).
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -158,7 +183,7 @@ impl Panels {
         let mut out = Vec::new();
         let mut from = self.start;
         for (end, &m) in self.ends.iter().zip(&self.points) {
-            let rule = gauss_legendre(m);
+            let rule = rule(m);
             let (c, h) = (0.5 * (from + end), 0.5 * (end - from));
             for k in 0..rule.nodes.len() {
                 out.push((c + h * rule.nodes[k], h * rule.weights[k]));

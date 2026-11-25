@@ -21,6 +21,7 @@ mod reference;
 mod step;
 mod trajectory;
 
+pub use cut::Weighed;
 pub use reference::{stable, Stability};
 pub use step::{Refused, Step};
 #[cfg(feature = "prof")]

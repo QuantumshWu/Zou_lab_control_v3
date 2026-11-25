@@ -24,7 +24,7 @@ use motion_core::units::rounding;
 use motion_core::{Herm, Mat, Mat3, Vec3, Work, C64, COMPLEX, DIVISION};
 use motion_model::riccati::{self, Dual, Fold, Rates, Sector};
 use motion_atom::GROUND;
-use motion_model::{decompose, tensor_index, Class, Node};
+use motion_model::{decompose, Class, Node};
 
 /// The step's momentum diffusion on the middle state x (spec §7). Owner: "动量扩散的二次型". Precondition:
 /// `channels` the middle's channels (a source each (class, part), `photon::sources`); `gradient` the channels' second
@@ -40,7 +40,7 @@ pub(crate) fn diffusion(
     fast: Option<(&[Herm; 3], &[Mat; 3])>,
     x: &[C64],
 ) -> (Mat3, Vec3, f64, Work) {
-    let _p = crate::prof::section("diffusion");
+    let _p = crate::prof::section(crate::prof::Id::Diffusion);
     let n = x.len();
     let norm: f64 = x.iter().map(|c| c.norm_sqr()).sum();
     // The second moment's rate C = 2·½Σ sym(∂L†∂L), the node's.
@@ -156,13 +156,13 @@ pub(crate) struct FastPart {
 pub(crate) fn fast_part(node: &Node, blocks: &[Vec<usize>], t: f64, probes: &[Mat; 3]) -> Result<(FastPart, Work), String> {
     let n = node.dimension();
     let g0 = Mat { rows: n, cols: n, data: node.generator(0).to_vec() };
-    let _p = crate::prof::section("kf: decompose");
+    let _p = crate::prof::section(crate::prof::Id::KfDecompose);
     let (eig, w0) = decompose(&g0, blocks).map_err(|e| format!("the fast part's decomposition failed ({e:?})"))?;
     drop(_p);
-    let _p = crate::prof::section("kf: sector");
+    let _p = crate::prof::section(crate::prof::Id::KfSector);
     let (sector, w1) = Sector::of(node, &eig, t)?;
     drop(_p);
-    let _p = crate::prof::section("kf: fold_slow");
+    let _p = crate::prof::section(crate::prof::Id::KfFoldSlow);
     let mut work = w0.0 + w1.0;
     let slow: Vec<usize> = (0..sector.dimension).filter(|&k| sector.ground_like[k]).collect();
     let made = match riccati::fold_slow(&sector, &slow) {
@@ -195,7 +195,7 @@ pub(crate) fn fast_part(node: &Node, blocks: &[Vec<usize>], t: f64, probes: &[Ma
     let (fold, w2) = made;
     let (dual, wd) = riccati::dual(&fold).map_err(|e| format!("the fast part's dual is unseparated ({:?})", e.what))?;
     work += wd.0;
-    let _p = crate::prof::section("kf: fast_noise");
+    let _p = crate::prof::section(crate::prof::Id::KfFastNoise);
     let (k, w3) = riccati::fast_noise(&fold, &dual, probes).map_err(|e| format!("the fast part is unseparated ({:?})", e.what))?;
     drop(_p);
     let in_p: std::collections::HashSet<usize> = fold.p.iter().copied().collect();
@@ -226,7 +226,7 @@ pub(crate) fn fast_noise_on_step(
     beat: f64,
 ) -> Result<([Herm; 3], (f64, f64), Work), String> {
     let (mid, w0) = fast_part(node, blocks, t, probes)?;
-    let _p = crate::prof::section("kf: first order");
+    let _p = crate::prof::section(crate::prof::Id::KfFirstOrder);
     let (rates, wr) = Rates::of(node, velocity, t);
     let mut work = w0.0 + wr.0;
     let mut source: [Mat; 3] = std::array::from_fn(|_| Mat::default());
