@@ -169,3 +169,44 @@ fn the_pre_scans_cut_inputs_from_the_spectrum_are_the_sectors() {
         assert_eq!((a.floor.to_bits(), a.gap.to_bits()), (b.floor.to_bits(), b.gap.to_bits()), "t {t}: the floor and the gap");
     }
 }
+
+#[test]
+fn the_hand_over_matrix_by_one_product_is_the_column_by_column_one() {
+    let (blocks, counts) = hand_blocks();
+    let shown: Vec<usize> = (0..N).collect();
+    let making = Making { blocks: &blocks, ground: Some(counts), hbar_over_mass: 1.0, p_states: &shown, q_states: &[] };
+    let site_at = |t: f64, k: usize| {
+        let node = hand_node(t);
+        let (rates, _) = Rates::of(&node, [0.0; 3], t);
+        Site::make(&node, None, &rates, None, &making, k, false, false, false).ok().and_then(|x| x.0)
+    };
+    let mut slow_seen = false;
+    for k in (1..=16).chain([usize::MAX]) {
+        let (Some(a), Some(b)) = (site_at(0.0, k), site_at(0.1, k)) else { continue };
+        let z = match &a.kind {
+            Kind::Slow(s) => {
+                slow_seen = true;
+                Some(s.lift(V, 0.05, &mut motion_core::Work::default()))
+            }
+            Kind::Whole(_) => None,
+        };
+        let (t, _) = Transfer::of(&a, &b).unwrap();
+        let (m, _) = hand::matrix(&t, &a, z.as_ref());
+        let sa = match &a.kind {
+            Kind::Slow(s) => s.p().len(),
+            Kind::Whole(_) => a.sector.dimension,
+        };
+        assert_eq!(m.cols, sa);
+        for j in 0..sa {
+            let mut e = vec![C64::ZERO; sa];
+            e[j] = C64::ONE;
+            let (w, _) = full(&a, &e, z.as_ref());
+            let (col, _) = t.apply(&w);
+            for (i, v) in col.iter().enumerate() {
+                let scale = col.iter().map(|x| x.abs()).fold(1.0f64, f64::max);
+                assert!((m[(i, j)] - *v).abs() <= 1e-13 * scale, "k {k} ({i}, {j}): {:?} {:?}", m[(i, j)], v);
+            }
+        }
+    }
+    assert!(slow_seen, "a slow site among the cuts");
+}

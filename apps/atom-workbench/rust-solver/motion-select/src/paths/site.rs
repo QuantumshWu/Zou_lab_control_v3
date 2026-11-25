@@ -156,14 +156,6 @@ pub(crate) struct Site {
 }
 
 impl Site {
-    /// The coordinates' dimension: s on the slow block, d on the whole sector.
-    pub(crate) fn dim(&self) -> usize {
-        match &self.kind {
-            Kind::Slow(s) => s.fold.p.len(),
-            Kind::Whole(_) => self.sector.dimension,
-        }
-    }
-
     /// Whether the node is separated (F9).
     pub(crate) fn separated(&self) -> bool {
         self.sep

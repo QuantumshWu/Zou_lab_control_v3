@@ -15,7 +15,7 @@
 //! sweeps per axis); J_lin(u) = 2·Re y_a(u)·src_a(u); the J_M bound 2√(Var_ρ F_a·Var_ρ y_a).
 
 use super::cell::{tangent, times};
-use super::parts::{slow_functional, take};
+use super::parts::{slow_functionals, take};
 use super::read::Read;
 use super::site::{Kind, Site, V};
 use motion_core::units::KT_PER_UK;
@@ -145,16 +145,20 @@ pub(crate) fn record(site: &Site, x: &[C64], read: &Read, model: &Model) -> (Rec
         Kind::Slow(s) => Some(s.lift(V, 0.0, &mut work)),
         Kind::Whole(_) => None,
     };
-    let covector = |o: &Mat, work: &mut Work| -> Vec<C64> {
-        let (f, w) = site.sector.functional(o);
-        *work += w;
-        match (&site.kind, &z) {
-            (Kind::Slow(s), Some(z)) => slow_functional(&f, s.p(), &s.q, z, work),
-            _ => f,
-        }
-    };
     let probes = site.lab.force.as_ref().expect("a scanned node holds its probes");
-    let force = [0, 1, 2].map(|a| covector(&probes[a], &mut work));
+    // The three axes' covectors on V's lift at once (one product F_Q·Z).
+    let fs: Vec<Vec<C64>> = (0..3)
+        .map(|a| {
+            let (f, w) = site.sector.functional(&probes[a]);
+            work += w;
+            f
+        })
+        .collect();
+    let fs = match (&site.kind, &z) {
+        (Kind::Slow(s), Some(z)) => slow_functionals(&fs, s.p(), &s.q, z, &mut work),
+        _ => fs,
+    };
+    let force: [Vec<C64>; 3] = fs.try_into().expect("three axes");
     let at = places(site);
     // The J_lin sources src_a = Σ_c b_c,a·L_cρL_c† − (Σ_c b_c,a·λ_c)·ρ: each channel's kick (its three axes at once)
     // and L_cρL_c† (no axis in it) made once.
@@ -231,18 +235,6 @@ pub(crate) struct Sweep {
     pub bound: Vec<Vec3>,
 }
 
-/// The row vector z·M. Work: rows·cols `COMPLEX`.
-fn row_times(z: &[C64], m: &Mat, work: &mut Work) -> Vec<C64> {
-    let mut out = vec![C64::ZERO; m.cols];
-    for (r, &zr) in z.iter().enumerate() {
-        for (c, o) in out.iter_mut().enumerate() {
-            *o = o.mul_add(zr, m[(r, c)]);
-        }
-    }
-    *work += Work(COMPLEX * (m.rows * m.cols) as f64);
-    out
-}
-
 /// The map from record k's coordinates to record k + 1's: U_in(k + 1)·T_k·U_out(k). Work: two products, counted.
 fn step(a: &Record, b: &Record, work: &mut Work) -> Result<Mat, String> {
     let (Some(out), Some(hand), Some(inn)) = (&a.u_out, &a.hand, &b.u_in) else { return Err("a record without its maps".into()) };
@@ -284,14 +276,24 @@ pub(crate) fn sweep(records: &[Record], hbar_over_mass: f64) -> Result<(Sweep, W
             power[k][a] = 2.0 * r.velocity[a] * r.mean_force[a] / KT_PER_UK;
         }
     }
-    for a in 0..3 {
-        let mut z: [Vec<C64>; 2] = [Vec::new(), Vec::new()];
-        for k in (0..m).rev() {
-            let r = &records[k];
-            let dim = r.x.len();
-            let later: [Vec<C64>; 2] = if k + 1 < m { [0, 1].map(|j| row_times(&z[j], &maps[k], &mut work)) } else { [vec![C64::ZERO; dim], vec![C64::ZERO; dim]] };
+    // The six backward vectors (three axes, two each) as the rows of one matrix: one product a record.
+    let mut z: Option<Mat> = None;
+    for k in (0..m).rev() {
+        let r = &records[k];
+        let dim = r.x.len();
+        let later = match (&z, k + 1 < m) {
+            (Some(z), true) => {
+                let (p, w) = Mat::mul(z, &maps[k]);
+                work += w;
+                p
+            }
+            _ => Mat::zeros(6, dim),
+        };
+        let row = |i: usize| &later.data[i * dim..(i + 1) * dim];
+        let mut zn = Mat::zeros(6, dim);
+        for a in 0..3 {
             let (b1, b2) = (-phi[k][a][0][1], phi[k][a][0][0]);
-            let y: Vec<C64> = later[0].iter().zip(&later[1]).map(|(x, w)| x.scale(b1) + w.scale(b2)).collect();
+            let y: Vec<C64> = row(2 * a).iter().zip(row(2 * a + 1)).map(|(x, w)| x.scale(b1) + w.scale(b2)).collect();
             let mut j_lin = C64::ZERO;
             for (yi, si) in y.iter().zip(&r.source[a]) {
                 j_lin = j_lin.mul_add(*yi, *si);
@@ -303,15 +305,13 @@ pub(crate) fn sweep(records: &[Record], hbar_over_mass: f64) -> Result<(Sweep, W
                 bound[k][a] = hm * 2.0 * (r.var_force[a] * var_y).sqrt() / KT_PER_UK;
             }
             for (j, alpha) in [phi[k][a][1][0], phi[k][a][1][1]].into_iter().enumerate() {
-                let mut zn: Vec<C64> = r.force[a].iter().map(|x| x.scale(alpha * weight[k])).collect();
-                if k + 1 < m {
-                    for (o, l) in zn.iter_mut().zip(&later[j]) {
-                        *o += *l;
-                    }
+                let out = &mut zn.data[(2 * a + j) * dim..(2 * a + j + 1) * dim];
+                for ((o, f), l) in out.iter_mut().zip(&r.force[a]).zip(row(2 * a + j)) {
+                    *o = f.scale(alpha * weight[k]) + *l;
                 }
-                z[j] = zn;
             }
         }
+        z = Some(zn);
     }
     Ok((Sweep { heating, power, bound }, work))
 }

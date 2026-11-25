@@ -184,7 +184,7 @@ struct PathModel {
     windows: Vec<Option<WalkWindow>>,
     memory: f64,
     work: Work,
-    /// Whether a variant left the densities on this path (`slow_set::coarse`): the caller halves h.
+    /// Whether a variant left the densities on this path within the h side (`slow_set::left`): the caller halves h.
     coarse: bool,
     /// Per node made: its slow set's size (none on the whole sector) and whether it separated; V's ρ_lab per node;
     /// the landings read at the marked nodes.
@@ -492,14 +492,21 @@ pub(crate) struct PathWalk {
 
 /// P2 (§9.2, §9.10) on a scan: grow P from the earliest unusable window's entry by the cut above it (`cut_above`: the
 /// same rule over the larger cuts, the majority), the whole sector once P holds every ground-like pair; bounded by
-/// their count. The densities first (h halved by the caller where a variant left them), then the structure's
-/// accounts. Work: the rescans', in the scan's.
+/// their count. The densities first (`slow_set::left`: h halved by the caller where the h side holds the excursion,
+/// else P grown at that window), then the structure's accounts. Work: the rescans', in the scan's.
 fn settle(paths: &Paths, path: &Path, model: &Model, reference: bool, landing: &[usize], pw: &mut PathWalk) -> Result<(), String> {
     let base = paths.substeps.max(1);
     let inputs = &pw.inputs;
     let grows = |k: usize| majority_above(inputs, k).is_some();
-    let mut coarse = slow_set::coarse(paths, &pw.s);
-    while let Some(at) = if coarse { None } else { slow_set::usable(paths, path, &pw.s) } {
+    let at_of = |s: &Scanned| -> Option<Option<Option<usize>>> {
+        match slow_set::left(paths, s) {
+            Some(slow_set::Left::H) => None,
+            Some(slow_set::Left::P(wi)) => Some(Some(slow_set::usable(paths, path, s).map_or(Some(wi), |u| u.map(|x| x.min(wi))))),
+            None => Some(slow_set::usable(paths, path, s)),
+        }
+    };
+    let mut next = at_of(&pw.s);
+    while let Some(Some(at)) = next {
         let old_k = (pw.k, pw.whole);
         if let Some(above) = majority_above(inputs, pw.k) {
             pw.k = above;
@@ -533,9 +540,9 @@ fn settle(paths: &Paths, path: &Path, model: &Model, reference: bool, landing: &
                 Scanned { work: s.work + new.work, ..new }
             }
         };
-        coarse = slow_set::coarse(paths, &pw.s);
+        next = at_of(&pw.s);
     }
-    pw.coarse = coarse;
+    pw.coarse = next.is_none();
     Ok(())
 }
 
@@ -821,6 +828,10 @@ impl Kept {
     pub(crate) fn walked_at(paths: &Paths, model: &Model, reference: bool, k: usize) -> Result<Kept, String> {
         let per_path = paths.set.paths.iter().map(|p| Ok(((p.walk, p.late), walk_path_at(paths, p, model, reference, Some(k))?))).collect::<Result<Vec<_>, String>>()?;
         Ok(Kept { per_path })
+    }
+    /// Whether some path asks h halved.
+    pub(crate) fn coarse(&self) -> bool {
+        self.per_path.iter().any(|(_, p)| p.coarse)
     }
     /// Whether P2 finds every window of every path usable.
     pub(crate) fn usable(&self, paths: &Paths) -> bool {

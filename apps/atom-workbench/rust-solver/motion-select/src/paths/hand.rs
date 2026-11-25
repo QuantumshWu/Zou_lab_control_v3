@@ -67,6 +67,32 @@ impl Transfer {
         Ok((Transfer { k, sizes, block_of, local, start, rows }, work))
     }
 
+    /// M_P itself, dense (s_b × d_a): row (a′, b′)'s elements K_X[a′, i]·conj(K_Y[b′, j]) at a's places of the pair
+    /// (X, Y). Work: Σ_rows b_X·b_Y `COMPLEX`, counted.
+    pub(crate) fn dense(&self, d: usize) -> (Mat, Work) {
+        let nb = self.sizes.len();
+        let mut m = Mat::zeros(self.rows.len(), d);
+        let mut count = 0usize;
+        for (r, &(ra, rb)) in self.rows.iter().enumerate() {
+            let (x, y) = (self.block_of[ra], self.block_of[rb]);
+            let first = self.start[x * nb + y];
+            if first == usize::MAX {
+                continue;
+            }
+            let (la, lb) = (self.local[ra], self.local[rb]);
+            let (kx, ky) = (&self.k[x], &self.k[y]);
+            let by = self.sizes[y];
+            for i in 0..self.sizes[x] {
+                let ki = kx[(la, i)];
+                for j in 0..by {
+                    m[(r, first + i * by + j)] = ki * ky[(lb, j)].conj();
+                }
+            }
+            count += self.sizes[x] * by;
+        }
+        (m, Work(COMPLEX * count as f64))
+    }
+
     /// σ_b = M_P·w of a full coordinate w on a's places (d_a). Work: Σ_rows b_X·b_Y `COMPLEX`, counted.
     pub(crate) fn apply(&self, w: &[C64]) -> (Vec<C64>, Work) {
         let nb = self.sizes.len();
@@ -110,21 +136,24 @@ pub(crate) fn full(a: &Site, x: &[C64], z: Option<&Mat>) -> (Vec<C64>, Work) {
     }
 }
 
-/// T = M_P·[I; Z] (s_b × s_a), the value variant's hand-over matrix. Work: s_a hand-overs, counted.
+/// T = M_P·[I; Z] = M_{P,P} + M_{P,Q}·Z (s_b × s_a), the value variant's hand-over matrix: M_P made dense once and
+/// one product (M_P itself on a's whole sector). Work: M_P's elements, the product and the sum, counted.
 pub(crate) fn matrix(t: &Transfer, a: &Site, z: Option<&Mat>) -> (Mat, Work) {
-    let sa = a.dim();
-    let mut work = Work::default();
-    let mut m = Mat::zeros(t.rows.len(), sa);
-    for j in 0..sa {
-        let mut e = vec![C64::ZERO; sa];
-        e[j] = C64::ONE;
-        let (w, wk) = full(a, &e, z);
-        work += wk;
-        let (col, wk) = t.apply(&w);
-        work += wk;
-        for (i, v) in col.into_iter().enumerate() {
-            m[(i, j)] = v;
+    let (mp, mut work) = t.dense(a.sector.dimension);
+    let (Kind::Slow(s), Some(z)) = (&a.kind, z) else { return (mp, work) };
+    let columns = |of: &[usize]| -> Mat {
+        let mut c = Mat::zeros(mp.rows, of.len());
+        for r in 0..mp.rows {
+            for (j, &place) in of.iter().enumerate() {
+                c[(r, j)] = mp[(r, place)];
+            }
         }
-    }
-    (m, work)
+        c
+    };
+    let (mpp, mpq) = (columns(s.p()), columns(&s.q));
+    let (prod, w) = Mat::mul(&mpq, z);
+    work += w;
+    let data = mpp.data.iter().zip(&prod.data).map(|(x, y)| *x + *y).collect();
+    work += Work(motion_core::MOVED * (mpp.rows * mpp.cols) as f64);
+    (Mat { rows: mpp.rows, cols: mpp.cols, data }, work)
 }

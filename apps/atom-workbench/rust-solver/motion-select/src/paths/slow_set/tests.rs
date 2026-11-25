@@ -67,15 +67,18 @@ fn scanned(rows: &[f64], v: &[f64], v2: &[f64]) -> (crate::paths::Paths, crate::
 }
 
 #[test]
-fn rows_that_left_the_densities_halve_h() {
+fn rows_that_left_the_densities_go_to_h_within_its_side_else_to_p() {
     let fine = [0.5, 0.5];
     let (paths, _, s) = scanned(&fine, &fine, &fine);
-    assert!(!coarse(&paths, &s));
-    // A row out of [0, 1] by more than the share: no density.
+    assert_eq!(left(&paths, &s), None);
+    // Out of [0, 1] by 0.3 with V and V₂ alike: no h side holds it, the slow set's (P grown at the window).
     let (paths, _, s) = scanned(&fine, &[1.3, -0.3], &[1.3, -0.3]);
-    assert!(coarse(&paths, &s));
+    assert_eq!(left(&paths, &s), Some(Left::P(0)));
+    // Out by 0.1 with V against V₂ apart by 0.6, V₄ at V₂ (asymptotic, |ΔV|/3 = 0.2): the h side holds it, h halved.
+    let (paths, _, s) = scanned(&fine, &[1.1, -0.1], &[0.5, 0.5]);
+    assert_eq!(left(&paths, &s), Some(Left::H));
     // V against V₂ apart but both densities: the probe's account, not this one.
     let (paths, _, s) = scanned(&fine, &[0.5, 0.5], &[0.51, 0.49]);
-    assert!(!coarse(&paths, &s));
+    assert_eq!(left(&paths, &s), None);
 }
 

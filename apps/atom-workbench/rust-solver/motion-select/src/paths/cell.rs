@@ -47,6 +47,48 @@ struct Omega {
     half: Vec<C64>,
 }
 
+thread_local! {
+    /// The Taylor series' term and next term, kept per thread: the products write into them (`Mat::mul_into`), no
+    /// allocation a term.
+    static TAYLOR: std::cell::RefCell<(Mat, Mat)> = std::cell::RefCell::new((Mat::default(), Mat::default()));
+}
+
+/// e^{Ω̃}·y by its Taylor series in `segments` segments of Ω̃/segments (`Omega::scaled`), each summed until a term is
+/// within the round-off of the sum (`UNIT_ROUNDOFF`, the largest moduli; at most 60 terms), the terms on the thread's
+/// buffers (`TAYLOR`). Work: per term the product (`Mat::mul_into`), its scaling, the two moduli and the sum, counted.
+fn taylor(o: &Omega, y: &Mat, work: &mut Work) -> Mat {
+    let mut sum = y.clone();
+    TAYLOR.with(|cell| {
+        let mut buffers = cell.borrow_mut();
+        let (term, next) = &mut *buffers;
+        for _ in 0..o.segments {
+            (term.rows, term.cols) = (sum.rows, sum.cols);
+            term.data.clear();
+            term.data.extend_from_slice(&sum.data);
+            let mut n = 1.0;
+            loop {
+                *work += Mat::mul_into(&o.scaled, term, next);
+                let inv = 1.0 / n;
+                let (mut tn, mut sn) = (0.0f64, 0.0f64);
+                for (s, t) in sum.data.iter_mut().zip(next.data.iter_mut()) {
+                    *t = t.scale(inv);
+                    tn = tn.max(t.abs());
+                    sn = sn.max(s.abs());
+                    *s += *t;
+                }
+                // The term's scaling, the two moduli and the sum.
+                *work += Work((0.5 * COMPLEX + 2.0 * DIVISION + MOVED) * next.data.len() as f64);
+                std::mem::swap(term, next);
+                if tn <= UNIT_ROUNDOFF * sn || n > 60.0 {
+                    break;
+                }
+                n += 1.0;
+            }
+        }
+    });
+    sum
+}
+
 /// Λ̃₀ decomposed once at the node: λ, W, W⁻¹, R̃₁ = W⁻¹Λ̃₁W, R̃₂ = W⁻¹Λ̃₂W, κ₂(W).
 #[derive(Debug)]
 struct Frozen {
@@ -372,29 +414,8 @@ impl Cell {
             *work += Work(COMPLEX * (k * m.cols) as f64);
             out
         };
-        let mut y = half(x, work);
-        for _ in 0..o.segments {
-            let mut term = y.clone();
-            let mut sum = y.clone();
-            let mut n = 1.0;
-            loop {
-                let (t, w) = Mat::mul(&o.scaled, &term);
-                *work += w;
-                term = Mat { rows: t.rows, cols: t.cols, data: t.data.iter().map(|z| z.scale(1.0 / n)).collect() };
-                let tn: f64 = term.data.iter().map(|z| z.abs()).fold(0.0, f64::max);
-                let sn: f64 = sum.data.iter().map(|z| z.abs()).fold(0.0, f64::max);
-                for (o, t) in sum.data.iter_mut().zip(&term.data) {
-                    *o += *t;
-                }
-                // The term's scaling, the two moduli and the sum.
-                *work += Work((0.5 * COMPLEX + 2.0 * DIVISION + MOVED) * term.data.len() as f64);
-                if tn <= UNIT_ROUNDOFF * sn || n > 60.0 {
-                    break;
-                }
-                n += 1.0;
-            }
-            y = sum;
-        }
+        let y = half(x, work);
+        let y = taylor(o, &y, work);
         half(&y, work)
     }
 

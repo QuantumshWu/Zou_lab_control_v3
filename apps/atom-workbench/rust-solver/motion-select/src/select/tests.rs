@@ -326,6 +326,40 @@ mod on_a_scene {
     }
 
     #[test]
+    fn rows_a_p_below_the_majority_leaves_the_densities_on_grow_p_not_halve_h() {
+        let (reference, g) = models(SCENE, RUN);
+        let runs = runs(&g);
+        let replays = Replays { model: &g };
+        let paths = crate::select::draw(&runs, &g, &replays, WALKS, 1.0, RUN, 0.0, 0.0).unwrap();
+        let (_, kept, _) = paths::walk_kept(&paths, &reference, true, None).unwrap();
+        let k = kept.cuts().into_iter().min().unwrap();
+        // One pair below the majority (8 on this scene): a path's rows left the densities there (the k − 1 case of
+        // 2026-11-25); V against V₂ does not hold the excursion, so P grows (§9.10) and h stands.
+        let below = paths::Kept::walked_at(&paths, &reference, true, k - 1).unwrap();
+        assert!(!below.coarse(), "not h");
+        assert!(below.cuts().iter().all(|&c| c >= k), "P grown: {:?}", below.cuts());
+        assert!(below.usable(&paths));
+    }
+
+    #[test]
+    fn the_probes_sub_steps_hold_e_steps_within_the_shares() {
+        let (reference, g) = models(SCENE, RUN);
+        let s = scouted(&g, runs(&g));
+        let replays = Replays { model: &g };
+        let drawn = crate::select::draw(&s.runs, &g, &replays, WALKS, RUN, RUN, 0.0, 0.0).unwrap();
+        let (h, sub, _) = probe_spacing(&s, &reference, &g, &replays, &drawn).unwrap();
+        // At the spacing found, with its sub-steps (halved with h from where they were doubled), e_steps is within
+        // both shares on the probe.
+        let longest = drawn.set.paths.iter().max_by(|a, b| a.nodes.len().cmp(&b.nodes.len())).unwrap();
+        let w = drawn.windows[0];
+        let one = strata::stretch(&s.runs, &g, &replays, longest.walk, w.0, w.1).unwrap().unwrap();
+        let probe = crate::paths::Paths { set: crate::paths::PathSet { paths: vec![one] }, spacing: drawn.spacing, length: w.1 - w.0, windows: vec![w], window_ids: vec![0], run: RUN, late: None, substeps: 1 };
+        let at = strata::at_spacing(&probe, &s.runs, &replays, h, sub).unwrap();
+        let (e, _) = paths::probe(&at, &reference, &g).unwrap();
+        assert!(e.steps[0] <= paths::share() && e.steps[1] <= paths::motion_share(), "h {h} sub {sub}: {e:?}");
+    }
+
+    #[test]
     fn a_kept_walk_on_more_paths_walks_only_the_new_ones() {
         let (reference, g) = models(SCENE, RUN);
         let runs = runs(&g);
@@ -449,4 +483,22 @@ fn an_output_time_reads_its_segments_windows() {
     assert_eq!(errors::windows_of(&paths, 5.5), vec![2]);
     let one = Paths { late: None, windows: vec![(0.25, 1.25), (1.25, 2.25)], window_ids: vec![0, 1], ..paths };
     assert_eq!(errors::windows_of(&one, 3.0), vec![1], "one segment: the last before");
+}
+
+#[test]
+fn the_probe_halves_its_sub_steps_with_h() {
+    assert_eq!(halve(3.8, 8), (1.9, 4));
+    assert_eq!(halve(1.9, 4), (0.95, 2));
+    assert_eq!(halve(0.95, 1), (0.475, 1), "one sub-step at least");
+}
+
+#[test]
+fn l_is_rounded_up_to_whole_windows_and_a_small_rise_of_tau_leaves_it() {
+    // PGC3D's: windows 40 µs wide, τ_mem 84.4 µs then 84.8 µs (+0.5 %): L 440 µs both times.
+    let (w, t) = (40.0, 1000.0);
+    assert_eq!(length_of(84.4, t, w), 440.0);
+    assert_eq!(length_of(84.4 * 1.005, t, w), 440.0, "L stands");
+    assert!(length_of(84.4, t, w) >= 5.0 * 84.4 * 1.005, "the memory covered whole");
+    assert_eq!(length_of(300.0, t, w), t, "at most T");
+    assert_eq!(length_of(f64::INFINITY, t, w), t);
 }

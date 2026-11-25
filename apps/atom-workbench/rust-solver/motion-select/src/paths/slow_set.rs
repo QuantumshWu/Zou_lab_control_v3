@@ -105,18 +105,42 @@ pub(crate) fn usable(paths: &Paths, path: &Path, s: &Scanned) -> Option<Option<u
     None
 }
 
-/// Whether a variant's rows left the densities on the path (a window row outside [0, 1] by more than the share and
-/// the window's lattice rounding): h is halved (spec 16 §11, the coordinator's rulings of 2026-11-25; the node
-/// spacing's own accounts are the probe's, `paths::probe`). Work: none counted.
-pub(crate) fn coarse(paths: &Paths, s: &Scanned) -> bool {
-    paths.windows.iter().any(|&win| {
+/// What left the densities (`left`): the node spacing, or the slow set at a window.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Left {
+    H,
+    P(usize),
+}
+
+/// Where a variant's rows left the densities on the path -- a window row outside [0, 1] by more than the share and
+/// the window's lattice rounding -- and what left them (spec 16 §11, the coordinator's ruling of 2026-11-25, round
+/// 15): h where the excursion is within the window's h side, the model's own V against V₂ by V₄'s order check (e_nodes'
+/// quantity: |ΔV|/3 asymptotic, |ΔV| otherwise; nought where V₂ reads nothing there), the caller halving h; else the
+/// slow set at that window, P grown from its entry (§9.10). The first window that left; none where every row is a
+/// density. Work: none counted.
+pub(crate) fn left(paths: &Paths, s: &Scanned) -> Option<Left> {
+    for (wi, &win) in paths.windows.iter().enumerate() {
         let round = window_round(&[&s.reads[N], &s.reads[A], &s.reads[V]], win);
-        (0..VARIANTS).any(|v| window_rows(&s.reads[v], win).is_some_and(|z| z.iter().any(|&x| x < -(share() + round) || x > 1.0 + share() + round)))
-    })
+        let out = (0..VARIANTS).filter_map(|v| window_rows(&s.reads[v], win)).flatten().map(|x| (-x).max(x - 1.0)).fold(0.0, f64::max);
+        if !(out > share() + round) {
+            continue;
+        }
+        let h_side = match (window_rows(&s.reads[V], win), window_rows(&s.reads[V2], win), window_rows(&s.reads[V4], win)) {
+            (Some(a), Some(b), Some(c)) => a.iter().zip(&b).zip(&c).map(|((x, y), z)| match order_check(*x, *y, *z) {
+                Order::Asymptotic => richardson(x - y, 2.0, 2.0).abs(),
+                Order::NotAsymptotic => (x - y).abs(),
+            }).fold(0.0, f64::max),
+            (Some(a), Some(b), None) => row_gap(&a, &b),
+            _ => 0.0,
+        };
+        return Some(if out <= h_side { Left::H } else { Left::P(wi) });
+    }
+    None
 }
 
 use super::scan::{Check, Scanned};
-use super::site::{A, N, V, VARIANTS};
+use super::site::{A, N, V, V2, V4, VARIANTS};
+use motion_stats::{order_check, richardson, Order};
 use super::{inside, row_gap, share, window_round, window_rows, Path, Paths};
 
 #[cfg(test)]
