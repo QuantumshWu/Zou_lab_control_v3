@@ -438,3 +438,25 @@ fn fold_maps_stops_early_and_books_k_against_k_plus_one() {
         assert!(fast_noise(&f, &probes).is_ok());
     }
 }
+
+#[test]
+fn operator_inverts_functional() {
+    let (s, _, _) = sector();
+    let mut draw = Draw(29);
+    let o = draw.mat(N, false);
+    let (f, _) = s.functional(&o);
+    let (back, work) = s.operator(&f);
+    assert!(work.0 > 0.0);
+    assert!(largest(&minus(&back.data, &o.data)) <= 1e-12, "operator(functional(O)) = O");
+    let row: Vec<C64> = (0..N * N).map(|_| c(draw.next(), draw.next())).collect();
+    let (op, _) = s.operator(&row);
+    let (again, _) = s.functional(&op);
+    assert!(largest(&minus(&again, &row)) <= 1e-12, "functional(operator(f)) = f");
+    // tr(Oρ) = Σ f·ρ̂.
+    let rho = draw.mat(N, false);
+    let (sigma, _) = s.embed(&rho);
+    let read = row.iter().zip(&sigma).fold(C64::ZERO, |a, (x, y)| a + *x * *y);
+    let (or, _) = Mat::mul(&op, &rho);
+    let want = (0..N).fold(C64::ZERO, |a, i| a + or[(i, i)]);
+    assert!((read - want).abs() <= 1e-12);
+}
