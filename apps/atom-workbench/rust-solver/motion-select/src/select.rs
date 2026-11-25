@@ -25,17 +25,17 @@
 
 
 mod errors;
-mod walks;
+mod strata;
 
 pub(crate) use errors::{errors, relative_scattering, Look, OfG};
-pub(crate) use walks::draw;
+pub(crate) use strata::draw;
 
 use crate::convert::ModelErrors;
 use crate::nominate::{nominate, Candidate, Chain};
 use crate::paths::{self, Accounts};
 use motion_atom::Atom;
 use motion_core::units::{CONFIDENCE, WALKS};
-use motion_core::Work;
+use motion_core::{Vec3, Work, C64};
 use motion_model::{Model, Retained};
 use motion_stats::{normal_tail, Quantity, Read, Verdict};
 use motion_step::{Outcome, Trajectory};
@@ -70,6 +70,43 @@ pub trait TopUp {
     fn top_up(&mut self, scouted: &mut Scouted, n: usize) -> Result<Work, String>;
 }
 
+/// One run-level trajectory's state at a time, as the selection reads it beyond the readings (`Walks::state_at`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct WalkState {
+    /// The time (µs).
+    pub t: f64,
+    /// Whether the atom is held there.
+    pub held: bool,
+    /// Position (µm) and wave number (1/µm).
+    pub r: Vec3,
+    pub kappa: Vec3,
+    /// The ground block of ρ/tr ρ, coherences included (GROUND × GROUND, row-major, trace one).
+    pub ground: Vec<C64>,
+}
+
+/// What the selection reads of run-level trajectories and of a candidate's cost that only the solve can give
+/// (the coordinator's interface of 2026-11-25; motion-solve implements it, as it does `TopUp`): the state of a walk at
+/// any time by its replay (`16_refold_paths.md` §9: the nodes when h is halved; §10: the start's full ground block),
+/// and a candidate's work per µs from a short scout at its own step (`17_select.md` §4 step 3).
+pub trait Walks {
+    /// The state of the run `run` at t, replayed from its last checkpoint before t (`14_step.md` §10): bit-equal to
+    /// the run's own. Precondition: `run` one of the runs this implementation was made for (the scout's on its model at
+    /// τ₀, or the pilot's on P at its τ), t within the run. Work: the replay's, not returned (the solve counts it).
+    fn state_at(&self, run: &(Trajectory, Outcome), t: f64) -> Result<WalkState, String>;
+    /// The work per µs of a short scout of `candidate` at its own first-level step (`17_select.md` §4 step 3).
+    fn scout_cost(&mut self, candidate: &Model) -> Result<(f64, Work), String>;
+}
+
+/// The floors of the targets (`01_principles.md` §2), computed by the solve from the scout (the photons' mean k²
+/// from `Outcome::photon_k2`/`jumps`) and the reported trap: T_sc (µK) and the shortest temperature window's half
+/// width h (µs). The temperature's allowance √((0.1·T)² + T_sc²); the velocity's floor v_sc = √(k_B·T_sc/m), the
+/// push's v_sc/h.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct Floors {
+    pub t_sc: f64,
+    pub half_width: f64,
+}
+
 /// A candidate's verdict (spec §3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Judgement {
@@ -90,6 +127,8 @@ pub(crate) struct Context {
     pub length: f64,
     pub run: f64,
     pub memory: f64,
+    /// The targets' floors.
+    pub floors: Floors,
     /// The chosen candidate's looks (A without e_path) and e_path per look.
     pub looks: Vec<Look>,
     pub e_path: Vec<f64>,
@@ -244,6 +283,8 @@ pub fn select(
     exclude: &[Retained],
     build: &dyn Fn(&Retained) -> Result<Model, String>,
     top_up: &mut dyn TopUp,
+    walks: &mut dyn Walks,
+    floors: &Floors,
 ) -> Result<(Choice, Work), String> {
     let mut work = Work::default();
     let top = chain.models.last().cloned().ok_or("an empty chain")?;
@@ -265,7 +306,7 @@ pub fn select(
         if scouted.runs.len() < n {
             work += top_up.top_up(scouted, n - scouted.runs.len())?;
         }
-        let paths = walks::draw(&scouted.runs, &scout_model, n, length, run_length, if memory.is_finite() { memory } else { 0.0 });
+        let paths = strata::draw(&scouted.runs, &scout_model, &*walks, n, length, run_length, if memory.is_finite() { memory } else { 0.0 })?;
         let (first, w) = paths::run(&paths, &[&reference, &scout_model])?;
         work += w;
         // Longer paths where the longest τ_mem asks (spec §6).
@@ -302,9 +343,11 @@ pub fn select(
         let of_g = of_model(&accounts, &atom, 1, &times);
         let per_model: Vec<f64> = accounts.work.iter().map(|w| w.0).collect();
         let g_work = per_model.get(1).copied().unwrap_or(1.0).max(f64::MIN_POSITIVE);
+        // The work per trajectory before the short scouts: G's per µs, scaled by the models' path work (the order's
+        // estimate, spec §4 step 3).
         let per_trajectory = |m: usize| scouted.work_per_us.0 * run_length * per_model.get(m).copied().unwrap_or(g_work) / g_work;
         let mut record: Vec<(Candidate, Judgement, Work)> = Vec::new();
-        let mut complete: Vec<(usize, f64, Vec<ModelErrors>, Vec<Look>)> = Vec::new();
+        let mut complete: Vec<(usize, usize, f64, Vec<ModelErrors>, Vec<Look>)> = Vec::new();
         let mut undecided: Option<(usize, Vec<Look>)> = None;
         for (k, c) in nominations.iter().enumerate() {
             let m = index[k];
@@ -314,7 +357,7 @@ pub fn select(
             let w = if verdict == Judgement::Complete { work_of(&looks, per_trajectory(m), false) } else { 0.0 };
             record.push((c.clone(), verdict, Work(w)));
             match verdict {
-                Judgement::Complete => complete.push((k, w, errs, looks)),
+                Judgement::Complete => complete.push((k, m, w, errs, looks)),
                 Judgement::Undecided if undecided.is_none() && complete.is_empty() => undecided = Some((m, looks)),
                 _ => {}
             }
@@ -335,7 +378,7 @@ pub fn select(
                     let more = (n_pass - n as f64).max(0.0);
                     judged / n as f64 * more + (n_pass.ceil() as usize).saturating_sub(have) as f64 * scouted.work_per_us.0 * run_length
                 };
-                let best = complete.iter().map(|c| c.1).fold(per_trajectory(0) * 1.0, f64::min);
+                let best = complete.iter().map(|c| c.2).fold(per_trajectory(0), f64::min);
                 let saving = (best - work_of(looks, per_trajectory(*m), true)).max(0.0);
                 if let Some(more) = paths_needed(n, l.read.x, 0.0, l.read.se, q, l.target, &extra, saving) {
                     n = more;
@@ -345,17 +388,39 @@ pub fn select(
             // Still undecided at the stop: booked at its direct part's upper end, the reason "不划算" (the record keeps
             // it Undecided); the scan goes on past it.
         }
+        // The complete candidates by their W's lower end; each below the least W found gets a short scout at its own
+        // step for its work per µs, its W then at its account's upper end (spec §4 step 3).
+        complete.sort_by(|a, b| work_of(&a.4, per_trajectory(a.1), true).total_cmp(&work_of(&b.4, per_trajectory(b.1), true)).then(a.0.cmp(&b.0)));
+        let mut best = f64::INFINITY;
+        for c in complete.iter_mut() {
+            if work_of(&c.4, per_trajectory(c.1), true) >= best {
+                c.2 = f64::INFINITY;
+                continue;
+            }
+            let per_us = if c.1 == 1 {
+                scouted.work_per_us.0
+            } else {
+                let (w_us, w) = walks.scout_cost(all[c.1])?;
+                work += w;
+                w_us
+            };
+            c.2 = work_of(&c.4, per_us * run_length, false);
+            best = best.min(c.2);
+            if let Some(r) = record.iter_mut().find(|r| r.0 == nominations[c.0]) {
+                r.2 = Work(c.2);
+            }
+        }
         // P = the complete candidate of least W; none complete, the chain's top (spec §4).
-        let chosen = complete.iter().min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+        let chosen = complete.iter().min_by(|a, b| a.2.total_cmp(&b.2).then(a.0.cmp(&b.0)));
         let (p, errs, looks, model) = match chosen {
-            Some((k, _, errs, looks)) => (nominations[*k].p.clone(), errs.clone(), looks.clone(), models[*k].clone()),
+            Some((k, _, _, errs, looks)) => (nominations[*k].p.clone(), errs.clone(), looks.clone(), models[*k].clone()),
             None => {
                 let zero = times.iter().map(|&t| ModelErrors { t, entries: Vec::new() }).collect();
                 (top.clone(), zero, Vec::new(), reference.clone())
             }
         };
         let e_path = e_path_of(&errs, &looks);
-        let context = Context { reference, chosen: model, atom, times, n, length, run: run_length, memory, looks, e_path };
+        let context = Context { reference, chosen: model, atom, times, n, length, run: run_length, memory, floors: *floors, looks, e_path };
         return Ok((Choice { p, accounts: errs, record, context: Some(Arc::new(context)) }, work));
     }
 }
