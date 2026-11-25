@@ -268,6 +268,12 @@ impl Atoms {
                 target[(i as usize, j as usize)] += scale * x;
             }
         }
-        Atoms { atoms, factors: kinds.len(), coefficients, factor_kinds: kinds, rest, generator: [b, s], energies: atom.energies.clone(), carrier: tweezer.carrier, tweezer_key: co_key.clone(), power_sizes: { let (a, b) = tweezer.sizes(); [a, b] }, radius: tweezer.radius(), recoil: tweezer.recoil(), terms }
+        Atoms { atoms, factors: kinds.len(), coefficients, factor_kinds: kinds, rest, generator: [b, s], energies: atom.energies.clone(), carrier: tweezer.carrier, tweezer_key: co_key.clone(), power_sizes: { let (a, b) = tweezer.sizes(); [a, b] }, radius: tweezer.radius(), recoil: tweezer.recoil(), terms, patterns: dipole_patterns(atom.lab_map()) }
     }
+}
+
+/// Per spherical axis q its dipole pattern's second moments on the lab axes (`Atoms::patterns`): ε_q = W[:, q] (unit,
+/// W unitary), ⟨n_a n_b⟩ = ∫ n_a n_b (3/8π)(1 − |n·ε|²) dΩ = (2/5)δ_ab − (1/5)Re(ε_a ε_b*); the trace is 1.
+pub(crate) fn dipole_patterns(w: &[[C64; 3]; 3]) -> [[[f64; 3]; 3]; 3] {
+    std::array::from_fn(|q| std::array::from_fn(|a| std::array::from_fn(|b| 0.4 * f64::from(u8::from(a == b)) - 0.2 * (w[a][q] * w[b][q].conj()).re)))
 }

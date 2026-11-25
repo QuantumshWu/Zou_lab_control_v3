@@ -21,10 +21,25 @@ use std::ops::{Deref, DerefMut, Range};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-/// What a node is made with (spec §1): the lift only on a reading step.
+/// What a node is made with (spec §1): the lift only on a reading step; the probes (`Probes`) only where a reader
+/// wants them (the step's force probe, the selection's temperature conversion).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Making {
     pub lift: bool,
+    pub probes: bool,
+}
+
+/// The node's probes per lab axis a and beat slot (spec `17_select.md` §2.3), n × n row-major each, slots one after
+/// another ([S·n²] per axis), made once per node where `Making::probes`:
+/// - `force[a]` = F_tot,a = ∂_aH_eff − (i/2)Σ_c (L_c†∂_aL_c − ∂_aL_c†L_c), the force probe with the channels' gradients;
+/// - `diffusion[a]` = D_loc,a = Σ_c k_c²·⟨n_a²⟩_c·L_c†L_c + ½Σ_c ∂_aL_c†∂_aL_c (1/µm²/µs): the emitted recoil by the
+///   class's wave number and its axis's dipole pattern (`NodeLayout::patterns`), the absorbed one the channels'
+///   gradients' second moment (∂L_c holds the absorbed light's wave vector). The explicit model's K_f is the step's.
+/// Each product of two components lands on the slot of their decay pair.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Probes {
+    pub force: [Vec<C64>; 3],
+    pub diffusion: [Vec<C64>; 3],
 }
 
 /// One component of a photon class (spec 12 §8 `classes`).
@@ -76,6 +91,9 @@ pub struct NodeLayout {
     pub decay_pairs: Vec<DecayPair>,
     /// n_Q, the lift's rows.
     pub n_q: usize,
+    /// Per emission axis (`ComponentLayout::axis`) the second moments ⟨n_a n_b⟩ of its dipole pattern on the lab axes
+    /// (B10): the emitted recoil's share along each axis (`Probes`). Empty: the probes cannot be made.
+    pub patterns: Vec<[[f64; 3]; 3]>,
     /// The flat indices into `elements` a node of this run writes (generator and gradient cells, θ and decay cells, the
     /// split's new cells), cleared before each node; the decay, the jump elements and the lift are cleared whole.
     pub clears: Vec<u32>,
@@ -99,6 +117,9 @@ pub struct Node {
     /// (x_pop, x_T).
     pub(crate) deviation: [f64; 2],
     pub(crate) work: Work,
+    /// The probes: allocated once, `probes_made` where this node made them.
+    pub(crate) probes: Probes,
+    pub(crate) probes_made: bool,
 }
 
 impl Node {
@@ -117,6 +138,8 @@ impl Node {
             lift: Vec::new(),
             deviation: [0.0; 2],
             work: Work(0.0),
+            probes: Probes::default(),
+            probes_made: false,
         }
     }
 
@@ -135,7 +158,13 @@ impl Node {
         self.lift.resize(lift_len, C64::ZERO);
         self.deviation = [0.0; 2];
         self.work = Work(0.0);
-        Work(MOVED * (self.layout.clears.len() + self.decay.len() + 2 * self.jump.len() + lift_len) as f64)
+        self.probes_made = making.probes;
+        let probe_len = if making.probes { self.decay.len() } else { 0 };
+        for v in self.probes.force.iter_mut().chain(self.probes.diffusion.iter_mut()) {
+            v.clear();
+            v.resize(probe_len, C64::ZERO);
+        }
+        Work(MOVED * (self.layout.clears.len() + self.decay.len() + 2 * self.jump.len() + lift_len + 6 * probe_len) as f64)
     }
 
     /// n, P's states.
@@ -187,6 +216,10 @@ impl Node {
         let q = self.layout.n_q * self.layout.n;
         Some((&self.lift[..q], [&self.lift[q..2 * q], &self.lift[2 * q..3 * q], &self.lift[3 * q..4 * q]]))
     }
+    /// The probes (F_tot, D_loc per axis and slot), where the node was made with `Making::probes`.
+    pub fn probes(&self) -> Option<&Probes> {
+        self.probes_made.then_some(&self.probes)
+    }
     /// (x_pop, x_T), the node's strict relative deviation (spec §4).
     pub fn deviation(&self) -> [f64; 2] {
         self.deviation
@@ -202,23 +235,51 @@ impl Node {
     pub(crate) fn finish_decay(&mut self) -> Work {
         let n = self.layout.n;
         let layout = self.layout.clone();
+        let probes = self.probes_made && !layout.patterns.is_empty();
         let mut count = 0usize;
         for pair in &layout.decay_pairs {
             let Some(slot) = pair.slot else { continue };
-            let l = &layout.classes[pair.left.0 as usize].components[pair.left.1 as usize];
+            let class = &layout.classes[pair.left.0 as usize];
+            let l = &class.components[pair.left.1 as usize];
             let r = &layout.classes[pair.right.0 as usize].components[pair.right.1 as usize];
             let base = slot as usize * n * n;
+            let k2 = class.class.wave_number * class.class.wave_number;
             for (il, &(bl, al)) in l.entries.iter().enumerate() {
-                let x = self.jump[l.start as usize + il].conj();
+                let (x, gx) = (self.jump[l.start as usize + il], self.jump_grad[l.start as usize + il]);
                 for (ir, &(br, ar)) in r.entries.iter().enumerate() {
                     if br != bl {
                         continue;
                     }
-                    let y = self.jump[r.start as usize + ir];
-                    self.decay[base + al as usize * n + ar as usize] += x * y;
+                    let (y, gy) = (self.jump[r.start as usize + ir], self.jump_grad[r.start as usize + ir]);
+                    let at = base + al as usize * n + ar as usize;
+                    let xy = x.conj() * y;
+                    self.decay[at] += xy;
                     count += 1;
+                    if probes {
+                        let pattern = &layout.patterns[l.axis as usize];
+                        for a in 0..3 {
+                            // L†∂L − ∂L†L; the force's −(i/2)(…) after the loop.
+                            self.probes.force[a][at] += x.conj() * gy[a] - gx[a].conj() * y;
+                            self.probes.diffusion[a][at] += xy * (k2 * pattern[a][a]) + gx[a].conj() * gy[a] * 0.5;
+                        }
+                        count += 9;
+                    }
                 }
             }
+        }
+        if probes {
+            let slots = self.slots();
+            let half_i = C64::new(0.0, 0.5);
+            for a in 0..3 {
+                for slot in 0..slots {
+                    let g = ((1 + a) * slots + slot) * n * n;
+                    for k in 0..n * n {
+                        let at = slot * n * n + k;
+                        self.probes.force[a][at] = self.elements[g + k] - half_i * self.probes.force[a][at];
+                    }
+                }
+            }
+            count += 3 * slots * n * n;
         }
         let half_i = C64::new(0.0, 0.5);
         let slots = self.slots();
@@ -320,10 +381,10 @@ mod tests {
             DecayPair { left: (0, 0), right: (0, 1), slot: Some(1) },
             DecayPair { left: (0, 1), right: (0, 0), slot: None },
         ];
-        Arc::new(NodeLayout { n: 2, beats: vec![rest, up], classes, jump_len: 3, decay_pairs: pairs, n_q: 1, clears: (0..32).collect() })
+        Arc::new(NodeLayout { n: 2, beats: vec![rest, up], classes, jump_len: 3, decay_pairs: pairs, n_q: 1, patterns: vec![[[0.4, 0.0, 0.0], [0.0, 0.4, 0.0], [0.0, 0.0, 0.2]]], clears: (0..32).collect() })
     }
 
-    /// The flat layout's accessors read their ranges; the lift only with `Making { lift: true }`.
+    /// The flat layout's accessors read their ranges; the lift only with `Making { lift: true, probes: false }`.
     #[test]
     fn flat_node_layout_accessors() {
         let l = layout();
@@ -337,7 +398,7 @@ mod tests {
         assert_eq!(node.gradient(2, 1)[3], C64::new(31.0, 0.0));
         assert_eq!(node.classes()[0].components.len(), 2);
         assert_eq!(node.component(0, 1).1.len(), 1);
-        node.start([1.0; 3], [0.0; 3], 0.5, Making { lift: true });
+        node.start([1.0; 3], [0.0; 3], 0.5, Making { lift: true, probes: false });
         assert!(node.elements.iter().all(|z| *z == C64::ZERO));
         assert_eq!(node.lift().unwrap().0.len(), 2);
         node.start([1.0; 3], [0.0; 3], 0.5, Making::default());
@@ -377,5 +438,73 @@ mod tests {
         assert_eq!(&*again as *const Node, at);
         drop(again);
         forget_buffers(model);
+    }
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+
+    /// The probes equal their definitions summed component pair by component pair: F_tot = ∂H − (i/2)Σ(L†∂L − ∂L†L),
+    /// D_loc = Σ k²⟨n_a²⟩L†L + ½Σ∂L†∂L on the pairs' slots; none without `Making::probes`.
+    #[test]
+    fn flat_node_probes_by_definition() {
+        let rest = Beat { coordinates: vec![0], value: 0.0 };
+        let comp = |start: u32, entries: Vec<(u16, u16)>| ComponentLayout { axis: 0, slot: 0, reference: 0, start, end: start + entries.len() as u32, entries };
+        let class = Class { wave_number: 8.0, spread: 0.0, absorbed: 0.0 };
+        let classes = vec![ClassLayout { class, components: vec![comp(0, vec![(0, 0), (0, 1), (1, 1)])] }];
+        let pattern = [[0.4, 0.0, 0.0], [0.0, 0.4, 0.0], [0.0, 0.0, 0.2]];
+        let layout = Arc::new(NodeLayout {
+            n: 2,
+            beats: vec![rest],
+            classes,
+            jump_len: 3,
+            decay_pairs: vec![DecayPair { left: (0, 0), right: (0, 0), slot: Some(0) }],
+            n_q: 0,
+            patterns: vec![pattern],
+            clears: (0..16).collect(),
+        });
+        let mut node = Node::template(&layout);
+        node.start([0.0; 3], [0.0; 3], 0.0, Making { lift: false, probes: true });
+        let l = [C64::new(1.0, 0.5), C64::new(-0.5, 2.0), C64::new(0.3, -0.1)];
+        let g = [[C64::new(0.1, 0.2), C64::new(0.0, 1.0), C64::new(2.0, 0.0)], [C64::new(-1.0, 0.3), C64::new(0.5, 0.5), C64::ZERO], [C64::new(0.2, 0.0), C64::new(0.0, -0.4), C64::new(1.0, 1.0)]];
+        node.jump = l.to_vec();
+        node.jump_grad = g.to_vec();
+        for (k, e) in node.elements.iter_mut().enumerate() {
+            *e = C64::new(0.01 * k as f64, -0.02 * k as f64);
+        }
+        let grad0: Vec<C64> = (0..3).map(|a| node.gradient(a, 0).to_vec()).flatten().collect();
+        node.finish_decay();
+        let probes = node.probes().expect("made with probes").clone();
+        // Dense L and ∂_aL (2 × 2) from the entries.
+        let entries = [(0usize, 0usize), (0, 1), (1, 1)];
+        let dense = |v: &dyn Fn(usize) -> C64| {
+            let mut m = [[C64::ZERO; 2]; 2];
+            for (e, &(b, a)) in entries.iter().enumerate() {
+                m[b][a] = v(e);
+            }
+            m
+        };
+        let lm = dense(&|e| l[e]);
+        for a in 0..3 {
+            let dm = dense(&|e| g[e][a]);
+            for i in 0..2 {
+                for j in 0..2 {
+                    let (mut ldl, mut dll, mut ll, mut dd) = (C64::ZERO, C64::ZERO, C64::ZERO, C64::ZERO);
+                    for b in 0..2 {
+                        ldl += lm[b][i].conj() * dm[b][j];
+                        dll += dm[b][i].conj() * lm[b][j];
+                        ll += lm[b][i].conj() * lm[b][j];
+                        dd += dm[b][i].conj() * dm[b][j];
+                    }
+                    let f = grad0[a * 4 + i * 2 + j] - C64::new(0.0, 0.5) * (ldl - dll);
+                    let d = ll * (64.0 * pattern[a][a]) + dd * 0.5;
+                    assert!((probes.force[a][i * 2 + j] - f).abs() <= 1e-14, "F axis {a} ({i},{j})");
+                    assert!((probes.diffusion[a][i * 2 + j] - d).abs() <= 1e-12, "D axis {a} ({i},{j})");
+                }
+            }
+        }
+        node.start([0.0; 3], [0.0; 3], 0.0, Making::default());
+        assert!(node.probes().is_none());
     }
 }

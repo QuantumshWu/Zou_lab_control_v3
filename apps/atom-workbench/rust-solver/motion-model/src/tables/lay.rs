@@ -23,7 +23,7 @@
 
 use super::bound::{bernstein, floor, lebesgue, spacing};
 use super::{epsilon, Affine, Fixed, Piece, PieceFit, Segment, Tabled};
-use motion_core::{eig, Chebyshev, Mat, Work, C64, DIVISION};
+use motion_core::{eig_no_kappa as eig, Chebyshev, Mat, Work, C64, DIVISION};
 
 /// What the laying reads of the run (crate-internal).
 pub(crate) struct Ctx<'a, T: Tabled> {

@@ -105,5 +105,5 @@ pub(crate) fn layout_of_plan(plan: &FoldPlan, absorbed: f64, gone: &[Vec<i32>], 
     }
     clears.extend((0..n as u32).map(|s| s * n as u32 + s));
     clears.extend(cells);
-    NodeLayout { n, beats: plan.beats.clone(), classes, jump_len: plan.jump_elements.len(), decay_pairs, n_q: plan.q.len(), clears: clears.into_iter().collect() }
+    NodeLayout { n, beats: plan.beats.clone(), classes, jump_len: plan.jump_elements.len(), decay_pairs, n_q: plan.q.len(), patterns: plan.atoms.patterns.to_vec(), clears: clears.into_iter().collect() }
 }

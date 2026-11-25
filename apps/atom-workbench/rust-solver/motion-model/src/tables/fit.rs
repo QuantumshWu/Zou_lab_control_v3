@@ -12,7 +12,7 @@
 
 use super::bound::{bernstein, floor, lebesgue, spacing};
 use crate::fold::{FoldPlan, TableTarget};
-use motion_core::{eig, Chebyshev, Mat, Work, C64, COMPLEX, DIVISION};
+use motion_core::{eig_no_kappa as eig, Chebyshev, Mat, Work, C64, COMPLEX, DIVISION};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -35,6 +35,49 @@ impl Residuals {
     }
     fn of_states(&self, states: &[u32], s_hi: f64) -> f64 {
         states.iter().map(|&a| self.delta_e.get(a as usize).map_or(0.0, |[x, y]| x + y * s_hi)).fold(0.0, f64::max)
+    }
+}
+
+impl Residuals {
+    /// The run's ΔG and ΔE bounds (spec §3.3) from the atoms the affine generator B + s·S leaves out: the other forms
+    /// of one frequency (key zero; B holds them at rest, |x − x_rest| ≤ 1 + |x_rest|, ∇ by the factor's beams), and the
+    /// tweezer's Doppler powers j ≥ 1 (δ_tw^j·s·T_j ≤ δ_max^j·s, ∇ δ_max^j·2g_tw). Per block the atoms' Frobenius norms
+    /// on it, per K state their diagonal moduli, the coefficients' bounds from the kinematics. Work: per atom entry 4.
+    pub(crate) fn of(plan: &FoldPlan, kinematics: &super::Kinematics) -> (Residuals, Work) {
+        use crate::fold::AtomKind;
+        let mut out = Residuals { delta_g: vec![[0.0; 2]; plan.blocks.len()], gradient: vec![0.0; plan.blocks.len()], delta_e: vec![[0.0; 2]; plan.k.len()] };
+        let mut work = 0usize;
+        for atom in &plan.atoms.atoms {
+            let (size, grad, with_s) = match atom.kind {
+                AtomKind::Outside { left, right } if atom.key.iter().all(|&c| c == 0) => {
+                    let rest = plan.atoms.rest.get(atom.factor as usize).map_or(1.0, |x| x.abs());
+                    (1.0 + rest, kinematics.product_gradient(&[left as usize, right as usize]), false)
+                }
+                AtomKind::Intensity { power } if power >= 1 => {
+                    let c = kinematics.coefficient(power as usize);
+                    (c, c * kinematics.intensity_gradient(), true)
+                }
+                _ => continue,
+            };
+            let scale = atom.scale.abs();
+            for (x, blk) in plan.blocks.iter().enumerate() {
+                let f2: f64 = atom
+                    .matrix
+                    .iter()
+                    .filter(|(i, j, _)| blk.states.contains(&(*i as usize)) && blk.states.contains(&(*j as usize)))
+                    .map(|(_, _, v)| v.norm_sqr())
+                    .sum();
+                let n = scale * f2.sqrt();
+                out.delta_g[x][usize::from(with_s)] += size * n;
+                out.gradient[x] += grad * n;
+                work += atom.matrix.len();
+            }
+            for (a, &state) in plan.k.iter().enumerate() {
+                let d: f64 = atom.matrix.iter().filter(|(i, j, _)| *i as usize == state && *j as usize == state).map(|(_, _, v)| v.abs()).sum();
+                out.delta_e[a][usize::from(with_s)] += size * scale * d;
+            }
+        }
+        (out, Work(4.0 * work as f64))
     }
 }
 
@@ -501,5 +544,34 @@ mod tests {
                 assert!(err <= piece.bounds[j][0], "s {s} J {j}: {err:e} > {:e}", piece.bounds[j][0]);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod residual_tests {
+    use super::testing::plan;
+    use super::*;
+    use crate::fold::{AtomKind, AtomTerm, Atoms};
+    use std::sync::Arc;
+
+    /// An outside form of key zero bounds ΔG by (1 + |rest|)·‖O‖_F on the block and ΔE by its diagonal; a coupling
+    /// atom (in the pairs, not in ΔG) adds nothing.
+    #[test]
+    fn fit_residuals_of_atoms() {
+        let mut p = plan();
+        let o = AtomTerm { kind: AtomKind::Outside { left: 0, right: 0 }, key: vec![0], factor: 0, coefficient: 0, scale: C64::ONE, matrix: vec![(8, 8, C64::new(3.0, 0.0)), (8, 9, C64::new(0.0, 4.0))], fast: [0, 0] };
+        let c = AtomTerm { kind: AtomKind::Coupling { beam: 0 }, key: vec![1], factor: 0, coefficient: 0, scale: C64::ONE, matrix: vec![(8, 9, C64::new(9.0, 0.0))], fast: [0, 0] };
+        p.atoms = Arc::new(Atoms { atoms: vec![o, c], ..Atoms::empty() });
+        p.k = vec![8];
+        let request = motion_atom::testing::scene("tweezer");
+        request.validate().unwrap();
+        let atom = motion_atom::Atom::of(&request).unwrap().0;
+        let scene = motion_atom::Scene::of(&request, &atom).unwrap().0;
+        let k = super::super::Kinematics::of(&scene, 10.0);
+        let (r, _) = Residuals::of(&p, &k);
+        assert!((r.delta_g[0][0] - 2.0 * 5.0).abs() <= 1e-12, "{:?}", r.delta_g);
+        assert_eq!(r.delta_g[0][1], 0.0);
+        assert!((r.delta_e[0][0] - 2.0 * 3.0).abs() <= 1e-12);
+        assert!(r.gradient[0] > 0.0);
     }
 }

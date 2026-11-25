@@ -86,13 +86,17 @@ pub struct Atoms {
     /// r = (ħ/m)|k_tw|²/2 (rad/µs), the n_tw = −1 components' booked recoil.
     pub recoil: f64,
     pub terms: usize,
+    /// Per emission axis q (−1, 0, +1, the lab map's columns) the second moments ⟨n_a n_b⟩ of its dipole pattern on
+    /// the lab axes, (3/8π)(1 − |n·ε_q|²) with ε_q = W[:, q]: ⟨n_a n_b⟩ = (2/5)δ_ab − (1/5)Re(ε_a ε_b*) (the layout's
+    /// `patterns`, B10).
+    pub patterns: [[[f64; 3]; 3]; 3],
 }
 
 impl Atoms {
     /// No atom (a test's hand-made plan).
     pub fn empty() -> Atoms {
         let zero = Mat { rows: 0, cols: 0, data: Vec::new() };
-        Atoms { atoms: Vec::new(), factors: 1, coefficients: 1, factor_kinds: vec![Factor::One], rest: vec![C64::ONE], generator: [zero.clone(), zero], energies: Vec::new(), carrier: 0.0, tweezer_key: Vec::new(), power_sizes: [vec![1.0], vec![1.0]], radius: 0.0, recoil: 0.0, terms: 1 }
+        Atoms { atoms: Vec::new(), factors: 1, coefficients: 1, factor_kinds: vec![Factor::One], rest: vec![C64::ONE], generator: [zero.clone(), zero], energies: Vec::new(), carrier: 0.0, tweezer_key: Vec::new(), power_sizes: [vec![1.0], vec![1.0]], radius: 0.0, recoil: 0.0, terms: 1, patterns: [[[0.0; 3]; 3]; 3] }
     }
 
     /// B5 (§5.5). Precondition: the input side's zero tier judged (§2); `tweezer` with its j ≥ 1 part (B3).

@@ -108,6 +108,7 @@ fn flat_two_level(g: f64, delta: f64, gamma: f64) -> (crate::node::flat::Node, s
         jump_len: 2,
         decay_pairs: vec![DecayPair { left: (0, 0), right: (0, 0), slot: Some(0) }, DecayPair { left: (0, 1), right: (0, 1), slot: Some(0) }],
         n_q: 0,
+        patterns: Vec::new(),
         clears: (0..16).collect(),
     });
     let mut node = Flat::template(&layout);

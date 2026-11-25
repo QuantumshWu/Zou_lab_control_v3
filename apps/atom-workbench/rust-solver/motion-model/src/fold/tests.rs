@@ -410,7 +410,7 @@ fn fold_point_pgc3d_time() {
     let mut node = crate::node::flat::Node::template(&layout);
     let mut buf = crate::fold::FoldScratch::default();
     let (r, kappa) = ([0.05, 0.01, -0.02], [1.0, -1.0, 0.5]);
-    let making = crate::node::flat::Making { lift: false };
+    let making = crate::node::flat::Making { lift: false, probes: false };
     let work = crate::fold::point_into(&plan, &scene, r, kappa, 0.0, making, None, &mut buf, &mut node).unwrap();
     let reps = 200;
     let t = std::time::Instant::now();
@@ -457,5 +457,23 @@ fn fold_point_pgc3d_time() {
     eprintln!("POINT Q only: {:.1} us per node; work {:.3e}; elements per order {}; segments {}", t.elapsed().as_secs_f64() * 1e6 / reps as f64, work.0, q_plan.elements_per_order(), q_plan.segments.len());
     for i in 0..n {
         eprintln!("POINT diag {i}: new {:?} old {:?}", a[i * n + i], b[i * n + i]);
+    }
+}
+
+/// `dipole_patterns` (the layout's `patterns`, B10): on the standard spherical vectors (quantization along z) the π
+/// axis ⟨n_z²⟩ = 1/5, ⟨n_x²⟩ = ⟨n_y²⟩ = 2/5, the σ axes 3/10, 3/10, 2/5; every trace 1, symmetric, no off-diagonal.
+#[test]
+fn fold_dipole_patterns_on_the_lab_axes() {
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let w = [[C64::new(h, 0.0), C64::ZERO, C64::new(-h, 0.0)], [C64::new(0.0, -h), C64::ZERO, C64::new(0.0, -h)], [C64::ZERO, C64::ONE, C64::ZERO]];
+    let p = crate::fold::atoms::dipole_patterns(&w);
+    let expect = [[0.3, 0.3, 0.4], [0.4, 0.4, 0.2], [0.3, 0.3, 0.4]];
+    for q in 0..3 {
+        for a in 0..3 {
+            for b in 0..3 {
+                let e = if a == b { expect[q][a] } else { 0.0 };
+                assert!((p[q][a][b] - e).abs() < 1e-15, "q {q} ({a}, {b}): {}", p[q][a][b]);
+            }
+        }
     }
 }
