@@ -27,7 +27,7 @@ pub struct Landing {
 
 impl Landing {
     /// The landing of ρ_L (the lab density after a jump, n × n) on the node's sector and fold (spec §12). Owner:
-    /// "落点 Q". Precondition: the node separated; `fold` of `sector`. Guarantee: n_opt by the closed form over
+    /// "落点 Q". Precondition: the node separated; `fold` of `sector`, its dual made (`riccati::dual`). Guarantee: n_opt by the closed form over
     /// tr ρ_L, its dual error booked. Work: one (I − YX) solve, one Λ_F solve and the functionals, counted.
     pub fn at(sector: &Sector, fold: &Fold, rho_landing: &Mat) -> Result<(Landing, Work), String> {
         let mut work = Work::default();
@@ -38,11 +38,12 @@ impl Landing {
         let wp: Vec<C64> = p.iter().map(|&i| w[i]).collect();
         let wq: Vec<C64> = q.iter().map(|&i| w[i]).collect();
         // ρ_P = (I − YX)⁻¹(w_P − Y·w_Q), b = w_Q − X·ρ_P.
-        let (yx, wk) = Mat::mul(&fold.y, &fold.x);
+        let dual = fold.dual.as_ref().ok_or("the landing needs the fold's dual")?;
+        let (yx, wk) = Mat::mul(&dual.y, &fold.x);
         work += wk;
         let mut m = Mat::identity(p.len());
         work += m.add_scaled(C64::real(-1.0), &yx);
-        let (yw, wk) = fold.y.apply(&wq);
+        let (yw, wk) = dual.y.apply(&wq);
         work += wk;
         let rhs = Mat { rows: p.len(), cols: 1, data: wp.iter().zip(&yw).map(|(a, b)| *a - *b).collect() };
         let (lu, wk) = Lu::factor(&m).map_err(|_| "the fast fibre meets the slow block".to_string())?;
@@ -53,11 +54,9 @@ impl Landing {
         work += wk;
         let b: Vec<C64> = wq.iter().zip(&xr).map(|(a, c)| *a - *c).collect();
         // u = −Λ_F⁻¹·b; the full [Y·u; u]; n_opt = 1ᵀR·[Y·u; u] with 1ᵀR = (trace·B)·C.
-        let (lu_f, wk) = Lu::factor(&fold.lambda_f).map_err(|_| "the fast block is singular".to_string())?;
+        let (u, wk) = dual.lambda_f.solve(&Mat { rows: b.len(), cols: 1, data: b.iter().map(|x| -*x).collect() });
         work += wk;
-        let (u, wk) = lu_f.solve(&Mat { rows: b.len(), cols: 1, data: b.iter().map(|x| -*x).collect() });
-        work += wk;
-        let (yu, wk) = fold.y.apply(&u.data);
+        let (yu, wk) = dual.y.apply(&u.data);
         work += wk;
         let n = rho_landing.rows;
         let (trace, wk) = sector.functional(&Mat::identity(n));

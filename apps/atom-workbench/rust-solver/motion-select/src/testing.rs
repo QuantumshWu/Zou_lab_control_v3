@@ -74,8 +74,11 @@ pub(crate) fn builder(name: &str, duration: f64) -> impl Fn(&Retained) -> Result
     let (tweezer, _) = Tweezer::of(scene.clone(), atom.clone()).expect("the tweezer fold");
     let tweezer = Arc::new(tweezer);
     move |p: &Retained| {
-        let memory = |_: &Node| f64::INFINITY;
-        Model::build(scene.clone(), atom.clone(), tweezer.clone(), p.clone(), &[[0.0; 3]; 4], None, duration, &memory).map(|(m, _)| m)
+        // τ_mem by the selection's own node frame (`paths::memory_at`), as the solve passes it.
+        let memory = |node: &Node, blocks: &[Vec<usize>], classes: &[motion_model::Class]| {
+            crate::paths::memory_at(node.clone(), blocks, classes, scene.hbar_over_mass())
+        };
+        Model::build(scene.clone(), atom.clone(), tweezer.clone(), p.clone(), None, duration, &memory).map(|(m, _)| m)
     }
 }
 

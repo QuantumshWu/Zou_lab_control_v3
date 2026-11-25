@@ -9,7 +9,8 @@
 //! - Starts only on separated nodes: a cut drawn on an unseparated node moves along the same trajectory to the first
 //!   separated node after it (the caller's, `paths::run`).
 
-use super::advance::{graph, lift, project};
+use super::advance::{graph, lift};
+use motion_model::riccati;
 use super::frame::Frame;
 use super::parts::{column, dot, slow_functional, take};
 use motion_atom::GROUND;
@@ -74,13 +75,26 @@ pub(crate) fn start(frame: &Frame, ground: &[C64]) -> Result<(Start, Work), Stri
     }
     let (wv, w) = base.sector.embed(&rest);
     work += w;
-    let (slow_part, w) = project(frame, &wv)?;
+    // The remainder's fast coordinates along the fibre: ρ_P = (I − YX)⁻¹(w_P − Y·w_Q), b = w_Q − X·ρ_P (spec §10, §12;
+    // T = [[I, Y], [X, I]]), the start node's dual made here.
+    let mut full = s.fold.full.clone().ok_or("the start node keeps its whole fold")?;
+    work += riccati::dual(&mut full).map_err(|_| "the start node's dual does not converge".to_string())?;
+    let dual = full.dual.as_ref().expect("made");
+    let (yw, w1) = dual.y.apply(&take(&wv, &s.q));
+    let (yx, w2) = Mat::mul(&dual.y, &s.fold.x);
+    work += w1 + w2;
+    let mut m = Mat::identity(sdim);
+    work += m.add_scaled(C64::real(-1.0), &yx);
+    let rhs: Vec<C64> = take(&wv, &s.p).iter().zip(&yw).map(|(a, b)| *a - *b).collect();
+    let (lu, w) = Lu::factor(&m).map_err(|_| "the fast fibre meets the slow block".to_string())?;
     work += w;
-    let (xs, w) = s.fold.x.apply(&slow_part);
+    let (slow_part, w) = lu.solve(&column(&rhs));
+    work += w;
+    let (xs, w) = s.fold.x.apply(&slow_part.data);
     work += w;
     let b: Vec<C64> = take(&wv, &s.q).iter().zip(&xs).map(|(w, x)| *w - *x).collect();
     // |r[Y; I]·b| over the rows: r_P·(Y b) + r_Q·b, over the start's trace.
-    let (yb, w) = s.fold.y.apply(&b);
+    let (yb, w) = dual.y.apply(&b);
     work += w;
     let (full, w) = lift(frame, &rho, Some(&z));
     work += w;

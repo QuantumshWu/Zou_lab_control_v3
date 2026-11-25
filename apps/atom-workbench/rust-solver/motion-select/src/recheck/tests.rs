@@ -25,6 +25,9 @@ fn a_choice_without_context_is_not_rechecked() {
         fn scout_cost(&mut self, _: &motion_model::Model) -> Result<(f64, Work), String> {
             Err("no scout".into())
         }
+        fn first_rung_cost(&mut self, _: &motion_model::Model) -> Result<(f64, Work), String> {
+            Err("no scout".into())
+        }
     }
     let (r, _) = recheck(&choice, &[], &None_).unwrap();
     assert!(!r.done && r.before.is_empty() && r.after.is_empty());
