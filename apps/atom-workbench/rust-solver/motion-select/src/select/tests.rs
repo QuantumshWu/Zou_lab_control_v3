@@ -491,3 +491,14 @@ fn the_probe_halves_its_sub_steps_with_h() {
     assert_eq!(halve(1.9, 4), (0.95, 2));
     assert_eq!(halve(0.95, 1), (0.475, 1), "one sub-step at least");
 }
+
+#[test]
+fn l_is_rounded_up_to_whole_windows_and_a_small_rise_of_tau_leaves_it() {
+    // PGC3D's: windows 40 µs wide, τ_mem 84.4 µs then 84.8 µs (+0.5 %): L 440 µs both times.
+    let (w, t) = (40.0, 1000.0);
+    assert_eq!(length_of(84.4, t, w), 440.0);
+    assert_eq!(length_of(84.4 * 1.005, t, w), 440.0, "L stands");
+    assert!(length_of(84.4, t, w) >= 5.0 * 84.4 * 1.005, "the memory covered whole");
+    assert_eq!(length_of(300.0, t, w), t, "at most T");
+    assert_eq!(length_of(f64::INFINITY, t, w), t);
+}

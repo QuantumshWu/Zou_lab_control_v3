@@ -370,7 +370,9 @@ pub fn select(
         work += w;
         memory = m;
     }
-    let mut length = if memory.is_finite() { run_length.min(5.0 * memory) } else { run_length };
+    // The windows' width (4 reading spacings, spec §9.1): L is a whole number of them.
+    let width = 4.0 * strata::spacing(&scouted.runs);
+    let mut length = length_of(memory, run_length, width);
     // τ₀: the windows' grid is anchored at it (spec §9.1).
     let anchor = if memory.is_finite() { memory } else { 0.0 };
     let mut n = WALKS;
@@ -428,9 +430,9 @@ pub fn select(
         // The start segments extended where the longest τ_mem asks (spec §6): along their walks, nothing walked
         // again but the old last nodes and the variants' last stretches; the windows' grid as it stood, more after it.
         let mut coarse = false;
-        while first.memory.is_finite() && 5.0 * first.memory > length && length < run_length {
+        while length_of(first.memory, run_length, width) > length {
             memory = first.memory;
-            length = run_length.min(5.0 * memory);
+            length = length_of(memory, run_length, width);
             paths = noded(&strata::draw(&scouted.runs, &scout_model, &*walks, n, length, run_length, anchor, memory)?)?;
             let (r, g) = rayon::join(|| paths::walk_kept(&paths, &reference, true, Some(ref_kept)), || paths::walk_kept(&paths, &scout_model, false, Some(g_kept)));
             let ((rw, rk, w1), (gw, gk, w2)) = (r?, g?);
@@ -521,7 +523,7 @@ pub fn select(
                     paths::combine(&paths, &[&reference, &scout_model, &model], vec![ref_walk.clone(), g_walk.clone(), cw])?;
                 *work += w;
                 // Its τ_mem past L/5 (the reference's and G's are within): L grows, this walk kept to extend.
-                if accounts.memory.is_finite() && 5.0 * accounts.memory > length && length < run_length {
+                if length_of(accounts.memory, run_length, width) > length {
                     longer.set(Some(longer.get().map_or(accounts.memory, |m| m.max(accounts.memory))));
                     stash.borrow_mut().push((c.p.clone(), paths.spacing, ck));
                     return Err(LONGER.to_string());
@@ -592,7 +594,7 @@ pub fn select(
         // A candidate's τ_mem grew L (spec §6): the round again on the longer paths.
         if let Some(m) = longer.get() {
             memory = m;
-            length = run_length.min(5.0 * memory);
+            length = length_of(memory, run_length, width);
             kept_candidates = stash.take();
             continue;
         }
@@ -657,7 +659,7 @@ pub fn select(
         }
         if let Some(m) = longer.get() {
             memory = m;
-            length = run_length.min(5.0 * memory);
+            length = length_of(memory, run_length, width);
             kept_candidates = stash.take();
             continue;
         }
@@ -769,7 +771,7 @@ pub fn select(
         // P = the complete candidate of least W; none complete, the chain's top (spec §4).
         if let Some(m) = longer.get() {
             memory = m;
-            length = run_length.min(5.0 * memory);
+            length = length_of(memory, run_length, width);
             kept_candidates = stash.take();
             continue;
         }
@@ -789,6 +791,17 @@ pub fn select(
 /// The levels below the walks' step the probe goes to at most (the prototype's `FINEST_LEVEL`, impl-s select.rs l.570:
 /// a bound on the work, not on the accuracy; a level still short of its shares there is taken as it is).
 const FINEST_LEVEL: i32 = 6;
+
+/// L of a τ_mem (spec §6, §9.1, the coordinator's ruling of 2026-11-25, round 15 supplement 4): MEMORIES·τ_mem rounded
+/// up to a whole number of windows `width`, at most the run T; T where τ_mem is not finite. Rounded up, the memory is
+/// covered whole; L grows only where the rounded L does.
+fn length_of(memory: f64, run: f64, width: f64) -> f64 {
+    if !memory.is_finite() {
+        return run;
+    }
+    let windows = (5.0 * memory / width).ceil();
+    run.min(windows * width)
+}
 
 /// A candidate's walk stopped by its τ_mem: L grows (spec §6), the round goes again.
 const LONGER: &str = "τ_mem 加长了路径";
