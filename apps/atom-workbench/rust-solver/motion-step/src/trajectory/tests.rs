@@ -218,3 +218,23 @@ fn the_least_intensity_is_the_walked_nodes_least() {
     // The first node is a half step from the start: the least is near the start's share or below it.
     assert!(outcome.least_intensity <= at_start + 0.05, "{} {at_start}", outcome.least_intensity);
 }
+
+#[test]
+fn a_probe_step_is_the_run_s_first_step() {
+    let model = model("tweezer-beam");
+    let t = trajectory();
+    let p = model.retained().states.iter().position(|&s| s == t.start.state).unwrap();
+    let mut psi = vec![motion_core::C64::ZERO; model.retained().states.len()];
+    psi[p] = motion_core::C64::ONE;
+    let state = State { t: 0.0, r: t.start.r, kappa: t.start.kappa, psi, jumps: 0, log_norm: 0.0 };
+    let (length, work, power) = probe_step(&model, &state, 0.1, t.seed, t.start.trajectory, t.lattice).unwrap();
+    assert_eq!(length, 0.1);
+    assert!(work.0 > 0.0 && power >= 0.0 && power.is_finite());
+    // The same step's work as the run's first step: a one-step run.
+    let one = Trajectory { end: 0.1, ..t.clone() }.run(&model, 0.1, &[0.1], &Reads::default());
+    assert_eq!(one.steps, 1);
+    assert!((one.work.0 - work.0).abs() <= 0.5 * work.0, "{} {}", one.work.0, work.0);
+    // The wrong P is refused.
+    let short = State { psi: vec![motion_core::C64::ONE], ..state };
+    assert!(probe_step(&model, &short, 0.1, t.seed, t.start.trajectory, t.lattice).is_err());
+}

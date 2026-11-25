@@ -257,7 +257,8 @@ impl<'m> Run<'m> {
         let before = (self.state.clone(), self.brownian.branch.clone());
         match (Step { tau: h }).attempt(&self.ctx, &mut self.state, &mut self.brownian, &inside) {
             Err(StepError::Failed(reason)) => Some(Fate::Failed { t: t0, reason }),
-            Err(StepError::Refused(refused)) => {
+            Err(StepError::Refused(refused, spent)) => {
+                self.work += spent.0;
                 (self.state, self.brownian.branch) = before;
                 if 0.5 * h <= rounding(4) * t0.abs().max(h) {
                     return Some(Fate::Failed { t: t0, reason: format!("refused to the time's round-off: {}", refused.reason) });
@@ -304,6 +305,43 @@ impl<'m> Run<'m> {
 
     fn checkpoint(&self, reads: &Reads) -> Checkpoint {
         Checkpoint { state: self.state.clone(), branch: self.brownian.branch.clone(), open: self.open(reads), photons: self.photons, steps: self.steps, tau: self.tau }
+    }
+}
+
+/// One step of `model` from `state` at τ, priced (`18_solve.md` §3: a candidate's counted work a µs on the first
+/// rung, the prototype's `price`): the same `Step::attempt` the trajectories take, with the streams of (`seed`,
+/// `trajectory`) and the Brownian lattice `lattice`; a step the scheme refuses is halved, the refused attempts' work
+/// counted in. Precondition: `state.psi` on this model's P (normalized), V_ref's reference state its largest ground
+/// population. Returns the step length actually taken (µs), the counted work of every attempt, and the jump power
+/// λ·w (counted work a µs): the start state's hazard at the middle node times one jump's counted work there -- the
+/// jumps a step of a trajectory makes at that rate, whether or not this one makes one. Err where the model gives no
+/// number, the state is unresolved there, or the step is refused down to the time's round-off. Work: the attempts'.
+pub fn probe_step(model: &Model, state: &State, tau: f64, seed: u64, trajectory: u64, lattice: f64) -> Result<(f64, Work, f64), String> {
+    let retained = &model.retained().states;
+    if state.psi.len() != retained.len() {
+        return Err(format!("the state has {} amplitudes, the model's P {}", state.psi.len(), retained.len()));
+    }
+    let ground = (0..retained.len())
+        .filter(|&p| retained[p] < GROUND)
+        .max_by(|&a, &b| state.psi[a].norm_sqr().total_cmp(&state.psi[b].norm_sqr()))
+        .map_or(0, |p| retained[p]);
+    let ctx = Context::of(model, seed, trajectory, ground);
+    let mut brownian = Brownian::new(seed, trajectory, lattice);
+    let (mut h, mut spent) = (tau, 0.0);
+    loop {
+        let mut probe = state.clone();
+        match (Step { tau: h }).attempt(&ctx, &mut probe, &mut brownian, &[]) {
+            Ok(stepped) if stepped.unresolved => return Err(format!("unresolved at {} µs", state.t)),
+            Ok(stepped) => return Ok((h, Work(spent + stepped.work.0), stepped.hazard * stepped.jump_work)),
+            Err(StepError::Failed(reason)) => return Err(reason),
+            Err(StepError::Refused(refused, w)) => {
+                spent += w.0;
+                if 0.5 * h <= rounding(4) * state.t.abs().max(h) {
+                    return Err(format!("refused to the time's round-off: {}", refused.reason));
+                }
+                h *= 0.5;
+            }
+        }
     }
 }
 

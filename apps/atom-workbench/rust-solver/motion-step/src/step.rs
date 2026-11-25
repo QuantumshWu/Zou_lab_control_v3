@@ -37,7 +37,8 @@ pub struct Refused {
 /// `18_solve.md` §5).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum StepError {
-    Refused(Refused),
+    /// Refused, with the work the attempt spent before the refusal.
+    Refused(Refused, Work),
     Failed(String),
 }
 
@@ -128,6 +129,10 @@ pub(crate) struct Stepped {
     pub fast_account: (f64, f64),
     /// The least tweezer intensity share s over the step's nodes.
     pub least_intensity: f64,
+    /// The hazard λ (1/µs) of the start state at the middle node, and one jump's counted work there (`probe_step`'s
+    /// jump power λ·w).
+    pub hazard: f64,
+    pub jump_work: f64,
     pub path: Option<Path>,
     pub work: Work,
 }
@@ -294,12 +299,12 @@ impl Step {
         let (tau, model, hm) = (self.tau, ctx.model, ctx.hbar_over_mass);
         let (half, t0) = (0.5 * tau, state.t);
         let tm = t0 + half;
-        let refuse = |reason: String| StepError::Refused(Refused { t: t0, reason });
+        let refuse = |reason: String, spent: f64| StepError::Refused(Refused { t: t0, reason }, Work(spent));
         let (r_start, kappa_start) = (state.r, state.kappa);
         let mut work = 0.0;
         // A: the reference and the half flow.
         let _pr = crate::prof::section("reference");
-        let (reference, (rh, kh), w) = Reference::at(&|p| ctx.potential(p), &state.r, &state.kappa, half, hm).map_err(refuse)?;
+        let (reference, (rh, kh), w) = Reference::at(&|p| ctx.potential(p), &state.r, &state.kappa, half, hm).map_err(|e| refuse(e, 0.0))?;
         work += w.0;
         drop(_pr);
         let mid = node_at(model, &rh, &kh, tm).map_err(StepError::Failed)?;
@@ -372,8 +377,18 @@ impl Step {
         }
         let split = model.split();
         let certificate = split.split.then(|| (model.reach(), split.kappa_split.as_slice()));
-        if !resolved(ctx.limit, certificate, hazard(&x0, 0.0), intensity, &kh) {
-            return Ok(Stepped { deviation: (0.0, 0.0), unresolved: true, lost: None, readings: Vec::new(), photons: Vec::new(), fast_account: (0.0, 0.0), least_intensity, path: None, work: Work(work) });
+        let start_hazard = hazard(&x0, 0.0);
+        // One jump's counted work on this step's nodes: the channels at the jump and the photon (`photon.rs`'s counts).
+        let parts: usize = mid.channels().iter().map(|c| c.components.len()).sum();
+        let n2 = (n * n) as f64;
+        let jump_work = 4.0 * COMPLEX * n2 * (parts * nodes.len()) as f64
+            + COMPLEX * n2 * mid.channels().len() as f64 * 4.0
+            + 9.0 * COMPLEX * n as f64
+            + 2.0 * (3.0 * ELEMENTARY + 30.0)
+            + 12.0 * n as f64
+            + 2.0 * ELEMENTARY;
+        if !resolved(ctx.limit, certificate, start_hazard, intensity, &kh) {
+            return Ok(Stepped { deviation: (0.0, 0.0), unresolved: true, lost: None, readings: Vec::new(), photons: Vec::new(), fast_account: (0.0, 0.0), least_intensity, hazard: start_hazard, jump_work, path: None, work: Work(work) });
         }
         // B: Ĥ₀ with the Doppler diagonal, D's terms.
         let mut g0 = matrix(n, mid.generator(0));
@@ -405,7 +420,7 @@ impl Step {
         for t in &mut terms {
             t.partner = t.partner.and_then(|p| kept.iter().position(|&k| k == p));
         }
-        let (picture, w) = Picture::new(&g0, &ctx.blocks, terms, tau).map_err(refuse)?;
+        let (picture, w) = Picture::new(&g0, &ctx.blocks, terms, tau).map_err(|e| refuse(e, work))?;
         work += w.0;
         // The envelope bound's reached components, warm within this step alone.
         let mut amplitudes = vec![0.0_f64; n];
@@ -609,7 +624,7 @@ impl Step {
                 let (x_end, w) = picture.state_at(&skip, end);
                 work += w.0;
                 if !x_end.iter().all(|c| c.re.is_finite() && c.im.is_finite()) {
-                    return Err(refuse("the propagated state is not a number".into()));
+                    return Err(refuse("the propagated state is not a number".into(), work));
                 }
                 match found {
                     None => {
@@ -643,7 +658,7 @@ impl Step {
                             *state = State { t, r: rh, kappa: at_jump, psi: to_psi(&x_a, j.u), jumps: state.jumps, log_norm: 0.0 };
                             // The step before the jump on the reference flow alone (the windows and readings take it).
                             let path = Path { reference, t0, tau, r0: r_start, kappa0: kappa_start, drive: [0.0; 3], factor: [[0.0; 3]; 3], increment: [0.0; 3], moment: [0.0; 3], hbar_over_mass: hm };
-                            return Ok(Stepped { deviation: deviation(&nodes, tau), unresolved: false, lost: Some(t), readings, photons, fast_account: (0.0, 0.0), least_intensity, path: Some(path), work: Work(work) });
+                            return Ok(Stepped { deviation: deviation(&nodes, tau), unresolved: false, lost: Some(t), readings, photons, fast_account: (0.0, 0.0), least_intensity, hazard: start_hazard, jump_work, path: Some(path), work: Work(work) });
                         }
                     }
                 }
@@ -712,7 +727,7 @@ impl Step {
         let psi = to_psi(&x_a, 0.5);
         let norm: f64 = psi.iter().map(|c| c.norm_sqr()).sum();
         if !(norm > 0.0 && norm.is_finite()) || !r1.iter().chain(&k1).all(|x| x.is_finite()) {
-            return Err(refuse("the step's end is not a number".into()));
+            return Err(refuse("the step's end is not a number".into(), work));
         }
         let scale = 1.0 / norm.sqrt();
         let path = Path {
@@ -729,7 +744,7 @@ impl Step {
         };
         *state = State { t: t0 + tau, r: r1, kappa: k1, psi: psi.iter().map(|c| c.scale(scale)).collect(), jumps: state.jumps, log_norm: law_a };
         work += n as f64 * (ELEMENTARY + 2.0 * COMPLEX);
-        Ok(Stepped { deviation: deviation(&nodes, tau), unresolved: false, lost: None, readings, photons, fast_account, least_intensity, path: Some(path), work: Work(work) })
+        Ok(Stepped { deviation: deviation(&nodes, tau), unresolved: false, lost: None, readings, photons, fast_account, least_intensity, hazard: start_hazard, jump_work, path: Some(path), work: Work(work) })
     }
 }
 
