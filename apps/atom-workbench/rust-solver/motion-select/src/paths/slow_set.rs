@@ -10,19 +10,10 @@
 //!    cluster from the coherences across clusters; where those are near resonance (GMD1C) there is no gap and all go
 //!    into P.
 //! 4. A path's P: the cut every 4 nodes, the majority.
-//! 5. Whether the cut is usable by three measured accounts: the per-node check (`riccati::separated`), e_fold's q̂,
-//!    e_ad's q̂ < 1 within its share. Not usable: P grows along the ground-like pairs' order, else this stretch takes the
-//!    whole sector. e_fibre beyond its share likewise. 【REVIEW_LOG 160–180, 877–883】
-
-/// What the three accounts say of a cut (spec §4.5).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Usable {
-    Use,
-    /// Grow P by the next ground-like pair.
-    Grow,
-    /// The whole sector for this stretch.
-    Whole,
-}
+//! 5. Whether the cut is usable by three measured accounts: the per-node check (an unseparated node takes the whole
+//!    sector itself, `riccati::separated`), e_fold's last ratio, e_ad's q̂ < 1 with its booked value within its share
+//!    (§7.4–§7.5), window by window. Not usable: from that window's entry P grows along the ground-like pairs' order,
+//!    else the whole sector (§9.10). e_fibre beyond its share likewise. 【REVIEW_LOG 160–180, 877–883】
 
 /// The cut at one node (spec §4.3). Owner: "慢集 P". Inputs: `moduli` the ground-like pairs' |μ| sorted ascending
 /// (1/µs; the zero mode first), `floor` the number of ground-like populations (the least cut), `optical_gap` the
@@ -71,19 +62,38 @@ pub(crate) fn majority(cuts: &[usize]) -> usize {
     best
 }
 
-/// Whether a cut is usable (spec §4.5; judgement "割可不可用、加大 P"). Inputs: the per-node check (every node of the
-/// stretch separated), e_fold's and e_ad's q̂, whether e_ad and e_fibre are within their shares, whether P can still
-/// grow along the ground-like pairs' order. Guarantee: `Use` exactly when the node check holds, both q̂ < 1 and both
-/// accounts are within their shares; otherwise `Grow` while P can grow, else `Whole`. Work: 4.
-pub(crate) fn usable(separated: bool, q_fold: f64, q_ad: f64, e_ad_within: bool, e_fibre_within: bool, can_grow: bool) -> Usable {
-    if separated && q_fold < 1.0 && q_ad < 1.0 && e_ad_within && e_fibre_within {
-        Usable::Use
-    } else if can_grow {
-        Usable::Grow
-    } else {
-        Usable::Whole
+/// Owner of the judgements "割可不可用、加大 P" and "从哪个入口重扫" (`20_ownership.md`). The earliest window where the cut is not usable (§4.5, §7.4, §7.5): e_ad's q̂ ≥ 1, or its booked
+/// e_ad·max(1, q̂/(1 − q̂)) past the share, or a map's last ratio of 1 or more; `Some(None)` where the start's
+/// e_fibre is past the share (the whole path again); none where usable.
+pub(crate) fn usable(paths: &Paths, path: &Path, s: &Scanned) -> Option<Option<usize>> {
+    if s.e_fibre > share() {
+        return Some(None);
     }
+    for (wi, &win) in paths.windows.iter().enumerate() {
+        let rows: Option<Vec<Vec<f64>>> = [N, A, V].iter().map(|&v| window_rows(&s.reads[v], path.start, win)).collect();
+        if let Some(z) = rows {
+            let a1 = row_gap(&z[1], &z[0]);
+            let e_ad = row_gap(&z[2], &z[1]);
+            let count = s.reads[V].iter().filter(|(_, r)| inside(r.t, path.start, win)).count();
+            let floor = motion_core::units::rounding(count) * z[2].iter().fold(0.0f64, |m, x| m.max(x.abs()));
+            if a1 > floor || e_ad > floor {
+                let q = if a1 > 0.0 { e_ad / a1 } else { f64::INFINITY };
+                if q >= 1.0 || e_ad * (q / (1.0 - q)).max(1.0) > share() {
+                    return Some(Some(wi));
+                }
+            }
+        }
+        let t_of = |c: &Check| path.nodes[c.node].0;
+        if s.checks.iter().any(|c| inside(t_of(c), path.start, win) && !(c.ratio < 1.0)) {
+            return Some(Some(wi));
+        }
+    }
+    None
 }
+
+use super::scan::{Check, Scanned};
+use super::site::{A, N, V};
+use super::{inside, row_gap, share, window_rows, Path, Paths};
 
 #[cfg(test)]
 mod tests;

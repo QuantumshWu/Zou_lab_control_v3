@@ -1,0 +1,88 @@
+//! The readings (spec `16_refold_paths.md` §9.9): a variant's state lifted by its manifold, dressed to the lab, the
+//! shown rows read by the node's lift, the rates and forces by the node's own operators (L_c, F_tot, D_loc). No
+//! functional is made ahead per node. Work: per reading the unembed (T_blk + n³) and the rows' and operators' n².
+
+use super::site::Site;
+use motion_atom::GROUND;
+use motion_core::{Mat, Vec3, Work, C64, COMPLEX};
+
+/// One variant's readings at a node.
+#[derive(Clone, Debug)]
+pub(crate) struct Read {
+    pub t: f64,
+    /// The shown rows over the trace.
+    pub rows: Vec<f64>,
+    /// F̄ (1/µm/µs) and D_loc (1/µm²/µs) per axis.
+    pub force: Vec3,
+    pub diffusion: Vec3,
+    /// The lab density (n × n, trace one) and the ground populations (Σ = 1).
+    pub rho: Mat,
+    pub populations: [f64; GROUND],
+    /// The state's trace before the normalization.
+    pub trace: f64,
+}
+
+/// The rows (lift·ρ·lift†)_ss of the unnormalized lab density of a full dressed coordinate w, and Re tr ρ. Work: the
+/// unembed and rows·n² `COMPLEX`, counted.
+pub(crate) fn rows_of(site: &Site, w: &[C64]) -> (Vec<C64>, f64, Work) {
+    let (rho, mut work) = site.sector.unembed(w);
+    let (rows, tr, w2) = rows_of_lab(site, &rho);
+    work += w2;
+    (rows, tr, work)
+}
+
+/// `rows_of` on a lab density at hand.
+fn rows_of_lab(site: &Site, rho: &Mat) -> (Vec<C64>, f64, Work) {
+    let n = rho.rows;
+    let lift = &site.lift;
+    let mut rows = Vec::with_capacity(lift.rows);
+    for s in 0..lift.rows {
+        let mut acc = C64::ZERO;
+        for i in 0..n {
+            let li = lift[(s, i)];
+            if li == C64::ZERO {
+                continue;
+            }
+            let mut inner = C64::ZERO;
+            for j in 0..n {
+                inner = inner.mul_add(rho[(i, j)], lift[(s, j)].conj());
+            }
+            acc = acc.mul_add(li, inner);
+        }
+        rows.push(acc);
+    }
+    let tr: f64 = (0..n).map(|i| rho[(i, i)].re).sum();
+    (rows, tr, Work(COMPLEX * (lift.rows * n * n) as f64))
+}
+
+/// The readings of a full dressed coordinate w at a site. Work: as `rows_of`, the operators' n², counted.
+pub(crate) fn reading(site: &Site, w: &[C64]) -> (Read, Work) {
+    let (mut rho, mut work) = site.sector.unembed(w);
+    let (rows, tr, wk) = rows_of_lab(site, &rho);
+    work += wk;
+    for e in rho.data.iter_mut() {
+        *e = e.scale(1.0 / tr);
+    }
+    let rows = rows.iter().map(|r| r.re / tr).collect();
+    let lab = &site.lab;
+    // tr(Oρ) = tr((O†)†ρ): read as Σ O_ij ρ_ji.
+    let read = |o: &Mat, work: &mut Work| -> f64 {
+        let mut s = C64::ZERO;
+        for i in 0..o.rows {
+            for j in 0..o.cols {
+                s = s.mul_add(o[(i, j)], rho[(j, i)]);
+            }
+        }
+        *work += Work(COMPLEX * (o.rows * o.cols) as f64);
+        s.re
+    };
+    let force = [0, 1, 2].map(|a| read(&lab.force[a], &mut work));
+    let diffusion = [0, 1, 2].map(|a| read(&lab.diffusion[a], &mut work));
+    let mut populations = [0.0; GROUND];
+    let g = GROUND.min(rho.rows);
+    let total: f64 = (0..g).map(|i| rho[(i, i)].re).sum();
+    for (i, p) in populations.iter_mut().enumerate().take(g) {
+        *p = rho[(i, i)].re / total;
+    }
+    (Read { t: site.t, rows, force, diffusion, rho, populations, trace: tr }, work)
+}
