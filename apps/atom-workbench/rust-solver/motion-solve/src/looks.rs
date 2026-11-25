@@ -102,10 +102,26 @@ pub(crate) fn relative_target(x: f64, floor: f64) -> f64 {
     (TEMPERATURE_TARGET * x.abs()).max(floor)
 }
 
-/// The selection's model error of a quantity at a time: A plus its e_path (`17_select.md` §2.5); zero where the
-/// selection reads none for it.
-pub(crate) fn model_error(errors: &ModelErrors, quantity: Quantity) -> f64 {
-    errors.entries.iter().find(|(q, _, _)| *q == quantity).map_or(0.0, |(_, a, e)| a + e)
+/// The selection's model error of a quantity at a time: A plus its e_path (`17_select.md` §2.5); none where the
+/// selection reads none for it -- that quantity's model error is not measured: the ledger flags it (`UNMEASURED`)
+/// and the notes say so; it is never booked as zero.
+pub(crate) fn model_error(errors: &ModelErrors, quantity: Quantity) -> Option<f64> {
+    errors.entries.iter().find(|(q, _, _)| *q == quantity).map(|(_, a, e)| a + e)
+}
+
+/// The words of the flag and the notes for the quantities whose model error is not measured (the old engine's
+/// "模型误差尚未测得", solve.rs # The model).
+pub(crate) const UNMEASURED: &str = "模型误差尚未测得";
+
+/// A quantity's kind in words, for the flag.
+pub(crate) fn kind(q: Quantity) -> &'static str {
+    match q {
+        Quantity::Row(_) => "布居",
+        Quantity::Loss => "丢失",
+        Quantity::Temperature => "温度",
+        Quantity::Push(_) => "推力",
+        Quantity::Velocity(_) => "平均速度",
+    }
 }
 
 /// The strict bounds besides A at one output (spec intro).

@@ -328,7 +328,8 @@ pub(crate) fn level_work(read: &PairRead, choice: &Choice, n: usize, per_us: f64
     let m = read.reads.len();
     let mut need = unseen_count();
     for (i, look) in read.looks.iter().enumerate() {
-        let a = model_error(&choice.at(look.t), look.quantity);
+        // W prices with the model error measured; a quantity the selection did not measure the ledger flags.
+        let a = model_error(&choice.at(look.t), look.quantity).unwrap_or(0.0);
         let c = if finer_bound { 0.0 } else { read.step_error(i) };
         let room = look.target * look.target - a * a - c * c;
         let s = look.estimate.interval(two_sided_tail(), m).unwrap_or(f64::INFINITY);

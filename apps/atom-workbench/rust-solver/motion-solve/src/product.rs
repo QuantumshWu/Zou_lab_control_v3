@@ -10,7 +10,7 @@
 //! - **Stop**: every quantity under a target within it; or `MOST_TRAJECTORIES`. A look with A² + c² ≥ ε², which no
 //!   trajectory count lowers, is not chased; the ledger flags it.
 
-use crate::looks::{analysis_quantities, evidence, model_error, quantities, two_sided_tail, Scales, Strict};
+use crate::looks::{analysis_quantities, evidence, kind, model_error, quantities, two_sided_tail, Scales, Strict, UNMEASURED};
 use crate::messages::{Outbox, Stage};
 use crate::observe::{outputs, photon_k2, Schedule};
 use crate::pilot::{unseen_count, Settled};
@@ -59,7 +59,8 @@ fn step_of(list: Option<&Vec<(Quantity, f64)>>, q: Quantity) -> f64 {
 }
 
 /// The ledger of the outputs (and the analysis times' outputs) and every look's need of trajectories (spec §4,
-/// `15_stats.md` §6). Work: none counted beyond the estimates already paid for.
+/// `15_stats.md` §6). A quantity whose model error the selection did not measure is flagged `UNMEASURED`, never
+/// booked as zero. Work: none counted beyond the estimates already paid for.
 pub(crate) fn ledger(
     schedule: &Schedule,
     accounting: &Accounting,
@@ -113,8 +114,13 @@ pub(crate) fn ledger(
     let tail = two_sided_tail();
     let mut looks = Vec::with_capacity(m);
     let mut needs = vec![unseen_count()];
+    let mut unmeasured: Vec<&'static str> = Vec::new();
     for p in pending {
-        let a = accounting.choice.map_or(0.0, |c| model_error(&c.at(p.t), p.quantity)) + p.strict;
+        let measured = accounting.choice.and_then(|c| model_error(&c.at(p.t), p.quantity));
+        if measured.is_none() && !unmeasured.contains(&kind(p.quantity)) {
+            unmeasured.push(kind(p.quantity));
+        }
+        let a = measured.unwrap_or(0.0) + p.strict;
         let s = p.estimate.interval(tail, m).unwrap_or(f64::INFINITY);
         let room = p.target * p.target - a * a - p.step * p.step;
         if room > 0.0 && s.is_finite() {
@@ -129,6 +135,15 @@ pub(crate) fn ledger(
     }
     let mut ledger = Ledger::new(looks);
     ledger.items = items(ledger.looks());
+    if !unmeasured.is_empty() {
+        // The quantities whose model error the selection did not measure (before the selection, every one): flagged,
+        // their accounts without it (`18_solve.md` §7; the old engine's # The model).
+        let flag = format!("{UNMEASURED}：{}（账里不含它们的模型误差）", unmeasured.join("、"));
+        ledger.flagged = Some(match ledger.flagged.take() {
+            Some(f) => format!("{f}；{flag}"),
+            None => flag,
+        });
+    }
     (ledger, needs)
 }
 

@@ -27,10 +27,10 @@ fn two_sided_tail_at_two_sigma() {
 }
 
 #[test]
-fn model_error_adds_e_path_and_reads_zero_where_none() {
+fn model_error_adds_e_path_and_reads_none_where_unmeasured() {
     let e = ModelErrors { t: 1.0, entries: vec![(Quantity::Loss, 0.01, 0.002)] };
-    assert!((model_error(&e, Quantity::Loss) - 0.012).abs() < 1e-15);
-    assert_eq!(model_error(&e, Quantity::Temperature), 0.0);
+    assert!((model_error(&e, Quantity::Loss).unwrap() - 0.012).abs() < 1e-15);
+    assert_eq!(model_error(&e, Quantity::Temperature), None, "not measured, not zero");
 }
 
 #[test]
