@@ -131,6 +131,9 @@ pub(crate) struct Stepped {
     pub fast_account: (f64, f64),
     /// The least tweezer intensity share s over the step's nodes.
     pub least_intensity: f64,
+    /// The step's nodes' Σ κ_a² per lab axis and their count (the walked range, `13_node.md` §2.3).
+    pub walked_k2: [f64; 3],
+    pub walked_nodes: u64,
     /// The hazard λ (1/µs) of the start state at the middle node, and one jump's counted work there (`probe_step`'s
     /// jump power λ·w).
     pub hazard: f64,
@@ -378,6 +381,8 @@ impl Step {
         work += w.0 + hazard_work;
         // The least tweezer intensity share over the step's nodes (the run's `Outcome::least_intensity`).
         let mut least_intensity = intensity;
+        let walked_nodes = nodes.len() as u64;
+        let walked_k2: [f64; 3] = std::array::from_fn(|a| walked_nodes as f64 * kh[a] * kh[a]);
         if let Some((minus, plus)) = &ends {
             for node in [minus, plus] {
                 let (s, w) = model.scene().light().intensity_share(&node.r);
@@ -398,7 +403,7 @@ impl Step {
             + 12.0 * n as f64
             + 2.0 * ELEMENTARY;
         if !resolved(ctx.limit, certificate, start_hazard, intensity, &kh) {
-            return Ok(Stepped { deviation: (0.0, 0.0), unresolved: true, lost: None, readings: Vec::new(), photons: Vec::new(), fast_account: (0.0, 0.0), least_intensity, hazard: start_hazard, jump_work, path: None, work: Work(work) });
+            return Ok(Stepped { deviation: (0.0, 0.0), unresolved: true, lost: None, readings: Vec::new(), photons: Vec::new(), fast_account: (0.0, 0.0), least_intensity, walked_k2, walked_nodes, hazard: start_hazard, jump_work, path: None, work: Work(work) });
         }
         // B: Ĥ₀ with the Doppler diagonal, D's terms.
         let mut g0 = matrix(n, mid.generator(0));
@@ -697,7 +702,7 @@ impl Step {
                             *state = State { t, r: rh, kappa: at_jump, psi: to_psi(&x_a, j.u), jumps: state.jumps, log_norm: 0.0 };
                             // The step before the jump on the reference flow alone (the windows and readings take it).
                             let path = Path { reference, t0, tau, r0: r_start, kappa0: kappa_start, drive: [0.0; 3], factor: [[0.0; 3]; 3], increment: [0.0; 3], moment: [0.0; 3], hbar_over_mass: hm };
-                            return Ok(Stepped { deviation: deviation(&nodes, tau), unresolved: false, lost: Some(t), readings, photons, fast_account: (0.0, 0.0), least_intensity, hazard: start_hazard, jump_work, path: Some(path), work: Work(work) });
+                            return Ok(Stepped { deviation: deviation(&nodes, tau), unresolved: false, lost: Some(t), readings, photons, fast_account: (0.0, 0.0), least_intensity, walked_k2, walked_nodes, hazard: start_hazard, jump_work, path: Some(path), work: Work(work) });
                         }
                     }
                 }
@@ -783,7 +788,7 @@ impl Step {
         };
         *state = State { t: t0 + tau, r: r1, kappa: k1, psi: psi.iter().map(|c| c.scale(scale)).collect(), jumps: state.jumps, log_norm: law_a };
         work += n as f64 * (ELEMENTARY + 2.0 * COMPLEX);
-        Ok(Stepped { deviation: deviation(&nodes, tau), unresolved: false, lost: None, readings, photons, fast_account, least_intensity, hazard: start_hazard, jump_work, path: Some(path), work: Work(work) })
+        Ok(Stepped { deviation: deviation(&nodes, tau), unresolved: false, lost: None, readings, photons, fast_account, least_intensity, walked_k2, walked_nodes, hazard: start_hazard, jump_work, path: Some(path), work: Work(work) })
     }
 }
 

@@ -10,8 +10,7 @@ fn model(name: &str) -> Model {
     let scene = Arc::new(Scene::of(&request, &atom).unwrap().0);
     let tweezer = Arc::new(Tweezer::of(scene.clone(), atom.clone()).unwrap().0);
     let p = Retained { states: (0..GROUND).collect() };
-    let samples = [[0.1, 0.1, 0.1], [-0.1, 0.1, 0.1], [0.1, -0.1, 0.1], [0.1, 0.1, -0.1]];
-    Model::build(scene, atom, tweezer, p, &samples, None, 2.0, &|_| 0.0).unwrap().0
+    Model::build(scene, atom, tweezer, p, None, 2.0, &|_, _, _| 0.0).unwrap().0
 }
 
 fn trajectory() -> Trajectory {
@@ -128,9 +127,8 @@ fn profile_pgc3d() {
     let scene = Arc::new(Scene::of(&request, &atom).unwrap().0);
     let tweezer = Arc::new(Tweezer::of(scene.clone(), atom.clone()).unwrap().0);
     let g = (0..GROUND).max_by(|&a, &b| request.initial_density[(a, a)].re.total_cmp(&request.initial_density[(b, b)].re)).unwrap();
-    let samples = [[1.0, 1.0, 1.0], [-1.0, 1.0, 1.0], [1.0, -1.0, 1.0], [1.0, 1.0, -1.0]];
     let t = std::time::Instant::now();
-    let (model, _) = Model::build(scene, atom, tweezer, Retained { states: (0..GROUND).collect() }, &samples, None, 3.0, &|_| 0.0).unwrap();
+    let (model, _) = Model::build(scene, atom, tweezer, Retained { states: (0..GROUND).collect() }, None, 3.0, &|_, _, _| 0.0).unwrap();
     eprintln!("model {:.3} s, explicit {}", t.elapsed().as_secs_f64(), model.is_explicit());
     profile_run(&model, Start { trajectory: 3, state: g, r: [0.05, 0.0, 0.0], kappa: [1.0, -1.0, 0.5] }, 0.4741346189956611, 3.0);
 }
@@ -154,9 +152,8 @@ fn profile_an_explicit_step() {
     let mut states: Vec<usize> = (0..GROUND).collect();
     states.extend(&cluster.states);
     states.sort();
-    let samples = [[0.1, 0.1, 0.1], [-0.1, 0.1, 0.1], [0.1, -0.1, 0.1], [0.1, 0.1, -0.1]];
     let t = std::time::Instant::now();
-    let (model, _) = Model::build(scene, atom, tweezer, Retained { states }, &samples, None, 10.0, &|_| 0.0).unwrap();
+    let (model, _) = Model::build(scene, atom, tweezer, Retained { states }, None, 10.0, &|_, _, _| 0.0).unwrap();
     eprintln!("model {:.3} s, explicit {}", t.elapsed().as_secs_f64(), model.is_explicit());
     let node = model.node(&[0.01, 0.0, 0.0], &[0.1, 0.0, 0.0], 0.0).unwrap();
     let n = node.dimension();
@@ -188,8 +185,7 @@ fn profile_r1_tweezer() {
     let scene = Arc::new(Scene::of(&request, &atom).unwrap().0);
     let tweezer = Arc::new(Tweezer::of(scene.clone(), atom.clone()).unwrap().0);
     let g = (0..GROUND).max_by(|&a, &b| request.initial_density[(a, a)].re.total_cmp(&request.initial_density[(b, b)].re)).unwrap();
-    let samples = [[1.0, 1.0, 1.0], [-1.0, 1.0, 1.0], [1.0, -1.0, 1.0], [1.0, 1.0, -1.0]];
-    let (model, _) = Model::build(scene, atom, tweezer, Retained { states: (0..GROUND).collect() }, &samples, None, 20.0, &|_| 0.0).unwrap();
+    let (model, _) = Model::build(scene, atom, tweezer, Retained { states: (0..GROUND).collect() }, None, 20.0, &|_, _, _| 0.0).unwrap();
     let start = Start { trajectory: 3, state: g, r: [0.05, 0.0, 0.0], kappa: [1.0, -1.0, 0.5] };
     profile_run(&model, start, 0.5, 20.0);
     profile_run(&model, start, 520.9571372219456, 20.0);
@@ -246,4 +242,13 @@ fn a_probe_step_is_the_run_s_first_step() {
     // The wrong P is refused.
     let short = State { psi: vec![motion_core::C64::ONE], ..state };
     assert!(probe_step(&model, &short, 0.1, t.seed, t.start.trajectory, t.lattice, f64::INFINITY).is_err());
+}
+
+#[test]
+fn the_walked_range_sums_every_node_s_momentum() {
+    let model = model("tweezer-beam");
+    let outcome = trajectory().run(&model, 0.1, &[2.0], &Reads::default());
+    // An all-ground model: one node a step.
+    assert_eq!(outcome.walked_nodes, outcome.steps);
+    assert!(outcome.walked_k2.iter().all(|k| k.is_finite() && *k >= 0.0) && outcome.walked_k2.iter().sum::<f64>() > 0.0);
 }
