@@ -1,0 +1,20 @@
+[package]
+name = "motion-atom"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+motion-core = { path = "../motion-core" }
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
+
+[dev-dependencies]
+
+[features]
+# Profiling counters, measurement only: off in every released build (03_engineering.md §1).
+prof = []
+# The named minimal scenes of 11_atom_scene.md §6 for the unit tests of the crates above.
+testing = []
