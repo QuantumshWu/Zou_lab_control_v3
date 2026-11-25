@@ -280,14 +280,22 @@ fn work_of(spreads: &need::Spreads, looks: &[Look], per_trajectory: f64, low: bo
     spreads.need(looks, &|l| if low { l.read.least(q) } else { l.read.most(q) }) * per_trajectory
 }
 
-/// What a share u of states no step is taken from books on a look (the prototype's `unresolved`, solve.rs l.3017–3024,
-/// "booked whole", # The unresolved atoms): on what is shown -- the rows and the loss -- the share itself, on T the
-/// bound set's move of it (`Estimate::moved`, the share-move bound; K_max the escape over the trap's centre, the held
-/// mean's norm read as none); nothing on the push and the mean velocity.
-fn unstepped(quantity: Quantity, share: f64, kinetic_max: f64) -> f64 {
+/// What a share u of states no step is taken from books on a look at output k (the prototype's `unresolved`, impl-s
+/// solve.rs l.3017–3024, "booked whole", # The unresolved atoms): on what is shown -- the rows and the loss -- the share
+/// itself; on T the bound set's move of it, `shown_at[k].moved(runaway, &context.fixed.escape)`: the share-move bound
+/// (`Estimate::moved`) per lab axis at the bound set's K_max (`kinetic_bound`, solve.rs l.1354–1362) and the held
+/// atoms' mean motion on the axis's window at that output (estimate.rs `Motion::mean_speed`, l.996: "the window's rms
+/// of the held atoms' mean velocity", here `Outputs::path` of the scout's own estimate, `path`), the axes' mean;
+/// unbounded where no atom is held there (estimate.rs l.997: "unbounded where w is more and T is not read"). Nothing
+/// on the push and the mean velocity.
+fn unstepped(quantity: Quantity, share: f64, kinetic_max: f64, path: [Option<f64>; 3]) -> f64 {
     match quantity {
         Quantity::Row(_) | Quantity::Loss => share,
-        Quantity::Temperature => motion_stats::Estimate::moved(share, kinetic_max, 0.0),
+        Quantity::Temperature if share == 0.0 => 0.0,
+        Quantity::Temperature => match path {
+            [Some(x), Some(y), Some(z)] => [x, y, z].iter().map(|&m| motion_stats::Estimate::moved(share, kinetic_max, m)).sum::<f64>() / 3.0,
+            _ => f64::INFINITY,
+        },
         Quantity::Push(_) | Quantity::Velocity(_) => 0.0,
     }
 }
@@ -318,8 +326,12 @@ pub fn select(
     let scout_model = build(&scouted.p)?;
     let atom = reference.atom().clone();
     let times = times_of(&scouted.runs);
-    // K_max of the bound set (the share-move bound's): the escape value over the trap light's potential at the
-    // focus, the deepest ground state's.
+    // K_max of the bound set (the share-move bound's), the prototype's `kinetic_bound` (impl-s solve.rs l.1354–1362):
+    // "a held atom's loss energy is at most the escape value, so its kinetic energy is at most −V_prep(r; p), at most
+    // the prepared potential's deepest over every place and every ground population p -- V is the ground states'
+    // wells' convex sum, each the tweezer's intensity, largest at its focus, times its coefficient --: the deepest
+    // ground state's well at the focus, the trap's depth U₀". Here the escape value less that well (the prototype's
+    // escape is zero).
     let kinetic_max = {
         let depths = reference.depths();
         let (wells, w) = reference.scene().trap_potential(&depths, &[0.0; 3]);
@@ -396,13 +408,13 @@ pub fn select(
             let (mut errs, mut looks) = errors(&accounts, m, &times, &of_g);
             // The share no step leaves, booked whole into the account and its reads (the prototype's `unresolved`).
             if share > 0.0 {
-                for e in errs.iter_mut() {
+                for (k, e) in errs.iter_mut().enumerate() {
                     for (q, a, _) in e.entries.iter_mut() {
-                        *a += unstepped(*q, share, kinetic_max);
+                        *a += unstepped(*q, share, kinetic_max, spreads.path(k));
                     }
                 }
                 for l in looks.iter_mut() {
-                    l.read.x += unstepped(l.quantity, share, kinetic_max);
+                    l.read.x += unstepped(l.quantity, share, kinetic_max, spreads.path(l.output));
                 }
             }
             let e_path = e_path_of(&errs, &looks);
@@ -543,7 +555,7 @@ pub fn select(
             // need₀(u): the trajectories the looks need at no model error but the share u no step leaves, booked whole
             // (`unstepped`); the targets and the scout's spreads alone besides.
             let looks0 = chosen.as_ref().map_or(Vec::new(), |c| c.1.looks.clone());
-            let need0 = |share: f64| spreads.need(&looks0, &|l| unstepped(l.quantity, share, kinetic_max));
+            let need0 = |share: f64| spreads.need(&looks0, &|l| unstepped(l.quantity, share, kinetic_max, spreads.path(l.output)));
             // No nominee can cost less where the scouted model's own least W is no less than the least found (the
             // premise at `least_w`); each later one is judged while its own least W stands below the least found.
             let scouts = scouted.runs.len();
