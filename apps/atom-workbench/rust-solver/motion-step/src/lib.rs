@@ -24,4 +24,4 @@ mod trajectory;
 
 pub use reference::{stable, Stability};
 pub use step::{Refused, Step};
-pub use trajectory::{Checkpoint, Fate, Outcome, Reading, Reads, Trajectory};
+pub use trajectory::{Checkpoint, Fate, Outcome, Reading, Reads, Trajectory, Window};

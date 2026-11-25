@@ -4,9 +4,6 @@
 //!
 //! The public surface is what is re-exported here (`03_engineering.md` §1).
 
-// Skeleton: the bodies are `todo!()`; remove this line when the crate is implemented.
-#![allow(dead_code, unused_variables)]
-
 mod analysis;
 mod decide;
 mod ensemble;
@@ -15,9 +12,9 @@ mod ledger;
 
 pub use analysis::{analysis_times, AnalysisReading};
 pub use decide::{order_check, richardson, Order, Read, Verdict};
-pub use ensemble::{draw_group, AxisSums, Component, Cumulants, Start, Well};
+pub use ensemble::{draw_group, Component, Envelope, EnvelopeBeam, Start, Well};
 pub use estimate::{
-    chi_square_quantile, estimate, jackknife, sidak, student_t_quantile, u_statistic, unseen, AxisWindow, Context,
+    chi_square_quantile, estimate, jackknife, normal_tail, shape_degree, sidak, student_t_quantile, u_statistic, unseen, AxisWindow, Context,
     Distributions, Estimate, Observation, Outputs, Spread, Status,
 };
 pub use ledger::{Account, Item, Ledger, Look, Quantity, Total, Totals};
