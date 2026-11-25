@@ -203,11 +203,13 @@ pub(crate) fn fast_part(node: &Node, blocks: &[Vec<usize>], t: f64, probes: &[Ma
     drop(_p);
     let in_p: std::collections::HashSet<usize> = fold.p.iter().copied().collect();
     let slowest = (0..sector.dimension).filter(|k| !in_p.contains(k)).map(|k| -sector.mu[k].re).fold(f64::INFINITY, f64::min);
-    // The map's k/k+1 account (16 §3.2): |ΔX̃|/|X̃|·max(1, c/(1 − c)), and the dual's own.
+    // The map's k/k+1 account, the decision's |D_k|/(1 − max(c, MAP_AGAIN)) (as `Dual::err`), and the dual's own.
+    // Interim: read off the fold until riccati hands it on `Fold` (then this goes, read there).
     let size: f64 = fold.x.data.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
     let change: f64 = fold.dx.data.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
     let relative = if size > 0.0 { change / size } else { 0.0 };
-    let grown = if fold.c < 1.0 { relative * (fold.c / (1.0 - fold.c)).max(1.0) } else { f64::INFINITY };
+    let ratio = fold.c.max(riccati::MAP_AGAIN);
+    let grown = if ratio < 1.0 { relative / (1.0 - ratio) } else { f64::INFINITY };
     let map_error = grown.max(dual.err);
     work += 6.0 * (fold.x.data.len() + fold.dx.data.len()) as f64;
     work += w2.0 + w3.0 + 2.0 * sector.dimension as f64;
