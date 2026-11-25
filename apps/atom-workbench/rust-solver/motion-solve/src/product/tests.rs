@@ -17,6 +17,14 @@ fn batch_size_at_most_doubles_in_whole_groups() {
 }
 
 #[test]
+fn fast_items_only_where_drawn() {
+    assert!(fast_items((0.0, 0.0)).is_empty());
+    let v = fast_items((0.02, 0.0));
+    assert_eq!(v.len(), 1);
+    assert_eq!(v[0].estimate, 0.02);
+}
+
+#[test]
 fn items_take_each_part_at_its_largest_share() {
     let read = motion_stats::Read { x: 0.0, se: 0.0, nu: 1.0 };
     let look = |model: f64, step: f64, statistics: f64, target: f64| Look {

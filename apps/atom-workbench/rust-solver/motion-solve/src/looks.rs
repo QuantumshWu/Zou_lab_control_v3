@@ -12,7 +12,9 @@
 //!   bounds -- the uncounted share u on the probabilities, booked whole (`15_stats.md` §2.3); the dropped tier's
 //!   distance D (`DropBound::distance`); T's share move (`Estimate::moved`, w = u + D/(1 − D)); the table nodes'
 //!   deviation (`13_node.md` §4: the rows by X̄_pop·|dO/dt|, T by x̄_T·T, the push by (x̄_pop + x̄_T)·|ā|, the velocity by
-//!   (X̄_pop + X̄_T)·|ā|, X̄ the trajectories' mean ∫x dt over the run and x̄ = X̄/end). c the step error the pilot read
+//!   (X̄_pop + X̄_T)·|ā|, X̄ the trajectories' mean ∫x dt over the run and x̄ = X̄/end); the explicit model's fast
+//!   part of the force noise (`Outcome::fast_account`, the K_f map's error and the white-noise approximation's, ∫x dt
+//!   alike) on T by x̄·T, beside the node deviation -- the old engine's "optical" item, now a model error in A. c the step error the pilot read
 //!   for the look, S the look's own interval at the Šidák tail of the family.
 //! - **The evidence** of a look (`Look::read`): x = √(A² + c²), its SE the estimate's, ν the groups read less one; the
 //!   ledger judges it against the target.
@@ -136,6 +138,9 @@ pub(crate) struct Strict {
     pub rate: (f64, f64),
     /// K_max (rad/µs) of the share move.
     pub kinetic: f64,
+    /// The explicit model's fast-part account (`Outcome::fast_account`), T's relative error: the trajectories' mean
+    /// ∫x dt of the K_f map's error and of the white-noise approximation's (ν/κ_F,min)², over the run's end.
+    pub fast: f64,
 }
 
 impl Strict {
@@ -147,7 +152,7 @@ impl Strict {
             Quantity::Temperature => {
                 let w = self.uncounted + self.dropped / (1.0 - self.dropped).max(f64::MIN_POSITIVE);
                 let moved: f64 = path.iter().map(|&x| Estimate::moved(w.min(1.0), self.kinetic, x)).sum::<f64>() / 3.0;
-                moved + self.rate.1 * estimate.abs()
+                moved + (self.rate.1 + self.fast) * estimate.abs()
             }
             Quantity::Push(a) => (self.rate.0 + self.rate.1) * push[a],
             Quantity::Velocity(a) => (self.deviation.0 + self.deviation.1) * push[a],
