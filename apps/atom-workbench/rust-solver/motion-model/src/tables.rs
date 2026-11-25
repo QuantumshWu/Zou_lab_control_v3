@@ -33,7 +33,7 @@
 //! reach (`Reach`, `tables/reach.rs`).
 
 mod bound;
-mod kernel;
+pub(crate) mod kernel;
 mod kinematics;
 
 pub use kinematics::Kinematics;

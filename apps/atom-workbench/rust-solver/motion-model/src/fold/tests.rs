@@ -387,3 +387,77 @@ fn fold_plan_pgc3d_counts() {
         eprintln!("PLAN segment {i} {:?} wf {:?} zf {} tables {} elements {} r_w {rw} r_z {rz} -> {} herm {}", s.target, s.leg_family, s.amplitude_family, s.tables.len(), s.elements, s.elements * rw * rz, s.hermitian_half);
     }
 }
+
+/// PGC3D's point fold N1–N8 (spec 12 §7): its time per node, and its rest slot against the old fold's at the same point
+/// (the same model before the drop). Ignored: a measurement.
+#[test]
+#[ignore]
+fn fold_point_pgc3d_time() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../motion/refs/requests/PGC3D_1ms.json");
+    let mut line: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    if let Some(forms) = line["model"]["motion"]["outsideForms"].as_array_mut() {
+        for form in forms {
+            form.as_object_mut().unwrap().entry("transitions").or_insert(serde_json::json!([]));
+        }
+    }
+    let request = motion_atom::Request::from_native(&line).unwrap();
+    let (scene, atom, tweezer, frame) = setup_request(request);
+    let atoms = crate::fold::Atoms::of(&scene, &atom, &tweezer, &frame);
+    let blocks = crate::fold::FoldPlan::blocks(&atoms, &frame, &ground());
+    let reach = crate::tables::Reach { kappa_escape: 0.0, boxes: Vec::new() };
+    let (plan, _) = crate::fold::FoldPlan::draft(&scene, atoms.clone(), &frame, blocks, &reach);
+    let layout = Arc::new(crate::structure::layout_of_plan(&plan, 8.0));
+    let mut node = crate::node::flat::Node::template(&layout);
+    let mut buf = crate::fold::FoldScratch::default();
+    let (r, kappa) = ([0.05, 0.01, -0.02], [1.0, -1.0, 0.5]);
+    let making = crate::node::flat::Making { lift: false };
+    let work = crate::fold::point_into(&plan, &scene, r, kappa, 0.0, making, &mut buf, &mut node).unwrap();
+    let reps = 200;
+    let t = std::time::Instant::now();
+    for _ in 0..reps {
+        crate::fold::point_into(&plan, &scene, r, kappa, 0.0, making, &mut buf, &mut node).unwrap();
+    }
+    eprintln!("POINT {:.1} us per node; work {:.3e}; slots {}; jump elements {}", t.elapsed().as_secs_f64() * 1e6 / reps as f64, work.0, layout.beats.len(), layout.jump_len);
+    // Against the old fold on the rest slot (values and the decay).
+    let (structure, _) = Structure::of(&tweezer, &frame, &ground()).expect("the structure");
+    let rs = Rs::of(tweezer.clone(), &structure, &ground()).expect("the fold").0;
+    let (old, _) = rs.point(&r, &kappa, 0.0).unwrap();
+    let n = 8;
+    let (a, b) = (node.generator(0), old.generator(0));
+    let mut diff = 0.0_f64;
+    let mut size = 0.0_f64;
+    for i in 0..n * n {
+        diff = diff.max((a[i] - b[i]).abs());
+        size = size.max(b[i].abs());
+    }
+    eprintln!("POINT rest slot: max |new − old| {diff:.3e} of max |old| {size:.3e}");
+    // The same with K's sideband blocks taken out (what the drop does on PGC3D).
+    let mut blocks = crate::fold::FoldPlan::blocks(&atoms, &frame, &ground());
+    blocks.blocks.retain(|b| b.of_q);
+    let (q_plan, _) = crate::fold::FoldPlan::draft(&scene, atoms.clone(), &frame, blocks, &reach);
+    let q_layout = Arc::new(crate::structure::layout_of_plan(&q_plan, 8.0));
+    let mut q_node = crate::node::flat::Node::template(&q_layout);
+    let work = crate::fold::point_into(&q_plan, &scene, r, kappa, 0.0, making, &mut buf, &mut q_node).unwrap();
+    super::point::STAGES.with(|s| *s.borrow_mut() = [(0.0, 0.0); 6]);
+    let t = std::time::Instant::now();
+    for _ in 0..reps {
+        crate::fold::point_into(&q_plan, &scene, r, kappa, 0.0, making, &mut buf, &mut q_node).unwrap();
+    }
+    let mut n5 = 0usize;
+    for tb in &q_plan.tables {
+        let z = &q_plan.amplitudes[tb.amplitude as usize];
+        let zf = &q_plan.families[z.family as usize];
+        let rw = tb.leg.map_or(1, |w| q_plan.families[q_plan.legs[w as usize].family as usize].rank as usize);
+        let d = q_plan.blocks[z.block as usize].states.len();
+        n5 += (tb.rows * tb.cols) as usize * rw * zf.rank as usize * zf.members as usize * d * 5;
+    }
+    eprintln!("POINT Q only N5 F products {:.3e}; families {:?}", n5 as f64, q_plan.families.iter().map(|f| (f.kind, f.atoms.len(), f.rank, f.members, f.sums.len())).collect::<Vec<_>>());
+    for tb in &q_plan.tables {
+        eprintln!("POINT table {:?} leg {:?} z {} rows {} cols {}", tb.target, tb.leg, tb.amplitude, tb.rows, tb.cols);
+    }
+    super::point::STAGES.with(|s| for (k, (time, w)) in s.borrow().iter().enumerate() { eprintln!("POINT stage {k}: {:.1} us, work {:.3e}", time * 1e6 / reps as f64, w / reps as f64); });
+    eprintln!("POINT Q only: {:.1} us per node; work {:.3e}; elements per order {}; segments {}", t.elapsed().as_secs_f64() * 1e6 / reps as f64, work.0, q_plan.elements_per_order(), q_plan.segments.len());
+    for i in 0..n {
+        eprintln!("POINT diag {i}: new {:?} old {:?}", a[i * n + i], b[i * n + i]);
+    }
+}

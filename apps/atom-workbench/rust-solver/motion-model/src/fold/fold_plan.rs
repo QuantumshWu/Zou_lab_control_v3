@@ -269,6 +269,13 @@ pub struct JumpElement {
     pub rest_frequency: f64,
     /// The total keys of the members that reach it (one for a direct element): w̄ = their mean Doppler (§5.10).
     pub keys: Vec<Vec<i32>>,
+    /// Its component: the channel's fast index n, the emission axis q, the beat slot relative to the channel's
+    /// reference (elements of one component lie one after another).
+    pub channel: [i64; 2],
+    pub axis: u8,
+    pub slot: u32,
+    /// w̄ = a·κ + b over those keys (rad/µs; a in rad/µs per 1/µm): [a_x, a_y, a_z, b].
+    pub doppler: [f64; 4],
 }
 
 /// The fold's plan of one P (§5.4–§5.10, §9).
@@ -294,6 +301,8 @@ pub struct FoldPlan {
     pub h_groups: u32,
     pub jump_groups: u32,
     pub lift_groups: u32,
+    /// Per state of P −value(θ_s), the rest slot's diagonal frame term (rad/µs; `13_node.md` §8 D12).
+    pub frame_diagonal: Vec<f64>,
     /// n_Q and Q's states (model states, ascending): the lift's rows.
     pub q: Vec<usize>,
     /// max over families and directs of the span's dropped share (§5.7).
@@ -333,7 +342,9 @@ impl FoldPlan {
     /// W_e = W(ω_e) of jump element `element` at `point` (§5.10): ω_e = rest − w̄, w̄ the family's mean member
     /// Doppler; 0 when ω_e ≤ 0. The table node (`13_node.md` §8 D10) and the point fold (§7.2 N7) both call it.
     pub fn photon_weight_at(&self, element: usize, point: &Point) -> f64 {
-        todo!("§5.10 photon_weight_at")
+        let e = &self.jump_elements[element];
+        let w = e.doppler[0] * point.kappa[0] + e.doppler[1] * point.kappa[1] + e.doppler[2] * point.kappa[2] + e.doppler[3];
+        motion_atom::photon_weight(e.rest_frequency - w)
     }
 }
 
@@ -361,9 +372,3 @@ pub struct Point {
     pub tweezer_terms: u32,
 }
 
-impl Point {
-    /// N1 (§7.2). Work: per factor its field and gradient.
-    pub fn of(plan: &FoldPlan, scene: &Scene, tweezer: &Tweezer, r: Vec3, kappa: Vec3, t: f64) -> (Point, Work) {
-        todo!("N1 Point::of")
-    }
-}

@@ -54,6 +54,7 @@ mod draft;
 mod fold_plan;
 mod legs;
 mod plan;
+mod point;
 mod reference;
 mod slots;
 
@@ -61,6 +62,7 @@ pub(crate) use dense::from_fn;
 pub(crate) use legs::{Coef, Legs, Point};
 pub(crate) use plan::{components as components_of, Output, Plan as DraftPlan};
 pub use atoms::Factor;
+pub use point::{point_into, FoldScratch};
 pub use fold_plan::{
     AmplitudeSum, AtomKind, AtomTerm, Atoms, Blocks, Direct, Family, FamilyKind, FoldBlock, FoldPlan, JumpElement, LegSum,
     Point as FoldPoint, SegmentShape, Table, TableTarget,

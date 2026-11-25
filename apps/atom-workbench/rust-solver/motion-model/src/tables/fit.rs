@@ -443,6 +443,7 @@ pub(crate) mod testing {
             h_groups: 1,
             jump_groups: 0,
             lift_groups: 0,
+            frame_diagonal: vec![0.0],
             q: Vec::new(),
             dropped: 0.0,
         }

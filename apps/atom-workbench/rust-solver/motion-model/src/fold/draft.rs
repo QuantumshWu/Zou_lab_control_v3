@@ -494,7 +494,10 @@ pub(crate) fn draft_of(scene: &Scene, atoms: Arc<Atoms>, frame: &Frame, blocks: 
         jump_index.insert((*ck, *b, *a), jump_elements.len() as u32);
         let f = value(keys.iter().next().unwrap());
         let rest_frequency = photon_frequency(&atoms.energies, atoms.carrier, *b as usize, *a as usize, f, 0.0);
-        jump_elements.push(JumpElement { b: *b, a: *a, rest_frequency, keys: keys.iter().cloned().collect() });
+        let mean = |kappa: &[f64; 3]| keys.iter().map(|key| scene.doppler(key, kappa)).sum::<f64>() / keys.len() as f64;
+        let b0 = mean(&[0.0; 3]);
+        let doppler = [mean(&[1.0, 0.0, 0.0]) - b0, mean(&[0.0, 1.0, 0.0]) - b0, mean(&[0.0, 0.0, 1.0]) - b0, b0];
+        jump_elements.push(JumpElement { b: *b, a: *a, rest_frequency, keys: keys.iter().cloned().collect(), channel: ck.0, axis: ck.1, slot: ck.2 as u32, doppler });
     }
     for (t, js) in tables.iter_mut().zip(&table_jumps) {
         if t.target == TableTarget::Jump {
@@ -533,6 +536,7 @@ pub(crate) fn draft_of(scene: &Scene, atoms: Arc<Atoms>, frame: &Frame, blocks: 
     for s in &mut segments {
         s.padded = s.elements.div_ceil(4) * 4;
     }
+    let frame_diagonal: Vec<f64> = k.iter().map(|&x| -slots.value_of(&frame.states[x])).collect();
     let beats: Vec<Beat> = slots.keys.iter().zip(&slots.values_of).map(|(c, &v)| Beat { coordinates: c.clone(), value: v }).collect();
     let mut parts: Vec<[i64; 2]> = blocks.blocks.iter().filter(|b| !b.of_q).map(|b| b.part).collect();
     parts.sort_unstable();
@@ -554,6 +558,7 @@ pub(crate) fn draft_of(scene: &Scene, atoms: Arc<Atoms>, frame: &Frame, blocks: 
         h_groups,
         jump_groups,
         lift_groups,
+        frame_diagonal,
         q,
         dropped,
     };

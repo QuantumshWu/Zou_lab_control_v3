@@ -31,7 +31,7 @@ mod judge;
 mod layout;
 
 pub use drop::{DropBound, DropCandidate};
-pub(crate) use layout::layout_of;
+pub(crate) use layout::{layout_of, layout_of_plan};
 pub(crate) use drop::least_work_measure;
 
 use crate::fold::Draft;
