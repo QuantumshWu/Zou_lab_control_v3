@@ -98,6 +98,8 @@ pub(crate) struct TableScratch {
     /// The values set aside for the kinds' largest before the lay (spec §8 D7, D11 `aside`): the generator's value slots
     /// and the jump elements.
     aside: Vec<C64>,
+    /// D6's coefficients per basis vector of one direct output.
+    direct: Vec<(C64, [C64; 3])>,
     aside_jump: Vec<C64>,
 }
 
@@ -345,10 +347,12 @@ fn element(sums: &[f64], padded: usize, e: usize, grad_s: &[f64; 3]) -> (C64, [C
     (v, g)
 }
 
-/// D10 (spec §8): the segments' sums into the node -- H: ½v at its place, ½v̄ at its conjugate place, the gradients
-/// alike; Jump: the jump element (its W_e after, `weigh`); Lift (with the lift) at row·n + col. Work: per element
+/// D10 (spec §8): the segments' sums into the node, added to what it holds -- H: ½v at its place, ½v̄ at its conjugate
+/// place, the gradients alike; Jump: the jump element times its W_e (`we`, as the point fold writes it); Lift (with
+/// the lift) at row·n + col. Additive: sums of further terms alone lay their increment. Work: per element
 /// 3 + 8·`MOVED`.
-pub(crate) fn lay(fold: &FoldPlan, sums: &[Vec<f64>], segments_padded: &[usize], making: Making, grad_s: &[f64; 3], node: &mut Node) -> Work {
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lay(fold: &FoldPlan, sums: &[Vec<f64>], segments_padded: &[usize], making: Making, grad_s: &[f64; 3], we: &[f64], node: &mut Node) -> Work {
     let (n2, slots) = (node.dimension() * node.dimension(), node.slots());
     let mut count = 0usize;
     for t in &fold.tables {
@@ -377,9 +381,10 @@ pub(crate) fn lay(fold: &FoldPlan, sums: &[Vec<f64>], segments_padded: &[usize],
                     }
                 }
                 TableTarget::Jump => {
-                    node.jump[place] += v;
+                    let w = we[place];
+                    node.jump[place] += v.scale(w);
                     for i in 0..3 {
-                        node.jump_grad[place][i] += g[i];
+                        node.jump_grad[place][i] += g[i].scale(w);
                     }
                 }
                 TableTarget::Lift => {
@@ -397,14 +402,15 @@ pub(crate) fn lay(fold: &FoldPlan, sums: &[Vec<f64>], segments_padded: &[usize],
 }
 
 /// D6's direct terms (spec 12 §5.9): each direct output's value Σ_k (Σ_atoms coords·x)·basis_k at its places (every
-/// element its own place, as the point fold writes them; a masked place skipped). Work: per atom and basis vector one `COMPLEX`, per element and
-/// basis vector one.
-pub(crate) fn direct_into(fold: &FoldPlan, x: &[(C64, [C64; 3])], node: &mut Node) -> Work {
+/// element its own place, a jump element times its W_e, as the point fold writes them; a masked place skipped). `c`
+/// the coefficients' buffer. Work: per atom and basis vector one `COMPLEX`, per element and basis vector one.
+pub(crate) fn direct_into(fold: &FoldPlan, x: &[(C64, [C64; 3])], we: &[f64], c: &mut Vec<(C64, [C64; 3])>, node: &mut Node) -> Work {
     let (n2, slots) = (node.dimension() * node.dimension(), node.slots());
     let mut work = 0usize;
     for d in &fold.directs {
         let r = d.basis.len();
-        let mut c = vec![(C64::ZERO, [C64::ZERO; 3]); r];
+        c.clear();
+        c.resize(r, (C64::ZERO, [C64::ZERO; 3]));
         for (i, &a) in d.atoms.iter().enumerate() {
             let (v, g) = x[a as usize];
             for k in 0..r {
@@ -438,9 +444,10 @@ pub(crate) fn direct_into(fold: &FoldPlan, x: &[(C64, [C64; 3])], node: &mut Nod
                     }
                 }
                 TableTarget::Jump => {
-                    node.jump[place] += v;
+                    let w = we[place];
+                    node.jump[place] += v.scale(w);
                     for i in 0..3 {
-                        node.jump_grad[place][i] += g[i];
+                        node.jump_grad[place][i] += g[i].scale(w);
                     }
                 }
                 TableTarget::Lift => {}
@@ -450,21 +457,8 @@ pub(crate) fn direct_into(fold: &FoldPlan, x: &[(C64, [C64; 3])], node: &mut Nod
     Work(COMPLEX * work as f64)
 }
 
-/// D10's W: every jump element times its W_e (spec 12 §5.10; `we` made once per node). Work: three products per
-/// element.
-pub(crate) fn weigh(we: &[f64], node: &mut Node) -> Work {
-    for e in 0..node.jump.len() {
-        let w = we[e];
-        node.jump[e] = node.jump[e] * w;
-        for i in 0..3 {
-            node.jump_grad[e][i] = node.jump_grad[e][i] * w;
-        }
-    }
-    Work(8.0 * node.jump.len() as f64)
-}
-
-/// The kinds' largest values before the lay (spec §8 D7, D11): the node's values so far (directs) with the sums' values
-/// laid aside, the jumps weighed; the generator's over the places the tables and directs write. Work: per element
+/// D8's look-ahead (spec §8 D7): the kinds' largest values with the first term's sums laid aside (the node holds the
+/// directs only), the jumps weighed; the generator's over the places the tables and directs write. Work: per element
 /// written `MOVED` + 3.
 fn most_values(fold: &FoldPlan, sums: &[Vec<f64>], padded: &[usize], making: Making, node: &Node, sc_we: &[f64], aside: &mut Vec<C64>, aside_jump: &mut Vec<C64>) -> [[f64; 2]; KINDS] {
     let values = node.slots() * node.dimension() * node.dimension();
@@ -490,14 +484,14 @@ fn most_values(fold: &FoldPlan, sums: &[Vec<f64>], padded: &[usize], making: Mak
                     aside[place] += v * 0.5;
                     aside[t.conjugate_place[e] as usize] += v.conj() * 0.5;
                 }
-                TableTarget::Jump => aside_jump[place] += v,
+                TableTarget::Jump => aside_jump[place] += v.scale(sc_we[place]),
                 TableTarget::Lift => lift = lift.max(v.abs()),
             }
         }
     }
     let mut most = [[0.0f64; 2]; KINDS];
     for t in fold.tables.iter().filter(|t| t.target == TableTarget::Generator) {
-        for &p in t.place.iter().filter(|&&p| p != u32::MAX) {
+        for &p in t.place.iter().chain(&t.conjugate_place).filter(|&&p| p != u32::MAX) {
             most[0][0] = most[0][0].max(aside[p as usize].abs());
         }
     }
@@ -506,14 +500,15 @@ fn most_values(fold: &FoldPlan, sums: &[Vec<f64>], padded: &[usize], making: Mak
             most[0][0] = most[0][0].max(aside[p as usize].abs());
         }
     }
-    most[1][0] = aside_jump.iter().zip(sc_we).map(|(v, w)| (*v * *w).abs()).fold(0.0, f64::max);
+    most[1][0] = aside_jump.iter().map(|v| v.abs()).fold(0.0, f64::max);
     most[2][0] = lift;
     most
 }
 
-/// The largest moduli per kind [value, gradient] at the node (spec §3.2, the s₂′ denominator): the generator's entries
-/// the tables and directs write (before θ and the decay), the jump elements, the lift.
-fn kinds(fold: &FoldPlan, node: &Node) -> [[f64; 2]; KINDS] {
+/// most (spec §3.2, the s₂′ denominator; PLAN l.265): the largest moduli per kind [value, gradient] on the node as
+/// written, the tables' and directs' terms in and before θ and the decay -- the generator's entries the tables (places
+/// and conjugate places) and directs write, the jump elements (weighed), the lift. One pass over the written places. Work: none counted.
+pub(crate) fn kinds(fold: &FoldPlan, node: &Node) -> [[f64; 2]; KINDS] {
     let (n2, slots) = (node.dimension() * node.dimension(), node.slots());
     let mut most = [[0.0f64; 2]; KINDS];
     let mut look = |place: usize| {
@@ -523,7 +518,7 @@ fn kinds(fold: &FoldPlan, node: &Node) -> [[f64; 2]; KINDS] {
         }
     };
     for t in fold.tables.iter().filter(|t| t.target == TableTarget::Generator) {
-        t.place.iter().filter(|&&p| p != u32::MAX).for_each(|&p| look(p as usize));
+        t.place.iter().chain(&t.conjugate_place).filter(|&&p| p != u32::MAX).for_each(|&p| look(p as usize));
     }
     for d in fold.directs.iter().filter(|d| d.target == TableTarget::Generator) {
         d.places.iter().filter(|&&p| p != u32::MAX).for_each(|&p| look(p as usize));
@@ -606,7 +601,7 @@ fn group_weights(fold: &FoldPlan, point: &Point, sc: &mut TableScratch) {
     sc.we.clear();
     sc.we.extend((0..fold.jump_elements.len()).map(|e| fold.photon_weight_at(e, point)));
     for t in fold.tables.iter().filter(|t| t.target == TableTarget::Jump) {
-        for &e in &t.place {
+        for &e in t.place.iter().filter(|&&e| e != u32::MAX) {
             let w = sc.we[e as usize];
             let g = &mut sc.weights[t.group as usize];
             *g = g.max(w);
@@ -642,18 +637,45 @@ pub(crate) struct Made {
     pub most: [[f64; 2]; KINDS],
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Per stage of the table node (D2, D3–D4, D5, D6, D7, D8, D9–D11's loop, D10, D11, D12) its time, the tests'
+    /// profile.
+    pub(crate) static STAGES: std::cell::RefCell<[f64; 10]> = const { std::cell::RefCell::new([0.0; 10]) };
+}
+#[cfg(test)]
+thread_local! {
+    /// The last table node as written before D12 (θ, the decay) with the `most` it read (the tests' check of `most`),
+    /// kept only while `KEEP_BEFORE_D12` is set (the timings do not pay the copy).
+    pub(crate) static BEFORE_D12: std::cell::RefCell<Option<(Node, [[f64; 2]; KINDS])>> = const { std::cell::RefCell::new(None) };
+    pub(crate) static KEEP_BEFORE_D12: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+#[cfg(test)]
+fn stage(k: usize, clock: &mut std::time::Instant) {
+    let now = std::time::Instant::now();
+    STAGES.with(|s| s.borrow_mut()[k] += (now - *clock).as_secs_f64());
+    *clock = now;
+}
+#[cfg(not(test))]
+fn stage(_: usize, _: &mut ()) {}
+
 /// D2–D12 (spec §8): the table node at the point into `node` (taken from the pool and started by the caller). Refused
 /// where the tables do not read the point. `split` the model's split where it splits: D12 then hands the node, at −θ
 /// and without the decay, to `split_into_flat`, which makes the decay after the dressing. Work: the node's `work`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making: Making, rule: TermsRule, inputs: &NodeInputs, split: Option<&crate::split::Split>, sc: &mut TableScratch, node: &mut Node) -> Result<Made, Refused> {
     let mut work = Work(0.0);
+    #[cfg(test)]
+    let mut clock = std::time::Instant::now();
+    #[cfg(not(test))]
+    let mut clock = ();
     // D2.
     let piece = match tables.piece_at(point.s) {
         Some(p) => p,
         None => return Err(if point.s < tables.low { Refused::Below } else { Refused::Void }),
     };
     work += read_norms(fold, tables, piece, point, sc)?;
+    stage(0, &mut clock);
     // D3 (J = 0), the weights, D4.
     work += atom_values(fold, point, &mut sc.x);
     work += coords(fold, point, sc, 0, 1, tables.held);
@@ -661,15 +683,21 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     work += Work(24.0 * node.jump.len() as f64);
     // D4 needs ψ at J = 0 only (its powers are of the atoms' shifts).
     work += tail_prep(fold, tables, point, sc);
+    stage(1, &mut clock);
     // D5.
     let p = &tables.pieces[piece];
     let (mut t, mut dt) = (std::mem::take(&mut sc.t), std::mem::take(&mut sc.dt));
     work += chebyshev_at(p.range, p.m, point.s, &mut t, &mut dt);
     (sc.t, sc.dt) = (t, dt);
+    stage(2, &mut clock);
     // D6.
-    work += direct_into(fold, &sc.x, node);
+    let mut cbuf = std::mem::take(&mut sc.direct);
+    work += direct_into(fold, &sc.x, &sc.we, &mut cbuf, node);
+    sc.direct = cbuf;
+    stage(3, &mut clock);
     // D7.
     work += sum_range(fold, tables, piece, sc, making, 0, 1);
+    stage(4, &mut clock);
     let padded: Vec<usize> = tables.segments.iter().map(|s| s.padded).collect();
     let row = tables.held + 2;
     // most₀: the values with the first term laid aside.
@@ -708,12 +736,15 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
             }
         }
     };
-    // D9, D11's check, D9 again while short.
+    stage(5, &mut clock);
+    // D9, D10 and most off the node as written; D11's check, a further term (D9) laid as its increment while short.
     work += coords(fold, point, sc, 1, j, tables.held);
     work += sum_range(fold, tables, piece, sc, making, 1, j);
+    stage(6, &mut clock);
+    work += lay(fold, &sc.sums, &padded, making, &point.grad_s, &sc.we, node);
     let mut beyond = false;
     let most = loop {
-        let most = most_with(sc, node);
+        let most = kinds(fold, node);
         match rule {
             TermsRule::Share(share) => {
                 let x = tails(sc, &most, j);
@@ -722,7 +753,9 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
                 }
                 if j < tables.held {
                     work += coords(fold, point, sc, j, j + 1, tables.held);
+                    sc.sums.iter_mut().for_each(|v| v.iter_mut().for_each(|x| *x = 0.0));
                     work += sum_range(fold, tables, piece, sc, making, j, j + 1);
+                    work += lay(fold, &sc.sums, &padded, making, &point.grad_s, &sc.we, node);
                     j += 1;
                 } else {
                     beyond = true;
@@ -732,18 +765,7 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
             TermsRule::Exactly(_) => break most,
         }
     };
-    // D10.
-    work += lay(fold, &sc.sums, &padded, making, &point.grad_s, node);
-    work += weigh(&sc.we, node);
-    // The kinds' gradients' largest, on the node as laid (the values' are the aside's, the same numbers).
-    let most = {
-        let laid = kinds(fold, node);
-        let mut m = most;
-        for k in 0..KINDS {
-            m[k][1] = laid[k][1];
-        }
-        m
-    };
+    stage(7, &mut clock);
     // D11: the deviation (spec §4).
     let tail = tails(sc, &most, j);
     let interpolation = interpolation(fold, tables, piece, point, sc, j, &most, making);
@@ -773,6 +795,11 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     };
     let whole = shifted + tables.dropped + x_w + direct_tw;
     node.deviation = [tail[0] + interpolation[0] + whole, tail[1] + interpolation[1] + whole];
+    stage(8, &mut clock);
+    #[cfg(test)]
+    if KEEP_BEFORE_D12.with(|k| k.get()) {
+        BEFORE_D12.with(|b| *b.borrow_mut() = Some((node.clone(), most)));
+    }
     // D12.
     let n = node.dimension();
     for (a, &f) in fold.frame_diagonal.iter().enumerate().take(n) {
@@ -785,7 +812,9 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
         }
         _ => node.finish_decay(),
     };
-    node.work += work;
+    stage(9, &mut clock);
+    // The node's work is this sum (D12's decay, which also counts itself on the node, once).
+    node.work = work;
     Ok(Made { tail, shifted, interpolation, terms: j, beyond, piece, most })
 }
 

@@ -1,5 +1,5 @@
 use super::*;
-use crate::testing::{hand_blocks, hand_classes, hand_node, N};
+use crate::testing::{hand_blocks, hand_node, N};
 use hand::{full, Transfer};
 use motion_core::{expm_eig, Mat};
 use motion_model::riccati::Rates;
@@ -16,7 +16,7 @@ fn window_means_take_the_nodes_inside() {
     let read = |t: f64, v: f64| {
         (
             0usize,
-            Read { t, rows: vec![v], force: [0.0; 3], diffusion: [0.0; 3], rho: Mat::zeros(1, 1), populations: [0.0; motion_atom::GROUND], trace: 1.0 },
+            Read { t, rows: vec![v], force: [0.0; 3], diffusion: [0.0; 3], rho: Mat::zeros(1, 1), populations: [0.0; motion_atom::GROUND], trace: 1.0, round: 0.0 },
         )
     };
     let reads = vec![read(10.0, 1.0), read(11.0, 3.0), read(12.0, 100.0)];
@@ -28,11 +28,11 @@ fn window_means_take_the_nodes_inside() {
 /// The hand node's Site at time t on all its ground-like pairs (the reference's refinement on), static (no neighbours).
 fn hand_site(t: f64, dual: bool) -> Site {
     let (blocks, counts) = hand_blocks();
-    let classes = hand_classes();
-    let making = Making { blocks: &blocks, ground: Some(counts), classes: &classes, hbar_over_mass: 1.0 };
+    let shown: Vec<usize> = (0..N).collect();
+    let making = Making { blocks: &blocks, ground: Some(counts), hbar_over_mass: 1.0, p_states: &shown, q_states: &[] };
     let node = hand_node(t);
     let (rates, _) = Rates::of(&node, [0.0; 3], t);
-    Site::make(&node, None, &rates, None, &making, usize::MAX, false, dual).unwrap().0
+    Site::make(&node, None, &rates, None, &making, usize::MAX, false, dual, false).unwrap().0.expect("made")
 }
 
 /// The scout's ground block |0⟩⟨0|.
@@ -43,17 +43,19 @@ fn ground_zero() -> Vec<C64> {
 }
 
 #[test]
-fn the_hand_node_separates_and_the_start_lands_on_the_scouts_dressed_places() {
+fn the_hand_node_separates_and_the_start_lands_on_the_scouts_ground_block() {
     let mut s = hand_site(0.0, true);
     let Kind::Slow(sl) = &s.kind else { panic!("the hand node separates on its ground-like pairs") };
     // At rest without beats L̂̇ = 0: Ẋ = X¹ = 0.
     assert!(sl.x1.data.iter().chain(&sl.x_dot.data).all(|x| x.abs() < 1e-14));
-    let p = sl.p().to_vec();
-    let (w, _) = start::scout_on(&s, &ground_zero());
-    let (x, e_fibre, _) = start::enter(&mut s, &w, true).unwrap();
-    // σ = ρ̂_scout|_P exactly; the remainder's bound finite.
-    for (xi, &i) in x.iter().zip(&p) {
-        assert_eq!(*xi, w[i]);
+    let (x, e_fibre, _) = start::enter(&mut s, start::Target::Ground(&ground_zero()), site::V, true).unwrap();
+    // The lifted bare ground block is the scout's |0⟩⟨0| on what P represents; the rest is booked.
+    let Kind::Slow(sl) = &s.kind else { unreachable!() };
+    let (lifted, _) = full(&s, &x, Some(&sl.lift(site::V, 0.0, &mut Work::default())));
+    let (rho, _) = s.sector.unembed(&lifted);
+    assert!((rho[(0, 0)].re - 1.0).abs() < 1e-9 + e_fibre, "{:?} {e_fibre}", rho[(0, 0)]);
+    for g in 1..motion_atom::GROUND {
+        assert!(rho[(g, g)].abs() < 1e-9 + e_fibre);
     }
     assert!(e_fibre.is_finite() && e_fibre >= 0.0);
 }
@@ -63,9 +65,10 @@ fn the_value_variant_on_a_static_path_follows_the_exact_flow() {
     // A path at rest: every node the same; the slow block on its exact invariant manifold, so its rows follow
     // e^{L̂t} of the whole sector to the fold's booked error.
     let s = hand_site(0.0, false);
-    let Kind::Slow(sl) = &s.kind else { panic!("separated") };
-    let (w, _) = start::scout_on(&s, &ground_zero());
-    let mut x: Vec<C64> = sl.p().iter().map(|&i| w[i]).collect();
+    assert!(s.slow(), "separated");
+    let mut s = s;
+    let (mut x, _, _) = start::enter(&mut s, start::Target::Ground(&ground_zero()), site::V, false).unwrap();
+    let Kind::Slow(sl) = &s.kind else { unreachable!() };
     let (start_full, _) = full(&s, &x, Some(&sl.lift(site::V, 0.0, &mut Work::default())));
     let n: usize = s.eig.eig.blocks.iter().map(|b| b.len()).sum();
     let (b, _) = refill_landing(&s.sector, &s.eig, n);
@@ -99,9 +102,10 @@ fn the_variance_forms_equal_the_direct_variance() {
     // Var_ρ(y) = ¼·y†M·y + ½·Re(yᵀK·y) − (Re y·x)² against tr(H²ρ) − tr(Hρ)², H = (O_y + O_y†)/2, on the hand node's
     // slow block, a complex y and the start's state.
     let s = hand_site(0.0, false);
-    let Kind::Slow(sl) = &s.kind else { panic!("separated") };
-    let (w, _) = start::scout_on(&s, &ground_zero());
-    let x: Vec<C64> = sl.p().iter().map(|&i| w[i]).collect();
+    assert!(s.slow(), "separated");
+    let mut s = s;
+    let (x, _, _) = start::enter(&mut s, start::Target::Ground(&ground_zero()), site::V, false).unwrap();
+    let Kind::Slow(sl) = &s.kind else { unreachable!() };
     let (lifted, _) = full(&s, &x, Some(&sl.lift(site::V, 0.0, &mut Work::default())));
     let (rho, _) = s.sector.unembed(&lifted);
     let tr: f64 = (0..rho.rows).map(|i| rho[(i, i)].re).sum();
@@ -141,6 +145,7 @@ fn a_landing_on_the_slow_manifold_has_no_excess_photons() {
 #[test]
 fn memory_at_reads_the_node_folds_decay() {
     let (blocks, _) = hand_blocks();
-    let m = memory_at(hand_node(0.0), &blocks, &hand_classes(), 1.0);
+    let m = memory_at(&hand_node(0.0), &blocks, 1.0);
     assert!(m.is_finite() && m > 0.0, "{m}");
 }
+
