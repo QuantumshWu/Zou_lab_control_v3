@@ -236,13 +236,23 @@ pub(crate) fn fast_noise_on_step(
         source[a] = Mat { rows: lk.rows, cols: lk.cols, data: lk.data.iter().zip(&probe_slope[a].data).map(|(x, y)| *x + *y).collect() };
     }
     let unseparated = |e: motion_model::riccati::Unseparated| format!("the fast part's first order is unseparated ({:?})", e.what);
-    let (kdot, w2) = riccati::fast_noise(&mid.fold, &mid.dual, &source).map_err(unseparated)?;
-    let kdot: [Mat; 3] = std::array::from_fn(|a| kdot[a].0.clone());
-    let (first, w3) = riccati::fast_noise(&mid.fold, &mid.dual, &kdot).map_err(unseparated)?;
-    let k = std::array::from_fn(|a| {
+    // The source's functional once an axis (Ḟ with 𝓛̇†K, composed in the lab basis), K̇ kept on the places and the
+    // second closed form taken on them (judgement round 14: no round trip through the lab basis), K⁽¹⁾ to the lab once.
+    let mut f: [Vec<C64>; 3] = Default::default();
+    for (slot, o) in f.iter_mut().zip(&source) {
+        let (v, w) = riccati::functional(&mid.fold, o);
+        work += w.0;
+        *slot = v;
+    }
+    let (kdot, w2) = riccati::fast_noise_places(&mid.fold, &mid.dual, &f).map_err(unseparated)?;
+    let (first, w3) = riccati::fast_noise_places(&mid.fold, &mid.dual, &kdot).map_err(unseparated)?;
+    let mut k: [Herm; 3] = std::array::from_fn(|_| Herm(Mat::default()));
+    for (a, slot) in k.iter_mut().enumerate() {
+        let (h, w) = riccati::operator(&mid.fold, &first[a]);
+        work += w.0;
         let km = &mid.k[a].0;
-        Herm(Mat { rows: km.rows, cols: km.cols, data: km.data.iter().zip(&first[a].0.data).map(|(x, y)| *x + *y).collect() })
-    });
+        *slot = Herm(Mat { rows: km.rows, cols: km.cols, data: km.data.iter().zip(&h.0.data).map(|(x, y)| *x + *y).collect() });
+    }
     let white = if mid.slowest > 0.0 { (beat / mid.slowest).powi(2) } else { f64::INFINITY };
     Ok((k, (mid.map_error, white), Work(work + w2.0 + w3.0 + 10.0)))
 }
