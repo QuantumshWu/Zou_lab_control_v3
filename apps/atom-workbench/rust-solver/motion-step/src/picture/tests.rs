@@ -180,3 +180,43 @@ fn the_dense_output_s_quintic_holds_the_hop_within_its_bound() {
     }
     eprintln!("quintic: largest {largest:.3e}, bound {:.3e}", skip.bound * norm);
 }
+
+#[test]
+fn the_booking_is_continuous_across_the_route_boundary() {
+    // Spec §2 (judgement round 16): an off-diagonal coupling with a partner (followable) and a slope; its detuning Δ
+    // swept until the element's route turns, the boundary found by bisection to the round-off of Δ; the booked total
+    // (`Skip::bound`) on the two sides of the boundary agrees to the round-off of its size.
+    let tau = 0.6;
+    let booked = |delta: f64| -> (bool, f64) {
+        let g0 = Mat { rows: 2, cols: 2, data: vec![C64::ZERO, C64::ZERO, C64::ZERO, C64::new(delta, -0.05)] };
+        let mut up = Mat { rows: 2, cols: 2, data: vec![C64::ZERO; 4] };
+        up[(0, 1)] = C64::real(0.9);
+        let mut down = Mat { rows: 2, cols: 2, data: vec![C64::ZERO; 4] };
+        down[(1, 0)] = C64::real(0.9);
+        let mut slope_up = Mat { rows: 2, cols: 2, data: vec![C64::ZERO; 4] };
+        slope_up[(0, 1)] = C64::real(0.4);
+        let mut slope_down = Mat { rows: 2, cols: 2, data: vec![C64::ZERO; 4] };
+        slope_down[(1, 0)] = C64::real(0.4);
+        let terms = vec![
+            Term { coefficients: [Some(up), Some(slope_up), None], phase: C64::ONE, nu: 0.7, partner: Some(1) },
+            Term { coefficients: [Some(down), Some(slope_down), None], phase: C64::ONE, nu: -0.7, partner: Some(0) },
+        ];
+        let (picture, _) = Picture::new(&g0, &[vec![0, 1]], terms, tau).unwrap();
+        let (skip, _) = picture.begin(-0.5, 0.0, &[C64::new(0.8, 0.0), C64::new(0.0, 0.6)]);
+        (!skip.followed.is_empty(), skip.bound)
+    };
+    // Far detuned the coupling is followed, near resonance hopped.
+    let (mut lo, mut hi) = (0.5, 400.0);
+    assert!(!booked(lo).0 && booked(hi).0, "the sweep crosses the boundary");
+    while hi - lo > 4.0 * f64::EPSILON * hi {
+        let mid = 0.5 * (lo + hi);
+        if booked(mid).0 {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    let ((_, below), (_, above)) = (booked(lo), booked(hi));
+    eprintln!("boundary Δ {hi}: booked {below:.6e} hopped, {above:.6e} followed");
+    assert!((below - above).abs() <= 1e-12 * below.max(above), "{below:e} {above:e}");
+}
