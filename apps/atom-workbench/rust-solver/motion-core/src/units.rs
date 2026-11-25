@@ -50,6 +50,9 @@ pub const GROUP: usize = 8;
 pub const WALKS: usize = 4;
 /// The interval of the intermediate results. Source: the contract (the app's wait for a message times out at 120 s).
 pub const CHECKPOINT: Duration = Duration::from_secs(60);
+/// The random streams' seed (`random::Stream`). Source: the contract -- one request is reproduced bit for bit, so the
+/// seed is fixed (a request carries no seed).
+pub const SEED: u64 = 0;
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Physical constants (SI 2019: h, k_B and c exact) and the solver's conversions.
