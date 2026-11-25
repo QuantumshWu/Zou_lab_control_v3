@@ -90,8 +90,13 @@ pub(crate) struct TableScratch {
     terms: Vec<Term>,
     /// Per segment its sums `[ROWS][padded]`.
     sums: Vec<Vec<f64>>,
-    /// Per jump group W_g.
+    /// Per jump group W_g; per jump element W_e.
     weights: Vec<f64>,
+    we: Vec<f64>,
+    /// The values set aside for the kinds' largest before the lay (spec §8 D7, D11 `aside`): the generator's value slots
+    /// and the jump elements.
+    aside: Vec<C64>,
+    aside_jump: Vec<C64>,
 }
 
 /// Why a point is not read off the tables.
@@ -440,16 +445,62 @@ pub(crate) fn direct_into(fold: &FoldPlan, x: &[(C64, [C64; 3])], node: &mut Nod
     Work(COMPLEX * work as f64)
 }
 
-/// D10's W: every jump element times its W_e (spec 12 §5.10). Work: per element one x^{3/2} and three products.
-pub(crate) fn weigh(fold: &FoldPlan, point: &Point, node: &mut Node) -> Work {
+/// D10's W: every jump element times its W_e (spec 12 §5.10; `we` made once per node). Work: three products per
+/// element.
+pub(crate) fn weigh(we: &[f64], node: &mut Node) -> Work {
     for e in 0..node.jump.len() {
-        let w = fold.photon_weight_at(e, point);
+        let w = we[e];
         node.jump[e] = node.jump[e] * w;
         for i in 0..3 {
             node.jump_grad[e][i] = node.jump_grad[e][i] * w;
         }
     }
-    Work((16.0 + 8.0) * node.jump.len() as f64)
+    Work(8.0 * node.jump.len() as f64)
+}
+
+/// The kinds' largest values before the lay (spec §8 D7, D11): the node's values so far (directs) with the sums' values
+/// laid aside, the jumps weighed; the generator's over the places the tables and directs write. Work: per element
+/// written `MOVED` + 3.
+fn most_values(fold: &FoldPlan, sums: &[Vec<f64>], padded: &[usize], making: Making, node: &Node, sc_we: &[f64], aside: &mut Vec<C64>, aside_jump: &mut Vec<C64>) -> [[f64; 2]; KINDS] {
+    let values = node.slots() * node.dimension() * node.dimension();
+    aside.clear();
+    aside.extend_from_slice(&node.elements[..values]);
+    aside_jump.clear();
+    aside_jump.extend_from_slice(&node.jump);
+    let mut lift = 0.0f64;
+    for t in &fold.tables {
+        if t.target == TableTarget::Lift && !making.lift {
+            continue;
+        }
+        let (sum, pd) = (&sums[t.segment as usize], padded[t.segment as usize]);
+        for e in 0..(t.rows * t.cols) as usize {
+            let at = t.offset as usize + e;
+            let v = C64::new(sum[at], sum[pd + at]);
+            let place = t.place[e] as usize;
+            match t.target {
+                TableTarget::Generator => {
+                    aside[place] += v * 0.5;
+                    aside[t.conjugate_place[e] as usize] += v.conj() * 0.5;
+                }
+                TableTarget::Jump => aside_jump[place] += v,
+                TableTarget::Lift => lift = lift.max(v.abs()),
+            }
+        }
+    }
+    let mut most = [[0.0f64; 2]; KINDS];
+    for t in fold.tables.iter().filter(|t| t.target == TableTarget::Generator) {
+        for &p in &t.place {
+            most[0][0] = most[0][0].max(aside[p as usize].abs());
+        }
+    }
+    for d in fold.directs.iter().filter(|d| d.target == TableTarget::Generator) {
+        for &p in &d.places {
+            most[0][0] = most[0][0].max(aside[p as usize].abs());
+        }
+    }
+    most[1][0] = aside_jump.iter().zip(sc_we).map(|(v, w)| (*v * *w).abs()).fold(0.0, f64::max);
+    most[2][0] = lift;
+    most
 }
 
 /// The largest moduli per kind [value, gradient] at the node (spec §3.2, the s₂′ denominator): the generator's entries
@@ -544,9 +595,11 @@ fn interpolation(fold: &FoldPlan, tables: &Tables, piece: usize, point: &Point, 
 fn group_weights(fold: &FoldPlan, point: &Point, sc: &mut TableScratch) {
     sc.weights.clear();
     sc.weights.resize(fold.jump_groups as usize, 0.0);
+    sc.we.clear();
+    sc.we.extend((0..fold.jump_elements.len()).map(|e| fold.photon_weight_at(e, point)));
     for t in fold.tables.iter().filter(|t| t.target == TableTarget::Jump) {
         for &e in &t.place {
-            let w = fold.photon_weight_at(e as usize, point);
+            let w = sc.we[e as usize];
             let g = &mut sc.weights[t.group as usize];
             *g = g.max(w);
         }
@@ -611,11 +664,11 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     let padded: Vec<usize> = tables.segments.iter().map(|s| s.padded).collect();
     let row = tables.held + 2;
     // most₀: the values with the first term laid aside.
-    let most_with = |sc: &TableScratch, node: &Node| -> [[f64; 2]; KINDS] {
-        let mut aside = node.clone();
-        lay(fold, &sc.sums, &padded, making, &point.grad_s, &mut aside);
-        weigh(fold, point, &mut aside);
-        kinds(fold, &aside)
+    let most_with = |sc: &mut TableScratch, node: &Node| -> [[f64; 2]; KINDS] {
+        let (mut aside, mut aside_jump) = (std::mem::take(&mut sc.aside), std::mem::take(&mut sc.aside_jump));
+        let most = most_values(fold, &sc.sums, &padded, making, node, &sc.we, &mut aside, &mut aside_jump);
+        (sc.aside, sc.aside_jump) = (aside, aside_jump);
+        most
     };
     let most0 = most_with(sc, node);
     let tails = |sc: &TableScratch, most: &[[f64; 2]; KINDS], j: usize| -> [f64; 2] {
@@ -672,7 +725,16 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     };
     // D10.
     work += lay(fold, &sc.sums, &padded, making, &point.grad_s, node);
-    work += weigh(fold, point, node);
+    work += weigh(&sc.we, node);
+    // The kinds' gradients' largest, on the node as laid (the values' are the aside's, the same numbers).
+    let most = {
+        let laid = kinds(fold, node);
+        let mut m = most;
+        for k in 0..KINDS {
+            m[k][1] = laid[k][1];
+        }
+        m
+    };
     // D11: the deviation (spec §4).
     let tail = tails(sc, &most, j);
     let interpolation = interpolation(fold, tables, piece, point, sc, j, &most, making);
