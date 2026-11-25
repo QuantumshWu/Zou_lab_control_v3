@@ -10,6 +10,13 @@
 //!   pair (`pilot::pair`): the first `WALKS` trajectories of the scout (the first of each of the first groups) at τ₀
 //!   and 2τ₀ on the candidate, its own step τ*_P predicted from that pair and taken onto the ladder, and the same
 //!   trajectories run at τ*_P where it is another rung; the work per µs read there.
+//! - **A candidate's price at the first rung** (`first_rung_cost`; the prototype's `price(model, first)`,
+//!   `priced_with`): the walks' states at their stored states' times (`Runner::walked_states`, each weighed by the time
+//!   it stands for), each moved onto the candidate's P -- its place, momentum, time, jumps and survival law kept, its
+//!   internal state the ground state of its largest population -- and stepped once at the ladder's first rung
+//!   (`motion_step::probe_step`: the refused attempts' and the loss check's work in, the length the stretch covered);
+//!   a state's price its work over that length plus its jump power, the price the states' weighted mean; a state no
+//!   step is taken from priced zero, its weight the share returned beside the price (`Replays::price`).
 //! - **The floors**: T_sc from the scout's photons (`Outcome::photon_k2`/`jumps`) and the reported trap
 //!   (`looks::Scales`); the shortest temperature window's half width, π over the fastest lab-axis frequency.
 
@@ -22,14 +29,16 @@ use motion_atom::GROUND;
 use motion_core::units::WALKS;
 use motion_core::{Work, C64};
 use motion_model::Model;
-use motion_select::{Floors, WalkState, Walks};
-use motion_step::{Outcome, Trajectory};
+use motion_select::{Floors, Price, WalkState, Walks};
+use motion_step::{probe_step, Outcome, Probe, State, Trajectory};
 
 /// The walks of one set of runs: the model they ran on (their step is in their stored states) (spec intro).
 pub(crate) struct Replays<'a> {
     pub runner: &'a Runner<'a>,
     pub model: &'a Model,
     pub ladder: &'a Ladder,
+    /// The runs the walks are (the scout's, or the pilot's run level), whose states `first_rung_cost` prices from.
+    pub runs: &'a [(Trajectory, Outcome)],
 }
 
 impl Walks for Replays<'_> {
@@ -57,6 +66,82 @@ impl Walks for Replays<'_> {
         work += w;
         Ok((work_per_us(&at_own), work))
     }
+
+    fn first_rung_cost(&mut self, candidate: &Model, cap: f64) -> Result<Price, String> {
+        self.price(candidate, cap)
+    }
+}
+
+impl Replays<'_> {
+    /// A candidate's work a µs at the ladder's first rung and the share of the walked states no step is taken from
+    /// (the prototype's `priced_with`, solve.rs l.2733), against the cap `cap` (work a µs; ∞ for none): every walked
+    /// state weighed by the time it stands for; a state's price its stretch's work over the length it covered plus its
+    /// jump power, a state no step is taken from priced zero and counted in the share (its trajectory stops there,
+    /// unresolved, and works nothing on; the candidate's account books the share whole). The price is the weighted
+    /// mean, so it lies past the cap exactly when the weighted sum passes the budget cap × the states' whole dwell; each
+    /// probe has the cap's share of its own dwell, cap × its weight, as its work budget (`motion_step::probe_step`). The
+    /// states are priced in their order, a chunk of them at a time on every thread, and the pricing stops at the first
+    /// chunk a probe passes its budget at or the sum passes the whole budget at: `Price::Above` with the work spent so
+    /// far, else `Price::Below`. With cap = ∞ every state is priced. Err where no state
+    /// is walked. Work: the probes' counted work.
+    pub fn price(&self, candidate: &Model, cap: f64) -> Result<Price, String> {
+        use rayon::prelude::*;
+        let tau = self.ladder.rungs[self.ladder.first];
+        let own = candidate.retained() == self.model.retained();
+        let states = self.runner.walked_states(self.model, self.runs)?;
+        let dwell: f64 = states.iter().map(|(_, _, w)| w).sum();
+        if !(dwell > 0.0) {
+            return Err(format!("no walked state to price the candidate of {} states at {tau} µs", candidate.retained().states.len()));
+        }
+        let budget = cap * dwell;
+        let chunk = rayon::current_num_threads().max(1);
+        let (mut sum, mut refused, mut work) = (0.0, 0.0, Work::default());
+        for part in states.chunks(chunk) {
+            let priced: Vec<Option<Probe>> = part
+                .par_iter()
+                .map(|(trajectory, state, weight)| {
+                    let from = if own { state.clone() } else { onto(candidate, state)? };
+                    probe_step(candidate, &from, tau, self.runner.seed, *trajectory, self.runner.lattice, cap * weight).ok()
+                })
+                .collect();
+            let mut over = false;
+            for (p, (_, _, weight)) in priced.iter().zip(part) {
+                match p {
+                    Some(Probe::Priced { length, work: counted, jump_power }) if *length > 0.0 => {
+                        sum += (counted.0 / length + jump_power) * weight;
+                        work += *counted;
+                    }
+                    Some(Probe::OverBudget { spent }) => {
+                        work += *spent;
+                        over = true;
+                    }
+                    Some(Probe::Priced { work: counted, .. }) => {
+                        work += *counted;
+                        refused += weight;
+                    }
+                    None => refused += weight,
+                }
+            }
+            if over {
+                return Ok(Price::Above { work });
+            }
+            if sum > budget {
+                return Ok(Price::Above { work });
+            }
+        }
+        Ok(Price::Below { per_us: sum / dwell, share: refused / dwell, work })
+    }
+}
+
+/// A walked state on a candidate's P (the prototype's `priced_with`): its place, momentum, time, jumps and survival
+/// law as they are, its internal state the ground state of its largest population there (P holds every ground state).
+/// None where the candidate's P lacks it.
+fn onto(candidate: &Model, state: &State) -> Option<State> {
+    let g = (0..GROUND.min(state.psi.len())).max_by(|&a, &b| state.psi[a].norm_sqr().total_cmp(&state.psi[b].norm_sqr()))?;
+    let place = candidate.retained().states.iter().position(|&s| s == g)?;
+    let mut psi = vec![C64::ZERO; candidate.retained().states.len()];
+    psi[place] = C64::ONE;
+    Some(State { psi, ..state.clone() })
 }
 
 /// The ground block of ρ = ψψ† (ψ on P, its ground states first), GROUND × GROUND row-major, normalized to trace one.

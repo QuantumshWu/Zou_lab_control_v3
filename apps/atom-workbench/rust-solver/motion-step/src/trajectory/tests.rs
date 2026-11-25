@@ -227,7 +227,7 @@ fn a_probe_step_is_the_run_s_first_step() {
     let mut psi = vec![motion_core::C64::ZERO; model.retained().states.len()];
     psi[p] = motion_core::C64::ONE;
     let state = State { t: 0.0, r: t.start.r, kappa: t.start.kappa, psi, jumps: 0, log_norm: 0.0 };
-    let (length, work, power) = probe_step(&model, &state, 0.1, t.seed, t.start.trajectory, t.lattice).unwrap();
+    let Probe::Priced { length, work, jump_power: power } = probe_step(&model, &state, 0.1, t.seed, t.start.trajectory, t.lattice, f64::INFINITY).unwrap() else { panic!("priced") };
     assert_eq!(length, 0.1);
     assert!(work.0 > 0.0 && power >= 0.0 && power.is_finite());
     // Bit for bit the run's first step: a one-step run from the same state (no stop, no window, as the probe).
@@ -235,8 +235,15 @@ fn a_probe_step_is_the_run_s_first_step() {
     assert_eq!(one.steps, 1);
     assert_eq!(one.work, work);
     // The same inputs, the same price.
-    assert_eq!(probe_step(&model, &state, 0.1, t.seed, t.start.trajectory, t.lattice).unwrap(), (length, work, power));
+    let priced = Probe::Priced { length, work, jump_power: power };
+    assert_eq!(probe_step(&model, &state, 0.1, t.seed, t.start.trajectory, t.lattice, f64::INFINITY).unwrap(), priced);
+    // A budget the step stays within: the same, bit for bit.
+    assert_eq!(probe_step(&model, &state, 0.1, t.seed, t.start.trajectory, t.lattice, 2.0 * work.0).unwrap(), priced);
+    // A small one: stopped at it -- before the points where the laid panels would pass it, else at the point that
+    // passes it -- with far less than the whole step spent.
+    let Probe::OverBudget { spent } = probe_step(&model, &state, 0.1, t.seed, t.start.trajectory, t.lattice, 0.1 * work.0).unwrap() else { panic!("over") };
+    assert!(spent.0 > 0.0 && spent.0 < 0.2 * work.0, "{} of {}", spent.0, work.0);
     // The wrong P is refused.
     let short = State { psi: vec![motion_core::C64::ONE], ..state };
-    assert!(probe_step(&model, &short, 0.1, t.seed, t.start.trajectory, t.lattice).is_err());
+    assert!(probe_step(&model, &short, 0.1, t.seed, t.start.trajectory, t.lattice, f64::INFINITY).is_err());
 }

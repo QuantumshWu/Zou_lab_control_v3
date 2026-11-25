@@ -7,10 +7,11 @@
 //! along the path |δn| (n's slope to the next such node times the distance from the node to the drawn time) and the
 //! dual's k/k+1 error, carried to D alike.
 
-use super::frame::{slow, Base};
+use super::frame::{slow_with, Base};
 use super::lab;
 use super::Path;
 use crate::landing::Landing;
+use motion_model::riccati;
 use motion_core::units::SEED;
 use motion_core::{Mat, Purpose, Stream, Vec3, Work, C64};
 
@@ -28,6 +29,8 @@ pub(crate) struct Walk<'a> {
     /// The node's base at (t, r, κ) on the model (`frame::base`).
     pub make: Box<dyn Fn(f64, Vec3, Vec3) -> Result<(Base, Work), String> + 'a>,
     pub k: usize,
+    /// The path's count of maps (`frame::slow_with`).
+    pub maps: usize,
     pub nodes: Vec<NodeState>,
 }
 
@@ -35,7 +38,7 @@ pub(crate) struct Walk<'a> {
 /// separate or nothing scatters. Work: the node's, the landing's, counted.
 fn at(walk: &Walk<'_>, node: (f64, Vec3, Vec3), rho: &Mat) -> (Option<(f64, f64, Vec3)>, Work) {
     let Ok((b, mut work)) = (walk.make)(node.0, node.1, node.2) else { return (None, Work::default()) };
-    let (s, w) = slow(&b, walk.k);
+    let (s, w) = slow_with(&b, walk.k, Some(walk.maps));
     work += w;
     let Some(s) = s else { return (None, work) };
     let n = rho.rows;
@@ -60,8 +63,13 @@ fn at(walk: &Walk<'_>, node: (f64, Vec3, Vec3), rho: &Mat) -> (Option<(f64, f64,
     for x in landed.data.iter_mut() {
         *x = x.scale(1.0 / rate);
     }
-    let Some(full) = s.fold.full.as_ref() else { return (None, work) };
-    let Ok((l, w)) = Landing::at(&b.sector, full, &landed) else { return (None, work) };
+    let Some(mut full) = s.fold.full else { return (None, work) };
+    // The landing reads the fast fibre: the dual made here (PLAN_FINAL §3.7 落点).
+    match riccati::dual(&mut full) {
+        Ok(w) => work += w,
+        Err(_) => return (None, work),
+    }
+    let Ok((l, w)) = Landing::at(&b.sector, &full, &landed) else { return (None, work) };
     (Some((l.excess, l.error, kicks)), work + w)
 }
 

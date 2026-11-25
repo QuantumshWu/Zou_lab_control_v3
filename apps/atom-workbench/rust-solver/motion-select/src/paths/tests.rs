@@ -56,7 +56,7 @@ fn the_slow_block_separates_and_the_start_lands_on_the_scouts_ground_block() {
     let (s, _) = slow(&b, b.order.len());
     let s = s.expect("the hand node separates on its ground-like pairs");
     // At rest without beats L̂̇ = 0: Ẋ = X¹ = 0.
-    assert!(parts::max_abs(&s.x1) < 1e-14);
+    assert!(s.x1.data.iter().all(|x| x.abs() < 1e-14));
     let frame = Frame { base: b, slow: Some(s) };
     let (st, _) = start::start(&frame, &ground_zero()).unwrap();
     let (full, _) = advance::lift(&frame, &st.rho, Some(&advance::graph(frame.slow.as_ref().unwrap(), 0.0, false)));
@@ -74,9 +74,9 @@ fn the_walk_on_a_static_path_follows_the_exact_flow() {
     // e^{L̂t} of the whole sector to round-off.
     let nodes: Vec<(f64, Vec3, Vec3)> = (0..9).map(|k| (0.5 * k as f64, [0.0; 3], [0.0; 3])).collect();
     let make = |t: f64, _: Vec3, _: Vec3| Ok((hand_base(t), Work::default()));
-    let (frames, _) = frame::frames(&nodes, &make, usize::MAX, false).unwrap();
+    let (frames, _) = frame::frames(&nodes, &make, usize::MAX, false, None).unwrap();
     // Slimmed as made: no separated node keeps its d × d L̂̇ or its whole fold.
-    assert!(frames.iter().all(|f| f.base.l_dot.is_none() && f.slow.as_ref().is_some_and(|s| s.fold.full.is_none())));
+    assert!(frames.iter().skip(1).all(|f| f.slow.as_ref().is_some_and(|s| s.fold.full.is_none() && s.l_dot_ix.data.is_empty())));
     assert!(frames.iter().all(|f| f.slow.is_some()));
     let (st, _) = start::start(&frames[0], &ground_zero()).unwrap();
     let (walked, _) = walk(&frames, st.rho.clone(), 1, 1).unwrap();
@@ -90,13 +90,15 @@ fn the_walk_on_a_static_path_follows_the_exact_flow() {
         l[(i, i)] += *m;
     }
     let (e, _) = motion_core::eig(&l).unwrap();
+    let booked = frames.iter().filter_map(|f| f.slow.as_ref()).map(|s| s.fold.errors.map).fold(0.0, f64::max);
     for (k, read) in walked.reads.iter().enumerate() {
         let (u, _) = expm_eig(&e, read.t);
         let (x, _) = u.apply(&full0);
         let tr = parts::dot(&f0.base.functionals.trace, &x, &mut Work::default()).re;
         for s in 0..N {
             let want = parts::dot(&f0.base.functionals.rows[s], &x, &mut Work::default()).re / tr;
-            assert!((read.rows[1][s] - want).abs() < 1e-8, "node {k} row {s}: {} against {want}", read.rows[1][s]);
+            // To the fold's booked k/k+1 error (the maps stop by riccati's rule, not at round-off).
+            assert!((read.rows[1][s] - want).abs() < 1e-8 + booked, "node {k} row {s}: {} against {want} ({booked})", read.rows[1][s]);
         }
     }
     // The stride and the sub-steps change nothing on a frozen generator.
@@ -110,7 +112,8 @@ fn the_walk_on_a_static_path_follows_the_exact_flow() {
 fn a_landing_on_the_slow_manifold_has_no_excess_photons() {
     let b = hand_base(0.0);
     let (s, _) = slow(&b, b.order.len());
-    let s = s.unwrap();
+    let mut s = s.unwrap();
+    motion_model::riccati::dual(s.fold.full.as_mut().unwrap()).unwrap();
     let (full, _) = {
         let frame = Frame { base: hand_base(0.0), slow: Some(s.clone()) };
         let mut x = vec![C64::ZERO; s.p.len()];
@@ -128,11 +131,38 @@ fn a_landing_on_the_slow_manifold_has_no_excess_photons() {
 }
 
 #[test]
-fn a_graph_moved_to_its_own_frame_is_itself() {
+fn the_share_is_the_fourth_power_of_the_step_share_of_the_target() {
+    // s = √(1/5): s⁴ = 1/25 of 0.05.
+    assert!((share() - 0.05 / 25.0).abs() < 1e-15, "{}", share());
+}
+
+#[test]
+fn memory_at_reads_the_node_frames_fold() {
+    // The hand node: its frame's own fold on the cut, τ_mem finite (its slow block decays) and the same as `memory` on
+    // that fold.
+    let (blocks, counts) = hand_blocks();
+    let m = memory_at(hand_node(0.0), &blocks, &hand_classes(), 1.0);
+    let b = frame::base_of(hand_node(0.0), &blocks, Some(&counts), &hand_classes(), 1.0).unwrap().0;
+    let (s, _) = slow(&b, cut(&b.moduli, b.floor, b.gap));
+    let want = memory_of_generator(&s.unwrap().fold.lambda).0;
+    assert!(m.is_finite() && m > 0.0, "{m}");
+    assert_eq!(m, want);
+}
+
+#[test]
+fn the_first_maps_check_is_read_while_the_fold_stands() {
+    // Per shown row its functional on [0; ΔX̃] and ΔΛ = Λ_{k+1} − Λ_k, as `Fold::lambda_step` gives them column by column.
     let b = hand_base(0.0);
     let (s, _) = slow(&b, b.order.len());
     let s = s.unwrap();
-    let (z, _) = frame::transfer_graph(&b, &s, &s.fold.x, &b, &s).unwrap();
-    let gap = z.data.iter().zip(&s.fold.x.data).map(|(a, b)| (*a - *b).abs()).fold(0.0, f64::max);
-    assert!(gap < 1e-10, "{gap}");
+    let k = s.p.len();
+    assert_eq!((s.step_rows.rows, s.step_rows.cols), (b.functionals.rows.len(), k));
+    assert_eq!((s.step_lambda.rows, s.step_lambda.cols), (k, k));
+    let mut e = vec![C64::ZERO; k];
+    e[0] = C64::ONE;
+    let (col, _) = s.fold.full.as_ref().unwrap().lambda_step(&e);
+    for (i, v) in col.iter().enumerate() {
+        assert_eq!(*v, s.step_lambda[(i, 0)]);
+    }
+    assert!(s.memory > 0.0);
 }

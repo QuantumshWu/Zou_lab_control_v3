@@ -156,9 +156,19 @@ struct PathModel {
     windows: Vec<Option<WalkWindow>>,
     memory: f64,
     work: Work,
-    /// The slow set's size and the visited nodes (for the landings, `landed.rs`).
+    /// The slow set's size, the path's count of maps and the visited nodes (for the landings, `landed.rs`).
     k: usize,
+    maps: usize,
     states: Vec<landed::NodeState>,
+}
+
+/// The rows' share of a slow set's own accounts: s⁴ of the population target, s = `STEP_SHARE` (the prototype's
+/// `units::TOLERANCE`, s⁴·POPULATION_TARGET; its rate's MOTION_TOLERANCE, s⁴·TEMPERATURE_TARGET, has no reading here:
+/// the accounts the cut is judged on are the rows'). A value derived from the units' constants; motion-core's `units`
+/// is its home once it takes it.
+pub(crate) fn share() -> f64 {
+    use motion_core::units::{POPULATION_TARGET, STEP_SHARE};
+    STEP_SHARE.powi(4) * POPULATION_TARGET
 }
 
 /// Whether a read's time (an offset from the path's start) is inside a window.
@@ -205,9 +215,22 @@ fn path_model(paths: &Paths, path: &Path, model: &Model, reference: bool) -> Res
     }
     let mut k = majority(&cuts);
     let mut whole = false;
+    // The maps' rule (PLAN_FINAL l.364–365): one map past the closed first at every node; where the path's largest
+    // ratio -- q̂ = ‖X̃₂ − X̃₁‖/‖X̃₁‖ at one map, the last ratio of changes beyond -- is MAP_AGAIN or more, one map more
+    // at every node of the path, and so on.
+    let mut maps = 1;
     loop {
-        let (frames, w) = frame::frames(&path.nodes, &make, k, whole)?;
+        let (frames, w) = frame::frames(&path.nodes, &make, k, whole, Some(maps))?;
         work += w;
+        let ratio = frames
+            .iter()
+            .filter_map(|f| f.slow.as_ref())
+            .map(|s| if maps == 1 { s.fold.errors.q_hat } else { s.fold.errors.map_ratio })
+            .fold(0.0, f64::max);
+        if !whole && ratio >= motion_model::riccati::MAP_AGAIN && ratio.is_finite() {
+            maps += 1;
+            continue;
+        }
         // The start on the first separated node (spec §10); the whole sector starts at the first node.
         let first = frames.iter().position(|f| f.slow.is_some() || whole).unwrap_or(0);
         let frames: Vec<Frame> = frames.into_iter().skip(first).collect();
@@ -220,6 +243,7 @@ fn path_model(paths: &Paths, path: &Path, model: &Model, reference: bool) -> Res
         work += w;
         // e_ad's q̂ per window on this model's own readings (spec §7.4), not read within the lattice's round-off.
         let mut q_ad: f64 = 0.0;
+        let mut e_ad_booked: f64 = 0.0;
         for &win in &paths.windows {
             let lifted: Option<Vec<Vec<f64>>> = (0..3).map(|l| window_rows(&main.reads, path.start, win, l)).collect();
             let Some(z) = lifted else { continue };
@@ -227,26 +251,20 @@ fn path_model(paths: &Paths, path: &Path, model: &Model, reference: bool) -> Res
             let e_ad = row_gap(&z[2], &z[1]);
             let floor = motion_core::units::rounding(main.reads.len()) * z[1].iter().fold(0.0f64, |m, x| m.max(x.abs()));
             if a1 > floor || e_ad > floor {
-                q_ad = q_ad.max(if a1 > 0.0 { e_ad / a1 } else { f64::INFINITY });
+                let q = if a1 > 0.0 { e_ad / a1 } else { f64::INFINITY };
+                q_ad = q_ad.max(q);
+                e_ad_booked = e_ad_booked.max(if q < 1.0 { e_ad * (q / (1.0 - q)).max(1.0) } else { f64::INFINITY });
             }
         }
         // e_fold's q̂: the map's relative k/k+1 change, the path's largest (spec §7.4).
-        let q_fold = frames
-            .iter()
-            .filter_map(|f| f.slow.as_ref())
-            .map(|s| {
-                let x = parts::max_abs(&s.fold.x);
-                if x > 0.0 {
-                    s.fold.errors.map / x
-                } else {
-                    0.0
-                }
-            })
-            .fold(0.0, f64::max);
+        // e_fold's q̂: the first map's ‖X̃₂ − X̃₁‖/‖X̃₁‖, the path's largest (spec §7.4).
+        let q_fold = frames.iter().filter_map(|f| f.slow.as_ref()).map(|s| s.fold.errors.q_hat).fold(0.0, f64::max);
         // The per-node check is taken node by node (an unseparated node takes the whole sector, spec §5), so the
-        // stretch's check holds here; the shares of e_ad and e_fibre are the selection's (`select`), not read here.
+        // stretch's check holds here. The booked e_ad and the start's e_fibre against their share, the rows' `share`
+        // (PLAN_FINAL l.358 "它的记账不超过份额", l.389 "e_fibre 过份额时这条路径加大 P").
         if !whole {
-            match usable(true, q_fold, q_ad, true, true, k < most) {
+            let within = |x: f64| x <= share();
+            match usable(true, q_fold, q_ad, within(e_ad_booked), within(st.e_fibre), k < most) {
                 Usable::Use => {}
                 Usable::Grow => {
                     k += 1;
@@ -278,6 +296,7 @@ fn path_model(paths: &Paths, path: &Path, model: &Model, reference: bool) -> Res
         }
         let mut pm = summarize(paths, path, &frames, &main, &w2, &w4, &ws, &sw, st.e_fibre);
         pm.k = k;
+        pm.maps = maps;
         pm.states = main
             .visited
             .iter()
@@ -315,6 +334,7 @@ fn summarize(
         memory: 0.0,
         work: Work::default(),
         k: 0,
+        maps: 1,
         states: Vec::new(),
     };
     for (wi, &win) in paths.windows.iter().enumerate() {
@@ -323,9 +343,15 @@ fn summarize(
         pm.rows_2h.push(window_rows(&w2.reads, path.start, win, 2));
         pm.rows_4h.push(window_rows(&w4.reads, path.start, win, 2));
         pm.rows_sub.push(window_rows(&ws.reads, path.start, win, 2));
-        // e_fold: the map's k/k+1 error carried to the rows, and the solves' error times a₁ (spec §3.3, §7.4).
+        // e_fold = |D_k|·max(1, q̂/(1 − q̂)) (spec §7.4), q̂ the window's largest first-map ratio; |D_k| by the first
+        // map's check on the node's own state (PLAN_FINAL l.364): the rows' instantaneous change on [0; ΔX̃ρ_P] plus
+        // |r·ΔΛρ_P|·min(t, 1/ν_min), t the time from the path's start, 1/ν_min the node's τ_mem; plus the solves'
+        // error times a₁ (§3.3).
         let a1 = rows.as_ref().map(|r| row_gap(&r[1], &r[0])).unwrap_or(0.0);
         let mut e_fold: f64 = 0.0;
+        let mut d_k: f64 = 0.0;
+        let mut q_hat: f64 = 0.0;
+        let mut solves: f64 = 0.0;
         let mut ww = WalkWindow { window: wi, ..WalkWindow::default() };
         let mut count = 0.0;
         for (k, &i) in main.visited.iter().enumerate() {
@@ -334,8 +360,21 @@ fn summarize(
                 continue;
             }
             if let Some(s) = &frames[i].slow {
-                let fq = frames[i].base.functionals.rows.iter().map(|f| parts::norm1(&parts::take(f, &s.q))).fold(0.0, f64::max);
-                e_fold = e_fold.max(s.fold.errors.map * fq * parts::norm1(&main.states[k]) + s.solve_error * a1);
+                let x = &main.states[k];
+                let fun = &frames[i].base.functionals;
+                let mut w0 = Work::default();
+                let tr = parts::dot(&parts::slow_functional(&fun.trace, &s.p, &s.q, &advance::graph(s, 0.0, false), &mut w0), x, &mut w0).re;
+                let (dl, _) = s.step_lambda.apply(x);
+                let (inst, _) = s.step_rows.apply(x);
+                let span = (rd.t - path.start).min(s.memory);
+                let z = advance::graph(s, 0.0, false);
+                for (r, f) in fun.rows.iter().enumerate() {
+                    let rs = parts::slow_functional(f, &s.p, &s.q, &z, &mut w0);
+                    let state = parts::dot(&rs, &dl, &mut w0).abs() * span;
+                    d_k = d_k.max((inst[r].abs() + state) / tr.abs());
+                }
+                q_hat = q_hat.max(s.fold.errors.q_hat);
+                solves = solves.max(s.solve_error);
             }
             ww.energy += sw.energy[k];
             for a in 0..3 {
@@ -354,6 +393,7 @@ fn summarize(
             }
             count += 1.0;
         }
+        e_fold = e_fold.max(if q_hat < 1.0 { d_k * (q_hat / (1.0 - q_hat)).max(1.0) } else { f64::INFINITY } + solves * a1);
         pm.e_fold.push(e_fold);
         if count > 0.0 {
             ww.energy /= count;
@@ -452,7 +492,7 @@ pub(crate) fn combine(paths: &Paths, models: &[&Model], walks: Vec<ModelWalk>) -
                 .enumerate()
                 .map(|(m, (model, pm))| {
                     let make = move |t: f64, r: Vec3, kappa: Vec3| base(model, m == 0, t, r, kappa);
-                    landed::Walk { make: Box::new(make), k: pm.k, nodes: std::mem::take(&mut pm.states) }
+                    landed::Walk { make: Box::new(make), k: pm.k, maps: pm.maps, nodes: std::mem::take(&mut pm.states) }
                 })
                 .collect();
             let (d, w) = landed::diffusions(path, &paths.windows, &lw);
@@ -585,6 +625,22 @@ pub(crate) fn initial_memory(model: &Model, t: f64, r: Vec3, kappa: Vec3) -> (f6
     }
 }
 
+/// τ_mem at a node at hand, by the selection's own node frame (spec §6; the split's prior reads it at the structure
+/// point, `12_structure_fold.md` §6.4; the audit of 2026-11-25, item 26: one construction, not a second): the node's
+/// base on its blocks with the reference's ground refinement (each block's ground count, its node states below
+/// `GROUND`), the slow set by the cut (§4.3), its exact fold, `memory` on its Λ. Infinite where the node does not
+/// separate. Precondition: the node's states P ground first (the reference's at the structure point). Work: the
+/// node's frame and fold, not returned (the caller's prior counts none).
+pub fn memory_at(node: motion_model::Node, blocks: &[Vec<usize>], classes: &[motion_model::Class], hbar_over_mass: f64) -> f64 {
+    let ground: Vec<usize> = blocks.iter().map(|b| b.iter().filter(|&&i| i < motion_atom::GROUND).count()).collect();
+    let Ok((b, _)) = frame::base_of(node, blocks, Some(&ground), classes, hbar_over_mass) else { return f64::INFINITY };
+    let (s, _) = slow(&b, cut(&b.moduli, b.floor, b.gap));
+    match s {
+        Some(s) => memory_of_generator(&s.fold.lambda).0,
+        None => f64::INFINITY,
+    }
+}
+
 /// τ_mem = 1/(Λ's slowest nonzero decay rate), the trace mode removed (spec §6). Owner: "τ_mem", the one
 /// implementation. Precondition: `fold` a node's exact fold. Guarantee: finite and > 0 where Λ has a nonzero decay
 /// beside its trace mode (the eigenvalue of least modulus), else infinite. Work: one s-dimensional eigen-decomposition.
@@ -593,7 +649,7 @@ pub fn memory(fold: &Fold) -> (f64, Work) {
 }
 
 /// τ_mem of a slow generator Λ (s × s), `memory`'s body.
-fn memory_of_generator(lambda: &motion_core::Mat) -> (f64, Work) {
+pub(crate) fn memory_of_generator(lambda: &motion_core::Mat) -> (f64, Work) {
     let Ok((e, work)) = eig(lambda) else { return (f64::INFINITY, Work::default()) };
     let rates: Vec<f64> = e.values.iter().map(|l| -l.re).collect();
     let moduli: Vec<f64> = e.values.iter().map(|l| l.abs()).collect();

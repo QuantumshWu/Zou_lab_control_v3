@@ -6,7 +6,7 @@
 //!   each the half of the one above, so the companion level's step (twice the run level's) is a rung too and the run's
 //!   length a whole multiple of it, and every companion step end is a dyadic point of the run (the analysis times'
 //!   candidates, `15_stats.md` §5). The first level: the largest rung within the physical prior's step with itself and
-//!   its double inside the stability edge (`inside`: on the reference's first turn, ωτ < π, and `motion_step::stable`); the prior -- T's step error goes as (k·v_T·τ)², v_T
+//!   its double inside the stability edge (`motion_step::stable`); the prior -- T's step error goes as (k·v_T·τ)², v_T
 //!   the initial ensemble's thermal speed, k the light pattern's largest wave number left in the trajectory model's
 //!   Doppler frame -- takes `STEP_SHARE` of T's allowance (`setup.rs`). The ladder's bottom the last rung of at most
 //!   `MOST_STEPS` steps; still unstable there, the request is refused with its message.
@@ -74,11 +74,10 @@ pub(crate) fn ladder(length: f64, prior: f64, stability: &Stability) -> Result<L
     ladder_by(length, prior, &|tau| inside(tau, stability), stability.omega)
 }
 
-/// Whether a step is inside the stability edge (`14_step.md` §1, the old engine's `stable`): on the reference's first
-/// turn, ωτ < π, and `motion_step::stable` there. The test cos ωτ − (ω_k²τ²/2)·sin(ωτ)/(ωτ) > −1 is periodic in ωτ and
-/// passes again past its first edge; only the first stretch is inside it.
+/// Whether a step is inside the stability edge: `motion_step::stable`, the one test (`14_step.md` §1; it holds the
+/// reference's first turn, ωτ < π, as the old engine's `stable` did).
 pub(crate) fn inside(tau: f64, stability: &Stability) -> bool {
-    stability.omega * tau < std::f64::consts::PI && stable(tau, stability)
+    stable(tau, stability)
 }
 
 /// `ladder` on the edge's test given as a function and the trap's largest frequency ω (rad/µs): the count of pairs n

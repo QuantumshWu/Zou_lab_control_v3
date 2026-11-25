@@ -173,6 +173,9 @@ struct Run<'m> {
     next_stop: usize,
     /// The first step's jump power λ·w (`probe_step`).
     jump_power: Option<f64>,
+    /// The counted work the stretch may spend (`probe_step`; +∞ for a run), and whether it went past it.
+    budget: f64,
+    over: bool,
 }
 
 /// An empty window's sums.
@@ -257,13 +260,23 @@ impl<'m> Run<'m> {
         let edge = t1 + rounding(4) * t1.abs();
         let inside: Vec<f64> = stops[self.next_stop.min(stops.len())..].iter().copied().take_while(|&s| s <= edge).collect();
         let before = (self.state.clone(), self.brownian.branch.clone());
+        self.ctx.budget = self.budget - self.work;
         match (Step { tau: h }).attempt(&self.ctx, &mut self.state, &mut self.brownian, &inside) {
             Err(StepError::Failed(reason)) => Some(Fate::Failed { t: t0, reason }),
+            Err(StepError::OverBudget(spent)) => {
+                self.work += spent.0;
+                self.over = true;
+                Some(Fate::Failed { t: t0, reason: "over the budget of counted work".into() })
+            }
             Err(StepError::Refused(refused, spent)) => {
                 self.work += spent.0;
                 (self.state, self.brownian.branch) = before;
                 if 0.5 * h <= rounding(4) * t0.abs().max(h) {
                     return Some(Fate::Failed { t: t0, reason: format!("refused to the time's round-off: {}", refused.reason) });
+                }
+                if self.work > self.budget {
+                    self.over = true;
+                    return Some(Fate::Failed { t: t0, reason: "over the budget of counted work".into() });
                 }
                 self.advance(reads, stops, 0.5 * h).or_else(|| self.advance(reads, stops, 0.5 * h))
             }
@@ -311,6 +324,15 @@ impl<'m> Run<'m> {
     }
 }
 
+/// What a priced step gave (`probe_step`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Probe {
+    /// The stretch covered (µs), its counted work, the jump power λ·w (counted work a µs).
+    Priced { length: f64, work: Work, jump_power: f64 },
+    /// Past the budget: stopped there, with the work spent to it.
+    OverBudget { spent: Work },
+}
+
 /// One step of `model` from `state` at τ, priced (`18_solve.md` §3: a candidate's counted work a µs on the first
 /// rung, the prototype's `price`): the run's own stretch (`Run::advance`, the same `Step::attempt`, its refusals
 /// halved over the same τ, the refused attempts' work counted in, the loss checked), with the streams of (`seed`,
@@ -320,7 +342,11 @@ impl<'m> Run<'m> {
 /// work a µs): the stretch's first step's start state's hazard at its middle node times one jump's counted work there.
 /// Err where the model gives no number, the state is unresolved there, or the step is refused down to the time's
 /// round-off. Work: the stretch's.
-pub fn probe_step(model: &Model, state: &State, tau: f64, seed: u64, trajectory: u64, lattice: f64) -> Result<(f64, Work, f64), String> {
+/// `budget`: the counted work the probe may spend (+∞: none). Past it the stretch stops at once -- inside the panels'
+/// loops, and before any point is evaluated once the panels are laid if their points' work would pass it (the same counts
+/// the step keeps) -- and the probe returns `Probe::OverBudget` with the work spent. Within it, the result is the
+/// budgetless probe's, bit for bit.
+pub fn probe_step(model: &Model, state: &State, tau: f64, seed: u64, trajectory: u64, lattice: f64, budget: f64) -> Result<Probe, String> {
     let retained = &model.retained().states;
     if state.psi.len() != retained.len() {
         return Err(format!("the state has {} amplitudes, the model's P {}", state.psi.len(), retained.len()));
@@ -346,12 +372,17 @@ pub fn probe_step(model: &Model, state: &State, tau: f64, seed: u64, trajectory:
         tau,
         next_stop: 0,
         jump_power: None,
+        budget,
+        over: false,
     };
     let fate = run.advance(&Reads::default(), &[], tau);
+    if run.over {
+        return Ok(Probe::OverBudget { spent: Work(run.work) });
+    }
     let power = run.jump_power.unwrap_or(0.0);
     match fate {
-        None | Some(Fate::Held) => Ok((tau, Work(run.work), power)),
-        Some(Fate::Lost { t }) => Ok((t - state.t, Work(run.work), power)),
+        None | Some(Fate::Held) => Ok(Probe::Priced { length: tau, work: Work(run.work), jump_power: power }),
+        Some(Fate::Lost { t }) => Ok(Probe::Priced { length: t - state.t, work: Work(run.work), jump_power: power }),
         Some(Fate::Unresolved { t }) => Err(format!("unresolved at {t} µs")),
         Some(Fate::Failed { reason, .. }) => Err(reason),
     }
@@ -380,7 +411,7 @@ impl Trajectory {
                 (State { t: 0.0, r: self.start.r, kappa: self.start.kappa, psi, jumps: 0, log_norm: 0.0 }, (0, 0.0), 0)
             }
         };
-        Run { ctx, state, brownian, sums, readings: Vec::new(), deviation: (0.0, 0.0), fast_account: (0.0, 0.0), least_intensity: f64::INFINITY, work: 0.0, photons, steps, rows: Vec::new(), states: Vec::new(), tau, next_stop: 0, jump_power: None }
+        Run { ctx, state, brownian, sums, readings: Vec::new(), deviation: (0.0, 0.0), fast_account: (0.0, 0.0), least_intensity: f64::INFINITY, work: 0.0, photons, steps, rows: Vec::new(), states: Vec::new(), tau, next_stop: 0, jump_power: None, budget: f64::INFINITY, over: false }
     }
 
     /// The run to the end at the constant step τ, reading at `stops` (spec §9). Precondition: τ inside the stability
