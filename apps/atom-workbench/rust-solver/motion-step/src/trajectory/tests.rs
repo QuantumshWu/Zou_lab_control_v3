@@ -230,10 +230,12 @@ fn a_probe_step_is_the_run_s_first_step() {
     let (length, work, power) = probe_step(&model, &state, 0.1, t.seed, t.start.trajectory, t.lattice).unwrap();
     assert_eq!(length, 0.1);
     assert!(work.0 > 0.0 && power >= 0.0 && power.is_finite());
-    // The same step's work as the run's first step: a one-step run.
-    let one = Trajectory { end: 0.1, ..t.clone() }.run(&model, 0.1, &[0.1], &Reads::default());
+    // Bit for bit the run's first step: a one-step run from the same state (no stop, no window, as the probe).
+    let one = Trajectory { end: 0.1, ..t.clone() }.run(&model, 0.1, &[], &Reads::default());
     assert_eq!(one.steps, 1);
-    assert!((one.work.0 - work.0).abs() <= 0.5 * work.0, "{} {}", one.work.0, work.0);
+    assert_eq!(one.work, work);
+    // The same inputs, the same price.
+    assert_eq!(probe_step(&model, &state, 0.1, t.seed, t.start.trajectory, t.lattice).unwrap(), (length, work, power));
     // The wrong P is refused.
     let short = State { psi: vec![motion_core::C64::ONE], ..state };
     assert!(probe_step(&model, &short, 0.1, t.seed, t.start.trajectory, t.lattice).is_err());

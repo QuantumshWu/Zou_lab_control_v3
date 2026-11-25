@@ -171,6 +171,8 @@ struct Run<'m> {
     tau: f64,
     /// The index of the next stop to read.
     next_stop: usize,
+    /// The first step's jump power λ·w (`probe_step`).
+    jump_power: Option<f64>,
 }
 
 /// An empty window's sums.
@@ -267,6 +269,7 @@ impl<'m> Run<'m> {
             }
             Ok(stepped) => {
                 self.work += stepped.work.0;
+                self.jump_power.get_or_insert(stepped.hazard * stepped.jump_work);
                 self.deviation = (self.deviation.0 + stepped.deviation.0, self.deviation.1 + stepped.deviation.1);
                 self.fast_account = (self.fast_account.0 + stepped.fast_account.0, self.fast_account.1 + stepped.fast_account.1);
                 self.least_intensity = self.least_intensity.min(stepped.least_intensity);
@@ -309,13 +312,14 @@ impl<'m> Run<'m> {
 }
 
 /// One step of `model` from `state` at τ, priced (`18_solve.md` §3: a candidate's counted work a µs on the first
-/// rung, the prototype's `price`): the same `Step::attempt` the trajectories take, with the streams of (`seed`,
-/// `trajectory`) and the Brownian lattice `lattice`; a step the scheme refuses is halved, the refused attempts' work
-/// counted in. Precondition: `state.psi` on this model's P (normalized), V_ref's reference state its largest ground
-/// population. Returns the step length actually taken (µs), the counted work of every attempt, and the jump power
-/// λ·w (counted work a µs): the start state's hazard at the middle node times one jump's counted work there -- the
-/// jumps a step of a trajectory makes at that rate, whether or not this one makes one. Err where the model gives no
-/// number, the state is unresolved there, or the step is refused down to the time's round-off. Work: the attempts'.
+/// rung, the prototype's `price`): the run's own stretch (`Run::advance`, the same `Step::attempt`, its refusals
+/// halved over the same τ, the refused attempts' work counted in, the loss checked), with the streams of (`seed`,
+/// `trajectory`) and the Brownian lattice `lattice`. Precondition: `state.psi` on this model's P (normalized), V_ref's
+/// reference state its largest ground population. Guarantee: bit-equal to a run's first step from that state with that
+/// reference: the length the stretch covered (µs; τ, or to the loss), the counted work, and the jump power λ·w (counted
+/// work a µs): the stretch's first step's start state's hazard at its middle node times one jump's counted work there.
+/// Err where the model gives no number, the state is unresolved there, or the step is refused down to the time's
+/// round-off. Work: the stretch's.
 pub fn probe_step(model: &Model, state: &State, tau: f64, seed: u64, trajectory: u64, lattice: f64) -> Result<(f64, Work, f64), String> {
     let retained = &model.retained().states;
     if state.psi.len() != retained.len() {
@@ -325,23 +329,31 @@ pub fn probe_step(model: &Model, state: &State, tau: f64, seed: u64, trajectory:
         .filter(|&p| retained[p] < GROUND)
         .max_by(|&a, &b| state.psi[a].norm_sqr().total_cmp(&state.psi[b].norm_sqr()))
         .map_or(0, |p| retained[p]);
-    let ctx = Context::of(model, seed, trajectory, ground);
-    let mut brownian = Brownian::new(seed, trajectory, lattice);
-    let (mut h, mut spent) = (tau, 0.0);
-    loop {
-        let mut probe = state.clone();
-        match (Step { tau: h }).attempt(&ctx, &mut probe, &mut brownian, &[]) {
-            Ok(stepped) if stepped.unresolved => return Err(format!("unresolved at {} µs", state.t)),
-            Ok(stepped) => return Ok((h, Work(spent + stepped.work.0), stepped.hazard * stepped.jump_work)),
-            Err(StepError::Failed(reason)) => return Err(reason),
-            Err(StepError::Refused(refused, w)) => {
-                spent += w.0;
-                if 0.5 * h <= rounding(4) * state.t.abs().max(h) {
-                    return Err(format!("refused to the time's round-off: {}", refused.reason));
-                }
-                h *= 0.5;
-            }
-        }
+    let mut run = Run {
+        ctx: Context::of(model, seed, trajectory, ground),
+        state: state.clone(),
+        brownian: Brownian::new(seed, trajectory, lattice),
+        sums: Vec::new(),
+        readings: Vec::new(),
+        deviation: (0.0, 0.0),
+        fast_account: (0.0, 0.0),
+        least_intensity: f64::INFINITY,
+        work: 0.0,
+        photons: (0, 0.0),
+        steps: 0,
+        rows: Vec::new(),
+        states: Vec::new(),
+        tau,
+        next_stop: 0,
+        jump_power: None,
+    };
+    let fate = run.advance(&Reads::default(), &[], tau);
+    let power = run.jump_power.unwrap_or(0.0);
+    match fate {
+        None | Some(Fate::Held) => Ok((tau, Work(run.work), power)),
+        Some(Fate::Lost { t }) => Ok((t - state.t, Work(run.work), power)),
+        Some(Fate::Unresolved { t }) => Err(format!("unresolved at {t} µs")),
+        Some(Fate::Failed { reason, .. }) => Err(reason),
     }
 }
 
@@ -368,7 +380,7 @@ impl Trajectory {
                 (State { t: 0.0, r: self.start.r, kappa: self.start.kappa, psi, jumps: 0, log_norm: 0.0 }, (0, 0.0), 0)
             }
         };
-        Run { ctx, state, brownian, sums, readings: Vec::new(), deviation: (0.0, 0.0), fast_account: (0.0, 0.0), least_intensity: f64::INFINITY, work: 0.0, photons, steps, rows: Vec::new(), states: Vec::new(), tau, next_stop: 0 }
+        Run { ctx, state, brownian, sums, readings: Vec::new(), deviation: (0.0, 0.0), fast_account: (0.0, 0.0), least_intensity: f64::INFINITY, work: 0.0, photons, steps, rows: Vec::new(), states: Vec::new(), tau, next_stop: 0, jump_power: None }
     }
 
     /// The run to the end at the constant step τ, reading at `stops` (spec §9). Precondition: τ inside the stability
