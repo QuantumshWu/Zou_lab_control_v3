@@ -1,0 +1,133 @@
+use super::*;
+use motion_core::Mat;
+
+#[test]
+fn memory_drops_the_trace_mode_and_reads_the_slowest_decay() {
+    // Eigenvalues 0 (the trace mode), −0.5, −2: τ_mem = 2.
+    assert_eq!(memory_of(&[0.0, 0.5, 2.0], &[0.0, 0.5, 2.0]), 2.0);
+    // Only the trace mode: infinite.
+    assert!(memory_of(&[1e-18], &[1e-18]).is_infinite());
+}
+
+#[test]
+fn memory_reads_the_generators_eigenvalues() {
+    let lambda = Mat { rows: 2, cols: 2, data: vec![C64::ZERO, C64::new(0.25, 0.0), C64::ZERO, C64::new(-0.25, 0.0)] };
+    let (m, _) = memory_of_generator(&lambda);
+    assert!((m - 4.0).abs() < 1e-12, "{m}");
+}
+
+#[test]
+fn window_means_take_the_nodes_inside() {
+    let read = |t: f64, v: f64| NodeRead {
+        t,
+        rows: [vec![v], vec![v + 1.0], vec![v + 2.0]],
+        force: [0.0; 3],
+        diffusion: [0.0; 3],
+        rho: Mat::zeros(1, 1),
+        populations: [0.0; motion_atom::GROUND],
+    };
+    let reads = vec![read(10.0, 1.0), read(11.0, 3.0), read(12.0, 100.0)];
+    assert_eq!(window_rows(&reads, 10.0, (0.0, 1.0), 1), Some(vec![3.0]));
+    assert_eq!(window_rows(&reads, 10.0, (5.0, 6.0), 0), None);
+    assert_eq!(row_gap(&[1.0, 2.0], &[1.5, 0.0]), 2.0);
+}
+
+use crate::testing::{hand_blocks, hand_classes, hand_node, N};
+use motion_core::expm_eig;
+
+/// The hand node's base at time t (the reference's refinement on).
+fn hand_base(t: f64) -> frame::Base {
+    let (blocks, counts) = hand_blocks();
+    frame::base_of(hand_node(t), &blocks, Some(&counts), &hand_classes(), 1.0).unwrap().0
+}
+
+/// The scout's ground block |0⟩⟨0|.
+fn ground_zero() -> Vec<C64> {
+    let mut g = vec![C64::ZERO; motion_atom::GROUND * motion_atom::GROUND];
+    g[0] = C64::ONE;
+    g
+}
+
+#[test]
+fn the_slow_block_separates_and_the_start_lands_on_the_scouts_ground_block() {
+    let b = hand_base(0.0);
+    let k = cut(&b.moduli, b.floor, b.gap);
+    assert!(k >= b.floor);
+    let (s, _) = slow(&b, b.order.len());
+    let s = s.expect("the hand node separates on its ground-like pairs");
+    // At rest without beats L̂̇ = 0: Ẋ = X¹ = 0.
+    assert!(parts::max_abs(&s.x1) < 1e-14);
+    let frame = Frame { base: b, slow: Some(s) };
+    let (st, _) = start::start(&frame, &ground_zero()).unwrap();
+    let (full, _) = advance::lift(&frame, &st.rho, Some(&advance::graph(frame.slow.as_ref().unwrap(), 0.0, false)));
+    let (rho, _) = frame.base.sector.unembed(&full);
+    let tr: f64 = (0..N).map(|i| rho[(i, i)].re).sum();
+    assert!((rho[(0, 0)].re / tr - 1.0).abs() < 1e-9 || st.e_fibre > 0.0, "the start's ground block {:?}", rho[(0, 0)]);
+    for g in 1..motion_atom::GROUND {
+        assert!((rho[(g, g)].re / tr).abs() < 1e-9 + st.e_fibre);
+    }
+}
+
+#[test]
+fn the_walk_on_a_static_path_follows_the_exact_flow() {
+    // A path at rest: every node the same; the slow block on its exact invariant manifold, so its rows follow
+    // e^{L̂t} of the whole sector to round-off.
+    let bases: Vec<frame::Base> = (0..9).map(|k| hand_base(0.5 * k as f64)).collect();
+    let (frames, _) = frames_at(bases, usize::MAX, false);
+    assert!(frames.iter().all(|f| f.slow.is_some()));
+    let (st, _) = start::start(&frames[0], &ground_zero()).unwrap();
+    let (walked, _) = walk(&frames, st.rho.clone(), 1, 1).unwrap();
+    let f0 = &frames[0];
+    let (full0, _) = advance::lift(f0, &st.rho, Some(&advance::graph(f0.slow.as_ref().unwrap(), 0.0, false)));
+    let sector = &f0.base.sector;
+    let (mut l, _) = Mat::mul(&sector.b, &sector.c);
+    for (i, m) in sector.mu.iter().enumerate() {
+        l[(i, i)] += *m;
+    }
+    let (e, _) = motion_core::eig(&l).unwrap();
+    for (k, read) in walked.reads.iter().enumerate() {
+        let (u, _) = expm_eig(&e, read.t);
+        let (x, _) = u.apply(&full0);
+        let tr = parts::dot(&f0.base.functionals.trace, &x, &mut Work::default()).re;
+        for s in 0..N {
+            let want = parts::dot(&f0.base.functionals.rows[s], &x, &mut Work::default()).re / tr;
+            assert!((read.rows[1][s] - want).abs() < 1e-8, "node {k} row {s}: {} against {want}", read.rows[1][s]);
+        }
+    }
+    // The stride and the sub-steps change nothing on a frozen generator.
+    let (w2, _) = walk(&frames, st.rho.clone(), 2, 2).unwrap();
+    for (a, b) in w2.reads.iter().zip(walked.reads.iter().step_by(2)) {
+        assert!(row_gap(&a.rows[1], &b.rows[1]) < 1e-9);
+    }
+}
+
+#[test]
+fn a_landing_on_the_slow_manifold_has_no_excess_photons() {
+    let b = hand_base(0.0);
+    let (s, _) = slow(&b, b.order.len());
+    let s = s.unwrap();
+    let (full, _) = {
+        let frame = Frame { base: hand_base(0.0), slow: Some(s.clone()) };
+        let mut x = vec![C64::ZERO; s.p.len()];
+        x[0] = C64::ONE;
+        advance::lift(&frame, &x, Some(&s.fold.x))
+    };
+    let (rho, _) = b.sector.unembed(&full);
+    let (l, _) = crate::Landing::at(&b.sector, &s.fold, &rho).unwrap();
+    assert!(l.excess.abs() < 1e-10, "{l:?}");
+    // A landing on a bare ground state is off the manifold: its excess photons are read (finite, signed).
+    let mut bare = Mat::zeros(N, N);
+    bare[(0, 0)] = C64::ONE;
+    let (l, _) = crate::Landing::at(&b.sector, &s.fold, &bare).unwrap();
+    assert!(l.excess.is_finite() && l.error >= 0.0);
+}
+
+#[test]
+fn a_graph_moved_to_its_own_frame_is_itself() {
+    let b = hand_base(0.0);
+    let (s, _) = slow(&b, b.order.len());
+    let s = s.unwrap();
+    let (z, _) = frame::transfer_graph(&b, &s, &s.fold.x, &b, &s).unwrap();
+    let gap = z.data.iter().zip(&s.fold.x.data).map(|(a, b)| (*a - *b).abs()).fold(0.0, f64::max);
+    assert!(gap < 1e-10, "{gap}");
+}
