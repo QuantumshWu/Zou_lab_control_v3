@@ -39,6 +39,8 @@ pub struct Refused {
 pub(crate) enum StepError {
     /// Refused, with the work the attempt spent before the refusal.
     Refused(Refused, Work),
+    /// Past the caller's budget of counted work (`probe_step`), with the work spent to there.
+    OverBudget(Work),
     Failed(String),
 }
 
@@ -157,6 +159,9 @@ pub(crate) struct Context<'m> {
     pub explicit: bool,
     pub seed: u64,
     pub trajectory: u64,
+    /// The counted work an attempt may spend (`probe_step`'s budget less what the stretch spent; +∞ for a run): past it
+    /// the attempt stops at once, `StepError::OverBudget`.
+    pub budget: f64,
 }
 
 impl<'m> Context<'m> {
@@ -191,6 +196,7 @@ impl<'m> Context<'m> {
             explicit: model.is_explicit(),
             seed,
             trajectory,
+            budget: f64::INFINITY,
         }
     }
 
@@ -300,6 +306,10 @@ impl Step {
         let (half, t0) = (0.5 * tau, state.t);
         let tm = t0 + half;
         let refuse = |reason: String, spent: f64| StepError::Refused(Refused { t: t0, reason }, Work(spent));
+        // The caller's budget (`probe_step`): past it the attempt stops at once; the law's own panels flag it.
+        let budget = ctx.budget;
+        let over = std::cell::Cell::new(false);
+        let past = |spent: f64| StepError::OverBudget(Work(spent));
         let (r_start, kappa_start) = (state.r, state.kappa);
         let mut work = 0.0;
         // A: the reference and the half flow.
@@ -453,6 +463,10 @@ impl Step {
                 // The law from `from` (its value `start` there) to u by its own panels, and the norm's guess.
                 let law_from = |from: f64, start: f64, u: f64| -> (f64, f64, Work) {
                     let (panels, w0) = lay(from, u, tau, bandwidth, DEGREE, point_work);
+                    if panels.count() as f64 * point_work > budget {
+                        over.set(true);
+                        return (f64::NEG_INFINITY, 1.0, w0);
+                    }
                     let (points, w1) = panels.nodes();
                     let mut value = start;
                     let mut c = w0.0 + w1.0;
@@ -487,6 +501,13 @@ impl Step {
                     work += w.0;
                     let (panels, w) = lay(s_a, hi, tau, bandwidth, DEGREE, point_work);
                     work += w.0;
+                    let planned = match &chosen {
+                        Some(c) => (c.panels * c.points) as f64 * (point_work + (c.groups.len() * c.groups.len()) as f64 * pair_work),
+                        None => panels.count() as f64 * point_work,
+                    };
+                    if work + planned > budget {
+                        return Err(past(work));
+                    }
                     let ends: Vec<f64> = match &chosen {
                         Some(c) => (1..=c.panels).map(|p| if p == c.panels { hi } else { s_a + (hi - s_a) * p as f64 / c.panels as f64 }).collect(),
                         None => panels.ends.clone(),
@@ -503,6 +524,9 @@ impl Step {
                             None => {
                                 let m = points.len() / panels.ends.len();
                                 for &(s, wt) in &points[k..k + m] {
+                                    if work > budget {
+                                        return Err(past(work));
+                                    }
                                     let (x, w) = picture.state_at(&skip, s);
                                     work += w.0 + part.add(wt * tau, &lag(s), &phases(s), &x).0 + hazard_work;
                                     law -= wt * tau * hazard(&x, s);
@@ -528,6 +552,9 @@ impl Step {
                                     }
                                 }
                                 for (i, &t) in rule.nodes.iter().enumerate() {
+                                    if work > budget {
+                                        return Err(past(work));
+                                    }
                                     let s = centre + h * t;
                                     let (z, w) = picture.eigen_at(&skip, s);
                                     work += w.0;
@@ -575,6 +602,9 @@ impl Step {
                         let (root, w) = find(at, panel_end, log_threshold, &mut |u| law_from(at, start, u), &mut |_| (f64::NEG_INFINITY, Work(0.0)));
                         drop(_pj);
                         work += w.0;
+                        if over.get() {
+                            return Err(past(work));
+                        }
                         found = root;
                         end = root.map_or(panel_end, |j| j.u);
                         break;
@@ -584,11 +614,17 @@ impl Step {
                     let (root, w) = find(s_a, hi, log_threshold, &mut |u| law_from(s_a, law_a, u), &mut |u| log_norm(u));
                     drop(_pj);
                     work += w.0;
+                    if over.get() {
+                        return Err(past(work));
+                    }
                     found = root;
                     end = root.map_or(hi, |j| j.u);
                 }
                 if from < end {
                     let (panels, w) = lay(from, end, tau, bandwidth, DEGREE, point_work);
+                    if work + panels.count() as f64 * point_work > budget {
+                        return Err(past(work + w.0));
+                    }
                     let (points, w1) = panels.nodes();
                     work += w.0 + w1.0;
                     for (s, wt) in points {
@@ -608,6 +644,9 @@ impl Step {
                     let mut law = law_start;
                     if s > s_a {
                         let (panels, w0) = lay(s_a, s, tau, bandwidth, DEGREE, point_work);
+                        if work + panels.count() as f64 * point_work > budget {
+                            return Err(past(work + w0.0));
+                        }
                         let (points, w1) = panels.nodes();
                         work += w0.0 + w1.0;
                         for (u, wt) in points {

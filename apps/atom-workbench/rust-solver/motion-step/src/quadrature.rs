@@ -147,6 +147,11 @@ pub(crate) fn lay(a: f64, b: f64, tau: f64, bandwidth: f64, degree: usize, point
 }
 
 impl Panels {
+    /// The points the panels hold. Work: none counted.
+    pub fn count(&self) -> usize {
+        self.points.iter().sum()
+    }
+
     /// The panels' points and weights as step fractions: ∫ f ds ≈ Σ w_k f(s_k), ascending in s. Guarantee: the rules
     /// of `gauss_legendre`, mapped to each panel. Work: 3 per point.
     pub fn nodes(&self) -> (Vec<(f64, f64)>, Work) {
