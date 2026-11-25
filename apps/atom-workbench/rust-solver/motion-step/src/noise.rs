@@ -123,7 +123,7 @@ pub(crate) fn composed(parts: &[C64], phases: &[C64], n: usize) -> (Mat, Work) {
 }
 
 /// F_tot on a node at its slots' phases (n × n per lab axis): the node's `Probes::force` composed (`composed`).
-/// Precondition: the node made with `Making { probes: true }`. Work: 3 `composed`.
+/// Precondition: the node made with `Making { probes: motion_model::Probing::FORCE }` (or a set with the force). Work: 3 `composed`.
 pub(crate) fn total_force(node: &Node, phases: &[C64]) -> Result<([Mat; 3], Work), String> {
     let probes = node.probes().ok_or("the node was made without its probes")?;
     let n = node.dimension();
