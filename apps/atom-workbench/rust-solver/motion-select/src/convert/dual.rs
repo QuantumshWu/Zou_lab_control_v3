@@ -1,0 +1,228 @@
+//! The loss by the first-order dual (spec `17_select.md` §2.2, steps 2–4) 【R6 C.2】: on the bins' centres the
+//! tridiagonal 𝒜 = μ(E)∂_E + D(E)∂²_E (non-uniform second differences, a reflecting bottom ∂_Eu = 0, an absorbing
+//! node at E_esc where u = 1); u(E, τ) = P_E(lost within τ) by Crank–Nicolson from u(·, 0) = 0 on the readings' time
+//! lattice; then δL(t) = E_paths ∫₀^{min(t, T_L)} [δμ(E_s)·∂_Eu(E_s, t − s) + δD(E_s)·∂²_Eu(E_s, t − s)] ds along
+//! every walk, the strata's weights.
+
+use super::pool::{at, Bin};
+use motion_core::{Lu, Mat, C64};
+
+/// u, ∂_Eu, ∂²_Eu on the nodes (the bins' centres; the escape node's u = 1 held apart) at every τ of the lattice.
+pub(crate) struct Backward {
+    pub nodes: Vec<f64>,
+    pub escape: f64,
+    pub step: f64,
+    /// [τ index][node].
+    pub u: Vec<Vec<f64>>,
+    pub du: Vec<Vec<f64>>,
+    pub d2u: Vec<Vec<f64>>,
+}
+
+/// The stencils of node i: (∂_E, ∂²_E) weights on (u_{i−1}, u_i, u_{i+1}), the bottom by its ghost (∂_Eu = 0).
+fn stencil(nodes: &[f64], escape: f64, i: usize) -> ([f64; 3], [f64; 3]) {
+    let right = if i + 1 < nodes.len() { nodes[i + 1] } else { escape };
+    let hp = right - nodes[i];
+    if i == 0 {
+        // u_{−1} = u_1 at the mirror: ∂u = 0, ∂²u = 2(u_1 − u_0)/h².
+        return ([0.0, 0.0, 0.0], [0.0, -2.0 / (hp * hp), 2.0 / (hp * hp)]);
+    }
+    let hm = nodes[i] - nodes[i - 1];
+    let s = hm + hp;
+    ([-hp / (hm * s), (hp - hm) / (hm * hp), hm / (hp * s)], [2.0 / (hm * s), -2.0 / (hm * hp), 2.0 / (hp * s)])
+}
+
+/// The backward equation on the bins to the time `length` at the lattice step `step` (spec §2.2 steps 2–3).
+/// Precondition: bins' centres ascending below `escape`; step > 0. Guarantee: Crank–Nicolson, second order in τ.
+pub(crate) fn backward(bins: &[Bin], escape: f64, length: f64, step: f64) -> Result<Backward, String> {
+    let nodes: Vec<f64> = bins.iter().map(|b| b.energy).filter(|&e| e < escape).collect();
+    let n = nodes.len();
+    if n == 0 {
+        return Err("no energy below the escape value".into());
+    }
+    let mu: Vec<f64> = bins.iter().filter(|b| b.energy < escape).map(|b| b.mu).collect();
+    let dd: Vec<f64> = bins.iter().filter(|b| b.energy < escape).map(|b| b.diffusion).collect();
+    // 𝒜 (n × n) and the escape node's column (the boundary's source).
+    let mut a = vec![[0.0f64; 3]; n];
+    let mut source = vec![0.0; n];
+    for i in 0..n {
+        let (d1, d2) = stencil(&nodes, escape, i);
+        let row = [0, 1, 2].map(|k| mu[i] * d1[k] + dd[i] * d2[k]);
+        a[i] = row;
+        if i + 1 == n {
+            source[i] = row[2];
+        }
+    }
+    let at_ = |m: &mut Mat, i: usize, j: usize, x: f64| m[(i, j)] += C64::real(x);
+    let mut left = Mat::identity(n);
+    for i in 0..n {
+        if i > 0 {
+            at_(&mut left, i, i - 1, -0.5 * step * a[i][0]);
+        }
+        at_(&mut left, i, i, -0.5 * step * a[i][1]);
+        if i + 1 < n {
+            at_(&mut left, i, i + 1, -0.5 * step * a[i][2]);
+        }
+    }
+    let (lu, _) = Lu::factor(&left).map_err(|_| "the backward equation's step is singular".to_string())?;
+    let steps = (length / step).ceil() as usize;
+    let derivatives = |u: &[f64]| -> (Vec<f64>, Vec<f64>) {
+        let get = |j: isize| -> f64 {
+            if j < 0 {
+                u[1.min(n - 1)]
+            } else if j as usize >= n {
+                1.0
+            } else {
+                u[j as usize]
+            }
+        };
+        let mut d1 = vec![0.0; n];
+        let mut d2 = vec![0.0; n];
+        for i in 0..n {
+            let (s1, s2) = stencil(&nodes, escape, i);
+            let v = [get(i as isize - 1), get(i as isize), get(i as isize + 1)];
+            d1[i] = s1.iter().zip(&v).map(|(s, x)| s * x).sum();
+            d2[i] = s2.iter().zip(&v).map(|(s, x)| s * x).sum();
+        }
+        (d1, d2)
+    };
+    let mut u = vec![0.0; n];
+    let (mut us, mut d1s, mut d2s) = (Vec::with_capacity(steps + 1), Vec::with_capacity(steps + 1), Vec::with_capacity(steps + 1));
+    let (d1, d2) = derivatives(&u);
+    us.push(u.clone());
+    d1s.push(d1);
+    d2s.push(d2);
+    for _ in 0..steps {
+        let mut rhs = Mat::zeros(n, 1);
+        for i in 0..n {
+            let mut x = u[i] + 0.5 * step * a[i][1] * u[i] + step * source[i];
+            if i > 0 {
+                x += 0.5 * step * a[i][0] * u[i - 1];
+            }
+            if i + 1 < n {
+                x += 0.5 * step * a[i][2] * u[i + 1];
+            }
+            rhs[(i, 0)] = C64::real(x);
+        }
+        let (next, _) = lu.solve(&rhs);
+        u = next.data.iter().map(|c| c.re).collect();
+        let (d1, d2) = derivatives(&u);
+        us.push(u.clone());
+        d1s.push(d1);
+        d2s.push(d2);
+    }
+    Ok(Backward { nodes, escape, step, u: us, du: d1s, d2u: d2s })
+}
+
+impl Backward {
+    /// A node quantity at (E, τ): linear in E between the nodes (held below the first; above the escape value u = 1
+    /// and its derivatives zero), linear in τ between the lattice's times (held beyond its end).
+    fn value(&self, which: &[Vec<f64>], escape_value: f64, e: f64, tau: f64) -> f64 {
+        if e >= self.escape {
+            return escape_value;
+        }
+        let k = (tau / self.step).max(0.0);
+        let k0 = (k.floor() as usize).min(which.len() - 1);
+        let k1 = (k0 + 1).min(which.len() - 1);
+        let s = (k - k0 as f64).clamp(0.0, 1.0);
+        let in_e = |row: &[f64]| -> f64 {
+            match self.nodes.iter().position(|&x| x >= e) {
+                Some(0) => row[0],
+                Some(i) => {
+                    let t = (e - self.nodes[i - 1]) / (self.nodes[i] - self.nodes[i - 1]);
+                    row[i - 1] + t * (row[i] - row[i - 1])
+                }
+                None => {
+                    // Between the last node and the escape node.
+                    let i = self.nodes.len() - 1;
+                    let t = (e - self.nodes[i]) / (self.escape - self.nodes[i]);
+                    row[i] + t * (escape_value - row[i])
+                }
+            }
+        };
+        (1.0 - s) * in_e(&which[k0]) + s * in_e(&which[k1])
+    }
+    pub(crate) fn u(&self, e: f64, tau: f64) -> f64 {
+        self.value(&self.u, 1.0, e, tau)
+    }
+    pub(crate) fn du(&self, e: f64, tau: f64) -> f64 {
+        let last = self.du.last().and_then(|r| r.last()).copied().unwrap_or(0.0);
+        self.value(&self.du, if e >= self.escape { 0.0 } else { last }, e, tau)
+    }
+    pub(crate) fn d2u(&self, e: f64, tau: f64) -> f64 {
+        let last = self.d2u.last().and_then(|r| r.last()).copied().unwrap_or(0.0);
+        self.value(&self.d2u, if e >= self.escape { 0.0 } else { last }, e, tau)
+    }
+}
+
+/// One walk as the dual reads it: its weight, its history (t µs, E rad/µs) and its loss time.
+pub(crate) struct Walk<'a> {
+    pub weight: f64,
+    pub history: &'a [(f64, f64, [f64; 3])],
+    pub lost_at: Option<f64>,
+}
+
+/// δL(t) for each output (spec §2.2 step 4): along each walk the history's readings before min(t, T_L), each over
+/// its stretch to the next, δμ and δD pooled at its energy. Guarantee: the strata's weighted mean.
+pub(crate) fn delta_loss(bins: &[Bin], back: &Backward, walks: &[Walk<'_>], times: &[f64]) -> Vec<f64> {
+    let total: f64 = walks.iter().map(|w| w.weight).sum();
+    times
+        .iter()
+        .map(|&t| {
+            let mut sum = 0.0;
+            for w in walks {
+                let end = w.lost_at.map_or(t, |l| l.min(t));
+                let h = w.history;
+                for (k, &(s, e, _)) in h.iter().enumerate() {
+                    if s >= end {
+                        break;
+                    }
+                    let next = h.get(k + 1).map_or(end, |x| x.0.min(end));
+                    let ds = next - s;
+                    let dmu = at(bins, e, &|b| b.d_mu);
+                    let dd = at(bins, e, &|b| b.d_diffusion);
+                    sum += w.weight * ds * (dmu * back.du(e, t - s) + dd * back.d2u(e, t - s));
+                }
+            }
+            if total > 0.0 {
+                sum / total
+            } else {
+                0.0
+            }
+        })
+        .collect()
+}
+
+/// The pooled model's reference loss L_model(t) = E_paths u(E_p(0), t) (spec §2.2, the self-check).
+pub(crate) fn model_loss(back: &Backward, walks: &[Walk<'_>], times: &[f64]) -> Vec<f64> {
+    let total: f64 = walks.iter().map(|w| w.weight).sum();
+    times
+        .iter()
+        .map(|&t| {
+            let s: f64 = walks.iter().filter_map(|w| w.history.first().map(|&(t0, e, _)| w.weight * back.u(e, t - t0))).sum();
+            if total > 0.0 {
+                s / total
+            } else {
+                0.0
+            }
+        })
+        .collect()
+}
+
+/// The walks' own loss curve L(t) = E_paths 1{T_L ≤ t} (the scout's, on its model).
+pub(crate) fn walked_loss(walks: &[Walk<'_>], times: &[f64]) -> Vec<f64> {
+    let total: f64 = walks.iter().map(|w| w.weight).sum();
+    times
+        .iter()
+        .map(|&t| {
+            let s: f64 = walks.iter().filter(|w| w.lost_at.is_some_and(|l| l <= t)).map(|w| w.weight).sum();
+            if total > 0.0 {
+                s / total
+            } else {
+                0.0
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests;
