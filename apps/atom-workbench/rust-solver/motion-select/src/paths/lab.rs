@@ -30,6 +30,8 @@ pub(crate) struct Lab {
     /// its probes (no temperature reads it).
     pub force: Option<[Mat; 3]>,
     pub diffusion: Option<[Mat; 3]>,
+    /// Γ(t) = Σ_c L_c†L_c composed (1/µs): the photon rate tr(Γρ).
+    pub decay: Mat,
 }
 
 /// e^{−iΩt} of a beat value Ω (rad/µs) at t (µs).
@@ -66,7 +68,8 @@ pub(crate) fn at(node: &Node, t: f64) -> (Lab, Work) {
         let gradient = [0, 1, 2].map(|i| compose(n, ch.components.iter().map(|p| (phases[p.slot], &p.gradient[i].data[..])), &mut work));
         jumps.push(Jump { value, gradient });
     }
-    let Some(probes) = node.probes() else { return (Lab { n, jumps, force: None, diffusion: None }, work) };
+    let decay = compose(n, phases.iter().enumerate().map(|(k, ph)| (*ph, node.decay(k))), &mut work);
+    let Some(probes) = node.probes() else { return (Lab { n, jumps, force: None, diffusion: None, decay }, work) };
     let n2 = n * n;
     let slots = phases.len();
     let force = [0, 1, 2].map(|a| compose(n, (0..slots).map(|k| (phases[k], &probes.force[a][k * n2..(k + 1) * n2])), &mut work));
@@ -82,7 +85,7 @@ pub(crate) fn at(node: &Node, t: f64) -> (Lab, Work) {
         work += Work(2.0 * COMPLEX * (slots * n2) as f64);
         out
     });
-    (Lab { n, jumps, force: Some(force), diffusion: Some(diffusion) }, work)
+    (Lab { n, jumps, force: Some(force), diffusion: Some(diffusion), decay }, work)
 }
 
 /// The jump's mean kick per jump along each axis on ρ, b_a = Im tr(ρL†∂_aL)/tr(ρL†L) (1/µm), and its rate tr(ρL†L)

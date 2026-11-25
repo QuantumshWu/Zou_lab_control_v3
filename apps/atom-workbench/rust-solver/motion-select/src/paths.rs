@@ -92,6 +92,8 @@ pub struct Paths {
     pub windows: Vec<(f64, f64)>,
     /// The run's length T (µs).
     pub run: f64,
+    /// V's sub-steps a half cell, every model's (spec §9.5; the probe's, `probe`).
+    pub substeps: usize,
 }
 
 /// One model's account on the paths (spec §13): the shown rows' A and its parts per window, the paths' weighted
@@ -159,6 +161,8 @@ struct PathModel {
     rows_2h: Vec<Option<Vec<f64>>>,
     rows_4h: Vec<Option<Vec<f64>>>,
     rows_sub: Vec<Option<Vec<f64>>>,
+    /// Per variant V, V₂, V₄, V_F its window means of [photon rate, F_x, F_y, F_z] (the probe's motion).
+    motion: [Vec<Option<[f64; 4]>>; 4],
     /// Per window the lattice rounding of N, A and V (relative).
     round: Vec<f64>,
     e_fold: Vec<f64>,
@@ -166,7 +170,7 @@ struct PathModel {
     windows: Vec<Option<WalkWindow>>,
     memory: f64,
     work: Work,
-    /// Whether h is too coarse on this path (`slow_set::Coarse::nodes`): the caller halves h before reading the rest.
+    /// Whether a variant left the densities on this path (`slow_set::coarse`): the caller halves h.
     coarse: bool,
     /// Per node made: its slow set's size (none on the whole sector) and whether it separated; V's ρ_lab per node;
     /// the landings read at the marked nodes.
@@ -205,6 +209,99 @@ fn window_rows(reads: &[(usize, Read)], start: f64, w: (f64, f64)) -> Option<Vec
         }
     }
     Some(m)
+}
+
+/// The window mean of a variant's [photon rate, F_x, F_y, F_z]; none where the window holds no read.
+fn window_motion(reads: &[(usize, Read)], start: f64, w: (f64, f64)) -> Option<[f64; 4]> {
+    let inner: Vec<&Read> = reads.iter().map(|(_, r)| r).filter(|r| inside(r.t, start, w)).collect();
+    if inner.is_empty() {
+        return None;
+    }
+    let c = inner.len() as f64;
+    let mut m = [0.0; 4];
+    for r in &inner {
+        m[0] += r.rate / c;
+        for a in 0..3 {
+            m[1 + a] += r.force[a] / c;
+        }
+    }
+    Some(m)
+}
+
+/// The rate's and the force's share of the discretization's accounts: s⁴ of T's target, relative (the prototype's
+/// `MOTION_TOLERANCE`, impl-s select.rs l.248; spec 16 §11 as the coordinator completes it, 2026-11-25).
+pub(crate) fn motion_share() -> f64 {
+    use motion_core::units::{STEP_SHARE, TEMPERATURE_TARGET};
+    STEP_SHARE.powi(4) * TEMPERATURE_TARGET
+}
+
+/// The discretization's two accounts of a candidate's A on a probe (spec 16 §11; the prototype's `spacing`, impl-s
+/// select.rs l.746–774): e_nodes (V, V₂, V₄ by `order_check`: |ΔA|/3 asymptotic, |ΔA| otherwise) and e_steps (V
+/// against V_F, second order by `richardson`), each as [the shown rows' largest (absolute), the photon rate's and the
+/// force's largest relative to the reference's own]; over the probe's one path and window.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct ProbeErrors {
+    pub nodes: [f64; 2],
+    pub steps: [f64; 2],
+}
+
+/// `ProbeErrors` of `pilot` against `reference` on the probe `paths` (one path, one window). Work: the two models'
+/// walks, counted.
+pub(crate) fn probe(paths: &Paths, reference: &Model, pilot: &Model) -> Result<(ProbeErrors, Work), String> {
+    let path = paths.set.paths.first().ok_or("a probe without its path")?;
+    let (r, w1) = run_one(paths, path, reference, true)?;
+    let (c, w2) = run_one(paths, path, pilot, false)?;
+    let mut e = ProbeErrors::default();
+    let order = |a: f64, b: f64, c: f64| match order_check(a, b, c) {
+        Order::Asymptotic => richardson(a - b, 2.0, 2.0).abs(),
+        Order::NotAsymptotic => (a - b).abs(),
+    };
+    for wi in 0..paths.windows.len() {
+        let rows = |cm: &PathModel, x: usize| -> Option<Vec<f64>> {
+            match x {
+                0 => cm.rows[wi].as_ref().map(|z| z[2].clone()),
+                1 => cm.rows_2h[wi].clone(),
+                2 => cm.rows_4h[wi].clone(),
+                _ => cm.rows_sub[wi].clone(),
+            }
+        };
+        let diff = |x: usize| -> Option<Vec<f64>> { Some(difference(&rows(&c, x)?, &rows(&r, x)?)) };
+        if let (Some(a), Some(b)) = (diff(0), diff(1)) {
+            let nodes = match diff(2) {
+                Some(c4) => a.iter().zip(&b).zip(&c4).map(|((x, y), z)| order(*x, *y, *z)).fold(0.0, f64::max),
+                None => row_gap(&a, &b),
+            };
+            e.nodes[0] = e.nodes[0].max(nodes);
+            if let Some(f) = diff(3) {
+                e.steps[0] = e.steps[0].max(a.iter().zip(&f).map(|(x, y)| richardson(x - y, 2.0, 2.0).abs()).fold(0.0, f64::max));
+            }
+        }
+        let motion = |cm: &PathModel, x: usize| cm.motion[x].get(wi).copied().flatten();
+        let (Some(rv), Some(cv)) = (motion(&r, 0), motion(&c, 0)) else { continue };
+        let force_scale = rv[1..].iter().fold(0.0f64, |m, x| m.max(x.abs()));
+        let scale = [rv[0].abs(), force_scale, force_scale, force_scale];
+        let d = |x: usize| -> Option<[f64; 4]> {
+            let (cx, rx) = (motion(&c, x)?, motion(&r, x)?);
+            Some(std::array::from_fn(|i| cx[i] - rx[i]))
+        };
+        let a = [cv[0] - rv[0], cv[1] - rv[1], cv[2] - rv[2], cv[3] - rv[3]];
+        for i in 0..4 {
+            if !(scale[i] > 0.0) {
+                continue;
+            }
+            if let Some(b) = d(1) {
+                let nodes = match d(2) {
+                    Some(c4) => order(a[i], b[i], c4[i]),
+                    None => (a[i] - b[i]).abs(),
+                };
+                e.nodes[1] = e.nodes[1].max(nodes / scale[i]);
+            }
+            if let Some(f) = d(3) {
+                e.steps[1] = e.steps[1].max(richardson(a[i] - f[i], 2.0, 2.0).abs() / scale[i]);
+            }
+        }
+    }
+    Ok((e, w1 + w2))
 }
 
 /// The lattice rounding of a window (relative): the largest accumulated rounding of the given variants' reads in it
@@ -351,20 +448,13 @@ fn run_one(paths: &Paths, path: &Path, model: &Model, reference: bool) -> Result
     let mut k = majority_above(&inputs, 0).ok_or("no cut at the path's nodes")?;
     let mut whole = false;
     let grows = |k: usize| majority_above(&inputs, k).is_some();
-    // The sub-steps first: doubled while e_steps asks, h kept (§9.5, §11); the cells' sub-step down to the time's
-    // round-off at most.
-    let mut base = 1;
+    let base = paths.substeps.max(1);
     let mut s = scan(paths, path, model, reference, k, whole, grows(k), base, 0, Begin::Scout(path.ground.clone()), &landing, None)?;
-    while slow_set::coarse(paths, path, &s).steps && paths.spacing / (2 * base) as f64 > motion_core::units::rounding(1) * paths.run {
-        base *= 2;
-        work += s.work;
-        s = scan(paths, path, model, reference, k, whole, grows(k), base, 0, Begin::Scout(path.ground.clone()), &landing, None)?;
-    }
     // P2: grow P from the earliest unusable window's entry by the cut above it (§9.10 `cut_above`: the same rule over
     // the larger cuts, the majority), the whole sector once P holds every ground-like pair; bounded by their count.
     // P2: h first (the discretization's accounts, §11), then the cut.
-    // Then h (e_nodes, the densities): the caller halves it; then the structure's accounts.
-    let mut coarse = slow_set::coarse(paths, path, &s).nodes;
+    // The densities first (h halved by the caller where a variant left them), then the structure's accounts.
+    let mut coarse = slow_set::coarse(paths, path, &s);
     while let Some(at) = if coarse { None } else { slow_set::usable(paths, path, &s) } {
         let old_k = (k, whole);
         if let Some(above) = majority_above(&inputs, k) {
@@ -395,7 +485,7 @@ fn run_one(paths: &Paths, path: &Path, model: &Model, reference: bool) -> Result
                 s = scan(paths, path, model, reference, k, whole, grows(k), base, 0, Begin::Scout(path.ground.clone()), &landing, None)?;
             }
         }
-        coarse = slow_set::coarse(paths, path, &s).nodes;
+        coarse = slow_set::coarse(paths, path, &s);
     }
     work += s.work;
     // P3: the temperature's sweeps on the records.
@@ -411,6 +501,7 @@ fn run_one(paths: &Paths, path: &Path, model: &Model, reference: bool) -> Result
         rows_2h: Vec::with_capacity(nw),
         rows_4h: Vec::with_capacity(nw),
         rows_sub: Vec::with_capacity(nw),
+        motion: Default::default(),
         round: Vec::with_capacity(nw),
         e_fold: Vec::with_capacity(nw),
         e_fibre: s.e_fibre,
@@ -429,6 +520,9 @@ fn run_one(paths: &Paths, path: &Path, model: &Model, reference: bool) -> Result
         pm.rows_2h.push(window_rows(&s.reads[V2], path.start, win));
         pm.rows_4h.push(window_rows(&s.reads[V4], path.start, win));
         pm.rows_sub.push(window_rows(&s.reads[VF], path.start, win));
+        for (slot, &v) in [V, V2, V4, VF].iter().enumerate() {
+            pm.motion[slot].push(window_motion(&s.reads[v], path.start, win));
+        }
         pm.round.push(window_round(&[&s.reads[N], &s.reads[A], &s.reads[V]], path.start, win));
         // e_fold = max d_k/(1 − max(ĉ, MAP_AGAIN)) + e_solve·a₁ (§7.4).
         let inner: Vec<&Check> = s.checks.iter().filter(|c| inside(path.nodes[c.node].0, path.start, win)).collect();

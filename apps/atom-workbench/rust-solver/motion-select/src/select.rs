@@ -29,7 +29,7 @@ mod need;
 mod strata;
 
 pub(crate) use errors::{errors, relative_scattering, Look, OfG};
-pub(crate) use strata::draw;
+pub(crate) use strata::{at_spacing, draw};
 
 use crate::convert::ModelErrors;
 use crate::nominate::{nominate, Candidate, Chain};
@@ -140,9 +140,12 @@ pub(crate) struct Context {
     pub reference: Model,
     pub chosen: Model,
     pub atom: Arc<Atom>,
-    /// The output times read, the last round's path count, L, the run's length, τ_mem.
+    /// The output times read, the last round's path count, L, the run's length, τ_mem, and the node spacing and
+    /// sub-steps the paths took (the probe's, halved where asked).
     pub times: Vec<f64>,
     pub n: usize,
+    pub spacing: f64,
+    pub substeps: usize,
     pub length: f64,
     pub run: f64,
     pub memory: f64,
@@ -368,11 +371,20 @@ pub fn select(
     let mut length = if memory.is_finite() { run_length.min(5.0 * memory) } else { run_length };
     let mut n = WALKS;
     let mut halvings = 0;
+    let mut spacing: Option<(f64, usize)> = None;
     loop {
         if scouted.runs.len() < n {
             work += top_up.top_up(scouted, n - scouted.runs.len())?;
         }
         let mut paths = strata::draw(&scouted.runs, &scout_model, &*walks, n, length, run_length, if memory.is_finite() { memory } else { 0.0 })?;
+        // The node spacing and the sub-steps by the probe, once (spec 16 §11; the prototype's `spacing`).
+        if spacing.is_none() {
+            let (h, sub, w) = probe_spacing(scouted, &reference, &scout_model, &*walks, &paths, if memory.is_finite() { memory } else { length })?;
+            work += w;
+            spacing = Some((h, sub));
+        }
+        let (h, sub) = spacing.expect("probed");
+        paths = strata::at_spacing(&paths, &scouted.runs, &*walks, h, sub)?;
         for _ in 0..halvings {
             paths = strata::refine(&paths, &scouted.runs, &*walks)?;
         }
@@ -672,8 +684,55 @@ pub fn select(
             }
         };
         let e_path = e_path_of(&errs, &looks);
-        let context = Context { reference, chosen: model, atom, times, n, length, run: run_length, memory, floors: *floors, looks, e_path };
+        let context = Context { reference, chosen: model, atom, times, n, spacing: paths.spacing, substeps: paths.substeps, length, run: run_length, memory, floors: *floors, looks, e_path };
         return Ok((Choice { p, accounts: errs, record, failures, context: Some(Arc::new(context)) }, work));
+    }
+}
+
+/// The levels below the walks' step the probe goes to at most (the prototype's `FINEST_LEVEL`, impl-s select.rs l.570:
+/// a bound on the work, not on the accuracy; a level still short of its shares there is taken as it is).
+const FINEST_LEVEL: i32 = 6;
+
+/// The paths' node spacing and sub-steps (spec 16 §11; the prototype's `spacing`, impl-s select.rs l.746–774): on the
+/// probe -- the longest path's first τ_mem -- the reference and the pilot's model advanced at h from the walks' step τ
+/// doubled while eight nodes are left, the sub-steps doubled while the pilot's A's e_steps is past its shares (h kept),
+/// h halved until its e_nodes with e_steps is within them (the shown rows' `share`, the rate's and the force's
+/// `motion_share`, relative) and no larger than half the coarser level's; down to τ·2^−FINEST_LEVEL at most. Every path
+/// and candidate take it. Work: the probe's walks, counted.
+fn probe_spacing(scouted: &Scouted, reference: &Model, pilot: &Model, walks: &dyn Walks, paths: &crate::paths::Paths, memory: f64) -> Result<(f64, usize, Work), String> {
+    let mut work = Work::default();
+    let longest = paths.set.paths.iter().max_by(|a, b| a.nodes.len().cmp(&b.nodes.len())).ok_or("no path to probe on")?;
+    let span = memory.min(paths.length).max(f64::MIN_POSITIVE);
+    let mut one = longest.clone();
+    one.nodes.retain(|n| n.0 - one.start <= span);
+    let probe = crate::paths::Paths { set: crate::paths::PathSet { paths: vec![one] }, spacing: paths.spacing, length: span, windows: vec![(0.0, span)], run: paths.run, substeps: 1 };
+    let step = scouted.tau;
+    let mut h = step;
+    while 2.0 * h * 8.0 <= span {
+        h *= 2.0;
+    }
+    let finest = step * 0.5f64.powi(FINEST_LEVEL);
+    let most_substeps = 1usize << FINEST_LEVEL;
+    let (rows, motion) = (paths::share(), paths::motion_share());
+    let mut sub = 1usize;
+    // Per level h and the pilot's A's e_nodes (the convergence's reference).
+    let mut levels: Vec<(f64, paths::ProbeErrors)> = Vec::new();
+    loop {
+        let at = strata::at_spacing(&probe, &scouted.runs, walks, h, sub)?;
+        let (e, w) = paths::probe(&at, reference, pilot)?;
+        work += w;
+        levels.push((h, e));
+        if (e.steps[0] > rows || e.steps[1] > motion) && sub < most_substeps {
+            sub *= 2;
+            continue;
+        }
+        let met = e.nodes[0] + e.steps[0] <= rows && e.nodes[1] + e.steps[1] <= motion;
+        let coarser = levels.iter().rev().skip(1).find(|l| l.0 > h);
+        let converging = coarser.is_some_and(|l| e.nodes[0] <= 0.5 * l.1.nodes[0] && e.nodes[1] <= 0.5 * l.1.nodes[1]);
+        if (met && converging) || h <= finest {
+            return Ok((h, sub, work));
+        }
+        h *= 0.5;
     }
 }
 

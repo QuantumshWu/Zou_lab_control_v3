@@ -52,7 +52,7 @@ fn the_velocity_and_push_references_read_the_walks_and_the_reference() {
         history: vec![(0.0, 0.0, [v, 0.0, 0.0]), (1.0, 0.0, [v, 0.0, 0.0])],
         lost_at,
     };
-    let paths = Paths { set: PathSet { paths: vec![path(1.0, 2.0, None), path(3.0, 6.0, Some(0.5))] }, spacing: 1.0, length: 1.0, windows: vec![(0.0, 1.0)], run: 1.0 };
+    let paths = Paths { set: PathSet { paths: vec![path(1.0, 2.0, None), path(3.0, 6.0, Some(0.5))] }, spacing: 1.0, length: 1.0, windows: vec![(0.0, 1.0)], run: 1.0, substeps: 1 };
     let w = |path: usize, f: f64| WalkWindow { path, model: 0, force: [f, 0.0, 0.0], ..WalkWindow::default() };
     let accounts = Accounts { walks: vec![w(0, 1.0), w(1, 3.0)], paths: Some(paths), hbar_over_mass: 0.5, ..Accounts::default() };
     let v = errors::walked_velocity(&accounts, &[0.0, 1.0]);

@@ -105,55 +105,19 @@ pub(crate) fn usable(paths: &Paths, path: &Path, s: &Scanned) -> Option<Option<u
     None
 }
 
-/// What the discretization's two accounts ask of a path (spec 16 §9.5, §11, the coordinator's rulings of 2026-11-25:
-/// each account is reduced by its own parameter, both before the structure's accounts are judged).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub(crate) struct Coarse {
-    /// e_steps (V against V_F, second order in the sub-steps by `richardson`) past the share in some window: the
-    /// sub-steps doubled, h kept.
-    pub steps: bool,
-    /// e_nodes (V, V₂, V₄ by `order_check`, |ΔA|/3 where asymptotic, |ΔA| otherwise) past the share in some window, or
-    /// a variant's rows no longer a density's (a row outside [0, 1] by more than the share and the window's lattice
-    /// rounding): h halved.
-    pub nodes: bool,
-}
-
-/// The discretization's accounts of this model's own rows on a path (`Coarse`). Work: none counted.
-pub(crate) fn coarse(paths: &Paths, path: &Path, s: &Scanned) -> Coarse {
-    let mut out = Coarse::default();
-    for &win in &paths.windows {
+/// Whether a variant's rows left the densities on the path (a window row outside [0, 1] by more than the share and
+/// the window's lattice rounding): h is halved (spec 16 §11, the coordinator's rulings of 2026-11-25; the node
+/// spacing's own accounts are the probe's, `paths::probe`). Work: none counted.
+pub(crate) fn coarse(paths: &Paths, path: &Path, s: &Scanned) -> bool {
+    paths.windows.iter().any(|&win| {
         let round = window_round(&[&s.reads[N], &s.reads[A], &s.reads[V]], path.start, win);
-        for v in 0..VARIANTS {
-            if let Some(z) = window_rows(&s.reads[v], path.start, win) {
-                if z.iter().any(|&x| x < -(share() + round) || x > 1.0 + share() + round) {
-                    out.nodes = true;
-                }
-            }
-        }
-        let Some(v1) = window_rows(&s.reads[V], path.start, win) else { continue };
-        let floor = round * v1.iter().fold(0.0f64, |m, x| m.max(x.abs()));
-        if let Some(f) = window_rows(&s.reads[VF], path.start, win) {
-            let e_steps = v1.iter().zip(&f).map(|(a, b)| richardson(a - b, 2.0, 2.0).abs()).fold(0.0, f64::max);
-            out.steps |= e_steps > share() + floor;
-        }
-        if let Some(v2) = window_rows(&s.reads[V2], path.start, win) {
-            let e_nodes = match window_rows(&s.reads[V4], path.start, win) {
-                Some(v4) => v1.iter().zip(&v2).zip(&v4).map(|((a, b), c)| match order_check(*a, *b, *c) {
-                    Order::Asymptotic => richardson(a - b, 2.0, 2.0).abs(),
-                    Order::NotAsymptotic => (a - b).abs(),
-                }).fold(0.0, f64::max),
-                None => row_gap(&v1, &v2),
-            };
-            out.nodes |= e_nodes > share() + floor;
-        }
-    }
-    out
+        (0..VARIANTS).any(|v| window_rows(&s.reads[v], path.start, win).is_some_and(|z| z.iter().any(|&x| x < -(share() + round) || x > 1.0 + share() + round)))
+    })
 }
 
 use super::scan::{Check, Scanned};
-use super::site::{A, N, V, V2, V4, VARIANTS, VF};
+use super::site::{A, N, V, VARIANTS};
 use super::{inside, row_gap, share, window_round, window_rows, Path, Paths};
-use motion_stats::{order_check, richardson, Order};
 
 #[cfg(test)]
 mod tests;

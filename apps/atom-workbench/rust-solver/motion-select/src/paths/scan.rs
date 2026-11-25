@@ -15,7 +15,7 @@
 use super::hand::{full, matrix, Transfer};
 use super::read::{reading, rows_of, Read};
 use super::record::{record, Record};
-use super::site::{order_of, stride, substeps, Kind, Making, Site, V, VARIANTS};
+use super::site::{order_of, stride, substeps, Kind, Making, Site, A, N, V, VARIANTS};
 use motion_model::riccati::Rates;
 use motion_model::NodeRef;
 use super::start::{enter, Target};
@@ -396,7 +396,7 @@ fn arrive(out: &mut Scanned, sites: &BTreeMap<usize, Site>, v: usize, i: usize, 
     };
     let (w, wk) = full(site, x, z.as_ref());
     work += wk;
-    let (mut read, wk) = reading(site, &w, v == V);
+    let (mut read, wk) = reading(site, &w, v != A && v != N);
     read.round = round;
     work += wk;
     // The window entries: the first separated node of each window the variant reads.

@@ -16,7 +16,7 @@ fn window_means_take_the_nodes_inside() {
     let read = |t: f64, v: f64| {
         (
             0usize,
-            Read { t, rows: vec![v], force: [0.0; 3], diffusion: [0.0; 3], rho: Mat::zeros(1, 1), populations: [0.0; motion_atom::GROUND], trace: 1.0, round: 0.0 },
+            Read { t, rows: vec![v], force: [0.0; 3], diffusion: [0.0; 3], rho: Mat::zeros(1, 1), populations: [0.0; motion_atom::GROUND], trace: 1.0, rate: 0.0, round: 0.0 },
         )
     };
     let reads = vec![read(10.0, 1.0), read(11.0, 3.0), read(12.0, 100.0)];
