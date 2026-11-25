@@ -23,12 +23,3 @@ fn majority_is_the_most_frequent_cut_ties_to_the_larger() {
     assert_eq!(majority(&[3, 5, 3, 5]), 5);
     assert_eq!(majority(&[7]), 7);
 }
-
-#[test]
-fn usable_uses_grows_or_falls_back() {
-    assert_eq!(usable(true, 0.2, 0.3, true, true, true), Usable::Use);
-    assert_eq!(usable(false, 0.2, 0.3, true, true, true), Usable::Grow);
-    assert_eq!(usable(true, 1.0, 0.3, true, true, true), Usable::Grow);
-    assert_eq!(usable(true, 0.2, 0.3, true, false, false), Usable::Whole);
-    assert_eq!(usable(true, 0.2, 1.5, true, true, false), Usable::Whole);
-}

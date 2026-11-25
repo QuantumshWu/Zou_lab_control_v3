@@ -14,7 +14,8 @@
 //! - The slow modes' part is coloured, mostly from the path's history, and is no landing constant.
 
 use motion_core::{Lu, Mat, Work, C64};
-use motion_model::riccati::{Fold, Sector};
+use motion_model::riccati::{Dual, Fold, Sector};
+use motion_model::BlockEig;
 
 /// A landing's Q and its error (spec §12).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -26,10 +27,11 @@ pub struct Landing {
 }
 
 impl Landing {
-    /// The landing of ρ_L (the lab density after a jump, n × n) on the node's sector and fold (spec §12). Owner:
-    /// "落点 Q". Precondition: the node separated; `fold` of `sector`, its dual made (`riccati::dual`). Guarantee: n_opt by the closed form over
-    /// tr ρ_L, its dual error booked. Work: one (I − YX) solve, one Λ_F solve and the functionals, counted.
-    pub fn at(sector: &Sector, fold: &Fold, rho_landing: &Mat) -> Result<(Landing, Work), String> {
+    /// The landing of ρ_L (the lab density after a jump, n × n) on the node's sector, decomposition, fold and dual
+    /// (spec §12). Owner: "落点 Q". Precondition: the node separated; `fold` of `sector`, `dual` its dual. Guarantee:
+    /// n_opt by the closed form over tr ρ_L, its dual error booked. Work: one (I − YX̃) solve, one Λ_F solve, the
+    /// refill's rows C·[Y·u; u], counted.
+    pub fn at(sector: &Sector, eig: &BlockEig, fold: &Fold, dual: &Dual, rho_landing: &Mat) -> Result<(Landing, Work), String> {
         let mut work = Work::default();
         let p = &fold.p;
         let q = fold.fast();
@@ -37,8 +39,7 @@ impl Landing {
         work += wk;
         let wp: Vec<C64> = p.iter().map(|&i| w[i]).collect();
         let wq: Vec<C64> = q.iter().map(|&i| w[i]).collect();
-        // ρ_P = (I − YX)⁻¹(w_P − Y·w_Q), b = w_Q − X·ρ_P.
-        let dual = fold.dual.as_ref().ok_or("the landing needs the fold's dual")?;
+        // ρ_P = (I − YX̃)⁻¹(w_P − Y·w_Q), b = w_Q − X̃·ρ_P.
         let (yx, wk) = Mat::mul(&dual.y, &fold.x);
         work += wk;
         let mut m = Mat::identity(p.len());
@@ -53,22 +54,11 @@ impl Landing {
         let (xr, wk) = fold.x.apply(&rho_p.data);
         work += wk;
         let b: Vec<C64> = wq.iter().zip(&xr).map(|(a, c)| *a - *c).collect();
-        // u = −Λ_F⁻¹·b; the full [Y·u; u]; n_opt = 1ᵀR·[Y·u; u] with 1ᵀR = (trace·B)·C.
-        let (u, wk) = dual.lambda_f.solve(&Mat { rows: b.len(), cols: 1, data: b.iter().map(|x| -*x).collect() });
+        // u = −Λ_F⁻¹·b; n_opt = 1ᵀR·[Y·u; u], R = B·C and 1ᵀB = tr(E_ij) = δ_ij: the diagonal ground pairs' rows of C.
+        let (u, wk) = dual.fast.solve(&Mat { rows: b.len(), cols: 1, data: b.iter().map(|x| -*x).collect() });
         work += wk;
         let (yu, wk) = dual.y.apply(&u.data);
         work += wk;
-        let n = rho_landing.rows;
-        let (trace, wk) = sector.functional(&Mat::identity(n));
-        work += wk;
-        // trace·B (r), then ·C on the full vector.
-        let r = sector.b.cols;
-        let mut tb = vec![C64::ZERO; r];
-        for (i, t) in trace.iter().enumerate() {
-            for (k, o) in tb.iter_mut().enumerate() {
-                *o = o.mul_add(*t, sector.b[(i, k)]);
-            }
-        }
         let mut full = vec![C64::ZERO; sector.dimension];
         for (&i, v) in p.iter().zip(&yu) {
             full[i] = *v;
@@ -78,17 +68,10 @@ impl Landing {
         }
         let (cf, wk) = sector.c.apply(&full);
         work += wk;
-        let mut excess = C64::ZERO;
-        for (a, c) in tb.iter().zip(&cf) {
-            excess = excess.mul_add(*a, *c);
-        }
-        let mut tr = C64::ZERO;
-        for (t, x) in trace.iter().zip(&w) {
-            tr = tr.mul_add(*t, *x);
-        }
-        work += Work(motion_core::COMPLEX * (sector.dimension * (r + 2)) as f64);
-        let excess = excess.re / tr.re;
-        Ok((Landing { excess, error: excess.abs() * fold.errors.dual }, work))
+        let pairs = crate::paths::ground_pairs(sector, eig);
+        let excess: C64 = pairs.iter().zip(&cf).filter(|((i, j), _)| i == j).map(|(_, c)| *c).fold(C64::ZERO, |a, c| a + c);
+        let tr: f64 = (0..rho_landing.rows).map(|i| rho_landing[(i, i)].re).sum();
+        let excess = excess.re / tr;
+        Ok((Landing { excess, error: excess.abs() * dual.err }, work))
     }
 }
-
