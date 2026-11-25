@@ -105,7 +105,7 @@ struct Basis {
 pub struct FoldErrors {
     /// The map's k against k+1 error: the last change d_k relative to X_{k+1} × max(1, c/(1 − c)).
     pub map: f64,
-    /// The dual's k against k+1 error, the same way.
+    /// The dual's k against k+1 error, the same way; NaN until the dual is made (`fold_slow`).
     pub dual: f64,
     /// q̂ = ‖X̃₂ − X̃₁‖/‖X̃₁‖, the map's ratio at its second step (spec §7.4: the caller maps again where it is
     /// `MAP_AGAIN` or more).
@@ -129,24 +129,35 @@ pub const MAP_AGAIN: f64 = iterate::MAP_AGAIN;
 pub struct Fold {
     /// X (q × s): the slow subspace's graph, q = d − s; row i the fast place `fast()[i]`, column j the slow place p[j].
     pub x: Mat,
-    /// Y (s × q): the dual, the fast fibre.
-    pub y: Mat,
     /// Λ = L_PP + L_PQ·X (s × s).
     pub lambda: Mat,
-    /// Λ_F = L_QQ + L_QP·Y = diag(μ_F) + B_F·V, the fast block, kept at rank r and solved by Woodbury (`FastBlock`).
-    pub lambda_f: FastBlock,
+    /// The dual (the fast fibre Y and the fast block Λ_F), where made (`fold`, `fold_maps`, `dual`); none from
+    /// `fold_slow` until `dual` adds it.
+    pub dual: Option<Dual>,
     pub errors: FoldErrors,
     /// The slow set P (indices into the sector's pairs, ascending).
     pub p: Vec<usize>,
-    /// The fast places Q, ascending; μ_F; 1/(μ_f − μ_s) (q × s row-major); C_F; Z_S = Λ − diag(μ_S); the sector's
-    /// basis.
+    /// The fast places Q, ascending; μ_F; 1/(μ_f − μ_s) (q × s row-major); B_S, C_S, C_F; Z_S = Λ − diag(μ_S); the
+    /// cap on the iterations' count (`fold_maps`); the sector's basis.
     f: Vec<usize>,
     mu_f: Vec<C64>,
     den: Vec<C64>,
+    b_s: Mat,
+    c_s: Mat,
     c_f: Mat,
     z_s: Mat,
+    steps: Option<usize>,
     dimension: usize,
     basis: Arc<Basis>,
+}
+
+/// The dual of a fold (spec §3.4): the fast fibre [Y; I] and the fast block.
+#[derive(Clone, Debug)]
+pub struct Dual {
+    /// Y (s × q).
+    pub y: Mat,
+    /// Λ_F = L_QQ + L_QP·Y = diag(μ_F) + B_F·V, kept at rank r and solved by Woodbury (`FastBlock`).
+    pub lambda_f: FastBlock,
 }
 
 /// A node the map or a solve finds unseparated (spec §3.3–§3.5).
@@ -207,10 +218,21 @@ impl Fold {
 /// holds the zero mode; p ascending, distinct, within the sector, not empty. Guarantee: X and Y by the one rule
 /// (`iterate.rs`: closed first map, the second plain, Anderson(5) from the third, on while the ratio of successive
 /// changes is `MAP_AGAIN` or more), the iterate returned the last made, X_{k+1}, with its k/k+1 error booked;
-/// Λ at X_{k+1}, Λ_F at Y_{k+1}; `errors.separation` the dual's reading (or +∞); `Unseparated` where the map or the
-/// dual does not converge, or a fast place's μ equals a slow one's or is zero. Work: per map r·q·s + q·s² `COMPLEX`
-/// and the Kronecker landing (s·(n·g² + d·g)); per dual map 2·r·s·q and its landing; counted.
+/// Λ at X_{k+1}, the dual (Y, Λ_F at Y_{k+1}) made; `errors.separation` the dual's reading (or +∞); `Unseparated`
+/// where the map or the dual does not converge, or a fast place's μ equals a slow one's or is zero. Work: `fold_slow`'s
+/// and `dual`'s.
 pub fn fold(sector: &Sector, p: &[usize]) -> Result<(Fold, Work), Unseparated> {
+    let (mut f, w1) = folded(sector, p, None)?;
+    let w2 = dual(&mut f)?;
+    Ok((f, w1 + w2))
+}
+
+/// The fold of the sector on p without its dual (`Fold::dual` none): X, Λ and the map's errors alone, for the nodes
+/// where no landing, start or K_f reads the fast fibre (PLAN_FINAL §3.7: sep_node takes the dual's reading only "节点上
+/// 做了对偶的"; the prototype made the dual at the landings alone). `dual` adds it later. Owner: "精确折叠 X、Λ".
+/// Precondition, guarantee: as `fold` for X and Λ; `errors.dual` NaN and `errors.separation` +∞ until the dual is
+/// made. Work: per map r·q·s + q·s² `COMPLEX` and the Kronecker landing, Λ's C_F·X, counted.
+pub fn fold_slow(sector: &Sector, p: &[usize]) -> Result<(Fold, Work), Unseparated> {
     folded(sector, p, None)
 }
 
@@ -223,10 +245,66 @@ pub fn fold(sector: &Sector, p: &[usize]) -> Result<(Fold, Work), Unseparated> {
 /// and `errors.map_ratio` for the caller's "≥ 0.4 maps again"; Λ at X_{k+1}, Λ_F at Y_{k+1}; `fast_noise` takes it as
 /// it takes `fold`'s. Work: as `fold`'s per map made.
 pub fn fold_maps(sector: &Sector, p: &[usize], maps: usize) -> Result<(Fold, Work), Unseparated> {
-    folded(sector, p, Some(maps.max(1) + 1))
+    let (mut f, w1) = folded(sector, p, Some(maps.max(1) + 1))?;
+    let w2 = dual(&mut f)?;
+    Ok((f, w1 + w2))
 }
 
-/// `fold` and `fold_maps`: the one iteration, with at most `steps` steps (the first map counted) where given.
+/// The dual of a fold (spec §3.4), made where it is not yet: Y ← [(B_S − Y·B_F)·V] ⊘ (μ_f − μ_s)ᵀ from
+/// Y₁ = (B_S·C_F) ⊘ (μ_f − μ_s)ᵀ by the one rule (the fold's cap on the count where it has one), V = C_F + C_S·Y,
+/// Λ_F = diag(μ_F) + B_F·V kept at rank r; `errors.dual` its k/k+1 error, `errors.separation` lowered by its reading
+/// ‖B_S·V‖/‖Y‖ (an input within round-off not read). Owner: "精确折叠 Y". Guarantee: `fold.dual` some; nothing done
+/// where it is already. `Unseparated` (`Stage::Dual`) where it does not converge or Λ_F's Woodbury factor is
+/// singular. Work: Y₁'s s·r·q, per map 2·s·r·q and the Kronecker landing, V's and the reading's s·r·q, K's, counted.
+pub fn dual(fold: &mut Fold) -> Result<Work, Unseparated> {
+    if fold.dual.is_some() {
+        return Ok(Work::default());
+    }
+    let mut work = Work::default();
+    let (s, q, d) = (fold.p.len(), fold.f.len(), fold.dimension);
+    let (b_s, c_s, c_f, den, f, basis) = (&fold.b_s, &fold.c_s, &fold.c_f, &fold.den, &fold.f, &fold.basis);
+    let fibre = |y: &Mat, work: &mut Work| -> Mat {
+        let (mut vm, w) = Mat::mul(c_s, y);
+        *work += w;
+        *work += vm.add_scaled(C64::ONE, c_f);
+        vm
+    };
+    let map = |y: &[C64]| -> (Vec<C64>, Work) {
+        let mut w = Work::default();
+        let ym = Mat { rows: s, cols: q, data: y.to_vec() };
+        let vm = fibre(&ym, &mut w);
+        let (yb, w1) = basis.land_t(&ym, f);
+        let mut lead = b_s.clone();
+        let w2 = lead.add_scaled(-C64::ONE, &yb);
+        let (top, w3) = Mat::mul(&lead, &vm);
+        let next = (0..s * q).map(|k| top.data[k] * den[(k % q) * s + k / q]).collect();
+        (next, w + w1 + w2 + w3 + Work(COMPLEX * (q * s) as f64))
+    };
+    let (top, w) = Mat::mul(b_s, c_f);
+    work += w;
+    let first: Vec<C64> = (0..s * q).map(|k| top.data[k] * den[(k % q) * s + k / q]).collect();
+    work += Work(COMPLEX * (q * s) as f64);
+    let dualled = fixed_point(first, d, fold.steps, &mut work, map).ok_or(Unseparated { what: Stage::Dual })?;
+    let y = Mat { rows: s, cols: q, data: dualled.x };
+    let vm = fibre(&y, &mut work);
+    let (bsv, w) = Mat::mul(b_s, &vm);
+    work += w;
+    let (input, made) = (frobenius(&bsv.data), frobenius(&y.data));
+    let scale = frobenius(&b_s.data) * frobenius(&vm.data);
+    work += Work(3.0 * (bsv.data.len() + y.data.len() + b_s.data.len() + vm.data.len()) as f64);
+    let mu_f: Vec<C64> = fold.mu_f.clone();
+    let (lambda_f, w) = FastBlock::new(basis.clone(), f.clone(), &mu_f, vm).ok_or(Unseparated { what: Stage::Dual })?;
+    work += w;
+    if input > units::rounding(d.max(1)) * scale && made > 0.0 {
+        fold.errors.separation = fold.errors.separation.min(input / made);
+    }
+    fold.errors.dual = grown(dualled.relative, dualled.ratio);
+    fold.dual = Some(Dual { y, lambda_f });
+    Ok(work)
+}
+
+/// The map part of `fold`, `fold_slow` and `fold_maps`: the one iteration, with at most `steps` steps (the first
+/// map counted) where given; no dual.
 fn folded(sector: &Sector, p: &[usize], steps: Option<usize>) -> Result<(Fold, Work), Unseparated> {
     let d = sector.dimension;
     debug_assert!(!p.is_empty() && p.windows(2).all(|w| w[0] < w[1]) && p.iter().all(|&k| k < d), "a slow set within the sector");
@@ -267,10 +345,9 @@ fn folded(sector: &Sector, p: &[usize], steps: Option<usize>) -> Result<(Fold, W
         let xm = Mat { rows: q, cols: s, data: x.to_vec() };
         let wm = flux(&xm, &mut w);
         let (zs, zf, w1) = basis.land_parts(&wm, p, &f);
-        let w2 = Work::default();
         let (xz, w3) = Mat::mul(&xm, &zs);
         let next = xz.data.iter().zip(&zf.data).zip(&den).map(|((a, b), r)| (*a - *b) * *r).collect();
-        (next, w + w1 + w2 + w3 + Work(2.0 * COMPLEX * (q * s) as f64))
+        (next, w + w1 + w3 + Work(2.0 * COMPLEX * (q * s) as f64))
     };
     // X₁ = (−B_F·C_S) ⊘ (μ_f − μ_s).
     let (bc, w) = basis.land(&c_s, &f);
@@ -286,50 +363,31 @@ fn folded(sector: &Sector, p: &[usize], steps: Option<usize>) -> Result<(Fold, W
     for (i, m) in mu_s.iter().enumerate() {
         lambda[(i, i)] = lambda[(i, i)] + *m;
     }
-    // The dual: V = C_F + C_S·Y; Y ← [(B_S − Y·B_F)·V] ⊘ (μ_f − μ_s)ᵀ, Y·B_F by Kronecker.
-    let fibre = |y: &Mat, work: &mut Work| -> Mat {
-        let (mut vm, w) = Mat::mul(&c_s, y);
-        *work += w;
-        *work += vm.add_scaled(C64::ONE, &c_f);
-        vm
-    };
-    let dual = |y: &[C64]| -> (Vec<C64>, Work) {
-        let mut w = Work::default();
-        let ym = Mat { rows: s, cols: q, data: y.to_vec() };
-        let vm = fibre(&ym, &mut w);
-        let (yb, w1) = basis.land_t(&ym, &f);
-        let mut lead = b_s.clone();
-        let w2 = lead.add_scaled(-C64::ONE, &yb);
-        let (top, w3) = Mat::mul(&lead, &vm);
-        let next = (0..s * q).map(|k| top.data[k] * den[(k % q) * s + k / q]).collect();
-        (next, w + w1 + w2 + w3 + Work(COMPLEX * (q * s) as f64))
-    };
-    // Y₁ = (B_S·C_F) ⊘ (μ_f − μ_s)ᵀ.
-    let (top, w) = Mat::mul(&b_s, &c_f);
-    work += w;
-    let first: Vec<C64> = (0..s * q).map(|k| top.data[k] * den[(k % q) * s + k / q]).collect();
-    work += Work(COMPLEX * (q * s) as f64);
-    let dualled = fixed_point(first, d, steps, &mut work, dual).ok_or(Unseparated { what: Stage::Dual })?;
-    let y = Mat { rows: s, cols: q, data: dualled.x };
-    let vm = fibre(&y, &mut work);
-    // The dual's reading of the separation: ‖B_S·V‖/‖Y‖, its input within round-off not read.
-    let (bsv, w) = Mat::mul(&b_s, &vm);
-    work += w;
-    let (input, made) = (frobenius(&bsv.data), frobenius(&y.data));
-    let scale = frobenius(&b_s.data) * frobenius(&vm.data);
-    work += Work(3.0 * (bsv.data.len() + y.data.len() + b_s.data.len() + vm.data.len()) as f64);
-    let separation = if input > units::rounding(d.max(1)) * scale && made > 0.0 { input / made } else { f64::INFINITY };
-    let (lambda_f, w) = FastBlock::new(basis.clone(), f.clone(), &mu_f, vm).ok_or(Unseparated { what: Stage::Dual })?;
-    work += w;
     let errors = FoldErrors {
         map: grown(mapped.relative, mapped.ratio),
-        dual: grown(dualled.relative, dualled.ratio),
+        dual: f64::NAN,
         q_hat: mapped.first_ratio,
         map_ratio: mapped.ratio,
         solves: 0.0,
-        separation,
+        separation: f64::INFINITY,
     };
-    let fold = Fold { x, y, lambda, lambda_f, errors, p: p.to_vec(), f, mu_f, den, c_f, z_s, dimension: d, basis: basis.clone() };
+    let fold = Fold {
+        x,
+        lambda,
+        dual: None,
+        errors,
+        p: p.to_vec(),
+        f,
+        mu_f,
+        den,
+        b_s,
+        c_s,
+        c_f,
+        z_s,
+        steps,
+        dimension: d,
+        basis: basis.clone(),
+    };
     Ok((fold, work))
 }
 
@@ -385,12 +443,14 @@ pub fn separated(fold: &Fold, mu_slow: &[C64]) -> bool {
 /// K_f". Precondition: `probes` the F_tot axes as lab operators on the node's states (n × n each), the fold made of
 /// the sector whose basis they are read in. Guarantee: K_a with tr(K_aρ) = f_a·[Y; I](−Λ_F)⁻¹·b(ρ̂) for every ρ, b the
 /// fast coordinate (I − XY)⁻¹(ρ̂_Q − Xρ̂_P): the fast part of ∫₀^∞ ⟨F_a(t)⟩ dt, Hermitian (taken (K + K†)/2, its
-/// anti-Hermitian rest round-off); `Unseparated` (`Stage::Solve`) where I − YX is singular. Work: (−Λ_F)⁻ᵀ on three
+/// anti-Hermitian rest round-off); `Unseparated` (`Stage::Solve`) where I − YX is singular, (`Stage::Dual`) where the
+/// fold has no dual (`fold_slow` without `dual`). Work: (−Λ_F)⁻ᵀ on three
 /// right-hand sides by Woodbury through r, the s-dimensional (I − YX) solve and the basis changes, counted.
 pub fn fast_noise(fold: &Fold, probes: &[Mat; 3]) -> Result<([Herm; 3], Work), Unseparated> {
     let (q, s) = (fold.x.rows, fold.x.cols);
     let n = fold.basis.n;
     let mut work = Work::default();
+    let Some(dual) = fold.dual.as_ref() else { return Err(Unseparated { what: Stage::Dual }) };
     // The probes on the dressed places, their P and Q parts: rhs = f_Q + Yᵀf_P (q × 3), f_P kept (s × 3).
     let mut fp = Mat::zeros(s, 3);
     let mut fq = Mat::zeros(q, 3);
@@ -404,19 +464,19 @@ pub fn fast_noise(fold: &Fold, probes: &[Mat; 3]) -> Result<([Herm; 3], Work), U
             fq[(i, a)] = f[k];
         }
     }
-    let yt = transpose(&fold.y);
+    let yt = transpose(&dual.y);
     let (ytf, w) = Mat::mul(&yt, &fp);
     work += w;
     work += fq.add_scaled(C64::ONE, &ytf);
     // w = (−Λ_F)⁻ᵀ·rhs = −Λ_F⁻ᵀ·rhs.
-    let (mut wv, w) = fold.lambda_f.solve_transposed(&fq);
+    let (mut wv, w) = dual.lambda_f.solve_transposed(&fq);
     work += w;
     for z in wv.data.iter_mut() {
         *z = -*z;
     }
     // k_Q = w + Yᵀ(I − YX)⁻ᵀXᵀw; k_P = −Xᵀk_Q.
     let xt = transpose(&fold.x);
-    let (yx, w) = Mat::mul(&fold.y, &fold.x);
+    let (yx, w) = Mat::mul(&dual.y, &fold.x);
     work += w;
     let mut small = Mat::identity(s);
     work += small.add_scaled(-C64::ONE, &yx);
@@ -473,9 +533,12 @@ fn rows_of(m: &Mat, idx: &[usize]) -> Mat {
 /// The columns `idx` of m.
 fn cols_of(m: &Mat, idx: &[usize]) -> Mat {
     let mut out = Mat::zeros(m.rows, idx.len());
-    for r in 0..m.rows {
-        for (j, &k) in idx.iter().enumerate() {
-            out[(r, j)] = m[(r, k)];
+    if idx.is_empty() {
+        return out;
+    }
+    for (row, dst) in m.data.chunks_exact(m.cols).zip(out.data.chunks_exact_mut(idx.len())) {
+        for (o, &k) in dst.iter_mut().zip(idx) {
+            *o = row[k];
         }
     }
     out

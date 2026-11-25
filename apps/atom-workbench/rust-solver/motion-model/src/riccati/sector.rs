@@ -128,28 +128,15 @@ impl Sector {
             }
         }
         work += Work(COMPLEX * (d * r) as f64);
-        // C (r × d): C_(ij),(ab) = Σ_c (L_cV)_ia·(L_cV)_jb*.
-        let mut cm = Mat::zeros(r, d);
+        // C (r × d): C_(ij),(ab) = Σ_c (L_cV)_ia·(L_cV)_jb*, one product over the channels (`refill`).
+        let mut lv = Vec::with_capacity(channels.len());
         for l in channels {
             let (m, wk) = Mat::mul(l, &v);
             work += wk;
-            for i in 0..ng {
-                for j in 0..ng {
-                    let row = i * ng + j;
-                    for a in 0..n {
-                        let ma = m[(i, a)];
-                        if ma == C64::ZERO {
-                            continue;
-                        }
-                        for b in 0..n {
-                            let at = (row, a * n + b);
-                            cm[at] = cm[at].mul_add(ma, m[(j, b)].conj());
-                        }
-                    }
-                }
-            }
-            work += Work(COMPLEX * (r * d) as f64);
+            lv.push(m);
         }
+        let (cm, wk) = refill(&lv, &lv, n, ng);
+        work += wk;
         let basis = Arc::new(Basis { n, g: ng, v, w, pairs });
         Ok((Sector { dimension: d, mu, b: bm, c: cm, ground_like, basis, t }, work))
     }
@@ -215,30 +202,19 @@ impl Sector {
             *z = C64::new(z.im, -z.re);
         }
         let ahat_adj = ahat.adjoint();
-        // Ċ (r × d).
-        let r = g * g;
-        let mut cdot = Mat::zeros(r, d);
+        // Ċ (r × d): Σ_c [(L̇_cV)_ia(L_cV)_jb* + (L_cV)_ia(L̇_cV)_jb*], one product over both halves (`refill`).
+        let (mut left, mut right) = (Vec::with_capacity(2 * lc.len()), Vec::with_capacity(2 * lc.len()));
         for (l, ld) in lc.iter().zip(&ldot) {
             let (lv, w1) = Mat::mul(l, &self.basis.v);
             let (ldv, w2) = Mat::mul(ld, &self.basis.v);
             work += w1 + w2;
-            for i in 0..g {
-                for j in 0..g {
-                    let row = i * g + j;
-                    for a in 0..n {
-                        let (x1, x2) = (ldv[(i, a)], lv[(i, a)]);
-                        if x1 == C64::ZERO && x2 == C64::ZERO {
-                            continue;
-                        }
-                        for b in 0..n {
-                            let at = (row, a * n + b);
-                            cdot[at] = cdot[at].mul_add(x1, lv[(j, b)].conj()).mul_add(x2, ldv[(j, b)].conj());
-                        }
-                    }
-                }
-            }
-            work += Work(2.0 * COMPLEX * (r * d) as f64);
+            left.push(ldv.clone());
+            right.push(lv.clone());
+            left.push(lv);
+            right.push(ldv);
         }
+        let (cdot, w) = refill(&left, &right, n, g);
+        work += w;
         // Â·σ + σ·Â† on every column at once: Â·[σ_1 … σ_k] (n × n·k) and [σ_1; …; σ_k]·Â† (n·k × n), plus B·(Ċ·m).
         let k = m.cols;
         let mut wide = Mat::zeros(n, n * k);
@@ -353,6 +329,35 @@ impl Sector {
         }
         (gdot, lc, ldot, work)
     }
+}
+
+/// R_(ij),(ab) = Σ_c left_c[i][a]·right_c[j][b]* on the ground rows i, j < g (r × d, r = g²): one product
+/// A·B† of A_(ia),c = left_c[i][a] and B_(jb),c = right_c[j][b] ((g·n) × channels each), read at ((i, j), (a, b)).
+/// The refill's C (left = right = L_cV) and its derivative Ċ. Work: (g·n)²·channels `COMPLEX` and the moves.
+fn refill(left: &[Mat], right: &[Mat], n: usize, g: usize) -> (Mat, Work) {
+    let nc = left.len();
+    let mut a = Mat::zeros(g * n, nc);
+    let mut b = Mat::zeros(g * n, nc);
+    for c in 0..nc {
+        for i in 0..g {
+            for x in 0..n {
+                a[(i * n + x, c)] = left[c][(i, x)];
+                b[(i * n + x, c)] = right[c][(i, x)];
+            }
+        }
+    }
+    let (prod, work) = Mat::mul(&a, &b.adjoint());
+    let mut out = Mat::zeros(g * g, n * n);
+    for i in 0..g {
+        for j in 0..g {
+            for x in 0..n {
+                for y in 0..n {
+                    out[(i * g + j, x * n + y)] = prod[(i * n + x, j * n + y)];
+                }
+            }
+        }
+    }
+    (out, work + Work(MOVED * (3 * g * n * nc + g * g * n * n) as f64))
 }
 
 /// A channel at time t: Σ_k L_c⁽ᵏ⁾e^{−iΩ_k t} of its components (slot, value). Work: n² `COMPLEX` a component.
