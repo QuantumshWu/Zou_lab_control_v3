@@ -27,12 +27,13 @@ pub struct Stability {
     pub kick_curvature: f64,
 }
 
-/// Whether the step τ is inside the stability edge (spec §1). Owner: "稳定边", the one test. Guarantee:
-/// cos ωτ − (ω_k²τ²/2)·sin(ωτ)/(ωτ) > −1 (sin x/x = c₁(x²), exact at ω = 0). Work: 2 `ELEMENTARY` + 6.
+/// Whether the step τ is inside the stability edge (spec §1). Owner: "稳定边", the one test. Guarantee: ωτ < π (the
+/// exact flow's half turn, past which the linearized map's rotation aliases: the old engine's `stable`) and
+/// cos ωτ − (ω_k²τ²/2)·sin(ωτ)/(ωτ) > −1 (sin x/x = c₁(x²), exact at ω = 0). Work: 2 `ELEMENTARY` + 7.
 pub fn stable(tau: f64, stability: &Stability) -> bool {
     let wt = stability.omega * tau;
     let (c0, c1, _) = stumpff(wt * wt);
-    c0 - 0.5 * stability.kick_curvature * tau * tau * c1 > -1.0
+    wt < std::f64::consts::PI && c0 - 0.5 * stability.kick_curvature * tau * tau * c1 > -1.0
 }
 
 /// sin(s)/s, or sinh(s)/s when `hyperbolic`, of s ≥ 0: the series 1 ∓ s²/6 where its next term s⁴/120 is within the
@@ -141,14 +142,15 @@ impl Reference {
     /// Precondition: `potential` the reference state's trap potential. Guarantee: the same p forwards and backwards (a
     /// pure function of the point and the half step). Returns the reference and (r_h, κ_h), the half flow's reach.
     /// Err: the map is no contraction at this step (a move that does not shrink), a reach that is no number, or the
-    /// rounds exhausted -- the scheme refuses the step. Work: per round `potential`'s, `of`'s and a flow's.
+    /// rounds exhausted -- the scheme refuses the step; the error carries the work spent to it. Work: per round
+    /// `potential`'s, `of`'s and a flow's.
     pub fn at(
         potential: &dyn Fn(&Vec3) -> (Quadratic, Work),
         r: &Vec3,
         kappa: &Vec3,
         half: f64,
         hbar_over_mass: f64,
-    ) -> Result<(Reference, (Vec3, Vec3), Work), String> {
+    ) -> Result<(Reference, (Vec3, Vec3), Work), (String, Work)> {
         let hm = hbar_over_mass;
         let apart = |a: &Vec3, b: &Vec3| (0..3).map(|i| (a[i] - b[i]).abs()).fold(0.0, f64::max);
         let mut p: Vec3 = std::array::from_fn(|a| r[a] + hm * kappa[a] * half);
@@ -157,12 +159,12 @@ impl Reference {
         for _ in 0..ROUNDS {
             let (q, w) = potential(&p);
             work += w.0;
-            let (reference, w) = Reference::of(&q, &p)?;
+            let (reference, w) = Reference::of(&q, &p).map_err(|e| (e, Work(work)))?;
             work += w.0 + FLOW_WORK + 12.0;
             let ((rh, kh), sizes) = reference.reach(r, kappa, half, hm, &[0.0; 3]);
             let moved = apart(&rh, &p);
             if !moved.is_finite() || !kh.iter().all(|k| k.is_finite()) {
-                return Err("the reference's reach is not a number".into());
+                return Err(("the reference's reach is not a number".into(), Work(work)));
             }
             if last.is_finite() {
                 contraction = contraction.max(moved / last);
@@ -173,11 +175,11 @@ impl Reference {
                 return Ok((reference, (rh, kh), Work(work)));
             }
             if moved >= last {
-                return Err("the reference's fixed point is no contraction at this step".into());
+                return Err(("the reference's fixed point is no contraction at this step".into(), Work(work)));
             }
             (last, before, p) = (moved, kh, rh);
         }
-        Err("the reference's fixed point did not converge".into())
+        Err(("the reference's fixed point did not converge".into(), Work(work)))
     }
 
     /// The exact flow on V_ref for a time t (either sign): (r, κ) ↦ (r(t), κ(t)) by the Stumpff functions. Guarantee:

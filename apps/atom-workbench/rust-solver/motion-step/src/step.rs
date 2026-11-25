@@ -10,6 +10,7 @@
 //! inputs alone, no state across steps (`01_principles.md` §3.8).
 
 use crate::brownian::Brownian;
+use crate::cut;
 use crate::domain::{fastest_decay, resolved};
 use crate::jump::find;
 use crate::kick::{kick, Sums};
@@ -36,7 +37,8 @@ pub struct Refused {
 /// `18_solve.md` §5).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum StepError {
-    Refused(Refused),
+    /// Refused, with the work the attempt spent before the refusal.
+    Refused(Refused, Work),
     Failed(String),
 }
 
@@ -125,6 +127,12 @@ pub(crate) struct Stepped {
     pub photons: Vec<f64>,
     /// The fast part's account times τ (µs): the map's error and the white-noise approximation's (ν/κ_F,min)².
     pub fast_account: (f64, f64),
+    /// The least tweezer intensity share s over the step's nodes.
+    pub least_intensity: f64,
+    /// The hazard λ (1/µs) of the start state at the middle node, and one jump's counted work there (`probe_step`'s
+    /// jump power λ·w).
+    pub hazard: f64,
+    pub jump_work: f64,
     pub path: Option<Path>,
     pub work: Work,
 }
@@ -261,6 +269,20 @@ fn form(m: &[C64], x: &[C64]) -> C64 {
     s
 }
 
+/// ⟨a|M|b⟩ of a row-major n × n slice.
+fn bilinear(m: &[C64], a: &[C64], b: &[C64]) -> C64 {
+    let n = a.len();
+    let mut s = C64::ZERO;
+    for p in 0..n {
+        let mut row = C64::ZERO;
+        for q in 0..n {
+            row = row.mul_add(m[p * n + q], b[q]);
+        }
+        s = s.mul_add(a[p].conj(), row);
+    }
+    s
+}
+
 /// A matrix from a row-major n × n slice.
 fn matrix(n: usize, data: &[C64]) -> Mat {
     Mat { rows: n, cols: n, data: data.to_vec() }
@@ -277,12 +299,12 @@ impl Step {
         let (tau, model, hm) = (self.tau, ctx.model, ctx.hbar_over_mass);
         let (half, t0) = (0.5 * tau, state.t);
         let tm = t0 + half;
-        let refuse = |reason: String| StepError::Refused(Refused { t: t0, reason });
+        let refuse = |reason: String, spent: f64| StepError::Refused(Refused { t: t0, reason }, Work(spent));
         let (r_start, kappa_start) = (state.r, state.kappa);
         let mut work = 0.0;
         // A: the reference and the half flow.
         let _pr = crate::prof::section("reference");
-        let (reference, (rh, kh), w) = Reference::at(&|p| ctx.potential(p), &state.r, &state.kappa, half, hm).map_err(refuse)?;
+        let (reference, (rh, kh), w) = Reference::at(&|p| ctx.potential(p), &state.r, &state.kappa, half, hm).map_err(|(e, spent)| refuse(e, spent.0))?;
         work += w.0;
         drop(_pr);
         let mid = node_at(model, &rh, &kh, tm).map_err(StepError::Failed)?;
@@ -344,10 +366,29 @@ impl Step {
         let hazard_work = (nodes.len() * slots) as f64 * COMPLEX * (n * n + n) as f64 + 2.0 * slots as f64 * ELEMENTARY;
         let (intensity, w) = model.scene().light().intensity_share(&rh);
         work += w.0 + hazard_work;
+        // The least tweezer intensity share over the step's nodes (the run's `Outcome::least_intensity`).
+        let mut least_intensity = intensity;
+        if let Some((minus, plus)) = &ends {
+            for node in [minus, plus] {
+                let (s, w) = model.scene().light().intensity_share(&node.r);
+                work += w.0;
+                least_intensity = least_intensity.min(s);
+            }
+        }
         let split = model.split();
         let certificate = split.split.then(|| (model.reach(), split.kappa_split.as_slice()));
-        if !resolved(ctx.limit, certificate, hazard(&x0, 0.0), intensity, &kh) {
-            return Ok(Stepped { deviation: (0.0, 0.0), unresolved: true, lost: None, readings: Vec::new(), photons: Vec::new(), fast_account: (0.0, 0.0), path: None, work: Work(work) });
+        let start_hazard = hazard(&x0, 0.0);
+        // One jump's counted work on this step's nodes: the channels at the jump and the photon (`photon.rs`'s counts).
+        let parts: usize = mid.channels().iter().map(|c| c.components.len()).sum();
+        let n2 = (n * n) as f64;
+        let jump_work = 4.0 * COMPLEX * n2 * (parts * nodes.len()) as f64
+            + COMPLEX * n2 * mid.channels().len() as f64 * 4.0
+            + 9.0 * COMPLEX * n as f64
+            + 2.0 * (3.0 * ELEMENTARY + 30.0)
+            + 12.0 * n as f64
+            + 2.0 * ELEMENTARY;
+        if !resolved(ctx.limit, certificate, start_hazard, intensity, &kh) {
+            return Ok(Stepped { deviation: (0.0, 0.0), unresolved: true, lost: None, readings: Vec::new(), photons: Vec::new(), fast_account: (0.0, 0.0), least_intensity, hazard: start_hazard, jump_work, path: None, work: Work(work) });
         }
         // B: Ĥ₀ with the Doppler diagonal, D's terms.
         let mut g0 = matrix(n, mid.generator(0));
@@ -379,7 +420,7 @@ impl Step {
         for t in &mut terms {
             t.partner = t.partner.and_then(|p| kept.iter().position(|&k| k == p));
         }
-        let (picture, w) = Picture::new(&g0, &ctx.blocks, terms, tau).map_err(refuse)?;
+        let (picture, w) = Picture::new(&g0, &ctx.blocks, terms, tau).map_err(|e| refuse(e, work))?;
         work += w.0;
         // The envelope bound's reached components, warm within this step alone.
         let mut amplitudes = vec![0.0_f64; n];
@@ -439,25 +480,93 @@ impl Step {
                 let _pq = crate::prof::section("quadrature: panels (states, sums, law)");
                 let mut from = s_a;
                 if crossed > log_threshold {
+                    // The cut by cost (`cut::choose`): the groups' rule where it is exact and pays, else the flat one.
+                    let flat = cut::flat_points(bandwidth, (hi - s_a) * tau, DEGREE);
+                    let pair_work = COMPLEX * (2 + 2 * slots * nodes.len()) as f64 * (n * n) as f64;
+                    let (chosen, w) = cut::choose(&picture, &skip, hi, &amplitudes, &bound, (flat, bandwidth), point_work, pair_work, DEGREE);
+                    work += w.0;
                     let (panels, w) = lay(s_a, hi, tau, bandwidth, DEGREE, point_work);
+                    work += w.0;
+                    let ends: Vec<f64> = match &chosen {
+                        Some(c) => (1..=c.panels).map(|p| if p == c.panels { hi } else { s_a + (hi - s_a) * p as f64 / c.panels as f64 }).collect(),
+                        None => panels.ends.clone(),
+                    };
                     let (points, w1) = panels.nodes();
-                    work += w.0 + w1.0;
+                    work += w1.0;
                     let mut k = 0usize;
-                    for &panel_end in &panels.ends {
-                        let m = points.len() / panels.ends.len();
+                    let mut start = s_a;
+                    for &panel_end in &ends {
                         let (mut part, w) = Sums::new(slots, nodes.len(), n);
                         work += w.0;
                         let mut law = law_a;
-                        for &(s, wt) in &points[k..k + m] {
-                            let (x, w) = picture.state_at(&skip, s);
-                            work += w.0 + part.add(wt * tau, &lag(s), &phases(s), &x).0 + hazard_work;
-                            law -= wt * tau * hazard(&x, s);
+                        match &chosen {
+                            None => {
+                                let m = points.len() / panels.ends.len();
+                                for &(s, wt) in &points[k..k + m] {
+                                    let (x, w) = picture.state_at(&skip, s);
+                                    work += w.0 + part.add(wt * tau, &lag(s), &phases(s), &x).0 + hazard_work;
+                                    law -= wt * tau * hazard(&x, s);
+                                }
+                                k += m;
+                            }
+                            Some(c) => {
+                                let _pc = crate::prof::section("quadrature: cut panels");
+                                let (centre, h) = (0.5 * (start + panel_end), 0.5 * (panel_end - start));
+                                let rule = motion_core::gauss_legendre(c.points);
+                                // Per (g, q, slot) the phase's weights on the panel's nodes.
+                                let g = c.groups.len();
+                                let mut weights: Vec<Vec<C64>> = Vec::with_capacity(g * g * slots);
+                                for gi in 0..g {
+                                    for qi in 0..g {
+                                        for kk in 0..slots {
+                                            let omega = c.centres[gi] - c.centres[qi] + nu[kk];
+                                            let (pw, w) = cut::phase_weights(c.points, -omega * tau * h);
+                                            work += w.0 + ELEMENTARY;
+                                            let shift = C64::cis(-omega * tau * (centre - skip.a)) * at_middle[kk] * C64::cis(-nu[kk] * tau * skip.a);
+                                            weights.push(pw.iter().map(|x| (*x * shift).scale(h)).collect());
+                                        }
+                                    }
+                                }
+                                for (i, &t) in rule.nodes.iter().enumerate() {
+                                    let s = centre + h * t;
+                                    let (z, w) = picture.eigen_at(&skip, s);
+                                    work += w.0;
+                                    let parts: Vec<Vec<C64>> = c
+                                        .groups
+                                        .iter()
+                                        .zip(&c.centres)
+                                        .map(|(gr, &cg)| {
+                                            let (v, w) = cut::demodulated(&picture, &z, gr, cg, s - skip.a);
+                                            work += w.0;
+                                            v
+                                        })
+                                        .collect();
+                                    let norm: f64 = parts.iter().map(|v| v.iter().map(|c| c.norm_sqr()).sum::<f64>()).sum();
+                                    let l = lag(s);
+                                    for gi in 0..g {
+                                        for qi in 0..g {
+                                            for kk in 0..slots {
+                                                let wgt = weights[(gi * g + qi) * slots + kk][i].scale(tau / norm);
+                                                for (j, node) in nodes.iter().enumerate() {
+                                                    let f = wgt.scale(l[j]);
+                                                    if f == C64::ZERO {
+                                                        continue;
+                                                    }
+                                                    part.add_outer(kk, j, f, &parts[gi], &parts[qi]);
+                                                    law -= (f * bilinear(&node.decay(kk).data, &parts[qi], &parts[gi])).re;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    work += pair_work * (g * g) as f64;
+                                }
+                            }
                         }
-                        k += m;
                         if law > log_threshold {
                             sums.merge(&part);
                             law_a = law;
                             from = panel_end;
+                            start = panel_end;
                             continue;
                         }
                         // Edge 1: the root in this panel, by Newton back from its end.
@@ -515,7 +624,7 @@ impl Step {
                 let (x_end, w) = picture.state_at(&skip, end);
                 work += w.0;
                 if !x_end.iter().all(|c| c.re.is_finite() && c.im.is_finite()) {
-                    return Err(refuse("the propagated state is not a number".into()));
+                    return Err(refuse("the propagated state is not a number".into(), work));
                 }
                 match found {
                     None => {
@@ -549,13 +658,23 @@ impl Step {
                             *state = State { t, r: rh, kappa: at_jump, psi: to_psi(&x_a, j.u), jumps: state.jumps, log_norm: 0.0 };
                             // The step before the jump on the reference flow alone (the windows and readings take it).
                             let path = Path { reference, t0, tau, r0: r_start, kappa0: kappa_start, drive: [0.0; 3], factor: [[0.0; 3]; 3], increment: [0.0; 3], moment: [0.0; 3], hbar_over_mass: hm };
-                            return Ok(Stepped { deviation: deviation(&nodes, tau), unresolved: false, lost: Some(t), readings, photons, fast_account: (0.0, 0.0), path: Some(path), work: Work(work) });
+                            return Ok(Stepped { deviation: deviation(&nodes, tau), unresolved: false, lost: Some(t), readings, photons, fast_account: (0.0, 0.0), least_intensity, hazard: start_hazard, jump_work, path: Some(path), work: Work(work) });
                         }
                     }
                 }
             }
             if lo == -0.5 {
                 x_mid = Some(x_a.clone());
+            }
+        }
+        // Every stop of the step is read: one at the step's end (or a rounding past it) is read on the end state.
+        if next_stop < stops.len() {
+            let (rows, w) = Context::rows(&nodes, &lag(0.5), &x_a);
+            work += w.0;
+            let norm: f64 = x_a.iter().map(|c| c.norm_sqr()).sum();
+            let psi: Vec<C64> = to_psi(&x_a, 0.5).iter().map(|c| c.scale(1.0 / norm.sqrt())).collect();
+            for &t in &stops[next_stop..] {
+                readings.push(Bystander { t, rows: rows.clone(), psi: psi.clone(), jumps: state.jumps, log_norm: law_a });
             }
         }
         // The kick at r_h.
@@ -608,7 +727,7 @@ impl Step {
         let psi = to_psi(&x_a, 0.5);
         let norm: f64 = psi.iter().map(|c| c.norm_sqr()).sum();
         if !(norm > 0.0 && norm.is_finite()) || !r1.iter().chain(&k1).all(|x| x.is_finite()) {
-            return Err(refuse("the step's end is not a number".into()));
+            return Err(refuse("the step's end is not a number".into(), work));
         }
         let scale = 1.0 / norm.sqrt();
         let path = Path {
@@ -625,7 +744,7 @@ impl Step {
         };
         *state = State { t: t0 + tau, r: r1, kappa: k1, psi: psi.iter().map(|c| c.scale(scale)).collect(), jumps: state.jumps, log_norm: law_a };
         work += n as f64 * (ELEMENTARY + 2.0 * COMPLEX);
-        Ok(Stepped { deviation: deviation(&nodes, tau), unresolved: false, lost: None, readings, photons, fast_account, path: Some(path), work: Work(work) })
+        Ok(Stepped { deviation: deviation(&nodes, tau), unresolved: false, lost: None, readings, photons, fast_account, least_intensity, hazard: start_hazard, jump_work, path: Some(path), work: Work(work) })
     }
 }
 

@@ -122,6 +122,10 @@ pub struct Outcome {
     /// relative error and the white-noise approximation's (ν/κ_F,min)², each summed over the steps times τ
     /// (`14_step.md` §7 step 7); zero on all-ground models. Reader: motion-solve's ledger, the optical item.
     pub fast_account: (f64, f64),
+    /// The least tweezer intensity share s ∈ [0, 1] over every node the trajectory walked (`Light::intensity_share` at
+    /// the nodes' places; +∞ with no step made). Reader: motion-solve, the low end of the tables it buys over the walked
+    /// range (`Plan::buy_over`).
+    pub least_intensity: f64,
 }
 
 /// One trajectory: its start, its streams and its Brownian lattice (spec §9).
@@ -155,6 +159,7 @@ struct Run<'m> {
     readings: Vec<Reading>,
     deviation: (f64, f64),
     fast_account: (f64, f64),
+    least_intensity: f64,
     work: f64,
     photons: (u64, f64),
     steps: u64,
@@ -164,6 +169,10 @@ struct Run<'m> {
     states: Vec<State>,
     /// The constant step (µs).
     tau: f64,
+    /// The index of the next stop to read.
+    next_stop: usize,
+    /// The first step's jump power λ·w (`probe_step`).
+    jump_power: Option<f64>,
 }
 
 /// An empty window's sums.
@@ -242,11 +251,16 @@ impl<'m> Run<'m> {
     /// trajectory ends in it.
     fn advance(&mut self, reads: &Reads, stops: &[f64], h: f64) -> Option<Fate> {
         let t0 = self.state.t;
-        let inside: Vec<f64> = stops.iter().copied().filter(|&s| s > t0 && s <= t0 + h).collect();
+        // The stops of this stretch by index (each read once, its t the stop itself): those up to its end and a rounding
+        // past it, so a stop on a step end is never lost to the accumulated time.
+        let t1 = t0 + h;
+        let edge = t1 + rounding(4) * t1.abs();
+        let inside: Vec<f64> = stops[self.next_stop.min(stops.len())..].iter().copied().take_while(|&s| s <= edge).collect();
         let before = (self.state.clone(), self.brownian.branch.clone());
         match (Step { tau: h }).attempt(&self.ctx, &mut self.state, &mut self.brownian, &inside) {
             Err(StepError::Failed(reason)) => Some(Fate::Failed { t: t0, reason }),
-            Err(StepError::Refused(refused)) => {
+            Err(StepError::Refused(refused, spent)) => {
+                self.work += spent.0;
                 (self.state, self.brownian.branch) = before;
                 if 0.5 * h <= rounding(4) * t0.abs().max(h) {
                     return Some(Fate::Failed { t: t0, reason: format!("refused to the time's round-off: {}", refused.reason) });
@@ -255,8 +269,10 @@ impl<'m> Run<'m> {
             }
             Ok(stepped) => {
                 self.work += stepped.work.0;
+                self.jump_power.get_or_insert(stepped.hazard * stepped.jump_work);
                 self.deviation = (self.deviation.0 + stepped.deviation.0, self.deviation.1 + stepped.deviation.1);
                 self.fast_account = (self.fast_account.0 + stepped.fast_account.0, self.fast_account.1 + stepped.fast_account.1);
+                self.least_intensity = self.least_intensity.min(stepped.least_intensity);
                 for k in &stepped.photons {
                     self.photons = (self.photons.0 + 1, self.photons.1 + k * k);
                 }
@@ -268,10 +284,12 @@ impl<'m> Run<'m> {
                     let path = stepped.path.clone().expect("a lost step has its path to the jump");
                     self.sum_windows(reads, &path, t0, t);
                     self.read(&stepped, &path);
+                    self.next_stop += stepped.readings.len();
                     return Some(Fate::Lost { t });
                 }
                 let path = stepped.path.clone().expect("a finished step has its path");
                 self.sum_windows(reads, &path, t0, t0 + h);
+                self.next_stop += stepped.readings.len();
                 self.read(&stepped, &path);
                 let (loss, w) = self.ctx.model.scene().loss_energy(&self.ctx.depths, &self.state.r, &self.state.kappa, &self.populations());
                 self.work += w.0;
@@ -290,6 +308,52 @@ impl<'m> Run<'m> {
 
     fn checkpoint(&self, reads: &Reads) -> Checkpoint {
         Checkpoint { state: self.state.clone(), branch: self.brownian.branch.clone(), open: self.open(reads), photons: self.photons, steps: self.steps, tau: self.tau }
+    }
+}
+
+/// One step of `model` from `state` at τ, priced (`18_solve.md` §3: a candidate's counted work a µs on the first
+/// rung, the prototype's `price`): the run's own stretch (`Run::advance`, the same `Step::attempt`, its refusals
+/// halved over the same τ, the refused attempts' work counted in, the loss checked), with the streams of (`seed`,
+/// `trajectory`) and the Brownian lattice `lattice`. Precondition: `state.psi` on this model's P (normalized), V_ref's
+/// reference state its largest ground population. Guarantee: bit-equal to a run's first step from that state with that
+/// reference: the length the stretch covered (µs; τ, or to the loss), the counted work, and the jump power λ·w (counted
+/// work a µs): the stretch's first step's start state's hazard at its middle node times one jump's counted work there.
+/// Err where the model gives no number, the state is unresolved there, or the step is refused down to the time's
+/// round-off. Work: the stretch's.
+pub fn probe_step(model: &Model, state: &State, tau: f64, seed: u64, trajectory: u64, lattice: f64) -> Result<(f64, Work, f64), String> {
+    let retained = &model.retained().states;
+    if state.psi.len() != retained.len() {
+        return Err(format!("the state has {} amplitudes, the model's P {}", state.psi.len(), retained.len()));
+    }
+    let ground = (0..retained.len())
+        .filter(|&p| retained[p] < GROUND)
+        .max_by(|&a, &b| state.psi[a].norm_sqr().total_cmp(&state.psi[b].norm_sqr()))
+        .map_or(0, |p| retained[p]);
+    let mut run = Run {
+        ctx: Context::of(model, seed, trajectory, ground),
+        state: state.clone(),
+        brownian: Brownian::new(seed, trajectory, lattice),
+        sums: Vec::new(),
+        readings: Vec::new(),
+        deviation: (0.0, 0.0),
+        fast_account: (0.0, 0.0),
+        least_intensity: f64::INFINITY,
+        work: 0.0,
+        photons: (0, 0.0),
+        steps: 0,
+        rows: Vec::new(),
+        states: Vec::new(),
+        tau,
+        next_stop: 0,
+        jump_power: None,
+    };
+    let fate = run.advance(&Reads::default(), &[], tau);
+    let power = run.jump_power.unwrap_or(0.0);
+    match fate {
+        None | Some(Fate::Held) => Ok((tau, Work(run.work), power)),
+        Some(Fate::Lost { t }) => Ok((t - state.t, Work(run.work), power)),
+        Some(Fate::Unresolved { t }) => Err(format!("unresolved at {t} µs")),
+        Some(Fate::Failed { reason, .. }) => Err(reason),
     }
 }
 
@@ -316,7 +380,7 @@ impl Trajectory {
                 (State { t: 0.0, r: self.start.r, kappa: self.start.kappa, psi, jumps: 0, log_norm: 0.0 }, (0, 0.0), 0)
             }
         };
-        Run { ctx, state, brownian, sums, readings: Vec::new(), deviation: (0.0, 0.0), fast_account: (0.0, 0.0), work: 0.0, photons, steps, rows: Vec::new(), states: Vec::new(), tau }
+        Run { ctx, state, brownian, sums, readings: Vec::new(), deviation: (0.0, 0.0), fast_account: (0.0, 0.0), least_intensity: f64::INFINITY, work: 0.0, photons, steps, rows: Vec::new(), states: Vec::new(), tau, next_stop: 0, jump_power: None }
     }
 
     /// The run to the end at the constant step τ, reading at `stops` (spec §9). Precondition: τ inside the stability
@@ -344,7 +408,8 @@ impl Trajectory {
         }
         // The readings after the end: not held once lost; none for unresolved or failed trajectories.
         if let Fate::Lost { t } = fate {
-            for &s in stops.iter().filter(|&&s| s > t) {
+            let _ = t;
+            for &s in &stops[run.next_stop.min(stops.len())..] {
                 run.readings.push(Reading { t: s, held: false, rows: run.rows.clone(), r: run.state.r, kappa: run.state.kappa, windows: [None, None, None] });
             }
         }
@@ -371,6 +436,7 @@ impl Trajectory {
             jumps: run.photons.0,
             photon_k2: run.photons.1,
             fast_account: run.fast_account,
+            least_intensity: run.least_intensity,
         }
     }
 
