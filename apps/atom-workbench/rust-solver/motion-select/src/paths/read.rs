@@ -20,6 +20,9 @@ pub(crate) struct Read {
     pub populations: [f64; GROUND],
     /// The state's trace before the normalization.
     pub trace: f64,
+    /// The variant's accumulated lattice rounding to here, relative (the cells' estimates summed, spec §9.5): the
+    /// floor below which §7.4's q̂ is not read.
+    pub round: f64,
 }
 
 /// The rows (lift·ρ·lift†)_ss of the unnormalized lab density of a full dressed coordinate w, and Re tr ρ. Work: the
@@ -55,8 +58,9 @@ fn rows_of_lab(site: &Site, rho: &Mat) -> (Vec<C64>, f64, Work) {
     (rows, tr, Work(COMPLEX * (lift.rows * n * n) as f64))
 }
 
-/// The readings of a full dressed coordinate w at a site. Work: as `rows_of`, the operators' n², counted.
-pub(crate) fn reading(site: &Site, w: &[C64]) -> (Read, Work) {
+/// The readings of a full dressed coordinate w at a site: the rows, and with `temperature` F̄ and D_loc (the value
+/// variant's, from the node's probes; zero where the node holds none). Work: as `rows_of`, the operators' n², counted.
+pub(crate) fn reading(site: &Site, w: &[C64], temperature: bool) -> (Read, Work) {
     let (mut rho, mut work) = site.sector.unembed(w);
     let (rows, tr, wk) = rows_of_lab(site, &rho);
     work += wk;
@@ -76,13 +80,16 @@ pub(crate) fn reading(site: &Site, w: &[C64]) -> (Read, Work) {
         *work += Work(COMPLEX * (o.rows * o.cols) as f64);
         s.re
     };
-    let force = [0, 1, 2].map(|a| read(&lab.force[a], &mut work));
-    let diffusion = [0, 1, 2].map(|a| read(&lab.diffusion[a], &mut work));
+    let (mut force, mut diffusion) = ([0.0; 3], [0.0; 3]);
+    if let (true, Some(f), Some(d)) = (temperature, &lab.force, &lab.diffusion) {
+        force = [0, 1, 2].map(|a| read(&f[a], &mut work));
+        diffusion = [0, 1, 2].map(|a| read(&d[a], &mut work));
+    }
     let mut populations = [0.0; GROUND];
     let g = GROUND.min(rho.rows);
     let total: f64 = (0..g).map(|i| rho[(i, i)].re).sum();
     for (i, p) in populations.iter_mut().enumerate().take(g) {
         *p = rho[(i, i)].re / total;
     }
-    (Read { t: site.t, rows, force, diffusion, rho, populations, trace: tr }, work)
+    (Read { t: site.t, rows, force, diffusion, rho, populations, trace: tr, round: 0.0 }, work)
 }
