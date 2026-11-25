@@ -100,7 +100,8 @@ pub struct RunRecord {
     /// The slow set P (model states) and the clusters (reader: the result's notes).
     pub slow_set: Vec<usize>,
     pub clusters: Vec<Vec<usize>>,
-    /// The selection's candidates: their explicit clusters, verdict and work (reader: the result's notes).
+    /// The selection's candidates: their explicit clusters, verdict and work; a candidate whose model could not be
+    /// built carries why in its verdict (reader: the result's notes).
     pub candidates: Vec<(Vec<usize>, String, f64)>,
     /// Every stage's time (ms) (reader: the result's notes).
     pub stage_times_ms: Vec<(String, f64)>,
@@ -353,6 +354,11 @@ pub(crate) fn notes(record: &RunRecord) -> Vec<String> {
         ));
     }
     notes.push(format!("慢集 {} 个态，{} 个能级簇", record.slow_set.len(), record.clusters.len()));
+    for (clusters, verdict, _) in &record.candidates {
+        if verdict.contains("模型建不成") {
+            notes.push(format!("候选（显式簇 {clusters:?}）判为不完整：{verdict}"));
+        }
+    }
     for e in &record.events {
         notes.push(e.clone());
     }

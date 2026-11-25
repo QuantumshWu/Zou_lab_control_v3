@@ -237,7 +237,7 @@ fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution, String> {
     record.tables = model.tables().map(|plan| plan.record());
     record.class_spreads = model.classes().iter().map(|c| c.spread).collect();
     record.slow_set = choice.p.states.clone();
-    record.candidates = choice.record.iter().map(|(c, j, w)| (c.clusters.clone(), format!("{j:?}"), w.0)).collect();
+    record.candidates = candidates(&choice);
     let explicit = choice.p.states.len();
     let method = format!(
         "半经典 3D：经典质点加条件内态；显式 {explicit} 个态（{} 个激发态）；步长 {} µs",
@@ -283,6 +283,22 @@ fn drop_readings(choice: &Choice, setup: &Setup, schedule: &Schedule, scout_runs
         }
     }
     readings
+}
+
+/// The selection's candidates for the run record (`20_ownership.md` §3): their explicit clusters, verdict and work; a
+/// candidate whose model could not be built (`Choice::failures`) carries why in its verdict, the others nothing more.
+fn candidates(choice: &Choice) -> Vec<(Vec<usize>, String, f64)> {
+    choice
+        .record
+        .iter()
+        .map(|(c, j, w)| {
+            let verdict = match choice.failures.iter().find(|(p, _)| *p == c.p) {
+                Some((_, why)) => format!("{j:?}（模型建不成：{why}）"),
+                None => format!("{j:?}"),
+            };
+            (c.clusters.clone(), verdict, w.0)
+        })
+        .collect()
 }
 
 /// The refusal where every trajectory failed before the first output after t = 0 (`18_solve.md` §5), with the
