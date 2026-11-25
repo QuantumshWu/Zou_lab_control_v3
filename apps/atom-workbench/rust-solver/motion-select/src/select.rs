@@ -96,9 +96,21 @@ pub trait Walks {
     fn state_at(&self, run: &(Trajectory, Outcome), t: f64) -> Result<WalkState, String>;
     /// The work per µs of a short scout of `candidate` at its own first-level step (`17_select.md` §4 step 3).
     fn scout_cost(&mut self, candidate: &Model) -> Result<(f64, Work), String>;
-    /// The work per µs of `candidate` at the ladder's first rung, the longest step its own scout may stand at (the
-    /// prototype's `price(model, first)`, solve.rs l.3152–3160, l.3250–3260): the price its W's lower end is read at.
-    fn first_rung_cost(&mut self, candidate: &Model) -> Result<(f64, Work), String>;
+    /// `candidate` priced at the ladder's first rung, the longest step its own scout may stand at (the prototype's
+    /// `priced_with`, solve.rs l.2733), against the cap `cap` (work per µs; ∞ for none): below it, its work per µs; the
+    /// share of the states it takes no step from (a fold that runs away there, `14_step.md` §8), in [0, 1], weighed by
+    /// dwell as the price is; and this pricing's counted work. Past it, the work spent to know so -- the pricing may stop
+    /// there (the price only decides whether a least W stands below the least found, spec 17 §4 step 3).
+    fn first_rung_cost(&mut self, candidate: &Model, cap: f64) -> Result<Price, String>;
+}
+
+/// A first-rung price against its cap (`Walks::first_rung_cost`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Price {
+    /// Below the cap: the work per µs, the share no step is taken from, the pricing's counted work.
+    Below { per_us: f64, share: f64, work: Work },
+    /// At or past the cap: the counted work spent to know so.
+    Above { work: Work },
 }
 
 /// The floors of the targets (`01_principles.md` §2), computed by the solve from the scout (the photons' mean k²
@@ -275,7 +287,28 @@ pub(crate) fn of_model(accounts: &Accounts, atom: &Atom, m: usize, times: &[f64]
 /// A complete candidate's work W (spec §3): the trajectories its looks need (`need::Spreads::need`, real
 /// trajectories by the scout's per-trajectory spreads) times its work per trajectory over the run.
 fn work_of(spreads: &need::Spreads, looks: &[Look], per_trajectory: f64, low: bool) -> f64 {
-    spreads.need(looks, low, false) * per_trajectory
+    let q = CONFIDENCE;
+    spreads.need(looks, &|l| if low { l.read.least(q) } else { l.read.most(q) }) * per_trajectory
+}
+
+/// What a share u of states no step is taken from books on a look at output k (the prototype's `unresolved`, impl-s
+/// solve.rs l.3017–3024, "booked whole", # The unresolved atoms): on what is shown -- the rows and the loss -- the share
+/// itself; on T the bound set's move of it, `shown_at[k].moved(runaway, &context.fixed.escape)`: the share-move bound
+/// (`Estimate::moved`) per lab axis at the bound set's K_max (`kinetic_bound`, solve.rs l.1354–1362) and the held
+/// atoms' mean motion on the axis's window at that output (estimate.rs `Motion::mean_speed`, l.996: "the window's rms
+/// of the held atoms' mean velocity", here `Outputs::path` of the scout's own estimate, `path`), the axes' mean;
+/// unbounded where no atom is held there (estimate.rs l.997: "unbounded where w is more and T is not read"). Nothing
+/// on the push and the mean velocity.
+fn unstepped(quantity: Quantity, share: f64, kinetic_max: f64, path: [Option<f64>; 3]) -> f64 {
+    match quantity {
+        Quantity::Row(_) | Quantity::Loss => share,
+        Quantity::Temperature if share == 0.0 => 0.0,
+        Quantity::Temperature => match path {
+            [Some(x), Some(y), Some(z)] => [x, y, z].iter().map(|&m| motion_stats::Estimate::moved(share, kinetic_max, m)).sum::<f64>() / 3.0,
+            _ => f64::INFINITY,
+        },
+        Quantity::Push(_) | Quantity::Velocity(_) => 0.0,
+    }
 }
 
 /// The output times read: every reading time of the scout's first full run.
@@ -304,6 +337,21 @@ pub fn select(
     let scout_model = build(&scouted.p)?;
     let atom = reference.atom().clone();
     let times = times_of(&scouted.runs);
+    // K_max of the bound set (the share-move bound's), the prototype's `kinetic_bound` (impl-s solve.rs l.1354–1362):
+    // "a held atom's loss energy is at most the escape value, so its kinetic energy is at most −V_prep(r; p), at most
+    // the prepared potential's deepest over every place and every ground population p -- V is the ground states'
+    // wells' convex sum, each the tweezer's intensity, largest at its focus, times its coefficient --: the deepest
+    // ground state's well at the focus, the trap's depth U₀". Here the escape value less that well (the prototype's
+    // escape is zero).
+    let kinetic_max = {
+        let depths = reference.depths();
+        let (wells, w) = reference.scene().trap_potential(&depths, &[0.0; 3]);
+        work += w;
+        let (loss, w) = reference.scene().loss_energy(&depths, &[0.0; 3], &[0.0; 3], &[1.0 / motion_atom::GROUND as f64; motion_atom::GROUND]);
+        work += w;
+        let bottom = wells.iter().map(|q| q.value).fold(f64::INFINITY, f64::min);
+        (loss.escape - bottom).max(0.0)
+    };
     // The scout's per-trajectory spreads at the outputs: the looks' real trajectory counts (`need`).
     let spreads = need::Spreads::of(&scouted.runs, &times, reference.scene().hbar_over_mass());
     let run_length = times.iter().copied().fold(0.0, f64::max);
@@ -348,11 +396,32 @@ pub fn select(
         let per_us_t = scouted.work_per_us.0 * run_length;
         // One candidate walked and judged against the reference and G (its model index 2; G itself is model 1 of
         // `first`).
-        let assess = |c: &Candidate, work: &mut Work| -> Result<Assessed, String> {
+        // A nominee's model and its first-rung price against `cap` (`Walks::first_rung_cost`): the price a µs and the
+        // share no step leaves, None past the cap.
+        let priced = |c: &Candidate, cap: f64, walks: &mut dyn Walks, work: &mut Work| -> Result<(Model, Option<(f64, f64)>), String> {
+            let model = if c.p == scouted.p { scout_model.clone() } else { build(&c.p)? };
+            match walks.first_rung_cost(&model, cap)? {
+                Price::Below { per_us, share, work: w } => {
+                    *work += w;
+                    Ok((model, Some((per_us, share))))
+                }
+                Price::Above { work: w } => {
+                    *work += w;
+                    Ok((model, None))
+                }
+            }
+        };
+        // Priced with no cap (the scan to the first complete reads the share): past none is no price.
+        let unbounded = |priced: Result<(Model, Option<(f64, f64)>), String>| -> Result<(Model, f64, f64), String> {
+            match priced? {
+                (model, Some((price, share))) => Ok((model, price, share)),
+                (_, None) => Err("priced past no cap".to_string()),
+            }
+        };
+        let assess = |c: &Candidate, model: Model, share: f64, work: &mut Work| -> Result<Assessed, String> {
             let (model, accounts, m, path_work) = if c.p == scouted.p {
-                (scout_model.clone(), first.clone(), 1, g_work)
+                (model, first.clone(), 1, g_work)
             } else {
-                let model = build(&c.p)?;
                 let (cw, w) = paths::walk_model(&paths, &model, false)?;
                 *work += w;
                 let path_work = cw.work().0;
@@ -361,13 +430,26 @@ pub fn select(
                 *work += w;
                 (model, accounts, 2, path_work)
             };
-            let (errs, looks) = errors(&accounts, m, &times, &of_g);
+            let (mut errs, mut looks) = errors(&accounts, m, &times, &of_g);
+            // The share no step leaves, booked whole into the account and its reads (the prototype's `unresolved`).
+            if share > 0.0 {
+                for (k, e) in errs.iter_mut().enumerate() {
+                    for (q, a, _) in e.entries.iter_mut() {
+                        *a += unstepped(*q, share, kinetic_max, spreads.path(k));
+                    }
+                }
+                for l in looks.iter_mut() {
+                    l.read.x += unstepped(l.quantity, share, kinetic_max, spreads.path(l.output));
+                }
+            }
             let e_path = e_path_of(&errs, &looks);
             let (reads, targets) = reads_of(&looks, Some(&e_path));
             let verdict = judge(&errs, &reads, &targets);
             let nodes = decided_by_nodes(&errs, &looks, &reads, &targets, verdict);
             Ok(Assessed { model, errs, looks, verdict, nodes, path_work, per_trajectory: per_us_t * path_work / g_work })
         };
+        // A nominee priced and assessed, a failure of either recorded.
+        let mut g_price: Option<(f64, f64)> = None;
         // In the nomination's order to the first complete; an undecided one stops the scan for the doubling (spec §4
         // steps 1–2).
         let mut record: Vec<(Candidate, Judgement, Work)> = Vec::new();
@@ -380,7 +462,12 @@ pub fn select(
         while next < nominations.len() {
             let k = next;
             next += 1;
-            let a = match assess(&nominations[k], &mut work) {
+            let a = match unbounded(priced(&nominations[k], f64::INFINITY, &mut *walks, &mut work)).and_then(|(model, price, share)| {
+                if nominations[k].p == scouted.p {
+                    g_price = Some((price, share));
+                }
+                assess(&nominations[k], model, share, &mut work)
+            }) {
                 Ok(a) => a,
                 Err(reason) => {
                     record.push((nominations[k].clone(), Judgement::Incomplete, Work(0.0)));
@@ -445,7 +532,7 @@ pub fn select(
                 while next < nominations.len() {
                     let j = next;
                     next += 1;
-                    let b = match assess(&nominations[j], &mut work) {
+                    let b = match unbounded(priced(&nominations[j], f64::INFINITY, &mut *walks, &mut work)).and_then(|(model, _, share)| assess(&nominations[j], model, share, &mut work)) {
                         Ok(b) => b,
                         Err(reason) => {
                             record.push((nominations[j].clone(), Judgement::Incomplete, Work(0.0)));
@@ -490,15 +577,30 @@ pub fn select(
                     failures.push((nominations[k].p.clone(), reason));
                 }
             }
-            // need₀: the trajectories the looks need at no model error, the targets and the scout's spreads alone.
-            let need0 = spreads.need(&chosen.as_ref().map_or(Vec::new(), |c| c.1.looks.clone()), false, true);
+            // need₀(u): the trajectories the looks need at no model error but the share u no step leaves, booked whole
+            // (`unstepped`); the targets and the scout's spreads alone besides.
+            let looks0 = chosen.as_ref().map_or(Vec::new(), |c| c.1.looks.clone());
+            let need0 = |share: f64| spreads.need(&looks0, &|l| unstepped(l.quantity, share, kinetic_max, spreads.path(l.output)));
             // No nominee can cost less where the scouted model's own least W is no less than the least found (the
             // premise at `least_w`); each later one is judged while its own least W stands below the least found.
             let scouts = scouted.runs.len();
-            let floor = walks.first_rung_cost(&scout_model).map(|(price, w)| {
-                work += w;
-                least_w(need0, price, run_length, scouts)
-            });
+            // The cap: the price a µs at which the least W stands at the least found, at the share nought -- need₀
+            // grows with the share, so no price at or past it leaves a least W below (`least_w` is linear in it).
+            let cap_of = |best: f64| best / least_w(need0(0.0), 1.0, run_length, scouts);
+            let found_w = chosen.as_ref().map_or(f64::INFINITY, |x| x.2);
+            let floor = match g_price {
+                Some((price, share)) => Ok(least_w(need0(share), price, run_length, scouts)),
+                None => walks.first_rung_cost(&scout_model, cap_of(found_w)).map(|p| match p {
+                    Price::Below { per_us, share, work: w } => {
+                        work += w;
+                        least_w(need0(share), per_us, run_length, scouts)
+                    }
+                    Price::Above { work: w } => {
+                        work += w;
+                        f64::INFINITY
+                    }
+                }),
+            };
             let above: &[Candidate] = match floor {
                 Ok(f) if f < chosen.as_ref().map_or(f64::INFINITY, |x| x.2) => &nominations[k + 1..],
                 Ok(_) => &[],
@@ -509,22 +611,21 @@ pub fn select(
             };
             for (j, c) in above.iter().enumerate().map(|(j, c)| (j + k + 1, c)) {
                 let best = chosen.as_ref().map_or(f64::INFINITY, |x| x.2);
-                let low = build(&c.p).and_then(|model| walks.first_rung_cost(&model)).map(|(price, w)| {
-                    work += w;
-                    least_w(need0, price, run_length, scouts)
-                });
-                let low = match low {
-                    Ok(low) => low,
+                let (model, share, low) = match priced(c, cap_of(best), &mut *walks, &mut work) {
+                    Ok((model, Some((price, share)))) => (model, share, least_w(need0(share), price, run_length, scouts)),
+                    Ok((model, None)) => (model, 0.0, f64::INFINITY),
                     Err(reason) => {
                         record.push((c.clone(), Judgement::Incomplete, Work(0.0)));
                         failures.push((c.p.clone(), reason));
                         continue;
                     }
                 };
-                if low >= best {
-                    continue;
+                // The nominations are in the chain's order, each one's states more than the last's: by the premise its
+                // least W is no less than this one's, so none above can cost less (the prototype's `break`).
+                if !(low < best) {
+                    break;
                 }
-                let mut b = match assess(c, &mut work) {
+                let mut b = match assess(c, model, share, &mut work) {
                     Ok(b) => b,
                     Err(reason) => {
                         record.push((c.clone(), Judgement::Incomplete, Work(0.0)));

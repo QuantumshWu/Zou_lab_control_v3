@@ -33,3 +33,36 @@ fn floors_from_the_photons_and_the_shortest_window() {
     let none = floors(&[(trajectory(0, s.end), outcome(Fate::Held, vec![], 0.0, 0, 0.0))], &s, 1e-3);
     assert_eq!(none.t_sc, 0.0);
 }
+
+/// The first rung's price on a hand-made scene (`two-level-rest`, 2 µs): G's own walks priced on G and on the chain's
+/// next model -- finite, positive, every walked state stepping (the atom held: no share), the same price twice.
+#[test]
+fn first_rung_price_on_a_small_scene() {
+    use crate::runs::Runner;
+    use crate::setup::Setup;
+    use motion_core::units::SEED;
+    use motion_model::{Class, Model, Node, Retained};
+    use motion_select::Chain;
+    let mut request = motion_atom::testing::scene("two-level-rest");
+    request.times_us = vec![0.0, 1.0, 2.0];
+    let (setup, _) = Setup::of(&request).unwrap();
+    let memory = |node: &Node, blocks: &[Vec<usize>], classes: &[Class]| crate::memory(node, blocks, classes, setup.hbar_over_mass);
+    let build = |p: &Retained| Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), p.clone(), None, 2.0, &memory).unwrap().0;
+    let chain = Chain::of(&setup.atom);
+    let g = build(&chain.models[0]);
+    let (reported, _) = setup.reported(&g).unwrap();
+    let schedule = Schedule::new(&request.times_us, &reported, setup.hbar_over_mass);
+    let (ladder, _) = crate::scout::ladder_of(&setup, &schedule).unwrap();
+    let runner = Runner::new(&setup, &schedule, SEED, 2.0 * ladder.rungs[ladder.first]);
+    let (runs, _) = runner.run(&g, &[0, 8], ladder.rungs[ladder.first]);
+    let walks = Replays { runner: &runner, model: &g, ladder: &ladder, runs: &runs };
+    let (price, share, work) = walks.price(&g).unwrap();
+    assert!(price.is_finite() && price > 0.0 && work.0 > 0.0, "{price} {work:?}");
+    assert_eq!(share, 0.0);
+    assert_eq!(walks.price(&g).unwrap().0, price, "bit-for-bit the same");
+    if chain.models.len() > 1 {
+        let next = build(&chain.models[1]);
+        let (p, s, _) = walks.price(&next).unwrap();
+        assert!(p.is_finite() && p > 0.0 && (0.0..=1.0).contains(&s), "{p} {s}");
+    }
+}
