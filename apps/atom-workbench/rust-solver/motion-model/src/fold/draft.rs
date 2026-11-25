@@ -454,34 +454,62 @@ pub(crate) fn draft_of(scene: &Scene, atoms: Arc<Atoms>, frame: &Frame, blocks: 
             }
         }
     }
+    // The outputs by where they land (【计划 N l.185、l.846】【判定 第十三轮】): each (atom, entry) of a key's output
+    // takes its node place's slot -- H by (slot), a channel by its component (fast index, axis, slot) --, resolved in
+    // the keys' order (the channels' reference beats as before); the atoms of every key landing on one (slot) or one
+    // component make one output, spanned together.
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum Landing {
+        H(usize),
+        Jump(ComponentKey),
+    }
+    let mut landed: BTreeMap<Landing, (BTreeSet<usize>, BTreeSet<(usize, usize)>)> = BTreeMap::new();
+    let mut landing_of: BTreeMap<(usize, usize, usize), Landing> = BTreeMap::new();
+    for ((_, key, ch), (set, entries)) in &direct_map {
+        for &(sb, sa) in entries {
+            let l = match ch {
+                None => Landing::H(slots.slot(key, theta(sb), theta(sa))),
+                Some((axis, nidx)) => {
+                    let v = Slots::beat(key, theta(sb), theta(sa));
+                    let reference = references.entry(*nidx).or_insert_with(|| v.clone()).clone();
+                    let rel: Vec<i64> = v.iter().zip(&reference).map(|(x, y)| x - y).collect();
+                    let ck = (*nidx, *axis, slots.slot_of_vector(&rel));
+                    jump_keys.entry((ck, sb as u32, sa as u32)).or_default().insert(key.clone());
+                    Landing::Jump(ck)
+                }
+            };
+            let e = landed.entry(l).or_default();
+            e.1.insert((sb, sa));
+            for &ai in set {
+                if at(ai, sb, sa) != C64::ZERO {
+                    e.0.insert(ai);
+                    landing_of.insert((ai, sb, sa), l);
+                }
+            }
+        }
+    }
     let mut directs: Vec<Direct> = Vec::new();
     let mut direct_jumps: Vec<Vec<(ComponentKey, u32, u32)>> = Vec::new();
-    for ((kind, key, ch), (set, entries)) in &direct_map {
+    for (l, (set, entries)) in &landed {
         let list: Vec<usize> = set.iter().copied().collect();
         let entries: Vec<(usize, usize)> = entries.iter().copied().collect();
-        let vectors: Vec<Vec<C64>> = list.iter().map(|&a| entries.iter().map(|&(b, c)| at(a, b, c)).collect()).collect();
+        // An atom's vector over the output's entries: its value where it lands here, zero where it lands elsewhere.
+        let vectors: Vec<Vec<C64>> = list
+            .iter()
+            .map(|&a| entries.iter().map(|&(b, c)| if landing_of.get(&(a, b, c)) == Some(l) { at(a, b, c) } else { C64::ZERO }).collect())
+            .collect();
         let bounds: Vec<f64> = list.iter().map(|&a| bound_of(a)).collect();
         let top = vectors.iter().zip(&bounds).map(|(v, b)| fro(v) * b).fold(0.0, f64::max);
         let (basis, coords, drop_d, w) = span(&vectors, &bounds, top);
         work += w;
         dropped = dropped.max(drop_d);
-        let mut dct = Direct { target: if *kind == 0 { TableTarget::Generator } else { TableTarget::Jump }, atoms: list.iter().map(|&a| a as u32).collect(), coords, basis, places: Vec::new(), conjugate_places: Vec::new(), group: 0 };
+        let target = if matches!(l, Landing::H(_)) { TableTarget::Generator } else { TableTarget::Jump };
+        let mut dct = Direct { target, atoms: list.iter().map(|&a| a as u32).collect(), coords, basis, places: Vec::new(), conjugate_places: Vec::new(), group: 0 };
         let mut jumps = Vec::new();
         for &(sb, sa) in &entries {
-            match ch {
-                None => {
-                    let s = slots.slot(key, theta(sb), theta(sa));
-                    dct.places.push((s * n2 + place[sb] * n + place[sa]) as u32);
-                }
-                Some((axis, nidx)) => {
-                    let v = Slots::beat(key, theta(sb), theta(sa));
-                    let reference = references.entry(*nidx).or_insert_with(|| v.clone()).clone();
-                    let rel: Vec<i64> = v.iter().zip(&reference).map(|(x, y)| x - y).collect();
-                    let slot = slots.slot_of_vector(&rel);
-                    let ck = (*nidx, *axis, slot);
-                    jumps.push((ck, sb as u32, sa as u32));
-                    jump_keys.entry((ck, sb as u32, sa as u32)).or_default().insert(key.clone());
-                }
+            match l {
+                Landing::H(s) => dct.places.push((s * n2 + place[sb] * n + place[sa]) as u32),
+                Landing::Jump(ck) => jumps.push((*ck, sb as u32, sa as u32)),
             }
         }
         directs.push(dct);

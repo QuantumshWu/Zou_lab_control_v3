@@ -59,6 +59,7 @@ mod reference;
 mod slots;
 mod spectra;
 
+#[cfg(any(test, feature = "testing"))]
 pub(crate) use atoms::dipole_patterns;
 pub(crate) use dense::from_fn;
 pub(crate) use legs::{Coef, Legs, Point};
