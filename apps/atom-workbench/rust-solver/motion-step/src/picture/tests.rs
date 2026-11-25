@@ -1,0 +1,107 @@
+use super::*;
+
+#[test]
+fn route_follows_exactly_when_following_leaves_no_more() {
+    assert_eq!(route(&RouteEntry { follow: 1.0, skip: 1.0 }), Route::Follow);
+    assert_eq!(route(&RouteEntry { follow: 1.0 + 4.0 * f64::EPSILON, skip: 1.0 }), Route::Skip);
+}
+
+#[test]
+fn a_far_turning_pair_follows_and_a_resonant_one_skips() {
+    // |β|h = 100 rotations of the pair over the skip, a steady envelope: follow.
+    assert_eq!(route(&route_entry(1.0, 0.0, 1.0, 100.0)), Route::Follow);
+    // No rotation at all: nothing to follow.
+    assert_eq!(route(&route_entry(1.0, 0.0, 1.0, 0.0)), Route::Skip);
+    // Slow rotation, the envelope changing as fast as it turns: skip.
+    assert_eq!(route(&route_entry(1.0, 1.0, 1.0, 0.5)), Route::Skip);
+}
+
+#[test]
+fn the_moments_are_the_integrals_in_both_branches() {
+    for &(z, w) in &[(C64::new(0.1, 0.3), 0.5), (C64::new(-3.0, 20.0), 0.5)] {
+        let (m, _) = moments(z, w);
+        // Midpoint rule on a fine grid.
+        let k = 200_000;
+        let mut exact = [C64::ZERO; 3];
+        for i in 0..k {
+            let u = (i as f64 + 0.5) * w / k as f64;
+            let e = C64::new(z.re * u, z.im * u).exp().scale(w / k as f64);
+            for (j, x) in exact.iter_mut().enumerate() {
+                *x += e.scale(u.powi(j as i32));
+            }
+        }
+        for j in 0..3 {
+            assert!((m[j] - exact[j]).abs() < 1e-8 * exact[j].abs().max(1e-3), "j = {j}");
+        }
+    }
+}
+
+#[test]
+fn with_no_terms_the_propagation_is_the_exact_exponential() {
+    // A 2 × 2 rest group, decaying: x(s) = e^{−iĜτs}x(0) on its eigenbasis.
+    let g = Mat { rows: 2, cols: 2, data: vec![C64::new(1.0, -0.2), C64::real(0.3), C64::real(0.3), C64::new(-1.0, 0.0)] };
+    let (picture, _) = Picture::new(&g, &[vec![0, 1]], Vec::new(), 0.7).unwrap();
+    let x0 = [C64::ONE, C64::ZERO];
+    let (skip, _) = picture.begin(-0.5, 0.5, &x0);
+    let (x, _) = picture.state_at(&skip, 0.5);
+    let mut minus_i = g.clone();
+    for e in &mut minus_i.data {
+        *e = C64::new(e.im, -e.re);
+    }
+    let (exact, _) = expmv(&minus_i, 0.7, &x0);
+    for i in 0..2 {
+        assert!((x[i] - exact[i]).abs() < 1e-13);
+    }
+}
+
+#[test]
+fn a_far_tone_s_light_shift_is_followed() {
+    // H = [[0, (Ω/2)e^{iωt}], [(Ω/2)e^{−iωt}, Δ]]: slot terms G_k e^{−iν t} with ν = ∓ω; exact in the frame turning
+    // with the tone, iȧ = (Ω/2)c, iċ = (Ω/2)a + (Δ − ω)c.
+    let (omega_r, delta, omega, tau) = (2.0_f64, 60.0, 10.0, 1.0);
+    let zero = || Mat { rows: 2, cols: 2, data: vec![C64::ZERO; 4] };
+    let g0 = Mat { rows: 2, cols: 2, data: vec![C64::ZERO, C64::ZERO, C64::ZERO, C64::real(delta)] };
+    let mut up = zero();
+    up[(0, 1)] = C64::real(0.5 * omega_r);
+    let mut down = zero();
+    down[(1, 0)] = C64::real(0.5 * omega_r);
+    let terms = vec![
+        Term { coefficients: [Some(up), None, None], phase: C64::ONE, nu: -omega, partner: Some(1) },
+        Term { coefficients: [Some(down), None, None], phase: C64::ONE, nu: omega, partner: Some(0) },
+    ];
+    let (picture, _) = Picture::new(&g0, &[vec![0, 1]], terms, tau).unwrap();
+    // Two skips, as the step takes them.
+    let (skip, _) = picture.begin(-0.5, 0.0, &[C64::ONE, C64::ZERO]);
+    let (x_mid, _) = picture.state_at(&skip, 0.0);
+    let (skip, _) = picture.begin(0.0, 0.5, &x_mid);
+    let (x, _) = picture.state_at(&skip, 0.5);
+    // The exact: the static generator −i·[[0, Ω/2], [Ω/2, Δ − ω]] over τ from t = −τ/2 (a(−τ/2) = 1, c = b·e^{iωt}).
+    let mut minus_i = zero();
+    minus_i[(0, 1)] = C64::new(0.0, -0.5 * omega_r);
+    minus_i[(1, 0)] = C64::new(0.0, -0.5 * omega_r);
+    minus_i[(1, 1)] = C64::new(0.0, -(delta - omega));
+    let (exact, _) = expmv(&minus_i, tau, &[C64::ONE, C64::ZERO]);
+    // The skip alone misses the light shift's phase Ω²τ/4(Δ − ω) = 0.02; following leaves (Ω/2(Δ − ω))² ≈ 4·10⁻⁴.
+    let error = (x[0] - exact[0]).abs();
+    assert!(error < 2e-3, "{error}");
+}
+
+#[test]
+fn the_envelope_bound_holds_only_the_components_that_reach_the_quotients() {
+    let g0 = Mat { rows: 2, cols: 2, data: vec![C64::ZERO, C64::ZERO, C64::ZERO, C64::real(100.0)] };
+    let (alone, _) = Picture::new(&g0, &[vec![0], vec![1]], Vec::new(), 1.0).unwrap();
+    let mut reached = vec![false; 2];
+    let (nu, _) = alone.envelope(&[C64::ONE, C64::ZERO], 1.0, &mut reached);
+    assert_eq!((nu, reached.clone()), (0.0, vec![true, false]));
+    // Warm within the step: a later skip keeps what an earlier one reached.
+    let (nu, _) = alone.envelope(&[C64::ZERO, C64::ONE], 1.0, &mut reached);
+    assert_eq!(nu, 200.0);
+    // A coupling feeds the empty component: it counts.
+    let mut c = Mat { rows: 2, cols: 2, data: vec![C64::ZERO; 4] };
+    c[(1, 0)] = C64::real(0.1);
+    let term = Term { coefficients: [Some(c), None, None], phase: C64::ONE, nu: 0.0, partner: None };
+    let (coupled, _) = Picture::new(&g0, &[vec![0, 1]], vec![term], 1.0).unwrap();
+    let mut reached = vec![false; 2];
+    let (nu, _) = coupled.envelope(&[C64::ONE, C64::ZERO], 1.0, &mut reached);
+    assert!((nu - 200.0).abs() < 1e-9, "{nu}");
+}

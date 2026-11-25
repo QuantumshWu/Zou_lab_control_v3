@@ -1,6 +1,6 @@
-//! The protocol bridge to the 3D motion solver (`atom_motion`): an rb87-full/2 request whose model carries the motion
-//! block (src/full-master-model.ts `MotionModel`), mapped by `atom_motion::request` (the one JSON → request mapping and its
-//! checks), solved on the CPU, the solution returned in the one result contract (contract §2.2), every checkpoint
+//! The protocol bridge to the 3D motion solver (`motion_solve`): an rb87-full/2 request whose model carries the motion
+//! block (src/full-master-model.ts `MotionModel`), mapped by `motion_atom::Request::from_native` (the one JSON → request
+//! mapping and its checks), solved on the CPU, the solution returned in the one result contract (contract §2.2), every checkpoint
 //! streamed first, and beside them every stage of the solve's pipeline (`stage`).
 //!
 //! # Device
@@ -18,14 +18,18 @@
 //! `estimatedRemainingMs`), and `motion`, read by `readMotionResult` in src/solver-types.ts: per lab axis T, its standard
 //! error (null where fewer than two atoms or groups read it), the mean velocity and n̄; T_total and its standard error; the
 //! mean velocity's standard error and target and the push (the held atoms' mean acceleration over T's window,
-//! atom_motion estimate.rs # The push) with its standard error and target, per lab axis (m/s, m/s²; null where unread,
+//! motion_stats::estimate, the push) with its standard error and target, per lab axis (m/s, m/s²; null where unread,
 //! and no push at t = 0); the trap's frequencies; the loss; `classical`; the momentum and position distributions; the
-//! trajectories and the run's step. The ledger's totals hold the populations', T's, the mean velocity's (m/s) and the
-//! push's (m/s²). Every output but the loss describes the atom still held.
+//! trajectories and the run's step. The ledger's totals hold the populations' (absolute) and T's, the mean velocity's
+//! and the push's as shares (`motion_solve::Shares`: relative, against the relative target 0.1). The result's notes
+//! (`Solution::notes`: the model's range of validity and the run record's items for the user) follow the ledger's
+//! `note`; the run record itself (`Solution::record`) goes to stderr, the lane's log, once per solve -- it is no part
+//! of the result. Every output but the loss describes the atom still held.
 use crate::{lattice_core_adapter, Device, Model, Options};
-use atom_motion::ledger::{Ledger, Total};
-use atom_motion::request::{Request, STATES};
-use atom_motion::solve::{self as engine, Distributions, Message, Solution, Stage, Step, POPULATION_TARGET};
+use motion_atom::{Request, STATES};
+use motion_core::units::POPULATION_TARGET;
+use motion_solve::{self as engine, Message, Shares, Solution, Stage};
+use motion_stats::{Distributions, Ledger, Total};
 use atom_population_core::lattice::accuracy;
 use atom_population_core::lattice::pipeline;
 use serde_json::{json, Value};
@@ -48,18 +52,17 @@ fn per_axis<T: serde::Serialize + Copy>(values: &[[T; 3]]) -> Value {
 fn distributions(d: &[Distributions; 3], grid: &str) -> Value {
     json!(AXES.iter().zip(d).map(|(name, x)| (name.to_string(), json!({grid: x.grid, "samples": x.samples, "probabilities": x.probabilities}))).collect::<serde_json::Map<String, Value>>())
 }
-/// The ledger in the contract's shape.
-fn approximations(ledger: &Ledger) -> Value {
+/// The ledger in the contract's shape, its totals the solution's (`Shares`) and its note followed by the result's notes.
+fn approximations(ledger: &Ledger, totals: &Shares, notes: &[String]) -> Value {
     let total = |t: &Total| json!({"error": t.error, "target": t.target});
-    // The push in m/s² (the solve's µm/µs², 10⁶ m/s²).
-    let push = Total { error: PUSH_MPS2 * ledger.totals.push.error, target: PUSH_MPS2 * ledger.totals.push.target };
-    let mut out = json!({"totals": {"population": total(&ledger.totals.population), "temperature": total(&ledger.totals.temperature), "velocity": total(&ledger.totals.velocity), "push": total(&push)},
+    let mut out = json!({"totals": {"population": total(&totals.population), "temperature": total(&totals.temperature), "velocity": total(&totals.velocity), "push": total(&totals.push)},
         "items": ledger.items.iter().map(|i| json!({"label": i.label, "estimate": i.estimate, "action": i.action})).collect::<Vec<_>>()});
     if let Some(reason) = &ledger.flagged {
         out["flagged"] = json!(reason);
     }
-    if let Some(note) = &ledger.note {
-        out["note"] = json!(note);
+    let note: Vec<&str> = ledger.note.iter().map(String::as_str).chain(notes.iter().map(String::as_str)).collect();
+    if !note.is_empty() {
+        out["note"] = json!(note.join("；"));
     }
     out
 }
@@ -100,7 +103,7 @@ fn result(request: &Request, initial: &[f64], solution: &Solution, groups: &[lat
             "sampleErrors": errors, "estimatedMaximumError": estimated,
             "scope": {"states": STATES, "samples": times.len(), "groups": groups.iter().map(|g| &g.name).collect::<Vec<_>>()}},
         "diagnostics": {"engine": ENGINE, "traceError": trace, "initialStateError": initial_error, "elapsedMs": started.elapsed().as_secs_f64() * 1000.,
-            "method": solution.method, "device": "cpu", "approximations": approximations(&solution.approximations)},
+            "method": solution.method, "device": "cpu", "approximations": approximations(&solution.approximations, &solution.totals, &solution.notes)},
         "motion": {"axis": "3d", "temperatureUK": per_axis(&solution.temperature_uk), "temperatureErrorUK": per_axis(&solution.temperature_errors_uk),
             "temperatureTotalUK": solution.temperature_total_uk, "temperatureTotalErrorUK": solution.temperature_total_errors_uk,
             "meanVelocityMps": per_axis(&solution.mean_velocity_mps), "meanOccupation": per_axis(&solution.mean_occupation),
@@ -126,33 +129,26 @@ fn result(request: &Request, initial: &[f64], solution: &Solution, groups: &[lat
     Ok(result)
 }
 
-/// A stage of the solve's pipeline (atom_motion::solve, # Steps) in the contract's shape: `step` -- "select", "model",
-/// "scout", "pilot", "product" --, `stepUs` the rung τ the scout, the pilot or the product runs at, and a product's batch:
-/// `batch` its number from 1, `trajectories` in hand, `want` the number it brings the run to and `worst` its looks'
-/// largest total over its target (absent where that is no number). Read by `readStage` in src/solver-client.ts for the
-/// app's course of a running solve (src/solve-progress.ts) alone: no part of the result, kept nowhere.
+/// A stage of the solve's pipeline (`motion_solve::Stage`, `18_solve.md` §6) in the contract's shape: `step` --
+/// "select", "model", "scout", "pilot", "product" -- and `stepUs` the rung τ the scout, the pilot or the product runs
+/// at. Read by `readStage` in src/solver-client.ts for the app's course of a running solve (src/solve-progress.ts)
+/// alone: no part of the result, kept nowhere.
 fn stage(stage: &Stage) -> Value {
-    let step = match stage.step {
-        Step::Select => "select",
-        Step::Model => "model",
-        Step::Scout => "scout",
-        Step::Pilot => "pilot",
-        Step::Product => "product",
+    let (step, tau) = match *stage {
+        Stage::Select => ("select", None),
+        Stage::Model => ("model", None),
+        Stage::Scout { tau, .. } => ("scout", Some(tau)),
+        Stage::Pilot { tau, .. } => ("pilot", Some(tau)),
+        Stage::Product { tau, .. } => ("product", Some(tau)),
     };
     let mut out = json!({"step": step});
-    if let Some(tau) = stage.tau {
+    if let Some(tau) = tau {
         out["stepUs"] = json!(tau);
-    }
-    if let Some(b) = &stage.batch {
-        (out["batch"], out["trajectories"], out["want"]) = (json!(b.number), json!(b.trajectories), json!(b.want));
-        if let Some(worst) = b.worst {
-            out["worst"] = json!(worst);
-        }
     }
     out
 }
 
-/// A motion request -- its whole native line mapped and checked by `atom_motion::request::Request::from_native` (a trajectory
+/// A motion request -- its whole native line mapped and checked by `motion_atom::Request::from_native` (a trajectory
 /// alone of the complete 32-state model on a finite grid) -- through the solver: every checkpoint published as it is made,
 /// every stage of its pipeline handed to `staged` as it comes (`stage`), the final solution returned.
 pub fn solve(model: &Model, line: &Value, options: &Options, publish: &mut dyn FnMut(&Value), staged: &mut dyn FnMut(&Value)) -> Result<Value, String> {
@@ -167,16 +163,18 @@ pub fn solve(model: &Model, line: &Value, options: &Options, publish: &mut dyn F
             return;
         }
         match message {
-            Message::Checkpoint(checkpoint, remaining) => match result(&request, &initial, checkpoint, &groups, Some(remaining), gpu, started) {
+            Message::Checkpoint(checkpoint, remaining) => match result(&request, &initial, &checkpoint, &groups, Some(remaining), gpu, started) {
                 Ok(value) => publish(&value),
                 Err(e) => failure = Some(e),
             },
-            Message::Stage(s) => staged(&stage(s)),
+            Message::Stage(s) => staged(&stage(&s)),
         }
     };
     let solution = engine::solve(&request, &mut observe)?;
     if let Some(e) = failure {
         return Err(e);
     }
+    // The run record, once per solve, to the lane's log (stderr; `20_ownership.md` §3).
+    eprintln!("motion run record: {:?}", solution.record);
     result(&request, &initial, &solution, &groups, None, gpu, started)
 }

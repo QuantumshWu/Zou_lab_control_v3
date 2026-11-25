@@ -3,25 +3,50 @@
 //! `src/motion_adapter.rs` maps `solve`'s messages and result to the protocol (`docs/PLUGIN_PROTOCOL.md`,
 //! `..\contract.md` §2).
 //!
+//! The pipeline (`02_pipeline.md`): validation, the scene and the atom (`setup.rs`); the structural chain; G's model;
+//! the reported trap and the run's schedule (`observe.rs`); the ladder and the scout (`scout.rs`), up the chain where G
+//! runs away at every start; the selection (`motion_select::select`, or the choice cached for the request without its
+//! times; the walks' replays and the targets' floors, `walks.rs`); the chosen model; the pilot (`pilot.rs`); the recheck (`motion_select::recheck`), back to the selection with
+//! the rejected P excluded where it fails; the product (`product.rs`); the result (`result.rs`).
+//!
 //! The public surface is what is re-exported here (`03_engineering.md` §1).
 
-// Skeleton: the bodies are `todo!()`; remove this line when the crate is implemented.
-#![allow(dead_code, unused_variables)]
-
 mod checkpoint;
+mod looks;
 mod messages;
+mod observe;
 mod pilot;
 mod product;
 mod result;
+mod runs;
 mod scout;
+mod setup;
+mod walks;
+#[cfg(test)]
+mod testkit;
 
 pub use messages::{Message, Stage};
 pub use motion_select::Scouted;
 pub use pilot::Settled;
-pub use result::{RunRecord, Solution};
+pub use result::{RunRecord, Shares, Solution};
 pub use scout::Ladder;
 
+use messages::{Clock, Outbox};
 use motion_atom::Request;
+use motion_core::units::SEED;
+use motion_core::{Mat, Vec3, C64};
+use motion_model::{decompose, nodes_made, riccati, Model, Node, Retained};
+use motion_select::{paths, recheck, select, Chain, Choice, Judgement};
+use motion_stats::draw_group;
+use motion_step::{Fate, Outcome, Trajectory};
+use observe::{rms_kappa, samples, Schedule};
+use result::{assemble, notes, Assembly};
+use runs::Runner;
+use setup::Setup;
+use std::collections::HashMap;
+use std::sync::mpsc::{channel, RecvTimeoutError};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 /// The solve of a request (spec §1): the pipeline of `02_pipeline.md` -- validation, scene and atom, structure and
 /// chain, scout, selection, the chosen model, pilot, recheck, product, result. The pipeline runs on a worker thread
@@ -30,5 +55,263 @@ use motion_atom::Request;
 /// pipeline's order. Guarantee: bit-for-bit the same result for the same request and seed, whatever the threads;
 /// partial results are never withheld. Work: the stages' counted work.
 pub fn solve(request: &Request, send: &mut dyn FnMut(Message)) -> Result<Solution, String> {
-    todo!()
+    let (tx, rx) = channel();
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(move || pipeline(request, Outbox::new(tx)));
+        let mut clock = Clock::new(nodes_made());
+        loop {
+            match rx.recv_timeout(clock.left()) {
+                Ok(message) => {
+                    clock.sent(&message);
+                    send(message);
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if !clock.due() {
+                        continue;
+                    }
+                    if let Some(stage) = clock.resend(nodes_made()) {
+                        let message = Message::Stage(stage);
+                        clock.sent(&message);
+                        send(message);
+                    } else {
+                        // Nothing to resend: wait another interval; the UI's own timeout catches a stuck worker.
+                        clock.last = Instant::now();
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        match worker.join() {
+            Ok(result) => result,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    })
 }
+
+/// The choices cached in the process by the request without its times (`17_select.md` §4).
+fn cache() -> &'static Mutex<HashMap<String, Choice>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Choice>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The cache's key: the request without its times, written out exactly (`{:?}` writes every f64 round-trip).
+fn key(request: &Request) -> String {
+    let mut r = request.clone();
+    r.times_us.clear();
+    format!("{r:?}")
+}
+
+/// τ_mem of a node for the split's second-order prior (`12_structure_fold.md` §6.4): the node's exact fold read by
+/// the selection's one `paths::memory`. `riccati::Sector::of` takes the decomposition of the node's generator at its
+/// own time, the beat slots composed, Ĝ(t) = Σ_k Ĝ_k·e^{−iΩ_k t} (Ω_k the node's `beats()`, the rest slot at 0, the
+/// sector's own convention); it is decomposed on one block, the node carrying no block partition of its own (the
+/// structure's exact blocks are not at hand inside `Model::build`, which calls this), and the sector's ground-like
+/// pairs are the slow set. Where the fold cannot be made or the sectors do not separate, no memory is read: infinite.
+fn memory(node: &Node) -> f64 {
+    let n = node.dimension();
+    let mut generator = Mat::zeros(n, n);
+    for (k, &omega) in node.beats().iter().enumerate() {
+        let phase = C64::cis(-omega * node.t);
+        for (e, x) in generator.data.iter_mut().zip(node.generator(k)) {
+            *e = e.mul_add(*x, phase);
+        }
+    }
+    let all: Vec<usize> = (0..n).collect();
+    let Ok((eig, _)) = decompose(&generator, &[all]) else { return f64::INFINITY };
+    let Ok((sector, _)) = riccati::Sector::of(node, &eig, node.t) else { return f64::INFINITY };
+    let slow: Vec<usize> = (0..sector.dimension).filter(|&i| sector.ground_like[i]).collect();
+    match riccati::fold(&sector, &slow) {
+        Ok((fold, _)) => paths::memory(&fold).0,
+        Err(_) => f64::INFINITY,
+    }
+}
+
+/// The milliseconds since an instant (the run record's stage times; decides nothing).
+fn ms(since: Instant) -> f64 {
+    since.elapsed().as_secs_f64() * 1e3
+}
+
+/// The pipeline on the worker thread (module documentation).
+fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution, String> {
+    let key = key(request);
+    let cached = cache().lock().unwrap().get(&key).cloned();
+    let mut record = RunRecord::default();
+    let started = Instant::now();
+    if cached.is_some() {
+        outbox.stage(Stage::Select);
+    }
+    outbox.stage(Stage::Model);
+    let (setup, w) = Setup::of(request)?;
+    record.stage_work.push(("场景".into(), w.0));
+    record.dipole_residual = setup.atom.dipole_residual;
+    record.clusters = setup.atom.clusters.iter().map(|c| c.states.clone()).collect();
+    let chain = Chain::of(&setup.atom);
+    let duration = *request.times_us.last().unwrap();
+    let build = |p: &Retained, at: &[Vec3; 4], errors: Option<&[(f64, f64, bool)]>| -> Result<Model, String> {
+        Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), p.clone(), at, errors, duration, &memory).map(|(m, _)| m)
+    };
+
+    // G's tables are bought on the momenta the scout's starts walk first (`13_node.md` §2.3).
+    let components = setup.components();
+    let starts: Vec<Vec3> = (0..scout::SCOUT_GROUPS as u64)
+        .map(|g| draw_group(SEED, g, &components, request.temperature_uk, setup.hbar_over_mass).0[0].kappa)
+        .collect();
+    let first_samples = samples(rms_kappa(starts.iter()));
+    let mut level = 0;
+    let mut scout_model = build(&chain.models[0], &first_samples, None)?;
+    let (reported, _) = setup.reported(&scout_model)?;
+    let schedule = Schedule::new(&request.times_us, &reported, setup.hbar_over_mass);
+    let (ladder, _) = scout::ladder_of(&setup, &schedule)?;
+    let runner = Runner::new(&setup, &schedule, SEED, 2.0 * ladder.rungs[ladder.first]);
+    record.stage_times_ms.push(("建模".into(), ms(started)));
+
+    // The scout, up the structural chain where G runs away at every start (`17_select.md` §1).
+    let t0 = Instant::now();
+    let (mut scouted, scout_work) = loop {
+        let scouted = scout::scout(&runner, &scout_model, &ladder, &mut outbox)?;
+        if scout::ran_away(&scouted.0.runs) && level + 1 < chain.models.len() {
+            level += 1;
+            outbox.stage(Stage::Model);
+            scout_model = build(&chain.models[level], &first_samples, None)?;
+            continue;
+        }
+        break scouted;
+    };
+    refuse_if_all_failed(&scouted.runs, &schedule)?;
+    record.stage_times_ms.push(("侦察".into(), ms(t0)));
+    record.stage_work.push(("侦察".into(), scout_work.0));
+    let walked = samples(rms_kappa(scouted.runs.iter().flat_map(|(_, o)| o.readings.iter().filter(|r| r.held).map(|r| &r.kappa))));
+    let chain = Chain { models: chain.models[level..].to_vec() };
+
+    let mut exclude: Vec<Retained> = Vec::new();
+    let mut top_up = scout::ScoutTopUp { runner: &runner, model: &scout_model, done: 0 };
+    let mut scout_walks = walks::Replays { runner: &runner, model: &scout_model, ladder: &ladder };
+    let floors = walks::floors(&scouted.runs, &schedule, setup.hbar_over_mass);
+    let (choice, model, settled) = loop {
+        let t1 = Instant::now();
+        let choice = match (&cached, exclude.is_empty()) {
+            (Some(c), true) => c.clone(),
+            _ => {
+                outbox.restage(Stage::Select);
+                let candidate = |p: &Retained| build(p, &walked, None);
+                let (choice, w) = select(&mut scouted, &chain, &exclude, &candidate, &mut top_up, &mut scout_walks, &floors)?;
+                record.stage_work.push(("选态".into(), w.0));
+                choice
+            }
+        };
+        record.stage_times_ms.push(("选态".into(), ms(t1)));
+        let errors = drop_readings(&choice, &setup, &schedule, &scouted.runs);
+        let model = if &choice.p == scout_model.retained() {
+            scout_model.clone()
+        } else {
+            outbox.stage(Stage::Model);
+            build(&choice.p, &walked, Some(&errors))?
+        };
+        let t2 = Instant::now();
+        let (settled, w) = pilot::pilot(&runner, &model, &ladder, &scouted, &choice, &mut outbox)?;
+        record.stage_times_ms.push(("先导".into(), ms(t2)));
+        record.stage_work.push(("先导".into(), w.0));
+        let pilot_walks = walks::Replays { runner: &runner, model: &model, ladder: &ladder };
+        let (rechecked, w) = recheck(&choice, &settled.runs, &pilot_walks)?;
+        if rechecked.done {
+            record.stage_work.push(("复判".into(), w.0));
+        }
+        if rechecked.done {
+            record.recheck = Some((rechecked.before.clone(), rechecked.after.clone()));
+            if rechecked.judgement != Judgement::Complete {
+                record.events.push(format!("复判不过：改选模型（排除显式 {} 个态的候选）", choice.p.states.len()));
+                exclude.push(choice.p.clone());
+                continue;
+            }
+            let mut choice = choice;
+            choice.accounts = rechecked.after;
+            break (choice, model, settled);
+        }
+        break (choice, model, settled);
+    };
+    record.top_ups = top_up.done;
+    cache().lock().unwrap().insert(key, choice.clone());
+
+    record.dropped = Some((model.structure().dropped_bound.prefix.clone(), model.structure().dropped_bound.y, model.structure().dropped_bound.distance(schedule.end)));
+    record.split = Some(model.split().record.clone());
+    record.tables = model.tables().map(|plan| plan.record());
+    record.class_spreads = model.classes().iter().map(|c| c.spread).collect();
+    record.slow_set = choice.p.states.clone();
+    record.candidates = choice.record.iter().map(|(c, j, w)| (c.clusters.clone(), format!("{j:?}"), w.0)).collect();
+    let explicit = choice.p.states.len();
+    let method = format!(
+        "半经典 3D：经典质点加条件内态；显式 {explicit} 个态（{} 个激发态）；步长 {} µs",
+        explicit - motion_atom::GROUND.min(explicit),
+        settled.tau
+    );
+    let mut assembly = Assembly { method, notes: Vec::new(), record: record.clone() };
+    assembly.notes = notes(&record);
+
+    let t3 = Instant::now();
+    let (run, w) = product::product(&runner, &model, &settled, &choice, &assembly, &mut outbox)?;
+    refuse_if_all_failed(&run.runs, &schedule)?;
+    if let Some(event) = failures(&run.runs) {
+        assembly.record.events.push(event);
+    }
+    assembly.record.stage_times_ms.push(("正式运行".into(), ms(t3)));
+    assembly.record.stage_work.push(("正式运行".into(), w.0));
+    assembly.notes = notes(&assembly.record);
+    let mut solution = assemble(&setup, &schedule, &assembly, &run.runs, &run.outputs, &run.ledger, settled.tau);
+    solution.method = format!("{}；{} 条轨迹", solution.method, solution.trajectories);
+    Ok(solution)
+}
+
+/// The drop tier's readings (`DropBound::choose`): per quantity under a target at the last output, (its target E,
+/// the selection's A, whether it is the temperature), A and E in one unit -- the temperature's as shares of T, its
+/// target δT/T and A/T. The targets are read on the scout's trajectories at the last output (the estimates there, the
+/// floors by `looks::Scales`); a quantity the selection gives no A for is left out, its error not measured (the ledger
+/// flags it). Work: the scout outputs' estimates, not counted into a decision.
+fn drop_readings(choice: &Choice, setup: &Setup, schedule: &Schedule, scout_runs: &[(Trajectory, Outcome)]) -> Vec<(f64, f64, bool)> {
+    let k = schedule.times.len() - 1;
+    let (outs, _) = observe::outputs(setup, schedule, scout_runs);
+    let scales = looks::Scales::of(observe::photon_k2(scout_runs), schedule.context.trap_frequencies, setup.hbar_over_mass);
+    let errors = choice.at(schedule.times[k]);
+    let mut readings = Vec::new();
+    for (q, e, target) in looks::quantities(&outs[k], schedule.halves[k], &scales) {
+        let Some(a) = looks::model_error(&errors, q) else { continue };
+        if q == motion_stats::Quantity::Temperature {
+            if e.value > 0.0 {
+                readings.push((target / e.value, a / e.value, true));
+            }
+        } else {
+            readings.push((target, a, false));
+        }
+    }
+    readings
+}
+
+/// The refusal where every trajectory failed before the first output after t = 0 (`18_solve.md` §5), with the
+/// reasons they ended.
+fn refuse_if_all_failed(runs: &[(Trajectory, Outcome)], schedule: &Schedule) -> Result<(), String> {
+    let first = schedule.times.iter().copied().find(|&t| t > 0.0).unwrap_or(schedule.end);
+    let mut reasons: Vec<&str> = Vec::new();
+    for (_, o) in runs {
+        match &o.fate {
+            Fate::Failed { t, reason } if *t < first => {
+                if !reasons.contains(&reason.as_str()) {
+                    reasons.push(reason);
+                }
+            }
+            _ => return Ok(()),
+        }
+    }
+    if runs.is_empty() {
+        return Ok(());
+    }
+    Err(format!("全部轨迹在第一个输出（t = {first} µs）之前失败：{}", reasons.join("；")))
+}
+
+/// The journal event of the failed trajectories: their count and earliest end (`20_ownership.md` §3), none without.
+fn failures(runs: &[(Trajectory, Outcome)]) -> Option<String> {
+    let failed: Vec<f64> = runs.iter().filter_map(|(_, o)| if let Fate::Failed { t, .. } = o.fate { Some(t) } else { None }).collect();
+    let earliest = failed.iter().copied().fold(f64::INFINITY, f64::min);
+    (!failed.is_empty()).then(|| format!("{} 条轨迹失败，最早在 t = {earliest} µs", failed.len()))
+}
+
+#[cfg(test)]
+mod tests;

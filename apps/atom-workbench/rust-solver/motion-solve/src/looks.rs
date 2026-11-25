@@ -1,0 +1,169 @@
+//! The quantities under a target, their targets and their accounts (skeleton-added file: `01_principles.md` §2,
+//! `15_stats.md` §6; the stop itself is `motion_stats::Ledger`'s, the looks are assembled here from their owners'
+//! numbers).
+//!
+//! - **Targets** (`01_principles.md` §2): the shown rows and the loss `POPULATION_TARGET` absolute; the total T
+//!   δT = √((`TEMPERATURE_TARGET`·T)² + T_sc²); per axis the push and the mean velocity `TEMPERATURE_TARGET` relative,
+//!   with the floors v_sc = √(k_B·T_sc/m) and v_sc/h, h the axis's window half width.
+//! - **T_sc** = max(`SUB_DOPPLER_RECOILS`·T_rec, ħω̄/2k_B), k_B·T_rec = (ħk)²/m at the mean k² of the photons the
+//!   trajectories' jumps emitted (`Outcome::photon_k2`/`Outcome::jumps`), ω̄ the reported trap's lab-axis mean; zero in a
+//!   scene whose trajectories emit no photon.
+//! - **An account** E² = A² + c² + S² (`15_stats.md` §6): A the selection's model error (with its e_path) plus the strict
+//!   bounds -- the uncounted share u on the probabilities, booked whole (`15_stats.md` §2.3); the dropped tier's
+//!   distance D (`DropBound::distance`); T's share move (`Estimate::moved`, w = u + D/(1 − D)); the table nodes'
+//!   deviation (`13_node.md` §4: the rows by X̄_pop·|dO/dt|, T by x̄_T·T, the push by (x̄_pop + x̄_T)·|ā|, the velocity by
+//!   (X̄_pop + X̄_T)·|ā|, X̄ the trajectories' mean ∫x dt over the run and x̄ = X̄/end); the explicit model's fast
+//!   part of the force noise (`Outcome::fast_account`, the K_f map's error and the white-noise approximation's, ∫x dt
+//!   alike) on T by x̄·T, beside the node deviation -- the old engine's "optical" item, now a model error in A. c the step error the pilot read
+//!   for the look, S the look's own interval at the Šidák tail of the family.
+//! - **The evidence** of a look (`Look::read`): x = √(A² + c²), its SE the estimate's, ν the groups read less one; the
+//!   ledger judges it against the target.
+
+use motion_core::units::{
+    CONFIDENCE, KT_PER_UK, POPULATION_TARGET, SUB_DOPPLER_RECOILS, TEMPERATURE_TARGET,
+};
+use motion_core::{gamma_upper, Vec3};
+use motion_select::ModelErrors;
+use motion_stats::{sidak, student_t_quantile, Estimate, Outputs, Quantity, Read};
+
+/// T's and the velocity's floors of a run (spec intro).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Scales {
+    /// T_sc (µK).
+    pub t_sc: f64,
+    /// v_sc = √(k_B·T_sc/m) (µm/µs = m/s).
+    pub v_sc: f64,
+}
+
+impl Scales {
+    /// The scales from the mean emitted k² (none without a photon), the reported trap's lab-axis frequencies
+    /// (rad/µs) and ħ/m (µm²/µs).
+    pub fn of(photon_k2: Option<f64>, frequencies: Vec3, hbar_over_mass: f64) -> Scales {
+        let t_sc = match photon_k2 {
+            None => 0.0,
+            Some(k2) => {
+                let recoil = hbar_over_mass * k2 / KT_PER_UK;
+                let mean = (frequencies[0] + frequencies[1] + frequencies[2]) / 3.0;
+                (SUB_DOPPLER_RECOILS * recoil).max(mean / (2.0 * KT_PER_UK))
+            }
+        };
+        Scales { t_sc, v_sc: (KT_PER_UK * t_sc * hbar_over_mass).sqrt() }
+    }
+}
+
+/// The two-sided normal tail at the confidence z, P(|N| > z) = Q(1/2, z²/2).
+pub(crate) fn two_sided_tail() -> f64 {
+    gamma_upper(0.5, 0.5 * CONFIDENCE * CONFIDENCE).0
+}
+
+/// The t quantile of one look among m at ν degrees of freedom: Student t at the upper half of the Šidák tail.
+pub(crate) fn quantile(nu: f64, looks: usize) -> f64 {
+    student_t_quantile(nu, 0.5 * sidak(two_sided_tail(), looks.max(1)))
+}
+
+/// Every quantity under a target at an output after t = 0: its estimate and its target (spec intro). `halves` the
+/// output's window half widths per axis.
+pub(crate) fn quantities(o: &Outputs, halves: [f64; 3], scales: &Scales) -> Vec<(Quantity, Estimate, f64)> {
+    let mut all = Vec::with_capacity(o.rows.len() + 8);
+    for (s, e) in o.rows.iter().enumerate() {
+        all.push((Quantity::Row(s), *e, POPULATION_TARGET));
+    }
+    all.push((Quantity::Loss, o.loss, POPULATION_TARGET));
+    if let Some(t) = o.temperature_total {
+        all.push((Quantity::Temperature, t, temperature_target(t.value, scales.t_sc)));
+    }
+    for a in 0..3 {
+        if let Some(v) = o.velocity[a] {
+            all.push((Quantity::Velocity(a), v, relative_target(v.value, scales.v_sc)));
+        }
+        if let Some(p) = o.push[a] {
+            all.push((Quantity::Push(a), p, relative_target(p.value, scales.v_sc / halves[a])));
+        }
+    }
+    all
+}
+
+/// The quantities under a target an analysis time looks at (`15_stats.md` §5–§6): the shown rows, the loss and the
+/// total T (its axes are read there too; only the total has a target).
+pub(crate) fn analysis_quantities(o: &Outputs, scales: &Scales) -> Vec<(Quantity, Estimate, f64)> {
+    let mut all: Vec<(Quantity, Estimate, f64)> = o.rows.iter().enumerate().map(|(s, e)| (Quantity::Row(s), *e, POPULATION_TARGET)).collect();
+    all.push((Quantity::Loss, o.loss, POPULATION_TARGET));
+    if let Some(t) = o.temperature_total {
+        all.push((Quantity::Temperature, t, temperature_target(t.value, scales.t_sc)));
+    }
+    all
+}
+
+/// δT = √((ε_T·T)² + T_sc²) (µK).
+pub(crate) fn temperature_target(t: f64, t_sc: f64) -> f64 {
+    (TEMPERATURE_TARGET * t).hypot(t_sc)
+}
+
+/// max(ε_T·|x|, floor).
+pub(crate) fn relative_target(x: f64, floor: f64) -> f64 {
+    (TEMPERATURE_TARGET * x.abs()).max(floor)
+}
+
+/// The selection's model error of a quantity at a time: A plus its e_path (`17_select.md` §2.5); none where the
+/// selection reads none for it -- that quantity's model error is not measured: the ledger flags it (`UNMEASURED`)
+/// and the notes say so; it is never booked as zero.
+pub(crate) fn model_error(errors: &ModelErrors, quantity: Quantity) -> Option<f64> {
+    errors.entries.iter().find(|(q, _, _)| *q == quantity).map(|(_, a, e)| a + e)
+}
+
+/// The words of the flag and the notes for the quantities whose model error is not measured (the old engine's
+/// "模型误差尚未测得", solve.rs # The model).
+pub(crate) const UNMEASURED: &str = "模型误差尚未测得";
+
+/// A quantity's kind in words, for the flag.
+pub(crate) fn kind(q: Quantity) -> &'static str {
+    match q {
+        Quantity::Row(_) => "布居",
+        Quantity::Loss => "丢失",
+        Quantity::Temperature => "温度",
+        Quantity::Push(_) => "推力",
+        Quantity::Velocity(_) => "平均速度",
+    }
+}
+
+/// The strict bounds besides A at one output (spec intro).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Strict {
+    /// The uncounted share u.
+    pub uncounted: f64,
+    /// The dropped tier's distance D at the output.
+    pub dropped: f64,
+    /// X̄_pop, X̄_T (µs) and x̄_pop, x̄_T.
+    pub deviation: (f64, f64),
+    pub rate: (f64, f64),
+    /// K_max (rad/µs) of the share move.
+    pub kinetic: f64,
+    /// The explicit model's fast-part account (`Outcome::fast_account`), T's relative error: the trajectories' mean
+    /// ∫x dt of the K_f map's error and of the white-noise approximation's (ν/κ_F,min)², over the run's end.
+    pub fast: f64,
+}
+
+impl Strict {
+    /// The strict part of a quantity's account. `estimate` its estimate; `slope` |dO/dt| of the quantity at the
+    /// output; `push` |ā| per axis; `path` the cloud's path ‖x̄_P‖ per axis (`Outputs::path`, √(rad/µs)).
+    pub fn bound(&self, quantity: Quantity, estimate: f64, slope: f64, push: [f64; 3], path: [f64; 3]) -> f64 {
+        match quantity {
+            Quantity::Row(_) | Quantity::Loss => self.uncounted + self.dropped + self.deviation.0 * slope,
+            Quantity::Temperature => {
+                let w = self.uncounted + self.dropped / (1.0 - self.dropped).max(f64::MIN_POSITIVE);
+                let moved: f64 = path.iter().map(|&x| Estimate::moved(w.min(1.0), self.kinetic, x)).sum::<f64>() / 3.0;
+                moved + (self.rate.1 + self.fast) * estimate.abs()
+            }
+            Quantity::Push(a) => (self.rate.0 + self.rate.1) * push[a],
+            Quantity::Velocity(a) => (self.deviation.0 + self.deviation.1) * push[a],
+        }
+    }
+}
+
+/// The evidence of a look (spec intro).
+pub(crate) fn evidence(model: f64, step: f64, estimate: &Estimate) -> Read {
+    Read { x: model.hypot(step), se: estimate.se.unwrap_or(f64::INFINITY), nu: estimate.groups.saturating_sub(1) as f64 }
+}
+
+#[cfg(test)]
+mod tests;

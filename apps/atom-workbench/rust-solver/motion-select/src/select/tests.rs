@@ -1,0 +1,226 @@
+use super::*;
+
+fn errors_at(t: f64, a: f64, e: f64) -> ModelErrors {
+    ModelErrors { t, entries: vec![(Quantity::Loss, a, e), (Quantity::Temperature, 2.0 * a, 0.0)] }
+}
+
+#[test]
+fn choice_interpolates_between_its_outputs() {
+    let choice = Choice { p: Retained { states: vec![0] }, accounts: vec![errors_at(0.0, 0.0, 0.0), errors_at(10.0, 1.0, 0.5)], record: Vec::new(), context: None };
+    let at = choice.at(2.5);
+    assert_eq!(at.entries[0], (Quantity::Loss, 0.25, 0.125));
+    assert_eq!(at.entries[1].1, 0.5);
+    assert_eq!(choice.at(50.0).entries[0].1, 1.0);
+    assert_eq!(choice.at(-1.0).entries[0].1, 0.0);
+}
+
+#[test]
+fn judge_reads_the_family_by_its_evidence() {
+    let e = vec![errors_at(1.0, 0.0, 0.0)];
+    let read = |x: f64, se: f64| Read { x, se, nu: 10.0 };
+    assert_eq!(judge(&e, &[read(0.001, 0.001), read(0.002, 0.001)], &[0.05, 0.05]), Judgement::Complete);
+    assert_eq!(judge(&e, &[read(0.2, 0.001), read(0.002, 0.001)], &[0.05, 0.05]), Judgement::Incomplete);
+    assert_eq!(judge(&e, &[read(0.04, 0.01), read(0.002, 0.001)], &[0.05, 0.05]), Judgement::Undecided);
+}
+
+#[test]
+fn paths_double_only_where_deciding_pays() {
+    // room = 0.05 − 0.01 − 0.01 = 0.03; n_pass = 4·(2·0.03/0.03)² = 16 ≥ 2n: 8 paths.
+    let cheap = |_: f64| 1.0;
+    assert_eq!(paths_needed(4, 0.01, 0.01, 0.03, 2.0, 0.05, &cheap, 10.0), Some(8));
+    // n_pass = 4·(2·0.02/0.03)² ≈ 7.1 < 8: 8 rounded up from 7.1.
+    assert_eq!(paths_needed(4, 0.01, 0.01, 0.02, 2.0, 0.05, &cheap, 10.0), Some(8));
+    // n_pass = 4·(2·0.012/0.03)² = 2.56: at least n + 1.
+    assert_eq!(paths_needed(4, 0.01, 0.01, 0.012, 2.0, 0.05, &cheap, 10.0), Some(5));
+    // Failing outright, or not paying.
+    assert_eq!(paths_needed(4, 0.045, 0.01, 0.01, 2.0, 0.05, &cheap, 10.0), None);
+    assert_eq!(paths_needed(4, 0.01, 0.01, 0.03, 2.0, 0.05, &|_| 20.0, 10.0), None);
+}
+
+#[test]
+fn the_work_of_a_candidate_grows_as_its_room_shrinks() {
+    let look = |x: f64| Look { quantity: Quantity::Loss, output: 0, read: Read { x, se: 0.0, nu: 10.0 }, target: 0.05, nodes: 0.0, asymptotic: true };
+    let near = work_of(&[look(0.04)], 1.0, false);
+    let far = work_of(&[look(0.01)], 1.0, false);
+    assert!(near > far && far >= 4.0);
+    assert!(work_of(&[look(0.06)], 1.0, false).is_infinite());
+}
+
+#[test]
+fn the_velocity_and_push_references_read_the_walks_and_the_reference() {
+    use crate::paths::{Path, PathSet, Paths, WalkWindow};
+    let path = |weight: f64, v: f64, lost_at: Option<f64>| Path {
+        walk: 0,
+        group: 0,
+        lost: lost_at.is_some(),
+        weight,
+        start: 0.0,
+        nodes: Vec::new(),
+        ground: Vec::new(),
+        history: vec![(0.0, 0.0, [v, 0.0, 0.0]), (1.0, 0.0, [v, 0.0, 0.0])],
+        lost_at,
+    };
+    let paths = Paths { set: PathSet { paths: vec![path(1.0, 2.0, None), path(3.0, 6.0, Some(0.5))] }, spacing: 1.0, length: 1.0, windows: vec![(0.0, 1.0)], run: 1.0 };
+    let w = |path: usize, f: f64| WalkWindow { path, model: 0, force: [f, 0.0, 0.0], ..WalkWindow::default() };
+    let accounts = Accounts { walks: vec![w(0, 1.0), w(1, 3.0)], paths: Some(paths), hbar_over_mass: 0.5, ..Accounts::default() };
+    let v = errors::walked_velocity(&accounts, &[0.0, 1.0]);
+    // At 0 both walks: (2 + 3·6)/4 = 5; at 1 the lost one is out: 2.
+    assert!((v[0][0] - 5.0).abs() < 1e-12 && (v[1][0] - 2.0).abs() < 1e-12, "{v:?}");
+    let a = errors::reference_push(&accounts);
+    assert!((a[0] - 0.5 * (1.0 + 9.0) / 4.0).abs() < 1e-12);
+}
+
+#[test]
+fn e_nodes_decides_only_where_taking_it_out_changes_the_verdict() {
+    let e = vec![errors_at(1.0, 0.0, 0.0)];
+    let look = |x: f64, nodes: f64, asymptotic: bool| Look { quantity: Quantity::Loss, output: 0, read: Read { x, se: 0.001, nu: 10.0 }, target: 0.05, nodes, asymptotic };
+    let check = |l: Look| {
+        let reads = [l.read];
+        let v = judge(&e, &reads, &[0.05]);
+        decided_by_nodes(&e, &[l], &reads, &[0.05], v)
+    };
+    assert!(check(look(0.06, 0.03, false)), "beyond with it, within without");
+    assert!(!check(look(0.06, 0.03, true)), "asymptotic: booked as read");
+    assert!(!check(look(0.02, 0.01, false)), "within either way");
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The whole selection on a test scene: real scout walks on G (motion-step's runs), their real replays, through
+// `paths::run`, `select` and `recheck`.
+
+mod on_a_scene {
+    use super::*;
+    use crate::nominate::Chain;
+    use crate::recheck;
+    use crate::testing::{builder, models};
+    use motion_atom::GROUND;
+    use motion_step::Reads;
+
+    const SCENE: &str = "two-level-rest";
+    const RUN: f64 = 2.0;
+    const TAU: f64 = 0.05;
+    /// The scene's initial ground-2-2 (the last of the 8, m = 2 of F = 2).
+    const STATE: usize = GROUND - 1;
+
+    /// The reading times: every 0.25 µs to the run's end.
+    fn stops() -> Vec<f64> {
+        (1..=8).map(|k| 0.25 * k as f64).collect()
+    }
+
+    /// A real scout trajectory on G: number i (the first of its group), from rest near the focus.
+    fn trajectory(i: u64) -> Trajectory {
+        let kappa = [0.3 * i as f64, -0.2 * i as f64, 0.1];
+        let start = motion_stats::Start { trajectory: i * motion_core::units::GROUP as u64, state: STATE, r: [0.0; 3], kappa };
+        Trajectory { start, seed: 0, lattice: 2.0 * TAU, end: RUN, spacing: 0.25 }
+    }
+
+    /// The scout's walks run on G at τ.
+    fn runs(g: &Model) -> Vec<(Trajectory, Outcome)> {
+        (0..WALKS as u64)
+            .map(|i| {
+                let t = trajectory(i);
+                let o = t.run(g, TAU, &stops(), &Reads { windows: Vec::new() });
+                (t, o)
+            })
+            .collect()
+    }
+
+    /// The walks' replays on the model they ran on, and a short scout's cost: one trajectory on the candidate at τ.
+    struct Replays<'a> {
+        model: &'a Model,
+    }
+    impl Walks for Replays<'_> {
+        fn state_at(&self, run: &(Trajectory, Outcome), t: f64) -> Result<WalkState, String> {
+            let (state, _) = run.0.state_at(self.model, &run.1, t)?;
+            let psi = &state.psi;
+            let mut ground = Vec::with_capacity(GROUND * GROUND);
+            for i in 0..GROUND {
+                for j in 0..GROUND {
+                    ground.push(psi[i] * psi[j].conj());
+                }
+            }
+            let tr: f64 = (0..GROUND).map(|i| ground[i * GROUND + i].re).sum();
+            Ok(WalkState { t: state.t, held: true, r: state.r, kappa: state.kappa, ground: ground.into_iter().map(|x| x.scale(1.0 / tr)).collect() })
+        }
+        fn scout_cost(&mut self, candidate: &Model) -> Result<(f64, Work), String> {
+            let o = trajectory(0).run(candidate, TAU, &stops(), &Reads { windows: Vec::new() });
+            Ok((o.work.0 / RUN, o.work))
+        }
+    }
+    struct NoTopUp;
+    impl TopUp for NoTopUp {
+        fn top_up(&mut self, _: &mut Scouted, _: usize) -> Result<Work, String> {
+            Err("the test has its walks".into())
+        }
+    }
+
+    fn scouted(g: &Model, runs: Vec<(Trajectory, Outcome)>) -> Scouted {
+        let work: f64 = runs.iter().map(|(_, o)| o.work.0).sum::<f64>() / (runs.len() as f64 * RUN);
+        let loss_times = runs.iter().map(|(_, o)| if let motion_step::Fate::Lost { t } = o.fate { Some(t) } else { None }).collect();
+        Scouted {
+            p: g.retained().clone(),
+            runs,
+            companions: Vec::new(),
+            tau: TAU,
+            step_reads: Vec::new(),
+            tau_star: TAU,
+            work_per_us: (work, 0.5 * work),
+            loss_times,
+        }
+    }
+
+    #[test]
+    fn the_paths_run_on_the_scenes_real_walks() {
+        let (reference, g) = models(SCENE, RUN);
+        let runs = runs(&g);
+        assert!(runs.iter().all(|(_, o)| o.readings.len() == stops().len()), "the walks read at every stop");
+        let replays = Replays { model: &g };
+        let paths = crate::select::draw(&runs, &g, &replays, WALKS, RUN, RUN, 0.0).unwrap();
+        assert_eq!(paths.set.paths.len(), WALKS);
+        let (accounts, work) = paths::run(&paths, &[&reference, &g]).unwrap();
+        assert!(work.0 > 0.0);
+        for (m, acc) in accounts.models.iter().enumerate() {
+            assert_eq!(acc.a.len(), paths.windows.len());
+            assert!(acc.a.iter().all(|a| a.is_finite() && *a >= 0.0), "model {m}: {:?}", acc.a);
+            assert!(acc.e_fold.iter().chain(&acc.e_steps).chain(&acc.e_nodes).all(|e| e.is_finite() && *e >= 0.0), "model {m}: {acc:?}");
+        }
+        assert!(accounts.models[0].a.iter().all(|&a| a == 0.0), "the reference against itself");
+        // The rows: the reference's sum to one; G's over tr ρ_P with its lifted excitation on top.
+        for w in &accounts.walks {
+            let sum: f64 = w.rows.iter().sum();
+            let excited: f64 = w.rows[GROUND..].iter().sum();
+            if w.model == 0 {
+                assert!((sum - 1.0).abs() < 1e-8, "{sum}");
+            } else {
+                assert!((sum - 1.0 - excited).abs() < 1e-8 && excited < 1e-3, "{sum} {excited}");
+            }
+        }
+        let (again, _) = paths::run(&paths, &[&reference, &g]).unwrap();
+        assert_eq!(again.walks, accounts.walks, "bit for bit");
+    }
+
+    #[test]
+    fn the_selection_and_its_recheck_run_on_the_scenes_real_walks() {
+        let (reference, g) = models(SCENE, RUN);
+        let mut s = scouted(&g, runs(&g));
+        let chain = Chain { models: vec![g.retained().clone(), reference.retained().clone()] };
+        let build = builder(SCENE, RUN);
+        let floors = Floors { t_sc: 0.0, half_width: 0.5 };
+        let mut replays = Replays { model: &g };
+        let (choice, work) = select(&mut s, &chain, &[], &build, &mut NoTopUp, &mut replays, &floors).unwrap();
+        assert!(work.0 > 0.0);
+        // Stopped at the first complete nomination: no verdict after a complete one but those the W rule admits.
+        let first_complete = choice.record.iter().position(|r| r.1 == Judgement::Complete);
+        assert!(first_complete.is_some(), "{:?}", choice.record.iter().map(|r| r.1).collect::<Vec<_>>());
+        assert!(choice.record.len() < 24, "the scan stops: {} judged", choice.record.len());
+        assert!(choice.accounts.iter().all(|e| e.entries.iter().all(|(_, a, p)| a.is_finite() && p.is_finite())));
+        let (rechecked, _) = recheck(&choice, &s.runs, &Replays { model: &g }).unwrap();
+        assert!(rechecked.done || rechecked.after.is_empty());
+        eprintln!(
+            "selection on {SCENE}: P {} states, judged {:?}, recheck done {}",
+            choice.p.states.len(),
+            choice.record.iter().map(|(c, j, w)| (c.p.states.len(), *j, w.0)).collect::<Vec<_>>(),
+            rechecked.done
+        );
+    }
+}

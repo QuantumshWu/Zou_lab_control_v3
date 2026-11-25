@@ -7,9 +7,6 @@
 //!
 //! The public surface is what is re-exported here (`03_engineering.md` §1; `14_step.md` §11).
 
-// Skeleton: the bodies are `todo!()`; remove this line when the crate is implemented.
-#![allow(dead_code, unused_variables)]
-
 mod brownian;
 mod domain;
 mod jump;
@@ -24,4 +21,4 @@ mod trajectory;
 
 pub use reference::{stable, Stability};
 pub use step::{Refused, Step};
-pub use trajectory::{Checkpoint, Fate, Outcome, Reading, Reads, Trajectory};
+pub use trajectory::{Checkpoint, Fate, Outcome, Reading, Reads, State, Trajectory, Window};

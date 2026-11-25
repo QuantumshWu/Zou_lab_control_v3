@@ -1,26 +1,90 @@
-//! The kick (spec `14_step.md` §4; owner of "冲量", `20_ownership.md` §1), split on the step's mean state
-//! ρ̄ = (1/τ)∫ρ dt in three parts:
-//! - **shear**: the conservative force at fixed r_h on ρ̄, −∫tr(G(r_h, t)ρ̄)dt, tone m weighted τ·sinc(Ω_mτ/2);
-//! - **the state's change along the path**: −∫(⟨x|Ĝ|x⟩/‖x‖² − tr(Ĝρ̄))dt on the propagation's quadrature points;
-//! - **the reference force taken off**: +τ·∇V_ref(r_h).
+//! The kick (spec `14_step.md` §4; owner of "冲量", `20_ownership.md` §1): the step's momentum change from the
+//! Ehrenfest force on the internal state along the step, less the reference force the flow A already carries:
 //!
-//! Written −Σ_m τ·sinc(Ω_mτ/2)·Re tr(G_m ρ̄) − Σ_j Re tr(Ĝ(s_j)·Q_j), Q_j = Σ_k w_k·ℓ_j(s_k)·(ρ_k − ρ̄), ℓ_j the
-//! three nodes' Lagrange polynomials, the tones in cos and sin sums (`Sums`). The path's momentum is predicted from
-//! the step's mean-state force.
+//! Δκ = −Σ_{k,j} Re tr(∇G_k⁽ʲ⁾·S_{k,j}) + τ·∇V_ref(r_h),  S_{k,j} = Σ_points w·τ·ℓ_j(s)·e^{−iΩ_k t_m}e^{−iν_kτs}·ρ(s),
+//!
+//! ρ = xx†/‖x‖² on the propagation's quadrature points (every segment of the step, jumps included), ∇G_k⁽ʲ⁾ node j's
+//! gradient on slot k, ℓ_j the three nodes' Lagrange polynomials (one node: ℓ = 1). The tones are weighted by their exact
+//! phases on the points: the spec's split into the mean state's shear −Σ τ·sinc(Ω_kτ/2)·Re tr(G_k ρ̄) and the change
+//! Σ_j Re tr(Ĝ(s_j)Q_j) is the same sum regrouped about ρ̄; summed directly it is exact on the quadrature (`Sums`, the
+//! tones' cos and sin sums in one complex sum). The path's momentum is predicted from the force on the step's start
+//! state at the middle node (`step.rs`).
 
-use motion_core::{Mat, Vec3, Work};
+use motion_core::{Mat, Vec3, Work, C64, COMPLEX, MOVED};
 
-/// The tones' cos and sin sums of the mean state (spec §4).
+/// The weighted state sums S_{k,j} (spec §4): per (slot, node) one n × n complex matrix.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub(crate) struct Sums {
-    /// Per tone Σ cos(Ω_m t) w ρ and Σ sin(Ω_m t) w ρ over the quadrature (n × n each).
-    pub cos: Vec<Mat>,
-    pub sin: Vec<Mat>,
+    pub slots: usize,
+    pub nodes: usize,
+    /// S_{k,j} at index k·nodes + j, n × n, S_qp = Σ c·x_q x_p*/‖x‖².
+    pub sums: Vec<Mat>,
 }
 
-/// The step's kick Δκ (1/µm) (spec §4). Owner: "冲量". Precondition: `rho_bar` and `q` from the step's quadrature;
-/// `gradients` the step nodes' ∇H_eff per slot; `reference_force` ∇V_ref(r_h). Guarantee: the formula above, each
-/// part on its own quadrature. Work: per slot and node 3n² `COMPLEX`.
-pub(crate) fn kick(rho_bar: &Mat, q: &[Mat], sums: &Sums, gradients: &[[Vec<Mat>; 3]], reference_force: &Vec3, tau: f64) -> (Vec3, Work) {
-    todo!()
+impl Sums {
+    /// Zero sums. Work: `MOVED` per element.
+    pub fn new(slots: usize, nodes: usize, n: usize) -> (Sums, Work) {
+        let sums = (0..slots * nodes).map(|_| Mat { rows: n, cols: n, data: vec![C64::ZERO; n * n] }).collect();
+        (Sums { slots, nodes, sums }, Work(MOVED * (slots * nodes * n * n) as f64))
+    }
+
+    /// Adds one quadrature point: the weight w·τ (µs), the Lagrange values ℓ_j(s), the slots' phases at s and x.
+    /// Work: n² `COMPLEX` for ρ, n² `COMPLEX` per (slot, node).
+    pub fn add(&mut self, weight: f64, lagrange: &[f64], phases: &[C64], x: &[C64]) -> Work {
+        let n = x.len();
+        let norm: f64 = x.iter().map(|c| c.norm_sqr()).sum();
+        let scale = weight / norm;
+        let mut rho = vec![C64::ZERO; n * n];
+        for q in 0..n {
+            for p in 0..n {
+                rho[q * n + p] = (x[q] * x[p].conj()).scale(scale);
+            }
+        }
+        for k in 0..self.slots {
+            for j in 0..self.nodes {
+                let c = phases[k].scale(lagrange[j]);
+                if c == C64::ZERO {
+                    continue;
+                }
+                let s = &mut self.sums[k * self.nodes + j];
+                for (e, r) in s.data.iter_mut().zip(&rho) {
+                    *e = e.mul_add(c, *r);
+                }
+            }
+        }
+        Work(COMPLEX * ((1 + self.slots * self.nodes) * n * n) as f64 + 3.0 * n as f64)
+    }
 }
+
+/// The step's kick Δκ (1/µm) (spec §4). Owner: "冲量". Precondition: `sums` over the step's quadrature;
+/// `gradient(i, k, j)` node j's ∂_i H_eff on slot k (n × n row-major); `reference_gradient` ∇V_ref(r_h); τ the step.
+/// Guarantee: −Σ Re tr(∇G·S) + τ∇V_ref, exact on the quadrature. Work: per axis, slot and node n² `COMPLEX`.
+pub(crate) fn kick<'a>(sums: &Sums, gradient: &dyn Fn(usize, usize, usize) -> &'a [C64], reference_gradient: &Vec3, tau: f64) -> (Vec3, Work) {
+    let mut out = [0.0; 3];
+    let mut work = 0.0;
+    for (i, o) in out.iter_mut().enumerate() {
+        let mut force = 0.0;
+        for k in 0..sums.slots {
+            for j in 0..sums.nodes {
+                let s = &sums.sums[k * sums.nodes + j];
+                let n = s.rows;
+                let g = gradient(i, k, j);
+                // Re tr(G·S) = Re Σ_pq G_pq S_qp.
+                let mut tr = 0.0;
+                for p in 0..n {
+                    for q in 0..n {
+                        let (a, b) = (g[p * n + q], s.data[q * n + p]);
+                        tr += a.re * b.re - a.im * b.im;
+                    }
+                }
+                force += tr;
+                work += 2.0 * (n * n) as f64;
+            }
+        }
+        *o = -force + tau * reference_gradient[i];
+    }
+    (out, Work(work + 6.0))
+}
+
+#[cfg(test)]
+mod tests;

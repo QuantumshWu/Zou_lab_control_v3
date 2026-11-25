@@ -331,7 +331,7 @@ mod tests {
         line
     }
     /// A motion request is a trajectory alone of 3D motion, its trap one of its beams, read by the solver's own mapping
-    /// (atom_motion::request); the device is the GPU (by default) or the CPU, computed on the CPU.
+    /// (motion_atom::Request::from_native); the device is the GPU (by default) or the CPU, computed on the CPU.
     #[test]
     fn a_motion_request_is_3d_motion_in_the_trap_it_names() {
         let error = |line: Value| request(line)["error"].as_str().unwrap_or("").to_owned();
@@ -340,7 +340,8 @@ mod tests {
         assert!(error(mean).contains("a trajectory alone"));
         let mut along = scene("R1_TWEEZER", 10., 5);
         along["model"]["motion"]["axis"] = json!("z");
-        assert_eq!(error(along), atom_motion::request::ONLY_3D);
+        let refused = error(along);
+        assert!(refused.contains("三维"), "{refused}");
         let mut unnamed = scene("R1_TWEEZER", 10., 5);
         unnamed["model"]["motion"]["trapBeamId"] = json!("lattice");
         assert!(error(unnamed).contains("trapBeamId lattice names none of its beams"));
@@ -369,13 +370,13 @@ mod tests {
         let accuracy = &result["populationAccuracy"];
         let errors: Vec<f64> = accuracy["sampleErrors"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
         assert_eq!(accuracy["estimatedMaximumError"].as_f64().unwrap(), errors.iter().fold(0., |a: f64, &b| a.max(b)));
-        assert_eq!(accuracy["requestedTolerance"], json!(atom_motion::solve::POPULATION_TARGET));
+        assert_eq!(accuracy["requestedTolerance"], json!(motion_core::units::POPULATION_TARGET));
         // The state is the engine's verdict, with the samples it puts beyond (each one's estimate above the target) and
         // why; none where it is converged, whatever the largest estimate reads.
         let beyond: Vec<usize> = accuracy["beyond"].as_array().map_or(vec![], |b| b.iter().map(|x| x.as_u64().unwrap() as usize).collect());
         assert_eq!(accuracy["status"] == json!("estimated-partial"), !beyond.is_empty(), "{accuracy}");
         assert_eq!(accuracy["reason"].is_string(), !beyond.is_empty(), "{accuracy}");
-        assert!(beyond.iter().all(|&k| errors[k] > atom_motion::solve::POPULATION_TARGET), "{accuracy}");
+        assert!(beyond.iter().all(|&k| errors[k] > motion_core::units::POPULATION_TARGET), "{accuracy}");
         assert_eq!((result["diagnostics"]["device"].clone(), result["diagnostics"]["deviceNote"].clone()), (json!("cpu"), json!(motion_adapter::GPU_ABSENT)));
         let ledger = &result["diagnostics"]["approximations"];
         assert!(ledger["totals"]["population"]["target"].is_number() && ledger["items"].is_array());

@@ -27,11 +27,15 @@
 //! those whose fold coordinates are all zero.
 
 mod drop;
+mod judge;
 
 pub use drop::DropBound;
+pub(crate) use drop::least_work_measure;
 
-use motion_atom::{Atom, Scene};
-use motion_core::{Work, C64};
+use crate::fold::Draft;
+use std::sync::Arc;
+use motion_core::units::rounding;
+use motion_core::C64;
 
 /// P as a model: the explicit states kept (every ground state and the explicit excited clusters' states), indices into
 /// the model basis, ascending (skeleton-added type; the spec writes "某个 P").
@@ -89,16 +93,10 @@ pub struct Structure {
     /// The drop tier's choice and its bound.
     pub dropped_bound: DropBound,
     pub frame: Frame,
-}
-
-impl Structure {
-    /// The structure of the model P on the scene (spec §1–§4). Owner: "四档、块、拍、候选音". Precondition: P holds
-    /// every ground state. Guarantee: the tiers by the one zero judgement; nothing dropped yet (the drop tier is
-    /// chosen by `DropBound::choose` once the reach and the selection's A are known). Work: the fixed matrices' zero
-    /// judgements and the connected components, counted.
-    pub fn of(scene: &Scene, atom: &Atom, p: &Retained) -> Result<(Structure, Work), String> {
-        todo!()
-    }
+    /// The fold's draft with the output side's zeros masked (crate-internal; `Rs::of` reads it).
+    pub(crate) draft: Arc<Draft>,
+    /// ħ/m (µm²/µs), the scene's.
+    pub(crate) hbar_over_mass: f64,
 }
 
 /// The one structural-zero judgement on a fixed matrix's element (spec §2; judgement "结构零"): zero iff
@@ -106,5 +104,9 @@ impl Structure {
 /// that cancels at some positions only is never zero here (it is judged on the fixed matrices, independent of
 /// position). Work: 4.
 pub fn zero(x: C64, scale: f64, terms: usize) -> bool {
-    todo!()
+    // |x| by hypot: no overflow of the squares, and exact zero stays zero.
+    x.re.hypot(x.im) <= rounding(terms) * scale
 }
+
+#[cfg(test)]
+mod tests;

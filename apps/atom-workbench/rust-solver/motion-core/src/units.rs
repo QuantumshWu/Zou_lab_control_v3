@@ -44,6 +44,10 @@ pub const MOST_STEPS: u64 = 1 << 24;
 pub const LONGEST_TIME_US: f64 = 1e7;
 /// The most output times of a request. Source: the contract.
 pub const MOST_SAMPLES: usize = 2000;
+/// The wavelengths (µm) light other than the tweezer may have: the band of the D1 (795 nm) and D2 (780 nm) lines,
+/// 765–810 nm. Source: the contract's legal input range for the allowed approximation that the other light couples the
+/// 32 states on D1/D2 alone (the user, 2026-11-19). An input range, not a model tolerance.
+pub const D_LINES_UM: (f64, f64) = (0.765, 0.810);
 /// The trajectories of one Latin-hypercube group (`15_stats.md` §1). Source: the contract's definition.
 pub const GROUP: usize = 8;
 /// The paths the selection starts with (`17_select.md` §5). Source: the contract's definition.

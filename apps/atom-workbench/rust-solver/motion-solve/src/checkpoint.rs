@@ -17,9 +17,16 @@ pub(crate) struct Progress {
 
 impl Progress {
     /// The result to send now from the groups completed (spec §6): the new one when it rests on at least two groups
-    /// and no fewer trajectories than the last, else the last again. Work: none counted (the result's assembly is
-    /// `result.rs`').
+    /// and no fewer trajectories than the last, else the last again (none before a first one). Work: none counted
+    /// (the result's assembly is `result.rs`').
     pub fn next(&mut self, candidate: Solution, groups: usize) -> Option<Solution> {
-        todo!()
+        let fresh = groups >= 2 && self.last.as_ref().map_or(true, |l| candidate.trajectories >= l.trajectories);
+        if fresh {
+            self.last = Some(candidate);
+        }
+        self.last.clone()
     }
 }
+
+#[cfg(test)]
+mod tests;
