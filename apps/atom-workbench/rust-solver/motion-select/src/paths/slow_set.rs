@@ -62,14 +62,27 @@ pub(crate) fn majority(cuts: &[usize]) -> usize {
     best
 }
 
-/// Owner of the judgements "割可不可用、加大 P" and "从哪个入口重扫" (`20_ownership.md`). The earliest window where the cut is not usable (§4.5, §7.4, §7.5): e_ad's q̂ ≥ 1, or its booked
-/// e_ad·max(1, q̂/(1 − q̂)) past the share, or a map's last ratio of 1 or more; `Some(None)` where the start's
-/// e_fibre is past the share (the whole path again); none where usable.
+/// Whether the path's cut is usable (spec §4.5, §7.4, §7.5). Owner of the judgements "割可不可用、加大 P" and
+/// "从哪个入口重扫" (`20_ownership.md`). Returns the earliest window whose node check (§5), e_ad's q̂ (≥ 1), e_ad's
+/// booked value e_ad·max(1, q̂/(1 − q̂)) (past the share) or a map's last ratio (1 or more) fails; `Some(None)` for
+/// the whole path again (e_fibre past the share, or a node check failing before the first window); none where
+/// usable. Work: none counted.
 pub(crate) fn usable(paths: &Paths, path: &Path, s: &Scanned) -> Option<Option<usize>> {
     if s.e_fibre > share() {
         return Some(None);
     }
+    // The node check (§5): an unseparated node from the start on makes its window's cut unusable; before the first
+    // window, the path's.
+    let failed: Vec<f64> = s.checked.iter().filter(|(&i, &ok)| !ok && i >= s.start).map(|(&i, _)| path.nodes[i].0).collect();
+    if let Some(&t) = failed.first() {
+        if t - path.start < paths.windows.first().map_or(f64::INFINITY, |w| w.0) {
+            return Some(None);
+        }
+    }
     for (wi, &win) in paths.windows.iter().enumerate() {
+        if failed.iter().any(|&t| inside(t, path.start, win)) {
+            return Some(Some(wi));
+        }
         let rows: Option<Vec<Vec<f64>>> = [N, A, V].iter().map(|&v| window_rows(&s.reads[v], path.start, win)).collect();
         if let Some(z) = rows {
             let a1 = row_gap(&z[1], &z[0]);

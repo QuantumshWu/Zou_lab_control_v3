@@ -63,6 +63,8 @@ pub(crate) struct Scanned {
     /// whole sector).
     pub separated: BTreeMap<usize, bool>,
     pub slow_k: BTreeMap<usize, Option<usize>>,
+    /// Per node made its node check (§5; none on a whole-sector scan).
+    pub checked: BTreeMap<usize, bool>,
     /// A rescan's bridge (§9.10): T from the node before the entry (its old P) into the entry node, and the entry
     /// node's U_in, so the records stay one chain.
     pub bridge: Option<(Mat, Mat)>,
@@ -112,6 +114,7 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
         entries: vec![Default::default(); paths.windows.len()],
         separated: BTreeMap::new(),
         slow_k: BTreeMap::new(),
+        checked: BTreeMap::new(),
         bridge: None,
         e_fibre: 0.0,
         start: from,
@@ -183,6 +186,9 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
                 work += w;
                 out.separated.insert(i, s.slow());
                 out.slow_k.insert(i, if let Kind::Slow(sl) = &s.kind { Some(sl.p().len()) } else { None });
+                if !whole {
+                    out.checked.insert(i, s.separated());
+                }
                 if let Kind::Slow(sl) = &s.kind {
                     if sl.memory.is_finite() {
                         out.memory = out.memory.max(sl.memory);

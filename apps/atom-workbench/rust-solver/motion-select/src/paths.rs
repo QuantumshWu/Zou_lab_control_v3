@@ -286,6 +286,9 @@ fn merge(old: Scanned, new: Scanned, entry: &[(usize, Vec<C64>); VARIANTS], wind
     let mut slow_k = old.slow_k;
     slow_k.retain(|&i, _| i < from);
     slow_k.extend(new.slow_k);
+    let mut checked = old.checked;
+    checked.retain(|&i, _| i < from);
+    checked.extend(new.checked);
     Scanned {
         reads,
         records: old.records.into_iter().filter(|(i, _)| *i < from).chain(new.records).collect(),
@@ -294,6 +297,7 @@ fn merge(old: Scanned, new: Scanned, entry: &[(usize, Vec<C64>); VARIANTS], wind
         entries,
         separated,
         slow_k,
+        checked,
         e_fibre: old.e_fibre.max(new.e_fibre),
         start: old.start,
         memory: old.memory.max(new.memory),
