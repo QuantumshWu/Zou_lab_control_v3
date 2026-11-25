@@ -16,7 +16,7 @@ fn walked(k: f64, low: f64) -> Walked {
 #[test]
 fn model_build_and_nodes() {
     let (scene, atom, tweezer, _) = setup("tweezer-beam");
-    let (mut model, mut work) = Model::build(scene, atom, tweezer, ground(), None, 100.0, &|_, _, _| 10.0).expect("the model");
+    let (mut model, mut work) = Model::build(scene, atom, tweezer, ground(), None, 100.0, &|_, _| 10.0).expect("the model");
     assert!(model.tables().is_none(), "no tables before they are bought");
     work += model.buy(&walked(1.0, 0.0)).expect("the purchase");
     assert!(work.0 > 0.0);
@@ -47,7 +47,7 @@ fn model_explicit_builds() {
     let mut states: Vec<usize> = (0..GROUND).chain(cluster.states.iter().copied()).collect();
     states.sort_unstable();
     let p = Retained { states };
-    let (mut model, _) = Model::build(scene, atom, tweezer, p.clone(), None, 10.0, &|_, _, _| 1.0).expect("the explicit model");
+    let (mut model, _) = Model::build(scene, atom, tweezer, p.clone(), None, 10.0, &|_, _| 1.0).expect("the explicit model");
     model.buy(&walked(0.5, 0.0)).expect("the purchase");
     assert!(model.is_explicit());
     let node = model.point_node([0.0; 3], [0.0; 3], 0.0, Making::default()).unwrap();
@@ -61,7 +61,7 @@ fn model_builds_on_r1_tweezer() {
     let line: serde_json::Value = serde_json::from_str(include_str!("../../../motion/refs/scenes/R1_TWEEZER.json")).unwrap();
     let request = motion_atom::Request::from_native(&line).expect("R1_TWEEZER");
     let (scene, atom, tweezer, _) = crate::fold::tests::setup_request(request);
-    let (mut model, _) = Model::build(scene, atom, tweezer, ground(), None, 1000.0, &|_, _, _| 10.0).expect("the model");
+    let (mut model, _) = Model::build(scene, atom, tweezer, ground(), None, 1000.0, &|_, _| 10.0).expect("the model");
     model.buy(&walked(1.0, 0.0)).expect("the purchase");
     let node = model.node([0.0; 3], [0.0; 3], 0.0, Making::default()).expect("the node");
     assert!(node.generator(0).iter().all(|z| z.re.is_finite() && z.im.is_finite()));
@@ -79,7 +79,7 @@ fn model_time_pgc3d_nodes() {
     let walk = std::env::var("PGC3D_WALK").unwrap_or_else(|_| "6 0.5".into());
     let w: Vec<f64> = walk.split_whitespace().map(|x| x.parse().unwrap()).collect();
     let t = Instant::now();
-    let (mut model, _) = Model::build(scene, atom, tweezer, ground(), None, 3.0, &|_, _, _| 0.0).unwrap();
+    let (mut model, _) = Model::build(scene, atom, tweezer, ground(), None, 3.0, &|_, _| 0.0).unwrap();
     let plan = model.fold_plan();
     eprintln!("TIME build {:.3} s; split {}; slots {}; elements per order {}; segments {}; dropped {:?}", t.elapsed().as_secs_f64(), model.split().split, model.layout().beats.len(), plan.elements_per_order(), plan.segments.len(), model.structure().dropped_bound);
     let t = Instant::now();
@@ -194,7 +194,7 @@ fn model_pgc3d_fold_path() {
     use std::time::Instant;
     let (scene, atom, tweezer) = pgc3d();
     let t = Instant::now();
-    let (model, _) = Model::build(scene, atom, tweezer, ground(), None, 3.0, &|_, _, _| 0.0).unwrap();
+    let (model, _) = Model::build(scene, atom, tweezer, ground(), None, 3.0, &|_, _| 0.0).unwrap();
     let plan = model.fold_plan();
     eprintln!("PATH build {:.2} s; blocks {:?}; elements per order {}; segments {}; slots {}", t.elapsed().as_secs_f64(), plan.blocks.iter().map(|b| (b.states.len(), b.part, b.of_q)).collect::<Vec<_>>(), plan.elements_per_order(), plan.segments.len(), model.layout().beats.len());
     eprintln!("PATH J_tw {} (coefficients {}), r_tw {:.3e}", plan.atoms.terms, plan.atoms.coefficients, plan.atoms.radius);
@@ -221,7 +221,7 @@ fn model_split_flat_matches_old() {
     let mut split_seen = 0;
     for name in ["tweezer-beam", "travelling", "standing-1d", "PGC3D"] {
         let (scene, atom, tweezer) = if name == "PGC3D" { pgc3d() } else { let (s, a, t, _) = setup(name); (s, a, t) };
-        let (model, _) = Model::build(scene, atom, tweezer, ground(), None, 100.0, &|_, _, _| 10.0).expect("the model");
+        let (model, _) = Model::build(scene, atom, tweezer, ground(), None, 100.0, &|_, _| 10.0).expect("the model");
         eprintln!("SPLIT {name}: split {} folded {:?} slots {}", model.split().split, model.split().layout.folded.iter().map(|f| f.0).collect::<Vec<_>>(), model.layout().beats.len());
         if !model.split().split {
             continue;
@@ -263,7 +263,7 @@ fn model_split_flat_matches_old() {
 #[test]
 fn model_split_flat_folds_as_old() {
     let (scene, atom, tweezer) = pgc3d();
-    let (model, _) = Model::build(scene.clone(), atom, tweezer, ground(), None, 3.0, &|_, _, _| 0.0).unwrap();
+    let (model, _) = Model::build(scene.clone(), atom, tweezer, ground(), None, 3.0, &|_, _| 0.0).unwrap();
     assert!(model.split().split, "PGC 3D's all-ground model splits");
     let mut split = model.split().clone();
     let mut plan = (**model.fold_plan()).clone();
@@ -309,7 +309,7 @@ fn model_structure_of_plan() {
     for name in ["tweezer-beam", "standing-1d", "PGC3D"] {
         let (scene, atom, tweezer) = if name == "PGC3D" { pgc3d() } else { let (s, a, t, _) = setup(name); (s, a, t) };
         let (old, _) = Structure::of(&tweezer, &Floquet::choose(&scene, &tweezer.energies()), &ground()).unwrap();
-        let (model, _) = Model::build(scene, atom, tweezer, ground(), None, 100.0, &|_, _, _| 10.0).expect("the model");
+        let (model, _) = Model::build(scene, atom, tweezer, ground(), None, 100.0, &|_, _| 10.0).expect("the model");
         let s = model.structure();
         assert_eq!(s.beats, model.layout().beats, "{name}: the beats are the layout's slots");
         // Every new block within one old block: the old path's Cartesian emission axes link m and m ± 2 through
@@ -344,7 +344,7 @@ fn model_structure_beats_are_node_slots() {
     let mut split_seen = 0;
     for name in ["tweezer-beam", "travelling", "standing-1d", "PGC3D"] {
         let (scene, atom, tweezer) = if name == "PGC3D" { pgc3d() } else { let (s, a, t, _) = setup(name); (s, a, t) };
-        let (mut model, _) = Model::build(scene, atom, tweezer, ground(), None, 100.0, &|_, _, _| 10.0).expect("the model");
+        let (mut model, _) = Model::build(scene, atom, tweezer, ground(), None, 100.0, &|_, _| 10.0).expect("the model");
         split_seen += model.split().split as usize;
         let (r, kappa) = ([0.05, 0.01, -0.02], [1.0, -1.0, 0.5]);
         let check = |model: &Model, what: &str| {

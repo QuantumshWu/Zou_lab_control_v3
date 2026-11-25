@@ -245,7 +245,7 @@ impl Model {
     /// `model_errors` the selection's readings for the drop tier, per reading (target E_l, A_l, whether it is the
     /// temperature) as `DropBound::choose` reads them (none before the selection: nothing dropped); `duration` the
     /// run's length T (µs, the last output time); `memory` the selection's `paths::memory_at` on a node with the
-    /// structure's exact blocks and the photon classes (its exact fold's τ_mem), which the split's second-order prior
+    /// structure's exact blocks (its exact fold's τ_mem), which the split's second-order prior
     /// reads at the structure point (`12_structure_fold.md` §6.4; passed in, motion-model cannot depend on
     /// motion-select). Guarantee: the drop tier and the split chosen by their own rules (the drop with held share 1).
     /// Work: the parts' work summed.
@@ -257,7 +257,7 @@ impl Model {
         p: Retained,
         model_errors: Option<&[(f64, f64, bool)]>,
         duration: f64,
-        memory: &dyn Fn(&Node, &[Vec<usize>], &[Class]) -> f64,
+        memory: &dyn Fn(&Node, &[Vec<usize>]) -> f64,
     ) -> Result<(Model, Work), String> {
         let frame = Floquet::choose(&scene, &tweezer.energies());
         let (mut structure, mut work) = Structure::of(&tweezer, &frame, &p)?;
@@ -321,9 +321,8 @@ impl Model {
         work += w;
         let classes_of = |layout: &NodeLayout| -> Vec<Class> { layout.classes.iter().map(|c| c.class.clone()).collect() };
         if split.split {
-            let classes = classes_of(&path.layout);
             let blocks = structure.blocks.clone();
-            work += split_path(&mut path, &mut split, &scene, &|node: &Node| memory(node, &blocks, &classes), duration)?;
+            work += split_path(&mut path, &mut split, &scene, &|node: &Node| memory(node, &blocks), duration)?;
         }
         let FoldPath { plan: fold, layout, structure, .. } = path;
         let plan = None;
