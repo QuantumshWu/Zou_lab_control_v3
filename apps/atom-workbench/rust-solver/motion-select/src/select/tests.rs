@@ -326,6 +326,22 @@ mod on_a_scene {
     }
 
     #[test]
+    fn rows_a_p_below_the_majority_leaves_the_densities_on_grow_p_not_halve_h() {
+        let (reference, g) = models(SCENE, RUN);
+        let runs = runs(&g);
+        let replays = Replays { model: &g };
+        let paths = crate::select::draw(&runs, &g, &replays, WALKS, 1.0, RUN, 0.0, 0.0).unwrap();
+        let (_, kept, _) = paths::walk_kept(&paths, &reference, true, None).unwrap();
+        let k = kept.cuts().into_iter().min().unwrap();
+        // One pair below the majority (8 on this scene): a path's rows left the densities there (the k − 1 case of
+        // 2026-11-25); V against V₂ does not hold the excursion, so P grows (§9.10) and h stands.
+        let below = paths::Kept::walked_at(&paths, &reference, true, k - 1).unwrap();
+        assert!(!below.coarse(), "not h");
+        assert!(below.cuts().iter().all(|&c| c >= k), "P grown: {:?}", below.cuts());
+        assert!(below.usable(&paths));
+    }
+
+    #[test]
     fn a_kept_walk_on_more_paths_walks_only_the_new_ones() {
         let (reference, g) = models(SCENE, RUN);
         let runs = runs(&g);
