@@ -42,7 +42,7 @@ fn observations_count_held_lost_and_uncounted() {
 }
 
 #[test]
-fn photon_k2_time_run_samples_and_rms() {
+fn photon_k2_and_time_run() {
     let runs = vec![
         (trajectory(0, 10.0), outcome(Fate::Held, vec![], 0.0, 2, 8.0)),
         (trajectory(1, 10.0), outcome(Fate::Lost { t: 4.0 }, vec![], 0.0, 2, 24.0)),
@@ -52,9 +52,6 @@ fn photon_k2_time_run_samples_and_rms() {
     assert_eq!(time_run(&runs[0].0, &runs[0].1), 10.0);
     assert_eq!(time_run(&runs[1].0, &runs[1].1), 4.0);
     assert_eq!(groups_of(&runs), 1);
-    let p = samples([1.0, 2.0, 3.0]);
-    assert_eq!(p[0], [1.0, 2.0, 3.0]);
-    assert!(p.iter().all(|x| x.iter().map(|v| v.abs()).eq([1.0, 2.0, 3.0])));
 }
 
 #[test]

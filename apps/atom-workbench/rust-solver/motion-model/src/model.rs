@@ -360,8 +360,6 @@ impl Model {
             kinematics: &self.kinematics,
             directions: &self.directions,
             point: &point,
-            tweezer: &self.tweezer,
-            scene: &self.scene,
             factor: &factor,
             split: if self.split.split { Some(&self.split) } else { None },
         };

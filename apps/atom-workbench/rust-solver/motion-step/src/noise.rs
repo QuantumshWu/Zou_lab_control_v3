@@ -24,11 +24,11 @@ use motion_core::units::rounding;
 use motion_core::{Herm, Mat, Mat3, Vec3, Work, C64, COMPLEX, DIVISION};
 use motion_model::riccati::{self, Dual, Fold, Rates, Sector};
 use motion_atom::GROUND;
-use motion_model::{decompose, tensor_index, BlockEig, Class, Node};
+use motion_model::{decompose, tensor_index, Class, Node};
 
 /// The step's momentum diffusion on the middle state x (spec §7). Owner: "动量扩散的二次型". Precondition:
 /// `channels` the middle's channels (a source each (class, part), `photon::sources`); `gradient` the channels' second
-/// moment ½Σ_c sym(∂_aL_c†∂_bL_c) on x, the node's one implementation (`Probes::gradient` read by `second_moment`); `fast`
+/// moment ½Σ_c sym(∂_aL_c†∂_bL_c) on x, the node's one implementation (`Node::gradient_moment`, read on x); `fast`
 /// the step's K_f with the probes F_tot (n × n, `Probes::force`) on explicit models, none on all-ground ones. Returns the second moment's rate
 /// C = 2D (1/µm²/µs, symmetric positive semidefinite to round-off), the force F_s the jumps do not carry (1/µm/µs), and
 /// the size its entries are summed from (for `factor`'s rounding). Work: per source and axis n² `COMPLEX` products,
@@ -122,28 +122,6 @@ pub(crate) fn composed(parts: &[C64], phases: &[C64], n: usize) -> (Mat, Work) {
     (out, Work(COMPLEX * (phases.len() * n * n) as f64))
 }
 
-/// The channels' second moment ½Σ_c sym(∂_aL_c†∂_bL_c) on the state x (1/µm²/µs; the node's `Probes::gradient`, its
-/// six parts composed at the slots' phases, the real part of ⟨x|·|x⟩/‖x‖²). Precondition: the node made with
-/// `Making { probes: true }`. Work: per part `composed`'s and n² `COMPLEX`.
-pub(crate) fn second_moment(node: &Node, phases: &[C64], x: &[C64]) -> Result<(Mat3, Work), String> {
-    let probes = node.probes().ok_or("the node was made without its probes")?;
-    let n = node.dimension();
-    let norm: f64 = x.iter().map(|c| c.norm_sqr()).sum();
-    let mut out = [[0.0; 3]; 3];
-    let mut work = 0.0;
-    for a in 0..3 {
-        for b in a..3 {
-            let (m, w) = composed(&probes.gradient[tensor_index(a, b)], phases, n);
-            let (mx, w1) = m.apply(x);
-            let v = inner(x, &mx).re / norm;
-            out[a][b] = v;
-            out[b][a] = v;
-            work += w.0 + w1.0 + COMPLEX * n as f64;
-        }
-    }
-    Ok((out, Work(work)))
-}
-
 /// F_tot on a node at its slots' phases (n × n per lab axis): the node's `Probes::force` composed (`composed`).
 /// Precondition: the node made with `Making { probes: true }`. Work: 3 `composed`.
 pub(crate) fn total_force(node: &Node, phases: &[C64]) -> Result<([Mat; 3], Work), String> {
@@ -158,14 +136,12 @@ pub(crate) fn total_force(node: &Node, phases: &[C64]) -> Result<([Mat; 3], Work
     Ok((out, Work(work)))
 }
 
-/// One node's fast part (`fast_part`): K_f, the fold, its sector and dressed basis (for the first order), the map's
+/// One node's fast part (`fast_part`): K_f, the fold and its dual (for the first order's solves), the map's
 /// relative error and κ_F,min, the slowest decay of the fast set (1/µs).
 pub(crate) struct FastPart {
     pub k: [Herm; 3],
     pub fold: Fold,
     pub dual: Dual,
-    pub sector: Sector,
-    pub eig: BlockEig,
     pub map_error: f64,
     pub slowest: f64,
 }
@@ -227,7 +203,7 @@ pub(crate) fn fast_part(node: &Node, blocks: &[Vec<usize>], t: f64, probes: &[Ma
     // The map's k/k+1 account (`Fold::err`) and the dual's own (`Dual::err`).
     let map_error = fold.err.max(dual.err);
     work += w2.0 + w3.0 + 2.0 * sector.dimension as f64;
-    Ok((FastPart { k, fold, dual, sector, eig, map_error, slowest }, Work(work)))
+    Ok((FastPart { k, fold, dual, map_error, slowest }, Work(work)))
 }
 
 /// The explicit model's K_f on the step's middle with its first order along the path (spec §7 steps 1–7; R3 §4.2

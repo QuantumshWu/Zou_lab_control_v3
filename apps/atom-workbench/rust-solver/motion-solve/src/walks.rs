@@ -6,7 +6,8 @@
 //!   the step it ran -- the scout's trajectories on the scout's model at τ₀ for the selection, the pilot's run-level
 //!   trajectories on P at the pilot's τ for the recheck --; the ground block of ρ = ψψ† (`Trajectory::state_at`'s
 //!   normalized ψ on P, in the node's frame) with its coherences, normalized to trace one.
-//! - **A candidate's cost** (`17_select.md` §4 step 3): a short scout at the candidate's own step by the scout's same
+//! - **A candidate's cost** (`17_select.md` §4 step 3): the candidate's copy buys its tables on the scout's walk, then
+//!   a short scout at the candidate's own step by the scout's same
 //!   pair (`pilot::pair`): the first `WALKS` trajectories of the scout (the first of each of the first groups) at τ₀
 //!   and 2τ₀ on the candidate, its own step τ*_P predicted from that pair and taken onto the ladder, and the same
 //!   trajectories run at τ*_P where it is another rung; the work per µs read there.
@@ -28,7 +29,7 @@ use crate::scout::{scout_numbers, work_per_us, Ladder};
 use motion_atom::GROUND;
 use motion_core::units::WALKS;
 use motion_core::{Work, C64};
-use motion_model::Model;
+use motion_model::{Model, Walked};
 use motion_select::{Floors, Price, WalkState, Walks};
 use motion_step::{probe_step, Outcome, Probe, State, Trajectory};
 
@@ -43,6 +44,8 @@ pub(crate) struct Replays<'a> {
     pub ladder: &'a Ladder,
     /// The runs the walks are (the scout's, or the pilot's run level), whose states `first_rung_cost` prices from.
     pub runs: &'a [(Trajectory, Outcome)],
+    /// The scout's walked nodes, on which a candidate that runs trajectories buys its tables (`18_solve.md` §2).
+    pub walked: &'a Walked,
 }
 
 impl Walks for Replays<'_> {
@@ -54,9 +57,14 @@ impl Walks for Replays<'_> {
     }
 
     fn scout_cost(&mut self, candidate: &Model) -> Result<(f64, Work), String> {
+        // A candidate that runs trajectories buys its tables first, on the scout's walk, once (`18_solve.md` §2).
+        let mut bought = candidate.clone();
+        let mut work = bought.buy(self.walked)?;
+        let candidate = &bought;
         let numbers: Vec<u64> = scout_numbers().into_iter().take(WALKS).collect();
         let tau = self.ladder.rungs[self.ladder.first];
-        let (runs, mut work) = self.runner.run(candidate, &numbers, tau);
+        let (runs, w) = self.runner.run(candidate, &numbers, tau);
+        work += w;
         let (companions, w) = self.runner.run(candidate, &numbers, 2.0 * tau);
         work += w;
         let setup = self.runner.setup;

@@ -237,6 +237,19 @@ impl Sector {
         super::functional_of(&self.basis, o)
     }
 
+    /// The rank-one factors of place j's unit functional (the coordinator's 2026-11-25; spec 16 §9.9's M and K read
+    /// with it): E_j = `operator`(e_j) = u_j·v_j†, u_j = W†·e_b (the conjugated row b of W), v_j = W†·e_a (the
+    /// conjugated row a), (a, b) = `pairs()[j]`; so tr(E_jρ) = ρ̂_j and E_jρ, its traces, are vector products.
+    /// Precondition: j < d. Guarantee: u_j·v_j† = `operator`(e_j) to round-off (exactly the same products). Work: 2n
+    /// moves.
+    pub fn unit_factors(&self, j: usize) -> (Vec<C64>, Vec<C64>, Work) {
+        let n = self.basis.n;
+        let (a, b) = self.basis.pairs[j];
+        let u = (0..n).map(|i| self.basis.w[(b, i)].conj()).collect();
+        let v = (0..n).map(|i| self.basis.w[(a, i)].conj()).collect();
+        (u, v, Work(2.0 * MOVED * n as f64))
+    }
+
     /// The lab operator O (n × n) of a row vector f (d, place order) on the dressed coordinate, the inverse of
     /// `functional`: tr(Oρ) = Σ_(ab) f_(ab)ρ̂_(ab) for every ρ, O = W†·f̃ᵀ·W with f̃_ab = f_(ab). Guarantee:
     /// `functional(operator(f))` = f and `operator(functional(O))` = O to n·u·κ₂(V)². Work: two n × n × n products.

@@ -997,3 +997,29 @@ fn measure_eig_count() {
         wi.0 / 4.0 / cube
     );
 }
+
+#[test]
+fn unit_factors_are_the_unit_functionals_operator() {
+    let (s, _, _) = sector();
+    for j in [0, 7, s.dimension - 1] {
+        let (u, v, work) = s.unit_factors(j);
+        assert!(work.0 > 0.0);
+        let mut e = vec![C64::ZERO; s.dimension];
+        e[j] = C64::ONE;
+        let (o, _) = s.operator(&e);
+        let mut uv = Mat::zeros(N, N);
+        for i in 0..N {
+            for k in 0..N {
+                uv[(i, k)] = u[i] * v[k].conj();
+            }
+        }
+        assert!(largest(&minus(&uv.data, &o.data)) <= 1e-13 * largest(&o.data).max(1.0), "place {j}");
+        // tr(E_jρ) = ρ̂_j.
+        let mut draw = Draw(81 + j as u64);
+        let rho = in_sector(&s, &mut draw);
+        let (sigma, _) = s.embed(&rho);
+        let (er, _) = Mat::mul(&uv, &rho);
+        let tr = (0..N).fold(C64::ZERO, |z, i| z + er[(i, i)]);
+        assert!((tr - sigma[j]).abs() <= 1e-12 * largest(&sigma).max(1.0));
+    }
+}
