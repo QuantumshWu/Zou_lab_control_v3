@@ -595,7 +595,7 @@ impl Step {
                             Some(c) => {
                                 let _pc = crate::prof::section(crate::prof::Id::CutPanels);
                                 let (centre, h) = (0.5 * (start + panel_end), 0.5 * (panel_end - start));
-                                let rule = motion_core::gauss_legendre(c.points);
+                                let rule = crate::quadrature::rule(c.points);
                                 // Per (g, q, slot) the phase's weights on the panel's nodes.
                                 let g = c.groups.len();
                                 let mut weights: Vec<Vec<C64>> = Vec::with_capacity(g * g * slots);

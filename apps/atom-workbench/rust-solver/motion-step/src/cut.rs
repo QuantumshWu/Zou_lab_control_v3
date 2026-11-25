@@ -20,7 +20,8 @@
 use crate::picture::{Picture, Skip};
 use crate::quadrature::{fewest, fewest_interpolated};
 use motion_core::units::UNIT_ROUNDOFF;
-use motion_core::{gauss_legendre, Mat, Work, C64, COMPLEX, ELEMENTARY};
+use crate::quadrature::rule;
+use motion_core::{Mat, Work, C64, COMPLEX, ELEMENTARY};
 
 /// A cut: the groups of eigencomponents, their centres (rad/µs) and the envelopes' bandwidth bound (rad/µs).
 #[derive(Clone, Debug, PartialEq)]
@@ -96,7 +97,7 @@ pub(crate) fn bessels(kappa: f64, count: usize) -> Vec<f64> {
 /// w_k Σ_{l<S} (2l + 1) P_l(t_k) i^l j_l(κ). Exact for an envelope of degree < S. Work: S² (the Legendre values) + S
 /// Bessel terms.
 pub(crate) fn phase_weights(points: usize, kappa: f64) -> (Vec<C64>, Work) {
-    let rule = gauss_legendre(points);
+    let rule = rule(points);
     let j = bessels(kappa, points);
     let il = [C64::ONE, C64::I, -C64::ONE, -C64::I];
     let mut out = Vec::with_capacity(points);

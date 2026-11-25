@@ -1,4 +1,5 @@
 use super::*;
+use motion_core::gauss_legendre;
 
 #[test]
 fn the_spherical_bessels_both_ways() {
