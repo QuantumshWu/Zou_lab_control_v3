@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [workspace]
-members = ["motion", "motion-core", "motion-atom", "motion-stats", "motion-model", "motion-step", "motion-select"]
+members = ["motion", "motion-core", "motion-atom", "motion-stats", "motion-model", "motion-step", "motion-select", "motion-solve"]
 
 [features]
 static-numerics = ["atom-population-core/static-numerics"]

@@ -108,6 +108,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "motion-solve"
+version = "0.1.0"
+dependencies = [
+ "motion-atom",
+ "motion-core",
+ "motion-model",
+ "motion-select",
+ "motion-stats",
+ "motion-step",
+ "rayon",
+]
+
+[[package]]
 name = "motion-stats"
 version = "0.1.0"
 dependencies = [
