@@ -57,9 +57,9 @@ pub(crate) fn before_d12() -> Option<(crate::node::Node, [[f64; 2]; 3])> {
 pub(crate) fn keep_before_d12(keep: bool) {
     read::KEEP_BEFORE_D12.with(|k| k.set(keep));
 }
-/// The table node's stage times so far (seconds), reset to zero (tests' profile).
+/// The table node's stage times so far (seconds) and counted work, reset to zero (tests' profile).
 #[cfg(test)]
-pub(crate) fn read_stages_reset() -> [f64; 10] {
+pub(crate) fn read_stages_reset() -> [(f64, f64); 12] {
     read::STAGES.with(|s| std::mem::take(&mut *s.borrow_mut()))
 }
 
