@@ -494,6 +494,43 @@ fn sector_of_a_node_with_beats_and_its_derivative() {
     let (b, _) = Mat::mul(&adj, &rho);
     let (ta, tb) = ((0..N).fold(C64::ZERO, |z, i| z + a[(i, i)]), (0..N).fold(C64::ZERO, |z, i| z + b[(i, i)]));
     assert!((ta - tb).abs() <= 1e-6 * ta.abs().max(1.0), "𝓛̇†: {ta:?} against {tb:?}");
+    // The jumps' gradients: L̂̇ − L̂̇_rest within `jump_bound` on a column, and X¹'s move within its bound.
+    let (rest, _) = s.derivative_rest(&node, &be, v, &column);
+    let (full, _) = s.derivative(&node, &be, v, &column);
+    let (jump, _) = s.jump_bound(&node, v);
+    let moved = frobenius(&minus(&full.data, &rest.data));
+    assert!(moved <= jump * frobenius(&sigma), "δL̂̇ {moved:e} against its bound {:e}", jump * frobenius(&sigma));
+    let p: Vec<usize> = (0..s.dimension).filter(|&k| s.ground_like[k]).collect();
+    let (f, _) = fold(&s, &p).unwrap();
+    let mut graph = Mat::zeros(s.dimension, p.len());
+    for (j, &k) in p.iter().enumerate() {
+        graph[(k, j)] = C64::ONE;
+    }
+    for (i, &k) in f.fast().iter().enumerate() {
+        for j in 0..p.len() {
+            graph[(k, j)] = f.x[(i, j)];
+        }
+    }
+    let x1 = |m: &Mat| {
+        let (ms, mq) = (part(m, &p, &(0..p.len()).collect::<Vec<_>>()), part(m, f.fast(), &(0..p.len()).collect::<Vec<_>>()));
+        let (xm, _) = Mat::mul(&f.x, &ms);
+        let mut ric = mq;
+        ric.add_scaled(-C64::ONE, &xm);
+        for z in ric.data.iter_mut() {
+            *z = -*z;
+        }
+        let (xd, e1, _) = solve_s(&f, &ric).unwrap();
+        let (x1, e2, _) = solve_s(&f, &xd).unwrap();
+        (x1, e1, e2)
+    };
+    let (lfull, _) = s.derivative(&node, &be, v, &graph);
+    let (lrest, _) = s.derivative_rest(&node, &be, v, &graph);
+    let (a, e1, e2) = x1(&lfull);
+    let (b, _, _) = x1(&lrest);
+    let actual = frobenius(&minus(&a.data, &b.data));
+    let bound = f.adiabatic_jump_bound(&e1, &e2, jump);
+    eprintln!("the jumps' gradients: ‖δX¹‖ {actual:.3e} against the bound {bound:.3e} (‖X¹‖ {:.3e})", frobenius(&a.data));
+    assert!(actual <= bound, "δX¹ {actual:e} over its bound {bound:e}");
 }
 
 #[test]
@@ -615,6 +652,79 @@ fn big() -> (Sector, Node, BlockEig) {
     (s, node, be)
 }
 
+
+/// A rest-slot node of H and channels, every gradient the matrix itself (so ∇H and ∇L_c are of H's and L's size).
+fn node_from(h: &Mat, channels: &[Mat]) -> Node {
+    let n = h.rows;
+    let mut node = Node::empty([0.0; 3], [0.0; 3], 0.0, n, vec![0.0], 32);
+    let r0 = node.elements_of(0);
+    node.elements[r0].copy_from_slice(&h.data);
+    for i in 0..3 {
+        let range = node.gradient_of(i, 0);
+        node.elements[range].copy_from_slice(&h.data);
+    }
+    for (class, l) in channels.iter().enumerate() {
+        let gradient: [Mat; 3] = [l.clone(), l.clone(), l.clone()];
+        node.channels.push(Channel { class, axis: 0, components: vec![ChannelPart { slot: 0, value: l.clone(), gradient }] });
+    }
+    node.set_decay(&|a, b| if a == b { Some(0) } else { None });
+    node
+}
+
+/// The jumps' gradients at a node (the coordinator's ruling of 2026-11-25): X¹ with and without them (Ẋ, X¹ by two
+/// solves on [I; X]), the bound, and the derivative's time with and without them.
+fn jump_report(s: &Sector, node: &Node, be: &BlockEig, f: &Fold, v: [f64; 3]) {
+    use std::time::Instant;
+    let p = f.p.clone();
+    let cols: Vec<usize> = (0..p.len()).collect();
+    let mut graph = Mat::zeros(s.dimension, p.len());
+    for (j, &k) in p.iter().enumerate() {
+        graph[(k, j)] = C64::ONE;
+    }
+    for (i, &k) in f.fast().iter().enumerate() {
+        for j in 0..p.len() {
+            graph[(k, j)] = f.x[(i, j)];
+        }
+    }
+    let x1 = |m: &Mat| {
+        let (ms, mq) = (part(m, &p, &cols), part(m, f.fast(), &cols));
+        let (xm, _) = Mat::mul(&f.x, &ms);
+        let mut ric = mq;
+        ric.add_scaled(-C64::ONE, &xm);
+        for z in ric.data.iter_mut() {
+            *z = -*z;
+        }
+        let (xd, e1, _) = solve_s(f, &ric).unwrap();
+        let (x1, e2, _) = solve_s(f, &xd).unwrap();
+        (x1, e1, e2)
+    };
+    let least = |run: &dyn Fn() -> (Mat, Work)| {
+        let mut ms = f64::INFINITY;
+        let mut out = None;
+        for _ in 0..7 {
+            let t = Instant::now();
+            let r = run();
+            ms = ms.min(t.elapsed().as_secs_f64() * 1e3);
+            out = Some(r);
+        }
+        (out.unwrap(), ms)
+    };
+    let ((lfull, wf), ms_full) = least(&|| s.derivative(node, be, v, &graph));
+    let ((lrest, wr), ms_rest) = least(&|| s.derivative_rest(node, be, v, &graph));
+    let (jump, _) = s.jump_bound(node, v);
+    let (a, e1, e2) = x1(&lfull);
+    let (b, _, _) = x1(&lrest);
+    let actual = frobenius(&minus(&a.data, &b.data));
+    let bound = f.adiabatic_jump_bound(&e1, &e2, jump);
+    eprintln!(
+        "∇J: ‖δX¹‖ {actual:.3e}, bound {bound:.3e} (bound/actual {:.1e}), ‖X¹‖ {:.3e}; derivative {ms_full:.3} ms ({:.2e}) against without ∇J {ms_rest:.3} ms ({:.2e})",
+        bound / actual,
+        frobenius(&a.data),
+        wf.0,
+        wr.0
+    );
+}
+
 #[test]
 #[ignore = "profile: the reference node's parts at n = 32 (run by name, --nocapture)"]
 fn profile_reference_node() {
@@ -698,6 +808,7 @@ fn profile_reference_node() {
     let probes = [draw.mat(32, true), draw.mat(32, true), draw.mat(32, true)];
     let ((_, w), ms) = best(|| fast_noise(&f, &probes).unwrap());
     eprintln!("fast_noise: {ms:.3} ms, work {:.3e}", w.0);
+    jump_report(&s, &node, &be, &f, [0.1, 0.2, 0.3]);
 }
 
 #[test]
@@ -724,6 +835,18 @@ fn fold_slow_then_dual_is_fold() {
 /// three decay channels from 8, each onto two ground states (so the closure holds coherences across the ground
 /// blocks).
 fn cluster() -> Sector {
+    let (h, channels, blocks) = cluster_parts();
+    let mut g = h.clone();
+    for l in &channels {
+        let (p, _) = Mat::adjoint_mul(l, l);
+        g.add_scaled(c(0.0, -0.5), &p);
+    }
+    let (be, _) = decompose(&g, &blocks).unwrap();
+    Sector::build(&g, &channels, &be, 0.0, &[]).unwrap().0
+}
+
+/// The cluster's H, channels and blocks.
+fn cluster_parts() -> (Mat, Vec<Mat>, Vec<Vec<usize>>) {
     let n = 9;
     let mut h = Mat::zeros(n, n);
     for i in 0..8 {
@@ -739,15 +862,9 @@ fn cluster() -> Sector {
         l[(b, 8)] = c(0.7, 0.0);
         channels.push(l);
     }
-    let mut g = h.clone();
-    for l in &channels {
-        let (p, _) = Mat::adjoint_mul(l, l);
-        g.add_scaled(c(0.0, -0.5), &p);
-    }
     let mut blocks = vec![vec![0, 8]];
     blocks.extend((1..8).map(|i| vec![i]));
-    let (be, _) = decompose(&g, &blocks).unwrap();
-    Sector::build(&g, &channels, &be, 0.0, &[]).unwrap().0
+    (h, channels, blocks)
 }
 
 #[test]
@@ -789,4 +906,13 @@ fn profile_explicit_cluster() {
     let probes = [draw.mat(n, true), draw.mat(n, true), draw.mat(n, true)];
     let (_, w) = fast_noise(&f, &probes).unwrap();
     eprintln!("fast_noise: work {:.3e}", w.0);
+    // The same cluster as a node, its gradients the matrices themselves, for the jumps' gradients.
+    let (h, channels, blocks) = cluster_parts();
+    let node = node_from(&h, &channels);
+    let g = Mat { rows: n, cols: n, data: node.generator(0).to_vec() };
+    let (be, _) = decompose(&g, &blocks).unwrap();
+    let (sn, _) = Sector::of(&node, &be, 0.0).unwrap();
+    let pn: Vec<usize> = (0..sn.dimension).filter(|&k| sn.ground_like[k]).collect();
+    let (fnode, _) = fold_maps(&sn, &pn, 2).unwrap();
+    jump_report(&sn, &node, &be, &fnode, [0.1, 0.2, 0.3]);
 }
