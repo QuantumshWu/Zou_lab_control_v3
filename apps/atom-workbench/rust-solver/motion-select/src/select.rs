@@ -584,8 +584,10 @@ pub fn select(
                         continue;
                     }
                 };
-                if low >= best {
-                    continue;
+                // The nominations are in the chain's order, each one's states more than the last's: by the premise its
+                // least W is no less than this one's, so none above can cost less (the prototype's `break`).
+                if !(low < best) {
+                    break;
                 }
                 let mut b = match assess(c, model, share, &mut work) {
                     Ok(b) => b,

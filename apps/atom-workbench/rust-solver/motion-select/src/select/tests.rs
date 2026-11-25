@@ -185,6 +185,39 @@ mod on_a_scene {
         assert_eq!(choice.p, *reference.retained());
     }
 
+    /// The replays with G's first-rung price nothing and every nominee's past any W, the calls counted: a nominee as
+    /// dear to price as R1_TWEEZER's first (an explicit excited state 25 THz off, 2026-11-25) priced once, never again.
+    struct Rising<'a> {
+        replays: Replays<'a>,
+        priced: usize,
+    }
+    impl Walks for Rising<'_> {
+        fn state_at(&self, run: &(Trajectory, Outcome), t: f64) -> Result<WalkState, String> {
+            self.replays.state_at(run, t)
+        }
+        fn scout_cost(&mut self, candidate: &Model) -> Result<(f64, Work), String> {
+            self.replays.scout_cost(candidate)
+        }
+        fn first_rung_cost(&mut self, candidate: &Model) -> Result<(f64, f64, Work), String> {
+            self.priced += 1;
+            Ok((if candidate.retained() == self.replays.model.retained() { 0.0 } else { f64::MAX }, 0.0, Work::default()))
+        }
+    }
+    #[test]
+    fn the_scan_above_the_first_complete_stops_at_the_first_nominee_not_below_the_least_w() {
+        // G complete with a least W of nothing: the scan above it opens; its first nominee's least W stands past G's W, so
+        // by the premise none above is priced (else every one of the chain's nominees would be, each at a probe step).
+        let (reference, g) = models(SCENE, RUN);
+        let chain = Chain { models: vec![g.retained().clone(), reference.retained().clone()] };
+        let build = builder(SCENE, RUN);
+        let floors = Floors { t_sc: 0.0, half_width: 0.5 };
+        let mut s = scouted(&g, runs(&g));
+        let mut walks = Rising { replays: Replays { model: &g }, priced: 0 };
+        let (choice, _) = select(&mut s, &chain, &[], &build, &mut NoTopUp, &mut walks, &floors).unwrap();
+        assert_eq!(choice.p, *g.retained(), "G complete and chosen");
+        assert_eq!(walks.priced, 2, "G and the first nominee above it, no more");
+    }
+
     struct NoTopUp;
     impl TopUp for NoTopUp {
         fn top_up(&mut self, _: &mut Scouted, _: usize) -> Result<Work, String> {
