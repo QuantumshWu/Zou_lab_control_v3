@@ -396,6 +396,43 @@ impl Plan {
         most
     }
 
+    /// Leaves the blocks `gone` out of the fold (the drop tier's K sideband parts, spec 12 §3): their runs removed,
+    /// the segments and sources no run reads pruned, the blocks themselves removed, every index remapped.
+    pub(crate) fn drop_blocks(&mut self, gone: &[usize]) {
+        self.runs.retain(|r| !gone.contains(&r.block));
+        let used: Vec<bool> = (0..self.sources.len()).map(|k| self.runs.iter().any(|r| r.segment == k)).collect();
+        let mut segment_map = vec![usize::MAX; self.sources.len()];
+        let (mut sources, mut segments) = (Vec::new(), Vec::new());
+        for k in 0..self.sources.len() {
+            if used[k] {
+                segment_map[k] = sources.len();
+                sources.push(self.sources[k].clone());
+                segments.push(self.segments[k].clone());
+            }
+        }
+        let mut block_map = vec![usize::MAX; self.blocks.len()];
+        let (mut blocks, mut affine) = (Vec::new(), Vec::new());
+        for b in 0..self.blocks.len() {
+            if !gone.contains(&b) {
+                block_map[b] = blocks.len();
+                blocks.push(self.blocks[b].clone());
+                affine.push(self.affine[b].clone());
+            }
+        }
+        for r in self.runs.iter_mut() {
+            r.segment = segment_map[r.segment];
+            r.block = block_map[r.block];
+        }
+        for (src, seg) in sources.iter_mut().zip(segments.iter_mut()) {
+            src.block = block_map[src.block];
+            seg.block = block_map[seg.block];
+        }
+        self.sources = sources;
+        self.segments = segments;
+        self.blocks = blocks;
+        self.affine = affine;
+    }
+
     /// Column a's z at s: E_a(0) + f_c + s·e_a, exact.
     pub(crate) fn z(&self, a: usize, r: &Leg, s: f64) -> f64 {
         let x = self.kept[a];

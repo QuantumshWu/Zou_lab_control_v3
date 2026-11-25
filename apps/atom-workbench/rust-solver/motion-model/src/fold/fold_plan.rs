@@ -1,0 +1,332 @@
+//! The fold's plan (spec `12_structure_fold.md` §5.4–§5.10, §9; `13_node.md` §10): the atoms, the folded blocks,
+//! the amplitude and leg sums, the families with their span basis, the tables, the segments, the direct terms, the
+//! output positions and groups. Made by B5 (`Atoms::of`), B6 (`FoldPlan::blocks`), B8 (`FoldPlan::draft`), cut by
+//! B11 (`drop`) and re-formed by B12 (`FoldPlan::reform`); read-only afterwards. The tables' side (`Plan::buy`, the
+//! table node, the kernel `sum_terms`) and the point fold read it; neither forms families nor lays segments again.
+//!
+//! Layouts: every matrix row-major; indices `u32` into the plan's own vectors; a state index is into P (ascending
+//! model states) unless it says "model state" (0..32).
+
+use crate::structure::Beat;
+use crate::tables::Reach;
+use motion_atom::{Atom, Floquet as Frame, Scene};
+use motion_core::{Vec3, Work, C64};
+use std::sync::Arc;
+
+use super::Tweezer;
+use crate::structure::Retained;
+
+// ---------------------------------------------------------------------------------------------------------------
+// B5: atoms (§5.5)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Which atom of the table §5.5 this is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AtomKind {
+    /// Beam l's co-rotating coupling X_l = Σ_q E_lq D_q (key c_l, factor a_l).
+    Coupling { beam: u32 },
+    /// Its adjoint X_l† (key −c_l, factor a_l*).
+    Adjoint { beam: u32 },
+    /// The static bare part H0 − Σ_ω O_ω(E_ω(0)) (key 0, factor 1).
+    Bare,
+    /// The tweezer's intensity part of Doppler power j: j = 0 O_tw(E_tw(0)) + T_0, j ≥ 1 T_j (key 0, factor s,
+    /// coefficient δ_tw^j).
+    Intensity { power: u32 },
+    /// The outside form of two beams of one frequency B(E_l, E_m) (key c_m − c_l, factor a_l*·a_m).
+    Outside { left: u32, right: u32 },
+    /// The physical emission Λ_â on the spherical axis with the fewest elements (key 0, factor 1).
+    Emission { axis: u8 },
+    /// The tweezer channel Λ^tw_{â,j} (key c_tw, factor a_tw, coefficient δ_tw^j).
+    TweezerChannel { axis: u8, power: u32 },
+}
+
+/// One atom: (key, factor, coefficient, fixed sparse matrix) (§5.5). Its value at a point is
+/// factor(point) × coefficient(point) × `scale` × matrix.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AtomTerm {
+    pub kind: AtomKind,
+    /// The bond key, one component per generator.
+    pub key: Vec<i32>,
+    /// Index into `Point::factors` (0 is the constant 1).
+    pub factor: u32,
+    /// Index into `Point::coefficients` (0 is the constant 1; j ≥ 1 the tweezer Doppler power δ_tw^j).
+    pub coefficient: u32,
+    /// A constant multiplier (1 unless the table says otherwise).
+    pub scale: C64,
+    /// The fixed matrix, 32 × 32 model states, its nonzero entries (row, column, value), zero tier judged (§2).
+    pub matrix: Vec<(u16, u16, C64)>,
+    /// fast(key) = (n_φ, n_tw) of the key (`Frame::fast`).
+    pub fast: [i64; 2],
+}
+
+/// All atoms of one solve, shared by every P (§5.5, §9).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Atoms {
+    pub atoms: Vec<AtomTerm>,
+    /// How many factors a point carries (`Point::factors.len()`).
+    pub factors: usize,
+    /// How many coefficients a point carries (1 + J_tw).
+    pub coefficients: usize,
+}
+
+impl Atoms {
+    /// B5 (§5.5). Precondition: the input side's zero tier judged (§2); `tweezer` with its j ≥ 1 part (B3).
+    /// Guarantee: Σ_atoms factor × coefficient × matrix is the whole H and every channel, element by element.
+    pub fn of(scene: &Scene, atom: &Atom, tweezer: &Tweezer, frame: &Frame) -> Arc<Atoms> {
+        todo!("B5 Atoms::of")
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// B6: folded blocks (§5.4)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// One folded block X (§5.4): G₀(s) = B_X + s·S_X, affine by construction.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FoldBlock {
+    /// Its states, model states (0..32), ascending.
+    pub states: Vec<usize>,
+    /// The fast part s = (n_φ, n_tw) it lies in; Q's blocks have [0, 0] and `of_q` true.
+    pub part: [i64; 2],
+    pub of_q: bool,
+    /// B_X and S_X, d × d row-major.
+    pub b: Vec<C64>,
+    pub s: Vec<C64>,
+}
+
+/// The folded blocks of one P (B6).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Blocks {
+    pub blocks: Vec<FoldBlock>,
+    /// K's states (indices into the model basis, ascending) = P.
+    pub k: Vec<usize>,
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// B8: sums, families, tables, segments, direct terms (§5.6–§5.9)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// One amplitude sum z (§5.6): all amplitude atoms of one (block X, class γ = fast(key), group g, K column part s).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AmplitudeSum {
+    pub block: u32,
+    /// Its amplitude family zf.
+    pub family: u32,
+    /// fast(key) of its atoms.
+    pub class: [i64; 2],
+    /// The lab-frequency group g.
+    pub group: u32,
+    /// Its K columns, indices into P.
+    pub columns: Vec<u32>,
+    /// Per column the exact energy z_a(s) = c₀ + s·c₁, c₀ = E_a(0) + f₀, c₁ = e_a (§5.9).
+    pub energies: Vec<[f64; 2]>,
+    /// Per atom of the family (in the family's atom order) its largest column norm on this sum, n_a (§5.7).
+    pub column_norms: Vec<f64>,
+    /// The basis vectors U_k on this sum, k < r_zf, each d_X × cols row-major (§5.7).
+    pub basis: Vec<Vec<C64>>,
+    /// gap_one: min over its columns and the block's eigenvalues at s = 1 of |z₀_a − λ| (§5.7).
+    pub gap_one: f64,
+}
+
+/// One leg sum w (§5.6): all leg atoms of one (block, class, group, row part, channel).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LegSum {
+    pub block: u32,
+    /// Its leg family wf.
+    pub family: u32,
+    pub class: [i64; 2],
+    pub group: u32,
+    /// Its K rows, indices into P.
+    pub rows: Vec<u32>,
+    /// The channel (emission axis index into `FoldPlan::channels`) when it is a jump leg; None for an H leg.
+    pub channel: Option<u32>,
+    /// The basis vectors L_k on this sum, k < r_wf, each rows × d_X row-major (§5.7).
+    pub basis: Vec<Vec<C64>>,
+    /// Per basis vector its largest row norm n_k (§5.7).
+    pub row_norms: Vec<f64>,
+}
+
+/// Amplitude or leg family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FamilyKind {
+    Amplitude,
+    Leg,
+}
+
+/// A family (§5.7): every sum with the same signature, across all blocks, with its span basis.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Family {
+    pub kind: FamilyKind,
+    /// Its sums (into `FoldPlan::amplitudes` or `FoldPlan::legs`), in the family's order.
+    pub sums: Vec<u32>,
+    /// Its atoms (into `Atoms::atoms`), sorted: the signature.
+    pub atoms: Vec<u32>,
+    /// The rank r_f.
+    pub rank: u8,
+    /// Per atom its coordinates on the basis, r_f each (same order as `atoms`).
+    pub coords: Vec<Vec<C64>>,
+    /// Per atom shift_a = f₀ − f_a (rad/µs): its Doppler-free frequency offset from the family's reference (§5.10).
+    pub shifts: Vec<f64>,
+    /// Per atom its member m (< `members`): the beams of one frequency with their own Doppler (§5.6, §5.10).
+    pub member: Vec<u16>,
+    pub members: u16,
+    /// Per member the lab beam whose Doppler it carries (into `Point::members[family]`).
+    pub member_beams: Vec<u32>,
+    /// The family's reference frequency f₀ (rad/µs).
+    pub reference: f64,
+    /// The share the span dropped (§5.7).
+    pub dropped: f64,
+}
+
+/// Where a table's output goes (§5.8–§5.9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableTarget {
+    /// The generator: per element `place` gets ½v and `conjugate_place` ½v̄ (flat node indices).
+    Generator,
+    /// A jump: per element its index into the node's jump elements.
+    Jump,
+    /// The lift: per element row·n + col.
+    Lift,
+}
+
+/// One table t = one slow pair (§5.8).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Table {
+    pub target: TableTarget,
+    /// Its leg sum; None is the unit leg (the lift).
+    pub leg: Option<u32>,
+    pub amplitude: u32,
+    pub rows: u32,
+    pub cols: u32,
+    pub segment: u32,
+    /// Its offset in the segment's elements.
+    pub offset: u32,
+    /// The group its output lies in (H groups or jump groups by `target`; §5.9).
+    pub group: u32,
+    /// Per element (rows·cols, row-major) the flat node target: for H `place`, for Jump the jump element, for Lift
+    /// row·n + col.
+    pub place: Vec<u32>,
+    /// For H per element the conjugate place; empty otherwise.
+    pub conjugate_place: Vec<u32>,
+}
+
+/// One segment (wf, zf) across all blocks (§5.8).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SegmentShape {
+    /// The leg family; None is the unit leg.
+    pub leg_family: Option<u32>,
+    pub amplitude_family: u32,
+    pub target: TableTarget,
+    /// Its tables, in order.
+    pub tables: Vec<u32>,
+    pub elements: u32,
+    /// ⌈elements/4⌉·4.
+    pub padded: u32,
+    /// J = 0, leg and amplitude family of one carrier, H: stored as the Hermitian half (§5.8).
+    pub hermitian_half: bool,
+}
+
+/// One direct output (§5.9): slow H on K×K by key, or a channel by (axis, fast index, key).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Direct {
+    pub target: TableTarget,
+    /// The atoms in it (into `Atoms::atoms`) and per atom its coordinates on `basis`.
+    pub atoms: Vec<u32>,
+    pub coords: Vec<Vec<C64>>,
+    /// The basis vectors over the output's structural elements (`places`' order).
+    pub basis: Vec<Vec<C64>>,
+    /// Per element its flat node target (H: place; Jump: jump element).
+    pub places: Vec<u32>,
+    /// For H the conjugate places; empty otherwise.
+    pub conjugate_places: Vec<u32>,
+    pub group: u32,
+}
+
+/// One jump element's photon data (§5.10).
+#[derive(Clone, Debug, PartialEq)]
+pub struct JumpElement {
+    /// Its amplitude family (None: a direct channel element).
+    pub family: Option<u32>,
+    /// ω_e without the Doppler: f₀ + (E_a + F_a) − (E_b + F_b) + F_e[a ground] (rad/µs) at rest.
+    pub rest_frequency: f64,
+}
+
+/// The fold's plan of one P (§5.4–§5.10, §9).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FoldPlan {
+    pub atoms: Arc<Atoms>,
+    pub blocks: Vec<FoldBlock>,
+    /// K = P (model states, ascending).
+    pub k: Vec<usize>,
+    pub amplitudes: Vec<AmplitudeSum>,
+    pub legs: Vec<LegSum>,
+    pub families: Vec<Family>,
+    pub tables: Vec<Table>,
+    pub segments: Vec<SegmentShape>,
+    pub directs: Vec<Direct>,
+    pub jump_elements: Vec<JumpElement>,
+    /// The beats the pairs and directs land on (the rest beat first).
+    pub beats: Vec<Beat>,
+    /// The emission channels' axes (spherical â index per channel).
+    pub channels: Vec<u8>,
+    /// The K sideband parts (fast parts s ≠ 0 of K's states), the drop's second-step candidates.
+    pub parts: Vec<[i64; 2]>,
+    pub h_groups: u32,
+    pub jump_groups: u32,
+    /// max over families and directs of the span's dropped share (§5.7).
+    pub dropped: f64,
+}
+
+impl FoldPlan {
+    /// B6 (§5.4). Precondition: `p` ascending. Guarantee: G₀(s) = B + s·S exactly on every block. Work: integer.
+    pub fn blocks(atoms: &Atoms, frame: &Frame, p: &Retained) -> Blocks {
+        todo!("B6 FoldPlan::blocks")
+    }
+
+    /// B8 (§5.6–§5.9): sums, slow pairs only, families with the span basis, segments, directs, positions, groups.
+    pub fn draft(atoms: Arc<Atoms>, frame: &Frame, blocks: Blocks, reach: &Reach) -> (Arc<FoldPlan>, Work) {
+        todo!("B8 FoldPlan::draft")
+    }
+
+    /// B12 (§5.7): re-form the family basis and the segments on the kept sums.
+    pub fn reform(&self, reach: &Reach) -> (Arc<FoldPlan>, Work) {
+        todo!("B12 FoldPlan::reform")
+    }
+
+    /// W_e = W(ω_e) of jump element `element` at `point` (§5.10): ω_e = rest − w̄, w̄ the family's mean member
+    /// Doppler; 0 when ω_e ≤ 0. The table node (`13_node.md` §8 D10) and the point fold (§7.2 N7) both call it.
+    pub fn photon_weight_at(&self, element: usize, point: &Point) -> f64 {
+        todo!("§5.10 photon_weight_at")
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// N1: the point (§7.2)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// A point's coefficients (§7.2 N1; `13_node.md` §8 D1).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Point {
+    pub r: Vec3,
+    pub kappa: Vec3,
+    pub t: f64,
+    /// The tweezer's intensity share s and ∇s.
+    pub s: f64,
+    pub grad_s: [f64; 3],
+    /// Per factor (`AtomTerm::factor`) its value x and ∇x.
+    pub factors: Vec<(C64, [C64; 3])>,
+    /// Per coefficient (`AtomTerm::coefficient`): 1, δ_tw, δ_tw², … up to j_pt; 0 beyond.
+    pub coefficients: Vec<f64>,
+    /// Per family its members' δ_m = −w_m (recoil included), rad/µs.
+    pub members: Vec<Vec<f64>>,
+    /// The tweezer's Doppler shift δ_tw and the point's terms j_pt (§5.2).
+    pub tweezer_delta: f64,
+    pub tweezer_terms: u32,
+}
+
+impl Point {
+    /// N1 (§7.2). Work: per factor its field and gradient.
+    pub fn of(plan: &FoldPlan, scene: &Scene, tweezer: &Tweezer, r: Vec3, kappa: Vec3, t: f64) -> (Point, Work) {
+        todo!("N1 Point::of")
+    }
+}
