@@ -20,7 +20,8 @@
 
 use crate::brownian::{split, Branch, Brownian};
 use crate::quadrature::fewest;
-use crate::step::{ground_populations, Context, Path, State, Step, StepError, Stepped};
+use crate::step::{ground_populations, Context, Path, Step, StepError, Stepped};
+pub use crate::step::State;
 use motion_atom::GROUND;
 use motion_core::units::rounding;
 use motion_core::{gauss_legendre, Purpose, Stream, Vec3, Work, C64};
@@ -94,8 +95,9 @@ pub struct Checkpoint {
     open: Vec<(usize, AxisWindow)>,
     /// The jumps and the emitted photons' Σk² so far.
     photons: (u64, f64),
-    /// The constant steps taken to it.
+    /// The constant steps taken to it, and their τ (µs).
     steps: u64,
+    tau: f64,
 }
 
 /// One trajectory's run (spec §9).
@@ -158,6 +160,10 @@ struct Run<'m> {
     steps: u64,
     /// The last shown rows (for the readings after a loss).
     rows: Vec<f64>,
+    /// The states at the readings (for `state_at`).
+    states: Vec<State>,
+    /// The constant step (µs).
+    tau: f64,
 }
 
 /// An empty window's sums.
@@ -202,7 +208,8 @@ impl<'m> Run<'m> {
     /// step's (ΔW, ΔZ) split at t by the bridge (`brownian::split`, from `Place(t)`), conditioned on both, its ΔW₁
     /// less the share σΔW the path spreads linearly, through Λ.
     fn read(&mut self, stepped: &Stepped, path: &Path) {
-        for (t, rows) in &stepped.readings {
+        for seen in &stepped.readings {
+            let t = &seen.t;
             let (r, mut kappa, w) = path.at(*t);
             let sigma = (t - path.t0) / path.tau;
             if sigma > 0.0 && sigma < 1.0 {
@@ -214,8 +221,9 @@ impl<'m> Run<'m> {
                 }
             }
             self.work += w.0 + 600.0;
-            self.rows = rows.clone();
-            self.readings.push(Reading { t: *t, held: true, rows: rows.clone(), r, kappa, windows: [None, None, None] });
+            self.rows = seen.rows.clone();
+            self.readings.push(Reading { t: *t, held: true, rows: seen.rows.clone(), r, kappa, windows: [None, None, None] });
+            self.states.push(State { t: *t, r, kappa, psi: seen.psi.clone(), jumps: seen.jumps, log_norm: seen.log_norm });
         }
     }
 
@@ -281,13 +289,13 @@ impl<'m> Run<'m> {
     }
 
     fn checkpoint(&self, reads: &Reads) -> Checkpoint {
-        Checkpoint { state: self.state.clone(), branch: self.brownian.branch.clone(), open: self.open(reads), photons: self.photons, steps: self.steps }
+        Checkpoint { state: self.state.clone(), branch: self.brownian.branch.clone(), open: self.open(reads), photons: self.photons, steps: self.steps, tau: self.tau }
     }
 }
 
 impl Trajectory {
     /// A run's beginning at the trajectory's start, or at a checkpoint.
-    fn begin<'m>(&self, model: &'m Model, reads: &Reads, from: Option<&Checkpoint>) -> Run<'m> {
+    fn begin<'m>(&self, model: &'m Model, tau: f64, reads: &Reads, from: Option<&Checkpoint>) -> Run<'m> {
         let ctx = Context::of(model, self.seed, self.start.trajectory, self.start.state);
         let retained = &model.retained().states;
         let mut brownian = Brownian::new(self.seed, self.start.trajectory, self.lattice);
@@ -308,7 +316,7 @@ impl Trajectory {
                 (State { t: 0.0, r: self.start.r, kappa: self.start.kappa, psi, jumps: 0, log_norm: 0.0 }, (0, 0.0), 0)
             }
         };
-        Run { ctx, state, brownian, sums, readings: Vec::new(), deviation: (0.0, 0.0), fast_account: (0.0, 0.0), work: 0.0, photons, steps, rows: Vec::new() }
+        Run { ctx, state, brownian, sums, readings: Vec::new(), deviation: (0.0, 0.0), fast_account: (0.0, 0.0), work: 0.0, photons, steps, rows: Vec::new(), states: Vec::new(), tau }
     }
 
     /// The run to the end at the constant step τ, reading at `stops` (spec §9). Precondition: τ inside the stability
@@ -316,7 +324,7 @@ impl Trajectory {
     /// inputs, whatever the threads; the loss a first passage by `Scene::loss_energy`; the fate one of held, lost,
     /// unresolved, failed; each window summed over its own span. Work: the steps' counted work.
     pub fn run(&self, model: &Model, tau: f64, stops: &[f64], reads: &Reads) -> Outcome {
-        let mut run = self.begin(model, reads, None);
+        let mut run = self.begin(model, tau, reads, None);
         // The binary lattice: every 2^j-th step, τ·2^j the largest within the spacing.
         let mut every = 1u64;
         while tau * (2 * every) as f64 <= self.spacing {
@@ -366,21 +374,15 @@ impl Trajectory {
         }
     }
 
-    /// The reading at `to` replayed from `checkpoint` (spec §10). Precondition: the checkpoint is this trajectory's at
-    /// the same τ and model, before `to`; `reads` the run's window table, or that table with windows appended after it
-    /// (the original windows keep their indices; every appended window starts after the checkpoint). Guarantee: the
-    /// reading bit-equal to the original run's at `to`; every window of the reading at `to` summed to its upper end
-    /// (the replay runs on to the last of them), the original windows' values bit-equal to the original run's (the
-    /// checkpoint holds their partial sums, the steps after it are the same), an appended window's as a run with the
-    /// appended table gives it; lost, the held part; unresolved or failed before a window's end, none. Reads only.
-    /// Work: the replayed steps'.
-    pub fn replay(&self, model: &Model, tau: f64, checkpoint: &Checkpoint, to: f64, reads: &Reads) -> (Reading, Work) {
-        let mut run = self.begin(model, reads, Some(checkpoint));
+    /// The one replay path (spec §10): from `checkpoint` at its τ, the steps run on until `until` (or the trajectory's
+    /// end), reading at `to`. Returns the run and the fate it met (`Held` where none). Work: the steps', in the run.
+    fn replay_run<'m>(&self, model: &'m Model, checkpoint: &Checkpoint, to: f64, until: f64, reads: &Reads) -> (Run<'m>, Fate) {
+        let mut run = self.begin(model, checkpoint.tau, reads, Some(checkpoint));
         let stops = [to];
-        let last = reads.windows.iter().filter(|w| w.at == to).map(|w| w.upper).fold(to, f64::max).min(self.end);
+        let until = until.min(self.end);
         let mut fate = Fate::Held;
-        while run.state.t < last - rounding(4) * last.abs() {
-            match run.advance(reads, &stops, tau) {
+        while run.state.t < until - rounding(4) * until.abs() {
+            match run.advance(reads, &stops, checkpoint.tau) {
                 None => run.steps += 1,
                 Some(f) => {
                     fate = f;
@@ -388,7 +390,22 @@ impl Trajectory {
                 }
             }
         }
-        let mut reading = run.readings.into_iter().find(|r| r.t == to).unwrap_or_else(|| Reading {
+        (run, fate)
+    }
+
+    /// The reading at `to` replayed from `checkpoint` (spec §10). Precondition: the checkpoint is this trajectory's at
+    /// the same τ (the checkpoint's own) and model, before `to`; `reads` the run's window table, or that table with
+    /// windows appended after it (the original windows keep their indices; every appended window starts after the
+    /// checkpoint). Guarantee: the reading bit-equal to the original run's at `to`; every window of the reading at `to`
+    /// summed to its upper end (the replay runs on to the last of them), the original windows' values bit-equal to the
+    /// original run's (the checkpoint holds their partial sums, the steps after it are the same), an appended window's
+    /// as a run with the appended table gives it; lost, the held part; unresolved or failed before a window's end,
+    /// none. Reads only. Work: the replayed steps'.
+    pub fn replay(&self, model: &Model, tau: f64, checkpoint: &Checkpoint, to: f64, reads: &Reads) -> (Reading, Work) {
+        debug_assert_eq!(tau, checkpoint.tau, "a checkpoint replays at its own step");
+        let last = reads.windows.iter().filter(|w| w.at == to).map(|w| w.upper).fold(to, f64::max);
+        let (run, fate) = self.replay_run(model, checkpoint, to, last, reads);
+        let mut reading = run.readings.iter().find(|r| r.t == to).cloned().unwrap_or_else(|| Reading {
             t: to,
             held: false,
             rows: run.rows.clone(),
@@ -408,6 +425,34 @@ impl Trajectory {
             }
         }
         (reading, Work(run.work))
+    }
+
+    /// The whole state at t (r, κ, ψ normalized with its survival law 𝓛, `State::unnormalized` the state the law
+    /// gives), replayed from the outcome's last checkpoint at or before t by the replay's one path (`replay_run`).
+    /// Precondition: `outcome` this trajectory's run on `model`. Guarantee: bit-equal to the original trajectory's: a
+    /// step end's state as the step left it, a time inside a step the bystander's (the propagation's state there, the
+    /// position and momentum the step's path's with its exact bridge). Err where t lies after the trajectory's loss,
+    /// unresolved stop or failure, or beyond its end. Work: the replayed steps'.
+    pub fn state_at(&self, model: &Model, outcome: &Outcome, t: f64) -> Result<(State, Work), String> {
+        let ended = match &outcome.fate {
+            Fate::Held => None,
+            Fate::Lost { t } | Fate::Unresolved { t } | Fate::Failed { t, .. } => Some(*t),
+        };
+        if ended.is_some_and(|e| t > e) || t > self.end {
+            return Err(format!("no state at {t} µs: the trajectory ended at {} µs ({:?})", ended.unwrap_or(self.end), outcome.fate));
+        }
+        let checkpoint = outcome.checkpoints.iter().filter(|c| c.t() <= t).last().ok_or("no checkpoint before the time")?;
+        if checkpoint.t() == t {
+            return Ok((checkpoint.state.clone(), Work(0.0)));
+        }
+        let (run, fate) = self.replay_run(model, checkpoint, t, t, &Reads::default());
+        if run.state.t == t && !matches!(fate, Fate::Lost { .. }) {
+            return Ok((run.state.clone(), Work(run.work)));
+        }
+        match run.states.iter().find(|s| s.t == t) {
+            Some(s) => Ok((s.clone(), Work(run.work))),
+            None => Err(format!("no state at {t} µs: the replay ended at {} µs ({fate:?})", run.state.t)),
+        }
     }
 }
 

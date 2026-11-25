@@ -71,3 +71,22 @@ fn a_replay_on_an_appended_table_keeps_the_old_windows_and_sums_the_new() {
     assert!(replayed.windows[1].is_some());
     assert_eq!(replayed.windows[1], direct_at.windows[1], "the appended window as a direct run sums it");
 }
+
+#[test]
+#[ignore = "waits for motion-model::Model::build"]
+fn state_at_is_the_direct_run_s_state_bit_for_bit() {
+    let model = model("tweezer-beam");
+    let tau = 0.1;
+    // A coarse lattice replays to 0.7; a run checkpointing every step holds the state there as it ran.
+    let coarse = trajectory().run(&model, tau, &[2.0], &Reads::default());
+    let fine = Trajectory { spacing: tau, ..trajectory() }.run(&model, tau, &[2.0], &Reads::default());
+    let direct = fine.checkpoints.iter().find(|c| (c.t() - 0.7).abs() < 1e-9).expect("a checkpoint at 0.7");
+    let (state, _) = trajectory().state_at(&model, &coarse, direct.t()).unwrap();
+    assert_eq!(&state, &direct.state);
+    // Inside a step: the bystander's state, the same from any checkpoint before it.
+    let (a, _) = trajectory().state_at(&model, &coarse, 0.75).unwrap();
+    let (b, _) = Trajectory { spacing: tau, ..trajectory() }.state_at(&model, &fine, 0.75).unwrap();
+    assert_eq!(a, b);
+    let s: f64 = a.unnormalized().iter().map(|c| c.norm_sqr()).sum();
+    assert!((s.ln() - a.log_norm).abs() < 1e-12);
+}

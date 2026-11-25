@@ -40,10 +40,13 @@ pub(crate) enum StepError {
     Failed(String),
 }
 
-/// A trajectory's state between steps: (r, κ, ψ) at t (spec intro of `14_step.md`).
+/// A trajectory's state (r, κ, ψ) at t (spec intro of `14_step.md`): between steps, or at a time inside a step as
+/// `Trajectory::state_at` gives it.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct State {
+pub struct State {
+    /// The time (µs).
     pub t: f64,
+    /// Position (µm) and wave number (1/µm).
     pub r: Vec3,
     pub kappa: Vec3,
     /// ψ, the cluster's state between two jumps, on P, in the node's frame (`motion_model::Node`), normalized.
@@ -51,6 +54,26 @@ pub(crate) struct State {
     /// The jumps so far (the next one draws `Jump(jumps)`).
     pub jumps: u64,
     /// The survival law 𝓛 since the last jump (ln of the norm the law gives).
+    pub log_norm: f64,
+}
+
+impl State {
+    /// ψ unnormalized as the survival law gives it: ψ·e^{𝓛/2}, its squared norm the survival e^{𝓛} since the last
+    /// jump. Work: n `COMPLEX` and one `ELEMENTARY`.
+    pub fn unnormalized(&self) -> Vec<C64> {
+        let scale = (0.5 * self.log_norm).exp();
+        self.psi.iter().map(|c| c.scale(scale)).collect()
+    }
+}
+
+/// A bystander's reading inside a step: the time, the shown rows, and the state there in the node's frame (ψ
+/// normalized, the jumps and the law at that time).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Bystander {
+    pub t: f64,
+    pub rows: Vec<f64>,
+    pub psi: Vec<C64>,
+    pub jumps: u64,
     pub log_norm: f64,
 }
 
@@ -96,8 +119,8 @@ pub(crate) struct Stepped {
     pub unresolved: bool,
     /// Lost at a jump at this time (µs): the state is the jump's.
     pub lost: Option<f64>,
-    /// The readings inside the step: their times and shown rows.
-    pub readings: Vec<(f64, Vec<f64>)>,
+    /// The readings inside the step.
+    pub readings: Vec<Bystander>,
     /// The emitted photons' wave numbers.
     pub photons: Vec<f64>,
     /// The fast part's account times τ (µs): the map's error and the white-noise approximation's (ν/κ_F,min)².
@@ -133,7 +156,9 @@ impl<'m> Context<'m> {
     pub fn of(model: &'m Model, seed: u64, trajectory: u64, state: usize) -> Context<'m> {
         let scene = model.scene();
         let structure = model.structure();
-        let frames = model.retained().states.iter().map(|&s| scene.frame()[s].clone()).collect();
+        // The states' frame vectors come from the model's frame (Floquet::choose after the tweezer's fold); the
+        // model's accessor is being added (impl/INTERFACES.md). Until then the context cannot be made.
+        let frames: Vec<Vec<i32>> = todo!("waits for the model's frame accessor");
         let coordinates: Vec<Vec<i32>> = structure.beats.iter().map(|b| b.coordinates.clone()).collect();
         let beats = coordinates
             .iter()
@@ -405,6 +430,7 @@ impl Step {
                 };
                 work += counted;
                 let end = found.map_or(hi, |j| j.u);
+                let law_start = law_a;
                 // The kick's sums and the law on panels to the root (or the stretch's end).
                 let (panels, w) = lay(s_a, end, tau, bandwidth, DEGREE, point_work);
                 let (points, w1) = panels.nodes();
@@ -420,7 +446,21 @@ impl Step {
                     let (x, w) = picture.state_at(&skip, s);
                     let (rows, w1) = Context::rows(&nodes, &lag(s), &x);
                     work += w.0 + w1.0;
-                    readings.push((stops[next_stop], rows));
+                    // The law at the reading: the stretch's start less the hazard's integral to it.
+                    let mut law = law_start;
+                    if s > s_a {
+                        let (panels, w0) = lay(s_a, s, tau, bandwidth, DEGREE, point_work);
+                        let (points, w1) = panels.nodes();
+                        work += w0.0 + w1.0;
+                        for (u, wt) in points {
+                            let (y, w) = picture.state_at(&skip, u);
+                            law -= wt * tau * hazard(&y, u);
+                            work += w.0 + hazard_work;
+                        }
+                    }
+                    let norm: f64 = x.iter().map(|c| c.norm_sqr()).sum();
+                    let psi: Vec<C64> = to_psi(&x, s).iter().map(|c| c.scale(1.0 / norm.sqrt())).collect();
+                    readings.push(Bystander { t: stops[next_stop], rows, psi, jumps: state.jumps, log_norm: law });
                     next_stop += 1;
                 }
                 let (x_end, w) = picture.state_at(&skip, end);
