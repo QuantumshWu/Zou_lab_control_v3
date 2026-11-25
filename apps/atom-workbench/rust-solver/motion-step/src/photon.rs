@@ -5,7 +5,8 @@
 //!   is not in the photon (it drops out of every ‖·‖²).
 //! - The source drawn by its own Σ_a‖L_{c,a}(u*)ψ‖², normalized; a split model's channels are L′_c P_b, each one's
 //!   columns in one part, so a source is (class, part) (`sources`).
-//! - The direction n̂ drawn from the class's dipole pattern tr G − n̂ᵀ Re(G) n̂ (G_ab = ⟨u_a|u_b⟩, u_a = L_{c,a}ψ on the
+//! - The channels' axes are the spherical components q (12 §5.5); u_a = Σ_q W_aq L_{c,q}ψ on the lab axes (`Atom::lab_map`).
+//! - The direction n̂ drawn from the class's dipole pattern tr G − n̂ᵀ Re(G) n̂ (G_ab = ⟨u_a|u_b⟩ on the lab axes, the
 //!   emission axes a), by exact rejection from the uniform sphere; the polarization e ⟂ n̂ of the two by ‖Σ_a e_a u_a‖²;
 //!   the landing state f/‖f‖, f = Σ_a e_a u_a.
 //! - The recoil −k_c·n̂, k_c `Class::wave_number`; the absorbed momentum the class's conditional mean
@@ -14,7 +15,7 @@
 //! - The photon's form is computed on the nodes once; no separate exact photon node.
 
 use motion_core::{Mat, Stream, Vec3, Work, C64, COMPLEX, DIVISION, ELEMENTARY, MOVED};
-use motion_model::{Channel, Class, Node};
+use motion_model::{Class, Node, Split};
 
 /// One jump's photon (spec §6).
 #[derive(Clone, Debug, PartialEq)]
@@ -42,42 +43,51 @@ pub(crate) struct ChannelAt {
     pub gradient: [Mat; 3],
 }
 
-/// The part (an index into `parts`) holding a channel's first nonzero column; none unsplit.
-fn part_of(channel: &Channel, parts: Option<&[Vec<usize>]>) -> Option<usize> {
-    let parts = parts?;
-    let n = channel.components.first()?.value.cols;
-    let column = (0..n).find(|&j| channel.components.iter().any(|c| (0..c.value.rows).any(|i| c.value[(i, j)] != C64::ZERO)))?;
-    parts.iter().position(|p| p.contains(&column))
-}
-
 /// The channels at the step fraction of `lagrange` and `phases`: Σ_j ℓ_j Σ_k e^{−iΩ_k t}·L_{j,k} over the step's nodes
-/// (one or three) and the beat components. Precondition: the nodes of one model (the same channels); `phases[k]` slot
-/// k's phase at the time; `parts` the split's parts when split. Work: per node, channel and component 4n² `COMPLEX`.
-pub(crate) fn channels_at(nodes: &[&Node], lagrange: &[f64], phases: &[C64], parts: Option<&[Vec<usize>]>) -> (Vec<ChannelAt>, Work) {
+/// (one or three) and the beat components (`Node::component`, sparse: each element (b, a) of a component on its slot),
+/// gathered per (class, spherical axis q, part) into dense n × n matrices. A split model's component lies in one part
+/// (12 §6.1): its part is `Split::part_of` of an element's source a. Precondition: the nodes of one model (one layout);
+/// `phases[k]` slot k's phase at the time. Work: per node and element 4 `COMPLEX`, the matrices' clearing.
+pub(crate) fn channels_at(nodes: &[&Node], lagrange: &[f64], phases: &[C64], split: &Split) -> (Vec<ChannelAt>, Work) {
     let n = nodes[0].dimension();
     let zero = || Mat { rows: n, cols: n, data: vec![C64::ZERO; n * n] };
-    let mut out: Vec<ChannelAt> = nodes[0]
-        .channels()
-        .iter()
-        .map(|c| ChannelAt { class: c.class, axis: c.axis, part: part_of(c, parts), value: zero(), gradient: [zero(), zero(), zero()] })
-        .collect();
+    let mut out: Vec<ChannelAt> = Vec::new();
+    // Per (class, component) the index of its ChannelAt.
+    let mut index: Vec<Vec<usize>> = Vec::new();
+    for (class, layout) in nodes[0].classes().iter().enumerate() {
+        let mut of_class = Vec::with_capacity(layout.components.len());
+        for c in &layout.components {
+            let part = if split.split { c.entries.first().and_then(|&(_, a)| split.part_of(a as usize)).map(|p| p as usize) } else { None };
+            let axis = c.axis as usize;
+            let at = match out.iter().position(|o| o.class == class && o.axis == axis && o.part == part) {
+                Some(i) => i,
+                None => {
+                    out.push(ChannelAt { class, axis, part, value: zero(), gradient: [zero(), zero(), zero()] });
+                    out.len() - 1
+                }
+            };
+            of_class.push(at);
+        }
+        index.push(of_class);
+    }
     let mut work = MOVED * (4 * n * n * out.len()) as f64;
     for (node, &l) in nodes.iter().zip(lagrange) {
         if l == 0.0 {
             continue;
         }
-        for (o, c) in out.iter_mut().zip(node.channels()) {
-            for part in &c.components {
-                let f = phases[part.slot].scale(l);
-                for (e, v) in o.value.data.iter_mut().zip(&part.value.data) {
-                    *e = e.mul_add(f, *v);
-                }
-                for i in 0..3 {
-                    for (e, v) in o.gradient[i].data.iter_mut().zip(&part.gradient[i].data) {
-                        *e = e.mul_add(f, *v);
+        for (class, layout) in node.classes().iter().enumerate() {
+            for k in 0..layout.components.len() {
+                let (c, values, gradients) = node.component(class, k);
+                let f = phases[c.slot as usize].scale(l);
+                let o = &mut out[index[class][k]];
+                for (e, &(b, a)) in c.entries.iter().enumerate() {
+                    let at = b as usize * n + a as usize;
+                    o.value.data[at] = o.value.data[at].mul_add(f, values[e]);
+                    for i in 0..3 {
+                        o.gradient[i].data[at] = o.gradient[i].data[at].mul_add(f, gradients[e][i]);
                     }
                 }
-                work += 4.0 * COMPLEX * (n * n) as f64;
+                work += 4.0 * COMPLEX * c.entries.len() as f64;
             }
         }
     }
@@ -105,7 +115,7 @@ pub(crate) fn sources(channels: &[ChannelAt]) -> Vec<(usize, Option<usize>)> {
 /// Guarantee: the source (class, part) by its weight, the direction by its dipole pattern, the polarization by its
 /// weight; Err where no source has a positive finite weight (the model's decay and its photons contradict). Work: per
 /// channel n² `COMPLEX`, the draws' `ELEMENTARY`s.
-pub(crate) fn emit(channels: &[ChannelAt], classes: &[Class], x: &[C64], stream: &mut Stream) -> Result<(Photon, Work), String> {
+pub(crate) fn emit(channels: &[ChannelAt], classes: &[Class], lab: &[[C64; 3]; 3], x: &[C64], stream: &mut Stream) -> Result<(Photon, Work), String> {
     let n = x.len();
     let norm: f64 = x.iter().map(|c| c.norm_sqr()).sum();
     let mut work = 0.0;
@@ -137,11 +147,15 @@ pub(crate) fn emit(channels: &[ChannelAt], classes: &[Class], x: &[C64], stream:
         pick -= o.3;
     }
     let (class, part, u, _) = options.swap_remove(chosen);
-    // The pattern: G_ab = ⟨u_a|u_b⟩.
+    // The amplitudes on the lab axes: u_a = Σ_q W_aq·u_q (`Atom::lab_map`, the one map; the channels' axes are the
+    // spherical components q = −1, 0, +1, 12 §5.5).
+    let ul: [Vec<C64>; 3] = std::array::from_fn(|a| (0..n).map(|s| (0..3).fold(C64::ZERO, |acc, q| acc.mul_add(lab[a][q], u[q][s]))).collect());
+    work += 9.0 * COMPLEX * n as f64;
+    // The pattern: G_ab = ⟨u_a|u_b⟩ on the lab axes.
     let mut g = [[C64::ZERO; 3]; 3];
     for a in 0..3 {
         for b in 0..3 {
-            g[a][b] = inner(&u[a], &u[b]);
+            g[a][b] = inner(&ul[a], &ul[b]);
         }
     }
     work += 9.0 * COMPLEX * n as f64;
@@ -168,7 +182,7 @@ pub(crate) fn emit(channels: &[ChannelAt], classes: &[Class], x: &[C64], stream:
     let l1 = (e1[0] * e1[0] + e1[1] * e1[1] + e1[2] * e1[2]).sqrt();
     e1 = [e1[0] / l1, e1[1] / l1, e1[2] / l1];
     let e2 = cross(&direction, &e1);
-    let field = |e: &Vec3| -> Vec<C64> { (0..n).map(|s| u[0][s].scale(e[0]) + u[1][s].scale(e[1]) + u[2][s].scale(e[2])).collect() };
+    let field = |e: &Vec3| -> Vec<C64> { (0..n).map(|s| ul[0][s].scale(e[0]) + ul[1][s].scale(e[1]) + ul[2][s].scale(e[2])).collect() };
     let (f1, f2) = (field(&e1), field(&e2));
     let (w1, w2) = (f1.iter().map(|c| c.norm_sqr()).sum::<f64>(), f2.iter().map(|c| c.norm_sqr()).sum::<f64>());
     let f = if stream.uniform() * (w1 + w2) < w1 { (f1, w1) } else { (f2, w2) };
