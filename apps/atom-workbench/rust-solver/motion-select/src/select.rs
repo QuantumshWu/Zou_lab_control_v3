@@ -102,11 +102,13 @@ pub fn paths_needed(n: usize, mean: f64, account: f64, se: f64, q: f64, target: 
 
 /// The choice of P (spec §4; judgement "选哪个 P"). Owner: "完整、W、选择、缓存". Precondition: `scouted` on the
 /// chain's model; `build` makes a candidate's `Model`; `top_up` runs more G trajectories. Guarantee: P the complete
-/// candidate of least W, or the chain's top; the record complete; cached by the request without its times. Work: the
-/// paths', the conversions' and the short scouts', counted.
+/// candidate of least W, or the chain's top; the record complete; cached by the request without its times. `exclude`
+/// the models neither nominated nor judged (a recheck that failed, `17_select.md` §6: motion-solve selects again with
+/// the failed P excluded). Work: the paths', the conversions' and the short scouts', counted.
 pub fn select(
     scouted: &mut Scouted,
     chain: &Chain,
+    exclude: &[Retained],
     build: &dyn Fn(&Retained) -> Result<Model, String>,
     top_up: &mut dyn TopUp,
 ) -> Result<(Choice, Work), String> {

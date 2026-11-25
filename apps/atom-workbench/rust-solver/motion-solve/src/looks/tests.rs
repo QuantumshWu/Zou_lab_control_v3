@@ -1,0 +1,74 @@
+use super::*;
+use motion_core::units::{POPULATION_TARGET, TEMPERATURE_TARGET};
+
+#[test]
+fn scales_zero_without_photons_and_the_larger_floor_with() {
+    let s = Scales::of(None, [1.0; 3], 1e-3);
+    assert_eq!(s, Scales { t_sc: 0.0, v_sc: 0.0 });
+    let (h, k2, w) = (1e-3, 64.0, [0.1, 0.2, 0.3]);
+    let s = Scales::of(Some(k2), w, h);
+    let recoil = SUB_DOPPLER_RECOILS * h * k2 / KT_PER_UK;
+    let zero_point = (0.1 + 0.2 + 0.3) / 3.0 / (2.0 * KT_PER_UK);
+    assert!((s.t_sc - recoil.max(zero_point)).abs() <= 1e-15 * s.t_sc);
+    assert!((s.v_sc - (KT_PER_UK * s.t_sc * h).sqrt()).abs() <= 1e-15 * s.v_sc);
+}
+
+#[test]
+fn targets() {
+    assert_eq!(temperature_target(30.0, 0.0), TEMPERATURE_TARGET * 30.0);
+    assert!((temperature_target(30.0, 4.0) - 5.0).abs() < 1e-12);
+    assert_eq!(relative_target(-2.0, 0.1), 0.2);
+    assert_eq!(relative_target(0.0, 0.1), 0.1);
+}
+
+#[test]
+fn two_sided_tail_at_two_sigma() {
+    assert!((two_sided_tail() - 0.045_500_263_896_358_42).abs() < 1e-14);
+}
+
+#[test]
+fn model_error_adds_e_path_and_reads_none_where_unmeasured() {
+    let e = ModelErrors { t: 1.0, entries: vec![(Quantity::Loss, 0.01, 0.002)] };
+    assert!((model_error(&e, Quantity::Loss).unwrap() - 0.012).abs() < 1e-15);
+    assert_eq!(model_error(&e, Quantity::Temperature), None, "not measured, not zero");
+}
+
+#[test]
+fn quantities_list_rows_loss_and_motion_with_their_targets() {
+    let e = |value| Estimate { value, se: Some(0.01), groups: 4 };
+    let o = Outputs {
+        t: 1.0,
+        loss: e(0.1),
+        rows: vec![e(0.5), e(0.4)],
+        temperature: [Some(e(10.0)), Some(e(10.0)), Some(e(10.0))],
+        temperature_total: Some(e(10.0)),
+        velocity: [Some(e(0.2)), None, None],
+        push: [None, Some(e(-3.0)), None],
+        occupation: [None; 3],
+        path: [None; 3],
+        uncounted: 0.0,
+    };
+    let scales = Scales { t_sc: 0.0, v_sc: 0.05 };
+    let q = quantities(&o, [1.0, 2.0, 3.0], &scales);
+    assert_eq!(q.len(), 2 + 1 + 1 + 1 + 1);
+    assert!(q.iter().filter(|x| matches!(x.0, Quantity::Row(_) | Quantity::Loss)).all(|x| x.2 == POPULATION_TARGET));
+    let push = q.iter().find(|x| x.0 == Quantity::Push(1)).unwrap();
+    assert_eq!(push.2, (TEMPERATURE_TARGET * 3.0_f64).max(0.05 / 2.0));
+    let velocity = q.iter().find(|x| x.0 == Quantity::Velocity(0)).unwrap();
+    assert_eq!(velocity.2, 0.05);
+    let a = analysis_quantities(&o, &scales);
+    assert_eq!(a.len(), 4);
+    assert_eq!(a[3].0, Quantity::Temperature);
+}
+
+#[test]
+fn strict_bounds_on_probabilities() {
+    let s = Strict { uncounted: 0.01, dropped: 0.002, deviation: (0.5, 0.0), rate: (0.0, 0.0), kinetic: 1.0 };
+    assert!((s.bound(Quantity::Loss, 0.1, 0.004, [0.0; 3], [0.0; 3]) - 0.014).abs() < 1e-15);
+}
+
+#[test]
+fn evidence_reads_the_estimates_se() {
+    let r = evidence(3.0, 4.0, &Estimate { value: 1.0, se: Some(0.5), groups: 11 });
+    assert_eq!((r.x, r.se, r.nu), (5.0, 0.5, 10.0));
+}

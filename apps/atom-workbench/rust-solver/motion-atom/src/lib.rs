@@ -4,9 +4,6 @@
 //!
 //! The public surface is what is re-exported here (`03_engineering.md` §1).
 
-// Skeleton: the bodies are `todo!()`; remove this line when the crate is implemented.
-#![allow(dead_code, unused_variables)]
-
 mod atom;
 mod field;
 mod request;
