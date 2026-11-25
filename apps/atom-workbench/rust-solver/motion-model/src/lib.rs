@@ -21,7 +21,7 @@ mod tables;
 pub use blocks::{decompose, refine_ground, BlockEig};
 pub use fold::{Rs, Tweezer};
 pub use model::Model;
-pub use node::{Channel, Class, Deviation, FastNoise, Node};
+pub use node::{nodes_made, Channel, ChannelPart, Class, Deviation, FastNoise, Node};
 pub use split::{parts_gap, GapElement, Split, SplitRecord};
 pub use structure::{zero, Beat, DropBound, Frame, Retained, Structure, Term, Tier};
 pub use tables::{IntensityBox, Plan, Reach, TableRecord};
