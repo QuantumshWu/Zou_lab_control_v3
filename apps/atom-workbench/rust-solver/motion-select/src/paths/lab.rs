@@ -10,7 +10,7 @@
 //!
 //! Nothing here judges; the operators are the node's, composed. Every product is counted.
 
-use motion_core::{Mat, Work, C64, COMPLEX};
+use motion_core::{Mat, Work, C64, COMPLEX, MOVED};
 use motion_model::Node;
 
 /// One channel composed at the time t: L_c(t), ∂_iL_c(t).
@@ -50,7 +50,8 @@ fn compose<'a>(n: usize, terms: impl Iterator<Item = (C64, &'a [C64])>, work: &m
         for (o, x) in out.data.iter_mut().zip(m) {
             *o = o.mul_add(c, *x);
         }
-        *work += Work(COMPLEX * (n * n) as f64);
+        // A multiply-add and the term's element read.
+        *work += Work((COMPLEX + MOVED) * (n * n) as f64);
     }
     out
 }
@@ -82,7 +83,8 @@ pub(crate) fn at(node: &Node, t: f64) -> (Lab, Work) {
                 *o = o.mul_add(*ph, *x);
             }
         }
-        work += Work(2.0 * COMPLEX * (slots * n2) as f64);
+        // Per slot the emission and gradient parts read and summed into the buffer, then multiplied in.
+        work += Work((COMPLEX + 3.0 * MOVED) * (slots * n2) as f64);
         out
     });
     (Lab { n, jumps, force: Some(force), diffusion: Some(diffusion), decay }, work)
