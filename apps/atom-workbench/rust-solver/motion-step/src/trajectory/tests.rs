@@ -226,7 +226,7 @@ fn a_probe_step_is_the_run_s_first_step() {
     let p = model.retained().states.iter().position(|&s| s == t.start.state).unwrap();
     let mut psi = vec![motion_core::C64::ZERO; model.retained().states.len()];
     psi[p] = motion_core::C64::ONE;
-    let state = State { t: 0.0, r: t.start.r, kappa: t.start.kappa, psi, jumps: 0, log_norm: 0.0 };
+    let state = State { t: 0.0, r: t.start.r, kappa: t.start.kappa, psi, jumps: 0, log_norm: 0.0, cut: None };
     let Probe::Priced { length, work, jump_power: power } = probe_step(&model, &state, 0.1, t.seed, t.start.trajectory, t.lattice, f64::INFINITY).unwrap() else { panic!("priced") };
     assert_eq!(length, 0.1);
     assert!(work.0 > 0.0 && power >= 0.0 && power.is_finite());

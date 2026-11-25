@@ -59,6 +59,9 @@ pub struct State {
     pub jumps: u64,
     /// The survival law 𝓛 since the last jump (ln of the norm the law gives).
     pub log_norm: f64,
+    /// The cut as the last stretch weighed it (`cut::Weighed`), none where it is to be weighed anew: at the start and
+    /// after a jump. Reader: the next step's `cut::choose`; checkpoints carry it, so a replay weighs as the run did.
+    pub cut: Option<cut::Weighed>,
 }
 
 impl State {
@@ -473,6 +476,7 @@ impl Step {
         let (mut x_mid, mut jump_kick, mut photons) = (None, [0.0; 3], Vec::new());
         let mut readings = Vec::new();
         let mut next_stop = 0usize;
+        let mut weighed = state.cut;
         let fraction = |t: f64| (t - tm) / tau;
         for &(lo, hi) in &[(-0.5, 0.0), (0.0, 0.5)] {
             if s_a < lo {
@@ -522,7 +526,8 @@ impl Step {
                     let flat = cut::flat_points(bandwidth, (hi - s_a) * tau, DEGREE);
                     let pair_work = COMPLEX * (2 + 2 * slots * nodes.len()) as f64 * (n * n) as f64;
                     let _pcc = crate::prof::section(crate::prof::Id::CutChoose);
-                    let (chosen, w) = cut::choose(&picture, &skip, hi, &amplitudes, &bound, (flat, bandwidth), point_work, pair_work, DEGREE);
+                    let (chosen, carried, w) = cut::choose(&picture, &skip, hi, &amplitudes, &bound, (flat, bandwidth), point_work, pair_work, DEGREE, weighed);
+                    weighed = carried;
                     drop(_pcc);
                     work += w.0;
                     let (panels, w) = lay(s_a, hi, tau, bandwidth, DEGREE, point_work);
@@ -712,6 +717,7 @@ impl Step {
                         log_threshold = stream.uniform().ln();
                         x_a = photon.state;
                         law_a = 0.0;
+                        weighed = None;
                         s_a = j.u;
                         // The loss, a first passage after the jump, at r_h.
                         // The ground populations of the landing state itself (P's ground states; no lift: only a reading step has one).
@@ -720,7 +726,7 @@ impl Step {
                         work += w1.0 + ELEMENTARY + 4.0 * n as f64;
                         if loss.energy > loss.escape {
                             let t = tm + tau * j.u;
-                            *state = State { t, r: rh, kappa: at_jump, psi: to_psi(&x_a, j.u), jumps: state.jumps, log_norm: 0.0 };
+                            *state = State { t, r: rh, kappa: at_jump, psi: to_psi(&x_a, j.u), jumps: state.jumps, log_norm: 0.0, cut: None };
                             // The step before the jump on the reference flow alone (the windows and readings take it).
                             let path = Path { reference, t0, tau, r0: r_start, kappa0: kappa_start, drive: [0.0; 3], factor: [[0.0; 3]; 3], increment: [0.0; 3], moment: [0.0; 3], hbar_over_mass: hm };
                             return Ok(Stepped { deviation: deviation(&nodes, tau), unresolved: false, lost: Some(t), readings, photons, fast_account: (0.0, 0.0), walked, hazard: start_hazard, jump_work, path: Some(path), work: Work(work) });
@@ -808,7 +814,7 @@ impl Step {
             moment: dz,
             hbar_over_mass: hm,
         };
-        *state = State { t: t0 + tau, r: r1, kappa: k1, psi: psi.iter().map(|c| c.scale(scale)).collect(), jumps: state.jumps, log_norm: law_a };
+        *state = State { t: t0 + tau, r: r1, kappa: k1, psi: psi.iter().map(|c| c.scale(scale)).collect(), jumps: state.jumps, log_norm: law_a, cut: weighed };
         work += n as f64 * (ELEMENTARY + 2.0 * COMPLEX);
         Ok(Stepped { deviation: deviation(&nodes, tau), unresolved: false, lost: None, readings, photons, fast_account, walked, hazard: start_hazard, jump_work, path: Some(path), work: Work(work) })
     }

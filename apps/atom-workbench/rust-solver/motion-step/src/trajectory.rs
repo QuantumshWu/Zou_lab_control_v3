@@ -284,7 +284,7 @@ impl<'m> Run<'m> {
             self.work += w.0 + 600.0;
             self.rows = seen.rows.clone();
             self.readings.push(Reading { t: *t, held: true, rows: seen.rows.clone(), r, kappa, windows: [None, None, None] });
-            self.states.push(State { t: *t, r, kappa, psi: seen.psi.clone(), jumps: seen.jumps, log_norm: seen.log_norm });
+            self.states.push(State { t: *t, r, kappa, psi: seen.psi.clone(), jumps: seen.jumps, log_norm: seen.log_norm, cut: None });
         }
     }
 
@@ -462,7 +462,7 @@ impl Trajectory {
                 if let Some(p) = retained.iter().position(|&s| s == self.start.state) {
                     psi[p] = C64::ONE;
                 }
-                (State { t: 0.0, r: self.start.r, kappa: self.start.kappa, psi, jumps: 0, log_norm: 0.0 }, (0, 0.0), 0)
+                (State { t: 0.0, r: self.start.r, kappa: self.start.kappa, psi, jumps: 0, log_norm: 0.0, cut: None }, (0, 0.0), 0)
             }
         };
         Run { ctx, state, brownian, sums, readings: Vec::new(), deviation: (0.0, 0.0), fast_account: (0.0, 0.0), walked: Walked::default(), work: 0.0, photons, steps, rows: Vec::new(), states: Vec::new(), tau, next_stop: 0, jump_power: None, budget: f64::INFINITY, over: false }

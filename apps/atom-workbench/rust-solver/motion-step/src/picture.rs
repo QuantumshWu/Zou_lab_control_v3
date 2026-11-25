@@ -175,8 +175,17 @@ impl Picture {
     /// basis change. Used as the cut's fixed work per point (`quadrature::lay`). Work: none counted.
     pub fn point_work(&self) -> f64 {
         let n2 = (self.n * self.n) as f64;
-        let terms = self.terms.iter().filter(|t| t.coefficients.iter().any(|c| c.is_some())).count() as f64;
-        terms * n2 * (ELEMENTARY + 10.0 * COMPLEX) + 11.0 * n2 * COMPLEX + self.n as f64 * (ELEMENTARY + COMPLEX)
+        let terms = self.active();
+        if terms == 0 {
+            return n2 * COMPLEX + self.n as f64 * (ELEMENTARY + COMPLEX);
+        }
+        terms as f64 * n2 * (ELEMENTARY + 10.0 * COMPLEX) + 11.0 * n2 * COMPLEX + self.n as f64 * (ELEMENTARY + COMPLEX)
+    }
+
+    /// The terms that hold a coefficient: where there are none, Ω̃ and the followed shift are zero and the dense
+    /// output is the eigenvalues' phases alone (`eigen_at`).
+    fn active(&self) -> usize {
+        self.terms.iter().filter(|t| t.coefficients.iter().any(|c| c.is_some())).count()
     }
 
     /// The quotients' forms' elementwise bound in the eigenbasis: B_pq = max over the forms O of |(V†OV)_pq|, the
@@ -317,6 +326,12 @@ impl Picture {
         let _p = crate::prof::section(crate::prof::Id::StateAt);
         let (n, tau) = (self.n, self.tau);
         let w_s = s - skip.a;
+        let turn = |p: usize| C64::new(self.lambda[p].im * tau * w_s, -self.lambda[p].re * tau * w_s).exp();
+        if self.active() == 0 {
+            // No term: Ω̃ = 0 and no followed shift (`begin` follows terms only), exp(Ω̃) the identity.
+            let z = (0..n).map(|p| turn(p) * skip.z[p]).collect();
+            return (z, Work(n as f64 * (ELEMENTARY + COMPLEX)));
+        }
         let mut omega = Mat { rows: n, cols: n, data: vec![C64::ZERO; n * n] };
         let mut work = 0.0;
         let minus_i_tau = C64::new(0.0, -tau);
@@ -346,12 +361,7 @@ impl Picture {
         }
         let (y, w) = expmv(&omega, 1.0, &skip.z);
         work += w.0;
-        let z: Vec<C64> = (0..n)
-            .map(|p| {
-                let phase = C64::new(self.lambda[p].im * tau * w_s, -self.lambda[p].re * tau * w_s).exp();
-                phase * y[p]
-            })
-            .collect();
+        let z: Vec<C64> = (0..n).map(|p| turn(p) * y[p]).collect();
         work += n as f64 * (ELEMENTARY + COMPLEX);
         (z, Work(work))
     }
