@@ -19,13 +19,25 @@ pub(crate) struct Sums {
     pub nodes: usize,
     /// S_{k,j} at index k·nodes + j, n × n, S_qp = Σ c·x_q x_p*/‖x‖².
     pub sums: Vec<Mat>,
+    /// `add`'s scratch for ρ (n × n), reused point after point.
+    rho: Vec<C64>,
 }
 
 impl Sums {
     /// Zero sums. Work: `MOVED` per element.
     pub fn new(slots: usize, nodes: usize, n: usize) -> (Sums, Work) {
         let sums = (0..slots * nodes).map(|_| Mat { rows: n, cols: n, data: vec![C64::ZERO; n * n] }).collect();
-        (Sums { slots, nodes, sums }, Work(MOVED * (slots * nodes * n * n) as f64))
+        (Sums { slots, nodes, sums, rho: vec![C64::ZERO; n * n] }, Work(MOVED * (slots * nodes * n * n) as f64))
+    }
+
+    /// The sums back to zero, their storage kept (a panel's sums reused panel after panel). Work: `MOVED` per element.
+    pub fn clear(&mut self) -> Work {
+        let mut count = 0usize;
+        for s in &mut self.sums {
+            s.data.fill(C64::ZERO);
+            count += s.data.len();
+        }
+        Work(MOVED * count as f64)
     }
 
     /// Adds c·a·b† to S_{slot,node} (the cut's pair (g, q): a = x̂_g, b = x̂_q). Work: n² `COMPLEX`.
@@ -59,7 +71,8 @@ impl Sums {
         let n = x.len();
         let norm: f64 = x.iter().map(|c| c.norm_sqr()).sum();
         let scale = weight / norm;
-        let mut rho = vec![C64::ZERO; n * n];
+        let rho = &mut self.rho;
+        rho.resize(n * n, C64::ZERO);
         for q in 0..n {
             for p in 0..n {
                 rho[q * n + p] = (x[q] * x[p].conj()).scale(scale);
@@ -72,7 +85,7 @@ impl Sums {
                     continue;
                 }
                 let s = &mut self.sums[k * self.nodes + j];
-                for (e, r) in s.data.iter_mut().zip(&rho) {
+                for (e, r) in s.data.iter_mut().zip(rho.iter()) {
                     *e = e.mul_add(c, *r);
                 }
             }

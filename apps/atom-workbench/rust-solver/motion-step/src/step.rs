@@ -270,11 +270,11 @@ pub(crate) fn ground_populations(rows: &[f64]) -> [f64; GROUND] {
 }
 
 /// The three nodes' Lagrange polynomials at −½, 0, ½ (one node: 1).
-fn lagrange(explicit: bool, s: f64) -> Vec<f64> {
+fn lagrange(explicit: bool, s: f64) -> [f64; 3] {
     if explicit {
-        vec![2.0 * s * s - s, 1.0 - 4.0 * s * s, 2.0 * s * s + s]
+        [2.0 * s * s - s, 1.0 - 4.0 * s * s, 2.0 * s * s + s]
     } else {
-        vec![1.0]
+        [1.0, 0.0, 0.0]
     }
 }
 
@@ -378,17 +378,24 @@ impl Step {
             Some((minus, plus)) => vec![minus, &mid, plus],
             None => vec![&mid],
         };
+        // The Lagrange values (nodes' count of them) and the slots' phases at s, on the stack and into a reused
+        // scratch: no allocation a point.
         let lag = |s: f64| lagrange(ctx.explicit, s);
-        let phases = |s: f64| -> Vec<C64> { (0..slots).map(|k| at_middle[k] * C64::cis(-nu[k] * tau * s)).collect() };
+        let phase = |k: usize, s: f64| at_middle[k] * C64::cis(-nu[k] * tau * s);
+        let phases_into = |buf: &mut Vec<C64>, s: f64| {
+            buf.clear();
+            buf.extend((0..slots).map(|k| phase(k, s)));
+        };
+        let mut scratch: Vec<C64> = Vec::with_capacity(slots);
         // The domain, on the start state at the middle.
         let hazard = |x: &[C64], s: f64| -> f64 {
             let _ph = crate::prof::section(crate::prof::Id::Hazard);
-            let (l, ph) = (lag(s), phases(s));
+            let l = lag(s);
             let norm: f64 = x.iter().map(|c| c.norm_sqr()).sum();
             let mut h = 0.0;
             for (node, lj) in nodes.iter().zip(&l) {
-                for (k, p) in ph.iter().enumerate() {
-                    h += lj * (*p * form(node.decay(k), x)).re;
+                for k in 0..slots {
+                    h += lj * (phase(k, s) * form(node.decay(k), x)).re;
                 }
             }
             h / norm
@@ -471,6 +478,9 @@ impl Step {
         let mut log_threshold = stream.uniform().ln();
         work += ELEMENTARY;
         let (mut sums, w) = Sums::new(slots, nodes.len(), n);
+        work += w.0;
+        // A panel's sums, made once a step and cleared panel after panel.
+        let (mut part, w) = Sums::new(slots, nodes.len(), n);
         work += w.0;
         let (mut s_a, mut x_a, mut law_a) = (-0.5, x0, state.log_norm);
         let (mut x_mid, mut jump_kick, mut photons) = (None, [0.0; 3], Vec::new());
@@ -574,8 +584,7 @@ impl Step {
                     let mut k = 0usize;
                     let mut start = s_a;
                     for &panel_end in &ends {
-                        let (mut part, w) = Sums::new(slots, nodes.len(), n);
-                        work += w.0;
+                        work += part.clear().0;
                         let mut law = law_a;
                         let mut taken = Vec::new();
                         match &chosen {
@@ -586,7 +595,8 @@ impl Step {
                                         return Err(past(work));
                                     }
                                     let (x, w) = picture.state_at(&skip, s);
-                                    work += w.0 + part.add(wt * tau, &lag(s), &phases(s), &x).0 + hazard_work;
+                                    phases_into(&mut scratch, s);
+                                    work += w.0 + part.add(wt * tau, &lag(s), &scratch, &x).0 + hazard_work;
                                     law -= wt * tau * hazard(&x, s);
                                     taken.push((s, wt, x));
                                 }
@@ -691,7 +701,8 @@ impl Step {
                     let mut k = last;
                     while k != usize::MAX {
                         for (s, wt, x) in &knowns[k].points {
-                            work += sums.add(wt * tau, &lag(*s), &phases(*s), x).0;
+                            phases_into(&mut scratch, *s);
+                            work += sums.add(wt * tau, &lag(*s), &scratch, x).0;
                         }
                         k = knowns[k].parent;
                     }
@@ -708,7 +719,8 @@ impl Step {
                     work += w.0 + w1.0;
                     for (s, wt) in points {
                         let (x, w) = picture.state_at(&skip, s);
-                        work += w.0 + sums.add(wt * tau, &lag(s), &phases(s), &x).0 + hazard_work;
+                        phases_into(&mut scratch, s);
+                        work += w.0 + sums.add(wt * tau, &lag(s), &scratch, &x).0 + hazard_work;
                         law_a -= wt * tau * hazard(&x, s);
                     }
                 }
@@ -756,7 +768,8 @@ impl Step {
                         s_a = hi;
                     }
                     Some(j) => {
-                        let (channels, w) = channels_at(&nodes, &lag(j.u), &phases(j.u), model.split());
+                        phases_into(&mut scratch, j.u);
+                        let (channels, w) = channels_at(&nodes, &lag(j.u)[..nodes.len()], &scratch, model.split());
                         work += w.0;
                         let _pe = crate::prof::section(crate::prof::Id::JumpPhoton);
                         let (photon, w) = emit(&channels, model.classes(), model.atom().lab_map(), &x_end, &mut stream).map_err(StepError::Failed)?;
