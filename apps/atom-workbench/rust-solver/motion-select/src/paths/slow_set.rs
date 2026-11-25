@@ -108,10 +108,18 @@ pub(crate) fn usable(paths: &Paths, path: &Path, s: &Scanned) -> Option<Option<u
 /// Whether the node spacing h is too coarse for the path (spec 16 §11 with §7.4's order, the coordinator's ruling of
 /// 2026-11-25: the discretization's two accounts are judged before the structure's, and h halved first): in some
 /// window e_steps (V against V_F, first order in the sub-steps) or e_nodes (V, V₂, V₄ by `order_check`, |ΔA|/3 where
-/// asymptotic, |ΔA| otherwise) of this model's own rows past the share. Work: none counted.
+/// asymptotic, |ΔA| otherwise) of this model's own rows past the share, or a variant's rows no longer a density's
+/// (a row outside [0, 1] by more than the share and the window's lattice rounding). Work: none counted.
 pub(crate) fn coarse(paths: &Paths, path: &Path, s: &Scanned) -> bool {
     for &win in &paths.windows {
         let round = window_round(&[&s.reads[N], &s.reads[A], &s.reads[V]], path.start, win);
+        for v in 0..VARIANTS {
+            if let Some(z) = window_rows(&s.reads[v], path.start, win) {
+                if z.iter().any(|&x| x < -(share() + round) || x > 1.0 + share() + round) {
+                    return true;
+                }
+            }
+        }
         let (Some(v1), Some(v2)) = (window_rows(&s.reads[V], path.start, win), window_rows(&s.reads[V2], path.start, win)) else { continue };
         let v4 = window_rows(&s.reads[V4], path.start, win);
         let e_nodes = match &v4 {
@@ -131,7 +139,7 @@ pub(crate) fn coarse(paths: &Paths, path: &Path, s: &Scanned) -> bool {
 }
 
 use super::scan::{Check, Scanned};
-use super::site::{A, N, V, V2, V4, VF};
+use super::site::{A, N, V, V2, V4, VARIANTS, VF};
 use super::{inside, row_gap, share, window_round, window_rows, Path, Paths};
 use motion_stats::{order_check, richardson, Order};
 
