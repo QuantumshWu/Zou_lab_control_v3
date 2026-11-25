@@ -50,3 +50,24 @@ fn readings_are_bystanders_and_replays_are_bit_equal() {
     let (replayed, _) = trajectory().replay(&model, 0.1, checkpoint, 1.0, &reads);
     assert_eq!((replayed.rows.clone(), replayed.r, replayed.kappa), (at.rows.clone(), at.r, at.kappa));
 }
+
+#[test]
+#[ignore = "waits for motion-model::Model::build"]
+fn a_replay_on_an_appended_table_keeps_the_old_windows_and_sums_the_new() {
+    let model = model("tweezer-beam");
+    let (tau, stops) = (0.1, [0.35, 1.0, 2.0]);
+    let reads = windows();
+    let original = trajectory().run(&model, tau, &stops, &reads);
+    // Appended after the run's table: a window of the reading at 1.0 on axis 1, starting after the checkpoint used.
+    let checkpoint = original.checkpoints.iter().filter(|c| c.t() < 0.6).last().unwrap();
+    let mut appended = reads.clone();
+    appended.windows.push(Window { at: 1.0, axis: 1, lower: 0.6 + 1e-9, upper: 1.4, origin: 1.0, degree: 2 });
+    let (replayed, _) = trajectory().replay(&model, tau, checkpoint, 1.0, &appended);
+    let at = original.readings.iter().find(|r| r.t == 1.0).unwrap();
+    assert_eq!(replayed.windows[0], at.windows[0], "the original window bit for bit");
+    assert_eq!((replayed.rows.clone(), replayed.r, replayed.kappa), (at.rows.clone(), at.r, at.kappa));
+    let direct = trajectory().run(&model, tau, &stops, &appended);
+    let direct_at = direct.readings.iter().find(|r| r.t == 1.0).unwrap();
+    assert!(replayed.windows[1].is_some());
+    assert_eq!(replayed.windows[1], direct_at.windows[1], "the appended window as a direct run sums it");
+}

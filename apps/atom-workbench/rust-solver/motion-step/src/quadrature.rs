@@ -3,9 +3,9 @@
 //! - The kick and the survival law are integrals in time of quotients ⟨x|·|x⟩/⟨x|x⟩ with no closed form, taken on
 //!   Gauss–Legendre points to round-off (`motion_core::gauss_legendre`); the bandwidth the quotient's own ν_Q, the
 //!   forms' bandwidth plus the modulus's doubled oscillation.
-//! - **The bandwidth bound**: the step's ν_Q is read from the step's own decomposition (`Picture::bandwidth`): the
-//!   spread of Ĥ₀'s eigenvalues and the tones, exact and computed within the step, so nothing is carried across steps
-//!   (bit-for-bit reproduction).
+//! - **The bandwidth bound**: each skip's ν_Q is read from the step's own decomposition on the components that reach
+//!   the quotients (`Picture::envelope`), warm-started within the step (restarted at none every step), so nothing is
+//!   carried across steps (bit-for-bit reproduction).
 //! - **The rule**: on [−1, 1] a component of the integrand is e^{iκx}p(x), κ = ν_Q·w/2, whose Legendre series has the
 //!   coefficients (2l + 1)i^l j_l(κ), moved by the polynomial p at most `degree` places; the m-point rule is exact up
 //!   to l = 2m − 1 and errs on a P_l beyond by no more than 2, so the least m with Σ_{l ≥ 2m − degree}(2l + 1)|j_l(κ)|
@@ -15,7 +15,7 @@
 //!   the flat rule is the cheapest cut whenever the search's price is not recovered; see the status file.)
 
 use motion_core::units::UNIT_ROUNDOFF;
-use motion_core::{gauss_legendre, Work};
+use motion_core::{gauss_legendre, Work, DIVISION, ELEMENTARY};
 
 /// One step's panels: per panel its interval and Gauss–Legendre order (spec §3).
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -78,26 +78,39 @@ pub(crate) fn fewest(nu: f64, width: f64, least: usize, degree: usize) -> usize 
     (hi.max(1) + degree).div_ceil(2).max(least)
 }
 
+/// The counted price of one `fewest`: its bracketing search, about eight evaluations of the tail bound (two
+/// `ELEMENTARY`, two `DIVISION` and a dozen operations each).
+const FEWEST_WORK: f64 = 8.0 * (2.0 * ELEMENTARY + 2.0 * DIVISION + 12.0);
+
 /// The panels for a quotient of bandwidth ν_Q (rad/µs) over [a, b] (step fractions of the step τ, µs), the integrand a
 /// polynomial of `degree` times the oscillation (spec §3). Owner: "求积、带宽界、选切". Precondition: a ≤ b, ν_Q this
-/// step's bound. Guarantee: every panel's rule integrates to round-off; the count n by cost (the first n past which
-/// n·m(w/n) does not fall). Work: one comparison per count tried.
-pub(crate) fn lay(a: f64, b: f64, tau: f64, bandwidth: f64, degree: usize) -> (Panels, Work) {
+/// skip's bound; `point_work` the fixed work each point costs once the cut is made (its state and sums). Guarantee:
+/// every panel's rule integrates to round-off; the cut by one cost comparison: n equal panels cost n·m(w/n)·point_work,
+/// the search's price is `FEWEST_WORK` per count tried, and the search runs only where the flat rule exceeds the
+/// cheapest any cut can be -- at least κ/2.5 points, κ = ν_Q·w/2 (the panels' Bessel tails need Σ(κ_i − ½) = κ − n/2
+/// degrees, two a point, and every panel a point, n) -- by more than the price; then the first n past which the cost
+/// does not fall. Work: the evaluations' counted price.
+pub(crate) fn lay(a: f64, b: f64, tau: f64, bandwidth: f64, degree: usize, point_work: f64) -> (Panels, Work) {
     let width = (b - a) * tau.abs();
     let m = |n: usize| fewest(bandwidth, width / n as f64, 1, degree);
-    let (mut n, mut best, mut tried) = (1usize, m(1), 1.0);
-    loop {
-        let next = (n + 1) as f64 * m(n + 1) as f64;
-        tried += 1.0;
-        if !(next < (n * best) as f64) {
-            break;
+    let flat = m(1);
+    let mut price = FEWEST_WORK;
+    let lower = (0.5 * bandwidth * width / 2.5).max(1.0);
+    let (mut n, mut best) = (1usize, flat);
+    if (flat as f64 - lower) * point_work > FEWEST_WORK {
+        loop {
+            let next = (n + 1) as f64 * m(n + 1) as f64;
+            price += FEWEST_WORK;
+            if !(next < (n * best) as f64) {
+                break;
+            }
+            n += 1;
+            best = m(n);
         }
-        n += 1;
-        best = m(n);
     }
     let w = (b - a) / n as f64;
     let ends = (1..=n).map(|p| if p == n { b } else { a + p as f64 * w }).collect();
-    (Panels { start: a, ends, points: vec![best; n] }, Work(tried))
+    (Panels { start: a, ends, points: vec![best; n] }, Work(price))
 }
 
 impl Panels {

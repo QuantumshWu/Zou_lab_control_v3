@@ -169,22 +169,68 @@ impl Picture {
         Ok((Picture { tau, n, lambda, right, left, terms: transformed }, Work(work)))
     }
 
-    /// The step's bound of the quotients' bandwidth ν_Q (rad/µs, spec §3): x carries ν_x = max|λ_p − λ_q| + max|ν|,
-    /// a quotient ⟨x|O|x⟩ twice that and its form's own max|ν|. Work: n² + terms.
-    pub fn bandwidth(&self) -> f64 {
+    /// The counted work of one dense-output point (`state_at`): per element and term the moments' closed form and four
+    /// `COMPLEX`, the exponential's action (counted as its Chebyshev terms of the skip, about ten n² products) and the
+    /// basis change. Used as the cut's fixed work per point (`quadrature::lay`). Work: none counted.
+    pub fn point_work(&self) -> f64 {
+        let n2 = (self.n * self.n) as f64;
+        let terms = self.terms.iter().filter(|t| t.coefficients.iter().any(|c| c.is_some())).count() as f64;
+        terms * n2 * (ELEMENTARY + 10.0 * COMPLEX) + 11.0 * n2 * COMPLEX + self.n as f64 * (ELEMENTARY + COMPLEX)
+    }
+
+    /// The envelope bound of a skip's quotients' bandwidth ν_Q (rad/µs, spec §3), warm-started within the step: the
+    /// components that reach the quotients above round-off are those whose amplitude, with its decay relative to the
+    /// largest over the skip's width w (both ends: the ratio of two exponentials is monotone), stands above u of the
+    /// largest, and every component D's terms couple to them (the closure of D's graph, which is what can feed an empty
+    /// component). `reached` carries the components of the step's earlier skips: the set only grows within the step and
+    /// is never carried across steps. ν_Q is `bandwidth`'s rule on the reached set. Work: n² + n per term's coupling
+    /// scan, 4n `ELEMENTARY`.
+    pub fn envelope(&self, z: &[C64], w: f64, reached: &mut [bool]) -> (f64, Work) {
+        let (n, tau) = (self.n, self.tau);
+        let mut work = 4.0 * ELEMENTARY * n as f64;
+        for end in [0.0, w] {
+            let size: Vec<f64> = (0..n).map(|p| z[p].abs() * (self.lambda[p].im * tau * end).exp()).collect();
+            let largest = size.iter().copied().fold(0.0, f64::max);
+            for p in 0..n {
+                if size[p] > UNIT_ROUNDOFF * largest {
+                    reached[p] = true;
+                }
+            }
+        }
+        // The closure under D's couplings.
+        loop {
+            let mut grew = false;
+            for term in &self.terms {
+                for c in term.coefficients.iter().flatten() {
+                    for p in 0..n {
+                        for q in 0..n {
+                            if reached[p] != reached[q] && (c[(p, q)] != C64::ZERO || c[(q, p)] != C64::ZERO) {
+                                reached[p] = true;
+                                reached[q] = true;
+                                grew = true;
+                            }
+                        }
+                    }
+                    work += (n * n) as f64;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
         let mut spread = 0.0_f64;
-        for p in &self.lambda {
-            for q in &self.lambda {
-                spread = spread.max((*p - *q).abs());
+        for p in (0..n).filter(|&p| reached[p]) {
+            for q in (0..n).filter(|&q| reached[q]) {
+                spread = spread.max((self.lambda[p] - self.lambda[q]).abs());
             }
         }
         let tone = self.terms.iter().map(|t| t.nu.abs()).fold(0.0, f64::max);
-        2.0 * (spread + tone) + tone
+        (2.0 * (spread + tone) + tone, Work(work + (n * n) as f64))
     }
 
     /// The envelope of term `t`'s element (p, q) re-expanded about the skip's start a: (e₀, e₁, e₂) with
     /// e₀ = c₀ + c₁a + c₂a², e₁ = c₁ + 2c₂a, e₂ = c₂.
-    fn envelope(&self, t: usize, p: usize, q: usize, a: f64) -> [C64; 3] {
+    fn expanded(&self, t: usize, p: usize, q: usize, a: f64) -> [C64; 3] {
         let c = |j: usize| self.terms[t].coefficients[j].as_ref().map_or(C64::ZERO, |m| m[(p, q)]);
         let (c0, c1, c2) = (c(0), c(1), c(2));
         [c0 + c1.scale(a) + c2.scale(a * a), c1 + c2.scale(2.0 * a), c2]
@@ -205,7 +251,7 @@ impl Picture {
                     if p == q {
                         continue;
                     }
-                    let e = self.envelope(t, p, q, a);
+                    let e = self.expanded(t, p, q, a);
                     let d = (e[0] + e[1].scale(0.5 * w_s) + e[2].scale(0.25 * w_s * w_s)).abs();
                     if d == 0.0 {
                         continue;
@@ -217,7 +263,7 @@ impl Picture {
                         continue;
                     }
                     let mid = 0.5 * (a + b);
-                    let back = self.envelope(partner, q, p, a);
+                    let back = self.expanded(partner, q, p, a);
                     let dpq = e[0] + e[1].scale(0.5 * w_s) + e[2].scale(0.25 * w_s * w_s);
                     let dqp = back[0] + back[1].scale(mid - a) + back[2].scale((mid - a) * (mid - a));
                     let phases = term.phase * self.terms[partner].phase;
@@ -247,7 +293,7 @@ impl Picture {
             work += ELEMENTARY + COMPLEX;
             for p in 0..n {
                 for q in 0..n {
-                    let e = self.envelope(t, p, q, skip.a);
+                    let e = self.expanded(t, p, q, skip.a);
                     if e.iter().all(|c| *c == C64::ZERO) {
                         continue;
                     }
