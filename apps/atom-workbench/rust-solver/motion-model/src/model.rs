@@ -41,6 +41,8 @@ pub struct Model {
     duration: f64,
     /// The photon classes (the layout's).
     classes: Vec<Class>,
+    /// The beams' unit directions (the purchase's C1, C5).
+    directions: Vec<Vec3>,
     reach: Reach,
     clusters: Vec<Cluster>,
     frame: Floquet,
@@ -328,18 +330,18 @@ impl Model {
         let plan = None;
         let classes = classes_of(&layout);
         let kinematics = Kinematics::of(&scene, reach.kappa_escape);
+        let directions: Vec<Vec3> = scene.light().field.beams().iter().map(|b| {
+            let norm = (b.direction[0].powi(2) + b.direction[1].powi(2) + b.direction[2].powi(2)).sqrt();
+            b.direction.map(|x| x / norm)
+        }).collect();
         let clusters: Vec<Cluster> = atom.clusters.iter().filter(|c| c.states.iter().all(|s| p.states.binary_search(s).is_ok())).cloned().collect();
         let state_frames: Vec<Vec<i64>> = p.states.iter().map(|&s| frame.states[s].clone()).collect();
         let state_waves: Vec<Vec3> = state_frames.iter().map(|theta| frame_wave(&scene, &frame, theta)).collect();
         let id = Arc::new(ModelId(next_model()));
-        Ok((Model { scene, atom, tweezer, p, structure, rs, split, plan, kinematics, account, duration, classes, reach, clusters, frame, state_frames, state_waves, fold, layout, id }, work))
+        Ok((Model { scene, atom, tweezer, p, structure, rs, split, plan, kinematics, account, duration, classes, directions, reach, clusters, frame, state_frames, state_waves, fold, layout, id }, work))
     }
     /// What the tables' purchase and read take of the model (`tables::ModelSide`), handed to `f`.
     fn with_side<R>(&self, f: impl FnOnce(&ModelSide) -> R) -> R {
-        let directions: Vec<Vec3> = self.scene.light().field.beams().iter().map(|b| {
-            let norm = (b.direction[0].powi(2) + b.direction[1].powi(2) + b.direction[2].powi(2)).sqrt();
-            b.direction.map(|x| x / norm)
-        }).collect();
         let point = |r: Vec3, kappa: Vec3| FoldPoint::of(&self.fold, &self.scene, r, kappa, 0.0).0;
         let y = self.structure.dropped_bound.y;
         let factor = |whole: [f64; 2]| {
@@ -350,7 +352,7 @@ impl Model {
             fold: &self.fold,
             layout: &self.layout,
             kinematics: &self.kinematics,
-            directions,
+            directions: &self.directions,
             point: &point,
             tweezer: &self.tweezer,
             scene: &self.scene,
