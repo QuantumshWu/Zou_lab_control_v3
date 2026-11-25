@@ -74,6 +74,14 @@ pub struct SpectralTables {
     pub why: Vec<(usize, String)>,
 }
 
+/// The table read's own working memory, kept by the point fold's scratch (no allocation in the clusters' spectra).
+#[derive(Default)]
+pub(crate) struct ReadScratch {
+    eig: motion_core::EigScratch,
+    out: motion_core::Eig,
+    block: Mat,
+}
+
 /// What a node reads off a block's table at s.
 pub(crate) struct Read {
     pub values: Vec<C64>,
@@ -511,7 +519,7 @@ impl BlockTable {
 
     /// The block's spectrum at s off its table (§7.5, impl-n `BlockTable::fill`). Err where a cluster block's
     /// decomposition fails. Work: counted.
-    pub(crate) fn read(&self, s: f64) -> Result<(Read, Work), String> {
+    pub(crate) fn read(&self, s: f64, scratch: &mut ReadScratch) -> Result<(Read, Work), String> {
         let d = self.d;
         let d2 = d * d;
         let mut work = Work::default();
@@ -547,13 +555,25 @@ impl BlockTable {
             let m = cl.states.len();
             let b = Mat { rows: m, cols: m, data: sums[off..off + m * m].to_vec() };
             off += m * m;
-            let (sp, w) = Spectrum::of_no_kappa(&b).map_err(|e| format!("a cluster block's spectrum ({e:?})"))?;
-            work += w;
-            for i in 0..m {
-                values[cl.at + i] = sp.eig.values[i] + C64::real(cl.centre);
-                for j in 0..m {
-                    u_all[(cl.at + i, cl.at + j)] = sp.eig.right[(i, j)];
-                    ui_all[(cl.at + i, cl.at + j)] = sp.eig.left[(i, j)];
+            // The cluster block's spectrum per connected component of its graph (as `Spectrum::of_no_kappa`), each by
+            // `eig_in` on the caller's scratch (core's, bit for bit `eig_no_kappa`'s, no allocation).
+            let local: Vec<usize> = (0..m).collect();
+            let parts = super::plan::components(&local, &|i, j| i != j && b[(i, j)] != C64::ZERO);
+            work += Work((m * m) as f64);
+            for part in &parts {
+                let k = part.len();
+                scratch.block.rows = k;
+                scratch.block.cols = k;
+                scratch.block.data.clear();
+                scratch.block.data.extend(part.iter().flat_map(|&i| part.iter().map(move |&j| (i, j))).map(|(i, j)| b[(i, j)]));
+                let w = motion_core::eig_in(&scratch.block, motion_core::EigOptions { kappa: false, centre: false }, &mut scratch.eig, &mut scratch.out).map_err(|e| format!("a cluster block's spectrum ({e:?})"))?;
+                work += w;
+                for (kk, &sk) in part.iter().enumerate() {
+                    values[cl.at + sk] = scratch.out.values[kk] + C64::real(cl.centre);
+                    for (ii, &si) in part.iter().enumerate() {
+                        u_all[(cl.at + si, cl.at + sk)] = scratch.out.right[(ii, kk)];
+                        ui_all[(cl.at + sk, cl.at + si)] = scratch.out.left[(kk, ii)];
+                    }
                 }
             }
         }

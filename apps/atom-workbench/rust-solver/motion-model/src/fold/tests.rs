@@ -488,6 +488,24 @@ fn fold_point_pgc3d_time() {
     eat(q_node.deviation[0]);
     eat(q_node.deviation[1]);
     eprintln!("POINT digest {digest:016x}");
+    // The shapes the leg products and W·[x, ∂x] work on (round 12's look against the prototype).
+    for (xi, blk) in q_plan.blocks.iter().enumerate() {
+        let zs: Vec<usize> = (0..q_plan.amplitudes.len()).filter(|&z| q_plan.amplitudes[z].block as usize == xi).collect();
+        let d = blk.states.len();
+        let nc: usize = zs.iter().map(|&z| q_plan.amplitudes[z].columns.len() * q_plan.families[q_plan.amplitudes[z].family as usize].members.max(1) as usize).sum();
+        let ny: usize = zs.iter().map(|&z| q_plan.amplitudes[z].columns.len()).sum();
+        let single: usize = zs.iter().map(|&z| { let f = &q_plan.families[q_plan.amplitudes[z].family as usize]; (0..f.members.max(1)).filter(|&m| f.member.iter().filter(|&&x| x == m).count() == 1).count() * q_plan.amplitudes[z].columns.len() }).sum();
+        let legs: Vec<(usize, Option<u32>, usize)> = q_plan.legs.iter().filter(|w| w.block as usize == xi).map(|w| (w.rows.len(), w.channel, q_plan.families[w.family as usize].rank as usize)).collect();
+        let leg_flops: usize = legs.iter().map(|l| l.0 * d * 4 * ny).sum();
+        let used: usize = q_plan.legs.iter().enumerate().filter(|(_, w)| w.block as usize == xi).map(|(wi, w)| {
+            let mut zs_used: Vec<u32> = q_plan.tables.iter().filter(|t| t.leg == Some(wi as u32) && t.target != crate::fold::TableTarget::Lift).map(|t| t.amplitude).collect();
+            zs_used.sort_unstable();
+            zs_used.dedup();
+            w.rows.len() * d * 4 * zs_used.iter().map(|&z| q_plan.amplitudes[z as usize].columns.len()).sum::<usize>()
+        }).sum();
+        eprintln!("SHAPES block {xi}: X·M on the leg sums' own amplitude sums only {used} cMAC");
+        eprintln!("SHAPES block {xi}: d {d}, (a, m) columns {nc} of which single-atom members {single}, Y columns {ny}; W·[x, ∂x] {} cMAC; M = V·[Y|∂Y] {} cMAC; leg sums {} (rows, channel, rank) {:?}: X·M {} cMAC", d * d * 4 * nc, d * d * 4 * ny, legs.len(), legs, leg_flops);
+    }
     // A snapshot of the node at three points (env MFOLD_SNAPSHOT = a file): written where absent, else compared, the
     // largest difference per class over that class's largest modulus (generator values, gradients, jumps, their
     // gradients) and the deviations printed.
@@ -760,9 +778,10 @@ fn fold_point_table_road_pgc3d() {
     assert!(tables.blocks.iter().all(|b| b.is_some()), "PGC 3D's Q block is tabled");
     {
         let b = tables.blocks[0].as_ref().unwrap();
+        let mut rs = super::spectra::ReadScratch::default();
         let t = std::time::Instant::now();
         for _ in 0..1000 {
-            std::hint::black_box(b.read(0.37).unwrap());
+            std::hint::black_box(b.read(0.37, &mut rs).unwrap());
         }
         eprintln!("TABLE read {:.1} us", t.elapsed().as_secs_f64() * 1e3);
         let m = 7;
