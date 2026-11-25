@@ -33,13 +33,15 @@ pub struct Making {
 /// another ([S·n²] per axis), made once per node where `Making::probes`:
 /// - `force[a]` = F_tot,a = −∂_aH_eff − (i/2)Σ_c (L_c†∂_aL_c − ∂_aL_c†L_c), the force probe with the channels' gradients
 ///   (the Lindbladian's adjoint on p = −i∂: F = −∂H the force, the channels' part the absorbed momentum; 17 §2.3);
-/// - `emission[ab]` = Σ_c k_c²·⟨n_a n_b⟩_c·L_c†L_c (1/µm²/µs): the emitted recoil by the class's wave number and its
+/// - `emission[ab]` = ½Σ_c k_c²·⟨n_a n_b⟩_c·L_c†L_c (1/µm²/µs): the emitted recoil by the class's wave number and its
 ///   axis's dipole pattern (`NodeLayout::patterns`);
-/// - `gradient[ab]` = ½Σ_c sym(∂_aL_c†∂_bL_c) = ¼Σ_c (∂_aL_c†∂_bL_c + ∂_bL_c†∂_aL_c): the absorbed recoil, the channels'
-///   gradients' second moment (∂L_c holds the absorbed light's wave vector).
+/// - `gradient[ab]` = ½Σ_c sym(∂_aL_c†∂_bL_c) = ¼Σ_c (∂_aL_c†∂_bL_c + ∂_bL_c†∂_aL_c): the absorbed recoil, from the
+///   channels' gradients (∂L_c holds the absorbed light's wave vector).
 ///
-/// Both are symmetric 3 × 3 tensors on the lab axes, six parts each in the order xx, yy, zz, xy, xz, yz (`tensor_index`).
-/// D_loc,ab = emission[ab] + gradient[ab] (`diffusion`); the step reads `gradient` alone (its jumps carry the emitted
+/// Both are diffusion coefficients D, half the momentum's second-moment rate (that rate is 2D): one photon emitted at
+/// rate Γ adds Γk² to the second moment, Γk²/2 to emission's trace. Both are symmetric 3 × 3 tensors on the lab axes,
+/// six parts each in the order xx, yy, zz, xy, xz, yz (`tensor_index`). D_loc,ab = emission[ab] + gradient[ab]
+/// (`diffusion`); the step reads `gradient` alone (its jumps carry the emitted
 /// recoil), the selection the diagonal of the sum. The explicit model's K_f is the step's. Each product of two
 /// components lands on the slot of their decay pair.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -325,7 +327,7 @@ impl Node {
                             self.probes.force[a][at] += x.conj() * gy[a] - gx[a].conj() * y;
                         }
                         for (k, &(a, b)) in PAIRS.iter().enumerate() {
-                            self.probes.emission[k][at] += xy * (k2 * pattern[a][b]);
+                            self.probes.emission[k][at] += xy * (0.5 * k2 * pattern[a][b]);
                             self.probes.gradient[k][at] += (gx[a].conj() * gy[b] + gx[b].conj() * gy[a]) * 0.25;
                         }
                         count += 24;
@@ -560,7 +562,7 @@ mod probe_tests {
     use super::*;
 
     /// The probes equal their definitions summed component pair by component pair: F_tot = −∂H − (i/2)Σ(L†∂L − ∂L†L),
-    /// D_loc = Σ k²⟨n_a²⟩L†L + ½Σ∂L†∂L on the pairs' slots; none without `Making::probes`.
+    /// D_loc = ½Σ k²⟨n_a n_b⟩L†L + ½Σ sym(∂L†∂L) on the pairs' slots; none without `Making::probes`.
     #[test]
     fn flat_node_probes_by_definition() {
         let rest = Beat { coordinates: vec![0], value: 0.0 };
@@ -611,7 +613,7 @@ mod probe_tests {
                 for a in 0..3 {
                     for b in 0..3 {
                         let k = tensor_index(a, b);
-                        let em = prod(&lm, &lm, i, j) * (64.0 * pattern[a][b]);
+                        let em = prod(&lm, &lm, i, j) * (32.0 * pattern[a][b]);
                         let gr = (prod(&dms[a], &dms[b], i, j) + prod(&dms[b], &dms[a], i, j)) * 0.25;
                         assert!((probes.emission[k][i * 2 + j] - em).abs() <= 1e-12, "emission ({a},{b}) ({i},{j})");
                         assert!((probes.gradient[k][i * 2 + j] - gr).abs() <= 1e-14, "gradient ({a},{b}) ({i},{j})");
@@ -624,5 +626,36 @@ mod probe_tests {
         }
         node.start([0.0; 3], [0.0; 3], 0.0, Making::default());
         assert!(node.probes().is_none());
+    }
+
+    /// One cycling transition e → g at rate Γ, its σ dipole pattern (⟨n n⟩ = diag(3/10, 3/10, 2/5), trace one): on ρ = |e⟩⟨e|
+    /// emission's diagonal sums to Γk²/2, the diffusion coefficient of one emitted photon's recoil (its variance ħ²k² a
+    /// photon, the second-moment rate Γk² = 2D).
+    #[test]
+    fn flat_node_emission_is_half_the_recoil_rate() {
+        let (gamma, k) = (2.0 * std::f64::consts::PI * 6.07, 8.05);
+        let rest = Beat { coordinates: vec![0], value: 0.0 };
+        let component = ComponentLayout { axis: 0, slot: 0, reference: 0, start: 0, end: 1, entries: vec![(0, 1)] };
+        let classes = vec![ClassLayout { class: Class { wave_number: k, spread: 0.0, absorbed: 0.0 }, components: vec![component] }];
+        let layout = Arc::new(NodeLayout {
+            n: 2,
+            beats: vec![rest],
+            classes,
+            jump_len: 1,
+            decay_pairs: vec![DecayPair { left: (0, 0), right: (0, 0), slot: Some(0) }],
+            n_q: 0,
+            patterns: vec![[[0.3, 0.0, 0.0], [0.0, 0.3, 0.0], [0.0, 0.0, 0.4]]],
+            clears: (0..16).collect(),
+        });
+        let mut node = Node::template(&layout);
+        node.start([0.0; 3], [0.0; 3], 0.0, Making { lift: false, probes: true });
+        node.jump[0] = C64::real(gamma.sqrt());
+        node.finish_decay();
+        let probes = node.probes().expect("made with probes");
+        // ρ = |e⟩⟨e|: Tr(ρX) = X_ee, e the state 1.
+        let trace: f64 = (0..3).map(|a| probes.emission[tensor_index(a, a)][3].re).sum();
+        let want = gamma * k * k / 2.0;
+        assert!((trace - want).abs() <= 1e-13 * want, "{trace} against Γk²/2 = {want}");
+        assert!((node.decay(0)[3].re - gamma).abs() <= 1e-13 * gamma, "Γ itself");
     }
 }
