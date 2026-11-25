@@ -108,7 +108,7 @@ fn memory(node: &Node) -> f64 {
     let generator = Mat { rows: n, cols: n, data: node.generator(0).to_vec() };
     let all: Vec<usize> = (0..n).collect();
     let Ok((eig, _)) = decompose(&generator, &[all]) else { return f64::INFINITY };
-    let Ok((sector, _)) = riccati::Sector::of(node, &eig) else { return f64::INFINITY };
+    let Ok((sector, _)) = riccati::Sector::of(node, &eig, node.t) else { return f64::INFINITY };
     let slow: Vec<usize> = (0..sector.dimension).filter(|&i| sector.ground_like[i]).collect();
     match riccati::fold(&sector, &slow) {
         Ok((fold, _)) => paths::memory(&fold).0,
