@@ -187,7 +187,7 @@ pub(super) fn norm2_up(m: &Mat) -> (Up, Work, usize) {
 /// The strict upper bound of κ₂(V) = ‖V‖₂‖V⁻¹‖₂ from V and its LU inverse Ŵ (both n × n), and the two power
 /// iterations' steps (spec §3.3a). ∞ where ‖ŴV − I‖₂'s bound reaches 1. Work: three n³ `COMPLEX` products, the moduli
 /// and the steps.
-pub(super) fn kappa2_up(v: &Mat, w: &Mat) -> (f64, Work, [usize; 2]) {
+pub(super) fn kappa2_steps(v: &Mat, w: &Mat) -> (f64, Work, [usize; 2]) {
     let n = v.rows;
     let (vn, mut work, sv) = norm2_up(v);
     let (wn, wk, sw) = norm2_up(w);

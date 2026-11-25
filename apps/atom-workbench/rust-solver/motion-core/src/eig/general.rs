@@ -189,7 +189,7 @@ pub fn eig_in(a: &Mat, options: EigOptions, scratch: &mut EigScratch, out: &mut 
     }
     out.kappa2 = f64::NAN;
     if options.kappa {
-        let (kappa, w, _) = super::kappa::kappa2_up(&out.right, &out.left);
+        let (kappa, w, _) = super::kappa::kappa2_steps(&out.right, &out.left);
         work += w;
         out.kappa2 = kappa;
     }
