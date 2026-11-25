@@ -146,6 +146,22 @@ mod on_a_scene {
             let o = trajectory(0).run(candidate, TAU, &stops(), &Reads { windows: Vec::new() });
             Ok((o.work.0 / RUN, o.work))
         }
+        fn first_rung_cost(&mut self, candidate: &Model) -> Result<(f64, Work), String> {
+            self.scout_cost(candidate)
+        }
+    }
+    /// The replays with a first-rung price of nothing (the tests' way to have every nominee's least W stand below).
+    struct Free<'a>(Replays<'a>);
+    impl Walks for Free<'_> {
+        fn state_at(&self, run: &(Trajectory, Outcome), t: f64) -> Result<WalkState, String> {
+            self.0.state_at(run, t)
+        }
+        fn scout_cost(&mut self, candidate: &Model) -> Result<(f64, Work), String> {
+            self.0.scout_cost(candidate)
+        }
+        fn first_rung_cost(&mut self, _: &Model) -> Result<(f64, Work), String> {
+            Ok((0.0, Work::default()))
+        }
     }
     struct NoTopUp;
     impl TopUp for NoTopUp {
@@ -235,7 +251,8 @@ mod on_a_scene {
         let failing = |p: &Retained| if *p == g_p || *p == top { real(p) } else { Err("no model for this P (test)".to_string()) };
         let floors = Floors { t_sc: 0.0, half_width: 0.5 };
         let mut s = scouted(&g, runs.clone());
-        let (choice, _) = select(&mut s, &chain, &[], &failing, &mut NoTopUp, &mut Replays { model: &g }, &floors).unwrap();
+        // A first-rung price of nothing: every nominee's least W stands below the least found, so each is built.
+        let (choice, _) = select(&mut s, &chain, &[], &failing, &mut NoTopUp, &mut Free(Replays { model: &g }), &floors).unwrap();
         assert_eq!(choice.p, g_p, "G still chosen");
         assert!(!choice.failures.is_empty(), "the failed builds are recorded");
         for (p, reason) in &choice.failures {
@@ -248,4 +265,13 @@ mod on_a_scene {
         let mut s = scouted(&g, runs);
         assert!(select(&mut s, &chain, &[], &none, &mut NoTopUp, &mut Replays { model: &g }, &floors).is_err());
     }
+}
+
+#[test]
+fn the_least_w_is_the_no_error_need_at_the_first_rung_with_the_overhead() {
+    // z² = 4 trajectories' measure at price 2 over 10 µs, and 1.5 × (11 × 8) + 1.5 × 11 runs at that price.
+    let w = least_w(2.0, 10.0, 11);
+    assert!((w - (4.0 * 20.0 + 1.5 * 88.0 * 20.0 + 1.5 * 11.0 * 20.0)).abs() < 1e-9, "{w}");
+    // A dearer price a µs never lowers it (the premise's monotone order).
+    assert!(least_w(3.0, 10.0, 11) > w);
 }

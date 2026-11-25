@@ -11,6 +11,7 @@ use super::frame::{slow, Base};
 use super::lab;
 use super::Path;
 use crate::landing::Landing;
+use motion_model::riccati;
 use motion_core::units::SEED;
 use motion_core::{Mat, Purpose, Stream, Vec3, Work, C64};
 
@@ -60,8 +61,13 @@ fn at(walk: &Walk<'_>, node: (f64, Vec3, Vec3), rho: &Mat) -> (Option<(f64, f64,
     for x in landed.data.iter_mut() {
         *x = x.scale(1.0 / rate);
     }
-    let Some(full) = s.fold.full.as_ref() else { return (None, work) };
-    let Ok((l, w)) = Landing::at(&b.sector, full, &landed) else { return (None, work) };
+    let Some(mut full) = s.fold.full else { return (None, work) };
+    // The landing reads the fast fibre: the dual made here (PLAN_FINAL §3.7 落点).
+    match riccati::dual(&mut full) {
+        Ok(w) => work += w,
+        Err(_) => return (None, work),
+    }
+    let Ok((l, w)) = Landing::at(&b.sector, &full, &landed) else { return (None, work) };
     (Some((l.excess, l.error, kicks)), work + w)
 }
 

@@ -65,14 +65,3 @@ pub(crate) fn sum(a: &Mat, b: &Mat) -> Mat {
 pub(crate) fn column(v: &[C64]) -> Mat {
     Mat { rows: v.len(), cols: 1, data: v.to_vec() }
 }
-
-/// The largest modulus of a matrix's elements (a norm for the relative changes of the graphs). Work: per element
-/// 3 + `DIVISION`.
-pub(crate) fn max_abs(m: &Mat) -> f64 {
-    m.data.iter().map(|x| x.abs()).fold(0.0, f64::max)
-}
-
-/// ‖v‖₁. Work: per element 3 + `DIVISION`.
-pub(crate) fn norm1(v: &[C64]) -> f64 {
-    v.iter().map(|x| x.abs()).sum()
-}
