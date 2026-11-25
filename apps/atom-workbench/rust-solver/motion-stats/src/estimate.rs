@@ -25,8 +25,9 @@
 //! 1 − (1 − p)^{1/m} for m looks; evidence by the SE's lower end s·√(ν/q), q the χ²_ν quantile at the Šidák tail
 //! (`Spread::interval_low`); the unseen share by Wilson's far end, z²/(N + z²) at n = 0 -- the one way it is written.
 
-use motion_core::units::UNIT_ROUNDOFF;
-use motion_core::{Vec3, Work};
+use motion_core::units::{KT_PER_UK, UNIT_ROUNDOFF};
+use motion_core::{gamma_upper, Vec3, Work, DIVISION};
+use std::f64::consts::PI;
 
 /// Whether a trajectory has a result at an output (spec §2.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,88 +144,433 @@ pub struct Distributions {
     pub probabilities: Vec<Vec<f64>>,
 }
 
-/// Every output at one time (spec §2.1).
+//// Every output at one time (spec §2.1).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Outputs {
     pub t: f64,
+    /// The loss L; where no trajectory is counted, 0 with no SE and no group (the uncounted share is then 1).
     pub loss: Estimate,
-    /// The shown rows P_s (32).
+    /// The shown rows P_s (32), as the loss where none is counted.
     pub rows: Vec<Estimate>,
     /// T_a (µK) per lab axis, none with fewer than two held atoms.
     pub temperature: [Option<Estimate>; 3],
     pub temperature_total: Option<Estimate>,
-    /// v̄_a (µm/µs = m/s).
+    /// v̄_a (µm/µs = m/s), none with fewer than two held atoms.
     pub velocity: [Option<Estimate>; 3],
-    /// ā_a (µm/µs²), none at t = 0.
+    /// ā_a (µm/µs²), none at t = 0 (no window) and with fewer than two held atoms.
     pub push: [Option<Estimate>; 3],
-    /// n̄_a.
+    /// n̄_a, none without a held atom.
     pub occupation: [Option<f64>; 3],
+    /// The cloud's path on each axis's window, √((ħ/m)·Σ_ℓ (2ℓ + 1)·c̄_ℓ²) (√(rad/µs)), c̄_ℓ the held atoms' mean
+    /// Legendre coefficients (c̄₀ the mean ⟨κ⟩): the ‖x̄_P‖ that `Estimate::moved` takes; none without a held atom.
+    pub path: [Option<f64>; 3],
     /// The uncounted share u (booked whole on the probabilities).
     pub uncounted: f64,
 }
 
+/// One axis's sums over held atoms: Σ⟨κ²⟩, per degree ℓ Σc_ℓ and Σc_ℓ², Σ of the pushes and the atoms with a
+/// window (the push's count).
+#[derive(Clone, Debug, PartialEq, Default)]
+struct AxisSum {
+    mean_square: f64,
+    c: Vec<f64>,
+    c_squared: Vec<f64>,
+    push: f64,
+    pushed: f64,
+}
+
+/// One group's (or the whole run's, or the run less a group's) sums at one output.
+#[derive(Clone, Debug, PartialEq)]
+struct Sums {
+    counted: f64,
+    held: f64,
+    uncounted: f64,
+    rows: Vec<f64>,
+    axes: [AxisSum; 3],
+}
+
+/// A window's Legendre coefficients c_ℓ = (1/2h)∫κ·P_ℓ((t − c)/h) dt, ℓ = 0..=p, from its values (spec §2.1): with
+/// y = t − o, P_ℓ((t − c)/h) = P_ℓ(αy + β), α = 1/h, β = (o − c)/h, its coefficients T_ℓj in y by Bonnet's
+/// recurrence P_{ℓ+1} = ((2ℓ + 1)(αy + β)P_ℓ − ℓP_{ℓ−1})/(ℓ + 1), so c_ℓ = Σ_j T_ℓj·M_j/2h. With its work.
+fn legendre(w: &AxisWindow) -> (Vec<f64>, f64) {
+    let p = w.moments.len().saturating_sub(1);
+    let h = 0.5 * w.one;
+    let (alpha, beta) = (1.0 / h, (w.origin - (w.lower + h)) / h);
+    let mut c = Vec::with_capacity(p + 1);
+    let (mut before, mut now) = (vec![0.0; p + 2], vec![0.0; p + 2]);
+    now[0] = 1.0;
+    let mut work = 2.0 * DIVISION + 3.0;
+    for l in 0..=p {
+        c.push((0..=l).map(|j| now[j] * w.moments[j]).sum::<f64>() / w.one);
+        let mut next = vec![0.0; p + 2];
+        for j in 0..=(l + 1).min(p + 1) {
+            let times = beta * now[j] + if j > 0 { alpha * now[j - 1] } else { 0.0 };
+            next[j] = ((2 * l + 1) as f64 * times - l as f64 * before[j]) / (l + 1) as f64;
+        }
+        work += (l + 1) as f64 + DIVISION + 5.0 * (l + 2) as f64;
+        before = std::mem::replace(&mut now, next);
+    }
+    (c, work)
+}
+
+impl Sums {
+    fn zero(rows: usize) -> Sums {
+        Sums { counted: 0.0, held: 0.0, uncounted: 0.0, rows: vec![0.0; rows], axes: Default::default() }
+    }
+    /// One observation added; its work.
+    fn add(&mut self, o: &Observation) -> f64 {
+        match o.status {
+            Status::Uncounted => {
+                self.uncounted += 1.0;
+                return 1.0;
+            }
+            Status::Lost => {
+                self.counted += 1.0;
+                return 1.0;
+            }
+            Status::Held => {}
+        }
+        self.counted += 1.0;
+        self.held += 1.0;
+        for (s, r) in self.rows.iter_mut().zip(&o.rows) {
+            *s += r;
+        }
+        let mut work = 2.0 + self.rows.len() as f64;
+        for (a, sum) in self.axes.iter_mut().enumerate() {
+            let (mean_square, c, push) = match &o.windows[a] {
+                Some(w) => {
+                    let (c, w_work) = legendre(w);
+                    // κ(1) − κ(−1) = 2Σ_{ℓ odd}(2ℓ + 1)c_ℓ, over the window's length 2h.
+                    let ends: f64 = c.iter().enumerate().filter(|(l, _)| l % 2 == 1).map(|(l, &x)| (2 * l + 1) as f64 * x).sum();
+                    work += w_work + c.len() as f64 + 2.0 * DIVISION;
+                    (w.kappa2 / w.one, c, Some(2.0 * ends / w.one))
+                }
+                None => (o.kappa[a] * o.kappa[a], vec![o.kappa[a]], None),
+            };
+            if sum.c.len() < c.len() {
+                sum.c.resize(c.len(), 0.0);
+                sum.c_squared.resize(c.len(), 0.0);
+            }
+            sum.mean_square += mean_square;
+            for (l, x) in c.iter().enumerate() {
+                sum.c[l] += x;
+                sum.c_squared[l] += x * x;
+            }
+            if let Some(push) = push {
+                sum.push += push;
+                sum.pushed += 1.0;
+            }
+            work += 2.0 * c.len() as f64 + 4.0;
+        }
+        work
+    }
+    /// These sums plus `sign` times another's; the work.
+    fn combine(&mut self, o: &Sums, sign: f64) -> f64 {
+        self.counted += sign * o.counted;
+        self.held += sign * o.held;
+        self.uncounted += sign * o.uncounted;
+        for (x, y) in self.rows.iter_mut().zip(&o.rows) {
+            *x += sign * y;
+        }
+        let mut work = 3.0 + self.rows.len() as f64;
+        for (x, y) in self.axes.iter_mut().zip(&o.axes) {
+            if x.c.len() < y.c.len() {
+                x.c.resize(y.c.len(), 0.0);
+                x.c_squared.resize(y.c.len(), 0.0);
+            }
+            x.mean_square += sign * y.mean_square;
+            x.push += sign * y.push;
+            x.pushed += sign * y.pushed;
+            for (l, (c, c2)) in y.c.iter().zip(&y.c_squared).enumerate() {
+                x.c[l] += sign * c;
+                x.c_squared[l] += sign * c2;
+            }
+            work += 3.0 + 2.0 * y.c.len() as f64;
+        }
+        work
+    }
+    fn loss(&self) -> Option<f64> {
+        (self.counted > 0.0).then(|| 1.0 - self.held / self.counted)
+    }
+    fn row(&self, s: usize) -> Option<f64> {
+        (self.counted > 0.0).then(|| self.rows[s] / self.counted)
+    }
+    /// T_a (µK): (ħ/m)/(k_B/ħ)·(mean⟨κ²⟩ − Σ_ℓ (2ℓ + 1)·U_ℓ), U_ℓ the U statistic of (E c_ℓ)². Exactly ≥ 0 (Bessel's
+    /// inequality per atom, Σ_ℓ (2ℓ + 1)c_ℓ² ≤ ⟨κ²⟩, and (Σx)² ≤ nΣx²); a round-off below zero reads 0.
+    fn temperature(&self, a: usize, hbar_over_mass: f64) -> Option<f64> {
+        let n = self.held;
+        (n >= 2.0).then(|| {
+            let x = &self.axes[a];
+            let path: f64 = (0..x.c.len()).map(|l| (2 * l + 1) as f64 * u_statistic(x.c[l], x.c_squared[l], n as usize)).sum();
+            ((x.mean_square / n - path) * hbar_over_mass / KT_PER_UK).max(0.0)
+        })
+    }
+    fn temperature_total(&self, hbar_over_mass: f64) -> Option<f64> {
+        let t: Option<Vec<f64>> = (0..3).map(|a| self.temperature(a, hbar_over_mass)).collect();
+        t.map(|t| t.iter().sum::<f64>() / 3.0)
+    }
+    fn velocity(&self, a: usize, hbar_over_mass: f64) -> Option<f64> {
+        (self.held >= 2.0).then(|| hbar_over_mass * self.axes[a].c.first().copied().unwrap_or(0.0) / self.held)
+    }
+    fn push(&self, a: usize, hbar_over_mass: f64) -> Option<f64> {
+        let x = &self.axes[a];
+        (self.held >= 2.0 && x.pushed >= 2.0).then(|| hbar_over_mass * x.push / x.pushed)
+    }
+}
+
+/// An estimate of `f` over the sums, jackknifed over the groups left out (spec §3): its value on all, its SE where
+/// at least two groups read it (`reading`) and every group left out leaves it defined; none where all leave it
+/// undefined.
+fn jackknifed(all: &Sums, leaves: &[Sums], reading: usize, f: impl Fn(&Sums) -> Option<f64>) -> Option<Estimate> {
+    let value = f(all)?;
+    let left: Option<Vec<f64>> = leaves.iter().map(&f).collect();
+    let se = left.filter(|l| reading >= 2 && l.len() >= 2).map(|l| jackknife(&l));
+    Some(Estimate { value, se, groups: reading })
+}
+
 /// Every output at one time from the observations (spec §2.1–§2.2). Owner: "各输出的估计". Precondition: one
-/// observation per trajectory, `groups` the groups read. Guarantee: the estimators above, jackknifed per quantity;
-/// T ≥ 0 by the U statistic. Work: per observation a fixed count per row and per Legendre degree, and the jackknife's
-/// g passes.
+/// observation per trajectory, each `group` < `groups`; a held atom's windows with `one` > 0. Guarantee: the
+/// estimators of the module documentation, each jackknifed by deleting a group (the sums of all less the group's);
+/// the probabilities over the counted trajectories, the motion over the held atoms; T ≥ 0 by the U statistic; the
+/// groups that read a probability are those with a counted trajectory, a motion's those with a held atom. The sums
+/// are taken in the observations' order and then the groups', so the result is bit-for-bit the same for the same
+/// input. Work: per observation its rows, per window its Legendre recurrence (about (p + 1)(p + 2)/2 multiply-adds
+/// and a few per degree), per group left out its sums' difference and the quantities' evaluations.
 pub fn estimate(t: f64, observations: &[Observation], groups: usize, context: &Context) -> (Outputs, Work) {
-    todo!()
+    let rows = observations.iter().find(|o| o.status == Status::Held).map_or(0, |o| o.rows.len());
+    let hm = context.hbar_over_mass;
+    let mut per_group = vec![Sums::zero(rows); groups];
+    let mut work = 0.0;
+    for o in observations {
+        assert!(o.group < groups, "an observation's group is among the groups read");
+        work += per_group[o.group].add(o);
+    }
+    let mut all = Sums::zero(rows);
+    for g in &per_group {
+        work += all.combine(g, 1.0);
+    }
+    let leaves: Vec<Sums> = per_group
+        .iter()
+        .map(|g| {
+            let mut s = all.clone();
+            work += s.combine(g, -1.0);
+            s
+        })
+        .collect();
+    let counting = per_group.iter().filter(|g| g.counted > 0.0).count();
+    let holding = per_group.iter().filter(|g| g.held > 0.0).count();
+    let none = Estimate { value: 0.0, se: None, groups: 0 };
+    // Each quantity evaluated on all and on each group left out, and its jackknife.
+    let degrees: f64 = all.axes.iter().map(|x| x.c.len() as f64).sum();
+    let per_evaluation = 2.0 * (1.0 + rows as f64) + 6.0 * degrees + 40.0;
+    work += (leaves.len() as f64 + 1.0) * per_evaluation + 3.0 * leaves.len() as f64 * (rows as f64 + 14.0);
+    let outputs = Outputs {
+        t,
+        loss: jackknifed(&all, &leaves, counting, Sums::loss).unwrap_or(none),
+        rows: (0..rows).map(|s| jackknifed(&all, &leaves, counting, |x| x.row(s)).unwrap_or(none)).collect(),
+        temperature: std::array::from_fn(|a| jackknifed(&all, &leaves, holding, |x| x.temperature(a, hm))),
+        temperature_total: jackknifed(&all, &leaves, holding, |x| x.temperature_total(hm)),
+        velocity: std::array::from_fn(|a| jackknifed(&all, &leaves, holding, |x| x.velocity(a, hm))),
+        push: std::array::from_fn(|a| jackknifed(&all, &leaves, holding, |x| x.push(a, hm))),
+        occupation: std::array::from_fn(|a| {
+            let w = context.trap_frequencies[a];
+            (all.held > 0.0 && w > 0.0).then(|| hm * all.axes[a].mean_square / all.held / w - 0.5)
+        }),
+        path: std::array::from_fn(|a| {
+            let x = &all.axes[a];
+            (all.held > 0.0).then(|| {
+                let square: f64 = x.c.iter().enumerate().map(|(l, c)| (2 * l + 1) as f64 * (c / all.held).powi(2)).sum();
+                (hm * square).sqrt()
+            })
+        }),
+        uncounted: {
+            let total = all.counted + all.uncounted;
+            if total > 0.0 {
+                all.uncounted / total
+            } else {
+                1.0
+            }
+        },
+    };
+    (outputs, Work(work))
 }
 
 /// The delete-a-group jackknife's SE from the g leave-one-group-out estimates θ_(−i) (spec §3). Precondition: g ≥ 2.
 /// Guarantee: SE² = ((g − 1)/g)·Σ(θ_(−i) − θ̄)². Work: 3g.
 pub fn jackknife(leave_one_out: &[f64]) -> f64 {
-    todo!()
+    let g = leave_one_out.len() as f64;
+    let mean = leave_one_out.iter().sum::<f64>() / g;
+    ((g - 1.0) / g * leave_one_out.iter().map(|x| (x - mean) * (x - mean)).sum::<f64>()).sqrt()
 }
 
 /// The U statistic ((Σx)² − Σx²)/(n(n − 1)) of (E x)² (spec §2.2). Precondition: n ≥ 2. Guarantee: unbiased.
 /// Work: 4 + `DIVISION`.
 pub fn u_statistic(sum: f64, sum_of_squares: f64, n: usize) -> f64 {
-    todo!()
+    let n = n as f64;
+    (sum * sum - sum_of_squares) / (n * (n - 1.0))
 }
 
-/// Student t's quantile at the upper tail `tail` with ν degrees of freedom (spec §3). Guarantee: to a few u (by the
-/// incomplete beta through `motion_core::gamma_*` and Newton). Work: counted per iteration.
+/// The normal's two-sided tail P(|N| > z) = erfc(z/√2) = Q(½, z²/2), the regularized upper incomplete gamma
+/// (`motion_core::gamma_upper`) (spec §3: the family's tail at the confidence z). Work: `gamma_upper`'s.
+pub fn normal_tail(z: f64) -> (f64, Work) {
+    gamma_upper(0.5, 0.5 * z * z)
+}
+
+/// Student's t at ν whole degrees of freedom: its two-sided tail P(|t| > q) = 1 − A(q|ν), A by the finite sums of
+/// Abramowitz & Stegun 26.7.3–4 in θ = atan(q/√ν) -- exact, no series to truncate.
+fn student_two_sided(q: f64, nu: u64) -> f64 {
+    let theta = (q / (nu as f64).sqrt()).atan();
+    let (s, c) = theta.sin_cos();
+    let c2 = c * c;
+    let a = if nu % 2 == 1 {
+        let (mut term, mut sum, mut k) = (c, if nu > 1 { c } else { 0.0 }, 1);
+        while 2 * k + 1 < nu {
+            term *= c2 * (2 * k) as f64 / (2 * k + 1) as f64;
+            sum += term;
+            k += 1;
+        }
+        2.0 / PI * (theta + s * sum)
+    } else {
+        let (mut term, mut sum, mut k) = (1.0, 1.0, 1);
+        while 2 * k < nu {
+            term *= c2 * (2 * k - 1) as f64 / (2 * k) as f64;
+            sum += term;
+            k += 1;
+        }
+        s * sum
+    };
+    1.0 - a
+}
+
+/// The q ≥ 0 at which a decreasing upper tail `beyond` meets `tail`: doubling from `start`, then bisection to the
+/// last bit.
+fn bisect(beyond: impl Fn(f64) -> f64, tail: f64, start: f64) -> f64 {
+    let (mut low, mut high) = (0.0, start);
+    while beyond(high) > tail {
+        low = high;
+        high *= 2.0;
+    }
+    loop {
+        let m = 0.5 * (low + high);
+        if !(m > low && m < high) {
+            return high;
+        }
+        if beyond(m) > tail {
+            low = m;
+        } else {
+            high = m;
+        }
+    }
+}
+
+thread_local! {
+    /// The quantiles met so far, by (kind, ν, tail) bits: a pure function of them, so the cache changes no result.
+    static QUANTILES: std::cell::RefCell<std::collections::HashMap<(u8, u64, u64), f64>> = Default::default();
+}
+
+/// A quantile from the thread's cache, or `f`'s.
+fn cached(kind: u8, nu: f64, tail: f64, f: impl FnOnce() -> f64) -> f64 {
+    let key = (kind, nu.to_bits(), tail.to_bits());
+    if let Some(q) = QUANTILES.with(|k| k.borrow().get(&key).copied()) {
+        return q;
+    }
+    let q = f();
+    QUANTILES.with(|k| k.borrow_mut().insert(key, q));
+    q
+}
+
+/// Student t's quantile at the upper tail `tail`, P(t_ν > q) = tail, with ν degrees of freedom (spec §3); ν = ∞ is
+/// the normal. Precondition: ν a whole number ≥ 1 or ∞ (groups − 1); 0 < tail < 1. Guarantee: to the last bit of a
+/// bisection on the exact tail (A&S 26.7.3–4 at whole ν, the normal's through `gamma_upper`); q < 0 for a tail above
+/// ½ by the symmetry. Work: none counted (a constant of the statistics, cached per thread).
 pub fn student_t_quantile(nu: f64, tail: f64) -> f64 {
-    todo!()
+    assert!(tail > 0.0 && tail < 1.0, "a tail in (0, 1)");
+    if tail > 0.5 {
+        return -student_t_quantile(nu, 1.0 - tail);
+    }
+    if tail == 0.5 {
+        return 0.0;
+    }
+    cached(0, nu, tail, || {
+        if nu == f64::INFINITY {
+            bisect(|q| 0.5 * normal_tail(q).0, tail, 1.0)
+        } else {
+            assert!(nu >= 1.0 && nu.fract() == 0.0, "whole degrees of freedom");
+            bisect(|q| 0.5 * student_two_sided(q, nu as u64), tail, 1.0)
+        }
+    })
 }
 
-/// The χ²_ν quantile at the lower tail `tail` (spec §3), by Newton on `motion_core::gamma_lower`. Work: per iteration.
+/// The χ²_ν quantile at the upper tail `tail`, P(χ²_ν > q) = Q(ν/2, q/2) = tail (spec §3), by bisection on
+/// `motion_core::gamma_upper` to the last bit. Precondition: ν > 0, 0 < tail < 1. Work: none counted (cached per
+/// thread).
 pub fn chi_square_quantile(nu: f64, tail: f64) -> f64 {
-    todo!()
+    assert!(tail > 0.0 && tail < 1.0 && nu > 0.0, "a tail in (0, 1) and ν > 0");
+    cached(1, nu, tail, || bisect(|q| gamma_upper(0.5 * nu, 0.5 * q).0, tail, nu + 1.0))
 }
 
-/// Šidák's per-look tail 1 − (1 − p)^{1/m} for m looks at the family tail p (spec §3). Work: 2 `ELEMENTARY`.
+/// Šidák's per-look tail 1 − (1 − p)^{1/m} for m looks at the family tail p (spec §3), as −expm1(ln1p(−p)/m): to
+/// round-off however small p is. Precondition: m ≥ 1. Work: 2 `ELEMENTARY`.
 pub fn sidak(p: f64, m: usize) -> f64 {
-    todo!()
+    -((-p).ln_1p() / m as f64).exp_m1()
 }
 
-/// The unseen share (spec §3): Wilson's far end of n hits in N independent draws at z; z²/(N + z²) at n = 0. The one
-/// way it is written. Work: a few + `DIVISION`.
+/// The unseen share (spec §3): Wilson's far end of n hits in N independent draws at z,
+/// (n + z²/2 + z·√(n(N − n)/N + z²/4))/(N + z²); z²/(N + z²) at n = 0. The one way it is written. Work: a few +
+/// `DIVISION`.
 pub fn unseen(hits: u64, draws: u64, z: f64) -> f64 {
-    todo!()
+    let (n, total) = (hits as f64, draws as f64);
+    let spread = if draws != 0 { n * (total - n) / total } else { 0.0 };
+    (n + 0.5 * z * z + z * (spread + 0.25 * z * z).sqrt()) / (total + z * z)
 }
 
 impl Estimate {
-    /// The half width of its interval at the two-sided tail `tail` with m looks (Student t, Šidák), none without an
-    /// SE (spec §3). Work: `student_t_quantile` + 1.
+    /// The half width of its interval at the two-sided tail `tail` with m looks: Student t at ν = groups − 1 and the
+    /// Šidák tail, times the SE; none without an SE or with fewer than two groups (spec §3). Work:
+    /// `student_t_quantile` + 1.
     pub fn interval(&self, tail: f64, looks: usize) -> Option<f64> {
-        todo!()
+        let se = self.se?;
+        if self.groups < 2 {
+            return None;
+        }
+        if se == 0.0 {
+            return Some(0.0);
+        }
+        Some(student_t_quantile((self.groups - 1) as f64, 0.5 * sidak(tail, looks)) * se)
     }
 
     /// The share-move bound on T (spec §2.3; owner "份额移动界", its one implementation): a share w of the held
     /// atoms moved anywhere in the bound set moves k_B·T by at most w·(a + max(‖x̄_P‖, min(a, ‖x̄_P‖ + 2aw)))²,
     /// a = √(2K_max). Inputs: w; K_max the bound set's largest kinetic energy (rad/µs) per axis; ‖x̄_P‖ the held mean's
-    /// norm in the same units as a. Returns the bound in µK. Precondition: 0 ≤ w ≤ 1. Work: 12.
+    /// norm in the same units as a (√(rad/µs): x = √(ħ/m)·κ, so x² = (ħ/m)κ² is in k_BT/ħ's unit; `Outputs::path`).
+    /// Returns the bound in µK (k_BT/ħ over `KT_PER_UK`), one axis's; the total T's is the axes' mean. A share beyond
+    /// 1 is 1; none at w = 0. Precondition: w ≥ 0. Work: 12.
     pub fn moved(share: f64, kinetic_max: f64, mean_norm: f64) -> f64 {
-        todo!()
+        if share == 0.0 {
+            return 0.0;
+        }
+        let w = share.min(1.0);
+        let a = (2.0 * kinetic_max).sqrt();
+        let far = mean_norm.max(a.min(mean_norm + 2.0 * a * w));
+        w * (a + far) * (a + far) / KT_PER_UK
     }
 }
 
 impl Spread {
-    /// The SE's lower end s·√(ν/q), q the χ²_ν quantile at the Šidák tail of m looks (spec §3). Work:
-    /// `chi_square_quantile` + `DIVISION`.
+    /// The SE's lower end s·√(ν/q), q the χ²_ν quantile at the upper Šidák tail of m looks (spec §3): ν·s²/σ² is
+    /// χ²_ν for normal group means, so a σ below s·√(ν/q) at some look of the family has a chance of at most the
+    /// family's tail. 0 for no SE; s itself on unlimited degrees of freedom. Work: `chi_square_quantile` +
+    /// `DIVISION`.
     pub fn interval_low(&self, tail: f64, looks: usize) -> f64 {
-        todo!()
+        if self.se == 0.0 {
+            return 0.0;
+        }
+        if self.nu == f64::INFINITY {
+            return self.se;
+        }
+        self.se * (self.nu / chi_square_quantile(self.nu, sidak(tail, looks))).sqrt()
     }
 }
+
+#[cfg(test)]
+mod tests;
