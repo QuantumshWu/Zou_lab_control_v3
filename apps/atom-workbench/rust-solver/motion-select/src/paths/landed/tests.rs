@@ -31,7 +31,7 @@ fn path(times: &[f64]) -> Path {
 fn landings_take_a_node_separated_in_every_model() {
     let times = [0.0, 1.0, 2.0, 3.0];
     let p = path(&times);
-    let walk = |sep: [bool; 4]| Walk { make: Box::new(make), k: usize::MAX, nodes: times.iter().zip(sep).map(|(&t, s)| node(t, s)).collect() };
+    let walk = |sep: [bool; 4]| Walk { make: Box::new(make), k: usize::MAX, maps: 1, nodes: times.iter().zip(sep).map(|(&t, s)| node(t, s)).collect() };
     // The two models agree on node 2 alone in the second window: both read a landing there.
     let walks = [walk([true, true, true, false]), walk([true, false, true, true])];
     let (d, _) = diffusions(&p, &[(0.0, 1.5), (1.5, 3.0)], &walks);

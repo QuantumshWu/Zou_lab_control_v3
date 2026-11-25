@@ -216,12 +216,23 @@ fn minus_product(a: &Mat, b: &Mat, c: &Mat, work: &mut Work) -> Mat {
 /// handed to the fold's sep_node), the per-node check, Λ_lag and Λ̃₁. `None` where the node is unseparated (the map, a
 /// solve or the check). Work: the fold's, the derivative's, the solves' and the products', counted.
 pub(crate) fn slow(base: &Base, k: usize) -> (Option<Slow>, Work) {
+    slow_with(base, k, None)
+}
+
+/// `slow` with the path's count of maps (PLAN_FINAL l.364–365: the path's largest first-map q̂ decides whether the
+/// maps go on): `Some(m)` m maps past the closed first by `riccati::fold_maps`, its X̃_{m+1} read for the ratio; `None`
+/// riccati's own rule (`fold_slow`). Work: as `slow`.
+pub(crate) fn slow_with(base: &Base, k: usize, maps: Option<usize>) -> (Option<Slow>, Work) {
     let mut work = Work::default();
     let sector = &base.sector;
     let d = sector.dimension;
     let mut p: Vec<usize> = base.order[..k.min(base.order.len())].to_vec();
     p.sort_unstable();
-    let (mut fold, w) = match riccati::fold_slow(sector, &p) {
+    let folded = match maps {
+        Some(m) => riccati::fold_maps(sector, &p, m),
+        None => riccati::fold_slow(sector, &p),
+    };
+    let (mut fold, w) = match folded {
         Ok(x) => x,
         Err(_) => return (None, work),
     };
@@ -470,13 +481,14 @@ pub(crate) fn slim(frame: &mut Frame, keep_ground: bool) {
 /// The frames of one model on a path's nodes at the slow set of k ground-like pairs (or all on the whole sector),
 /// made one node after the other: node i's Ẍ and Z² read once node i + 1 stands, then node i slimmed (`slim`), so
 /// at most two nodes hold their whole folds and L̂̇ at once (spec §7.2–§7.3, §9). The first separated node keeps its
-/// ground functionals and its whole fold (the start, §10). Work: the nodes', the folds', the solves' and the
+/// ground functionals and its whole fold (the start, §10). `maps` the path's count of maps (`slow_with`). Work: the nodes', the folds', the solves' and the
 /// transfers', counted.
 pub(crate) fn frames(
     nodes: &[(f64, Vec3, Vec3)],
     make: &dyn Fn(f64, Vec3, Vec3) -> Result<(Base, Work), String>,
     k: usize,
     whole: bool,
+    maps: Option<usize>,
 ) -> Result<(Vec<Frame>, Work), String> {
     let mut work = Work::default();
     let mut out: Vec<Frame> = Vec::with_capacity(nodes.len());
@@ -493,7 +505,7 @@ pub(crate) fn frames(
         let s = if whole {
             None
         } else {
-            let (s, w) = slow(&b, k);
+            let (s, w) = slow_with(&b, k, maps);
             work += w;
             s
         };

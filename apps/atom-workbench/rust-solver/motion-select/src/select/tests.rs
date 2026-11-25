@@ -37,14 +37,6 @@ fn paths_double_only_where_deciding_pays() {
     assert_eq!(paths_needed(4, 0.01, 0.01, 0.03, 2.0, 0.05, &|_| 20.0, 10.0), None);
 }
 
-#[test]
-fn the_work_of_a_candidate_grows_as_its_room_shrinks() {
-    let look = |x: f64| Look { quantity: Quantity::Loss, output: 0, read: Read { x, se: 0.0, nu: 10.0 }, target: 0.05, nodes: 0.0, asymptotic: true };
-    let near = work_of(&[look(0.04)], 1.0, false);
-    let far = work_of(&[look(0.01)], 1.0, false);
-    assert!(near > far && far >= 4.0);
-    assert!(work_of(&[look(0.06)], 1.0, false).is_infinite());
-}
 
 #[test]
 fn the_velocity_and_push_references_read_the_walks_and_the_reference() {
@@ -146,8 +138,9 @@ mod on_a_scene {
             let o = trajectory(0).run(candidate, TAU, &stops(), &Reads { windows: Vec::new() });
             Ok((o.work.0 / RUN, o.work))
         }
-        fn first_rung_cost(&mut self, candidate: &Model) -> Result<(f64, Work), String> {
-            self.scout_cost(candidate)
+        fn first_rung_cost(&mut self, candidate: &Model) -> Result<(f64, f64, Work), String> {
+            let (price, work) = self.scout_cost(candidate)?;
+            Ok((price, 0.0, work))
         }
     }
     /// The replays with a first-rung price of nothing (the tests' way to have every nominee's least W stand below).
@@ -159,10 +152,39 @@ mod on_a_scene {
         fn scout_cost(&mut self, candidate: &Model) -> Result<(f64, Work), String> {
             self.0.scout_cost(candidate)
         }
-        fn first_rung_cost(&mut self, _: &Model) -> Result<(f64, Work), String> {
-            Ok((0.0, Work::default()))
+        fn first_rung_cost(&mut self, _: &Model) -> Result<(f64, f64, Work), String> {
+            Ok((0.0, 0.0, Work::default()))
         }
     }
+    /// The replays with every model taking no step from half its states (the share booked whole).
+    struct HalfStuck<'a>(Replays<'a>);
+    impl Walks for HalfStuck<'_> {
+        fn state_at(&self, run: &(Trajectory, Outcome), t: f64) -> Result<WalkState, String> {
+            self.0.state_at(run, t)
+        }
+        fn scout_cost(&mut self, candidate: &Model) -> Result<(f64, Work), String> {
+            self.0.scout_cost(candidate)
+        }
+        fn first_rung_cost(&mut self, _: &Model) -> Result<(f64, f64, Work), String> {
+            Ok((1.0, 0.5, Work::default()))
+        }
+    }
+    #[test]
+    fn a_model_that_takes_no_step_from_half_its_states_is_not_complete() {
+        // The share 0.5 booked whole on every shown row: past the population target, so G is incomplete and so is every
+        // nominee; none complete, the chain's top.
+        let (reference, g) = models(SCENE, RUN);
+        let chain = Chain { models: vec![g.retained().clone(), reference.retained().clone()] };
+        let build = builder(SCENE, RUN);
+        let floors = Floors { t_sc: 0.0, half_width: 0.5 };
+        let mut s = scouted(&g, runs(&g));
+        let (choice, _) = select(&mut s, &chain, &[], &build, &mut NoTopUp, &mut HalfStuck(Replays { model: &g }), &floors).unwrap();
+        let g_verdict = choice.record.iter().find(|r| r.0.p == *g.retained()).map(|r| r.1);
+        assert_eq!(g_verdict, Some(Judgement::Incomplete));
+        assert!(choice.record.iter().all(|r| r.1 != Judgement::Complete));
+        assert_eq!(choice.p, *reference.retained());
+    }
+
     struct NoTopUp;
     impl TopUp for NoTopUp {
         fn top_up(&mut self, _: &mut Scouted, _: usize) -> Result<Work, String> {
@@ -268,10 +290,20 @@ mod on_a_scene {
 }
 
 #[test]
+fn a_share_no_step_leaves_is_booked_whole_on_what_is_shown() {
+    assert_eq!(unstepped(Quantity::Row(3), 0.2, 50.0), 0.2);
+    assert_eq!(unstepped(Quantity::Loss, 0.2, 50.0), 0.2);
+    assert_eq!(unstepped(Quantity::Push(0), 0.2, 50.0), 0.0);
+    let t = unstepped(Quantity::Temperature, 0.2, 50.0);
+    assert!(t > 0.0 && t == motion_stats::Estimate::moved(0.2, 50.0, 0.0));
+    assert_eq!(unstepped(Quantity::Temperature, 0.0, 50.0), 0.0);
+}
+
+#[test]
 fn the_least_w_is_the_no_error_need_at_the_first_rung_with_the_overhead() {
-    // z² = 4 trajectories' measure at price 2 over 10 µs, and 1.5 × (11 × 8) + 1.5 × 11 runs at that price.
-    let w = least_w(2.0, 10.0, 11);
-    assert!((w - (4.0 * 20.0 + 1.5 * 88.0 * 20.0 + 1.5 * 11.0 * 20.0)).abs() < 1e-9, "{w}");
+    // need₀ = 100 trajectories at price 2 over 10 µs, and 1.5 × (11 × 8) + 1.5 × 11 runs at that price.
+    let w = least_w(100.0, 2.0, 10.0, 11);
+    assert!((w - (100.0 * 20.0 + 1.5 * 88.0 * 20.0 + 1.5 * 11.0 * 20.0)).abs() < 1e-9, "{w}");
     // A dearer price a µs never lowers it (the premise's monotone order).
-    assert!(least_w(3.0, 10.0, 11) > w);
+    assert!(least_w(100.0, 3.0, 10.0, 11) > w);
 }
