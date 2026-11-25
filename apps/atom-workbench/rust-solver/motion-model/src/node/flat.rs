@@ -156,6 +156,9 @@ pub struct Node {
     pub(crate) probes_made: bool,
     /// The decay's row lists (`finish_decay`): per row its first entry of the right component, per entry the next.
     rows: Vec<u32>,
+    /// The probes' sums per cell while the decay pass runs, the fifteen parts side by side ([force 3 | emission 6 |
+    /// gradient 6]): one cell's parts in four cache lines, laid out into `probes` at the pass's end.
+    probe_sums: Vec<[C64; 15]>,
 }
 
 impl Node {
@@ -177,6 +180,7 @@ impl Node {
             probes: Probes::default(),
             probes_made: false,
             rows: Vec::new(),
+            probe_sums: Vec::new(),
         }
     }
 
@@ -362,6 +366,11 @@ impl Node {
         let mut count = 0usize;
         const END: u32 = u32::MAX;
         let mut rows = std::mem::take(&mut self.rows);
+        let mut sums = std::mem::take(&mut self.probe_sums);
+        if probes {
+            sums.clear();
+            sums.resize(self.decay.len(), [C64::ZERO; 15]);
+        }
         for pair in &layout.decay_pairs {
             let Some(slot) = pair.slot else { continue };
             let class = &layout.classes[pair.left.0 as usize];
@@ -369,6 +378,13 @@ impl Node {
             let r = &layout.classes[pair.right.0 as usize].components[pair.right.1 as usize];
             let base = slot as usize * n * n;
             let k2 = class.class.wave_number * class.class.wave_number;
+            // The emission's six coefficients ½k²⟨n_a n_b⟩ of the pair's axis, once a pair.
+            let emitted: [f64; 6] = if probes {
+                let pattern = &layout.patterns[l.axis as usize];
+                std::array::from_fn(|k| 0.5 * k2 * pattern[PAIRS[k].0][PAIRS[k].1])
+            } else {
+                [0.0; 6]
+            };
             // The right component's entries by row, each row's in their own order: [head per row | next per entry].
             rows.clear();
             rows.resize(n + r.entries.len(), END);
@@ -389,14 +405,18 @@ impl Node {
                     self.decay[at] += xy;
                     count += 1;
                     if probes {
-                        let pattern = &layout.patterns[l.axis as usize];
+                        let xc = x.conj();
+                        let gxc = [gx[0].conj(), gx[1].conj(), gx[2].conj()];
+                        let cell = &mut sums[at];
                         for a in 0..3 {
                             // L†∂L − ∂L†L; the force's −(i/2)(…) after the loop.
-                            self.probes.force[a][at] += x.conj() * gy[a] - gx[a].conj() * y;
+                            cell[a] += xc * gy[a] - gxc[a] * y;
                         }
+                        // ∂_aL†∂_bL once for each (a, b).
+                        let p: [[C64; 3]; 3] = std::array::from_fn(|a| std::array::from_fn(|b| gxc[a] * gy[b]));
                         for (k, &(a, b)) in PAIRS.iter().enumerate() {
-                            self.probes.emission[k][at] += xy * (0.5 * k2 * pattern[a][b]);
-                            self.probes.gradient[k][at] += (gx[a].conj() * gy[b] + gx[b].conj() * gy[a]) * 0.25;
+                            cell[3 + k] += xy * emitted[k];
+                            cell[9 + k] += (p[a][b] + p[b][a]) * 0.25;
                         }
                         count += 24;
                     }
@@ -407,17 +427,19 @@ impl Node {
         if probes {
             let slots = self.slots();
             let half_i = C64::new(0.0, 0.5);
-            for a in 0..3 {
-                for slot in 0..slots {
-                    let g = ((1 + a) * slots + slot) * n * n;
-                    for k in 0..n * n {
-                        let at = slot * n * n + k;
-                        self.probes.force[a][at] = -self.elements[g + k] - half_i * self.probes.force[a][at];
-                    }
+            let sn2 = slots * n * n;
+            for (at, cell) in sums.iter().enumerate() {
+                for a in 0..3 {
+                    self.probes.force[a][at] = -self.elements[(1 + a) * sn2 + at] - half_i * cell[a];
+                }
+                for k in 0..6 {
+                    self.probes.emission[k][at] = cell[3 + k];
+                    self.probes.gradient[k][at] = cell[9 + k];
                 }
             }
-            count += 3 * slots * n * n;
+            count += 3 * sn2;
         }
+        self.probe_sums = sums;
         let half_i = C64::new(0.0, 0.5);
         let slots = self.slots();
         for slot in 0..slots {

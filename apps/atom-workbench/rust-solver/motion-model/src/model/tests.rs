@@ -161,6 +161,17 @@ fn model_time_pgc3d_nodes() {
                 std::hint::black_box(node.gradient_moment(&phases, std::hint::black_box(&x)));
             });
         }
+        time("node.start (probes)", &mut || {
+            let mut node = crate::node::flat::take_node(model.id.0, model.layout());
+            node.start(r, kappa, 0.0, Making { lift: false, probes: true });
+        });
+        {
+            let node = model.node(r, kappa, 0.0, Making { lift: false, probes: true }).unwrap();
+            let mut copy: crate::node::Node = (*node).clone();
+            time("finish_decay (probes)", &mut || {
+                copy.finish_decay();
+            });
+        }
         time("take_node + drop", &mut || {
             drop(crate::node::flat::take_node(model.id.0, model.layout()));
         });
@@ -575,4 +586,3 @@ fn model_gradient_moment_is_the_probes() {
         eprintln!("MOMENT {name}: {got:?}");
     }
 }
-
