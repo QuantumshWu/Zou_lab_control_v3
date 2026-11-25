@@ -254,3 +254,20 @@ fn the_walked_range_sums_every_node_s_momentum() {
     let k2 = outcome.walked.sum_k2;
     assert!(k2.iter().all(|k| k.is_finite() && *k >= 0.0) && k2.iter().sum::<f64>() > 0.0);
 }
+
+#[test]
+fn a_checkpoint_with_open_windows_resumes_on_an_empty_table() {
+    // A window open across the checkpoint at 0.8 (spacing 0.5: every fourth step of 0.1): resumed with the table and with none, the state at a
+    // later time is the same, bit for bit; the empty table reads nothing and does not fail.
+    let model = model("tweezer-beam");
+    let reads = Reads { windows: vec![Window { at: 1.0, axis: 0, lower: 0.3, upper: 1.5, origin: 1.0, degree: 3 }] };
+    let outcome = trajectory().run(&model, 0.1, &[1.0, 2.0], &reads);
+    let checkpoint = outcome.checkpoints.iter().find(|c| (c.t() - 0.8).abs() < 1e-9).expect("a checkpoint at 0.8");
+    assert!(!checkpoint.open.is_empty());
+    let (with, _) = trajectory().replay_run(&model, checkpoint, 1.2, 1.2, &reads);
+    let (without, _) = trajectory().replay_run(&model, checkpoint, 1.2, 1.2, &Reads::default());
+    assert_eq!(with.state, without.state);
+    let (state, _) = trajectory().state_at(&model, &outcome, 1.2).unwrap();
+    // 1.2 is a step end: state_at hands the step's end state, the resumed run's.
+    assert_eq!(state, without.state);
+}
