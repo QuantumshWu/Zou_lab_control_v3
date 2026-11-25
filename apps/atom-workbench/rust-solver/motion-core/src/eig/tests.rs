@@ -127,3 +127,21 @@ fn eig_blocks_decompose_each_block() {
         }
     }
 }
+
+#[test]
+fn eig_no_kappa_is_eig_without_its_two_norms() {
+    for (n, index) in [(5, 3), (34, 7)] {
+        let a = random(n, n, index);
+        let (full, wf) = eig(&a).unwrap();
+        let (bare, wb) = eig_no_kappa(&a).unwrap();
+        assert_eq!(full.values, bare.values);
+        assert_eq!(full.right, bare.right);
+        assert_eq!(full.left, bare.left);
+        assert_eq!(full.cond, bare.cond);
+        assert!(bare.kappa2.is_nan() && full.kappa2 >= 1.0);
+        assert!(wb.0 < wf.0, "n {n}: {} against {}", wb.0, wf.0);
+    }
+    let a = random(6, 6, 9);
+    let (blocks, _) = eig_blocks_no_kappa(&a, &[(0..6).collect()]).unwrap();
+    assert!(blocks.eigs[0].kappa2.is_nan());
+}
