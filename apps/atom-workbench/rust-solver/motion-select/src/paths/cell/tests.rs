@@ -136,3 +136,24 @@ fn a_stiff_cell_takes_the_per_sub_step_form_and_a_mild_one_the_frozen_form() {
     let err = frozen.data.iter().zip(&want.data).map(|(a, b)| (*a - *b).abs()).fold(0.0, f64::max);
     assert!(err < 1e-4, "{err}");
 }
+
+#[test]
+fn a_sub_steps_omega_is_made_once_for_its_map_and_its_advances() {
+    let g0 = mat2([-1.0, 0.5, 0.5, -2.0]);
+    let g1 = mat2([0.0, 0.8, -0.8, 0.3]);
+    let (c, _) = cells(&g0, &g1, &Mat::zeros(2, 2)).unwrap();
+    let (m, _, w_map) = c.map(0.0, 0.2, 2).unwrap();
+    assert_eq!(c.omegas.lock().unwrap().len(), 2);
+    let x = vec![C64::new(0.3, 0.1), C64::new(-0.2, 0.4)];
+    let (y, _, w_adv) = c.advance(&x, 0.0, 0.2, 2).unwrap();
+    // No Ω̃ made again; the advance's work is its products alone, below the map's (which made both Ω̃).
+    assert_eq!(c.omegas.lock().unwrap().len(), 2);
+    assert!(w_adv.0 < w_map.0, "{} {}", w_adv.0, w_map.0);
+    let (again, _, _) = c.advance(&x, 0.0, 0.2, 2).unwrap();
+    assert_eq!(again, y);
+    // The advance is the map applied, to the products' round-off.
+    for i in 0..2 {
+        let want = m[(i, 0)] * x[0] + m[(i, 1)] * x[1];
+        assert!((want - y[i]).abs() < 1e-14, "{want:?} {:?}", y[i]);
+    }
+}

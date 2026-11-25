@@ -21,7 +21,7 @@
 //! curvature λ = ∂²V_loss/∂y² (rad/µs/µm²), in closed form.
 
 use motion_core::units::{rounding, UNIT_ROUNDOFF};
-use motion_core::{eig, Mat, Work, C64, COMPLEX, ELEMENTARY};
+use motion_core::{eig, Mat, Work, C64, COMPLEX, DIVISION, ELEMENTARY, MOVED};
 use std::sync::{Arc, Mutex};
 
 /// A cell (spec §9.5): Λ̃₀, Λ̃₁, Λ̃₂ (k × k), and its sub-steps' decompositions as the stretches ask them, kept for
@@ -34,6 +34,17 @@ pub(crate) struct Cell {
     steps: Mutex<Vec<((u64, u64, usize), Arc<Vec<Sub>>)>>,
     /// The node-frozen form's one decomposition (the prototype's cell, impl-s paths.rs l.1236–1289), made on demand.
     frozen: std::sync::OnceLock<Result<Frozen, String>>,
+    /// The node-frozen form's sub-steps by (start, length) (the coordinator's ruling of 2026-11-25, round 12): each
+    /// one's Ω̃ made once, for every map and advance over it; none where Ω̃ is not finite or its Taylor costs more.
+    omegas: Mutex<Vec<((u64, u64), Arc<Option<Omega>>)>>,
+}
+
+/// One node-frozen sub-step: Ω̃ over its Taylor segments, their count, and e^{λh′/2}.
+#[derive(Debug)]
+struct Omega {
+    scaled: Mat,
+    segments: usize,
+    half: Vec<C64>,
 }
 
 /// Λ̃₀ decomposed once at the node: λ, W, W⁻¹, R̃₁ = W⁻¹Λ̃₁W, R̃₂ = W⁻¹Λ̃₂W, κ₂(W).
@@ -54,7 +65,7 @@ struct Frozen {
 
 impl Clone for Cell {
     fn clone(&self) -> Cell {
-        Cell { g0: self.g0.clone(), g1: self.g1.clone(), g2: self.g2.clone(), steps: Mutex::new(Vec::new()), frozen: std::sync::OnceLock::new() }
+        Cell { g0: self.g0.clone(), g1: self.g1.clone(), g2: self.g2.clone(), steps: Mutex::new(Vec::new()), frozen: std::sync::OnceLock::new(), omegas: Mutex::new(Vec::new()) }
     }
 }
 
@@ -71,39 +82,68 @@ struct Sub {
 }
 
 /// φ_m(w) = ∫₀¹ x^m e^{wx} dx and ψ_m(w) = ∫₀¹ (1 − x)^m e^{wx} dx for m = 0, 1, 2 and Re w ≤ 0: the series
-/// φ_m = Σ wⁿ/(n!(n + m + 1)), ψ_m = Σ wⁿ·m!/(n + m + 1)! summed to round-off where |w| ≤ 1; beyond, the recursions
+/// φ_m = Σ wⁿ/(n!(n + m + 1)), ψ_m = Σ wⁿ·m!/(n + m + 1)! to round-off where |w| ≤ 1 (`kernel_series`); beyond, the recursions
 /// φ₀ = ψ₀ = (e^w − 1)/w, φ_m = (e^w − m·φ_{m−1})/w, ψ_m = (m·ψ_{m−1} − 1)/w, whose leading terms do not cancel there.
-/// Work: a few `ELEMENTARY`, or the series' terms.
+/// Work: none returned (`kernels_counted` returns it).
 pub(crate) fn kernels(w: C64) -> ([C64; 3], [C64; 3]) {
+    let (phi, psi, _) = kernels_counted(w);
+    (phi, psi)
+}
+
+/// The series' coefficients of `kernels_counted`, φ_m: 1/(n!(n + m + 1)), ψ_m: m!/(n + m + 1)!, n = 0 … N, and N:
+/// the least with 2/(N + 1)! ≤ u·cos(1)/(3e). For |w| ≤ 1 and Re w ≤ 0 each term is at most 1/n!, so the tail past N
+/// is at most 2/(N + 1)!; and |φ_m|, |ψ_m| ≥ cos(1)/(e(m + 1)) there (an average of e^{wx}, of modulus ≥ 1/e and
+/// phase within 1 rad, against a weight of mass 1/(m + 1)): the truncation is within the round-off of the least of
+/// the six values, as the summation to round-off was.
+fn kernel_series() -> &'static [[[f64; 3]; 2]] {
+    static SERIES: std::sync::OnceLock<Vec<[[f64; 3]; 2]>> = std::sync::OnceLock::new();
+    SERIES.get_or_init(|| {
+        let bound = UNIT_ROUNDOFF * 1.0f64.cos() / (3.0 * std::f64::consts::E);
+        let (mut n, mut factorial) = (0usize, 1.0f64);
+        while 2.0 / (factorial * (n + 1) as f64) > bound {
+            n += 1;
+            factorial *= n as f64;
+        }
+        let mut c = Vec::with_capacity(n + 1);
+        let mut nf = 1.0f64;
+        for k in 0..=n {
+            if k > 0 {
+                nf *= k as f64;
+            }
+            let mut row = [[0.0; 3]; 2];
+            for m in 0..3 {
+                row[0][m] = 1.0 / (nf * (k + m + 1) as f64);
+                // m!/(k + m + 1)! = (m!/k!)/((k + 1)…(k + m + 1)).
+                let mut r = [1.0, 1.0, 2.0][m] / nf;
+                for j in 1..=(m + 1) {
+                    r /= (k + j) as f64;
+                }
+                row[1][m] = r;
+            }
+            c.push(row);
+        }
+        c
+    })
+}
+
+/// The recursions' branch of `kernels_counted`: one exp, five complex divisions (a real division and two products
+/// each), five subtractions, two scalings.
+const KERNEL_RECURSION: f64 = ELEMENTARY + 5.0 * (DIVISION + 2.0 * COMPLEX) + 5.0 * MOVED + COMPLEX;
+
+/// `kernels` and its work: the six series by Horner on `kernel_series`'s coefficients where |w| ≤ 1, else the
+/// recursions. Work: counted as performed (six Horner steps a coefficient, or the recursions').
+pub(crate) fn kernels_counted(w: C64) -> ([C64; 3], [C64; 3], Work) {
     if w.abs() <= 1.0 {
+        let c = kernel_series();
         let mut phi = [C64::ZERO; 3];
         let mut psi = [C64::ZERO; 3];
-        // wⁿ/n!
-        let mut power = C64::ONE;
-        let mut n = 0.0f64;
-        let factorial = [1.0, 1.0, 2.0];
-        loop {
-            let mut largest: f64 = 0.0;
+        for row in c.iter().rev() {
             for m in 0..3 {
-                let a = power.scale(1.0 / (n + m as f64 + 1.0));
-                // n!·m!/(n + m + 1)! = m!/((n + 1)…(n + m + 1)).
-                let mut ratio = factorial[m];
-                for j in 1..=(m + 1) {
-                    ratio /= n + j as f64;
-                }
-                let b = power.scale(ratio);
-                phi[m] += a;
-                psi[m] += b;
-                largest = largest.max(a.abs()).max(b.abs());
+                phi[m] = phi[m] * w + C64::real(row[0][m]);
+                psi[m] = psi[m] * w + C64::real(row[1][m]);
             }
-            let least = phi.iter().chain(psi.iter()).map(|x| x.abs()).fold(f64::INFINITY, f64::min);
-            if largest <= UNIT_ROUNDOFF * least {
-                break;
-            }
-            n += 1.0;
-            power = power * w.scale(1.0 / n);
         }
-        (phi, psi)
+        (phi, psi, Work((6 * c.len()) as f64 * (COMPLEX + 0.5 * MOVED) + DIVISION))
     } else {
         let e = w.exp();
         let p0 = (e - C64::ONE) / w;
@@ -111,14 +151,22 @@ pub(crate) fn kernels(w: C64) -> ([C64; 3], [C64; 3]) {
         let p2 = (e - p1.scale(2.0)) / w;
         let q1 = (p0 - C64::ONE) / w;
         let q2 = (q1.scale(2.0) - C64::ONE) / w;
-        ([p0, p1, p2], [p0, q1, q2])
+        ([p0, p1, p2], [p0, q1, q2], Work(KERNEL_RECURSION))
     }
 }
 
 /// J_m = ∫₀^h τ^m e^{a(h − τ) + bτ} dτ, m = 0, 1, 2, the slower decay taken out: e^{ah}h^{m+1}φ_m((b − a)h) where
-/// Re b ≤ Re a, e^{bh}h^{m+1}ψ_m((a − b)h) otherwise. Work: `ELEMENTARY`s, a few.
-pub(crate) fn moments(a: C64, b: C64, h: f64) -> [C64; 3] {
-    let (e, k) = if b.re <= a.re { ((a.scale(h)).exp(), kernels((b - a).scale(h)).0) } else { ((b.scale(h)).exp(), kernels((a - b).scale(h)).1) };
+/// Re b ≤ Re a, e^{bh}h^{m+1}ψ_m((a − b)h) otherwise. Work: the kernels' as performed, one exp, three products and
+/// scalings, counted.
+pub(crate) fn moments(a: C64, b: C64, h: f64, work: &mut Work) -> [C64; 3] {
+    let (e, k, w) = if b.re <= a.re {
+        let (phi, _, w) = kernels_counted((b - a).scale(h));
+        ((a.scale(h)).exp(), phi, w)
+    } else {
+        let (_, psi, w) = kernels_counted((a - b).scale(h));
+        ((b.scale(h)).exp(), psi, w)
+    };
+    *work += w + Work(ELEMENTARY + 4.5 * COMPLEX + 2.0 * MOVED);
     [e * k[0].scale(h), e * k[1].scale(h * h), e * k[2].scale(h * h * h)]
 }
 
@@ -137,7 +185,7 @@ pub(crate) fn cells(g0: &Mat, g1: &Mat, g2: &Mat) -> Result<(Cell, Work), String
     if !finite(g0) || !finite(g1) || !finite(g2) {
         return Err("the cell's generator is not finite".into());
     }
-    Ok((Cell { g0: g0.clone(), g1: g1.clone(), g2: g2.clone(), steps: Mutex::new(Vec::new()), frozen: std::sync::OnceLock::new() }, Work::default()))
+    Ok((Cell { g0: g0.clone(), g1: g1.clone(), g2: g2.clone(), steps: Mutex::new(Vec::new()), frozen: std::sync::OnceLock::new(), omegas: Mutex::new(Vec::new()) }, Work::default()))
 }
 
 /// A frozen decomposition's dimension.
@@ -206,14 +254,15 @@ impl Cell {
         let mut e = Mat::zeros(k, k);
         for i in 0..k {
             for j in 0..k {
-                let m = moments(sub.lambda[i], sub.lambda[j], hp);
+                let m = moments(sub.lambda[i], sub.lambda[j], hp, work);
                 let i1 = m[0].scale(s0) + m[1];
                 let i2 = m[0].scale(s0 * s0) + m[1].scale(2.0 * s0) + m[2];
                 e[(i, j)] = sub.r1[(i, j)] * i1 + sub.r2[(i, j)] * i2.scale(0.5);
             }
             e[(i, i)] += (sub.lambda[i].scale(hp)).exp();
         }
-        *work += Work((4.0 * ELEMENTARY + 6.0 * COMPLEX) * (k * k) as f64);
+        // Beside the moments: per element the I's scalings and sums, the two products; per row its exp.
+        *work += Work((3.5 * COMPLEX + 4.0 * MOVED) * (k * k) as f64 + ELEMENTARY * k as f64);
         let (y, w1) = Mat::mul(&e, &xh);
         let (out, w2) = Mat::mul(&sub.w, &y);
         *work += w1 + w2;
@@ -237,21 +286,36 @@ impl Cell {
         Ok(f)
     }
 
-    /// One sub-step [s0, s0 + h′] in the node-frozen form on columns x̂ (eigenbasis): e^{Λh′/2}·e^{Ω̃}·e^{Λh′/2},
-    /// Ω̃_ij = ∫_{−a}^{a} V_ij(c + τ)·e^{−(λ_i − λ_j)τ} dτ, V(δ) = δR̃₁ + ½δ²R̃₂, c the sub-step's middle, a = h′/2; e^{Ω̃}
-    /// by Taylor in ⌈‖Ω̃‖₁⌉ segments. Work: the k² moments, the Taylor products, counted.
-    fn frozen_step(f: &Frozen, x: &Mat, s0: f64, hp: f64, budget: f64, work: &mut Work) -> Option<Mat> {
+    /// The sub-step [s0, s0 + h′]'s Ω̃ in the node-frozen form (made once a sub-step, kept in the cell):
+    /// Ω̃_ij = ∫_{−a}^{a} V_ij(c + τ)·e^{−(λ_i − λ_j)τ} dτ, V(δ) = δR̃₁ + ½δ²R̃₂, c the sub-step's middle, a = h′/2, over
+    /// its ⌈‖Ω̃‖₁⌉ Taylor segments. None where Ω̃ is not finite or a segment's first product on k columns is past
+    /// `budget` (the same verdict for a map and for one state, so every variant of a stretch takes one form). Work:
+    /// the k² kernels and moments as performed, counted where made.
+    fn omega(&self, f: &Frozen, s0: f64, hp: f64, budget: f64, work: &mut Work) -> Arc<Option<Omega>> {
+        let key = (s0.to_bits(), hp.to_bits());
+        if let Some((_, o)) = self.omegas.lock().expect("the cell's sub-steps").iter().find(|(k, _)| *k == key) {
+            return o.clone();
+        }
         let k = f.lambda.len();
         let a = 0.5 * hp;
         let c = s0 + a;
         let mut om = Mat::zeros(k, k);
+        let mut w_kernels = Work::default();
+        let mut turned = 0usize;
         for i in 0..k {
             for j in 0..k {
                 let d = f.lambda[i] - f.lambda[j];
                 // J_m = ∫_{−a}^{a} τ^m e^{−dτ} dτ = e^{da}(2a)^{m+1}∫₀¹(u − ½)^m e^{wu} du, w = −2ad.
                 let w = d.scale(-2.0 * a);
-                let (phi, psi) = kernels(if w.re <= 0.0 { w } else { -w });
-                let ik: [C64; 3] = if w.re <= 0.0 { phi } else { let e = w.exp(); [e * psi[0], e * psi[1], e * psi[2]] };
+                let (phi, psi, wk) = kernels_counted(if w.re <= 0.0 { w } else { -w });
+                w_kernels += wk;
+                let ik: [C64; 3] = if w.re <= 0.0 {
+                    phi
+                } else {
+                    turned += 1;
+                    let e = w.exp();
+                    [e * psi[0], e * psi[1], e * psi[2]]
+                };
                 let k0 = ik[0];
                 let k1 = ik[1] - ik[0].scale(0.5);
                 let k2 = ik[2] - ik[1] + ik[0].scale(0.25);
@@ -263,34 +327,48 @@ impl Cell {
                 om[(i, j)] = f.r1[(i, j)] * (j0.scale(c) + j1) + f.r2[(i, j)] * (j0.scale(c * c) + j1.scale(2.0 * c) + j2).scale(0.5);
             }
         }
-        *work += Work((6.0 * ELEMENTARY + 10.0 * COMPLEX) * (k * k) as f64);
-        let half = |m: &Mat| -> Mat {
+        // Beside the kernels, per element: d, w, k1, k2 (four sums, three scalings), e^{da}, the three J's (products and
+        // scalings), Ω̃'s two products, five scalings and three sums; e^{w} and its three products where turned.
+        *work += w_kernels
+            + Work((ELEMENTARY + 8.0 * COMPLEX + 7.0 * MOVED) * (k * k) as f64 + (ELEMENTARY + 3.0 * COMPLEX) * turned as f64);
+        let norm = (0..k).map(|i| (0..k).map(|j| om[(i, j)].abs()).sum::<f64>()).fold(0.0, f64::max);
+        *work += Work((DIVISION + MOVED) * (k * k) as f64);
+        let segments_f = norm.ceil().max(1.0);
+        let made = if !norm.is_finite() || segments_f * COMPLEX * (k * k * k) as f64 > budget {
+            None
+        } else {
+            let segments = segments_f as usize;
+            let scaled = Mat { rows: k, cols: k, data: om.data.iter().map(|z| z.scale(1.0 / segments as f64)).collect() };
+            let half: Vec<C64> = f.lambda.iter().map(|l| (l.scale(a)).exp()).collect();
+            *work += Work(0.5 * COMPLEX * (k * k) as f64 + ELEMENTARY * k as f64);
+            Some(Omega { scaled, segments, half })
+        };
+        let made = Arc::new(made);
+        self.omegas.lock().expect("the cell's sub-steps").push((key, made.clone()));
+        made
+    }
+
+    /// One node-frozen sub-step on columns x̂ (eigenbasis): e^{Λh′/2}·e^{Ω̃}·e^{Λh′/2}, e^{Ω̃} by Taylor in its
+    /// segments. Work: the halves' and the Taylor's products, counted.
+    fn frozen_step(o: &Omega, x: &Mat, work: &mut Work) -> Mat {
+        let k = o.half.len();
+        let half = |m: &Mat, work: &mut Work| -> Mat {
             let mut out = m.clone();
             for i in 0..k {
-                let e = (f.lambda[i].scale(a)).exp();
                 for jc in 0..m.cols {
-                    out[(i, jc)] = out[(i, jc)] * e;
+                    out[(i, jc)] = out[(i, jc)] * o.half[i];
                 }
             }
+            *work += Work(COMPLEX * (k * m.cols) as f64);
             out
         };
-        let mut y = half(x);
-        // e^{Ω̃}·y by Taylor in segments.
-        let norm = (0..k).map(|i| (0..k).map(|j| om[(i, j)].abs()).sum::<f64>()).fold(0.0, f64::max);
-        // The Taylor's least counted work, a segment's first product on k columns (the same verdict for a map and for
-        // one state, so every variant of a stretch takes one form): past the other form's budget, none.
-        let segments_f = norm.ceil().max(1.0);
-        if !norm.is_finite() || segments_f * COMPLEX * (k * k * k) as f64 > budget {
-            return None;
-        }
-        let segments = segments_f as usize;
-        let scaled = Mat { rows: k, cols: k, data: om.data.iter().map(|z| z.scale(1.0 / segments as f64)).collect() };
-        for _ in 0..segments {
+        let mut y = half(x, work);
+        for _ in 0..o.segments {
             let mut term = y.clone();
             let mut sum = y.clone();
             let mut n = 1.0;
             loop {
-                let (t, w) = Mat::mul(&scaled, &term);
+                let (t, w) = Mat::mul(&o.scaled, &term);
                 *work += w;
                 term = Mat { rows: t.rows, cols: t.cols, data: t.data.iter().map(|z| z.scale(1.0 / n)).collect() };
                 let tn: f64 = term.data.iter().map(|z| z.abs()).fold(0.0, f64::max);
@@ -298,6 +376,8 @@ impl Cell {
                 for (o, t) in sum.data.iter_mut().zip(&term.data) {
                     *o += *t;
                 }
+                // The term's scaling, the two moduli and the sum.
+                *work += Work((0.5 * COMPLEX + 2.0 * DIVISION + MOVED) * term.data.len() as f64);
                 if tn <= UNIT_ROUNDOFF * sn || n > 60.0 {
                     break;
                 }
@@ -305,7 +385,7 @@ impl Cell {
             }
             y = sum;
         }
-        Some(half(&y))
+        half(&y, work)
     }
 
     /// The node-frozen form where it stands (spec 16 §9.5, the coordinator's ruling of 2026-11-25; the prototype's cell):
@@ -331,7 +411,9 @@ impl Cell {
         let hp = (b - a) / n as f64;
         let mut y = xh;
         for step in 0..n {
-            y = Cell::frozen_step(f, &y, a + hp * step as f64, hp, budget, &mut work).ok_or("the frozen form costs more than the per-sub-step one")?;
+            let o = self.omega(f, a + hp * step as f64, hp, budget, &mut work);
+            let o = o.as_ref().as_ref().ok_or("the frozen form costs more than the per-sub-step one")?;
+            y = Cell::frozen_step(o, &y, &mut work);
         }
         let (out, w) = Mat::mul(&f.w, &y);
         work += w;
