@@ -14,7 +14,7 @@
 //!   (Aurentz & Trefethen, "Chopping a Chebyshev series", ACM TOMS 43(4), 2017; `standard_chop`): the plateau is found
 //!   in the coefficients' own envelope, its height given by them, no floor estimated beforehand and no two noises
 //!   compared. The series kept to the largest cutoff over the quantities; what the samples' own errors leave in it is
-//!   booked by the piece's residuals (W̃W − 1, W̃G₀W − B and T̂ − W̃SW of the series, `residuals`). No plateau by
+//!   booked by the piece's residuals (W̃W − 1, T̂ − W̃SW and per sum W̃(G₀ − c_z)W − (B − c_z), `residuals`). No plateau by
 //!   degree `MAX_DEGREE`: the block is not tabled.
 //! - **r(s)**: per piece, per sample s_i and amplitude sum z, Rn_i = max_{a∈z} √(‖R‖₁‖R‖∞), R = (z_a(s_i) − G₀(s_i))⁻¹;
 //!   at a node r(s) = min_i Rn_i/(1 − |s − s_i|·Rn_i·drift_z), drift_z = max_a √(‖e_a − S‖₁‖e_a − S‖∞) (PLAN l.265:
@@ -52,8 +52,11 @@ pub struct TablePiece {
     /// The largest coefficient chopped off over its quantity's largest (the plateau's height, relative), over the
     /// quantities.
     pub tail: f64,
-    /// sup over the piece of [‖W̃W − 1‖, ‖W̃G₀W − B‖, ‖T̂ − W̃SW‖] of the series the node evaluates (`residuals`).
-    pub residual: [f64; 3],
+    /// sup over the piece of [‖W̃W − 1‖, ‖T̂ − W̃SW‖] of the series the node evaluates (`residuals`).
+    pub residual: [f64; 2],
+    /// Per amplitude sum of the block (`BlockTable::sums`' order), sup over the piece of ‖W̃(G₀ − c_z)W − (B − c_z)‖,
+    /// c_z its centre (`BlockTable::centres`): the decomposition's residual about the sum's own energy (round 18).
+    pub shifted: Vec<f64>,
 }
 
 /// A block's table (§7.5).
@@ -67,6 +70,8 @@ pub struct BlockTable {
     /// The amplitude sums of the block (indices into `FoldPlan::amplitudes`) and each one's drift_z.
     pub sums: Vec<usize>,
     pub drift: Vec<f64>,
+    /// Per amplitude sum its centre c_z: the mean of its columns' energies z_a(½) (round 18: x2 about it).
+    pub centres: Vec<f64>,
 }
 
 /// Every folded block's table, None where it is not tabled (and why).
@@ -93,10 +98,13 @@ pub(crate) struct Read {
     pub s_hat: Vec<C64>,
     /// Per amplitude sum of the block its r(s) (∞ where no sample bounds it).
     pub norms: Vec<f64>,
-    /// The decomposition's residual at s, booked as N = V⁻¹V and M = V⁻¹G₀V: [‖N − 1‖, ‖M − Λ‖] bounded by the
-    /// piece's (`TablePiece::residual`) through the clusters' U, ‖U⁻¹‖‖U‖, and the clusters' own ‖U⁻¹B_cU − Λ_c‖; and
-    /// ‖T̂_s − V⁻¹SV‖ of the slope read, ‖U⁻¹‖‖U‖ times the piece's ‖T̂ − W̃SW‖.
-    pub residual: [f64; 3],
+    /// The decomposition's residual at s, booked as N = V⁻¹V and M = V⁻¹G₀V (round 18, spec §7.5):
+    /// [‖N − 1‖, ‖T̂_s − V⁻¹SV‖] = [κ_U·sup‖W̃W − 1‖ + ν, κ_U·sup‖T̂ − W̃SW‖], κ_U = ‖U⁻¹‖‖U‖ and
+    /// ν = max_c ‖U_c⁻¹U_c − 1‖.
+    pub residual: [f64; 2],
+    /// Per amplitude sum ‖V⁻¹(G₀ − c_z)V − (Λ − c_z)‖ ≤ κ_U·(the piece's `shifted`) + max_c ‖U_c⁻¹(B_c − c_c)U_c − (Λ_c − c_c)‖
+    /// + max_c |c_c − c_z|·ν: every term invariant under a shift of all energies.
+    pub shifted: Vec<f64>,
 }
 
 /// √(‖M‖₁‖M‖∞) of a d × d row-major matrix.
@@ -158,18 +166,25 @@ fn generator(plan: &FoldPlan, x: usize, s: f64) -> Mat {
     from_fn(d, d, |i, j| blk.b[i * d + j] + blk.s[i * d + j] * s)
 }
 
-/// A block's sample at s (impl-n fold_table.rs `sample`, l.359–480), of G₀(s) shaken by `shake`·max|G₀|·(ξ + iη)
-/// elementwise where `shake` > 0 (`shake`: the samples' accuracy measured). Err where the spectrum does not converge
-/// or the eigenpairs do not match the clusters' states.
+/// A block's sample at s (impl-n fold_table.rs `sample`, l.359–480). G₀(s) decomposed about its centre c = mean Re g_ii
+/// (round 17: the eigensolver's backward error u·‖G₀ − c‖, not u·‖G₀‖; the eigenvectors are those of G₀), that matrix
+/// shaken by `shake`·max|G₀ − c|·(ξ + iη) elementwise where `shake` > 0 (`accuracy`); the products of G₀ itself. Err
+/// where the spectrum does not converge or the eigenpairs do not match the clusters' states.
 pub(super) fn sample(plan: &FoldPlan, x: usize, clusters: &[TableCluster], s: f64, shake: f64) -> Result<(Vec<C64>, Work), String> {
     let blk = &plan.blocks[x];
     let d = blk.states.len();
     let d2 = d * d;
     let mut work = Work::default();
-    let mut g = generator(plan, x, s);
+    let g = generator(plan, x, s);
+    let mut e = g.clone();
+    let centre = (0..d).map(|i| g[(i, i)].re).sum::<f64>() / d as f64;
+    for i in 0..d {
+        e[(i, i)] -= C64::real(centre);
+    }
+    work += Work((2 * d) as f64);
+    let most = e.data.iter().map(|z| z.abs()).fold(0.0, f64::max);
     if shake > 0.0 {
-        let most = g.data.iter().map(|z| z.abs()).fold(0.0, f64::max);
-        for (k, z) in g.data.iter_mut().enumerate() {
+        for (k, z) in e.data.iter_mut().enumerate() {
             *z += C64::new(jitter(SHAKE_SEED, s, 2 * k as u64), jitter(SHAKE_SEED, s, 2 * k as u64 + 1)).scale(shake * most);
         }
     }
@@ -177,13 +192,12 @@ pub(super) fn sample(plan: &FoldPlan, x: usize, clusters: &[TableCluster], s: f6
     {
         let (dg, _, seed) = PERTURB.with(|p| p.get());
         if dg > 0.0 {
-            let most = g.data.iter().map(|z| z.abs()).fold(0.0, f64::max);
-            for (k, z) in g.data.iter_mut().enumerate() {
+            for (k, z) in e.data.iter_mut().enumerate() {
                 *z += C64::new(jitter(seed, s, 2 * k as u64), jitter(seed, s, 2 * k as u64 + 1)).scale(dg * most);
             }
         }
     }
-    let (sp, w) = Spectrum::of_no_kappa(&g).map_err(|e| format!("s = {s}: no spectrum ({e:?})"))?;
+    let (sp, w) = Spectrum::of_no_kappa(&e).map_err(|e| format!("s = {s}: no spectrum ({e:?})"))?;
     work += w;
     let (v, vi) = (&sp.eig.right, &sp.eig.left);
     // Each eigenpair to the cluster its projector's diagonal weighs most.
@@ -347,11 +361,11 @@ fn moduli_by_degree(coefficients: &[C64], width: usize, degree: usize, range: (u
     (0..=degree).map(|k| coefficients[k * width + range.0..k * width + range.1].iter().map(|z| z.abs()).fold(0.0, f64::max)).collect()
 }
 
-/// Per quantity the samples' relative accuracy, measured (round 16, item 1): each sample made again of G₀ shaken
-/// normwise by u·max|G₀| (the eigensolver's backward error), the largest change over the quantity's largest modulus,
-/// at least `CHOP_TOL`. A sample's error is the eigensolver's u·‖G₀‖ through the clusters' projectors, whose condition
-/// is ‖G₀‖ over the clusters' gap (PGC 3D's Q block: 4.5·10⁷/416, its W 4·10⁵ u, its B_c 10⁶–10⁷ u), not the d·u of
-/// the products a sample is made of. Work: the samples again, counted.
+/// Per quantity the samples' relative accuracy, measured (round 16, item 1; round 17): each sample made again with the
+/// matrix it decomposes, G₀ − c, shaken normwise by u·max|G₀ − c| (the eigensolver's backward error), the largest
+/// change over the quantity's largest modulus, at least `CHOP_TOL`. A sample's error is the eigensolver's u·‖G₀ − c‖
+/// through the clusters' projectors, whose condition is ‖G₀ − c‖ over the clusters' gap (PGC 3D's Q block: about
+/// 3·10⁷/416, its W 3·10⁵ u), not the d·u of the products a sample is made of. Work: the samples again, counted.
 fn accuracy(plan: &FoldPlan, x: usize, clusters: &[TableCluster], points: &[f64], rows: &[Vec<C64>], rg: &[(usize, usize)], work: &mut Work) -> Result<Vec<f64>, String> {
     let mut scale = vec![0.0_f64; rg.len()];
     let mut change = vec![0.0_f64; rg.len()];
@@ -372,7 +386,8 @@ fn accuracy(plan: &FoldPlan, x: usize, clusters: &[TableCluster], points: &[f64]
 /// coefficients chop (`standard_chop` at the quantity's measured accuracy, `accuracy`: the plateau found in their own
 /// envelope, its height theirs); the series kept to the largest cutoff over the quantities. What the samples' errors
 /// leave in it the residuals book (`residuals`). Err where a sample fails or no plateau shows by `MAX_DEGREE`.
-fn piece(plan: &FoldPlan, x: usize, clusters: &[TableCluster], sums: &[usize], a: f64, b: f64, work: &mut Work) -> Result<TablePiece, String> {
+#[allow(clippy::too_many_arguments)]
+fn piece(plan: &FoldPlan, x: usize, clusters: &[TableCluster], sums: &[usize], centres: &[f64], a: f64, b: f64, work: &mut Work) -> Result<TablePiece, String> {
     let d = plan.blocks[x].states.len();
     let rg = ranges(d, clusters);
     let mut n = 16usize;
@@ -422,8 +437,8 @@ fn piece(plan: &FoldPlan, x: usize, clusters: &[TableCluster], sums: &[usize], a
             z.push(r);
         }
     }
-    let mut p = TablePiece { a, b, degree, coefficients, samples: points, norms, tail, residual: [0.0; 3] };
-    p.residual = residuals(plan, x, clusters, &p, work);
+    let mut p = TablePiece { a, b, degree, coefficients, samples: points, norms, tail, residual: [0.0; 2], shifted: Vec::new() };
+    (p.residual, p.shifted) = residuals(plan, x, clusters, centres, &p, work);
     Ok(p)
 }
 
@@ -467,9 +482,10 @@ fn bound_of(m: &[C64], d: usize) -> f64 {
 /// blocks B(s) (block-diagonal, the centres on the diagonal) the polynomials the node evaluates, W̃W − 1 and
 /// W̃G₀W − B are polynomials in t of degree 2N + 1 at most; their Chebyshev coefficients by T_jT_k = (T_{j+k} + T_{|j−k|})/2,
 /// and sup_t ‖P(t)‖ ≤ Σ_m ‖P_m‖ (|T_m| ≤ 1). Each adds the node's own evaluation of the sums, (N + 1)·u times the
-/// products of the series' norms summed. Returns [sup ‖W̃W − 1‖, sup ‖W̃G₀W − B‖, sup ‖T̂ − W̃SW‖] (the last the slope's
-/// table against the product of the two others'). Work: (N + 1)²·d³ a product, counted.
-fn residuals(plan: &FoldPlan, x: usize, clusters: &[TableCluster], p: &TablePiece, work: &mut Work) -> [f64; 3] {
+/// products of the series' norms summed. Returns [sup ‖W̃W − 1‖, sup ‖T̂ − W̃SW‖] (the slope's table against the
+/// product of the two others') and per centre c (round 18) sup ‖W̃(G₀ − c)W − (B − c)‖, made with G₀ − c and B − c
+/// themselves (their rounding at the shifted sizes). Work: (N + 1)²·d³ a product, counted.
+fn residuals(plan: &FoldPlan, x: usize, clusters: &[TableCluster], centres: &[f64], p: &TablePiece, work: &mut Work) -> ([f64; 2], Vec<f64>) {
     let blk = &plan.blocks[x];
     let d = blk.states.len();
     let d2 = d * d;
@@ -478,7 +494,7 @@ fn residuals(plan: &FoldPlan, x: usize, clusters: &[TableCluster], p: &TablePiec
     let series = |off: usize| -> Vec<Mat> { (0..=n).map(|k| Mat { rows: d, cols: d, data: p.coefficients[k * width + off..k * width + off + d2].to_vec() }).collect() };
     let (w, wt) = (series(0), series(d2));
     let hat = series(2 * d2 + clusters.iter().map(|c| c.states.len().pow(2)).sum::<usize>());
-    // B per order: the clusters' blocks laid on the block, the centres on order 0's diagonal.
+    // B − c per order: the clusters' blocks laid on the block, c_c − c on order 0's diagonal (below, per centre).
     let mut b: Vec<Mat> = (0..=n).map(|_| zeros(d, d)).collect();
     for (k, bk) in b.iter_mut().enumerate() {
         let mut off = 2 * d2;
@@ -492,14 +508,8 @@ fn residuals(plan: &FoldPlan, x: usize, clusters: &[TableCluster], p: &TablePiec
             off += m * m;
         }
     }
-    for cl in clusters {
-        for i in 0..cl.states.len() {
-            b[0][(cl.at + i, cl.at + i)] += C64::real(cl.centre);
-        }
-    }
-    // G₀ = B_X + s·S_X with s = mid + half·t: order 0 B_X + mid·S, order 1 half·S.
+    // G₀ − c = B_X − c + s·S_X with s = mid + half·t: order 0 B_X − c + mid·S, order 1 half·S.
     let (mid, half) = (0.5 * (p.a + p.b), 0.5 * (p.b - p.a));
-    let g = [from_fn(d, d, |i, j| blk.b[i * d + j] + blk.s[i * d + j] * mid), from_fn(d, d, |i, j| blk.s[i * d + j] * half)];
     let product = |a: &[Mat], c: &[Mat], work: &mut Work| -> Vec<Mat> {
         let mut out: Vec<Mat> = (0..a.len() + c.len() - 1).map(|_| zeros(d, d)).collect();
         for (j, aj) in a.iter().enumerate() {
@@ -517,11 +527,6 @@ fn residuals(plan: &FoldPlan, x: usize, clusters: &[TableCluster], p: &TablePiec
     for i in 0..d {
         nn[0][(i, i)] -= C64::ONE;
     }
-    let gw = product(&g, &w, work);
-    let mut mm = product(&wt, &gw, work);
-    for (k, bk) in b.iter().enumerate() {
-        mm[k].add_scaled(C64::real(-1.0), bk);
-    }
     // T̂ − W̃SW, S constant in s.
     let smat = [Mat { rows: d, cols: d, data: blk.s.clone() }];
     let sw_series = product(&smat, &w, work);
@@ -530,9 +535,28 @@ fn residuals(plan: &FoldPlan, x: usize, clusters: &[TableCluster], p: &TablePiec
         tt[k].add_scaled(C64::real(-1.0), hk);
     }
     let sum = |s: &[Mat]| s.iter().map(|m| bound_of(&m.data, d)).sum::<f64>();
-    let (sw, swt, sb, sg, ss, sh) = (sum(&w), sum(&wt), sum(&b), sum(&g), sum(&smat), sum(&hat));
+    let (sw, swt, ss, sh) = (sum(&w), sum(&wt), sum(&smat), sum(&hat));
     let rounding = (n + 1) as f64 * UNIT_ROUNDOFF;
-    [sum(&nn) + rounding * 2.0 * sw * swt, sum(&mm) + rounding * (3.0 * swt * sg * sw + sb), sum(&tt) + rounding * (2.0 * swt * ss * sw + sh)]
+    // Per centre: W̃(G₀ − c)W − (B − c), G₀ − c and B − c made at their own (shifted) sizes.
+    let shifted = centres
+        .iter()
+        .map(|&c| {
+            let g = [from_fn(d, d, |i, j| blk.b[i * d + j] + blk.s[i * d + j] * mid - if i == j { C64::real(c) } else { C64::ZERO }), from_fn(d, d, |i, j| blk.s[i * d + j] * half)];
+            let mut bc = b.clone();
+            for cl in clusters {
+                for i in 0..cl.states.len() {
+                    bc[0][(cl.at + i, cl.at + i)] += C64::real(cl.centre - c);
+                }
+            }
+            let gw = product(&g, &w, work);
+            let mut mm = product(&wt, &gw, work);
+            for (k, bk) in bc.iter().enumerate() {
+                mm[k].add_scaled(C64::real(-1.0), bk);
+            }
+            sum(&mm) + rounding * (3.0 * swt * sum(&g) * sw + sum(&bc))
+        })
+        .collect();
+    ([sum(&nn) + rounding * 2.0 * sw * swt, sum(&tt) + rounding * (2.0 * swt * ss * sw + sh)], shifted)
 }
 
 impl SpectralTables {
@@ -604,9 +628,14 @@ impl BlockTable {
                     .fold(0.0, f64::max)
             })
             .collect();
+        // Each sum's centre: its columns' energies at s = ½, their mean.
+        let centres: Vec<f64> = sums.iter().map(|&zi| {
+            let e = &plan.amplitudes[zi].energies;
+            e.iter().map(|e| e[0] + 0.5 * e[1]).sum::<f64>() / e.len().max(1) as f64
+        }).collect();
         // One piece, [0, 1].
-        let pieces = vec![piece(plan, x, &clusters, &sums, 0.0, 1.0, work)?];
-        Ok(BlockTable { d, clusters, squares, pieces, sums, drift })
+        let pieces = vec![piece(plan, x, &clusters, &sums, &centres, 0.0, 1.0, work)?];
+        Ok(BlockTable { d, clusters, squares, pieces, sums, drift, centres })
     }
 
     /// The block's spectrum at s off its table (§7.5, impl-n `BlockTable::fill`). Err where a cluster block's
@@ -638,6 +667,8 @@ impl BlockTable {
         let wt = Mat { rows: d, cols: d, data: sums[d2..2 * d2].to_vec() };
         let hat = &sums[2 * d2 + self.squares..];
         let mut values = vec![C64::ZERO; d];
+        // Λ_c − c_c as decomposed (before the centre is added back): the clusters' own residual about their centres.
+        let mut raw = vec![C64::ZERO; d];
         let mut right = zeros(d, d);
         let mut left = zeros(d, d);
         let mut u_all = zeros(d, d);
@@ -662,6 +693,7 @@ impl BlockTable {
                 work += w;
                 for (kk, &sk) in part.iter().enumerate() {
                     values[cl.at + sk] = scratch.out.values[kk] + C64::real(cl.centre);
+                    raw[cl.at + sk] = scratch.out.values[kk];
                     for (ii, &si) in part.iter().enumerate() {
                         u_all[(cl.at + si, cl.at + sk)] = scratch.out.right[(ii, kk)];
                         ui_all[(cl.at + sk, cl.at + si)] = scratch.out.left[(kk, ii)];
@@ -728,45 +760,53 @@ impl BlockTable {
             })
             .collect();
         work += Work((DIVISION + 3.0) * (self.sums.len() * p.samples.len()) as f64);
-        // The residual through U: V = W·U, V⁻¹ = U⁻¹·W̃, so N − 1 = U⁻¹(W̃W − 1)U and M − Λ = U⁻¹(W̃G₀W − B)U +
-        // (U⁻¹BU − Λ); U block-diagonal, its norms the largest block's.
-        let (mut nu, mut nui, mut own) = (0.0_f64, 0.0_f64, 0.0_f64);
+        // The residual through U (round 18, spec §7.5): V = W·U, V⁻¹ = U⁻¹·W̃, so N − 1 = U⁻¹(W̃W − 1)U + (U⁻¹U − 1) and,
+        // about any c, V⁻¹(G₀ − c)V − (Λ − c) = U⁻¹(W̃(G₀ − c)W − (B − c))U + [U_c⁻¹(B_c − c_c)U_c − (Λ_c − c_c)]
+        // + (c_c − c)(U_c⁻¹U_c − 1) per cluster; U block-diagonal, its norms the largest block's.
+        let (mut nu, mut nui, mut own, mut unit) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
         for cl in &self.clusters {
             let m = cl.states.len();
             let u: Vec<C64> = (0..m * m).map(|k| u_all[(cl.at + k / m, cl.at + k % m)]).collect();
             let ui: Vec<C64> = (0..m * m).map(|k| ui_all[(cl.at + k / m, cl.at + k % m)]).collect();
             nu = nu.max(norm_bound(&u, m));
             nui = nui.max(norm_bound(&ui, m));
-            // U⁻¹BU − Λ of the cluster block (B with its centre).
+            // U_c⁻¹(B_c − c_c)U_c − (Λ_c − c_c) of the cluster block, about its centre.
             let off = 2 * d2 + self.clusters.iter().take_while(|c| c.at < cl.at).map(|c| c.states.len().pow(2)).sum::<usize>();
             let mut bu = vec![C64::ZERO; m * m];
             for i in 0..m {
                 for j in 0..m {
                     for q in 0..m {
-                        let mut bq = sums[off + i * m + q];
-                        if i == q {
-                            bq += C64::real(cl.centre);
-                        }
-                        bu[i * m + j] += bq * u[q * m + j];
+                        bu[i * m + j] += sums[off + i * m + q] * u[q * m + j];
                     }
                 }
             }
             let mut r = vec![C64::ZERO; m * m];
+            let mut e = vec![C64::ZERO; m * m];
             for i in 0..m {
                 for j in 0..m {
                     for q in 0..m {
                         r[i * m + j] += ui[i * m + q] * bu[q * m + j];
+                        e[i * m + j] += ui[i * m + q] * u[q * m + j];
                     }
                     if i == j {
-                        r[i * m + j] -= values[cl.at + i];
+                        r[i * m + j] -= raw[cl.at + i];
+                        e[i * m + j] -= C64::ONE;
                     }
                 }
             }
             own = own.max(norm_bound(&r, m));
-            work += Work(COMPLEX * (2 * m * m * m) as f64);
+            unit = unit.max(norm_bound(&e, m));
+            work += Work(COMPLEX * (3 * m * m * m) as f64);
         }
         let kappa = nu * nui;
-        let residual = [kappa * p.residual[0], kappa * p.residual[1] + own, kappa * p.residual[2]];
-        Ok((Read { values, right, left, s_hat, norms, residual }, work))
+        let residual = [kappa * p.residual[0] + unit, kappa * p.residual[1]];
+        let shifted = self
+            .centres
+            .iter()
+            .zip(&p.shifted)
+            .map(|(&c, &res)| kappa * res + own + self.clusters.iter().map(|cl| (cl.centre - c).abs()).fold(0.0, f64::max) * unit)
+            .collect();
+        work += Work(4.0 * (self.centres.len() * self.clusters.len()) as f64);
+        Ok((Read { values, right, left, s_hat, norms, residual, shifted }, work))
     }
 }

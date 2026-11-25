@@ -564,8 +564,8 @@ pub(crate) fn landed(site: &Site, rho: &Mat, work: &mut Work) -> Option<Landed> 
     for j in &site.lab.jumps {
         let (kick, lambda, w) = super::lab::kick(j, rho);
         *work += w;
-        let (lr, w1) = Mat::mul(&j.value, rho);
-        let (lrl, w2) = Mat::mul(&lr, &j.value.adjoint());
+        let (lr, w1) = j.mul(None, rho);
+        let (lrl, w2) = j.mul_adjoint(&lr);
         *work += w1 + w2;
         *work += l.add_scaled(C64::ONE, &lrl);
         rate += lambda;

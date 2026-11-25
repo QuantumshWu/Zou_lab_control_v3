@@ -25,6 +25,7 @@ pub struct Work(pub f64);
 impl Add for Work {
     type Output = Work;
     /// The sum of two counts. Work: none counted.
+    #[inline]
     fn add(self, other: Work) -> Work {
         Work(self.0 + other.0)
     }
@@ -32,6 +33,7 @@ impl Add for Work {
 
 impl AddAssign for Work {
     /// Adds a count. Work: none counted.
+    #[inline]
     fn add_assign(&mut self, other: Work) {
         self.0 += other.0;
     }
@@ -40,6 +42,7 @@ impl AddAssign for Work {
 impl Mul<f64> for Work {
     type Output = Work;
     /// A count repeated `times` times (times ≥ 0). Work: none counted.
+    #[inline]
     fn mul(self, times: f64) -> Work {
         Work(self.0 * times)
     }

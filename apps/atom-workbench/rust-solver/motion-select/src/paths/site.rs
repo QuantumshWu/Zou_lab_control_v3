@@ -13,6 +13,14 @@ use motion_core::{Mat, Vec3, Work, C64};
 use motion_model::riccati::{self, DerivOp, Dual, Fold, Rates, Sector};
 use motion_model::{decompose, refine_ground, BlockEig, Making as NodeMaking, Node};
 
+/// A step's mark of the live heap (`crate::memory`: the tests' measurement with the `prof` feature); nothing otherwise.
+macro_rules! mark {
+    ($name:expr) => {
+        #[cfg(all(test, feature = "prof"))]
+        crate::memory::mark($name);
+    };
+}
+
 /// The variants (spec §9.4), in the scan's fixed order.
 pub(crate) const V: usize = 0;
 pub(crate) const A: usize = 1;
@@ -194,8 +202,10 @@ impl Site {
         }
         let (sector, w) = Sector::of(node, &eig, t)?;
         work += w;
+        mark!("F3-F4 sector");
         let (op, w) = sector.derivative_op(at);
         work += w;
+        mark!("F6 L-dot op");
         let op2 = if lo.is_some() || hi.is_some() {
             let (o, w) = sector.second_derivative_op(lo, at, hi)?;
             work += w;
@@ -203,18 +213,22 @@ impl Site {
         } else {
             None
         };
-        let (lab, w) = lab::at(node, t);
-        work += w;
+        mark!("F7 L-ddot op");
         let mut made = Made::Unseparated;
+        // L̂̇ and L̂̈, held only while read: `slow` lets them go at their last use (round 17) and hands them back where
+        // it fails before; the whole sector's cell makes them again where they are gone (the same numbers).
+        let mut ops = Some((op, op2));
         if !whole {
             let p = slow_set(&sector, k);
             if p.len() == sector.dimension {
                 // P every place, Q empty: no fold, the whole sector itself (structure, not cost).
                 made = Made::Dearer;
             } else {
-                let (m, w) = slow(&sector, &op, op2.as_ref(), &p, dual_wanted);
+                let (op, op2) = ops.take().expect("the operators");
+                let (m, back, w) = slow(&sector, op, op2, &p, dual_wanted);
                 work += w;
                 made = m;
+                ops = back;
             }
         }
         let sep = !matches!(made, Made::Unseparated);
@@ -224,13 +238,36 @@ impl Site {
         let (kind, dual) = match made {
             Made::Slow(s, dual) => (Kind::Slow(s), dual),
             Made::Unseparated | Made::Dearer => {
+                let (op, op2) = match ops.take() {
+                    Some(held) => held,
+                    None => {
+                        let (op, w) = sector.derivative_op(at);
+                        work += w;
+                        let op2 = if lo.is_some() || hi.is_some() {
+                            let (o, w) = sector.second_derivative_op(lo, at, hi)?;
+                            work += w;
+                            Some(o)
+                        } else {
+                            None
+                        };
+                        (op, op2)
+                    }
+                };
                 let (cell, w) = whole_cell(&sector, &eig, &op, op2.as_ref())?;
                 work += w;
                 (Kind::Whole(cell), None)
             }
         };
+        drop(ops);
+        mark!("slow block held");
+        // The readings' operators, made last: kept by the Site, read by no step of F5–F12.
+        let (lab, w) = lab::at(node, t);
+        work += w;
+        mark!("lab");
         let v = at.velocity;
-        Ok((Some(Site { t, r: node.r, kappa: node.kappa, v, eig, sector, lab, lift: shown_lift(node, making), kind, sep, dual }), work))
+        let site = Site { t, r: node.r, kappa: node.kappa, v, eig, sector, lab, lift: shown_lift(node, making), kind, sep, dual };
+        mark!("Site made");
+        Ok((Some(site), work))
     }
 }
 
@@ -334,11 +371,14 @@ fn rows_pq(m: &Mat, p: &[usize], q: &[usize]) -> (Mat, Mat) {
     (sub(m, p, &all), sub(m, q, &all))
 }
 
-/// a − b·c. Work: the product, counted.
+/// a − b·c, written over the product's own buffer. Work: the product, counted.
 fn minus_product(a: &Mat, b: &Mat, c: &Mat, work: &mut Work) -> Mat {
-    let (bc, w) = Mat::mul(b, c);
+    let (mut bc, w) = Mat::mul(b, c);
     *work += w;
-    Mat { rows: a.rows, cols: a.cols, data: a.data.iter().zip(&bc.data).map(|(x, y)| *x - *y).collect() }
+    for (y, x) in bc.data.iter_mut().zip(&a.data) {
+        *y = *x - *y;
+    }
+    bc
 }
 
 /// ‖A‖_F.
@@ -368,16 +408,19 @@ enum Made {
     Dearer,
 }
 
-/// F5–F11 on P (spec §5, §9.3). Work: counted.
-fn slow(sector: &Sector, op: &DerivOp, op2: Option<&DerivOp>, p: &[usize], dual_wanted: bool) -> (Made, Work) {
+/// F5–F11 on P (spec §5, §9.3), the operators L̂̇ (`op`) and L̂̈ (`op2`) taken and let go at their last use; they are
+/// handed back where the node fails before it (none where they are gone). Every intermediate is let go at its last
+/// use (round 17: the live heap of a reference node within a core's cache). Work: counted.
+#[allow(clippy::type_complexity)]
+fn slow(sector: &Sector, op: DerivOp, op2: Option<DerivOp>, p: &[usize], dual_wanted: bool) -> (Made, Option<(DerivOp, Option<DerivOp>)>, Work) {
     let mut work = Work::default();
     let d = sector.dimension;
     // F5.
-    let Ok((mut fold, w)) = riccati::fold_slow(sector, p) else { return (Made::Unseparated, work) };
+    let Ok((mut fold, w)) = riccati::fold_slow(sector, p) else { return (Made::Unseparated, Some((op, op2)), work) };
     work += w;
+    mark!("F5 fold");
     let q = fold.fast().to_vec();
     let s = p.len();
-    let x = fold.x.clone();
     // F8: the five solves (spec §9.3), their sep readings kept for F9.
     let mut seps: Vec<Option<f64>> = Vec::new();
     let mut solve_error: f64 = 0.0;
@@ -388,58 +431,96 @@ fn slow(sector: &Sector, op: &DerivOp, op2: Option<&DerivOp>, p: &[usize], dual_
         solve_error = solve_error.max(solved.err);
         Some(solved)
     };
-    let ix = stacked(d, p, &q, Some(&x));
-    let (l1, w) = op.apply(sector, &ix);
-    work += w;
-    let (l1_p, l1_q) = rows_pq(&l1, p, &q);
-    let ric = minus_product(&l1_q, &x, &l1_p, &mut work);
-    let scale = frobenius(&l1_q) + frobenius(&x) * frobenius(&l1_p);
-    let Some(xd) = solve(&fold, &combine(-1.0, &ric, 0.0, &ric), scale, &mut work) else { return (Made::Unseparated, work) };
+    let x = &fold.x;
+    let ix = stacked(d, p, &q, Some(x));
+    let (l1_p, l1_q) = {
+        let (l1, w) = op.apply(sector, &ix);
+        work += w;
+        rows_pq(&l1, p, &q)
+    };
+    let (ric, scale) = {
+        let ric = minus_product(&l1_q, x, &l1_p, &mut work);
+        let scale = frobenius(&l1_q) + frobenius(x) * frobenius(&l1_p);
+        (ric, scale)
+    };
+    drop(l1_q);
+    mark!("F8 L1 apply");
+    let Some(xd) = solve(&fold, &combine(-1.0, &ric, 0.0, &ric), scale, &mut work) else { return (Made::Unseparated, Some((op, op2)), work) };
+    drop(ric);
     let (x_dot, r_xd) = (xd.y, xd.r_s);
-    let Some(x1s) = solve(&fold, &x_dot, frobenius(&x_dot), &mut work) else { return (Made::Unseparated, work) };
+    mark!("F8 X-dot");
+    let Some(x1s) = solve(&fold, &x_dot, frobenius(&x_dot), &mut work) else { return (Made::Unseparated, Some((op, op2)), work) };
     let (x1, r_x1) = (x1s.y, x1s.r_s);
+    mark!("F8 X1");
     let lambda_lag = sum(&fold.lambda, &r_x1);
     let l_tilde1 = sum(&l1_p, &r_xd);
-    let (l2, w) = second(sector, op2, &ix);
-    work += w;
-    let (l2_p, l2_q) = rows_pq(&l2, p, &q);
-    let (l3, w) = op.apply(sector, &lower(d, s, &q, &x_dot));
-    work += w;
-    let (l3_p, l3_q) = rows_pq(&l3, p, &q);
+    let (l2_p, l2_q) = {
+        let (l2, w) = second(sector, op2.as_ref(), &ix);
+        work += w;
+        rows_pq(&l2, p, &q)
+    };
+    drop((ix, op2));
+    let (l3_p, l3_q) = {
+        let (l3, w) = op.apply(sector, &lower(d, s, &q, &x_dot));
+        work += w;
+        rows_pq(&l3, p, &q)
+    };
+    mark!("F8 L2 L3 apply");
     // 𝒮(Ẍ) = −(L2_Q − X̃L2_P) − 2[(L3_Q − X̃L3_P) − Ẋ·L1_P] + 2Ẋ·R_Ẋ.
-    let ric2 = minus_product(&l2_q, &x, &l2_p, &mut work);
-    let inner = {
-        let a = minus_product(&l3_q, &x, &l3_p, &mut work);
-        minus_product(&a, &x_dot, &l1_p, &mut work)
+    let (rhs, scale) = {
+        let ric2 = minus_product(&l2_q, x, &l2_p, &mut work);
+        drop(l2_q);
+        let inner = {
+            let a = minus_product(&l3_q, x, &l3_p, &mut work);
+            minus_product(&a, &x_dot, &l1_p, &mut work)
+        };
+        drop((l3_q, l1_p));
+        let (xr, w) = Mat::mul(&x_dot, &r_xd);
+        work += w;
+        let rhs = Mat {
+            rows: ric2.rows,
+            cols: ric2.cols,
+            data: ric2.data.iter().zip(&inner.data).zip(&xr.data).map(|((r, n), m)| -*r - n.scale(2.0) + m.scale(2.0)).collect(),
+        };
+        let scale = frobenius(&ric2) + 2.0 * frobenius(&inner) + 2.0 * frobenius(&xr);
+        (rhs, scale)
     };
-    let (xr, w) = Mat::mul(&x_dot, &r_xd);
-    work += w;
-    let rhs = Mat {
-        rows: ric2.rows,
-        cols: ric2.cols,
-        data: ric2.data.iter().zip(&inner.data).zip(&xr.data).map(|((r, n), m)| -*r - n.scale(2.0) + m.scale(2.0)).collect(),
-    };
-    let scale = frobenius(&ric2) + 2.0 * frobenius(&inner) + 2.0 * frobenius(&xr);
-    let Some(xdd) = solve(&fold, &rhs, scale, &mut work) else { return (Made::Unseparated, work) };
+    let Some(xdd) = solve(&fold, &rhs, scale, &mut work) else { return (Made::Unseparated, None, work) };
+    drop(rhs);
     let (x_ddot, r_xdd) = (xdd.y, xdd.r_s);
+    mark!("F8 X-ddot");
     let l_tilde2 = sum(&sum(&l2_p, &combine(2.0, &l3_p, 0.0, &l3_p)), &r_xdd);
+    drop((l2_p, l3_p, r_xdd));
     // 𝒮̇X¹ = (L4_Q − X̃L4_P) − Ẋ·R_X¹ − X¹·Λ̃₁; Ẋ¹ = solve(Ẍ − 𝒮̇X¹).
-    let (l4, w) = op.apply(sector, &lower(d, s, &q, &x1));
-    work += w;
-    let (l4_p, l4_q) = rows_pq(&l4, p, &q);
+    let (l4_p, l4_q) = {
+        let (l4, w) = op.apply(sector, &lower(d, s, &q, &x1));
+        work += w;
+        rows_pq(&l4, p, &q)
+    };
+    drop(op);
     let s_dot = {
-        let a = minus_product(&l4_q, &x, &l4_p, &mut work);
+        let a = minus_product(&l4_q, x, &l4_p, &mut work);
         let b = minus_product(&a, &x_dot, &r_x1, &mut work);
         minus_product(&b, &x1, &l_tilde1, &mut work)
     };
+    drop((l4_p, l4_q));
+    mark!("F8 L4 apply");
     let rhs1 = combine(1.0, &x_ddot, -1.0, &s_dot);
-    let Some(x1d) = solve(&fold, &rhs1, frobenius(&x_ddot) + frobenius(&s_dot), &mut work) else { return (Made::Unseparated, work) };
+    let scale1 = frobenius(&x_ddot) + frobenius(&s_dot);
+    drop(s_dot);
+    let Some(x1d) = solve(&fold, &rhs1, scale1, &mut work) else { return (Made::Unseparated, None, work) };
+    drop(rhs1);
     // Z² = solve(Ẋ¹ + X¹·R_X¹), Λ_Z² = Λ_lag + R_Z².
     let (xrx, w) = Mat::mul(&x1, &r_x1);
     work += w;
-    let Some(z2s) = solve(&fold, &sum(&x1d.y, &xrx), frobenius(&x1d.y) + frobenius(&xrx), &mut work) else { return (Made::Unseparated, work) };
+    let rhs2 = sum(&x1d.y, &xrx);
+    let scale2 = frobenius(&x1d.y) + frobenius(&xrx);
+    drop((x1d, xrx));
+    let Some(z2s) = solve(&fold, &rhs2, scale2, &mut work) else { return (Made::Unseparated, None, work) };
+    drop(rhs2);
     let (z2, r_z2) = (z2s.y, z2s.r_s);
     let lambda_z2 = sum(&lambda_lag, &r_z2);
+    mark!("F8 X1-dot Z2");
     // F10 before F9: the dual's sep is one of the node's readings.
     let dual = if dual_wanted {
         match riccati::dual(&fold) {
@@ -448,7 +529,7 @@ fn slow(sector: &Sector, op: &DerivOp, op2: Option<&DerivOp>, p: &[usize], dual_
                 seps.push(dl.sep);
                 Some(dl)
             }
-            Err(_) => return (Made::Unseparated, work),
+            Err(_) => return (Made::Unseparated, None, work),
         }
     } else {
         None
@@ -456,21 +537,23 @@ fn slow(sector: &Sector, op: &DerivOp, op2: Option<&DerivOp>, p: &[usize], dual_
     // F9: the node check and Λ_k's one decomposition.
     let (separated, e_k, w_k) = riccati::separated(&fold, &seps);
     work += w_k;
-    let Some(e_k) = e_k.filter(|_| separated) else { return (Made::Unseparated, work) };
+    let Some(e_k) = e_k.filter(|_| separated) else { return (Made::Unseparated, None, work) };
     fold.slim();
+    mark!("F9 slim");
     // F11: the three cells (each sub-step decomposes its own middle's generator, §9.5); the whole sector's one cell
     // where the slow ones cost more: a sub-step's decomposition and products scale as k³, three slow cells of s against
     // one of d.
     // N's cell on F9's eig(Λ_k) (one decomposition, one place); V's and A's decompose their own Λ when advanced.
     let made = [cells(&lambda_z2, &l_tilde1, &l_tilde2), cells(&lambda_lag, &l_tilde1, &l_tilde2), cells_on(&fold.lambda, &l_tilde1, &l_tilde2, &e_k, w_k)];
-    let [Ok((cv, _)), Ok((ca, _)), Ok((cn, wn))] = made else { return (Made::Unseparated, work) };
+    let [Ok((cv, _)), Ok((ca, _)), Ok((cn, wn))] = made else { return (Made::Unseparated, None, work) };
     work += wn;
     if 3.0 * (s as f64).powi(3) > (d as f64).powi(3) {
-        return (Made::Dearer, work);
+        return (Made::Dearer, None, work);
     }
     let memory = riccati::memory(&e_k.values);
     let slow = Slow { fold, q, x_dot, x_ddot, x1, z2, solve_error, memory, cells: [cv, ca, cn] };
-    (Made::Slow(Box::new(slow), dual), work)
+    mark!("F11 cells");
+    (Made::Slow(Box::new(slow), dual), None, work)
 }
 
 /// F12: L̂ = diag(μ) + B·C, L̂̇ and L̂̈ dense d × d in the dressed basis, one cell shared by every variant. Work: the

@@ -223,6 +223,8 @@ thread_local! {
 thread_local! {
     /// The table road's largest booked term of the last node: (class, numerator, denominator) -- the tests' look.
     pub(crate) static SHIFTED: std::cell::Cell<(usize, f64, f64)> = const { std::cell::Cell::new((0, 0.0, 0.0)) };
+    /// The table road's x2 terms, the largest since the tests reset it: [max|D|·|z − c|·‖N − 1‖, max|D|·‖M − Λ‖].
+    pub(crate) static X2_TERMS: std::cell::Cell<[f64; 2]> = const { std::cell::Cell::new([0.0; 2]) };
 }
 #[cfg(test)]
 fn stage(k: usize, clock: &mut std::time::Instant, work: Work, last: &mut f64) {
@@ -332,10 +334,11 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
         // of the denominator, booked by x = r·(‖ΔG‖ + |ΔE|), ε = x/(1 − x), g = r·(‖∇ΔG‖ + |∇ΔE|) per amplitude sum,
         // r(s) the table's Neumann bound inflated by the members' offsets, r/(1 − |f_m|·r). x ≥ 1 for a sum: refused.
         // The table's decomposition is the exact one of G₀ up to its residual: with N = V⁻¹V and M = V⁻¹G₀V as made,
-        // (z − G₀)⁻¹ = V(zN − M)⁻¹V⁻¹ exactly, so against V(z − Λ)⁻¹V⁻¹ the change is booked by
-        // x2 = max|D|·(max|z|·‖N − 1‖ + ‖M − Λ‖), ε2 = x2/(1 − x2), on the eigenbasis's size ‖V‖‖V⁻¹‖·max|D|; the
-        // two residuals bounded on the whole piece from its series when the table is made (`spectra::residuals`),
-        // through the clusters' U at the node.
+        // (z − G₀)⁻¹ = V(zN − M)⁻¹V⁻¹ exactly, and about any centre c, zN − M = (z − c)N − V⁻¹(G₀ − c)V, so against
+        // V(z − Λ)⁻¹V⁻¹ the change is booked by x2 = max|D|·(max|z − c|·‖N − 1‖ + ‖V⁻¹(G₀ − c)V − (Λ − c)‖) (round 18:
+        // c the sum's centre, the bound unchanged by a shift of every energy), ε2 = x2/(1 − x2), on the eigenbasis's size
+        // ‖V‖‖V⁻¹‖·max|D|; the residuals bounded on the whole piece from its series when the table is made
+        // (`spectra::residuals`), through the clusters' U at the node.
         // The slope read off the table, T̂_s, differs from V⁻¹SV by its residual δT (`Read::residual`): the gradient's
         // term V·D·(T̂_s·∂_is)·D·ŵ moves by at most ‖V‖‖V⁻¹‖·max|D|²·δT·max|∂_is| per unit of L·A.
         // Per amplitude sum: (ε, g, r, ε2, ‖V‖‖V⁻¹‖·max|D|, ‖V‖‖V⁻¹‖·max|D|²·δT).
@@ -346,7 +349,7 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
                     work += w;
                     stage(19, &mut clock, work, &mut last);
                     // The decomposition's residual, bounded on the piece at the table's making (no product here).
-                    let [n_res, m_res, t_res] = read.residual;
+                    let [n_res, t_res] = read.residual;
                     let vw = norm_bound(&read.right.data, d) * norm_bound(&read.left.data, d);
                     // The eigenvalues sorted by their real parts, for the exact nearest |z − λ| (below).
                     let mut by_re: Vec<C64> = read.values.clone();
@@ -374,11 +377,14 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
                         // max|D| and max|z| over the sum's columns and members, z = z_a(s) + f_m (the table road's), once per
                         // (column, member): the exact min_λ |z − λ|, from the nearest real part outward, stopping where
                         // |z − Re λ| alone reaches the best so far (|z − λ| ≥ |z − Re λ| for a real z).
+                        // About the sum's centre c_z (round 18): x2 = max|D|·(max|z − c_z|·‖N − 1‖ + ‖V⁻¹(G₀ − c_z)V − (Λ − c_z)‖),
+                        // invariant under a shift of every energy.
+                        let (centre, m_res) = (table.centres[q], read.shifted[q]);
                         let (mut dmax, mut zmax) = (0.0_f64, 0.0_f64);
                         for e in &z.energies {
                             for &f in &offs {
                                 let zz = e[0] + e[1] * point.s + f;
-                                zmax = zmax.max(zz.abs());
+                                zmax = zmax.max((zz - centre).abs());
                                 let k = by_re.partition_point(|l| l.re < zz);
                                 let mut best = f64::INFINITY;
                                 let (mut lo, mut hi) = (k, k);
@@ -406,6 +412,11 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
                             }
                         }
                         let x2 = dmax * (zmax * n_res + m_res);
+                        #[cfg(test)]
+                        X2_TERMS.with(|c| {
+                            let [a, b] = c.get();
+                            c.set([a.max(dmax * zmax * n_res), b.max(dmax * m_res)]);
+                        });
                         let (mut de, mut dde) = (0.0_f64, 0.0_f64);
                         for &col in &z.columns {
                             let (mut e, mut g) = (C64::ZERO, [C64::ZERO; 3]);

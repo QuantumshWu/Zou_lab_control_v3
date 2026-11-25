@@ -109,6 +109,7 @@ dependencies = [
  "motion-stats",
  "motion-step",
  "rayon",
+ "serde_json",
 ]
 
 [[package]]

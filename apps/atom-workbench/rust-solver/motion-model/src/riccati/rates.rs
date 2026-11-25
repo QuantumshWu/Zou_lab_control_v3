@@ -12,6 +12,92 @@
 use crate::node::Node;
 use motion_core::{Mat, Work, COMPLEX, C64, ELEMENTARY, MOVED};
 
+/// One beat component of a channel as the node holds it (`Node::component`): its slot and its elements (row,
+/// column) with their values and gradients, in the node's order.
+#[derive(Clone, Copy, Debug)]
+pub struct PartView<'a> {
+    pub slot: usize,
+    pub at: &'a [(u16, u16)],
+    pub value: &'a [C64],
+    pub grad: &'a [[C64; 3]],
+}
+
+impl PartView<'_> {
+    /// The value at each place of `pattern` (row-major ascending), nought where the component has no element: the
+    /// dense matrix's numbers there, read without making it (round 17).
+    pub fn value_on(&self, pattern: &[(usize, usize)]) -> Vec<C64> {
+        self.on(pattern, |e| self.value[e])
+    }
+
+    /// The gradient along axis i at each place of `pattern`, nought where the component has no element.
+    pub fn grad_on(&self, pattern: &[(usize, usize)], i: usize) -> Vec<C64> {
+        self.on(pattern, |e| self.grad[e][i])
+    }
+
+    fn on(&self, pattern: &[(usize, usize)], f: impl Fn(usize) -> C64) -> Vec<C64> {
+        let mut out = vec![C64::ZERO; pattern.len()];
+        for (e, &(b, a)) in self.at.iter().enumerate() {
+            if let Ok(k) = pattern.binary_search(&(b as usize, a as usize)) {
+                out[k] = f(e);
+            }
+        }
+        out
+    }
+
+    /// The places (row, column) where the value, or the gradient along axis i, is nonzero (`which` none: the value).
+    pub fn nonzero(&self, which: Option<usize>) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.at.iter().enumerate().filter(move |&(e, _)| match which {
+            None => self.value[e] != C64::ZERO,
+            Some(i) => self.grad[e][i] != C64::ZERO,
+        }).map(|(_, &(b, a))| (b as usize, a as usize))
+    }
+}
+
+/// A channel as the node holds it, sparse: per (class, emission axis) its components, in `Node::channels`' order (the
+/// classes in order, each class's components in order, a channel opened at its first component) -- the same channels
+/// without the n × n matrices `Node::channels` makes on each call (round 17: a reference node's live heap).
+#[derive(Clone, Debug)]
+pub struct ChannelView<'a> {
+    pub class: usize,
+    pub axis: usize,
+    pub parts: Vec<PartView<'a>>,
+}
+
+/// The node's channels, sparse (`ChannelView`). Work: none counted (views).
+pub fn channel_views(node: &Node) -> Vec<ChannelView<'_>> {
+    let mut out: Vec<ChannelView<'_>> = Vec::new();
+    for (ci, class) in node.classes().iter().enumerate() {
+        for k in 0..class.components.len() {
+            let (c, value, grad) = node.component(ci, k);
+            debug_assert!(
+                {
+                    let mut seen: Vec<(u16, u16)> = c.entries.clone();
+                    seen.sort_unstable();
+                    seen.windows(2).all(|w| w[0] != w[1])
+                },
+                "a component's elements at distinct places"
+            );
+            let at = match out.iter().position(|ch| ch.class == ci && ch.axis == c.axis as usize) {
+                Some(i) => i,
+                None => {
+                    out.push(ChannelView { class: ci, axis: c.axis as usize, parts: Vec::new() });
+                    out.len() - 1
+                }
+            };
+            out[at].parts.push(PartView { slot: c.slot as usize, at: &c.entries, value, grad });
+        }
+    }
+    out
+}
+
+/// The union of places, row-major ascending.
+pub fn union(places: impl Iterator<Item = (usize, usize)>) -> Vec<(usize, usize)> {
+    let mut at: Vec<(usize, usize)> = places.collect();
+    at.sort_unstable();
+    at.dedup();
+    at
+}
+
 /// A channel's L_c and L̇_c at the node's t on one pattern of nonzeros (row, column), row-major ascending: the union of
 /// its components' values' and gradients' nonzeros, so that L̇_c = Σ_k e^{−iΩ_k t}(−iΩ_k L_c⁽ᵏ⁾ + v·∇L_c⁽ᵏ⁾) is made on
 /// these places alone (the coordinator's ruling, round 14). Rows below `GROUND` (the channels land on the ground
@@ -57,8 +143,9 @@ pub struct Rates {
 impl Rates {
     /// The Rates of a node at (t, v) (spec 16 §9.3 F2). Owner: "相邻节点交接的导数原料 Rates". Precondition: the node
     /// at the path's point of time t; `velocity` the path's v there. Guarantee: the module documentation's
-    /// quantities; the channels' on their nonzeros (`ChannelRates`). Work: per slot 5n² `COMPLEX`; per channel the
-    /// pattern's reads (one per element of its components' values and gradients) and per component and nonzero
+    /// quantities; the channels' on their nonzeros (`ChannelRates`), read off the node's sparse components
+    /// (`channel_views`). Work: per slot 5n² `COMPLEX`; per channel the pattern's reads (four per element of its
+    /// components) and per component and nonzero
     /// 3·`COMPLEX` + `ELEMENTARY` (v·∇ and the phase products); the decay's −(i/2)(∇_vL†L + L†∇_vL) per row of the
     /// pattern its nonzeros squared, twice -- counted.
     pub fn of(node: &Node, velocity: [f64; 3], t: f64) -> (Rates, Work) {
@@ -89,22 +176,22 @@ impl Rates {
         }
         let (mut channels, mut parts) = (Vec::new(), Vec::new());
         let half = C64::new(0.0, -0.5);
-        for c in node.channels() {
-            let mats = c.components.iter().flat_map(|p| std::iter::once(&p.value).chain(p.gradient.iter()));
-            let (at, w) = pattern(n, mats);
-            work += w;
+        for c in channel_views(node) {
+            // The pattern: every place where a component's value or gradient is nonzero.
+            let at = union(c.parts.iter().flat_map(|p| p.nonzero(None).chain((0..3).flat_map(move |i| p.nonzero(Some(i))))));
+            work += Work(MOVED * (4 * c.parts.iter().map(|p| p.at.len()).sum::<usize>()) as f64);
             let m = at.len();
             let (mut l, mut ldot, mut grad) = (vec![C64::ZERO; m], vec![C64::ZERO; m], vec![C64::ZERO; m]);
-            let mut kept = Vec::with_capacity(c.components.len());
-            for p in &c.components {
+            let mut kept = Vec::with_capacity(c.parts.len());
+            for p in &c.parts {
                 let ph = phases[p.slot];
                 let rate = C64::new(0.0, -beats[p.slot]);
-                let value: Vec<C64> = at.iter().map(|&(i, k)| p.value[(i, k)]).collect();
+                let value = p.value_on(&at);
                 let mut lg = vec![C64::ZERO; m];
                 for (i, &vi) in velocity.iter().enumerate() {
-                    if vi != 0.0 && p.gradient[i].rows == n {
-                        for (z, &(r, k)) in lg.iter_mut().zip(&at) {
-                            *z = *z + p.gradient[i][(r, k)].scale(vi);
+                    if vi != 0.0 {
+                        for (z, g) in lg.iter_mut().zip(p.grad_on(&at, i)) {
+                            *z = *z + g.scale(vi);
                         }
                     }
                 }
@@ -163,24 +250,6 @@ impl Rates {
         }
         (out, work)
     }
-}
-
-/// The nonzero places of the n × n matrices `mats` together (their union), row-major ascending; matrices of another
-/// size (an absent gradient) are skipped. Work: one per element read.
-pub(crate) fn pattern<'a>(n: usize, mats: impl Iterator<Item = &'a Mat>) -> (Vec<(usize, usize)>, Work) {
-    let mut seen = vec![false; n * n];
-    let mut read = 0usize;
-    for m in mats {
-        if m.rows != n || m.cols != n {
-            continue;
-        }
-        for (s, z) in seen.iter_mut().zip(&m.data) {
-            *s |= *z != C64::ZERO;
-        }
-        read += n * n;
-    }
-    let at = (0..n * n).filter(|&e| seen[e]).map(|e| (e / n, e % n)).collect();
-    (at, Work(read as f64))
 }
 
 /// out += α·A†B of two matrices on one pattern `at` (row-major ascending): out_ab += α·Σ_i conj(A_ia)·B_ib over each

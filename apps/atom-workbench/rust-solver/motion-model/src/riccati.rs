@@ -41,7 +41,7 @@ mod rates;
 mod sector;
 
 pub use kron::FastBlock;
-pub use rates::{ChannelRates, Rates};
+pub use rates::{channel_views, union, ChannelRates, ChannelView, PartView, Rates};
 pub use sector::DerivOp;
 
 use iterate::{before_last, fixed_point, frobenius};
