@@ -234,6 +234,9 @@ pub(crate) trait Tabled {
 /// The tables' run record (spec §2.2–§2.3; readers: the result's notes, `20_ownership.md` §3).
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct TableRecord {
+    /// Whether the tables were bought: false where no pair of terms keeps the deviation within the targets; the run
+    /// then takes the point fold at every node (spec §5: the tables are a fast way only) and the rest is zero.
+    pub bought: bool,
     /// The two tail shares (rate, friction), relative (spec §2.3); the pieces are laid to the rate share (the laying
     /// share, "铺到权衡时的水平").
     pub shares: (f64, f64),
@@ -297,8 +300,9 @@ impl Clone for Plan {
 impl Plan {
     /// Buys the tables for the model's fold at the run's own momenta (spec §2.2–§2.3). Owner: "对积表、片、项数 J、
     /// 份额". Precondition: `samples` the four sign combinations of the walked nodes' rms momentum. Guarantee: every
-    /// piece held within its share or void; (J_r*, J_f*) the least W of the 16 pairs. Work: the pieces' fixed
-    /// matrices and interpolations, counted.
+    /// piece held within its share or void; (J_r*, J_f*) the least W of the 16 pairs; where no pair keeps the
+    /// deviation within the targets, a plan without tables (`bought()` false: every node the point fold, recorded).
+    /// Work: the pieces' fixed matrices and interpolations, counted.
     pub fn buy(rs: &Rs, reach: Reach, samples: &[Vec3; 4]) -> Result<(Plan, Work), String> {
         buy_with(rs, reach, samples)
     }
@@ -307,6 +311,10 @@ impl Plan {
     /// coefficients and the contractions at the node's J, counted.
     pub fn node(&self, rs: &Rs, r: &Vec3, kappa: &Vec3, t: f64) -> Option<(Node, Work)> {
         node_with(self, rs, r, kappa, t)
+    }
+    /// Whether the tables were bought (`TableRecord::bought`); without them `node` gives none, uncounted.
+    pub fn bought(&self) -> bool {
+        self.record.bought
     }
     /// The reach bound, the one in the solver (spec §3; owner "可达范围界").
     pub fn reach(&self) -> &Reach {
@@ -514,21 +522,26 @@ pub(crate) fn buy_with<T: Tabled>(t: &T, reach: Reach, samples: &[Vec3; 4]) -> R
         }
     }
     let Some((_, jr, jf, share_r, share_f)) = best else {
-        return Err("tables: no pair of terms keeps the tables' deviation within the targets".into());
+        // No pair keeps the deviation within the targets: no tables this run, every node the point fold (spec §5).
+        let record = TableRecord::default();
+        return Ok((Plan { reach, record, pieces: Vec::new(), held: 0, refused: AtomicU64::new(0), beyond: AtomicU64::new(0) }, work));
     };
     let held = jr.max(jf) + 1;
     let (pieces, w) = lay::pieces(t, drift, share_r, held, offset)?;
     work += w;
-    let record = TableRecord { shares: (share_r, share_f), terms: (jr, jf), refused: 0, beyond: 0 };
+    let record = TableRecord { bought: true, shares: (share_r, share_f), terms: (jr, jf), refused: 0, beyond: 0 };
     Ok((Plan { reach, record, pieces, held, refused: AtomicU64::new(0), beyond: AtomicU64::new(0) }, work))
 }
 
 /// `Plan::node` on the fold's side `t` (spec §2–§4): the point's coefficients; its piece (void: refused); the
 /// interpolants at s; the class scales; ρ = max|δ|·r_p (ρ ≥ 1: refused); the least J per side within the shares
 /// (beyond the table's terms: the most it holds, counted); the contraction; the deviation (x_pop, x_T) the largest
-/// class deviation of each side. None where the fold fails at the point (not a refusal: the point fold reports it).
+/// class deviation of each side. None without tables (uncounted), and where the fold fails at the point (not a refusal: the point fold reports it).
 /// Work: the point, the evaluations, the scales and the contraction, all in the node's `work`, which is returned.
 pub(crate) fn node_with<T: Tabled>(plan: &Plan, t: &T, r: &Vec3, kappa: &Vec3, time: f64) -> Option<(Node, Work)> {
+    if !plan.record.bought {
+        return None;
+    }
     let (point, mut work) = t.point(r, kappa, time).ok()?;
     let s = t.intensity(&point);
     let piece = plan.piece_at(s);
