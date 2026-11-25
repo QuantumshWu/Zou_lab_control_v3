@@ -376,6 +376,11 @@ pub fn select(
     let mut n = WALKS;
     let mut halvings = 0;
     let mut spacing: Option<(f64, usize)> = None;
+    // The reference's and G's walks kept from round to round while the node spacing stands (spec §6: L grown by a
+    // candidate's τ_mem, more paths), and the walk of a candidate whose τ_mem grew L: what was walked is not walked
+    // again. Let go where h is halved.
+    let mut kept: Option<(f64, paths::Kept, paths::Kept)> = None;
+    let mut kept_candidates: Vec<(Retained, f64, paths::Kept)> = Vec::new();
     loop {
         if scouted.runs.len() < n {
             work += top_up.top_up(scouted, n - scouted.runs.len())?;
@@ -400,7 +405,14 @@ pub fn select(
         let mut paths = noded(&drawn)?;
         // The reference and G walked side by side (the prototype's `rayon::join`, impl-s select.rs l.764), kept for
         // the extensions.
-        let (r, g) = rayon::join(|| paths::walk_kept(&paths, &reference, true, None), || paths::walk_kept(&paths, &scout_model, false, None));
+        let (ref_before, g_before) = match kept.take() {
+            Some((at, r, g)) if at == paths.spacing => (Some(r), Some(g)),
+            _ => {
+                kept_candidates.clear();
+                (None, None)
+            }
+        };
+        let (r, g) = rayon::join(|| paths::walk_kept(&paths, &reference, true, ref_before), || paths::walk_kept(&paths, &scout_model, false, g_before));
         let ((mut ref_walk, mut ref_kept, w1), (mut g_walk, mut g_kept, w2)) = (r?, g?);
         work += w1 + w2;
         let (mut first, w) = paths::combine(&paths, &[&reference, &scout_model], vec![ref_walk.clone(), g_walk.clone()])?;
@@ -445,8 +457,8 @@ pub fn select(
             paths.late = late.late;
             strata::windows(&mut paths, &scouted.runs, anchor, memory);
             let (r, g) = rayon::join(|| paths::walk_kept(&paths, &reference, true, Some(ref_kept)), || paths::walk_kept(&paths, &scout_model, false, Some(g_kept)));
-            let ((rw, _, w1), (gw, _, w2)) = (r?, g?);
-            (ref_walk, g_walk) = (rw, gw);
+            let ((rw, rk, w1), (gw, gk, w2)) = (r?, g?);
+            (ref_walk, ref_kept, g_walk, g_kept) = (rw, rk, gw, gk);
             work += w1 + w2;
             let (f, w) = paths::combine(&paths, &[&reference, &scout_model], vec![ref_walk.clone(), g_walk.clone()])?;
             work += w;
@@ -456,6 +468,11 @@ pub fn select(
                 continue;
             }
         }
+        kept = Some((paths.spacing, ref_kept, g_kept));
+        // A candidate whose τ_mem asks a longer L stops the round (spec §6, §9.1 先后): its walk kept, the start
+        // segments extended, the run's ends walked again from the new T − L, the nominations judged again.
+        let longer: std::cell::Cell<Option<f64>> = std::cell::Cell::new(None);
+        let stash: std::cell::RefCell<Vec<(Retained, f64, paths::Kept)>> = std::cell::RefCell::new(std::mem::take(&mut kept_candidates));
         // The nominations above the scouted model, the excluded taken out (spec §1, §4).
         let nominations: Vec<Candidate> = nominate(&first, &atom)
             .into_iter()
@@ -493,12 +510,22 @@ pub fn select(
             let (model, accounts, m, path_work) = if c.p == scouted.p {
                 (model, first.clone(), 1, g_work)
             } else {
-                let (cw, w) = paths::walk_model(&paths, &model, false)?;
+                let before = {
+                    let mut st = stash.borrow_mut();
+                    st.iter().position(|(p, at, _)| *p == c.p && *at == paths.spacing).map(|i| st.remove(i).2)
+                };
+                let (cw, ck, w) = paths::walk_kept(&paths, &model, false, before)?;
                 *work += w;
                 let path_work = cw.work().0;
                 let (accounts, w) =
                     paths::combine(&paths, &[&reference, &scout_model, &model], vec![ref_walk.clone(), g_walk.clone(), cw])?;
                 *work += w;
+                // Its τ_mem past L/5 (the reference's and G's are within): L grows, this walk kept to extend.
+                if accounts.memory.is_finite() && 5.0 * accounts.memory > length && length < run_length {
+                    longer.set(Some(longer.get().map_or(accounts.memory, |m| m.max(accounts.memory))));
+                    stash.borrow_mut().push((c.p.clone(), paths.spacing, ck));
+                    return Err(LONGER.to_string());
+                }
                 (model, accounts, 2, path_work)
             };
             let (mut errs, mut looks) = errors(&accounts, m, &times, &of_g);
@@ -540,6 +567,7 @@ pub fn select(
                 assess(&nominations[k], model, share, &mut work)
             }) {
                 Ok(a) => a,
+                Err(_) if longer.get().is_some() => break,
                 Err(reason) => {
                     record.push((nominations[k].clone(), Judgement::Incomplete, Work(0.0)));
                     failures.push((nominations[k].p.clone(), reason));
@@ -560,6 +588,13 @@ pub fn select(
                 }
                 Judgement::Incomplete => {}
             }
+        }
+        // A candidate's τ_mem grew L (spec §6): the round again on the longer paths.
+        if let Some(m) = longer.get() {
+            memory = m;
+            length = run_length.min(5.0 * memory);
+            kept_candidates = stash.take();
+            continue;
         }
         // h halved where e_nodes decides a verdict and its 4h check is not asymptotic (spec 16 §11), its least set by
         // the accounts alone (above).
@@ -605,6 +640,7 @@ pub fn select(
                     next += 1;
                     let b = match unbounded(priced(&nominations[j], f64::INFINITY, &mut *walks, &mut work)).and_then(|(model, _, share)| assess(&nominations[j], model, share, &mut work)) {
                         Ok(b) => b,
+                        Err(_) if longer.get().is_some() => break,
                         Err(reason) => {
                             record.push((nominations[j].clone(), Judgement::Incomplete, Work(0.0)));
                             failures.push((nominations[j].p.clone(), reason));
@@ -618,6 +654,12 @@ pub fn select(
                     }
                 }
             }
+        }
+        if let Some(m) = longer.get() {
+            memory = m;
+            length = run_length.min(5.0 * memory);
+            kept_candidates = stash.take();
+            continue;
         }
         // The first complete one's W on its own step; each later nomination whose W's lower end (no model error, at the
         // first level's cost) lies below the least W found is judged and short-scouted in turn (spec §4 steps 3–4).
@@ -698,6 +740,7 @@ pub fn select(
                 }
                 let mut b = match assess(c, model, share, &mut work) {
                     Ok(b) => b,
+                    Err(_) if longer.get().is_some() => break,
                     Err(reason) => {
                         record.push((c.clone(), Judgement::Incomplete, Work(0.0)));
                         failures.push((c.p.clone(), reason));
@@ -724,6 +767,12 @@ pub fn select(
             }
         }
         // P = the complete candidate of least W; none complete, the chain's top (spec §4).
+        if let Some(m) = longer.get() {
+            memory = m;
+            length = run_length.min(5.0 * memory);
+            kept_candidates = stash.take();
+            continue;
+        }
         let (p, errs, looks, model) = match chosen {
             Some((k, a, _)) => (nominations[k].p.clone(), a.errs, a.looks, a.model),
             None => {
@@ -740,6 +789,9 @@ pub fn select(
 /// The levels below the walks' step the probe goes to at most (the prototype's `FINEST_LEVEL`, impl-s select.rs l.570:
 /// a bound on the work, not on the accuracy; a level still short of its shares there is taken as it is).
 const FINEST_LEVEL: i32 = 6;
+
+/// A candidate's walk stopped by its τ_mem: L grows (spec §6), the round goes again.
+const LONGER: &str = "τ_mem 加长了路径";
 
 /// The paths' node spacing and sub-steps (spec 16 §11; the prototype's `spacing`, impl-s select.rs l.746–774): on the
 /// probe -- the longest walk's first read window [τ_mem, τ_mem + its width] of its start segment, from the walk's

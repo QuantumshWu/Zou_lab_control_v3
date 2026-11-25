@@ -592,7 +592,9 @@ fn walk_path_at(paths: &Paths, path: &Path, model: &Model, reference: bool, cut:
 /// counted (the latter in `again` too).
 fn extend_path(paths: &Paths, path: &Path, model: &Model, reference: bool, mut pw: PathWalk) -> Result<PathWalk, String> {
     if path.nodes.len() <= pw.nodes {
-        // Nothing new on this path (its walk ends here): the windows' parts are read again by `finish` alone.
+        // Nothing new on this path (its walk ends here, or only the windows moved): P2 over the windows as they are now.
+        let landing = marked(paths, path);
+        settle(paths, path, model, reference, &landing, &mut pw)?;
         return Ok(pw);
     }
     let Some(stations) = pw.s.stations.iter().cloned().collect::<Option<Vec<Station>>>() else {
@@ -857,6 +859,8 @@ pub(crate) fn walk_kept(paths: &Paths, model: &Model, reference: bool, kept: Opt
         out.push(pm);
         keep.push(((p.walk, p.late), pw));
     }
+    // The kept walks of paths not in this set stay kept (a start-segment walk leaves the run's ends for the next).
+    keep.extend(old);
     Ok((ModelWalk { per_path: out }, Kept { per_path: keep }, work))
 }
 
