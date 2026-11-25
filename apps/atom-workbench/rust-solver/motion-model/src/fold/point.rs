@@ -254,26 +254,17 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
         // r(s) the table's Neumann bound inflated by the members' offsets, r/(1 − |f_m|·r). x ≥ 1 for a sum: refused.
         // The table's decomposition is the exact one of G₀ up to its residual: with N = V⁻¹V and M = V⁻¹G₀V as made,
         // (z − G₀)⁻¹ = V(zN − M)⁻¹V⁻¹ exactly, so against V(z − Λ)⁻¹V⁻¹ the change is booked by
-        // x2 = max|D|·(max|z|·‖N − 1‖ + ‖M − Λ‖), ε2 = x2/(1 − x2), on the eigenbasis's size ‖V‖‖V⁻¹‖·max|D|; here
-        // ‖M − Λ‖ ≤ ‖V⁻¹‖·‖G₀V − VΛ‖.
+        // x2 = max|D|·(max|z|·‖N − 1‖ + ‖M − Λ‖), ε2 = x2/(1 − x2), on the eigenbasis's size ‖V‖‖V⁻¹‖·max|D|; the
+        // two residuals bounded on the whole piece from its series when the table is made (`spectra::residuals`),
+        // through the clusters' U at the node.
         // Per amplitude sum: (ε, g, r, ε2, ‖V‖‖V⁻¹‖·max|D|).
         let mut road: Option<(super::spectra::Read, Vec<(f64, f64, f64, f64, f64)>)> = None;
         if let Some(table) = spectra.and_then(|t| t.blocks.get(xi)).and_then(|b| b.as_ref()) {
             match table.read(point.s) {
                 Ok((read, w)) => {
                     work += w;
-                    let g0 = from_fn(d, d, |i, j| blk.b[i * d + j] + blk.s[i * d + j] * point.s);
-                    let soa = |m: &Mat| (m.data.iter().map(|z| z.re).collect::<Vec<f64>>(), m.data.iter().map(|z| z.im).collect::<Vec<f64>>());
-                    let (rs, ls, gs) = (soa(&read.right), soa(&read.left), soa(&g0));
-                    let mut nn = (vec![0.0; d * d], vec![0.0; d * d]);
-                    cgemm(&ls, (&rs.0, &rs.1), &mut nn, d, d, d);
-                    let mut gv = (vec![0.0; d * d], vec![0.0; d * d]);
-                    cgemm(&gs, (&rs.0, &rs.1), &mut gv, d, d, d);
-                    work += Work(COMPLEX * (2 * d * d * d) as f64);
-                    let n_off: Vec<C64> = (0..d * d).map(|k| C64::new(nn.0[k], nn.1[k]) - if k / d == k % d { C64::ONE } else { C64::ZERO }).collect();
-                    // ‖M − Λ‖ = ‖V⁻¹(G₀V − VΛ)‖ ≤ ‖V⁻¹‖·‖G₀V − VΛ‖: one product fewer.
-                    let gv_off: Vec<C64> = (0..d * d).map(|k| C64::new(gv.0[k], gv.1[k]) - read.right.data[k] * read.values[k % d]).collect();
-                    let (n_res, m_res) = (norm_bound(&n_off, d), norm_bound(&read.left.data, d) * norm_bound(&gv_off, d));
+                    // The decomposition's residual, bounded on the piece at the table's making (no product here).
+                    let [n_res, m_res] = read.residual;
                     let vw = norm_bound(&read.right.data, d) * norm_bound(&read.left.data, d);
                     // ‖ΔG‖ and ‖∇ΔG‖ by the outside atoms' Frobenius norms on the block, at this point's changes.
                     let (mut dg_norm, mut dg_grad) = (0.0_f64, 0.0_f64);

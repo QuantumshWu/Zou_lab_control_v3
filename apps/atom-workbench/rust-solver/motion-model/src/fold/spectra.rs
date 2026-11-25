@@ -50,6 +50,8 @@ pub struct TablePiece {
     /// Per amplitude sum of the block (in `BlockTable::sums`' order), per sample, Rn_i.
     pub norms: Vec<Vec<f64>>,
     pub tail: f64,
+    /// sup over the piece of [‖W̃W − 1‖, ‖W̃G₀W − B‖] of the series the node evaluates (`residuals`).
+    pub residual: [f64; 2],
 }
 
 /// A block's table (§7.5).
@@ -81,6 +83,9 @@ pub(crate) struct Read {
     pub s_hat: Vec<C64>,
     /// Per amplitude sum of the block its r(s) (∞ where no sample bounds it).
     pub norms: Vec<f64>,
+    /// The decomposition's residual at s, booked as N = V⁻¹V and M = V⁻¹G₀V: [‖N − 1‖, ‖M − Λ‖] bounded by the
+    /// piece's (`TablePiece::residual`) through the clusters' U, ‖U⁻¹‖‖U‖, and the clusters' own ‖U⁻¹B_cU − Λ_c‖.
+    pub residual: [f64; 2],
 }
 
 /// √(‖M‖₁‖M‖∞) of a d × d row-major matrix.
@@ -297,44 +302,59 @@ fn tail(coef: &[C64], width: usize, degree: usize, ranges: &[(usize, usize)], fl
     worst
 }
 
-/// One piece on [a, b] (§7.5): the degree doubled from 1 while the tail falls by half at a doubling (impl-n
-/// fold_table.rs l.29–38); the piece at its best degree, whether it holds (its tail within the floors). Err where a
-/// sample fails.
-fn piece(plan: &FoldPlan, x: usize, clusters: &[TableCluster], sums: &[usize], a: f64, b: f64, work: &mut Work) -> Result<(TablePiece, bool), String> {
+/// One piece on [a, b] (§7.5): the degree doubled from 1 until the tail is within the floors, or until a doubling lowers
+/// it by less than the factor 1/√2 that a tail of the samples' own noise falls by: the samples carry independent
+/// rounding errors of some size σ, and the Lobatto transform's coefficients of such noise have the size σ·√(2/N), so a
+/// noise-dominated tail falls by 1/√2 at a doubling while a converging one falls by ρ^{−N} (Bernstein); the degree
+/// before is kept, the series cut after its last coefficient above the level it stopped at (impl-n fold_table.rs
+/// l.33–34: "the degree then cut to the last coefficient above it"). The floors are d·u times the moduli the sample's
+/// products are made of. Err where a sample fails.
+fn piece(plan: &FoldPlan, x: usize, clusters: &[TableCluster], sums: &[usize], a: f64, b: f64, work: &mut Work) -> Result<TablePiece, String> {
     let d = plan.blocks[x].states.len();
     let rg = ranges(d, clusters);
-    let mut best: Option<(f64, usize, Vec<C64>, Vec<f64>)> = None;
     let mut n = 1usize;
-    let (t, degree, coefficients, points) = loop {
+    let mut best: Option<(f64, Vec<C64>, Vec<f64>, Vec<f64>, usize)> = None;
+    let (t, coefficients, floors, points, n) = loop {
         let points = lobatto(a, b, n);
         let mut rows = Vec::with_capacity(n + 1);
-        let mut floors = vec![0.0_f64; rg.len()];
+        let mut scales = vec![0.0_f64; rg.len()];
         for &s in &points {
             let (smp, w) = sample(plan, x, clusters, s)?;
             *work += w;
-            for (f, g) in floors.iter_mut().zip(&smp.floors) {
+            for (f, g) in scales.iter_mut().zip(&smp.floors) {
                 *f = f.max(*g);
             }
             rows.push(smp.row);
         }
+        let floors = scales;
         let width = rows[0].len();
         let coefficients = chebyshev(&rows, n);
         *work += Work(COMPLEX * ((n + 1) * (n + 1) * width) as f64);
         let t = tail(&coefficients, width, n, &rg, &floors);
         if t <= 1.0 {
-            break (t, n, coefficients, points);
+            break (t, coefficients, floors, points, n);
         }
-        match &best {
-            Some((tb, ..)) if !(t < 0.5 * tb) => {
-                let (tb, nb, cb, pb) = best.take().expect("the best degree");
-                break (tb, nb, cb, pb);
+        if let Some((tb, ..)) = &best {
+            if !(t < tb * std::f64::consts::FRAC_1_SQRT_2) {
+                break best.take().expect("the degree before");
             }
-            _ => best = Some((t, n, coefficients, points)),
         }
+        best = Some((t, coefficients, floors, points, n));
         n *= 2;
     };
+    // The series cut after its last coefficient above the level it stopped at (in floors, per quantity).
+    let width = coefficients.len() / (n + 1);
+    let level = t.max(1.0);
+    let mut degree = 0;
+    for k in 0..=n {
+        let above = rg.iter().enumerate().any(|(q, &(lo, hi))| coefficients[k * width + lo..k * width + hi].iter().any(|z| z.abs() > level * floors[q]));
+        if above {
+            degree = k;
+        }
+    }
+    let coefficients = coefficients[..(degree + 1) * width].to_vec();
     // The resolvents' norms at the piece's samples.
-    let mut norms = vec![Vec::with_capacity(degree + 1); sums.len()];
+    let mut norms = vec![Vec::with_capacity(n + 1); sums.len()];
     for &s in &points {
         let (rn, w) = resolvent_norms(plan, x, sums, s);
         *work += w;
@@ -342,30 +362,77 @@ fn piece(plan: &FoldPlan, x: usize, clusters: &[TableCluster], sums: &[usize], a
             z.push(r);
         }
     }
-    Ok((TablePiece { a, b, degree, coefficients, samples: points, norms, tail: t }, t <= 1.0))
+    let mut p = TablePiece { a, b, degree, coefficients, samples: points, norms, tail: t, residual: [0.0; 2] };
+    p.residual = residuals(plan, x, clusters, &p, work);
+    Ok(p)
 }
 
-/// The pieces of [a, b] (§7.5): a piece that holds is taken; one whose tail stalls is halved while the halves' tails
-/// fall by half of its own, else it is taken at its plateau (the samples' own rounding reached: its tail over the
-/// floors booked, impl-n fold_table.rs l.34–37). Err where a piece cannot be halved in floating point.
-fn pieces_of(plan: &FoldPlan, x: usize, clusters: &[TableCluster], sums: &[usize], a: f64, b: f64, work: &mut Work, out: &mut Vec<TablePiece>) -> Result<(), String> {
-    let (p, held) = piece(plan, x, clusters, sums, a, b, work)?;
-    if held {
-        out.push(p);
-        return Ok(());
+/// √(‖M‖₁‖M‖∞) of a d × d row-major slice.
+fn bound_of(m: &[C64], d: usize) -> f64 {
+    norm_bound(m, d)
+}
+
+/// The piece's decomposition residual on the whole piece (§7.5), from its series: with W(s), W̃(s) and the clusters'
+/// blocks B(s) (block-diagonal, the centres on the diagonal) the polynomials the node evaluates, W̃W − 1 and
+/// W̃G₀W − B are polynomials in t of degree 2N + 1 at most; their Chebyshev coefficients by T_jT_k = (T_{j+k} + T_{|j−k|})/2,
+/// and sup_t ‖P(t)‖ ≤ Σ_m ‖P_m‖ (|T_m| ≤ 1). Each adds the node's own evaluation of the sums, (N + 1)·u times the
+/// products of the series' norms summed. Returns [sup ‖W̃W − 1‖, sup ‖W̃G₀W − B‖]. Work: (N + 1)²·d³ a product, counted.
+fn residuals(plan: &FoldPlan, x: usize, clusters: &[TableCluster], p: &TablePiece, work: &mut Work) -> [f64; 2] {
+    let blk = &plan.blocks[x];
+    let d = blk.states.len();
+    let d2 = d * d;
+    let n = p.degree;
+    let width = p.coefficients.len() / (n + 1);
+    let series = |off: usize| -> Vec<Mat> { (0..=n).map(|k| Mat { rows: d, cols: d, data: p.coefficients[k * width + off..k * width + off + d2].to_vec() }).collect() };
+    let (w, wt) = (series(0), series(d2));
+    // B per order: the clusters' blocks laid on the block, the centres on order 0's diagonal.
+    let mut b: Vec<Mat> = (0..=n).map(|_| zeros(d, d)).collect();
+    for (k, bk) in b.iter_mut().enumerate() {
+        let mut off = 2 * d2;
+        for cl in clusters {
+            let m = cl.states.len();
+            for i in 0..m {
+                for j in 0..m {
+                    bk[(cl.at + i, cl.at + j)] = p.coefficients[k * width + off + i * m + j];
+                }
+            }
+            off += m * m;
+        }
     }
-    let mid = 0.5 * (a + b);
-    if !(mid > a && mid < b) {
-        return Err(format!("the piece [{a}, {b}] cannot be halved"));
+    for cl in clusters {
+        for i in 0..cl.states.len() {
+            b[0][(cl.at + i, cl.at + i)] += C64::real(cl.centre);
+        }
     }
-    let (l, _) = piece(plan, x, clusters, sums, a, mid, work)?;
-    let (r, _) = piece(plan, x, clusters, sums, mid, b, work)?;
-    if !(l.tail.max(r.tail) < 0.5 * p.tail) {
-        out.push(p);
-        return Ok(());
+    // G₀ = B_X + s·S_X with s = mid + half·t: order 0 B_X + mid·S, order 1 half·S.
+    let (mid, half) = (0.5 * (p.a + p.b), 0.5 * (p.b - p.a));
+    let g = [from_fn(d, d, |i, j| blk.b[i * d + j] + blk.s[i * d + j] * mid), from_fn(d, d, |i, j| blk.s[i * d + j] * half)];
+    let product = |a: &[Mat], c: &[Mat], work: &mut Work| -> Vec<Mat> {
+        let mut out: Vec<Mat> = (0..a.len() + c.len() - 1).map(|_| zeros(d, d)).collect();
+        for (j, aj) in a.iter().enumerate() {
+            for (k, ck) in c.iter().enumerate() {
+                let (m, w) = Mat::mul(aj, ck);
+                *work += w;
+                let half = C64::real(0.5);
+                out[j + k].add_scaled(half, &m);
+                out[j.abs_diff(k)].add_scaled(half, &m);
+            }
+        }
+        out
+    };
+    let mut nn = product(&wt, &w, work);
+    for i in 0..d {
+        nn[0][(i, i)] -= C64::ONE;
     }
-    pieces_of(plan, x, clusters, sums, a, mid, work, out)?;
-    pieces_of(plan, x, clusters, sums, mid, b, work, out)
+    let gw = product(&g, &w, work);
+    let mut mm = product(&wt, &gw, work);
+    for (k, bk) in b.iter().enumerate() {
+        mm[k].add_scaled(C64::real(-1.0), bk);
+    }
+    let sum = |s: &[Mat]| s.iter().map(|m| bound_of(&m.data, d)).sum::<f64>();
+    let (sw, swt, sb, sg) = (sum(&w), sum(&wt), sum(&b), sum(&g));
+    let rounding = (n + 1) as f64 * UNIT_ROUNDOFF;
+    [sum(&nn) + rounding * 2.0 * sw * swt, sum(&mm) + rounding * (3.0 * swt * sg * sw + sb)]
 }
 
 impl SpectralTables {
@@ -438,9 +505,7 @@ impl BlockTable {
             })
             .collect();
         // The pieces: [0, 1] first, halved where a piece's tail stops falling.
-        let mut pieces = Vec::new();
-        pieces_of(plan, x, &clusters, &sums, 0.0, 1.0, work, &mut pieces)?;
-        pieces.sort_by(|p, q| p.a.total_cmp(&q.a));
+        let pieces = vec![piece(plan, x, &clusters, &sums, 0.0, 1.0, work)?];
         Ok(BlockTable { d, clusters, squares, pieces, sums, drift })
     }
 
@@ -551,6 +616,45 @@ impl BlockTable {
             })
             .collect();
         work += Work((DIVISION + 3.0) * (self.sums.len() * p.samples.len()) as f64);
-        Ok((Read { values, right, left, s_hat, norms }, work))
+        // The residual through U: V = W·U, V⁻¹ = U⁻¹·W̃, so N − 1 = U⁻¹(W̃W − 1)U and M − Λ = U⁻¹(W̃G₀W − B)U +
+        // (U⁻¹BU − Λ); U block-diagonal, its norms the largest block's.
+        let (mut nu, mut nui, mut own) = (0.0_f64, 0.0_f64, 0.0_f64);
+        for cl in &self.clusters {
+            let m = cl.states.len();
+            let u: Vec<C64> = (0..m * m).map(|k| u_all[(cl.at + k / m, cl.at + k % m)]).collect();
+            let ui: Vec<C64> = (0..m * m).map(|k| ui_all[(cl.at + k / m, cl.at + k % m)]).collect();
+            nu = nu.max(norm_bound(&u, m));
+            nui = nui.max(norm_bound(&ui, m));
+            // U⁻¹BU − Λ of the cluster block (B with its centre).
+            let off = 2 * d2 + self.clusters.iter().take_while(|c| c.at < cl.at).map(|c| c.states.len().pow(2)).sum::<usize>();
+            let mut bu = vec![C64::ZERO; m * m];
+            for i in 0..m {
+                for j in 0..m {
+                    for q in 0..m {
+                        let mut bq = sums[off + i * m + q];
+                        if i == q {
+                            bq += C64::real(cl.centre);
+                        }
+                        bu[i * m + j] += bq * u[q * m + j];
+                    }
+                }
+            }
+            let mut r = vec![C64::ZERO; m * m];
+            for i in 0..m {
+                for j in 0..m {
+                    for q in 0..m {
+                        r[i * m + j] += ui[i * m + q] * bu[q * m + j];
+                    }
+                    if i == j {
+                        r[i * m + j] -= values[cl.at + i];
+                    }
+                }
+            }
+            own = own.max(norm_bound(&r, m));
+            work += Work(COMPLEX * (2 * m * m * m) as f64);
+        }
+        let kappa = nu * nui;
+        let residual = [kappa * p.residual[0], kappa * p.residual[1] + own];
+        Ok((Read { values, right, left, s_hat, norms, residual }, work))
     }
 }
