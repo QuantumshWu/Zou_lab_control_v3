@@ -606,10 +606,9 @@ fn group_weights(fold: &FoldPlan, point: &Point, sc: &mut TableScratch) {
     }
 }
 
-/// What a table node needs beside the plan and the point: the static diagonal's frame frequencies f(θ_s) per state,
-/// the tweezer's truncation (Δ_T, Δ_Λ) at the point's terms (spec 12 §5.2), and the members' spread X (12 §5.10).
-pub(crate) struct NodeInputs<'a> {
-    pub theta: &'a [f64],
+/// What a table node needs beside the plan and the point: the tweezer's truncation (Δ_T, Δ_Λ) at the point's terms
+/// (spec 12 §5.2) and the members' spread X (12 §5.10). The static diagonal's −f(θ_s) is the plan's `frame_diagonal`.
+pub(crate) struct NodeInputs {
     pub truncation: [f64; 2],
     pub member_spread: f64,
 }
@@ -766,8 +765,8 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     node.deviation = [tail[0] + interpolation[0] + whole, tail[1] + interpolation[1] + whole];
     // D12.
     let n = node.dimension();
-    for (a, &f) in inputs.theta.iter().enumerate().take(n) {
-        node.elements[a * n + a] -= C64::real(f);
+    for (a, &f) in fold.frame_diagonal.iter().enumerate().take(n) {
+        node.elements[a * n + a] += C64::real(f);
     }
     work += node.finish_decay();
     node.work += work;
@@ -822,7 +821,7 @@ mod tests {
         let (fold, tables) = bought(4);
         let layout = Arc::new(NodeLayout { n: 1, beats: vec![Beat { coordinates: vec![0], value: 0.0 }], clears: (0..4).collect(), ..Default::default() });
         let x = C64::new(0.7, 0.2);
-        let inputs = NodeInputs { theta: &[0.0], truncation: [0.0, 0.0], member_spread: 0.0 };
+        let inputs = NodeInputs { truncation: [0.0, 0.0], member_spread: 0.0 };
         for s in [0.55, 0.8, 1.0] {
             let pt = point(s, x);
             // The exact value: Σ_J shift^J F_J to convergence.

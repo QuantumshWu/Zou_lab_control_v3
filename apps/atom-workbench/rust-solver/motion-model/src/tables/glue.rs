@@ -12,7 +12,8 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 /// What the model hands the purchase (crate-internal): its plan and layout, the kinematics, the beams' directions, the
-/// point maker, the per-point truncation and member spread, the frame frequencies, the account's factor.
+/// point maker (the fold's `Point::of`), the per-point truncation and member spread (`Tweezer::truncation`,
+/// `FoldPlan::member_spread`), the account's factor. The frame's −f(θ_s) is the plan's own.
 pub(crate) struct ModelSide<'a> {
     pub fold: &'a FoldPlan,
     pub layout: &'a Arc<NodeLayout>,
@@ -20,7 +21,6 @@ pub(crate) struct ModelSide<'a> {
     pub directions: Vec<Vec3>,
     pub point: &'a dyn Fn(Vec3, Vec3) -> Point,
     pub inputs: &'a dyn Fn(&Point) -> ([f64; 2], f64),
-    pub theta: &'a [f64],
     pub factor: &'a dyn Fn([f64; 2]) -> f64,
 }
 
@@ -41,7 +41,6 @@ pub(crate) fn buy_tables(side: &ModelSide, walked: &Walked) -> Result<(Option<Ar
         directions: side.directions.clone(),
         point: side.point,
         inputs: side.inputs,
-        theta: side.theta,
         factor: side.factor,
     };
     let (out, w) = buy(&pur)?;
@@ -56,7 +55,7 @@ pub(crate) fn table_node(model: u64, side: &ModelSide, tables: &Tables, point: &
     let mut node = take_node(model, side.layout);
     node.start(point.r, point.kappa, point.t, making);
     let (truncation, member_spread) = (side.inputs)(point);
-    let inputs = NodeInputs { theta: side.theta, truncation, member_spread };
+    let inputs = NodeInputs { truncation, member_spread };
     let rule = TermsRule::Share(tables.share);
     let made = with_buffers(model, |b| {
         let sc = b.table.get_or_insert_with(|| Box::new(TableScratch::default()));

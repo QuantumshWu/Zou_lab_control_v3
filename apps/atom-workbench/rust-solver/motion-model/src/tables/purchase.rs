@@ -23,9 +23,8 @@ pub(crate) struct Purchase<'a> {
     pub directions: Vec<Vec3>,
     /// The point's coefficients at (r, κ) (the fold's N1).
     pub point: &'a dyn Fn(Vec3, Vec3) -> Point,
-    /// A node's extra inputs at a point: the frame frequencies, the tweezer truncation, the members' spread.
+    /// A node's extra inputs at a point: the tweezer truncation, the members' spread.
     pub inputs: &'a dyn Fn(&Point) -> ([f64; 2], f64),
-    pub theta: &'a [f64],
     /// The account's factor with the tables' whole deviation [populations, temperature] added (the drop's `factor`).
     pub factor: &'a dyn Fn([f64; 2]) -> f64,
 }
@@ -126,7 +125,7 @@ fn lay(run: &Run, cache: &mut Samples, mut todo: Vec<Bounded>, target: [f64; 2],
 fn node_at(pur: &Purchase, tables: &Tables, r: Vec3, kappa: Vec3, making: Making, rule: TermsRule, sc: &mut TableScratch) -> Option<(Made, Node, Point)> {
     let point = (pur.point)(r, kappa);
     let (truncation, spread) = (pur.inputs)(&point);
-    let inputs = NodeInputs { theta: pur.theta, truncation, member_spread: spread };
+    let inputs = NodeInputs { truncation, member_spread: spread };
     let mut node = Node::template(pur.layout);
     node.start(r, kappa, 0.0, making);
     let made = node_into(pur.fold, tables, &point, making, rule, &inputs, sc, &mut node).ok()?;
@@ -434,7 +433,6 @@ mod tests {
             directions: Vec::new(),
             point: &point,
             inputs: &inputs,
-            theta: &[0.0],
             factor: &factor,
         };
         let (tables, work) = buy(&pur).unwrap();
