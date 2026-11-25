@@ -100,10 +100,11 @@ fn key(request: &Request) -> String {
 }
 
 /// τ_mem of a node for the split's second-order prior (`12_structure_fold.md` §6.4, PLAN_FINAL l.297): the
-/// selection's own construction at a node at hand, `paths::memory_at` on the structure's blocks and the photon classes
-/// `Model::build` hands in -- one construction, not a second (the audit of 2026-11-25, item 26).
-fn memory(node: &Node, blocks: &[Vec<usize>], classes: &[Class], hbar_over_mass: f64) -> f64 {
-    paths::memory_at(node.clone(), blocks, classes, hbar_over_mass)
+/// selection's own construction at a node at hand, `paths::memory_at` on the structure's blocks `Model::build` hands
+/// in (the photon classes it also hands are not read there) -- one construction, not a second (the audit of
+/// 2026-11-25, item 26).
+fn memory(node: &Node, blocks: &[Vec<usize>], _classes: &[Class], hbar_over_mass: f64) -> f64 {
+    paths::memory_at(node, blocks, hbar_over_mass)
 }
 
 /// The milliseconds since an instant (the run record's stage times; decides nothing).
