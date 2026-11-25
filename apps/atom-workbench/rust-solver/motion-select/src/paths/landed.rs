@@ -60,7 +60,8 @@ fn at(walk: &Walk<'_>, node: (f64, Vec3, Vec3), rho: &Mat) -> (Option<(f64, f64,
     for x in landed.data.iter_mut() {
         *x = x.scale(1.0 / rate);
     }
-    let Ok((l, w)) = Landing::at(&b.sector, &s.fold, &landed) else { return (None, work) };
+    let Some(full) = s.fold.full.as_ref() else { return (None, work) };
+    let Ok((l, w)) = Landing::at(&b.sector, full, &landed) else { return (None, work) };
     (Some((l.excess, l.error, kicks)), work + w)
 }
 

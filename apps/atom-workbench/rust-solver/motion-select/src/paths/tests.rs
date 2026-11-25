@@ -72,14 +72,19 @@ fn the_slow_block_separates_and_the_start_lands_on_the_scouts_ground_block() {
 fn the_walk_on_a_static_path_follows_the_exact_flow() {
     // A path at rest: every node the same; the slow block on its exact invariant manifold, so its rows follow
     // e^{L̂t} of the whole sector to round-off.
-    let bases: Vec<frame::Base> = (0..9).map(|k| hand_base(0.5 * k as f64)).collect();
-    let (frames, _) = frames_at(bases, usize::MAX, false);
+    let nodes: Vec<(f64, Vec3, Vec3)> = (0..9).map(|k| (0.5 * k as f64, [0.0; 3], [0.0; 3])).collect();
+    let make = |t: f64, _: Vec3, _: Vec3| Ok((hand_base(t), Work::default()));
+    let (frames, _) = frame::frames(&nodes, &make, usize::MAX, false).unwrap();
+    // Slimmed as made: no separated node keeps its d × d L̂̇ or its whole fold.
+    assert!(frames.iter().all(|f| f.base.l_dot.is_none() && f.slow.as_ref().is_some_and(|s| s.fold.full.is_none())));
     assert!(frames.iter().all(|f| f.slow.is_some()));
     let (st, _) = start::start(&frames[0], &ground_zero()).unwrap();
     let (walked, _) = walk(&frames, st.rho.clone(), 1, 1).unwrap();
     let f0 = &frames[0];
     let (full0, _) = advance::lift(f0, &st.rho, Some(&advance::graph(f0.slow.as_ref().unwrap(), 0.0, false)));
-    let sector = &f0.base.sector;
+    // The whole sector's L̂ of the same node (the walk's frames dropped B and C; the decomposition is deterministic).
+    let fresh = hand_base(0.0);
+    let sector = &fresh.sector;
     let (mut l, _) = Mat::mul(&sector.b, &sector.c);
     for (i, m) in sector.mu.iter().enumerate() {
         l[(i, i)] += *m;
@@ -113,12 +118,12 @@ fn a_landing_on_the_slow_manifold_has_no_excess_photons() {
         advance::lift(&frame, &x, Some(&s.fold.x))
     };
     let (rho, _) = b.sector.unembed(&full);
-    let (l, _) = crate::Landing::at(&b.sector, &s.fold, &rho).unwrap();
+    let (l, _) = crate::Landing::at(&b.sector, s.fold.full.as_ref().unwrap(), &rho).unwrap();
     assert!(l.excess.abs() < 1e-10, "{l:?}");
     // A landing on a bare ground state is off the manifold: its excess photons are read (finite, signed).
     let mut bare = Mat::zeros(N, N);
     bare[(0, 0)] = C64::ONE;
-    let (l, _) = crate::Landing::at(&b.sector, &s.fold, &bare).unwrap();
+    let (l, _) = crate::Landing::at(&b.sector, s.fold.full.as_ref().unwrap(), &bare).unwrap();
     assert!(l.excess.is_finite() && l.error >= 0.0);
 }
 

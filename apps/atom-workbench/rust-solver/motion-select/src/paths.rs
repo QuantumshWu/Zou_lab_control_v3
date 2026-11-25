@@ -38,7 +38,7 @@ mod slow_set;
 mod start;
 
 use advance::{walk, NodeRead, Walked};
-use frame::{base, neighbours, slow, Frame};
+use frame::{base, slow, Frame};
 use motion_core::{eig, Vec3, Work, C64};
 use motion_model::riccati::Fold;
 use motion_model::Model;
@@ -186,50 +186,27 @@ fn row_gap(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0, f64::max)
 }
 
-/// The frames of one model on one path at the slow set of k ground-like pairs (or all on the whole sector), the
-/// neighbours' Ẍ and Z² read.
-fn frames_at(bases: Vec<frame::Base>, k: usize, whole: bool) -> (Vec<Frame>, Work) {
-    let mut work = Work::default();
-    let mut frames: Vec<Frame> = bases
-        .into_iter()
-        .map(|b| {
-            let s = if whole {
-                None
-            } else {
-                let (s, w) = slow(&b, k);
-                work += w;
-                s
-            };
-            Frame { base: b, slow: s }
-        })
-        .collect();
-    for i in 0..frames.len() {
-        work += neighbours(&mut frames, i);
-    }
-    (frames, work)
-}
-
 /// One model along one path (spec §4, §9–§11): the cut by majority, the slow set grown while its accounts say so,
 /// else the whole sector; the walks at h, 2h, 4h and at two sub-steps; the temperature's sweeps.
 fn path_model(paths: &Paths, path: &Path, model: &Model, reference: bool) -> Result<(PathModel, Work), String> {
     let mut work = Work::default();
-    let mut bases = Vec::with_capacity(path.nodes.len());
-    for &(t, r, kappa) in &path.nodes {
-        let (b, w) = base(model, reference, t, r, kappa)?;
-        work += w;
-        bases.push(b);
-    }
-    if bases.is_empty() {
+    if path.nodes.is_empty() {
         return Err("a path without nodes".into());
     }
-    // The cut every 4 nodes, the majority (spec §4.3–§4.4).
-    let cuts: Vec<usize> = bases.iter().step_by(4).map(|b| cut(&b.moduli, b.floor, b.gap)).collect();
+    let make = |t: f64, r: Vec3, kappa: Vec3| base(model, reference, t, r, kappa);
+    // The cut every 4 nodes, the majority (spec §4.3–§4.4); those nodes made for the cut alone.
+    let mut cuts = Vec::new();
+    let mut most = usize::MAX;
+    for &(t, r, kappa) in path.nodes.iter().step_by(4) {
+        let (b, w) = make(t, r, kappa)?;
+        work += w;
+        cuts.push(cut(&b.moduli, b.floor, b.gap));
+        most = most.min(b.order.len());
+    }
     let mut k = majority(&cuts);
-    let most = bases.iter().map(|b| b.order.len()).min().unwrap_or(0);
     let mut whole = false;
-    let mut pending = Some(bases);
     loop {
-        let (frames, w) = frames_at(pending.take().expect("the bases"), k, whole);
+        let (frames, w) = frame::frames(&path.nodes, &make, k, whole)?;
         work += w;
         // The start on the first separated node (spec §10); the whole sector starts at the first node.
         let first = frames.iter().position(|f| f.slow.is_some() || whole).unwrap_or(0);
@@ -273,12 +250,10 @@ fn path_model(paths: &Paths, path: &Path, model: &Model, reference: bool) -> Res
                 Usable::Use => {}
                 Usable::Grow => {
                     k += 1;
-                    pending = Some(frames.into_iter().map(|f| f.base).collect());
                     continue;
                 }
                 Usable::Whole => {
                     whole = true;
-                    pending = Some(frames.into_iter().map(|f| f.base).collect());
                     continue;
                 }
             }
@@ -295,7 +270,7 @@ fn path_model(paths: &Paths, path: &Path, model: &Model, reference: bool) -> Res
         work += w;
         let mut longest: f64 = 0.0;
         for s in frames.iter().filter_map(|f| f.slow.as_ref()) {
-            let (m, w) = memory(&s.fold);
+            let (m, w) = memory_of_generator(&s.fold.lambda);
             work += w;
             if m.is_finite() {
                 longest = longest.max(m);
@@ -603,7 +578,7 @@ pub(crate) fn initial_memory(model: &Model, t: f64, r: Vec3, kappa: Vec3) -> (f6
     work += w;
     match s {
         Some(s) => {
-            let (m, w) = memory(&s.fold);
+            let (m, w) = memory_of_generator(&s.fold.lambda);
             (m, work + w)
         }
         None => (f64::INFINITY, work),
