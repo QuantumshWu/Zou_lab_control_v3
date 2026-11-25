@@ -9,6 +9,8 @@
 //!   end = t_last + min(max_a π/ω_a, t_last).
 //! - **The checkpoints' spacing** (`14_step.md` §10): the largest end/2^j at or below a quarter of the shortest
 //!   window (one period of the fastest axis).
+//! - **The analysis times' windows** (`analysis_windows`): T is read at an analysis time too, its windows cut at
+//!   both ends of the run.
 //! - **t = 0** shows the initial ensemble (`15_stats.md` §1): its rows the request's diagonal, its windows the instant
 //!   at the start -- the integrals of the constant initial κ over a unit span, degree 0 -- so T there is the
 //!   ensemble's kinetic temperature and no push is read.
@@ -79,6 +81,21 @@ impl Schedule {
             context: Context { hbar_over_mass, trap_frequencies: omega },
         }
     }
+}
+
+/// The temperature windows of an analysis time t (`15_stats.md` §5: each axis's T is read there too): per lab axis
+/// half a period on either side, cut at t = 0 and at the run's end so that it stays centred,
+/// h = min(π/ω_a, t, end − t), its origin t, its degree `shape_degree(ω_a·h)`; all three read at the time the last
+/// one closes, t + max h (a reading time of the replay alone). Work: none counted.
+pub(crate) fn analysis_windows(schedule: &Schedule, t: f64) -> (f64, Vec<Window>) {
+    let omega = schedule.context.trap_frequencies;
+    let halves = omega.map(|w| (PI / w).min(t).min(schedule.end - t));
+    let at = t + halves.iter().fold(0.0_f64, |m, &h| m.max(h));
+    let windows = (0..3)
+        .filter(|&a| halves[a] > 0.0)
+        .map(|a| Window { at, axis: a, lower: t - halves[a], upper: t + halves[a], origin: t, degree: shape_degree(omega[a] * halves[a]) })
+        .collect();
+    (at, windows)
 }
 
 /// The group of a trajectory number.

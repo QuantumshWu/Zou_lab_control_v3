@@ -33,7 +33,7 @@ pub use scout::Ladder;
 use messages::{Clock, Outbox};
 use motion_atom::Request;
 use motion_core::units::SEED;
-use motion_core::{Mat, Vec3};
+use motion_core::{Mat, Vec3, C64};
 use motion_model::{decompose, nodes_made, riccati, Model, Node, Retained};
 use motion_select::{paths, recheck, select, Chain, Choice, Judgement};
 use motion_stats::draw_group;
@@ -100,15 +100,24 @@ fn key(request: &Request) -> String {
     format!("{r:?}")
 }
 
-/// τ_mem of a node for the split's second-order prior (`12_structure_fold.md` §6.4): the node's exact fold (its rest
-/// generator decomposed as one block, its ground-like pairs the slow set) read by the selection's one `paths::memory`.
-/// Where the fold cannot be made or the sectors do not separate, no memory is read: infinite.
+/// τ_mem of a node for the split's second-order prior (`12_structure_fold.md` §6.4): the node's exact fold read by
+/// the selection's one `paths::memory`. `riccati::Sector::of` takes the decomposition of the node's generator at its
+/// own time, the beat slots composed, Ĝ(t) = Σ_k Ĝ_k·e^{−iΩ_k t} (Ω_k the node's `beats()`, the rest slot at 0, the
+/// sector's own convention); it is decomposed on one block, the node carrying no block partition of its own (the
+/// structure's exact blocks are not at hand inside `Model::build`, which calls this), and the sector's ground-like
+/// pairs are the slow set. Where the fold cannot be made or the sectors do not separate, no memory is read: infinite.
 fn memory(node: &Node) -> f64 {
     let n = node.dimension();
-    let generator = Mat { rows: n, cols: n, data: node.generator(0).to_vec() };
+    let mut generator = Mat::zeros(n, n);
+    for (k, &omega) in node.beats().iter().enumerate() {
+        let phase = C64::cis(-omega * node.t);
+        for (e, x) in generator.data.iter_mut().zip(node.generator(k)) {
+            *e = e.mul_add(*x, phase);
+        }
+    }
     let all: Vec<usize> = (0..n).collect();
     let Ok((eig, _)) = decompose(&generator, &[all]) else { return f64::INFINITY };
-    let Ok((sector, _)) = riccati::Sector::of(node, &eig) else { return f64::INFINITY };
+    let Ok((sector, _)) = riccati::Sector::of(node, &eig, node.t) else { return f64::INFINITY };
     let slow: Vec<usize> = (0..sector.dimension).filter(|&i| sector.ground_like[i]).collect();
     match riccati::fold(&sector, &slow) {
         Ok((fold, _)) => paths::memory(&fold).0,

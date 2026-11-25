@@ -19,7 +19,7 @@
 //!   ⌊√n⌋ bins made odd and three at least (n the fullest listed output's held atoms) -- for the display alone, no
 //!   estimate reads them. A listed output with no held atom carries the one before.
 
-use crate::looks::{relative_target, Scales};
+use crate::looks::{relative_target, Scales, UNMEASURED};
 use crate::observe::{photon_k2, reading_at, Schedule};
 use crate::setup::Setup;
 use motion_core::units::{CLASSICAL, KT_PER_UK, MOST_TRAJECTORIES, POPULATION_TARGET, TEMPERATURE_TARGET};
@@ -265,6 +265,9 @@ pub(crate) fn assemble(
         }
     }
     s.reason = reason(ledger, &s.beyond, schedule, runs.len() as u64);
+    if let Some(flag) = ledger.flagged.as_deref().and_then(|f| f.split('；').find(|x| x.starts_with(UNMEASURED))) {
+        s.notes.push(format!("{flag}：这些量的估计误差只含步长与统计两项。"));
+    }
 
     // The distributions at the listed outputs.
     let list = listed(n);
