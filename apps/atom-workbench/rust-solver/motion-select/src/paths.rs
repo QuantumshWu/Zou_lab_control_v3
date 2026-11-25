@@ -161,6 +161,15 @@ struct PathModel {
     states: Vec<landed::NodeState>,
 }
 
+/// The rows' share of a slow set's own accounts: s⁴ of the population target, s = `STEP_SHARE` (the prototype's
+/// `units::TOLERANCE`, s⁴·POPULATION_TARGET; its rate's MOTION_TOLERANCE, s⁴·TEMPERATURE_TARGET, has no reading here:
+/// the accounts the cut is judged on are the rows'). A value derived from the units' constants; motion-core's `units`
+/// is its home once it takes it.
+pub(crate) fn share() -> f64 {
+    use motion_core::units::{POPULATION_TARGET, STEP_SHARE};
+    STEP_SHARE.powi(4) * POPULATION_TARGET
+}
+
 /// Whether a read's time (an offset from the path's start) is inside a window.
 fn inside(read: &NodeRead, start: f64, w: (f64, f64)) -> bool {
     let t = read.t - start;
@@ -220,6 +229,7 @@ fn path_model(paths: &Paths, path: &Path, model: &Model, reference: bool) -> Res
         work += w;
         // e_ad's q̂ per window on this model's own readings (spec §7.4), not read within the lattice's round-off.
         let mut q_ad: f64 = 0.0;
+        let mut e_ad_booked: f64 = 0.0;
         for &win in &paths.windows {
             let lifted: Option<Vec<Vec<f64>>> = (0..3).map(|l| window_rows(&main.reads, path.start, win, l)).collect();
             let Some(z) = lifted else { continue };
@@ -227,7 +237,9 @@ fn path_model(paths: &Paths, path: &Path, model: &Model, reference: bool) -> Res
             let e_ad = row_gap(&z[2], &z[1]);
             let floor = motion_core::units::rounding(main.reads.len()) * z[1].iter().fold(0.0f64, |m, x| m.max(x.abs()));
             if a1 > floor || e_ad > floor {
-                q_ad = q_ad.max(if a1 > 0.0 { e_ad / a1 } else { f64::INFINITY });
+                let q = if a1 > 0.0 { e_ad / a1 } else { f64::INFINITY };
+                q_ad = q_ad.max(q);
+                e_ad_booked = e_ad_booked.max(if q < 1.0 { e_ad * (q / (1.0 - q)).max(1.0) } else { f64::INFINITY });
             }
         }
         // e_fold's q̂: the map's relative k/k+1 change, the path's largest (spec §7.4).
@@ -244,9 +256,11 @@ fn path_model(paths: &Paths, path: &Path, model: &Model, reference: bool) -> Res
             })
             .fold(0.0, f64::max);
         // The per-node check is taken node by node (an unseparated node takes the whole sector, spec §5), so the
-        // stretch's check holds here; the shares of e_ad and e_fibre are the selection's (`select`), not read here.
+        // stretch's check holds here. The booked e_ad and the start's e_fibre against their share, the rows' `share`
+        // (PLAN_FINAL l.358 "它的记账不超过份额", l.389 "e_fibre 过份额时这条路径加大 P").
         if !whole {
-            match usable(true, q_fold, q_ad, true, true, k < most) {
+            let within = |x: f64| x <= share();
+            match usable(true, q_fold, q_ad, within(e_ad_booked), within(st.e_fibre), k < most) {
                 Usable::Use => {}
                 Usable::Grow => {
                     k += 1;

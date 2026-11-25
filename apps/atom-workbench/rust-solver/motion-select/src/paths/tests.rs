@@ -139,3 +139,9 @@ fn a_graph_moved_to_its_own_frame_is_itself() {
     let gap = z.data.iter().zip(&s.fold.x.data).map(|(a, b)| (*a - *b).abs()).fold(0.0, f64::max);
     assert!(gap < 1e-10, "{gap}");
 }
+
+#[test]
+fn the_share_is_the_fourth_power_of_the_step_share_of_the_target() {
+    // s = √(1/5): s⁴ = 1/25 of 0.05.
+    assert!((share() - 0.05 / 25.0).abs() < 1e-15, "{}", share());
+}
