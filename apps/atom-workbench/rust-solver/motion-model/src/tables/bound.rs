@@ -7,24 +7,26 @@
 //!   energy is fixed, its offsets booked as |ΔE|), so the entry is (LV)[(I + δK)⁻¹D]^p(V⁻¹U), K = −DŜ: within
 //!   c (r/(1 − |δ|k))^p, c ≥ ‖(LV)_row‖ ‖(V⁻¹U)_col‖, r ≥ ‖D‖, k ≥ ‖K‖₂ (its diagonal's largest plus its off-diagonal
 //!   part's Frobenius norm). Every point of the Bernstein ellipse E_ρ of the piece lies within h·D(ρ) of a sample,
-//!   D(ρ) = (ρ − 1/ρ)/2 + σ_m, σ_m = 2 sin(π/(4(m − 1))) the half width's farthest distance to a second-kind point;
+//!   D(ρ) = (ρ − 1/ρ)/2 + σ_m, σ_m = sin(π/(2(m − 1))) the half width's farthest distance to a second-kind point;
 //!   there the entry is at most M(ρ) = c (r/(1 − k h D(ρ)))^p, and the m-point interpolant misses by at most
 //!   4Mρ^{−(m−1)}/(ρ − 1), its slope by 4M/h Σ_{k≥m} k² ρ^{−k}, each at its least over ρ -- found to rounding by golden
 //!   section on ln(ρ − 1) (the prototype took the least on a fixed grid).
 //! - **The samples' rounding** carried through the interpolant: the Lebesgue constant of m second-kind points, at most
-//!   (2/π) ln(m − 1) + 1, plus one, times γ_n of the entry's scale c·r^p, n the operations behind a sample; on the slope
+//!   (2/π) ln m + 1, plus one, times γ_n of the entry's scale c·r^p, n the operations behind a sample; on the slope
 //!   Markov's (m − 1)² over the half width.
 
-use motion_core::units::rounding;
+use motion_core::units::{rounding, UNIT_ROUNDOFF};
 
-/// σ_m: the farthest any point of [−1, 1] lies from the nearest of m Chebyshev points of the second kind.
+/// σ_m = sin(π/(2(m − 1))) (spec §2.4, 【判定 表3】): the farthest any point of [−1, 1] lies from the nearest of m
+/// Chebyshev points of the second kind -- half the gap between cos θ_j and cos θ_{j+1} is
+/// sin((θ_j + θ_{j+1})/2)·sin(π/(2(m − 1))).
 pub(crate) fn spacing(m: usize) -> f64 {
-    2.0 * (std::f64::consts::PI / (4.0 * (m.max(2) - 1) as f64)).sin()
+    (std::f64::consts::PI / (2.0 * (m.max(2) - 1) as f64)).sin()
 }
 
-/// The Lebesgue constant's bound of m Chebyshev points of the second kind, (2/π) ln(m − 1) + 1.
+/// Λ_m = (2/π) ln m + 1 (spec §2.4, 【判定 表3】), the Lebesgue constant's bound of m Chebyshev points.
 pub(crate) fn lebesgue(m: usize) -> f64 {
-    2.0 / std::f64::consts::PI * ((m.max(2) - 1) as f64).ln() + 1.0
+    2.0 / std::f64::consts::PI * (m.max(1) as f64).ln() + 1.0
 }
 
 /// γ_n of a sample's entry: n = (the largest block)·(the terms + 1) + m operations behind it.
@@ -52,7 +54,7 @@ fn at_rho(c: f64, r: f64, k: f64, half: f64, m: usize, power: i32, rho: f64) -> 
 fn least(f: impl Fn(f64) -> f64, most: f64) -> f64 {
     let golden = 0.5 * (5f64.sqrt() - 1.0);
     let top = (most - 1.0).ln();
-    let (mut a, mut b) = (top + rounding(1).ln(), top);
+    let (mut a, mut b) = (top + UNIT_ROUNDOFF.ln(), top);
     let at = |x: f64| f(1.0 + x.exp());
     let (mut x1, mut x2) = (b - golden * (b - a), a + golden * (b - a));
     let (mut f1, mut f2) = (at(x1), at(x2));
