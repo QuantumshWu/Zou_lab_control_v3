@@ -6,7 +6,7 @@
 //! The pipeline (`02_pipeline.md`): validation, the scene and the atom (`setup.rs`); the structural chain; G's model;
 //! the reported trap and the run's schedule (`observe.rs`); the ladder and the scout (`scout.rs`), up the chain where G
 //! runs away at every start; the selection (`motion_select::select`, or the choice cached for the request without its
-//! times); the chosen model; the pilot (`pilot.rs`); the recheck (`motion_select::recheck`), back to the selection with
+//! times; the walks' replays and the targets' floors, `walks.rs`); the chosen model; the pilot (`pilot.rs`); the recheck (`motion_select::recheck`), back to the selection with
 //! the rejected P excluded where it fails; the product (`product.rs`); the result (`result.rs`).
 //!
 //! The public surface is what is re-exported here (`03_engineering.md` §1).
@@ -21,6 +21,7 @@ mod result;
 mod runs;
 mod scout;
 mod setup;
+mod walks;
 #[cfg(test)]
 mod testkit;
 
@@ -181,6 +182,8 @@ fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution, String> {
 
     let mut exclude: Vec<Retained> = Vec::new();
     let mut top_up = scout::ScoutTopUp { runner: &runner, model: &scout_model, done: 0 };
+    let mut scout_walks = walks::Replays { runner: &runner, model: &scout_model, ladder: &ladder };
+    let floors = walks::floors(&scouted.runs, &schedule, setup.hbar_over_mass);
     let (choice, model, settled) = loop {
         let t1 = Instant::now();
         let choice = match (&cached, exclude.is_empty()) {
@@ -188,7 +191,7 @@ fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution, String> {
             _ => {
                 outbox.restage(Stage::Select);
                 let candidate = |p: &Retained| build(p, &walked, None);
-                select(&mut scouted, &chain, &exclude, &candidate, &mut top_up)?.0
+                select(&mut scouted, &chain, &exclude, &candidate, &mut top_up, &mut scout_walks, &floors)?.0
             }
         };
         record.stage_times_ms.push(("选态".into(), ms(t1)));
@@ -202,7 +205,8 @@ fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution, String> {
         let t2 = Instant::now();
         let (settled, _) = pilot::pilot(&runner, &model, &ladder, &scouted, &choice, &mut outbox)?;
         record.stage_times_ms.push(("先导".into(), ms(t2)));
-        let (rechecked, _) = recheck(&choice, &settled.runs)?;
+        let pilot_walks = walks::Replays { runner: &runner, model: &model, ladder: &ladder };
+        let (rechecked, _) = recheck(&choice, &settled.runs, &pilot_walks)?;
         if rechecked.done {
             record.recheck = Some((rechecked.before.clone(), rechecked.after.clone()));
             if rechecked.judgement != Judgement::Complete {
