@@ -583,13 +583,15 @@ fn difference(c: &[f64], r: &[f64]) -> Vec<f64> {
 
 /// The reference and every candidate advanced along the paths (spec §9–§12, §13). Precondition: `models[0]` the
 /// 32-state reference. Guarantee: every model on the same paths, nodes and readings; the parts booked per window;
-/// bit-for-bit reproducible (parallel between paths and within a path's blocks, reduced in fixed order). Work: the
+/// bit-for-bit reproducible (parallel between the models and between paths, reduced in fixed order). Work: the
 /// nodes', cells', folds' and solves' counted work.
 pub fn run(paths: &Paths, models: &[&Model]) -> Result<(Accounts, Work), String> {
+    // The models walked side by side (spec §9.8), collected in their order.
+    let walked: Vec<Result<(ModelWalk, Work), String>> = models.par_iter().enumerate().map(|(m, model)| walk_model(paths, model, m == 0)).collect();
     let mut work = Work::default();
     let mut walks = Vec::with_capacity(models.len());
-    for (m, model) in models.iter().enumerate() {
-        let (w, wk) = walk_model(paths, model, m == 0)?;
+    for r in walked {
+        let (w, wk) = r?;
         work += wk;
         walks.push(w);
     }

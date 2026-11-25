@@ -388,10 +388,10 @@ pub fn select(
         for _ in 0..halvings {
             paths = strata::refine(&paths, &scouted.runs, &*walks)?;
         }
-        let (ref_walk, w) = paths::walk_model(&paths, &reference, true)?;
-        work += w;
-        let (g_walk, w) = paths::walk_model(&paths, &scout_model, false)?;
-        work += w;
+        // The reference and G walked side by side (the prototype's `rayon::join`, impl-s select.rs l.764).
+        let (r, g) = rayon::join(|| paths::walk_model(&paths, &reference, true), || paths::walk_model(&paths, &scout_model, false));
+        let ((ref_walk, w1), (g_walk, w2)) = (r?, g?);
+        work += w1 + w2;
         let (first, w) = paths::combine(&paths, &[&reference, &scout_model], vec![ref_walk.clone(), g_walk.clone()])?;
         work += w;
         // h halved first where it is too coarse on some path (spec 16 §11 before §7.4). Its least is set by the h/2h
