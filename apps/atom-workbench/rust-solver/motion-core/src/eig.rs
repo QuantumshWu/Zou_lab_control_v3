@@ -1,14 +1,17 @@
 //! Eigen-decompositions (spec `10_core.md` §3.1–§3.3; owner of "本征分解", `20_ownership.md` §1).
 //!
 //! - `eigh`: Hermitian, by Householder tridiagonalization and the implicit QL with Wilkinson shifts, iterated to
-//!   round-off: an off-diagonal element is zero once ≤ u·(|d_i| + |d_{i+1}|).
+//!   round-off: an off-diagonal element is zero once ≤ u·(|d_i| + |d_{i+1}|) (`eig/hermitian.rs`).
 //! - `eig`: general complex, by Householder to Hessenberg, the single-shift complex QR with Wilkinson and exceptional
 //!   shifts to the Schur form T (LAPACK zhseqr/zlahqr), back substitution for T's right eigenvectors moved to the
-//!   original basis (LAPACK ztrevc), and the left ones W = V⁻¹ by LU.
+//!   original basis (LAPACK ztrevc), and the left ones W = V⁻¹ by LU (`eig/general.rs`).
 //! - `eig_blocks`: `eig` block by block on a partition the caller gives (the structure's exact blocks, the split's
 //!   parts); it judges no block itself.
 //!
 //! None returns a half-made decomposition: past 30n iterations it returns `EigError`.
+
+mod general;
+mod hermitian;
 
 use crate::complex::C64;
 use crate::dense::Mat;
@@ -26,9 +29,9 @@ pub struct Eigh {
 /// The general decomposition A·V = V·Λ, W·A = Λ·W, W = V⁻¹.
 #[derive(Clone, Debug)]
 pub struct Eig {
-    /// λ_k, in the order the QR deflates them.
+    /// λ_k, in the order of the Schur form's diagonal (the order the QR leaves them in).
     pub values: Vec<C64>,
-    /// V, n × n row-major, column k the right eigenvector of λ_k.
+    /// V, n × n row-major, column k the right eigenvector of λ_k, of unit 2-norm.
     pub right: Mat,
     /// W = V⁻¹, n × n row-major, row k the left eigenvector of λ_k.
     pub left: Mat,
@@ -47,7 +50,8 @@ pub struct EigBlocks {
     pub eigs: Vec<Eig>,
 }
 
-/// An iteration that did not converge within 30n iterations.
+/// An iteration that did not converge within 30n iterations -- or, of `eig`, eigenvectors that are not a basis (V
+/// singular or not finite: a matrix defective to round-off), reported with the iterations the QR took.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EigError {
     pub dimension: usize,
@@ -55,21 +59,65 @@ pub struct EigError {
 }
 
 /// The Hermitian eigen-decomposition of A, λ ascending (spec §3.1). Owner: "本征分解". Precondition: A square and
-/// Hermitian. Guarantee: ‖AV − VΛ‖ ≤ n·u·‖A‖, ‖V†V − I‖ ≤ n·u; `EigError` past 30n iterations. Work: the reduction
-/// ((16/3)n³ real), the QL's rotations and the back transformation, counted as they run.
+/// Hermitian (its Hermitian part (A + A†)/2 is what is decomposed). Guarantee: ‖AV − VΛ‖ ≤ n·u·‖A‖, ‖V†V − I‖ ≤ n·u;
+/// `EigError` past 30n QL iterations. Work: the reduction (about (16/3)n³ real), the QL's rotations and the back
+/// transformation, counted as they run.
 pub fn eigh(a: &Mat) -> Result<(Eigh, Work), EigError> {
-    todo!()
+    hermitian::eigh(a)
 }
 
 /// The general complex eigen-decomposition of A (spec §3.2). Owner: "本征分解". Precondition: A square. Guarantee:
-/// ‖AV − VΛ‖ ≤ n·u·‖A‖, W·V = I to n·u·κ₂; `EigError` past 30n iterations. Work: the Hessenberg reduction, the QR
-/// sweeps, the back substitution and the LU inverse, counted as they run.
+/// ‖AV − VΛ‖ ≤ n·u·‖A‖, W·V = I to n·u·κ₂; `EigError` past 30n QR iterations or where V is not a basis. Work: the
+/// Hessenberg reduction, the QR sweeps, the back substitution, the LU inverse and the 2-norms of κ₂, counted as they
+/// run.
 pub fn eig(a: &Mat) -> Result<(Eig, Work), EigError> {
-    todo!()
+    general::eig(a)
 }
 
 /// `eig` block by block on the caller's partition (spec §3.3). Precondition: the blocks partition 0..n and A has no
 /// element between two blocks. Guarantee: each block's as `eig`. Work: the sum of the blocks'.
 pub fn eig_blocks(a: &Mat, blocks: &[Vec<usize>]) -> Result<(EigBlocks, Work), EigError> {
-    todo!()
+    assert_eq!(a.rows, a.cols, "the eigen-decomposition of a {}x{} matrix", a.rows, a.cols);
+    debug_assert!(
+        {
+            let mut seen = vec![false; a.rows];
+            blocks.iter().flatten().all(|&s| s < a.rows && !std::mem::replace(&mut seen[s], true)) && seen.iter().all(|&s| s)
+        },
+        "the blocks partition the matrix's indices"
+    );
+    let mut eigs = Vec::with_capacity(blocks.len());
+    let mut work = Work(0.0);
+    for states in blocks {
+        let m = states.len();
+        let mut block = Mat::zeros(m, m);
+        for (i, &s) in states.iter().enumerate() {
+            for (j, &t) in states.iter().enumerate() {
+                block.data[i * m + j] = a[(s, t)];
+            }
+        }
+        let (e, w) = eig(&block)?;
+        work += w + Work((m * m) as f64 * crate::work::MOVED);
+        eigs.push(e);
+    }
+    Ok((EigBlocks { blocks: blocks.to_vec(), eigs }, work))
 }
+
+/// The Householder reflector P = I − β·v·v† that maps x (the vector `v` holds on entry, of length ≥ 1) to
+/// −phase(x₀)·‖x‖·e₀: v ← x + phase(x₀)‖x‖e₀ in place, returned (β, −phase(x₀)‖x‖). None where x below its first
+/// element is zero (no reflection needed). Work: 3 per element + 2·`DIVISION` + 3·`COMPLEX`.
+pub(crate) fn reflector(v: &mut [C64]) -> Option<(f64, C64)> {
+    let tail: f64 = v[1..].iter().map(|z| z.norm_sqr()).sum();
+    if tail == 0.0 {
+        return None;
+    }
+    let x0 = v[0];
+    let norm = (x0.norm_sqr() + tail).sqrt();
+    let size = x0.abs();
+    let phase = if size == 0.0 { C64::ONE } else { x0.scale(1.0 / size) };
+    v[0] = x0 + phase.scale(norm);
+    let beta = 2.0 / (v[0].norm_sqr() + tail);
+    Some((beta, -phase.scale(norm)))
+}
+
+#[cfg(test)]
+mod tests;
