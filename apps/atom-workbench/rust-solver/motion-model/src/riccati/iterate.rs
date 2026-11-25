@@ -1,30 +1,35 @@
-//! The one fixed-point rule of the exact fold (spec `16_refold_paths.md` §3.2–§3.4), shared by the map, every solve
-//! of 𝒮 and the dual: x ← g(x) from x = 0, the first step plain, Anderson(5) from the second (Walker–Ni 2011), on to
-//! round-off.
+//! The one fixed-point rule of the exact fold (spec `16_refold_paths.md` §3.2–§3.4; PLAN_FINAL §3.7 映射与次数),
+//! shared by the map, every solve of 𝒮 and the dual: x ← g(x), its first iterate x₁ given in closed form (the
+//! iteration's first order from x = 0: the map's second-order fold (−B_F·C_S) ⊘ (μ_f − μ_s), a solve's
+//! G ⊘ (μ_f − μ_s) -- no product with a zero matrix), the second plain g(x₁) (so q̂ = ‖x₂ − x₁‖/‖x₁‖ is the plain
+//! map's, and every solve's second step holds the refill N(Y)), Anderson(5)'s mixing from the third (Walker–Ni 2011).
 //!
-//! - From x = 0 the first step is the iteration's first order: the map's second-order fold, a solve's G ⊘ (μ_f − μ_s),
-//!   so every solve makes at least two Jacobi steps and its second holds the refill N(Y) (§3.3).
-//! - **Converged**: from the second step on, the last change ≤ γ_d·‖x‖ (`units::rounding`, d the sector's
-//!   dimension): the iterate at its rounding (`01_principles.md` §3.6, the first of the two allowed stops).
+//! - **Stop** from the second step on, at the first of: the last ratio of successive changes below `MAP_AGAIN` (the
+//!   plan's 0.4, "≥ 0.4 就再映射一次"), the last change at round-off (≤ γ_d·‖x‖, `units::rounding`), or the caller's
+//!   count of steps (`fold_maps`). Its error is then read k against k + 1: the last change d_k relative to x_{k+1},
+//!   the ratio c to the change before, booked d_k·max(1, c/(1 − c)) (`grown`) -- no less than x_{k+1}'s true error
+//!   Σ_{j≥k+1} d_j ≈ d_k·c/(1 − c) (§3.2, §7.4). x_{k+1} is what is returned.
 //! - **Not converged** (the node unseparated): an iterate not finite, or no new least change over four whole Anderson
 //!   windows, 4·(m + 1) = 24 steps: the span is counted in Anderson(5)'s memory length m + 1 = 6 (the iterates one
 //!   least-squares step mixes) -- Anderson's change need not fall every step (its window restarts), and on R4's walks
 //!   a converging node reached a new least within four windows while one window was too short (S.status 升级 1).
-//! - **Stopped at k steps** (`fold_maps` only): the (k + 1)-th iterate, its error read k against k + 1 (`fixed_point`).
-//! - The error it hands over, k against k + 1: the last change relative to x and the ratio c of the last two changes
-//!   (`grown`: x·max(1, c/(1 − c))).
 
 use motion_core::{units, Lu, Mat, Work, COMPLEX, C64, MOVED};
 
 /// Anderson's window (spec §3.2: Anderson(5)).
 pub(super) const ANDERSON: usize = 5;
 
-/// A converged fixed-point iteration: its iterate, its last change relative to it, the ratio of its last two
-/// changes, and its steps.
+/// The ratio of successive changes past which an iteration maps again (PLAN_FINAL §3.7: "≥ 0.4 就再映射一次"): at
+/// 0.4 the next step's error q/(1 − q) of the last change reaches two thirds of it.
+pub(super) const MAP_AGAIN: f64 = 0.4;
+
+/// A stopped fixed-point iteration: its iterate x_{k+1}, its last change relative to it, the ratio of its last two
+/// changes, the ratio at its second step (q̂ = ‖x₂ − x₁‖/‖x₁‖), and its steps.
 pub(super) struct Iterated {
     pub x: Vec<C64>,
     pub relative: f64,
     pub ratio: f64,
+    pub first_ratio: f64,
     pub steps: usize,
 }
 
@@ -45,27 +50,32 @@ pub(super) fn grown(x: f64, c: f64) -> f64 {
     }
 }
 
-/// The fixed point of x ← g(x) on vectors of `len` from x = 0 by the module's rule, d the sector's dimension (the
-/// rounding γ_d), to round-off -- or, with `steps_at_most` Some(k), stopped after k steps where round-off is not
-/// reached first (`fold_maps`, `14_step.md` §7 step 4). A stopped iteration makes one more plain step x_{k+1} =
-/// g(x_k) and returns it; its error is read k against k + 1: d_k = ‖x_{k+1} − x_k‖ relative to x_{k+1}, the ratio c
-/// to the k-th step's change (for k = 1 that is q̂ = ‖X̃₂ − X̃₁‖/‖X̃₁‖, `16_refold_paths.md` §7.4), booked as
-/// d_k·max(1, c/(1 − c)) -- no less than x_{k+1}'s true error Σ_{j≥k+1} d_j ≈ d_k·c/(1 − c) (§3.2, §7.4).
-/// `g` returns its value and counted work. None where the iteration does not converge. Work: g's and Anderson's (and
-/// the reading's one g), added to `work`.
+/// The iteration x ← g(x) from its first iterate `first` by the module's rule, d the sector's dimension (the rounding
+/// γ_d), `steps_at_most` the caller's count (≥ 2) where it has one. `g` returns its value and counted work. None where
+/// the iteration does not converge. Work: g's and Anderson's, added to `work`.
 pub(super) fn fixed_point(
-    len: usize,
+    first: Vec<C64>,
     d: usize,
     steps_at_most: Option<usize>,
     work: &mut Work,
     mut g: impl FnMut(&[C64]) -> (Vec<C64>, Work),
 ) -> Option<Iterated> {
-    debug_assert!(steps_at_most.map_or(true, |k| k >= 1), "at least one step");
+    debug_assert!(steps_at_most.map_or(true, |k| k >= 2), "the first step and its k + 1");
+    let len = first.len();
     let gamma = units::rounding(d.max(1));
-    let mut x = vec![C64::ZERO; len];
+    let mut x = first;
+    let size1 = frobenius(&x);
+    *work += Work(3.0 * len as f64);
+    if !size1.is_finite() {
+        return None;
+    }
+    if size1 == 0.0 {
+        // g(0) = 0: the fixed point is nought.
+        return Some(Iterated { x, relative: 0.0, ratio: 0.0, first_ratio: 0.0, steps: 1 });
+    }
     let mut anderson = Anderson::new(ANDERSON);
-    let mut last: Option<f64> = None;
-    let (mut least, mut since, mut steps) = (f64::INFINITY, 0usize, 0usize);
+    let mut last = size1;
+    let (mut least, mut since, mut steps, mut first_ratio) = (size1, 0usize, 1usize, 0.0);
     loop {
         let (gx, w) = g(&x);
         *work += w;
@@ -80,12 +90,12 @@ pub(super) fn fixed_point(
         if !change.is_finite() {
             return None;
         }
-        let ratio = match last {
-            Some(l) if l > 0.0 => change / l,
-            _ => 0.0,
-        };
+        let ratio = if last > 0.0 { change / last } else { 0.0 };
         x = next;
         steps += 1;
+        if steps == 2 {
+            first_ratio = ratio;
+        }
         if change < least {
             (least, since) = (change, 0);
         } else {
@@ -93,34 +103,14 @@ pub(super) fn fixed_point(
         }
         let size = frobenius(&x);
         *work += Work(3.0 * len as f64);
-        if steps >= 2 && change <= gamma * size {
+        if change <= gamma * size || ratio < MAP_AGAIN || steps_at_most == Some(steps) {
             let relative = if size > 0.0 { change / size } else { 0.0 };
-            let ratio = if change == 0.0 { 0.0 } else { ratio };
-            return Some(Iterated { x, relative, ratio, steps });
-        }
-        if steps_at_most == Some(steps) {
-            // k against k + 1: one more plain step, taken; its change d_k booked.
-            let (probe, w) = g(&x);
-            *work += w;
-            let mut next2 = 0.0;
-            for (a, b) in probe.iter().zip(&x) {
-                next2 += (*a - *b).norm_sqr();
-            }
-            let next = next2.sqrt();
-            *work += Work((MOVED + 3.0) * len as f64);
-            if !next.is_finite() {
-                return None;
-            }
-            let made = frobenius(&probe);
-            *work += Work(3.0 * len as f64);
-            let relative = if made > 0.0 { next / made } else { 0.0 };
-            let ratio = if change > 0.0 { next / change } else { 0.0 };
-            return Some(Iterated { x: probe, relative, ratio, steps: steps + 1 });
+            return Some(Iterated { x, relative, ratio, first_ratio, steps });
         }
         if since >= 4 * (ANDERSON + 1) {
             return None;
         }
-        last = Some(change);
+        last = change;
     }
 }
 
