@@ -406,7 +406,7 @@ impl Plan {
     /// spectrum, per segment and column the products, counted.
     pub(crate) fn fixed_at(&self, legs: &Legs, s: f64, terms: usize) -> Result<(Fixed, Work), String> {
         let (spectra, mut work) = self.spectra_at(s)?;
-        let (exact, w) = self.fixed_general(legs, &spectra, s, None, None, terms);
+        let (exact, w) = self.fixed_general(legs, &spectra, s, None, None, terms, None);
         work += w;
         Ok((exact.fixed, work))
     }
@@ -460,8 +460,11 @@ impl Plan {
 
     /// Every segment's fixed matrices and slopes from the spectra at s (`shift` the point's ΔE per state) and, where
     /// `inner` is given (per axis, per block the eigenbasis form W·∂_iΔG_BB·V and per state ∂_iΔE), the point fold's
-    /// inner terms -- one pass over the columns (module documentation). Work: counted.
-    pub(crate) fn fixed_general(&self, legs: &Legs, spectra: &[(Spectrum, Mat)], s: f64, shift: Option<&[f64]>, inner: Option<&[(Vec<Mat>, Vec<f64>); 3]>, terms: usize) -> (Exact, Work) {
+    /// inner terms -- one pass over the columns (module documentation). Term J is the Doppler series' R^{J+1}, or with
+    /// `members` (per right leg its family members' z offsets, the point fold's) term t is member t's own resolvent
+    /// R(z_a + offset_t) at its own frequency, no series (the prototype's point fold, impl-n `model/rs.rs` # The
+    /// frequencies); a leg with fewer members leaves its later terms zero. Work: counted.
+    pub(crate) fn fixed_general(&self, legs: &Legs, spectra: &[(Spectrum, Mat)], s: f64, shift: Option<&[f64]>, inner: Option<&[(Vec<Mat>, Vec<f64>); 3]>, terms: usize, members: Option<&[Vec<f64>]>) -> (Exact, Work) {
         let mut work = Work::default();
         let mut matrices = Vec::with_capacity(self.sources.len());
         let mut slopes = Vec::with_capacity(self.sources.len());
@@ -484,10 +487,27 @@ impl Plan {
                 let (wd, w) = sp.eig.left.apply(&v);
                 work += w;
                 let dz = shift.map_or(0.0, |x| x[col]);
-                let (rho, w) = sp.rho(C64::real(self.z(a, r, s) + dz));
-                work += w;
-                // ρ^k ⊙ Wd for k = 1..terms + 1.
-                let powers: Vec<Vec<C64>> = (0..=terms + 1).map(|k| wd.iter().zip(&rho).map(|(&x, &p)| times(x, pow(p, k))).collect()).collect();
+                // The terms: (its resolvent's ρ, the order J of R^{J+1}, the term's index), the series' or the members'.
+                let mut plan_terms: Vec<(Vec<C64>, usize, usize)> = Vec::with_capacity(terms);
+                match members {
+                    None => {
+                        let (rho, w) = sp.rho(C64::real(self.z(a, r, s) + dz));
+                        work += w;
+                        for j in 0..terms {
+                            plan_terms.push((rho.clone(), j, j));
+                        }
+                    }
+                    Some(offsets) => {
+                        for (t, off) in offsets[src.right].iter().enumerate().take(terms) {
+                            let (rho, w) = sp.rho(C64::real(self.z(a, r, s) + dz + off));
+                            work += w;
+                            plan_terms.push((rho, 0, t));
+                        }
+                    }
+                }
+                for (rho, j, index) in plan_terms {
+                // ρ^k ⊙ Wd for k = 1..J + 2.
+                let powers: Vec<Vec<C64>> = (0..=j + 1).map(|k| wd.iter().zip(&rho).map(|(&x, &p)| times(x, pow(p, k))).collect()).collect();
                 // Σ_k diag(ρ^{k+1})·(M − c)·diag(ρ^{J+1−k})·Wd for an inner matrix M with its column offset c.
                 let through = |m: &Mat, c: f64, j: usize, work: &mut Work| -> Vec<C64> {
                     let mut acc = vec![C64::ZERO; d];
@@ -501,11 +521,11 @@ impl Plan {
                     }
                     acc
                 };
-                for j in 0..terms {
+                {
                     let (out, w) = lv.apply(&powers[j + 1]);
                     work += w;
                     for (ri, x) in out.iter().enumerate() {
-                        values[j][ri * cols + ci] = *x;
+                        values[index][ri * cols + ci] = *x;
                     }
                     if src.lift {
                         continue;
@@ -515,7 +535,7 @@ impl Plan {
                     let (out, w) = lv.apply(&u);
                     work += w;
                     for (ri, x) in out.iter().enumerate() {
-                        slope[j][ri * cols + ci] = *x;
+                        slope[index][ri * cols + ci] = *x;
                     }
                     if let Some(axes) = inner {
                         for (i, (hats, offsets)) in axes.iter().enumerate() {
@@ -526,10 +546,11 @@ impl Plan {
                             let (out, w) = lv.apply(&u);
                             work += w;
                             for (ri, x) in out.iter().enumerate() {
-                                own[i][j][ri * cols + ci] = *x;
+                                own[i][index][ri * cols + ci] = *x;
                             }
                         }
                     }
+                }
                 }
                 work += Work(COMPLEX * (d * (terms + 2)) as f64);
             }

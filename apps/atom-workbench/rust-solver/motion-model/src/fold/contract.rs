@@ -87,7 +87,7 @@ impl Rs {
 
     /// A run's coefficients at the point for J = 0..terms (`Coefficients`), the one place they are made. Work:
     /// counted (per member and order 4·`COMPLEX`, a jump's W per output and member).
-    fn coefficients(&self, point: &Point, run: &Run, terms: usize, work: &mut Work) -> Coefficients {
+    fn coefficients(&self, point: &Point, run: &Run, terms: usize, members_as_terms: bool, work: &mut Work) -> Coefficients {
         let plan = &self.plan;
         let r = &self.legs.hamiltonian[run.right];
         let members = point.terms_of(r.coef, 0);
@@ -139,7 +139,11 @@ impl Rs {
                 break;
             }
             for (mi, m) in members.iter().enumerate() {
-                let power = m.2.powi(j as i32);
+                // Term j: the series' order j (every member at its shift^j), or member j alone at its own resolvent.
+                if members_as_terms && mi != j {
+                    continue;
+                }
+                let power = if members_as_terms { 1.0 } else { m.2.powi(j as i32) };
                 let (c, d) = (m.0 * power, m.1.map(|x| x * power));
                 for o in 0..per {
                     let w = weights[o * members.len() + mi];
@@ -159,18 +163,20 @@ impl Rs {
 
     /// The node at the point from the fixed matrices (module documentation; `Tabled::contract`).
     pub(crate) fn contract_node(&self, point: &Point, fixed: &dyn FixedSource, terms: Terms) -> Result<Node, String> {
-        self.contract_core(point, fixed, terms, None, true)
+        self.contract_core(point, fixed, terms, None, true, false)
     }
 
     /// The contraction with, for the point fold, the folded blocks' own position dependence beyond s
     /// (`inner[axis][segment][J]`, `Plan::fixed_general`), added to the gradients beside φψF′∇s: the product rule's
     /// whole ∂M = R(∂H + (∂G₀ − ∂E_a)M) and its Doppler powers.
-    pub(crate) fn contract_with(&self, point: &Point, fixed: &dyn FixedSource, terms: Terms, inner: Option<&[Vec<Vec<Vec<C64>>>; 3]>) -> Result<Node, String> {
-        self.contract_core(point, fixed, terms, inner, true)
+    /// `members_as_terms`: the source's term t is family member t's own resolvent (the point fold's), not the series'
+    /// order t.
+    pub(crate) fn contract_with(&self, point: &Point, fixed: &dyn FixedSource, terms: Terms, inner: Option<&[Vec<Vec<Vec<C64>>>; 3]>, members_as_terms: bool) -> Result<Node, String> {
+        self.contract_core(point, fixed, terms, inner, true, members_as_terms)
     }
 
     /// The one kernel; `decay` false leaves out the decay products (`Node::set_decay`).
-    fn contract_core(&self, point: &Point, fixed: &dyn FixedSource, terms: Terms, inner: Option<&[Vec<Vec<Vec<C64>>>; 3]>, decay: bool) -> Result<Node, String> {
+    fn contract_core(&self, point: &Point, fixed: &dyn FixedSource, terms: Terms, inner: Option<&[Vec<Vec<Vec<C64>>>; 3]>, decay: bool, members_as_terms: bool) -> Result<Node, String> {
         let plan = &self.plan;
         let n = plan.kept.len();
         let n2 = n * n;
@@ -202,7 +208,7 @@ impl Rs {
         let (rate_terms, friction_terms) = (terms.rate.min(fixed.terms()), terms.friction.min(fixed.terms()));
         let upto = rate_terms.max(friction_terms);
         for run in &plan.runs {
-            let c = self.coefficients(point, run, upto, &mut work);
+            let c = self.coefficients(point, run, upto, members_as_terms, &mut work);
             let si = run.segment;
             let cols = run.columns.len();
             let outputs = run.rows.len() * cols;
@@ -397,7 +403,7 @@ impl Rs {
         let ds = point.ds.iter().map(|x| x * x).sum::<f64>().sqrt();
         let mut sums: BTreeMap<(ElementClass, usize, usize, usize), (f64, C64)> = BTreeMap::new();
         for run in &plan.runs {
-            let c = self.coefficients(point, run, 1, &mut work);
+            let c = self.coefficients(point, run, 1, false, &mut work);
             let seg = &plan.segments[run.segment];
             let (value_class, gradient_class) = Rs::classes_of(run);
             let f = fixed.matrix(run.segment, 0);
@@ -464,7 +470,7 @@ impl Rs {
         let mut sums: BTreeMap<(ElementClass, usize, usize, usize), [f64; 3]> = BTreeMap::new();
         for run in &plan.runs {
             let held = bounds[run.segment].len().min(upto);
-            let c = self.coefficients(point, run, held, &mut work);
+            let c = self.coefficients(point, run, held, false, &mut work);
             let (class, _) = Rs::classes_of(run);
             for o in 0..run.rows.len() * run.columns.len() {
                 let Some((k, _)) = c.targets[o] else { continue };

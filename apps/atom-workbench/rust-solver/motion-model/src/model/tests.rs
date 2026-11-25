@@ -138,9 +138,9 @@ fn model_time_pgc3d_nodes() {
     });
     let (spectra, _) = rs.plan.spectra_with(point.s, Some(&delta)).unwrap();
     time("point: fixed (J = 2)", &mut || {
-        rs.plan.fixed_general(&rs.legs, &spectra, point.s, Some(&shift), None, 2);
+        rs.plan.fixed_general(&rs.legs, &spectra, point.s, Some(&shift), None, 2, None);
     });
-    let fixed = rs.plan.fixed_general(&rs.legs, &spectra, point.s, Some(&shift), None, 2).0.fixed;
+    let fixed = rs.plan.fixed_general(&rs.legs, &spectra, point.s, Some(&shift), None, 2, None).0.fixed;
     time("point: contraction", &mut || {
         rs.contract_node(&point, &fixed, crate::tables::Terms { rate: 1, friction: 2 }).unwrap();
     });
@@ -160,7 +160,7 @@ fn model_time_pgc3d_nodes() {
     eprintln!("TIME dg scalar? {:?}", dg.iter().map(|d| (0..32).all(|i| (0..32).all(|j| d[(i, j)] == if i == j { d[(0, 0)] } else { C64::ZERO }))).collect::<Vec<_>>());
     let hats: Vec<Mat> = rs.plan.blocks.iter().map(|b| Mat { rows: b.states.len(), cols: b.states.len(), data: vec![C64::ZERO; b.states.len() * b.states.len()] }).collect();
     time("point: fixed with one inner axis", &mut || {
-        rs.plan.fixed_general(&rs.legs, &spectra, point.s, Some(&shift), Some(&[(hats.clone(), vec![0.0; 32]), (Vec::new(), Vec::new()), (Vec::new(), Vec::new())]), 2);
+        rs.plan.fixed_general(&rs.legs, &spectra, point.s, Some(&shift), Some(&[(hats.clone(), vec![0.0; 32]), (Vec::new(), Vec::new()), (Vec::new(), Vec::new())]), 2, None);
     });
     let base = rs.point(&r, &kappa, 0.0).unwrap().0;
     time("split_into", &mut || {
@@ -210,9 +210,9 @@ fn model_time_pgc3d_reference() {
     time("ref spectra", &mut || {
         rs.plan.spectra_at(point.s).unwrap();
     });
-    let fixed = rs.plan.fixed_general(&rs.legs, &spectra, point.s, None, None, 2).0.fixed;
+    let fixed = rs.plan.fixed_general(&rs.legs, &spectra, point.s, None, None, 2, None).0.fixed;
     time("ref fixed (J = 2)", &mut || {
-        rs.plan.fixed_general(&rs.legs, &spectra, point.s, None, None, 2);
+        rs.plan.fixed_general(&rs.legs, &spectra, point.s, None, None, 2, None);
     });
     time("ref contraction", &mut || {
         rs.contract_node(&point, &fixed, crate::tables::Terms { rate: 1, friction: 2 }).unwrap();
