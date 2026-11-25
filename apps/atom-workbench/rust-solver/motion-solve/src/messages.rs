@@ -17,15 +17,15 @@ use motion_core::units::CHECKPOINT;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
-/// A pipeline stage (spec §6).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A pipeline stage (spec §6). A stage that runs trajectories carries its rung (an index into the ladder) and the
+/// rung's step τ (µs), which the protocol shows (`stepUs`).
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Stage {
     Model,
-    /// The scout on a rung (an index into the ladder).
-    Scout { rung: usize },
+    Scout { rung: usize, tau: f64 },
     Select,
-    Pilot { rung: usize },
-    Product { rung: usize },
+    Pilot { rung: usize, tau: f64 },
+    Product { rung: usize, tau: f64 },
 }
 
 impl Stage {

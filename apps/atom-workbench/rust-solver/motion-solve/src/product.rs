@@ -241,7 +241,7 @@ pub(crate) fn product(
 ) -> Result<(Run, Work), String> {
     let setup = runner.setup;
     let schedule = runner.schedule;
-    outbox.stage(Stage::Product { rung: settled.rung });
+    outbox.stage(Stage::Product { rung: settled.rung, tau: settled.tau });
     let tau = settled.tau;
     let accounting = Accounting { model, choice: Some(choice), settled: Some(settled) };
     let mut work = Work::default();
@@ -274,7 +274,8 @@ pub(crate) fn product(
         }
         // The checkpoint between two batches (spec §6), with the remaining time at the product's pace so far.
         let done = runs.len() - pilot_n;
-        let need = needs.iter().copied().fold(0.0_f64, f64::max);
+        // The trajectories still to run: the largest need, no more than the cap.
+        let need = needs.iter().copied().fold(0.0_f64, f64::max).min(MOST_TRAJECTORIES as f64);
         let remaining = (done > 0).then(|| started.elapsed().as_secs_f64() * 1e3 / done as f64 * (need - runs.len() as f64).max(size as f64));
         let solution = assemble(setup, schedule, assembly, &runs, &outs, &ledger, tau);
         if let Some(s) = progress.next(solution, groups) {

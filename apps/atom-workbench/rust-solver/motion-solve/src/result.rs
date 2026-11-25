@@ -105,6 +105,8 @@ pub struct RunRecord {
     pub candidates: Vec<(Vec<usize>, String, f64)>,
     /// Every stage's time (ms) (reader: the result's notes).
     pub stage_times_ms: Vec<(String, f64)>,
+    /// Every stage's counted work (`10_core.md` §5; the model builds' own not included) (reader: the result's notes).
+    pub stage_work: Vec<(String, f64)>,
     /// The journal events, written when they happened (readers: the result's notes, the progress display).
     pub events: Vec<String>,
 }
