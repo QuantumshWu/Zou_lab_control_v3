@@ -188,6 +188,7 @@ fn tables_buy_lays_pieces_within_share() {
     let reach = Reach { kappa_escape: 1.0, boxes: Vec::new() };
     let samples = [[0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [0.0, 1.0, 1.0], [1.0, 0.0, -1.0]];
     let (plan, work) = buy_with(&toy, reach, &samples).unwrap();
+    let plan = plan.expect("tables bought");
     assert!(work.0 > 0.0);
     let (jr, jf) = plan.record().terms;
     assert!((1..=CANDIDATE_TERMS).contains(&jr) && (1..=CANDIDATE_TERMS).contains(&jf));
@@ -218,7 +219,7 @@ fn tables_node_within_its_deviation() {
     let toy = Toy::new();
     let reach = Reach { kappa_escape: 1.0, boxes: Vec::new() };
     let samples = [[0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [0.0, 1.0, 1.0], [1.0, 0.0, -1.0]];
-    let (plan, _) = buy_with(&toy, reach, &samples).unwrap();
+    let plan = buy_with(&toy, reach, &samples).unwrap().0.expect("tables bought");
     for (r, kz) in [([0.0, 0.0, 0.0], 0.7), ([1.0, 0.5, 0.0], -1.3), ([2.0, 1.0, 0.0], 0.2)] {
         let (node, work) = node_with(&plan, &toy, &r, &[0.0, 0.0, kz], 0.0).expect("a held piece");
         assert_eq!(work, node.work());
@@ -253,16 +254,14 @@ fn tables_reach_bounds_amplitudes() {
     }
 }
 
-/// Where no pair of terms keeps the deviation within the targets (here ρ ≥ 1 at every sample), the purchase gives a
-/// plan without tables: not bought, the reach kept, every node none (the point fold) and no refusal counted.
+/// Where no pair of terms keeps the deviation within the targets (here ρ ≥ 1 at every sample), the purchase is a
+/// normal outcome without tables: Ok(None).
 #[test]
 fn tables_buy_without_a_pair_gives_no_tables() {
     let toy = Toy::new();
     let reach = Reach { kappa_escape: 1.0, boxes: Vec::new() };
     let samples = [[0.0, 0.0, 500.0], [0.0, 0.0, -500.0], [0.0, 1.0, 500.0], [1.0, 0.0, -500.0]];
-    let (plan, _) = buy_with(&toy, reach.clone(), &samples).unwrap();
-    assert!(!plan.bought());
-    assert_eq!(plan.reach(), &reach);
-    assert!(node_with(&plan, &toy, &[0.0; 3], &[0.0, 0.0, 0.1], 0.0).is_none());
-    assert_eq!(plan.record(), TableRecord::default());
+    let (plan, work) = buy_with(&toy, reach, &samples).unwrap();
+    assert!(plan.is_none());
+    assert!(work.0 > 0.0);
 }
