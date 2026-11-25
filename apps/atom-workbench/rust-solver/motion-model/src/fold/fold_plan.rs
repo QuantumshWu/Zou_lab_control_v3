@@ -278,6 +278,28 @@ pub struct JumpElement {
     pub doppler: [f64; 4],
 }
 
+/// One folded column as the reach's boxes read it (`13_node.md` §3.5; `Reach::boxes`): per amplitude sum and column.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReachColumn {
+    pub block: u32,
+    /// The amplitude sum and the column's index in it (its state `FoldPlan::k[sums.columns[column]]`).
+    pub sum: u32,
+    pub column: u32,
+    /// z_a(s) = z0 + s·slope (rad/µs): E_a(0) + f₀ and e_a.
+    pub z0: f64,
+    pub slope: f64,
+    /// max over the family's members of (ħ/m)·|k_m| (rad/µs per 1/µm): δ_c(κ) ≤ doppler·|κ| + its recoil.
+    pub doppler: f64,
+    /// The members' recoil (ħ/m)|k_m|²/2 at most (rad/µs).
+    pub recoil: f64,
+    /// |ΔE_a| over the reach: Σ over the outside atoms of (1 + |x(0)|)·|M_aa| (every |a| ≤ 1).
+    pub drift: f64,
+    /// |ΔG| over the reach on the block, elementwise (d × d row-major), the same sum.
+    pub wobble: Vec<f64>,
+    /// |A| of the column over the reach, elementwise on the block (d): Σ_atoms of the sum b_a·|A_a[:, a]|.
+    pub x: Vec<f64>,
+}
+
 /// The fold's plan of one P (§5.4–§5.10, §9).
 #[derive(Clone, Debug, PartialEq)]
 pub struct FoldPlan {
@@ -320,6 +342,55 @@ impl FoldPlan {
     pub fn draft(scene: &Scene, atoms: Arc<Atoms>, frame: &Frame, blocks: Blocks, reach: &Reach) -> (Arc<FoldPlan>, Work) {
         let (plan, work) = super::draft::draft_of(scene, atoms, frame, blocks, reach);
         (Arc::new(plan), work)
+    }
+
+    /// The folded columns as the reach's boxes read them (`ReachColumn`). Work: none counted (once per model).
+    pub fn reach_columns(&self, scene: &Scene) -> Vec<ReachColumn> {
+        let atoms = &self.atoms.atoms;
+        let bound = |a: usize| -> f64 { atoms[a].scale.abs() * self.atoms.rest[atoms[a].factor as usize].abs().max(1.0) };
+        let outside: Vec<usize> = (0..atoms.len()).filter(|&a| matches!(atoms[a].kind, AtomKind::Outside { .. })).collect();
+        let entry = |a: usize, i: usize, j: usize| -> C64 { atoms[a].matrix.iter().find(|e| e.0 as usize == i && e.1 as usize == j).map_or(C64::ZERO, |e| e.2) };
+        let mut out = Vec::new();
+        for (zi, z) in self.amplitudes.iter().enumerate() {
+            let blk = &self.blocks[z.block as usize];
+            let d = blk.states.len();
+            let fam = &self.families[z.family as usize];
+            let mut doppler = 0.0_f64;
+            let mut recoil = 0.0_f64;
+            for key in &fam.member_keys {
+                let b = scene.doppler(key, &[0.0; 3]);
+                let a: [f64; 3] = std::array::from_fn(|i| {
+                    let mut e = [0.0; 3];
+                    e[i] = 1.0;
+                    scene.doppler(key, &e) - b
+                });
+                doppler = doppler.max((a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt());
+                recoil = recoil.max(b.abs());
+            }
+            let change = |a: usize| 1.0 + self.atoms.rest[atoms[a].factor as usize].abs();
+            let wobble: Vec<f64> = (0..d * d).map(|x| outside.iter().map(|&a| change(a) * entry(a, blk.states[x / d], blk.states[x % d]).abs()).sum()).collect();
+            for (ci, &col) in z.columns.iter().enumerate() {
+                let state = self.k[col as usize];
+                let drift: f64 = outside.iter().map(|&a| change(a) * entry(a, state, state).abs()).sum();
+                let x: Vec<f64> = blk.states.iter().map(|&r| fam.atoms.iter().map(|&a| bound(a as usize) * entry(a as usize, r, state).abs()).sum()).collect();
+                let [z0, slope] = z.energies[ci];
+                out.push(ReachColumn { block: z.block, sum: zi as u32, column: ci as u32, z0, slope, doppler, recoil, drift, wobble: wobble.clone(), x });
+            }
+        }
+        out
+    }
+
+    /// X of a jump element at κ (§5.10): max over its members' keys of |w_m − w̄|/ω_e, ω_e = rest − w̄; +∞ where
+    /// ω_e ≤ 0. Work: per member a Doppler shift.
+    pub fn member_spread(&self, scene: &Scene, element: usize, kappa: &Vec3) -> f64 {
+        let e = &self.jump_elements[element];
+        let w: Vec<f64> = e.keys.iter().map(|k| scene.doppler(k, kappa)).collect();
+        let mean = w.iter().sum::<f64>() / w.len().max(1) as f64;
+        let omega = e.rest_frequency - mean;
+        if !(omega > 0.0) {
+            return f64::INFINITY;
+        }
+        w.iter().map(|x| (x - mean).abs()).fold(0.0, f64::max) / omega
     }
 
     /// E = Σ_tables rows·cols·r_w·r_z, the elements per order (§5.8); the unit leg's rank is 1.
