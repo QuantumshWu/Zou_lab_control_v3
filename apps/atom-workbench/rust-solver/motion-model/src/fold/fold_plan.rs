@@ -290,6 +290,53 @@ pub struct JumpElement {
     pub slot: u32,
     /// w̄ = a·κ + b over those keys (rad/µs; a in rad/µs per 1/µm): [a_x, a_y, a_z, b].
     pub doppler: [f64; 4],
+    /// Per key (`keys`' order) its Doppler shift's terms, laid once (`doppler_terms`): `member_spread` evaluates
+    /// w_m(κ) from them with `Scene::doppler`'s operations, bit for bit.
+    pub members: Vec<Vec<DopplerTerm>>,
+}
+
+/// One generator's term of a key's Doppler shift (`Scene::doppler`): c·ħ/m, the generator's wave vector k and ½|k|²;
+/// its value at κ is (c·ħ/m)·(k·κ + ½|k|²).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DopplerTerm {
+    pub scale: f64,
+    pub wave: Vec3,
+    pub half: f64,
+}
+
+/// A key's Doppler terms (`Scene::doppler`'s, laid once): per nonzero coordinate c on generator g, c·ħ/m, k_g and
+/// ½|k_g|², k_g the beam's wave vector as the scene makes it ((d/|d|)·k, |d| = √(d·d); the carrier's zero). Work: none
+/// counted (once per model).
+pub(crate) fn doppler_terms(scene: &Scene, key: &[i32]) -> Vec<DopplerTerm> {
+    let beams = scene.light().field.beams();
+    let hm = scene.hbar_over_mass();
+    key.iter()
+        .enumerate()
+        .filter(|(_, &c)| c != 0)
+        .map(|(g, &c)| {
+            let k: Vec3 = if g < beams.len() {
+                let d = beams[g].direction;
+                let length = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                d.map(|x| x / length).map(|x| x * beams[g].wave_number)
+            } else {
+                [0.0; 3]
+            };
+            let k2 = k[0] * k[0] + k[1] * k[1] + k[2] * k[2];
+            DopplerTerm { scale: f64::from(c) * hm, wave: k, half: 0.5 * k2 }
+        })
+        .collect()
+}
+
+/// A key's Doppler shift at κ from its terms, `Scene::doppler`'s operations in its order. Work: 7 per term.
+fn doppler_at(terms: &[DopplerTerm], kappa: &Vec3) -> f64 {
+    terms
+        .iter()
+        .map(|t| {
+            let k = &t.wave;
+            let dot = k[0] * kappa[0] + k[1] * kappa[1] + k[2] * kappa[2];
+            t.scale * (dot + t.half)
+        })
+        .sum()
 }
 
 /// One folded column as the reach's boxes read it (`13_node.md` §3.5; `Reach::boxes`): per amplitude sum and column.
@@ -395,16 +442,17 @@ impl FoldPlan {
     }
 
     /// X of a jump element at κ (§5.10): max over its members' keys of |w_m − w̄|/ω_e, ω_e = rest − w̄; +∞ where
-    /// ω_e ≤ 0. Work: per member a Doppler shift.
-    pub fn member_spread(&self, scene: &Scene, element: usize, kappa: &Vec3) -> f64 {
+    /// ω_e ≤ 0; w_m from the members' Doppler terms laid at the draft (`JumpElement::members`), bit for bit
+    /// `Scene::doppler`'s (`scene` unused, kept for the callers). Work: per member its terms, twice.
+    pub fn member_spread(&self, _scene: &Scene, element: usize, kappa: &Vec3) -> f64 {
         let e = &self.jump_elements[element];
-        let w: Vec<f64> = e.keys.iter().map(|k| scene.doppler(k, kappa)).collect();
-        let mean = w.iter().sum::<f64>() / w.len().max(1) as f64;
+        let w = |m: &Vec<DopplerTerm>| doppler_at(m, kappa);
+        let mean = e.members.iter().map(w).sum::<f64>() / e.members.len().max(1) as f64;
         let omega = e.rest_frequency - mean;
         if !(omega > 0.0) {
             return f64::INFINITY;
         }
-        w.iter().map(|x| (x - mean).abs()).fold(0.0, f64::max) / omega
+        e.members.iter().map(|m| (w(m) - mean).abs()).fold(0.0, f64::max) / omega
     }
 
     /// E = Σ_tables rows·cols·r_w·r_z, the elements per order (§5.8); the unit leg's rank is 1.
