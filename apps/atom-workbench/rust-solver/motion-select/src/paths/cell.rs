@@ -188,6 +188,21 @@ pub(crate) fn cells(g0: &Mat, g1: &Mat, g2: &Mat) -> Result<(Cell, Work), String
     Ok((Cell { g0: g0.clone(), g1: g1.clone(), g2: g2.clone(), steps: Mutex::new(Vec::new()), frozen: std::sync::OnceLock::new(), omegas: Mutex::new(Vec::new()) }, Work::default()))
 }
 
+/// The cell of a node whose Λ̃₀ = `g0` is decomposed already (`made` that decomposition, `cost` its counted work,
+/// booked where it was made): the node-frozen form reads it, no second decomposition (the selection's N cell on F9's
+/// eig(Λ_k), the coordinator's ruling of 2026-11-25, round 12). Err where one is not finite. Work: R̃₁, R̃₂'s
+/// products, counted.
+pub(crate) fn cells_on(g0: &Mat, g1: &Mat, g2: &Mat, made: &motion_core::Eig, cost: Work) -> Result<(Cell, Work), String> {
+    let (c, _) = cells(g0, g1, g2)?;
+    let mut w = Work::default();
+    let r1 = similar(&made.left, &made.right, g1, &mut w);
+    let r2 = similar(&made.left, &made.right, g2, &mut w);
+    // `made` holds the decomposition's own work (the fallback's measure), booked already where it was made.
+    let f = Frozen { lambda: made.values.clone(), w: made.right.clone(), w_inv: made.left.clone(), r1, r2, kappa2: made.kappa2, made: cost, booked: std::sync::atomic::AtomicBool::new(true) };
+    let _ = c.frozen.set(Ok(f));
+    Ok((c, w))
+}
+
 /// A frozen decomposition's dimension.
 fn k_of(f: &Frozen) -> usize {
     f.lambda.len()

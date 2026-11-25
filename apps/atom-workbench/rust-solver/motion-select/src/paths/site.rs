@@ -5,7 +5,7 @@
 //! does not separate or its slow cells cost more (F12); what the scan does not read is let go here (F13: `Site`
 //! holds only §9.7's list).
 
-use super::cell::{cells, Cell};
+use super::cell::{cells, cells_on, Cell};
 use super::lab::{self, Lab};
 use super::parts::{sub, sum};
 use motion_atom::GROUND;
@@ -461,15 +461,17 @@ fn slow(sector: &Sector, op: &DerivOp, op2: Option<&DerivOp>, p: &[usize], dual_
         None
     };
     // F9: the node check and Λ_k's one decomposition.
-    let (separated, e_k, w) = riccati::separated(&fold, &seps);
-    work += w;
+    let (separated, e_k, w_k) = riccati::separated(&fold, &seps);
+    work += w_k;
     let Some(e_k) = e_k.filter(|_| separated) else { return (Made::Unseparated, work) };
     fold.slim();
     // F11: the three cells (each sub-step decomposes its own middle's generator, §9.5); the whole sector's one cell
     // where the slow ones cost more: a sub-step's decomposition and products scale as k³, three slow cells of s against
     // one of d.
-    let made = [cells(&lambda_z2, &l_tilde1, &l_tilde2), cells(&lambda_lag, &l_tilde1, &l_tilde2), cells(&fold.lambda, &l_tilde1, &l_tilde2)];
-    let [Ok((cv, _)), Ok((ca, _)), Ok((cn, _))] = made else { return (Made::Unseparated, work) };
+    // N's cell on F9's eig(Λ_k) (one decomposition, one place); V's and A's decompose their own Λ when advanced.
+    let made = [cells(&lambda_z2, &l_tilde1, &l_tilde2), cells(&lambda_lag, &l_tilde1, &l_tilde2), cells_on(&fold.lambda, &l_tilde1, &l_tilde2, &e_k, w_k)];
+    let [Ok((cv, _)), Ok((ca, _)), Ok((cn, wn))] = made else { return (Made::Unseparated, work) };
+    work += wn;
     if 3.0 * (s as f64).powi(3) > (d as f64).powi(3) {
         return (Made::Dearer, work);
     }
