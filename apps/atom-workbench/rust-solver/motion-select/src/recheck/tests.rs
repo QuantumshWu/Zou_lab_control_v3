@@ -16,7 +16,7 @@ fn the_recheck_is_wanted_exactly_where_e_path_decides() {
 
 #[test]
 fn a_choice_without_context_is_not_rechecked() {
-    let choice = Choice { p: motion_model::Retained { states: vec![] }, accounts: Vec::new(), record: Vec::new(), context: None };
+    let choice = Choice { p: motion_model::Retained { states: vec![] }, accounts: Vec::new(), record: Vec::new(), failures: Vec::new(), context: None };
     struct None_;
     impl Walks for None_ {
         fn state_at(&self, _: &(Trajectory, Outcome), _: f64) -> Result<crate::WalkState, String> {

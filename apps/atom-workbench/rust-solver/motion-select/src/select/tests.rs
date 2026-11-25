@@ -6,7 +6,7 @@ fn errors_at(t: f64, a: f64, e: f64) -> ModelErrors {
 
 #[test]
 fn choice_interpolates_between_its_outputs() {
-    let choice = Choice { p: Retained { states: vec![0] }, accounts: vec![errors_at(0.0, 0.0, 0.0), errors_at(10.0, 1.0, 0.5)], record: Vec::new(), context: None };
+    let choice = Choice { p: Retained { states: vec![0] }, accounts: vec![errors_at(0.0, 0.0, 0.0), errors_at(10.0, 1.0, 0.5)], record: Vec::new(), failures: Vec::new(), context: None };
     let at = choice.at(2.5);
     assert_eq!(at.entries[0], (Quantity::Loss, 0.25, 0.125));
     assert_eq!(at.entries[1].1, 0.5);
@@ -222,5 +222,30 @@ mod on_a_scene {
             choice.record.iter().map(|(c, j, w)| (c.p.states.len(), *j, w.0)).collect::<Vec<_>>(),
             rechecked.done
         );
+    }
+
+    #[test]
+    fn a_candidate_that_cannot_be_built_is_incomplete_and_the_selection_goes_on() {
+        let (reference, g) = models(SCENE, RUN);
+        let runs = runs(&g);
+        let chain = Chain { models: vec![g.retained().clone(), reference.retained().clone()] };
+        let real = builder(SCENE, RUN);
+        let (g_p, top) = (g.retained().clone(), reference.retained().clone());
+        // Every candidate but G and the reference fails to build.
+        let failing = |p: &Retained| if *p == g_p || *p == top { real(p) } else { Err("no model for this P (test)".to_string()) };
+        let floors = Floors { t_sc: 0.0, half_width: 0.5 };
+        let mut s = scouted(&g, runs.clone());
+        let (choice, _) = select(&mut s, &chain, &[], &failing, &mut NoTopUp, &mut Replays { model: &g }, &floors).unwrap();
+        assert_eq!(choice.p, g_p, "G still chosen");
+        assert!(!choice.failures.is_empty(), "the failed builds are recorded");
+        for (p, reason) in &choice.failures {
+            assert!(reason.contains("no model"));
+            let r = choice.record.iter().find(|r| &r.0.p == p).expect("in the record");
+            assert_eq!(r.1, Judgement::Incomplete);
+        }
+        // G itself cannot be built: no candidate at all, the selection fails.
+        let none = |p: &Retained| if *p == top { real(p) } else { Err("no model (test)".to_string()) };
+        let mut s = scouted(&g, runs);
+        assert!(select(&mut s, &chain, &[], &none, &mut NoTopUp, &mut Replays { model: &g }, &floors).is_err());
     }
 }
