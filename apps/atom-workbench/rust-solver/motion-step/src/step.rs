@@ -133,7 +133,9 @@ impl<'m> Context<'m> {
     pub fn of(model: &'m Model, seed: u64, trajectory: u64, state: usize) -> Context<'m> {
         let scene = model.scene();
         let structure = model.structure();
-        let frames = model.retained().states.iter().map(|&s| scene.frame()[s].clone()).collect();
+        // The states' frame vectors come from the model's frame (Floquet::choose after the tweezer's fold); the
+        // model's accessor is being added (impl/INTERFACES.md). Until then the context cannot be made.
+        let frames: Vec<Vec<i32>> = todo!("waits for the model's frame accessor");
         let coordinates: Vec<Vec<i32>> = structure.beats.iter().map(|b| b.coordinates.clone()).collect();
         let beats = coordinates
             .iter()
