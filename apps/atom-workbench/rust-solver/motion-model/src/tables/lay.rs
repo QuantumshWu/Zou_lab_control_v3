@@ -1,6 +1,7 @@
 //! The laying of the table pieces (spec `13_node.md` §2.2–§3; judgement "表的片作不作废", `20_ownership.md` §2).
 //!
-//! A piece [a, b] (centre c, half width w) is laid to the laying share by its interpolation bound:
+//! A piece [a, b] (centre c, half width w) is laid to the tolerance -- the laying share ÷ the purchase samples'
+//! largest base, relative to ‖R‖^{J+1} (`tables::buy_with`) -- by its interpolation bound:
 //! - **The ellipse**: about c, ‖R(s)‖₂ ≤ ‖R_c‖₂/(1 − |s − c|·‖R_c‖₂·‖S‖₂) (G₀ affine in s), so within the disc of
 //!   radius ϱ = 1/(2‖R_c‖₂‖S‖₂) every element of R^{J+1} is analytic and below (2‖R_c‖₂)^{J+1}. The Bernstein
 //!   ellipse of the piece with semi-major axis ϱ has ρ = t + √(t² − 1), t = ϱ/w; t ≤ 1 holds no ellipse, the piece
@@ -132,7 +133,7 @@ pub(crate) fn pieces<T: Tabled>(t: &T, drift: f64, share: f64, held: usize, offs
                     }
                     interpolants.push(by_j);
                 }
-                let fit = PieceFit { r_p, epsilon: super::epsilon(x), gradient: r_p * residual.gradient, interpolants };
+                let fit = PieceFit { r_p, epsilon: super::epsilon(x), gradient: r_p * residual.gradient, bound, interpolants };
                 out.push(Piece { s_lo: a, s_hi: b, fit: Some(fit) });
                 continue;
             }
