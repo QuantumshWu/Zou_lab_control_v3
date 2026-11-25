@@ -34,6 +34,9 @@
 
 mod bound;
 mod kernel;
+mod kinematics;
+
+pub use kinematics::Kinematics;
 mod buy;
 mod lay;
 mod reach;
