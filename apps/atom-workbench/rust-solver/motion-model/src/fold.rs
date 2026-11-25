@@ -294,7 +294,7 @@ impl Rs {
     /// `structure::zero`; the node carries the structure's beats alone. Work: the photon classes' frequencies,
     /// counted.
     pub fn of(tweezer: Arc<Tweezer>, structure: &Structure, p: &Retained) -> Result<(Rs, Work), String> {
-        let draft = structure.draft.as_ref();
+        let draft = structure.draft();
         if draft.plan.kept != p.states {
             return Err("the structure is not this P's".into());
         }

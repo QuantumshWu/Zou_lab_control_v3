@@ -11,6 +11,7 @@ use crate::structure::Beat;
 use crate::tables::Reach;
 use motion_atom::{Atom, Floquet as Frame, Scene};
 use motion_core::{Mat, Vec3, Work, C64};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use super::atoms::Factor;
@@ -422,14 +423,25 @@ impl FoldPlan {
     }
 
     /// B11's first step (§3.2): the generator places on the dropped beats' slots (lab vectors `gone`) masked out of
-    /// the tables and the direct terms (u32::MAX, skipped by the write). The slots stay (the layout's).
-    pub fn mask_beats(&mut self, gone: &[Vec<i32>]) {
-        let n2 = self.k.len() * self.k.len();
+    /// the tables and the direct terms (u32::MAX, skipped by the write); their decay products go with them
+    /// (`register_decay_slots`, `compact_slots` and the layout leave no decay pair on a dropped beat). Guarantee: the
+    /// masked terms, (row, column) in P and the beat's lab vector, one per element (the conjugate half is the same
+    /// term), for the structure's tiers. Work: none counted (once per prefix).
+    pub fn mask_beats(&mut self, gone: &[Vec<i32>]) -> Vec<(u32, u32, Vec<i32>)> {
+        let n = self.k.len();
+        let n2 = n * n;
         let slots: Vec<usize> = self.beats.iter().enumerate().filter(|(_, b)| gone.contains(&b.coordinates)).map(|(i, _)| i).collect();
         let hit = |p: u32| p != u32::MAX && slots.contains(&(p as usize / n2));
+        let mut masked = Vec::new();
+        let beats = &self.beats;
+        let mut note = |p: u32| {
+            let (slot, cell) = (p as usize / n2, p as usize % n2);
+            masked.push(((cell / n) as u32, (cell % n) as u32, beats[slot].coordinates.clone()));
+        };
         for t in self.tables.iter_mut().filter(|t| t.target == TableTarget::Generator) {
             for k in 0..t.place.len() {
                 if hit(t.place[k]) || hit(t.conjugate_place[k]) {
+                    note(t.place[k]);
                     t.place[k] = u32::MAX;
                 }
             }
@@ -437,10 +449,142 @@ impl FoldPlan {
         for d in self.directs.iter_mut().filter(|d| d.target == TableTarget::Generator) {
             for p in d.places.iter_mut() {
                 if hit(*p) {
+                    note(*p);
                     *p = u32::MAX;
                 }
             }
         }
+        masked
+    }
+
+    /// Every generator place a node writes (tables' place and conjugate place, the direct terms'), unmasked: flat
+    /// value indices slot·n² + b·n + a.
+    pub(crate) fn generator_places(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        for t in self.tables.iter().filter(|t| t.target == TableTarget::Generator) {
+            for k in 0..t.place.len() {
+                if t.place[k] != u32::MAX {
+                    out.push(t.place[k]);
+                    out.push(t.conjugate_place[k]);
+                }
+            }
+        }
+        for d in self.directs.iter().filter(|d| d.target == TableTarget::Generator) {
+            out.extend(d.places.iter().copied().filter(|&p| p != u32::MAX));
+        }
+        out
+    }
+
+    /// The slot of the lab vector `lab`, registered with value `value` where new (spec §4: slots by lab vector).
+    pub(crate) fn slot_of_lab(&mut self, lab: Vec<i32>, value: f64) -> u32 {
+        match self.beats.iter().position(|b| b.coordinates == lab) {
+            Some(s) => s as u32,
+            None => {
+                self.beats.push(Beat { coordinates: lab, value });
+                (self.beats.len() - 1) as u32
+            }
+        }
+    }
+
+    /// Per channel (fast index, axis) the slots of its components, ascending.
+    fn channel_slots(&self) -> BTreeMap<([i64; 2], u8), BTreeSet<u32>> {
+        let mut out: BTreeMap<([i64; 2], u8), BTreeSet<u32>> = BTreeMap::new();
+        for e in &self.jump_elements {
+            out.entry((e.channel, e.axis)).or_default().insert(e.slot);
+        }
+        out
+    }
+
+    /// The lab vector Ω_r − Ω_l of two slots.
+    fn difference(&self, l: u32, r: u32) -> Vec<i32> {
+        self.beats[r as usize].coordinates.iter().zip(&self.beats[l as usize].coordinates).map(|(x, y)| x - y).collect()
+    }
+
+    /// The decay products' slots (spec §8 `decay_pairs`; `13_node.md` §1: Γ = Σ L†L, its product ℓ_l†ℓ_r of two
+    /// components of one channel on Ω_r − Ω_l): each registered where new, none on a dropped beat (`gone`, spec §3:
+    /// a dropped beat takes its share of the decay with it). Appends only: no slot is renumbered. Work: none counted.
+    pub fn register_decay_slots(&mut self, gone: &[Vec<i32>]) {
+        for slots in self.channel_slots().values() {
+            for &l in slots {
+                for &r in slots {
+                    let lab = self.difference(l, r);
+                    if gone.contains(&lab) {
+                        continue;
+                    }
+                    let value = self.beats[r as usize].value - self.beats[l as usize].value;
+                    self.slot_of_lab(lab, value);
+                }
+            }
+        }
+    }
+
+    /// The slots a node carries, settled (spec §1, §8): the rest slot, every slot a generator place, a jump component
+    /// or a decay product (not on a dropped beat, `gone`) lands on; nothing else. The slots kept in their order (the
+    /// rest slot first) and every place and jump slot renumbered. Precondition: `register_decay_slots` done. Work:
+    /// none counted (once per model).
+    pub fn compact_slots(&mut self, gone: &[Vec<i32>]) {
+        let n2 = (self.k.len() * self.k.len()) as u32;
+        let mut used = vec![false; self.beats.len()];
+        used[0] = true;
+        for p in self.generator_places() {
+            used[(p / n2) as usize] = true;
+        }
+        for e in &self.jump_elements {
+            used[e.slot as usize] = true;
+        }
+        for slots in self.channel_slots().values() {
+            for &l in slots {
+                for &r in slots {
+                    let lab = self.difference(l, r);
+                    if gone.contains(&lab) {
+                        continue;
+                    }
+                    if let Some(s) = self.beats.iter().position(|b| b.coordinates == lab) {
+                        used[s] = true;
+                    }
+                }
+            }
+        }
+        let mut map = vec![u32::MAX; self.beats.len()];
+        let mut beats = Vec::new();
+        for (s, b) in self.beats.iter().enumerate() {
+            if used[s] {
+                map[s] = beats.len() as u32;
+                beats.push(b.clone());
+            }
+        }
+        let remap = |p: &mut u32| {
+            if *p != u32::MAX {
+                *p = map[(*p / n2) as usize] * n2 + *p % n2;
+            }
+        };
+        for t in self.tables.iter_mut().filter(|t| t.target == TableTarget::Generator) {
+            for k in 0..t.place.len() {
+                if t.place[k] != u32::MAX {
+                    remap(&mut t.place[k]);
+                    remap(&mut t.conjugate_place[k]);
+                }
+            }
+        }
+        for d in self.directs.iter_mut().filter(|d| d.target == TableTarget::Generator) {
+            d.places.iter_mut().for_each(remap);
+        }
+        for e in self.jump_elements.iter_mut() {
+            e.slot = map[e.slot as usize];
+        }
+        self.beats = beats;
+    }
+
+    /// The jump elements laid again (the split's parts, spec §6.2): `elements` the new list, `map[e]` the new index of
+    /// the old element e; every table's and direct term's jump place renumbered. Work: none counted.
+    pub(crate) fn relay_jumps(&mut self, elements: Vec<JumpElement>, map: &[u32]) {
+        for t in self.tables.iter_mut().filter(|t| t.target == TableTarget::Jump) {
+            t.place.iter_mut().filter(|p| **p != u32::MAX).for_each(|p| *p = map[*p as usize]);
+        }
+        for d in self.directs.iter_mut().filter(|d| d.target == TableTarget::Jump) {
+            d.places.iter_mut().filter(|p| **p != u32::MAX).for_each(|p| *p = map[*p as usize]);
+        }
+        self.jump_elements = elements;
     }
 
     /// W_e = W(ω_e) of jump element `element` at `point` (§5.10): ω_e = rest − w̄, w̄ the family's mean member

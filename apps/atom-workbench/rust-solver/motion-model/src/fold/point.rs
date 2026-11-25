@@ -6,6 +6,7 @@ use super::atoms::Factor;
 use super::dense::{from_fn, Spectrum};
 use super::fold_plan::*;
 use crate::node::flat::{Making, Node};
+use crate::split::Split;
 use crate::tables::kernel::{sum_terms, KernelSource, Slopes, Term, ROWS};
 use motion_atom::Scene;
 use motion_core::{Vec3, Work, C64, COMPLEX, DIVISION};
@@ -150,7 +151,8 @@ fn stage(_: usize, _: &mut std::time::Instant, _: Work, _: &mut f64) {}
 /// The point fold into `node` (§7.2). Precondition: `node` started on this model's layout, its slots the plan's beats.
 /// Guarantee: every cell the plan's formula at the point, up to rounding and the booked span (`dropped`). Work: counted
 /// (§7.3).
-pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, making: Making, buf: &mut FoldScratch, node: &mut Node) -> Result<Work, String> {
+#[allow(clippy::too_many_arguments)]
+pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, making: Making, split: Option<&Split>, buf: &mut FoldScratch, node: &mut Node) -> Result<Work, String> {
     let mut work = node.start(r, kappa, t, making);
     let (point, w) = Point::of(plan, scene, r, kappa, t);
     work += w;
@@ -592,7 +594,14 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
     for (s, &f) in plan.frame_diagonal.iter().enumerate() {
         node.elements[s * n + s] += C64::real(f);
     }
-    work += node.finish_decay();
+    // The decay once: Σ L†L here, or where the run splits after the dressing (spec §6.2, `13_node.md` §8 D12).
+    work += match split {
+        Some(sp) if sp.split => {
+            let layout = node.layout.clone();
+            crate::split::split_into_flat(sp, &layout, node)
+        }
+        _ => node.finish_decay(),
+    };
     stage(5, &mut clock, work, &mut last);
     // ---- N8: the deviation (the span's dropped share; the tweezer's truncation and x_W join with B3 and §5.10's ε_W)
     let (_, tail) = super::truncation_of(&atoms.power_sizes, atoms.radius, atoms.recoil, atoms.terms, point.tweezer_delta);

@@ -349,7 +349,7 @@ fn fold_scales_hold_the_direct_terms() {
         eprintln!("MEASURED {name}: direct {direct:.3e} largest {:.3e} numerator {:.3e} s2' {s2:.3e}", generator.largest, generator.numerator);
         assert!(generator.largest >= direct, "{name}: {} < {direct}", generator.largest);
         assert!(s2 <= 1.0, "{name}: s2' = {s2}");
-        let (reach, _) = crate::tables::Reach::of(&rs, structure.draft.kappa_escape).unwrap();
+        let (reach, _) = crate::tables::Reach::of(&rs, structure.draft().kappa_escape).unwrap();
         let samples = [[1.0, 1.0, 1.0], [1.0, -1.0, 1.0], [-1.0, 1.0, 1.0], [1.0, 1.0, -1.0]];
         let (plan, _) = crate::tables::Plan::buy(&rs, reach, &samples).expect("the purchase");
         assert!(plan.is_some(), "{name}: no tables");
@@ -406,16 +406,16 @@ fn fold_point_pgc3d_time() {
     let blocks = crate::fold::FoldPlan::blocks(&atoms, &frame, &ground());
     let reach = crate::tables::Reach { kappa_escape: 0.0, boxes: Vec::new() };
     let (plan, _) = crate::fold::FoldPlan::draft(&scene, atoms.clone(), &frame, blocks, &reach);
-    let layout = Arc::new(crate::structure::layout_of_plan(&plan, 8.0));
+    let layout = Arc::new(crate::structure::layout_of_plan(&plan, 8.0, &[], None));
     let mut node = crate::node::flat::Node::template(&layout);
     let mut buf = crate::fold::FoldScratch::default();
     let (r, kappa) = ([0.05, 0.01, -0.02], [1.0, -1.0, 0.5]);
     let making = crate::node::flat::Making { lift: false };
-    let work = crate::fold::point_into(&plan, &scene, r, kappa, 0.0, making, &mut buf, &mut node).unwrap();
+    let work = crate::fold::point_into(&plan, &scene, r, kappa, 0.0, making, None, &mut buf, &mut node).unwrap();
     let reps = 200;
     let t = std::time::Instant::now();
     for _ in 0..reps {
-        crate::fold::point_into(&plan, &scene, r, kappa, 0.0, making, &mut buf, &mut node).unwrap();
+        crate::fold::point_into(&plan, &scene, r, kappa, 0.0, making, None, &mut buf, &mut node).unwrap();
     }
     eprintln!("POINT {:.1} us per node; work {:.3e}; slots {}; jump elements {}", t.elapsed().as_secs_f64() * 1e6 / reps as f64, work.0, layout.beats.len(), layout.jump_len);
     // Against the old fold on the rest slot (values and the decay).
@@ -436,13 +436,13 @@ fn fold_point_pgc3d_time() {
     let mut blocks = crate::fold::FoldPlan::blocks(&atoms, &frame, &ground());
     blocks.blocks.retain(|b| b.of_q);
     let (q_plan, _) = crate::fold::FoldPlan::draft(&scene, atoms.clone(), &frame, blocks, &reach);
-    let q_layout = Arc::new(crate::structure::layout_of_plan(&q_plan, 8.0));
+    let q_layout = Arc::new(crate::structure::layout_of_plan(&q_plan, 8.0, &[], None));
     let mut q_node = crate::node::flat::Node::template(&q_layout);
-    let work = crate::fold::point_into(&q_plan, &scene, r, kappa, 0.0, making, &mut buf, &mut q_node).unwrap();
+    let work = crate::fold::point_into(&q_plan, &scene, r, kappa, 0.0, making, None, &mut buf, &mut q_node).unwrap();
     super::point::STAGES.with(|s| *s.borrow_mut() = [(0.0, 0.0); 12]);
     let t = std::time::Instant::now();
     for _ in 0..reps {
-        crate::fold::point_into(&q_plan, &scene, r, kappa, 0.0, making, &mut buf, &mut q_node).unwrap();
+        crate::fold::point_into(&q_plan, &scene, r, kappa, 0.0, making, None, &mut buf, &mut q_node).unwrap();
     }
     let mut n5 = 0usize;
     for tb in &q_plan.tables {

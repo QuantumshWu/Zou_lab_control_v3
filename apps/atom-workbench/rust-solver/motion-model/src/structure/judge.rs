@@ -151,7 +151,8 @@ impl Structure {
             tones,
             dropped_bound: DropBound::default(),
             frame: Frame { states: frame.states.iter().map(|t| t.iter().map(|&x| i32::try_from(x).expect("a frame coordinate beyond i32")).collect()).collect() },
-            draft: Arc::new(draft),
+            draft: Some(Arc::new(draft)),
+            plan: None,
             hbar_over_mass: tweezer.scene().hbar_over_mass(),
         };
         Ok((structure, work))
@@ -183,9 +184,9 @@ impl Structure {
         if !parts.is_empty() {
             // K's sideband parts left out of the fold: their runs gone, their segments, sources and blocks pruned (no
             // spectrum, no pair products, no bounds made of them).
-            let mut draft = (*self.draft).clone();
+            let mut draft = self.draft().clone();
             draft.plan.drop_blocks(&parts);
-            s.draft = Arc::new(draft);
+            s.draft = Some(Arc::new(draft));
         }
         for (term, tier) in s.tiers.iter_mut() {
             if dropped.contains(&term.beat) {
