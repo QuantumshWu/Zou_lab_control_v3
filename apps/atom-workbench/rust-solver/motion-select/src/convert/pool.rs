@@ -99,7 +99,8 @@ pub(crate) struct Bin {
 }
 
 /// The equal-count bins of the samples (spec §2.2 step 1): sorted by energy, cut where the cumulative weight
-/// passes each k/n_b, n_b = ⌈√(paths × readings per path)⌉ (at most the samples). Guarantee: centres ascending.
+/// passes each k/n_b, n_b = ⌈√(paths × readings per path)⌉ (at most the samples). Guarantee: centres strictly
+/// ascending (bins of one centre merged).
 pub(crate) fn bins(samples: &[Sample]) -> Vec<Bin> {
     if samples.is_empty() {
         return Vec::new();
@@ -120,7 +121,16 @@ pub(crate) fn bins(samples: &[Sample]) -> Vec<Bin> {
         groups[k].push(s);
         acc += s.weight;
     }
-    groups.iter().filter(|g| !g.is_empty()).map(|g| mean(g)).collect()
+    // Bins whose centres coincide (samples at one energy across a cut) are one bin: the centres strictly ascend.
+    let mut merged: Vec<Vec<&Sample>> = Vec::new();
+    for g in groups.into_iter().filter(|g| !g.is_empty()) {
+        let centre = mean(&g).energy;
+        match merged.last_mut() {
+            Some(last) if mean(last).energy >= centre => last.extend(g),
+            _ => merged.push(g),
+        }
+    }
+    merged.iter().map(|g| mean(g)).collect()
 }
 
 /// The time-weighted means of a run of samples.

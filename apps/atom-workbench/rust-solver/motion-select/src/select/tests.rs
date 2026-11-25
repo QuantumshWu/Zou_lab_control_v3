@@ -83,3 +83,127 @@ fn e_nodes_decides_only_where_taking_it_out_changes_the_verdict() {
     assert!(!check(look(0.06, 0.03, true)), "asymptotic: booked as read");
     assert!(!check(look(0.02, 0.01, false)), "within either way");
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The whole selection on a test scene: synthetic scout walks (the atom held at rest at the focus, in its ground state
+// F = 2, m = 2) on the scene's reference and G, through `paths::run`, `select` and `recheck`.
+
+mod on_a_scene {
+    use super::*;
+    use crate::nominate::Chain;
+    use crate::recheck;
+    use crate::testing::models;
+    use motion_atom::{GROUND, STATES};
+    use motion_step::{Fate, Reading};
+
+    const SCENE: &str = "two-level-rest";
+    const RUN: f64 = 2.0;
+    /// The ground state of the scene's initial ground-2-2 (the last of the 8, m = 2 of F = 2).
+    const STATE: usize = GROUND - 1;
+
+    fn reading(t: f64) -> Reading {
+        let mut rows = vec![0.0; STATES];
+        rows[STATE] = 1.0;
+        Reading { t, held: true, rows, r: [0.0; 3], kappa: [0.0; 3], windows: [None, None, None] }
+    }
+
+    fn run(i: u64) -> (Trajectory, Outcome) {
+        let start = motion_stats::Start { trajectory: i * motion_core::units::GROUP as u64, state: STATE, r: [0.0; 3], kappa: [0.0; 3] };
+        let traj = Trajectory { start, seed: 0, lattice: 0.5, end: RUN, spacing: 0.5 };
+        let readings = (0..=8).map(|k| reading(0.25 * k as f64)).collect();
+        let outcome = Outcome {
+            readings,
+            deviation: (0.0, 0.0),
+            work: Work(1.0),
+            fate: Fate::Held,
+            checkpoints: Vec::new(),
+            steps: 8,
+            jumps: 0,
+            photon_k2: 0.0,
+            fast_account: (0.0, 0.0),
+        };
+        (traj, outcome)
+    }
+
+    /// The walks' states from their own readings (the atom at rest: its state the reading's).
+    struct Readings;
+    impl Walks for Readings {
+        fn state_at(&self, run: &(Trajectory, Outcome), t: f64) -> Result<WalkState, String> {
+            let r = run.1.readings.iter().rev().find(|r| r.t <= t).ok_or("before the run")?;
+            let mut ground = vec![C64::ZERO; GROUND * GROUND];
+            ground[STATE * GROUND + STATE] = C64::ONE;
+            Ok(WalkState { t, held: r.held, r: r.r, kappa: r.kappa, ground })
+        }
+        fn scout_cost(&mut self, _: &Model) -> Result<(f64, Work), String> {
+            Ok((2.0, Work::default()))
+        }
+    }
+    struct NoTopUp;
+    impl TopUp for NoTopUp {
+        fn top_up(&mut self, _: &mut Scouted, _: usize) -> Result<Work, String> {
+            Err("the test has its walks".into())
+        }
+    }
+
+    fn scouted(g: &Model) -> Scouted {
+        Scouted {
+            p: g.retained().clone(),
+            runs: (0..WALKS as u64).map(run).collect(),
+            companions: Vec::new(),
+            tau: 0.25,
+            step_reads: Vec::new(),
+            tau_star: 0.25,
+            work_per_us: (1.0, 0.5),
+            loss_times: vec![None; WALKS],
+        }
+    }
+
+    #[test]
+    fn the_paths_run_on_the_scene() {
+        let (reference, g) = models(SCENE, RUN);
+        let runs: Vec<(Trajectory, Outcome)> = (0..WALKS as u64).map(run).collect();
+        let paths = crate::select::draw(&runs, &g, &Readings, WALKS, RUN, RUN, 0.0).unwrap();
+        assert_eq!(paths.set.paths.len(), WALKS);
+        let (accounts, work) = paths::run(&paths, &[&reference, &g]).unwrap();
+        assert!(work.0 > 0.0);
+        assert_eq!(accounts.models.len(), 2);
+        for (m, acc) in accounts.models.iter().enumerate() {
+            assert_eq!(acc.a.len(), paths.windows.len());
+            assert!(acc.a.iter().all(|a| a.is_finite() && *a >= 0.0), "model {m}: {:?}", acc.a);
+            assert!(acc.e_fold.iter().chain(&acc.e_steps).chain(&acc.e_nodes).all(|e| e.is_finite() && *e >= 0.0), "model {m}: {acc:?}");
+        }
+        // The reference against itself reads no model error.
+        assert!(accounts.models[0].a.iter().all(|&a| a == 0.0));
+        // The rows are populations within [0, 1]: the reference's sum to one; G's are over tr ρ_P, its lifted
+        // excited rows on top (the folded excitation, small off resonance).
+        for w in &accounts.walks {
+            let sum: f64 = w.rows.iter().sum();
+            let excited: f64 = w.rows[GROUND..].iter().sum();
+            if w.model == 0 {
+                assert!((sum - 1.0).abs() < 1e-8, "{sum}");
+            } else {
+                assert!((sum - 1.0 - excited).abs() < 1e-8 && excited < 1e-3, "{sum} {excited}");
+            }
+            assert!(w.rows.iter().all(|&r| r > -1e-9 && r < 1.0 + 1e-9));
+        }
+        // Every model's walks agree bit for bit when run again.
+        let (again, _) = paths::run(&paths, &[&reference, &g]).unwrap();
+        assert_eq!(again.walks, accounts.walks);
+    }
+
+    #[test]
+    fn the_selection_and_its_recheck_run_on_the_scene() {
+        let (reference, g) = models(SCENE, RUN);
+        let mut s = scouted(&g);
+        let chain = Chain { models: vec![g.retained().clone(), reference.retained().clone()] };
+        let build = crate::testing::builder(SCENE, RUN);
+        let floors = Floors { t_sc: 0.0, half_width: 0.5 };
+        let (choice, work) = select(&mut s, &chain, &[], &build, &mut NoTopUp, &mut Readings, &floors).unwrap();
+        assert!(work.0 > 0.0);
+        assert!(chain.models.contains(&choice.p), "{:?}", choice.p);
+        assert!(!choice.record.is_empty());
+        assert!(choice.accounts.iter().all(|e| e.entries.iter().all(|(_, a, p)| a.is_finite() && p.is_finite())));
+        let (rechecked, _) = recheck(&choice, &s.runs, &Readings).unwrap();
+        assert!(rechecked.done || rechecked.after.is_empty());
+    }
+}

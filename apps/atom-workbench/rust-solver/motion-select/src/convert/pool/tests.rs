@@ -53,3 +53,11 @@ fn a_sample_reads_the_table_of_17_2_2() {
     assert!((x.diffusion - 9.0 * 2.0 * k / 4.0).abs() < 1e-9);
     assert!((x.d_diffusion - 9.0 * k / 4.0).abs() < 1e-9);
 }
+
+#[test]
+fn bins_at_one_energy_are_one_bin() {
+    let samples: Vec<Sample> = (0..8).map(|k| s(k % 4, 3.0, 1.0)).collect();
+    let b = bins(&samples);
+    assert_eq!(b.len(), 1);
+    assert_eq!(b[0].energy, 3.0);
+}

@@ -63,9 +63,8 @@ pub(crate) fn hand_classes() -> Vec<Class> {
     vec![Class { wave_number: 8.0, spread: 0.0, absorbed: 0.0 }]
 }
 
-/// The reference (all states) and G (the ground states) of the named scene.
-#[allow(dead_code)]
-pub(crate) fn models(name: &str) -> (Model, Model) {
+/// A builder of the named scene's models for a run of `duration` µs: any P, as the selection's `build` takes it.
+pub(crate) fn builder(name: &str, duration: f64) -> impl Fn(&Retained) -> Result<Model, String> {
     let request: Request = motion_atom::testing::scene(name);
     request.validate().expect("a valid test scene");
     let (atom, _) = Atom::of(&request).expect("the atom");
@@ -74,10 +73,16 @@ pub(crate) fn models(name: &str) -> (Model, Model) {
     let scene = Arc::new(scene);
     let (tweezer, _) = Tweezer::of(scene.clone(), atom.clone()).expect("the tweezer fold");
     let tweezer = Arc::new(tweezer);
-    let samples = [[0.0; 3]; 4];
-    let memory = |_: &Node| f64::INFINITY;
-    let build = |states: Vec<usize>| {
-        Model::build(scene.clone(), atom.clone(), tweezer.clone(), Retained { states }, &samples, None, &memory).expect("a model").0
-    };
-    (build((0..STATES).collect()), build((0..GROUND).collect()))
+    move |p: &Retained| {
+        let memory = |_: &Node| f64::INFINITY;
+        Model::build(scene.clone(), atom.clone(), tweezer.clone(), p.clone(), &[[0.0; 3]; 4], None, duration, &memory).map(|(m, _)| m)
+    }
+}
+
+/// The reference (all states) and G (the ground states) of the named scene, for a run of `duration` µs.
+pub(crate) fn models(name: &str, duration: f64) -> (Model, Model) {
+    let build = builder(name, duration);
+    let all = Retained { states: (0..STATES).collect() };
+    let ground = Retained { states: (0..GROUND).collect() };
+    (build(&all).expect("the reference"), build(&ground).expect("G"))
 }
