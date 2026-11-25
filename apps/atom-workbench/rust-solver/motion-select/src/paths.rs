@@ -474,7 +474,8 @@ fn merge(old: Scanned, new: Scanned, entry: &[(usize, Vec<C64>); VARIANTS], wind
 fn run_one(paths: &Paths, path: &Path, model: &Model, reference: bool) -> Result<(PathModel, Work), String> {
     // One job at a time on the pool (the probe): the pool's every thread its Sites' width.
     let pw = walk_path(paths, path, model, reference, rayon::current_num_threads())?;
-    finish(paths, path, model, &pw)
+    let mut pw = pw;
+    finish(paths, path, model, &mut pw)
 }
 
 /// One model's walk of one path as it stands (spec §6, §9.2): the scan, the cut's pre-scan inputs, P, the path's
@@ -489,6 +490,9 @@ pub(crate) struct PathWalk {
     /// The path's start (µs): a run's-end segment whose start moved is walked whole again (spec §9.1).
     start: f64,
     work: Work,
+    /// P3's sweeps on the scan's records as they stand, kept while the scan does not change (the coordinator's ruling
+    /// of 2026-11-25, round 17 supplement 3: what was computed is not computed again; P4 reads the windows anew).
+    sweep: Option<std::sync::Arc<record::Sweep>>,
 }
 
 /// P2 (§9.2, §9.10) on a scan: grow P from the earliest unusable window's entry by the cut above it (`cut_above`: the
@@ -519,6 +523,7 @@ fn settle(paths: &Paths, path: &Path, model: &Model, reference: bool, landing: &
         let (k, whole) = (pw.k, pw.whole);
         let entry = at.and_then(|wi| pw.s.entries.get(&paths.window_ids[wi])?.iter().cloned().collect::<Option<Vec<_>>>().map(|e| (paths.window_ids[wi], e)));
         let s = std::mem::replace(&mut pw.s, empty_scan());
+        pw.sweep = None;
         pw.s = match entry {
             Some((id, e)) if e[V].0 > 0 => {
                 let e: [(usize, Vec<C64>); VARIANTS] = e.try_into().expect("one per variant");
@@ -585,7 +590,7 @@ fn walk_path_at(paths: &Paths, path: &Path, model: &Model, reference: bool, cut:
         None => majority_above(&inputs, 0).ok_or("no cut at the path's nodes")?,
     };
     let s = scan(paths, path, model, reference, k, false, majority_above(&inputs, k).is_some(), paths.substeps.max(1), 0, Begin::Scout(path.ground.clone()), &landing, None, width)?;
-    let mut pw = PathWalk { s, inputs, k, whole: false, coarse: false, nodes: path.nodes.len(), start: path.start, work };
+    let mut pw = PathWalk { s, inputs, k, whole: false, coarse: false, nodes: path.nodes.len(), start: path.start, work, sweep: None };
     settle(paths, path, model, reference, &landing, &mut pw, width)?;
     Ok(pw)
 }
@@ -652,6 +657,7 @@ fn extend_path(paths: &Paths, path: &Path, model: &Model, reference: bool, mut p
     for (r, n) in reads.iter_mut().zip(new.reads) {
         r.extend(n);
     }
+    pw.sweep = None;
     pw.s = Scanned {
         reads,
         records: old.records.into_iter().chain(new.records).collect(),
@@ -676,13 +682,21 @@ fn extend_path(paths: &Paths, path: &Path, model: &Model, reference: bool, mut p
 
 /// P3–P4 of a walked path (spec §9.2): the temperature's sweeps on the records and the windows' parts (the landings
 /// but). Work: the sweeps', counted, beside the walk's.
-fn finish(paths: &Paths, path: &Path, model: &Model, pw: &PathWalk) -> Result<(PathModel, Work), String> {
+fn finish(paths: &Paths, path: &Path, model: &Model, pw: &mut PathWalk) -> Result<(PathModel, Work), String> {
+    let mut work = pw.work + pw.s.work;
+    // P3: the temperature's sweeps on the records, once while the scan stands.
+    let sweep = match &pw.sweep {
+        Some(kept) => kept.clone(),
+        None => {
+            let records: Vec<Record> = pw.s.records.iter().map(|(_, r)| r.clone()).collect();
+            let (made, w) = record::sweep(&records, model.scene().hbar_over_mass())?;
+            work += w;
+            let made = std::sync::Arc::new(made);
+            pw.sweep = Some(made.clone());
+            made
+        }
+    };
     let s = &pw.s;
-    let mut work = pw.work + s.work;
-    // P3: the temperature's sweeps on the records.
-    let records: Vec<Record> = s.records.iter().map(|(_, r)| r.clone()).collect();
-    let (sweep, w) = record::sweep(&records, model.scene().hbar_over_mass())?;
-    work += w;
     let coarse = pw.coarse;
     // P4: the windows.
     let c_hat = s.checks.iter().map(|c| c.ratio).fold(0.0, f64::max);
@@ -835,7 +849,8 @@ impl Kept {
         let mut per_path = Vec::new();
         for p in &paths.set.paths {
             let pw = walk_path(paths, p, model, reference, width)?;
-            per_path.push(finish(paths, p, model, &pw)?.0);
+            let mut pw = pw;
+            per_path.push(finish(paths, p, model, &mut pw)?.0);
         }
         Ok(ModelWalk { per_path })
     }
@@ -897,7 +912,8 @@ pub(crate) fn walk_kept_many(paths: &Paths, mut models: Vec<(&Model, bool, Optio
                         Some(b) => extend_path(paths, path, model, reference, b, width)?,
                         None => walk_path(paths, path, model, reference, width)?,
                     };
-                    let (pm, w) = finish(paths, path, model, &pw)?;
+                    let mut pw = pw;
+                    let (pm, w) = finish(paths, path, model, &mut pw)?;
                     // What this call added: the walk's growth and the sweeps (made again on every finish).
                     Ok((pm, pw, Work(w.0 - had.0)))
                 };
