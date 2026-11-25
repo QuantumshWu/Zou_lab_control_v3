@@ -5,13 +5,13 @@
 //! does not separate or its slow cells cost more (F12); what the scan does not read is let go here (F13: `Site`
 //! holds only §9.7's list).
 
-use super::cell::{cell_of, cells, Cell};
+use super::cell::{cells, Cell};
 use super::lab::{self, Lab};
 use super::parts::{sub, sum};
 use motion_atom::GROUND;
 use motion_core::{Mat, Vec3, Work, C64};
 use motion_model::riccati::{self, DerivOp, Dual, Fold, Rates, Sector};
-use motion_model::{decompose, refine_ground, BlockEig, Class, Node};
+use motion_model::{decompose, refine_ground, BlockEig, Making as NodeMaking, Node};
 
 /// The variants (spec §9.4), in the scan's fixed order.
 pub(crate) const V: usize = 0;
@@ -31,12 +31,15 @@ pub(crate) fn stride(v: usize) -> usize {
     }
 }
 
-/// A variant's sub-steps a cell (V_F twice V's).
-pub(crate) fn substeps(v: usize) -> usize {
-    if v == VF {
-        2
-    } else {
-        1
+/// A variant's sub-steps a half cell, V's being `base` (doubled while e_steps asks, §9.5).
+pub(crate) fn substeps(v: usize, base: usize) -> usize {
+    // The sub-step as long as V's in every variant (the coordinator's ruling of 2026-11-25 on §9.4): V₂'s and V₄'s
+    // half cells are 2 and 4 times V's, so 2 and 4 sub-steps; V_F twice V's. e_nodes then reads the node spacing
+    // alone, e_steps the sub-steps alone.
+    base * match v {
+        V2 | VF => 2,
+        V4 => 4,
+        _ => 1,
     }
 }
 
@@ -50,12 +53,40 @@ pub(crate) fn order_of(v: usize) -> usize {
 }
 
 /// What a model's nodes are made with: its blocks, the reference's ground counts per block (the refinement, `13_node.md`
-/// §6; none for a candidate), its photon classes and ħ/m.
+/// §6; none for a candidate), ħ/m, and the shown rows' states: P's (the node's states, in order) and Q's (the lift's
+/// rows, `FoldPlan::q`).
 pub(crate) struct Making<'a> {
     pub blocks: &'a [Vec<usize>],
     pub ground: Option<Vec<usize>>,
-    pub classes: &'a [Class],
     pub hbar_over_mass: f64,
+    pub p_states: &'a [usize],
+    pub q_states: &'a [usize],
+}
+
+/// The making of a scanned node (spec 16 §9.9): every variant reads its rows there (the lift) and the value variant its
+/// force and D_loc for the temperature (the probes).
+pub(crate) const READ: NodeMaking = NodeMaking { lift: true, probes: true };
+
+/// The making of a node nothing reads on (the cut's pre-scan, a rescan's bridge, a landing made again): no lift, no
+/// probes.
+pub(crate) const BARE: NodeMaking = NodeMaking { lift: false, probes: false };
+
+/// The shown rows' lift (32 × n): P's state p its own row e_p, Q's state q the node's lift row (`Node::lift`, n_Q × n),
+/// none where the node holds no lift. Work: none counted (copies).
+fn shown_lift(node: &Node, making: &Making<'_>) -> Mat {
+    let n = node.dimension();
+    let mut lift = Mat::zeros(motion_atom::STATES, n);
+    for (p, &s) in making.p_states.iter().enumerate() {
+        lift[(s, p)] = C64::ONE;
+    }
+    if let Some((l, _)) = node.lift() {
+        for (q, &s) in making.q_states.iter().enumerate().take(l.len() / n.max(1)) {
+            for p in 0..n {
+                lift[(s, p)] = l[q * n + p];
+            }
+        }
+    }
+    lift
 }
 
 /// The slow block of a node on P (spec §9.7's list).
@@ -145,17 +176,20 @@ impl Site {
 
     /// F3–F13 (spec §9.3) of the node with its Rates `at` and its neighbours' (none at a path's end), the slow set of
     /// the `k` ground-like pairs of least |μ| (none where `whole`), the dual where `dual_wanted`. Guarantee: a
-    /// separated node on P with its three cells, or the whole sector's cell. Err where the node does not decompose or
-    /// even the whole sector's cell cannot be made. Work: every part's, counted.
+    /// separated node on P with its three cells, or the whole sector's cell (where it does not separate and P cannot
+    /// grow, or where its slow cells cost more); none where it does not separate and P can still grow (`can_grow`: the
+    /// cut is then not usable, §4.5, and P grows from the window's entry, §9.10, the coordinator's ruling of
+    /// 2026-11-25 on §9.3 -- no whole sector's cell is paid for first). Err where the node does not decompose or even
+    /// the whole sector's cell cannot be made. Work: every part's, counted.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn make(node: &Node, lo: Option<&Rates>, at: &Rates, hi: Option<&Rates>, making: &Making<'_>, k: usize, whole: bool, dual_wanted: bool) -> Result<(Site, Work), String> {
+    pub(crate) fn make(node: &Node, lo: Option<&Rates>, at: &Rates, hi: Option<&Rates>, making: &Making<'_>, k: usize, whole: bool, dual_wanted: bool, can_grow: bool) -> Result<(Option<Site>, Work), String> {
         let t = at.t;
         let mut work = Work::default();
         // F3, F4.
         let n = node.dimension();
         let mut g0 = Mat::zeros(n, n);
-        for (slot, &w) in node.beats().iter().enumerate() {
-            let ph = C64::cis(-w * t);
+        for (slot, b) in node.beats().iter().enumerate() {
+            let ph = C64::cis(-b.value * t);
             for (e, x) in g0.data.iter_mut().zip(node.generator(slot)) {
                 *e = e.mul_add(*x, ph);
             }
@@ -177,7 +211,7 @@ impl Site {
         } else {
             None
         };
-        let (lab, w) = lab::at(node, making.classes, t);
+        let (lab, w) = lab::at(node, t);
         work += w;
         let mut made = Made::Unseparated;
         if !whole {
@@ -187,6 +221,9 @@ impl Site {
             made = m;
         }
         let sep = !matches!(made, Made::Unseparated);
+        if !sep && !whole && can_grow {
+            return Ok((None, work));
+        }
         let (kind, dual) = match made {
             Made::Slow(s, dual) => (Kind::Slow(s), dual),
             Made::Unseparated | Made::Dearer => {
@@ -196,7 +233,7 @@ impl Site {
             }
         };
         let v = at.velocity;
-        Ok((Site { t, r: node.r, kappa: node.kappa, v, eig, sector, lab, lift: node.lift().clone(), kind, sep, dual }, work))
+        Ok((Some(Site { t, r: node.r, kappa: node.kappa, v, eig, sector, lab, lift: shown_lift(node, making), kind, sep, dual }), work))
     }
 }
 
@@ -423,24 +460,12 @@ fn slow(sector: &Sector, op: &DerivOp, op2: Option<&DerivOp>, p: &[usize], dual_
     work += w;
     let Some(e_k) = e_k.filter(|_| separated) else { return (Made::Unseparated, work) };
     fold.slim();
-    // F11: the cells, N's on F9's decomposition; the whole sector's where the slow ones cost more.
-    let mut cell_work = Work::default();
-    let cell = |g0: Option<&Mat>, work: &mut Work| -> Option<Cell> {
-        let made = match g0 {
-            Some(g0) => cells(g0, &l_tilde1, &l_tilde2),
-            None => cell_of(&e_k, &l_tilde1, &l_tilde2),
-        };
-        let (c, w) = made.ok()?;
-        *work += w;
-        Some(c)
-    };
-    let (Some(cv), Some(ca), Some(cn)) = (cell(Some(&lambda_z2), &mut cell_work), cell(Some(&lambda_lag), &mut cell_work), cell(None, &mut cell_work)) else {
-        return (Made::Unseparated, work + cell_work);
-    };
-    work += cell_work;
-    // The whole sector's one cell against the three slow ones: a cell's decomposition and products scale as k³.
-    let whole_estimate = cell_work.0 / 3.0 * (d as f64 / s as f64).powi(3);
-    if cell_work.0 > whole_estimate {
+    // F11: the three cells (each sub-step decomposes its own middle's generator, §9.5); the whole sector's one cell
+    // where the slow ones cost more: a sub-step's decomposition and products scale as k³, three slow cells of s against
+    // one of d.
+    let made = [cells(&lambda_z2, &l_tilde1, &l_tilde2), cells(&lambda_lag, &l_tilde1, &l_tilde2), cells(&fold.lambda, &l_tilde1, &l_tilde2)];
+    let [Ok((cv, _)), Ok((ca, _)), Ok((cn, _))] = made else { return (Made::Unseparated, work) };
+    if 3.0 * (s as f64).powi(3) > (d as f64).powi(3) {
         return (Made::Dearer, work);
     }
     let memory = riccati::memory(&e_k.values);

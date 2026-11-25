@@ -522,3 +522,32 @@ fn fold_point_members_weight_spread() {
     assert!(large > small);
     assert!(large < 1e-3);
 }
+
+/// `FoldPlan::member_spread` on the members' laid Doppler terms is bit for bit the spread from `Scene::doppler` per
+/// key (the formula before the terms were laid), on every jump element of PGC 3D's draft at several momenta.
+#[test]
+fn fold_member_spread_bit_for_bit() {
+    let (scene, atom, tweezer) = crate::model::tests::pgc3d();
+    let frame = motion_atom::Floquet::choose(&scene, &tweezer.energies());
+    let atoms = crate::fold::Atoms::of(&scene, &atom, &tweezer, &frame, 1);
+    let blocks = crate::fold::FoldPlan::blocks(&atoms, &frame, &ground());
+    let reach = crate::tables::Reach { kappa_escape: 0.0, boxes: Vec::new() };
+    let (plan, _) = crate::fold::FoldPlan::draft(&scene, atoms, &frame, blocks, &reach);
+    let before = |e: usize, kappa: &[f64; 3]| -> f64 {
+        let el = &plan.jump_elements[e];
+        let w: Vec<f64> = el.keys.iter().map(|k| scene.doppler(k, kappa)).collect();
+        let mean = w.iter().sum::<f64>() / w.len().max(1) as f64;
+        let omega = el.rest_frequency - mean;
+        if !(omega > 0.0) {
+            return f64::INFINITY;
+        }
+        w.iter().map(|x| (x - mean).abs()).fold(0.0, f64::max) / omega
+    };
+    assert!(plan.jump_elements.iter().any(|e| e.keys.len() > 1), "members to spread");
+    for kappa in [[0.0, 0.0, 0.0], [1.0, -1.0, 0.5], [30.0, -20.0, 10.0], [-7.3, 0.001, 123.4]] {
+        for e in 0..plan.jump_elements.len() {
+            let (x, y) = (plan.member_spread(e, &kappa), before(e, &kappa));
+            assert_eq!(x.to_bits(), y.to_bits(), "element {e} at {kappa:?}: {x:e} vs {y:e}");
+        }
+    }
+}

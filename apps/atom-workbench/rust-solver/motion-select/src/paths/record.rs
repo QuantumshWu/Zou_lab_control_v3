@@ -81,47 +81,41 @@ fn places(site: &Site) -> Vec<usize> {
     }
 }
 
-/// The two forms M (Hermitian) and K (symmetric) of Var_ρ(y) on a site's coordinates (module text). Work: per
-/// coordinate one `Sector::operator` and two n³ products, the k²·n² traces, counted.
+/// The two forms M (Hermitian) and K (symmetric) of Var_ρ(y) on a site's coordinates (module text), by the rank-one
+/// factors of each coordinate's unit functional, E_j = u_j·v_j† (`Sector::unit_factors`):
+/// K_ab = tr(E_aE_bρ) = (v_a†u_b)·(v_b†ρu_a), M_ab = tr(E_bE_a†ρ) + tr(E_a†E_bρ) = (v_b†v_a)·(u_a†ρu_b) + (u_a†u_b)·(v_b†ρv_a).
+/// Work: the factors, ρu_j and ρv_j (2k·n²), the six k²·n inner products, counted.
 pub(crate) fn forms(site: &Site, rho: &Mat) -> (Mat, Mat, Work) {
     let mut work = Work::default();
-    let d = site.sector.dimension;
     let at = places(site);
     let k = at.len();
-    let mut ops = Vec::with_capacity(k);
-    let mut left = Vec::with_capacity(k);
-    let mut right = Vec::with_capacity(k);
-    for &place in &at {
-        let mut f = vec![C64::ZERO; d];
-        f[place] = C64::ONE;
-        let (e, w) = site.sector.operator(&f);
-        work += w;
-        let (er, w1) = Mat::mul(&e, rho);
-        let (re, w2) = Mat::mul(rho, &e);
-        work += w1 + w2;
-        ops.push(e);
-        left.push(er);
-        right.push(re);
-    }
     let n = rho.rows;
+    let mut u = Vec::with_capacity(k);
+    let mut v = Vec::with_capacity(k);
+    let mut ru = Vec::with_capacity(k);
+    let mut rv = Vec::with_capacity(k);
+    for &place in &at {
+        let (uj, vj, w) = site.sector.unit_factors(place);
+        work += w;
+        let (a, w1) = rho.apply(&uj);
+        let (b, w2) = rho.apply(&vj);
+        work += w1 + w2;
+        u.push(uj);
+        v.push(vj);
+        ru.push(a);
+        rv.push(b);
+    }
+    // x†y.
+    let dot = |x: &[C64], y: &[C64]| x.iter().zip(y).fold(C64::ZERO, |acc, (a, b)| acc.mul_add(a.conj(), *b));
     let mut m = Mat::zeros(k, k);
     let mut kk = Mat::zeros(k, k);
     for a in 0..k {
         for b in 0..k {
-            // M_ab = Σ conj(E_a) ⊙ (ρE_b + E_bρ); K_ab = tr(E_aE_bρ) = Σ_ij E_a[i, j]·(E_bρ)[j, i].
-            let mut s = C64::ZERO;
-            let mut t = C64::ZERO;
-            for i in 0..n {
-                for j in 0..n {
-                    s = s.mul_add(ops[a][(i, j)].conj(), right[b][(i, j)] + left[b][(i, j)]);
-                    t = t.mul_add(ops[a][(i, j)], left[b][(j, i)]);
-                }
-            }
-            m[(a, b)] = s;
-            kk[(a, b)] = t;
+            kk[(a, b)] = dot(&v[a], &u[b]) * dot(&v[b], &ru[a]);
+            m[(a, b)] = dot(&v[b], &v[a]) * dot(&u[a], &ru[b]) + dot(&u[a], &u[b]) * dot(&v[b], &rv[a]);
         }
     }
-    work += Work(3.0 * COMPLEX * (k * k * n * n) as f64);
+    work += Work(6.0 * COMPLEX * (k * k * n) as f64);
     (m, kk, work)
 }
 
@@ -160,26 +154,31 @@ pub(crate) fn record(site: &Site, x: &[C64], read: &Read, model: &Model) -> (Rec
             _ => f,
         }
     };
-    let force = [0, 1, 2].map(|a| covector(&site.lab.force[a], &mut work));
+    let probes = site.lab.force.as_ref().expect("a scanned node holds its probes");
+    let force = [0, 1, 2].map(|a| covector(&probes[a], &mut work));
     let at = places(site);
-    let source = [0, 1, 2].map(|a| {
-        let mut src = Mat::zeros(n, n);
-        let mut mean = 0.0;
-        for j in &site.lab.jumps {
-            let (bk, rate, w) = lab::kick(j, rho);
-            work += w;
-            mean += bk[a] * rate;
-            let (lr, w1) = Mat::mul(&j.value, rho);
-            let (lrl, w2) = Mat::mul(&lr, &j.value.adjoint());
-            work += w1 + w2;
-            work += src.add_scaled(C64::real(bk[a]), &lrl);
+    // The J_lin sources src_a = Σ_c b_c,a·L_cρL_c† − (Σ_c b_c,a·λ_c)·ρ: each channel's kick (its three axes at once)
+    // and L_cρL_c† (no axis in it) made once.
+    let mut src = [Mat::zeros(n, n), Mat::zeros(n, n), Mat::zeros(n, n)];
+    let mut mean = [0.0; 3];
+    for j in &site.lab.jumps {
+        let (bk, rate, w) = lab::kick(j, rho);
+        work += w;
+        let (lr, w1) = Mat::mul(&j.value, rho);
+        let (lrl, w2) = Mat::mul(&lr, &j.value.adjoint());
+        work += w1 + w2;
+        for a in 0..3 {
+            mean[a] += bk[a] * rate;
+            work += src[a].add_scaled(C64::real(bk[a]), &lrl);
         }
-        work += src.add_scaled(C64::real(-mean), rho);
-        let (wv, w) = site.sector.embed(&src);
+    }
+    let source = [0, 1, 2].map(|a| {
+        work += src[a].add_scaled(C64::real(-mean[a]), rho);
+        let (wv, w) = site.sector.embed(&src[a]);
         work += w;
         take(&wv, &at)
     });
-    let var_force = [0, 1, 2].map(|a| variance(&site.lab.force[a], rho, &mut work));
+    let var_force = [0, 1, 2].map(|a| variance(&probes[a], rho, &mut work));
     let (m, k, w) = forms(site, rho);
     work += w;
     let depths = model.depths();

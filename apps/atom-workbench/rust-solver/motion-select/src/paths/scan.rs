@@ -1,7 +1,10 @@
 //! One forward scan of one model along one path (spec `16_refold_paths.md` §9.2 P1, §9.4–§9.9): every variant at
-//! once; the nodes made in blocks of B = 2 × the pool's threads, in parallel within a block and taken in node order
-//! (bit-for-bit, whatever the threads); a node's Rates kept with it until the next block's Site needs it; a Site let
-//! go once the slowest variant has passed it, so at most 4 + 1 + B are held (§9.7).
+//! once; the nodes made in blocks of B = 2 × the pool's threads and taken in node order; a node's Rates kept with it
+//! until the next block's Site needs it; a Site let go once the slowest variant has passed it, so at most 4 + 1 + B are
+//! held (§9.7). One layer of parallelism only, between the paths (`walk_model`): with the blocks in parallel too the
+//! pool was oversubscribed (PGC3D, 2026-11-25: a slow Site 0.70 s of thread time with both layers, 0.115 s serial;
+//! in 150 s the paths alone reached h = 2.5 µs at 0.093 s a Site, the blocks alone h = 5 µs at 0.13 s), the
+//! coordinator's ruling: the one layer of least total time.
 //!
 //! Each variant v is advanced from node to node by its cell (§9.5): from its node to the boundary half way to the
 //! next visited node, handed over there (§9.6), on by the next node's cell to it, read there (§9.9). The value variant
@@ -12,15 +15,14 @@
 use super::hand::{full, matrix, Transfer};
 use super::read::{reading, rows_of, Read};
 use super::record::{record, Record};
-use super::site::{order_of, stride, substeps, Kind, Making, Site, V, VARIANTS};
+use super::site::{order_of, stride, substeps, Kind, Making, Site, A, N, V, VARIANTS};
 use motion_model::riccati::Rates;
-use motion_model::Node;
-use super::start::{enter, scout_on};
+use motion_model::NodeRef;
+use super::start::{enter, Target};
 use super::{Path, Paths};
 use crate::landing::Landing;
 use motion_core::{Mat, Vec3, Work, C64};
 use motion_model::Model;
-use rayon::prelude::*;
 use std::collections::BTreeMap;
 
 /// Where the variants begin: the scout's ground block at the path's first separated node, or a rescan's entry (per
@@ -83,27 +85,34 @@ struct Walker {
     at: usize,
     x: Vec<C64>,
     done: bool,
+    /// The lattice rounding accumulated from the start (relative).
+    round: f64,
 }
 
 /// The scan of `model` along `path` from node `from` on, with the slow set of `k` ground-like pairs (all the sector
-/// where `whole`); `landing` the nodes marked for the dual; `bridge` a rescan's old (k, whole), its node before the
-/// entry made again with them for the bridge. Err where a node cannot be made or no node separates. Work: every
-/// node's, cell's, hand-over's and reading's, counted.
+/// where `whole`), V's sub-steps `base` a half cell; `landing` the nodes marked for the dual; `bridge` a rescan's old (k, whole), its node before the
+/// entry made again with them for the bridge. Where a node does not separate and P `can_grow`, the scan ends before
+/// it (its check kept false: P grows from its window's entry, §4.5, §9.10). Err where a node cannot be made, or where
+/// no node separates and P cannot grow. Work: every node's, cell's, hand-over's and reading's, counted.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k: usize, whole: bool, from: usize, begin: Begin, landing: &[usize], bridge: Option<(usize, bool)>) -> Result<Scanned, String> {
+pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k: usize, whole: bool, can_grow: bool, base: usize, from: usize, begin: Begin, landing: &[usize], bridge: Option<(usize, bool)>) -> Result<Scanned, String> {
     let nodes = &path.nodes;
-    let last = nodes.len().checked_sub(1).ok_or("a path without nodes")?;
+    let path_end = nodes.len().checked_sub(1).ok_or("a path without nodes")?;
+    // The scan's last node: the path's, or the one before a node that failed its check while P can grow.
+    let mut last = path_end;
+    let mut stopped = false;
     let block = 2 * rayon::current_num_threads();
     let blocks = &model.structure().blocks;
     let states = &model.retained().states;
     let making = Making {
         blocks,
         ground: reference.then(|| blocks.iter().map(|b| b.iter().filter(|&&i| states[i] < motion_atom::GROUND).count()).collect()),
-        classes: model.classes(),
         hbar_over_mass: model.scene().hbar_over_mass(),
+        p_states: states,
+        q_states: &model.fold_plan().q,
     };
     let mut work = Work::default();
-    let mut made_nodes: BTreeMap<usize, (Node, Rates)> = BTreeMap::new();
+    let mut made_nodes: BTreeMap<usize, (NodeRef, Rates)> = BTreeMap::new();
     let mut sites: BTreeMap<usize, Site> = BTreeMap::new();
     let mut made = from;
     let mut out = Scanned {
@@ -132,9 +141,9 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
     let mut before: Option<Site> = None;
     if let (Some((ok, ow)), true) = (bridge, from > 0) {
         let lo = from.saturating_sub(2);
-        for i in lo..=from.min(last) {
+        for i in lo..=from.min(path_end) {
             let (t, r, kappa) = nodes[i];
-            let node = model.point_node(&r, &kappa, t)?;
+            let node = model.point_node(r, kappa, t, if i >= from { super::site::READ } else { super::site::BARE })?;
             work += node.work();
             let (rates, w) = Rates::of(&node, kappa.map(|x| making.hbar_over_mass * x), t);
             work += w;
@@ -143,23 +152,23 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
         let (node, at) = &made_nodes[&(from - 1)];
         let lo_r = if from >= 2 { made_nodes.get(&(from - 2)).map(|x| &x.1) } else { None };
         let hi_r = made_nodes.get(&from).map(|x| &x.1);
-        let (site, w) = Site::make(node, lo_r, at, hi_r, &making, ok, ow, false)?;
+        let (site, w) = Site::make(node, lo_r, at, hi_r, &making, ok, ow, false, false)?;
         work += w;
-        before = Some(site);
+        before = site;
         made_nodes.retain(|&i, _| i + 1 >= from);
     }
     loop {
         if walkers.as_ref().is_some_and(|w| w.iter().all(|w| w.done)) {
             break;
         }
-        if made <= last {
+        if made <= last && !stopped {
             let upto = (made + block).min(last + 1);
             let need: Vec<usize> = (made.saturating_sub(1)..=upto.min(last)).filter(|i| !made_nodes.contains_key(i)).collect();
-            let built: Vec<Result<((Node, Rates), Work), String>> = need
-                .par_iter()
+            let built: Vec<Result<((NodeRef, Rates), Work), String>> = need
+                .iter()
                 .map(|&i| {
                     let (t, r, kappa) = nodes[i];
-                    let node = model.point_node(&r, &kappa, t)?;
+                    let node = model.point_node(r, kappa, t, super::site::READ)?;
                     let mut work = node.work();
                     let (rates, w) = Rates::of(&node, kappa.map(|k| making.hbar_over_mass * k), t);
                     work += w;
@@ -172,18 +181,24 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
                 made_nodes.insert(i, r);
             }
             let range: Vec<usize> = (made..upto).collect();
-            let made_sites: Vec<Result<(Site, Work), String>> = range
-                .par_iter()
+            let made_sites: Vec<Result<(Option<Site>, Work), String>> = range
+                .iter()
                 .map(|&i| {
                     let (node, at) = &made_nodes[&i];
                     let lo = if i > 0 { made_nodes.get(&(i - 1)).map(|x| &x.1) } else { None };
                     let hi = if i < last { made_nodes.get(&(i + 1)).map(|x| &x.1) } else { None };
-                    Site::make(node, lo, at, hi, &making, k, whole, i == from || landing.contains(&i))
+                    Site::make(node, lo, at, hi, &making, k, whole, i == from || landing.contains(&i), can_grow)
                 })
                 .collect();
             for (&i, s) in range.iter().zip(made_sites) {
                 let (s, w) = s?;
                 work += w;
+                let Some(s) = s else {
+                    out.checked.insert(i, false);
+                    stopped = true;
+                    last = i.saturating_sub(1);
+                    break;
+                };
                 out.separated.insert(i, s.slow());
                 out.slow_k.insert(i, if let Kind::Slow(sl) = &s.kind { Some(sl.p().len()) } else { None });
                 if !whole {
@@ -197,9 +212,13 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
                 sites.insert(i, s);
             }
             made_nodes.retain(|&i, _| i + 1 >= upto);
-            made = upto;
-            if let Some(b) = before.take() {
-                let sb = &sites[&from];
+            made = if stopped { last + 1 } else { upto };
+            if stopped && sites.keys().next().map_or(true, |&i| i > last) {
+                // Nothing before the failed node to walk.
+                out.work = work;
+                return Ok(out);
+            }
+            if let (Some(b), Some(sb)) = (before.take(), sites.get(&from)) {
                 let delta = 0.5 * (sb.t - b.t);
                 let z = match &b.kind {
                     Kind::Slow(sl) => Some(sl.lift(0, delta, &mut work)),
@@ -209,7 +228,7 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
                 work += w;
                 let (hand, w) = matrix(&t, &b, z.as_ref());
                 work += w;
-                let (u_in, w) = cell(sb, 0).map(-delta, 0.0, substeps(V));
+                let (u_in, _, w) = cell(sb, 0).map(-delta, 0.0, substeps(V, base))?;
                 work += w;
                 out.bridge = Some((hand, u_in));
             }
@@ -222,15 +241,23 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
                     match first {
                         Some(i) => {
                             let site = sites.get_mut(&i).expect("made");
-                            let (w, wk) = scout_on(site, ground);
-                            work += wk;
-                            let (x, e_fibre, wk) = enter(site, &w, true)?;
-                            work += wk;
-                            out.e_fibre = e_fibre;
+                            let mut ws = Vec::with_capacity(VARIANTS);
+                            for v in 0..VARIANTS {
+                                let (x, e_fibre, wk) = enter(site, Target::Ground(ground), order_of(v), v == V)?;
+                                work += wk;
+                                if v == V {
+                                    out.e_fibre = e_fibre;
+                                }
+                                ws.push(Walker { at: i, x, done: false, round: 0.0 });
+                            }
                             out.start = i;
                             t_start = nodes[i].0;
-                            walkers = Some((0..VARIANTS).map(|_| Walker { at: i, x: x.clone(), done: false }).collect());
+                            walkers = Some(ws);
                             arrive_all(&mut out, &sites, walkers.as_mut().expect("set"), path, paths, model, t_start, landing, &mut work)?;
+                        }
+                        None if stopped => {
+                            out.work = work;
+                            return Ok(out);
                         }
                         None if made > last => return Err("a path without a separated node".into()),
                         None => {
@@ -244,16 +271,20 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
                     let mut ws = Vec::with_capacity(VARIANTS);
                     for (v, (i, w)) in states.into_iter().enumerate() {
                         if !sites.contains_key(&i) {
+                            if stopped {
+                                out.work = work;
+                                return Ok(out);
+                            }
                             return Err("a rescan's entry beyond its first block".into());
                         }
                         let site = sites.get_mut(&i).expect("made");
-                        let (x, e_fibre, wk) = enter(site, &w, v == V)?;
+                        let (x, e_fibre, wk) = enter(site, Target::Full(&w), order_of(v), v == V)?;
                         work += wk;
                         if v == V {
                             out.e_fibre = e_fibre;
                             out.start = i;
                         }
-                        ws.push(Walker { at: i, x, done: false });
+                        ws.push(Walker { at: i, x, done: false, round: 0.0 });
                     }
                     walkers = Some(ws);
                     arrive_all(&mut out, &sites, walkers.as_mut().expect("set"), path, paths, model, t_start, landing, &mut work)?;
@@ -275,11 +306,12 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
                 if next >= made {
                     break;
                 }
-                let (x, w) = advance(&sites, &mut out, v, ws[v].at, next, &ws[v].x)?;
+                let (x, round, w) = advance(&sites, &mut out, v, ws[v].at, next, &ws[v].x, base)?;
                 work += w;
                 ws[v].at = next;
                 ws[v].x = x;
-                work += arrive(&mut out, &sites, v, next, &ws[v].x, path, paths, model, t_start, landing)?;
+                ws[v].round += round;
+                work += arrive(&mut out, &sites, v, next, &ws[v].x, ws[v].round, path, paths, model, t_start, landing)?;
             }
         }
         // Let go of the sites no variant needs (and of the folds no start or landing reads).
@@ -299,18 +331,18 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
 #[allow(clippy::too_many_arguments)]
 fn arrive_all(out: &mut Scanned, sites: &BTreeMap<usize, Site>, ws: &mut [Walker], path: &Path, paths: &Paths, model: &Model, t_start: f64, landing: &[usize], work: &mut Work) -> Result<(), String> {
     for (v, w) in ws.iter().enumerate() {
-        *work += arrive(out, sites, v, w.at, &w.x, path, paths, model, t_start, landing)?;
+        *work += arrive(out, sites, v, w.at, &w.x, w.round, path, paths, model, t_start, landing)?;
     }
     Ok(())
 }
 
 /// Variant v from node a to node b: a's cell to the boundary, the hand-over, b's cell to b (§9.5, §9.6); V's maps
 /// recorded. Work: counted.
-fn advance(sites: &BTreeMap<usize, Site>, out: &mut Scanned, v: usize, a: usize, b: usize, x: &[C64]) -> Result<(Vec<C64>, Work), String> {
+fn advance(sites: &BTreeMap<usize, Site>, out: &mut Scanned, v: usize, a: usize, b: usize, x: &[C64], base: usize) -> Result<(Vec<C64>, f64, Work), String> {
     let mut work = Work::default();
     let (sa, sb) = (&sites[&a], &sites[&b]);
     let delta = 0.5 * (sb.t - sa.t);
-    let (o, n_sub) = (order_of(v), substeps(v));
+    let (o, n_sub) = (order_of(v), substeps(v, base));
     let cell_a = cell(sa, o);
     let cell_b = cell(sb, o);
     let z = match &sa.kind {
@@ -320,10 +352,11 @@ fn advance(sites: &BTreeMap<usize, Site>, out: &mut Scanned, v: usize, a: usize,
     let (t, w) = Transfer::of(sa, sb)?;
     work += w;
     if v == V {
-        let (u_out, w1) = cell_a.map(0.0, delta, n_sub);
+        let (u_out, r1, w1) = cell_a.map(0.0, delta, n_sub)?;
         let (hand, w2) = matrix(&t, sa, z.as_ref());
-        let (u_in, w3) = cell_b.map(-delta, 0.0, n_sub);
+        let (u_in, r2, w3) = cell_b.map(-delta, 0.0, n_sub)?;
         work += w1 + w2 + w3;
+        let round = r1 + r2;
         let (x1, w1) = u_out.apply(x);
         let (x2, w2) = hand.apply(&x1);
         let (x3, w3) = u_in.apply(&x2);
@@ -333,14 +366,14 @@ fn advance(sites: &BTreeMap<usize, Site>, out: &mut Scanned, v: usize, a: usize,
             r.hand = Some(hand);
         }
         out.pending_in = Some((b, u_in));
-        return Ok((x3, work));
+        return Ok((x3, round, work));
     }
-    let (x1, _, w1) = cell_a.advance(x, 0.0, delta, n_sub);
+    let (x1, r1, w1) = cell_a.advance(x, 0.0, delta, n_sub)?;
     let (wf, w2) = full(sa, &x1, z.as_ref());
     let (x2, w3) = t.apply(&wf);
-    let (x3, _, w4) = cell_b.advance(&x2, -delta, 0.0, n_sub);
+    let (x3, r2, w4) = cell_b.advance(&x2, -delta, 0.0, n_sub)?;
     work += w1 + w2 + w3 + w4;
-    Ok((x3, work))
+    Ok((x3, r1 + r2, work))
 }
 
 /// A site's cell for the lift order o (the whole sector's one cell for every variant).
@@ -353,7 +386,7 @@ fn cell(site: &Site, o: usize) -> &super::cell::Cell {
 
 /// Variant v read at node i (§9.9); V's record, sufficiency and landing; the window entries. Work: counted.
 #[allow(clippy::too_many_arguments)]
-fn arrive(out: &mut Scanned, sites: &BTreeMap<usize, Site>, v: usize, i: usize, x: &[C64], path: &Path, paths: &Paths, model: &Model, t_start: f64, landing: &[usize]) -> Result<Work, String> {
+fn arrive(out: &mut Scanned, sites: &BTreeMap<usize, Site>, v: usize, i: usize, x: &[C64], round: f64, path: &Path, paths: &Paths, model: &Model, t_start: f64, landing: &[usize]) -> Result<Work, String> {
     let mut work = Work::default();
     let site = &sites[&i];
     let o = order_of(v);
@@ -363,7 +396,8 @@ fn arrive(out: &mut Scanned, sites: &BTreeMap<usize, Site>, v: usize, i: usize, 
     };
     let (w, wk) = full(site, x, z.as_ref());
     work += wk;
-    let (read, wk) = reading(site, &w);
+    let (mut read, wk) = reading(site, &w, v != A && v != N);
+    read.round = round;
     work += wk;
     // The window entries: the first separated node of each window the variant reads.
     let offset = site.t - path.start;

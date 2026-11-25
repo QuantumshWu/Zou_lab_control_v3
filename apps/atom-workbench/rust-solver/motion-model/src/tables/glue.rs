@@ -12,33 +12,38 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 /// What the model hands the purchase (crate-internal): its plan and layout, the kinematics, the beams' directions, the
-/// point maker (the fold's `Point::of`), the tweezer and the scene (the truncation and the members' spread,
-/// `inputs_at`), the account's factor. The frame's −f(θ_s) is the plan's own.
+/// point maker (the fold's `Point::of`), the account's factor; the truncation and the members' spread (`inputs_at`)
+/// are the plan's. The frame's −f(θ_s) is the plan's own.
 pub(crate) struct ModelSide<'a> {
     pub fold: &'a FoldPlan,
     pub layout: &'a Arc<NodeLayout>,
     pub kinematics: &'a Kinematics,
     pub directions: &'a [Vec3],
     pub point: &'a dyn Fn(Vec3, Vec3) -> Point,
-    pub tweezer: &'a crate::fold::Tweezer,
-    pub scene: &'a motion_atom::Scene,
     pub factor: &'a dyn Fn([f64; 2]) -> f64,
     /// The split, where the model splits (D12 then `split_into_flat` in place of the decay).
     pub split: Option<&'a crate::split::Split>,
 }
 
-/// A node's extra inputs at a point (spec 12 §5.2, §5.10): the tweezer's truncation after the point's terms, absolute
-/// (`Tweezer::truncation`'s [Δ_T, Δ_Λ] as they come), and the members' spread X,
-/// the largest over the jump elements (`FoldPlan::member_spread`).
+/// A node's extra inputs at a point (spec 12 §5.2, §5.10): the tweezer's truncation, absolute [Δ_T, Δ_Λ], by
+/// `truncation_of` on the sizes and coefficients the plan's atoms hold (as the point fold reads it), and the members'
+/// spread X, the largest over the jump elements (`FoldPlan::member_spread`).
 pub(crate) fn inputs_at(side: &ModelSide, point: &Point) -> ([f64; 2], f64) {
-    let (_, truncation) = side.tweezer.truncation(point.tweezer_terms as usize, point.tweezer_delta);
-    let spread = (0..side.fold.jump_elements.len()).map(|e| side.fold.member_spread(side.scene, e, &point.kappa)).fold(0.0, f64::max);
+    let atoms = &side.fold.atoms;
+    let (_, truncation) = crate::fold::truncation_of(&atoms.power_sizes, &atoms.power_coefficients, atoms.radius, atoms.recoil, atoms.terms, point.tweezer_delta);
+    let spread = (0..side.fold.jump_elements.len()).map(|e| side.fold.member_spread(e, &point.kappa)).fold(0.0, f64::max);
     (truncation, spread)
 }
 
 /// `Model::buy` (spec §2.4): the residuals, then C1–C12 on the scout's walk. `Ok(None)` is no tables (the model's nodes
-/// all the point fold); Err where the fold fails. Work: all of it.
+/// all the point fold): a plan without a tabled element, a scout without nodes, or a purchase within no target; Err
+/// where the fold fails. Work: all of it.
 pub(crate) fn buy_tables(side: &ModelSide, walked: &Walked) -> Result<(Option<Arc<Tables>>, Work), String> {
+    // A plan with no tabled element (every term direct, e.g. a tweezer alone): the tables would hold nothing, and a node
+    // read off them is the point fold's direct terms with the tables' reading on top -- none bought.
+    if side.fold.tables.is_empty() {
+        return Ok((None, Work(0.0)));
+    }
     let (residuals, mut work) = Residuals::of(side.fold, side.kinematics);
     if walked.nodes == 0 {
         return Ok((None, work));

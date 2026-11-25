@@ -23,8 +23,7 @@ fn channel(from: usize, to: usize, a: f64, axis: usize) -> Channel {
 
 /// A Λ-type node at rest at time t: ground 0..8 at energies 0.01·g, excited 8, 9 at −3 and −4 (rad/µs), driven
 /// 0 ↔ 8 and 1 ↔ 9 at 0.5, 0.4; decays 8 → 0, 8 → 1, 9 → 1, 9 → 2 (1/√µs). The H blocks {0, 8}, {1, 9}, {2} … {7}.
-/// The force: ∂_xH a small symmetric coupling of the first drive, so F_x is read; the lift the identity on the first
-/// n rows.
+/// The force: ∂_xH a small symmetric coupling of the first drive, so F_x is read; no folded state (the lift empty).
 pub(crate) fn hand_node(t: f64) -> Node {
     let mut h = Mat::zeros(N, N);
     for g in 0..GROUND {
@@ -41,11 +40,9 @@ pub(crate) fn hand_node(t: f64) -> Node {
     gx[(8, 0)] = c(0.2, 0.0);
     let zero = Mat::zeros(N, N);
     let channels = vec![channel(8, 0, 1.0, 0), channel(8, 1, 0.6, 1), channel(9, 1, 0.9, 2), channel(9, 2, 0.5, 0)];
-    let mut lift = Mat::zeros(STATES, N);
-    for s in 0..N {
-        lift[(s, s)] = C64::ONE;
-    }
-    Node::for_tests([0.0; 3], [0.0; 3], t, vec![0.0], vec![h], [vec![gx], vec![zero.clone()], vec![zero]], channels, lift)
+    // No folded state: the lift has no rows (its shown rows are P's own).
+    let lift = Mat::zeros(0, N);
+    Node::for_tests([0.0; 3], [0.0; 3], t, vec![0.0], vec![h], [vec![gx], vec![zero.clone()], vec![zero]], channels, hand_classes(), lift, motion_model::Making { lift: true, probes: true })
 }
 
 /// The hand node's blocks and its reference ground counts per block.
@@ -75,8 +72,8 @@ pub(crate) fn builder(name: &str, duration: f64) -> impl Fn(&Retained) -> Result
     let tweezer = Arc::new(tweezer);
     move |p: &Retained| {
         // τ_mem by the selection's own node frame (`paths::memory_at`), as the solve passes it.
-        let memory = |node: &Node, blocks: &[Vec<usize>], classes: &[motion_model::Class]| {
-            crate::paths::memory_at(node.clone(), blocks, classes, scene.hbar_over_mass())
+        let memory = |node: &Node, blocks: &[Vec<usize>]| {
+            crate::paths::memory_at(node, blocks, scene.hbar_over_mass())
         };
         Model::build(scene.clone(), atom.clone(), tweezer.clone(), p.clone(), None, duration, &memory).map(|(m, _)| m)
     }
