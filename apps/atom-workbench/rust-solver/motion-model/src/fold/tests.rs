@@ -772,7 +772,7 @@ fn fold_point_table_road_pgc3d() {
     eprintln!("TABLE made in {:.3} s, work {:.3e}; why not {:?}", t.elapsed().as_secs_f64(), work.0, tables.why);
     for (x, b) in tables.blocks.iter().enumerate() {
         if let Some(b) = b {
-            eprintln!("TABLE block {x}: d {}, clusters {:?}, pieces {:?}", b.d, b.clusters.iter().map(|c| c.states.len()).collect::<Vec<_>>(), b.pieces.iter().map(|p| (p.a, p.b, p.degree, p.tail)).collect::<Vec<_>>());
+            eprintln!("TABLE block {x}: d {}, clusters {:?}, pieces {:?}", b.d, b.clusters.iter().map(|c| c.states.len()).collect::<Vec<_>>(), b.pieces.iter().map(|p| (p.a, p.b, p.degree, p.tail, p.residual)).collect::<Vec<_>>());
         }
     }
     assert!(tables.blocks.iter().all(|b| b.is_some()), "PGC 3D's Q block is tabled");
@@ -932,4 +932,141 @@ fn fold_point_table_road_near_symmetry() {
         let diff = pa.iter().zip(&pb).map(|(p, q)| (*p - *q).abs()).fold(0.0, f64::max);
         eprintln!("NEAR r {r:?}: deviation {:.3e}; largest term class {class}: numerator {num:.3e}, denominator {den:.3e}, ratio {:.3e}; measured |difference| {diff:.3e} ({:.3e} of the denominator)", a.deviation()[0], num / den, diff / den);
     }
+}
+
+/// PGC 3D's request with its Q block alone folded: the scene, the atom and the plan (as `fold_point_table_road_pgc3d`).
+fn pgc3d_q_plan() -> (Arc<Scene>, Arc<Atom>, Arc<crate::fold::FoldPlan>) {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../motion/refs/requests/PGC3D_1ms.json");
+    let mut line: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    if let Some(forms) = line["model"]["motion"]["outsideForms"].as_array_mut() {
+        for form in forms {
+            form.as_object_mut().unwrap().entry("transitions").or_insert(serde_json::json!([]));
+        }
+    }
+    let request = motion_atom::Request::from_native(&line).unwrap();
+    let (scene, atom, tweezer, frame) = setup_request(request);
+    let atoms = crate::fold::Atoms::of(&scene, &atom, &tweezer, &frame, 1);
+    let mut blocks = crate::fold::FoldPlan::blocks(&atoms, &frame, &ground());
+    blocks.blocks.retain(|b| b.of_q);
+    let reach = crate::tables::Reach { kappa_escape: 0.0, boxes: Vec::new() };
+    let (plan, _) = crate::fold::FoldPlan::draft(&scene, atoms, &frame, blocks, &reach);
+    (scene, atom, plan)
+}
+
+/// Chebfun's `standardChop` as published (spec §7.5, round 16): a geometric series on a plateau of rounding chops at
+/// the plateau's start; a series still falling is not chopped; too short is not chopped; zeros chop at once.
+#[test]
+fn fold_table_standard_chop() {
+    let eps = f64::EPSILON;
+    // 10^{-k} down to 1e-15, then a plateau about 1e-16.
+    let c: Vec<f64> = (0..65).map(|k| if k < 16 { 10f64.powi(-k) } else { 1e-16 * (1.0 + 0.3 * ((k * 7) % 5) as f64) }).collect();
+    let cut = super::spectra::standard_chop(&c, eps);
+    assert!((14..=17).contains(&cut), "cut {cut}");
+    // Still falling at 0.9^k: no plateau, not happy.
+    let c: Vec<f64> = (0..65).map(|k| 0.9f64.powi(k)).collect();
+    assert_eq!(super::spectra::standard_chop(&c, eps), 65);
+    assert_eq!(super::spectra::standard_chop(&[1.0, 1e-20, 0.0], eps), 3);
+    assert_eq!(super::spectra::standard_chop(&[0.0; 20], eps), 1);
+}
+
+/// The chop is stable under the samples' rounding (round 16): PGC 3D's Q block tabled again with every sample's row
+/// perturbed elementwise by a few units of rounding (2u), and with G₀ perturbed normwise by u·max|G₀| (the
+/// eigensolver's rounding), three seeds each: the degree the same, or the residuals within a tenth of the unperturbed.
+#[test]
+fn fold_table_chop_stable() {
+    let (_, atom, plan) = pgc3d_q_plan();
+    let (base, _) = crate::fold::SpectralTables::of(&plan, &atom);
+    let p0 = &base.blocks[0].as_ref().expect("the Q block tabled").pieces[0];
+    let u = motion_core::units::UNIT_ROUNDOFF;
+    for (seed, shake) in [(1u64, (0.0, 2.0 * u)), (2, (0.0, 2.0 * u)), (3, (0.0, 2.0 * u)), (4, (u, 0.0)), (5, (u, 0.0)), (6, (u, 0.0))] {
+        super::spectra::PERTURB.with(|p| p.set((shake.0, shake.1, seed)));
+        let (t, _) = crate::fold::SpectralTables::of(&plan, &atom);
+        super::spectra::PERTURB.with(|p| p.set((0.0, 0.0, 0)));
+        let p = &t.blocks[0].as_ref().expect("the Q block tabled").pieces[0];
+        eprintln!("CHOP seed {seed}: degree {} (unperturbed {}), tail {:.3e} ({:.3e}), residuals {:?} ({:?})", p.degree, p0.degree, p.tail, p0.tail, p.residual, p0.residual);
+        if p.degree != p0.degree {
+            for (a, b) in p.residual.iter().zip(&p0.residual) {
+                assert!((a - b).abs() <= 0.1 * b.max(*a), "seed {seed}: residual {a:e} against {b:e}");
+            }
+        }
+    }
+}
+
+/// Where the s table's samples' errors come from (round 16, item 1): per quantity of PGC 3D's Q block, the samples'
+/// response to the eigensolver's backward error (G perturbed normwise by u·max|G|, four seeds) and to the rows'
+/// rounding (2u elementwise), over the quantity's scale; the plateau the coefficients show at degree 64 over the same
+/// scale; the eigenbasis's condition and the clusters' projectors' sizes at the samples. Ignored: a look.
+#[test]
+#[ignore]
+fn fold_table_sample_noise_pgc3d() {
+    let (_, atom, plan) = pgc3d_q_plan();
+    let t0 = std::time::Instant::now();
+    let (tables, _) = crate::fold::SpectralTables::of(&plan, &atom);
+    let bt = tables.blocks[0].as_ref().expect("the Q block tabled");
+    let p = &bt.pieces[0];
+    eprintln!("NOISE table made in {:.3} s: degree {}, tail {:.3e}, residuals {:?}", t0.elapsed().as_secs_f64(), p.degree, p.tail, p.residual);
+    let d = bt.d;
+    let rg = super::spectra::ranges(d, &bt.clusters);
+    let names: Vec<String> = (0..rg.len()).map(|q| if q == 0 { "W".into() } else if q == 1 { "W~".into() } else if q == rg.len() - 1 { "T^".into() } else { format!("B_{}", q - 2) }).collect();
+    let u = motion_core::units::UNIT_ROUNDOFF;
+    let n = 64;
+    let points = super::spectra::lobatto(0.0, 1.0, n);
+    let rows: Vec<Vec<C64>> = points.iter().map(|&s| super::spectra::sample(&plan, 0, &bt.clusters, s, 0.0).unwrap().0).collect();
+    let width = rows[0].len();
+    let scale: Vec<f64> = rg.iter().map(|&(lo, hi)| rows.iter().flat_map(|r| r[lo..hi].iter()).map(|z| z.abs()).fold(0.0, f64::max)).collect();
+    let mut resp = vec![[0.0_f64; 2]; rg.len()];
+    for (kind, delta) in [(0usize, (u, 0.0)), (1, (0.0, 2.0 * u))] {
+        for seed in 1..=4u64 {
+            super::spectra::PERTURB.with(|p| p.set((delta.0, delta.1, seed)));
+            for (i, &s) in points.iter().enumerate() {
+                let r = super::spectra::sample(&plan, 0, &bt.clusters, s, 0.0).unwrap().0;
+                for (q, &(lo, hi)) in rg.iter().enumerate() {
+                    let x = (lo..hi).map(|k| (r[k] - rows[i][k]).abs()).fold(0.0, f64::max);
+                    resp[q][kind] = resp[q][kind].max(x / scale[q]);
+                }
+            }
+            super::spectra::PERTURB.with(|p| p.set((0.0, 0.0, 0)));
+        }
+    }
+    let coef = super::spectra::chebyshev(&rows, n);
+    for (q, &(lo, hi)) in rg.iter().enumerate() {
+        let c: Vec<f64> = (0..=n).map(|k| coef[k * width + lo..k * width + hi].iter().map(|z| z.abs()).fold(0.0, f64::max)).collect();
+        let cut = super::spectra::standard_chop(&c, f64::EPSILON);
+        let plateau = c[cut.min(n)..].iter().copied().fold(0.0, f64::max);
+        eprintln!(
+            "NOISE {:>4}: scale {:.3e}; G-backward response {:.3e}, row-rounding response {:.3e} (over scale; {:.0} u, {:.0} u); chop cut {cut}, plateau {:.3e} over scale ({:.0} u); the G response times sqrt(2/N) {:.3e}",
+            names[q], scale[q], resp[q][0], resp[q][1], resp[q][0] / u, resp[q][1] / u, plateau / scale[q], plateau / scale[q] / u, resp[q][0] * (2.0 / n as f64).sqrt()
+        );
+    }
+    let blk = &plan.blocks[0];
+    let (mut kmax, mut pmax, mut gmax, mut gap) = (0.0_f64, 0.0_f64, 0.0_f64, f64::INFINITY);
+    for &s in &points {
+        let g = Mat { rows: d, cols: d, data: (0..d * d).map(|k| blk.b[k] + blk.s[k] * s).collect() };
+        gmax = gmax.max(g.data.iter().map(|z| z.abs()).fold(0.0, f64::max));
+        let (sp, _) = super::dense::Spectrum::of_no_kappa(&g).unwrap();
+        let (v, vi) = (&sp.eig.right, &sp.eig.left);
+        let nb = |m: &Mat| m.norm2_bound().0;
+        kmax = kmax.max(nb(v) * nb(vi));
+        let weight = |k: usize, c: &super::spectra::TableCluster| -> f64 { c.states.iter().map(|&i| (v[(i, k)] * vi[(k, i)]).re).sum() };
+        let of: Vec<usize> = (0..d).map(|k| (0..bt.clusters.len()).max_by(|&a, &b| weight(k, &bt.clusters[a]).total_cmp(&weight(k, &bt.clusters[b]))).unwrap()).collect();
+        for c in 0..bt.clusters.len() {
+            let mut pm = Mat::zeros(d, d);
+            for k in (0..d).filter(|&k| of[k] == c) {
+                for i in 0..d {
+                    for j in 0..d {
+                        pm[(i, j)] += v[(i, k)] * vi[(k, j)];
+                    }
+                }
+            }
+            pmax = pmax.max(nb(&pm));
+        }
+        for a in 0..d {
+            for b in 0..d {
+                if of[a] != of[b] {
+                    gap = gap.min((sp.eig.values[a] - sp.eig.values[b]).abs());
+                }
+            }
+        }
+    }
+    eprintln!("NOISE samples: max|G| {gmax:.3e}, max ||V|| ||V^-1|| {kmax:.3e}, max ||P_c|| {pmax:.3e}, least gap between clusters {gap:.3e}, max|G|/gap {:.3e}", gmax / gap);
 }
