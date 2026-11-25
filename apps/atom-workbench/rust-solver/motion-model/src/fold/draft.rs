@@ -497,7 +497,7 @@ pub(crate) fn draft_of(scene: &Scene, atoms: Arc<Atoms>, frame: &Frame, blocks: 
         let mean = |kappa: &[f64; 3]| keys.iter().map(|key| scene.doppler(key, kappa)).sum::<f64>() / keys.len() as f64;
         let b0 = mean(&[0.0; 3]);
         let doppler = [mean(&[1.0, 0.0, 0.0]) - b0, mean(&[0.0, 1.0, 0.0]) - b0, mean(&[0.0, 0.0, 1.0]) - b0, b0];
-        jump_elements.push(JumpElement { b: *b, a: *a, rest_frequency, keys: keys.iter().cloned().collect(), channel: ck.0, axis: ck.1, slot: ck.2 as u32, doppler });
+        jump_elements.push(JumpElement { b: *b, a: *a, rest_frequency, keys: keys.iter().cloned().collect(), channel: ck.0, axis: ck.1, slot: ck.2 as u32, doppler, members: keys.iter().map(|k| super::fold_plan::doppler_terms(scene, k)).collect() });
     }
     for (t, js) in tables.iter_mut().zip(&table_jumps) {
         if t.target == TableTarget::Jump {
