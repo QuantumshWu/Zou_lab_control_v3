@@ -19,9 +19,12 @@ mod structure;
 mod tables;
 
 pub use blocks::{decompose, refine_ground, BlockEig};
-pub use fold::{Rs, Tweezer};
+pub use fold::{
+    AmplitudeSum, AtomKind, AtomTerm, Atoms, Blocks, Direct, Factor, Family, FamilyKind, FoldBlock, FoldPlan, FoldPoint, JumpElement,
+    LegSum, Rs, SegmentShape, Table, TableTarget, Tweezer,
+};
 pub use model::Model;
-pub use node::{nodes_made, Channel, ChannelPart, Class, Deviation, FastNoise, Node};
-pub use split::{parts_gap, GapElement, Split, SplitRecord};
-pub use structure::{zero, Beat, DropBound, Frame, Retained, Structure, Term, Tier};
-pub use tables::{IntensityBox, Plan, Reach, TableRecord, Walked};
+pub use node::{nodes_made, tensor_index, Channel, ChannelPart, Class, ClassLayout, ComponentLayout, DecayPair, Deviation, FastNoise, Making, Node, NodeLayout, NodeRef, Probes};
+pub use split::{parts_gap, GapElement, Split, SplitLayout, SplitRecord};
+pub use structure::{zero, Beat, DropBound, DropCandidate, Frame, Retained, Structure, Term, Tier};
+pub use tables::{IntensityBox, Kinematics, Plan, Reach, TableRecord, Walked};

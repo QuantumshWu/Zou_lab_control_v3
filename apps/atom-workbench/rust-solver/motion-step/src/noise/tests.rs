@@ -11,7 +11,7 @@ fn plane(gamma: f64, k: f64) -> ChannelAt {
 fn a_plane_wave_s_jumps_carry_its_whole_absorption() {
     let (gamma, k) = (6.0, 8.0);
     let classes = [Class { wave_number: 8.0, spread: 0.0, absorbed: 2.0 * k }];
-    let (c, f, _, _) = diffusion(&[plane(gamma, k)], &classes, None, &[C64::real(0.7)]);
+    let (c, f, _, _) = diffusion(&[plane(gamma, k)], &classes, &[[0.5 * k * k * gamma, 0.0, 0.0], [0.0; 3], [0.0; 3]], None, &[C64::real(0.7)]);
     for row in c {
         for v in row {
             assert!(v.abs() < 1e-12 * gamma * k * k, "{c:?}");
@@ -20,7 +20,7 @@ fn a_plane_wave_s_jumps_carry_its_whole_absorption() {
     assert!(f.iter().all(|v| v.abs() < 1e-12));
     // A bound below one photon's: the step carries the rest of the mean, and of the second moment.
     let classes = [Class { wave_number: 8.0, spread: 0.0, absorbed: 0.5 * k }];
-    let (c, f, _, _) = diffusion(&[plane(gamma, k)], &classes, None, &[C64::real(0.7)]);
+    let (c, f, _, _) = diffusion(&[plane(gamma, k)], &classes, &[[0.5 * k * k * gamma, 0.0, 0.0], [0.0; 3], [0.0; 3]], None, &[C64::real(0.7)]);
     assert!((f[0] - 0.5 * k * gamma).abs() < 1e-12);
     assert!((c[0][0] - 0.75 * k * k * gamma).abs() < 1e-10);
 }

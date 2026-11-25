@@ -36,7 +36,7 @@ impl Sector {
     /// otherwise, and where the blocks do not number the node's n states.
     pub fn of(node: &Node, eig: &BlockEig, t: f64) -> Result<(Sector, Work), String> {
         let n = node.dimension();
-        let phases: Vec<C64> = node.beats().iter().map(|&w| C64::cis(-w * t)).collect();
+        let phases: Vec<C64> = node.beats().iter().map(|w| C64::cis(-w.value * t)).collect();
         let mut work = Work(ELEMENTARY * phases.len() as f64);
         let mut g = Mat::zeros(n, n);
         for (k, ph) in phases.iter().enumerate() {
@@ -45,8 +45,9 @@ impl Sector {
             }
         }
         work += Work(COMPLEX * (phases.len() * n * n) as f64);
-        let channels: Vec<Mat> = node.channels().iter().map(|c| compose(n, c.components.iter().map(|p| (p.slot, &p.value)), &phases, &mut work)).collect();
-        let reach: Vec<&Mat> = node.channels().iter().flat_map(|c| c.components.iter().flat_map(|p| std::iter::once(&p.value).chain(p.gradient.iter()))).collect();
+        let dense = node.channels();
+        let channels: Vec<Mat> = dense.iter().map(|c| compose(n, c.components.iter().map(|p| (p.slot, &p.value)), &phases, &mut work)).collect();
+        let reach: Vec<&Mat> = dense.iter().flat_map(|c| c.components.iter().flat_map(|p| std::iter::once(&p.value).chain(p.gradient.iter()))).collect();
         let (sector, w) = Sector::build(&g, &channels, eig, t, &reach)?;
         Ok((sector, work + w))
     }

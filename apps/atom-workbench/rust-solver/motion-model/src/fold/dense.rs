@@ -1,7 +1,7 @@
 //! Small dense helpers of the fold: matrices built element by element, the resolvent from a spectrum. Nothing here is
 //! a quantity of the solver's; the products and decompositions are `motion_core`'s.
 
-use motion_core::{eig, Eig, EigError, Mat, Work, C64, COMPLEX, DIVISION, MOVED};
+use motion_core::{eig, eig_no_kappa, Eig, EigError, Mat, Work, C64, COMPLEX, DIVISION, MOVED};
 
 /// The rows × cols matrix of `f(i, j)`. Work: none counted (set-up).
 pub(crate) fn from_fn(rows: usize, cols: usize, f: impl Fn(usize, usize) -> C64) -> Mat {
@@ -87,6 +87,38 @@ impl Spectrum {
         let (nw, w2) = left.norm2()?;
         work += w1 + w2;
         Ok((Spectrum { eig: Eig { values, right, left, cond, kappa2: nv * nw } }, work))
+    }
+
+    /// `of` without κ₂ (`motion_core::eig_no_kappa`), for the readers of λ, V and W alone (the point fold N3, the
+    /// draft's gap at s = 1); `kappa2` is left 0. Work: the components' decompositions.
+    pub(crate) fn of_no_kappa(g: &Mat) -> Result<(Spectrum, Work), EigError> {
+        let d = g.rows;
+        let local: Vec<usize> = (0..d).collect();
+        let parts = super::plan::components(&local, &|i, j| i != j && g[(i, j)] != C64::ZERO);
+        let mut work = Work((d * d) as f64);
+        if parts.len() == 1 {
+            let (e, w) = eig_no_kappa(g)?;
+            return Ok((Spectrum { eig: e }, work + w));
+        }
+        let mut values = vec![C64::ZERO; d];
+        let mut cond = vec![0.0; d];
+        let mut right = zeros(d, d);
+        let mut left = zeros(d, d);
+        for part in &parts {
+            let (b, w) = sub(g, part, part);
+            work += w;
+            let (e, w) = eig_no_kappa(&b)?;
+            work += w;
+            for (k, &sk) in part.iter().enumerate() {
+                values[sk] = e.values[k];
+                cond[sk] = e.cond[k];
+                for (i, &si) in part.iter().enumerate() {
+                    right[(si, sk)] = e.right[(i, k)];
+                    left[(sk, si)] = e.left[(k, i)];
+                }
+            }
+        }
+        Ok((Spectrum { eig: Eig { values, right, left, cond, kappa2: 0.0 } }, work))
     }
 
     /// ρ_i = 1/(z − λ_i) per eigenvalue: the resolvent's eigenvalues at z. Work: `DIVISION` + 2·`COMPLEX` each.

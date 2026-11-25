@@ -1,4 +1,5 @@
 use super::*;
+use super::LegacyNode as Node;
 
 fn mat(n: usize, f: impl Fn(usize, usize) -> C64) -> Mat {
     Mat { rows: n, cols: n, data: (0..n * n).map(|k| f(k / n, k % n)).collect() }

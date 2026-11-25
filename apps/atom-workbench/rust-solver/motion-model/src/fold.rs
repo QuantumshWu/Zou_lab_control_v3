@@ -46,20 +46,30 @@
 //! (`photon_frequency`); the tweezer's focus field goes to the lab axes by the atom's one map (`Atom::lab_map`); the
 //! node's `fast_noise` is left None (the step makes the explicit model's K_f at its middle by `riccati`).
 
+mod atoms;
 mod bounds;
 mod contract;
 mod dense;
+mod draft;
+pub(crate) mod fold_plan;
 mod legs;
 mod plan;
+mod point;
 mod reference;
 mod slots;
 
 pub(crate) use dense::from_fn;
 pub(crate) use legs::{Coef, Legs, Point};
-pub(crate) use plan::{components as components_of, Output, Plan as FoldPlan};
+pub(crate) use plan::{components as components_of, Output, Plan as DraftPlan};
+pub use atoms::Factor;
+pub use point::{point_into, FoldScratch};
+pub use fold_plan::{
+    AmplitudeSum, AtomKind, AtomTerm, Atoms, Blocks, Direct, Family, FamilyKind, FoldBlock, FoldPlan, JumpElement, LegSum,
+    Point as FoldPoint, SegmentShape, Table, TableTarget,
+};
 pub(crate) use slots::Slots;
 
-use crate::node::{Class, Node};
+use crate::node::{Class, LegacyNode as Node};
 use crate::structure::{Retained, Structure};
 use crate::tables::{Affine, ClassInterpolation, ClassScale, Fixed, FixedSource, ReachColumn, Residual, Segment, Tabled, Terms};
 use motion_atom::{Atom, Depths, Floquet, Scene, GROUND, STATES};
@@ -90,12 +100,40 @@ pub struct Tweezer {
 #[derive(Clone, Debug)]
 pub(crate) struct Draft {
     pub legs: Legs,
-    pub plan: FoldPlan,
+    pub plan: DraftPlan,
     /// κ_esc (1/µm), the reach's (`13_node.md` §3).
     pub kappa_escape: f64,
     /// E_s of the request (rad/µs) and F_e = ν, for the photon frequencies.
     pub energies: Vec<f64>,
     pub carrier: f64,
+}
+
+/// The one truncation rule (spec 12 §5.2): j_pt = min(J_tw, the least j with |δ|^j·size_j < u·size_0) for both sizes
+/// (T and Λ^tw), and the strict remainders after j_pt, absolute in the node's units per unit intensity (the pair) and
+/// per unit amplitude (the channels): Δ(j_pt, δ) = |δ|^j_pt·C_j_pt/(1 − |δ|·r_tw), C the coefficients A_j and the
+/// channels' (`Unit::coefficients`), plus the recoil's share of the series kept, 2r·r_tw/(1 − (|δ| + 2r)·r_tw) times
+/// Σ_{j<j_pt}|δ|^j·C_j + Δ. The node's deviation divides them by its own sizes (s·Δ_T/most, √s·W·Δ_Λ/most and
+/// x_tw = r·s·Δ_T; the table node and the point fold alike), the one conversion being here. Work: a few per power.
+pub(crate) fn truncation_of(sizes: &[Vec<f64>; 2], coefficients: &[Vec<f64>; 2], radius: f64, recoil: f64, terms: usize, delta: f64) -> (usize, [f64; 2]) {
+    let [t, l] = sizes;
+    let d = delta.abs();
+    let mut j_pt = terms.max(1);
+    for j in 1..terms.max(1) {
+        if d.powi(j as i32) * t[j] < UNIT_ROUNDOFF * t[0] && d.powi(j as i32) * l[j] < UNIT_ROUNDOFF * l[0] {
+            j_pt = j;
+            break;
+        }
+    }
+    let denominator = (1.0 - d * radius).max(f64::MIN_POSITIVE);
+    // The n_tw = −1 components take −δ where their shift is −δ + 2r (the prototype's, impl-n model/rs.rs l.955–975):
+    // the resolvent's relative change at most 2r·r_tw/(1 − (|δ| + 2r)·r_tw), booked with the tails (spec 12 §5.2).
+    let recoil_share = if recoil > 0.0 { 2.0 * recoil * radius / (1.0 - (d + 2.0 * recoil) * radius).max(f64::MIN_POSITIVE) } else { 0.0 };
+    let bound = |c: &[f64]| -> f64 {
+        let tail = if j_pt < c.len() { d.powi(j_pt as i32) * c[j_pt] / denominator } else { 0.0 };
+        let kept: f64 = (0..j_pt.min(c.len())).map(|j| d.powi(j as i32) * c[j]).sum();
+        tail + recoil_share * (kept + tail)
+    };
+    (j_pt, [bound(&coefficients[0]), bound(&coefficients[1])])
 }
 
 /// The photon frequency of the element b ← a (states of the 32) on a bond of rest frequency f and Doppler shift w
@@ -120,7 +158,7 @@ pub struct Rs {
     tweezer: Arc<Tweezer>,
     p: Retained,
     pub(crate) legs: Legs,
-    pub(crate) plan: FoldPlan,
+    pub(crate) plan: DraftPlan,
     /// E_s of the request (rad/µs), for the photon frequencies.
     pub(crate) energies: Vec<f64>,
     pub(crate) carrier: f64,
@@ -173,6 +211,67 @@ impl Tweezer {
     pub(crate) fn energies(&self) -> Vec<f64> {
         (0..STATES).map(|s| self.atom.energies[s] + self.unit.pair[(s, s)].re).collect()
     }
+    /// T_j, j < J_tw: the tweezer pair's Doppler powers at unit intensity (spec §5.2, B3).
+    pub(crate) fn pair_powers(&self, terms: usize) -> Vec<Mat> {
+        let mut out = vec![self.unit.pair.clone()];
+        out.extend(self.unit.pair_powers.iter().take(terms.saturating_sub(1)).cloned());
+        out
+    }
+    /// Λ^tw_{â,j}, j < J_tw, per axis (spec §5.2, B3).
+    pub(crate) fn channel_powers(&self, terms: usize) -> Vec<[Mat; 3]> {
+        let mut out = vec![self.unit.channels.clone()];
+        out.extend(self.unit.channel_powers.iter().take(terms.saturating_sub(1)).cloned());
+        out
+    }
+    /// The size of T_j and of Λ^tw_j (Frobenius, the three axes together), j < POWERS.
+    pub(crate) fn sizes(&self) -> (Vec<f64>, Vec<f64>) {
+        let fro = |m: &Mat| m.data.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
+        let mut t = vec![fro(&self.unit.pair)];
+        t.extend(self.unit.pair_powers.iter().map(fro));
+        let three = |c: &[Mat; 3]| c.iter().map(|m| fro(m).powi(2)).sum::<f64>().sqrt();
+        let mut l = vec![three(&self.unit.channels)];
+        l.extend(self.unit.channel_powers.iter().map(three));
+        (t, l)
+    }
+    /// B3 (spec §5.2): J_tw, the least J with Δ_T(J, δ_max) ≤ u·A_0 and Δ_Λ(J, δ_max) ≤ u·(Λ's J = 0 size),
+    /// Δ(J, δ) = |δ|^J·A_J/(1 − |δ|·r_tw). Err where δ_max·r_tw ≥ 1 or no J below POWERS suffices.
+    pub fn powers(&self, delta_max: f64) -> Result<usize, String> {
+        let r = self.unit.radius;
+        if !(delta_max * r < 1.0) {
+            return Err(format!("the tweezer's Doppler series does not converge: δ_max·r_tw = {}", delta_max * r));
+        }
+        let (t, l) = self.sizes();
+        for j in 1..t.len() {
+            let tail = |a: &[f64]| delta_max.powi(j as i32) * a[j] / (1.0 - delta_max * r);
+            if tail(&t) <= UNIT_ROUNDOFF * t[0] && tail(&l) <= UNIT_ROUNDOFF * l[0].max(f64::MIN_POSITIVE) {
+                return Ok(j);
+            }
+        }
+        Err(format!("the tweezer's Doppler series needs more than {} powers at δ_max = {delta_max} rad/µs", t.len()))
+    }
+    /// The point's terms j_pt = min(J_tw, the least j with |δ|^j·size_j < u·size_0) and the truncation [Δ_T, Δ_Λ]
+    /// after them (spec §5.2, N8; the table node reads the same): absolute, the bound on the pair's remainder per unit
+    /// intensity and on each channel element's per unit amplitude, in the node's units (rad/µs; √(1/µs)), the recoil's
+    /// share included (`truncation_of`). The node divides by its own sizes; no other conversion.
+    pub fn truncation(&self, terms: usize, delta: f64) -> (usize, [f64; 2]) {
+        let (t, l) = self.sizes();
+        truncation_of(&[t, l], &self.unit.coefficients, self.unit.radius, self.recoil(), terms, delta)
+    }
+    /// The strict truncation's coefficients per power, [A_j, the channels'] (`Unit::coefficients`).
+    pub(crate) fn truncation_coefficients(&self) -> [Vec<f64>; 2] {
+        self.unit.coefficients.clone()
+    }
+    /// r = (ħ/m)|k_tw|²/2, the co-rotating key's Doppler at rest (rad/µs).
+    pub(crate) fn recoil(&self) -> f64 {
+        let n = self.scene.generators();
+        let mut key = self.unit.co_key.clone();
+        key.resize(n, 0);
+        self.scene.doppler(&key, &[0.0; 3]).abs()
+    }
+    /// r_tw (µs/rad).
+    pub(crate) fn radius(&self) -> f64 {
+        self.unit.radius
+    }
     pub(crate) fn scene(&self) -> &Arc<Scene> {
         &self.scene
     }
@@ -188,7 +287,7 @@ impl Draft {
         let scene = &tweezer.scene;
         let (legs, mut work) = Legs::of(scene, &tweezer.atom, &tweezer.unit, frame);
         let (b, s) = plan::generators(&legs, &tweezer.unit.decay, &tweezer.channel_decay);
-        let plan = FoldPlan::draft(&legs, frame, &p.states, &b, &s, Slots::of(scene, frame));
+        let plan = DraftPlan::draft(&legs, frame, &p.states, &b, &s, Slots::of(scene, frame));
         // κ_esc: the largest over the pure ground states of √(2(escape − V(0))/(ħ/m)) at the focus, the brightest point.
         let mut kappa_escape = 0.0_f64;
         for g in 0..GROUND {
@@ -209,7 +308,7 @@ impl Rs {
     /// `structure::zero`; the node carries the structure's beats alone. Work: the photon classes' frequencies,
     /// counted.
     pub fn of(tweezer: Arc<Tweezer>, structure: &Structure, p: &Retained) -> Result<(Rs, Work), String> {
-        let draft = structure.draft.as_ref();
+        let draft = structure.draft();
         if draft.plan.kept != p.states {
             return Err("the structure is not this P's".into());
         }
@@ -309,7 +408,7 @@ impl Rs {
     /// every column at its own frequency with each beam's own Doppler shift, one resolvent per family member (no
     /// series); its deviation zero. Work: the coefficients, the folded blocks' spectra and the
     /// contractions, counted (the node's `work`).
-    pub fn point(&self, r: &Vec3, kappa: &Vec3, t: f64) -> Result<(Node, Work), String> {
+    pub(crate) fn point(&self, r: &Vec3, kappa: &Vec3, t: f64) -> Result<(Node, Work), String> {
         let (point, mut work) = Point::of(&self.tweezer.scene, &self.legs, r, kappa, t)?;
         let s = point.s.clamp(0.0, 1.0);
         // The exact generator at the point: the affine one with ΔG, the columns' energies with its diagonal.

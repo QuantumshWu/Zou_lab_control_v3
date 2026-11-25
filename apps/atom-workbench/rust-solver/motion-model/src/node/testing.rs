@@ -2,6 +2,7 @@
 //! crate's own tests, never in a product build. It is built the way every node is -- `Node::empty`, the slots filled in
 //! place, Γ from the channels by `Node::set_decay` -- so a test's node holds the same invariants as a model's.
 use super::*;
+use super::LegacyNode as Node;
 
 impl Node {
     /// A node at (r, κ, t) with n = `generator_slots[0].rows` states, its beat slots `beats` (the rest beat first),

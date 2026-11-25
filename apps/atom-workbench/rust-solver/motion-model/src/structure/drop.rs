@@ -27,6 +27,16 @@ use motion_atom::photon_weight;
 use motion_core::{Work, DIVISION};
 use std::collections::BTreeMap;
 
+/// A drop candidate (spec §3): a beat pair ±Ω (its beat of the two, an index into the structure's beats), or K's
+/// hyperfine sideband part (a folded block of K's states by fast part, an index into the fold's blocks): its pairs into
+/// H_eff and the channels left out of the fold (the prototype's, impl-n `model/selected.rs` # The sideband parts
+/// dropped; spec 12 §3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropCandidate {
+    Beat(usize),
+    Part(usize),
+}
+
 /// The drop tier's choice and its bound (spec §3).
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct DropBound {
@@ -34,6 +44,11 @@ pub struct DropBound {
     pub prefix: Vec<usize>,
     /// Y = Σ_dropped sup‖G_k‖ over the reach (rad/µs).
     pub y: f64,
+    /// The beats dropped, each pair's beats by lab vector (spec §3.2's `Dropped::beats`; the layout keeps no decay
+    /// product on them).
+    pub beats: Vec<Vec<i32>>,
+    /// K's sideband parts dropped, by fast part (spec §3.2's `Dropped::parts`).
+    pub parts: Vec<[i64; 2]>,
 }
 
 /// √(‖S‖₁‖S‖∞) of an n × n elementwise bound.
@@ -55,8 +70,8 @@ impl DropBound {
     /// Σ ½‖ℓ_l‖‖ℓ_r‖ over the channel components' products landing on it. Precondition: `reach` the model's
     /// `Plan::reach`. Guarantee: (beat index into `structure.beats`, sup), sorted by sup ascending (ties by index);
     /// an upper bound on the whole reach. Work: per box its cells' element bounds and one √(‖S‖₁‖S‖∞) per beat.
-    pub fn sup_norms(structure: &Structure, reach: &Reach) -> (Vec<(usize, f64)>, Work) {
-        let draft = structure.draft.as_ref();
+    pub fn sup_norms(structure: &Structure, reach: &Reach) -> (Vec<(DropCandidate, f64)>, Work) {
+        let draft = structure.draft();
         let plan = &draft.plan;
         let legs = &draft.legs;
         let n = plan.kept.len();
@@ -79,9 +94,15 @@ impl DropBound {
             photon_weight(draft.photon(plan.kept[b], plan.kept[a], f, 0.0) + shift)
         };
         let mut sups = vec![0.0_f64; beats.len()];
+        // K's sideband parts: the blocks of K's states.
+        let parts: Vec<usize> = (0..plan.blocks.len()).filter(|&b| plan.blocks[b].part.is_some()).collect();
+        let mut part_sups = vec![0.0_f64; plan.blocks.len()];
         for bx in &reach.boxes {
             let amp = &bx.amplitude_bounds;
             let mut h: Vec<Vec<f64>> = vec![vec![0.0; n * n]; beats.len()];
+            // The same per part: its own runs' elements on each slot, and its channel components.
+            let mut h_part: BTreeMap<usize, Vec<Vec<f64>>> = BTreeMap::new();
+            let mut ch_part: BTreeMap<usize, BTreeMap<([i64; 2], usize), BTreeMap<usize, Vec<f64>>>> = BTreeMap::new();
             // Channel components: (fast index, axis) → slot → elementwise bound.
             let mut ch: BTreeMap<([i64; 2], usize), BTreeMap<usize, Vec<f64>>> = BTreeMap::new();
             for d in &plan.direct {
@@ -112,12 +133,19 @@ impl DropBound {
                     let Some(&off) = offsets.get(&(run.block, run.right, a)) else { continue };
                     let sum: f64 = blk.states.iter().enumerate().map(|(x, &sx)| l.matrix[(plan.kept[b], sx)].abs() * amp.get(off + x).copied().unwrap_or(f64::INFINITY)).sum();
                     work += 2.0 * blk.states.len() as f64;
+                    let is_part = plan.blocks[run.block].part.is_some();
                     if is_jump {
                         let wave = legs.wave_bound(l.coef) + legs.wave_bound(r.coef);
                         let x = cl * sum * w_max(b, a, l.frequency + r.frequency, wave);
                         ch.entry((run.fast[o], l.axis)).or_default().entry(k).or_insert_with(|| vec![0.0; n * n])[b * n + a] += x;
+                        if is_part {
+                            ch_part.entry(run.block).or_default().entry((run.fast[o], l.axis)).or_default().entry(k).or_insert_with(|| vec![0.0; n * n])[b * n + a] += x;
+                        }
                     } else {
                         h[k][b * n + a] += cl * sum;
+                        if is_part {
+                            h_part.entry(run.block).or_insert_with(|| vec![vec![0.0; n * n]; beats.len()])[k][b * n + a] += cl * sum;
+                        }
                     }
                 }
             }
@@ -138,9 +166,29 @@ impl DropBound {
             for (s, t) in sups.iter_mut().zip(&total) {
                 *s = s.max(*t);
             }
+            // A part's Y: its H elements' norm bound on every slot, and its channel components' share of the decay
+            // products, ½(‖ℓ_part‖‖ℓ_all‖ + ‖ℓ_all‖‖ℓ_part‖) for every pair of one channel's components.
+            for &p in &parts {
+                let mut y: f64 = h_part.get(&p).map_or(0.0, |hs| hs.iter().map(|s| norm_bound(s, n)).sum());
+                if let Some(chs) = ch_part.get(&p) {
+                    for (key, comps) in chs {
+                        let all = &ch[key];
+                        let own: f64 = comps.values().map(|s| norm_bound(s, n)).sum();
+                        let every: f64 = all.values().map(|s| norm_bound(s, n)).sum();
+                        y += own * every;
+                    }
+                }
+                part_sups[p] = part_sups[p].max(y);
+            }
         }
-        // The candidates: pairs ±Ω, the rest beat apart.
-        let mut out: Vec<(usize, f64)> = Vec::new();
+        // The candidates: pairs ±Ω, the rest beat apart; K's sideband parts.
+        let mut out: Vec<(DropCandidate, f64)> = Vec::new();
+        for &p in &parts {
+            // A part some run folds through (else there is nothing to drop).
+            if plan.runs.iter().any(|r| r.block == p) {
+                out.push((DropCandidate::Part(p), part_sups[p]));
+            }
+        }
         let mut taken = vec![false; beats.len()];
         taken[0] = true;
         for k in 1..beats.len() {
@@ -156,9 +204,13 @@ impl DropBound {
                     y += sups[o];
                 }
             }
-            out.push((k, y));
+            out.push((DropCandidate::Beat(k), y));
         }
-        out.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+        let rank = |c: &DropCandidate| match c {
+            DropCandidate::Beat(k) => (0, *k),
+            DropCandidate::Part(p) => (1, *p),
+        };
+        out.sort_by(|a, b| a.1.total_cmp(&b.1).then(rank(&a.0).cmp(&rank(&b.0))));
         (out, Work(work))
     }
 
@@ -200,10 +252,34 @@ impl DropBound {
             }
         }
         match best {
-            Some((_, k, y)) => DropBound { prefix: (0..k).collect(), y },
+            Some((_, k, y)) => DropBound { prefix: (0..k).collect(), y, ..DropBound::default() },
             None => DropBound::default(),
         }
     }
+}
+
+/// The model-error account the W factor reads (spec 12 §3.1): the populations' and losses' A (absolute) and the
+/// temperature's A_T (a share of T). Before the selection both are 0.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct Account {
+    pub population: f64,
+    pub temperature: f64,
+}
+
+/// The W factor, the one implementation (spec 12 §3.1; read by the drop, the split's second order and the tables'
+/// terms): room_pop = POPULATION_TARGET² − (A_pop + D)², room_T = 1 − ((A_T + D/(held − D))/TEMPERATURE_TARGET)²,
+/// D = ½(e^{2yt} − 1); factor = max_l room_l^{−(1 + 1/2p)}, +∞ where a room is not positive. Work: `ELEMENTARY`·3.
+pub fn factor(account: &Account, y: f64, t: f64, held: f64) -> f64 {
+    use motion_core::units::{ORDER, POPULATION_TARGET, TEMPERATURE_TARGET};
+    let d = distance(y, t);
+    let room_pop = POPULATION_TARGET * POPULATION_TARGET - (account.population + d).powi(2);
+    let moved = if d < held { d / (held - d) } else { f64::INFINITY };
+    let room_t = 1.0 - ((account.temperature + moved) / TEMPERATURE_TARGET).powi(2);
+    if !(room_pop > 0.0 && room_t > 0.0) {
+        return f64::INFINITY;
+    }
+    let e = -(1.0 + 1.0 / (2.0 * f64::from(ORDER)));
+    room_pop.powf(e).max(room_t.powf(e))
 }
 
 /// D(T) ≤ ½(e^{2YT} − 1) (spec §3), by expm1 so that a small 2YT keeps its digits. Work: `ELEMENTARY` + 3.

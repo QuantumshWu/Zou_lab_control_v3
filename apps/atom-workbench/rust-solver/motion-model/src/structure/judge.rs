@@ -13,7 +13,7 @@
 
 use super::{Beat, Frame, Retained, Structure, Term, Tier};
 use crate::fold::{Draft, Output, Tweezer};
-use crate::structure::DropBound;
+use crate::structure::{DropBound, DropCandidate};
 use motion_atom::{Floquet, GROUND};
 use motion_core::{Work, C64};
 use std::collections::{BTreeMap, BTreeSet};
@@ -151,7 +151,8 @@ impl Structure {
             tones,
             dropped_bound: DropBound::default(),
             frame: Frame { states: frame.states.iter().map(|t| t.iter().map(|&x| i32::try_from(x).expect("a frame coordinate beyond i32")).collect()).collect() },
-            draft: Arc::new(draft),
+            draft: Some(Arc::new(draft)),
+            plan: None,
             hbar_over_mass: tweezer.scene().hbar_over_mass(),
         };
         Ok((structure, work))
@@ -162,10 +163,17 @@ impl Structure {
     /// The structure with the drop tier's choice applied (spec §3): the chosen candidates' beats (each pair ±Ω, from
     /// `DropBound::sup_norms`' list) out of the beats and tones, their terms' tier Dropped, the bound recorded. The
     /// blocks stay (a drop only removes elements, so the blocks still partition P with no element between them).
-    pub(crate) fn dropping(&self, candidates: &[(usize, f64)], bound: DropBound) -> Structure {
+    pub(crate) fn dropping(&self, candidates: &[(DropCandidate, f64)], bound: DropBound) -> Structure {
         let mut dropped: Vec<usize> = Vec::new();
+        let mut parts: Vec<usize> = Vec::new();
         for &i in &bound.prefix {
-            let k = candidates[i].0;
+            let k = match candidates[i].0 {
+                DropCandidate::Beat(k) => k,
+                DropCandidate::Part(p) => {
+                    parts.push(p);
+                    continue;
+                }
+            };
             dropped.push(k);
             let minus: Vec<i32> = self.beats[k].coordinates.iter().map(|x| -x).collect();
             if let Some(o) = self.beats.iter().position(|b| b.coordinates == minus) {
@@ -173,6 +181,13 @@ impl Structure {
             }
         }
         let mut s = self.clone();
+        if !parts.is_empty() {
+            // K's sideband parts left out of the fold: their runs gone, their segments, sources and blocks pruned (no
+            // spectrum, no pair products, no bounds made of them).
+            let mut draft = self.draft().clone();
+            draft.plan.drop_blocks(&parts);
+            s.draft = Some(Arc::new(draft));
+        }
         for (term, tier) in s.tiers.iter_mut() {
             if dropped.contains(&term.beat) {
                 *tier = Tier::Dropped;

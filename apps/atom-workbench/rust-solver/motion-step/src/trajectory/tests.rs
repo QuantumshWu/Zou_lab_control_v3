@@ -37,11 +37,15 @@ fn two_runs_are_bit_for_bit_the_same() {
 
 #[test]
 fn readings_are_bystanders_and_replays_are_bit_equal() {
+    // 14 §9: a reading step makes its middle node with the lift (and may take a term more), so a trajectory is the
+    // same bit for bit up to its first reading step; a replay takes the reading step as the run did, bit for bit.
     let model = model("tweezer-beam");
     let reads = windows();
-    let with = trajectory().run(&model, 0.1, &[0.35, 1.0, 2.0], &reads);
+    let with = trajectory().run(&model, 0.1, &[1.0, 2.0], &reads);
     let without = trajectory().run(&model, 0.1, &[2.0], &reads);
-    assert_eq!(with.readings.last().unwrap(), without.readings.last().unwrap());
+    let before = |o: &Outcome| o.checkpoints.iter().filter(|c| c.t() < 1.0 - 1e-9).map(|c| c.state.clone()).collect::<Vec<_>>();
+    assert!(!before(&with).is_empty());
+    assert_eq!(before(&with), before(&without));
     let at = with.readings.iter().find(|r| r.t == 1.0).unwrap();
     let checkpoint = with.checkpoints.iter().filter(|c| c.t() < 1.0).last().unwrap();
     let (replayed, _) = trajectory().replay(&model, 0.1, checkpoint, 1.0, &reads);
@@ -155,7 +159,7 @@ fn profile_an_explicit_step() {
     let t = std::time::Instant::now();
     let (model, _) = Model::build(scene, atom, tweezer, Retained { states }, None, 10.0, &|_, _, _| 0.0).unwrap();
     eprintln!("model {:.3} s, explicit {}", t.elapsed().as_secs_f64(), model.is_explicit());
-    let node = model.node(&[0.01, 0.0, 0.0], &[0.1, 0.0, 0.0], 0.0).unwrap();
+    let node = model.node([0.01, 0.0, 0.0], [0.1, 0.0, 0.0], 0.0, motion_model::Making::default()).unwrap();
     let n = node.dimension();
     eprintln!("n {n}, beats {:?}", node.beats());
     eprintln!("diag {:?}", (0..n).map(|p| node.generator(0)[p * n + p]).map(|c| (c.re, c.im)).collect::<Vec<_>>());
@@ -253,4 +257,21 @@ fn the_walked_range_sums_every_node_s_momentum() {
     assert_eq!(outcome.walked.nodes, outcome.steps);
     let k2 = outcome.walked.sum_k2;
     assert!(k2.iter().all(|k| k.is_finite() && *k >= 0.0) && k2.iter().sum::<f64>() > 0.0);
+}
+
+#[test]
+fn a_checkpoint_with_open_windows_resumes_on_an_empty_table() {
+    // A window open across the checkpoint at 0.8 (spacing 0.5: every fourth step of 0.1): resumed with the table and with none, the state at a
+    // later time is the same, bit for bit; the empty table reads nothing and does not fail.
+    let model = model("tweezer-beam");
+    let reads = Reads { windows: vec![Window { at: 1.0, axis: 0, lower: 0.3, upper: 1.5, origin: 1.0, degree: 3 }] };
+    let outcome = trajectory().run(&model, 0.1, &[1.0, 2.0], &reads);
+    let checkpoint = outcome.checkpoints.iter().find(|c| (c.t() - 0.8).abs() < 1e-9).expect("a checkpoint at 0.8");
+    assert!(!checkpoint.open.is_empty());
+    let (with, _) = trajectory().replay_run(&model, checkpoint, 1.2, 1.2, &reads);
+    let (without, _) = trajectory().replay_run(&model, checkpoint, 1.2, 1.2, &Reads::default());
+    assert_eq!(with.state, without.state);
+    let (state, _) = trajectory().state_at(&model, &outcome, 1.2).unwrap();
+    // 1.2 is a step end: state_at hands the step's end state, the resumed run's.
+    assert_eq!(state, without.state);
 }
