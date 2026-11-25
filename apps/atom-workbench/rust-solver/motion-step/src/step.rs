@@ -354,7 +354,9 @@ impl Step {
         }
         let (picture, w) = Picture::new(&g0, &ctx.blocks, terms, tau).map_err(refuse)?;
         work += w.0;
-        let bandwidth = picture.bandwidth();
+        // The envelope bound's reached components, warm within this step alone.
+        let mut reached = vec![false; n];
+        let point_work = picture.point_work() + hazard_work + COMPLEX * ((1 + slots * nodes.len()) * n * n) as f64;
         const DEGREE: usize = 4;
         // The jumps' stream and threshold.
         let mut stream = Stream::new(ctx.seed, Purpose::Jump(state.jumps), ctx.trajectory);
@@ -374,11 +376,13 @@ impl Step {
             while s_a < hi {
                 let (skip, w) = picture.begin(s_a, hi, &x_a);
                 work += w.0;
+                let (bandwidth, w) = picture.envelope(&skip.z, hi - s_a, &mut reached);
+                work += w.0;
                 let norm_a: f64 = x_a.iter().map(|c| c.norm_sqr()).sum();
                 let mut counted = 0.0;
                 let found = {
                     let mut law = |u: f64| -> (f64, f64, Work) {
-                        let (panels, w0) = lay(s_a, u, tau, bandwidth, DEGREE);
+                        let (panels, w0) = lay(s_a, u, tau, bandwidth, DEGREE, point_work);
                         let (points, w1) = panels.nodes();
                         let mut value = law_a;
                         let mut c = w0.0 + w1.0;
@@ -402,7 +406,7 @@ impl Step {
                 work += counted;
                 let end = found.map_or(hi, |j| j.u);
                 // The kick's sums and the law on panels to the root (or the stretch's end).
-                let (panels, w) = lay(s_a, end, tau, bandwidth, DEGREE);
+                let (panels, w) = lay(s_a, end, tau, bandwidth, DEGREE, point_work);
                 let (points, w1) = panels.nodes();
                 work += w.0 + w1.0;
                 for (s, wt) in points {

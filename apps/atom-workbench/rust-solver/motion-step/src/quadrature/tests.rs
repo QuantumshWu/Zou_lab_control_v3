@@ -14,9 +14,9 @@ fn the_rule_grows_with_the_phase_and_holds_the_polynomial() {
 
 #[test]
 fn lay_covers_the_stretch_and_splits_only_where_it_pays() {
-    let (p, _) = lay(-0.5, 0.25, 2.0, 0.0, 2);
+    let (p, _) = lay(-0.5, 0.25, 2.0, 0.0, 2, 1e3);
     assert_eq!((p.ends.len(), *p.ends.last().unwrap()), (1, 0.25));
-    let (p, _) = lay(-0.5, 0.5, 1.0, 400.0, 2);
+    let (p, _) = lay(-0.5, 0.5, 1.0, 400.0, 2, 1e3);
     assert_eq!(*p.ends.last().unwrap(), 0.5);
     let total: usize = p.points.iter().sum();
     // One panel costs at least as much as the chosen count.
@@ -26,7 +26,7 @@ fn lay_covers_the_stretch_and_splits_only_where_it_pays() {
 #[test]
 fn the_panels_integrate_an_oscillation_to_round_off() {
     let (nu, tau) = (300.0_f64, 1.0);
-    let (p, _) = lay(-0.5, 0.5, tau, nu, 0);
+    let (p, _) = lay(-0.5, 0.5, tau, nu, 0, 1e3);
     let (nodes, _) = p.nodes();
     let sum: f64 = nodes.iter().map(|(s, w)| w * (nu * tau * s).cos()).sum();
     let exact = 2.0 * (0.5 * nu * tau).sin() / (nu * tau);
