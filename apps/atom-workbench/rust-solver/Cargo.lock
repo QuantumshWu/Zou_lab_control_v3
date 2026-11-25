@@ -88,6 +88,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "motion-model"
+version = "0.1.0"
+dependencies = [
+ "motion-atom",
+ "motion-core",
+]
+
+[[package]]
 name = "motion-stats"
 version = "0.1.0"
 dependencies = [

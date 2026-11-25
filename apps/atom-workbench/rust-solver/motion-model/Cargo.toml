@@ -1,0 +1,20 @@
+[package]
+name = "motion-model"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+motion-core = { path = "../motion-core" }
+motion-atom = { path = "../motion-atom" }
+
+[dev-dependencies]
+motion-atom = { path = "../motion-atom", features = ["testing"] }
+
+[features]
+# Profiling counters, measurement only: off in every released build (03_engineering.md §1).
+prof = []
+

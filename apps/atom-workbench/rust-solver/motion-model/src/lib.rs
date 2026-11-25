@@ -1,0 +1,27 @@
+//! motion-model: the structure (four tiers), the one fold rule, the F=1/F=2 split, the nodes and their tables, the
+//! block eigen-decomposition and the exact fold's solver (spec `12_structure_fold.md`, `13_node.md`,
+//! `16_refold_paths.md` §2–§3, §5, §8).
+//!
+//! The public surface is what is re-exported here (`03_engineering.md` §1). `riccati` is a public module because the
+//! spec calls its functions by the module's name (`riccati::fold`, `riccati::solve_s`, `riccati::separated`,
+//! `riccati::fast_noise`).
+
+// Skeleton: the bodies are `todo!()`; remove this line when the crate is implemented.
+#![allow(dead_code, unused_variables)]
+
+mod blocks;
+mod fold;
+mod model;
+mod node;
+pub mod riccati;
+mod split;
+mod structure;
+mod tables;
+
+pub use blocks::{decompose, refine_ground, BlockEig};
+pub use fold::{Rs, Tweezer};
+pub use model::Model;
+pub use node::{Channel, Class, Deviation, FastNoise, Node};
+pub use split::{parts_gap, GapElement, Split, SplitRecord};
+pub use structure::{zero, Beat, DropBound, Frame, Retained, Structure, Term, Tier};
+pub use tables::{IntensityBox, Plan, Reach, TableRecord};
