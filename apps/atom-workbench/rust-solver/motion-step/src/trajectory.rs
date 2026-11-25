@@ -357,35 +357,43 @@ impl Trajectory {
     }
 
     /// The reading at `to` replayed from `checkpoint` (spec §10). Precondition: the checkpoint is this trajectory's at
-    /// the same τ, model and window table, before `to`. Guarantee: bit-equal to the original run's reading at `to`,
-    /// its windows those that close by `to`; reads only. Work: the replayed steps'.
+    /// the same τ and model, before `to`; `reads` the run's window table, or that table with windows appended after it
+    /// (the original windows keep their indices; every appended window starts after the checkpoint). Guarantee: the
+    /// reading bit-equal to the original run's at `to`; every window of the reading at `to` summed to its upper end
+    /// (the replay runs on to the last of them), the original windows' values bit-equal to the original run's (the
+    /// checkpoint holds their partial sums, the steps after it are the same), an appended window's as a run with the
+    /// appended table gives it; lost, the held part; unresolved or failed before a window's end, none. Reads only.
+    /// Work: the replayed steps'.
     pub fn replay(&self, model: &Model, tau: f64, checkpoint: &Checkpoint, to: f64, reads: &Reads) -> (Reading, Work) {
         let mut run = self.begin(model, reads, Some(checkpoint));
         let stops = [to];
-        let mut lost = None;
-        while run.readings.is_empty() && run.state.t < to {
+        let last = reads.windows.iter().filter(|w| w.at == to).map(|w| w.upper).fold(to, f64::max).min(self.end);
+        let mut fate = Fate::Held;
+        while run.state.t < last - rounding(4) * last.abs() {
             match run.advance(reads, &stops, tau) {
                 None => run.steps += 1,
-                Some(Fate::Lost { t }) => {
-                    lost = Some(t);
+                Some(f) => {
+                    fate = f;
                     break;
                 }
-                Some(_) => break,
             }
         }
-        let mut reading = run.readings.pop().unwrap_or_else(|| Reading {
+        let mut reading = run.readings.into_iter().find(|r| r.t == to).unwrap_or_else(|| Reading {
             t: to,
-            held: lost.is_none(),
+            held: false,
             rows: run.rows.clone(),
             r: run.state.r,
             kappa: run.state.kappa,
             windows: [None, None, None],
         });
-        if lost.is_some_and(|t| t < to) {
-            reading.held = false;
+        let lost = matches!(fate, Fate::Lost { .. });
+        if let Fate::Lost { t } = fate {
+            if t < to {
+                reading.held = false;
+            }
         }
         for (i, window) in reads.windows.iter().enumerate() {
-            if window.at == to && window.upper <= run.state.t {
+            if window.at == to && (lost || window.upper <= run.state.t) {
                 reading.windows[window.axis] = Some(run.sums[i].clone().unwrap_or_else(|| empty(window)));
             }
         }
