@@ -20,7 +20,7 @@
 
 use crate::brownian::{split, Branch, Brownian};
 use crate::quadrature::fewest;
-use crate::step::{ground_populations, Context, Path, Step, StepError, Stepped};
+use crate::step::{Context, Path, Step, StepError, Stepped};
 pub use crate::step::State;
 use motion_atom::GROUND;
 use motion_core::units::rounding;
@@ -122,6 +122,11 @@ pub struct Outcome {
     /// relative error and the white-noise approximation's (ν/κ_F,min)², each summed over the steps times τ
     /// (`14_step.md` §7 step 7); zero on all-ground models. Reader: motion-solve's ledger, the optical item.
     pub fast_account: (f64, f64),
+    /// Σ κ_a² per lab axis over every node the trajectory made, and the nodes made (`13_node.md` §2.3: the walked range
+    /// the tables are bought over; with `least_intensity` the parts of the spec's `Outcome::walked`, which becomes the
+    /// model's `Walked` once it is defined). Reader: motion-solve, reducing the scout's trajectories in their number's order.
+    pub walked_k2: [f64; 3],
+    pub walked_nodes: u64,
     /// The least tweezer intensity share s ∈ [0, 1] over every node the trajectory walked (`Light::intensity_share` at
     /// the nodes' places; +∞ with no step made). Reader: motion-solve, the low end of the tables it buys over the walked
     /// range (`Plan::buy_over`).
@@ -160,6 +165,8 @@ struct Run<'m> {
     deviation: (f64, f64),
     fast_account: (f64, f64),
     least_intensity: f64,
+    walked_k2: [f64; 3],
+    walked_nodes: u64,
     work: f64,
     photons: (u64, f64),
     steps: u64,
@@ -241,13 +248,7 @@ impl<'m> Run<'m> {
 
     /// The ground populations of ψ, Σ = 1: P's states below GROUND in the model basis.
     fn populations(&self) -> [f64; GROUND] {
-        let mut rows = vec![0.0; GROUND];
-        for (p, &s) in self.ctx.model.retained().states.iter().enumerate() {
-            if s < GROUND {
-                rows[s] = self.state.psi[p].norm_sqr();
-            }
-        }
-        ground_populations(&rows)
+        self.ctx.ground_populations(&self.state.psi)
     }
 
     /// A stretch of length h from the state, halved where the scheme refuses (spec §9). Returns the fate when the
@@ -286,6 +287,10 @@ impl<'m> Run<'m> {
                 self.deviation = (self.deviation.0 + stepped.deviation.0, self.deviation.1 + stepped.deviation.1);
                 self.fast_account = (self.fast_account.0 + stepped.fast_account.0, self.fast_account.1 + stepped.fast_account.1);
                 self.least_intensity = self.least_intensity.min(stepped.least_intensity);
+                for a in 0..3 {
+                    self.walked_k2[a] += stepped.walked_k2[a];
+                }
+                self.walked_nodes += stepped.walked_nodes;
                 for k in &stepped.photons {
                     self.photons = (self.photons.0 + 1, self.photons.1 + k * k);
                 }
@@ -364,6 +369,8 @@ pub fn probe_step(model: &Model, state: &State, tau: f64, seed: u64, trajectory:
         deviation: (0.0, 0.0),
         fast_account: (0.0, 0.0),
         least_intensity: f64::INFINITY,
+        walked_k2: [0.0; 3],
+        walked_nodes: 0,
         work: 0.0,
         photons: (0, 0.0),
         steps: 0,
@@ -411,7 +418,7 @@ impl Trajectory {
                 (State { t: 0.0, r: self.start.r, kappa: self.start.kappa, psi, jumps: 0, log_norm: 0.0 }, (0, 0.0), 0)
             }
         };
-        Run { ctx, state, brownian, sums, readings: Vec::new(), deviation: (0.0, 0.0), fast_account: (0.0, 0.0), least_intensity: f64::INFINITY, work: 0.0, photons, steps, rows: Vec::new(), states: Vec::new(), tau, next_stop: 0, jump_power: None, budget: f64::INFINITY, over: false }
+        Run { ctx, state, brownian, sums, readings: Vec::new(), deviation: (0.0, 0.0), fast_account: (0.0, 0.0), least_intensity: f64::INFINITY, walked_k2: [0.0; 3], walked_nodes: 0, work: 0.0, photons, steps, rows: Vec::new(), states: Vec::new(), tau, next_stop: 0, jump_power: None, budget: f64::INFINITY, over: false }
     }
 
     /// The run to the end at the constant step τ, reading at `stops` (spec §9). Precondition: τ inside the stability
@@ -468,6 +475,8 @@ impl Trajectory {
             photon_k2: run.photons.1,
             fast_account: run.fast_account,
             least_intensity: run.least_intensity,
+            walked_k2: run.walked_k2,
+            walked_nodes: run.walked_nodes,
         }
     }
 
