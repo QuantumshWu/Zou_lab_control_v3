@@ -143,10 +143,15 @@ impl Cell {
         }
         let (out, w) = self.w.apply(&xh);
         work += w;
+        (out, self.rounding(a, b), work)
+    }
+
+    /// The rounding of a stretch a → b relative to the state (spec §9.5): κ₂(W)·u·(1 + |b − a|·spread Re λ), u the
+    /// unit round-off at the cell's dimension. Work: k comparisons.
+    pub(crate) fn rounding(&self, a: f64, b: f64) -> f64 {
         let re = self.lambda.iter().map(|l| l.re);
         let spread = re.clone().fold(f64::NEG_INFINITY, f64::max) - re.fold(f64::INFINITY, f64::min);
-        let round = self.kappa2 * rounding(k) * (1.0 + (b - a).abs() * spread.max(0.0));
-        (out, round, work)
+        self.kappa2 * rounding(self.dim()) * (1.0 + (b - a).abs() * spread.max(0.0))
     }
 
     /// The stretch's map a → b (k × k): `advance` on the unit vectors. Work: k advances, counted.
