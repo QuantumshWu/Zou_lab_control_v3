@@ -85,7 +85,7 @@ impl Toy {
     fn new() -> Toy {
         let b = Mat { rows: 2, cols: 2, data: vec![c(-3.0, -0.5), c(0.4, 0.0), c(0.4, 0.0), c(-5.0, -0.3)] };
         let s = Mat { rows: 2, cols: 2, data: vec![c(-1.0, 0.0), c(0.2, 0.0), c(0.2, 0.0), c(-0.6, 0.0)] };
-        let seg = Segment { block: 0, z0: 0.0, column_offset: 0.0, rows: 1, cols: 1, hermitian_half: false, class: ElementClass::Generator, leg_row_norms: vec![1.0] };
+        let seg = Segment { block: 0, columns: vec![(0.0, 0.0)], column_offset: 0.0, rows: 1, cols: 1, hermitian_half: false, class: ElementClass::Generator, leg_row_norms: vec![1.0] };
         let h = std::f64::consts::FRAC_1_SQRT_2;
         let legs = (Mat { rows: 1, cols: 2, data: vec![C64::real(h); 2] }, Mat { rows: 2, cols: 1, data: vec![C64::real(h); 2] });
         Toy { blocks: vec![Affine { b, s }], segments: vec![seg], legs }
@@ -94,8 +94,8 @@ impl Toy {
     fn exact(&self, s: f64, j: usize) -> C64 {
         let blk = &self.blocks[0];
         let mut a = Mat { rows: 2, cols: 2, data: (0..4).map(|k| -(blk.b.data[k] + blk.s.data[k] * s)).collect() };
-        a.data[0] += C64::real(self.segments[0].z0);
-        a.data[3] += C64::real(self.segments[0].z0);
+        a.data[0] += C64::real(self.segments[0].z(0, s));
+        a.data[3] += C64::real(self.segments[0].z(0, s));
         let (lu, _) = Lu::factor(&a).unwrap();
         let h = std::f64::consts::FRAC_1_SQRT_2;
         let mut v = Mat { rows: 2, cols: 1, data: vec![C64::real(h), C64::real(h)] };
@@ -115,7 +115,7 @@ impl Tabled for Toy {
         &self.segments
     }
     fn fixed_at(&self, s: f64, terms: usize) -> Result<(Fixed, Work), String> {
-        Ok((Fixed { terms, matrices: vec![(0..terms).map(|j| vec![self.exact(s, j)]).collect()] }, Work(1.0)))
+        Ok((Fixed { terms, matrices: vec![(0..terms).map(|j| vec![self.exact(s, j)]).collect()], slopes: vec![vec![vec![C64::ZERO]; terms]] }, Work(1.0)))
     }
     fn point(&self, r: &Vec3, kappa: &Vec3, _t: f64) -> Result<(ToyPoint, Work), String> {
         let s = (-(r[0] * r[0] + r[1] * r[1]) / 4.0).exp();
@@ -267,3 +267,4 @@ fn tables_bernstein_holds_a_resolvent() {
         assert!(spacing(m) > 0.0);
     }
 }
+

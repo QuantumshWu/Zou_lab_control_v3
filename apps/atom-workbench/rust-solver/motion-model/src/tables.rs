@@ -85,10 +85,11 @@ impl ElementClass {
 pub(crate) struct Segment {
     /// The folded block it runs through (an index into `Tabled::blocks`).
     pub block: usize,
-    /// z₀ (rad/µs): the column energy E_a + f_c at rest; the resolvent R(z₀, s) = (z₀ − G₀(s))⁻¹.
-    pub z0: f64,
-    /// |ΔE| (rad/µs): the bound of the columns' energy offsets from z₀ (booked as a constant, spec §2.2), entering
-    /// x = r_p·(‖ΔG‖ + |ΔE|) (spec §3).
+    /// Per column (c₀, c₁) (rad/µs): its z₀(s) = c₀ + c₁·s = E_a(s) + f₀ exactly, the resolvent
+    /// R(z₀(s), s) = (z₀(s) − G₀(s))⁻¹ (the prototype's z₀ = E_a(s) + f₀).
+    pub columns: Vec<(f64, f64)>,
+    /// |ΔE| (rad/µs): the bound of the columns' energies at a point less the table's (the other forms' change),
+    /// entering x = r_p·(‖ΔG‖ + |ΔE|) (spec §3).
     pub column_offset: f64,
     /// The fixed matrix's shape: rows (the left legs' outputs) × cols (the right legs' columns); its elements flat,
     /// row-major, `rows·cols` per J.
@@ -118,6 +119,16 @@ pub(crate) struct Fixed {
     pub terms: usize,
     /// `matrices[segment][J]`.
     pub matrices: Vec<Vec<Vec<C64>>>,
+    /// `slopes[segment][J]`: d/ds of `matrices[segment][J]` (the columns' z₀(s) moving in), same layout; empty for a lift
+    /// segment.
+    pub slopes: Vec<Vec<Vec<C64>>>,
+}
+
+impl Segment {
+    /// Column `col`'s z₀ at s.
+    pub(crate) fn z(&self, col: usize, s: f64) -> f64 {
+        self.columns[col].0 + self.columns[col].1 * s
+    }
 }
 
 /// Where a contraction reads its fixed matrices: the exact ones at the point's s (`Fixed`) or the tables'
@@ -128,6 +139,8 @@ pub(crate) trait FixedSource {
     /// Segment `segment`'s fixed matrix of order J (flat, row-major), at the node's s. Work: none counted (the source
     /// was counted when it was made or evaluated).
     fn matrix(&self, segment: usize, j: usize) -> &[C64];
+    /// Its slope in s, d/ds of `matrix(segment, j)` at the node's s (the tables': their interpolants' own slope).
+    fn slope(&self, segment: usize, j: usize) -> &[C64];
 }
 
 impl FixedSource for Fixed {
@@ -136,6 +149,9 @@ impl FixedSource for Fixed {
     }
     fn matrix(&self, segment: usize, j: usize) -> &[C64] {
         &self.matrices[segment][j]
+    }
+    fn slope(&self, segment: usize, j: usize) -> &[C64] {
+        &self.slopes[segment][j]
     }
 }
 
@@ -499,16 +515,35 @@ pub(crate) fn largest_resolvent(blocks: &[Affine], segments: &[Segment], s: f64)
     let mut seen: Vec<(usize, u64)> = Vec::new();
     let (mut most, mut work) = (0.0_f64, Work(0.0));
     for seg in segments {
-        let key = (seg.block, seg.z0.to_bits());
-        if seen.contains(&key) {
-            continue;
+        for col in 0..seg.columns.len() {
+            let z = seg.z(col, s);
+            let key = (seg.block, z.to_bits());
+            if seen.contains(&key) {
+                continue;
+            }
+            seen.push(key);
+            let (norm, w) = resolvent_norm(&blocks[seg.block], z, s)?;
+            work += w;
+            most = most.max(norm);
         }
-        seen.push(key);
-        let (norm, w) = resolvent_norm(&blocks[seg.block], seg.z0, s)?;
-        work += w;
-        most = most.max(norm);
     }
     Ok((most, work))
+}
+
+/// The slope in s of a Chebyshev interpolant, d/ds Σ_k c_k T_k(u), u = (2s − a − b)/(b − a): Σ_k k·c_k·U_{k−1}(u)
+/// times 2/(b − a) (the interpolant's own slope, the prototype's P′; its bound is the entry's slope bound E′). Work:
+/// about 4 per coefficient, counted by the caller.
+pub(crate) fn chebyshev_slope(ch: &Chebyshev, s: f64) -> f64 {
+    let u = (2.0 * s - ch.a - ch.b) / (ch.b - ch.a);
+    let (mut previous, mut current) = (0.0_f64, 1.0_f64); // U_{−1} = 0, U_0 = 1
+    let mut sum = 0.0;
+    for (k, &c) in ch.coefficients.iter().enumerate().skip(1) {
+        sum += k as f64 * c * current;
+        let next = 2.0 * u * current - previous;
+        previous = current;
+        current = next;
+    }
+    sum * 2.0 / (ch.b - ch.a)
 }
 
 #[cfg(test)]

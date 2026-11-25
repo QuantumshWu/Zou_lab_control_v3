@@ -61,7 +61,7 @@ pub(crate) use slots::Slots;
 
 use crate::node::{Class, Node};
 use crate::structure::{Retained, Structure};
-use crate::tables::{Affine, ClassScale, Fixed, FixedSource, ReachColumn, Residual, Segment, Tabled, Terms};
+use crate::tables::{Affine, ClassInterpolation, ClassScale, Fixed, FixedSource, ReachColumn, Residual, Segment, Tabled, Terms};
 use motion_atom::{Atom, Depths, Floquet, Scene, GROUND, STATES};
 use motion_core::units::UNIT_ROUNDOFF;
 use motion_core::{Mat, Vec3, Work, C64};
@@ -329,13 +329,18 @@ impl Rs {
             j += 1;
         }
         let terms = Terms { rate: j, friction: j + 1 };
-        let (fixed, w) = self.plan.fixed_from(&self.legs, &spectra, s, Some(&shift), terms.friction);
-        work += w;
-        // The folded blocks' own position dependence beyond s, ∂_iΔG and ∂_iΔE, in the eigenbases.
+        // The folded blocks' own position dependence beyond s, ∂_iΔG and ∂_iΔE, in the eigenbases; an axis whose ∂ΔG is
+        // one scalar on every state cancels its ∂ΔE exactly and is left out.
         let (dg, w) = self.legs.delta_g_gradient(&point);
         work += w;
-        let mut inner: Vec<Fixed> = Vec::with_capacity(3);
+        let mut inner: Vec<(Vec<Mat>, Vec<f64>)> = Vec::with_capacity(3);
         for d in &dg {
+            let c = d[(0, 0)];
+            let scalar = (0..STATES).all(|i| (0..STATES).all(|j| d[(i, j)] == if i == j { c } else { C64::ZERO }));
+            if scalar {
+                inner.push((Vec::new(), Vec::new()));
+                continue;
+            }
             let mut hats = Vec::with_capacity(spectra.len());
             for (blk, (sp, _)) in self.plan.blocks.iter().zip(&spectra) {
                 let (a, _) = dense::sub(d, &blk.states, &blk.states);
@@ -344,13 +349,13 @@ impl Rs {
                 work += w1 + w2;
                 hats.push(hat);
             }
-            let offset: Vec<f64> = (0..STATES).map(|x| d[(x, x)].re).collect();
-            let (f, w) = self.plan.fixed_inner(&self.legs, &spectra, s, &shift, &hats, &offset, terms.friction);
-            work += w;
-            inner.push(f);
+            inner.push((hats, (0..STATES).map(|x| d[(x, x)].re).collect()));
         }
-        let inner: [Fixed; 3] = inner.try_into().map_err(|_| "three axes")?;
-        let mut node = self.contract_with(&point, &fixed, terms, Some(&inner))?;
+        let inner: [(Vec<Mat>, Vec<f64>); 3] = inner.try_into().map_err(|_| "three axes")?;
+        // Values, slopes and the inner terms in one pass over the columns.
+        let (exact, w) = self.plan.fixed_general(&self.legs, &spectra, s, Some(&shift), Some(&inner), terms.friction);
+        work += w;
+        let mut node = self.contract_with(&point, &exact.fixed, terms, Some(&exact.inner))?;
         node.work += work;
         let total = node.work;
         Ok((node, total))
@@ -399,6 +404,31 @@ impl Tabled for Rs {
     }
     fn reach_columns(&self) -> (Vec<ReachColumn>, usize) {
         self.columns_of_reach()
+    }
+    fn legs(&self, segment: usize) -> Option<(&Mat, &Mat)> {
+        let src = &self.plan.sources[segment];
+        Some((&src.left, &src.right_columns))
+    }
+    fn interpolated(&self, point: &Point, bounds: &[Vec<[f64; 2]>], terms: Terms) -> Option<(Vec<ClassInterpolation>, Work)> {
+        Some(self.class_interpolations(point, bounds, terms))
+    }
+    fn dropped(&self) -> f64 {
+        // The segments are the pair products of the physical rank: the legs are the irreducible operators (a carrier's
+        // dipole components, the emission axes, the forms' components), no span is cut (PLAN_FINAL l.43).
+        0.0
+    }
+    fn directions(&self) -> Vec<Vec3> {
+        self.tweezer
+            .scene
+            .light()
+            .field
+            .beams()
+            .iter()
+            .map(|b| {
+                let norm = (b.direction[0].powi(2) + b.direction[1].powi(2) + b.direction[2].powi(2)).sqrt();
+                b.direction.map(|x| x / norm)
+            })
+            .collect()
     }
 }
 

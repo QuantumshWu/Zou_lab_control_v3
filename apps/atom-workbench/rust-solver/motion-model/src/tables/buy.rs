@@ -30,7 +30,7 @@
 //! None (no tables) where no pair has a finite W or the fold gives no legs.
 
 use super::lay::{self, bounded_least, lay, Bounded, Ctx, Unbounded};
-use super::{base, most, s2, tail, weight, ClassInterpolation, ClassScale, ElementClass, Fixed, Piece, Plan, Reach, TableRecord, Tabled, Terms, CANDIDATE_TERMS};
+use super::{base, chebyshev_slope, most, s2, tail, weight, ClassInterpolation, ClassScale, ElementClass, Fixed, Piece, Plan, Reach, TableRecord, Tabled, Terms, CANDIDATE_TERMS};
 use crate::node::{Deviation, Node};
 use motion_core::units::rounding;
 use motion_core::{Vec3, Work, C64};
@@ -151,20 +151,23 @@ fn read<T: Tabled>(t: &T, laid: View, r: &Vec3, kappa: &Vec3, time: f64, rule: R
         return None;
     }
     work += Work(6.0 * fit.samples.len() as f64);
-    let mut fixed = Fixed { terms: laid.held, matrices: Vec::with_capacity(fit.interpolants.len()) };
+    let mut fixed = Fixed { terms: laid.held, matrices: Vec::with_capacity(fit.interpolants.len()), slopes: Vec::with_capacity(fit.interpolants.len()) };
     for orders in &fit.interpolants {
-        let mut by_j = Vec::with_capacity(orders.len());
+        let (mut by_j, mut slopes_j) = (Vec::with_capacity(orders.len()), Vec::with_capacity(orders.len()));
         for elements in orders {
-            let mut values = Vec::with_capacity(elements.len());
+            let (mut values, mut slopes) = (Vec::with_capacity(elements.len()), Vec::with_capacity(elements.len()));
             for (re, im) in elements {
                 let (x, w1) = re.eval(s);
                 let (y, w2) = im.eval(s);
-                work += w1 + w2;
+                work += w1 + w2 + Work(4.0 * (re.coefficients.len() + im.coefficients.len()) as f64);
                 values.push(C64::new(x, y));
+                slopes.push(C64::new(chebyshev_slope(re, s), chebyshev_slope(im, s)));
             }
             by_j.push(values);
+            slopes_j.push(slopes);
         }
         fixed.matrices.push(by_j);
+        fixed.slopes.push(slopes_j);
     }
     let (scales, w) = t.scales(&point, &fixed);
     work += w;
@@ -215,10 +218,12 @@ fn terms_for<T: Tabled>(t: &T, laid: View, kappa: &Vec3, share: [f64; 2], work: 
     if !(rho < 1.0) || !(share[0] > 0.0 && share[1] > 0.0) {
         return None;
     }
-    let mut fixed = Fixed { terms: 1, matrices: Vec::with_capacity(fit.interpolants.len()) };
+    let mut fixed = Fixed { terms: 1, matrices: Vec::with_capacity(fit.interpolants.len()), slopes: Vec::with_capacity(fit.interpolants.len()) };
     for orders in &fit.interpolants {
         let values = orders[0].iter().map(|(re, im)| C64::new(re.eval(s).0, im.eval(s).0)).collect();
+        let slopes = orders[0].iter().map(|(re, im)| C64::new(chebyshev_slope(re, s), chebyshev_slope(im, s))).collect();
         fixed.matrices.push(vec![values]);
+        fixed.slopes.push(vec![slopes]);
     }
     let (scales, w) = t.scales(&point, &fixed);
     *work += w;
