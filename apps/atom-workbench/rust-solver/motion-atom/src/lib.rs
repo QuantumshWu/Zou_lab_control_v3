@@ -4,9 +4,6 @@
 //!
 //! The public surface is what is re-exported here (`03_engineering.md` §1).
 
-// Skeleton: the bodies are `todo!()`; remove this line when the crate is implemented.
-#![allow(dead_code, unused_variables)]
-
 mod atom;
 mod field;
 mod request;
@@ -18,4 +15,4 @@ pub mod testing;
 pub use atom::{photon_weight, Atom, Cluster, Symmetry};
 pub use field::{Amplitude, Field, FieldValue, Light};
 pub use request::{Beam, Level, Manifold, OutsideForm, Request, Transition, GROUND, STATES};
-pub use scene::{Coupling, Depths, Loss, Quadratic, Scene, Trap};
+pub use scene::{Coupling, Depths, Floquet, Loss, Quadratic, Scene, Trap};
