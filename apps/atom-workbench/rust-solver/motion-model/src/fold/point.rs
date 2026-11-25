@@ -418,7 +418,8 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
             work += Work(COMPLEX * ((1 + g_soa.len()) * d * d * nm) as f64);
             stage(9, &mut clock, work, &mut last);
             // YY (5 kinds × d × cols), summed over the members: y; D∘(Ŝy − e y); D∘(W∂_i x) + D∘(Ĝ_i y − ∂_iΔE y).
-            let mut yy: Vec<(Vec<f64>, Vec<f64>)> = (0..5).map(|_| (vec![0.0; d * cols], vec![0.0; d * cols])).collect();
+            // The five kinds side by side on each row (d × 5·cols): one leg product per (table, k′) for all of them.
+            let mut yy: (Vec<f64>, Vec<f64>) = (vec![0.0; d * 5 * cols], vec![0.0; d * 5 * cols]);
             for i in 0..d {
                 for ai in 0..cols {
                     let mut acc = [C64::ZERO; 5];
@@ -438,8 +439,8 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
                         }
                     }
                     for (kind, x) in acc.iter().enumerate() {
-                        yy[kind].0[i * cols + ai] = x.re;
-                        yy[kind].1[i * cols + ai] = x.im;
+                        yy.0[i * 5 * cols + kind * cols + ai] = x.re;
+                        yy.1[i * 5 * cols + kind * cols + ai] = x.im;
                     }
                 }
             }
@@ -469,14 +470,13 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
                 };
                 let rows = t.rows as usize;
                 for (kp, l) in legs.iter().enumerate() {
-                    fr.resize_with(5, || (Vec::new(), Vec::new()));
-                    for (kind, out) in fr.iter_mut().enumerate() {
-                        out.0.clear();
-                        out.0.resize(rows * cols, 0.0);
-                        out.1.clear();
-                        out.1.resize(rows * cols, 0.0);
-                        cgemm(l, (&yy[kind].0, &yy[kind].1), out, rows, d, cols);
-                    }
+                    fr.resize_with(1, || (Vec::new(), Vec::new()));
+                    let out = &mut fr[0];
+                    out.0.clear();
+                    out.0.resize(rows * 5 * cols, 0.0);
+                    out.1.clear();
+                    out.1.resize(rows * 5 * cols, 0.0);
+                    cgemm(l, (&yy.0, &yy.1), out, rows, d, 5 * cols);
                     work += Work(COMPLEX * (5 * rows * d * cols) as f64);
                     stage(11, &mut clock, work, &mut last);
                     if t.target == TableTarget::Jump {
@@ -498,14 +498,15 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
                     for b in 0..rows {
                         for ai in 0..cols {
                             let e = t.offset as usize + b * cols + ai;
-                            let at = b * cols + ai;
-                            buf.f[si][base + e] = fr[0].0[at];
-                            buf.f[si][base + padded + e] = fr[0].1[at];
-                            buf.fs[si][base + e] = fr[1].0[at];
-                            buf.fs[si][base + padded + e] = fr[1].1[at];
+                            let at = b * 5 * cols + ai;
+                            let o = &fr[0];
+                            buf.f[si][base + e] = o.0[at];
+                            buf.f[si][base + padded + e] = o.1[at];
+                            buf.fs[si][base + e] = o.0[at + cols];
+                            buf.fs[si][base + padded + e] = o.1[at + cols];
                             for a in 0..3 {
-                                buf.fi[si][a][base + e] = fr[2 + a].0[at];
-                                buf.fi[si][a][base + padded + e] = fr[2 + a].1[at];
+                                buf.fi[si][a][base + e] = o.0[at + (2 + a) * cols];
+                                buf.fi[si][a][base + padded + e] = o.1[at + (2 + a) * cols];
                             }
                         }
                     }
