@@ -92,7 +92,6 @@ fn state_at_is_the_direct_run_s_state_bit_for_bit() {
 
 
 /// A native request of the old engine's reference folder (`motion/refs/requests`), read as the old stepcost reads it.
-#[cfg(feature = "prof")]
 fn native(file: &str) -> motion_atom::Request {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../motion/refs/requests").join(file);
     let mut line: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
@@ -358,6 +357,31 @@ fn profile_pgc3d_step() {
     let first = timed(&model, "point folds");
     model.buy(&first.walked).unwrap();
     timed(&model, "tables");
+}
+
+/// PGC3D's all-ground model per step on the tables, with or without the `prof` feature: the same 446-step trajectory
+/// as `profile_pgc3d_step`, run fifteen times, the least time a step (the two builds' difference is the sections' cost).
+#[test]
+#[ignore = "timing: run by name, with and without --features prof"]
+fn time_pgc3d_step() {
+    let request = native("PGC3D_1ms.json");
+    let atom = Arc::new(Atom::of(&request).unwrap().0);
+    let scene = Arc::new(Scene::of(&request, &atom).unwrap().0);
+    let tweezer = Arc::new(Tweezer::of(scene.clone(), atom.clone()).unwrap().0);
+    let g = (0..GROUND).max_by(|&a, &b| request.initial_density[(a, a)].re.total_cmp(&request.initial_density[(b, b)].re)).unwrap();
+    let (mut model, _) = Model::build(scene, atom, tweezer, Retained { states: (0..GROUND).collect() }, None, 210.0, &|_, _| 0.0).unwrap();
+    let tau = 0.4741346189956611;
+    let end = 446.0 * tau;
+    let trajectory = Trajectory { start: Start { trajectory: 3, state: g, r: [0.05, 0.0, 0.0], kappa: [1.0, -1.0, 0.5] }, seed: 1, lattice: 2.0 * tau, end, spacing: 1.0 };
+    let first = trajectory.run(&model, tau, &[end], &Reads::default());
+    model.buy(&first.walked).unwrap();
+    let mut least = f64::INFINITY;
+    for _ in 0..15 {
+        let t = std::time::Instant::now();
+        let outcome = trajectory.run(&model, tau, &[end], &Reads::default());
+        least = least.min(t.elapsed().as_secs_f64() / outcome.steps as f64);
+    }
+    eprintln!("tables, prof {}: least {:.1} µs a step over fifteen runs", cfg!(feature = "prof"), least * 1e6);
 }
 
 #[test]

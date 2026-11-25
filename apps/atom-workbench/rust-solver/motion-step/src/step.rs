@@ -315,7 +315,7 @@ impl Step {
     /// point, the decomposition, a state that is no number); `Failed` where the model gives no number. On success the
     /// state is the step's end, or the lost jump's moment, or unchanged when unresolved. Work: the parts' counted work.
     pub(crate) fn attempt(&self, ctx: &Context, state: &mut State, brownian: &mut Brownian, stops: &[f64]) -> Result<Stepped, StepError> {
-        let _pstep = crate::prof::section("step (total)");
+        let _pstep = crate::prof::section(crate::prof::Id::Step);
         let (tau, model, hm) = (self.tau, ctx.model, ctx.hbar_over_mass);
         let (half, t0) = (0.5 * tau, state.t);
         let tm = t0 + half;
@@ -327,7 +327,7 @@ impl Step {
         let (r_start, kappa_start) = (state.r, state.kappa);
         let mut work = 0.0;
         // A: the reference and the half flow.
-        let _pr = crate::prof::section("reference");
+        let _pr = crate::prof::section(crate::prof::Id::Reference);
         let (reference, (rh, kh), w) = Reference::at(&|p| ctx.potential(p), &state.r, &state.kappa, half, hm).map_err(|(e, spent)| refuse(e, spent.0))?;
         work += w.0;
         drop(_pr);
@@ -379,7 +379,7 @@ impl Step {
         let phases = |s: f64| -> Vec<C64> { (0..slots).map(|k| at_middle[k] * C64::cis(-nu[k] * tau * s)).collect() };
         // The domain, on the start state at the middle.
         let hazard = |x: &[C64], s: f64| -> f64 {
-            let _ph = crate::prof::section("hazard");
+            let _ph = crate::prof::section(crate::prof::Id::Hazard);
             let (l, ph) = (lag(s), phases(s));
             let norm: f64 = x.iter().map(|c| c.norm_sqr()).sum();
             let mut h = 0.0;
@@ -515,13 +515,15 @@ impl Step {
                 work += w.0;
                 let mut found = None;
                 let mut end = hi;
-                let _pq = crate::prof::section("quadrature: panels (states, sums, law)");
+                let _pq = crate::prof::section(crate::prof::Id::Panels);
                 let mut from = s_a;
                 if crossed > log_threshold {
                     // The cut by cost (`cut::choose`): the groups' rule where it is exact and pays, else the flat one.
                     let flat = cut::flat_points(bandwidth, (hi - s_a) * tau, DEGREE);
                     let pair_work = COMPLEX * (2 + 2 * slots * nodes.len()) as f64 * (n * n) as f64;
+                    let _pcc = crate::prof::section(crate::prof::Id::CutChoose);
                     let (chosen, w) = cut::choose(&picture, &skip, hi, &amplitudes, &bound, (flat, bandwidth), point_work, pair_work, DEGREE);
+                    drop(_pcc);
                     work += w.0;
                     let (panels, w) = lay(s_a, hi, tau, bandwidth, DEGREE, point_work);
                     work += w.0;
@@ -558,7 +560,7 @@ impl Step {
                                 k += m;
                             }
                             Some(c) => {
-                                let _pc = crate::prof::section("quadrature: cut panels");
+                                let _pc = crate::prof::section(crate::prof::Id::CutPanels);
                                 let (centre, h) = (0.5 * (start + panel_end), 0.5 * (panel_end - start));
                                 let rule = motion_core::gauss_legendre(c.points);
                                 // Per (g, q, slot) the phase's weights on the panel's nodes.
@@ -622,7 +624,7 @@ impl Step {
                         }
                         // Edge 1: the root in this panel, by Newton back from its end.
                         let (start, at) = (law_a, from);
-                        let _pj = crate::prof::section("jump: search");
+                        let _pj = crate::prof::section(crate::prof::Id::JumpSearch);
                         let (root, w) = find(at, panel_end, log_threshold, &mut |u| law_from(at, start, u), &mut |_| (f64::NEG_INFINITY, Work(0.0)));
                         drop(_pj);
                         work += w.0;
@@ -634,7 +636,7 @@ impl Step {
                         break;
                     }
                 } else {
-                    let _pj = crate::prof::section("jump: search");
+                    let _pj = crate::prof::section(crate::prof::Id::JumpSearch);
                     let (root, w) = find(s_a, hi, log_threshold, &mut |u| law_from(s_a, law_a, u), &mut |u| log_norm(u));
                     drop(_pj);
                     work += w.0;
@@ -697,7 +699,7 @@ impl Step {
                     Some(j) => {
                         let (channels, w) = channels_at(&nodes, &lag(j.u), &phases(j.u), model.split());
                         work += w.0;
-                        let _pe = crate::prof::section("jump: photon");
+                        let _pe = crate::prof::section(crate::prof::Id::JumpPhoton);
                         let (photon, w) = emit(&channels, model.classes(), model.atom().lab_map(), &x_end, &mut stream).map_err(StepError::Failed)?;
                         drop(_pe);
                         work += w.0;
@@ -741,7 +743,7 @@ impl Step {
             }
         }
         // The kick at r_h.
-        let _pk = crate::prof::section("kick");
+        let _pk = crate::prof::section(crate::prof::Id::Kick);
         let (dk, w) = kick(&sums, &|i, k, j| nodes[j].gradient(i, k), &reference_gradient, tau);
         drop(_pk);
         work += w.0;
@@ -764,7 +766,7 @@ impl Step {
             let ((fm, w0), (f0, w1), (fp, w2)) = (own(minus, times[0])?, own(&mid, times[1])?, own(plus, times[2])?);
             work += w0.0 + w1.0 + w2.0;
             let beat = nu.iter().map(|v| v.abs()).fold(0.0, f64::max);
-            let _pk = crate::prof::section("kf (total)");
+            let _pk = crate::prof::section(crate::prof::Id::KfTotal);
             let slope: [Mat; 3] = std::array::from_fn(|a| Mat { rows: n, cols: n, data: fp[a].data.iter().zip(&fm[a].data).map(|(p, m)| (*p - *m).scale(1.0 / tau)).collect() });
             work += 6.0 * (n * n) as f64;
             let (k, account, w) = fast_noise_on_step(&mid, &ctx.blocks, tm, &f0, &slope, v, beat).map_err(StepError::Failed)?;
@@ -777,7 +779,7 @@ impl Step {
         work += w.0;
         let (lambda, w) = factor(&rate, scale, 4 * n + 13);
         work += w.0;
-        let _pb = crate::prof::section("brownian");
+        let _pb = crate::prof::section(crate::prof::Id::Brownian);
         let (dw, dz, w) = brownian.increment(t0, t0 + tau);
         work += w.0;
         drop(_pb);
@@ -829,6 +831,6 @@ fn deviation(nodes: &[&Node], tau: f64) -> (f64, f64) {
 
 /// A model node, timed under the `prof` feature.
 fn node_at(model: &Model, r: &Vec3, kappa: &Vec3, t: f64, making: Making) -> Result<NodeRef, String> {
-    let _p = crate::prof::section("node");
+    let _p = crate::prof::section(crate::prof::Id::Node);
     model.node(*r, *kappa, t, making)
 }
