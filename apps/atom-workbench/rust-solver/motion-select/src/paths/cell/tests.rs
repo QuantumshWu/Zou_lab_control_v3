@@ -27,16 +27,34 @@ fn tangent_is_unimodular_and_harmonic() {
 }
 
 #[test]
-fn magnus_kernel_is_continuous_across_its_switch() {
-    // h(z) by the series at |z| ≤ 1 and the closed form beyond agree at the switch to round-off.
-    for &z in &[C64::new(1.0, 0.0), C64::new(0.6, 0.8), C64::new(0.0, 1.0)] {
-        let inside = h(z.scale(1.0 - 1e-12));
-        let beyond = h(z.scale(1.0 + 1e-12));
-        assert!((inside - beyond).abs() < 1e-10, "{inside:?} {beyond:?}");
+fn the_carried_kernel_is_continuous_and_small_at_the_origin() {
+    // κ(w) by the series at |w| ≤ 1 and the closed form beyond agree at the switch to round-off.
+    for &w in &[C64::new(-1.0, 0.0), C64::new(-0.6, 0.8), C64::new(0.0, 1.0)] {
+        let inside = kappa(w.scale(1.0 - 1e-12));
+        let beyond = kappa(w.scale(1.0 + 1e-12));
+        assert!((inside - beyond).abs() < 1e-12, "{inside:?} {beyond:?}");
     }
-    // h(z) ≈ 2z/3 for small z.
-    let z = C64::new(1e-3, 2e-3);
-    assert!((h(z) - z.scale(2.0 / 3.0)).abs() < 1e-8);
+    // κ(w) ≈ w/12 for small w.
+    let w = C64::new(-1e-3, 2e-3);
+    // The next term is w²/24.
+    assert!((kappa(w) - w.scale(1.0 / 12.0)).abs() < 2.0 * w.norm_sqr() / 24.0);
+}
+
+#[test]
+fn a_stiff_cell_stays_bounded_and_converges() {
+    // Decays 0 and −2000/µs over a cell of 1 µs: the interaction picture's own term grows as e^{1000}, beyond the
+    // floating point; the cell's propagator is bounded and its sub-steps converge to one value.
+    let g = Mat { rows: 2, cols: 2, data: vec![C64::ZERO, C64::new(0.3, 0.0), C64::new(0.0, 0.0), C64::new(-2000.0, 5.0)] };
+    let gd = Mat { rows: 2, cols: 2, data: vec![C64::new(0.0, 0.1), C64::new(0.2, 0.0), C64::new(0.4, 0.0), C64::new(1.0, 0.0)] };
+    let (u1, _) = propagator(&g, &gd, 1.0, 1).unwrap();
+    assert!(u1.data.iter().all(|x| x.re.is_finite() && x.im.is_finite() && x.abs() < 10.0), "{u1:?}");
+    let (fine, _) = propagator(&g, &gd, 1.0, 2048).unwrap();
+    let err = |m: usize| {
+        let (u, _) = propagator(&g, &gd, 1.0, m).unwrap();
+        u.data.iter().zip(&fine.data).map(|(a, b)| (*a - *b).abs()).fold(0.0, f64::max)
+    };
+    let (e8, e16) = (err(8), err(16));
+    assert!(e16 < e8 / 3.0 && e16 < 1e-2, "{e8} {e16}");
 }
 
 #[test]

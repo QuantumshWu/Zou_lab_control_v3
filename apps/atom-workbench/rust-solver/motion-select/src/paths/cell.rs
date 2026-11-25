@@ -1,47 +1,60 @@
 //! The lattice step, one way for the slow block and the whole sector (spec `16_refold_paths.md` §9): over a cell of
 //! length c the generator is G(t) = G_m + (t − t_m)·Ġ about the cell's middle t_m. The frozen part G_m exactly by its
-//! eigen-decomposition G_m = V·diag(λ)·V⁻¹; the rest in the interaction picture about t_m by Magnus's first term,
-//! Ω̂_ij = (V⁻¹ĠV)_ij·g(λ_j − λ_i), g(a) = ∫_{−c/2}^{c/2} τe^{aτ}dτ elementwise in closed form; the cell's propagator
-//! U = V·e^{λc/2}·e^{Ω̂}·e^{λc/2}·V⁻¹. The sub-steps split the cell, each with its own middle; their number is read by
-//! h/2h (spec §11, e_steps).
+//! eigen-decomposition G_m = V·diag(λ)·V⁻¹; the rest, δ·Ġ, in its eigenbasis's interaction picture by Magnus's first
+//! term, the oscillatory integrals elementwise in closed form. The sub-steps split the cell, each with its own middle;
+//! their number is read by h/2h (spec §11, e_steps).
+//!
+//! **The cell's propagator** is taken to the first Magnus term's own order: U = V·(diag(e^{λc}) + Ê)·V⁻¹,
+//! Ê_ij = (V⁻¹ĠV)_ij·∫_{−c/2}^{c/2} τ·e^{λ_i(c/2 − τ) + λ_j(c/2 + τ)} dτ, the term Ω₁ carried between the two frozen
+//! halves. Written so, each element's integrand is e^{λ_i(c − s) + λ_j s}, s ∈ [0, c], bounded by the slower of the two
+//! decays: the factor e^{max(Re λ_i, Re λ_j)·c} is taken out and the rest κ(w) = ∫₀¹ (x − ½)e^{wx}dx has Re w ≤ 0. The
+//! exponential e^{Ω₁} of the interaction picture's own term is not formed: its elements grow as e^{|Re(λ_j − λ_i)|c/2}
+//! while U stays bounded, so in floating point it overflows, or loses e^{|Re Δλ|c/2} of its digits, wherever the slow
+//! block's decays spread over the cell (a long cell, or a stiff block) -- the R1_TWEEZER failure of 2026-11-25. The
+//! two differ by ½Ω₁² = O(c⁴Ġ²) a cell, beyond the scheme's second order; h/2h books it (e_steps).
 //!
 //! Also the path's tangent map on one lab axis (`17_select.md` §2.3): ẏ = (ħ/m)κ, κ̇ = −λy over a stretch of constant
 //! curvature λ = ∂²V_loss/∂y² (rad/µs/µm²), in closed form.
 
 use motion_core::units::UNIT_ROUNDOFF;
-use motion_core::{eig, expm_eig, Mat, Work, C64, ELEMENTARY};
+use motion_core::{eig, Mat, Work, C64, ELEMENTARY};
 
-/// h(z) = ∫_{−1}^{1} x e^{zx} dx = 2(z cosh z − sinh z)/z² (so g(a) = (c/2)²·h(ac/2)). The series Σ_{n odd}
-/// 2zⁿ/(n!(n + 2)) summed to round-off where |z| ≤ 1 (the closed form's cancellation is z²/3 of its terms there);
-/// the closed form beyond. Work: a few `ELEMENTARY` or the series' terms.
-fn h(z: C64) -> C64 {
-    let m = z.abs();
-    if m <= 1.0 {
-        let z2 = z * z;
-        let mut term = z; // zⁿ/n! at n = 1
+/// κ(w) = ∫₀¹ (x − ½)·e^{wx} dx = (e^w(w − 2) + w + 2)/(2w²), for Re w ≤ 0 (so |e^w| ≤ 1). The series
+/// Σ_{n≥1} wⁿ·n/(2·(n + 2)·(n + 1)·n!) summed to round-off where |w| ≤ 1 (the closed form's cancellation is w²/12 of
+/// its terms there); the closed form beyond. Work: a few `ELEMENTARY` or the series' terms.
+fn kappa(w: C64) -> C64 {
+    if w.abs() <= 1.0 {
         let mut sum = C64::ZERO;
+        let mut power = C64::ONE; // wⁿ/n!
         let mut n = 1.0;
         loop {
-            let add = term.scale(2.0 / (n + 2.0));
+            power = (power * w).scale(1.0 / n);
+            let add = power.scale(n / (2.0 * (n + 1.0) * (n + 2.0)));
             sum += add;
             if add.abs() <= UNIT_ROUNDOFF * sum.abs() {
                 return sum;
             }
-            term = term * z2;
-            term = term.scale(1.0 / ((n + 1.0) * (n + 2.0)));
-            n += 2.0;
+            n += 1.0;
         }
     }
-    let ep = z.exp();
-    let em = (-z).exp();
-    let cosh = (ep + em).scale(0.5);
-    let sinh = (ep - em).scale(0.5);
-    (z * cosh - sinh).scale(2.0) / (z * z)
+    let e = w.exp();
+    (e * (w - C64::real(2.0)) + w + C64::real(2.0)) / (w * w).scale(2.0)
+}
+
+/// ∫_{−c/2}^{c/2} τ·e^{a(c/2 − τ) + b(c/2 + τ)} dτ with the slower decay taken out: e^{bc}·(−c²κ((a − b)c)) where
+/// Re b ≥ Re a, e^{ac}·c²κ((b − a)c) otherwise; bounded by c²·e^{max(Re a, Re b)·c}. Work: `ELEMENTARY`s, a few.
+fn carried(a: C64, b: C64, c: f64) -> C64 {
+    if b.re >= a.re {
+        -(b.scale(c).exp() * kappa((a - b).scale(c))).scale(c * c)
+    } else {
+        (a.scale(c).exp() * kappa((b - a).scale(c))).scale(c * c)
+    }
 }
 
 /// The propagator of one cell [t_m − c/2, t_m + c/2] for G_m and Ġ (k × k each), by `substeps` equal sub-steps
-/// (spec §9). Guarantee: exact for Ġ = 0; Magnus's first term otherwise. Work: per sub-step one eigen-decomposition
-/// of G_m′ and one of Ω̂, the products, counted.
+/// (spec §9). Each sub-step: G_m′'s decomposition, U = V·(diag(e^{λc′}) + Ê)·V⁻¹ (module text). Guarantee: exact for
+/// Ġ = 0; Magnus's first term to its order otherwise; every element bounded by the cell's slowest decay, for any
+/// cell length. Work: per sub-step one eigen-decomposition, the products, counted.
 pub(crate) fn propagator(g_mid: &Mat, g_dot: &Mat, c: f64, substeps: usize) -> Result<(Mat, Work), String> {
     let k = g_mid.rows;
     let mut work = Work::default();
@@ -55,27 +68,15 @@ pub(crate) fn propagator(g_mid: &Mat, g_dot: &Mat, c: f64, substeps: usize) -> R
         let (e, w) = eig(&g).map_err(|e| format!("a cell's decomposition did not converge ({e:?})"))?;
         work += w;
         let (a, w1) = Mat::mul(&e.left, g_dot);
-        let (mut omega, w2) = Mat::mul(&a, &e.right);
+        let (mut m, w2) = Mat::mul(&a, &e.right);
         work += w1 + w2;
         for i in 0..k {
             for l in 0..k {
-                let z = (e.values[l] - e.values[i]).scale(0.5 * sub);
-                omega[(i, l)] = omega[(i, l)] * h(z).scale(0.25 * sub * sub);
+                m[(i, l)] = m[(i, l)] * carried(e.values[i], e.values[l], sub);
             }
+            m[(i, i)] += e.values[i].scale(sub).exp();
         }
         work += Work((k * k) as f64 * 2.0 * ELEMENTARY);
-        let (oe, w) = eig(&omega).map_err(|e| format!("a cell's Magnus term did not decompose ({e:?})"))?;
-        work += w;
-        let (mut m, w) = expm_eig(&oe, 1.0);
-        work += w;
-        // e^{λ sub/2} on both sides, in the eigenbasis.
-        let half: Vec<C64> = e.values.iter().map(|l| l.scale(0.5 * sub).exp()).collect();
-        for i in 0..k {
-            for l in 0..k {
-                m[(i, l)] = half[i] * m[(i, l)] * half[l];
-            }
-        }
-        work += Work(k as f64 * ELEMENTARY);
         let (vm, w1) = Mat::mul(&e.right, &m);
         let (step, w2) = Mat::mul(&vm, &e.left);
         let (next, w3) = Mat::mul(&step, &u);
