@@ -12,16 +12,28 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 /// What the model hands the purchase (crate-internal): its plan and layout, the kinematics, the beams' directions, the
-/// point maker (the fold's `Point::of`), the per-point truncation and member spread (`Tweezer::truncation`,
-/// `FoldPlan::member_spread`), the account's factor. The frame's −f(θ_s) is the plan's own.
+/// point maker (the fold's `Point::of`), the tweezer and the scene (the truncation and the members' spread,
+/// `inputs_at`), the account's factor. The frame's −f(θ_s) is the plan's own.
 pub(crate) struct ModelSide<'a> {
     pub fold: &'a FoldPlan,
     pub layout: &'a Arc<NodeLayout>,
     pub kinematics: &'a Kinematics,
     pub directions: Vec<Vec3>,
     pub point: &'a dyn Fn(Vec3, Vec3) -> Point,
-    pub inputs: &'a dyn Fn(&Point) -> ([f64; 2], f64),
+    pub tweezer: &'a crate::fold::Tweezer,
+    pub scene: &'a motion_atom::Scene,
     pub factor: &'a dyn Fn([f64; 2]) -> f64,
+}
+
+/// A node's extra inputs at a point (spec 12 §5.2, §5.10): the tweezer's truncation after the point's terms, absolute
+/// ([Δ_T, Δ_Λ] relative to T_0's and Λ_0's sizes, times those sizes; `Tweezer::truncation`), and the members' spread X,
+/// the largest over the jump elements (`FoldPlan::member_spread`).
+pub(crate) fn inputs_at(side: &ModelSide, point: &Point) -> ([f64; 2], f64) {
+    let (_, [t, l]) = side.tweezer.truncation(point.tweezer_terms as usize, point.tweezer_delta);
+    let (sizes_t, sizes_l) = side.tweezer.sizes();
+    let truncation = [t * sizes_t.first().copied().unwrap_or(0.0), l * sizes_l.first().copied().unwrap_or(0.0)];
+    let spread = (0..side.fold.jump_elements.len()).map(|e| side.fold.member_spread(side.scene, e, &point.kappa)).fold(0.0, f64::max);
+    (truncation, spread)
 }
 
 /// `Model::buy` (spec §2.4): the residuals, then C1–C12 on the scout's walk. `Ok(None)` is no tables (the model's nodes
@@ -40,7 +52,7 @@ pub(crate) fn buy_tables(side: &ModelSide, walked: &Walked) -> Result<(Option<Ar
         kappa_escape: side.kinematics.kappa_escape,
         directions: side.directions.clone(),
         point: side.point,
-        inputs: side.inputs,
+        inputs: &|p: &Point| inputs_at(side, p),
         factor: side.factor,
     };
     let (out, w) = buy(&pur)?;
@@ -54,7 +66,7 @@ pub(crate) fn buy_tables(side: &ModelSide, walked: &Walked) -> Result<(Option<Ar
 pub(crate) fn table_node(model: u64, side: &ModelSide, tables: &Tables, point: &Point, making: Making) -> Result<NodeRef, Refused> {
     let mut node = take_node(model, side.layout);
     node.start(point.r, point.kappa, point.t, making);
-    let (truncation, member_spread) = (side.inputs)(point);
+    let (truncation, member_spread) = inputs_at(side, point);
     let inputs = NodeInputs { truncation, member_spread };
     let rule = TermsRule::Share(tables.share);
     let made = with_buffers(model, |b| {

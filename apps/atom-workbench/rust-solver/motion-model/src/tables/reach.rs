@@ -143,11 +143,11 @@ pub(crate) fn reach_with<T: Tabled>(t: &T, kappa_escape: f64) -> Result<(Reach, 
 
 impl Reach {
     /// B7 (spec §3.5, 12 §0): the reach's boxes and the folded block amplitudes' elementwise bounds, on the kinematic
-    /// part and the folded blocks. `columns` are the fold's block columns (block, its K state's z and slope, the
-    /// coefficients' parts, |X|), `length` the amplitude order's length; the blocks' generators G₀(s) = B + s·S.
-    /// Guarantee: every bound holds on its box at every κ ≤ κ_esc·√s. Work: per box and column the LU, N and the
-    /// Neumann sweeps.
-    pub(crate) fn boxes(kinematics: &super::Kinematics, blocks: &[crate::fold::FoldBlock], columns: &[ReachColumn], length: usize) -> Result<(Reach, Work), String> {
+    /// part, the folded blocks (G₀(s) = B + s·S) and the fold's block columns (`FoldPlan::reach_columns`): per column
+    /// its z(s) = z0 + slope·s, δ_c = doppler·κ_esc·√s_hi + recoil, |ΔE| (drift), |ΔG| (wobble), |X| (x). The bounds of
+    /// column i lie at Σ_{i′<i} d_{i′} … in `IntensityBox::amplitude_bounds`, d its block's dimension. Guarantee: every
+    /// bound holds on its box at every κ ≤ κ_esc·√s. Work: per box and column the LU, N and the Neumann sweeps.
+    pub(crate) fn boxes(kinematics: &super::Kinematics, blocks: &[crate::fold::FoldBlock], columns: &[crate::fold::fold_plan::ReachColumn]) -> Result<(Reach, Work), String> {
         let affine: Vec<super::Affine> = blocks
             .iter()
             .map(|b| {
@@ -155,7 +155,26 @@ impl Reach {
                 super::Affine { b: Mat { rows: d, cols: d, data: b.b.clone() }, s: Mat { rows: d, cols: d, data: b.s.clone() } }
             })
             .collect();
-        boxes_of(&affine, columns, length, kinematics.kappa_escape)
+        let mut offset = 0usize;
+        let cols: Vec<ReachColumn> = columns
+            .iter()
+            .map(|c| {
+                let d = blocks[c.block as usize].states.len();
+                let col = ReachColumn {
+                    block: c.block as usize,
+                    offset,
+                    z: c.z0,
+                    energy_slope: c.slope,
+                    doppler: c.doppler,
+                    drift: c.drift + c.recoil,
+                    wobble: c.wobble.clone(),
+                    coupling: c.x.clone(),
+                };
+                offset += d;
+                col
+            })
+            .collect();
+        boxes_of(&affine, &cols, offset, kinematics.kappa_escape)
     }
 }
 
@@ -196,4 +215,37 @@ fn boxes_of(blocks: &[super::Affine], columns: &[ReachColumn], length: usize, ka
     }
     boxes.sort_by(|p, q| p.s_lo.total_cmp(&q.s_lo));
     Ok((Reach { kappa_escape, boxes }, work))
+}
+
+#[cfg(test)]
+mod boxes_tests {
+    use super::*;
+    use crate::fold::fold_plan::ReachColumn as FoldColumn;
+
+    /// `Reach::boxes` on the fold's column shape: the boxes cover [0, 1] and the bound holds |R(s)·X| on its box.
+    #[test]
+    fn reach_boxes_on_fold_columns() {
+        let p = super::super::fit::testing::plan();
+        let request = motion_atom::testing::scene("tweezer");
+        request.validate().unwrap();
+        let atom = motion_atom::Atom::of(&request).unwrap().0;
+        let scene = motion_atom::Scene::of(&request, &atom).unwrap().0;
+        let k = super::super::Kinematics::of(&scene, 1.0);
+        let col = FoldColumn { block: 0, sum: 0, column: 0, z0: 0.0, slope: 0.0, doppler: 0.0, recoil: 0.0, drift: 0.0, wobble: vec![0.0; 4], x: vec![1.0, 0.5] };
+        let (reach, _) = Reach::boxes(&k, &p.blocks, &[col]).unwrap();
+        assert_eq!(reach.boxes[0].s_lo, 0.0);
+        assert_eq!(reach.boxes.last().unwrap().s_hi, 1.0);
+        let blk = &p.blocks[0];
+        for b in &reach.boxes {
+            for i in 0..=4 {
+                let s = b.s_lo + (b.s_hi - b.s_lo) * i as f64 / 4.0;
+                let a = Mat { rows: 2, cols: 2, data: (0..4).map(|q| -(blk.b[q] + blk.s[q] * s)).collect() };
+                let (lu, _) = Lu::factor(&a).unwrap();
+                let (m, _) = lu.solve(&Mat { rows: 2, cols: 1, data: vec![C64::real(1.0), C64::real(0.5)] });
+                for r in 0..2 {
+                    assert!(m.data[r].abs() <= b.amplitude_bounds[r] * (1.0 + 1e-12), "s {s}");
+                }
+            }
+        }
+    }
 }

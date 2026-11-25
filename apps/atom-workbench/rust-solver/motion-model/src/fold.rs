@@ -51,7 +51,7 @@ mod bounds;
 mod contract;
 mod dense;
 mod draft;
-mod fold_plan;
+pub(crate) mod fold_plan;
 mod legs;
 mod plan;
 mod point;
