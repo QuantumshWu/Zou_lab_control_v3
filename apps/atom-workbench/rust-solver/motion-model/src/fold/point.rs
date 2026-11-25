@@ -661,7 +661,7 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
             if a == 0.0 || we == 0.0 {
                 continue;
             }
-            let spread = plan.member_spread(scene, e, &kappa);
+            let spread = plan.member_spread(e, &kappa);
             let eps = if spread < 1.0 { 1.5 * spread * (1.0 + spread).sqrt() } else { f64::INFINITY };
             if eps > 0.0 {
                 x_w = x_w.max(eps * we * a / most_l);

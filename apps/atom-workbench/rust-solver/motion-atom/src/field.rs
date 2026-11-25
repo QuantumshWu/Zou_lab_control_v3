@@ -68,7 +68,7 @@ impl Beam {
     }
 
     /// The beam's wave vector k·n (rad/µm).
-    pub(crate) fn wave_vector(&self) -> Vec3 {
+    pub fn wave_vector(&self) -> Vec3 {
         self.unit_direction().map(|x| x * self.wave_number)
     }
 
