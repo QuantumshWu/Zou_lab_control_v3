@@ -9,7 +9,6 @@ use crate::node::flat::{Making, Node};
 use crate::split::Split;
 use super::spectra::SpectralTables;
 use motion_core::Mat;
-use crate::tables::kernel::{sum_terms, KernelSource, Slopes, Term, ROWS};
 use motion_atom::Scene;
 use motion_core::{Vec3, Work, C64, COMPLEX, DIVISION};
 
@@ -20,12 +19,6 @@ pub struct FoldScratch {
     phi: Vec<Vec<(C64, [C64; 3])>>,
     /// ψ per amplitude family: [k·M + m] × (value, ∇).
     psi: Vec<Vec<(C64, [C64; 3])>>,
-    /// Per segment F and F^{(i)}: [re | im][padded] (one term: the legs summed at the point).
-    f: Vec<Vec<f64>>,
-    fi: Vec<[Vec<f64>; 3]>,
-    /// The kernel's sums, [10][padded] per segment.
-    sums: Vec<Vec<f64>>,
-    terms: Vec<Term>,
     /// The plan's fixed lookups, made on first use (the plan is the model's, fixed for the scratch's life).
     cache: Option<Cache>,
     /// The blocks the s table refused at a node (x ≥ 1, or the read failed), counted (as the table node's refusals).
@@ -44,6 +37,12 @@ struct Cache {
     residual: super::fold_plan::ResidualAtoms,
     /// Per amplitude sum its tables: [without the lift, with it].
     tables: Vec<[Vec<usize>; 2]>,
+    /// Per amplitude sum its family's atoms' entries on it: (atom, member, [(row in the block, column in the sum, x)]).
+    amplitude_entries: Vec<Vec<(u32, u16, Vec<(u16, u16, C64)>)>>,
+    /// Per jump element its members' set (an index into `member_sets`), and per set an element of it: the members'
+    /// moments made once per set at a node (`FoldPlan::member_moments`).
+    member_set: Vec<usize>,
+    member_sets: Vec<usize>,
 }
 
 impl Cache {
@@ -75,7 +74,41 @@ impl Cache {
             })
             .collect();
         let outside_norms = residual.blocks.iter().map(|b| residual.atoms.iter().copied().zip(b.iter().copied()).filter(|(_, n)| *n > 0.0).collect()).collect();
-        Cache { outside, diagonal, outside_norms, residual, tables }
+        let amplitude_entries = plan
+            .amplitudes
+            .iter()
+            .map(|z| {
+                let blk = &plan.blocks[z.block as usize];
+                let fam = &plan.families[z.family as usize];
+                fam.atoms
+                    .iter()
+                    .zip(&fam.member)
+                    .map(|(&a, &m)| {
+                        let entries = atoms[a as usize]
+                            .matrix
+                            .iter()
+                            .filter_map(|&(i, j, v)| {
+                                let row = blk.states.binary_search(&(i as usize)).ok()?;
+                                let col = z.columns.iter().position(|&c| plan.k[c as usize] == j as usize)?;
+                                Some((row as u16, col as u16, v))
+                            })
+                            .collect();
+                        (a, m, entries)
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut member_sets: Vec<usize> = Vec::new();
+        let member_set = (0..plan.jump_elements.len())
+            .map(|e| match member_sets.iter().position(|&r| plan.jump_elements[r].members == plan.jump_elements[e].members) {
+                Some(k) => k,
+                None => {
+                    member_sets.push(e);
+                    member_sets.len() - 1
+                }
+            })
+            .collect();
+        Cache { outside, diagonal, outside_norms, residual, tables, amplitude_entries, member_set, member_sets }
     }
 }
 
@@ -142,7 +175,7 @@ impl Point {
 #[cfg(test)]
 thread_local! {
     /// Per stage (N1–N2, N3, N4, N5, N6, N7) its time and work, the tests' profile.
-    pub(crate) static STAGES: std::cell::RefCell<[(f64, f64); 20]> = const { std::cell::RefCell::new([(0.0, 0.0); 20]) };
+    pub(crate) static STAGES: std::cell::RefCell<[(f64, f64); 24]> = const { std::cell::RefCell::new([(0.0, 0.0); 24]) };
 }
 #[cfg(test)]
 thread_local! {
@@ -231,25 +264,11 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
         change[ai] = (x, g);
     }
     let axes: Vec<usize> = (0..3).filter(|&i| outside.iter().any(|o| o.2[i] != C64::ZERO)).collect();
-    // ---- segments' buffers
-    let nseg = plan.segments.len();
-    buf.f.resize_with(nseg, Vec::new);
-    buf.fi.resize_with(nseg, Default::default);
-    buf.sums.resize_with(nseg, Vec::new);
-    // One term a segment: the legs are summed at the point (spec §7.2, the eleventh ruling).
-    let terms_of = |_: &SegmentShape| -> usize { 1 };
-    let wanted = |s: &SegmentShape| s.target != TableTarget::Lift || making.lift;
-    for (si, s) in plan.segments.iter().enumerate() {
-        // Laid zero once per length: every node writes each of its tables' elements for every k′ (the tables tile the
-        // segment), and the padding past them stays zero.
-        let len = if wanted(s) { terms_of(s) * 2 * s.padded as usize } else { 0 };
-        for v in std::iter::once(&mut buf.f[si]).chain(buf.fi[si].iter_mut()) {
-            if v.len() != len {
-                v.clear();
-                v.resize(len, 0.0);
-            }
-        }
-    }
+    // W_e per jump element at the point (`photon_weight_at`), once: the write and N8's x_W read it.
+    let weights: Vec<f64> = (0..plan.jump_elements.len()).map(|e| plan.photon_weight_at(e, &point)).collect();
+    let mut w_most = 0.0_f64;
+    let half = 0.5;
+    let nq = node.layout.n_q * n;
     // ---- N3–N5 per block
     // r = max over the blocks of ‖V‖·‖W‖·max|D| (‖·‖ as √(‖·‖₁‖·‖∞)): the fold's resolvent size for x_tw (spec §5.2).
     let mut r_fold = 0.0_f64;
@@ -280,9 +299,12 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
             match table.read(point.s) {
                 Ok((read, w)) => {
                     work += w;
+                    stage(19, &mut clock, work, &mut last);
                     // The decomposition's residual, bounded on the piece at the table's making (no product here).
                     let [n_res, m_res] = read.residual;
                     let vw = norm_bound(&read.right.data, d) * norm_bound(&read.left.data, d);
+                    let mut re_sorted: Vec<f64> = read.values.iter().map(|l| l.re).collect();
+                    re_sorted.sort_by(f64::total_cmp);
                     // ‖ΔG‖ and ‖∇ΔG‖ by the outside atoms' Frobenius norms on the block, at this point's changes.
                     let (mut dg_norm, mut dg_grad) = (0.0_f64, 0.0_f64);
                     for &(ai, n) in &cache.outside_norms[xi] {
@@ -296,24 +318,23 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
                         let z = &plan.amplitudes[zi];
                         let zf = &plan.families[z.family as usize];
                         let mm = zf.members.max(1) as usize;
-                        let far = (0..mm)
-                            .map(|m| {
-                                let off = zf.member.iter().position(|&x| x as usize == m).map_or(0.0, |a| -zf.shifts[a]);
-                                (off + point.members[z.family as usize].get(m).copied().unwrap_or(0.0)).abs()
-                            })
-                            .fold(0.0, f64::max);
+                        // Each member's offset from the column energy: its frequency shift and its Doppler.
+                        let offs: Vec<f64> = (0..mm)
+                            .map(|m| zf.member.iter().position(|&x| x as usize == m).map_or(0.0, |a| -zf.shifts[a]) + point.members[z.family as usize].get(m).copied().unwrap_or(0.0))
+                            .collect();
+                        let far = offs.iter().map(|f| f.abs()).fold(0.0, f64::max);
                         let r0 = read.norms[q];
                         let r = if far * r0 < 1.0 { r0 / (1.0 - far * r0) } else { f64::INFINITY };
-                        // max|D| and max|z| over the sum's columns and members, z = z_a(s) + f_m (the table road's).
+                        // max|D| and max|z| over the sum's columns and members, z = z_a(s) + f_m (the table road's), once per
+                        // (column, member): |z − λ| ≥ |z − Re λ| for a real z, the nearest Re λ by bisection.
                         let (mut dmax, mut zmax) = (0.0_f64, 0.0_f64);
                         for e in &z.energies {
-                            for m in 0..mm {
-                                let off = zf.member.iter().position(|&x| x as usize == m).map_or(0.0, |a| -zf.shifts[a]);
-                                let zz = e[0] + e[1] * point.s + off + point.members[z.family as usize].get(m).copied().unwrap_or(0.0);
+                            for &f in &offs {
+                                let zz = e[0] + e[1] * point.s + f;
                                 zmax = zmax.max(zz.abs());
-                                for l in &read.values {
-                                    dmax = dmax.max(1.0 / (C64::real(zz) - *l).abs());
-                                }
+                                let k = re_sorted.partition_point(|&x| x < zz);
+                                let near = [k.checked_sub(1), (k < re_sorted.len()).then_some(k)].iter().flatten().map(|&i| (zz - re_sorted[i]).abs()).fold(f64::INFINITY, f64::min);
+                                dmax = dmax.max(1.0 / near);
                             }
                         }
                         let x2 = dmax * (zmax * n_res + m_res);
@@ -515,32 +536,26 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
                     dec[c] = if on_table { [0.0; 3] } else { dde.map(|x| x.re) };
                 }
             }
-            // Each entry (i, (a, m)) sums its k in order: U_k's zeros skipped once per (k, i, a).
-            for k in 0..rz {
-                let basis = &z.basis[k];
-                for i in 0..d {
+            // X from the family's atoms' own sparse entries at their point coefficients (impl-n fold.rs l.1158–1176:
+            // each `rest` entry onto its column, its factor's three gradients beside), not through the span's basis.
+            let _ = (rz, psi);
+            for (atom, m, entries) in &cache.amplitude_entries[zi] {
+                let (c, g) = point.atom(&atoms.atoms[*atom as usize]);
+                for &(i, ai, v) in entries {
+                    let (i, ai) = (i as usize, ai as usize);
                     let row = i * w4;
-                    for ai in 0..cols {
-                        let u = basis[i * cols + ai];
-                        if u == C64::ZERO {
-                            continue;
-                        }
-                        for m in 0..mm {
-                            let (p, gq) = psi[k * mm + m];
-                            let c = col0[q] + ai * mm + m;
-                            let v0 = p * u;
-                            xr[row + c] += v0.re;
-                            xi_[row + c] += v0.im;
-                            for a in 0..3 {
-                                let v1 = gq[a] * u;
-                                xr[row + (1 + a) * nc + c] += v1.re;
-                                xi_[row + (1 + a) * nc + c] += v1.im;
-                            }
-                        }
+                    let col = col0[q] + ai * mm + *m as usize;
+                    let v0 = c * v;
+                    xr[row + col] += v0.re;
+                    xi_[row + col] += v0.im;
+                    for a in 0..3 {
+                        let v1 = g[a] * v;
+                        xr[row + (1 + a) * nc + col] += v1.re;
+                        xi_[row + (1 + a) * nc + col] += v1.im;
                     }
                 }
+                work += Work(COMPLEX * (4 * entries.len()) as f64);
             }
-            work += Work(COMPLEX * (4 * rz * d * cols * mm) as f64);
         }
         stage(12, &mut clock, work, &mut last);
         let mut what = (vec![0.0; d * w4], vec![0.0; d * w4]);
@@ -620,9 +635,30 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
         }
         work += Work(COMPLEX * (d * nc * (8 + pg.len())) as f64);
         stage(10, &mut clock, work, &mut last);
+        // ---- The amplitudes taken to the states' basis once per block, M = V·[Y | ∂Y] (impl-n Out::contract, M = V Ẑ,
+        // l.1737–1743), M₀ = V·Y apart; and |V|·Σ_m|M_m| for x_W's member sums.
+        let mut m_all = (vec![0.0; d * y4], vec![0.0; d * y4]);
+        cgemm(&v_soa, (&yr, &yim), &mut m_all, d, d, y4);
+        let (mut m0r, mut m0i) = (vec![0.0; d * ny], vec![0.0; d * ny]);
+        for i in 0..d {
+            m0r[i * ny..(i + 1) * ny].copy_from_slice(&m_all.0[i * y4..i * y4 + ny]);
+            m0i[i * ny..(i + 1) * ny].copy_from_slice(&m_all.1[i * y4..i * y4 + ny]);
+        }
+        let mut vabs = vec![0.0_f64; d * ny];
+        for i in 0..d {
+            for k in 0..d {
+                let a = v_soa.0[i * d + k].hypot(v_soa.1[i * d + k]);
+                if a != 0.0 {
+                    for o in 0..ny {
+                        vabs[i * ny + o] += a * yabs[k * ny + o];
+                    }
+                }
+            }
+        }
+        work += Work(COMPLEX * (d * d * y4) as f64 + (2 * d * d * ny) as f64);
         // ---- The legs, summed at the point (impl-n Out::legs, l.1841–1876): X = Σ_k′ φ_k′ L_k′, ∂X = Σ_k′ ∂φ_k′ L_k′;
-        // Λ = X V, ∂Λ = ∂X V; one product of the leg sum with the block's Y side by side, [∂Λ]·Y₀ where it moves (impl-n
-        // l.1878–1892); the unit leg is V.
+        // one product of the leg sum with the block's M side by side, ∂X·M₀ where it moves (impl-n l.1878–1892); the
+        // unit leg is the identity (M itself).
         let mut products: Vec<Option<LegProducts>> = vec![None; plan.legs.len() + 1];
         let unit = plan.legs.len();
         for &zi in &zs {
@@ -630,7 +666,7 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
                 let t = &plan.tables[ti];
                 let key = t.leg.map_or(unit, |w| w as usize);
                 if products[key].is_none() {
-                    let (made, w) = leg_products(plan, &buf.phi, t.leg, d, &v_soa, (&yr, &yim), (&y0r, &y0i), ny);
+                    let (made, w) = leg_products(plan, &buf.phi, t.leg, d, (&m_all.0, &m_all.1), (&m0r, &m0i), ny);
                     work += w;
                     products[key] = Some(made);
                 }
@@ -642,27 +678,56 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
             for &ti in &cache.tables[zi][making.lift as usize] {
                 let t = &plan.tables[ti];
                 let lp = products[t.leg.map_or(unit, |w| w as usize)].as_ref().expect("the leg's products");
-                let si = t.segment as usize;
-                let padded = plan.segments[si].padded as usize;
                 let rows = t.rows as usize;
+                // Written straight into the node (impl-n Out::contract l.1745–1807: each pair's slice of the leg sum's
+                // products onto its outputs): H half on its place and half conjugate on the conjugate place, a jump
+                // element times W_e, the lift as it is.
                 for b in 0..rows {
                     for ai in 0..cols {
-                        let e = t.offset as usize + b * cols + ai;
-                        let o = ycol0[q] + ai;
-                        let at = b * y4 + o;
-                        buf.f[si][e] = lp.all.0[at];
-                        buf.f[si][padded + e] = lp.all.1[at];
-                        for a in 0..3 {
+                        let k = b * cols + ai;
+                        let place = t.place[k];
+                        if place == u32::MAX {
+                            continue;
+                        }
+                        let at = b * y4 + ycol0[q] + ai;
+                        let v = C64::new(lp.all.0[at], lp.all.1[at]);
+                        let g: [C64; 3] = std::array::from_fn(|a| {
                             let (mut re, mut im) = (lp.all.0[at + (1 + a) * ny], lp.all.1[at + (1 + a) * ny]);
                             if let Some(dl) = &lp.moving {
-                                re += dl.0[(a * rows + b) * ny + o];
-                                im += dl.1[(a * rows + b) * ny + o];
+                                re += dl.0[(a * rows + b) * ny + ycol0[q] + ai];
+                                im += dl.1[(a * rows + b) * ny + ycol0[q] + ai];
                             }
-                            buf.fi[si][a][e] = re;
-                            buf.fi[si][a][padded + e] = im;
+                            C64::new(re, im)
+                        });
+                        let p = place as usize;
+                        match t.target {
+                            TableTarget::Generator => {
+                                let c = t.conjugate_place[k] as usize;
+                                node.elements[p] += v.scale(half);
+                                node.elements[c] += v.conj().scale(half);
+                                for i in 0..3 {
+                                    node.elements[(1 + i) * sn2 + p] += g[i].scale(half);
+                                    node.elements[(1 + i) * sn2 + c] += g[i].conj().scale(half);
+                                }
+                            }
+                            TableTarget::Jump => {
+                                let we = weights[p];
+                                w_most = w_most.max(we);
+                                node.jump[p] += v.scale(we);
+                                for i in 0..3 {
+                                    node.jump_grad[p][i] += g[i].scale(we);
+                                }
+                            }
+                            TableTarget::Lift => {
+                                node.lift[p] += v;
+                                for i in 0..3 {
+                                    node.lift[(1 + i) * nq + p] += g[i];
+                                }
+                            }
                         }
                     }
                 }
+                work += Work(COMPLEX * 8.0 * t.place.len() as f64);
                 if t.target == TableTarget::Jump {
                     for b in 0..rows {
                         for ai in 0..cols {
@@ -671,7 +736,7 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
                                 continue;
                             }
                             let o = ycol0[q] + ai;
-                            let x: f64 = (0..d).map(|x| lp.moduli[b * d + x] * yabs[x * ny + o]).sum();
+                            let x: f64 = (0..d).map(|x| lp.moduli[b * d + x] * vabs[x * ny + o]).sum();
                             members_abs[p as usize] += x;
                         }
                     }
@@ -683,71 +748,7 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
     }
     stage(3, &mut clock, work, &mut last);
     buf.cache = Some(cache);
-    // ---- N6: the kernel per segment, one term c = 1 (the legs summed, the slope in the gradient: no slopes).
-    let one = [1.0];
-    buf.terms.clear();
-    buf.terms.push(Term { index: 0, c: C64::ONE, grad: [C64::ZERO; 3] });
-    for (si, s) in plan.segments.iter().enumerate() {
-        if !wanted(s) {
-            continue;
-        }
-        let padded = s.padded as usize;
-        buf.sums[si].clear();
-        buf.sums[si].resize(ROWS * padded, 0.0);
-        let src = KernelSource { table: &buf.f[si], m: 1, padded, t: &one, slopes: Slopes::None, inner: Some([&buf.fi[si][0], &buf.fi[si][1], &buf.fi[si][2]]) };
-        work += sum_terms(&src, &buf.terms, &mut buf.sums[si]);
-    }
-    stage(4, &mut clock, work, &mut last);
-    // ---- N7: the write
-    let half = 0.5;
-    let mut w_most = 0.0_f64;
-    // W_e per jump element at the point (`photon_weight_at`), once: the write and N8's x_W read it.
-    let weights: Vec<f64> = (0..plan.jump_elements.len()).map(|e| plan.photon_weight_at(e, &point)).collect();
-    for t in &plan.tables {
-        let s = &plan.segments[t.segment as usize];
-        if !wanted(s) {
-            continue;
-        }
-        let sums = &buf.sums[t.segment as usize];
-        let padded = s.padded as usize;
-        for (k, &place) in t.place.iter().enumerate() {
-            if place == u32::MAX {
-                continue;
-            }
-            let e = t.offset as usize + k;
-            let v = C64::new(sums[e], sums[padded + e]);
-            let slope = C64::new(sums[2 * padded + e], sums[3 * padded + e]);
-            let g: [C64; 3] = std::array::from_fn(|i| C64::new(sums[(4 + 2 * i) * padded + e], sums[(5 + 2 * i) * padded + e]) + slope.scale(point.grad_s[i]));
-            let p = place as usize;
-            match t.target {
-                TableTarget::Generator => {
-                    let c = t.conjugate_place[k] as usize;
-                    node.elements[p] += v.scale(half);
-                    node.elements[c] += v.conj().scale(half);
-                    for i in 0..3 {
-                        node.elements[(1 + i) * sn2 + p] += g[i].scale(half);
-                        node.elements[(1 + i) * sn2 + c] += g[i].conj().scale(half);
-                    }
-                }
-                TableTarget::Jump => {
-                    let we = weights[p];
-                    w_most = w_most.max(we);
-                    node.jump[p] += v.scale(we);
-                    for i in 0..3 {
-                        node.jump_grad[p][i] += g[i].scale(we);
-                    }
-                }
-                TableTarget::Lift => {
-                    let nq = node.layout.n_q * n;
-                    node.lift[p] += v;
-                    for i in 0..3 {
-                        node.lift[(1 + i) * nq + p] += g[i];
-                    }
-                }
-            }
-        }
-        work += Work(COMPLEX * 8.0 * t.place.len() as f64);
-    }
+    // ---- N6–N7: the tables' elements were written straight into the node above; the direct terms here.
     for dct in &plan.directs {
         let r = dct.basis.len();
         let mut coef = vec![(C64::ZERO, [C64::ZERO; 3]); r];
@@ -801,6 +802,7 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
     // N8's sizes: the largest generator value and jump element before the decay.
     let most_h = node.elements[..sn2].iter().map(|z| z.norm_sqr()).fold(0.0, f64::max).sqrt();
     let most_l = node.jump.iter().map(|z| z.norm_sqr()).fold(0.0, f64::max).sqrt();
+    stage(20, &mut clock, work, &mut last);
     // The decay once: Σ L†L here, or where the run splits after the dressing (spec §6.2, `13_node.md` §8 D12).
     work += match split {
         Some(sp) if sp.split => {
@@ -824,6 +826,8 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
     // +∞.
     let mut x_w = 0.0_f64;
     if most_l > 0.0 {
+        let cache = buf.cache.as_ref().expect("the cache");
+        let moments: Vec<(f64, f64)> = cache.member_sets.iter().map(|&e| plan.member_moments(e, &kappa)).collect();
         for (e, &a) in members_abs.iter().enumerate() {
             if a == 0.0 {
                 continue;
@@ -832,7 +836,10 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
             if we == 0.0 {
                 continue;
             }
-            let spread = plan.member_spread(e, &kappa);
+            // `FoldPlan::member_spread`, its moments once per members' set.
+            let (mean, deviation) = moments[cache.member_set[e]];
+            let omega = plan.jump_elements[e].rest_frequency - mean;
+            let spread = if omega > 0.0 { deviation / omega } else { f64::INFINITY };
             let eps = if spread < 1.0 { 1.5 * spread * (1.0 + spread).sqrt() } else { f64::INFINITY };
             if eps > 0.0 {
                 x_w = x_w.max(eps * we * a / most_l);
@@ -915,8 +922,8 @@ fn norm_bound(m: &[C64], d: usize) -> f64 {
     (one * inf).sqrt()
 }
 
-/// A leg sum's products with its block's Y (spec §7.2, the eleventh ruling): Λ·[Y | ∂Y] (rows × 4·ny), where the leg
-/// moves ∂_iΛ·Y₀ (3 stacks of rows × ny), and |Λ| (rows × d) for a jump leg (x_W's member sums).
+/// A leg sum's products with its block's M = V·[Y | ∂Y] (spec §7.2, the eleventh ruling): X·M (rows × 4·ny), where the
+/// leg moves ∂_iX·M₀ (3 stacks of rows × ny), and |X| (rows × d) for a jump leg (x_W's member sums on |V|·Σ_m|M_m|).
 #[derive(Clone)]
 struct LegProducts {
     all: (Vec<f64>, Vec<f64>),
@@ -924,66 +931,53 @@ struct LegProducts {
     moduli: Vec<f64>,
 }
 
-/// The leg sum `leg` summed at the point, X = Σ_k′ φ_k′ L_k′ and ∂X (impl-n `Out::legs`, fold.rs l.1841–1876); the unit
-/// leg (None) is the identity. Λ = X·V and ∂Λ = ∂X·V, then the products with Y (l.1878–1892). Work: counted.
+/// The leg sum `leg` summed at the point, X = Σ_k′ φ_k′ L_k′ and ∂X (impl-n `Out::legs`, fold.rs l.1841–1876), times
+/// the block's M (l.1878–1892); the unit leg (None) is the identity: M itself. Work: counted.
 #[allow(clippy::too_many_arguments)]
-fn leg_products(plan: &FoldPlan, phi: &[Vec<(C64, [C64; 3])>], leg: Option<u32>, d: usize, v: &(Vec<f64>, Vec<f64>), y: (&[f64], &[f64]), y0: (&[f64], &[f64]), ny: usize) -> (LegProducts, Work) {
-    let mut work = 0usize;
-    let (lambda, moving_x, rows, jump) = match leg {
-        None => (v.clone(), None, d, false),
-        Some(w) => {
-            let wsum = &plan.legs[w as usize];
-            let rows = wsum.rows.len();
-            let f = &phi[wsum.family as usize];
-            let (mut xr, mut xi) = (vec![0.0; rows * d], vec![0.0; rows * d]);
-            let (mut dr, mut di) = (vec![0.0; 3 * rows * d], vec![0.0; 3 * rows * d]);
-            let mut moving = false;
-            for (kp, basis) in wsum.basis.iter().enumerate() {
-                let (c, g) = f[kp];
-                let moves = g.iter().any(|x| *x != C64::ZERO);
-                moving |= moves;
-                for (e, &u) in basis.iter().enumerate() {
-                    if u == C64::ZERO {
-                        continue;
-                    }
-                    let x = c * u;
-                    xr[e] += x.re;
-                    xi[e] += x.im;
-                    if moves {
-                        for a in 0..3 {
-                            let x = g[a] * u;
-                            dr[a * rows * d + e] += x.re;
-                            di[a * rows * d + e] += x.im;
-                        }
-                    }
-                }
-                work += 4 * basis.len();
-            }
-            let mut lam = (vec![0.0; rows * d], vec![0.0; rows * d]);
-            cgemm(&(xr, xi), (&v.0, &v.1), &mut lam, rows, d, d);
-            work += rows * d * d;
-            let dl = moving.then(|| {
-                let mut o = (vec![0.0; 3 * rows * d], vec![0.0; 3 * rows * d]);
-                cgemm(&(dr, di), (&v.0, &v.1), &mut o, 3 * rows, d, d);
-                o
-            });
-            if moving {
-                work += 3 * rows * d * d;
-            }
-            (lam, dl, rows, wsum.channel.is_some())
-        }
+fn leg_products(plan: &FoldPlan, phi: &[Vec<(C64, [C64; 3])>], leg: Option<u32>, d: usize, m: (&[f64], &[f64]), m0: (&[f64], &[f64]), ny: usize) -> (LegProducts, Work) {
+    let Some(w) = leg else {
+        return (LegProducts { all: (m.0.to_vec(), m.1.to_vec()), moving: None, moduli: Vec::new() }, Work::default());
     };
+    let mut work = 0usize;
+    let wsum = &plan.legs[w as usize];
+    let rows = wsum.rows.len();
+    let f = &phi[wsum.family as usize];
+    let (mut xr, mut xi) = (vec![0.0; rows * d], vec![0.0; rows * d]);
+    let (mut dr, mut di) = (vec![0.0; 3 * rows * d], vec![0.0; 3 * rows * d]);
+    let mut moving = false;
+    for (kp, basis) in wsum.basis.iter().enumerate() {
+        let (c, g) = f[kp];
+        let moves = g.iter().any(|x| *x != C64::ZERO);
+        moving |= moves;
+        for (e, &u) in basis.iter().enumerate() {
+            if u == C64::ZERO {
+                continue;
+            }
+            let x = c * u;
+            xr[e] += x.re;
+            xi[e] += x.im;
+            if moves {
+                for a in 0..3 {
+                    let x = g[a] * u;
+                    dr[a * rows * d + e] += x.re;
+                    di[a * rows * d + e] += x.im;
+                }
+            }
+        }
+        work += 4 * basis.len();
+    }
+    let moduli = if wsum.channel.is_some() { xr.iter().zip(&xi).map(|(a, b)| a.hypot(*b)).collect() } else { Vec::new() };
+    let x = (xr, xi);
     let mut all = (vec![0.0; rows * 4 * ny], vec![0.0; rows * 4 * ny]);
-    cgemm(&lambda, y, &mut all, rows, d, 4 * ny);
+    cgemm(&x, m, &mut all, rows, d, 4 * ny);
     work += rows * d * 4 * ny;
-    let moving = moving_x.map(|dl| {
+    let moving = moving.then(|| {
         let mut o = (vec![0.0; 3 * rows * ny], vec![0.0; 3 * rows * ny]);
-        cgemm(&dl, y0, &mut o, 3 * rows, d, ny);
+        cgemm(&(dr, di), m0, &mut o, 3 * rows, d, ny);
         o
     });
     if moving.is_some() {
         work += 3 * rows * d * ny;
     }
-    let moduli = if jump { lambda.0.iter().zip(&lambda.1).map(|(a, b)| a.hypot(*b)).collect() } else { Vec::new() };
     (LegProducts { all, moving, moduli }, Work(COMPLEX * work as f64))
 }

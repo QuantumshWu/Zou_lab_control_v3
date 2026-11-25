@@ -455,13 +455,21 @@ impl FoldPlan {
     /// `Scene::doppler`'s. Work: per member its terms, twice.
     pub fn member_spread(&self, element: usize, kappa: &Vec3) -> f64 {
         let e = &self.jump_elements[element];
-        let w = |m: &Vec<DopplerTerm>| doppler_at(m, kappa);
-        let mean = e.members.iter().map(w).sum::<f64>() / e.members.len().max(1) as f64;
+        let (mean, deviation) = self.member_moments(element, kappa);
         let omega = e.rest_frequency - mean;
         if !(omega > 0.0) {
             return f64::INFINITY;
         }
-        e.members.iter().map(|m| (w(m) - mean).abs()).fold(0.0, f64::max) / omega
+        deviation / omega
+    }
+
+    /// The members' mean Doppler w̄ and their largest deviation max_m |w_m − w̄| of a jump element at κ: what
+    /// `member_spread` reads; equal for every element of the same members (the point fold takes it once per such set).
+    pub(crate) fn member_moments(&self, element: usize, kappa: &Vec3) -> (f64, f64) {
+        let e = &self.jump_elements[element];
+        let w = |m: &Vec<DopplerTerm>| doppler_at(m, kappa);
+        let mean = e.members.iter().map(w).sum::<f64>() / e.members.len().max(1) as f64;
+        (mean, e.members.iter().map(|m| (w(m) - mean).abs()).fold(0.0, f64::max))
     }
 
     /// ΔG's atoms and their norms (`ResidualAtoms`). Work: none counted (once per model).
