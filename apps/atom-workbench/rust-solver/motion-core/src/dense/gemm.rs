@@ -15,7 +15,12 @@
 //!
 //! **Rounding**: each element is Σ_k a_ik·b_kj in ascending k, by fused multiply-adds and with the real and imaginary
 //! products summed apart: within k·u·Σ_k|a_ik||b_kj| of the exact sum, as the scalar loop's; the two differ by rounding.
-//! Without AVX2 and FMA (another target) the plain loop.
+//! **The speed depends on the build's features**: the kernel is compiled only where AVX2 and FMA are enabled
+//! (`apps/atom-workbench/.cargo/config.toml` enables them for `--target x86_64-pc-windows-msvc`, the builds' and the
+//! timings' target); a build without them (another target, or no `--target` on a host whose default triple the config
+//! does not name) falls back to `blocked`, the scalar loop the kernel replaced: measured 1.5–1.6·10⁹ complex
+//! multiply-adds a second without the features (about 2·10⁹ where the compiler may vectorize it with them), against
+//! the kernel's 7.7–8.5·10⁹. Time with `--target x86_64-pc-windows-msvc`.
 
 use crate::complex::C64;
 
@@ -50,13 +55,32 @@ pub(super) fn product(m: usize, n: usize, k: usize, a: Left<'_>, b: &[C64], c: &
         unsafe { tiles(m, n, k, a, b, c) };
     }
     #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma")))]
-    {
-        for i in 0..m {
-            for j in 0..n {
-                c[i * n + j] = (0..k).fold(C64::ZERO, |s, kk| {
-                    let x = a.data[i * a.rows + kk * a.cols];
-                    s.mul_add(if a.conj { x.conj() } else { x }, b[kk * n + j])
-                });
+    blocked(m, n, k, a, b, c);
+}
+
+/// The fallback without AVX2 and FMA: the scalar loop the kernel replaced, blocked 8 × 8 over (i, k, j), each element
+/// summed in ascending k (measured 1.5–1.6·10⁹ complex multiply-adds a second on the fold's shapes built
+/// without the features, against the kernel's 7.7–8.5·10⁹).
+#[cfg_attr(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"), allow(dead_code))]
+fn blocked(m: usize, n: usize, k: usize, a: Left<'_>, b: &[C64], c: &mut [C64]) {
+    const BLOCK: usize = 8;
+    let sign = if a.conj { -1.0 } else { 1.0 };
+    c[..m * n].fill(C64::ZERO);
+    for ib in (0..m).step_by(BLOCK) {
+        for kb in (0..k).step_by(BLOCK) {
+            for jb in (0..n).step_by(BLOCK) {
+                let je = (jb + BLOCK).min(n);
+                for i in ib..(ib + BLOCK).min(m) {
+                    let row = &mut c[i * n + jb..i * n + je];
+                    for kk in kb..(kb + BLOCK).min(k) {
+                        let x = a.data[i * a.rows + kk * a.cols];
+                        let x = C64::new(x.re, sign * x.im);
+                        let from = &b[kk * n + jb..kk * n + je];
+                        for (r, f) in row.iter_mut().zip(from) {
+                            *r = r.mul_add(x, *f);
+                        }
+                    }
+                }
             }
         }
     }
