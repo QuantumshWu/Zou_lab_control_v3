@@ -129,7 +129,7 @@ mod check {
         let channel = Channel { class: 0, axis: 2, components: vec![ChannelPart { slot: 0, value: l, gradient: [zero.clone(), zero.clone(), zero.clone()] }] };
         let class = Class { wave_number: 8.0, spread: 0.0, absorbed: 0.0 };
         let lift = Mat { rows: 32, cols: n, data: vec![C64::ZERO; 32 * n] };
-        let making = Making { lift: false, probes: true };
+        let making = Making { lift: false, probes: crate::node::Probing::ALL };
         let node = Node::for_tests([0.0; 3], [0.0; 3], 0.0, vec![0.0], vec![h], [vec![gx], vec![zero.clone()], vec![zero]], vec![channel], vec![class], lift, making);
         let gamma = node.decay(0);
         assert_eq!(gamma[n + 1], C64::new(4.0, 0.0));

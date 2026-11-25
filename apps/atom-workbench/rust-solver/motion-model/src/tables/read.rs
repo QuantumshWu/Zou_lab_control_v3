@@ -6,7 +6,7 @@ use super::fit::ranks;
 use super::kernel::{sum_terms, KernelSource, Slopes, Term, ROWS};
 use crate::fold::{FoldPlan, FoldPoint as Point, TableTarget};
 use crate::node::flat::{Making, Node};
-use motion_core::{Work, C64, COMPLEX, MOVED};
+use motion_core::{Work, C64, COMPLEX, ELEMENTARY, MOVED};
 use std::sync::atomic::AtomicU64;
 
 /// One piece of the bought tables (spec §2.5).
@@ -100,6 +100,8 @@ pub(crate) struct TableScratch {
     aside: Vec<C64>,
     /// D6's coefficients per basis vector of one direct output.
     direct: Vec<(C64, [C64; 3])>,
+    /// D6's per element sums of one direct output.
+    direct_sums: Vec<(C64, [C64; 3])>,
     /// D11's per family and term moduli' sums (`interpolation`), each family's first at `moduli_at`, and per kind its
     /// groups' four bounds.
     moduli: Vec<(f64, f64)>,
@@ -412,8 +414,9 @@ pub(crate) fn lay(fold: &FoldPlan, sums: &[Vec<f64>], segments_padded: &[usize],
 
 /// D6's direct terms (spec 12 §5.9): each direct output's value Σ_k (Σ_atoms coords·x)·basis_k at its places (every
 /// element its own place, a jump element times its W_e, as the point fold writes them; a masked place skipped). `c`
-/// the coefficients' buffer. Work: per atom and basis vector one `COMPLEX`, per element and basis vector one.
-pub(crate) fn direct_into(fold: &FoldPlan, x: &[(C64, [C64; 3])], we: &[f64], c: &mut Vec<(C64, [C64; 3])>, node: &mut Node) -> Work {
+/// and `out` the coefficients' and the elements' buffers (`direct_sums`). Work: per atom and basis vector, and per
+/// element and basis vector, four `COMPLEX` (the value and three gradients).
+pub(crate) fn direct_into(fold: &FoldPlan, x: &[(C64, [C64; 3])], we: &[f64], (c, out): (&mut Vec<(C64, [C64; 3])>, &mut Vec<(C64, [C64; 3])>), node: &mut Node) -> Work {
     let (n2, slots) = (node.dimension() * node.dimension(), node.slots());
     let mut work = 0usize;
     for d in &fold.directs {
@@ -429,21 +432,21 @@ pub(crate) fn direct_into(fold: &FoldPlan, x: &[(C64, [C64; 3])], we: &[f64], c:
                     c[k].1[j] += q * g[j];
                 }
             }
-            work += r;
+            work += 4 * r;
         }
+        let count = d.places.len();
+        assert!(d.basis.iter().all(|b| b.len() >= count));
+        work += 4 * r * d.places.iter().filter(|&&p| p != u32::MAX).count();
+        // Per element Σ_k c_k·basis_k[e] (value and three gradients), two elements a vector (`direct_sums`).
+        out.clear();
+        out.resize(count, (C64::ZERO, [C64::ZERO; 3]));
+        // SAFETY: every basis vector holds the `count` elements (asserted above), `out` is `count` long.
+        unsafe { direct_sums(c, &d.basis, count, out) };
         for (e, &place) in d.places.iter().enumerate() {
             if place == u32::MAX {
                 continue;
             }
-            let (mut v, mut g) = (C64::ZERO, [C64::ZERO; 3]);
-            for k in 0..r {
-                let b = d.basis[k][e];
-                v += c[k].0 * b;
-                for j in 0..3 {
-                    g[j] += c[k].1[j] * b;
-                }
-            }
-            work += r;
+            let (v, g) = out[e];
             let place = place as usize;
             match d.target {
                 TableTarget::Generator => {
@@ -464,6 +467,89 @@ pub(crate) fn direct_into(fold: &FoldPlan, x: &[(C64, [C64; 3])], we: &[f64], c:
         }
     }
     Work(COMPLEX * work as f64)
+}
+
+/// D6's sums: per element e < `count` its Σ_k c_k·basis_k[e] for the value and the three gradients into `out`, the
+/// terms k in order; two elements a vector of four reals (re, im interleaved) with fused multiply-adds, the last odd
+/// element alone. Safety: every basis vector at least `count` long, `out` `count` long.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+unsafe fn direct_sums(c: &[(C64, [C64; 3])], basis: &[Vec<C64>], count: usize, out: &mut [(C64, [C64; 3])]) {
+    use std::arch::x86_64::{__m256d, _mm256_add_pd, _mm256_fmaddsub_pd, _mm256_mul_pd, _mm256_permute_pd, _mm256_set1_pd, _mm256_set_pd, _mm256_setzero_pd, _mm256_storeu_pd};
+    // acc + z·b on two interleaved complex numbers b: re += z.re·b.re − z.im·b.im, im += z.re·b.im + z.im·b.re; z
+    // given as its parts broadcast.
+    #[inline(always)]
+    unsafe fn onto(acc: __m256d, (zr, zi): (__m256d, __m256d), b: __m256d, swapped: __m256d) -> __m256d {
+        _mm256_add_pd(acc, _mm256_fmaddsub_pd(zr, b, _mm256_mul_pd(zi, swapped)))
+    }
+    // C64 has no fixed layout: two numbers' parts set by name (the compiler loads them as they lie).
+    #[inline(always)]
+    unsafe fn two(z0: C64, z1: C64) -> __m256d {
+        _mm256_set_pd(z1.im, z1.re, z0.im, z0.re)
+    }
+    // The coefficients broadcast once, a block of basis vectors at a time (a direct output has a few).
+    const HELD: usize = 8;
+    let mut wide = [[(_mm256_setzero_pd(), _mm256_setzero_pd()); 4]; HELD];
+    for block in (0..c.len()).step_by(HELD) {
+        let ks = block..(block + HELD).min(c.len());
+        let held = ks.len();
+        for (w, ck) in wide.iter_mut().zip(&c[ks.clone()]) {
+            let z = |z: C64| (_mm256_set1_pd(z.re), _mm256_set1_pd(z.im));
+            *w = [z(ck.0), z(ck.1[0]), z(ck.1[1]), z(ck.1[2])];
+        }
+        let basis = &basis[ks];
+        for p in 0..count / 2 {
+            let (e0, e1) = (2 * p, 2 * p + 1);
+            let mut acc = if block == 0 {
+                [_mm256_setzero_pd(); 4]
+            } else {
+                let (o0, o1) = (out[e0], out[e1]);
+                [two(o0.0, o1.0), two(o0.1[0], o1.1[0]), two(o0.1[1], o1.1[1]), two(o0.1[2], o1.1[2])]
+            };
+            for (w, bk) in wide[..held].iter().zip(basis) {
+                let b = two(*bk.get_unchecked(e0), *bk.get_unchecked(e1));
+                let swapped = _mm256_permute_pd(b, 0b0101);
+                for i in 0..4 {
+                    acc[i] = onto(acc[i], w[i], b, swapped);
+                }
+            }
+            let mut lanes = [[0.0f64; 4]; 4];
+            for (l, a) in lanes.iter_mut().zip(acc) {
+                _mm256_storeu_pd(l.as_mut_ptr(), a);
+            }
+            for (h, e) in [e0, e1].into_iter().enumerate() {
+                let z = |l: &[f64; 4]| C64::new(l[2 * h], l[2 * h + 1]);
+                out[e] = (z(&lanes[0]), [z(&lanes[1]), z(&lanes[2]), z(&lanes[3])]);
+            }
+        }
+    }
+    if count % 2 == 1 {
+        let e = count - 1;
+        let (mut v, mut g) = (C64::ZERO, [C64::ZERO; 3]);
+        for (ck, bk) in c.iter().zip(basis) {
+            let b = *bk.get_unchecked(e);
+            v += ck.0 * b;
+            for i in 0..3 {
+                g[i] += ck.1[i] * b;
+            }
+        }
+        out[e] = (v, g);
+    }
+}
+
+/// D6's sums without AVX2 and FMA: the same sums element by element. Safety: as the vector form's.
+#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma")))]
+unsafe fn direct_sums(c: &[(C64, [C64; 3])], basis: &[Vec<C64>], count: usize, out: &mut [(C64, [C64; 3])]) {
+    for e in 0..count {
+        let (mut v, mut g) = (C64::ZERO, [C64::ZERO; 3]);
+        for (ck, bk) in c.iter().zip(basis) {
+            let b = bk[e];
+            v += ck.0 * b;
+            for i in 0..3 {
+                g[i] += ck.1[i] * b;
+            }
+        }
+        out[e] = (v, g);
+    }
 }
 
 /// D8's look-ahead (spec §8 D7): the kinds' largest values with the first term's sums laid aside (the node holds the
@@ -515,8 +601,8 @@ fn most_values(fold: &FoldPlan, cells: &[u32], sums: &[Vec<f64>], padded: &[usiz
 /// most (spec §3.2, the s₂′ denominator; PLAN l.265): the largest moduli per kind [value, gradient] on the node as
 /// written, the tables' and directs' terms in and before θ and the decay -- the generator's entries the tables (places
 /// and conjugate places) and directs write, the jump elements (weighed), the lift. One pass over the written places,
-/// the largest |z|² taken and its root once (the prototype's `largest`, impl-n fold_tabled.rs l.455–476). Work: none
-/// counted.
+/// the largest |z|² taken and its root once (the prototype's `largest`, impl-n fold_tabled.rs l.455–476). Work: three
+/// per number scanned (counted by the caller, `node_into`).
 pub(crate) fn kinds(cells: &[u32], node: &Node) -> [[f64; 2]; KINDS] {
     let (n2, slots) = (node.dimension() * node.dimension(), node.slots());
     let sn2 = slots * n2;
@@ -559,7 +645,8 @@ fn written_cells(fold: &FoldPlan) -> Vec<u32> {
 
 /// The node's strict interpolation bound per kind (spec §3.4): [values over most_value, gradients over most_gradient,
 /// of the gradients the part through the values' bounds, the part through the slopes'], the largest over each kind's
-/// groups. Work: per table and term 6.
+/// groups. Work: per family coordinate and term four `ELEMENTARY` (the moduli), per table and term twelve (counted by
+/// the caller, `node_into`).
 fn interpolation(fold: &FoldPlan, tables: &Tables, piece: usize, point: &Point, sc: &mut TableScratch, j_node: usize, most: &[[f64; 2]; KINDS], making: Making) -> [f64; 4] {
     let p = &tables.pieces[piece];
     let counts = group_counts(fold);
@@ -712,6 +799,12 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
         sc.cells = written_cells(fold);
         sc.cells_of = fold as *const FoldPlan as usize;
     }
+    // The counted work of the passes that only compare and add (most₀, most, D11's moduli and groups), by their sizes.
+    let non_lift: usize = fold.tables.iter().filter(|t| making.lift || t.target != TableTarget::Lift).map(|t| (t.rows * t.cols) as usize).sum();
+    let values = node.slots() * node.dimension() * node.dimension();
+    let (cells, jumps) = (sc.cells.len(), node.jump.len());
+    let most0_work = Work(MOVED * (values + jumps) as f64 + (3.0 + MOVED) * non_lift as f64 + 3.0 * (cells + jumps) as f64);
+    let most_work = Work(3.0 * (4 * (cells + jumps) + node.lift.len()) as f64);
     // D2.
     let piece = match tables.piece_at(point.s) {
         Some(p) => p,
@@ -725,8 +818,8 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     work += coords(fold, point, sc, 0, 1, tables.held);
     stage(13, &mut clock, work, &mut last);
     group_weights(fold, point, sc);
-    stage(14, &mut clock, work, &mut last);
     work += Work(24.0 * node.jump.len() as f64);
+    stage(14, &mut clock, work, &mut last);
     // D4 needs ψ at J = 0 only (its powers are of the atoms' shifts).
     work += tail_prep(fold, tables, point, sc);
     stage(1, &mut clock, work, &mut last);
@@ -737,9 +830,9 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     (sc.t, sc.dt) = (t, dt);
     stage(2, &mut clock, work, &mut last);
     // D6.
-    let mut cbuf = std::mem::take(&mut sc.direct);
-    work += direct_into(fold, &sc.x, &sc.we, &mut cbuf, node);
-    sc.direct = cbuf;
+    let (mut cbuf, mut obuf) = (std::mem::take(&mut sc.direct), std::mem::take(&mut sc.direct_sums));
+    work += direct_into(fold, &sc.x, &sc.we, (&mut cbuf, &mut obuf), node);
+    (sc.direct, sc.direct_sums) = (cbuf, obuf);
     stage(3, &mut clock, work, &mut last);
     // D7.
     work += sum_range(fold, tables, piece, sc, making, 0, 1);
@@ -754,6 +847,7 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
         most
     };
     let most0 = most_with(sc, node);
+    work += most0_work;
     let tails = |sc: &TableScratch, most: &[[f64; 2]; KINDS], j: usize| -> [f64; 2] {
         let mut x = [0.0f64; 2];
         for k in 0..KINDS {
@@ -792,6 +886,7 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     let mut beyond = false;
     let most = loop {
         let most = kinds(&sc.cells, node);
+        work += most_work;
         stage(11, &mut clock, work, &mut last);
         match rule {
             TermsRule::Share(share) => {
@@ -817,6 +912,13 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     // D11: the deviation (spec §4).
     let tail = tails(sc, &most, j);
     let interpolation = interpolation(fold, tables, piece, point, sc, j, &most, making);
+    {
+        // Per family and term its moduli (four a coordinate), per table and term twelve.
+        let terms = j.min(tables.held);
+        let coordinates: usize = fold.families.iter().map(|f| f.rank as usize * if matches!(f.kind, crate::fold::FamilyKind::Leg) { 1 } else { terms }).sum();
+        let tabled = fold.tables.iter().filter(|t| making.lift || t.target != TableTarget::Lift).count();
+        work += Work(4.0 * ELEMENTARY * coordinates as f64 + 12.0 * (tabled * terms) as f64);
+    }
     let r_p = p.sample_norms.iter().copied().fold(0.0, f64::max);
     let x_tw = r_p * point.s * inputs.truncation[0];
     let eps = p.moved[0] + if x_tw < 1.0 { x_tw / (1.0 - x_tw) } else { f64::INFINITY };
@@ -976,4 +1078,36 @@ pub(crate) fn tails_at(fold: &FoldPlan, point: &Point, sc: &TableScratch, j: usi
             .fold(0.0, f64::max)
     };
     [side(j), side(j.saturating_sub(1))]
+}
+
+#[cfg(test)]
+mod direct_tests {
+    use super::*;
+
+    /// D6's vector sums against the plain sums element by element: on odd and even counts, one basis vector and more
+    /// than a block of them, equal to rounding (relative 1e-14 of the largest).
+    #[test]
+    fn read_direct_sums_are_the_plain_sums() {
+        let z = |k: usize| C64::new(((k * 7919) % 101) as f64 / 50.0 - 1.0, ((k * 104729) % 97) as f64 / 48.0 - 1.0);
+        for (r, count) in [(1usize, 7usize), (2, 8), (3, 1), (11, 13)] {
+            let c: Vec<(C64, [C64; 3])> = (0..r).map(|k| (z(4 * k), [z(4 * k + 1), z(4 * k + 2), z(4 * k + 3)])).collect();
+            let basis: Vec<Vec<C64>> = (0..r).map(|k| (0..count).map(|e| z(1000 + k * 31 + e)).collect()).collect();
+            let mut out = vec![(C64::ZERO, [C64::ZERO; 3]); count];
+            unsafe { direct_sums(&c, &basis, count, &mut out) };
+            for e in 0..count {
+                let (mut v, mut g) = (C64::ZERO, [C64::ZERO; 3]);
+                for k in 0..r {
+                    v += c[k].0 * basis[k][e];
+                    for i in 0..3 {
+                        g[i] += c[k].1[i] * basis[k][e];
+                    }
+                }
+                let scale = v.abs().max(g.iter().map(|x| x.abs()).fold(0.0, f64::max)).max(1.0);
+                assert!((out[e].0 - v).abs() <= 1e-14 * scale, "r {r} count {count} value {e}");
+                for i in 0..3 {
+                    assert!((out[e].1[i] - g[i]).abs() <= 1e-14 * scale, "r {r} count {count} gradient {i} {e}");
+                }
+            }
+        }
+    }
 }

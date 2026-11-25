@@ -42,7 +42,7 @@ pub(crate) fn hand_node(t: f64) -> Node {
     let channels = vec![channel(8, 0, 1.0, 0), channel(8, 1, 0.6, 1), channel(9, 1, 0.9, 2), channel(9, 2, 0.5, 0)];
     // No folded state: the lift has no rows (its shown rows are P's own).
     let lift = Mat::zeros(0, N);
-    Node::for_tests([0.0; 3], [0.0; 3], t, vec![0.0], vec![h], [vec![gx], vec![zero.clone()], vec![zero]], channels, hand_classes(), lift, motion_model::Making { lift: true, probes: true })
+    Node::for_tests([0.0; 3], [0.0; 3], t, vec![0.0], vec![h], [vec![gx], vec![zero.clone()], vec![zero]], channels, hand_classes(), lift, motion_model::Making { lift: true, probes: motion_model::Probing::ALL })
 }
 
 /// The hand node's blocks and its reference ground counts per block.
