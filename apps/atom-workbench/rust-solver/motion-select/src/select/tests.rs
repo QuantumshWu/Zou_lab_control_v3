@@ -342,6 +342,24 @@ mod on_a_scene {
     }
 
     #[test]
+    fn the_probes_sub_steps_hold_e_steps_within_the_shares() {
+        let (reference, g) = models(SCENE, RUN);
+        let s = scouted(&g, runs(&g));
+        let replays = Replays { model: &g };
+        let drawn = crate::select::draw(&s.runs, &g, &replays, WALKS, RUN, RUN, 0.0, 0.0).unwrap();
+        let (h, sub, _) = probe_spacing(&s, &reference, &g, &replays, &drawn).unwrap();
+        // At the spacing found, with its sub-steps (halved with h from where they were doubled), e_steps is within
+        // both shares on the probe.
+        let longest = drawn.set.paths.iter().max_by(|a, b| a.nodes.len().cmp(&b.nodes.len())).unwrap();
+        let w = drawn.windows[0];
+        let one = strata::stretch(&s.runs, &g, &replays, longest.walk, w.0, w.1).unwrap().unwrap();
+        let probe = crate::paths::Paths { set: crate::paths::PathSet { paths: vec![one] }, spacing: drawn.spacing, length: w.1 - w.0, windows: vec![w], window_ids: vec![0], run: RUN, late: None, substeps: 1 };
+        let at = strata::at_spacing(&probe, &s.runs, &replays, h, sub).unwrap();
+        let (e, _) = paths::probe(&at, &reference, &g).unwrap();
+        assert!(e.steps[0] <= paths::share() && e.steps[1] <= paths::motion_share(), "h {h} sub {sub}: {e:?}");
+    }
+
+    #[test]
     fn a_kept_walk_on_more_paths_walks_only_the_new_ones() {
         let (reference, g) = models(SCENE, RUN);
         let runs = runs(&g);
@@ -465,4 +483,11 @@ fn an_output_time_reads_its_segments_windows() {
     assert_eq!(errors::windows_of(&paths, 5.5), vec![2]);
     let one = Paths { late: None, windows: vec![(0.25, 1.25), (1.25, 2.25)], window_ids: vec![0, 1], ..paths };
     assert_eq!(errors::windows_of(&one, 3.0), vec![1], "one segment: the last before");
+}
+
+#[test]
+fn the_probe_halves_its_sub_steps_with_h() {
+    assert_eq!(halve(3.8, 8), (1.9, 4));
+    assert_eq!(halve(1.9, 4), (0.95, 2));
+    assert_eq!(halve(0.95, 1), (0.475, 1), "one sub-step at least");
 }

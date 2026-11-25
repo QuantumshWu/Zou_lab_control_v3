@@ -797,7 +797,7 @@ const LONGER: &str = "τ_mem 加长了路径";
 /// probe -- the longest walk's first read window [τ_mem, τ_mem + its width] of its start segment, from the walk's
 /// replay there (the coordinator's ruling of 2026-11-25, round 15: the opening's transient before τ_mem is not read,
 /// so it does not set h; what it carries into the read windows each path's own h/2h holds) -- the reference and the
-/// pilot's model advanced at h from the walks' step τ
+/// pilot's model advanced at h from the walks' step τ (the sub-steps' length kept as h halves, `halve`)
 /// doubled while eight nodes are left, the sub-steps doubled while the pilot's A's e_steps is past its shares (h kept),
 /// h halved until its e_nodes with e_steps is within them (the shown rows' `share`, the rate's and the force's
 /// `motion_share`, relative) and no larger than half the coarser level's; down to τ·2^−FINEST_LEVEL at most. Every path
@@ -835,8 +835,15 @@ fn probe_spacing(scouted: &Scouted, reference: &Model, pilot: &Model, walks: &dy
         if (met && converging) || h <= finest {
             return Ok((h, sub, work));
         }
-        h *= 0.5;
+        (h, sub) = halve(h, sub);
     }
+}
+
+/// The probe's next level (spec 16 §11, the coordinator's ruling of 2026-11-25, round 15 supplement 3): h halved and
+/// the sub-steps with it, one at least -- the sub-step's length, which sets e_steps, as it stood (round 11: V₂'s and
+/// V₄'s sub-steps as long as V's, the same rule).
+fn halve(h: f64, sub: usize) -> (f64, usize) {
+    (0.5 * h, (sub / 2).max(1))
 }
 
 /// One nomination walked and judged.
