@@ -9,19 +9,32 @@
 //! - kept per slot without its phase: Ĝ_k, a_k and the decay's Γ_k; per channel component L_c⁽ᵏ⁾ and ℓ_c⁽ᵏ⁾ -- the
 //!   amplitudes the neighbours' L̈ differences (`Sector::second_derivative_op`).
 
-use super::sector::compose;
 use crate::node::Node;
-use motion_core::{Mat, Work, COMPLEX, C64, ELEMENTARY};
+use motion_core::{Mat, Work, COMPLEX, C64, ELEMENTARY, MOVED};
 
-/// One channel component's amplitude and its derivative along the path, without the phase.
+/// A channel's L_c and L̇_c at the node's t on one pattern of nonzeros (row, column), row-major ascending: the union of
+/// its components' values' and gradients' nonzeros, so that L̇_c = Σ_k e^{−iΩ_k t}(−iΩ_k L_c⁽ᵏ⁾ + v·∇L_c⁽ᵏ⁾) is made on
+/// these places alone (the coordinator's ruling, round 14). Rows below `GROUND` (the channels land on the ground
+/// states).
+#[derive(Clone, Debug)]
+pub struct ChannelRates {
+    /// The places (i, k) of the nonzeros, row-major ascending.
+    pub at: Vec<(usize, usize)>,
+    /// L_c and L̇_c on `at`.
+    pub l: Vec<C64>,
+    pub ldot: Vec<C64>,
+}
+
+/// One channel component's amplitude and its derivative along the path, without the phase, on its channel's pattern.
 #[derive(Clone, Debug)]
 pub(crate) struct Part {
     pub slot: usize,
-    pub value: Mat,
-    pub grad: Mat,
+    pub value: Vec<C64>,
+    pub grad: Vec<C64>,
 }
 
-/// A node's derivative raw material (module documentation). n × n matrices, row-major, on the node's states.
+/// A node's derivative raw material (module documentation). n × n matrices, row-major, on the node's states; the
+/// channels on their nonzeros.
 #[derive(Clone, Debug)]
 pub struct Rates {
     /// The node's time (µs) and the path's velocity there (µm/µs).
@@ -29,23 +42,25 @@ pub struct Rates {
     pub velocity: [f64; 3],
     /// Ġ_lab (rad/µs²).
     pub gdot: Mat,
-    /// L_c and L̇_c composed at t, in the node's channel order.
-    pub l: Vec<Mat>,
-    pub ldot: Vec<Mat>,
+    /// Per channel, in the node's channel order, L_c and L̇_c composed at t on its nonzeros.
+    pub channels: Vec<ChannelRates>,
     /// Per slot: Ω_k, e^{−iΩ_k t}, Ĝ_k, a_k = ∇_vH_k, Γ_k.
     pub(crate) beats: Vec<f64>,
     pub(crate) phases: Vec<C64>,
     pub(crate) g: Vec<Mat>,
     pub(crate) a: Vec<Mat>,
     pub(crate) decay: Vec<Mat>,
-    /// Per channel its components.
+    /// Per channel its components, on the channel's pattern (`ChannelRates::at`).
     pub(crate) parts: Vec<Vec<Part>>,
 }
 
 impl Rates {
     /// The Rates of a node at (t, v) (spec 16 §9.3 F2). Owner: "相邻节点交接的导数原料 Rates". Precondition: the node
     /// at the path's point of time t; `velocity` the path's v there. Guarantee: the module documentation's
-    /// quantities. Work: per slot and component 3n², per channel two n³ products, counted.
+    /// quantities; the channels' on their nonzeros (`ChannelRates`). Work: per slot 5n² `COMPLEX`; per channel the
+    /// pattern's reads (one per element of its components' values and gradients) and per component and nonzero
+    /// 3·`COMPLEX` + `ELEMENTARY` (v·∇ and the phase products); the decay's −(i/2)(∇_vL†L + L†∇_vL) per row of the
+    /// pattern its nonzeros squared, twice -- counted.
     pub fn of(node: &Node, velocity: [f64; 3], t: f64) -> (Rates, Work) {
         let n = node.dimension();
         let beats: Vec<f64> = node.beats().iter().map(|b| b.value).collect();
@@ -72,48 +87,52 @@ impl Rates {
             a.push(ak);
             decay.push(Mat { rows: n, cols: n, data: node.decay(k).to_vec() });
         }
-        let (mut l, mut ldot, mut parts) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut channels, mut parts) = (Vec::new(), Vec::new());
         let half = C64::new(0.0, -0.5);
-        for c in &node.channels() {
-            let lc = compose(n, c.components.iter().map(|p| (p.slot, &p.value)), &phases, &mut work);
-            let mut beat = Mat::zeros(n, n);
-            let mut grad = Mat::zeros(n, n);
+        for c in node.channels() {
+            let mats = c.components.iter().flat_map(|p| std::iter::once(&p.value).chain(p.gradient.iter()));
+            let (at, w) = pattern(n, mats);
+            work += w;
+            let m = at.len();
+            let (mut l, mut ldot, mut grad) = (vec![C64::ZERO; m], vec![C64::ZERO; m], vec![C64::ZERO; m]);
             let mut kept = Vec::with_capacity(c.components.len());
             for p in &c.components {
                 let ph = phases[p.slot];
                 let rate = C64::new(0.0, -beats[p.slot]);
-                let mut lg = Mat::zeros(n, n);
+                let value: Vec<C64> = at.iter().map(|&(i, k)| p.value[(i, k)]).collect();
+                let mut lg = vec![C64::ZERO; m];
                 for (i, &vi) in velocity.iter().enumerate() {
-                    if vi != 0.0 {
-                        lg.add_scaled(C64::real(vi), &p.gradient[i]);
+                    if vi != 0.0 && p.gradient[i].rows == n {
+                        for (z, &(r, k)) in lg.iter_mut().zip(&at) {
+                            *z = *z + p.gradient[i][(r, k)].scale(vi);
+                        }
                     }
                 }
-                for idx in 0..n * n {
-                    beat.data[idx] = beat.data[idx].mul_add(rate * p.value.data[idx], ph);
-                    grad.data[idx] = grad.data[idx].mul_add(lg.data[idx], ph);
+                for e in 0..m {
+                    l[e] = l[e].mul_add(value[e], ph);
+                    ldot[e] = ldot[e].mul_add(rate * value[e], ph);
+                    grad[e] = grad[e].mul_add(lg[e], ph);
                 }
-                work += Work(5.0 * COMPLEX * (n * n) as f64);
-                kept.push(Part { slot: p.slot, value: p.value.clone(), grad: lg });
+                work += Work((3.0 * COMPLEX + ELEMENTARY) * m as f64);
+                kept.push(Part { slot: p.slot, value, grad: lg });
             }
-            // −(i/2)·∇_vΓ into Ġ, from the gradients alone.
-            // The channels land on the ground states: their rows below g alone are nonzero.
-            let (p1, w1) = ground_adjoint_mul(&grad, &lc);
-            let (p2, w2) = ground_adjoint_mul(&lc, &grad);
-            work += w1 + w2;
-            for idx in 0..n * n {
-                gdot.data[idx] = gdot.data[idx].mul_add(half, p1.data[idx] + p2.data[idx]);
+            // −(i/2)·∇_vΓ into Ġ, from the gradients alone: −(i/2)(∇_vL†L + L†∇_vL), row by row of the pattern.
+            work += adjoint_product_into(&mut gdot, half, &at, &grad, &l);
+            work += adjoint_product_into(&mut gdot, half, &at, &l, &grad);
+            for e in 0..m {
+                ldot[e] = ldot[e] + grad[e];
             }
-            work += beat.add_scaled(C64::ONE, &grad) + Work(COMPLEX * (n * n) as f64);
-            l.push(lc);
-            ldot.push(beat);
+            work += Work(2.0 * m as f64);
+            channels.push(ChannelRates { at, l, ldot });
             parts.push(kept);
         }
-        (Rates { t, velocity, gdot, l, ldot, beats, phases, g, a, decay, parts }, work)
+        (Rates { t, velocity, gdot, channels, beats, phases, g, a, decay, parts }, work)
     }
 
     /// 𝓛̇†O in the lab basis (n × n), the adjoint derivative of the generator on an observable O (n × n):
     /// i(Ġ†O − O·Ġ) + Σ_c(L̇_c†·O·L_c + L_c†·O·L̇_c) (the step's K_f⁽¹⁾, `14_step.md` §7). Guarantee:
-    /// tr(O·L̇ρ) = tr((𝓛̇†O)·ρ) for every ρ, to round-off. Work: 2 + 4 n³ products per channel, counted.
+    /// tr(O·L̇ρ) = tr((𝓛̇†O)·ρ) for every ρ, to round-off. Work: two n³ products for Ġ; per channel and half, P = O·L
+    /// (n per nonzero) and L̇†·P (n per nonzero), `COMPLEX`, counted (the coordinator's ruling, round 14).
     pub fn adjoint(&self, o: &Mat) -> (Mat, Work) {
         let n = o.rows;
         let (go, w1) = Mat::adjoint_mul(&self.gdot, o);
@@ -122,25 +141,70 @@ impl Rates {
         let mut out = Mat::zeros(n, n);
         work += out.add_scaled(C64::I, &go);
         work += out.add_scaled(-C64::I, &og);
-        for (l, ld) in self.l.iter().zip(&self.ldot) {
-            let (ol, w1) = Mat::mul(o, l);
-            let (old, w2) = Mat::mul(o, ld);
-            let (a, w3) = Mat::adjoint_mul(ld, &ol);
-            let (b, w4) = Mat::adjoint_mul(l, &old);
-            work += w1 + w2 + w3 + w4;
-            work += out.add_scaled(C64::ONE, &a);
-            work += out.add_scaled(C64::ONE, &b);
+        let mut p = Mat::zeros(n, n);
+        for ch in &self.channels {
+            for (first, second) in [(&ch.ldot, &ch.l), (&ch.l, &ch.ldot)] {
+                // P = O·second: column k += O[:, i]·second_ik.
+                p.data.fill(C64::ZERO);
+                for (&(i, k), &z) in ch.at.iter().zip(second) {
+                    for r in 0..n {
+                        p.data[r * n + k] = p.data[r * n + k].mul_add(o.data[r * n + i], z);
+                    }
+                }
+                // out += first†·P: row a += conj(first_ia)·P[i, :].
+                for (&(i, a), &z) in ch.at.iter().zip(first) {
+                    let zc = z.conj();
+                    for b in 0..n {
+                        out.data[a * n + b] = out.data[a * n + b].mul_add(zc, p.data[i * n + b]);
+                    }
+                }
+                work += Work(2.0 * COMPLEX * (n * ch.at.len()) as f64);
+            }
         }
         (out, work)
     }
 }
 
-/// a†·b of two matrices whose rows past the first g = min(`GROUND`, n) are nought (the channels and their derivatives
-/// land on the ground states): (n × g)·(g × n). Work: n²·g `COMPLEX`.
-fn ground_adjoint_mul(a: &Mat, b: &Mat) -> (Mat, Work) {
-    let n = a.rows;
-    let g = motion_atom::GROUND.min(n);
-    debug_assert!(a.data[g * n..].iter().chain(&b.data[g * n..]).all(|z| *z == C64::ZERO), "rows past the ground states");
-    let top = |m: &Mat| Mat { rows: g, cols: n, data: m.data[..g * n].to_vec() };
-    Mat::adjoint_mul(&top(a), &top(b))
+/// The nonzero places of the n × n matrices `mats` together (their union), row-major ascending; matrices of another
+/// size (an absent gradient) are skipped. Work: one per element read.
+pub(crate) fn pattern<'a>(n: usize, mats: impl Iterator<Item = &'a Mat>) -> (Vec<(usize, usize)>, Work) {
+    let mut seen = vec![false; n * n];
+    let mut read = 0usize;
+    for m in mats {
+        if m.rows != n || m.cols != n {
+            continue;
+        }
+        for (s, z) in seen.iter_mut().zip(&m.data) {
+            *s |= *z != C64::ZERO;
+        }
+        read += n * n;
+    }
+    let at = (0..n * n).filter(|&e| seen[e]).map(|e| (e / n, e % n)).collect();
+    (at, Work(read as f64))
+}
+
+/// out += α·A†B of two matrices on one pattern `at` (row-major ascending): out_ab += α·Σ_i conj(A_ia)·B_ib over each
+/// row i's nonzeros. Work: per row its nonzeros squared `COMPLEX` and `MOVED`, and α's products.
+fn adjoint_product_into(out: &mut Mat, alpha: C64, at: &[(usize, usize)], a: &[C64], b: &[C64]) -> Work {
+    let n = out.cols;
+    let mut work = 0.0;
+    let mut start = 0;
+    while start < at.len() {
+        let row = at[start].0;
+        let mut end = start;
+        while end < at.len() && at[end].0 == row {
+            end += 1;
+        }
+        for x in start..end {
+            let ax = alpha * a[x].conj();
+            for y in start..end {
+                let e = at[x].1 * n + at[y].1;
+                out.data[e] = out.data[e].mul_add(ax, b[y]);
+            }
+        }
+        let k = (end - start) as f64;
+        work += COMPLEX * (k * k + k) + MOVED * k * k;
+        start = end;
+    }
+    Work(work)
 }

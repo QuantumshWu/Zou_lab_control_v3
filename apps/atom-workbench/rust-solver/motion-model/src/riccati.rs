@@ -41,7 +41,7 @@ mod rates;
 mod sector;
 
 pub use kron::FastBlock;
-pub use rates::Rates;
+pub use rates::{ChannelRates, Rates};
 pub use sector::DerivOp;
 
 use iterate::{before_last, fixed_point, frobenius};
@@ -444,15 +444,43 @@ pub fn memory(eigenvalues: &[C64]) -> f64 {
 /// anti-Hermitian rest round-off); `Unseparated` (`Stage::Solve`) where I − YX is singular. Work: (−Λ_F)⁻ᵀ on three
 /// right-hand sides by Woodbury through r, the s-dimensional (I − YX) solve and the basis changes, counted.
 pub fn fast_noise(fold: &Fold, dual: &Dual, probes: &[Mat; 3]) -> Result<([Herm; 3], Work), Unseparated> {
-    let (q, s) = (fold.x.rows, fold.x.cols);
-    let n = fold.basis.n;
     let mut work = Work::default();
-    // The probes on the dressed places, their P and Q parts: rhs = f_Q + Yᵀf_P (q × 3), f_P kept (s × 3).
+    let mut f: [Vec<C64>; 3] = Default::default();
+    for (slot, probe) in f.iter_mut().zip(probes) {
+        let (v, w) = functional(fold, probe);
+        work += w;
+        *slot = v;
+    }
+    let (k, w) = fast_noise_places(fold, dual, &f)?;
+    work += w;
+    let mut out: [Herm; 3] = Default::default();
+    for (slot, kv) in out.iter_mut().zip(&k) {
+        let (h, w) = operator(fold, kv);
+        work += w;
+        *slot = h;
+    }
+    Ok((out, work))
+}
+
+/// The functional of a lab operator O (n × n) on a fold's dressed places: f_(ab) with tr(Oρ) = Σ f_(ab)ρ̂_(ab), ρ̂
+/// = WρW† (`Sector::functional` on the fold's sector; `fast_noise`'s first part, public for the step's callers that
+/// keep the probes on the places, the coordinator's ruling, round 14). Work: two n × n × n products.
+pub fn functional(fold: &Fold, o: &Mat) -> (Vec<C64>, Work) {
+    functional_of(&fold.basis, o)
+}
+
+/// K_f on the places (`fast_noise`'s middle, the coordinator's ruling, round 14): from the probes' functionals f_a on
+/// the fold's places (`functional`), k_a on the places with tr(K_aρ) = Σ k_(ab)ρ̂_(ab) -- k_Q = w + Yᵀ(I − YX)⁻ᵀXᵀw,
+/// w = (−Λ_F)⁻ᵀ(f_Q + Yᵀf_P), k_P = −Xᵀk_Q. Precondition: f of the fold's dimension. Guarantee: as `fast_noise`
+/// before the operator and its Hermitian part. `Unseparated` (`Stage::Solve`) where I − YX is singular. Work: the
+/// Woodbury solve on three right-hand sides, the s-dimensional solve and the products, counted.
+pub fn fast_noise_places(fold: &Fold, dual: &Dual, f: &[Vec<C64>; 3]) -> Result<([Vec<C64>; 3], Work), Unseparated> {
+    let (q, s) = (fold.x.rows, fold.x.cols);
+    let mut work = Work::default();
+    // The probes' P and Q parts: rhs = f_Q + Yᵀf_P (q × 3), f_P kept (s × 3).
     let mut fp = Mat::zeros(s, 3);
     let mut fq = Mat::zeros(q, 3);
-    for (a, probe) in probes.iter().enumerate() {
-        let (f, w) = functional_of(&fold.basis, probe);
-        work += w;
+    for (a, f) in f.iter().enumerate() {
         for (i, &k) in fold.p.iter().enumerate() {
             fp[(i, a)] = f[k];
         }
@@ -493,28 +521,33 @@ pub fn fast_noise(fold: &Fold, dual: &Dual, probes: &[Mat; 3]) -> Result<([Herm;
         *v = -*v;
     }
     work += Work(MOVED * 2.0 * (q * s + s * s) as f64);
-    // Back to the lab: tr(Kρ) = Σ k_(ab)ρ̂_(ab), ρ̂ = WρW†, so K = W†·k̃ᵀ·W, k̃_ab = k_(ab).
-    let mut out: [Herm; 3] = Default::default();
-    for (a, slot) in out.iter_mut().enumerate() {
-        let mut kv = vec![C64::ZERO; fold.dimension];
+    let mut out: [Vec<C64>; 3] = Default::default();
+    for (a, kv) in out.iter_mut().enumerate() {
+        *kv = vec![C64::ZERO; fold.dimension];
         for (i, &k) in fold.p.iter().enumerate() {
             kv[k] = kp[(i, a)];
         }
         for (i, &k) in fold.f.iter().enumerate() {
             kv[k] = kq[(i, a)];
         }
-        let (k, w) = operator_of(&fold.basis, &kv);
-        work += w;
-        let mut h = Mat::zeros(n, n);
-        for i in 0..n {
-            for j in 0..n {
-                h[(i, j)] = (k[(i, j)] + k[(j, i)].conj()).scale(0.5);
-            }
-        }
-        work += Work((MOVED + 2.0) * (n * n) as f64);
-        *slot = Herm(h);
     }
     Ok((out, work))
+}
+
+/// The lab operator of a functional f on a fold's places, its Hermitian part (K + K†)/2: tr(Kρ) = Σ f_(ab)ρ̂_(ab), K =
+/// W†·f̃ᵀ·W (`Sector::operator` on the fold's sector; `fast_noise`'s last part, the coordinator's ruling, round 14).
+/// Work: two n × n × n products and the Hermitian part.
+pub fn operator(fold: &Fold, f: &[C64]) -> (Herm, Work) {
+    let n = fold.basis.n;
+    let (k, mut work) = operator_of(&fold.basis, f);
+    let mut h = Mat::zeros(n, n);
+    for i in 0..n {
+        for j in 0..n {
+            h[(i, j)] = (k[(i, j)] + k[(j, i)].conj()).scale(0.5);
+        }
+    }
+    work += Work((MOVED + 2.0) * (n * n) as f64);
+    (Herm(h), work)
 }
 
 /// The columns `idx` of m.
