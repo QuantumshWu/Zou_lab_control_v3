@@ -18,7 +18,7 @@ pub(crate) struct ModelSide<'a> {
     pub fold: &'a FoldPlan,
     pub layout: &'a Arc<NodeLayout>,
     pub kinematics: &'a Kinematics,
-    pub directions: Vec<Vec3>,
+    pub directions: &'a [Vec3],
     pub point: &'a dyn Fn(Vec3, Vec3) -> Point,
     pub tweezer: &'a crate::fold::Tweezer,
     pub scene: &'a motion_atom::Scene,
@@ -50,7 +50,7 @@ pub(crate) fn buy_tables(side: &ModelSide, walked: &Walked) -> Result<(Option<Ar
         points: walked.points(),
         low: walked.least_s,
         kappa_escape: side.kinematics.kappa_escape,
-        directions: side.directions.clone(),
+        directions: side.directions.to_vec(),
         point: side.point,
         inputs: &|p: &Point| inputs_at(side, p),
         factor: side.factor,
@@ -65,7 +65,7 @@ pub(crate) fn buy_tables(side: &ModelSide, walked: &Walked) -> Result<(Option<Ar
 /// thread's buffers of `model`.
 pub(crate) fn table_node(model: u64, side: &ModelSide, tables: &Tables, point: &Point, making: Making) -> Result<NodeRef, Refused> {
     let mut node = take_node(model, side.layout);
-    node.start(point.r, point.kappa, point.t, making);
+    let started = node.start(point.r, point.kappa, point.t, making);
     let (truncation, member_spread) = inputs_at(side, point);
     let inputs = NodeInputs { truncation, member_spread };
     let rule = TermsRule::Share(tables.share);
@@ -79,6 +79,7 @@ pub(crate) fn table_node(model: u64, side: &ModelSide, tables: &Tables, point: &
             if m.beyond {
                 tables.beyond.fetch_add(1, Ordering::Relaxed);
             }
+            node.work += started;
             Ok(node)
         }
         Err(e) => {

@@ -45,6 +45,23 @@ mod reach;
 
 pub use read::Tables as Plan;
 pub(crate) use glue::{buy_tables, table_node, ModelSide};
+#[cfg(test)]
+pub(crate) use glue::inputs_at as glue_inputs_at;
+/// The last table node as written before D12 with the `most` it read (tests).
+#[cfg(test)]
+pub(crate) fn before_d12() -> Option<(crate::node::Node, [[f64; 2]; 3])> {
+    read::BEFORE_D12.with(|b| b.borrow_mut().take())
+}
+/// Keep the next table nodes before D12 (`before_d12`) on this thread (tests).
+#[cfg(test)]
+pub(crate) fn keep_before_d12(keep: bool) {
+    read::KEEP_BEFORE_D12.with(|k| k.set(keep));
+}
+/// The table node's stage times so far (seconds), reset to zero (tests' profile).
+#[cfg(test)]
+pub(crate) fn read_stages_reset() -> [f64; 10] {
+    read::STAGES.with(|s| std::mem::take(&mut *s.borrow_mut()))
+}
 
 pub use reach::{IntensityBox, Reach};
 
