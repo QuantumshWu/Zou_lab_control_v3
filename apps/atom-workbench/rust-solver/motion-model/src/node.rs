@@ -15,9 +15,11 @@
 //! - `elements_of(slot)`, `waves_of(class)`: the flat layout's accessors.
 //!
 //! **Beats and frames** (the crate's convention): a slow element b ← a on component c lies on the beat
-//! v = c − θ_b + θ_a (θ the states' frame vectors, `Scene::frame`); a slot's value at the node is
-//! frequency(v) − doppler(v, κ); the rest slot's diagonal holds −(frequency(θ_s) − doppler(θ_s, κ)): the node gives
-//! the generator in the frame ψ_s = e^{−i f(θ_s) t}·x_s.
+//! v = c − θ_b + θ_a (θ the states' frame vectors, `Scene::frame`); a slot's value at the node is the rest-frame
+//! frequency(v), independent of κ (the Doppler shift enters the fold's denominators alone -- `12_structure_fold.md`
+//! §5.2's δ, the tables' Doppler moments -- and the step's Doppler frame and spatial phase, never a beat's value); the
+//! rest slot's diagonal holds −frequency(θ_s): the node gives the generator in the frame ψ_s = e^{−i f(θ_s) t}·x_s.
+//! Slots are told apart by lab frequency: beams of one frequency share one slot.
 //! A slot of value Ω_k varies in time as Ĝ_k·e^{−iΩ_k t} (the fold's H⁽ᶜ⁾e^{−if_c t} sign; ∂ₜ gives −iΩ_k), a
 //! channel's component likewise. Every node is made by `Node::empty` (it counts the node,
 //! `nodes_made`) and filled in place by the fold, the split and the tables.
@@ -66,6 +68,27 @@ pub struct Class {
     pub spread: f64,
     /// The bound of the absorbed wave number one jump carries (rad/µm).
     pub absorbed: f64,
+}
+
+impl Class {
+    /// The class of a jump source's elements from their photon frequencies ω (rad/µs, by energy conservation, spec
+    /// §1) and the bound of the absorbed wave number one jump carries (rad/µm). Owner: "光子类、波数、散布". The wave
+    /// numbers k = ω/c (c in µm/µs); elements of ω ≤ 0 carry W = 0, a structural zero, and are not in the class.
+    /// Guarantee: `wave_number` the middle and `spread` the half width of the elements' k; none for a class without
+    /// an element of ω > 0. Work: 2 per element + `DIVISION`.
+    pub(crate) fn of(frequencies: &[f64], absorbed: f64) -> Option<Class> {
+        let c = motion_core::units::SPEED_OF_LIGHT; // m/s = µm/µs
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for &w in frequencies.iter().filter(|&&w| w > 0.0) {
+            lo = lo.min(w);
+            hi = hi.max(w);
+        }
+        if !(lo <= hi) {
+            return None;
+        }
+        let (k_lo, k_hi) = (lo / c, hi / c);
+        Some(Class { wave_number: 0.5 * (k_lo + k_hi), spread: 0.5 * (k_hi - k_lo), absorbed })
+    }
 }
 
 /// One channel at a node (spec §1): a jump operator L_c(t) = Σ_k L_c⁽ᵏ⁾·e^{−iΩ_k t}, its components on the node's
