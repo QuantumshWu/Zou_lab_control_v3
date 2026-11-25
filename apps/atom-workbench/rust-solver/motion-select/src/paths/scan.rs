@@ -1,7 +1,10 @@
 //! One forward scan of one model along one path (spec `16_refold_paths.md` §9.2 P1, §9.4–§9.9): every variant at
-//! once; the nodes made in blocks of B = 2 × the pool's threads, in parallel within a block and taken in node order
-//! (bit-for-bit, whatever the threads); a node's Rates kept with it until the next block's Site needs it; a Site let
-//! go once the slowest variant has passed it, so at most 4 + 1 + B are held (§9.7).
+//! once; the nodes made in blocks of B = 2 × the pool's threads and taken in node order; a node's Rates kept with it
+//! until the next block's Site needs it; a Site let go once the slowest variant has passed it, so at most 4 + 1 + B are
+//! held (§9.7). One layer of parallelism only, between the paths (`walk_model`): with the blocks in parallel too the
+//! pool was oversubscribed (PGC3D, 2026-11-25: a slow Site 0.70 s of thread time with both layers, 0.115 s serial;
+//! in 150 s the paths alone reached h = 2.5 µs at 0.093 s a Site, the blocks alone h = 5 µs at 0.13 s), the
+//! coordinator's ruling: the one layer of least total time.
 //!
 //! Each variant v is advanced from node to node by its cell (§9.5): from its node to the boundary half way to the
 //! next visited node, handed over there (§9.6), on by the next node's cell to it, read there (§9.9). The value variant
@@ -20,7 +23,6 @@ use super::{Path, Paths};
 use crate::landing::Landing;
 use motion_core::{Mat, Vec3, Work, C64};
 use motion_model::Model;
-use rayon::prelude::*;
 use std::collections::BTreeMap;
 
 /// Where the variants begin: the scout's ground block at the path's first separated node, or a rescan's entry (per
@@ -163,7 +165,7 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
             let upto = (made + block).min(last + 1);
             let need: Vec<usize> = (made.saturating_sub(1)..=upto.min(last)).filter(|i| !made_nodes.contains_key(i)).collect();
             let built: Vec<Result<((NodeRef, Rates), Work), String>> = need
-                .par_iter()
+                .iter()
                 .map(|&i| {
                     let (t, r, kappa) = nodes[i];
                     let node = model.point_node(r, kappa, t, super::site::READ)?;
@@ -180,7 +182,7 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
             }
             let range: Vec<usize> = (made..upto).collect();
             let made_sites: Vec<Result<(Option<Site>, Work), String>> = range
-                .par_iter()
+                .iter()
                 .map(|&i| {
                     let (node, at) = &made_nodes[&i];
                     let lo = if i > 0 { made_nodes.get(&(i - 1)).map(|x| &x.1) } else { None };
