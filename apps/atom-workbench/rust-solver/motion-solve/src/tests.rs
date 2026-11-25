@@ -37,14 +37,25 @@ fn the_same_request_solves_bit_for_bit_the_same() {
     assert!(a.iter().any(|m| m.contains("Product")));
 }
 
-/// The end-to-end report of one scene (a measurement, ignored): `ZLC_SCENE` the testing scene, `ZLC_US` the run's
-/// length (µs), `ZLC_SAMPLES` the outputs. Prints the messages with their times, P, τ, the trajectories, the last
+/// The end-to-end report of one scene (a measurement, ignored): `ZLC_REQUEST` a contract request's JSON file, read by
+/// `Request::from_native` (the app's own configurations, e.g. motion/refs/requests/PGC3D_1ms.json), else `ZLC_SCENE`
+/// the testing scene; `ZLC_US` the run's length (µs), `ZLC_SAMPLES` the outputs, each overriding the request's. Prints the messages with their times, P, τ, the trajectories, the last
 /// output's readings with their accounts (A, c, S, E, target), the beyond outputs, the stages' times and work.
 #[test]
 #[ignore = "an end-to-end measurement, run by name"]
 fn report() {
-    let scene = std::env::var("ZLC_SCENE").unwrap_or_else(|_| "two-level-rest".into());
-    let mut r = testing::scene(&scene);
+    let (scene, mut r) = match std::env::var("ZLC_REQUEST") {
+        Ok(path) => {
+            let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+            let line: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{path}: {e}"));
+            (path, Request::from_native(&line).unwrap_or_else(|e| panic!("refused: {e}")))
+        }
+        Err(_) => {
+            let scene = std::env::var("ZLC_SCENE").unwrap_or_else(|_| "two-level-rest".into());
+            let request = testing::scene(&scene);
+            (scene, request)
+        }
+    };
     let length: f64 = std::env::var("ZLC_US").ok().and_then(|x| x.parse().ok()).unwrap_or(*r.times_us.last().unwrap());
     let samples: usize = std::env::var("ZLC_SAMPLES").ok().and_then(|x| x.parse().ok()).unwrap_or(r.times_us.len());
     r.times_us = (0..samples).map(|i| length * i as f64 / (samples - 1) as f64).collect();
