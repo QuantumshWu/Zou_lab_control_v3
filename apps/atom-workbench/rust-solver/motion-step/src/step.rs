@@ -487,6 +487,7 @@ impl Step {
         let mut readings = Vec::new();
         let mut next_stop = 0usize;
         let mut weighed = state.cut;
+        let mut interpolated = 0.0_f64;
         let fraction = |t: f64| (t - tm) / tau;
         for &(lo, hi) in &[(-0.5, 0.0), (0.0, 0.5)] {
             if s_a < lo {
@@ -495,6 +496,8 @@ impl Step {
             while s_a < hi {
                 let (skip, w) = picture.begin(s_a, hi, &x_a);
                 work += w.0;
+                // The dense output's quintic, booked over the skip's width (spec §2): ∫x dt as the nodes' deviation.
+                interpolated += skip.bound * (hi - s_a) * tau;
                 let (bandwidth, w) = picture.envelope(&skip.z, hi - s_a, &mut amplitudes, &bound);
                 work += w.0;
                 let norm_a: f64 = x_a.iter().map(|c| c.norm_sqr()).sum();
@@ -796,7 +799,7 @@ impl Step {
                             *state = State { t, r: rh, kappa: at_jump, psi: to_psi(&x_a, j.u), jumps: state.jumps, log_norm: 0.0, cut: None };
                             // The step before the jump on the reference flow alone (the windows and readings take it).
                             let path = Path { reference, t0, tau, r0: r_start, kappa0: kappa_start, drive: [0.0; 3], factor: [[0.0; 3]; 3], increment: [0.0; 3], moment: [0.0; 3], hbar_over_mass: hm };
-                            return Ok(Stepped { deviation: deviation(&nodes, tau), unresolved: false, lost: Some(t), readings, photons, fast_account: (0.0, 0.0), walked, hazard: start_hazard, jump_work, path: Some(path), work: Work(work) });
+                            return Ok(Stepped { deviation: deviation(&nodes, tau, interpolated), unresolved: false, lost: Some(t), readings, photons, fast_account: (0.0, 0.0), walked, hazard: start_hazard, jump_work, path: Some(path), work: Work(work) });
                         }
                     }
                 }
@@ -883,22 +886,23 @@ impl Step {
         };
         *state = State { t: t0 + tau, r: r1, kappa: k1, psi: psi.iter().map(|c| c.scale(scale)).collect(), jumps: state.jumps, log_norm: law_a, cut: weighed };
         work += n as f64 * (ELEMENTARY + 2.0 * COMPLEX);
-        Ok(Stepped { deviation: deviation(&nodes, tau), unresolved: false, lost: None, readings, photons, fast_account, walked, hazard: start_hazard, jump_work, path: Some(path), work: Work(work) })
+        Ok(Stepped { deviation: deviation(&nodes, tau, interpolated), unresolved: false, lost: None, readings, photons, fast_account, walked, hazard: start_hazard, jump_work, path: Some(path), work: Work(work) })
     }
 }
 
 /// A complex move.
 const MOVED_C: f64 = motion_core::MOVED;
 
-/// The step's largest node deviation times τ.
-fn deviation(nodes: &[&Node], tau: f64) -> (f64, f64) {
+/// The step's largest node deviation times τ, and the dense output's quintic over its skips (`interpolated`, ∫ of the
+/// bound relative to the state, spec §2), added to both.
+fn deviation(nodes: &[&Node], tau: f64, interpolated: f64) -> (f64, f64) {
     let (mut p, mut t) = (0.0_f64, 0.0_f64);
     for node in nodes {
         let [x_pop, x_t] = node.deviation();
         p = p.max(x_pop);
         t = t.max(x_t);
     }
-    (p * tau, t * tau)
+    (p * tau + interpolated, t * tau + interpolated)
 }
 
 
