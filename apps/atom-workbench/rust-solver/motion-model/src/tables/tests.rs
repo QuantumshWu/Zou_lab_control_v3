@@ -1,4 +1,5 @@
-use super::lay::{lay, points_needed, Lay};
+use super::bound::{bernstein, spacing};
+use super::buy::target_of;
 use super::reach::reach_with;
 use super::*;
 
@@ -22,37 +23,17 @@ fn tables_epsilon_formula() {
     assert_eq!(epsilon(1.0), f64::INFINITY);
 }
 
-/// The least J within the share; none when no J the table holds is.
+/// s₂′ = numerator/largest; zero without elements; infinite where the elements vanish and the bound does not; a
+/// class's base is its tail before any term; the larger of two reads a NaN as infinite.
 #[test]
-fn tables_least_terms() {
-    let tails = [1.0, 0.1, 0.01, 0.001];
-    assert_eq!(least_terms(|j| tails[j - 1], 0.05, 4), Some(3));
-    assert_eq!(least_terms(|j| tails[j - 1], 2.0, 4), Some(1));
-    assert_eq!(least_terms(|j| tails[j - 1], 1e-4, 4), None);
-}
-
-/// s₂′ = numerator/largest; zero without elements; infinite where the elements vanish and the bound does not.
-#[test]
-fn tables_s2_scale() {
+fn tables_s2_base_most() {
     let c = |n: f64, l: f64| ClassScale { class: ElementClass::Jump, numerator: n, largest: l };
     assert_eq!(s2(&c(3.0, 1.5)), 2.0);
     assert_eq!(s2(&c(0.0, 0.0)), 0.0);
     assert_eq!(s2(&c(1.0, 0.0)), f64::INFINITY);
-}
-
-/// A side's deviation is the largest tail base·ρⁿ over the value classes, plus the interpolation booked, plus the
-/// largest ΔG part base·ε_p (base = ‖R‖·s₂′/(1 − ρ)); gradient classes take no part; a NaN is infinite.
-#[test]
-fn tables_side_deviation_parts() {
-    let a = ClassScale { class: ElementClass::Generator, numerator: 2.0, largest: 1.0 };
-    let b = ClassScale { class: ElementClass::Jump, numerator: 1.0, largest: 1.0 };
-    let g = ClassScale { class: ElementClass::GeneratorGradient, numerator: 9.0, largest: 1.0 };
-    let base = 3.0 * 2.0 / (1.0 - 0.5);
-    let want = base * 0.25 + 1e-3 + base * 1e-4;
-    let got = side_deviation(&[a, b, g], 3.0, 0.5, 2, 1e-3, 1e-4);
-    assert!((got - want).abs() <= 1e-15 * want, "{got} vs {want}");
-    let nan = ClassScale { class: ElementClass::Lift, numerator: f64::NAN, largest: 1.0 };
-    assert_eq!(side_deviation(&[a, nan], 3.0, 0.5, 2, 0.0, 0.0), f64::INFINITY);
+    assert_eq!(base(&c(3.0, 1.5), 2.0, 0.5), 2.0 * 2.0 / 0.5);
+    assert_eq!(most(1.0, f64::NAN), f64::INFINITY);
+    assert_eq!(most(1.0, 2.0), 2.0);
     assert!(ElementClass::Lift.is_rate() && !ElementClass::JumpGradient.is_rate());
 }
 
@@ -69,29 +50,14 @@ fn tables_weight_rule() {
     assert_eq!(weight(1.0, 0.0, TEMPERATURE_TARGET), f64::INFINITY);
 }
 
-/// The piece verdict: void at a finite r_p with x ≥ 1, or a piece not held whose ratio stopped falling; kept when
-/// held within the share; else halved.
+/// The pieces' target (the prototype's `target_of`): the values' the least of share_r/q and share_f/a, the slopes'
+/// what the values leave of share_f over b.
 #[test]
-fn tables_lay_verdicts() {
-    assert_eq!(lay(1.0, 1.0, 0.0, 1e-3, true), Lay::Void);
-    assert_eq!(lay(1.0, 0.5, 1e-4, 1e-3, false), Lay::Keep);
-    assert_eq!(lay(1.0, 0.5, 1e-2, 1e-3, true), Lay::Halve);
-    assert_eq!(lay(f64::INFINITY, 0.0, 0.0, 1e-3, true), Lay::Halve);
-    assert_eq!(lay(f64::INFINITY, 0.0, 0.0, 1e-3, false), Lay::Void);
-    assert_eq!(lay(1.0, 0.5, 1e-2, 1e-3, false), Lay::Void);
-}
-
-/// The points: the least n with 4Mρ⁻ⁿ/(ρ − 1) ≤ share, none without an ellipse, two for a constant.
-#[test]
-fn tables_points_needed() {
-    let (t, m, share) = (3.0_f64, 8.0, 1e-6);
-    let rho = t + (t * t - 1.0).sqrt();
-    let n = points_needed(t, m, share);
-    let bound = |n: f64| 4.0 * m * rho.powf(-n) / (rho - 1.0);
-    assert!(bound(n) <= share && bound(n - 1.0) > share, "{n}");
-    assert_eq!(points_needed(1.0, m, share), f64::INFINITY);
-    assert_eq!(points_needed(f64::INFINITY, m, share), 2.0);
-    assert!(points_needed(6.0, m, share) < n);
+fn tables_target_of_ratios() {
+    assert_eq!(target_of([1e-4, 1e-2], [2.0, 0.0, 1.0]), [5e-5, 1e-2]);
+    let [v, s] = target_of([1e-4, 1e-2], [2.0, 1000.0, 4.0]);
+    assert_eq!(v, 1e-5);
+    assert!((s - (1e-2 - 1000.0 * 1e-5) / 4.0).abs() <= 1e-18);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -101,6 +67,8 @@ fn tables_points_needed() {
 struct Toy {
     blocks: Vec<Affine>,
     segments: Vec<Segment>,
+    /// L = ℓ† (1 × 2), U = d (2 × 1).
+    legs: (Mat, Mat),
 }
 
 struct ToyPoint {
@@ -118,7 +86,9 @@ impl Toy {
         let b = Mat { rows: 2, cols: 2, data: vec![c(-3.0, -0.5), c(0.4, 0.0), c(0.4, 0.0), c(-5.0, -0.3)] };
         let s = Mat { rows: 2, cols: 2, data: vec![c(-1.0, 0.0), c(0.2, 0.0), c(0.2, 0.0), c(-0.6, 0.0)] };
         let seg = Segment { block: 0, columns: vec![(0.0, 0.0)], column_offset: 0.0, rows: 1, cols: 1, hermitian_half: false, class: ElementClass::Generator, leg_row_norms: vec![1.0] };
-        Toy { blocks: vec![Affine { b, s }], segments: vec![seg] }
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        let legs = (Mat { rows: 1, cols: 2, data: vec![C64::real(h); 2] }, Mat { rows: 2, cols: 1, data: vec![C64::real(h); 2] });
+        Toy { blocks: vec![Affine { b, s }], segments: vec![seg], legs }
     }
     /// ℓ†R^{J+1}d with ℓ = d = (1, 1)/√2, by repeated solves.
     fn exact(&self, s: f64, j: usize) -> C64 {
@@ -176,17 +146,23 @@ impl Tabled for Toy {
     fn residual(&self, _a: f64, _b: f64) -> (Residual, Work) {
         (Residual { delta_g: 1e-9, gradient: 0.0 }, Work(1.0))
     }
+    fn legs(&self, _segment: usize) -> Option<(&Mat, &Mat)> {
+        Some((&self.legs.0, &self.legs.1))
+    }
+    fn interpolated(&self, p: &ToyPoint, bounds: &[Vec<[f64; 2]>], terms: Terms) -> Option<(Vec<ClassInterpolation>, Work)> {
+        let values = (0..terms.rate).map(|j| p.a.abs() * p.delta.abs().powi(j as i32) * bounds[0][j][0]).sum();
+        Some((vec![ClassInterpolation { class: ElementClass::Generator, values, through_values: 0.0, slopes: 0.0 }], Work(1.0)))
+    }
     fn reach_columns(&self) -> (Vec<ReachColumn>, usize) {
         let col = ReachColumn { block: 0, offset: 0, z: 0.0, energy_slope: 0.0, doppler: 0.01, drift: 1e-3, wobble: vec![1e-3; 4], coupling: vec![1.0, 0.5] };
         (vec![col], 2)
     }
 }
 
-/// The purchase covers [0, 1] with pieces end to end, chooses a pair of the candidates, and every held piece's
-/// interpolants agree with the exact fixed matrices within the tolerance (the laying share ÷ the samples' largest
-/// base) times ‖R‖^{J+1}.
+/// The purchase covers [low, 1] with pieces end to end, chooses a pair of the candidates, and every held piece's
+/// interpolant of an entry agrees with the exact fixed matrix within its entry bound E, on and between the samples.
 #[test]
-fn tables_buy_lays_pieces_within_share() {
+fn tables_buy_pieces_within_their_bounds() {
     let toy = Toy::new();
     let reach = Reach { kappa_escape: 1.0, boxes: Vec::new() };
     let samples = [[0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [0.0, 1.0, 1.0], [1.0, 0.0, -1.0]];
@@ -195,28 +171,28 @@ fn tables_buy_lays_pieces_within_share() {
     assert!(work.0 > 0.0);
     let (jr, jf) = plan.record().terms;
     assert!((1..=CANDIDATE_TERMS).contains(&jr) && (1..=CANDIDATE_TERMS).contains(&jf));
-    assert_eq!(plan.pieces[0].s_lo, 0.0);
+    assert_eq!(plan.pieces[0].s_lo, 0.05);
     assert_eq!(plan.pieces.last().unwrap().s_hi, 1.0);
     for w in plan.pieces.windows(2) {
         assert_eq!(w[0].s_hi, w[1].s_lo);
     }
-    let share = plan.record().shares.0.min(plan.record().shares.1) / plan.measure;
     for p in &plan.pieces {
         let Some(fit) = &p.fit else { continue };
-        for k in 0..=8 {
-            let s = p.s_lo + (p.s_hi - p.s_lo) * k as f64 / 8.0;
+        assert!(fit.booked[0] >= fit.worst[0], "q ≥ 1 books at least the piece's worst");
+        for k in 0..=16 {
+            let s = p.s_lo + (p.s_hi - p.s_lo) * k as f64 / 16.0;
             for j in 0..plan.held {
                 let (re, im) = &fit.interpolants[0][j][0];
                 let got = C64::new(re.eval(s).0, im.eval(s).0);
                 let err = (got - toy.exact(s, j)).abs();
-                assert!(err <= share * fit.r_p.powi(j as i32 + 1), "s {s} J {j}: {err}");
+                assert!(err <= fit.bounds[0][j][0], "s {s} J {j}: {err} > {}", fit.bounds[0][j][0]);
             }
         }
     }
 }
 
 /// A table node agrees with the point fold's (the same contraction on the exact fixed matrices, many terms) within
-/// its own deviation, relative to the class's largest element.
+/// its own deviation, relative to the class's largest element; below the tables' least s it is refused.
 #[test]
 fn tables_node_within_its_deviation() {
     let toy = Toy::new();
@@ -232,6 +208,9 @@ fn tables_node_within_its_deviation() {
         let err = (node.generator(0)[0] - truth.generator(0)[0]).abs() / truth.generator(0)[0].abs();
         assert!(err <= node.deviation().x_pop, "{err} vs {:?}", node.deviation());
     }
+    let before = plan.record().refused;
+    assert!(node_with(&plan, &toy, &[4.0, 0.0, 0.0], &[0.0; 3], 0.0).is_none(), "s = e^-4 below the tables");
+    assert_eq!(plan.record().refused, before + 1);
 }
 
 /// The reach's boxes cover [0, 1] and every amplitude bound holds the exact |R(s)·X| at points of its box.
@@ -258,7 +237,7 @@ fn tables_reach_bounds_amplitudes() {
 }
 
 /// Where no pair of terms keeps the deviation within the targets (here ρ ≥ 1 at every sample), the purchase is a
-/// normal outcome without tables: Ok(None).
+/// normal outcome without tables: Ok(None); and a fold that gives no legs buys none either.
 #[test]
 fn tables_buy_without_a_pair_gives_no_tables() {
     let toy = Toy::new();
@@ -267,4 +246,24 @@ fn tables_buy_without_a_pair_gives_no_tables() {
     let (plan, work) = buy_with(&toy, reach, &samples, 0.05).unwrap();
     assert!(plan.is_none());
     assert!(work.0 > 0.0);
+}
+
+/// The entry bound holds the measured interpolation error of R(s)^p on a piece (the prototype's `bernstein` on
+/// second-kind points): a scalar resolvent 1/(z − g − s·σ).
+#[test]
+fn tables_bernstein_holds_a_resolvent() {
+    let (z, g, sigma) = (0.0, -2.0, -1.0);
+    let f = |s: f64, p: i32| (1.0 / (z - g - sigma * s)).powi(p);
+    for (a, b, m, p) in [(0.0, 1.0, 5usize, 1i32), (0.5, 1.0, 7, 3), (0.0, 0.25, 3, 2)] {
+        let half = 0.5 * (b - a);
+        let pts: Vec<f64> = (0..m).map(|j| 0.5 * (a + b) + half * (j as f64 * std::f64::consts::PI / (m - 1) as f64).cos()).collect();
+        let vals: Vec<f64> = pts.iter().map(|&s| f(s, p)).collect();
+        let (cheb, _) = motion_core::Chebyshev::fit(a, b, &vals);
+        let err = (0..=400).map(|i| a + (b - a) * i as f64 / 400.0).map(|s| (cheb.eval(s).0 - f(s, p)).abs()).fold(0.0, f64::max);
+        // c = 1, r = max 1/|z − λ| over the samples, k = |σ|·r.
+        let r = pts.iter().map(|&s| 1.0 / (z - g - sigma * s).abs()).fold(0.0, f64::max);
+        let bound = bernstein(1.0, r, sigma.abs() * r, half, m, p)[0];
+        assert!(err <= bound, "[{a}, {b}] m {m} p {p}: {err:e} > {bound:e}");
+        assert!(spacing(m) > 0.0);
+    }
 }

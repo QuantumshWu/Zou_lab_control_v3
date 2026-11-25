@@ -1,152 +1,303 @@
-//! The laying of the table pieces (spec `13_node.md` §2.2–§3; judgement "表的片作不作废", `20_ownership.md` §2).
+//! The pieces of the tables (spec `13_node.md` §2.2–§3; judgement "表的片作不作废", `20_ownership.md` §2), laid as the
+//! prototype lays them (impl-n 578222eb, `fold_tabled.rs` # The pieces, `Tables::layout`).
 //!
-//! A piece [a, b] (centre c, half width w) is laid to the tolerance -- the laying share ÷ the purchase samples'
-//! largest base, relative to ‖R‖^{J+1} (`tables::buy_with`) -- by its interpolation bound:
-//! - **The ellipse**: about c, ‖R(s)‖₂ ≤ ‖R_c‖₂/(1 − |s − c|·‖R_c‖₂·‖S‖₂) (G₀ affine in s), so within the disc of
-//!   radius ϱ = 1/(2‖R_c‖₂‖S‖₂) every element of R^{J+1} is analytic and below (2‖R_c‖₂)^{J+1}. The Bernstein
-//!   ellipse of the piece with semi-major axis ϱ has ρ = t + √(t² − 1), t = ϱ/w; t ≤ 1 holds no ellipse, the piece
-//!   is not held.
-//! - **The points** (the rule set with the coordinator): the least n with Bernstein's 4Mρ⁻ⁿ/(ρ − 1) ≤ share, M the
-//!   relative bound 2^{held} (each order's error within share·‖R‖^{J+1}); where that n exceeds what the two halves
-//!   need together, the piece is halved instead: the points have reached where the disc's ρ no longer lowers the
-//!   bound as fast as halving does (the samples' work and each node's evaluation both fall).
-//! - **The bounds on the samples**: the samples are the n Chebyshev points; at each the exact ‖R_i‖₂; r_p =
-//!   max_i ‖R_i‖₂/(1 − h·‖R_i‖₂·‖S‖₂), h half the largest gap between neighbouring points; x = r_p·(‖ΔG‖ + |ΔE|).
-//! - **The verdict** (`lay`): void where x ≥ 1 (halving in s does not lower ΔG); kept where r_p is finite and the
-//!   bound within the share; else halved while the piece's Neumann ratio w·‖R_c‖₂·‖S‖₂ still falls against its
-//!   parent's, void once it does not (a true singularity) or once the piece cannot be halved in floating point.
+//! - **A piece's bounds** (`bounded`): at its m Chebyshev points of the second kind, each block's spectrum at G₀(s_i);
+//!   per segment c = max ‖(LV)_row‖ · max ‖(V⁻¹U)_col‖, r = max 1/|z₀ − λ|, k = max ‖K‖₂ (`bound.rs`) and the exact
+//!   ‖R_i‖₂; r_p = max_i ‖R_i‖₂/(1 − h ‖R_i‖₂ ‖S‖₂), h the half width's farthest distance to a point (infinite where a
+//!   denominator is not positive); x = r_p(‖ΔG‖ + |ΔE|), ε_p = x/(1 − x) and r_p‖∇ΔG‖ (`moved`, infinite where x
+//!   reaches one); per segment and term the entry's bound [value, slope] with the samples' rounding (`bound.rs`); the
+//!   piece's `worst` per term its bound over the entry's scale c r^{J+1}, the J-th weighed by the reach's ratio to the J
+//!   (what it adds beside the leading term at the run's fastest atom); its `measure` for halving the Neumann ratio
+//!   h ‖R_i‖₂ ‖S‖₂ while it is at one, else the largest x.
+//! - **The points** (the rule set with the coordinator): the least m ≥ 2 whose worst is within the target; where one
+//!   point more no longer lowers it, the piece is taken at its least and halving decides.
+//! - **The laying** (`lay`): a piece holds where its worst is within the target and its resolvent is bounded (`moved`
+//!   finite), or where it cannot be halved in floating point. Else it is halved where halving helps -- every part beyond
+//!   its target falls by half: the interpolation's worst, and an unbounded resolvent's measure (its Neumann ratio,
+//!   linear in h, falls by half where ‖R_i‖₂ holds and not at all at a singularity of R; x by half), or the halves are
+//!   bounded --, and kept as it is where it does not (a piece whose resolvent stays unbounded covers nothing: its points
+//!   the fold's, refused). With `top` the piece holding s = 1 alone is followed, the halves off it set aside.
+//! - **The layout** (`layout`): the top piece first, alone, to the reach's tail at the terms and at one fewer
+//!   (ρ_reach^o/(1 − ρ_reach)), filled; the budget weighed on it gives the target and the terms kept; every piece laid to
+//!   that target at those terms.
 
-use super::{largest_resolvent, Piece, PieceFit, Tabled};
-use motion_core::{Chebyshev, Work, DIVISION, ELEMENTARY};
+use super::bound::{bernstein, floor, lebesgue, spacing};
+use super::{epsilon, Affine, Fixed, Piece, PieceFit, Segment, Tabled};
+use motion_core::{eig, Chebyshev, Mat, Work, C64, DIVISION};
 
-/// The verdict on one piece (skeleton-added).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Lay {
-    /// Held within its share.
-    Keep,
-    /// Not held: halve it.
-    Halve,
-    /// Void: its nodes take the point fold ("表拒").
-    Void,
+/// What the laying reads of the run (crate-internal).
+pub(crate) struct Ctx<'a, T: Tabled> {
+    pub t: &'a T,
+    /// ‖S‖₂ per block.
+    pub drift: Vec<f64>,
+    /// The segments' largest |ΔE|.
+    pub offset: f64,
+    /// The largest block's dimension.
+    pub largest_block: usize,
+    /// ρ at the reach's fastest atom (the worst's weight per term).
+    pub reach_rho: f64,
 }
 
-/// The verdict on a piece from its r_p, its x = r_p·(‖ΔG‖ + |ΔE|), its interpolation bound against the share, and
-/// whether its Neumann ratio still falls against the parent piece's (spec §2.2, §3). Owner: judgement "表的片作不作废".
-/// Guarantee: Void where r_p is finite and x ≥ 1, or where the piece is not held and its ratio stopped falling; Keep
-/// where r_p is finite, x < 1 and the bound within the share; else Halve. Work: 4.
-pub(crate) fn lay(r_p: f64, x: f64, bound: f64, share: f64, ratio_falls: bool) -> Lay {
-    if r_p.is_finite() && !(x < 1.0) {
-        Lay::Void
-    } else if r_p.is_finite() && bound <= share {
-        Lay::Keep
-    } else if ratio_falls {
-        Lay::Halve
-    } else {
-        Lay::Void
+/// A piece with its bounds, before its interpolants (crate-internal).
+#[derive(Clone, Debug)]
+pub(crate) struct Bounded {
+    pub range: [f64; 2],
+    pub samples: Vec<f64>,
+    /// Per sample the largest ‖R_i‖₂ over the segments.
+    pub sample_norms: Vec<f64>,
+    /// Per sample the exact fixed matrices.
+    pub fixed: Vec<Fixed>,
+    pub r_p: f64,
+    pub ratio: f64,
+    pub measure: f64,
+    /// [ε_p, r_p‖∇ΔG‖], infinite where the resolvent is not bounded.
+    pub moved: [f64; 2],
+    pub worst: [f64; 2],
+    /// `bounds[segment][J]` = [E, E′], absolute.
+    pub bounds: Vec<Vec<[f64; 2]>>,
+    pub drift: f64,
+}
+
+/// Why a piece could not be bounded: the fold gives no legs (the tables are not bought), or it failed.
+pub(crate) enum Unbounded {
+    NoLegs,
+    Failed(String),
+}
+
+impl From<String> for Unbounded {
+    fn from(e: String) -> Unbounded {
+        Unbounded::Failed(e)
     }
 }
 
-/// ρ = t + √(t² − 1) of the ellipse with semi-major axis t in units of the half width; infinite for t infinite.
-fn ellipse(t: f64) -> f64 {
-    if t.is_infinite() {
-        f64::INFINITY
-    } else {
-        t + (t * t - 1.0).sqrt()
-    }
+/// The 2-norm of a row-major row or column set: the largest row's (rows) Euclidean norm.
+fn row_norm(m: &Mat, i: usize) -> f64 {
+    (0..m.cols).map(|j| m.data[i * m.cols + j].norm_sqr()).sum::<f64>().sqrt()
+}
+fn col_norm(m: &Mat, j: usize) -> f64 {
+    (0..m.rows).map(|i| m.data[i * m.cols + j].norm_sqr()).sum::<f64>().sqrt()
 }
 
-/// The least number of points n ≥ 2 with 4·M·ρ⁻ⁿ/(ρ − 1) ≤ share, ρ = `ellipse(t)` (module documentation);
-/// infinite where no ellipse holds (t ≤ 1); 2 where the generator does not move with s (t infinite). Work:
-/// 2·`ELEMENTARY` + 8.
-pub(crate) fn points_needed(t: f64, m: f64, share: f64) -> f64 {
-    if !(t > 1.0) {
-        return f64::INFINITY;
-    }
-    if t.is_infinite() {
-        return 2.0;
-    }
-    let rho = ellipse(t);
-    let n = ((4.0 * m / ((rho - 1.0) * share)).ln() / rho.ln()).ceil();
-    n.max(2.0)
-}
-
-/// The pieces of [0, 1] laid to `share` with `held` terms (module documentation), sorted by s_lo. Precondition:
-/// `drift` = max over the blocks of ‖S‖₂; `offset` the segments' largest |ΔE|. Work: per piece the centre's
-/// resolvents, per sample the exact fixed matrices and resolvents, the ΔG bounds and the fits, counted.
-pub(crate) fn pieces<T: Tabled>(t: &T, drift: f64, share: f64, held: usize, offset: f64) -> Result<(Vec<Piece>, Work), String> {
-    let (blocks, segments) = (t.blocks(), t.segments());
+/// One piece's bounds at m points and `orders` terms (module documentation). Work: per sample every block's spectrum,
+/// the fixed matrices, the legs' products and the exact norms, counted.
+pub(crate) fn bounded<T: Tabled>(ctx: &Ctx<T>, a: f64, b: f64, orders: usize, m: usize) -> Result<(Bounded, Work), Unbounded> {
+    let (blocks, segments) = (ctx.t.blocks(), ctx.t.segments());
     let mut work = Work(0.0);
-    let mut out = Vec::new();
-    let m = 2f64.powi(held as i32);
-    // Depth first, left half first: (a, b, the parent's Neumann ratio).
-    let mut stack = vec![(0.0_f64, 1.0_f64, f64::INFINITY)];
-    while let Some((a, b, parent)) = stack.pop() {
-        let (c, w) = (0.5 * (a + b), 0.5 * (b - a));
-        let splittable = c > a && c < b;
-        let (r_c, wk) = largest_resolvent(blocks, segments, c)?;
-        work += wk + Work(4.0 * DIVISION + 4.0 * ELEMENTARY + 24.0);
-        let ratio = if drift == 0.0 { 0.0 } else { w * r_c * drift };
-        let falls = splittable && (parent.is_infinite() || ratio < parent);
-        let t_piece = if drift == 0.0 { f64::INFINITY } else { 1.0 / (2.0 * r_c * drift * w) };
-        let n = points_needed(t_piece, m, share);
-        let verdict = if !n.is_finite() {
-            lay(f64::INFINITY, 0.0, f64::INFINITY, share, falls)
-        } else if splittable && 2.0 * points_needed(2.0 * t_piece, m, share) < n {
-            Lay::Halve
-        } else {
-            let n = n as usize;
-            let (points, wk) = Chebyshev::points(a, b, n);
-            work += wk;
-            let mut samples = Vec::with_capacity(n);
-            let mut norms = Vec::with_capacity(n);
-            for &s in &points {
-                let (fixed, wk) = t.fixed_at(s, held)?;
-                work += wk;
-                let (norm, wk) = largest_resolvent(blocks, segments, s)?;
-                work += wk;
-                samples.push(fixed);
-                norms.push(norm);
-            }
-            let h = 0.5 * points.windows(2).map(|p| (p[0] - p[1]).abs()).fold(0.0, f64::max);
-            let r_p = norms.iter().map(|&r| if h * r * drift < 1.0 { r / (1.0 - h * r * drift) } else { f64::INFINITY }).fold(0.0, f64::max);
-            let (residual, wk) = t.residual(a, b);
-            work += wk + Work(n as f64 * (DIVISION + 4.0));
-            let x = r_p * (residual.delta_g + offset);
-            let bound = if t_piece.is_infinite() { 0.0 } else { Chebyshev::bernstein_bound(m, ellipse(t_piece), n) };
-            let verdict = lay(r_p, x, bound, share, falls);
-            if verdict == Lay::Keep {
-                let mut interpolants = Vec::with_capacity(segments.len());
-                for (k, seg) in segments.iter().enumerate() {
-                    let mut by_j = Vec::with_capacity(held);
-                    for j in 0..held {
-                        let size = seg.rows * seg.cols;
-                        let mut elements = Vec::with_capacity(size);
-                        for e in 0..size {
-                            let re: Vec<f64> = samples.iter().map(|f| f.matrices[k][j][e].re).collect();
-                            let im: Vec<f64> = samples.iter().map(|f| f.matrices[k][j][e].im).collect();
-                            let (cr, w1) = Chebyshev::fit(a, b, &re);
-                            let (ci, w2) = Chebyshev::fit(a, b, &im);
-                            work += w1 + w2;
-                            elements.push((cr, ci));
-                        }
-                        by_j.push(elements);
+    let (samples, w) = Chebyshev::points(a, b, m);
+    work += w;
+    let n_seg = segments.len();
+    let (mut legs, mut amps, mut resolvent, mut moves) = (vec![0.0f64; n_seg], vec![0.0f64; n_seg], vec![0.0f64; n_seg], vec![0.0f64; n_seg]);
+    let mut seg_norms = vec![0.0f64; n_seg * m];
+    let mut sample_norms = vec![0.0f64; m];
+    let mut fixed = Vec::with_capacity(m);
+    for (i, &s) in samples.iter().enumerate() {
+        let (f, w) = ctx.t.fixed_at(s, orders)?;
+        work += w;
+        fixed.push(f);
+        // Each block's spectrum and Ŝ = V⁻¹SV at s.
+        let mut spectra = Vec::with_capacity(blocks.len());
+        for blk in blocks {
+            let g = Mat { rows: blk.b.rows, cols: blk.b.cols, data: blk.b.data.iter().zip(&blk.s.data).map(|(x, y)| *x + *y * s).collect() };
+            let (e, w) = eig(&g).map_err(|e| Unbounded::Failed(format!("tables: a folded block's spectrum did not converge ({e:?})")))?;
+            work += w;
+            let (ws, w1) = Mat::mul(&e.left, &blk.s);
+            let (hat, w2) = Mat::mul(&ws, &e.right);
+            work += w1 + w2;
+            spectra.push((e, hat));
+        }
+        for (k, seg) in segments.iter().enumerate() {
+            let (e, hat) = &spectra[seg.block];
+            let d = e.values.len();
+            // The columns' z₀(s) (mfold's `Segment::columns`): the nearest of every column.
+            let gaps: Vec<f64> = e.values.iter().map(|l| (0..seg.columns.len()).map(|c| (C64::real(seg.z(c, s)) - *l).abs()).fold(f64::INFINITY, f64::min)).collect();
+            let nearest = gaps.iter().copied().fold(f64::INFINITY, f64::min);
+            resolvent[k] = resolvent[k].max(1.0 / nearest);
+            let (mut diagonal, mut off) = (0.0f64, 0.0f64);
+            for p in 0..d {
+                for q in 0..d {
+                    let x = hat.data[p * d + q];
+                    if p == q {
+                        diagonal = diagonal.max(x.abs() / gaps[p]);
+                    } else {
+                        off += x.norm_sqr() / (gaps[p] * gaps[p]);
                     }
-                    interpolants.push(by_j);
                 }
-                let fit = PieceFit { r_p, epsilon: super::epsilon(x), gradient: r_p * residual.gradient, bound, interpolants };
-                out.push(Piece { s_lo: a, s_hi: b, fit: Some(fit) });
-                continue;
             }
-            verdict
-        };
-        match verdict {
-            Lay::Halve => {
-                stack.push((c, b, ratio));
-                stack.push((a, c, ratio));
+            moves[k] = moves[k].max(diagonal + off.sqrt());
+            work += Work((d * d) as f64 * (DIVISION + 6.0));
+            let Some((l, u)) = ctx.t.legs(k) else { return Err(Unbounded::NoLegs) };
+            let (lv, w1) = Mat::mul(l, &e.right);
+            let (vu, w2) = Mat::mul(&e.left, u);
+            work += w1 + w2;
+            legs[k] = legs[k].max((0..lv.rows).map(|r| row_norm(&lv, r)).fold(0.0, f64::max));
+            amps[k] = amps[k].max((0..vu.cols).map(|c| col_norm(&vu, c)).fold(0.0, f64::max));
+            let mut norm = 0.0_f64;
+            for c in 0..seg.columns.len() {
+                let (x, w) = super::resolvent_norm(&blocks[seg.block], seg.z(c, s), s)?;
+                work += w;
+                norm = norm.max(x);
             }
-            _ => out.push(Piece { s_lo: a, s_hi: b, fit: None }),
+            seg_norms[k * m + i] = norm;
+            sample_norms[i] = sample_norms[i].max(norm);
         }
     }
-    out.sort_by(|p, q| p.s_lo.total_cmp(&q.s_lo));
+    let half = 0.5 * (b - a);
+    let h = half * spacing(m);
+    let (residual, w) = ctx.t.residual(a, b);
+    work += w;
+    let (mut ratio, mut most_x, mut moved, mut r_most) = (0.0f64, 0.0f64, [0.0f64; 2], 0.0f64);
+    for (k, seg) in segments.iter().enumerate() {
+        let drift = ctx.drift[seg.block];
+        let mut r_p = 0.0f64;
+        for i in 0..m {
+            let r = seg_norms[k * m + i];
+            let q = h * r * drift;
+            ratio = ratio.max(q);
+            r_p = r_p.max(if q < 1.0 { r / (1.0 - q) } else { f64::INFINITY });
+        }
+        let x = r_p * (residual.delta_g + ctx.offset);
+        most_x = most_x.max(x);
+        if x < 1.0 && moved[0].is_finite() {
+            moved[0] = moved[0].max(epsilon(x));
+            moved[1] = moved[1].max(r_p * residual.gradient);
+        } else {
+            moved = [f64::INFINITY; 2];
+        }
+        r_most = r_most.max(r_p);
+    }
+    let measure = if ratio < 1.0 { most_x } else { ratio };
+    let (leb, fl) = (lebesgue(m), floor(ctx.largest_block, orders, m));
+    let mut bounds = Vec::with_capacity(n_seg);
+    let mut worst = [0.0f64; 2];
+    for k in 0..n_seg {
+        let side = legs[k] * amps[k];
+        let mut by_j = Vec::with_capacity(orders);
+        for j in 0..orders {
+            let p = j as i32 + 1;
+            let [value, slope] = bernstein(side, resolvent[k], moves[k], half, m, p);
+            let scale = side * resolvent[k].powi(p);
+            let round = (leb + 1.0) * fl * scale;
+            let mm = ((m - 1) * (m - 1)) as f64;
+            let entry = [value + round, slope + mm * round / half];
+            by_j.push(entry);
+            if scale > 0.0 {
+                let weight = ctx.reach_rho.powi(j as i32);
+                worst[0] = worst[0].max(weight * entry[0] / scale);
+                let slope_scale = scale * p as f64 * moves[k];
+                if slope_scale > 0.0 {
+                    worst[1] = worst[1].max(weight * entry[1] / slope_scale);
+                }
+            }
+        }
+        bounds.push(by_j);
+    }
+    let drift = ctx.drift.iter().copied().fold(0.0, f64::max);
+    work += Work((n_seg * orders) as f64 * 3200.0);
+    Ok((Bounded { range: [a, b], samples, sample_norms, fixed, r_p: r_most, ratio, measure, moved, worst, bounds, drift }, work))
+}
+
+/// The piece at the least points within `target` (module documentation): m = 2, 3, … while one point more lowers its
+/// worst, the first within the target. Work: every try's.
+pub(crate) fn bounded_least<T: Tabled>(ctx: &Ctx<T>, a: f64, b: f64, orders: usize, target: [f64; 2]) -> Result<(Bounded, Work), Unbounded> {
+    let mut work = Work(0.0);
+    let (mut best, w) = bounded(ctx, a, b, orders, 2)?;
+    work += w;
+    let within = |p: &Bounded| p.worst[0] <= target[0] && p.worst[1] <= target[1];
+    let mut m = 2;
+    while !within(&best) {
+        m += 1;
+        let (next, w) = bounded(ctx, a, b, orders, m)?;
+        work += w;
+        let lower = (0..2).any(|k| best.worst[k] > target[k] && next.worst[k] < best.worst[k]);
+        if !lower {
+            break;
+        }
+        best = next;
+    }
+    Ok((best, work))
+}
+
+/// The laying (module documentation): the pieces held, the halves set aside with `top`, and the work.
+pub(crate) fn lay<T: Tabled>(ctx: &Ctx<T>, mut todo: Vec<Bounded>, target: [f64; 2], top: bool, orders: usize) -> Result<(Vec<Bounded>, Vec<Bounded>, Work), Unbounded> {
+    let (mut pieces, mut left_off, mut work) = (Vec::new(), Vec::new(), Work(0.0));
+    while let Some(piece) = todo.pop() {
+        let [a, b] = piece.range;
+        let c = 0.5 * (a + b);
+        let held = piece.moved[0].is_finite();
+        if (piece.worst[0] <= target[0] && piece.worst[1] <= target[1] && held) || !(c > a && c < b) {
+            pieces.push(piece);
+            continue;
+        }
+        let (left, w1) = bounded_least(ctx, a, c, orders, target)?;
+        let (right, w2) = bounded_least(ctx, c, b, orders, target)?;
+        work += w1 + w2 + Work(16.0);
+        let most = left.measure.max(right.measure);
+        let resolvent = held
+            || (left.moved[0].is_finite() && right.moved[0].is_finite())
+            || if piece.ratio >= 1.0 { left.ratio.max(right.ratio) < piece.ratio } else { most <= 0.5 * piece.measure };
+        let falls = resolvent && (0..2).all(|k| piece.worst[k] <= target[k] || left.worst[k].max(right.worst[k]) <= 0.5 * piece.worst[k]);
+        if !falls {
+            pieces.push(piece);
+        } else {
+            todo.push(right);
+            if top {
+                left_off.push(left);
+            } else {
+                todo.push(left);
+            }
+        }
+    }
+    Ok((pieces, left_off, work))
+}
+
+/// A piece filled: its interpolants from its samples (void where its resolvent is not bounded). Work: the fits.
+pub(crate) fn fill(p: Bounded, segments: &[Segment], orders: usize) -> (Piece, Work) {
+    let [a, b] = p.range;
+    if !p.moved[0].is_finite() {
+        return (Piece { s_lo: a, s_hi: b, fit: None }, Work(0.0));
+    }
+    let mut work = Work(0.0);
+    let mut interpolants = Vec::with_capacity(segments.len());
+    for (k, seg) in segments.iter().enumerate() {
+        let mut by_j = Vec::with_capacity(orders);
+        for j in 0..orders {
+            let size = seg.rows * seg.cols;
+            let mut elements = Vec::with_capacity(size);
+            for e in 0..size {
+                let re: Vec<f64> = p.fixed.iter().map(|f| f.matrices[k][j][e].re).collect();
+                let im: Vec<f64> = p.fixed.iter().map(|f| f.matrices[k][j][e].im).collect();
+                let (cr, w1) = Chebyshev::fit(a, b, &re);
+                let (ci, w2) = Chebyshev::fit(a, b, &im);
+                work += w1 + w2;
+                elements.push((cr, ci));
+            }
+            by_j.push(elements);
+        }
+        interpolants.push(by_j);
+    }
+    let fit = PieceFit {
+        r_p: p.r_p,
+        epsilon: p.moved[0],
+        gradient: p.moved[1],
+        samples: p.samples,
+        sample_norms: p.sample_norms,
+        drift: p.drift,
+        bounds: p.bounds,
+        worst: p.worst,
+        booked: [0.0; 2],
+        interpolants,
+    };
+    (Piece { s_lo: a, s_hi: b, fit: Some(fit) }, work)
+}
+
+/// The block drift ‖S‖₂ of each block. Work: the norms.
+pub(crate) fn drifts(blocks: &[Affine]) -> Result<(Vec<f64>, Work), String> {
+    let mut work = Work(0.0);
+    let mut out = Vec::with_capacity(blocks.len());
+    for b in blocks {
+        let (norm, w) = b.s.norm2().map_err(|e| format!("tables: ‖S‖₂ did not converge ({e:?})"))?;
+        work += w;
+        out.push(norm);
+    }
     Ok((out, work))
 }
