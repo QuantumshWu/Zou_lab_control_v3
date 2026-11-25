@@ -8,7 +8,10 @@
 //! (`blocks::ground_centre`), which cancels exactly in Aρ + ρA† and in μ. In the dressed coordinate ρ̂ = WρW†:
 //! - A's part is diagonal, μ_(ab) = ν_a + ν_b*, ν = −i(λ + shift − c_g), λ the block values of `BlockEig` taken against
 //!   its shift (exactly −iλ after `refine_ground`, whose shift is c_g);
-//! - the refill lands on the bare ground pairs (i, j), i, j < `GROUND` (r = g² of them, row-major in (i, j)):
+//! - the sector is the diagonal pairs (X, X) of the blocks holding a ground state closed under the jumps (the
+//!   prototype's, S §11), d = Σ b_X·b_Y over its member block pairs; its places the member pairs in order, each
+//!   row-major in its dressed states;
+//! - the refill lands on the sector's bare ground pairs (i, j), i, j < `GROUND` (r of them, in (i, j) order):
 //!   C (r × d), C_(ij),(ab) = Σ_c (L_cV)_ia·(L_cV)_jb*, takes ρ̂ to the landed ground block; B (d × r),
 //!   B_(ab),(ij) = W_ai·W_bj*, takes it to the dressed places -- a Kronecker form of W's ground columns, stored dense.
 
@@ -41,67 +44,49 @@ impl Sector {
         }
         work += Work(COMPLEX * (phases.len() * n * n) as f64);
         let channels: Vec<Mat> = node.channels().iter().map(|c| compose(n, c.components.iter().map(|p| (p.slot, &p.value)), &phases, &mut work)).collect();
-        let (sector, w) = Sector::build(&g, &channels, eig, t)?;
+        let reach: Vec<&Mat> = node.channels().iter().flat_map(|c| c.components.iter().flat_map(|p| std::iter::once(&p.value).chain(p.gradient.iter()))).collect();
+        let (sector, w) = Sector::build(&g, &channels, eig, t, &reach)?;
         Ok((sector, work + w))
     }
 
     /// The sector of the generator `g` (n × n, at time t) and the channels' values `channels` on the dressed basis
-    /// `eig` (`of`, the composition done). Crate-internal: the tests' entry with hand-made matrices.
-    pub(crate) fn build(g: &Mat, channels: &[Mat], eig: &BlockEig, t: f64) -> Result<(Sector, Work), String> {
+    /// `eig` (`of`, the composition done); `reach` further matrices whose structure the closure also follows (the
+    /// channels' beat components and gradients, so that the derivative's refill stays in the sector). Crate-internal:
+    /// the tests' entry with hand-made matrices.
+    pub(crate) fn build(g: &Mat, channels: &[Mat], eig: &BlockEig, t: f64, reach: &[&Mat]) -> Result<(Sector, Work), String> {
         let n = g.rows;
         let mut work = Work::default();
-        // The dressed states, block after block: label a ↦ (block, local place), and V, W on the node's states.
-        let mut labels: Vec<(usize, usize)> = Vec::with_capacity(n);
-        for (k, block) in eig.eig.blocks.iter().enumerate() {
-            for l in 0..block.len() {
-                labels.push((k, l));
-            }
+        // The dressed states, block after block, and V, W on the node's states.
+        let total: usize = eig.eig.blocks.iter().map(|b| b.len()).sum();
+        if total != n {
+            return Err(format!("the blocks number {total} dressed states, the node {n}"));
         }
-        if labels.len() != n {
-            return Err(format!("the blocks number {} dressed states, the node {n}", labels.len()));
-        }
+        let nb = eig.eig.blocks.len();
         let mut v = Mat::zeros(n, n);
         let mut w = Mat::zeros(n, n);
         let mut values = Vec::with_capacity(n);
         let mut like = Vec::with_capacity(n);
-        let mut base = 0;
+        let mut base = Vec::with_capacity(nb);
+        let mut block_of = vec![usize::MAX; n];
+        let mut at = 0;
         for (k, block) in eig.eig.blocks.iter().enumerate() {
             let e = &eig.eig.eigs[k];
+            base.push(at);
             for (li, &i) in block.iter().enumerate() {
                 if i >= n {
                     return Err(format!("block {k} holds state {i} of a node of {n}"));
                 }
+                block_of[i] = k;
                 for la in 0..block.len() {
-                    v[(i, base + la)] = e.right[(li, la)];
-                    w[(base + la, i)] = e.left[(la, li)];
+                    v[(i, at + la)] = e.right[(li, la)];
+                    w[(at + la, i)] = e.left[(la, li)];
                 }
             }
             values.extend_from_slice(&e.values);
             like.extend(ground_like_of(e, &ground_locals(block)));
-            base += block.len();
+            at += block.len();
         }
         work += Work(2.0 * MOVED * (n * n) as f64);
-        // ν = −i(λ + shift − c_g).
-        let moved = eig.shift - ground_centre(g);
-        let nu: Vec<C64> = values
-            .iter()
-            .map(|&l| {
-                let z = if moved == 0.0 { l } else { l + C64::real(moved) };
-                C64::new(z.im, -z.re)
-            })
-            .collect();
-        let d = n * n;
-        let mut pairs = Vec::with_capacity(d);
-        let mut mu = Vec::with_capacity(d);
-        let mut ground_like = Vec::with_capacity(d);
-        for a in 0..n {
-            for b in 0..n {
-                pairs.push((a, b));
-                mu.push(nu[a] + nu[b].conj());
-                ground_like.push(like[a] && like[b]);
-            }
-        }
-        work += Work(MOVED * 3.0 * d as f64);
         // Every channel lands on the ground states.
         let ng = GROUND.min(n);
         for (c, l) in channels.iter().enumerate() {
@@ -111,53 +96,140 @@ impl Sector {
                 }
             }
         }
-        let r = ng * ng;
-        // B (d × r): B_(ab),(ij) = W_ai·W_bj*.
-        let mut bm = Mat::zeros(d, r);
-        for a in 0..n {
-            for b in 0..n {
-                for i in 0..ng {
-                    let wa = w[(a, i)];
-                    if wa == C64::ZERO {
-                        continue;
-                    }
-                    for j in 0..ng {
-                        bm[(a * n + b, i * ng + j)] = wa * w[(b, j)].conj();
+        // The sector: the diagonal pairs (X, X) of the blocks holding a ground state, closed under the jumps -- a
+        // channel takes (X, Y) to (blk(i), blk(j)) for every i it reaches from X and j it reaches from Y (spec §2;
+        // the prototype's sector, S §11: PGC3D's 32 states 576 places, not 1024).
+        let holds: Vec<bool> = eig.eig.blocks.iter().map(|b| b.iter().any(|&i| i < GROUND)).collect();
+        let mut member = vec![false; nb * nb];
+        let mut queue: Vec<(usize, usize)> = (0..nb).filter(|&x| holds[x]).map(|x| (x, x)).collect();
+        for &(x, y) in &queue {
+            member[x * nb + y] = true;
+        }
+        let maps: Vec<&Mat> = channels.iter().chain(reach.iter().copied()).collect();
+        // targets[c][X]: the blocks channel c reaches from block X.
+        let targets: Vec<Vec<Vec<usize>>> = maps
+            .iter()
+            .map(|l| {
+                (0..nb)
+                    .map(|x| {
+                        let mut to = vec![false; nb];
+                        for &a in &eig.eig.blocks[x] {
+                            for i in 0..n {
+                                if l[(i, a)] != C64::ZERO {
+                                    to[block_of[i]] = true;
+                                }
+                            }
+                        }
+                        (0..nb).filter(|&k| to[k]).collect()
+                    })
+                    .collect()
+            })
+            .collect();
+        work += Work((maps.len() * n * n) as f64);
+        while let Some((x, y)) = queue.pop() {
+            for t in &targets {
+                for &tx in &t[x] {
+                    for &ty in &t[y] {
+                        if !member[tx * nb + ty] {
+                            member[tx * nb + ty] = true;
+                            queue.push((tx, ty));
+                        }
                     }
                 }
             }
         }
+        // The places: the member pairs in order (X, Y), each row-major in its dressed states.
+        let mut pairs = Vec::new();
+        let mut full = Vec::new();
+        for x in 0..nb {
+            for y in 0..nb {
+                if !member[x * nb + y] {
+                    continue;
+                }
+                let (bx, by) = (eig.eig.blocks[x].len(), eig.eig.blocks[y].len());
+                for la in 0..bx {
+                    for lb in 0..by {
+                        let (a, b) = (base[x] + la, base[y] + lb);
+                        pairs.push((a, b));
+                        full.push(a * n + b);
+                    }
+                }
+            }
+        }
+        let d = pairs.len();
+        // The ground pairs (i, j) of the sector: i, j < g whose blocks' pair is a member.
+        let mut ground = Vec::new();
+        let mut ground_at = vec![usize::MAX; ng * ng];
+        for i in 0..ng {
+            for j in 0..ng {
+                if member[block_of[i] * nb + block_of[j]] {
+                    ground_at[i * ng + j] = ground.len();
+                    ground.push(i * ng + j);
+                }
+            }
+        }
+        let r = ground.len();
+        // ν = −i(λ + shift − c_g).
+        let moved = eig.shift - ground_centre(g);
+        let nu: Vec<C64> = values
+            .iter()
+            .map(|&l| {
+                let z = if moved == 0.0 { l } else { l + C64::real(moved) };
+                C64::new(z.im, -z.re)
+            })
+            .collect();
+        let mu: Vec<C64> = pairs.iter().map(|&(a, b)| nu[a] + nu[b].conj()).collect();
+        let ground_like: Vec<bool> = pairs.iter().map(|&(a, b)| like[a] && like[b]).collect();
+        work += Work(MOVED * 3.0 * d as f64);
+        // B (d × r): B_(ab),(ij) = W_ai·W_bj*.
+        let mut bm = Mat::zeros(d, r);
+        for (place, &(a, b)) in pairs.iter().enumerate() {
+            for (gi, &fg) in ground.iter().enumerate() {
+                let (i, j) = (fg / ng, fg % ng);
+                bm[(place, gi)] = w[(a, i)] * w[(b, j)].conj();
+            }
+        }
         work += Work(COMPLEX * (d * r) as f64);
-        // C (r × d): C_(ij),(ab) = Σ_c (L_cV)_ia·(L_cV)_jb*, one product over the channels (`refill`).
+        // C (r × d): C_(ij),(ab) = Σ_c (L_cV)_ia·(L_cV)_jb*, one product over the channels (`refill`), read on the sector.
         let mut lv = Vec::with_capacity(channels.len());
         for l in channels {
             let (m, wk) = Mat::mul(l, &v);
             work += wk;
             lv.push(m);
         }
-        let (cm, wk) = refill(&lv, &lv, n, ng);
+        let (all, wk) = refill(&lv, &lv, n, ng);
         work += wk;
-        let basis = Arc::new(Basis { n, g: ng, v, w, pairs });
+        let mut cm = Mat::zeros(r, d);
+        for (gi, &fg) in ground.iter().enumerate() {
+            for (place, &fp) in full.iter().enumerate() {
+                cm[(gi, place)] = all[(fg, fp)];
+            }
+        }
+        work += Work(MOVED * (r * d) as f64);
+        let basis = Arc::new(Basis { n, g: ng, v, w, pairs, full, ground, ground_at });
         Ok((Sector { dimension: d, mu, b: bm, c: cm, ground_like, basis, t }, work))
     }
 
-    /// The pairs (a, b) of dressed-state indices in place order (row-major: place a·n + b). Work: none.
+    /// The pairs (a, b) of dressed-state indices in place order: the sector's block pairs (X, Y) in order, each
+    /// row-major in its dressed states. Work: none.
     pub fn pairs(&self) -> &[(usize, usize)] {
         &self.basis.pairs
     }
 
-    /// The dressed coordinate ρ̂ = WρW† of a lab density ρ (n × n, the node's states), in place order. Guarantee:
-    /// `unembed(embed(ρ))` = ρ to n·u·κ₂(V)². Work: two n × n × n products.
+    /// The dressed coordinate ρ̂ = WρW† of a lab density ρ (n × n, the node's states), read on the sector's places.
+    /// Guarantee: `unembed(embed(ρ))` = ρ to n·u·κ₂(V)² for ρ in the sector (its blocks' entries on member pairs).
+    /// Work: two n × n × n products.
     pub fn embed(&self, rho: &Mat) -> (Vec<C64>, Work) {
         let (wr, w1) = Mat::mul(&self.basis.w, rho);
         let (out, w2) = Mat::mul(&wr, &self.basis.w.adjoint());
-        (out.data, w1 + w2 + Work(MOVED * (self.basis.n * self.basis.n) as f64))
+        (self.basis.gather(&out.data), w1 + w2 + Work(MOVED * self.dimension as f64))
     }
 
-    /// The lab density ρ = Vρ̂V† (n × n) of a dressed coordinate ρ̂ (d, place order). Work: two n × n × n products.
+    /// The lab density ρ = Vρ̂V† (n × n) of a dressed coordinate ρ̂ (d, place order; the places off the sector
+    /// nought). Work: two n × n × n products.
     pub fn unembed(&self, v: &[C64]) -> (Mat, Work) {
         let n = self.basis.n;
-        let sigma = Mat { rows: n, cols: n, data: v.to_vec() };
+        let sigma = Mat { rows: n, cols: n, data: self.basis.scatter(v) };
         let (vs, w1) = Mat::mul(&self.basis.v, &sigma);
         let (out, w2) = Mat::mul(&vs, &self.basis.v.adjoint());
         (out, w1 + w2 + Work(2.0 * MOVED * (n * n) as f64))
@@ -189,7 +261,8 @@ impl Sector {
     /// 2n³ + r·d and the landing, counted.
     pub fn derivative(&self, node: &Node, eig: &BlockEig, velocity: [f64; 3], m: &Mat) -> (Mat, Work) {
         let n = self.basis.n;
-        let d = n * n;
+        let nn = n * n;
+        let d = self.dimension;
         let g = self.basis.g;
         debug_assert_eq!(eig.eig.blocks.iter().map(|b| b.len()).sum::<usize>(), n, "the sector's own decomposition");
         debug_assert_eq!(m.rows, d, "columns on the sector's places");
@@ -213,36 +286,42 @@ impl Sector {
             left.push(lv);
             right.push(ldv);
         }
-        let (cdot, w) = refill(&left, &right, n, g);
+        let (all, w) = refill(&left, &right, n, g);
         work += w;
+        let full = &self.basis.full;
+        let mut cdot = Mat::zeros(self.basis.ground.len(), d);
+        for (gi, &fg) in self.basis.ground.iter().enumerate() {
+            for (place, &fp) in full.iter().enumerate() {
+                cdot[(gi, place)] = all[(fg, fp)];
+            }
+        }
         // Â·σ + σ·Â† on every column at once: Â·[σ_1 … σ_k] (n × n·k) and [σ_1; …; σ_k]·Â† (n·k × n), plus B·(Ċ·m).
         let k = m.cols;
         let mut wide = Mat::zeros(n, n * k);
         let mut tall = Mat::zeros(n * k, n);
-        for a in 0..n {
-            for b in 0..n {
-                for j in 0..k {
-                    let x = m[(a * n + b, j)];
-                    wide[(a, j * n + b)] = x;
-                    tall[(j * n + a, b)] = x;
-                }
+        for (place, &fp) in full.iter().enumerate() {
+            let (a, b) = (fp / n, fp % n);
+            for j in 0..k {
+                let x = m[(place, j)];
+                wide[(a, j * n + b)] = x;
+                tall[(j * n + a, b)] = x;
             }
         }
         let (left, w1) = Mat::mul(&ahat, &wide);
         let (right, w2) = Mat::mul(&tall, &ahat_adj);
         work += w1 + w2 + Work(2.0 * MOVED * (d * k) as f64);
         let mut out = Mat::zeros(d, k);
-        for a in 0..n {
-            for b in 0..n {
-                for j in 0..k {
-                    out[(a * n + b, j)] = left[(a, j * n + b)] + right[(j * n + a, b)];
-                }
+        for (place, &fp) in full.iter().enumerate() {
+            let (a, b) = (fp / n, fp % n);
+            for j in 0..k {
+                out[(place, j)] = left[(a, j * n + b)] + right[(j * n + a, b)];
             }
         }
+        let _ = nn;
         let (cm, w) = Mat::mul(&cdot, m);
         work += w;
-        let all: Vec<usize> = (0..d).collect();
-        let (landed, w) = self.basis.land(&cm, &all);
+        let every: Vec<usize> = (0..d).collect();
+        let (landed, w) = self.basis.land(&cm, &every);
         work += w;
         work += out.add_scaled(C64::ONE, &landed);
         work += Work(3.0 * MOVED * (d * k) as f64);

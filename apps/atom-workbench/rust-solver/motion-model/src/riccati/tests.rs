@@ -1,6 +1,7 @@
 //! Tests of the exact fold's solver (spec `16_refold_paths.md` §2–§3, §5, §8) on a small hand-made Λ-type model:
 //! 10 states, ground 0..8, excited 8 and 9; H couples 0, 1 ↔ 8 and 2 ↔ 9 (blocks {0, 1, 8}, {2, 9}, {3} … {7}); five
-//! decay channels land on 0, 1, 2 (from 8) and 2, 3 (from 9), across blocks. Every check is against the dense
+//! decay channels land on 0, 1, 2 (from 8) and 2, 3 (from 9), across blocks, and a sixth from 8 onto 0 and 2 at once
+//! makes the coherences between the blocks {0, 1, 8} and {2, 9}. Every check is against the dense
 //! Liouvillian built here independently of the fold.
 
 use super::*;
@@ -56,6 +57,11 @@ fn model() -> (Mat, Vec<Mat>, Vec<Vec<usize>>) {
         l[(to, from)] = c(rate.sqrt(), 0.0);
         channels.push(l);
     }
+    // One channel from 8 onto 0 and 2 at once: it makes the coherences between the blocks {0, 1, 8} and {2, 9}.
+    let mut both = Mat::zeros(N, N);
+    both[(0, 8)] = c(1.0, 0.0);
+    both[(2, 8)] = c(1.2, 0.0);
+    channels.push(both);
     let blocks = vec![vec![0, 1, 8], vec![2, 9], vec![3], vec![4], vec![5], vec![6], vec![7]];
     (h, channels, blocks)
 }
@@ -92,9 +98,18 @@ fn sector() -> (Sector, Mat, Vec<Mat>) {
     let (mut be, _) = decompose(&g, &blocks).unwrap();
     let n_g: Vec<usize> = blocks.iter().map(|b| ground_locals(b).len()).collect();
     refine_ground(&mut be, &g, &n_g).unwrap();
-    let (s, work) = Sector::build(&g, &channels, &be, 0.0).unwrap();
+    let (s, work) = Sector::build(&g, &channels, &be, 0.0, &[]).unwrap();
     assert!(work.0 > 0.0);
     (s, g, channels)
+}
+
+/// A Hermitian density in the sector: the lab image of a random dressed coordinate, made Hermitian (the sector is
+/// closed under (X, Y) → (Y, X)).
+fn in_sector(s: &Sector, draw: &mut Draw) -> Mat {
+    let v: Vec<C64> = (0..s.dimension).map(|_| c(draw.next(), draw.next())).collect();
+    let (m, _) = s.unembed(&v);
+    let a = m.adjoint();
+    Mat { rows: m.rows, cols: m.cols, data: m.data.iter().zip(&a.data).map(|(x, y)| (*x + *y).scale(0.5)).collect() }
 }
 
 /// L̂ = diag(μ) + B·C, dense.
@@ -132,12 +147,14 @@ fn part(m: &Mat, rows: &[usize], cols: &[usize]) -> Mat {
 #[test]
 fn sector_is_the_liouvillian_in_the_dressed_basis() {
     let (s, g, channels) = sector();
-    assert_eq!(s.dimension, N * N);
-    assert_eq!(s.b.cols, 64);
-    assert_eq!(s.ground_like.iter().filter(|&&x| x).count(), 64);
+    // The closure of the ground blocks' diagonal pairs under the jumps: (A, A) 9, (B, B) 4, the last channel's (A, B)
+    // and (B, A) 6 each, ({3}, {3}) … ({7}, {7}) 1 each: 30 of the 100 pairs; ground pairs 4 + 1 + 2 + 2 + 5.
+    assert_eq!(s.dimension, 30);
+    assert_eq!(s.b.cols, 14);
+    assert_eq!(s.ground_like.iter().filter(|&&x| x).count(), 14);
     let l = dense(&s);
     let mut draw = Draw(7);
-    let rho = draw.mat(N, true);
+    let rho = in_sector(&s, &mut draw);
     let (want, _) = s.embed(&lab(&g, &channels, &rho));
     let (sigma, _) = s.embed(&rho);
     let (got, _) = l.apply(&sigma);
@@ -148,10 +165,10 @@ fn sector_is_the_liouvillian_in_the_dressed_basis() {
 #[test]
 fn coordinates_round_trip_and_read_traces() {
     let (s, _, _) = sector();
-    assert_eq!(s.pairs().len(), N * N);
-    assert_eq!(s.pairs()[3 * N + 7], (3, 7));
+    assert_eq!(s.pairs().len(), s.dimension);
+    assert_eq!(s.pairs()[0], (0, 0));
     let mut draw = Draw(11);
-    let rho = draw.mat(N, false);
+    let rho = in_sector(&s, &mut draw);
     let (v, _) = s.embed(&rho);
     let (back, _) = s.unembed(&v);
     assert!(largest(&minus(&back.data, &rho.data)) <= 1e-12, "unembed(embed(ρ)) = ρ");
@@ -334,7 +351,7 @@ fn fast_noise_is_the_fast_resolvent_of_the_probes() {
     let (e, _) = eig(&l).unwrap();
     let fast: Vec<usize> = (0..s.dimension).filter(|&j| e.values[j].re < -1.0).collect();
     assert_eq!(fast.len(), f.fast().len(), "the fast eigenvalues");
-    let rho = draw.mat(N, true);
+    let rho = in_sector(&s, &mut draw);
     let (sigma, _) = s.embed(&rho);
     for a in 0..3 {
         let (fa, _) = s.functional(&probes[a]);
@@ -441,14 +458,14 @@ fn sector_of_a_node_with_beats_and_its_derivative() {
     refine_ground(&mut be, &g, &n_g).unwrap();
     let (s, _) = Sector::of(&node, &be, t).unwrap();
     let mut draw = Draw(23);
-    let rho = draw.mat(N, true);
+    let rho = in_sector(&s, &mut draw);
     let (sigma, _) = s.embed(&rho);
     let (want, _) = s.embed(&lab(&g, &ls, &rho));
     let (got, _) = dense(&s).apply(&sigma);
     assert!(largest(&minus(&got, &want)) <= 1e-11 * largest(&want).max(1.0), "Sector::of at t");
     // L̂̇ against the central difference of W·L(t ± h, ±h·v)ρ·W† in the same basis.
     let v = [0.3, -0.2, 0.5];
-    let column = Mat { rows: N * N, cols: 1, data: sigma.clone() };
+    let column = Mat { rows: s.dimension, cols: 1, data: sigma.clone() };
     let (got, work) = s.derivative(&node, &be, v, &column);
     assert!(work.0 > 0.0);
     let h = 1e-5;
@@ -479,7 +496,7 @@ fn a_channel_off_the_ground_states_is_refused() {
     channels.push(up);
     let g = generator(&h, &channels);
     let (be, _) = decompose(&g, &blocks).unwrap();
-    assert!(Sector::build(&g, &channels, &be, 0.0).is_err());
+    assert!(Sector::build(&g, &channels, &be, 0.0, &[]).is_err());
 }
 
 #[test]
@@ -513,13 +530,18 @@ fn operator_inverts_functional() {
     let (f, _) = s.functional(&o);
     let (back, work) = s.operator(&f);
     assert!(work.0 > 0.0);
-    assert!(largest(&minus(&back.data, &o.data)) <= 1e-12, "operator(functional(O)) = O");
-    let row: Vec<C64> = (0..N * N).map(|_| c(draw.next(), draw.next())).collect();
+    // operator(functional(O)) reads as O on the sector.
+    let probe = in_sector(&s, &mut draw);
+    let (x, _) = Mat::mul(&back, &probe);
+    let (y, _) = Mat::mul(&o, &probe);
+    let (tx, ty) = ((0..N).fold(C64::ZERO, |z, i| z + x[(i, i)]), (0..N).fold(C64::ZERO, |z, i| z + y[(i, i)]));
+    assert!((tx - ty).abs() <= 1e-12, "operator(functional(O)) = O on the sector");
+    let row: Vec<C64> = (0..s.dimension).map(|_| c(draw.next(), draw.next())).collect();
     let (op, _) = s.operator(&row);
     let (again, _) = s.functional(&op);
     assert!(largest(&minus(&again, &row)) <= 1e-12, "functional(operator(f)) = f");
     // tr(Oρ) = Σ f·ρ̂.
-    let rho = draw.mat(N, false);
+    let rho = in_sector(&s, &mut draw);
     let (sigma, _) = s.embed(&rho);
     let read = row.iter().zip(&sigma).fold(C64::ZERO, |a, (x, y)| a + *x * *y);
     let (or, _) = Mat::mul(&op, &rho);
@@ -532,12 +554,18 @@ fn operator_inverts_functional() {
 fn big() -> (Sector, Node, BlockEig) {
     let n = 32;
     let mut draw = Draw(41);
+    // PGC3D's sector (S §12.2): d = 576, s = 34, q = 542 -- one block of 24 holding the 8 ground states and 16
+    // excited ones (24² = 576 places), the other 8 excited states blocks of their own outside the sector.
+    let coupled = 24;
     let mut h = Mat::zeros(n, n);
     for i in 0..8 {
         h[(i, i)] = c(0.3 * i as f64, 0.0);
     }
     for e in 8..n {
         h[(e, e)] = c(-20.0 - 0.5 * (e - 8) as f64, 0.0);
+        if e >= coupled {
+            continue;
+        }
         for g in 0..8 {
             let z = c(draw.next(), draw.next());
             h[(g, e)] = z;
@@ -550,7 +578,7 @@ fn big() -> (Sector, Node, BlockEig) {
     for _ in 0..count {
         let mut l = Mat::zeros(n, n);
         for g in 0..8 {
-            for e in 8..n {
+            for e in 8..coupled {
                 l[(g, e)] = c(draw.next(), draw.next()).scale(0.5 / (count as f64 / 3.0).sqrt());
             }
         }
@@ -569,9 +597,11 @@ fn big() -> (Sector, Node, BlockEig) {
     }
     node.set_decay(&|a, b| if a == b { Some(0) } else { None });
     let g = Mat { rows: n, cols: n, data: node.generator(0).to_vec() };
-    let blocks = vec![(0..n).collect::<Vec<_>>()];
+    let mut blocks = vec![(0..coupled).collect::<Vec<_>>()];
+    blocks.extend((coupled..n).map(|e| vec![e]));
     let (mut be, _) = decompose(&g, &blocks).unwrap();
-    refine_ground(&mut be, &g, &[8]).unwrap();
+    let n_g: Vec<usize> = blocks.iter().map(|b| ground_locals(b).len()).collect();
+    refine_ground(&mut be, &g, &n_g).unwrap();
     let (s, _) = Sector::of(&node, &be, 0.0).unwrap();
     (s, node, be)
 }

@@ -20,20 +20,20 @@ impl Basis {
         self.w[(a, i)]
     }
 
-    /// B·w on the places `rows` (place indices a·n + b): w r × k, the result rows.len() × k. Made on all places by
+    /// B·w on the places `rows` (the sector's place indices): w r × k on the sector's ground pairs, the result
+    /// rows.len() × k. Made on all places by
     /// two products, T = U·[w̃_1 … w̃_k] (n × g·k) and [T_1; …; T_k]·U† (n·k × n), then read at `rows`. Work: the two
     /// products, n·g²·k + n²·g·k `COMPLEX`, and the moves.
     pub(super) fn land(&self, w: &Mat, rows: &[usize]) -> (Mat, Work) {
         let (n, g) = (self.n, self.g);
         let k = w.cols;
-        debug_assert_eq!(w.rows, g * g, "a column of ground pairs");
-        // [w̃_1 … w̃_k]: g × g·k, w̃_j[i][l] = w[(i·g + l, j)].
+        debug_assert_eq!(w.rows, self.ground.len(), "a column of the sector's ground pairs");
+        // [w̃_1 … w̃_k]: g × g·k, w̃_j[i][l] = w[(ground pair (i, l), j)], nought off the sector.
         let mut wide = Mat::zeros(g, g * k);
-        for i in 0..g {
-            for l in 0..g {
-                for j in 0..k {
-                    wide[(i, j * g + l)] = w[(i * g + l, j)];
-                }
+        for (gi, &fg) in self.ground.iter().enumerate() {
+            let (i, l) = (fg / g, fg % g);
+            for j in 0..k {
+                wide[(i, j * g + l)] = w[(gi, j)];
             }
         }
         let mut u = Mat::zeros(n, g);
@@ -43,11 +43,12 @@ impl Basis {
             }
         }
         let (t, mut work) = Mat::mul(&u, &wide);
-        if 4 * rows.len() < n * n {
+        if 4 * rows.len() < self.full.len() {
             // Few places (the slow set): each read directly, Σ_l T[a][j·g + l]·U[b][l]*, rows·k·g `COMPLEX`.
             let mut out = Mat::zeros(rows.len(), k);
             for (row, &place) in rows.iter().enumerate() {
-                let (a, b) = (place / n, place % n);
+                let fp = self.full[place];
+                let (a, b) = (fp / n, fp % n);
                 for j in 0..k {
                     let mut s = C64::ZERO;
                     for l in 0..g {
@@ -71,7 +72,8 @@ impl Basis {
         work += w2;
         let mut out = Mat::zeros(rows.len(), k);
         for (row, &place) in rows.iter().enumerate() {
-            let (a, b) = (place / n, place % n);
+            let fp = self.full[place];
+            let (a, b) = (fp / n, fp % n);
             for j in 0..k {
                 out[(row, j)] = full[(j * n + a, b)];
             }
@@ -92,13 +94,13 @@ impl Basis {
         (ps, fs, work + Work(MOVED * (all.data.len()) as f64))
     }
 
-    /// y·B (k × r) of rows y over the places `cols` (y k × cols.len()): (y·B)_(ij) = Σ_(ab) y_(ab)·W_ai·W_bj* =
-    /// (Uᵀ·ỹ·Ū)_ij. Work: per row cols·g + n·g² `COMPLEX`.
+    /// y·B (k × r) of rows y over the sector's places `cols` (y k × cols.len()), on the sector's ground pairs:
+    /// (y·B)_(ij) = Σ_(ab) y_(ab)·W_ai·W_bj* = (Uᵀ·ỹ·Ū)_ij. Work: per row cols·g + n·g² `COMPLEX`.
     pub(super) fn land_t(&self, y: &Mat, cols: &[usize]) -> (Mat, Work) {
         let (n, g) = (self.n, self.g);
         let k = y.rows;
         debug_assert_eq!(y.cols, cols.len());
-        let mut out = Mat::zeros(k, g * g);
+        let mut out = Mat::zeros(k, self.ground.len());
         let mut t = vec![C64::ZERO; n * g];
         for row in 0..k {
             // T[a][j] = Σ_b ỹ_ab·W_bj*.
@@ -108,19 +110,19 @@ impl Basis {
                 if x == C64::ZERO {
                     continue;
                 }
-                let (a, b) = (place / n, place % n);
+                let fp = self.full[place];
+                let (a, b) = (fp / n, fp % n);
                 for j in 0..g {
                     t[a * g + j] = t[a * g + j].mul_add(x, self.u(b, j).conj());
                 }
             }
-            for i in 0..g {
-                for j in 0..g {
-                    let mut s = C64::ZERO;
-                    for a in 0..n {
-                        s = s.mul_add(self.u(a, i), t[a * g + j]);
-                    }
-                    out[(row, i * g + j)] = s;
+            for (gi, &fg) in self.ground.iter().enumerate() {
+                let (i, j) = (fg / g, fg % g);
+                let mut s = C64::ZERO;
+                for a in 0..n {
+                    s = s.mul_add(self.u(a, i), t[a * g + j]);
                 }
+                out[(row, gi)] = s;
             }
         }
         (out, Work(COMPLEX * (k * (cols.len() * g + n * g * g)) as f64))

@@ -63,19 +63,19 @@ use std::sync::Arc;
 /// argument "sector").
 ///
 /// **The basis and the change of coordinates are owned here alone** (the coordinator, 2026-11-24), shared by the
-/// selection and the step's fast part. The sector holds every one of the n² pairs of dressed states: a pair (a, b)
-/// is a pair of dressed-state indices, the dressed states numbered block after block in `BlockEig`'s block order
-/// (within a block in its `Eig`'s order); `pairs()` gives the order, row-major in (a, b): place a·n + b. The dressed
+/// selection and the step's fast part. The sector is the closure of the ground blocks' diagonal pairs under the
+/// jumps (`sector.rs`): a pair (a, b) is a pair of dressed-state indices, the dressed states numbered block after
+/// block in `BlockEig`'s block order (within a block in its `Eig`'s order); `pairs()` gives the places' order. The dressed
 /// coordinate of a lab density ρ is ρ̂ = WρW† (W = V⁻¹, block-diagonal), ρ = Vρ̂V†. Beats compose as
 /// Σ_k X_k·e^{−iΩ_k t}, ∂ₜ giving −iΩ_k (the crate's convention, `sector.rs`).
 #[derive(Clone, Debug)]
 pub struct Sector {
-    /// d, the sector's dimension (pairs of dressed states): n².
+    /// d, the sector's dimension (pairs of dressed states): Σ b_X·b_Y over its member block pairs.
     pub dimension: usize,
     /// μ = ν_a + ν_b* per pair (1/µs).
     pub mu: Vec<C64>,
-    /// B (d × r), the refill's landing on the dressed places: B_(ab),(ij) = W_ai·W_bj*, r = g² the bare ground pairs
-    /// (i, j) row-major, g = min(`GROUND`, n). Stored dense.
+    /// B (d × r), the refill's landing on the dressed places: B_(ab),(ij) = W_ai·W_bj*, r the sector's bare ground
+    /// pairs (i, j), i, j < g = min(`GROUND`, n), in (i, j) order. Stored dense.
     pub b: Mat,
     /// C (r × d), from the model's jump operators: C_(ij),(ab) = Σ_c (L_cV)_ia·(L_cV)_jb*.
     pub c: Mat,
@@ -98,6 +98,27 @@ struct Basis {
     v: Mat,
     w: Mat,
     pairs: Vec<(usize, usize)>,
+    /// Per place its index a·n + b in the full n × n dressed matrix.
+    full: Vec<usize>,
+    /// Per sector ground pair its index i·g + j among the g² bare ground pairs; and back (usize::MAX off the sector).
+    ground: Vec<usize>,
+    ground_at: Vec<usize>,
+}
+
+impl Basis {
+    /// The sector's places of a full n × n dressed matrix (row-major). Work: none counted (the callers').
+    fn gather(&self, full: &[C64]) -> Vec<C64> {
+        self.full.iter().map(|&k| full[k]).collect()
+    }
+
+    /// The full n × n dressed matrix (row-major) of the sector's places, nought off the sector.
+    fn scatter(&self, v: &[C64]) -> Vec<C64> {
+        let mut out = vec![C64::ZERO; self.n * self.n];
+        for (&k, x) in self.full.iter().zip(v) {
+            out[k] = *x;
+        }
+        out
+    }
 }
 
 /// The errors a fold carries (spec §3.2–§3.4), each relative to the iterate's own size.
@@ -500,7 +521,7 @@ pub fn fast_noise(fold: &Fold, probes: &[Mat; 3]) -> Result<([Herm; 3], Work), U
     // Back to the lab: tr(Kρ) = Σ k_(ab)ρ̂_(ab), ρ̂ = WρW†, so K = W†·k̃ᵀ·W, k̃_ab = k_(ab).
     let mut out: [Herm; 3] = Default::default();
     for (a, slot) in out.iter_mut().enumerate() {
-        let mut kv = vec![C64::ZERO; n * n];
+        let mut kv = vec![C64::ZERO; fold.dimension];
         for (i, &k) in fold.p.iter().enumerate() {
             kv[k] = kp[(i, a)];
         }
@@ -560,13 +581,8 @@ fn functional_of(basis: &Basis, o: &Mat) -> (Vec<C64>, Work) {
     let n = basis.n;
     let (vo, w1) = Mat::adjoint_mul(&basis.v, o);
     let (m, w2) = Mat::mul(&vo, &basis.v);
-    let mut f = vec![C64::ZERO; n * n];
-    for a in 0..n {
-        for b in 0..n {
-            f[a * n + b] = m[(b, a)];
-        }
-    }
-    (f, w1 + w2 + Work(MOVED * (n * n) as f64))
+    let f = basis.full.iter().map(|&k| m[(k % n, k / n)]).collect();
+    (f, w1 + w2 + Work(MOVED * basis.full.len() as f64))
 }
 
 /// The lab operator O of a row vector f on the dressed coordinate: tr(Oρ) = Σ_(ab) f_(ab)ρ̂_(ab), ρ̂ = WρW†, so
@@ -574,12 +590,10 @@ fn functional_of(basis: &Basis, o: &Mat) -> (Vec<C64>, Work) {
 /// `fast_noise`).
 fn operator_of(basis: &Basis, f: &[C64]) -> (Mat, Work) {
     let n = basis.n;
-    debug_assert_eq!(f.len(), n * n, "a row on the n² places");
+    debug_assert_eq!(f.len(), basis.full.len(), "a row on the sector's places");
     let mut ft = Mat::zeros(n, n);
-    for a in 0..n {
-        for b in 0..n {
-            ft[(b, a)] = f[a * n + b];
-        }
+    for (&k, x) in basis.full.iter().zip(f) {
+        ft[(k % n, k / n)] = *x;
     }
     let (wf, w1) = Mat::adjoint_mul(&basis.w, &ft);
     let (o, w2) = Mat::mul(&wf, &basis.w);
