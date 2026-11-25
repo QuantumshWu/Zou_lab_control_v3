@@ -40,6 +40,8 @@ fn stable_is_the_edge_cos_minus_kick_above_minus_one() {
     // Exact flow, no kick: cos ωτ > −1 everywhere but at ωτ = π.
     let exact = Stability { omega: 1.0, kick_curvature: 0.0 };
     assert!(stable(3.0, &exact) && !stable(std::f64::consts::PI, &exact));
+    // Past the half turn ωτ = π the map aliases, whatever the cosine says (ωτ = 2π − 0.1: cos > −1).
+    assert!(!stable(2.0 * std::f64::consts::PI - 0.1, &exact));
 }
 
 #[test]

@@ -27,12 +27,13 @@ pub struct Stability {
     pub kick_curvature: f64,
 }
 
-/// Whether the step τ is inside the stability edge (spec §1). Owner: "稳定边", the one test. Guarantee:
-/// cos ωτ − (ω_k²τ²/2)·sin(ωτ)/(ωτ) > −1 (sin x/x = c₁(x²), exact at ω = 0). Work: 2 `ELEMENTARY` + 6.
+/// Whether the step τ is inside the stability edge (spec §1). Owner: "稳定边", the one test. Guarantee: ωτ < π (the
+/// exact flow's half turn, past which the linearized map's rotation aliases: the old engine's `stable`) and
+/// cos ωτ − (ω_k²τ²/2)·sin(ωτ)/(ωτ) > −1 (sin x/x = c₁(x²), exact at ω = 0). Work: 2 `ELEMENTARY` + 7.
 pub fn stable(tau: f64, stability: &Stability) -> bool {
     let wt = stability.omega * tau;
     let (c0, c1, _) = stumpff(wt * wt);
-    c0 - 0.5 * stability.kick_curvature * tau * tau * c1 > -1.0
+    wt < std::f64::consts::PI && c0 - 0.5 * stability.kick_curvature * tau * tau * c1 > -1.0
 }
 
 /// sin(s)/s, or sinh(s)/s when `hyperbolic`, of s ≥ 0: the series 1 ∓ s²/6 where its next term s⁴/120 is within the
