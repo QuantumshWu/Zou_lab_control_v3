@@ -195,3 +195,15 @@ fn profile_r1_tweezer() {
     profile_run(&model, start, 520.9571372219456, 20.0);
     profile_run(&model, start, 0.0390625, 20.0);
 }
+
+#[test]
+fn every_stop_on_a_step_end_has_its_reading() {
+    // τ = 1/24 µs (no binary fraction): the stops m·2τ computed apart from the steps' accumulated time.
+    let model = model("tweezer-beam");
+    let tau = 1.0 / 24.0;
+    let stops: Vec<f64> = (1..=24).map(|m| (2 * m) as f64 / 24.0).collect();
+    let outcome = trajectory().run(&model, tau, &stops, &Reads::default());
+    assert_eq!(outcome.fate, Fate::Held);
+    let times: Vec<f64> = outcome.readings.iter().map(|r| r.t).collect();
+    assert_eq!(times, stops);
+}

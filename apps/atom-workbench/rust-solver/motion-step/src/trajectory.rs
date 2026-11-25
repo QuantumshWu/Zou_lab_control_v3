@@ -164,6 +164,8 @@ struct Run<'m> {
     states: Vec<State>,
     /// The constant step (µs).
     tau: f64,
+    /// The index of the next stop to read.
+    next_stop: usize,
 }
 
 /// An empty window's sums.
@@ -242,7 +244,11 @@ impl<'m> Run<'m> {
     /// trajectory ends in it.
     fn advance(&mut self, reads: &Reads, stops: &[f64], h: f64) -> Option<Fate> {
         let t0 = self.state.t;
-        let inside: Vec<f64> = stops.iter().copied().filter(|&s| s > t0 && s <= t0 + h).collect();
+        // The stops of this stretch by index (each read once, its t the stop itself): those up to its end and a rounding
+        // past it, so a stop on a step end is never lost to the accumulated time.
+        let t1 = t0 + h;
+        let edge = t1 + rounding(4) * t1.abs();
+        let inside: Vec<f64> = stops[self.next_stop.min(stops.len())..].iter().copied().take_while(|&s| s <= edge).collect();
         let before = (self.state.clone(), self.brownian.branch.clone());
         match (Step { tau: h }).attempt(&self.ctx, &mut self.state, &mut self.brownian, &inside) {
             Err(StepError::Failed(reason)) => Some(Fate::Failed { t: t0, reason }),
@@ -268,10 +274,12 @@ impl<'m> Run<'m> {
                     let path = stepped.path.clone().expect("a lost step has its path to the jump");
                     self.sum_windows(reads, &path, t0, t);
                     self.read(&stepped, &path);
+                    self.next_stop += stepped.readings.len();
                     return Some(Fate::Lost { t });
                 }
                 let path = stepped.path.clone().expect("a finished step has its path");
                 self.sum_windows(reads, &path, t0, t0 + h);
+                self.next_stop += stepped.readings.len();
                 self.read(&stepped, &path);
                 let (loss, w) = self.ctx.model.scene().loss_energy(&self.ctx.depths, &self.state.r, &self.state.kappa, &self.populations());
                 self.work += w.0;
@@ -316,7 +324,7 @@ impl Trajectory {
                 (State { t: 0.0, r: self.start.r, kappa: self.start.kappa, psi, jumps: 0, log_norm: 0.0 }, (0, 0.0), 0)
             }
         };
-        Run { ctx, state, brownian, sums, readings: Vec::new(), deviation: (0.0, 0.0), fast_account: (0.0, 0.0), work: 0.0, photons, steps, rows: Vec::new(), states: Vec::new(), tau }
+        Run { ctx, state, brownian, sums, readings: Vec::new(), deviation: (0.0, 0.0), fast_account: (0.0, 0.0), work: 0.0, photons, steps, rows: Vec::new(), states: Vec::new(), tau, next_stop: 0 }
     }
 
     /// The run to the end at the constant step τ, reading at `stops` (spec §9). Precondition: τ inside the stability
@@ -344,7 +352,8 @@ impl Trajectory {
         }
         // The readings after the end: not held once lost; none for unresolved or failed trajectories.
         if let Fate::Lost { t } = fate {
-            for &s in stops.iter().filter(|&&s| s > t) {
+            let _ = t;
+            for &s in &stops[run.next_stop.min(stops.len())..] {
                 run.readings.push(Reading { t: s, held: false, rows: run.rows.clone(), r: run.state.r, kappa: run.state.kappa, windows: [None, None, None] });
             }
         }

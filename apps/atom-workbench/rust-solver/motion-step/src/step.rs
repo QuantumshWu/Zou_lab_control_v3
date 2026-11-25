@@ -641,6 +641,16 @@ impl Step {
                 x_mid = Some(x_a.clone());
             }
         }
+        // Every stop of the step is read: one at the step's end (or a rounding past it) is read on the end state.
+        if next_stop < stops.len() {
+            let (rows, w) = Context::rows(&nodes, &lag(0.5), &x_a);
+            work += w.0;
+            let norm: f64 = x_a.iter().map(|c| c.norm_sqr()).sum();
+            let psi: Vec<C64> = to_psi(&x_a, 0.5).iter().map(|c| c.scale(1.0 / norm.sqrt())).collect();
+            for &t in &stops[next_stop..] {
+                readings.push(Bystander { t, rows: rows.clone(), psi: psi.clone(), jumps: state.jumps, log_norm: law_a });
+            }
+        }
         // The kick at r_h.
         let _pk = crate::prof::section("kick");
         let (dk, w) = kick(&sums, &|i, k, j| nodes[j].gradient(i, k), &reference_gradient, tau);
