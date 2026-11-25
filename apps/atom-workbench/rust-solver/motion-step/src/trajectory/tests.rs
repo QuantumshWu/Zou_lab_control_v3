@@ -275,3 +275,20 @@ fn a_checkpoint_with_open_windows_resumes_on_an_empty_table() {
     // 1.2 is a step end: state_at hands the step's end state, the resumed run's.
     assert_eq!(state, without.state);
 }
+
+#[test]
+fn state_at_takes_every_grid_point_bit_for_bit() {
+    // τ = 0.05: 0.4 = 8τ, whose sum of steps is 0.39999999999999997; every k·τ is found, the step end's state, the same
+    // as a run checkpointing every step holds there.
+    let model = model("tweezer-beam");
+    let tau = 0.05;
+    let coarse = trajectory().run(&model, tau, &[2.0], &Reads::default());
+    let fine = Trajectory { spacing: tau, ..trajectory() }.run(&model, tau, &[2.0], &Reads::default());
+    for k in [1u64, 3, 8, 13, 21, 40] {
+        let t = k as f64 * tau;
+        let (state, _) = trajectory().state_at(&model, &coarse, t).unwrap_or_else(|e| panic!("k = {k}: {e}"));
+        let direct = fine.checkpoints.iter().find(|c| c.steps == k).expect("a checkpoint every step");
+        assert_eq!(state, direct.state, "k = {k}");
+        assert_eq!(state.t, t);
+    }
+}
