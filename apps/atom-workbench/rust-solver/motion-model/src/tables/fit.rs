@@ -12,7 +12,7 @@
 
 use super::bound::{bernstein, floor, lebesgue, spacing};
 use crate::fold::{FoldPlan, TableTarget};
-use motion_core::{eig, Chebyshev, Mat, Work, C64, COMPLEX, DIVISION};
+use motion_core::{eig_no_kappa as eig, Chebyshev, Mat, Work, C64, COMPLEX, DIVISION};
 use std::collections::HashMap;
 use std::rc::Rc;
 
