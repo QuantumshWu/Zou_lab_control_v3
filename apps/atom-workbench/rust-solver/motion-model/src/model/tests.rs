@@ -181,6 +181,39 @@ fn model_time_pgc3d_nodes() {
                 copy.finish_decay();
             });
         }
+        {
+            // The tables a node reads at J* (the kernel's numbers: per segment and term m·2·padded reals) and the
+            // node cold: 8 MB written between two nodes.
+            let t = model.plan.as_ref().unwrap();
+            let piece = t.piece_at(point.s).unwrap();
+            let m = t.pieces[piece].m;
+            let j = t.pair[0].max(t.pair[1]);
+            let (mut bytes, mut lines) = (0usize, 0usize);
+            for (k, seg) in model.fold_plan().segments.iter().enumerate() {
+                if seg.target == crate::fold::TableTarget::Lift {
+                    continue;
+                }
+                let st = &t.segments[k];
+                let terms = st.rank_w * st.rank_z * j;
+                let b = terms * m * 2 * st.padded * 8;
+                bytes += b;
+                // Each term's block contiguous (m·2·padded reals); the blocks of one (k′, k) at J = 0..j side by side.
+                lines += st.rank_w * st.rank_z * (j * m * 2 * st.padded * 8).div_ceil(64);
+            }
+            eprintln!("TIME tables read a node: {} segments, m {m}, J {j}: {bytes} bytes, {lines} cache lines", t.segments.len());
+            let mut flush = vec![0u8; 8 << 20];
+            let mut least = f64::INFINITY;
+            for i in 0..200 {
+                for (k, x) in flush.iter_mut().enumerate().step_by(64) {
+                    *x = (i + k) as u8;
+                }
+                std::hint::black_box(&flush);
+                let t0 = Instant::now();
+                drop(model.node(r, kappa, 0.0, making).unwrap());
+                least = least.min(t0.elapsed().as_secs_f64() * 1e6);
+            }
+            eprintln!("TIME model.node cold (8 MB between) {least:9.2} µs");
+        }
         time("take_node + drop", &mut || {
             drop(crate::node::flat::take_node(model.id.0, model.layout()));
         });
