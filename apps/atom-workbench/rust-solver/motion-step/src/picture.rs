@@ -10,9 +10,21 @@
 //!   ν = Ω − K·v, s ∈ [−½, ½] the step fraction.
 //! - **Ĥ₀ exactly**: the block decomposition (`motion_model::decompose`); in the eigenbasis z = W x phases and decays
 //!   are factors.
-//! - **D in the interaction picture**: Magnus's first term over a skip [a, s], its elements' rotation integrated exactly
+//! - **D in the interaction picture**: Magnus's first term over a hop [a, u], its elements' rotation integrated exactly
 //!   (`moments`: polynomial times exponential in closed form), exp(Ω̃) applied by `motion_core::expmv`. The skips run
 //!   between the nodes (−½, 0, ½) and restart at a jump on the same decomposition.
+//! - **Dense output** (spec §2; PLAN_FINAL l.284; prototype impl-t spectral.rs l.125–134; judgement round 14): a skip
+//!   over [a, b] hops twice, from a to its middle and to b; the interaction picture's coordinate m is taken at the
+//!   three stops with its true rate ṁ = (D̃(u) − i·shift)m there, and between them as the quintic Hermite of those six,
+//!   so that a state at any u is x = V·(e^{−iτΛ(u − a)} ⊙ (1 + X(u))m(u)): n exponentials and two n² products. The
+//!   followed elements are not hopped: their first order is the dressing X(u), each element's exact antiderivative
+//!   e^{zt}(c/z − c′/z² + c″/z³) of its c(t)e^{zt} (its phase from the states' own, no exponential of its own), their
+//!   second order the shift, so m holds only the hopped entries' slow change (the prototype's R(1 + X(u))e^{−iΛ(u −
+//!   u₀)}m(u); m(a) = (1 + X(a))⁻¹z(a), one factorization a skip). The quintic errs
+//!   by at most (4/27)/720·h⁶·|m⁽⁶⁾|, h the stops' spacing, |m⁽⁶⁾| of the size (|Ω| + |D|)⁵|D| relative to m (|Ω| the
+//!   hopped entries' largest rate, the shift's with them; |D| the hopped part's largest row sum, with each element's
+//!   growth over the skip; the prototype's |Ω|⁵|D| where the rotation dominates, |D|⁶ where the hopped entries do not
+//!   turn): `Skip::bound`, booked by the step into its deviation.
 //! - **Follow or skip**, per element (p, q, term) by cost: following adds the element's secular second order
 //!   d_pq·d′_qp/β_pq (β = λ_p − λ_q − ν, d′ the opposite beat's element), the eigenvector of the generator along the
 //!   path to the order the skip misses; skipping leaves Magnus's second term. `route` compares the two remaining errors:
@@ -124,13 +136,53 @@ pub(crate) struct Picture {
     pub terms: Vec<Term>,
 }
 
-/// A skip's start: its start a, the state z = W·x at a and the routes' secular second order per state.
+/// A skip's start: its start a, the state z = W·x at a and the routes' secular second order per state; where the
+/// picture has terms, the dense output's three stops (module documentation).
 #[derive(Clone, Debug)]
 pub(crate) struct Skip {
     pub a: f64,
     pub z: Vec<C64>,
     /// Per state the followed elements' second order Σ d_pq d′_qp/β_pq (rad/µs).
     pub shift: Vec<C64>,
+    /// The stops' quintic, none where the picture has no term (m is z throughout).
+    pub stops: Option<Stops>,
+    /// Per (term, p, q), term·n² + p·n + q, whether the element is followed (not hopped).
+    pub follow: Vec<bool>,
+    /// The followed elements' dressing (module documentation).
+    pub followed: Vec<Followed>,
+    /// The quintic's error relative to m (module documentation); zero without terms.
+    pub bound: f64,
+}
+
+/// A followed element (p, q) of a term: its rate c(t)e^{zt} in m's equation, c = −iτ·e^{−iΩt_m}e^{−iντa}·(e₀ + e₁t +
+/// e₂t²), z = iτβ_pq, t = s − a; ν its term's beat.
+#[derive(Clone, Debug)]
+pub(crate) struct Followed {
+    pub p: usize,
+    pub q: usize,
+    pub c: [C64; 3],
+    pub z: C64,
+    pub nu: f64,
+}
+
+impl Followed {
+    /// g(t) with X_pq(t) = g(t)·e^{zt}: c(t)/z − c′(t)/z² + c″/z³, the exact antiderivative's polynomial part.
+    fn g(&self, t: f64) -> C64 {
+        let c = self.c[0] + self.c[1].scale(t) + self.c[2].scale(t * t);
+        let c1 = self.c[1] + self.c[2].scale(2.0 * t);
+        let c2 = self.c[2].scale(2.0);
+        let z = self.z;
+        c / z - c1 / (z * z) + c2 / (z * z * z)
+    }
+}
+
+/// The dense output's stops of a skip: their offsets 0, h, 2h from a (step fractions), m at each (the hops' values),
+/// and per component the Hermite interpolant's Newton coefficients on the nodes 0, 0, h, h, 2h, 2h.
+#[derive(Clone, Debug)]
+pub(crate) struct Stops {
+    pub h: f64,
+    pub m: [Vec<C64>; 3],
+    pub coefficients: Vec<[C64; 6]>,
 }
 
 impl Picture {
@@ -189,11 +241,12 @@ impl Picture {
     /// basis change. Used as the cut's fixed work per point (`quadrature::lay`). Work: none counted.
     pub fn point_work(&self) -> f64 {
         let n2 = (self.n * self.n) as f64;
-        let terms = self.active();
-        if terms == 0 {
+        if self.active() == 0 {
             return n2 * COMPLEX + self.n as f64 * (ELEMENTARY + COMPLEX);
         }
-        terms as f64 * n2 * (ELEMENTARY + 10.0 * COMPLEX) + 11.0 * n2 * COMPLEX + self.n as f64 * (ELEMENTARY + COMPLEX)
+        // The quintic's Horner (five complex products a component), the phases, V, and the dressing at most n² elements
+        // a term.
+        n2 * COMPLEX + self.n as f64 * (ELEMENTARY + 6.0 * COMPLEX) + (self.active() as f64) * n2 * 8.0 * COMPLEX
     }
 
     /// The terms that hold a coefficient: where there are none, Ω̃ and the followed shift are zero and the dense
@@ -294,6 +347,9 @@ impl Picture {
         let (n, tau, w_s) = (self.n, self.tau, b - a);
         let h = tau * w_s;
         let mut shift = vec![C64::ZERO; n];
+        let mut follow = vec![false; self.terms.len() * n * n];
+        let mut followed = Vec::new();
+        let minus_i_tau = C64::new(0.0, -tau);
         for (t, term) in self.terms.iter().enumerate() {
             let Some(partner) = term.partner else { continue };
             for p in 0..n {
@@ -318,17 +374,166 @@ impl Picture {
                     let dqp = back[0] + back[1].scale(mid - a) + back[2].scale((mid - a) * (mid - a));
                     let phases = term.phase * self.terms[partner].phase;
                     shift[p] += (dpq * dqp * phases) / beta;
-                    work += 4.0 * COMPLEX;
+                    let start = minus_i_tau * term.phase * C64::cis(-term.nu * tau * a);
+                    follow[(t * n + p) * n + q] = true;
+                    followed.push(Followed { p, q, c: [start * e[0], start * e[1], start * e[2]], z: C64::new(-beta.im * tau, beta.re * tau), nu: term.nu });
+                    work += 4.0 * COMPLEX + ELEMENTARY;
                 }
             }
         }
-        (Skip { a, z, shift }, Work(work))
+        let (stops, bound) = if self.active() == 0 {
+            (None, 0.0)
+        } else {
+            // A singular dressing 1 + X(a) (no followed element is that large: |X| ≈ |d|/|β| ≪ 1 where following pays)
+            // leaves every element hopped, as the shift's second order then is too.
+            let made = match self.stops(a, b, &z, &shift, &follow, &followed) {
+                Ok(made) => made,
+                Err(_) => {
+                    follow.fill(false);
+                    followed.clear();
+                    shift.fill(C64::ZERO);
+                    self.stops(a, b, &z, &shift, &follow, &followed).expect("no dressing, no factorization")
+                }
+            };
+            let (stops, bound, w) = made;
+            work += w;
+            (Some(stops), bound)
+        };
+        (Skip { a, z, shift, stops, bound, follow, followed }, Work(work))
     }
 
-    /// x at the step fraction s ∈ [a, b] of a skip (dense output, spec §2): Ω̃ = −iτ Σ_terms e^{−iΩt_m}e^{−iντa}
-    /// Σ_j e_j M_j(iτ(λ_p − λ_q − ν), s − a), the followed second order −iτ(s − a)·shift on the diagonal,
-    /// z(s) = e^{−iτλ(s − a)} ⊙ exp(Ω̃)·z(a), x = V·z. Guarantee: the step's order (module documentation). Work: per
-    /// element and term `moments`' and 3 `COMPLEX`, `expmv`'s, n `ELEMENTARY` and n² `COMPLEX`.
+    /// Ω̃ of a hop from a over t (step fractions): −iτ Σ_terms e^{−iΩt_m}e^{−iντa} Σ_j e_j M_j(iτβ_pq, t) and the followed
+    /// second order −iτt·shift on the diagonal. Work: per element and term `moments`' and 4 `COMPLEX`.
+    fn exponent(&self, a: f64, shift: &[C64], follow: &[bool], t: f64) -> (Mat, f64) {
+        let (n, tau) = (self.n, self.tau);
+        let mut omega = Mat { rows: n, cols: n, data: vec![C64::ZERO; n * n] };
+        let mut work = 0.0;
+        let minus_i_tau = C64::new(0.0, -tau);
+        for (k, term) in self.terms.iter().enumerate() {
+            if term.coefficients.iter().all(|c| c.is_none()) {
+                continue;
+            }
+            let start = term.phase * C64::cis(-term.nu * tau * a);
+            work += ELEMENTARY + COMPLEX;
+            for p in 0..n {
+                for q in 0..n {
+                    let e = self.expanded(k, p, q, a);
+                    if follow[(k * n + p) * n + q] || e.iter().all(|c| *c == C64::ZERO) {
+                        continue;
+                    }
+                    let beta = self.lambda[p] - self.lambda[q] - C64::real(term.nu);
+                    let z = C64::new(-beta.im * tau, beta.re * tau);
+                    let (m, w) = moments(z, t);
+                    work += w + 4.0 * COMPLEX;
+                    let integral = e[0] * m[0] + e[1] * m[1] + e[2] * m[2];
+                    omega[(p, q)] += minus_i_tau * start * integral;
+                }
+            }
+        }
+        for p in 0..n {
+            omega[(p, p)] += (minus_i_tau * shift[p]).scale(t);
+        }
+        (omega, work + 2.0 * (n * n) as f64)
+    }
+
+    /// m's true rate at t after a: dm/dt = (−iτ Σ_terms start·(e₀ + e₁t + e₂t²)·e^{iτβ_pq t} − iτ·shift)·m, and the
+    /// hopped part's largest rate |Ω| and row sum |D| over [a, a + w] (per step fraction). Work: per element and term
+    /// one `ELEMENTARY` and 6 `COMPLEX`.
+    fn rate(&self, a: f64, shift: &[C64], follow: &[bool], t: f64, m: &[C64], w: f64) -> (Vec<C64>, f64, f64, f64) {
+        let (n, tau) = (self.n, self.tau);
+        let mut out: Vec<C64> = (0..n).map(|p| C64::new(0.0, -tau) * shift[p] * m[p]).collect();
+        let (mut fastest, mut rows) = (shift.iter().map(|s| tau * s.abs()).fold(0.0, f64::max), vec![0.0_f64; n]);
+        for p in 0..n {
+            rows[p] = tau * shift[p].abs();
+        }
+        let mut work = 0.0;
+        let minus_i_tau = C64::new(0.0, -tau);
+        for (k, term) in self.terms.iter().enumerate() {
+            if term.coefficients.iter().all(|c| c.is_none()) {
+                continue;
+            }
+            let start = term.phase * C64::cis(-term.nu * tau * a);
+            work += ELEMENTARY + COMPLEX;
+            for p in 0..n {
+                for q in 0..n {
+                    let e = self.expanded(k, p, q, a);
+                    if follow[(k * n + p) * n + q] || e.iter().all(|c| *c == C64::ZERO) {
+                        continue;
+                    }
+                    let beta = self.lambda[p] - self.lambda[q] - C64::real(term.nu);
+                    let z = C64::new(-beta.im * tau, beta.re * tau);
+                    let d = minus_i_tau * start * (e[0] + e[1].scale(t) + e[2].scale(t * t));
+                    out[p] += d * (z.scale(t)).exp() * m[q];
+                    fastest = fastest.max(z.abs());
+                    rows[p] += tau * start.abs() * (e[0].abs() + e[1].abs() * w + e[2].abs() * w * w) * (z.re.max(0.0) * w).exp();
+                    work += ELEMENTARY + 6.0 * COMPLEX;
+                }
+            }
+        }
+        (out, fastest, rows.iter().copied().fold(0.0, f64::max), work)
+    }
+
+    /// The dense output's stops of a skip from a to b (module documentation): the hops to a + h and a + 2h (h = (b −
+    /// a)/2), the rates at the three stops, the quintic's Newton coefficients, and its error bound relative to m.
+    /// Work: two `exponent`s and `expmv`s, three `rate`s, 16n `COMPLEX` for the differences.
+    fn stops(&self, a: f64, b: f64, z: &[C64], shift: &[C64], follow: &[bool], followed: &[Followed]) -> Result<(Stops, f64, f64), motion_core::Singular> {
+        let n = self.n;
+        let h = 0.5 * (b - a);
+        let mut work = 0.0;
+        // m(a) = (1 + X(a))⁻¹ z(a).
+        let m0 = if followed.is_empty() {
+            z.to_vec()
+        } else {
+            let mut dressing = Mat::identity(n);
+            for f in followed {
+                dressing[(f.p, f.q)] += f.g(0.0);
+            }
+            let (lu, w) = motion_core::Lu::factor(&dressing)?;
+            let (m, w1) = lu.solve(&Mat { rows: n, cols: 1, data: z.to_vec() });
+            work += w.0 + w1.0 + (followed.len() as f64) * 3.0 * COMPLEX;
+            m.data
+        };
+        let mut hop = |t: f64| -> Vec<C64> {
+            let (omega, w) = self.exponent(a, shift, follow, t);
+            let (y, w1) = expmv(&omega, 1.0, &m0);
+            work += w + w1.0;
+            y
+        };
+        let (m1, m2) = (hop(h), hop(2.0 * h));
+        let (r0, f0, d0, w0) = self.rate(a, shift, follow, 0.0, &m0, 2.0 * h);
+        let (r1, _, _, w1) = self.rate(a, shift, follow, h, &m1, 2.0 * h);
+        let (r2, _, _, w2) = self.rate(a, shift, follow, 2.0 * h, &m2, 2.0 * h);
+        work += w0 + w1 + w2;
+        let coefficients = (0..n)
+            .map(|p| {
+                if h == 0.0 {
+                    return [m0[p], C64::ZERO, C64::ZERO, C64::ZERO, C64::ZERO, C64::ZERO];
+                }
+                let (i1, i2) = (1.0 / h, 0.5 / h);
+                let d01 = (m1[p] - m0[p]).scale(i1);
+                let d12 = (m2[p] - m1[p]).scale(i1);
+                let d001 = (d01 - r0[p]).scale(i1);
+                let d011 = (r1[p] - d01).scale(i1);
+                let d112 = (d12 - r1[p]).scale(i1);
+                let d122 = (r2[p] - d12).scale(i1);
+                let d0011 = (d011 - d001).scale(i1);
+                let d0112 = (d112 - d011).scale(i2);
+                let d1122 = (d122 - d112).scale(i1);
+                let d00112 = (d0112 - d0011).scale(i2);
+                let d01122 = (d1122 - d0112).scale(i2);
+                let d001122 = (d01122 - d00112).scale(i2);
+                [m0[p], r0[p], d001, d0011, d00112, d001122]
+            })
+            .collect();
+        work += 16.0 * COMPLEX * n as f64;
+        // (4/27)/720·h⁶·(|Ω| + |D|)⁵·|D|: the quintic's remainder relative to m (module documentation).
+        let bound = 4.0 / 27.0 / 720.0 * h.powi(6) * (f0 + d0).powi(5) * d0;
+        Ok((Stops { h, m: [m0, m1, m2], coefficients }, bound, work))
+    }
+
+    /// x at the step fraction s ∈ [a, b] of a skip (dense output, spec §2): z(s) = e^{−iτλ(s − a)} ⊙ m(s), x = V·z, m
+    /// the stops' quintic (at a stop its hop's own value; z(a) throughout where there are no terms). Guarantee: the
+    /// step's order and the quintic's `Skip::bound` (module documentation). Work: `point_work`.
     pub fn state_at(&self, skip: &Skip, s: f64) -> (Vec<C64>, Work) {
         let (z, w) = self.eigen_at(skip, s);
         let (x, w1) = self.right.apply(&z);
@@ -346,37 +551,38 @@ impl Picture {
             let z = (0..n).map(|p| turn(p) * skip.z[p]).collect();
             return (z, Work(n as f64 * (ELEMENTARY + COMPLEX)));
         }
-        let mut omega = Mat { rows: n, cols: n, data: vec![C64::ZERO; n * n] };
-        let mut work = 0.0;
-        let minus_i_tau = C64::new(0.0, -tau);
-        for (t, term) in self.terms.iter().enumerate() {
-            if term.coefficients.iter().all(|c| c.is_none()) {
-                continue;
+        let stops = skip.stops.as_ref().expect("a picture with terms has its stops");
+        let h = stops.h;
+        let turns: Vec<C64> = (0..n).map(turn).collect();
+        let slow: Vec<C64> = if w_s == 0.0 || w_s == h || w_s == 2.0 * h {
+            let k = if w_s == 0.0 { 0 } else if w_s == h { 1 } else { 2 };
+            stops.m[k].clone()
+        } else {
+            let (t0, t1, t2) = (w_s, w_s - h, w_s - 2.0 * h);
+            (0..n)
+                .map(|p| {
+                    let c = &stops.coefficients[p];
+                    let mut v = c[5];
+                    v = c[4] + v.scale(t2);
+                    v = c[3] + v.scale(t1);
+                    v = c[2] + v.scale(t1);
+                    v = c[1] + v.scale(t0);
+                    c[0] + v.scale(t0)
+                })
+                .collect()
+        };
+        // z_p = e^{−iτλ_p t}(m_p + Σ_q X_pq m_q), X_pq = g·e^{zt} = g·e^{iτλ_p t}e^{−iτλ_q t}e^{−iντt}: the turn of q.
+        let mut z: Vec<C64> = (0..n).map(|p| turns[p] * slow[p]).collect();
+        let mut work = n as f64 * (ELEMENTARY + 6.0 * COMPLEX);
+        let mut beat = (f64::NAN, C64::ONE);
+        for f in &skip.followed {
+            if f.nu != beat.0 {
+                beat = (f.nu, C64::cis(-f.nu * tau * w_s));
+                work += ELEMENTARY;
             }
-            let start = term.phase * C64::cis(-term.nu * tau * skip.a);
-            work += ELEMENTARY + COMPLEX;
-            for p in 0..n {
-                for q in 0..n {
-                    let e = self.expanded(t, p, q, skip.a);
-                    if e.iter().all(|c| *c == C64::ZERO) {
-                        continue;
-                    }
-                    let beta = self.lambda[p] - self.lambda[q] - C64::real(term.nu);
-                    let z = C64::new(-beta.im * tau, beta.re * tau);
-                    let (m, w) = moments(z, w_s);
-                    work += w + 4.0 * COMPLEX;
-                    let integral = e[0] * m[0] + e[1] * m[1] + e[2] * m[2];
-                    omega[(p, q)] += minus_i_tau * start * integral;
-                }
-            }
+            z[f.p] += turns[f.q] * beat.1 * f.g(w_s) * slow[f.q];
+            work += 8.0 * COMPLEX;
         }
-        for p in 0..n {
-            omega[(p, p)] += (minus_i_tau * skip.shift[p]).scale(w_s);
-        }
-        let (y, w) = expmv(&omega, 1.0, &skip.z);
-        work += w.0;
-        let z: Vec<C64> = (0..n).map(|p| turn(p) * y[p]).collect();
-        work += n as f64 * (ELEMENTARY + COMPLEX);
         (z, Work(work))
     }
 }

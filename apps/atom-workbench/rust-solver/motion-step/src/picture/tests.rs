@@ -143,3 +143,40 @@ fn a_block_far_off_the_frame_is_decomposed_about_its_centre() {
         assert!((dot.abs() - 1.0).abs() <= 1e-14, "{k}: {}", dot.abs());
     }
 }
+
+#[test]
+fn the_dense_output_s_quintic_holds_the_hop_within_its_bound() {
+    // Spec §2 (judgement round 14): hopped diagonal terms (no partner: nothing followed) -- a slope and a tone that
+    // turns -- commute at all times, so a hop straight to any point is m itself (Magnus's first term exact); the stops'
+    // quintic holds it within its bound relative to m, and at the stops it is the hops' own value.
+    let g0 = Mat { rows: 2, cols: 2, data: vec![C64::ZERO, C64::ZERO, C64::ZERO, C64::new(3.0, -0.2)] };
+    let mut c0 = Mat { rows: 2, cols: 2, data: vec![C64::ZERO; 4] };
+    c0[(0, 0)] = C64::new(0.8, -0.1);
+    c0[(1, 1)] = C64::real(-0.6);
+    let mut c1 = Mat { rows: 2, cols: 2, data: vec![C64::ZERO; 4] };
+    c1[(0, 0)] = C64::real(0.5);
+    c1[(1, 1)] = C64::real(-0.3);
+    let terms = vec![Term { coefficients: [None, Some(c1), None], phase: C64::ONE, nu: 0.0, partner: None }, Term { coefficients: [Some(c0), None, None], phase: C64::ONE, nu: 6.0, partner: None }];
+    let tau = 0.8;
+    let (picture, _) = Picture::new(&g0, &[vec![0, 1]], terms, tau).unwrap();
+    let x0 = [C64::new(0.6, 0.1), C64::new(-0.3, 0.7)];
+    let (a, b) = (-0.5, 0.0);
+    let (skip, _) = picture.begin(a, b, &x0);
+    assert!(skip.followed.is_empty() && skip.bound > 0.0);
+    let norm = x0.iter().map(|c| c.norm_sqr()).sum::<f64>().sqrt();
+    let mut largest = 0.0_f64;
+    for k in 0..=20 {
+        let s = a + (b - a) * k as f64 / 20.0;
+        let (z, _) = picture.eigen_at(&skip, s);
+        let (omega, _) = picture.exponent(a, &skip.shift, &skip.follow, s - a);
+        let (m, _) = expmv(&omega, 1.0, &skip.z);
+        let turn = |p: usize| C64::new(picture.lambda[p].im * tau * (s - a), -picture.lambda[p].re * tau * (s - a)).exp();
+        let error = (0..2).map(|p| (z[p] - turn(p) * m[p]).abs()).fold(0.0, f64::max);
+        assert!(error <= skip.bound * norm + 1e-15, "s {s}: {error:.3e} against {:.3e}", skip.bound);
+        largest = largest.max(error);
+        if k % 10 == 0 {
+            assert!(error <= 1e-15, "a stop: {error:.3e}");
+        }
+    }
+    eprintln!("quintic: largest {largest:.3e}, bound {:.3e}", skip.bound * norm);
+}
