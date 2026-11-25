@@ -25,6 +25,7 @@
 
 
 mod errors;
+mod need;
 mod strata;
 
 pub(crate) use errors::{errors, relative_scattering, Look, OfG};
@@ -271,21 +272,10 @@ pub(crate) fn of_model(accounts: &Accounts, atom: &Atom, m: usize, times: &[f64]
     OfG { x, relative_t, floors: *floors }
 }
 
-/// The relative trajectories a complete candidate needs and its work W (spec §3): N from R² = ε² − A² at its
-/// largest look (N^{−1/2}: N ∝ (zε)²/R², ε the look's target), times its work per trajectory.
-fn work_of(looks: &[Look], per_trajectory: f64, low: bool) -> f64 {
-    let q = CONFIDENCE;
-    // At A = 0 a look needs (zε)²/ε² = z²: the least N.
-    let mut most: f64 = q * q;
-    for l in looks {
-        let a = if low { l.read.least(q) } else { l.read.most(q) };
-        let r2 = l.target * l.target - a * a;
-        if r2 <= 0.0 {
-            return f64::INFINITY;
-        }
-        most = most.max((q * l.target).powi(2) / r2);
-    }
-    most * per_trajectory
+/// A complete candidate's work W (spec §3): the trajectories its looks need (`need::Spreads::need`, real
+/// trajectories by the scout's per-trajectory spreads) times its work per trajectory over the run.
+fn work_of(spreads: &need::Spreads, looks: &[Look], per_trajectory: f64, low: bool) -> f64 {
+    spreads.need(looks, low, false) * per_trajectory
 }
 
 /// The output times read: every reading time of the scout's first full run.
@@ -314,6 +304,8 @@ pub fn select(
     let scout_model = build(&scouted.p)?;
     let atom = reference.atom().clone();
     let times = times_of(&scouted.runs);
+    // The scout's per-trajectory spreads at the outputs: the looks' real trajectory counts (`need`).
+    let spreads = need::Spreads::of(&scouted.runs, &times, reference.scene().hbar_over_mass());
     let run_length = times.iter().copied().fold(0.0, f64::max);
     // τ_mem at the scout's first start (spec §6), L = min(T, 5τ_mem).
     let mut memory = f64::INFINITY;
@@ -433,7 +425,7 @@ pub fn select(
                 };
                 // The saving against the 32-state W (none complete found yet).
                 let top_w = per_us_t * ref_walk.work().0 / g_work;
-                let saving = (top_w - work_of(&a.looks, a.per_trajectory, true)).max(0.0);
+                let saving = (top_w - work_of(&spreads, &a.looks, a.per_trajectory, true)).max(0.0);
                 if let Some(more) = paths_needed(n, l.read.x, 0.0, l.read.se, q, l.target, &extra, saving) {
                     n = more;
                     continue;
@@ -484,7 +476,7 @@ pub fn select(
             let own = nominations[k].p == scouted.p;
             match per_us {
                 Ok(per_us) => {
-                    let w = work_of(&a.looks, per_us * run_length, false)
+                    let w = work_of(&spreads, &a.looks, per_us * run_length, false)
                         + if own { 0.0 } else { overhead(per_us, run_length, scouted.runs.len()) };
                     if let Some(r) = record.iter_mut().find(|r| r.0 == nominations[k]) {
                         r.2 = Work(w);
@@ -498,12 +490,14 @@ pub fn select(
                     failures.push((nominations[k].p.clone(), reason));
                 }
             }
+            // need₀: the trajectories the looks need at no model error, the targets and the scout's spreads alone.
+            let need0 = spreads.need(&chosen.as_ref().map_or(Vec::new(), |c| c.1.looks.clone()), false, true);
             // No nominee can cost less where the scouted model's own least W is no less than the least found (the
             // premise at `least_w`); each later one is judged while its own least W stands below the least found.
             let scouts = scouted.runs.len();
             let floor = walks.first_rung_cost(&scout_model).map(|(price, w)| {
                 work += w;
-                least_w(price, run_length, scouts)
+                least_w(need0, price, run_length, scouts)
             });
             let above: &[Candidate] = match floor {
                 Ok(f) if f < chosen.as_ref().map_or(f64::INFINITY, |x| x.2) => &nominations[k + 1..],
@@ -517,7 +511,7 @@ pub fn select(
                 let best = chosen.as_ref().map_or(f64::INFINITY, |x| x.2);
                 let low = build(&c.p).and_then(|model| walks.first_rung_cost(&model)).map(|(price, w)| {
                     work += w;
-                    least_w(price, run_length, scouts)
+                    least_w(need0, price, run_length, scouts)
                 });
                 let low = match low {
                     Ok(low) => low,
@@ -543,7 +537,7 @@ pub fn select(
                     match walks.scout_cost(&b.model) {
                         Ok((w_us, w)) => {
                             work += w;
-                            wb = work_of(&b.looks, w_us * run_length, false) + overhead(w_us, run_length, scouts);
+                            wb = work_of(&spreads, &b.looks, w_us * run_length, false) + overhead(w_us, run_length, scouts);
                         }
                         Err(reason) => {
                             b.verdict = Judgement::Incomplete;
@@ -586,12 +580,13 @@ struct Assessed {
 }
 
 /// A candidate's W lower end (the prototype's "least W", solve.rs l.484–489, l.3152–3160, l.3250–3260): at no model
-/// error -- need₀ = z² in `work_of`'s measure --, at its price a µs at the ladder's first rung, over the run, with the
+/// error -- need₀ the trajectories the looks need at A = 0 (`need::Spreads::need`) --, at its price a µs at the ladder's
+/// first rung, over the run, with the
 /// scout's and the pilot's again on it (`overhead`). Its premise, the prototype's own words: "A model with more states
 /// works no less a µs at the same step than the pilot's (its states more): at the ladder's first rung -- the longest
 /// its own scout may stand at --, at no model error, its pilot again, its W is no less than that bound."
-fn least_w(price: f64, length: f64, scouts: usize) -> f64 {
-    CONFIDENCE * CONFIDENCE * price * length + overhead(price, length, scouts)
+fn least_w(need0: f64, price: f64, length: f64, scouts: usize) -> f64 {
+    need0 * price * length + overhead(price, length, scouts)
 }
 
 /// The scout's and the pilot's again on a model not the scouted one, at its price a µs (the prototype's `again` and

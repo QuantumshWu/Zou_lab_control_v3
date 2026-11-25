@@ -37,14 +37,6 @@ fn paths_double_only_where_deciding_pays() {
     assert_eq!(paths_needed(4, 0.01, 0.01, 0.03, 2.0, 0.05, &|_| 20.0, 10.0), None);
 }
 
-#[test]
-fn the_work_of_a_candidate_grows_as_its_room_shrinks() {
-    let look = |x: f64| Look { quantity: Quantity::Loss, output: 0, read: Read { x, se: 0.0, nu: 10.0 }, target: 0.05, nodes: 0.0, asymptotic: true };
-    let near = work_of(&[look(0.04)], 1.0, false);
-    let far = work_of(&[look(0.01)], 1.0, false);
-    assert!(near > far && far >= 4.0);
-    assert!(work_of(&[look(0.06)], 1.0, false).is_infinite());
-}
 
 #[test]
 fn the_velocity_and_push_references_read_the_walks_and_the_reference() {
@@ -269,9 +261,9 @@ mod on_a_scene {
 
 #[test]
 fn the_least_w_is_the_no_error_need_at_the_first_rung_with_the_overhead() {
-    // z² = 4 trajectories' measure at price 2 over 10 µs, and 1.5 × (11 × 8) + 1.5 × 11 runs at that price.
-    let w = least_w(2.0, 10.0, 11);
-    assert!((w - (4.0 * 20.0 + 1.5 * 88.0 * 20.0 + 1.5 * 11.0 * 20.0)).abs() < 1e-9, "{w}");
+    // need₀ = 100 trajectories at price 2 over 10 µs, and 1.5 × (11 × 8) + 1.5 × 11 runs at that price.
+    let w = least_w(100.0, 2.0, 10.0, 11);
+    assert!((w - (100.0 * 20.0 + 1.5 * 88.0 * 20.0 + 1.5 * 11.0 * 20.0)).abs() < 1e-9, "{w}");
     // A dearer price a µs never lowers it (the premise's monotone order).
-    assert!(least_w(3.0, 10.0, 11) > w);
+    assert!(least_w(100.0, 3.0, 10.0, 11) > w);
 }

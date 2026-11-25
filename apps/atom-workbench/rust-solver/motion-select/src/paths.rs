@@ -156,8 +156,9 @@ struct PathModel {
     windows: Vec<Option<WalkWindow>>,
     memory: f64,
     work: Work,
-    /// The slow set's size and the visited nodes (for the landings, `landed.rs`).
+    /// The slow set's size, the path's count of maps and the visited nodes (for the landings, `landed.rs`).
     k: usize,
+    maps: usize,
     states: Vec<landed::NodeState>,
 }
 
@@ -214,9 +215,22 @@ fn path_model(paths: &Paths, path: &Path, model: &Model, reference: bool) -> Res
     }
     let mut k = majority(&cuts);
     let mut whole = false;
+    // The maps' rule (PLAN_FINAL l.364–365): one map past the closed first at every node; where the path's largest
+    // ratio -- q̂ = ‖X̃₂ − X̃₁‖/‖X̃₁‖ at one map, the last ratio of changes beyond -- is MAP_AGAIN or more, one map more
+    // at every node of the path, and so on.
+    let mut maps = 1;
     loop {
-        let (frames, w) = frame::frames(&path.nodes, &make, k, whole)?;
+        let (frames, w) = frame::frames(&path.nodes, &make, k, whole, Some(maps))?;
         work += w;
+        let ratio = frames
+            .iter()
+            .filter_map(|f| f.slow.as_ref())
+            .map(|s| if maps == 1 { s.fold.errors.q_hat } else { s.fold.errors.map_ratio })
+            .fold(0.0, f64::max);
+        if !whole && ratio >= motion_model::riccati::MAP_AGAIN && ratio.is_finite() {
+            maps += 1;
+            continue;
+        }
         // The start on the first separated node (spec §10); the whole sector starts at the first node.
         let first = frames.iter().position(|f| f.slow.is_some() || whole).unwrap_or(0);
         let frames: Vec<Frame> = frames.into_iter().skip(first).collect();
@@ -282,6 +296,7 @@ fn path_model(paths: &Paths, path: &Path, model: &Model, reference: bool) -> Res
         }
         let mut pm = summarize(paths, path, &frames, &main, &w2, &w4, &ws, &sw, st.e_fibre);
         pm.k = k;
+        pm.maps = maps;
         pm.states = main
             .visited
             .iter()
@@ -319,6 +334,7 @@ fn summarize(
         memory: 0.0,
         work: Work::default(),
         k: 0,
+        maps: 1,
         states: Vec::new(),
     };
     for (wi, &win) in paths.windows.iter().enumerate() {
@@ -476,7 +492,7 @@ pub(crate) fn combine(paths: &Paths, models: &[&Model], walks: Vec<ModelWalk>) -
                 .enumerate()
                 .map(|(m, (model, pm))| {
                     let make = move |t: f64, r: Vec3, kappa: Vec3| base(model, m == 0, t, r, kappa);
-                    landed::Walk { make: Box::new(make), k: pm.k, nodes: std::mem::take(&mut pm.states) }
+                    landed::Walk { make: Box::new(make), k: pm.k, maps: pm.maps, nodes: std::mem::take(&mut pm.states) }
                 })
                 .collect();
             let (d, w) = landed::diffusions(path, &paths.windows, &lw);
