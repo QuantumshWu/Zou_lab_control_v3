@@ -241,18 +241,6 @@ impl Fold {
         (c, w1 + w2 + w3)
     }
 
-    /// The bound of what the jumps' gradients move X¹ by (the coordinator's ruling of 2026-11-25): X¹ = 𝒮⁻²·(−Ric(L̇)),
-    /// so ‖δX¹‖ ≤ ‖𝒮⁻¹‖²·(1 + ‖X‖)²·‖δL̂̇‖, ‖Ric(M)‖ ≤ (1 + ‖X‖)²‖M‖, `jump` = ‖δL̂̇‖'s bound (`Sector::jump_bound`), and
-    /// each ‖𝒮⁻¹‖ from that solve's own denominators and contraction, max|1/(μ_f − μ_s)|/(1 − max(c, `MAP_AGAIN`)) (the
-    /// Jacobi splitting 𝒮 = D(I + D⁻¹N), its contraction read by the solve). `first`, `second` the solves of Ẋ and X¹.
-    /// Work: q·s comparisons and X's norm.
-    pub fn adiabatic_jump_bound(&self, first: &SolveError, second: &SolveError, jump: f64) -> f64 {
-        let largest = self.den.iter().map(|z| z.abs()).fold(0.0, f64::max);
-        let inverse = |e: &SolveError| if e.ratio >= 1.0 { f64::INFINITY } else { largest / (1.0 - e.ratio.max(MAP_AGAIN)) };
-        let x = 1.0 + frobenius(&self.x.data);
-        inverse(first) * inverse(second) * x * x * jump
-    }
-
     /// Hands a later 𝒮 solve of this node to the fold (spec §3.3, §5): its error into `errors.solves` (the
     /// largest), and its quotient ‖input‖/‖solution‖ into `errors.separation` (the least) unless the input is within
     /// round-off, ‖input‖ ≤ γ_d·`scale`, `scale` the size of the terms the caller formed the input of (only the caller

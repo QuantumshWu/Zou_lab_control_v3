@@ -260,26 +260,13 @@ impl Sector {
     /// Work: the construction of the rates and the dressing (n³ per operator), Ċ's r·d per channel, per column
     /// 2n³ + r·d and the landing, counted.
     pub fn derivative(&self, node: &Node, eig: &BlockEig, velocity: [f64; 3], m: &Mat) -> (Mat, Work) {
-        self.derivative_with(node, eig, velocity, m, true)
-    }
-
-    /// `derivative` without the jumps' gradients ∇L_c (their beats' part kept): L̂̇_rest·m, the X¹ the prototype made
-    /// (S §12.2), the rest bounded by `jump_bound` and taken where that bound decides (the coordinator's ruling of
-    /// 2026-11-25). Precondition, guarantee: as `derivative` with ∇L_c = 0. Work: as `derivative` less the jumps'
-    /// gradient products.
-    pub fn derivative_rest(&self, node: &Node, eig: &BlockEig, velocity: [f64; 3], m: &Mat) -> (Mat, Work) {
-        self.derivative_with(node, eig, velocity, m, false)
-    }
-
-    /// `derivative` and `derivative_rest`.
-    fn derivative_with(&self, node: &Node, eig: &BlockEig, velocity: [f64; 3], m: &Mat, jumps: bool) -> (Mat, Work) {
         let n = self.basis.n;
         let nn = n * n;
         let d = self.dimension;
         let g = self.basis.g;
         debug_assert_eq!(eig.eig.blocks.iter().map(|b| b.len()).sum::<usize>(), n, "the sector's own decomposition");
         debug_assert_eq!(m.rows, d, "columns on the sector's places");
-        let (gdot, lc, ldot, mut work) = self.rates(node, velocity, jumps);
+        let (gdot, lc, ldot, mut work) = self.rates(node, velocity);
         // Â = W(−iĠ)V.
         let (wg, w1) = Mat::mul(&self.basis.w, &gdot);
         let (mut ahat, w2) = Mat::mul(&wg, &self.basis.v);
@@ -291,10 +278,6 @@ impl Sector {
         // Ċ (r × d): Σ_c [(L̇_cV)_ia(L_cV)_jb* + (L_cV)_ia(L̇_cV)_jb*], one product over both halves (`refill`).
         let (mut left, mut right) = (Vec::with_capacity(2 * lc.len()), Vec::with_capacity(2 * lc.len()));
         for (l, ld) in lc.iter().zip(&ldot) {
-            // A channel with no L̇ (no beat, its gradient left out) adds nothing to Ċ.
-            if ld.data.iter().all(|z| *z == C64::ZERO) {
-                continue;
-            }
             let (lv, w1) = Mat::mul(l, &self.basis.v);
             let (ldv, w2) = Mat::mul(ld, &self.basis.v);
             work += w1 + w2;
@@ -303,16 +286,13 @@ impl Sector {
             left.push(lv);
             right.push(ldv);
         }
+        let (all, w) = refill(&left, &right, n, g);
+        work += w;
         let full = &self.basis.full;
         let mut cdot = Mat::zeros(self.basis.ground.len(), d);
-        let refilled = !left.is_empty();
-        if refilled {
-            let (all, w) = refill(&left, &right, n, g);
-            work += w;
-            for (gi, &fg) in self.basis.ground.iter().enumerate() {
-                for (place, &fp) in full.iter().enumerate() {
-                    cdot[(gi, place)] = all[(fg, fp)];
-                }
+        for (gi, &fg) in self.basis.ground.iter().enumerate() {
+            for (place, &fp) in full.iter().enumerate() {
+                cdot[(gi, place)] = all[(fg, fp)];
             }
         }
         // Â·σ + σ·Â† on every column at once: Â·[σ_1 … σ_k] (n × n·k) and [σ_1; …; σ_k]·Â† (n·k × n), plus B·(Ċ·m).
@@ -338,14 +318,12 @@ impl Sector {
             }
         }
         let _ = nn;
-        if refilled {
-            let (cm, w) = Mat::mul(&cdot, m);
-            work += w;
-            let every: Vec<usize> = (0..d).collect();
-            let (landed, w) = self.basis.land(&cm, &every);
-            work += w;
-            work += out.add_scaled(C64::ONE, &landed);
-        }
+        let (cm, w) = Mat::mul(&cdot, m);
+        work += w;
+        let every: Vec<usize> = (0..d).collect();
+        let (landed, w) = self.basis.land(&cm, &every);
+        work += w;
+        work += out.add_scaled(C64::ONE, &landed);
         work += Work(3.0 * MOVED * (d * k) as f64);
         (out, work)
     }
@@ -357,7 +335,7 @@ impl Sector {
     pub fn derivative_adjoint(&self, node: &Node, eig: &BlockEig, velocity: [f64; 3], o: &Mat) -> (Mat, Work) {
         let n = self.basis.n;
         debug_assert_eq!(eig.eig.blocks.iter().map(|b| b.len()).sum::<usize>(), n, "the sector's own decomposition");
-        let (gdot, lc, ldot, mut work) = self.rates(node, velocity, true);
+        let (gdot, lc, ldot, mut work) = self.rates(node, velocity);
         let (go, w1) = Mat::adjoint_mul(&gdot, o);
         let (og, w2) = Mat::mul(o, &gdot);
         work += w1 + w2;
@@ -376,14 +354,11 @@ impl Sector {
         (out, work)
     }
 
-    /// Ġ, L_c and L̇_c at the sector's t in the lab (n × n each): Ġ = Σ_k e^{−iΩ_k t}(−iΩ_k Ĝ_k + v·∇H_k) − (i/2)Σ_c
-    /// (∇_vL_c†L_c + L_c†∇_vL_c), L_c = Σ_k L_c⁽ᵏ⁾e^{−iΩ_k t}, L̇_c = Σ_k e^{−iΩ_k t}(−iΩ_k L_c⁽ᵏ⁾ + ∇_vL_c⁽ᵏ⁾),
-    /// ∇_v = v·∇. The decay's beats are in Ĝ_k's own slots (−(i/2)Γ_k), so only its v·∇ comes from the channels. With
-    /// `jumps` false the jumps' gradients ∇_vL_c are left out (L̇_c its beats' part alone, no v·∇ of the decay): the
-    /// ∇J term the prototype booked rather than made (S §12.2), taken where its bound decides (`jump_bound`). The one
-    /// construction `derivative`, `derivative_rest` and `derivative_adjoint` share. Work: per slot and component 3n²,
-    /// per channel two n³ products where the jumps are in, counted.
-    fn rates(&self, node: &Node, velocity: [f64; 3], jumps: bool) -> (Mat, Vec<Mat>, Vec<Mat>, Work) {
+    /// Ġ, L_c and L̇_c at the sector's t in the lab (n × n each): Ġ = Σ_k e^{−iΩ_k t}(−iΩ_k Ĝ_k + v·∇H_k)
+    /// − (i/2)Σ_c(L̇_c†L_c + L_c†L̇_c) (v·∇ of the decay through the channels), L_c = Σ_k L_c⁽ᵏ⁾e^{−iΩ_k t},
+    /// L̇_c = Σ_k e^{−iΩ_k t}(−iΩ_k L_c⁽ᵏ⁾ + v·∇L_c⁽ᵏ⁾). The one construction `derivative` and `derivative_adjoint`
+    /// share. Work: per slot and component 3n², per channel two n³ products, counted.
+    fn rates(&self, node: &Node, velocity: [f64; 3]) -> (Mat, Vec<Mat>, Vec<Mat>, Work) {
         let n = self.basis.n;
         let t = self.t;
         let beats = node.beats();
@@ -404,77 +379,34 @@ impl Sector {
         work += Work((3.0 * COMPLEX) * (phases.len() * n * n) as f64);
         let mut lc = Vec::new();
         let mut ldot = Vec::new();
-        let half = C64::new(0.0, -0.5);
         for c in node.channels() {
-            let l = compose(n, c.components.iter().map(|p| (p.slot, &p.value)), &phases, &mut work);
-            let mut beat = Mat::zeros(n, n);
-            let mut grad = Mat::zeros(n, n);
+            lc.push(compose(n, c.components.iter().map(|p| (p.slot, &p.value)), &phases, &mut work));
+            let mut d = Mat::zeros(n, n);
             for p in &c.components {
                 let ph = phases[p.slot];
                 let rate = C64::new(0.0, -beats[p.slot]);
                 for idx in 0..n * n {
-                    if rate != C64::ZERO {
-                        beat.data[idx] = beat.data[idx].mul_add(rate * p.value.data[idx], ph);
-                    }
-                    if jumps {
-                        let mut x = C64::ZERO;
-                        for (i, &vi) in velocity.iter().enumerate() {
-                            x = x + p.gradient[i].data[idx].scale(vi);
-                        }
-                        grad.data[idx] = grad.data[idx].mul_add(x, ph);
-                    }
-                }
-            }
-            work += Work(3.0 * COMPLEX * (c.components.len() * n * n) as f64);
-            if jumps {
-                let (p1, w1) = Mat::adjoint_mul(&grad, &l);
-                let (p2, w2) = Mat::adjoint_mul(&l, &grad);
-                work += w1 + w2;
-                for idx in 0..n * n {
-                    gdot.data[idx] = gdot.data[idx].mul_add(half, p1.data[idx] + p2.data[idx]);
-                }
-                work += beat.add_scaled(C64::ONE, &grad) + Work(COMPLEX * (n * n) as f64);
-            }
-            lc.push(l);
-            ldot.push(beat);
-        }
-        (gdot, lc, ldot, work)
-    }
-
-    /// The bound of what the jumps' gradients add to L̂̇ (spec 16 §7.1; the coordinator's ruling of 2026-11-25, the
-    /// ∇J term by the decision it makes, `01_principles.md` §3.7): in the lab the decay's and the refill's parts
-    /// together act on ρ by at most Σ_c 4‖L_c‖₂‖v·∇L_c‖₂ (each a product of one L and one ∇L on either side, the 2-norms
-    /// by √(‖·‖₁‖·‖∞)), in the dressed basis times κ₂(V)² (V and W by the same bound): ‖L̂̇ − L̂̇_rest‖ ≤ this (1/µs²).
-    /// Precondition: as `derivative`. Work: the channels' norms and V's, W's, counted.
-    pub fn jump_bound(&self, node: &Node, velocity: [f64; 3]) -> (f64, Work) {
-        let n = self.basis.n;
-        let t = self.t;
-        let phases: Vec<C64> = node.beats().iter().map(|&w| C64::cis(-w * t)).collect();
-        let mut work = Work(ELEMENTARY * phases.len() as f64);
-        let mut sum = 0.0;
-        for c in node.channels() {
-            let l = compose(n, c.components.iter().map(|p| (p.slot, &p.value)), &phases, &mut work);
-            let mut grad = Mat::zeros(n, n);
-            for p in &c.components {
-                let ph = phases[p.slot];
-                for idx in 0..n * n {
-                    let mut x = C64::ZERO;
+                    let mut x = rate * p.value.data[idx];
                     for (i, &vi) in velocity.iter().enumerate() {
                         x = x + p.gradient[i].data[idx].scale(vi);
                     }
-                    grad.data[idx] = grad.data[idx].mul_add(x, ph);
+                    d.data[idx] = d.data[idx].mul_add(x, ph);
                 }
             }
-            let (nl, w1) = l.norm2_bound();
-            let (ng, w2) = grad.norm2_bound();
-            work += w1 + w2 + Work(3.0 * COMPLEX * (c.components.len() * n * n) as f64);
-            sum += 4.0 * nl * ng;
+            work += Work(3.0 * COMPLEX * (c.components.len() * n * n) as f64);
+            ldot.push(d);
         }
-        let (nv, w1) = self.basis.v.norm2_bound();
-        let (nw, w2) = self.basis.w.norm2_bound();
-        work += w1 + w2;
-        let kappa = nv * nw;
-        (sum * kappa * kappa, work)
+        let half = C64::new(0.0, -0.5);
+        for (l, d) in lc.iter().zip(&ldot) {
+            let (p1, w1) = Mat::adjoint_mul(d, l);
+            let (p2, w2) = Mat::adjoint_mul(l, d);
+            work += w1 + w2;
+            for idx in 0..n * n {
+                gdot.data[idx] = gdot.data[idx].mul_add(half, p1.data[idx] + p2.data[idx]);
+            }
+            work += Work(COMPLEX * (n * n) as f64);
+        }
+        (gdot, lc, ldot, work)
     }
 }
 
