@@ -87,12 +87,16 @@ struct Walker {
 
 /// The scan of `model` along `path` from node `from` on, with the slow set of `k` ground-like pairs (all the sector
 /// where `whole`); `landing` the nodes marked for the dual; `bridge` a rescan's old (k, whole), its node before the
-/// entry made again with them for the bridge. Err where a node cannot be made or no node separates. Work: every
-/// node's, cell's, hand-over's and reading's, counted.
+/// entry made again with them for the bridge. Where a node does not separate and P `can_grow`, the scan ends before
+/// it (its check kept false: P grows from its window's entry, §4.5, §9.10). Err where a node cannot be made, or where
+/// no node separates and P cannot grow. Work: every node's, cell's, hand-over's and reading's, counted.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k: usize, whole: bool, from: usize, begin: Begin, landing: &[usize], bridge: Option<(usize, bool)>) -> Result<Scanned, String> {
+pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k: usize, whole: bool, can_grow: bool, from: usize, begin: Begin, landing: &[usize], bridge: Option<(usize, bool)>) -> Result<Scanned, String> {
     let nodes = &path.nodes;
-    let last = nodes.len().checked_sub(1).ok_or("a path without nodes")?;
+    let path_end = nodes.len().checked_sub(1).ok_or("a path without nodes")?;
+    // The scan's last node: the path's, or the one before a node that failed its check while P can grow.
+    let mut last = path_end;
+    let mut stopped = false;
     let block = 2 * rayon::current_num_threads();
     let blocks = &model.structure().blocks;
     let states = &model.retained().states;
@@ -132,7 +136,7 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
     let mut before: Option<Site> = None;
     if let (Some((ok, ow)), true) = (bridge, from > 0) {
         let lo = from.saturating_sub(2);
-        for i in lo..=from.min(last) {
+        for i in lo..=from.min(path_end) {
             let (t, r, kappa) = nodes[i];
             let node = model.point_node(&r, &kappa, t)?;
             work += node.work();
@@ -143,16 +147,16 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
         let (node, at) = &made_nodes[&(from - 1)];
         let lo_r = if from >= 2 { made_nodes.get(&(from - 2)).map(|x| &x.1) } else { None };
         let hi_r = made_nodes.get(&from).map(|x| &x.1);
-        let (site, w) = Site::make(node, lo_r, at, hi_r, &making, ok, ow, false)?;
+        let (site, w) = Site::make(node, lo_r, at, hi_r, &making, ok, ow, false, false)?;
         work += w;
-        before = Some(site);
+        before = site;
         made_nodes.retain(|&i, _| i + 1 >= from);
     }
     loop {
         if walkers.as_ref().is_some_and(|w| w.iter().all(|w| w.done)) {
             break;
         }
-        if made <= last {
+        if made <= last && !stopped {
             let upto = (made + block).min(last + 1);
             let need: Vec<usize> = (made.saturating_sub(1)..=upto.min(last)).filter(|i| !made_nodes.contains_key(i)).collect();
             let built: Vec<Result<((Node, Rates), Work), String>> = need
@@ -172,18 +176,24 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
                 made_nodes.insert(i, r);
             }
             let range: Vec<usize> = (made..upto).collect();
-            let made_sites: Vec<Result<(Site, Work), String>> = range
+            let made_sites: Vec<Result<(Option<Site>, Work), String>> = range
                 .par_iter()
                 .map(|&i| {
                     let (node, at) = &made_nodes[&i];
                     let lo = if i > 0 { made_nodes.get(&(i - 1)).map(|x| &x.1) } else { None };
                     let hi = if i < last { made_nodes.get(&(i + 1)).map(|x| &x.1) } else { None };
-                    Site::make(node, lo, at, hi, &making, k, whole, i == from || landing.contains(&i))
+                    Site::make(node, lo, at, hi, &making, k, whole, i == from || landing.contains(&i), can_grow)
                 })
                 .collect();
             for (&i, s) in range.iter().zip(made_sites) {
                 let (s, w) = s?;
                 work += w;
+                let Some(s) = s else {
+                    out.checked.insert(i, false);
+                    stopped = true;
+                    last = i.saturating_sub(1);
+                    break;
+                };
                 out.separated.insert(i, s.slow());
                 out.slow_k.insert(i, if let Kind::Slow(sl) = &s.kind { Some(sl.p().len()) } else { None });
                 if !whole {
@@ -197,9 +207,13 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
                 sites.insert(i, s);
             }
             made_nodes.retain(|&i, _| i + 1 >= upto);
-            made = upto;
-            if let Some(b) = before.take() {
-                let sb = &sites[&from];
+            made = if stopped { last + 1 } else { upto };
+            if stopped && sites.keys().next().map_or(true, |&i| i > last) {
+                // Nothing before the failed node to walk.
+                out.work = work;
+                return Ok(out);
+            }
+            if let (Some(b), Some(sb)) = (before.take(), sites.get(&from)) {
                 let delta = 0.5 * (sb.t - b.t);
                 let z = match &b.kind {
                     Kind::Slow(sl) => Some(sl.lift(0, delta, &mut work)),
@@ -232,6 +246,10 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
                             walkers = Some((0..VARIANTS).map(|_| Walker { at: i, x: x.clone(), done: false }).collect());
                             arrive_all(&mut out, &sites, walkers.as_mut().expect("set"), path, paths, model, t_start, landing, &mut work)?;
                         }
+                        None if stopped => {
+                            out.work = work;
+                            return Ok(out);
+                        }
                         None if made > last => return Err("a path without a separated node".into()),
                         None => {
                             sites.clear();
@@ -244,6 +262,10 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
                     let mut ws = Vec::with_capacity(VARIANTS);
                     for (v, (i, w)) in states.into_iter().enumerate() {
                         if !sites.contains_key(&i) {
+                            if stopped {
+                                out.work = work;
+                                return Ok(out);
+                            }
                             return Err("a rescan's entry beyond its first block".into());
                         }
                         let site = sites.get_mut(&i).expect("made");

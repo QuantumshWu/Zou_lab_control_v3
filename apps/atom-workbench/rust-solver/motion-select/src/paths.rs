@@ -18,7 +18,7 @@
 //! - P4 the windows' accounts (§11); the landings (§12) once every model has walked the path (`landed.rs`).
 //!
 //! **Errors** (§11): e_nodes -- A at h (V) and 2h (V₂), once more at 4h (V₄), `order_check`: asymptotic |ΔA|/3
-//! (`richardson`), otherwise |ΔA|; e_steps V against V_F, h/2h alike; e_fold §7.4; e_ad = |A_V − A_A| with
+//! (`richardson`), otherwise |ΔA|; e_steps V against V_F at first order in the sub-steps; e_fold §7.4; e_ad = |A_V − A_A| with
 //! a₁ = |A_A − A_N|, booked e_ad·max(1, q̂/(1 − q̂)); e_fibre §10. Each per window, the paths' weighted mean; A's
 //! statistics from between paths.
 
@@ -315,7 +315,7 @@ fn run_one(paths: &Paths, path: &Path, model: &Model, reference: bool) -> Result
     let landing = marked(paths, path);
     let (mut k, most, mut work) = pre_scan(path, model, reference)?;
     let mut whole = false;
-    let mut s = scan(paths, path, model, reference, k, whole, 0, Begin::Scout(path.ground.clone()), &landing, None)?;
+    let mut s = scan(paths, path, model, reference, k, whole, k < most, 0, Begin::Scout(path.ground.clone()), &landing, None)?;
     // P2: grow P from the earliest unusable window's entry, the whole sector once P holds every ground-like pair;
     // bounded by their count.
     while let Some(at) = slow_set::usable(paths, path, &s) {
@@ -332,7 +332,7 @@ fn run_one(paths: &Paths, path: &Path, model: &Model, reference: bool) -> Result
             Some((wi, e)) if e[V].0 > 0 => {
                 let e: [(usize, Vec<C64>); VARIANTS] = e.try_into().expect("one per variant");
                 let from = e[V].0;
-                let new = scan(paths, path, model, reference, k, whole, from, Begin::Entry(e.clone()), &landing, Some(old_k))?;
+                let new = scan(paths, path, model, reference, k, whole, k < most, from, Begin::Entry(e.clone()), &landing, Some(old_k))?;
                 let bridge = new.bridge.clone();
                 s = merge(s, new, &e, wi);
                 if let Some((hand, u_in)) = bridge {
@@ -345,7 +345,7 @@ fn run_one(paths: &Paths, path: &Path, model: &Model, reference: bool) -> Result
                 }
             }
             _ => {
-                s = scan(paths, path, model, reference, k, whole, 0, Begin::Scout(path.ground.clone()), &landing, None)?;
+                s = scan(paths, path, model, reference, k, whole, k < most, 0, Begin::Scout(path.ground.clone()), &landing, None)?;
             }
         }
     }
@@ -574,9 +574,10 @@ pub(crate) fn combine(paths: &Paths, models: &[&Model], walks: Vec<ModelWalk>) -
                     _ => (0.0, true),
                 };
                 window_asymptotic &= asymptotic;
-                // e_steps: V against V_F, h/2h alike.
+                // e_steps: V against V_F at first order in the sub-steps (one decomposition at the node, the offsets from it:
+                // the ½Ω₁² left holds s₀·Λ̃₁; the coordinator's ruling of 2026-11-25 on §9.5).
                 let e_steps = match level(&c.rows_sub[wi], &r.rows_sub[wi]) {
-                    Some(ds) => ds.iter().zip(&d1).map(|(a, b)| richardson(b - a, 2.0, 2.0).abs()).fold(0.0, f64::max),
+                    Some(ds) => ds.iter().zip(&d1).map(|(a, b)| richardson(b - a, 2.0, 1.0).abs()).fold(0.0, f64::max),
                     None => 0.0,
                 };
                 // e_ad = |A_V − A_A|, a₁ = |A_A − A_N|, booked e_ad·max(1, q̂/(1 − q̂)) (§7.3–§7.4).

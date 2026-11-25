@@ -145,10 +145,13 @@ impl Site {
 
     /// F3–F13 (spec §9.3) of the node with its Rates `at` and its neighbours' (none at a path's end), the slow set of
     /// the `k` ground-like pairs of least |μ| (none where `whole`), the dual where `dual_wanted`. Guarantee: a
-    /// separated node on P with its three cells, or the whole sector's cell. Err where the node does not decompose or
-    /// even the whole sector's cell cannot be made. Work: every part's, counted.
+    /// separated node on P with its three cells, or the whole sector's cell (where it does not separate and P cannot
+    /// grow, or where its slow cells cost more); none where it does not separate and P can still grow (`can_grow`: the
+    /// cut is then not usable, §4.5, and P grows from the window's entry, §9.10, the coordinator's ruling of
+    /// 2026-11-25 on §9.3 -- no whole sector's cell is paid for first). Err where the node does not decompose or even
+    /// the whole sector's cell cannot be made. Work: every part's, counted.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn make(node: &Node, lo: Option<&Rates>, at: &Rates, hi: Option<&Rates>, making: &Making<'_>, k: usize, whole: bool, dual_wanted: bool) -> Result<(Site, Work), String> {
+    pub(crate) fn make(node: &Node, lo: Option<&Rates>, at: &Rates, hi: Option<&Rates>, making: &Making<'_>, k: usize, whole: bool, dual_wanted: bool, can_grow: bool) -> Result<(Option<Site>, Work), String> {
         let t = at.t;
         let mut work = Work::default();
         // F3, F4.
@@ -187,6 +190,9 @@ impl Site {
             made = m;
         }
         let sep = !matches!(made, Made::Unseparated);
+        if !sep && !whole && can_grow {
+            return Ok((None, work));
+        }
         let (kind, dual) = match made {
             Made::Slow(s, dual) => (Kind::Slow(s), dual),
             Made::Unseparated | Made::Dearer => {
@@ -196,7 +202,7 @@ impl Site {
             }
         };
         let v = at.velocity;
-        Ok((Site { t, r: node.r, kappa: node.kappa, v, eig, sector, lab, lift: node.lift().clone(), kind, sep, dual }, work))
+        Ok((Some(Site { t, r: node.r, kappa: node.kappa, v, eig, sector, lab, lift: node.lift().clone(), kind, sep, dual }), work))
     }
 }
 

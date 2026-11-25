@@ -32,7 +32,7 @@ fn hand_site(t: f64, dual: bool) -> Site {
     let making = Making { blocks: &blocks, ground: Some(counts), classes: &classes, hbar_over_mass: 1.0 };
     let node = hand_node(t);
     let (rates, _) = Rates::of(&node, [0.0; 3], t);
-    Site::make(&node, None, &rates, None, &making, usize::MAX, false, dual).unwrap().0
+    Site::make(&node, None, &rates, None, &making, usize::MAX, false, dual, false).unwrap().0.expect("made")
 }
 
 /// The scout's ground block |0⟩⟨0|.
@@ -144,3 +144,4 @@ fn memory_at_reads_the_node_folds_decay() {
     let m = memory_at(hand_node(0.0), &blocks, &hand_classes(), 1.0);
     assert!(m.is_finite() && m > 0.0, "{m}");
 }
+

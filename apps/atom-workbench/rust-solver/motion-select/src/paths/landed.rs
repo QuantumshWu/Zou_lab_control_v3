@@ -51,7 +51,7 @@ fn again(model: &Model, reference: bool, path: &Path, i: usize, k: usize, rho: &
     let making = site_making(model, reference);
     let (rates, w) = Rates::of(&node, kappa.map(|x| making.hbar_over_mass * x), t);
     work += w;
-    let Ok((site, w)) = Site::make(&node, None, &rates, None, &making, k, false, true) else { return (None, work) };
+    let Ok((Some(site), w)) = Site::make(&node, None, &rates, None, &making, k, false, true, false) else { return (None, work) };
     work += w;
     let l = landed(&site, rho, &mut work).map(|l| Landed { node: i, ..l });
     (l, work)
