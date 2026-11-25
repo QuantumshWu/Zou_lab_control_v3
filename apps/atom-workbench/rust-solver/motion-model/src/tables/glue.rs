@@ -36,8 +36,14 @@ pub(crate) fn inputs_at(side: &ModelSide, point: &Point) -> ([f64; 2], f64) {
 }
 
 /// `Model::buy` (spec §2.4): the residuals, then C1–C12 on the scout's walk. `Ok(None)` is no tables (the model's nodes
-/// all the point fold); Err where the fold fails. Work: all of it.
+/// all the point fold): a plan without a tabled element, a scout without nodes, or a purchase within no target; Err
+/// where the fold fails. Work: all of it.
 pub(crate) fn buy_tables(side: &ModelSide, walked: &Walked) -> Result<(Option<Arc<Tables>>, Work), String> {
+    // A plan with no tabled element (every term direct, e.g. a tweezer alone): the tables would hold nothing, and a node
+    // read off them is the point fold's direct terms with the tables' reading on top -- none bought.
+    if side.fold.tables.is_empty() {
+        return Ok((None, Work(0.0)));
+    }
     let (residuals, mut work) = Residuals::of(side.fold, side.kinematics);
     if walked.nodes == 0 {
         return Ok((None, work));
