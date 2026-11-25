@@ -109,9 +109,12 @@ pub(crate) struct Draft {
 }
 
 /// The one truncation rule (spec 12 §5.2): j_pt = min(J_tw, the least j with |δ|^j·size_j < u·size_0) for both sizes
-/// (T and Λ^tw), and the relative tails |δ|^j_pt·size_j_pt/(1 − |δ|·r_tw)/size_0 plus the recoil's share. Work: a few
-/// per power.
-pub(crate) fn truncation_of(sizes: &[Vec<f64>; 2], radius: f64, recoil: f64, terms: usize, delta: f64) -> (usize, [f64; 2]) {
+/// (T and Λ^tw), and the strict remainders after j_pt, absolute in the node's units per unit intensity (the pair) and
+/// per unit amplitude (the channels): Δ(j_pt, δ) = |δ|^j_pt·C_j_pt/(1 − |δ|·r_tw), C the coefficients A_j and the
+/// channels' (`Unit::coefficients`), plus the recoil's share of the series kept, 2r·r_tw/(1 − (|δ| + 2r)·r_tw) times
+/// Σ_{j<j_pt}|δ|^j·C_j + Δ. The node's deviation divides them by its own sizes (s·Δ_T/most, √s·W·Δ_Λ/most and
+/// x_tw = r·s·Δ_T; the table node and the point fold alike), the one conversion being here. Work: a few per power.
+pub(crate) fn truncation_of(sizes: &[Vec<f64>; 2], coefficients: &[Vec<f64>; 2], radius: f64, recoil: f64, terms: usize, delta: f64) -> (usize, [f64; 2]) {
     let [t, l] = sizes;
     let d = delta.abs();
     let mut j_pt = terms.max(1);
@@ -121,11 +124,16 @@ pub(crate) fn truncation_of(sizes: &[Vec<f64>; 2], radius: f64, recoil: f64, ter
             break;
         }
     }
-    let tail = |a: &[f64]| if a[0] > 0.0 && j_pt < a.len() { d.powi(j_pt as i32) * a[j_pt] / (1.0 - d * radius).max(f64::MIN_POSITIVE) / a[0] } else { 0.0 };
+    let denominator = (1.0 - d * radius).max(f64::MIN_POSITIVE);
     // The n_tw = −1 components take −δ where their shift is −δ + 2r (the prototype's, impl-n model/rs.rs l.955–975):
     // the resolvent's relative change at most 2r·r_tw/(1 − (|δ| + 2r)·r_tw), booked with the tails (spec 12 §5.2).
     let recoil_share = if recoil > 0.0 { 2.0 * recoil * radius / (1.0 - (d + 2.0 * recoil) * radius).max(f64::MIN_POSITIVE) } else { 0.0 };
-    (j_pt, [tail(t) + recoil_share, tail(l) + recoil_share])
+    let bound = |c: &[f64]| -> f64 {
+        let tail = if j_pt < c.len() { d.powi(j_pt as i32) * c[j_pt] / denominator } else { 0.0 };
+        let kept: f64 = (0..j_pt.min(c.len())).map(|j| d.powi(j as i32) * c[j]).sum();
+        tail + recoil_share * (kept + tail)
+    };
+    (j_pt, [bound(&coefficients[0]), bound(&coefficients[1])])
 }
 
 /// The photon frequency of the element b ← a (states of the 32) on a bond of rest frequency f and Doppler shift w
@@ -241,11 +249,17 @@ impl Tweezer {
         }
         Err(format!("the tweezer's Doppler series needs more than {} powers at δ_max = {delta_max} rad/µs", t.len()))
     }
-    /// The point's terms j_pt = min(J_tw, the least j with |δ|^j·size_j < u·size_0) and the relative truncation
-    /// [Δ_T, Δ_Λ] after them (spec §5.2, N8; the table node reads the same).
+    /// The point's terms j_pt = min(J_tw, the least j with |δ|^j·size_j < u·size_0) and the truncation [Δ_T, Δ_Λ]
+    /// after them (spec §5.2, N8; the table node reads the same): absolute, the bound on the pair's remainder per unit
+    /// intensity and on each channel element's per unit amplitude, in the node's units (rad/µs; √(1/µs)), the recoil's
+    /// share included (`truncation_of`). The node divides by its own sizes; no other conversion.
     pub fn truncation(&self, terms: usize, delta: f64) -> (usize, [f64; 2]) {
         let (t, l) = self.sizes();
-        truncation_of(&[t, l], self.unit.radius, self.recoil(), terms, delta)
+        truncation_of(&[t, l], &self.unit.coefficients, self.unit.radius, self.recoil(), terms, delta)
+    }
+    /// The strict truncation's coefficients per power, [A_j, the channels'] (`Unit::coefficients`).
+    pub(crate) fn truncation_coefficients(&self) -> [Vec<f64>; 2] {
+        self.unit.coefficients.clone()
     }
     /// r = (ħ/m)|k_tw|²/2, the co-rotating key's Doppler at rest (rad/µs).
     pub(crate) fn recoil(&self) -> f64 {

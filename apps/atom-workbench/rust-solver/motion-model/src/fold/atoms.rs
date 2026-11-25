@@ -268,7 +268,7 @@ impl Atoms {
                 target[(i as usize, j as usize)] += scale * x;
             }
         }
-        Atoms { atoms, factors: kinds.len(), coefficients, factor_kinds: kinds, rest, generator: [b, s], energies: atom.energies.clone(), carrier: tweezer.carrier, tweezer_key: co_key.clone(), power_sizes: { let (a, b) = tweezer.sizes(); [a, b] }, radius: tweezer.radius(), recoil: tweezer.recoil(), terms, patterns: dipole_patterns(atom.lab_map()) }
+        Atoms { atoms, factors: kinds.len(), coefficients, factor_kinds: kinds, rest, generator: [b, s], energies: atom.energies.clone(), carrier: tweezer.carrier, tweezer_key: co_key.clone(), power_sizes: { let (a, b) = tweezer.sizes(); [a, b] }, power_coefficients: tweezer.truncation_coefficients(), radius: tweezer.radius(), recoil: tweezer.recoil(), terms, patterns: dipole_patterns(atom.lab_map()) }
     }
 }
 

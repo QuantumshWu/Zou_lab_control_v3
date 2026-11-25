@@ -460,6 +460,38 @@ fn fold_point_pgc3d_time() {
     }
 }
 
+/// `Tweezer::truncation`'s guarantee (spec §5.2): absolute, in the node's units; the pair's remainder after j_pt
+/// powers, Σ_{j ≥ j_pt} δ^j·T_j (to the powers the unit fold makes), within Δ_T in Frobenius norm, and each axis's
+/// channel remainder within Δ_Λ; the bound not far above the remainder (the geometric tail's factor).
+#[test]
+fn fold_tweezer_truncation_is_absolute() {
+    let (_, _, tweezer, _) = setup("tweezer-beam");
+    let r = tweezer.radius();
+    let fro = |m: &Mat| m.data.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
+    for (terms, share) in [(1usize, 0.3), (2, 0.1), (3, 0.05)] {
+        let delta = share / r;
+        let (j_pt, [dt, dl]) = tweezer.truncation(terms, delta);
+        assert!(j_pt <= terms.max(1));
+        let pairs = tweezer.pair_powers(8);
+        let channels = tweezer.channel_powers(8);
+        let mut rest = Mat { rows: pairs[0].rows, cols: pairs[0].cols, data: vec![C64::ZERO; pairs[0].data.len()] };
+        for (j, t) in pairs.iter().enumerate().skip(j_pt) {
+            rest.add_scaled(C64::real(delta.powi(j as i32)), t);
+        }
+        let actual = fro(&rest);
+        assert!(actual <= dt, "terms {terms}: pair remainder {actual:.3e} beyond {dt:.3e}");
+        assert!(dt <= 1e3 * actual.max(f64::MIN_POSITIVE) || actual == 0.0, "terms {terms}: {dt:.3e} against {actual:.3e}");
+        for axis in 0..3 {
+            let mut rest = Mat { rows: channels[0][axis].rows, cols: channels[0][axis].cols, data: vec![C64::ZERO; channels[0][axis].data.len()] };
+            for (j, c) in channels.iter().enumerate().skip(j_pt) {
+                rest.add_scaled(C64::real(delta.powi(j as i32)), &c[axis]);
+            }
+            assert!(fro(&rest) <= dl, "terms {terms} axis {axis}: channel remainder {:.3e} beyond {dl:.3e}", fro(&rest));
+        }
+        eprintln!("TRUNCATION terms {terms} j_pt {j_pt}: pair {actual:.3e} <= {dt:.3e}; channel bound {dl:.3e}");
+    }
+}
+
 /// `dipole_patterns` (the layout's `patterns`, B10): on the standard spherical vectors (quantization along z) the π
 /// axis ⟨n_z²⟩ = 1/5, ⟨n_x²⟩ = ⟨n_y²⟩ = 2/5, the σ axes 3/10, 3/10, 2/5; every trace 1, symmetric, no off-diagonal.
 #[test]

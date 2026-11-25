@@ -42,6 +42,11 @@ pub(crate) struct Unit {
     pub channel_powers: Vec<[Mat; 3]>,
     /// r_tw = max over the folded columns of max_i |1/(z − λ_i)| (µs/rad): the series' radius is 1/r_tw.
     pub radius: f64,
+    /// The strict truncation's coefficients per power j < POWERS (spec 12 §5.2): the pair's A_j = Σ_c ‖H_c†‖₂‖Y_{c,j}‖_F
+    /// (Y_{c,j} = R^{j+1}H_c column by column; ½ and h.c. together coefficient 1), and the channels' max over the axes
+    /// â of ‖Λ_â‖₂(‖Y_{X,j}‖_F + ‖Y^{KH}_j‖_F) (the co-rotating term's ground columns and Kramers–Heisenberg's second
+    /// term's (E_b + f̄ − G₀†)^{−(j+1)}R_tw columns). Absolute, in the node's units per unit intensity (amplitude).
+    pub coefficients: [Vec<f64>; 2],
 }
 
 /// The Doppler powers the unit fold makes (j < POWERS); B3 keeps the first J_tw of them.
@@ -135,12 +140,15 @@ impl Unit {
         let mut slope = 0.0_f64;
         let mut powers: Vec<Mat> = (1..POWERS).map(|_| zeros(STATES, STATES)).collect();
         let mut radius = 0.0_f64;
+        let mut pair_coefficients = vec![0.0_f64; POWERS];
         for (h, f, sign) in [(&x, f_co, 1.0), (&xh, -f_co, -1.0), (&r, f_counter, -1.0), (&rh, -f_counter, 1.0)] {
             if !nonzero(h) {
                 continue;
             }
             let hd = h.adjoint();
             let mut largest_r2 = 0.0_f64;
+            // Σ over the columns of ‖Y_{c,j}[:, col]‖², per power.
+            let mut y2 = vec![0.0_f64; POWERS];
             for col in 0..STATES {
                 let v: Vec<C64> = (0..STATES).map(|i| h[(i, col)]).collect();
                 if v.iter().all(|z| *z == C64::ZERO) {
@@ -150,6 +158,7 @@ impl Unit {
                 work += w;
                 let (m, w) = resolve(&spectrum, &rho, &v);
                 work += w;
+                y2[0] += m.iter().map(|z| z.norm_sqr()).sum::<f64>();
                 let (out, w) = hd.apply(&m);
                 work += w;
                 for i in 0..STATES {
@@ -163,6 +172,7 @@ impl Unit {
                     }
                     let (m, w) = resolve(&spectrum, &rho_j, &v);
                     work += w;
+                    y2[j] += m.iter().map(|z| z.norm_sqr()).sum::<f64>();
                     let (out, w) = hd.apply(&m);
                     work += w;
                     let s = sign_power(sign, j);
@@ -178,6 +188,9 @@ impl Unit {
             let (hn, w) = h.norm2_bound();
             work += w;
             slope += hn * hn * largest_r2 * spectrum.eig.kappa2;
+            for (c, y) in pair_coefficients.iter_mut().zip(&y2) {
+                *c += hn * y.sqrt();
+            }
         }
         // T_j = ½(A_j + A_j†), an element zero where T_0's is (the selection rules are the same at every power).
         let pair_powers: Vec<Mat> = powers
@@ -201,8 +214,11 @@ impl Unit {
         let e_tw = cartesian(atom.lab_map(), scene.light().field.beams()[tw].field);
         let mut channels: [Mat; 3] = std::array::from_fn(|_| zeros(STATES, STATES));
         let mut channel_scales: [Vec<f64>; 3] = std::array::from_fn(|_| vec![0.0; STATES * STATES]);
+        let mut channel_coefficients = vec![0.0_f64; POWERS];
         for (axis, l) in lambda.iter().enumerate() {
             let l = from_fn(l.rows, l.cols, |g, e| if emission[axis][(g, e)] == C64::ZERO { C64::ZERO } else { l[(g, e)] });
+            // Σ over the columns of ‖Y_{X,j}‖² and ‖Y^{KH}_j‖², per power.
+            let (mut yx, mut ykh) = (vec![0.0_f64; POWERS], vec![0.0_f64; POWERS]);
             // Co-rotating: Λ_â·R(E_a + f_tw)·X_tw[:, a], a ground.
             for col in 0..GROUND {
                 let v: Vec<C64> = (0..STATES).map(|i| x[(i, col)]).collect();
@@ -213,6 +229,7 @@ impl Unit {
                 work += w;
                 let (m, w) = resolve(&spectrum, &rho, &v);
                 work += w;
+                yx[0] += m.iter().map(|z| z.norm_sqr()).sum::<f64>();
                 let (out, w) = l.apply(&m);
                 work += w;
                 for i in 0..GROUND {
@@ -225,6 +242,7 @@ impl Unit {
                     }
                     let (m, w) = resolve(&spectrum, &rho_j, &v);
                     work += w;
+                    yx[j] += m.iter().map(|z| z.norm_sqr()).sum::<f64>();
                     let (out, w) = l.apply(&m);
                     work += w;
                     for i in 0..GROUND {
@@ -258,6 +276,7 @@ impl Unit {
                     }).collect();
                     let (y, w) = spectrum.eig.left.adjoint().apply(&sc);
                     work += w;
+                    ykh[j] += y.iter().map(|z| z.norm_sqr()).sum::<f64>();
                     let (out, w) = l.apply(&y);
                     work += w;
                     let s = sign_power(-1.0, j);
@@ -268,6 +287,7 @@ impl Unit {
                 work += Work((DIVISION + 2.0 * COMPLEX) * STATES as f64);
                 let (y, w) = spectrum.eig.left.adjoint().apply(&scaled);
                 work += w;
+                ykh[0] += y.iter().map(|z| z.norm_sqr()).sum::<f64>();
                 let (out, w) = l.apply(&y);
                 work += w;
                 for a in 0..GROUND {
@@ -291,6 +311,11 @@ impl Unit {
                     }
                     channel_scales[axis][b * STATES + a] += sum;
                 }
+            }
+            let (ln, w) = l.norm2_bound();
+            work += w;
+            for (c, (x, k)) in channel_coefficients.iter_mut().zip(yx.iter().zip(&ykh)) {
+                *c = c.max(ln * (x.sqrt() + k.sqrt()));
             }
             // The outside scattering: κ_C·Σ_b α^O_{âb}·Ê_b on the ground block.
             for (bax, alpha) in atom.outside_polarizability[axis].iter().enumerate() {
@@ -322,6 +347,7 @@ impl Unit {
             pair_powers,
             channel_powers: channel_power,
             radius,
+            coefficients: [pair_coefficients, channel_coefficients],
         };
         Ok((unit, work))
     }
