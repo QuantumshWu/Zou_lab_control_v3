@@ -37,7 +37,7 @@ pub struct Eig {
     pub left: Mat,
     /// Per eigenvalue its condition number ‖w_k‖·‖v_k‖/|w_k†v_k|.
     pub cond: Vec<f64>,
-    /// The whole set's κ₂(V) = ‖V‖₂‖V⁻¹‖₂.
+    /// The whole set's κ₂(V) = ‖V‖₂‖V⁻¹‖₂; NaN from `eig_no_kappa`, which does not compute it.
     pub kappa2: f64,
 }
 
@@ -71,12 +71,31 @@ pub fn eigh(a: &Mat) -> Result<(Eigh, Work), EigError> {
 /// Hessenberg reduction, the QR sweeps, the back substitution, the LU inverse and the 2-norms of κ₂, counted as they
 /// run.
 pub fn eig(a: &Mat) -> Result<(Eig, Work), EigError> {
-    general::eig(a)
+    general::eig(a, true)
+}
+
+/// `eig` without κ₂: the same decomposition (λ, V, W = V⁻¹, each value's condition) by the same implementation, its
+/// `kappa2` NaN -- for the callers no one reads κ₂ of (its two 2-norms, A†A products and Hermitian decompositions,
+/// are about a third of `eig`'s work at n = 34). Precondition, guarantee: as `eig` but κ₂. Work: `eig`'s less the
+/// two 2-norms.
+pub fn eig_no_kappa(a: &Mat) -> Result<(Eig, Work), EigError> {
+    general::eig(a, false)
 }
 
 /// `eig` block by block on the caller's partition (spec §3.3). Precondition: the blocks partition 0..n and A has no
 /// element between two blocks. Guarantee: each block's as `eig`. Work: the sum of the blocks'.
 pub fn eig_blocks(a: &Mat, blocks: &[Vec<usize>]) -> Result<(EigBlocks, Work), EigError> {
+    blocks_by(a, blocks, true)
+}
+
+/// `eig_blocks` by `eig_no_kappa`: each block's κ₂ NaN. Precondition, guarantee: as `eig_blocks` but κ₂. Work: the
+/// blocks' `eig_no_kappa`.
+pub fn eig_blocks_no_kappa(a: &Mat, blocks: &[Vec<usize>]) -> Result<(EigBlocks, Work), EigError> {
+    blocks_by(a, blocks, false)
+}
+
+/// `eig_blocks` and `eig_blocks_no_kappa`, one implementation.
+fn blocks_by(a: &Mat, blocks: &[Vec<usize>], kappa: bool) -> Result<(EigBlocks, Work), EigError> {
     assert_eq!(a.rows, a.cols, "the eigen-decomposition of a {}x{} matrix", a.rows, a.cols);
     debug_assert!(
         {
@@ -95,7 +114,7 @@ pub fn eig_blocks(a: &Mat, blocks: &[Vec<usize>]) -> Result<(EigBlocks, Work), E
                 block.data[i * m + j] = a[(s, t)];
             }
         }
-        let (e, w) = eig(&block)?;
+        let (e, w) = general::eig(&block, kappa)?;
         work += w + Work((m * m) as f64 * crate::work::MOVED);
         eigs.push(e);
     }

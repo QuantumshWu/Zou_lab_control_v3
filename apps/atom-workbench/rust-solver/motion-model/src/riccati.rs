@@ -45,7 +45,7 @@ pub use rates::Rates;
 pub use sector::DerivOp;
 
 use iterate::{before_last, fixed_point, frobenius};
-use motion_core::{eig, units, Eig, Herm, Lu, Mat, Work, COMPLEX, C64, DIVISION, MOVED};
+use motion_core::{eig_no_kappa, units, Eig, Herm, Lu, Mat, Work, COMPLEX, C64, DIVISION, MOVED};
 use std::sync::Arc;
 
 /// A Liouville sector in the dressed basis: L̂ = diag(μ) + B·C (spec §2), borrowed from a node and its block
@@ -380,9 +380,9 @@ pub fn dual(fold: &Fold) -> Result<(Dual, Work), Unseparated> {
 /// the node converged (a solve that did not returned `Unseparated`); `seps` the node's sep readings (its solves' and
 /// its dual's). Guarantee: (separated, eig(Λ_k)), sep_node the least reading, none read: Λ's eigenvalues' least
 /// distance to μ_F; the eig is the one decomposition τ_mem (`memory`) and ν_min read; false (and no eig) where Λ does
-/// not decompose. Work: one s × s `eig` and s·d comparisons.
+/// not decompose; its κ₂ not made (no reader). Work: one s × s `eig_no_kappa` and s·d comparisons.
 pub fn separated(fold: &Fold, seps: &[Option<f64>]) -> (bool, Option<Eig>, Work) {
-    let Ok((e, mut work)) = eig(&fold.lambda) else { return (false, None, Work::default()) };
+    let Ok((e, mut work)) = eig_no_kappa(&fold.lambda) else { return (false, None, Work::default()) };
     let s = fold.p.len();
     let mu_s = &fold.mu_s;
     let near = |v: C64, of: &[C64]| of.iter().map(|m| (*m - v).abs()).fold(f64::INFINITY, f64::min);
