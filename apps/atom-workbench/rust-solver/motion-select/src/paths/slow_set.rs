@@ -107,7 +107,7 @@ pub(crate) fn usable(paths: &Paths, path: &Path, s: &Scanned) -> Option<Option<u
 
 /// Whether the node spacing h is too coarse for the path (spec 16 §11 with §7.4's order, the coordinator's ruling of
 /// 2026-11-25: the discretization's two accounts are judged before the structure's, and h halved first): in some
-/// window e_steps (V against V_F, first order in the sub-steps) or e_nodes (V, V₂, V₄ by `order_check`, |ΔA|/3 where
+/// window e_steps (V against V_F, second order in the sub-steps) or e_nodes (V, V₂, V₄ by `order_check`, |ΔA|/3 where
 /// asymptotic, |ΔA| otherwise) of this model's own rows past the share, or a variant's rows no longer a density's
 /// (a row outside [0, 1] by more than the share and the window's lattice rounding). Work: none counted.
 pub(crate) fn coarse(paths: &Paths, path: &Path, s: &Scanned) -> bool {

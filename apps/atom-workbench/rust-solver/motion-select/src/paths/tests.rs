@@ -81,9 +81,9 @@ fn the_value_variant_on_a_static_path_follows_the_exact_flow() {
     let h = 0.5;
     let cell = &sl.cells[0];
     for k in 1..=8 {
-        let (u_out, _) = cell.map(0.0, 0.5 * h, 1);
+        let (u_out, _, _) = cell.map(0.0, 0.5 * h, 1).unwrap();
         let (hand_m, _) = hand::matrix(&t, &s, Some(&sl.lift(site::V, 0.5 * h, &mut Work::default())));
-        let (u_in, _) = cell.map(-0.5 * h, 0.0, 1);
+        let (u_in, _, _) = cell.map(-0.5 * h, 0.0, 1).unwrap();
         x = u_in.apply(&hand_m.apply(&u_out.apply(&x).0).0).0;
         let (got, _) = full(&s, &x, Some(&sl.lift(site::V, 0.0, &mut Work::default())));
         let (u, _) = expm_eig(&e, h * k as f64);

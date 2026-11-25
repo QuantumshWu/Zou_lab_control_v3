@@ -1,29 +1,50 @@
-//! The lattice step, one way for the slow block and the whole sector (spec `16_refold_paths.md` §9.5): a cell is the
-//! times nearer its node than any neighbour, the node at its middle. About the node the generator is
-//! G(δ) = Λ̃₀ + δΛ̃₁ + ½δ²Λ̃₂ (δ the offset from the node). Λ̃₀ is decomposed once, Λ̃₀ = W·diag(λ)·W⁻¹, with
-//! R̃₁ = W⁻¹Λ̃₁W and R̃₂ = W⁻¹Λ̃₂W. A stretch a → b is taken in sub-steps [s₀, s₀ + h′], all on that one decomposition
-//! with the offsets measured from the node and no matrix exponential:
-//! x̂ ← (diag(e^{λh′}) + Ê)·x̂, Ê_ij = R̃₁_ij·I₁ + ½R̃₂_ij·I₂, I_m = ∫₀^{h′} (s₀ + τ)^m e^{λ_i(h′ − τ) + λ_jτ} dτ.
-//! The frozen part is exact; the rest is Magnus's first term in the eigenbasis's interaction picture, its oscillatory
-//! integrals elementwise in closed form. The slower of the two decays is taken out of each integral, so what is left
-//! is bounded for any cell length (e^{Ω₁} is not formed: its elements grow as e^{|Re Δλ|h′} and overflow on a stiff
-//! block, the R1_TWEEZER failure of 2026-11-25). The two differ by ½Ω₁², which e_steps books (h/2h on the sub-steps).
+//! The lattice step, one way for the slow block and the whole sector (spec `16_refold_paths.md` §9.5, the coordinator's
+//! ruling of 2026-11-25; PLAN l.381; the prototype's propagator): a cell is the times nearer its node than any
+//! neighbour, the node at its middle. About the node the generator is G(δ) = Λ̃₀ + δΛ̃₁ + ½δ²Λ̃₂ (δ the offset from
+//! the node). A stretch a → b is taken in sub-steps [s₀, s₀ + h′], each frozen at its own middle δ_c = s₀ + h′/2:
+//! G_c = G(δ_c) decomposed there, G_c = W·diag(λ)·W⁻¹, the rest δ′·Ġ_c + ½δ′²·Λ̃₂ (δ′ ∈ [−h′/2, h′/2], Ġ_c = Λ̃₁ + δ_c·Λ̃₂)
+//! in its eigenbasis's interaction picture by Magnus's first term, no matrix exponential:
+//! x̂ ← (diag(e^{λh′}) + Ê)·x̂, Ê_ij = R₁_ij·I₁ + ½R₂_ij·I₂, R₁ = W⁻¹Ġ_cW, R₂ = W⁻¹Λ̃₂W,
+//! I_m = ∫₀^{h′} (τ − h′/2)^m e^{λ_i(h′ − τ) + λ_jτ} dτ. The frozen part is exact; each sub-step's perturbation holds
+//! only its ±h′/2, so the sub-steps converge at second order (e_steps by h/2h, its order checked). The slower of the
+//! two decays is taken out of each integral, so what is left is bounded for any length (e^{Ω₁} is not formed: its
+//! elements grow as e^{|Re Δλ|h′} and overflow on a stiff block, the R1_TWEEZER failure of 2026-11-25). Frozen at the
+//! node alone, the perturbation held the offset from the node, and the advance left the densities on PGC3D's paths
+//! at h = 1–10 µs (the coordinator's ruling restores the per-sub-step freeze).
 //!
 //! Also the path's tangent map on one lab axis (`17_select.md` §2.3): ẏ = (ħ/m)κ, κ̇ = −λy over a stretch of constant
 //! curvature λ = ∂²V_loss/∂y² (rad/µs/µm²), in closed form.
 
 use motion_core::units::{rounding, UNIT_ROUNDOFF};
-use motion_core::{eig, Eig, Mat, Work, C64, COMPLEX, ELEMENTARY};
+use motion_core::{eig, Mat, Work, C64, COMPLEX, ELEMENTARY};
+use std::sync::{Arc, Mutex};
 
-/// A cell's decomposition (spec §9.5): λ, W (the right eigenvectors), W⁻¹, R̃₁ = W⁻¹Λ̃₁W, R̃₂ = W⁻¹Λ̃₂W, and κ₂(W).
-#[derive(Clone, Debug)]
+/// A cell (spec §9.5): Λ̃₀, Λ̃₁, Λ̃₂ (k × k), and its sub-steps' decompositions as the stretches ask them, kept for
+/// the variants and the maps that take the same stretch again.
+#[derive(Debug)]
 pub(crate) struct Cell {
-    pub lambda: Vec<C64>,
+    g0: Mat,
+    g1: Mat,
+    g2: Mat,
+    steps: Mutex<Vec<((u64, u64, usize), Arc<Vec<Sub>>)>>,
+}
+
+impl Clone for Cell {
+    fn clone(&self) -> Cell {
+        Cell { g0: self.g0.clone(), g1: self.g1.clone(), g2: self.g2.clone(), steps: Mutex::new(Vec::new()) }
+    }
+}
+
+/// One sub-step frozen at its middle: λ, W, W⁻¹, R₁, R₂, κ₂(W), its length h′.
+#[derive(Debug)]
+struct Sub {
+    lambda: Vec<C64>,
     w: Mat,
     w_inv: Mat,
     r1: Mat,
     r2: Mat,
     kappa2: f64,
+    h: f64,
 }
 
 /// φ_m(w) = ∫₀¹ x^m e^{wx} dx and ψ_m(w) = ∫₀¹ (1 − x)^m e^{wx} dx for m = 0, 1, 2 and Re w ≤ 0: the series
@@ -78,97 +99,121 @@ pub(crate) fn moments(a: C64, b: C64, h: f64) -> [C64; 3] {
     [e * k[0].scale(h), e * k[1].scale(h * h), e * k[2].scale(h * h * h)]
 }
 
-/// W⁻¹·M·W. Work: two products, counted.
-fn similar(e: &Eig, m: &Mat, work: &mut Work) -> Mat {
-    let (a, w1) = Mat::mul(&e.left, m);
-    let (b, w2) = Mat::mul(&a, &e.right);
+/// W⁻¹·M·W of a decomposition (W its right vectors, W⁻¹ its left). Work: two products, counted.
+fn similar(left: &Mat, right: &Mat, m: &Mat, work: &mut Work) -> Mat {
+    let (a, w1) = Mat::mul(left, m);
+    let (b, w2) = Mat::mul(&a, right);
     *work += w1 + w2;
     b
 }
 
-/// The cell of a node (spec §9.5) from Λ̃₀, Λ̃₁, Λ̃₂ (k × k each), Λ̃₀ decomposed here. Err where it does not decompose
-/// or Ω̃ is not finite. Work: the decomposition and the four products, counted.
+/// The cell of a node from Λ̃₀, Λ̃₁, Λ̃₂ (k × k each). Err where one is not finite. Work: none counted (the sub-steps'
+/// decompositions are counted where a stretch makes them).
 pub(crate) fn cells(g0: &Mat, g1: &Mat, g2: &Mat) -> Result<(Cell, Work), String> {
-    let (e, mut work) = eig(g0).map_err(|e| format!("the cell's generator does not decompose ({e:?})"))?;
-    let (c, w) = cell_of(&e, g1, g2)?;
-    work += w;
-    Ok((c, work))
-}
-
-/// The cell on a decomposition at hand (N's Λ_k, decomposed once at F9, spec §9.3 F11). Err where Ω̃ is not finite.
-/// Work: the four products, counted.
-pub(crate) fn cell_of(e: &Eig, g1: &Mat, g2: &Mat) -> Result<(Cell, Work), String> {
-    let mut work = Work::default();
-    let r1 = similar(e, g1, &mut work);
-    let r2 = similar(e, g2, &mut work);
-    let finite = |v: &[C64]| v.iter().all(|x| x.re.is_finite() && x.im.is_finite());
-    if !finite(&r1.data) || !finite(&r2.data) || !finite(&e.values) {
-        return Err("the cell's Ω̃ is not finite".into());
+    let finite = |m: &Mat| m.data.iter().all(|x| x.re.is_finite() && x.im.is_finite());
+    if !finite(g0) || !finite(g1) || !finite(g2) {
+        return Err("the cell's generator is not finite".into());
     }
-    Ok((Cell { lambda: e.values.clone(), w: e.right.clone(), w_inv: e.left.clone(), r1, r2, kappa2: e.kappa2 }, work))
+    Ok((Cell { g0: g0.clone(), g1: g1.clone(), g2: g2.clone(), steps: Mutex::new(Vec::new()) }, Work::default()))
 }
 
 impl Cell {
     /// The cell's dimension.
     pub(crate) fn dim(&self) -> usize {
-        self.lambda.len()
+        self.g0.rows
     }
 
-    /// x advanced from the offset a to b (a ≤ b, offsets from the node) in `substeps` equal sub-steps (module text),
-    /// and the rounding estimate κ₂(W)·u·(1 + |b − a|·spread Re λ). Work: per sub-step k² moments and products, the
-    /// two basis changes, counted.
-    pub(crate) fn advance(&self, x: &[C64], a: f64, b: f64, substeps: usize) -> (Vec<C64>, f64, Work) {
-        let k = self.dim();
-        let mut work = Work::default();
-        let (mut xh, w) = self.w_inv.apply(x);
-        work += w;
+    /// The sub-steps of a → b, decomposed at their middles (made once per stretch). Err where a sub-step's generator
+    /// does not decompose or its interaction picture is not finite. Work: per sub-step one decomposition and four
+    /// products, counted where made.
+    fn subs(&self, a: f64, b: f64, substeps: usize, work: &mut Work) -> Result<Arc<Vec<Sub>>, String> {
+        let key = (a.to_bits(), b.to_bits(), substeps);
+        if let Some((_, v)) = self.steps.lock().expect("the cell's steps").iter().find(|(k, _)| *k == key) {
+            return Ok(v.clone());
+        }
         let n = substeps.max(1);
         let hp = (b - a) / n as f64;
+        let mut out = Vec::with_capacity(n);
         for step in 0..n {
-            let s0 = a + hp * step as f64;
-            let mut next = vec![C64::ZERO; k];
-            for (i, o) in next.iter_mut().enumerate() {
-                let mut acc = (self.lambda[i].scale(hp)).exp() * xh[i];
-                for j in 0..k {
-                    let m = moments(self.lambda[i], self.lambda[j], hp);
-                    let i1 = m[0].scale(s0) + m[1];
-                    let i2 = m[0].scale(s0 * s0) + m[1].scale(2.0 * s0) + m[2];
-                    let e = self.r1[(i, j)] * i1 + self.r2[(i, j)] * i2.scale(0.5);
-                    acc = acc.mul_add(e, xh[j]);
-                }
-                *o = acc;
+            let c = a + hp * (step as f64 + 0.5);
+            let mut g = self.g0.clone();
+            *work += g.add_scaled(C64::real(c), &self.g1);
+            *work += g.add_scaled(C64::real(0.5 * c * c), &self.g2);
+            let mut gd = self.g1.clone();
+            *work += gd.add_scaled(C64::real(c), &self.g2);
+            let (e, w) = eig(&g).map_err(|e| format!("a sub-step's generator does not decompose ({e:?})"))?;
+            *work += w;
+            let r1 = similar(&e.left, &e.right, &gd, work);
+            let r2 = similar(&e.left, &e.right, &self.g2, work);
+            let finite = |v: &[C64]| v.iter().all(|x| x.re.is_finite() && x.im.is_finite());
+            if !finite(&r1.data) || !finite(&r2.data) || !finite(&e.values) {
+                return Err("a sub-step's Ω̃ is not finite".into());
             }
-            work += Work((4.0 * ELEMENTARY + 6.0 * COMPLEX) * (k * k) as f64);
-            xh = next;
+            out.push(Sub { lambda: e.values, w: e.right, w_inv: e.left, r1, r2, kappa2: e.kappa2, h: hp });
         }
-        let (out, w) = self.w.apply(&xh);
-        work += w;
-        (out, self.rounding(a, b), work)
+        let v = Arc::new(out);
+        self.steps.lock().expect("the cell's steps").push((key, v.clone()));
+        Ok(v)
     }
 
-    /// The rounding of a stretch a → b relative to the state (spec §9.5): κ₂(W)·u·(1 + |b − a|·spread Re λ), u the
-    /// unit round-off at the cell's dimension. Work: k comparisons.
-    pub(crate) fn rounding(&self, a: f64, b: f64) -> f64 {
-        let re = self.lambda.iter().map(|l| l.re);
-        let spread = re.clone().fold(f64::NEG_INFINITY, f64::max) - re.fold(f64::INFINITY, f64::min);
-        self.kappa2 * rounding(self.dim()) * (1.0 + (b - a).abs() * spread.max(0.0))
+    /// The rounding of a stretch's sub-steps relative to the state: Σ κ₂(W)·u·(1 + h′·spread Re λ).
+    fn rounding_of(subs: &[Sub]) -> f64 {
+        subs.iter()
+            .map(|s| {
+                let re = s.lambda.iter().map(|l| l.re);
+                let spread = re.clone().fold(f64::NEG_INFINITY, f64::max) - re.fold(f64::INFINITY, f64::min);
+                s.kappa2 * rounding(s.lambda.len()) * (1.0 + s.h.abs() * spread.max(0.0))
+            })
+            .sum()
     }
 
-    /// The stretch's map a → b (k × k): `advance` on the unit vectors. Work: k advances, counted.
-    pub(crate) fn map(&self, a: f64, b: f64, substeps: usize) -> (Mat, Work) {
-        let k = self.dim();
+    /// One sub-step on columns (k × m), its moments formed once. Work: k² moments, k²·m products, the basis changes.
+    fn step(sub: &Sub, x: &Mat, work: &mut Work) -> Mat {
+        let k = sub.lambda.len();
+        let (xh, w) = Mat::mul(&sub.w_inv, x);
+        *work += w;
+        let hp = sub.h;
+        let s0 = -0.5 * hp;
+        // E = diag(e^{λh′}) + Ê.
+        let mut e = Mat::zeros(k, k);
+        for i in 0..k {
+            for j in 0..k {
+                let m = moments(sub.lambda[i], sub.lambda[j], hp);
+                let i1 = m[0].scale(s0) + m[1];
+                let i2 = m[0].scale(s0 * s0) + m[1].scale(2.0 * s0) + m[2];
+                e[(i, j)] = sub.r1[(i, j)] * i1 + sub.r2[(i, j)] * i2.scale(0.5);
+            }
+            e[(i, i)] += (sub.lambda[i].scale(hp)).exp();
+        }
+        *work += Work((4.0 * ELEMENTARY + 6.0 * COMPLEX) * (k * k) as f64);
+        let (y, w1) = Mat::mul(&e, &xh);
+        let (out, w2) = Mat::mul(&sub.w, &y);
+        *work += w1 + w2;
+        out
+    }
+
+    /// The stretch's map a → b (k × k) in `substeps` sub-steps, and its rounding (relative). Err as `subs`. Work: the
+    /// sub-steps' decompositions where made, their steps, counted.
+    pub(crate) fn map(&self, a: f64, b: f64, substeps: usize) -> Result<(Mat, f64, Work), String> {
         let mut work = Work::default();
-        let mut m = Mat::zeros(k, k);
-        for j in 0..k {
-            let mut e = vec![C64::ZERO; k];
-            e[j] = C64::ONE;
-            let (col, _, w) = self.advance(&e, a, b, substeps);
-            work += w;
-            for (i, v) in col.into_iter().enumerate() {
-                m[(i, j)] = v;
-            }
+        let subs = self.subs(a, b, substeps, &mut work)?;
+        let mut m = Mat::identity(self.dim());
+        for sub in subs.iter() {
+            m = Cell::step(sub, &m, &mut work);
         }
-        (m, work)
+        Ok((m, Cell::rounding_of(&subs), work))
+    }
+
+    /// x advanced from the offset a to b (a ≤ b, offsets from the node) in `substeps` sub-steps, and the rounding
+    /// (relative). Err as `subs`. Work: as `map` on one column.
+    pub(crate) fn advance(&self, x: &[C64], a: f64, b: f64, substeps: usize) -> Result<(Vec<C64>, f64, Work), String> {
+        let mut work = Work::default();
+        let subs = self.subs(a, b, substeps, &mut work)?;
+        let mut v = Mat { rows: x.len(), cols: 1, data: x.to_vec() };
+        for sub in subs.iter() {
+            v = Cell::step(sub, &v, &mut work);
+        }
+        Ok((v.data, Cell::rounding_of(&subs), work))
     }
 }
 

@@ -226,7 +226,7 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
                 work += w;
                 let (hand, w) = matrix(&t, &b, z.as_ref());
                 work += w;
-                let (u_in, w) = cell(sb, 0).map(-delta, 0.0, substeps(V));
+                let (u_in, _, w) = cell(sb, 0).map(-delta, 0.0, substeps(V))?;
                 work += w;
                 out.bridge = Some((hand, u_in));
             }
@@ -349,12 +349,12 @@ fn advance(sites: &BTreeMap<usize, Site>, out: &mut Scanned, v: usize, a: usize,
     };
     let (t, w) = Transfer::of(sa, sb)?;
     work += w;
-    let round = cell_a.rounding(0.0, delta) + cell_b.rounding(-delta, 0.0);
     if v == V {
-        let (u_out, w1) = cell_a.map(0.0, delta, n_sub);
+        let (u_out, r1, w1) = cell_a.map(0.0, delta, n_sub)?;
         let (hand, w2) = matrix(&t, sa, z.as_ref());
-        let (u_in, w3) = cell_b.map(-delta, 0.0, n_sub);
+        let (u_in, r2, w3) = cell_b.map(-delta, 0.0, n_sub)?;
         work += w1 + w2 + w3;
+        let round = r1 + r2;
         let (x1, w1) = u_out.apply(x);
         let (x2, w2) = hand.apply(&x1);
         let (x3, w3) = u_in.apply(&x2);
@@ -366,12 +366,12 @@ fn advance(sites: &BTreeMap<usize, Site>, out: &mut Scanned, v: usize, a: usize,
         out.pending_in = Some((b, u_in));
         return Ok((x3, round, work));
     }
-    let (x1, _, w1) = cell_a.advance(x, 0.0, delta, n_sub);
+    let (x1, r1, w1) = cell_a.advance(x, 0.0, delta, n_sub)?;
     let (wf, w2) = full(sa, &x1, z.as_ref());
     let (x2, w3) = t.apply(&wf);
-    let (x3, _, w4) = cell_b.advance(&x2, -delta, 0.0, n_sub);
+    let (x3, r2, w4) = cell_b.advance(&x2, -delta, 0.0, n_sub)?;
     work += w1 + w2 + w3 + w4;
-    Ok((x3, round, work))
+    Ok((x3, r1 + r2, work))
 }
 
 /// A site's cell for the lift order o (the whole sector's one cell for every variant).
