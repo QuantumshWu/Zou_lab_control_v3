@@ -68,6 +68,12 @@ impl Rs {
     /// derivative runs' ℓ·Σ_k R^{k+1}(∂_iΔG − ∂_iΔE_a)R^{J+1−k}·r (`Plan::fixed_inner`), added to the gradients beside
     /// ∇s times the s-derivative (the product rule's whole ∂M = R(∂H + (∂G₀ − ∂E_a)M) and its Doppler powers).
     pub(crate) fn contract_with(&self, point: &Point, fixed: &dyn FixedSource, terms: Terms, inner: Option<&[Fixed; 3]>) -> Result<Node, String> {
+        self.contract_core(point, fixed, terms, inner, true)
+    }
+
+    /// The one kernel. `finish` false leaves out the frame's −value(θ_s) and the decay products: the node's elements
+    /// as the table terms and the direct terms write them (`class_scales`' largest moduli, `13_node.md` §3).
+    fn contract_core(&self, point: &Point, fixed: &dyn FixedSource, terms: Terms, inner: Option<&[Fixed; 3]>, finish: bool) -> Result<Node, String> {
         let plan = &self.plan;
         let n = plan.kept.len();
         let n2 = n * n;
@@ -87,8 +93,10 @@ impl Rs {
             }
             work += Work(4.0 * COMPLEX);
         }
-        for (b, &s) in plan.kept.iter().enumerate() {
-            node.elements[b * n + b] += C64::real(plan.frame_diagonal[s]);
+        if finish {
+            for (b, &s) in plan.kept.iter().enumerate() {
+                node.elements[b * n + b] += C64::real(plan.frame_diagonal[s]);
+            }
         }
         // The pairs' A per slot, value and gradient.
         let mut a_val: Vec<Option<Mat>> = vec![None; slots];
@@ -256,6 +264,9 @@ impl Rs {
             node.lift[(s, b)] += C64::ONE;
         }
         node.work += work;
+        if !finish {
+            return Ok(node);
+        }
         let pair = |left: usize, right: usize| -> Option<usize> {
             if left == right {
                 return Some(0);
@@ -268,7 +279,10 @@ impl Rs {
 
     /// Each element class's scales at the point (`Tabled::scales`, `13_node.md` §3): the numerators from the
     /// segments' left-leg row norms times the right legs' column norms at the point (bounds landing on one position
-    /// summed), the largest moduli from the J = 0 contraction. Work: per segment its rows × columns, counted.
+    /// summed); the largest moduli of the node's elements of each class as the J = 0 table terms and the direct terms
+    /// write them, before the frame's θ and the decay products -- the one contraction (`contract_core`), so the direct
+    /// terms (the explicit states' H0, the explicit couplings, the outside forms, the tweezer's part) are the same
+    /// ones the node carries. Work: per segment its rows × columns, and the contraction's, counted.
     pub(crate) fn class_scales(&self, point: &Point, fixed: &dyn FixedSource) -> (Vec<ClassScale>, Work) {
         let plan = &self.plan;
         let mut work = Work::default();
@@ -306,6 +320,29 @@ impl Rs {
             let e = out.entry(class).or_insert(ClassScale { class, numerator: 0.0, largest: 0.0 });
             e.numerator = e.numerator.max(num);
             e.largest = e.largest.max(val.abs());
+        }
+        // The largest moduli with the direct terms: the node at J = 0 before θ and the decay.
+        if let Ok(node) = self.contract_core(point, fixed, Terms { rate: 1, friction: 1 }, None, false) {
+            work += node.work;
+            let largest = |xs: &mut dyn Iterator<Item = C64>| xs.map(|z| z.abs()).fold(0.0, f64::max);
+            let n2 = node.dimension * node.dimension;
+            let slots = node.beats.len();
+            let generator = largest(&mut node.elements[..slots * n2].iter().copied());
+            let gradient = largest(&mut node.elements[slots * n2..].iter().copied());
+            let jump = largest(&mut node.channels.iter().flat_map(|c| c.components.iter().flat_map(|p| p.value.data.iter().copied())));
+            let jump_gradient = largest(&mut node.channels.iter().flat_map(|c| c.components.iter().flat_map(|p| p.gradient.iter().flat_map(|g| g.data.iter().copied()))));
+            let lift = largest(&mut node.lift.data.iter().copied());
+            for e in out.values_mut() {
+                let with = match e.class {
+                    ElementClass::Generator => generator,
+                    ElementClass::GeneratorGradient => gradient,
+                    ElementClass::Jump => jump,
+                    ElementClass::JumpGradient => jump_gradient,
+                    ElementClass::Lift => lift,
+                    ElementClass::LiftGradient => e.largest,
+                };
+                e.largest = e.largest.max(with);
+            }
         }
         (out.into_values().collect(), work)
     }
