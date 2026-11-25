@@ -371,7 +371,7 @@ fn fold_plan_pgc3d_counts() {
     let request = motion_atom::Request::from_native(&line).unwrap();
     let (scene, atom, tweezer, frame) = setup_request(request);
     let t = std::time::Instant::now();
-    let atoms = crate::fold::Atoms::of(&scene, &atom, &tweezer, &frame);
+    let atoms = crate::fold::Atoms::of(&scene, &atom, &tweezer, &frame, 1);
     let blocks = crate::fold::FoldPlan::blocks(&atoms, &frame, &ground());
     let reach = crate::tables::Reach { kappa_escape: 0.0, boxes: Vec::new() };
     let (plan, _) = crate::fold::FoldPlan::draft(&scene, atoms.clone(), &frame, blocks, &reach);
@@ -402,7 +402,7 @@ fn fold_point_pgc3d_time() {
     }
     let request = motion_atom::Request::from_native(&line).unwrap();
     let (scene, atom, tweezer, frame) = setup_request(request);
-    let atoms = crate::fold::Atoms::of(&scene, &atom, &tweezer, &frame);
+    let atoms = crate::fold::Atoms::of(&scene, &atom, &tweezer, &frame, 1);
     let blocks = crate::fold::FoldPlan::blocks(&atoms, &frame, &ground());
     let reach = crate::tables::Reach { kappa_escape: 0.0, boxes: Vec::new() };
     let (plan, _) = crate::fold::FoldPlan::draft(&scene, atoms.clone(), &frame, blocks, &reach);
@@ -430,6 +430,7 @@ fn fold_point_pgc3d_time() {
         diff = diff.max((a[i] - b[i]).abs());
         size = size.max(b[i].abs());
     }
+    eprintln!("POINT avx2 {} fma {}", cfg!(target_feature = "avx2"), cfg!(target_feature = "fma"));
     eprintln!("POINT rest slot: max |new − old| {diff:.3e} of max |old| {size:.3e}");
     // The same with K's sideband blocks taken out (what the drop does on PGC3D).
     let mut blocks = crate::fold::FoldPlan::blocks(&atoms, &frame, &ground());
@@ -438,7 +439,7 @@ fn fold_point_pgc3d_time() {
     let q_layout = Arc::new(crate::structure::layout_of_plan(&q_plan, 8.0));
     let mut q_node = crate::node::flat::Node::template(&q_layout);
     let work = crate::fold::point_into(&q_plan, &scene, r, kappa, 0.0, making, &mut buf, &mut q_node).unwrap();
-    super::point::STAGES.with(|s| *s.borrow_mut() = [(0.0, 0.0); 6]);
+    super::point::STAGES.with(|s| *s.borrow_mut() = [(0.0, 0.0); 12]);
     let t = std::time::Instant::now();
     for _ in 0..reps {
         crate::fold::point_into(&q_plan, &scene, r, kappa, 0.0, making, &mut buf, &mut q_node).unwrap();
@@ -452,9 +453,6 @@ fn fold_point_pgc3d_time() {
         n5 += (tb.rows * tb.cols) as usize * rw * zf.rank as usize * zf.members as usize * d * 5;
     }
     eprintln!("POINT Q only N5 F products {:.3e}; families {:?}", n5 as f64, q_plan.families.iter().map(|f| (f.kind, f.atoms.len(), f.rank, f.members, f.sums.len())).collect::<Vec<_>>());
-    for tb in &q_plan.tables {
-        eprintln!("POINT table {:?} leg {:?} z {} rows {} cols {}", tb.target, tb.leg, tb.amplitude, tb.rows, tb.cols);
-    }
     super::point::STAGES.with(|s| for (k, (time, w)) in s.borrow().iter().enumerate() { eprintln!("POINT stage {k}: {:.1} us, work {:.3e}", time * 1e6 / reps as f64, w / reps as f64); });
     eprintln!("POINT Q only: {:.1} us per node; work {:.3e}; elements per order {}; segments {}", t.elapsed().as_secs_f64() * 1e6 / reps as f64, work.0, q_plan.elements_per_order(), q_plan.segments.len());
     for i in 0..n {

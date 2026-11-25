@@ -98,7 +98,7 @@ impl Atoms {
     /// B5 (spec §5.5; module documentation). Precondition: the input side's zero tier judged (§2) on the irreducible
     /// operators; `tweezer` with its powers (B3). Guarantee: Σ_atoms factor × coefficient × matrix is the whole H and
     /// every channel. Work: none counted (once per solve).
-    pub fn build(scene: &Scene, atom: &Atom, tweezer: &Tweezer, frame: &Frame) -> Atoms {
+    pub fn build(scene: &Scene, atom: &Atom, tweezer: &Tweezer, frame: &Frame, terms: usize) -> Atoms {
         let unit = &tweezer.unit;
         let tw = unit.tw;
         let beams = scene.light().field.beams();
@@ -166,7 +166,7 @@ impl Atoms {
         let forms = scene.outside_forms();
         let tw_form = forms.iter().position(|o| o.frequency_index == beams[tw].frequency_index);
         let fs = factor(&mut kinds, Factor::Intensity);
-        for (j, t) in tweezer.pair_powers().iter().enumerate() {
+        for (j, t) in tweezer.pair_powers(terms).iter().enumerate() {
             let mut part = t.clone();
             if j == 0 {
                 if let Some(k) = tw_form {
@@ -232,13 +232,13 @@ impl Atoms {
         }
         let co_key = padded(&unit.co_key, n);
         let ft = factor(&mut kinds, Factor::Tweezer);
-        for (j, channels) in tweezer.channel_powers().iter().enumerate() {
+        for (j, channels) in tweezer.channel_powers(terms).iter().enumerate() {
             let channels = spherical(channels, w);
             for axis in 0..3 {
                 push(&mut atoms, AtomKind::TweezerChannel { axis: axis as u8, power: j as u32 }, co_key.clone(), ft, j as u32, &channels[axis]);
             }
         }
-        let coefficients = tweezer.pair_powers().len().max(tweezer.channel_powers().len()).max(1);
+        let coefficients = tweezer.pair_powers(terms).len().max(tweezer.channel_powers(terms).len()).max(1);
         let origin = [0.0; 3];
         let amp = |l: u32| beams[l as usize].amplitude(&origin).0.a;
         let rest: Vec<C64> = kinds
@@ -268,6 +268,6 @@ impl Atoms {
                 target[(i as usize, j as usize)] += scale * x;
             }
         }
-        Atoms { atoms, factors: kinds.len(), coefficients, factor_kinds: kinds, rest, generator: [b, s], energies: atom.energies.clone(), carrier: tweezer.carrier }
+        Atoms { atoms, factors: kinds.len(), coefficients, factor_kinds: kinds, rest, generator: [b, s], energies: atom.energies.clone(), carrier: tweezer.carrier, tweezer_key: co_key.clone(), power_sizes: { let (a, b) = tweezer.sizes(); [a, b] }, radius: tweezer.radius(), terms }
     }
 }

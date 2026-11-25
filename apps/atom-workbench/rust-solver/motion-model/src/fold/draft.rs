@@ -249,7 +249,7 @@ pub(crate) fn draft_of(scene: &Scene, atoms: Arc<Atoms>, frame: &Frame, blocks: 
         // gap_one: min over the columns and G₀(1)'s eigenvalues of |z₀_a(1) − λ|.
         let dd = blk.states.len();
         let g1 = from_fn(dd, dd, |i, j| blk.b[i * dd + j] + blk.s[i * dd + j]);
-        let gap_one = match Spectrum::of(&g1) {
+        let gap_one = match Spectrum::of_no_kappa(&g1) {
             Ok((sp, w)) => {
                 work += w;
                 let mut m = f64::INFINITY;

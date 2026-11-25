@@ -226,3 +226,34 @@ fn model_time_pgc3d_reference() {
         crate::node::Node::decay_of(node.channels(), 32, node.beats().len(), &pair);
     });
 }
+
+/// PGC3D all-ground on the new path (spec 12 B5–B12, §7): elements per order and segments after the drop, the point
+/// fold's time per node from the pool. Ignored: a measurement.
+#[test]
+#[ignore]
+fn model_pgc3d_fold_path() {
+    use std::time::Instant;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../motion/refs/requests/PGC3D_1ms.json");
+    let mut line: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    if let Some(forms) = line["model"]["motion"]["outsideForms"].as_array_mut() {
+        for form in forms {
+            form.as_object_mut().unwrap().entry("transitions").or_insert(serde_json::json!([]));
+        }
+    }
+    let request = motion_atom::Request::from_native(&line).unwrap();
+    let (scene, atom, tweezer, _) = crate::fold::tests::setup_request(request);
+    let t = Instant::now();
+    let (model, _) = Model::build(scene, atom, tweezer, ground(), None, 3.0, &|_, _, _| 0.0).unwrap();
+    let plan = model.fold_plan();
+    eprintln!("PATH build {:.2} s; blocks {:?}; elements per order {}; segments {}; slots {}", t.elapsed().as_secs_f64(), plan.blocks.iter().map(|b| (b.states.len(), b.part, b.of_q)).collect::<Vec<_>>(), plan.elements_per_order(), plan.segments.len(), model.layout().beats.len());
+    eprintln!("PATH J_tw {} (coefficients {}), r_tw {:.3e}", plan.atoms.terms, plan.atoms.coefficients, plan.atoms.radius);
+    let (r, kappa) = ([0.05, 0.01, -0.02], [1.0, -1.0, 0.5]);
+    let making = crate::node::flat::Making { lift: false };
+    drop(model.point_node_flat(r, kappa, 0.0, making).unwrap());
+    let reps = 200;
+    let t = Instant::now();
+    for _ in 0..reps {
+        drop(model.point_node_flat(r, kappa, 0.0, making).unwrap());
+    }
+    eprintln!("PATH point fold {:.1} us per node", t.elapsed().as_secs_f64() * 1e6 / reps as f64);
+}

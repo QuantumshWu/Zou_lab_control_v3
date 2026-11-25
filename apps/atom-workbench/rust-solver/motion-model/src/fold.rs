@@ -108,6 +108,22 @@ pub(crate) struct Draft {
     pub carrier: f64,
 }
 
+/// The one truncation rule (spec 12 §5.2): j_pt = min(J_tw, the least j with |δ|^j·size_j < u·size_0) for both sizes
+/// (T and Λ^tw), and the relative tails |δ|^j_pt·size_j_pt/(1 − |δ|·r_tw)/size_0. Work: a few per power.
+pub(crate) fn truncation_of(sizes: &[Vec<f64>; 2], radius: f64, terms: usize, delta: f64) -> (usize, [f64; 2]) {
+    let [t, l] = sizes;
+    let d = delta.abs();
+    let mut j_pt = terms.max(1);
+    for j in 1..terms.max(1) {
+        if d.powi(j as i32) * t[j] < UNIT_ROUNDOFF * t[0] && d.powi(j as i32) * l[j] < UNIT_ROUNDOFF * l[0] {
+            j_pt = j;
+            break;
+        }
+    }
+    let tail = |a: &[f64]| if a[0] > 0.0 && j_pt < a.len() { d.powi(j_pt as i32) * a[j_pt] / (1.0 - d * radius).max(f64::MIN_POSITIVE) / a[0] } else { 0.0 };
+    (j_pt, [tail(t), tail(l)])
+}
+
 /// The photon frequency of the element b ← a (states of the 32) on a bond of rest frequency f and Doppler shift w
 /// (`13_node.md` §1), the one implementation: ω = f − w + (E_a + F_a) − (E_b + F_b) + F_e[a ground], F_s = 0 for a
 /// ground state and F_e = ν (the carrier generator's value, the excited states' frame frequency) for an excited one.
@@ -183,13 +199,53 @@ impl Tweezer {
     pub(crate) fn energies(&self) -> Vec<f64> {
         (0..STATES).map(|s| self.atom.energies[s] + self.unit.pair[(s, s)].re).collect()
     }
-    /// T_j, j = 0 … J_tw: the tweezer pair's Doppler powers at unit intensity (spec §5.2; B3 fills j ≥ 1).
-    pub(crate) fn pair_powers(&self) -> Vec<Mat> {
-        vec![self.unit.pair.clone()]
+    /// T_j, j < J_tw: the tweezer pair's Doppler powers at unit intensity (spec §5.2, B3).
+    pub(crate) fn pair_powers(&self, terms: usize) -> Vec<Mat> {
+        let mut out = vec![self.unit.pair.clone()];
+        out.extend(self.unit.pair_powers.iter().take(terms.saturating_sub(1)).cloned());
+        out
     }
-    /// Λ^tw_{â,j}, j = 0 … J_tw, per axis (spec §5.2; B3 fills j ≥ 1).
-    pub(crate) fn channel_powers(&self) -> Vec<[Mat; 3]> {
-        vec![self.unit.channels.clone()]
+    /// Λ^tw_{â,j}, j < J_tw, per axis (spec §5.2, B3).
+    pub(crate) fn channel_powers(&self, terms: usize) -> Vec<[Mat; 3]> {
+        let mut out = vec![self.unit.channels.clone()];
+        out.extend(self.unit.channel_powers.iter().take(terms.saturating_sub(1)).cloned());
+        out
+    }
+    /// The size of T_j and of Λ^tw_j (Frobenius, the three axes together), j < POWERS.
+    pub(crate) fn sizes(&self) -> (Vec<f64>, Vec<f64>) {
+        let fro = |m: &Mat| m.data.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
+        let mut t = vec![fro(&self.unit.pair)];
+        t.extend(self.unit.pair_powers.iter().map(fro));
+        let three = |c: &[Mat; 3]| c.iter().map(|m| fro(m).powi(2)).sum::<f64>().sqrt();
+        let mut l = vec![three(&self.unit.channels)];
+        l.extend(self.unit.channel_powers.iter().map(three));
+        (t, l)
+    }
+    /// B3 (spec §5.2): J_tw, the least J with Δ_T(J, δ_max) ≤ u·A_0 and Δ_Λ(J, δ_max) ≤ u·(Λ's J = 0 size),
+    /// Δ(J, δ) = |δ|^J·A_J/(1 − |δ|·r_tw). Err where δ_max·r_tw ≥ 1 or no J below POWERS suffices.
+    pub fn powers(&self, delta_max: f64) -> Result<usize, String> {
+        let r = self.unit.radius;
+        if !(delta_max * r < 1.0) {
+            return Err(format!("the tweezer's Doppler series does not converge: δ_max·r_tw = {}", delta_max * r));
+        }
+        let (t, l) = self.sizes();
+        for j in 1..t.len() {
+            let tail = |a: &[f64]| delta_max.powi(j as i32) * a[j] / (1.0 - delta_max * r);
+            if tail(&t) <= UNIT_ROUNDOFF * t[0] && tail(&l) <= UNIT_ROUNDOFF * l[0].max(f64::MIN_POSITIVE) {
+                return Ok(j);
+            }
+        }
+        Err(format!("the tweezer's Doppler series needs more than {} powers at δ_max = {delta_max} rad/µs", t.len()))
+    }
+    /// The point's terms j_pt = min(J_tw, the least j with |δ|^j·size_j < u·size_0) and the relative truncation
+    /// [Δ_T, Δ_Λ] after them (spec §5.2, N8; the table node reads the same).
+    pub fn truncation(&self, terms: usize, delta: f64) -> (usize, [f64; 2]) {
+        let (t, l) = self.sizes();
+        truncation_of(&[t, l], self.unit.radius, terms, delta)
+    }
+    /// r_tw (µs/rad).
+    pub(crate) fn radius(&self) -> f64 {
+        self.unit.radius
     }
     pub(crate) fn scene(&self) -> &Arc<Scene> {
         &self.scene
