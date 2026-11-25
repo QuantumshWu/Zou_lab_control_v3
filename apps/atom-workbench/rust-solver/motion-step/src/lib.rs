@@ -8,6 +8,7 @@
 //! The public surface is what is re-exported here (`03_engineering.md` §1; `14_step.md` §11).
 
 mod brownian;
+mod cut;
 mod domain;
 mod jump;
 mod kick;

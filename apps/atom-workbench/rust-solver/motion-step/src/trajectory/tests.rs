@@ -193,4 +193,5 @@ fn profile_r1_tweezer() {
     let start = Start { trajectory: 3, state: g, r: [0.05, 0.0, 0.0], kappa: [1.0, -1.0, 0.5] };
     profile_run(&model, start, 0.5, 20.0);
     profile_run(&model, start, 520.9571372219456, 20.0);
+    profile_run(&model, start, 0.0390625, 20.0);
 }

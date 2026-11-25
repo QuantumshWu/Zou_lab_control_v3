@@ -10,6 +10,7 @@
 //! inputs alone, no state across steps (`01_principles.md` §3.8).
 
 use crate::brownian::Brownian;
+use crate::cut;
 use crate::domain::{fastest_decay, resolved};
 use crate::jump::find;
 use crate::kick::{kick, Sums};
@@ -261,6 +262,20 @@ fn form(m: &[C64], x: &[C64]) -> C64 {
     s
 }
 
+/// ⟨a|M|b⟩ of a row-major n × n slice.
+fn bilinear(m: &[C64], a: &[C64], b: &[C64]) -> C64 {
+    let n = a.len();
+    let mut s = C64::ZERO;
+    for p in 0..n {
+        let mut row = C64::ZERO;
+        for q in 0..n {
+            row = row.mul_add(m[p * n + q], b[q]);
+        }
+        s = s.mul_add(a[p].conj(), row);
+    }
+    s
+}
+
 /// A matrix from a row-major n × n slice.
 fn matrix(n: usize, data: &[C64]) -> Mat {
     Mat { rows: n, cols: n, data: data.to_vec() }
@@ -439,25 +454,93 @@ impl Step {
                 let _pq = crate::prof::section("quadrature: panels (states, sums, law)");
                 let mut from = s_a;
                 if crossed > log_threshold {
+                    // The cut by cost (`cut::choose`): the groups' rule where it is exact and pays, else the flat one.
+                    let flat = cut::flat_points(bandwidth, (hi - s_a) * tau, DEGREE);
+                    let pair_work = COMPLEX * (2 + 2 * slots * nodes.len()) as f64 * (n * n) as f64;
+                    let (chosen, w) = cut::choose(&picture, &skip, hi, &amplitudes, &bound, (flat, bandwidth), point_work, pair_work, DEGREE);
+                    work += w.0;
                     let (panels, w) = lay(s_a, hi, tau, bandwidth, DEGREE, point_work);
+                    work += w.0;
+                    let ends: Vec<f64> = match &chosen {
+                        Some(c) => (1..=c.panels).map(|p| if p == c.panels { hi } else { s_a + (hi - s_a) * p as f64 / c.panels as f64 }).collect(),
+                        None => panels.ends.clone(),
+                    };
                     let (points, w1) = panels.nodes();
-                    work += w.0 + w1.0;
+                    work += w1.0;
                     let mut k = 0usize;
-                    for &panel_end in &panels.ends {
-                        let m = points.len() / panels.ends.len();
+                    let mut start = s_a;
+                    for &panel_end in &ends {
                         let (mut part, w) = Sums::new(slots, nodes.len(), n);
                         work += w.0;
                         let mut law = law_a;
-                        for &(s, wt) in &points[k..k + m] {
-                            let (x, w) = picture.state_at(&skip, s);
-                            work += w.0 + part.add(wt * tau, &lag(s), &phases(s), &x).0 + hazard_work;
-                            law -= wt * tau * hazard(&x, s);
+                        match &chosen {
+                            None => {
+                                let m = points.len() / panels.ends.len();
+                                for &(s, wt) in &points[k..k + m] {
+                                    let (x, w) = picture.state_at(&skip, s);
+                                    work += w.0 + part.add(wt * tau, &lag(s), &phases(s), &x).0 + hazard_work;
+                                    law -= wt * tau * hazard(&x, s);
+                                }
+                                k += m;
+                            }
+                            Some(c) => {
+                                let _pc = crate::prof::section("quadrature: cut panels");
+                                let (centre, h) = (0.5 * (start + panel_end), 0.5 * (panel_end - start));
+                                let rule = motion_core::gauss_legendre(c.points);
+                                // Per (g, q, slot) the phase's weights on the panel's nodes.
+                                let g = c.groups.len();
+                                let mut weights: Vec<Vec<C64>> = Vec::with_capacity(g * g * slots);
+                                for gi in 0..g {
+                                    for qi in 0..g {
+                                        for kk in 0..slots {
+                                            let omega = c.centres[gi] - c.centres[qi] + nu[kk];
+                                            let (pw, w) = cut::phase_weights(c.points, -omega * tau * h);
+                                            work += w.0 + ELEMENTARY;
+                                            let shift = C64::cis(-omega * tau * (centre - skip.a)) * at_middle[kk] * C64::cis(-nu[kk] * tau * skip.a);
+                                            weights.push(pw.iter().map(|x| (*x * shift).scale(h)).collect());
+                                        }
+                                    }
+                                }
+                                for (i, &t) in rule.nodes.iter().enumerate() {
+                                    let s = centre + h * t;
+                                    let (z, w) = picture.eigen_at(&skip, s);
+                                    work += w.0;
+                                    let parts: Vec<Vec<C64>> = c
+                                        .groups
+                                        .iter()
+                                        .zip(&c.centres)
+                                        .map(|(gr, &cg)| {
+                                            let (v, w) = cut::demodulated(&picture, &z, gr, cg, s - skip.a);
+                                            work += w.0;
+                                            v
+                                        })
+                                        .collect();
+                                    let norm: f64 = parts.iter().map(|v| v.iter().map(|c| c.norm_sqr()).sum::<f64>()).sum();
+                                    let l = lag(s);
+                                    for gi in 0..g {
+                                        for qi in 0..g {
+                                            for kk in 0..slots {
+                                                let wgt = weights[(gi * g + qi) * slots + kk][i].scale(tau / norm);
+                                                for (j, node) in nodes.iter().enumerate() {
+                                                    let f = wgt.scale(l[j]);
+                                                    if f == C64::ZERO {
+                                                        continue;
+                                                    }
+                                                    part.add_outer(kk, j, f, &parts[gi], &parts[qi]);
+                                                    law -= (f * bilinear(&node.decay(kk).data, &parts[qi], &parts[gi])).re;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    work += pair_work * (g * g) as f64;
+                                }
+                            }
                         }
-                        k += m;
                         if law > log_threshold {
                             sums.merge(&part);
                             law_a = law;
                             from = panel_end;
+                            start = panel_end;
                             continue;
                         }
                         // Edge 1: the root in this panel, by Newton back from its end.
