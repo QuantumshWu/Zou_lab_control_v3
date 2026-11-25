@@ -72,9 +72,8 @@ pub struct Solution {
     /// The outputs the evidence puts beyond the target (`Ledger::beyond`).
     pub beyond: Vec<usize>,
     pub approximations: Ledger,
-    /// The ledger's totals as the UI shows them (spec intro): the rows and the loss absolute, T, the velocity and the
-    /// push relative.
-    pub totals: Shares,
+    /// The ledger's totals in the contract's meaning (`Totals`).
+    pub totals: Totals,
     /// The result's notes (Chinese, for the user): the range of validity and the run record's items (spec intro).
     pub notes: Vec<String>,
     /// The run record (the adapter's to persist, `20_ownership.md` §3).
@@ -111,28 +110,38 @@ pub struct RunRecord {
     pub events: Vec<String>,
 }
 
-/// The ledger's totals as shares (spec intro): per kind the look whose a-priori part √(A² + c²) takes the most of its
-/// target, the population absolute, the others relative -- the share of the target times `TEMPERATURE_TARGET`, the
-/// relative target of every one of them (`01_principles.md` §2), so a floored target reads as its share.
+/// The ledger's totals in the contract's meaning (contract §2.2 `approximations.totals`, the old engine's units, which
+/// the app reads): per kind the look whose a-priori part √(A² + c²) takes the most of its target, with that target --
+/// the population absolute; the total T relative to T at that output (√(A² + c²)/T against δT/T); the mean velocity
+/// in m/s and the push in µm/µs² (the adapter writes m/s²), absolute. None looked at: zero error, the population at
+/// `POPULATION_TARGET`, T at `TEMPERATURE_TARGET`, the velocity and the push at zero.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Shares {
+pub struct Totals {
     pub population: Total,
     pub temperature: Total,
     pub velocity: Total,
     pub push: Total,
 }
 
-/// The totals of the looks (`Shares`).
-pub(crate) fn shares(looks: &[motion_stats::Look]) -> Shares {
+/// The totals of the looks (`Totals`); `temperature_uk` the total T per output, by which T's is made relative.
+pub(crate) fn totals(looks: &[motion_stats::Look], temperature_uk: &[f64]) -> Totals {
     let worst = |of: &dyn Fn(Quantity) -> bool| {
-        looks.iter().filter(|l| of(l.quantity)).map(|l| (l.account.model.hypot(l.account.step), l.account.target)).max_by(|a, b| (a.0 / a.1).total_cmp(&(b.0 / b.1)))
+        looks
+            .iter()
+            .filter(|l| of(l.quantity))
+            .map(|l| (l.output, l.account.model.hypot(l.account.step), l.account.target))
+            .max_by(|a, b| (a.1 / a.2).total_cmp(&(b.1 / b.2)))
     };
-    let relative = |w: Option<(f64, f64)>| w.map_or(Total { error: 0.0, target: TEMPERATURE_TARGET }, |(e, t)| Total { error: e / t * TEMPERATURE_TARGET, target: TEMPERATURE_TARGET });
-    Shares {
-        population: worst(&|q| matches!(q, Quantity::Row(_) | Quantity::Loss)).map_or(Total { error: 0.0, target: POPULATION_TARGET }, |(e, t)| Total { error: e, target: t }),
-        temperature: relative(worst(&|q| q == Quantity::Temperature)),
-        velocity: relative(worst(&|q| matches!(q, Quantity::Velocity(_)))),
-        push: relative(worst(&|q| matches!(q, Quantity::Push(_)))),
+    let absolute = |w: Option<(usize, f64, f64)>, none: f64| w.map_or(Total { error: 0.0, target: none }, |(_, e, t)| Total { error: e, target: t });
+    let temperature = match worst(&|q| q == Quantity::Temperature) {
+        Some((k, e, t)) if temperature_uk.get(k).is_some_and(|&x| x > 0.0) => Total { error: e / temperature_uk[k], target: t / temperature_uk[k] },
+        _ => Total { error: 0.0, target: TEMPERATURE_TARGET },
+    };
+    Totals {
+        population: absolute(worst(&|q| matches!(q, Quantity::Row(_) | Quantity::Loss)), POPULATION_TARGET),
+        temperature,
+        velocity: absolute(worst(&|q| matches!(q, Quantity::Velocity(_))), 0.0),
+        push: absolute(worst(&|q| matches!(q, Quantity::Push(_))), 0.0),
     }
 }
 
@@ -220,7 +229,7 @@ pub(crate) fn assemble(
         reason: None,
         beyond: ledger.beyond(),
         approximations: ledger.clone(),
-        totals: shares(ledger.looks()),
+        totals: Totals { population: Total { error: 0.0, target: POPULATION_TARGET }, temperature: Total { error: 0.0, target: TEMPERATURE_TARGET }, velocity: Total { error: 0.0, target: 0.0 }, push: Total { error: 0.0, target: 0.0 } },
         notes: assembly.notes.clone(),
         record: assembly.record.clone(),
     };
@@ -266,6 +275,7 @@ pub(crate) fn assemble(
             s.estimated_errors[look.output] = s.estimated_errors[look.output].max(look.account.total());
         }
     }
+    s.totals = totals(ledger.looks(), &s.temperature_total_uk);
     s.reason = reason(ledger, &s.beyond, schedule, runs.len() as u64);
     if let Some(flag) = ledger.flagged.as_deref().and_then(|f| f.split('；').find(|x| x.starts_with(UNMEASURED))) {
         s.notes.push(format!("{flag}：这些量的估计误差只含步长与统计两项。"));

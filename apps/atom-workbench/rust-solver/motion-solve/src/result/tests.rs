@@ -25,14 +25,24 @@ fn histograms_are_odd_symmetric_normalized_and_carry_an_empty_output() {
 }
 
 #[test]
-fn shares_take_the_worst_look_population_absolute_others_relative() {
+fn totals_take_the_worst_look_in_the_contracts_units() {
     use motion_stats::{Account, Look, Read};
     let read = Read { x: 0.0, se: 0.0, nu: 1.0 };
-    let look = |q, model, target| Look { output: 1, quantity: q, account: Account { model, step: 0.0, statistics: 0.0, target }, read };
-    let s = shares(&[look(Quantity::Loss, 0.01, 0.05), look(Quantity::Row(3), 0.02, 0.05), look(Quantity::Temperature, 1.0, 2.0)]);
-    assert_eq!(s.population, Total { error: 0.02, target: 0.05 });
-    assert!((s.temperature.error - 0.05).abs() < 1e-15);
-    assert_eq!(s.velocity.error, 0.0);
+    let look = |output, q, model, target| Look { output, quantity: q, account: Account { model, step: 0.0, statistics: 0.0, target }, read };
+    let looks = [
+        look(1, Quantity::Loss, 0.01, 0.05),
+        look(1, Quantity::Row(3), 0.02, 0.05),
+        look(2, Quantity::Temperature, 1.0, 2.0),
+        look(1, Quantity::Velocity(0), 0.003, 0.01),
+        look(2, Quantity::Velocity(1), 0.001, 0.01),
+        look(2, Quantity::Push(2), 0.5, 4.0),
+    ];
+    let t = totals(&looks, &[0.0, 5.0, 10.0]);
+    assert_eq!(t.population, Total { error: 0.02, target: 0.05 });
+    assert_eq!(t.temperature, Total { error: 0.1, target: 0.2 }, "relative to T at its output");
+    assert_eq!(t.velocity, Total { error: 0.003, target: 0.01 }, "absolute, m/s");
+    assert_eq!(t.push, Total { error: 0.5, target: 4.0 }, "absolute, µm/µs²");
+    assert_eq!(totals(&[], &[]).velocity, Total { error: 0.0, target: 0.0 });
 }
 
 #[test]

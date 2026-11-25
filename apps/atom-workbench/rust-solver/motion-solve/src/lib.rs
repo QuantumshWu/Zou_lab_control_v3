@@ -28,7 +28,7 @@ mod testkit;
 pub use messages::{Message, Stage};
 pub use motion_select::Scouted;
 pub use pilot::Settled;
-pub use result::{RunRecord, Shares, Solution};
+pub use result::{RunRecord, Solution, Totals};
 pub use scout::Ladder;
 
 use messages::{Clock, Outbox};

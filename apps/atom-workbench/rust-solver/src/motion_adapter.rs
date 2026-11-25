@@ -20,15 +20,16 @@
 //! mean velocity's standard error and target and the push (the held atoms' mean acceleration over T's window,
 //! motion_stats::estimate, the push) with its standard error and target, per lab axis (m/s, m/s²; null where unread,
 //! and no push at t = 0); the trap's frequencies; the loss; `classical`; the momentum and position distributions; the
-//! trajectories and the run's step. The ledger's totals hold the populations' (absolute) and T's, the mean velocity's
-//! and the push's as shares (`motion_solve::Shares`: relative, against the relative target 0.1). The result's notes
+//! trajectories and the run's step. The ledger's totals (`motion_solve::Totals`) hold the populations' (absolute), T's
+//! (relative to T), the mean velocity's (m/s) and the push's (m/s², the solve's µm/µs² times `PUSH_MPS2`), as before
+//! the new solver. The result's notes
 //! (`Solution::notes`: the model's range of validity and the run record's items for the user) follow the ledger's
 //! `note`; the run record itself (`Solution::record`) goes to stderr, the lane's log, once per solve -- it is no part
 //! of the result. Every output but the loss describes the atom still held.
 use crate::{lattice_core_adapter, Device, Model, Options};
 use motion_atom::{Request, STATES};
 use motion_core::units::POPULATION_TARGET;
-use motion_solve::{self as engine, Message, Shares, Solution, Stage};
+use motion_solve::{self as engine, Message, Solution, Stage, Totals};
 use motion_stats::{Distributions, Ledger, Total};
 use atom_population_core::lattice::accuracy;
 use atom_population_core::lattice::pipeline;
@@ -52,10 +53,12 @@ fn per_axis<T: serde::Serialize + Copy>(values: &[[T; 3]]) -> Value {
 fn distributions(d: &[Distributions; 3], grid: &str) -> Value {
     json!(AXES.iter().zip(d).map(|(name, x)| (name.to_string(), json!({grid: x.grid, "samples": x.samples, "probabilities": x.probabilities}))).collect::<serde_json::Map<String, Value>>())
 }
-/// The ledger in the contract's shape, its totals the solution's (`Shares`) and its note followed by the result's notes.
-fn approximations(ledger: &Ledger, totals: &Shares, notes: &[String]) -> Value {
+/// The ledger in the contract's shape, its totals the solution's (`Totals`) and its note followed by the result's notes.
+fn approximations(ledger: &Ledger, totals: &Totals, notes: &[String]) -> Value {
     let total = |t: &Total| json!({"error": t.error, "target": t.target});
-    let mut out = json!({"totals": {"population": total(&totals.population), "temperature": total(&totals.temperature), "velocity": total(&totals.velocity), "push": total(&totals.push)},
+    // The push in m/s² (the solve's µm/µs², 10⁶ m/s²).
+    let push = Total { error: PUSH_MPS2 * totals.push.error, target: PUSH_MPS2 * totals.push.target };
+    let mut out = json!({"totals": {"population": total(&totals.population), "temperature": total(&totals.temperature), "velocity": total(&totals.velocity), "push": total(&push)},
         "items": ledger.items.iter().map(|i| json!({"label": i.label, "estimate": i.estimate, "action": i.action})).collect::<Vec<_>>()});
     if let Some(reason) = &ledger.flagged {
         out["flagged"] = json!(reason);
