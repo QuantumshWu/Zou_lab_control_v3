@@ -241,6 +241,7 @@ mod on_a_scene {
             tau_star: TAU,
             work_per_us: (work, 0.5 * work),
             loss_times,
+            walked: crate::select::Walked::default(),
         }
     }
 
