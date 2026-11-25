@@ -41,6 +41,8 @@ pub struct Model {
     duration: f64,
     /// The photon classes (the layout's).
     classes: Vec<Class>,
+    /// The beams' unit directions (the purchase's C1, C5).
+    directions: Vec<Vec3>,
     reach: Reach,
     clusters: Vec<Cluster>,
     frame: Floquet,
@@ -245,7 +247,7 @@ impl Model {
     /// `model_errors` the selection's readings for the drop tier, per reading (target E_l, A_l, whether it is the
     /// temperature) as `DropBound::choose` reads them (none before the selection: nothing dropped); `duration` the
     /// run's length T (µs, the last output time); `memory` the selection's `paths::memory_at` on a node with the
-    /// structure's exact blocks and the photon classes (its exact fold's τ_mem), which the split's second-order prior
+    /// structure's exact blocks (its exact fold's τ_mem), which the split's second-order prior
     /// reads at the structure point (`12_structure_fold.md` §6.4; passed in, motion-model cannot depend on
     /// motion-select). Guarantee: the drop tier and the split chosen by their own rules (the drop with held share 1).
     /// Work: the parts' work summed.
@@ -257,7 +259,7 @@ impl Model {
         p: Retained,
         model_errors: Option<&[(f64, f64, bool)]>,
         duration: f64,
-        memory: &dyn Fn(&Node, &[Vec<usize>], &[Class]) -> f64,
+        memory: &dyn Fn(&Node, &[Vec<usize>]) -> f64,
     ) -> Result<(Model, Work), String> {
         let frame = Floquet::choose(&scene, &tweezer.energies());
         let (mut structure, mut work) = Structure::of(&tweezer, &frame, &p)?;
@@ -321,26 +323,25 @@ impl Model {
         work += w;
         let classes_of = |layout: &NodeLayout| -> Vec<Class> { layout.classes.iter().map(|c| c.class.clone()).collect() };
         if split.split {
-            let classes = classes_of(&path.layout);
             let blocks = structure.blocks.clone();
-            work += split_path(&mut path, &mut split, &scene, &|node: &Node| memory(node, &blocks, &classes), duration)?;
+            work += split_path(&mut path, &mut split, &scene, &|node: &Node| memory(node, &blocks), duration)?;
         }
         let FoldPath { plan: fold, layout, structure, .. } = path;
         let plan = None;
         let classes = classes_of(&layout);
         let kinematics = Kinematics::of(&scene, reach.kappa_escape);
+        let directions: Vec<Vec3> = scene.light().field.beams().iter().map(|b| {
+            let norm = (b.direction[0].powi(2) + b.direction[1].powi(2) + b.direction[2].powi(2)).sqrt();
+            b.direction.map(|x| x / norm)
+        }).collect();
         let clusters: Vec<Cluster> = atom.clusters.iter().filter(|c| c.states.iter().all(|s| p.states.binary_search(s).is_ok())).cloned().collect();
         let state_frames: Vec<Vec<i64>> = p.states.iter().map(|&s| frame.states[s].clone()).collect();
         let state_waves: Vec<Vec3> = state_frames.iter().map(|theta| frame_wave(&scene, &frame, theta)).collect();
         let id = Arc::new(ModelId(next_model()));
-        Ok((Model { scene, atom, tweezer, p, structure, rs, split, plan, kinematics, account, duration, classes, reach, clusters, frame, state_frames, state_waves, fold, layout, id }, work))
+        Ok((Model { scene, atom, tweezer, p, structure, rs, split, plan, kinematics, account, duration, classes, directions, reach, clusters, frame, state_frames, state_waves, fold, layout, id }, work))
     }
     /// What the tables' purchase and read take of the model (`tables::ModelSide`), handed to `f`.
     fn with_side<R>(&self, f: impl FnOnce(&ModelSide) -> R) -> R {
-        let directions: Vec<Vec3> = self.scene.light().field.beams().iter().map(|b| {
-            let norm = (b.direction[0].powi(2) + b.direction[1].powi(2) + b.direction[2].powi(2)).sqrt();
-            b.direction.map(|x| x / norm)
-        }).collect();
         let point = |r: Vec3, kappa: Vec3| FoldPoint::of(&self.fold, &self.scene, r, kappa, 0.0).0;
         let y = self.structure.dropped_bound.y;
         let factor = |whole: [f64; 2]| {
@@ -351,7 +352,7 @@ impl Model {
             fold: &self.fold,
             layout: &self.layout,
             kinematics: &self.kinematics,
-            directions,
+            directions: &self.directions,
             point: &point,
             tweezer: &self.tweezer,
             scene: &self.scene,

@@ -237,8 +237,8 @@ impl<'m> Context<'m> {
         scene.doppler(coordinates, kappa) - scene.doppler(coordinates, &[0.0; 3])
     }
 
-    /// The shown rows of x (spec 14 §9; 13 §1 `lift`): P's states their own |x_p|², the folded states Q (the model
-    /// states not in P, ascending) the lift's |(Lx)_q|², the reading step's middle node's, all normalized to Σ = 1.
+    /// The shown rows of x (spec 14 §9; 13 §1 `lift`): P's states their own |x_p|², the folded states Q (the fold
+    /// plan's `q`, the lift's rows in their order) the lift's |(Lx)_q|², the reading step's middle node's, all normalized to Σ = 1.
     /// Precondition: the node made with `Making { lift: true }` (a reading step's middle); without a lift Q's rows are
     /// zero. Work: n_Q·n `COMPLEX` + 4·32.
     pub fn rows(&self, node: &Node, x: &[C64]) -> (Vec<f64>, Work) {
@@ -250,7 +250,8 @@ impl<'m> Context<'m> {
         let mut work = 4.0 * motion_atom::STATES as f64;
         if let Some((lift, _)) = node.lift() {
             let n = x.len();
-            let folded: Vec<usize> = (0..motion_atom::STATES).filter(|s| !retained.contains(s)).collect();
+            // The lift's rows are the fold plan's Q states, in its order (`FoldPlan::q`).
+            let folded = &self.model.fold_plan().q;
             for (q, &s) in folded.iter().enumerate().take(lift.len() / n.max(1)) {
                 let a = (0..n).fold(C64::ZERO, |acc, p| acc.mul_add(lift[q * n + p], x[p]));
                 rows[s] = a.norm_sqr();

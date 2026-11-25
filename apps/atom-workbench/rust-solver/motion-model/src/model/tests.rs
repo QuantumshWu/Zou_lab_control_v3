@@ -16,7 +16,7 @@ fn walked(k: f64, low: f64) -> Walked {
 #[test]
 fn model_build_and_nodes() {
     let (scene, atom, tweezer, _) = setup("tweezer-beam");
-    let (mut model, mut work) = Model::build(scene, atom, tweezer, ground(), None, 100.0, &|_, _, _| 10.0).expect("the model");
+    let (mut model, mut work) = Model::build(scene, atom, tweezer, ground(), None, 100.0, &|_, _| 10.0).expect("the model");
     assert!(model.tables().is_none(), "no tables before they are bought");
     work += model.buy(&walked(1.0, 0.0)).expect("the purchase");
     assert!(work.0 > 0.0);
@@ -47,7 +47,7 @@ fn model_explicit_builds() {
     let mut states: Vec<usize> = (0..GROUND).chain(cluster.states.iter().copied()).collect();
     states.sort_unstable();
     let p = Retained { states };
-    let (mut model, _) = Model::build(scene, atom, tweezer, p.clone(), None, 10.0, &|_, _, _| 1.0).expect("the explicit model");
+    let (mut model, _) = Model::build(scene, atom, tweezer, p.clone(), None, 10.0, &|_, _| 1.0).expect("the explicit model");
     model.buy(&walked(0.5, 0.0)).expect("the purchase");
     assert!(model.is_explicit());
     let node = model.point_node([0.0; 3], [0.0; 3], 0.0, Making::default()).unwrap();
@@ -61,7 +61,7 @@ fn model_builds_on_r1_tweezer() {
     let line: serde_json::Value = serde_json::from_str(include_str!("../../../motion/refs/scenes/R1_TWEEZER.json")).unwrap();
     let request = motion_atom::Request::from_native(&line).expect("R1_TWEEZER");
     let (scene, atom, tweezer, _) = crate::fold::tests::setup_request(request);
-    let (mut model, _) = Model::build(scene, atom, tweezer, ground(), None, 1000.0, &|_, _, _| 10.0).expect("the model");
+    let (mut model, _) = Model::build(scene, atom, tweezer, ground(), None, 1000.0, &|_, _| 10.0).expect("the model");
     model.buy(&walked(1.0, 0.0)).expect("the purchase");
     let node = model.node([0.0; 3], [0.0; 3], 0.0, Making::default()).expect("the node");
     assert!(node.generator(0).iter().all(|z| z.re.is_finite() && z.im.is_finite()));
@@ -79,9 +79,17 @@ fn model_time_pgc3d_nodes() {
     let walk = std::env::var("PGC3D_WALK").unwrap_or_else(|_| "6 0.5".into());
     let w: Vec<f64> = walk.split_whitespace().map(|x| x.parse().unwrap()).collect();
     let t = Instant::now();
-    let (mut model, _) = Model::build(scene, atom, tweezer, ground(), None, 3.0, &|_, _, _| 0.0).unwrap();
+    let (mut model, _) = Model::build(scene, atom, tweezer, ground(), None, 3.0, &|_, _| 0.0).unwrap();
     let plan = model.fold_plan();
     eprintln!("TIME build {:.3} s; split {}; slots {}; elements per order {}; segments {}; dropped {:?}", t.elapsed().as_secs_f64(), model.split().split, model.layout().beats.len(), plan.elements_per_order(), plan.segments.len(), model.structure().dropped_bound);
+    {
+        let plan = model.fold_plan();
+        let by = |t: crate::fold::TableTarget| -> (usize, usize) {
+            let e = plan.tables.iter().filter(|x| x.target == t).map(|x| { let rz = plan.families[plan.amplitudes[x.amplitude as usize].family as usize].rank as usize; let rw = x.leg.map_or(1, |w| plan.families[plan.legs[w as usize].family as usize].rank as usize); (x.rows * x.cols) as usize * rw * rz }).sum();
+            (e, plan.segments.iter().filter(|s| s.target == t).count())
+        };
+        eprintln!("TIME elements per order (segments): H {:?} jump {:?} lift {:?}", by(crate::fold::TableTarget::Generator), by(crate::fold::TableTarget::Jump), by(crate::fold::TableTarget::Lift));
+    }
     let t = Instant::now();
     let work = model.buy(&walked(w[0], w[1])).unwrap();
     eprintln!("TIME buy {:.3} s (work {:.3e}); tables {}", t.elapsed().as_secs_f64(), work.0, model.tables().is_some());
@@ -111,6 +119,25 @@ fn model_time_pgc3d_nodes() {
         });
         let node = model.node(r, kappa, 0.0, making).unwrap();
         eprintln!("TIME node deviation {:?}, work {:.3e}", node.deviation(), node.work().0);
+        drop(node);
+        time("D1 FoldPoint::of", &mut || {
+            FoldPoint::of(model.fold_plan(), model.scene(), r, kappa, 0.0);
+        });
+        let (point, _) = FoldPoint::of(model.fold_plan(), model.scene(), r, kappa, 0.0);
+        time("inputs_at", &mut || {
+            model.with_side(|side| crate::tables::glue_inputs_at(side, &point));
+        });
+        time("node.start", &mut || {
+            let mut node = crate::node::flat::take_node(model.id.0, model.layout());
+            node.start(r, kappa, 0.0, making);
+        });
+        crate::tables::read_stages_reset();
+        time("table_node (D2-D12)", &mut || {
+            model.with_side(|side| drop(crate::tables::table_node(model.id.0, side, model.plan.as_ref().unwrap(), &point, making).unwrap()));
+        });
+        let st = crate::tables::read_stages_reset();
+        let per = |x: f64| x / (reps + 1) as f64 * 1e6;
+        eprintln!("TIME stages µs: D2 {:.2} D3-4 {:.2} D5 {:.2} D6 {:.2} D7 {:.2} D8 {:.2} D9 {:.2} D10 + most + D11 check {:.2} D11 {:.2} D12 {:.2}", per(st[0]), per(st[1]), per(st[2]), per(st[3]), per(st[4]), per(st[5]), per(st[6]), per(st[7]), per(st[8]), per(st[9]));
     }
     if let Some(p) = model.tables() {
         eprintln!("TIME record after {:?}", p.record());
@@ -194,7 +221,7 @@ fn model_pgc3d_fold_path() {
     use std::time::Instant;
     let (scene, atom, tweezer) = pgc3d();
     let t = Instant::now();
-    let (model, _) = Model::build(scene, atom, tweezer, ground(), None, 3.0, &|_, _, _| 0.0).unwrap();
+    let (model, _) = Model::build(scene, atom, tweezer, ground(), None, 3.0, &|_, _| 0.0).unwrap();
     let plan = model.fold_plan();
     eprintln!("PATH build {:.2} s; blocks {:?}; elements per order {}; segments {}; slots {}", t.elapsed().as_secs_f64(), plan.blocks.iter().map(|b| (b.states.len(), b.part, b.of_q)).collect::<Vec<_>>(), plan.elements_per_order(), plan.segments.len(), model.layout().beats.len());
     eprintln!("PATH J_tw {} (coefficients {}), r_tw {:.3e}", plan.atoms.terms, plan.atoms.coefficients, plan.atoms.radius);
@@ -221,7 +248,7 @@ fn model_split_flat_matches_old() {
     let mut split_seen = 0;
     for name in ["tweezer-beam", "travelling", "standing-1d", "PGC3D"] {
         let (scene, atom, tweezer) = if name == "PGC3D" { pgc3d() } else { let (s, a, t, _) = setup(name); (s, a, t) };
-        let (model, _) = Model::build(scene, atom, tweezer, ground(), None, 100.0, &|_, _, _| 10.0).expect("the model");
+        let (model, _) = Model::build(scene, atom, tweezer, ground(), None, 100.0, &|_, _| 10.0).expect("the model");
         eprintln!("SPLIT {name}: split {} folded {:?} slots {}", model.split().split, model.split().layout.folded.iter().map(|f| f.0).collect::<Vec<_>>(), model.layout().beats.len());
         if !model.split().split {
             continue;
@@ -263,7 +290,7 @@ fn model_split_flat_matches_old() {
 #[test]
 fn model_split_flat_folds_as_old() {
     let (scene, atom, tweezer) = pgc3d();
-    let (model, _) = Model::build(scene.clone(), atom, tweezer, ground(), None, 3.0, &|_, _, _| 0.0).unwrap();
+    let (model, _) = Model::build(scene.clone(), atom, tweezer, ground(), None, 3.0, &|_, _| 0.0).unwrap();
     assert!(model.split().split, "PGC 3D's all-ground model splits");
     let mut split = model.split().clone();
     let mut plan = (**model.fold_plan()).clone();
@@ -309,7 +336,7 @@ fn model_structure_of_plan() {
     for name in ["tweezer-beam", "standing-1d", "PGC3D"] {
         let (scene, atom, tweezer) = if name == "PGC3D" { pgc3d() } else { let (s, a, t, _) = setup(name); (s, a, t) };
         let (old, _) = Structure::of(&tweezer, &Floquet::choose(&scene, &tweezer.energies()), &ground()).unwrap();
-        let (model, _) = Model::build(scene, atom, tweezer, ground(), None, 100.0, &|_, _, _| 10.0).expect("the model");
+        let (model, _) = Model::build(scene, atom, tweezer, ground(), None, 100.0, &|_, _| 10.0).expect("the model");
         let s = model.structure();
         assert_eq!(s.beats, model.layout().beats, "{name}: the beats are the layout's slots");
         // Every new block within one old block: the old path's Cartesian emission axes link m and m ± 2 through
@@ -344,7 +371,7 @@ fn model_structure_beats_are_node_slots() {
     let mut split_seen = 0;
     for name in ["tweezer-beam", "travelling", "standing-1d", "PGC3D"] {
         let (scene, atom, tweezer) = if name == "PGC3D" { pgc3d() } else { let (s, a, t, _) = setup(name); (s, a, t) };
-        let (mut model, _) = Model::build(scene, atom, tweezer, ground(), None, 100.0, &|_, _, _| 10.0).expect("the model");
+        let (mut model, _) = Model::build(scene, atom, tweezer, ground(), None, 100.0, &|_, _| 10.0).expect("the model");
         split_seen += model.split().split as usize;
         let (r, kappa) = ([0.05, 0.01, -0.02], [1.0, -1.0, 0.5]);
         let check = |model: &Model, what: &str| {
@@ -360,4 +387,96 @@ fn model_structure_beats_are_node_slots() {
         check(&model, if model.tables().is_some() { "tables" } else { "no tables bought" });
     }
     assert!(split_seen > 0, "a split model among the scenes");
+}
+
+/// most (spec 13 §3.2, PLAN l.265), read in the pass that writes the node: on the written node before D12 it equals
+/// its definition bit for bit -- per kind the largest modulus of the values and of the gradients over the generator
+/// cells the tables (their places and conjugate places) and the directs write, over every jump element, over the lift
+/// --, at points of different terms, on a scene that splits and one that does not.
+#[test]
+fn model_table_most_by_definition() {
+    let mut seen = 0;
+    crate::tables::keep_before_d12(true);
+    for name in ["tweezer-beam", "PGC3D"] {
+        let (scene, atom, tweezer) = if name == "PGC3D" { pgc3d() } else { let (s, a, t, _) = setup(name); (s, a, t) };
+        let (mut model, _) = Model::build(scene, atom, tweezer, ground(), None, 100.0, &|_, _, _| 10.0).expect("the model");
+        model.buy(&walked(2.0, 0.0)).expect("the purchase");
+        if model.tables().is_none() {
+            continue;
+        }
+        let fold = model.fold_plan().clone();
+        for (r, kappa) in [([0.0; 3], [0.0; 3]), ([0.05, 0.01, -0.02], [1.0, -1.0, 0.5]), ([0.3, -0.2, 0.4], [6.0, 3.0, -4.0])] {
+            for making in [Making::default(), Making { lift: true, probes: false }] {
+                drop(model.node(r, kappa, 0.0, making).unwrap());
+                let Some((node, most)) = crate::tables::before_d12() else { continue };
+                seen += 1;
+                let (n2, slots) = (node.dimension() * node.dimension(), node.slots());
+                let mut want = [[0.0f64; 2]; 3];
+                let mut cell = |p: u32| {
+                    if p == u32::MAX {
+                        return;
+                    }
+                    let p = p as usize;
+                    want[0][0] = want[0][0].max(node.elements[p].abs());
+                    for i in 0..3 {
+                        want[0][1] = want[0][1].max(node.elements[(1 + i) * slots * n2 + p].abs());
+                    }
+                };
+                for t in fold.tables.iter().filter(|t| t.target == crate::fold::TableTarget::Generator) {
+                    t.place.iter().chain(&t.conjugate_place).for_each(|&p| cell(p));
+                }
+                for d in fold.directs.iter().filter(|d| d.target == crate::fold::TableTarget::Generator) {
+                    d.places.iter().for_each(|&p| cell(p));
+                }
+                for (v, g) in node.jump.iter().zip(&node.jump_grad) {
+                    want[1][0] = want[1][0].max(v.abs());
+                    for x in g {
+                        want[1][1] = want[1][1].max(x.abs());
+                    }
+                }
+                let q = node.lift.len() / 4;
+                for (k, x) in node.lift.iter().enumerate() {
+                    let i = usize::from(k >= q);
+                    want[2][i] = want[2][i].max(x.abs());
+                }
+                assert_eq!(most, want, "{name} at {r:?}, {kappa:?}, {making:?}");
+            }
+        }
+    }
+    crate::tables::keep_before_d12(false);
+    assert!(seen > 0, "a table node read");
+}
+
+/// The force probe's sign (17 §2.3, F_tot = −∂H − (i/2)Σ(L†∂L − ∂L†L), the Lindbladian's d⟨p⟩/dt): on the ground
+/// states evenly filled, at rest and t = 0 (every slot), the travelling probe adds to the bare tweezer's Tr(ρ·F_tot) its
+/// radiation pressure -- along its +k (+x), k_probe times the scattering rate it adds, Tr(ρ·ΣL†L), the absorbed
+/// momentum of a plane wave --; and in the bare tweezer the conservative part −∂H points to the trap's centre from
+/// either side across the beam.
+#[test]
+fn model_force_probe_signs() {
+    let read = |name: &str, r: Vec3| -> (Vec3, f64, f64) {
+        let (scene, atom, tweezer, _) = setup(name);
+        let k_probe = scene.light().field.beams().iter().enumerate().filter(|(i, _)| *i != scene.light().trap_beam).map(|(_, b)| b.wave_number).fold(0.0, f64::max);
+        let (model, _) = Model::build(scene, atom, tweezer, ground(), None, 100.0, &|_, _, _| 10.0).expect("the model");
+        let node = model.point_node(r, [0.0; 3], 0.0, Making { lift: false, probes: true }).unwrap();
+        let (n, slots) = (node.dimension(), node.slots());
+        let probes = node.probes().expect("the probes");
+        // Tr(ρ·X) summed over the slots, X per slot n × n back to back.
+        let trace = |x: &[C64]| (0..slots).map(|k| (0..n).map(|g| x[k * n * n + g * n + g].re).sum::<f64>()).sum::<f64>() / n as f64;
+        let decay: Vec<C64> = (0..slots).flat_map(|k| node.decay(k).to_vec()).collect();
+        let force = std::array::from_fn(|a| trace(&probes.force[a]));
+        (force, trace(&decay), k_probe)
+    };
+    let (bare, rate0, _) = read("tweezer", [0.0; 3]);
+    let (with, rate1, k) = read("travelling", [0.0; 3]);
+    let push = with[0] - bare[0];
+    let want = k * (rate1 - rate0);
+    eprintln!("FORCE probe's push {push:.6e} against k·ΔR {want:.6e} (bare {bare:?}, with {with:?})");
+    assert!(push > 0.0, "the radiation pressure along +k (+x): {push:e}");
+    assert!((push - want).abs() <= 1e-6 * want.abs(), "the absorbed momentum k per scattered photon: {push:e} against {want:e}");
+    assert!(with[1].abs() <= 1e-12 * push && with[2].abs() <= 1e-12 * push, "along the beam: {with:?}");
+    for side in [1.0, -1.0] {
+        let (f, _, _) = read("tweezer", [0.0, 0.3 * side, 0.0]);
+        assert!(f[1] * side < 0.0, "towards the trap's centre: {f:?}");
+    }
 }

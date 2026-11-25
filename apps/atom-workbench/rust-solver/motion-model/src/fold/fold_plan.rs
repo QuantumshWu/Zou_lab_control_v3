@@ -398,13 +398,12 @@ impl FoldPlan {
     /// ω_e ≤ 0. Work: per member a Doppler shift.
     pub fn member_spread(&self, scene: &Scene, element: usize, kappa: &Vec3) -> f64 {
         let e = &self.jump_elements[element];
-        let w: Vec<f64> = e.keys.iter().map(|k| scene.doppler(k, kappa)).collect();
-        let mean = w.iter().sum::<f64>() / w.len().max(1) as f64;
+        let mean = e.keys.iter().map(|k| scene.doppler(k, kappa)).sum::<f64>() / e.keys.len().max(1) as f64;
         let omega = e.rest_frequency - mean;
         if !(omega > 0.0) {
             return f64::INFINITY;
         }
-        w.iter().map(|x| (x - mean).abs()).fold(0.0, f64::max) / omega
+        e.keys.iter().map(|k| (scene.doppler(k, kappa) - mean).abs()).fold(0.0, f64::max) / omega
     }
 
     /// E = Σ_tables rows·cols·r_w·r_z, the elements per order (§5.8); the unit leg's rank is 1.
