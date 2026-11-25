@@ -360,6 +360,22 @@ mod on_a_scene {
     }
 
     #[test]
+    fn the_sites_made_several_at_once_are_the_ones_made_one_by_one_bit_for_bit() {
+        let (reference, g) = models(SCENE, RUN);
+        let runs = runs(&g);
+        let replays = Replays { model: &g };
+        let paths = crate::select::draw(&runs, &g, &replays, WALKS, RUN, RUN, 0.0, 0.0).unwrap();
+        for (model, reference_like) in [(&reference, true), (&g, false)] {
+            let one = paths::Kept::walked_with_width(&paths, model, reference_like, 1).unwrap();
+            let four = paths::Kept::walked_with_width(&paths, model, reference_like, 4).unwrap();
+            let (a, _) = paths::combine(&paths, &[model], vec![one]).unwrap();
+            let (b, _) = paths::combine(&paths, &[model], vec![four]).unwrap();
+            assert_eq!(a.walks, b.walks, "bit for bit");
+            assert_eq!(a.models, b.models, "bit for bit");
+        }
+    }
+
+    #[test]
     fn a_kept_walk_on_more_paths_walks_only_the_new_ones() {
         let (reference, g) = models(SCENE, RUN);
         let runs = runs(&g);

@@ -472,7 +472,8 @@ fn merge(old: Scanned, new: Scanned, entry: &[(usize, Vec<C64>); VARIANTS], wind
 
 /// One model along one path (spec §9.2): P0–P3 and the windows' parts (P4 but the landings). Work: counted.
 fn run_one(paths: &Paths, path: &Path, model: &Model, reference: bool) -> Result<(PathModel, Work), String> {
-    let pw = walk_path(paths, path, model, reference)?;
+    // One job at a time on the pool (the probe): the pool's every thread its Sites' width.
+    let pw = walk_path(paths, path, model, reference, rayon::current_num_threads())?;
     finish(paths, path, model, &pw)
 }
 
@@ -494,7 +495,7 @@ pub(crate) struct PathWalk {
 /// same rule over the larger cuts, the majority), the whole sector once P holds every ground-like pair; bounded by
 /// their count. The densities first (`slow_set::left`: h halved by the caller where the h side holds the excursion,
 /// else P grown at that window), then the structure's accounts. Work: the rescans', in the scan's.
-fn settle(paths: &Paths, path: &Path, model: &Model, reference: bool, landing: &[usize], pw: &mut PathWalk) -> Result<(), String> {
+fn settle(paths: &Paths, path: &Path, model: &Model, reference: bool, landing: &[usize], pw: &mut PathWalk, width: usize) -> Result<(), String> {
     let base = paths.substeps.max(1);
     let inputs = &pw.inputs;
     let grows = |k: usize| majority_above(inputs, k).is_some();
@@ -522,7 +523,7 @@ fn settle(paths: &Paths, path: &Path, model: &Model, reference: bool, landing: &
             Some((id, e)) if e[V].0 > 0 => {
                 let e: [(usize, Vec<C64>); VARIANTS] = e.try_into().expect("one per variant");
                 let from = e[V].0;
-                let new = scan(paths, path, model, reference, k, whole, grows(k), base, from, Begin::Entry(e.clone()), landing, Some(old_k))?;
+                let new = scan(paths, path, model, reference, k, whole, grows(k), base, from, Begin::Entry(e.clone()), landing, Some(old_k), width)?;
                 let bridge = new.bridge.clone();
                 let mut s = merge(s, new, &e, id);
                 if let Some((hand, u_in)) = bridge {
@@ -536,7 +537,7 @@ fn settle(paths: &Paths, path: &Path, model: &Model, reference: bool, landing: &
                 s
             }
             _ => {
-                let new = scan(paths, path, model, reference, k, whole, grows(k), base, 0, Begin::Scout(path.ground.clone()), landing, None)?;
+                let new = scan(paths, path, model, reference, k, whole, grows(k), base, 0, Begin::Scout(path.ground.clone()), landing, None, width)?;
                 Scanned { work: s.work + new.work, ..new }
             }
         };
@@ -568,12 +569,12 @@ fn empty_scan() -> Scanned {
 }
 
 /// P0–P2 of one model along one path (spec §9.2). Work: counted, in the walk.
-fn walk_path(paths: &Paths, path: &Path, model: &Model, reference: bool) -> Result<PathWalk, String> {
-    walk_path_at(paths, path, model, reference, None)
+fn walk_path(paths: &Paths, path: &Path, model: &Model, reference: bool, width: usize) -> Result<PathWalk, String> {
+    walk_path_at(paths, path, model, reference, None, width)
 }
 
 /// `walk_path` from P0's majority, or from `cut` (a test's stand-in for a majority other than the path's own).
-fn walk_path_at(paths: &Paths, path: &Path, model: &Model, reference: bool, cut: Option<usize>) -> Result<PathWalk, String> {
+fn walk_path_at(paths: &Paths, path: &Path, model: &Model, reference: bool, cut: Option<usize>, width: usize) -> Result<PathWalk, String> {
     if path.nodes.is_empty() {
         return Err("a path without nodes".into());
     }
@@ -583,9 +584,9 @@ fn walk_path_at(paths: &Paths, path: &Path, model: &Model, reference: bool, cut:
         Some(k) => k,
         None => majority_above(&inputs, 0).ok_or("no cut at the path's nodes")?,
     };
-    let s = scan(paths, path, model, reference, k, false, majority_above(&inputs, k).is_some(), paths.substeps.max(1), 0, Begin::Scout(path.ground.clone()), &landing, None)?;
+    let s = scan(paths, path, model, reference, k, false, majority_above(&inputs, k).is_some(), paths.substeps.max(1), 0, Begin::Scout(path.ground.clone()), &landing, None, width)?;
     let mut pw = PathWalk { s, inputs, k, whole: false, coarse: false, nodes: path.nodes.len(), start: path.start, work };
-    settle(paths, path, model, reference, &landing, &mut pw)?;
+    settle(paths, path, model, reference, &landing, &mut pw, width)?;
     Ok(pw)
 }
 
@@ -597,15 +598,15 @@ fn walk_path_at(paths: &Paths, path: &Path, model: &Model, reference: bool, cut:
 /// station dropped and read again; then P2 over every window. Where a station is missing the path is walked whole
 /// again. Precondition: `path` the walked path extended along its walk. Work: the new nodes' and the stretches' again,
 /// counted (the latter in `again` too).
-fn extend_path(paths: &Paths, path: &Path, model: &Model, reference: bool, mut pw: PathWalk) -> Result<PathWalk, String> {
+fn extend_path(paths: &Paths, path: &Path, model: &Model, reference: bool, mut pw: PathWalk, width: usize) -> Result<PathWalk, String> {
     if path.nodes.len() <= pw.nodes {
         // Nothing new on this path (its walk ends here, or only the windows moved): P2 over the windows as they are now.
         let landing = marked(paths, path);
-        settle(paths, path, model, reference, &landing, &mut pw)?;
+        settle(paths, path, model, reference, &landing, &mut pw, width)?;
         return Ok(pw);
     }
     let Some(stations) = pw.s.stations.iter().cloned().collect::<Option<Vec<Station>>>() else {
-        return walk_path(paths, path, model, reference);
+        return walk_path(paths, path, model, reference, width);
     };
     let stations: [Station; VARIANTS] = stations.try_into().expect("one per variant");
     let landing = marked(paths, path);
@@ -636,7 +637,7 @@ fn extend_path(paths: &Paths, path: &Path, model: &Model, reference: bool, mut p
     });
     let grows = majority_above(&pw.inputs, pw.k).is_some();
     let start = old.start;
-    let new = scan(paths, path, model, reference, pw.k, pw.whole, grows, paths.substeps.max(1), from, Begin::Resume { stations, start, record }, &landing, None)?;
+    let new = scan(paths, path, model, reference, pw.k, pw.whole, grows, paths.substeps.max(1), from, Begin::Resume { stations, start, record }, &landing, None, width)?;
     let mut entries = old.entries;
     for (id, e) in new.entries {
         let held = entries.entry(id).or_insert_with(Default::default);
@@ -669,7 +670,7 @@ fn extend_path(paths: &Paths, path: &Path, model: &Model, reference: bool, mut p
         stations: new.stations,
     };
     pw.nodes = path.nodes.len();
-    settle(paths, path, model, reference, &landing, &mut pw)?;
+    settle(paths, path, model, reference, &landing, &mut pw, width)?;
     Ok(pw)
 }
 
@@ -826,8 +827,17 @@ impl Kept {
     /// The paths walked from P = `k` ground-like pairs instead of P0's majority (a test's stand-in for a majority
     /// that moves as the path grows), kept.
     pub(crate) fn walked_at(paths: &Paths, model: &Model, reference: bool, k: usize) -> Result<Kept, String> {
-        let per_path = paths.set.paths.iter().map(|p| Ok(((p.walk, p.late), walk_path_at(paths, p, model, reference, Some(k))?))).collect::<Result<Vec<_>, String>>()?;
+        let per_path = paths.set.paths.iter().map(|p| Ok(((p.walk, p.late), walk_path_at(paths, p, model, reference, Some(k), 1)?))).collect::<Result<Vec<_>, String>>()?;
         Ok(Kept { per_path })
+    }
+    /// The paths walked one after another, each path's Sites `width` at once (a test's handle on the block's width).
+    pub(crate) fn walked_with_width(paths: &Paths, model: &Model, reference: bool, width: usize) -> Result<ModelWalk, String> {
+        let mut per_path = Vec::new();
+        for p in &paths.set.paths {
+            let pw = walk_path(paths, p, model, reference, width)?;
+            per_path.push(finish(paths, p, model, &pw)?.0);
+        }
+        Ok(ModelWalk { per_path })
     }
     /// Whether some path asks h halved.
     pub(crate) fn coarse(&self) -> bool {
@@ -863,6 +873,9 @@ pub(crate) fn walk_kept_many(paths: &Paths, mut models: Vec<(&Model, bool, Optio
     }
     type Done = Result<(PathModel, PathWalk, Work), String>;
     let results: Vec<std::sync::Mutex<Option<Done>>> = (0..jobs.len()).map(|_| std::sync::Mutex::new(None)).collect();
+    // Each path's Sites made this many at once on the same pool: the threads the path jobs leave (spec 16 §9.7, the
+    // coordinator's ruling of 2026-11-25, round 17 supplement), one at least, taken again at every hand-out.
+    let width = rayon::current_num_threads().div_ceil(jobs.len().max(1)).max(1);
     rayon::scope_fifo(|scope| {
         for (slot, (m, pi, before)) in jobs.into_iter().enumerate() {
             let (model, reference) = (models[m].0, models[m].1);
@@ -872,8 +885,8 @@ pub(crate) fn walk_kept_many(paths: &Paths, mut models: Vec<(&Model, bool, Optio
                 let run = || -> Done {
                     let had = before.as_ref().filter(|b| b.start == path.start).map_or(Work::default(), |b| b.work + b.s.work);
                     let pw = match before.filter(|b| b.start == path.start) {
-                        Some(b) => extend_path(paths, path, model, reference, b)?,
-                        None => walk_path(paths, path, model, reference)?,
+                        Some(b) => extend_path(paths, path, model, reference, b, width)?,
+                        None => walk_path(paths, path, model, reference, width)?,
                     };
                     let (pm, w) = finish(paths, path, model, &pw)?;
                     // What this call added: the walk's growth and the sweeps (made again on every finish).
