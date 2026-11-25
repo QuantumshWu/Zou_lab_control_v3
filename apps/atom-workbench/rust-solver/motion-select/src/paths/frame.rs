@@ -79,6 +79,12 @@ pub(crate) struct Slow {
     pub lambda_ddot: Option<Mat>,
     /// The largest 𝒮 solve error at this node (`FoldErrors::solves`, spec §3.3).
     pub solve_error: f64,
+    /// The first map's check (spec §7.4; PLAN_FINAL l.364), read while the whole fold stands: per shown row its
+    /// functional on [0; X̃_{k+1} − X̃_k] (rows × s), and Λ_{k+1} − Λ_k (s × s), by `Fold::x_step`, `Fold::lambda_step`.
+    pub step_rows: Mat,
+    pub step_lambda: Mat,
+    /// τ_mem of this node's Λ (`memory`), whose 1/ν_min bounds the state term's span.
+    pub memory: f64,
 }
 
 /// A path node for one model: its base and its slow block, or the whole sector where unseparated (spec §5).
@@ -256,6 +262,32 @@ pub(crate) fn slow(base: &Base, k: usize) -> (Option<Slow>, Work) {
     work += w;
     let lambda_dot = sum(&a_p, &b);
     let solve_error = fold.errors.solves;
+    // The first map's check: the rows on [0; ΔX̃] and ΔΛ = Λ_{k+1} − Λ_k column by column.
+    let s_dim = p.len();
+    let rows = &base.functionals.rows;
+    let mut step_rows = Mat::zeros(rows.len(), s_dim);
+    let dx = fold.x_step();
+    for (r, f) in rows.iter().enumerate() {
+        for (qi, &place) in q.iter().enumerate() {
+            let fq = f[place];
+            for j in 0..s_dim {
+                step_rows[(r, j)] = step_rows[(r, j)].mul_add(fq, dx[(qi, j)]);
+            }
+        }
+    }
+    work += Work(motion_core::COMPLEX * (rows.len() * q.len() * s_dim) as f64);
+    let mut step_lambda = Mat::zeros(s_dim, s_dim);
+    for j in 0..s_dim {
+        let mut e = vec![C64::ZERO; s_dim];
+        e[j] = C64::ONE;
+        let (col, w) = fold.lambda_step(&e);
+        work += w;
+        for (i, v) in col.into_iter().enumerate() {
+            step_lambda[(i, j)] = v;
+        }
+    }
+    let (memory, w) = super::memory_of_generator(&fold.lambda);
+    work += w;
     let fold = Folded { x: fold.x.clone(), lambda: fold.lambda.clone(), errors: fold.errors, full: Some(fold) };
     let slow = Slow {
         p,
@@ -271,6 +303,9 @@ pub(crate) fn slow(base: &Base, k: usize) -> (Option<Slow>, Work) {
         lambda_dot,
         lambda_ddot: None,
         solve_error,
+        step_rows,
+        step_lambda,
+        memory,
     };
     (Some(slow), work)
 }

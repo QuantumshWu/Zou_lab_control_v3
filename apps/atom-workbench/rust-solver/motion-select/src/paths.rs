@@ -243,18 +243,8 @@ fn path_model(paths: &Paths, path: &Path, model: &Model, reference: bool) -> Res
             }
         }
         // e_fold's q̂: the map's relative k/k+1 change, the path's largest (spec §7.4).
-        let q_fold = frames
-            .iter()
-            .filter_map(|f| f.slow.as_ref())
-            .map(|s| {
-                let x = parts::max_abs(&s.fold.x);
-                if x > 0.0 {
-                    s.fold.errors.map / x
-                } else {
-                    0.0
-                }
-            })
-            .fold(0.0, f64::max);
+        // e_fold's q̂: the first map's ‖X̃₂ − X̃₁‖/‖X̃₁‖, the path's largest (spec §7.4).
+        let q_fold = frames.iter().filter_map(|f| f.slow.as_ref()).map(|s| s.fold.errors.q_hat).fold(0.0, f64::max);
         // The per-node check is taken node by node (an unseparated node takes the whole sector, spec §5), so the
         // stretch's check holds here. The booked e_ad and the start's e_fibre against their share, the rows' `share`
         // (PLAN_FINAL l.358 "它的记账不超过份额", l.389 "e_fibre 过份额时这条路径加大 P").
@@ -337,9 +327,15 @@ fn summarize(
         pm.rows_2h.push(window_rows(&w2.reads, path.start, win, 2));
         pm.rows_4h.push(window_rows(&w4.reads, path.start, win, 2));
         pm.rows_sub.push(window_rows(&ws.reads, path.start, win, 2));
-        // e_fold: the map's k/k+1 error carried to the rows, and the solves' error times a₁ (spec §3.3, §7.4).
+        // e_fold = |D_k|·max(1, q̂/(1 − q̂)) (spec §7.4), q̂ the window's largest first-map ratio; |D_k| by the first
+        // map's check on the node's own state (PLAN_FINAL l.364): the rows' instantaneous change on [0; ΔX̃ρ_P] plus
+        // |r·ΔΛρ_P|·min(t, 1/ν_min), t the time from the path's start, 1/ν_min the node's τ_mem; plus the solves'
+        // error times a₁ (§3.3).
         let a1 = rows.as_ref().map(|r| row_gap(&r[1], &r[0])).unwrap_or(0.0);
         let mut e_fold: f64 = 0.0;
+        let mut d_k: f64 = 0.0;
+        let mut q_hat: f64 = 0.0;
+        let mut solves: f64 = 0.0;
         let mut ww = WalkWindow { window: wi, ..WalkWindow::default() };
         let mut count = 0.0;
         for (k, &i) in main.visited.iter().enumerate() {
@@ -348,8 +344,21 @@ fn summarize(
                 continue;
             }
             if let Some(s) = &frames[i].slow {
-                let fq = frames[i].base.functionals.rows.iter().map(|f| parts::norm1(&parts::take(f, &s.q))).fold(0.0, f64::max);
-                e_fold = e_fold.max(s.fold.errors.map * fq * parts::norm1(&main.states[k]) + s.solve_error * a1);
+                let x = &main.states[k];
+                let fun = &frames[i].base.functionals;
+                let mut w0 = Work::default();
+                let tr = parts::dot(&parts::slow_functional(&fun.trace, &s.p, &s.q, &advance::graph(s, 0.0, false), &mut w0), x, &mut w0).re;
+                let (dl, _) = s.step_lambda.apply(x);
+                let (inst, _) = s.step_rows.apply(x);
+                let span = (rd.t - path.start).min(s.memory);
+                let z = advance::graph(s, 0.0, false);
+                for (r, f) in fun.rows.iter().enumerate() {
+                    let rs = parts::slow_functional(f, &s.p, &s.q, &z, &mut w0);
+                    let state = parts::dot(&rs, &dl, &mut w0).abs() * span;
+                    d_k = d_k.max((inst[r].abs() + state) / tr.abs());
+                }
+                q_hat = q_hat.max(s.fold.errors.q_hat);
+                solves = solves.max(s.solve_error);
             }
             ww.energy += sw.energy[k];
             for a in 0..3 {
@@ -368,6 +377,7 @@ fn summarize(
             }
             count += 1.0;
         }
+        e_fold = e_fold.max(if q_hat < 1.0 { d_k * (q_hat / (1.0 - q_hat)).max(1.0) } else { f64::INFINITY } + solves * a1);
         pm.e_fold.push(e_fold);
         if count > 0.0 {
             ww.energy /= count;
@@ -623,7 +633,7 @@ pub fn memory(fold: &Fold) -> (f64, Work) {
 }
 
 /// τ_mem of a slow generator Λ (s × s), `memory`'s body.
-fn memory_of_generator(lambda: &motion_core::Mat) -> (f64, Work) {
+pub(crate) fn memory_of_generator(lambda: &motion_core::Mat) -> (f64, Work) {
     let Ok((e, work)) = eig(lambda) else { return (f64::INFINITY, Work::default()) };
     let rates: Vec<f64> = e.values.iter().map(|l| -l.re).collect();
     let moduli: Vec<f64> = e.values.iter().map(|l| l.abs()).collect();

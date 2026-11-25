@@ -71,8 +71,3 @@ pub(crate) fn column(v: &[C64]) -> Mat {
 pub(crate) fn max_abs(m: &Mat) -> f64 {
     m.data.iter().map(|x| x.abs()).fold(0.0, f64::max)
 }
-
-/// ‖v‖₁. Work: per element 3 + `DIVISION`.
-pub(crate) fn norm1(v: &[C64]) -> f64 {
-    v.iter().map(|x| x.abs()).sum()
-}

@@ -158,3 +158,21 @@ fn memory_at_reads_the_node_frames_fold() {
     assert!(m.is_finite() && m > 0.0, "{m}");
     assert_eq!(m, want);
 }
+
+#[test]
+fn the_first_maps_check_is_read_while_the_fold_stands() {
+    // Per shown row its functional on [0; ΔX̃] and ΔΛ = Λ_{k+1} − Λ_k, as `Fold::lambda_step` gives them column by column.
+    let b = hand_base(0.0);
+    let (s, _) = slow(&b, b.order.len());
+    let s = s.unwrap();
+    let k = s.p.len();
+    assert_eq!((s.step_rows.rows, s.step_rows.cols), (b.functionals.rows.len(), k));
+    assert_eq!((s.step_lambda.rows, s.step_lambda.cols), (k, k));
+    let mut e = vec![C64::ZERO; k];
+    e[0] = C64::ONE;
+    let (col, _) = s.fold.full.as_ref().unwrap().lambda_step(&e);
+    for (i, v) in col.iter().enumerate() {
+        assert_eq!(*v, s.step_lambda[(i, 0)]);
+    }
+    assert!(s.memory > 0.0);
+}
