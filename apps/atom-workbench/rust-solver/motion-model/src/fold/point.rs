@@ -127,7 +127,7 @@ impl Point {
 #[cfg(test)]
 thread_local! {
     /// Per stage (N1–N2, N3, N4, N5, N6, N7) its time and work, the tests' profile.
-    pub(crate) static STAGES: std::cell::RefCell<[(f64, f64); 8]> = const { std::cell::RefCell::new([(0.0, 0.0); 8]) };
+    pub(crate) static STAGES: std::cell::RefCell<[(f64, f64); 12]> = const { std::cell::RefCell::new([(0.0, 0.0); 12]) };
 }
 #[cfg(test)]
 fn stage(k: usize, clock: &mut std::time::Instant, work: Work, last: &mut f64) {
@@ -213,7 +213,8 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
         let m = plan.families[s.amplitude_family as usize].members.max(1) as usize;
         let rw = s.leg_family.map_or(1, |w| plan.families[w as usize].rank as usize);
         let _ = m;
-        rw * rz
+        let _ = (m, rz);
+        rw
     };
     let wanted = |s: &SegmentShape| s.target != TableTarget::Lift || making.lift;
     for (si, s) in plan.segments.iter().enumerate() {
@@ -265,7 +266,9 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
             out.0.iter().zip(&out.1).map(|(&r, &i)| C64::new(r, i)).collect()
         };
         let s_hat = sandwich(&|i, j| blk.s[i * d + j]);
-        let g_hat: Vec<(usize, Vec<C64>)> = axes.iter().map(|&a| (a, sandwich(&|i, j| dg[i * d + j].1[a]))).collect();
+        // Only where ΔG reaches this block (its outside atoms' entries).
+        let block_axes: &[usize] = if cache.outside[xi].is_empty() { &[] } else { &axes };
+        let g_hat: Vec<(usize, Vec<C64>)> = block_axes.iter().map(|&a| (a, sandwich(&|i, j| dg[i * d + j].1[a]))).collect();
         work += Work(COMPLEX * (2 * d * d * d * (1 + g_hat.len())) as f64);
         stage(1, &mut clock, work, &mut last);
         // Λ_k′ = L_k′·V per leg sum on this block (the unit leg: V).
@@ -317,9 +320,9 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
             let offsets: Vec<f64> = (0..mm).map(|m| zf.member.iter().position(|&x| x as usize == m).map_or(0.0, |a| -zf.shifts[a])).collect();
             let tables = &cache.tables[zi][making.lift as usize];
             let psi: Vec<(C64, [C64; 3])> = buf.psi[z.family as usize].clone();
-            let nc = cols * rz; // the (a, k) columns
-            let ny = nc * mm; // the (a, k, m) columns
-            // Per column a: z_a, e_a, ∂ΔE_a.
+            // The prototype's columns (impl-n fold.rs l.1143–1225): one per (column a, member m), the member's amplitude
+            // x = Σ_k ψ_{k,m}·U_k[:, a] and its three gradients side by side; Ŵ = W·[x, ∂x] one product.
+            let nm = cols * mm; // the (a, m) columns
             let mut za = vec![0.0; cols];
             let mut ea = vec![0.0; cols];
             let mut dea = vec![[0.0; 3]; cols];
@@ -337,78 +340,90 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
                 ea[ai] = c1;
                 dea[ai] = dde.map(|x| x.re);
             }
-            // ŵ (d × nc) = W·U_k[:, a]; then y (d × ny) = D_m ∘ ŵ, and the denominators' inverses inv (d × (cols·mm)).
-            let mut inv = vec![C64::ZERO; d * cols * mm];
+            let mut inv = vec![C64::ZERO; d * nm];
+            let mut fr: Vec<(Vec<f64>, Vec<f64>)> = Vec::new();
+            let mut xr = vec![0.0; d * 4 * nm];
+            let mut xi_ = vec![0.0; d * 4 * nm];
+            for ai in 0..cols {
+                for m in 0..mm {
+                    for k in 0..rz {
+                        let (q, gq) = psi[k * mm + m];
+                        for i in 0..d {
+                            let u = z.basis[k][i * cols + ai];
+                            if u == C64::ZERO {
+                                continue;
+                            }
+                            let c = ai * mm + m;
+                            let v0 = q * u;
+                            xr[i * 4 * nm + c] += v0.re;
+                            xi_[i * 4 * nm + c] += v0.im;
+                            for a in 0..3 {
+                                let v1 = gq[a] * u;
+                                xr[i * 4 * nm + (1 + a) * nm + c] += v1.re;
+                                xi_[i * 4 * nm + (1 + a) * nm + c] += v1.im;
+                            }
+                        }
+                    }
+                }
+            }
+            let mut what = (vec![0.0; d * 4 * nm], vec![0.0; d * 4 * nm]);
+            cgemm(&w_soa, (&xr, &xi_), &mut what, d, d, 4 * nm);
+            // D per (a, m) and y = D ∘ ŵ.
+            let (mut yr, mut yim) = (vec![0.0; d * nm], vec![0.0; d * nm]);
             for ai in 0..cols {
                 for m in 0..mm {
                     let fm = offsets[m] + point.members[z.family as usize].get(m).copied().unwrap_or(0.0);
                     for i in 0..d {
-                        inv[i * cols * mm + ai * mm + m] = C64::ONE / (C64::real(za[ai] + fm) - lam[i]);
+                        let c = ai * mm + m;
+                        let dn = C64::ONE / (C64::real(za[ai] + fm) - lam[i]);
+                        inv[i * cols * mm + c] = dn;
+                        let y = C64::new(what.0[i * 4 * nm + c], what.1[i * 4 * nm + c]) * dn;
+                        yr[i * nm + c] = y.re;
+                        yim[i * nm + c] = y.im;
                     }
                 }
             }
-            let (mut yr, mut yim) = (vec![0.0; d * ny], vec![0.0; d * ny]);
-            for ai in 0..cols {
-                for k in 0..rz {
-                    for i in 0..d {
-                        let mut acc = C64::ZERO;
-                        for j in 0..d {
-                            let u = z.basis[k][j * cols + ai];
-                            if u != C64::ZERO {
-                                acc += wl[(i, j)] * u;
-                            }
-                        }
-                        for m in 0..mm {
-                            let y = acc * inv[i * cols * mm + ai * mm + m];
-                            yr[i * ny + (ai * rz + k) * mm + m] = y.re;
-                            yim[i * ny + (ai * rz + k) * mm + m] = y.im;
-                        }
-                    }
-                }
-            }
-            work += Work(COMPLEX * (nc * d * d + d * ny) as f64 + DIVISION * (d * cols * mm) as f64);
-            // Ŝ·y and Ĝ_i·y, one product each over every column.
-            let mut ps = (vec![0.0; d * ny], vec![0.0; d * ny]);
-            cgemm(&s_soa, (&yr, &yim), &mut ps, d, d, ny);
+            work += Work(COMPLEX * (rz * d * nm * 4 + 4 * nm * d * d + d * nm) as f64 + DIVISION * (d * nm) as f64);
+            stage(8, &mut clock, work, &mut last);
+            let mut ps = (vec![0.0; d * nm], vec![0.0; d * nm]);
+            cgemm(&s_soa, (&yr, &yim), &mut ps, d, d, nm);
             let mut pg: Vec<(usize, (Vec<f64>, Vec<f64>))> = Vec::with_capacity(g_soa.len());
             for (a, g) in &g_soa {
-                let mut out = (vec![0.0; d * ny], vec![0.0; d * ny]);
-                cgemm(g, (&yr, &yim), &mut out, d, d, ny);
+                let mut out = (vec![0.0; d * nm], vec![0.0; d * nm]);
+                cgemm(g, (&yr, &yim), &mut out, d, d, nm);
                 pg.push((*a, out));
             }
-            work += Work(COMPLEX * ((1 + g_soa.len()) * d * d * ny) as f64);
-            // YY (5 kinds × d × nc): Σ_m ψ·y; Σ_m ψ·D∘(Ŝy − e y); Σ_m (∂_iψ·y + ψ·D∘(Ĝ_i y − ∂_iΔE y)).
-            let mut yy: Vec<(Vec<f64>, Vec<f64>)> = (0..5).map(|_| (vec![0.0; d * nc], vec![0.0; d * nc])).collect();
+            work += Work(COMPLEX * ((1 + g_soa.len()) * d * d * nm) as f64);
+            stage(9, &mut clock, work, &mut last);
+            // YY (5 kinds × d × cols), summed over the members: y; D∘(Ŝy − e y); D∘(W∂_i x) + D∘(Ĝ_i y − ∂_iΔE y).
+            let mut yy: Vec<(Vec<f64>, Vec<f64>)> = (0..5).map(|_| (vec![0.0; d * cols], vec![0.0; d * cols])).collect();
             for i in 0..d {
                 for ai in 0..cols {
-                    for k in 0..rz {
-                        let c = ai * rz + k;
-                        let mut acc = [C64::ZERO; 5];
-                        for m in 0..mm {
-                            let col = c * mm + m;
-                            let at = i * ny + col;
-                            let y = C64::new(yr[at], yim[at]);
-                            let dn = inv[i * cols * mm + ai * mm + m];
-                            let (q, gq) = psi[k * mm + m];
-                            acc[0] += q * y;
-                            acc[1] += q * ((C64::new(ps.0[at], ps.1[at]) - y.scale(ea[ai])) * dn);
-                            for a in 0..3 {
-                                acc[2 + a] += gq[a] * y;
-                            }
-                            for (a, g) in &pg {
-                                acc[2 + a] += q * ((C64::new(g.0[at], g.1[at]) - y.scale(dea[ai][*a])) * dn);
-                            }
+                    let mut acc = [C64::ZERO; 5];
+                    for m in 0..mm {
+                        let c = ai * mm + m;
+                        let at = i * nm + c;
+                        let y = C64::new(yr[at], yim[at]);
+                        let dn = inv[i * cols * mm + c];
+                        acc[0] += y;
+                        acc[1] += (C64::new(ps.0[at], ps.1[at]) - y.scale(ea[ai])) * dn;
+                        for a in 0..3 {
+                            let w = i * 4 * nm + (1 + a) * nm + c;
+                            acc[2 + a] += C64::new(what.0[w], what.1[w]) * dn;
                         }
-                        for (kind, x) in acc.iter().enumerate() {
-                            yy[kind].0[i * nc + c] = x.re;
-                            yy[kind].1[i * nc + c] = x.im;
+                        for (a, g) in &pg {
+                            acc[2 + a] += (C64::new(g.0[at], g.1[at]) - y.scale(dea[ai][*a])) * dn;
                         }
+                    }
+                    for (kind, x) in acc.iter().enumerate() {
+                        yy[kind].0[i * cols + ai] = x.re;
+                        yy[kind].1[i * cols + ai] = x.im;
                     }
                 }
             }
-            work += Work(COMPLEX * (d * ny * (6 + 2 * pg.len())) as f64);
-            // F = Λ_k′·YY per table, all (a, k) columns and the five kinds at once.
-            let mut fr: Vec<(Vec<f64>, Vec<f64>)> = Vec::new();
+            work += Work(COMPLEX * (d * nm * (6 + 2 * pg.len())) as f64);
+            stage(10, &mut clock, work, &mut last);
+            // F = Λ_k′·YY per table, every column and the five kinds at once; the term is k′ alone (ψ is in F).
             for &ti in tables {
                 let t = &plan.tables[ti];
                 let seg = &plan.segments[t.segment as usize];
@@ -423,31 +438,30 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
                     fr.resize_with(5, || (Vec::new(), Vec::new()));
                     for (kind, out) in fr.iter_mut().enumerate() {
                         out.0.clear();
-                        out.0.resize(rows * nc, 0.0);
+                        out.0.resize(rows * cols, 0.0);
                         out.1.clear();
-                        out.1.resize(rows * nc, 0.0);
-                        cgemm(l, (&yy[kind].0, &yy[kind].1), out, rows, d, nc);
+                        out.1.resize(rows * cols, 0.0);
+                        cgemm(l, (&yy[kind].0, &yy[kind].1), out, rows, d, cols);
                     }
-                    work += Work(COMPLEX * (5 * rows * d * nc) as f64);
+                    work += Work(COMPLEX * (5 * rows * d * cols) as f64);
+                    let base = kp * 2 * padded;
                     for b in 0..rows {
                         for ai in 0..cols {
                             let e = t.offset as usize + b * cols + ai;
-                            for k in 0..rz {
-                                let base = (kp * rz + k) * 2 * padded;
-                                let at = b * nc + ai * rz + k;
-                                buf.f[si][base + e] = fr[0].0[at];
-                                buf.f[si][base + padded + e] = fr[0].1[at];
-                                buf.fs[si][base + e] = fr[1].0[at];
-                                buf.fs[si][base + padded + e] = fr[1].1[at];
-                                for a in 0..3 {
-                                    buf.fi[si][a][base + e] = fr[2 + a].0[at];
-                                    buf.fi[si][a][base + padded + e] = fr[2 + a].1[at];
-                                }
+                            let at = b * cols + ai;
+                            buf.f[si][base + e] = fr[0].0[at];
+                            buf.f[si][base + padded + e] = fr[0].1[at];
+                            buf.fs[si][base + e] = fr[1].0[at];
+                            buf.fs[si][base + padded + e] = fr[1].1[at];
+                            for a in 0..3 {
+                                buf.fi[si][a][base + e] = fr[2 + a].0[at];
+                                buf.fi[si][a][base + padded + e] = fr[2 + a].1[at];
                             }
                         }
                     }
                 }
             }
+            stage(11, &mut clock, work, &mut last);
         }
     }
     stage(3, &mut clock, work, &mut last);
@@ -468,8 +482,9 @@ pub fn point_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, 
                 Some(w) => buf.phi[w as usize][kp],
                 None => (C64::ONE, [C64::ZERO; 3]),
             };
-            for k in 0..rz {
-                buf.terms.push(Term { index: kp * rz + k, c: p, grad: gp });
+            {
+                let _ = rz;
+                buf.terms.push(Term { index: kp, c: p, grad: gp });
             }
         }
         let padded = s.padded as usize;

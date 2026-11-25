@@ -430,6 +430,7 @@ fn fold_point_pgc3d_time() {
         diff = diff.max((a[i] - b[i]).abs());
         size = size.max(b[i].abs());
     }
+    eprintln!("POINT avx2 {} fma {}", cfg!(target_feature = "avx2"), cfg!(target_feature = "fma"));
     eprintln!("POINT rest slot: max |new − old| {diff:.3e} of max |old| {size:.3e}");
     // The same with K's sideband blocks taken out (what the drop does on PGC3D).
     let mut blocks = crate::fold::FoldPlan::blocks(&atoms, &frame, &ground());
@@ -438,7 +439,7 @@ fn fold_point_pgc3d_time() {
     let q_layout = Arc::new(crate::structure::layout_of_plan(&q_plan, 8.0));
     let mut q_node = crate::node::flat::Node::template(&q_layout);
     let work = crate::fold::point_into(&q_plan, &scene, r, kappa, 0.0, making, &mut buf, &mut q_node).unwrap();
-    super::point::STAGES.with(|s| *s.borrow_mut() = [(0.0, 0.0); 8]);
+    super::point::STAGES.with(|s| *s.borrow_mut() = [(0.0, 0.0); 12]);
     let t = std::time::Instant::now();
     for _ in 0..reps {
         crate::fold::point_into(&q_plan, &scene, r, kappa, 0.0, making, &mut buf, &mut q_node).unwrap();
