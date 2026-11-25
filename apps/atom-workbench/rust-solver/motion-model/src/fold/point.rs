@@ -175,7 +175,7 @@ impl Point {
 #[cfg(test)]
 thread_local! {
     /// Per stage (N1–N2, N3, N4, N5, N6, N7) its time and work, the tests' profile.
-    pub(crate) static STAGES: std::cell::RefCell<[(f64, f64); 20]> = const { std::cell::RefCell::new([(0.0, 0.0); 20]) };
+    pub(crate) static STAGES: std::cell::RefCell<[(f64, f64); 24]> = const { std::cell::RefCell::new([(0.0, 0.0); 24]) };
 }
 #[cfg(test)]
 thread_local! {
@@ -802,6 +802,7 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
     // N8's sizes: the largest generator value and jump element before the decay.
     let most_h = node.elements[..sn2].iter().map(|z| z.norm_sqr()).fold(0.0, f64::max).sqrt();
     let most_l = node.jump.iter().map(|z| z.norm_sqr()).fold(0.0, f64::max).sqrt();
+    stage(20, &mut clock, work, &mut last);
     // The decay once: Σ L†L here, or where the run splits after the dressing (spec §6.2, `13_node.md` §8 D12).
     work += match split {
         Some(sp) if sp.split => {

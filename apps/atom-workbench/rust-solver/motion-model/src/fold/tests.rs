@@ -441,7 +441,7 @@ fn fold_point_pgc3d_time() {
     let road = if std::env::var("MFOLD_ROAD").as_deref() == Ok("table") { Some(&q_tables) } else { None };
     eprintln!("POINT road: {}", if road.is_some() { "table" } else { "whole" });
     let work = crate::fold::point_into(&q_plan, road, &scene, r, kappa, 0.0, making, None, &mut buf, &mut q_node).unwrap();
-    super::point::STAGES.with(|s| *s.borrow_mut() = [(0.0, 0.0); 20]);
+    super::point::STAGES.with(|s| *s.borrow_mut() = [(0.0, 0.0); 24]);
     let t = std::time::Instant::now();
     for _ in 0..reps {
         crate::fold::point_into(&q_plan, road, &scene, r, kappa, 0.0, making, None, &mut buf, &mut q_node).unwrap();
@@ -466,7 +466,7 @@ fn fold_point_pgc3d_time() {
         n5 += (tb.rows * tb.cols) as usize * rw * zf.rank as usize * zf.members as usize * d * 5;
     }
     eprintln!("POINT Q only N5 F products {:.3e}; families {:?}", n5 as f64, q_plan.families.iter().map(|f| (f.kind, f.atoms.len(), f.rank, f.members, f.sums.len())).collect::<Vec<_>>());
-    let names = ["N1-N2", "sandwich S^, G^_i", "Lambda = L V", "block tail", "N6 kernel", "N7 write + decay", "eig", "Delta G and set-up", "D and y", "S^y, G^_i y", "sum over members", "leg cgemm", "x build", "W [x, dx] cgemm", "sum_m |y_m|", "|Lambda| |y| (x_W)", "N8", "F copy", "per-z set-up", "s table read"];
+    let names = ["N1-N2", "sandwich S^, G^_i", "Lambda = L V", "block tail", "N6 kernel", "N7 write + decay", "eig", "Delta G and set-up", "D and y", "S^y, G^_i y", "sum over members", "leg cgemm", "x build", "W [x, dx] cgemm", "sum_m |y_m|", "|Lambda| |y| (x_W)", "N8", "F copy", "per-z set-up", "s table read", "directs, -theta, sizes"];
     super::point::STAGES.with(|s| for (k, (time, w)) in s.borrow().iter().enumerate().take(names.len()) { eprintln!("POINT stage {k:2} {:<22}: {:6.1} us, work {:.3e}", names[k], time * 1e6 / (reps + 200) as f64, w / (reps + 200) as f64); });
     // A digest of every number the node gives (FNV-1a over the bits): equal digests, equal nodes bit for bit.
     let mut digest = 0xcbf29ce484222325_u64;
