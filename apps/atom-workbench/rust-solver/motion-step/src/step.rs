@@ -488,35 +488,61 @@ impl Step {
                 let (bandwidth, w) = picture.envelope(&skip.z, hi - s_a, &mut amplitudes, &bound);
                 work += w.0;
                 let norm_a: f64 = x_a.iter().map(|c| c.norm_sqr()).sum();
-                // The law from `from` (its value `start` there) to u by its own panels, and the norm's guess.
-                let law_from = |from: f64, start: f64, u: f64| -> (f64, f64, Work) {
-                    let (panels, w0) = lay(from, u, tau, bandwidth, DEGREE, point_work);
+                // The law at u from the known point nearest it (spec §5; T.report l.133: each Newton round integrates
+                // only [u, u + δ]): its own panels over the piece between, oriented, the piece's points kept so that
+                // the chain from the stretch's start to the root is the sums' quadrature as well (`Known`).
+                let law_at = |knowns: &mut Vec<Known>, u: f64| -> (f64, f64, Work) {
+                    if let Some(k) = knowns.iter().position(|k| k.u == u) {
+                        let (law, mut c) = (knowns[k].law, 0.0);
+                        if knowns[k].x.is_none() {
+                            let (x, w) = picture.state_at(&skip, u);
+                            c += w.0;
+                            knowns[k].x = Some(x);
+                        }
+                        let x = knowns[k].x.as_ref().expect("taken");
+                        return (law, tau * hazard(x, u), Work(c + hazard_work));
+                    }
+                    let near = (0..knowns.len()).min_by(|&a, &b| (knowns[a].u - u).abs().total_cmp(&(knowns[b].u - u).abs())).expect("the stretch's start is known");
+                    let from = knowns[near].u;
+                    let (sign, lo, hi) = if u >= from { (1.0, from, u) } else { (-1.0, u, from) };
+                    let (panels, w0) = lay(lo, hi, tau, bandwidth, DEGREE, point_work);
                     if panels.count() as f64 * point_work > budget {
                         over.set(true);
                         return (f64::NEG_INFINITY, 1.0, w0);
                     }
                     let (points, w1) = panels.nodes();
-                    let mut value = start;
+                    let mut value = knowns[near].law;
                     let mut c = w0.0 + w1.0;
+                    let mut kept = Vec::with_capacity(points.len());
                     for (s, wt) in points {
                         let (x, w) = picture.state_at(&skip, s);
-                        value -= wt * tau * hazard(&x, s);
+                        value -= sign * wt * tau * hazard(&x, s);
                         c += w.0 + hazard_work;
+                        kept.push((s, sign * wt, x));
                     }
                     let (x, w) = picture.state_at(&skip, u);
-                    (value, tau * hazard(&x, u), Work(c + w.0 + hazard_work))
+                    let rate = tau * hazard(&x, u);
+                    knowns.push(Known { u, law: value, parent: near, points: kept, x: Some(x) });
+                    (value, rate, Work(c + w.0 + hazard_work))
                 };
+                // The state at the stretch's end, taken once: the norm's guess there and the next stretch's start.
+                let (x_hi, w) = picture.state_at(&skip, hi);
+                work += w.0 + ELEMENTARY;
+                let crossed = law_a + (x_hi.iter().map(|c| c.norm_sqr()).sum::<f64>() / norm_a).ln();
                 let log_norm = |u: f64| -> (f64, Work) {
+                    if u == hi {
+                        return (crossed, Work(0.0));
+                    }
                     let (x, w) = picture.state_at(&skip, u);
                     let norm: f64 = x.iter().map(|c| c.norm_sqr()).sum();
                     (law_a + (norm / norm_a).ln(), Work(w.0 + ELEMENTARY))
                 };
                 let law_start = law_a;
+                // The search's known points: the stretch's start; a crossed panel's end with its points (edge 1).
+                let mut knowns = vec![Known { u: s_a, law: law_a, parent: usize::MAX, points: Vec::new(), x: None }];
                 // The kick's sums and the law on panels (spec §5 "time first, then the points"): where the norm has
                 // not crossed the threshold by the stretch's end, one pass lays the panels, the law read at each
                 // panel's end (edge 1); a panel the law crosses in is not taken, its root found within it.
-                let (crossed, w) = log_norm(hi);
-                work += w.0;
                 let mut found = None;
                 let mut end = hi;
                 let _pq = crate::prof::section(crate::prof::Id::Panels);
@@ -551,6 +577,7 @@ impl Step {
                         let (mut part, w) = Sums::new(slots, nodes.len(), n);
                         work += w.0;
                         let mut law = law_a;
+                        let mut taken = Vec::new();
                         match &chosen {
                             None => {
                                 let m = points.len() / panels.ends.len();
@@ -561,6 +588,7 @@ impl Step {
                                     let (x, w) = picture.state_at(&skip, s);
                                     work += w.0 + part.add(wt * tau, &lag(s), &phases(s), &x).0 + hazard_work;
                                     law -= wt * tau * hazard(&x, s);
+                                    taken.push((s, wt, x));
                                 }
                                 k += m;
                             }
@@ -627,10 +655,14 @@ impl Step {
                             start = panel_end;
                             continue;
                         }
-                        // Edge 1: the root in this panel, by Newton back from its end.
-                        let (start, at) = (law_a, from);
+                        // Edge 1: the root in this panel, by Newton back from its end; the panel's end known with its
+                        // points (a flat panel's; a cut panel's are the groups', not the flat chain's).
+                        knowns[0] = Known { u: from, law: law_a, parent: usize::MAX, points: Vec::new(), x: None };
+                        if chosen.is_none() {
+                            knowns.push(Known { u: panel_end, law, parent: 0, points: taken, x: None });
+                        }
                         let _pj = crate::prof::section(crate::prof::Id::JumpSearch);
-                        let (root, w) = find(at, panel_end, log_threshold, &mut |u| law_from(at, start, u), &mut |_| (f64::NEG_INFINITY, Work(0.0)));
+                        let (root, w) = find(from, panel_end, log_threshold, &mut |u| law_at(&mut knowns, u), &mut |_| (f64::NEG_INFINITY, Work(0.0)));
                         drop(_pj);
                         work += w.0;
                         if over.get() {
@@ -642,7 +674,7 @@ impl Step {
                     }
                 } else {
                     let _pj = crate::prof::section(crate::prof::Id::JumpSearch);
-                    let (root, w) = find(s_a, hi, log_threshold, &mut |u| law_from(s_a, law_a, u), &mut |u| log_norm(u));
+                    let (root, w) = find(s_a, hi, log_threshold, &mut |u| law_at(&mut knowns, u), &mut |u| log_norm(u));
                     drop(_pj);
                     work += w.0;
                     if over.get() {
@@ -651,7 +683,23 @@ impl Step {
                     found = root;
                     end = root.map_or(hi, |j| j.u);
                 }
-                if from < end {
+                // The end's state: the stretch's own, or the known point's the search left there.
+                let mut x_end = (found.is_none() && end == hi).then(|| x_hi.clone());
+                let chain = (from < end).then(|| knowns.iter().rposition(|k| k.u == end)).flatten();
+                if let Some(last) = chain {
+                    // The chain from the end back to `from`: every piece's oriented points into the sums.
+                    let mut k = last;
+                    while k != usize::MAX {
+                        for (s, wt, x) in &knowns[k].points {
+                            work += sums.add(wt * tau, &lag(*s), &phases(*s), x).0;
+                        }
+                        k = knowns[k].parent;
+                    }
+                    law_a = knowns[last].law;
+                    if x_end.is_none() {
+                        x_end = knowns[last].x.take();
+                    }
+                } else if from < end {
                     let (panels, w) = lay(from, end, tau, bandwidth, DEGREE, point_work);
                     if work + panels.count() as f64 * point_work > budget {
                         return Err(past(work + w.0));
@@ -691,8 +739,14 @@ impl Step {
                     readings.push(Bystander { t: stops[next_stop], rows, psi, jumps: state.jumps, log_norm: law });
                     next_stop += 1;
                 }
-                let (x_end, w) = picture.state_at(&skip, end);
-                work += w.0;
+                let x_end = match x_end {
+                    Some(x) => x,
+                    None => {
+                        let (x, w) = picture.state_at(&skip, end);
+                        work += w.0;
+                        x
+                    }
+                };
                 if !x_end.iter().all(|c| c.re.is_finite() && c.im.is_finite()) {
                     return Err(refuse("the propagated state is not a number".into(), work));
                 }
@@ -834,6 +888,18 @@ fn deviation(nodes: &[&Node], tau: f64) -> (f64, f64) {
     (p * tau, t * tau)
 }
 
+
+/// A point the jump search knows the law at (spec §5): its step fraction, the law, the known point it was integrated
+/// from (`usize::MAX`: the stretch's start), the piece's points with their oriented weights and states, and the state
+/// at it where taken. The chain of parents from a point back to the start tiles [start, u] by oriented pieces, each
+/// to round-off, so the law and the sums read on it are the quadrature of the whole.
+struct Known {
+    u: f64,
+    law: f64,
+    parent: usize,
+    points: Vec<(f64, f64, Vec<C64>)>,
+    x: Option<Vec<C64>>,
+}
 
 /// A model node, timed under the `prof` feature.
 fn node_at(model: &Model, r: &Vec3, kappa: &Vec3, t: f64, making: Making) -> Result<NodeRef, String> {

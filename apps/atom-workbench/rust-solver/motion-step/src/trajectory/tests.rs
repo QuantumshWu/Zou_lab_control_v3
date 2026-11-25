@@ -91,6 +91,29 @@ fn state_at_is_the_direct_run_s_state_bit_for_bit() {
 }
 
 
+#[test]
+fn a_run_with_jumps_replays_bit_for_bit() {
+    // 14 §5, §9; judgement round 12: the jump search integrates the law piece by piece from its known points and the
+    // sums take the chain's points; a replay from a coarse lattice's checkpoint after several jumps is the fine run's
+    // state bit for bit (PGC 3D's all-ground model on point folds, 60 steps of 0.474 µs).
+    let request = native("PGC3D_1ms.json");
+    let atom = Arc::new(Atom::of(&request).unwrap().0);
+    let scene = Arc::new(Scene::of(&request, &atom).unwrap().0);
+    let tweezer = Arc::new(Tweezer::of(scene.clone(), atom.clone()).unwrap().0);
+    let (model, _) = Model::build(scene, atom, tweezer, Retained { states: (0..GROUND).collect() }, None, 30.0, &|_, _| 0.0).unwrap();
+    let tau = 0.4741346189956611;
+    let end = 60.0 * tau;
+    let coarse = Trajectory { start: Start { trajectory: 3, state: 4, r: [0.05, 0.0, 0.0], kappa: [1.0, -1.0, 0.5] }, seed: 1, lattice: 2.0 * tau, end, spacing: 16.0 * tau };
+    let fine = Trajectory { spacing: tau, ..coarse.clone() };
+    let (a, b) = (coarse.run(&model, tau, &[end], &Reads::default()), fine.run(&model, tau, &[end], &Reads::default()));
+    assert!(a.jumps >= 3, "{} jumps", a.jumps);
+    assert_eq!((a.jumps, &a.readings), (b.jumps, &b.readings));
+    let direct = b.checkpoints.iter().rev().find(|c| c.t() < end - 1e-9).expect("a checkpoint");
+    let (state, _) = coarse.state_at(&model, &a, direct.t()).unwrap();
+    assert!(state.jumps >= 3);
+    assert_eq!(&state, &direct.state);
+}
+
 /// A native request of the old engine's reference folder (`motion/refs/requests`), read as the old stepcost reads it.
 fn native(file: &str) -> motion_atom::Request {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../motion/refs/requests").join(file);
@@ -349,7 +372,7 @@ fn profile_pgc3d_step() {
         eprintln!("{what}: {} steps, {:.1} µs a step, fate {:?}", outcome.steps, s / outcome.steps as f64 * 1e6, outcome.fate);
         let mut table = crate::prof::take();
         table.sort_by(|a, b| b.1.total_cmp(&a.1));
-        for (name, secs, calls) in table.iter().take(8) {
+        for (name, secs, calls) in table.iter().take(20) {
             eprintln!("  {name:40} {:8.1} µs a step  {calls} calls", secs / outcome.steps as f64 * 1e6);
         }
         outcome
