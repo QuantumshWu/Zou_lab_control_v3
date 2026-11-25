@@ -15,7 +15,7 @@ use super::record::{record, Record};
 use super::site::{order_of, stride, substeps, Kind, Making, Site, V, VARIANTS};
 use motion_model::riccati::Rates;
 use motion_model::Node;
-use super::start::{enter, scout_on};
+use super::start::{enter, Target};
 use super::{Path, Paths};
 use crate::landing::Landing;
 use motion_core::{Mat, Vec3, Work, C64};
@@ -236,14 +236,18 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
                     match first {
                         Some(i) => {
                             let site = sites.get_mut(&i).expect("made");
-                            let (w, wk) = scout_on(site, ground);
-                            work += wk;
-                            let (x, e_fibre, wk) = enter(site, &w, true)?;
-                            work += wk;
-                            out.e_fibre = e_fibre;
+                            let mut ws = Vec::with_capacity(VARIANTS);
+                            for v in 0..VARIANTS {
+                                let (x, e_fibre, wk) = enter(site, Target::Ground(ground), order_of(v), v == V)?;
+                                work += wk;
+                                if v == V {
+                                    out.e_fibre = e_fibre;
+                                }
+                                ws.push(Walker { at: i, x, done: false });
+                            }
                             out.start = i;
                             t_start = nodes[i].0;
-                            walkers = Some((0..VARIANTS).map(|_| Walker { at: i, x: x.clone(), done: false }).collect());
+                            walkers = Some(ws);
                             arrive_all(&mut out, &sites, walkers.as_mut().expect("set"), path, paths, model, t_start, landing, &mut work)?;
                         }
                         None if stopped => {
@@ -269,7 +273,7 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
                             return Err("a rescan's entry beyond its first block".into());
                         }
                         let site = sites.get_mut(&i).expect("made");
-                        let (x, e_fibre, wk) = enter(site, &w, v == V)?;
+                        let (x, e_fibre, wk) = enter(site, Target::Full(&w), order_of(v), v == V)?;
                         work += wk;
                         if v == V {
                             out.e_fibre = e_fibre;
