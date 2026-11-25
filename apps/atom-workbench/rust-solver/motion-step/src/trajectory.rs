@@ -122,6 +122,10 @@ pub struct Outcome {
     /// relative error and the white-noise approximation's (ν/κ_F,min)², each summed over the steps times τ
     /// (`14_step.md` §7 step 7); zero on all-ground models. Reader: motion-solve's ledger, the optical item.
     pub fast_account: (f64, f64),
+    /// The least tweezer intensity share s ∈ [0, 1] over every node the trajectory walked (`Light::intensity_share` at
+    /// the nodes' places; +∞ with no step made). Reader: motion-solve, the low end of the tables it buys over the walked
+    /// range (`Plan::buy_over`).
+    pub least_intensity: f64,
 }
 
 /// One trajectory: its start, its streams and its Brownian lattice (spec §9).
@@ -155,6 +159,7 @@ struct Run<'m> {
     readings: Vec<Reading>,
     deviation: (f64, f64),
     fast_account: (f64, f64),
+    least_intensity: f64,
     work: f64,
     photons: (u64, f64),
     steps: u64,
@@ -263,6 +268,7 @@ impl<'m> Run<'m> {
                 self.work += stepped.work.0;
                 self.deviation = (self.deviation.0 + stepped.deviation.0, self.deviation.1 + stepped.deviation.1);
                 self.fast_account = (self.fast_account.0 + stepped.fast_account.0, self.fast_account.1 + stepped.fast_account.1);
+                self.least_intensity = self.least_intensity.min(stepped.least_intensity);
                 for k in &stepped.photons {
                     self.photons = (self.photons.0 + 1, self.photons.1 + k * k);
                 }
@@ -324,7 +330,7 @@ impl Trajectory {
                 (State { t: 0.0, r: self.start.r, kappa: self.start.kappa, psi, jumps: 0, log_norm: 0.0 }, (0, 0.0), 0)
             }
         };
-        Run { ctx, state, brownian, sums, readings: Vec::new(), deviation: (0.0, 0.0), fast_account: (0.0, 0.0), work: 0.0, photons, steps, rows: Vec::new(), states: Vec::new(), tau, next_stop: 0 }
+        Run { ctx, state, brownian, sums, readings: Vec::new(), deviation: (0.0, 0.0), fast_account: (0.0, 0.0), least_intensity: f64::INFINITY, work: 0.0, photons, steps, rows: Vec::new(), states: Vec::new(), tau, next_stop: 0 }
     }
 
     /// The run to the end at the constant step τ, reading at `stops` (spec §9). Precondition: τ inside the stability
@@ -380,6 +386,7 @@ impl Trajectory {
             jumps: run.photons.0,
             photon_k2: run.photons.1,
             fast_account: run.fast_account,
+            least_intensity: run.least_intensity,
         }
     }
 

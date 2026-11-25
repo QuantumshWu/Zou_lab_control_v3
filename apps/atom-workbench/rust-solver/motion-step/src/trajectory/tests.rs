@@ -207,3 +207,14 @@ fn every_stop_on_a_step_end_has_its_reading() {
     let times: Vec<f64> = outcome.readings.iter().map(|r| r.t).collect();
     assert_eq!(times, stops);
 }
+
+#[test]
+fn the_least_intensity_is_the_walked_nodes_least() {
+    let model = model("tweezer-beam");
+    let start = trajectory().start;
+    let outcome = trajectory().run(&model, 0.1, &[2.0], &Reads::default());
+    let (at_start, _) = model.scene().light().intensity_share(&start.r);
+    assert!(outcome.least_intensity > 0.0 && outcome.least_intensity <= 1.0, "{}", outcome.least_intensity);
+    // The first node is a half step from the start: the least is near the start's share or below it.
+    assert!(outcome.least_intensity <= at_start + 0.05, "{} {at_start}", outcome.least_intensity);
+}
