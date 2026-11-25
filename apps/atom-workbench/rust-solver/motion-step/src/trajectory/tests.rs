@@ -210,9 +210,10 @@ fn the_least_intensity_is_the_walked_nodes_least() {
     let start = trajectory().start;
     let outcome = trajectory().run(&model, 0.1, &[2.0], &Reads::default());
     let (at_start, _) = model.scene().light().intensity_share(&start.r);
-    assert!(outcome.least_intensity > 0.0 && outcome.least_intensity <= 1.0, "{}", outcome.least_intensity);
+    let least = outcome.walked.least_s;
+    assert!(least > 0.0 && least <= 1.0, "{least}");
     // The first node is a half step from the start: the least is near the start's share or below it.
-    assert!(outcome.least_intensity <= at_start + 0.05, "{} {at_start}", outcome.least_intensity);
+    assert!(least <= at_start + 0.05, "{least} {at_start}");
 }
 
 #[test]
@@ -249,6 +250,7 @@ fn the_walked_range_sums_every_node_s_momentum() {
     let model = model("tweezer-beam");
     let outcome = trajectory().run(&model, 0.1, &[2.0], &Reads::default());
     // An all-ground model: one node a step.
-    assert_eq!(outcome.walked_nodes, outcome.steps);
-    assert!(outcome.walked_k2.iter().all(|k| k.is_finite() && *k >= 0.0) && outcome.walked_k2.iter().sum::<f64>() > 0.0);
+    assert_eq!(outcome.walked.nodes, outcome.steps);
+    let k2 = outcome.walked.sum_k2;
+    assert!(k2.iter().all(|k| k.is_finite() && *k >= 0.0) && k2.iter().sum::<f64>() > 0.0);
 }

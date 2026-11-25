@@ -343,23 +343,30 @@ pub(crate) fn unseen_count() -> f64 {
 }
 
 /// The pilot on the chosen model (spec §3). Owner: "步长 τ、c"; judgement "步长". Precondition: `choice` the
-/// selection's; `scouted` the scout's readings (and, with P = G, its trajectories, reused where they are at the same
-/// step). Guarantee: τ the least W among the clearly read levels; c per look. Work: the pairs' trajectories, counted.
-pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &Scouted, choice: &Choice, outbox: &mut Outbox) -> Result<(Settled, Work), String> {
+/// selection's; `scouted` the scout's readings (and, with P = G -- `is_g`, `model` the bought G --, its trajectories
+/// that ran on this model, reused where they are at the same step). Guarantee: τ the least W among the clearly read levels; c per look. Work: the pairs' trajectories, counted.
+pub(crate) fn pilot(runner: &Runner, model: &Model, is_g: bool, ladder: &Ladder, scouted: &Scouted, choice: &Choice, outbox: &mut Outbox) -> Result<(Settled, Work), String> {
     let setup = runner.setup;
     let schedule = runner.schedule;
     let mut work = Work::default();
     // Runs already made on this model: (τ bits, number) -> run.
     let mut made: HashMap<(u64, u64), (Trajectory, Outcome)> = HashMap::new();
-    // The scout's runs are this model's only where it is the scout's own: the same P and no tables bought since.
-    if &scouted.p == model.retained() && model.tables().is_none() {
+    // With P = G (`is_g`, `model` the bought G): the top-ups ran on it and are its own; the scout's ran before the
+    // purchase, on the point fold, and are its own only where no tables were bought.
+    if is_g {
         let scouted_n = scouted.companions.len();
+        let scout_own = model.tables().is_none();
         for (i, run) in scouted.runs.iter().enumerate() {
-            let tau = if i < scouted_n { scouted.tau } else { scouted.tau_star };
-            made.insert((tau.to_bits(), run.0.start.trajectory), run.clone());
+            if i >= scouted_n {
+                made.insert((scouted.tau_star.to_bits(), run.0.start.trajectory), run.clone());
+            } else if scout_own {
+                made.insert((scouted.tau.to_bits(), run.0.start.trajectory), run.clone());
+            }
         }
-        for (run, o) in scouted.runs.iter().zip(&scouted.companions) {
-            made.insert(((2.0 * scouted.tau).to_bits(), run.0.start.trajectory), (run.0.clone(), o.clone()));
+        if scout_own {
+            for (run, o) in scouted.runs.iter().zip(&scouted.companions) {
+                made.insert(((2.0 * scouted.tau).to_bits(), run.0.start.trajectory), (run.0.clone(), o.clone()));
+            }
         }
     }
     let assembly = Assembly { method: "先导中".into(), ..Assembly::default() };

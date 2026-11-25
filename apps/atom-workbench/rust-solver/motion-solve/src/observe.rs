@@ -203,22 +203,6 @@ pub(crate) fn time_run(trajectory: &Trajectory, outcome: &Outcome) -> f64 {
     }
 }
 
-/// The root-mean-square κ per lab axis over the held readings of the runs (1/µm): the walked momenta of the tables'
-/// four sample points (`13_node.md` §2.3).
-pub(crate) fn rms_kappa<'a>(kappas: impl Iterator<Item = &'a Vec3>) -> Vec3 {
-    let (mut sum, mut n) = ([0.0; 3], 0usize);
-    for k in kappas {
-        for a in 0..3 {
-            sum[a] += k[a] * k[a];
-        }
-        n += 1;
-    }
-    if n == 0 {
-        return [0.0; 3];
-    }
-    sum.map(|s| (s / n as f64).sqrt())
-}
-
 /// The four sample points of the tables: the three components together, the four independent sign choices
 /// (`13_node.md` §2.3).
 pub(crate) fn samples(rms: Vec3) -> [Vec3; 4] {

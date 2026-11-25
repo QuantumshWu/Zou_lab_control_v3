@@ -35,7 +35,11 @@ use motion_step::{probe_step, Outcome, Probe, State, Trajectory};
 /// The walks of one set of runs: the model they ran on (their step is in their stored states) (spec intro).
 pub(crate) struct Replays<'a> {
     pub runner: &'a Runner<'a>,
+    /// The model the runs ran on; for the scout's walks the bought G, the top-ups' model.
     pub model: &'a Model,
+    /// For the scout's walks, G as it was before it bought its tables: the scout's own trajectories ran on it
+    /// (`18_solve.md` §2), so their replays take it to stay bit-equal.
+    pub before: Option<&'a Model>,
     pub ladder: &'a Ladder,
     /// The runs the walks are (the scout's, or the pilot's run level), whose states `first_rung_cost` prices from.
     pub runs: &'a [(Trajectory, Outcome)],
@@ -45,7 +49,7 @@ impl Walks for Replays<'_> {
     fn state_at(&self, run: &(Trajectory, Outcome), t: f64) -> Result<WalkState, String> {
         let (trajectory, outcome) = run;
         // Err after the trajectory's loss, unresolved stop or failure: a state there is held.
-        let (state, _) = trajectory.state_at(self.model, outcome, t)?;
+        let (state, _) = trajectory.state_at(self.ran_on(trajectory), outcome, t)?;
         Ok(WalkState { t: state.t, held: true, r: state.r, kappa: state.kappa, ground: ground_block(&state.psi)? })
     }
 
@@ -73,6 +77,15 @@ impl Walks for Replays<'_> {
 }
 
 impl Replays<'_> {
+    /// The model a run ran on: a scout trajectory's (`scout::scout_numbers`) G before its tables, where there is one;
+    /// else `model`.
+    fn ran_on(&self, trajectory: &Trajectory) -> &Model {
+        match self.before {
+            Some(before) if scout_numbers().contains(&trajectory.start.trajectory) => before,
+            _ => self.model,
+        }
+    }
+
     /// A candidate's work a µs at the ladder's first rung and the share of the walked states no step is taken from
     /// (the prototype's `priced_with`, solve.rs l.2733), against the cap `cap` (work a µs; ∞ for none): every walked
     /// state weighed by the time it stands for; a state's price its stretch's work over the length it covered plus its
@@ -88,7 +101,7 @@ impl Replays<'_> {
         use rayon::prelude::*;
         let tau = self.ladder.rungs[self.ladder.first];
         let own = candidate.retained() == self.model.retained();
-        let states = self.runner.walked_states(self.model, self.runs)?;
+        let states = self.runner.walked_states(self.before.unwrap_or(self.model), self.runs)?;
         let dwell: f64 = states.iter().map(|(_, _, w)| w).sum();
         if !(dwell > 0.0) {
             return Err(format!("no walked state to price the candidate of {} states at {tau} µs", candidate.retained().states.len()));
