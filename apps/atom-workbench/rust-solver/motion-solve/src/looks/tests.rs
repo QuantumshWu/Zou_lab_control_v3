@@ -27,10 +27,10 @@ fn two_sided_tail_at_two_sigma() {
 }
 
 #[test]
-fn model_error_adds_e_path_and_reads_zero_where_none() {
+fn model_error_adds_e_path_and_reads_none_where_unmeasured() {
     let e = ModelErrors { t: 1.0, entries: vec![(Quantity::Loss, 0.01, 0.002)] };
-    assert!((model_error(&e, Quantity::Loss) - 0.012).abs() < 1e-15);
-    assert_eq!(model_error(&e, Quantity::Temperature), 0.0);
+    assert!((model_error(&e, Quantity::Loss).unwrap() - 0.012).abs() < 1e-15);
+    assert_eq!(model_error(&e, Quantity::Temperature), None, "not measured, not zero");
 }
 
 #[test]
@@ -56,7 +56,9 @@ fn quantities_list_rows_loss_and_motion_with_their_targets() {
     assert_eq!(push.2, (TEMPERATURE_TARGET * 3.0_f64).max(0.05 / 2.0));
     let velocity = q.iter().find(|x| x.0 == Quantity::Velocity(0)).unwrap();
     assert_eq!(velocity.2, 0.05);
-    assert_eq!(probabilities(&o).len(), 3);
+    let a = analysis_quantities(&o, &scales);
+    assert_eq!(a.len(), 4);
+    assert_eq!(a[3].0, Quantity::Temperature);
 }
 
 #[test]

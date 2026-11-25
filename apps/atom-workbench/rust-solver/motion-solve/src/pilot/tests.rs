@@ -59,3 +59,25 @@ fn unseen_count_is_the_least_n_within_the_target() {
     assert!(unseen(0, n as u64, CONFIDENCE) <= POPULATION_TARGET);
     assert!(unseen(0, n as u64 - 1, CONFIDENCE) > POPULATION_TARGET);
 }
+
+#[test]
+fn an_analysis_time_reads_the_loss_the_rows_and_each_axis_t() {
+    let e = |value| Estimate { value, se: Some(0.01), groups: 4 };
+    let o = Outputs {
+        t: 1.0,
+        loss: e(0.1),
+        rows: vec![e(0.5), e(0.4)],
+        temperature: [Some(e(10.0)), None, Some(e(12.0))],
+        temperature_total: None,
+        velocity: [None; 3],
+        push: [None; 3],
+        occupation: [None; 3],
+        path: [None; 3],
+        uncounted: 0.0,
+    };
+    let a = analysed(&o);
+    assert_eq!(a.len(), 1 + 2 + 3);
+    assert_eq!(a[0].unwrap().value, 0.1);
+    assert_eq!(a[3].unwrap().value, 10.0);
+    assert!(a[4].is_none());
+}

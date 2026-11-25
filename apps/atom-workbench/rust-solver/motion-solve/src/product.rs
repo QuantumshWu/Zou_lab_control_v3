@@ -10,9 +10,9 @@
 //! - **Stop**: every quantity under a target within it; or `MOST_TRAJECTORIES`. A look with A² + c² ≥ ε², which no
 //!   trajectory count lowers, is not chased; the ledger flags it.
 
-use crate::looks::{evidence, model_error, probabilities, quantities, two_sided_tail, Scales, Strict};
+use crate::looks::{analysis_quantities, evidence, kind, model_error, quantities, two_sided_tail, Scales, Strict, UNMEASURED};
 use crate::messages::{Outbox, Stage};
-use crate::observe::{from_reading, group_of, outputs, photon_k2, time_run, Schedule};
+use crate::observe::{outputs, photon_k2, Schedule};
 use crate::pilot::{unseen_count, Settled};
 use crate::result::{assemble, Assembly};
 use crate::runs::{numbers_of_groups, Runner};
@@ -21,8 +21,8 @@ use motion_core::units::{GROUP, MOST_TRAJECTORIES};
 use motion_core::Work;
 use motion_model::Model;
 use motion_select::Choice;
-use motion_stats::{estimate, Account, Item, Ledger, Look, Observation, Outputs, Quantity, Status, Verdict};
-use motion_step::{Fate, Outcome, Trajectory};
+use motion_stats::{estimate, Account, Item, Ledger, Look, Observation, Outputs, Quantity, Verdict};
+use motion_step::{Outcome, Trajectory};
 use std::time::Instant;
 
 /// The product's trajectories and its ledger (skeleton-added).
@@ -59,7 +59,8 @@ fn step_of(list: Option<&Vec<(Quantity, f64)>>, q: Quantity) -> f64 {
 }
 
 /// The ledger of the outputs (and the analysis times' outputs) and every look's need of trajectories (spec §4,
-/// `15_stats.md` §6). Work: none counted beyond the estimates already paid for.
+/// `15_stats.md` §6). A quantity whose model error the selection did not measure is flagged `UNMEASURED`, never
+/// booked as zero. Work: none counted beyond the estimates already paid for.
 pub(crate) fn ledger(
     schedule: &Schedule,
     accounting: &Accounting,
@@ -103,17 +104,23 @@ pub(crate) fn ledger(
     for (i, o) in analysis.iter().enumerate() {
         let k = schedule.times.partition_point(|&t| t < o.t).min(schedule.times.len() - 1);
         let strict = Strict { uncounted: o.uncounted, dropped: dropped.distance(o.t), deviation, rate, kinetic };
-        for (q, e, target) in probabilities(o) {
+        let path = o.path.map(|p| p.unwrap_or(0.0));
+        for (q, e, target) in analysis_quantities(o, &scales) {
             let step = step_of(accounting.settled.and_then(|s| s.analysis_errors.get(i)), q);
-            pending.push(Pending { output: k, t: o.t, quantity: q, estimate: e, target, strict: strict.bound(q, e.value, 0.0, [0.0; 3], [0.0; 3]), step });
+            pending.push(Pending { output: k, t: o.t, quantity: q, estimate: e, target, strict: strict.bound(q, e.value, 0.0, [0.0; 3], path), step });
         }
     }
     let m = pending.len();
     let tail = two_sided_tail();
     let mut looks = Vec::with_capacity(m);
     let mut needs = vec![unseen_count()];
+    let mut unmeasured: Vec<&'static str> = Vec::new();
     for p in pending {
-        let a = accounting.choice.map_or(0.0, |c| model_error(&c.at(p.t), p.quantity)) + p.strict;
+        let measured = accounting.choice.and_then(|c| model_error(&c.at(p.t), p.quantity));
+        if measured.is_none() && !unmeasured.contains(&kind(p.quantity)) {
+            unmeasured.push(kind(p.quantity));
+        }
+        let a = measured.unwrap_or(0.0) + p.strict;
         let s = p.estimate.interval(tail, m).unwrap_or(f64::INFINITY);
         let room = p.target * p.target - a * a - p.step * p.step;
         if room > 0.0 && s.is_finite() {
@@ -128,6 +135,15 @@ pub(crate) fn ledger(
     }
     let mut ledger = Ledger::new(looks);
     ledger.items = items(ledger.looks());
+    if !unmeasured.is_empty() {
+        // The quantities whose model error the selection did not measure (before the selection, every one): flagged,
+        // their accounts without it (`18_solve.md` §7; the old engine's # The model).
+        let flag = format!("{UNMEASURED}：{}（账里不含它们的模型误差）", unmeasured.join("、"));
+        ledger.flagged = Some(match ledger.flagged.take() {
+            Some(f) => format!("{f}；{flag}"),
+            None => flag,
+        });
+    }
     (ledger, needs)
 }
 
@@ -160,23 +176,14 @@ fn slope(outputs: &[Outputs], k: usize, q: Quantity) -> f64 {
     most
 }
 
-/// The observations of a run at the analysis times, replayed from its stored states (spec intro).
+/// The observations of a run at the analysis times, replayed from its stored states (`Runner::observe_at`).
 pub(crate) fn analysis_observations(runner: &Runner, model: &Model, tau: f64, run: &(Trajectory, Outcome), times: &[f64], work: &mut Work) -> Vec<Observation> {
-    let group = group_of(run.0.start.trajectory);
     times
         .iter()
         .map(|&t| {
-            let none = |status| Observation { group, status, rows: vec![], r: [0.0; 3], kappa: [0.0; 3], windows: [None, None, None] };
-            if time_run(&run.0, &run.1) < t {
-                return none(if matches!(run.1.fate, Fate::Lost { .. }) { Status::Lost } else { Status::Uncounted });
-            }
-            match runner.replay(model, tau, run, t) {
-                Some((reading, w)) => {
-                    *work += w;
-                    from_reading(&reading, group)
-                }
-                None => none(Status::Uncounted),
-            }
+            let (o, w) = runner.observe_at(model, tau, run, t);
+            *work += w;
+            o
         })
         .collect()
 }
