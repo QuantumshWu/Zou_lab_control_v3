@@ -15,8 +15,8 @@
 //!   it stands for), each moved onto the candidate's P -- its place, momentum, time, jumps and survival law kept, its
 //!   internal state the ground state of its largest population -- and stepped once at the ladder's first rung
 //!   (`motion_step::probe_step`: the refused attempts' and the loss check's work in, the length the stretch covered);
-//!   a state's price its work over that length plus its jump power, the price the states' weighted mean. A state no
-//!   step is taken from is left out of the mean.
+//!   a state's price its work over that length plus its jump power, the price the states' weighted mean; a state no
+//!   step is taken from priced zero, its weight the share returned beside the price (`Replays::price`).
 //! - **The floors**: T_sc from the scout's photons (`Outcome::photon_k2`/`jumps`) and the reported trap
 //!   (`looks::Scales`); the shortest temperature window's half width, π over the fastest lab-axis frequency.
 
@@ -68,34 +68,44 @@ impl Walks for Replays<'_> {
     }
 
     fn first_rung_cost(&mut self, candidate: &Model) -> Result<(f64, Work), String> {
+        // The share no step is taken from goes with the price once the trait carries it (sent to the selection).
+        self.price(candidate).map(|(price, _, work)| (price, work))
+    }
+}
+
+impl Replays<'_> {
+    /// A candidate's work a µs at the ladder's first rung and the share of the walked states no step is taken from
+    /// (the prototype's `priced_with`, solve.rs l.2733): every walked state weighed by the time it stands for; a state's
+    /// price its stretch's work over the length it covered plus its jump power, a state no step is taken from priced
+    /// zero and counted in the share (its trajectory stops there, unresolved, and works nothing on; the candidate's
+    /// account books the share whole). Err where no state is walked. Work: the probes' counted work.
+    pub fn price(&self, candidate: &Model) -> Result<(f64, f64, Work), String> {
         let tau = self.ladder.rungs[self.ladder.first];
         let own = candidate.retained() == self.model.retained();
         let states = self.runner.walked_states(self.model, self.runs)?;
-        let mut work = Work::default();
-        let priced: Vec<Option<(f64, f64, Work)>> = states
+        let priced: Vec<Option<(f64, Work)>> = states
             .iter()
-            .map(|(trajectory, state, weight)| {
+            .map(|(trajectory, state, _)| {
                 let from = if own { state.clone() } else { onto(candidate, state)? };
                 let (length, w, jumping) = probe_step(candidate, &from, tau, self.runner.seed, *trajectory, self.runner.lattice).ok()?;
-                Some((w.0 / length + jumping, *weight, w))
+                (length > 0.0).then(|| (w.0 / length + jumping, w))
             })
             .collect();
-        let (mut sum, mut weights, mut refused) = (0.0, 0.0, 0.0);
+        let (mut sum, mut weights, mut refused, mut work) = (0.0, 0.0, 0.0, Work::default());
         for (p, (_, _, weight)) in priced.iter().zip(&states) {
+            weights += weight;
             match p {
-                Some((price, w, counted)) => {
-                    sum += price * w;
-                    weights += w;
+                Some((price, counted)) => {
+                    sum += price * weight;
                     work += *counted;
                 }
                 None => refused += weight,
             }
         }
         if !(weights > 0.0) {
-            return Err(format!("no walked state takes a step of {tau} µs on the candidate of {} states", candidate.retained().states.len()));
+            return Err(format!("no walked state to price the candidate of {} states at {tau} µs", candidate.retained().states.len()));
         }
-        let _ = refused; // The share no step is taken from: the trait carries none yet (see the run's status).
-        Ok((sum / weights, work))
+        Ok((sum / weights, refused / weights, work))
     }
 }
 
