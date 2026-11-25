@@ -101,15 +101,23 @@ pub(crate) fn blocks_of(atoms: &Atoms, frame: &Frame, p: &Retained) -> Blocks {
 }
 
 /// The span of a set of vectors (§5.7): Gram–Schmidt (two passes, Frobenius) in the order of ‖v_a‖·b_a descending,
-/// a residual kept as a new direction where ‖r‖·b_a > n·u·top, its share dropped otherwise. Returns the orthonormal
-/// basis, every vector's coordinates on it and the dropped share Σ‖r‖·b_a/top. Work: n²·length `COMPLEX`.
-pub(crate) fn span(vectors: &[Vec<C64>], bounds: &[f64], top: f64) -> (Vec<Vec<C64>>, Vec<Vec<C64>>, f64, Work) {
+/// a residual kept as a new direction where ‖r‖·b_a > n·u·top, or, given the gradients' bounds g_a and their top
+/// (`gradient`), where ‖r‖·g_a > n·u·top_g; its share dropped otherwise, the larger of Σ‖r‖·b_a/top and
+/// Σ‖r‖·g_a/top_g (the values' and the gradients' alike, §5.9). Returns the orthonormal basis, every vector's
+/// coordinates on it and the dropped share. Work: n²·length `COMPLEX`.
+pub(crate) fn span(vectors: &[Vec<C64>], bounds: &[f64], top: f64, gradient: Option<(&[f64], f64)>) -> (Vec<Vec<C64>>, Vec<Vec<C64>>, f64, Work) {
     let n = vectors.len();
     let len = vectors.first().map_or(0, Vec::len);
     let norm = |v: &[C64]| v.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by(|&a, &b| (norm(&vectors[b]) * bounds[b]).total_cmp(&(norm(&vectors[a]) * bounds[a])).then(a.cmp(&b)));
     let tolerance = n as f64 * UNIT_ROUNDOFF * top;
+    let (gbounds, top_g) = match gradient {
+        Some((g, t)) => (g, t),
+        None => (bounds, 0.0),
+    };
+    let tolerance_g = n as f64 * UNIT_ROUNDOFF * top_g;
+    let mut dropped_g = 0.0;
     let mut basis: Vec<Vec<C64>> = Vec::new();
     let mut dropped = 0.0;
     for &a in &order {
@@ -123,13 +131,20 @@ pub(crate) fn span(vectors: &[Vec<C64>], bounds: &[f64], top: f64) -> (Vec<Vec<C
             }
         }
         let rn = norm(&r);
-        if rn * bounds[a] > tolerance && rn > 0.0 {
+        let kept = rn * bounds[a] > tolerance || (top_g > 0.0 && rn * gbounds[a] > tolerance_g);
+        if kept && rn > 0.0 {
             let inv = 1.0 / rn;
             basis.push(r.into_iter().map(|z| z.scale(inv)).collect());
-        } else if top > 0.0 {
-            dropped += rn * bounds[a] / top;
+        } else {
+            if top > 0.0 {
+                dropped += rn * bounds[a] / top;
+            }
+            if top_g > 0.0 {
+                dropped_g += rn * gbounds[a] / top_g;
+            }
         }
     }
+    let dropped = f64::max(dropped, dropped_g);
     let coords: Vec<Vec<C64>> = vectors.iter().map(|v| basis.iter().map(|u| u.iter().zip(v).map(|(x, y)| x.conj() * *y).fold(C64::ZERO, |s, z| s + z)).collect()).collect();
     let work = Work(COMPLEX * (3 * n * n.max(1) * len) as f64);
     (basis, coords, dropped, work)
@@ -173,7 +188,7 @@ type ComponentKey = ([i64; 2], u8, usize);
 
 /// B8 (§5.6–§5.9). Precondition: `blocks` from B6 for the same atoms and frame. Guarantee: only slow pairs; every
 /// table's element has its node target; the families' span truncated at rounding with the share in `dropped`.
-pub(crate) fn draft_of(scene: &Scene, atoms: Arc<Atoms>, frame: &Frame, blocks: Blocks, _reach: &Reach) -> (FoldPlan, Work) {
+pub(crate) fn draft_of(scene: &Scene, atoms: Arc<Atoms>, frame: &Frame, blocks: Blocks, reach: &Reach) -> (FoldPlan, Work) {
     let mut work = Work::default();
     let d = dense(&atoms);
     let at = |a: usize, i: usize, j: usize| d[a][i * STATES + j];
@@ -197,6 +212,19 @@ pub(crate) fn draft_of(scene: &Scene, atoms: Arc<Atoms>, frame: &Frame, blocks: 
     let bound_of = |a: usize| -> f64 {
         let t = &atoms.atoms[a];
         t.scale.abs() * atoms.rest[t.factor as usize].abs().max(1.0)
+    };
+    // An atom's factor's gradient over its modulus bound, over the reach (1/µm; the kinematics' bounds, as the
+    // residuals read them): a beam's amplitude its own, a product the sum of its beams', the tweezer's intensity 2·g_tw.
+    let kinematics = crate::tables::Kinematics::of(scene, reach.kappa_escape);
+    let gradient_of = |a: usize| -> f64 {
+        use super::Factor;
+        match atoms.factor_kinds[atoms.atoms[a].factor as usize] {
+            Factor::One => 0.0,
+            Factor::Intensity => kinematics.intensity_gradient(),
+            Factor::Amplitude(l) | Factor::Conjugate(l) => kinematics.beam_gradient(l as usize),
+            Factor::Product(l, m) => kinematics.product_gradient(&[l as usize, m as usize]),
+            Factor::Tweezer => kinematics.beam_gradient(kinematics.tweezer),
+        }
     };
     // ---- sums (§5.6)
     type SumKey = (u32, [i64; 2], Vec<i32>, [i64; 2], Option<u8>);
@@ -317,7 +345,7 @@ pub(crate) fn draft_of(scene: &Scene, atoms: Arc<Atoms>, frame: &Frame, blocks: 
             FamilyKind::Amplitude => fam.sums.iter().map(|&s| z_top * amplitudes[s as usize].gap_one).fold(f64::INFINITY, f64::min),
             FamilyKind::Leg => w_top,
         };
-        let (basis, coords, drop_f, w) = span(&vectors, &bounds, top);
+        let (basis, coords, drop_f, w) = span(&vectors, &bounds, top, None);
         work += w;
         dropped = dropped.max(drop_f);
         let rank = basis.len();
@@ -500,7 +528,10 @@ pub(crate) fn draft_of(scene: &Scene, atoms: Arc<Atoms>, frame: &Frame, blocks: 
             .collect();
         let bounds: Vec<f64> = list.iter().map(|&a| bound_of(a)).collect();
         let top = vectors.iter().zip(&bounds).map(|(v, b)| fro(v) * b).fold(0.0, f64::max);
-        let (basis, coords, drop_d, w) = span(&vectors, &bounds, top);
+        // The gradients' bounds alike: the node writes Σ_a ∇x_a·v_a with the same coordinates (§5.9).
+        let gbounds: Vec<f64> = list.iter().map(|&a| bound_of(a) * gradient_of(a)).collect();
+        let top_g = vectors.iter().zip(&gbounds).map(|(v, g)| fro(v) * g).fold(0.0, f64::max);
+        let (basis, coords, drop_d, w) = span(&vectors, &bounds, top, Some((&gbounds, top_g)));
         work += w;
         dropped = dropped.max(drop_d);
         let target = if matches!(l, Landing::H(_)) { TableTarget::Generator } else { TableTarget::Jump };
