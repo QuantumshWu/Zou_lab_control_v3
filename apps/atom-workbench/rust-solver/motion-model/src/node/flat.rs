@@ -304,6 +304,70 @@ impl Node {
         }
         (out, Work(COMPLEX * (3 * entries + 18 * n * pairs) as f64))
     }
+    /// The force on a state, Re⟨x|F_tot,a|x⟩/‖x‖² per lab axis (`Probes::force` composed at the slots' phases `phases`
+    /// and read on x, the same sign), without the probes: −Σ_k e_k⟨x|∂_aH_k|x⟩, and per decay pair with a slot
+    /// −(i/2)·e_slot·Σ_b (conj(ℓ_l x)_b (∂_aℓ_r x)_b − conj(∂_aℓ_l x)_b (ℓ_r x)_b) -- the probes' sum in another order
+    /// (equal to rounding). The node need not be made with the probes. Work: 3S·n² + 4 per entry, 6n per pair, `COMPLEX`.
+    pub fn force_moment(&self, phases: &[C64], x: &[C64]) -> ([f64; 3], Work) {
+        let n = self.layout.n;
+        let slots = self.slots();
+        let sn2 = slots * n * n;
+        let norm: f64 = x.iter().map(|c| c.norm_sqr()).sum();
+        let mut f = [C64::ZERO; 3];
+        // The conservative part: −Σ_k e_k⟨x|∂_aH_k|x⟩.
+        for a in 0..3 {
+            for (k, ph) in phases.iter().enumerate().take(slots) {
+                let g = &self.elements[(1 + a) * sn2 + k * n * n..(1 + a) * sn2 + (k + 1) * n * n];
+                let mut sum = C64::ZERO;
+                for i in 0..n {
+                    let mut row = C64::ZERO;
+                    for j in 0..n {
+                        row += g[i * n + j] * x[j];
+                    }
+                    sum += x[i].conj() * row;
+                }
+                f[a] -= *ph * sum;
+            }
+        }
+        // Per component (in the classes' order) its ℓ·x and ∂_aℓ·x, [component][value | axis 0..3][row].
+        let comps: usize = self.layout.classes.iter().map(|c| c.components.len()).sum();
+        let mut u = vec![C64::ZERO; comps * 4 * n];
+        let mut first = Vec::with_capacity(self.layout.classes.len());
+        let (mut at, mut entries) = (0usize, 0usize);
+        for class in &self.layout.classes {
+            first.push(at);
+            for c in &class.components {
+                let v = &mut u[at * 4 * n..(at + 1) * 4 * n];
+                for (e, &(b, a)) in c.entries.iter().enumerate() {
+                    let (l, g, xa) = (self.jump[c.start as usize + e], self.jump_grad[c.start as usize + e], x[a as usize]);
+                    v[b as usize] += l * xa;
+                    for i in 0..3 {
+                        v[(1 + i) * n + b as usize] += g[i] * xa;
+                    }
+                }
+                entries += c.entries.len();
+                at += 1;
+            }
+        }
+        let half_i = C64::new(0.0, 0.5);
+        let mut pairs = 0usize;
+        for pair in &self.layout.decay_pairs {
+            let Some(slot) = pair.slot else { continue };
+            let (li, ri) = (first[pair.left.0 as usize] + pair.left.1 as usize, first[pair.right.0 as usize] + pair.right.1 as usize);
+            let (l, r) = (&u[li * 4 * n..(li + 1) * 4 * n], &u[ri * 4 * n..(ri + 1) * 4 * n]);
+            let ph = phases[slot as usize];
+            for a in 0..3 {
+                let (la, ra) = (&l[(1 + a) * n..(2 + a) * n], &r[(1 + a) * n..(2 + a) * n]);
+                let mut sum = C64::ZERO;
+                for row in 0..n {
+                    sum += l[row].conj() * ra[row] - la[row].conj() * r[row];
+                }
+                f[a] -= half_i * ph * sum;
+            }
+            pairs += 1;
+        }
+        (f.map(|z| z.re / norm), Work(COMPLEX * (3 * sn2 + 4 * entries + 6 * n * pairs) as f64))
+    }
     /// The lift (n_Q × n row-major) and its three gradients, none unless the node was made with the lift.
     pub fn lift(&self) -> Option<(&[C64], [&[C64]; 3])> {
         if self.lift.is_empty() {

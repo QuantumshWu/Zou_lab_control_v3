@@ -160,6 +160,9 @@ fn model_time_pgc3d_nodes() {
             time("gradient_moment on a state", &mut || {
                 std::hint::black_box(node.gradient_moment(&phases, std::hint::black_box(&x)));
             });
+            time("force_moment on a state", &mut || {
+                std::hint::black_box(node.force_moment(&phases, std::hint::black_box(&x)));
+            });
         }
         time("node.start (probes)", &mut || {
             let mut node = crate::node::flat::take_node(model.id.0, model.layout());
@@ -586,3 +589,46 @@ fn model_gradient_moment_is_the_probes() {
         eprintln!("MOMENT {name}: {got:?}");
     }
 }
+
+/// `Node::force_moment` against the probes' `force` composed at the slots' phases and read on the state: equal to
+/// rounding (relative 1e-12 of the largest component) on PGC 3D's explicit model (the ground states and its largest
+/// excited cluster) and tweezer-beam's all-ground one, at a time with every slot's phase turned and an arbitrary state.
+#[test]
+fn model_force_moment_is_the_probes() {
+    for name in ["tweezer-beam", "PGC3D"] {
+        let (scene, atom, tweezer) = if name == "PGC3D" { pgc3d() } else { let (s, a, t, _) = setup(name); (s, a, t) };
+        let p = if name == "PGC3D" {
+            let cluster = atom.clusters.iter().max_by_key(|c| c.states.len()).unwrap().clone();
+            let mut states: Vec<usize> = (0..GROUND).chain(cluster.states.iter().copied()).collect();
+            states.sort_unstable();
+            states.dedup();
+            Retained { states }
+        } else {
+            ground()
+        };
+        let (model, _) = Model::build(scene, atom, tweezer, p, None, 100.0, &|_, _| 10.0).expect("the model");
+        let node = model.point_node([0.05, 0.01, -0.02], [1.0, -1.0, 0.5], 0.3, Making { lift: false, probes: true }).unwrap();
+        let n = node.dimension();
+        let phases: Vec<C64> = node.beats().iter().map(|b| C64::cis(-b.value * 0.3)).collect();
+        let x: Vec<C64> = (0..n).map(|i| C64::new(0.3 + 0.1 * i as f64, -0.2 + 0.05 * (i % 3) as f64)).collect();
+        let norm: f64 = x.iter().map(|c| c.norm_sqr()).sum();
+        let probes = node.probes().unwrap();
+        let (got, _) = node.force_moment(&phases, &x);
+        let want: [f64; 3] = std::array::from_fn(|a| {
+            let mut v = C64::ZERO;
+            for (k, ph) in phases.iter().enumerate() {
+                for i in 0..n {
+                    for j in 0..n {
+                        v += x[i].conj() * probes.force[a][k * n * n + i * n + j] * x[j] * *ph;
+                    }
+                }
+            }
+            v.re / norm
+        });
+        let largest = want.iter().map(|v| v.abs()).fold(0.0, f64::max);
+        let worst = (0..3).map(|a| (got[a] - want[a]).abs() / largest).fold(0.0, f64::max);
+        eprintln!("FORCE MOMENT {name} (n {n}): {got:?} against {want:?}, largest relative difference {worst:.2e}");
+        assert!(worst <= 1e-12, "{name}: {got:?} against {want:?}");
+    }
+}
+
