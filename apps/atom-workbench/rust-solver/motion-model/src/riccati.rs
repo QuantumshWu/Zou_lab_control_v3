@@ -18,8 +18,8 @@
 //! X ← (X·Z_S − Z_F) ⊘ (μ_f − μ_s) -- C_F·X (r·q·s), B by its Kronecker form (`kron.rs`), X·Z_S (q·s²); Λ = diag(μ_S)
 //! + Z_S. The first map is the second-order fold in closed form, X₁ = (−B_F·C_S) ⊘ (μ_f − μ_s); the second plain
 //! (q̂ = ‖X₂ − X₁‖/‖X₁‖); Anderson(5) from the third; on while the ratio of successive changes is 0.4 or more
-//! (`iterate.rs`, the one rule of the map, the solves and the dual; PLAN_FINAL §3.7), the last iterate X_{k+1} taken
-//! and its k against k+1 error booked in `FoldErrors::map`; `fold_maps` caps the count (the step's explicit-model K_f,
+//! (`iterate.rs`, the one rule of the map, the solves and the dual; PLAN_FINAL §3.7); the value X̃_k and Λ_k, X̃_{k+1}
+//! only for the k against k+1 error booked in `FoldErrors::map` (PLAN_FINAL l.364); `fold_maps` caps the count (the step's explicit-model K_f,
 //! `14_step.md` §7 step 4). The trace is exact at the fixed point alone (ℓ_kᵀ·Λ_k = −1_Qᵀ·Ric(X_k)); the readings
 //! normalize by the lifted trace and the memory time removes the trace mode (the callers', `paths`).
 //!
@@ -63,19 +63,19 @@ use std::sync::Arc;
 /// argument "sector").
 ///
 /// **The basis and the change of coordinates are owned here alone** (the coordinator, 2026-11-24), shared by the
-/// selection and the step's fast part. The sector holds every one of the n² pairs of dressed states: a pair (a, b)
-/// is a pair of dressed-state indices, the dressed states numbered block after block in `BlockEig`'s block order
-/// (within a block in its `Eig`'s order); `pairs()` gives the order, row-major in (a, b): place a·n + b. The dressed
+/// selection and the step's fast part. The sector is the closure of the ground blocks' diagonal pairs under the
+/// jumps (`sector.rs`): a pair (a, b) is a pair of dressed-state indices, the dressed states numbered block after
+/// block in `BlockEig`'s block order (within a block in its `Eig`'s order); `pairs()` gives the places' order. The dressed
 /// coordinate of a lab density ρ is ρ̂ = WρW† (W = V⁻¹, block-diagonal), ρ = Vρ̂V†. Beats compose as
 /// Σ_k X_k·e^{−iΩ_k t}, ∂ₜ giving −iΩ_k (the crate's convention, `sector.rs`).
 #[derive(Clone, Debug)]
 pub struct Sector {
-    /// d, the sector's dimension (pairs of dressed states): n².
+    /// d, the sector's dimension (pairs of dressed states): Σ b_X·b_Y over its member block pairs.
     pub dimension: usize,
     /// μ = ν_a + ν_b* per pair (1/µs).
     pub mu: Vec<C64>,
-    /// B (d × r), the refill's landing on the dressed places: B_(ab),(ij) = W_ai·W_bj*, r = g² the bare ground pairs
-    /// (i, j) row-major, g = min(`GROUND`, n). Stored dense.
+    /// B (d × r), the refill's landing on the dressed places: B_(ab),(ij) = W_ai·W_bj*, r the sector's bare ground
+    /// pairs (i, j), i, j < g = min(`GROUND`, n), in (i, j) order. Stored dense.
     pub b: Mat,
     /// C (r × d), from the model's jump operators: C_(ij),(ab) = Σ_c (L_cV)_ia·(L_cV)_jb*.
     pub c: Mat,
@@ -98,12 +98,33 @@ struct Basis {
     v: Mat,
     w: Mat,
     pairs: Vec<(usize, usize)>,
+    /// Per place its index a·n + b in the full n × n dressed matrix.
+    full: Vec<usize>,
+    /// Per sector ground pair its index i·g + j among the g² bare ground pairs; and back (usize::MAX off the sector).
+    ground: Vec<usize>,
+    ground_at: Vec<usize>,
+}
+
+impl Basis {
+    /// The sector's places of a full n × n dressed matrix (row-major). Work: none counted (the callers').
+    fn gather(&self, full: &[C64]) -> Vec<C64> {
+        self.full.iter().map(|&k| full[k]).collect()
+    }
+
+    /// The full n × n dressed matrix (row-major) of the sector's places, nought off the sector.
+    fn scatter(&self, v: &[C64]) -> Vec<C64> {
+        let mut out = vec![C64::ZERO; self.n * self.n];
+        for (&k, x) in self.full.iter().zip(v) {
+            out[k] = *x;
+        }
+        out
+    }
 }
 
 /// The errors a fold carries (spec §3.2–§3.4), each relative to the iterate's own size.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct FoldErrors {
-    /// The map's k against k+1 error: the last change d_k relative to X_{k+1} × max(1, c/(1 − c)).
+    /// The map's k against k+1 error: |D_k| = ‖X̃_{k+1} − X̃_k‖/‖X̃_k‖ × max(1, c/(1 − c)).
     pub map: f64,
     /// The dual's k against k+1 error, the same way; NaN until the dual is made (`fold_slow`).
     pub dual: f64,
@@ -138,7 +159,7 @@ pub struct Fold {
     /// The slow set P (indices into the sector's pairs, ascending).
     pub p: Vec<usize>,
     /// The fast places Q, ascending; μ_F; 1/(μ_f − μ_s) (q × s row-major); B_S, C_S, C_F; Z_S = Λ − diag(μ_S); the
-    /// cap on the iterations' count (`fold_maps`); the sector's basis.
+    /// cap on the iterations' count (`fold_maps`); X̃_{k+1} − X̃_k (q × s); the sector's basis.
     f: Vec<usize>,
     mu_f: Vec<C64>,
     den: Vec<C64>,
@@ -147,6 +168,7 @@ pub struct Fold {
     c_f: Mat,
     z_s: Mat,
     steps: Option<usize>,
+    step: Mat,
     dimension: usize,
     basis: Arc<Basis>,
 }
@@ -201,6 +223,22 @@ impl Fold {
         &self.f
     }
 
+    /// X̃_{k+1} − X̃_k (q × s), the map's last step, read k against k + 1 (PLAN_FINAL §3.7 判够: the instantaneous
+    /// change of a reading is its value on [0; (X̃_{k+1} − X̃_k)ρ_P]). Work: none.
+    pub fn x_step(&self) -> &Mat {
+        &self.step
+    }
+
+    /// (Λ_{k+1} − Λ_k)·ρ_P = B_S·C_F·(X̃_{k+1} − X̃_k)·ρ_P on a slow state ρ_P (s): the state term's rate of the
+    /// k/k+1 reading (PLAN_FINAL §3.7 判够: "行的估计 = 瞬时变化 + |(Λ₂ − Λ₁)ρ|·min(t, 1/ν_min)"), three
+    /// matrix-vector products, Λ_{k+1} never made. Work: q·s + r·q + s·r `COMPLEX`.
+    pub fn lambda_step(&self, rho_p: &[C64]) -> (Vec<C64>, Work) {
+        let (a, w1) = self.step.apply(rho_p);
+        let (b, w2) = self.c_f.apply(&a);
+        let (c, w3) = self.b_s.apply(&b);
+        (c, w1 + w2 + w3)
+    }
+
     /// Hands a later 𝒮 solve of this node to the fold (spec §3.3, §5): its error into `errors.solves` (the
     /// largest), and its quotient ‖input‖/‖solution‖ into `errors.separation` (the least) unless the input is within
     /// round-off, ‖input‖ ≤ γ_d·`scale`, `scale` the size of the terms the caller formed the input of (only the caller
@@ -217,8 +255,9 @@ impl Fold {
 /// The exact fold of the sector on the slow set p (spec §3.1–§3.2, §3.4). Owner: "精确折叠 X、Y、Λ". Precondition: p
 /// holds the zero mode; p ascending, distinct, within the sector, not empty. Guarantee: X and Y by the one rule
 /// (`iterate.rs`: closed first map, the second plain, Anderson(5) from the third, on while the ratio of successive
-/// changes is `MAP_AGAIN` or more), the iterate returned the last made, X_{k+1}, with its k/k+1 error booked;
-/// Λ at X_{k+1}, the dual (Y, Λ_F at Y_{k+1}) made; `errors.separation` the dual's reading (or +∞); `Unseparated`
+/// changes is `MAP_AGAIN` or more), the value the iterate X̃_k before the last, Λ_k from the map's own Z_S at it,
+/// X̃_{k+1} kept only for the k/k+1 reading (`x_step`, `lambda_step`; PLAN_FINAL l.364), its error
+/// |D_k|·max(1, q̂/(1 − q̂)) booked; the dual (Y_k, Λ_F at Y_k) made; `errors.separation` the dual's reading (or +∞); `Unseparated`
 /// where the map or the dual does not converge, or a fast place's μ equals a slow one's or is zero. Work: `fold_slow`'s
 /// and `dual`'s.
 pub fn fold(sector: &Sector, p: &[usize]) -> Result<(Fold, Work), Unseparated> {
@@ -239,11 +278,11 @@ pub fn fold_slow(sector: &Sector, p: &[usize]) -> Result<(Fold, Work), Unseparat
 /// The fold of the sector on p made with at most `maps` maps past the first, the dual with as many (`14_step.md` §7
 /// step 4: the step's explicit-model K_f makes the first map and books its k against k+1 difference, mapping again
 /// only where that account decides a judgement). Owner: "精确折叠 X、Y、Λ", the same iteration as `fold` with the
-/// caller's count. Precondition: as `fold`; maps ≥ 1. Guarantee: X = X_{k+1}, k = maps at most (fewer where the
-/// ratio falls below `MAP_AGAIN` or round-off comes first), Y likewise; `errors.map`, `errors.dual` read k against
-/// k+1, d_k·max(1, c/(1 − c)) (spec 16 §3.2; for k = 1 c = q̂, §7.4), no less than X_{k+1}'s true error; `errors.q_hat`
-/// and `errors.map_ratio` for the caller's "≥ 0.4 maps again"; Λ at X_{k+1}, Λ_F at Y_{k+1}; `fast_noise` takes it as
-/// it takes `fold`'s. Work: as `fold`'s per map made.
+/// caller's count. Precondition: as `fold`; maps ≥ 1. Guarantee: X = X̃_k, k = maps at most (fewer where the ratio
+/// falls below `MAP_AGAIN` or round-off comes first), Y likewise, X̃_{k+1} only for the reading; `errors.map`,
+/// `errors.dual` read k against k+1, |D_k|·max(1, c/(1 − c)) (spec 16 §3.2; for k = 1 c = q̂, §7.4); `errors.q_hat`
+/// and `errors.map_ratio` for the caller's "≥ 0.4 maps again"; Λ at X̃_k, Λ_F at Y_k; `fast_noise` takes it as it
+/// takes `fold`'s. Work: as `fold`'s per map made.
 pub fn fold_maps(sector: &Sector, p: &[usize], maps: usize) -> Result<(Fold, Work), Unseparated> {
     let (mut f, w1) = folded(sector, p, Some(maps.max(1) + 1))?;
     let w2 = dual(&mut f)?;
@@ -269,7 +308,7 @@ pub fn dual(fold: &mut Fold) -> Result<Work, Unseparated> {
         *work += vm.add_scaled(C64::ONE, c_f);
         vm
     };
-    let map = |y: &[C64]| -> (Vec<C64>, Work) {
+    let map = |y: &[C64]| -> (Vec<C64>, Mat, Work) {
         let mut w = Work::default();
         let ym = Mat { rows: s, cols: q, data: y.to_vec() };
         let vm = fibre(&ym, &mut w);
@@ -278,15 +317,16 @@ pub fn dual(fold: &mut Fold) -> Result<Work, Unseparated> {
         let w2 = lead.add_scaled(-C64::ONE, &yb);
         let (top, w3) = Mat::mul(&lead, &vm);
         let next = (0..s * q).map(|k| top.data[k] * den[(k % q) * s + k / q]).collect();
-        (next, w + w1 + w2 + w3 + Work(COMPLEX * (q * s) as f64))
+        (next, vm, w + w1 + w2 + w3 + Work(COMPLEX * (q * s) as f64))
     };
     let (top, w) = Mat::mul(b_s, c_f);
     work += w;
     let first: Vec<C64> = (0..s * q).map(|k| top.data[k] * den[(k % q) * s + k / q]).collect();
     work += Work(COMPLEX * (q * s) as f64);
     let dualled = fixed_point(first, d, fold.steps, &mut work, map).ok_or(Unseparated { what: Stage::Dual })?;
+    // The value Y_k with its V from the map's own V at Y_k.
     let y = Mat { rows: s, cols: q, data: dualled.x };
-    let vm = fibre(&y, &mut work);
+    let vm = dualled.aux;
     let (bsv, w) = Mat::mul(b_s, &vm);
     work += w;
     let (input, made) = (frobenius(&bsv.data), frobenius(&y.data));
@@ -340,14 +380,14 @@ fn folded(sector: &Sector, p: &[usize], steps: Option<usize>) -> Result<(Fold, W
         *work += wm.add_scaled(C64::ONE, &c_s);
         wm
     };
-    let map = |x: &[C64]| -> (Vec<C64>, Work) {
+    let map = |x: &[C64]| -> (Vec<C64>, Mat, Work) {
         let mut w = Work::default();
         let xm = Mat { rows: q, cols: s, data: x.to_vec() };
         let wm = flux(&xm, &mut w);
         let (zs, zf, w1) = basis.land_parts(&wm, p, &f);
         let (xz, w3) = Mat::mul(&xm, &zs);
         let next = xz.data.iter().zip(&zf.data).zip(&den).map(|((a, b), r)| (*a - *b) * *r).collect();
-        (next, w + w1 + w3 + Work(2.0 * COMPLEX * (q * s) as f64))
+        (next, zs, w + w1 + w3 + Work(2.0 * COMPLEX * (q * s) as f64))
     };
     // X₁ = (−B_F·C_S) ⊘ (μ_f − μ_s).
     let (bc, w) = basis.land(&c_s, &f);
@@ -355,10 +395,12 @@ fn folded(sector: &Sector, p: &[usize], steps: Option<usize>) -> Result<(Fold, W
     let first: Vec<C64> = bc.data.iter().zip(&den).map(|(a, r)| -(*a * *r)).collect();
     work += Work(COMPLEX * (q * s) as f64);
     let mapped = fixed_point(first, d, steps, &mut work, map).ok_or(Unseparated { what: Stage::Map })?;
+    // The value X̃_k with its Λ_k from the map's own Z_S at X̃_k; X̃_{k+1} only for the k/k+1 reading (PLAN_FINAL
+    // l.364: X̃₂ "不是完整映射", no Λ₂).
+    let step = Mat { rows: q, cols: s, data: mapped.next.iter().zip(&mapped.x).map(|(a, b)| *a - *b).collect() };
     let x = Mat { rows: q, cols: s, data: mapped.x };
-    let wm = flux(&x, &mut work);
-    let (z_s, w) = basis.land(&wm, p);
-    work += w;
+    let z_s = mapped.aux;
+    work += Work(MOVED * (q * s) as f64);
     let mut lambda = z_s.clone();
     for (i, m) in mu_s.iter().enumerate() {
         lambda[(i, i)] = lambda[(i, i)] + *m;
@@ -385,6 +427,7 @@ fn folded(sector: &Sector, p: &[usize], steps: Option<usize>) -> Result<(Fold, W
         c_f,
         z_s,
         steps,
+        step,
         dimension: d,
         basis: basis.clone(),
     };
@@ -401,7 +444,7 @@ pub fn solve_s(fold: &Fold, rhs: &Mat) -> Result<(Mat, SolveError, Work), Unsepa
     debug_assert!(rhs.rows == q && rhs.cols == s, "a right-hand side q × s");
     let mut work = Work::default();
     // N(Y) = (B·C_F·Y)_F − X·(B·C_F·Y)_S − Y·Z_S.
-    let jacobi = |y: &[C64]| -> (Vec<C64>, Work) {
+    let jacobi = |y: &[C64]| -> (Vec<C64>, (), Work) {
         let ym = Mat { rows: q, cols: s, data: y.to_vec() };
         let (u, mut w) = Mat::mul(&fold.c_f, &ym);
         let (ns, nf, w1) = fold.basis.land_parts(&u, &fold.p, &fold.f);
@@ -410,16 +453,16 @@ pub fn solve_s(fold: &Fold, rhs: &Mat) -> Result<(Mat, SolveError, Work), Unsepa
         let (yz, w4) = Mat::mul(&ym, &fold.z_s);
         w += w1 + w2 + w3 + w4;
         let next = (0..q * s).map(|k| (rhs.data[k] - (nf.data[k] - xn.data[k] - yz.data[k])) * fold.den[k]).collect();
-        (next, w + Work((COMPLEX + 3.0 * MOVED) * (q * s) as f64))
+        (next, (), w + Work((COMPLEX + 3.0 * MOVED) * (q * s) as f64))
     };
     let first: Vec<C64> = rhs.data.iter().zip(&fold.den).map(|(a, r)| *a * *r).collect();
     work += Work(COMPLEX * (q * s) as f64);
     let solved = fixed_point(first, fold.dimension, None, &mut work, jacobi).ok_or(Unseparated { what: Stage::Solve })?;
     let input = frobenius(&rhs.data);
-    let solution = frobenius(&solved.x);
+    let solution = frobenius(&solved.next);
     work += Work(6.0 * (q * s) as f64);
     let err = SolveError { last_change: solved.relative, ratio: solved.ratio, input, solution };
-    Ok((Mat { rows: q, cols: s, data: solved.x }, err, work))
+    Ok((Mat { rows: q, cols: s, data: solved.next }, err, work))
 }
 
 /// Whether the node is separated (spec §5): the map converged and P's displacement below sep_node. Owner and
@@ -500,7 +543,7 @@ pub fn fast_noise(fold: &Fold, probes: &[Mat; 3]) -> Result<([Herm; 3], Work), U
     // Back to the lab: tr(Kρ) = Σ k_(ab)ρ̂_(ab), ρ̂ = WρW†, so K = W†·k̃ᵀ·W, k̃_ab = k_(ab).
     let mut out: [Herm; 3] = Default::default();
     for (a, slot) in out.iter_mut().enumerate() {
-        let mut kv = vec![C64::ZERO; n * n];
+        let mut kv = vec![C64::ZERO; fold.dimension];
         for (i, &k) in fold.p.iter().enumerate() {
             kv[k] = kp[(i, a)];
         }
@@ -560,13 +603,8 @@ fn functional_of(basis: &Basis, o: &Mat) -> (Vec<C64>, Work) {
     let n = basis.n;
     let (vo, w1) = Mat::adjoint_mul(&basis.v, o);
     let (m, w2) = Mat::mul(&vo, &basis.v);
-    let mut f = vec![C64::ZERO; n * n];
-    for a in 0..n {
-        for b in 0..n {
-            f[a * n + b] = m[(b, a)];
-        }
-    }
-    (f, w1 + w2 + Work(MOVED * (n * n) as f64))
+    let f = basis.full.iter().map(|&k| m[(k % n, k / n)]).collect();
+    (f, w1 + w2 + Work(MOVED * basis.full.len() as f64))
 }
 
 /// The lab operator O of a row vector f on the dressed coordinate: tr(Oρ) = Σ_(ab) f_(ab)ρ̂_(ab), ρ̂ = WρW†, so
@@ -574,12 +612,10 @@ fn functional_of(basis: &Basis, o: &Mat) -> (Vec<C64>, Work) {
 /// `fast_noise`).
 fn operator_of(basis: &Basis, f: &[C64]) -> (Mat, Work) {
     let n = basis.n;
-    debug_assert_eq!(f.len(), n * n, "a row on the n² places");
+    debug_assert_eq!(f.len(), basis.full.len(), "a row on the sector's places");
     let mut ft = Mat::zeros(n, n);
-    for a in 0..n {
-        for b in 0..n {
-            ft[(b, a)] = f[a * n + b];
-        }
+    for (&k, x) in basis.full.iter().zip(f) {
+        ft[(k % n, k / n)] = *x;
     }
     let (wf, w1) = Mat::adjoint_mul(&basis.w, &ft);
     let (o, w2) = Mat::mul(&wf, &basis.w);

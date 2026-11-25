@@ -6,9 +6,11 @@
 //!
 //! - **Stop** from the second step on, at the first of: the last ratio of successive changes below `MAP_AGAIN` (the
 //!   plan's 0.4, "≥ 0.4 就再映射一次"), the last change at round-off (≤ γ_d·‖x‖, `units::rounding`), or the caller's
-//!   count of steps (`fold_maps`). Its error is then read k against k + 1: the last change d_k relative to x_{k+1},
-//!   the ratio c to the change before, booked d_k·max(1, c/(1 − c)) (`grown`) -- no less than x_{k+1}'s true error
-//!   Σ_{j≥k+1} d_j ≈ d_k·c/(1 − c) (§3.2, §7.4). x_{k+1} is what is returned.
+//!   count of steps (`fold_maps`). Both the last iterate x_{k+1} and the one before, x_k, are handed back, with what g
+//!   made at x_k beside its value (the map's Z_S, so Λ_k comes with no product of its own; the dual's V). The error is
+//!   read k against k + 1: d_k = ‖x_{k+1} − x_k‖ relative to x_k, the ratio c to the change before, booked
+//!   d_k·max(1, c/(1 − c)) (`grown`; spec §3.2, §7.4). The map and the dual take x_k (PLAN_FINAL l.364: the value X̃₁,
+//!   Λ₁, X̃₂ only for q̂); a solve of 𝒮 takes x_{k+1}.
 //! - **Not converged** (the node unseparated): an iterate not finite, or no new least change over four whole Anderson
 //!   windows, 4·(m + 1) = 24 steps: the span is counted in Anderson(5)'s memory length m + 1 = 6 (the iterates one
 //!   least-squares step mixes) -- Anderson's change need not fall every step (its window restarts), and on R4's walks
@@ -23,10 +25,13 @@ pub(super) const ANDERSON: usize = 5;
 /// 0.4 the next step's error q/(1 − q) of the last change reaches two thirds of it.
 pub(super) const MAP_AGAIN: f64 = 0.4;
 
-/// A stopped fixed-point iteration: its iterate x_{k+1}, its last change relative to it, the ratio of its last two
-/// changes, the ratio at its second step (q̂ = ‖x₂ − x₁‖/‖x₁‖), and its steps.
-pub(super) struct Iterated {
+/// A stopped fixed-point iteration: its last iterate x_{k+1} (`next`) and the one before, x_k (`x`), what g made
+/// beside its value at x_k (`aux`), the change d_k relative to x_k, the ratio of its last two changes, the ratio at
+/// its second step (q̂ = ‖x₂ − x₁‖/‖x₁‖), and its steps.
+pub(super) struct Iterated<A> {
     pub x: Vec<C64>,
+    pub next: Vec<C64>,
+    pub aux: A,
     pub relative: f64,
     pub ratio: f64,
     pub first_ratio: f64,
@@ -51,15 +56,15 @@ pub(super) fn grown(x: f64, c: f64) -> f64 {
 }
 
 /// The iteration x ← g(x) from its first iterate `first` by the module's rule, d the sector's dimension (the rounding
-/// γ_d), `steps_at_most` the caller's count (≥ 2) where it has one. `g` returns its value and counted work. None where
-/// the iteration does not converge. Work: g's and Anderson's, added to `work`.
-pub(super) fn fixed_point(
+/// γ_d), `steps_at_most` the caller's count (≥ 2) where it has one. `g` returns its value, what it made beside it at
+/// that x, and its counted work. None where the iteration does not converge. Work: g's and Anderson's, added to `work`.
+pub(super) fn fixed_point<A>(
     first: Vec<C64>,
     d: usize,
     steps_at_most: Option<usize>,
     work: &mut Work,
-    mut g: impl FnMut(&[C64]) -> (Vec<C64>, Work),
-) -> Option<Iterated> {
+    mut g: impl FnMut(&[C64]) -> (Vec<C64>, A, Work),
+) -> Option<Iterated<A>> {
     debug_assert!(steps_at_most.map_or(true, |k| k >= 2), "the first step and its k + 1");
     let len = first.len();
     let gamma = units::rounding(d.max(1));
@@ -69,16 +74,16 @@ pub(super) fn fixed_point(
     if !size1.is_finite() {
         return None;
     }
-    if size1 == 0.0 {
-        // g(0) = 0: the fixed point is nought.
-        return Some(Iterated { x, relative: 0.0, ratio: 0.0, first_ratio: 0.0, steps: 1 });
-    }
     let mut anderson = Anderson::new(ANDERSON);
     let mut last = size1;
     let (mut least, mut since, mut steps, mut first_ratio) = (size1, 0usize, 1usize, 0.0);
     loop {
-        let (gx, w) = g(&x);
+        let (gx, aux, w) = g(&x);
         *work += w;
+        if size1 == 0.0 {
+            // g(0) = 0: the fixed point is nought.
+            return Some(Iterated { next: x.clone(), x, aux, relative: 0.0, ratio: 0.0, first_ratio: 0.0, steps: 1 });
+        }
         let (next, w) = anderson.next(&x, &gx);
         *work += w;
         let mut change2 = 0.0;
@@ -91,7 +96,6 @@ pub(super) fn fixed_point(
             return None;
         }
         let ratio = if last > 0.0 { change / last } else { 0.0 };
-        x = next;
         steps += 1;
         if steps == 2 {
             first_ratio = ratio;
@@ -105,11 +109,12 @@ pub(super) fn fixed_point(
         *work += Work(3.0 * len as f64);
         if change <= gamma * size || ratio < MAP_AGAIN || steps_at_most == Some(steps) {
             let relative = if size > 0.0 { change / size } else { 0.0 };
-            return Some(Iterated { x, relative, ratio, first_ratio, steps });
+            return Some(Iterated { x, next, aux, relative, ratio, first_ratio, steps });
         }
         if since >= 4 * (ANDERSON + 1) {
             return None;
         }
+        x = next;
         last = change;
     }
 }

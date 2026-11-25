@@ -1,6 +1,7 @@
 //! Tests of the exact fold's solver (spec `16_refold_paths.md` §2–§3, §5, §8) on a small hand-made Λ-type model:
 //! 10 states, ground 0..8, excited 8 and 9; H couples 0, 1 ↔ 8 and 2 ↔ 9 (blocks {0, 1, 8}, {2, 9}, {3} … {7}); five
-//! decay channels land on 0, 1, 2 (from 8) and 2, 3 (from 9), across blocks. Every check is against the dense
+//! decay channels land on 0, 1, 2 (from 8) and 2, 3 (from 9), across blocks, and a sixth from 8 onto 0 and 2 at once
+//! makes the coherences between the blocks {0, 1, 8} and {2, 9}. Every check is against the dense
 //! Liouvillian built here independently of the fold.
 
 use super::*;
@@ -56,6 +57,11 @@ fn model() -> (Mat, Vec<Mat>, Vec<Vec<usize>>) {
         l[(to, from)] = c(rate.sqrt(), 0.0);
         channels.push(l);
     }
+    // One channel from 8 onto 0 and 2 at once: it makes the coherences between the blocks {0, 1, 8} and {2, 9}.
+    let mut both = Mat::zeros(N, N);
+    both[(0, 8)] = c(1.0, 0.0);
+    both[(2, 8)] = c(1.2, 0.0);
+    channels.push(both);
     let blocks = vec![vec![0, 1, 8], vec![2, 9], vec![3], vec![4], vec![5], vec![6], vec![7]];
     (h, channels, blocks)
 }
@@ -92,9 +98,18 @@ fn sector() -> (Sector, Mat, Vec<Mat>) {
     let (mut be, _) = decompose(&g, &blocks).unwrap();
     let n_g: Vec<usize> = blocks.iter().map(|b| ground_locals(b).len()).collect();
     refine_ground(&mut be, &g, &n_g).unwrap();
-    let (s, work) = Sector::build(&g, &channels, &be, 0.0).unwrap();
+    let (s, work) = Sector::build(&g, &channels, &be, 0.0, &[]).unwrap();
     assert!(work.0 > 0.0);
     (s, g, channels)
+}
+
+/// A Hermitian density in the sector: the lab image of a random dressed coordinate, made Hermitian (the sector is
+/// closed under (X, Y) → (Y, X)).
+fn in_sector(s: &Sector, draw: &mut Draw) -> Mat {
+    let v: Vec<C64> = (0..s.dimension).map(|_| c(draw.next(), draw.next())).collect();
+    let (m, _) = s.unembed(&v);
+    let a = m.adjoint();
+    Mat { rows: m.rows, cols: m.cols, data: m.data.iter().zip(&a.data).map(|(x, y)| (*x + *y).scale(0.5)).collect() }
 }
 
 /// L̂ = diag(μ) + B·C, dense.
@@ -132,12 +147,14 @@ fn part(m: &Mat, rows: &[usize], cols: &[usize]) -> Mat {
 #[test]
 fn sector_is_the_liouvillian_in_the_dressed_basis() {
     let (s, g, channels) = sector();
-    assert_eq!(s.dimension, N * N);
-    assert_eq!(s.b.cols, 64);
-    assert_eq!(s.ground_like.iter().filter(|&&x| x).count(), 64);
+    // The closure of the ground blocks' diagonal pairs under the jumps: (A, A) 9, (B, B) 4, the last channel's (A, B)
+    // and (B, A) 6 each, ({3}, {3}) … ({7}, {7}) 1 each: 30 of the 100 pairs; ground pairs 4 + 1 + 2 + 2 + 5.
+    assert_eq!(s.dimension, 30);
+    assert_eq!(s.b.cols, 14);
+    assert_eq!(s.ground_like.iter().filter(|&&x| x).count(), 14);
     let l = dense(&s);
     let mut draw = Draw(7);
-    let rho = draw.mat(N, true);
+    let rho = in_sector(&s, &mut draw);
     let (want, _) = s.embed(&lab(&g, &channels, &rho));
     let (sigma, _) = s.embed(&rho);
     let (got, _) = l.apply(&sigma);
@@ -148,10 +165,10 @@ fn sector_is_the_liouvillian_in_the_dressed_basis() {
 #[test]
 fn coordinates_round_trip_and_read_traces() {
     let (s, _, _) = sector();
-    assert_eq!(s.pairs().len(), N * N);
-    assert_eq!(s.pairs()[3 * N + 7], (3, 7));
+    assert_eq!(s.pairs().len(), s.dimension);
+    assert_eq!(s.pairs()[0], (0, 0));
     let mut draw = Draw(11);
-    let rho = draw.mat(N, false);
+    let rho = in_sector(&s, &mut draw);
     let (v, _) = s.embed(&rho);
     let (back, _) = s.unembed(&v);
     assert!(largest(&minus(&back.data, &rho.data)) <= 1e-12, "unembed(embed(ρ)) = ρ");
@@ -200,11 +217,20 @@ fn fold_solves_the_riccati_equation_and_keeps_the_slow_spectrum() {
     // X and Y against the exact ones: the true error no more than the booked k/k+1 error.
     let (xs, ys) = exact(&s, &p, &q);
     let (ex, ey) = (relative(&f.x, &xs), relative(&f.dual.as_ref().unwrap().y, &ys));
-    assert!(ex <= f.errors.map, "X: true {ex:e}, booked {:e}", f.errors.map);
-    assert!(ey <= f.errors.dual, "Y: true {ey:e}, booked {:e}", f.errors.dual);
+    // The value is X̃_k (PLAN_FINAL l.364), its true error about |D_k|/(1 − c), the booked |D_k|·max(1, c/(1 − c)):
+    // below c = 0.5 the booking is low by 1/(1 − c) at most (5/3 at the stop's c < 0.4).
+    eprintln!("X: true/booked {:.4}, c {:.4}; Y: true/booked {:.4}", ex / f.errors.map, f.errors.map_ratio, ey / f.errors.dual);
+    assert!(ex <= f.errors.map / (1.0 - f.errors.map_ratio), "X: true {ex:e}, booked {:e}", f.errors.map);
+    assert!(ey <= f.errors.dual / (1.0 - MAP_AGAIN), "Y: true {ey:e}, booked {:e}", f.errors.dual);
     assert!(f.errors.map_ratio < MAP_AGAIN && f.errors.q_hat > 0.0, "{:?}", f.errors);
-    // Λ = L_PP + L_PQ·X at the returned X.
+    // (Λ_{k+1} − Λ_k)ρ_P = L_PQ·(X̃_{k+1} − X̃_k)·ρ_P, dense.
     let l = dense(&s);
+    let rho_p: Vec<C64> = (0..p.len()).map(|i| c(1.0 / (1.0 + i as f64), 0.1)).collect();
+    let (got, _) = f.lambda_step(&rho_p);
+    let (lpq_d, _) = Mat::mul(&part(&l, &p, &q), f.x_step());
+    let (want, _) = lpq_d.apply(&rho_p);
+    assert!(largest(&minus(&got, &want)) <= 1e-12 * largest(&want).max(1e-300) + 1e-15, "(Λ₂ − Λ₁)ρ");
+    // Λ = L_PP + L_PQ·X at the returned X.
     let (lpqx, _) = Mat::mul(&part(&l, &p, &q), &f.x);
     let mut lam = part(&l, &p, &p);
     lam.add_scaled(C64::ONE, &lpqx);
@@ -334,7 +360,7 @@ fn fast_noise_is_the_fast_resolvent_of_the_probes() {
     let (e, _) = eig(&l).unwrap();
     let fast: Vec<usize> = (0..s.dimension).filter(|&j| e.values[j].re < -1.0).collect();
     assert_eq!(fast.len(), f.fast().len(), "the fast eigenvalues");
-    let rho = draw.mat(N, true);
+    let rho = in_sector(&s, &mut draw);
     let (sigma, _) = s.embed(&rho);
     for a in 0..3 {
         let (fa, _) = s.functional(&probes[a]);
@@ -441,14 +467,14 @@ fn sector_of_a_node_with_beats_and_its_derivative() {
     refine_ground(&mut be, &g, &n_g).unwrap();
     let (s, _) = Sector::of(&node, &be, t).unwrap();
     let mut draw = Draw(23);
-    let rho = draw.mat(N, true);
+    let rho = in_sector(&s, &mut draw);
     let (sigma, _) = s.embed(&rho);
     let (want, _) = s.embed(&lab(&g, &ls, &rho));
     let (got, _) = dense(&s).apply(&sigma);
     assert!(largest(&minus(&got, &want)) <= 1e-11 * largest(&want).max(1.0), "Sector::of at t");
     // L̂̇ against the central difference of W·L(t ± h, ±h·v)ρ·W† in the same basis.
     let v = [0.3, -0.2, 0.5];
-    let column = Mat { rows: N * N, cols: 1, data: sigma.clone() };
+    let column = Mat { rows: s.dimension, cols: 1, data: sigma.clone() };
     let (got, work) = s.derivative(&node, &be, v, &column);
     assert!(work.0 > 0.0);
     let h = 1e-5;
@@ -479,7 +505,7 @@ fn a_channel_off_the_ground_states_is_refused() {
     channels.push(up);
     let g = generator(&h, &channels);
     let (be, _) = decompose(&g, &blocks).unwrap();
-    assert!(Sector::build(&g, &channels, &be, 0.0).is_err());
+    assert!(Sector::build(&g, &channels, &be, 0.0, &[]).is_err());
 }
 
 #[test]
@@ -497,7 +523,8 @@ fn fold_maps_stops_early_and_books_k_against_k_plus_one() {
         assert!(f.errors.map > 0.0 && f.errors.map <= before, "maps {maps}: {:?}", f.errors);
         assert!(f.errors.q_hat > 0.0, "{:?}", f.errors);
         // X_{k+1} taken, d_k booked: the true error Σ_{j≥k+1} d_j ≈ d_k·c/(1 − c) no more than it.
-        assert!(frob <= f.errors.map, "maps {maps}: the true error {frob:e} (max {truth:e}) over the booked {:e}", f.errors.map);
+        eprintln!("maps {maps}: true/booked {:.4}, c {:.4}", frob / f.errors.map, f.errors.map_ratio);
+        assert!(frob <= f.errors.map / (1.0 - f.errors.map_ratio), "maps {maps}: the true error {frob:e} (max {truth:e}) over the booked {:e}", f.errors.map);
         before = f.errors.map;
         let mut draw = Draw(3);
         let probes = [draw.mat(N, true), draw.mat(N, true), draw.mat(N, true)];
@@ -513,13 +540,18 @@ fn operator_inverts_functional() {
     let (f, _) = s.functional(&o);
     let (back, work) = s.operator(&f);
     assert!(work.0 > 0.0);
-    assert!(largest(&minus(&back.data, &o.data)) <= 1e-12, "operator(functional(O)) = O");
-    let row: Vec<C64> = (0..N * N).map(|_| c(draw.next(), draw.next())).collect();
+    // operator(functional(O)) reads as O on the sector.
+    let probe = in_sector(&s, &mut draw);
+    let (x, _) = Mat::mul(&back, &probe);
+    let (y, _) = Mat::mul(&o, &probe);
+    let (tx, ty) = ((0..N).fold(C64::ZERO, |z, i| z + x[(i, i)]), (0..N).fold(C64::ZERO, |z, i| z + y[(i, i)]));
+    assert!((tx - ty).abs() <= 1e-12, "operator(functional(O)) = O on the sector");
+    let row: Vec<C64> = (0..s.dimension).map(|_| c(draw.next(), draw.next())).collect();
     let (op, _) = s.operator(&row);
     let (again, _) = s.functional(&op);
     assert!(largest(&minus(&again, &row)) <= 1e-12, "functional(operator(f)) = f");
     // tr(Oρ) = Σ f·ρ̂.
-    let rho = draw.mat(N, false);
+    let rho = in_sector(&s, &mut draw);
     let (sigma, _) = s.embed(&rho);
     let read = row.iter().zip(&sigma).fold(C64::ZERO, |a, (x, y)| a + *x * *y);
     let (or, _) = Mat::mul(&op, &rho);
@@ -532,12 +564,18 @@ fn operator_inverts_functional() {
 fn big() -> (Sector, Node, BlockEig) {
     let n = 32;
     let mut draw = Draw(41);
+    // PGC3D's sector (S §12.2): d = 576, s = 34, q = 542 -- one block of 24 holding the 8 ground states and 16
+    // excited ones (24² = 576 places), the other 8 excited states blocks of their own outside the sector.
+    let coupled = 24;
     let mut h = Mat::zeros(n, n);
     for i in 0..8 {
         h[(i, i)] = c(0.3 * i as f64, 0.0);
     }
     for e in 8..n {
         h[(e, e)] = c(-20.0 - 0.5 * (e - 8) as f64, 0.0);
+        if e >= coupled {
+            continue;
+        }
         for g in 0..8 {
             let z = c(draw.next(), draw.next());
             h[(g, e)] = z;
@@ -550,7 +588,7 @@ fn big() -> (Sector, Node, BlockEig) {
     for _ in 0..count {
         let mut l = Mat::zeros(n, n);
         for g in 0..8 {
-            for e in 8..n {
+            for e in 8..coupled {
                 l[(g, e)] = c(draw.next(), draw.next()).scale(0.5 / (count as f64 / 3.0).sqrt());
             }
         }
@@ -569,9 +607,11 @@ fn big() -> (Sector, Node, BlockEig) {
     }
     node.set_decay(&|a, b| if a == b { Some(0) } else { None });
     let g = Mat { rows: n, cols: n, data: node.generator(0).to_vec() };
-    let blocks = vec![(0..n).collect::<Vec<_>>()];
+    let mut blocks = vec![(0..coupled).collect::<Vec<_>>()];
+    blocks.extend((coupled..n).map(|e| vec![e]));
     let (mut be, _) = decompose(&g, &blocks).unwrap();
-    refine_ground(&mut be, &g, &[8]).unwrap();
+    let n_g: Vec<usize> = blocks.iter().map(|b| ground_locals(b).len()).collect();
+    refine_ground(&mut be, &g, &n_g).unwrap();
     let (s, _) = Sector::of(&node, &be, 0.0).unwrap();
     (s, node, be)
 }
@@ -679,4 +719,75 @@ fn fold_slow_then_dual_is_fold() {
     assert_eq!(slow.dual.as_ref().unwrap().y, whole.dual.as_ref().unwrap().y);
     assert_eq!(slow.errors, whole.errors);
     assert_eq!(dual(&mut slow).unwrap().0, 0.0, "made once");
+}
+
+/// The step's explicit cluster at rest, two-level-like: ground 0..8, the driven excited state 8 coupled to ground 0;
+/// three decay channels from 8, each onto two ground states (so the closure holds coherences across the ground
+/// blocks).
+fn cluster() -> Sector {
+    let n = 9;
+    let mut h = Mat::zeros(n, n);
+    for i in 0..8 {
+        h[(i, i)] = c(0.1 * i as f64, 0.0);
+    }
+    h[(8, 8)] = c(-10.0, 0.0);
+    h[(0, 8)] = c(1.5, 0.0);
+    h[(8, 0)] = c(1.5, 0.0);
+    let mut channels = Vec::new();
+    for &(a, b) in &[(0usize, 1usize), (0, 2), (1, 3)] {
+        let mut l = Mat::zeros(n, n);
+        l[(a, 8)] = c(1.0, 0.0);
+        l[(b, 8)] = c(0.7, 0.0);
+        channels.push(l);
+    }
+    let mut g = h.clone();
+    for l in &channels {
+        let (p, _) = Mat::adjoint_mul(l, l);
+        g.add_scaled(c(0.0, -0.5), &p);
+    }
+    let mut blocks = vec![vec![0, 8]];
+    blocks.extend((1..8).map(|i| vec![i]));
+    let (be, _) = decompose(&g, &blocks).unwrap();
+    Sector::build(&g, &channels, &be, 0.0, &[]).unwrap().0
+}
+
+#[test]
+fn the_fast_block_of_a_small_cluster_is_solved_directly() {
+    let s = cluster();
+    let p: Vec<usize> = (0..s.dimension).filter(|&k| s.ground_like[k]).collect();
+    let (f, _) = fold(&s, &p).unwrap();
+    let du = f.dual.as_ref().unwrap();
+    let q = f.fast().len();
+    assert!(q < s.b.cols, "q {q} below r {}: the direct factorization", s.b.cols);
+    let (lf, _) = du.lambda_f.dense();
+    let mut draw = Draw(37);
+    let mut x = Mat::zeros(q, 3);
+    for z in x.data.iter_mut() {
+        *z = c(draw.next(), draw.next());
+    }
+    let (sx, _) = du.lambda_f.solve(&x);
+    let (back, _) = Mat::mul(&lf, &sx);
+    assert!(largest(&minus(&back.data, &x.data)) <= 1e-12, "Λ_F⁻¹");
+    let (tx, _) = du.lambda_f.solve_transposed(&x);
+    let (back, _) = Mat::mul(&transpose(&lf), &tx);
+    assert!(largest(&minus(&back.data, &x.data)) <= 1e-12, "Λ_F⁻ᵀ");
+}
+
+#[test]
+#[ignore = "profile: the step's explicit cluster, n = 9 (run by name, --nocapture)"]
+fn profile_explicit_cluster() {
+    let n = 9;
+    let s = cluster();
+    let w = Work::default();
+    let p: Vec<usize> = (0..s.dimension).filter(|&k| s.ground_like[k]).collect();
+    eprintln!("d {}, s {}, q {}, r {}", s.dimension, p.len(), s.dimension - p.len(), s.b.cols);
+    let _ = w;
+    let (f, w) = fold_maps(&s, &p, 2).unwrap();
+    eprintln!("fold_maps(2): work {:.3e}, {:?}", w.0, f.errors);
+    let (_, w) = fold_slow(&s, &p).unwrap();
+    eprintln!("its map part: work {:.3e}", w.0);
+    let mut draw = Draw(2);
+    let probes = [draw.mat(n, true), draw.mat(n, true), draw.mat(n, true)];
+    let (_, w) = fast_noise(&f, &probes).unwrap();
+    eprintln!("fast_noise: work {:.3e}", w.0);
 }
