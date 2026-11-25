@@ -32,14 +32,45 @@ pub struct Making {
 /// The node's probes per lab axis a and beat slot (spec `17_select.md` §2.3), n × n row-major each, slots one after
 /// another ([S·n²] per axis), made once per node where `Making::probes`:
 /// - `force[a]` = F_tot,a = ∂_aH_eff − (i/2)Σ_c (L_c†∂_aL_c − ∂_aL_c†L_c), the force probe with the channels' gradients;
-/// - `diffusion[a]` = D_loc,a = Σ_c k_c²·⟨n_a²⟩_c·L_c†L_c + ½Σ_c ∂_aL_c†∂_aL_c (1/µm²/µs): the emitted recoil by the
-///   class's wave number and its axis's dipole pattern (`NodeLayout::patterns`), the absorbed one the channels'
-///   gradients' second moment (∂L_c holds the absorbed light's wave vector). The explicit model's K_f is the step's.
-/// Each product of two components lands on the slot of their decay pair.
+/// - `emission[ab]` = Σ_c k_c²·⟨n_a n_b⟩_c·L_c†L_c (1/µm²/µs): the emitted recoil by the class's wave number and its
+///   axis's dipole pattern (`NodeLayout::patterns`);
+/// - `gradient[ab]` = ½Σ_c sym(∂_aL_c†∂_bL_c) = ¼Σ_c (∂_aL_c†∂_bL_c + ∂_bL_c†∂_aL_c): the absorbed recoil, the channels'
+///   gradients' second moment (∂L_c holds the absorbed light's wave vector).
+///
+/// Both are symmetric 3 × 3 tensors on the lab axes, six parts each in the order xx, yy, zz, xy, xz, yz (`tensor_index`).
+/// D_loc,ab = emission[ab] + gradient[ab] (`diffusion`); the step reads `gradient` alone (its jumps carry the emitted
+/// recoil), the selection the diagonal of the sum. The explicit model's K_f is the step's. Each product of two
+/// components lands on the slot of their decay pair.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Probes {
     pub force: [Vec<C64>; 3],
-    pub diffusion: [Vec<C64>; 3],
+    pub emission: [Vec<C64>; 6],
+    pub gradient: [Vec<C64>; 6],
+}
+
+/// The part of the lab-axis pair (a, b) in a symmetric tensor's six: xx, yy, zz, xy, xz, yz.
+pub fn tensor_index(a: usize, b: usize) -> usize {
+    match (a.min(b), a.max(b)) {
+        (0, 0) => 0,
+        (1, 1) => 1,
+        (2, 2) => 2,
+        (0, 1) => 3,
+        (0, 2) => 4,
+        _ => 5,
+    }
+}
+
+/// The lab-axis pairs of the six parts.
+const PAIRS: [(usize, usize); 6] = [(0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2)];
+
+impl Probes {
+    /// D_loc,ab = emission[ab] + gradient[ab] on slot `slot` (n × n row-major), into `out`. Work: n² `MOVED`.
+    pub fn diffusion(&self, a: usize, b: usize, slot: usize, n: usize, out: &mut Vec<C64>) {
+        let k = tensor_index(a, b);
+        let range = slot * n * n..(slot + 1) * n * n;
+        out.clear();
+        out.extend(self.emission[k][range.clone()].iter().zip(&self.gradient[k][range]).map(|(e, g)| *e + *g));
+    }
 }
 
 /// One component of a photon class (spec 12 §8 `classes`).
@@ -160,11 +191,11 @@ impl Node {
         self.work = Work(0.0);
         self.probes_made = making.probes;
         let probe_len = if making.probes { self.decay.len() } else { 0 };
-        for v in self.probes.force.iter_mut().chain(self.probes.diffusion.iter_mut()) {
+        for v in self.probes.force.iter_mut().chain(self.probes.emission.iter_mut()).chain(self.probes.gradient.iter_mut()) {
             v.clear();
             v.resize(probe_len, C64::ZERO);
         }
-        Work(MOVED * (self.layout.clears.len() + self.decay.len() + 2 * self.jump.len() + lift_len + 6 * probe_len) as f64)
+        Work(MOVED * (self.layout.clears.len() + self.decay.len() + 2 * self.jump.len() + lift_len + 15 * probe_len) as f64)
     }
 
     /// n, P's states.
@@ -260,9 +291,12 @@ impl Node {
                         for a in 0..3 {
                             // L†∂L − ∂L†L; the force's −(i/2)(…) after the loop.
                             self.probes.force[a][at] += x.conj() * gy[a] - gx[a].conj() * y;
-                            self.probes.diffusion[a][at] += xy * (k2 * pattern[a][a]) + gx[a].conj() * gy[a] * 0.5;
                         }
-                        count += 9;
+                        for (k, &(a, b)) in PAIRS.iter().enumerate() {
+                            self.probes.emission[k][at] += xy * (k2 * pattern[a][b]);
+                            self.probes.gradient[k][at] += (gx[a].conj() * gy[b] + gx[b].conj() * gy[a]) * 0.25;
+                        }
+                        count += 24;
                     }
                 }
             }
@@ -453,7 +487,7 @@ mod probe_tests {
         let comp = |start: u32, entries: Vec<(u16, u16)>| ComponentLayout { axis: 0, slot: 0, reference: 0, start, end: start + entries.len() as u32, entries };
         let class = Class { wave_number: 8.0, spread: 0.0, absorbed: 0.0 };
         let classes = vec![ClassLayout { class, components: vec![comp(0, vec![(0, 0), (0, 1), (1, 1)])] }];
-        let pattern = [[0.4, 0.0, 0.0], [0.0, 0.4, 0.0], [0.0, 0.0, 0.2]];
+        let pattern = [[0.4, 0.05, 0.0], [0.05, 0.4, -0.02], [0.0, -0.02, 0.2]];
         let layout = Arc::new(NodeLayout {
             n: 2,
             beats: vec![rest],
@@ -486,21 +520,25 @@ mod probe_tests {
             m
         };
         let lm = dense(&|e| l[e]);
-        for a in 0..3 {
-            let dm = dense(&|e| g[e][a]);
-            for i in 0..2 {
-                for j in 0..2 {
-                    let (mut ldl, mut dll, mut ll, mut dd) = (C64::ZERO, C64::ZERO, C64::ZERO, C64::ZERO);
-                    for b in 0..2 {
-                        ldl += lm[b][i].conj() * dm[b][j];
-                        dll += dm[b][i].conj() * lm[b][j];
-                        ll += lm[b][i].conj() * lm[b][j];
-                        dd += dm[b][i].conj() * dm[b][j];
-                    }
-                    let f = grad0[a * 4 + i * 2 + j] - C64::new(0.0, 0.5) * (ldl - dll);
-                    let d = ll * (64.0 * pattern[a][a]) + dd * 0.5;
+        let dms: Vec<[[C64; 2]; 2]> = (0..3).map(|a| dense(&|e| g[e][a])).collect();
+        let prod = |p: &[[C64; 2]; 2], q: &[[C64; 2]; 2], i: usize, j: usize| (0..2).fold(C64::ZERO, |acc, b| acc + p[b][i].conj() * q[b][j]);
+        for i in 0..2 {
+            for j in 0..2 {
+                for a in 0..3 {
+                    let f = grad0[a * 4 + i * 2 + j] - C64::new(0.0, 0.5) * (prod(&lm, &dms[a], i, j) - prod(&dms[a], &lm, i, j));
                     assert!((probes.force[a][i * 2 + j] - f).abs() <= 1e-14, "F axis {a} ({i},{j})");
-                    assert!((probes.diffusion[a][i * 2 + j] - d).abs() <= 1e-12, "D axis {a} ({i},{j})");
+                }
+                for a in 0..3 {
+                    for b in 0..3 {
+                        let k = tensor_index(a, b);
+                        let em = prod(&lm, &lm, i, j) * (64.0 * pattern[a][b]);
+                        let gr = (prod(&dms[a], &dms[b], i, j) + prod(&dms[b], &dms[a], i, j)) * 0.25;
+                        assert!((probes.emission[k][i * 2 + j] - em).abs() <= 1e-12, "emission ({a},{b}) ({i},{j})");
+                        assert!((probes.gradient[k][i * 2 + j] - gr).abs() <= 1e-14, "gradient ({a},{b}) ({i},{j})");
+                        let mut d = Vec::new();
+                        probes.diffusion(a, b, 0, 2, &mut d);
+                        assert!((d[i * 2 + j] - (em + gr)).abs() <= 1e-12, "D ({a},{b}) ({i},{j})");
+                    }
                 }
             }
         }
