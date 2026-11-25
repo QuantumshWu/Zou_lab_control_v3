@@ -8,6 +8,8 @@
 
 mod convert;
 mod landing;
+#[cfg(all(test, feature = "prof"))]
+mod memory;
 mod nominate;
 pub mod paths;
 mod recheck;

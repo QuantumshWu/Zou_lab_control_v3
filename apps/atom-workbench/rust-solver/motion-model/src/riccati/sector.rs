@@ -17,7 +17,7 @@
 //!   never stored dense (`kron.rs`).
 
 use super::rates::Rates;
-use super::rates::{pattern, Part};
+use super::rates::{channel_views, union, Part};
 use super::{Basis, Sector, Spectrum};
 use crate::blocks::{ground_centre, ground_like_of, ground_locals, BlockEig};
 use crate::node::Node;
@@ -38,19 +38,21 @@ impl Sector {
         let (spectrum, mut work) = Sector::spectrum(node, eig, t)?;
         let n = node.dimension();
         let phases: Vec<C64> = node.beats().iter().map(|w| C64::cis(-w.value * t)).collect();
-        // Each channel on its values' nonzeros, composed there.
-        let mut sparse = Vec::with_capacity(node.channels().len());
-        for c in node.channels() {
-            let (at, w) = pattern(n, c.components.iter().map(|p| &p.value));
-            work += w;
+        // Each channel on its values' nonzeros, composed there, read off the node's sparse components.
+        let _ = n;
+        let views = channel_views(node);
+        let mut sparse = Vec::with_capacity(views.len());
+        for c in &views {
+            let at = union(c.parts.iter().flat_map(|p| p.nonzero(None)));
+            work += Work(MOVED * c.parts.iter().map(|p| p.at.len()).sum::<usize>() as f64);
             let mut l = vec![C64::ZERO; at.len()];
-            for p in &c.components {
+            for p in &c.parts {
                 let ph = phases[p.slot];
-                for (z, &(i, k)) in l.iter_mut().zip(&at) {
-                    *z = z.mul_add(p.value[(i, k)], ph);
+                for (z, v) in l.iter_mut().zip(p.value_on(&at)) {
+                    *z = z.mul_add(v, ph);
                 }
             }
-            work += Work(COMPLEX * (c.components.len() * at.len()) as f64);
+            work += Work(COMPLEX * (c.parts.len() * at.len()) as f64);
             sparse.push((at, l));
         }
         let terms: Vec<Refill<'_>> = sparse.iter().map(|(at, l)| Refill { at, mats: vec![l.as_slice()], pairs: vec![(0, 0, 1.0)] }).collect();
@@ -78,14 +80,22 @@ impl Sector {
             }
         }
         work += Work(COMPLEX * (phases.len() * n * n) as f64);
-        let dense = node.channels();
-        for (c, ch) in dense.iter().enumerate() {
-            for p in &ch.components {
-                lands_on_ground(c, &p.value)?;
+        // The channels' components, sparse: their values on the ground rows alone; the closure follows each value's
+        // and each gradient's nonzero places apart, as the dense matrices' structure.
+        let views = channel_views(node);
+        let mut maps: Vec<Vec<(usize, usize)>> = Vec::new();
+        for (c, ch) in views.iter().enumerate() {
+            for p in &ch.parts {
+                if let Some((i, _)) = p.nonzero(None).find(|&(i, _)| i >= GROUND.min(n)) {
+                    return Err(format!("channel {c} lands on state {i}, not a ground state"));
+                }
+                maps.push(p.nonzero(None).collect());
+                for i in 0..3 {
+                    maps.push(p.nonzero(Some(i)).collect());
+                }
             }
         }
-        let reach: Vec<&Mat> = dense.iter().flat_map(|c| c.components.iter().flat_map(|p| std::iter::once(&p.value).chain(p.gradient.iter()))).collect();
-        let (spectrum, w) = spectrum_of(&g, eig, t, &reach)?;
+        let (spectrum, w) = spectrum_of(&g, eig, t, &maps)?;
         Ok((spectrum, work + w))
     }
 
@@ -97,7 +107,8 @@ impl Sector {
         for (c, l) in channels.iter().enumerate() {
             lands_on_ground(c, l)?;
         }
-        let maps: Vec<&Mat> = channels.iter().chain(reach.iter().copied()).collect();
+        let places = |m: &Mat| -> Vec<(usize, usize)> { (0..m.rows * m.cols).filter(|&e| m.data[e] != C64::ZERO).map(|e| (e / m.cols, e % m.cols)).collect() };
+        let maps: Vec<Vec<(usize, usize)>> = channels.iter().chain(reach.iter().copied()).map(places).collect();
         let (spectrum, work) = spectrum_of(g, eig, t, &maps)?;
         let sparse: Vec<(Vec<(usize, usize)>, Vec<C64>)> = channels.iter().map(|l| sparse_of(l)).collect();
         let terms: Vec<Refill<'_>> = sparse.iter().map(|(at, l)| Refill { at, mats: vec![l.as_slice()], pairs: vec![(0, 0, 1.0)] }).collect();
@@ -125,9 +136,9 @@ fn lands_on_ground(c: usize, l: &Mat) -> Result<(), String> {
     Ok(())
 }
 
-/// The μ part of the generator `g` (n × n, at time t) on the dressed basis `eig`, the closure following `maps`'
-/// structure (`Sector::spectrum`, `Sector::build`). Work: counted.
-fn spectrum_of(g: &Mat, eig: &BlockEig, t: f64, maps: &[&Mat]) -> Result<(Spectrum, Work), String> {
+/// The μ part of the generator `g` (n × n, at time t) on the dressed basis `eig`, the closure following `maps`' (each
+/// a matrix's nonzero places (row, column)) structure (`Sector::spectrum`, `Sector::build`). Work: counted.
+fn spectrum_of(g: &Mat, eig: &BlockEig, t: f64, maps: &[Vec<(usize, usize)>]) -> Result<(Spectrum, Work), String> {
     let n = g.rows;
     let mut work = Work::default();
     // The dressed states, block after block, and V, W on the node's states.
@@ -171,26 +182,18 @@ fn spectrum_of(g: &Mat, eig: &BlockEig, t: f64, maps: &[&Mat]) -> Result<(Spectr
     for &(x, y) in &queue {
         member[x * nb + y] = true;
     }
-    // targets[c][X]: the blocks channel c reaches from block X.
+    // targets[c][X]: the blocks channel c reaches from block X (a nonzero (i, a), a in X, reaches blk(i)).
     let targets: Vec<Vec<Vec<usize>>> = maps
         .iter()
         .map(|l| {
-            (0..nb)
-                .map(|x| {
-                    let mut to = vec![false; nb];
-                    for &a in &eig.eig.blocks[x] {
-                        for i in 0..n {
-                            if l[(i, a)] != C64::ZERO {
-                                to[block_of[i]] = true;
-                            }
-                        }
-                    }
-                    (0..nb).filter(|&k| to[k]).collect()
-                })
-                .collect()
+            let mut to = vec![false; nb * nb];
+            for &(i, a) in l {
+                to[block_of[a] * nb + block_of[i]] = true;
+            }
+            (0..nb).map(|x| (0..nb).filter(|&k| to[x * nb + k]).collect()).collect()
         })
         .collect();
-    work += Work((maps.len() * n * n) as f64);
+    work += Work(maps.iter().map(|l| l.len() + nb * nb).sum::<usize>() as f64);
     while let Some((x, y)) = queue.pop() {
         for t in &targets {
             for &tx in &t[x] {

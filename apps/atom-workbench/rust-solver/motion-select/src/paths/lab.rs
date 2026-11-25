@@ -62,11 +62,26 @@ pub(crate) fn at(node: &Node, t: f64) -> (Lab, Work) {
     let n = node.dimension();
     let mut work = Work::default();
     let phases: Vec<C64> = node.beats().iter().map(|b| phase(b.value, t)).collect();
-    let channels = node.channels();
-    let mut jumps = Vec::with_capacity(channels.len());
-    for ch in &channels {
-        let value = compose(n, ch.components.iter().map(|p| (phases[p.slot], &p.value.data[..])), &mut work);
-        let gradient = [0, 1, 2].map(|i| compose(n, ch.components.iter().map(|p| (phases[p.slot], &p.gradient[i].data[..])), &mut work));
+    // The jumps from the node's sparse components (`riccati::channel_views`), each element summed over the components
+    // in their order as the dense matrices' composition sums it (a component without the element adds a nought, which
+    // leaves the sum's bits): no n × n matrix made per component (round 17).
+    let views = motion_model::riccati::channel_views(node);
+    let mut jumps = Vec::with_capacity(views.len());
+    for ch in &views {
+        let mut value = Mat::zeros(n, n);
+        let mut gradient = [Mat::zeros(n, n), Mat::zeros(n, n), Mat::zeros(n, n)];
+        for p in &ch.parts {
+            let ph = phases[p.slot];
+            for (e, &(b, a)) in p.at.iter().enumerate() {
+                let k = b as usize * n + a as usize;
+                value.data[k] = value.data[k].mul_add(ph, p.value[e]);
+                for (i, g) in gradient.iter_mut().enumerate() {
+                    g.data[k] = g.data[k].mul_add(ph, p.grad[e][i]);
+                }
+            }
+            // A multiply-add and the element's read, per element and matrix.
+            work += Work((COMPLEX + MOVED) * (4 * p.at.len()) as f64);
+        }
         jumps.push(Jump { value, gradient });
     }
     let decay = compose(n, phases.iter().enumerate().map(|(k, ph)| (*ph, node.decay(k))), &mut work);
