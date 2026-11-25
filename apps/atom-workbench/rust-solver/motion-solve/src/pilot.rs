@@ -255,8 +255,14 @@ pub(crate) fn analyse(
         if ts.is_empty() {
             return false;
         }
+        #[cfg(feature = "prof")]
+        let clock = std::time::Instant::now();
         let (at_fine, w1) = runner.observe_points(model, tau, fine, &ts);
         let (at_coarse, w2) = runner.observe_points(model, step, coarse, &ts);
+        #[cfg(feature = "prof")]
+        let t_runs = clock.elapsed().as_secs_f64();
+        #[cfg(feature = "prof")]
+        let n_points = ts.len();
         *work += w1;
         *work += w2;
         for ((&t, of), oc) in ts.iter().zip(at_fine).zip(at_coarse) {
@@ -279,6 +285,9 @@ pub(crate) fn analyse(
         }
         points.insert(t.to_bits(), (AnalysisReading { t, values }, f, fl, c, cl, of));
         }
+        // The measurement's line (feature `prof`, tests only): one round's pass and its reads.
+        #[cfg(feature = "prof")]
+        eprintln!("PILOT analysis round: {n_points} points, the two levels' passes {t_runs:.2} s, the reads {:.2} s", clock.elapsed().as_secs_f64() - t_runs);
         true
     };
     let ends = (step, schedule.end);
@@ -393,13 +402,34 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, is_g: bool, ladder: &Ladder,
     loop {
         outbox.stage(Stage::Pilot { rung, tau: ladder.rungs[rung] });
         let tau = ladder.rungs[rung];
+        #[cfg(feature = "prof")]
+        let clock = std::time::Instant::now();
         let fine = level_runs(tau, groups, &mut work, &mut made, outbox);
+        #[cfg(feature = "prof")]
+        let t_fine = clock.elapsed().as_secs_f64();
         let coarse = level_runs(2.0 * tau, groups, &mut work, &mut made, outbox);
+        #[cfg(feature = "prof")]
+        let t_coarse = clock.elapsed().as_secs_f64() - t_fine;
+        #[cfg(feature = "prof")]
+        eprintln!("PILOT rung {rung} τ {tau}: {} runs, τ {t_fine:.2} s, 2τ {t_coarse:.2} s", fine.len());
         let coarsest_key = (4.0 * tau).to_bits();
         let coarsest: Option<Vec<(Trajectory, Outcome)>> = numbers_of_groups(0, groups).iter().map(|n| made.get(&(coarsest_key, *n)).cloned()).collect();
         let mut read = pair(&setup.initial(), setup.hbar_over_mass, schedule, &fine, &coarse, coarsest.as_deref());
+        #[cfg(feature = "prof")]
+        let t_pair = clock.elapsed().as_secs_f64() - t_fine - t_coarse;
         let (analysis, at_times, observed) = analyse(runner, model, tau, &fine, &coarse);
         read.append(at_times);
+        // The measurement's progress line (feature `prof`, tests only): the level, its runs, the parts' wall seconds.
+        #[cfg(feature = "prof")]
+        eprintln!(
+            "PILOT rung {rung} τ {tau} groups {groups} runs {} steps {} jumps {}: τ runs {t_fine:.2} s, 2τ runs {t_coarse:.2} s, pair read {t_pair:.2} s, analysis {:.2} s ({} points); verdict {:?}",
+            fine.len(),
+            fine.iter().map(|(_, o)| o.steps).sum::<u64>(),
+            fine.iter().map(|(_, o)| o.jumps).sum::<u64>(),
+            clock.elapsed().as_secs_f64() - t_fine - t_coarse - t_pair,
+            analysis.len(),
+            read.verdict()
+        );
         work += read.work;
         let per_us = work_per_us(&fine);
         let n = fine.len();

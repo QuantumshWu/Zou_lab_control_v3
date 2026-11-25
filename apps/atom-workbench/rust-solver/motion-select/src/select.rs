@@ -176,6 +176,15 @@ pub struct Choice {
     pub(crate) context: Option<Arc<Context>>,
 }
 
+#[cfg(feature = "testing")]
+impl Choice {
+    /// A choice given, not selected (feature `testing`, tests only: motion-solve's `tests::stages` measures the scout,
+    /// pilot and product run on a model named outright): P, no accounts (A unmeasured), no record, nothing to recheck.
+    pub fn given(p: Retained) -> Choice {
+        Choice { p, accounts: Vec::new(), record: Vec::new(), failures: Vec::new(), context: None }
+    }
+}
+
 impl Choice {
     /// Every reading's A at time t, linear between the output times, held beyond the first and the last (spec §7).
     /// Work: none counted.

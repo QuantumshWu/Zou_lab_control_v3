@@ -20,6 +20,8 @@ rayon = "=1.12.0"
 # The end-to-end report reads a contract request's JSON file (tests::report, ZLC_REQUEST).
 serde_json = { version = "1.0", features = ["float_roundtrip"] }
 motion-atom = { path = "../motion-atom", features = ["testing"] }
+# tests::stages names the model outright (`Choice::given`).
+motion-select = { path = "../motion-select", features = ["testing"] }
 
 [features]
 # Profiling counters, measurement only: off in every released build (03_engineering.md §1).
