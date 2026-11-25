@@ -9,13 +9,13 @@
 //!   B_c = W̃_c G₀ W_c about its centre c_c (the mean of its states' Re G₀ at s = ½) (impl-n fold_table.rs l.18–27).
 //!   An eigenpair goes to the cluster its projector's diagonal weighs most; where a cluster does not get as many as it
 //!   has states (its level crosses another on [0, 1]) the block is not tabled.
-//! - **Pieces**: per piece [a, b] the Chebyshev coefficients at the Lobatto points of W, W̃, every B_c − c_c and
-//!   T̂ = W̃ S W. A piece holds where every quantity's last two coefficients are within its rounding floor, n·u times the
-//!   moduli of the products that made it at the samples (impl-n `Sample::floors`). The degree doubles from 1 while the
-//!   tail falls by half at a doubling; a piece that stalls is halved while its halves' tails fall by half of its own,
-//!   else it is taken at its plateau, the samples' own rounding, its tail over the floors booked (impl-n
-//!   fold_table.rs l.29–38). Where a piece cannot be halved in floating point the block is not tabled. (No starting
-//!   degree 8 and no cluster distance ‖S‖/4: the clusters are the atom's levels.)
+//! - **Pieces**: [0, 1] one piece; the Chebyshev coefficients at the Lobatto points of W, W̃, every B_c − c_c and
+//!   T̂ = W̃ S W, the degree N = 16, 32, 64, … until every quantity's coefficients chop by Chebfun's `standardChop`
+//!   (Aurentz & Trefethen, "Chopping a Chebyshev series", ACM TOMS 43(4), 2017; `standard_chop`): the plateau is found
+//!   in the coefficients' own envelope, its height given by them, no floor estimated beforehand and no two noises
+//!   compared. The series kept to the largest cutoff over the quantities; what the samples' own errors leave in it is
+//!   booked by the piece's residuals (W̃W − 1, W̃G₀W − B and T̂ − W̃SW of the series, `residuals`). No plateau by
+//!   degree `MAX_DEGREE`: the block is not tabled.
 //! - **r(s)**: per piece, per sample s_i and amplitude sum z, Rn_i = max_{a∈z} √(‖R‖₁‖R‖∞), R = (z_a(s_i) − G₀(s_i))⁻¹;
 //!   at a node r(s) = min_i Rn_i/(1 − |s − s_i|·Rn_i·drift_z), drift_z = max_a √(‖e_a − S‖₁‖e_a − S‖∞) (PLAN l.265:
 //!   A(s) = A(s_i) + (s − s_i)(e_a − S), a Neumann series; no eigenvector condition number).
@@ -39,7 +39,7 @@ pub struct TableCluster {
 
 /// One piece of s (§7.5): its ends, its degree, the coefficients `[degree + 1][width]` of the row
 /// [W (d²) | W̃ (d²) | per cluster B_c − c_c (m_c²) | T̂ (d²)], the samples and per amplitude sum of the block its Rn at
-/// each sample, the largest tail over its floor.
+/// each sample, the chopped plateau's height.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TablePiece {
     pub a: f64,
@@ -49,9 +49,11 @@ pub struct TablePiece {
     pub samples: Vec<f64>,
     /// Per amplitude sum of the block (in `BlockTable::sums`' order), per sample, Rn_i.
     pub norms: Vec<Vec<f64>>,
+    /// The largest coefficient chopped off over its quantity's largest (the plateau's height, relative), over the
+    /// quantities.
     pub tail: f64,
-    /// sup over the piece of [‖W̃W − 1‖, ‖W̃G₀W − B‖] of the series the node evaluates (`residuals`).
-    pub residual: [f64; 2],
+    /// sup over the piece of [‖W̃W − 1‖, ‖W̃G₀W − B‖, ‖T̂ − W̃SW‖] of the series the node evaluates (`residuals`).
+    pub residual: [f64; 3],
 }
 
 /// A block's table (§7.5).
@@ -92,8 +94,9 @@ pub(crate) struct Read {
     /// Per amplitude sum of the block its r(s) (∞ where no sample bounds it).
     pub norms: Vec<f64>,
     /// The decomposition's residual at s, booked as N = V⁻¹V and M = V⁻¹G₀V: [‖N − 1‖, ‖M − Λ‖] bounded by the
-    /// piece's (`TablePiece::residual`) through the clusters' U, ‖U⁻¹‖‖U‖, and the clusters' own ‖U⁻¹B_cU − Λ_c‖.
-    pub residual: [f64; 2],
+    /// piece's (`TablePiece::residual`) through the clusters' U, ‖U⁻¹‖‖U‖, and the clusters' own ‖U⁻¹B_cU − Λ_c‖; and
+    /// ‖T̂_s − V⁻¹SV‖ of the slope read, ‖U⁻¹‖‖U‖ times the piece's ‖T̂ − W̃SW‖.
+    pub residual: [f64; 3],
 }
 
 /// √(‖M‖₁‖M‖∞) of a d × d row-major matrix.
@@ -103,32 +106,6 @@ fn norm_bound(m: &[C64], d: usize) -> f64 {
     (one * inf).sqrt()
 }
 
-/// |A|·|B| elementwise moduli, d × d.
-fn moduli_product(a: &[f64], b: &[f64], d: usize) -> Vec<f64> {
-    let mut out = vec![0.0; d * d];
-    for i in 0..d {
-        for k in 0..d {
-            let x = a[i * d + k];
-            if x != 0.0 {
-                for j in 0..d {
-                    out[i * d + j] += x * b[k * d + j];
-                }
-            }
-        }
-    }
-    out
-}
-
-fn moduli(m: &Mat) -> Vec<f64> {
-    m.data.iter().map(|z| z.abs()).collect()
-}
-
-/// One sample of a block at s: its row (the piece's width), each quantity's floor ([W, W̃, B_c…, T̂]), per amplitude sum
-/// its Rn.
-struct Sample {
-    row: Vec<C64>,
-    floors: Vec<f64>,
-}
 
 /// Per amplitude sum of the block its Rn at s: the columns' resolvents at z_a(s) by LU, max √(‖R‖₁‖R‖∞) (∞ where
 /// singular). Work: counted.
@@ -161,7 +138,7 @@ fn resolvent_norms(plan: &FoldPlan, x: usize, sums: &[usize], s: f64) -> (Vec<f6
 }
 
 /// The quantities' ranges in a row: [W, W̃, B_c per cluster, T̂].
-fn ranges(d: usize, clusters: &[TableCluster]) -> Vec<(usize, usize)> {
+pub(super) fn ranges(d: usize, clusters: &[TableCluster]) -> Vec<(usize, usize)> {
     let d2 = d * d;
     let mut out = vec![(0, d2), (d2, 2 * d2)];
     let mut at = 2 * d2;
@@ -181,14 +158,31 @@ fn generator(plan: &FoldPlan, x: usize, s: f64) -> Mat {
     from_fn(d, d, |i, j| blk.b[i * d + j] + blk.s[i * d + j] * s)
 }
 
-/// A block's sample at s (impl-n fold_table.rs `sample`, l.359–480). Err where the spectrum does not converge or the
-/// eigenpairs do not match the clusters' states.
-fn sample(plan: &FoldPlan, x: usize, clusters: &[TableCluster], s: f64) -> Result<(Sample, Work), String> {
+/// A block's sample at s (impl-n fold_table.rs `sample`, l.359–480), of G₀(s) shaken by `shake`·max|G₀|·(ξ + iη)
+/// elementwise where `shake` > 0 (`shake`: the samples' accuracy measured). Err where the spectrum does not converge
+/// or the eigenpairs do not match the clusters' states.
+pub(super) fn sample(plan: &FoldPlan, x: usize, clusters: &[TableCluster], s: f64, shake: f64) -> Result<(Vec<C64>, Work), String> {
     let blk = &plan.blocks[x];
     let d = blk.states.len();
     let d2 = d * d;
     let mut work = Work::default();
-    let g = generator(plan, x, s);
+    let mut g = generator(plan, x, s);
+    if shake > 0.0 {
+        let most = g.data.iter().map(|z| z.abs()).fold(0.0, f64::max);
+        for (k, z) in g.data.iter_mut().enumerate() {
+            *z += C64::new(jitter(SHAKE_SEED, s, 2 * k as u64), jitter(SHAKE_SEED, s, 2 * k as u64 + 1)).scale(shake * most);
+        }
+    }
+    #[cfg(test)]
+    {
+        let (dg, _, seed) = PERTURB.with(|p| p.get());
+        if dg > 0.0 {
+            let most = g.data.iter().map(|z| z.abs()).fold(0.0, f64::max);
+            for (k, z) in g.data.iter_mut().enumerate() {
+                *z += C64::new(jitter(seed, s, 2 * k as u64), jitter(seed, s, 2 * k as u64 + 1)).scale(dg * most);
+            }
+        }
+    }
     let (sp, w) = Spectrum::of_no_kappa(&g).map_err(|e| format!("s = {s}: no spectrum ({e:?})"))?;
     work += w;
     let (v, vi) = (&sp.eig.right, &sp.eig.left);
@@ -198,10 +192,8 @@ fn sample(plan: &FoldPlan, x: usize, clusters: &[TableCluster], s: f64) -> Resul
     if clusters.iter().enumerate().any(|(c, cl)| of.iter().filter(|&&o| o == c).count() != cl.states.len()) {
         return Err(format!("s = {s}: the eigenpairs do not match the clusters' states (a level crosses another)"));
     }
-    let (va, via) = (moduli(v), moduli(vi));
     let mut w_mat = zeros(d, d);
     let mut wt = zeros(d, d);
-    let mut p_scale = 0.0_f64;
     for (c, cl) in clusters.iter().enumerate() {
         let mut p = zeros(d, d);
         for k in (0..d).filter(|&k| of[k] == c) {
@@ -209,7 +201,6 @@ fn sample(plan: &FoldPlan, x: usize, clusters: &[TableCluster], s: f64) -> Resul
                 let vik = v[(i, k)];
                 for j in 0..d {
                     p[(i, j)] += vik * vi[(k, j)];
-                    p_scale = p_scale.max(va[i * d + k] * via[k * d + j]);
                 }
             }
         }
@@ -237,38 +228,30 @@ fn sample(plan: &FoldPlan, x: usize, clusters: &[TableCluster], s: f64) -> Resul
     let (sw, w3) = Mat::mul(&smat, &w_mat);
     let (hat, w4) = Mat::mul(&wt, &sw);
     work += w1 + w2 + w3 + w4;
-    let (wa, wta) = (moduli(&w_mat), moduli(&wt));
-    let full_scale = moduli_product(&wta, &moduli_product(&moduli(&g), &wa, d), d);
-    let hat_scale = moduli_product(&wta, &moduli_product(&moduli(&smat), &wa, d), d);
-    let floor = |x: f64| d as f64 * UNIT_ROUNDOFF * x;
-    let mut floors = vec![floor(p_scale), floor(p_scale)];
     let mut row = Vec::with_capacity(3 * d2 + clusters.iter().map(|c| c.states.len().pow(2)).sum::<usize>());
     row.extend_from_slice(&w_mat.data);
     row.extend_from_slice(&wt.data);
     for cl in clusters {
         let m = cl.states.len();
-        let mut top = 0.0_f64;
         for i in 0..m {
             for j in 0..m {
-                let (r, c) = (cl.at + i, cl.at + j);
-                let mut z = full[(r, c)];
+                let mut z = full[(cl.at + i, cl.at + j)];
                 if i == j {
                     z -= C64::real(cl.centre);
                 }
                 row.push(z);
-                top = top.max(full_scale[r * d + c]);
             }
         }
-        floors.push(floor(top));
     }
     row.extend_from_slice(&hat.data);
-    floors.push(floor(hat_scale.iter().copied().fold(0.0, f64::max)));
-    Ok((Sample { row, floors }, work))
+    #[cfg(test)]
+    perturb_row(&mut row, s);
+    Ok((row, work))
 }
 
 /// The Chebyshev coefficients of rows sampled at the Lobatto points t_i = cos(πi/N), i = 0…N: f = Σ_k c_k T_k (the
 /// first and last halved in). `rows[i]` the samples, each `width` long; the result `[N + 1][width]`.
-fn chebyshev(rows: &[Vec<C64>], degree: usize) -> Vec<C64> {
+pub(super) fn chebyshev(rows: &[Vec<C64>], degree: usize) -> Vec<C64> {
     let width = rows[0].len();
     let n = degree;
     let mut out = vec![C64::ZERO; (n + 1) * width];
@@ -290,76 +273,145 @@ fn chebyshev(rows: &[Vec<C64>], degree: usize) -> Vec<C64> {
 }
 
 /// The Lobatto points of [a, b] for degree N, i = 0…N (t_i = cos(πi/N): from b down to a).
-fn lobatto(a: f64, b: f64, n: usize) -> Vec<f64> {
+pub(super) fn lobatto(a: f64, b: f64, n: usize) -> Vec<f64> {
     (0..=n).map(|i| 0.5 * (a + b) + 0.5 * (b - a) * (std::f64::consts::PI * i as f64 / n as f64).cos()).collect()
 }
 
-/// The largest over the quantities of its last two coefficients' modulus over its floor.
-fn tail(coef: &[C64], width: usize, degree: usize, ranges: &[(usize, usize)], floors: &[f64]) -> f64 {
-    let mut worst = 0.0_f64;
-    for (q, &(a, b)) in ranges.iter().enumerate() {
-        let mut top = 0.0_f64;
-        for k in degree.saturating_sub(1)..=degree {
-            for z in &coef[k * width + a..k * width + b] {
-                top = top.max(z.abs());
-            }
-        }
-        let f = floors[q];
-        worst = worst.max(if f > 0.0 { top / f } else if top > 0.0 { f64::INFINITY } else { 0.0 });
+/// The chop's least tolerance: Chebfun's default, the machine epsilon 2⁻⁵².
+const CHOP_TOL: f64 = f64::EPSILON;
+
+/// The largest degree a piece is sampled at; no plateau by then and the block is not tabled.
+const MAX_DEGREE: usize = 4096;
+
+/// Chebfun's `standardChop` (Aurentz & Trefethen, "Chopping a Chebyshev series", ACM TOMS 43(4) 33, 2017, §4; the
+/// Chebfun code `standardChop.m`), as published: `coeffs` the moduli of a series' coefficients from degree 0, `tol` the
+/// target relative accuracy. Returns the number of coefficients to keep, `coeffs.len()` where no plateau is found (not
+/// happy). The paper's parameters as derived there: 17 coefficients at least; a plateau from j to j2 = round(1.25·j + 5)
+/// with envelope(j2)/envelope(j) > r = 3·(1 − log e(j)/log tol); the cutoff where log10 of the envelope plus the line
+/// from 0 to −⅓·log10 tol is least, the envelope floored at tol^{7/6}.
+pub(super) fn standard_chop(coeffs: &[f64], tol: f64) -> usize {
+    let n = coeffs.len();
+    if tol >= 1.0 {
+        return 1;
     }
-    worst
+    if n < 17 {
+        return n;
+    }
+    // Step 1: the monotone envelope, normalized to begin with 1.
+    let mut m = vec![coeffs[n - 1]; n];
+    for j in (0..n - 1).rev() {
+        m[j] = coeffs[j].max(m[j + 1]);
+    }
+    if m[0] == 0.0 {
+        return 1;
+    }
+    let mut envelope: Vec<f64> = m.iter().map(|x| x / m[0]).collect();
+    // Step 2: the first point j − 1 followed by a plateau (1-based as the paper).
+    let mut plateau_point = 0;
+    let mut j2 = 0;
+    for j in 2..=n {
+        j2 = (1.25 * j as f64 + 5.0).round() as usize;
+        if j2 > n {
+            return n;
+        }
+        let (e1, e2) = (envelope[j - 1], envelope[j2 - 1]);
+        let r = 3.0 * (1.0 - e1.ln() / tol.ln());
+        if e1 == 0.0 || e2 / e1 > r {
+            plateau_point = j - 1;
+            break;
+        }
+    }
+    // Step 3: the cutoff where the envelope plus a line biased to the left is least.
+    if envelope[plateau_point - 1] == 0.0 {
+        return plateau_point;
+    }
+    let floor = tol.powf(7.0 / 6.0);
+    let j3 = envelope.iter().filter(|&&e| e >= floor).count();
+    if j3 < j2 {
+        j2 = j3 + 1;
+        envelope[j2 - 1] = floor;
+    }
+    let mut least = (f64::INFINITY, 1usize);
+    for k in 0..j2 {
+        let line = if j2 > 1 { k as f64 / (j2 - 1) as f64 } else { 0.0 } * (-1.0 / 3.0) * tol.log10();
+        let c = envelope[k].log10() + line;
+        if c < least.0 {
+            least = (c, k + 1);
+        }
+    }
+    (least.1 - 1).max(1)
 }
 
-/// One piece on [a, b] (§7.5): the degree doubled from 1 until the tail is within the floors, or until a doubling lowers
-/// it by less than the factor 1/√2 that a tail of the samples' own noise falls by: the samples carry independent
-/// rounding errors of some size σ, and the Lobatto transform's coefficients of such noise have the size σ·√(2/N), so a
-/// noise-dominated tail falls by 1/√2 at a doubling while a converging one falls by ρ^{−N} (Bernstein); the degree
-/// before is kept, the series cut after its last coefficient above the level it stopped at (impl-n fold_table.rs
-/// l.33–34: "the degree then cut to the last coefficient above it"). The floors are d·u times the moduli the sample's
-/// products are made of. Err where a sample fails.
+/// Per quantity (`ranges`) its coefficients' moduli from degree 0: at each degree the largest modulus of its entries.
+fn moduli_by_degree(coefficients: &[C64], width: usize, degree: usize, range: (usize, usize)) -> Vec<f64> {
+    (0..=degree).map(|k| coefficients[k * width + range.0..k * width + range.1].iter().map(|z| z.abs()).fold(0.0, f64::max)).collect()
+}
+
+/// Per quantity the samples' relative accuracy, measured (round 16, item 1): each sample made again of G₀ shaken
+/// normwise by u·max|G₀| (the eigensolver's backward error), the largest change over the quantity's largest modulus,
+/// at least `CHOP_TOL`. A sample's error is the eigensolver's u·‖G₀‖ through the clusters' projectors, whose condition
+/// is ‖G₀‖ over the clusters' gap (PGC 3D's Q block: 4.5·10⁷/416, its W 4·10⁵ u, its B_c 10⁶–10⁷ u), not the d·u of
+/// the products a sample is made of. Work: the samples again, counted.
+fn accuracy(plan: &FoldPlan, x: usize, clusters: &[TableCluster], points: &[f64], rows: &[Vec<C64>], rg: &[(usize, usize)], work: &mut Work) -> Result<Vec<f64>, String> {
+    let mut scale = vec![0.0_f64; rg.len()];
+    let mut change = vec![0.0_f64; rg.len()];
+    for (&s, row) in points.iter().zip(rows) {
+        let (shaken, w) = sample(plan, x, clusters, s, UNIT_ROUNDOFF)?;
+        *work += w;
+        for (q, &(lo, hi)) in rg.iter().enumerate() {
+            for k in lo..hi {
+                scale[q] = scale[q].max(row[k].abs());
+                change[q] = change[q].max((shaken[k] - row[k]).abs());
+            }
+        }
+    }
+    Ok(scale.iter().zip(&change).map(|(&s, &c)| if s > 0.0 { (c / s).max(CHOP_TOL) } else { CHOP_TOL }).collect())
+}
+
+/// One piece on [a, b] (§7.5): sampled at the Lobatto points of degree N = 16, 32, 64, … until every quantity's
+/// coefficients chop (`standard_chop` at the quantity's measured accuracy, `accuracy`: the plateau found in their own
+/// envelope, its height theirs); the series kept to the largest cutoff over the quantities. What the samples' errors
+/// leave in it the residuals book (`residuals`). Err where a sample fails or no plateau shows by `MAX_DEGREE`.
 fn piece(plan: &FoldPlan, x: usize, clusters: &[TableCluster], sums: &[usize], a: f64, b: f64, work: &mut Work) -> Result<TablePiece, String> {
     let d = plan.blocks[x].states.len();
     let rg = ranges(d, clusters);
-    let mut n = 1usize;
-    let mut best: Option<(f64, Vec<C64>, Vec<f64>, Vec<f64>, usize)> = None;
-    let (t, coefficients, floors, points, n) = loop {
+    let mut n = 16usize;
+    let mut tol: Vec<f64> = Vec::new();
+    let (coefficients, points, keep) = loop {
         let points = lobatto(a, b, n);
         let mut rows = Vec::with_capacity(n + 1);
-        let mut scales = vec![0.0_f64; rg.len()];
         for &s in &points {
-            let (smp, w) = sample(plan, x, clusters, s)?;
+            let (row, w) = sample(plan, x, clusters, s, 0.0)?;
             *work += w;
-            for (f, g) in scales.iter_mut().zip(&smp.floors) {
-                *f = f.max(*g);
-            }
-            rows.push(smp.row);
+            rows.push(row);
         }
-        let floors = scales;
+        if tol.is_empty() {
+            tol = accuracy(plan, x, clusters, &points, &rows, &rg, work)?;
+        }
         let width = rows[0].len();
         let coefficients = chebyshev(&rows, n);
         *work += Work(COMPLEX * ((n + 1) * (n + 1) * width) as f64);
-        let t = tail(&coefficients, width, n, &rg, &floors);
-        if t <= 1.0 {
-            break (t, coefficients, floors, points, n);
+        let cuts: Vec<usize> = rg.iter().zip(&tol).map(|(&q, &t)| standard_chop(&moduli_by_degree(&coefficients, width, n, q), t)).collect();
+        if cuts.iter().all(|&c| c < n + 1) {
+            break (coefficients, points, cuts.into_iter().max().unwrap_or(1));
         }
-        if let Some((tb, ..)) = &best {
-            if !(t < tb * std::f64::consts::FRAC_1_SQRT_2) {
-                break best.take().expect("the degree before");
-            }
+        if n >= MAX_DEGREE {
+            return Err(format!("no plateau in the Chebyshev coefficients by degree {MAX_DEGREE}"));
         }
-        best = Some((t, coefficients, floors, points, n));
         n *= 2;
     };
-    // The series cut after its last coefficient above the level it stopped at (in floors, per quantity).
     let width = coefficients.len() / (n + 1);
-    let level = t.max(1.0);
-    let mut degree = 0;
-    for k in 0..=n {
-        let above = rg.iter().enumerate().any(|(q, &(lo, hi))| coefficients[k * width + lo..k * width + hi].iter().any(|z| z.abs() > level * floors[q]));
-        if above {
-            degree = k;
-        }
-    }
+    // The plateau's height: the largest coefficient chopped off over its quantity's largest.
+    let tail = rg
+        .iter()
+        .map(|&q| {
+            let c = moduli_by_degree(&coefficients, width, n, q);
+            let top = c.iter().copied().fold(0.0, f64::max);
+            let dropped = c[keep..].iter().copied().fold(0.0, f64::max);
+            if top > 0.0 { dropped / top } else { 0.0 }
+        })
+        .fold(0.0, f64::max);
+    let degree = keep - 1;
     let coefficients = coefficients[..(degree + 1) * width].to_vec();
     // The resolvents' norms at the piece's samples.
     let mut norms = vec![Vec::with_capacity(n + 1); sums.len()];
@@ -370,9 +422,40 @@ fn piece(plan: &FoldPlan, x: usize, clusters: &[TableCluster], sums: &[usize], a
             z.push(r);
         }
     }
-    let mut p = TablePiece { a, b, degree, coefficients, samples: points, norms, tail: t, residual: [0.0; 2] };
+    let mut p = TablePiece { a, b, degree, coefficients, samples: points, norms, tail, residual: [0.0; 3] };
     p.residual = residuals(plan, x, clusters, &p, work);
     Ok(p)
+}
+
+// The tests' perturbations of a sample (the thread's): [G normwise, the row elementwise] relative, and a seed.
+#[cfg(test)]
+thread_local! {
+    pub(super) static PERTURB: std::cell::Cell<(f64, f64, u64)> = const { std::cell::Cell::new((0.0, 0.0, 0)) };
+}
+
+/// The seed of the accuracy's shake (any fixed number: the table the same at every making).
+const SHAKE_SEED: u64 = 0x5EED_0F_5A_4D_1E;
+
+/// A number in [−1, 1] from the seed, the sample's s and an index (splitmix64).
+fn jitter(seed: u64, s: f64, k: u64) -> f64 {
+    let mut z = seed ^ s.to_bits().rotate_left(17) ^ k.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    (z >> 11) as f64 / (1u64 << 52) as f64 - 1.0
+}
+
+/// Each element of the row times (1 + δ·(ξ + iη)).
+#[cfg(test)]
+fn perturb_row(row: &mut [C64], s: f64) {
+    let (_, dr, seed) = PERTURB.with(|p| p.get());
+    if dr == 0.0 {
+        return;
+    }
+    for (k, z) in row.iter_mut().enumerate() {
+        let k = k as u64 + (1 << 40);
+        *z += *z * C64::new(jitter(seed, s, 2 * k), jitter(seed, s, 2 * k + 1)).scale(dr);
+    }
 }
 
 /// √(‖M‖₁‖M‖∞) of a d × d row-major slice.
@@ -384,8 +467,9 @@ fn bound_of(m: &[C64], d: usize) -> f64 {
 /// blocks B(s) (block-diagonal, the centres on the diagonal) the polynomials the node evaluates, W̃W − 1 and
 /// W̃G₀W − B are polynomials in t of degree 2N + 1 at most; their Chebyshev coefficients by T_jT_k = (T_{j+k} + T_{|j−k|})/2,
 /// and sup_t ‖P(t)‖ ≤ Σ_m ‖P_m‖ (|T_m| ≤ 1). Each adds the node's own evaluation of the sums, (N + 1)·u times the
-/// products of the series' norms summed. Returns [sup ‖W̃W − 1‖, sup ‖W̃G₀W − B‖]. Work: (N + 1)²·d³ a product, counted.
-fn residuals(plan: &FoldPlan, x: usize, clusters: &[TableCluster], p: &TablePiece, work: &mut Work) -> [f64; 2] {
+/// products of the series' norms summed. Returns [sup ‖W̃W − 1‖, sup ‖W̃G₀W − B‖, sup ‖T̂ − W̃SW‖] (the last the slope's
+/// table against the product of the two others'). Work: (N + 1)²·d³ a product, counted.
+fn residuals(plan: &FoldPlan, x: usize, clusters: &[TableCluster], p: &TablePiece, work: &mut Work) -> [f64; 3] {
     let blk = &plan.blocks[x];
     let d = blk.states.len();
     let d2 = d * d;
@@ -393,6 +477,7 @@ fn residuals(plan: &FoldPlan, x: usize, clusters: &[TableCluster], p: &TablePiec
     let width = p.coefficients.len() / (n + 1);
     let series = |off: usize| -> Vec<Mat> { (0..=n).map(|k| Mat { rows: d, cols: d, data: p.coefficients[k * width + off..k * width + off + d2].to_vec() }).collect() };
     let (w, wt) = (series(0), series(d2));
+    let hat = series(2 * d2 + clusters.iter().map(|c| c.states.len().pow(2)).sum::<usize>());
     // B per order: the clusters' blocks laid on the block, the centres on order 0's diagonal.
     let mut b: Vec<Mat> = (0..=n).map(|_| zeros(d, d)).collect();
     for (k, bk) in b.iter_mut().enumerate() {
@@ -437,15 +522,22 @@ fn residuals(plan: &FoldPlan, x: usize, clusters: &[TableCluster], p: &TablePiec
     for (k, bk) in b.iter().enumerate() {
         mm[k].add_scaled(C64::real(-1.0), bk);
     }
+    // T̂ − W̃SW, S constant in s.
+    let smat = [Mat { rows: d, cols: d, data: blk.s.clone() }];
+    let sw_series = product(&smat, &w, work);
+    let mut tt = product(&wt, &sw_series, work);
+    for (k, hk) in hat.iter().enumerate() {
+        tt[k].add_scaled(C64::real(-1.0), hk);
+    }
     let sum = |s: &[Mat]| s.iter().map(|m| bound_of(&m.data, d)).sum::<f64>();
-    let (sw, swt, sb, sg) = (sum(&w), sum(&wt), sum(&b), sum(&g));
+    let (sw, swt, sb, sg, ss, sh) = (sum(&w), sum(&wt), sum(&b), sum(&g), sum(&smat), sum(&hat));
     let rounding = (n + 1) as f64 * UNIT_ROUNDOFF;
-    [sum(&nn) + rounding * 2.0 * sw * swt, sum(&mm) + rounding * (3.0 * swt * sg * sw + sb)]
+    [sum(&nn) + rounding * 2.0 * sw * swt, sum(&mm) + rounding * (3.0 * swt * sg * sw + sb), sum(&tt) + rounding * (2.0 * swt * ss * sw + sh)]
 }
 
 impl SpectralTables {
     /// Every folded block's table (§7.5), made once per model. Precondition: `plan` the model's (B12 or B13), `atom`
-    /// the solve's. Guarantee: a block tabled holds its pieces' tails within their rounding floors on [0, 1]; a block
+    /// the solve's. Guarantee: a block tabled has its series chopped at their plateaus on [0, 1], their residuals bounded; a block
     /// not tabled says why. Work: the samples' decompositions and products, counted.
     pub fn of(plan: &FoldPlan, atom: &Atom) -> (SpectralTables, Work) {
         let mut work = Work::default();
@@ -512,7 +604,7 @@ impl BlockTable {
                     .fold(0.0, f64::max)
             })
             .collect();
-        // The pieces: [0, 1] first, halved where a piece's tail stops falling.
+        // One piece, [0, 1].
         let pieces = vec![piece(plan, x, &clusters, &sums, 0.0, 1.0, work)?];
         Ok(BlockTable { d, clusters, squares, pieces, sums, drift })
     }
@@ -674,7 +766,7 @@ impl BlockTable {
             work += Work(COMPLEX * (2 * m * m * m) as f64);
         }
         let kappa = nu * nui;
-        let residual = [kappa * p.residual[0], kappa * p.residual[1] + own];
+        let residual = [kappa * p.residual[0], kappa * p.residual[1] + own, kappa * p.residual[2]];
         Ok((Read { values, right, left, s_hat, norms, residual }, work))
     }
 }

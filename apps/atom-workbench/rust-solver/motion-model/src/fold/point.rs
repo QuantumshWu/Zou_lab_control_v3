@@ -336,15 +336,17 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
         // x2 = max|D|·(max|z|·‖N − 1‖ + ‖M − Λ‖), ε2 = x2/(1 − x2), on the eigenbasis's size ‖V‖‖V⁻¹‖·max|D|; the
         // two residuals bounded on the whole piece from its series when the table is made (`spectra::residuals`),
         // through the clusters' U at the node.
-        // Per amplitude sum: (ε, g, r, ε2, ‖V‖‖V⁻¹‖·max|D|).
-        let mut road: Option<(super::spectra::Read, Vec<(f64, f64, f64, f64, f64)>)> = None;
+        // The slope read off the table, T̂_s, differs from V⁻¹SV by its residual δT (`Read::residual`): the gradient's
+        // term V·D·(T̂_s·∂_is)·D·ŵ moves by at most ‖V‖‖V⁻¹‖·max|D|²·δT·max|∂_is| per unit of L·A.
+        // Per amplitude sum: (ε, g, r, ε2, ‖V‖‖V⁻¹‖·max|D|, ‖V‖‖V⁻¹‖·max|D|²·δT).
+        let mut road: Option<(super::spectra::Read, Vec<(f64, f64, f64, f64, f64, f64)>)> = None;
         if let Some(table) = spectra.and_then(|t| t.blocks.get(xi)).and_then(|b| b.as_ref()) {
             match table.read(point.s, &mut buf.read) {
                 Ok((read, w)) => {
                     work += w;
                     stage(19, &mut clock, work, &mut last);
                     // The decomposition's residual, bounded on the piece at the table's making (no product here).
-                    let [n_res, m_res] = read.residual;
+                    let [n_res, m_res, t_res] = read.residual;
                     let vw = norm_bound(&read.right.data, d) * norm_bound(&read.left.data, d);
                     // The eigenvalues sorted by their real parts, for the exact nearest |z − λ| (below).
                     let mut by_re: Vec<C64> = read.values.clone();
@@ -422,7 +424,7 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
                             held = false;
                             break;
                         }
-                        bounds.push((x / (1.0 - x), r * (dg_grad + dde), r, x2 / (1.0 - x2), vw * dmax));
+                        bounds.push((x / (1.0 - x), r * (dg_grad + dde), r, x2 / (1.0 - x2), vw * dmax, vw * dmax * dmax * t_res));
                     }
                     work += Work(4.0 * (cache.outside_norms[xi].len() + zs.len()) as f64);
                     if held {
@@ -496,7 +498,8 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
         // L = Σ_k′ |φ_k′|·n_k′ and A = Σ_a |c_a|·n_a (their gradients' likewise):
         // - values: (ε·r + ε2·ρ)·L·A, ρ = ‖V‖‖V⁻¹‖·max|D| (the eigenbasis's size);
         // - gradients: g·r·L·A (∇ΔG, ∇ΔE out), and each resolvent's change in the gradient's terms, ((1 + ε)² − 1)·S_g(r)
-        //   + ((1 + ε2)² − 1)·S_g(ρ), S_g(R) = R·(L_g·A + L·A_g) + R²·L·A·‖S‖·max|∂_is|.
+        //   + ((1 + ε2)² − 1)·S_g(ρ), S_g(R) = R·(L_g·A + L·A_g) + R²·L·A·‖S‖·max|∂_is|; and the slope's residual,
+        //   (1 + ε)²(1 + ε2)²·‖V‖‖V⁻¹‖·max|D|²·δT·L·A·max|∂_is| (the samples' own errors, round 16).
         // An H place takes ½ of it, its conjugate place ½; a jump element whole (× W_e at N8).
         if let Some(bounds) = &road_bounds {
             let s_norm = norm_bound(&blk.s, d);
@@ -504,7 +507,7 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
             for (q, &zi) in zs.iter().enumerate() {
                 let z = &plan.amplitudes[zi];
                 let zf = &plan.families[z.family as usize];
-                let (eps, g, r, eps2, rho) = bounds[q];
+                let (eps, g, r, eps2, rho, slope) = bounds[q];
                 let (mut amp, mut amp_g) = (0.0_f64, 0.0_f64);
                 for (&a, &n) in zf.atoms.iter().zip(&z.column_norms) {
                     let (c, gc) = point.atom(&atoms.atoms[a as usize]);
@@ -526,7 +529,7 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
                     };
                     let sg = |rr: f64| rr * (leg_g * amp + leg * amp_g) + rr * rr * leg * amp * s_norm * ds;
                     let value = (eps * r + eps2 * rho) * leg * amp;
-                    let grad = g * r * leg * amp + ((1.0 + eps).powi(2) - 1.0) * sg(r) + ((1.0 + eps2).powi(2) - 1.0) * sg(rho);
+                    let grad = g * r * leg * amp + ((1.0 + eps).powi(2) - 1.0) * sg(r) + ((1.0 + eps2).powi(2) - 1.0) * sg(rho) + (1.0 + eps).powi(2) * (1.0 + eps2).powi(2) * slope * leg * amp * ds;
                     match t.target {
                         TableTarget::Generator => {
                             for (k, &p) in t.place.iter().enumerate() {
