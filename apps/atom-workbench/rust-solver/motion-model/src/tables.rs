@@ -33,6 +33,7 @@
 //! reach (`Reach`, `tables/reach.rs`).
 
 mod bound;
+mod kernel;
 mod buy;
 mod lay;
 mod reach;
@@ -290,6 +291,61 @@ pub(crate) trait Tabled {
     /// axes; the prototype's `scene.geometry`).
     fn directions(&self) -> Vec<Vec3> {
         Vec::new()
+    }
+}
+
+/// What a run's trajectories walked before the tables are bought (spec `13_node.md` §2.3, §7, §10): per lab axis the
+/// sum over the nodes of κ_a² (1/µm²), the nodes' count and the least tweezer intensity s they met. Each trajectory keeps
+/// its own (`Outcome::walked`); `solve` reduces them in trajectory order (`Walked::add`). κ̄ only enters the purchase's
+/// cost, `least_s` only the tables' cover: neither enters the account.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct Walked {
+    pub sum_k2: [f64; 3],
+    pub nodes: u64,
+    /// The least s; meaningless while `nodes` is zero.
+    pub least_s: f64,
+}
+
+impl Walked {
+    /// One node at s with momentum κ added. Work: 7.
+    pub fn note(&mut self, kappa: &Vec3, s: f64) {
+        for a in 0..3 {
+            self.sum_k2[a] += kappa[a] * kappa[a];
+        }
+        self.least_s = if self.nodes == 0 { s } else { self.least_s.min(s) };
+        self.nodes += 1;
+    }
+    /// `other` added after `self` (the reduction, in trajectory order: the same order gives the same bits). An empty
+    /// one (no nodes, the derived default) adds nothing. Work: 5.
+    pub fn add(&mut self, other: &Walked) {
+        if other.nodes == 0 {
+            return;
+        }
+        for a in 0..3 {
+            self.sum_k2[a] += other.sum_k2[a];
+        }
+        self.least_s = if self.nodes == 0 { other.least_s } else { self.least_s.min(other.least_s) };
+        self.nodes += other.nodes;
+    }
+    /// The reduction of trajectories' walks in the order given (their trajectory numbers).
+    pub fn reduce<'a>(walks: impl IntoIterator<Item = &'a Walked>) -> Walked {
+        let mut out = Walked::default();
+        for w in walks {
+            out.add(w);
+        }
+        out
+    }
+    /// κ̄, the root mean square momentum per axis (1/µm); zero without nodes.
+    pub fn rms(&self) -> Vec3 {
+        if self.nodes == 0 {
+            return [0.0; 3];
+        }
+        self.sum_k2.map(|x| (x / self.nodes as f64).sqrt())
+    }
+    /// The purchase's four points (spec §2.3): κ̄ with the signs (+,+,+), (+,+,−), (+,−,+), (−,+,+).
+    pub fn points(&self) -> [Vec3; 4] {
+        let k = self.rms();
+        [[1.0, 1.0, 1.0], [1.0, 1.0, -1.0], [1.0, -1.0, 1.0], [-1.0, 1.0, 1.0]].map(|sign: Vec3| std::array::from_fn(|a| sign[a] * k[a]))
     }
 }
 
