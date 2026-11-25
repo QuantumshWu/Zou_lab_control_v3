@@ -119,3 +119,20 @@ fn a_stiff_cell_stays_bounded() {
         assert!(u.data.iter().all(|x| x.re.is_finite() && x.im.is_finite() && x.abs() < 10.0), "{u:?}");
     }
 }
+
+#[test]
+fn a_stiff_cell_takes_the_per_sub_step_form_and_a_mild_one_the_frozen_form() {
+    // Decays 0 and −2000/µs over a half cell of 1 µs: the frozen form's Ω̃ overflows, the per-sub-step form is taken.
+    let g = Mat { rows: 2, cols: 2, data: vec![C64::ZERO, C64::new(0.3, 0.0), C64::new(0.0, 0.0), C64::new(-2000.0, 5.0)] };
+    let gd = Mat { rows: 2, cols: 2, data: vec![C64::new(0.0, 0.1), C64::new(0.2, 0.0), C64::new(0.4, 0.0), C64::new(1.0, 0.0)] };
+    let (c, _) = cells(&g, &gd, &Mat::zeros(2, 2)).unwrap();
+    assert!(c.frozen_or_not(&Mat::identity(2), 0.0, 1.0, 1).is_none());
+    // A mild generator: the frozen form stands and agrees with the per-sub-step form to the scheme's order.
+    let g0 = mat2([-1.0, 0.5, 0.5, -2.0]);
+    let g1 = mat2([0.0, 0.8, -0.8, 0.3]);
+    let (c, _) = cells(&g0, &g1, &Mat::zeros(2, 2)).unwrap();
+    let (frozen, _, _) = c.frozen_or_not(&Mat::identity(2), 0.0, 0.1, 1).expect("the frozen form");
+    let want = exact([&g0, &g1, &Mat::zeros(2, 2)], 0.0, 0.1);
+    let err = frozen.data.iter().zip(&want.data).map(|(a, b)| (*a - *b).abs()).fold(0.0, f64::max);
+    assert!(err < 1e-4, "{err}");
+}
