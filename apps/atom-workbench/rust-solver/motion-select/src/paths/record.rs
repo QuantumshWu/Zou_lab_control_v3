@@ -162,20 +162,24 @@ pub(crate) fn record(site: &Site, x: &[C64], read: &Read, model: &Model) -> (Rec
     };
     let force = [0, 1, 2].map(|a| covector(&site.lab.force[a], &mut work));
     let at = places(site);
-    let source = [0, 1, 2].map(|a| {
-        let mut src = Mat::zeros(n, n);
-        let mut mean = 0.0;
-        for j in &site.lab.jumps {
-            let (bk, rate, w) = lab::kick(j, rho);
-            work += w;
-            mean += bk[a] * rate;
-            let (lr, w1) = Mat::mul(&j.value, rho);
-            let (lrl, w2) = Mat::mul(&lr, &j.value.adjoint());
-            work += w1 + w2;
-            work += src.add_scaled(C64::real(bk[a]), &lrl);
+    // The J_lin sources src_a = Σ_c b_c,a·L_cρL_c† − (Σ_c b_c,a·λ_c)·ρ: each channel's kick (its three axes at once)
+    // and L_cρL_c† (no axis in it) made once.
+    let mut src = [Mat::zeros(n, n), Mat::zeros(n, n), Mat::zeros(n, n)];
+    let mut mean = [0.0; 3];
+    for j in &site.lab.jumps {
+        let (bk, rate, w) = lab::kick(j, rho);
+        work += w;
+        let (lr, w1) = Mat::mul(&j.value, rho);
+        let (lrl, w2) = Mat::mul(&lr, &j.value.adjoint());
+        work += w1 + w2;
+        for a in 0..3 {
+            mean[a] += bk[a] * rate;
+            work += src[a].add_scaled(C64::real(bk[a]), &lrl);
         }
-        work += src.add_scaled(C64::real(-mean), rho);
-        let (wv, w) = site.sector.embed(&src);
+    }
+    let source = [0, 1, 2].map(|a| {
+        work += src[a].add_scaled(C64::real(-mean[a]), rho);
+        let (wv, w) = site.sector.embed(&src[a]);
         work += w;
         take(&wv, &at)
     });
