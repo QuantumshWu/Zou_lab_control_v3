@@ -466,7 +466,7 @@ fn fold_point_pgc3d_time() {
         n5 += (tb.rows * tb.cols) as usize * rw * zf.rank as usize * zf.members as usize * d * 5;
     }
     eprintln!("POINT Q only N5 F products {:.3e}; families {:?}", n5 as f64, q_plan.families.iter().map(|f| (f.kind, f.atoms.len(), f.rank, f.members, f.sums.len())).collect::<Vec<_>>());
-    let names = ["N1-N2", "sandwich S^, G^_i", "Lambda = L V", "block tail", "N6 kernel", "N7 write + decay", "eig", "Delta G and set-up", "D and y", "S^y, G^_i y", "sum over members", "leg cgemm", "x build", "W [x, dx] cgemm", "sum_m |y_m|", "|Lambda| |y| (x_W)", "N8", "F copy", "per-z set-up"];
+    let names = ["N1-N2", "sandwich S^, G^_i", "Lambda = L V", "block tail", "N6 kernel", "N7 write + decay", "eig", "Delta G and set-up", "D and y", "S^y, G^_i y", "sum over members", "leg cgemm", "x build", "W [x, dx] cgemm", "sum_m |y_m|", "|Lambda| |y| (x_W)", "N8", "F copy", "per-z set-up", "s table read"];
     super::point::STAGES.with(|s| for (k, (time, w)) in s.borrow().iter().enumerate().take(names.len()) { eprintln!("POINT stage {k:2} {:<22}: {:6.1} us, work {:.3e}", names[k], time * 1e6 / (reps + 200) as f64, w / (reps + 200) as f64); });
     // A digest of every number the node gives (FNV-1a over the bits): equal digests, equal nodes bit for bit.
     let mut digest = 0xcbf29ce484222325_u64;
@@ -758,6 +758,21 @@ fn fold_point_table_road_pgc3d() {
         }
     }
     assert!(tables.blocks.iter().all(|b| b.is_some()), "PGC 3D's Q block is tabled");
+    {
+        let b = tables.blocks[0].as_ref().unwrap();
+        let t = std::time::Instant::now();
+        for _ in 0..1000 {
+            std::hint::black_box(b.read(0.37).unwrap());
+        }
+        eprintln!("TABLE read {:.1} us", t.elapsed().as_secs_f64() * 1e3);
+        let m = 7;
+        let g = Mat { rows: m, cols: m, data: (0..m * m).map(|k| C64::new(((k * 37) % 11) as f64 - 5.0, if k % m == k / m { -0.01 } else { 0.0 })).collect() };
+        let t = std::time::Instant::now();
+        for _ in 0..1000 {
+            std::hint::black_box(super::dense::Spectrum::of_no_kappa(&g).unwrap());
+        }
+        eprintln!("TABLE a 7 x 7 spectrum {:.1} us", t.elapsed().as_secs_f64() * 1e3);
+    }
     let layout = Arc::new(crate::structure::layout_of_plan(&plan, 8.0, &[], None));
     let making = crate::node::flat::Making::default();
     let numbers = |node: &crate::node::flat::Node| -> [Vec<C64>; 4] {
