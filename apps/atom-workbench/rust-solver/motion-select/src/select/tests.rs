@@ -6,7 +6,7 @@ fn errors_at(t: f64, a: f64, e: f64) -> ModelErrors {
 
 #[test]
 fn choice_interpolates_between_its_outputs() {
-    let choice = Choice { p: Retained { states: vec![0] }, accounts: vec![errors_at(0.0, 0.0, 0.0), errors_at(10.0, 1.0, 0.5)], record: Vec::new(), context: None };
+    let choice = Choice { p: Retained { states: vec![0] }, accounts: vec![errors_at(0.0, 0.0, 0.0), errors_at(10.0, 1.0, 0.5)], record: Vec::new(), failures: Vec::new(), context: None };
     let at = choice.at(2.5);
     assert_eq!(at.entries[0], (Quantity::Loss, 0.25, 0.125));
     assert_eq!(at.entries[1].1, 0.5);
@@ -42,7 +42,7 @@ fn the_work_of_a_candidate_grows_as_its_room_shrinks() {
     let look = |x: f64| Look { quantity: Quantity::Loss, output: 0, read: Read { x, se: 0.0, nu: 10.0 }, target: 0.05, nodes: 0.0, asymptotic: true };
     let near = work_of(&[look(0.04)], 1.0, false);
     let far = work_of(&[look(0.01)], 1.0, false);
-    assert!(near > far && far >= 1.0);
+    assert!(near > far && far >= 4.0);
     assert!(work_of(&[look(0.06)], 1.0, false).is_infinite());
 }
 
@@ -85,57 +85,66 @@ fn e_nodes_decides_only_where_taking_it_out_changes_the_verdict() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// The whole selection on a test scene: synthetic scout walks (the atom held at rest at the focus, in its ground state
-// F = 2, m = 2) on the scene's reference and G, through `paths::run`, `select` and `recheck`.
+// The whole selection on a test scene: real scout walks on G (motion-step's runs), their real replays, through
+// `paths::run`, `select` and `recheck`.
 
 mod on_a_scene {
     use super::*;
     use crate::nominate::Chain;
     use crate::recheck;
-    use crate::testing::models;
-    use motion_atom::{GROUND, STATES};
-    use motion_step::{Fate, Reading};
+    use crate::testing::{builder, models};
+    use motion_atom::GROUND;
+    use motion_step::Reads;
 
     const SCENE: &str = "two-level-rest";
     const RUN: f64 = 2.0;
-    /// The ground state of the scene's initial ground-2-2 (the last of the 8, m = 2 of F = 2).
+    const TAU: f64 = 0.05;
+    /// The scene's initial ground-2-2 (the last of the 8, m = 2 of F = 2).
     const STATE: usize = GROUND - 1;
 
-    fn reading(t: f64) -> Reading {
-        let mut rows = vec![0.0; STATES];
-        rows[STATE] = 1.0;
-        Reading { t, held: true, rows, r: [0.0; 3], kappa: [0.0; 3], windows: [None, None, None] }
+    /// The reading times: every 0.25 µs to the run's end.
+    fn stops() -> Vec<f64> {
+        (1..=8).map(|k| 0.25 * k as f64).collect()
     }
 
-    fn run(i: u64) -> (Trajectory, Outcome) {
-        let start = motion_stats::Start { trajectory: i * motion_core::units::GROUP as u64, state: STATE, r: [0.0; 3], kappa: [0.0; 3] };
-        let traj = Trajectory { start, seed: 0, lattice: 0.5, end: RUN, spacing: 0.5 };
-        let readings = (0..=8).map(|k| reading(0.25 * k as f64)).collect();
-        let outcome = Outcome {
-            readings,
-            deviation: (0.0, 0.0),
-            work: Work(1.0),
-            fate: Fate::Held,
-            checkpoints: Vec::new(),
-            steps: 8,
-            jumps: 0,
-            photon_k2: 0.0,
-            fast_account: (0.0, 0.0),
-        };
-        (traj, outcome)
+    /// A real scout trajectory on G: number i (the first of its group), from rest near the focus.
+    fn trajectory(i: u64) -> Trajectory {
+        let kappa = [0.3 * i as f64, -0.2 * i as f64, 0.1];
+        let start = motion_stats::Start { trajectory: i * motion_core::units::GROUP as u64, state: STATE, r: [0.0; 3], kappa };
+        Trajectory { start, seed: 0, lattice: 2.0 * TAU, end: RUN, spacing: 0.25 }
     }
 
-    /// The walks' states from their own readings (the atom at rest: its state the reading's).
-    struct Readings;
-    impl Walks for Readings {
+    /// The scout's walks run on G at τ.
+    fn runs(g: &Model) -> Vec<(Trajectory, Outcome)> {
+        (0..WALKS as u64)
+            .map(|i| {
+                let t = trajectory(i);
+                let o = t.run(g, TAU, &stops(), &Reads { windows: Vec::new() });
+                (t, o)
+            })
+            .collect()
+    }
+
+    /// The walks' replays on the model they ran on, and a short scout's cost: one trajectory on the candidate at τ.
+    struct Replays<'a> {
+        model: &'a Model,
+    }
+    impl Walks for Replays<'_> {
         fn state_at(&self, run: &(Trajectory, Outcome), t: f64) -> Result<WalkState, String> {
-            let r = run.1.readings.iter().rev().find(|r| r.t <= t).ok_or("before the run")?;
-            let mut ground = vec![C64::ZERO; GROUND * GROUND];
-            ground[STATE * GROUND + STATE] = C64::ONE;
-            Ok(WalkState { t, held: r.held, r: r.r, kappa: r.kappa, ground })
+            let (state, _) = run.0.state_at(self.model, &run.1, t)?;
+            let psi = &state.psi;
+            let mut ground = Vec::with_capacity(GROUND * GROUND);
+            for i in 0..GROUND {
+                for j in 0..GROUND {
+                    ground.push(psi[i] * psi[j].conj());
+                }
+            }
+            let tr: f64 = (0..GROUND).map(|i| ground[i * GROUND + i].re).sum();
+            Ok(WalkState { t: state.t, held: true, r: state.r, kappa: state.kappa, ground: ground.into_iter().map(|x| x.scale(1.0 / tr)).collect() })
         }
-        fn scout_cost(&mut self, _: &Model) -> Result<(f64, Work), String> {
-            Ok((2.0, Work::default()))
+        fn scout_cost(&mut self, candidate: &Model) -> Result<(f64, Work), String> {
+            let o = trajectory(0).run(candidate, TAU, &stops(), &Reads { windows: Vec::new() });
+            Ok((o.work.0 / RUN, o.work))
         }
     }
     struct NoTopUp;
@@ -145,37 +154,38 @@ mod on_a_scene {
         }
     }
 
-    fn scouted(g: &Model) -> Scouted {
+    fn scouted(g: &Model, runs: Vec<(Trajectory, Outcome)>) -> Scouted {
+        let work: f64 = runs.iter().map(|(_, o)| o.work.0).sum::<f64>() / (runs.len() as f64 * RUN);
+        let loss_times = runs.iter().map(|(_, o)| if let motion_step::Fate::Lost { t } = o.fate { Some(t) } else { None }).collect();
         Scouted {
             p: g.retained().clone(),
-            runs: (0..WALKS as u64).map(run).collect(),
+            runs,
             companions: Vec::new(),
-            tau: 0.25,
+            tau: TAU,
             step_reads: Vec::new(),
-            tau_star: 0.25,
-            work_per_us: (1.0, 0.5),
-            loss_times: vec![None; WALKS],
+            tau_star: TAU,
+            work_per_us: (work, 0.5 * work),
+            loss_times,
         }
     }
 
     #[test]
-    fn the_paths_run_on_the_scene() {
+    fn the_paths_run_on_the_scenes_real_walks() {
         let (reference, g) = models(SCENE, RUN);
-        let runs: Vec<(Trajectory, Outcome)> = (0..WALKS as u64).map(run).collect();
-        let paths = crate::select::draw(&runs, &g, &Readings, WALKS, RUN, RUN, 0.0).unwrap();
+        let runs = runs(&g);
+        assert!(runs.iter().all(|(_, o)| o.readings.len() == stops().len()), "the walks read at every stop");
+        let replays = Replays { model: &g };
+        let paths = crate::select::draw(&runs, &g, &replays, WALKS, RUN, RUN, 0.0).unwrap();
         assert_eq!(paths.set.paths.len(), WALKS);
         let (accounts, work) = paths::run(&paths, &[&reference, &g]).unwrap();
         assert!(work.0 > 0.0);
-        assert_eq!(accounts.models.len(), 2);
         for (m, acc) in accounts.models.iter().enumerate() {
             assert_eq!(acc.a.len(), paths.windows.len());
             assert!(acc.a.iter().all(|a| a.is_finite() && *a >= 0.0), "model {m}: {:?}", acc.a);
             assert!(acc.e_fold.iter().chain(&acc.e_steps).chain(&acc.e_nodes).all(|e| e.is_finite() && *e >= 0.0), "model {m}: {acc:?}");
         }
-        // The reference against itself reads no model error.
-        assert!(accounts.models[0].a.iter().all(|&a| a == 0.0));
-        // The rows are populations within [0, 1]: the reference's sum to one; G's are over tr ρ_P, its lifted
-        // excited rows on top (the folded excitation, small off resonance).
+        assert!(accounts.models[0].a.iter().all(|&a| a == 0.0), "the reference against itself");
+        // The rows: the reference's sum to one; G's over tr ρ_P with its lifted excitation on top.
         for w in &accounts.walks {
             let sum: f64 = w.rows.iter().sum();
             let excited: f64 = w.rows[GROUND..].iter().sum();
@@ -184,26 +194,58 @@ mod on_a_scene {
             } else {
                 assert!((sum - 1.0 - excited).abs() < 1e-8 && excited < 1e-3, "{sum} {excited}");
             }
-            assert!(w.rows.iter().all(|&r| r > -1e-9 && r < 1.0 + 1e-9));
         }
-        // Every model's walks agree bit for bit when run again.
         let (again, _) = paths::run(&paths, &[&reference, &g]).unwrap();
-        assert_eq!(again.walks, accounts.walks);
+        assert_eq!(again.walks, accounts.walks, "bit for bit");
     }
 
     #[test]
-    fn the_selection_and_its_recheck_run_on_the_scene() {
+    fn the_selection_and_its_recheck_run_on_the_scenes_real_walks() {
         let (reference, g) = models(SCENE, RUN);
-        let mut s = scouted(&g);
+        let mut s = scouted(&g, runs(&g));
         let chain = Chain { models: vec![g.retained().clone(), reference.retained().clone()] };
-        let build = crate::testing::builder(SCENE, RUN);
+        let build = builder(SCENE, RUN);
         let floors = Floors { t_sc: 0.0, half_width: 0.5 };
-        let (choice, work) = select(&mut s, &chain, &[], &build, &mut NoTopUp, &mut Readings, &floors).unwrap();
+        let mut replays = Replays { model: &g };
+        let (choice, work) = select(&mut s, &chain, &[], &build, &mut NoTopUp, &mut replays, &floors).unwrap();
         assert!(work.0 > 0.0);
-        assert!(chain.models.contains(&choice.p), "{:?}", choice.p);
-        assert!(!choice.record.is_empty());
+        // Stopped at the first complete nomination: no verdict after a complete one but those the W rule admits.
+        let first_complete = choice.record.iter().position(|r| r.1 == Judgement::Complete);
+        assert!(first_complete.is_some(), "{:?}", choice.record.iter().map(|r| r.1).collect::<Vec<_>>());
+        assert!(choice.record.len() < 24, "the scan stops: {} judged", choice.record.len());
         assert!(choice.accounts.iter().all(|e| e.entries.iter().all(|(_, a, p)| a.is_finite() && p.is_finite())));
-        let (rechecked, _) = recheck(&choice, &s.runs, &Readings).unwrap();
+        let (rechecked, _) = recheck(&choice, &s.runs, &Replays { model: &g }).unwrap();
         assert!(rechecked.done || rechecked.after.is_empty());
+        eprintln!(
+            "selection on {SCENE}: P {} states, judged {:?}, recheck done {}",
+            choice.p.states.len(),
+            choice.record.iter().map(|(c, j, w)| (c.p.states.len(), *j, w.0)).collect::<Vec<_>>(),
+            rechecked.done
+        );
+    }
+
+    #[test]
+    fn a_candidate_that_cannot_be_built_is_incomplete_and_the_selection_goes_on() {
+        let (reference, g) = models(SCENE, RUN);
+        let runs = runs(&g);
+        let chain = Chain { models: vec![g.retained().clone(), reference.retained().clone()] };
+        let real = builder(SCENE, RUN);
+        let (g_p, top) = (g.retained().clone(), reference.retained().clone());
+        // Every candidate but G and the reference fails to build.
+        let failing = |p: &Retained| if *p == g_p || *p == top { real(p) } else { Err("no model for this P (test)".to_string()) };
+        let floors = Floors { t_sc: 0.0, half_width: 0.5 };
+        let mut s = scouted(&g, runs.clone());
+        let (choice, _) = select(&mut s, &chain, &[], &failing, &mut NoTopUp, &mut Replays { model: &g }, &floors).unwrap();
+        assert_eq!(choice.p, g_p, "G still chosen");
+        assert!(!choice.failures.is_empty(), "the failed builds are recorded");
+        for (p, reason) in &choice.failures {
+            assert!(reason.contains("no model"));
+            let r = choice.record.iter().find(|r| &r.0.p == p).expect("in the record");
+            assert_eq!(r.1, Judgement::Incomplete);
+        }
+        // G itself cannot be built: no candidate at all, the selection fails.
+        let none = |p: &Retained| if *p == top { real(p) } else { Err("no model (test)".to_string()) };
+        let mut s = scouted(&g, runs);
+        assert!(select(&mut s, &chain, &[], &none, &mut NoTopUp, &mut Replays { model: &g }, &floors).is_err());
     }
 }

@@ -144,6 +144,7 @@ pub struct Accounts {
 }
 
 /// One path's walk of one model: its windows' readings and parts.
+#[derive(Clone)]
 struct PathModel {
     /// Per window the mean rows lifted by X, X + X¹, X + X¹ + Z²; none where the window holds no node.
     rows: Vec<Option<[Vec<f64>; 3]>>,
@@ -412,18 +413,63 @@ fn difference(c: &[f64], r: &[f64]) -> Vec<f64> {
 /// readings; the parts booked per window; bit-for-bit reproducible (parallel between paths, reduced in path order).
 /// Work: the lattices', folds' and solves' counted work.
 pub fn run(paths: &Paths, models: &[&Model]) -> Result<(Accounts, Work), String> {
+    let mut work = Work::default();
+    let mut walks = Vec::with_capacity(models.len());
+    for (m, model) in models.iter().enumerate() {
+        let (w, wk) = walk_model(paths, model, m == 0)?;
+        work += wk;
+        walks.push(w);
+    }
+    let (accounts, wk) = combine(paths, models, walks)?;
+    Ok((accounts, work + wk))
+}
+
+/// One model walked along every path, before the landings and the accounts (`run`'s first half; the selection keeps
+/// the reference's and G's to combine with each candidate's in turn, spec 17 §4).
+#[derive(Clone)]
+pub(crate) struct ModelWalk {
+    per_path: Vec<PathModel>,
+}
+
+impl ModelWalk {
+    /// The walk's counted work.
+    pub(crate) fn work(&self) -> Work {
+        self.per_path.iter().map(|p| p.work).sum()
+    }
+}
+
+/// One model along every path (spec §9–§11), parallel between paths, in path order. `reference`: the 32-state
+/// reference (its ground refinement). Work: the paths', counted.
+pub(crate) fn walk_model(paths: &Paths, model: &Model, reference: bool) -> Result<(ModelWalk, Work), String> {
+    let per_path: Vec<Result<(PathModel, Work), String>> =
+        paths.set.paths.par_iter().map(|path| path_model(paths, path, model, reference)).collect();
+    let mut work = Work::default();
+    let mut out = Vec::with_capacity(per_path.len());
+    for r in per_path {
+        let (pm, w) = r?;
+        work += w;
+        out.push(pm);
+    }
+    Ok((ModelWalk { per_path: out }, work))
+}
+
+/// The landings and the accounts of walked models (`run`'s second half). Precondition: `walks[m]` of `models[m]`
+/// on `paths`, `models[0]` the reference. Work: the landings', counted.
+pub(crate) fn combine(paths: &Paths, models: &[&Model], walks: Vec<ModelWalk>) -> Result<(Accounts, Work), String> {
+    let np = paths.set.paths.len();
+    let mut by_path: Vec<Vec<PathModel>> = (0..np).map(|_| Vec::with_capacity(models.len())).collect();
+    for w in walks {
+        for (pi, pm) in w.per_path.into_iter().enumerate() {
+            by_path[pi].push(pm);
+        }
+    }
     let per_path: Vec<Result<(Vec<PathModel>, Work), String>> = paths
         .set
         .paths
         .par_iter()
-        .map(|path| {
+        .zip(by_path.into_par_iter())
+        .map(|(path, mut out)| {
             let mut work = Work::default();
-            let mut out = Vec::with_capacity(models.len());
-            for (m, model) in models.iter().enumerate() {
-                let (pm, w) = path_model(paths, path, model, m == 0)?;
-                work += w;
-                out.push(pm);
-            }
             // The landings, every model at the same separated node (spec §12).
             let lw: Vec<landed::Walk<'_>> = models
                 .iter()
@@ -452,6 +498,7 @@ pub fn run(paths: &Paths, models: &[&Model]) -> Result<(Accounts, Work), String>
     let mut work = Work::default();
     let mut all = Vec::with_capacity(per_path.len());
     let mut per_model = vec![Work::default(); models.len()];
+
     for r in per_path {
         let (pms, w) = r?;
         work += w;
