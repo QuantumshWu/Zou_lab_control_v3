@@ -119,3 +119,26 @@ fn path(run: &(Trajectory, Outcome), model: &Model, walks: &dyn Walks, weight: f
         lost_at: lost_at(outcome),
     })
 }
+
+/// The paths with h halved (spec §11: where e_nodes decides a verdict and its 4h check is not asymptotic): a node at
+/// every middle between two nodes, its state by the walk's replay (`Walks::state_at`); the windows as they were.
+/// Precondition: every path's walk among `runs`. Work: none counted here (the replays are the solve's).
+pub(crate) fn refine(paths: &Paths, runs: &[(Trajectory, Outcome)], walks: &dyn Walks) -> Result<Paths, String> {
+    let mut out = paths.clone();
+    for p in out.set.paths.iter_mut() {
+        let run = runs.iter().find(|(t, _)| t.start.trajectory == p.walk).ok_or("a path's walk is not among the runs")?;
+        let mut nodes = Vec::with_capacity(2 * p.nodes.len());
+        for (k, &a) in p.nodes.iter().enumerate() {
+            nodes.push(a);
+            if let Some(b) = p.nodes.get(k + 1) {
+                let s = walks.state_at(run, 0.5 * (a.0 + b.0))?;
+                if s.held {
+                    nodes.push((s.t, s.r, s.kappa));
+                }
+            }
+        }
+        p.nodes = nodes;
+    }
+    out.spacing *= 0.5;
+    Ok(out)
+}

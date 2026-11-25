@@ -69,3 +69,17 @@ fn the_velocity_and_push_references_read_the_walks_and_the_reference() {
     let a = errors::reference_push(&accounts);
     assert!((a[0] - 0.5 * (1.0 + 9.0) / 4.0).abs() < 1e-12);
 }
+
+#[test]
+fn e_nodes_decides_only_where_taking_it_out_changes_the_verdict() {
+    let e = vec![errors_at(1.0, 0.0, 0.0)];
+    let look = |x: f64, nodes: f64, asymptotic: bool| Look { quantity: Quantity::Loss, output: 0, read: Read { x, se: 0.001, nu: 10.0 }, target: 0.05, nodes, asymptotic };
+    let check = |l: Look| {
+        let reads = [l.read];
+        let v = judge(&e, &reads, &[0.05]);
+        decided_by_nodes(&e, &[l], &reads, &[0.05], v)
+    };
+    assert!(check(look(0.06, 0.03, false)), "beyond with it, within without");
+    assert!(!check(look(0.06, 0.03, true)), "asymptotic: booked as read");
+    assert!(!check(look(0.02, 0.01, false)), "within either way");
+}
