@@ -45,7 +45,7 @@ pub use rates::Rates;
 pub use sector::DerivOp;
 
 use iterate::{before_last, fixed_point, frobenius};
-use motion_core::{eig, units, Eig, Herm, Lu, Mat, Work, COMPLEX, C64, DIVISION, MOVED};
+use motion_core::{eig_no_kappa, units, Eig, Herm, Lu, Mat, Work, COMPLEX, C64, DIVISION, MOVED};
 use std::sync::Arc;
 
 /// A Liouville sector in the dressed basis: L̂ = diag(μ) + B·C (spec §2), borrowed from a node and its block
@@ -113,9 +113,9 @@ impl Basis {
     }
 }
 
-/// The ratio of successive changes past which a node maps again (spec 10 §1 `MAP_AGAIN`); its callers read `Fold::c`
-/// against it.
-pub const MAP_AGAIN: f64 = iterate::MAP_AGAIN;
+/// The ratio of successive changes past which a node maps again (`motion_core::units::MAP_AGAIN`, spec 10 §1); its
+/// callers read `Fold::c` against it.
+pub use motion_core::units::MAP_AGAIN;
 
 /// The exact fold of a sector on the slow set P (spec §3.2), with what the node's solves, its sufficiency reading,
 /// a dual made later and its landing need.
@@ -131,6 +131,9 @@ pub struct Fold {
     pub c: f64,
     /// q̂ = ‖X₂ − X₁‖/‖X₁‖ (§7.4).
     pub q_hat: f64,
+    /// The map's k/k+1 error of X̃ = X_k, relative to it: |D_k|/(1 − max(c_k, MAP_AGAIN)), |D_k| = ‖ΔX̃‖/‖X̃‖ (§3.2,
+    /// the one place it is computed; the step's K_f reads it).
+    pub err: f64,
     /// B_S (s × r), the landing's slow rows (dense: s·r).
     pub b_s: Mat,
     /// C_S (r × s), C_F (r × q): C's slow and fast columns.
@@ -205,7 +208,7 @@ impl Fold {
 
 /// The map part of the exact fold on the slow set p (spec §3.2). Owner: "精确折叠 X、Λ" and the judgement "一个节点再
 /// 不再映射". Precondition: p the sector's places of P, ascending, distinct, holding the zero mode. Guarantee: the
-/// module's rule, X̃ = X_k and Λ_k, ΔX̃, c_k, q̂; `Unseparated` where the map does not converge or a fast place's μ
+/// module's rule, X̃ = X_k and Λ_k, ΔX̃, c_k, q̂, err; `Unseparated` where the map does not converge or a fast place's μ
 /// equals a slow one's. Work: closed form L_B(s) + q·s, per map r·q·s + L_B(s) + q·s², the extraction, counted.
 pub fn fold_slow(sector: &Sector, p: &[usize]) -> Result<(Fold, Work), Unseparated> {
     let d = sector.dimension;
@@ -272,6 +275,7 @@ pub fn fold_slow(sector: &Sector, p: &[usize]) -> Result<(Fold, Work), Unseparat
         dx,
         c: mapped.ratio,
         q_hat: mapped.first_ratio,
+        err: before_last(mapped.relative, mapped.ratio),
         b_s,
         c_s,
         c_f,
@@ -380,9 +384,9 @@ pub fn dual(fold: &Fold) -> Result<(Dual, Work), Unseparated> {
 /// the node converged (a solve that did not returned `Unseparated`); `seps` the node's sep readings (its solves' and
 /// its dual's). Guarantee: (separated, eig(Λ_k)), sep_node the least reading, none read: Λ's eigenvalues' least
 /// distance to μ_F; the eig is the one decomposition τ_mem (`memory`) and ν_min read; false (and no eig) where Λ does
-/// not decompose. Work: one s × s `eig` and s·d comparisons.
+/// not decompose; its κ₂ not made (no reader). Work: one s × s `eig_no_kappa` and s·d comparisons.
 pub fn separated(fold: &Fold, seps: &[Option<f64>]) -> (bool, Option<Eig>, Work) {
-    let Ok((e, mut work)) = eig(&fold.lambda) else { return (false, None, Work::default()) };
+    let Ok((e, mut work)) = eig_no_kappa(&fold.lambda) else { return (false, None, Work::default()) };
     let s = fold.p.len();
     let mu_s = &fold.mu_s;
     let near = |v: C64, of: &[C64]| of.iter().map(|m| (*m - v).abs()).fold(f64::INFINITY, f64::min);

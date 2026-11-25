@@ -244,6 +244,7 @@ fn fold_solves_the_riccati_equation_and_keeps_the_slow_spectrum() {
     let (xs, ys) = exact(&s, &p, &q);
     let (ex, ey) = (relative(&f.x, &xs), relative(&du.y, &ys));
     let em = map_error(&f);
+    assert!((f.err - em).abs() <= 1e-15 * em, "Fold::err the booked error");
     eprintln!("X: true/booked {:.4}, c {:.4}; Y: true/booked {:.4}", ex / em, f.c, ey / du.err);
     assert!(ex <= em, "X: true {ex:e}, booked {em:e}");
     assert!(ey <= du.err, "Y: true {ey:e}, booked {:e}", du.err);
@@ -974,4 +975,25 @@ fn the_refill_by_either_way_is_the_liouvillian() {
         let (bare, _) = sector::refill_by(&s.basis, &channels, &channels, Some(false));
         assert!(largest(&minus(&outer.data, &bare.data)) <= 1e-12 * largest(&outer.data), "the two ways");
     }
+}
+
+#[test]
+#[ignore = "measure: what motion-core's eig counts on an s × s matrix, s = 34 (run by name, --nocapture)"]
+fn measure_eig_count() {
+    let s = 34;
+    let mut draw = Draw(71);
+    let a = draw.mat(s, false);
+    let (e, w) = eig(&a).unwrap();
+    let (_, wn) = e.right.norm2().unwrap();
+    let (lu, wl) = motion_core::Lu::factor(&e.right).unwrap();
+    let (_, wi) = lu.inverse();
+    let cube = (s * s * s) as f64;
+    eprintln!(
+        "eig: {:.3e} work = {:.1} s³ COMPLEX; of it one norm2 {:.1} s³, the LU {:.1} s³, the inverse {:.1} s³",
+        w.0,
+        w.0 / 4.0 / cube,
+        wn.0 / 4.0 / cube,
+        wl.0 / 4.0 / cube,
+        wi.0 / 4.0 / cube
+    );
 }

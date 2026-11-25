@@ -18,17 +18,8 @@
 
 use motion_core::{units, Lu, Mat, Work, COMPLEX, C64, MOVED};
 
-/// Anderson's window (spec 10 §1 `ANDERSON`, kept here until motion-core::units carries it).
-pub(super) const ANDERSON: usize = 5;
-
-/// The whole Anderson windows without a new least change past which an iteration has stopped converging (spec 16
-/// §3.2 `STALLED_WINDOWS`; S.status 升级 1).
-pub(super) const STALLED_WINDOWS: usize = 4;
-
-/// The ratio of successive changes past which an iteration maps again (spec 10 §1 `MAP_AGAIN`; PLAN_FINAL §3.7: "≥ 0.4
-/// 就再映射一次"): at 0.4 the next step's error q/(1 − q) of the last change reaches two thirds of it. Kept here
-/// until motion-core::units carries it.
-pub(super) const MAP_AGAIN: f64 = 0.4;
+/// The constants of the rule (`motion_core::units`, spec 10 §1).
+pub(super) use motion_core::units::{ANDERSON, MAP_AGAIN, STALLED_WINDOWS};
 
 /// A stopped fixed-point iteration: its last iterate x_{k+1} (`next`) and the one before, x_k (`x`), what g made
 /// beside its value at x_k (`aux`), the change d_k relative to x_k, the ratio of its last two changes, the ratio at
