@@ -3,7 +3,7 @@
 //! `finish`; 12 §7.2 N7).
 
 use super::fit::ranks;
-use super::kernel::{sum_terms, KernelSource, Slopes, Term, ROWS};
+use super::kernel::{sum_terms_levels, KernelSource, Slopes, Term, ROWS};
 use crate::fold::{FoldPlan, FoldPoint as Point, TableTarget};
 use crate::node::flat::{Making, Node};
 use motion_core::{Work, C64, COMPLEX, ELEMENTARY, MOVED};
@@ -100,6 +100,9 @@ pub(crate) struct TableScratch {
     aside: Vec<C64>,
     /// D6's coefficients per basis vector of one direct output.
     direct: Vec<(C64, [C64; 3])>,
+    /// D7's running sums per segment (the terms reached so far; the levels hold each J's) and the levels' term counts.
+    whole: Vec<Vec<f64>>,
+    after: Vec<usize>,
     /// D6's per element sums of one direct output.
     direct_sums: Vec<(C64, [C64; 3])>,
     /// D11's per family and term moduli' sums (`interpolation`), each family's first at `moduli_at`, and per kind its
@@ -309,11 +312,17 @@ fn chebyshev_at(range: [f64; 2], m: usize, s: f64, t: &mut Vec<f64>, dt: &mut Ve
     Work(6.0 * m as f64)
 }
 
-/// D7, D9: the kernel on every wanted segment for the terms J in `j0..j1` (J-major). Work: the kernel's.
-fn sum_range(fold: &FoldPlan, tables: &Tables, piece: usize, sc: &mut TableScratch, making: Making, j0: usize, j1: usize) -> Work {
+/// D7 (with D9): the kernel on every wanted segment over the terms J in `j0..j1` in one pass (J-major), continuing the
+/// segment's running sums (`whole`; zero at J = 0), the sums taken after each J into `sums[segment]` = [O levels][10]
+/// [padded]: level j the sums over the terms J ≤ j (`level`). The same operations in the same order as one pass per
+/// J. Work: the kernel's.
+fn sum_levels(fold: &FoldPlan, tables: &Tables, piece: usize, sc: &mut TableScratch, making: Making, j0: usize, j1: usize) -> Work {
     let p = &tables.pieces[piece];
+    let held = tables.held;
+    let j1 = j1.min(held);
     let mut work = Work(0.0);
     sc.sums.resize(fold.segments.len(), Vec::new());
+    sc.whole.resize(fold.segments.len(), Vec::new());
     for (k, seg) in fold.segments.iter().enumerate() {
         if seg.target == TableTarget::Lift && !making.lift {
             continue;
@@ -321,13 +330,17 @@ fn sum_range(fold: &FoldPlan, tables: &Tables, piece: usize, sc: &mut TableScrat
         let st = &tables.segments[k];
         let padded = st.padded;
         if j0 == 0 {
-            sc.sums[k].clear();
-            sc.sums[k].resize(ROWS * padded, 0.0);
+            // The levels are written whole by the pass before they are read: sized, not cleared.
+            if sc.sums[k].len() != held * ROWS * padded {
+                sc.sums[k].resize(held * ROWS * padded, 0.0);
+            }
+            sc.whole[k].clear();
+            sc.whole[k].resize(ROWS * padded, 0.0);
         }
         let (rw, rz) = ranks(fold, k);
         let zf = seg.amplitude_family as usize;
         sc.terms.clear();
-        for j in j0..j1.min(tables.held) {
+        for j in j0..j1 {
             for kp in 0..rw {
                 let (phi, dphi) = match seg.leg_family {
                     Some(wf) => sc.phi[wf as usize][kp],
@@ -337,17 +350,25 @@ fn sum_range(fold: &FoldPlan, tables: &Tables, piece: usize, sc: &mut TableScrat
                     let (psi, dpsi) = sc.phi[zf][j * rz + kz];
                     let c = phi * psi;
                     let grad = [dphi[0] * psi + phi * dpsi[0], dphi[1] * psi + phi * dpsi[1], dphi[2] * psi + phi * dpsi[2]];
-                    sc.terms.push(Term { index: (kp * rz + kz) * tables.held + j, c, grad });
+                    sc.terms.push(Term { index: (kp * rz + kz) * held + j, c, grad });
                 }
             }
         }
+        sc.after.clear();
+        sc.after.extend((1..=j1 - j0).map(|j| j * rw * rz));
         let table = &st.coef[st.offset[piece]..st.offset[piece + 1]];
         let src = KernelSource { table, m: p.m, padded, t: &sc.t, slopes: Slopes::Basis(&sc.dt), inner: None };
         let terms = std::mem::take(&mut sc.terms);
-        work += sum_terms(&src, &terms, &mut sc.sums[k]);
+        let block = ROWS * padded;
+        work += sum_terms_levels(&src, &terms, &sc.after, &mut sc.sums[k][j0 * block..j1 * block], &mut sc.whole[k]);
         sc.terms = terms;
     }
     work
+}
+
+/// Segment `k`'s sums at `level` (J ≤ level) in `sums` (`sum_levels`): its `[10][padded]` block.
+fn level(sums: &[Vec<f64>], k: usize, padded: usize, level: usize) -> &[f64] {
+    &sums[k][level * ROWS * padded..(level + 1) * ROWS * padded]
 }
 
 /// The value and gradient of one segment element from the sums (the gradient with the slope times ∇s).
@@ -363,7 +384,7 @@ fn element(sums: &[f64], padded: usize, e: usize, grad_s: &[f64; 3]) -> (C64, [C
 /// the lift) at row·n + col. Additive: sums of further terms alone lay their increment. Work: per element
 /// 3 + 8·`MOVED`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn lay(fold: &FoldPlan, sums: &[Vec<f64>], segments_padded: &[usize], making: Making, grad_s: &[f64; 3], we: &[f64], node: &mut Node) -> Work {
+pub(crate) fn lay(fold: &FoldPlan, (sums, at): (&[Vec<f64>], usize), segments_padded: &[usize], making: Making, grad_s: &[f64; 3], we: &[f64], node: &mut Node) -> Work {
     let (n2, slots) = (node.dimension() * node.dimension(), node.slots());
     let mut count = 0usize;
     for t in &fold.tables {
@@ -372,7 +393,7 @@ pub(crate) fn lay(fold: &FoldPlan, sums: &[Vec<f64>], segments_padded: &[usize],
             continue;
         }
         let padded = segments_padded[t.segment as usize];
-        let sum = &sums[t.segment as usize];
+        let sum = level(sums, t.segment as usize, padded, at);
         let size = (t.rows * t.cols) as usize;
         for e in 0..size {
             if t.place[e] == u32::MAX {
@@ -556,7 +577,7 @@ unsafe fn direct_sums(c: &[(C64, [C64; 3])], basis: &[Vec<C64>], count: usize, o
 /// directs only), the jumps weighed; the generator's over the places the tables and directs write. Work: per element
 /// written `MOVED` + 3.
 #[allow(clippy::too_many_arguments)]
-fn most_values(fold: &FoldPlan, cells: &[u32], sums: &[Vec<f64>], padded: &[usize], making: Making, node: &Node, sc_we: &[f64], aside: &mut Vec<C64>, aside_jump: &mut Vec<C64>) -> [[f64; 2]; KINDS] {
+fn most_values(fold: &FoldPlan, cells: &[u32], (sums, at): (&[Vec<f64>], usize), padded: &[usize], making: Making, node: &Node, sc_we: &[f64], aside: &mut Vec<C64>, aside_jump: &mut Vec<C64>) -> [[f64; 2]; KINDS] {
     let values = node.slots() * node.dimension() * node.dimension();
     aside.clear();
     aside.extend_from_slice(&node.elements[..values]);
@@ -567,7 +588,8 @@ fn most_values(fold: &FoldPlan, cells: &[u32], sums: &[Vec<f64>], padded: &[usiz
         if t.target == TableTarget::Lift && !making.lift {
             continue;
         }
-        let (sum, pd) = (&sums[t.segment as usize], padded[t.segment as usize]);
+        let pd = padded[t.segment as usize];
+        let sum = level(sums, t.segment as usize, pd, at);
         for e in 0..(t.rows * t.cols) as usize {
             if t.place[e] == u32::MAX {
                 continue;
@@ -812,10 +834,11 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     };
     work += read_norms(fold, tables, piece, point, sc)?;
     stage(0, &mut clock, work, &mut last);
-    // D3 (J = 0), the weights, D4.
+    // D3 (the terms J < J*, the bought pair's larger: the kernel's one pass reads them), the weights, D4.
+    let reach = tables.pair[0].max(tables.pair[1]).clamp(1, tables.held);
     work += atom_values(fold, point, &mut sc.x);
     stage(12, &mut clock, work, &mut last);
-    work += coords(fold, point, sc, 0, 1, tables.held);
+    work += coords(fold, point, sc, 0, reach, tables.held);
     stage(13, &mut clock, work, &mut last);
     group_weights(fold, point, sc);
     work += Work(24.0 * node.jump.len() as f64);
@@ -834,15 +857,17 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     work += direct_into(fold, &sc.x, &sc.we, (&mut cbuf, &mut obuf), node);
     (sc.direct, sc.direct_sums) = (cbuf, obuf);
     stage(3, &mut clock, work, &mut last);
-    // D7.
-    work += sum_range(fold, tables, piece, sc, making, 0, 1);
+    // D7 with D9 (【判定 第十三轮】): the kernel once over J < J*, the sums at each J kept (`sum_levels`); most₀ reads
+    // the level J = 0 -- the same numbers as a pass of the first term alone, before any choice of J.
+    work += sum_levels(fold, tables, piece, sc, making, 0, reach);
+    let mut reached = reach;
     stage(4, &mut clock, work, &mut last);
     let padded: Vec<usize> = tables.segments.iter().map(|s| s.padded).collect();
     let row = tables.held + 2;
     // most₀: the values with the first term laid aside.
     let most_with = |sc: &mut TableScratch, node: &Node| -> [[f64; 2]; KINDS] {
         let (mut aside, mut aside_jump) = (std::mem::take(&mut sc.aside), std::mem::take(&mut sc.aside_jump));
-        let most = most_values(fold, &sc.cells, &sc.sums, &padded, making, node, &sc.we, &mut aside, &mut aside_jump);
+        let most = most_values(fold, &sc.cells, (&sc.sums, 0), &padded, making, node, &sc.we, &mut aside, &mut aside_jump);
         (sc.aside, sc.aside_jump) = (aside, aside_jump);
         most
     };
@@ -877,11 +902,16 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
         }
     };
     stage(5, &mut clock, work, &mut last);
-    // D9, D10 and most off the node as written; D11's check, a further term (D9) laid as its increment while short.
-    work += coords(fold, point, sc, 1, j, tables.held);
-    work += sum_range(fold, tables, piece, sc, making, 1, j);
+    // A J beyond J*: its terms on, continuing the pass (D3, D9).
+    if j > reached {
+        work += coords(fold, point, sc, reached, j, tables.held);
+        work += sum_levels(fold, tables, piece, sc, making, reached, j);
+        reached = j;
+    }
+    // D10 at the J chosen (its level) and most off the node as written; D11's check, a further term laid as its
+    // increment (the next level less this one) while short.
     stage(6, &mut clock, work, &mut last);
-    work += lay(fold, &sc.sums, &padded, making, &point.grad_s, &sc.we, node);
+    work += lay(fold, (&sc.sums, j - 1), &padded, making, &point.grad_s, &sc.we, node);
     stage(10, &mut clock, work, &mut last);
     let mut beyond = false;
     let most = loop {
@@ -895,10 +925,19 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
                     break most;
                 }
                 if j < tables.held {
-                    work += coords(fold, point, sc, j, j + 1, tables.held);
-                    sc.sums.iter_mut().for_each(|v| v.iter_mut().for_each(|x| *x = 0.0));
-                    work += sum_range(fold, tables, piece, sc, making, j, j + 1);
-                    work += lay(fold, &sc.sums, &padded, making, &point.grad_s, &sc.we, node);
+                    if j + 1 > reached {
+                        work += coords(fold, point, sc, reached, j + 1, tables.held);
+                        work += sum_levels(fold, tables, piece, sc, making, reached, j + 1);
+                        reached = j + 1;
+                    }
+                    // The increment J = j alone: level j less level j − 1, laid as one level.
+                    let increment: Vec<Vec<f64>> = sc
+                        .sums
+                        .iter()
+                        .enumerate()
+                        .map(|(k, v)| if v.is_empty() { Vec::new() } else { level(&sc.sums, k, padded[k], j).iter().zip(level(&sc.sums, k, padded[k], j - 1)).map(|(a, b)| a - b).collect() })
+                        .collect();
+                    work += lay(fold, (&increment, 0), &padded, making, &point.grad_s, &sc.we, node);
                     j += 1;
                 } else {
                     beyond = true;
