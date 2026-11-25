@@ -38,25 +38,260 @@ mod reach;
 pub use reach::{IntensityBox, Reach};
 
 use crate::fold::Rs;
-use crate::node::Node;
-use motion_core::{Vec3, Work};
+use crate::node::{Deviation, Node};
+use motion_core::units::{ORDER, POPULATION_TARGET, TEMPERATURE_TARGET};
+use motion_core::{Chebyshev, Lu, Mat, Vec3, Work, C64, MOVED};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The fold's side of the tables: `Tabled` (crate-internal interface; the fold `Rs` implements it in fold.rs, the
+// tables read nothing else of the fold). The point fold and the table node run the same contraction
+// (`Tabled::contract`): the point fold on the fixed matrices at its own s (`Tabled::fixed_at`), the table node on
+// their interpolants (`13_node.md` §5: the exact point value of what the tables list).
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// What one element class of a node is (spec §3, "同一类"): a deviation's parts of one class are divided by the
+/// class's largest element modulus at the node. Generator: the generator's cells, taken with the table terms and the
+/// direct terms written, before θ and the decay products are added; Jump: the channel elements; Lift: the lift; each
+/// with its gradient as a class of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) enum ElementClass {
+    Generator,
+    GeneratorGradient,
+    Jump,
+    JumpGradient,
+    Lift,
+    LiftGradient,
+}
+
+impl ElementClass {
+    /// Whether the class is on the rate side (its deviation goes to x_pop) rather than the friction side (x_T): the
+    /// values are rates, the gradients friction (spec §2.3: rates take the J-term tail, friction the (J − 1)-term
+    /// tail; §4).
+    pub(crate) fn is_rate(self) -> bool {
+        matches!(self, ElementClass::Generator | ElementClass::Jump | ElementClass::Lift)
+    }
+}
+
+/// One segment (spec §2.2, "按系数连成段"): the elements of one "leg family × amplitude family" through one folded
+/// block, one contiguous contraction. Its fixed matrices [ℓ_{c′}†·R(z₀, s)^{J+1}·d_c] for J = 0, 1, … are what the
+/// tables list; the coefficients do not vary along its columns, the columns' energy offsets bounded by
+/// `column_offset`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Segment {
+    /// The folded block it runs through (an index into `Tabled::blocks`).
+    pub block: usize,
+    /// z₀ (rad/µs): the column energy E_a + f_c at rest; the resolvent R(z₀, s) = (z₀ − G₀(s))⁻¹.
+    pub z0: f64,
+    /// |ΔE| (rad/µs): the bound of the columns' energy offsets from z₀ (booked as a constant, spec §2.2), entering
+    /// x = r_p·(‖ΔG‖ + |ΔE|) (spec §3).
+    pub column_offset: f64,
+    /// The fixed matrix's shape: rows (the left legs' outputs) × cols (the right legs' columns); its elements flat,
+    /// row-major, `rows·cols` per J.
+    pub rows: usize,
+    pub cols: usize,
+    /// Whether J = 0 stores the Hermitian half Q = (P + P†)/2 (a same-carrier generator pair, spec §2.2).
+    pub hermitian_half: bool,
+    /// The element class its outputs fall in.
+    pub class: ElementClass,
+    /// ‖W_i‖ per row i: the left legs' row norms, a factor of s₂′'s numerator (spec §3).
+    pub leg_row_norms: Vec<f64>,
+}
+
+/// One folded block's generator, affine in the tweezer's intensity s by construction (spec §2.2, 【R6 A】):
+/// G₀(s) = B + s·S, both d × d row-major (rad/µs), d the block's dimension.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Affine {
+    pub b: Mat,
+    pub s: Mat,
+}
+
+/// The fixed matrices at one s (spec §2.2): per segment and J its flat elements (`Segment::rows` × `cols`,
+/// row-major).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Fixed {
+    /// The terms held: J = 0..terms.
+    pub terms: usize,
+    /// `matrices[segment][J]`.
+    pub matrices: Vec<Vec<Vec<C64>>>,
+}
+
+/// Where a contraction reads its fixed matrices: the exact ones at the point's s (`Fixed`) or the tables'
+/// interpolants evaluated at it.
+pub(crate) trait FixedSource {
+    /// The terms it holds (J = 0..terms).
+    fn terms(&self) -> usize;
+    /// Segment `segment`'s fixed matrix of order J (flat, row-major), at the node's s. Work: none counted (the source
+    /// was counted when it was made or evaluated).
+    fn matrix(&self, segment: usize, j: usize) -> &[C64];
+}
+
+impl FixedSource for Fixed {
+    fn terms(&self) -> usize {
+        self.terms
+    }
+    fn matrix(&self, segment: usize, j: usize) -> &[C64] {
+        &self.matrices[segment][j]
+    }
+}
+
+/// A node's terms (spec §2.3): `rate` for the rate side, `friction` for the friction side, each the number of terms
+/// J = 0..n − 1 summed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Terms {
+    pub rate: usize,
+    pub friction: usize,
+}
+
+/// One element class's scales at a node (spec §3): s₂′ = `numerator` / `largest`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ClassScale {
+    pub class: ElementClass,
+    /// max_ij(‖W_i‖·Σ_m‖X_m,j‖) over the class's node positions -- the legs' row norms times the amplitudes' column
+    /// norms at the node --, the bounds of the segments landing on one position summed (the triangle inequality).
+    pub numerator: f64,
+    /// The class's largest element modulus at the node (the generator's before θ and the decay products).
+    pub largest: f64,
+}
+
+/// The bounds on one piece [s_lo, s_hi] of the small position-dependent factors the s axis leaves out (ΔG, spec
+/// §2.2, §3), over the reach, once per run.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Residual {
+    /// ‖ΔG‖₂'s bound (rad/µs), the largest over the piece, the reach and the blocks.
+    pub delta_g: f64,
+    /// ‖∇ΔG‖₂'s bound (rad/µs/µm), the gradient side.
+    pub gradient: f64,
+}
+
+/// One column j of a folded block as the reach bound `Reach::of` needs it (spec §3). On the reach the column's
+/// A = z − G₀ is affine in s; on a box [s_lo, s_hi] with centre s_c and half width h, A = A_c + Δ,
+/// A_c = z(s_c) − G₀(s_c), and elementwise
+///   |Δ| ≤ E = h·|e_a·1 − G_s| + δ_c(s_hi)·1 + Σ_{k≥1} c̄_k(|g_ak|·1 + |G_k|)   (1 the identity).
+/// The spec's symbols, all of this column:
+/// - G_s = `Affine::s`, the intensity's part of the block's generator (the spec's G_σ; σ = s alone, the one table
+///   axis by construction);
+/// - e_a = `energy_slope`, the intensity's part of E_a, the kept state a's energy (the spec's e_aσ);
+/// - δ_c(s) = `doppler`·κ_esc·√s, the column's frequency change by Doppler at the box's largest momentum
+///   κ_max(s) = κ_esc·√s, `doppler` = (ħ/m)·|K_c|, K_c = Σ_g c_g k_g the column's bond wave vector;
+/// - c̄_k: the largest modulus over the reach of the fold's coefficient k ≥ 1 (a beam's amplitude, a product of two, a
+///   Doppler power; coefficient 0 is one); G_k the block generator's entries carrying it, g_ak E_a's: given summed as
+///   `wobble` = Σ_k c̄_k|G_k| (d × d, elementwise) and `drift` = Σ_k c̄_k|g_ak|.
+/// With R_c = A_c⁻¹ and N = E·|R_c| of row sums below 1, |R| ≤ |R_c|·Σ_k N^k elementwise and the column's amplitude
+/// bound is |R_c|·Σ_k N^k·|X|.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ReachColumn {
+    pub block: usize,
+    /// Where the column's d bounds lie in `IntensityBox::amplitude_bounds`: row k at `offset + k`.
+    pub offset: usize,
+    /// z at s = 0 and rest: E_a(0) + f_c (rad/µs).
+    pub z: f64,
+    pub energy_slope: f64,
+    pub doppler: f64,
+    pub drift: f64,
+    /// Σ_k c̄_k|G_k| (d × d row-major, rad/µs).
+    pub wobble: Vec<f64>,
+    /// |X| at the largest coefficients (every factor's modulus at most one): the column's coupling moduli, d entries.
+    pub coupling: Vec<f64>,
+}
+
+/// The fold's side of the tables (crate-internal; `Rs` implements it, `13_node.md` §2–§3, §5). Everything the tables
+/// read of the fold goes through it.
+pub(crate) trait Tabled {
+    /// The fold's per-node coefficients: the fields' coefficients, the Doppler moments E_f^{(J)} =
+    /// Σ_m (−δ_m)^J·a_m·ε_m and the frequencies at (r, κ, t) (spec §2.1).
+    type Point;
+
+    /// Every folded block's affine generator G₀(s) = B + s·S (spec §2.2).
+    fn blocks(&self) -> &[Affine];
+    /// The segments, in the contraction's order (spec §2.2).
+    fn segments(&self) -> &[Segment];
+    /// The fixed matrices of every segment at s for J = 0..terms, exact: the resolvent from the block's spectrum at
+    /// G₀(s) (spec §5; `12_structure_fold.md` §5.4). Precondition: s ∈ [0, 1]. Guarantee: what the tables
+    /// interpolate; a `hermitian_half` segment's J = 0 matrix is Q. Work: counted.
+    fn fixed_at(&self, s: f64, terms: usize) -> Result<(Fixed, Work), String>;
+    /// The node's coefficients at (r, κ, t) (spec §2.1). Work: the fields at the point and the moments, counted.
+    fn point(&self, r: &Vec3, kappa: &Vec3, t: f64) -> Result<(Self::Point, Work), String>;
+    /// The tweezer's intensity share s ∈ [0, 1] at the point (`Light::intensity_share`).
+    fn intensity(&self, point: &Self::Point) -> f64;
+    /// max_m|δ_m| (rad/µs) at the point: the largest frequency offset of the Doppler series (spec §3's ρ).
+    fn largest_offset(&self, point: &Self::Point) -> f64;
+    /// Each element class's scales at the point (spec §3): the numerators from the segments' `leg_row_norms` and the
+    /// point's amplitude column norms, the largest moduli from the J = 0 contraction on `fixed`. Work: counted.
+    fn scales(&self, point: &Self::Point, fixed: &dyn FixedSource) -> (Vec<ClassScale>, Work);
+    /// The node at the point from `fixed` at `terms` (spec §1, §2.1): the generator per slot, the gradients, the
+    /// channels by class with their beat components, the decay by `Node::set_decay` (the one Γ), the lift; the fast
+    /// noise on explicit models. Its deviation zero (the tables set a table node's). Precondition: both terms ≤
+    /// `fixed.terms()`. Work: the contractions, counted in the node's `work`.
+    fn contract(&self, point: &Self::Point, fixed: &dyn FixedSource, terms: Terms) -> Result<Node, String>;
+    /// The ΔG bounds on the piece [s_lo, s_hi] over the reach (spec §3), once per run and piece. Work: counted.
+    fn residual(&self, s_lo: f64, s_hi: f64) -> (Residual, Work);
+    /// Every folded block column's reach data (`ReachColumn`) and the length of the fold's amplitude order
+    /// (`IntensityBox::amplitude_bounds`'s length) (spec §3).
+    fn reach_columns(&self) -> (Vec<ReachColumn>, usize);
+}
 
 /// The tables' run record (spec §2.2–§2.3; readers: the result's notes, `20_ownership.md` §3).
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct TableRecord {
-    /// The tail share and the laying share.
+    /// The two tail shares (rate, friction), relative (spec §2.3); the pieces are laid to the rate share (the laying
+    /// share, "铺到权衡时的水平").
     pub shares: (f64, f64),
     /// The chosen (J_r*, J_f*).
     pub terms: (usize, usize),
-    /// The nodes the tables refused ("表拒").
+    /// The nodes the tables refused ("表拒"): a void piece, or ρ ≥ 1 at the node.
     pub refused: u64,
+    /// The nodes beyond their share or needing more terms than the table holds, booked as they are (spec §2.3).
+    pub beyond: u64,
+}
+
+/// One piece [s_lo, s_hi] of the tables (spec §2.2).
+#[derive(Clone, Debug)]
+pub(crate) struct Piece {
+    pub s_lo: f64,
+    pub s_hi: f64,
+    /// None for a void piece ("表拒": its nodes take the point fold).
+    pub fit: Option<PieceFit>,
+}
+
+/// A held piece's interpolants and bounds (spec §2.2, §3).
+#[derive(Clone, Debug)]
+pub(crate) struct PieceFit {
+    /// r_p, the piece's Neumann bound of ‖R(z₀, s)‖₂ over its segments (rad/µs⁻¹ = µs).
+    pub r_p: f64,
+    /// ε_p = x/(1 − x), x = r_p·(‖ΔG‖ + |ΔE|).
+    pub epsilon: f64,
+    /// r_p·‖∇ΔG‖, the gradient side.
+    pub gradient: f64,
+    /// `interpolants[segment][J][element]` = (Re, Im) Chebyshev interpolants on [s_lo, s_hi].
+    pub interpolants: Vec<Vec<Vec<(Chebyshev, Chebyshev)>>>,
 }
 
 /// A bought table plan (spec §2).
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Plan {
     reach: Reach,
     record: TableRecord,
+    /// Sorted by s_lo, covering [0, 1].
+    pieces: Vec<Piece>,
+    /// The terms the table holds, J = 0..held.
+    held: usize,
+    /// The counters of `TableRecord::refused` and `beyond` (nodes are made in parallel; sums are order-free).
+    refused: AtomicU64,
+    beyond: AtomicU64,
+}
+
+impl Clone for Plan {
+    fn clone(&self) -> Plan {
+        Plan {
+            reach: self.reach.clone(),
+            record: self.record.clone(),
+            pieces: self.pieces.clone(),
+            held: self.held,
+            refused: AtomicU64::new(self.refused.load(Ordering::Relaxed)),
+            beyond: AtomicU64::new(self.beyond.load(Ordering::Relaxed)),
+        }
+    }
 }
 
 impl Plan {
@@ -65,20 +300,297 @@ impl Plan {
     /// piece held within its share or void; (J_r*, J_f*) the least W of the 16 pairs. Work: the pieces' fixed
     /// matrices and interpolations, counted.
     pub fn buy(rs: &Rs, reach: Reach, samples: &[Vec3; 4]) -> Result<(Plan, Work), String> {
-        todo!()
+        // Connected at the merge, once fold.rs has `impl Tabled for Rs`: `buy_with(rs, reach, samples)`.
+        todo!("waits for motion-model::fold `impl Tabled for Rs`")
     }
     /// The node at (r, κ, t) read from the tables (spec §2): none where its piece is void (the caller then takes
-    /// the point fold and counts a refusal). Guarantee: its deviation the strict bound of §4. Work: the coefficients
-    /// and the contractions at the node's J, counted.
+    /// the point fold; the refusal is counted here). Guarantee: its deviation the strict bound of §4. Work: the
+    /// coefficients and the contractions at the node's J, counted.
     pub fn node(&self, rs: &Rs, r: &Vec3, kappa: &Vec3, t: f64) -> Option<(Node, Work)> {
-        todo!()
+        // Connected at the merge: `node_with(self, rs, r, kappa, t)`.
+        todo!("waits for motion-model::fold `impl Tabled for Rs`")
     }
     /// The reach bound, the one in the solver (spec §3; owner "可达范围界").
     pub fn reach(&self) -> &Reach {
-        todo!()
+        &self.reach
     }
-    /// The run record.
-    pub fn record(&self) -> &TableRecord {
-        todo!()
+    /// The run record, its counters as they stand (a snapshot: the nodes are made in parallel).
+    pub fn record(&self) -> TableRecord {
+        TableRecord {
+            refused: self.refused.load(Ordering::Relaxed),
+            beyond: self.beyond.load(Ordering::Relaxed),
+            ..self.record.clone()
+        }
+    }
+
+    /// The piece holding s (s ∈ [0, 1]).
+    fn piece_at(&self, s: f64) -> &Piece {
+        let i = self.pieces.partition_point(|p| p.s_hi < s);
+        &self.pieces[i.min(self.pieces.len() - 1)]
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The bounds (spec §3), the one set.
+
+/// The candidate terms per side: J ∈ 1..=CANDIDATE_TERMS, the spec's 16 pairs (§2.3) = 4 × 4.
+pub(crate) const CANDIDATE_TERMS: usize = 4;
+
+/// The tail bound ‖R‖₂·s₂′·ρⁿ/(1 − ρ) after n terms (spec §3). Precondition: norm, s2 ≥ 0. Guarantee: infinite where
+/// ρ ≥ 1 or the norm is infinite. Work: `ELEMENTARY` + 4.
+pub(crate) fn tail(norm: f64, s2: f64, rho: f64, n: usize) -> f64 {
+    if !(rho < 1.0) || !norm.is_finite() || !s2.is_finite() {
+        return f64::INFINITY;
+    }
+    norm * s2 * rho.powi(n as i32) / (1.0 - rho)
+}
+
+/// ε_p = x/(1 − x), infinite at x ≥ 1 (spec §3). Work: `DIVISION` + 1.
+pub(crate) fn epsilon(x: f64) -> f64 {
+    if x < 1.0 {
+        x / (1.0 - x)
+    } else {
+        f64::INFINITY
+    }
+}
+
+/// The least J ∈ 1..=held whose tail is within the share (spec §2.3), none when no J the table holds is. Work: the
+/// tails it evaluates.
+pub(crate) fn least_terms(tail_at: impl Fn(usize) -> f64, share: f64, held: usize) -> Option<usize> {
+    (1..=held).find(|&j| tail_at(j) <= share)
+}
+
+/// s₂′ of a class (spec §3): numerator/largest, zero for a class without elements, infinite for one whose elements
+/// vanish while its bound does not.
+pub(crate) fn s2(scale: &ClassScale) -> f64 {
+    if scale.numerator == 0.0 {
+        0.0
+    } else if scale.largest > 0.0 {
+        scale.numerator / scale.largest
+    } else {
+        f64::INFINITY
+    }
+}
+
+/// One class's strict relative deviation at a node (spec §3–§4): with base = ‖R‖₂·s₂′/(1 − ρ), the tail base·ρⁿ, the
+/// interpolation base·(laying share) -- the interpolants of R^{J+1} hold |error| ≤ share·‖R‖^{J+1} per order, the
+/// orders weighed by |δ|^J -- and ΔG base·ε_p, plus base·r_p‖∇ΔG‖ on a gradient class; all the class's bounds on one
+/// position summed (the numerator does that). Work: about 12.
+pub(crate) fn class_deviation(scale: &ClassScale, norm: f64, rho: f64, n: usize, laying: f64, epsilon: f64, gradient: f64) -> f64 {
+    let base = tail(norm, s2(scale), rho, 0);
+    if base == 0.0 {
+        return 0.0;
+    }
+    let side = if scale.class.is_rate() { 0.0 } else { gradient };
+    base * (rho.powi(n as i32) + laying + epsilon + side)
+}
+
+/// The W of one pair (spec §2.3, the W rule of `12_structure_fold.md` §3): W = w·max_l (E_l² − A_l²)^{−(1 + 1/2p)},
+/// l the populations (target `POPULATION_TARGET`, A = x_pop) and the temperature (target `TEMPERATURE_TARGET`,
+/// A = x_T), the deviations relative factors of the ledger (§4). Guarantee: infinite where a deviation reaches its
+/// target. Work: 2·`ELEMENTARY` + 8.
+pub(crate) fn weight(work: f64, x_pop: f64, x_t: f64) -> f64 {
+    let power = -(1.0 + 1.0 / (2.0 * ORDER as f64));
+    let room = |target: f64, a: f64| {
+        let r = target * target - a * a;
+        if r > 0.0 {
+            r.powf(power)
+        } else {
+            f64::INFINITY
+        }
+    };
+    work * room(POPULATION_TARGET, x_pop).max(room(TEMPERATURE_TARGET, x_t))
+}
+
+/// ‖R(z₀, s)‖₂ = ‖(z₀ − B − s·S)⁻¹‖₂ exactly (spec §3: the samples' exact 2-norms), infinite where the matrix is
+/// singular. Work: d² (the matrix) + the LU, its inverse and the 2-norm, counted.
+pub(crate) fn resolvent_norm(block: &Affine, z0: f64, s: f64) -> Result<(f64, Work), String> {
+    let d = block.b.rows;
+    let mut a = Mat { rows: d, cols: d, data: Vec::with_capacity(d * d) };
+    for k in 0..d * d {
+        a.data.push(-(block.b.data[k] + block.s.data[k] * s));
+    }
+    for i in 0..d {
+        a.data[i * d + i] += C64::real(z0);
+    }
+    let mut work = Work((d * d) as f64 * (2.0 + MOVED) + d as f64);
+    let Ok((lu, w)) = Lu::factor(&a) else { return Ok((f64::INFINITY, work)) };
+    work += w;
+    let (inverse, w) = lu.inverse();
+    work += w;
+    if inverse.data.iter().any(|z| !(z.re.is_finite() && z.im.is_finite())) {
+        return Ok((f64::INFINITY, work));
+    }
+    let (norm, w) = inverse.norm2().map_err(|e| format!("tables: the resolvent's 2-norm did not converge ({e:?})"))?;
+    Ok((norm, work + w))
+}
+
+/// The largest ‖R(z₀, s)‖₂ over the segments (each distinct block and z₀ once). Work: `resolvent_norm`'s each.
+pub(crate) fn largest_resolvent(blocks: &[Affine], segments: &[Segment], s: f64) -> Result<(f64, Work), String> {
+    let mut seen: Vec<(usize, u64)> = Vec::new();
+    let (mut most, mut work) = (0.0_f64, Work(0.0));
+    for seg in segments {
+        let key = (seg.block, seg.z0.to_bits());
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        let (norm, w) = resolvent_norm(&blocks[seg.block], seg.z0, s)?;
+        work += w;
+        most = most.max(norm);
+    }
+    Ok((most, work))
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The purchase and the node, generic over the fold's side.
+
+/// One sample point of the purchase (spec §2.3).
+struct Sample {
+    norm: f64,
+    rho: f64,
+    scales: Vec<ClassScale>,
+    /// The contraction's work at (J_r, J_f) = (i + 1, j + 1).
+    works: [[f64; CANDIDATE_TERMS]; CANDIDATE_TERMS],
+}
+
+/// The largest over the samples and the classes of one side of f(sample, class).
+fn largest(samples: &[Sample], rate: bool, f: impl Fn(&Sample, &ClassScale) -> f64) -> f64 {
+    samples.iter().flat_map(|a| a.scales.iter().filter(|c| c.class.is_rate() == rate).map(move |c| (a, c))).map(|(a, c)| f(a, c)).fold(0.0, f64::max)
+}
+
+/// `Plan::buy` on the fold's side `t` (spec §2.2–§2.3): (1) at the four samples (r = 0, the trap beam's focus, the
+/// four momenta, t = 0) the exact fixed matrices, ‖R‖₂, ρ, the class scales and the contraction's work of every
+/// pair; (2) per pair its shares -- the largest tails at J_r, J_f − 1 over the samples --, its deviation the tails,
+/// the laying share (the rate share) and the ΔG bound over [0, 1], its work the samples' mean, its W; the least W;
+/// (3) the pieces laid to the rate share (`lay::pieces`), J = 0..max(J_r*, J_f*) + 1 held (a faster atom takes one
+/// term more). Work: all of it counted.
+pub(crate) fn buy_with<T: Tabled>(t: &T, reach: Reach, samples: &[Vec3; 4]) -> Result<(Plan, Work), String> {
+    let mut work = Work(0.0);
+    let (blocks, segments) = (t.blocks(), t.segments());
+    let mut drift = 0.0_f64;
+    for b in blocks {
+        let (norm, w) = b.s.norm2().map_err(|e| format!("tables: ‖S‖₂ did not converge ({e:?})"))?;
+        work += w;
+        drift = drift.max(norm);
+    }
+    let mut at = Vec::with_capacity(4);
+    for kappa in samples {
+        let (point, w) = t.point(&[0.0; 3], kappa, 0.0)?;
+        work += w;
+        let s = t.intensity(&point);
+        let (fixed, w) = t.fixed_at(s, CANDIDATE_TERMS)?;
+        work += w;
+        let (norm, w) = largest_resolvent(blocks, segments, s)?;
+        work += w;
+        let rho = t.largest_offset(&point) * norm;
+        let (scales, w) = t.scales(&point, &fixed);
+        work += w;
+        let mut works = [[0.0; CANDIDATE_TERMS]; CANDIDATE_TERMS];
+        for (i, row) in works.iter_mut().enumerate() {
+            for (j, cell) in row.iter_mut().enumerate() {
+                let node = t.contract(&point, &fixed, Terms { rate: i + 1, friction: j + 1 })?;
+                *cell = node.work().0;
+                work += node.work();
+            }
+        }
+        at.push(Sample { norm, rho, scales, works });
+    }
+    let (residual, w) = t.residual(0.0, 1.0);
+    work += w;
+    let offset = segments.iter().map(|s| s.column_offset).fold(0.0, f64::max);
+    let mut best: Option<(f64, usize, usize, f64, f64)> = None;
+    for jr in 1..=CANDIDATE_TERMS {
+        for jf in 1..=CANDIDATE_TERMS {
+            let share_r = largest(&at, true, |a, c| tail(a.norm, s2(c), a.rho, jr));
+            let share_f = largest(&at, false, |a, c| tail(a.norm, s2(c), a.rho, jf - 1));
+            let delta = |a: &Sample| epsilon(a.norm * (residual.delta_g + offset));
+            let x_pop = largest(&at, true, |a, c| class_deviation(c, a.norm, a.rho, jr, share_r, delta(a), 0.0));
+            let x_t = largest(&at, false, |a, c| class_deviation(c, a.norm, a.rho, jf - 1, share_r, delta(a), a.norm * residual.gradient));
+            let mean = at.iter().map(|a| a.works[jr - 1][jf - 1]).sum::<f64>() / at.len() as f64;
+            let w = weight(mean, x_pop, x_t);
+            work += Work(40.0);
+            if w.is_finite() && best.map_or(true, |b| w < b.0) {
+                best = Some((w, jr, jf, share_r, share_f));
+            }
+        }
+    }
+    let Some((_, jr, jf, share_r, share_f)) = best else {
+        return Err("tables: no pair of terms keeps the tables' deviation within the targets".into());
+    };
+    let held = jr.max(jf) + 1;
+    let (pieces, w) = lay::pieces(t, drift, share_r, held, offset)?;
+    work += w;
+    let record = TableRecord { shares: (share_r, share_f), terms: (jr, jf), refused: 0, beyond: 0 };
+    Ok((Plan { reach, record, pieces, held, refused: AtomicU64::new(0), beyond: AtomicU64::new(0) }, work))
+}
+
+/// `Plan::node` on the fold's side `t` (spec §2–§4): the point's coefficients; its piece (void: refused); the
+/// interpolants at s; the class scales; ρ = max|δ|·r_p (ρ ≥ 1: refused); the least J per side within the shares
+/// (beyond the table's terms: the most it holds, counted); the contraction; the deviation (x_pop, x_T) the largest
+/// class deviation of each side. None where the fold fails at the point (not a refusal: the point fold reports it).
+/// Work: the point, the evaluations, the scales and the contraction, all in the node's `work`, which is returned.
+pub(crate) fn node_with<T: Tabled>(plan: &Plan, t: &T, r: &Vec3, kappa: &Vec3, time: f64) -> Option<(Node, Work)> {
+    let (point, mut work) = t.point(r, kappa, time).ok()?;
+    let s = t.intensity(&point);
+    let piece = plan.piece_at(s);
+    let Some(fit) = &piece.fit else {
+        plan.refused.fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
+    let mut fixed = Fixed { terms: plan.held, matrices: Vec::with_capacity(fit.interpolants.len()) };
+    for orders in &fit.interpolants {
+        let mut by_j = Vec::with_capacity(orders.len());
+        for elements in orders {
+            let mut values = Vec::with_capacity(elements.len());
+            for (re, im) in elements {
+                let (x, w1) = re.eval(s);
+                let (y, w2) = im.eval(s);
+                work += w1 + w2;
+                values.push(C64::new(x, y));
+            }
+            by_j.push(values);
+        }
+        fixed.matrices.push(by_j);
+    }
+    let (scales, w) = t.scales(&point, &fixed);
+    work += w;
+    let rho = t.largest_offset(&point) * fit.r_p;
+    if !(rho < 1.0) {
+        plan.refused.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    let (share_r, share_f) = plan.record.shares;
+    let side = |rate: bool, n_of: &dyn Fn(usize) -> usize, j: usize| {
+        scales.iter().filter(|c| c.class.is_rate() == rate).map(|c| tail(fit.r_p, s2(c), rho, n_of(j))).fold(0.0, f64::max)
+    };
+    let mut beyond = false;
+    let rate = least_terms(|j| side(true, &|j| j, j), share_r, plan.held).unwrap_or_else(|| {
+        beyond = true;
+        plan.held
+    });
+    let friction = least_terms(|j| side(false, &|j| j - 1, j), share_f, plan.held).unwrap_or_else(|| {
+        beyond = true;
+        plan.held
+    });
+    if beyond {
+        plan.beyond.fetch_add(1, Ordering::Relaxed);
+    }
+    work += Work(16.0 * (scales.len() * plan.held) as f64);
+    let mut node = t.contract(&point, &fixed, Terms { rate, friction }).ok()?;
+    let mut deviation = Deviation::default();
+    for c in &scales {
+        if c.class.is_rate() {
+            deviation.x_pop = deviation.x_pop.max(class_deviation(c, fit.r_p, rho, rate, share_r, fit.epsilon, fit.gradient));
+        } else {
+            deviation.x_t = deviation.x_t.max(class_deviation(c, fit.r_p, rho, friction - 1, share_r, fit.epsilon, fit.gradient));
+        }
+    }
+    node.deviation = deviation;
+    node.work += work;
+    let total = node.work;
+    Some((node, total))
+}
+
+#[cfg(test)]
+mod tests;
