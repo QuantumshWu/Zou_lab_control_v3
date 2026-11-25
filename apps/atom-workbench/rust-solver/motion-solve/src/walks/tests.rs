@@ -56,13 +56,23 @@ fn first_rung_price_on_a_small_scene() {
     let runner = Runner::new(&setup, &schedule, SEED, 2.0 * ladder.rungs[ladder.first]);
     let (runs, _) = runner.run(&g, &[0, 8], ladder.rungs[ladder.first]);
     let walks = Replays { runner: &runner, model: &g, ladder: &ladder, runs: &runs };
-    let (price, share, work) = walks.price(&g).unwrap();
+    let below = |p: Price| match p {
+        Price::Below { per_us, share, work } => (per_us, share, work),
+        Price::Above { .. } => panic!("an uncapped price is below"),
+    };
+    let (price, share, work) = below(walks.price(&g, f64::INFINITY).unwrap());
     assert!(price.is_finite() && price > 0.0 && work.0 > 0.0, "{price} {work:?}");
     assert_eq!(share, 0.0);
-    assert_eq!(walks.price(&g).unwrap().0, price, "bit-for-bit the same");
+    assert_eq!(below(walks.price(&g, f64::INFINITY).unwrap()).0, price, "bit-for-bit the same");
+    // Capped: a cap above the price prices to the end alike; a cap below it stops, past the cap.
+    assert_eq!(below(walks.price(&g, 2.0 * price).unwrap()).0, price);
+    match walks.price(&g, 0.5 * price).unwrap() {
+        Price::Above { work: spent } => assert!(spent.0 > 0.0 && spent.0 <= work.0),
+        Price::Below { .. } => panic!("a cap below the price is passed"),
+    }
     if chain.models.len() > 1 {
         let next = build(&chain.models[1]);
-        let (p, s, _) = walks.price(&next).unwrap();
+        let (p, s, _) = below(walks.price(&next, f64::INFINITY).unwrap());
         assert!(p.is_finite() && p > 0.0 && (0.0..=1.0).contains(&s), "{p} {s}");
     }
 }

@@ -29,8 +29,8 @@ use motion_atom::GROUND;
 use motion_core::units::WALKS;
 use motion_core::{Work, C64};
 use motion_model::Model;
-use motion_select::{Floors, WalkState, Walks};
-use motion_step::{probe_step, Outcome, State, Trajectory};
+use motion_select::{Floors, Price, WalkState, Walks};
+use motion_step::{probe_step, Outcome, Probe, State, Trajectory};
 
 /// The walks of one set of runs: the model they ran on (their step is in their stored states) (spec intro).
 pub(crate) struct Replays<'a> {
@@ -67,44 +67,69 @@ impl Walks for Replays<'_> {
         Ok((work_per_us(&at_own), work))
     }
 
-    fn first_rung_cost(&mut self, candidate: &Model) -> Result<(f64, f64, Work), String> {
-        self.price(candidate)
+    fn first_rung_cost(&mut self, candidate: &Model, cap: f64) -> Result<Price, String> {
+        self.price(candidate, cap)
     }
 }
 
 impl Replays<'_> {
     /// A candidate's work a µs at the ladder's first rung and the share of the walked states no step is taken from
-    /// (the prototype's `priced_with`, solve.rs l.2733): every walked state weighed by the time it stands for; a state's
-    /// price its stretch's work over the length it covered plus its jump power, a state no step is taken from priced
-    /// zero and counted in the share (its trajectory stops there, unresolved, and works nothing on; the candidate's
-    /// account books the share whole). Err where no state is walked. Work: the probes' counted work.
-    pub fn price(&self, candidate: &Model) -> Result<(f64, f64, Work), String> {
+    /// (the prototype's `priced_with`, solve.rs l.2733), against the cap `cap` (work a µs; ∞ for none): every walked
+    /// state weighed by the time it stands for; a state's price its stretch's work over the length it covered plus its
+    /// jump power, a state no step is taken from priced zero and counted in the share (its trajectory stops there,
+    /// unresolved, and works nothing on; the candidate's account books the share whole). The price is the weighted
+    /// mean, so it lies past the cap exactly when the weighted sum passes the budget cap × the states' whole dwell; each
+    /// probe has the cap's share of its own dwell, cap × its weight, as its work budget (`motion_step::probe_step`). The
+    /// states are priced in their order, a chunk of them at a time on every thread, and the pricing stops at the first
+    /// chunk a probe passes its budget at or the sum passes the whole budget at: `Price::Above` with the work spent so
+    /// far, else `Price::Below`. With cap = ∞ every state is priced. Err where no state
+    /// is walked. Work: the probes' counted work.
+    pub fn price(&self, candidate: &Model, cap: f64) -> Result<Price, String> {
+        use rayon::prelude::*;
         let tau = self.ladder.rungs[self.ladder.first];
         let own = candidate.retained() == self.model.retained();
         let states = self.runner.walked_states(self.model, self.runs)?;
-        let priced: Vec<Option<(f64, Work)>> = states
-            .iter()
-            .map(|(trajectory, state, _)| {
-                let from = if own { state.clone() } else { onto(candidate, state)? };
-                let (length, w, jumping) = probe_step(candidate, &from, tau, self.runner.seed, *trajectory, self.runner.lattice).ok()?;
-                (length > 0.0).then(|| (w.0 / length + jumping, w))
-            })
-            .collect();
-        let (mut sum, mut weights, mut refused, mut work) = (0.0, 0.0, 0.0, Work::default());
-        for (p, (_, _, weight)) in priced.iter().zip(&states) {
-            weights += weight;
-            match p {
-                Some((price, counted)) => {
-                    sum += price * weight;
-                    work += *counted;
-                }
-                None => refused += weight,
-            }
-        }
-        if !(weights > 0.0) {
+        let dwell: f64 = states.iter().map(|(_, _, w)| w).sum();
+        if !(dwell > 0.0) {
             return Err(format!("no walked state to price the candidate of {} states at {tau} µs", candidate.retained().states.len()));
         }
-        Ok((sum / weights, refused / weights, work))
+        let budget = cap * dwell;
+        let chunk = rayon::current_num_threads().max(1);
+        let (mut sum, mut refused, mut work) = (0.0, 0.0, Work::default());
+        for part in states.chunks(chunk) {
+            let priced: Vec<Option<Probe>> = part
+                .par_iter()
+                .map(|(trajectory, state, weight)| {
+                    let from = if own { state.clone() } else { onto(candidate, state)? };
+                    probe_step(candidate, &from, tau, self.runner.seed, *trajectory, self.runner.lattice, cap * weight).ok()
+                })
+                .collect();
+            let mut over = false;
+            for (p, (_, _, weight)) in priced.iter().zip(part) {
+                match p {
+                    Some(Probe::Priced { length, work: counted, jump_power }) if *length > 0.0 => {
+                        sum += (counted.0 / length + jump_power) * weight;
+                        work += *counted;
+                    }
+                    Some(Probe::OverBudget { spent }) => {
+                        work += *spent;
+                        over = true;
+                    }
+                    Some(Probe::Priced { work: counted, .. }) => {
+                        work += *counted;
+                        refused += weight;
+                    }
+                    None => refused += weight,
+                }
+            }
+            if over {
+                return Ok(Price::Above { work });
+            }
+            if sum > budget {
+                return Ok(Price::Above { work });
+            }
+        }
+        Ok(Price::Below { per_us: sum / dwell, share: refused / dwell, work })
     }
 }
 
