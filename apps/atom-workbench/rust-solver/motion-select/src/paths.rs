@@ -166,7 +166,7 @@ struct PathModel {
     windows: Vec<Option<WalkWindow>>,
     memory: f64,
     work: Work,
-    /// Whether h is too coarse on this path (`slow_set::coarse`): the caller halves h before reading the rest.
+    /// Whether h is too coarse on this path (`slow_set::Coarse::nodes`): the caller halves h before reading the rest.
     coarse: bool,
     /// Per node made: its slow set's size (none on the whole sector) and whether it separated; V's ρ_lab per node;
     /// the landings read at the marked nodes.
@@ -351,11 +351,20 @@ fn run_one(paths: &Paths, path: &Path, model: &Model, reference: bool) -> Result
     let mut k = majority_above(&inputs, 0).ok_or("no cut at the path's nodes")?;
     let mut whole = false;
     let grows = |k: usize| majority_above(&inputs, k).is_some();
-    let mut s = scan(paths, path, model, reference, k, whole, grows(k), 0, Begin::Scout(path.ground.clone()), &landing, None)?;
+    // The sub-steps first: doubled while e_steps asks, h kept (§9.5, §11); the cells' sub-step down to the time's
+    // round-off at most.
+    let mut base = 1;
+    let mut s = scan(paths, path, model, reference, k, whole, grows(k), base, 0, Begin::Scout(path.ground.clone()), &landing, None)?;
+    while slow_set::coarse(paths, path, &s).steps && paths.spacing / (2 * base) as f64 > motion_core::units::rounding(1) * paths.run {
+        base *= 2;
+        work += s.work;
+        s = scan(paths, path, model, reference, k, whole, grows(k), base, 0, Begin::Scout(path.ground.clone()), &landing, None)?;
+    }
     // P2: grow P from the earliest unusable window's entry by the cut above it (§9.10 `cut_above`: the same rule over
     // the larger cuts, the majority), the whole sector once P holds every ground-like pair; bounded by their count.
     // P2: h first (the discretization's accounts, §11), then the cut.
-    let mut coarse = slow_set::coarse(paths, path, &s);
+    // Then h (e_nodes, the densities): the caller halves it; then the structure's accounts.
+    let mut coarse = slow_set::coarse(paths, path, &s).nodes;
     while let Some(at) = if coarse { None } else { slow_set::usable(paths, path, &s) } {
         let old_k = (k, whole);
         if let Some(above) = majority_above(&inputs, k) {
@@ -370,7 +379,7 @@ fn run_one(paths: &Paths, path: &Path, model: &Model, reference: bool) -> Result
             Some((wi, e)) if e[V].0 > 0 => {
                 let e: [(usize, Vec<C64>); VARIANTS] = e.try_into().expect("one per variant");
                 let from = e[V].0;
-                let new = scan(paths, path, model, reference, k, whole, grows(k), from, Begin::Entry(e.clone()), &landing, Some(old_k))?;
+                let new = scan(paths, path, model, reference, k, whole, grows(k), base, from, Begin::Entry(e.clone()), &landing, Some(old_k))?;
                 let bridge = new.bridge.clone();
                 s = merge(s, new, &e, wi);
                 if let Some((hand, u_in)) = bridge {
@@ -383,10 +392,10 @@ fn run_one(paths: &Paths, path: &Path, model: &Model, reference: bool) -> Result
                 }
             }
             _ => {
-                s = scan(paths, path, model, reference, k, whole, grows(k), 0, Begin::Scout(path.ground.clone()), &landing, None)?;
+                s = scan(paths, path, model, reference, k, whole, grows(k), base, 0, Begin::Scout(path.ground.clone()), &landing, None)?;
             }
         }
-        coarse = slow_set::coarse(paths, path, &s);
+        coarse = slow_set::coarse(paths, path, &s).nodes;
     }
     work += s.work;
     // P3: the temperature's sweeps on the records.

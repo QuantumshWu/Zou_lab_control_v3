@@ -105,37 +105,49 @@ pub(crate) fn usable(paths: &Paths, path: &Path, s: &Scanned) -> Option<Option<u
     None
 }
 
-/// Whether the node spacing h is too coarse for the path (spec 16 §11 with §7.4's order, the coordinator's ruling of
-/// 2026-11-25: the discretization's two accounts are judged before the structure's, and h halved first): in some
-/// window e_steps (V against V_F, second order in the sub-steps) or e_nodes (V, V₂, V₄ by `order_check`, |ΔA|/3 where
-/// asymptotic, |ΔA| otherwise) of this model's own rows past the share, or a variant's rows no longer a density's
-/// (a row outside [0, 1] by more than the share and the window's lattice rounding). Work: none counted.
-pub(crate) fn coarse(paths: &Paths, path: &Path, s: &Scanned) -> bool {
+/// What the discretization's two accounts ask of a path (spec 16 §9.5, §11, the coordinator's rulings of 2026-11-25:
+/// each account is reduced by its own parameter, both before the structure's accounts are judged).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) struct Coarse {
+    /// e_steps (V against V_F, second order in the sub-steps by `richardson`) past the share in some window: the
+    /// sub-steps doubled, h kept.
+    pub steps: bool,
+    /// e_nodes (V, V₂, V₄ by `order_check`, |ΔA|/3 where asymptotic, |ΔA| otherwise) past the share in some window, or
+    /// a variant's rows no longer a density's (a row outside [0, 1] by more than the share and the window's lattice
+    /// rounding): h halved.
+    pub nodes: bool,
+}
+
+/// The discretization's accounts of this model's own rows on a path (`Coarse`). Work: none counted.
+pub(crate) fn coarse(paths: &Paths, path: &Path, s: &Scanned) -> Coarse {
+    let mut out = Coarse::default();
     for &win in &paths.windows {
         let round = window_round(&[&s.reads[N], &s.reads[A], &s.reads[V]], path.start, win);
         for v in 0..VARIANTS {
             if let Some(z) = window_rows(&s.reads[v], path.start, win) {
                 if z.iter().any(|&x| x < -(share() + round) || x > 1.0 + share() + round) {
-                    return true;
+                    out.nodes = true;
                 }
             }
         }
-        let (Some(v1), Some(v2)) = (window_rows(&s.reads[V], path.start, win), window_rows(&s.reads[V2], path.start, win)) else { continue };
-        let v4 = window_rows(&s.reads[V4], path.start, win);
-        let e_nodes = match &v4 {
-            Some(v4) => v1.iter().zip(&v2).zip(v4).map(|((a, b), c)| match order_check(*a, *b, *c) {
-                Order::Asymptotic => richardson(a - b, 2.0, 2.0).abs(),
-                Order::NotAsymptotic => (a - b).abs(),
-            }).fold(0.0, f64::max),
-            None => row_gap(&v1, &v2),
-        };
-        let e_steps = window_rows(&s.reads[VF], path.start, win).map_or(0.0, |f| row_gap(&v1, &f));
+        let Some(v1) = window_rows(&s.reads[V], path.start, win) else { continue };
         let floor = round * v1.iter().fold(0.0f64, |m, x| m.max(x.abs()));
-        if e_nodes.max(e_steps) > share() + floor {
-            return true;
+        if let Some(f) = window_rows(&s.reads[VF], path.start, win) {
+            let e_steps = v1.iter().zip(&f).map(|(a, b)| richardson(a - b, 2.0, 2.0).abs()).fold(0.0, f64::max);
+            out.steps |= e_steps > share() + floor;
+        }
+        if let Some(v2) = window_rows(&s.reads[V2], path.start, win) {
+            let e_nodes = match window_rows(&s.reads[V4], path.start, win) {
+                Some(v4) => v1.iter().zip(&v2).zip(&v4).map(|((a, b), c)| match order_check(*a, *b, *c) {
+                    Order::Asymptotic => richardson(a - b, 2.0, 2.0).abs(),
+                    Order::NotAsymptotic => (a - b).abs(),
+                }).fold(0.0, f64::max),
+                None => row_gap(&v1, &v2),
+            };
+            out.nodes |= e_nodes > share() + floor;
         }
     }
-    false
+    out
 }
 
 use super::scan::{Check, Scanned};

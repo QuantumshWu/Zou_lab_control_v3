@@ -31,12 +31,12 @@ pub(crate) fn stride(v: usize) -> usize {
     }
 }
 
-/// A variant's sub-steps a half cell.
-pub(crate) fn substeps(v: usize) -> usize {
+/// A variant's sub-steps a half cell, V's being `base` (doubled while e_steps asks, §9.5).
+pub(crate) fn substeps(v: usize, base: usize) -> usize {
     // The sub-step as long as V's in every variant (the coordinator's ruling of 2026-11-25 on §9.4): V₂'s and V₄'s
     // half cells are 2 and 4 times V's, so 2 and 4 sub-steps; V_F twice V's. e_nodes then reads the node spacing
     // alone, e_steps the sub-steps alone.
-    match v {
+    base * match v {
         V2 | VF => 2,
         V4 => 4,
         _ => 1,

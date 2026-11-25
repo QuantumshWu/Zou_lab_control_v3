@@ -88,12 +88,12 @@ struct Walker {
 }
 
 /// The scan of `model` along `path` from node `from` on, with the slow set of `k` ground-like pairs (all the sector
-/// where `whole`); `landing` the nodes marked for the dual; `bridge` a rescan's old (k, whole), its node before the
+/// where `whole`), V's sub-steps `base` a half cell; `landing` the nodes marked for the dual; `bridge` a rescan's old (k, whole), its node before the
 /// entry made again with them for the bridge. Where a node does not separate and P `can_grow`, the scan ends before
 /// it (its check kept false: P grows from its window's entry, §4.5, §9.10). Err where a node cannot be made, or where
 /// no node separates and P cannot grow. Work: every node's, cell's, hand-over's and reading's, counted.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k: usize, whole: bool, can_grow: bool, from: usize, begin: Begin, landing: &[usize], bridge: Option<(usize, bool)>) -> Result<Scanned, String> {
+pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k: usize, whole: bool, can_grow: bool, base: usize, from: usize, begin: Begin, landing: &[usize], bridge: Option<(usize, bool)>) -> Result<Scanned, String> {
     let nodes = &path.nodes;
     let path_end = nodes.len().checked_sub(1).ok_or("a path without nodes")?;
     // The scan's last node: the path's, or the one before a node that failed its check while P can grow.
@@ -226,7 +226,7 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
                 work += w;
                 let (hand, w) = matrix(&t, &b, z.as_ref());
                 work += w;
-                let (u_in, _, w) = cell(sb, 0).map(-delta, 0.0, substeps(V))?;
+                let (u_in, _, w) = cell(sb, 0).map(-delta, 0.0, substeps(V, base))?;
                 work += w;
                 out.bridge = Some((hand, u_in));
             }
@@ -304,7 +304,7 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
                 if next >= made {
                     break;
                 }
-                let (x, round, w) = advance(&sites, &mut out, v, ws[v].at, next, &ws[v].x)?;
+                let (x, round, w) = advance(&sites, &mut out, v, ws[v].at, next, &ws[v].x, base)?;
                 work += w;
                 ws[v].at = next;
                 ws[v].x = x;
@@ -336,11 +336,11 @@ fn arrive_all(out: &mut Scanned, sites: &BTreeMap<usize, Site>, ws: &mut [Walker
 
 /// Variant v from node a to node b: a's cell to the boundary, the hand-over, b's cell to b (§9.5, §9.6); V's maps
 /// recorded. Work: counted.
-fn advance(sites: &BTreeMap<usize, Site>, out: &mut Scanned, v: usize, a: usize, b: usize, x: &[C64]) -> Result<(Vec<C64>, f64, Work), String> {
+fn advance(sites: &BTreeMap<usize, Site>, out: &mut Scanned, v: usize, a: usize, b: usize, x: &[C64], base: usize) -> Result<(Vec<C64>, f64, Work), String> {
     let mut work = Work::default();
     let (sa, sb) = (&sites[&a], &sites[&b]);
     let delta = 0.5 * (sb.t - sa.t);
-    let (o, n_sub) = (order_of(v), substeps(v));
+    let (o, n_sub) = (order_of(v), substeps(v, base));
     let cell_a = cell(sa, o);
     let cell_b = cell(sb, o);
     let z = match &sa.kind {

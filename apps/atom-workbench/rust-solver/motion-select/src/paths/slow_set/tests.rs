@@ -66,16 +66,19 @@ fn scanned(rows: &[f64], v: &[f64], v2: &[f64]) -> (crate::paths::Paths, crate::
 }
 
 #[test]
-fn h_is_too_coarse_where_the_discretization_accounts_or_a_density_fail() {
+fn each_discretization_account_asks_its_own_parameter() {
     let fine = [0.5, 0.5];
     let (paths, path, s) = scanned(&fine, &fine, &fine);
-    assert!(!coarse(&paths, path_ref(&path), &s));
+    assert_eq!(coarse(&paths, path_ref(&path), &s), Coarse::default());
     // A row out of [0, 1] by more than the share: no density.
     let (paths, path, s) = scanned(&fine, &[1.3, -0.3], &[1.3, -0.3]);
-    assert!(coarse(&paths, path_ref(&path), &s));
+    assert!(coarse(&paths, path_ref(&path), &s).nodes);
     // V against V₂ past the share (e_nodes, not asymptotic without V₄ agreeing): halve h.
     let (paths, path, s) = scanned(&fine, &[0.5, 0.5], &[0.51, 0.49]);
-    assert!(coarse(&paths, path_ref(&path), &s));
+    assert!(coarse(&paths, path_ref(&path), &s).nodes);
+    // V against V_F past the share, V₂ agreeing with V: the sub-steps doubled, h kept.
+    let (paths, path, s) = scanned(&[0.6, 0.4], &fine, &fine);
+    assert_eq!(coarse(&paths, path_ref(&path), &s), Coarse { steps: true, nodes: false });
 }
 
 fn path_ref(p: &crate::paths::Path) -> &crate::paths::Path {
