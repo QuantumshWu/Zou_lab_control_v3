@@ -29,7 +29,9 @@ pub struct Model {
     structure: Structure,
     rs: Rs,
     split: Split,
-    plan: Plan,
+    /// The tables, or none where they cannot be bought within the targets (every node then the point fold).
+    plan: Option<Plan>,
+    reach: Reach,
     clusters: Vec<Cluster>,
     frame: Floquet,
     /// P's states' frame vectors θ_s, in P's order.
@@ -133,17 +135,25 @@ impl Model {
             let tau = memory(&node);
             work += second_order(&mut split, &node, tau, duration);
         }
-        let (plan, w) = Plan::buy(&rs, reach, samples)?;
-        work += w;
+        // Tables that cannot be bought within the targets are no failure of the model: its nodes are then the point
+        // fold's, exact, everywhere (a fold that fails at a point reports it there).
+        let plan = match Plan::buy(&rs, reach.clone(), samples) {
+            Ok((plan, w)) => {
+                work += w;
+                Some(plan)
+            }
+            Err(_) => None,
+        };
         let clusters: Vec<Cluster> = atom.clusters.iter().filter(|c| c.states.iter().all(|s| p.states.binary_search(s).is_ok())).cloned().collect();
         let state_frames: Vec<Vec<i64>> = p.states.iter().map(|&s| frame.states[s].clone()).collect();
         let state_waves: Vec<Vec3> = state_frames.iter().map(|theta| frame_wave(&scene, &frame, theta)).collect();
-        Ok((Model { scene, atom, tweezer, p, structure, rs, split, plan, clusters, frame, state_frames, state_waves }, work))
+        Ok((Model { scene, atom, tweezer, p, structure, rs, split, plan, reach, clusters, frame, state_frames, state_waves }, work))
     }
-    /// The node at (r, κ, t): from the tables, or the point fold where they refuse (spec §2, §5). Guarantee: the
+    /// The node at (r, κ, t): from the tables, or the point fold where they refuse or were not bought (spec §2, §5). Guarantee: the
     /// split applied when the model splits. Work: `Node::work()`.
     pub fn node(&self, r: &Vec3, kappa: &Vec3, t: f64) -> Result<Node, String> {
-        let mut node = match self.plan.node(&self.rs, r, kappa, t) {
+        let table = self.plan.as_ref().and_then(|plan| plan.node(&self.rs, r, kappa, t));
+        let mut node = match table {
             Some((n, _)) => n,
             None => self.rs.point(r, kappa, t)?.0,
         };
@@ -163,12 +173,12 @@ impl Model {
     }
     /// The reach bound (`Plan::reach`).
     pub fn reach(&self) -> &Reach {
-        self.plan.reach()
+        &self.reach
     }
-    /// The bought tables, whose `record()` the run record reads (shares, the term pair, the refusals, beyond); the
-    /// model always buys them, so this is Some after `build`.
+    /// The bought tables, whose `record()` the run record reads (shares, the term pair, the refusals, beyond); None
+    /// where they could not be bought within the targets (every node then the point fold).
     pub fn tables(&self) -> Option<&Plan> {
-        Some(&self.plan)
+        self.plan.as_ref()
     }
     /// The photon classes.
     pub fn classes(&self) -> &[Class] {

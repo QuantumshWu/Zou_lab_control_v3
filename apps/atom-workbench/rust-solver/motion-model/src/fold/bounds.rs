@@ -129,9 +129,15 @@ pub(crate) fn resolvent_moduli(right: &motion_core::Mat, left: &motion_core::Mat
     let mut r = vec![C64::ZERO; d * d];
     for i in 0..d {
         for k in 0..d {
+            // A component the row's state is not in contributes nothing (`dense::times`).
+            if right[(i, k)] == C64::ZERO {
+                continue;
+            }
             let vik = right[(i, k)] * rho[k];
             for j in 0..d {
-                r[i * d + j] += vik * left[(k, j)];
+                if left[(k, j)] != C64::ZERO {
+                    r[i * d + j] += vik * left[(k, j)];
+                }
             }
         }
     }

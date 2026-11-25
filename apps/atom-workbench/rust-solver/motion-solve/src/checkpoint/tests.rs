@@ -1,5 +1,5 @@
 use super::*;
-use crate::result::{histograms, Assembly, Shares, Solution};
+use crate::result::{histograms, Assembly, Solution, Totals};
 use motion_stats::{Ledger, Total};
 
 fn solution(trajectories: u64) -> Solution {
@@ -30,7 +30,7 @@ fn solution(trajectories: u64) -> Solution {
         reason: None,
         beyond: vec![],
         approximations: Ledger::new(vec![]),
-        totals: Shares { population: t, temperature: t, velocity: t, push: t },
+        totals: Totals { population: t, temperature: t, velocity: t, push: t },
         notes: vec![],
         record: Assembly::default().record,
     }
