@@ -85,6 +85,22 @@ pub struct Split {
     pub record: SplitRecord,
 }
 
+impl Split {
+    /// The part (numbered over every exact block's parts, in block order) of P's state `state`; None when the run does
+    /// not split (spec §6.1: the node carries no partition, the model does). Work: none counted.
+    pub fn part_of(&self, state: usize) -> Option<u32> {
+        if !self.split {
+            return None;
+        }
+        self.parts.iter().flatten().position(|p| p.contains(&state)).map(|k| k as u32)
+    }
+
+    /// The number of parts over every exact block (0 when the run does not split).
+    pub fn part_count(&self) -> usize {
+        if self.split { self.parts.iter().map(Vec::len).sum() } else { 0 }
+    }
+}
+
 /// μ_eff, the one implementation (spec §6.3; owner "μ_eff"): min over the elements of (denominator − r_a − r_b).
 /// Precondition: `radii` per state of P, within its part. Guarantee: the parts' spectra apart when > 0; +∞ without an
 /// element. Work: 3 per element.
