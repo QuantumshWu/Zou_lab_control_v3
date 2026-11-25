@@ -87,19 +87,19 @@ pub struct Node {
     pub kappa: Vec3,
     pub t: f64,
     /// n, P's states.
-    dimension: usize,
+    pub(crate) dimension: usize,
     /// The beat slots' values (rad/µs), the rest beat first.
-    beats: Vec<f64>,
+    pub(crate) beats: Vec<f64>,
     /// Ĝ per slot then ∇H_eff per axis and slot, n × n each, row-major, back to back.
-    elements: Vec<C64>,
+    pub(crate) elements: Vec<C64>,
     /// Γ = Σ_c L_c†L_c (n × n).
-    decay: Mat,
-    channels: Vec<Channel>,
-    fast_noise: Option<FastNoise>,
+    pub(crate) decay: Mat,
+    pub(crate) channels: Vec<Channel>,
+    pub(crate) fast_noise: Option<FastNoise>,
     /// The lift (32 × n).
-    lift: Mat,
-    deviation: Deviation,
-    work: Work,
+    pub(crate) lift: Mat,
+    pub(crate) deviation: Deviation,
+    pub(crate) work: Work,
 }
 
 impl Node {
