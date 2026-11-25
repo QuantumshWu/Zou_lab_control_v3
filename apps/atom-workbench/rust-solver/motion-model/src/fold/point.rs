@@ -315,8 +315,9 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
                     // The decomposition's residual, bounded on the piece at the table's making (no product here).
                     let [n_res, m_res] = read.residual;
                     let vw = norm_bound(&read.right.data, d) * norm_bound(&read.left.data, d);
-                    let mut re_sorted: Vec<f64> = read.values.iter().map(|l| l.re).collect();
-                    re_sorted.sort_by(f64::total_cmp);
+                    // The eigenvalues sorted by their real parts, for the exact nearest |z − λ| (below).
+                    let mut by_re: Vec<C64> = read.values.clone();
+                    by_re.sort_by(|a, b| a.re.total_cmp(&b.re));
                     // ‖ΔG‖ and ‖∇ΔG‖ by the outside atoms' Frobenius norms on the block, at this point's changes.
                     let (mut dg_norm, mut dg_grad) = (0.0_f64, 0.0_f64);
                     for &(ai, n) in &cache.outside_norms[xi] {
@@ -338,15 +339,37 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
                         let r0 = read.norms[q];
                         let r = if far * r0 < 1.0 { r0 / (1.0 - far * r0) } else { f64::INFINITY };
                         // max|D| and max|z| over the sum's columns and members, z = z_a(s) + f_m (the table road's), once per
-                        // (column, member): |z − λ| ≥ |z − Re λ| for a real z, the nearest Re λ by bisection.
+                        // (column, member): the exact min_λ |z − λ|, from the nearest real part outward, stopping where
+                        // |z − Re λ| alone reaches the best so far (|z − λ| ≥ |z − Re λ| for a real z).
                         let (mut dmax, mut zmax) = (0.0_f64, 0.0_f64);
                         for e in &z.energies {
                             for &f in &offs {
                                 let zz = e[0] + e[1] * point.s + f;
                                 zmax = zmax.max(zz.abs());
-                                let k = re_sorted.partition_point(|&x| x < zz);
-                                let near = [k.checked_sub(1), (k < re_sorted.len()).then_some(k)].iter().flatten().map(|&i| (zz - re_sorted[i]).abs()).fold(f64::INFINITY, f64::min);
-                                dmax = dmax.max(1.0 / near);
+                                let k = by_re.partition_point(|l| l.re < zz);
+                                let mut best = f64::INFINITY;
+                                let (mut lo, mut hi) = (k, k);
+                                loop {
+                                    let left = (lo > 0).then(|| (zz - by_re[lo - 1].re).abs());
+                                    let right = (hi < by_re.len()).then(|| (by_re[hi].re - zz).abs());
+                                    let take_left = match (left, right) {
+                                        (Some(l), Some(r)) => l <= r,
+                                        (Some(_), None) => true,
+                                        (None, Some(_)) => false,
+                                        (None, None) => break,
+                                    };
+                                    let (gap, i) = if take_left { (left.unwrap_or(0.0), lo - 1) } else { (right.unwrap_or(0.0), hi) };
+                                    if gap >= best {
+                                        break;
+                                    }
+                                    best = best.min((C64::real(zz) - by_re[i]).abs());
+                                    if take_left {
+                                        lo -= 1;
+                                    } else {
+                                        hi += 1;
+                                    }
+                                }
+                                dmax = dmax.max(1.0 / best);
                             }
                         }
                         let x2 = dmax * (zmax * n_res + m_res);
@@ -689,6 +712,7 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
         // l.1737–1743), M₀ = V·Y apart; and |V|·Σ_m|M_m| for x_W's member sums.
         let mut m_all = (vec![0.0; d * y4], vec![0.0; d * y4]);
         cgemm(&v_soa, (&yr, &yim), &mut m_all, d, d, y4);
+        stage(21, &mut clock, work, &mut last);
         let mut vabs = vec![0.0_f64; d * ny];
         for i in 0..d {
             for k in 0..d {
@@ -704,6 +728,7 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
         // ---- The legs, summed at the point (impl-n Out::legs, l.1841–1876): X = Σ_k′ φ_k′ L_k′, ∂X = Σ_k′ ∂φ_k′ L_k′;
         // one product of the leg sum with the block's M side by side, ∂X·M₀ where it moves (impl-n l.1878–1892); the
         // unit leg is the identity (M itself).
+        stage(22, &mut clock, work, &mut last);
         // The legs summed once each; their products per (leg sum, amplitude sum) it pairs with.
         let unit = plan.legs.len();
         let mut legs_at: Vec<Option<LegX>> = vec![None; plan.legs.len() + 1];
