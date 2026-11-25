@@ -99,6 +99,8 @@ pub struct Account {
     pub e_fold: Vec<f64>,
     pub e_ad: Vec<f64>,
     pub e_fibre: Vec<f64>,
+    /// Per window whether every path's 4h order check of e_nodes was asymptotic (spec §11).
+    pub nodes_asymptotic: Vec<bool>,
     /// Per window, per path the path's own A (for the statistics between paths).
     pub per_window: Vec<Vec<f64>>,
 }
@@ -512,6 +514,7 @@ pub fn run(paths: &Paths, models: &[&Model]) -> Result<(Accounts, Work), String>
         for wi in 0..nw {
             let mut sums = [0.0f64; 6];
             let mut total = 0.0;
+            let mut window_asymptotic = true;
             for pi in 0..np {
                 let (r, c) = (&all[pi][0], &all[pi][mi]);
                 let (Some(rr), Some(cr)) = (&r.rows[wi], &c.rows[wi]) else { continue };
@@ -522,19 +525,15 @@ pub fn run(paths: &Paths, models: &[&Model]) -> Result<(Accounts, Work), String>
                     _ => None,
                 };
                 // e_nodes: h, 2h, 4h by `order_check` (spec §11).
-                let e_nodes = match (level(&c.rows_2h[wi], &r.rows_2h[wi]), level(&c.rows_4h[wi], &r.rows_4h[wi])) {
-                    (Some(d2), Some(d4)) => d1
-                        .iter()
-                        .zip(&d2)
-                        .zip(&d4)
-                        .map(|((a, b), c)| match order_check(*a, *b, *c) {
-                            Order::Asymptotic => richardson(a - b, 2.0, 2.0).abs(),
-                            Order::NotAsymptotic => (a - b).abs(),
-                        })
-                        .fold(0.0, f64::max),
-                    (Some(d2), None) => row_gap(&d1, &d2),
-                    _ => 0.0,
+                let (e_nodes, asymptotic) = match (level(&c.rows_2h[wi], &r.rows_2h[wi]), level(&c.rows_4h[wi], &r.rows_4h[wi])) {
+                    (Some(d2), Some(d4)) => d1.iter().zip(&d2).zip(&d4).fold((0.0f64, true), |(e, all), ((a, b), c)| match order_check(*a, *b, *c) {
+                        Order::Asymptotic => (e.max(richardson(a - b, 2.0, 2.0).abs()), all),
+                        Order::NotAsymptotic => (e.max((a - b).abs()), false),
+                    }),
+                    (Some(d2), None) => (row_gap(&d1, &d2), false),
+                    _ => (0.0, true),
                 };
+                window_asymptotic &= asymptotic;
                 // e_steps: one against two sub-steps a cell, h/2h alike.
                 let e_steps = match level(&c.rows_sub[wi], &r.rows_sub[wi]) {
                     Some(ds) => ds.iter().zip(&d1).map(|(a, b)| richardson(b - a, 2.0, 2.0).abs()).fold(0.0, f64::max),
@@ -562,6 +561,7 @@ pub fn run(paths: &Paths, models: &[&Model]) -> Result<(Accounts, Work), String>
             acc.e_fold.push(mean(sums[3]));
             acc.e_ad.push(mean(sums[4]));
             acc.e_fibre.push(mean(sums[5]));
+            acc.nodes_asymptotic.push(window_asymptotic);
         }
         accounts.models.push(acc);
     }

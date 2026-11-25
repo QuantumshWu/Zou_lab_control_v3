@@ -231,9 +231,9 @@ fn e_path_of(errors: &[ModelErrors], looks: &[Look]) -> Vec<f64> {
 
 /// The terms of G (or of the chosen P, for the recheck) the second order reads: x and |A_T|/T_ref per output, from
 /// model m's own temperature A (spec §2.5).
-pub(crate) fn of_model(accounts: &Accounts, atom: &Atom, m: usize, times: &[f64]) -> OfG {
+pub(crate) fn of_model(accounts: &Accounts, atom: &Atom, m: usize, times: &[f64], floors: &Floors) -> OfG {
     let x = relative_scattering(accounts, atom, m);
-    let (first, _) = errors(accounts, m, times, &OfG { x, relative_t: Vec::new() });
+    let (first, _) = errors(accounts, m, times, &OfG { x, relative_t: Vec::new(), floors: *floors });
     let t_ref = errors::walked_temperature(accounts, times);
     let relative_t = first
         .iter()
@@ -247,7 +247,7 @@ pub(crate) fn of_model(accounts: &Accounts, atom: &Atom, m: usize, times: &[f64]
             }
         })
         .collect();
-    OfG { x, relative_t }
+    OfG { x, relative_t, floors: *floors }
 }
 
 /// The relative trajectories a complete candidate needs and its work W (spec §3): N from R² = ε² − A² at its
@@ -340,7 +340,7 @@ pub fn select(
                 next += 1;
             }
         }
-        let of_g = of_model(&accounts, &atom, 1, &times);
+        let of_g = of_model(&accounts, &atom, 1, &times, floors);
         let per_model: Vec<f64> = accounts.work.iter().map(|w| w.0).collect();
         let g_work = per_model.get(1).copied().unwrap_or(1.0).max(f64::MIN_POSITIVE);
         // The work per trajectory before the short scouts: G's per µs, scaled by the models' path work (the order's

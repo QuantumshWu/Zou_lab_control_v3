@@ -5,6 +5,7 @@
 use crate::convert::{self, ModelErrors};
 use crate::nominate::decays;
 use crate::paths::Accounts;
+use super::Floors;
 use motion_atom::Atom;
 use motion_core::units::{CONFIDENCE, KT_PER_UK, POPULATION_TARGET, TEMPERATURE_TARGET};
 use motion_stats::{jackknife, normal_tail, student_t_quantile, Quantity, Read};
@@ -15,6 +16,8 @@ use motion_stats::{jackknife, normal_tail, student_t_quantile, Quantity, Read};
 pub(crate) struct OfG {
     pub x: f64,
     pub relative_t: Vec<f64>,
+    /// The targets' floors (`01_principles.md` §2).
+    pub floors: Floors,
 }
 
 /// One look of a candidate: its quantity, output, the reading of its A and its target.
@@ -24,6 +27,10 @@ pub(crate) struct Look {
     pub output: usize,
     pub read: Read,
     pub target: f64,
+    /// The part e_nodes holds of the read, and whether its 4h order check was asymptotic (spec §11: h is halved only
+    /// where e_nodes decides a verdict and the check is not asymptotic).
+    pub nodes: f64,
+    pub asymptotic: bool,
 }
 
 /// The window of an output time: the one holding it (the windows are offsets from a path's start), else the last
@@ -79,6 +86,53 @@ pub(crate) fn walked_temperature(accounts: &Accounts, times: &[f64]) -> Vec<f64>
             (0..3).map(|a| (m2[a] / w - (m1[a] / w).powi(2)).max(0.0) / (hm * KT_PER_UK)).sum::<f64>() / 3.0
         })
         .collect()
+}
+
+/// The walks' mean velocity (µm/µs) at each output: the held walks' weighted mean.
+pub(crate) fn walked_velocity(accounts: &Accounts, times: &[f64]) -> Vec<[f64; 3]> {
+    let Some(paths) = accounts.paths.as_ref() else { return vec![[0.0; 3]; times.len()] };
+    times
+        .iter()
+        .map(|&t| {
+            let (mut w, mut m) = (0.0, [0.0; 3]);
+            for p in paths.set.paths.iter().filter(|p| !p.lost_at.is_some_and(|l| l <= t)) {
+                if let Some(&(_, _, v)) = p.history.iter().take_while(|x| x.0 <= t).last() {
+                    w += p.weight;
+                    for a in 0..3 {
+                        m[a] += p.weight * v[a];
+                    }
+                }
+            }
+            if w > 0.0 {
+                [m[0] / w, m[1] / w, m[2] / w]
+            } else {
+                [0.0; 3]
+            }
+        })
+        .collect()
+}
+
+/// The reference's push (µm/µs²): (ħ/m)·F̄ over its path windows, weighted.
+pub(crate) fn reference_push(accounts: &Accounts) -> [f64; 3] {
+    let (mut w, mut f) = (0.0, [0.0; 3]);
+    for r in accounts.walks.iter().filter(|x| x.model == 0) {
+        let wgt = accounts.paths.as_ref().map_or(1.0, |p| p.set.paths[r.path].weight);
+        w += wgt;
+        for a in 0..3 {
+            f[a] += wgt * r.force[a];
+        }
+    }
+    let hm = accounts.hbar_over_mass;
+    if w > 0.0 {
+        [hm * f[0] / w, hm * f[1] / w, hm * f[2] / w]
+    } else {
+        [0.0; 3]
+    }
+}
+
+/// √(a² + b²).
+fn allowance(relative: f64, floor: f64) -> f64 {
+    relative.hypot(floor)
 }
 
 /// The walks' loss curve (the strata's weights).
@@ -141,6 +195,8 @@ pub(crate) fn errors(accounts: &Accounts, m: usize, times: &[f64], of_g: &OfG) -
     let (temp, dt, _) = convert::temperature(accounts, m, times);
     let (motion, _) = convert::motion(accounts, m, times);
     let t_ref = walked_temperature(accounts, times);
+    let v_ref = walked_velocity(accounts, times);
+    let push_ref = reference_push(accounts);
     let dl_series: Vec<(f64, f64)> = times.iter().copied().zip(dl.iter().copied()).collect();
     let dt_series: Vec<(f64, f64)> = times.iter().copied().zip(dt.iter().copied()).collect();
     let mut out = Vec::with_capacity(times.len());
@@ -159,32 +215,60 @@ pub(crate) fn errors(accounts: &Accounts, m: usize, times: &[f64], of_g: &OfG) -
             let d = mean[wi][s].abs();
             let a = d + if se[wi][s].is_finite() { q * se[wi][s] } else { 0.0 } + parts;
             entries.push((Quantity::Row(s), a, e_path));
-            looks.push(Look { quantity: Quantity::Row(s), output: k, read: Read { x: d + parts, se: se[wi][s], nu }, target: POPULATION_TARGET });
+            looks.push(Look {
+                quantity: Quantity::Row(s),
+                output: k,
+                read: Read { x: d + parts, se: se[wi][s], nu },
+                target: POPULATION_TARGET,
+                nodes: acc.e_nodes.get(wi).copied().unwrap_or(0.0),
+                asymptotic: acc.nodes_asymptotic.get(wi).copied().unwrap_or(true),
+            });
         }
         // The loss (spec §2.2, §2.5): x = |δL|/L.
         let l = walked_loss(accounts, t);
         let x = if l > 0.0 { dl[k].abs() / l } else { 0.0 };
         let (xd, e_path) = convert::second_order(x, dl[k], &dl_series, t, true, of_g.x, rel_t);
         entries.push((Quantity::Loss, loss[k].0 + xd, e_path));
-        looks.push(Look { quantity: Quantity::Loss, output: k, read: Read { x: loss[k].0 + xd, se: loss[k].1, nu }, target: POPULATION_TARGET });
+        looks.push(Look {
+            quantity: Quantity::Loss,
+            output: k,
+            read: Read { x: loss[k].0 + xd, se: loss[k].1, nu },
+            target: POPULATION_TARGET,
+            nodes: 0.0,
+            asymptotic: true,
+        });
         // The total temperature: x = |δT/T|.
         let x = if t_ref[k] > 0.0 { dt[k].abs() / t_ref[k] } else { 0.0 };
         let (xd, e_path) = convert::second_order(x, dt[k], &dt_series, t, true, of_g.x, rel_t);
         entries.push((Quantity::Temperature, temp[k].0 + xd, e_path));
-        if t_ref[k] > 0.0 {
+        // T's allowance √((0.1·T)² + T_sc²) (spec 01 §2).
+        let t_target = allowance(TEMPERATURE_TARGET * t_ref[k], of_g.floors.t_sc);
+        if t_target > 0.0 {
             looks.push(Look {
                 quantity: Quantity::Temperature,
                 output: k,
                 read: Read { x: temp[k].0 + xd, se: temp[k].1, nu },
-                target: TEMPERATURE_TARGET * t_ref[k],
+                target: t_target,
+                nodes: 0.0,
+                asymptotic: true,
             });
         }
-        // The push and the mean velocity per axis (instantaneous readings).
+        // The push and the mean velocity per axis (instantaneous readings), relative 0.1 with the floors v_sc and
+        // v_sc/h (spec 01 §2); no push at t = 0.
+        let v_sc = (KT_PER_UK * of_g.floors.t_sc * accounts.hbar_over_mass).max(0.0).sqrt();
+        let push_floor = if of_g.floors.half_width > 0.0 { v_sc / of_g.floors.half_width } else { 0.0 };
         for a in 0..3 {
-            for (j, quantity) in [(a, Quantity::Push(a)), (a + 3, Quantity::Velocity(a))] {
+            for (j, quantity, value, floor) in [
+                (a, Quantity::Push(a), push_ref[a], push_floor),
+                (a + 3, Quantity::Velocity(a), v_ref[k][a], v_sc),
+            ] {
                 let series: Vec<(f64, f64)> = times.iter().zip(&motion).map(|(&u, v)| (u, v[j].0)).collect();
                 let (_, e_path) = convert::second_order(0.0, 0.0, &series, t, false, of_g.x, rel_t);
                 entries.push((quantity, motion[k][j].0, e_path));
+                let target = allowance(TEMPERATURE_TARGET * value.abs(), floor);
+                if target > 0.0 && !(matches!(quantity, Quantity::Push(_)) && t == 0.0) {
+                    looks.push(Look { quantity, output: k, read: Read { x: motion[k][j].0, se: motion[k][j].1, nu }, target, nodes: 0.0, asymptotic: true });
+                }
             }
         }
         out.push(ModelErrors { t, entries });
