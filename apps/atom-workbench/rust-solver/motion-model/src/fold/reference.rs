@@ -13,7 +13,7 @@
 //! block. The Doppler shifts of the tweezer's keys are the point's (`Rs`), here at rest.
 
 use super::bounds::resolvent_moduli;
-use super::dense::{from_fn, nonzero, zeros, Spectrum};
+use super::dense::{from_fn, nonzero, times, zeros, Spectrum};
 use crate::structure::zero;
 use motion_atom::{Atom, Depths, Scene, GROUND, STATES};
 use motion_core::{Mat, Work, C64, COMPLEX, DIVISION};
@@ -196,7 +196,7 @@ impl Unit {
                 let z = C64::real(energy[b] + f_counter);
                 let (vu, w) = spectrum.eig.right.adjoint().apply(&u);
                 work += w;
-                let scaled: Vec<C64> = vu.iter().zip(&spectrum.eig.values).map(|(&x, &l)| x / (z - l.conj())).collect();
+                let scaled: Vec<C64> = vu.iter().zip(&spectrum.eig.values).map(|(&x, &l)| times(x, C64::ONE / (z - l.conj()))).collect();
                 work += Work((DIVISION + 2.0 * COMPLEX) * STATES as f64);
                 let (y, w) = spectrum.eig.left.adjoint().apply(&scaled);
                 work += w;
@@ -277,7 +277,7 @@ fn add_scale(scale: &mut [f64], col: usize, left: &[f64], r: &[f64], v: &[C64]) 
 /// V·diag(ρ)·W·v: the resolvent at the ρ's z applied to v through the spectrum. Work: 2n² + n `COMPLEX`.
 pub(crate) fn resolve(spectrum: &Spectrum, rho: &[C64], v: &[C64]) -> (Vec<C64>, Work) {
     let (wv, w1) = spectrum.eig.left.apply(v);
-    let scaled: Vec<C64> = wv.iter().zip(rho).map(|(&x, &r)| x * r).collect();
+    let scaled: Vec<C64> = wv.iter().zip(rho).map(|(&x, &r)| times(x, r)).collect();
     let (out, w2) = spectrum.eig.right.apply(&scaled);
     (out, w1 + w2 + Work(COMPLEX * rho.len() as f64))
 }

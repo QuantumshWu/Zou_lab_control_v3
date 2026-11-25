@@ -36,6 +36,14 @@ pub(crate) fn moduli(m: &Mat) -> Vec<f64> {
     m.data.iter().map(|z| z.re.hypot(z.im)).collect()
 }
 
+/// x·ρ where x is not an exact zero, else zero: the resolvent applied to a vector reaches only the components of the
+/// generator's graph the vector touches (V and W are block-diagonal with exact zeros, `Spectrum::of`), so a
+/// component it does not touch contributes nothing even where its own eigenvalue sits at z (ρ infinite there -- a
+/// ground state at its own energy when a static or at-rest component is folded).
+pub(crate) fn times(x: C64, rho: C64) -> C64 {
+    if x == C64::ZERO { C64::ZERO } else { x * rho }
+}
+
 /// A block's spectrum for resolvents at many z: G = V·diag(λ)·W, R(z)^{J+1} = V·diag((z − λ)^{−(J+1)})·W.
 #[derive(Clone, Debug)]
 pub(crate) struct Spectrum {
