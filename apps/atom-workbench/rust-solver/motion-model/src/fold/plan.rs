@@ -1,30 +1,28 @@
-//! The model fold's structure, made once (spec `12_structure_fold.md` §5.1, §5.4): K = P and Q, the folded blocks,
-//! the segments and their outputs' slots, and the exact fixed matrices at an s (`fixed_at`).
+//! The model fold's structure, made once (spec `12_structure_fold.md` §5.1, §5.4; `13_node.md` §2.2): K = P and Q,
+//! the folded blocks, the segments and the outputs that read them, and the exact fixed matrices at an s.
 //!
-//! - **Fast parts**: a state's own n_s = `Floquet::fast(θ_s)`; an element b ← a of a component of key c has the fast
+//! - **Fast parts**: a state's own n_s (`Floquet::state_fast`); an element b ← a of a component of key c has the fast
 //!   index n = fast(c) − n_b + n_a, slow where it is zero (spec §4).
 //! - **Folded blocks**: Q's connected components under G₀'s support, and K's states by their fast part (K's
-//!   sidebands). A right leg's element into a Q block is always folded; into a K part of fast part m it is folded where
-//!   fast(c) + n_a ≠ m (the element is fast), and kept as a direct term otherwise.
-//! - **G₀(s) = B + s·S** per block, by construction (`13_node.md` §2.2): B the bare part with the other forms at the
-//!   focus and the physical decay, S the tweezer's intensity part (its outside form at the focus and the unit fold's
-//!   pair) with the tweezer channels' decay. Column a's energy E_a(s) = Re B_aa + s·e_a, e_a = Re S_aa; a block is
-//!   kept once per distinct e of its columns with S − e in its affine form, so that a column's z = E_a(0) + f_c is
-//!   constant in s and exact; one segment per column (no column offset but the other forms' ΔE). The other light's
-//!   position-dependent parts are ΔG and ΔE (`bounds.rs`); the point fold takes them exactly (`Rs::point`).
-//! - **Channel beats**: a channel's components carry their beats relative to its channel's reference beat (the
-//!   first element of its fast index met): a jump operator's overall phase is free (L → e^{iφ(t)}L leaves the Lindblad
-//!   form), the components' relative beats are kept as they are, so `Node::set_decay`'s products land on the true
-//!   differences Ω_k − Ω_k′ and the node carries the slow beats alone.
-//! - **Segments**: per block B, right leg r and left leg ℓ (a Hamiltonian leg: the generator's pairs; a channel leg:
-//!   the jumps; none: the lift), the columns a ∈ K that r folds into B: the fixed matrix F_J[b, a] =
-//!   ℓ[b, B]·R(z_a(s), s)^{J+1}·r[B, a], and its derivative in s (the gradient classes), d/ds R^{J+1} =
-//!   Σ_{k=0}^{J} R^{k+1}(S − e_a)R^{J+1−k}, e_a = dE_a/ds (the block's own S − e). Each output (b, a) of a segment has its slot (the beat of
-//!   its total key ℓ.key + r.key − θ_b + θ_a, the lab-frequency slot, `slots.rs`) or none: a fast pair (fourth order,
-//!   not in the model), a structural zero, a dropped beat.
+//!   sidebands), each once. A right leg's element into a Q block is always folded; into a K part of fast part m it is
+//!   folded where fast(c) + n_a ≠ m (the element is fast), and kept as a direct term otherwise.
+//! - **G₀(s) = B + s·S** per block, by construction: B the bare part with the other forms at the focus and the physical
+//!   decay, S the tweezer's intensity part (its outside form at the focus and the unit fold's pair) with the tweezer
+//!   channels' decay. A column's z is exact on the table's side, z_a(s) = E_a(0) + f₀ + s·e_a (E_a(0) = Re B_aa,
+//!   e_a = Re S_aa; `Segment::columns`), as the prototype's z₀ = E_a(s) + f₀; the other light's position-dependent
+//!   parts are ΔG and ΔE (`bounds.rs`), the point fold's exactly (`Rs::point`).
+//! - **Segments** (the prototype's families, PLAN_FINAL l.270): one per block, amplitude leg (a carrier's dipole
+//!   component -- the field's rank: its beams span it --, a static form's) and left matrix (a carrier's D_q† is one
+//!   matrix for every family; a channel's emission axis; none for the lift), over every column the amplitude folds
+//!   into the block: F_J[b, a] = ℓ[b, B]·R(z_a(s), s)^{J+1}·r[B, a]. The outputs that read a segment (`Run`) -- one
+//!   per left leg with that matrix -- carry their coefficients and slots. A segment has no derivative twin: its slope
+//!   in s, Σ_{k=0}^{J} R^{k+1}(S − e_a)R^{J+1−k}, is the source's (`FixedSource::slope`; the tables' interpolants'
+//!   own slope, as the prototype's P′).
+//! - **Channel beats**: a channel's components carry their beats relative to its channel's reference beat (a jump
+//!   operator's overall phase is free), so `Node::set_decay`'s products land on the true differences Ω_k − Ω_k′.
 
 use super::dense::{from_fn, times, zeros, Spectrum};
-use super::legs::{Leg, Legs};
+use super::legs::{Coef, Leg, Legs};
 use super::slots::Slots;
 use crate::tables::{Affine, ElementClass, Fixed, Segment};
 use motion_atom::{Floquet, STATES};
@@ -36,12 +34,9 @@ pub(crate) struct Block {
     pub states: Vec<usize>,
     /// None for a Q block; Some(m) for K's part of fast part m.
     pub part: Option<[i64; 2]>,
-    /// e, the intensity slope of its columns' energy (rad/µs): the block's affine generator is taken with it,
-    /// G₀(s) − s·e = B + s·(S − e), so that its columns' z = E_a(0) + f_c is constant in s (one block per distinct e).
-    pub slope: f64,
 }
 
-/// What a segment's outputs are.
+/// What a run's outputs are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Output {
     /// The generator's pair with a Hamiltonian leg on the left (an index into `Legs::hamiltonian`).
@@ -52,18 +47,35 @@ pub(crate) enum Output {
     Lift,
 }
 
-/// One segment's fold-side data beside the tables' `Segment`.
+/// One segment's fold-side data (beside the tables' `Segment`): what its fixed matrix is made of.
+#[derive(Clone, Debug)]
+pub(crate) struct Source {
+    pub block: usize,
+    /// The amplitude (right) leg (an index into `Legs::hamiltonian`).
+    pub right: usize,
+    /// The columns (indices into K) and the rows: indices into K (a pair or a jump) or the block's states (the lift).
+    pub columns: Vec<usize>,
+    pub rows: Vec<usize>,
+    /// L (rows × d): the left matrix on the block's states, the identity's rows for the lift; U (d × cols): the right
+    /// leg's columns on the block (`Tabled::legs`).
+    pub left: Mat,
+    pub right_columns: Mat,
+    pub lift: bool,
+}
+
+/// One run: the outputs of one left leg reading one segment.
 #[derive(Clone, Debug)]
 pub(crate) struct Run {
+    /// The segment it reads (an index into `Plan::segments`).
+    pub segment: usize,
     pub block: usize,
     /// The right leg (an index into `Legs::hamiltonian`).
     pub right: usize,
     pub output: Output,
-    /// Whether this segment is the s-derivative of the previous one (the gradient classes).
+    /// Kept for the readers that filter on it: no run is a derivative twin any more (the slope is the source's).
     pub derivative: bool,
-    /// The columns (indices into K).
+    /// The columns (indices into K) and the rows (as `Source`).
     pub columns: Vec<usize>,
-    /// The rows: indices into K (a pair or a jump) or into the block's states (the lift).
     pub rows: Vec<usize>,
     /// Per output (row, column), row-major: its slot, or None where it is not in the model.
     pub slots: Vec<Option<usize>>,
@@ -98,19 +110,27 @@ pub(crate) struct Plan {
     pub fast: Vec<[i64; 2]>,
     pub blocks: Vec<Block>,
     pub affine: Vec<Affine>,
-    /// Per state E(0) = Re bare_ss and e = Re S_ss (rad/µs).
+    /// Per state E(0) = Re B_ss and e = Re S_ss (rad/µs).
     pub energy: Vec<f64>,
     pub slope: Vec<f64>,
     pub segments: Vec<Segment>,
+    pub sources: Vec<Source>,
     pub runs: Vec<Run>,
     pub direct: Vec<Direct>,
     pub slots: Slots,
     /// Per state −value(θ_s), the rest slot's diagonal frame term (rad/µs).
     pub frame_diagonal: Vec<f64>,
-    /// Per channel fast index the reference beat its components are counted from (a vector over the frame's
-    /// coordinates): a jump operator's overall phase is free (L → e^{iφ(t)}L leaves the Lindblad form), so a
-    /// channel's components carry their beats relative to it -- the slow beats alone, not the photon's optical one.
+    /// Per channel fast index the reference beat its components are counted from.
     pub channel_refs: std::collections::BTreeMap<[i64; 2], Vec<i64>>,
+}
+
+/// The exact fixed matrices of every segment at one s, their slopes in s, and for the point fold the folded blocks'
+/// own position dependence beyond s per axis (`Plan::fixed_general`).
+#[derive(Clone, Debug)]
+pub(crate) struct Exact {
+    pub fixed: Fixed,
+    /// `inner[axis][segment][J]`: ℓ·Σ_k R^{k+1}(∂_iΔG − ∂_iΔE_a)R^{J+1−k}·r; empty where not asked.
+    pub inner: [Vec<Vec<Vec<C64>>>; 3],
 }
 
 /// A fast part's sum.
@@ -126,14 +146,14 @@ pub(crate) fn key_sum(a: &[i32], b: &[i32]) -> Vec<i32> {
 /// The 32-state matrices of the affine generator: B = bare + Σ_{ω≠tw} O_ω(E_ω(0)) − (i/2)Γ_phys,
 /// S = (O_tw(0) + T) − (i/2)Γ_tw.
 pub(crate) fn generators(legs: &Legs, decay: &Mat, tweezer_decay: &Mat) -> (Mat, Mat) {
-    let mut bare = legs.hamiltonian.iter().find(|l| l.coef == super::legs::Coef::One).map(|l| l.matrix.clone()).unwrap_or_else(|| zeros(STATES, STATES));
+    let mut bare = legs.hamiltonian.iter().find(|l| l.coef == Coef::One).map(|l| l.matrix.clone()).unwrap_or_else(|| zeros(STATES, STATES));
     // The other forms at the focus: bare + Σ x_i(0)·O_i, so that at the focus B + S is the static generator itself.
     for l in &legs.hamiltonian {
-        if let super::legs::Coef::Outside { form, i } = l.coef {
+        if let Coef::Outside { form, i } = l.coef {
             bare.add_scaled(C64::real(legs.focus[form][i]), &l.matrix);
         }
     }
-    let s = legs.hamiltonian.iter().find(|l| l.coef == super::legs::Coef::Intensity).map(|l| l.matrix.clone()).unwrap_or_else(|| zeros(STATES, STATES));
+    let s = legs.hamiltonian.iter().find(|l| l.coef == Coef::Intensity).map(|l| l.matrix.clone()).unwrap_or_else(|| zeros(STATES, STATES));
     let half = C64::new(0.0, -0.5);
     (
         from_fn(STATES, STATES, |i, j| bare[(i, j)] + half * decay[(i, j)]),
@@ -171,10 +191,9 @@ pub(crate) fn components(states: &[usize], linked: &dyn Fn(usize, usize) -> bool
 
 impl Plan {
     /// The plan of the fold of P (module documentation): every segment whose fixed matrix is not zero by the
-    /// selection rules, its outputs' slots by the frame (`Slots::of` decides the beats; the structure's zero and drop
-    /// tiers mask outputs afterwards, `mask`). Work: none counted (integer and support bookkeeping).
+    /// selection rules, its outputs' slots by the frame (the structure's zero and drop tiers mask outputs afterwards).
+    /// Work: none counted (integer and support bookkeeping).
     pub(crate) fn draft(legs: &Legs, frame: &Floquet, p: &[usize], b: &Mat, s: &Mat, slots: Slots) -> Plan {
-        let slots = slots;
         let kept: Vec<usize> = p.to_vec();
         let mut place = vec![None; STATES];
         for (i, &k) in kept.iter().enumerate() {
@@ -182,53 +201,55 @@ impl Plan {
         }
         let fast: Vec<[i64; 2]> = frame.state_fast.clone();
         let q: Vec<usize> = (0..STATES).filter(|x| place[*x].is_none()).collect();
-        let mut blocks: Vec<Block> = components(&q, &|i, j| b[(i, j)] != C64::ZERO || s[(i, j)] != C64::ZERO).into_iter().map(|states| Block { states, part: None, slope: 0.0 }).collect();
+        let mut blocks: Vec<Block> = components(&q, &|i, j| b[(i, j)] != C64::ZERO || s[(i, j)] != C64::ZERO).into_iter().map(|states| Block { states, part: None }).collect();
         let mut parts: Vec<[i64; 2]> = kept.iter().map(|&x| fast[x]).collect();
         parts.sort_unstable();
         parts.dedup();
         for m in parts {
-            blocks.push(Block { states: kept.iter().copied().filter(|&x| fast[x] == m).collect(), part: Some(m), slope: 0.0 });
+            blocks.push(Block { states: kept.iter().copied().filter(|&x| fast[x] == m).collect(), part: Some(m) });
         }
-        let base = blocks;
+        let affine: Vec<Affine> = blocks.iter().map(|blk| Affine { b: sub(b, &blk.states), s: sub(s, &blk.states) }).collect();
         let energy: Vec<f64> = (0..STATES).map(|x| b[(x, x)].re).collect();
         let slope: Vec<f64> = (0..STATES).map(|x| s[(x, x)].re).collect();
         let frame_diagonal: Vec<f64> = (0..STATES).map(|x| -slots.value_of(&frame.states[x])).collect();
-        let mut plan = Plan { kept, place, fast, blocks: Vec::new(), affine: Vec::new(), energy, slope, segments: Vec::new(), runs: Vec::new(), direct: Vec::new(), slots, frame_diagonal, channel_refs: Default::default() };
+        let mut plan = Plan {
+            kept,
+            place,
+            fast,
+            blocks,
+            affine,
+            energy,
+            slope,
+            segments: Vec::new(),
+            sources: Vec::new(),
+            runs: Vec::new(),
+            direct: Vec::new(),
+            slots,
+            frame_diagonal,
+            channel_refs: Default::default(),
+        };
         plan.push_direct(legs, frame);
-        // Per base block and right leg its folded columns, each one segment (its z exact, no column offset), in the
-        // block of its column's slope.
-        for blk in &base {
+        for bi in 0..plan.blocks.len() {
+            let blk = plan.blocks[bi].clone();
             for (ri, r) in legs.hamiltonian.iter().enumerate() {
-                for a in plan.folded_columns(blk, r) {
-                    let e = plan.slope[plan.kept[a]];
-                    let bi = match plan.blocks.iter().position(|x| x.states == blk.states && x.part == blk.part && x.slope.to_bits() == e.to_bits()) {
-                        Some(i) => i,
-                        None => {
-                            let d = blk.states.len();
-                            let mut sp = sub(s, &blk.states);
-                            for i in 0..d {
-                                sp[(i, i)] -= C64::real(e);
-                            }
-                            plan.blocks.push(Block { states: blk.states.clone(), part: blk.part, slope: e });
-                            plan.affine.push(Affine { b: sub(b, &blk.states), s: sp });
-                            plan.blocks.len() - 1
-                        }
-                    };
-                    for (li, l) in legs.hamiltonian.iter().enumerate() {
-                        plan.push(legs, frame, bi, ri, Output::Pair(li), l, &[a]);
-                    }
-                    for (li, l) in legs.channels.iter().enumerate() {
-                        plan.push(legs, frame, bi, ri, Output::Jump(li), l, &[a]);
-                    }
-                    plan.push_lift(legs, frame, bi, ri, &[a]);
+                let columns = plan.folded_columns(&blk, r);
+                if columns.is_empty() {
+                    continue;
                 }
+                for (li, l) in legs.hamiltonian.iter().enumerate() {
+                    plan.push(legs, frame, bi, ri, Output::Pair(li), l, &columns);
+                }
+                for (li, l) in legs.channels.iter().enumerate() {
+                    plan.push(legs, frame, bi, ri, Output::Jump(li), l, &columns);
+                }
+                plan.push_lift(legs, frame, bi, ri, &columns);
             }
         }
         plan
     }
 
-    /// The columns of K that the right leg r folds into block bi: a nonzero element into the block that is fast (a
-    /// Q block: always).
+    /// The columns of K that the right leg r folds into a block: a nonzero element into the block that is fast (a Q
+    /// block: always).
     fn folded_columns(&self, blk: &Block, r: &Leg) -> Vec<usize> {
         (0..self.kept.len())
             .filter(|&a| {
@@ -242,7 +263,26 @@ impl Plan {
             .collect()
     }
 
-    /// Pushes the segment (block, right leg, left leg) and its derivative where some output is in the model.
+    /// The segment of (block, right leg, left matrix, rows): an existing one with the same left matrix (a carrier's
+    /// D_q† read by every family's left leg), or a new one.
+    #[allow(clippy::too_many_arguments)]
+    fn segment_of(&mut self, legs: &Legs, bi: usize, ri: usize, rows: &[usize], columns: &[usize], left: Mat, lift: bool, class: ElementClass) -> usize {
+        if let Some(k) = self.sources.iter().position(|x| x.block == bi && x.right == ri && x.lift == lift && x.rows == rows && x.columns == columns && x.left == left) {
+            return k;
+        }
+        let blk = &self.blocks[bi];
+        let r = &legs.hamiltonian[ri];
+        let d = blk.states.len();
+        let right_columns = from_fn(d, columns.len(), |i, j| r.matrix[(blk.states[i], self.kept[columns[j]])]);
+        let leg_row_norms: Vec<f64> = (0..rows.len()).map(|i| (0..d).map(|x| left[(i, x)].norm_sqr()).sum::<f64>().sqrt()).collect();
+        let column_energies: Vec<(f64, f64)> = columns.iter().map(|&a| (self.energy[self.kept[a]] + r.frequency, self.slope[self.kept[a]])).collect();
+        let offset = self.column_offset(legs, columns);
+        self.segments.push(Segment { block: bi, columns: column_energies, column_offset: offset, rows: rows.len(), cols: columns.len(), hermitian_half: false, class, leg_row_norms });
+        self.sources.push(Source { block: bi, right: ri, columns: columns.to_vec(), rows: rows.to_vec(), left, right_columns, lift });
+        self.segments.len() - 1
+    }
+
+    /// Pushes the run (block, right leg, left leg) where some output is in the model, on its segment.
     #[allow(clippy::too_many_arguments)]
     fn push(&mut self, legs: &Legs, frame: &Floquet, bi: usize, ri: usize, output: Output, l: &Leg, columns: &[usize]) {
         let blk = self.blocks[bi].clone();
@@ -277,25 +317,23 @@ impl Plan {
         if slots.iter().all(|s| s.is_none()) {
             return;
         }
-        let (class, gradient) = match output {
-            Output::Pair(_) => (ElementClass::Generator, ElementClass::GeneratorGradient),
-            Output::Jump(_) => (ElementClass::Jump, ElementClass::JumpGradient),
+        let class = match output {
+            Output::Pair(_) => ElementClass::Generator,
+            Output::Jump(_) => ElementClass::Jump,
             Output::Lift => unreachable!(),
         };
-        let row_norms: Vec<f64> = rows.iter().map(|&b| blk.states.iter().map(|&x| l.matrix[(self.kept[b], x)].norm_sqr()).sum::<f64>().sqrt()).collect();
-        let (z0, offset) = self.column_energies(legs, r, columns);
-        for (derivative, c) in [(false, class), (true, gradient)] {
-            self.segments.push(Segment { block: bi, z0, column_offset: offset, rows: rows.len(), cols: columns.len(), hermitian_half: false, class: c, leg_row_norms: row_norms.clone() });
-            self.runs.push(Run { block: bi, right: ri, output, derivative, columns: columns.to_vec(), rows: rows.clone(), slots: slots.clone(), fast: fasts.clone(), phases: Vec::new() });
-        }
+        let left = from_fn(rows.len(), blk.states.len(), |i, j| l.matrix[(self.kept[rows[i]], blk.states[j])]);
+        let segment = self.segment_of(legs, bi, ri, &rows, columns, left, false, class);
+        self.runs.push(Run { segment, block: bi, right: ri, output, derivative: false, columns: columns.to_vec(), rows, slots, fast: fasts, phases: Vec::new() });
     }
 
-    /// Pushes the lift segment of (block, right leg): rows the block's states, each output on the beat of
+    /// Pushes the lift run of (block, right leg): rows the block's states, each output on the beat of
     /// r.key − θ_B + θ_a (its phase at the node's time).
     fn push_lift(&mut self, legs: &Legs, frame: &Floquet, bi: usize, ri: usize, columns: &[usize]) {
-        let blk = &self.blocks[bi];
+        let blk = self.blocks[bi].clone();
         let r = &legs.hamiltonian[ri];
-        let rows: Vec<usize> = (0..blk.states.len()).collect();
+        let d = blk.states.len();
+        let rows: Vec<usize> = (0..d).collect();
         let mut phases = Vec::new();
         for &x in &blk.states {
             for &a in columns {
@@ -303,9 +341,9 @@ impl Plan {
             }
         }
         let slots = vec![Some(0); phases.len()];
-        let (z0, offset) = self.column_energies(legs, r, columns);
-        self.segments.push(Segment { block: bi, z0, column_offset: offset, rows: rows.len(), cols: columns.len(), hermitian_half: false, class: ElementClass::Lift, leg_row_norms: vec![1.0; rows.len()] });
-        self.runs.push(Run { block: bi, right: ri, output: Output::Lift, derivative: false, columns: columns.to_vec(), rows, slots, fast: Vec::new(), phases });
+        let identity = from_fn(d, d, |i, j| if i == j { C64::ONE } else { C64::ZERO });
+        let segment = self.segment_of(legs, bi, ri, &rows, columns, identity, true, ElementClass::Lift);
+        self.runs.push(Run { segment, block: bi, right: ri, output: Output::Lift, derivative: false, columns: columns.to_vec(), rows, slots, fast: Vec::new(), phases });
     }
 
     /// The direct terms: every leg's elements within K, a Hamiltonian leg's where slow, a channel leg's each into the
@@ -341,33 +379,36 @@ impl Plan {
         self.slots.slot_of_vector(&relative)
     }
 
-    /// z₀ = E_a(0) + f_c of the segment's column (its slope is in its block's affine generator) and |ΔE|, the bound
-    /// of its energy's change by the other forms over the reach, Σ 2·x̄_i·|O_i,aa| (`fold/bounds.rs`).
-    fn column_energies(&self, legs: &Legs, r: &Leg, columns: &[usize]) -> (f64, f64) {
-        let a = columns[0];
-        let x = self.kept[a];
-        let mut offset = 0.0;
-        for l in &legs.hamiltonian {
-            if let super::legs::Coef::Outside { form, i } = l.coef {
-                offset += 2.0 * legs.bounds[form][i] * l.matrix[(x, x)].abs();
+    /// |ΔE| of a segment: the bound of its columns' energies at a point less the table's, the other forms' change
+    /// over the reach, Σ 2·x̄_i·|O_i,aa| (`fold/bounds.rs`), the largest over the columns.
+    fn column_offset(&self, legs: &Legs, columns: &[usize]) -> f64 {
+        let mut most = 0.0_f64;
+        for &a in columns {
+            let x = self.kept[a];
+            let mut delta = 0.0;
+            for l in &legs.hamiltonian {
+                if let Coef::Outside { .. } = l.coef {
+                    delta += 2.0 * legs.largest(l.coef) * l.matrix[(x, x)].abs();
+                }
             }
+            most = most.max(delta);
         }
-        (self.z(a, r, 0.0), offset)
+        most
     }
 
-    /// Column a's z: E_a(0) + f_c, constant in s (the block's affine generator carries the column's slope).
-    pub(crate) fn z(&self, a: usize, r: &Leg, _s: f64) -> f64 {
+    /// Column a's z at s: E_a(0) + f_c + s·e_a, exact.
+    pub(crate) fn z(&self, a: usize, r: &Leg, s: f64) -> f64 {
         let x = self.kept[a];
-        self.energy[x] + r.frequency
+        self.energy[x] + r.frequency + s * self.slope[x]
     }
 
-    /// The exact fixed matrices at s for J = 0..terms (`Tabled::fixed_at`). Work: per block one spectrum, per
-    /// segment and column the products, counted.
+    /// The exact fixed matrices and slopes at s for J = 0..terms (`Tabled::fixed_at`). Work: per block one
+    /// spectrum, per segment and column the products, counted.
     pub(crate) fn fixed_at(&self, legs: &Legs, s: f64, terms: usize) -> Result<(Fixed, Work), String> {
         let (spectra, mut work) = self.spectra_at(s)?;
-        let (fixed, w) = self.fixed_from(legs, &spectra, s, None, terms);
+        let (exact, w) = self.fixed_general(legs, &spectra, s, None, None, terms);
         work += w;
-        Ok((fixed, work))
+        Ok((exact.fixed, work))
     }
 
     /// Every block's spectrum at s and its Ŝ = W·S·V (the intensity part in the eigenbasis). Work: counted.
@@ -394,21 +435,20 @@ impl Plan {
         Ok((out, work))
     }
 
-    /// The Doppler series' ratio bound at s: max over the runs' columns of κ₂(V)·max_i |ρ_i(z_a)|, the bound of
-    /// ‖R(z_a)‖₂ (times |δ| it is the series' ρ, `13_node.md` §3). Work: per column its ρ.
+    /// The Doppler series' ratio bound at s: max over the segments' columns of κ₂(V)·max_i |ρ_i(z_a)| over the
+    /// components the column's leg reaches, the bound of ‖R(z_a)‖₂ (times |δ| the series' ρ, `13_node.md` §3). Work:
+    /// per column its ρ.
     pub(crate) fn resolvent_bound(&self, legs: &Legs, spectra: &[(Spectrum, Mat)], s: f64, shift: Option<&[f64]>) -> (f64, Work) {
         let mut most = 0.0_f64;
         let mut work = Work::default();
-        for run in self.runs.iter().filter(|r| r.output == Output::Lift) {
-            let (sp, _) = &spectra[run.block];
-            let r = &legs.hamiltonian[run.right];
-            let blk = &self.blocks[run.block];
-            for &a in &run.columns {
+        for src in self.sources.iter().filter(|x| x.lift) {
+            let (sp, _) = &spectra[src.block];
+            let r = &legs.hamiltonian[src.right];
+            for (ci, &a) in src.columns.iter().enumerate() {
                 let dz = shift.map_or(0.0, |d| d[self.kept[a]]);
                 let (rho, w) = sp.rho(C64::real(self.z(a, r, s) + dz));
                 work += w;
-                // Over the components the column's leg reaches alone (`dense::times`).
-                let v: Vec<C64> = blk.states.iter().map(|&x| r.matrix[(x, self.kept[a])]).collect();
+                let v: Vec<C64> = (0..src.right_columns.rows).map(|i| src.right_columns[(i, ci)]).collect();
                 let (wd, w) = sp.eig.left.apply(&v);
                 work += w;
                 let largest = rho.iter().zip(&wd).filter(|(_, x)| **x != C64::ZERO).map(|(z, _)| z.abs()).fold(0.0, f64::max);
@@ -418,88 +458,88 @@ impl Plan {
         (most, work)
     }
 
-    /// The fixed matrices from the spectra at s (`fixed_at`'s second half). Work: counted.
-    pub(crate) fn fixed_from(&self, legs: &Legs, spectra: &[(Spectrum, Mat)], s: f64, shift: Option<&[f64]>, terms: usize) -> (Fixed, Work) {
-        self.fixed_general(legs, spectra, s, shift, None, terms)
-    }
-
-    /// The derivative runs' matrices with another inner matrix than the block's intensity part: per block its
-    /// eigenbasis form Ŵ·A·V of A = ∂_iΔG_BB, per state the offset ∂_iΔE_a -- the folded blocks' own position
-    /// dependence beyond s, ℓ·Σ_k R^{k+1}(∂_iΔG − ∂_iΔE_a)R^{J+1−k}·r (the point fold's, `Rs::point`); the other
-    /// runs' entries empty. Work: counted.
-    pub(crate) fn fixed_inner(&self, legs: &Legs, spectra: &[(Spectrum, Mat)], s: f64, shift: &[f64], inner: &[Mat], offset: &[f64], terms: usize) -> (Fixed, Work) {
-        self.fixed_general(legs, spectra, s, Some(shift), Some((inner, offset)), terms)
-    }
-
-    /// `fixed_from` and `fixed_inner` (one loop).
-    #[allow(clippy::too_many_arguments)]
-    fn fixed_general(&self, legs: &Legs, spectra: &[(Spectrum, Mat)], s: f64, shift: Option<&[f64]>, inner: Option<(&[Mat], &[f64])>, terms: usize) -> (Fixed, Work) {
+    /// Every segment's fixed matrices and slopes from the spectra at s (`shift` the point's ΔE per state) and, where
+    /// `inner` is given (per axis, per block the eigenbasis form W·∂_iΔG_BB·V and per state ∂_iΔE), the point fold's
+    /// inner terms -- one pass over the columns (module documentation). Work: counted.
+    pub(crate) fn fixed_general(&self, legs: &Legs, spectra: &[(Spectrum, Mat)], s: f64, shift: Option<&[f64]>, inner: Option<&[(Vec<Mat>, Vec<f64>); 3]>, terms: usize) -> (Exact, Work) {
         let mut work = Work::default();
-        let mut matrices = Vec::with_capacity(self.runs.len());
-        for run in &self.runs {
-            if inner.is_some() && !run.derivative {
-                matrices.push(Vec::new());
-                continue;
-            }
-            let blk = &self.blocks[run.block];
-            let (sp, hat) = &spectra[run.block];
-            let d = blk.states.len();
-            let r = &legs.hamiltonian[run.right];
-            // ℓV (rows × d), or V itself for the lift.
-            let lv = match run.output {
-                Output::Lift => sp.eig.right.clone(),
-                Output::Pair(li) | Output::Jump(li) => {
-                    let l = match run.output {
-                        Output::Pair(_) => &legs.hamiltonian[li],
-                        _ => &legs.channels[li],
-                    };
-                    let lb = from_fn(run.rows.len(), d, |i, j| l.matrix[(self.kept[run.rows[i]], blk.states[j])]);
-                    let (m, w) = Mat::mul(&lb, &sp.eig.right);
-                    work += w;
-                    m
-                }
-            };
-            let mut per_j: Vec<Vec<C64>> = vec![vec![C64::ZERO; run.rows.len() * run.columns.len()]; terms];
-            for (ci, &a) in run.columns.iter().enumerate() {
+        let mut matrices = Vec::with_capacity(self.sources.len());
+        let mut slopes = Vec::with_capacity(self.sources.len());
+        let mut inners: [Vec<Vec<Vec<C64>>>; 3] = std::array::from_fn(|_| Vec::new());
+        for src in &self.sources {
+            let (sp, hat) = &spectra[src.block];
+            let d = src.left.cols;
+            let rows = src.rows.len();
+            let cols = src.columns.len();
+            let r = &legs.hamiltonian[src.right];
+            // LV (rows × d).
+            let (lv, w) = Mat::mul(&src.left, &sp.eig.right);
+            work += w;
+            let mut values: Vec<Vec<C64>> = vec![vec![C64::ZERO; rows * cols]; terms];
+            let mut slope: Vec<Vec<C64>> = if src.lift { Vec::new() } else { vec![vec![C64::ZERO; rows * cols]; terms] };
+            let mut own: [Vec<Vec<C64>>; 3] = std::array::from_fn(|_| if inner.is_some() && !src.lift { vec![vec![C64::ZERO; rows * cols]; terms] } else { Vec::new() });
+            for (ci, &a) in src.columns.iter().enumerate() {
                 let col = self.kept[a];
-                let v: Vec<C64> = blk.states.iter().map(|&x| r.matrix[(x, col)]).collect();
+                let v: Vec<C64> = (0..d).map(|i| src.right_columns[(i, ci)]).collect();
                 let (wd, w) = sp.eig.left.apply(&v);
                 work += w;
-                let dz = shift.map_or(0.0, |d| d[col]);
+                let dz = shift.map_or(0.0, |x| x[col]);
                 let (rho, w) = sp.rho(C64::real(self.z(a, r, s) + dz));
                 work += w;
-                for (j, out) in per_j.iter_mut().enumerate() {
-                    let u: Vec<C64> = if !run.derivative {
-                        wd.iter().zip(&rho).map(|(&x, &p)| times(x, pow(p, j + 1))).collect()
-                    } else {
-                        // Σ_k diag(ρ^{k+1})·(Ŝ − c)·diag(ρ^{J+1−k})·Wd: Ŝ = W·(S − e)·V the block's intensity part
-                        // (c = 0), or the inner matrix given with its column offset c.
-                        let (inner_hat, c) = match inner {
-                            Some((m, o)) => (&m[run.block], o[col]),
-                            None => (hat, 0.0),
-                        };
-                        let mut acc = vec![C64::ZERO; d];
-                        for k in 0..=j {
-                            let y: Vec<C64> = wd.iter().zip(&rho).map(|(&x, &p)| times(x, pow(p, j + 1 - k))).collect();
-                            let (mut sy, w) = inner_hat.apply(&y);
+                // ρ^k ⊙ Wd for k = 1..terms + 1.
+                let powers: Vec<Vec<C64>> = (0..=terms + 1).map(|k| wd.iter().zip(&rho).map(|(&x, &p)| times(x, pow(p, k))).collect()).collect();
+                // Σ_k diag(ρ^{k+1})·(M − c)·diag(ρ^{J+1−k})·Wd for an inner matrix M with its column offset c.
+                let through = |m: &Mat, c: f64, j: usize, work: &mut Work| -> Vec<C64> {
+                    let mut acc = vec![C64::ZERO; d];
+                    for k in 0..=j {
+                        let y = &powers[j + 1 - k];
+                        let (sy, w) = m.apply(y);
+                        *work += w;
+                        for i in 0..d {
+                            acc[i] += times(sy[i] - y[i] * c, pow(rho[i], k + 1));
+                        }
+                    }
+                    acc
+                };
+                for j in 0..terms {
+                    let (out, w) = lv.apply(&powers[j + 1]);
+                    work += w;
+                    for (ri, x) in out.iter().enumerate() {
+                        values[j][ri * cols + ci] = *x;
+                    }
+                    if src.lift {
+                        continue;
+                    }
+                    // The slope in s: R's z_a(s) moves by e_a, G₀ by S.
+                    let u = through(hat, self.slope[col], j, &mut work);
+                    let (out, w) = lv.apply(&u);
+                    work += w;
+                    for (ri, x) in out.iter().enumerate() {
+                        slope[j][ri * cols + ci] = *x;
+                    }
+                    if let Some(axes) = inner {
+                        for (i, (hats, offsets)) in axes.iter().enumerate() {
+                            if hats.is_empty() {
+                                continue;
+                            }
+                            let u = through(&hats[src.block], offsets[col], j, &mut work);
+                            let (out, w) = lv.apply(&u);
                             work += w;
-                            for (i, z) in sy.iter_mut().enumerate() {
-                                *z = times(*z - y[i] * c, pow(rho[i], k + 1));
-                                acc[i] += *z;
+                            for (ri, x) in out.iter().enumerate() {
+                                own[i][j][ri * cols + ci] = *x;
                             }
                         }
-                        acc
-                    };
-                    let (col_out, w) = lv.apply(&u);
-                    work += w + Work(COMPLEX * d as f64 * (j + 2) as f64);
-                    for (ri, x) in col_out.iter().enumerate() {
-                        out[ri * run.columns.len() + ci] = *x;
                     }
                 }
+                work += Work(COMPLEX * (d * (terms + 2)) as f64);
             }
-            matrices.push(per_j);
+            matrices.push(values);
+            slopes.push(slope);
+            for i in 0..3 {
+                inners[i].push(std::mem::take(&mut own[i]));
+            }
         }
-        (Fixed { terms, matrices }, work)
+        (Exact { fixed: Fixed { terms, matrices, slopes }, inner: inners }, work)
     }
 }
 
@@ -516,4 +556,3 @@ fn pow(z: C64, k: usize) -> C64 {
 fn sub(m: &Mat, states: &[usize]) -> Mat {
     from_fn(states.len(), states.len(), |i, j| m[(states[i], states[j])])
 }
-

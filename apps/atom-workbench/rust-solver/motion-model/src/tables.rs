@@ -81,10 +81,11 @@ impl ElementClass {
 pub(crate) struct Segment {
     /// The folded block it runs through (an index into `Tabled::blocks`).
     pub block: usize,
-    /// z₀ (rad/µs): the column energy E_a + f_c at rest; the resolvent R(z₀, s) = (z₀ − G₀(s))⁻¹.
-    pub z0: f64,
-    /// |ΔE| (rad/µs): the bound of the columns' energy offsets from z₀ (booked as a constant, spec §2.2), entering
-    /// x = r_p·(‖ΔG‖ + |ΔE|) (spec §3).
+    /// Per column (c₀, c₁) (rad/µs): its z₀(s) = c₀ + c₁·s = E_a(s) + f₀ exactly, the resolvent
+    /// R(z₀(s), s) = (z₀(s) − G₀(s))⁻¹ (the prototype's z₀ = E_a(s) + f₀).
+    pub columns: Vec<(f64, f64)>,
+    /// |ΔE| (rad/µs): the bound of the columns' energies at a point less the table's (the other forms' change),
+    /// entering x = r_p·(‖ΔG‖ + |ΔE|) (spec §3).
     pub column_offset: f64,
     /// The fixed matrix's shape: rows (the left legs' outputs) × cols (the right legs' columns); its elements flat,
     /// row-major, `rows·cols` per J.
@@ -114,6 +115,16 @@ pub(crate) struct Fixed {
     pub terms: usize,
     /// `matrices[segment][J]`.
     pub matrices: Vec<Vec<Vec<C64>>>,
+    /// `slopes[segment][J]`: d/ds of `matrices[segment][J]` (the columns' z₀(s) moving in), same layout; empty for a lift
+    /// segment.
+    pub slopes: Vec<Vec<Vec<C64>>>,
+}
+
+impl Segment {
+    /// Column `col`'s z₀ at s.
+    pub(crate) fn z(&self, col: usize, s: f64) -> f64 {
+        self.columns[col].0 + self.columns[col].1 * s
+    }
 }
 
 /// Where a contraction reads its fixed matrices: the exact ones at the point's s (`Fixed`) or the tables'
@@ -124,6 +135,8 @@ pub(crate) trait FixedSource {
     /// Segment `segment`'s fixed matrix of order J (flat, row-major), at the node's s. Work: none counted (the source
     /// was counted when it was made or evaluated).
     fn matrix(&self, segment: usize, j: usize) -> &[C64];
+    /// Its slope in s, d/ds of `matrix(segment, j)` at the node's s (the tables': their interpolants' own slope).
+    fn slope(&self, segment: usize, j: usize) -> &[C64];
 }
 
 impl FixedSource for Fixed {
@@ -132,6 +145,9 @@ impl FixedSource for Fixed {
     }
     fn matrix(&self, segment: usize, j: usize) -> &[C64] {
         &self.matrices[segment][j]
+    }
+    fn slope(&self, segment: usize, j: usize) -> &[C64] {
+        &self.slopes[segment][j]
     }
 }
 
@@ -152,6 +168,20 @@ pub(crate) struct ClassScale {
     pub numerator: f64,
     /// The class's largest element modulus at the node (the generator's before θ and the decay products).
     pub largest: f64,
+}
+
+/// One value class's interpolation bound at a node (spec §3; the prototype's `Interpolated`, impl-n
+/// `fold_tabled.rs`): given each segment's and term's entry bounds E (value) and E′ (slope in s), absolute, the largest
+/// over the class's node positions of the sums over the segments landing there -- `values` Σ|φ||ψ|E on the elements;
+/// `through_values` Σ(|∇φ||ψ| + |φ||∇ψ|)E and `slopes` Σ|φ||ψ|E′|∇s| on their gradients (φ, ψ the contraction's
+/// leg and amplitude coefficients at the node, at its terms).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ClassInterpolation {
+    /// The value class (Generator, Jump or Lift); its gradients are the matching gradient class.
+    pub class: ElementClass,
+    pub values: f64,
+    pub through_values: f64,
+    pub slopes: f64,
 }
 
 /// The bounds on one piece [s_lo, s_hi] of the small position-dependent factors the s axis leaves out (ΔG, spec
@@ -229,6 +259,34 @@ pub(crate) trait Tabled {
     /// Every folded block column's reach data (`ReachColumn`) and the length of the fold's amplitude order
     /// (`IntensityBox::amplitude_bounds`'s length) (spec §3).
     fn reach_columns(&self) -> (Vec<ReachColumn>, usize);
+    /// Segment `segment`'s legs: L (rows × d, its outputs' left legs in the block's states; for a lift the identity's
+    /// rows) and U (d × cols, its columns' right legs), so that its fixed matrix of order J is L·R(z₀, s)^{J+1}·U (J = 0
+    /// of a `hermitian_half` segment the Hermitian half of that). The interpolation's entry bound reads ‖(LV)_row‖ and
+    /// ‖(V⁻¹U)_col‖ on each sample's eigenbasis V (spec §3; the prototype's `bernstein`). None where the fold does not
+    /// give them yet: the tables are then not bought.
+    fn legs(&self, segment: usize) -> Option<(&Mat, &Mat)> {
+        let _ = segment;
+        None
+    }
+    /// The node's interpolation bound per value class (`ClassInterpolation`) at `terms`, from the entry bounds
+    /// `bounds[segment][J]` = [E, E′] (absolute; the same for every entry of a segment and term). The gradient classes'
+    /// largest moduli are `scales`'s. None where the fold does not give it yet: the tables are then not bought. Work:
+    /// counted.
+    fn interpolated(&self, point: &Self::Point, bounds: &[Vec<[f64; 2]>], terms: Terms) -> Option<(Vec<ClassInterpolation>, Work)> {
+        let _ = (point, bounds, terms);
+        None
+    }
+    /// The spans' dropped share (the prototype's `Tables::dropped`): the largest over the families of what their bases
+    /// leave out, relative to each class's largest element; zero where the families' bases are their physical rank
+    /// (PLAN_FINAL l.43: "物理秩的对积表" in place of "按舍入的张成").
+    fn dropped(&self) -> f64 {
+        0.0
+    }
+    /// The unit wave vectors of the beams (the directions `terms_for` reads the reach's momentum along, beside the lab
+    /// axes; the prototype's `scene.geometry`).
+    fn directions(&self) -> Vec<Vec3> {
+        Vec::new()
+    }
 }
 
 /// The tables' run record (spec §2.2–§2.3; readers: the result's notes, `20_ownership.md` §3).
@@ -308,7 +366,13 @@ impl Plan {
     /// outcome, the tables are a fast way only). Err only where the fold itself fails (at a sample or a piece's
     /// point). Work: the samples, the pieces' fixed matrices and interpolations, counted (also when none is bought).
     pub fn buy(rs: &Rs, reach: Reach, samples: &[Vec3; 4]) -> Result<(Option<Plan>, Work), String> {
-        buy_with(rs, reach, samples)
+        Plan::buy_over(rs, reach, samples, motion_core::units::REGION_INTENSITY)
+    }
+    /// `buy` on [low, 1]: `low` the least tweezer intensity s of the walked nodes (the prototype's `Tabling::low`), the
+    /// lowest s the tables are to cover and where `measured` reads its outermost points. (`buy` passes the trap region's
+    /// edge until the caller passes the walked one.)
+    pub fn buy_over(rs: &Rs, reach: Reach, samples: &[Vec3; 4], low: f64) -> Result<(Option<Plan>, Work), String> {
+        buy_with(rs, reach, samples, low)
     }
     /// The node at (r, κ, t) read from the tables (spec §2): none where its piece is void (the caller then takes
     /// the point fold; the refusal is counted here). Guarantee: its deviation the strict bound of §4. Work: the
@@ -461,14 +525,17 @@ pub(crate) fn largest_resolvent(blocks: &[Affine], segments: &[Segment], s: f64)
     let mut seen: Vec<(usize, u64)> = Vec::new();
     let (mut most, mut work) = (0.0_f64, Work(0.0));
     for seg in segments {
-        let key = (seg.block, seg.z0.to_bits());
-        if seen.contains(&key) {
-            continue;
+        for col in 0..seg.columns.len() {
+            let z = seg.z(col, s);
+            let key = (seg.block, z.to_bits());
+            if seen.contains(&key) {
+                continue;
+            }
+            seen.push(key);
+            let (norm, w) = resolvent_norm(&blocks[seg.block], z, s)?;
+            work += w;
+            most = most.max(norm);
         }
-        seen.push(key);
-        let (norm, w) = resolvent_norm(&blocks[seg.block], seg.z0, s)?;
-        work += w;
-        most = most.max(norm);
     }
     Ok((most, work))
 }
@@ -499,7 +566,8 @@ fn largest(samples: &[Sample], rate: bool, f: impl Fn(&Sample, &ClassScale) -> f
 /// samples' largest base over the value classes, the pieces laid to laying share ÷ measure (`lay::pieces`),
 /// J = 0..max(J_r*, J_f*) + 1 held (a faster atom takes one term more). As the prototype (`selected.rs` # The tables'
 /// budget), except that the measure is read on the four samples alone. Work: all of it counted.
-pub(crate) fn buy_with<T: Tabled>(t: &T, reach: Reach, samples: &[Vec3; 4]) -> Result<(Option<Plan>, Work), String> {
+pub(crate) fn buy_with<T: Tabled>(t: &T, reach: Reach, samples: &[Vec3; 4], low: f64) -> Result<(Option<Plan>, Work), String> {
+    let _ = low;
     let mut work = Work(0.0);
     let (blocks, segments) = (t.blocks(), t.segments());
     let mut drift = 0.0_f64;
@@ -577,20 +645,25 @@ pub(crate) fn node_with<T: Tabled>(plan: &Plan, t: &T, r: &Vec3, kappa: &Vec3, t
         plan.refused.fetch_add(1, Ordering::Relaxed);
         return None;
     };
-    let mut fixed = Fixed { terms: plan.held, matrices: Vec::with_capacity(fit.interpolants.len()) };
+    let mut fixed = Fixed { terms: plan.held, matrices: Vec::with_capacity(fit.interpolants.len()), slopes: Vec::with_capacity(fit.interpolants.len()) };
     for orders in &fit.interpolants {
         let mut by_j = Vec::with_capacity(orders.len());
+        let mut slopes_j = Vec::with_capacity(orders.len());
         for elements in orders {
             let mut values = Vec::with_capacity(elements.len());
+            let mut slopes = Vec::with_capacity(elements.len());
             for (re, im) in elements {
                 let (x, w1) = re.eval(s);
                 let (y, w2) = im.eval(s);
-                work += w1 + w2;
+                work += w1 + w2 + Work(4.0 * (re.coefficients.len() + im.coefficients.len()) as f64);
                 values.push(C64::new(x, y));
+                slopes.push(C64::new(chebyshev_slope(re, s), chebyshev_slope(im, s)));
             }
             by_j.push(values);
+            slopes_j.push(slopes);
         }
         fixed.matrices.push(by_j);
+        fixed.slopes.push(slopes_j);
     }
     let (scales, w) = t.scales(&point, &fixed);
     work += w;
@@ -628,3 +701,19 @@ pub(crate) fn node_with<T: Tabled>(plan: &Plan, t: &T, r: &Vec3, kappa: &Vec3, t
 
 #[cfg(test)]
 mod tests;
+
+/// The slope in s of a Chebyshev interpolant, d/ds Σ_k c_k T_k(u), u = (2s − a − b)/(b − a): Σ_k k·c_k·U_{k−1}(u)
+/// times 2/(b − a) (the interpolant's own slope, the prototype's P′; mfold's interface for `FixedSource::slope`, the
+/// tables' bound of it is mnode's). Work: about 4 per coefficient, counted by the caller.
+pub(crate) fn chebyshev_slope(ch: &motion_core::Chebyshev, s: f64) -> f64 {
+    let u = (2.0 * s - ch.a - ch.b) / (ch.b - ch.a);
+    let (mut previous, mut current) = (0.0_f64, 1.0_f64); // U_{−1} = 0, U_0 = 1
+    let mut sum = 0.0;
+    for (k, &c) in ch.coefficients.iter().enumerate().skip(1) {
+        sum += k as f64 * c * current;
+        let next = 2.0 * u * current - previous;
+        previous = current;
+        current = next;
+    }
+    sum * 2.0 / (ch.b - ch.a)
+}
