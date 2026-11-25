@@ -326,6 +326,22 @@ mod on_a_scene {
     }
 
     #[test]
+    fn a_kept_walk_on_more_paths_walks_only_the_new_ones() {
+        let (reference, g) = models(SCENE, RUN);
+        let runs = runs(&g);
+        let replays = Replays { model: &g };
+        let few = crate::select::draw(&runs, &g, &replays, 2, RUN, RUN, 0.0, 0.0).unwrap();
+        let more = crate::select::draw(&runs, &g, &replays, WALKS, RUN, RUN, 0.0, 0.0).unwrap();
+        let (_, kept, w_few) = paths::walk_kept(&few, &reference, true, None).unwrap();
+        let (again, _, w_again) = paths::walk_kept(&more, &reference, true, Some(kept)).unwrap();
+        let (direct, _, w_direct) = paths::walk_kept(&more, &reference, true, None).unwrap();
+        assert!(w_again.0 < w_direct.0 && w_few.0 > 0.0, "{} {} {}", w_few.0, w_again.0, w_direct.0);
+        let (a, _) = paths::combine(&more, &[&reference], vec![again]).unwrap();
+        let (b, _) = paths::combine(&more, &[&reference], vec![direct]).unwrap();
+        assert_eq!(a.walks, b.walks, "bit for bit");
+    }
+
+    #[test]
     fn the_run_end_is_walked_again_from_its_new_start_when_l_grows() {
         let (_, g) = models(SCENE, RUN);
         let runs = runs(&g);
