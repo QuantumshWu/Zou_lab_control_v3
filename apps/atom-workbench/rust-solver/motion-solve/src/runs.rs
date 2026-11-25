@@ -9,13 +9,13 @@
 //! - Trajectories run in parallel, collected in the order of their numbers (`01_principles.md` §3.8); the work is
 //!   summed in that order. Between chunks of whole groups the caller may send a checkpoint (`18_solve.md` §6).
 
-use crate::observe::{analysis_windows, from_reading, group_of, time_run, Schedule};
+use crate::observe::{observation_at, Schedule};
 use crate::setup::Setup;
 use motion_core::units::GROUP;
 use motion_core::Work;
 use motion_model::Model;
-use motion_stats::{draw_group, Observation, Start, Status};
-use motion_step::{Fate, Outcome, Trajectory};
+use motion_stats::{draw_group, Observation, Start};
+use motion_step::{Outcome, Trajectory};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -69,6 +69,19 @@ impl<'a> Runner<'a> {
     /// The trajectories of the numbers run on the model at τ, in the numbers' order. Guarantee: bit-for-bit the same
     /// whatever the threads. Work: the draws' and the trajectories', summed in order.
     pub fn run(&self, model: &Model, numbers: &[u64], tau: f64) -> (Vec<(Trajectory, Outcome)>, Work) {
+        self.run_at(model, numbers, tau, &[])
+    }
+
+    /// `run` reading also at the analysis times `points`, their windows added (`Schedule::with_points`): the same
+    /// trajectories bit for bit (the readings change nothing), their readings at the points besides. Work: `run`'s.
+    pub fn run_at(&self, model: &Model, numbers: &[u64], tau: f64, points: &[f64]) -> (Vec<(Trajectory, Outcome)>, Work) {
+        let extended;
+        let (stops, reads) = if points.is_empty() {
+            (&self.schedule.stops, &self.schedule.reads)
+        } else {
+            extended = self.schedule.with_points(points);
+            (&extended.0, &extended.1)
+        };
         let mut groups: Vec<u64> = numbers.iter().map(|&n| n / GROUP as u64).collect();
         groups.dedup();
         let mut work = self.draw(&groups);
@@ -76,7 +89,7 @@ impl<'a> Runner<'a> {
         let runs: Vec<(Trajectory, Outcome)> = trajectories
             .into_par_iter()
             .map(|t| {
-                let o = t.run(model, tau, &self.schedule.stops, &self.schedule.reads);
+                let o = t.run(model, tau, stops, reads);
                 (t, o)
             })
             .collect();
@@ -86,20 +99,21 @@ impl<'a> Runner<'a> {
         (runs, work)
     }
 
-    /// `run` in chunks of whole groups, `between` called after each chunk with every run so far (for the checkpoints,
+    /// `run_at` in chunks of whole groups, `between` called after each chunk with every run so far (for the checkpoints,
     /// `18_solve.md` §6). The chunks change nothing of the result. Work: `run`'s.
     pub fn run_chunked(
         &self,
         model: &Model,
         numbers: &[u64],
         tau: f64,
+        points: &[f64],
         done: &mut Vec<(Trajectory, Outcome)>,
         between: &mut dyn FnMut(&[(Trajectory, Outcome)]),
     ) -> Work {
         let chunk = GROUP * rayon::current_num_threads().max(1);
         let mut work = Work::default();
         for part in numbers.chunks(chunk) {
-            let (runs, w) = self.run(model, part, tau);
+            let (runs, w) = self.run_at(model, part, tau, points);
             work += w;
             done.extend(runs);
             between(done);
@@ -107,36 +121,24 @@ impl<'a> Runner<'a> {
         work
     }
 
-    /// The observation of a run at an analysis time t (`15_stats.md` §5), replayed from its stored states
-    /// (`14_step.md` §10): the state at t from the last checkpoint at or before t; each axis's temperature window
-    /// about t (`observe::analysis_windows`) from the last checkpoint at or before the windows' lower ends, on the
-    /// run's window table with the analysis windows added after it, read at the time they close. A run that ended
-    /// before t is lost or uncounted there; one that ended inside the windows has none. Guarantee: bit-equal to the
-    /// original's state. Work: the replays'.
-    pub fn observe_at(&self, model: &Model, tau: f64, run: &(Trajectory, Outcome), t: f64) -> (Observation, Work) {
-        let (trajectory, outcome) = run;
-        let group = group_of(trajectory.start.trajectory);
-        let none = |status| Observation { group, status, rows: vec![], r: [0.0; 3], kappa: [0.0; 3], windows: [None, None, None] };
-        if time_run(trajectory, outcome) < t {
-            let status = if matches!(outcome.fate, Fate::Lost { .. }) { Status::Lost } else { Status::Uncounted };
-            return (none(status), Work::default());
+    /// The observations of runs at the analysis times `points` (`15_stats.md` §5): each run's trajectory run once more
+    /// with the points among its reading times and their windows in its table -- bit-equal to the run itself, the
+    /// readings bystanders -- so one pass reads every point and its windows, whatever their number. A run that ended
+    /// before a point is lost or uncounted there. Returns `[point][run]`. Work: the passes'.
+    pub fn observe_points(&self, model: &Model, tau: f64, runs: &[(Trajectory, Outcome)], points: &[f64]) -> (Vec<Vec<Observation>>, Work) {
+        let (stops, reads) = self.schedule.with_points(points);
+        let again: Vec<(Trajectory, Outcome)> = runs
+            .par_iter()
+            .map(|(t, _)| {
+                let o = t.run(model, tau, &stops, &reads);
+                (t.clone(), o)
+            })
+            .collect();
+        let mut work = Work::default();
+        for (_, o) in &again {
+            work += o.work;
         }
-        let before = |at: f64| outcome.checkpoints.iter().take_while(|c| c.t() <= at).last();
-        let Some(checkpoint) = before(t) else { return (none(Status::Uncounted), Work::default()) };
-        let (reading, mut work) = trajectory.replay(model, tau, checkpoint, t, &self.schedule.reads);
-        let mut observation = from_reading(&reading, group);
-        if reading.held {
-            let (at, windows) = analysis_windows(self.schedule, t);
-            let lower = windows.iter().map(|w| w.lower).fold(t, f64::min);
-            if let (Some(checkpoint), true) = (before(lower), time_run(trajectory, outcome) >= at) {
-                let mut reads = self.schedule.reads.clone();
-                reads.windows.extend(windows);
-                let (closed, w) = trajectory.replay(model, tau, checkpoint, at, &reads);
-                work += w;
-                observation.windows = closed.windows;
-            }
-        }
-        (observation, work)
+        (points.iter().map(|&p| again.iter().map(|run| observation_at(run, p)).collect()).collect(), work)
     }
 }
 

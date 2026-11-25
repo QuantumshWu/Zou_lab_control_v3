@@ -530,13 +530,10 @@ pub(crate) fn largest_resolvent(blocks: &[Affine], segments: &[Segment], s: f64)
     Ok((most, work))
 }
 
-#[cfg(test)]
-mod tests;
-
 /// The slope in s of a Chebyshev interpolant, d/ds Σ_k c_k T_k(u), u = (2s − a − b)/(b − a): Σ_k k·c_k·U_{k−1}(u)
-/// times 2/(b − a) (the interpolant's own slope, the prototype's P′; mfold's interface for `FixedSource::slope`, the
-/// tables' bound of it is mnode's). Work: about 4 per coefficient, counted by the caller.
-pub(crate) fn chebyshev_slope(ch: &motion_core::Chebyshev, s: f64) -> f64 {
+/// times 2/(b − a) (the interpolant's own slope, the prototype's P′; its bound is the entry's slope bound E′). Work:
+/// about 4 per coefficient, counted by the caller.
+pub(crate) fn chebyshev_slope(ch: &Chebyshev, s: f64) -> f64 {
     let u = (2.0 * s - ch.a - ch.b) / (ch.b - ch.a);
     let (mut previous, mut current) = (0.0_f64, 1.0_f64); // U_{−1} = 0, U_0 = 1
     let mut sum = 0.0;
@@ -548,3 +545,6 @@ pub(crate) fn chebyshev_slope(ch: &motion_core::Chebyshev, s: f64) -> f64 {
     }
     sum * 2.0 / (ch.b - ch.a)
 }
+
+#[cfg(test)]
+mod tests;

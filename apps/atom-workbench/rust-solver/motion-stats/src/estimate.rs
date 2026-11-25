@@ -559,14 +559,19 @@ impl Estimate {
 impl Spread {
     /// The SE's lower end s·√(ν/q), q the χ²_ν quantile at the upper Šidák tail of m looks (spec §3): ν·s²/σ² is
     /// χ²_ν for normal group means, so a σ below s·√(ν/q) at some look of the family has a chance of at most the
-    /// family's tail. 0 for no SE; s itself on unlimited degrees of freedom. Work: `chi_square_quantile` +
-    /// `DIVISION`.
+    /// family's tail. Defined for every input: 0 for no SE; s itself on unlimited degrees of freedom (σ known);
+    /// 0 below one degree of freedom (ν < 1 or no number: fewer than two groups read it, so s·√(ν/q) is not defined
+    /// and nothing bounds σ from below -- no evidence, as the old engine's unread spread). Work:
+    /// `chi_square_quantile` + `DIVISION`.
     pub fn interval_low(&self, tail: f64, looks: usize) -> f64 {
         if self.se == 0.0 {
             return 0.0;
         }
         if self.nu == f64::INFINITY {
             return self.se;
+        }
+        if !(self.nu >= 1.0) {
+            return 0.0;
         }
         self.se * (self.nu / chi_square_quantile(self.nu, sidak(tail, looks))).sqrt()
     }

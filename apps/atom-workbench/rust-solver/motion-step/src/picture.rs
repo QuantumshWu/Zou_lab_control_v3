@@ -307,6 +307,13 @@ impl Picture {
     /// z(s) = e^{−iτλ(s − a)} ⊙ exp(Ω̃)·z(a), x = V·z. Guarantee: the step's order (module documentation). Work: per
     /// element and term `moments`' and 3 `COMPLEX`, `expmv`'s, n `ELEMENTARY` and n² `COMPLEX`.
     pub fn state_at(&self, skip: &Skip, s: f64) -> (Vec<C64>, Work) {
+        let (z, w) = self.eigen_at(skip, s);
+        let (x, w1) = self.right.apply(&z);
+        (x, Work(w.0 + w1.0))
+    }
+
+    /// The eigen-coordinates z(s) of `state_at` (x = V·z). Work: `state_at`'s but the n² of V.
+    pub fn eigen_at(&self, skip: &Skip, s: f64) -> (Vec<C64>, Work) {
         let _p = crate::prof::section("propagate: state_at");
         let (n, tau) = (self.n, self.tau);
         let w_s = s - skip.a;
@@ -346,8 +353,7 @@ impl Picture {
             })
             .collect();
         work += n as f64 * (ELEMENTARY + COMPLEX);
-        let (x, w) = self.right.apply(&z);
-        (x, Work(work + w.0))
+        (z, Work(work))
     }
 }
 

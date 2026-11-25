@@ -193,4 +193,50 @@ fn profile_r1_tweezer() {
     let start = Start { trajectory: 3, state: g, r: [0.05, 0.0, 0.0], kappa: [1.0, -1.0, 0.5] };
     profile_run(&model, start, 0.5, 20.0);
     profile_run(&model, start, 520.9571372219456, 20.0);
+    profile_run(&model, start, 0.0390625, 20.0);
+}
+
+#[test]
+fn every_stop_on_a_step_end_has_its_reading() {
+    // τ = 1/24 µs (no binary fraction): the stops m·2τ computed apart from the steps' accumulated time.
+    let model = model("tweezer-beam");
+    let tau = 1.0 / 24.0;
+    let stops: Vec<f64> = (1..=24).map(|m| (2 * m) as f64 / 24.0).collect();
+    let outcome = trajectory().run(&model, tau, &stops, &Reads::default());
+    assert_eq!(outcome.fate, Fate::Held);
+    let times: Vec<f64> = outcome.readings.iter().map(|r| r.t).collect();
+    assert_eq!(times, stops);
+}
+
+#[test]
+fn the_least_intensity_is_the_walked_nodes_least() {
+    let model = model("tweezer-beam");
+    let start = trajectory().start;
+    let outcome = trajectory().run(&model, 0.1, &[2.0], &Reads::default());
+    let (at_start, _) = model.scene().light().intensity_share(&start.r);
+    assert!(outcome.least_intensity > 0.0 && outcome.least_intensity <= 1.0, "{}", outcome.least_intensity);
+    // The first node is a half step from the start: the least is near the start's share or below it.
+    assert!(outcome.least_intensity <= at_start + 0.05, "{} {at_start}", outcome.least_intensity);
+}
+
+#[test]
+fn a_probe_step_is_the_run_s_first_step() {
+    let model = model("tweezer-beam");
+    let t = trajectory();
+    let p = model.retained().states.iter().position(|&s| s == t.start.state).unwrap();
+    let mut psi = vec![motion_core::C64::ZERO; model.retained().states.len()];
+    psi[p] = motion_core::C64::ONE;
+    let state = State { t: 0.0, r: t.start.r, kappa: t.start.kappa, psi, jumps: 0, log_norm: 0.0 };
+    let (length, work, power) = probe_step(&model, &state, 0.1, t.seed, t.start.trajectory, t.lattice).unwrap();
+    assert_eq!(length, 0.1);
+    assert!(work.0 > 0.0 && power >= 0.0 && power.is_finite());
+    // Bit for bit the run's first step: a one-step run from the same state (no stop, no window, as the probe).
+    let one = Trajectory { end: 0.1, ..t.clone() }.run(&model, 0.1, &[], &Reads::default());
+    assert_eq!(one.steps, 1);
+    assert_eq!(one.work, work);
+    // The same inputs, the same price.
+    assert_eq!(probe_step(&model, &state, 0.1, t.seed, t.start.trajectory, t.lattice).unwrap(), (length, work, power));
+    // The wrong P is refused.
+    let short = State { psi: vec![motion_core::C64::ONE], ..state };
+    assert!(probe_step(&model, &short, 0.1, t.seed, t.start.trajectory, t.lattice).is_err());
 }

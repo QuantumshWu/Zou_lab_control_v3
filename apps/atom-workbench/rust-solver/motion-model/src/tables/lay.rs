@@ -90,6 +90,8 @@ pub(crate) fn bounded<T: Tabled>(ctx: &Ctx<T>, a: f64, b: f64, orders: usize, m:
     let mut seg_norms = vec![0.0f64; n_seg * m];
     let mut sample_norms = vec![0.0f64; m];
     let mut fixed = Vec::with_capacity(m);
+    // ‖B − S‖₂ per segment: its columns' slopes c₁ and the block's ‖S‖₂ (the prototype's drift = ‖S‖ + max|c₁|).
+    let mut drift_of = vec![0.0f64; n_seg];
     for (i, &s) in samples.iter().enumerate() {
         let (f, w) = ctx.t.fixed_at(s, orders)?;
         work += w;
@@ -108,37 +110,37 @@ pub(crate) fn bounded<T: Tabled>(ctx: &Ctx<T>, a: f64, b: f64, orders: usize, m:
         for (k, seg) in segments.iter().enumerate() {
             let (e, hat) = &spectra[seg.block];
             let d = e.values.len();
-            // The columns' z₀(s) (mfold's `Segment::columns`): the nearest of every column.
-            let gaps: Vec<f64> = e.values.iter().map(|l| (0..seg.columns.len()).map(|c| (C64::real(seg.z(c, s)) - *l).abs()).fold(f64::INFINITY, f64::min)).collect();
-            let nearest = gaps.iter().copied().fold(f64::INFINITY, f64::min);
-            resolvent[k] = resolvent[k].max(1.0 / nearest);
-            let (mut diagonal, mut off) = (0.0f64, 0.0f64);
-            for p in 0..d {
-                for q in 0..d {
-                    let x = hat.data[p * d + q];
-                    if p == q {
-                        diagonal = diagonal.max(x.abs() / gaps[p]);
-                    } else {
-                        off += x.norm_sqr() / (gaps[p] * gaps[p]);
+            // Per column its own z₀(s) = c₀ + c₁·s: D = diag(1/(z₀ − λ)), K = D(c₁ − Ŝ) (the prototype's per column).
+            for (col, &(_, slope)) in seg.columns.iter().enumerate() {
+                let z = seg.z(col, s);
+                let gaps: Vec<f64> = e.values.iter().map(|l| (C64::real(z) - *l).abs()).collect();
+                let nearest = gaps.iter().copied().fold(f64::INFINITY, f64::min);
+                resolvent[k] = resolvent[k].max(1.0 / nearest);
+                let (mut diagonal, mut off) = (0.0f64, 0.0f64);
+                for p in 0..d {
+                    for q in 0..d {
+                        let x = hat.data[p * d + q];
+                        if p == q {
+                            diagonal = diagonal.max((C64::real(slope) - x).abs() / gaps[p]);
+                        } else {
+                            off += x.norm_sqr() / (gaps[p] * gaps[p]);
+                        }
                     }
                 }
+                moves[k] = moves[k].max(diagonal + off.sqrt());
+                work += Work((d * d) as f64 * (DIVISION + 6.0));
+                let (norm, w) = super::resolvent_norm(&blocks[seg.block], z, s)?;
+                work += w;
+                seg_norms[k * m + i] = seg_norms[k * m + i].max(norm);
+                sample_norms[i] = sample_norms[i].max(norm);
+                drift_of[k] = drift_of[k].max(slope.abs() + ctx.drift[seg.block]);
             }
-            moves[k] = moves[k].max(diagonal + off.sqrt());
-            work += Work((d * d) as f64 * (DIVISION + 6.0));
             let Some((l, u)) = ctx.t.legs(k) else { return Err(Unbounded::NoLegs) };
             let (lv, w1) = Mat::mul(l, &e.right);
             let (vu, w2) = Mat::mul(&e.left, u);
             work += w1 + w2;
             legs[k] = legs[k].max((0..lv.rows).map(|r| row_norm(&lv, r)).fold(0.0, f64::max));
             amps[k] = amps[k].max((0..vu.cols).map(|c| col_norm(&vu, c)).fold(0.0, f64::max));
-            let mut norm = 0.0_f64;
-            for c in 0..seg.columns.len() {
-                let (x, w) = super::resolvent_norm(&blocks[seg.block], seg.z(c, s), s)?;
-                work += w;
-                norm = norm.max(x);
-            }
-            seg_norms[k * m + i] = norm;
-            sample_norms[i] = sample_norms[i].max(norm);
         }
     }
     let half = 0.5 * (b - a);
@@ -146,8 +148,8 @@ pub(crate) fn bounded<T: Tabled>(ctx: &Ctx<T>, a: f64, b: f64, orders: usize, m:
     let (residual, w) = ctx.t.residual(a, b);
     work += w;
     let (mut ratio, mut most_x, mut moved, mut r_most) = (0.0f64, 0.0f64, [0.0f64; 2], 0.0f64);
-    for (k, seg) in segments.iter().enumerate() {
-        let drift = ctx.drift[seg.block];
+    for k in 0..n_seg {
+        let drift = drift_of[k];
         let mut r_p = 0.0f64;
         for i in 0..m {
             let r = seg_norms[k * m + i];
@@ -191,7 +193,7 @@ pub(crate) fn bounded<T: Tabled>(ctx: &Ctx<T>, a: f64, b: f64, orders: usize, m:
         }
         bounds.push(by_j);
     }
-    let drift = ctx.drift.iter().copied().fold(0.0, f64::max);
+    let drift = drift_of.iter().copied().fold(0.0, f64::max);
     work += Work((n_seg * orders) as f64 * 3200.0);
     Ok((Bounded { range: [a, b], samples, sample_norms, fixed, r_p: r_most, ratio, measure, moved, worst, bounds, drift }, work))
 }

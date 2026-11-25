@@ -267,3 +267,17 @@ fn tables_bernstein_holds_a_resolvent() {
         assert!(spacing(m) > 0.0);
     }
 }
+
+/// The interpolant's own slope (`chebyshev_slope`) is the derivative of its value, to rounding against a central
+/// difference on a cubic.
+#[test]
+fn tables_chebyshev_slope_is_the_derivative() {
+    let f = |s: f64| 1.0 + 2.0 * s - 3.0 * s * s + 0.5 * s * s * s;
+    let df = |s: f64| 2.0 - 6.0 * s + 1.5 * s * s;
+    let (pts, _) = motion_core::Chebyshev::points(0.2, 0.9, 6);
+    let vals: Vec<f64> = pts.iter().map(|&s| f(s)).collect();
+    let (ch, _) = motion_core::Chebyshev::fit(0.2, 0.9, &vals);
+    for s in [0.2, 0.33, 0.6, 0.9] {
+        assert!((chebyshev_slope(&ch, s) - df(s)).abs() <= 1e-12, "{s}");
+    }
+}
