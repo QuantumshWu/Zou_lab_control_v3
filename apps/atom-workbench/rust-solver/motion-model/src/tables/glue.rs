@@ -12,26 +12,25 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 /// What the model hands the purchase (crate-internal): its plan and layout, the kinematics, the beams' directions, the
-/// point maker (the fold's `Point::of`), the tweezer and the scene (the truncation and the members' spread,
-/// `inputs_at`), the account's factor. The frame's −f(θ_s) is the plan's own.
+/// point maker (the fold's `Point::of`), the account's factor; the truncation and the members' spread (`inputs_at`)
+/// are the plan's. The frame's −f(θ_s) is the plan's own.
 pub(crate) struct ModelSide<'a> {
     pub fold: &'a FoldPlan,
     pub layout: &'a Arc<NodeLayout>,
     pub kinematics: &'a Kinematics,
     pub directions: &'a [Vec3],
     pub point: &'a dyn Fn(Vec3, Vec3) -> Point,
-    pub tweezer: &'a crate::fold::Tweezer,
-    pub scene: &'a motion_atom::Scene,
     pub factor: &'a dyn Fn([f64; 2]) -> f64,
     /// The split, where the model splits (D12 then `split_into_flat` in place of the decay).
     pub split: Option<&'a crate::split::Split>,
 }
 
-/// A node's extra inputs at a point (spec 12 §5.2, §5.10): the tweezer's truncation after the point's terms, absolute
-/// (`Tweezer::truncation`'s [Δ_T, Δ_Λ] as they come), and the members' spread X,
-/// the largest over the jump elements (`FoldPlan::member_spread`).
+/// A node's extra inputs at a point (spec 12 §5.2, §5.10): the tweezer's truncation, absolute [Δ_T, Δ_Λ], by
+/// `truncation_of` on the sizes and coefficients the plan's atoms hold (as the point fold reads it), and the members'
+/// spread X, the largest over the jump elements (`FoldPlan::member_spread`).
 pub(crate) fn inputs_at(side: &ModelSide, point: &Point) -> ([f64; 2], f64) {
-    let (_, truncation) = side.tweezer.truncation(point.tweezer_terms as usize, point.tweezer_delta);
+    let atoms = &side.fold.atoms;
+    let (_, truncation) = crate::fold::truncation_of(&atoms.power_sizes, &atoms.power_coefficients, atoms.radius, atoms.recoil, atoms.terms, point.tweezer_delta);
     let spread = (0..side.fold.jump_elements.len()).map(|e| side.fold.member_spread(e, &point.kappa)).fold(0.0, f64::max);
     (truncation, spread)
 }
