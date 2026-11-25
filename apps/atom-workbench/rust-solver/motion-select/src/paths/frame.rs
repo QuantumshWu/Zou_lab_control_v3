@@ -7,7 +7,7 @@ use super::lab::{self, Lab};
 use super::parts::{sub, sum, take};
 use motion_atom::GROUND;
 use motion_core::{Mat, Vec3, Work, C64};
-use motion_model::riccati::{self, Fold, Sector};
+use motion_model::riccati::{self, Fold, FoldErrors, Sector};
 use motion_model::{decompose, refine_ground, Model, Node};
 
 /// The readings' functionals at a node (d each, place order).
@@ -35,8 +35,9 @@ pub(crate) struct Base {
     pub sector: Sector,
     pub lab: Lab,
     pub functionals: Functionals,
-    /// L̂̇ = ∂ₜL̂ + v·∇L̂ (d × d).
-    pub l_dot: Mat,
+    /// L̂̇ = ∂ₜL̂ + v·∇L̂ (d × d): needed to make the slow block, and by the whole sector's cells; dropped by `slim`
+    /// once the node's slow block stands (a d × d per node is what the walk must not hold, spec §9).
+    pub l_dot: Option<Mat>,
     /// The ground-like pairs sorted by |μ| ascending, and their |μ|.
     pub order: Vec<usize>,
     pub moduli: Vec<f64>,
@@ -45,12 +46,23 @@ pub(crate) struct Base {
     pub gap: f64,
 }
 
+/// What the walk reads of a node's exact fold: X, Y, Λ and the errors; the whole `Fold` (its fast block Λ_F,
+/// q × q, and the map's factors) only until the node's solves are done (`slim`).
+#[derive(Clone, Debug)]
+pub(crate) struct Folded {
+    pub x: Mat,
+    pub y: Mat,
+    pub lambda: Mat,
+    pub errors: FoldErrors,
+    pub full: Option<Fold>,
+}
+
 /// The slow block of a node on its P (spec §3, §7).
 #[derive(Clone, Debug)]
 pub(crate) struct Slow {
     pub p: Vec<usize>,
     pub q: Vec<usize>,
-    pub fold: Fold,
+    pub fold: Folded,
     /// L_PQ (s × q).
     pub l_pq: Mat,
     /// Ẋ (q × s), X¹ = 𝒮⁻¹(Ẋ) (q × s), and from the neighbours Ẍ and Z² (q × s).
@@ -144,7 +156,7 @@ pub(crate) fn base_of(
     let floor = order.iter().filter(|&&i| pairs[i].0 == pairs[i].1).count();
     let gap = (0..sector.dimension).filter(|&i| !sector.ground_like[i]).map(|i| abs[i]).fold(f64::INFINITY, f64::min);
     let functionals = Functionals { trace, rows, force, diffusion, ground };
-    Ok((Base { t, r, kappa, v, sector, lab, functionals, l_dot, order, moduli, floor, gap }, work))
+    Ok((Base { t, r, kappa, v, sector, lab, functionals, l_dot: Some(l_dot), order, moduli, floor, gap }, work))
 }
 
 /// The slow block of a base on the first k ground-like pairs by |μ| (spec §3, §5, §7.1): the fold, Ẋ = −𝒮⁻¹Ric(L̇),
@@ -167,7 +179,7 @@ pub(crate) fn slow(base: &Base, k: usize) -> (Option<Slow>, Work) {
     let (l_pq, w) = Mat::mul(&sub(&sector.b, &p, &all_r), &sub(&sector.c, &all_r, &q));
     work += w;
     // Ric(L̇) = L̇_QP + L̇_QQ·X − X·L̇_PP − X·L̇_PQ·X.
-    let ld = &base.l_dot;
+    let Some(ld) = base.l_dot.as_ref() else { return (None, work) };
     let l_qp = sub(ld, &q, &p);
     let (qq_x, w1) = Mat::mul(&sub(ld, &q, &q), &fold.x);
     let (x_pp, w2) = Mat::mul(&fold.x, &sub(ld, &p, &p));
@@ -204,6 +216,7 @@ pub(crate) fn slow(base: &Base, k: usize) -> (Option<Slow>, Work) {
     work += w1 + w2;
     let lambda_dot = sum(&sum(&sub(ld, &p, &p), &a), &b);
     let solve_error = fold.errors.solves;
+    let fold = Folded { x: fold.x.clone(), y: fold.y.clone(), lambda: fold.lambda.clone(), errors: fold.errors, full: Some(fold) };
     let slow = Slow { p, q, fold, l_pq, x_dot, x1, x_ddot: None, z2: None, lambda_lag, lambda_dot, solve_error };
     (Some(slow), work)
 }
@@ -303,11 +316,15 @@ pub(crate) fn neighbours(frames: &mut [Frame], i: usize) -> Work {
     work += w1 + w2;
     let scale = frobenius(&z1_dot) + frobenius(&b);
     let rhs = sum(&z1_dot, &b);
-    let z2 = match riccati::solve_s(&si.fold, &rhs) {
+    let Some(full) = si.fold.full.as_ref() else { return work };
+    let z2 = match riccati::solve_s(full, &rhs) {
         Ok((z2, e, w)) => {
             work += w;
             if let Some(s) = frames[i].slow.as_mut() {
-                s.fold.read_separation(&e, scale);
+                if let Some(full) = s.fold.full.as_mut() {
+                    full.read_separation(&e, scale);
+                    s.fold.errors = full.errors;
+                }
                 s.solve_error = s.fold.errors.solves;
             }
             Some(z2)
@@ -323,4 +340,63 @@ pub(crate) fn neighbours(frames: &mut [Frame], i: usize) -> Work {
         s.z2 = z2;
     }
     work
+}
+
+/// A frame as the walk keeps it (spec §9: the walk needs a node's slow block, its readings and its basis, not the
+/// matrices it was made of): on a separated node the d × d L̂̇, the whole `Fold` (Λ_F and the map's factors), L_PQ and
+/// the refill's factors B, C are dropped; the whole sector's node keeps them for its cells. `keep_ground`: the ground
+/// block's functionals stay (the start's node). Work: none.
+pub(crate) fn slim(frame: &mut Frame, keep_ground: bool) {
+    if let Some(s) = frame.slow.as_mut() {
+        s.fold.full = None;
+        s.l_pq = Mat::default();
+        frame.base.l_dot = None;
+        frame.base.sector.b = Mat::default();
+        frame.base.sector.c = Mat::default();
+    }
+    if !keep_ground {
+        frame.base.functionals.ground = Vec::new();
+    }
+}
+
+/// The frames of one model on a path's nodes at the slow set of k ground-like pairs (or all on the whole sector),
+/// made one node after the other: node i's Ẍ and Z² read once node i + 1 stands, then node i slimmed (`slim`), so
+/// at most two nodes hold their whole folds and L̂̇ at once (spec §7.2–§7.3, §9). The first separated node keeps its
+/// ground functionals (the start, §10). Work: the nodes', the folds', the solves' and the transfers', counted.
+pub(crate) fn frames(
+    nodes: &[(f64, Vec3, Vec3)],
+    make: &dyn Fn(f64, Vec3, Vec3) -> Result<(Base, Work), String>,
+    k: usize,
+    whole: bool,
+) -> Result<(Vec<Frame>, Work), String> {
+    let mut work = Work::default();
+    let mut out: Vec<Frame> = Vec::with_capacity(nodes.len());
+    let mut start_seen = false;
+    let finish = |out: &mut Vec<Frame>, i: usize, work: &mut Work, start_seen: &mut bool| {
+        *work += neighbours(out, i);
+        let keep = !*start_seen && (out[i].slow.is_some() || whole);
+        *start_seen |= keep;
+        slim(&mut out[i], keep || (!*start_seen));
+    };
+    for &(t, r, kappa) in nodes {
+        let (b, w) = make(t, r, kappa)?;
+        work += w;
+        let s = if whole {
+            None
+        } else {
+            let (s, w) = slow(&b, k);
+            work += w;
+            s
+        };
+        out.push(Frame { base: b, slow: s });
+        let n = out.len();
+        if n >= 2 {
+            finish(&mut out, n - 2, &mut work, &mut start_seen);
+        }
+    }
+    let n = out.len();
+    if n >= 1 {
+        finish(&mut out, n - 1, &mut work, &mut start_seen);
+    }
+    Ok((out, work))
 }

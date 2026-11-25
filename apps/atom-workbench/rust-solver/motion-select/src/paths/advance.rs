@@ -141,7 +141,7 @@ fn generator(f: &Frame) -> (Mat, Mat, Work) {
             for (i, m) in sector.mu.iter().enumerate() {
                 l[(i, i)] += *m;
             }
-            (l, f.base.l_dot.clone(), w)
+            (l, f.base.l_dot.clone().expect("a whole-sector node keeps its L̂̇"), w)
         }
     }
 }
