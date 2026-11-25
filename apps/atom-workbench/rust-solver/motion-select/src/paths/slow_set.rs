@@ -105,8 +105,18 @@ pub(crate) fn usable(paths: &Paths, path: &Path, s: &Scanned) -> Option<Option<u
     None
 }
 
+/// Whether a variant's rows left the densities on the path (a window row outside [0, 1] by more than the share and
+/// the window's lattice rounding): h is halved (spec 16 §11, the coordinator's rulings of 2026-11-25; the node
+/// spacing's own accounts are the probe's, `paths::probe`). Work: none counted.
+pub(crate) fn coarse(paths: &Paths, path: &Path, s: &Scanned) -> bool {
+    paths.windows.iter().any(|&win| {
+        let round = window_round(&[&s.reads[N], &s.reads[A], &s.reads[V]], path.start, win);
+        (0..VARIANTS).any(|v| window_rows(&s.reads[v], path.start, win).is_some_and(|z| z.iter().any(|&x| x < -(share() + round) || x > 1.0 + share() + round)))
+    })
+}
+
 use super::scan::{Check, Scanned};
-use super::site::{A, N, V};
+use super::site::{A, N, V, VARIANTS};
 use super::{inside, row_gap, share, window_round, window_rows, Path, Paths};
 
 #[cfg(test)]

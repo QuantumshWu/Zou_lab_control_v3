@@ -49,6 +49,7 @@ pub fn recheck(choice: &Choice, pilot_walks: &[(Trajectory, Outcome)], walks: &d
         return Ok((not_done(Judgement::Complete), Work::default()));
     }
     let drawn = crate::select::draw(pilot_walks, &ctx.chosen, walks, ctx.n, ctx.length, ctx.run, ctx.memory)?;
+    let drawn = crate::select::at_spacing(&drawn, pilot_walks, walks, ctx.spacing, ctx.substeps)?;
     let (accounts, work) = paths::run(&drawn, &[&ctx.reference, &ctx.chosen])?;
     // e_path now by x_P: P's own terms (spec §6).
     let of_p = of_model(&accounts, &ctx.atom, 1, &ctx.times, &ctx.floors);

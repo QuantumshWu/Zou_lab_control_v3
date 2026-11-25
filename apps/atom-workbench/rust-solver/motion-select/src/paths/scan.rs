@@ -1,7 +1,10 @@
 //! One forward scan of one model along one path (spec `16_refold_paths.md` §9.2 P1, §9.4–§9.9): every variant at
-//! once; the nodes made in blocks of B = 2 × the pool's threads, in parallel within a block and taken in node order
-//! (bit-for-bit, whatever the threads); a node's Rates kept with it until the next block's Site needs it; a Site let
-//! go once the slowest variant has passed it, so at most 4 + 1 + B are held (§9.7).
+//! once; the nodes made in blocks of B = 2 × the pool's threads and taken in node order; a node's Rates kept with it
+//! until the next block's Site needs it; a Site let go once the slowest variant has passed it, so at most 4 + 1 + B are
+//! held (§9.7). One layer of parallelism only, between the paths (`walk_model`): with the blocks in parallel too the
+//! pool was oversubscribed (PGC3D, 2026-11-25: a slow Site 0.70 s of thread time with both layers, 0.115 s serial;
+//! in 150 s the paths alone reached h = 2.5 µs at 0.093 s a Site, the blocks alone h = 5 µs at 0.13 s), the
+//! coordinator's ruling: the one layer of least total time.
 //!
 //! Each variant v is advanced from node to node by its cell (§9.5): from its node to the boundary half way to the
 //! next visited node, handed over there (§9.6), on by the next node's cell to it, read there (§9.9). The value variant
@@ -12,7 +15,7 @@
 use super::hand::{full, matrix, Transfer};
 use super::read::{reading, rows_of, Read};
 use super::record::{record, Record};
-use super::site::{order_of, stride, substeps, Kind, Making, Site, V, VARIANTS};
+use super::site::{order_of, stride, substeps, Kind, Making, Site, A, N, V, VARIANTS};
 use motion_model::riccati::Rates;
 use motion_model::NodeRef;
 use super::start::{enter, Target};
@@ -20,7 +23,6 @@ use super::{Path, Paths};
 use crate::landing::Landing;
 use motion_core::{Mat, Vec3, Work, C64};
 use motion_model::Model;
-use rayon::prelude::*;
 use std::collections::BTreeMap;
 
 /// Where the variants begin: the scout's ground block at the path's first separated node, or a rescan's entry (per
@@ -88,12 +90,12 @@ struct Walker {
 }
 
 /// The scan of `model` along `path` from node `from` on, with the slow set of `k` ground-like pairs (all the sector
-/// where `whole`); `landing` the nodes marked for the dual; `bridge` a rescan's old (k, whole), its node before the
+/// where `whole`), V's sub-steps `base` a half cell; `landing` the nodes marked for the dual; `bridge` a rescan's old (k, whole), its node before the
 /// entry made again with them for the bridge. Where a node does not separate and P `can_grow`, the scan ends before
 /// it (its check kept false: P grows from its window's entry, §4.5, §9.10). Err where a node cannot be made, or where
 /// no node separates and P cannot grow. Work: every node's, cell's, hand-over's and reading's, counted.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k: usize, whole: bool, can_grow: bool, from: usize, begin: Begin, landing: &[usize], bridge: Option<(usize, bool)>) -> Result<Scanned, String> {
+pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k: usize, whole: bool, can_grow: bool, base: usize, from: usize, begin: Begin, landing: &[usize], bridge: Option<(usize, bool)>) -> Result<Scanned, String> {
     let nodes = &path.nodes;
     let path_end = nodes.len().checked_sub(1).ok_or("a path without nodes")?;
     // The scan's last node: the path's, or the one before a node that failed its check while P can grow.
@@ -163,7 +165,7 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
             let upto = (made + block).min(last + 1);
             let need: Vec<usize> = (made.saturating_sub(1)..=upto.min(last)).filter(|i| !made_nodes.contains_key(i)).collect();
             let built: Vec<Result<((NodeRef, Rates), Work), String>> = need
-                .par_iter()
+                .iter()
                 .map(|&i| {
                     let (t, r, kappa) = nodes[i];
                     let node = model.point_node(r, kappa, t, super::site::READ)?;
@@ -180,7 +182,7 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
             }
             let range: Vec<usize> = (made..upto).collect();
             let made_sites: Vec<Result<(Option<Site>, Work), String>> = range
-                .par_iter()
+                .iter()
                 .map(|&i| {
                     let (node, at) = &made_nodes[&i];
                     let lo = if i > 0 { made_nodes.get(&(i - 1)).map(|x| &x.1) } else { None };
@@ -226,7 +228,7 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
                 work += w;
                 let (hand, w) = matrix(&t, &b, z.as_ref());
                 work += w;
-                let (u_in, w) = cell(sb, 0).map(-delta, 0.0, substeps(V));
+                let (u_in, _, w) = cell(sb, 0).map(-delta, 0.0, substeps(V, base))?;
                 work += w;
                 out.bridge = Some((hand, u_in));
             }
@@ -304,7 +306,7 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
                 if next >= made {
                     break;
                 }
-                let (x, round, w) = advance(&sites, &mut out, v, ws[v].at, next, &ws[v].x)?;
+                let (x, round, w) = advance(&sites, &mut out, v, ws[v].at, next, &ws[v].x, base)?;
                 work += w;
                 ws[v].at = next;
                 ws[v].x = x;
@@ -336,11 +338,11 @@ fn arrive_all(out: &mut Scanned, sites: &BTreeMap<usize, Site>, ws: &mut [Walker
 
 /// Variant v from node a to node b: a's cell to the boundary, the hand-over, b's cell to b (§9.5, §9.6); V's maps
 /// recorded. Work: counted.
-fn advance(sites: &BTreeMap<usize, Site>, out: &mut Scanned, v: usize, a: usize, b: usize, x: &[C64]) -> Result<(Vec<C64>, f64, Work), String> {
+fn advance(sites: &BTreeMap<usize, Site>, out: &mut Scanned, v: usize, a: usize, b: usize, x: &[C64], base: usize) -> Result<(Vec<C64>, f64, Work), String> {
     let mut work = Work::default();
     let (sa, sb) = (&sites[&a], &sites[&b]);
     let delta = 0.5 * (sb.t - sa.t);
-    let (o, n_sub) = (order_of(v), substeps(v));
+    let (o, n_sub) = (order_of(v), substeps(v, base));
     let cell_a = cell(sa, o);
     let cell_b = cell(sb, o);
     let z = match &sa.kind {
@@ -349,12 +351,12 @@ fn advance(sites: &BTreeMap<usize, Site>, out: &mut Scanned, v: usize, a: usize,
     };
     let (t, w) = Transfer::of(sa, sb)?;
     work += w;
-    let round = cell_a.rounding(0.0, delta) + cell_b.rounding(-delta, 0.0);
     if v == V {
-        let (u_out, w1) = cell_a.map(0.0, delta, n_sub);
+        let (u_out, r1, w1) = cell_a.map(0.0, delta, n_sub)?;
         let (hand, w2) = matrix(&t, sa, z.as_ref());
-        let (u_in, w3) = cell_b.map(-delta, 0.0, n_sub);
+        let (u_in, r2, w3) = cell_b.map(-delta, 0.0, n_sub)?;
         work += w1 + w2 + w3;
+        let round = r1 + r2;
         let (x1, w1) = u_out.apply(x);
         let (x2, w2) = hand.apply(&x1);
         let (x3, w3) = u_in.apply(&x2);
@@ -366,12 +368,12 @@ fn advance(sites: &BTreeMap<usize, Site>, out: &mut Scanned, v: usize, a: usize,
         out.pending_in = Some((b, u_in));
         return Ok((x3, round, work));
     }
-    let (x1, _, w1) = cell_a.advance(x, 0.0, delta, n_sub);
+    let (x1, r1, w1) = cell_a.advance(x, 0.0, delta, n_sub)?;
     let (wf, w2) = full(sa, &x1, z.as_ref());
     let (x2, w3) = t.apply(&wf);
-    let (x3, _, w4) = cell_b.advance(&x2, -delta, 0.0, n_sub);
+    let (x3, r2, w4) = cell_b.advance(&x2, -delta, 0.0, n_sub)?;
     work += w1 + w2 + w3 + w4;
-    Ok((x3, round, work))
+    Ok((x3, r1 + r2, work))
 }
 
 /// A site's cell for the lift order o (the whole sector's one cell for every variant).
@@ -394,7 +396,7 @@ fn arrive(out: &mut Scanned, sites: &BTreeMap<usize, Site>, v: usize, i: usize, 
     };
     let (w, wk) = full(site, x, z.as_ref());
     work += wk;
-    let (mut read, wk) = reading(site, &w, v == V);
+    let (mut read, wk) = reading(site, &w, v != A && v != N);
     read.round = round;
     work += wk;
     // The window entries: the first separated node of each window the variant reads.

@@ -16,7 +16,7 @@ fn window_means_take_the_nodes_inside() {
     let read = |t: f64, v: f64| {
         (
             0usize,
-            Read { t, rows: vec![v], force: [0.0; 3], diffusion: [0.0; 3], rho: Mat::zeros(1, 1), populations: [0.0; motion_atom::GROUND], trace: 1.0, round: 0.0 },
+            Read { t, rows: vec![v], force: [0.0; 3], diffusion: [0.0; 3], rho: Mat::zeros(1, 1), populations: [0.0; motion_atom::GROUND], trace: 1.0, rate: 0.0, round: 0.0 },
         )
     };
     let reads = vec![read(10.0, 1.0), read(11.0, 3.0), read(12.0, 100.0)];
@@ -81,9 +81,9 @@ fn the_value_variant_on_a_static_path_follows_the_exact_flow() {
     let h = 0.5;
     let cell = &sl.cells[0];
     for k in 1..=8 {
-        let (u_out, _) = cell.map(0.0, 0.5 * h, 1);
+        let (u_out, _, _) = cell.map(0.0, 0.5 * h, 1).unwrap();
         let (hand_m, _) = hand::matrix(&t, &s, Some(&sl.lift(site::V, 0.5 * h, &mut Work::default())));
-        let (u_in, _) = cell.map(-0.5 * h, 0.0, 1);
+        let (u_in, _, _) = cell.map(-0.5 * h, 0.0, 1).unwrap();
         x = u_in.apply(&hand_m.apply(&u_out.apply(&x).0).0).0;
         let (got, _) = full(&s, &x, Some(&sl.lift(site::V, 0.0, &mut Work::default())));
         let (u, _) = expm_eig(&e, h * k as f64);

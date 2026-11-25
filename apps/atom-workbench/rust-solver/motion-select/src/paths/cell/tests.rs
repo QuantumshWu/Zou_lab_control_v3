@@ -65,7 +65,7 @@ fn a_frozen_cell_is_exact() {
     let g = Mat { rows: 2, cols: 2, data: vec![C64::new(-1.0, 0.5), C64::new(0.3, 0.0), C64::new(0.2, 0.1), C64::new(-0.4, -2.0)] };
     let zero = Mat::zeros(2, 2);
     let (c, _) = cells(&g, &zero, &zero).unwrap();
-    let (u, _) = c.map(-0.35, 0.35, 3);
+    let (u, _, _) = c.map(-0.35, 0.35, 3).unwrap();
     let (e, _) = motion_core::eig(&g).unwrap();
     let (want, _) = expm_eig(&e, 0.7);
     for (a, b) in u.data.iter().zip(&want.data) {
@@ -92,19 +92,20 @@ fn exact(g: [&Mat; 3], a: f64, b: f64) -> Mat {
 
 #[test]
 fn the_sub_steps_converge_to_the_exact_cell() {
-    // About the node G(δ) = G₀ + δG₁ + ½δ²G₂, one half cell from the node: the sub-steps' Magnus first term on the
-    // node's one decomposition converges to the exact propagator.
+    // About the node G(δ) = G₀ + δG₁ + ½δ²G₂, one half cell from the node: the sub-steps' Magnus first term, each on
+    // its own middle's decomposition, converges to the exact propagator.
     let g0 = mat2([-1.0, 0.5, 0.5, -2.0]);
     let g1 = mat2([0.0, 0.8, -0.8, 0.3]);
     let g2 = mat2([0.5, 0.0, 0.2, -0.4]);
     let (c, _) = cells(&g0, &g1, &g2).unwrap();
     let want = exact([&g0, &g1, &g2], 0.0, 0.5);
     let err = |m: usize| {
-        let (u, _) = c.map(0.0, 0.5, m);
+        let (u, _, _) = c.map(0.0, 0.5, m).unwrap();
         u.data.iter().zip(&want.data).map(|(a, b)| (*a - *b).abs()).fold(0.0, f64::max)
     };
-    let (e4, e8, e64) = (err(4), err(8), err(64));
-    assert!(e8 < e4 / 1.8 && e64 < e8 / 6.0, "{e4} {e8} {e64}");
+    // Each sub-step frozen at its own middle: second order in the sub-steps.
+    let (e4, e8, e16) = (err(4), err(8), err(16));
+    assert!(e8 < e4 / 3.0 && e16 < e8 / 3.0, "{e4} {e8} {e16}");
 }
 
 #[test]
@@ -114,7 +115,7 @@ fn a_stiff_cell_stays_bounded() {
     let gd = Mat { rows: 2, cols: 2, data: vec![C64::new(0.0, 0.1), C64::new(0.2, 0.0), C64::new(0.4, 0.0), C64::new(1.0, 0.0)] };
     let (c, _) = cells(&g, &gd, &Mat::zeros(2, 2)).unwrap();
     for m in [1, 2, 16] {
-        let (u, _) = c.map(0.0, 1.0, m);
+        let (u, _, _) = c.map(0.0, 1.0, m).unwrap();
         assert!(u.data.iter().all(|x| x.re.is_finite() && x.im.is_finite() && x.abs() < 10.0), "{u:?}");
     }
 }

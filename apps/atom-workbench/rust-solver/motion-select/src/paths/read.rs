@@ -20,6 +20,8 @@ pub(crate) struct Read {
     pub populations: [f64; GROUND],
     /// The state's trace before the normalization.
     pub trace: f64,
+    /// The photon rate tr(Γρ) (1/µs).
+    pub rate: f64,
     /// The variant's accumulated lattice rounding to here, relative (the cells' estimates summed, spec §9.5): the
     /// floor below which §7.4's q̂ is not read.
     pub round: f64,
@@ -80,6 +82,7 @@ pub(crate) fn reading(site: &Site, w: &[C64], temperature: bool) -> (Read, Work)
         *work += Work(COMPLEX * (o.rows * o.cols) as f64);
         s.re
     };
+    let rate = read(&lab.decay, &mut work);
     let (mut force, mut diffusion) = ([0.0; 3], [0.0; 3]);
     if let (true, Some(f), Some(d)) = (temperature, &lab.force, &lab.diffusion) {
         force = [0, 1, 2].map(|a| read(&f[a], &mut work));
@@ -91,5 +94,5 @@ pub(crate) fn reading(site: &Site, w: &[C64], temperature: bool) -> (Read, Work)
     for (i, p) in populations.iter_mut().enumerate().take(g) {
         *p = rho[(i, i)].re / total;
     }
-    (Read { t: site.t, rows, force, diffusion, rho, populations, trace: tr, round: 0.0 }, work)
+    (Read { t: site.t, rows, force, diffusion, rho, populations, trace: tr, rate, round: 0.0 }, work)
 }
