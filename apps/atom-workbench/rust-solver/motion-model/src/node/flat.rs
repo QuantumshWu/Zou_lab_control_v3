@@ -156,6 +156,9 @@ pub struct Node {
     pub(crate) probes_made: bool,
     /// The decay's row lists (`finish_decay`): per row its first entry of the right component, per entry the next.
     rows: Vec<u32>,
+    /// The probes' sums per cell while the decay pass runs, the fifteen parts side by side ([force 3 | emission 6 |
+    /// gradient 6]): one cell's parts in four cache lines, laid out into `probes` at the pass's end.
+    probe_sums: Vec<[C64; 15]>,
 }
 
 impl Node {
@@ -177,6 +180,7 @@ impl Node {
             probes: Probes::default(),
             probes_made: false,
             rows: Vec::new(),
+            probe_sums: Vec::new(),
         }
     }
 
@@ -245,6 +249,61 @@ impl Node {
         let range = c.start as usize..c.end as usize;
         (c, &self.jump[range.clone()], &self.jump_grad[range])
     }
+    /// The channels' absorbed-recoil second moment on a state, Re⟨x|Σ_k e_k·gradient[ab]_k|x⟩/‖x‖² (`Probes::gradient`
+    /// composed at the slots' phases `phases` and read on x), without the probes: per component its ∂_aℓ·x (n per
+    /// axis), then per decay pair with a slot ¼Σ_b (conj(∂_aℓ_l x)_b (∂_bℓ_r x)_b + conj(∂_bℓ_l x)_b (∂_aℓ_r x)_b) at
+    /// its slot's phase -- the probes' sum in another order (equal to rounding). The node need not be made with the
+    /// probes. Work: per entry 3 `COMPLEX`, per pair 18n `COMPLEX`.
+    pub fn gradient_moment(&self, phases: &[C64], x: &[C64]) -> ([[f64; 3]; 3], Work) {
+        let n = self.layout.n;
+        let norm: f64 = x.iter().map(|c| c.norm_sqr()).sum();
+        // Per component (in the classes' order) its ∂_aℓ·x, [component][axis][row] in one buffer.
+        let comps: usize = self.layout.classes.iter().map(|c| c.components.len()).sum();
+        let mut u = vec![C64::ZERO; comps * 3 * n];
+        let mut first = Vec::with_capacity(self.layout.classes.len());
+        let (mut at, mut entries) = (0usize, 0usize);
+        for class in &self.layout.classes {
+            first.push(at);
+            for c in &class.components {
+                let v = &mut u[at * 3 * n..(at + 1) * 3 * n];
+                for (e, &(b, a)) in c.entries.iter().enumerate() {
+                    let (g, xa) = (self.jump_grad[c.start as usize + e], x[a as usize]);
+                    for i in 0..3 {
+                        v[i * n + b as usize] += g[i] * xa;
+                    }
+                }
+                entries += c.entries.len();
+                at += 1;
+            }
+        }
+        let mut m = [[C64::ZERO; 3]; 3];
+        let mut pairs = 0usize;
+        for pair in &self.layout.decay_pairs {
+            let Some(slot) = pair.slot else { continue };
+            let (li, ri) = (first[pair.left.0 as usize] + pair.left.1 as usize, first[pair.right.0 as usize] + pair.right.1 as usize);
+            let (l, r) = (&u[li * 3 * n..(li + 1) * 3 * n], &u[ri * 3 * n..(ri + 1) * 3 * n]);
+            let ph = phases[slot as usize];
+            for a in 0..3 {
+                for b in a..3 {
+                    let (la, lb, ra, rb) = (&l[a * n..(a + 1) * n], &l[b * n..(b + 1) * n], &r[a * n..(a + 1) * n], &r[b * n..(b + 1) * n]);
+                    let mut sum = C64::ZERO;
+                    for row in 0..n {
+                        sum += la[row].conj() * rb[row] + lb[row].conj() * ra[row];
+                    }
+                    m[a][b] += ph * sum * 0.25;
+                }
+            }
+            pairs += 1;
+        }
+        let mut out = [[0.0; 3]; 3];
+        for a in 0..3 {
+            for b in a..3 {
+                out[a][b] = m[a][b].re / norm;
+                out[b][a] = out[a][b];
+            }
+        }
+        (out, Work(COMPLEX * (3 * entries + 18 * n * pairs) as f64))
+    }
     /// The lift (n_Q × n row-major) and its three gradients, none unless the node was made with the lift.
     pub fn lift(&self) -> Option<(&[C64], [&[C64]; 3])> {
         if self.lift.is_empty() {
@@ -307,6 +366,11 @@ impl Node {
         let mut count = 0usize;
         const END: u32 = u32::MAX;
         let mut rows = std::mem::take(&mut self.rows);
+        let mut sums = std::mem::take(&mut self.probe_sums);
+        if probes {
+            sums.clear();
+            sums.resize(self.decay.len(), [C64::ZERO; 15]);
+        }
         for pair in &layout.decay_pairs {
             let Some(slot) = pair.slot else { continue };
             let class = &layout.classes[pair.left.0 as usize];
@@ -314,6 +378,13 @@ impl Node {
             let r = &layout.classes[pair.right.0 as usize].components[pair.right.1 as usize];
             let base = slot as usize * n * n;
             let k2 = class.class.wave_number * class.class.wave_number;
+            // The emission's six coefficients ½k²⟨n_a n_b⟩ of the pair's axis, once a pair.
+            let emitted: [f64; 6] = if probes {
+                let pattern = &layout.patterns[l.axis as usize];
+                std::array::from_fn(|k| 0.5 * k2 * pattern[PAIRS[k].0][PAIRS[k].1])
+            } else {
+                [0.0; 6]
+            };
             // The right component's entries by row, each row's in their own order: [head per row | next per entry].
             rows.clear();
             rows.resize(n + r.entries.len(), END);
@@ -334,14 +405,18 @@ impl Node {
                     self.decay[at] += xy;
                     count += 1;
                     if probes {
-                        let pattern = &layout.patterns[l.axis as usize];
+                        let xc = x.conj();
+                        let gxc = [gx[0].conj(), gx[1].conj(), gx[2].conj()];
+                        let cell = &mut sums[at];
                         for a in 0..3 {
                             // L†∂L − ∂L†L; the force's −(i/2)(…) after the loop.
-                            self.probes.force[a][at] += x.conj() * gy[a] - gx[a].conj() * y;
+                            cell[a] += xc * gy[a] - gxc[a] * y;
                         }
+                        // ∂_aL†∂_bL once for each (a, b).
+                        let p: [[C64; 3]; 3] = std::array::from_fn(|a| std::array::from_fn(|b| gxc[a] * gy[b]));
                         for (k, &(a, b)) in PAIRS.iter().enumerate() {
-                            self.probes.emission[k][at] += xy * (0.5 * k2 * pattern[a][b]);
-                            self.probes.gradient[k][at] += (gx[a].conj() * gy[b] + gx[b].conj() * gy[a]) * 0.25;
+                            cell[3 + k] += xy * emitted[k];
+                            cell[9 + k] += (p[a][b] + p[b][a]) * 0.25;
                         }
                         count += 24;
                     }
@@ -352,17 +427,19 @@ impl Node {
         if probes {
             let slots = self.slots();
             let half_i = C64::new(0.0, 0.5);
-            for a in 0..3 {
-                for slot in 0..slots {
-                    let g = ((1 + a) * slots + slot) * n * n;
-                    for k in 0..n * n {
-                        let at = slot * n * n + k;
-                        self.probes.force[a][at] = -self.elements[g + k] - half_i * self.probes.force[a][at];
-                    }
+            let sn2 = slots * n * n;
+            for (at, cell) in sums.iter().enumerate() {
+                for a in 0..3 {
+                    self.probes.force[a][at] = -self.elements[(1 + a) * sn2 + at] - half_i * cell[a];
+                }
+                for k in 0..6 {
+                    self.probes.emission[k][at] = cell[3 + k];
+                    self.probes.gradient[k][at] = cell[9 + k];
                 }
             }
-            count += 3 * slots * n * n;
+            count += 3 * sn2;
         }
+        self.probe_sums = sums;
         let half_i = C64::new(0.0, 0.5);
         let slots = self.slots();
         for slot in 0..slots {
