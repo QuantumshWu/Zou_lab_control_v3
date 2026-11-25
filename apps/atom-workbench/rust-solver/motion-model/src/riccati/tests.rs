@@ -5,7 +5,7 @@
 //! Liouvillian built here independently of the fold.
 
 use super::*;
-use crate::blocks::{decompose, ground_locals, refine_ground, BlockEig};
+use crate::blocks::{decompose, ground_locals, refine_ground};
 use crate::node::{Channel, ChannelPart, Node};
 use motion_core::{eig, Mat, C64};
 
@@ -112,9 +112,36 @@ fn in_sector(s: &Sector, draw: &mut Draw) -> Mat {
     Mat { rows: m.rows, cols: m.cols, data: m.data.iter().zip(&a.data).map(|(x, y)| (*x + *y).scale(0.5)).collect() }
 }
 
+/// B (d × r) dense, from the Kronecker form: B_(ab),(ij) = W_ai·W_bj*.
+fn b_dense(s: &Sector) -> Mat {
+    let basis = &s.basis;
+    let mut b = Mat::zeros(s.dimension, basis.ground.len());
+    for (place, &(x, y)) in basis.pairs.iter().enumerate() {
+        for (gi, &fg) in basis.ground.iter().enumerate() {
+            let (i, j) = (fg / basis.g, fg % basis.g);
+            b[(place, gi)] = basis.w[(x, i)] * basis.w[(y, j)].conj();
+        }
+    }
+    b
+}
+
+/// The fold and its dual.
+fn folded(s: &Sector, p: &[usize]) -> (Fold, Dual) {
+    let (f, work) = fold_slow(s, p).unwrap();
+    assert!(work.0 > 0.0);
+    let (du, work) = dual(&f).unwrap();
+    assert!(work.0 > 0.0);
+    (f, du)
+}
+
+/// The map's booked error: |D_k|/(1 − max(c, MAP_AGAIN)), |D_k| = ‖ΔX̃‖/‖X̃‖ (spec 16 §3.2, §7.4).
+fn map_error(f: &Fold) -> f64 {
+    frobenius(&f.dx.data) / frobenius(&f.x.data) / (1.0 - f.c.max(MAP_AGAIN))
+}
+
 /// L̂ = diag(μ) + B·C, dense.
 fn dense(s: &Sector) -> Mat {
-    let (mut l, _) = Mat::mul(&s.b, &s.c);
+    let (mut l, _) = Mat::mul(&b_dense(s), &s.c);
     for (k, m) in s.mu.iter().enumerate() {
         l[(k, k)] = l[(k, k)] + *m;
     }
@@ -150,7 +177,7 @@ fn sector_is_the_liouvillian_in_the_dressed_basis() {
     // The closure of the ground blocks' diagonal pairs under the jumps: (A, A) 9, (B, B) 4, the last channel's (A, B)
     // and (B, A) 6 each, ({3}, {3}) … ({7}, {7}) 1 each: 30 of the 100 pairs; ground pairs 4 + 1 + 2 + 2 + 5.
     assert_eq!(s.dimension, 30);
-    assert_eq!(s.b.cols, 14);
+    assert_eq!(s.c.rows, 14);
     assert_eq!(s.ground_like.iter().filter(|&&x| x).count(), 14);
     let l = dense(&s);
     let mut draw = Draw(7);
@@ -210,23 +237,24 @@ fn relative(a: &Mat, b: &Mat) -> f64 {
 fn fold_solves_the_riccati_equation_and_keeps_the_slow_spectrum() {
     let (s, _, _) = sector();
     let p = slow_set(&s);
-    let (f, work) = fold(&s, &p).unwrap();
-    assert!(work.0 > 0.0);
+    let (f, du) = folded(&s, &p);
     let q = f.fast().to_vec();
     assert_eq!(p.len() + q.len(), s.dimension);
     // X and Y against the exact ones: the true error no more than the booked k/k+1 error.
     let (xs, ys) = exact(&s, &p, &q);
-    let (ex, ey) = (relative(&f.x, &xs), relative(&f.dual.as_ref().unwrap().y, &ys));
-    // The value is X̃_k (PLAN_FINAL l.364), booked |D_k|/(1 − max(c, MAP_AGAIN)).
-    eprintln!("X: true/booked {:.4}, c {:.4}; Y: true/booked {:.4}", ex / f.errors.map, f.errors.map_ratio, ey / f.errors.dual);
-    assert!(ex <= f.errors.map, "X: true {ex:e}, booked {:e}", f.errors.map);
-    assert!(ey <= f.errors.dual, "Y: true {ey:e}, booked {:e}", f.errors.dual);
-    assert!(f.errors.map_ratio < MAP_AGAIN && f.errors.q_hat > 0.0, "{:?}", f.errors);
-    // (Λ_{k+1} − Λ_k)ρ_P = L_PQ·(X̃_{k+1} − X̃_k)·ρ_P, dense.
+    let (ex, ey) = (relative(&f.x, &xs), relative(&du.y, &ys));
+    let em = map_error(&f);
+    eprintln!("X: true/booked {:.4}, c {:.4}; Y: true/booked {:.4}", ex / em, f.c, ey / du.err);
+    assert!(ex <= em, "X: true {ex:e}, booked {em:e}");
+    assert!(ey <= du.err, "Y: true {ey:e}, booked {:e}", du.err);
+    assert!(f.c < MAP_AGAIN && f.q_hat > 0.0);
+    // (Λ_{k+1} − Λ_k)ρ_P = B_S·C_F·ΔX̃·ρ_P = L_PQ·ΔX̃·ρ_P, dense.
     let l = dense(&s);
     let rho_p: Vec<C64> = (0..p.len()).map(|i| c(1.0 / (1.0 + i as f64), 0.1)).collect();
-    let (got, _) = f.lambda_step(&rho_p);
-    let (lpq_d, _) = Mat::mul(&part(&l, &p, &q), f.x_step());
+    let (a, _) = f.dx.apply(&rho_p);
+    let (b, _) = f.c_f.apply(&a);
+    let (got, _) = f.b_s.apply(&b);
+    let (lpq_d, _) = Mat::mul(&part(&l, &p, &q), &f.dx);
     let (want, _) = lpq_d.apply(&rho_p);
     assert!(largest(&minus(&got, &want)) <= 1e-12 * largest(&want).max(1e-300) + 1e-15, "(Λ₂ − Λ₁)ρ");
     // Λ = L_PP + L_PQ·X at the returned X.
@@ -240,22 +268,21 @@ fn fold_solves_the_riccati_equation_and_keeps_the_slow_spectrum() {
     let scale = largest(&f.lambda.data);
     for v in &es.values {
         let near = el.values.iter().map(|w| (*w - *v).abs()).fold(f64::INFINITY, f64::min);
-        assert!(near <= f.errors.map * scale, "Λ's eigenvalue {v:?} off L̂'s by {near:e}");
+        assert!(near <= em * scale, "Λ's eigenvalue {v:?} off L̂'s by {near:e}");
     }
-    assert!(es.values.iter().any(|v| v.abs() <= f.errors.map * scale), "the zero mode");
+    assert!(es.values.iter().any(|v| v.abs() <= em * scale), "the zero mode");
 }
 
 #[test]
 fn dual_spans_the_fast_fibre() {
     let (s, _, _) = sector();
     let p = slow_set(&s);
-    let (f, _) = fold(&s, &p).unwrap();
+    let (f, du) = folded(&s, &p);
     let q = f.fast().to_vec();
     let l = dense(&s);
     // Rows P: L_PP·Y + L_PQ = Y·Λ_F; rows Q: L_QP·Y + L_QQ = Λ_F.
-    let du = f.dual.as_ref().unwrap();
     let (a, _) = Mat::mul(&part(&l, &p, &p), &du.y);
-    let (lf, _) = du.lambda_f.dense();
+    let (lf, _) = du.fast.dense();
     let (b, _) = Mat::mul(&du.y, &lf);
     let mut top = part(&l, &p, &q);
     top.add_scaled(C64::ONE, &a);
@@ -272,23 +299,23 @@ fn dual_spans_the_fast_fibre() {
     for z in x.data.iter_mut() {
         *z = c(draw.next(), draw.next());
     }
-    let (sx, _) = du.lambda_f.solve(&x);
+    let (sx, _) = du.fast.solve(&x);
     let (back, _) = Mat::mul(&lf, &sx);
     assert!(largest(&minus(&back.data, &x.data)) <= 1e-11, "Λ_F⁻¹");
-    let (tx, _) = du.lambda_f.solve_transposed(&x);
+    let (tx, _) = du.fast.solve_transposed(&x);
     let (back, _) = Mat::mul(&transpose(&lf), &tx);
     assert!(largest(&minus(&back.data, &x.data)) <= 1e-11, "Λ_F⁻ᵀ");
-    let (ax, _) = du.lambda_f.apply(&x);
+    let (ax, _) = du.fast.apply(&x);
     let (want, _) = Mat::mul(&lf, &x);
     assert!(largest(&minus(&ax.data, &want.data)) <= 1e-11, "Λ_F·x");
-    assert!(f.errors.separation.is_finite() && f.errors.separation > 0.0);
+    assert!(du.sep.is_some_and(|x| x > 0.0));
 }
 
 #[test]
 fn solve_s_inverts_s() {
     let (s, _, _) = sector();
     let p = slow_set(&s);
-    let (mut f, _) = fold(&s, &p).unwrap();
+    let (f, _) = fold_slow(&s, &p).unwrap();
     let q = f.fast().to_vec();
     let l = dense(&s);
     let mut draw = Draw(5);
@@ -296,8 +323,9 @@ fn solve_s_inverts_s() {
     for z in rhs.data.iter_mut() {
         *z = c(draw.next(), draw.next());
     }
-    let (y, err, work) = solve_s(&f, &rhs).unwrap();
+    let (solved, work) = solve_s(&f, &rhs, largest(&rhs.data)).unwrap();
     assert!(work.0 > 0.0);
+    let y = solved.y.clone();
     // 𝒮(Y) = (L_QQ − X·L_PQ)·Y − Y·Λ, dense.
     let (xl, _) = Mat::mul(&f.x, &part(&l, &p, &q));
     let mut op = part(&l, &q, &q);
@@ -311,48 +339,61 @@ fn solve_s_inverts_s() {
     };
     // The exact solution by iterative refinement on the dense residual.
     let mut exact_y = y.clone();
-    for _ in 0..8 {
+    for _ in 0..12 {
         let mut r = rhs.clone();
         r.add_scaled(-C64::ONE, &apply(&exact_y));
-        let (dy, _, _) = solve_s(&f, &r).unwrap();
-        exact_y.add_scaled(C64::ONE, &dy);
+        let (dy, _) = solve_s(&f, &r, 0.0).unwrap();
+        exact_y.add_scaled(C64::ONE, &dy.y);
     }
     let mut r = rhs.clone();
     r.add_scaled(-C64::ONE, &apply(&exact_y));
     assert!(largest(&r.data) <= 1e-11, "the refined solution's residual {:e}", largest(&r.data));
     let true_error = relative(&y, &exact_y);
-    assert!(true_error <= err.error(), "true {true_error:e}, booked {:e} ({err:?})", err.error());
-    assert!(err.input > 0.0 && err.solution > 0.0, "{err:?}");
-    let before = f.errors.separation;
-    f.read_separation(&err, largest(&rhs.data));
-    assert!(f.errors.separation <= before);
-    assert!(f.errors.separation <= err.input / err.solution);
-    assert_eq!(f.errors.solves, err.error());
+    eprintln!("solve: true/booked {:.4}", true_error / solved.err);
+    assert!(true_error <= solved.err, "true {true_error:e}, booked {:e}", solved.err);
+    // r_s = (B·C_F·Y)_S of the value.
+    let (lpq_y, _) = Mat::mul(&part(&l, &p, &q), &y);
+    assert!(largest(&minus(&lpq_y.data, &solved.r_s.data)) <= 1e-12 * largest(&lpq_y.data).max(1.0), "r_s");
+    // sep = ‖G‖/‖Y‖, read above the rounding alone.
+    let want = frobenius(&rhs.data) / frobenius(&y.data);
+    assert!((solved.sep.unwrap() - want).abs() <= 1e-12 * want);
+    let (none, _) = solve_s(&f, &rhs, 1e30).unwrap();
+    assert!(none.sep.is_none(), "an input within its rounding is not read");
 }
 
 #[test]
 fn separated_reads_the_displacement_against_sep() {
     let (s, _, _) = sector();
     let p = slow_set(&s);
-    let (mut f, _) = fold(&s, &p).unwrap();
-    let mu_slow: Vec<C64> = p.iter().map(|&k| s.mu[k]).collect();
-    assert!(separated(&f, &mu_slow), "a gapped node separates");
-    // A solve whose quotient is below the displacement makes it unseparated; one within round-off is not read.
-    let tiny = SolveError { last_change: 0.0, ratio: 0.0, input: 1e-30, solution: 1.0 };
-    f.read_separation(&tiny, 1.0);
-    assert!(separated(&f, &mu_slow), "an input within round-off is not read");
-    f.read_separation(&tiny, 0.0);
-    assert!(!separated(&f, &mu_slow));
+    let (f, du) = folded(&s, &p);
+    let (ok, e, work) = separated(&f, &[du.sep]);
+    assert!(ok, "a gapped node separates");
+    assert!(work.0 > 0.0 && e.is_some_and(|e| e.values.len() == p.len()));
+    assert!(separated(&f, &[None]).0, "no reading: Λ's distance to μ_F");
+    assert!(!separated(&f, &[du.sep, Some(1e-30)]).0, "a reading below the displacement");
+}
+
+#[test]
+fn memory_is_the_slowest_decay_but_the_trace_mode() {
+    let values = [c(1e-14, 0.0), c(-0.5, 3.0), c(-0.02, -1.0), c(-4.0, 0.0)];
+    assert!((memory(&values) - 50.0).abs() <= 1e-12);
+    assert!(memory(&[c(0.0, 0.0)]).is_infinite());
+    let (s, _, _) = sector();
+    let p = slow_set(&s);
+    let (f, _) = fold_slow(&s, &p).unwrap();
+    let (_, e, _) = separated(&f, &[]);
+    let tau = memory(&e.unwrap().values);
+    assert!(tau.is_finite() && tau > 0.0);
 }
 
 #[test]
 fn fast_noise_is_the_fast_resolvent_of_the_probes() {
     let (s, _, _) = sector();
     let p = slow_set(&s);
-    let (f, _) = fold(&s, &p).unwrap();
+    let (f, du) = folded(&s, &p);
     let mut draw = Draw(3);
     let probes = [draw.mat(N, true), draw.mat(N, true), draw.mat(N, true)];
-    let (k, work) = fast_noise(&f, &probes).unwrap();
+    let (k, work) = fast_noise(&f, &du, &probes).unwrap();
     assert!(work.0 > 0.0);
     // Brute force: L̂'s eigenpairs; the fast ones decay faster than 1/µs here (the slow ones much slower).
     let l = dense(&s);
@@ -374,7 +415,7 @@ fn fast_noise_is_the_fast_resolvent_of_the_probes() {
         let got = (0..N).fold(C64::ZERO, |acc, i| acc + kr[(i, i)]);
         assert!(brute.im.abs() <= 1e-9 * brute.abs().max(1.0), "the fast part of a Hermitian probe is real: {brute:?}");
         // The fold's X and Y err by their booked k/k+1 errors; K_f by no more than their sum.
-        let booked = (f.errors.map + f.errors.dual) * brute.abs().max(1e-300);
+        let booked = (map_error(&f) + du.err) * brute.abs().max(1e-300);
         assert!((got.re - brute.re).abs() <= booked, "axis {a}: {got:?} against {brute:?}, booked {booked:e}");
         assert!(got.im.abs() <= 1e-12 * brute.abs().max(1.0));
     }
@@ -497,7 +538,11 @@ fn sector_of_a_node_with_beats_and_its_derivative() {
     // L̂̇ against the central difference of W·L(t ± h, ±h·v)ρ·W† in the same basis.
     let v = [0.3, -0.2, 0.5];
     let column = Mat { rows: s.dimension, cols: 1, data: sigma.clone() };
-    let (got, work) = s.derivative(&node, &be, v, &column);
+    let (rates, work) = Rates::of(&node, v, t);
+    assert!(work.0 > 0.0);
+    let (op, work) = s.derivative_op(&rates);
+    assert!(work.0 > 0.0);
+    let (got, work) = op.apply(&s, &column);
     assert!(work.0 > 0.0);
     let h = 1e-5;
     let (gp, lp) = composed(&node, t + h, h, v);
@@ -509,7 +554,7 @@ fn sector_of_a_node_with_beats_and_its_derivative() {
     assert!(err <= 1e-6 * largest(&fd).max(1.0), "L̂̇ against the difference: {err:e}");
     // 𝓛̇†O in the lab: tr(O·L̇ρ) = tr((𝓛̇†O)·ρ), L̇ρ by the same difference.
     let o = draw.mat(N, false);
-    let (adj, work) = s.derivative_adjoint(&node, &be, v, &o);
+    let (adj, work) = rates.adjoint(&o);
     assert!(work.0 > 0.0);
     let (lp_rho, lm_rho) = (lab(&gp, &lp, &rho), lab(&gm, &lm, &rho));
     let ldot_rho = Mat { rows: N, cols: N, data: lp_rho.data.iter().zip(&lm_rho.data).map(|(a, b)| (*a - *b).scale(0.5 / h)).collect() };
@@ -530,29 +575,6 @@ fn a_channel_off_the_ground_states_is_refused() {
     assert!(Sector::build(&g, &channels, &be, 0.0, &[]).is_err());
 }
 
-#[test]
-fn fold_maps_stops_early_and_books_k_against_k_plus_one() {
-    let (s, _, _) = sector();
-    let p = slow_set(&s);
-    let q: Vec<usize> = (0..s.dimension).filter(|k| !p.contains(k)).collect();
-    let (xs, _) = exact(&s, &p, &q);
-    let mut before = f64::INFINITY;
-    for maps in 1..=3 {
-        let (f, work) = fold_maps(&s, &p, maps).unwrap();
-        assert!(work.0 > 0.0);
-        let truth = largest(&minus(&f.x.data, &xs.data)) / largest(&f.x.data);
-        let frob = relative(&f.x, &xs);
-        assert!(f.errors.map > 0.0 && f.errors.map <= before, "maps {maps}: {:?}", f.errors);
-        assert!(f.errors.q_hat > 0.0, "{:?}", f.errors);
-        // X_{k+1} taken, d_k booked: the true error Σ_{j≥k+1} d_j ≈ d_k·c/(1 − c) no more than it.
-        eprintln!("maps {maps}: true/booked {:.4}, c {:.4}", frob / f.errors.map, f.errors.map_ratio);
-        assert!(frob <= f.errors.map, "maps {maps}: the true error {frob:e} (max {truth:e}) over the booked {:e}", f.errors.map);
-        before = f.errors.map;
-        let mut draw = Draw(3);
-        let probes = [draw.mat(N, true), draw.mat(N, true), draw.mat(N, true)];
-        assert!(fast_noise(&f, &probes).is_ok());
-    }
-}
 
 #[test]
 fn operator_inverts_functional() {
@@ -579,168 +601,6 @@ fn operator_inverts_functional() {
     let (or, _) = Mat::mul(&op, &rho);
     let want = (0..N).fold(C64::ZERO, |a, i| a + or[(i, i)]);
     assert!((read - want).abs() <= 1e-12);
-}
-
-/// A 32-state sector the size of the selection's reference (n = 32, d = 1024, r = 64): ground 0..8, excited 8..32,
-/// one block, random couplings, three channels from every excited state to the ground ones.
-fn big() -> (Sector, Node, BlockEig) {
-    let n = 32;
-    let mut draw = Draw(41);
-    // PGC3D's sector (S §12.2): d = 576, s = 34, q = 542 -- one block of 24 holding the 8 ground states and 16
-    // excited ones (24² = 576 places), the other 8 excited states blocks of their own outside the sector.
-    let coupled = 24;
-    let mut h = Mat::zeros(n, n);
-    for i in 0..8 {
-        h[(i, i)] = c(0.3 * i as f64, 0.0);
-    }
-    for e in 8..n {
-        h[(e, e)] = c(-20.0 - 0.5 * (e - 8) as f64, 0.0);
-        if e >= coupled {
-            continue;
-        }
-        for g in 0..8 {
-            let z = c(draw.next(), draw.next());
-            h[(g, e)] = z;
-            h[(e, g)] = z.conj();
-        }
-    }
-    // PGC3D's model has 30 jump channels (S §12.2); ZLC_PROFILE_C overrides.
-    let count: usize = std::env::var("ZLC_PROFILE_C").ok().and_then(|v| v.parse().ok()).unwrap_or(30);
-    let mut channels = Vec::new();
-    for _ in 0..count {
-        let mut l = Mat::zeros(n, n);
-        for g in 0..8 {
-            for e in 8..coupled {
-                l[(g, e)] = c(draw.next(), draw.next()).scale(0.5 / (count as f64 / 3.0).sqrt());
-            }
-        }
-        channels.push(l);
-    }
-    let mut node = Node::empty([0.0; 3], [0.0; 3], 0.0, n, vec![0.0], 32);
-    let r0 = node.elements_of(0);
-    node.elements[r0].copy_from_slice(&h.data);
-    for i in 0..3 {
-        let range = node.gradient_of(i, 0);
-        node.elements[range].copy_from_slice(&h.data);
-    }
-    for (class, l) in channels.into_iter().enumerate() {
-        let gradient: [Mat; 3] = [l.clone(), l.clone(), l.clone()];
-        node.channels.push(Channel { class, axis: 0, components: vec![ChannelPart { slot: 0, value: l, gradient }] });
-    }
-    node.set_decay(&|a, b| if a == b { Some(0) } else { None });
-    let g = Mat { rows: n, cols: n, data: node.generator(0).to_vec() };
-    let mut blocks = vec![(0..coupled).collect::<Vec<_>>()];
-    blocks.extend((coupled..n).map(|e| vec![e]));
-    let (mut be, _) = decompose(&g, &blocks).unwrap();
-    let n_g: Vec<usize> = blocks.iter().map(|b| ground_locals(b).len()).collect();
-    refine_ground(&mut be, &g, &n_g).unwrap();
-    let (s, _) = Sector::of(&node, &be, 0.0).unwrap();
-    (s, node, be)
-}
-
-#[test]
-#[ignore = "profile: the reference node's parts at n = 32 (run by name, --nocapture)"]
-fn profile_reference_node() {
-    use std::time::Instant;
-    // The least of seven runs (the machine is shared).
-    fn best<T>(mut f: impl FnMut() -> T) -> (T, f64) {
-        let mut least = f64::INFINITY;
-        let mut out = None;
-        for _ in 0..7 {
-            let t = Instant::now();
-            let v = f();
-            least = least.min(t.elapsed().as_secs_f64() * 1e3);
-            out = Some(v);
-        }
-        (out.unwrap(), least)
-    }
-    let (s, node, be) = big();
-    let ((_, w), ms) = best(|| Sector::of(&node, &be, 0.0).unwrap());
-    eprintln!("Sector::of ({} channels): {ms:.3} ms, work {:.3e}", node.channels().len(), w.0);
-    // PGC3D's slow set has s = 34 (PLAN_FINAL §3.7): the 34 ground-like pairs of least |μ|; ZLC_PROFILE_S overrides.
-    let want: usize = std::env::var("ZLC_PROFILE_S").ok().and_then(|v| v.parse().ok()).unwrap_or(34);
-    let mut like: Vec<usize> = (0..s.dimension).filter(|&k| s.ground_like[k]).collect();
-    like.sort_by(|&a, &b| s.mu[a].abs().total_cmp(&s.mu[b].abs()));
-    let mut p: Vec<usize> = like[..want.min(like.len())].to_vec();
-    p.sort_unstable();
-    let (q, sn, r) = (s.dimension - p.len(), p.len(), s.b.cols);
-    let a = Mat::zeros(q, r);
-    let b = Mat::zeros(r, sn);
-    let mut a = a;
-    for z in a.data.iter_mut() {
-        *z = c(0.3, 0.1);
-    }
-    let (_, ms) = best(|| Mat::mul(&a, &b));
-    eprintln!("one q·r·s product ({q}×{r}×{sn}): {ms:.3} ms");
-    let xm = Mat::zeros(q, sn);
-    let zs = Mat::zeros(sn, sn);
-    let cf = Mat::zeros(r, q);
-    let (_, ms) = best(|| (Mat::mul(&cf, &xm), Mat::mul(&xm, &zs)));
-    eprintln!("one map's two products (C_F·X, X·Z_S): {ms:.3} ms");
-    let all: Vec<usize> = (0..s.dimension).collect();
-    let wm = Mat::zeros(r, sn);
-    let (_, ms) = best(|| s.basis.land(&wm, &all));
-    eprintln!("land on d rows, {sn} columns: {ms:.3} ms");
-    let fq: Vec<usize> = (0..s.dimension).filter(|k| !p.contains(k)).collect();
-    let ym = Mat::zeros(sn, fq.len());
-    let t = Instant::now();
-    let _ = s.basis.land_t(&ym, &fq);
-    eprintln!("land_t of {sn} rows: {:.3} ms", t.elapsed().as_secs_f64() * 1e3);
-    let t = Instant::now();
-    let _ = cols_of(&s.c, &fq);
-    eprintln!("cols_of C_F: {:.3} ms", t.elapsed().as_secs_f64() * 1e3);
-    let ((f, w), ms) = best(|| fold(&s, &p).unwrap());
-    eprintln!("fold: {ms:.3} ms, work {:.3e}, errors {:?}", w.0, f.errors);
-    let ((_, w), ms) = best(|| fold_slow(&s, &p).unwrap());
-    eprintln!("fold_slow (no dual): {ms:.3} ms, work {:.3e}", w.0);
-    let mut draw = Draw(1);
-    let mut rhs = Mat::zeros(q, sn);
-    for z in rhs.data.iter_mut() {
-        *z = c(draw.next(), draw.next());
-    }
-    let ((_, e, w), ms) = best(|| solve_s(&f, &rhs).unwrap());
-    eprintln!("solve_s: {ms:.3} ms, work {:.3e}, {e:?}", w.0);
-    let ((_, w), ms) = best(|| fold_maps(&s, &p, 1).unwrap());
-    eprintln!("fold_maps(1): {ms:.3} ms, work {:.3e}", w.0);
-    // L̂̇ on [I; X] (d × s).
-    let mut graph = Mat::zeros(s.dimension, sn);
-    for (j, &k) in p.iter().enumerate() {
-        graph[(k, j)] = C64::ONE;
-    }
-    for (i, &k) in f.fast().iter().enumerate() {
-        for j in 0..sn {
-            graph[(k, j)] = f.x[(i, j)];
-        }
-    }
-    let ((_, w), ms) = best(|| s.derivative(&node, &be, [0.1, 0.2, 0.3], &graph));
-    eprintln!("derivative on {sn} columns: {ms:.3} ms, work {:.3e}", w.0);
-    let t = Instant::now();
-    let (_, w) = s.derivative_adjoint(&node, &be, [0.1, 0.2, 0.3], &Mat::identity(32));
-    eprintln!("derivative_adjoint: {:.3} ms, work {:.3e}", t.elapsed().as_secs_f64() * 1e3, w.0);
-    let mut draw = Draw(9);
-    let probes = [draw.mat(32, true), draw.mat(32, true), draw.mat(32, true)];
-    let ((_, w), ms) = best(|| fast_noise(&f, &probes).unwrap());
-    eprintln!("fast_noise: {ms:.3} ms, work {:.3e}", w.0);
-}
-
-#[test]
-fn fold_slow_then_dual_is_fold() {
-    let (s, _, _) = sector();
-    let p = slow_set(&s);
-    let (whole, _) = fold(&s, &p).unwrap();
-    let (mut slow, w) = fold_slow(&s, &p).unwrap();
-    assert!(w.0 > 0.0);
-    assert!(slow.dual.is_none() && slow.errors.dual.is_nan() && slow.errors.separation.is_infinite());
-    assert_eq!(slow.x, whole.x);
-    assert_eq!(slow.lambda, whole.lambda);
-    let mut draw = Draw(3);
-    let probes = [draw.mat(N, true), draw.mat(N, true), draw.mat(N, true)];
-    assert!(fast_noise(&slow, &probes).is_err(), "no dual, no K_f");
-    let w = dual(&mut slow).unwrap();
-    assert!(w.0 > 0.0);
-    assert_eq!(slow.dual.as_ref().unwrap().y, whole.dual.as_ref().unwrap().y);
-    assert_eq!(slow.errors, whole.errors);
-    assert_eq!(dual(&mut slow).unwrap().0, 0.0, "made once");
 }
 
 /// The step's explicit cluster at rest, two-level-like: ground 0..8, the driven excited state 8 coupled to ground 0;
@@ -777,39 +637,362 @@ fn cluster() -> Sector {
 fn the_fast_block_of_a_small_cluster_is_solved_directly() {
     let s = cluster();
     let p: Vec<usize> = (0..s.dimension).filter(|&k| s.ground_like[k]).collect();
-    let (f, _) = fold(&s, &p).unwrap();
-    let du = f.dual.as_ref().unwrap();
+    let (f, du) = folded(&s, &p);
     let q = f.fast().len();
-    assert!(q < s.b.cols, "q {q} below r {}: the direct factorization", s.b.cols);
-    let (lf, _) = du.lambda_f.dense();
+    assert!(q < s.c.rows, "q {q} below r {}: the direct factorization", s.c.rows);
+    let (lf, _) = du.fast.dense();
     let mut draw = Draw(37);
     let mut x = Mat::zeros(q, 3);
     for z in x.data.iter_mut() {
         *z = c(draw.next(), draw.next());
     }
-    let (sx, _) = du.lambda_f.solve(&x);
+    let (sx, _) = du.fast.solve(&x);
     let (back, _) = Mat::mul(&lf, &sx);
     assert!(largest(&minus(&back.data, &x.data)) <= 1e-12, "Λ_F⁻¹");
-    let (tx, _) = du.lambda_f.solve_transposed(&x);
+    let (tx, _) = du.fast.solve_transposed(&x);
     let (back, _) = Mat::mul(&transpose(&lf), &tx);
     assert!(largest(&minus(&back.data, &x.data)) <= 1e-12, "Λ_F⁻ᵀ");
 }
 
+
+/// A node of the model at time τ along the path x = τ·(1, 0, 0): its slots' H amplitudes quadratic in τ, the channels'
+/// components linear (so the decay's slots, Σ L†L, quadratic), the gradients their exact τ-derivatives; beats [0, 7],
+/// channel 0 with a component on slot 1, the decay's slot 1 its L⁽⁰⁾†L⁽¹⁾. Central differences of these amplitudes are
+/// exact, so L̈ is too, to round-off.
+struct Poly {
+    h: [[Mat; 3]; 2],
+    l: Vec<Vec<(usize, Mat, Mat)>>,
+}
+
+fn poly() -> Poly {
+    let (h, channels, _) = model();
+    let mut draw = Draw(51);
+    let block = |x: usize| if [0, 1, 8].contains(&x) { 0 } else if [2, 9].contains(&x) { 1 } else { 2 + x };
+    let mut within = |scale: f64| {
+        let mut m = draw.mat(N, false);
+        for (k, z) in m.data.iter_mut().enumerate() {
+            *z = if block(k / N) == block(k % N) { z.scale(scale) } else { C64::ZERO };
+        }
+        m
+    };
+    let mut slot1 = Mat::zeros(N, N);
+    slot1[(0, 1)] = c(0.4, 0.1);
+    slot1[(1, 0)] = c(0.2, -0.3);
+    let hs = [[h, within(0.5), within(0.3)], [slot1, within(0.2), within(0.1)]];
+    let mut l = Vec::new();
+    for (class, ch) in channels.into_iter().enumerate() {
+        let mut d = ch.clone();
+        for z in d.data.iter_mut() {
+            *z = z.scale(0.2);
+        }
+        let mut parts = vec![(0, ch.clone(), d.clone())];
+        if class == 0 {
+            let mut a = ch.clone();
+            for z in a.data.iter_mut() {
+                *z = z.scale(0.3);
+            }
+            let mut b = d;
+            for z in b.data.iter_mut() {
+                *z = z.scale(-0.5);
+            }
+            parts.push((1, a, b));
+        }
+        l.push(parts);
+    }
+    Poly { h: hs, l }
+}
+
+fn at(m: &[Mat; 3], tau: f64) -> Mat {
+    let mut out = m[0].clone();
+    out.add_scaled(C64::real(tau), &m[1]);
+    out.add_scaled(C64::real(tau * tau), &m[2]);
+    out
+}
+
+fn poly_node(p: &Poly, tau: f64) -> Node {
+    let mut node = Node::empty([tau, 0.0, 0.0], [0.0; 3], tau, N, vec![0.0, 7.0], 32);
+    for k in 0..2 {
+        let r = node.elements_of(k);
+        node.elements[r].copy_from_slice(&at(&p.h[k], tau).data);
+        let mut grad = p.h[k][1].clone();
+        grad.add_scaled(C64::real(2.0 * tau), &p.h[k][2]);
+        let r = node.gradient_of(0, k);
+        node.elements[r].copy_from_slice(&grad.data);
+    }
+    for (class, parts) in p.l.iter().enumerate() {
+        let components = parts
+            .iter()
+            .map(|(slot, l0, l1)| {
+                let mut value = l0.clone();
+                value.add_scaled(C64::real(tau), l1);
+                ChannelPart { slot: *slot, value, gradient: [l1.clone(), Mat::zeros(N, N), Mat::zeros(N, N)] }
+            })
+            .collect();
+        node.channels.push(Channel { class, axis: 0, components });
+    }
+    node.set_decay(&|a, b| match (a, b) {
+        (x, y) if x == y => Some(0),
+        (0, 1) => Some(1),
+        _ => None,
+    });
+    node
+}
+
 #[test]
-#[ignore = "profile: the step's explicit cluster, n = 9 (run by name, --nocapture)"]
-fn profile_explicit_cluster() {
-    let n = 9;
-    let s = cluster();
-    let w = Work::default();
-    let p: Vec<usize> = (0..s.dimension).filter(|&k| s.ground_like[k]).collect();
-    eprintln!("d {}, s {}, q {}, r {}", s.dimension, p.len(), s.dimension - p.len(), s.b.cols);
-    let _ = w;
-    let (f, w) = fold_maps(&s, &p, 2).unwrap();
-    eprintln!("fold_maps(2): work {:.3e}, {:?}", w.0, f.errors);
-    let (_, w) = fold_slow(&s, &p).unwrap();
-    eprintln!("its map part: work {:.3e}", w.0);
-    let mut draw = Draw(2);
-    let probes = [draw.mat(n, true), draw.mat(n, true), draw.mat(n, true)];
-    let (_, w) = fast_noise(&f, &probes).unwrap();
-    eprintln!("fast_noise: work {:.3e}", w.0);
+fn second_derivative_is_exact_on_quadratic_amplitudes_with_a_beating_decay() {
+    let p = poly();
+    let (t, h) = (0.3, 0.05);
+    let (nm, n0, np) = (poly_node(&p, t - h), poly_node(&p, t), poly_node(&p, t + 1.5 * h));
+    let v = [1.0, 0.0, 0.0];
+    let (rm, _) = Rates::of(&nm, v, t - h);
+    let (r0, _) = Rates::of(&n0, v, t);
+    let (rp, _) = Rates::of(&np, v, t + 1.5 * h);
+    // The sector at t on the composed generator.
+    let (_, _, blocks) = model();
+    let mut g = Mat::zeros(N, N);
+    for (k, &w) in n0.beats().iter().enumerate() {
+        g.add_scaled(C64::cis(-w * t), &Mat { rows: N, cols: N, data: n0.generator(k).to_vec() });
+    }
+    let (be, _) = decompose(&g, &blocks).unwrap();
+    let (s, _) = Sector::of(&n0, &be, t).unwrap();
+    let (op, work) = s.second_derivative_op(Some(&rm), &r0, Some(&rp)).unwrap();
+    assert!(work.0 > 0.0);
+    // The exact second derivative in the lab: the slots' amplitudes and phases differentiated by hand.
+    let beats = [0.0, 7.0];
+    let phase = |k: usize| C64::cis(-beats[k] * t);
+    let rate = |k: usize| C64::new(0.0, -beats[k]);
+    // Channels: L = Σ e(L0 + τL1); L̇ = Σ e(rate·L + L1); L̈ = Σ e(rate²·L + 2·rate·L1).
+    let (mut ls, mut lds, mut ldds) = (Vec::new(), Vec::new(), Vec::new());
+    // Per slot: Γ_k, Γ̇_k, Γ̈_k from the components' products (slot 0: k′ = k″; slot 1: (0, 1)).
+    let mut gam = [[Mat::zeros(N, N), Mat::zeros(N, N), Mat::zeros(N, N)], [Mat::zeros(N, N), Mat::zeros(N, N), Mat::zeros(N, N)]];
+    for parts in &p.l {
+        let (mut l, mut ld, mut ldd) = (Mat::zeros(N, N), Mat::zeros(N, N), Mat::zeros(N, N));
+        for (slot, l0, l1) in parts {
+            let mut value = l0.clone();
+            value.add_scaled(C64::real(t), l1);
+            l.add_scaled(phase(*slot), &value);
+            let mut d = l1.clone();
+            d.add_scaled(rate(*slot), &value);
+            ld.add_scaled(phase(*slot), &d);
+            let mut dd = value.clone();
+            for z in dd.data.iter_mut() {
+                *z = *z * rate(*slot) * rate(*slot);
+            }
+            dd.add_scaled(rate(*slot).scale(2.0), l1);
+            ldd.add_scaled(phase(*slot), &dd);
+        }
+        for (ka, (sa, a0, a1)) in parts.iter().enumerate() {
+            for (kb, (sb, b0, b1)) in parts.iter().enumerate() {
+                let slot = match (sa, sb) {
+                    (x, y) if x == y => 0,
+                    (0, 1) => 1,
+                    _ => continue,
+                };
+                let _ = (ka, kb);
+                let mut a = a0.clone();
+                a.add_scaled(C64::real(t), a1);
+                let mut b = b0.clone();
+                b.add_scaled(C64::real(t), b1);
+                let (p00, _) = Mat::adjoint_mul(&a, &b);
+                let (p10, _) = Mat::adjoint_mul(a1, &b);
+                let (p01, _) = Mat::adjoint_mul(&a, b1);
+                let (p11, _) = Mat::adjoint_mul(a1, b1);
+                gam[slot][0].add_scaled(C64::ONE, &p00);
+                gam[slot][1].add_scaled(C64::ONE, &p10);
+                gam[slot][1].add_scaled(C64::ONE, &p01);
+                gam[slot][2].add_scaled(C64::real(2.0), &p11);
+            }
+        }
+        ls.push(l);
+        lds.push(ld);
+        ldds.push(ldd);
+    }
+    let half = c(0.0, -0.5);
+    let mut gdd = Mat::zeros(N, N);
+    for k in 0..2 {
+        let mut gk = at(&p.h[k], t);
+        gk.add_scaled(half, &gam[k][0]);
+        let mut gkd = p.h[k][1].clone();
+        gkd.add_scaled(C64::real(2.0 * t), &p.h[k][2]);
+        gkd.add_scaled(half, &gam[k][1]);
+        let mut gkdd = p.h[k][2].clone();
+        for z in gkdd.data.iter_mut() {
+            *z = z.scale(2.0);
+        }
+        gkdd.add_scaled(half, &gam[k][2]);
+        let mut x = gk;
+        for z in x.data.iter_mut() {
+            *z = *z * rate(k) * rate(k);
+        }
+        x.add_scaled(rate(k).scale(2.0), &gkd);
+        x.add_scaled(C64::ONE, &gkdd);
+        gdd.add_scaled(phase(k), &x);
+    }
+    let mut draw = Draw(53);
+    let rho = in_sector(&s, &mut draw);
+    let (sigma, _) = s.embed(&rho);
+    let (gr, _) = Mat::mul(&gdd, &rho);
+    let (rg, _) = Mat::mul(&rho, &gdd.adjoint());
+    let mut want = Mat::zeros(N, N);
+    want.add_scaled(c(0.0, -1.0), &gr);
+    want.add_scaled(c(0.0, 1.0), &rg);
+    for ((l, ld), ldd) in ls.iter().zip(&lds).zip(&ldds) {
+        for (x, y, w) in [(ldd, l, 1.0), (ld, ld, 2.0), (l, ldd, 1.0)] {
+            let (xr, _) = Mat::mul(x, &rho);
+            let (xry, _) = Mat::mul(&xr, &y.adjoint());
+            want.add_scaled(C64::real(w), &xry);
+        }
+    }
+    let (want, _) = s.embed(&want);
+    let column = Mat { rows: s.dimension, cols: 1, data: sigma };
+    let (got, _) = op.apply(&s, &column);
+    let err = largest(&minus(&got.data, &want));
+    eprintln!("L̈ against the exact: {err:.3e} of {:.3e}", largest(&want));
+    assert!(err <= 1e-12 * largest(&want).max(1.0), "L̈: {err:e}");
+}
+
+#[test]
+#[ignore = "measure: the PGC3D_1ms request's 32-state node -- the reference node's parts in maps (run by name, --nocapture)"]
+fn measure_pgc3d_node() {
+    use std::time::Instant;
+    let line: serde_json::Value = serde_json::from_str(include_str!("../../../motion/refs/requests/PGC3D_1ms.json")).unwrap();
+    let request = motion_atom::Request::from_native(&line).expect("PGC3D_1ms");
+    let (scene, atom, tweezer, _) = crate::fold::tests::setup_request(request);
+    let all = crate::structure::Retained { states: (0..motion_atom::STATES).collect() };
+    let (model, _) = crate::Model::build(scene, atom, tweezer, all, None, 1000.0, &|_, _, _| 10.0).expect("the model");
+    let hm = model.scene().hbar_over_mass();
+    let v = [0.1, 0.0, 0.0];
+    let kappa = [v[0] / hm, 0.0, 0.0];
+    let dt = 0.25;
+    let mk = |t: f64| model.point_node(&[0.13 + v[0] * t, -0.07, 0.04], &kappa, t).expect("the node");
+    let (nm, n0, np) = (mk(-dt), mk(0.0), mk(dt));
+    let n = n0.dimension();
+    let blocks = model.structure().blocks.clone();
+    let states = &model.retained().states;
+    let ground: Vec<usize> = blocks.iter().map(|b| b.iter().filter(|&&i| states[i] < motion_atom::GROUND).count()).collect();
+    fn best<T>(mut f: impl FnMut() -> T) -> (T, f64) {
+        let mut least = f64::INFINITY;
+        let mut out = None;
+        for _ in 0..5 {
+            let t = Instant::now();
+            let v = f();
+            least = least.min(t.elapsed().as_secs_f64() * 1e3);
+            out = Some(v);
+        }
+        (out.unwrap(), least)
+    }
+    let nnz: usize = r_count(&n0);
+    eprintln!("channel nonzeros: {nnz} over {} channels", n0.channels().len());
+    let mut rows: Vec<(&str, f64, f64)> = Vec::new();
+    let ((r0, w), ms) = best(|| Rates::of(&n0, v, 0.0));
+    rows.push(("F2 Rates", w.0, ms));
+    let (rm, _) = Rates::of(&nm, v, -dt);
+    let (rp, _) = Rates::of(&np, v, dt);
+    let g0 = Mat { rows: n, cols: n, data: n0.generator(0).to_vec() };
+    let ((be, w), ms) = best(|| {
+        let (mut be, mut w) = decompose(&g0, &blocks).unwrap();
+        w += refine_ground(&mut be, &g0, &ground).unwrap();
+        (be, w)
+    });
+    rows.push(("F3 eig + refine", w.0, ms));
+    let ((s, w), ms) = best(|| Sector::of(&n0, &be, 0.0).unwrap());
+    rows.push(("F4 Sector::of", w.0, ms));
+    // The cut's P: the 34 ground-like places of least |μ| (PGC3D's s, spec 16 §14).
+    let mut like: Vec<usize> = (0..s.dimension).filter(|&k| s.ground_like[k]).collect();
+    like.sort_by(|&a, &b| s.mu[a].abs().total_cmp(&s.mu[b].abs()));
+    let mut p: Vec<usize> = like[..34.min(like.len())].to_vec();
+    p.sort_unstable();
+    let ((f, w), ms) = best(|| fold_slow(&s, &p).unwrap());
+    rows.push(("F5 fold_slow", w.0, ms));
+    let ((op1, w), ms) = best(|| s.derivative_op(&r0));
+    rows.push(("F6 L̂̇ made", w.0, ms));
+    let (sn, q) = (p.len(), f.fast().len());
+    let mut graph = Mat::zeros(s.dimension, sn);
+    for (j, &k) in p.iter().enumerate() {
+        graph[(k, j)] = C64::ONE;
+    }
+    for (i, &k) in f.fast().iter().enumerate() {
+        for j in 0..sn {
+            graph[(k, j)] = f.x[(i, j)];
+        }
+    }
+    let ((l1, w), ms) = best(|| op1.apply(&s, &graph));
+    rows.push(("F6 one apply", w.0, ms));
+    let ((_, w), ms) = best(|| s.second_derivative_op(Some(&rm), &r0, Some(&rp)).unwrap());
+    rows.push(("F7 L̂̈ made", w.0, ms));
+    let cols: Vec<usize> = (0..sn).collect();
+    let (ms_, mq) = (part(&l1, &p, &cols), part(&l1, f.fast(), &cols));
+    let (xm, _) = Mat::mul(&f.x, &ms_);
+    let mut ric = mq;
+    ric.add_scaled(-C64::ONE, &xm);
+    let scale = frobenius(&ric.data);
+    let ((_, w), ms) = best(|| solve_s(&f, &ric, scale).unwrap());
+    rows.push(("one solve of S", w.0, ms));
+    let ((_, _, w), ms) = best(|| separated(&f, &[]));
+    rows.push(("F9 separated", w.0, ms));
+    let ((_, w), ms) = best(|| dual(&f).unwrap());
+    rows.push(("dual", w.0, ms));
+    let m_unit = 4.0 * ((s.c.rows * q * sn + q * sn * sn) as f64);
+    eprintln!("PGC3D node: n {n}, blocks {:?}, channels {}, d {}, r {}, s {sn}, q {q}; M = {:.3e} work", blocks.iter().map(|b| b.len()).collect::<Vec<_>>(), n0.channels().len(), s.dimension, s.c.rows, m_unit);
+    for (name, w, ms) in rows {
+        eprintln!("  {name}: {:.2} M ({w:.3e}), {ms:.3} ms", w / m_unit);
+    }
+}
+
+fn r_count(node: &Node) -> usize {
+    node.channels().iter().flat_map(|c| c.components.iter()).map(|p| p.value.data.iter().filter(|z| **z != C64::ZERO).count()).sum()
+}
+
+#[test]
+fn the_refill_by_either_way_is_the_liouvillian() {
+    // Dense channels (every ground row full: the outer-product way, checked below) and the model's sparse ones (the
+    // bare rows' way), each against the lab Liouvillian.
+    let (h, sparse, blocks) = model();
+    let mut draw = Draw(61);
+    let mut dense_channels = Vec::new();
+    for _ in 0..4 {
+        let mut l = Mat::zeros(N, N);
+        // Every ground row full, the columns those of one block (so Σ L†L keeps the blocks exact).
+        for i in 0..8 {
+            for &k in &[0usize, 1, 8] {
+                l[(i, k)] = c(draw.next(), draw.next()).scale(0.3);
+            }
+        }
+        dense_channels.push(l);
+    }
+    for channels in [dense_channels, sparse] {
+        let g = generator(&h, &channels);
+        let (be, _) = decompose(&g, &blocks).unwrap();
+        let (s, _) = Sector::build(&g, &channels, &be, 0.0, &[]).unwrap();
+        let rho = in_sector(&s, &mut draw);
+        let (want, _) = s.embed(&lab(&g, &channels, &rho));
+        let (sigma, _) = s.embed(&rho);
+        let (got, _) = dense(&s).apply(&sigma);
+        assert!(largest(&minus(&got, &want)) <= 1e-11 * largest(&want).max(1.0), "the refill, d {}", s.dimension);
+        // Both ways alike.
+        let (outer, _) = sector::refill_by(&s.basis, &channels, &channels, Some(true));
+        let (bare, _) = sector::refill_by(&s.basis, &channels, &channels, Some(false));
+        assert!(largest(&minus(&outer.data, &bare.data)) <= 1e-12 * largest(&outer.data), "the two ways");
+    }
+}
+
+#[test]
+#[ignore = "measure: what motion-core's eig counts on an s × s matrix, s = 34 (run by name, --nocapture)"]
+fn measure_eig_count() {
+    let s = 34;
+    let mut draw = Draw(71);
+    let a = draw.mat(s, false);
+    let (e, w) = eig(&a).unwrap();
+    let (_, wn) = e.right.norm2().unwrap();
+    let (lu, wl) = motion_core::Lu::factor(&e.right).unwrap();
+    let (_, wi) = lu.inverse();
+    let cube = (s * s * s) as f64;
+    eprintln!(
+        "eig: {:.3e} work = {:.1} s³ COMPLEX; of it one norm2 {:.1} s³, the LU {:.1} s³, the inverse {:.1} s³",
+        w.0,
+        w.0 / 4.0 / cube,
+        wn.0 / 4.0 / cube,
+        wl.0 / 4.0 / cube,
+        wi.0 / 4.0 / cube
+    );
 }

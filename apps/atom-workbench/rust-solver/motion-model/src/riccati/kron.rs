@@ -21,64 +21,108 @@ impl Basis {
     }
 
     /// B·w on the places `rows` (the sector's place indices): w r × k on the sector's ground pairs, the result
-    /// rows.len() × k. Made on all places by
-    /// two products, T = U·[w̃_1 … w̃_k] (n × g·k) and [T_1; …; T_k]·U† (n·k × n), then read at `rows`. Work: the two
-    /// products, n·g²·k + n²·g·k `COMPLEX`, and the moves.
+    /// rows.len() × k. Pair by pair (spec 16 §2: B acts as U_X·w̃·U_Y† on each member pair (X, Y), U_X = W's rows of
+    /// X's dressed states on X's ground states): T = U_X·[w̃_1 … w̃_k] (b_X × g_Y·k); then, for many rows, one product
+    /// [T_1; …; T_k]·U_Y† (b_X·k × b_Y) read at the pair's places; for few (the slow set), each place read directly.
+    /// Work: per pair b_X·g_X·g_Y·k + b_X·b_Y·g_Y·k (or rows·g_Y·k), and the moves.
     pub(super) fn land(&self, w: &Mat, rows: &[usize]) -> (Mat, Work) {
-        let (n, g) = (self.n, self.g);
+        let g = self.g;
         let k = w.cols;
+        let d = self.full.len();
         debug_assert_eq!(w.rows, self.ground.len(), "a column of the sector's ground pairs");
-        // [w̃_1 … w̃_k]: g × g·k, w̃_j[i][l] = w[(ground pair (i, l), j)], nought off the sector.
-        let mut wide = Mat::zeros(g, g * k);
-        for (gi, &fg) in self.ground.iter().enumerate() {
-            let (i, l) = (fg / g, fg % g);
-            for j in 0..k {
-                wide[(i, j * g + l)] = w[(gi, j)];
+        let few = 4 * rows.len() < d;
+        let mut work = Work::default();
+        // Per block: its ground states (node indices) and U_X (b_X × g_X).
+        let grounds: Vec<Vec<usize>> = self.blocks.iter().map(|&(s, b)| (s..s + b).map(|a| self.states[a]).filter(|&i| i < g).collect()).collect();
+        let u_of = |x: usize| {
+            let (s, b) = self.blocks[x];
+            let gx = &grounds[x];
+            let mut m = Mat::zeros(b, gx.len());
+            for a in 0..b {
+                for (c, &i) in gx.iter().enumerate() {
+                    m[(a, c)] = self.u(s + a, i);
+                }
             }
-        }
-        let mut u = Mat::zeros(n, g);
-        for a in 0..n {
-            for i in 0..g {
-                u[(a, i)] = self.u(a, i);
+            m
+        };
+        let mut full = if few { None } else { Some(Mat::zeros(d, k)) };
+        let mut ts: Vec<Option<(Mat, Mat)>> = Vec::with_capacity(self.pair_blocks.len());
+        for &(x, y, offset) in &self.pair_blocks {
+            let (bx, by) = (self.blocks[x].1, self.blocks[y].1);
+            let (gx, gy) = (&grounds[x], &grounds[y]);
+            if gx.is_empty() || gy.is_empty() {
+                ts.push(None);
+                continue;
             }
-        }
-        let (t, mut work) = Mat::mul(&u, &wide);
-        if 4 * rows.len() < self.full.len() {
-            // Few places (the slow set): each read directly, Σ_l T[a][j·g + l]·U[b][l]*, rows·k·g `COMPLEX`.
-            let mut out = Mat::zeros(rows.len(), k);
-            for (row, &place) in rows.iter().enumerate() {
-                let fp = self.full[place];
-                let (a, b) = (fp / n, fp % n);
-                for j in 0..k {
-                    let mut s = C64::ZERO;
-                    for l in 0..g {
-                        s = s.mul_add(t[(a, j * g + l)], u[(b, l)].conj());
+            // [w̃_1 … w̃_k]: g_X × g_Y·k on the pair's ground pairs.
+            let mut wide = Mat::zeros(gx.len(), gy.len() * k);
+            for (ci, &i) in gx.iter().enumerate() {
+                for (cl, &l) in gy.iter().enumerate() {
+                    let gi = self.ground_at[i * g + l];
+                    if gi == usize::MAX {
+                        continue;
                     }
-                    out[(row, j)] = s;
+                    for j in 0..k {
+                        wide[(ci, j * gy.len() + cl)] = w[(gi, j)];
+                    }
                 }
             }
-            return (out, work + Work(COMPLEX * (rows.len() * k * g) as f64 + MOVED * (g * g * k + n * g) as f64));
-        }
-        // [T_1; …; T_k]: n·k × g, row j·n + a = T[a][j·g ..].
-        let mut tall = Mat::zeros(n * k, g);
-        for a in 0..n {
-            for j in 0..k {
-                for l in 0..g {
-                    tall[(j * n + a, l)] = t[(a, j * g + l)];
+            let (ux, uy) = (u_of(x), u_of(y));
+            let (t, w1) = Mat::mul(&ux, &wide);
+            work += w1 + Work(MOVED * (gx.len() * gy.len() * k) as f64);
+            if let Some(out) = full.as_mut() {
+                let ng = gy.len();
+                let mut tall = Mat::zeros(bx * k, ng);
+                for a in 0..bx {
+                    for j in 0..k {
+                        for l in 0..ng {
+                            tall[(j * bx + a, l)] = t[(a, j * ng + l)];
+                        }
+                    }
                 }
+                let (prod, w2) = Mat::mul(&tall, &uy.adjoint());
+                work += w2 + Work(2.0 * MOVED * (bx * by * k) as f64);
+                for a in 0..bx {
+                    for b in 0..by {
+                        for j in 0..k {
+                            out[(offset + a * by + b, j)] = prod[(j * bx + a, b)];
+                        }
+                    }
+                }
+                ts.push(None);
+            } else {
+                ts.push(Some((t, uy)));
             }
         }
-        let (full, w2) = Mat::mul(&tall, &u.adjoint());
-        work += w2;
         let mut out = Mat::zeros(rows.len(), k);
-        for (row, &place) in rows.iter().enumerate() {
-            let fp = self.full[place];
-            let (a, b) = (fp / n, fp % n);
-            for j in 0..k {
-                out[(row, j)] = full[(j * n + a, b)];
+        match full {
+            Some(f) => {
+                for (row, &place) in rows.iter().enumerate() {
+                    out.data[row * k..(row + 1) * k].copy_from_slice(&f.data[place * k..(place + 1) * k]);
+                }
+                work += Work(MOVED * (rows.len() * k) as f64);
+            }
+            None => {
+                for (row, &place) in rows.iter().enumerate() {
+                    let pi = self.pair_blocks.partition_point(|&(_, _, o)| o <= place) - 1;
+                    let (x, y, offset) = self.pair_blocks[pi];
+                    let Some((t, uy)) = &ts[pi] else { continue };
+                    let by = self.blocks[y].1;
+                    let (a, b) = ((place - offset) / by, (place - offset) % by);
+                    let ng = uy.cols;
+                    for j in 0..k {
+                        let mut s = C64::ZERO;
+                        for l in 0..ng {
+                            s = s.mul_add(t[(a, j * ng + l)], uy[(b, l)].conj());
+                        }
+                        out[(row, j)] = s;
+                    }
+                    let _ = x;
+                }
+                work += Work(COMPLEX * (rows.len() * k * g) as f64);
             }
         }
-        (out, work + Work(MOVED * (2 * g * g * k + n * g + rows.len() * k) as f64))
+        (out, work)
     }
 
     /// B·w on the slow places `p` and the fast places `f` apart, one landing for both (`land`). Work: `land`'s.
