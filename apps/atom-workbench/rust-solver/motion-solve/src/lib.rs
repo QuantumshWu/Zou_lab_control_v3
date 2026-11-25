@@ -34,10 +34,8 @@ pub use scout::Ladder;
 use messages::{Clock, Outbox};
 use motion_atom::Request;
 use motion_core::units::SEED;
-use motion_core::{Mat, Vec3, C64};
-use motion_model::{decompose, nodes_made, riccati, Class, Model, Node, Retained};
+use motion_model::{nodes_made, Class, Model, Node, Retained};
 use motion_select::{paths, recheck, select, Chain, Choice, Judgement};
-use motion_stats::draw_group;
 use motion_step::{Fate, Outcome, Trajectory};
 use observe::{rms_kappa, samples, Schedule};
 use result::{assemble, notes, Assembly};
@@ -101,28 +99,11 @@ fn key(request: &Request) -> String {
     format!("{r:?}")
 }
 
-/// τ_mem of a node for the split's second-order prior (`12_structure_fold.md` §6.4): the node's exact fold read by
-/// the selection's one `paths::memory`. `riccati::Sector::of` takes the decomposition of the node's generator at its
-/// own time, the beat slots composed, Ĝ(t) = Σ_k Ĝ_k·e^{−iΩ_k t} (Ω_k the node's `beats()`, the rest slot at 0, the
-/// sector's own convention); it is decomposed on the structure's exact blocks `Model::build` hands in, and the
-/// sector's ground-like pairs are the slow set. Where the fold cannot be made or the sectors do not separate, no memory
-/// is read: infinite. (Until the selection's own `paths::memory_at` is public, which this then calls.)
-fn memory(node: &Node, blocks: &[Vec<usize>], _classes: &[Class]) -> f64 {
-    let n = node.dimension();
-    let mut generator = Mat::zeros(n, n);
-    for (k, &omega) in node.beats().iter().enumerate() {
-        let phase = C64::cis(-omega * node.t);
-        for (e, x) in generator.data.iter_mut().zip(node.generator(k)) {
-            *e = e.mul_add(*x, phase);
-        }
-    }
-    let Ok((eig, _)) = decompose(&generator, blocks) else { return f64::INFINITY };
-    let Ok((sector, _)) = riccati::Sector::of(node, &eig, node.t) else { return f64::INFINITY };
-    let slow: Vec<usize> = (0..sector.dimension).filter(|&i| sector.ground_like[i]).collect();
-    match riccati::fold(&sector, &slow) {
-        Ok((fold, _)) => paths::memory(&fold).0,
-        Err(_) => f64::INFINITY,
-    }
+/// τ_mem of a node for the split's second-order prior (`12_structure_fold.md` §6.4, PLAN_FINAL l.297): the
+/// selection's own construction at a node at hand, `paths::memory_at` on the structure's blocks and the photon classes
+/// `Model::build` hands in -- one construction, not a second (the audit of 2026-11-25, item 26).
+fn memory(node: &Node, blocks: &[Vec<usize>], classes: &[Class], hbar_over_mass: f64) -> f64 {
+    paths::memory_at(node.clone(), blocks, classes, hbar_over_mass)
 }
 
 /// The milliseconds since an instant (the run record's stage times; decides nothing).
@@ -147,7 +128,8 @@ fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution, String> {
     let chain = Chain::of(&setup.atom);
     let duration = *request.times_us.last().unwrap();
     let build = |p: &Retained, errors: Option<&[(f64, f64, bool)]>| -> Result<Model, String> {
-        Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), p.clone(), errors, duration, &memory).map(|(m, _)| m)
+        let at = |node: &Node, blocks: &[Vec<usize>], classes: &[Class]| memory(node, blocks, classes, setup.hbar_over_mass);
+        Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), p.clone(), errors, duration, &at).map(|(m, _)| m)
     };
 
     // The scout's model buys no tables: they are bought on the nodes the trajectories walked before (`13_node.md`
