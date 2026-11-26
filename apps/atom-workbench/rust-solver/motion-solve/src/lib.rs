@@ -324,3 +324,5 @@ fn failures(runs: &[(Trajectory, Outcome)]) -> Option<String> {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod measure;
