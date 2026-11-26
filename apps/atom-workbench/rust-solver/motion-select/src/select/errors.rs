@@ -77,31 +77,43 @@ pub(crate) fn relative_scattering(accounts: &Accounts, atom: &Atom, m: usize) ->
     }
 }
 
-/// The walks' kinetic temperature (µK) at each output: the held walks' weighted velocity variance, k_BT = m·Var v,
-/// the axes' mean (the reference's T for the relative terms; the window's cloud motion is not taken out here).
+/// The walks' kinetic temperature (µK) at each output: over the readings inside the windows the output reads
+/// (`windows_of`, the same windows its rows read), at each reading the held walks' weighted velocity variance,
+/// k_BT = m·Var v, the axes' mean, averaged over those readings (the reference's T for the relative terms and T's
+/// allowance; the window's cloud motion is not taken out here). Not the one reading at the output: the paths are a few
+/// walks (PGC3D: 4, about 9 degrees of freedom a reading), whose instantaneous variance fell to 1.4 µK between 9.4 and
+/// 4.6 and made e_path's |A_T|/T_ref 2.43 (AUDIT2_refnode_measured §14.2); the window's mean is the functional every
+/// other path reading is booked by.
 pub(crate) fn walked_temperature(accounts: &Accounts, times: &[f64]) -> Vec<f64> {
     let Some(paths) = accounts.paths.as_ref() else { return vec![0.0; times.len()] };
     let hm = accounts.hbar_over_mass;
+    let at = |t: f64| -> Option<f64> {
+        let (mut w, mut m1, mut m2) = (0.0, [0.0; 3], [0.0; 3]);
+        for p in &paths.set.paths {
+            if p.lost_at.is_some_and(|l| l <= t) {
+                continue;
+            }
+            if let Some(&(_, _, v)) = p.history.iter().take_while(|x| x.0 <= t).last() {
+                w += p.weight;
+                for a in 0..3 {
+                    m1[a] += p.weight * v[a];
+                    m2[a] += p.weight * v[a] * v[a];
+                }
+            }
+        }
+        (w > 0.0 && hm > 0.0).then(|| (0..3).map(|a| (m2[a] / w - (m1[a] / w).powi(2)).max(0.0) / (hm * KT_PER_UK)).sum::<f64>() / 3.0)
+    };
+    let readings: Vec<f64> = paths.set.paths.iter().map(|p| &p.history).max_by_key(|h| h.len()).map(|h| h.iter().map(|x| x.0).collect()).unwrap_or_default();
     times
         .iter()
         .map(|&t| {
-            let (mut w, mut m1, mut m2) = (0.0, [0.0; 3], [0.0; 3]);
-            for p in &paths.set.paths {
-                if p.lost_at.is_some_and(|l| l <= t) {
-                    continue;
-                }
-                if let Some(&(_, _, v)) = p.history.iter().take_while(|x| x.0 <= t).last() {
-                    w += p.weight;
-                    for a in 0..3 {
-                        m1[a] += p.weight * v[a];
-                        m2[a] += p.weight * v[a] * v[a];
-                    }
-                }
+            let windows = windows_of(paths, t);
+            let inner: Vec<f64> = readings.iter().copied().filter(|&u| windows.iter().any(|&wi| paths.windows[wi].0 <= u && u <= paths.windows[wi].1)).filter_map(at).collect();
+            if inner.is_empty() {
+                at(t).unwrap_or(0.0)
+            } else {
+                inner.iter().sum::<f64>() / inner.len() as f64
             }
-            if w <= 0.0 || hm <= 0.0 {
-                return 0.0;
-            }
-            (0..3).map(|a| (m2[a] / w - (m1[a] / w).powi(2)).max(0.0) / (hm * KT_PER_UK)).sum::<f64>() / 3.0
         })
         .collect()
 }
