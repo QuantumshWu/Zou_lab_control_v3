@@ -636,3 +636,17 @@ fn the_windows_are_the_prototypes_octaves_of_tau_0() {
     assert_eq!(g[0].0 .0, 0.0);
     assert!(g.iter().enumerate().all(|(j, x)| x.1 == j as u64));
 }
+
+#[test]
+fn a_probe_level_with_e_nodes_past_its_shares_halves_h_without_more_sub_steps() {
+    let shares = (2e-3, 4e-3);
+    let e = |nodes: [f64; 2], steps: [f64; 2]| paths::ProbeErrors { nodes, steps };
+    // PGC3D's h 7.59 µs at one sub-step: e_nodes and e_steps both past; h halved, no sub-step doubled.
+    assert_eq!(probe_next(e([3.1e-2, 5.0e-1], [1.5e-2, 6.2e-2]), 1, false, false, None, shares), ProbeNext::Halve("h halved: e_nodes past its shares"));
+    // e_nodes within, e_steps past: the sub-steps doubled.
+    assert_eq!(probe_next(e([1e-3, 1e-3], [1e-2, 1e-2]), 1, false, false, None, shares), ProbeNext::Double);
+    // Both within and half the coarser level's: taken.
+    assert_eq!(probe_next(e([1.9e-4, 1.3e-3], [1e-6, 5e-6]), 1, false, false, Some(e([2.9e-3, 1.8e-2], [8e-6, 1e-4])), shares), ProbeNext::Take("taken"));
+    // At the finest level whatever stands is taken.
+    assert_eq!(probe_next(e([3.1e-2, 5.0e-1], [1e-6, 1e-6]), 1, true, false, None, shares), ProbeNext::Take("taken at the finest level"));
+}

@@ -150,12 +150,18 @@ fn measure() {
     let begun = Instant::now();
     // The pilot's level lines, kept for the summary's levels (the log's own words: tests only).
     let levels: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    // The selection's counts line, the last one (a recheck selects again): the summary's `select.*` keys.
+    let selected: std::sync::Arc<std::sync::Mutex<Option<String>>> = Default::default();
     if std::env::var("ZLC_TRACE").as_deref() != Ok("0") {
         // Each line with the seconds since the start.
         let kept = levels.clone();
+        let counts = selected.clone();
         motion_core::trace::set_sink(Some(Box::new(move |line| {
             if line.starts_with("[pilot] rung ") && line.contains(" pairs (") {
                 kept.lock().unwrap().push(line.to_string());
+            }
+            if let Some(rest) = line.strip_prefix("[select] counts ") {
+                *counts.lock().unwrap() = Some(rest.to_string());
             }
             eprintln!("{:7.1} s  {line}", begun.elapsed().as_secs_f64())
         })));
@@ -184,6 +190,11 @@ fn measure() {
                     summary.count(&format!("work.{stage}"), format!("{work:.4e}"));
                 }
                 tightest(&s.approximations, &mut summary);
+                for pair in selected.lock().unwrap().as_deref().unwrap_or("").split(' ') {
+                    if let Some((k, v)) = pair.split_once('=') {
+                        summary.count(&format!("select.{k}"), v);
+                    }
+                }
                 summary.count("digest", digest(&s));
                 for (stage, ms) in &s.record.stage_times_ms {
                     summary.time(&format!("{stage}.wall_s"), ms / 1e3);

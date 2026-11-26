@@ -578,6 +578,10 @@ fn settle(paths: &Paths, path: &Path, model: &Model, reference: bool, landing: &
             break;
         }
         let (k, whole) = (pw.k, pw.whole);
+        motion_core::trace::line("select", || {
+            let from = at.map_or("the path's start".to_string(), |wi| format!("window {wi}"));
+            format!("P grown on walk {} ({}), {}: {} → {}, from {from}", path.walk, if path.late { "run's end" } else { "start" }, if reference { "reference" } else { "model" }, old_k.0, if whole { "the whole sector".to_string() } else { k.to_string() })
+        });
         let entry = at.and_then(|wi| pw.s.entries.get(&paths.window_ids[wi])?.iter().cloned().collect::<Option<Vec<_>>>().map(|e| (paths.window_ids[wi], e)));
         let s = std::mem::replace(&mut pw.s, empty_scan());
         pw.sweep = None;

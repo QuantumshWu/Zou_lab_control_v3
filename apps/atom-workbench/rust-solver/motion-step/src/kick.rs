@@ -12,7 +12,49 @@
 
 use motion_core::{Mat, Vec3, Work, C64, COMPLEX, MOVED};
 
-/// The weighted state sums S_{k,j} (spec §4): per (slot, node) one n × n complex matrix.
+/// The decomposition's blocks as the sums and forms read them (AUDIT2_FINAL E15): per state its block's states,
+/// ascending, and the elements q·n + p of the pairs within a block, ascending. Every generator form, its decay and its
+/// gradients has no element between the blocks (`Picture::new`'s precondition), so a form or a trace against one is
+/// summed on these alone -- in the dense order, each skipped term an exact zero: the same bits.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub(crate) struct Pattern {
+    pub n: usize,
+    pub members: Vec<Vec<usize>>,
+    pub pairs: Vec<usize>,
+}
+
+impl Pattern {
+    /// The pattern of `blocks`, a partition of the n states. Work: none counted (set-up).
+    pub fn of(blocks: &[Vec<usize>], n: usize) -> Pattern {
+        let mut members = vec![Vec::new(); n];
+        for b in blocks {
+            let mut sorted = b.clone();
+            sorted.sort_unstable();
+            for &p in b {
+                members[p] = sorted.clone();
+            }
+        }
+        let pairs = (0..n).flat_map(|q| members[q].iter().map(move |&p| q * n + p).collect::<Vec<_>>()).collect();
+        Pattern { n, members, pairs }
+    }
+
+    /// x†Mx for an n × n row-major M with no element between the blocks. Work: a `COMPLEX` a pair and n.
+    pub fn form(&self, m: &[C64], x: &[C64]) -> C64 {
+        let n = x.len();
+        let mut s = C64::ZERO;
+        for p in 0..n {
+            let mut row = C64::ZERO;
+            for &q in &self.members[p] {
+                row = row.mul_add(m[p * n + q], x[q]);
+            }
+            s = s.mul_add(x[p].conj(), row);
+        }
+        s
+    }
+}
+
+/// The weighted state sums S_{k,j} (spec §4): per (slot, node) one n × n complex matrix, on the pattern's pairs (nought
+/// between the blocks).
 #[derive(Clone, Debug, PartialEq, Default)]
 pub(crate) struct Sums {
     pub slots: usize,
@@ -21,13 +63,16 @@ pub(crate) struct Sums {
     pub sums: Vec<Mat>,
     /// `add`'s scratch for ρ (n × n), reused point after point.
     rho: Vec<C64>,
+    /// The pairs within a block (`Pattern::pairs`).
+    pairs: Vec<usize>,
 }
 
 impl Sums {
-    /// Zero sums. Work: `MOVED` per element.
-    pub fn new(slots: usize, nodes: usize, n: usize) -> (Sums, Work) {
+    /// Zero sums on the pattern's pairs. Work: `MOVED` per element.
+    pub fn new(slots: usize, nodes: usize, pattern: &Pattern) -> (Sums, Work) {
+        let n = pattern.n;
         let sums = (0..slots * nodes).map(|_| Mat { rows: n, cols: n, data: vec![C64::ZERO; n * n] }).collect();
-        (Sums { slots, nodes, sums, rho: vec![C64::ZERO; n * n] }, Work(MOVED * (slots * nodes * n * n) as f64))
+        (Sums { slots, nodes, sums, rho: vec![C64::ZERO; n * n], pairs: pattern.pairs.clone() }, Work(MOVED * (slots * nodes * n * n) as f64))
     }
 
     /// The sums back to zero, their storage kept (a panel's sums reused panel after panel). Work: `MOVED` per element.
@@ -66,17 +111,16 @@ impl Sums {
     }
 
     /// Adds one quadrature point: the weight w·τ (µs), the Lagrange values ℓ_j(s), the slots' phases at s and x.
-    /// Work: n² `COMPLEX` for ρ, n² `COMPLEX` per (slot, node).
+    /// Work: a `COMPLEX` a pair for ρ, and one a pair per (slot, node).
     pub fn add(&mut self, weight: f64, lagrange: &[f64], phases: &[C64], x: &[C64]) -> Work {
         let n = x.len();
         let norm: f64 = x.iter().map(|c| c.norm_sqr()).sum();
         let scale = weight / norm;
         let rho = &mut self.rho;
         rho.resize(n * n, C64::ZERO);
-        for q in 0..n {
-            for p in 0..n {
-                rho[q * n + p] = (x[q] * x[p].conj()).scale(scale);
-            }
+        for &e in &self.pairs {
+            let (q, p) = (e / n, e % n);
+            rho[e] = (x[q] * x[p].conj()).scale(scale);
         }
         for k in 0..self.slots {
             for j in 0..self.nodes {
@@ -85,12 +129,12 @@ impl Sums {
                     continue;
                 }
                 let s = &mut self.sums[k * self.nodes + j];
-                for (e, r) in s.data.iter_mut().zip(rho.iter()) {
-                    *e = e.mul_add(c, *r);
+                for &e in &self.pairs {
+                    s.data[e] = s.data[e].mul_add(c, rho[e]);
                 }
             }
         }
-        Work(COMPLEX * ((1 + self.slots * self.nodes) * n * n) as f64 + 3.0 * n as f64)
+        Work(COMPLEX * ((1 + self.slots * self.nodes) * self.pairs.len()) as f64 + 3.0 * n as f64)
     }
 }
 

@@ -394,7 +394,7 @@ fn fast_noise_is_the_fast_resolvent_of_the_probes() {
     let (f, du) = folded(&s, &p);
     let mut draw = Draw(3);
     let probes = [draw.mat(N, true), draw.mat(N, true), draw.mat(N, true)];
-    let (k, work) = fast_noise(&f, &du, &probes).unwrap();
+    let (k, work) = fast_noise(&f, &du, &fast_solve(&f, &du).unwrap().0, &probes);
     assert!(work.0 > 0.0);
     // Brute force: L̂'s eigenpairs; the fast ones decay faster than 1/µs here (the slow ones much slower).
     let l = dense(&s);
@@ -1197,7 +1197,7 @@ fn fast_noise_is_its_three_parts() {
     let (f, du) = folded(&s, &p);
     let mut draw = Draw(3);
     let probes = [draw.mat(N, true), draw.mat(N, true), draw.mat(N, true)];
-    let (k, work) = fast_noise(&f, &du, &probes).unwrap();
+    let (k, work) = fast_noise(&f, &du, &fast_solve(&f, &du).unwrap().0, &probes);
     let mut total = Work::default();
     let mut fs: [Vec<C64>; 3] = Default::default();
     for (slot, probe) in fs.iter_mut().zip(&probes) {
@@ -1207,7 +1207,7 @@ fn fast_noise_is_its_three_parts() {
         let (want, _) = s.functional(probe);
         assert_eq!(*slot, want, "functional is the sector's");
     }
-    let (places, w) = fast_noise_places(&f, &du, &fs).unwrap();
+    let (places, w) = fast_noise_places(&f, &du, &fast_solve(&f, &du).unwrap().0, &fs);
     total += w;
     for (a, kv) in places.iter().enumerate() {
         let (h, w) = operator(&f, kv);
@@ -1215,4 +1215,39 @@ fn fast_noise_is_its_three_parts() {
         assert_eq!(h.0.data, k[a].0.data, "axis {a}");
     }
     assert_eq!(total.0, work.0);
+}
+
+/// The fast coordinate's two forms (AUDIT2_FINAL E12), k_Q = (I − XY)⁻ᵀw by the q-dimensional factor and
+/// w + Yᵀ(I − YX)⁻ᵀXᵀw by the s-dimensional one, are one quantity: they agree to the rounding of the larger.
+#[test]
+fn the_fast_coordinate_s_two_forms_agree() {
+    let (s, _, _) = sector();
+    let p = slow_set(&s);
+    let (f, du) = folded(&s, &p);
+    let mut draw = Draw(5);
+    let fs: [Vec<C64>; 3] = std::array::from_fn(|_| (0..f.dimension).map(|_| c(draw.next(), draw.next())).collect());
+    let (by_q, _) = fast_noise_places(&f, &du, &fast_solve_by(&f, &du, true).unwrap().0, &fs);
+    let (by_s, _) = fast_noise_places(&f, &du, &fast_solve_by(&f, &du, false).unwrap().0, &fs);
+    let size = by_s.iter().flatten().map(|c| c.abs()).fold(0.0, f64::max);
+    let apart = by_q.iter().flatten().zip(by_s.iter().flatten()).map(|(a, b)| (*a - *b).abs()).fold(0.0, f64::max);
+    eprintln!("q {} s {}: apart {apart:.3e} of {size:.3e}", f.x.rows, f.x.cols);
+    assert!(apart <= 1e-12 * size, "{apart:e} of {size:e}");
+}
+
+/// `Sector::of_generator` (AUDIT2_FINAL D13) on the node's own generator at t is `Sector::of`, bit for bit: the
+/// step's K_f at rest (no Doppler diagonal) is what it was.
+#[test]
+fn of_generator_is_of_on_the_node_s_own_generator() {
+    let t = 0.3;
+    let node = node(t);
+    let (_, _, blocks) = model();
+    let (g, _) = composed(&node, t, 0.0, [0.0; 3]);
+    let (mut be, _) = decompose(&g, &blocks).unwrap();
+    let n_g: Vec<usize> = blocks.iter().map(|b| ground_locals(b).len()).collect();
+    refine_ground(&mut be, &g, &n_g).unwrap();
+    let (s, w) = Sector::of(&node, &be, t).unwrap();
+    let (own, _) = generator_at(&node, t);
+    let (s2, w2) = Sector::of_generator(&node, &own, &be, t).unwrap();
+    assert_eq!((&s.mu, &s.c.data, &s.ground_like), (&s2.mu, &s2.c.data, &s2.ground_like));
+    assert!(w2.0 < w.0);
 }

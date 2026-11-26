@@ -13,9 +13,9 @@ use crate::brownian::Brownian;
 use crate::cut;
 use crate::domain::{fastest_decay, resolved};
 use crate::jump::find;
-use crate::kick::{kick, Sums};
+use crate::kick::{kick, Pattern, Sums};
 use crate::noise::{diffusion, factor, fast_noise_on_step, spreading, through, total_force};
-use crate::photon::{channels_at, emit};
+use crate::photon::{channels_at, emit, ChannelLayout};
 use crate::picture::{Picture, Term};
 use crate::quadrature::lay;
 use crate::reference::Reference;
@@ -159,6 +159,10 @@ pub(crate) struct Context<'m> {
     pub blocks: Vec<Vec<usize>>,
     /// The domain's fastest decay (1/µs).
     pub limit: f64,
+    /// The channels' layout (`photon::ChannelLayout`), made once a run.
+    pub channels: ChannelLayout,
+    /// The blocks as the sums and forms read them (`kick::Pattern`).
+    pub pattern: Pattern,
     pub explicit: bool,
     pub seed: u64,
     pub trajectory: u64,
@@ -184,6 +188,7 @@ impl<'m> Context<'m> {
         let split = model.split();
         let parts: Option<Vec<Vec<usize>>> = split.split.then(|| split.parts.iter().flatten().cloned().collect());
         let blocks = parts.clone().unwrap_or_else(|| structure.blocks.clone());
+        let pattern = Pattern::of(&blocks, model.retained().states.len());
         let mut reference = [0.0; GROUND];
         reference[state.min(GROUND - 1)] = 1.0;
         Context {
@@ -195,6 +200,8 @@ impl<'m> Context<'m> {
             beats,
             blocks,
             limit: fastest_decay(&model.atom().emission, GROUND),
+            channels: ChannelLayout::of(model.layout(), model.split()),
+            pattern,
             explicit: model.is_explicit(),
             seed,
             trajectory,
@@ -297,20 +304,6 @@ fn lagrange(explicit: bool, s: f64) -> [f64; 3] {
     }
 }
 
-/// ⟨x|M|x⟩ of a row-major n × n slice.
-fn form(m: &[C64], x: &[C64]) -> C64 {
-    let n = x.len();
-    let mut s = C64::ZERO;
-    for p in 0..n {
-        let mut row = C64::ZERO;
-        for q in 0..n {
-            row = row.mul_add(m[p * n + q], x[q]);
-        }
-        s = s.mul_add(x[p].conj(), row);
-    }
-    s
-}
-
 /// ⟨a|M|b⟩ of a row-major n × n slice.
 fn bilinear(m: &[C64], a: &[C64], b: &[C64]) -> C64 {
     let n = a.len();
@@ -369,7 +362,7 @@ impl Step {
         for (i, p) in predicted.iter_mut().enumerate() {
             let mut f = 0.0;
             for k in 0..slots {
-                f += (at_middle[k] * form(mid.gradient(i, k), &state.psi)).re;
+                f += (at_middle[k] * ctx.pattern.form(mid.gradient(i, k), &state.psi)).re;
             }
             *p = tau * (-f / norm0 + reference_gradient[i]);
         }
@@ -414,7 +407,7 @@ impl Step {
             let mut h = 0.0;
             for (node, lj) in nodes.iter().zip(&l) {
                 for k in 0..slots {
-                    h += lj * (phase(k, s) * form(node.decay(k), x)).re;
+                    h += lj * (phase(k, s) * ctx.pattern.form(node.decay(k), x)).re;
                 }
             }
             h / norm
@@ -496,10 +489,10 @@ impl Step {
         let mut stream = Stream::new(ctx.seed, Purpose::Jump(state.jumps), ctx.trajectory);
         let mut log_threshold = stream.uniform().ln();
         work += ELEMENTARY;
-        let (mut sums, w) = Sums::new(slots, nodes.len(), n);
+        let (mut sums, w) = Sums::new(slots, nodes.len(), &ctx.pattern);
         work += w.0;
         // A panel's sums, made once a step and cleared panel after panel.
-        let (mut part, w) = Sums::new(slots, nodes.len(), n);
+        let (mut part, w) = Sums::new(slots, nodes.len(), &ctx.pattern);
         work += w.0;
         let (mut s_a, mut x_a, mut law_a) = (-0.5, x0, state.log_norm);
         let (mut x_mid, mut jump_kick, mut photons) = (None, [0.0; 3], Vec::new());
@@ -513,7 +506,7 @@ impl Step {
                 s_a = lo;
             }
             while s_a < hi {
-                let (skip, w) = picture.begin(s_a, hi, &x_a);
+                let (skip, w) = picture.begin(s_a, hi, &x_a).map_err(|e| refuse(e, work))?;
                 work += w.0;
                 // The dense output's quintic, booked over the skip's width (spec §2): ∫x dt as the nodes' deviation.
                 interpolated += skip.bound * (hi - s_a) * tau;
@@ -791,7 +784,7 @@ impl Step {
                     }
                     Some(j) => {
                         phases_into(&mut scratch, j.u);
-                        let (channels, w) = channels_at(&nodes, &lag(j.u)[..nodes.len()], &scratch, model.split());
+                        let (channels, w) = channels_at(&ctx.channels, &nodes, &lag(j.u)[..nodes.len()], &scratch);
                         work += w.0;
                         let _pe = crate::prof::section(crate::prof::Id::JumpPhoton);
                         let (photon, w) = emit(&channels, model.classes(), model.atom().lab_map(), &x_end, &mut stream).map_err(StepError::Failed)?;
@@ -844,7 +837,7 @@ impl Step {
         work += w.0;
         // The diffusion on the middle state.
         let x_m = x_mid.expect("the middle is passed");
-        let (channels, w) = channels_at(&[&mid], &[1.0], &at_middle, model.split());
+        let (channels, w) = channels_at(&ctx.channels, &[&mid], &[1.0], &at_middle);
         work += w.0;
         // The channels' second moment, the node's (`Probes::gradient`).
         let (gradient, w) = mid.gradient_moment(&at_middle, &x_m);
@@ -864,7 +857,7 @@ impl Step {
             let _pk = crate::prof::section(crate::prof::Id::KfTotal);
             let slope: [Mat; 3] = std::array::from_fn(|a| Mat { rows: n, cols: n, data: fp[a].data.iter().zip(&fm[a].data).map(|(p, m)| (*p - *m).scale(1.0 / tau)).collect() });
             work += 6.0 * (n * n) as f64;
-            let (k, account, w) = fast_noise_on_step(&mid, &ctx.blocks, tm, &f0, &slope, v, beat).map_err(StepError::Failed)?;
+            let (k, account, w) = fast_noise_on_step(&mid, &ctx.blocks, tm, &f0, &slope, v, &state_doppler, beat).map_err(StepError::Failed)?;
             work += w.0;
             fast_account = (account.0 * tau, account.1 * tau);
             fast_k = Some((k, f0));
