@@ -15,7 +15,7 @@ use crate::domain::{fastest_decay, resolved};
 use crate::jump::find;
 use crate::kick::{kick, Sums};
 use crate::noise::{diffusion, factor, fast_noise_on_step, spreading, through, total_force};
-use crate::photon::{channels_at, emit};
+use crate::photon::{channels_at, emit, ChannelLayout};
 use crate::picture::{Picture, Term};
 use crate::quadrature::lay;
 use crate::reference::Reference;
@@ -159,6 +159,8 @@ pub(crate) struct Context<'m> {
     pub blocks: Vec<Vec<usize>>,
     /// The domain's fastest decay (1/µs).
     pub limit: f64,
+    /// The channels' layout (`photon::ChannelLayout`), made once a run.
+    pub channels: ChannelLayout,
     pub explicit: bool,
     pub seed: u64,
     pub trajectory: u64,
@@ -195,6 +197,7 @@ impl<'m> Context<'m> {
             beats,
             blocks,
             limit: fastest_decay(&model.atom().emission, GROUND),
+            channels: ChannelLayout::of(model.layout(), model.split()),
             explicit: model.is_explicit(),
             seed,
             trajectory,
@@ -791,7 +794,7 @@ impl Step {
                     }
                     Some(j) => {
                         phases_into(&mut scratch, j.u);
-                        let (channels, w) = channels_at(&nodes, &lag(j.u)[..nodes.len()], &scratch, model.split());
+                        let (channels, w) = channels_at(&ctx.channels, &nodes, &lag(j.u)[..nodes.len()], &scratch);
                         work += w.0;
                         let _pe = crate::prof::section(crate::prof::Id::JumpPhoton);
                         let (photon, w) = emit(&channels, model.classes(), model.atom().lab_map(), &x_end, &mut stream).map_err(StepError::Failed)?;
@@ -844,7 +847,7 @@ impl Step {
         work += w.0;
         // The diffusion on the middle state.
         let x_m = x_mid.expect("the middle is passed");
-        let (channels, w) = channels_at(&[&mid], &[1.0], &at_middle, model.split());
+        let (channels, w) = channels_at(&ctx.channels, &[&mid], &[1.0], &at_middle);
         work += w.0;
         // The channels' second moment, the node's (`Probes::gradient`).
         let (gradient, w) = mid.gradient_moment(&at_middle, &x_m);

@@ -53,13 +53,13 @@ pub(crate) fn diffusion(
         {
             let (mut r, mut m) = (0.0, [0.0; 3]);
             for ch in channels.iter().filter(|ch| ch.class == class && ch.part == part) {
-                let u = ch.value.apply(x).0;
-                let du: [Vec<C64>; 3] = std::array::from_fn(|i| ch.gradient[i].apply(x).0);
+                let u = ch.apply(0, x).0;
+                let du: [Vec<C64>; 3] = std::array::from_fn(|i| ch.apply(1 + i, x).0);
                 r += u.iter().map(|z| z.norm_sqr()).sum::<f64>();
                 for i in 0..3 {
                     m[i] += inner(&u, &du[i]).im;
                 }
-                work += COMPLEX * (4 * n * n + 4 * n) as f64;
+                work += COMPLEX * (4 * ch.at.len() + 4 * n) as f64;
             }
             if r == 0.0 {
                 continue;

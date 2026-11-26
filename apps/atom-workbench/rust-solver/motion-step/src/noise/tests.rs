@@ -1,10 +1,9 @@
 use super::*;
 use motion_atom::Quadratic;
 
-fn plane(gamma: f64, k: f64) -> ChannelAt {
+fn plane(gamma: f64, k: f64) -> ChannelAt<'static> {
     let l = C64::real(gamma.sqrt());
-    let one = |z: C64| Mat { rows: 1, cols: 1, data: vec![z] };
-    ChannelAt { class: 0, axis: 2, part: None, value: one(l), gradient: [one(C64::new(0.0, k) * l), one(C64::ZERO), one(C64::ZERO)] }
+    ChannelAt { class: 0, axis: 2, part: None, n: 1, at: &[(0, 0)], v: vec![l, C64::new(0.0, k) * l, C64::ZERO, C64::ZERO] }
 }
 
 #[test]

@@ -14,8 +14,8 @@
 //!   absorption's mean and second moment the step carries (`noise.rs`).
 //! - The photon's form is computed on the nodes once; no separate exact photon node.
 
-use motion_core::{Mat, Stream, Vec3, Work, C64, COMPLEX, DIVISION, ELEMENTARY, MOVED};
-use motion_model::{Class, Node, Split};
+use motion_core::{Stream, Vec3, Work, C64, COMPLEX, DIVISION, ELEMENTARY, MOVED};
+use motion_model::{Class, Node, NodeLayout, Split};
 
 /// One jump's photon (spec §6).
 #[derive(Clone, Debug, PartialEq)]
@@ -34,60 +34,125 @@ pub(crate) struct Photon {
 
 /// One channel at a time of the step: its class, its axis, the part its columns lie in (split models: a channel is
 /// L′_c P_b, its columns in one part), L and ∇L (spec §6).
+///
+/// L and its gradients on the channel's entries (b, a), row-major (the layout's, `ChannelLayout`): the channels' own
+/// sparsity (AUDIT2_FINAL E14; before, four dense n × n matrices a channel, cleared and applied whole).
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct ChannelAt {
+pub(crate) struct ChannelAt<'a> {
     pub class: usize,
     pub axis: usize,
     pub part: Option<usize>,
-    pub value: Mat,
-    pub gradient: [Mat; 3],
+    /// The states' number n.
+    pub n: usize,
+    /// The entries (b, a).
+    pub at: &'a [(u16, u16)],
+    /// Per entry its four values: L, ∂_xL, ∂_yL, ∂_zL (entry-major).
+    pub v: Vec<C64>,
+}
+
+impl ChannelAt<'_> {
+    /// u = Mx, M = L (`which` 0) or ∂_iL (`which` 1 + i). Work: a `COMPLEX` an entry.
+    pub fn apply(&self, which: usize, x: &[C64]) -> (Vec<C64>, Work) {
+        let mut u = vec![C64::ZERO; self.n];
+        for (&(b, a), v) in self.at.iter().zip(self.v.chunks_exact(4)) {
+            u[b as usize] = u[b as usize].mul_add(v[which], x[a as usize]);
+        }
+        (u, Work(COMPLEX * self.at.len() as f64))
+    }
+}
+
+/// The channels' layout of a model, made once a run (`Context::of`): per (class, spherical axis q, part) its entries,
+/// the union of its components' (b, a), row-major; per component its channel and its entries' places there. A split
+/// model's component lies in one part (12 §6.1): its part is `Split::part_of` of an element's source a.
+#[derive(Clone, Debug)]
+pub(crate) struct ChannelLayout {
+    n: usize,
+    channels: Vec<(usize, usize, Option<usize>, Vec<(u16, u16)>)>,
+    /// Per class and component: its channel and its entries' places in the channel's entries.
+    places: Vec<Vec<(usize, Vec<u32>)>>,
+}
+
+impl ChannelLayout {
+    /// The layout of the node layout `layout` on the split `split`. Work: none counted (set-up).
+    pub fn of(layout: &NodeLayout, split: &Split) -> ChannelLayout {
+        let n = layout.n;
+        let mut channels: Vec<(usize, usize, Option<usize>, Vec<(u16, u16)>)> = Vec::new();
+        let mut of: Vec<Vec<usize>> = Vec::new();
+        for (class, cl) in layout.classes.iter().enumerate() {
+            let mut row = Vec::with_capacity(cl.components.len());
+            for c in &cl.components {
+                let part = if split.split { c.entries.first().and_then(|&(_, a)| split.part_of(a as usize)).map(|p| p as usize) } else { None };
+                let axis = c.axis as usize;
+                let at = match channels.iter().position(|o| o.0 == class && o.1 == axis && o.2 == part) {
+                    Some(i) => i,
+                    None => {
+                        channels.push((class, axis, part, Vec::new()));
+                        channels.len() - 1
+                    }
+                };
+                channels[at].3.extend_from_slice(&c.entries);
+                row.push(at);
+            }
+            of.push(row);
+        }
+        let mut place = vec![u32::MAX; n * n];
+        let mut places: Vec<Vec<(usize, Vec<u32>)>> = of.iter().map(|row| row.iter().map(|&o| (o, Vec::new())).collect()).collect();
+        for (o, channel) in channels.iter_mut().enumerate() {
+            channel.3.sort_unstable();
+            channel.3.dedup();
+            for (i, &(b, a)) in channel.3.iter().enumerate() {
+                place[b as usize * n + a as usize] = i as u32;
+            }
+            for (class, cl) in layout.classes.iter().enumerate() {
+                for (k, c) in cl.components.iter().enumerate() {
+                    if of[class][k] == o {
+                        places[class][k].1 = c.entries.iter().map(|&(b, a)| place[b as usize * n + a as usize]).collect();
+                    }
+                }
+            }
+            for &(b, a) in &channel.3 {
+                place[b as usize * n + a as usize] = u32::MAX;
+            }
+        }
+        ChannelLayout { n, channels, places }
+    }
 }
 
 /// The channels at the step fraction of `lagrange` and `phases`: Σ_j ℓ_j Σ_k e^{−iΩ_k t}·L_{j,k} over the step's nodes
 /// (one or three) and the beat components (`Node::component`, sparse: each element (b, a) of a component on its slot),
-/// gathered per (class, spherical axis q, part) into dense n × n matrices. A split model's component lies in one part
-/// (12 §6.1): its part is `Split::part_of` of an element's source a. Precondition: the nodes of one model (one layout);
-/// `phases[k]` slot k's phase at the time. Work: per node and element 4 `COMPLEX`, the matrices' clearing.
-pub(crate) fn channels_at(nodes: &[&Node], lagrange: &[f64], phases: &[C64], split: &Split) -> (Vec<ChannelAt>, Work) {
-    let n = nodes[0].dimension();
-    let zero = || Mat { rows: n, cols: n, data: vec![C64::ZERO; n * n] };
-    let mut out: Vec<ChannelAt> = Vec::new();
-    // Per (class, component) the index of its ChannelAt.
-    let mut index: Vec<Vec<usize>> = Vec::new();
-    for (class, layout) in nodes[0].classes().iter().enumerate() {
-        let mut of_class = Vec::with_capacity(layout.components.len());
-        for c in &layout.components {
-            let part = if split.split { c.entries.first().and_then(|&(_, a)| split.part_of(a as usize)).map(|p| p as usize) } else { None };
-            let axis = c.axis as usize;
-            let at = match out.iter().position(|o| o.class == class && o.axis == axis && o.part == part) {
-                Some(i) => i,
-                None => {
-                    out.push(ChannelAt { class, axis, part, value: zero(), gradient: [zero(), zero(), zero()] });
-                    out.len() - 1
-                }
-            };
-            of_class.push(at);
-        }
-        index.push(of_class);
-    }
-    let mut work = MOVED * (4 * n * n * out.len()) as f64;
+/// gathered per (class, spherical axis q, part) on the channel's entries of `layout` (`Sparse`; each entry summed in
+/// the order the dense matrices were, so the channels and what they apply are the same bit for bit). Precondition: the
+/// nodes of the layout's model; `phases[k]` slot k's phase at the time. Work: per node and element 4 `COMPLEX`, the
+/// channels' entries moved.
+pub(crate) fn channels_at<'a>(layout: &'a ChannelLayout, nodes: &[&Node], lagrange: &[f64], phases: &[C64]) -> (Vec<ChannelAt<'a>>, Work) {
+    let _p = crate::prof::section(crate::prof::Id::Channels);
+    let n = layout.n;
+    let mut work = 0.0;
+    let mut out: Vec<ChannelAt> = layout
+        .channels
+        .iter()
+        .map(|(class, axis, part, at)| {
+            work += 4.0 * MOVED * at.len() as f64;
+            ChannelAt { class: *class, axis: *axis, part: *part, n, at, v: vec![C64::ZERO; 4 * at.len()] }
+        })
+        .collect();
     for (node, &l) in nodes.iter().zip(lagrange) {
         if l == 0.0 {
             continue;
         }
-        for (class, layout) in node.classes().iter().enumerate() {
-            for k in 0..layout.components.len() {
+        for (class, row) in layout.places.iter().enumerate() {
+            for (k, (o, places)) in row.iter().enumerate() {
                 let (c, values, gradients) = node.component(class, k);
                 let f = phases[c.slot as usize].scale(l);
-                let o = &mut out[index[class][k]];
-                for (e, &(b, a)) in c.entries.iter().enumerate() {
-                    let at = b as usize * n + a as usize;
-                    o.value.data[at] = o.value.data[at].mul_add(f, values[e]);
-                    for i in 0..3 {
-                        o.gradient[i].data[at] = o.gradient[i].data[at].mul_add(f, gradients[e][i]);
+                let o = &mut out[*o];
+                for (e, &i) in places.iter().enumerate() {
+                    let v = &mut o.v[4 * i as usize..4 * i as usize + 4];
+                    v[0] = v[0].mul_add(f, values[e]);
+                    for g in 0..3 {
+                        v[1 + g] = v[1 + g].mul_add(f, gradients[e][g]);
                     }
                 }
-                work += 4.0 * COMPLEX * c.entries.len() as f64;
+                work += 4.0 * COMPLEX * places.len() as f64;
             }
         }
     }
@@ -114,7 +179,7 @@ pub(crate) fn sources(channels: &[ChannelAt]) -> Vec<(usize, Option<usize>)> {
 /// the jump's `Jump(j)` stream after its threshold; x the state at u*; some source with a positive weight.
 /// Guarantee: the source (class, part) by its weight, the direction by its dipole pattern, the polarization by its
 /// weight; Err where no source has a positive finite weight (the model's decay and its photons contradict). Work: per
-/// channel n² `COMPLEX`, the draws' `ELEMENTARY`s.
+/// channel its entries' `COMPLEX`, the draws' `ELEMENTARY`s.
 pub(crate) fn emit(channels: &[ChannelAt], classes: &[Class], lab: &[[C64; 3]; 3], x: &[C64], stream: &mut Stream) -> Result<(Photon, Work), String> {
     let n = x.len();
     let norm: f64 = x.iter().map(|c| c.norm_sqr()).sum();
@@ -124,11 +189,11 @@ pub(crate) fn emit(channels: &[ChannelAt], classes: &[Class], lab: &[[C64; 3]; 3
     for (class, part) in sources(channels) {
         let mut u: [Vec<C64>; 3] = [vec![C64::ZERO; n], vec![C64::ZERO; n], vec![C64::ZERO; n]];
         for c in channels.iter().filter(|c| c.class == class && c.part == part) {
-            let (v, _) = c.value.apply(x);
+            let (v, w) = c.apply(0, x);
             for (e, f) in u[c.axis].iter_mut().zip(&v) {
                 *e += *f;
             }
-            work += COMPLEX * (n * n) as f64;
+            work += w.0 + n as f64;
         }
         let weight: f64 = u.iter().map(|ua| ua.iter().map(|c| c.norm_sqr()).sum::<f64>()).sum::<f64>() / norm;
         options.push((class, part, u, weight));
@@ -194,9 +259,9 @@ pub(crate) fn emit(channels: &[ChannelAt], classes: &[Class], lab: &[[C64; 3]; 3
     let rate: f64 = u.iter().map(|ua| ua.iter().map(|c| c.norm_sqr()).sum::<f64>()).sum();
     for c in channels.iter().filter(|c| c.class == class && c.part == part) {
         for i in 0..3 {
-            let (du, _) = c.gradient[i].apply(x);
+            let (du, w) = c.apply(1 + i, x);
             absorbed[i] += inner(&u[c.axis], &du).im;
-            work += COMPLEX * (n * n + n) as f64;
+            work += w.0 + COMPLEX * n as f64;
         }
     }
     let bound = classes[class].absorbed;
