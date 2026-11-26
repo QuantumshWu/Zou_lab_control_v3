@@ -274,26 +274,32 @@ pub fn fold_slow(sector: &Sector, p: &[usize]) -> Result<(Fold, Work), Unseparat
         }
     }
     work += Work((DIVISION + 2.0 * COMPLEX) * (q * s) as f64);
-    // The map's buffers, reused over its steps (the products written in place, round 16).
-    let (mut xm, mut wm, mut zf, mut xz) = (Mat::zeros(q, s), Mat::default(), Mat::default(), Mat::default());
-    let map = |x: &[C64]| -> (Vec<C64>, Mat, Work) {
-        xm.data.copy_from_slice(x);
-        let mut w = Mat::mul_into(&c_f, &xm, &mut wm);
-        w += wm.add_scaled(C64::ONE, &c_s);
-        let mut zs = Mat::default();
-        let w1 = basis.land_parts_into(&wm, p, &f, &mut zs, &mut zf);
-        let w2 = Mat::mul_into(&xm, &zs, &mut xz);
-        let next = xz.data.iter().zip(&zf.data).zip(&den).map(|((a, b), r)| (*a - *b) * *r).collect();
-        (next, zs, w + w1 + w2 + Work(2.0 * COMPLEX * (q * s) as f64))
-    };
     let (bc, w) = basis.land(&c_s, &f);
     work += w;
     let first: Vec<C64> = bc.data.iter().zip(&den).map(|(a, r)| -(*a * *r)).collect();
     work += Work(COMPLEX * (q * s) as f64);
-    let mapped = fixed_point(first, d, 2, &mut work, map).ok_or(Unseparated { what: Stage::Map })?;
+    // The map's buffers on this thread, reused over its steps and from fold to fold (the products written in place,
+    // round 16; every entry written before it is read). Z_S the last step's, as the fixed point hands back.
+    let (mapped, z_s) = SLOW.with(|cell| -> Result<_, Unseparated> {
+        let mut scratch = cell.borrow_mut();
+        let SlowScratch { xm, wm, zs, zf, xz } = &mut *scratch;
+        xm.rows = q;
+        xm.cols = s;
+        xm.data.resize(q * s, C64::ZERO);
+        let map = |x: &[C64]| -> (Vec<C64>, (), Work) {
+            xm.data.copy_from_slice(x);
+            let mut w = Mat::mul_into(&c_f, xm, wm);
+            w += wm.add_scaled(C64::ONE, &c_s);
+            let w1 = basis.land_parts_into(wm, p, &f, zs, zf);
+            let w2 = Mat::mul_into(xm, zs, xz);
+            let next = xz.data.iter().zip(&zf.data).zip(&den).map(|((a, b), r)| (*a - *b) * *r).collect();
+            (next, (), w + w1 + w2 + Work(2.0 * COMPLEX * (q * s) as f64))
+        };
+        let mapped = fixed_point(first, d, 2, &mut work, map).ok_or(Unseparated { what: Stage::Map })?;
+        Ok((mapped, zs.clone()))
+    })?;
     let dx = Mat { rows: q, cols: s, data: mapped.next.iter().zip(&mapped.x).map(|(a, b)| *a - *b).collect() };
     let x = Mat { rows: q, cols: s, data: mapped.x };
-    let z_s = mapped.aux;
     let mut lambda = z_s.clone();
     for (i, m) in mu_s.iter().enumerate() {
         lambda[(i, i)] = lambda[(i, i)] + *m;
@@ -364,6 +370,21 @@ pub fn solve_s(fold: &Fold, rhs: &Mat, scale: f64) -> Result<(Solved, Work), Uns
         let err = if size > 0.0 { after_last(change / size, solved.ratio) } else { 0.0 };
         Ok((Solved { y, r_s, err, sep }, work))
     })
+}
+
+/// `fold_slow`'s buffers on this thread (the map's products and parts): sized by the largest fold met, never shrunk;
+/// written before read. `fold_slow` makes no nested call for the same thread.
+#[derive(Default)]
+struct SlowScratch {
+    xm: Mat,
+    wm: Mat,
+    zs: Mat,
+    zf: Mat,
+    xz: Mat,
+}
+
+thread_local! {
+    static SLOW: std::cell::RefCell<SlowScratch> = std::cell::RefCell::new(SlowScratch::default());
 }
 
 /// `solve_s`'s buffers on this thread (the fixed point's products and parts): sized by the largest solve met, never
