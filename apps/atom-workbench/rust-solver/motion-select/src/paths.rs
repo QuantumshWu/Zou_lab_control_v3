@@ -160,6 +160,10 @@ pub struct Accounts {
     /// Per model, in the order given: the reference first.
     pub models: Vec<Account>,
     pub walks: Vec<WalkWindow>,
+    /// Per path, model and node V recorded: that node's energy rates as a window's (`window` the node's place on the
+    /// path, `rows` empty), the landings' white part and error of the window holding it beside -- the loss's and T's
+    /// samples (`convert::pool`), on the finest unit the rates stand on.
+    pub nodes: Vec<WalkWindow>,
     /// The paths walked (their weights, groups, histories), as given.
     pub paths: Option<Paths>,
     /// The loss energy's escape value (rad/µs) and ħ/m (µm²/µs).
@@ -189,6 +193,8 @@ struct PathModel {
     e_fold: Vec<f64>,
     e_fibre: f64,
     windows: Vec<Option<WalkWindow>>,
+    /// Per node V recorded its energy rates (`Accounts::nodes`).
+    nodes: Vec<WalkWindow>,
     memory: f64,
     work: Work,
     /// Whether a variant left the densities on this path within the h side (`slow_set::left`): the caller halves h.
@@ -722,6 +728,7 @@ fn finish(paths: &Paths, path: &Path, model: &Model, pw: &mut PathWalk) -> Resul
         e_fold: Vec::with_capacity(nw),
         e_fibre: s.e_fibre,
         windows: Vec::with_capacity(nw),
+        nodes: s_nodes(&pw.s, &sweep),
         memory: s.memory,
         coarse,
         work,
@@ -791,6 +798,25 @@ fn finish(paths: &Paths, path: &Path, model: &Model, pw: &mut PathWalk) -> Resul
         }
     }
     Ok((pm, work))
+}
+
+/// Per node V recorded its energy rates (`Accounts::nodes`): the loss energy, H_a and W_a from the sweeps, F̄, v and the
+/// trap's force.
+fn s_nodes(s: &Scanned, sweep: &record::Sweep) -> Vec<WalkWindow> {
+    s.records
+        .iter()
+        .enumerate()
+        .map(|(k, (i, r))| WalkWindow {
+            window: *i,
+            energy: r.energy,
+            heating: sweep.heating[k],
+            power: sweep.power[k],
+            force: r.mean_force,
+            velocity: r.velocity,
+            trap_force: r.trap_force,
+            ..WalkWindow::default()
+        })
+        .collect()
 }
 
 /// The difference of two models' rows (candidate − reference).
@@ -980,10 +1006,15 @@ pub(crate) fn combine(paths: &Paths, models: &[&Model], walks: Vec<ModelWalk>) -
             for (m, per_window) in d.into_iter().enumerate() {
                 let hm = models[m].scene().hbar_over_mass();
                 for (wi, x) in per_window.into_iter().enumerate() {
-                    let (Some((white, error)), Some(ww)) = (x, out[m].windows[wi].as_mut()) else { continue };
-                    for a in 0..3 {
-                        ww.heating[a] += hm * 2.0 * white[a] / motion_core::units::KT_PER_UK;
-                        ww.heating_error[a] += hm * 2.0 * error[a] / motion_core::units::KT_PER_UK;
+                    let Some((white, error)) = x else { continue };
+                    let win = paths.windows[wi];
+                    let inside_win = |node: &WalkWindow| inside(path.nodes[node.window].0, win);
+                    let pm = &mut out[m];
+                    for ww in pm.windows[wi].iter_mut().chain(pm.nodes.iter_mut().filter(|n| inside_win(n))) {
+                        for a in 0..3 {
+                            ww.heating[a] += hm * 2.0 * white[a] / motion_core::units::KT_PER_UK;
+                            ww.heating_error[a] += hm * 2.0 * error[a] / motion_core::units::KT_PER_UK;
+                        }
                     }
                 }
             }
@@ -1005,6 +1036,7 @@ pub(crate) fn combine(paths: &Paths, models: &[&Model], walks: Vec<ModelWalk>) -
     let mut accounts = Accounts {
         models: Vec::with_capacity(models.len()),
         walks: Vec::new(),
+        nodes: Vec::new(),
         paths: Some(paths.clone()),
         escape: 0.0,
         hbar_over_mass: models.first().map(|m| m.scene().hbar_over_mass()).unwrap_or(0.0),
@@ -1017,6 +1049,9 @@ pub(crate) fn combine(paths: &Paths, models: &[&Model], walks: Vec<ModelWalk>) -
             accounts.memory = accounts.memory.max(pm.memory);
             for w in pm.windows.iter().flatten() {
                 accounts.walks.push(WalkWindow { path: pi, model: mi, ..w.clone() });
+            }
+            for w in &pm.nodes {
+                accounts.nodes.push(WalkWindow { path: pi, model: mi, ..w.clone() });
             }
         }
     }

@@ -1,5 +1,5 @@
-//! The readings pooled by energy (spec `17_select.md` §2.2 step 1, §2.3's tangent): every path window of the
-//! reference and the candidate as one sample (its loss energy, its time weight), the equal-count bins,
+//! The readings pooled by energy (spec `17_select.md` §2.2 step 1): every node V recorded on the reference and the
+//! candidate as one sample (its loss energy, its time weight), the equal-count bins,
 //! ⌈√(paths × readings per path)⌉ of them, each with its time-weighted conditional means. The loss and the
 //! temperature share one set of bins.
 
@@ -44,18 +44,20 @@ fn momentum_diffusion(h: f64, hbar_over_mass: f64) -> f64 {
 pub(crate) fn samples(accounts: &Accounts, candidate: usize, keep: &dyn Fn(usize) -> bool) -> Vec<Sample> {
     let Some(paths) = accounts.paths.as_ref() else { return Vec::new() };
     let hm = accounts.hbar_over_mass;
-    let find = |m: usize, p: usize, w: usize| accounts.walks.iter().find(|x| x.model == m && x.path == p && x.window == w);
-    let mut out = Vec::new();
-    // The windows from the current τ_mem on in their segment (the prototype's T over the stretches past the memory
-    // time; the opening's transient is the rows' alone).
-    let read = |w: usize| {
-        let origin = if paths.window_ids[w] >> 32 == 1 { paths.late.unwrap_or(0.0) } else { 0.0 };
-        paths.windows[w].0 - origin >= paths.memory.min(paths.length)
+    // One sample a node V recorded on both models (`Accounts::nodes`): the finest unit the rates stand on, so the
+    // samples do not depend on how the windows are cut (the energy bins average them); its weight the path's times the
+    // node spacing. From the current τ_mem on in its segment (the prototype's T over the stretches past the memory time;
+    // the opening's transient is the rows' alone).
+    let at: std::collections::HashMap<(usize, usize), &WalkWindow> = accounts.nodes.iter().filter(|x| x.model == candidate).map(|x| ((x.path, x.window), x)).collect();
+    let read = |p: usize, node: usize| {
+        let path = &paths.set.paths[p];
+        let origin = if path.late { paths.late.unwrap_or(0.0) } else { 0.0 };
+        path.nodes.get(node).is_some_and(|n| n.0 - origin >= paths.memory.min(paths.length))
     };
-    for r in accounts.walks.iter().filter(|w| w.model == 0 && keep(w.path) && read(w.window)) {
-        let Some(c) = find(candidate, r.path, r.window) else { continue };
-        let (w0, w1) = paths.windows[r.window];
-        out.push(sample(r, c, paths.set.paths[r.path].weight * (w1 - w0), hm));
+    let mut out = Vec::new();
+    for r in accounts.nodes.iter().filter(|w| w.model == 0 && keep(w.path) && read(w.path, w.window)) {
+        let Some(c) = at.get(&(r.path, r.window)) else { continue };
+        out.push(sample(r, c, paths.set.paths[r.path].weight * paths.spacing, hm));
     }
     out
 }
