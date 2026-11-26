@@ -83,6 +83,8 @@ impl Summary {
         self.count(&format!("{stage}.nodes"), runs.iter().map(|(_, o)| o.walked.nodes).sum::<u64>());
     }
     fn print(&self) {
+        // On its own line: the test harness leaves "test measure::measure ... " open before it.
+        println!();
         for (k, v) in self.counts.iter().chain(&self.times) {
             println!("summary {k} {v}");
         }
