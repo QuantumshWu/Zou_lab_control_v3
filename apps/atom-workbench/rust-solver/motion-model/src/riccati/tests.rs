@@ -1233,3 +1233,21 @@ fn the_fast_coordinate_s_two_forms_agree() {
     eprintln!("q {} s {}: apart {apart:.3e} of {size:.3e}", f.x.rows, f.x.cols);
     assert!(apart <= 1e-12 * size, "{apart:e} of {size:e}");
 }
+
+/// `Sector::of_generator` (AUDIT2_FINAL D13) on the node's own generator at t is `Sector::of`, bit for bit: the
+/// step's K_f at rest (no Doppler diagonal) is what it was.
+#[test]
+fn of_generator_is_of_on_the_node_s_own_generator() {
+    let t = 0.3;
+    let node = node(t);
+    let (_, _, blocks) = model();
+    let (g, _) = composed(&node, t, 0.0, [0.0; 3]);
+    let (mut be, _) = decompose(&g, &blocks).unwrap();
+    let n_g: Vec<usize> = blocks.iter().map(|b| ground_locals(b).len()).collect();
+    refine_ground(&mut be, &g, &n_g).unwrap();
+    let (s, w) = Sector::of(&node, &be, t).unwrap();
+    let (own, _) = generator_at(&node, t);
+    let (s2, w2) = Sector::of_generator(&node, &own, &be, t).unwrap();
+    assert_eq!((&s.mu, &s.c.data, &s.ground_like), (&s2.mu, &s2.c.data, &s2.ground_like));
+    assert!(w2.0 < w.0);
+}

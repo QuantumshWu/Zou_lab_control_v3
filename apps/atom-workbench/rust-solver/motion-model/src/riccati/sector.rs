@@ -35,7 +35,17 @@ impl Sector {
     /// Ω₀ = 0; the crate's convention, module documentation; on scenes with beats the nodes are laid by the beat, each
     /// one a static node, spec §9). `Err` where `spectrum` errs.
     pub fn of(node: &Node, eig: &BlockEig, t: f64) -> Result<(Sector, Work), String> {
-        let (spectrum, mut work) = Sector::spectrum(node, eig, t)?;
+        let (g, work) = generator_at(node, t);
+        let (sector, w) = Sector::of_generator(node, &g, eig, t)?;
+        Ok((sector, work + w))
+    }
+
+    /// The sector of a node's channels on the generator `g` (n × n at time t) in place of the node's own: `of` with
+    /// the generator given -- the step's K_f on the rest generator with the path's Doppler diagonal (AUDIT2_FINAL D13,
+    /// `14_step.md` §7 steps 1–2). Precondition: `eig` the block decomposition of g's rest part, as `of`'s. Guarantee:
+    /// as `of`'s, μ from g. Work: the closure's reads, μ and C (`refill`), counted.
+    pub fn of_generator(node: &Node, g: &Mat, eig: &BlockEig, t: f64) -> Result<(Sector, Work), String> {
+        let (spectrum, mut work) = spectrum_with(node, g, eig, t)?;
         let n = node.dimension();
         let phases: Vec<C64> = node.beats().iter().map(|w| C64::cis(-w.value * t)).collect();
         // Each channel on its values' nonzeros, composed there, read off the node's sparse components.
@@ -70,32 +80,8 @@ impl Sector {
     /// off the ground states (rows of node states < `GROUND` alone; then so does the composed channel), and where
     /// the blocks do not number the node's n states.
     pub fn spectrum(node: &Node, eig: &BlockEig, t: f64) -> Result<(Spectrum, Work), String> {
-        let n = node.dimension();
-        let phases: Vec<C64> = node.beats().iter().map(|w| C64::cis(-w.value * t)).collect();
-        let mut work = Work(ELEMENTARY * phases.len() as f64);
-        let mut g = Mat::zeros(n, n);
-        for (k, ph) in phases.iter().enumerate() {
-            for (e, x) in g.data.iter_mut().zip(node.generator(k)) {
-                *e = e.mul_add(*x, *ph);
-            }
-        }
-        work += Work(COMPLEX * (phases.len() * n * n) as f64);
-        // The channels' components, sparse: their values on the ground rows alone; the closure follows each value's
-        // and each gradient's nonzero places apart, as the dense matrices' structure.
-        let views = channel_views(node);
-        let mut maps: Vec<Vec<(usize, usize)>> = Vec::new();
-        for (c, ch) in views.iter().enumerate() {
-            for p in &ch.parts {
-                if let Some((i, _)) = p.nonzero(None).find(|&(i, _)| i >= GROUND.min(n)) {
-                    return Err(format!("channel {c} lands on state {i}, not a ground state"));
-                }
-                maps.push(p.nonzero(None).collect());
-                for i in 0..3 {
-                    maps.push(p.nonzero(Some(i)).collect());
-                }
-            }
-        }
-        let (spectrum, w) = spectrum_of(&g, eig, t, &maps)?;
+        let (g, work) = generator_at(node, t);
+        let (spectrum, w) = spectrum_with(node, &g, eig, t)?;
         Ok((spectrum, work + w))
     }
 
@@ -123,6 +109,43 @@ impl Sector {
         let Spectrum { dimension, mu, ground_like, basis, t } = spectrum;
         (Sector { dimension, mu, c, ground_like, basis, t }, work)
     }
+}
+
+/// The node's generator at time t, Ĝ(t) = Σ_k Ĝ_k e^{−iΩ_k t} (`Sector::of`, `Sector::spectrum`; the step's K_f
+/// composes it here too). Work: S·n² `COMPLEX`.
+pub fn generator_at(node: &Node, t: f64) -> (Mat, Work) {
+    let n = node.dimension();
+    let phases: Vec<C64> = node.beats().iter().map(|w| C64::cis(-w.value * t)).collect();
+    let mut work = Work(ELEMENTARY * phases.len() as f64);
+    let mut g = Mat::zeros(n, n);
+    for (k, ph) in phases.iter().enumerate() {
+        for (e, x) in g.data.iter_mut().zip(node.generator(k)) {
+            *e = e.mul_add(*x, *ph);
+        }
+    }
+    work += Work(COMPLEX * (phases.len() * n * n) as f64);
+    (g, work)
+}
+
+/// The μ part of a node's channels on the generator g (`Sector::spectrum`, `Sector::of_generator`). Work: counted.
+fn spectrum_with(node: &Node, g: &Mat, eig: &BlockEig, t: f64) -> Result<(Spectrum, Work), String> {
+    let n = node.dimension();
+    // The channels' components, sparse: their values on the ground rows alone; the closure follows each value's
+    // and each gradient's nonzero places apart, as the dense matrices' structure.
+    let views = channel_views(node);
+    let mut maps: Vec<Vec<(usize, usize)>> = Vec::new();
+    for (c, ch) in views.iter().enumerate() {
+        for p in &ch.parts {
+            if let Some((i, _)) = p.nonzero(None).find(|&(i, _)| i >= GROUND.min(n)) {
+                return Err(format!("channel {c} lands on state {i}, not a ground state"));
+            }
+            maps.push(p.nonzero(None).collect());
+            for i in 0..3 {
+                maps.push(p.nonzero(Some(i)).collect());
+            }
+        }
+    }
+    spectrum_of(g, eig, t, &maps)
 }
 
 /// `Err` where the channel `c`'s matrix `l` has an entry on a row of a node state ≥ `GROUND` (the refill lands on the

@@ -857,7 +857,7 @@ impl Step {
             let _pk = crate::prof::section(crate::prof::Id::KfTotal);
             let slope: [Mat; 3] = std::array::from_fn(|a| Mat { rows: n, cols: n, data: fp[a].data.iter().zip(&fm[a].data).map(|(p, m)| (*p - *m).scale(1.0 / tau)).collect() });
             work += 6.0 * (n * n) as f64;
-            let (k, account, w) = fast_noise_on_step(&mid, &ctx.blocks, tm, &f0, &slope, v, beat).map_err(StepError::Failed)?;
+            let (k, account, w) = fast_noise_on_step(&mid, &ctx.blocks, tm, &f0, &slope, v, &state_doppler, beat).map_err(StepError::Failed)?;
             work += w.0;
             fast_account = (account.0 * tau, account.1 * tau);
             fast_k = Some((k, f0));

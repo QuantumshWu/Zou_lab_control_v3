@@ -148,23 +148,31 @@ pub(crate) struct FastPart {
 }
 
 /// K_f of one node at time t (spec §7 steps 1–5, 9): the sector of the node's states in its own dressed basis (its
-/// rest group's block decomposition, `motion_model::decompose`), the slow set every ground-like pair, the first map with
+/// rest group's block decomposition, `motion_model::decompose`, both with the path's Doppler diagonal `doppler`), the slow set every ground-like pair, the first map with
 /// its k/k+1 account (`riccati::fold_slow`: the closed first map, the plain second reading q̂, more only where the last ratio is `MAP_AGAIN` or more; `riccati::dual` likewise) and the closed form `riccati::fast_noise` on the
 /// probes. Saturated to unseparated (step 9): the coherences between driven states (ground-like dressed states of a
 /// block that holds an excited state) and spectators (those of an all-ground block) are moved into the fast set and the
 /// fold made once more. Err: unseparated again, or the node's sector not made -- the trajectory fails ("快部分的光子
 /// 不成", `18_solve.md` §5). Work: the parts', counted.
-pub(crate) fn fast_part(node: &Node, blocks: &[Vec<usize>], t: f64, probes: &[Mat; 3]) -> Result<(FastPart, Work), String> {
+pub(crate) fn fast_part(node: &Node, blocks: &[Vec<usize>], t: f64, probes: &[Mat; 3], doppler: &[f64]) -> Result<(FastPart, Work), String> {
     let n = node.dimension();
-    let g0 = Mat { rows: n, cols: n, data: node.generator(0).to_vec() };
+    // The rest generator and the node's at t, each with the path's Doppler diagonal K_s·v (spec §7 steps 1–2,
+    // AUDIT2_FINAL D13: the step's own frame, as its propagation's Ĥ₀).
+    let mut g0 = Mat { rows: n, cols: n, data: node.generator(0).to_vec() };
+    let (mut g, wg) = riccati::generator_at(node, t);
+    for (s, d) in doppler.iter().enumerate() {
+        g0[(s, s)] += C64::real(*d);
+        g[(s, s)] += C64::real(*d);
+    }
+    let mut work = wg.0 + 2.0 * n as f64;
     let _p = crate::prof::section(crate::prof::Id::KfDecompose);
     let (eig, w0) = decompose(&g0, blocks).map_err(|e| format!("the fast part's decomposition failed ({e:?})"))?;
     drop(_p);
     let _p = crate::prof::section(crate::prof::Id::KfSector);
-    let (sector, w1) = Sector::of(node, &eig, t)?;
+    let (sector, w1) = Sector::of_generator(node, &g, &eig, t)?;
     drop(_p);
     let _p = crate::prof::section(crate::prof::Id::KfFoldSlow);
-    let mut work = w0.0 + w1.0;
+    work += w0.0 + w1.0;
     let slow: Vec<usize> = (0..sector.dimension).filter(|&k| sector.ground_like[k]).collect();
     let made = match riccati::fold_slow(&sector, &slow) {
         Ok(made) => made,
@@ -216,7 +224,8 @@ pub(crate) fn fast_part(node: &Node, blocks: &[Vec<usize>], t: f64, probes: &[Ma
 /// propagator, ∫₀^∞ s e^{𝓛†s}ds = 𝓡†² gives K + 𝓡†²Ḟ + 𝓡†²𝓛̇†𝓡†F = K + 𝓡†𝓡†(Ḟ + 𝓛̇†K): the old engine's
 /// K + 𝓡_Q†𝓡_Q†(dF/ds + (d𝓛/ds)†K) with s the forward time along the path, and R3's 𝓡_f†[dK_f/dt]. Ḟ the probes'
 /// slope from the end nodes' (`probe_slope`, forward), 𝓛̇†K in the lab basis (`Rates::of(node, v, t).adjoint`, at the
-/// velocity v); 𝓡_f† each a `fast_noise` on the middle's fold. Returns K and the step's account (relative, per unit
+/// velocity v); 𝓡_f† each a `fast_noise` on the middle's fold, made on the generator with the path's Doppler diagonal
+/// `doppler` (K_s·v per state, `fast_part`). Returns K and the step's account (relative, per unit
 /// time): the fold's map error and the white-noise approximation's (ν/κ_F,min)², ν the step's largest beat rate
 /// `beat`. Work: one fold, three closed forms, the adjoint derivative's products, counted.
 pub(crate) fn fast_noise_on_step(
@@ -226,9 +235,10 @@ pub(crate) fn fast_noise_on_step(
     probes: &[Mat; 3],
     probe_slope: &[Mat; 3],
     velocity: Vec3,
+    doppler: &[f64],
     beat: f64,
 ) -> Result<([Herm; 3], (f64, f64), Work), String> {
-    let (mid, w0) = fast_part(node, blocks, t, probes)?;
+    let (mid, w0) = fast_part(node, blocks, t, probes, doppler)?;
     let _p = crate::prof::section(crate::prof::Id::KfFirstOrder);
     let (rates, wr) = Rates::of(node, velocity, t);
     let mut work = w0.0 + wr.0;
