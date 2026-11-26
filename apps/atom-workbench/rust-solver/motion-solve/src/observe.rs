@@ -17,6 +17,7 @@
 //! - **Counting** (`15_stats.md` §2.3): a trajectory counts at an output where it has a result there, held or lost; a
 //!   lost one before the output is lost there; unresolved and failed ones are uncounted after they ended.
 
+use std::borrow::Borrow;
 use crate::setup::Setup;
 use motion_atom::Trap;
 use motion_core::units::GROUP;
@@ -181,15 +182,15 @@ pub(crate) fn outputs(setup: &Setup, schedule: &Schedule, runs: &[(Trajectory, O
 /// `outputs` on the request's diagonal `initial`. The runs' groups are numbered 0..g in their order for the
 /// estimators -- whatever groups they are (a batch of new groups, a checkpoint's runs so far): `estimate` takes the
 /// groups 0..g. Work: the estimators'.
-pub(crate) fn outputs_of(initial: &[f64], schedule: &Schedule, runs: &[(Trajectory, Outcome)]) -> (Vec<Outputs>, Work) {
-    let mut labels: Vec<usize> = runs.iter().map(|(t, _)| group_of(t.start.trajectory)).collect();
+pub(crate) fn outputs_of<R: Borrow<(Trajectory, Outcome)>>(initial: &[f64], schedule: &Schedule, runs: &[R]) -> (Vec<Outputs>, Work) {
+    let mut labels: Vec<usize> = runs.iter().map(|run| group_of(run.borrow().0.start.trajectory)).collect();
     labels.sort_unstable();
     labels.dedup();
     let rank = |o: Observation| Observation { group: labels.binary_search(&o.group).expect("a run's group"), ..o };
     let mut work = Work::default();
     let mut all = Vec::with_capacity(schedule.times.len());
     for (k, &t) in schedule.times.iter().enumerate() {
-        let observations: Vec<Observation> = runs.iter().map(|run| rank(observation(initial, schedule, run, k))).collect();
+        let observations: Vec<Observation> = runs.iter().map(|run| rank(observation(initial, schedule, run.borrow(), k))).collect();
         let (o, w) = estimate(t, &observations, labels.len(), &schedule.context);
         work += w;
         all.push(o);
@@ -198,9 +199,9 @@ pub(crate) fn outputs_of(initial: &[f64], schedule: &Schedule, runs: &[(Trajecto
 }
 
 /// The mean emitted photon k² over the runs' jumps (rad²/µm²), none without a jump (`01_principles.md` §2, T_sc).
-pub(crate) fn photon_k2(runs: &[(Trajectory, Outcome)]) -> Option<f64> {
-    let jumps: u64 = runs.iter().map(|(_, o)| o.jumps).sum();
-    let sum: f64 = runs.iter().map(|(_, o)| o.photon_k2).sum();
+pub(crate) fn photon_k2<R: Borrow<(Trajectory, Outcome)>>(runs: &[R]) -> Option<f64> {
+    let jumps: u64 = runs.iter().map(|run| run.borrow().1.jumps).sum();
+    let sum: f64 = runs.iter().map(|run| run.borrow().1.photon_k2).sum();
     (jumps > 0).then(|| sum / jumps as f64)
 }
 

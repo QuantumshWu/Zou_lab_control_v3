@@ -48,6 +48,7 @@ use motion_stats::{
     Observation, Outputs, Quantity, Read, Verdict,
 };
 use motion_step::{Outcome, Trajectory};
+use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::f64::consts::PI;
 
@@ -268,20 +269,20 @@ struct Levels {
 /// same trajectories at 4τ where run: a look whose three levels refute the order (`refuted`: the old engine's
 /// statistical test, on the looks the order bears on) is not within. Returns the read and the run level's observations at the analysis times (`[time][run]`).
 /// Work: the estimators'.
-pub(crate) fn pair(
+pub(crate) fn pair<R: Borrow<(Trajectory, Outcome)>>(
     hbar_over_mass: f64,
     schedule: &Schedule,
     candidates: &[f64],
-    fine: &[(Trajectory, Outcome)],
-    coarse: &[(Trajectory, Outcome)],
-    coarsest: Option<&[(Trajectory, Outcome)]>,
+    fine: &[R],
+    coarse: &[R],
+    coarsest: Option<&[R]>,
 ) -> (PairRead, Vec<Vec<Observation>>) {
-    let mut labels: Vec<usize> = fine.iter().map(|(t, _)| group_of(t.start.trajectory)).collect();
+    let mut labels: Vec<usize> = fine.iter().map(|run| group_of(run.borrow().0.start.trajectory)).collect();
     labels.sort_unstable();
     labels.dedup();
     let g = labels.len();
-    let observe = |runs: &[(Trajectory, Outcome)], t: f64| -> Vec<Observation> {
-        runs.iter().map(|run| observation_at(run, t)).map(|o| Observation { group: labels.binary_search(&o.group).expect("a run's group"), ..o }).collect()
+    let observe = |runs: &[R], t: f64| -> Vec<Observation> {
+        runs.iter().map(|run| observation_at(run.borrow(), t)).map(|o| Observation { group: labels.binary_search(&o.group).expect("a run's group"), ..o }).collect()
     };
     let scales = Scales::of(photon_k2(fine), schedule.context.trap_frequencies, hbar_over_mass);
     let context = &schedule.context;
@@ -524,7 +525,8 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, is_g: bool, ladder: &Ladder,
     // Every level read at every candidate in its runs; the run level's states kept (the recheck's and the pricing's
     // readers), the companion's not.
     let candidates = runner.candidates();
-    let mut level_runs = |tau: f64, groups: usize, states: bool, work: &mut Work, made: &mut HashMap<(u64, u64), (Trajectory, Outcome)>, outbox: &mut Outbox| -> Vec<(Trajectory, Outcome)> {
+    // A level's runs made where missing; the level read by reference into `made` below, never copied.
+    let mut level_runs = |tau: f64, groups: usize, states: bool, work: &mut Work, made: &mut HashMap<(u64, u64), (Trajectory, Outcome)>, outbox: &mut Outbox| {
         let numbers = numbers_of_groups(0, groups);
         let missing: Vec<u64> = numbers.iter().copied().filter(|n| !made.contains_key(&(tau.to_bits(), *n))).collect();
         if !missing.is_empty() {
@@ -536,7 +538,6 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, is_g: bool, ladder: &Ladder,
                 made.insert((tau.to_bits(), run.0.start.trajectory), run);
             }
         }
-        numbers.iter().map(|n| made[&(tau.to_bits(), *n)].clone()).collect()
     };
 
     let mut rung = first_rung(ladder, scouted.tau, &scouted.step_reads);
@@ -546,16 +547,18 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, is_g: bool, ladder: &Ladder,
         outbox.stage(Stage::Pilot { rung, tau: ladder.rungs[rung] });
         let tau = ladder.rungs[rung];
         let clock = trace::on().then(std::time::Instant::now);
-        let fine = level_runs(tau, groups, true, &mut work, &mut made, outbox);
-        let coarse = level_runs(2.0 * tau, groups, false, &mut work, &mut made, outbox);
+        level_runs(tau, groups, true, &mut work, &mut made, outbox);
+        level_runs(2.0 * tau, groups, false, &mut work, &mut made, outbox);
         let ran = clock.map(|c| c.elapsed().as_secs_f64());
-        let coarsest_key = (4.0 * tau).to_bits();
-        let coarsest: Option<Vec<(Trajectory, Outcome)>> = numbers_of_groups(0, groups).iter().map(|n| made.get(&(coarsest_key, *n)).cloned()).collect();
+        let numbers = numbers_of_groups(0, groups);
+        let level = |tau: f64| -> Option<Vec<&(Trajectory, Outcome)>> { numbers.iter().map(|n| made.get(&(tau.to_bits(), *n))).collect() };
+        let (fine, coarse) = (level(tau).expect("the level's runs"), level(2.0 * tau).expect("the companion's runs"));
+        let coarsest = level(4.0 * tau);
         let read_from = clock.map(|c| c.elapsed().as_secs_f64());
         let (read, observed) = pair(setup.hbar_over_mass, schedule, &candidates, &fine, &coarse, coarsest.as_deref());
         trace::line("pilot", || {
             let since = |x: Option<f64>| clock.map_or(0.0, |c| c.elapsed().as_secs_f64()) - x.unwrap_or(0.0);
-            let steps = |runs: &[(Trajectory, Outcome)]| runs.iter().map(|(_, o)| o.steps).sum::<u64>();
+            let steps = |runs: &[&(Trajectory, Outcome)]| runs.iter().map(|(_, o)| o.steps).sum::<u64>();
             format!(
                 "rung {rung} τ {tau} µs, {} pairs ({} groups), steps τ {} + 2τ {}{}: {:?}; {}; {:.2} s (the runs {:.2} s, the read {:.2} s on one thread)",
                 fine.len(),
@@ -620,10 +623,10 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, is_g: bool, ladder: &Ladder,
                 // The run level's readings the result and the product read: the outputs' and the analysis times'.
                 let kept = |t: f64| schedule.times.contains(&t) || analysis.contains(&t);
                 let runs = fine
-                    .into_iter()
-                    .map(|(t, mut o)| {
-                        o.readings.retain(|r| kept(r.t));
-                        (t, o)
+                    .iter()
+                    .map(|&(t, o)| {
+                        let readings = o.readings.iter().filter(|r| kept(r.t)).cloned().collect();
+                        (t.clone(), Outcome { readings, checkpoints: o.checkpoints.clone(), fate: o.fate.clone(), walked: o.walked.clone(), ..*o })
                     })
                     .collect();
                 settled.push((w, Settled { tau, rung, step_errors, analysis, analysis_errors, analysis_observations: observed, runs, groups }));

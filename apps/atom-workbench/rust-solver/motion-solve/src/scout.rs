@@ -130,9 +130,9 @@ pub(crate) fn top_up_numbers(done: usize, n: usize) -> Vec<u64> {
 }
 
 /// The work per µs of runs (spec §2): their counted work over the time they ran.
-pub(crate) fn work_per_us(runs: &[(Trajectory, Outcome)]) -> f64 {
-    let work: f64 = runs.iter().map(|(_, o)| o.work.0).sum();
-    let time: f64 = runs.iter().map(|(t, o)| time_run(t, o)).sum();
+pub(crate) fn work_per_us<R: std::borrow::Borrow<(Trajectory, Outcome)>>(runs: &[R]) -> f64 {
+    let work: f64 = runs.iter().map(|run| run.borrow().1.work.0).sum();
+    let time: f64 = runs.iter().map(|run| time_run(&run.borrow().0, &run.borrow().1)).sum();
     if time > 0.0 {
         work / time
     } else {
