@@ -195,3 +195,35 @@ fn interval_low_below_one_degree_of_freedom() {
     }
     assert_eq!(Spread { se: f64::INFINITY, nu: f64::INFINITY }.interval_low(0.05, 3), f64::INFINITY);
 }
+
+/// A leave-out of `estimate_leaves` is the outputs of the observations without that group (renumbered), to the
+/// round-off of the sums' order: the loss, the rows, T per axis and in total, the velocity and the push.
+#[test]
+fn the_leave_outs_are_the_outputs_without_the_group() {
+    let beta = 0.3;
+    let alphas = [[1.0, 2.0], [0.5, 1.5], [3.0, 2.5], [0.2, 1.1]];
+    let mut observations = vec![];
+    for (g, a) in alphas.iter().enumerate() {
+        for &alpha in a {
+            observations.push(linear(g, alpha, beta));
+        }
+        observations.push(Observation { status: Status::Lost, ..linear(g, 0.0, 0.0) });
+    }
+    let context = Context { hbar_over_mass: 0.5, trap_frequencies: [1.0, 2.0, 0.5] };
+    let (all, leaves, _) = estimate_leaves(5.0, &observations, 4, &context);
+    assert_eq!(all, estimate(5.0, &observations, 4, &context).0);
+    assert_eq!(leaves.len(), 4);
+    for (g, leave) in leaves.iter().enumerate() {
+        let kept: Vec<Observation> = observations.iter().filter(|o| o.group != g).map(|o| Observation { group: if o.group > g { o.group - 1 } else { o.group }, ..o.clone() }).collect();
+        let (want, _) = estimate(5.0, &kept, 3, &context);
+        let near = |a: Option<Estimate>, b: Option<Estimate>| match (a, b) {
+            (Some(a), Some(b)) => close(a.value, b.value, 1e-12),
+            (None, None) => true,
+            _ => false,
+        };
+        assert!(near(Some(leave.loss), Some(want.loss)));
+        assert!(leave.rows.iter().zip(&want.rows).all(|(a, b)| near(Some(*a), Some(*b))));
+        assert!((0..3).all(|a| near(leave.temperature[a], want.temperature[a]) && near(leave.velocity[a], want.velocity[a]) && near(leave.push[a], want.push[a])));
+        assert!(near(leave.temperature_total, want.temperature_total));
+    }
+}
