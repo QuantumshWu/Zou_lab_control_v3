@@ -3,13 +3,9 @@ use super::*;
 /// The lab map of channels written on the lab axes themselves.
 const IDENTITY: [[C64; 3]; 3] = [[C64::ONE, C64::ZERO, C64::ZERO], [C64::ZERO, C64::ONE, C64::ZERO], [C64::ZERO, C64::ZERO, C64::ONE]];
 
-fn one(z: C64) -> Mat {
-    Mat { rows: 1, cols: 1, data: vec![z] }
-}
-
 /// A z-dipole channel of class 0 on one state with an absorbed wave vector along x.
-fn dipole(k_abs: f64) -> ChannelAt {
-    ChannelAt { class: 0, axis: 2, part: None, value: one(C64::real(2.0)), gradient: [one(C64::new(0.0, 2.0 * k_abs)), one(C64::ZERO), one(C64::ZERO)] }
+fn dipole(k_abs: f64) -> ChannelAt<'static> {
+    ChannelAt { class: 0, axis: 2, part: None, n: 1, at: &[(0, 0)], v: vec![C64::real(2.0), C64::new(0.0, 2.0 * k_abs), C64::ZERO, C64::ZERO] }
 }
 
 #[test]
@@ -37,7 +33,7 @@ fn the_absorbed_momentum_is_bounded_by_one_photon_s() {
     let (photon, _) = emit(&[dipole(3.0)], &classes, &IDENTITY, &[C64::real(1.0)], &mut stream).unwrap();
     assert!((photon.absorbed[0] - 1.0).abs() < 1e-15);
     let mut stream = Stream::new(5, motion_core::Purpose::Jump(0), 1);
-    let none = ChannelAt { value: one(C64::ZERO), ..dipole(0.0) };
+    let none = ChannelAt { v: vec![C64::ZERO; 4], ..dipole(0.0) };
     assert!(emit(&[none], &classes, &IDENTITY, &[C64::ONE], &mut stream).is_err());
 }
 

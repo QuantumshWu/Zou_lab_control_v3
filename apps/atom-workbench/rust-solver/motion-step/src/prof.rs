@@ -32,11 +32,12 @@ pub enum Id {
     KfFoldSlow,
     KfFastNoise,
     KfFirstOrder,
+    Channels,
 }
 
 /// The sections' names, by `Id`.
 #[cfg_attr(not(feature = "prof"), allow(dead_code))]
-pub const NAMES: [&str; 22] = [
+pub const NAMES: [&str; 23] = [
     "step (total)",
     "reference",
     "node",
@@ -59,6 +60,7 @@ pub const NAMES: [&str; 22] = [
     "kf: fold_slow",
     "kf: fast_noise",
     "kf: first order",
+    "channels",
 ];
 
 #[cfg(feature = "prof")]
