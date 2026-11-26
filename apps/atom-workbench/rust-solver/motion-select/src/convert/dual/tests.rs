@@ -67,3 +67,26 @@ fn a_drift_dominated_backward_solution_stays_a_probability() {
     }
 }
 
+
+#[test]
+fn a_wide_gap_to_the_escape_does_not_carry_the_loss_by_numerical_diffusion() {
+    // PGC3D's top bins (2026-11-26): the highest at −103 rad/µs, a small positive drift 0.033 and D 0.045, the escape
+    // at 0. Over 1000 µs no atom crosses the 103 rad/µs gap; across one cell the drift's one-sided difference read
+    // u = 0.245 there. On the bins' own spacing, and on half of it, u stays a loss below the share, the two alike.
+    let top = |spacing: f64| -> f64 {
+        let n = (7.0 / spacing) as usize + 1;
+        let bins: Vec<Bin> = (0..n)
+            .map(|i| {
+                let e = -110.0 + spacing * i as f64;
+                let mu = if i + 1 == n { 0.033 } else { -0.03 };
+                Bin { energy: e, mu, diffusion: 0.045, d_mu: 0.0, d_diffusion: 0.0, d_power: [0.0; 3], bound: [0.0; 3] }
+            })
+            .collect();
+        let back = backward(&bins, 0.0, 1000.0, 2.0).unwrap();
+        assert!(back.nodes.len() > n, "the gap filled");
+        back.u(-103.0, 1000.0)
+    };
+    let (coarse, fine) = (top(1.0), top(0.5));
+    let share = crate::paths::share();
+    assert!(coarse <= share && fine <= share, "u {coarse:e} on the bins' spacing, {fine:e} on half of it");
+}

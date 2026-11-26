@@ -51,16 +51,43 @@ fn upwind(nodes: &[f64], escape: f64, i: usize, mu: f64) -> [f64; 3] {
     }
 }
 
+/// The gap from the highest bin to the escape value on the bins' own spacing (the coordinator's ruling of
+/// 2026-11-26): ⌈gap / Δ⌉ equal cells, Δ the top two bins' spacing, the nodes added carrying the highest bin's μ and
+/// D. One cell across the gap makes the drift's one-sided difference a numerical diffusion μ·gap/2 there (PGC3D: gap
+/// 103 rad/µs, μ 0.033, 1.7 against D 0.045, u 0.245 where none reaches the escape value). The samples end at the
+/// highest bin: μ and D past it are the nearest data's, an extrapolation (its sign the samples' noise, which the
+/// jackknife reads). Nothing added with fewer than two nodes or no gap wider than Δ.
+fn fill_gap(nodes: &mut Vec<f64>, mu: &mut Vec<f64>, dd: &mut Vec<f64>, escape: f64) {
+    let n = nodes.len();
+    if n < 2 {
+        return;
+    }
+    let (top, spacing) = (nodes[n - 1], nodes[n - 1] - nodes[n - 2]);
+    let gap = escape - top;
+    if !(spacing > 0.0) || !(gap > spacing) {
+        return;
+    }
+    let cells = (gap / spacing).ceil() as usize;
+    let width = gap / cells as f64;
+    let (m, d) = (mu[n - 1], dd[n - 1]);
+    for k in 1..cells {
+        nodes.push(top + width * k as f64);
+        mu.push(m);
+        dd.push(d);
+    }
+}
+
 /// The backward equation on the bins to the time `length` at the lattice step `step` (spec §2.2 steps 2–3).
 /// Precondition: bins' centres ascending below `escape`; step > 0. Guarantee: Crank–Nicolson, second order in τ.
 pub(crate) fn backward(bins: &[Bin], escape: f64, length: f64, step: f64) -> Result<Backward, String> {
-    let nodes: Vec<f64> = bins.iter().map(|b| b.energy).filter(|&e| e < escape).collect();
-    let n = nodes.len();
-    if n == 0 {
+    let mut nodes: Vec<f64> = bins.iter().map(|b| b.energy).filter(|&e| e < escape).collect();
+    if nodes.is_empty() {
         return Err("no energy below the escape value".into());
     }
-    let mu: Vec<f64> = bins.iter().filter(|b| b.energy < escape).map(|b| b.mu).collect();
-    let dd: Vec<f64> = bins.iter().filter(|b| b.energy < escape).map(|b| b.diffusion).collect();
+    let mut mu: Vec<f64> = bins.iter().filter(|b| b.energy < escape).map(|b| b.mu).collect();
+    let mut dd: Vec<f64> = bins.iter().filter(|b| b.energy < escape).map(|b| b.diffusion).collect();
+    fill_gap(&mut nodes, &mut mu, &mut dd, escape);
+    let n = nodes.len();
     // 𝒜 (n × n) and the escape node's column (the boundary's source).
     let mut a = vec![[0.0f64; 3]; n];
     let mut source = vec![0.0; n];
