@@ -138,18 +138,20 @@ pub(crate) struct Sweep {
     pub power: Vec<Vec3>,
 }
 
-/// The map from record k's coordinates to record k + 1's: U_in(k + 1)·T_k·U_out(k). Work: two products, counted.
-fn step(a: &Record, b: &Record, work: &mut Work) -> Result<Mat, String> {
-    let (Some(out), Some(hand), Some(inn)) = (&a.u_out, &a.hand, &b.u_in) else { return Err("a record without its maps".into()) };
-    let (m1, w1) = Mat::mul(hand, out);
-    let (m2, w2) = Mat::mul(inn, &m1);
-    *work += w1 + w2;
-    Ok(m2)
+/// The map from record k's coordinates to record k + 1's, U_in(k + 1)·T_k·U_out(k), into `map` (T_k·U_out(k) into
+/// `half` on the way): on the caller's buffers. Precondition: both records hold their maps (`sweep` checks, and
+/// counts the two products' work in the records' order, as the maps once made first did).
+fn step(a: &Record, b: &Record, half: &mut Mat, map: &mut Mat) {
+    let (Some(out), Some(hand), Some(inn)) = (&a.u_out, &a.hand, &b.u_in) else { unreachable!("checked by sweep") };
+    Mat::mul_into(hand, out, half);
+    Mat::mul_into(inn, half, map);
 }
 
-/// The two backward sweeps per axis over consecutive records (module text). Work: the maps' and the sweeps',
-/// counted.
-pub(crate) fn sweep(records: &[Record], hbar_over_mass: f64) -> Result<(Sweep, Work), String> {
+/// The two backward sweeps per axis over consecutive records (module text), read where they stand (no copy). Each
+/// step's map made where the sweep reaches it, on two buffers (it is read there alone). Work: the maps' and the
+/// sweeps', counted.
+pub(crate) fn sweep<R: std::borrow::Borrow<Record>>(records: &[R], hbar_over_mass: f64) -> Result<(Sweep, Work), String> {
+    let records: Vec<&Record> = records.iter().map(|r| r.borrow()).collect();
     let mut work = Work::default();
     let hm = hbar_over_mass;
     let m = records.len();
@@ -161,10 +163,14 @@ pub(crate) fn sweep(records: &[Record], hbar_over_mass: f64) -> Result<(Sweep, W
             0.5 * (hi - lo)
         })
         .collect();
-    let mut maps = Vec::with_capacity(m.saturating_sub(1));
+    // Every record but the last holds its maps (a missing one refused before any sweep), the two products' work
+    // as `Mat::mul` counts it (n·k·m `COMPLEX` each), in the records' order.
     for k in 0..m.saturating_sub(1) {
-        maps.push(step(&records[k], &records[k + 1], &mut work)?);
+        let (a, b) = (records[k], records[k + 1]);
+        let (Some(out), Some(hand), Some(inn)) = (&a.u_out, &a.hand, &b.u_in) else { return Err("a record without its maps".into()) };
+        work += Work((hand.rows * hand.cols * out.cols) as f64 * COMPLEX) + Work((inn.rows * inn.cols * out.cols) as f64 * COMPLEX);
     }
+    let (mut half, mut map) = (Mat::default(), Mat::default());
     let mut phi = vec![[[[1.0, 0.0], [0.0, 1.0]]; 3]; m];
     for k in 1..m {
         for a in 0..3 {
@@ -185,7 +191,8 @@ pub(crate) fn sweep(records: &[Record], hbar_over_mass: f64) -> Result<(Sweep, W
         let dim = r.source[0].len();
         let later = match (&z, k + 1 < m) {
             (Some(z), true) => {
-                let (p, w) = Mat::mul(z, &maps[k]);
+                step(records[k], records[k + 1], &mut half, &mut map);
+                let (p, w) = Mat::mul(z, &map);
                 work += w;
                 p
             }

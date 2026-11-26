@@ -750,7 +750,7 @@ fn finish(paths: &Paths, path: &Path, model: &Model, pw: &mut PathWalk) -> Resul
     let sweep = match &pw.sweep {
         Some(kept) => kept.clone(),
         None => {
-            let records: Vec<Record> = pw.s.records.iter().map(|(_, r)| r.clone()).collect();
+            let records: Vec<&Record> = pw.s.records.iter().map(|(_, r)| r).collect();
             let (made, w) = record::sweep(&records, model.scene().hbar_over_mass())?;
             work += w;
             let made = std::sync::Arc::new(made);
