@@ -48,7 +48,7 @@
 //! - the hops' Magnus series converges where ∫‖Ã‖ dt < π (Moan and Niesen): per element its hop ∫|c(t)|e^{|Re z|t}dt,
 //!   a pair the geometric mean of its two members' (the balanced pair's 2-norm), and the whole hopped operator -- its
 //!   moduli bounded entrywise by the hopped elements' and the followed shift's -- by Collatz and Wielandt's bound of
-//!   its 2-norm (`norm2_bound`);
+//!   its 2-norm (`norm2_bound`, √(‖·‖₁‖·‖_∞) first);
 //! - both converge: the totals compare (`route`); one: that one; neither: refused;
 //! - **growth**: a dissipative flow contracts, so the propagation's norm at the stops past the launch (the middle and
 //!   the end) above the launch's beyond its rounding through the eigenbasis, 2γ_{2n}·‖V‖₁‖W‖₁, is the propagation's
@@ -205,14 +205,21 @@ impl Followed {
     }
 }
 
-/// A bound of the 2-norm of the nonnegative n × n matrix M (row-major): Collatz and Wielandt's square root of
-/// max_i (MᵀMv)_i/v_i at the power iterates of MᵀM from v = 1, kept while it falls by more than its rounding (it holds
-/// at every iterate). Work: 4n² a round.
-fn norm2_bound(m: &[f64], n: usize) -> (f64, f64) {
+/// A bound of the 2-norm of the nonnegative n × n matrix M (row-major), read against `limit`: first √(‖M‖₁‖M‖_∞),
+/// returned where it is below the limit; else Collatz and Wielandt's square root of max_i (MᵀMv)_i/v_i at the power
+/// iterates of MᵀM from v = 1, kept while it falls by more than its rounding (it holds at every iterate). Work: 2n²,
+/// and 4n² a round of the iterates.
+fn norm2_bound(m: &[f64], n: usize, limit: f64) -> (f64, f64) {
+    let rows = (0..n).map(|a| m[a * n..(a + 1) * n].iter().sum::<f64>()).fold(0.0_f64, f64::max);
+    let cols = (0..n).map(|b| (0..n).map(|a| m[a * n + b]).sum::<f64>()).fold(0.0_f64, f64::max);
+    let first = (rows * cols).sqrt();
+    if first < limit {
+        return (first, (2 * n * n) as f64);
+    }
     let mut v = vec![1.0_f64; n];
     let (mut w, mut u) = (vec![0.0_f64; n], vec![0.0_f64; n]);
     let mut best = f64::INFINITY;
-    let mut work = 0.0;
+    let mut work = (2 * n * n) as f64;
     for _ in 0..4 * n.max(2) {
         for a in 0..n {
             w[a] = (0..n).map(|b| m[a * n + b] * v[b]).sum();
@@ -232,7 +239,7 @@ fn norm2_bound(m: &[f64], n: usize) -> (f64, f64) {
             v[i] = u[i] / top;
         }
     }
-    (best.sqrt(), work)
+    (best.sqrt().min(first), work)
 }
 
 /// P(ρ, D) = Σ_{k=1}^{6} k·S(6, k)·ρ^{6−k}·D^{k−1} (spec §2 "插值余项按元素记账"): the sixth derivative's share of a
@@ -537,7 +544,7 @@ impl Picture {
         for p in 0..n {
             hopped[p * n + p] += tau * shift[p].abs() * w_s;
         }
-        let (whole, w) = norm2_bound(&hopped, n);
+        let (whole, w) = norm2_bound(&hopped, n, pi);
         work += w;
         if !(whole < pi) {
             return Err(format!("the hops' Magnus series leaves its radius on the whole hopped operator ({whole:.3e})"));
