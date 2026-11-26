@@ -68,7 +68,7 @@ pub(crate) fn ledger(
     outputs: &[Outputs],
     analysis: &[Outputs],
     hbar_over_mass: f64,
-) -> (Ledger, Vec<f64>, Verdict) {
+) -> (Ledger, Vec<f64>, Verdict, Option<String>) {
     let scales = Scales::of(photon_k2(runs), schedule.context.trap_frequencies, hbar_over_mass);
     let n = runs.len().max(1);
     // The rates x̄ = X̄/end of the whole run (T and the push, `13_node.md` §4); X̄(t) per time below (`held_deviation`).
@@ -88,6 +88,7 @@ pub(crate) fn ledger(
         estimate: motion_stats::Estimate,
         target: f64,
         strict: f64,
+        parts: [(&'static str, f64); 4],
         step: f64,
     }
     let mut pending = Vec::new();
@@ -101,7 +102,8 @@ pub(crate) fn ledger(
         for (q, e, target) in quantities(o, schedule.halves[k], &scales) {
             let slope = slope(outputs, k, q);
             let step = step_of(accounting.settled.and_then(|s| s.step_errors.get(k)), q);
-            pending.push(Pending { output: k, t: o.t, quantity: q, estimate: e, target, strict: strict.bound(q, e.value, slope, push, path), step });
+            let parts = strict.parts(q, e.value, slope, push, path);
+            pending.push(Pending { output: k, t: o.t, quantity: q, estimate: e, target, strict: strict.bound(q, e.value, slope, push, path), parts, step });
         }
     }
     for (i, o) in analysis.iter().enumerate() {
@@ -110,13 +112,16 @@ pub(crate) fn ledger(
         let path = o.path.map(|p| p.unwrap_or(0.0));
         for (q, e, target) in analysis_quantities(o, &scales) {
             let step = step_of(accounting.settled.and_then(|s| s.analysis_errors.get(i)), q);
-            pending.push(Pending { output: k, t: o.t, quantity: q, estimate: e, target, strict: strict.bound(q, e.value, 0.0, [0.0; 3], path), step });
+            let parts = strict.parts(q, e.value, 0.0, [0.0; 3], path);
+            pending.push(Pending { output: k, t: o.t, quantity: q, estimate: e, target, strict: strict.bound(q, e.value, 0.0, [0.0; 3], path), parts, step });
         }
     }
     let mut looks = Vec::with_capacity(pending.len());
     let mut chased = Vec::with_capacity(pending.len());
     let mut needs = vec![unseen_count()];
     let mut unmeasured: Vec<&'static str> = Vec::new();
+    // The stage log's parts of the chased looks (only while it is on): (t, the model error measured, the strict terms, the need).
+    let mut detail: Vec<(f64, Option<f64>, [(&'static str, f64); 4], Option<f64>)> = Vec::new();
     for p in pending {
         let measured = accounting.choice.and_then(|c| model_error(&c.at(p.t), p.quantity));
         if measured.is_none() && !unmeasured.contains(&kind(p.quantity)) {
@@ -136,12 +141,45 @@ pub(crate) fn ledger(
         };
         if room > 0.0 {
             chased.push(look);
+            if motion_core::trace::on() {
+                detail.push((p.t, measured, p.parts, need_of(n, &p.estimate, room)));
+            }
         }
         looks.push(look);
     }
     // The stop's family: the looks trajectories can bring within (spec §4); one with A² + c² ≥ ε² is not chased, the
     // full ledger flags it.
-    let stop = Ledger::new(chased).stop();
+    let family = Ledger::new(chased);
+    let stop = family.stop();
+    let tight = motion_core::trace::on().then(|| {
+        let say = |i: usize, ratio: f64, least: f64| {
+            let (l, (t, measured, parts, need)) = (&family.looks()[i], &detail[i]);
+            let strict: Vec<String> = parts.iter().filter(|(name, _)| !name.is_empty()).map(|(name, x)| format!("{name} {x:.2e}")).collect();
+            format!(
+                "{:?} at {t} µs: {ratio:.3} of its target {:.2e} by the evidence (A {:.2e} = model {} + {}; c {:.2e}; S {:.2e}, at its least {least:.2e}; needs {})",
+                l.quantity,
+                l.account.target,
+                l.account.model,
+                measured.map_or("unmeasured".to_string(), |m| format!("{m:.2e}")),
+                strict.join(" + "),
+                l.account.step,
+                l.account.statistics,
+                need.map_or("none".to_string(), |x| format!("{x:.0}"))
+            )
+        };
+        let worst_need = (0..detail.len()).filter(|&i| detail[i].3.is_some_and(f64::is_finite)).max_by(|&a, &b| detail[a].3.unwrap().total_cmp(&detail[b].3.unwrap()));
+        let tight: Vec<String> = family.tightest(3).into_iter().map(|(i, r, s)| say(i, r, s)).collect();
+        format!(
+            "{} looks, {} chased: {:?}; tightest {}; the largest need {}",
+            looks.len(),
+            family.looks().len(),
+            stop,
+            tight.join("; "),
+            worst_need.map_or("none".to_string(), |i| {
+                format!("{:.0} trajectories, {:?} at {} µs", detail[i].3.unwrap(), family.looks()[i].quantity, detail[i].0)
+            })
+        )
+    });
     let mut ledger = Ledger::new(looks);
     ledger.items = items(ledger.looks());
     ledger.items.extend(fast_items(fast_parts));
@@ -154,7 +192,7 @@ pub(crate) fn ledger(
             None => flag,
         });
     }
-    (ledger, needs, stop)
+    (ledger, needs, stop, tight)
 }
 
 /// X̄(t) (`13_node.md` §4: the shown quantities move by X̄_pop(t)·|dO/dt|, the velocity by (X̄_pop + X̄_T)·|ā|; the
@@ -255,7 +293,7 @@ pub(crate) fn interim(
         return;
     }
     let (outs, _) = outputs(runner.setup, runner.schedule, runs);
-    let (ledger, _, _) = ledger(runner.schedule, accounting, runs, &outs, &[], runner.setup.hbar_over_mass);
+    let (ledger, _, _, _) = ledger(runner.schedule, accounting, runs, &outs, &[], runner.setup.hbar_over_mass);
     let solution = assemble(runner.setup, runner.schedule, assembly, runs, &outs, &ledger, tau);
     if let Some(s) = progress.next(solution, crate::observe::groups_of(runs)) {
         outbox.checkpoint(s, None);
@@ -296,9 +334,13 @@ pub(crate) fn product(
             work += w;
             analysis.push(o);
         }
-        let (ledger, needs, stop) = ledger(schedule, &accounting, &runs, &outs, &analysis, setup.hbar_over_mass);
+        let (ledger, needs, stop, tight) = ledger(schedule, &accounting, &runs, &outs, &analysis, setup.hbar_over_mass);
         let stopped = stop == Verdict::Within || runs.len() as u64 >= MOST_TRAJECTORIES;
         let size = if stopped { 0 } else { batch_size(runs.len(), &needs) };
+        motion_core::trace::line("product", || {
+            let next = if size == 0 { "stopped".to_string() } else { format!("{size} more") };
+            format!("{} trajectories ({} new): {next}; {}", runs.len(), runs.len() - pilot_n, tight.unwrap_or_default())
+        });
         if size == 0 {
             return Ok((Run { runs, ledger, outputs: outs }, work));
         }

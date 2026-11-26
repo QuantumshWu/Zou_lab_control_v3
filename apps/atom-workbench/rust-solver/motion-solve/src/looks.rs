@@ -169,16 +169,21 @@ impl Strict {
     /// The strict part of a quantity's account. `estimate` its estimate; `slope` |dO/dt| of the quantity at the
     /// output; `push` |ā| per axis; `path` the cloud's path ‖x̄_P‖ per axis (`Outputs::path`, √(rad/µs)).
     pub fn bound(&self, quantity: Quantity, estimate: f64, slope: f64, push: [f64; 3], path: [f64; 3]) -> f64 {
+        self.parts(quantity, estimate, slope, push, path).iter().fold(0.0, |sum, (_, x)| sum + x)
+    }
+    /// The strict part's terms, named, in the order `bound` sums them (unused terms zero): the stage log shows them.
+    pub fn parts(&self, quantity: Quantity, estimate: f64, slope: f64, push: [f64; 3], path: [f64; 3]) -> [(&'static str, f64); 4] {
+        const NONE: (&str, f64) = ("", 0.0);
         match quantity {
-            Quantity::Row(_) => self.uncounted + self.dropped + self.deviation.0 * slope + self.lifted,
-            Quantity::Loss => self.uncounted + self.dropped + self.deviation.0 * slope,
+            Quantity::Row(_) => [("uncounted", self.uncounted), ("dropped", self.dropped), ("X̄·|dO/dt|", self.deviation.0 * slope), ("lift", self.lifted)],
+            Quantity::Loss => [("uncounted", self.uncounted), ("dropped", self.dropped), ("X̄·|dO/dt|", self.deviation.0 * slope), NONE],
             Quantity::Temperature => {
                 let w = self.uncounted + self.dropped / (1.0 - self.dropped).max(f64::MIN_POSITIVE);
                 let moved: f64 = path.iter().map(|&x| Estimate::moved(w.min(1.0), self.kinetic, x)).sum::<f64>() / 3.0;
-                moved + (self.rate.1 + self.fast) * estimate.abs()
+                [("share move", moved), ("(x̄_T + fast)·T", (self.rate.1 + self.fast) * estimate.abs()), NONE, NONE]
             }
-            Quantity::Push(a) => (self.rate.0 + self.rate.1) * push[a],
-            Quantity::Velocity(a) => (self.deviation.0 + self.deviation.1) * push[a],
+            Quantity::Push(a) => [("x̄·|ā|", (self.rate.0 + self.rate.1) * push[a]), NONE, NONE, NONE],
+            Quantity::Velocity(a) => [("X̄·|ā|", (self.deviation.0 + self.deviation.1) * push[a]), NONE, NONE, NONE],
         }
     }
 }
