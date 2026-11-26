@@ -61,6 +61,26 @@ impl Tables {
     pub fn record(&self) -> super::TableRecord {
         super::glue::record(self)
     }
+    /// The stage log's account of the tables (`motion_core::trace`): the pieces (void ones marked), each one's s range
+    /// and its bounds [E, E′] at its worst, the terms held and chosen, the tail share, the dropped bound.
+    pub fn describe(&self) -> String {
+        let pieces: Vec<String> = self.pieces.iter().map(|p| if p.void { format!("[{:.4}, {:.4}] void", p.range[0], p.range[1]) } else { format!("[{:.4}, {:.4}] {:.1e}/{:.1e}", p.range[0], p.range[1], p.worst[0], p.worst[1]) }).collect();
+        let worst = self.pieces.iter().filter(|p| !p.void).fold([0.0f64; 2], |w, p| [w[0].max(p.worst[0]), w[1].max(p.worst[1])]);
+        format!(
+            "{} pieces ({} void) from s = {:.4}, bounds at most [{:.1e}, {:.1e}]: {}; terms held {}, chosen {:?}, share [{:.2e}, {:.2e}], dropped {:.1e}",
+            self.pieces.len(),
+            self.pieces.iter().filter(|p| p.void).count(),
+            self.low,
+            worst[0],
+            worst[1],
+            pieces.join(", "),
+            self.held,
+            self.pair,
+            self.share[0],
+            self.share[1],
+            self.dropped
+        )
+    }
     /// The piece holding s; none below `low` or on a void piece.
     pub fn piece_at(&self, s: f64) -> Option<usize> {
         if !(s >= self.low) || self.pieces.is_empty() {

@@ -374,8 +374,13 @@ impl Model {
     /// intensity share (`Walked`). Until then (and where they cannot be bought within the targets) the model's nodes
     /// are the point fold's, exact. A fold that fails while buying is the model's failure. Work: the purchase's.
     pub fn buy(&mut self, walked: &Walked) -> Result<Work, String> {
+        let clock = motion_core::trace::on().then(std::time::Instant::now);
         let (plan, work) = self.with_side(|side| buy_tables(side, walked))?;
         self.plan = plan;
+        motion_core::trace::line("tables", || {
+            let what = self.plan.as_ref().map_or_else(|| "none bought: the point fold".to_string(), |p| p.describe());
+            format!("{what}; work {:.3e}; {:.2} s", work.0, clock.map_or(0.0, |c| c.elapsed().as_secs_f64()))
+        });
         Ok(work)
     }
     /// The node at (r, κ, t) from this thread's pool (spec 13 §8, §9): off the tables, or the point fold where they

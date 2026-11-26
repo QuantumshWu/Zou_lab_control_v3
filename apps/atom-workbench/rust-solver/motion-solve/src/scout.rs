@@ -177,6 +177,19 @@ pub(crate) fn scout(runner: &Runner, model: &Model, ladder: &Ladder, outbox: &mu
     let (read, _) = pair(runner.setup.hbar_over_mass, runner.schedule, &candidates, &runs, &paired, None);
     work += read.work;
     let tau_star = ladder.rungs[first_rung(ladder, tau, &read.reads)];
+    motion_core::trace::line("scout", || {
+        let steps = |runs: &[(Trajectory, Outcome)]| runs.iter().map(|(_, o)| o.steps).sum::<u64>();
+        format!(
+            "τ {tau} µs, {} pairs, steps τ {} + 2τ {}, jumps {}; the pairs' verdict {:?} ({} looks): the pilot's first level τ {tau_star} µs; work {:.3e}",
+            runs.len(),
+            steps(&runs),
+            steps(&paired),
+            runs.iter().map(|(_, o)| o.jumps).sum::<u64>(),
+            crate::pilot::step_verdict(&read.reads),
+            read.reads.len(),
+            work.0
+        )
+    });
     let loss_times = runs.iter().map(|(_, o)| loss_time(o)).collect();
     let work_per_us = (work_per_us(&runs), work_per_us(&paired));
     // The walked nodes of the scout's trajectories, reduced in their numbers' order (`18_solve.md` §2): the tables'

@@ -104,6 +104,7 @@ impl Outbox {
     /// Sends the stage when it differs from the last one sent (spec §6).
     pub fn stage(&mut self, stage: Stage) {
         if self.stage != Some(stage) {
+            motion_core::trace::line("stage", || format!("{stage:?}"));
             self.stage = Some(stage);
             self.last = Instant::now();
             let _ = self.tx.send(Message::Stage(stage));
