@@ -48,7 +48,7 @@ use motion_model::{decompose, refine_ground, Model, Node};
 use motion_stats::{order_check, richardson, Order};
 use rayon::prelude::*;
 use read::Read;
-use record::Record;
+use record::{Maps, Record};
 use scan::{scan, Begin, Check, Landed, Scanned, Station};
 use site::{ground_order, A, N, V, V2, V4, VARIANTS, VF};
 use slow_set::{cut, majority};
@@ -476,9 +476,12 @@ fn merge(old: Scanned, new: Scanned, entry: &[(usize, Vec<C64>); VARIANTS], wind
     let mut checked = old.checked;
     checked.retain(|&i, _| i < from);
     checked.extend(new.checked);
+    let mut maps = old.maps;
+    let shift = maps.append(new.maps);
     Scanned {
         reads,
-        records: old.records.into_iter().filter(|(i, _)| *i < from).chain(new.records).collect(),
+        records: old.records.into_iter().filter(|(i, _)| *i < from).chain(new.records.into_iter().map(|(i, r)| (i, r.moved(shift)))).collect(),
+        maps,
         checks: old.checks.into_iter().filter(|c| c.node < from).chain(new.checks).collect(),
         landed: old.landed.into_iter().filter(|l| l.node < from).chain(new.landed).collect(),
         entries,
@@ -593,11 +596,17 @@ fn settle(paths: &Paths, path: &Path, model: &Model, reference: bool, landing: &
                 let bridge = new.bridge.clone();
                 let mut s = merge(s, new, &e, id);
                 if let Some((hand, u_in)) = bridge {
-                    if let Some((_, r)) = s.records.iter_mut().rev().find(|(i, _)| *i + 1 == from) {
-                        r.hand = Some(hand);
+                    if s.records.iter().any(|(i, _)| *i + 1 == from) {
+                        let hand = s.maps.put(&hand);
+                        if let Some((_, r)) = s.records.iter_mut().rev().find(|(i, _)| *i + 1 == from) {
+                            r.hand = Some(hand);
+                        }
                     }
-                    if let Some((_, r)) = s.records.iter_mut().find(|(i, _)| *i == from) {
-                        r.u_in = Some(u_in);
+                    if s.records.iter().any(|(i, _)| *i == from) {
+                        let u_in = s.maps.put(&u_in);
+                        if let Some((_, r)) = s.records.iter_mut().find(|(i, _)| *i == from) {
+                            r.u_in = Some(u_in);
+                        }
                     }
                 }
                 s
@@ -618,6 +627,7 @@ fn empty_scan() -> Scanned {
     Scanned {
         reads: Default::default(),
         records: Vec::new(),
+        maps: Maps::default(),
         checks: Vec::new(),
         landed: Vec::new(),
         entries: BTreeMap::new(),
@@ -704,7 +714,7 @@ fn extend_path(paths: &Paths, path: &Path, model: &Model, reference: bool, cuts:
     });
     let grows = majority_above(&pw.inputs, pw.k).is_some();
     let start = old.start;
-    let new = scan(paths, path, model, reference, pw.k, pw.whole, grows, paths.substeps.max(1), from, Begin::Resume { stations, start, record }, &landing, None, width)?;
+    let new = scan(paths, path, model, reference, pw.k, pw.whole, grows, paths.substeps.max(1), from, Begin::Resume { stations, start, record, maps: std::mem::take(&mut old.maps) }, &landing, None, width)?;
     let mut entries = old.entries;
     for (id, e) in new.entries {
         let held = entries.entry(id).or_insert_with(Default::default);
@@ -723,6 +733,7 @@ fn extend_path(paths: &Paths, path: &Path, model: &Model, reference: bool, cuts:
     pw.s = Scanned {
         reads,
         records: old.records.into_iter().chain(new.records).collect(),
+        maps: new.maps,
         checks: old.checks.into_iter().chain(new.checks).collect(),
         landed: old.landed.into_iter().chain(new.landed).collect(),
         entries,
@@ -751,7 +762,7 @@ fn finish(paths: &Paths, path: &Path, model: &Model, pw: &mut PathWalk) -> Resul
         Some(kept) => kept.clone(),
         None => {
             let records: Vec<&Record> = pw.s.records.iter().map(|(_, r)| r).collect();
-            let (made, w) = record::sweep(&records, model.scene().hbar_over_mass())?;
+            let (made, w) = record::sweep(&records, &pw.s.maps, model.scene().hbar_over_mass())?;
             work += w;
             let made = std::sync::Arc::new(made);
             pw.sweep = Some(made.clone());
