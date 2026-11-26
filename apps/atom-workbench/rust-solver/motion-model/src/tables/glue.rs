@@ -23,18 +23,19 @@ pub(crate) struct ModelSide<'a> {
     pub factor: &'a dyn Fn([f64; 2]) -> f64,
     /// The model's spectral tables (the purchase's samples by clusters).
     pub spectra: Option<&'a crate::fold::SpectralTables>,
+    /// X's bound over the reach, once per model (`FoldPlan::member_spread_bound`): every table node's x_W reads it.
+    pub member_spread: f64,
     /// The split, where the model splits (D12 then `split_into_flat` in place of the decay).
     pub split: Option<&'a crate::split::Split>,
 }
 
 /// A node's extra inputs at a point (spec 12 §5.2, §5.10): the tweezer's truncation, absolute [Δ_T, Δ_Λ], by
 /// `truncation_of` on the sizes and coefficients the plan's atoms hold (as the point fold reads it), and the members'
-/// spread X, the largest over the jump elements (`FoldPlan::member_spread`).
+/// spread X: the model's bound over the reach (`FoldPlan::member_spread_bound`, once per model; AUDIT2 E18).
 pub(crate) fn inputs_at(side: &ModelSide, point: &Point) -> ([f64; 2], f64) {
     let atoms = &side.fold.atoms;
     let (_, truncation) = crate::fold::truncation_of(&atoms.power_sizes, &atoms.power_coefficients, atoms.radius, atoms.recoil, atoms.terms, point.tweezer_delta);
-    let spread = (0..side.fold.jump_elements.len()).map(|e| side.fold.member_spread(e, &point.kappa)).fold(0.0, f64::max);
-    (truncation, spread)
+    (truncation, side.member_spread)
 }
 
 /// `Model::buy` (spec §2.4): the residuals, then C1–C12 on the scout's walk. `Ok(None)` is no tables (the model's nodes

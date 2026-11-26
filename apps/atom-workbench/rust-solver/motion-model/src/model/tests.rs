@@ -865,3 +865,28 @@ fn model_table_bounds_fall_by_halving() {
     }
 }
 
+
+/// X's bound over the reach (`FoldPlan::member_spread_bound`, the table nodes' x_W input once per model, E18) holds the
+/// spread at every κ of the reach: PGC 3D's, at κ_esc along the axes and the beams and at points inside.
+#[test]
+fn model_member_spread_bound_holds() {
+    let (scene, atom, tweezer) = pgc3d();
+    let (model, _) = Model::build(scene, atom, tweezer, ground(), None, 1000.0, &|_, _| 0.0).unwrap();
+    let plan = model.fold_plan();
+    let k = model.kinematics.kappa_escape;
+    let bound = plan.member_spread_bound(k);
+    let mut most = 0.0f64;
+    for i in 0..64 {
+        let f = i as f64 / 64.0;
+        let dir = [(f * 7.0).sin(), (f * 11.0).cos(), (f * 5.0).sin()];
+        let n = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+        for scale in [0.25, 1.0] {
+            let kappa = dir.map(|x| x / n * k * scale);
+            for e in 0..plan.jump_elements.len() {
+                most = most.max(plan.member_spread(e, &kappa));
+            }
+        }
+    }
+    eprintln!("SPREAD bound {bound:.3e} against the largest found {most:.3e} (κ_esc {k:.1})");
+    assert!(bound.is_finite() && bound >= most, "{bound} against {most}");
+}
