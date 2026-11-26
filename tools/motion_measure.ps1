@@ -2,6 +2,8 @@
 # at the end -- under the timing lock, a time guard and a memory cap.
 #   powershell -File tools\motion_measure.ps1 [-Scene PGC3D | -Request <file>] [-Upto scout|tables|pilot|product|full]
 #       [-Worktree <path>] [-TargetDir <path>] [-MaxSeconds 300] [-MaxGB 8] [-NoTrace] [-NoBuild] [-Record]
+#       [-Affinity <hex mask>]  (the run's cores, e.g. 3C03 for this machine's six performance cores; with
+#       RAYON_NUM_THREADS set to their number)
 # - Scene: a request in apps\atom-workbench\rust-solver\motion\refs\requests, <Scene>.json or <Scene>_1ms.json.
 # - Upto: the last stage. scout..product run on the model given outright (the chain's first, G: no selection);
 #   full runs the whole solve, the selection included (motion-solve measure::measure).
@@ -26,6 +28,7 @@ param(
     [switch]$NoBuild,
     [switch]$Record,
     [string]$Commit,
+    [string]$Affinity,
     [string]$Baselines
 )
 $ErrorActionPreference = 'Stop'
@@ -98,6 +101,7 @@ try {
     $started = Get-Date
     $process = [System.Diagnostics.Process]::Start($info)
     $job = [ZlcJob]::Cap($process.Handle, [uint64]($MaxGB * 1GB))
+    if ($Affinity) { $process.ProcessorAffinity = [IntPtr][Convert]::ToInt64($Affinity, 16) }
     $stdout = $process.StandardOutput.ReadToEndAsync()
     $logWriter = [IO.StreamWriter]::new($logFile, $false, [Text.UTF8Encoding]::new($false))
     $pending = $process.StandardError.ReadLineAsync()
