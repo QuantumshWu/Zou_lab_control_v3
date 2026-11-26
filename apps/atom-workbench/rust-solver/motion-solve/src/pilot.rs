@@ -548,13 +548,16 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, is_g: bool, ladder: &Ladder,
         let clock = trace::on().then(std::time::Instant::now);
         let fine = level_runs(tau, groups, true, &mut work, &mut made, outbox);
         let coarse = level_runs(2.0 * tau, groups, false, &mut work, &mut made, outbox);
+        let ran = clock.map(|c| c.elapsed().as_secs_f64());
         let coarsest_key = (4.0 * tau).to_bits();
         let coarsest: Option<Vec<(Trajectory, Outcome)>> = numbers_of_groups(0, groups).iter().map(|n| made.get(&(coarsest_key, *n)).cloned()).collect();
+        let read_from = clock.map(|c| c.elapsed().as_secs_f64());
         let (read, observed) = pair(setup.hbar_over_mass, schedule, &candidates, &fine, &coarse, coarsest.as_deref());
         trace::line("pilot", || {
+            let since = |x: Option<f64>| clock.map_or(0.0, |c| c.elapsed().as_secs_f64()) - x.unwrap_or(0.0);
             let steps = |runs: &[(Trajectory, Outcome)]| runs.iter().map(|(_, o)| o.steps).sum::<u64>();
             format!(
-                "rung {rung} τ {tau} µs, {} pairs ({} groups), steps τ {} + 2τ {}{}: {:?}; {}; {:.2} s",
+                "rung {rung} τ {tau} µs, {} pairs ({} groups), steps τ {} + 2τ {}{}: {:?}; {}; {:.2} s (the runs {:.2} s, the read {:.2} s on one thread)",
                 fine.len(),
                 groups,
                 steps(&fine),
@@ -562,7 +565,9 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, is_g: bool, ladder: &Ladder,
                 if coarsest.is_some() { ", 4τ held" } else { "" },
                 read.verdict(),
                 worst_looks(&read),
-                clock.map_or(0.0, |c| c.elapsed().as_secs_f64())
+                clock.map_or(0.0, |c| c.elapsed().as_secs_f64()),
+                ran.unwrap_or(0.0),
+                since(read_from)
             )
         });
         work += read.work;
