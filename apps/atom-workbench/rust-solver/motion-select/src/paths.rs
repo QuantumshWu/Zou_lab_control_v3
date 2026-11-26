@@ -503,9 +503,36 @@ fn run_fixed(paths: &Paths, path: &Path, model: &Model, reference: bool, k: usiz
     }
     let landing = marked(paths, path);
     // One job at a time on the pool (the probe): the pool's every thread its Sites' width.
-    let s = scan(paths, path, model, reference, k, false, false, paths.substeps.max(1), 0, Begin::Scout(path.ground.clone()), &landing, None, rayon::current_num_threads())?;
+    let s = scan(paths, path, model, reference, k, false, false, paths.substeps.max(1), 0, Begin::Scout(path.ground.clone()), &landing, None, &Width::fixed(rayon::current_num_threads()))?;
     let mut pw = PathWalk { s, inputs: Vec::new(), k, whole: false, coarse: false, nodes: path.nodes.len(), start: path.start, work: Work::default(), sweep: None };
     finish(paths, path, model, &mut pw)
+}
+
+/// The Sites a path job makes at once (§9.7, the scan's pipeline reach): the pool's threads over the path jobs still
+/// advancing, one at least, read again at every hand-out -- a job done leaves its threads to the ones still walking.
+/// The scan's result does not depend on it (its work booked in node order).
+pub(crate) struct Width {
+    threads: usize,
+    advancing: std::sync::atomic::AtomicUsize,
+}
+
+impl Width {
+    /// A width that stays `width` (one job at a time, or a test's).
+    pub(crate) fn fixed(width: usize) -> Width {
+        Width { threads: width, advancing: std::sync::atomic::AtomicUsize::new(1) }
+    }
+    /// The pool's threads over `advancing` jobs.
+    fn shared(advancing: usize) -> Width {
+        Width { threads: rayon::current_num_threads(), advancing: std::sync::atomic::AtomicUsize::new(advancing.max(1)) }
+    }
+    /// The width now.
+    pub(crate) fn now(&self) -> usize {
+        self.threads.div_ceil(self.advancing.load(std::sync::atomic::Ordering::Relaxed).max(1)).max(1)
+    }
+    /// An advancing job done.
+    fn done(&self) {
+        let _ = self.advancing.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |n| Some(n.saturating_sub(1).max(1)));
+    }
 }
 
 /// One model's walk of one path as it stands (spec §6, §9.2): the scan, the cut's pre-scan inputs, P, the path's
@@ -529,7 +556,7 @@ pub(crate) struct PathWalk {
 /// same rule over the larger cuts, the majority), the whole sector once P holds every ground-like pair; bounded by
 /// their count. The densities first (`slow_set::left`: h halved by the caller where the h side holds the excursion,
 /// else P grown at that window), then the structure's accounts. Work: the rescans', in the scan's.
-fn settle(paths: &Paths, path: &Path, model: &Model, reference: bool, landing: &[usize], pw: &mut PathWalk, width: usize) -> Result<(), String> {
+fn settle(paths: &Paths, path: &Path, model: &Model, reference: bool, landing: &[usize], pw: &mut PathWalk, width: &Width) -> Result<(), String> {
     let base = paths.substeps.max(1);
     let inputs = &pw.inputs;
     let grows = |k: usize| majority_above(inputs, k).is_some();
@@ -604,13 +631,13 @@ fn empty_scan() -> Scanned {
 }
 
 /// P0–P2 of one model along one path (spec §9.2). Work: counted, in the walk.
-fn walk_path(paths: &Paths, path: &Path, model: &Model, reference: bool, cuts: &Model, width: usize) -> Result<PathWalk, String> {
+fn walk_path(paths: &Paths, path: &Path, model: &Model, reference: bool, cuts: &Model, width: &Width) -> Result<PathWalk, String> {
     walk_path_at(paths, path, model, reference, cuts, None, width)
 }
 
 /// `walk_path` from P0's majority on the reference `cuts` (every model's slow set on the path, `pre_scan`), or from
 /// `cut` (a test's stand-in for a majority other than the path's own); P grows along the reference's cuts (§9.10).
-fn walk_path_at(paths: &Paths, path: &Path, model: &Model, reference: bool, cuts: &Model, cut: Option<usize>, width: usize) -> Result<PathWalk, String> {
+fn walk_path_at(paths: &Paths, path: &Path, model: &Model, reference: bool, cuts: &Model, cut: Option<usize>, width: &Width) -> Result<PathWalk, String> {
     if path.nodes.is_empty() {
         return Err("a path without nodes".into());
     }
@@ -634,7 +661,7 @@ fn walk_path_at(paths: &Paths, path: &Path, model: &Model, reference: bool, cuts
 /// station dropped and read again; then P2 over every window. Where a station is missing the path is walked whole
 /// again. Precondition: `path` the walked path extended along its walk. Work: the new nodes' and the stretches' again,
 /// counted (the latter in `again` too).
-fn extend_path(paths: &Paths, path: &Path, model: &Model, reference: bool, cuts: &Model, mut pw: PathWalk, width: usize) -> Result<PathWalk, String> {
+fn extend_path(paths: &Paths, path: &Path, model: &Model, reference: bool, cuts: &Model, mut pw: PathWalk, width: &Width) -> Result<PathWalk, String> {
     if path.nodes.len() <= pw.nodes {
         // Nothing new on this path (its walk ends here, or only the windows moved): P2 over the windows as they are now.
         let landing = marked(paths, path);
@@ -893,14 +920,14 @@ impl Kept {
     /// The paths walked from P = `k` ground-like pairs instead of P0's majority (a test's stand-in for a majority
     /// that moves as the path grows), kept.
     pub(crate) fn walked_at(paths: &Paths, model: &Model, reference: bool, cuts: &Model, k: usize) -> Result<Kept, String> {
-        let per_path = paths.set.paths.iter().map(|p| Ok(((p.walk, p.late), walk_path_at(paths, p, model, reference, cuts, Some(k), 1)?))).collect::<Result<Vec<_>, String>>()?;
+        let per_path = paths.set.paths.iter().map(|p| Ok(((p.walk, p.late), walk_path_at(paths, p, model, reference, cuts, Some(k), &Width::fixed(1))?))).collect::<Result<Vec<_>, String>>()?;
         Ok(Kept { per_path })
     }
     /// The paths walked one after another, each path's Sites `width` at once (a test's handle on the block's width).
     pub(crate) fn walked_with_width(paths: &Paths, model: &Model, reference: bool, cuts: &Model, width: usize) -> Result<ModelWalk, String> {
         let mut per_path = Vec::new();
         for p in &paths.set.paths {
-            let pw = walk_path(paths, p, model, reference, cuts, width)?;
+            let pw = walk_path(paths, p, model, reference, cuts, &Width::fixed(width))?;
             let mut pw = pw;
             per_path.push(finish(paths, p, model, &mut pw)?.0);
         }
@@ -943,19 +970,18 @@ pub(crate) fn walk_kept_many(paths: &Paths, cuts: &Model, mut models: Vec<(&Mode
     // Each path's Sites made this many at once on the same pool: the threads the paths to advance leave -- a job
     // counts where its path has nodes to walk (new, longer, or its start moved), not one whose kept walk only takes P2
     // again (spec 16 §9.7, the coordinator's rulings of 2026-11-25, round 17 supplements 1–2) --, one at least, taken
-    // again at every hand-out.
-    let advancing = jobs
-        .iter()
-        .filter(|(_, pi, before)| {
-            let path = &paths.set.paths[*pi];
-            before.as_ref().is_none_or(|b| b.start != path.start || path.nodes.len() > b.nodes)
-        })
-        .count();
-    let width = rayon::current_num_threads().div_ceil(advancing.max(1)).max(1);
+    // again at every hand-out (`Width`: a job done leaves its threads to the ones still walking).
+    let advances = |pi: usize, before: &Option<PathWalk>| {
+        let path = &paths.set.paths[pi];
+        before.as_ref().is_none_or(|b| b.start != path.start || path.nodes.len() > b.nodes)
+    };
+    let width = Width::shared(jobs.iter().filter(|(_, pi, before)| advances(*pi, before)).count());
     rayon::scope_fifo(|scope| {
         for (slot, (m, pi, before)) in jobs.into_iter().enumerate() {
             let (model, reference) = (models[m].0, models[m].1);
             let results = &results;
+            let width = &width;
+            let advancing = advances(pi, &before);
             scope.spawn_fifo(move |_| {
                 let path = &paths.set.paths[pi];
                 let run = || -> Done {
@@ -969,7 +995,11 @@ pub(crate) fn walk_kept_many(paths: &Paths, cuts: &Model, mut models: Vec<(&Mode
                     // What this call added: the walk's growth and the sweeps (made again on every finish).
                     Ok((pm, pw, Work(w.0 - had.0)))
                 };
-                *results[slot].lock().expect("a job's slot") = Some(run());
+                let done = run();
+                if advancing {
+                    width.done();
+                }
+                *results[slot].lock().expect("a job's slot") = Some(done);
             });
         }
     });
