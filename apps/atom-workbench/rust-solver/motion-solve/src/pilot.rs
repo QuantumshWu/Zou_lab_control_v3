@@ -48,6 +48,7 @@ use motion_stats::{
     Observation, Outputs, Quantity, Read, Verdict,
 };
 use motion_step::{Outcome, Trajectory};
+use rayon::prelude::*;
 use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::f64::consts::PI;
@@ -269,7 +270,7 @@ struct Levels {
 /// same trajectories at 4τ where run: a look whose three levels refute the order (`refuted`: the old engine's
 /// statistical test, on the looks the order bears on) is not within. Returns the read and the run level's observations at the analysis times (`[time][run]`).
 /// Work: the estimators'.
-pub(crate) fn pair<R: Borrow<(Trajectory, Outcome)>>(
+pub(crate) fn pair<R: Borrow<(Trajectory, Outcome)> + Sync>(
     hbar_over_mass: f64,
     schedule: &Schedule,
     candidates: &[f64],
@@ -289,25 +290,33 @@ pub(crate) fn pair<R: Borrow<(Trajectory, Outcome)>>(
     let mut work = Work::default();
     // Every candidate's levels, and its reading for the analysis times: the run level's loss, shown rows and each
     // axis's T, then each one's level error with its jackknife (`15_stats.md` §5).
+    let unread = Estimate { value: 0.0, se: None, groups: 0 };
+    // Each candidate by itself (its runs' observations, its two levels' estimates and leave-outs, its reading), on the
+    // pool; gathered in the candidates' order and their work summed in it, as one thread would.
+    let per: Vec<(Levels, AnalysisReading, Work)> = candidates
+        .par_iter()
+        .map(|&t| {
+            let (f, fl, w1) = estimate_leaves(t, &observe(fine, t), g, context);
+            let (c, cl, w2) = estimate_leaves(t, &observe(coarse, t), g, context);
+            let read_of = |o: &Outputs, i: usize| -> Option<f64> { analysed(o).get(i).copied().flatten().map(|e| e.value) };
+            let mut values: Vec<Estimate> = analysed(&f).into_iter().map(|e| e.unwrap_or(unread)).collect();
+            for i in 0..values.len() {
+                let level = |a: &Outputs, b: &Outputs| Some(richardson(read_of(a, i)? - read_of(b, i)?, 2.0, ORDER as f64));
+                let leave: Option<Vec<f64>> = fl.iter().zip(&cl).map(|(a, b)| level(a, b)).collect();
+                values.push(match (level(&f, &c), leave) {
+                    (Some(e), Some(leave)) if leave.len() >= 2 => Estimate { value: e, se: Some(jackknife(&leave)), groups: g },
+                    _ => unread,
+                });
+            }
+            (Levels { fine: (f, fl), coarse: (c, cl) }, AnalysisReading { t, values }, w1 + w2)
+        })
+        .collect();
     let mut levels: Vec<Levels> = Vec::with_capacity(candidates.len());
     let mut readings: Vec<AnalysisReading> = Vec::with_capacity(candidates.len());
-    let unread = Estimate { value: 0.0, se: None, groups: 0 };
-    for &t in candidates {
-        let (f, fl, w1) = estimate_leaves(t, &observe(fine, t), g, context);
-        let (c, cl, w2) = estimate_leaves(t, &observe(coarse, t), g, context);
-        work += w1 + w2;
-        let read_of = |o: &Outputs, i: usize| -> Option<f64> { analysed(o).get(i).copied().flatten().map(|e| e.value) };
-        let mut values: Vec<Estimate> = analysed(&f).into_iter().map(|e| e.unwrap_or(unread)).collect();
-        for i in 0..values.len() {
-            let level = |a: &Outputs, b: &Outputs| Some(richardson(read_of(a, i)? - read_of(b, i)?, 2.0, ORDER as f64));
-            let leave: Option<Vec<f64>> = fl.iter().zip(&cl).map(|(a, b)| level(a, b)).collect();
-            values.push(match (level(&f, &c), leave) {
-                (Some(e), Some(leave)) if leave.len() >= 2 => Estimate { value: e, se: Some(jackknife(&leave)), groups: g },
-                _ => unread,
-            });
-        }
-        readings.push(AnalysisReading { t, values });
-        levels.push(Levels { fine: (f, fl), coarse: (c, cl) });
+    for (l, r, w) in per {
+        work += w;
+        readings.push(r);
+        levels.push(l);
     }
     let times = analysis_times(&readings, schedule.window);
     let at: Vec<usize> = times.iter().map(|t| candidates.iter().position(|c| c == t).expect("an analysis time is a candidate")).collect();
@@ -560,7 +569,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, is_g: bool, ladder: &Ladder,
             let since = |x: Option<f64>| clock.map_or(0.0, |c| c.elapsed().as_secs_f64()) - x.unwrap_or(0.0);
             let steps = |runs: &[&(Trajectory, Outcome)]| runs.iter().map(|(_, o)| o.steps).sum::<u64>();
             format!(
-                "rung {rung} τ {tau} µs, {} pairs ({} groups), steps τ {} + 2τ {}{}: {:?}; {}; {:.2} s (the runs {:.2} s, the read {:.2} s on one thread)",
+                "rung {rung} τ {tau} µs, {} pairs ({} groups), steps τ {} + 2τ {}{}: {:?}; {}; {:.2} s (the runs {:.2} s, the read {:.2} s)",
                 fine.len(),
                 groups,
                 steps(&fine),
