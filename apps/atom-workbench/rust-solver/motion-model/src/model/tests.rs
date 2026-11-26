@@ -143,7 +143,7 @@ fn model_time_pgc3d_nodes() {
             model.with_side(|side| crate::tables::glue_inputs_at(side, &point));
         });
         time("node.start", &mut || {
-            let mut node = crate::node::flat::take_node(model.id.0, model.layout());
+            let mut node = crate::node::flat::take_node(&model.id, model.layout());
             node.start(r, kappa, 0.0, making);
         });
         {
@@ -171,7 +171,7 @@ fn model_time_pgc3d_nodes() {
             });
         }
         time("node.start (probes)", &mut || {
-            let mut node = crate::node::flat::take_node(model.id.0, model.layout());
+            let mut node = crate::node::flat::take_node(&model.id, model.layout());
             node.start(r, kappa, 0.0, Making { lift: false, probes: crate::node::Probing::ALL });
         });
         {
@@ -215,15 +215,15 @@ fn model_time_pgc3d_nodes() {
             eprintln!("TIME model.node cold (8 MB between) {least:9.2} µs");
         }
         time("take_node + drop", &mut || {
-            drop(crate::node::flat::take_node(model.id.0, model.layout()));
+            drop(crate::node::flat::take_node(&model.id, model.layout()));
         });
         time("node_into alone", &mut || {
-            let mut node = crate::node::flat::take_node(model.id.0, model.layout());
+            let mut node = crate::node::flat::take_node(&model.id, model.layout());
             node.start(r, kappa, 0.0, making);
-            model.with_side(|side| crate::tables::node_into_for_tests(side, model.plan.as_ref().unwrap(), &point, making, model.id.0, &mut node));
+            model.with_side(|side| crate::tables::node_into_for_tests(side, model.plan.as_ref().unwrap(), &point, making, model.id.id, &mut node));
         });
         time("table_node (D2-D12)", &mut || {
-            model.with_side(|side| drop(crate::tables::table_node(model.id.0, side, model.plan.as_ref().unwrap(), &point, making).unwrap()));
+            model.with_side(|side| drop(crate::tables::table_node(&model.id, side, model.plan.as_ref().unwrap(), &point, making).unwrap()));
         });
         // The stages: per batch the mean per node, the least per stage over the batches; the counted work per node.
         let mut least = [f64::INFINITY; 16];
@@ -231,7 +231,7 @@ fn model_time_pgc3d_nodes() {
         for _ in 0..batches {
             crate::tables::read_stages_reset();
             for _ in 0..reps {
-                model.with_side(|side| drop(crate::tables::table_node(model.id.0, side, model.plan.as_ref().unwrap(), &point, making).unwrap()));
+                model.with_side(|side| drop(crate::tables::table_node(&model.id, side, model.plan.as_ref().unwrap(), &point, making).unwrap()));
             }
             let st = crate::tables::read_stages_reset();
             for k in 0..16 {

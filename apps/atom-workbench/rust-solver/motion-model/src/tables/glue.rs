@@ -6,7 +6,7 @@ use super::purchase::{buy, Purchase};
 use super::read::{node_into, NodeInputs, Refused, TableScratch, Tables, TermsRule};
 use super::{Kinematics, Walked};
 use crate::fold::{FoldPlan, FoldPoint as Point};
-use crate::node::flat::{take_node, with_buffers, Making, NodeLayout, NodeRef};
+use crate::node::flat::{take_node, with_buffers, Making, ModelId, NodeLayout, NodeRef};
 use motion_core::{Vec3, Work};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -89,16 +89,16 @@ pub(crate) fn halved_bounds(side: &ModelSide, walked: &Walked, a: f64, b: f64, o
     super::purchase::halved(&pur, a, b, orders)
 }
 
-/// `Model::node` off the tables (spec §8, §9): a node from this thread's pool, D2–D12 at the run's share; refused
+/// `Model::node` off the tables (spec §8, §9): a node from the model's pool, D2–D12 at the run's share; refused
 /// (counted) where the tables do not read the point -- the caller then takes the point fold. The scratch lives in the
 /// thread's buffers of `model`.
-pub(crate) fn table_node(model: u64, side: &ModelSide, tables: &Tables, point: &Point, making: Making) -> Result<NodeRef, Refused> {
+pub(crate) fn table_node(model: &Arc<ModelId>, side: &ModelSide, tables: &Tables, point: &Point, making: Making) -> Result<NodeRef, Refused> {
     let mut node = take_node(model, side.layout);
     let started = node.start(point.r, point.kappa, point.t, making);
     let (truncation, member_spread) = inputs_at(side, point);
     let inputs = NodeInputs { truncation, member_spread };
     let rule = TermsRule::Share(tables.share);
-    let made = with_buffers(model, |b| {
+    let made = with_buffers(model.id, |b| {
         let sc = b.table.get_or_insert_with(|| Box::new(TableScratch::default()));
         let sc = sc.downcast_mut::<TableScratch>().expect("the table scratch");
         node_into(side.fold, tables, point, making, rule, &inputs, side.split, sc, &mut node)

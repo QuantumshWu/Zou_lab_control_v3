@@ -10,7 +10,7 @@
 //! split in place where the model splits (`split_into`).
 
 use crate::fold::{point_into, SpectralTables, Atoms, Blocks, FoldPlan, FoldPoint, FoldScratch, Rs, Tweezer};
-use crate::node::flat::{forget_buffers, next_model, take_node, with_buffers, Making, NodeLayout, NodeRef};
+use crate::node::flat::{take_node, with_buffers, Making, ModelId, NodeLayout, NodeRef};
 use crate::structure::{factor, layout_of_plan, sup_norms_plan, Account, LayoutSplit};
 use crate::node::{Class, Node};
 use crate::split::{certify, lay_split, second_order_flat, Split};
@@ -58,17 +58,9 @@ pub struct Model {
     /// The folded blocks' spectra tabled in s (`12_structure_fold.md` §7.5), made once with the model; every point
     /// fold of the model reads it.
     spectra: Arc<SpectralTables>,
-    /// The model's number for the per-thread buffers; the last clone's drop forgets this thread's.
+    /// The model's number for the per-thread buffers and its node pool; the last clone's drop forgets this thread's
+    /// buffers.
     id: Arc<ModelId>,
-}
-
-/// A model's buffer number; dropping it forgets the dropping thread's buffers of it.
-#[derive(Debug)]
-struct ModelId(u64);
-impl Drop for ModelId {
-    fn drop(&mut self) {
-        forget_buffers(self.0);
-    }
 }
 
 /// The new path's model pieces (B5–B13): the plan, the structure, the layout and what the split needs of them.
@@ -345,7 +337,7 @@ impl Model {
         let clusters: Vec<Cluster> = atom.clusters.iter().filter(|c| c.states.iter().all(|s| p.states.binary_search(s).is_ok())).cloned().collect();
         let state_frames: Vec<Vec<i64>> = p.states.iter().map(|&s| frame.states[s].clone()).collect();
         let state_waves: Vec<Vec3> = state_frames.iter().map(|theta| frame_wave(&scene, &frame, theta)).collect();
-        let id = Arc::new(ModelId(next_model()));
+        let id = Arc::new(ModelId::new());
         let member_spread = fold.member_spread_bound(kinematics.kappa_escape);
         Ok((Model { scene, atom, tweezer, p, structure, rs, split, plan, kinematics, member_spread, account, duration, classes, directions, reach, clusters, frame, state_frames, state_waves, fold, layout, spectra, id }, work))
     }
@@ -383,24 +375,24 @@ impl Model {
         });
         Ok(work)
     }
-    /// The node at (r, κ, t) from this thread's pool (spec 13 §8, §9): off the tables, or the point fold where they
+    /// The node at (r, κ, t) from the model's pool (spec 13 §8, §9): off the tables, or the point fold where they
     /// refuse (counted) or were not bought. Guarantee: the split applied when the model splits. Work: `Node::work()`.
     pub fn node(&self, r: Vec3, kappa: Vec3, t: f64, making: Making) -> Result<NodeRef, String> {
         if let Some(tables) = &self.plan {
             let (point, w) = FoldPoint::of(&self.fold, &self.scene, r, kappa, t);
-            if let Ok(mut node) = self.with_side(|side| table_node(self.id.0, side, tables, &point, making)) {
+            if let Ok(mut node) = self.with_side(|side| table_node(&self.id, side, tables, &point, making)) {
                 node.work += w;
                 return Ok(node);
             }
         }
         self.point_node(r, kappa, t, making)
     }
-    /// The point fold's node at (r, κ, t) on the new path (spec 12 §7): a node from this thread's pool of the model,
+    /// The point fold's node at (r, κ, t) on the new path (spec 12 §7): a node from the model's pool,
     /// filled by `fold::point_into` with this thread's `FoldScratch`; split in place where the model splits (B13,
     /// `split_into_flat`, the decay made after the dressing). Work: `Node::work()`.
     pub fn point_node(&self, r: Vec3, kappa: Vec3, t: f64, making: Making) -> Result<NodeRef, String> {
-        let mut node = take_node(self.id.0, &self.layout);
-        with_buffers(self.id.0, |b| {
+        let mut node = take_node(&self.id, &self.layout);
+        with_buffers(self.id.id, |b| {
             let any = b.fold.get_or_insert_with(|| Box::new(FoldScratch::default()));
             let scratch = any.downcast_mut::<FoldScratch>().expect("the fold's scratch");
             point_into(&self.fold, Some(&self.spectra), &self.scene, r, kappa, t, making, Some(&self.split), scratch, &mut node)
@@ -426,7 +418,7 @@ impl Model {
     }
     /// The blocks the s table refused on this thread's point folds of the model so far (x ≥ 1 or a failed read).
     pub fn point_refusals(&self) -> u64 {
-        with_buffers(self.id.0, |b| b.fold.as_mut().and_then(|f| f.downcast_mut::<FoldScratch>()).map_or(0, |f| f.refusals))
+        with_buffers(self.id.id, |b| b.fold.as_mut().and_then(|f| f.downcast_mut::<FoldScratch>()).map_or(0, |f| f.refusals))
     }
     /// The node layout (B10).
     pub fn layout(&self) -> &Arc<NodeLayout> {

@@ -602,11 +602,34 @@ pub(crate) fn next_model() -> u64 {
     MODELS.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Per thread and model (spec §9): the node pool and the scratch of the table node and of the point fold. Sized by the
-/// model's structure the first time, never shrunk.
+/// A model's number and its node pool (spec §9), one for every thread: a node is taken from it and given back to it
+/// wherever its handle drops, so the pool holds at most the nodes in use at once at their peak (each thread's own
+/// pool kept the nodes handed back on it, which the threads that took them never took again: PGC3D's selection, the
+/// points made on the Site tasks' threads and dropped on the paths' jobs', left 2.59 GB in 160 000 nodes). One lock
+/// a take and one a give-back. The model's last clone's drop forgets the dropping thread's buffers of it.
+#[derive(Debug)]
+pub(crate) struct ModelId {
+    pub(crate) id: u64,
+    pool: std::sync::Mutex<Vec<Box<Node>>>,
+}
+
+impl ModelId {
+    /// A fresh model's number and an empty pool.
+    pub(crate) fn new() -> ModelId {
+        ModelId { id: next_model(), pool: std::sync::Mutex::new(Vec::new()) }
+    }
+}
+
+impl Drop for ModelId {
+    fn drop(&mut self) {
+        forget_buffers(self.id);
+    }
+}
+
+/// Per thread and model (spec §9): the scratch of the table node and of the point fold. Sized by the model's structure
+/// the first time, never shrunk.
 #[derive(Default)]
 pub struct NodeBuffers {
-    pool: Vec<Box<Node>>,
     /// The table node's scratch (`tables`), made on first use.
     pub(crate) table: Option<Box<dyn Any>>,
     /// The point fold's `FoldScratch` (`fold`), made on first use.
@@ -627,15 +650,15 @@ pub(crate) fn forget_buffers(model: u64) {
     let _ = BUFFERS.try_with(|b| b.borrow_mut().remove(&model));
 }
 
-/// A node from this thread's pool of `model` (or the template cloned where the pool is empty).
-pub(crate) fn take_node(model: u64, layout: &Arc<NodeLayout>) -> NodeRef {
-    let node = with_buffers(model, |b| b.pool.pop()).unwrap_or_else(|| Box::new(Node::template(layout)));
-    NodeRef { model, node: Some(node) }
+/// A node from the pool of `model` (or the template cloned where the pool is empty).
+pub(crate) fn take_node(model: &Arc<ModelId>, layout: &Arc<NodeLayout>) -> NodeRef {
+    let node = model.pool.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_else(|| Box::new(Node::template(layout)));
+    NodeRef { model: model.clone(), node: Some(node) }
 }
 
-/// A pool node's handle (spec §7): dereferences to the node, gives it back to the dropping thread's pool.
+/// A pool node's handle (spec §7): dereferences to the node, gives it back to its model's pool.
 pub struct NodeRef {
-    model: u64,
+    model: Arc<ModelId>,
     node: Option<Box<Node>>,
 }
 
@@ -655,8 +678,7 @@ impl DerefMut for NodeRef {
 impl Drop for NodeRef {
     fn drop(&mut self) {
         if let Some(node) = self.node.take() {
-            let model = self.model;
-            let _ = BUFFERS.try_with(|b| b.borrow_mut().entry(model).or_default().pool.push(node));
+            self.model.pool.lock().unwrap_or_else(|e| e.into_inner()).push(node);
         }
     }
 }
@@ -774,14 +796,25 @@ mod tests {
     #[test]
     fn flat_node_pool_reuses() {
         let l = layout();
-        let model = next_model();
-        let first = take_node(model, &l);
+        let model = Arc::new(ModelId::new());
+        let first = take_node(&model, &l);
         let at = &*first as *const Node;
         drop(first);
-        let again = take_node(model, &l);
+        let again = take_node(&model, &l);
         assert_eq!(&*again as *const Node, at);
-        drop(again);
-        forget_buffers(model);
+    }
+
+    /// A node given back on another thread is the next one taken on this one: the pool is the model's, not a
+    /// thread's (PGC3D's points, made on one thread and dropped on another, piled up in the dropping threads' pools).
+    #[test]
+    fn a_node_given_back_on_another_thread_is_taken_again() {
+        let l = layout();
+        let model = Arc::new(ModelId::new());
+        let first = take_node(&model, &l);
+        let at = &*first as *const Node;
+        std::thread::spawn(move || drop(first)).join().unwrap();
+        let again = take_node(&model, &l);
+        assert_eq!(&*again as *const Node, at);
     }
 }
 
