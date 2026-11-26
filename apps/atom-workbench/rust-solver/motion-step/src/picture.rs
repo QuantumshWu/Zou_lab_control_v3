@@ -189,19 +189,27 @@ pub(crate) struct Skip {
 pub(crate) struct Followed {
     pub p: usize,
     pub q: usize,
-    pub c: [C64; 3],
-    pub z: C64,
+    /// g's coefficients in t, g(t) = g₀ + g₁t + g₂t² (`Followed::new`).
+    pub g: [C64; 3],
     pub nu: f64,
 }
 
 impl Followed {
-    /// g(t) with X_pq(t) = g(t)·e^{zt}: c(t)/z − c′(t)/z² + c″/z³, the exact antiderivative's polynomial part.
+    /// The element (p, q) of beat ν whose c(t) = c₀ + c₁t + c₂t² turns at e^{zt}: X_pq(t) = g(t)·e^{zt} with
+    /// g = c(t)/z − c′(t)/z² + c″/z³, the exact antiderivative's polynomial part, its coefficients made once a skip
+    /// (g₀ = c₀/z − c₁/z² + 2c₂/z³, g₁ = c₁/z − 2c₂/z², g₂ = c₂/z; AUDIT2_FINAL E13: the prototype's coefficients a
+    /// segment, not the divisions at every point). Work: one division and 8 products.
+    fn new(p: usize, q: usize, c: [C64; 3], z: C64, nu: f64) -> Followed {
+        let w = C64::ONE / z;
+        let g2 = c[2] * w;
+        let g1 = (c[1] - g2.scale(2.0)) * w;
+        let g0 = (c[0] - g1) * w;
+        Followed { p, q, g: [g0, g1, g2], nu }
+    }
+
+    /// g(t) (`new`). Work: two products.
     fn g(&self, t: f64) -> C64 {
-        let c = self.c[0] + self.c[1].scale(t) + self.c[2].scale(t * t);
-        let c1 = self.c[1] + self.c[2].scale(2.0 * t);
-        let c2 = self.c[2].scale(2.0);
-        let z = self.z;
-        c / z - c1 / (z * z) + c2 / (z * z * z)
+        self.g[0] + (self.g[1] + self.g[2].scale(t)).scale(t)
     }
 }
 
@@ -439,6 +447,7 @@ impl Picture {
             partner: Option<usize>,
             hop: f64,
             r: f64,
+            dressing: Option<Followed>,
         }
         let mut elements = Vec::new();
         let mut rows = vec![0.0_f64; n];
@@ -474,14 +483,12 @@ impl Picture {
                     // # Where the step is refused).
                     let size = (0..3).map(|j| e[j].abs() * w_s.powi(j as i32 + 1) / (j + 1) as f64).sum::<f64>();
                     let hop = tau * start.abs() * size * (zr.re.abs() * w_s).exp();
-                    let r = if shift.is_some() {
-                        let c = [minus_i_tau * start * e[0], minus_i_tau * start * e[1], minus_i_tau * start * e[2]];
-                        let f = Followed { p, q, c, z: zr, nu: term.nu };
-                        f.g(0.0).abs().max(f.g(w_s).abs() * (zr.re * w_s).exp())
-                    } else {
-                        f64::INFINITY
-                    };
-                    elements.push(Element { t, p, q, e, d: dpq.abs(), change: e[1].abs() * w_s + e[2].abs() * w_s * w_s, beta, single, shift, partner: term.partner, hop, r });
+                    let dressing = shift.map(|_| {
+                        let lead = minus_i_tau * start;
+                        Followed::new(p, q, [lead * e[0], lead * e[1], lead * e[2]], zr, term.nu)
+                    });
+                    let r = dressing.as_ref().map_or(f64::INFINITY, |f| f.g(0.0).abs().max(f.g(w_s).abs() * (zr.re * w_s).exp()));
+                    elements.push(Element { t, p, q, e, d: dpq.abs(), change: e[1].abs() * w_s + e[2].abs() * w_s * w_s, beta, single, shift, partner: term.partner, hop, r, dressing });
                     work += 30.0 + 4.0 * COMPLEX + ELEMENTARY;
                 }
             }
@@ -533,9 +540,8 @@ impl Picture {
             }
             booked_rows[el.p] += follow_total;
             shift[el.p] += c;
-            let start = minus_i_tau * self.terms[el.t].phase * C64::cis(-self.terms[el.t].nu * tau * a);
             follow[(el.t * n + el.p) * n + el.q] = true;
-            followed.push(Followed { p: el.p, q: el.q, c: [start * el.e[0], start * el.e[1], start * el.e[2]], z: C64::new(-el.beta.im * tau, el.beta.re * tau), nu: self.terms[el.t].nu });
+            followed.push(el.dressing.clone().expect("a followable element has its dressing"));
             work += 4.0 * COMPLEX + ELEMENTARY;
         }
         work += 40.0 * elements.len() as f64;
@@ -742,16 +748,34 @@ impl Picture {
                 .collect()
         };
         // z_p = e^{−iτλ_p t}(m_p + Σ_q X_pq m_q), X_pq = g·e^{zt} = g·e^{iτλ_p t}e^{−iτλ_q t}e^{−iντt}: the turn of q.
-        let mut z: Vec<C64> = (0..n).map(|p| turns[p] * slow[p]).collect();
+        // y = e^{−iτΛt}m once; each beat's run of followed elements summed on y, its phase once a run.
+        let y: Vec<C64> = (0..n).map(|p| turns[p] * slow[p]).collect();
+        let mut z = y.clone();
         let mut work = n as f64 * (ELEMENTARY + 6.0 * COMPLEX);
-        let mut beat = (f64::NAN, C64::ONE);
-        for f in &skip.followed {
-            if f.nu != beat.0 {
-                beat = (f.nu, C64::cis(-f.nu * tau * w_s));
-                work += ELEMENTARY;
+        let mut run = vec![C64::ZERO; n];
+        let mut beat = f64::NAN;
+        let mut close = |run: &mut Vec<C64>, nu: f64, z: &mut Vec<C64>| {
+            let phase = C64::cis(-nu * tau * w_s);
+            for (zp, r) in z.iter_mut().zip(run.iter_mut()) {
+                if *r != C64::ZERO {
+                    *zp += phase * *r;
+                    *r = C64::ZERO;
+                }
             }
-            z[f.p] += turns[f.q] * beat.1 * f.g(w_s) * slow[f.q];
-            work += 8.0 * COMPLEX;
+        };
+        for f in &skip.followed {
+            if f.nu != beat {
+                if !beat.is_nan() {
+                    close(&mut run, beat, &mut z);
+                }
+                beat = f.nu;
+                work += ELEMENTARY + n as f64 * COMPLEX;
+            }
+            run[f.p] += f.g(w_s) * y[f.q];
+            work += 3.0 * COMPLEX;
+        }
+        if !beat.is_nan() {
+            close(&mut run, beat, &mut z);
         }
         (z, Work(work))
     }
