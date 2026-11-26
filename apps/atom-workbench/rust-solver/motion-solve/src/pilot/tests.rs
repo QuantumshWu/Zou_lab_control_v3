@@ -125,3 +125,25 @@ fn an_analysis_time_reads_the_loss_the_rows_and_each_axis_t() {
     assert_eq!(a[3].unwrap().value, 10.0);
     assert!(a[4].is_none());
 }
+
+/// An unclear level some look of which lies above its bound by its own interval -- its near end at one look past the
+/// bound -- while the family's Šidák tail does not put it beyond is left for the next level, not doubled (the old
+/// engine's `Unseeing` remedy, solve.rs l.1568–1594): no pairs bring that look within. Without such a look, the
+/// doubling as before.
+#[test]
+fn an_unclear_level_with_a_look_beyond_at_one_look_goes_down_without_doubling() {
+    // The PGC3D 0.948 µs level's worst look at 88 pairs: x 7.239, se 2.607, ν 10, among 1800.
+    let worst = Read { x: 7.239, se: 2.607, nu: 10.0 };
+    let mut reads = vec![Read { x: 0.2, se: 0.1, nu: 10.0 }; 1799];
+    reads.push(worst);
+    assert_eq!(step_verdict(&reads), Verdict::Unclear, "not beyond at the family's tail");
+    assert!(unseeing(&reads), "beyond at one look: near end {}", worst.x - quantile(10.0, 1) * worst.se);
+    assert_eq!(unclear_course(&reads, true, 1.0, 2.0, true), Course::Below, "cheaper pairs, still the next level");
+    assert_eq!(unclear_course(&reads, true, 1.0, 2.0, false), Course::Double, "the ladder's foot: pairs");
+    // A look above its bound whose near end is not: the doubling by the work.
+    let unclear = vec![Read { x: 1.5, se: 1.0, nu: 10.0 }, Read { x: 0.2, se: 0.1, nu: 10.0 }];
+    assert!(!unseeing(&unclear));
+    assert_eq!(unclear_course(&unclear, true, 1.0, 2.0, true), Course::Double);
+    assert_eq!(unclear_course(&unclear, true, 3.0, 2.0, true), Course::Below);
+    assert_eq!(unclear_course(&unclear, false, 1.0, 2.0, false), Course::End);
+}

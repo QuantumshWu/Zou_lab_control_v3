@@ -15,8 +15,10 @@
 //!   within where every read's estimate is within; else unclear. A third level 4τ, where it has been run, counts only
 //!   where its own level is asymptotic: a look whose three levels refute the order statistically, on a look the order
 //!   bears on (`refuted`, the old engine's `ordered` and `bears`), is not within.
-//!   Beyond -- the next level; within -- settled; unclear -- by W, more trajectories (the groups doubled, at τ and
-//!   2τ) where that work is less than the next level's pair, else the next level.
+//!   Beyond -- the next level; within -- settled; unclear -- the next level where some look's estimate lies clearly
+//!   above its bound at one look (`unseeing`, the old engine's remedy: no pairs bring that look within), else by W,
+//!   more trajectories (the groups doubled, at τ and 2τ) where that work is less than the next level's pair, else the
+//!   next level.
 //! - **The step by W ∝ N(τ)·w_µs(τ)**: N = max over the looks of n·(S/√(ε² − A² − c²))², S the look's interval at one look (`need_of`), A the
 //!   selection's model error with its strict part, c the far end of the step error; a look with A² + c² ≥ ε² is not
 //!   chased and sets no N; never below the unseen share's count on the shown quantities. w_µs read from the pilot's
@@ -38,7 +40,7 @@ use crate::runs::{numbers_of_groups, Ask, Runner};
 use crate::scout::{work_per_us, Ladder, SCOUT_GROUPS};
 use motion_core::units::{CONFIDENCE, MOST_TRAJECTORIES, ORDER, POPULATION_TARGET, STEP_SHARE};
 use motion_core::units::rounding;
-use motion_core::Work;
+use motion_core::{trace, Work};
 use motion_model::Model;
 use motion_select::{Choice, Scouted};
 use motion_stats::{
@@ -132,6 +134,69 @@ pub(crate) fn step_verdict(reads: &[Read]) -> Verdict {
         Verdict::Within
     } else {
         Verdict::Unclear
+    }
+}
+
+/// The stage log's account of a pair's read (`motion_core::trace`): the looks, those whose estimate is above the bound
+/// and those whose near end at one look is, the refuted orders, and the worst three looks -- quantity, window,
+/// estimate, SE, ν, and the near ends at the family's tail and at one look.
+fn worst_looks(read: &PairRead) -> String {
+    let m = read.reads.len();
+    let mut order: Vec<usize> = (0..m).collect();
+    order.sort_by(|&a, &b| read.reads[b].x.total_cmp(&read.reads[a].x));
+    let above = read.reads.iter().filter(|r| !(r.x <= 1.0)).count();
+    let one = read.reads.iter().filter(|r| r.x - quantile(r.nu, 1) * r.se >= 1.0).count();
+    let worst: Vec<String> = order
+        .iter()
+        .take(3)
+        .map(|&i| {
+            let (l, r) = (&read.looks[i], &read.reads[i]);
+            format!(
+                "{:?} [{:.1}, {:.1}] x {:.3} se {:.3} ν {} near {:.3} (family) {:.3} (one look)",
+                l.quantity, l.window[0], l.window[1], r.x, r.se, r.nu, r.x - quantile(r.nu, m) * r.se, r.x - quantile(r.nu, 1) * r.se
+            )
+        })
+        .collect();
+    format!(
+        "{m} looks, {above} above the bound, {one} beyond at one look, {} orders refuted; worst {}",
+        read.not_asymptotic.iter().filter(|&&b| b).count(),
+        worst.join("; ")
+    )
+}
+
+/// What an unclear level does next (`step_verdict` unclear).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Course {
+    /// More pairs: the groups doubled at τ and 2τ.
+    Double,
+    /// The next level down.
+    Below,
+    /// Neither: the ladder's foot and no room to double.
+    End,
+}
+
+/// Whether some look's estimate lies clearly above its bound by itself (the old engine's `blind` and `asks`,
+/// solve.rs l.1568–1594, its `Verdict::Unseeing` remedy l.3892–3897): its near end x − t·SE at one look at or above
+/// the bound 1. Pairs make that look's far end fall towards its near end and no lower, so no number of them brings
+/// it within and the level cannot settle; leaving it is the safe side -- the next level only costs time, it books no
+/// less error -- so this is a choice of cost on each look's own interval, not a claim on the family (the family's
+/// Šidák tail stays the verdict's, `step_verdict`).
+pub(crate) fn unseeing(reads: &[Read]) -> bool {
+    reads.iter().any(|r| r.x - quantile(r.nu, 1) * r.se >= 1.0)
+}
+
+/// The course of an unclear level (spec intro): the next level where some look is `unseeing`; else more pairs where
+/// room is left to double them and their work `more` is less than the next level's pair `finer` (or there is no next
+/// level); else the next level; else the end.
+pub(crate) fn unclear_course(reads: &[Read], doubled: bool, more: f64, finer: f64, below: bool) -> Course {
+    if below && unseeing(reads) {
+        Course::Below
+    } else if doubled && (more < finer || !below) {
+        Course::Double
+    } else if below {
+        Course::Below
+    } else {
+        Course::End
     }
 }
 
@@ -480,71 +545,56 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, is_g: bool, ladder: &Ladder,
     loop {
         outbox.stage(Stage::Pilot { rung, tau: ladder.rungs[rung] });
         let tau = ladder.rungs[rung];
-        #[cfg(feature = "prof")]
-        let clock = std::time::Instant::now();
+        let clock = trace::on().then(std::time::Instant::now);
         let fine = level_runs(tau, groups, true, &mut work, &mut made, outbox);
-        #[cfg(feature = "prof")]
-        let t_fine = clock.elapsed().as_secs_f64();
         let coarse = level_runs(2.0 * tau, groups, false, &mut work, &mut made, outbox);
-        #[cfg(feature = "prof")]
-        let t_coarse = clock.elapsed().as_secs_f64() - t_fine;
-        #[cfg(feature = "prof")]
-        eprintln!("PILOT rung {rung} τ {tau}: {} runs, τ {t_fine:.2} s, 2τ {t_coarse:.2} s", fine.len());
         let coarsest_key = (4.0 * tau).to_bits();
         let coarsest: Option<Vec<(Trajectory, Outcome)>> = numbers_of_groups(0, groups).iter().map(|n| made.get(&(coarsest_key, *n)).cloned()).collect();
         let (read, observed) = pair(setup.hbar_over_mass, schedule, &candidates, &fine, &coarse, coarsest.as_deref());
-        // The measurement's progress line (feature `prof`, tests only): the level, its runs, the parts' wall seconds.
-        #[cfg(feature = "prof")]
-        eprintln!(
-            "PILOT rung {rung} τ {tau} groups {groups} runs {} steps {} jumps {}: τ runs {t_fine:.2} s, 2τ runs {t_coarse:.2} s, read {:.2} s ({} candidates, {} analysis times, {} looks); verdict {:?}",
-            fine.len(),
-            fine.iter().map(|(_, o)| o.steps).sum::<u64>(),
-            fine.iter().map(|(_, o)| o.jumps).sum::<u64>(),
-            clock.elapsed().as_secs_f64() - t_fine - t_coarse,
-            candidates.len(),
-            read.times.len(),
-            read.reads.len(),
-            read.verdict()
-        );
-        // The looks the verdict turns on (feature `prof`): the largest estimates and the largest near ends.
-        #[cfg(feature = "prof")]
-        {
-            let mut order: Vec<usize> = (0..read.reads.len()).collect();
-            order.sort_by(|&a, &b| read.reads[b].x.total_cmp(&read.reads[a].x));
-            let above = order.iter().filter(|&&i| !(read.reads[i].x <= 1.0)).count();
-            let shown: Vec<String> = order.iter().take(4).map(|&i| format!("{:?} [{:.1}, {:.1}] x {:.3} se {:.3}", read.looks[i].quantity, read.looks[i].window[0], read.looks[i].window[1], read.reads[i].x, read.reads[i].se)).collect();
-            eprintln!("PILOT   {above} looks above their bound; largest: {}", shown.join("; "));
-            // The family's tail against one look's (the old engine's remedy reads one look's ends, `blind`).
-            let m = read.reads.len().max(1);
-            let one_look_near_above = read.reads.iter().filter(|r| r.x - quantile(r.nu, 1) * r.se > 1.0).count();
-            if let Some(&i) = order.first() {
-                let r = &read.reads[i];
-                eprintln!(
-                    "PILOT   m {m}; worst: x {:.3} se {:.3} ν {}; t at the Šidák tail of m {:.3}, near end {:.3}; t at one look {:.3}, near end {:.3}, far end {:.3}; looks whose one-look near end is above the bound {one_look_near_above}; refuted orders {}",
-                    r.x, r.se, r.nu, quantile(r.nu, m), r.x - quantile(r.nu, m) * r.se, quantile(r.nu, 1), r.x - quantile(r.nu, 1) * r.se, r.x.max(0.0) + quantile(r.nu, 1) * r.se,
-                    read.not_asymptotic.iter().filter(|&&b| b).count()
-                );
-            }
-        }
+        trace::line("pilot", || {
+            let steps = |runs: &[(Trajectory, Outcome)]| runs.iter().map(|(_, o)| o.steps).sum::<u64>();
+            format!(
+                "rung {rung} τ {tau} µs, {} pairs ({} groups), steps τ {} + 2τ {}{}: {:?}; {}; {:.2} s",
+                fine.len(),
+                groups,
+                steps(&fine),
+                steps(&coarse),
+                if coarsest.is_some() { ", 4τ held" } else { "" },
+                read.verdict(),
+                worst_looks(&read),
+                clock.map_or(0.0, |c| c.elapsed().as_secs_f64())
+            )
+        });
         work += read.work;
         let per_us = work_per_us(&fine);
         let n = fine.len();
         match read.verdict() {
             Verdict::Beyond => match ladder.below(rung) {
-                Some(next) => rung = next,
-                None => break,
+                Some(next) => {
+                    trace::line("pilot", || format!("rung {rung}: beyond, the next level {next}"));
+                    rung = next
+                }
+                None => {
+                    trace::line("pilot", || format!("rung {rung}: beyond at the ladder's foot, no level settled below"));
+                    break;
+                }
             },
             Verdict::Unclear => {
                 let next = ladder.below(rung);
                 let doubled = (2 * groups * motion_core::units::GROUP) as u64 <= MOST_TRAJECTORIES;
                 let more = n as f64 * (per_us + work_per_us(&coarse)) * schedule.end;
                 let finer = n as f64 * 2.0 * per_us * schedule.end;
-                if doubled && (more < finer || next.is_none()) {
-                    groups *= 2;
-                } else if let Some(next) = next {
-                    rung = next;
-                } else {
-                    break;
+                let course = unclear_course(&read.reads, doubled, more, finer, next.is_some());
+                trace::line("pilot", || match course {
+                    Course::Double => format!("rung {rung}: unclear, pairs doubled to {} (their work {more:.3e} against the next level's pair {finer:.3e})", 2 * n),
+                    Course::Below if unseeing(&read.reads) => format!("rung {rung}: unclear, a look beyond at one look -- no pairs bring it within: the next level"),
+                    Course::Below => format!("rung {rung}: unclear, the next level (pairs' work {more:.3e} not less than its pair {finer:.3e}, or no room to double)"),
+                    Course::End => format!("rung {rung}: unclear at the ladder's foot, no room to double"),
+                });
+                match course {
+                    Course::Double => groups *= 2,
+                    Course::Below => rung = next.expect("a rung below"),
+                    Course::End => break,
                 }
             }
             Verdict::Within => {
@@ -574,9 +624,14 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, is_g: bool, ladder: &Ladder,
                 settled.push((w, Settled { tau, rung, step_errors, analysis, analysis_errors, analysis_observations: observed, runs, groups }));
                 let least = settled.iter().map(|s| s.0).fold(f64::INFINITY, f64::min);
                 let finer_lower = level_work(&read, schedule, &outputs, &scales, choice, n, 2.0 * per_us, true);
-                match ladder.below(rung) {
-                    Some(next) if finer_lower < least => rung = next,
-                    _ => break,
+                let below = ladder.below(rung).filter(|_| finer_lower < least);
+                trace::line("pilot", || match below {
+                    Some(next) => format!("rung {rung}: within, W {w:.3e}; the next level {next}'s W at the least {finer_lower:.3e} below the least W {least:.3e}: read it"),
+                    None => format!("rung {rung}: within, W {w:.3e}; the least W {least:.3e}, the next level's at the least {finer_lower:.3e}: settled"),
+                });
+                match below {
+                    Some(next) => rung = next,
+                    None => break,
                 }
             }
         }

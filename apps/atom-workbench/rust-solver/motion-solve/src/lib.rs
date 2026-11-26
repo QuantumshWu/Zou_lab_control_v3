@@ -147,6 +147,7 @@ fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution, String> {
     let (mut scouted, scout_work) = loop {
         let scouted = scout::scout(&runner, &scout_model, &ladder, &mut outbox)?;
         if scout::ran_away(&scouted.0.runs) && level + 1 < chain.models.len() {
+            motion_core::trace::line("scout", || format!("the model {} runs away at every start: the chain's next ({} of {})", level, level + 1, chain.models.len()));
             level += 1;
             outbox.stage(Stage::Model);
             scout_model = build(&chain.models[level], None)?;
@@ -209,6 +210,7 @@ fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution, String> {
         }
         if rechecked.done {
             record.recheck = Some((rechecked.before.clone(), rechecked.after.clone()));
+            motion_core::trace::line("recheck", || format!("{:?} on the pilot's {} trajectories", rechecked.judgement, settled.runs.len()));
             if rechecked.judgement != Judgement::Complete {
                 record.events.push(format!("复判不过：改选模型（排除显式 {} 个态的候选）", choice.p.states.len()));
                 exclude.push(choice.p.clone());
@@ -322,3 +324,5 @@ fn failures(runs: &[(Trajectory, Outcome)]) -> Option<String> {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod measure;

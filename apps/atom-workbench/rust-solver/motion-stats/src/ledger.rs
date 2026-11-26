@@ -164,6 +164,24 @@ impl Ledger {
             Verdict::Within
         }
     }
+    /// The `n` looks nearest their targets by the evidence, as `stop` reads them: per look its index into `looks` and
+    /// its account with S at its least, over the target (above 1: beyond). Readers: the stage log. Work: per look one
+    /// evidence.
+    pub fn tightest(&self, n: usize) -> Vec<(usize, f64, f64)> {
+        let (tail, m) = (normal_tail(CONFIDENCE).0, self.looks.len());
+        let mut all: Vec<(usize, f64, f64)> = self
+            .looks
+            .iter()
+            .enumerate()
+            .map(|(i, l)| {
+                let e = l.evidence(tail, m);
+                (i, e.total() / l.account.target, e.statistics)
+            })
+            .collect();
+        all.sort_by(|a, b| b.1.total_cmp(&a.1));
+        all.truncate(n);
+        all
+    }
     /// The outputs the evidence puts beyond the target, ascending, each once (`Solution::beyond`). Work: per look one
     /// evidence.
     pub fn beyond(&self) -> Vec<usize> {
