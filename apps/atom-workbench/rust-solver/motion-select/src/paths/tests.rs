@@ -477,3 +477,33 @@ fn the_jumps_products_on_their_nonzeros_are_the_dense_ones() {
         assert!(same(&got, &Mat::mul(&rho, &j.dense(None).adjoint()).0), "ρ·L†");
     }
 }
+
+/// A cell's Taylor work (spec 16 l.128, the prototype's `taylor_work`): one segment of K terms where Ω̃ vanishes, more
+/// as Ω̃ grows; the whole cell's 6d³.
+#[test]
+fn a_cells_taylor_work_counts_its_segments() {
+    let k = 4;
+    let mut g0 = Mat::zeros(k, k);
+    for i in 0..k {
+        g0[(i, i)] = C64::real(-1.0 - i as f64);
+    }
+    let zero = Mat::zeros(k, k);
+    let (quiet, _) = super::cell::cells(&g0, &zero, &zero).unwrap();
+    let mut w = Work::default();
+    let (mut terms, mut inverse) = (1usize, 1.0_f64);
+    while inverse > motion_core::units::UNIT_ROUNDOFF {
+        terms += 1;
+        inverse /= terms as f64;
+    }
+    let entries = (k * k) as f64;
+    assert_eq!(quiet.taylor_work(0.5, &mut w), motion_core::COMPLEX * entries * terms as f64 + motion_core::ELEMENTARY * entries);
+    let mut g1 = Mat::zeros(k, k);
+    for z in g1.data.iter_mut() {
+        *z = C64::real(100.0);
+    }
+    let (loud, _) = super::cell::cells(&g0, &g1, &zero).unwrap();
+    assert!(loud.taylor_work(0.5, &mut w) > 10.0 * quiet.taylor_work(0.5, &mut w));
+    assert!(w.0 > 0.0, "the decomposition and the kernels counted");
+    assert_eq!(super::cell::Cell::whole_work(3), motion_core::COMPLEX * 6.0 * 27.0);
+}
+

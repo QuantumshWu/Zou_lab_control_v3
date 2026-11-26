@@ -251,6 +251,33 @@ impl Cell {
         self.g0.rows
     }
 
+    /// The counted work of one step of this cell's e^{Ω̃} by its Taylor series from the node to the offset b (the
+    /// prototype's `taylor_work`, impl-s paths.rs l.1291–1302; spec 16 l.128): ⌈‖Ω̃(0, b)‖₁⌉ segments of K terms, K the
+    /// least with 1/K! ≤ the unit round-off, each term Ω̃ on a vector, k² complex multiply-adds; Ω̃'s own entries beside,
+    /// k² moments. Without bound where the node-frozen form does not decompose or Ω̃ is not finite. Work: the
+    /// decomposition (once a cell) and Ω̃'s kernels, counted.
+    pub(crate) fn taylor_work(&self, b: f64, work: &mut Work) -> f64 {
+        let Ok(f) = self.frozen(work) else { return f64::INFINITY };
+        let (_, norm) = Cell::omega_of(f, 0.0, b, work);
+        if !norm.is_finite() {
+            return f64::INFINITY;
+        }
+        let (mut terms, mut inverse) = (1usize, 1.0_f64);
+        while inverse > UNIT_ROUNDOFF {
+            terms += 1;
+            inverse /= terms as f64;
+        }
+        let entries = (self.dim() * self.dim()) as f64;
+        COMPLEX * entries * norm.ceil().max(1.0) * terms as f64 + ELEMENTARY * entries
+    }
+
+    /// The counted work of a whole sector's cell of dimension d at least (the prototype's `whole_work`, impl-s
+    /// paths.rs l.1311–1318): its decomposition's eigenvectors and their inverse, 2d³, and the remainder's two
+    /// transforms, 4d³.
+    pub(crate) fn whole_work(d: usize) -> f64 {
+        COMPLEX * 6.0 * (d * d * d) as f64
+    }
+
     /// The sub-steps of a → b, decomposed at their middles (made once per stretch). Err where a sub-step's generator
     /// does not decompose or its interaction picture is not finite. Work: per sub-step one decomposition and four
     /// products, counted where made.
@@ -338,16 +365,9 @@ impl Cell {
         Ok(f)
     }
 
-    /// The sub-step [s0, s0 + h′]'s Ω̃ in the node-frozen form (made once a sub-step, kept in the cell):
-    /// Ω̃_ij = ∫_{−a}^{a} V_ij(c + τ)·e^{−(λ_i − λ_j)τ} dτ, V(δ) = δR̃₁ + ½δ²R̃₂, c the sub-step's middle, a = h′/2, over
-    /// its ⌈‖Ω̃‖₁⌉ Taylor segments. None where Ω̃ is not finite or a segment's first product on k columns is past
-    /// `budget` (the same verdict for a map and for one state, so every variant of a stretch takes one form). Work:
-    /// the k² kernels and moments as performed, counted where made.
-    fn omega(&self, f: &Frozen, s0: f64, hp: f64, budget: f64, work: &mut Work) -> Arc<Option<Omega>> {
-        let key = (s0.to_bits(), hp.to_bits());
-        if let Some((_, o)) = self.omegas.lock().expect("the cell's sub-steps").iter().find(|(k, _)| *k == key) {
-            return o.clone();
-        }
+    /// Ω̃ of the sub-step [s0, s0 + h′] in the node-frozen form and its largest absolute row sum ‖Ω̃‖₁, the norm its
+    /// Taylor segments are counted by (`omega`, `taylor_work`). Work: the k² kernels and moments as performed, counted.
+    fn omega_of(f: &Frozen, s0: f64, hp: f64, work: &mut Work) -> (Mat, f64) {
         let k = f.lambda.len();
         let a = 0.5 * hp;
         let c = s0 + a;
@@ -385,6 +405,21 @@ impl Cell {
             + Work((ELEMENTARY + 8.0 * COMPLEX + 7.0 * MOVED) * (k * k) as f64 + (ELEMENTARY + 3.0 * COMPLEX) * turned as f64);
         let norm = (0..k).map(|i| (0..k).map(|j| om[(i, j)].abs()).sum::<f64>()).fold(0.0, f64::max);
         *work += Work((DIVISION + MOVED) * (k * k) as f64);
+        (om, norm)
+    }
+
+    /// The sub-step [s0, s0 + h′]'s Ω̃ in the node-frozen form (made once a sub-step, kept in the cell):
+    /// Ω̃_ij = ∫_{−a}^{a} V_ij(c + τ)·e^{−(λ_i − λ_j)τ} dτ, V(δ) = δR̃₁ + ½δ²R̃₂, c the sub-step's middle, a = h′/2, over
+    /// its ⌈‖Ω̃‖₁⌉ Taylor segments. None where Ω̃ is not finite or a segment's first product on k columns is past
+    /// `budget` (the same verdict for a map and for one state, so every variant of a stretch takes one form). Work:
+    /// the k² kernels and moments as performed, counted where made.
+    fn omega(&self, f: &Frozen, s0: f64, hp: f64, budget: f64, work: &mut Work) -> Arc<Option<Omega>> {
+        let key = (s0.to_bits(), hp.to_bits());
+        if let Some((_, o)) = self.omegas.lock().expect("the cell's sub-steps").iter().find(|(k, _)| *k == key) {
+            return o.clone();
+        }
+        let (k, a) = (f.lambda.len(), 0.5 * hp);
+        let (om, norm) = Cell::omega_of(f, s0, hp, work);
         let segments_f = norm.ceil().max(1.0);
         let made = if !norm.is_finite() || segments_f * COMPLEX * (k * k * k) as f64 > budget {
             None
