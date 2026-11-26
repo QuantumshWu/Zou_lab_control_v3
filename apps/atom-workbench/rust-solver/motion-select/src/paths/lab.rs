@@ -5,7 +5,8 @@
 //! - the force probe F_tot,a = −∂_aH_eff − (i/2)Σ_c(L_c†∂_aL_c − ∂_aL_c†L_c) (1/µm/µs, a κ̇) and the local diffusion
 //!   D_loc,aa (1/µm²/µs) are the node's own (`Node::probes`, made with `Making::probes`; mnode's one implementation,
 //!   the coordinator's ruling of 2026-11-25), composed here;
-//! - the jumps L_c(t), ∂_aL_c(t) from the node's dense channels (`Node::channels`), for the kicks and the landings.
+//! - the jumps L_c(t), ∂_aL_c(t) from the node's dense channels (`Node::channels`), for the kicks, the J_lin sources
+//!   and the landings.
 //!
 //! Nothing here judges; the operators are the node's, composed. Every product is counted.
 
@@ -106,6 +107,16 @@ impl Jump {
         let mut s = C64::ZERO;
         for (&(i, j), x) in self.at.iter().zip(self.of(which)) {
             s = s.mul_add(x.conj(), b.data[i * b.cols + j]);
+        }
+        *work += Work(COMPLEX * self.at.len() as f64);
+        s
+    }
+
+    /// tr(M·B) = Σ M_ij·B_ji over M's nonzeros in row-major order. Work: per place `COMPLEX`.
+    pub(crate) fn trace_with(&self, which: Option<usize>, b: &Mat, work: &mut Work) -> C64 {
+        let mut s = C64::ZERO;
+        for (&(i, j), x) in self.at.iter().zip(self.of(which)) {
+            s = s.mul_add(*x, b.data[j * b.cols + i]);
         }
         *work += Work(COMPLEX * self.at.len() as f64);
         s

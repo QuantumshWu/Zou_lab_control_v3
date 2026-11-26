@@ -10,11 +10,11 @@
 //!
 //! Each variant v is advanced from node to node by its cell (§9.5): from its node to the boundary half way to the
 //! next visited node, handed over there (§9.6), on by the next node's cell to it, read there (§9.9). The value variant
-//! V also writes the scan record (the loss energy, the trap's force, the velocity, D_loc and F̄; `record.rs`), takes the
+//! V also writes the scan record (U in two halves, T, the covectors, ρ_lab, the J_M forms; `record.rs`), takes the
 //! sufficiency check d_k at its nodes (§7.4) and the landings at the marked nodes (§12). At every window's first
 //! separated node each variant's lifted state is kept: the entry of a rescan (§9.10).
 
-use super::hand::{full, Transfer};
+use super::hand::{full, matrix, Transfer};
 use super::read::{reading, rows_of, Read};
 use super::record::{record, Record};
 use super::site::{order_of, stride, substeps, Kind, Making, Site, A, N, V, VARIANTS};
@@ -34,7 +34,7 @@ use std::collections::BTreeMap;
 pub(crate) enum Begin {
     Scout(Vec<C64>),
     Entry([(usize, Vec<C64>); VARIANTS]),
-    Resume { stations: [Station; VARIANTS], start: usize },
+    Resume { stations: [Station; VARIANTS], start: usize, record: Option<(usize, Record)> },
 }
 
 /// A variant's state at a node it stood at (spec §6, §14 "路径末端的态"): the node, the state (s, or d on the whole
@@ -81,12 +81,17 @@ pub(crate) struct Scanned {
     pub slow_k: BTreeMap<usize, Option<usize>>,
     /// Per node made its node check (§5; none on a whole-sector scan).
     pub checked: BTreeMap<usize, bool>,
+    /// A rescan's bridge (§9.10): T from the node before the entry (its old P) into the entry node, and the entry
+    /// node's U_in, so the records stay one chain.
+    pub bridge: Option<(Mat, Mat)>,
     /// The start's (or the entry's) e_fibre and the node it was read at.
     pub e_fibre: f64,
     pub start: usize,
     /// The longest τ_mem of the slow nodes.
     pub memory: f64,
     pub work: Work,
+    /// V's map into the node it is handed to, until it is read there.
+    pub(crate) pending_in: Option<(usize, Mat)>,
     /// Per variant its last station before the path's last node (where it stood at the last node, the one before),
     /// kept for an extension alone (§6, §9.10); none where the scan stopped short or the variant never stood before
     /// the last node.
@@ -111,7 +116,7 @@ struct Walker {
 /// no node separates and P cannot grow. Work: every node's, cell's, hand-over's and reading's, counted.
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k: usize, whole: bool, can_grow: bool, base: usize, from: usize, begin: Begin, landing: &[usize], width: usize) -> Result<Scanned, String> {
+pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k: usize, whole: bool, can_grow: bool, base: usize, from: usize, begin: Begin, landing: &[usize], bridge: Option<(usize, bool)>, width: usize) -> Result<Scanned, String> {
     let nodes = &path.nodes;
     let path_end = nodes.len().checked_sub(1).ok_or("a path without nodes")?;
     // The scan's last node: the path's, or the one before a node that failed its check while P can grow.
@@ -130,6 +135,7 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
         q_states: &model.fold_plan().q,
     };
     let mut work = Work::default();
+    let mut made_nodes: BTreeMap<usize, (NodeRef, Rates)> = BTreeMap::new();
     let mut sites: BTreeMap<usize, Site> = BTreeMap::new();
     let mut made = from;
     let mut out = Scanned {
@@ -141,10 +147,12 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
         separated: BTreeMap::new(),
         slow_k: BTreeMap::new(),
         checked: BTreeMap::new(),
+        bridge: None,
         e_fibre: 0.0,
         start: from,
         memory: 0.0,
         work: Work::default(),
+        pending_in: None,
         stations: Default::default(),
     };
     let mut walkers: Option<Vec<Walker>> = None;
@@ -154,10 +162,31 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
     };
     let mut t_start = nodes[from].0;
     // An extension goes on from its stations as they stood (no entry solved: the same P, the same states).
-    if let Begin::Resume { stations, start } = &begin {
+    if let Begin::Resume { stations, start, record } = &begin {
         walkers = Some(stations.iter().map(|s| Walker { at: s.at, x: s.x.clone(), done: false, round: s.round, prev: None }).collect());
         out.start = *start;
         t_start = nodes[*start].0;
+        out.records.extend(record.iter().cloned());
+    }
+    // The bridge's node before the entry, on the old slow set.
+    let mut before: Option<Site> = None;
+    if let (Some((ok, ow)), true) = (bridge, from > 0) {
+        let lo = from.saturating_sub(2);
+        for i in lo..=from.min(path_end) {
+            let (t, r, kappa) = nodes[i];
+            let node = model.point_node(r, kappa, t, if i >= from { super::site::READ } else { super::site::BARE })?;
+            work += node.work();
+            let (rates, w) = Rates::of(&node, kappa.map(|x| making.hbar_over_mass * x), t);
+            work += w;
+            made_nodes.insert(i, (node, rates));
+        }
+        let (node, at) = &made_nodes[&(from - 1)];
+        let lo_r = if from >= 2 { made_nodes.get(&(from - 2)).map(|x| &x.1) } else { None };
+        let hi_r = made_nodes.get(&from).map(|x| &x.1);
+        let (site, w) = Site::make(node, lo_r, at, hi_r, &making, ok, ow, false, false)?;
+        work += w;
+        before = site;
+        made_nodes.retain(|&i, _| i + 1 >= from);
     }
     // The nodes and their Sites made ahead as a pipeline on the pool (spec 16 §9.7; the coordinator's ruling of
     // 2026-11-25, round 17 supplement 3): a node's point node and Rates (stage A), then its Site once its neighbours'
@@ -169,7 +198,7 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
     let count = nodes.len();
     let stage_a: Vec<std::sync::Mutex<Option<Result<(Point, Work), String>>>> = (0..count).map(|_| std::sync::Mutex::new(None)).collect();
     let stage_b: Vec<std::sync::Mutex<Option<MadeSite>>> = (0..count).map(|_| std::sync::Mutex::new(None)).collect();
-    let mut points: BTreeMap<usize, Point> = BTreeMap::new();
+    let mut points: BTreeMap<usize, Point> = made_nodes.into_iter().map(|(i, p)| (i, std::sync::Arc::new(p))).collect();
     let mut spawned_a: Vec<bool> = (0..count).map(|i| points.contains_key(&i)).collect();
     let mut spawned_b = vec![false; count];
     let making_ref = &making;
@@ -258,6 +287,20 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
                     out.work = work;
                     return Ok(true);
                 }
+                if let (Some(b), Some(sb)) = (before.take(), sites.get(&from)) {
+                    let delta = 0.5 * (sb.t - b.t);
+                    let z = match &b.kind {
+                        Kind::Slow(sl) => Some(sl.lift(0, delta, &mut work)),
+                        Kind::Whole(_) => None,
+                    };
+                    let (t, w) = Transfer::of(&b, sb)?;
+                    work += w;
+                    let (hand, w) = matrix(&t, &b, z.as_ref());
+                    work += w;
+                    let (u_in, _, w) = cell(sb, 0).map(-delta, 0.0, substeps(V, base))?;
+                    work += w;
+                    out.bridge = Some((hand, u_in));
+                }
             }
             if !progressed && walkers.is_none() && made <= last && !stopped && !sites.contains_key(&made.saturating_sub(1)) {
                 // Nothing made yet to start from: help the pool, then look again.
@@ -340,7 +383,7 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
                     if next >= made {
                         break;
                     }
-                    let (x, round, w) = advance(&sites, v, ws[v].at, next, &ws[v].x, base)?;
+                    let (x, round, w) = advance(&sites, &mut out, v, ws[v].at, next, &ws[v].x, base)?;
                     work += w;
                     ws[v].prev = Some(Station { at: ws[v].at, x: ws[v].x.clone(), round: ws[v].round });
                     ws[v].at = next;
@@ -390,8 +433,9 @@ fn arrive_all(out: &mut Scanned, sites: &BTreeMap<usize, Site>, ws: &mut [Walker
     Ok(())
 }
 
-/// Variant v from node a to node b: a's cell to the boundary, the hand-over, b's cell to b (§9.5, §9.6). Work: counted.
-fn advance(sites: &BTreeMap<usize, Site>, v: usize, a: usize, b: usize, x: &[C64], base: usize) -> Result<(Vec<C64>, f64, Work), String> {
+/// Variant v from node a to node b: a's cell to the boundary, the hand-over, b's cell to b (§9.5, §9.6); V's maps
+/// recorded. Work: counted.
+fn advance(sites: &BTreeMap<usize, Site>, out: &mut Scanned, v: usize, a: usize, b: usize, x: &[C64], base: usize) -> Result<(Vec<C64>, f64, Work), String> {
     let mut work = Work::default();
     let (sa, sb) = (&sites[&a], &sites[&b]);
     let delta = 0.5 * (sb.t - sa.t);
@@ -404,6 +448,23 @@ fn advance(sites: &BTreeMap<usize, Site>, v: usize, a: usize, b: usize, x: &[C64
     };
     let (t, w) = Transfer::of(sa, sb)?;
     work += w;
+    if v == V {
+        let (u_out, r1, w1) = cell_a.map(0.0, delta, n_sub)?;
+        let (hand, w2) = matrix(&t, sa, z.as_ref());
+        let (u_in, r2, w3) = cell_b.map(-delta, 0.0, n_sub)?;
+        work += w1 + w2 + w3;
+        let round = r1 + r2;
+        let (x1, w1) = u_out.apply(x);
+        let (x2, w2) = hand.apply(&x1);
+        let (x3, w3) = u_in.apply(&x2);
+        work += w1 + w2 + w3;
+        if let Some((_, r)) = out.records.last_mut().filter(|(i, _)| *i == a) {
+            r.u_out = Some(u_out);
+            r.hand = Some(hand);
+        }
+        out.pending_in = Some((b, u_in));
+        return Ok((x3, round, work));
+    }
     let (x1, r1, w1) = cell_a.advance(x, 0.0, delta, n_sub)?;
     let (wf, w2) = full(sa, &x1, z.as_ref());
     let (x2, w3) = t.apply(&wf);
@@ -445,8 +506,13 @@ fn arrive(out: &mut Scanned, sites: &BTreeMap<usize, Site>, v: usize, i: usize, 
         }
     }
     if v == V {
-        let (rec, wk) = record(site, &read, model);
+        let (mut rec, wk) = record(site, &read, model);
         work += wk;
+        if let Some((b, u_in)) = out.pending_in.take() {
+            if b == i {
+                rec.u_in = Some(u_in);
+            }
+        }
         out.records.push((i, rec));
         if let Kind::Slow(s) = &site.kind {
             let (d, wk) = sufficiency(site, s, x, read.trace, (site.t - t_start).min(s.memory));

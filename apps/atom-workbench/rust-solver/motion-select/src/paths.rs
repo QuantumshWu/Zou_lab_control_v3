@@ -1,6 +1,7 @@
 //! The reference and the candidates advanced along the paths (spec `16_refold_paths.md` §1, §4, §9–§12). Owner
-//! (`20_ownership.md` §1–§2) of the variants and their advance, the hand-over, the Sites' slimming and holding, the
-//! windows' entry states, the cells, e_nodes, e_steps, e_fold, e_fibre, the start, the landings, and of the judgements "节点间距要不要减半" (the caller halves h) and "从哪个入口重扫".
+//! (`20_ownership.md` §1–§2) of the variants and their advance, the hand-over and the record's T, the Sites' slimming
+//! and holding, the windows' entry states, the cells, e_nodes, e_steps, e_fold, e_fibre, the start, the landings,
+//! the temperature scan's T, and of the judgements "节点间距要不要减半" (the caller halves h) and "从哪个入口重扫".
 //!
 //! **What** (§1): a candidate's model error A = |E_cand[O] − E_ref[O]|, the reference the 32-state model. At the dual
 //! expansion's first order A is the difference of "the internal state's action on the motion, given the path": along a
@@ -13,8 +14,7 @@
 //! - P2 whether the cut is usable (§4.5, §7.4, §7.5) window by window: the earliest window where it is not is
 //!   rescanned from its entry to the path's end with P grown by the next ground-like pair, the whole sector once P
 //!   holds them all (§9.10); before it, windows, accounts and records are reused;
-//! - P3 the windows' energy rates from the records (`record.rs`: H_a = (ħ/m)·2D_loc,a/k_B and W_a = 2v_aF̄_a/k_B per
-//!   node; the jumps' dipole-force fluctuation neither read nor booked, the prototype's and V3's);
+//! - P3 the temperature's two backward sweeps per axis on the records alone (`record.rs`);
 //! - P4 the windows' accounts (§11); the landings (§12) once every model has walked the path (`landed.rs`).
 //!
 //! **Longer paths** (§6, §9.1; the coordinator's rulings of 2026-11-25, round 12): a model's walks are kept (`Kept`)
@@ -48,6 +48,7 @@ use motion_model::{decompose, refine_ground, Model, Node};
 use motion_stats::{order_check, richardson, Order};
 use rayon::prelude::*;
 use read::Read;
+use record::Record;
 use scan::{scan, Begin, Check, Landed, Scanned, Station};
 use site::{ground_order, A, N, V, V2, V4, VARIANTS, VF};
 use slow_set::{cut, majority};
@@ -134,8 +135,9 @@ pub struct WalkWindow {
     pub window: usize,
     /// The loss energy (rad/µs) by `Scene::loss_energy`.
     pub energy: f64,
-    /// H_a = (ħ/m)·2D_loc,a/k_B with the landings' white part (µK/µs), W_a = 2v_aF̄_a/k_B (µK/µs), and the landings'
-    /// error on H_a (µK/µs, the landing check's, spec 16 §12; the prototype's q_error, impl-s paths.rs heating_at).
+    /// H_a = (ħ/m)(2D_loc,a + J_lin,a)/k_B with the landings' white part (µK/µs), W_a = 2v_aF̄_a/k_B (µK/µs), and the
+    /// landings' error on H_a (µK/µs, the landing check's, spec 16 §12; the prototype's q_error, impl-s paths.rs
+    /// heating_at).
     pub heating: Vec3,
     pub power: Vec3,
     pub heating_error: Vec3,
@@ -466,6 +468,8 @@ fn merge(old: Scanned, new: Scanned, entry: &[(usize, Vec<C64>); VARIANTS], wind
         start: old.start,
         memory: old.memory.max(new.memory),
         work: old.work + new.work,
+        bridge: None,
+        pending_in: None,
         stations: new.stations,
     }
 }
@@ -490,6 +494,9 @@ pub(crate) struct PathWalk {
     /// The path's start (µs): a run's-end segment whose start moved is walked whole again (spec §9.1).
     start: f64,
     work: Work,
+    /// P3's sweeps on the scan's records as they stand, kept while the scan does not change (the coordinator's ruling
+    /// of 2026-11-25, round 17 supplement 3: what was computed is not computed again; P4 reads the windows anew).
+    sweep: Option<std::sync::Arc<record::Sweep>>,
 }
 
 /// P2 (§9.2, §9.10) on a scan: grow P from the earliest unusable window's entry by the cut above it (`cut_above`: the
@@ -509,6 +516,7 @@ fn settle(paths: &Paths, path: &Path, model: &Model, reference: bool, landing: &
     };
     let mut next = at_of(&pw.s);
     while let Some(Some(at)) = next {
+        let old_k = (pw.k, pw.whole);
         if let Some(above) = majority_above(inputs, pw.k) {
             pw.k = above;
         } else if !pw.whole {
@@ -519,15 +527,26 @@ fn settle(paths: &Paths, path: &Path, model: &Model, reference: bool, landing: &
         let (k, whole) = (pw.k, pw.whole);
         let entry = at.and_then(|wi| pw.s.entries.get(&paths.window_ids[wi])?.iter().cloned().collect::<Option<Vec<_>>>().map(|e| (paths.window_ids[wi], e)));
         let s = std::mem::replace(&mut pw.s, empty_scan());
+        pw.sweep = None;
         pw.s = match entry {
             Some((id, e)) if e[V].0 > 0 => {
                 let e: [(usize, Vec<C64>); VARIANTS] = e.try_into().expect("one per variant");
                 let from = e[V].0;
-                let new = scan(paths, path, model, reference, k, whole, grows(k), base, from, Begin::Entry(e.clone()), landing, width)?;
-                merge(s, new, &e, id)
+                let new = scan(paths, path, model, reference, k, whole, grows(k), base, from, Begin::Entry(e.clone()), landing, Some(old_k), width)?;
+                let bridge = new.bridge.clone();
+                let mut s = merge(s, new, &e, id);
+                if let Some((hand, u_in)) = bridge {
+                    if let Some((_, r)) = s.records.iter_mut().rev().find(|(i, _)| *i + 1 == from) {
+                        r.hand = Some(hand);
+                    }
+                    if let Some((_, r)) = s.records.iter_mut().find(|(i, _)| *i == from) {
+                        r.u_in = Some(u_in);
+                    }
+                }
+                s
             }
             _ => {
-                let new = scan(paths, path, model, reference, k, whole, grows(k), base, 0, Begin::Scout(path.ground.clone()), landing, width)?;
+                let new = scan(paths, path, model, reference, k, whole, grows(k), base, 0, Begin::Scout(path.ground.clone()), landing, None, width)?;
                 Scanned { work: s.work + new.work, ..new }
             }
         };
@@ -548,10 +567,12 @@ fn empty_scan() -> Scanned {
         separated: BTreeMap::new(),
         slow_k: BTreeMap::new(),
         checked: BTreeMap::new(),
+        bridge: None,
         e_fibre: 0.0,
         start: 0,
         memory: 0.0,
         work: Work::default(),
+        pending_in: None,
         stations: Default::default(),
     }
 }
@@ -573,8 +594,8 @@ fn walk_path_at(paths: &Paths, path: &Path, model: &Model, reference: bool, cuts
         Some(k) => k,
         None => majority_above(&inputs, 0).ok_or("no cut at the path's nodes")?,
     };
-    let s = scan(paths, path, model, reference, k, false, majority_above(&inputs, k).is_some(), paths.substeps.max(1), 0, Begin::Scout(path.ground.clone()), &landing, width)?;
-    let mut pw = PathWalk { s, inputs, k, whole: false, coarse: false, nodes: path.nodes.len(), start: path.start, work };
+    let s = scan(paths, path, model, reference, k, false, majority_above(&inputs, k).is_some(), paths.substeps.max(1), 0, Begin::Scout(path.ground.clone()), &landing, None, width)?;
+    let mut pw = PathWalk { s, inputs, k, whole: false, coarse: false, nodes: path.nodes.len(), start: path.start, work, sweep: None };
     settle(paths, path, model, reference, &landing, &mut pw, width)?;
     Ok(pw)
 }
@@ -604,7 +625,8 @@ fn extend_path(paths: &Paths, path: &Path, model: &Model, reference: bool, cuts:
     pw.work += w;
     let from = stations.iter().map(|s| s.at).min().expect("variants");
     let mut old = std::mem::replace(&mut pw.s, empty_scan());
-    // Drop what each variant read past its station.
+    // Drop what each variant read past its station; V's record at its station loses its U_out and T (the next
+    // stretch writes them).
     for v in 0..VARIANTS {
         let at = stations[v].at;
         old.reads[v].retain(|(i, _)| *i <= at);
@@ -618,9 +640,14 @@ fn extend_path(paths: &Paths, path: &Path, model: &Model, reference: bool, cuts:
     old.records.retain(|(i, _)| *i <= v_at);
     old.checks.retain(|c| c.node <= v_at);
     old.landed.retain(|l| l.node <= v_at);
+    let record = old.records.pop().filter(|(i, _)| *i == v_at).map(|(i, mut r)| {
+        r.u_out = None;
+        r.hand = None;
+        (i, r)
+    });
     let grows = majority_above(&pw.inputs, pw.k).is_some();
     let start = old.start;
-    let new = scan(paths, path, model, reference, pw.k, pw.whole, grows, paths.substeps.max(1), from, Begin::Resume { stations, start }, &landing, width)?;
+    let new = scan(paths, path, model, reference, pw.k, pw.whole, grows, paths.substeps.max(1), from, Begin::Resume { stations, start, record }, &landing, None, width)?;
     let mut entries = old.entries;
     for (id, e) in new.entries {
         let held = entries.entry(id).or_insert_with(Default::default);
@@ -635,6 +662,7 @@ fn extend_path(paths: &Paths, path: &Path, model: &Model, reference: bool, cuts:
     for (r, n) in reads.iter_mut().zip(new.reads) {
         r.extend(n);
     }
+    pw.sweep = None;
     pw.s = Scanned {
         reads,
         records: old.records.into_iter().chain(new.records).collect(),
@@ -644,10 +672,12 @@ fn extend_path(paths: &Paths, path: &Path, model: &Model, reference: bool, cuts:
         separated: keep(old.separated, new.separated),
         slow_k: old.slow_k.into_iter().filter(|(i, _)| *i < from).chain(new.slow_k).collect(),
         checked: keep(old.checked, new.checked),
+        bridge: None,
         e_fibre: old.e_fibre,
         start,
         memory: old.memory.max(new.memory),
         work: old.work + new.work,
+        pending_in: None,
         stations: new.stations,
     };
     pw.nodes = path.nodes.len();
@@ -655,11 +685,22 @@ fn extend_path(paths: &Paths, path: &Path, model: &Model, reference: bool, cuts:
     Ok(pw)
 }
 
-/// P3–P4 of a walked path (spec §9.2): the windows' energy rates from the records and the windows' parts (the
-/// landings but). Work: the walk's.
+/// P3–P4 of a walked path (spec §9.2): the temperature's sweeps on the records and the windows' parts (the landings
+/// but). Work: the sweeps', counted, beside the walk's.
 fn finish(paths: &Paths, path: &Path, model: &Model, pw: &mut PathWalk) -> Result<(PathModel, Work), String> {
-    let work = pw.work + pw.s.work;
-    let hm = model.scene().hbar_over_mass();
+    let mut work = pw.work + pw.s.work;
+    // P3: the temperature's sweeps on the records, once while the scan stands.
+    let sweep = match &pw.sweep {
+        Some(kept) => kept.clone(),
+        None => {
+            let records: Vec<Record> = pw.s.records.iter().map(|(_, r)| r.clone()).collect();
+            let (made, w) = record::sweep(&records, model.scene().hbar_over_mass())?;
+            work += w;
+            let made = std::sync::Arc::new(made);
+            pw.sweep = Some(made.clone());
+            made
+        }
+    };
     let s = &pw.s;
     let coarse = pw.coarse;
     // P4: the windows.
@@ -703,15 +744,15 @@ fn finish(paths: &Paths, path: &Path, model: &Model, pw: &mut PathWalk) -> Resul
         // window by window by it (spec 17 §2).
         let mut ww = WalkWindow { window: wi, ..WalkWindow::default() };
         let mut count = 0.0;
-        for (i, r) in &s.records {
+        for (k, (i, r)) in s.records.iter().enumerate() {
             if !inside(r.t, win) {
                 continue;
             }
             let read = s.reads[V].iter().find(|(j, _)| j == i).map(|(_, x)| x);
             ww.energy += r.energy;
             for a in 0..3 {
-                ww.heating[a] += hm * 2.0 * r.diffusion[a] / motion_core::units::KT_PER_UK;
-                ww.power[a] += 2.0 * r.velocity[a] * r.mean_force[a] / motion_core::units::KT_PER_UK;
+                ww.heating[a] += sweep.heating[k][a];
+                ww.power[a] += sweep.power[k][a];
                 ww.force[a] += r.mean_force[a];
                 ww.velocity[a] += r.velocity[a];
                 ww.trap_force[a] += r.trap_force[a];
@@ -731,6 +772,7 @@ fn finish(paths: &Paths, path: &Path, model: &Model, pw: &mut PathWalk) -> Resul
             for a in 0..3 {
                 ww.heating[a] /= count;
                 ww.power[a] /= count;
+                ww.heating_error[a] /= count;
                 ww.force[a] /= count;
                 ww.velocity[a] /= count;
                 ww.trap_force[a] /= count;
@@ -878,7 +920,7 @@ pub(crate) fn walk_kept_many(paths: &Paths, cuts: &Model, mut models: Vec<(&Mode
                     };
                     let mut pw = pw;
                     let (pm, w) = finish(paths, path, model, &mut pw)?;
-                    // What this call added: the walk's growth.
+                    // What this call added: the walk's growth and the sweeps (made again on every finish).
                     Ok((pm, pw, Work(w.0 - had.0)))
                 };
                 *results[slot].lock().expect("a job's slot") = Some(run());

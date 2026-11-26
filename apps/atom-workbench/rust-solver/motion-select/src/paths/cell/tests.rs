@@ -1,6 +1,31 @@
 use super::*;
 use motion_core::{expm_eig, Mat, C64};
 
+#[test]
+fn tangent_is_unimodular_and_harmonic() {
+    let hm = 0.7;
+    for &(lambda, t) in &[(2.0, 0.3), (2.0, 5.0), (-3.0, 0.4), (-3.0, 4.0), (0.0, 1.0)] {
+        let p = tangent(lambda, t, hm);
+        let det = p[0][0] * p[1][1] - p[0][1] * p[1][0];
+        // Within the round-off of the products (cosh² grows where the axis is unstable).
+        let scale = (p[0][0] * p[1][1]).abs() + (p[0][1] * p[1][0]).abs();
+        assert!((det - 1.0).abs() < 1e-14 * scale.max(1.0), "det {det} at {lambda} {t}");
+    }
+    let (lambda, t) = (2.0, 5.0);
+    let w = (hm * lambda as f64).sqrt();
+    let p = tangent(lambda, t, hm);
+    assert!((p[0][0] - (w * t).cos()).abs() < 1e-13);
+    assert!((p[1][0] + lambda * (w * t).sin() / w).abs() < 1e-13);
+    // Composition: two halves make the whole.
+    let half = tangent(lambda, t / 2.0, hm);
+    let both = times(&half, &half);
+    for i in 0..2 {
+        for j in 0..2 {
+            assert!((both[i][j] - p[i][j]).abs() < 1e-12);
+        }
+    }
+}
+
 /// ∫₀¹ f(x) e^{wx} dx by Gauss–Legendre on 64 panels (the tests' reference).
 fn quad(w: C64, f: impl Fn(f64) -> f64) -> C64 {
     let rule = motion_core::gauss_legendre(8);
