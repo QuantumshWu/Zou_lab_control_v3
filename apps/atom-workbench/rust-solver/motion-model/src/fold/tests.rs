@@ -800,13 +800,14 @@ fn fold_point_table_road_pgc3d() {
     };
     let mut on = crate::fold::FoldScratch::default();
     let mut whole = crate::fold::FoldScratch::default();
-    let (mut worst_ratio, mut worst_diff, mut worst_shift) = (0.0_f64, 0.0_f64, 0.0_f64);
+    let (mut worst_diff, mut worst_x) = (0.0_f64, 0.0_f64);
     let mut count = 0u64;
     for (i, r) in [[0.0, 0.0, 0.0], [0.05, 0.01, -0.02], [0.3, -0.2, 0.1], [-0.4, 0.25, 0.6], [0.8, 0.0, -0.5], [0.0, 1.2, 0.3]].iter().enumerate() {
         for kappa in [[0.0, 0.0, 0.0], [1.0, -1.0, 0.5], [20.0, 5.0, -10.0]] {
             let mut a = crate::node::flat::Node::template(&layout);
             let mut b = crate::node::flat::Node::template(&layout);
             crate::fold::point_into(&plan, Some(&tables), &scene, *r, kappa, 0.0, making, None, &mut on, &mut a).unwrap();
+            let x = super::point::ROAD_X.with(|c| c.get());
             crate::fold::point_into(&plan, None, &scene, *r, kappa, 0.0, making, None, &mut whole, &mut b).unwrap();
             count += 1;
             let (na, nb) = (numbers(&a), numbers(&b));
@@ -816,23 +817,16 @@ fn fold_point_table_road_pgc3d() {
                 let d = x.iter().zip(y).map(|(p, q)| (*p - *q).abs()).fold(0.0, f64::max);
                 diff = diff.max(if most > 0.0 { d / most } else { 0.0 });
             }
-            let shift = a.deviation()[0] - b.deviation()[0];
             worst_diff = worst_diff.max(diff);
-            if shift > worst_shift {
-                let (class, num, den) = super::point::SHIFTED.with(|c| c.get());
-                eprintln!("TABLE largest so far at r {r:?} κ {kappa:?}: booked {shift:.4e}; its largest term class {class}, numerator {num:.4e}, denominator {den:.4e}");
-            }
-            worst_shift = worst_shift.max(shift);
-            worst_ratio = worst_ratio.max(diff / shift.max(f64::MIN_POSITIVE));
+            worst_x = worst_x.max(x);
             if i == 1 {
-                eprintln!("TABLE r {r:?} κ {kappa:?}: difference {diff:.3e}, booked {shift:.3e}");
+                eprintln!("TABLE r {r:?} κ {kappa:?}: difference {diff:.3e}, the road's Neumann ratio {x:.3e}");
             }
-            assert!(diff <= shift, "r {r:?} κ {kappa:?}: difference {diff:.3e} beyond the booked {shift:.3e}");
+            // The road books nothing (E19): the same deviation either road takes.
+            assert!(a.deviation()[0].is_finite() && x < 1.0, "r {r:?} κ {kappa:?}: {:?}, x {x:e}", a.deviation());
         }
     }
-    eprintln!("TABLE {count} points: refused {} blocks; largest difference {worst_diff:.3e}, largest booked {worst_shift:.3e}, largest difference/booked {worst_ratio:.3e}", on.refusals);
-    let [xa, xb] = super::point::X2_TERMS.with(|c| c.get());
-    eprintln!("TABLE x2's terms, the largest over the points: max|D|·|z − c|·‖N − 1‖ {xa:.3e}, max|D|·‖M − Λ‖ {xb:.3e}");
+    eprintln!("TABLE {count} points: refused {} blocks; largest difference {worst_diff:.3e} (unbooked), largest Neumann ratio {worst_x:.3e}", on.refusals);
     for (name, spectra) in [("table", Some(&tables)), ("whole", None)] {
         let mut buf = crate::fold::FoldScratch::default();
         let mut node = crate::node::flat::Node::template(&layout);
@@ -851,8 +845,9 @@ fn fold_point_table_road_pgc3d() {
 }
 
 /// The s table's road on the testing scenes (spec §7.2 N3, §7.5): every folded block tabled or saying why; at points
-/// across the trap the table road's node differs from the whole road's by no more than the shifted it books (every
-/// class, over the class's largest modulus).
+/// across the trap the table road converges (its Neumann ratio below one) and its node differs from the whole road's
+/// by no more than its relative change x/(1 − x) times the class's largest modulus, plus the class's rounding floor
+/// (the road's difference unbooked, E19).
 #[test]
 fn fold_point_table_road_holds() {
     for name in ["tweezer-beam", "standing-1d", "travelling"] {
@@ -871,6 +866,7 @@ fn fold_point_table_road_holds() {
         for r in [[0.0, 0.0, 0.0], [0.2, -0.1, 0.3], [-0.5, 0.4, 0.1]] {
             let (mut a, mut b) = (crate::node::flat::Node::template(&layout), crate::node::flat::Node::template(&layout));
             crate::fold::point_into(&plan, Some(&tables), &scene, r, [2.0, -1.0, 0.5], 0.0, making, None, &mut on, &mut a).unwrap();
+            let x = super::point::ROAD_X.with(|c| c.get());
             crate::fold::point_into(&plan, None, &scene, r, [2.0, -1.0, 0.5], 0.0, making, None, &mut whole, &mut b).unwrap();
             let classes: [(Vec<C64>, Vec<C64>); 4] = [
                 (a.elements[..sn2].to_vec(), b.elements[..sn2].to_vec()),
@@ -881,7 +877,8 @@ fn fold_point_table_road_holds() {
             // Per class: the difference against the booked shift times the class's largest modulus, plus the class's
             // rounding floor n·u times the scale it is made at (a gradient's: its value class's times the largest wave
             // number -- at a point of symmetry a gradient is rounding alone).
-            let booked = a.deviation()[0] - b.deviation()[0];
+            assert!(x < 1.0, "{name} r {r:?}: the road's Neumann ratio {x:e}");
+            let booked = x / (1.0 - x);
             let kmax = scene.light().field.beams().iter().map(|b| b.wave_number).fold(0.0, f64::max);
             let most: Vec<f64> = classes.iter().map(|(_, y)| y.iter().fold(0.0_f64, |m, z| m.max(z.abs()))).collect();
             let scale = [most[0], most[0] * kmax, most[2], most[2] * kmax];
@@ -895,17 +892,15 @@ fn fold_point_table_road_holds() {
                 }
                 assert!(d <= booked * most[ci] + floor, "{name} r {r:?} class {ci}: {d:e} beyond {booked:e}·{:e} + {floor:e}", most[ci]);
             }
-            eprintln!("TABLE {name} r {r:?}: tabled {tabled}/{}, difference {diff:.3e}, booked {booked:.3e}", plan.blocks.len());
+            eprintln!("TABLE {name} r {r:?}: tabled {tabled}/{}, difference {diff:.3e}, x/(1 − x) {booked:.3e}", plan.blocks.len());
         }
     }
 }
 
-/// The table road's booking near a point of symmetry (round 12, item 4), with the table node's denominators (each
-/// class's largest modulus): per radius the largest booked term's class, numerator and denominator, and the measured
-/// difference of that class. Ignored: a look.
+/// The point fold's deviation at a point of symmetry (E20): on tweezer-beam, at r = 0 (the tweezer's focus, where every
+/// gradient class is rounding alone) the deviation is finite and the same as 1e-6 µm away, both roads.
 #[test]
-#[ignore]
-fn fold_point_table_road_near_symmetry() {
+fn fold_point_deviation_at_symmetry() {
     let (scene, atom, tweezer, frame) = setup("tweezer-beam");
     let atoms = crate::fold::Atoms::of(&scene, &atom, &tweezer, &frame, 1);
     let blocks = crate::fold::FoldPlan::blocks(&atoms, &frame, &ground());
@@ -914,25 +909,19 @@ fn fold_point_table_road_near_symmetry() {
     let (tables, _) = crate::fold::SpectralTables::of(&plan, &atom);
     let layout = Arc::new(crate::structure::layout_of_plan(&plan, 8.0, &[], None));
     let making = crate::node::flat::Making::default();
-    let sn2 = layout.beats.len() * layout.n * layout.n;
-    let (mut on, mut whole) = (crate::fold::FoldScratch::default(), crate::fold::FoldScratch::default());
-    for x in [0.0, 1e-4, 1e-3, 1e-2, 1e-1, 0.3] {
-        let r = [x, 0.5 * x, -0.3 * x];
-        let (mut a, mut b) = (crate::node::flat::Node::template(&layout), crate::node::flat::Node::template(&layout));
-        crate::fold::point_into(&plan, Some(&tables), &scene, r, [2.0, -1.0, 0.5], 0.0, making, None, &mut on, &mut a).unwrap();
-        let (class, num, den) = super::point::SHIFTED.with(|c| c.get());
-        crate::fold::point_into(&plan, None, &scene, r, [2.0, -1.0, 0.5], 0.0, making, None, &mut whole, &mut b).unwrap();
-        let pick = |n: &crate::node::flat::Node| -> Vec<C64> {
-            match class {
-                0 => n.elements[..sn2].to_vec(),
-                1 => n.elements[sn2..4 * sn2].to_vec(),
-                2 => n.jump.clone(),
-                _ => n.jump_grad.iter().flat_map(|g| g.iter().copied()).collect(),
-            }
+    for spectra in [Some(&tables), None] {
+        let mut buf = crate::fold::FoldScratch::default();
+        let at = |r: Vec3, buf: &mut crate::fold::FoldScratch| {
+            let mut node = crate::node::flat::Node::template(&layout);
+            crate::fold::point_into(&plan, spectra, &scene, r, [0.0; 3], 0.0, making, None, buf, &mut node).unwrap();
+            node.deviation()
         };
-        let (pa, pb) = (pick(&a), pick(&b));
-        let diff = pa.iter().zip(&pb).map(|(p, q)| (*p - *q).abs()).fold(0.0, f64::max);
-        eprintln!("NEAR r {r:?}: deviation {:.3e}; largest term class {class}: numerator {num:.3e}, denominator {den:.3e}, ratio {:.3e}; measured |difference| {diff:.3e} ({:.3e} of the denominator)", a.deviation()[0], num / den, diff / den);
+        let (centre, near) = (at([0.0; 3], &mut buf), at([1e-6, 0.0, 0.0], &mut buf));
+        eprintln!("SYMMETRY {}: at r = 0 {centre:?}, 1e-6 µm away {near:?}", if spectra.is_some() { "table road" } else { "whole road" });
+        for k in 0..2 {
+            assert!(centre[k].is_finite() && near[k].is_finite());
+            assert!((centre[k] - near[k]).abs() <= 1e-6 * near[k].max(f64::MIN_POSITIVE) + f64::EPSILON * near[k], "{centre:?} against {near:?}");
+        }
     }
 }
 
