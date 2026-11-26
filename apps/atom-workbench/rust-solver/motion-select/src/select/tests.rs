@@ -296,6 +296,18 @@ mod on_a_scene {
     }
 
     #[test]
+    fn a_candidate_walks_on_the_references_slow_set() {
+        // Every model judged on a path takes the reference's cut there (the prototype's shared slow set).
+        let (reference, g) = models(SCENE, RUN);
+        let runs = runs(&g);
+        let replays = Replays { model: &g };
+        let paths = crate::select::draw(&runs, &g, &replays, WALKS, RUN, RUN, 0.0, 0.0).unwrap();
+        let (_, kr, _) = paths::walk_kept(&paths, &reference, true, &reference, None).unwrap();
+        let (_, kg, _) = paths::walk_kept(&paths, &g, false, &reference, None).unwrap();
+        assert_eq!(kg.cuts(), kr.cuts());
+    }
+
+    #[test]
     fn the_selection_and_its_recheck_run_on_the_scenes_real_walks() {
         let (reference, g) = models(SCENE, RUN);
         let mut s = scouted(&g, runs(&g));
@@ -332,9 +344,9 @@ mod on_a_scene {
             assert!(s.nodes.len() < l.nodes.len() && l.nodes[..s.nodes.len()] == s.nodes[..]);
         }
         for (model, reference_like) in [(&reference, true), (&g, false)] {
-            let (_, kept, _) = paths::walk_kept(&short, model, reference_like, None).unwrap();
-            let (extended, kept_ext, w_ext) = paths::walk_kept(&long, model, reference_like, Some(kept)).unwrap();
-            let (direct, kept_direct, w_direct) = paths::walk_kept(&long, model, reference_like, None).unwrap();
+            let (_, kept, _) = paths::walk_kept(&short, model, reference_like, &reference, None).unwrap();
+            let (extended, kept_ext, w_ext) = paths::walk_kept(&long, model, reference_like, &reference, Some(kept)).unwrap();
+            let (direct, kept_direct, w_direct) = paths::walk_kept(&long, model, reference_like, &reference, None).unwrap();
             assert_eq!(kept_ext.cuts(), kept_direct.cuts(), "the majority stands as the path grows");
             assert!(w_ext.0 < w_direct.0, "the extension walks less: {} against {}", w_ext.0, w_direct.0);
             let (a, _) = paths::combine(&long, &[model], vec![extended]).unwrap();
@@ -350,11 +362,11 @@ mod on_a_scene {
         let runs = runs(&g);
         let replays = Replays { model: &g };
         let paths = crate::select::draw(&runs, &g, &replays, WALKS, 1.0, RUN, 0.0, 0.0).unwrap();
-        let (_, kept, _) = paths::walk_kept(&paths, &reference, true, None).unwrap();
+        let (_, kept, _) = paths::walk_kept(&paths, &reference, true, &reference, None).unwrap();
         let k = kept.cuts().into_iter().min().unwrap();
         // One pair below the majority (8 on this scene): a path's rows left the densities there (the k − 1 case of
         // 2026-11-25); V against V₂ does not hold the excursion, so P grows (§9.10) and h stands.
-        let below = paths::Kept::walked_at(&paths, &reference, true, k - 1).unwrap();
+        let below = paths::Kept::walked_at(&paths, &reference, true, &reference, k - 1).unwrap();
         assert!(!below.coarse(), "not h");
         assert!(below.cuts().iter().all(|&c| c >= k), "P grown: {:?}", below.cuts());
         assert!(below.usable(&paths));
@@ -387,10 +399,10 @@ mod on_a_scene {
         for (model, reference_like) in [(&reference, true), (&g, false)] {
             // The pipeline at one Site ahead (beside the look-ahead) and at three and eight: the Sites taken in node
             // order whenever each is made.
-            let one = paths::Kept::walked_with_width(&paths, model, reference_like, 1).unwrap();
+            let one = paths::Kept::walked_with_width(&paths, model, reference_like, &reference, 1).unwrap();
             let (a, _) = paths::combine(&paths, &[model], vec![one]).unwrap();
             for width in [3, 8] {
-                let more = paths::Kept::walked_with_width(&paths, model, reference_like, width).unwrap();
+                let more = paths::Kept::walked_with_width(&paths, model, reference_like, &reference, width).unwrap();
                 let (b, _) = paths::combine(&paths, &[model], vec![more]).unwrap();
                 assert_eq!(a.walks, b.walks, "width {width}: bit for bit");
                 assert_eq!(a.models, b.models, "width {width}: bit for bit");
@@ -405,9 +417,9 @@ mod on_a_scene {
         let replays = Replays { model: &g };
         let few = crate::select::draw(&runs, &g, &replays, 2, RUN, RUN, 0.0, 0.0).unwrap();
         let more = crate::select::draw(&runs, &g, &replays, WALKS, RUN, RUN, 0.0, 0.0).unwrap();
-        let (_, kept, w_few) = paths::walk_kept(&few, &reference, true, None).unwrap();
-        let (again, _, w_again) = paths::walk_kept(&more, &reference, true, Some(kept)).unwrap();
-        let (direct, _, w_direct) = paths::walk_kept(&more, &reference, true, None).unwrap();
+        let (_, kept, w_few) = paths::walk_kept(&few, &reference, true, &reference, None).unwrap();
+        let (again, _, w_again) = paths::walk_kept(&more, &reference, true, &reference, Some(kept)).unwrap();
+        let (direct, _, w_direct) = paths::walk_kept(&more, &reference, true, &reference, None).unwrap();
         assert!(w_again.0 < w_direct.0 && w_few.0 > 0.0, "{} {} {}", w_few.0, w_again.0, w_direct.0);
         let (a, _) = paths::combine(&more, &[&reference], vec![again]).unwrap();
         let (b, _) = paths::combine(&more, &[&reference], vec![direct]).unwrap();
@@ -416,16 +428,16 @@ mod on_a_scene {
 
     #[test]
     fn the_run_end_is_walked_again_from_its_new_start_when_l_grows() {
-        let (_, g) = models(SCENE, RUN);
+        let (reference, g) = models(SCENE, RUN);
         let runs = runs(&g);
         let replays = Replays { model: &g };
         let at = |length: f64| crate::select::with_late(&crate::select::draw(&runs, &g, &replays, WALKS, length, RUN, 0.0, 0.0).unwrap(), &runs, &g, &replays, 0.0, 0.0).unwrap();
         let (before, after) = (at(0.5), at(0.75));
         assert_eq!(after.late, Some(RUN - 0.75));
         assert!(after.set.paths.iter().filter(|p| p.late).all(|p| p.start == RUN - 0.75) && after.set.paths.iter().any(|p| p.late));
-        let (_, kept, _) = paths::walk_kept(&before, &g, false, None).unwrap();
-        let (again, _, _) = paths::walk_kept(&after, &g, false, Some(kept)).unwrap();
-        let (direct, _, _) = paths::walk_kept(&after, &g, false, None).unwrap();
+        let (_, kept, _) = paths::walk_kept(&before, &g, false, &reference, None).unwrap();
+        let (again, _, _) = paths::walk_kept(&after, &g, false, &reference, Some(kept)).unwrap();
+        let (direct, _, _) = paths::walk_kept(&after, &g, false, &reference, None).unwrap();
         let (a, _) = paths::combine(&after, &[&g], vec![again]).unwrap();
         let (b, _) = paths::combine(&after, &[&g], vec![direct]).unwrap();
         assert_eq!(a.walks, b.walks, "the run's end from T − L again, as a walk from there");
@@ -439,12 +451,12 @@ mod on_a_scene {
         let replays = Replays { model: &g };
         let short = crate::select::draw(&runs, &g, &replays, WALKS, 1.0, RUN, 0.0, 0.0).unwrap();
         let long = crate::select::draw(&runs, &g, &replays, WALKS, RUN, RUN, 0.0, 0.0).unwrap();
-        let (_, kept, _) = paths::walk_kept(&short, &reference, true, None).unwrap();
+        let (_, kept, _) = paths::walk_kept(&short, &reference, true, &reference, None).unwrap();
         // As if the short paths' majority were one pair above the long ones' (on this scene it stands, 8 at every L):
         // the short paths walked from that P and extended on it (k_P not taken again), P2 judges every window.
         let k = kept.cuts().into_iter().max().unwrap();
-        let kept = paths::Kept::walked_at(&short, &reference, true, k + 1).unwrap();
-        let (_, kept, _) = paths::walk_kept(&long, &reference, true, Some(kept)).unwrap();
+        let kept = paths::Kept::walked_at(&short, &reference, true, &reference, k + 1).unwrap();
+        let (_, kept, _) = paths::walk_kept(&long, &reference, true, &reference, Some(kept)).unwrap();
         assert!(kept.cuts().iter().all(|&c| c >= k + 1), "P kept: {:?}", kept.cuts());
         assert!(kept.usable(&long), "every window passes P2 after the extension");
     }

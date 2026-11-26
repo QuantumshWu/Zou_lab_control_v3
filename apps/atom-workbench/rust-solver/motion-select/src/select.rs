@@ -423,7 +423,7 @@ pub fn select(
                 (None, None)
             }
         };
-        let (r, g) = two(paths::walk_kept_many(&paths, vec![(&reference, true, ref_before), (&scout_model, false, g_before)]));
+        let (r, g) = two(paths::walk_kept_many(&paths, &reference, vec![(&reference, true, ref_before), (&scout_model, false, g_before)]));
         let ((mut ref_walk, mut ref_kept, w1), (mut g_walk, mut g_kept, w2)) = (r?, g?);
         work += w1 + w2;
         let (mut first, w) = paths::combine(&paths, &[&reference, &scout_model], vec![ref_walk.clone(), g_walk.clone()])?;
@@ -443,7 +443,7 @@ pub fn select(
             memory = first.memory;
             length = length_of(memory, run_length, width);
             paths = noded(&strata::draw(&scouted.runs, &scout_model, &*walks, n, length, run_length, anchor, memory)?)?;
-            let (r, g) = two(paths::walk_kept_many(&paths, vec![(&reference, true, Some(ref_kept)), (&scout_model, false, Some(g_kept))]));
+            let (r, g) = two(paths::walk_kept_many(&paths, &reference, vec![(&reference, true, Some(ref_kept)), (&scout_model, false, Some(g_kept))]));
             let ((rw, rk, w1), (gw, gk, w2)) = (r?, g?);
             (ref_walk, ref_kept, g_walk, g_kept) = (rw, rk, gw, gk);
             work += w1 + w2;
@@ -467,7 +467,7 @@ pub fn select(
             paths.set.paths.extend(late_noded.set.paths);
             paths.late = late.late;
             strata::windows(&mut paths, &scouted.runs, anchor, memory);
-            let (r, g) = two(paths::walk_kept_many(&paths, vec![(&reference, true, Some(ref_kept)), (&scout_model, false, Some(g_kept))]));
+            let (r, g) = two(paths::walk_kept_many(&paths, &reference, vec![(&reference, true, Some(ref_kept)), (&scout_model, false, Some(g_kept))]));
             let ((rw, rk, w1), (gw, gk, w2)) = (r?, g?);
             (ref_walk, ref_kept, g_walk, g_kept) = (rw, rk, gw, gk);
             work += w1 + w2;
@@ -525,7 +525,7 @@ pub fn select(
                     let mut st = stash.borrow_mut();
                     st.iter().position(|(p, at, _)| *p == c.p && *at == paths.spacing).map(|i| st.remove(i).2)
                 };
-                let (cw, ck, w) = paths::walk_kept(&paths, &model, false, before)?;
+                let (cw, ck, w) = paths::walk_kept(&paths, &model, false, &reference, before)?;
                 *work += w;
                 let path_work = cw.work().0;
                 let (accounts, w) =
