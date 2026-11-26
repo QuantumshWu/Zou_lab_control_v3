@@ -374,13 +374,11 @@ pub fn select(
     // The scout's per-trajectory spreads at the outputs: the looks' real trajectory counts (`need`).
     let spreads = need::Spreads::of(&scouted.runs, &times, reference.scene().hbar_over_mass());
     let run_length = times.iter().copied().fold(0.0, f64::max);
-    // τ_mem at the scout's first start (spec §6), L = min(T, 5τ_mem).
-    let mut memory = f64::INFINITY;
-    if let Some(r) = scouted.runs.iter().find_map(|(_, o)| o.readings.first()) {
-        let (m, w) = paths::initial_memory(&reference, r.t, r.r, r.kappa);
-        work += w;
-        memory = m;
-    }
+    // τ₀: the longest τ_mem over the walks' own starts (the prototype's, impl-s solve.rs l.2916–2918: `paths::memory`
+    // at each trail's first checkpoint, the largest), L = min(T, 5τ_mem): the trajectories' start states, not their
+    // first reading, whose time is the user's first output. Infinite where no start separates.
+    let (mut memory, w) = starts_memory(&reference, &scouted.runs);
+    work += w;
     let mut length = length_of(memory, run_length);
     // τ₀: the windows' grid is anchored at it (spec §9.1).
     let anchor = if memory.is_finite() { memory } else { 0.0 };
@@ -816,6 +814,22 @@ fn length_of(memory: f64, run: f64) -> f64 {
         return run;
     }
     run.min(5.0 * memory)
+}
+
+/// The longest τ_mem over the runs' start states (`paths::initial_memory` at t = 0 on each trajectory's start; the
+/// prototype's `paths::memory` at each trail's first checkpoint, impl-s solve.rs l.2916–2918), infinite where none
+/// separates. Independent of the outputs read. Work: the start nodes', counted.
+pub(crate) fn starts_memory(reference: &Model, runs: &[(Trajectory, Outcome)]) -> (f64, Work) {
+    let mut work = Work::default();
+    let mut memory = f64::INFINITY;
+    for (t, _) in runs {
+        let (m, w) = paths::initial_memory(reference, 0.0, t.start.r, t.start.kappa);
+        work += w;
+        if m.is_finite() {
+            memory = if memory.is_finite() { memory.max(m) } else { m };
+        }
+    }
+    (memory, work)
 }
 
 /// A candidate's walk stopped by its τ_mem: L grows (spec §6), the round goes again.

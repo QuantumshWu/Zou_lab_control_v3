@@ -309,23 +309,28 @@ mod on_a_scene {
 
     #[test]
     fn the_windows_do_not_move_with_the_output_spacing() {
-        // The same walks read at every second stop: the windows stand (the prototype's grid reads τ₀ and the step).
-        let (_, g) = models(SCENE, RUN);
-        let runs = runs(&g);
-        let sparse: Vec<(Trajectory, Outcome)> = runs
-            .iter()
-            .map(|(t, o)| {
-                let mut o = o.clone();
-                o.readings = o.readings.iter().enumerate().filter(|(k, _)| k % 2 == 1).map(|(_, r)| r.clone()).collect();
-                (t.clone(), o)
+        // The same trajectories run with readings every 0.25 µs and every 0.5 µs: τ₀ (the walks' starts), L and the
+        // windows stand (the prototype's grid reads τ₀ and the trajectories' step alone).
+        let (reference, g) = models(SCENE, RUN);
+        let dense = runs(&g);
+        let half: Vec<f64> = (1..=4).map(|k| 0.5 * k as f64).collect();
+        let sparse: Vec<(Trajectory, Outcome)> = (0..WALKS as u64)
+            .map(|i| {
+                let t = trajectory(i);
+                let o = t.run(&g, TAU, &half, &Reads { windows: Vec::new() });
+                (t, o)
             })
             .collect();
+        let (m1, _) = crate::select::starts_memory(&reference, &dense);
+        let (m2, _) = crate::select::starts_memory(&reference, &sparse);
+        assert_eq!(m1.to_bits(), m2.to_bits(), "τ₀");
+        let anchor = if m1.is_finite() { m1 } else { 0.5 };
         let replays = Replays { model: &g };
-        let a = crate::select::draw(&runs, &g, &replays, WALKS, RUN, RUN, 0.5, 0.0, TAU).unwrap();
-        let b = crate::select::draw(&sparse, &g, &replays, WALKS, RUN, RUN, 0.5, 0.0, TAU).unwrap();
-        assert!(a.windows.len() >= 2);
+        let a = crate::select::draw(&dense, &g, &replays, WALKS, RUN, RUN, anchor, 0.0, TAU).unwrap();
+        let b = crate::select::draw(&sparse, &g, &replays, WALKS, RUN, RUN, anchor, 0.0, TAU).unwrap();
         assert_eq!(a.windows, b.windows);
         assert_eq!(a.window_ids, b.window_ids);
+        assert_eq!(a.length.to_bits(), b.length.to_bits());
     }
 
     #[test]
