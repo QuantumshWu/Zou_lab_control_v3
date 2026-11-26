@@ -82,3 +82,15 @@ fn rows_that_left_the_densities_go_to_h_within_its_side_else_to_p() {
     assert_eq!(left(&paths, &s), None);
 }
 
+
+#[test]
+fn a_coarse_lattices_excursion_does_not_grow_p() {
+    use crate::paths::site::V4;
+    // V₄ (on 4h) out of [0, 1] by 0.14, every variant on the h lattice within: h's matter or none, never P's.
+    let fine = [0.5, 0.5];
+    let (paths, _, mut s) = scanned(&fine, &fine, &fine);
+    for (_, r) in s.reads[V4].iter_mut() {
+        r.rows = vec![1.14, -0.14];
+    }
+    assert_eq!(left(&paths, &s), None);
+}

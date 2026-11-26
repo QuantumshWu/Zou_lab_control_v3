@@ -112,8 +112,8 @@ pub(crate) enum Left {
     P(usize),
 }
 
-/// Where a variant's rows left the densities on the path -- a window row outside [0, 1] by more than the share and
-/// the window's lattice rounding -- and what left them (spec 16 §11, the coordinator's ruling of 2026-11-25, round
+/// Where the rows of a variant on the h lattice (`stride` 1: V, A, N, V_F) left the densities on the path -- a window
+/// row outside [0, 1] by more than the share and the window's lattice rounding -- and what left them (spec 16 §11, the coordinator's ruling of 2026-11-25, round
 /// 15): h where the excursion is within the window's h side, the model's own V against V₂ by V₄'s order check (e_nodes'
 /// quantity: |ΔV|/3 asymptotic, |ΔV| otherwise; nought where V₂ reads nothing there), the caller halving h; else the
 /// slow set at that window, P grown from its entry (§9.10). The first window that left; none where every row is a
@@ -121,7 +121,9 @@ pub(crate) enum Left {
 pub(crate) fn left(paths: &Paths, s: &Scanned) -> Option<Left> {
     for (wi, &win) in paths.windows.iter().enumerate() {
         let round = window_round(&[&s.reads[N], &s.reads[A], &s.reads[V]], win);
-        let out = (0..VARIANTS).filter_map(|v| window_rows(&s.reads[v], win)).flatten().map(|x| (-x).max(x - 1.0)).fold(0.0, f64::max);
+        // V₂'s and V₄'s rows stand on 2h and 4h to read the h side: their own excursion is that lattice's
+        // discretization, which no larger P lowers.
+        let out = (0..VARIANTS).filter(|&v| stride(v) == 1).filter_map(|v| window_rows(&s.reads[v], win)).flatten().map(|x| (-x).max(x - 1.0)).fold(0.0, f64::max);
         if !(out > share() + round) {
             continue;
         }
@@ -139,7 +141,7 @@ pub(crate) fn left(paths: &Paths, s: &Scanned) -> Option<Left> {
 }
 
 use super::scan::{Check, Scanned};
-use super::site::{A, N, V, V2, V4, VARIANTS};
+use super::site::{stride, A, N, V, V2, V4, VARIANTS};
 use motion_stats::{order_check, richardson, Order};
 use super::{inside, row_gap, share, window_round, window_rows, Path, Paths};
 
