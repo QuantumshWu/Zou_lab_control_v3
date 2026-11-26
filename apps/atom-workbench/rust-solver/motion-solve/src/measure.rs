@@ -141,6 +141,37 @@ fn tightest(ledger: &motion_stats::Ledger, summary: &mut Summary) {
     }
 }
 
+/// The result's shown numbers and their accounts as JSON (`ZLC_DUMP`, -Upto full): per output the time, the held
+/// populations p, the loss, the shown error, T per axis and total with their errors, the mean velocity and the push
+/// with their errors -- what a comparison of two engines reads.
+fn dump(s: &Solution, times: &[f64], file: &str) {
+    let opt = |x: Option<f64>| x.map_or("null".to_string(), |v| format!("{v:e}"));
+    let list = |v: &[f64]| v.iter().map(|x| format!("{x:e}")).collect::<Vec<_>>().join(",");
+    let mut out = String::from("{\"outputs\":[");
+    for k in 0..s.populations.len() {
+        if k > 0 {
+            out.push(',');
+        }
+        out += &format!(
+            "{{\"t\":{:e},\"p\":[{}],\"loss\":{:e},\"error\":{:e},\"T\":[{}],\"T_err\":[{}],\"T_total\":{:e},\"T_total_err\":{},\"v\":[{}],\"v_err\":[{}],\"push\":[{}],\"push_err\":[{}]}}",
+            times.get(k).copied().unwrap_or(f64::NAN),
+            list(&s.populations[k]),
+            s.loss_probability[k],
+            s.estimated_errors[k],
+            list(&s.temperature_uk[k]),
+            s.temperature_errors_uk[k].iter().map(|x| opt(*x)).collect::<Vec<_>>().join(","),
+            s.temperature_total_uk[k],
+            opt(s.temperature_total_errors_uk[k]),
+            list(&s.mean_velocity_mps[k]),
+            s.mean_velocity_errors_mps[k].iter().map(|x| opt(*x)).collect::<Vec<_>>().join(","),
+            s.push[k].iter().map(|x| opt(*x)).collect::<Vec<_>>().join(","),
+            s.push_errors[k].iter().map(|x| opt(*x)).collect::<Vec<_>>().join(",")
+        );
+    }
+    out += &format!("],\"tau\":{:e},\"trajectories\":{},\"p_set\":\"{:?}\"}}", s.time_step_us, s.trajectories, s.record.slow_set);
+    std::fs::write(file, out).unwrap_or_else(|e| panic!("{file}: {e}"));
+}
+
 /// The counts the stage log's lines say (the log's own words: tests only): per pilot level read rung/pairs:verdict and
 /// the steps run at its tau and 2tau (a level's reused runs counted again); with `whole` (the full solve, whose
 /// stages return no runs) also the scout's steps (every scout line: the chain's climbs too) and the product's last
@@ -252,6 +283,9 @@ fn measure() {
                     }
                 }
                 summary.count("digest", digest(&s));
+                if let Ok(file) = std::env::var("ZLC_DUMP") {
+                    dump(&s, &request.times_us, &file);
+                }
                 from_the_log(&levels.lock().unwrap(), &mut summary, true);
                 for (stage, ms) in &s.record.stage_times_ms {
                     summary.time(&format!("{stage}.wall_s"), ms / 1e3);
