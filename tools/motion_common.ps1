@@ -43,6 +43,17 @@ function Set-ZlcMotionCargoEnv([string]$Worktree, [string]$TargetDir) {
     if (-not (Test-Path -LiteralPath $paths.Cargo)) { throw "The portable Rust toolchain is not installed ($($paths.Cargo)). Run tools\dev_setup.ps1." }
     $workspace = Get-ZlcMotionWorkspace $Worktree
     if (-not $TargetDir) { $TargetDir = Join-Path $workspace 'target' }
+    # One target directory, one worktree: cargo takes a crate built from another worktree's older files as fresh
+    # (the same crate names, older modification times), so a target shared between worktrees runs the wrong code.
+    $marker = Join-Path $TargetDir '.zlc_worktree'
+    $mine = (Resolve-Path -LiteralPath $workspace).Path
+    if (Test-Path -LiteralPath $marker) {
+        $owner = (Get-Content -LiteralPath $marker -Raw).Trim()
+        if ($owner -ne $mine) { throw "The target $TargetDir is $owner's; give this worktree its own (-TargetDir), or delete $marker after a clean." }
+    } else {
+        New-Item -ItemType Directory -Force -Path $TargetDir | Out-Null
+        Set-Content -LiteralPath $marker -Value $mine -Encoding ascii
+    }
     $env:PATH = "$($paths.Rust)\bin;$($paths.Rust)\lib\rustlib\x86_64-pc-windows-gnu\bin;$env:PATH"
     $env:RUSTC = Join-Path $paths.Rust 'bin\rustc.exe'
     $env:CARGO_HOME = $paths.CargoHome
