@@ -5,6 +5,8 @@
 //! - `ZLC_UPTO` the last stage: `scout`, `tables`, `pilot`, `product` (default) on the model given outright -- the
 //!   structural chain's first, G, by `Choice::given` (no selection, no A, no recheck) --, or `full`: `solve` itself,
 //!   the selection included.
+//! - `ZLC_SEED` the runs' seed on the model given (another draw of the same request; default the solve's `SEED`);
+//!   `ZLC_DUMP` a file the result's shown numbers and accounts are written to (JSON, `dump`).
 //! - `ZLC_TRACE=0` the stage log off (the summary's `digest` shows it changes no result).
 //!
 //! The summary, one `summary <key> <value>` a line: the counts first (trajectories, steps, jumps, the nodes their steps
@@ -316,7 +318,10 @@ fn measure() {
     let (reported, _) = setup.reported(&g).unwrap();
     let schedule = Schedule::new(&request.times_us, &reported, setup.hbar_over_mass);
     let (ladder, _) = scout::ladder_of(&setup, &schedule).unwrap();
-    let runner = Runner::new(&setup, &schedule, SEED, 2.0 * ladder.rungs[ladder.first]);
+    // ZLC_SEED: the runs' seed (a measurement's other draw of the same request; the solve's own is `SEED`).
+    let seed = std::env::var("ZLC_SEED").ok().and_then(|x| x.parse::<u64>().ok()).unwrap_or(SEED);
+    summary.count("seed", seed);
+    let runner = Runner::new(&setup, &schedule, seed, 2.0 * ladder.rungs[ladder.first]);
     summary.count("model.p", format!("{:?}", g.retained().states).replace(' ', ""));
     summary.count("model.ladder_us", format!("{:?}", ladder.rungs).replace(' ', ""));
     m.end(&mut summary, "model");
@@ -385,6 +390,9 @@ fn measure() {
     tightest(&run.ledger, &mut summary);
     let solution = assemble(&setup, &schedule, &assembly, &run.runs, &run.outputs, &run.ledger, settled.tau);
     summary.count("digest", digest(&solution));
+    if let Ok(file) = std::env::var("ZLC_DUMP") {
+        dump(&solution, &request.times_us, &file);
+    }
     m.end(&mut summary, "product");
     finish(summary, outbox);
     drain.join().unwrap();
