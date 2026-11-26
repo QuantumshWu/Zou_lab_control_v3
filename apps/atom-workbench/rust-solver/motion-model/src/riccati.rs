@@ -330,35 +330,56 @@ pub fn solve_s(fold: &Fold, rhs: &Mat, scale: f64) -> Result<(Solved, Work), Uns
     debug_assert!(rhs.rows == q && rhs.cols == s, "a right-hand side q × s");
     debug_assert!(!fold.den.is_empty() || q * s == 0, "a fold not slimmed");
     let mut work = Work::default();
-    // N(Y) = (B·C_F·Y)_F − X·(B·C_F·Y)_S − Y·Z_S; its (B·C_F·Y)_S handed back beside.
-    // The step's buffers, reused over its steps (the products written in place, round 16).
-    let (mut ym, mut u, mut nf, mut xn, mut yz) = (Mat::zeros(q, s), Mat::default(), Mat::default(), Mat::default(), Mat::default());
-    let jacobi = |y: &[C64]| -> (Vec<C64>, Mat, Work) {
-        ym.data.copy_from_slice(y);
-        let mut w = Mat::mul_into(&fold.c_f, &ym, &mut u);
-        let mut ns = Mat::default();
-        let w1 = fold.basis.land_parts_into(&u, &fold.p, &fold.f, &mut ns, &mut nf);
-        let w3 = Mat::mul_into(&fold.x, &ns, &mut xn);
-        let w4 = Mat::mul_into(&ym, &fold.z_s, &mut yz);
-        w += w1 + w3 + w4;
-        let next = (0..q * s).map(|k| (rhs.data[k] - (nf.data[k] - xn.data[k] - yz.data[k])) * fold.den[k]).collect();
-        (next, ns, w + Work((COMPLEX + 3.0 * MOVED) * (q * s) as f64))
-    };
-    let first: Vec<C64> = rhs.data.iter().zip(&fold.den).map(|(a, r)| *a * *r).collect();
-    work += Work(COMPLEX * (q * s) as f64);
-    let solved = fixed_point(first, fold.dimension, 2, &mut work, jacobi).ok_or(Unseparated { what: Stage::Solve })?;
-    // The value Y_{k+1} and its refill's slow part (B·C_F·Y_{k+1})_S.
-    let y = Mat { rows: q, cols: s, data: solved.next };
-    work += Mat::mul_into(&fold.c_f, &y, &mut u);
-    let (r_s, w) = fold.basis.land(&u, &fold.p);
-    work += w;
-    let input = frobenius(&rhs.data);
-    let size = frobenius(&y.data);
-    let change = solved.relative * frobenius(&solved.x);
-    work += Work(9.0 * (q * s) as f64);
-    let sep = (input > units::rounding(fold.dimension.max(1)) * scale && size > 0.0).then(|| input / size);
-    let err = if size > 0.0 { after_last(change / size, solved.ratio) } else { 0.0 };
-    Ok((Solved { y, r_s, err, sep }, work))
+    // N(Y) = (B·C_F·Y)_F − X·(B·C_F·Y)_S − Y·Z_S. The step's buffers on this thread, reused over its steps and from
+    // solve to solve (the products written in place, round 16; every entry written before it is read).
+    SOLVE.with(|cell| -> Result<(Solved, Work), Unseparated> {
+        let mut scratch = cell.borrow_mut();
+        let SolveScratch { ym, u, ns, nf, xn, yz } = &mut *scratch;
+        ym.rows = q;
+        ym.cols = s;
+        ym.data.resize(q * s, C64::ZERO);
+        let jacobi = |y: &[C64]| -> (Vec<C64>, (), Work) {
+            ym.data.copy_from_slice(y);
+            let mut w = Mat::mul_into(&fold.c_f, ym, u);
+            let w1 = fold.basis.land_parts_into(u, &fold.p, &fold.f, ns, nf);
+            let w3 = Mat::mul_into(&fold.x, ns, xn);
+            let w4 = Mat::mul_into(ym, &fold.z_s, yz);
+            w += w1 + w3 + w4;
+            let next = (0..q * s).map(|k| (rhs.data[k] - (nf.data[k] - xn.data[k] - yz.data[k])) * fold.den[k]).collect();
+            (next, (), w + Work((COMPLEX + 3.0 * MOVED) * (q * s) as f64))
+        };
+        let first: Vec<C64> = rhs.data.iter().zip(&fold.den).map(|(a, r)| *a * *r).collect();
+        work += Work(COMPLEX * (q * s) as f64);
+        let solved = fixed_point(first, fold.dimension, 2, &mut work, jacobi).ok_or(Unseparated { what: Stage::Solve })?;
+        // The value Y_{k+1} and its refill's slow part (B·C_F·Y_{k+1})_S.
+        let y = Mat { rows: q, cols: s, data: solved.next };
+        work += Mat::mul_into(&fold.c_f, &y, u);
+        let (r_s, w) = fold.basis.land(u, &fold.p);
+        work += w;
+        let input = frobenius(&rhs.data);
+        let size = frobenius(&y.data);
+        let change = solved.relative * frobenius(&solved.x);
+        work += Work(9.0 * (q * s) as f64);
+        let sep = (input > units::rounding(fold.dimension.max(1)) * scale && size > 0.0).then(|| input / size);
+        let err = if size > 0.0 { after_last(change / size, solved.ratio) } else { 0.0 };
+        Ok((Solved { y, r_s, err, sep }, work))
+    })
+}
+
+/// `solve_s`'s buffers on this thread (the fixed point's products and parts): sized by the largest solve met, never
+/// shrunk; written before read. `solve_s` makes no nested call for the same thread.
+#[derive(Default)]
+struct SolveScratch {
+    ym: Mat,
+    u: Mat,
+    ns: Mat,
+    nf: Mat,
+    xn: Mat,
+    yz: Mat,
+}
+
+thread_local! {
+    static SOLVE: std::cell::RefCell<SolveScratch> = std::cell::RefCell::new(SolveScratch::default());
 }
 
 /// The dual of a fold (spec §3.4), at the start and landing nodes. Owner: "精确折叠 Y". Precondition: the fold (its
