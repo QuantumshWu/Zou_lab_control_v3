@@ -52,7 +52,7 @@ fn a_quotient_by_groups_is_the_flat_rule_s() {
     g0[(2, 0)] = C64::real(1e-30);
     let (picture, _) = Picture::new(&g0, &[vec![0, 1, 2, 3]], Vec::new(), 0.3).unwrap();
     let x0 = [C64::new(0.6, 0.0), C64::new(0.0, 0.3), C64::new(0.5, 0.1), C64::real(0.2)];
-    let (skip, _) = picture.begin(-0.5, 0.5, &x0);
+    let (skip, _) = picture.begin(-0.5, 0.5, &x0).unwrap();
     let o: Vec<C64> = (0..16).map(|k| C64::new((k % 5) as f64 * 0.1, (k % 3) as f64 * 0.05)).collect();
     let quotient = |x: &[C64]| -> C64 {
         let norm: f64 = x.iter().map(|c| c.norm_sqr()).sum();
@@ -123,7 +123,7 @@ fn a_carried_weighing_stands_at_its_counts() {
     g0[(3, 2)] = C64::real(0.5);
     let (picture, _) = Picture::new(&g0, &[vec![0, 1], vec![2, 3]], Vec::new(), 0.3).unwrap();
     let x0 = [C64::new(0.6, 0.0), C64::new(0.0, 0.3), C64::new(0.5, 0.1), C64::real(0.2)];
-    let (skip, _) = picture.begin(-0.5, 0.5, &x0);
+    let (skip, _) = picture.begin(-0.5, 0.5, &x0).unwrap();
     let amplitudes: Vec<f64> = skip.z.iter().map(|z| z.abs()).collect();
     let bound = vec![1.0; 16];
     let bandwidth = 2.0 * 1004.0;

@@ -513,7 +513,7 @@ impl Step {
                 s_a = lo;
             }
             while s_a < hi {
-                let (skip, w) = picture.begin(s_a, hi, &x_a);
+                let (skip, w) = picture.begin(s_a, hi, &x_a).map_err(|e| refuse(e, work))?;
                 work += w.0;
                 // The dense output's quintic, booked over the skip's width (spec §2): ∫x dt as the nodes' deviation.
                 interpolated += skip.bound * (hi - s_a) * tau;

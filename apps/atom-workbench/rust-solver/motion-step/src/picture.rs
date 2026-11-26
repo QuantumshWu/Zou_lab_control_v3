@@ -39,8 +39,22 @@
 //!   change over the skip) + its shift's q. No fixed number.
 //! - **Order**: three nodes are Simpson; a skip leaves Magnus's second term; a followed pair (k·v·h·V/ω)². The global
 //!   order is the splitting's second.
+//!
+//! # Where the step is refused
+//! (AUDIT2_FINAL D1; the prototype's `Refusal::Radius` and `Refusal::Growth`, impl-t-angle spectral.rs l.163–200.)
+//! Each series is taken only within its radius, and a skip neither series converges on is refused, the step halved
+//! (`StepError::Refused`):
+//! - the following converges where r = |X| < 1 on the element, r its antiderivative's modulus at the skip's two ends;
+//! - the hops' Magnus series converges where ∫‖Ã‖ dt < π (Moan and Niesen): per element its hop ∫|c(t)|e^{|Re z|t}dt,
+//!   a pair the geometric mean of its two members' (the balanced pair's 2-norm), and the whole hopped operator -- its
+//!   moduli bounded entrywise by the hopped elements' and the followed shift's -- by Collatz and Wielandt's bound of
+//!   its 2-norm (`norm2_bound`);
+//! - both converge: the totals compare (`route`); one: that one; neither: refused;
+//! - **growth**: a dissipative flow contracts, so the propagation's norm at the stops past the launch (the middle and
+//!   the end) above the launch's beyond its rounding through the eigenbasis, 2γ_{2n}·‖V‖₁‖W‖₁, is the propagation's
+//!   error, not the flow's: refused.
 
-use motion_core::units::UNIT_ROUNDOFF;
+use motion_core::units::{rounding, UNIT_ROUNDOFF};
 use motion_core::{expmv, Mat, Work, C64, COMPLEX, ELEMENTARY, MOVED};
 use motion_core::{eig_blocks_in, EigOptions, EigScratch};
 use std::cell::RefCell;
@@ -147,6 +161,8 @@ pub(crate) struct Picture {
     pub left: Mat,
     /// D's terms, their coefficients in the eigenbasis W·c·V.
     pub terms: Vec<Term>,
+    /// ‖V‖₁·‖W‖₁: a state's norm through the eigenbasis rounds within γ times it (the growth refusal's allowance).
+    pub condition: f64,
 }
 
 /// A skip's start: its start a, the state z = W·x at a and the routes' secular second order per state; where the
@@ -187,6 +203,36 @@ impl Followed {
         let z = self.z;
         c / z - c1 / (z * z) + c2 / (z * z * z)
     }
+}
+
+/// A bound of the 2-norm of the nonnegative n × n matrix M (row-major): Collatz and Wielandt's square root of
+/// max_i (MᵀMv)_i/v_i at the power iterates of MᵀM from v = 1, kept while it falls by more than its rounding (it holds
+/// at every iterate). Work: 4n² a round.
+fn norm2_bound(m: &[f64], n: usize) -> (f64, f64) {
+    let mut v = vec![1.0_f64; n];
+    let (mut w, mut u) = (vec![0.0_f64; n], vec![0.0_f64; n]);
+    let mut best = f64::INFINITY;
+    let mut work = 0.0;
+    for _ in 0..4 * n.max(2) {
+        for a in 0..n {
+            w[a] = (0..n).map(|b| m[a * n + b] * v[b]).sum();
+        }
+        for b in 0..n {
+            u[b] = (0..n).map(|a| m[a * n + b] * w[a]).sum();
+        }
+        work += (4 * n * n) as f64;
+        let bound = (0..n).fold(0.0_f64, |most, i| most.max(if v[i] > 0.0 { u[i] / v[i] } else if u[i] > 0.0 { f64::INFINITY } else { 0.0 }));
+        let top = u.iter().copied().fold(0.0_f64, f64::max);
+        if !(bound < best * (1.0 - rounding(2 * n))) || !(top > 0.0) {
+            best = best.min(bound);
+            break;
+        }
+        best = bound;
+        for i in 0..n {
+            v[i] = u[i] / top;
+        }
+    }
+    (best.sqrt(), work)
 }
 
 /// P(ρ, D) = Σ_{k=1}^{6} k·S(6, k)·ρ^{6−k}·D^{k−1} (spec §2 "插值余项按元素记账"): the sixth derivative's share of a
@@ -248,7 +294,10 @@ impl Picture {
             }
             transformed.push(Term { coefficients, ..term });
         }
-        Ok((Picture { tau, n, lambda, right, left, terms: transformed }, Work(work)))
+        let norm1 = |m: &Mat| (0..n).map(|c| (0..n).map(|r| m[(r, c)].abs()).sum::<f64>()).fold(0.0, f64::max);
+        let condition = norm1(&right) * norm1(&left);
+        work += 4.0 * (n * n) as f64;
+        Ok((Picture { tau, n, lambda, right, left, terms: transformed, condition }, Work(work)))
     }
 
     /// The counted work of one dense-output point (`state_at`): per element and term the moments' closed form and four
@@ -355,7 +404,7 @@ impl Picture {
 
     /// A skip from x at a toward b (spec §2): z = W·x, the routes of every element and the followed second order.
     /// Work: n² `COMPLEX` and per element and term the routes' 8 + 12.
-    pub fn begin(&self, a: f64, b: f64, x: &[C64]) -> (Skip, Work) {
+    pub fn begin(&self, a: f64, b: f64, x: &[C64]) -> Result<(Skip, Work), String> {
         let _p = crate::prof::section(crate::prof::Id::Begin);
         let (z, w) = self.left.apply(x);
         let mut work = w.0;
@@ -365,7 +414,7 @@ impl Picture {
         let mut follow = vec![false; self.terms.len() * n * n];
         let mut followed = Vec::new();
         if self.active() == 0 {
-            return (Skip { a, z, shift, stops: None, bound: 0.0, follow, followed }, Work(work));
+            return Ok((Skip { a, z, shift, stops: None, bound: 0.0, follow, followed }, Work(work)));
         }
         let minus_i_tau = C64::new(0.0, -tau);
         // The elements (term, p, q) with their envelopes about a, middle values, rotations and the single terms'
@@ -380,6 +429,9 @@ impl Picture {
             beta: C64,
             single: [(f64, f64); 3],
             shift: Option<C64>,
+            partner: Option<usize>,
+            hop: f64,
+            r: f64,
         }
         let mut elements = Vec::new();
         let mut rows = vec![0.0_f64; n];
@@ -410,7 +462,19 @@ impl Picture {
                         _ => None,
                     };
                     rows[p] += single.iter().map(|s| s.0).sum::<f64>() + shift.map_or(0.0, |c| tau * c.abs());
-                    elements.push(Element { t, p, q, e, d: dpq.abs(), change: e[1].abs() * w_s + e[2].abs() * w_s * w_s, beta, single, shift });
+                    // The hop's exponent on the element over the skip, ∫|c(t)|e^{|Re z|t} dt (Moan and Niesen's quantity,
+                    // the element's own), and the following's size r = |X| at the skip's two ends (module documentation,
+                    // # Where the step is refused).
+                    let size = (0..3).map(|j| e[j].abs() * w_s.powi(j as i32 + 1) / (j + 1) as f64).sum::<f64>();
+                    let hop = tau * start.abs() * size * (zr.re.abs() * w_s).exp();
+                    let r = if shift.is_some() {
+                        let c = [minus_i_tau * start * e[0], minus_i_tau * start * e[1], minus_i_tau * start * e[2]];
+                        let f = Followed { p, q, c, z: zr, nu: term.nu };
+                        f.g(0.0).abs().max(f.g(w_s).abs() * (zr.re * w_s).exp())
+                    } else {
+                        f64::INFINITY
+                    };
+                    elements.push(Element { t, p, q, e, d: dpq.abs(), change: e[1].abs() * w_s + e[2].abs() * w_s * w_s, beta, single, shift, partner: term.partner, hop, r });
                     work += 30.0 + 4.0 * COMPLEX + ELEMENTARY;
                 }
             }
@@ -423,17 +487,41 @@ impl Picture {
         // shift's quintic, a diagonal single term of rate 0); the smaller taken (spec §2 "route 比较总误差").
         let mut skipped_rows = vec![0.0_f64; n];
         let mut booked_rows = vec![0.0_f64; n];
+        // The pair's hop size, the geometric mean of the element's and its partner's (the balanced pair's 2-norm).
+        let mut hops = vec![0.0_f64; self.terms.len() * n * n];
+        for el in &elements {
+            hops[(el.t * n + el.p) * n + el.q] = el.hop;
+        }
+        let hop_of = |t: usize, p: usize, q: usize| hops[(t * n + p) * n + q];
+        let pi = std::f64::consts::PI;
+        let mut hopped = vec![0.0_f64; n * n];
         for el in &elements {
             let entry = route_entry(el.d, el.change, h, el.beta.abs());
             let skip_total = entry.skip + q_of(&el.single);
             skipped_rows[el.p] += skip_total;
+            let pair = match (el.shift, el.partner) {
+                (Some(_), Some(partner)) => (el.hop * hop_of(partner, el.q, el.p)).sqrt(),
+                _ => el.hop,
+            };
+            let (follows, hops) = (el.r < 1.0, pair < pi);
             let Some(c) = el.shift else {
+                if !hops {
+                    return Err(format!("an element's hops leave their radius ({pair:.3e} not below pi) and it cannot be followed"));
+                }
                 booked_rows[el.p] += skip_total;
+                hopped[el.p * n + el.q] += el.hop;
                 continue;
             };
             let follow_total = entry.follow + q_of(&[(tau * c.abs(), 0.0)]);
-            if route(&RouteEntry { follow: follow_total, skip: skip_total }) == Route::Skip {
+            let take = match (follows, hops) {
+                (true, true) => route(&RouteEntry { follow: follow_total, skip: skip_total }),
+                (true, false) => Route::Follow,
+                (false, true) => Route::Skip,
+                (false, false) => return Err(format!("neither the following (r = {:.3e}) nor the hops ({pair:.3e}) converge on an element", el.r)),
+            };
+            if take == Route::Skip {
                 booked_rows[el.p] += skip_total;
+                hopped[el.p * n + el.q] += el.hop;
                 continue;
             }
             booked_rows[el.p] += follow_total;
@@ -444,6 +532,16 @@ impl Picture {
             work += 4.0 * COMPLEX + ELEMENTARY;
         }
         work += 40.0 * elements.len() as f64;
+        // The whole hopped operator's radius, the integral of its 2-norm below pi (Moan and Niesen): its moduli bounded
+        // entrywise by the hopped elements' and the followed shift's, its 2-norm by Collatz and Wielandt's bound.
+        for p in 0..n {
+            hopped[p * n + p] += tau * shift[p].abs() * w_s;
+        }
+        let (whole, w) = norm2_bound(&hopped, n);
+        work += w;
+        if !(whole < pi) {
+            return Err(format!("the hops' Magnus series leaves its radius on the whole hopped operator ({whole:.3e})"));
+        }
         // A singular dressing 1 + X(a) (no followed element is that large: |X| ≈ |d|/|β| ≪ 1 where following pays)
         // leaves every element hopped, as the shift's second order then is too, and books the skips.
         let made = match self.stops(a, b, &z, &shift, &follow, &followed) {
@@ -459,7 +557,21 @@ impl Picture {
         let (stops, w) = made;
         work += w;
         let bound = booked_rows.iter().copied().fold(0.0, f64::max);
-        (Skip { a, z, shift, stops: Some(stops), bound, follow, followed }, Work(work))
+        let skip = Skip { a, z, shift, stops: Some(stops), bound, follow, followed };
+        // The propagation's norm at the stops past the launch, the skip's middle and end: a dissipative flow contracts
+        // (the norm's rate is minus the decay's form), so a norm above the launch's beyond the state's rounding through
+        // the eigenbasis is the propagation's, not the flow's (module documentation, # Where the step is refused).
+        let launch: f64 = x.iter().map(|c| c.norm_sqr()).sum();
+        let allowance = 1.0 + 2.0 * rounding(2 * n) * self.condition;
+        for s in [0.5 * (a + b), b] {
+            let (y, w) = self.state_at(&skip, s);
+            work += w.0 + 2.0 * n as f64;
+            let norm: f64 = y.iter().map(|c| c.norm_sqr()).sum();
+            if !(norm <= launch * allowance) {
+                return Err(format!("the propagation's map grows (the norm {:.6e} times the launch's)", norm / launch));
+            }
+        }
+        Ok((skip, Work(work)))
     }
 
     /// Ω̃ of a hop from a over t (step fractions): −iτ Σ_terms e^{−iΩt_m}e^{−iντa} Σ_j e_j M_j(iτβ_pq, t) and the followed
