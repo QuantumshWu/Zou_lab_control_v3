@@ -490,6 +490,28 @@ pub struct DerivOp {
     pub(super) c: Mat,
 }
 
+/// `DerivOp::apply`'s buffers on this thread (its pairs' gathers, products and Â_Y†): sized by the largest pair met,
+/// never shrunk; written before read. `apply` makes no nested call for the same thread.
+#[derive(Default)]
+struct ApplyScratch {
+    wide: Mat,
+    tall: Mat,
+    left: Mat,
+    right: Mat,
+    adjoint: Mat,
+}
+
+thread_local! {
+    static APPLY: std::cell::RefCell<ApplyScratch> = std::cell::RefCell::new(ApplyScratch::default());
+}
+
+/// `m` shaped rows × cols on its own buffer (its entries as they were: every one is written before it is read).
+fn shape(m: &mut Mat, rows: usize, cols: usize) {
+    m.rows = rows;
+    m.cols = cols;
+    m.data.resize(rows * cols, C64::ZERO);
+}
+
 impl DerivOp {
     /// The operator on the columns m (d × k, the sector's places): per member pair (X, Y) of the sector
     /// Â_X·m_XY + m_XY·Â_Y† on all k columns at once, plus B·(Ċ·m). Precondition: made of this sector. Work:
@@ -501,30 +523,43 @@ impl DerivOp {
         debug_assert_eq!(m.rows, d, "columns on the sector's places");
         let mut out = Mat::zeros(d, k);
         let mut work = Work::default();
-        for &(x, y, offset) in &basis.pair_blocks {
-            let (bx, by) = (basis.blocks[x].1, basis.blocks[y].1);
-            let mut wide = Mat::zeros(bx, by * k);
-            let mut tall = Mat::zeros(bx * k, by);
-            for a in 0..bx {
-                for b in 0..by {
-                    for j in 0..k {
-                        let z = m[(offset + a * by + b, j)];
-                        wide[(a, j * by + b)] = z;
-                        tall[(j * bx + a, b)] = z;
+        // The pairs' gathers, products and Â_Y† on this thread's buffers, reused from pair to pair and node to node
+        // (every entry written before it is read): no allocation once they hold the largest pair.
+        APPLY.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let ApplyScratch { wide, tall, left, right, adjoint } = &mut *scratch;
+            for &(x, y, offset) in &basis.pair_blocks {
+                let (bx, by) = (basis.blocks[x].1, basis.blocks[y].1);
+                shape(wide, bx, by * k);
+                shape(tall, bx * k, by);
+                for a in 0..bx {
+                    for b in 0..by {
+                        for j in 0..k {
+                            let z = m[(offset + a * by + b, j)];
+                            wide[(a, j * by + b)] = z;
+                            tall[(j * bx + a, b)] = z;
+                        }
+                    }
+                }
+                let ay = &self.ahat[y];
+                shape(adjoint, ay.cols, ay.rows);
+                for i in 0..ay.rows {
+                    for j in 0..ay.cols {
+                        adjoint.data[j * ay.rows + i] = ay.data[i * ay.cols + j].conj();
+                    }
+                }
+                let w1 = Mat::mul_into(&self.ahat[x], wide, left);
+                let w2 = Mat::mul_into(tall, adjoint, right);
+                work += w1 + w2 + Work(3.0 * MOVED * (bx * by * k) as f64);
+                for a in 0..bx {
+                    for b in 0..by {
+                        for j in 0..k {
+                            out[(offset + a * by + b, j)] = left[(a, j * by + b)] + right[(j * bx + a, b)];
+                        }
                     }
                 }
             }
-            let (left, w1) = Mat::mul(&self.ahat[x], &wide);
-            let (right, w2) = Mat::mul(&tall, &self.ahat[y].adjoint());
-            work += w1 + w2 + Work(3.0 * MOVED * (bx * by * k) as f64);
-            for a in 0..bx {
-                for b in 0..by {
-                    for j in 0..k {
-                        out[(offset + a * by + b, j)] = left[(a, j * by + b)] + right[(j * bx + a, b)];
-                    }
-                }
-            }
-        }
+        });
         let (cm, w) = Mat::mul(&self.c, m);
         work += w;
         let every: Vec<usize> = (0..d).collect();
