@@ -18,7 +18,7 @@
 //!   passes grow with the halving's rounds, not with the points or the candidates.
 //! - **The verdict**: beyond -- the next level; within -- settled; unclear -- by W, more trajectories (the groups
 //!   doubled, at τ and 2τ) where that work is less than the next level's pair, else the next level.
-//! - **The step by W ∝ N(τ)·w_µs(τ)**: N = max over the looks of n·(S/√(ε² − A² − c²))², S the look's interval, A the
+//! - **The step by W ∝ N(τ)·w_µs(τ)**: N = max over the looks of n·(S/√(ε² − A² − c²))², S the look's interval at one look (`need_of`), A the
 //!   selection's model error with its strict part, c the far end of the step error; a look with A² + c² ≥ ε² is not
 //!   chased and sets no N; never below the unseen share's count on the shown quantities. w_µs read from the pilot's
 //!   own τ runs. Among the levels read within, the least W; a finer level is read only where its W's lower end (c = 0,
@@ -28,7 +28,7 @@
 //! - **The recheck** (`lib.rs`): after the pilot, where `17_select.md` §6's condition holds, `recheck` on the pilot's
 //!   run-level trajectories; failing, back to the selection with that P excluded, the stage Select sent.
 
-use crate::looks::{analysis_quantities, model_error, quantile, quantities, two_sided_tail, Scales};
+use crate::looks::{analysis_quantities, model_error, need_of, quantile, quantities, two_sided_tail, Scales};
 use crate::checkpoint::Progress;
 use crate::messages::{Outbox, Stage};
 use crate::product::{interim, Accounting};
@@ -325,16 +325,13 @@ pub(crate) fn analyse(
 
 /// W of a level read (spec intro): N(τ)·w_µs(τ)·L, N from the looks' needs. Work: none counted (a few per look).
 pub(crate) fn level_work(read: &PairRead, choice: &Choice, n: usize, per_us: f64, length: f64, finer_bound: bool) -> f64 {
-    let m = read.reads.len();
     let mut need = unseen_count();
     for (i, look) in read.looks.iter().enumerate() {
         // W prices with the model error measured; a quantity the selection did not measure the ledger flags.
         let a = model_error(&choice.at(look.t), look.quantity).unwrap_or(0.0);
         let c = if finer_bound { 0.0 } else { read.step_error(i) };
-        let room = look.target * look.target - a * a - c * c;
-        let s = look.estimate.interval(two_sided_tail(), m).unwrap_or(f64::INFINITY);
-        if room > 0.0 {
-            need = need.max(n as f64 * (s * s) / room);
+        if let Some(x) = need_of(n, &look.estimate, look.target * look.target - a * a - c * c) {
+            need = need.max(x);
         }
     }
     need * per_us * length

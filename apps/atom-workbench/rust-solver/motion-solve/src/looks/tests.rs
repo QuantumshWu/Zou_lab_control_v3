@@ -75,3 +75,16 @@ fn evidence_reads_the_estimates_se() {
     let none = evidence(3.0, 4.0, &Estimate { value: 1.0, se: None, groups: 1 });
     assert_eq!((none.se, none.nu), (f64::INFINITY, f64::INFINITY));
 }
+
+/// A look's need is n·S₁²/room at one look's interval (AUDIT2_FINAL D9; the old engine's `Look::need`), the same
+/// however many looks the ledger holds; none without room, unbounded while unread.
+#[test]
+fn need_of_takes_one_looks_interval() {
+    let e = Estimate { value: 0.4, se: Some(0.01), groups: 11 };
+    let s1 = e.interval(two_sided_tail(), 1).unwrap();
+    let need = need_of(88, &e, 0.0025 - 0.0009).unwrap();
+    assert_eq!(need, 88.0 * s1 * s1 / (0.0025 - 0.0009));
+    assert!(s1 < e.interval(two_sided_tail(), 4000).unwrap());
+    assert_eq!(need_of(88, &e, 0.0), None);
+    assert_eq!(need_of(88, &Estimate { se: None, ..e }, 1.0), Some(f64::INFINITY));
+}

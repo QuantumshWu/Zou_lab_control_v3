@@ -10,7 +10,7 @@
 //! - **Stop**: every quantity under a target within it; or `MOST_TRAJECTORIES`. A look with A² + c² ≥ ε², which no
 //!   trajectory count lowers, is not chased; the ledger flags it.
 
-use crate::looks::{analysis_quantities, evidence, kind, model_error, quantities, two_sided_tail, Scales, Strict, UNMEASURED};
+use crate::looks::{analysis_quantities, evidence, kind, model_error, need_of, quantities, two_sided_tail, Scales, Strict, UNMEASURED};
 use crate::messages::{Outbox, Stage};
 use crate::observe::{observation_at, outputs, photon_k2, reading_at, Schedule};
 use crate::pilot::{unseen_count, Settled};
@@ -127,8 +127,8 @@ pub(crate) fn ledger(
         let a = measured.unwrap_or(0.0) + p.strict;
         let s = p.estimate.interval(tail, m).unwrap_or(f64::INFINITY);
         let room = p.target * p.target - a * a - p.step * p.step;
-        if room > 0.0 && s.is_finite() {
-            needs.push(n as f64 * s * s / room);
+        if let Some(need) = need_of(n, &p.estimate, room).filter(|x| x.is_finite()) {
+            needs.push(need);
         }
         let look = Look {
             output: p.output,
