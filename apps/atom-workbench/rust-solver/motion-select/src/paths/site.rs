@@ -235,28 +235,53 @@ impl Site {
         if !sep && !whole && can_grow {
             return Ok((None, work));
         }
+        // The whole sector's cell, its operators held or made again (the same numbers).
+        let whole_of = |ops: &mut Option<(DerivOp, Option<DerivOp>)>, work: &mut Work| -> Result<Cell, String> {
+            let (op, op2) = match ops.take() {
+                Some(held) => held,
+                None => {
+                    let (op, w) = sector.derivative_op(at);
+                    *work += w;
+                    let op2 = if lo.is_some() || hi.is_some() {
+                        let (o, w) = sector.second_derivative_op(lo, at, hi)?;
+                        *work += w;
+                        Some(o)
+                    } else {
+                        None
+                    };
+                    (op, op2)
+                }
+            };
+            let (cell, w) = whole_cell(&sector, &eig, &op, op2.as_ref())?;
+            *work += w;
+            Ok(cell)
+        };
         let (kind, dual) = match made {
-            Made::Slow(s, dual) => (Kind::Slow(s), dual),
-            Made::Unseparated | Made::Dearer => {
-                let (op, op2) = match ops.take() {
-                    Some(held) => held,
-                    None => {
-                        let (op, w) = sector.derivative_op(at);
-                        work += w;
-                        let op2 = if lo.is_some() || hi.is_some() {
-                            let (o, w) = sector.second_derivative_op(lo, at, hi)?;
-                            work += w;
-                            Some(o)
-                        } else {
-                            None
-                        };
-                        (op, op2)
+            Made::Slow(s, dual) => {
+                // F11's cost (spec 16 l.128; the prototype's, impl-s paths.rs l.1658–1675): the slow cells' Taylor work of
+                // one step to the node's half cells and their doubles (V's and the coarse variants' offsets), against
+                // the whole sector's cell's decomposition and transforms; where it is more, against that cell made, its
+                // own Taylor work beside. Not finite counts as more.
+                let offsets: Vec<f64> = lo.iter().map(|l| 0.5 * (l.t - t)).chain(hi.iter().map(|h| 0.5 * (h.t - t))).flat_map(|b| [b, 2.0 * b]).collect();
+                let taylor = |c: &Cell, work: &mut Work| offsets.iter().map(|&b| c.taylor_work(b, work)).fold(0.0, f64::max);
+                let mut slow_work = 0.0f64;
+                for c in &s.cells {
+                    slow_work = slow_work.max(taylor(c, &mut work));
+                }
+                let d = sector.dimension;
+                if slow_work <= Cell::whole_work(d) {
+                    (Kind::Slow(s), dual)
+                } else {
+                    let cell = whole_of(&mut ops, &mut work)?;
+                    let whole = Cell::whole_work(d) + taylor(&cell, &mut work);
+                    if slow_work <= whole {
+                        (Kind::Slow(s), dual)
+                    } else {
+                        (Kind::Whole(cell), None)
                     }
-                };
-                let (cell, w) = whole_cell(&sector, &eig, &op, op2.as_ref())?;
-                work += w;
-                (Kind::Whole(cell), None)
+                }
             }
+            Made::Unseparated | Made::Dearer => (Kind::Whole(whole_of(&mut ops, &mut work)?), None),
         };
         drop(ops);
         mark!("slow block held");
@@ -404,7 +429,7 @@ enum Made {
     Slow(Box<Slow>, Option<Dual>),
     /// The map, a solve, the node check, the dual or a cell failed (§5).
     Unseparated,
-    /// Separated, but its slow cells cost more than the whole sector's (§5, F11).
+    /// P every place, Q empty: no fold, the whole sector itself (structure; the cost's verdict is `Site::make`'s).
     Dearer,
 }
 
@@ -540,16 +565,12 @@ fn slow(sector: &Sector, op: DerivOp, op2: Option<DerivOp>, p: &[usize], dual_wa
     let Some(e_k) = e_k.filter(|_| separated) else { return (Made::Unseparated, None, work) };
     fold.slim();
     mark!("F9 slim");
-    // F11: the three cells (each sub-step decomposes its own middle's generator, §9.5); the whole sector's one cell
-    // where the slow ones cost more: a sub-step's decomposition and products scale as k³, three slow cells of s against
-    // one of d.
+    // F11: the three cells (each sub-step decomposes its own middle's generator, §9.5; whether they cost more than the
+    // whole sector's cell is `Site::make`'s, by their Taylor work).
     // N's cell on F9's eig(Λ_k) (one decomposition, one place); V's and A's decompose their own Λ when advanced.
     let made = [cells(&lambda_z2, &l_tilde1, &l_tilde2), cells(&lambda_lag, &l_tilde1, &l_tilde2), cells_on(&fold.lambda, &l_tilde1, &l_tilde2, &e_k, w_k)];
     let [Ok((cv, _)), Ok((ca, _)), Ok((cn, wn))] = made else { return (Made::Unseparated, None, work) };
     work += wn;
-    if 3.0 * (s as f64).powi(3) > (d as f64).powi(3) {
-        return (Made::Dearer, None, work);
-    }
     let memory = riccati::memory(&e_k.values);
     let slow = Slow { fold, q, x_dot, x_ddot, x1, z2, solve_error, memory, cells: [cv, ca, cn] };
     mark!("F11 cells");

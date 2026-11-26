@@ -238,13 +238,3 @@ pub(crate) fn kick(jump: &Jump, rho: &Mat) -> ([f64; 3], f64, Work) {
     }
     (b, rate, work)
 }
-
-/// tr(A†B) = Σ conj(a)·b. Work: n·m `COMPLEX`.
-pub(crate) fn trace_adjoint(a: &Mat, b: &Mat, work: &mut Work) -> C64 {
-    let mut s = C64::ZERO;
-    for (x, y) in a.data.iter().zip(&b.data) {
-        s = s.mul_add(x.conj(), *y);
-    }
-    *work += Work(COMPLEX * a.data.len() as f64);
-    s
-}

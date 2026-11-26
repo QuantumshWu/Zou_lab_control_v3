@@ -39,7 +39,7 @@ fn scanned(rows: &[f64], v: &[f64], v2: &[f64]) -> (crate::paths::Paths, crate::
     use crate::paths::read::Read;
     use crate::paths::site::{V, V2, VARIANTS};
     let path = crate::paths::Path { walk: 0, group: 0, lost: false, late: false, weight: 1.0, start: 0.0, nodes: vec![(0.0, [0.0; 3], [0.0; 3]), (1.0, [0.0; 3], [0.0; 3])], ground: Vec::new(), history: Vec::new(), lost_at: None };
-    let paths = crate::paths::Paths { set: crate::paths::PathSet { paths: vec![path.clone()] }, spacing: 1.0, length: 1.0, windows: vec![(0.0, 1.0)], window_ids: vec![0], run: 1.0, late: None, substeps: 1 };
+    let paths = crate::paths::Paths { set: crate::paths::PathSet { paths: vec![path.clone()] }, spacing: 1.0, length: 1.0, windows: vec![(0.0, 1.0)], window_ids: vec![0], run: 1.0, late: None, substeps: 1, step: 0.05, memory: 0.0 };
     let read = |t: f64, r: &[f64]| Read { t, rows: r.to_vec(), force: [0.0; 3], diffusion: [0.0; 3], rho: motion_core::Mat::zeros(1, 1), populations: [0.0; motion_atom::GROUND], trace: 1.0, rate: 0.0, round: 0.0 };
     let mut reads: [Vec<(usize, Read)>; VARIANTS] = Default::default();
     for (variant, out) in reads.iter_mut().enumerate() {
@@ -82,3 +82,15 @@ fn rows_that_left_the_densities_go_to_h_within_its_side_else_to_p() {
     assert_eq!(left(&paths, &s), None);
 }
 
+
+#[test]
+fn a_coarse_lattices_excursion_does_not_grow_p() {
+    use crate::paths::site::V4;
+    // V₄ (on 4h) out of [0, 1] by 0.14, every variant on the h lattice within: h's matter or none, never P's.
+    let fine = [0.5, 0.5];
+    let (paths, _, mut s) = scanned(&fine, &fine, &fine);
+    for (_, r) in s.reads[V4].iter_mut() {
+        r.rows = vec![1.14, -0.14];
+    }
+    assert_eq!(left(&paths, &s), None);
+}

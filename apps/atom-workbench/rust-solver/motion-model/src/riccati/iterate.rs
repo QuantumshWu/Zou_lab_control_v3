@@ -4,10 +4,11 @@
 //! G ⊘ (μ_f − μ_s) -- no product with a zero matrix), the second plain g(x₁) (so q̂ = ‖x₂ − x₁‖/‖x₁‖ is the plain
 //! map's, and every solve's second step holds the refill N(Y)), Anderson(5)'s mixing from the third (Walker–Ni 2011).
 //!
-//! - **Stop** from step `least` on (2 for the map and the dual, 3 for a solve of 𝒮), at the first of: the last ratio
+//! - **Stop** from step `least` on (2 for the map, the dual and a solve of 𝒮), at the first of: the last ratio
 //!   of successive changes below `MAP_AGAIN`, the last change at round-off (≤ γ_d·‖x‖, `units::rounding`). The
-//!   iterate before the last, x_k, is the value, with what g made at x_k beside it (the map's Z_S, so Λ_k comes with
-//!   no product of its own; the dual's V; a solve's (B·C_F·Y)_S); x_{k+1} only for the reading. The error read k
+//!   iterate before the last, x_k, is the map's and the dual's value, with what g made at x_k beside it (the map's
+//!   Z_S, so Λ_k comes with no product of its own; the dual's V); x_{k+1} only for the reading. A solve of 𝒮 takes
+//!   x_{k+1} itself (the prototype's, `riccati::solve_s`), booked by `after_last`. The error read k
 //!   against k + 1: d_k = ‖x_{k+1} − x_k‖ relative to x_k, the ratio c to the change before, booked
 //!   d_k/(1 − max(c, MAP_AGAIN)) (`before_last`: the change and the geometric tail beyond it at the stop's bound on the
 //!   tail's ratio; spec 16 §3.2–§3.3).
@@ -53,9 +54,22 @@ pub(super) fn before_last(x: f64, c: f64) -> f64 {
     }
 }
 
+/// The error of the last iterate x_{k+1} from its own last change x relative to it and the ratio c of its last two
+/// changes: x·max(1, c/(1 − c)), the geometric tail past it at its own ratio, without bound where c ≥ 1 (the
+/// prototype's `grown`, impl-s refold.rs l.1069–1080: a solve of 𝒮's value and error).
+pub(super) fn after_last(x: f64, c: f64) -> f64 {
+    if x == 0.0 {
+        0.0
+    } else if c >= 1.0 {
+        f64::INFINITY
+    } else {
+        x * (c / (1.0 - c)).max(1.0)
+    }
+}
+
 /// The iteration x ← g(x) from its first iterate `first` by the module's rule, d the sector's dimension (the rounding
-/// γ_d), stopping no earlier than step `least` (2 for the map and the dual: X₁ and X₂ for q̂; 3 for a solve of 𝒮, whose
-/// value Y_j, j ≥ 2, holds the refill, spec 16 §3.3). `g` returns its value, what it made beside it at that x, and its
+/// γ_d), stopping no earlier than step `least` (2: X₁ and X₂ for the map's q̂; a solve of 𝒮's value Y₂ on holds the
+/// refill). `g` returns its value, what it made beside it at that x, and its
 /// counted work. None where the iteration does not converge. Work: g's and Anderson's, added to `work`.
 pub(super) fn fixed_point<A>(
     first: Vec<C64>,

@@ -1,10 +1,9 @@
 //! The temperature's and the motion's conversions (spec `17_select.md` §2.3–§2.4) 【R1 §2.2, §5】.
 //!
-//! - **Temperature**: dδT_a/dt = δP_a − α̃_a·δT_a with the tangent α̃_a = −∂(H_a + W_a)/∂T_a, read as the weighted
-//!   least-squares slope of the reference's P_a = H_a + W_a on the samples' energy (taken to a temperature by the
-//!   three axes' share, T = E/3k_B: the slope's unit alone, its offset is not read); δP_a(s) the bins' δP at the
-//!   walks' energy at s, the held walks' weighted mean; δT_a(t) = ∫₀ᵗ e^{−α̃_a(t−s)}·δP_a(s) ds by the walks' reading
-//!   lattice; the J_M bounds converted alike and added. Only the total T, the axes' mean, has a target.
+//! - **Temperature**: dδT_a/dt = δP_a − α_a·δT_a, α_a = max((H_a − Ṫ_a)/T_a, 0) one number an axis over the run (V3's
+//!   formula, select.rs l.1564–1570; the prototype's "none below nought", impl-s select.rs l.130; the decision of
+//!   2026-11-26, AUDIT2_FINAL §5 item 2; `convert::relaxation_of`); δP_a(s) the bins' δP at the walks' energy at s, the held walks' weighted
+//!   mean; δT_a(t) = ∫₀ᵗ e^{−α_a(t−s)}·δP_a(s) ds by the walks' reading lattice; the landings' errors on H_a converted alike and added. Only the total T, the axes' mean, has a target.
 //! - **Push and mean velocity**: the force differences regressed on the reference force through the origin, δF_a =
 //!   β_a·F_a, the push's difference (ħ/m)·|β_a·F̄_a| (a force scaled by 1 + β_a scales the push by it: time scaling);
 //!   integrated to the velocity's over min(t, 1/ω_a), ω_a = π/(the longest stretch between the walks' velocity sign
@@ -12,26 +11,25 @@
 
 use super::dual::Walk;
 use super::pool::{at, Bin, Sample};
-use motion_core::units::KT_PER_UK;
 
-/// α̃_a per axis: minus the weighted least-squares slope of P_a on T = E/(3k_B). Zero where the energies do not
-/// spread.
-pub(crate) fn tangents(samples: &[Sample]) -> [f64; 3] {
-    let w: f64 = samples.iter().map(|s| s.weight).sum();
-    if w <= 0.0 {
-        return [0.0; 3];
+/// The relaxation rate per lab axis (V3's formula, select.rs l.1564–1570): α_a = max((H_a − Ṫ_a)/T_a, 0), H_a the
+/// heating (µK/µs), T_a the kinetic temperature (µK) and Ṫ_a its slope (µK/µs); none below nought, nought where T_a
+/// is not positive.
+pub(crate) fn relaxation(heating: [f64; 3], temperature: [f64; 3], warming: [f64; 3]) -> [f64; 3] {
+    [0, 1, 2].map(|a| if temperature[a] > 0.0 { ((heating[a] - warming[a]) / temperature[a]).max(0.0) } else { 0.0 })
+}
+
+/// The mean and the least-squares slope of the points (t, y): (ȳ, Σ(t − t̄)(y − ȳ)/Σ(t − t̄)²); (0, 0) of none, the slope
+/// nought of one time.
+pub(crate) fn trend(points: &[(f64, f64)]) -> (f64, f64) {
+    if points.is_empty() {
+        return (0.0, 0.0);
     }
-    let t = |s: &Sample| s.energy / (3.0 * KT_PER_UK);
-    let tm = samples.iter().map(|s| s.weight * t(s)).sum::<f64>() / w;
-    let var: f64 = samples.iter().map(|s| s.weight * (t(s) - tm).powi(2)).sum();
-    [0, 1, 2].map(|a| {
-        if var <= 0.0 {
-            return 0.0;
-        }
-        let pm = samples.iter().map(|s| s.weight * s.power[a]).sum::<f64>() / w;
-        let cov: f64 = samples.iter().map(|s| s.weight * (t(s) - tm) * (s.power[a] - pm)).sum();
-        -cov / var
-    })
+    let n = points.len() as f64;
+    let (tm, ym) = (points.iter().map(|p| p.0).sum::<f64>() / n, points.iter().map(|p| p.1).sum::<f64>() / n);
+    let var: f64 = points.iter().map(|p| (p.0 - tm).powi(2)).sum();
+    let cov: f64 = points.iter().map(|p| (p.0 - tm) * (p.1 - ym)).sum();
+    (ym, if var > 0.0 { cov / var } else { 0.0 })
 }
 
 /// A bin quantity along time: at each reading s of the walks, the held walks' weighted mean at their energy.
@@ -61,9 +59,9 @@ fn relax(series: &[(f64, f64, f64)], alpha: f64, t: f64) -> f64 {
     series.iter().filter(|x| x.0 < t).map(|&(s, ds, g)| (-alpha * (t - s)).exp() * g * ds.min(t - s)).sum()
 }
 
-/// Per output the total temperature's first-order δT and the converted J_M bounds (µK).
-pub(crate) fn temperature(bins: &[Bin], samples: &[Sample], walks: &[Walk<'_>], times: &[f64]) -> Vec<(f64, f64)> {
-    let alpha = tangents(samples);
+/// Per output the total temperature's first-order δT and the landings' heating errors converted alike (µK), relaxed
+/// at the rates `alpha` (`relaxation`).
+pub(crate) fn temperature(bins: &[Bin], walks: &[Walk<'_>], times: &[f64], alpha: [f64; 3]) -> Vec<(f64, f64)> {
     let dp: Vec<Vec<(f64, f64, f64)>> = (0..3).map(|a| along(bins, walks, &|b| b.d_power[a])).collect();
     let bound: Vec<Vec<(f64, f64, f64)>> = (0..3).map(|a| along(bins, walks, &|b| b.bound[a])).collect();
     times

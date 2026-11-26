@@ -2,17 +2,15 @@
 //! `16_refold_paths.md` §9.6, §9.9; `17_select.md` §2.3).
 //!
 //! Per visited node the record holds: the cell's propagation U in two halves (from the boundary before the node to it,
-//! and from it to the boundary after), the hand-over T to the next node (§9.6), the state x/tr on the node's
-//! coordinates, the force covectors f_a and the J_lin sources src_a on them (3 + 3), and for the J_M bound
-//! Var_ρ(F_a) and the two s × s forms M, K of Var_ρ(y) = ¼·y†M·y + ½·Re(yᵀK·y) − (Re y·x)² (the coordinator's
-//! decision of 2026-11-25 on §9.9: H = (O_y + O_y†)/2 holds y and ȳ; M_kj = tr(E_jE_k†ρ) + tr(E_k†E_jρ),
-//! K_jk = tr(E_jE_kρ), E_j the lab operator of coordinate j's unit functional); the loss energy, the trap's force and
-//! curvature, the path's velocity, D_loc and F̄ there. ρ_lab itself (§9.9's list) is not kept: its one reader, the
-//! J_M bound, reads it through Var_ρ(F_a) and the forms, made at the forward scan.
+//! and from it to the boundary after), the hand-over T to the next node (§9.6), on the node's coordinates the force
+//! covectors f_a and the J_lin sources src_a on them (3 + 3); the loss energy, the trap's force
+//! and curvature, the path's velocity, D_loc and F̄ there. The jumps' force fluctuation past J_lin (J_M) is neither
+//! read nor booked, as the prototype's and V3's (impl-s select.rs l.139–152; the coordinator's decision of
+//! 2026-11-26): no bound of it, so neither ρ_lab's force variance nor the forms of Var_ρ(y) are kept.
 //!
 //! The sweeps (17 §2.3): y_a(u) = ∫_u^L R_a(s, u)·F_tot,a(s)ᵀ·𝒰(s, u) ds through the nodes' maps
 //! U_in(k + 1)·T_k·U_out(k), R_a(s, u) = Φ_κy(s)·(−Φ_yκ(u)) + Φ_κκ(s)·Φ_yy(u) (det Φ = 1, two separable terms, so two
-//! sweeps per axis); J_lin(u) = 2·Re y_a(u)·src_a(u); the J_M bound 2√(Var_ρ F_a·Var_ρ y_a).
+//! sweeps per axis); J_lin(u) = 2·Re y_a(u)·src_a(u).
 
 use super::cell::{tangent, times};
 use super::parts::{slow_functionals, take};
@@ -31,45 +29,14 @@ pub(crate) struct Record {
     pub u_out: Option<Mat>,
     /// The hand-over to the next node.
     pub hand: Option<Mat>,
-    pub x: Vec<C64>,
     pub force: [Vec<C64>; 3],
     pub source: [Vec<C64>; 3],
-    pub var_force: Vec3,
-    pub m: Mat,
-    pub k: Mat,
     pub energy: f64,
     pub trap_force: Vec3,
     pub curvature: Vec3,
     pub velocity: Vec3,
     pub diffusion: Vec3,
     pub mean_force: Vec3,
-}
-
-/// Var_ρ of an operator's Hermitian part (O + O†)/2. Work: one n³ product and the traces, counted.
-pub(crate) fn variance(o: &Mat, rho: &Mat, work: &mut Work) -> f64 {
-    let n = o.rows;
-    let mut h = Mat::zeros(n, n);
-    for i in 0..n {
-        for j in 0..n {
-            h[(i, j)] = (o[(i, j)] + o[(j, i)].conj()).scale(0.5);
-        }
-    }
-    let (h2, w) = Mat::mul(&h, &h);
-    *work += w;
-    let m = trace_with(&h, rho, work).re;
-    (trace_with(&h2, rho, work).re - m * m).max(0.0)
-}
-
-/// tr(A·ρ) = Σ A_ij ρ_ji. Work: n² `COMPLEX`.
-fn trace_with(a: &Mat, rho: &Mat, work: &mut Work) -> C64 {
-    let mut s = C64::ZERO;
-    for i in 0..a.rows {
-        for j in 0..a.cols {
-            s = s.mul_add(a[(i, j)], rho[(j, i)]);
-        }
-    }
-    *work += Work(COMPLEX * (a.rows * a.cols) as f64);
-    s
 }
 
 /// The places a site's coordinates stand for: P's on the slow block, every place on the whole sector.
@@ -80,67 +47,12 @@ fn places(site: &Site) -> Vec<usize> {
     }
 }
 
-/// The two forms M (Hermitian) and K (symmetric) of Var_ρ(y) on a site's coordinates (module text), by the rank-one
-/// factors of each coordinate's unit functional, E_j = u_j·v_j† (`Sector::unit_factors`):
-/// K_ab = tr(E_aE_bρ) = (v_a†u_b)·(v_b†ρu_a), M_ab = tr(E_bE_a†ρ) + tr(E_a†E_bρ) = (v_b†v_a)·(u_a†ρu_b) + (u_a†u_b)·(v_b†ρv_a).
-/// Work: the factors, ρu_j and ρv_j (2k·n²), the six k²·n inner products, counted.
-pub(crate) fn forms(site: &Site, rho: &Mat) -> (Mat, Mat, Work) {
-    let mut work = Work::default();
-    let at = places(site);
-    let k = at.len();
-    let n = rho.rows;
-    let mut u = Vec::with_capacity(k);
-    let mut v = Vec::with_capacity(k);
-    let mut ru = Vec::with_capacity(k);
-    let mut rv = Vec::with_capacity(k);
-    for &place in &at {
-        let (uj, vj, w) = site.sector.unit_factors(place);
-        work += w;
-        let (a, w1) = rho.apply(&uj);
-        let (b, w2) = rho.apply(&vj);
-        work += w1 + w2;
-        u.push(uj);
-        v.push(vj);
-        ru.push(a);
-        rv.push(b);
-    }
-    // x†y.
-    let dot = |x: &[C64], y: &[C64]| x.iter().zip(y).fold(C64::ZERO, |acc, (a, b)| acc.mul_add(a.conj(), *b));
-    let mut m = Mat::zeros(k, k);
-    let mut kk = Mat::zeros(k, k);
-    for a in 0..k {
-        for b in 0..k {
-            kk[(a, b)] = dot(&v[a], &u[b]) * dot(&v[b], &ru[a]);
-            m[(a, b)] = dot(&v[b], &v[a]) * dot(&u[a], &ru[b]) + dot(&u[a], &u[b]) * dot(&v[b], &rv[a]);
-        }
-    }
-    work += Work(6.0 * COMPLEX * (k * k * n) as f64);
-    (m, kk, work)
-}
-
-/// Var_ρ(y) by the forms: ¼·y†M·y + ½·Re(yᵀK·y) − (Re y·x)². Work: two k² products.
-pub(crate) fn variance_of(y: &[C64], m: &Mat, k: &Mat, x: &[C64], work: &mut Work) -> f64 {
-    let (my, w1) = m.apply(y);
-    let (ky, w2) = k.apply(y);
-    *work += w1 + w2;
-    let mut a = C64::ZERO;
-    let mut b = C64::ZERO;
-    let mut mean = C64::ZERO;
-    for i in 0..y.len() {
-        a = a.mul_add(y[i].conj(), my[i]);
-        b = b.mul_add(y[i], ky[i]);
-        mean = mean.mul_add(y[i], x[i]);
-    }
-    (0.25 * a.re + 0.5 * b.re - mean.re * mean.re).max(0.0)
-}
-
-/// The record at a site of the value variant's state x and its reading (module text); its U and T filled in by the
-/// scan. Work: the covectors', the sources', the forms' and the scene's, counted.
-pub(crate) fn record(site: &Site, x: &[C64], read: &Read, model: &Model) -> (Record, Work) {
+/// The record at a site of the value variant's reading (module text); its U and T filled in by the scan. Work: the
+/// covectors', the sources' and the scene's, counted.
+pub(crate) fn record(site: &Site, read: &Read, model: &Model) -> (Record, Work) {
     let mut work = Work::default();
     let rho = &read.rho;
     let n = rho.rows;
-    let xn: Vec<C64> = x.iter().map(|c| c.scale(1.0 / read.trace)).collect();
     let z = match &site.kind {
         Kind::Slow(s) => Some(s.lift(V, 0.0, &mut work)),
         Kind::Whole(_) => None,
@@ -190,9 +102,6 @@ pub(crate) fn record(site: &Site, x: &[C64], read: &Read, model: &Model) -> (Rec
         work += w;
         take(&wv, &at)
     });
-    let var_force = [0, 1, 2].map(|a| variance(&probes[a], rho, &mut work));
-    let (m, k, w) = forms(site, rho);
-    work += w;
     let depths = model.depths();
     let (loss, w) = model.scene().loss_energy(&depths, &site.r, &site.kappa, &read.populations);
     work += w;
@@ -211,12 +120,8 @@ pub(crate) fn record(site: &Site, x: &[C64], read: &Read, model: &Model) -> (Rec
         u_in: None,
         u_out: None,
         hand: None,
-        x: xn,
         force,
         source,
-        var_force,
-        m,
-        k,
         energy: loss.energy,
         trap_force,
         curvature,
@@ -228,11 +133,10 @@ pub(crate) fn record(site: &Site, x: &[C64], read: &Read, model: &Model) -> (Rec
 }
 
 /// What the temperature reads per recorded node and axis (17 §2.3), µK/µs: H_a = (ħ/m)(2D_loc + J_lin)/k_B, W_a =
-/// 2v_aF̄_a/k_B, the J_M bound (ħ/m)·2√(Var F·Var y)/k_B; and the loss energy and the trap force.
+/// 2v_aF̄_a/k_B.
 pub(crate) struct Sweep {
     pub heating: Vec<Vec3>,
     pub power: Vec<Vec3>,
-    pub bound: Vec<Vec3>,
 }
 
 /// The map from record k's coordinates to record k + 1's: U_in(k + 1)·T_k·U_out(k). Work: two products, counted.
@@ -244,8 +148,8 @@ fn step(a: &Record, b: &Record, work: &mut Work) -> Result<Mat, String> {
     Ok(m2)
 }
 
-/// The two backward sweeps per axis over consecutive records (module text). Work: the maps', the sweeps' and the
-/// bounds', counted.
+/// The two backward sweeps per axis over consecutive records (module text). Work: the maps' and the sweeps',
+/// counted.
 pub(crate) fn sweep(records: &[Record], hbar_over_mass: f64) -> Result<(Sweep, Work), String> {
     let mut work = Work::default();
     let hm = hbar_over_mass;
@@ -270,7 +174,6 @@ pub(crate) fn sweep(records: &[Record], hbar_over_mass: f64) -> Result<(Sweep, W
     }
     let mut heating = vec![[0.0; 3]; m];
     let mut power = vec![[0.0; 3]; m];
-    let mut bound = vec![[0.0; 3]; m];
     for (k, r) in records.iter().enumerate() {
         for a in 0..3 {
             power[k][a] = 2.0 * r.velocity[a] * r.mean_force[a] / KT_PER_UK;
@@ -280,7 +183,7 @@ pub(crate) fn sweep(records: &[Record], hbar_over_mass: f64) -> Result<(Sweep, W
     let mut z: Option<Mat> = None;
     for k in (0..m).rev() {
         let r = &records[k];
-        let dim = r.x.len();
+        let dim = r.source[0].len();
         let later = match (&z, k + 1 < m) {
             (Some(z), true) => {
                 let (p, w) = Mat::mul(z, &maps[k]);
@@ -300,10 +203,6 @@ pub(crate) fn sweep(records: &[Record], hbar_over_mass: f64) -> Result<(Sweep, W
             }
             work += Work(COMPLEX * dim as f64);
             heating[k][a] = hm * (2.0 * r.diffusion[a] + 2.0 * j_lin.re) / KT_PER_UK;
-            if r.var_force[a] > 0.0 && y.iter().any(|c| *c != C64::ZERO) {
-                let var_y = variance_of(&y, &r.m, &r.k, &r.x, &mut work);
-                bound[k][a] = hm * 2.0 * (r.var_force[a] * var_y).sqrt() / KT_PER_UK;
-            }
             for (j, alpha) in [phi[k][a][1][0], phi[k][a][1][1]].into_iter().enumerate() {
                 let out = &mut zn.data[(2 * a + j) * dim..(2 * a + j + 1) * dim];
                 for ((o, f), l) in out.iter_mut().zip(&r.force[a]).zip(row(2 * a + j)) {
@@ -313,5 +212,5 @@ pub(crate) fn sweep(records: &[Record], hbar_over_mass: f64) -> Result<(Sweep, W
         }
         z = Some(zn);
     }
-    Ok((Sweep { heating, power, bound }, work))
+    Ok((Sweep { heating, power }, work))
 }

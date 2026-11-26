@@ -116,7 +116,7 @@ struct Walker {
 /// no node separates and P cannot grow. Work: every node's, cell's, hand-over's and reading's, counted.
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k: usize, whole: bool, can_grow: bool, base: usize, from: usize, begin: Begin, landing: &[usize], bridge: Option<(usize, bool)>, width: usize) -> Result<Scanned, String> {
+pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k: usize, whole: bool, can_grow: bool, base: usize, from: usize, begin: Begin, landing: &[usize], bridge: Option<(usize, bool)>, width: &super::Width) -> Result<Scanned, String> {
     let nodes = &path.nodes;
     let path_end = nodes.len().checked_sub(1).ok_or("a path without nodes")?;
     // The scan's last node: the path's, or the one before a node that failed its check while P can grow.
@@ -124,7 +124,7 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
     let mut stopped = false;
     // The pipeline's reach: `width` Sites in the making at once (the threads the path jobs leave, `walk_kept_many`),
     // F7's least look-ahead 2 at least (the next node's Rates made before a node's Site) (spec 16 §9.7).
-    let block = width.max(2);
+    let block_now = || width.now().max(2);
     let blocks = &model.structure().blocks;
     let states = &model.retained().states;
     let making = Making {
@@ -208,6 +208,8 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
             if walkers.as_ref().is_some_and(|w| w.iter().all(|w| w.done)) {
                 break;
             }
+            // The width as it stands at this hand-out (`Width`).
+            let block = block_now();
             let mut progressed = false;
             if made <= last && !stopped {
                 // Stage A: the points from the node before `made` up to `block` + 1 ahead, in order.
@@ -506,7 +508,7 @@ fn arrive(out: &mut Scanned, sites: &BTreeMap<usize, Site>, v: usize, i: usize, 
         }
     }
     if v == V {
-        let (mut rec, wk) = record(site, x, &read, model);
+        let (mut rec, wk) = record(site, &read, model);
         work += wk;
         if let Some((b, u_in)) = out.pending_in.take() {
             if b == i {

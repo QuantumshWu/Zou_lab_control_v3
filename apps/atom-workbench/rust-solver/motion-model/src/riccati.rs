@@ -22,8 +22,10 @@
 //!
 //! **𝒮** (§3.3, `solve_s`): 𝒮(Y) = (L_QQ − X·L_PQ)·Y − Y·Λ = diag(μ_F)·Y − Y·diag(μ_S) + N(Y),
 //! N(Y) = (B·C_F·Y)_F − X̃·(B·C_F·Y)_S − Y·Z_S, inverted by every later solve by Y ← (G − N(Y)) ⊘ (μ_f − μ_s) from
-//! Y₁ = G ⊘ (μ_f − μ_s): the value Y_j, j ≥ 2 (so at least two N, the second step the first with the refill), with
-//! r_s = (B·C_F·Y_j)_S from its own N; error |D_j|/(1 − max(c_j, MAP_AGAIN)); sep ‖G‖/‖Y_j‖ where ‖G‖ > γ_d·scale.
+//! Y₁ = G ⊘ (μ_f − μ_s), stopped from the second step on by the module's rule: the value the last iterate Y_{k+1} (the
+//! second step's on, so it holds the refill N(Y)), r_s = (B·C_F·Y_{k+1})_S by one refill product of its own, error its
+//! own last change |D|·max(1, c/(1 − c)) (`iterate::after_last`); sep ‖G‖/‖Y_{k+1}‖ where ‖G‖ > γ_d·scale. The
+//! prototype's rule (impl-s refold.rs l.933–977, l.1069–1080): one N where the first ratio is below `MAP_AGAIN`.
 //!
 //! **The dual** (§3.4, `dual`, at the start and landing nodes): Y₁ = (B_S·C_F) ⊘ (μ_f − μ_s)ᵀ, V = C_F + C_S·Y_k,
 //! Y*_{k+1} = [(B_S − Y_k·B_F)·V] ⊘ (μ_f − μ_s)ᵀ by the same rule, the value Y_k; Λ_F = diag(μ_F) + B_F·V kept at rank r
@@ -44,7 +46,7 @@ pub use kron::FastBlock;
 pub use rates::{channel_views, union, ChannelRates, ChannelView, PartView, Rates};
 pub use sector::DerivOp;
 
-use iterate::{before_last, fixed_point, frobenius};
+use iterate::{after_last, before_last, fixed_point, frobenius};
 use motion_core::{eig, units, Eig, Herm, Lu, Mat, Work, COMPLEX, C64, DIVISION, MOVED};
 use std::sync::Arc;
 
@@ -179,13 +181,13 @@ pub struct Fold {
 /// A solve of 𝒮 (spec §3.3).
 #[derive(Clone, Debug)]
 pub struct Solved {
-    /// Y = Y_j, j ≥ 2 (q × s).
+    /// Y = Y_{k+1}, the last iterate (q × s).
     pub y: Mat,
-    /// r_s = (B·C_F·Y_j)_S (s × s), from the last N.
+    /// r_s = (B·C_F·Y_{k+1})_S (s × s), by its own refill product.
     pub r_s: Mat,
-    /// |D_j|/(1 − max(c_j, MAP_AGAIN)), relative to Y_j.
+    /// Its last change relative to it, times max(1, c/(1 − c)) (`iterate::after_last`).
     pub err: f64,
-    /// ‖G‖/‖Y_j‖ where ‖G‖ > γ_d·scale; none else.
+    /// ‖G‖/‖Y_{k+1}‖ where ‖G‖ > γ_d·scale; none else.
     pub sep: Option<f64>,
 }
 
@@ -319,9 +321,9 @@ pub fn fold_slow(sector: &Sector, p: &[usize]) -> Result<(Fold, Work), Unseparat
 }
 
 /// Y with 𝒮(Y) = rhs (spec §3.3). Owner: "𝒮 的求解". Precondition: rhs q × s; the fold not slimmed; `scale` the size
-/// of the terms the caller formed rhs of (the sep reading's rounding). Guarantee: the module's rule, the value Y_j
-/// with j ≥ 2 (two N at least), r_s from its own N, err and sep as documented; `Unseparated` where it does not
-/// converge. Work: per step r·q·s + L_B(s) + 2q·s², counted.
+/// of the terms the caller formed rhs of (the sep reading's rounding). Guarantee: the module's rule, the value
+/// Y_{k+1} (k ≥ 1: one N at least), r_s by its own refill product, err and sep as documented; `Unseparated` where it
+/// does not converge. Work: per step r·q·s + L_B(s) + 2q·s², the refill product r·q·s + L_B(s), counted.
 pub fn solve_s(fold: &Fold, rhs: &Mat, scale: f64) -> Result<(Solved, Work), Unseparated> {
     let (q, s) = (fold.x.rows, fold.x.cols);
     debug_assert!(rhs.rows == q && rhs.cols == s, "a right-hand side q × s");
@@ -343,13 +345,19 @@ pub fn solve_s(fold: &Fold, rhs: &Mat, scale: f64) -> Result<(Solved, Work), Uns
     };
     let first: Vec<C64> = rhs.data.iter().zip(&fold.den).map(|(a, r)| *a * *r).collect();
     work += Work(COMPLEX * (q * s) as f64);
-    let solved = fixed_point(first, fold.dimension, 3, &mut work, jacobi).ok_or(Unseparated { what: Stage::Solve })?;
+    let solved = fixed_point(first, fold.dimension, 2, &mut work, jacobi).ok_or(Unseparated { what: Stage::Solve })?;
+    // The value Y_{k+1} and its refill's slow part (B·C_F·Y_{k+1})_S.
+    let y = Mat { rows: q, cols: s, data: solved.next };
+    work += Mat::mul_into(&fold.c_f, &y, &mut u);
+    let (r_s, w) = fold.basis.land(&u, &fold.p);
+    work += w;
     let input = frobenius(&rhs.data);
-    let size = frobenius(&solved.x);
-    work += Work(6.0 * (q * s) as f64);
+    let size = frobenius(&y.data);
+    let change = solved.relative * frobenius(&solved.x);
+    work += Work(9.0 * (q * s) as f64);
     let sep = (input > units::rounding(fold.dimension.max(1)) * scale && size > 0.0).then(|| input / size);
-    let err = before_last(solved.relative, solved.ratio);
-    Ok((Solved { y: Mat { rows: q, cols: s, data: solved.x }, r_s: solved.aux, err, sep }, work))
+    let err = if size > 0.0 { after_last(change / size, solved.ratio) } else { 0.0 };
+    Ok((Solved { y, r_s, err, sep }, work))
 }
 
 /// The dual of a fold (spec §3.4), at the start and landing nodes. Owner: "精确折叠 Y". Precondition: the fold (its

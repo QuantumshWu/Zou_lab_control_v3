@@ -150,6 +150,8 @@ pub(crate) struct Context {
     pub run: f64,
     pub memory: f64,
     /// τ₀, the windows' grid's anchor (spec §9.1).
+    /// The trajectories' step τ₀ the windows are cut by (`strata::grid`).
+    pub step: f64,
     pub anchor: f64,
     /// The targets' floors.
     pub floors: Floors,
@@ -372,16 +374,12 @@ pub fn select(
     // The scout's per-trajectory spreads at the outputs: the looks' real trajectory counts (`need`).
     let spreads = need::Spreads::of(&scouted.runs, &times, reference.scene().hbar_over_mass());
     let run_length = times.iter().copied().fold(0.0, f64::max);
-    // τ_mem at the scout's first start (spec §6), L = min(T, 5τ_mem).
-    let mut memory = f64::INFINITY;
-    if let Some(r) = scouted.runs.iter().find_map(|(_, o)| o.readings.first()) {
-        let (m, w) = paths::initial_memory(&reference, r.t, r.r, r.kappa);
-        work += w;
-        memory = m;
-    }
-    // The windows' width (4 reading spacings, spec §9.1): L is a whole number of them.
-    let width = 4.0 * strata::spacing(&scouted.runs);
-    let mut length = length_of(memory, run_length, width);
+    // τ₀: the longest τ_mem over the walks' own starts (the prototype's, impl-s solve.rs l.2916–2918: `paths::memory`
+    // at each trail's first checkpoint, the largest), L = min(T, 5τ_mem): the trajectories' start states, not their
+    // first reading, whose time is the user's first output. Infinite where no start separates.
+    let (mut memory, w) = starts_memory(&reference, &scouted.runs);
+    work += w;
+    let mut length = length_of(memory, run_length);
     // τ₀: the windows' grid is anchored at it (spec §9.1).
     let anchor = if memory.is_finite() { memory } else { 0.0 };
     let mut n = WALKS;
@@ -399,7 +397,7 @@ pub fn select(
         // The start segments first (spec §9.1 先后), at the node spacing and the sub-steps the probe sets once (spec 16
         // §11; the prototype's `spacing`).
         let read_from = if memory.is_finite() { memory } else { 0.0 };
-        let drawn = strata::draw(&scouted.runs, &scout_model, &*walks, n, length, run_length, anchor, read_from)?;
+        let drawn = strata::draw(&scouted.runs, &scout_model, &*walks, n, length, run_length, anchor, read_from, scouted.tau)?;
         if spacing.is_none() {
             let (h, sub, w) = probe_spacing(scouted, &reference, &scout_model, &*walks, &drawn)?;
             work += w;
@@ -423,7 +421,7 @@ pub fn select(
                 (None, None)
             }
         };
-        let (r, g) = two(paths::walk_kept_many(&paths, vec![(&reference, true, ref_before), (&scout_model, false, g_before)]));
+        let (r, g) = two(paths::walk_kept_many(&paths, &reference, vec![(&reference, true, ref_before), (&scout_model, false, g_before)]));
         let ((mut ref_walk, mut ref_kept, w1), (mut g_walk, mut g_kept, w2)) = (r?, g?);
         work += w1 + w2;
         let (mut first, w) = paths::combine(&paths, &[&reference, &scout_model], vec![ref_walk.clone(), g_walk.clone()])?;
@@ -439,11 +437,11 @@ pub fn select(
         // The start segments extended where the longest τ_mem asks (spec §6): along their walks, nothing walked
         // again but the old last nodes and the variants' last stretches; the windows' grid as it stood, more after it.
         let mut coarse = false;
-        while length_of(first.memory, run_length, width) > length {
+        while length_of(first.memory, run_length) > length {
             memory = first.memory;
-            length = length_of(memory, run_length, width);
-            paths = noded(&strata::draw(&scouted.runs, &scout_model, &*walks, n, length, run_length, anchor, memory)?)?;
-            let (r, g) = two(paths::walk_kept_many(&paths, vec![(&reference, true, Some(ref_kept)), (&scout_model, false, Some(g_kept))]));
+            length = length_of(memory, run_length);
+            paths = noded(&strata::draw(&scouted.runs, &scout_model, &*walks, n, length, run_length, anchor, memory, scouted.tau)?)?;
+            let (r, g) = two(paths::walk_kept_many(&paths, &reference, vec![(&reference, true, Some(ref_kept)), (&scout_model, false, Some(g_kept))]));
             let ((rw, rk, w1), (gw, gk, w2)) = (r?, g?);
             (ref_walk, ref_kept, g_walk, g_kept) = (rw, rk, gw, gk);
             work += w1 + w2;
@@ -461,13 +459,13 @@ pub fn select(
         }
         // Then the run's ends, once, at the final L (spec §9.1 先后): from each walk's replay at T − L.
         if run_length > 2.0 * length {
-            let late = strata::with_late(&strata::draw(&scouted.runs, &scout_model, &*walks, n, length, run_length, anchor, memory)?, &scouted.runs, &scout_model, &*walks, anchor, memory)?;
+            let late = strata::with_late(&strata::draw(&scouted.runs, &scout_model, &*walks, n, length, run_length, anchor, memory, scouted.tau)?, &scouted.runs, &scout_model, &*walks, anchor, memory)?;
             let late_only = crate::paths::Paths { set: crate::paths::PathSet { paths: late.set.paths.iter().filter(|p| p.late).cloned().collect() }, ..late.clone() };
             let late_noded = noded(&late_only)?;
             paths.set.paths.extend(late_noded.set.paths);
             paths.late = late.late;
-            strata::windows(&mut paths, &scouted.runs, anchor, memory);
-            let (r, g) = two(paths::walk_kept_many(&paths, vec![(&reference, true, Some(ref_kept)), (&scout_model, false, Some(g_kept))]));
+            strata::windows(&mut paths, anchor, memory);
+            let (r, g) = two(paths::walk_kept_many(&paths, &reference, vec![(&reference, true, Some(ref_kept)), (&scout_model, false, Some(g_kept))]));
             let ((rw, rk, w1), (gw, gk, w2)) = (r?, g?);
             (ref_walk, ref_kept, g_walk, g_kept) = (rw, rk, gw, gk);
             work += w1 + w2;
@@ -525,14 +523,14 @@ pub fn select(
                     let mut st = stash.borrow_mut();
                     st.iter().position(|(p, at, _)| *p == c.p && *at == paths.spacing).map(|i| st.remove(i).2)
                 };
-                let (cw, ck, w) = paths::walk_kept(&paths, &model, false, before)?;
+                let (cw, ck, w) = paths::walk_kept(&paths, &model, false, &reference, before)?;
                 *work += w;
                 let path_work = cw.work().0;
                 let (accounts, w) =
                     paths::combine(&paths, &[&reference, &scout_model, &model], vec![ref_walk.clone(), g_walk.clone(), cw])?;
                 *work += w;
                 // Its τ_mem past L/5 (the reference's and G's are within): L grows, this walk kept to extend.
-                if length_of(accounts.memory, run_length, width) > length {
+                if length_of(accounts.memory, run_length) > length {
                     longer.set(Some(longer.get().map_or(accounts.memory, |m| m.max(accounts.memory))));
                     stash.borrow_mut().push((c.p.clone(), paths.spacing, ck));
                     return Err(LONGER.to_string());
@@ -603,7 +601,7 @@ pub fn select(
         // A candidate's τ_mem grew L (spec §6): the round again on the longer paths.
         if let Some(m) = longer.get() {
             memory = m;
-            length = length_of(memory, run_length, width);
+            length = length_of(memory, run_length);
             kept_candidates = stash.take();
             continue;
         }
@@ -668,7 +666,7 @@ pub fn select(
         }
         if let Some(m) = longer.get() {
             memory = m;
-            length = length_of(memory, run_length, width);
+            length = length_of(memory, run_length);
             kept_candidates = stash.take();
             continue;
         }
@@ -780,7 +778,7 @@ pub fn select(
         // P = the complete candidate of least W; none complete, the chain's top (spec §4).
         if let Some(m) = longer.get() {
             memory = m;
-            length = length_of(memory, run_length, width);
+            length = length_of(memory, run_length);
             kept_candidates = stash.take();
             continue;
         }
@@ -792,7 +790,7 @@ pub fn select(
             }
         };
         let e_path = e_path_of(&errs, &looks);
-        let context = Context { reference, chosen: model, atom, times, n, spacing: paths.spacing, substeps: paths.substeps, length, run: run_length, memory, anchor, floors: *floors, looks, e_path };
+        let context = Context { reference, chosen: model, atom, times, n, spacing: paths.spacing, substeps: paths.substeps, length, run: run_length, memory, anchor, step: scouted.tau, floors: *floors, looks, e_path };
         return Ok((Choice { p, accounts: errs, record, failures, context: Some(Arc::new(context)) }, work));
     }
 }
@@ -808,37 +806,61 @@ fn two<T>(mut v: Vec<T>) -> (T, T) {
     (r, g)
 }
 
-/// L of a τ_mem (spec §6, §9.1, the coordinator's ruling of 2026-11-25, round 15 supplement 4): MEMORIES·τ_mem rounded
-/// up to a whole number of windows `width`, at most the run T; T where τ_mem is not finite. Rounded up, the memory is
-/// covered whole; L grows only where the rounded L does.
-fn length_of(memory: f64, run: f64, width: f64) -> f64 {
+/// L of a τ_mem (spec §6, §9.1): MEMORIES·τ_mem, at most the run T, the prototype's L = min(T, 5τ_mem) (the paths' nodes
+/// stand on the walks' own lattice); T where τ_mem is not finite. Not a whole number of windows: the last window is cut
+/// at L (`strata::grid`).
+fn length_of(memory: f64, run: f64) -> f64 {
     if !memory.is_finite() {
         return run;
     }
-    let windows = (5.0 * memory / width).ceil();
-    run.min(windows * width)
+    run.min(5.0 * memory)
+}
+
+/// The longest τ_mem over the runs' start states (`paths::initial_memory` at t = 0 on each trajectory's start; the
+/// prototype's `paths::memory` at each trail's first checkpoint, impl-s solve.rs l.2916–2918), infinite where none
+/// separates. Independent of the outputs read. Work: the start nodes', counted.
+pub(crate) fn starts_memory(reference: &Model, runs: &[(Trajectory, Outcome)]) -> (f64, Work) {
+    let mut work = Work::default();
+    let mut memory = f64::INFINITY;
+    for (t, _) in runs {
+        let (m, w) = paths::initial_memory(reference, 0.0, t.start.r, t.start.kappa);
+        work += w;
+        if m.is_finite() {
+            memory = if memory.is_finite() { memory.max(m) } else { m };
+        }
+    }
+    (memory, work)
 }
 
 /// A candidate's walk stopped by its τ_mem: L grows (spec §6), the round goes again.
 const LONGER: &str = "τ_mem 加长了路径";
 
-/// The paths' node spacing and sub-steps (spec 16 §11; the prototype's `spacing`, impl-s select.rs l.746–774): on the
-/// probe -- the longest walk's first read window [τ_mem, τ_mem + its width] of its start segment, from the walk's
-/// replay there (the coordinator's ruling of 2026-11-25, round 15: the opening's transient before τ_mem is not read,
-/// so it does not set h; what it carries into the read windows each path's own h/2h holds) -- the reference and the
-/// pilot's model advanced at h from the walks' step τ (the sub-steps' length kept as h halves, `halve`)
-/// doubled while eight nodes are left, the sub-steps doubled while the pilot's A's e_steps is past its shares (h kept),
-/// h halved until its e_nodes with e_steps is within them (the shown rows' `share`, the rate's and the force's
-/// `motion_share`, relative) and no larger than half the coarser level's; down to τ·2^−FINEST_LEVEL at most. Every path
-/// and candidate take it. Work: the probe's walks, counted.
+/// The paths' node spacing and sub-steps (spec 16 §11; the prototype's `spacing`, impl-s select.rs l.591, l.754–774):
+/// on the probe -- the longest start segment's walk on [0, min(its reach, max(τ_mem, τ))], from its replay at 0 --,
+/// the slow set fixed once on the reference at the coarsest level (`paths::probe_cut`, the prototype's l.760), the
+/// reference and the pilot's model advanced at h from the walks' step τ doubled while eight nodes are left, the
+/// sub-steps at each level from one, doubled while the pilot's A's e_steps is past its shares (h kept), h halved
+/// until its e_nodes with e_steps is within them (the shown rows' `share`, the rate's and the force's
+/// `motion_share`, relative) and no larger than half the coarser level's; down to τ·2^−FINEST_LEVEL at most. No P2
+/// on the probe: it sets the node spacing alone, the slow set's sufficiency is P2's on the walks proper (the
+/// coordinator's ruling of 2026-11-26, withdrawing round 15's "the first window past τ_mem": the rows read every
+/// window, as the prototype's). Every path and candidate take it. Work: the probe's walks, counted.
 fn probe_spacing(scouted: &Scouted, reference: &Model, pilot: &Model, walks: &dyn Walks, paths: &crate::paths::Paths) -> Result<(f64, usize, Work), String> {
     let mut work = Work::default();
-    let longest = paths.set.paths.iter().max_by(|a, b| a.nodes.len().cmp(&b.nodes.len())).ok_or("no path to probe on")?;
-    let window = *paths.windows.first().ok_or("no window to probe on")?;
-    let span = (window.1 - window.0).max(f64::MIN_POSITIVE);
-    let one = strata::stretch(&scouted.runs, pilot, walks, longest.walk, window.0, window.1)?.ok_or("the probe's walk holds no reading in its window")?;
-    let probe = crate::paths::Paths { set: crate::paths::PathSet { paths: vec![one] }, spacing: paths.spacing, length: span, windows: vec![window], window_ids: vec![0], run: paths.run, late: None, substeps: 1 };
     let step = scouted.tau;
+    let reach = |p: &crate::paths::Path| p.nodes.last().map_or(0.0, |n| n.0);
+    let longest = paths.set.paths.iter().filter(|p| !p.late).fold(None::<&crate::paths::Path>, |best, p| match best {
+        Some(b) if reach(b) >= reach(p) => Some(b),
+        _ => Some(p),
+    });
+    let longest = longest.ok_or("no path to probe on")?;
+    let span = reach(longest).min(paths.memory.max(step));
+    if !(span > 0.0) {
+        return Err("the probe's walk does not leave its start".into());
+    }
+    let one = strata::stretch(&scouted.runs, pilot, walks, longest.walk, 0.0, span)?.ok_or("the probe's walk holds no reading")?;
+    let window = (0.0, span);
+    let probe = crate::paths::Paths { set: crate::paths::PathSet { paths: vec![one] }, spacing: paths.spacing, length: span, windows: vec![window], window_ids: vec![0], run: paths.run, late: None, substeps: 1, step: paths.step, memory: 0.0 };
     let mut h = step;
     while 2.0 * h * 8.0 <= span {
         h *= 2.0;
@@ -847,11 +869,22 @@ fn probe_spacing(scouted: &Scouted, reference: &Model, pilot: &Model, walks: &dy
     let most_substeps = 1usize << FINEST_LEVEL;
     let (rows, motion) = (paths::share(), paths::motion_share());
     let mut sub = 1usize;
+    let mut cut = None;
     // Per level h and the pilot's A's e_nodes (the convergence's reference).
     let mut levels: Vec<(f64, paths::ProbeErrors)> = Vec::new();
     loop {
         let at = strata::at_spacing(&probe, &scouted.runs, walks, h, sub)?;
-        let (e, w) = paths::probe(&at, reference, pilot)?;
+        let k = match cut {
+            Some(k) => k,
+            None => {
+                let first = at.set.paths.first().ok_or("a probe without its path")?;
+                let (k, w) = paths::probe_cut(first, reference)?;
+                work += w;
+                cut = Some(k);
+                k
+            }
+        };
+        let (e, w) = paths::probe(&at, reference, pilot, k)?;
         work += w;
         levels.push((h, e));
         if (e.steps[0] > rows || e.steps[1] > motion) && sub < most_substeps {
@@ -864,15 +897,10 @@ fn probe_spacing(scouted: &Scouted, reference: &Model, pilot: &Model, walks: &dy
         if (met && converging) || h <= finest {
             return Ok((h, sub, work));
         }
-        (h, sub) = halve(h, sub);
+        // The next level from one sub-step again (the coordinator's ruling of 2026-11-26): a coarser level's
+        // sub-steps are not carried down.
+        (h, sub) = (0.5 * h, 1);
     }
-}
-
-/// The probe's next level (spec 16 §11, the coordinator's ruling of 2026-11-25, round 15 supplement 3): h halved and
-/// the sub-steps with it, one at least -- the sub-step's length, which sets e_steps, as it stood (round 11: V₂'s and
-/// V₄'s sub-steps as long as V's, the same rule).
-fn halve(h: f64, sub: usize) -> (f64, usize) {
-    (0.5 * h, (sub / 2).max(1))
 }
 
 /// One nomination walked and judged.

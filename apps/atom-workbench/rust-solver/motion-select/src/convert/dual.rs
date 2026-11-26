@@ -1,6 +1,6 @@
 //! The loss by the first-order dual (spec `17_select.md` §2.2, steps 2–4) 【R6 C.2】: on the bins' centres the
-//! tridiagonal 𝒜 = μ(E)∂_E + D(E)∂²_E (non-uniform second differences, a reflecting bottom ∂_Eu = 0, an absorbing
-//! node at E_esc where u = 1); u(E, τ) = P_E(lost within τ) by Crank–Nicolson from u(·, 0) = 0 on the readings' time
+//! tridiagonal 𝒜 = μ(E)∂_E + D(E)∂²_E (non-uniform second differences, the drift by one-sided differences on the side
+//! it comes from, a reflecting bottom ∂_Eu = 0, an absorbing node at E_esc where u = 1); u(E, τ) = P_E(lost within τ) by Crank–Nicolson from u(·, 0) = 0 on the readings' time
 //! lattice; then δL(t) = E_paths ∫₀^{min(t, T_L)} [δμ(E_s)·∂_Eu(E_s, t − s) + δD(E_s)·∂²_Eu(E_s, t − s)] ds along
 //! every walk, the strata's weights.
 
@@ -18,34 +18,81 @@ pub(crate) struct Backward {
     pub d2u: Vec<Vec<f64>>,
 }
 
-/// The stencils of node i: (∂_E, ∂²_E) weights on (u_{i−1}, u_i, u_{i+1}), the bottom by its ghost (∂_Eu = 0).
-fn stencil(nodes: &[f64], escape: f64, i: usize) -> ([f64; 3], [f64; 3]) {
+/// The second difference of node i: ∂²_E weights on (u_{i−1}, u_i, u_{i+1}), non-uniform, the bottom by its ghost
+/// (∂_Eu = 0).
+fn second(nodes: &[f64], escape: f64, i: usize) -> [f64; 3] {
     let right = if i + 1 < nodes.len() { nodes[i + 1] } else { escape };
     let hp = right - nodes[i];
     if i == 0 {
-        // u_{−1} = u_1 at the mirror: ∂u = 0, ∂²u = 2(u_1 − u_0)/h².
-        return ([0.0, 0.0, 0.0], [0.0, -2.0 / (hp * hp), 2.0 / (hp * hp)]);
+        // u_{−1} = u_1 at the mirror: ∂²u = 2(u_1 − u_0)/h².
+        return [0.0, -2.0 / (hp * hp), 2.0 / (hp * hp)];
     }
     let hm = nodes[i] - nodes[i - 1];
     let s = hm + hp;
-    ([-hp / (hm * s), (hp - hm) / (hm * hp), hm / (hp * s)], [2.0 / (hm * s), -2.0 / (hm * hp), 2.0 / (hp * s)])
+    [2.0 / (hm * s), -2.0 / (hm * hp), 2.0 / (hp * s)]
+}
+
+/// The drift's one-sided difference at node i on (u_{i−1}, u_i, u_{i+1}): forward where μ > 0, backward where μ < 0
+/// (nought at the reflecting bottom). The same difference reads ∂_Eu for δμ (`Backward::du`): δ𝒜 is 𝒜's own stencil. With D ≥ 0 every off-diagonal of 𝒜 is then non-negative and
+/// its rows sum to nought or less whatever the cell's Péclet number |μ|h/D, so u stays a probability in [0, 1] (with
+/// Crank–Nicolson while ½·Δτ·|𝒜_ii| ≤ 1) -- the central difference's off-diagonals turn negative past Péclet 2: on PGC3D's bins (Péclet up to 556) it read u = −5.1
+/// (AUDIT2_refnode_measured §14.1; the spec leaves the drift's difference open, 17 §2.2 l.43).
+fn upwind(nodes: &[f64], escape: f64, i: usize, mu: f64) -> [f64; 3] {
+    if i == 0 {
+        return [0.0; 3];
+    }
+    let right = if i + 1 < nodes.len() { nodes[i + 1] } else { escape };
+    if mu > 0.0 {
+        let hp = right - nodes[i];
+        [0.0, -1.0 / hp, 1.0 / hp]
+    } else {
+        let hm = nodes[i] - nodes[i - 1];
+        [-1.0 / hm, 1.0 / hm, 0.0]
+    }
+}
+
+/// The gap from the highest bin to the escape value on the bins' own spacing (the coordinator's ruling of
+/// 2026-11-26): ⌈gap / Δ⌉ equal cells, Δ the top two bins' spacing, the nodes added carrying the highest bin's μ and
+/// D. One cell across the gap makes the drift's one-sided difference a numerical diffusion μ·gap/2 there (PGC3D: gap
+/// 103 rad/µs, μ 0.033, 1.7 against D 0.045, u 0.245 where none reaches the escape value). The samples end at the
+/// highest bin: μ and D past it are the nearest data's, an extrapolation (its sign the samples' noise, which the
+/// jackknife reads). Nothing added with fewer than two nodes or no gap wider than Δ.
+fn fill_gap(nodes: &mut Vec<f64>, mu: &mut Vec<f64>, dd: &mut Vec<f64>, escape: f64) {
+    let n = nodes.len();
+    if n < 2 {
+        return;
+    }
+    let (top, spacing) = (nodes[n - 1], nodes[n - 1] - nodes[n - 2]);
+    let gap = escape - top;
+    if !(spacing > 0.0) || !(gap > spacing) {
+        return;
+    }
+    let cells = (gap / spacing).ceil() as usize;
+    let width = gap / cells as f64;
+    let (m, d) = (mu[n - 1], dd[n - 1]);
+    for k in 1..cells {
+        nodes.push(top + width * k as f64);
+        mu.push(m);
+        dd.push(d);
+    }
 }
 
 /// The backward equation on the bins to the time `length` at the lattice step `step` (spec §2.2 steps 2–3).
 /// Precondition: bins' centres ascending below `escape`; step > 0. Guarantee: Crank–Nicolson, second order in τ.
 pub(crate) fn backward(bins: &[Bin], escape: f64, length: f64, step: f64) -> Result<Backward, String> {
-    let nodes: Vec<f64> = bins.iter().map(|b| b.energy).filter(|&e| e < escape).collect();
-    let n = nodes.len();
-    if n == 0 {
+    let mut nodes: Vec<f64> = bins.iter().map(|b| b.energy).filter(|&e| e < escape).collect();
+    if nodes.is_empty() {
         return Err("no energy below the escape value".into());
     }
-    let mu: Vec<f64> = bins.iter().filter(|b| b.energy < escape).map(|b| b.mu).collect();
-    let dd: Vec<f64> = bins.iter().filter(|b| b.energy < escape).map(|b| b.diffusion).collect();
+    let mut mu: Vec<f64> = bins.iter().filter(|b| b.energy < escape).map(|b| b.mu).collect();
+    let mut dd: Vec<f64> = bins.iter().filter(|b| b.energy < escape).map(|b| b.diffusion).collect();
+    fill_gap(&mut nodes, &mut mu, &mut dd, escape);
+    let n = nodes.len();
     // 𝒜 (n × n) and the escape node's column (the boundary's source).
     let mut a = vec![[0.0f64; 3]; n];
     let mut source = vec![0.0; n];
     for i in 0..n {
-        let (d1, d2) = stencil(&nodes, escape, i);
+        let (d1, d2) = (upwind(&nodes, escape, i, mu[i]), second(&nodes, escape, i));
         let row = [0, 1, 2].map(|k| mu[i] * d1[k] + dd[i] * d2[k]);
         a[i] = row;
         if i + 1 == n {
@@ -78,7 +125,7 @@ pub(crate) fn backward(bins: &[Bin], escape: f64, length: f64, step: f64) -> Res
         let mut d1 = vec![0.0; n];
         let mut d2 = vec![0.0; n];
         for i in 0..n {
-            let (s1, s2) = stencil(&nodes, escape, i);
+            let (s1, s2) = (upwind(&nodes, escape, i, mu[i]), second(&nodes, escape, i));
             let v = [get(i as isize - 1), get(i as isize), get(i as isize + 1)];
             d1[i] = s1.iter().zip(&v).map(|(s, x)| s * x).sum();
             d2[i] = s2.iter().zip(&v).map(|(s, x)| s * x).sum();

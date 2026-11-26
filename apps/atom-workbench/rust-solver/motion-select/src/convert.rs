@@ -1,5 +1,5 @@
 //! The model difference converted to every reading's A (spec `17_select.md` §2). Owner (`20_ownership.md` §1) of
-//! "丢失的对偶式（μ、D 的池化，后向方程 u）" (`loss`), "温度的 D_loc、J_lin、W，J_M 的上界，切线 α̃"
+//! "丢失的对偶式（μ、D 的池化，后向方程 u）" (`loss`), "温度的 D_loc、W，弛豫率 α"
 //! (`temperature`), "推力与速度的换算" (`motion`), "二阶项 x·|δ|、e_path" (`second_order`). Each reading's A per
 //! time and window (`Choice::at`); the statistics always the delete-a-group jackknife over G's trajectories, the
 //! whole conversion redone for each group left out.
@@ -18,13 +18,12 @@
 //! along each path, the strata's weights; the jackknife redoing all. The self-check: |ΔL| between the pooled model's
 //! reference loss L_model(t) and the scout G's loss mapped to the reference books |ΔL|/L·|δL| into A beside §2.5.
 //!
-//! **Temperature** (§2.3) 【R1】: per axis Ṫ_a = (ħ²/m·k_B)·(D_loc,a + J_lin,a + J_M,a) + W_a, the trajectory's own
-//! energy equation. D_loc, J_lin and W read deterministically on the reference's and the candidate's exact folds: two
-//! backward sweeps per axis give y_a(u) = ∫_u^L R_a(s, u)·F_tot,a(s)ᵀ·𝒰(s, u) ds; J_lin's source
-//! Σ_c b_c·L_cρL_c† − (the kick's mean)·ρ; F_tot = F − (i/2)Σ(L†∇L − ∇L†L); about 10–20 % more per node. J_M by its
-//! deterministic bound |J_M| ≤ ∫ √(Var_ρ(F_a)·Var_ρ(y_a)) du (zero by structure where F_a is proportional to the
-//! identity on the slow block, per node). The difference δP_a = (ħ²/m·k_B)·(δD_loc + δJ_lin) + δW_a, the two J_M
-//! bounds added into A; dδT_a/dt = δP_a − α̃_a·δT_a, α̃_a = −∂(H_a + W_a)/∂E_a by a weighted least-squares slope on
+//! **Temperature** (§2.3): per axis Ṫ_a = (ħ²/m·k_B)·D_loc,a + W_a, D_loc the scattered light's momentum diffusion
+//! (with the landings' white part) and W the mean force's power, read deterministically on the reference's and the
+//! candidate's exact folds. The jumps' dipole-force fluctuation is neither read nor booked: the prototype's and V3's
+//! (impl-s select.rs l.139–152, V3 select.rs l.185–198 "What the account leaves out ... It is not read"), the user's
+//! decision of 2026-11-26 (AUDIT2_FINAL §5 item 1 (a)). The difference δP_a = (ħ²/m·k_B)·δD_loc + δW_a, the landings'
+//! errors on H_a added into A; dδT_a/dt = δP_a − α̃_a·δT_a, α̃_a = −∂(H_a + W_a)/∂E_a by a weighted least-squares slope on
 //! the paths' windows (the loss's energy bins), δT_a(t) = ∫₀ᵗ e^{−α̃_a(t−s)}·δP_a(s) ds, windows from τ_mem; each path
 //! before its loss only; degenerate coupled axes read together; only the total T has a target.
 //!
@@ -46,6 +45,7 @@ mod relax;
 
 use crate::paths::Accounts;
 use dual::Walk;
+use motion_core::units::KT_PER_UK;
 use motion_core::Work;
 use motion_stats::{jackknife, Quantity};
 
@@ -134,8 +134,10 @@ pub fn loss(accounts: &Accounts, candidate: usize, times: &[f64]) -> (Vec<(f64, 
         let l_walk = dual::walked_loss(&w, times);
         (0..times.len())
             .map(|k| {
+                // |ΔL|/L·|δL| (spec 17 §2.2 l.47) while the gap is below the model's own loss; past it the model's
+                // loss is unknown to its own size and δL is booked once more whole, never over a vanishing L.
                 let gap = (l_model[k] - (l_walk[k] - dl_g[k])).abs();
-                let check = if l_model[k] > 0.0 { gap / l_model[k] * dl[k].abs() } else { 0.0 };
+                let check = if gap > 0.0 { gap / l_model[k].max(gap) * dl[k].abs() } else { 0.0 };
                 [dl[k].abs() + check, dl[k]]
             })
             .collect()
@@ -144,18 +146,67 @@ pub fn loss(accounts: &Accounts, candidate: usize, times: &[f64]) -> (Vec<(f64, 
     (out.iter().map(|v| v[0]).collect(), out.iter().map(|v| v[1].0).collect(), Work::default())
 }
 
-/// The total temperature's A per output time (spec §2.3). Owner: "温度的 D_loc、J_lin、W，J_M 的上界，切线 α̃".
-/// Guarantee: per output (|δT| + the converted J_M bounds (µK), its jackknife SE), and the signed δT. Work: the
-/// regressions' (negligible, not counted; the sweeps' work is `paths::run`'s).
+/// The total temperature's A per output time (spec §2.3). Owner: "温度的 D_loc、W，弛豫率 α".
+/// Guarantee: per output (|δT| + the landings' heating errors converted alike (µK), its jackknife SE), and the signed
+/// δT. Work: the regressions' (negligible, not counted).
 pub fn temperature(accounts: &Accounts, candidate: usize, times: &[f64]) -> (Vec<(f64, f64)>, Vec<f64>, Work) {
+    let alpha = relaxation_of(accounts);
     let once = |keep: &dyn Fn(usize) -> bool| -> Vec<[f64; 2]> {
         let w = walks(accounts, keep);
         let s = pool::samples(accounts, candidate, keep);
         let b = pool::bins(&s);
-        relax::temperature(&b, &s, &w, times).into_iter().map(|(dt, bound)| [dt.abs() + bound, dt]).collect()
+        relax::temperature(&b, &w, times, alpha).into_iter().map(|(dt, bound)| [dt.abs() + bound, dt]).collect()
     };
     let out = with_jackknife(accounts, times, &once);
     (out.iter().map(|v| v[0]).collect(), out.iter().map(|v| v[1].0).collect(), Work::default())
+}
+
+/// The temperature's relaxation rate per lab axis over the run (`relax::relaxation`): H_a the reference's heating, its
+/// windows' weighted mean (the prototype's "the reference's heating less the pilot's own Ė_a, none below nought",
+/// impl-s select.rs l.130); T_a and Ṫ_a the mean and the least-squares slope over the run of the selection's own walks'
+/// kinetic temperature at their readings (`relax::trend`; the held walks' weighted velocity variance, k_BT = m·Var v).
+/// One number an axis, where V3 reads one at each output (select.rs l.1564–1570) on its pilot's course (88 pairs): the
+/// selection runs before the pilot (PLAN §3.8) on the scout's few walks, whose slope at one output is noise larger
+/// than the heating (PGC3D: ±0.1–0.25 against 0.04–0.065 µK/µs), and held at nought there it is biased (half the
+/// outputs cut). Coarse where T changes much along the paths; the recheck on the pilot's trajectories reads the same
+/// rule on its own walks (`recheck`). Work: negligible.
+pub(crate) fn relaxation_of(accounts: &Accounts) -> [f64; 3] {
+    let Some(paths) = accounts.paths.as_ref() else { return [0.0; 3] };
+    let (mut heating, mut weight) = ([0.0; 3], 0.0);
+    for w in accounts.walks.iter().filter(|w| w.model == 0) {
+        let (w0, w1) = paths.windows[w.window];
+        let wgt = paths.set.paths[w.path].weight * (w1 - w0);
+        weight += wgt;
+        for a in 0..3 {
+            heating[a] += wgt * w.heating[a];
+        }
+    }
+    let heating = heating.map(|h| if weight > 0.0 { h / weight } else { 0.0 });
+    let hm = accounts.hbar_over_mass;
+    let readings: Vec<f64> = paths.set.paths.iter().map(|p| &p.history).max_by_key(|h| h.len()).map(|h| h.iter().map(|x| x.0).collect()).unwrap_or_default();
+    let mut temperature = [0.0; 3];
+    let mut warming = [0.0; 3];
+    for a in 0..3 {
+        let points: Vec<(f64, f64)> = readings
+            .iter()
+            .filter_map(|&t| {
+                let (mut w, mut m1, mut m2) = (0.0, 0.0, 0.0);
+                for p in &paths.set.paths {
+                    if p.lost_at.is_some_and(|l| l <= t) {
+                        continue;
+                    }
+                    if let Some(&(_, _, v)) = p.history.iter().take_while(|x| x.0 <= t).last() {
+                        w += p.weight;
+                        m1 += p.weight * v[a];
+                        m2 += p.weight * v[a] * v[a];
+                    }
+                }
+                (w > 0.0 && hm > 0.0).then(|| (t, (m2 / w - (m1 / w).powi(2)).max(0.0) / (hm * KT_PER_UK)))
+            })
+            .collect();
+        (temperature[a], warming[a]) = relax::trend(&points);
+    }
+    relax::relaxation(heating, temperature, warming)
 }
 
 /// The push's and the mean velocity's A per axis and output time (spec §2.4): [push x, y, z, velocity x, y, z], each

@@ -98,33 +98,6 @@ fn the_value_variant_on_a_static_path_follows_the_exact_flow() {
 }
 
 #[test]
-fn the_variance_forms_equal_the_direct_variance() {
-    // Var_ρ(y) = ¼·y†M·y + ½·Re(yᵀK·y) − (Re y·x)² against tr(H²ρ) − tr(Hρ)², H = (O_y + O_y†)/2, on the hand node's
-    // slow block, a complex y and the start's state.
-    let s = hand_site(0.0, false);
-    assert!(s.slow(), "separated");
-    let mut s = s;
-    let (x, _, _) = start::enter(&mut s, start::Target::Ground(&ground_zero()), site::V, false).unwrap();
-    let Kind::Slow(sl) = &s.kind else { unreachable!() };
-    let (lifted, _) = full(&s, &x, Some(&sl.lift(site::V, 0.0, &mut Work::default())));
-    let (rho, _) = s.sector.unembed(&lifted);
-    let tr: f64 = (0..rho.rows).map(|i| rho[(i, i)].re).sum();
-    let rho = Mat { rows: rho.rows, cols: rho.cols, data: rho.data.iter().map(|z| z.scale(1.0 / tr)).collect() };
-    let xn: Vec<C64> = lifted.iter().map(|z| z.scale(1.0 / tr)).collect();
-    let xn: Vec<C64> = sl.p().iter().map(|&i| xn[i]).collect();
-    let y: Vec<C64> = (0..x.len()).map(|j| C64::new(0.3 + 0.1 * j as f64, -0.2 + 0.05 * (j as f64).sin())).collect();
-    let (m, k, _) = record::forms(&s, &rho);
-    let got = record::variance_of(&y, &m, &k, &xn, &mut Work::default());
-    let mut f = vec![C64::ZERO; s.sector.dimension];
-    for (yj, &i) in y.iter().zip(sl.p()) {
-        f[i] = *yj;
-    }
-    let (o, _) = s.sector.operator(&f);
-    let want = record::variance(&o, &rho, &mut Work::default());
-    assert!((got - want).abs() < 1e-12 * (1.0 + want.abs()), "{got} {want}");
-}
-
-#[test]
 fn a_landing_on_the_slow_manifold_has_no_excess_photons() {
     let s = hand_site(0.0, true);
     let Kind::Slow(sl) = &s.kind else { panic!("separated") };
@@ -379,10 +352,10 @@ mod site_memory {
             let dense_landing = |j: &lab::Jump| {
                 let v = j.dense(None);
                 let (lr, _) = Mat::mul(&v, &rho);
-                let rate = lab::trace_adjoint(&v, &lr, &mut Work::default());
+                let rate = trace_adjoint(&v, &lr, &mut Work::default());
                 let kicks = [0, 1, 2].map(|i| {
                     let (gr, _) = Mat::mul(&j.dense(Some(i)), &rho);
-                    lab::trace_adjoint(&v, &gr, &mut Work::default())
+                    trace_adjoint(&v, &gr, &mut Work::default())
                 });
                 let (lrl, _) = Mat::mul(&lr, &v.adjoint());
                 (lr, lrl, rate, kicks)
@@ -468,7 +441,7 @@ fn the_jumps_products_on_their_nonzeros_are_the_dense_ones() {
             assert!(same(&got, &Mat::mul(&d, &rho).0), "M·ρ");
             let mut w = Work::default();
             let t = j.trace_adjoint(which, &rho, &mut w);
-            assert_eq!(t, lab::trace_adjoint(&d, &rho, &mut Work::default()), "tr(M†ρ)");
+            assert_eq!(t, trace_adjoint(&d, &rho, &mut Work::default()), "tr(M†ρ)");
             let t = j.trace_with(which, &rho, &mut w);
             let want = (0..n).fold(C64::ZERO, |s, i| (0..n).fold(s, |s, k| s.mul_add(d[(i, k)], rho[(k, i)])));
             assert_eq!(t, want, "tr(Mρ)");
@@ -476,4 +449,42 @@ fn the_jumps_products_on_their_nonzeros_are_the_dense_ones() {
         let (got, _) = j.mul_adjoint(&rho);
         assert!(same(&got, &Mat::mul(&rho, &j.dense(None).adjoint()).0), "ρ·L†");
     }
+}
+
+/// A cell's Taylor work (spec 16 l.128, the prototype's `taylor_work`): one segment of K terms where Ω̃ vanishes, more
+/// as Ω̃ grows; the whole cell's 6d³.
+#[test]
+fn a_cells_taylor_work_counts_its_segments() {
+    let k = 4;
+    let mut g0 = Mat::zeros(k, k);
+    for i in 0..k {
+        g0[(i, i)] = C64::real(-1.0 - i as f64);
+    }
+    let zero = Mat::zeros(k, k);
+    let (quiet, _) = super::cell::cells(&g0, &zero, &zero).unwrap();
+    let mut w = Work::default();
+    let (mut terms, mut inverse) = (1usize, 1.0_f64);
+    while inverse > motion_core::units::UNIT_ROUNDOFF {
+        terms += 1;
+        inverse /= terms as f64;
+    }
+    let entries = (k * k) as f64;
+    assert_eq!(quiet.taylor_work(0.5, &mut w), motion_core::COMPLEX * entries * terms as f64 + motion_core::ELEMENTARY * entries);
+    let mut g1 = Mat::zeros(k, k);
+    for z in g1.data.iter_mut() {
+        *z = C64::real(100.0);
+    }
+    let (loud, _) = super::cell::cells(&g0, &g1, &zero).unwrap();
+    assert!(loud.taylor_work(0.5, &mut w) > 10.0 * quiet.taylor_work(0.5, &mut w));
+    assert!(w.0 > 0.0, "the decomposition and the kernels counted");
+    assert_eq!(super::cell::Cell::whole_work(3), motion_core::COMPLEX * 6.0 * 27.0);
+}
+
+/// tr(A†B) = Σ conj(a)·b, dense: the reference the sparse jumps' `trace_adjoint` is checked against.
+fn trace_adjoint(a: &motion_core::Mat, b: &motion_core::Mat, _work: &mut Work) -> motion_core::C64 {
+    let mut s = motion_core::C64::ZERO;
+    for (x, y) in a.data.iter().zip(&b.data) {
+        s = s.mul_add(x.conj(), *y);
+    }
+    s
 }

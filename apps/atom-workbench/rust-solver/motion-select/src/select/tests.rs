@@ -53,7 +53,7 @@ fn the_velocity_and_push_references_read_the_walks_and_the_reference() {
         history: vec![(0.0, 0.0, [v, 0.0, 0.0]), (1.0, 0.0, [v, 0.0, 0.0])],
         lost_at,
     };
-    let paths = Paths { set: PathSet { paths: vec![path(1.0, 2.0, None), path(3.0, 6.0, Some(0.5))] }, spacing: 1.0, length: 1.0, windows: vec![(0.0, 1.0)], window_ids: vec![0], run: 1.0, late: None, substeps: 1 };
+    let paths = Paths { set: PathSet { paths: vec![path(1.0, 2.0, None), path(3.0, 6.0, Some(0.5))] }, spacing: 1.0, length: 1.0, windows: vec![(0.0, 1.0)], window_ids: vec![0], run: 1.0, late: None, substeps: 1, step: 0.05, memory: 0.0 };
     let w = |path: usize, f: f64| WalkWindow { path, model: 0, force: [f, 0.0, 0.0], ..WalkWindow::default() };
     let accounts = Accounts { walks: vec![w(0, 1.0), w(1, 3.0)], paths: Some(paths), hbar_over_mass: 0.5, ..Accounts::default() };
     let v = errors::walked_velocity(&accounts, &[0.0, 1.0]);
@@ -252,7 +252,7 @@ mod on_a_scene {
         let runs = runs(&g);
         assert!(runs.iter().all(|(_, o)| o.readings.len() == stops().len()), "the walks read at every stop");
         let replays = Replays { model: &g };
-        let paths = crate::select::draw(&runs, &g, &replays, WALKS, RUN, RUN, 0.0, 0.0).unwrap();
+        let paths = crate::select::draw(&runs, &g, &replays, WALKS, RUN, RUN, 0.5, 0.0, TAU).unwrap();
         assert_eq!(paths.set.paths.len(), WALKS);
         let (accounts, work) = paths::run(&paths, &[&reference, &g]).unwrap();
         assert!(work.0 > 0.0);
@@ -274,6 +274,99 @@ mod on_a_scene {
         }
         let (again, _) = paths::run(&paths, &[&reference, &g]).unwrap();
         assert_eq!(again.walks, accounts.walks, "bit for bit");
+    }
+
+    #[test]
+    fn each_path_windows_record_carries_its_own_window() {
+        // The conversions pair the reference's and a candidate's records by (path, window): every record of a path
+        // and model carries the place of its window in `Paths::windows`, one record a window.
+        let (reference, g) = models(SCENE, RUN);
+        let runs = runs(&g);
+        let replays = Replays { model: &g };
+        let paths = crate::select::draw(&runs, &g, &replays, WALKS, RUN, RUN, 0.5, 0.0, TAU).unwrap();
+        assert!(paths.windows.len() >= 2, "more than one window to tell them apart");
+        let (accounts, _) = paths::run(&paths, &[&reference, &g]).unwrap();
+        for p in 0..paths.set.paths.len() {
+            for m in 0..2 {
+                let held: Vec<usize> = accounts.walks.iter().filter(|w| w.path == p && w.model == m).map(|w| w.window).collect();
+                assert!(held.windows(2).all(|x| x[0] < x[1]) && held.iter().all(|&w| w < paths.windows.len()), "path {p} model {m}: {held:?}");
+            }
+        }
+        assert!(accounts.walks.iter().any(|w| w.window > 0), "the later windows are their own");
+    }
+
+    #[test]
+    fn a_candidate_walks_on_the_references_slow_set() {
+        // Every model judged on a path takes the reference's cut there (the prototype's shared slow set).
+        let (reference, g) = models(SCENE, RUN);
+        let runs = runs(&g);
+        let replays = Replays { model: &g };
+        let paths = crate::select::draw(&runs, &g, &replays, WALKS, RUN, RUN, 0.5, 0.0, TAU).unwrap();
+        let (_, kr, _) = paths::walk_kept(&paths, &reference, true, &reference, None).unwrap();
+        let (_, kg, _) = paths::walk_kept(&paths, &g, false, &reference, None).unwrap();
+        assert_eq!(kg.cuts(), kr.cuts());
+    }
+
+    #[test]
+    fn the_windows_do_not_move_with_the_output_spacing() {
+        // The same trajectories run with readings every 0.25 µs and every 0.5 µs: τ₀ (the walks' starts), L and the
+        // windows stand (the prototype's grid reads τ₀ and the trajectories' step alone).
+        let (reference, g) = models(SCENE, RUN);
+        let dense = runs(&g);
+        let half: Vec<f64> = (1..=4).map(|k| 0.5 * k as f64).collect();
+        let sparse: Vec<(Trajectory, Outcome)> = (0..WALKS as u64)
+            .map(|i| {
+                let t = trajectory(i);
+                let o = t.run(&g, TAU, &half, &Reads { windows: Vec::new() });
+                (t, o)
+            })
+            .collect();
+        let (m1, _) = crate::select::starts_memory(&reference, &dense);
+        let (m2, _) = crate::select::starts_memory(&reference, &sparse);
+        assert_eq!(m1.to_bits(), m2.to_bits(), "τ₀");
+        let anchor = if m1.is_finite() { m1 } else { 0.5 };
+        let replays = Replays { model: &g };
+        let a = crate::select::draw(&dense, &g, &replays, WALKS, RUN, RUN, anchor, 0.0, TAU).unwrap();
+        let b = crate::select::draw(&sparse, &g, &replays, WALKS, RUN, RUN, anchor, 0.0, TAU).unwrap();
+        assert_eq!(a.windows, b.windows);
+        assert_eq!(a.window_ids, b.window_ids);
+        assert_eq!(a.length.to_bits(), b.length.to_bits());
+    }
+
+    #[test]
+    fn the_nodes_do_not_move_with_the_output_spacing() {
+        // The same trajectories read every 0.25 µs and every 0.5 µs (the first reading at 0.25 µs alike, the start
+        // segments' start), the paths at a node spacing neither divides: each path's nodes and its last node (at L, or
+        // the run's end T) stand bit for bit.
+        let (reference, g) = models(SCENE, RUN);
+        let dense = runs(&g);
+        let coarse: Vec<f64> = vec![0.25, 0.75, 1.25, 1.75, RUN];
+        let sparse: Vec<(Trajectory, Outcome)> = (0..WALKS as u64)
+            .map(|i| {
+                let t = trajectory(i);
+                let o = t.run(&g, TAU, &coarse, &Reads { windows: Vec::new() });
+                (t, o)
+            })
+            .collect();
+        let (m, _) = crate::select::starts_memory(&reference, &dense);
+        let anchor = if m.is_finite() { m } else { 0.5 };
+        let replays = Replays { model: &g };
+        let length = 0.6 * RUN;
+        let h = 3.0 * TAU;
+        let a = crate::select::draw(&dense, &g, &replays, WALKS, length, RUN, anchor, 0.0, TAU).unwrap();
+        let b = crate::select::draw(&sparse, &g, &replays, WALKS, length, RUN, anchor, 0.0, TAU).unwrap();
+        let a = strata::at_spacing(&a, &dense, &replays, h, 1).unwrap();
+        let b = strata::at_spacing(&b, &sparse, &replays, h, 1).unwrap();
+        assert_eq!(a.set.paths.len(), b.set.paths.len());
+        for (x, y) in a.set.paths.iter().zip(&b.set.paths) {
+            assert_eq!((x.walk, x.late, x.start.to_bits()), (y.walk, y.late, y.start.to_bits()));
+            let times = |p: &crate::paths::Path| p.nodes.iter().map(|n| n.0.to_bits()).collect::<Vec<u64>>();
+            assert_eq!(times(x), times(y), "walk {} late {}", x.walk, x.late);
+            let end = if x.late { RUN } else { length };
+            // The walk's state there: its time on the step lattice, within the round-off of the time asked.
+            let last = x.nodes.last().unwrap().0;
+            assert!((last - end).abs() <= motion_core::units::rounding(4) * end, "the last node at the time the path reaches: {last} against {end}");
+        }
     }
 
     #[test]
@@ -306,16 +399,16 @@ mod on_a_scene {
         let (reference, g) = models(SCENE, RUN);
         let runs = runs(&g);
         let replays = Replays { model: &g };
-        let short = crate::select::draw(&runs, &g, &replays, WALKS, 1.0, RUN, 0.0, 0.0).unwrap();
-        let long = crate::select::draw(&runs, &g, &replays, WALKS, RUN, RUN, 0.0, 0.0).unwrap();
+        let short = crate::select::draw(&runs, &g, &replays, WALKS, 1.0, RUN, 0.5, 0.0, TAU).unwrap();
+        let long = crate::select::draw(&runs, &g, &replays, WALKS, RUN, RUN, 0.5, 0.0, TAU).unwrap();
         // The short paths' nodes are the long ones' first (the same walks, the same readings).
         for (s, l) in short.set.paths.iter().zip(&long.set.paths) {
             assert!(s.nodes.len() < l.nodes.len() && l.nodes[..s.nodes.len()] == s.nodes[..]);
         }
         for (model, reference_like) in [(&reference, true), (&g, false)] {
-            let (_, kept, _) = paths::walk_kept(&short, model, reference_like, None).unwrap();
-            let (extended, kept_ext, w_ext) = paths::walk_kept(&long, model, reference_like, Some(kept)).unwrap();
-            let (direct, kept_direct, w_direct) = paths::walk_kept(&long, model, reference_like, None).unwrap();
+            let (_, kept, _) = paths::walk_kept(&short, model, reference_like, &reference, None).unwrap();
+            let (extended, kept_ext, w_ext) = paths::walk_kept(&long, model, reference_like, &reference, Some(kept)).unwrap();
+            let (direct, kept_direct, w_direct) = paths::walk_kept(&long, model, reference_like, &reference, None).unwrap();
             assert_eq!(kept_ext.cuts(), kept_direct.cuts(), "the majority stands as the path grows");
             assert!(w_ext.0 < w_direct.0, "the extension walks less: {} against {}", w_ext.0, w_direct.0);
             let (a, _) = paths::combine(&long, &[model], vec![extended]).unwrap();
@@ -330,12 +423,12 @@ mod on_a_scene {
         let (reference, g) = models(SCENE, RUN);
         let runs = runs(&g);
         let replays = Replays { model: &g };
-        let paths = crate::select::draw(&runs, &g, &replays, WALKS, 1.0, RUN, 0.0, 0.0).unwrap();
-        let (_, kept, _) = paths::walk_kept(&paths, &reference, true, None).unwrap();
+        let paths = crate::select::draw(&runs, &g, &replays, WALKS, 1.0, RUN, 0.5, 0.0, TAU).unwrap();
+        let (_, kept, _) = paths::walk_kept(&paths, &reference, true, &reference, None).unwrap();
         let k = kept.cuts().into_iter().min().unwrap();
         // One pair below the majority (8 on this scene): a path's rows left the densities there (the k − 1 case of
         // 2026-11-25); V against V₂ does not hold the excursion, so P grows (§9.10) and h stands.
-        let below = paths::Kept::walked_at(&paths, &reference, true, k - 1).unwrap();
+        let below = paths::Kept::walked_at(&paths, &reference, true, &reference, k - 1).unwrap();
         assert!(!below.coarse(), "not h");
         assert!(below.cuts().iter().all(|&c| c >= k), "P grown: {:?}", below.cuts());
         assert!(below.usable(&paths));
@@ -346,17 +439,34 @@ mod on_a_scene {
         let (reference, g) = models(SCENE, RUN);
         let s = scouted(&g, runs(&g));
         let replays = Replays { model: &g };
-        let drawn = crate::select::draw(&s.runs, &g, &replays, WALKS, RUN, RUN, 0.0, 0.0).unwrap();
+        // τ_mem half the run: the probe [0, min(reach, max(τ_mem, τ))] holds the walk's readings.
+        let drawn = crate::select::draw(&s.runs, &g, &replays, WALKS, RUN, RUN, 0.5, 0.5 * RUN, TAU).unwrap();
         let (h, sub, _) = probe_spacing(&s, &reference, &g, &replays, &drawn).unwrap();
-        // At the spacing found, with its sub-steps (halved with h from where they were doubled), e_steps is within
-        // both shares on the probe.
-        let longest = drawn.set.paths.iter().max_by(|a, b| a.nodes.len().cmp(&b.nodes.len())).unwrap();
-        let w = drawn.windows[0];
-        let one = strata::stretch(&s.runs, &g, &replays, longest.walk, w.0, w.1).unwrap().unwrap();
-        let probe = crate::paths::Paths { set: crate::paths::PathSet { paths: vec![one] }, spacing: drawn.spacing, length: w.1 - w.0, windows: vec![w], window_ids: vec![0], run: RUN, late: None, substeps: 1 };
+        // At the spacing found, with its sub-steps (from one at its level, doubled while e_steps was past), on the slow set fixed
+        // at the coarsest level, e_steps is within both shares on the probe.
+        let reach = |p: &crate::paths::Path| p.nodes.last().map_or(0.0, |n| n.0);
+        let longest = drawn.set.paths.iter().filter(|p| !p.late).fold(None::<&crate::paths::Path>, |b, p| match b {
+            Some(b) if reach(b) >= reach(p) => Some(b),
+            _ => Some(p),
+        }).unwrap();
+        let span = reach(longest).min(drawn.memory.max(TAU));
+        let one = strata::stretch(&s.runs, &g, &replays, longest.walk, 0.0, span).unwrap().unwrap();
+        let probe = crate::paths::Paths { set: crate::paths::PathSet { paths: vec![one] }, spacing: drawn.spacing, length: span, windows: vec![(0.0, span)], window_ids: vec![0], run: RUN, late: None, substeps: 1, step: 0.05, memory: 0.0 };
+        let mut coarsest = TAU;
+        while 2.0 * coarsest * 8.0 <= span {
+            coarsest *= 2.0;
+        }
+        let first = strata::at_spacing(&probe, &s.runs, &replays, coarsest, 1).unwrap();
+        let (k, _) = paths::probe_cut(&first.set.paths[0], &reference).unwrap();
         let at = strata::at_spacing(&probe, &s.runs, &replays, h, sub).unwrap();
-        let (e, _) = paths::probe(&at, &reference, &g).unwrap();
+        let (e, _) = paths::probe(&at, &reference, &g, k).unwrap();
         assert!(e.steps[0] <= paths::share() && e.steps[1] <= paths::motion_share(), "h {h} sub {sub}: {e:?}");
+        // The least that holds them: each level from one sub-step, none carried from a coarser level.
+        if sub > 1 {
+            let fewer = strata::at_spacing(&probe, &s.runs, &replays, h, sub / 2).unwrap();
+            let (e, _) = paths::probe(&fewer, &reference, &g, k).unwrap();
+            assert!(e.steps[0] > paths::share() || e.steps[1] > paths::motion_share(), "h {h} at {} sub-steps holds: {e:?}", sub / 2);
+        }
     }
 
     #[test]
@@ -364,14 +474,14 @@ mod on_a_scene {
         let (reference, g) = models(SCENE, RUN);
         let runs = runs(&g);
         let replays = Replays { model: &g };
-        let paths = crate::select::draw(&runs, &g, &replays, WALKS, RUN, RUN, 0.0, 0.0).unwrap();
+        let paths = crate::select::draw(&runs, &g, &replays, WALKS, RUN, RUN, 0.5, 0.0, TAU).unwrap();
         for (model, reference_like) in [(&reference, true), (&g, false)] {
             // The pipeline at one Site ahead (beside the look-ahead) and at three and eight: the Sites taken in node
             // order whenever each is made.
-            let one = paths::Kept::walked_with_width(&paths, model, reference_like, 1).unwrap();
+            let one = paths::Kept::walked_with_width(&paths, model, reference_like, &reference, 1).unwrap();
             let (a, _) = paths::combine(&paths, &[model], vec![one]).unwrap();
             for width in [3, 8] {
-                let more = paths::Kept::walked_with_width(&paths, model, reference_like, width).unwrap();
+                let more = paths::Kept::walked_with_width(&paths, model, reference_like, &reference, width).unwrap();
                 let (b, _) = paths::combine(&paths, &[model], vec![more]).unwrap();
                 assert_eq!(a.walks, b.walks, "width {width}: bit for bit");
                 assert_eq!(a.models, b.models, "width {width}: bit for bit");
@@ -384,11 +494,11 @@ mod on_a_scene {
         let (reference, g) = models(SCENE, RUN);
         let runs = runs(&g);
         let replays = Replays { model: &g };
-        let few = crate::select::draw(&runs, &g, &replays, 2, RUN, RUN, 0.0, 0.0).unwrap();
-        let more = crate::select::draw(&runs, &g, &replays, WALKS, RUN, RUN, 0.0, 0.0).unwrap();
-        let (_, kept, w_few) = paths::walk_kept(&few, &reference, true, None).unwrap();
-        let (again, _, w_again) = paths::walk_kept(&more, &reference, true, Some(kept)).unwrap();
-        let (direct, _, w_direct) = paths::walk_kept(&more, &reference, true, None).unwrap();
+        let few = crate::select::draw(&runs, &g, &replays, 2, RUN, RUN, 0.5, 0.0, TAU).unwrap();
+        let more = crate::select::draw(&runs, &g, &replays, WALKS, RUN, RUN, 0.5, 0.0, TAU).unwrap();
+        let (_, kept, w_few) = paths::walk_kept(&few, &reference, true, &reference, None).unwrap();
+        let (again, _, w_again) = paths::walk_kept(&more, &reference, true, &reference, Some(kept)).unwrap();
+        let (direct, _, w_direct) = paths::walk_kept(&more, &reference, true, &reference, None).unwrap();
         assert!(w_again.0 < w_direct.0 && w_few.0 > 0.0, "{} {} {}", w_few.0, w_again.0, w_direct.0);
         let (a, _) = paths::combine(&more, &[&reference], vec![again]).unwrap();
         let (b, _) = paths::combine(&more, &[&reference], vec![direct]).unwrap();
@@ -397,16 +507,16 @@ mod on_a_scene {
 
     #[test]
     fn the_run_end_is_walked_again_from_its_new_start_when_l_grows() {
-        let (_, g) = models(SCENE, RUN);
+        let (reference, g) = models(SCENE, RUN);
         let runs = runs(&g);
         let replays = Replays { model: &g };
-        let at = |length: f64| crate::select::with_late(&crate::select::draw(&runs, &g, &replays, WALKS, length, RUN, 0.0, 0.0).unwrap(), &runs, &g, &replays, 0.0, 0.0).unwrap();
+        let at = |length: f64| crate::select::with_late(&crate::select::draw(&runs, &g, &replays, WALKS, length, RUN, 0.5, 0.0, TAU).unwrap(), &runs, &g, &replays, 0.5, 0.0).unwrap();
         let (before, after) = (at(0.5), at(0.75));
         assert_eq!(after.late, Some(RUN - 0.75));
         assert!(after.set.paths.iter().filter(|p| p.late).all(|p| p.start == RUN - 0.75) && after.set.paths.iter().any(|p| p.late));
-        let (_, kept, _) = paths::walk_kept(&before, &g, false, None).unwrap();
-        let (again, _, _) = paths::walk_kept(&after, &g, false, Some(kept)).unwrap();
-        let (direct, _, _) = paths::walk_kept(&after, &g, false, None).unwrap();
+        let (_, kept, _) = paths::walk_kept(&before, &g, false, &reference, None).unwrap();
+        let (again, _, _) = paths::walk_kept(&after, &g, false, &reference, Some(kept)).unwrap();
+        let (direct, _, _) = paths::walk_kept(&after, &g, false, &reference, None).unwrap();
         let (a, _) = paths::combine(&after, &[&g], vec![again]).unwrap();
         let (b, _) = paths::combine(&after, &[&g], vec![direct]).unwrap();
         assert_eq!(a.walks, b.walks, "the run's end from T − L again, as a walk from there");
@@ -418,14 +528,14 @@ mod on_a_scene {
         let (reference, g) = models(SCENE, RUN);
         let runs = runs(&g);
         let replays = Replays { model: &g };
-        let short = crate::select::draw(&runs, &g, &replays, WALKS, 1.0, RUN, 0.0, 0.0).unwrap();
-        let long = crate::select::draw(&runs, &g, &replays, WALKS, RUN, RUN, 0.0, 0.0).unwrap();
-        let (_, kept, _) = paths::walk_kept(&short, &reference, true, None).unwrap();
+        let short = crate::select::draw(&runs, &g, &replays, WALKS, 1.0, RUN, 0.5, 0.0, TAU).unwrap();
+        let long = crate::select::draw(&runs, &g, &replays, WALKS, RUN, RUN, 0.5, 0.0, TAU).unwrap();
+        let (_, kept, _) = paths::walk_kept(&short, &reference, true, &reference, None).unwrap();
         // As if the short paths' majority were one pair above the long ones' (on this scene it stands, 8 at every L):
         // the short paths walked from that P and extended on it (k_P not taken again), P2 judges every window.
         let k = kept.cuts().into_iter().max().unwrap();
-        let kept = paths::Kept::walked_at(&short, &reference, true, k + 1).unwrap();
-        let (_, kept, _) = paths::walk_kept(&long, &reference, true, Some(kept)).unwrap();
+        let kept = paths::Kept::walked_at(&short, &reference, true, &reference, k + 1).unwrap();
+        let (_, kept, _) = paths::walk_kept(&long, &reference, true, &reference, Some(kept)).unwrap();
         assert!(kept.cuts().iter().all(|&c| c >= k + 1), "P kept: {:?}", kept.cuts());
         assert!(kept.usable(&long), "every window passes P2 after the extension");
     }
@@ -494,6 +604,8 @@ fn an_output_time_reads_its_segments_windows() {
         run: 6.0,
         late: Some(3.75),
         substeps: 1,
+        step: 0.25,
+        memory: 0.0,
     };
     assert_eq!(errors::windows_of(&paths, 0.1), vec![0], "before the first window, the first");
     assert_eq!(errors::windows_of(&paths, 1.0), vec![0]);
@@ -506,19 +618,21 @@ fn an_output_time_reads_its_segments_windows() {
 }
 
 #[test]
-fn the_probe_halves_its_sub_steps_with_h() {
-    assert_eq!(halve(3.8, 8), (1.9, 4));
-    assert_eq!(halve(1.9, 4), (0.95, 2));
-    assert_eq!(halve(0.95, 1), (0.475, 1), "one sub-step at least");
+fn l_is_five_memory_times_at_most_the_run() {
+    // The prototype's L = min(T, 5τ_mem): PGC3D's τ_mem 84.4 µs, T 1000 µs.
+    let t = 1000.0;
+    assert_eq!(length_of(84.4, t), 5.0 * 84.4);
+    assert_eq!(length_of(300.0, t), t, "at most T");
+    assert_eq!(length_of(f64::INFINITY, t), t);
 }
 
 #[test]
-fn l_is_rounded_up_to_whole_windows_and_a_small_rise_of_tau_leaves_it() {
-    // PGC3D's: windows 40 µs wide, τ_mem 84.4 µs then 84.8 µs (+0.5 %): L 440 µs both times.
-    let (w, t) = (40.0, 1000.0);
-    assert_eq!(length_of(84.4, t, w), 440.0);
-    assert_eq!(length_of(84.4 * 1.005, t, w), 440.0, "L stands");
-    assert!(length_of(84.4, t, w) >= 5.0 * 84.4 * 1.005, "the memory covered whole");
-    assert_eq!(length_of(300.0, t, w), t, "at most T");
-    assert_eq!(length_of(f64::INFINITY, t, w), t);
+fn the_windows_are_the_prototypes_octaves_of_tau_0() {
+    // τ₀ 41.36 µs, the step 0.9486 µs (PGC3D): e₁ = τ₀/16 = 2.585 ≤ 4·0.9486, doubling to L = 240, the last cut at L.
+    let g = strata::grid(0.0, 41.36, 240.0, 0.9486, 0);
+    let ends: Vec<f64> = g.iter().map(|x| x.0 .1).collect();
+    let e1 = 41.36 / 16.0;
+    assert_eq!(ends, vec![e1, 2.0 * e1, 4.0 * e1, 8.0 * e1, 16.0 * e1, 32.0 * e1, 64.0 * e1, 240.0]);
+    assert_eq!(g[0].0 .0, 0.0);
+    assert!(g.iter().enumerate().all(|(j, x)| x.1 == j as u64));
 }
