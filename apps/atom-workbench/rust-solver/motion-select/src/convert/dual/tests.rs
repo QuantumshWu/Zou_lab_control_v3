@@ -90,3 +90,109 @@ fn a_wide_gap_to_the_escape_does_not_carry_the_loss_by_numerical_diffusion() {
     let share = crate::paths::share();
     assert!(coarse <= share && fine <= share, "u {coarse:e} on the bins' spacing, {fine:e} on half of it");
 }
+
+#[test]
+fn two_close_bins_below_a_wide_gap_fill_it_with_a_bounded_count() {
+    // The scene that asked 741 683 cells (8.8 TB as a dense factor): two bins 2.8e-4 apart, 211 below the escape.
+    let bin = |e: f64, mu: f64| Bin { energy: e, mu, diffusion: 0.01, d_mu: 0.0, d_diffusion: 0.0, d_power: [0.0; 3], bound: [0.0; 3] };
+    let bins = vec![bin(-211.3647, -0.01), bin(-211.36444, 0.02)];
+    let step = 0.25;
+    let back = backward(&bins, 0.0, 2.0, step).unwrap();
+    // Cells no finer than the distance a step covers: √(2D·Δτ) = √(2·0.01·0.25).
+    let cell = (2.0 * 0.01 * step as f64).sqrt();
+    assert!(back.nodes.len() <= 2 + (211.36444 / cell).ceil() as usize, "{} nodes", back.nodes.len());
+    assert!(back.u.iter().flatten().all(|&u| (0.0..=1.0).contains(&u)));
+}
+
+#[test]
+fn the_tridiagonal_step_is_the_dense_one_to_round_off() {
+    // I − ½Δτ𝒜 solved by elimination against the dense LU on a small process.
+    let bins = process(12, 0.0);
+    let back = backward(&bins, 1.0, 1.0, 0.01).unwrap();
+    let n = back.nodes.len();
+    let (mu, dd): (Vec<f64>, Vec<f64>) = (bins.iter().map(|b| b.mu).collect(), bins.iter().map(|b| b.diffusion).collect());
+    let mut left = motion_core::Mat::identity(n);
+    let mut a = vec![[0.0f64; 3]; n];
+    for i in 0..n {
+        let (d1, d2) = (upwind(&back.nodes, 1.0, i, mu[i]), second(&back.nodes, 1.0, i));
+        a[i] = [0, 1, 2].map(|k| mu[i] * d1[k] + dd[i] * d2[k]);
+        for (k, j) in [(0usize, i as isize - 1), (1, i as isize), (2, i as isize + 1)] {
+            if j >= 0 && (j as usize) < n {
+                left[(i, j as usize)] += motion_core::C64::real(-0.5 * 0.01 * a[i][k]);
+            }
+        }
+    }
+    let (lu, _) = motion_core::Lu::factor(&left).unwrap();
+    let mut u = vec![0.0; n];
+    for k in 1..back.u.len() {
+        let mut rhs = motion_core::Mat::zeros(n, 1);
+        for i in 0..n {
+            let mut x = u[i] + 0.5 * 0.01 * a[i][1] * u[i] + if i + 1 == n { 0.01 * a[i][2] } else { 0.0 };
+            if i > 0 {
+                x += 0.5 * 0.01 * a[i][0] * u[i - 1];
+            }
+            if i + 1 < n {
+                x += 0.5 * 0.01 * a[i][2] * u[i + 1];
+            }
+            rhs[(i, 0)] = motion_core::C64::real(x);
+        }
+        let (next, _) = lu.solve(&rhs);
+        u = next.data.iter().map(|c| c.re).collect();
+        for (x, y) in u.iter().zip(&back.u[k]) {
+            assert!((x - y).abs() <= 1e-12 * x.abs().max(1.0), "step {k}: {x} against {y}");
+        }
+    }
+}
+
+#[test]
+fn two_close_bins_below_a_wide_gap_fill_it_with_a_bounded_count() {
+    // The scene that asked 741 683 cells (8.8 TB as a dense factor): two bins 2.8e-4 apart, 211 below the escape.
+    let bin = |e: f64, mu: f64| Bin { energy: e, mu, diffusion: 0.01, d_mu: 0.0, d_diffusion: 0.0, d_power: [0.0; 3], bound: [0.0; 3] };
+    let bins = vec![bin(-211.3647, -0.01), bin(-211.36444, 0.02)];
+    let step = 0.25;
+    let back = backward(&bins, 0.0, 2.0, step).unwrap();
+    // Cells no finer than the distance a step covers: √(2D·Δτ) = √(2·0.01·0.25).
+    let cell = (2.0 * 0.01 * step as f64).sqrt();
+    assert!(back.nodes.len() <= 2 + (211.36444 / cell).ceil() as usize, "{} nodes", back.nodes.len());
+    assert!(back.u.iter().flatten().all(|&u| (0.0..=1.0).contains(&u)));
+}
+
+#[test]
+fn the_tridiagonal_step_is_the_dense_one_to_round_off() {
+    // I − ½Δτ𝒜 solved by elimination against the dense LU on a small process.
+    let bins = process(12, 0.0);
+    let back = backward(&bins, 1.0, 1.0, 0.01).unwrap();
+    let n = back.nodes.len();
+    let (mu, dd): (Vec<f64>, Vec<f64>) = (bins.iter().map(|b| b.mu).collect(), bins.iter().map(|b| b.diffusion).collect());
+    let mut left = motion_core::Mat::identity(n);
+    let mut a = vec![[0.0f64; 3]; n];
+    for i in 0..n {
+        let (d1, d2) = (upwind(&back.nodes, 1.0, i, mu[i]), second(&back.nodes, 1.0, i));
+        a[i] = [0, 1, 2].map(|k| mu[i] * d1[k] + dd[i] * d2[k]);
+        for (k, j) in [(0usize, i as isize - 1), (1, i as isize), (2, i as isize + 1)] {
+            if j >= 0 && (j as usize) < n {
+                left[(i, j as usize)] += motion_core::C64::real(-0.5 * 0.01 * a[i][k]);
+            }
+        }
+    }
+    let (lu, _) = motion_core::Lu::factor(&left).unwrap();
+    let mut u = vec![0.0; n];
+    for k in 1..back.u.len() {
+        let mut rhs = motion_core::Mat::zeros(n, 1);
+        for i in 0..n {
+            let mut x = u[i] + 0.5 * 0.01 * a[i][1] * u[i] + if i + 1 == n { 0.01 * a[i][2] } else { 0.0 };
+            if i > 0 {
+                x += 0.5 * 0.01 * a[i][0] * u[i - 1];
+            }
+            if i + 1 < n {
+                x += 0.5 * 0.01 * a[i][2] * u[i + 1];
+            }
+            rhs[(i, 0)] = motion_core::C64::real(x);
+        }
+        let (next, _) = lu.solve(&rhs);
+        u = next.data.iter().map(|c| c.re).collect();
+        for (x, y) in u.iter().zip(&back.u[k]) {
+            assert!((x - y).abs() <= 1e-12 * x.abs().max(1.0), "step {k}: {x} against {y}");
+        }
+    }
+}

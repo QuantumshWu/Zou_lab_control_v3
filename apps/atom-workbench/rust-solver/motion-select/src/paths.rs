@@ -202,7 +202,7 @@ struct PathModel {
     /// Per node made: its slow set's size (none on the whole sector) and whether it separated; V's ρ_lab per node;
     /// the landings read at the marked nodes.
     slow_at: BTreeMap<usize, (Option<usize>, bool)>,
-    rho_at: BTreeMap<usize, Mat>,
+    rho_at: BTreeMap<usize, std::sync::Arc<Mat>>,
     landed: Vec<Landed>,
 }
 
@@ -779,7 +779,7 @@ fn finish(paths: &Paths, path: &Path, model: &Model, pw: &mut PathWalk) -> Resul
         coarse,
         work,
         slow_at: s.separated.iter().map(|(&i, &sep)| (i, (s.slow_k.get(&i).copied().flatten(), sep))).collect(),
-        rho_at: s.reads[V].iter().map(|(i, r)| (*i, r.rho.clone())).collect(),
+        rho_at: s.reads[V].iter().filter_map(|(i, r)| Some((*i, r.rho.clone()?))).collect(),
         landed: s.landed.clone(),
     };
     for (wi, &win) in paths.windows.iter().enumerate() {

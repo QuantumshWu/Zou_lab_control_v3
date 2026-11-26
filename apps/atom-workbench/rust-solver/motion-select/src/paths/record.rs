@@ -49,9 +49,8 @@ fn places(site: &Site) -> Vec<usize> {
 
 /// The record at a site of the value variant's reading (module text); its U and T filled in by the scan. Work: the
 /// covectors', the sources' and the scene's, counted.
-pub(crate) fn record(site: &Site, read: &Read, model: &Model) -> (Record, Work) {
+pub(crate) fn record(site: &Site, read: &Read, rho: &Mat, model: &Model) -> (Record, Work) {
     let mut work = Work::default();
-    let rho = &read.rho;
     let n = rho.rows;
     let z = match &site.kind {
         Kind::Slow(s) => Some(s.lift(V, 0.0, &mut work)),

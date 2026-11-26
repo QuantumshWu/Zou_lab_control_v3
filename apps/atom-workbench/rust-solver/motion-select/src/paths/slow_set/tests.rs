@@ -40,7 +40,7 @@ fn scanned(rows: &[f64], v: &[f64], v2: &[f64]) -> (crate::paths::Paths, crate::
     use crate::paths::site::{V, V2, VARIANTS};
     let path = crate::paths::Path { walk: 0, group: 0, lost: false, late: false, weight: 1.0, start: 0.0, nodes: vec![(0.0, [0.0; 3], [0.0; 3]), (1.0, [0.0; 3], [0.0; 3])], ground: Vec::new(), history: Vec::new(), lost_at: None };
     let paths = crate::paths::Paths { set: crate::paths::PathSet { paths: vec![path.clone()] }, spacing: 1.0, length: 1.0, windows: vec![(0.0, 1.0)], window_ids: vec![0], run: 1.0, late: None, substeps: 1, step: 0.05, memory: 0.0 };
-    let read = |t: f64, r: &[f64]| Read { t, rows: r.to_vec(), force: [0.0; 3], diffusion: [0.0; 3], rho: motion_core::Mat::zeros(1, 1), populations: [0.0; motion_atom::GROUND], trace: 1.0, rate: 0.0, round: 0.0 };
+    let read = |t: f64, r: &[f64]| Read { t, rows: r.to_vec(), force: [0.0; 3], diffusion: [0.0; 3], rho: None, populations: [0.0; motion_atom::GROUND], trace: 1.0, rate: 0.0, round: 0.0 };
     let mut reads: [Vec<(usize, Read)>; VARIANTS] = Default::default();
     for (variant, out) in reads.iter_mut().enumerate() {
         let r = if variant == V { v } else if variant == V2 { v2 } else { rows };
