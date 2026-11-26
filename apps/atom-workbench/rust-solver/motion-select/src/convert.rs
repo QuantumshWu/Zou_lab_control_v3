@@ -50,39 +50,72 @@ use motion_core::Work;
 use motion_stats::{jackknife, Quantity};
 use motion_step::{Outcome, Trajectory};
 
-/// The pilot model's trajectories' course (V3's `Course`, select.rs l.1379–1460): per output its kinetic temperature
-/// per lab axis (µK), the held trajectories' velocity variance k_BT_a = m·Var v_a, none where fewer than two are held.
-/// The selection's course is the scout's, the recheck's the pilot's (spec 17 §6).
+/// The pilot model's trajectories' course (V3's `Course`, select.rs l.1379–1460): per output and lab axis the kinetic
+/// temperature (µK) over T's window there -- the readings' own windows (`motion_step::Reading::windows`, ∫κ and ∫κ²
+/// over the window; the reading's instant where it has none) --, k_BT_a = m·Var v_a over the held trajectories and
+/// the window, and the window's half width; none where fewer than two are held. The selection's course is the
+/// scout's, the recheck's the pilot's (spec 17 §6).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Course {
     pub times: Vec<f64>,
     pub temperature: Vec<Option<[f64; 3]>>,
+    /// Per output and axis T's window's half width (µs), nought where no reading has a window there.
+    pub halves: Vec<[f64; 3]>,
 }
 
 impl Course {
     /// The course of `runs` at the output times (each run's readings in the outputs' order). Work: negligible.
     pub(crate) fn of(runs: &[(Trajectory, Outcome)], times: &[f64], hbar_over_mass: f64) -> Course {
-        let temperature = (0..times.len())
-            .map(|k| {
-                let v: Vec<[f64; 3]> = runs.iter().filter_map(|(_, o)| o.readings.get(k).filter(|r| r.held).map(|r| r.kappa.map(|x| hbar_over_mass * x))).collect();
-                if v.len() < 2 || hbar_over_mass <= 0.0 {
-                    return None;
-                }
-                let n = v.len() as f64;
-                Some([0, 1, 2].map(|a| {
-                    let m = v.iter().map(|x| x[a]).sum::<f64>() / n;
-                    v.iter().map(|x| (x[a] - m).powi(2)).sum::<f64>() / n / (hbar_over_mass * KT_PER_UK)
-                }))
-            })
-            .collect();
-        Course { times: times.to_vec(), temperature }
+        let (mut temperature, mut halves) = (Vec::with_capacity(times.len()), Vec::with_capacity(times.len()));
+        for k in 0..times.len() {
+            let held: Vec<&motion_step::Reading> = runs.iter().filter_map(|(_, o)| o.readings.get(k).filter(|r| r.held)).collect();
+            let mut t = [0.0; 3];
+            let mut half = [0.0; 3];
+            for a in 0..3 {
+                // Per trajectory its window's mean κ and κ² (its instant's where it has no window).
+                let moments: Vec<(f64, f64, f64)> = held
+                    .iter()
+                    .map(|r| match &r.windows[a] {
+                        Some(w) if w.one > 0.0 => (w.kappa / w.one, w.kappa2 / w.one, 0.5 * w.one),
+                        _ => (r.kappa[a], r.kappa[a] * r.kappa[a], 0.0),
+                    })
+                    .collect();
+                let n = moments.len() as f64;
+                let (m1, m2) = (moments.iter().map(|x| x.0).sum::<f64>() / n, moments.iter().map(|x| x.1).sum::<f64>() / n);
+                t[a] = hbar_over_mass * (m2 - m1 * m1).max(0.0) / KT_PER_UK;
+                half[a] = moments.iter().map(|x| x.2).sum::<f64>() / n;
+            }
+            temperature.push((held.len() >= 2 && hbar_over_mass > 0.0).then_some(t));
+            halves.push(half);
+        }
+        Course { times: times.to_vec(), temperature, halves }
     }
 
-    /// The temperature's slope on axis a at output k (µK/µs): the central difference of the neighbours read, one-sided
-    /// at an end (V3's `Course::slope`, select.rs l.1453–1470); nought of fewer than two.
+    /// T's slope on axis a at output k (µK/µs), V3's (`Course::temperature_slope`, select.rs l.1430–1451): across T's
+    /// window there, the line through T at t − h and t + h (each linear between the outputs read, the window cut at
+    /// the run's ends) -- the slope of neighbours closer than the window is its noise's --; the neighbours' central
+    /// difference where the window has no width (one-sided at an end, select.rs l.1453–1470); nought of fewer than two.
     pub(crate) fn slope(&self, k: usize, a: usize) -> f64 {
         let value = |i: usize| self.temperature.get(i).copied().flatten().map(|x| x[a]);
         let n = self.times.len();
+        let h = self.halves.get(k).map_or(0.0, |x| x[a]);
+        if h > 0.0 && n >= 2 {
+            let at = |t: f64| -> Option<f64> {
+                let b = self.times.iter().position(|&x| x >= t)?;
+                if b == 0 {
+                    return value(0);
+                }
+                let (va, vb) = (value(b - 1)?, value(b)?);
+                Some(va + (t - self.times[b - 1]) / (self.times[b] - self.times[b - 1]) * (vb - va))
+            };
+            let t = self.times[k];
+            let (lo, hi) = ((t - h).max(0.0), (t + h).min(self.times[n - 1]));
+            if let (Some(x), Some(y)) = (at(lo), at(hi)) {
+                if hi > lo {
+                    return (y - x) / (hi - lo);
+                }
+            }
+        }
         let lo = (0..k).rev().find(|&i| value(i).is_some()).or_else(|| value(k).map(|_| k));
         let hi = (k + 1..n).find(|&i| value(i).is_some()).or_else(|| value(k).map(|_| k));
         match (lo, hi) {

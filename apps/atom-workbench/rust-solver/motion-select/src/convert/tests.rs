@@ -23,9 +23,21 @@ fn second_order_of_an_integral_reading_reads_its_slope() {
 #[test]
 fn the_courses_slope_is_the_central_difference_of_the_neighbours_read() {
     // V3's `Course::slope`: central where both neighbours are read, one-sided at an end and over a gap.
-    let course = Course { times: vec![0.0, 1.0, 2.0, 4.0], temperature: vec![Some([1.0; 3]), Some([3.0; 3]), None, Some([11.0; 3])] };
+    let course = Course { times: vec![0.0, 1.0, 2.0, 4.0], temperature: vec![Some([1.0; 3]), Some([3.0; 3]), None, Some([11.0; 3])], halves: vec![[0.0; 3]; 4] };
     assert_eq!(course.slope(1, 0), (11.0 - 1.0) / 4.0, "over the unread output");
     assert_eq!(course.slope(0, 0), 2.0, "one-sided at the start");
     assert_eq!(course.slope(3, 2), (11.0 - 3.0) / 3.0, "one-sided at the end");
+}
+
+#[test]
+fn the_courses_slope_spans_ts_window_where_it_has_one() {
+    // V3's `temperature_slope`: T on a line 2 + 0.5t read at the outputs; a window of half width 1.5 at t = 3 reads
+    // the line's slope through t = 1.5 and 4.5, whatever the noise at t = 3 itself.
+    let times: Vec<f64> = (0..6).map(|k| k as f64).collect();
+    let temperature = times.iter().map(|&t| Some([2.0 + 0.5 * t + if t == 3.0 { 7.0 } else { 0.0 }; 3])).collect();
+    let mut halves = vec![[0.0; 3]; 6];
+    halves[3] = [1.5; 3];
+    let course = Course { times, temperature, halves };
+    assert!((course.slope(3, 1) - 0.5).abs() < 1e-12, "{}", course.slope(3, 1));
 }
 
