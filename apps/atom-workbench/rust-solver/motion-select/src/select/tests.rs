@@ -277,6 +277,25 @@ mod on_a_scene {
     }
 
     #[test]
+    fn each_path_windows_record_carries_its_own_window() {
+        // The conversions pair the reference's and a candidate's records by (path, window): every record of a path
+        // and model carries the place of its window in `Paths::windows`, one record a window.
+        let (reference, g) = models(SCENE, RUN);
+        let runs = runs(&g);
+        let replays = Replays { model: &g };
+        let paths = crate::select::draw(&runs, &g, &replays, WALKS, RUN, RUN, 0.0, 0.0).unwrap();
+        assert!(paths.windows.len() >= 2, "more than one window to tell them apart");
+        let (accounts, _) = paths::run(&paths, &[&reference, &g]).unwrap();
+        for p in 0..paths.set.paths.len() {
+            for m in 0..2 {
+                let held: Vec<usize> = accounts.walks.iter().filter(|w| w.path == p && w.model == m).map(|w| w.window).collect();
+                assert!(held.windows(2).all(|x| x[0] < x[1]) && held.iter().all(|&w| w < paths.windows.len()), "path {p} model {m}: {held:?}");
+            }
+        }
+        assert!(accounts.walks.iter().any(|w| w.window > 0), "the later windows are their own");
+    }
+
+    #[test]
     fn the_selection_and_its_recheck_run_on_the_scenes_real_walks() {
         let (reference, g) = models(SCENE, RUN);
         let mut s = scouted(&g, runs(&g));

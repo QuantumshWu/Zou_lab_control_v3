@@ -719,7 +719,7 @@ fn finish(paths: &Paths, path: &Path, model: &Model, pw: &mut PathWalk) -> Resul
         rho_at: s.reads[V].iter().map(|(i, r)| (*i, r.rho.clone())).collect(),
         landed: s.landed.clone(),
     };
-    for &win in &paths.windows {
+    for (wi, &win) in paths.windows.iter().enumerate() {
         let rows: Option<Vec<Vec<f64>>> = [N, A, V].iter().map(|&v| window_rows(&s.reads[v], win)).collect();
         let a1 = rows.as_ref().map_or(0.0, |z| row_gap(&z[1], &z[0]));
         pm.rows.push(rows.map(|z| [z[0].clone(), z[1].clone(), z[2].clone()]));
@@ -735,7 +735,9 @@ fn finish(paths: &Paths, path: &Path, model: &Model, pw: &mut PathWalk) -> Resul
         let d = inner.iter().map(|c| c.d).fold(0.0, f64::max);
         let solve = inner.iter().map(|c| c.solve).fold(0.0, f64::max);
         pm.e_fold.push(if c_hat < 1.0 { d * grown + solve * a1 } else { f64::INFINITY });
-        let mut ww = WalkWindow::default();
+        // The window's own place in `Paths::windows`: the conversions pair the reference's and a candidate's records
+        // window by window by it (spec 17 §2).
+        let mut ww = WalkWindow { window: wi, ..WalkWindow::default() };
         let mut count = 0.0;
         for (k, (i, r)) in s.records.iter().enumerate() {
             if !inside(r.t, win) {
