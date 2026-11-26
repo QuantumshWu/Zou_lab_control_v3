@@ -12,8 +12,10 @@
 //!   `MOST_STEPS` steps; still unstable there, the request is refused with its message.
 //! - **What runs**: the first trajectory of each of the first `SCOUT_GROUPS` = 11 groups, in pairs at τ₀ and 2τ₀ -- the
 //!   same trajectory, the same jumps' draws, the same Brownian path; 11 groups match the pilot's 88 trajectories
-//!   【R2 §2.3】. The pair reads the step error per look (the pilot's same function, `pilot::pair`) and the work per µs
-//!   w_µs(τ₀), w_µs(2τ₀).
+//!   【R2 §2.3】. Both read at every analysis candidate (`Runner::candidates`), the run level's states kept (the
+//!   selection's paths), the companion's not. The pair reads the step error per look (the pilot's same function,
+//!   `pilot::pair`), and τ*_G is the pilot's first rung from it (`pilot::first_rung`); the work per µs w_µs(τ₀),
+//!   w_µs(2τ₀).
 //! - **`Scouted`**: the trajectories with stored states (the selection's paths and walks), the τ/2τ readings and the
 //!   G step τ*_G they predict (taken onto the ladder), w_µs, every trajectory's loss time. Its `runs` hold the scout's
 //!   trajectories first (as many as `companions`, at τ₀), then the top-up's (at τ*_G, single stratum).
@@ -28,8 +30,8 @@ use crate::messages::{Outbox, Stage};
 use crate::product::{interim, Accounting};
 use crate::result::Assembly;
 use crate::observe::{time_run, Schedule};
-use crate::pilot::{pair, predicted};
-use crate::runs::Runner;
+use crate::pilot::{first_rung, pair};
+use crate::runs::{Ask, Runner};
 use crate::setup::Setup;
 use motion_core::units::{GROUP, MOST_STEPS};
 use motion_core::Work;
@@ -164,16 +166,17 @@ pub(crate) fn scout(runner: &Runner, model: &Model, ladder: &Ladder, outbox: &mu
     let accounting = Accounting { model, choice: None, settled: None };
     let mut progress = Progress::default();
     let mut runs = Vec::new();
-    let mut work = runner.run_chunked(model, &numbers, tau, &[], &mut runs, &mut |done| {
+    let candidates = runner.candidates();
+    let mut work = runner.run_chunked(model, &numbers, tau, Ask { points: &candidates, states: true }, &mut runs, &mut |done| {
         interim(runner, &accounting, &assembly, done, tau, &mut progress, outbox)
     });
-    let (companions, w) = runner.run(model, &numbers, 2.0 * tau);
+    let (companions, w) = runner.run(model, &numbers, 2.0 * tau, Ask { points: &candidates, states: false });
     work += w;
     let companions: Vec<Outcome> = companions.into_iter().map(|(_, o)| o).collect();
     let paired: Vec<(Trajectory, Outcome)> = runs.iter().map(|(t, _)| t.clone()).zip(companions.iter().cloned()).collect();
-    let read = pair(&runner.setup.initial(), runner.setup.hbar_over_mass, runner.schedule, &runs, &paired, None);
+    let (read, _) = pair(runner.setup.hbar_over_mass, runner.schedule, &candidates, &runs, &paired, None);
     work += read.work;
-    let tau_star = ladder.rungs[ladder.onto(predicted(tau, &read.reads)).unwrap_or(rung)];
+    let tau_star = ladder.rungs[first_rung(ladder, tau, &read.reads)];
     let loss_times = runs.iter().map(|(_, o)| loss_time(o)).collect();
     let work_per_us = (work_per_us(&runs), work_per_us(&paired));
     // The walked nodes of the scout's trajectories, reduced in their numbers' order (`18_solve.md` §2): the tables'
@@ -198,7 +201,9 @@ impl TopUp for ScoutTopUp<'_> {
     /// reproducible. Work: the trajectories'.
     fn top_up(&mut self, scouted: &mut Scouted, n: usize) -> Result<Work, String> {
         let numbers = top_up_numbers(self.done, n);
-        let (runs, work) = self.runner.run(self.model, &numbers, scouted.tau_star);
+        // Read and kept as the scout's own (the selection's paths; with P = G, the pilot's trajectories).
+        let candidates = self.runner.candidates();
+        let (runs, work) = self.runner.run(self.model, &numbers, scouted.tau_star, Ask { points: &candidates, states: true });
         self.done += n;
         scouted.loss_times.extend(runs.iter().map(|(_, o)| loss_time(o)));
         scouted.runs.extend(runs);

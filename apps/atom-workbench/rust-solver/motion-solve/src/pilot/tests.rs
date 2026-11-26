@@ -8,42 +8,67 @@ fn schedule() -> Schedule {
     Schedule::new(&[0.0, 1.0], &trap, 1e-3)
 }
 
-/// Four groups' first trajectories held at t = 1 with row 0 at `row0`.
+/// Four groups of two trajectories, held and read at t = 0.5 and 1 (the outputs' 1 and the candidate 0.5) with row 0
+/// at `row0` and κ by the group.
 fn runs(row0: f64, end: f64) -> Vec<(Trajectory, Outcome)> {
-    (0..4u64)
-        .map(|g| {
+    (0..8u64)
+        .map(|n| {
             let mut rows = vec![0.0; 32];
             rows[0] = row0;
             rows[1] = 1.0 - row0;
-            (trajectory(8 * g, end), outcome(Fate::Held, vec![reading(1.0, true, rows, [0.1, 0.2, 0.3])], 10.0, 0, 0.0))
+            let kappa = [0.1 * (n / 2) as f64, 0.2, 0.3];
+            let readings = [0.5, 1.0].iter().map(|&t| reading(t, true, rows.clone(), kappa)).collect();
+            (trajectory(4 * n, end), outcome(Fate::Held, readings, 10.0, 0, 0.0))
         })
         .collect()
 }
 
+/// The pair's read on a window (AUDIT2_FINAL D7, the old engine's `between`): equal levels read zero, every look
+/// within; a shift δ in row 0 at every time and in every group reads its mean square (δ/3)²/ε² over STEP_SHARE² with
+/// no spread, within or clearly beyond by its size; the ledger's c is the window's far end at the output.
 #[test]
-fn pair_reads_the_level_error_against_its_share_of_the_target() {
+fn pair_reads_the_mean_square_of_the_level_error_on_its_windows() {
     let s = schedule();
-    let initial = {
-        let mut v = vec![0.0; 32];
-        v[0] = 1.0;
-        v
-    };
-    // Equal levels: no step error, every look within.
-    let same = pair(&initial, 1e-3, &s, &runs(0.5, s.end), &runs(0.5, s.end), None);
+    let candidates = [0.5, 1.0];
+    let (same, observed) = pair(1e-3, &s, &candidates, &runs(0.5, s.end), &runs(0.5, s.end), None);
+    assert_eq!(same.times, vec![0.5, 1.0]);
+    assert_eq!(observed.len(), 2);
     assert!(!same.reads.is_empty());
     for (l, r) in same.looks.iter().zip(&same.reads) {
+        assert_eq!(l.window, [0.5, 1.0]);
         assert!(r.x == 0.0 && r.se == 0.0, "{:?} {r:?}", l.quantity);
     }
     assert_eq!(same.verdict(), Verdict::Within);
-    // A shift δ in row 0: e = δ/(1 − 2²), read relative to (STEP_SHARE·ε)².
     for (delta, verdict) in [(0.03, Verdict::Within), (0.3, Verdict::Beyond)] {
-        let read = pair(&initial, 1e-3, &s, &runs(0.5 + delta, s.end), &runs(0.5, s.end), None);
+        let (read, _) = pair(1e-3, &s, &candidates, &runs(0.5 + delta, s.end), &runs(0.5, s.end), None);
         let i = read.looks.iter().position(|l| l.quantity == Quantity::Row(0)).unwrap();
-        let expected = (delta / 3.0).powi(2) / (STEP_SHARE * POPULATION_TARGET).powi(2);
+        let expected = (delta / 3.0 / POPULATION_TARGET).powi(2) / (STEP_SHARE * STEP_SHARE);
         assert!((read.reads[i].x - expected).abs() < 1e-9 * expected, "{} vs {expected}", read.reads[i].x);
         assert_eq!(read.verdict(), verdict);
-        assert!((read.step_error(i) - delta / 3.0).abs() < 1e-9);
+        assert!((read.share_at(1.0, Quantity::Row(0)).unwrap() * POPULATION_TARGET - delta / 3.0).abs() < 1e-9);
+        assert_eq!(read.share_at(0.2, Quantity::Row(0)), read.share_at(0.5, Quantity::Row(0)), "before the first time: the first window");
     }
+}
+
+/// The verdict (the old engine's `screen` and `within`): within by every estimate, however wide its spread; beyond by
+/// one near end above its bound at the family's tail; else unclear; nothing read is unclear.
+#[test]
+fn the_step_verdict_is_within_by_the_estimates_and_beyond_by_the_family() {
+    let r = |x: f64, se: f64| Read { x, se, nu: 10.0 };
+    assert_eq!(step_verdict(&[r(0.9, 5.0), r(0.1, 0.1)]), Verdict::Within);
+    assert_eq!(step_verdict(&[r(1.2, 5.0), r(0.1, 0.1)]), Verdict::Unclear);
+    assert_eq!(step_verdict(&[r(30.0, 1.0), r(0.1, 0.1)]), Verdict::Beyond);
+    assert_eq!(step_verdict(&[]), Verdict::Unclear);
+}
+
+/// The first rung (AUDIT2_FINAL D8): predicted where the scout reads clearly, the ladder's first where it does not.
+#[test]
+fn the_first_rung_is_predicted_only_from_a_clear_read() {
+    let ladder = Ladder { length: 8.0, rungs: vec![1.0, 0.5, 0.25, 0.125], stable: vec![true; 4], first: 0 };
+    let r = |x: f64, se: f64| Read { x, se, nu: 10.0 };
+    assert_eq!(first_rung(&ladder, 1.0, &[r(16.0, 0.1)]), 1, "beyond: τ* = 0.5");
+    assert_eq!(first_rung(&ladder, 1.0, &[r(0.5, 0.1)]), 0, "within: the first");
+    assert_eq!(first_rung(&ladder, 1.0, &[r(256.0, 1000.0)]), 0, "unclear: the first, not the prediction 0.25");
 }
 
 #[test]

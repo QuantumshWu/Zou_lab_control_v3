@@ -247,7 +247,7 @@ fn stages() {
     let probe: Vec<u64> = (1_000_000..1_000_032).collect();
     for (name, model) in [("point fold (before the purchase)", &g), ("tables (after)", &bought)] {
         let m = mark();
-        let (runs, _) = runner.run(model, &probe, scouted.tau);
+        let (runs, _) = runner.run(model, &probe, scouted.tau, crate::runs::Ask { points: &[], states: true });
         let (wall, cpu) = since(m);
         let steps: u64 = runs.iter().map(|(_, o)| o.steps).sum();
         println!("step probe, {name}: τ {} µs, {}; wall {wall:.2} s, CPU {cpu:.2} s, CPU {:.1} µs a step", scouted.tau, steps_line(&runs), cpu * 1e6 / steps as f64);
@@ -255,7 +255,7 @@ fn stages() {
     // The tables at the pilot's first τ (the scout's over 4 for PGC3D), 16 fresh trajectories.
     let quarter: Vec<u64> = (2_000_000..2_000_016).collect();
     let m = mark();
-    let (runs, _) = runner.run(&bought, &quarter, scouted.tau / 4.0);
+    let (runs, _) = runner.run(&bought, &quarter, scouted.tau / 4.0, crate::runs::Ask { points: &[], states: true });
     let (wall, cpu) = since(m);
     let steps: u64 = runs.iter().map(|(_, o)| o.steps).sum();
     println!("step probe, tables at τ/4 = {} µs: {}; checkpoints {}; wall {wall:.2} s, CPU {cpu:.2} s, CPU {:.1} µs a step", scouted.tau / 4.0, steps_line(&runs), runs[0].1.checkpoints.len(), cpu * 1e6 / steps as f64);
@@ -265,7 +265,7 @@ fn stages() {
     bare.spacing = schedule.end;
     let bare_runner = Runner::new(&setup, &bare, SEED, 2.0 * ladder.rungs[ladder.first]);
     let m = mark();
-    let (runs, _) = bare_runner.run(&bought, &quarter, scouted.tau / 4.0);
+    let (runs, _) = bare_runner.run(&bought, &quarter, scouted.tau / 4.0, crate::runs::Ask { points: &[], states: true });
     let (wall, cpu) = since(m);
     let steps: u64 = runs.iter().map(|(_, o)| o.steps).sum();
     println!("step probe, tables at τ/4 without checkpoints: {}; checkpoints {}; wall {wall:.2} s, CPU {cpu:.2} s, CPU {:.1} µs a step", steps_line(&runs), runs[0].1.checkpoints.len(), cpu * 1e6 / steps as f64);
@@ -279,7 +279,7 @@ fn stages() {
         let tau = std::env::var("ZLC_TAU").ok().and_then(|x| x.parse().ok()).unwrap_or(scouted.tau / 4.0);
         let m = mark();
         let numbers: Vec<u64> = (0..(scout::SCOUT_GROUPS * motion_core::units::GROUP) as u64).collect();
-        let (runs, _) = runner.run(&bought, &numbers, tau);
+        let (runs, _) = runner.run(&bought, &numbers, tau, crate::runs::Ask { points: &[], states: true });
         let (wall, cpu) = since(m);
         println!("given pilot level: τ {tau} µs; {}; wall {wall:.2} s, CPU {cpu:.2} s", steps_line(&runs));
         let outputs = request.times_us.len();

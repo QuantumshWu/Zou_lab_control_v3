@@ -3,7 +3,7 @@
 //! - Whole groups in batches at the settled τ, one level, every trajectory to the run's end; the pilot's run-level
 //!   trajectories are the first groups.
 //! - After each batch: read at the analysis and output times (the new runs read the analysis times as they run,
-//!   `Runner::run_at`; the pilot's come from its analysis); the stop by `15_stats.md` §6 (`Ledger::stop`).
+//!   `Runner::run` with the analysis times asked; the pilot's come from its read); the stop by `15_stats.md` §6 (`Ledger::stop`).
 //! - **A batch's size**: the trajectories each look needs, n·(S/√(ε² − A² − c²))², at most doubling the total a batch;
 //!   on the shown quantities no fewer than the unseen share gives (`pilot::unseen_count`). Where the needs are met and
 //!   the evidence still undecided, one group.
@@ -15,7 +15,7 @@ use crate::messages::{Outbox, Stage};
 use crate::observe::{observation_at, outputs, photon_k2, reading_at, Schedule};
 use crate::pilot::{unseen_count, Settled};
 use crate::result::{assemble, Assembly};
-use crate::runs::{numbers_of_groups, Runner};
+use crate::runs::{numbers_of_groups, Ask, Runner};
 use crate::checkpoint::Progress;
 use motion_core::units::{GROUP, MOST_TRAJECTORIES};
 use motion_core::Work;
@@ -294,7 +294,8 @@ pub(crate) fn product(
         let numbers = numbers_of_groups(next_group, next_group + size / GROUP);
         next_group += size / GROUP;
         let start = runs.len();
-        work += runner.run_chunked(model, &numbers, tau, &settled.analysis, &mut runs, &mut |done| {
+        // Read at the analysis times; no state of a product trajectory is read later.
+        work += runner.run_chunked(model, &numbers, tau, Ask { points: &settled.analysis, states: false }, &mut runs, &mut |done| {
             interim(runner, &accounting, assembly, done, tau, &mut progress, outbox)
         });
         for (i, &t) in settled.analysis.iter().enumerate() {
