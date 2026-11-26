@@ -125,8 +125,11 @@ try {
         }
         # The machine every 2 s: the effective clock and the cores the other processes took.
         if (((Get-Date) - $sampled).TotalSeconds -ge 2) {
-            $c = (Get-Counter '\Processor Information(_Total)\% Processor Performance' -ErrorAction SilentlyContinue).CounterSamples
-            if ($c) { $clock += $c[0].CookedValue }
+            # A sample the counter cannot give (it throws on a bad read) is a sample not taken; the run goes on.
+            try {
+                $c = (Get-Counter '\Processor Information(_Total)\% Processor Performance' -ErrorAction Stop).CounterSamples
+                if ($c) { $clock += $c[0].CookedValue }
+            } catch { }
             $now = Get-Date; $span = ($now - $sampled).TotalSeconds; $sampled = $now
             $sum = 0.0; $next = @{}
             foreach ($p in Get-Process) {
