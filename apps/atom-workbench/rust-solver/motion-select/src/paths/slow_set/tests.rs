@@ -49,6 +49,7 @@ fn scanned(rows: &[f64], v: &[f64], v2: &[f64]) -> (crate::paths::Paths, crate::
     let s = Scanned {
         reads,
         records: Vec::new(),
+        maps: Default::default(),
         checks: Vec::new(),
         landed: Vec::new(),
         entries: Default::default(),

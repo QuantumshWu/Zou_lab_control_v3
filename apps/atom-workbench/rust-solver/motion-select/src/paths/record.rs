@@ -20,15 +20,72 @@ use motion_core::units::KT_PER_UK;
 use motion_core::{Mat, Vec3, Work, C64, COMPLEX};
 use motion_model::Model;
 
+/// A record's map in its path's block (`Maps`): where its entries start, and its shape.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MapAt {
+    start: usize,
+    rows: usize,
+    cols: usize,
+}
+
+/// One path's records' maps (U_in, U_out, T) in one block, written in turn as the scan makes them: the path's maps
+/// let go at once, not some tens of thousands of k × k blocks one by one (PGC3D's selection: 8.1 s of its 8.3 s
+/// of freeing at its end were these blocks, 21 000 a model). What a record no longer holds stays in the block
+/// until the path is let go.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Maps {
+    data: Vec<C64>,
+}
+
+impl Maps {
+    /// `m` written at the block's end; where it stands.
+    pub(crate) fn put(&mut self, m: &Mat) -> MapAt {
+        let start = self.data.len();
+        self.data.extend_from_slice(&m.data);
+        MapAt { start, rows: m.rows, cols: m.cols }
+    }
+    /// The map at `at` into `out` (shaped on its own buffer).
+    fn read_into(&self, at: MapAt, out: &mut Mat) {
+        out.rows = at.rows;
+        out.cols = at.cols;
+        out.data.clear();
+        out.data.extend_from_slice(&self.data[at.start..at.start + at.rows * at.cols]);
+    }
+    /// `other`'s maps written after this block's; how far they moved (the offset to add to their `MapAt`s).
+    pub(crate) fn append(&mut self, other: Maps) -> usize {
+        let shift = self.data.len();
+        self.data.extend_from_slice(&other.data);
+        shift
+    }
+}
+
+impl MapAt {
+    /// The map moved by `shift` (`Maps::append`).
+    pub(crate) fn moved(self, shift: usize) -> MapAt {
+        MapAt { start: self.start + shift, ..self }
+    }
+}
+
+impl Record {
+    /// The record with its maps moved by `shift` (`Maps::append`).
+    pub(crate) fn moved(mut self, shift: usize) -> Record {
+        for m in [&mut self.u_in, &mut self.u_out, &mut self.hand] {
+            *m = m.map(|a| a.moved(shift));
+        }
+        self
+    }
+}
+
 /// One visited node's record (module text).
 #[derive(Clone, Debug)]
 pub(crate) struct Record {
     pub t: f64,
-    /// From the boundary before the node to it, and from it to the boundary after (none at the path's ends).
-    pub u_in: Option<Mat>,
-    pub u_out: Option<Mat>,
-    /// The hand-over to the next node.
-    pub hand: Option<Mat>,
+    /// From the boundary before the node to it, and from it to the boundary after (none at the path's ends), in the
+    /// path's block (`Maps`).
+    pub u_in: Option<MapAt>,
+    pub u_out: Option<MapAt>,
+    /// The hand-over to the next node, in the path's block.
+    pub hand: Option<MapAt>,
     pub force: [Vec<C64>; 3],
     pub source: [Vec<C64>; 3],
     pub energy: f64,
@@ -138,18 +195,34 @@ pub(crate) struct Sweep {
     pub power: Vec<Vec3>,
 }
 
-/// The map from record k's coordinates to record k + 1's: U_in(k + 1)·T_k·U_out(k). Work: two products, counted.
-fn step(a: &Record, b: &Record, work: &mut Work) -> Result<Mat, String> {
-    let (Some(out), Some(hand), Some(inn)) = (&a.u_out, &a.hand, &b.u_in) else { return Err("a record without its maps".into()) };
-    let (m1, w1) = Mat::mul(hand, out);
-    let (m2, w2) = Mat::mul(inn, &m1);
-    *work += w1 + w2;
-    Ok(m2)
+/// The caller's buffers of a step's map (`step`): the three maps read from the block, the half and the map.
+#[derive(Default)]
+struct StepBuffers {
+    out: Mat,
+    hand: Mat,
+    inn: Mat,
+    half: Mat,
+    map: Mat,
 }
 
-/// The two backward sweeps per axis over consecutive records (module text). Work: the maps' and the sweeps',
-/// counted.
-pub(crate) fn sweep(records: &[Record], hbar_over_mass: f64) -> Result<(Sweep, Work), String> {
+/// The map from record k's coordinates to record k + 1's, U_in(k + 1)·T_k·U_out(k), into `b.map` (T_k·U_out(k) into
+/// `b.half` on the way), the three maps read from the path's block `maps`: on the caller's buffers. Precondition:
+/// both records hold their maps (`sweep` checks, and counts the two products' work in the records' order, as the
+/// maps once made first did).
+fn step(a: &Record, b: &Record, maps: &Maps, buf: &mut StepBuffers) {
+    let (Some(out), Some(hand), Some(inn)) = (a.u_out, a.hand, b.u_in) else { unreachable!("checked by sweep") };
+    maps.read_into(out, &mut buf.out);
+    maps.read_into(hand, &mut buf.hand);
+    maps.read_into(inn, &mut buf.inn);
+    Mat::mul_into(&buf.hand, &buf.out, &mut buf.half);
+    Mat::mul_into(&buf.inn, &buf.half, &mut buf.map);
+}
+
+/// The two backward sweeps per axis over consecutive records (module text), read where they stand (no copy). Each
+/// step's map made where the sweep reaches it, on two buffers (it is read there alone). Work: the maps' and the
+/// sweeps', counted.
+pub(crate) fn sweep<R: std::borrow::Borrow<Record>>(records: &[R], maps: &Maps, hbar_over_mass: f64) -> Result<(Sweep, Work), String> {
+    let records: Vec<&Record> = records.iter().map(|r| r.borrow()).collect();
     let mut work = Work::default();
     let hm = hbar_over_mass;
     let m = records.len();
@@ -161,10 +234,14 @@ pub(crate) fn sweep(records: &[Record], hbar_over_mass: f64) -> Result<(Sweep, W
             0.5 * (hi - lo)
         })
         .collect();
-    let mut maps = Vec::with_capacity(m.saturating_sub(1));
+    // Every record but the last holds its maps (a missing one refused before any sweep), the two products' work
+    // as `Mat::mul` counts it (n·k·m `COMPLEX` each), in the records' order.
     for k in 0..m.saturating_sub(1) {
-        maps.push(step(&records[k], &records[k + 1], &mut work)?);
+        let (a, b) = (records[k], records[k + 1]);
+        let (Some(out), Some(hand), Some(inn)) = (a.u_out, a.hand, b.u_in) else { return Err("a record without its maps".into()) };
+        work += Work((hand.rows * hand.cols * out.cols) as f64 * COMPLEX) + Work((inn.rows * inn.cols * out.cols) as f64 * COMPLEX);
     }
+    let mut buf = StepBuffers::default();
     let mut phi = vec![[[[1.0, 0.0], [0.0, 1.0]]; 3]; m];
     for k in 1..m {
         for a in 0..3 {
@@ -185,7 +262,8 @@ pub(crate) fn sweep(records: &[Record], hbar_over_mass: f64) -> Result<(Sweep, W
         let dim = r.source[0].len();
         let later = match (&z, k + 1 < m) {
             (Some(z), true) => {
-                let (p, w) = Mat::mul(z, &maps[k]);
+                step(records[k], records[k + 1], maps, &mut buf);
+                let (p, w) = Mat::mul(z, &buf.map);
                 work += w;
                 p
             }

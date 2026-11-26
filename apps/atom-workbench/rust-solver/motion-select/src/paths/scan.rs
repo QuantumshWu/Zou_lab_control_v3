@@ -16,7 +16,7 @@
 
 use super::hand::{full, matrix, Transfer};
 use super::read::{reading, rows_of, Read};
-use super::record::{record, Record};
+use super::record::{record, Maps, Record};
 use super::site::{order_of, stride, substeps, Kind, Making, Site, A, N, V, VARIANTS};
 use motion_model::riccati::Rates;
 use motion_model::NodeRef;
@@ -34,7 +34,7 @@ use std::collections::BTreeMap;
 pub(crate) enum Begin {
     Scout(Vec<C64>),
     Entry([(usize, Vec<C64>); VARIANTS]),
-    Resume { stations: [Station; VARIANTS], start: usize, record: Option<(usize, Record)> },
+    Resume { stations: [Station; VARIANTS], start: usize, record: Option<(usize, Record)>, maps: Maps },
 }
 
 /// A variant's state at a node it stood at (spec §6, §14 "路径末端的态"): the node, the state (s, or d on the whole
@@ -68,8 +68,10 @@ pub(crate) struct Landed {
 pub(crate) struct Scanned {
     /// Per variant its readings, by node.
     pub reads: [Vec<(usize, Read)>; VARIANTS],
-    /// V's records, by node, consecutive.
+    /// V's records, by node, consecutive; their maps in `maps`.
     pub records: Vec<(usize, Record)>,
+    /// The path's block of the records' maps (an extension's: the walk's it goes on from).
+    pub maps: Maps,
     pub checks: Vec<Check>,
     pub landed: Vec<Landed>,
     /// Per window (by its place in the grid, `Paths::window_ids`), per variant the entry (node, lifted state) where
@@ -116,7 +118,7 @@ struct Walker {
 /// no node separates and P cannot grow. Work: every node's, cell's, hand-over's and reading's, counted.
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k: usize, whole: bool, can_grow: bool, base: usize, from: usize, begin: Begin, landing: &[usize], bridge: Option<(usize, bool)>, width: &super::Width) -> Result<Scanned, String> {
+pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k: usize, whole: bool, can_grow: bool, base: usize, from: usize, mut begin: Begin, landing: &[usize], bridge: Option<(usize, bool)>, width: &super::Width) -> Result<Scanned, String> {
     let nodes = &path.nodes;
     let path_end = nodes.len().checked_sub(1).ok_or("a path without nodes")?;
     // The scan's last node: the path's, or the one before a node that failed its check while P can grow.
@@ -141,6 +143,10 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
     let mut out = Scanned {
         reads: Default::default(),
         records: Vec::new(),
+        maps: match &mut begin {
+            Begin::Resume { maps, .. } => std::mem::take(maps),
+            _ => Maps::default(),
+        },
         checks: Vec::new(),
         landed: Vec::new(),
         entries: BTreeMap::new(),
@@ -162,7 +168,7 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
     };
     let mut t_start = nodes[from].0;
     // An extension goes on from its stations as they stood (no entry solved: the same P, the same states).
-    if let Begin::Resume { stations, start, record } = &begin {
+    if let Begin::Resume { stations, start, record, .. } = &begin {
         walkers = Some(stations.iter().map(|s| Walker { at: s.at, x: s.x.clone(), done: false, round: s.round, prev: None }).collect());
         out.start = *start;
         t_start = nodes[*start].0;
@@ -460,7 +466,9 @@ fn advance(sites: &BTreeMap<usize, Site>, out: &mut Scanned, v: usize, a: usize,
         let (x2, w2) = hand.apply(&x1);
         let (x3, w3) = u_in.apply(&x2);
         work += w1 + w2 + w3;
-        if let Some((_, r)) = out.records.last_mut().filter(|(i, _)| *i == a) {
+        if out.records.last().is_some_and(|(i, _)| *i == a) {
+            let (u_out, hand) = (out.maps.put(&u_out), out.maps.put(&hand));
+            let (_, r) = out.records.last_mut().expect("the node's record");
             r.u_out = Some(u_out);
             r.hand = Some(hand);
         }
@@ -512,7 +520,7 @@ fn arrive(out: &mut Scanned, sites: &BTreeMap<usize, Site>, v: usize, i: usize, 
         work += wk;
         if let Some((b, u_in)) = out.pending_in.take() {
             if b == i {
-                rec.u_in = Some(u_in);
+                rec.u_in = Some(out.maps.put(&u_in));
             }
         }
         out.records.push((i, rec));
