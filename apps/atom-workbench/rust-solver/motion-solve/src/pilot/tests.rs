@@ -50,6 +50,25 @@ fn pair_reads_the_mean_square_of_the_level_error_on_its_windows() {
     }
 }
 
+/// The third level counts only where the order is refuted statistically on a look it bears on (the old engine's
+/// `ordered` and `bears`): changes all within the step's share are no reason to read on, whatever their signs (the
+/// three levels here change sign, which a per-time order check reads not asymptotic); a change beyond the share with
+/// the two estimates clearly apart is.
+#[test]
+fn the_third_level_refutes_only_where_the_order_bears() {
+    let s = schedule();
+    let candidates = [0.5, 1.0];
+    let (fine, coarse) = (runs(0.501, s.end), runs(0.5, s.end));
+    let (small, _) = pair(1e-3, &s, &candidates, &fine, &coarse, Some(&runs(0.501, s.end)));
+    assert!(small.not_asymptotic.iter().all(|&b| !b));
+    assert_eq!(small.verdict(), Verdict::Within);
+    let (fine, third) = (runs(0.53, s.end), runs(0.7, s.end));
+    let (large, _) = pair(1e-3, &s, &candidates, &fine, &coarse, Some(&third));
+    let i = large.looks.iter().position(|l| l.quantity == Quantity::Row(0)).unwrap();
+    assert!(large.not_asymptotic[i]);
+    assert_eq!(large.verdict(), Verdict::Unclear);
+}
+
 /// The verdict (the old engine's `screen` and `within`): within by every estimate, however wide its spread; beyond by
 /// one near end above its bound at the family's tail; else unclear; nothing read is unclear.
 #[test]

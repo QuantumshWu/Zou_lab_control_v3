@@ -13,7 +13,8 @@
 //!   D7), e = `richardson`(θ_τ − θ_2τ, 2, `ORDER`) over its target, relative to `STEP_SHARE`².
 //! - **The verdict** (`step_verdict`, the old engine's): beyond where some read is clearly beyond among the family;
 //!   within where every read's estimate is within; else unclear. A third level 4τ, where it has been run, counts only
-//!   where its own level is asymptotic: a look whose three levels `order_check` reads not asymptotic is not within.
+//!   where its own level is asymptotic: a look whose three levels refute the order statistically, on a look the order
+//!   bears on (`refuted`, the old engine's `ordered` and `bears`), is not within.
 //!   Beyond -- the next level; within -- settled; unclear -- by W, more trajectories (the groups doubled, at τ and
 //!   2τ) where that work is less than the next level's pair, else the next level.
 //! - **The step by W ∝ N(τ)·w_µs(τ)**: N = max over the looks of n·(S/√(ε² − A² − c²))², S the look's interval at one look (`need_of`), A the
@@ -41,8 +42,8 @@ use motion_core::Work;
 use motion_model::Model;
 use motion_select::{Choice, Scouted};
 use motion_stats::{
-    analysis_times, estimate, estimate_leaves, jackknife, order_check, richardson, sidak, student_t_quantile, unseen, AnalysisReading, Estimate,
-    Observation, Order, Outputs, Quantity, Read, Verdict,
+    analysis_times, estimate, estimate_leaves, jackknife, richardson, sidak, student_t_quantile, unseen, AnalysisReading, Estimate,
+    Observation, Outputs, Quantity, Read, Verdict,
 };
 use motion_step::{Outcome, Trajectory};
 use std::collections::HashMap;
@@ -199,8 +200,8 @@ struct Levels {
 /// the trapezoid over the window's two times: the groups' own values x_g = g·e − (g − 1)·e_(−g), the mean of their
 /// products two by two (unbiased: no noise floor), its spread the jackknife of the same without each group; zero
 /// where within its own rounding. A read x of that relative to STEP_SHARE², ν the groups less one. `coarsest` the
-/// same trajectories at 4τ where run: a look whose three levels `order_check` reads not asymptotic at a time of its
-/// window is not within. Returns the read and the run level's observations at the analysis times (`[time][run]`).
+/// same trajectories at 4τ where run: a look whose three levels refute the order (`refuted`: the old engine's
+/// statistical test, on the looks the order bears on) is not within. Returns the read and the run level's observations at the analysis times (`[time][run]`).
 /// Work: the estimators'.
 pub(crate) fn pair(
     hbar_over_mass: f64,
@@ -244,73 +245,119 @@ pub(crate) fn pair(
     }
     let times = analysis_times(&readings, schedule.window);
     let at: Vec<usize> = times.iter().map(|t| candidates.iter().position(|c| c == t).expect("an analysis time is a candidate")).collect();
-    let third: Option<Vec<Outputs>> = coarsest.map(|runs| {
+    // The third level at the analysis times, with its leave-outs (the order's reads are of the same estimator).
+    let third: Option<Vec<(Outputs, Vec<Outputs>)>> = coarsest.map(|runs| {
         times
             .iter()
             .map(|&t| {
-                let (o, w) = estimate(t, &observe(runs, t), g, context);
+                let (o, l, w) = estimate_leaves(t, &observe(runs, t), g, context);
                 work += w;
-                o
+                (o, l)
             })
             .collect()
     });
     let rows = levels.first().map_or(0, |l| l.fine.0.rows.len());
     let bound = STEP_SHARE * STEP_SHARE;
+    let lift = 2_f64.powi(ORDER);
     let mut read = PairRead { times: times.clone(), ..PairRead::default() };
+    // Per look its own read, and with a third level the pair above's (uncarried) and the two estimates' difference.
+    let mut orders: Vec<Option<(Read, Read)>> = Vec::new();
     for wi in 1..times.len() {
         let (a, b) = (wi - 1, wi);
         for q in stepped(rows) {
-            // Per time of the window its weight (half the window), the groups' own values and their magnitudes.
-            let (gf, mut whole, mut without, mut weight, mut cancelled, mut read_times) = (g as f64, 0.0, vec![0.0; g], 0.0, 0.0, 0usize);
-            let mut slow = false;
-            for k in [a, b] {
+            let unit = |k: usize| target_of(&levels[at[k]].fine.0, q, halves_at(schedule, times[k]), &scales).filter(|u| *u > 0.0);
+            let level = |x: &Outputs, y: &Outputs| -> Option<f64> { Some(richardson(value_of(x, q)? - value_of(y, q)?, 2.0, ORDER as f64)) };
+            // e₁ of the pair (τ, 2τ); e(2τ) of the pair above (2τ, 4τ), uncarried; e₁ − e(2τ)/2^p, the order's.
+            let own = window_read(&times, [a, b], g, &mut work, &|k: usize, leave: Option<usize>| {
                 let l = &levels[at[k]];
-                let Some(unit) = target_of(&l.fine.0, q, halves_at(schedule, times[k]), &scales).filter(|u| *u > 0.0) else { continue };
-                let e = |f: &Outputs, c: &Outputs| -> Option<f64> { Some(richardson(value_of(f, q)? - value_of(c, q)?, 2.0, ORDER as f64) / unit) };
-                let Some(full) = e(&l.fine.0, &l.coarse.0) else { continue };
-                let Some(leave): Option<Vec<f64>> = l.fine.1.iter().zip(&l.coarse.1).map(|(f, c)| e(f, c)).collect() else { continue };
-                if leave.len() != g {
-                    continue;
-                }
-                let w = 0.5 * (times[b] - times[a]);
-                let own: Vec<f64> = leave.iter().map(|x| gf * full - (gf - 1.0) * x).collect();
-                let magnitude: f64 = leave.iter().map(|x| gf * full.abs() + (gf - 1.0) * x.abs()).sum();
-                let (sum, squares) = own.iter().fold((0.0, 0.0), |(s, q2), x| (s + x, q2 + x * x));
-                whole += w * (sum * sum - squares);
-                for (o, x) in without.iter_mut().zip(&own) {
-                    *o += w * ((sum - x).powi(2) - (squares - x * x));
-                }
-                weight += w;
-                cancelled += w * magnitude * magnitude;
-                read_times += 1;
-                if let Some(third) = &third {
-                    if let (Some(x), Some(y), Some(z)) = (value_of(&l.fine.0, q), value_of(&l.coarse.0, q), value_of(&third[k], q)) {
-                        slow |= order_check(x, y, z) == Order::NotAsymptotic;
-                    }
-                }
-            }
-            if weight == 0.0 || g < 2 {
-                continue;
-            }
-            // An estimate within its own rounding is none: zero, as one whose values are all zero reads.
-            let floor = 3.0 * rounding(g + read_times + 6) * cancelled;
-            let rounded = |x: f64| if x.abs() <= floor { 0.0 } else { x };
-            let value = rounded(whole) / (weight * gf * (gf - 1.0));
-            let se = if g >= 3 {
-                let left: Vec<f64> = without.iter().map(|w| rounded(*w) / (weight * (gf - 1.0) * (gf - 2.0))).collect();
-                jackknife(&left)
-            } else {
-                f64::INFINITY
-            };
-            work += Work((read_times * (4 * g + 20)) as f64);
+                let (f, c) = match leave { None => (&l.fine.0, &l.coarse.0), Some(i) => (&l.fine.1[i], &l.coarse.1[i]) };
+                Some(level(f, c)? / unit(k)?)
+            });
+            let Some(own) = own else { continue };
+            let order = third.as_ref().and_then(|third| {
+                let upper = window_read(&times, [a, b], g, &mut work, &|k: usize, leave: Option<usize>| {
+                    let l = &levels[at[k]];
+                    let (c, cc) = match leave { None => (&l.coarse.0, &third[k].0), Some(i) => (&l.coarse.1[i], &third[k].1[i]) };
+                    Some(level(c, cc)? / unit(k)?)
+                })?;
+                let apart = window_read(&times, [a, b], g, &mut work, &|k: usize, leave: Option<usize>| {
+                    let l = &levels[at[k]];
+                    let (f, c, cc) = match leave { None => (&l.fine.0, &l.coarse.0, &third[k].0), Some(i) => (&l.fine.1[i], &l.coarse.1[i], &third[k].1[i]) };
+                    Some((level(f, c)? - level(c, cc)? / lift) / unit(k)?)
+                })?;
+                Some((upper, apart))
+            });
             read.looks.push(PairLook { window: [times[a], times[b]], quantity: q });
-            read.reads.push(Read { x: value / bound, se: se / bound, nu: (g - 1) as f64 });
-            read.not_asymptotic.push(slow);
+            read.reads.push(Read { x: own.x / bound, se: own.se / bound, nu: own.nu });
+            orders.push(order.map(|(u, d)| (Read { x: u.x / bound, se: u.se / bound, nu: u.nu }, Read { x: d.x / bound, se: d.se / bound, nu: d.nu })));
         }
     }
+    read.not_asymptotic = refuted(&read.reads, &orders);
     read.work = work;
     let observed = times.iter().map(|&t| observe(fine, t)).collect();
     (read, observed)
+}
+
+/// A window's read of the mean square of a per-time value (the old engine's `mean_squares`, estimate.rs l.1500–1545):
+/// `value(k, leave)` the value at the window's time k on all the groups (`leave` none) or without group i; by the
+/// trapezoid over the window's two times, the groups' own values x_g = g·v − (g − 1)·v_(−g), the mean of their products
+/// two by two (unbiased), its spread the jackknife of the same without each group; zero where within its own
+/// rounding. None where no time reads it at every leave-out, or on fewer than two groups. Work: counted into `work`.
+fn window_read(times: &[f64], [a, b]: [usize; 2], g: usize, work: &mut Work, value: &dyn Fn(usize, Option<usize>) -> Option<f64>) -> Option<Read> {
+    let gf = g as f64;
+    let (mut whole, mut without, mut weight, mut cancelled, mut read_times) = (0.0, vec![0.0; g], 0.0, 0.0, 0usize);
+    for k in [a, b] {
+        let Some(full) = value(k, None) else { continue };
+        let Some(leave): Option<Vec<f64>> = (0..g).map(|i| value(k, Some(i))).collect() else { continue };
+        let w = 0.5 * (times[b] - times[a]);
+        let own: Vec<f64> = leave.iter().map(|x| gf * full - (gf - 1.0) * x).collect();
+        let magnitude: f64 = leave.iter().map(|x| gf * full.abs() + (gf - 1.0) * x.abs()).sum();
+        let (sum, squares) = own.iter().fold((0.0, 0.0), |(s, q2), x| (s + x, q2 + x * x));
+        whole += w * (sum * sum - squares);
+        for (o, x) in without.iter_mut().zip(&own) {
+            *o += w * ((sum - x).powi(2) - (squares - x * x));
+        }
+        weight += w;
+        cancelled += w * magnitude * magnitude;
+        read_times += 1;
+    }
+    *work += Work((read_times * (4 * g + 20)) as f64);
+    if weight == 0.0 || g < 2 {
+        return None;
+    }
+    // An estimate within its own rounding is none: zero, as one whose values are all zero reads.
+    let floor = 3.0 * rounding(g + read_times + 6) * cancelled;
+    let rounded = |x: f64| if x.abs() <= floor { 0.0 } else { x };
+    let value = rounded(whole) / (weight * gf * (gf - 1.0));
+    let se = if g >= 3 {
+        let left: Vec<f64> = without.iter().map(|w| rounded(*w) / (weight * (gf - 1.0) * (gf - 2.0))).collect();
+        jackknife(&left)
+    } else {
+        f64::INFINITY
+    };
+    Some(Read { x: value, se, nu: (g - 1) as f64 })
+}
+
+/// Per look whether its three levels refute the order (the old engine's `ordered` and `bears`, estimate.rs
+/// l.1442–1478, solve.rs l.1530–1546; AUDIT2_FINAL): the difference e₁ − e(2τ)/2^p of the rung's two estimates of its
+/// own error read clearly above the estimate itself -- its near end above the own read's far end, both at the Šidák
+/// tail of the looks that read --, on a look the order bears on: some pair's change d = (2^p − 1)·e not within the
+/// step's share at one look's far end (where every change is within it, the rung's error is within it whatever the
+/// order). `orders` per look the pair above's read and the difference's (none without a third level). Reads relative
+/// to the share's square.
+fn refuted(own: &[Read], orders: &[Option<(Read, Read)>]) -> Vec<bool> {
+    let count = orders.iter().filter(|o| o.is_some()).count().max(1);
+    let changes = (2_f64.powi(ORDER) - 1.0).powi(2);
+    // The old engine's ends: the far end max(x, 0) + t·SE, the near end x − t·SE.
+    let far = |r: &Read, looks: usize| r.x.max(0.0) + quantile(r.nu, looks) * r.se;
+    let near = |r: &Read, looks: usize| r.x - quantile(r.nu, looks) * r.se;
+    own.iter()
+        .zip(orders)
+        .map(|(own, order)| match order {
+            Some((upper, apart)) => near(apart, count) > far(own, count) && [own, upper].iter().any(|r| !(changes * far(r, 1) <= 1.0)),
+            None => false,
+        })
+        .collect()
 }
 
 /// τ* from a pair's reads (plan l.418, K:230–233): τ·ρ^{−1/4}, ρ the worst look's estimate of c²/c_allowed² (a read
@@ -467,6 +514,17 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, is_g: bool, ladder: &Ladder,
             let above = order.iter().filter(|&&i| !(read.reads[i].x <= 1.0)).count();
             let shown: Vec<String> = order.iter().take(4).map(|&i| format!("{:?} [{:.1}, {:.1}] x {:.3} se {:.3}", read.looks[i].quantity, read.looks[i].window[0], read.looks[i].window[1], read.reads[i].x, read.reads[i].se)).collect();
             eprintln!("PILOT   {above} looks above their bound; largest: {}", shown.join("; "));
+            // The family's tail against one look's (the old engine's remedy reads one look's ends, `blind`).
+            let m = read.reads.len().max(1);
+            let one_look_near_above = read.reads.iter().filter(|r| r.x - quantile(r.nu, 1) * r.se > 1.0).count();
+            if let Some(&i) = order.first() {
+                let r = &read.reads[i];
+                eprintln!(
+                    "PILOT   m {m}; worst: x {:.3} se {:.3} ν {}; t at the Šidák tail of m {:.3}, near end {:.3}; t at one look {:.3}, near end {:.3}, far end {:.3}; looks whose one-look near end is above the bound {one_look_near_above}; refuted orders {}",
+                    r.x, r.se, r.nu, quantile(r.nu, m), r.x - quantile(r.nu, m) * r.se, quantile(r.nu, 1), r.x - quantile(r.nu, 1) * r.se, r.x.max(0.0) + quantile(r.nu, 1) * r.se,
+                    read.not_asymptotic.iter().filter(|&&b| b).count()
+                );
+            }
         }
         work += read.work;
         let per_us = work_per_us(&fine);
