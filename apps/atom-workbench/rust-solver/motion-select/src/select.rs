@@ -150,6 +150,8 @@ pub(crate) struct Context {
     pub run: f64,
     pub memory: f64,
     /// τ₀, the windows' grid's anchor (spec §9.1).
+    /// The trajectories' step τ₀ the windows are cut by (`strata::grid`).
+    pub step: f64,
     pub anchor: f64,
     /// The targets' floors.
     pub floors: Floors,
@@ -379,9 +381,7 @@ pub fn select(
         work += w;
         memory = m;
     }
-    // The windows' width (4 reading spacings, spec §9.1): L is a whole number of them.
-    let width = 4.0 * strata::spacing(&scouted.runs);
-    let mut length = length_of(memory, run_length, width);
+    let mut length = length_of(memory, run_length);
     // τ₀: the windows' grid is anchored at it (spec §9.1).
     let anchor = if memory.is_finite() { memory } else { 0.0 };
     let mut n = WALKS;
@@ -399,7 +399,7 @@ pub fn select(
         // The start segments first (spec §9.1 先后), at the node spacing and the sub-steps the probe sets once (spec 16
         // §11; the prototype's `spacing`).
         let read_from = if memory.is_finite() { memory } else { 0.0 };
-        let drawn = strata::draw(&scouted.runs, &scout_model, &*walks, n, length, run_length, anchor, read_from)?;
+        let drawn = strata::draw(&scouted.runs, &scout_model, &*walks, n, length, run_length, anchor, read_from, scouted.tau)?;
         if spacing.is_none() {
             let (h, sub, w) = probe_spacing(scouted, &reference, &scout_model, &*walks, &drawn)?;
             work += w;
@@ -439,10 +439,10 @@ pub fn select(
         // The start segments extended where the longest τ_mem asks (spec §6): along their walks, nothing walked
         // again but the old last nodes and the variants' last stretches; the windows' grid as it stood, more after it.
         let mut coarse = false;
-        while length_of(first.memory, run_length, width) > length {
+        while length_of(first.memory, run_length) > length {
             memory = first.memory;
-            length = length_of(memory, run_length, width);
-            paths = noded(&strata::draw(&scouted.runs, &scout_model, &*walks, n, length, run_length, anchor, memory)?)?;
+            length = length_of(memory, run_length);
+            paths = noded(&strata::draw(&scouted.runs, &scout_model, &*walks, n, length, run_length, anchor, memory, scouted.tau)?)?;
             let (r, g) = two(paths::walk_kept_many(&paths, &reference, vec![(&reference, true, Some(ref_kept)), (&scout_model, false, Some(g_kept))]));
             let ((rw, rk, w1), (gw, gk, w2)) = (r?, g?);
             (ref_walk, ref_kept, g_walk, g_kept) = (rw, rk, gw, gk);
@@ -461,12 +461,12 @@ pub fn select(
         }
         // Then the run's ends, once, at the final L (spec §9.1 先后): from each walk's replay at T − L.
         if run_length > 2.0 * length {
-            let late = strata::with_late(&strata::draw(&scouted.runs, &scout_model, &*walks, n, length, run_length, anchor, memory)?, &scouted.runs, &scout_model, &*walks, anchor, memory)?;
+            let late = strata::with_late(&strata::draw(&scouted.runs, &scout_model, &*walks, n, length, run_length, anchor, memory, scouted.tau)?, &scouted.runs, &scout_model, &*walks, anchor, memory)?;
             let late_only = crate::paths::Paths { set: crate::paths::PathSet { paths: late.set.paths.iter().filter(|p| p.late).cloned().collect() }, ..late.clone() };
             let late_noded = noded(&late_only)?;
             paths.set.paths.extend(late_noded.set.paths);
             paths.late = late.late;
-            strata::windows(&mut paths, &scouted.runs, anchor, memory);
+            strata::windows(&mut paths, anchor, memory);
             let (r, g) = two(paths::walk_kept_many(&paths, &reference, vec![(&reference, true, Some(ref_kept)), (&scout_model, false, Some(g_kept))]));
             let ((rw, rk, w1), (gw, gk, w2)) = (r?, g?);
             (ref_walk, ref_kept, g_walk, g_kept) = (rw, rk, gw, gk);
@@ -532,7 +532,7 @@ pub fn select(
                     paths::combine(&paths, &[&reference, &scout_model, &model], vec![ref_walk.clone(), g_walk.clone(), cw])?;
                 *work += w;
                 // Its τ_mem past L/5 (the reference's and G's are within): L grows, this walk kept to extend.
-                if length_of(accounts.memory, run_length, width) > length {
+                if length_of(accounts.memory, run_length) > length {
                     longer.set(Some(longer.get().map_or(accounts.memory, |m| m.max(accounts.memory))));
                     stash.borrow_mut().push((c.p.clone(), paths.spacing, ck));
                     return Err(LONGER.to_string());
@@ -603,7 +603,7 @@ pub fn select(
         // A candidate's τ_mem grew L (spec §6): the round again on the longer paths.
         if let Some(m) = longer.get() {
             memory = m;
-            length = length_of(memory, run_length, width);
+            length = length_of(memory, run_length);
             kept_candidates = stash.take();
             continue;
         }
@@ -668,7 +668,7 @@ pub fn select(
         }
         if let Some(m) = longer.get() {
             memory = m;
-            length = length_of(memory, run_length, width);
+            length = length_of(memory, run_length);
             kept_candidates = stash.take();
             continue;
         }
@@ -780,7 +780,7 @@ pub fn select(
         // P = the complete candidate of least W; none complete, the chain's top (spec §4).
         if let Some(m) = longer.get() {
             memory = m;
-            length = length_of(memory, run_length, width);
+            length = length_of(memory, run_length);
             kept_candidates = stash.take();
             continue;
         }
@@ -792,7 +792,7 @@ pub fn select(
             }
         };
         let e_path = e_path_of(&errs, &looks);
-        let context = Context { reference, chosen: model, atom, times, n, spacing: paths.spacing, substeps: paths.substeps, length, run: run_length, memory, anchor, floors: *floors, looks, e_path };
+        let context = Context { reference, chosen: model, atom, times, n, spacing: paths.spacing, substeps: paths.substeps, length, run: run_length, memory, anchor, step: scouted.tau, floors: *floors, looks, e_path };
         return Ok((Choice { p, accounts: errs, record, failures, context: Some(Arc::new(context)) }, work));
     }
 }
@@ -808,22 +808,21 @@ fn two<T>(mut v: Vec<T>) -> (T, T) {
     (r, g)
 }
 
-/// L of a τ_mem (spec §6, §9.1, the coordinator's ruling of 2026-11-25, round 15 supplement 4): MEMORIES·τ_mem rounded
-/// up to a whole number of windows `width`, at most the run T; T where τ_mem is not finite. Rounded up, the memory is
-/// covered whole; L grows only where the rounded L does.
-fn length_of(memory: f64, run: f64, width: f64) -> f64 {
+/// L of a τ_mem (spec §6, §9.1): MEMORIES·τ_mem, at most the run T, the prototype's L = min(T, 5τ_mem) (the paths' nodes
+/// stand on the walks' own lattice); T where τ_mem is not finite. Not a whole number of windows: the last window is cut
+/// at L (`strata::grid`).
+fn length_of(memory: f64, run: f64) -> f64 {
     if !memory.is_finite() {
         return run;
     }
-    let windows = (5.0 * memory / width).ceil();
-    run.min(windows * width)
+    run.min(5.0 * memory)
 }
 
 /// A candidate's walk stopped by its τ_mem: L grows (spec §6), the round goes again.
 const LONGER: &str = "τ_mem 加长了路径";
 
 /// The paths' node spacing and sub-steps (spec 16 §11; the prototype's `spacing`, impl-s select.rs l.746–774): on the
-/// probe -- the longest walk's first read window [τ_mem, τ_mem + its width] of its start segment, from the walk's
+/// probe -- the longest walk's first window past τ_mem of its start segment, from the walk's
 /// replay there (the coordinator's ruling of 2026-11-25, round 15: the opening's transient before τ_mem is not read,
 /// so it does not set h; what it carries into the read windows each path's own h/2h holds) -- the reference and the
 /// pilot's model advanced at h from the walks' step τ (the sub-steps' length kept as h halves, `halve`)
@@ -834,10 +833,20 @@ const LONGER: &str = "τ_mem 加长了路径";
 fn probe_spacing(scouted: &Scouted, reference: &Model, pilot: &Model, walks: &dyn Walks, paths: &crate::paths::Paths) -> Result<(f64, usize, Work), String> {
     let mut work = Work::default();
     let longest = paths.set.paths.iter().max_by(|a, b| a.nodes.len().cmp(&b.nodes.len())).ok_or("no path to probe on")?;
-    let window = *paths.windows.first().ok_or("no window to probe on")?;
+    // The start segment's first window past the current τ_mem that holds the walk's readings (its opening's transient
+    // does not set h, spec 16 l.407; an octave shorter than the readings' spacing holds none).
+    let starts: Vec<(f64, f64)> = paths.windows.iter().zip(&paths.window_ids).filter(|(_, id)| *id >> 32 == 0).map(|(w, _)| *w).collect();
+    let past: Vec<(f64, f64)> = starts.iter().copied().filter(|w| w.0 >= paths.memory.min(paths.length)).collect();
+    let mut found = None;
+    for &w in past.iter().chain(&starts) {
+        if let Some(one) = strata::stretch(&scouted.runs, pilot, walks, longest.walk, w.0, w.1)? {
+            found = Some((w, one));
+            break;
+        }
+    }
+    let (window, one) = found.ok_or("the probe's walk holds no reading in any window")?;
     let span = (window.1 - window.0).max(f64::MIN_POSITIVE);
-    let one = strata::stretch(&scouted.runs, pilot, walks, longest.walk, window.0, window.1)?.ok_or("the probe's walk holds no reading in its window")?;
-    let probe = crate::paths::Paths { set: crate::paths::PathSet { paths: vec![one] }, spacing: paths.spacing, length: span, windows: vec![window], window_ids: vec![0], run: paths.run, late: None, substeps: 1 };
+    let probe = crate::paths::Paths { set: crate::paths::PathSet { paths: vec![one] }, spacing: paths.spacing, length: span, windows: vec![window], window_ids: vec![0], run: paths.run, late: None, substeps: 1, step: paths.step, memory: 0.0 };
     let step = scouted.tau;
     let mut h = step;
     while 2.0 * h * 8.0 <= span {

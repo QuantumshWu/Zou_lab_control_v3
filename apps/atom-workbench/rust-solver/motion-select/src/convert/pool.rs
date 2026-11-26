@@ -46,7 +46,13 @@ pub(crate) fn samples(accounts: &Accounts, candidate: usize, keep: &dyn Fn(usize
     let hm = accounts.hbar_over_mass;
     let find = |m: usize, p: usize, w: usize| accounts.walks.iter().find(|x| x.model == m && x.path == p && x.window == w);
     let mut out = Vec::new();
-    for r in accounts.walks.iter().filter(|w| w.model == 0 && keep(w.path)) {
+    // The windows from the current τ_mem on in their segment (the prototype's T over the stretches past the memory
+    // time; the opening's transient is the rows' alone).
+    let read = |w: usize| {
+        let origin = if paths.window_ids[w] >> 32 == 1 { paths.late.unwrap_or(0.0) } else { 0.0 };
+        paths.windows[w].0 - origin >= paths.memory.min(paths.length)
+    };
+    for r in accounts.walks.iter().filter(|w| w.model == 0 && keep(w.path) && read(w.window)) {
         let Some(c) = find(candidate, r.path, r.window) else { continue };
         let (w0, w1) = paths.windows[r.window];
         out.push(sample(r, c, paths.set.paths[r.path].weight * (w1 - w0), hm));

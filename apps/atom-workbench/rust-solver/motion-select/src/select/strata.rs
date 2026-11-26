@@ -3,7 +3,7 @@
 //! the other is empty), each weighted by its stratum's share over its walks; each walk's start segment from its first
 //! reading to L and, where T > 2L, its run's end [T − L, T] (`with_late`); nodes at the walk's readings; the windows 4
 //! readings wide (the readings are spaced no more than a quarter of the shortest temperature window, `15_stats.md` §5)
-//! on a grid anchored at τ₀, read from the current τ_mem on (`grid`).
+//! on the prototype's octave grid from each segment's origin, cut by τ₀ and the trajectories' step (`grid`).
 
 use crate::paths::{Path, PathSet, Paths};
 use motion_atom::GROUND;
@@ -36,40 +36,38 @@ pub(crate) fn spacing(runs: &[(Trajectory, Outcome)]) -> f64 {
     runs.iter().find_map(|(_, o)| (o.readings.len() >= 2).then(|| o.readings[1].t - o.readings[0].t)).unwrap_or(1.0)
 }
 
-/// The window grid of one segment (spec §9.1): [origin + τ₀ + j·w, origin + τ₀ + (j + 1)·w], w = 4 reading spacings
-/// `h`, the windows that end by origin + `length` (within half a spacing, the last cut there), those starting at or
-/// past origin + τ (`memory`, the current τ_mem) read; ids `segment`·2³² + j. One window over the segment where none
-/// fits (its id j = 2³² − 1).
-pub(crate) fn grid(origin: f64, anchor: f64, memory: f64, length: f64, h: f64, segment: u64) -> Vec<((f64, f64), u64)> {
-    let width = 4.0 * h;
-    let mut out = Vec::new();
-    let mut j = 0u64;
-    loop {
-        let w0 = anchor.min(length) + width * j as f64;
-        if w0 + width > length + 0.5 * h {
-            break;
-        }
-        if w0 >= memory.min(length) {
-            out.push(((origin + w0, origin + (w0 + width).min(length)), (segment << 32) | j));
-        }
-        j += 1;
+/// The window grid of one segment, the prototype's and V3's (impl-s paths.rs l.2466–2482, V3 paths.rs l.2400–2416): the
+/// windows (0, e₁], (e₁, 2e₁], … doubling up to the segment's length, e₁ the anchor τ₀ halved down to the first at most
+/// four steps `step` (the trajectories' step) -- the start's transient resolved where it changes fastest, the error's
+/// approach to its stationary value in octaves --, the last window cut at the length; from the segment's `origin`, ids
+/// `segment`·2³² + j. Independent of the outputs' spacing. One window over the segment where τ₀ is not positive.
+pub(crate) fn grid(origin: f64, anchor: f64, length: f64, step: f64, segment: u64) -> Vec<((f64, f64), u64)> {
+    if !(anchor > 0.0 && anchor.is_finite() && step > 0.0 && length > 0.0) {
+        return vec![((origin, origin + length), (segment << 32) | u64::from(u32::MAX))];
     }
-    if out.is_empty() {
-        out.push(((origin, origin + length), (segment << 32) | u64::from(u32::MAX)));
+    let mut e = anchor;
+    while e > 4.0 * step {
+        e *= 0.5;
     }
-    out
+    let mut edges = vec![0.0];
+    while e < length {
+        edges.push(e);
+        e *= 2.0;
+    }
+    edges.push(length);
+    edges.windows(2).enumerate().map(|(j, w)| ((origin + w[0], origin + w[1]), (segment << 32) | j as u64)).collect()
 }
 
-/// The paths' windows (spec §9.1): the start segment's grid from the run's origin, the run's end's from T − L where
-/// its paths are walked. `anchor` τ₀, `memory` the current τ_mem.
-pub(crate) fn windows(paths: &mut Paths, runs: &[(Trajectory, Outcome)], anchor: f64, memory: f64) {
-    let h = spacing(runs);
-    let mut all = grid(0.0, anchor, memory, paths.length, h, 0);
+/// The paths' windows: the start segment's grid from the run's origin, the run's end's from T − L where its paths are
+/// walked. `anchor` τ₀, `memory` the current τ_mem (the energy rates' windows from it on, `Paths::memory`).
+pub(crate) fn windows(paths: &mut Paths, anchor: f64, memory: f64) {
+    let mut all = grid(0.0, anchor, paths.length, paths.step, 0);
     if let Some(late) = paths.late {
-        all.extend(grid(late, anchor, memory, paths.length, h, 1));
+        all.extend(grid(late, anchor, paths.length, paths.step, 1));
     }
     paths.windows = all.iter().map(|x| x.0).collect();
     paths.window_ids = all.iter().map(|x| x.1).collect();
+    paths.memory = memory;
 }
 
 /// n start-segment paths of length `length` from the runs on `model` (the model they ran on; its scene and depths give
@@ -86,6 +84,7 @@ pub(crate) fn draw(
     run: f64,
     anchor: f64,
     memory: f64,
+    step: f64,
 ) -> Result<Paths, String> {
     let held: Vec<usize> = (0..runs.len()).filter(|&i| lost_at(&runs[i].1).is_none() && runs[i].1.readings.len() >= 2).collect();
     let lost: Vec<usize> = (0..runs.len()).filter(|&i| lost_at(&runs[i].1).is_some() && runs[i].1.readings.len() >= 2).collect();
@@ -109,8 +108,8 @@ pub(crate) fn draw(
             }
         }
     }
-    let mut paths = Paths { set, spacing: spacing(runs), length, windows: Vec::new(), window_ids: Vec::new(), run, late: None, substeps: 1 };
-    windows(&mut paths, runs, anchor, memory);
+    let mut paths = Paths { set, spacing: spacing(runs), length, windows: Vec::new(), window_ids: Vec::new(), run, late: None, substeps: 1, step, memory };
+    windows(&mut paths, anchor, memory);
     Ok(paths)
 }
 
@@ -131,7 +130,7 @@ pub(crate) fn with_late(paths: &Paths, runs: &[(Trajectory, Outcome)], model: &M
         }
     }
     out.late = Some(from);
-    windows(&mut out, runs, anchor, memory);
+    windows(&mut out, anchor, memory);
     Ok(out)
 }
 

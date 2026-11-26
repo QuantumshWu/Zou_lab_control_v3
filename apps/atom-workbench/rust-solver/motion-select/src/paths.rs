@@ -96,8 +96,8 @@ pub struct Paths {
     pub spacing: f64,
     /// L = min(T, 5τ_mem) (µs).
     pub length: f64,
-    /// The windows (start, end), times on the run (µs): the grid anchored at the first τ_mem τ₀ of each segment,
-    /// the read ones -- from the current τ_mem on (spec §9.1).
+    /// The windows (start, end), times on the run (µs): each segment's octaves from its origin, the first τ₀ halved
+    /// to the first at most four steps `step`, doubling to L (`strata::grid`; the prototype's and V3's).
     pub windows: Vec<(f64, f64)>,
     /// Per window its place in the grid, the segment (0 the start, 1 the run's end) × 2³² + j: the landings' seed
     /// and the entries' key (spec §9.1, §12).
@@ -108,6 +108,11 @@ pub struct Paths {
     pub run: f64,
     /// V's sub-steps a half cell, every model's (spec §9.5; the probe's, `probe`).
     pub substeps: usize,
+    /// The trajectories' step τ₀ (µs) the windows are cut by (the walks' own, the prototype's `step`).
+    pub step: f64,
+    /// The current τ_mem (µs): the windows from it on in their segment are the energy rates' (the loss's and T's
+    /// samples, `convert::pool`; the prototype's T read past the memory time).
+    pub memory: f64,
 }
 
 /// One model's account on the paths (spec §13): the shown rows' A and its parts per window, the paths' weighted

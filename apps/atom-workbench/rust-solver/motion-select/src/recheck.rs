@@ -49,7 +49,7 @@ pub fn recheck(choice: &Choice, pilot_walks: &[(Trajectory, Outcome)], walks: &d
         return Ok((not_done(Judgement::Complete), Work::default()));
     }
     // The start segments and, where T > 2L, the run's ends (spec §9.1), on the selection's windows' grid.
-    let drawn = crate::select::draw(pilot_walks, &ctx.chosen, walks, ctx.n, ctx.length, ctx.run, ctx.anchor, ctx.memory)?;
+    let drawn = crate::select::draw(pilot_walks, &ctx.chosen, walks, ctx.n, ctx.length, ctx.run, ctx.anchor, ctx.memory, ctx.step)?;
     let drawn = crate::select::with_late(&drawn, pilot_walks, &ctx.chosen, walks, ctx.anchor, ctx.memory)?;
     let drawn = crate::select::at_spacing(&drawn, pilot_walks, walks, ctx.spacing, ctx.substeps)?;
     let (accounts, work) = paths::run(&drawn, &[&ctx.reference, &ctx.chosen])?;
