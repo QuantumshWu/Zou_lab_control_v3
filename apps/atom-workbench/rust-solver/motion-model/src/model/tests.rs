@@ -495,6 +495,35 @@ fn model_structure_beats_are_node_slots() {
     assert!(split_seen > 0, "a split model among the scenes");
 }
 
+/// A reading is a bystander (`14_step.md` §9; AUDIT2_flow_measured §9.2): at one point the node made with the lift and
+/// the node made without it carry the same generator, decay, jump elements, channels and deviation bit for bit -- the
+/// lift adds no term to them, it only fills the lift -- on the table road and on the point fold, at points of
+/// different terms, on a scene that splits and one that does not.
+#[test]
+fn model_lift_leaves_the_node_unchanged() {
+    let mut tabled = 0;
+    for name in ["tweezer-beam", "PGC3D"] {
+        let (scene, atom, tweezer) = if name == "PGC3D" { pgc3d() } else { let (s, a, t, _) = setup(name); (s, a, t) };
+        let (mut model, _) = Model::build(scene, atom, tweezer, ground(), None, 100.0, &|_, _| 10.0).expect("the model");
+        model.buy(&walked(2.0, 0.0)).expect("the purchase");
+        tabled += model.tables().is_some() as usize;
+        let lifted = Making { lift: true, probes: crate::node::Probing::NONE };
+        for (r, kappa, t) in [([0.0; 3], [0.0; 3], 0.0), ([0.05, 0.01, -0.02], [1.0, -1.0, 0.5], 0.3), ([0.3, -0.2, 0.4], [6.0, 3.0, -4.0], 1.7)] {
+            let same = |a: &Node, b: &Node, road: &str| {
+                assert!(!b.lift.is_empty() && a.lift.is_empty(), "{name} {road}: the lift only with the lift");
+                assert_eq!(a.elements, b.elements, "{name} {road} at {r:?}, {kappa:?}: the generator");
+                assert_eq!(a.decay, b.decay, "{name} {road}: the decay");
+                assert_eq!((&a.jump, &a.jump_grad), (&b.jump, &b.jump_grad), "{name} {road}: the jump elements");
+                assert_eq!(a.deviation, b.deviation, "{name} {road}: the deviation");
+                assert_eq!(format!("{:?}", a.channels()), format!("{:?}", b.channels()), "{name} {road}: the channels");
+            };
+            same(&model.node(r, kappa, t, Making::default()).unwrap(), &model.node(r, kappa, t, lifted).unwrap(), "node");
+            same(&model.point_node(r, kappa, t, Making::default()).unwrap(), &model.point_node(r, kappa, t, lifted).unwrap(), "point fold");
+        }
+    }
+    assert!(tabled > 0, "a scene with tables");
+}
+
 /// most (spec 13 §3.2, PLAN l.265), read in the pass that writes the node: on the written node before D12 it equals
 /// its definition bit for bit -- per kind the root of the largest |z|² of the values and of the gradients over the generator
 /// cells the tables (their places and conjugate places) and the directs write, over every jump element, over the lift
