@@ -175,13 +175,22 @@ pub(crate) fn groups_of(runs: &[(Trajectory, Outcome)]) -> usize {
 
 /// Every output from the runs (spec intro): one `motion_stats::estimate` per output time. Work: the estimators'.
 pub(crate) fn outputs(setup: &Setup, schedule: &Schedule, runs: &[(Trajectory, Outcome)]) -> (Vec<Outputs>, Work) {
-    let groups = groups_of(runs);
-    let initial = setup.initial();
+    outputs_of(&setup.initial(), schedule, runs)
+}
+
+/// `outputs` on the request's diagonal `initial`. The runs' groups are numbered 0..g in their order for the
+/// estimators -- whatever groups they are (a batch of new groups, a checkpoint's runs so far): `estimate` takes the
+/// groups 0..g. Work: the estimators'.
+pub(crate) fn outputs_of(initial: &[f64], schedule: &Schedule, runs: &[(Trajectory, Outcome)]) -> (Vec<Outputs>, Work) {
+    let mut labels: Vec<usize> = runs.iter().map(|(t, _)| group_of(t.start.trajectory)).collect();
+    labels.sort_unstable();
+    labels.dedup();
+    let rank = |o: Observation| Observation { group: labels.binary_search(&o.group).expect("a run's group"), ..o };
     let mut work = Work::default();
     let mut all = Vec::with_capacity(schedule.times.len());
     for (k, &t) in schedule.times.iter().enumerate() {
-        let observations: Vec<Observation> = runs.iter().map(|run| observation(&initial, schedule, run, k)).collect();
-        let (o, w) = estimate(t, &observations, groups, &schedule.context);
+        let observations: Vec<Observation> = runs.iter().map(|run| rank(observation(initial, schedule, run, k))).collect();
+        let (o, w) = estimate(t, &observations, labels.len(), &schedule.context);
         work += w;
         all.push(o);
     }

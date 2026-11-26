@@ -72,3 +72,26 @@ fn analysis_windows_are_centred_and_cut_at_both_ends() {
     assert_eq!(stops, vec![5.0, 10.0]);
     assert_eq!(reads.windows.len(), s.reads.windows.len() + 3);
 }
+
+/// The outputs of runs whose groups do not start at 0 (the pilot's doubled groups, read at a checkpoint before the
+/// earlier ones are joined): the estimators take them as groups 0..g, the same outputs as the same runs numbered from 0
+/// (judgement AUDIT2_FINAL E6: the count of groups against their numbers).
+#[test]
+fn outputs_of_runs_of_later_groups_are_those_of_the_same_runs_numbered_from_0() {
+    let s = Schedule::new(&[0.0, 1.0], &trap([1.0; 3]), 1e-3);
+    let initial = vec![0.25; 4];
+    let runs = |first: u64| -> Vec<(Trajectory, Outcome)> {
+        (0..4)
+            .map(|i| {
+                let held = i % 3 != 0;
+                let fate = if held { Fate::Held } else { Fate::Lost { t: 0.5 } };
+                let readings = if held { vec![reading(1.0, true, vec![0.1 * i as f64, 0.9], [0.1 * i as f64, 0.2, 0.3])] } else { vec![] };
+                (trajectory(first + 4 * i, s.end), outcome(fate, readings, 0.0, 0, 0.0))
+            })
+            .collect()
+    };
+    let (late, _) = outputs_of(&initial, &s, &runs(8 * 11));
+    let (early, _) = outputs_of(&initial, &s, &runs(0));
+    assert_eq!(late, early);
+    assert!(late[1].loss.se.is_some());
+}
