@@ -66,7 +66,7 @@ impl Schedule {
             if t > 0.0 {
                 for axis in 0..3 {
                     let h = halves[k][axis];
-                    windows.push(Window { at: t, axis, lower: t - h, upper: t + h, origin: t, degree: shape_degree(omega[axis] * h) });
+                    windows.push(Window { at: t, axis, lower: t - h, upper: t + h, degree: shape_degree(omega[axis] * h) });
                 }
             }
         }
@@ -92,7 +92,7 @@ pub(crate) fn analysis_windows(schedule: &Schedule, t: f64) -> Vec<Window> {
     let halves = omega.map(|w| (PI / w).min(t).min(schedule.end - t));
     (0..3)
         .filter(|&a| halves[a] > 0.0)
-        .map(|a| Window { at: t, axis: a, lower: t - halves[a], upper: t + halves[a], origin: t, degree: shape_degree(omega[a] * halves[a]) })
+        .map(|a| Window { at: t, axis: a, lower: t - halves[a], upper: t + halves[a], degree: shape_degree(omega[a] * halves[a]) })
         .collect()
 }
 
@@ -161,7 +161,7 @@ pub(crate) fn reading_at(outcome: &Outcome, t: f64) -> Option<&Reading> {
 fn at_start(initial: &[f64], trajectory: &Trajectory, group: usize) -> Observation {
     let rows = initial.to_vec();
     let kappa = trajectory.start.kappa;
-    let instant = |k: f64| Some(AxisWindow { lower: 0.0, origin: 0.0, one: 1.0, kappa: k, kappa2: k * k, moments: vec![k] });
+    let instant = |k: f64| Some(AxisWindow { lower: 0.0, origin: 0.0, scale: 1.0, one: 1.0, kappa: k, kappa2: k * k, moments: vec![k] });
     Observation { group, status: Status::Held, rows, r: trajectory.start.r, kappa, windows: [instant(kappa[0]), instant(kappa[1]), instant(kappa[2])] }
 }
 

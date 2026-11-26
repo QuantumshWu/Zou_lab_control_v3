@@ -20,7 +20,7 @@ fn schedule_windows_end_and_spacing() {
     assert_eq!(s.stops, times[1..].to_vec());
     assert_eq!(s.reads.windows.len(), 30);
     let full = s.reads.windows.iter().find(|w| w.at == 10.0 && w.axis == 0).unwrap();
-    assert_eq!((full.lower, full.upper, full.origin, full.degree), (10.0 - PI / 2.0, 10.0 + PI / 2.0, 10.0, shape_degree(PI)));
+    assert_eq!((full.lower, full.upper, full.degree), (10.0 - PI / 2.0, 10.0 + PI / 2.0, shape_degree(PI)));
     assert_eq!(full.degree, 13);
 }
 
@@ -60,7 +60,7 @@ fn analysis_windows_are_centred_and_cut_at_both_ends() {
     let w = analysis_windows(&s, 5.0);
     assert_eq!(w.len(), 3);
     for x in &w {
-        assert_eq!((x.origin, x.at), (5.0, 5.0));
+        assert_eq!(x.at, 5.0);
         assert!((x.upper - 5.0 - (5.0 - x.lower)).abs() < 1e-12);
         assert!(x.upper <= s.end);
     }

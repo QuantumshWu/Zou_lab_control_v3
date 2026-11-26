@@ -82,6 +82,7 @@ fn linear(group: usize, alpha: f64, beta: f64) -> Observation {
     let window = AxisWindow {
         lower: 0.0,
         origin: 0.0,
+        scale: 1.0,
         one: 2.0,
         kappa: 2.0 * alpha,
         kappa2: 2.0 * alpha * alpha + 2.0 * beta * beta / 3.0,

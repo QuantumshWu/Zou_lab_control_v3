@@ -24,7 +24,7 @@ fn trajectory() -> Trajectory {
 }
 
 fn windows() -> Reads {
-    Reads { windows: vec![Window { at: 1.0, axis: 0, lower: 0.5, upper: 1.5, origin: 1.0, degree: 3 }] }
+    Reads { windows: vec![Window { at: 1.0, axis: 0, lower: 0.5, upper: 1.5, degree: 3 }] }
 }
 
 #[test]
@@ -35,41 +35,41 @@ fn two_runs_are_bit_for_bit_the_same() {
     assert_eq!(a.readings.len(), 3);
 }
 
+/// A reading is a bystander (`14_step.md` §9; AUDIT2_flow_measured §9.2): the same trajectory read at more times, with
+/// more windows, is the same trajectory bit for bit -- its states, jumps, deviation, walked nodes, fate, and its readings
+/// and windows at the times both read (the windows are the running sums' differences, the same whatever else the table
+/// holds) -- on point folds and on tables.
 #[test]
-fn readings_are_bystanders_and_replays_are_bit_equal() {
-    // 14 §9: a reading step makes its middle node with the lift (and may take a term more), so a trajectory is the
-    // same bit for bit up to its first reading step; a replay takes the reading step as the run did, bit for bit.
-    let model = model("tweezer-beam");
-    let reads = windows();
-    let with = trajectory().run(&model, 0.1, &[1.0, 2.0], &reads);
-    let without = trajectory().run(&model, 0.1, &[2.0], &reads);
-    let before = |o: &Outcome| o.checkpoints.iter().filter(|c| c.t() < 1.0 - 1e-9).map(|c| c.state.clone()).collect::<Vec<_>>();
-    assert!(!before(&with).is_empty());
-    assert_eq!(before(&with), before(&without));
-    let at = with.readings.iter().find(|r| r.t == 1.0).unwrap();
-    let checkpoint = with.checkpoints.iter().filter(|c| c.t() < 1.0).last().unwrap();
-    let (replayed, _) = trajectory().replay(&model, 0.1, checkpoint, 1.0, &reads);
-    assert_eq!((replayed.rows.clone(), replayed.r, replayed.kappa), (at.rows.clone(), at.r, at.kappa));
-}
-
-#[test]
-fn a_replay_on_an_appended_table_keeps_the_old_windows_and_sums_the_new() {
-    let model = model("tweezer-beam");
-    let (tau, stops) = (0.1, [0.35, 1.0, 2.0]);
-    let reads = windows();
-    let original = trajectory().run(&model, tau, &stops, &reads);
-    // Appended after the run's table: a window of the reading at 1.0 on axis 1, starting after the checkpoint used.
-    let checkpoint = original.checkpoints.iter().filter(|c| c.t() < 0.6).last().unwrap();
-    let mut appended = reads.clone();
-    appended.windows.push(Window { at: 1.0, axis: 1, lower: 0.6 + 1e-9, upper: 1.4, origin: 1.0, degree: 2 });
-    let (replayed, _) = trajectory().replay(&model, tau, checkpoint, 1.0, &appended);
-    let at = original.readings.iter().find(|r| r.t == 1.0).unwrap();
-    assert_eq!(replayed.windows[0], at.windows[0], "the original window bit for bit");
-    assert_eq!((replayed.rows.clone(), replayed.r, replayed.kappa), (at.rows.clone(), at.r, at.kappa));
-    let direct = trajectory().run(&model, tau, &stops, &appended);
-    let direct_at = direct.readings.iter().find(|r| r.t == 1.0).unwrap();
-    assert!(replayed.windows[1].is_some());
-    assert_eq!(replayed.windows[1], direct_at.windows[1], "the appended window as a direct run sums it");
+fn the_readings_change_no_trajectory() {
+    let request = native("PGC3D_1ms.json");
+    let atom = Arc::new(Atom::of(&request).unwrap().0);
+    let scene = Arc::new(Scene::of(&request, &atom).unwrap().0);
+    let tweezer = Arc::new(Tweezer::of(scene.clone(), atom.clone()).unwrap().0);
+    let (mut model, _) = Model::build(scene, atom, tweezer, Retained { states: (0..GROUND).collect() }, None, 30.0, &|_, _| 0.0).unwrap();
+    let tau = 0.4741346189956611;
+    let end = 40.0 * tau;
+    let trajectory = Trajectory { start: Start { trajectory: 3, state: 4, r: [0.05, 0.0, 0.0], kappa: [1.0, -1.0, 0.5] }, seed: 1, lattice: 2.0 * tau, end, spacing: 4.0 * tau };
+    let few = [5.0, 10.0, end];
+    let mut many: Vec<f64> = (1..80).map(|m| m as f64 * 0.25).filter(|&t| t < end).chain(few).collect();
+    many.sort_by(f64::total_cmp);
+    many.dedup();
+    let table = |at: &[f64]| Reads { windows: at.iter().flat_map(|&t| (0..3).map(move |axis| Window { at: t, axis, lower: (t - 2.0).max(0.0), upper: (t + 2.0).min(end), degree: 5 })).collect() };
+    for tabled in [false, true] {
+        if tabled {
+            let first = trajectory.run(&model, tau, &[end], &Reads::default());
+            model.buy(&first.walked).unwrap();
+        }
+        let a = trajectory.run(&model, tau, &few, &table(&few));
+        let b = trajectory.run(&model, tau, &many, &table(&many));
+        assert!(a.jumps > 0, "jumps to read through");
+        let states = |o: &Outcome| o.checkpoints.iter().map(|c| c.state.clone()).collect::<Vec<_>>();
+        assert_eq!(states(&a), states(&b), "tabled {tabled}: the states on the lattice");
+        assert_eq!((a.jumps, a.photon_k2, a.deviation, a.fast_account, &a.walked, &a.fate, a.steps), (b.jumps, b.photon_k2, b.deviation, b.fast_account, &b.walked, &b.fate, b.steps));
+        for r in &a.readings {
+            let other = b.readings.iter().find(|x| x.t == r.t).expect("read at both");
+            assert_eq!(r, other, "tabled {tabled}: the reading at {}", r.t);
+        }
+    }
 }
 
 #[test]
@@ -281,21 +281,16 @@ fn the_walked_range_sums_every_node_s_momentum() {
     assert!(k2.iter().all(|k| k.is_finite() && *k >= 0.0) && k2.iter().sum::<f64>() > 0.0);
 }
 
+/// A trajectory none reads the states of (its spacing past its end) stores its start alone; one whose states are read
+/// stores the lattice, and its states are the same either way (`Trajectory::spacing`; AUDIT2_FINAL E11).
 #[test]
-fn a_checkpoint_with_open_windows_resumes_on_an_empty_table() {
-    // A window open across the checkpoint at 0.8 (spacing 0.5: every fourth step of 0.1): resumed with the table and with none, the state at a
-    // later time is the same, bit for bit; the empty table reads nothing and does not fail.
+fn a_trajectory_without_readers_stores_its_start_alone() {
     let model = model("tweezer-beam");
-    let reads = Reads { windows: vec![Window { at: 1.0, axis: 0, lower: 0.3, upper: 1.5, origin: 1.0, degree: 3 }] };
-    let outcome = trajectory().run(&model, 0.1, &[1.0, 2.0], &reads);
-    let checkpoint = outcome.checkpoints.iter().find(|c| (c.t() - 0.8).abs() < 1e-9).expect("a checkpoint at 0.8");
-    assert!(!checkpoint.open.is_empty());
-    let (with, _) = trajectory().replay_run(&model, checkpoint, 1.2, 1.2, &reads);
-    let (without, _) = trajectory().replay_run(&model, checkpoint, 1.2, 1.2, &Reads::default());
-    assert_eq!(with.state, without.state);
-    let (state, _) = trajectory().state_at(&model, &outcome, 1.2).unwrap();
-    // 1.2 is a step end: state_at hands the step's end state, the resumed run's.
-    assert_eq!(state, without.state);
+    let kept = trajectory().run(&model, 0.1, &[1.0, 2.0], &windows());
+    let bare = Trajectory { spacing: f64::INFINITY, ..trajectory() }.run(&model, 0.1, &[1.0, 2.0], &windows());
+    assert_eq!(bare.checkpoints.len(), 1);
+    assert!(kept.checkpoints.len() > 1);
+    assert_eq!((&bare.readings, bare.deviation, bare.jumps), (&kept.readings, kept.deviation, kept.jumps));
 }
 
 #[test]
@@ -433,5 +428,41 @@ fn the_second_moment_on_the_state_is_the_probes_one() {
         }
         eprintln!("second moment: largest relative difference {largest:.2e} (scale {scale:.3e})");
         assert!(largest <= 1e-12, "{largest}");
+    }
+}
+
+/// A window's values are the running sums' differences (`windows.rs`): the same window read on a table whose grid is
+/// coarser (a longer window on the axis beside it, so another origin and scale) gives the same integrals -- ∫1, ∫κ, ∫κ²
+/// to the bit (no grid in them), and its moments, taken to the window's own centre and half width, to the round-off.
+#[test]
+fn a_window_is_the_same_whatever_grid_its_sums_are_kept_on() {
+    let model = model("tweezer-beam");
+    let w = Window { at: 1.0, axis: 0, lower: 0.5, upper: 1.5, degree: 6 };
+    let alone = trajectory().run(&model, 0.1, &[1.0, 2.0], &Reads { windows: vec![w.clone()] });
+    let wide = Window { at: 2.0, axis: 0, lower: 0.2, upper: 2.0, degree: 6 };
+    let beside = trajectory().run(&model, 0.1, &[1.0, 2.0], &Reads { windows: vec![w.clone(), wide] });
+    let (a, b) = (alone.readings[0].windows[0].clone().unwrap(), beside.readings[0].windows[0].clone().unwrap());
+    assert_eq!((a.one, a.kappa, a.kappa2), (b.one, b.kappa, b.kappa2));
+    assert!(a.scale != b.scale, "two grids");
+    // ∫κ·((t − c)/h)^j dt from ∫κ·((t − o)/s)^k dt: (t − c)/h = (s/h)·y + (o − c)/h.
+    let centred = |x: &motion_stats::AxisWindow| -> Vec<f64> {
+        let (c, h) = (0.5 * (w.lower + w.upper), 0.5 * (w.upper - w.lower));
+        let (alpha, beta) = (x.scale / h, (x.origin - c) / h);
+        (0..x.moments.len())
+            .map(|j| {
+                let mut binomial = 1.0;
+                let mut sum = 0.0;
+                for k in 0..=j {
+                    sum += binomial * alpha.powi(k as i32) * beta.powi((j - k) as i32) * x.moments[k];
+                    binomial *= (j - k) as f64 / (k + 1) as f64;
+                }
+                sum
+            })
+            .collect()
+    };
+    let (ca, cb) = (centred(&a), centred(&b));
+    let scale = ca.iter().map(|x| x.abs()).fold(0.0, f64::max);
+    for (x, y) in ca.iter().zip(&cb) {
+        assert!((x - y).abs() <= 1e-12 * scale, "{ca:?} against {cb:?}");
     }
 }

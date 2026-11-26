@@ -38,22 +38,24 @@ pub enum Status {
     Uncounted,
 }
 
-/// One axis's temperature window as one trajectory's window table gives it (spec §2.1): the window's values, the
-/// integrals of 1, κ and κ² over it and of κ times the powers of the time about the window's origin, to the degree p
-/// (`shape_degree`). The estimators take the window's Legendre coefficients from them.
+/// One axis's temperature window as one trajectory's window table gives it (spec §1, §2.1): the window's values, the
+/// integrals of 1, κ and κ² over it and of κ times the powers of y = (t − o)/s, o the origin and s the scale its
+/// running sums are kept about, to the degree p (`shape_degree`). The estimators take the window's Legendre
+/// coefficients from them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AxisWindow {
     /// The window's lower end (µs), after the cut at t = 0.
     pub lower: f64,
-    /// The origin o of the time powers (µs).
+    /// The origin o and the scale s (µs) of the powers' time y = (t − o)/s.
     pub origin: f64,
+    pub scale: f64,
     /// ∫1 dt over the window (µs): its length 2h.
     pub one: f64,
     /// ∫κ dt (µs/µm).
     pub kappa: f64,
     /// ∫κ² dt (µs/µm²).
     pub kappa2: f64,
-    /// ∫κ·(t − o)^j dt, j = 0..=p (µs^{j+1}/µm).
+    /// ∫κ·y^j dt, j = 0..=p (µs/µm).
     pub moments: Vec<f64>,
 }
 
@@ -190,12 +192,12 @@ struct Sums {
 }
 
 /// A window's Legendre coefficients c_ℓ = (1/2h)∫κ·P_ℓ((t − c)/h) dt, ℓ = 0..=p, from its values (spec §2.1): with
-/// y = t − o, P_ℓ((t − c)/h) = P_ℓ(αy + β), α = 1/h, β = (o − c)/h, its coefficients T_ℓj in y by Bonnet's
+/// y = (t − o)/s, P_ℓ((t − c)/h) = P_ℓ(αy + β), α = s/h, β = (o − c)/h, its coefficients T_ℓj in y by Bonnet's
 /// recurrence P_{ℓ+1} = ((2ℓ + 1)(αy + β)P_ℓ − ℓP_{ℓ−1})/(ℓ + 1), so c_ℓ = Σ_j T_ℓj·M_j/2h. With its work.
 fn legendre(w: &AxisWindow) -> (Vec<f64>, f64) {
     let p = w.moments.len().saturating_sub(1);
     let h = 0.5 * w.one;
-    let (alpha, beta) = (1.0 / h, (w.origin - (w.lower + h)) / h);
+    let (alpha, beta) = (w.scale / h, (w.origin - (w.lower + h)) / h);
     let mut c = Vec::with_capacity(p + 1);
     let (mut before, mut now) = (vec![0.0; p + 2], vec![0.0; p + 2]);
     now[0] = 1.0;
