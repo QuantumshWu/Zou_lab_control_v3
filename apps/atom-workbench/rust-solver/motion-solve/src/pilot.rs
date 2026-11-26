@@ -15,8 +15,10 @@
 //!   within where every read's estimate is within; else unclear. A third level 4τ, where it has been run, counts only
 //!   where its own level is asymptotic: a look whose three levels refute the order statistically, on a look the order
 //!   bears on (`refuted`, the old engine's `ordered` and `bears`), is not within.
-//!   Beyond -- the next level; within -- settled; unclear -- by W, more trajectories (the groups doubled, at τ and
-//!   2τ) where that work is less than the next level's pair, else the next level.
+//!   Beyond -- the next level; within -- settled; unclear -- the next level where some look's estimate lies clearly
+//!   above its bound at one look (`unseeing`, the old engine's remedy: no pairs bring that look within), else by W,
+//!   more trajectories (the groups doubled, at τ and 2τ) where that work is less than the next level's pair, else the
+//!   next level.
 //! - **The step by W ∝ N(τ)·w_µs(τ)**: N = max over the looks of n·(S/√(ε² − A² − c²))², S the look's interval at one look (`need_of`), A the
 //!   selection's model error with its strict part, c the far end of the step error; a look with A² + c² ≥ ε² is not
 //!   chased and sets no N; never below the unseen share's count on the shown quantities. w_µs read from the pilot's
@@ -132,6 +134,42 @@ pub(crate) fn step_verdict(reads: &[Read]) -> Verdict {
         Verdict::Within
     } else {
         Verdict::Unclear
+    }
+}
+
+/// What an unclear level does next (`step_verdict` unclear).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Course {
+    /// More pairs: the groups doubled at τ and 2τ.
+    Double,
+    /// The next level down.
+    Below,
+    /// Neither: the ladder's foot and no room to double.
+    End,
+}
+
+/// Whether some look's estimate lies clearly above its bound by itself (the old engine's `blind` and `asks`,
+/// solve.rs l.1568–1594, its `Verdict::Unseeing` remedy l.3892–3897): its near end x − t·SE at one look at or above
+/// the bound 1. Pairs make that look's far end fall towards its near end and no lower, so no number of them brings
+/// it within and the level cannot settle; leaving it is the safe side -- the next level only costs time, it books no
+/// less error -- so this is a choice of cost on each look's own interval, not a claim on the family (the family's
+/// Šidák tail stays the verdict's, `step_verdict`).
+pub(crate) fn unseeing(reads: &[Read]) -> bool {
+    reads.iter().any(|r| r.x - quantile(r.nu, 1) * r.se >= 1.0)
+}
+
+/// The course of an unclear level (spec intro): the next level where some look is `unseeing`; else more pairs where
+/// room is left to double them and their work `more` is less than the next level's pair `finer` (or there is no next
+/// level); else the next level; else the end.
+pub(crate) fn unclear_course(reads: &[Read], doubled: bool, more: f64, finer: f64, below: bool) -> Course {
+    if below && unseeing(reads) {
+        Course::Below
+    } else if doubled && (more < finer || !below) {
+        Course::Double
+    } else if below {
+        Course::Below
+    } else {
+        Course::End
     }
 }
 
@@ -539,12 +577,10 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, is_g: bool, ladder: &Ladder,
                 let doubled = (2 * groups * motion_core::units::GROUP) as u64 <= MOST_TRAJECTORIES;
                 let more = n as f64 * (per_us + work_per_us(&coarse)) * schedule.end;
                 let finer = n as f64 * 2.0 * per_us * schedule.end;
-                if doubled && (more < finer || next.is_none()) {
-                    groups *= 2;
-                } else if let Some(next) = next {
-                    rung = next;
-                } else {
-                    break;
+                match unclear_course(&read.reads, doubled, more, finer, next.is_some()) {
+                    Course::Double => groups *= 2,
+                    Course::Below => rung = next.expect("a rung below"),
+                    Course::End => break,
                 }
             }
             Verdict::Within => {
