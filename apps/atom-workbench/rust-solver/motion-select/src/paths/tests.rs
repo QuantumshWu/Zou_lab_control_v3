@@ -352,10 +352,10 @@ mod site_memory {
             let dense_landing = |j: &lab::Jump| {
                 let v = j.dense(None);
                 let (lr, _) = Mat::mul(&v, &rho);
-                let rate = lab::trace_adjoint(&v, &lr, &mut Work::default());
+                let rate = trace_adjoint(&v, &lr, &mut Work::default());
                 let kicks = [0, 1, 2].map(|i| {
                     let (gr, _) = Mat::mul(&j.dense(Some(i)), &rho);
-                    lab::trace_adjoint(&v, &gr, &mut Work::default())
+                    trace_adjoint(&v, &gr, &mut Work::default())
                 });
                 let (lrl, _) = Mat::mul(&lr, &v.adjoint());
                 (lr, lrl, rate, kicks)
@@ -441,7 +441,7 @@ fn the_jumps_products_on_their_nonzeros_are_the_dense_ones() {
             assert!(same(&got, &Mat::mul(&d, &rho).0), "M·ρ");
             let mut w = Work::default();
             let t = j.trace_adjoint(which, &rho, &mut w);
-            assert_eq!(t, lab::trace_adjoint(&d, &rho, &mut Work::default()), "tr(M†ρ)");
+            assert_eq!(t, trace_adjoint(&d, &rho, &mut Work::default()), "tr(M†ρ)");
             let t = j.trace_with(which, &rho, &mut w);
             let want = (0..n).fold(C64::ZERO, |s, i| (0..n).fold(s, |s, k| s.mul_add(d[(i, k)], rho[(k, i)])));
             assert_eq!(t, want, "tr(Mρ)");
@@ -480,3 +480,11 @@ fn a_cells_taylor_work_counts_its_segments() {
     assert_eq!(super::cell::Cell::whole_work(3), motion_core::COMPLEX * 6.0 * 27.0);
 }
 
+/// tr(A†B) = Σ conj(a)·b, dense: the reference the sparse jumps' `trace_adjoint` is checked against.
+fn trace_adjoint(a: &motion_core::Mat, b: &motion_core::Mat, _work: &mut Work) -> motion_core::C64 {
+    let mut s = motion_core::C64::ZERO;
+    for (x, y) in a.data.iter().zip(&b.data) {
+        s = s.mul_add(x.conj(), *y);
+    }
+    s
+}
