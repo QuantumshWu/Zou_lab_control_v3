@@ -11,7 +11,9 @@
 #   looks, the result's digest), then times (wall and CPU seconds per stage, peak memory) with the machine's state
 #   over the run: the effective clock (% of base, median of 2-s samples) and the cores the other processes took.
 # - Record: the summary appended as one line to apps\atom-workbench\rust-solver\measure\baselines.tsv, keyed by
-#   the commit and the scene (tools\motion_baseline.ps1 compares the lines).
+#   the commit and the scene (tools\motion_baseline.ps1 compares the lines); -Commit names the line's commit (default
+#   the worktree's HEAD, +dirty with uncommitted solver changes), -Baselines another file (e.g. this checkout's
+#   while -Worktree measures another).
 param(
     [string]$Scene = 'PGC3D',
     [string]$Request,
@@ -22,7 +24,9 @@ param(
     [double]$MaxGB = 8,
     [switch]$NoTrace,
     [switch]$NoBuild,
-    [switch]$Record
+    [switch]$Record,
+    [string]$Commit,
+    [string]$Baselines
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'motion_common.ps1')
@@ -68,8 +72,10 @@ $exe = Join-Path $runDir "zlcmeasure_$PID.exe"
 Copy-Item -LiteralPath $source -Destination $exe -Force
 $outFile = Join-Path $runDir "$Scene-$Upto-$stamp.out.txt"
 $logFile = Join-Path $runDir "$Scene-$Upto-$stamp.log.txt"
-$commit = (& git -C $Worktree rev-parse --short=8 HEAD).Trim()
-if (& git -C $Worktree status --porcelain --untracked-files=no -- apps/atom-workbench/rust-solver) { $commit += '+dirty' }
+if ($Commit) { $commit = $Commit } else {
+    $commit = (& git -C $Worktree rev-parse --short=8 HEAD).Trim()
+    if (& git -C $Worktree status --porcelain --untracked-files=no -- apps/atom-workbench/rust-solver) { $commit += '+dirty' }
+}
 Write-Host "== measure: $Scene ($Request), up to $Upto, commit $commit, guard $MaxSeconds s / $MaxGB GB"
 Write-Host "   stage log: $logFile"
 
@@ -161,7 +167,7 @@ if ($code -ne 0 -and -not $killed) {
     Write-Host $out
 }
 if ($Record) {
-    $file = Join-Path $workspace 'measure\baselines.tsv'
+    $file = if ($Baselines) { $Baselines } else { Join-Path $workspace 'measure\baselines.tsv' }
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $file) | Out-Null
     $fields = @($commit, $Scene, (Get-Date -Format 'yyyy-MM-dd HH:mm'), 'v4') + @($summary | ForEach-Object { $_ -replace '^(\S+) ', '$1=' })
     [IO.File]::AppendAllText($file, ($fields -join "`t") + "`r`n", [Text.UTF8Encoding]::new($false))
