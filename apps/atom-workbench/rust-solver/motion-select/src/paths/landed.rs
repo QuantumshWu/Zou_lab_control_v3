@@ -22,7 +22,7 @@ pub(crate) struct Seen<'a> {
     /// Per node made its slow set's size (none on the whole sector) and whether it separated.
     pub slow_at: &'a BTreeMap<usize, (Option<usize>, bool)>,
     /// V's ρ_lab per node read.
-    pub rho_at: &'a BTreeMap<usize, Mat>,
+    pub rho_at: &'a BTreeMap<usize, std::sync::Arc<Mat>>,
     pub landed: &'a [Landed],
 }
 

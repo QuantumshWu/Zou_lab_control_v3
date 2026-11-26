@@ -495,7 +495,7 @@ fn arrive(out: &mut Scanned, sites: &BTreeMap<usize, Site>, v: usize, i: usize, 
     };
     let (w, wk) = full(site, x, z.as_ref());
     work += wk;
-    let (mut read, wk) = reading(site, &w, v != A && v != N);
+    let (mut read, rho, wk) = reading(site, &w, v != A && v != N);
     read.round = round;
     work += wk;
     // The window entries: the first separated node of each window the variant reads.
@@ -508,7 +508,7 @@ fn arrive(out: &mut Scanned, sites: &BTreeMap<usize, Site>, v: usize, i: usize, 
         }
     }
     if v == V {
-        let (mut rec, wk) = record(site, &read, model);
+        let (mut rec, wk) = record(site, &read, &rho, model);
         work += wk;
         if let Some((b, u_in)) = out.pending_in.take() {
             if b == i {
@@ -521,11 +521,14 @@ fn arrive(out: &mut Scanned, sites: &BTreeMap<usize, Site>, v: usize, i: usize, 
             work += wk;
             out.checks.push(Check { node: i, d, solve: s.solve_error, ratio: s.fold.c });
             if landing.contains(&i) {
-                if let Some(l) = landed(site, &read.rho, &mut work) {
+                if let Some(l) = landed(site, &rho, &mut work) {
                     out.landed.push(Landed { node: i, ..l });
                 }
             }
         }
+    }
+    if v == V {
+        read.rho = Some(std::sync::Arc::new(rho));
     }
     out.reads[v].push((i, read));
     Ok(work)

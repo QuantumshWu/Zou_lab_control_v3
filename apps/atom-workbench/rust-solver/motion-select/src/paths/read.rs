@@ -15,8 +15,11 @@ pub(crate) struct Read {
     /// F̄ (1/µm/µs) and D_loc (1/µm²/µs) per axis.
     pub force: Vec3,
     pub diffusion: Vec3,
-    /// The lab density (n × n, trace one) and the ground populations (Σ = 1).
-    pub rho: Mat,
+    /// The lab density (n × n, trace one), kept on V's reads alone: its one later reader is the landings' (a window's
+    /// node made again, `landed::diffusions`); the other variants' have none past their node (the record and the
+    /// landing there read V's as it is made). Shared with the path's walk (`PathModel::rho_at`), not copied.
+    pub rho: Option<std::sync::Arc<Mat>>,
+    /// The ground populations (Σ = 1).
     pub populations: [f64; GROUND],
     /// The state's trace before the normalization.
     pub trace: f64,
@@ -61,8 +64,9 @@ fn rows_of_lab(site: &Site, rho: &Mat) -> (Vec<C64>, f64, Work) {
 }
 
 /// The readings of a full dressed coordinate w at a site: the rows, and with `temperature` F̄ and D_loc (the value
-/// variant's, from the node's probes; zero where the node holds none). Work: as `rows_of`, the operators' n², counted.
-pub(crate) fn reading(site: &Site, w: &[C64], temperature: bool) -> (Read, Work) {
+/// variant's, from the node's probes; zero where the node holds none); and the lab density (trace one) apart, the
+/// read holding none (the caller keeps V's, `Read::rho`). Work: as `rows_of`, the operators' n², counted.
+pub(crate) fn reading(site: &Site, w: &[C64], temperature: bool) -> (Read, Mat, Work) {
     let (mut rho, mut work) = site.sector.unembed(w);
     let (rows, tr, wk) = rows_of_lab(site, &rho);
     work += wk;
@@ -94,5 +98,5 @@ pub(crate) fn reading(site: &Site, w: &[C64], temperature: bool) -> (Read, Work)
     for (i, p) in populations.iter_mut().enumerate().take(g) {
         *p = rho[(i, i)].re / total;
     }
-    (Read { t: site.t, rows, force, diffusion, rho, populations, trace: tr, rate, round: 0.0 }, work)
+    (Read { t: site.t, rows, force, diffusion, rho: None, populations, trace: tr, rate, round: 0.0 }, rho, work)
 }
