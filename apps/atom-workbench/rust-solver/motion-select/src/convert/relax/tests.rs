@@ -55,3 +55,16 @@ fn the_motion_regresses_the_force_and_reads_the_walks_period() {
     assert!((m[0][3] - 0.1).abs() < 1e-12);
     assert!((m[1][3] - 0.2 * inv[0]).abs() < 1e-12);
 }
+
+#[test]
+fn a_noisy_temperature_does_not_cut_the_relaxation_to_nought() {
+    // T = 10 µK with a ±3 µK zigzag every 10 µs: each neighbour's slope ±0.6 µK/µs is ten times the heating 0.06, so
+    // a rate read point by point and held at nought would vanish at every other output; over the run the trend is
+    // flat and the rate (H − 0)/T.
+    let points: Vec<(f64, f64)> = (0..101).map(|k| (10.0 * k as f64, 10.0 + if k % 2 == 0 { 3.0 } else { -3.0 })).collect();
+    let (t, slope) = trend(&points);
+    assert!((t - 10.0).abs() < 0.1 && slope.abs() < 1e-3, "{t} {slope}");
+    let a = relaxation([0.06; 3], [t; 3], [slope; 3]);
+    assert!(a.iter().all(|&x| x > 0.005), "{a:?}");
+}
+

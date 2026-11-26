@@ -48,82 +48,6 @@ use dual::Walk;
 use motion_core::units::KT_PER_UK;
 use motion_core::Work;
 use motion_stats::{jackknife, Quantity};
-use motion_step::{Outcome, Trajectory};
-
-/// The pilot model's trajectories' course (V3's `Course`, select.rs l.1379–1460): per output and lab axis the kinetic
-/// temperature (µK) over T's window there -- the readings' own windows (`motion_step::Reading::windows`, ∫κ and ∫κ²
-/// over the window; the reading's instant where it has none) --, k_BT_a = m·Var v_a over the held trajectories and
-/// the window, and the window's half width; none where fewer than two are held. The selection's course is the
-/// scout's, the recheck's the pilot's (spec 17 §6).
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Course {
-    pub times: Vec<f64>,
-    pub temperature: Vec<Option<[f64; 3]>>,
-    /// Per output and axis T's window's half width (µs), nought where no reading has a window there.
-    pub halves: Vec<[f64; 3]>,
-}
-
-impl Course {
-    /// The course of `runs` at the output times (each run's readings in the outputs' order). Work: negligible.
-    pub(crate) fn of(runs: &[(Trajectory, Outcome)], times: &[f64], hbar_over_mass: f64) -> Course {
-        let (mut temperature, mut halves) = (Vec::with_capacity(times.len()), Vec::with_capacity(times.len()));
-        for k in 0..times.len() {
-            let held: Vec<&motion_step::Reading> = runs.iter().filter_map(|(_, o)| o.readings.get(k).filter(|r| r.held)).collect();
-            let mut t = [0.0; 3];
-            let mut half = [0.0; 3];
-            for a in 0..3 {
-                // Per trajectory its window's mean κ and κ² (its instant's where it has no window).
-                let moments: Vec<(f64, f64, f64)> = held
-                    .iter()
-                    .map(|r| match &r.windows[a] {
-                        Some(w) if w.one > 0.0 => (w.kappa / w.one, w.kappa2 / w.one, 0.5 * w.one),
-                        _ => (r.kappa[a], r.kappa[a] * r.kappa[a], 0.0),
-                    })
-                    .collect();
-                let n = moments.len() as f64;
-                let (m1, m2) = (moments.iter().map(|x| x.0).sum::<f64>() / n, moments.iter().map(|x| x.1).sum::<f64>() / n);
-                t[a] = hbar_over_mass * (m2 - m1 * m1).max(0.0) / KT_PER_UK;
-                half[a] = moments.iter().map(|x| x.2).sum::<f64>() / n;
-            }
-            temperature.push((held.len() >= 2 && hbar_over_mass > 0.0).then_some(t));
-            halves.push(half);
-        }
-        Course { times: times.to_vec(), temperature, halves }
-    }
-
-    /// T's slope on axis a at output k (µK/µs), V3's (`Course::temperature_slope`, select.rs l.1430–1451): across T's
-    /// window there, the line through T at t − h and t + h (each linear between the outputs read, the window cut at
-    /// the run's ends) -- the slope of neighbours closer than the window is its noise's --; the neighbours' central
-    /// difference where the window has no width (one-sided at an end, select.rs l.1453–1470); nought of fewer than two.
-    pub(crate) fn slope(&self, k: usize, a: usize) -> f64 {
-        let value = |i: usize| self.temperature.get(i).copied().flatten().map(|x| x[a]);
-        let n = self.times.len();
-        let h = self.halves.get(k).map_or(0.0, |x| x[a]);
-        if h > 0.0 && n >= 2 {
-            let at = |t: f64| -> Option<f64> {
-                let b = self.times.iter().position(|&x| x >= t)?;
-                if b == 0 {
-                    return value(0);
-                }
-                let (va, vb) = (value(b - 1)?, value(b)?);
-                Some(va + (t - self.times[b - 1]) / (self.times[b] - self.times[b - 1]) * (vb - va))
-            };
-            let t = self.times[k];
-            let (lo, hi) = ((t - h).max(0.0), (t + h).min(self.times[n - 1]));
-            if let (Some(x), Some(y)) = (at(lo), at(hi)) {
-                if hi > lo {
-                    return (y - x) / (hi - lo);
-                }
-            }
-        }
-        let lo = (0..k).rev().find(|&i| value(i).is_some()).or_else(|| value(k).map(|_| k));
-        let hi = (k + 1..n).find(|&i| value(i).is_some()).or_else(|| value(k).map(|_| k));
-        match (lo, hi) {
-            (Some(i), Some(j)) if j > i => (value(j).unwrap_or(0.0) - value(i).unwrap_or(0.0)) / (self.times[j] - self.times[i]),
-            _ => 0.0,
-        }
-    }
-}
 
 /// Every reading's model error A at one time (skeleton-added type: `Choice::at(t)` returns it; the spec calls it
 /// "Accounts", the name `paths::run`'s output also has).
@@ -225,36 +149,64 @@ pub fn loss(accounts: &Accounts, candidate: usize, times: &[f64]) -> (Vec<(f64, 
 /// The total temperature's A per output time (spec §2.3). Owner: "温度的 D_loc、W，弛豫率 α".
 /// Guarantee: per output (|δT| + the landings' heating errors converted alike (µK), its jackknife SE), and the signed
 /// δT. Work: the regressions' (negligible, not counted).
-pub(crate) fn temperature(accounts: &Accounts, candidate: usize, times: &[f64], course: &Course) -> (Vec<(f64, f64)>, Vec<f64>, Work) {
-    // The relaxation at each output (V3's): the pilot model's own heating, its windows' weighted mean (model 1, the
-    // reference alone where no other walked), against the course's temperature and slope there.
-    let own = if accounts.models.len() > 1 { 1 } else { 0 };
-    let (mut heating, mut weight) = ([0.0; 3], 0.0);
-    if let Some(paths) = accounts.paths.as_ref() {
-        for w in accounts.walks.iter().filter(|w| w.model == own) {
-            let (w0, w1) = paths.windows[w.window];
-            let wgt = paths.set.paths[w.path].weight * (w1 - w0);
-            weight += wgt;
-            for a in 0..3 {
-                heating[a] += wgt * w.heating[a];
-            }
-        }
-    }
-    let heating = heating.map(|h| if weight > 0.0 { h / weight } else { 0.0 });
-    let alpha: Vec<[f64; 3]> = (0..times.len())
-        .map(|k| match course.temperature.get(k).copied().flatten() {
-            Some(t) => relax::relaxation(heating, t, [0, 1, 2].map(|a| course.slope(k, a))),
-            None => [0.0; 3],
-        })
-        .collect();
+pub fn temperature(accounts: &Accounts, candidate: usize, times: &[f64]) -> (Vec<(f64, f64)>, Vec<f64>, Work) {
+    let alpha = relaxation_of(accounts);
     let once = |keep: &dyn Fn(usize) -> bool| -> Vec<[f64; 2]> {
         let w = walks(accounts, keep);
         let s = pool::samples(accounts, candidate, keep);
         let b = pool::bins(&s);
-        relax::temperature(&b, &w, times, &alpha).into_iter().map(|(dt, bound)| [dt.abs() + bound, dt]).collect()
+        relax::temperature(&b, &w, times, alpha).into_iter().map(|(dt, bound)| [dt.abs() + bound, dt]).collect()
     };
     let out = with_jackknife(accounts, times, &once);
     (out.iter().map(|v| v[0]).collect(), out.iter().map(|v| v[1].0).collect(), Work::default())
+}
+
+/// The temperature's relaxation rate per lab axis over the run (`relax::relaxation`): H_a the reference's heating, its
+/// windows' weighted mean (the prototype's "the reference's heating less the pilot's own Ė_a, none below nought",
+/// impl-s select.rs l.130); T_a and Ṫ_a the mean and the least-squares slope over the run of the selection's own walks'
+/// kinetic temperature at their readings (`relax::trend`; the held walks' weighted velocity variance, k_BT = m·Var v).
+/// One number an axis, where V3 reads one at each output (select.rs l.1564–1570) on its pilot's course (88 pairs): the
+/// selection runs before the pilot (PLAN §3.8) on the scout's few walks, whose slope at one output is noise larger
+/// than the heating (PGC3D: ±0.1–0.25 against 0.04–0.065 µK/µs), and held at nought there it is biased (half the
+/// outputs cut). Coarse where T changes much along the paths; the recheck on the pilot's trajectories reads the same
+/// rule on its own walks (`recheck`). Work: negligible.
+pub(crate) fn relaxation_of(accounts: &Accounts) -> [f64; 3] {
+    let Some(paths) = accounts.paths.as_ref() else { return [0.0; 3] };
+    let (mut heating, mut weight) = ([0.0; 3], 0.0);
+    for w in accounts.walks.iter().filter(|w| w.model == 0) {
+        let (w0, w1) = paths.windows[w.window];
+        let wgt = paths.set.paths[w.path].weight * (w1 - w0);
+        weight += wgt;
+        for a in 0..3 {
+            heating[a] += wgt * w.heating[a];
+        }
+    }
+    let heating = heating.map(|h| if weight > 0.0 { h / weight } else { 0.0 });
+    let hm = accounts.hbar_over_mass;
+    let readings: Vec<f64> = paths.set.paths.iter().map(|p| &p.history).max_by_key(|h| h.len()).map(|h| h.iter().map(|x| x.0).collect()).unwrap_or_default();
+    let mut temperature = [0.0; 3];
+    let mut warming = [0.0; 3];
+    for a in 0..3 {
+        let points: Vec<(f64, f64)> = readings
+            .iter()
+            .filter_map(|&t| {
+                let (mut w, mut m1, mut m2) = (0.0, 0.0, 0.0);
+                for p in &paths.set.paths {
+                    if p.lost_at.is_some_and(|l| l <= t) {
+                        continue;
+                    }
+                    if let Some(&(_, _, v)) = p.history.iter().take_while(|x| x.0 <= t).last() {
+                        w += p.weight;
+                        m1 += p.weight * v[a];
+                        m2 += p.weight * v[a] * v[a];
+                    }
+                }
+                (w > 0.0 && hm > 0.0).then(|| (t, (m2 / w - (m1 / w).powi(2)).max(0.0) / (hm * KT_PER_UK)))
+            })
+            .collect();
+        (temperature[a], warming[a]) = relax::trend(&points);
+    }
+    relax::relaxation(heating, temperature, warming)
 }
 
 /// The push's and the mean velocity's A per axis and output time (spec §2.4): [push x, y, z, velocity x, y, z], each

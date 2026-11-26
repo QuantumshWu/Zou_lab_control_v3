@@ -1,9 +1,8 @@
 //! The temperature's and the motion's conversions (spec `17_select.md` §2.3–§2.4) 【R1 §2.2, §5】.
 //!
-//! - **Temperature**: dδT_a/dt = δP_a − α_a·δT_a with V3's relaxation rate at each output, α_a = max((H_a − Ṫ_a)/T_a, 0)
-//!   (V3 select.rs l.1564–1570; the prototype's "none below nought", impl-s select.rs l.130; the user's decision of
-//!   2026-11-26, AUDIT2_FINAL §5 item 2): H_a the pilot model's own heating, T_a and Ṫ_a its trajectories' kinetic
-//!   temperature and slope there (`Course`); δP_a(s) the bins' δP at the walks' energy at s, the held walks' weighted
+//! - **Temperature**: dδT_a/dt = δP_a − α_a·δT_a, α_a = max((H_a − Ṫ_a)/T_a, 0) one number an axis over the run (V3's
+//!   formula, select.rs l.1564–1570; the prototype's "none below nought", impl-s select.rs l.130; the decision of
+//!   2026-11-26, AUDIT2_FINAL §5 item 2; `convert::relaxation_of`); δP_a(s) the bins' δP at the walks' energy at s, the held walks' weighted
 //!   mean; δT_a(t) = ∫₀ᵗ e^{−α_a(t−s)}·δP_a(s) ds by the walks' reading lattice; the landings' errors on H_a converted alike and added. Only the total T, the axes' mean, has a target.
 //! - **Push and mean velocity**: the force differences regressed on the reference force through the origin, δF_a =
 //!   β_a·F_a, the push's difference (ħ/m)·|β_a·F̄_a| (a force scaled by 1 + β_a scales the push by it: time scaling);
@@ -13,11 +12,24 @@
 use super::dual::Walk;
 use super::pool::{at, Bin, Sample};
 
-/// The relaxation rate per lab axis at one output (V3's, select.rs l.1564–1570): α_a = max((H_a − Ṫ_a)/T_a, 0), H_a
-/// the heating (µK/µs), T_a the course's kinetic temperature there and Ṫ_a its slope there (`Course::slope`); none
-/// below nought, nought where T_a is not positive.
+/// The relaxation rate per lab axis (V3's formula, select.rs l.1564–1570): α_a = max((H_a − Ṫ_a)/T_a, 0), H_a the
+/// heating (µK/µs), T_a the kinetic temperature (µK) and Ṫ_a its slope (µK/µs); none below nought, nought where T_a
+/// is not positive.
 pub(crate) fn relaxation(heating: [f64; 3], temperature: [f64; 3], warming: [f64; 3]) -> [f64; 3] {
     [0, 1, 2].map(|a| if temperature[a] > 0.0 { ((heating[a] - warming[a]) / temperature[a]).max(0.0) } else { 0.0 })
+}
+
+/// The mean and the least-squares slope of the points (t, y): (ȳ, Σ(t − t̄)(y − ȳ)/Σ(t − t̄)²); (0, 0) of none, the slope
+/// nought of one time.
+pub(crate) fn trend(points: &[(f64, f64)]) -> (f64, f64) {
+    if points.is_empty() {
+        return (0.0, 0.0);
+    }
+    let n = points.len() as f64;
+    let (tm, ym) = (points.iter().map(|p| p.0).sum::<f64>() / n, points.iter().map(|p| p.1).sum::<f64>() / n);
+    let var: f64 = points.iter().map(|p| (p.0 - tm).powi(2)).sum();
+    let cov: f64 = points.iter().map(|p| (p.0 - tm) * (p.1 - ym)).sum();
+    (ym, if var > 0.0 { cov / var } else { 0.0 })
 }
 
 /// A bin quantity along time: at each reading s of the walks, the held walks' weighted mean at their energy.
@@ -47,15 +59,14 @@ fn relax(series: &[(f64, f64, f64)], alpha: f64, t: f64) -> f64 {
     series.iter().filter(|x| x.0 < t).map(|&(s, ds, g)| (-alpha * (t - s)).exp() * g * ds.min(t - s)).sum()
 }
 
-/// Per output the total temperature's first-order δT and the landings' heating errors converted alike (µK), each
-/// output relaxed at its own rates `alpha[k]` (`relaxation`).
-pub(crate) fn temperature(bins: &[Bin], walks: &[Walk<'_>], times: &[f64], alpha: &[[f64; 3]]) -> Vec<(f64, f64)> {
+/// Per output the total temperature's first-order δT and the landings' heating errors converted alike (µK), relaxed
+/// at the rates `alpha` (`relaxation`).
+pub(crate) fn temperature(bins: &[Bin], walks: &[Walk<'_>], times: &[f64], alpha: [f64; 3]) -> Vec<(f64, f64)> {
     let dp: Vec<Vec<(f64, f64, f64)>> = (0..3).map(|a| along(bins, walks, &|b| b.d_power[a])).collect();
     let bound: Vec<Vec<(f64, f64, f64)>> = (0..3).map(|a| along(bins, walks, &|b| b.bound[a])).collect();
     times
         .iter()
-        .zip(alpha)
-        .map(|(&t, alpha)| {
+        .map(|&t| {
             let dt: f64 = (0..3).map(|a| relax(&dp[a], alpha[a], t)).sum::<f64>() / 3.0;
             let bt: f64 = (0..3).map(|a| relax(&bound[a], alpha[a], t).abs()).sum::<f64>() / 3.0;
             (dt, bt)

@@ -282,9 +282,9 @@ fn e_path_of(errors: &[ModelErrors], looks: &[Look]) -> Vec<f64> {
 
 /// The terms of G (or of the chosen P, for the recheck) the second order reads: x and |A_T|/T_ref per output, from
 /// model m's own temperature A (spec §2.5).
-pub(crate) fn of_model(accounts: &Accounts, atom: &Atom, m: usize, times: &[f64], floors: &Floors, course: &crate::convert::Course) -> OfG {
+pub(crate) fn of_model(accounts: &Accounts, atom: &Atom, m: usize, times: &[f64], floors: &Floors) -> OfG {
     let x = relative_scattering(accounts, atom, m);
-    let (first, _) = errors(accounts, m, times, &OfG { x, relative_t: Vec::new(), floors: *floors, course: course.clone() });
+    let (first, _) = errors(accounts, m, times, &OfG { x, relative_t: Vec::new(), floors: *floors });
     let t_ref = errors::walked_temperature(accounts, times);
     let relative_t = first
         .iter()
@@ -298,7 +298,7 @@ pub(crate) fn of_model(accounts: &Accounts, atom: &Atom, m: usize, times: &[f64]
             }
         })
         .collect();
-    OfG { x, relative_t, floors: *floors, course: course.clone() }
+    OfG { x, relative_t, floors: *floors }
 }
 
 /// A complete candidate's work W (spec §3): the trajectories its looks need (`need::Spreads::need`, real
@@ -354,9 +354,6 @@ pub fn select(
     let scout_model = build(&scouted.p)?;
     let atom = reference.atom().clone();
     let times = times_of(&scouted.runs);
-    // The scout's course: the relaxation the temperature's conversion reads (V3 read the pilot's; the selection runs
-    // before it, so its scout, G's own trajectories).
-    let course = crate::convert::Course::of(&scouted.runs, &times, reference.scene().hbar_over_mass());
     // K_max of the bound set (the share-move bound's), the prototype's `kinetic_bound` (impl-s solve.rs l.1354–1362):
     // "a held atom's loss energy is at most the escape value, so its kinetic energy is at most −V_prep(r; p), at most
     // the prepared potential's deepest over every place and every ground population p -- V is the ground states'
@@ -493,7 +490,7 @@ pub fn select(
             .filter(|c| scouted.p.states.iter().all(|s| c.p.states.contains(s)))
             .filter(|c| !exclude.contains(&c.p))
             .collect();
-        let of_g = of_model(&first, &atom, 1, &times, floors, &course);
+        let of_g = of_model(&first, &atom, 1, &times, floors);
         let g_work = g_walk.work().0.max(f64::MIN_POSITIVE);
         let per_us_t = scouted.work_per_us.0 * run_length;
         // One candidate walked and judged against the reference and G (its model index 2; G itself is model 1 of
