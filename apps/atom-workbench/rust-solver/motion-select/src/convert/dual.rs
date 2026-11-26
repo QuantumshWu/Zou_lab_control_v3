@@ -5,7 +5,7 @@
 //! every walk, the strata's weights.
 
 use super::pool::{at, Bin};
-use motion_core::{Lu, Mat, C64};
+
 
 /// u, ∂_Eu, ∂²_Eu on the nodes (the bins' centres; the escape node's u = 1 held apart) at every τ of the lattice.
 pub(crate) struct Backward {
@@ -51,25 +51,28 @@ fn upwind(nodes: &[f64], escape: f64, i: usize, mu: f64) -> [f64; 3] {
     }
 }
 
-/// The gap from the highest bin to the escape value on the bins' own spacing (the coordinator's ruling of
-/// 2026-11-26): ⌈gap / Δ⌉ equal cells, Δ the top two bins' spacing, the nodes added carrying the highest bin's μ and
-/// D. One cell across the gap makes the drift's one-sided difference a numerical diffusion μ·gap/2 there (PGC3D: gap
-/// 103 rad/µs, μ 0.033, 1.7 against D 0.045, u 0.245 where none reaches the escape value). The samples end at the
-/// highest bin: μ and D past it are the nearest data's, an extrapolation (its sign the samples' noise, which the
-/// jackknife reads). Nothing added with fewer than two nodes or no gap wider than Δ.
-fn fill_gap(nodes: &mut Vec<f64>, mu: &mut Vec<f64>, dd: &mut Vec<f64>, escape: f64) {
+/// The gap from the highest bin to the escape value in equal cells (the coordinator's rulings of 2026-11-26): each
+/// cell as wide as the largest of the top two bins' spacing, |μ|·Δτ and √(2D·Δτ) -- μ and D the highest bin's, Δτ the
+/// lattice step `step` --, the distance the drift or the diffusion covers in one step: a finer cell the time
+/// discretization does not resolve. The nodes added carry the highest bin's μ and D. One cell across the gap makes the
+/// drift's one-sided difference a numerical diffusion μ·gap/2 there (PGC3D: gap 103 rad/µs, μ 0.033, 1.7 against D
+/// 0.045, u 0.245 where none reaches the escape value). The bins' spacing alone asked 741 683 cells of a scene whose
+/// two bins stood 2.8e-4 apart below a gap of 211. The samples end at the highest bin: μ and D past it are the
+/// nearest data's, an extrapolation (its sign the samples' noise, which the jackknife reads). Nothing added with
+/// fewer than two nodes or no gap wider than a cell.
+fn fill_gap(nodes: &mut Vec<f64>, mu: &mut Vec<f64>, dd: &mut Vec<f64>, escape: f64, step: f64) {
     let n = nodes.len();
     if n < 2 {
         return;
     }
-    let (top, spacing) = (nodes[n - 1], nodes[n - 1] - nodes[n - 2]);
+    let (top, (m, d)) = (nodes[n - 1], (mu[n - 1], dd[n - 1]));
+    let cell = (nodes[n - 1] - nodes[n - 2]).max(m.abs() * step).max((2.0 * d.max(0.0) * step).sqrt());
     let gap = escape - top;
-    if !(spacing > 0.0) || !(gap > spacing) {
+    if !(cell > 0.0) || !(gap > cell) {
         return;
     }
-    let cells = (gap / spacing).ceil() as usize;
+    let cells = (gap / cell).ceil() as usize;
     let width = gap / cells as f64;
-    let (m, d) = (mu[n - 1], dd[n - 1]);
     for k in 1..cells {
         nodes.push(top + width * k as f64);
         mu.push(m);
@@ -86,7 +89,7 @@ pub(crate) fn backward(bins: &[Bin], escape: f64, length: f64, step: f64) -> Res
     }
     let mut mu: Vec<f64> = bins.iter().filter(|b| b.energy < escape).map(|b| b.mu).collect();
     let mut dd: Vec<f64> = bins.iter().filter(|b| b.energy < escape).map(|b| b.diffusion).collect();
-    fill_gap(&mut nodes, &mut mu, &mut dd, escape);
+    fill_gap(&mut nodes, &mut mu, &mut dd, escape, step);
     let n = nodes.len();
     // 𝒜 (n × n) and the escape node's column (the boundary's source).
     let mut a = vec![[0.0f64; 3]; n];
@@ -99,18 +102,32 @@ pub(crate) fn backward(bins: &[Bin], escape: f64, length: f64, step: f64) -> Res
             source[i] = row[2];
         }
     }
-    let at_ = |m: &mut Mat, i: usize, j: usize, x: f64| m[(i, j)] += C64::real(x);
-    let mut left = Mat::identity(n);
+    // I − ½Δτ𝒜, tridiagonal (spec §2.2), factored once by elimination without pivoting: 𝒜's off-diagonals are
+    // non-negative and its rows sum to nought or less, so the matrix is strictly diagonally dominant. O(n) memory and
+    // work a step (a dense factor held n² entries: 8.8 TB for the 741 683 nodes of the gap's first fill).
+    let lower: Vec<f64> = (0..n).map(|i| if i > 0 { -0.5 * step * a[i][0] } else { 0.0 }).collect();
+    let upper: Vec<f64> = (0..n).map(|i| if i + 1 < n { -0.5 * step * a[i][2] } else { 0.0 }).collect();
+    let mut pivot = vec![0.0; n];
+    let mut factor = vec![0.0; n];
     for i in 0..n {
-        if i > 0 {
-            at_(&mut left, i, i - 1, -0.5 * step * a[i][0]);
+        let d = 1.0 - 0.5 * step * a[i][1];
+        pivot[i] = if i == 0 { d } else { d - factor[i] * upper[i - 1] };
+        if !(pivot[i].abs() > 0.0) || !pivot[i].is_finite() {
+            return Err("the backward equation's step is singular".to_string());
         }
-        at_(&mut left, i, i, -0.5 * step * a[i][1]);
         if i + 1 < n {
-            at_(&mut left, i, i + 1, -0.5 * step * a[i][2]);
+            factor[i + 1] = lower[i + 1] / pivot[i];
         }
     }
-    let (lu, _) = Lu::factor(&left).map_err(|_| "the backward equation's step is singular".to_string())?;
+    let solve = |rhs: &mut [f64]| {
+        for i in 1..n {
+            rhs[i] -= factor[i] * rhs[i - 1];
+        }
+        rhs[n - 1] /= pivot[n - 1];
+        for i in (0..n - 1).rev() {
+            rhs[i] = (rhs[i] - upper[i] * rhs[i + 1]) / pivot[i];
+        }
+    };
     let steps = (length / step).ceil() as usize;
     let derivatives = |u: &[f64]| -> (Vec<f64>, Vec<f64>) {
         let get = |j: isize| -> f64 {
@@ -139,7 +156,7 @@ pub(crate) fn backward(bins: &[Bin], escape: f64, length: f64, step: f64) -> Res
     d1s.push(d1);
     d2s.push(d2);
     for _ in 0..steps {
-        let mut rhs = Mat::zeros(n, 1);
+        let mut rhs = vec![0.0; n];
         for i in 0..n {
             let mut x = u[i] + 0.5 * step * a[i][1] * u[i] + step * source[i];
             if i > 0 {
@@ -148,10 +165,10 @@ pub(crate) fn backward(bins: &[Bin], escape: f64, length: f64, step: f64) -> Res
             if i + 1 < n {
                 x += 0.5 * step * a[i][2] * u[i + 1];
             }
-            rhs[(i, 0)] = C64::real(x);
+            rhs[i] = x;
         }
-        let (next, _) = lu.solve(&rhs);
-        u = next.data.iter().map(|c| c.re).collect();
+        solve(&mut rhs);
+        u = rhs;
         let (d1, d2) = derivatives(&u);
         us.push(u.clone());
         d1s.push(d1);
