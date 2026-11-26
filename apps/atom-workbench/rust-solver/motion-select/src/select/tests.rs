@@ -442,7 +442,7 @@ mod on_a_scene {
         // τ_mem half the run: the probe [0, min(reach, max(τ_mem, τ))] holds the walk's readings.
         let drawn = crate::select::draw(&s.runs, &g, &replays, WALKS, RUN, RUN, 0.5, 0.5 * RUN, TAU).unwrap();
         let (h, sub, _) = probe_spacing(&s, &reference, &g, &replays, &drawn).unwrap();
-        // At the spacing found, with its sub-steps (halved with h from where they were doubled), on the slow set fixed
+        // At the spacing found, with its sub-steps (from one at its level, doubled while e_steps was past), on the slow set fixed
         // at the coarsest level, e_steps is within both shares on the probe.
         let reach = |p: &crate::paths::Path| p.nodes.last().map_or(0.0, |n| n.0);
         let longest = drawn.set.paths.iter().filter(|p| !p.late).fold(None::<&crate::paths::Path>, |b, p| match b {
@@ -461,6 +461,12 @@ mod on_a_scene {
         let at = strata::at_spacing(&probe, &s.runs, &replays, h, sub).unwrap();
         let (e, _) = paths::probe(&at, &reference, &g, k).unwrap();
         assert!(e.steps[0] <= paths::share() && e.steps[1] <= paths::motion_share(), "h {h} sub {sub}: {e:?}");
+        // The least that holds them: each level from one sub-step, none carried from a coarser level.
+        if sub > 1 {
+            let fewer = strata::at_spacing(&probe, &s.runs, &replays, h, sub / 2).unwrap();
+            let (e, _) = paths::probe(&fewer, &reference, &g, k).unwrap();
+            assert!(e.steps[0] > paths::share() || e.steps[1] > paths::motion_share(), "h {h} at {} sub-steps holds: {e:?}", sub / 2);
+        }
     }
 
     #[test]
@@ -609,13 +615,6 @@ fn an_output_time_reads_its_segments_windows() {
     assert_eq!(errors::windows_of(&paths, 5.5), vec![2]);
     let one = Paths { late: None, windows: vec![(0.25, 1.25), (1.25, 2.25)], window_ids: vec![0, 1], ..paths };
     assert_eq!(errors::windows_of(&one, 3.0), vec![1], "one segment: the last before");
-}
-
-#[test]
-fn the_probe_halves_its_sub_steps_with_h() {
-    assert_eq!(halve(3.8, 8), (1.9, 4));
-    assert_eq!(halve(1.9, 4), (0.95, 2));
-    assert_eq!(halve(0.95, 1), (0.475, 1), "one sub-step at least");
 }
 
 #[test]

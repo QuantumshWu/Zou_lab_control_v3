@@ -839,8 +839,8 @@ const LONGER: &str = "τ_mem 加长了路径";
 /// on the probe -- the longest start segment's walk on [0, min(its reach, max(τ_mem, τ))], from its replay at 0 --,
 /// the slow set fixed once on the reference at the coarsest level (`paths::probe_cut`, the prototype's l.760), the
 /// reference and the pilot's model advanced at h from the walks' step τ doubled while eight nodes are left, the
-/// sub-steps doubled while the pilot's A's e_steps is past its shares (h kept), h halved (the sub-steps' length kept,
-/// `halve`) until its e_nodes with e_steps is within them (the shown rows' `share`, the rate's and the force's
+/// sub-steps at each level from one, doubled while the pilot's A's e_steps is past its shares (h kept), h halved
+/// until its e_nodes with e_steps is within them (the shown rows' `share`, the rate's and the force's
 /// `motion_share`, relative) and no larger than half the coarser level's; down to τ·2^−FINEST_LEVEL at most. No P2
 /// on the probe: it sets the node spacing alone, the slow set's sufficiency is P2's on the walks proper (the
 /// coordinator's ruling of 2026-11-26, withdrawing round 15's "the first window past τ_mem": the rows read every
@@ -897,15 +897,10 @@ fn probe_spacing(scouted: &Scouted, reference: &Model, pilot: &Model, walks: &dy
         if (met && converging) || h <= finest {
             return Ok((h, sub, work));
         }
-        (h, sub) = halve(h, sub);
+        // The next level from one sub-step again (the coordinator's ruling of 2026-11-26): a coarser level's
+        // sub-steps are not carried down.
+        (h, sub) = (0.5 * h, 1);
     }
-}
-
-/// The probe's next level (spec 16 §11, the coordinator's ruling of 2026-11-25, round 15 supplement 3): h halved and
-/// the sub-steps with it, one at least -- the sub-step's length, which sets e_steps, as it stood (round 11: V₂'s and
-/// V₄'s sub-steps as long as V's, the same rule).
-fn halve(h: f64, sub: usize) -> (f64, usize) {
-    (0.5 * h, (sub / 2).max(1))
 }
 
 /// One nomination walked and judged.
