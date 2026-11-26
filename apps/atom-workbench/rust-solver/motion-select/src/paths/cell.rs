@@ -488,8 +488,10 @@ impl Cell {
         Ok((out, f.kappa2 * rounding(k_of(f)) * (1.0 + (b - a).abs() * spread.max(0.0)), work))
     }
 
-    /// The stretch's map a → b (k × k) in `substeps` sub-steps, and its rounding (relative). Err as `subs`. Work: the
-    /// sub-steps' decompositions where made, their steps, counted.
+    /// The stretch's map a → b (k × k) in `substeps` sub-steps, and its rounding (relative): `advance` on every column
+    /// at once, the tests' handle on the propagator. Err as `subs`. Work: the sub-steps' decompositions where made,
+    /// their steps, counted.
+    #[cfg(test)]
     pub(crate) fn map(&self, a: f64, b: f64, substeps: usize) -> Result<(Mat, f64, Work), String> {
         if let Some(done) = self.frozen_or_not(&Mat::identity(self.dim()), a, b, substeps) {
             return Ok(done);
@@ -517,43 +519,6 @@ impl Cell {
         }
         Ok((v.data, Cell::rounding_of(&subs), work))
     }
-}
-
-/// The tangent map Φ = [[∂y/∂y, ∂y/∂κ], [∂κ/∂y, ∂κ/∂κ]] of a stretch t at constant curvature λ (rad/µs/µm²) on one
-/// axis: x = (ħ/m)λt², Φ = [[C(x), (ħ/m)t·S(x)], [−λt·S(x), C(x)]], C = cos √x, S = sin √x/√x (cosh, sinh for x < 0),
-/// entire in x. Guarantee: det Φ = 1 to round-off. Work: a few `ELEMENTARY`.
-pub(crate) fn tangent(lambda: f64, t: f64, hbar_over_mass: f64) -> [[f64; 2]; 2] {
-    let x = hbar_over_mass * lambda * t * t;
-    let (c, s) = if x.abs() <= 1.0 {
-        // Σ (−x)^k/(2k)! and Σ (−x)^k/(2k+1)! to round-off.
-        let (mut c, mut s, mut tc, mut ts, mut k): (f64, f64, f64, f64, f64) = (0.0, 0.0, 1.0, 1.0, 0.0);
-        loop {
-            c += tc;
-            s += ts;
-            if tc.abs() <= UNIT_ROUNDOFF * c.abs() && ts.abs() <= UNIT_ROUNDOFF * s.abs() {
-                break;
-            }
-            k += 1.0;
-            tc *= -x / ((2.0 * k - 1.0) * (2.0 * k));
-            ts *= -x / ((2.0 * k) * (2.0 * k + 1.0));
-        }
-        (c, s)
-    } else if x > 0.0 {
-        let r = x.sqrt();
-        (r.cos(), r.sin() / r)
-    } else {
-        let r = (-x).sqrt();
-        (r.cosh(), r.sinh() / r)
-    };
-    [[c, hbar_over_mass * t * s], [-lambda * t * s, c]]
-}
-
-/// The 2 × 2 product A·B.
-pub(crate) fn times(a: &[[f64; 2]; 2], b: &[[f64; 2]; 2]) -> [[f64; 2]; 2] {
-    [
-        [a[0][0] * b[0][0] + a[0][1] * b[1][0], a[0][0] * b[0][1] + a[0][1] * b[1][1]],
-        [a[1][0] * b[0][0] + a[1][1] * b[1][0], a[1][0] * b[0][1] + a[1][1] * b[1][1]],
-    ]
 }
 
 #[cfg(test)]

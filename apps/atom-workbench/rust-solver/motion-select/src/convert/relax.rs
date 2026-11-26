@@ -4,7 +4,7 @@
 //!   least-squares slope of the reference's P_a = H_a + W_a on the samples' energy (taken to a temperature by the
 //!   three axes' share, T = E/3k_B: the slope's unit alone, its offset is not read); δP_a(s) the bins' δP at the
 //!   walks' energy at s, the held walks' weighted mean; δT_a(t) = ∫₀ᵗ e^{−α̃_a(t−s)}·δP_a(s) ds by the walks' reading
-//!   lattice; the J_M bounds converted alike and added. Only the total T, the axes' mean, has a target.
+//!   lattice; the landings' errors on H_a converted alike and added. Only the total T, the axes' mean, has a target.
 //! - **Push and mean velocity**: the force differences regressed on the reference force through the origin, δF_a =
 //!   β_a·F_a, the push's difference (ħ/m)·|β_a·F̄_a| (a force scaled by 1 + β_a scales the push by it: time scaling);
 //!   integrated to the velocity's over min(t, 1/ω_a), ω_a = π/(the longest stretch between the walks' velocity sign
@@ -61,7 +61,7 @@ fn relax(series: &[(f64, f64, f64)], alpha: f64, t: f64) -> f64 {
     series.iter().filter(|x| x.0 < t).map(|&(s, ds, g)| (-alpha * (t - s)).exp() * g * ds.min(t - s)).sum()
 }
 
-/// Per output the total temperature's first-order δT and the converted J_M bounds (µK).
+/// Per output the total temperature's first-order δT and the landings' heating errors converted alike (µK).
 pub(crate) fn temperature(bins: &[Bin], samples: &[Sample], walks: &[Walk<'_>], times: &[f64]) -> Vec<(f64, f64)> {
     let alpha = tangents(samples);
     let dp: Vec<Vec<(f64, f64, f64)>> = (0..3).map(|a| along(bins, walks, &|b| b.d_power[a])).collect();

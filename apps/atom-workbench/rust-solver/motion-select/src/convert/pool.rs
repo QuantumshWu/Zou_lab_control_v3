@@ -19,7 +19,8 @@ pub(crate) struct Sample {
     pub diffusion: f64,
     pub d_mu: f64,
     pub d_diffusion: f64,
-    /// Per axis the reference's P_a = H_a + W_a, the difference δP_a and the two J_M bounds summed (µK/µs).
+    /// Per axis the reference's P_a = H_a + W_a, the difference δP_a and the two models' landings' errors on H_a summed
+    /// (µK/µs).
     pub power: [f64; 3],
     pub d_power: [f64; 3],
     pub bound: [f64; 3],
@@ -80,7 +81,7 @@ pub(crate) fn sample(r: &WalkWindow, c: &WalkWindow, weight: f64, hbar_over_mass
         s.d_diffusion += v * v * momentum_diffusion(dh, hbar_over_mass);
         s.power[a] = r.heating[a] + r.power[a];
         s.d_power[a] = dh + c.power[a] - r.power[a];
-        s.bound[a] = r.memory_bound[a] + c.memory_bound[a];
+        s.bound[a] = r.heating_error[a] + c.heating_error[a];
         s.d_force[a] = df;
     }
     s

@@ -55,12 +55,10 @@ fn scanned(rows: &[f64], v: &[f64], v2: &[f64]) -> (crate::paths::Paths, crate::
         separated: Default::default(),
         slow_k: Default::default(),
         checked: Default::default(),
-        bridge: None,
         e_fibre: 0.0,
         start: 0,
         memory: 0.0,
         work: motion_core::Work::default(),
-        pending_in: None,
         stations: Default::default(),
     };
     (paths, path, s)

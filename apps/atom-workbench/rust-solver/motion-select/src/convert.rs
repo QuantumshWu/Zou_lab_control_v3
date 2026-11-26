@@ -1,5 +1,5 @@
 //! The model difference converted to every reading's A (spec `17_select.md` §2). Owner (`20_ownership.md` §1) of
-//! "丢失的对偶式（μ、D 的池化，后向方程 u）" (`loss`), "温度的 D_loc、J_lin、W，J_M 的上界，切线 α̃"
+//! "丢失的对偶式（μ、D 的池化，后向方程 u）" (`loss`), "温度的 D_loc、W，弛豫率 α"
 //! (`temperature`), "推力与速度的换算" (`motion`), "二阶项 x·|δ|、e_path" (`second_order`). Each reading's A per
 //! time and window (`Choice::at`); the statistics always the delete-a-group jackknife over G's trajectories, the
 //! whole conversion redone for each group left out.
@@ -18,13 +18,12 @@
 //! along each path, the strata's weights; the jackknife redoing all. The self-check: |ΔL| between the pooled model's
 //! reference loss L_model(t) and the scout G's loss mapped to the reference books |ΔL|/L·|δL| into A beside §2.5.
 //!
-//! **Temperature** (§2.3) 【R1】: per axis Ṫ_a = (ħ²/m·k_B)·(D_loc,a + J_lin,a + J_M,a) + W_a, the trajectory's own
-//! energy equation. D_loc, J_lin and W read deterministically on the reference's and the candidate's exact folds: two
-//! backward sweeps per axis give y_a(u) = ∫_u^L R_a(s, u)·F_tot,a(s)ᵀ·𝒰(s, u) ds; J_lin's source
-//! Σ_c b_c·L_cρL_c† − (the kick's mean)·ρ; F_tot = F − (i/2)Σ(L†∇L − ∇L†L); about 10–20 % more per node. J_M by its
-//! deterministic bound |J_M| ≤ ∫ √(Var_ρ(F_a)·Var_ρ(y_a)) du (zero by structure where F_a is proportional to the
-//! identity on the slow block, per node). The difference δP_a = (ħ²/m·k_B)·(δD_loc + δJ_lin) + δW_a, the two J_M
-//! bounds added into A; dδT_a/dt = δP_a − α̃_a·δT_a, α̃_a = −∂(H_a + W_a)/∂E_a by a weighted least-squares slope on
+//! **Temperature** (§2.3): per axis Ṫ_a = (ħ²/m·k_B)·D_loc,a + W_a, D_loc the scattered light's momentum diffusion
+//! (with the landings' white part) and W the mean force's power, read deterministically on the reference's and the
+//! candidate's exact folds. The jumps' dipole-force fluctuation is neither read nor booked: the prototype's and V3's
+//! (impl-s select.rs l.139–152, V3 select.rs l.185–198 "What the account leaves out ... It is not read"), the user's
+//! decision of 2026-11-26 (AUDIT2_FINAL §5 item 1 (a)). The difference δP_a = (ħ²/m·k_B)·δD_loc + δW_a, the landings'
+//! errors on H_a added into A; dδT_a/dt = δP_a − α̃_a·δT_a, α̃_a = −∂(H_a + W_a)/∂E_a by a weighted least-squares slope on
 //! the paths' windows (the loss's energy bins), δT_a(t) = ∫₀ᵗ e^{−α̃_a(t−s)}·δP_a(s) ds, windows from τ_mem; each path
 //! before its loss only; degenerate coupled axes read together; only the total T has a target.
 //!
@@ -144,9 +143,9 @@ pub fn loss(accounts: &Accounts, candidate: usize, times: &[f64]) -> (Vec<(f64, 
     (out.iter().map(|v| v[0]).collect(), out.iter().map(|v| v[1].0).collect(), Work::default())
 }
 
-/// The total temperature's A per output time (spec §2.3). Owner: "温度的 D_loc、J_lin、W，J_M 的上界，切线 α̃".
-/// Guarantee: per output (|δT| + the converted J_M bounds (µK), its jackknife SE), and the signed δT. Work: the
-/// regressions' (negligible, not counted; the sweeps' work is `paths::run`'s).
+/// The total temperature's A per output time (spec §2.3). Owner: "温度的 D_loc、W，弛豫率 α".
+/// Guarantee: per output (|δT| + the landings' heating errors converted alike (µK), its jackknife SE), and the signed
+/// δT. Work: the regressions' (negligible, not counted).
 pub fn temperature(accounts: &Accounts, candidate: usize, times: &[f64]) -> (Vec<(f64, f64)>, Vec<f64>, Work) {
     let once = |keep: &dyn Fn(usize) -> bool| -> Vec<[f64; 2]> {
         let w = walks(accounts, keep);
