@@ -180,7 +180,7 @@ pub struct Choice {
 
 #[cfg(feature = "testing")]
 impl Choice {
-    /// A choice given, not selected (feature `testing`, tests only: motion-solve's `tests::stages` measures the scout,
+    /// A choice given, not selected (feature `testing`: motion-solve's measurement entry `measure::measure` measures the scout,
     /// pilot and product run on a model named outright): P, no accounts (A unmeasured), no record, nothing to recheck.
     pub fn given(p: Retained) -> Choice {
         Choice { p, accounts: Vec::new(), record: Vec::new(), failures: Vec::new(), context: None }
@@ -380,6 +380,8 @@ pub fn select(
     let (mut memory, w) = starts_memory(&reference, &scouted.runs);
     work += w;
     let mut length = length_of(memory, run_length);
+    motion_core::trace::line("select", || format!("τ₀ {memory:.3} µs over {} starts, L {length:.1} µs, run {run_length:.1} µs", scouted.runs.len()));
+    let mut counts: Vec<(String, String)> = vec![("tau0_us".into(), format!("{memory:.4}"))];
     // τ₀: the windows' grid is anchored at it (spec §9.1).
     let anchor = if memory.is_finite() { memory } else { 0.0 };
     let mut n = WALKS;
@@ -421,9 +423,11 @@ pub fn select(
                 (None, None)
             }
         };
+        let begun = std::time::Instant::now();
         let (r, g) = two(paths::walk_kept_many(&paths, &reference, vec![(&reference, true, ref_before), (&scout_model, false, g_before)]));
         let ((mut ref_walk, mut ref_kept, w1), (mut g_walk, mut g_kept, w2)) = (r?, g?);
         work += w1 + w2;
+        trace_walk("first", &paths, (w1, w2), begun, &mut counts);
         let (mut first, w) = paths::combine(&paths, &[&reference, &scout_model], vec![ref_walk.clone(), g_walk.clone()])?;
         work += w;
         // h halved first where it is too coarse on some path (spec 16 §11 before §7.4). Its least is set by the h/2h
@@ -432,6 +436,7 @@ pub fn select(
         let halvable = 0.5 * paths.spacing > motion_core::units::rounding(1) * run_length;
         if first.coarse && halvable {
             halvings += 1;
+            motion_core::trace::line("select", || format!("h halved: too coarse on a path (halvings {halvings})"));
             continue;
         }
         // The start segments extended where the longest τ_mem asks (spec §6): along their walks, nothing walked
@@ -441,10 +446,12 @@ pub fn select(
             memory = first.memory;
             length = length_of(memory, run_length);
             paths = noded(&strata::draw(&scouted.runs, &scout_model, &*walks, n, length, run_length, anchor, memory, scouted.tau)?)?;
+            let begun = std::time::Instant::now();
             let (r, g) = two(paths::walk_kept_many(&paths, &reference, vec![(&reference, true, Some(ref_kept)), (&scout_model, false, Some(g_kept))]));
             let ((rw, rk, w1), (gw, gk, w2)) = (r?, g?);
             (ref_walk, ref_kept, g_walk, g_kept) = (rw, rk, gw, gk);
             work += w1 + w2;
+            trace_walk("extend", &paths, (w1, w2), begun, &mut counts);
             let (f, w) = paths::combine(&paths, &[&reference, &scout_model], vec![ref_walk.clone(), g_walk.clone()])?;
             work += w;
             first = f;
@@ -465,10 +472,12 @@ pub fn select(
             paths.set.paths.extend(late_noded.set.paths);
             paths.late = late.late;
             strata::windows(&mut paths, anchor, memory);
+            let begun = std::time::Instant::now();
             let (r, g) = two(paths::walk_kept_many(&paths, &reference, vec![(&reference, true, Some(ref_kept)), (&scout_model, false, Some(g_kept))]));
             let ((rw, rk, w1), (gw, gk, w2)) = (r?, g?);
             (ref_walk, ref_kept, g_walk, g_kept) = (rw, rk, gw, gk);
             work += w1 + w2;
+            trace_walk("late", &paths, (w1, w2), begun, &mut counts);
             let (f, w) = paths::combine(&paths, &[&reference, &scout_model], vec![ref_walk.clone(), g_walk.clone()])?;
             work += w;
             first = f;
@@ -531,6 +540,7 @@ pub fn select(
                 *work += w;
                 // Its τ_mem past L/5 (the reference's and G's are within): L grows, this walk kept to extend.
                 if length_of(accounts.memory, run_length) > length {
+                    motion_core::trace::line("select", || format!("candidate {} states: its τ_mem {:.3} µs lengthens L, the round again", c.p.states.len(), accounts.memory));
                     longer.set(Some(longer.get().map_or(accounts.memory, |m| m.max(accounts.memory))));
                     stash.borrow_mut().push((c.p.clone(), paths.spacing, ck));
                     return Err(LONGER.to_string());
@@ -552,6 +562,10 @@ pub fn select(
             let e_path = e_path_of(&errs, &looks);
             let (reads, targets) = reads_of(&looks, Some(&e_path));
             let verdict = judge(&errs, &reads, &targets);
+            motion_core::trace::line("select", || {
+                let t: Vec<String> = tightest(&looks, &reads, &targets).into_iter().map(|(a, b)| format!("{a} ({b})")).collect();
+                format!("candidate {} states {:?}: {verdict:?}; tightest {}", c.p.states.len(), c.p.states, t.join("; "))
+            });
             let nodes = decided_by_nodes(&errs, &looks, &reads, &targets, verdict);
             Ok(Assessed { model, errs, looks, verdict, nodes, path_work, per_trajectory: per_us_t * path_work / g_work })
         };
@@ -609,6 +623,7 @@ pub fn select(
         // the accounts alone (above).
         if nodes_decide && halvable {
             halvings += 1;
+            motion_core::trace::line("select", || format!("h halved: e_nodes decides a verdict (halvings {halvings})"));
             continue;
         }
         // The doubling (spec §5).
@@ -790,9 +805,61 @@ pub fn select(
             }
         };
         let e_path = e_path_of(&errs, &looks);
+        if motion_core::trace::on() {
+            let (without, targets) = reads_of(&looks, None);
+            let (with, _) = reads_of(&looks, Some(&e_path));
+            let (bare, booked) = (judge(&errs, &without, &targets), judge(&errs, &with, &targets));
+            let judged: Vec<String> = record.iter().map(|(c, j, _)| format!("{}:{j:?}", c.p.states.len())).collect();
+            counts.push(("h_us".into(), format!("{:.6}", paths.spacing)));
+            counts.push(("substeps".into(), paths.substeps.to_string()));
+            counts.push(("length_us".into(), format!("{length:.3}")));
+            counts.push(("paths".into(), paths.set.paths.len().to_string()));
+            counts.push(("judged".into(), judged.join(",")));
+            counts.push(("chosen".into(), p.states.len().to_string()));
+            for (i, (t, _)) in tightest(&looks, &with, &targets).into_iter().enumerate() {
+                counts.push((format!("tight{}", i + 1), t));
+            }
+            motion_core::trace::line("select", || format!("chosen {} states; the recheck's condition: without e_path {bare:?}, with {booked:?}", p.states.len()));
+            motion_core::trace::line("select", || format!("counts {}", counts.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ")));
+        }
         let context = Context { reference, chosen: model, atom, times, n, spacing: paths.spacing, substeps: paths.substeps, length, run: run_length, memory, anchor, step: scouted.tau, floors: *floors, looks, e_path };
         return Ok((Choice { p, accounts: errs, record, failures, context: Some(Arc::new(context)) }, work));
     }
+}
+
+/// The stage log's account of one walk of the paths (`motion_core::trace`): its nodes on the start segments and the
+/// run's ends, the reference's and G's counted work, its wall time; its nodes and work kept for the selection's counts.
+fn trace_walk(what: &str, paths: &crate::paths::Paths, work: (Work, Work), begun: std::time::Instant, counts: &mut Vec<(String, String)>) {
+    if !motion_core::trace::on() {
+        return;
+    }
+    let start: usize = paths.set.paths.iter().filter(|p| !p.late).map(|p| p.nodes.len()).sum();
+    let late: usize = paths.set.paths.iter().filter(|p| p.late).map(|p| p.nodes.len()).sum();
+    counts.push((format!("nodes.{what}"), format!("{start}+{late}")));
+    counts.push((format!("work.{what}"), format!("{:.4e}+{:.4e}", work.0 .0, work.1 .0)));
+    motion_core::trace::line("select", || {
+        format!(
+            "walk {what}: {} paths, nodes {start} start + {late} run's end, h {:.4} µs, {} sub-steps, L {:.1} µs; work reference {:.3e}, G {:.3e}; {:.1} s",
+            paths.set.paths.len(),
+            paths.spacing,
+            paths.substeps,
+            paths.length,
+            work.0 .0,
+            work.1 .0,
+            begun.elapsed().as_secs_f64()
+        )
+    });
+}
+
+/// The three looks nearest their targets by their upper ends (`Read::most` at CONFIDENCE over the target), as the stage
+/// log shows them: `quantity@output:ratio`, then the read, its SE and the target.
+fn tightest(looks: &[Look], reads: &[Read], targets: &[f64]) -> Vec<(String, String)> {
+    let mut rows: Vec<(f64, usize)> = reads.iter().zip(targets).enumerate().map(|(i, (r, t))| (r.most(CONFIDENCE) / t, i)).collect();
+    rows.sort_by(|a, b| b.0.total_cmp(&a.0));
+    rows.iter()
+        .take(3)
+        .map(|&(ratio, i)| (format!("{:?}@{}:{ratio:.3}", looks[i].quantity, looks[i].output), format!("read {:.3e}, se {:.3e}, target {:.3e}", reads[i].x, reads[i].se, targets[i])))
+        .collect()
 }
 
 /// The levels below the walks' step the probe goes to at most (the prototype's `FINEST_LEVEL`, impl-s select.rs l.570:
@@ -860,6 +927,7 @@ fn probe_spacing(scouted: &Scouted, reference: &Model, pilot: &Model, walks: &dy
     }
     let one = strata::stretch(&scouted.runs, pilot, walks, longest.walk, 0.0, span)?.ok_or("the probe's walk holds no reading")?;
     let window = (0.0, span);
+    motion_core::trace::line("select", || format!("probe on walk {} over [0, {span:.2}] µs", longest.walk));
     let probe = crate::paths::Paths { set: crate::paths::PathSet { paths: vec![one] }, spacing: paths.spacing, length: span, windows: vec![window], window_ids: vec![0], run: paths.run, late: None, substeps: 1, step: paths.step, memory: 0.0 };
     let mut h = step;
     while 2.0 * h * 8.0 <= span {
@@ -884,10 +952,21 @@ fn probe_spacing(scouted: &Scouted, reference: &Model, pilot: &Model, walks: &dy
                 k
             }
         };
+        let begun = std::time::Instant::now();
         let (e, w) = paths::probe(&at, reference, pilot, k)?;
         work += w;
         levels.push((h, e));
+        let level = |then: &str| {
+            let nodes = at.set.paths.first().map_or(0, |p| p.nodes.len());
+            motion_core::trace::line("select", || {
+                format!(
+                    "probe h {h:.4} µs, {sub} sub-steps, {nodes} nodes, P {k}: e_nodes {:.3e} / {:.3e}, e_steps {:.3e} / {:.3e} against {rows:.1e} / {motion:.1e}; {:.2} s; {then}",
+                    e.nodes[0], e.nodes[1], e.steps[0], e.steps[1], begun.elapsed().as_secs_f64()
+                )
+            })
+        };
         if (e.steps[0] > rows || e.steps[1] > motion) && sub < most_substeps {
+            level("sub-steps doubled");
             sub *= 2;
             continue;
         }
@@ -895,8 +974,10 @@ fn probe_spacing(scouted: &Scouted, reference: &Model, pilot: &Model, walks: &dy
         let coarser = levels.iter().rev().skip(1).find(|l| l.0 > h);
         let converging = coarser.is_some_and(|l| e.nodes[0] <= 0.5 * l.1.nodes[0] && e.nodes[1] <= 0.5 * l.1.nodes[1]);
         if (met && converging) || h <= finest {
+            level(if met && converging { "taken" } else { "taken at the finest level" });
             return Ok((h, sub, work));
         }
+        level(if met { "h halved: not yet converging" } else { "h halved" });
         // The next level from one sub-step again (the coordinator's ruling of 2026-11-26): a coarser level's
         // sub-steps are not carried down.
         (h, sub) = (0.5 * h, 1);
