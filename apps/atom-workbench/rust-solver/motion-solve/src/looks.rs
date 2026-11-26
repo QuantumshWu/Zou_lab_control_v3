@@ -12,7 +12,7 @@
 //!   bounds -- the uncounted share u on the probabilities, booked whole (`15_stats.md` §2.3); the dropped tier's
 //!   distance D (`DropBound::distance`); T's share move (`Estimate::moved`, w = u + D/(1 − D)); the table nodes'
 //!   deviation (`13_node.md` §4: the rows by X̄_pop·|dO/dt|, T by x̄_T·T, the push by (x̄_pop + x̄_T)·|ā|, the velocity by
-//!   (X̄_pop + X̄_T)·|ā|, X̄ the trajectories' mean ∫x dt over the run and x̄ = X̄/end); the explicit model's fast
+//!   (X̄_pop + X̄_T)·|ā|, X̄(t) the held atoms' mean ∫x dt to the time and x̄ = X̄/end of the whole run); the explicit model's fast
 //!   part of the force noise (`Outcome::fast_account`, the K_f map's error and the white-noise approximation's, ∫x dt
 //!   alike) on T by x̄·T, beside the node deviation -- the old engine's "optical" item, now a model error in A. c the step error the pilot read
 //!   for the look, S the look's own interval at the Šidák tail of the family.
@@ -133,7 +133,7 @@ pub(crate) struct Strict {
     pub uncounted: f64,
     /// The dropped tier's distance D at the output.
     pub dropped: f64,
-    /// X̄_pop, X̄_T (µs) and x̄_pop, x̄_T.
+    /// X̄_pop(t), X̄_T(t) (µs) at the output, and x̄_pop, x̄_T.
     pub deviation: (f64, f64),
     pub rate: (f64, f64),
     /// K_max (rad/µs) of the share move.

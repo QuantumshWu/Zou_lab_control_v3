@@ -39,3 +39,21 @@ fn items_take_each_part_at_its_largest_share() {
     assert!((items[1].estimate - 0.3).abs() < 1e-15);
     assert!((items[2].estimate - 0.4).abs() < 1e-15);
 }
+
+/// X̄(t) is the held atoms' mean ∫x dt to the time (`13_node.md` §4, the old engine's `deviation_at`; AUDIT2_FINAL E10:
+/// the whole run's X̄ at every time ate the target): an atom lost before t and a time no atom is held at take nothing.
+#[test]
+fn held_deviation_is_the_held_atoms_mean_to_the_time() {
+    use crate::testkit::{outcome, reading, trajectory};
+    use motion_step::Fate;
+    let at = |t: f64, held: bool, x: f64| motion_step::Reading { deviation: (x, 2.0 * x), ..reading(t, held, vec![1.0], [0.0; 3]) };
+    let runs = vec![
+        (trajectory(0, 3.0), outcome(Fate::Held, vec![at(1.0, true, 0.1), at(2.0, true, 0.3)], 0.0, 0, 0.0)),
+        (trajectory(1, 3.0), outcome(Fate::Held, vec![at(1.0, true, 0.2), at(2.0, true, 0.5)], 0.0, 0, 0.0)),
+        (trajectory(2, 3.0), outcome(Fate::Lost { t: 1.5 }, vec![at(1.0, true, 0.6), at(2.0, false, 0.9)], 0.0, 0, 0.0)),
+    ];
+    let close = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-15 && (a.1 - b.1).abs() < 1e-15;
+    assert!(close(held_deviation(&runs, 1.0), (0.3, 0.6)));
+    assert!(close(held_deviation(&runs, 2.0), (0.4, 0.8)));
+    assert_eq!(held_deviation(&runs, 2.5), (0.0, 0.0));
+}

@@ -12,7 +12,7 @@
 
 use crate::looks::{analysis_quantities, evidence, kind, model_error, quantities, two_sided_tail, Scales, Strict, UNMEASURED};
 use crate::messages::{Outbox, Stage};
-use crate::observe::{observation_at, outputs, photon_k2, Schedule};
+use crate::observe::{observation_at, outputs, photon_k2, reading_at, Schedule};
 use crate::pilot::{unseen_count, Settled};
 use crate::result::{assemble, Assembly};
 use crate::runs::{numbers_of_groups, Runner};
@@ -71,9 +71,9 @@ pub(crate) fn ledger(
 ) -> (Ledger, Vec<f64>, Verdict) {
     let scales = Scales::of(photon_k2(runs), schedule.context.trap_frequencies, hbar_over_mass);
     let n = runs.len().max(1);
-    let deviation = runs.iter().fold((0.0, 0.0), |a, (_, o)| (a.0 + o.deviation.0, a.1 + o.deviation.1));
-    let deviation = (deviation.0 / n as f64, deviation.1 / n as f64);
-    let rate = (deviation.0 / schedule.end, deviation.1 / schedule.end);
+    // The rates x̄ = X̄/end of the whole run (T and the push, `13_node.md` §4); X̄(t) per time below (`held_deviation`).
+    let whole = runs.iter().fold((0.0, 0.0), |a, (_, o)| (a.0 + o.deviation.0, a.1 + o.deviation.1));
+    let rate = (whole.0 / n as f64 / schedule.end, whole.1 / n as f64 / schedule.end);
     let fast_sum = runs.iter().fold((0.0, 0.0), |a, (_, o)| (a.0 + o.fast_account.0, a.1 + o.fast_account.1));
     let fast_parts = (fast_sum.0 / n as f64 / schedule.end, fast_sum.1 / n as f64 / schedule.end);
     let fast = fast_parts.0 + fast_parts.1;
@@ -97,7 +97,7 @@ pub(crate) fn ledger(
         }
         let push = o.push.map(|p| p.map_or(0.0, |e| e.value.abs()));
         let path = o.path.map(|p| p.unwrap_or(0.0));
-        let strict = Strict { uncounted: o.uncounted, dropped: dropped.distance(o.t), deviation, rate, kinetic, fast };
+        let strict = Strict { uncounted: o.uncounted, dropped: dropped.distance(o.t), deviation: held_deviation(runs, o.t), rate, kinetic, fast };
         for (q, e, target) in quantities(o, schedule.halves[k], &scales) {
             let slope = slope(outputs, k, q);
             let step = step_of(accounting.settled.and_then(|s| s.step_errors.get(k)), q);
@@ -106,7 +106,7 @@ pub(crate) fn ledger(
     }
     for (i, o) in analysis.iter().enumerate() {
         let k = schedule.times.partition_point(|&t| t < o.t).min(schedule.times.len() - 1);
-        let strict = Strict { uncounted: o.uncounted, dropped: dropped.distance(o.t), deviation, rate, kinetic, fast };
+        let strict = Strict { uncounted: o.uncounted, dropped: dropped.distance(o.t), deviation: held_deviation(runs, o.t), rate, kinetic, fast };
         let path = o.path.map(|p| p.unwrap_or(0.0));
         for (q, e, target) in analysis_quantities(o, &scales) {
             let step = step_of(accounting.settled.and_then(|s| s.analysis_errors.get(i)), q);
@@ -157,6 +157,24 @@ pub(crate) fn ledger(
         });
     }
     (ledger, needs, stop)
+}
+
+/// X̄(t) (`13_node.md` §4: the shown quantities move by X̄_pop(t)·|dO/dt|, the velocity by (X̄_pop + X̄_T)·|ā|; the
+/// old engine's `deviation_at`, "X̄ the held atoms' mean ∫x dt to the time"): the mean of the runs' ∫x dt to t
+/// (`Reading::deviation`) over the atoms held at t; zero where none is.
+pub(crate) fn held_deviation(runs: &[(Trajectory, Outcome)], t: f64) -> (f64, f64) {
+    let (mut sum, mut held) = ((0.0, 0.0), 0usize);
+    for (_, o) in runs {
+        if let Some(r) = reading_at(o, t).filter(|r| r.held) {
+            sum = (sum.0 + r.deviation.0, sum.1 + r.deviation.1);
+            held += 1;
+        }
+    }
+    if held == 0 {
+        (0.0, 0.0)
+    } else {
+        (sum.0 / held as f64, sum.1 / held as f64)
+    }
 }
 
 /// The fast part's items (the old engine's "optical" items, `Outcome::fast_account`): each T's relative error, only

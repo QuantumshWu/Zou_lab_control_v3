@@ -78,6 +78,9 @@ pub struct Reading {
     /// Position (µm) and wave number (1/µm), the step's path's value there.
     pub r: Vec3,
     pub kappa: Vec3,
+    /// The trajectory's ∫x dt (x_pop, x_T) to the reading (µs, `13_node.md` §4): through the step the reading lies in
+    /// (the last held step's once lost) -- the ledger's X̄(t).
+    pub deviation: (f64, f64),
     /// Per lab axis the values of this reading's window (`Reads`), summed over the window's own span; filled when the
     /// trajectory passes the upper end, so a window may reach past `t`. Lost within or before the window: the part the
     /// atom was held in (upper cut at the loss, `one` its length; empty, `one` = 0, when lost before it). None where
@@ -283,7 +286,7 @@ impl<'m> Run<'m> {
             }
             self.work += w.0 + 600.0;
             self.rows = seen.rows.clone();
-            self.readings.push(Reading { t: *t, held: true, rows: seen.rows.clone(), r, kappa, windows: [None, None, None] });
+            self.readings.push(Reading { t: *t, held: true, rows: seen.rows.clone(), r, kappa, deviation: self.deviation, windows: [None, None, None] });
             self.states.push(State { t: *t, r, kappa, psi: seen.psi.clone(), jumps: seen.jumps, log_norm: seen.log_norm, cut: None });
         }
     }
@@ -496,7 +499,7 @@ impl Trajectory {
         if let Fate::Lost { t } = fate {
             let _ = t;
             for &s in &stops[run.next_stop.min(stops.len())..] {
-                run.readings.push(Reading { t: s, held: false, rows: run.rows.clone(), r: run.state.r, kappa: run.state.kappa, windows: [None, None, None] });
+                run.readings.push(Reading { t: s, held: false, rows: run.rows.clone(), r: run.state.r, kappa: run.state.kappa, deviation: run.deviation, windows: [None, None, None] });
             }
         }
         let held_or_lost = matches!(fate, Fate::Held | Fate::Lost { .. });
@@ -560,6 +563,7 @@ impl Trajectory {
             rows: run.rows.clone(),
             r: run.state.r,
             kappa: run.state.kappa,
+            deviation: run.deviation,
             windows: [None, None, None],
         });
         let lost = matches!(fate, Fate::Lost { .. });
