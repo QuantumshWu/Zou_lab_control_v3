@@ -16,5 +16,5 @@ pub(crate) fn outcome(fate: Fate, readings: Vec<Reading>, work: f64, jumps: u64,
 
 /// A reading at t with the given rows and κ, no windows.
 pub(crate) fn reading(t: f64, held: bool, rows: Vec<f64>, kappa: [f64; 3]) -> Reading {
-    Reading { t, held, rows, r: [0.0; 3], kappa, deviation: (0.0, 0.0), windows: [None, None, None] }
+    Reading { t, held, rows, r: [0.0; 3], kappa, deviation: (0.0, 0.0), lifted: 0.0, windows: [None, None, None] }
 }

@@ -22,7 +22,7 @@ use motion_core::Work;
 use motion_model::Model;
 use motion_select::Choice;
 use motion_stats::{estimate, Account, Item, Ledger, Look, Observation, Outputs, Quantity, Verdict};
-use motion_step::{Outcome, Trajectory};
+use motion_step::{Fate, Outcome, Trajectory};
 use std::time::Instant;
 
 /// The product's trajectories and its ledger (skeleton-added).
@@ -97,7 +97,7 @@ pub(crate) fn ledger(
         }
         let push = o.push.map(|p| p.map_or(0.0, |e| e.value.abs()));
         let path = o.path.map(|p| p.unwrap_or(0.0));
-        let strict = Strict { uncounted: o.uncounted, dropped: dropped.distance(o.t), deviation: held_deviation(runs, o.t), rate, kinetic, fast };
+        let strict = Strict { uncounted: o.uncounted, dropped: dropped.distance(o.t), deviation: held_deviation(runs, o.t), rate, lifted: held_lift(runs, o.t), kinetic, fast };
         for (q, e, target) in quantities(o, schedule.halves[k], &scales) {
             let slope = slope(outputs, k, q);
             let step = step_of(accounting.settled.and_then(|s| s.step_errors.get(k)), q);
@@ -106,7 +106,7 @@ pub(crate) fn ledger(
     }
     for (i, o) in analysis.iter().enumerate() {
         let k = schedule.times.partition_point(|&t| t < o.t).min(schedule.times.len() - 1);
-        let strict = Strict { uncounted: o.uncounted, dropped: dropped.distance(o.t), deviation: held_deviation(runs, o.t), rate, kinetic, fast };
+        let strict = Strict { uncounted: o.uncounted, dropped: dropped.distance(o.t), deviation: held_deviation(runs, o.t), rate, lifted: held_lift(runs, o.t), kinetic, fast };
         let path = o.path.map(|p| p.unwrap_or(0.0));
         for (q, e, target) in analysis_quantities(o, &scales) {
             let step = step_of(accounting.settled.and_then(|s| s.analysis_errors.get(i)), q);
@@ -173,6 +173,25 @@ pub(crate) fn held_deviation(runs: &[(Trajectory, Outcome)], t: f64) -> (f64, f6
     } else {
         (sum.0 / held as f64, sum.1 / held as f64)
     }
+}
+
+/// The lift's tail on the shown rows at t (`Strict::lifted`): the held readings' `Reading::lifted` summed over the
+/// counted trajectories -- those read at t, and those lost before it --, as the rows' estimator sums and counts them
+/// (`observe::observation_at`); zero where none is counted.
+pub(crate) fn held_lift(runs: &[(Trajectory, Outcome)], t: f64) -> f64 {
+    let (mut sum, mut counted) = (0.0, 0usize);
+    for (_, o) in runs {
+        match reading_at(o, t) {
+            Some(r) => {
+                counted += 1;
+                if r.held {
+                    sum += r.lifted;
+                }
+            }
+            None => counted += matches!(o.fate, Fate::Lost { t: lost } if lost <= t) as usize,
+        }
+    }
+    if counted == 0 { 0.0 } else { sum / counted as f64 }
 }
 
 /// The fast part's items (the old engine's "optical" items, `Outcome::fast_account`): each T's relative error, only

@@ -498,10 +498,11 @@ fn model_structure_beats_are_node_slots() {
 /// A reading is a bystander (`14_step.md` §9; AUDIT2_flow_measured §9.2): at one point the node made with the lift and
 /// the node made without it carry the same generator, decay, jump elements, channels and deviation bit for bit -- the
 /// lift adds no term to them, it only fills the lift -- on the table road and on the point fold, at points of
-/// different terms, on a scene that splits and one that does not.
+/// different terms, on a scene that splits and one that does not. The lift's tail at its own terms is the lifted node's
+/// alone (`Node::lift_tail`, the reading's account), never in its deviation: zero without the lift and off the tables.
 #[test]
 fn model_lift_leaves_the_node_unchanged() {
-    let mut tabled = 0;
+    let (mut tabled, mut tails) = (0, 0);
     for name in ["tweezer-beam", "PGC3D"] {
         let (scene, atom, tweezer) = if name == "PGC3D" { pgc3d() } else { let (s, a, t, _) = setup(name); (s, a, t) };
         let (mut model, _) = Model::build(scene, atom, tweezer, ground(), None, 100.0, &|_, _| 10.0).expect("the model");
@@ -515,13 +516,20 @@ fn model_lift_leaves_the_node_unchanged() {
                 assert_eq!(a.decay, b.decay, "{name} {road}: the decay");
                 assert_eq!((&a.jump, &a.jump_grad), (&b.jump, &b.jump_grad), "{name} {road}: the jump elements");
                 assert_eq!(a.deviation, b.deviation, "{name} {road}: the deviation");
+                assert_eq!(a.lift_tail, 0.0, "{name} {road}: no lift, no tail");
+                assert!(b.lift_tail.is_finite() && b.lift_tail >= 0.0, "{name} {road}: {}", b.lift_tail);
                 assert_eq!(format!("{:?}", a.channels()), format!("{:?}", b.channels()), "{name} {road}: the channels");
             };
-            same(&model.node(r, kappa, t, Making::default()).unwrap(), &model.node(r, kappa, t, lifted).unwrap(), "node");
-            same(&model.point_node(r, kappa, t, Making::default()).unwrap(), &model.point_node(r, kappa, t, lifted).unwrap(), "point fold");
+            let node = model.node(r, kappa, t, lifted).unwrap();
+            same(&model.node(r, kappa, t, Making::default()).unwrap(), &node, "node");
+            tails += (model.tables().is_some() && node.lift_tail > 0.0) as usize;
+            let point = model.point_node(r, kappa, t, lifted).unwrap();
+            same(&model.point_node(r, kappa, t, Making::default()).unwrap(), &point, "point fold");
+            assert_eq!(point.lift_tail, 0.0, "{name}: off the tables no tail");
         }
     }
     assert!(tabled > 0, "a scene with tables");
+    assert!(tails > 0, "the tables' lifted nodes carry their lift's tail");
 }
 
 /// most (spec 13 §3.2, PLAN l.265), read in the pass that writes the node: on the written node before D12 it equals

@@ -79,6 +79,8 @@ impl State {
 pub(crate) struct Bystander {
     pub t: f64,
     pub rows: Vec<f64>,
+    /// The bound on each shown row by the lift's tail (`Ctx::rows`).
+    pub lifted: f64,
     pub psi: Vec<C64>,
     pub jumps: u64,
     pub log_norm: f64,
@@ -240,26 +242,43 @@ impl<'m> Context<'m> {
     /// The shown rows of x (spec 14 §9; 13 §1 `lift`): P's states their own |x_p|², the folded states Q (the fold
     /// plan's `q`, the lift's rows in their order) the lift's |(Lx)_q|², the reading step's middle node's, all normalized to Σ = 1.
     /// Precondition: the node made with `Making { lift: true }` (a reading step's middle); without a lift Q's rows are
-    /// zero. Work: n_Q·n `COMPLEX` + 4·32.
-    pub fn rows(&self, node: &Node, x: &[C64]) -> (Vec<f64>, Work) {
+    /// zero. With them the bound the lift's tail ε (`Node::lift_tail`, per element) puts on every shown row: |δ(Lx)_q| ≤
+    /// d = ε·Σ_p|x_p|, so the unnormalized Q row moves by δr_q ≤ (2|(Lx)_q| + d)·d, the total by δT = Σ_q δr_q, and a
+    /// normalized row s_i by at most (δr_i + s_i·δT)/(T − δT) (P's rows δr = 0); one where δT ≥ T. Zero without the lift.
+    /// Work: n_Q·n `COMPLEX` + 4·32, with the lift n + 8·n_Q more.
+    pub fn rows(&self, node: &Node, x: &[C64]) -> (Vec<f64>, f64, Work) {
         let retained = &self.model.retained().states;
         let mut rows = vec![0.0; motion_atom::STATES];
         for (p, &s) in retained.iter().enumerate() {
             rows[s] = x[p].norm_sqr();
         }
         let mut work = 4.0 * motion_atom::STATES as f64;
+        let mut moved: Vec<(usize, f64)> = Vec::new();
         if let Some((lift, _)) = node.lift() {
             let n = x.len();
+            let d = node.lift_tail() * x.iter().map(|c| c.norm_sqr().sqrt()).sum::<f64>();
             // The lift's rows are the fold plan's Q states, in its order (`FoldPlan::q`).
             let folded = &self.model.fold_plan().q;
             for (q, &s) in folded.iter().enumerate().take(lift.len() / n.max(1)) {
                 let a = (0..n).fold(C64::ZERO, |acc, p| acc.mul_add(lift[q * n + p], x[p]));
                 rows[s] = a.norm_sqr();
+                moved.push((s, (2.0 * a.norm_sqr().sqrt() + d) * d));
             }
-            work += COMPLEX * lift.len() as f64;
+            work += COMPLEX * lift.len() as f64 + (n + 8 * moved.len()) as f64;
         }
         let total: f64 = rows.iter().sum();
-        (rows.iter().map(|r| r / total).collect(), Work(work))
+        let shown: Vec<f64> = rows.iter().map(|r| r / total).collect();
+        let whole: f64 = moved.iter().map(|m| m.1).sum();
+        let lifted = if whole == 0.0 {
+            0.0
+        } else if whole < total {
+            let most_shown = shown.iter().copied().fold(0.0, f64::max);
+            let most_q = moved.iter().map(|&(s, m)| m + shown[s] * whole).fold(0.0, f64::max);
+            (most_q.max(most_shown * whole) / (total - whole)).min(1.0)
+        } else {
+            1.0
+        };
+        (shown, lifted, Work(work))
     }
 }
 
@@ -732,7 +751,7 @@ impl Step {
                 while next_stop < stops.len() && fraction(stops[next_stop]) <= end {
                     let s = fraction(stops[next_stop]).max(s_a);
                     let (x, w) = picture.state_at(&skip, s);
-                    let (rows, w1) = ctx.rows(&mid, &x);
+                    let (rows, lifted, w1) = ctx.rows(&mid, &x);
                     work += w.0 + w1.0;
                     // The law at the reading: the stretch's start less the hazard's integral to it.
                     let mut law = law_start;
@@ -751,7 +770,7 @@ impl Step {
                     }
                     let norm: f64 = x.iter().map(|c| c.norm_sqr()).sum();
                     let psi: Vec<C64> = to_psi(&x, s).iter().map(|c| c.scale(1.0 / norm.sqrt())).collect();
-                    readings.push(Bystander { t: stops[next_stop], rows, psi, jumps: state.jumps, log_norm: law });
+                    readings.push(Bystander { t: stops[next_stop], rows, lifted, psi, jumps: state.jumps, log_norm: law });
                     next_stop += 1;
                 }
                 let x_end = match x_end {
@@ -810,12 +829,12 @@ impl Step {
         }
         // Every stop of the step is read: one at the step's end (or a rounding past it) is read on the end state.
         if next_stop < stops.len() {
-            let (rows, w) = ctx.rows(&mid, &x_a);
+            let (rows, lifted, w) = ctx.rows(&mid, &x_a);
             work += w.0;
             let norm: f64 = x_a.iter().map(|c| c.norm_sqr()).sum();
             let psi: Vec<C64> = to_psi(&x_a, 0.5).iter().map(|c| c.scale(1.0 / norm.sqrt())).collect();
             for &t in &stops[next_stop..] {
-                readings.push(Bystander { t, rows: rows.clone(), psi: psi.clone(), jumps: state.jumps, log_norm: law_a });
+                readings.push(Bystander { t, rows: rows.clone(), lifted, psi: psi.clone(), jumps: state.jumps, log_norm: law_a });
             }
         }
         // The kick at r_h.

@@ -985,6 +985,8 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
             reached = j_lift;
         }
         work += lay(fold, (&sc.sums, j_lift - 1), &padded, Part::Lift, &point.grad_s, &sc.we, node);
+        // Its tail there, absolute (the largest group's, over no most): the reading's account, not the node's deviation.
+        node.lift_tail = tail_of(sc, lift_kind, row, j_lift, 1.0);
         most[lift_kind] = lift_most(node);
         work += Work(3.0 * node.lift.len() as f64);
     }

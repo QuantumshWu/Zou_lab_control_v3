@@ -12,7 +12,8 @@
 //!   bounds -- the uncounted share u on the probabilities, booked whole (`15_stats.md` §2.3); the dropped tier's
 //!   distance D (`DropBound::distance`); T's share move (`Estimate::moved`, w = u + D/(1 − D)); the table nodes'
 //!   deviation (`13_node.md` §4: the rows by X̄_pop·|dO/dt|, T by x̄_T·T, the push by (x̄_pop + x̄_T)·|ā|, the velocity by
-//!   (X̄_pop + X̄_T)·|ā|, X̄(t) the held atoms' mean ∫x dt to the time and x̄ = X̄/end of the whole run); the explicit model's fast
+//!   (X̄_pop + X̄_T)·|ā|, X̄(t) the held atoms' mean ∫x dt to the time and x̄ = X̄/end of the whole run); the lift's tail on
+//!   the rows (`Reading::lifted`, the held readings' bounds over the counted trajectories); the explicit model's fast
 //!   part of the force noise (`Outcome::fast_account`, the K_f map's error and the white-noise approximation's, ∫x dt
 //!   alike) on T by x̄·T, beside the node deviation -- the old engine's "optical" item, now a model error in A. c the step error the pilot read
 //!   for the look, S the look's own interval, at one look (`own_interval`; the old engine's `shown_statistics` and
@@ -154,6 +155,9 @@ pub(crate) struct Strict {
     /// X̄_pop(t), X̄_T(t) (µs) at the output, and x̄_pop, x̄_T.
     pub deviation: (f64, f64),
     pub rate: (f64, f64),
+    /// The lift's tail on the shown rows at the output: Σ over the held readings of `Reading::lifted` over the counted
+    /// trajectories (the rows' estimator's own sum and count).
+    pub lifted: f64,
     /// K_max (rad/µs) of the share move.
     pub kinetic: f64,
     /// The explicit model's fast-part account (`Outcome::fast_account`), T's relative error: the trajectories' mean
@@ -166,7 +170,8 @@ impl Strict {
     /// output; `push` |ā| per axis; `path` the cloud's path ‖x̄_P‖ per axis (`Outputs::path`, √(rad/µs)).
     pub fn bound(&self, quantity: Quantity, estimate: f64, slope: f64, push: [f64; 3], path: [f64; 3]) -> f64 {
         match quantity {
-            Quantity::Row(_) | Quantity::Loss => self.uncounted + self.dropped + self.deviation.0 * slope,
+            Quantity::Row(_) => self.uncounted + self.dropped + self.deviation.0 * slope + self.lifted,
+            Quantity::Loss => self.uncounted + self.dropped + self.deviation.0 * slope,
             Quantity::Temperature => {
                 let w = self.uncounted + self.dropped / (1.0 - self.dropped).max(f64::MIN_POSITIVE);
                 let moved: f64 = path.iter().map(|&x| Estimate::moved(w.min(1.0), self.kinetic, x)).sum::<f64>() / 3.0;

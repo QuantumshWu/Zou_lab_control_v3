@@ -80,6 +80,9 @@ pub struct Reading {
     /// The trajectory's ∫x dt (x_pop, x_T) to the reading (µs, `13_node.md` §4): through the step the reading lies in
     /// (the last held step's once lost) -- the ledger's X̄(t).
     pub deviation: (f64, f64),
+    /// The bound the lift's tail puts on each shown row here (absolute; `Ctx::rows`, `Node::lift_tail`): the ledger's
+    /// strict part of the rows (`motion-solve` looks.rs `Strict::lifted`). Zero once lost (the rows are then not counted).
+    pub lifted: f64,
     /// Per lab axis the values of this reading's window (`Reads`), summed over the window's own span; filled when the
     /// trajectory passes the upper end, so a window may reach past `t`. Lost within or before the window: the part the
     /// atom was held in (upper cut at the loss, `one` its length; empty, `one` = 0, when lost before it). None where
@@ -247,7 +250,7 @@ impl<'m> Run<'m> {
             }
             self.work += w.0 + 600.0;
             self.rows = seen.rows.clone();
-            self.readings.push(Reading { t: *t, held: true, rows: seen.rows.clone(), r, kappa, deviation: self.deviation, windows: [None, None, None] });
+            self.readings.push(Reading { t: *t, held: true, rows: seen.rows.clone(), r, kappa, deviation: self.deviation, lifted: seen.lifted, windows: [None, None, None] });
             self.states.push(State { t: *t, r, kappa, psi: seen.psi.clone(), jumps: seen.jumps, log_norm: seen.log_norm, cut: None });
         }
     }
@@ -450,7 +453,7 @@ impl Trajectory {
         if let Fate::Lost { t } = fate {
             let _ = t;
             for &s in &stops[run.next_stop.min(stops.len())..] {
-                run.readings.push(Reading { t: s, held: false, rows: run.rows.clone(), r: run.state.r, kappa: run.state.kappa, deviation: run.deviation, windows: [None, None, None] });
+                run.readings.push(Reading { t: s, held: false, rows: run.rows.clone(), r: run.state.r, kappa: run.state.kappa, deviation: run.deviation, lifted: 0.0, windows: [None, None, None] });
             }
         }
         let held_or_lost = matches!(fate, Fate::Held | Fate::Lost { .. });
