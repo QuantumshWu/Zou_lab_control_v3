@@ -4,7 +4,7 @@ use super::*;
 fn a_steady_state_s_kick_is_its_force_over_the_step_less_the_reference() {
     // n = 2, x = |0⟩ on four points of total weight τ: Δκ_i = −τ·Re G_i,00 + τ·∇V_ref,i.
     let tau = 0.3;
-    let (mut sums, _) = Sums::new(1, 1, 2);
+    let (mut sums, _) = Sums::new(1, 1, &Pattern::of(&[vec![0, 1]], 2));
     let x = [C64::real(2.0), C64::ZERO];
     for _ in 0..4 {
         sums.add(0.25 * tau, &[1.0], &[C64::ONE], &x);

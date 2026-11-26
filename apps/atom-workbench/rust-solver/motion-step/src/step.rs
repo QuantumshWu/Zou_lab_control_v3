@@ -13,7 +13,7 @@ use crate::brownian::Brownian;
 use crate::cut;
 use crate::domain::{fastest_decay, resolved};
 use crate::jump::find;
-use crate::kick::{kick, Sums};
+use crate::kick::{kick, Pattern, Sums};
 use crate::noise::{diffusion, factor, fast_noise_on_step, spreading, through, total_force};
 use crate::photon::{channels_at, emit, ChannelLayout};
 use crate::picture::{Picture, Term};
@@ -161,6 +161,8 @@ pub(crate) struct Context<'m> {
     pub limit: f64,
     /// The channels' layout (`photon::ChannelLayout`), made once a run.
     pub channels: ChannelLayout,
+    /// The blocks as the sums and forms read them (`kick::Pattern`).
+    pub pattern: Pattern,
     pub explicit: bool,
     pub seed: u64,
     pub trajectory: u64,
@@ -186,6 +188,7 @@ impl<'m> Context<'m> {
         let split = model.split();
         let parts: Option<Vec<Vec<usize>>> = split.split.then(|| split.parts.iter().flatten().cloned().collect());
         let blocks = parts.clone().unwrap_or_else(|| structure.blocks.clone());
+        let pattern = Pattern::of(&blocks, model.retained().states.len());
         let mut reference = [0.0; GROUND];
         reference[state.min(GROUND - 1)] = 1.0;
         Context {
@@ -198,6 +201,7 @@ impl<'m> Context<'m> {
             blocks,
             limit: fastest_decay(&model.atom().emission, GROUND),
             channels: ChannelLayout::of(model.layout(), model.split()),
+            pattern,
             explicit: model.is_explicit(),
             seed,
             trajectory,
@@ -300,20 +304,6 @@ fn lagrange(explicit: bool, s: f64) -> [f64; 3] {
     }
 }
 
-/// ⟨x|M|x⟩ of a row-major n × n slice.
-fn form(m: &[C64], x: &[C64]) -> C64 {
-    let n = x.len();
-    let mut s = C64::ZERO;
-    for p in 0..n {
-        let mut row = C64::ZERO;
-        for q in 0..n {
-            row = row.mul_add(m[p * n + q], x[q]);
-        }
-        s = s.mul_add(x[p].conj(), row);
-    }
-    s
-}
-
 /// ⟨a|M|b⟩ of a row-major n × n slice.
 fn bilinear(m: &[C64], a: &[C64], b: &[C64]) -> C64 {
     let n = a.len();
@@ -372,7 +362,7 @@ impl Step {
         for (i, p) in predicted.iter_mut().enumerate() {
             let mut f = 0.0;
             for k in 0..slots {
-                f += (at_middle[k] * form(mid.gradient(i, k), &state.psi)).re;
+                f += (at_middle[k] * ctx.pattern.form(mid.gradient(i, k), &state.psi)).re;
             }
             *p = tau * (-f / norm0 + reference_gradient[i]);
         }
@@ -417,7 +407,7 @@ impl Step {
             let mut h = 0.0;
             for (node, lj) in nodes.iter().zip(&l) {
                 for k in 0..slots {
-                    h += lj * (phase(k, s) * form(node.decay(k), x)).re;
+                    h += lj * (phase(k, s) * ctx.pattern.form(node.decay(k), x)).re;
                 }
             }
             h / norm
@@ -499,10 +489,10 @@ impl Step {
         let mut stream = Stream::new(ctx.seed, Purpose::Jump(state.jumps), ctx.trajectory);
         let mut log_threshold = stream.uniform().ln();
         work += ELEMENTARY;
-        let (mut sums, w) = Sums::new(slots, nodes.len(), n);
+        let (mut sums, w) = Sums::new(slots, nodes.len(), &ctx.pattern);
         work += w.0;
         // A panel's sums, made once a step and cleared panel after panel.
-        let (mut part, w) = Sums::new(slots, nodes.len(), n);
+        let (mut part, w) = Sums::new(slots, nodes.len(), &ctx.pattern);
         work += w.0;
         let (mut s_a, mut x_a, mut law_a) = (-0.5, x0, state.log_norm);
         let (mut x_mid, mut jump_kick, mut photons) = (None, [0.0; 3], Vec::new());

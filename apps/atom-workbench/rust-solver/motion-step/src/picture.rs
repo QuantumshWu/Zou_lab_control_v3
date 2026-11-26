@@ -158,6 +158,8 @@ pub(crate) struct Picture {
     pub lambda: Vec<C64>,
     /// V (columns the right eigenvectors) and W = V⁻¹, block-diagonal, n × n.
     pub right: Mat,
+    /// Per state its block's states, ascending: V's nonzero columns of its row (V·z by them, the dense order's bits).
+    members: Vec<Vec<usize>>,
     pub left: Mat,
     /// D's terms, their coefficients in the eigenbasis W·c·V.
     pub terms: Vec<Term>,
@@ -312,7 +314,15 @@ impl Picture {
         let norm1 = |m: &Mat| (0..n).map(|c| (0..n).map(|r| m[(r, c)].abs()).sum::<f64>()).fold(0.0, f64::max);
         let condition = norm1(&right) * norm1(&left);
         work += 4.0 * (n * n) as f64;
-        Ok((Picture { tau, n, lambda, right, left, terms: transformed, condition }, Work(work)))
+        let mut members = vec![Vec::new(); n];
+        for b in blocks {
+            let mut sorted = b.clone();
+            sorted.sort_unstable();
+            for &p in b {
+                members[p] = sorted.clone();
+            }
+        }
+        Ok((Picture { tau, n, lambda, right, left, terms: transformed, condition, members }, Work(work)))
     }
 
     /// The counted work of one dense-output point (`state_at`): per element and term the moments' closed form and four
@@ -712,8 +722,10 @@ impl Picture {
     /// step's order and the quintic's `Skip::bound` (module documentation). Work: `point_work`.
     pub fn state_at(&self, skip: &Skip, s: f64) -> (Vec<C64>, Work) {
         let (z, w) = self.eigen_at(skip, s);
-        let (x, w1) = self.right.apply(&z);
-        (x, Work(w.0 + w1.0))
+        let n = self.n;
+        let x: Vec<C64> = (0..n).map(|i| self.members[i].iter().fold(C64::ZERO, |s, &j| s.mul_add(self.right.data[i * n + j], z[j]))).collect();
+        let pairs: usize = self.members.iter().map(|m| m.len()).sum();
+        (x, Work(w.0 + COMPLEX * pairs as f64))
     }
 
     /// The eigen-coordinates z(s) of `state_at` (x = V·z). Work: `state_at`'s but the n² of V.
