@@ -24,8 +24,9 @@ try {
     $arguments = @($rest[0], '--manifest-path', (Join-Path $workspace 'Cargo.toml'), '--release', '--target', 'x86_64-pc-windows-msvc') + @($rest | Select-Object -Skip 1)
     if (-not $NoLock) { Enter-ZlcTimingLock "cargo $($rest[0])" }
     try {
-        Invoke-Program { & $cargo @arguments }
-        $code = $LASTEXITCODE
+        # From the workspace's folder: cargo reads appstom-workbench\.cargo\config.toml (the AVX2 and FMA kernels) there.
+        Push-Location -LiteralPath $workspace
+        try { Invoke-Program { & $cargo @arguments }; $code = $LASTEXITCODE } finally { Pop-Location }
     } finally {
         if (-not $NoLock) { Exit-ZlcTimingLock }
     }
