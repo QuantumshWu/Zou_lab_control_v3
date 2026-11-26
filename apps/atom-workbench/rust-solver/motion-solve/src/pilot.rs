@@ -506,7 +506,13 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, is_g: bool, ladder: &Ladder,
                     .collect();
                 // The run level's readings the result and the product read: the outputs' and the analysis times'.
                 let kept = |t: f64| schedule.times.contains(&t) || analysis.contains(&t);
-                let runs = fine.iter().map(|(t, o)| (t.clone(), Outcome { readings: o.readings.iter().filter(|r| kept(r.t)).cloned().collect(), ..o.clone() })).collect();
+                let runs = fine
+                    .into_iter()
+                    .map(|(t, mut o)| {
+                        o.readings.retain(|r| kept(r.t));
+                        (t, o)
+                    })
+                    .collect();
                 settled.push((w, Settled { tau, rung, step_errors, analysis, analysis_errors, analysis_observations: observed, runs, groups }));
                 let least = settled.iter().map(|s| s.0).fold(f64::INFINITY, f64::min);
                 let finer_lower = level_work(&read, schedule, &outputs, &scales, choice, n, 2.0 * per_us, true);
