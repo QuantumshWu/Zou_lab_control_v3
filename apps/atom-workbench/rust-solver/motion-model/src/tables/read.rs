@@ -1072,7 +1072,7 @@ mod tests {
         let residuals = Residuals { delta_g: vec![[1e-9, 0.0]], gradient: vec![0.0], delta_e: vec![[0.0, 0.0]] };
         let (drift, _) = block_drifts(&p).unwrap();
         let run = Run { plan: &p, residuals: &residuals, drift, reach_rho: 0.1 };
-        let mut cache = Samples::new(&p);
+        let mut cache = Samples::new(&p, None);
         let (piece, _) = bounded(&run, &mut cache, 0.5, 1.0, orders, 9).unwrap();
         let (coef, _) = fill(&p, &mut cache, &piece, orders).unwrap();
         let segments = coef

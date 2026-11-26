@@ -21,6 +21,8 @@ pub(crate) struct ModelSide<'a> {
     pub directions: &'a [Vec3],
     pub point: &'a dyn Fn(Vec3, Vec3) -> Point,
     pub factor: &'a dyn Fn([f64; 2]) -> f64,
+    /// The model's spectral tables (the purchase's samples by clusters).
+    pub spectra: Option<&'a crate::fold::SpectralTables>,
     /// The split, where the model splits (D12 then `split_into_flat` in place of the decay).
     pub split: Option<&'a crate::split::Split>,
 }
@@ -59,10 +61,31 @@ pub(crate) fn buy_tables(side: &ModelSide, walked: &Walked) -> Result<(Option<Ar
         point: side.point,
         inputs: &|p: &Point| inputs_at(side, p),
         factor: side.factor,
+        spectra: side.spectra,
     };
     let (out, w) = buy(&pur)?;
     work += w;
     Ok((out.ok().map(Arc::new), work))
+}
+
+/// A piece [a, b]'s worst bounds at `orders` terms, and its two halves' (tests: the bounds against the halving).
+#[cfg(test)]
+pub(crate) fn halved_bounds(side: &ModelSide, walked: &Walked, a: f64, b: f64, orders: usize) -> Result<[[f64; 2]; 3], String> {
+    let (residuals, _) = Residuals::of(side.fold, side.kinematics);
+    let pur = Purchase {
+        fold: side.fold,
+        residuals: &residuals,
+        layout: side.layout,
+        points: walked.points(),
+        low: walked.least_s,
+        kappa_escape: side.kinematics.kappa_escape,
+        directions: side.directions.to_vec(),
+        point: side.point,
+        inputs: &|p: &Point| inputs_at(side, p),
+        factor: side.factor,
+        spectra: side.spectra,
+    };
+    super::purchase::halved(&pur, a, b, orders)
 }
 
 /// `Model::node` off the tables (spec §8, §9): a node from this thread's pool, D2–D12 at the run's share; refused

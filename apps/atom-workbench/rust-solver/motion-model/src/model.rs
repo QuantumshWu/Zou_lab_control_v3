@@ -361,6 +361,7 @@ impl Model {
             directions: &self.directions,
             point: &point,
             factor: &factor,
+            spectra: Some(&self.spectra),
             split: if self.split.split { Some(&self.split) } else { None },
         };
         f(&side)

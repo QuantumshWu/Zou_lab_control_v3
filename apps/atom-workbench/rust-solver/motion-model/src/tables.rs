@@ -46,6 +46,8 @@ mod reach;
 pub use read::Tables as Plan;
 pub(crate) use glue::{buy_tables, table_node, ModelSide};
 #[cfg(test)]
+pub(crate) use glue::halved_bounds;
+#[cfg(test)]
 pub(crate) use glue::inputs_at as glue_inputs_at;
 /// The last table node as written before D12 with the `most` it read (tests).
 #[cfg(test)]

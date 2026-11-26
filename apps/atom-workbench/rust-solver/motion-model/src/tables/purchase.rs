@@ -27,6 +27,8 @@ pub(crate) struct Purchase<'a> {
     pub inputs: &'a dyn Fn(&Point) -> ([f64; 2], f64),
     /// The account's factor with the tables' whole deviation [populations, temperature] added (the drop's `factor`).
     pub factor: &'a dyn Fn([f64; 2]) -> f64,
+    /// The model's spectral tables: the samples' decomposition by clusters (`Samples`).
+    pub spectra: Option<&'a crate::fold::SpectralTables>,
 }
 
 /// No tables: the top piece is not held or no pair has a finite W.
@@ -65,26 +67,13 @@ fn assemble(fold: &FoldPlan, cache: &mut Samples, pieces: &[Bounded], orders: us
     Ok((tables, work))
 }
 
-/// `bounded_least` (spec §2.4): m = 2, 3, … the first within the target with its resolvent bounded; where one point more
-/// lowers none of the sides still above the target, the one before.
-fn bounded_least(run: &Run, cache: &mut Samples, a: f64, b: f64, orders: usize, target: [f64; 2]) -> Result<(Bounded, Work), String> {
-    let mut work = Work(0.0);
-    let mut prev: Option<Bounded> = None;
-    let mut m = 2;
-    loop {
-        let (piece, w) = bounded(run, cache, a, b, orders, m)?;
-        work += w;
-        if piece.worst[0] <= target[0] && piece.worst[1] <= target[1] && piece.moved[0].is_finite() {
-            return Ok((piece, work));
-        }
-        if let Some(p) = &prev {
-            if (0..2).filter(|&k| piece.worst[k] > target[k]).all(|k| piece.worst[k] >= p.worst[k]) {
-                return Ok((prev.expect("held"), work));
-            }
-        }
-        prev = Some(piece);
-        m += 1;
-    }
+/// The points of every piece: the prototype's five Chebyshev points of the first kind (impl-n selected.rs l.338
+/// `TABLE_DEGREE = 4`); a piece not within its target is halved (`lay`), not given more points.
+const POINTS: usize = 5;
+
+/// A piece's bounds at its `POINTS` (spec §2.4 `bounded`; the prototype's `bounded(a, b, orders)`).
+fn bounded_piece(run: &Run, cache: &mut Samples, a: f64, b: f64, orders: usize) -> Result<(Bounded, Work), String> {
+    bounded(run, cache, a, b, orders, POINTS)
 }
 
 /// `lay` (spec §2.4): pieces kept within the target with their resolvent bounded or where they cannot be halved; else
@@ -99,8 +88,8 @@ fn lay(run: &Run, cache: &mut Samples, mut todo: Vec<Bounded>, target: [f64; 2],
             pieces.push(p);
             continue;
         }
-        let (l, w1) = bounded_least(run, cache, a, c, orders, target)?;
-        let (r, w2) = bounded_least(run, cache, c, b, orders, target)?;
+        let (l, w1) = bounded_piece(run, cache, a, c, orders)?;
+        let (r, w2) = bounded_piece(run, cache, c, b, orders)?;
         work += w1 + w2;
         let resolvent_ok = held
             || (l.moved[0].is_finite() && r.moved[0].is_finite())
@@ -242,19 +231,33 @@ fn reach_target(rho: f64, o: usize) -> [f64; 2] {
     }
 }
 
+/// A piece [a, b]'s worst bounds at `orders` terms and its halves' (tests).
+#[cfg(test)]
+pub(crate) fn halved(pur: &Purchase, a: f64, b: f64, orders: usize) -> Result<[[f64; 2]; 3], String> {
+    let (drift, _) = super::fit::block_drifts(pur.fold)?;
+    let mut cache = Samples::new(pur.fold, pur.spectra);
+    let rho = rho_reach(pur, &mut cache)?;
+    let run = Run { plan: pur.fold, residuals: pur.residuals, drift, reach_rho: rho };
+    let c = 0.5 * (a + b);
+    let whole = bounded_piece(&run, &mut cache, a, b, orders)?.0.worst;
+    let left = bounded_piece(&run, &mut cache, a, c, orders)?.0.worst;
+    let right = bounded_piece(&run, &mut cache, c, b, orders)?.0.worst;
+    Ok([whole, left, right])
+}
+
 /// C1–C12 (spec §2.4): the tables, or `NoTables`. Err where the fold fails. Work: all of it.
 pub(crate) fn buy(pur: &Purchase) -> Result<(Result<Tables, NoTables>, Work), String> {
     let fold = pur.fold;
     let mut work = Work(0.0);
     let (drift, w) = super::fit::block_drifts(fold)?;
     work += w;
-    let mut cache = Samples::new(fold);
+    let mut cache = Samples::new(fold, pur.spectra);
     // C1.
     let rho = rho_reach(pur, &mut cache)?;
     let run = Run { plan: fold, residuals: pur.residuals, drift, reach_rho: rho };
     // C3, C4: the top piece at O_top = 1.
     let mut o_top = 1usize;
-    let (first, w) = bounded_least(&run, &mut cache, pur.low, 1.0, o_top, reach_target(rho, o_top))?;
+    let (first, w) = bounded_piece(&run, &mut cache, pur.low, 1.0, o_top)?;
     work += w;
     let (top, left_off, w) = lay(&run, &mut cache, vec![first], reach_target(rho, o_top), true, o_top)?;
     work += w;
@@ -350,7 +353,7 @@ pub(crate) fn buy(pur: &Purchase) -> Result<(Result<Tables, NoTables>, Work), St
         }
         ratios = std::array::from_fn(|k| ratios[k].max(found[k]));
         let target = target_of(share, ratios);
-        let (first, w) = bounded_least(&run, &mut cache, pur.low, 1.0, kept, reach_target(rho, kept))?;
+        let (first, w) = bounded_piece(&run, &mut cache, pur.low, 1.0, kept)?;
         work += w;
         let (top, left_off, w) = lay(&run, &mut cache, vec![first], reach_target(rho, kept), true, kept)?;
         work += w;
@@ -434,6 +437,7 @@ mod tests {
             point: &point,
             inputs: &inputs,
             factor: &factor,
+            spectra: None,
         };
         let (tables, work) = buy(&pur).unwrap();
         let tables = tables.expect("tables bought");

@@ -771,3 +771,97 @@ fn model_residual_atoms_by_key() {
         eprintln!("RESIDUAL block {x} (d {}): key zero {nz} atoms Σ(1+|rest|)‖O‖ {zero:.3e}; nonzero key {no} atoms {other:.3e}; powers Σ‖T_j‖ {powers:.3e}", plan.blocks[x].states.len());
     }
 }
+
+/// PGC 3D's real scout (AUDIT2 node §5.2 input 乙: rms momentum (60.83, 41.19, 53.13) /µm, least s 0.7315117365): the
+/// tables bought -- their pieces and bounds, their size, the purchase's time -- and their nodes against the point fold
+/// (each point decomposed in full), the same with the least s's seventh digit changed. A measurement (run by name,
+/// `--release`).
+#[test]
+#[ignore = "a measurement: run by name with --release"]
+fn model_purchase_pgc3d_scout() {
+    use std::time::Instant;
+    let (scene, atom, tweezer) = pgc3d();
+    let (base, _) = Model::build(scene, atom, tweezer, ground(), None, 1000.0, &|_, _| 0.0).unwrap();
+    for least in [0.7315117365, 0.731512] {
+        let mut model = base.clone();
+        let nodes = 11 * 1070;
+        let rms = [60.83f64, 41.19, 53.13];
+        let walked = Walked { sum_k2: rms.map(|k| k * k * nodes as f64), nodes, least_s: least };
+        let t = Instant::now();
+        model.buy(&walked).unwrap();
+        let bought = t.elapsed().as_secs_f64();
+        let tables = model.tables().expect("tables");
+        let bytes: usize = tables.segments.iter().map(|s| s.coef.len() * 8).sum();
+        eprintln!("SCOUT least {least}: {} pieces, held {}, pair {:?}, shares {:?}, {:.3} MB, bought in {bought:.3} s", tables.pieces.len(), tables.held, tables.pair, tables.share, bytes as f64 / 1e6);
+        for p in &tables.pieces {
+            eprintln!("SCOUT   piece [{:.6}, {:.6}] m {} worst [{:.2e}, {:.2e}] void {}", p.range[0], p.range[1], p.m, p.worst[0], p.worst[1], p.void);
+        }
+        // Nodes on the walk's ranges: s from least to 1 (r across the tweezer), κ at the rms.
+        drop(model.node([0.0; 3], [0.0; 3], 0.0, Making::default()).unwrap());
+        let (mut worst, mut dev, mut count, mut time) = ([0.0f64; 2], [0.0f64; 2], 0usize, 0.0f64);
+        for i in 0..60 {
+            let f = i as f64 / 60.0;
+            let r = [0.25 * (f * 7.0).sin(), 0.25 * (f * 5.0).cos(), 0.6 * (f * 3.0).sin()];
+            let kappa = [rms[0] * (f * 11.0).cos(), rms[1] * (f * 13.0).sin(), rms[2] * (f * 17.0).cos()];
+            let t = Instant::now();
+            let node = model.node(r, kappa, 0.0, Making::default()).unwrap();
+            time += t.elapsed().as_secs_f64();
+            let exact = model.point_node(r, kappa, 0.0, Making::default()).unwrap();
+            let sn2 = node.slots() * node.dimension() * node.dimension();
+            let class = |a: &[C64], b: &[C64]| {
+                let m = b.iter().map(|z| z.abs()).fold(0.0, f64::max);
+                if m > 0.0 { a.iter().zip(b).map(|(x, y)| (*x - *y).abs()).fold(0.0, f64::max) / m } else { 0.0 }
+            };
+            worst[0] = worst[0].max(class(&node.elements[..sn2], &exact.elements[..sn2])).max(class(&node.jump, &exact.jump));
+            worst[1] = worst[1].max(class(&node.elements[sn2..], &exact.elements[sn2..]));
+            dev[0] += node.deviation()[0];
+            dev[1] += node.deviation()[1];
+            count += 1;
+        }
+        eprintln!("SCOUT   table node against the point fold: values {:.2e}, gradients {:.2e}; deviation mean [{:.2e}, {:.2e}]; {:.1} µs a node (with the first use); record {:?}", worst[0], worst[1], dev[0] / count as f64, dev[1] / count as f64, time / count as f64 * 1e6, tables.record());
+    }
+}
+
+/// PGC 3D's real scout (AUDIT2 node §5.2 乙) with the least s as found and with its seventh digit changed: the tables
+/// bought have the same pieces, each one's bounds within a tenth of the other's -- the bounds read off the samples'
+/// decomposition by clusters do not move with the rounding (AUDIT2 node §5.3, E21).
+#[test]
+fn model_table_bounds_hold_under_rounding() {
+    let (scene, atom, tweezer) = pgc3d();
+    let (base, _) = Model::build(scene, atom, tweezer, ground(), None, 1000.0, &|_, _| 0.0).unwrap();
+    let rms = [60.83f64, 41.19, 53.13];
+    let bought = |least: f64| {
+        let mut model = base.clone();
+        model.buy(&Walked { sum_k2: rms.map(|k| k * k * 11770.0), nodes: 11770, least_s: least }).unwrap();
+        model.tables().expect("tables").pieces.iter().map(|p| (p.range, p.worst)).collect::<Vec<_>>()
+    };
+    let (a, b) = (bought(0.7315117365), bought(0.731512));
+    assert_eq!(a.len(), b.len(), "the pieces: {a:?} against {b:?}");
+    assert!(a.len() > 1, "the scout's range is laid in more than one piece: {a:?}");
+    for (x, y) in a.iter().zip(&b) {
+        assert!((x.0[1] - y.0[1]).abs() <= 1e-5, "the pieces' ends: {x:?} against {y:?}");
+        for k in 0..2 {
+            assert!((x.1[k] - y.1[k]).abs() <= 0.1 * x.1[k].max(y.1[k]), "the bounds: {x:?} against {y:?}");
+        }
+    }
+}
+
+/// The pieces' bounds fall as they are halved (E21, D10): on PGC 3D's real scout, a piece of its range and its halves,
+/// the halves' worst bounds below the whole's, three halvings down.
+#[test]
+fn model_table_bounds_fall_by_halving() {
+    let (scene, atom, tweezer) = pgc3d();
+    let (model, _) = Model::build(scene, atom, tweezer, ground(), None, 1000.0, &|_, _| 0.0).unwrap();
+    let rms = [60.83f64, 41.19, 53.13];
+    let walked = Walked { sum_k2: rms.map(|k| k * k * 11770.0), nodes: 11770, least_s: 0.7315117365 };
+    let (mut a, b) = (0.7315117365, 1.0);
+    for _ in 0..3 {
+        let [whole, left, right] = model.with_side(|side| crate::tables::halved_bounds(side, &walked, a, b, 2)).unwrap();
+        eprintln!("HALVED [{a:.6}, {b}]: {whole:?} -> {left:?}, {right:?}");
+        for k in 0..2 {
+            assert!(left[k] < whole[k] && right[k] < whole[k], "[{a}, {b}] class {k}: {whole:?} -> {left:?}, {right:?}");
+        }
+        a = 0.5 * (a + b);
+    }
+}
+
