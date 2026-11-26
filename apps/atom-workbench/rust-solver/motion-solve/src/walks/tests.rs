@@ -54,7 +54,7 @@ fn first_rung_price_on_a_small_scene() {
     let schedule = Schedule::new(&request.times_us, &reported, setup.hbar_over_mass);
     let (ladder, _) = crate::scout::ladder_of(&setup, &schedule).unwrap();
     let runner = Runner::new(&setup, &schedule, SEED, 2.0 * ladder.rungs[ladder.first]);
-    let (runs, _) = runner.run(&g, &[0, 8], ladder.rungs[ladder.first]);
+    let (runs, _) = runner.run(&g, &[0, 8], ladder.rungs[ladder.first], crate::runs::Ask { points: &[], states: true });
     let walked = motion_model::Walked::reduce(runs.iter().map(|(_, o)| &o.walked));
     let walks = Replays { runner: &runner, model: &g, before: None, ladder: &ladder, runs: &runs, walked: &walked };
     let below = |p: Price| match p {

@@ -20,6 +20,7 @@ mod quadrature;
 mod reference;
 mod step;
 mod trajectory;
+mod windows;
 
 pub use cut::Weighed;
 pub use reference::{stable, Stability};

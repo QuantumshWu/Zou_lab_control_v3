@@ -38,22 +38,24 @@ pub enum Status {
     Uncounted,
 }
 
-/// One axis's temperature window as one trajectory's window table gives it (spec §2.1): the window's values, the
-/// integrals of 1, κ and κ² over it and of κ times the powers of the time about the window's origin, to the degree p
-/// (`shape_degree`). The estimators take the window's Legendre coefficients from them.
+/// One axis's temperature window as one trajectory's window table gives it (spec §1, §2.1): the window's values, the
+/// integrals of 1, κ and κ² over it and of κ times the powers of y = (t − o)/s, o the origin and s the scale its
+/// running sums are kept about, to the degree p (`shape_degree`). The estimators take the window's Legendre
+/// coefficients from them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AxisWindow {
     /// The window's lower end (µs), after the cut at t = 0.
     pub lower: f64,
-    /// The origin o of the time powers (µs).
+    /// The origin o and the scale s (µs) of the powers' time y = (t − o)/s.
     pub origin: f64,
+    pub scale: f64,
     /// ∫1 dt over the window (µs): its length 2h.
     pub one: f64,
     /// ∫κ dt (µs/µm).
     pub kappa: f64,
     /// ∫κ² dt (µs/µm²).
     pub kappa2: f64,
-    /// ∫κ·(t − o)^j dt, j = 0..=p (µs^{j+1}/µm).
+    /// ∫κ·y^j dt, j = 0..=p (µs/µm).
     pub moments: Vec<f64>,
 }
 
@@ -190,12 +192,12 @@ struct Sums {
 }
 
 /// A window's Legendre coefficients c_ℓ = (1/2h)∫κ·P_ℓ((t − c)/h) dt, ℓ = 0..=p, from its values (spec §2.1): with
-/// y = t − o, P_ℓ((t − c)/h) = P_ℓ(αy + β), α = 1/h, β = (o − c)/h, its coefficients T_ℓj in y by Bonnet's
+/// y = (t − o)/s, P_ℓ((t − c)/h) = P_ℓ(αy + β), α = s/h, β = (o − c)/h, its coefficients T_ℓj in y by Bonnet's
 /// recurrence P_{ℓ+1} = ((2ℓ + 1)(αy + β)P_ℓ − ℓP_{ℓ−1})/(ℓ + 1), so c_ℓ = Σ_j T_ℓj·M_j/2h. With its work.
 fn legendre(w: &AxisWindow) -> (Vec<f64>, f64) {
     let p = w.moments.len().saturating_sub(1);
     let h = 0.5 * w.one;
-    let (alpha, beta) = (1.0 / h, (w.origin - (w.lower + h)) / h);
+    let (alpha, beta) = (w.scale / h, (w.origin - (w.lower + h)) / h);
     let mut c = Vec::with_capacity(p + 1);
     let (mut before, mut now) = (vec![0.0; p + 2], vec![0.0; p + 2]);
     now[0] = 1.0;
@@ -337,6 +339,39 @@ fn jackknifed(all: &Sums, leaves: &[Sums], reading: usize, f: impl Fn(&Sums) -> 
 /// input. Work: per observation its rows, per window its Legendre recurrence (about (p + 1)(p + 2)/2 multiply-adds
 /// and a few per degree), per group left out its sums' difference and the quantities' evaluations.
 pub fn estimate(t: f64, observations: &[Observation], groups: usize, context: &Context) -> (Outputs, Work) {
+    let (outputs, _, work) = estimated(t, observations, groups, context, false);
+    (outputs, work)
+}
+
+/// `estimate`, and the outputs with each group left out in turn (the jackknife's leave-one-group-out values, spec §3):
+/// the sums of all less the group's, each quantity's value on them -- no SE of their own (a leave-out's spread is
+/// none of the jackknife's). For the readers of a quantity's leave-outs (the pilot's level errors and their
+/// jackknife). Precondition, guarantee: as `estimate`'s. Work: `estimate`'s and the leave-outs' evaluations.
+pub fn estimate_leaves(t: f64, observations: &[Observation], groups: usize, context: &Context) -> (Outputs, Vec<Outputs>, Work) {
+    estimated(t, observations, groups, context, true)
+}
+
+/// The outputs of some sums without their statistics (a leave-out's values): each quantity on the sums alone.
+fn values_of(t: f64, s: &Sums, context: &Context) -> Outputs {
+    let hm = context.hbar_over_mass;
+    let value = |v: Option<f64>| v.map(|value| Estimate { value, se: None, groups: 0 });
+    let none = Estimate { value: 0.0, se: None, groups: 0 };
+    Outputs {
+        t,
+        loss: value(s.loss()).unwrap_or(none),
+        rows: (0..s.rows.len()).map(|r| value(s.row(r)).unwrap_or(none)).collect(),
+        temperature: std::array::from_fn(|a| value(s.temperature(a, hm))),
+        temperature_total: value(s.temperature_total(hm)),
+        velocity: std::array::from_fn(|a| value(s.velocity(a, hm))),
+        push: std::array::from_fn(|a| value(s.push(a, hm))),
+        occupation: [None; 3],
+        path: [None; 3],
+        uncounted: 0.0,
+    }
+}
+
+/// `estimate` and, with `leaves`, `estimate_leaves`' leave-outs.
+fn estimated(t: f64, observations: &[Observation], groups: usize, context: &Context, with_leaves: bool) -> (Outputs, Vec<Outputs>, Work) {
     let rows = observations.iter().find(|o| o.status == Status::Held).map_or(0, |o| o.rows.len());
     let hm = context.hbar_over_mass;
     let mut per_group = vec![Sums::zero(rows); groups];
@@ -392,7 +427,13 @@ pub fn estimate(t: f64, observations: &[Observation], groups: usize, context: &C
             }
         },
     };
-    (outputs, Work(work))
+    let left = if with_leaves {
+        work += leaves.len() as f64 * per_evaluation;
+        leaves.iter().map(|s| values_of(t, s, context)).collect()
+    } else {
+        Vec::new()
+    };
+    (outputs, left, Work(work))
 }
 
 /// The delete-a-group jackknife's SE from the g leave-one-group-out estimates θ_(−i) (spec §3). Precondition: g ≥ 2.

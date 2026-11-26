@@ -3,26 +3,26 @@
 //! - Whole groups in batches at the settled τ, one level, every trajectory to the run's end; the pilot's run-level
 //!   trajectories are the first groups.
 //! - After each batch: read at the analysis and output times (the new runs read the analysis times as they run,
-//!   `Runner::run_at`; the pilot's come from its analysis); the stop by `15_stats.md` §6 (`Ledger::stop`).
+//!   `Runner::run` with the analysis times asked; the pilot's come from its read); the stop by `15_stats.md` §6 (`Ledger::stop`).
 //! - **A batch's size**: the trajectories each look needs, n·(S/√(ε² − A² − c²))², at most doubling the total a batch;
 //!   on the shown quantities no fewer than the unseen share gives (`pilot::unseen_count`). Where the needs are met and
 //!   the evidence still undecided, one group.
 //! - **Stop**: every quantity under a target within it; or `MOST_TRAJECTORIES`. A look with A² + c² ≥ ε², which no
 //!   trajectory count lowers, is not chased; the ledger flags it.
 
-use crate::looks::{analysis_quantities, evidence, kind, model_error, quantities, two_sided_tail, Scales, Strict, UNMEASURED};
+use crate::looks::{analysis_quantities, evidence, kind, model_error, need_of, own_interval, quantities, Scales, Strict, UNMEASURED};
 use crate::messages::{Outbox, Stage};
-use crate::observe::{observation_at, outputs, photon_k2, Schedule};
+use crate::observe::{observation_at, outputs, photon_k2, reading_at, Schedule};
 use crate::pilot::{unseen_count, Settled};
 use crate::result::{assemble, Assembly};
-use crate::runs::{numbers_of_groups, Runner};
+use crate::runs::{numbers_of_groups, Ask, Runner};
 use crate::checkpoint::Progress;
 use motion_core::units::{GROUP, MOST_TRAJECTORIES};
 use motion_core::Work;
 use motion_model::Model;
 use motion_select::Choice;
 use motion_stats::{estimate, Account, Item, Ledger, Look, Observation, Outputs, Quantity, Verdict};
-use motion_step::{Outcome, Trajectory};
+use motion_step::{Fate, Outcome, Trajectory};
 use std::time::Instant;
 
 /// The product's trajectories and its ledger (skeleton-added).
@@ -71,16 +71,16 @@ pub(crate) fn ledger(
 ) -> (Ledger, Vec<f64>, Verdict) {
     let scales = Scales::of(photon_k2(runs), schedule.context.trap_frequencies, hbar_over_mass);
     let n = runs.len().max(1);
-    let deviation = runs.iter().fold((0.0, 0.0), |a, (_, o)| (a.0 + o.deviation.0, a.1 + o.deviation.1));
-    let deviation = (deviation.0 / n as f64, deviation.1 / n as f64);
-    let rate = (deviation.0 / schedule.end, deviation.1 / schedule.end);
+    // The rates x̄ = X̄/end of the whole run (T and the push, `13_node.md` §4); X̄(t) per time below (`held_deviation`).
+    let whole = runs.iter().fold((0.0, 0.0), |a, (_, o)| (a.0 + o.deviation.0, a.1 + o.deviation.1));
+    let rate = (whole.0 / n as f64 / schedule.end, whole.1 / n as f64 / schedule.end);
     let fast_sum = runs.iter().fold((0.0, 0.0), |a, (_, o)| (a.0 + o.fast_account.0, a.1 + o.fast_account.1));
     let fast_parts = (fast_sum.0 / n as f64 / schedule.end, fast_sum.1 / n as f64 / schedule.end);
     let fast = fast_parts.0 + fast_parts.1;
     let kinetic = 0.5 * hbar_over_mass * accounting.model.reach().kappa_escape.powi(2);
     let dropped = &accounting.model.structure().dropped_bound;
 
-    // Every (time, output?, quantity, estimate, target, slope, push, speed, uncounted) first, to know the family's m.
+    // Every (time, output?, quantity, estimate, target, slope, push, speed, uncounted) first.
     struct Pending {
         output: usize,
         t: f64,
@@ -97,7 +97,7 @@ pub(crate) fn ledger(
         }
         let push = o.push.map(|p| p.map_or(0.0, |e| e.value.abs()));
         let path = o.path.map(|p| p.unwrap_or(0.0));
-        let strict = Strict { uncounted: o.uncounted, dropped: dropped.distance(o.t), deviation, rate, kinetic, fast };
+        let strict = Strict { uncounted: o.uncounted, dropped: dropped.distance(o.t), deviation: held_deviation(runs, o.t), rate, lifted: held_lift(runs, o.t), kinetic, fast };
         for (q, e, target) in quantities(o, schedule.halves[k], &scales) {
             let slope = slope(outputs, k, q);
             let step = step_of(accounting.settled.and_then(|s| s.step_errors.get(k)), q);
@@ -106,17 +106,15 @@ pub(crate) fn ledger(
     }
     for (i, o) in analysis.iter().enumerate() {
         let k = schedule.times.partition_point(|&t| t < o.t).min(schedule.times.len() - 1);
-        let strict = Strict { uncounted: o.uncounted, dropped: dropped.distance(o.t), deviation, rate, kinetic, fast };
+        let strict = Strict { uncounted: o.uncounted, dropped: dropped.distance(o.t), deviation: held_deviation(runs, o.t), rate, lifted: held_lift(runs, o.t), kinetic, fast };
         let path = o.path.map(|p| p.unwrap_or(0.0));
         for (q, e, target) in analysis_quantities(o, &scales) {
             let step = step_of(accounting.settled.and_then(|s| s.analysis_errors.get(i)), q);
             pending.push(Pending { output: k, t: o.t, quantity: q, estimate: e, target, strict: strict.bound(q, e.value, 0.0, [0.0; 3], path), step });
         }
     }
-    let m = pending.len();
-    let tail = two_sided_tail();
-    let mut looks = Vec::with_capacity(m);
-    let mut chased = Vec::with_capacity(m);
+    let mut looks = Vec::with_capacity(pending.len());
+    let mut chased = Vec::with_capacity(pending.len());
     let mut needs = vec![unseen_count()];
     let mut unmeasured: Vec<&'static str> = Vec::new();
     for p in pending {
@@ -125,10 +123,10 @@ pub(crate) fn ledger(
             unmeasured.push(kind(p.quantity));
         }
         let a = measured.unwrap_or(0.0) + p.strict;
-        let s = p.estimate.interval(tail, m).unwrap_or(f64::INFINITY);
+        let s = own_interval(&p.estimate);
         let room = p.target * p.target - a * a - p.step * p.step;
-        if room > 0.0 && s.is_finite() {
-            needs.push(n as f64 * s * s / room);
+        if let Some(need) = need_of(n, &p.estimate, room).filter(|x| x.is_finite()) {
+            needs.push(need);
         }
         let look = Look {
             output: p.output,
@@ -159,6 +157,43 @@ pub(crate) fn ledger(
     (ledger, needs, stop)
 }
 
+/// X̄(t) (`13_node.md` §4: the shown quantities move by X̄_pop(t)·|dO/dt|, the velocity by (X̄_pop + X̄_T)·|ā|; the
+/// old engine's `deviation_at`, "X̄ the held atoms' mean ∫x dt to the time"): the mean of the runs' ∫x dt to t
+/// (`Reading::deviation`) over the atoms held at t; zero where none is.
+pub(crate) fn held_deviation(runs: &[(Trajectory, Outcome)], t: f64) -> (f64, f64) {
+    let (mut sum, mut held) = ((0.0, 0.0), 0usize);
+    for (_, o) in runs {
+        if let Some(r) = reading_at(o, t).filter(|r| r.held) {
+            sum = (sum.0 + r.deviation.0, sum.1 + r.deviation.1);
+            held += 1;
+        }
+    }
+    if held == 0 {
+        (0.0, 0.0)
+    } else {
+        (sum.0 / held as f64, sum.1 / held as f64)
+    }
+}
+
+/// The lift's tail on the shown rows at t (`Strict::lifted`): the held readings' `Reading::lifted` summed over the
+/// counted trajectories -- those read at t, and those lost before it --, as the rows' estimator sums and counts them
+/// (`observe::observation_at`); zero where none is counted.
+pub(crate) fn held_lift(runs: &[(Trajectory, Outcome)], t: f64) -> f64 {
+    let (mut sum, mut counted) = (0.0, 0usize);
+    for (_, o) in runs {
+        match reading_at(o, t) {
+            Some(r) => {
+                counted += 1;
+                if r.held {
+                    sum += r.lifted;
+                }
+            }
+            None => counted += matches!(o.fate, Fate::Lost { t: lost } if lost <= t) as usize,
+        }
+    }
+    if counted == 0 { 0.0 } else { sum / counted as f64 }
+}
+
 /// The fast part's items (the old engine's "optical" items, `Outcome::fast_account`): each T's relative error, only
 /// on a model whose trajectories drew a fast part.
 pub(crate) fn fast_items(parts: (f64, f64)) -> Vec<Item> {
@@ -183,22 +218,25 @@ pub(crate) fn items(looks: &[Look]) -> Vec<Item> {
     ]
 }
 
-/// |dO/dt| of a quantity at the output k: the larger of the two neighbouring differences.
+/// |dO/dt| of a quantity at the output k (`13_node.md` §4; the old engine's `deviation_at`, solve.rs l.5502–5511):
+/// the difference of its neighbours' estimates over their span, one-sided at the last output. Not the larger of the
+/// two one-sided differences: each takes the whole noise of two estimates over one interval, and the larger of two
+/// such reads the noise, not the slope -- PGC3D's rows at 176 trajectories booked X̄_pop·|dO/dt| up to 0.036 of a
+/// 0.05 target on it, and the product doubled to 352 where the old engine stopped at 176 (AUDIT2_FINAL).
 fn slope(outputs: &[Outputs], k: usize, q: Quantity) -> f64 {
     let value = |o: &Outputs| match q {
         Quantity::Row(s) => o.rows.get(s).map(|e| e.value),
         Quantity::Loss => Some(o.loss.value),
         _ => None,
     };
-    let mut most = 0.0_f64;
-    for j in [k.wrapping_sub(1), k + 1] {
-        if let (Some(a), Some(b)) = (outputs.get(j), outputs.get(k)) {
-            if let (Some(x), Some(y)) = (value(a), value(b)) {
-                most = most.max(((x - y) / (a.t - b.t)).abs());
-            }
-        }
+    let (a, b) = (k.saturating_sub(1), (k + 1).min(outputs.len().saturating_sub(1)));
+    match (outputs.get(a), outputs.get(b)) {
+        (Some(x), Some(y)) if y.t > x.t => match (value(x), value(y)) {
+            (Some(u), Some(v)) => ((v - u) / (y.t - x.t)).abs(),
+            _ => 0.0,
+        },
+        _ => 0.0,
     }
-    most
 }
 
 /// A checkpoint in a stage that runs trajectories (spec §6, `checkpoint.rs`): where one falls due, the result of the
@@ -276,7 +314,8 @@ pub(crate) fn product(
         let numbers = numbers_of_groups(next_group, next_group + size / GROUP);
         next_group += size / GROUP;
         let start = runs.len();
-        work += runner.run_chunked(model, &numbers, tau, &settled.analysis, &mut runs, &mut |done| {
+        // Read at the analysis times; no state of a product trajectory is read later.
+        work += runner.run_chunked(model, &numbers, tau, Ask { points: &settled.analysis, states: false }, &mut runs, &mut |done| {
             interim(runner, &accounting, assembly, done, tau, &mut progress, outbox)
         });
         for (i, &t) in settled.analysis.iter().enumerate() {

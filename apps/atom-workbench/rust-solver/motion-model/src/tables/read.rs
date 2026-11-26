@@ -379,17 +379,25 @@ fn element(sums: &[f64], padded: usize, e: usize, grad_s: &[f64; 3]) -> (C64, [C
     (v, g)
 }
 
-/// D10 (spec §8): the segments' sums into the node, added to what it holds -- H: ½v at its place, ½v̄ at its conjugate
-/// place, the gradients alike; Jump: the jump element times its W_e (`we`, as the point fold writes it); Lift (with
-/// the lift) at row·n + col. Additive: sums of further terms alone lay their increment. Work: per element
-/// 3 + 8·`MOVED`.
+/// Which of a node's parts `lay` writes: the dynamics (the generator and the jump elements, at the node's own terms)
+/// or the lift (at the lift's own terms). The two are laid apart so that the generator's terms are the generator's
+/// alone, whether or not the node is lifted (`14_step.md` §9: a reading is a bystander).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Part {
+    Dynamics,
+    Lift,
+}
+
+/// D10 (spec §8): the segments' sums of one part into the node, added to what it holds -- H: ½v at its place, ½v̄ at
+/// its conjugate place, the gradients alike; Jump: the jump element times its W_e (`we`, as the point fold writes it);
+/// Lift at row·n + col. Additive: sums of further terms alone lay their increment. Work: per element 3 + 8·`MOVED`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn lay(fold: &FoldPlan, (sums, at): (&[Vec<f64>], usize), segments_padded: &[usize], making: Making, grad_s: &[f64; 3], we: &[f64], node: &mut Node) -> Work {
+pub(crate) fn lay(fold: &FoldPlan, (sums, at): (&[Vec<f64>], usize), segments_padded: &[usize], part: Part, grad_s: &[f64; 3], we: &[f64], node: &mut Node) -> Work {
     let (n2, slots) = (node.dimension() * node.dimension(), node.slots());
     let mut count = 0usize;
     for t in &fold.tables {
         let seg = &fold.segments[t.segment as usize];
-        if seg.target == TableTarget::Lift && !making.lift {
+        if (seg.target == TableTarget::Lift) != (part == Part::Lift) {
             continue;
         }
         let padded = segments_padded[t.segment as usize];
@@ -618,6 +626,15 @@ fn most_values(fold: &FoldPlan, cells: &[u32], (sums, at): (&[Vec<f64>], usize),
         k[0] = k[0].sqrt();
     }
     most
+}
+
+/// The lift's largest moduli [value, gradient] on the node as written (`kinds`' lift part), zero without the lift.
+fn lift_most(node: &Node) -> [f64; 2] {
+    if node.lift.is_empty() {
+        return [0.0; 2];
+    }
+    let q = node.lift.len() / 4;
+    [node.lift[..q].iter().map(|x| x.norm_sqr()).fold(0.0, f64::max).sqrt(), node.lift[q..].iter().map(|x| x.norm_sqr()).fold(0.0, f64::max).sqrt()]
 }
 
 /// most (spec §3.2, the s₂′ denominator; PLAN l.265): the largest moduli per kind [value, gradient] on the node as
@@ -873,17 +890,18 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     };
     let most0 = most_with(sc, node);
     work += most0_work;
-    let tails = |sc: &TableScratch, most: &[[f64; 2]; KINDS], j: usize| -> [f64; 2] {
+    // The tails [rates at j, friction at j − 1] of the given kinds: the generator's and the jumps' choose the node's
+    // terms, the lift's its own (a reading is a bystander: the lift never adds a term to the generator).
+    let lift_kind = kind_of(TableTarget::Lift);
+    let tails_of = |sc: &TableScratch, most: &[[f64; 2]; KINDS], j: usize, lift: bool| -> [f64; 2] {
         let mut x = [0.0f64; 2];
-        for k in 0..KINDS {
-            if k == 2 && !making.lift {
-                continue;
-            }
+        for k in (0..KINDS).filter(|&k| (k == lift_kind) == lift) {
             x[0] = x[0].max(tail_of(sc, k, row, j, most[k][0]));
             x[1] = x[1].max(tail_of(sc, k, row, j.saturating_sub(1), most[k][0]));
         }
         x
     };
+    let tails = |sc: &TableScratch, most: &[[f64; 2]; KINDS], j: usize| tails_of(sc, most, j, false);
     // D8.
     let mut j = match rule {
         TermsRule::Exactly(j) => j.clamp(1, tables.held),
@@ -911,10 +929,10 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     // D10 at the J chosen (its level) and most off the node as written; D11's check, a further term laid as its
     // increment (the next level less this one) while short.
     stage(6, &mut clock, work, &mut last);
-    work += lay(fold, (&sc.sums, j - 1), &padded, making, &point.grad_s, &sc.we, node);
+    work += lay(fold, (&sc.sums, j - 1), &padded, Part::Dynamics, &point.grad_s, &sc.we, node);
     stage(10, &mut clock, work, &mut last);
     let mut beyond = false;
-    let most = loop {
+    let mut most = loop {
         let most = kinds(&sc.cells, node);
         work += most_work;
         stage(11, &mut clock, work, &mut last);
@@ -937,7 +955,7 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
                         .enumerate()
                         .map(|(k, v)| if v.is_empty() { Vec::new() } else { level(&sc.sums, k, padded[k], j).iter().zip(level(&sc.sums, k, padded[k], j - 1)).map(|(a, b)| a - b).collect() })
                         .collect();
-                    work += lay(fold, (&increment, 0), &padded, making, &point.grad_s, &sc.we, node);
+                    work += lay(fold, (&increment, 0), &padded, Part::Dynamics, &point.grad_s, &sc.we, node);
                     j += 1;
                 } else {
                     beyond = true;
@@ -948,9 +966,35 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
         }
     };
     stage(7, &mut clock, work, &mut last);
-    // D11: the deviation (spec §4).
+    // The lift at its own terms (with the lift): the least J whose lift tails are within the share on the first term's
+    // sizes (D8's look-ahead on the lift's kind), the given J under `Exactly`; its sums continued as far, the lift laid
+    // there. The generator above is laid already and is not touched: a lifted node's generator is the unlifted one's.
+    if making.lift {
+        let j_lift = match rule {
+            TermsRule::Exactly(_) => j,
+            TermsRule::Share(share) => (1..=tables.held)
+                .find(|&jl| {
+                    let x = tails_of(sc, &most0, jl, true);
+                    x[0] <= share[0] && x[1] <= share[1]
+                })
+                .unwrap_or(tables.held),
+        };
+        if j_lift > reached {
+            work += coords(fold, point, sc, reached, j_lift, tables.held);
+            work += sum_levels(fold, tables, piece, sc, making, reached, j_lift);
+            reached = j_lift;
+        }
+        work += lay(fold, (&sc.sums, j_lift - 1), &padded, Part::Lift, &point.grad_s, &sc.we, node);
+        // Its tail there, absolute (the largest group's, over no most): the reading's account, not the node's deviation.
+        node.lift_tail = tail_of(sc, lift_kind, row, j_lift, 1.0);
+        most[lift_kind] = lift_most(node);
+        work += Work(3.0 * node.lift.len() as f64);
+    }
+    let _ = reached;
+    // D11: the deviation (spec §4) of the dynamics -- the lift is read, it does not move the trajectory.
     let tail = tails(sc, &most, j);
-    let interpolation = interpolation(fold, tables, piece, point, sc, j, &most, making);
+    let dynamics = Making { lift: false, ..making };
+    let interpolation = interpolation(fold, tables, piece, point, sc, j, &most, dynamics);
     {
         // Per family and term its moduli (four a coordinate), per table and term twelve.
         let terms = j.min(tables.held);
@@ -963,7 +1007,7 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     let eps = p.moved[0] + if x_tw < 1.0 { x_tw / (1.0 - x_tw) } else { f64::INFINITY };
     let rho = sc.rho.iter().copied().fold(0.0, f64::max);
     let mut shifted = 0.0f64;
-    for k in 0..KINDS {
+    for k in (0..KINDS).filter(|&k| k != lift_kind) {
         if most[k][0] > 0.0 {
             shifted = shifted.max(eps / (1.0 - rho) * tail_of(sc, k, row, row - 1, most[k][0]));
         }

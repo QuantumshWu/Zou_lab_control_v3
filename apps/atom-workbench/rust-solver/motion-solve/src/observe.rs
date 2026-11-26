@@ -66,7 +66,7 @@ impl Schedule {
             if t > 0.0 {
                 for axis in 0..3 {
                     let h = halves[k][axis];
-                    windows.push(Window { at: t, axis, lower: t - h, upper: t + h, origin: t, degree: shape_degree(omega[axis] * h) });
+                    windows.push(Window { at: t, axis, lower: t - h, upper: t + h, degree: shape_degree(omega[axis] * h) });
                 }
             }
         }
@@ -92,7 +92,7 @@ pub(crate) fn analysis_windows(schedule: &Schedule, t: f64) -> Vec<Window> {
     let halves = omega.map(|w| (PI / w).min(t).min(schedule.end - t));
     (0..3)
         .filter(|&a| halves[a] > 0.0)
-        .map(|a| Window { at: t, axis: a, lower: t - halves[a], upper: t + halves[a], origin: t, degree: shape_degree(omega[a] * halves[a]) })
+        .map(|a| Window { at: t, axis: a, lower: t - halves[a], upper: t + halves[a], degree: shape_degree(omega[a] * halves[a]) })
         .collect()
 }
 
@@ -161,7 +161,7 @@ pub(crate) fn reading_at(outcome: &Outcome, t: f64) -> Option<&Reading> {
 fn at_start(initial: &[f64], trajectory: &Trajectory, group: usize) -> Observation {
     let rows = initial.to_vec();
     let kappa = trajectory.start.kappa;
-    let instant = |k: f64| Some(AxisWindow { lower: 0.0, origin: 0.0, one: 1.0, kappa: k, kappa2: k * k, moments: vec![k] });
+    let instant = |k: f64| Some(AxisWindow { lower: 0.0, origin: 0.0, scale: 1.0, one: 1.0, kappa: k, kappa2: k * k, moments: vec![k] });
     Observation { group, status: Status::Held, rows, r: trajectory.start.r, kappa, windows: [instant(kappa[0]), instant(kappa[1]), instant(kappa[2])] }
 }
 
@@ -175,13 +175,22 @@ pub(crate) fn groups_of(runs: &[(Trajectory, Outcome)]) -> usize {
 
 /// Every output from the runs (spec intro): one `motion_stats::estimate` per output time. Work: the estimators'.
 pub(crate) fn outputs(setup: &Setup, schedule: &Schedule, runs: &[(Trajectory, Outcome)]) -> (Vec<Outputs>, Work) {
-    let groups = groups_of(runs);
-    let initial = setup.initial();
+    outputs_of(&setup.initial(), schedule, runs)
+}
+
+/// `outputs` on the request's diagonal `initial`. The runs' groups are numbered 0..g in their order for the
+/// estimators -- whatever groups they are (a batch of new groups, a checkpoint's runs so far): `estimate` takes the
+/// groups 0..g. Work: the estimators'.
+pub(crate) fn outputs_of(initial: &[f64], schedule: &Schedule, runs: &[(Trajectory, Outcome)]) -> (Vec<Outputs>, Work) {
+    let mut labels: Vec<usize> = runs.iter().map(|(t, _)| group_of(t.start.trajectory)).collect();
+    labels.sort_unstable();
+    labels.dedup();
+    let rank = |o: Observation| Observation { group: labels.binary_search(&o.group).expect("a run's group"), ..o };
     let mut work = Work::default();
     let mut all = Vec::with_capacity(schedule.times.len());
     for (k, &t) in schedule.times.iter().enumerate() {
-        let observations: Vec<Observation> = runs.iter().map(|run| observation(&initial, schedule, run, k)).collect();
-        let (o, w) = estimate(t, &observations, groups, &schedule.context);
+        let observations: Vec<Observation> = runs.iter().map(|run| rank(observation(initial, schedule, run, k))).collect();
+        let (o, w) = estimate(t, &observations, labels.len(), &schedule.context);
         work += w;
         all.push(o);
     }
