@@ -906,7 +906,8 @@ const LONGER: &str = "τ_mem 加长了路径";
 /// on the probe -- the longest start segment's walk on [0, min(its reach, max(τ_mem, τ))], from its replay at 0 --,
 /// the slow set fixed once on the reference at the coarsest level (`paths::probe_cut`, the prototype's l.760), the
 /// reference and the pilot's model advanced at h from the walks' step τ doubled while eight nodes are left, the
-/// sub-steps at each level from one, doubled while the pilot's A's e_steps is past its shares (h kept), h halved
+/// each level walked first at one sub-step, h halved at once where its e_nodes is past its shares (sub-steps lower
+/// e_steps alone), else the sub-steps doubled while the pilot's A's e_steps is past its shares (h kept); h halved
 /// until its e_nodes with e_steps is within them (the shown rows' `share`, the rate's and the force's
 /// `motion_share`, relative) and no larger than half the coarser level's; down to τ·2^−FINEST_LEVEL at most. No P2
 /// on the probe: it sets the node spacing alone, the slow set's sufficiency is P2's on the walks proper (the
@@ -965,22 +966,60 @@ fn probe_spacing(scouted: &Scouted, reference: &Model, pilot: &Model, walks: &dy
                 )
             })
         };
-        if (e.steps[0] > rows || e.steps[1] > motion) && sub < most_substeps {
-            level("sub-steps doubled");
-            sub *= 2;
-            continue;
+        let coarser = levels.iter().rev().skip(1).find(|l| l.0 > h).map(|l| l.1);
+        match probe_next(e, sub, h <= finest, sub >= most_substeps, coarser, (rows, motion)) {
+            ProbeNext::Halve(why) => level(why),
+            ProbeNext::Double => {
+                level("sub-steps doubled");
+                sub *= 2;
+                continue;
+            }
+            ProbeNext::Take(why) => {
+                level(why);
+                return Ok((h, sub, work));
+            }
         }
-        let met = e.nodes[0] + e.steps[0] <= rows && e.nodes[1] + e.steps[1] <= motion;
-        let coarser = levels.iter().rev().skip(1).find(|l| l.0 > h);
-        let converging = coarser.is_some_and(|l| e.nodes[0] <= 0.5 * l.1.nodes[0] && e.nodes[1] <= 0.5 * l.1.nodes[1]);
-        if (met && converging) || h <= finest {
-            level(if met && converging { "taken" } else { "taken at the finest level" });
-            return Ok((h, sub, work));
-        }
-        level(if met { "h halved: not yet converging" } else { "h halved" });
         // The next level from one sub-step again (the coordinator's ruling of 2026-11-26): a coarser level's
         // sub-steps are not carried down.
         (h, sub) = (0.5 * h, 1);
+    }
+}
+
+/// What a probe level decides (`probe_next`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ProbeNext {
+    /// h halved, the next level from one sub-step; and why.
+    Halve(&'static str),
+    /// The sub-steps doubled at this h.
+    Double,
+    /// This level taken; and why.
+    Take(&'static str),
+}
+
+/// A probe level's decision from its accounts `e` at `sub` sub-steps (the coordinator's ruling of 2026-11-26): at one
+/// sub-step, e_nodes past its shares halves h at once -- more sub-steps lower e_steps alone (PGC3D: at h 7.59 and
+/// 3.79 µs e_nodes 3.1e-2 / 5.0e-1 and 4.0e-2 / 5.6e-1 at one sub-step, 1.3e-2 / 2.9e-1 and 3.7e-2 / 2.7e-1 at
+/// sixteen, the shares 2e-3 / 4e-3); else e_steps past its shares doubles the sub-steps (to `most` at most); else the
+/// level is taken where e_nodes with e_steps is within the shares and no larger than half the coarser level's
+/// (`coarser`), or at the finest level; else h halved.
+fn probe_next(e: paths::ProbeErrors, sub: usize, finest: bool, most: bool, coarser: Option<paths::ProbeErrors>, shares: (f64, f64)) -> ProbeNext {
+    let (rows, motion) = shares;
+    if sub == 1 && (e.nodes[0] > rows || e.nodes[1] > motion) && !finest {
+        return ProbeNext::Halve("h halved: e_nodes past its shares");
+    }
+    if (e.steps[0] > rows || e.steps[1] > motion) && !most {
+        return ProbeNext::Double;
+    }
+    let met = e.nodes[0] + e.steps[0] <= rows && e.nodes[1] + e.steps[1] <= motion;
+    let converging = coarser.is_some_and(|c| e.nodes[0] <= 0.5 * c.nodes[0] && e.nodes[1] <= 0.5 * c.nodes[1]);
+    if met && converging {
+        ProbeNext::Take("taken")
+    } else if finest {
+        ProbeNext::Take("taken at the finest level")
+    } else if met {
+        ProbeNext::Halve("h halved: not yet converging")
+    } else {
+        ProbeNext::Halve("h halved")
     }
 }
 
