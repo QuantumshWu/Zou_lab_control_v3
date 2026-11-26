@@ -1,6 +1,6 @@
 //! The loss by the first-order dual (spec `17_select.md` §2.2, steps 2–4) 【R6 C.2】: on the bins' centres the
-//! tridiagonal 𝒜 = μ(E)∂_E + D(E)∂²_E (non-uniform second differences, a reflecting bottom ∂_Eu = 0, an absorbing
-//! node at E_esc where u = 1); u(E, τ) = P_E(lost within τ) by Crank–Nicolson from u(·, 0) = 0 on the readings' time
+//! tridiagonal 𝒜 = μ(E)∂_E + D(E)∂²_E (non-uniform second differences, the drift by one-sided differences on the side
+//! it comes from, a reflecting bottom ∂_Eu = 0, an absorbing node at E_esc where u = 1); u(E, τ) = P_E(lost within τ) by Crank–Nicolson from u(·, 0) = 0 on the readings' time
 //! lattice; then δL(t) = E_paths ∫₀^{min(t, T_L)} [δμ(E_s)·∂_Eu(E_s, t − s) + δD(E_s)·∂²_Eu(E_s, t − s)] ds along
 //! every walk, the strata's weights.
 
@@ -18,17 +18,37 @@ pub(crate) struct Backward {
     pub d2u: Vec<Vec<f64>>,
 }
 
-/// The stencils of node i: (∂_E, ∂²_E) weights on (u_{i−1}, u_i, u_{i+1}), the bottom by its ghost (∂_Eu = 0).
-fn stencil(nodes: &[f64], escape: f64, i: usize) -> ([f64; 3], [f64; 3]) {
+/// The second difference of node i: ∂²_E weights on (u_{i−1}, u_i, u_{i+1}), non-uniform, the bottom by its ghost
+/// (∂_Eu = 0).
+fn second(nodes: &[f64], escape: f64, i: usize) -> [f64; 3] {
     let right = if i + 1 < nodes.len() { nodes[i + 1] } else { escape };
     let hp = right - nodes[i];
     if i == 0 {
-        // u_{−1} = u_1 at the mirror: ∂u = 0, ∂²u = 2(u_1 − u_0)/h².
-        return ([0.0, 0.0, 0.0], [0.0, -2.0 / (hp * hp), 2.0 / (hp * hp)]);
+        // u_{−1} = u_1 at the mirror: ∂²u = 2(u_1 − u_0)/h².
+        return [0.0, -2.0 / (hp * hp), 2.0 / (hp * hp)];
     }
     let hm = nodes[i] - nodes[i - 1];
     let s = hm + hp;
-    ([-hp / (hm * s), (hp - hm) / (hm * hp), hm / (hp * s)], [2.0 / (hm * s), -2.0 / (hm * hp), 2.0 / (hp * s)])
+    [2.0 / (hm * s), -2.0 / (hm * hp), 2.0 / (hp * s)]
+}
+
+/// The drift's one-sided difference at node i on (u_{i−1}, u_i, u_{i+1}): forward where μ > 0, backward where μ < 0
+/// (nought at the reflecting bottom). The same difference reads ∂_Eu for δμ (`Backward::du`): δ𝒜 is 𝒜's own stencil. With D ≥ 0 every off-diagonal of 𝒜 is then non-negative and
+/// its rows sum to nought or less whatever the cell's Péclet number |μ|h/D, so u stays a probability in [0, 1] (with
+/// Crank–Nicolson while ½·Δτ·|𝒜_ii| ≤ 1) -- the central difference's off-diagonals turn negative past Péclet 2: on PGC3D's bins (Péclet up to 556) it read u = −5.1
+/// (AUDIT2_refnode_measured §14.1; the spec leaves the drift's difference open, 17 §2.2 l.43).
+fn upwind(nodes: &[f64], escape: f64, i: usize, mu: f64) -> [f64; 3] {
+    if i == 0 {
+        return [0.0; 3];
+    }
+    let right = if i + 1 < nodes.len() { nodes[i + 1] } else { escape };
+    if mu > 0.0 {
+        let hp = right - nodes[i];
+        [0.0, -1.0 / hp, 1.0 / hp]
+    } else {
+        let hm = nodes[i] - nodes[i - 1];
+        [-1.0 / hm, 1.0 / hm, 0.0]
+    }
 }
 
 /// The backward equation on the bins to the time `length` at the lattice step `step` (spec §2.2 steps 2–3).
@@ -45,7 +65,7 @@ pub(crate) fn backward(bins: &[Bin], escape: f64, length: f64, step: f64) -> Res
     let mut a = vec![[0.0f64; 3]; n];
     let mut source = vec![0.0; n];
     for i in 0..n {
-        let (d1, d2) = stencil(&nodes, escape, i);
+        let (d1, d2) = (upwind(&nodes, escape, i, mu[i]), second(&nodes, escape, i));
         let row = [0, 1, 2].map(|k| mu[i] * d1[k] + dd[i] * d2[k]);
         a[i] = row;
         if i + 1 == n {
@@ -78,7 +98,7 @@ pub(crate) fn backward(bins: &[Bin], escape: f64, length: f64, step: f64) -> Res
         let mut d1 = vec![0.0; n];
         let mut d2 = vec![0.0; n];
         for i in 0..n {
-            let (s1, s2) = stencil(&nodes, escape, i);
+            let (s1, s2) = (upwind(&nodes, escape, i, mu[i]), second(&nodes, escape, i));
             let v = [get(i as isize - 1), get(i as isize), get(i as isize + 1)];
             d1[i] = s1.iter().zip(&v).map(|(s, x)| s * x).sum();
             d2[i] = s2.iter().zip(&v).map(|(s, x)| s * x).sum();

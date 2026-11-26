@@ -51,3 +51,19 @@ fn the_loss_curves_read_the_walks() {
     ];
     assert_eq!(walked_loss(&walks, &[1.0, 2.0]), vec![0.0, 0.25]);
 }
+
+#[test]
+fn a_drift_dominated_backward_solution_stays_a_probability() {
+    // Bins 0.5 apart, drift 2e-2 against a diffusion 1e-5 (cell Péclet 1e3), the escape far above the last bin.
+    let bins: Vec<Bin> = (0..12)
+        .map(|i| {
+            let mu = if i % 2 == 0 { 0.02 } else { -0.02 };
+            Bin { energy: -135.0 + 0.5 * i as f64, mu, diffusion: 1e-5, d_mu: 0.0, d_diffusion: 0.0, d_power: [0.0; 3], bound: [0.0; 3] }
+        })
+        .collect();
+    let back = backward(&bins, 0.0, 1000.0, 5.0).unwrap();
+    for row in &back.u {
+        assert!(row.iter().all(|&u| (0.0..=1.0).contains(&u)), "{row:?}");
+    }
+}
+

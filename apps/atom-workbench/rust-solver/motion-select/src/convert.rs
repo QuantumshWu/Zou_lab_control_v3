@@ -177,8 +177,10 @@ pub fn loss(accounts: &Accounts, candidate: usize, times: &[f64]) -> (Vec<(f64, 
         let l_walk = dual::walked_loss(&w, times);
         (0..times.len())
             .map(|k| {
+                // |ΔL|/L·|δL| (spec 17 §2.2 l.47) while the gap is below the model's own loss; past it the model's
+                // loss is unknown to its own size and δL is booked once more whole, never over a vanishing L.
                 let gap = (l_model[k] - (l_walk[k] - dl_g[k])).abs();
-                let check = if l_model[k] > 0.0 { gap / l_model[k] * dl[k].abs() } else { 0.0 };
+                let check = if gap > 0.0 { gap / l_model[k].max(gap) * dl[k].abs() } else { 0.0 };
                 [dl[k].abs() + check, dl[k]]
             })
             .collect()
