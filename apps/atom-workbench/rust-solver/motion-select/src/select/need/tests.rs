@@ -12,7 +12,7 @@ fn runs() -> Vec<(Trajectory, Outcome)> {
             let mut rows = vec![0.0; 32];
             rows[0] = 0.3 + 0.1 * g as f64 + 0.05 * m as f64;
             rows[1] = 1.0 - rows[0];
-            let reading = Reading { t: 1.0, held: true, rows, r: [0.0; 3], kappa: [0.0; 3], windows: [None, None, None] };
+            let reading = Reading { t: 1.0, held: true, rows, r: [0.0; 3], kappa: [0.0; 3], deviation: (0.0, 0.0), lifted: 0.0, windows: [None, None, None] };
             let o = Outcome {
                 readings: vec![reading],
                 deviation: (0.0, 0.0),

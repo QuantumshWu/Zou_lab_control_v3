@@ -12,10 +12,12 @@
 //!   bounds -- the uncounted share u on the probabilities, booked whole (`15_stats.md` §2.3); the dropped tier's
 //!   distance D (`DropBound::distance`); T's share move (`Estimate::moved`, w = u + D/(1 − D)); the table nodes'
 //!   deviation (`13_node.md` §4: the rows by X̄_pop·|dO/dt|, T by x̄_T·T, the push by (x̄_pop + x̄_T)·|ā|, the velocity by
-//!   (X̄_pop + X̄_T)·|ā|, X̄ the trajectories' mean ∫x dt over the run and x̄ = X̄/end); the explicit model's fast
+//!   (X̄_pop + X̄_T)·|ā|, X̄(t) the held atoms' mean ∫x dt to the time and x̄ = X̄/end of the whole run); the lift's tail on
+//!   the rows (`Reading::lifted`, the held readings' bounds over the counted trajectories); the explicit model's fast
 //!   part of the force noise (`Outcome::fast_account`, the K_f map's error and the white-noise approximation's, ∫x dt
 //!   alike) on T by x̄·T, beside the node deviation -- the old engine's "optical" item, now a model error in A. c the step error the pilot read
-//!   for the look, S the look's own interval at the Šidák tail of the family.
+//!   for the look, S the look's own interval, at one look (`own_interval`; the old engine's `shown_statistics` and
+//!   `interval`): the account is each look's own statement of its error; the family's Šidák tail is the evidence's.
 //! - **The evidence** of a look (`Look::read`): x = √(A² + c²), its SE the estimate's, ν the groups read less one; the
 //!   ledger judges it against the target.
 
@@ -104,6 +106,23 @@ pub(crate) fn relative_target(x: f64, floor: f64) -> f64 {
     (TEMPERATURE_TARGET * x.abs()).max(floor)
 }
 
+/// A look's own interval S, at one look (spec intro): Student t at the two-sided tail times the SE; unbounded where
+/// unread (fewer than two groups).
+pub(crate) fn own_interval(estimate: &Estimate) -> f64 {
+    estimate.interval(two_sided_tail(), 1).unwrap_or(f64::INFINITY)
+}
+
+/// The trajectories a look needs (`18_solve.md` §4; the old engine's `Look::need`, solve.rs l.5358–5367): its interval
+/// at one look -- falling as N^{−1/2} -- within its room ε² − A² − c², from the n trajectories it is read on:
+/// n·S₁²/room. None where no room is left (the look is not chased); unbounded where the interval is unread.
+/// (The family's Šidák tail is the evidence's, `Look::read`, not the need's: AUDIT2_FINAL D9.)
+pub(crate) fn need_of(n: usize, estimate: &Estimate, room: f64) -> Option<f64> {
+    (room > 0.0).then(|| {
+        let s = own_interval(estimate);
+        n as f64 * s * s / room
+    })
+}
+
 /// The selection's model error of a quantity at a time: A plus its e_path (`17_select.md` §2.5); none where the
 /// selection reads none for it -- that quantity's model error is not measured: the ledger flags it (`UNMEASURED`)
 /// and the notes say so; it is never booked as zero.
@@ -133,9 +152,12 @@ pub(crate) struct Strict {
     pub uncounted: f64,
     /// The dropped tier's distance D at the output.
     pub dropped: f64,
-    /// X̄_pop, X̄_T (µs) and x̄_pop, x̄_T.
+    /// X̄_pop(t), X̄_T(t) (µs) at the output, and x̄_pop, x̄_T.
     pub deviation: (f64, f64),
     pub rate: (f64, f64),
+    /// The lift's tail on the shown rows at the output: Σ over the held readings of `Reading::lifted` over the counted
+    /// trajectories (the rows' estimator's own sum and count).
+    pub lifted: f64,
     /// K_max (rad/µs) of the share move.
     pub kinetic: f64,
     /// The explicit model's fast-part account (`Outcome::fast_account`), T's relative error: the trajectories' mean
@@ -148,7 +170,8 @@ impl Strict {
     /// output; `push` |ā| per axis; `path` the cloud's path ‖x̄_P‖ per axis (`Outputs::path`, √(rad/µs)).
     pub fn bound(&self, quantity: Quantity, estimate: f64, slope: f64, push: [f64; 3], path: [f64; 3]) -> f64 {
         match quantity {
-            Quantity::Row(_) | Quantity::Loss => self.uncounted + self.dropped + self.deviation.0 * slope,
+            Quantity::Row(_) => self.uncounted + self.dropped + self.deviation.0 * slope + self.lifted,
+            Quantity::Loss => self.uncounted + self.dropped + self.deviation.0 * slope,
             Quantity::Temperature => {
                 let w = self.uncounted + self.dropped / (1.0 - self.dropped).max(f64::MIN_POSITIVE);
                 let moved: f64 = path.iter().map(|&x| Estimate::moved(w.min(1.0), self.kinetic, x)).sum::<f64>() / 3.0;

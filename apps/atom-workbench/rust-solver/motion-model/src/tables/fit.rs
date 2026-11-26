@@ -103,9 +103,15 @@ pub(crate) struct Sample {
     v: Vec<Mat>,
 }
 
-/// The sample cache (C2): per s's bits its `Sample`; lives through one purchase.
+/// The sample cache (C2): per s's bits its `Sample`; lives through one purchase. A sample's blocks are decomposed by
+/// their clusters off the model's spectral tables (`SpectralTables::read`, the point fold's decomposition: V = W diag(U_c)
+/// with the clusters' projector bases), as the prototype's samples are its own decomposition by clusters (impl-n
+/// fold_tabled.rs `sample`, `Spectrum::decompose`): a general eigenbasis of the whole block is not unique within the
+/// hyperfine levels' (near-)degenerate states, and the bounds read off it move with the rounding (AUDIT2 node §5.3).
+/// A block without a table is decomposed whole.
 pub(crate) struct Samples<'a> {
     pub plan: &'a FoldPlan,
+    pub spectra: Option<&'a crate::fold::SpectralTables>,
     cache: HashMap<u64, Rc<Sample>>,
     /// The work of every sample made (each counted once).
     pub work: Work,
@@ -124,8 +130,8 @@ fn col_norm(m: &Mat, j: usize) -> f64 {
 }
 
 impl<'a> Samples<'a> {
-    pub fn new(plan: &'a FoldPlan) -> Samples<'a> {
-        Samples { plan, cache: HashMap::new(), work: Work(0.0) }
+    pub fn new(plan: &'a FoldPlan, spectra: Option<&'a crate::fold::SpectralTables>) -> Samples<'a> {
+        Samples { plan, spectra, cache: HashMap::new(), work: Work(0.0) }
     }
 
     /// The sample at s, made once (its work into `self.work` the first time).
@@ -137,9 +143,17 @@ impl<'a> Samples<'a> {
         let mut work = Work(0.0);
         let mut blocks: Vec<Option<BlockSample>> = Vec::with_capacity(plan.blocks.len());
         let used: Vec<bool> = (0..plan.blocks.len()).map(|x| plan.amplitudes.iter().any(|z| z.block as usize == x)).collect();
+        let mut read = crate::fold::spectra::ReadScratch::default();
         for (x, blk) in plan.blocks.iter().enumerate() {
             if !used[x] {
                 blocks.push(None);
+                continue;
+            }
+            if let Some(table) = self.spectra.and_then(|t| t.blocks.get(x)).and_then(|b| b.as_ref()) {
+                let (r, w) = table.read(s, &mut read)?;
+                work += w;
+                let d = r.values.len();
+                blocks.push(Some(BlockSample { values: r.values, right: r.right, left: r.left, hat: mat(d, d, &r.s_hat) }));
                 continue;
             }
             let d = blk.states.len();
@@ -518,7 +532,7 @@ mod tests {
         let residuals = Residuals { delta_g: vec![[1e-9, 0.0]], gradient: vec![0.0], delta_e: vec![[0.0, 0.0]] };
         let (drift, _) = block_drifts(&p).unwrap();
         let run = Run { plan: &p, residuals: &residuals, drift, reach_rho: 0.1 };
-        let mut cache = Samples::new(&p);
+        let mut cache = Samples::new(&p, None);
         let orders = 3;
         let (piece, _) = bounded(&run, &mut cache, 0.5, 1.0, orders, 7).unwrap();
         let made = cache.work;

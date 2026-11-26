@@ -176,6 +176,9 @@ pub struct Node {
     pub(crate) lift: Vec<C64>,
     /// (x_pop, x_T).
     pub(crate) deviation: [f64; 2],
+    /// The lift's tail at its own terms: a bound on each lift element's truncation (absolute), zero without the lift
+    /// or off the tables (`lift_tail`).
+    pub(crate) lift_tail: f64,
     pub(crate) work: Work,
     /// The probes: allocated once, `probes_made` where this node made them.
     pub(crate) probes: Probes,
@@ -202,6 +205,7 @@ impl Node {
             jump_grad: vec![[C64::ZERO; 3]; layout.jump_len],
             lift: Vec::new(),
             deviation: [0.0; 2],
+            lift_tail: 0.0,
             work: Work(0.0),
             probes: Probes::default(),
             probes_made: Probing::NONE,
@@ -224,6 +228,7 @@ impl Node {
         self.lift.clear();
         self.lift.resize(lift_len, C64::ZERO);
         self.deviation = [0.0; 2];
+        self.lift_tail = 0.0;
         self.work = Work(0.0);
         self.probes_made = making.probes;
         let cells = self.decay.len();
@@ -455,6 +460,12 @@ impl Node {
     /// (x_pop, x_T), the node's strict relative deviation (spec §4).
     pub fn deviation(&self) -> [f64; 2] {
         self.deviation
+    }
+    /// The lift's tail at its own terms (`13_node.md` §3.2): a bound on each lift element's truncation, absolute --
+    /// the shown rows' account at a reading takes it (`Ctx::rows`); not in `deviation`, the lift moves no trajectory.
+    /// Zero without the lift and off the tables.
+    pub fn lift_tail(&self) -> f64 {
+        self.lift_tail
     }
     /// The node's counted work.
     pub fn work(&self) -> Work {

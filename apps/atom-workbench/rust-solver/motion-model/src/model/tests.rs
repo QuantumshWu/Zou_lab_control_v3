@@ -495,6 +495,45 @@ fn model_structure_beats_are_node_slots() {
     assert!(split_seen > 0, "a split model among the scenes");
 }
 
+/// A reading is a bystander (`14_step.md` §9; AUDIT2_flow_measured §9.2): at one point the node made with the lift and
+/// the node made without it carry the same generator, decay, jump elements, channels and deviation bit for bit -- the
+/// lift adds no term to them, it only fills the lift -- on the table road and on the point fold, at points of
+/// different terms, on a scene that splits and one that does not. The lift's tail at its own terms is the lifted node's
+/// alone (`Node::lift_tail`, the reading's account: off the tables its tail and interpolation bound, on the point fold
+/// the tweezer truncation's and the span's share), never in its deviation: zero without the lift.
+#[test]
+fn model_lift_leaves_the_node_unchanged() {
+    let (mut tabled, mut tails, mut points) = (0, 0, 0);
+    for name in ["tweezer-beam", "PGC3D"] {
+        let (scene, atom, tweezer) = if name == "PGC3D" { pgc3d() } else { let (s, a, t, _) = setup(name); (s, a, t) };
+        let (mut model, _) = Model::build(scene, atom, tweezer, ground(), None, 100.0, &|_, _| 10.0).expect("the model");
+        model.buy(&walked(2.0, 0.0)).expect("the purchase");
+        tabled += model.tables().is_some() as usize;
+        let lifted = Making { lift: true, probes: crate::node::Probing::NONE };
+        for (r, kappa, t) in [([0.0; 3], [0.0; 3], 0.0), ([0.05, 0.01, -0.02], [1.0, -1.0, 0.5], 0.3), ([0.3, -0.2, 0.4], [6.0, 3.0, -4.0], 1.7)] {
+            let same = |a: &Node, b: &Node, road: &str| {
+                assert!(!b.lift.is_empty() && a.lift.is_empty(), "{name} {road}: the lift only with the lift");
+                assert_eq!(a.elements, b.elements, "{name} {road} at {r:?}, {kappa:?}: the generator");
+                assert_eq!(a.decay, b.decay, "{name} {road}: the decay");
+                assert_eq!((&a.jump, &a.jump_grad), (&b.jump, &b.jump_grad), "{name} {road}: the jump elements");
+                assert_eq!(a.deviation, b.deviation, "{name} {road}: the deviation");
+                assert_eq!(a.lift_tail, 0.0, "{name} {road}: no lift, no tail");
+                assert!(b.lift_tail.is_finite() && b.lift_tail >= 0.0, "{name} {road}: {}", b.lift_tail);
+                assert_eq!(format!("{:?}", a.channels()), format!("{:?}", b.channels()), "{name} {road}: the channels");
+            };
+            let node = model.node(r, kappa, t, lifted).unwrap();
+            same(&model.node(r, kappa, t, Making::default()).unwrap(), &node, "node");
+            tails += (model.tables().is_some() && node.lift_tail > 0.0) as usize;
+            let point = model.point_node(r, kappa, t, lifted).unwrap();
+            same(&model.point_node(r, kappa, t, Making::default()).unwrap(), &point, "point fold");
+            points += (point.lift_tail > 0.0) as usize;
+        }
+    }
+    assert!(tabled > 0, "a scene with tables");
+    assert!(tails > 0, "the tables' lifted nodes carry their lift's tail");
+    assert!(points > 0, "the point fold's lifted nodes carry their lift's tail");
+}
+
 /// most (spec 13 §3.2, PLAN l.265), read in the pass that writes the node: on the written node before D12 it equals
 /// its definition bit for bit -- per kind the root of the largest |z|² of the values and of the gradients over the generator
 /// cells the tables (their places and conjugate places) and the directs write, over every jump element, over the lift
@@ -733,4 +772,139 @@ fn model_residual_atoms_by_key() {
         }
         eprintln!("RESIDUAL block {x} (d {}): key zero {nz} atoms Σ(1+|rest|)‖O‖ {zero:.3e}; nonzero key {no} atoms {other:.3e}; powers Σ‖T_j‖ {powers:.3e}", plan.blocks[x].states.len());
     }
+}
+
+/// PGC 3D's real scout (AUDIT2 node §5.2 input 乙: rms momentum (60.83, 41.19, 53.13) /µm, least s 0.7315117365): the
+/// tables bought -- their pieces and bounds, their size, the purchase's time -- and their nodes against the point fold
+/// (each point decomposed in full), the same with the least s's seventh digit changed. A measurement (run by name,
+/// `--release`).
+#[test]
+#[ignore = "a measurement: run by name with --release"]
+fn model_purchase_pgc3d_scout() {
+    use std::time::Instant;
+    let (scene, atom, tweezer) = pgc3d();
+    let (base, _) = Model::build(scene, atom, tweezer, ground(), None, 1000.0, &|_, _| 0.0).unwrap();
+    for least in [0.7315117365, 0.731512] {
+        let mut model = base.clone();
+        let nodes = 11 * 1070;
+        let rms = [60.83f64, 41.19, 53.13];
+        let walked = Walked { sum_k2: rms.map(|k| k * k * nodes as f64), nodes, least_s: least };
+        let t = Instant::now();
+        model.buy(&walked).unwrap();
+        let bought = t.elapsed().as_secs_f64();
+        let tables = model.tables().expect("tables");
+        let bytes: usize = tables.segments.iter().map(|s| s.coef.len() * 8).sum();
+        eprintln!("SCOUT least {least}: {} pieces, held {}, pair {:?}, shares {:?}, {:.3} MB, bought in {bought:.3} s", tables.pieces.len(), tables.held, tables.pair, tables.share, bytes as f64 / 1e6);
+        for p in &tables.pieces {
+            eprintln!("SCOUT   piece [{:.6}, {:.6}] m {} worst [{:.2e}, {:.2e}] void {}", p.range[0], p.range[1], p.m, p.worst[0], p.worst[1], p.void);
+        }
+        // Nodes on the walk's ranges: s from least to 1 (r across the tweezer), κ at the rms.
+        drop(model.node([0.0; 3], [0.0; 3], 0.0, Making::default()).unwrap());
+        let (mut worst, mut dev, mut count, mut time) = ([0.0f64; 2], [0.0f64; 2], 0usize, 0.0f64);
+        for i in 0..60 {
+            let f = i as f64 / 60.0;
+            let r = [0.25 * (f * 7.0).sin(), 0.25 * (f * 5.0).cos(), 0.6 * (f * 3.0).sin()];
+            let kappa = [rms[0] * (f * 11.0).cos(), rms[1] * (f * 13.0).sin(), rms[2] * (f * 17.0).cos()];
+            let t = Instant::now();
+            let node = model.node(r, kappa, 0.0, Making::default()).unwrap();
+            time += t.elapsed().as_secs_f64();
+            let exact = model.point_node(r, kappa, 0.0, Making::default()).unwrap();
+            let sn2 = node.slots() * node.dimension() * node.dimension();
+            let class = |a: &[C64], b: &[C64]| {
+                let m = b.iter().map(|z| z.abs()).fold(0.0, f64::max);
+                if m > 0.0 { a.iter().zip(b).map(|(x, y)| (*x - *y).abs()).fold(0.0, f64::max) / m } else { 0.0 }
+            };
+            worst[0] = worst[0].max(class(&node.elements[..sn2], &exact.elements[..sn2])).max(class(&node.jump, &exact.jump));
+            worst[1] = worst[1].max(class(&node.elements[sn2..], &exact.elements[sn2..]));
+            dev[0] += node.deviation()[0];
+            dev[1] += node.deviation()[1];
+            count += 1;
+        }
+        // The lift's account on the shown rows' nodes: its tail and interpolation bound off the tables, the point fold's
+        // tweezer truncation and span share, absolute, against the lift's largest element.
+        let lifted = Making { lift: true, probes: crate::node::Probing::NONE };
+        let (mut on, mut off) = ([0.0f64; 2], [0.0f64; 2]);
+        for i in 0..20 {
+            let f = i as f64 / 20.0;
+            let r = [0.25 * (f * 7.0).sin(), 0.25 * (f * 5.0).cos(), 0.6 * (f * 3.0).sin()];
+            let kappa = [rms[0] * (f * 11.0).cos(), rms[1] * (f * 13.0).sin(), rms[2] * (f * 17.0).cos()];
+            for (acc, node) in [(&mut on, model.node(r, kappa, 0.0, lifted).unwrap()), (&mut off, model.point_node(r, kappa, 0.0, lifted).unwrap())] {
+                let q = node.lift.len() / 4;
+                let most = node.lift[..q].iter().map(|z| z.abs()).fold(0.0, f64::max);
+                acc[0] = acc[0].max(node.lift_tail());
+                acc[1] = acc[1].max(node.lift_tail() / most);
+            }
+        }
+        eprintln!("SCOUT   the lift's account: off the tables largest {:.2e} ({:.2e} of the lift's largest), the point fold {:.2e} ({:.2e})", on[0], on[1], off[0], off[1]);
+        eprintln!("SCOUT   table node against the point fold: values {:.2e}, gradients {:.2e}; deviation mean [{:.2e}, {:.2e}]; {:.1} µs a node (with the first use); record {:?}", worst[0], worst[1], dev[0] / count as f64, dev[1] / count as f64, time / count as f64 * 1e6, tables.record());
+    }
+}
+
+/// PGC 3D's real scout (AUDIT2 node §5.2 乙) with the least s as found and with its seventh digit changed: the tables
+/// bought have the same pieces, each one's bounds within a tenth of the other's -- the bounds read off the samples'
+/// decomposition by clusters do not move with the rounding (AUDIT2 node §5.3, E21).
+#[test]
+fn model_table_bounds_hold_under_rounding() {
+    let (scene, atom, tweezer) = pgc3d();
+    let (base, _) = Model::build(scene, atom, tweezer, ground(), None, 1000.0, &|_, _| 0.0).unwrap();
+    let rms = [60.83f64, 41.19, 53.13];
+    let bought = |least: f64| {
+        let mut model = base.clone();
+        model.buy(&Walked { sum_k2: rms.map(|k| k * k * 11770.0), nodes: 11770, least_s: least }).unwrap();
+        model.tables().expect("tables").pieces.iter().map(|p| (p.range, p.worst)).collect::<Vec<_>>()
+    };
+    let (a, b) = (bought(0.7315117365), bought(0.731512));
+    assert_eq!(a.len(), b.len(), "the pieces: {a:?} against {b:?}");
+    assert!(a.len() > 1, "the scout's range is laid in more than one piece: {a:?}");
+    for (x, y) in a.iter().zip(&b) {
+        assert!((x.0[1] - y.0[1]).abs() <= 1e-5, "the pieces' ends: {x:?} against {y:?}");
+        for k in 0..2 {
+            assert!((x.1[k] - y.1[k]).abs() <= 0.1 * x.1[k].max(y.1[k]), "the bounds: {x:?} against {y:?}");
+        }
+    }
+}
+
+/// The pieces' bounds fall as they are halved (E21, D10): on PGC 3D's real scout, a piece of its range and its halves,
+/// the halves' worst bounds below the whole's, three halvings down.
+#[test]
+fn model_table_bounds_fall_by_halving() {
+    let (scene, atom, tweezer) = pgc3d();
+    let (model, _) = Model::build(scene, atom, tweezer, ground(), None, 1000.0, &|_, _| 0.0).unwrap();
+    let rms = [60.83f64, 41.19, 53.13];
+    let walked = Walked { sum_k2: rms.map(|k| k * k * 11770.0), nodes: 11770, least_s: 0.7315117365 };
+    let (mut a, b) = (0.7315117365, 1.0);
+    for _ in 0..3 {
+        let [whole, left, right] = model.with_side(|side| crate::tables::halved_bounds(side, &walked, a, b, 2)).unwrap();
+        eprintln!("HALVED [{a:.6}, {b}]: {whole:?} -> {left:?}, {right:?}");
+        for k in 0..2 {
+            assert!(left[k] < whole[k] && right[k] < whole[k], "[{a}, {b}] class {k}: {whole:?} -> {left:?}, {right:?}");
+        }
+        a = 0.5 * (a + b);
+    }
+}
+
+
+/// X's bound over the reach (`FoldPlan::member_spread_bound`, the table nodes' x_W input once per model, E18) holds the
+/// spread at every κ of the reach: PGC 3D's, at κ_esc along the axes and the beams and at points inside.
+#[test]
+fn model_member_spread_bound_holds() {
+    let (scene, atom, tweezer) = pgc3d();
+    let (model, _) = Model::build(scene, atom, tweezer, ground(), None, 1000.0, &|_, _| 0.0).unwrap();
+    let plan = model.fold_plan();
+    let k = model.kinematics.kappa_escape;
+    let bound = plan.member_spread_bound(k);
+    let mut most = 0.0f64;
+    for i in 0..64 {
+        let f = i as f64 / 64.0;
+        let dir = [(f * 7.0).sin(), (f * 11.0).cos(), (f * 5.0).sin()];
+        let n = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+        for scale in [0.25, 1.0] {
+            let kappa = dir.map(|x| x / n * k * scale);
+            for e in 0..plan.jump_elements.len() {
+                most = most.max(plan.member_spread(e, &kappa));
+            }
+        }
+    }
+    eprintln!("SPREAD bound {bound:.3e} against the largest found {most:.3e} (κ_esc {k:.1})");
+    assert!(bound.is_finite() && bound >= most, "{bound} against {most}");
 }

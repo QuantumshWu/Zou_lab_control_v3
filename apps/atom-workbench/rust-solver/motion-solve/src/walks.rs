@@ -23,8 +23,8 @@
 
 use crate::looks::Scales;
 use crate::observe::{photon_k2, Schedule};
-use crate::pilot::{pair, predicted};
-use crate::runs::Runner;
+use crate::pilot::{first_rung, pair};
+use crate::runs::{Ask, Runner};
 use crate::scout::{scout_numbers, work_per_us, Ladder};
 use motion_atom::GROUND;
 use motion_core::units::WALKS;
@@ -63,18 +63,20 @@ impl Walks for Replays<'_> {
         let candidate = &bought;
         let numbers: Vec<u64> = scout_numbers().into_iter().take(WALKS).collect();
         let tau = self.ladder.rungs[self.ladder.first];
-        let (runs, w) = self.runner.run(candidate, &numbers, tau);
+        // A price: no state of these runs is read later.
+        let candidates = self.runner.candidates();
+        let ask = Ask { points: &candidates, states: false };
+        let (runs, w) = self.runner.run(candidate, &numbers, tau, ask);
         work += w;
-        let (companions, w) = self.runner.run(candidate, &numbers, 2.0 * tau);
+        let (companions, w) = self.runner.run(candidate, &numbers, 2.0 * tau, ask);
         work += w;
-        let setup = self.runner.setup;
-        let read = pair(&setup.initial(), setup.hbar_over_mass, self.runner.schedule, &runs, &companions, None);
+        let (read, _) = pair(self.runner.setup.hbar_over_mass, self.runner.schedule, &candidates, &runs, &companions, None);
         work += read.work;
-        let own = self.ladder.rungs[self.ladder.onto(predicted(tau, &read.reads)).unwrap_or(self.ladder.first)];
+        let own = self.ladder.rungs[first_rung(self.ladder, tau, &read.reads)];
         if own == tau {
             return Ok((work_per_us(&runs), work));
         }
-        let (at_own, w) = self.runner.run(candidate, &numbers, own);
+        let (at_own, w) = self.runner.run(candidate, &numbers, own, Ask { points: &[], states: false });
         work += w;
         Ok((work_per_us(&at_own), work))
     }

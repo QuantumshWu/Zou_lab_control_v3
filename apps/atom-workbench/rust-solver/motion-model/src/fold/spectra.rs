@@ -108,7 +108,7 @@ pub(crate) struct Read {
 }
 
 /// √(‖M‖₁‖M‖∞) of a d × d row-major matrix.
-fn norm_bound(m: &[C64], d: usize) -> f64 {
+pub(crate) fn norm_bound(m: &[C64], d: usize) -> f64 {
     let one = (0..d).map(|j| (0..d).map(|i| m[i * d + j].abs()).sum::<f64>()).fold(0.0, f64::max);
     let inf = (0..d).map(|i| m[i * d..(i + 1) * d].iter().map(|z| z.abs()).sum::<f64>()).fold(0.0, f64::max);
     (one * inf).sqrt()

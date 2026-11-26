@@ -63,7 +63,7 @@ fn quantities_list_rows_loss_and_motion_with_their_targets() {
 
 #[test]
 fn strict_bounds_on_probabilities() {
-    let s = Strict { uncounted: 0.01, dropped: 0.002, deviation: (0.5, 0.0), rate: (0.0, 0.0), kinetic: 1.0, fast: 0.3 };
+    let s = Strict { uncounted: 0.01, dropped: 0.002, deviation: (0.5, 0.0), rate: (0.0, 0.0), lifted: 0.0, kinetic: 1.0, fast: 0.3 };
     assert!((s.bound(Quantity::Temperature, 10.0, 0.0, [0.0; 3], [0.0; 3]) - (Estimate::moved(0.01 + 0.002 / 0.998, 1.0, 0.0) + 3.0)).abs() < 1e-12);
     assert!((s.bound(Quantity::Loss, 0.1, 0.004, [0.0; 3], [0.0; 3]) - 0.014).abs() < 1e-15);
 }
@@ -74,4 +74,27 @@ fn evidence_reads_the_estimates_se() {
     assert_eq!((r.x, r.se, r.nu), (5.0, 0.5, 10.0));
     let none = evidence(3.0, 4.0, &Estimate { value: 1.0, se: None, groups: 1 });
     assert_eq!((none.se, none.nu), (f64::INFINITY, f64::INFINITY));
+}
+
+/// A look's need is n·S₁²/room at one look's interval (AUDIT2_FINAL D9; the old engine's `Look::need`), the same
+/// however many looks the ledger holds; none without room, unbounded while unread.
+#[test]
+fn need_of_takes_one_looks_interval() {
+    let e = Estimate { value: 0.4, se: Some(0.01), groups: 11 };
+    let s1 = e.interval(two_sided_tail(), 1).unwrap();
+    let need = need_of(88, &e, 0.0025 - 0.0009).unwrap();
+    assert_eq!(need, 88.0 * s1 * s1 / (0.0025 - 0.0009));
+    assert!(s1 < e.interval(two_sided_tail(), 4000).unwrap());
+    assert_eq!(need_of(88, &e, 0.0), None);
+    assert_eq!(need_of(88, &Estimate { se: None, ..e }, 1.0), Some(f64::INFINITY));
+}
+
+/// The account's S is the look's own interval, at one look (the old engine's `shown_statistics`, `interval`), whatever
+/// the family's size: the family's Šidák tail is the evidence's alone (`motion_stats::Ledger::stop`).
+#[test]
+fn the_accounts_s_is_the_looks_own_interval() {
+    let e = Estimate { value: 0.4, se: Some(0.01), groups: 22 };
+    assert_eq!(own_interval(&e), student_t_quantile(21.0, 0.5 * two_sided_tail()) * 0.01);
+    assert!(own_interval(&e) < e.interval(two_sided_tail(), 4731).unwrap());
+    assert_eq!(own_interval(&Estimate { se: None, ..e }), f64::INFINITY);
 }

@@ -7,25 +7,26 @@
 //!   the position the step's path's value at that moment: the smooth in-step path (`step::Path`) and the Brownian
 //!   bridge at that time conditioned on the step's ΔW and ΔZ, drawn from the `Place(time)` stream. A reading changes nothing of the
 //!   trajectory. It reads ρ/tr ρ, (r, κ) and its windows' values (`motion_stats::AxisWindow`, `15_stats.md` §1,
-//!   §2.1): the trajectory sums each window of the window table (`Reads`) over its own span alone, on the in-step
-//!   path's Gauss–Legendre points.
+//!   §2.1): the trajectory keeps running sums from t = 0 (`windows.rs`), and a window of the window table (`Reads`) is
+//!   the difference of the sums between its two ends -- one pass for every window, however many the table holds.
 //! - **The loss** is a first passage: at every step's end and after every jump, by `Scene::loss_energy`. Lost, that
 //!   moment is the last state; the readings after it are not held. A window the loss falls in keeps the part the atom
 //!   was held in (its upper end cut at the loss, `one` its actual length); a window after the loss is empty
 //!   (`one` = 0). Unresolved and failed trajectories, which are not counted, leave their open windows none.
-//! - **Checkpoints and replay** (§10): the trajectory stores its state on a binary lattice of step ends, spaced no more
-//!   than a quarter of the shortest temperature window: (r, κ, ψ, the Brownian tree's branch, the open windows' partial
-//!   sums). Any reading time's state is replayed from the last checkpoint before it, bit-equal to the original; the
-//!   replay reads and changes nothing.
+//! - **Checkpoints and replay** (§10): a trajectory whose states are read later (`Trajectory::spacing` within its
+//!   end) stores its state on a binary lattice of step ends, spaced no more than the spacing: (r, κ, ψ, the Brownian
+//!   tree's branch, the photons). Any time's state is replayed from the last checkpoint before it, bit-equal to the
+//!   original (`state_at`); the replay reads and changes nothing. A trajectory none reads the states of (its spacing
+//!   past its end) stores the start alone.
 
 use crate::brownian::{split, Branch, Brownian};
-use crate::quadrature::fewest;
 use crate::step::{Context, Path, Step, StepError, Stepped};
 pub use crate::step::State;
 use motion_atom::GROUND;
 use motion_core::units::rounding;
 use motion_core::{Purpose, Stream, Vec3, Work, C64};
 use motion_model::{Model, Walked};
+use crate::windows::Windows;
 use motion_stats::{AxisWindow, Start};
 
 /// What a trajectory ended as (spec §9).
@@ -42,8 +43,8 @@ pub enum Fate {
 }
 
 /// One window of the window table: a temperature or push window on one lab axis, belonging to the reading at `at`
-/// (`15_stats.md` §2.1). The trajectory sums over [lower, upper] alone the integrals of 1, κ_axis and κ_axis² and of
-/// κ_axis·(t − origin)^j, j = 0..=degree.
+/// (`15_stats.md` §2.1). Its values are the integrals over [lower, upper] of 1, κ_axis and κ_axis² and of κ_axis·y^j,
+/// j = 0..=degree, y the axis's grid origin's time (`windows.rs`): the running sums' differences between its ends.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Window {
     /// The reading time (µs) whose `Reading::windows` carries this window.
@@ -53,8 +54,6 @@ pub struct Window {
     /// The window's ends (µs), lower already cut at t = 0; lower < upper.
     pub lower: f64,
     pub upper: f64,
-    /// The time powers' origin (µs).
-    pub origin: f64,
     /// The Legendre degree p (`motion_stats::shape_degree(ω·h)`).
     pub degree: usize,
 }
@@ -78,6 +77,12 @@ pub struct Reading {
     /// Position (µm) and wave number (1/µm), the step's path's value there.
     pub r: Vec3,
     pub kappa: Vec3,
+    /// The trajectory's ∫x dt (x_pop, x_T) to the reading (µs, `13_node.md` §4): through the step the reading lies in
+    /// (the last held step's once lost) -- the ledger's X̄(t).
+    pub deviation: (f64, f64),
+    /// The bound the lift's tail puts on each shown row here (absolute; `Ctx::rows`, `Node::lift_tail`): the ledger's
+    /// strict part of the rows (`motion-solve` looks.rs `Strict::lifted`). Zero once lost (the rows are then not counted).
+    pub lifted: f64,
     /// Per lab axis the values of this reading's window (`Reads`), summed over the window's own span; filled when the
     /// trajectory passes the upper end, so a window may reach past `t`. Lost within or before the window: the part the
     /// atom was held in (upper cut at the loss, `one` its length; empty, `one` = 0, when lost before it). None where
@@ -91,8 +96,6 @@ pub struct Reading {
 pub struct Checkpoint {
     state: State,
     branch: Branch,
-    /// The windows open at the checkpoint: their index in `Reads::windows` and their partial sums.
-    open: Vec<(usize, AxisWindow)>,
     /// The jumps and the emitted photons' Σk² so far.
     photons: (u64, f64),
     /// The constant steps taken to it, and their τ (µs).
@@ -109,7 +112,7 @@ pub struct Outcome {
     pub deviation: (f64, f64),
     pub work: Work,
     pub fate: Fate,
-    /// The checkpoints on the binary lattice.
+    /// The checkpoints on the binary lattice (the start alone where the trajectory's spacing is past its end).
     pub checkpoints: Vec<Checkpoint>,
     /// The constant steps taken.
     pub steps: u64,
@@ -138,7 +141,8 @@ pub struct Trajectory {
     pub lattice: f64,
     /// The run's end (µs).
     pub end: f64,
-    /// The checkpoints' spacing (µs), no more than a quarter of the shortest temperature window.
+    /// The checkpoints' spacing (µs), no more than a quarter of the shortest temperature window; past `end` where no
+    /// state of the trajectory is read later (no lattice, the start alone).
     pub spacing: f64,
 }
 
@@ -203,8 +207,8 @@ struct Run<'m> {
     ctx: Context<'m>,
     state: State,
     brownian: Brownian,
-    /// Per window of the table its sums so far; none until its lower end is passed.
-    sums: Vec<Option<AxisWindow>>,
+    /// The window table's running sums (`windows.rs`).
+    windows: Windows,
     readings: Vec<Reading>,
     deviation: (f64, f64),
     fast_account: (f64, f64),
@@ -227,44 +231,7 @@ struct Run<'m> {
     over: bool,
 }
 
-/// An empty window's sums.
-fn empty(window: &Window) -> AxisWindow {
-    AxisWindow { lower: window.lower, origin: window.origin, one: 0.0, kappa: 0.0, kappa2: 0.0, moments: vec![0.0; window.degree + 1] }
-}
-
 impl<'m> Run<'m> {
-    /// The windows' sums over [a, b] of a step on its in-step path: Gauss–Legendre points enough for the path's
-    /// oscillation (twice the flow's largest rate, κ² doubling it) times the powers to p + 2. Work: per point a flow
-    /// and the sums.
-    fn sum_windows(&mut self, reads: &Reads, path: &Path, a: f64, b: f64) {
-        let hm = path.hbar_over_mass;
-        let rate = path.reference.curvatures.iter().map(|l| (hm * l.abs()).sqrt()).fold(0.0, f64::max);
-        for (i, window) in reads.windows.iter().enumerate() {
-            let (lo, hi) = (a.max(window.lower), b.min(window.upper));
-            if !(hi > lo) {
-                continue;
-            }
-            let m = fewest(4.0 * rate, hi - lo, 1, window.degree + 2);
-            let rule = crate::quadrature::rule(m);
-            let sums = self.sums[i].get_or_insert_with(|| empty(window));
-            let (c, h) = (0.5 * (lo + hi), 0.5 * (hi - lo));
-            for k in 0..rule.nodes.len() {
-                let (t, w) = (c + h * rule.nodes[k], h * rule.weights[k]);
-                let (_, kappa, work) = path.at(t);
-                let x = kappa[window.axis];
-                sums.one += w;
-                sums.kappa += w * x;
-                sums.kappa2 += w * x * x;
-                let mut power = 1.0;
-                for moment in sums.moments.iter_mut() {
-                    *moment += w * x * power;
-                    power *= t - window.origin;
-                }
-                self.work += work.0 + 6.0 + 2.0 * (window.degree + 1) as f64;
-            }
-        }
-    }
-
     /// The readings of a step on its path: (r, κ) from the path, and the momentum's Brownian part at t exactly: the
     /// step's (ΔW, ΔZ) split at t by the bridge (`brownian::split`, from `Place(t)`), conditioned on both, its ΔW₁
     /// less the share σΔW the path spreads linearly, through Λ.
@@ -283,7 +250,7 @@ impl<'m> Run<'m> {
             }
             self.work += w.0 + 600.0;
             self.rows = seen.rows.clone();
-            self.readings.push(Reading { t: *t, held: true, rows: seen.rows.clone(), r, kappa, windows: [None, None, None] });
+            self.readings.push(Reading { t: *t, held: true, rows: seen.rows.clone(), r, kappa, deviation: self.deviation, lifted: seen.lifted, windows: [None, None, None] });
             self.states.push(State { t: *t, r, kappa, psi: seen.psi.clone(), jumps: seen.jumps, log_norm: seen.log_norm, cut: None });
         }
     }
@@ -345,13 +312,13 @@ impl<'m> Run<'m> {
                 if let Some(t) = stepped.lost {
                     // The stretch before the jump on its path: the windows to the loss, the readings before it.
                     let path = stepped.path.clone().expect("a lost step has its path to the jump");
-                    self.sum_windows(reads, &path, t0, t);
+                    self.windows.add(reads, t0, t, &path, &mut self.work);
                     self.read(&stepped, &path);
                     self.next_stop += stepped.readings.len();
                     return Some(Fate::Lost { t });
                 }
                 let path = stepped.path.clone().expect("a finished step has its path");
-                self.sum_windows(reads, &path, t0, t0 + h);
+                self.windows.add(reads, t0, t0 + h, &path, &mut self.work);
                 self.next_stop += stepped.readings.len();
                 self.read(&stepped, &path);
                 let (loss, w) = self.ctx.model.scene().loss_energy(&self.ctx.depths, &self.state.r, &self.state.kappa, &self.populations());
@@ -364,13 +331,8 @@ impl<'m> Run<'m> {
         }
     }
 
-    /// The open windows' partial sums (index, sums).
-    fn open(&self, reads: &Reads) -> Vec<(usize, AxisWindow)> {
-        self.sums.iter().enumerate().filter_map(|(i, s)| s.clone().filter(|_| reads.windows[i].upper > self.state.t).map(|s| (i, s))).collect()
-    }
-
-    fn checkpoint(&self, reads: &Reads) -> Checkpoint {
-        Checkpoint { state: self.state.clone(), branch: self.brownian.branch.clone(), open: self.open(reads), photons: self.photons, steps: self.steps, tau: self.tau }
+    fn checkpoint(&self) -> Checkpoint {
+        Checkpoint { state: self.state.clone(), branch: self.brownian.branch.clone(), photons: self.photons, steps: self.steps, tau: self.tau }
     }
 }
 
@@ -409,7 +371,7 @@ pub fn probe_step(model: &Model, state: &State, tau: f64, seed: u64, trajectory:
         ctx: Context::of(model, seed, trajectory, ground),
         state: state.clone(),
         brownian: Brownian::new(seed, trajectory, lattice),
-        sums: Vec::new(),
+        windows: Windows::new(&Reads::default()),
         readings: Vec::new(),
         deviation: (0.0, 0.0),
         fast_account: (0.0, 0.0),
@@ -444,17 +406,9 @@ impl Trajectory {
         let ctx = Context::of(model, self.seed, self.start.trajectory, self.start.state);
         let retained = &model.retained().states;
         let mut brownian = Brownian::new(self.seed, self.start.trajectory, self.lattice);
-        let mut sums: Vec<Option<AxisWindow>> = vec![None; reads.windows.len()];
         let (state, photons, steps) = match from {
             Some(cp) => {
                 brownian.branch = cp.branch.clone();
-                // The open windows the given table holds; a shorter table (an empty one: no readings wanted, `state_at`)
-                // reads none of the others.
-                for (i, s) in &cp.open {
-                    if let Some(slot) = sums.get_mut(*i) {
-                        *slot = Some(s.clone());
-                    }
-                }
                 (cp.state.clone(), cp.photons, cp.steps)
             }
             None => {
@@ -465,22 +419,25 @@ impl Trajectory {
                 (State { t: 0.0, r: self.start.r, kappa: self.start.kappa, psi, jumps: 0, log_norm: 0.0, cut: None }, (0, 0.0), 0)
             }
         };
-        Run { ctx, state, brownian, sums, readings: Vec::new(), deviation: (0.0, 0.0), fast_account: (0.0, 0.0), walked: Walked::default(), work: 0.0, photons, steps, rows: Vec::new(), states: Vec::new(), tau, next_stop: 0, jump_power: None, budget: f64::INFINITY, over: false }
+        Run { ctx, state, brownian, windows: Windows::new(reads), readings: Vec::new(), deviation: (0.0, 0.0), fast_account: (0.0, 0.0), walked: Walked::default(), work: 0.0, photons, steps, rows: Vec::new(), states: Vec::new(), tau, next_stop: 0, jump_power: None, budget: f64::INFINITY, over: false }
     }
 
     /// The run to the end at the constant step τ, reading at `stops` (spec §9). Precondition: τ inside the stability
     /// edge; `stops` ascending in (0, end], holding every window's `at`. Guarantee: bit-for-bit the same for the same
     /// inputs, whatever the threads; the loss a first passage by `Scene::loss_energy`; the fate one of held, lost,
-    /// unresolved, failed; each window summed over its own span. Work: the steps' counted work.
+    /// unresolved, failed; each window the running sums' difference between its ends. Work: the steps' counted work.
     pub fn run(&self, model: &Model, tau: f64, stops: &[f64], reads: &Reads) -> Outcome {
         crate::quadrature::tabled_rules();
         let mut run = self.begin(model, tau, reads, None);
-        // The binary lattice: every 2^j-th step, τ·2^j the largest within the spacing.
-        let mut every = 1u64;
-        while tau * (2 * every) as f64 <= self.spacing {
-            every *= 2;
+        // The binary lattice: every 2^j-th step, τ·2^j the largest within the spacing; none past the end.
+        let mut every = u64::MAX;
+        if self.spacing < self.end {
+            every = 1;
+            while tau * (2 * every) as f64 <= self.spacing {
+                every *= 2;
+            }
         }
-        let mut checkpoints = vec![run.checkpoint(reads)];
+        let mut checkpoints = vec![run.checkpoint()];
         let mut fate = Fate::Held;
         let total = steps_to(self.end, tau);
         while run.steps < total {
@@ -489,26 +446,22 @@ impl Trajectory {
                 break;
             }
             if run.steps % every == 0 {
-                checkpoints.push(run.checkpoint(reads));
+                checkpoints.push(run.checkpoint());
             }
         }
         // The readings after the end: not held once lost; none for unresolved or failed trajectories.
         if let Fate::Lost { t } = fate {
             let _ = t;
             for &s in &stops[run.next_stop.min(stops.len())..] {
-                run.readings.push(Reading { t: s, held: false, rows: run.rows.clone(), r: run.state.r, kappa: run.state.kappa, windows: [None, None, None] });
+                run.readings.push(Reading { t: s, held: false, rows: run.rows.clone(), r: run.state.r, kappa: run.state.kappa, deviation: run.deviation, lifted: 0.0, windows: [None, None, None] });
             }
         }
         let held_or_lost = matches!(fate, Fate::Held | Fate::Lost { .. });
-        let end = run.state.t;
+        let values = std::mem::replace(&mut run.windows, Windows::new(&Reads::default())).close(reads, held_or_lost);
         for reading in &mut run.readings {
-            for (i, window) in reads.windows.iter().enumerate() {
-                if window.at != reading.t {
-                    continue;
-                }
-                let closed = window.upper <= end || held_or_lost;
-                if closed && (held_or_lost || window.upper <= end) {
-                    reading.windows[window.axis] = Some(run.sums[i].clone().unwrap_or_else(|| empty(window)));
+            for (window, value) in reads.windows.iter().zip(&values) {
+                if window.at == reading.t {
+                    reading.windows[window.axis] = value.clone();
                 }
             }
         }
@@ -540,40 +493,6 @@ impl Trajectory {
             }
         }
         (run, fate)
-    }
-
-    /// The reading at `to` replayed from `checkpoint` (spec §10). Precondition: the checkpoint is this trajectory's at
-    /// the same τ (the checkpoint's own) and model, before `to`; `reads` the run's window table, or that table with
-    /// windows appended after it (the original windows keep their indices; every appended window starts after the
-    /// checkpoint). Guarantee: the reading bit-equal to the original run's at `to`; every window of the reading at `to`
-    /// summed to its upper end (the replay runs on to the last of them), the original windows' values bit-equal to the
-    /// original run's (the checkpoint holds their partial sums, the steps after it are the same), an appended window's
-    /// as a run with the appended table gives it; lost, the held part; unresolved or failed before a window's end,
-    /// none. Reads only. Work: the replayed steps'.
-    pub fn replay(&self, model: &Model, tau: f64, checkpoint: &Checkpoint, to: f64, reads: &Reads) -> (Reading, Work) {
-        debug_assert_eq!(tau, checkpoint.tau, "a checkpoint replays at its own step");
-        let last = reads.windows.iter().filter(|w| w.at == to).map(|w| w.upper).fold(to, f64::max);
-        let (run, fate) = self.replay_run(model, checkpoint, to, last, reads);
-        let mut reading = run.readings.iter().find(|r| r.t == to).cloned().unwrap_or_else(|| Reading {
-            t: to,
-            held: false,
-            rows: run.rows.clone(),
-            r: run.state.r,
-            kappa: run.state.kappa,
-            windows: [None, None, None],
-        });
-        let lost = matches!(fate, Fate::Lost { .. });
-        if let Fate::Lost { t } = fate {
-            if t < to {
-                reading.held = false;
-            }
-        }
-        for (i, window) in reads.windows.iter().enumerate() {
-            if window.at == to && (lost || window.upper <= run.state.t) {
-                reading.windows[window.axis] = Some(run.sums[i].clone().unwrap_or_else(|| empty(window)));
-            }
-        }
-        (reading, Work(run.work))
     }
 
     /// The whole state at t (r, κ, ψ normalized with its survival law 𝓛, `State::unnormalized` the state the law
