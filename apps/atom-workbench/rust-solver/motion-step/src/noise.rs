@@ -22,7 +22,7 @@ use crate::photon::{inner, sources, ChannelAt};
 use crate::reference::{dot, stumpff, stumpff3, Reference};
 use motion_core::units::rounding;
 use motion_core::{Herm, Mat, Mat3, Vec3, Work, C64, COMPLEX, DIVISION};
-use motion_model::riccati::{self, Dual, Fold, Rates, Sector};
+use motion_model::riccati::{self, Dual, FastSolve, Fold, Rates, Sector};
 use motion_atom::GROUND;
 use motion_model::{decompose, Class, Node};
 
@@ -142,6 +142,7 @@ pub(crate) struct FastPart {
     pub k: [Herm; 3],
     pub fold: Fold,
     pub dual: Dual,
+    pub solve: FastSolve,
     pub map_error: f64,
     pub slowest: f64,
 }
@@ -196,14 +197,16 @@ pub(crate) fn fast_part(node: &Node, blocks: &[Vec<usize>], t: f64, probes: &[Ma
     let (dual, wd) = riccati::dual(&fold).map_err(|e| format!("the fast part's dual is unseparated ({:?})", e.what))?;
     work += wd.0;
     let _p = crate::prof::section(crate::prof::Id::KfFastNoise);
-    let (k, w3) = riccati::fast_noise(&fold, &dual, probes).map_err(|e| format!("the fast part is unseparated ({:?})", e.what))?;
+    let (solve, ws) = riccati::fast_solve(&fold, &dual).map_err(|e| format!("the fast part is unseparated ({:?})", e.what))?;
+    work += ws.0;
+    let (k, w3) = riccati::fast_noise(&fold, &dual, &solve, probes);
     drop(_p);
     let in_p: std::collections::HashSet<usize> = fold.p.iter().copied().collect();
     let slowest = (0..sector.dimension).filter(|k| !in_p.contains(k)).map(|k| -sector.mu[k].re).fold(f64::INFINITY, f64::min);
     // The map's k/k+1 account (`Fold::err`) and the dual's own (`Dual::err`).
     let map_error = fold.err.max(dual.err);
     work += w2.0 + w3.0 + 2.0 * sector.dimension as f64;
-    Ok((FastPart { k, fold, dual, map_error, slowest }, Work(work)))
+    Ok((FastPart { k, fold, dual, solve, map_error, slowest }, Work(work)))
 }
 
 /// The explicit model's K_f on the step's middle with its first order along the path (spec §7 steps 1–7; R3 §4.2
@@ -235,7 +238,6 @@ pub(crate) fn fast_noise_on_step(
         work += w.0;
         source[a] = Mat { rows: lk.rows, cols: lk.cols, data: lk.data.iter().zip(&probe_slope[a].data).map(|(x, y)| *x + *y).collect() };
     }
-    let unseparated = |e: motion_model::riccati::Unseparated| format!("the fast part's first order is unseparated ({:?})", e.what);
     // The source's functional once an axis (Ḟ with 𝓛̇†K, composed in the lab basis), K̇ kept on the places and the
     // second closed form taken on them (judgement round 14: no round trip through the lab basis), K⁽¹⁾ to the lab once.
     let mut f: [Vec<C64>; 3] = Default::default();
@@ -244,8 +246,8 @@ pub(crate) fn fast_noise_on_step(
         work += w.0;
         *slot = v;
     }
-    let (kdot, w2) = riccati::fast_noise_places(&mid.fold, &mid.dual, &f).map_err(unseparated)?;
-    let (first, w3) = riccati::fast_noise_places(&mid.fold, &mid.dual, &kdot).map_err(unseparated)?;
+    let (kdot, w2) = riccati::fast_noise_places(&mid.fold, &mid.dual, &mid.solve, &f);
+    let (first, w3) = riccati::fast_noise_places(&mid.fold, &mid.dual, &mid.solve, &kdot);
     let mut k: [Herm; 3] = std::array::from_fn(|_| Herm(Mat::default()));
     for (a, slot) in k.iter_mut().enumerate() {
         let (h, w) = riccati::operator(&mid.fold, &first[a]);

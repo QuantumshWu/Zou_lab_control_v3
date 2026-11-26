@@ -35,7 +35,8 @@
 //! displacement max_j min_s |λ_j − μ_s| < sep_node, the least of the node's sep readings (no reading: Λ's eigenvalues'
 //! least distance to μ_F); its eig(Λ_k) handed to τ_mem and ν_min.
 //!
-//! **K_f** (§8): `fast_noise` from (X, Y, Λ_F) in closed form (`14_step.md` §7 step 5).
+//! **K_f** (§8): `fast_noise` from (X, Y, Λ_F) in closed form (`14_step.md` §7 step 5), the fast coordinate's factor
+//! made once a fold (`fast_solve`), the smaller of the q- and the s-dimensional forms.
 
 mod iterate;
 mod kron;
@@ -452,13 +453,43 @@ pub fn memory(eigenvalues: &[C64]) -> f64 {
     }
 }
 
+/// The fast coordinate's factor of a fold and its dual (spec §8; `14_step.md` §7 step 5), made once for every closed
+/// form on them (`fast_noise_places`): (I − XY)ᵀ, q × q, where q ≤ s, else (I − YX)ᵀ, s × s -- the smaller of the two
+/// (AUDIT2_FINAL E12: on S2, q = 17 against s = 64, the s-dimensional form's products and factor were 225–250 µs of a
+/// step's three closed forms). The two are one: (I − XY)⁻¹ = I + X(I − YX)⁻¹Y.
+#[derive(Clone, Debug)]
+pub struct FastSolve {
+    /// The LU factors of the smaller transposed form.
+    lu: Lu,
+    /// Whether it is (I − XY)ᵀ (q × q).
+    by_q: bool,
+}
+
+/// The fast coordinate's factor (`FastSolve`) of a fold and its dual. `Unseparated` (`Stage::Solve`) where the form is
+/// singular. Work: the product XY or YX and the factor, counted.
+pub fn fast_solve(fold: &Fold, dual: &Dual) -> Result<(FastSolve, Work), Unseparated> {
+    fast_solve_by(fold, dual, fold.x.rows <= fold.x.cols)
+}
+
+/// `fast_solve` by the q-dimensional form (`by_q`) or the s-dimensional one.
+fn fast_solve_by(fold: &Fold, dual: &Dual, by_q: bool) -> Result<(FastSolve, Work), Unseparated> {
+    let (product, mut work) = if by_q { Mat::mul(&fold.x, &dual.y) } else { Mat::mul(&dual.y, &fold.x) };
+    let mut small = Mat::identity(product.rows);
+    work += small.add_scaled(-C64::ONE, &product);
+    let small = transpose(&small);
+    let (lu, w) = Lu::factor(&small).map_err(|_| Unseparated { what: Stage::Solve })?;
+    work += w;
+    work += Work(MOVED * (product.rows * product.rows) as f64);
+    Ok((FastSolve { lu, by_q }, work))
+}
+
 /// K_f from (X, Y, Λ_F) -- the fold and its dual -- for the three force probes f_a (spec §8; `14_step.md` §7 step 5). Owner: "力噪声的快部分
 /// K_f". Precondition: `probes` the F_tot axes as lab operators on the node's states (n × n each), the fold made of
-/// the sector whose basis they are read in. Guarantee: K_a with tr(K_aρ) = f_a·[Y; I](−Λ_F)⁻¹·b(ρ̂) for every ρ, b the
-/// fast coordinate (I − XY)⁻¹(ρ̂_Q − Xρ̂_P): the fast part of ∫₀^∞ ⟨F_a(t)⟩ dt, Hermitian (taken (K + K†)/2, its
-/// anti-Hermitian rest round-off); `Unseparated` (`Stage::Solve`) where I − YX is singular. Work: (−Λ_F)⁻ᵀ on three
-/// right-hand sides by Woodbury through r, the s-dimensional (I − YX) solve and the basis changes, counted.
-pub fn fast_noise(fold: &Fold, dual: &Dual, probes: &[Mat; 3]) -> Result<([Herm; 3], Work), Unseparated> {
+/// the sector whose basis they are read in, `solve` the fold's and dual's (`fast_solve`). Guarantee: K_a with
+/// tr(K_aρ) = f_a·[Y; I](−Λ_F)⁻¹·b(ρ̂) for every ρ, b the fast coordinate (I − XY)⁻¹(ρ̂_Q − Xρ̂_P): the fast part of
+/// ∫₀^∞ ⟨F_a(t)⟩ dt, Hermitian (taken (K + K†)/2, its anti-Hermitian rest round-off). Work: (−Λ_F)⁻ᵀ on three
+/// right-hand sides by Woodbury through r, the fast coordinate's solve and the basis changes, counted.
+pub fn fast_noise(fold: &Fold, dual: &Dual, solve: &FastSolve, probes: &[Mat; 3]) -> ([Herm; 3], Work) {
     let mut work = Work::default();
     let mut f: [Vec<C64>; 3] = Default::default();
     for (slot, probe) in f.iter_mut().zip(probes) {
@@ -466,7 +497,7 @@ pub fn fast_noise(fold: &Fold, dual: &Dual, probes: &[Mat; 3]) -> Result<([Herm;
         work += w;
         *slot = v;
     }
-    let (k, w) = fast_noise_places(fold, dual, &f)?;
+    let (k, w) = fast_noise_places(fold, dual, solve, &f);
     work += w;
     let mut out: [Herm; 3] = Default::default();
     for (slot, kv) in out.iter_mut().zip(&k) {
@@ -474,7 +505,7 @@ pub fn fast_noise(fold: &Fold, dual: &Dual, probes: &[Mat; 3]) -> Result<([Herm;
         work += w;
         *slot = h;
     }
-    Ok((out, work))
+    (out, work)
 }
 
 /// The functional of a lab operator O (n × n) on a fold's dressed places: f_(ab) with tr(Oρ) = Σ f_(ab)ρ̂_(ab), ρ̂
@@ -485,11 +516,11 @@ pub fn functional(fold: &Fold, o: &Mat) -> (Vec<C64>, Work) {
 }
 
 /// K_f on the places (`fast_noise`'s middle, the coordinator's ruling, round 14): from the probes' functionals f_a on
-/// the fold's places (`functional`), k_a on the places with tr(K_aρ) = Σ k_(ab)ρ̂_(ab) -- k_Q = w + Yᵀ(I − YX)⁻ᵀXᵀw,
-/// w = (−Λ_F)⁻ᵀ(f_Q + Yᵀf_P), k_P = −Xᵀk_Q. Precondition: f of the fold's dimension. Guarantee: as `fast_noise`
-/// before the operator and its Hermitian part. `Unseparated` (`Stage::Solve`) where I − YX is singular. Work: the
-/// Woodbury solve on three right-hand sides, the s-dimensional solve and the products, counted.
-pub fn fast_noise_places(fold: &Fold, dual: &Dual, f: &[Vec<C64>; 3]) -> Result<([Vec<C64>; 3], Work), Unseparated> {
+/// the fold's places (`functional`), k_a on the places with tr(K_aρ) = Σ k_(ab)ρ̂_(ab) -- k_Q = (I − XY)⁻ᵀw where
+/// q ≤ s, else w + Yᵀ(I − YX)⁻ᵀXᵀw, w = (−Λ_F)⁻ᵀ(f_Q + Yᵀf_P), k_P = −Xᵀk_Q. Precondition: f of the fold's dimension,
+/// `solve` the fold's and dual's (`fast_solve`). Guarantee: as `fast_noise` before the operator and its Hermitian
+/// part. Work: the Woodbury solve on three right-hand sides, the fast coordinate's solve and the products, counted.
+pub fn fast_noise_places(fold: &Fold, dual: &Dual, solve: &FastSolve, f: &[Vec<C64>; 3]) -> ([Vec<C64>; 3], Work) {
     let (q, s) = (fold.x.rows, fold.x.cols);
     let mut work = Work::default();
     // The probes' P and Q parts: rhs = f_Q + Yᵀf_P (q × 3), f_P kept (s × 3).
@@ -513,29 +544,29 @@ pub fn fast_noise_places(fold: &Fold, dual: &Dual, f: &[Vec<C64>; 3]) -> Result<
     for z in wv.data.iter_mut() {
         *z = -*z;
     }
-    // k_Q = w + Yᵀ(I − YX)⁻ᵀXᵀw; k_P = −Xᵀk_Q.
+    // k_Q = (I − XY)⁻ᵀw, or w + Yᵀ(I − YX)⁻ᵀXᵀw; k_P = −Xᵀk_Q.
     let xt = transpose(&fold.x);
-    let (yx, w) = Mat::mul(&dual.y, &fold.x);
-    work += w;
-    let mut small = Mat::identity(s);
-    work += small.add_scaled(-C64::ONE, &yx);
-    let small = transpose(&small);
-    let (lu_s, w) = Lu::factor(&small).map_err(|_| Unseparated { what: Stage::Solve })?;
-    work += w;
-    let (xtw, w) = Mat::mul(&xt, &wv);
-    work += w;
-    let (z, w) = lu_s.solve(&xtw);
-    work += w;
-    let (ytz, w) = Mat::mul(&yt, &z);
-    work += w;
-    let mut kq = wv;
-    work += kq.add_scaled(C64::ONE, &ytz);
+    let kq = if solve.by_q {
+        let (kq, w) = solve.lu.solve(&wv);
+        work += w;
+        kq
+    } else {
+        let (xtw, w) = Mat::mul(&xt, &wv);
+        work += w;
+        let (z, w) = solve.lu.solve(&xtw);
+        work += w;
+        let (ytz, w) = Mat::mul(&yt, &z);
+        work += w;
+        let mut kq = wv;
+        work += kq.add_scaled(C64::ONE, &ytz);
+        kq
+    };
     let (mut kp, w) = Mat::mul(&xt, &kq);
     work += w;
     for v in kp.data.iter_mut() {
         *v = -*v;
     }
-    work += Work(MOVED * 2.0 * (q * s + s * s) as f64);
+    work += Work(MOVED * 2.0 * (q * s) as f64);
     let mut out: [Vec<C64>; 3] = Default::default();
     for (a, kv) in out.iter_mut().enumerate() {
         *kv = vec![C64::ZERO; fold.dimension];
@@ -546,7 +577,7 @@ pub fn fast_noise_places(fold: &Fold, dual: &Dual, f: &[Vec<C64>; 3]) -> Result<
             kv[k] = kq[(i, a)];
         }
     }
-    Ok((out, work))
+    (out, work)
 }
 
 /// The lab operator of a functional f on a fold's places, its Hermitian part (K + K†)/2: tr(Kρ) = Σ f_(ab)ρ̂_(ab), K =
