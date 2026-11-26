@@ -334,6 +334,42 @@ mod on_a_scene {
     }
 
     #[test]
+    fn the_nodes_do_not_move_with_the_output_spacing() {
+        // The same trajectories read every 0.25 µs and every 0.5 µs (the first reading at 0.25 µs alike, the start
+        // segments' start), the paths at a node spacing neither divides: each path's nodes and its last node (at L, or
+        // the run's end T) stand bit for bit.
+        let (reference, g) = models(SCENE, RUN);
+        let dense = runs(&g);
+        let coarse: Vec<f64> = vec![0.25, 0.75, 1.25, 1.75, RUN];
+        let sparse: Vec<(Trajectory, Outcome)> = (0..WALKS as u64)
+            .map(|i| {
+                let t = trajectory(i);
+                let o = t.run(&g, TAU, &coarse, &Reads { windows: Vec::new() });
+                (t, o)
+            })
+            .collect();
+        let (m, _) = crate::select::starts_memory(&reference, &dense);
+        let anchor = if m.is_finite() { m } else { 0.5 };
+        let replays = Replays { model: &g };
+        let length = 0.6 * RUN;
+        let h = 3.0 * TAU;
+        let a = crate::select::draw(&dense, &g, &replays, WALKS, length, RUN, anchor, 0.0, TAU).unwrap();
+        let b = crate::select::draw(&sparse, &g, &replays, WALKS, length, RUN, anchor, 0.0, TAU).unwrap();
+        let a = strata::at_spacing(&a, &dense, &replays, h, 1).unwrap();
+        let b = strata::at_spacing(&b, &sparse, &replays, h, 1).unwrap();
+        assert_eq!(a.set.paths.len(), b.set.paths.len());
+        for (x, y) in a.set.paths.iter().zip(&b.set.paths) {
+            assert_eq!((x.walk, x.late, x.start.to_bits()), (y.walk, y.late, y.start.to_bits()));
+            let times = |p: &crate::paths::Path| p.nodes.iter().map(|n| n.0.to_bits()).collect::<Vec<u64>>();
+            assert_eq!(times(x), times(y), "walk {} late {}", x.walk, x.late);
+            let end = if x.late { RUN } else { length };
+            // The walk's state there: its time on the step lattice, within the round-off of the time asked.
+            let last = x.nodes.last().unwrap().0;
+            assert!((last - end).abs() <= motion_core::units::rounding(4) * end, "the last node at the time the path reaches: {last} against {end}");
+        }
+    }
+
+    #[test]
     fn the_selection_and_its_recheck_run_on_the_scenes_real_walks() {
         let (reference, g) = models(SCENE, RUN);
         let mut s = scouted(&g, runs(&g));

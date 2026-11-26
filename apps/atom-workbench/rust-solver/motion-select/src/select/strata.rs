@@ -194,34 +194,40 @@ fn path(run: &(Trajectory, Outcome), model: &Model, walks: &dyn Walks, weight: f
 }
 
 /// The paths at the node spacing h and V's sub-steps `substeps` (the probe's, `select::probe_spacing`): a node every h
-/// from each path's start to its length, its state by the walk's replay (`Walks::state_at`, any time on the walk), the
-/// windows as they were. Precondition: every path's walk among `runs`. Work: none counted here (the replays are the
-/// solve's).
+/// from each path's start to the time it is to reach -- a start segment L (the paths' `length`), the run's end T --,
+/// the last node at that time itself (a walk that ended before -- lost, unresolved, failed -- its lattice's nodes
+/// before its end), each state by the walk's replay (`Walks::state_at`, any time on the walk); the windows as they
+/// were. Not the walk's last reading: the nodes do not move with the outputs'
+/// spacing (the coordinator's ruling of 2026-11-26). Precondition: every path's walk among `runs`. Work: none counted
+/// here (the replays are the solve's).
 pub(crate) fn at_spacing(paths: &Paths, runs: &[(Trajectory, Outcome)], walks: &dyn Walks, h: f64, substeps: usize) -> Result<Paths, String> {
     let mut out = paths.clone();
     for p in out.set.paths.iter_mut() {
         let run = runs.iter().find(|(t, _)| t.start.trajectory == p.walk).ok_or("a path's walk is not among the runs")?;
-        let end = p.nodes.last().map_or(p.start, |n| n.0);
+        let to = if p.late { paths.run } else { paths.length.min(paths.run) };
+        // A walk that ended before (lost, unresolved, failed): its nodes on the lattice before that time, none at it.
+        let ended = match &run.1.fate {
+            Fate::Held => None,
+            Fate::Lost { t } | Fate::Unresolved { t } | Fate::Failed { t, .. } => Some(*t),
+        };
+        let cut = ended.filter(|&e| e < to);
         let mut nodes = Vec::new();
         let mut k = 0usize;
         loop {
             let t = p.start + h * k as f64;
-            if t > end + motion_core::units::rounding(1) * end.abs().max(1.0) {
+            if cut.is_some_and(|e| t >= e) {
                 break;
             }
-            // The path's last node is its walk's own reading; a time within the round-off of it reads that node.
-            let near_end = (end - t).abs() <= motion_core::units::rounding(4) * end.abs().max(1.0);
-            if near_end {
-                if let Some(&last) = p.nodes.last() {
-                    nodes.push(last);
-                }
-                break;
-            }
-            let s = walks.state_at(run, t)?;
+            // The last node at the time it is to reach itself; a time within the round-off of it is it.
+            let last = cut.is_none() && t >= to - motion_core::units::rounding(4) * to.abs().max(1.0);
+            let s = walks.state_at(run, if last { to } else { t })?;
             if !s.held {
                 break;
             }
             nodes.push((s.t, s.r, s.kappa));
+            if last {
+                break;
+            }
             k += 1;
         }
         p.nodes = nodes;
