@@ -146,9 +146,17 @@ fn measure() {
     let upto = std::env::var("ZLC_UPTO").unwrap_or_else(|_| "product".into());
     assert!(["scout", "tables", "pilot", "product", "full"].contains(&upto.as_str()), "ZLC_UPTO: scout, tables, pilot, product or full");
     let begun = Instant::now();
+    // The pilot's level lines, kept for the summary's levels (the log's own words: tests only).
+    let levels: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
     if std::env::var("ZLC_TRACE").as_deref() != Ok("0") {
         // Each line with the seconds since the start.
-        motion_core::trace::set_sink(Some(Box::new(move |line| eprintln!("{:7.1} s  {line}", begun.elapsed().as_secs_f64()))));
+        let kept = levels.clone();
+        motion_core::trace::set_sink(Some(Box::new(move |line| {
+            if line.starts_with("[pilot] rung ") && line.contains(" pairs (") {
+                kept.lock().unwrap().push(line.to_string());
+            }
+            eprintln!("{:7.1} s  {line}", begun.elapsed().as_secs_f64())
+        })));
     }
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
     let line: serde_json::Value = serde_json::from_str(&text).unwrap();
@@ -251,6 +259,18 @@ fn measure() {
     summary.count("pilot.rung", settled.rung);
     summary.trajectories("pilot", &settled.runs);
     summary.count("pilot.work", format!("{:.4e}", w.0));
+    // Per level read: rung/pairs:verdict, and the steps run at its τ and 2τ (a level's reused runs counted again).
+    let (mut read, mut steps) = (Vec::new(), 0u64);
+    for line in levels.lock().unwrap().iter() {
+        let word = |after: &str| line.split(after).nth(1).and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next()).unwrap_or("?").to_string();
+        let verdict = line.split(": ").nth(1).and_then(|r| r.split(';').next()).unwrap_or("?");
+        read.push(format!("r{}/{}:{verdict}", word("rung "), line.split("µs, ").nth(1).and_then(|r| r.split(' ').next()).unwrap_or("?")));
+        steps += word("steps τ ").parse::<u64>().unwrap_or(0) + word("+ 2τ ").parse::<u64>().unwrap_or(0);
+    }
+    if !read.is_empty() {
+        summary.count("pilot.levels", read.join(","));
+        summary.count("pilot.level_steps", steps);
+    }
     m.end(&mut summary, "pilot");
     if upto == "pilot" {
         finish(summary, outbox);
