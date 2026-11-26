@@ -300,6 +300,9 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
     let half = 0.5;
     let nq = node.layout.n_q * n;
     // ---- N3–N5 per block
+    // With the lift (a reading's node): r = max over the blocks of ‖V‖·‖W‖·max|D| (‖·‖ as √(‖·‖₁‖·‖∞)), the fold's
+    // resolvent size for the tweezer truncation's share in the lift (its tail, `lift_tail`: the reading's account).
+    let mut r_fold = 0.0_f64;
     #[cfg(test)]
     ROAD_X.with(|c| c.set(0.0));
     for (xi, blk) in plan.blocks.iter().enumerate() {
@@ -461,6 +464,7 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
             (sh, gh)
         };
         let lam = &lam;
+        let nvw = if making.lift { super::spectra::norm_bound(&v.data, d) * super::spectra::norm_bound(&wl.data, d) } else { 0.0 };
         stage(1, &mut clock, work, &mut last);
         stage(2, &mut clock, work, &mut last);
         // ---- N4: every (amplitude sum, column a, member m) of the block side by side, x and its three gradients
@@ -571,6 +575,9 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
         for i in 0..d {
             for c in 0..nc {
                 let dn = C64::ONE / (C64::real(zc[c]) - lam[i]);
+                if making.lift {
+                    r_fold = r_fold.max(nvw * dn.norm_sqr().sqrt());
+                }
                 inv[i * nc + c] = dn;
                 mats.m.data[i * nc + c] = mats.what.data[i * w4 + c] * dn;
             }
@@ -812,6 +819,16 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
     let direct_h = if most_h > 0.0 { point.s * tail[0] / most_h } else { 0.0 };
     let direct_l = if most_l > 0.0 { point.s.sqrt() * w_most * tail[1] / most_l } else { 0.0 };
     let x = plan.dropped + direct_h.max(direct_l);
+    // The lift's tail (with the lift): every lift element through the folded blocks' resolvent, so the tweezer's
+    // truncation's share there ε_tw = x_tw/(1 − x_tw), x_tw = r·s·Δ_T, and the span's dropped share, on the largest
+    // lift element: absolute, the reading's account (`Node::lift_tail`), not the node's deviation.
+    if making.lift {
+        let x_tw = r_fold * point.s * tail[0];
+        let eps_tw = if x_tw < 1.0 { x_tw / (1.0 - x_tw) } else { f64::INFINITY };
+        let q = node.lift.len() / 4;
+        let most_lift = node.lift[..q].iter().map(|z| z.norm_sqr()).fold(0.0, f64::max).sqrt();
+        node.lift_tail = (eps_tw + plan.dropped) * most_lift;
+    }
     work += Work((2 * (sn2 + node.jump.len())) as f64);
     node.deviation = [x, x];
     stage(16, &mut clock, work, &mut last);

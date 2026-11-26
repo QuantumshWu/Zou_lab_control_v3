@@ -499,10 +499,11 @@ fn model_structure_beats_are_node_slots() {
 /// the node made without it carry the same generator, decay, jump elements, channels and deviation bit for bit -- the
 /// lift adds no term to them, it only fills the lift -- on the table road and on the point fold, at points of
 /// different terms, on a scene that splits and one that does not. The lift's tail at its own terms is the lifted node's
-/// alone (`Node::lift_tail`, the reading's account), never in its deviation: zero without the lift and off the tables.
+/// alone (`Node::lift_tail`, the reading's account: off the tables its tail and interpolation bound, on the point fold
+/// the tweezer truncation's and the span's share), never in its deviation: zero without the lift.
 #[test]
 fn model_lift_leaves_the_node_unchanged() {
-    let (mut tabled, mut tails) = (0, 0);
+    let (mut tabled, mut tails, mut points) = (0, 0, 0);
     for name in ["tweezer-beam", "PGC3D"] {
         let (scene, atom, tweezer) = if name == "PGC3D" { pgc3d() } else { let (s, a, t, _) = setup(name); (s, a, t) };
         let (mut model, _) = Model::build(scene, atom, tweezer, ground(), None, 100.0, &|_, _| 10.0).expect("the model");
@@ -525,11 +526,12 @@ fn model_lift_leaves_the_node_unchanged() {
             tails += (model.tables().is_some() && node.lift_tail > 0.0) as usize;
             let point = model.point_node(r, kappa, t, lifted).unwrap();
             same(&model.point_node(r, kappa, t, Making::default()).unwrap(), &point, "point fold");
-            assert_eq!(point.lift_tail, 0.0, "{name}: off the tables no tail");
+            points += (point.lift_tail > 0.0) as usize;
         }
     }
     assert!(tabled > 0, "a scene with tables");
     assert!(tails > 0, "the tables' lifted nodes carry their lift's tail");
+    assert!(points > 0, "the point fold's lifted nodes carry their lift's tail");
 }
 
 /// most (spec 13 §3.2, PLAN l.265), read in the pass that writes the node: on the written node before D12 it equals
@@ -818,6 +820,22 @@ fn model_purchase_pgc3d_scout() {
             dev[1] += node.deviation()[1];
             count += 1;
         }
+        // The lift's account on the shown rows' nodes: its tail and interpolation bound off the tables, the point fold's
+        // tweezer truncation and span share, absolute, against the lift's largest element.
+        let lifted = Making { lift: true, probes: crate::node::Probing::NONE };
+        let (mut on, mut off) = ([0.0f64; 2], [0.0f64; 2]);
+        for i in 0..20 {
+            let f = i as f64 / 20.0;
+            let r = [0.25 * (f * 7.0).sin(), 0.25 * (f * 5.0).cos(), 0.6 * (f * 3.0).sin()];
+            let kappa = [rms[0] * (f * 11.0).cos(), rms[1] * (f * 13.0).sin(), rms[2] * (f * 17.0).cos()];
+            for (acc, node) in [(&mut on, model.node(r, kappa, 0.0, lifted).unwrap()), (&mut off, model.point_node(r, kappa, 0.0, lifted).unwrap())] {
+                let q = node.lift.len() / 4;
+                let most = node.lift[..q].iter().map(|z| z.abs()).fold(0.0, f64::max);
+                acc[0] = acc[0].max(node.lift_tail());
+                acc[1] = acc[1].max(node.lift_tail() / most);
+            }
+        }
+        eprintln!("SCOUT   the lift's account: off the tables largest {:.2e} ({:.2e} of the lift's largest), the point fold {:.2e} ({:.2e})", on[0], on[1], off[0], off[1]);
         eprintln!("SCOUT   table node against the point fold: values {:.2e}, gradients {:.2e}; deviation mean [{:.2e}, {:.2e}]; {:.1} µs a node (with the first use); record {:?}", worst[0], worst[1], dev[0] / count as f64, dev[1] / count as f64, time / count as f64 * 1e6, tables.record());
     }
 }
