@@ -835,33 +835,32 @@ pub(crate) fn starts_memory(reference: &Model, runs: &[(Trajectory, Outcome)]) -
 /// A candidate's walk stopped by its τ_mem: L grows (spec §6), the round goes again.
 const LONGER: &str = "τ_mem 加长了路径";
 
-/// The paths' node spacing and sub-steps (spec 16 §11; the prototype's `spacing`, impl-s select.rs l.746–774): on the
-/// probe -- the longest walk's first window past τ_mem of its start segment, from the walk's
-/// replay there (the coordinator's ruling of 2026-11-25, round 15: the opening's transient before τ_mem is not read,
-/// so it does not set h; what it carries into the read windows each path's own h/2h holds) -- the reference and the
-/// pilot's model advanced at h from the walks' step τ (the sub-steps' length kept as h halves, `halve`)
-/// doubled while eight nodes are left, the sub-steps doubled while the pilot's A's e_steps is past its shares (h kept),
-/// h halved until its e_nodes with e_steps is within them (the shown rows' `share`, the rate's and the force's
-/// `motion_share`, relative) and no larger than half the coarser level's; down to τ·2^−FINEST_LEVEL at most. Every path
-/// and candidate take it. Work: the probe's walks, counted.
+/// The paths' node spacing and sub-steps (spec 16 §11; the prototype's `spacing`, impl-s select.rs l.591, l.754–774):
+/// on the probe -- the longest start segment's walk on [0, min(its reach, max(τ_mem, τ))], from its replay at 0 --,
+/// the slow set fixed once on the reference at the coarsest level (`paths::probe_cut`, the prototype's l.760), the
+/// reference and the pilot's model advanced at h from the walks' step τ doubled while eight nodes are left, the
+/// sub-steps doubled while the pilot's A's e_steps is past its shares (h kept), h halved (the sub-steps' length kept,
+/// `halve`) until its e_nodes with e_steps is within them (the shown rows' `share`, the rate's and the force's
+/// `motion_share`, relative) and no larger than half the coarser level's; down to τ·2^−FINEST_LEVEL at most. No P2
+/// on the probe: it sets the node spacing alone, the slow set's sufficiency is P2's on the walks proper (the
+/// coordinator's ruling of 2026-11-26, withdrawing round 15's "the first window past τ_mem": the rows read every
+/// window, as the prototype's). Every path and candidate take it. Work: the probe's walks, counted.
 fn probe_spacing(scouted: &Scouted, reference: &Model, pilot: &Model, walks: &dyn Walks, paths: &crate::paths::Paths) -> Result<(f64, usize, Work), String> {
     let mut work = Work::default();
-    let longest = paths.set.paths.iter().max_by(|a, b| a.nodes.len().cmp(&b.nodes.len())).ok_or("no path to probe on")?;
-    // The start segment's first window past the current τ_mem that holds the walk's readings (its opening's transient
-    // does not set h, spec 16 l.407; an octave shorter than the readings' spacing holds none).
-    let starts: Vec<(f64, f64)> = paths.windows.iter().zip(&paths.window_ids).filter(|(_, id)| *id >> 32 == 0).map(|(w, _)| *w).collect();
-    let past: Vec<(f64, f64)> = starts.iter().copied().filter(|w| w.0 >= paths.memory.min(paths.length)).collect();
-    let mut found = None;
-    for &w in past.iter().chain(&starts) {
-        if let Some(one) = strata::stretch(&scouted.runs, pilot, walks, longest.walk, w.0, w.1)? {
-            found = Some((w, one));
-            break;
-        }
-    }
-    let (window, one) = found.ok_or("the probe's walk holds no reading in any window")?;
-    let span = (window.1 - window.0).max(f64::MIN_POSITIVE);
-    let probe = crate::paths::Paths { set: crate::paths::PathSet { paths: vec![one] }, spacing: paths.spacing, length: span, windows: vec![window], window_ids: vec![0], run: paths.run, late: None, substeps: 1, step: paths.step, memory: 0.0 };
     let step = scouted.tau;
+    let reach = |p: &crate::paths::Path| p.nodes.last().map_or(0.0, |n| n.0);
+    let longest = paths.set.paths.iter().filter(|p| !p.late).fold(None::<&crate::paths::Path>, |best, p| match best {
+        Some(b) if reach(b) >= reach(p) => Some(b),
+        _ => Some(p),
+    });
+    let longest = longest.ok_or("no path to probe on")?;
+    let span = reach(longest).min(paths.memory.max(step));
+    if !(span > 0.0) {
+        return Err("the probe's walk does not leave its start".into());
+    }
+    let one = strata::stretch(&scouted.runs, pilot, walks, longest.walk, 0.0, span)?.ok_or("the probe's walk holds no reading")?;
+    let window = (0.0, span);
+    let probe = crate::paths::Paths { set: crate::paths::PathSet { paths: vec![one] }, spacing: paths.spacing, length: span, windows: vec![window], window_ids: vec![0], run: paths.run, late: None, substeps: 1, step: paths.step, memory: 0.0 };
     let mut h = step;
     while 2.0 * h * 8.0 <= span {
         h *= 2.0;
@@ -870,11 +869,22 @@ fn probe_spacing(scouted: &Scouted, reference: &Model, pilot: &Model, walks: &dy
     let most_substeps = 1usize << FINEST_LEVEL;
     let (rows, motion) = (paths::share(), paths::motion_share());
     let mut sub = 1usize;
+    let mut cut = None;
     // Per level h and the pilot's A's e_nodes (the convergence's reference).
     let mut levels: Vec<(f64, paths::ProbeErrors)> = Vec::new();
     loop {
         let at = strata::at_spacing(&probe, &scouted.runs, walks, h, sub)?;
-        let (e, w) = paths::probe(&at, reference, pilot)?;
+        let k = match cut {
+            Some(k) => k,
+            None => {
+                let first = at.set.paths.first().ok_or("a probe without its path")?;
+                let (k, w) = paths::probe_cut(first, reference)?;
+                work += w;
+                cut = Some(k);
+                k
+            }
+        };
+        let (e, w) = paths::probe(&at, reference, pilot, k)?;
         work += w;
         levels.push((h, e));
         if (e.steps[0] > rows || e.steps[1] > motion) && sub < most_substeps {

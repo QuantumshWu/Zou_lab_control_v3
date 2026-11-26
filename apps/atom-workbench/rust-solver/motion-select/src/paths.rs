@@ -271,12 +271,22 @@ pub(crate) struct ProbeErrors {
     pub steps: [f64; 2],
 }
 
-/// `ProbeErrors` of `pilot` against `reference` on the probe `paths` (one path, one window). Work: the two models'
-/// walks, counted.
-pub(crate) fn probe(paths: &Paths, reference: &Model, pilot: &Model) -> Result<(ProbeErrors, Work), String> {
+/// The probe's slow set (the prototype's, impl-s select.rs l.760: the reference's `slow_set` on the probe at its
+/// coarsest level, the majority of the cuts every 4 nodes): P0's majority on the reference over `path` (`pre_scan`).
+/// Work: the pre-scan's, counted.
+pub(crate) fn probe_cut(path: &Path, reference: &Model) -> Result<(usize, Work), String> {
+    let (inputs, work) = pre_scan(path, reference, 0)?;
+    Ok((majority_above(&inputs, 0).ok_or("no cut at the probe's nodes")?, work))
+}
+
+/// `ProbeErrors` of `pilot` against `reference` on the probe `paths` (one path, one window), each model walked on the
+/// slow set of `k` ground-like pairs fixed (`probe_cut`): no P2 -- the probe sets the node spacing alone; whether
+/// the slow set holds is P2's on the walks proper (the prototype's `spacing`, impl-s select.rs l.763–764). Work: the
+/// two models' walks, counted.
+pub(crate) fn probe(paths: &Paths, reference: &Model, pilot: &Model, k: usize) -> Result<(ProbeErrors, Work), String> {
     let path = paths.set.paths.first().ok_or("a probe without its path")?;
-    let (r, w1) = run_one(paths, path, reference, true, reference)?;
-    let (c, w2) = run_one(paths, path, pilot, false, reference)?;
+    let (r, w1) = run_fixed(paths, path, reference, true, k)?;
+    let (c, w2) = run_fixed(paths, path, pilot, false, k)?;
     let mut e = ProbeErrors::default();
     let order = |a: f64, b: f64, c: f64| match order_check(a, b, c) {
         Order::Asymptotic => richardson(a - b, 2.0, 2.0).abs(),
@@ -485,11 +495,16 @@ fn merge(old: Scanned, new: Scanned, entry: &[(usize, Vec<C64>); VARIANTS], wind
     }
 }
 
-/// One model along one path (spec §9.2): P0–P3 and the windows' parts (P4 but the landings). Work: counted.
-fn run_one(paths: &Paths, path: &Path, model: &Model, reference: bool, cuts: &Model) -> Result<(PathModel, Work), String> {
+/// One model along one path on the slow set of `k` ground-like pairs, P not grown (the probe's, `probe`): the scan,
+/// P3 and the windows' parts (P4 but the landings). Work: counted.
+fn run_fixed(paths: &Paths, path: &Path, model: &Model, reference: bool, k: usize) -> Result<(PathModel, Work), String> {
+    if path.nodes.is_empty() {
+        return Err("a path without nodes".into());
+    }
+    let landing = marked(paths, path);
     // One job at a time on the pool (the probe): the pool's every thread its Sites' width.
-    let pw = walk_path(paths, path, model, reference, cuts, rayon::current_num_threads())?;
-    let mut pw = pw;
+    let s = scan(paths, path, model, reference, k, false, false, paths.substeps.max(1), 0, Begin::Scout(path.ground.clone()), &landing, None, rayon::current_num_threads())?;
+    let mut pw = PathWalk { s, inputs: Vec::new(), k, whole: false, coarse: false, nodes: path.nodes.len(), start: path.start, work: Work::default(), sweep: None };
     finish(paths, path, model, &mut pw)
 }
 

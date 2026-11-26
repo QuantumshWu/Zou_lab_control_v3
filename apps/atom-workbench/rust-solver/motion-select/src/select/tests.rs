@@ -403,16 +403,27 @@ mod on_a_scene {
         let (reference, g) = models(SCENE, RUN);
         let s = scouted(&g, runs(&g));
         let replays = Replays { model: &g };
-        let drawn = crate::select::draw(&s.runs, &g, &replays, WALKS, RUN, RUN, 0.5, 0.0, TAU).unwrap();
+        // τ_mem half the run: the probe [0, min(reach, max(τ_mem, τ))] holds the walk's readings.
+        let drawn = crate::select::draw(&s.runs, &g, &replays, WALKS, RUN, RUN, 0.5, 0.5 * RUN, TAU).unwrap();
         let (h, sub, _) = probe_spacing(&s, &reference, &g, &replays, &drawn).unwrap();
-        // At the spacing found, with its sub-steps (halved with h from where they were doubled), e_steps is within
-        // both shares on the probe.
-        let longest = drawn.set.paths.iter().max_by(|a, b| a.nodes.len().cmp(&b.nodes.len())).unwrap();
-        // The probe's window: the first that holds the walk's readings (the octaves below the readings' spacing hold none).
-        let (w, one) = drawn.windows.iter().find_map(|&w| strata::stretch(&s.runs, &g, &replays, longest.walk, w.0, w.1).unwrap().map(|one| (w, one))).unwrap();
-        let probe = crate::paths::Paths { set: crate::paths::PathSet { paths: vec![one] }, spacing: drawn.spacing, length: w.1 - w.0, windows: vec![w], window_ids: vec![0], run: RUN, late: None, substeps: 1, step: 0.05, memory: 0.0 };
+        // At the spacing found, with its sub-steps (halved with h from where they were doubled), on the slow set fixed
+        // at the coarsest level, e_steps is within both shares on the probe.
+        let reach = |p: &crate::paths::Path| p.nodes.last().map_or(0.0, |n| n.0);
+        let longest = drawn.set.paths.iter().filter(|p| !p.late).fold(None::<&crate::paths::Path>, |b, p| match b {
+            Some(b) if reach(b) >= reach(p) => Some(b),
+            _ => Some(p),
+        }).unwrap();
+        let span = reach(longest).min(drawn.memory.max(TAU));
+        let one = strata::stretch(&s.runs, &g, &replays, longest.walk, 0.0, span).unwrap().unwrap();
+        let probe = crate::paths::Paths { set: crate::paths::PathSet { paths: vec![one] }, spacing: drawn.spacing, length: span, windows: vec![(0.0, span)], window_ids: vec![0], run: RUN, late: None, substeps: 1, step: 0.05, memory: 0.0 };
+        let mut coarsest = TAU;
+        while 2.0 * coarsest * 8.0 <= span {
+            coarsest *= 2.0;
+        }
+        let first = strata::at_spacing(&probe, &s.runs, &replays, coarsest, 1).unwrap();
+        let (k, _) = paths::probe_cut(&first.set.paths[0], &reference).unwrap();
         let at = strata::at_spacing(&probe, &s.runs, &replays, h, sub).unwrap();
-        let (e, _) = paths::probe(&at, &reference, &g).unwrap();
+        let (e, _) = paths::probe(&at, &reference, &g, k).unwrap();
         assert!(e.steps[0] <= paths::share() && e.steps[1] <= paths::motion_share(), "h {h} sub {sub}: {e:?}");
     }
 
