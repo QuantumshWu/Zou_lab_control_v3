@@ -10,7 +10,7 @@
 //! - **Stop**: every quantity under a target within it; or `MOST_TRAJECTORIES`. A look with A² + c² ≥ ε², which no
 //!   trajectory count lowers, is not chased; the ledger flags it.
 
-use crate::looks::{analysis_quantities, evidence, kind, model_error, need_of, quantities, two_sided_tail, Scales, Strict, UNMEASURED};
+use crate::looks::{analysis_quantities, evidence, kind, model_error, need_of, own_interval, quantities, Scales, Strict, UNMEASURED};
 use crate::messages::{Outbox, Stage};
 use crate::observe::{observation_at, outputs, photon_k2, reading_at, Schedule};
 use crate::pilot::{unseen_count, Settled};
@@ -80,7 +80,7 @@ pub(crate) fn ledger(
     let kinetic = 0.5 * hbar_over_mass * accounting.model.reach().kappa_escape.powi(2);
     let dropped = &accounting.model.structure().dropped_bound;
 
-    // Every (time, output?, quantity, estimate, target, slope, push, speed, uncounted) first, to know the family's m.
+    // Every (time, output?, quantity, estimate, target, slope, push, speed, uncounted) first.
     struct Pending {
         output: usize,
         t: f64,
@@ -113,10 +113,8 @@ pub(crate) fn ledger(
             pending.push(Pending { output: k, t: o.t, quantity: q, estimate: e, target, strict: strict.bound(q, e.value, 0.0, [0.0; 3], path), step });
         }
     }
-    let m = pending.len();
-    let tail = two_sided_tail();
-    let mut looks = Vec::with_capacity(m);
-    let mut chased = Vec::with_capacity(m);
+    let mut looks = Vec::with_capacity(pending.len());
+    let mut chased = Vec::with_capacity(pending.len());
     let mut needs = vec![unseen_count()];
     let mut unmeasured: Vec<&'static str> = Vec::new();
     for p in pending {
@@ -125,7 +123,7 @@ pub(crate) fn ledger(
             unmeasured.push(kind(p.quantity));
         }
         let a = measured.unwrap_or(0.0) + p.strict;
-        let s = p.estimate.interval(tail, m).unwrap_or(f64::INFINITY);
+        let s = own_interval(&p.estimate);
         let room = p.target * p.target - a * a - p.step * p.step;
         if let Some(need) = need_of(n, &p.estimate, room).filter(|x| x.is_finite()) {
             needs.push(need);

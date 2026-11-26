@@ -15,7 +15,8 @@
 //!   (X̄_pop + X̄_T)·|ā|, X̄(t) the held atoms' mean ∫x dt to the time and x̄ = X̄/end of the whole run); the explicit model's fast
 //!   part of the force noise (`Outcome::fast_account`, the K_f map's error and the white-noise approximation's, ∫x dt
 //!   alike) on T by x̄·T, beside the node deviation -- the old engine's "optical" item, now a model error in A. c the step error the pilot read
-//!   for the look, S the look's own interval at the Šidák tail of the family.
+//!   for the look, S the look's own interval, at one look (`own_interval`; the old engine's `shown_statistics` and
+//!   `interval`): the account is each look's own statement of its error; the family's Šidák tail is the evidence's.
 //! - **The evidence** of a look (`Look::read`): x = √(A² + c²), its SE the estimate's, ν the groups read less one; the
 //!   ledger judges it against the target.
 
@@ -104,13 +105,19 @@ pub(crate) fn relative_target(x: f64, floor: f64) -> f64 {
     (TEMPERATURE_TARGET * x.abs()).max(floor)
 }
 
+/// A look's own interval S, at one look (spec intro): Student t at the two-sided tail times the SE; unbounded where
+/// unread (fewer than two groups).
+pub(crate) fn own_interval(estimate: &Estimate) -> f64 {
+    estimate.interval(two_sided_tail(), 1).unwrap_or(f64::INFINITY)
+}
+
 /// The trajectories a look needs (`18_solve.md` §4; the old engine's `Look::need`, solve.rs l.5358–5367): its interval
 /// at one look -- falling as N^{−1/2} -- within its room ε² − A² − c², from the n trajectories it is read on:
 /// n·S₁²/room. None where no room is left (the look is not chased); unbounded where the interval is unread.
 /// (The family's Šidák tail is the evidence's, `Look::read`, not the need's: AUDIT2_FINAL D9.)
 pub(crate) fn need_of(n: usize, estimate: &Estimate, room: f64) -> Option<f64> {
     (room > 0.0).then(|| {
-        let s = estimate.interval(two_sided_tail(), 1).unwrap_or(f64::INFINITY);
+        let s = own_interval(estimate);
         n as f64 * s * s / room
     })
 }

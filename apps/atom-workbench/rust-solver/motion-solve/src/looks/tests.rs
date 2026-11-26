@@ -88,3 +88,13 @@ fn need_of_takes_one_looks_interval() {
     assert_eq!(need_of(88, &e, 0.0), None);
     assert_eq!(need_of(88, &Estimate { se: None, ..e }, 1.0), Some(f64::INFINITY));
 }
+
+/// The account's S is the look's own interval, at one look (the old engine's `shown_statistics`, `interval`), whatever
+/// the family's size: the family's Šidák tail is the evidence's alone (`motion_stats::Ledger::stop`).
+#[test]
+fn the_accounts_s_is_the_looks_own_interval() {
+    let e = Estimate { value: 0.4, se: Some(0.01), groups: 22 };
+    assert_eq!(own_interval(&e), student_t_quantile(21.0, 0.5 * two_sided_tail()) * 0.01);
+    assert!(own_interval(&e) < e.interval(two_sided_tail(), 4731).unwrap());
+    assert_eq!(own_interval(&Estimate { se: None, ..e }), f64::INFINITY);
+}
