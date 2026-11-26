@@ -57,3 +57,29 @@ fn held_deviation_is_the_held_atoms_mean_to_the_time() {
     assert!(close(held_deviation(&runs, 2.0), (0.4, 0.8)));
     assert_eq!(held_deviation(&runs, 2.5), (0.0, 0.0));
 }
+
+/// |dO/dt| is the neighbours' difference over their span (the old engine's `deviation_at`), one-sided at the last
+/// output: a noise that alternates from output to output does not read as a slope.
+#[test]
+fn the_slope_is_the_neighbours_difference_over_their_span() {
+    let at = |t: f64, loss: f64| Outputs {
+        t,
+        loss: motion_stats::Estimate { value: loss, se: None, groups: 0 },
+        rows: vec![],
+        temperature: [None; 3],
+        temperature_total: None,
+        velocity: [None; 3],
+        push: [None; 3],
+        occupation: [None; 3],
+        path: [None; 3],
+        uncounted: 0.0,
+    };
+    // A line 0.01/µs with ±0.05 alternating on it.
+    let outputs: Vec<Outputs> = (0..5).map(|k| at(10.0 * k as f64, 0.01 * 10.0 * k as f64 + if k % 2 == 0 { 0.05 } else { -0.05 })).collect();
+    for k in 1..4 {
+        assert!((slope(&outputs, k, Quantity::Loss) - 0.01).abs() < 1e-12, "{k}: {}", slope(&outputs, k, Quantity::Loss));
+    }
+    // The last: one-sided, (0.45 − 0.25)/10.
+    assert!((slope(&outputs, 4, Quantity::Loss) - 0.02).abs() < 1e-12);
+    assert_eq!(slope(&outputs, 1, Quantity::Temperature), 0.0);
+}

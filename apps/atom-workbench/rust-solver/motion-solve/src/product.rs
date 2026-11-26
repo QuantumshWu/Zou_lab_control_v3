@@ -201,22 +201,25 @@ pub(crate) fn items(looks: &[Look]) -> Vec<Item> {
     ]
 }
 
-/// |dO/dt| of a quantity at the output k: the larger of the two neighbouring differences.
+/// |dO/dt| of a quantity at the output k (`13_node.md` §4; the old engine's `deviation_at`, solve.rs l.5502–5511):
+/// the difference of its neighbours' estimates over their span, one-sided at the last output. Not the larger of the
+/// two one-sided differences: each takes the whole noise of two estimates over one interval, and the larger of two
+/// such reads the noise, not the slope -- PGC3D's rows at 176 trajectories booked X̄_pop·|dO/dt| up to 0.036 of a
+/// 0.05 target on it, and the product doubled to 352 where the old engine stopped at 176 (AUDIT2_FINAL).
 fn slope(outputs: &[Outputs], k: usize, q: Quantity) -> f64 {
     let value = |o: &Outputs| match q {
         Quantity::Row(s) => o.rows.get(s).map(|e| e.value),
         Quantity::Loss => Some(o.loss.value),
         _ => None,
     };
-    let mut most = 0.0_f64;
-    for j in [k.wrapping_sub(1), k + 1] {
-        if let (Some(a), Some(b)) = (outputs.get(j), outputs.get(k)) {
-            if let (Some(x), Some(y)) = (value(a), value(b)) {
-                most = most.max(((x - y) / (a.t - b.t)).abs());
-            }
-        }
+    let (a, b) = (k.saturating_sub(1), (k + 1).min(outputs.len().saturating_sub(1)));
+    match (outputs.get(a), outputs.get(b)) {
+        (Some(x), Some(y)) if y.t > x.t => match (value(x), value(y)) {
+            (Some(u), Some(v)) => ((v - u) / (y.t - x.t)).abs(),
+            _ => 0.0,
+        },
+        _ => 0.0,
     }
-    most
 }
 
 /// A checkpoint in a stage that runs trajectories (spec §6, `checkpoint.rs`): where one falls due, the result of the
