@@ -466,3 +466,32 @@ fn a_window_is_the_same_whatever_grid_its_sums_are_kept_on() {
         assert!((x - y).abs() <= 1e-12 * scale, "{ca:?} against {cb:?}");
     }
 }
+
+/// PGC3D's all-ground model on the tables, one thread: the same 446-step trajectory as `time_pgc3d_step` with no
+/// reading, and read at every step end (each step's middle node then made with the lift), the least of five runs a
+/// step -- the lift's cost on a reading step (a measurement, ignored; run by name pinned to one core).
+#[test]
+#[ignore = "timing: run by name"]
+fn time_reading_steps() {
+    let request = native("PGC3D_1ms.json");
+    let atom = Arc::new(Atom::of(&request).unwrap().0);
+    let scene = Arc::new(Scene::of(&request, &atom).unwrap().0);
+    let tweezer = Arc::new(Tweezer::of(scene.clone(), atom.clone()).unwrap().0);
+    let g = (0..GROUND).max_by(|&a, &b| request.initial_density[(a, a)].re.total_cmp(&request.initial_density[(b, b)].re)).unwrap();
+    let (mut model, _) = Model::build(scene, atom, tweezer, Retained { states: (0..GROUND).collect() }, None, 210.0, &|_, _| 0.0).unwrap();
+    let tau = 0.4741346189956611;
+    let end = 446.0 * tau;
+    let trajectory = Trajectory { start: Start { trajectory: 3, state: g, r: [0.05, 0.0, 0.0], kappa: [1.0, -1.0, 0.5] }, seed: 1, lattice: 2.0 * tau, end, spacing: f64::INFINITY };
+    let first = trajectory.run(&model, tau, &[end], &Reads::default());
+    model.buy(&first.walked).unwrap();
+    let every: Vec<f64> = (1..=446).map(|k| k as f64 * tau).collect();
+    for (what, stops) in [("no reading", vec![end]), ("a reading every step", every)] {
+        let mut least = f64::INFINITY;
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            let outcome = trajectory.run(&model, tau, &stops, &Reads::default());
+            least = least.min(t.elapsed().as_secs_f64() / outcome.steps as f64);
+        }
+        eprintln!("tables, {what}: least {:.2} µs a step over five runs", least * 1e6);
+    }
+}
