@@ -18,15 +18,12 @@ fn s(energy: f64, power: f64, force: f64, d_force: f64) -> Sample {
 }
 
 #[test]
-fn the_tangent_is_minus_the_slope_on_temperature() {
-    // P = 5 − 0.2·T with T = E/(3k_B): α̃ = 0.2.
-    let k = 3.0 * KT_PER_UK;
-    let samples: Vec<Sample> = (0..5).map(|i| {
-        let t = i as f64;
-        s(t * k, 5.0 - 0.2 * t, 0.0, 0.0)
-    }).collect();
-    let a = tangents(&samples);
-    assert!((a[0] - 0.2).abs() < 1e-12, "{a:?}");
+fn the_relaxation_is_v3s_heating_less_warming_over_temperature() {
+    // α = (H − Ṫ)/T, none below nought, nought where T is not positive (V3 select.rs l.1564–1570).
+    let a = relaxation([0.05, 0.05, 0.01], [10.0, 5.0, 0.0], [0.01, 0.1, 0.0]);
+    assert!((a[0] - 0.004).abs() < 1e-15, "{a:?}");
+    assert_eq!(a[1], 0.0, "warming faster than the heating: no relaxation read");
+    assert_eq!(a[2], 0.0, "no temperature");
 }
 
 #[test]

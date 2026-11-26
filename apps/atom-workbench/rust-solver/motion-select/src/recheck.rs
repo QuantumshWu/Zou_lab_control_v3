@@ -54,7 +54,8 @@ pub fn recheck(choice: &Choice, pilot_walks: &[(Trajectory, Outcome)], walks: &d
     let drawn = crate::select::at_spacing(&drawn, pilot_walks, walks, ctx.spacing, ctx.substeps)?;
     let (accounts, work) = paths::run(&drawn, &[&ctx.reference, &ctx.chosen])?;
     // e_path now by x_P: P's own terms (spec §6).
-    let of_p = of_model(&accounts, &ctx.atom, 1, &ctx.times, &ctx.floors);
+    let course = crate::convert::Course::of(pilot_walks, &ctx.times, ctx.reference.scene().hbar_over_mass());
+    let of_p = of_model(&accounts, &ctx.atom, 1, &ctx.times, &ctx.floors, &course);
     let (after, looks) = errors(&accounts, 1, &ctx.times, &of_p);
     let e_path: Vec<f64> = looks
         .iter()

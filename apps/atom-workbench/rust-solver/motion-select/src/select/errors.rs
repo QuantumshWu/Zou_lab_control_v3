@@ -18,6 +18,8 @@ pub(crate) struct OfG {
     pub relative_t: Vec<f64>,
     /// The targets' floors (`01_principles.md` §2).
     pub floors: Floors,
+    /// The pilot model's trajectories' course the temperature's relaxation reads (`convert::Course`).
+    pub course: convert::Course,
 }
 
 /// One look of a candidate: its quantity, output, the reading of its A and its target.
@@ -208,7 +210,7 @@ pub(crate) fn errors(accounts: &Accounts, m: usize, times: &[f64], of_g: &OfG) -
         }
     }
     let (loss, dl, _) = convert::loss(accounts, m, times);
-    let (temp, dt, _) = convert::temperature(accounts, m, times);
+    let (temp, dt, _) = convert::temperature(accounts, m, times, &of_g.course);
     let (motion, _) = convert::motion(accounts, m, times);
     let t_ref = walked_temperature(accounts, times);
     let v_ref = walked_velocity(accounts, times);

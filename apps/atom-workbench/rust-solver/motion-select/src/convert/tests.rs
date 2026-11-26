@@ -19,3 +19,13 @@ fn second_order_of_an_integral_reading_reads_its_slope() {
     let (_, e_path) = second_order(0.0, 0.0, &series, 4.0, true, 0.1, 0.5);
     assert!((e_path - 8.0).abs() < 1e-12, "{e_path}");
 }
+
+#[test]
+fn the_courses_slope_is_the_central_difference_of_the_neighbours_read() {
+    // V3's `Course::slope`: central where both neighbours are read, one-sided at an end and over a gap.
+    let course = Course { times: vec![0.0, 1.0, 2.0, 4.0], temperature: vec![Some([1.0; 3]), Some([3.0; 3]), None, Some([11.0; 3])] };
+    assert_eq!(course.slope(1, 0), (11.0 - 1.0) / 4.0, "over the unread output");
+    assert_eq!(course.slope(0, 0), 2.0, "one-sided at the start");
+    assert_eq!(course.slope(3, 2), (11.0 - 3.0) / 3.0, "one-sided at the end");
+}
+
