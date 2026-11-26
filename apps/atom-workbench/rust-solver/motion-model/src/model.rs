@@ -36,6 +36,8 @@ pub struct Model {
     plan: Option<Arc<Plan>>,
     /// The reach's kinematic part (the purchase's κ_esc and the beams' directions).
     kinematics: Kinematics,
+    /// X's bound over the reach (`FoldPlan::member_spread_bound`), the table nodes' x_W input, once per model.
+    member_spread: f64,
     /// The model-error account and the run's length T (µs) the tables' W factor reads with the drop's Y.
     account: Account,
     duration: f64,
@@ -344,7 +346,8 @@ impl Model {
         let state_frames: Vec<Vec<i64>> = p.states.iter().map(|&s| frame.states[s].clone()).collect();
         let state_waves: Vec<Vec3> = state_frames.iter().map(|theta| frame_wave(&scene, &frame, theta)).collect();
         let id = Arc::new(ModelId(next_model()));
-        Ok((Model { scene, atom, tweezer, p, structure, rs, split, plan, kinematics, account, duration, classes, directions, reach, clusters, frame, state_frames, state_waves, fold, layout, spectra, id }, work))
+        let member_spread = fold.member_spread_bound(kinematics.kappa_escape);
+        Ok((Model { scene, atom, tweezer, p, structure, rs, split, plan, kinematics, member_spread, account, duration, classes, directions, reach, clusters, frame, state_frames, state_waves, fold, layout, spectra, id }, work))
     }
     /// What the tables' purchase and read take of the model (`tables::ModelSide`), handed to `f`.
     fn with_side<R>(&self, f: impl FnOnce(&ModelSide) -> R) -> R {
@@ -361,6 +364,8 @@ impl Model {
             directions: &self.directions,
             point: &point,
             factor: &factor,
+            spectra: Some(&self.spectra),
+            member_spread: self.member_spread,
             split: if self.split.split { Some(&self.split) } else { None },
         };
         f(&side)

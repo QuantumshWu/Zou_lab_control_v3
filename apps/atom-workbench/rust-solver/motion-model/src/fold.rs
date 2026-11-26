@@ -57,7 +57,7 @@ mod plan;
 mod point;
 mod reference;
 mod slots;
-mod spectra;
+pub(crate) mod spectra;
 
 #[cfg(any(test, feature = "testing"))]
 pub(crate) use atoms::dipole_patterns;

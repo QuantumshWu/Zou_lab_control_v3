@@ -472,6 +472,41 @@ impl FoldPlan {
         (mean, e.members.iter().map(|m| (w(m) - mean).abs()).fold(0.0, f64::max))
     }
 
+    /// X's bound over the reach |κ| ≤ κ_esc, every jump element at once (§5.10; the table node's x_W, once per model):
+    /// a member's Doppler is affine in κ, w_m = A_m·κ + B_m (its terms' Σ scale·k and Σ scale·½|k|²), so
+    /// |w_m − w̄| ≤ |A_m − Ā|·κ_esc + |B_m − B̄| and ω_e = rest − w̄ ≥ rest − |Ā|·κ_esc − B̄; X ≤ the largest ratio,
+    /// +∞ where that ω bound is not positive; its rounding added (γ_n). Work: none counted (once per model).
+    pub fn member_spread_bound(&self, kappa_escape: f64) -> f64 {
+        let affine = |terms: &Vec<DopplerTerm>| -> (Vec3, f64) {
+            let mut a = [0.0; 3];
+            let mut b = 0.0;
+            for t in terms {
+                for i in 0..3 {
+                    a[i] += t.scale * t.wave[i];
+                }
+                b += t.scale * t.half;
+            }
+            (a, b)
+        };
+        let norm = |v: Vec3| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        let mut most = 0.0f64;
+        for e in &self.jump_elements {
+            let m = e.members.len().max(1) as f64;
+            let parts: Vec<(Vec3, f64)> = e.members.iter().map(affine).collect();
+            let mean_a: Vec3 = std::array::from_fn(|i| parts.iter().map(|p| p.0[i]).sum::<f64>() / m);
+            let mean_b = parts.iter().map(|p| p.1).sum::<f64>() / m;
+            let deviation = parts.iter().map(|(a, b)| norm(std::array::from_fn(|i| a[i] - mean_a[i])) * kappa_escape + (b - mean_b).abs()).fold(0.0, f64::max);
+            let omega = e.rest_frequency - norm(mean_a) * kappa_escape - mean_b;
+            if !(omega > 0.0) {
+                return f64::INFINITY;
+            }
+            // The bound's own rounding, as the spread's evaluation rounds (γ_n over the operations of a member's terms).
+            let terms = e.members.iter().map(|m| m.len()).max().unwrap_or(0);
+            most = most.max(deviation / omega * (1.0 + motion_core::units::rounding(4 * terms + 16)));
+        }
+        most
+    }
+
     /// ΔG's atoms and their norms (`ResidualAtoms`). Work: none counted (once per model).
     pub fn residual_atoms(&self) -> ResidualAtoms {
         let atoms = &self.atoms.atoms;

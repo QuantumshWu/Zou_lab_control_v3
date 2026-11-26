@@ -21,18 +21,21 @@ pub(crate) struct ModelSide<'a> {
     pub directions: &'a [Vec3],
     pub point: &'a dyn Fn(Vec3, Vec3) -> Point,
     pub factor: &'a dyn Fn([f64; 2]) -> f64,
+    /// The model's spectral tables (the purchase's samples by clusters).
+    pub spectra: Option<&'a crate::fold::SpectralTables>,
+    /// X's bound over the reach, once per model (`FoldPlan::member_spread_bound`): every table node's x_W reads it.
+    pub member_spread: f64,
     /// The split, where the model splits (D12 then `split_into_flat` in place of the decay).
     pub split: Option<&'a crate::split::Split>,
 }
 
 /// A node's extra inputs at a point (spec 12 §5.2, §5.10): the tweezer's truncation, absolute [Δ_T, Δ_Λ], by
 /// `truncation_of` on the sizes and coefficients the plan's atoms hold (as the point fold reads it), and the members'
-/// spread X, the largest over the jump elements (`FoldPlan::member_spread`).
+/// spread X: the model's bound over the reach (`FoldPlan::member_spread_bound`, once per model; AUDIT2 E18).
 pub(crate) fn inputs_at(side: &ModelSide, point: &Point) -> ([f64; 2], f64) {
     let atoms = &side.fold.atoms;
     let (_, truncation) = crate::fold::truncation_of(&atoms.power_sizes, &atoms.power_coefficients, atoms.radius, atoms.recoil, atoms.terms, point.tweezer_delta);
-    let spread = (0..side.fold.jump_elements.len()).map(|e| side.fold.member_spread(e, &point.kappa)).fold(0.0, f64::max);
-    (truncation, spread)
+    (truncation, side.member_spread)
 }
 
 /// `Model::buy` (spec §2.4): the residuals, then C1–C12 on the scout's walk. `Ok(None)` is no tables (the model's nodes
@@ -59,10 +62,31 @@ pub(crate) fn buy_tables(side: &ModelSide, walked: &Walked) -> Result<(Option<Ar
         point: side.point,
         inputs: &|p: &Point| inputs_at(side, p),
         factor: side.factor,
+        spectra: side.spectra,
     };
     let (out, w) = buy(&pur)?;
     work += w;
     Ok((out.ok().map(Arc::new), work))
+}
+
+/// A piece [a, b]'s worst bounds at `orders` terms, and its two halves' (tests: the bounds against the halving).
+#[cfg(test)]
+pub(crate) fn halved_bounds(side: &ModelSide, walked: &Walked, a: f64, b: f64, orders: usize) -> Result<[[f64; 2]; 3], String> {
+    let (residuals, _) = Residuals::of(side.fold, side.kinematics);
+    let pur = Purchase {
+        fold: side.fold,
+        residuals: &residuals,
+        layout: side.layout,
+        points: walked.points(),
+        low: walked.least_s,
+        kappa_escape: side.kinematics.kappa_escape,
+        directions: side.directions.to_vec(),
+        point: side.point,
+        inputs: &|p: &Point| inputs_at(side, p),
+        factor: side.factor,
+        spectra: side.spectra,
+    };
+    super::purchase::halved(&pur, a, b, orders)
 }
 
 /// `Model::node` off the tables (spec §8, §9): a node from this thread's pool, D2–D12 at the run's share; refused

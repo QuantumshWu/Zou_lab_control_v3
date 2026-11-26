@@ -684,12 +684,16 @@ fn written_cells(fold: &FoldPlan) -> Vec<u32> {
 
 /// The node's strict interpolation bound per kind (spec §3.4): [values over most_value, gradients over most_gradient,
 /// of the gradients the part through the values' bounds, the part through the slopes'], the largest over each kind's
-/// groups. Work: per family coordinate and term four `ELEMENTARY` (the moduli), per table and term twelve (counted by
-/// the caller, `node_into`).
-fn interpolation(fold: &FoldPlan, tables: &Tables, piece: usize, point: &Point, sc: &mut TableScratch, j_node: usize, most: &[[f64; 2]; KINDS], making: Making) -> [f64; 4] {
+/// groups, the dynamics' kinds (generator, jumps) only; and with `lift` = its own terms J_lift, the lift's absolute
+/// bound on each element, the largest group's value column (the lift is read, not moved: the reading's account takes it
+/// beside its tail, `Node::lift_tail`). Work: per family coordinate and term four `ELEMENTARY` (the moduli), per table
+/// and term twelve (counted by the caller, `node_into`).
+#[allow(clippy::too_many_arguments)]
+fn interpolation(fold: &FoldPlan, tables: &Tables, piece: usize, point: &Point, sc: &mut TableScratch, j_node: usize, lift: Option<usize>, most: &[[f64; 2]; KINDS]) -> ([f64; 4], f64) {
     let p = &tables.pieces[piece];
     let counts = group_counts(fold);
-    let terms = j_node.min(tables.held);
+    let terms_of = |kind: usize| if kind == 2 { lift.unwrap_or(0) } else { j_node }.min(tables.held);
+    let terms = terms_of(0).max(terms_of(2));
     // Per family and term the moduli's sums (Σ_k |c_k|, Σ_k max_i |∇_i c_k|), once (the prototype's `moduli`, impl-n
     // fold_tabled.rs l.1944–1961); a leg family's at its one term.
     let mut mods = std::mem::take(&mut sc.moduli);
@@ -715,7 +719,7 @@ fn interpolation(fold: &FoldPlan, tables: &Tables, piece: usize, point: &Point, 
     let ds = point.grad_s.iter().map(|x| x.abs()).fold(0.0, f64::max);
     for (ti, t) in fold.tables.iter().enumerate() {
         let kind = kind_of(t.target);
-        if kind == 2 && !making.lift {
+        if kind == 2 && lift.is_none() {
             continue;
         }
         let (phi, dphi) = match t.leg {
@@ -726,7 +730,7 @@ fn interpolation(fold: &FoldPlan, tables: &Tables, piece: usize, point: &Point, 
         let w_t = if kind == 1 { sc.weights.get(t.group as usize).copied().unwrap_or(1.0) } else { 1.0 };
         let g = 4 * t.group as usize;
         let acc = &mut groups[kind];
-        for j in 0..terms {
+        for j in 0..terms_of(kind) {
             let (psi, dpsi) = mods[sc.moduli_at[zf] + j];
             let [e, ep] = p.bounds[ti * tables.held + j];
             acc[g] += w_t * phi * psi * e;
@@ -738,8 +742,10 @@ fn interpolation(fold: &FoldPlan, tables: &Tables, piece: usize, point: &Point, 
     }
     // Per kind its groups' [value, gradient, through, slope] four apart: the largest of each.
     let mut out = [0.0f64; 4];
-    for k in 0..KINDS {
-        let top = |i: usize| groups[k].iter().skip(i).step_by(4).copied().fold(0.0, f64::max);
+    let top = |k: usize, i: usize| groups[k].iter().skip(i).step_by(4).copied().fold(0.0, f64::max);
+    let lifted = top(2, 0);
+    for k in 0..KINDS - 1 {
+        let top = |i: usize| top(k, i);
         if most[k][0] > 0.0 {
             out[0] = out[0].max(top(0) / most[k][0]);
         }
@@ -750,7 +756,7 @@ fn interpolation(fold: &FoldPlan, tables: &Tables, piece: usize, point: &Point, 
         }
     }
     (sc.moduli, sc.groups) = (mods, groups);
-    out
+    (out, lifted)
 }
 
 /// The jump groups' W_g = max over the group's elements of W_e (spec §3.2), and X for x_W (spec 12 §5.10).
@@ -969,6 +975,7 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     // The lift at its own terms (with the lift): the least J whose lift tails are within the share on the first term's
     // sizes (D8's look-ahead on the lift's kind), the given J under `Exactly`; its sums continued as far, the lift laid
     // there. The generator above is laid already and is not touched: a lifted node's generator is the unlifted one's.
+    let mut lift_terms = None;
     if making.lift {
         let j_lift = match rule {
             TermsRule::Exactly(_) => j,
@@ -987,14 +994,16 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
         work += lay(fold, (&sc.sums, j_lift - 1), &padded, Part::Lift, &point.grad_s, &sc.we, node);
         // Its tail there, absolute (the largest group's, over no most): the reading's account, not the node's deviation.
         node.lift_tail = tail_of(sc, lift_kind, row, j_lift, 1.0);
+        lift_terms = Some(j_lift);
         most[lift_kind] = lift_most(node);
         work += Work(3.0 * node.lift.len() as f64);
     }
     let _ = reached;
     // D11: the deviation (spec §4) of the dynamics -- the lift is read, it does not move the trajectory.
     let tail = tails(sc, &most, j);
-    let dynamics = Making { lift: false, ..making };
-    let interpolation = interpolation(fold, tables, piece, point, sc, j, &most, dynamics);
+    let (interpolation, lift_interpolation) = interpolation(fold, tables, piece, point, sc, j, lift_terms, &most);
+    // The lift's interpolation bound, absolute on each element, beside its tail: the reading's account (the shown rows').
+    node.lift_tail += lift_interpolation;
     {
         // Per family and term its moduli (four a coordinate), per table and term twelve.
         let terms = j.min(tables.held);
@@ -1072,7 +1081,7 @@ mod tests {
         let residuals = Residuals { delta_g: vec![[1e-9, 0.0]], gradient: vec![0.0], delta_e: vec![[0.0, 0.0]] };
         let (drift, _) = block_drifts(&p).unwrap();
         let run = Run { plan: &p, residuals: &residuals, drift, reach_rho: 0.1 };
-        let mut cache = Samples::new(&p);
+        let mut cache = Samples::new(&p, None);
         let (piece, _) = bounded(&run, &mut cache, 0.5, 1.0, orders, 9).unwrap();
         let (coef, _) = fill(&p, &mut cache, &piece, orders).unwrap();
         let segments = coef
