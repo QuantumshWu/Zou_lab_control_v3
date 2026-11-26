@@ -77,7 +77,7 @@ $outFile = Join-Path $runDir "$Scene-$Upto-$stamp.out.txt"
 $logFile = Join-Path $runDir "$Scene-$Upto-$stamp.log.txt"
 if ($Commit) { $commit = $Commit } else {
     $commit = (& git -C $Worktree rev-parse --short=8 HEAD).Trim()
-    if (& git -C $Worktree status --porcelain --untracked-files=no -- apps/atom-workbench/rust-solver) { $commit += '+dirty' }
+    if (& git -C $Worktree status --porcelain --untracked-files=no -- apps/atom-workbench/rust-solver ':!apps/atom-workbench/rust-solver/measure') { $commit += '+dirty' }
 }
 Write-Host "== measure: $Scene ($Request), up to $Upto, commit $commit, guard $MaxSeconds s / $MaxGB GB"
 Write-Host "   stage log: $logFile"

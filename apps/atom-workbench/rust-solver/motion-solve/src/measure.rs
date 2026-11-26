@@ -141,6 +141,69 @@ fn tightest(ledger: &motion_stats::Ledger, summary: &mut Summary) {
     }
 }
 
+/// The result's shown numbers and their accounts as JSON (`ZLC_DUMP`, -Upto full): per output the time, the held
+/// populations p, the loss, the shown error, T per axis and total with their errors, the mean velocity and the push
+/// with their errors -- what a comparison of two engines reads.
+fn dump(s: &Solution, times: &[f64], file: &str) {
+    let opt = |x: Option<f64>| x.map_or("null".to_string(), |v| format!("{v:e}"));
+    let list = |v: &[f64]| v.iter().map(|x| format!("{x:e}")).collect::<Vec<_>>().join(",");
+    let mut out = String::from("{\"outputs\":[");
+    for k in 0..s.populations.len() {
+        if k > 0 {
+            out.push(',');
+        }
+        out += &format!(
+            "{{\"t\":{:e},\"p\":[{}],\"loss\":{:e},\"error\":{:e},\"T\":[{}],\"T_err\":[{}],\"T_total\":{:e},\"T_total_err\":{},\"v\":[{}],\"v_err\":[{}],\"push\":[{}],\"push_err\":[{}]}}",
+            times.get(k).copied().unwrap_or(f64::NAN),
+            list(&s.populations[k]),
+            s.loss_probability[k],
+            s.estimated_errors[k],
+            list(&s.temperature_uk[k]),
+            s.temperature_errors_uk[k].iter().map(|x| opt(*x)).collect::<Vec<_>>().join(","),
+            s.temperature_total_uk[k],
+            opt(s.temperature_total_errors_uk[k]),
+            list(&s.mean_velocity_mps[k]),
+            s.mean_velocity_errors_mps[k].iter().map(|x| opt(*x)).collect::<Vec<_>>().join(","),
+            s.push[k].iter().map(|x| opt(*x)).collect::<Vec<_>>().join(","),
+            s.push_errors[k].iter().map(|x| opt(*x)).collect::<Vec<_>>().join(",")
+        );
+    }
+    out += &format!("],\"tau\":{:e},\"trajectories\":{},\"p_set\":\"{:?}\"}}", s.time_step_us, s.trajectories, s.record.slow_set);
+    std::fs::write(file, out).unwrap_or_else(|e| panic!("{file}: {e}"));
+}
+
+/// The counts the stage log's lines say (the log's own words: tests only): per pilot level read rung/pairs:verdict and
+/// the steps run at its tau and 2tau (a level's reused runs counted again); with `whole` (the full solve, whose
+/// stages return no runs) also the scout's steps (every scout line: the chain's climbs too) and the product's last
+/// line's trajectories, all and new.
+fn from_the_log(lines: &[String], summary: &mut Summary, whole: bool) {
+    let word = |line: &str, after: &str| line.split(after).nth(1).and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next()).unwrap_or("").to_string();
+    let (mut read, mut steps, mut scout) = (Vec::new(), 0u64, 0u64);
+    let mut product = None;
+    for line in lines {
+        if line.starts_with("[pilot] rung ") {
+            let verdict = line.split(": ").nth(1).and_then(|r| r.split(';').next()).unwrap_or("?");
+            read.push(format!("r{}/{}:{verdict}", word(line, "rung "), line.split("µs, ").nth(1).and_then(|r| r.split(' ').next()).unwrap_or("?")));
+            steps += word(line, "steps τ ").parse::<u64>().unwrap_or(0) + word(line, "+ 2τ ").parse::<u64>().unwrap_or(0);
+        } else if line.starts_with("[scout] τ ") {
+            scout += word(line, "steps τ ").parse::<u64>().unwrap_or(0) + word(line, "+ 2τ ").parse::<u64>().unwrap_or(0);
+        } else if line.starts_with("[product] ") {
+            product = Some((word(line, "[product] "), word(line, "trajectories (")));
+        }
+    }
+    if !read.is_empty() {
+        summary.count("pilot.levels", read.join(","));
+        summary.count("pilot.level_steps", steps);
+    }
+    if whole {
+        summary.count("scout.steps_tau_and_2tau", scout);
+        if let Some((all, new)) = product {
+            summary.count("product.all", all);
+            summary.count("product.new", new);
+        }
+    }
+}
+
 #[test]
 #[ignore = "a measurement, run by tools/motion_measure.ps1"]
 fn measure() {
@@ -157,7 +220,7 @@ fn measure() {
         let kept = levels.clone();
         let counts = selected.clone();
         motion_core::trace::set_sink(Some(Box::new(move |line| {
-            if line.starts_with("[pilot] rung ") && line.contains(" pairs (") {
+            if (line.starts_with("[pilot] rung ") && line.contains(" pairs (")) || line.starts_with("[scout] τ ") || line.starts_with("[product] ") {
                 kept.lock().unwrap().push(line.to_string());
             }
             if let Some(rest) = line.strip_prefix("[select] counts ") {
@@ -178,8 +241,32 @@ fn measure() {
 
     if upto == "full" {
         let m = Mark::now();
-        // The stages are in the stage log already (`Outbox::stage`).
-        let result = solve(&request, &mut |_| {});
+        // The stages are in the stage log already (`Outbox::stage`); here each stage's wall and process CPU, summed
+        // over its stretches (the model and the selection come back between the others).
+        let mut stages: Vec<(String, f64, f64)> = Vec::new();
+        let mut last: Option<(String, Instant, f64)> = None;
+        let mut close = |last: &mut Option<(String, Instant, f64)>, stages: &mut Vec<(String, f64, f64)>| {
+            if let Some((name, at, cpu)) = last.take() {
+                let (w, c) = (at.elapsed().as_secs_f64(), cpu_seconds() - cpu);
+                match stages.iter_mut().find(|x| x.0 == name) {
+                    Some(x) => {
+                        x.1 += w;
+                        x.2 += c;
+                    }
+                    None => stages.push((name, w, c)),
+                }
+            }
+        };
+        let result = solve(&request, &mut |message| {
+            if let Message::Stage(stage) = message {
+                let name = format!("{stage:?}").split([' ', '{']).next().unwrap_or("").to_lowercase();
+                if last.as_ref().is_none_or(|l| l.0 != name) {
+                    close(&mut last, &mut stages);
+                    last = Some((name, Instant::now(), cpu_seconds()));
+                }
+            }
+        });
+        close(&mut last, &mut stages);
         match result {
             Ok(s) => {
                 summary.count("model.p", format!("{:?}", s.record.slow_set).replace(' ', ""));
@@ -196,11 +283,19 @@ fn measure() {
                     }
                 }
                 summary.count("digest", digest(&s));
+                if let Ok(file) = std::env::var("ZLC_DUMP") {
+                    dump(&s, &request.times_us, &file);
+                }
+                from_the_log(&levels.lock().unwrap(), &mut summary, true);
                 for (stage, ms) in &s.record.stage_times_ms {
                     summary.time(&format!("{stage}.wall_s"), ms / 1e3);
                 }
             }
             Err(e) => summary.count("refused", e.replace(' ', "_")),
+        }
+        for (name, w, c) in &stages {
+            summary.time(&format!("stage.{name}.wall_s"), *w);
+            summary.time(&format!("stage.{name}.cpu_s"), *c);
         }
         m.end(&mut summary, "all");
         summary.time("peak_gb", memory_gb().1);
@@ -272,18 +367,7 @@ fn measure() {
     summary.count("pilot.rung", settled.rung);
     summary.trajectories("pilot", &settled.runs);
     summary.count("pilot.work", format!("{:.4e}", w.0));
-    // Per level read: rung/pairs:verdict, and the steps run at its τ and 2τ (a level's reused runs counted again).
-    let (mut read, mut steps) = (Vec::new(), 0u64);
-    for line in levels.lock().unwrap().iter() {
-        let word = |after: &str| line.split(after).nth(1).and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next()).unwrap_or("?").to_string();
-        let verdict = line.split(": ").nth(1).and_then(|r| r.split(';').next()).unwrap_or("?");
-        read.push(format!("r{}/{}:{verdict}", word("rung "), line.split("µs, ").nth(1).and_then(|r| r.split(' ').next()).unwrap_or("?")));
-        steps += word("steps τ ").parse::<u64>().unwrap_or(0) + word("+ 2τ ").parse::<u64>().unwrap_or(0);
-    }
-    if !read.is_empty() {
-        summary.count("pilot.levels", read.join(","));
-        summary.count("pilot.level_steps", steps);
-    }
+    from_the_log(&levels.lock().unwrap(), &mut summary, false);
     m.end(&mut summary, "pilot");
     if upto == "pilot" {
         finish(summary, outbox);
