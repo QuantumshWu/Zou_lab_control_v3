@@ -1,16 +1,24 @@
-"""One addressing card's configuration: two outputs, each a table of tones and their sequences.
+"""One addressing card's configuration: per output a tone table and a program of gates, and one shape library.
 
-The card (Biaozhang PXIED01GXZ, addressing firmware V2.1.x) plays, on each of its
-two outputs AWG0 (DAC1) and AWG1 (DAC2), a sum of tones.  A tone is a fixed
-frequency (Hz) with an initial amplitude and initial phase, and its own sequence of
-up to 4096 segments, each a target amplitude and a phase change; every segment lasts
-``segment_ticks`` x 4 ns and ``segment_count`` segments are played after a trigger
-(the last one is held).  Every number here is the card's own code, as the vendor's
-CSV table and DLL carry it: amplitude in 1/32767 of 1 Vpp, a segment's phase change
-in 1/4096 of 90 degrees, and the initial phase as a raw code whose full scale the
-vendor does not document (it is shown and kept as a code, never converted).
+The card (Biaozhang PXIED01GXZ, addressing firmware V2.1.x) plays, on each of its two
+outputs AWG0 (DAC1) and AWG1 (DAC2), a sum of tones.  On the card each tone has a fixed
+frequency, an initial amplitude and phase, and a sequence of up to 4096 segments (a
+target amplitude and a phase change each, every segment ``segment_ticks`` x 4 ns).
 
-Everything here is data and its rules; nothing touches a card.
+v3 does not keep those sequences: it keeps what they are made of (SPEC §1.2) --
+
+* the time grid: ``segment_ticks``;
+* the tone table: each tone's frequency, initial amplitude and phase (codes), a label;
+* the shape library (one per card, shared by both outputs): a shape is a few samples of
+  normalised amplitude (0..1) and optionally phase, one every ``sample_ns``;
+* the program: gates in order (a gate plays a shape on some tones, scaled to a peak
+  amplitude, after a gap or with the gate before), and blocks of gates repeated N times.
+
+:func:`~.compile.compile_awg` places the program on the grid; writing, exporting,
+previewing and checking all use that one result.  Every amplitude is the card's code
+(1/32767 of 1 Vpp), a gate's phase is in the sequence's unit (1/4096 of 90 degrees),
+and a tone's initial phase is a raw code whose full scale the vendor does not document.
+Everything here is data; nothing touches a card.
 """
 
 from __future__ import annotations
@@ -18,11 +26,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 import hashlib
 import json
+import math
 from typing import Any, Iterable, Mapping
 
 #: One segment tick: ``awg_sequency_time_set``'s unit (vendor manual: "单位 x4ns").
 TICK_NS = 4
-#: The sum of one output's initial amplitudes may not exceed this (vendor manual).
+#: The sum of one output's amplitudes at any time may not exceed this (vendor manual).
 AMPLITUDE_LIMIT = 32767
 #: Segments one tone's sequence holds (vendor manual: "最大可设置 4096 段").
 SEGMENT_LIMIT = 4096
@@ -58,39 +67,65 @@ def integer(value: object, what: str) -> int:
     raise ValueError(f"{what} must be a whole number, not {value!r}")
 
 
+def fraction(value: object, what: str) -> float:
+    """``value`` as a finite number in 0..1."""
+
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not 0 <= value <= 1:
+        raise ValueError(f"{what} must be a number in 0..1, not {value!r}")
+    return float(value)
+
+
 @dataclass(frozen=True)
 class Tone:
-    """One tone (one row of the vendor's table): the vendor calls it 子波, its index the channel (通道号)."""
+    """One tone of an output: the vendor's 子波, its index the channel (通道号)."""
 
     index: int
     frequency_hz: int = 0
+    #: Amplitude before the trigger (and all the time when no gate plays it), code.
     amplitude: int = 0
-    #: Initial phase, as the card's raw code (full scale not documented by the vendor).
+    #: Initial phase, the card's raw code (full scale not documented by the vendor).
     phase: int = 0
-    #: The sequence, one entry per segment: the vendor's 序列号, 幅度 (target amplitude) and 相位 (phase change);
-    #: empty for a tone that holds its initial amplitude and phase.  The DLL's ra_en (the CSV's 重排使能) is not a
-    #: fact of its own: it is whether the tone has a sequence.
-    sequence_ids: tuple[int, ...] = ()
-    sequence_amplitude: tuple[int, ...] = ()
-    sequence_phase: tuple[int, ...] = ()
-    #: The lattice site (row, column) this tone's waveguide addresses; v3's own, never sent to the card.
-    site: tuple[int, int] | None = None
+    #: What the operator calls it (an atom, a site): v3's own, never sent to the card.
+    label: str = ""
+
+
+@dataclass(frozen=True)
+class Shape:
+    """What a pulse looks like: normalised amplitude samples, optional phase samples, one every ``sample_ns``."""
+
+    name: str
+    samples_amplitude: tuple[float, ...]
+    sample_ns: int
+    #: Phase samples in the sequence's unit (1/4096 of 90 degrees), added to the gate's phase; None: flat.
+    samples_phase: tuple[int, ...] | None = None
+    #: The file it was read from (its name), for the operator.
+    source: str = ""
 
     @property
-    def segments(self) -> int:
-        return len(self.sequence_ids)
+    def duration_ns(self) -> int:
+        return len(self.samples_amplitude) * self.sample_ns
 
-    @property
-    def active(self) -> bool:
-        """It plays at some time: its initial amplitude or one of its segments' is not zero (a tone is off at amplitude 0)."""
 
-        return bool(self.amplitude or any(self.sequence_amplitude))
+@dataclass(frozen=True)
+class Gate:
+    """One shape played on some tones: scaled so its peak is ``scale``, phase-shifted by ``phase``."""
 
-    def card_tuple(self) -> tuple[Any, ...]:
-        """What the card is told of this tone (the site is not)."""
+    tones: tuple[int, ...]
+    shape: str
+    scale: int
+    phase: int = 0
+    #: After the end of the row before (and of those started with it); the first row: after the trigger.
+    gap_ns: int = 0
+    #: Starts when the row before starts (its gap is not used).
+    with_previous: bool = False
 
-        return (self.index, self.frequency_hz, self.amplitude, self.phase,
-                self.sequence_ids, self.sequence_amplitude, self.sequence_phase)
+
+@dataclass(frozen=True)
+class Repeat:
+    """Gates played ``repeat`` times in a row (one level: a block holds gates only)."""
+
+    repeat: int
+    items: tuple[Gate, ...]
 
 
 @dataclass(frozen=True)
@@ -110,55 +145,23 @@ DEFAULT_LAYOUT = CsvLayout()
 
 @dataclass(frozen=True)
 class AwgConfig:
-    """One output: its tones (in the table's own order) and its sequence timing."""
+    """One output: its grid, its tone table (in the table's own order) and its program."""
 
     awg: int
-    rows: tuple[Tone, ...] = ()
+    tones: tuple[Tone, ...] = ()
+    program: tuple[Gate | Repeat, ...] = ()
     #: ``awg_sequency_time_set``: each segment lasts this many 4 ns ticks.
     segment_ticks: int = 1
-    #: Segments played after a trigger (the vendor's Sequency_Num); 0 when no tone has a sequence.
-    segment_count: int = 0
-    #: The CSV the table came from (its file name), for the operator; empty when built here.
+    #: The vendor CSV the table came from (its file name), for the operator; empty when built here.
     source: str = ""
     layout: CsvLayout = DEFAULT_LAYOUT
 
-    def row(self, index: int) -> Tone | None:
-        return next((tone for tone in self.rows if tone.index == index), None)
-
     @property
-    def amplitude_sum(self) -> int:
-        return sum(tone.amplitude for tone in self.rows)
+    def segment_ns(self) -> int:
+        return self.segment_ticks * TICK_NS
 
-    def amplitude_at(self, tone: Tone, segment: int | None) -> int:
-        """``tone``'s amplitude before the trigger (``segment`` None) or while ``segment`` plays.
-
-        A tone without a sequence keeps its initial amplitude (vendor manual §1: the
-        sequence sets amplitude and phase constants per segment; a played sequence holds its last).
-        """
-
-        if segment is None or not tone.segments:
-            return tone.amplitude
-        return tone.sequence_amplitude[min(segment, tone.segments - 1)]
-
-    def amplitude_peak(self) -> tuple[int, int | None]:
-        """The largest sum of all tones' amplitudes at one time, and when: the segment (0-based), or None before the trigger.
-
-        Each tone plays its own waveform, so the output does not clip only while the sum at
-        every segment stays within the limit, not just the initial sum.
-        """
-
-        lengths = [tone.segments for tone in self.rows if tone.segments]
-        played = min(self.segment_count, min(lengths)) if lengths else 0
-        peak, when = sum(self.amplitude_at(tone, None) for tone in self.rows), None
-        for segment in range(played):
-            total = sum(self.amplitude_at(tone, segment) for tone in self.rows)
-            if total > peak:
-                peak, when = total, segment
-        return peak, when
-
-    def card_tuple(self) -> tuple[Any, ...]:
-        rows = tuple(sorted((tone.card_tuple() for tone in self.rows), key=lambda item: item[0]))
-        return (self.awg, rows, self.segment_ticks, self.segment_count)
+    def tone(self, index: int) -> Tone | None:
+        return next((tone for tone in self.tones if tone.index == index), None)
 
 
 def empty_awgs() -> tuple[AwgConfig, AwgConfig]:
@@ -167,9 +170,10 @@ def empty_awgs() -> tuple[AwgConfig, AwgConfig]:
 
 @dataclass(frozen=True)
 class CardConfig:
-    """Both outputs of one card."""
+    """Both outputs of one card and the shapes their programs use."""
 
     awgs: tuple[AwgConfig, AwgConfig] = field(default_factory=empty_awgs)
+    shapes: tuple[Shape, ...] = ()
 
     def awg(self, awg: int) -> AwgConfig:
         return self.awgs[awg_index(awg)]
@@ -177,23 +181,19 @@ class CardConfig:
     def with_awg(self, config: AwgConfig) -> "CardConfig":
         awgs = list(self.awgs)
         awgs[config.awg] = config
-        return CardConfig((awgs[0], awgs[1]))
+        return replace(self, awgs=(awgs[0], awgs[1]))
 
-    def card_digest(self) -> str:
-        """What the card holds when this is written: two configurations with one digest program it alike."""
-
-        return _digest([awg.card_tuple() for awg in self.awgs])
+    def shape(self, name: str) -> Shape | None:
+        return next((shape for shape in self.shapes if shape.name == name), None)
 
     def digest(self) -> str:
-        """The whole saved configuration: the card's part and v3's site map (the run record's identifier)."""
+        """The whole saved configuration (the run record's identifier)."""
 
-        sites = [[(tone.index, tone.site) for tone in sorted(awg.rows, key=lambda tone: tone.index) if tone.site]
-                 for awg in self.awgs]
-        return _digest([self.card_digest(), sites])
+        return digest(config_json(self))
 
 
-def _digest(value: object) -> str:
-    text = json.dumps(value, separators=(",", ":"), ensure_ascii=True, default=list)
+def digest(value: object) -> str:
+    text = json.dumps(value, separators=(",", ":"), ensure_ascii=True, sort_keys=True)
     return hashlib.sha256(text.encode("ascii")).hexdigest()[:16]
 
 
@@ -210,70 +210,101 @@ def tone_mode(mode: str) -> tuple[int, int, str]:
     return TONE_MODES[mode]
 
 
-# ---------------------------------------------------------------- validation
-def awg_issues(config: AwgConfig, channels: int) -> list[str]:
-    """Why ``config`` may not be written to a card with ``channels`` tones per output (empty: it may).
-
-    Refused, never cut down to fit: the operator is told and edits the table.
-    """
-
-    label = AWGS[config.awg]["label"]
-    issues: list[str] = []
-    seen: set[int] = set()
-    for tone in config.rows:
-        name = f"{label} tone {tone.index}"
-        if tone.index in seen:
-            issues.append(f"{name} appears twice")
-        seen.add(tone.index)
-        if not 0 <= tone.index < channels:
-            issues.append(f"{name}: the tone number must be 0..{channels - 1} in this tone mode")
-        if not 0 <= tone.frequency_hz <= INT32_MAX:
-            issues.append(f"{name}: frequency must be 0..{INT32_MAX} Hz")
-        if not 0 <= tone.amplitude <= AMPLITUDE_LIMIT:
-            issues.append(f"{name}: amplitude must be 0..{AMPLITUDE_LIMIT}")
-        if not INT32_MIN <= tone.phase <= INT32_MAX:
-            issues.append(f"{name}: initial phase code is outside a 32-bit integer")
-        lengths = {len(tone.sequence_ids), len(tone.sequence_amplitude), len(tone.sequence_phase)}
-        if len(lengths) != 1:
-            issues.append(f"{name}: its sequence numbers, amplitudes and phases differ in length")
-        if tone.segments > SEGMENT_LIMIT:
-            issues.append(f"{name}: {tone.segments} segments; the card holds at most {SEGMENT_LIMIT}")
-        if any(not 0 <= value <= AMPLITUDE_LIMIT for value in tone.sequence_amplitude):
-            issues.append(f"{name}: a segment amplitude is outside 0..{AMPLITUDE_LIMIT}")
-        if any(not INT32_MIN <= value <= INT32_MAX for value in (*tone.sequence_ids, *tone.sequence_phase)):
-            issues.append(f"{name}: a sequence number or phase change is outside a 32-bit integer")
-    peak, when = config.amplitude_peak()
-    if peak > AMPLITUDE_LIMIT:
-        moment = "before the trigger (initial amplitudes)" if when is None else f"in segment {when}"
-        issues.append(f"{label}: the tones' amplitudes add up to {peak} {moment}, more than {AMPLITUDE_LIMIT}")
-    if not 1 <= config.segment_ticks <= INT32_MAX:
-        issues.append(f"{label}: segment duration must be 1..{INT32_MAX} ticks of {TICK_NS} ns")
-    lengths = [tone.segments for tone in config.rows if tone.segments]
-    if lengths:
-        # The vendor program caps its Sequency_Num at the shortest sequence the table loads.
-        shortest = min(lengths)
-        if not 1 <= config.segment_count <= min(shortest, SEGMENT_LIMIT):
-            issues.append(f"{label}: segments played must be 1..{min(shortest, SEGMENT_LIMIT)} "
-                          f"(the shortest loaded sequence has {shortest})")
-    elif config.segment_count:
-        issues.append(f"{label}: {config.segment_count} segments to play, but no tone has a sequence")
-    return issues
+# ------------------------------------------------------------ program as data
+_GATE_KEYS = ("tones", "shape", "scale", "phase", "gap_ns", "with_previous")
 
 
-def card_issues(config: CardConfig, channels: int) -> list[str]:
-    return [issue for awg in config.awgs for issue in awg_issues(awg, channels)]
+def _known(item: Mapping[str, Any], names: Iterable[str], what: str) -> None:
+    extra = set(item) - set(names)
+    if extra:
+        raise ValueError(f"{what} has unknown fields {sorted(extra)}")
+
+
+def gate_from_json(item: object, what: str) -> Gate:
+    if not isinstance(item, Mapping):
+        raise ValueError(f"{what} must be an object")
+    if "repeat" in item or "items" in item:
+        raise ValueError(f"{what}: a repeat block holds gates only (blocks are not nested)")
+    _known(item, _GATE_KEYS, what)
+    for name in ("tones", "shape", "scale"):
+        if name not in item:
+            raise ValueError(f"{what} needs {name}")
+    tones = item["tones"]
+    if not isinstance(tones, (list, tuple)) or not tones:
+        raise ValueError(f"{what}: tones must be a non-empty list of tone numbers")
+    numbers = tuple(integer(tone, f"{what} tone") for tone in tones)
+    if len(set(numbers)) != len(numbers):
+        raise ValueError(f"{what}: a tone is named twice")
+    if not isinstance(item["shape"], str) or not item["shape"]:
+        raise ValueError(f"{what}: shape must name a shape")
+    with_previous = item.get("with_previous", False)
+    if type(with_previous) is not bool:
+        raise ValueError(f"{what}: with_previous must be true or false")
+    return Gate(numbers, item["shape"], integer(item["scale"], f"{what} scale"), integer(item.get("phase", 0), f"{what} phase"),
+                integer(item.get("gap_ns", 0), f"{what} gap_ns"), with_previous)
+
+
+def program_from_json(items: object) -> tuple[Gate | Repeat, ...]:
+    """A program as the window sends it: gates ``{tones, shape, scale, phase?, gap_ns?, with_previous?}`` and
+    blocks ``{repeat, items: [gate, ...]}``; anything else is refused."""
+
+    if not isinstance(items, (list, tuple)):
+        raise ValueError("a program is a list of gates and repeat blocks")
+    program: list[Gate | Repeat] = []
+    for number, item in enumerate(items):
+        what = f"program row {number + 1}"
+        if isinstance(item, Mapping) and "repeat" in item:
+            _known(item, ("repeat", "items"), what)
+            count = integer(item["repeat"], f"{what} repeat")
+            inner = item.get("items")
+            if not isinstance(inner, (list, tuple)) or not inner:
+                raise ValueError(f"{what}: a repeat block needs its gates")
+            program.append(Repeat(count, tuple(gate_from_json(gate, f"{what}, gate {k + 1}") for k, gate in enumerate(inner))))
+        else:
+            program.append(gate_from_json(item, what))
+    return tuple(program)
+
+
+def gate_json(gate: Gate) -> dict[str, Any]:
+    return {"tones": list(gate.tones), "shape": gate.shape, "scale": gate.scale, "phase": gate.phase,
+            "gap_ns": gate.gap_ns, "with_previous": gate.with_previous}
+
+
+def program_json(program: tuple[Gate | Repeat, ...]) -> list[dict[str, Any]]:
+    return [{"repeat": item.repeat, "items": [gate_json(gate) for gate in item.items]} if isinstance(item, Repeat)
+            else gate_json(item) for item in program]
+
+
+def shape_from_samples(name: object, amplitude: Iterable[object], sample_ns: object, phase: Iterable[object] | None = None,
+                       source: str = "") -> Shape:
+    if not isinstance(name, str) or not name.strip() or name != name.strip():
+        raise ValueError("a shape needs a name with no surrounding space")
+    samples = tuple(fraction(value, f"shape {name!r} amplitude sample") for value in amplitude)
+    if not samples:
+        raise ValueError(f"shape {name!r} has no samples")
+    spacing = integer(sample_ns, f"shape {name!r} sample_ns")
+    if spacing <= 0:
+        raise ValueError(f"shape {name!r}: sample_ns must be positive")
+    phases = None if phase is None else tuple(integer(value, f"shape {name!r} phase sample") for value in phase)
+    if phases is not None and len(phases) != len(samples):
+        raise ValueError(f"shape {name!r}: {len(phases)} phase samples for {len(samples)} amplitude samples")
+    return Shape(name, samples, spacing, phases, str(source))
 
 
 # --------------------------------------------------------------- persistence
 def _tone_json(tone: Tone) -> dict[str, Any]:
-    # Deviations only: a tone without a sequence or a site says nothing of them.
-    item: dict[str, Any] = {"index": tone.index, "frequency_hz": tone.frequency_hz,
-                            "amplitude": tone.amplitude, "phase": tone.phase}
-    if tone.segments:
-        item["sequence"] = {"ids": list(tone.sequence_ids), "amplitude": list(tone.sequence_amplitude),
-                            "phase": list(tone.sequence_phase)}
-    if tone.site is not None:
-        item["site"] = list(tone.site)
+    item: dict[str, Any] = {"index": tone.index, "frequency_hz": tone.frequency_hz, "amplitude": tone.amplitude, "phase": tone.phase}
+    if tone.label:
+        item["label"] = tone.label
+    return item
+
+
+def _shape_json(shape: Shape) -> dict[str, Any]:
+    item: dict[str, Any] = {"name": shape.name, "sample_ns": shape.sample_ns, "samples_amplitude": list(shape.samples_amplitude)}
+    if shape.samples_phase is not None:
+        item["samples_phase"] = list(shape.samples_phase)
+    if shape.source:
+        item["source"] = shape.source
     return item
 
 
@@ -283,31 +314,19 @@ def _layout_json(layout: CsvLayout) -> dict[str, Any]:
 
 
 def config_json(config: CardConfig) -> dict[str, Any]:
-    """The saved form: a readable JSON document."""
+    """The saved form: one self-contained JSON document (shapes included); defaults are left out."""
 
     awgs = []
     for awg in config.awgs:
-        item: dict[str, Any] = {"awg": awg.awg, "segment_ticks": awg.segment_ticks, "segment_count": awg.segment_count,
-                                "rows": [_tone_json(tone) for tone in awg.rows]}
+        item: dict[str, Any] = {"awg": awg.awg, "segment_ticks": awg.segment_ticks,
+                                "tones": [_tone_json(tone) for tone in awg.tones], "program": program_json(awg.program)}
         if awg.source:
             item["source"] = awg.source
         layout = _layout_json(awg.layout)
         if layout:
             item["csv_layout"] = layout
         awgs.append(item)
-    return {"format": FORMAT, "version": VERSION, "awgs": awgs}
-
-
-def _ints(values: object, what: str) -> tuple[int, ...]:
-    if not isinstance(values, list):
-        raise ValueError(f"{what} must be a list")
-    return tuple(integer(value, what) for value in values)
-
-
-def _known(item: Mapping[str, Any], names: Iterable[str], what: str) -> None:
-    extra = set(item) - set(names)
-    if extra:
-        raise ValueError(f"{what} has unknown fields {sorted(extra)}")
+    return {"format": FORMAT, "version": VERSION, "shapes": [_shape_json(shape) for shape in config.shapes], "awgs": awgs}
 
 
 def config_from_json(document: object) -> CardConfig:
@@ -315,7 +334,14 @@ def config_from_json(document: object) -> CardConfig:
 
     if not isinstance(document, dict) or document.get("format") != FORMAT or document.get("version") != VERSION:
         raise ValueError(f"not a {FORMAT} version {VERSION} document")
-    _known(document, ("format", "version", "awgs"), "the configuration")
+    _known(document, ("format", "version", "shapes", "awgs"), "the configuration")
+    shapes = []
+    for item in document.get("shapes", []):
+        if not isinstance(item, dict):
+            raise ValueError("a shape must be an object")
+        _known(item, ("name", "sample_ns", "samples_amplitude", "samples_phase", "source"), "a shape")
+        shapes.append(shape_from_samples(item.get("name"), item.get("samples_amplitude", []), item.get("sample_ns"),
+                                         item.get("samples_phase"), str(item.get("source", ""))))
     items = document.get("awgs")
     if not isinstance(items, list) or len(items) != 2:
         raise ValueError("the configuration must hold both outputs")
@@ -323,35 +349,25 @@ def config_from_json(document: object) -> CardConfig:
     for number, item in enumerate(items):
         if not isinstance(item, dict) or item.get("awg") != number:
             raise ValueError(f"output {number} is missing or out of order")
-        _known(item, ("awg", "segment_ticks", "segment_count", "rows", "source", "csv_layout"), f"AWG{number}")
-        rows = []
-        for row in item.get("rows", []):
+        _known(item, ("awg", "segment_ticks", "tones", "program", "source", "csv_layout"), f"AWG{number}")
+        tones = []
+        for row in item.get("tones", []):
             if not isinstance(row, dict):
-                raise ValueError(f"AWG{number} has a row that is not an object")
-            _known(row, ("index", "frequency_hz", "amplitude", "phase", "sequence", "site"), f"AWG{number} row")
-            sequence = row.get("sequence", {"ids": [], "amplitude": [], "phase": []})
-            if not isinstance(sequence, dict):
-                raise ValueError(f"AWG{number} row sequence must be an object")
-            _known(sequence, ("ids", "amplitude", "phase"), f"AWG{number} row sequence")
-            site = row.get("site")
-            if site is not None:
-                site = _ints(site, "site")
-                if len(site) != 2:
-                    raise ValueError("a site is (row, column)")
-            rows.append(Tone(integer(row["index"], "index"), integer(row["frequency_hz"], "frequency_hz"),
-                             integer(row["amplitude"], "amplitude"), integer(row["phase"], "phase"),
-                             _ints(sequence.get("ids", []), "sequence ids"), _ints(sequence.get("amplitude", []), "sequence amplitude"),
-                             _ints(sequence.get("phase", []), "sequence phase"), None if site is None else (site[0], site[1])))
+                raise ValueError(f"AWG{number} has a tone that is not an object")
+            _known(row, ("index", "frequency_hz", "amplitude", "phase", "label"), f"AWG{number} tone")
+            tones.append(Tone(integer(row["index"], "index"), integer(row["frequency_hz"], "frequency_hz"),
+                              integer(row["amplitude"], "amplitude"), integer(row["phase"], "phase"), str(row.get("label", ""))))
         layout_items = item.get("csv_layout", {})
         if not isinstance(layout_items, dict):
             raise ValueError("csv_layout must be an object")
         _known(layout_items, ("bom", "newline", "final_newline", "header", "pad_to"), "csv_layout")
-        layout = replace(DEFAULT_LAYOUT, **layout_items)
-        awgs.append(AwgConfig(number, tuple(rows), integer(item["segment_ticks"], "segment_ticks"),
-                              integer(item["segment_count"], "segment_count"), str(item.get("source", "")), layout))
-    return CardConfig((awgs[0], awgs[1]))
+        awgs.append(AwgConfig(number, tuple(tones), program_from_json(item.get("program", [])),
+                              integer(item["segment_ticks"], "segment_ticks"), str(item.get("source", "")),
+                              replace(DEFAULT_LAYOUT, **layout_items)))
+    return CardConfig((awgs[0], awgs[1]), tuple(shapes))
 
 
-__all__ = ["AMPLITUDE_LIMIT", "AWGS", "AwgConfig", "BOTH_TRIGGER_INPUT", "CardConfig", "CsvLayout", "DEFAULT_LAYOUT",
-           "SEGMENT_LIMIT", "TICK_NS", "TONE_MODES", "Tone", "awg_index", "awg_issues", "card_issues", "config_from_json",
-           "config_json", "integer", "tone_mode"]
+__all__ = ["AMPLITUDE_LIMIT", "AWGS", "AwgConfig", "BOTH_TRIGGER_INPUT", "CardConfig", "CsvLayout", "DEFAULT_LAYOUT", "Gate",
+           "INT32_MAX", "INT32_MIN", "Repeat", "SEGMENT_LIMIT", "Shape", "TICK_NS", "TONE_MODES", "Tone", "awg_index",
+           "config_from_json", "config_json", "digest", "fraction", "gate_json", "integer", "program_from_json", "program_json",
+           "shape_from_samples", "tone_mode"]

@@ -35,7 +35,8 @@ import time
 from typing import Any, Callable
 
 from .backend import AddressingCardError, PxieBackend, card_bus, card_id_text, checked
-from .config import AWGS, CardConfig, TICK_NS, card_issues, tone_mode
+from .compile import CompiledAwg, compile_awg
+from .config import AWGS, CardConfig, tone_mode
 
 _LOG = logging.getLogger("zlc_atom.devices.addressing")
 
@@ -49,6 +50,8 @@ AMP_MODE_GAIN, A_SHIFT = 0, 0
 
 #: What only the hardware can say: shown in the editor and the device's documentation until confirmed.
 HARDWARE_CHECKS = (
+    "How the card takes a segment's phase value: v3 sends each segment's change from the segment before "
+    "(the vendor's words 'phase change', taken literally; compile.card_phase_changes), not the phase itself.",
     "That awg_sequency_num_set(N - 1) plays N segments: the DLL description calls its value the number of "
     "segments to play, but the vendor program passes its segment count minus one; v3 passes N - 1.",
     "Whether an output needs Write to card again after a sequence has played before it answers its next "
@@ -87,8 +90,9 @@ class AddressingCard:
         self._wait = wait
         self._lock = threading.RLock()
         self.opened = False
-        #: The configuration last written to the card in full (None: none, or All off since).
-        self.on_card: CardConfig | None = None
+        #: Each output's compiled digest as last written in full (None: none, or All off since).
+        self.on_card: tuple[str, str] | None = None
+        self._saved_card: tuple[str, str] | None = None
         #: The configuration a successful Write made the device's own.
         self.saved: CardConfig | None = None
         #: Per output: its sequence is loaded and waits for a trigger.
@@ -180,45 +184,49 @@ class AddressingCard:
             raise RuntimeError(f"addressing card {self.card_text} is not open")
 
     # ---------------------------------------------------------------- write
+    def compile(self, config: CardConfig) -> tuple[CompiledAwg, CompiledAwg]:
+        """Both outputs of ``config`` on their grids, for this card's tone mode (the one compiler)."""
+
+        return tuple(compile_awg(awg, config.shapes, self.channels) for awg in config.awgs)  # type: ignore[return-value]
+
     def write(self, config: CardConfig) -> None:
         """Program both outputs with ``config`` and leave each waiting for its trigger; it becomes the saved one.
 
-        Refused, with every reason, when the table cannot be written as it stands.
+        Refused, with every reason, when it does not compile.
         """
 
-        issues = card_issues(config, self.channels)
+        compiled = self.compile(config)
+        issues = [issue for awg in compiled for issue in awg.issues]
         if issues:
             raise ValueError("not written: " + "; ".join(issues))
         with self._lock:
             self._require_open()
             self.on_card, self.armed = None, [False, False]
             self.safe = False
-            for awg in config.awgs:
+            for awg in compiled:
                 self._program(awg)
-            self.on_card, self.saved = config, config
-            self.armed = [awg.segment_count > 0 for awg in config.awgs]
-            _LOG.info("WRITTEN card=%s digest=%s awg0=%d tones/%d segments awg1=%d tones/%d segments device=%s",
-                      self.card_text, config.digest(), len(config.awgs[0].rows), config.awgs[0].segment_count,
-                      len(config.awgs[1].rows), config.awgs[1].segment_count, self.identity)
+            self.on_card = tuple(awg.card_digest() for awg in compiled)
+            self.saved, self._saved_card = config, self.on_card
+            self.armed = [bool(awg.sequences) for awg in compiled]
+            _LOG.info("WRITTEN card=%s digest=%s awg0=%d segments awg1=%d segments device=%s", self.card_text,
+                      config.digest(), compiled[0].segment_count, compiled[1].segment_count, self.identity)
 
-    def _program(self, awg) -> None:
+    def _program(self, awg: CompiledAwg) -> None:
         number = awg.awg
         self._call("ra_stop", number)
         self._call("awg_rst", number)
-        tones = {tone.index: tone for tone in awg.rows}
+        tones = {tone.index: tone for tone in awg.tones}
         for channel in range(self.channels):
             tone = tones.get(channel)
             self._call("ssb_param_set", number, channel, *((tone.frequency_hz, tone.amplitude, tone.phase) if tone else (0, 0, 0)))
         self._call("ssb_param_init", number)
         self._call("ssb_run", number)
         for channel in range(self.channels):
-            tone = tones.get(channel)
-            if tone is None:
-                self._call("ra_param_set", number, channel, 0, 0, (), (), ())
-            else:
-                self._call("ra_param_set", number, channel, 1 if tone.segments else 0, tone.segments, tone.sequence_ids,
-                           tone.sequence_amplitude, tone.sequence_phase)
-        if awg.segment_count:
+            amplitudes, phases = awg.sequences.get(channel, ((), ()))
+            count = len(amplitudes)
+            # ra_en is whether the tone has a sequence; sequency_id numbers its segments 0..n-1.
+            self._call("ra_param_set", number, channel, 1 if count else 0, count, tuple(range(count)), amplitudes, phases)
+        if awg.sequences:
             # The segments played minus one: what the vendor program passes (its IL subtracts 1 from
             # Sequency_Num), where the DLL description says only "the number of segments to play".
             self._call("awg_sequency_num_set", number, awg.segment_count - 1)
@@ -275,7 +283,7 @@ class AddressingCard:
     def holds_saved(self) -> bool:
         """The card holds the saved configuration as written (not switched off since)."""
 
-        return self.saved is not None and self.on_card is not None and self.on_card.card_digest() == self.saved.card_digest()
+        return self.saved is not None and self.on_card is not None and self.on_card == self._saved_card
 
     def board(self) -> dict[str, Any]:
         return {"card_id": self.card_text, "bus": self.bus, "opened": self.opened, "clock_mode": self.clock_mode,

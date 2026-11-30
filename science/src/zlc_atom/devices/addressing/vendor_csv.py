@@ -1,31 +1,49 @@
-"""The vendor's CSV table (the lab's existing waveforms), read and written without loss.
+"""The vendor's CSV table (the lab's existing waveforms): read into a configuration, written from a compiled one.
 
 One line per tone after a header line the vendor program skips:
 ``重排使能,通道号,频率,幅度,初始相位,组数,`` then, per segment, ``序列号,幅度,相位``
 (vendor manual §3.3).  A tone without a sequence leaves 组数 empty.  Segment
-duration and the number of segments played are not in the file (the vendor program
-sets them on its own panel).
+duration and the number of segments played are not in the file.
 
-The first column, 重排使能, is the DLL's ra_en ("允许重排", DLL description #13), which
-is not a fact of its own here: a tone plays a sequence exactly when it has one.  A
-row that carries segments under 重排使能 0 is a sequence the card would not play: it
-is not loaded, and the import says so for that row; a row with 重排使能 1 and no
-segments is said too (it is written back as 0).
+Importing does not take a second path (SPEC §1.2): the table becomes the output's
+tone table, one shape per tone with a sequence (``<file>#<tone>``, amplitude
+normalised to the row's peak, a sample per segment of the duration the operator
+names) and one gate per such tone at t = 0 (scale = the row's peak).  Exporting
+writes the compiled result.  The first column, 重排使能, is the DLL's ra_en (#13
+"允许重排"): a tone has a sequence exactly when a gate plays it, so it is written as
+whether the tone has one, and a row that carries segments under 重排使能 0 is a
+sequence the card would not play: it is not loaded, and the import says so.
 
-Files come UTF-8 with a BOM and CRLF lines, either with each line as long as its
-own cells or, once a spreadsheet has saved them, every line padded with empty cells
-to the longest; the layout read is kept (:class:`~.config.CsvLayout`) so a table
-read and written again is the same bytes.
+Files come UTF-8 with a BOM and CRLF lines, either with each line as long as its own
+cells or, once a spreadsheet has saved them, every line padded with empty cells to the
+longest; the layout read is kept (:class:`~.config.CsvLayout`), so a table imported and
+exported unchanged is the same bytes.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import re
 
-from .config import CsvLayout, Tone
+from .compile import CompiledAwg, phases_from_card
+from .config import TICK_NS, AwgConfig, CsvLayout, Gate, Shape, Tone, shape_from_samples
 
 _BOM = "﻿"
 _INTEGER = re.compile(r"-?\d+")
+
+
+@dataclass(frozen=True)
+class VendorRow:
+    """One line of the table as written."""
+
+    enabled: int
+    index: int
+    frequency_hz: int
+    amplitude: int
+    phase: int
+    ids: tuple[int, ...] = ()
+    amplitudes: tuple[int, ...] = ()
+    phases: tuple[int, ...] = ()
 
 
 def _cell(cells: list[str], column: int, line: int, what: str) -> int:
@@ -35,8 +53,17 @@ def _cell(cells: list[str], column: int, line: int, what: str) -> int:
     return int(cells[column])
 
 
-def parse_csv(data: bytes) -> tuple[tuple[Tone, ...], CsvLayout, dict[int, str]]:
-    """The tones of one vendor table, how the file was laid out, and what was not taken from a row as written (tone -> why)."""
+def _trailing_blanks(cells: list[str]) -> int:
+    count = 0
+    for cell in reversed(cells[1:]):
+        if cell != "":
+            break
+        count += 1
+    return count
+
+
+def parse_csv(data: bytes) -> tuple[tuple[VendorRow, ...], CsvLayout]:
+    """The rows of one vendor table as written, and how the file was laid out."""
 
     try:
         text = data.decode("utf-8")
@@ -57,8 +84,7 @@ def parse_csv(data: bytes) -> tuple[tuple[Tone, ...], CsvLayout, dict[int, str]]
         raise ValueError("the first line is data, but the vendor program skips the first line as the header")
     widths = [len(header_cells)]
     natural = [len(header_cells) - _trailing_blanks(header_cells)]
-    rows: list[Tone] = []
-    notes: dict[int, str] = {}
+    rows: list[VendorRow] = []
     seen: set[int] = set()
     for number, line in enumerate(lines[1:], start=2):
         if not line.strip(","):
@@ -82,36 +108,22 @@ def parse_csv(data: bytes) -> tuple[tuple[Tone, ...], CsvLayout, dict[int, str]]
             raise ValueError(f"line {number}: cells after its {count} segments must be empty")
         widths.append(len(cells))
         natural.append(used)
-        if count and not enabled:
-            notes[index] = (f"line {number}: 重排使能 is 0, so its {count} segments were not loaded "
-                            "(the card does not play a sequence that is not enabled)")
-            values = []
-        elif enabled and not count:
-            notes[index] = f"line {number}: 重排使能 is 1 but the row has no segments; it is written back as 0"
-        rows.append(Tone(index, frequency, amplitude, phase, tuple(values[0::3]), tuple(values[1::3]), tuple(values[2::3])))
+        rows.append(VendorRow(enabled, index, frequency, amplitude, phase,
+                              tuple(values[0::3]), tuple(values[1::3]), tuple(values[2::3])))
     width = max(widths)
     padded = all(item == width for item in widths) and width > min(natural)
     header = ",".join(header_cells[:natural[0]]) if padded else lines[0]
-    return tuple(rows), CsvLayout(bom, newline, final_newline, header, width if padded else None), notes
+    return tuple(rows), CsvLayout(bom, newline, final_newline, header, width if padded else None)
 
 
-def _trailing_blanks(cells: list[str]) -> int:
-    count = 0
-    for cell in reversed(cells[1:]):
-        if cell != "":
-            break
-        count += 1
-    return count
-
-
-def format_csv(rows: tuple[Tone, ...], layout: CsvLayout) -> bytes:
+def format_csv(rows: tuple[VendorRow, ...], layout: CsvLayout) -> bytes:
     """One vendor table, laid out as ``layout`` says (the vendor's own layout by default)."""
 
     lines = [layout.header.split(",")]
-    for tone in rows:
-        cells = ["1" if tone.segments else "0", str(tone.index), str(tone.frequency_hz), str(tone.amplitude), str(tone.phase),
-                 str(tone.segments) if tone.segments else ""]
-        for item in zip(tone.sequence_ids, tone.sequence_amplitude, tone.sequence_phase):
+    for row in rows:
+        cells = [str(row.enabled), str(row.index), str(row.frequency_hz), str(row.amplitude), str(row.phase),
+                 str(len(row.ids)) if row.ids else ""]
+        for item in zip(row.ids, row.amplitudes, row.phases):
             cells.extend(str(value) for value in item)
         lines.append(cells)
     if layout.pad_to is not None:
@@ -123,4 +135,61 @@ def format_csv(rows: tuple[Tone, ...], layout: CsvLayout) -> bytes:
     return ((_BOM if layout.bom else "") + text).encode("utf-8")
 
 
-__all__ = ["format_csv", "parse_csv"]
+def import_table(data: bytes, awg: int, file_name: str, segment_ns: int) -> tuple[AwgConfig, tuple[Shape, ...], dict[int, str]]:
+    """A vendor table as one output's configuration: its tones, the shapes it brings, one gate each at t = 0.
+
+    Also answers what was not taken from a row as written (tone -> why).
+    """
+
+    if segment_ns <= 0 or segment_ns % TICK_NS:
+        raise ValueError(f"the segment duration must be a positive multiple of {TICK_NS} ns, not {segment_ns} ns")
+    rows, layout = parse_csv(data)
+    notes: dict[int, str] = {}
+    shapes: list[Shape] = []
+    program: list[Gate] = []
+    lengths = sorted({len(row.ids) for row in rows if row.ids and row.enabled})
+    for row in rows:
+        segments = len(row.ids)
+        if segments and not row.enabled:
+            notes[row.index] = (f"重排使能 is 0, so its {segments} segments were not loaded "
+                                "(the card does not play a sequence that is not enabled)")
+            continue
+        if row.enabled and not segments:
+            notes[row.index] = "重排使能 is 1 but the row has no segments: it is written back as 0"
+            continue
+        if not segments:
+            continue
+        said = []
+        if row.ids != tuple(range(segments)):
+            said.append(f"its 序列号 are not 0..{segments - 1}: they are written back as 0..{segments - 1}")
+        if segments < lengths[-1]:
+            said.append(f"its {segments} segments are fewer than the table's longest ({lengths[-1]}): "
+                        "it plays amplitude 0 after them")
+        if said:
+            notes[row.index] = "; ".join(said)
+        if any(value < 0 for value in row.amplitudes):
+            raise ValueError(f"tone {row.index}: a segment amplitude is negative")
+        peak = max(row.amplitudes)
+        phases = phases_from_card(row.phases)
+        name = f"{file_name}#{row.index}"
+        shapes.append(shape_from_samples(name, (value / peak if peak else 0.0 for value in row.amplitudes), segment_ns,
+                                         phases if any(phases) else None, file_name))
+        program.append(Gate((row.index,), name, peak, 0, 0, bool(program)))
+    tones = tuple(Tone(row.index, row.frequency_hz, row.amplitude, row.phase) for row in rows)
+    return AwgConfig(awg, tones, tuple(program), segment_ns // TICK_NS, file_name, layout), tuple(shapes), notes
+
+
+def export_table(compiled: CompiledAwg, layout: CsvLayout) -> bytes:
+    """The compiled output as the vendor's table (重排使能 = whether the tone has a sequence)."""
+
+    if not compiled.ok:
+        raise ValueError("not exported: " + "; ".join(compiled.issues))
+    rows = []
+    for tone in compiled.tones:
+        amplitudes, phases = compiled.sequences.get(tone.index, ((), ()))
+        rows.append(VendorRow(1 if amplitudes else 0, tone.index, tone.frequency_hz, tone.amplitude, tone.phase,
+                              tuple(range(len(amplitudes))), amplitudes, phases))
+    return format_csv(tuple(rows), layout)
+
+
+__all__ = ["VendorRow", "export_table", "format_csv", "import_table", "parse_csv"]

@@ -1,0 +1,265 @@
+"""The one compiler: an output's program placed on its segment grid.
+
+Writing to the card, exporting the vendor CSV, the editor's preview and its checks all
+read :func:`compile_awg`'s result; nothing else turns a program into segments (SPEC §1.2).
+
+Rules:
+
+* no interpolation: a shape's ``sample_ns`` and every ``gap_ns`` must be whole multiples
+  of the segment duration; each sample is held for ``sample_ns / segment_ns`` segments;
+* a gate's segment amplitude is ``round(scale x sample)``; outside its gates a gated tone
+  plays amplitude 0, and before the trigger every tone plays its initial amplitude; a tone
+  no gate plays keeps its initial amplitude and gets no sequence (ra_en 0);
+* two gates on one tone that overlap in time are refused, never added;
+* at most 4096 segments; at every segment (and before the trigger) the tones'
+  amplitudes add up to at most 32767; every reason is listed, none is cut to fit;
+* the phase a gate asks for becomes the card's per-segment value in one place,
+  :func:`card_phase_changes` (and back, :func:`phases_from_card`).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+from typing import Any, Mapping, Sequence
+
+import numpy as np
+
+from .config import (AMPLITUDE_LIMIT, AWGS, INT32_MAX, INT32_MIN, SEGMENT_LIMIT, TICK_NS, AwgConfig, Gate, Repeat, Shape,
+                     Tone, digest)
+
+
+# --------------------------------------------------------------------- phase
+def card_phase_changes(targets: Sequence[int]) -> tuple[int, ...]:
+    """The card's per-segment phase values for the phases a tone should have at each segment.
+
+    The vendor calls the value "the phase change" of a segment (DLL #13 ``delta_phase``,
+    manual §3.3 "相位变化", unit 1/4096 of 90 degrees); taken literally, each segment's
+    value is its change from the segment before, the first one's from the phase before
+    the trigger (0 here).  Whether the card adds it up or takes it as the phase itself is
+    unconfirmed (hardware_checks); this function and :func:`phases_from_card` are the only
+    places that say how.
+    """
+
+    changes, before = [], 0
+    for target in targets:
+        changes.append(int(target) - before)
+        before = int(target)
+    return tuple(changes)
+
+
+def phases_from_card(changes: Sequence[int]) -> tuple[int, ...]:
+    """The inverse of :func:`card_phase_changes`: the phases a table of per-segment changes plays."""
+
+    return tuple(int(value) for value in np.cumsum(np.asarray(changes, dtype=np.int64)))
+
+
+def _rounded(value: float) -> int:
+    return int(math.floor(value + 0.5))
+
+
+# ------------------------------------------------------------------ results
+@dataclass(frozen=True)
+class Span:
+    """Where one gate plays one tone."""
+
+    tone: int
+    start_ns: int
+    end_ns: int
+    shape: str
+    scale: int
+    phase: int
+    #: The program row: (row,) for a gate, (row, gate) inside a repeat block.
+    item_path: tuple[int, ...]
+    #: The repeat (0-based) inside a block; None outside one.
+    iteration: int | None = None
+
+    def json(self) -> dict[str, Any]:
+        item: dict[str, Any] = {"start_ns": self.start_ns, "end_ns": self.end_ns, "shape": self.shape, "scale": self.scale,
+                                "phase": self.phase, "item_path": list(self.item_path)}
+        if self.iteration is not None:
+            item["iteration"] = self.iteration
+        return item
+
+
+@dataclass(frozen=True)
+class CompiledAwg:
+    """One output as the card is told it: the tone table and, per gated tone, its segments."""
+
+    awg: int
+    tones: tuple[Tone, ...]
+    segment_ticks: int
+    #: Segments played after the trigger (every gated tone's sequence is this long).
+    segment_count: int
+    #: tone -> (segment amplitudes, card phase values); only tones a gate plays.
+    sequences: dict[int, tuple[tuple[int, ...], tuple[int, ...]]]
+    spans: tuple[Span, ...]
+    issues: tuple[str, ...]
+    peak_sum: int
+    #: The segment the peak sum is reached in (0-based); None: before the trigger.
+    peak_segment: int | None
+
+    @property
+    def ok(self) -> bool:
+        return not self.issues
+
+    @property
+    def segment_ns(self) -> int:
+        return self.segment_ticks * TICK_NS
+
+    @property
+    def duration_ns(self) -> int:
+        return self.segment_count * self.segment_ns
+
+    def card_digest(self) -> str:
+        """What the card holds once this is written: two results with one digest program it alike."""
+
+        return digest({"awg": self.awg, "ticks": self.segment_ticks, "count": self.segment_count,
+                       "tones": sorted([tone.index, tone.frequency_hz, tone.amplitude, tone.phase] for tone in self.tones),
+                       "sequences": {str(index): [list(amps), list(phases)] for index, (amps, phases) in sorted(self.sequences.items())}})
+
+    def summary(self) -> dict[str, Any]:
+        return {"ok": self.ok, "issues": list(self.issues), "duration_ns": self.duration_ns, "segments_used": self.segment_count,
+                "segments_limit": SEGMENT_LIMIT, "peak_sum": self.peak_sum, "peak_segment": self.peak_segment,
+                "resolution_ns": self.segment_ns}
+
+    def lanes(self) -> list[dict[str, Any]]:
+        """Per tone of the table, where gates play it (the editor's swim lanes)."""
+
+        return [{"tone": tone.index, "spans": [span.json() for span in self.spans if span.tone == tone.index]}
+                for tone in self.tones]
+
+
+def _row(path: tuple[int, ...], iteration: int | None) -> str:
+    if len(path) == 1:
+        return f"row {path[0] + 1}"
+    return f"row {path[0] + 1}, gate {path[1] + 1}" + ("" if iteration is None else f" (repeat {iteration + 1})")
+
+
+# ------------------------------------------------------------------ compile
+def compile_awg(config: AwgConfig, shapes: Mapping[str, Shape] | Sequence[Shape], channels: int) -> CompiledAwg:
+    """``config``'s program on its grid, with every reason it cannot be written."""
+
+    library = shapes if isinstance(shapes, Mapping) else {shape.name: shape for shape in shapes}
+    label = AWGS[config.awg]["label"]
+    issues: list[str] = []
+    table: dict[int, Tone] = {}
+    for tone in config.tones:
+        name = f"{label} tone {tone.index}"
+        if tone.index in table:
+            issues.append(f"{name} appears twice in the table")
+        table[tone.index] = tone
+        if not 0 <= tone.index < channels:
+            issues.append(f"{name}: the tone number must be 0..{channels - 1} in this tone mode")
+        if not 0 <= tone.frequency_hz <= INT32_MAX:
+            issues.append(f"{name}: frequency must be 0..{INT32_MAX} Hz")
+        if not 0 <= tone.amplitude <= AMPLITUDE_LIMIT:
+            issues.append(f"{name}: initial amplitude must be 0..{AMPLITUDE_LIMIT}")
+        if not INT32_MIN <= tone.phase <= INT32_MAX:
+            issues.append(f"{name}: initial phase code is outside a 32-bit integer")
+    grid = config.segment_ticks * TICK_NS
+    if not 1 <= config.segment_ticks <= INT32_MAX:
+        issues.append(f"{label}: segment duration must be 1..{INT32_MAX} ticks of {TICK_NS} ns")
+        grid = TICK_NS
+    aligned = True
+    spans: list[Span] = []
+    state = {"last_start": 0, "group_end": 0, "first": True}
+
+    def place(gate: Gate, path: tuple[int, ...], iteration: int | None) -> None:
+        nonlocal aligned
+        where = f"{label} {_row(path, iteration)}"
+        shape = library.get(gate.shape)
+        if shape is None:
+            issues.append(f"{where}: no shape named {gate.shape!r}")
+            duration = 0
+        else:
+            duration = shape.duration_ns
+            if shape.sample_ns % grid:
+                aligned = False
+                issues.append(f"{where}: shape {shape.name!r} has a sample every {shape.sample_ns} ns, not a whole number "
+                              f"of {grid} ns segments")
+        if gate.gap_ns < 0 or gate.gap_ns % grid:
+            aligned = False
+            issues.append(f"{where}: its gap of {gate.gap_ns} ns is not a whole number of {grid} ns segments")
+        if not 0 <= gate.scale <= AMPLITUDE_LIMIT:
+            issues.append(f"{where}: scale must be 0..{AMPLITUDE_LIMIT}")
+        if not INT32_MIN <= gate.phase <= INT32_MAX:
+            issues.append(f"{where}: phase is outside a 32-bit integer")
+        missing = [tone for tone in gate.tones if tone not in table]
+        if missing:
+            issues.append(f"{where}: tone {', '.join(map(str, missing))} is not in the table")
+        if gate.with_previous and not state["first"]:
+            start = state["last_start"]
+            state["group_end"] = max(state["group_end"], start + duration)
+        else:
+            start = 0 if gate.with_previous else state["group_end"] + gate.gap_ns
+            state["group_end"] = start + duration
+        state["last_start"], state["first"] = start, False
+        spans.extend(Span(tone, start, start + duration, gate.shape, gate.scale, gate.phase, path, iteration) for tone in gate.tones)
+
+    for row, item in enumerate(config.program):
+        if isinstance(item, Repeat):
+            if item.repeat < 1:
+                issues.append(f"{label} row {row + 1}: a block repeats at least once")
+            if item.items and item.items[0].with_previous:
+                issues.append(f"{label} row {row + 1}: a block's first gate cannot start with the row before the block")
+            for iteration in range(max(item.repeat, 0)):
+                for number, gate in enumerate(item.items):
+                    if number == 0 and gate.with_previous:
+                        gate = Gate(gate.tones, gate.shape, gate.scale, gate.phase, gate.gap_ns, False)
+                    place(gate, (row, number), iteration)
+        else:
+            place(item, (row,), None)
+
+    by_tone: dict[int, list[Span]] = {}
+    for span in spans:
+        by_tone.setdefault(span.tone, []).append(span)
+    for tone, items in sorted(by_tone.items()):
+        items.sort(key=lambda span: (span.start_ns, span.end_ns))
+        for before, after in zip(items, items[1:]):
+            if after.start_ns < before.end_ns:
+                issues.append(f"{label} tone {tone}: {_row(after.item_path, after.iteration)} starts at {after.start_ns} ns, "
+                              f"before {_row(before.item_path, before.iteration)} ends at {before.end_ns} ns")
+
+    initial = sum(tone.amplitude for tone in config.tones)
+    end_ns = max((span.end_ns for span in spans), default=0)
+    count = -(-end_ns // grid)
+    sequences: dict[int, tuple[tuple[int, ...], tuple[int, ...]]] = {}
+    peak, peak_segment = initial, None
+    if count > SEGMENT_LIMIT:
+        issues.append(f"{label}: the program lasts {count} segments of {grid} ns ({end_ns} ns); the card plays at most {SEGMENT_LIMIT}")
+    elif aligned and count:
+        steady = sum(tone.amplitude for tone in config.tones if tone.index not in by_tone)
+        total = np.full(count, steady, dtype=np.int64)
+        for tone, items in sorted(by_tone.items()):
+            if tone not in table:
+                continue
+            amplitude = np.zeros(count, dtype=np.int64)
+            phase = np.zeros(count, dtype=np.int64)
+            for span in items:
+                shape = library.get(span.shape)
+                if shape is None:
+                    continue
+                first, last = span.start_ns // grid, span.end_ns // grid
+                samples = (np.arange(last - first) * grid) // shape.sample_ns
+                amplitude[first:last] = [_rounded(span.scale * shape.samples_amplitude[k]) for k in samples]
+                phase[first:last] = span.phase + (np.asarray(shape.samples_phase, dtype=np.int64)[samples]
+                                                  if shape.samples_phase is not None else 0)
+            changes = card_phase_changes(phase.tolist())
+            if any(not INT32_MIN <= value <= INT32_MAX for value in changes):
+                issues.append(f"{label} tone {tone}: a segment's phase change is outside a 32-bit integer")
+            sequences[tone] = (tuple(int(value) for value in amplitude), changes)
+            total += amplitude
+        segment = int(np.argmax(total))
+        if int(total[segment]) > peak:
+            peak, peak_segment = int(total[segment]), segment
+    if peak > AMPLITUDE_LIMIT:
+        moment = "before the trigger (initial amplitudes)" if peak_segment is None else f"in segment {peak_segment}"
+        issues.append(f"{label}: the tones' amplitudes add up to {peak} {moment}, more than {AMPLITUDE_LIMIT}")
+    if issues:
+        sequences = {}
+    return CompiledAwg(config.awg, config.tones, config.segment_ticks, count, sequences, tuple(spans),
+                       tuple(issues), peak, peak_segment)
+
+
+__all__ = ["CompiledAwg", "Span", "card_phase_changes", "compile_awg", "phases_from_card"]
