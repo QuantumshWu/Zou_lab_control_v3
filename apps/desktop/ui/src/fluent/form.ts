@@ -117,7 +117,8 @@ export type FieldHandlers = {
 /** What a Browse… asks: the dialog's caption and v2 filter, where it starts (the path's text), the
  * kind's folder (a relative start names a path in it; a path picked inside comes back relative to
  * it) and whether it picks a folder. */
-export type PathAsk = { title: string; filter?: string; start: string; folder?: string; dir?: boolean };
+/** `save`: a file to write (the Save dialog, which asks before it overwrites one). */
+export type PathAsk = { title: string; filter?: string; start: string; folder?: string; dir?: boolean; save?: boolean };
 
 /** One shape for both owners: a workbench field says `required` and
  * `blank_label` (v2 FormFieldProps), a panel control `allow_none` and

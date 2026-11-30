@@ -1076,7 +1076,9 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                             .map_or_else(PathBuf::new, |path| folder.as_ref().map_or_else(|| workspace.resolve(path), |folder| folder.join(path)));
                         let Some(path) = command["path"].as_str() else {
                             let title = command["title"].as_str().unwrap_or("").to_owned();
-                            let choose = if file { dialog::Choose::Open(command["filter"].as_str().unwrap_or("").to_owned()) } else { dialog::Choose::Folder };
+                            // `save`: a file to write (a device editor's Export…), the Save dialog asking before it overwrites one.
+                            let filter = command["filter"].as_str().unwrap_or("").to_owned();
+                            let choose = if !file { dialog::Choose::Folder } else if command["save"] == true { dialog::Choose::Save(filter) } else { dialog::Choose::Open(filter) };
                             return dialogs.ask(windows.hwnd(from.as_ref()), dialog::Spec { choose, title, start, home }, dialog::Ask::new(from, command), origin.is_operator());
                         };
                         let chosen = folder.as_ref().and_then(|folder| std::path::Path::new(path).strip_prefix(folder).ok())
