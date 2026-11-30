@@ -379,9 +379,12 @@ export class DeviceManagerView {
             const line = element("div", "list-row");
             const add = command("Add", () => this.ctx.transport.send({ action: "add_discovered", instance_id: item.instance_id }, "Adding the discovered device…"));
             add.disabled = configured.has(item.instance_id) || Boolean(apparatus?.busy);
-            // The type and id, then the scan's line on the hardware (a card's bus and location): cut at the row's end, whole in the tooltip.
-            const words = [item.type_id, item.instance_id, ...(item.note ? [item.note] : [])].join(" · ");
-            line.append(elided(item.role, "list-title"), element("span", "note list-detail", words), add.root);
+            // As a Loaded session row: the name over its type and the scan's line on the hardware (a card's bus and
+            // location), the second line cut at the row's end, the whole row in the tooltip; Add beside them.
+            const identity = element("div", "list-identity");
+            const words = [item.type_id, ...(item.note ? [item.note] : [])].join(" · ");
+            identity.append(elided(item.role, "list-title"), element("span", "note list-detail", words));
+            line.append(identity, add.root);
             line.title = [item.role, words].join("\n");
             return line;
         }));

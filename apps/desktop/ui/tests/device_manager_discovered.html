@@ -8,7 +8,7 @@
 <script type="module">
 // Run with tools/test_ui.ps1 (or headless Edge at 1920×1080: ?shot=1 leaves the window shown for a picture).
 // The Device Manager over a fake transport: a scan's finds (a camera, two addressing cards, a waveform generator)
-// and a loaded session. A row's words stand on one baseline: the name, the type line and the Add command's word.
+// and a loaded session, each row as a Loaded session row: its name over its type (and the scan's note), Add beside them.
 import {deviceManager} from '../dist/views/device_manager.js';
 const assert=(condition,message)=>{if(!condition)throw Error(message)};
 const results=[];
@@ -43,23 +43,28 @@ await frame();await frame();
 const textTop=node=>{const walker=document.createTreeWalker(node,NodeFilter.SHOW_TEXT);const text=walker.nextNode();assert(text,`no text in ${node.className}`);
   const range=document.createRange();range.selectNodeContents(text);return range.getBoundingClientRect().top};
 try {
-  await check('the discovered list: a row each, the name, the type line and Add on one baseline',async()=>{
+  await check('the discovered list: a row each as a Loaded session row -- its name over its type line, Add beside them, centred',async()=>{
     const rows=[...view.root.querySelectorAll('.config-column.right .group')[0].querySelectorAll('.list-row')];
+    const loaded=view.root.querySelectorAll('.config-column.right .group')[1].querySelector('.list-row');
     assert(rows.length===discovered.length,`rows ${rows.length}`);
     for(const row of rows){
-      const [title,detail,add]=[row.querySelector('.list-title'),row.querySelector('.list-detail'),row.querySelector('button')];
-      // One font and size: their text boxes' tops equal is one baseline.
-      const lines=[textTop(title),textTop(detail),textTop(add)];
-      assert(Math.max(...lines)-Math.min(...lines)<0.75,`${title.textContent}: text tops (name, type line, Add) ${lines.map(y=>y.toFixed(2)).join(', ')}`);
+      const identity=row.querySelector(':scope > .list-identity');assert(identity,'no name-over-type column');
+      const [title,detail,add]=[identity.querySelector('.list-title'),identity.querySelector('.list-detail'),row.querySelector(':scope > button')];
+      assert(textTop(detail)>textTop(title),`${title.textContent}: its type not under its name`);
+      const box=identity.getBoundingClientRect(),button=add.getBoundingClientRect();
+      assert(Math.abs((button.top+button.bottom)/2-(box.top+box.bottom)/2)<0.75,`${title.textContent}: Add not centred on its name and type`);
+      // The same lines as a Loaded session row: one name, one type line, the same heights.
+      const [a,b]=[identity.getBoundingClientRect().height,loaded.querySelector('.list-identity').getBoundingClientRect().height];
+      assert(Math.abs(a-b)<0.75,`${title.textContent}: ${a} high, a loaded row ${b}`);
     }
   });
-  await check('a find\'s note follows its type and id, cut at the row\'s end, the whole row in its tooltip; Add sends the id alone',async()=>{
+  await check('a find\'s note follows its type on the second line, cut at the row\'s end, the whole row in its tooltip; Add sends the id alone',async()=>{
     const rows=[...view.root.querySelectorAll('.config-column.right .group')[0].querySelectorAll('.list-row')];
     const card=rows[1],detail=card.querySelector('.list-detail');
-    assert(detail.textContent==='addressing.biaozhang_pxied01 · addressing_44f8a8 · PCI bus 19 (0x130000) · PCIROOT(0)#PCI(1C04)#PCI(0000)#PCI(0800)#PCI(0000)',`detail ${detail.textContent}`);
-    assert(card.title==='addressing_44f8a8\naddressing.biaozhang_pxied01 · addressing_44f8a8 · PCI bus 19 (0x130000) · PCIROOT(0)#PCI(1C04)#PCI(0000)#PCI(0800)#PCI(0000)',`tooltip ${card.title}`);
+    assert(detail.textContent==='addressing.biaozhang_pxied01 · PCI bus 19 (0x130000) · PCIROOT(0)#PCI(1C04)#PCI(0000)#PCI(0800)#PCI(0000)',`detail ${detail.textContent}`);
+    assert(card.title==='addressing_44f8a8\naddressing.biaozhang_pxied01 · PCI bus 19 (0x130000) · PCIROOT(0)#PCI(1C04)#PCI(0000)#PCI(0800)#PCI(0000)',`tooltip ${card.title}`);
     assert(getComputedStyle(detail).textOverflow==='ellipsis'&&detail.getBoundingClientRect().right<=card.querySelector('button').getBoundingClientRect().left,'the line runs under Add');
-    assert(rows[0].querySelector('.list-detail').textContent==='camera.dcam · dcam_0','a find without a note says its type and id only');
+    assert(rows[0].querySelector('.list-detail').textContent==='camera.dcam','a find without a note says its type only');
     card.querySelector('button').click();
     const sent=calls.at(-1);assert(JSON.stringify(sent)===JSON.stringify({action:'add_discovered',instance_id:'addressing_44f8a8'}),`Add sent ${JSON.stringify(sent)}`);
   });
