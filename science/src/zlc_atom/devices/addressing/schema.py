@@ -2,19 +2,18 @@
 
 from __future__ import annotations
 
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from zlc_atom.authoring import AuthoringChoice, AuthoringField
 
-from .backend import PxieBackend, card_id_text, parse_card_id
+from .backend import PxieBackend
 from .card import AddressingCard
 from .config import TONE_MODES
+from .location import PciCard, check_location, locate, row_name
 from .store import ConfigStore
 
-CARD_ID_FIELD = AuthoringField(
-    "card_id", "str", "Card", "", blank_label="the only card found",
-    description="Card_Find's id, bus << 16 | device << 8 | function: 0x170000 is PCI bus 23",
-)
+LOCATION_DESCRIPTION = ("the card's PCI location path, which only its slot decides (the hardware scan gives it); "
+                        "its bus number is found at each open")
 CLOCK_FIELDS = (
     AuthoringField("clock_mode", "choice", "Reference clock", "internal", required=True, segmented=True,
                    choices=(AuthoringChoice("internal", "Internal"), AuthoringChoice("external", "External (CLK input)"))),
@@ -27,25 +26,27 @@ CLOCK_FIELDS = (
 
 
 def validate_card_values(values: Mapping[str, Any]) -> None:
-    if values.get("card_id"):
-        parse_card_id(values["card_id"])
+    if values.get("location"):
+        check_location(values["location"])
     if values.get("clock_mode") == "internal" and values.get("clock_mhz") != 125:
         raise ValueError("the internal reference clock is 125 MHz")
 
 
-def opened_card(backend: PxieBackend, key: str, values: Mapping[str, Any], *, identity: str, model: str = "",
-                store: ConfigStore | None = None) -> AddressingCard:
-    """One card opened with an Init row's values (a blank card id is resolved before this), its saved
-    configuration (the row's, :class:`~.store.ConfigStore`) written back."""
+def opened_card(backend: PxieBackend, values: Mapping[str, Any], cards: Callable[[], tuple[PciCard, ...]], *,
+                identity: str, model: str = "", store: ConfigStore | None = None) -> AddressingCard:
+    """The card at the row's location, opened: Windows says where that card is now (``cards``), its bus, device and
+    function give this open's ``Card_Find`` id, and the card's saved configuration (kept by location) is written back."""
 
-    if not values.get("card_id"):
-        raise ValueError("no card chosen: choose one of the cards found in Init")
-    card_id = parse_card_id(values["card_id"])
-    card = AddressingCard(backend, card_id=card_id, clock_mode=str(values["clock_mode"]), clock_mhz=int(values["clock_mhz"]),
-                          tone_mode_name=str(values["tone_mode"]), identity=identity.format(card_id=card_id_text(card_id)),
-                          model=model, store=ConfigStore.for_row(key) if store is None else store)
+    if not values.get("location"):
+        raise ValueError("no card chosen: scan for the card and add it, or give its location in Init")
+    location = check_location(values["location"])
+    found = locate(location, cards())
+    card = AddressingCard(backend, card_id=found.card_id, location=location, clock_mode=str(values["clock_mode"]),
+                          clock_mhz=int(values["clock_mhz"]), tone_mode_name=str(values["tone_mode"]),
+                          identity=identity.format(location=location), model=model,
+                          store=ConfigStore.for_row(row_name(location)) if store is None else store)
     card.open()
     return card
 
 
-__all__ = ["CARD_ID_FIELD", "CLOCK_FIELDS", "opened_card", "validate_card_values"]
+__all__ = ["CLOCK_FIELDS", "LOCATION_DESCRIPTION", "opened_card", "validate_card_values"]

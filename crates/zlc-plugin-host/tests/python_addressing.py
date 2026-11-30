@@ -1,5 +1,6 @@
 """The addressing card (Biaozhang PXIED01GXZ) over the in-memory card: no DLL is loaded, no card is touched."""
 import json
+import types
 import pathlib
 import sys
 import tempfile
@@ -11,17 +12,19 @@ from zlc_atom.devices.addressing.compile import card_phase_changes, compile_awg,
 from zlc_atom.devices.addressing.config import AwgConfig, CardConfig, Gate, Repeat, Shape, Tone, config_from_json, config_json
 from zlc_atom.devices.addressing.editor import EDITOR_COMMANDS, NOTICE, parse_shape_text
 from zlc_atom.devices.addressing.vendor_csv import export_table, import_table, parse_csv
-from zlc_atom.devices.simulation.addressing import InMemoryPxie
+from zlc_atom.devices.simulation.addressing import VIRTUAL_PCI, InMemoryPxie
 from zlc_atom.devices.simulation.addressing.device_types import DEVICE_TYPES as VIRTUAL_TYPES
 
 TABLE = pathlib.Path(__file__).resolve().parent / 'addressing_hardware_config_10.csv'
 COMMANDS = {command.name: command.handler for command in EDITOR_COMMANDS}
+#: The pretend chassis most tests open: card 0x170000 (bus 23) and 0x070000 (bus 7).
+TEST_CARDS = (0x170000, 0x070000)
 FLAT = Shape('flat', (1.0,), 8)
 RAMP = Shape('ramp', (0.5, 1.0, 0.25), 8, (0, 100, 200))
 
 
 def card(backend=None, **options):
-    backend = backend or InMemoryPxie()
+    backend = backend or InMemoryPxie(TEST_CARDS)
     opened = AddressingCard(backend, card_id=0x170000, wait=lambda seconds: None, **options)
     opened.open()
     return opened, backend
@@ -190,6 +193,15 @@ class Card(unittest.TestCase):
         self.assertEqual(set(backend.amplitudes(0x170000, 0).values()), {0})
         self.assertEqual(len(backend.amplitudes(0x170000, 1)), 64)
 
+    def test_a_temperature_at_absolute_zero_is_no_reading(self):
+        opened, backend = card()
+        self.assertEqual(opened.board()['temperature_c'], 41.5)
+        backend.temperature_c = -273.15
+        self.assertIsNone(opened.read_temperature())
+        self.assertIsNone(opened.board()['temperature_c'])
+        opened.editor.open(None)
+        self.assertEqual(command('refresh', opened)['status'], 'Card read: no temperature reading')
+
     def test_a_card_not_found_is_named_with_the_cards_that_were_and_none_is_opened(self):
         backend = InMemoryPxie(cards=(0x070000, 0x0A0000))
         with self.assertRaises(AddressingCardError) as raised:
@@ -198,7 +210,7 @@ class Card(unittest.TestCase):
         self.assertNotIn('Card_Open', backend.names())
 
     def test_a_failed_call_says_its_code_in_the_vendors_words_and_closes_the_card(self):
-        backend = InMemoryPxie()
+        backend = InMemoryPxie(TEST_CARDS)
         backend.fail['Clock_Sync_End'] = -2
         with self.assertRaisesRegex(AddressingCardError, r'Clock_Sync_End returned -2: the card could not be initialised \(初始化板卡失败\)'):
             card(backend)
@@ -261,18 +273,17 @@ class Editor(unittest.TestCase):
         for key in ('open', 'device', 'status', 'status_word', 'error', 'dirty', 'safe', 'write_enabled', 'saved_digest',
                     'board', 'awgs', 'shapes', 'limits', 'hardware_checks', 'catalog'):
             self.assertIn(key, state)
-        self.assertTrue({'card_id', 'bus', 'opened', 'clock_mode', 'clock_mhz', 'tone_mode', 'temperature_c'} <= set(state['board']))
         self.assertEqual((state['board']['card_id'], state['board']['bus']), ('0x170000', 23))
         self.assertEqual(state['limits'], {'channels': 64, 'segments': 4096, 'amplitude_limit': 32767})
         awg = state['awgs'][1]
-        self.assertEqual(set(state['board']), {'card_id', 'bus', 'opened', 'clock_mode', 'clock_mhz', 'tone_mode', 'temperature_c'})
+        self.assertEqual(set(state['board']), {'location', 'card_id', 'bus', 'opened', 'clock_mode', 'clock_mhz', 'tone_mode', 'temperature_c'})
         self.assertEqual(state['catalog'], {'editor_kind': 'addressing', 'tick_ns': 4, 'files': state['catalog']['files']})
         for key in ('awg', 'label', 'trigger_input', 'segment_ticks', 'tones', 'program', 'compiled',
                     'lanes', 'amplitude_limit', 'armed', 'safe'):
             self.assertIn(key, awg)
         self.assertEqual(set(awg['compiled']), {'ok', 'issues', 'duration_ns', 'segments_used', 'segments_limit', 'peak_sum',
                                                 'peak_segment', 'resolution_ns'})
-        self.assertEqual((awg['label'], awg['trigger_input']), ('AWG1 (DAC2)', 'DIO8'))
+        self.assertEqual((awg['label'], awg['trigger_input']), ('AWG1 (DAC2)', 'DIO8 (or DIO6: both outputs)'))
         self.assertEqual(self.notices[0][0], NOTICE)
         self.assertIn('catalog', self.notices[0][1])
 
@@ -398,6 +409,7 @@ class Editor(unittest.TestCase):
         command('set_tones', self.card, awg=0, tones=[{'index': 0, 'frequency_hz': 5, 'amplitude': 0, 'phase': 0, 'label': ''}])
         command('set_program', self.card, awg=0, items=json.dumps([{'tones': [0], 'shape': 'f', 'scale': 50}]))
         command('write', self.card)
+        self.assertIn('waits for DIO7 (or DIO6: both outputs)', command('state', self.card)['status'])
         state = command('trigger_once', self.card, awg=0)
         self.assertEqual(self.backend.calls[-1], ('ra_run', 0x170000, 0))
         self.assertFalse(state['awgs'][0]['armed'])
@@ -407,9 +419,9 @@ class Editor(unittest.TestCase):
     def test_the_virtual_type_opens_the_same_card(self):
         declared, = VIRTUAL_TYPES
         self.assertEqual(declared.control_window, 'addressing-editor')
-        opened = declared.factory('addressing_1', {'card_id': '0x070000', 'clock_mode': 'internal', 'clock_mhz': 125, 'tone_mode': '1x128'})
+        opened = declared.factory('addressing_1', {'location': VIRTUAL_PCI[1].location, 'clock_mode': 'internal', 'clock_mhz': 125, 'tone_mode': '1x128'})
         try:
-            self.assertEqual((opened.card_id, opened.channels, opened.identity), (0x070000, 128, 'virtual-addressing:addressing_1'))
+            self.assertEqual((opened.card_id, opened.channels, opened.identity), (0x1A0000, 128, 'virtual-addressing:addressing_1'))
         finally:
             opened.close()
 
@@ -501,34 +513,93 @@ class RealCard(unittest.TestCase):
         with self.assertRaisesRegex(DriverMissing, 'is not at'):
             PxieLibrary(str(pathlib.Path(tempfile.gettempdir()) / 'no-such-folder' / 'pxie.dll'))
 
-    def test_resolve_takes_the_one_free_card_and_names_several(self):
+    def chassis(self, cards):
+        """Two Biaozhang cards whose buses Windows numbers as ``cards`` says: {location: bus}."""
+        from zlc_atom.devices.addressing.location import PciCard
+
+        return tuple(PciCard(location, bus, 0, 0, 'OK') for location, bus in cards.items())
+
+    def test_windows_answer_gives_each_card_its_location_and_card_id(self):
+        from zlc_atom.devices.addressing.biaozhang_pxied01.pnp import parse_cards
+        from zlc_atom.devices.addressing.location import row_name
+
+        cards, unlocated = parse_cards([
+            {'id': 'PCI\\VEN_10EE&DEV_8025\\4&1', 'status': 'OK', 'bus': 19, 'address': 0x00020001,
+             'paths': ['PCIROOT(0)#PCI(1C04)#PCI(0000)#PCI(0800)#PCI(0000)', 'ACPI(_SB_)#ACPI(PC00)#ACPI(RP05)#PCI(0000)']},
+            {'id': 'PCI\\VEN_10EE&DEV_8025\\4&2', 'status': 'OK', 'bus': 26, 'address': None, 'paths': None}])
+        self.assertEqual((cards[0].location, cards[0].card_id), ('PCIROOT(0)#PCI(1C04)#PCI(0000)#PCI(0800)#PCI(0000)', 0x130201))
+        self.assertEqual(len(unlocated), 1)
+        self.assertEqual(row_name(cards[0].location), 'addressing_r0_1c04_0000_0800_0000')
+
+    def test_a_row_opens_the_card_at_its_location_whatever_its_bus_is_today(self):
         from unittest import mock
         from zlc_atom.devices.addressing.biaozhang_pxied01 import device_types
 
-        library, _calls = self.library()
-        with mock.patch.object(device_types, '_library', return_value=library):
-            values = {'dll_path': 'x', 'card_id': ''}
-            answer = device_types._resolve(values, frozenset({'pxie:0x070000'}))
-            self.assertEqual(answer['found'], {'card_id': '0x170000'})
-            self.assertIn('passed over 0x070000 (bus 7): bound', answer['note'])
-            with self.assertRaisesRegex(RuntimeError, r'lists 2 cards: 0x170000 \(bus 23\), 0x070000 \(bus 7\)'):
-                device_types._resolve(values, frozenset())
-        self.assertEqual(device_types._resolve({'dll_path': 'x', 'card_id': '1507328'}, frozenset()), {'found': {'card_id': '0x170000'}})
-        self.assertEqual(device_types._resolve({'dll_path': 'x', 'card_id': '0x170000'}, frozenset()), {})
+        here, there = VIRTUAL_PCI[0].location, VIRTUAL_PCI[1].location
+        values = {'dll_path': 'x', 'location': here, 'clock_mode': 'internal', 'clock_mhz': 125, 'tone_mode': '2x64'}
+        for buses in ({here: 0x13, there: 0x1A}, {here: 0x1A, there: 0x13}):
+            backend = InMemoryPxie(cards=(0x130000, 0x1A0000))
+            with mock.patch.object(device_types, '_library', return_value=backend), \
+                    mock.patch.object(device_types, '_pci_cards', return_value=self.chassis(buses)):
+                opened = device_types._factory('addressing_1', values)
+            self.assertEqual([call for call in backend.calls if call[0] == 'Card_Open'], [('Card_Open', buses[here] << 16)])
+            self.assertEqual((opened.board()['location'], opened.board()['bus']), (here, buses[here]))
+            self.assertEqual(opened.device_info()['card'], f"0x{buses[here]:02X}0000 (bus {buses[here]}, this open)")
+            opened.close()
 
-    def test_an_open_that_fails_carries_the_driver_check_and_the_tips(self):
+    def test_a_location_windows_does_not_report_opens_nothing_and_names_every_card(self):
         from unittest import mock
         from zlc_atom.devices.addressing.biaozhang_pxied01 import device_types, diagnose
 
-        backend = InMemoryPxie(cards=(0x070000,))
-        values = {'dll_path': 'x', 'card_id': '0x170000', 'clock_mode': 'internal', 'clock_mhz': 125, 'tone_mode': '2x64'}
-        with mock.patch.object(device_types, '_library', return_value=backend),                 mock.patch.object(diagnose, 'query_devices', return_value={'devices': [], 'service': ''}):
+        backend = InMemoryPxie(cards=(0x130000, 0x1A0000))
+        moved = 'PCIROOT(0)#PCI(1C04)#PCI(0000)#PCI(1800)#PCI(0000)'
+        values = {'dll_path': 'x', 'location': moved, 'clock_mode': 'internal', 'clock_mhz': 125, 'tone_mode': '2x64'}
+        with mock.patch.object(device_types, '_library', return_value=backend), \
+                mock.patch.object(device_types, '_pci_cards', return_value=self.chassis({VIRTUAL_PCI[0].location: 0x13, VIRTUAL_PCI[1].location: 0x1A})), \
+                mock.patch.object(diagnose, 'query_devices', return_value={'devices': [], 'service': ''}):
             with self.assertRaises(device_types.CardOpenFailed) as raised:
                 device_types._factory('addressing_1', values)
         said = str(raised.exception)
-        self.assertIn('is not among the cards found: 0x070000 (bus 7)', said)
-        self.assertIn('ADLINK SMBus Controller: NOT among the system devices', said)
+        self.assertIn(f'no card is at {moved} now', said)
+        self.assertIn(f'bus 19 at {VIRTUAL_PCI[0].location}; bus 26 at {VIRTUAL_PCI[1].location}', said)
         self.assertIn('1. 确认设备管理器的系统设备中是否有 ADLINK SMBus Controller', said)
+        self.assertNotIn('Card_Open', backend.names())
+        with self.assertRaisesRegex(ValueError, 'PCI location path'):
+            device_types.validate_card_values({'location': '0x130000'})
+
+    def test_the_scan_offers_each_card_by_its_location_and_only_cards_windows_places(self):
+        from unittest import mock
+        from zlc_atom.devices.addressing.biaozhang_pxied01 import device_types, pnp
+        from zlc_atom.devices.addressing.location import LocationUnavailable
+
+        library, _calls = self.library()   # Card_Find: 0x170000 and 0x070000
+        placed = (self.chassis({VIRTUAL_PCI[0].location: 0x17})[0],)
+        project = lambda values: dict(values)  # noqa: E731 -- the schema's projection needs the native helper
+        with mock.patch('zlc_atom.devices.vendor.resolve_vendor_file', return_value='C:/vendor/pxie.dll'), \
+                mock.patch.object(device_types, '_library', return_value=library), \
+                mock.patch.object(device_types, 'BIAOZHANG_PXIED01_SCHEMA', types.SimpleNamespace(project_values=project)):
+            with mock.patch.object(pnp, 'query_cards', return_value=(placed, ())):
+                found, notes = device_types._discover()
+                self.assertEqual([(item['instance_id'], item['parameters']['location']) for item in found],
+                                 [('addressing_r0_1c04_0000_0800_0000', VIRTUAL_PCI[0].location)])
+                self.assertIn('card 0x070000 (bus 7) is not offered', notes[0])
+                self.assertEqual(device_types._resolve({'dll_path': 'x', 'location': ''}, frozenset())['found'],
+                                 {'location': VIRTUAL_PCI[0].location})
+            with mock.patch.object(pnp, 'query_cards', side_effect=LocationUnavailable('Windows did not say where the cards are within 20 s')):
+                found, notes = device_types._discover()
+                self.assertEqual(found, ())
+                self.assertIn('within 20 s; no card is offered', notes[0])
+
+    def test_the_query_times_out_instead_of_hanging(self):
+        import subprocess
+        from zlc_atom.devices.addressing.biaozhang_pxied01.pnp import query_cards
+        from zlc_atom.devices.addressing.location import LocationUnavailable
+
+        def slow(*args, **kwargs):
+            raise subprocess.TimeoutExpired(args[0], kwargs['timeout'])
+
+        with self.assertRaisesRegex(LocationUnavailable, 'within 20 s'):
+            query_cards(run=slow)
 
     def test_the_driver_check_reads_windows_device_list(self):
         from zlc_atom.devices.addressing.biaozhang_pxied01.diagnose import conclude
@@ -560,7 +631,7 @@ class Saved(unittest.TestCase):
         from zlc_atom.devices.addressing.store import ConfigStore
 
         store = ConfigStore(pathlib.Path(self.folder.name) / 'addressing_1.json')
-        backend = InMemoryPxie()
+        backend = InMemoryPxie(TEST_CARDS)
         first, _ = card(backend, store=store)
         first.editor.open(None)
         command('import_shape', first, path=self.write('pi.txt', b'1\n'), sample_ns=8)

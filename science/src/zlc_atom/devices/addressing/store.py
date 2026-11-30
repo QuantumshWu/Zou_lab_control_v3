@@ -4,9 +4,9 @@ A successful Write to card makes the draft the device's own configuration; the n
 open of the same device row writes it to the card again.  It is the device's own
 state, so it lives where the running program keeps such state, the checkout's
 ``.local`` folder (``zlc_durable.paths.local_folder``, as the SLM keeps its analysis
-choices and the simulation its startup phase), one readable JSON document per device
-row: ``.local/addressing/<row>.json``.  It is keyed by the row, not the card's bus: the
-row is what names which waveguides a card drives, and a bus number can change.
+choices and the simulation its startup phase), one readable JSON document per card:
+``.local/addressing/<name>.json``, the name the card's location gives (``location.row_name``),
+never its bus number, which can change.
 """
 
 from __future__ import annotations

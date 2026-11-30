@@ -5,9 +5,9 @@ The family's code is shared by every card and backend (:mod:`.card`, :mod:`.edit
 (``biaozhang_pxied01``), and the virtual card is ``devices/simulation/addressing``.
 """
 
-from .backend import AddressingCardError, PxieBackend, card_bus, card_id_text, parse_card_id
+from .backend import AddressingCardError, PxieBackend, card_bus, card_id_text
 from .card import AddressingCard
 from .config import AwgConfig, CardConfig, Tone
 
 __all__ = ["AddressingCard", "AddressingCardError", "AwgConfig", "CardConfig", "PxieBackend", "Tone", "card_bus",
-           "card_id_text", "parse_card_id"]
+           "card_id_text"]

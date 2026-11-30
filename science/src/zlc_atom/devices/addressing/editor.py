@@ -27,7 +27,7 @@ from zlc_plugin import Command, FileParam, notifier
 from .compile import CompiledAwg
 from .config import (AMPLITUDE_LIMIT, AWGS, INT32_MAX, INT32_MIN, SEGMENT_LIMIT, TICK_NS,
                      AwgConfig, CardConfig, Gate, Repeat, Shape, Tone, awg_index, integer, program_from_json, program_json,
-                     shape_from_samples)
+                     shape_from_samples, trigger_words)
 from .vendor_csv import export_table, import_table
 
 if TYPE_CHECKING:
@@ -143,7 +143,7 @@ class AddressingEditor:
         meta = AWGS[awg.awg]
         notes = self._notes[awg.awg]
         return {
-            "awg": awg.awg, "label": meta["label"], "trigger_input": meta["trigger_input"], "segment_ticks": awg.segment_ticks,
+            "awg": awg.awg, "label": meta["label"], "trigger_input": trigger_words([awg.awg]), "segment_ticks": awg.segment_ticks,
             "tones": [{"index": tone.index, "frequency_hz": tone.frequency_hz, "amplitude": tone.amplitude, "phase": tone.phase,
                        "label": tone.label, "note": notes.get(tone.index)} for tone in awg.tones],
             "program": program_json(awg.program), "compiled": compiled.summary(), "lanes": compiled.lanes(),
@@ -404,8 +404,8 @@ class AddressingEditor:
     # --------------------------------------------------------------- device
     def write(self) -> None:
         self.card.write(self.draft)
-        armed = [AWGS[awg]["trigger_input"] for awg in (0, 1) if self.card.armed[awg]]
-        self._say("Written to card" + (f"; waiting for trigger on {', '.join(armed)}" if armed else "; no sequence loaded"))
+        armed = [awg for awg in (0, 1) if self.card.armed[awg]]
+        self._say("Written to card" + (f"; waits for {trigger_words(armed)}" if armed else "; no sequence loaded"))
 
     def trigger_once(self, awg: int) -> None:
         self.card.trigger_once(awg)
@@ -425,7 +425,7 @@ class AddressingEditor:
 
     def refresh(self) -> None:
         temperature = self.card.read_temperature()
-        self._say(f"Card read: {temperature:g} °C")
+        self._say("Card read: " + ("no temperature reading" if temperature is None else f"{temperature:g} °C"))
 
 
 def _hardware_checks() -> tuple[str, ...]:

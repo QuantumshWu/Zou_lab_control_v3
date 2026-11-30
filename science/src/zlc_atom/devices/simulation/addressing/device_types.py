@@ -7,17 +7,16 @@ from typing import Any, Mapping
 from zlc_atom.authoring import AuthoringChoice, AuthoringField, AuthoringSchema
 from zlc_atom.devices.addressing.card import ADDRESSING_OUTPUT
 from zlc_atom.devices.addressing.editor import CONTROL_WINDOW, EDITOR_COMMANDS
-from zlc_atom.devices.addressing.schema import CLOCK_FIELDS, opened_card, validate_card_values
-from zlc_atom.devices.addressing.backend import card_id_text
+from zlc_atom.devices.addressing.schema import CLOCK_FIELDS, LOCATION_DESCRIPTION, opened_card, validate_card_values
 from zlc_plugin import DeviceType, PhysicalOutput
 
-from .backend import VIRTUAL_CARDS, InMemoryPxie
+from .backend import VIRTUAL_PCI, InMemoryPxie
 
 VIRTUAL_ADDRESSING_SCHEMA = AuthoringSchema(
     (
-        AuthoringField("card_id", "choice", "Card", card_id_text(VIRTUAL_CARDS[0]), required=True,
-                       choices=tuple(AuthoringChoice(card_id_text(card), f"{card_id_text(card)} (bus {card >> 16})")
-                                     for card in VIRTUAL_CARDS)),
+        AuthoringField("location", "choice", "Card location", VIRTUAL_PCI[0].location, required=True,
+                       choices=tuple(AuthoringChoice(card.location, card.location) for card in VIRTUAL_PCI),
+                       description=LOCATION_DESCRIPTION),
         *CLOCK_FIELDS,
     ),
     validator=validate_card_values,
@@ -25,7 +24,9 @@ VIRTUAL_ADDRESSING_SCHEMA = AuthoringSchema(
 
 
 def _factory(key: str, values: Mapping[str, Any]):
-    return opened_card(InMemoryPxie(), key, values, identity="virtual-addressing:" + key, model="Virtual addressing card")
+    # The same open as the real card's: the location looked up in what the (virtual) chassis reports.
+    return opened_card(InMemoryPxie(), values, lambda: VIRTUAL_PCI, identity="virtual-addressing:" + key,
+                       model="Virtual addressing card")
 
 
 DEVICE_TYPES = (

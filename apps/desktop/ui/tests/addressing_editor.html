@@ -53,7 +53,7 @@ const bad=()=>output(1,[gate(range(0,7),'gauss',5600,0),gate(range(7,7),'flat',3
   compiled:{ok:false,issues:['Row 2: gap 100 ns is not a whole number of 248 ns segments','Segment 0: amplitude sum 39600 is over 32767'],duration_ns:0,segments_used:0,segments_limit:4096,peak_sum:39_600,peak_segment:0,resolution_ns:SEGMENT_NS}});
 // The device's word on writing (SPEC §4.2 write_enabled): open, and both outputs compile.
 const state=(more={})=>({editor_kind:'addressing',open:true,device:'addr',status:'Armed: AWG0 waits for DIO7',status_word:'idle',error:null,dirty:true,safe:false,write_enabled:false,
-  board:{card_id:'0x170000',bus:23,opened:true,clock_mode:'internal',clock_mhz:125,tone_mode:'2x64',temperature_c:41.25},
+  board:{location:'PCIROOT(0)#PCI(1C04)#PCI(0000)#PCI(0800)#PCI(0000)',card_id:'0x130000',bus:19,opened:true,clock_mode:'internal',clock_mhz:125,tone_mode:'2x64',temperature_c:41.25},
   awgs:[output(0,program),bad()],shapes:usedBy(shapes,[program,bad().program]),limits:{channels:64,segments:4096,amplitude_limit:32767},
   hardware_checks:['Whether one played sequence needs reloading before the next trigger','The sequence phase: a change per segment or a value'],...more});
 
@@ -214,13 +214,18 @@ try {
    equal(t.sent('import_shape').at(-1),{action:'addr__editor_import_shape',path:'C:\\data\\file.csv',sample_ns:248,name:'pulse'},'import');
    const canvas=t.page().querySelector('.lanes canvas');assert(canvas.width>100,'no shape picture');
  });
- await check('the Card popup: the card, its bus, clock, tone mode, temperature, what is to confirm on hardware',async()=>{
-   equal(t.$('.header > button:last-child').textContent,'Card 0x170000 · 41.3 °C','card button');
+ await check('the Card popup: the card\'s location, this open\'s id and bus, clock, tone mode, temperature, what is to confirm on hardware',async()=>{
+   equal(t.$('.header > button:last-child').textContent,'Card 0x130000 · 41.3 °C','card button');
    t.$('.header > button:last-child').click();await frame();
    const popup=document.querySelector('.popup:popover-open');
-   equal([...popup.querySelectorAll('.readout-edit')].map(r=>r.textContent),['0x170000','23','Yes','internal · 125 MHz','2x64','41.3 °C'],'facts');
+   equal([...popup.querySelectorAll('.readout-edit')].map(r=>r.textContent),['PCIROOT(0)#PCI(1C04)#PCI(0000)#PCI(0800)#PCI(0000)','0x130000','19','Yes','internal · 125 MHz','2x64','41.3 °C'],'facts');
    equal(popup.querySelectorAll('.addr-check').length,2,'checks');
    t.button('Refresh',popup).click();equal(t.sent('refresh').length,1,'refresh');
+   // A card answering 0 K (the lab's cards: -273.15 °C) has no reading: Python sends null.
+   t.notify(state({board:{...state().board,temperature_c:null}}));await frame();
+   equal([...popup.querySelectorAll('.readout-edit')].map(r=>r.textContent)[6],'no reading','no reading');
+   equal(t.$('.header > button:last-child').textContent,'Card 0x130000','card button without a reading');
+   t.notify(state());await frame();
  });
  await check('the strip\'s commands: Write, Trigger once and Stop of the chosen output, All off, Revert',async()=>{
    t.notify(state({write_enabled:true,awgs:[output(0,program),output(1,program.slice(0,2),{armed:false})]}));await frame();

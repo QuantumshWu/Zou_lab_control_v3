@@ -289,7 +289,7 @@ class AddressingEditorWindow {
     }
     boardForm() {
         const body = form("addr-board-form");
-        for (const [key, label] of [["card", "Card ID"], ["bus", "PCI bus"], ["opened", "Opened"], ["clock", "Reference clock"], ["mode", "Tone mode"], ["temperature", "Temperature"]]) {
+        for (const [key, label] of [["location", "Location"], ["card", "Card ID (this open)"], ["bus", "PCI bus (this open)"], ["opened", "Opened"], ["clock", "Reference clock"], ["mode", "Tone mode"], ["temperature", "Temperature"]]) {
             const value = new Readout("", true);
             this.boardValues.set(key, value);
             body.append(row(label, value.root));
@@ -733,12 +733,13 @@ class AddressingEditorWindow {
         const board = state.board;
         const value = (key, text) => { const readout = this.boardValues.get(key); if (readout)
             readout.text = text; };
+        value("location", board.location);
         value("card", board.card_id);
         value("bus", String(board.bus));
         value("opened", board.opened ? "Yes" : "No");
         value("clock", `${board.clock_mode} · ${board.clock_mhz} MHz`);
         value("mode", board.tone_mode);
-        value("temperature", board.temperature_c === null ? "—" : `${board.temperature_c.toFixed(1)} °C`);
+        value("temperature", board.temperature_c === null ? "no reading" : `${board.temperature_c.toFixed(1)} °C`);
         const checks = state.hardware_checks, words = checks;
         if (JSON.stringify(words) !== this.checks.dataset.words) {
             this.checks.dataset.words = JSON.stringify(words);

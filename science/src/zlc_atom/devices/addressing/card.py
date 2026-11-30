@@ -43,6 +43,9 @@ from .store import ConfigStore
 
 _LOG = logging.getLogger("zlc_atom.devices.addressing")
 
+#: Absolute zero in °C: a temperature at or below it is no reading.
+ABSOLUTE_ZERO_C = -273.15
+
 #: The physical output Stop all makes safe: both outputs all off (restored only by Write to card).
 ADDRESSING_OUTPUT = "addressing"
 
@@ -79,9 +82,9 @@ class AddressingCard:
 
     model = "Biaozhang PXIED01GXZ neutral-atom addressing card"
 
-    def __init__(self, backend: PxieBackend, *, card_id: int, clock_mode: str = "internal", clock_mhz: int = 125,
-                 tone_mode_name: str = "2x64", identity: str = "", model: str = "", store: "ConfigStore | None" = None,
-                 wait: Callable[[float], None] = _wait) -> None:
+    def __init__(self, backend: PxieBackend, *, card_id: int, location: str = "", clock_mode: str = "internal",
+                 clock_mhz: int = 125, tone_mode_name: str = "2x64", identity: str = "", model: str = "",
+                 store: "ConfigStore | None" = None, wait: Callable[[float], None] = _wait) -> None:
         if clock_mode not in CLOCK_MODES:
             raise ValueError(f"reference clock must be internal or external, not {clock_mode!r}")
         if clock_mhz not in CLOCK_MHZ or (clock_mode == "internal" and clock_mhz != 125):
@@ -89,7 +92,9 @@ class AddressingCard:
         self.ssb_mode, self.channels, _label = tone_mode(tone_mode_name)
         self.backend, self.card_id = backend, int(card_id)
         self.clock_mode, self.clock_mhz, self.tone_mode = clock_mode, int(clock_mhz), tone_mode_name
-        self.identity = identity or f"addressing:{card_id_text(card_id)}"
+        #: The card's PCI location path: which card this is.  ``card_id`` is only this open's fact (its bus now).
+        self.location = location
+        self.identity = identity or f"addressing:{location or card_id_text(card_id)}"
         if model:
             self.model = model
         self._wait = wait
@@ -157,8 +162,9 @@ class AddressingCard:
             found = self.found_cards()
             if self.card_id not in found:
                 listed = ", ".join(f"{card_id_text(card)} (bus {card_bus(card)})" for card in found) or "none"
-                raise AddressingCardError("Card_Find", -4, f"card {self.card_text} (bus {self.bus}) is not among the "
-                                          f"cards found: {listed}; choose one of them in Init (no other card is opened)")
+                raise AddressingCardError("Card_Find", -4, f"card {self.card_text} (bus {self.bus}"
+                                          + (f", at {self.location}" if self.location else "")
+                                          + f") is not among the cards Card_Find lists: {listed}; no other card is opened")
             # A handle an earlier open of this card left is released first (the DLL cannot be asked); the
             # vendor program's open does the same and waits 100 ms between.
             self.backend.Card_Close(self.card_id)
@@ -369,10 +375,14 @@ class AddressingCard:
                                            "shapes": [shape.name for shape in self.saved.shapes]}
             return record
 
-    def read_temperature(self) -> float:
+    def read_temperature(self) -> float | None:
+        """``Card_ReadTemp`` in °C; None when its answer is not a reading: at or below absolute zero (the lab's
+        two cards answer -273.15 °C, a sensor reading 0 K)."""
+
         with self._lock:
             self._require_open()
-            self.temperature_c = round(float(self._call("Card_ReadTemp")), 2)
+            value = float(self._call("Card_ReadTemp"))
+            self.temperature_c = round(value, 2) if value > ABSOLUTE_ZERO_C else None
             return self.temperature_c
 
     # ----------------------------------------------------------------- facts
@@ -382,11 +392,13 @@ class AddressingCard:
         return self.saved is not None and self.on_card is not None and self.on_card == self._saved_card
 
     def board(self) -> dict[str, Any]:
-        return {"card_id": self.card_text, "bus": self.bus, "opened": self.opened, "clock_mode": self.clock_mode,
+        return {"location": self.location, "card_id": self.card_text, "bus": self.bus, "opened": self.opened,
+                "clock_mode": self.clock_mode,
                 "clock_mhz": self.clock_mhz, "tone_mode": self.tone_mode, "temperature_c": self.temperature_c}
 
     def device_info(self) -> dict[str, str]:
-        return {"model": self.model, "card": f"{self.card_text} (bus {self.bus})", "driver": self.backend.description}
+        return {"model": self.model, "location": self.location, "card": f"{self.card_text} (bus {self.bus}, this open)",
+                "driver": self.backend.description}
 
 
 __all__ = ["ADDRESSING_OUTPUT", "AddressingCard", "CLOCK_MHZ", "CLOCK_MODES", "HARDWARE_CHECKS"]
