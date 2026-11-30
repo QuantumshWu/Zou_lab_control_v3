@@ -317,16 +317,35 @@ class AddressingEditor:
         self._say(f"{AWGS[awg]['label']}: segments of {ticks * TICK_NS} ns; card unchanged")
 
     # --------------------------------------------------------------- shapes
+    def _adopt(self, shape: Shape) -> tuple[str, str]:
+        """``shape`` into the library without touching a shape already there (SPEC §7.5): one of the same name and
+        the same content is used as it is; one of the same name and other content keeps it, and this one takes the
+        first free name ``name (2)``, ``name (3)``, ...  Answers the name it goes by and what was done ("" if plain)."""
+
+        held = self.draft.shape(shape.name)
+        if held is None:
+            self.draft = replace(self.draft, shapes=self.draft.shapes + (shape,))
+            return shape.name, ""
+        if (held.samples_amplitude, held.samples_phase, held.sample_ns) == (shape.samples_amplitude, shape.samples_phase, shape.sample_ns):
+            return held.name, "reused"
+        number = 2
+        while self.draft.shape(f"{shape.name} ({number})") is not None:
+            number += 1
+        renamed = replace(shape, name=f"{shape.name} ({number})")
+        self.draft = replace(self.draft, shapes=self.draft.shapes + (renamed,))
+        return renamed.name, "renamed"
+
     def import_shape(self, path: str, sample_ns: int, name: str | None = None) -> None:
         source = Path(path)
         name = (name or source.stem).strip()
-        if self.draft.shape(name) is not None:
-            raise ValueError(f"a shape named {name!r} exists: rename or remove it first, or name this one")
         amplitudes, phases, scale = parse_shape_text(source.read_bytes())
         shape = shape_from_samples(name, amplitudes, sample_ns, phases, source.name)
-        self.draft = replace(self.draft, shapes=self.draft.shapes + (shape,))
-        self._say(f"Shape {name!r}: {len(amplitudes)} samples, {shape.duration_ns} ns"
-                  + (f"; amplitudes normalised to their peak {scale:g}" if scale != 1.0 else "") + "; card unchanged")
+        named, done = self._adopt(shape)
+        said = {"reused": f"the same as the shape {named!r} already here: that one is used",
+                "renamed": f"a different shape named {name!r} is already here: this one is {named!r}"}.get(done, "")
+        self._say(f"Shape {named!r}: {len(amplitudes)} samples, {shape.duration_ns} ns"
+                  + (f"; amplitudes normalised to their peak {scale:g}" if scale != 1.0 else "")
+                  + (f"; {said}" if said else "") + "; card unchanged", "warning" if done == "renamed" else "idle")
 
     def rename_shape(self, name: str, new_name: str) -> None:
         if self.draft.shape(name) is None:
@@ -353,20 +372,26 @@ class AddressingEditor:
     def import_csv(self, awg: int, path: str, segment_ns: int) -> None:
         source = Path(path)
         config, shapes, notes = import_table(source.read_bytes(), awg, source.name, integer(segment_ns, "segment_ns"))
-        names = {shape.name for shape in shapes}
-        replaced = [shape.name for shape in self.draft.shapes if shape.name in names]
-        self._set(config)
-        self.draft = replace(self.draft, shapes=tuple(shape for shape in self.draft.shapes if shape.name not in names) + shapes)
+        named, reused, renamed = {}, 0, []
+        for shape in shapes:
+            named[shape.name], done = self._adopt(shape)
+            reused += done == "reused"
+            if done == "renamed":
+                renamed.append(f"{shape.name} -> {named[shape.name]}")
+        program = tuple(replace(gate, shape=named.get(gate.shape, gate.shape)) for gate in config.program)
+        self._set(replace(config, program=program))
         self._notes[awg].clear()
         self._notes[awg].update(notes)
         compiled = self.compiled()[awg]
         said = [f"{AWGS[awg]['label']}: {len(config.tones)} tones and {len(shapes)} shapes read from {source.name}",
                 f"{compiled.segment_count} segments of {config.segment_ns} ns" if shapes else "no sequence"]
-        if replaced:
-            said.append(f"{len(replaced)} shapes of the same names replaced")
+        if reused:
+            said.append(f"{reused} shapes were already here and are used as they are")
+        if renamed:
+            said.append(f"{len(renamed)} differ from shapes of the same names, which are kept: {', '.join(renamed)}")
         if notes:
             said.append(f"{len(notes)} rows not taken as written (see their notes)")
-        self._say("; ".join(said) + "; card unchanged", "warning" if notes or replaced else "idle")
+        self._say("; ".join(said) + "; card unchanged", "warning" if notes or renamed else "idle")
 
     def export_csv(self, awg: int, path: str) -> None:
         config = self.draft.awg(awg)

@@ -323,6 +323,27 @@ class Editor(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'no sequence waiting'):
             command('trigger_once', self.card, awg=0)
 
+    def test_a_shape_of_a_name_already_here_is_reused_when_the_same_and_named_apart_when_not(self):
+        source = self.file('hardware_config_10.csv', TABLE.read_bytes())
+        command('import_csv', self.card, awg=0, path=source, segment_ns=1000)
+        before = command('state', self.card)
+        self.assertTrue(before['awgs'][0]['compiled']['ok'])
+        # The same table into the other output at the same segment: the same shapes, reused.
+        state = command('import_csv', self.card, awg=1, path=source, segment_ns=1000)
+        self.assertEqual(len(state['shapes']), 6)
+        self.assertIn('6 shapes were already here', state['status'])
+        # At another segment duration: other shapes, which never change the ones AWG0 plays.
+        state = command('import_csv', self.card, awg=1, path=source, segment_ns=500)
+        self.assertEqual(len(state['shapes']), 12)
+        self.assertEqual(state['awgs'][1]['program'][0]['shape'], 'hardware_config_10.csv#5 (2)')
+        kept = {shape['name']: shape for shape in state['shapes']}['hardware_config_10.csv#5']
+        self.assertEqual(kept, {**before['shapes'][0], 'used_by': ['AWG0 (DAC1) row 1']}, 'the shape AWG0 plays is unchanged')
+        self.assertTrue(state['awgs'][0]['compiled']['ok'], 'AWG0 still compiles as before')
+        self.assertEqual(state['awgs'][0]['compiled'], before['awgs'][0]['compiled'])
+        self.assertEqual(state['status_word'], 'warning')
+        state = command('import_shape', self.card, path=self.file('pulse.txt', b'0.5\n1\n'), sample_ns=8, name='hardware_config_10.csv#5')
+        self.assertEqual(state['shapes'][-1]['name'], 'hardware_config_10.csv#5 (3)')
+
     def test_shape_files(self):
         self.assertEqual(parse_shape_text(b'0\n2\n4\n'), ((0.0, 0.5, 1.0), None, 4.0))
         with self.assertRaisesRegex(ValueError, 'negative'):
