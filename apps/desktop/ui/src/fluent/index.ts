@@ -23,3 +23,4 @@ export * from "./elide.js";
 export * from "./popup.js";
 export * from "./popover.js";
 export * from "./lanes.js";
+export * from "./table.js";

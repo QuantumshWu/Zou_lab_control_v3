@@ -11,7 +11,7 @@
 // compilation, its rules and the card are the device's (its editor_* commands,
 // its `addressing_editor` notice); this page draws what the notice states and
 // sends what the operator does -- it compiles and checks nothing.
-import { CheckCombo, ComboBox, GroupBox, LaneView, Menu, PathEdit, Popup, Readout, Segmented, StatusStrip, TabWidget, command, element, form, frame, prompt, row, ruledList, setElided, setState, setText, setTitle, spinBox, statusDot, summary, switchButton, setChecked, timeText, } from "../fluent/index.js";
+import { CheckCombo, ComboBox, GroupBox, LaneView, Menu, PathEdit, TableView, Popup, Readout, Segmented, StatusStrip, TabWidget, command, element, form, frame, prompt, row, ruledList, setElided, setState, setText, setTitle, spinBox, statusDot, summary, switchButton, setChecked, timeText, } from "../fluent/index.js";
 import { queueStatus } from "../shell.js";
 const isBlock = (item) => "repeat" in item;
 const clone = (value) => JSON.parse(JSON.stringify(value));
@@ -58,201 +58,6 @@ class NumberBox {
         this.spin.input.disabled = disabled;
         this.spin.refresh();
     } }
-}
-/** FluentTableView: a header row that stays at the top, a hairline under each row, numbers set right in tabular
- * digits.  A click picks a row; a click on the picked row's typed cell, a double click, Enter or typing types into
- * it -- Enter or leaving commits, Escape cancels, Tab moves to the next typed cell; up and down pick the next row.
- * `classes` marks a row (muted, a block's, a child's). */
-class Table {
-    columns;
-    keyOf;
-    classes;
-    root = element("div", "addr-table card bordered");
-    head = element("div", "addr-table-row head");
-    rows = new Map();
-    order = [];
-    picked = null;
-    editing = null;
-    live = true;
-    chosen = () => { };
-    constructor(columns, keyOf, template, classes = () => ({})) {
-        this.columns = columns;
-        this.keyOf = keyOf;
-        this.classes = classes;
-        this.root.tabIndex = 0;
-        this.root.style.gridTemplateColumns = template;
-        this.root.append(this.head);
-        this.root.addEventListener("keydown", event => this.key(event));
-        this.titles();
-    }
-    /** Column words again (a unit changed). */
-    titles(words = {}) {
-        for (const column of this.columns)
-            if (words[column.key])
-                column.title = words[column.key];
-        this.head.replaceChildren(...this.columns.map(column => element("span", `addr-cell${column.left ? " left" : ""}`, column.title)));
-        for (const entry of this.rows.values())
-            this.fill(entry, false);
-    }
-    set disabled(disabled) {
-        this.live = !disabled;
-        this.root.classList.toggle("disabled", disabled);
-        if (disabled)
-            this.editing?.input.blur();
-    }
-    get current() { return this.picked; }
-    setRows(rows, picked) {
-        const order = rows.map(this.keyOf);
-        for (const key of [...this.rows.keys()])
-            if (!order.includes(key)) {
-                this.rows.get(key).node.remove();
-                this.rows.delete(key);
-            }
-        for (const item of rows) {
-            const key = this.keyOf(item);
-            let entry = this.rows.get(key);
-            const fresh = !entry;
-            if (!entry) {
-                entry = this.make(key, item);
-                this.rows.set(key, entry);
-            }
-            entry.row = item;
-            this.fill(entry, fresh);
-        }
-        if (order.join("\u0001") !== this.order.join("\u0001")) {
-            this.order = order;
-            this.root.replaceChildren(this.head, ...order.map(key => this.rows.get(key).node));
-        }
-        this.pick(picked && order.includes(picked) ? picked : null, false);
-    }
-    pick(key, reveal = true) {
-        this.picked = key;
-        for (const [at, entry] of this.rows)
-            entry.node.classList.toggle("selected", at === key);
-        if (reveal && key !== null)
-            this.rows.get(key)?.node.scrollIntoView({ block: "nearest" });
-    }
-    make(key, item) {
-        const node = element("div", "addr-table-row");
-        const cells = new Map();
-        for (const column of this.columns) {
-            const cell = element("span", `addr-cell${column.left ? " left" : ""}${column.control ? " control" : ""}`);
-            cell.dataset.column = column.key;
-            cells.set(column.key, cell);
-            node.append(cell);
-        }
-        node.addEventListener("pointerdown", event => {
-            if (event.button !== 0 || event.target.closest("input, button, select"))
-                return;
-            const column = event.target.closest("[data-column]")?.dataset.column;
-            const again = this.picked === key;
-            this.root.focus({ preventScroll: true });
-            if (!again) {
-                this.pick(key, false);
-                this.chosen(key);
-                return;
-            }
-            if (column)
-                setTimeout(() => this.edit(key, column, null));
-        });
-        node.addEventListener("dblclick", event => {
-            const column = event.target.closest("[data-column]")?.dataset.column;
-            if (column)
-                this.edit(key, column, null);
-        });
-        return { node, cells, row: item };
-    }
-    fill(entry, fresh) {
-        for (const [name, on] of Object.entries(this.classes(entry.row)))
-            entry.node.classList.toggle(name, on);
-        for (const column of this.columns) {
-            const cell = entry.cells.get(column.key);
-            if (column.tip)
-                setTitle(cell, column.tip(entry.row));
-            if (column.control) {
-                column.control(entry.row, cell, fresh);
-                continue;
-            }
-            if (this.editing?.key === this.keyOf(entry.row) && this.editing.column === column.key)
-                continue;
-            setText(cell, column.text?.(entry.row) ?? "");
-        }
-    }
-    typed(column, row) { return Boolean(column.commit && column.text && !column.control && (column.editable?.(row) ?? true)); }
-    /** One cell typed into, over the cell's whole box. */
-    edit(key, name, typed) {
-        const entry = this.rows.get(key), column = this.columns.find(item => item.key === name), cell = entry?.cells.get(name);
-        if (!entry || !column || !cell || !this.live || !this.typed(column, entry.row))
-            return;
-        this.editing?.input.blur();
-        if (this.picked !== key) {
-            this.pick(key);
-            this.chosen(key);
-        }
-        const draft = (row) => column.draft?.(row) ?? column.text(row);
-        const input = element("input");
-        input.type = "text";
-        input.spellcheck = false;
-        input.value = typed ?? draft(entry.row);
-        cell.replaceChildren(input);
-        this.editing = { key, column: name, input };
-        let done = false;
-        const finish = (keep, next) => {
-            if (done)
-                return;
-            done = true;
-            this.editing = null;
-            const text = input.value.trim(), row = this.rows.get(key)?.row ?? entry.row;
-            cell.textContent = column.text(row);
-            if (keep && text !== draft(row))
-                column.commit(row, text);
-            this.root.focus({ preventScroll: true });
-            if (next)
-                setTimeout(() => this.edit(key, next, null));
-        };
-        input.addEventListener("keydown", event => {
-            event.stopPropagation();
-            if (event.key === "Enter") {
-                event.preventDefault();
-                finish(true, null);
-            }
-            else if (event.key === "Escape") {
-                event.preventDefault();
-                finish(false, null);
-            }
-            else if (event.key === "Tab") {
-                event.preventDefault();
-                const typed = this.columns.filter(item => this.typed(item, entry.row)).map(item => item.key);
-                finish(true, typed[(typed.indexOf(name) + (event.shiftKey ? -1 : 1) + typed.length) % typed.length] ?? null);
-            }
-        });
-        input.addEventListener("blur", () => finish(true, null));
-        input.focus();
-        if (typed === null)
-            input.select();
-    }
-    key(event) {
-        if (this.editing || this.picked === null || event.target.closest("input, button, select"))
-            return;
-        const at = this.order.indexOf(this.picked);
-        const first = this.columns.find(column => this.typed(column, this.rows.get(this.picked).row))?.key;
-        if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-            event.preventDefault();
-            const next = this.order[Math.min(this.order.length - 1, Math.max(0, at + (event.key === "ArrowDown" ? 1 : -1)))];
-            if (next !== undefined && next !== this.picked) {
-                this.pick(next);
-                this.chosen(next);
-            }
-        }
-        else if ((event.key === "Enter" || event.key === "F2") && first) {
-            event.preventDefault();
-            this.edit(this.picked, first, null);
-        }
-        else if (/^[0-9.\-]$/.test(event.key) && !event.ctrlKey && !event.altKey && first) {
-            event.preventDefault();
-            this.edit(this.picked, first, event.key);
-        }
-    }
 }
 const pathKey = (path) => path.join(".");
 const pathWords = (path) => path.map(at => at + 1).join(".");
@@ -350,7 +155,7 @@ class AddressingEditorWindow {
         header.append(identity, this.outputs.root, this.headline, this.boardButton.root);
         this.boardPopup = new Popup(this.boardButton, this.boardForm(), ["--addr-board-min-w", "--addr-board-min-h"]);
         // Program
-        this.program = new Table([
+        this.program = new TableView([
             { key: "at", title: "#", text: entry => pathWords(entry.path) },
             { key: "tones", title: "Tones", left: true, control: (entry, cell, fresh) => this.tonesCell(entry, cell, fresh) },
             { key: "shape", title: "Shape", left: true, control: (entry, cell, fresh) => this.shapeCell(entry, cell, fresh) },
@@ -402,7 +207,7 @@ class AddressingEditorWindow {
         this.lanes.picked = key => { this.gate = key; this.program.pick(key); this.show(); };
         programPage.append(edits, this.program.root, timing, this.issues, lanesCard);
         // Tones
-        this.toneTable = new Table([
+        this.toneTable = new TableView([
             { key: "index", title: "Tone", text: tone => String(tone.index) },
             { key: "label", title: "Label", left: true, text: tone => tone.label ?? "", commit: (tone, text) => this.send("set_tones", { awg: this.awg, tones: [{ index: tone.index, label: text }] }) },
             { key: "frequency", title: "Frequency (MHz)", text: tone => inUnit(tone.frequency_hz, this.frequencyScale()), commit: (tone, text) => {
@@ -445,7 +250,7 @@ class AddressingEditorWindow {
         fill.append(startRow, spacingRow, row("First tone", this.fillFirst.spin.root), row("Tones", this.fillCount.spin.root), fillActions);
         this.fillPopup = new Popup(this.fillButton, fill, ["--addr-popup-min-w", "--addr-popup-min-h"]);
         // Shapes
-        this.shapeTable = new Table([
+        this.shapeTable = new TableView([
             { key: "name", title: "Name", left: true, text: shape => shape.name },
             { key: "source", title: "Source", left: true, text: shape => shape.source || "—", tip: shape => shape.source },
             { key: "samples", title: "Samples", text: shape => String(shape.samples_amplitude.length) },

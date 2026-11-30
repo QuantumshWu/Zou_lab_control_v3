@@ -75,7 +75,7 @@ function setup(){
   const button=(words,within=document)=>[...within.querySelectorAll('button')].find(node=>(node.querySelector('.words > .current')??node).textContent.trim().replace(/\*$/,'')===words);
   const tab=words=>$$('.tab').find(node=>node.textContent.trim()===words);
   const show=words=>tab(words).dispatchEvent(new MouseEvent('mousedown',{bubbles:true,button:0}));
-  const rows=()=>[...page().querySelectorAll('.addr-table-row:not(.head)')];
+  const rows=()=>[...page().querySelectorAll('.table-row:not(.head)')];
   const pick=node=>node.firstElementChild.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,button:0,pointerId:1}));
   const type=(cell,text)=>{cell.dispatchEvent(new MouseEvent('dblclick',{bubbles:true}));const input=cell.querySelector('input');assert(input,'no editor');input.value=text;input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}))};
   return {view,ctx,calls,notify,sent,$,$$,page,button,tab,show,rows,pick,type};
@@ -143,7 +143,7 @@ try {
    const length=name=>{const probe=document.createElement('div');probe.style.height=`var(${name})`;document.body.append(probe);const h=probe.getBoundingClientRect().height;probe.remove();return h};
    const box=canvas.getBoundingClientRect(), y=box.top+length('--table-header-h')+length('--lane-h')/2;
    let picked=null;
-   for(let x=box.left+2;x<box.right&&!picked;x+=3){canvas.dispatchEvent(new MouseEvent('click',{bubbles:true,clientX:x,clientY:y}));picked=t.page().querySelector('.addr-table-row.selected')}
+   for(let x=box.left+2;x<box.right&&!picked;x+=3){canvas.dispatchEvent(new MouseEvent('click',{bubbles:true,clientX:x,clientY:y}));picked=t.page().querySelector('.table-row.selected')}
    assert(picked,'no gate picked by a click');equal(picked.firstElementChild.textContent,'1','the first tone\'s first gate');
  });
  await check('an output that does not compile: its issues listed, its peak sum red, Write held and saying why',async()=>{

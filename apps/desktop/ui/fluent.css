@@ -729,3 +729,21 @@ dialog.dialog::backdrop { background: transparent; }
 .lanes.fill { overflow: hidden; }
 .lanes-canvas { position: sticky; top: 0; display: block; }
 .lanes-sizer { pointer-events: none; }
+
+/* ---------- FluentTableView over owner-held rows (fluent/table.ts) ------- */
+/* The header row stays at the top, a hairline under each row, text at the item padding, numbers set right in
+ * tabular digits; a cell holding controls has an edge of air above and below them. */
+.table-view { min-width: 0; min-height: 0; overflow: auto; outline: none; align-content: start; display: grid; }
+.table-row { display: grid; grid-template-columns: subgrid; grid-column: 1 / -1; align-items: center; min-height: var(--table-row-h);
+  border-bottom: var(--edge) solid var(--divider); }
+.table-row.head { position: sticky; top: 0; z-index: 1; height: var(--table-header-h); background: var(--surface); font-weight: var(--heading-weight); color: var(--muted-ink); }
+.table-row:not(.head):hover { background: var(--accent-tint); }
+.table-row.selected { background: var(--selected); }
+.table-cell { min-width: 0; height: 100%; display: flex; align-items: center; justify-content: flex-end; gap: var(--row-gap); box-sizing: border-box;
+  padding: 0 var(--table-cell-pad) var(--cap-lift); white-space: nowrap; font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; }
+.table-cell.left { justify-content: flex-start; }
+.table-cell.control { padding-top: var(--edge); padding-bottom: var(--edge); }
+.table-cell.control > select, .table-cell.control > .check-combo { flex: 1; min-width: 0; }
+.table-cell > input { width: 100%; min-width: var(--number-edit-min-w); height: calc(var(--table-row-h) - 2 * var(--edge)); padding-top: 0; text-align: right; }
+.table-cell.left > input { text-align: left; }
+.table-view.disabled { color: var(--disabled-ink); pointer-events: none; }
