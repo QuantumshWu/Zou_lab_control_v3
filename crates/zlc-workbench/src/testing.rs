@@ -823,15 +823,18 @@ mod tests {
         assert_eq!(workbench.apparatus_state()["busy"], "scanning hardware");
         assert!(apply(&mut workbench, &mut host, "apply_devices", json!({})).unwrap_err().starts_with("hardware scan still running"));
         event(&mut workbench,Event::Answered { ticket: asked[0].0, result: Ok(json!({"found": [{"instance_id": "cam_1", "role": "cam_1",
-            "parameters": {"exposure_seconds": 0.05}}], "notes": ["VISA lists nothing"]})) }, &mut host);
+            "parameters": {"exposure_seconds": 0.05}, "note": "USB 3 port 2"}], "notes": ["VISA lists nothing"]})) }, &mut host);
         event(&mut workbench,Event::Answered { ticket: asked[1].0, result: Err("VISA lists nothing".into()) }, &mut host);
         let (request, reply) = workbench.take_replies().pop().unwrap();
         assert_eq!(request, 7);
         assert_eq!(reply.unwrap()["message"], "discovered 1 device; camera.virtual_mot, sequencer.virtual: VISA lists nothing; camera: No module named pypylon");
         let found = &workbench.apparatus_state()["discovered"][0];
         assert_eq!((found["type_id"].as_str(), found["parameters"]["exposure_seconds"].as_f64()), (Some("camera.virtual_mot"), Some(0.05)));
+        // The scan's line on what it found is shown with the find, and stays the scan's: the row added carries none.
+        assert_eq!(found["note"], "USB 3 port 2");
         apply(&mut workbench, &mut host, "add_discovered", json!({"instance_id": "cam_1"})).unwrap();
         assert_eq!(workbench.device_rows()[0]["pending"], "add");
+        assert!(workbench.apparatus.tree()["devices"][0].get("note").is_none() && !workbench.apparatus.tree().to_string().contains("USB 3 port 2"));
         // Loaded, then left out by another apparatus: its Remove is no refusal, and the scan's Add brings it back as itself.
         apply(&mut workbench, &mut host, "apply_devices", json!({})).unwrap();
         event(&mut workbench,Event::Opened { instance: "cam_1".into(), working_point: json!({}) }, &mut host);

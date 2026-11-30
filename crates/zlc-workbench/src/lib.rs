@@ -71,7 +71,7 @@ pub trait Plugins {
     fn acquired(&mut self, run: &str, ticket: u64, result: Result<Value, String>);
     /// Install the core's acquisition record before answering the run's waiting request.
     fn recorded(&mut self, run: &str, ticket: u64, result: Result<Value, String>) { self.acquired(run, ticket, result); }
-    /// A device type's hardware scan, no instance opened: `{found: [{instance_id, role, parameters}], notes}`.
+    /// A device type's hardware scan, no instance opened: `{found: [{instance_id, role, parameters, note?}], notes}`.
     /// `excluded`: the physical resources bound now (`serial:COM3`), which the scan touches none of.
     fn discover(&mut self, ticket: u64, type_id: &str, excluded: &[String]);
     /// What a row of a resolvable type leaves blank, found before it opens (no instance opened):

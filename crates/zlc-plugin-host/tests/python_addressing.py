@@ -529,7 +529,10 @@ class RealCard(unittest.TestCase):
             {'id': 'PCI\\VEN_10EE&DEV_8025\\4&2', 'status': 'OK', 'bus': 26, 'address': None, 'paths': None}])
         self.assertEqual((cards[0].location, cards[0].card_id), ('PCIROOT(0)#PCI(1C04)#PCI(0000)#PCI(0800)#PCI(0000)', 0x130201))
         self.assertEqual(len(unlocated), 1)
-        self.assertEqual(row_name(cards[0].location), 'addressing_r0_1c04_0000_0800_0000')
+        # The row's name, and its saved file's: a short digest of the location alone, whatever its bus.
+        self.assertEqual(row_name(cards[0].location), 'addressing_44f8a8')
+        self.assertEqual(row_name(cards[0].location.lower()), 'addressing_44f8a8')
+        self.assertNotEqual(row_name(VIRTUAL_PCI[1].location), row_name(VIRTUAL_PCI[0].location))
 
     def test_a_row_opens_the_card_at_its_location_whatever_its_bus_is_today(self):
         from unittest import mock
@@ -581,7 +584,9 @@ class RealCard(unittest.TestCase):
             with mock.patch.object(pnp, 'query_cards', return_value=(placed, ())):
                 found, notes = device_types._discover()
                 self.assertEqual([(item['instance_id'], item['parameters']['location']) for item in found],
-                                 [('addressing_r0_1c04_0000_0800_0000', VIRTUAL_PCI[0].location)])
+                                 [('addressing_44f8a8', VIRTUAL_PCI[0].location)])
+                # The scan's line on the card: its bus today and its location (the Device Manager shows it with the find).
+                self.assertEqual(found[0]['note'], f'PCI bus 23 (0x170000) · {VIRTUAL_PCI[0].location}')
                 self.assertIn('card 0x070000 (bus 7) is not offered', notes[0])
                 self.assertEqual(device_types._resolve({'dll_path': 'x', 'location': ''}, frozenset())['found'],
                                  {'location': VIRTUAL_PCI[0].location})

@@ -345,7 +345,10 @@ export class DeviceManagerView implements View {
       const line = element("div", "list-row");
       const add = command("Add", () => this.ctx.transport.send({ action: "add_discovered", instance_id: item.instance_id }, "Adding the discovered device…"));
       add.disabled = configured.has(item.instance_id) || Boolean(apparatus?.busy);
-      line.append(elided(item.role, "list-title"), element("span", "note list-detail", `${item.type_id} · ${item.instance_id}`), add.root);
+      // The type and id, then the scan's line on the hardware (a card's bus and location): cut at the row's end, whole in the tooltip.
+      const words = [item.type_id, item.instance_id, ...(item.note ? [item.note] : [])].join(" · ");
+      line.append(elided(item.role, "list-title"), element("span", "note list-detail", words), add.root);
+      line.title = [item.role, words].join("\n");
       return line;
     }));
     this.discoveredEmpty.hidden = found.length > 0;

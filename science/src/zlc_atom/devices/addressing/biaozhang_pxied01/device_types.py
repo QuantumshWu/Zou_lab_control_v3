@@ -88,7 +88,8 @@ def _discover(excluded: frozenset[str] = frozenset()) -> tuple[tuple[dict[str, A
     except LocationUnavailable as error:
         return (), (f"{error}; no card is offered, since a card is added by its location",)
     found = tuple(discovered(row_name(card.location),
-                             BIAOZHANG_PXIED01_SCHEMA.project_values({"dll_path": path, "location": card.location}))
+                             BIAOZHANG_PXIED01_SCHEMA.project_values({"dll_path": path, "location": card.location}),
+                             note=f"PCI bus {card.bus} (0x{card.card_id:06X}) · {card.location}")
                   for card in free)
     notes = tuple(said) + ((f"passed over {_named(held)}: bound",) if held else ())
     if len(free) > 1:
