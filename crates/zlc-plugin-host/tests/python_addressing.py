@@ -274,7 +274,7 @@ class Editor(unittest.TestCase):
             self.assertIn(key, awg)
         self.assertEqual(set(awg['compiled']), {'ok', 'issues', 'duration_ns', 'segments_used', 'segments_limit', 'peak_sum',
                                                 'peak_segment', 'resolution_ns'})
-        self.assertEqual((awg['label'], awg['trigger_input']), ('AWG1 (DAC2)', 'DIO8'))
+        self.assertEqual((awg['label'], awg['trigger_input']), ('AWG1 (DAC2)', 'DIO8 (or DIO6: both outputs)'))
         self.assertEqual(self.notices[0][0], NOTICE)
         self.assertIn('catalog', self.notices[0][1])
 
@@ -400,6 +400,7 @@ class Editor(unittest.TestCase):
         command('set_tones', self.card, awg=0, tones=[{'index': 0, 'frequency_hz': 5, 'amplitude': 0, 'phase': 0, 'label': ''}])
         command('set_program', self.card, awg=0, items=json.dumps([{'tones': [0], 'shape': 'f', 'scale': 50}]))
         command('write', self.card)
+        self.assertIn('waits for DIO7 (or DIO6: both outputs)', command('state', self.card)['status'])
         state = command('trigger_once', self.card, awg=0)
         self.assertEqual(self.backend.calls[-1], ('ra_run', 0x170000, 0))
         self.assertFalse(state['awgs'][0]['armed'])

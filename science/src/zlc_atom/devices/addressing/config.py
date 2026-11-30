@@ -48,6 +48,14 @@ AWGS: tuple[dict[str, Any], ...] = (
     {"awg": 0, "label": "AWG0 (DAC1)", "trigger_input": "DIO7"},
     {"awg": 1, "label": "AWG1 (DAC2)", "trigger_input": "DIO8"},
 )
+#: The input that triggers both outputs at once (vendor manual §2: DIO6, "两维同时重排"; the lab's trigger line).
+BOTH_TRIGGER_INPUT = "DIO6"
+
+
+def trigger_words(awgs: list[int]) -> str:
+    """What starts these outputs, as the operator reads it: ``DIO7 (or DIO6: both outputs)``."""
+
+    return " / ".join(AWGS[awg]["trigger_input"] for awg in awgs) + f" (or {BOTH_TRIGGER_INPUT}: both outputs)"
 
 FORMAT = "zlc.addressing.configuration"
 VERSION = 1
@@ -366,7 +374,7 @@ def config_from_json(document: object) -> CardConfig:
     return CardConfig((awgs[0], awgs[1]), tuple(shapes))
 
 
-__all__ = ["AMPLITUDE_LIMIT", "AWGS", "AwgConfig", "CardConfig", "CsvLayout", "DEFAULT_LAYOUT", "Gate",
+__all__ = ["AMPLITUDE_LIMIT", "AWGS", "AwgConfig", "BOTH_TRIGGER_INPUT", "CardConfig", "CsvLayout", "DEFAULT_LAYOUT", "Gate",
            "INT32_MAX", "INT32_MIN", "Repeat", "SEGMENT_LIMIT", "Shape", "TICK_NS", "TONE_MODES", "Tone", "awg_index",
            "config_from_json", "config_json", "digest", "fraction", "gate_json", "integer", "program_from_json", "program_json",
-           "shape_from_samples", "tone_mode"]
+           "shape_from_samples", "tone_mode", "trigger_words"]
