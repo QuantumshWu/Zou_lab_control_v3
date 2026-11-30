@@ -51,7 +51,8 @@ function output(awg,items,more={}){
 }
 const bad=()=>output(1,[gate(range(0,7),'gauss',5600,0),gate(range(7,7),'flat',3000,100)],{armed:false,
   compiled:{ok:false,issues:['Row 2: gap 100 ns is not a whole number of 248 ns segments','Segment 0: amplitude sum 39600 is over 32767'],duration_ns:0,segments_used:0,segments_limit:4096,peak_sum:39_600,peak_segment:0,resolution_ns:SEGMENT_NS}});
-const state=(more={})=>({editor_kind:'addressing',open:true,device:'addr',status:'Armed: AWG0 waits for DIO7',status_word:'idle',error:null,dirty:true,safe:false,
+// The device's word on writing (SPEC §4.2 write_enabled): open, and both outputs compile.
+const state=(more={})=>({editor_kind:'addressing',open:true,device:'addr',status:'Armed: AWG0 waits for DIO7',status_word:'idle',error:null,dirty:true,safe:false,write_enabled:false,
   board:{card_id:'0x170000',bus:23,opened:true,clock_mode:'internal',clock_mhz:125,tone_mode:'2x64',temperature_c:41.25},
   awgs:[output(0,program),bad()],shapes:usedBy(shapes,[program,bad().program]),limits:{channels:64,segments:4096,amplitude_limit:32767},
   hardware_checks:['Whether one played sequence needs reloading before the next trigger','The sequence phase: a change per segment or a value'],...more});
@@ -59,6 +60,8 @@ const state=(more={})=>({editor_kind:'addressing',open:true,device:'addr',status
 /** Each shape's users as the device names them (test data only). */
 function usedBy(list,programs){return list.map(shape=>({...shape,used_by:programs.flatMap((items,awg)=>items.flatMap((item,at)=>
   'repeat' in item?item.items.flatMap((g,inner)=>g.shape===shape.name?[`AWG${awg} (DAC${awg+1}) row ${at+1}.${inner+1}`]:[]):item.shape===shape.name?[`AWG${awg} (DAC${awg+1}) row ${at+1}`]:[]))}))}
+const CATALOG={tick_ns:4,files:{import_csv:{name:'',filter:'Vendor CSV tables (*.csv)',title:'Import vendor CSV'},
+  export_csv:{name:'addressing.csv',filter:'Vendor CSV tables (*.csv)',title:'Export for vendor software'},import_shape:{name:'',filter:'Shapes (*.txt *.csv)',title:'Import shape'}}};
 function setup(){
   const calls=[];
   const transport={pending:new Map(),lastError:'',notice:null,busyText:()=>'',
@@ -68,7 +71,7 @@ function setup(){
   const ctx={transport,latest:{type:'state',devices:[{instance_id:'addr',role:'addressing',state:'open'}]},show:()=>{}};
   const host=document.createElement('div');host.className='shell-views';document.body.prepend(host);
   const view=addressingEditor('addr')(ctx);view.root.classList.add('window');host.append(view.root);
-  const notify=value=>view.update({type:'state',addressing_editor:{device:'addr',notice:{state:value,catalog:{tick_ns:4}}}});
+  const notify=value=>view.update({type:'state',addressing_editor:{device:'addr',notice:{state:value,catalog:CATALOG}}});
   const sent=name=>calls.filter(c=>c.action===`addr__editor_${name}`);
   const $=selector=>view.root.querySelector(selector), $$=selector=>[...view.root.querySelectorAll(selector)];
   const page=()=>view.root.querySelector('.tab-page:not([hidden])');
@@ -122,6 +125,15 @@ try {
    equal(lastProgram().items.slice(2,4),program[2].items,'ungrouped');
    t.pick(t.rows()[5]);t.button('Remove',t.page()).click();equal(lastProgram().items.length,program.length-1,'removed');
    t.pick(t.rows()[3]);assert(t.button('Repeat').disabled,'Repeat on a block\'s gate (one level only)');
+ });
+ await check('an empty gate (Add gate) is a draft: the compiler\'s issue is listed and Write is held, the row kept',async()=>{
+   const empty={tones:[],shape:'gauss',scale:0,phase:0,gap_ns:0,with_previous:false};
+   const awg0=output(0,[...program,empty],{compiled:{...output(0,program).compiled,ok:false,issues:['Row 7 has no tones']}});
+   t.notify(state({awgs:[awg0,output(1,program.slice(0,2))]}));await frame();
+   equal(t.rows().length,9,'the empty gate\'s row');equal(t.rows()[8].querySelector('.check-combo-text').textContent,'no tones','its tones');
+   equal([...t.page().querySelectorAll('.addr-issue')].map(n=>n.textContent),['Row 7 has no tones'],'the issue');
+   assert(t.button('Write to card').disabled&&t.button('Write to card').title.startsWith('AWG0 (DAC1): Row 7 has no tones'),'Write not held');
+   t.notify(state());await frame();
  });
  await check('a folded block hides its gates',async()=>{
    t.rows()[2].querySelector('.disclosure').click();await frame();
@@ -211,7 +223,7 @@ try {
    t.button('Refresh',popup).click();equal(t.sent('refresh').length,1,'refresh');
  });
  await check('the strip\'s commands: Write, Trigger once and Stop of the chosen output, All off, Revert',async()=>{
-   t.notify(state({awgs:[output(0,program),output(1,program.slice(0,2))]}));await frame();
+   t.notify(state({write_enabled:true,awgs:[output(0,program),output(1,program.slice(0,2))]}));await frame();
    assert(!t.button('Write to card').disabled&&t.button('Write to card').textContent.endsWith('*'),'Write not ready while both compile');
    for(const words of ['Write to card','Trigger once','Stop','All off','Revert'])t.button(words).click();
    equal(t.calls.slice(-5).map(c=>[c.action.replace('addr__editor_',''),c.awg]),[['write',undefined],['trigger_once',0],['stop',0],['safe',undefined],['revert',undefined]],'commands');

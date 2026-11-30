@@ -21,9 +21,9 @@ import { queueStatus, type View, type ViewContext } from "../shell.js";
 import type { DeviceRow } from "../workbench.js";
 
 // ------------------------------------------------------------------ the contract (SPEC §1.2, §4.0)
-/** One tone: its frequency (whole Hz), its amplitude and phase codes before the trigger, its optional label, and
+/** One tone: its frequency (whole Hz), its amplitude and phase codes before the trigger, its label ("" for none), and
  * what an import could not take of it (`note`). */
-type Tone = { index: number; frequency_hz: number; amplitude: number; phase: number; label?: string | null; note?: string | null };
+type Tone = { index: number; frequency_hz: number; amplitude: number; phase: number; label: string; note: string | null };
 /** A shape of the card's library (both outputs share it): its normalized amplitude samples, its phase codes or none,
  * each sample's length, its whole length, and the gates that use it (as the device names them). */
 type Shape = { name: string; samples_amplitude: number[]; samples_phase: number[] | null; sample_ns: number; duration_ns: number; source: string; used_by: string[] };
@@ -34,21 +34,21 @@ type Item = Gate | Block;
 type Span = { start_ns: number; end_ns: number; shape: string; scale: number; phase: number; item_path: number[] };
 type Compiled = { ok: boolean; issues: string[]; duration_ns: number; segments_used: number; segments_limit: number; peak_sum: number; peak_segment: number | null; resolution_ns: number };
 type Output = {
-  awg: number; label: string; tones: Tone[]; segment_ticks: number; program: Item[]; compiled: Compiled | null;
-  lanes: { tone: number; spans: Span[] }[]; amplitude_limit: number; armed: boolean; safe: boolean; trigger_input?: string;
+  awg: number; label: string; trigger_input: string; tones: Tone[]; segment_ticks: number; program: Item[]; compiled: Compiled;
+  lanes: { tone: number; spans: Span[] }[]; amplitude_limit: number; armed: boolean; safe: boolean;
 };
-type Board = { card_id: number | string | null; bus: number | null; opened: boolean; clock_mode: string; clock_mhz: number | null; tone_mode: string; temperature_c: number | null };
-/** A thing still to be confirmed on the card itself: its words, or its title and what it is about. */
-type Check = string | { title?: string; text?: string; detail?: string };
+/** The card: its id as the device spells it ("0x170000"), its bus, its clock, its tone mode, its temperature (null until read). */
+type Board = { card_id: string; bus: number; opened: boolean; clock_mode: string; clock_mhz: number; tone_mode: string; temperature_c: number | null };
 type EditorState = {
-  open: boolean; device: string; status: string; status_word: StatusWord; error: string | null; dirty: boolean; safe?: boolean; write_enabled?: boolean;
-  board: Board; awgs: Output[]; shapes?: Shape[]; limits: { channels: number; segments: number; amplitude_limit: number }; hardware_checks: Check[];
+  open: boolean; status: string; status_word: StatusWord; error: string | null; dirty: boolean; safe: boolean; write_enabled: boolean;
+  board: Board; awgs: Output[]; shapes: Shape[]; limits: { channels: number }; hardware_checks: string[];
 };
-/** A file the editor reads or writes: its dialog's caption and filter (and whether it saves). */
-type FileSpec = { save: boolean; name: string; filter: string; title: string };
-type Catalog = { tick_ns?: number; files?: Partial<Record<"import_csv" | "export_csv" | "import_shape", FileSpec>> };
-/** The `addressing_editor` notice as its page is given it (windows.rs): its device and the value whole. */
-type Notice = { device: string; notice: (Partial<EditorState> & { state?: EditorState; catalog?: Catalog | null }) | null };
+/** A file the editor reads or writes: its dialog's caption, its filter, its name. */
+type FileSpec = { name: string; filter: string; title: string };
+/** What the editor offers besides its state (its first notice carries it): one segment tick in ns, its files. */
+type Catalog = { tick_ns: number; files: Record<"import_csv" | "export_csv" | "import_shape", FileSpec> };
+/** The `addressing_editor` notice as its page is given it (windows.rs): its device and the notice's value. */
+type Notice = { device: string; notice: { state: EditorState; catalog?: Catalog } };
 
 const isBlock = (item: Item): item is Block => "repeat" in item;
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
@@ -60,10 +60,7 @@ const scaleOf = (units: readonly [string, number][], unit: string): number => un
 /** A whole number of base units in `scale`, every digit it has. */
 const inUnit = (value: number, scale: number): string => String(Number((value / scale).toFixed(Math.max(0, Math.round(Math.log10(scale))))));
 const code = (value: number): string => String(Math.round(value));
-const cardId = (id: number | string | null): string => id === null ? "—" : typeof id === "number" ? `0x${id.toString(16).toUpperCase()}` : id;
 const toneName = (tone: Tone): string => tone.label ? `${tone.index} · ${tone.label}` : String(tone.index);
-/** One segment tick (SPEC §1: `awg_sequency_time_set` × 4 ns), until the catalogue says it. */
-const TICK_NS = 4;
 
 /** A number box that commits what is typed on Enter or on leaving it, and a step at once; the owner's value is
  * written into it only while it is not being typed into. */
@@ -101,7 +98,7 @@ class AddressingEditorWindow implements View {
   readonly windowTitle: string;
   readonly root = element("div", "window addressing-editor");
   private state: EditorState | null = null;
-  private catalog: Catalog = {};
+  private catalog: Catalog | null = null;
   private named = "";
   /** A refusal of this window's own command, the newest word until the editor speaks again (as the SLM Editor's). */
   private refusal = "";
@@ -134,7 +131,7 @@ class AddressingEditorWindow implements View {
   /** The vendor's CSV table in and out, in one menu (as the Devices window's New… lists its templates). */
   private fileButton: Button = command("File…", () => this.fileMenu(), { title: "The vendor software's CSV table: import one into this output, or export this output for it" });
   private csvPopup: Popup;
-  private csvPath = new PathEdit(() => {}, () => void this.browse(this.csvPath, "import_csv", "Vendor CSV table", "Vendor CSV tables (*.csv)"));
+  private csvPath = new PathEdit(() => {}, () => void this.browse(this.csvPath, "import_csv"));
   private csvSegment: NumberBox;
   private ticks: NumberBox;
   private tickTime = new Readout("", true);
@@ -156,11 +153,11 @@ class AddressingEditorWindow implements View {
   private fillCount: NumberBox;
   // Shapes
   private shapeTable: TableView<Shape>;
-  private importShapeButton: Button = command("Import shape…", () => this.shapePopup.toggle(), { title: "Read a shape from a text file: one sample a line, its amplitude (0 to 1) and optionally its phase code" });
+  private importShapeButton: Button = command("Import shape…", () => this.openAtSegment(this.shapePopup, this.shapeSample), { title: "Read a shape from a text file: one sample a line, its amplitude (0 to 1) and optionally its phase code" });
   private renameShape: Button = command("Rename…", () => void this.rename());
   private removeShape: Button = command("Remove", () => { if (this.shape !== null) this.send("remove_shape", { name: this.shape }, "Removing the shape…"); }, { role: "destructive" });
   private shapePopup: Popup;
-  private shapePath = new PathEdit(() => {}, () => void this.browse(this.shapePath, "import_shape", "Shape", "Shapes (*.txt *.csv);;All files (*.*)"));
+  private shapePath = new PathEdit(() => {}, () => void this.browse(this.shapePath, "import_shape"));
   private shapeSample: NumberBox;
   private shapeName = element("input");
   private shapeView = new LaneView({ fill: true });
@@ -207,8 +204,7 @@ class AddressingEditorWindow implements View {
     this.timeUnits.value = this.timeUnitName;
     edits.append(this.addGate.root, this.group.root, this.up.root, this.down.root, this.duplicate.root, this.remove.root, element("span", "spacer"),
       element("span", "row-label", "Time in"), this.timeUnits.root, this.fileButton.root);
-    this.csvSegment = new NumberBox("Segment length (ns)", true, () => [1, null], () => TICK_NS);
-    this.csvSegment.show(TICK_NS * 62);
+    this.csvSegment = new NumberBox("Segment length (ns)", true, () => [1, null], () => this.tickNs());
     const csv = form("addr-popup-form");
     const csvActions = element("div", "form-actions");
     csvActions.append(command("Import", () => {
@@ -238,7 +234,7 @@ class AddressingEditorWindow implements View {
     // Tones
     this.toneTable = new TableView<Tone>([
       { key: "index", title: "Tone", text: tone => String(tone.index) },
-      { key: "label", title: "Label", left: true, text: tone => tone.label ?? "", commit: (tone, text) => this.setTone(tone, { label: text }) },
+      { key: "label", title: "Label", left: true, text: tone => tone.label, commit: (tone, text) => this.setTone(tone, { label: text }) },
       { key: "frequency", title: "Frequency (MHz)", text: tone => inUnit(tone.frequency_hz, this.frequencyScale()), commit: (tone, text) => {
         const value = this.number(text, false);
         if (value !== null) this.setTone(tone, { frequency_hz: Math.round(value * this.frequencyScale()) });
@@ -290,8 +286,7 @@ class AddressingEditorWindow implements View {
     this.shapeBox.header.append(this.shapeSummary);
     this.shapeBox.body.append(this.shapeView.root);
     shapesPage.append(shapeBar, this.shapeTable.root, this.shapeBox.root);
-    this.shapeSample = new NumberBox("Sample length (ns)", true, () => [1, null], () => TICK_NS);
-    this.shapeSample.show(TICK_NS * 62);
+    this.shapeSample = new NumberBox("Sample length (ns)", true, () => [1, null], () => this.tickNs());
     this.shapeName.type = "text";
     this.shapeName.spellcheck = false;
     this.shapeName.placeholder = "the file's name";
@@ -340,7 +335,8 @@ class AddressingEditorWindow implements View {
   private shapes(): Shape[] { return this.state?.shapes ?? []; }
   private frequencyScale(): number { return scaleOf(FREQUENCY_UNITS, this.frequencyUnit); }
   private timeScale(): number { return scaleOf(TIME_UNITS, this.timeUnitName); }
-  private tickNs(): number { return this.catalog.tick_ns ?? TICK_NS; }
+  /** One segment tick in ns, the catalogue's (the page is shown once it holds it; before, a box's stepper asks a step of 1). */
+  private tickNs(): number { return this.catalog?.tick_ns ?? 1; }
   private number(text: string, integer: boolean): number | null {
     const value = Number(text);
     if (text === "" || !Number.isFinite(value)) { this.refusal = `Not a number: ${text}`; this.showStrip(); return null; }
@@ -540,23 +536,30 @@ class AddressingEditorWindow implements View {
   }
 
   /** A file's Browse…: the dialog's caption and filter as the editor's catalogue names them. */
-  private async browse(edit: PathEdit, file: "import_csv" | "import_shape", title: string, filter: string): Promise<void> {
-    const spec = this.catalog.files?.[file];
-    const path = await this.ctx.transport.choosePath({ title: spec?.title ?? title, filter: spec?.filter ?? filter, start: edit.value });
+  private async browse(edit: PathEdit, file: "import_csv" | "import_shape"): Promise<void> {
+    const spec = this.catalog!.files[file];
+    const path = await this.ctx.transport.choosePath({ title: spec.title, filter: spec.filter, start: edit.value });
     if (path) edit.value = path;
+  }
+
+  /** An import's popup, its length box at the chosen output's segment length (SPEC §7.9: a default with a source). */
+  private openAtSegment(popup: Popup, box: NumberBox): void {
+    const output = this.output();
+    if (!popup.open && output) box.show(output.segment_ticks * this.tickNs());
+    popup.toggle();
   }
 
   private fileMenu(): void {
     new Menu([
-      { label: "Import vendor CSV…", title: "Read a vendor CSV table into this output: its tones, a shape for each sequence, a gate for each", action: () => this.csvPopup.toggle() },
+      { label: "Import vendor CSV…", title: "Read a vendor CSV table into this output: its tones, a shape for each sequence, a gate for each", action: () => this.openAtSegment(this.csvPopup, this.csvSegment) },
       { label: "Export for vendor software…", title: "Write this output's compiled program as the vendor software's CSV table", action: () => void this.exportCsv() },
     ]).openBelow(this.fileButton.root);
   }
 
   private async exportCsv(): Promise<void> {
     const label = this.output()?.label ?? `AWG${this.awg}`;
-    const spec = this.catalog.files?.export_csv;
-    const path = await this.ctx.transport.choosePath({ title: `${spec?.title ?? "Export"} · ${label}`, filter: spec?.filter ?? "Vendor CSV tables (*.csv)", start: spec?.name ?? "", save: true });
+    const spec = this.catalog!.files.export_csv;
+    const path = await this.ctx.transport.choosePath({ title: `${spec.title} · ${label}`, filter: spec.filter, start: spec.name, save: true });
     if (path) this.send("export_csv", { awg: this.awg, path }, "Exporting the vendor table…");
   }
 
@@ -568,32 +571,31 @@ class AddressingEditorWindow implements View {
     if (state.error && state.request && !(this.state?.error && state.error.endsWith(this.state.error))) this.refusal = state.error;
     const message = state.addressing_editor as Notice | undefined;
     if (message && message.device === this.device && message.notice) {
-      const notice = message.notice;
-      if (notice.catalog) this.catalog = notice.catalog;
-      const editor = (notice.state ?? notice) as EditorState;
-      if ("status" in editor) { this.state = editor; this.refusal = ""; }
+      if (message.notice.catalog) this.catalog = message.notice.catalog;
+      this.state = message.notice.state;
+      this.refusal = "";
     }
     this.show();
   }
 
-  ready(): boolean { return Boolean(this.refusal) || this.state !== null; }
+  ready(): boolean { return Boolean(this.refusal) || (this.state !== null && this.catalog !== null); }
 
   status(): void { this.showStrip(); }
 
   private show(): void {
     const state = this.state;
     this.showStrip();
-    if (!state) return;
+    if (!state || !this.catalog) return;
     const outputs = state.awgs;
     this.outputs.setChoices(outputs.map(output => [output.awg, output.label] as [Value, string]));
     if (!outputs.some(output => output.awg === this.awg) && outputs[0]) this.awg = outputs[0].awg;
     this.outputs.setCurrent(this.awg);
     this.outputs.disabled = !outputs.length;
     const output = this.output(), live = state.open, compiled = output?.compiled ?? null;
-    const over = (item: Output): boolean => Boolean(item.compiled && item.compiled.peak_sum > item.amplitude_limit);
+    const over = (item: Output): boolean => item.compiled.peak_sum > item.amplitude_limit;
     // Header: where the output stands, and the card.
     if (output) {
-      const stands = !live ? "card not open" : output.safe || state.safe ? "all off" : output.armed ? `armed, waiting for ${output.trigger_input ?? "its trigger"}` : "not armed";
+      const stands = !live ? "card not open" : output.safe || state.safe ? "all off" : output.armed ? `armed, waiting for ${output.trigger_input}` : "not armed";
       const gates = this.entries(output).filter(entry => !isBlock(entry.item)).length;
       setElided(this.headline, `${this.tonesOf(output).length} tones · ${gates} gate${gates === 1 ? "" : "s"} · ${stands}${state.dirty ? " · the draft differs from the card" : ""}`);
       setState(this.dot, !live || state.error ? "error" : output.safe || state.safe ? "warning" : output.armed ? "running" : "idle");
@@ -663,12 +665,12 @@ class AddressingEditorWindow implements View {
     this.removeShape.title = uses.length ? `Used by ${uses.join(", ")}: remove those gates' use of it first` : "Remove this shape from the library";
     this.showShape(chosen);
     // The strip's commands: Write is held while an output does not compile, or its peak sum is over the limit.
-    const held = outputs.filter(item => !item.compiled?.ok || over(item));
-    const writable = state.write_enabled ?? (live && !held.length);
+    const held = outputs.filter(item => !item.compiled.ok || over(item));
+    const writable = state.write_enabled;
     this.write.disabled = !writable;
     this.write.setDirty(writable && state.dirty);
     this.write.title = !live ? "The card is not open" : held.length
-      ? held.map(item => `${item.label}: ${item.compiled?.issues[0] ?? (over(item) ? `peak amplitude sum ${item.compiled?.peak_sum} is over ${item.amplitude_limit}` : "not compiled")}`).join("\n")
+      ? held.map(item => `${item.label}: ${item.compiled.issues[0] ?? `peak amplitude sum ${item.compiled.peak_sum} is over ${item.amplitude_limit}`}`).join("\n")
       : "Write both outputs' programs to the card and wait for the trigger; this becomes the device's saved configuration";
     this.revert.disabled = !live || !state.dirty;
     this.safe.disabled = !live;
@@ -684,7 +686,7 @@ class AddressingEditorWindow implements View {
     const tones = new Map(this.tonesOf(output).map(tone => [tone.index, tone]));
     const spans = (output?.lanes ?? []).flatMap(lane => lane.spans);
     const top = Math.max(1, ...spans.map(span => Math.abs(span.scale)));
-    const end = Math.max(output?.compiled?.duration_ns ?? 0, ...spans.map(span => span.end_ns), 1);
+    const end = Math.max(output?.compiled.duration_ns ?? 0, ...spans.map(span => span.end_ns), 1);
     // A lane for each tone the program uses.
     const lanes: Lane[] = (output?.lanes ?? []).filter(lane => lane.spans.length).map(lane => {
       const tone = tones.get(lane.tone);
@@ -717,20 +719,19 @@ class AddressingEditorWindow implements View {
   private showBoard(state: EditorState): void {
     const board = state.board;
     const value = (key: string, text: string): void => { const readout = this.boardValues.get(key); if (readout) readout.text = text; };
-    value("card", cardId(board.card_id));
-    value("bus", board.bus === null ? "—" : String(board.bus));
+    value("card", board.card_id);
+    value("bus", String(board.bus));
     value("opened", board.opened ? "Yes" : "No");
-    value("clock", `${board.clock_mode}${board.clock_mhz === null ? "" : ` · ${board.clock_mhz} MHz`}`);
+    value("clock", `${board.clock_mode} · ${board.clock_mhz} MHz`);
     value("mode", board.tone_mode);
     value("temperature", board.temperature_c === null ? "—" : `${board.temperature_c.toFixed(1)} °C`);
-    const checks = state.hardware_checks ?? [];
-    const words = checks.map(check => typeof check === "string" ? check : [check.title ?? check.text ?? "", check.title ? check.text ?? check.detail ?? "" : check.detail ?? ""].filter(Boolean).join(": "));
+    const checks = state.hardware_checks, words = checks;
     if (JSON.stringify(words) !== this.checks.dataset.words) {
       this.checks.dataset.words = JSON.stringify(words);
       this.checks.replaceChildren(...words.map(text => element("p", "note wrap addr-check", text)));
     }
     this.checksTitle.hidden = !checks.length;
-    this.boardButton.text = `Card ${cardId(board.card_id)}${board.temperature_c === null ? "" : ` · ${board.temperature_c.toFixed(1)} °C`}`;
+    this.boardButton.text = `Card ${board.card_id}${board.temperature_c === null ? "" : ` · ${board.temperature_c.toFixed(1)} °C`}`;
   }
 
   private showStrip(): void {
