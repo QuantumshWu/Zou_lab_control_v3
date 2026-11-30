@@ -1,0 +1,67 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Device Manager discovered list tests</title>
+<link rel="stylesheet" href="../style.css">
+<script src="../dist/scale.js"></script>
+<style>body { height: 100vh; } #result { position: fixed; left: 0; bottom: 0; margin: 0; opacity: 0; pointer-events: none; }</style>
+<pre id="result">pending</pre>
+<script type="module">
+// Run with tools/test_ui.ps1 (or headless Edge at 1920×1080: ?shot=1 leaves the window shown for a picture).
+// The Device Manager over a fake transport: a scan's finds (a camera, two addressing cards, a waveform generator)
+// and a loaded session. A row's words stand on one baseline: the name, the type line and the Add command's word.
+import {deviceManager} from '../dist/views/device_manager.js';
+const assert=(condition,message)=>{if(!condition)throw Error(message)};
+const results=[];
+const check=async(name,test)=>{window.__at=name;await test();results.push(name)};
+const frame=()=>new Promise(resolve=>requestAnimationFrame(()=>resolve()));
+
+const discovered=[
+  {instance_id:'dcam_0',role:'dcam_0',type_id:'camera.dcam',parameters:{}},
+  {instance_id:'addressing_44f8a8',role:'addressing_44f8a8',type_id:'addressing.biaozhang_pxied01',parameters:{location:'PCIROOT(0)#PCI(1C04)#PCI(0000)#PCI(0800)#PCI(0000)'}},
+  {instance_id:'addressing_5b1d0e',role:'addressing_5b1d0e',type_id:'addressing.biaozhang_pxied01',parameters:{location:'PCIROOT(0)#PCI(1C04)#PCI(0000)#PCI(1000)#PCI(0000)'}},
+  {instance_id:'dg4000_USB0__0x1AB1__0x0641',role:'dg4000_USB0__0x1AB1__0x0641',type_id:'waveform.dg4000',parameters:{}},
+];
+const device=(instance_id,role,type_id,family,more={})=>({instance_id,role,type_id,family,controls:[],state:'open',pending:null,error:null,claimed_by:[],physical_outputs:[],commands:[],published:false,publishable:true,...more});
+const devices=[device('camera','camera','camera.dcam','camera'),device('aod','aod','addressing.biaozhang_pxied01','addressing'),
+  device('dg4000','dg4000','waveform.dg4000','waveform',{held_by:'another client'})];
+const types=[{type_id:'camera.dcam',family:'camera',family_label:'Camera',addable:true,discoverable:true},
+  {type_id:'addressing.biaozhang_pxied01',family:'addressing',family_label:'Addressing',addable:true,discoverable:true},
+  {type_id:'waveform.dg4000',family:'waveform',family_label:'Waveform',addable:true,discoverable:true}];
+const apparatus={path:'C:\\lab\\apparatus.json',dirty:false,types,unavailable:[],templates:[],discovered,action:'apply',busy:null};
+const calls=[];
+const transport={pending:new Map(),lastError:'',notice:null,busyText:()=>'',send:c=>{calls.push(c);return calls.length},post:c=>calls.push(c),
+  request:c=>{calls.push(c);return Promise.resolve(null)}};
+const ctx={transport,latest:{type:'state',apparatus,devices},show:()=>{}};
+const host=document.createElement('div');host.className='shell-views';document.body.prepend(host);
+const view=deviceManager(ctx);view.root.classList.add('window');host.append(view.root);
+view.update({type:'state',apparatus,devices});
+await frame();await frame();
+
+/** The top of a node's text line box (one font: equal tops = one baseline). */
+const textTop=node=>{const walker=document.createTreeWalker(node,NodeFilter.SHOW_TEXT);const text=walker.nextNode();assert(text,`no text in ${node.className}`);
+  const range=document.createRange();range.selectNodeContents(text);return range.getBoundingClientRect().top};
+try {
+  await check('the discovered list: a row each, the name, the type line and Add on one baseline',async()=>{
+    const rows=[...view.root.querySelectorAll('.config-column.right .group')[0].querySelectorAll('.list-row')];
+    assert(rows.length===discovered.length,`rows ${rows.length}`);
+    for(const row of rows){
+      const [title,detail,add]=[row.querySelector('.list-title'),row.querySelector('.list-detail'),row.querySelector('button')];
+      // One font and size: their text boxes' tops equal is one baseline.
+      const lines=[textTop(title),textTop(detail),textTop(add)];
+      assert(Math.max(...lines)-Math.min(...lines)<0.75,`${title.textContent}: text tops (name, type line, Add) ${lines.map(y=>y.toFixed(2)).join(', ')}`);
+    }
+  });
+  await check('the loaded session: a name over its type, the commands beside them',async()=>{
+    const rows=[...view.root.querySelectorAll('.config-column.right .group')[1].querySelectorAll('.list-row')];
+    assert(rows.length===devices.length,`rows ${rows.length}`);
+    for(const row of rows){
+      const [title,detail]=[row.querySelector('.list-title'),row.querySelector('.list-detail')];
+      assert(textTop(detail)>textTop(title),`${title.textContent}: its type not under its name`);
+    }
+  });
+  document.getElementById('result').textContent=JSON.stringify({passed:true,count:results.length,results});
+} catch(error) {
+  document.getElementById('result').textContent=JSON.stringify({passed:false,count:results.length,results,error:String(error&&error.stack||error)});
+}
+if(new URLSearchParams(location.search).get('shot'))document.body.dataset.shot='ready';
+</script>

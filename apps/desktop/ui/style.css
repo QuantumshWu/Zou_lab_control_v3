@@ -211,7 +211,10 @@ button.quiet.disclosure { color: var(--text); }
 .list-row { display: flex; align-items: center; gap: var(--row-gap); min-width: 0; }
 .list-identity { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .list-title, .list-detail { line-height: var(--font-line); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.list-row > .list-detail { flex: 1; min-width: 0; padding-bottom: var(--cap-lift); }
+/* A line of text standing in a row of controls is centred on its capitals, as the controls' words are (the
+ * cap lift under it, as .row-label): the name and the detail alike, so a row's words share one baseline. */
+.list-row > :is(.list-title, .list-detail) { padding-bottom: var(--cap-lift); }
+.list-row > .list-detail { flex: 1; min-width: 0; }
 .list-detail.error { color: var(--red-dark); }
 /* DeviceControlView: one column budget for the headings and every row. */
 .device-control { display: flex; flex-direction: column; gap: var(--row-gap); padding: var(--window-pad); min-height: 0; overflow: auto; }
