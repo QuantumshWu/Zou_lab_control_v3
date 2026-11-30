@@ -42,7 +42,7 @@ function compile(items){
   items.forEach((item,at)=>{if('repeat' in item)for(let n=0;n<item.repeat;n++)item.items.forEach((g,inner)=>place(g,[at,inner]));else place(item,[at])});
   return {lanes:[...lanes].sort((a,b)=>a[0]-b[0]).map(([tone,spans])=>({tone,spans})),duration_ns:cursor};
 }
-const tone=index=>({index,frequency_hz:85_000_000+index*250_000,amplitude:0,phase:index*300,label:index%7===0?`row ${index/7}`:null,note:index===48?'重排使能=0 with segments: its sequence was not loaded':null});
+const tone=index=>({index,frequency_hz:85_000_000+index*250_000,amplitude:0,phase:index*300,label:index%7===0?`row ${index/7}`:'',note:index===48?'重排使能=0 with segments: its sequence was not loaded':null});
 function output(awg,items,more={}){
   const {lanes,duration_ns}=compile(items);
   return {awg,label:`AWG${awg} (DAC${awg+1})`,trigger_input:awg?'DIO8':'DIO7',tones:range(0,awg?14:49).map(tone),segment_ticks:62,program:items,lanes,
@@ -51,7 +51,8 @@ function output(awg,items,more={}){
 }
 const bad=()=>output(1,[gate(range(0,7),'gauss',5600,0),gate(range(7,7),'flat',3000,100)],{armed:false,
   compiled:{ok:false,issues:['Row 2: gap 100 ns is not a whole number of 248 ns segments','Segment 0: amplitude sum 39600 is over 32767'],duration_ns:0,segments_used:0,segments_limit:4096,peak_sum:39_600,peak_segment:0,resolution_ns:SEGMENT_NS}});
-const state=(more={})=>({editor_kind:'addressing',open:true,device:'addr',status:'Armed: AWG0 waits for DIO7',status_word:'idle',error:null,dirty:true,safe:false,
+// The device's word on writing (SPEC §4.2 write_enabled): open, and both outputs compile.
+const state=(more={})=>({editor_kind:'addressing',open:true,device:'addr',status:'Armed: AWG0 waits for DIO7',status_word:'idle',error:null,dirty:true,safe:false,write_enabled:false,
   board:{card_id:'0x170000',bus:23,opened:true,clock_mode:'internal',clock_mhz:125,tone_mode:'2x64',temperature_c:41.25},
   awgs:[output(0,program),bad()],shapes:usedBy(shapes,[program,bad().program]),limits:{channels:64,segments:4096,amplitude_limit:32767},
   hardware_checks:['Whether one played sequence needs reloading before the next trigger','The sequence phase: a change per segment or a value'],...more});
@@ -59,6 +60,8 @@ const state=(more={})=>({editor_kind:'addressing',open:true,device:'addr',status
 /** Each shape's users as the device names them (test data only). */
 function usedBy(list,programs){return list.map(shape=>({...shape,used_by:programs.flatMap((items,awg)=>items.flatMap((item,at)=>
   'repeat' in item?item.items.flatMap((g,inner)=>g.shape===shape.name?[`AWG${awg} (DAC${awg+1}) row ${at+1}.${inner+1}`]:[]):item.shape===shape.name?[`AWG${awg} (DAC${awg+1}) row ${at+1}`]:[]))}))}
+const CATALOG={tick_ns:4,files:{import_csv:{name:'',filter:'Vendor CSV tables (*.csv)',title:'Import vendor CSV'},
+  export_csv:{name:'addressing.csv',filter:'Vendor CSV tables (*.csv)',title:'Export for vendor software'},import_shape:{name:'',filter:'Shapes (*.txt *.csv)',title:'Import shape'}}};
 function setup(){
   const calls=[];
   const transport={pending:new Map(),lastError:'',notice:null,busyText:()=>'',
@@ -68,14 +71,14 @@ function setup(){
   const ctx={transport,latest:{type:'state',devices:[{instance_id:'addr',role:'addressing',state:'open'}]},show:()=>{}};
   const host=document.createElement('div');host.className='shell-views';document.body.prepend(host);
   const view=addressingEditor('addr')(ctx);view.root.classList.add('window');host.append(view.root);
-  const notify=value=>view.update({type:'state',addressing_editor:{device:'addr',notice:{state:value,catalog:{tick_ns:4}}}});
+  const notify=value=>view.update({type:'state',addressing_editor:{device:'addr',notice:{state:value,catalog:CATALOG}}});
   const sent=name=>calls.filter(c=>c.action===`addr__editor_${name}`);
   const $=selector=>view.root.querySelector(selector), $$=selector=>[...view.root.querySelectorAll(selector)];
   const page=()=>view.root.querySelector('.tab-page:not([hidden])');
   const button=(words,within=document)=>[...within.querySelectorAll('button')].find(node=>(node.querySelector('.words > .current')??node).textContent.trim().replace(/\*$/,'')===words);
   const tab=words=>$$('.tab').find(node=>node.textContent.trim()===words);
   const show=words=>tab(words).dispatchEvent(new MouseEvent('mousedown',{bubbles:true,button:0}));
-  const rows=()=>[...page().querySelectorAll('.addr-table-row:not(.head)')];
+  const rows=()=>[...page().querySelectorAll('.table-row:not(.head)')];
   const pick=node=>node.firstElementChild.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,button:0,pointerId:1}));
   const type=(cell,text)=>{cell.dispatchEvent(new MouseEvent('dblclick',{bubbles:true}));const input=cell.querySelector('input');assert(input,'no editor');input.value=text;input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}))};
   return {view,ctx,calls,notify,sent,$,$$,page,button,tab,show,rows,pick,type};
@@ -123,6 +126,15 @@ try {
    t.pick(t.rows()[5]);t.button('Remove',t.page()).click();equal(lastProgram().items.length,program.length-1,'removed');
    t.pick(t.rows()[3]);assert(t.button('Repeat').disabled,'Repeat on a block\'s gate (one level only)');
  });
+ await check('an empty gate (Add gate) is a draft: the compiler\'s issue is listed and Write is held, the row kept',async()=>{
+   const empty={tones:[],shape:'gauss',scale:0,phase:0,gap_ns:0,with_previous:false};
+   const awg0=output(0,[...program,empty],{compiled:{...output(0,program).compiled,ok:false,issues:['Row 7 has no tones']}});
+   t.notify(state({awgs:[awg0,output(1,program.slice(0,2))]}));await frame();
+   equal(t.rows().length,9,'the empty gate\'s row');equal(t.rows()[8].querySelector('.check-combo-text').textContent,'no tones','its tones');
+   equal([...t.page().querySelectorAll('.addr-issue')].map(n=>n.textContent),['Row 7 has no tones'],'the issue');
+   assert(t.button('Write to card').disabled&&t.button('Write to card').title.startsWith('AWG0 (DAC1): Row 7 has no tones'),'Write not held');
+   t.notify(state());await frame();
+ });
  await check('a folded block hides its gates',async()=>{
    t.rows()[2].querySelector('.disclosure').click();await frame();
    equal(t.rows().length,6,'folded');t.rows()[2].querySelector('.disclosure').click();await frame();equal(t.rows().length,8,'unfolded');
@@ -143,7 +155,7 @@ try {
    const length=name=>{const probe=document.createElement('div');probe.style.height=`var(${name})`;document.body.append(probe);const h=probe.getBoundingClientRect().height;probe.remove();return h};
    const box=canvas.getBoundingClientRect(), y=box.top+length('--table-header-h')+length('--lane-h')/2;
    let picked=null;
-   for(let x=box.left+2;x<box.right&&!picked;x+=3){canvas.dispatchEvent(new MouseEvent('click',{bubbles:true,clientX:x,clientY:y}));picked=t.page().querySelector('.addr-table-row.selected')}
+   for(let x=box.left+2;x<box.right&&!picked;x+=3){canvas.dispatchEvent(new MouseEvent('click',{bubbles:true,clientX:x,clientY:y}));picked=t.page().querySelector('.table-row.selected')}
    assert(picked,'no gate picked by a click');equal(picked.firstElementChild.textContent,'1','the first tone\'s first gate');
  });
  await check('an output that does not compile: its issues listed, its peak sum red, Write held and saying why',async()=>{
@@ -167,16 +179,18 @@ try {
    assert(t.calls.some(c=>c.action==='choose_file(save)'),'export used an open dialog');
    equal(t.sent('export_csv').at(-1),{action:'addr__editor_export_csv',awg:0,path:'C:\\data\\file.csv'},'export');
  });
- await check('Tones: the table, a typed label and frequency, Add and Remove tone, Fill frequencies…',async()=>{
+ await check('Tones: the table, a typed label and frequency sent as whole rows, Add and Remove tone, Fill frequencies…',async()=>{
    t.show('Tones');await frame();
    equal(t.rows().length,49,'rows');
    equal([...t.rows()[7].children].map(c=>c.textContent),['7','row 1','86.75','0','2100',''],'a row');
    assert(t.rows()[48].classList.contains('noted'),'a note not marked');
    t.type(t.rows()[3].querySelector('[data-column="label"]'),'probe');
-   equal(t.sent('set_tones').at(-1),{action:'addr__editor_set_tones',awg:0,tones:[{index:3,label:'probe'}]},'label');
+   equal(t.sent('set_tones').at(-1),{action:'addr__editor_set_tones',awg:0,tones:[{index:3,frequency_hz:85_750_000,amplitude:0,phase:900,label:'probe'}]},'a label sent with its whole row');
    t.type(t.rows()[3].querySelector('[data-column="frequency"]'),'85.7501');
-   equal(t.sent('set_tones').at(-1).tones,[{index:3,frequency_hz:85_750_100}],'frequency');
-   t.button('Add tone').click();equal(t.sent('set_tones').at(-1).tones,[{index:49}],'add');
+   equal(t.sent('set_tones').at(-1).tones,[{index:3,frequency_hz:85_750_100,amplitude:0,phase:900,label:''}],'a frequency sent with its whole row, its label kept');
+   t.type(t.rows()[7].querySelector('[data-column="frequency"]'),'86.8');
+   equal(t.sent('set_tones').at(-1).tones,[{index:7,frequency_hz:86_800_000,amplitude:0,phase:2100,label:'row 1'}],'the label stays with a frequency change');
+   t.button('Add tone').click();equal(t.sent('set_tones').at(-1).tones,[{index:49,frequency_hz:0,amplitude:0,phase:0,label:''}],'add a whole silent row');
    t.pick(t.rows()[5]);t.button('Remove tone').click();equal(t.sent('set_tones').at(-1).tones,[{index:5,remove:true}],'remove');
    t.button('Fill frequencies…').click();await frame();
    const boxes=[...document.querySelectorAll('.popup:popover-open .spin input')];['80','0.5','0','49'].forEach((v,i)=>{boxes[i].value=v});
@@ -209,11 +223,15 @@ try {
    t.button('Refresh',popup).click();equal(t.sent('refresh').length,1,'refresh');
  });
  await check('the strip\'s commands: Write, Trigger once and Stop of the chosen output, All off, Revert',async()=>{
-   t.notify(state({awgs:[output(0,program),output(1,program.slice(0,2))]}));await frame();
+   t.notify(state({write_enabled:true,awgs:[output(0,program),output(1,program.slice(0,2),{armed:false})]}));await frame();
    assert(!t.button('Write to card').disabled&&t.button('Write to card').textContent.endsWith('*'),'Write not ready while both compile');
    for(const words of ['Write to card','Trigger once','Stop','All off','Revert'])t.button(words).click();
    equal(t.calls.slice(-5).map(c=>[c.action.replace('addr__editor_',''),c.awg]),[['write',undefined],['trigger_once',0],['stop',0],['safe',undefined],['revert',undefined]],'commands');
    assert(t.button('All off').classList.contains('destructive')&&t.button('Write to card').classList.contains('primary'),'roles');
+   t.$$('.header .segmented button')[1].click();await frame();
+   assert(t.button('Trigger once').disabled&&t.button('Trigger once').title.startsWith('AWG1 (DAC2) is not armed'),'Trigger once on an output not armed');
+   assert(!t.button('Stop').disabled,'Stop held on an output not armed');
+   t.$$('.header .segmented button')[0].click();await frame();
  });
  await check('a card not open: its commands held, the strip says the editor\'s error',async()=>{
    t.notify(state({open:false,error:'Card 0x170000 not found: found 0x180000'}));await frame();

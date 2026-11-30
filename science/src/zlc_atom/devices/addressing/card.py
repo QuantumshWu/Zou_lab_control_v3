@@ -10,9 +10,11 @@ reflection only: docs/devices/BIAOZHANG_ADDRESSING.md lists each finding):
 
 * open: ``Card_Find`` (the configured id must be among the cards found; no other is
   opened), ``Card_Close`` then ``Card_Open`` (a handle an earlier open left is released
-  first: the DLL has no query for it; the vendor program does the same), the clock
-  (``ClockCard_REFCLK_Freq``, ``ClockCard_REFCLK_Mode``, DLL #9, #10), ``Clock_Sync_End``
-  (#11, manual §3.2), ``setParams`` (#21: the tone mode);
+  first: the DLL has no query for it; the vendor program does the same), ``PC_Reset`` (#8),
+  the clock (``ClockCard_REFCLK_Freq``, ``ClockCard_REFCLK_Mode``, #9, #10), ``Clock_Sync_End``
+  (#11) -- manual §3.2's procedure for changing the reference clock, which is also right for
+  setting it the first time, so every open follows it (SPEC §7.7) -- and ``setParams`` (#21:
+  the tone mode);
 * write, per output (manual §1 "运行过程": tones set, tones generated, sequence set,
   sequence played on trigger): ``ra_stop`` and ``awg_rst`` (#24, #25: leave a sequence
   under way; the loaded tables are kept, manual §3.3), ``ssb_param_set`` for every tone
@@ -63,8 +65,7 @@ HARDWARE_CHECKS = (
     "Whether ra_run (Trigger once) starts the sequence at once or arms the output for its trigger input.",
     "The full scale of the initial phase code (the lab's tables reach 14912; shown as a raw code).",
     "Which output carries the tones in 1 x 128 mode (the vendor manual calls the tone mode inert in its own program).",
-    "Whether Clock_Sync_End may be repeated on an already synchronised card, and that changing the clock "
-    "needs PC_Reset first (vendor manual); v3 does not reset at open.",
+    "That every open's PC_Reset -> reference clock -> Clock_Sync_End (the manual's procedure for changing the clock, used for the first setting too) leaves the front panel light green after its yellow blink, and whether PC_Reset needs a wait before the clock is set (v3 waits for nothing).",
     "That All off (sequences stopped and cleared, every amplitude 0) leaves both outputs silent.",
 )
 
@@ -165,6 +166,7 @@ class AddressingCard:
             self._call("Card_Open")
             self.opened = True
             try:
+                self._call("PC_Reset")
                 self._call("ClockCard_REFCLK_Freq", self.clock_mhz)
                 self._wait(0.001)
                 self._call("ClockCard_REFCLK_Mode", CLOCK_MODES[self.clock_mode])
@@ -236,14 +238,17 @@ class AddressingCard:
                 self._program(awg)
             self.on_card = tuple(awg.card_digest() for awg in compiled)
             self.armed = [bool(awg.sequences) for awg in compiled]
-            self.saved, self._saved_card = config, self.on_card
-            self._saved_armed = list(self.armed)
-            self.restore_note = ""
+            # Saved first, marked saved after (SPEC §7.6): a configuration the next open would not find is not the
+            # saved one, so the draft stays dirty and the status says the card holds what the file does not.
             if keep and self.store is not None:
                 try:
                     self.store.save(config)
                 except Exception as error:
-                    raise RuntimeError(f"written to the card, but not saved for the next open ({self.store.path}): {error}") from error
+                    raise RuntimeError(f"written to the card, but not saved ({self.store.path}: {error}); the next open "
+                                       "writes back the configuration saved before") from error
+            self.saved, self._saved_card = config, self.on_card
+            self._saved_armed = list(self.armed)
+            self.restore_note = ""
             _LOG.info("WRITTEN card=%s digest=%s awg0=%d segments awg1=%d segments device=%s", self.card_text,
                       config.digest(), compiled[0].segment_count, compiled[1].segment_count, self.identity)
 
@@ -292,34 +297,48 @@ class AddressingCard:
             _LOG.info("STOPPED awg=%d card=%s device=%s", awg, self.card_text, self.identity)
 
     def all_off(self) -> None:
-        """Both outputs silent: sequences stopped and cleared, every tone's amplitude 0."""
+        """Both outputs silent: sequences stopped and cleared, every tone's amplitude 0.
+
+        Every step of both outputs is tried whatever another answered (SPEC §7.3): one failed call never
+        leaves the other output playing.  Only when all succeed is the card safe; otherwise every failed
+        step is named in one error.
+        """
 
         with self._lock:
             self._require_open()
-            self.on_card, self.armed = None, [False, False]
+            self.on_card, self.armed, self.safe = None, [False, False], False
+            failed: list[str] = []
+
+            def attempt(function: str, *args: Any) -> None:
+                try:
+                    self._call(function, *args)
+                except Exception as error:  # noqa: BLE001 -- collected: the remaining steps still run
+                    failed.append(str(error) if isinstance(error, AddressingCardError) else f"{function}: {error}")
+
             for number in (0, 1):
-                self._call("ra_stop", number)
-                self._call("awg_rst", number)
+                attempt("ra_stop", number)
+                attempt("awg_rst", number)
                 for channel in range(self.channels):
-                    self._call("ra_param_set", number, channel, 0, 0, (), (), ())
+                    attempt("ra_param_set", number, channel, 0, 0, (), (), ())
                 for channel in range(self.channels):
-                    self._call("ssb_param_set", number, channel, 0, 0, 0)
-                self._call("ssb_param_init", number)
-                self._call("ssb_run", number)
+                    attempt("ssb_param_set", number, channel, 0, 0, 0)
+                attempt("ssb_param_init", number)
+                attempt("ssb_run", number)
+            if failed:
+                _LOG.warning("ALL OFF FAILED card=%s steps=%d device=%s", self.card_text, len(failed), self.identity)
+                raise RuntimeError(f"All off did not complete on card {self.card_text}: {len(failed)} steps failed "
+                                   f"(the others were done): " + "; ".join(failed))
             self.safe = True
             _LOG.info("ALL OFF card=%s device=%s", self.card_text, self.identity)
 
     def make_safe(self, output: str) -> None:
-        """Stop all: both outputs all off; the window is told (it shows the card off until Write to card)."""
+        """Stop all: both outputs all off; the window is told either way (it shows the card off until Write to card)."""
 
         del output
-        self.all_off()
-        self._told()
-
-    def _expected_armed(self) -> list[bool]:
-        """Which outputs wait for a trigger once the saved configuration is written."""
-
-        return list(self._saved_armed)
+        try:
+            self.all_off()
+        finally:
+            self._told()
 
     def snapshot(self) -> dict[str, object]:
         """The run record's account of this card, read once per run: the saved configuration's identifier and
@@ -331,7 +350,7 @@ class AddressingCard:
                 record["state"] = "off"
             elif not self.holds_saved():
                 record["state"] = "not the saved configuration"
-            elif self.armed != self._expected_armed():
+            elif self.armed != self._saved_armed:
                 record["state"] = "not armed again since a trigger or stop"
             else:
                 record["state"] = "armed"
@@ -364,8 +383,7 @@ class AddressingCard:
 
     def board(self) -> dict[str, Any]:
         return {"card_id": self.card_text, "bus": self.bus, "opened": self.opened, "clock_mode": self.clock_mode,
-                "clock_mhz": self.clock_mhz, "tone_mode": self.tone_mode, "temperature_c": self.temperature_c,
-                "model": self.model, "backend": self.backend.description}
+                "clock_mhz": self.clock_mhz, "tone_mode": self.tone_mode, "temperature_c": self.temperature_c}
 
     def device_info(self) -> dict[str, str]:
         return {"model": self.model, "card": f"{self.card_text} (bus {self.bus})", "driver": self.backend.description}

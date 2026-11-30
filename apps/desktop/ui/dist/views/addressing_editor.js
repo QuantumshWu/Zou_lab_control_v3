@@ -11,7 +11,7 @@
 // compilation, its rules and the card are the device's (its editor_* commands,
 // its `addressing_editor` notice); this page draws what the notice states and
 // sends what the operator does -- it compiles and checks nothing.
-import { CheckCombo, ComboBox, GroupBox, LaneView, Menu, PathEdit, Popup, Readout, Segmented, StatusStrip, TabWidget, command, element, form, frame, prompt, row, ruledList, setElided, setState, setText, setTitle, spinBox, statusDot, summary, switchButton, setChecked, timeText, } from "../fluent/index.js";
+import { CheckCombo, ComboBox, GroupBox, LaneView, Menu, PathEdit, TableView, Popup, Readout, Segmented, StatusStrip, TabWidget, command, element, form, frame, prompt, row, ruledList, setElided, setState, setText, setTitle, spinBox, statusDot, summary, switchButton, setChecked, timeText, } from "../fluent/index.js";
 import { queueStatus } from "../shell.js";
 const isBlock = (item) => "repeat" in item;
 const clone = (value) => JSON.parse(JSON.stringify(value));
@@ -22,10 +22,7 @@ const scaleOf = (units, unit) => units.find(([name]) => name === unit)?.[1] ?? 1
 /** A whole number of base units in `scale`, every digit it has. */
 const inUnit = (value, scale) => String(Number((value / scale).toFixed(Math.max(0, Math.round(Math.log10(scale))))));
 const code = (value) => String(Math.round(value));
-const cardId = (id) => id === null ? "—" : typeof id === "number" ? `0x${id.toString(16).toUpperCase()}` : id;
 const toneName = (tone) => tone.label ? `${tone.index} · ${tone.label}` : String(tone.index);
-/** One segment tick (SPEC §1: `awg_sequency_time_set` × 4 ns), until the catalogue says it. */
-const TICK_NS = 4;
 /** A number box that commits what is typed on Enter or on leaving it, and a step at once; the owner's value is
  * written into it only while it is not being typed into. */
 class NumberBox {
@@ -59,201 +56,6 @@ class NumberBox {
         this.spin.refresh();
     } }
 }
-/** FluentTableView: a header row that stays at the top, a hairline under each row, numbers set right in tabular
- * digits.  A click picks a row; a click on the picked row's typed cell, a double click, Enter or typing types into
- * it -- Enter or leaving commits, Escape cancels, Tab moves to the next typed cell; up and down pick the next row.
- * `classes` marks a row (muted, a block's, a child's). */
-class Table {
-    columns;
-    keyOf;
-    classes;
-    root = element("div", "addr-table card bordered");
-    head = element("div", "addr-table-row head");
-    rows = new Map();
-    order = [];
-    picked = null;
-    editing = null;
-    live = true;
-    chosen = () => { };
-    constructor(columns, keyOf, template, classes = () => ({})) {
-        this.columns = columns;
-        this.keyOf = keyOf;
-        this.classes = classes;
-        this.root.tabIndex = 0;
-        this.root.style.gridTemplateColumns = template;
-        this.root.append(this.head);
-        this.root.addEventListener("keydown", event => this.key(event));
-        this.titles();
-    }
-    /** Column words again (a unit changed). */
-    titles(words = {}) {
-        for (const column of this.columns)
-            if (words[column.key])
-                column.title = words[column.key];
-        this.head.replaceChildren(...this.columns.map(column => element("span", `addr-cell${column.left ? " left" : ""}`, column.title)));
-        for (const entry of this.rows.values())
-            this.fill(entry, false);
-    }
-    set disabled(disabled) {
-        this.live = !disabled;
-        this.root.classList.toggle("disabled", disabled);
-        if (disabled)
-            this.editing?.input.blur();
-    }
-    get current() { return this.picked; }
-    setRows(rows, picked) {
-        const order = rows.map(this.keyOf);
-        for (const key of [...this.rows.keys()])
-            if (!order.includes(key)) {
-                this.rows.get(key).node.remove();
-                this.rows.delete(key);
-            }
-        for (const item of rows) {
-            const key = this.keyOf(item);
-            let entry = this.rows.get(key);
-            const fresh = !entry;
-            if (!entry) {
-                entry = this.make(key, item);
-                this.rows.set(key, entry);
-            }
-            entry.row = item;
-            this.fill(entry, fresh);
-        }
-        if (order.join("\u0001") !== this.order.join("\u0001")) {
-            this.order = order;
-            this.root.replaceChildren(this.head, ...order.map(key => this.rows.get(key).node));
-        }
-        this.pick(picked && order.includes(picked) ? picked : null, false);
-    }
-    pick(key, reveal = true) {
-        this.picked = key;
-        for (const [at, entry] of this.rows)
-            entry.node.classList.toggle("selected", at === key);
-        if (reveal && key !== null)
-            this.rows.get(key)?.node.scrollIntoView({ block: "nearest" });
-    }
-    make(key, item) {
-        const node = element("div", "addr-table-row");
-        const cells = new Map();
-        for (const column of this.columns) {
-            const cell = element("span", `addr-cell${column.left ? " left" : ""}${column.control ? " control" : ""}`);
-            cell.dataset.column = column.key;
-            cells.set(column.key, cell);
-            node.append(cell);
-        }
-        node.addEventListener("pointerdown", event => {
-            if (event.button !== 0 || event.target.closest("input, button, select"))
-                return;
-            const column = event.target.closest("[data-column]")?.dataset.column;
-            const again = this.picked === key;
-            this.root.focus({ preventScroll: true });
-            if (!again) {
-                this.pick(key, false);
-                this.chosen(key);
-                return;
-            }
-            if (column)
-                setTimeout(() => this.edit(key, column, null));
-        });
-        node.addEventListener("dblclick", event => {
-            const column = event.target.closest("[data-column]")?.dataset.column;
-            if (column)
-                this.edit(key, column, null);
-        });
-        return { node, cells, row: item };
-    }
-    fill(entry, fresh) {
-        for (const [name, on] of Object.entries(this.classes(entry.row)))
-            entry.node.classList.toggle(name, on);
-        for (const column of this.columns) {
-            const cell = entry.cells.get(column.key);
-            if (column.tip)
-                setTitle(cell, column.tip(entry.row));
-            if (column.control) {
-                column.control(entry.row, cell, fresh);
-                continue;
-            }
-            if (this.editing?.key === this.keyOf(entry.row) && this.editing.column === column.key)
-                continue;
-            setText(cell, column.text?.(entry.row) ?? "");
-        }
-    }
-    typed(column, row) { return Boolean(column.commit && column.text && !column.control && (column.editable?.(row) ?? true)); }
-    /** One cell typed into, over the cell's whole box. */
-    edit(key, name, typed) {
-        const entry = this.rows.get(key), column = this.columns.find(item => item.key === name), cell = entry?.cells.get(name);
-        if (!entry || !column || !cell || !this.live || !this.typed(column, entry.row))
-            return;
-        this.editing?.input.blur();
-        if (this.picked !== key) {
-            this.pick(key);
-            this.chosen(key);
-        }
-        const draft = (row) => column.draft?.(row) ?? column.text(row);
-        const input = element("input");
-        input.type = "text";
-        input.spellcheck = false;
-        input.value = typed ?? draft(entry.row);
-        cell.replaceChildren(input);
-        this.editing = { key, column: name, input };
-        let done = false;
-        const finish = (keep, next) => {
-            if (done)
-                return;
-            done = true;
-            this.editing = null;
-            const text = input.value.trim(), row = this.rows.get(key)?.row ?? entry.row;
-            cell.textContent = column.text(row);
-            if (keep && text !== draft(row))
-                column.commit(row, text);
-            this.root.focus({ preventScroll: true });
-            if (next)
-                setTimeout(() => this.edit(key, next, null));
-        };
-        input.addEventListener("keydown", event => {
-            event.stopPropagation();
-            if (event.key === "Enter") {
-                event.preventDefault();
-                finish(true, null);
-            }
-            else if (event.key === "Escape") {
-                event.preventDefault();
-                finish(false, null);
-            }
-            else if (event.key === "Tab") {
-                event.preventDefault();
-                const typed = this.columns.filter(item => this.typed(item, entry.row)).map(item => item.key);
-                finish(true, typed[(typed.indexOf(name) + (event.shiftKey ? -1 : 1) + typed.length) % typed.length] ?? null);
-            }
-        });
-        input.addEventListener("blur", () => finish(true, null));
-        input.focus();
-        if (typed === null)
-            input.select();
-    }
-    key(event) {
-        if (this.editing || this.picked === null || event.target.closest("input, button, select"))
-            return;
-        const at = this.order.indexOf(this.picked);
-        const first = this.columns.find(column => this.typed(column, this.rows.get(this.picked).row))?.key;
-        if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-            event.preventDefault();
-            const next = this.order[Math.min(this.order.length - 1, Math.max(0, at + (event.key === "ArrowDown" ? 1 : -1)))];
-            if (next !== undefined && next !== this.picked) {
-                this.pick(next);
-                this.chosen(next);
-            }
-        }
-        else if ((event.key === "Enter" || event.key === "F2") && first) {
-            event.preventDefault();
-            this.edit(this.picked, first, null);
-        }
-        else if (/^[0-9.\-]$/.test(event.key) && !event.ctrlKey && !event.altKey && first) {
-            event.preventDefault();
-            this.edit(this.picked, first, event.key);
-        }
-    }
-}
 const pathKey = (path) => path.join(".");
 const pathWords = (path) => path.map(at => at + 1).join(".");
 // ------------------------------------------------------------------ the window
@@ -265,7 +67,7 @@ class AddressingEditorWindow {
     windowTitle;
     root = element("div", "window addressing-editor");
     state = null;
-    catalog = {};
+    catalog = null;
     named = "";
     /** A refusal of this window's own command, the newest word until the editor speaks again (as the SLM Editor's). */
     refusal = "";
@@ -298,7 +100,7 @@ class AddressingEditorWindow {
     /** The vendor's CSV table in and out, in one menu (as the Devices window's New… lists its templates). */
     fileButton = command("File…", () => this.fileMenu(), { title: "The vendor software's CSV table: import one into this output, or export this output for it" });
     csvPopup;
-    csvPath = new PathEdit(() => { }, () => void this.browse(this.csvPath, "import_csv", "Vendor CSV table", "Vendor CSV tables (*.csv)"));
+    csvPath = new PathEdit(() => { }, () => void this.browse(this.csvPath, "import_csv"));
     csvSegment;
     ticks;
     tickTime = new Readout("", true);
@@ -321,12 +123,12 @@ class AddressingEditorWindow {
     fillCount;
     // Shapes
     shapeTable;
-    importShapeButton = command("Import shape…", () => this.shapePopup.toggle(), { title: "Read a shape from a text file: one sample a line, its amplitude (0 to 1) and optionally its phase code" });
+    importShapeButton = command("Import shape…", () => this.openAtSegment(this.shapePopup, this.shapeSample), { title: "Read a shape from a text file: one sample a line, its amplitude (0 to 1) and optionally its phase code" });
     renameShape = command("Rename…", () => void this.rename());
     removeShape = command("Remove", () => { if (this.shape !== null)
         this.send("remove_shape", { name: this.shape }, "Removing the shape…"); }, { role: "destructive" });
     shapePopup;
-    shapePath = new PathEdit(() => { }, () => void this.browse(this.shapePath, "import_shape", "Shape", "Shapes (*.txt *.csv);;All files (*.*)"));
+    shapePath = new PathEdit(() => { }, () => void this.browse(this.shapePath, "import_shape"));
     shapeSample;
     shapeName = element("input");
     shapeView = new LaneView({ fill: true });
@@ -350,7 +152,7 @@ class AddressingEditorWindow {
         header.append(identity, this.outputs.root, this.headline, this.boardButton.root);
         this.boardPopup = new Popup(this.boardButton, this.boardForm(), ["--addr-board-min-w", "--addr-board-min-h"]);
         // Program
-        this.program = new Table([
+        this.program = new TableView([
             { key: "at", title: "#", text: entry => pathWords(entry.path) },
             { key: "tones", title: "Tones", left: true, control: (entry, cell, fresh) => this.tonesCell(entry, cell, fresh) },
             { key: "shape", title: "Shape", left: true, control: (entry, cell, fresh) => this.shapeCell(entry, cell, fresh) },
@@ -371,8 +173,7 @@ class AddressingEditorWindow {
         this.timeUnits.setChoices(TIME_UNITS.map(([unit]) => [unit, unit]));
         this.timeUnits.value = this.timeUnitName;
         edits.append(this.addGate.root, this.group.root, this.up.root, this.down.root, this.duplicate.root, this.remove.root, element("span", "spacer"), element("span", "row-label", "Time in"), this.timeUnits.root, this.fileButton.root);
-        this.csvSegment = new NumberBox("Segment length (ns)", true, () => [1, null], () => TICK_NS);
-        this.csvSegment.show(TICK_NS * 62);
+        this.csvSegment = new NumberBox("Segment length (ns)", true, () => [1, null], () => this.tickNs());
         const csv = form("addr-popup-form");
         const csvActions = element("div", "form-actions");
         csvActions.append(command("Import", () => {
@@ -402,13 +203,13 @@ class AddressingEditorWindow {
         this.lanes.picked = key => { this.gate = key; this.program.pick(key); this.show(); };
         programPage.append(edits, this.program.root, timing, this.issues, lanesCard);
         // Tones
-        this.toneTable = new Table([
+        this.toneTable = new TableView([
             { key: "index", title: "Tone", text: tone => String(tone.index) },
-            { key: "label", title: "Label", left: true, text: tone => tone.label ?? "", commit: (tone, text) => this.send("set_tones", { awg: this.awg, tones: [{ index: tone.index, label: text }] }) },
+            { key: "label", title: "Label", left: true, text: tone => tone.label, commit: (tone, text) => this.setTone(tone, { label: text }) },
             { key: "frequency", title: "Frequency (MHz)", text: tone => inUnit(tone.frequency_hz, this.frequencyScale()), commit: (tone, text) => {
                     const value = this.number(text, false);
                     if (value !== null)
-                        this.send("set_tones", { awg: this.awg, tones: [{ index: tone.index, frequency_hz: Math.round(value * this.frequencyScale()) }] });
+                        this.setTone(tone, { frequency_hz: Math.round(value * this.frequencyScale()) });
                 } },
             { key: "amplitude", title: "Initial amplitude (code)", text: tone => code(tone.amplitude), commit: (tone, text) => this.toneNumber(tone, "amplitude", text) },
             { key: "phase", title: "Initial phase (code)", text: tone => code(tone.phase), commit: (tone, text) => this.toneNumber(tone, "phase", text) },
@@ -445,7 +246,7 @@ class AddressingEditorWindow {
         fill.append(startRow, spacingRow, row("First tone", this.fillFirst.spin.root), row("Tones", this.fillCount.spin.root), fillActions);
         this.fillPopup = new Popup(this.fillButton, fill, ["--addr-popup-min-w", "--addr-popup-min-h"]);
         // Shapes
-        this.shapeTable = new Table([
+        this.shapeTable = new TableView([
             { key: "name", title: "Name", left: true, text: shape => shape.name },
             { key: "source", title: "Source", left: true, text: shape => shape.source || "—", tip: shape => shape.source },
             { key: "samples", title: "Samples", text: shape => String(shape.samples_amplitude.length) },
@@ -461,8 +262,7 @@ class AddressingEditorWindow {
         this.shapeBox.header.append(this.shapeSummary);
         this.shapeBox.body.append(this.shapeView.root);
         shapesPage.append(shapeBar, this.shapeTable.root, this.shapeBox.root);
-        this.shapeSample = new NumberBox("Sample length (ns)", true, () => [1, null], () => TICK_NS);
-        this.shapeSample.show(TICK_NS * 62);
+        this.shapeSample = new NumberBox("Sample length (ns)", true, () => [1, null], () => this.tickNs());
         this.shapeName.type = "text";
         this.shapeName.spellcheck = false;
         this.shapeName.placeholder = "the file's name";
@@ -509,7 +309,8 @@ class AddressingEditorWindow {
     shapes() { return this.state?.shapes ?? []; }
     frequencyScale() { return scaleOf(FREQUENCY_UNITS, this.frequencyUnit); }
     timeScale() { return scaleOf(TIME_UNITS, this.timeUnitName); }
-    tickNs() { return this.catalog.tick_ns ?? TICK_NS; }
+    /** One segment tick in ns, the catalogue's (the page is shown once it holds it; before, a box's stepper asks a step of 1). */
+    tickNs() { return this.catalog?.tick_ns ?? 1; }
     number(text, integer) {
         const value = Number(text);
         if (text === "" || !Number.isFinite(value)) {
@@ -712,12 +513,18 @@ class AddressingEditorWindow {
         const tones = this.tonesOf(this.output());
         const index = tones.length ? Math.max(...tones.map(tone => tone.index)) + 1 : 0;
         this.tone = String(index);
-        this.send("set_tones", { awg: this.awg, tones: [{ index }] });
+        // A new tone is silent: no frequency, no amplitude, no phase, no label.
+        this.setTone({ index, frequency_hz: 0, amplitude: 0, phase: 0, label: "", note: null }, {});
     }
     toneNumber(tone, field, text) {
         const value = this.number(text, true);
         if (value !== null)
-            this.send("set_tones", { awg: this.awg, tones: [{ index: tone.index, [field]: value }] });
+            this.setTone(tone, { [field]: value });
+    }
+    /** A tone is sent whole (SPEC §7.1): its row as the state holds it, one column changed. */
+    setTone(tone, change) {
+        const { index, frequency_hz, amplitude, phase, label } = { ...tone, ...change };
+        this.send("set_tones", { awg: this.awg, tones: [{ index, frequency_hz, amplitude, phase, label }] });
     }
     async rename() {
         if (this.shape === null)
@@ -727,22 +534,29 @@ class AddressingEditorWindow {
             this.send("rename_shape", { name: this.shape, new_name: name.trim() }, "Renaming the shape…");
     }
     /** A file's Browse…: the dialog's caption and filter as the editor's catalogue names them. */
-    async browse(edit, file, title, filter) {
-        const spec = this.catalog.files?.[file];
-        const path = await this.ctx.transport.choosePath({ title: spec?.title ?? title, filter: spec?.filter ?? filter, start: edit.value });
+    async browse(edit, file) {
+        const spec = this.catalog.files[file];
+        const path = await this.ctx.transport.choosePath({ title: spec.title, filter: spec.filter, start: edit.value });
         if (path)
             edit.value = path;
     }
+    /** An import's popup, its length box at the chosen output's segment length (SPEC §7.9: a default with a source). */
+    openAtSegment(popup, box) {
+        const output = this.output();
+        if (!popup.open && output)
+            box.show(output.segment_ticks * this.tickNs());
+        popup.toggle();
+    }
     fileMenu() {
         new Menu([
-            { label: "Import vendor CSV…", title: "Read a vendor CSV table into this output: its tones, a shape for each sequence, a gate for each", action: () => this.csvPopup.toggle() },
+            { label: "Import vendor CSV…", title: "Read a vendor CSV table into this output: its tones, a shape for each sequence, a gate for each", action: () => this.openAtSegment(this.csvPopup, this.csvSegment) },
             { label: "Export for vendor software…", title: "Write this output's compiled program as the vendor software's CSV table", action: () => void this.exportCsv() },
         ]).openBelow(this.fileButton.root);
     }
     async exportCsv() {
         const label = this.output()?.label ?? `AWG${this.awg}`;
-        const spec = this.catalog.files?.export_csv;
-        const path = await this.ctx.transport.choosePath({ title: `${spec?.title ?? "Export"} · ${label}`, filter: spec?.filter ?? "Vendor CSV tables (*.csv)", start: spec?.name ?? "", save: true });
+        const spec = this.catalog.files.export_csv;
+        const path = await this.ctx.transport.choosePath({ title: `${spec.title} · ${label}`, filter: spec.filter, start: spec.name, save: true });
         if (path)
             this.send("export_csv", { awg: this.awg, path }, "Exporting the vendor table…");
     }
@@ -758,23 +572,19 @@ class AddressingEditorWindow {
             this.refusal = state.error;
         const message = state.addressing_editor;
         if (message && message.device === this.device && message.notice) {
-            const notice = message.notice;
-            if (notice.catalog)
-                this.catalog = notice.catalog;
-            const editor = (notice.state ?? notice);
-            if ("status" in editor) {
-                this.state = editor;
-                this.refusal = "";
-            }
+            if (message.notice.catalog)
+                this.catalog = message.notice.catalog;
+            this.state = message.notice.state;
+            this.refusal = "";
         }
         this.show();
     }
-    ready() { return Boolean(this.refusal) || this.state !== null; }
+    ready() { return Boolean(this.refusal) || (this.state !== null && this.catalog !== null); }
     status() { this.showStrip(); }
     show() {
         const state = this.state;
         this.showStrip();
-        if (!state)
+        if (!state || !this.catalog)
             return;
         const outputs = state.awgs;
         this.outputs.setChoices(outputs.map(output => [output.awg, output.label]));
@@ -783,10 +593,10 @@ class AddressingEditorWindow {
         this.outputs.setCurrent(this.awg);
         this.outputs.disabled = !outputs.length;
         const output = this.output(), live = state.open, compiled = output?.compiled ?? null;
-        const over = (item) => Boolean(item.compiled && item.compiled.peak_sum > item.amplitude_limit);
+        const over = (item) => item.compiled.peak_sum > item.amplitude_limit;
         // Header: where the output stands, and the card.
         if (output) {
-            const stands = !live ? "card not open" : output.safe || state.safe ? "all off" : output.armed ? `armed, waiting for ${output.trigger_input ?? "its trigger"}` : "not armed";
+            const stands = !live ? "card not open" : output.safe || state.safe ? "all off" : output.armed ? `armed, waiting for ${output.trigger_input}` : "not armed";
             const gates = this.entries(output).filter(entry => !isBlock(entry.item)).length;
             setElided(this.headline, `${this.tonesOf(output).length} tones · ${gates} gate${gates === 1 ? "" : "s"} · ${stands}${state.dirty ? " · the draft differs from the card" : ""}`);
             setState(this.dot, !live || state.error ? "error" : output.safe || state.safe ? "warning" : output.armed ? "running" : "idle");
@@ -865,18 +675,21 @@ class AddressingEditorWindow {
         this.removeShape.title = uses.length ? `Used by ${uses.join(", ")}: remove those gates' use of it first` : "Remove this shape from the library";
         this.showShape(chosen);
         // The strip's commands: Write is held while an output does not compile, or its peak sum is over the limit.
-        const held = outputs.filter(item => !item.compiled?.ok || over(item));
-        const writable = state.write_enabled ?? (live && !held.length);
+        const held = outputs.filter(item => !item.compiled.ok || over(item));
+        const writable = state.write_enabled;
         this.write.disabled = !writable;
         this.write.setDirty(writable && state.dirty);
         this.write.title = !live ? "The card is not open" : held.length
-            ? held.map(item => `${item.label}: ${item.compiled?.issues[0] ?? (over(item) ? `peak amplitude sum ${item.compiled?.peak_sum} is over ${item.amplitude_limit}` : "not compiled")}`).join("\n")
+            ? held.map(item => `${item.label}: ${item.compiled.issues[0] ?? `peak amplitude sum ${item.compiled.peak_sum} is over ${item.amplitude_limit}`}`).join("\n")
             : "Write both outputs' programs to the card and wait for the trigger; this becomes the device's saved configuration";
         this.revert.disabled = !live || !state.dirty;
         this.safe.disabled = !live;
-        this.stop.disabled = this.trigger.disabled = !live || !output;
+        this.stop.disabled = !live || !output;
+        // Trigger once plays what the output holds armed (SPEC §7.10); an output not armed has nothing to play.
+        this.trigger.disabled = !live || !output?.armed;
         this.stop.title = `Stop ${output?.label ?? "the output"}'s sequence`;
-        this.trigger.title = `Trigger ${output?.label ?? "the output"}'s sequence once from the computer (a test; the experiment triggers it by hardware)`;
+        this.trigger.title = output && !output.armed ? `${output.label} is not armed: Write to card arms it`
+            : `Trigger ${output?.label ?? "the output"}'s sequence once from the computer (a test; the experiment triggers it by hardware)`;
     }
     /** Every tone the program uses, a lane each; each gate where it landed, drawn as its shape at its scale (one
      * height for the whole output), its parameters in its tooltip; a click on one picks its row. */
@@ -885,7 +698,7 @@ class AddressingEditorWindow {
         const tones = new Map(this.tonesOf(output).map(tone => [tone.index, tone]));
         const spans = (output?.lanes ?? []).flatMap(lane => lane.spans);
         const top = Math.max(1, ...spans.map(span => Math.abs(span.scale)));
-        const end = Math.max(output?.compiled?.duration_ns ?? 0, ...spans.map(span => span.end_ns), 1);
+        const end = Math.max(output?.compiled.duration_ns ?? 0, ...spans.map(span => span.end_ns), 1);
         // A lane for each tone the program uses.
         const lanes = (output?.lanes ?? []).filter(lane => lane.spans.length).map(lane => {
             const tone = tones.get(lane.tone);
@@ -920,20 +733,19 @@ class AddressingEditorWindow {
         const board = state.board;
         const value = (key, text) => { const readout = this.boardValues.get(key); if (readout)
             readout.text = text; };
-        value("card", cardId(board.card_id));
-        value("bus", board.bus === null ? "—" : String(board.bus));
+        value("card", board.card_id);
+        value("bus", String(board.bus));
         value("opened", board.opened ? "Yes" : "No");
-        value("clock", `${board.clock_mode}${board.clock_mhz === null ? "" : ` · ${board.clock_mhz} MHz`}`);
+        value("clock", `${board.clock_mode} · ${board.clock_mhz} MHz`);
         value("mode", board.tone_mode);
         value("temperature", board.temperature_c === null ? "—" : `${board.temperature_c.toFixed(1)} °C`);
-        const checks = state.hardware_checks ?? [];
-        const words = checks.map(check => typeof check === "string" ? check : [check.title ?? check.text ?? "", check.title ? check.text ?? check.detail ?? "" : check.detail ?? ""].filter(Boolean).join(": "));
+        const checks = state.hardware_checks, words = checks;
         if (JSON.stringify(words) !== this.checks.dataset.words) {
             this.checks.dataset.words = JSON.stringify(words);
             this.checks.replaceChildren(...words.map(text => element("p", "note wrap addr-check", text)));
         }
         this.checksTitle.hidden = !checks.length;
-        this.boardButton.text = `Card ${cardId(board.card_id)}${board.temperature_c === null ? "" : ` · ${board.temperature_c.toFixed(1)} °C`}`;
+        this.boardButton.text = `Card ${board.card_id}${board.temperature_c === null ? "" : ` · ${board.temperature_c.toFixed(1)} °C`}`;
     }
     showStrip() {
         const state = this.state;
