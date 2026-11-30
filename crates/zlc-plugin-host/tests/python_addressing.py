@@ -496,5 +496,60 @@ class Saved(unittest.TestCase):
         return str(path)
 
 
+class Run(unittest.TestCase):
+    def armed_card(self):
+        opened, backend = card()
+        config = CardConfig((AwgConfig(0, (Tone(0, 5, 0), Tone(1, 6, 100)), (Gate((0,), 'flat', 900),), 2, 'table.csv'), AwgConfig(1)), (FLAT,))
+        opened.write(config)
+        return opened, backend, config
+
+    def test_stop_all_switches_both_outputs_off_and_tells_the_window(self):
+        opened, backend, _config = self.armed_card()
+        notices = []
+        opened.editor.open(lambda name, value: notices.append(value) or True)
+        opened.make_safe('addressing')
+        self.assertTrue(opened.safe)
+        self.assertEqual(set(backend.amplitudes(0x170000, 0).values()), {0})
+        self.assertTrue(notices[-1]['state']['safe'])
+        declared, = VIRTUAL_TYPES
+        self.assertEqual([output.name for output in declared.physical_outputs], ['addressing'])
+        self.assertIn('make_safe', declared.concurrent)
+
+    def test_a_run_finds_the_saved_configuration_armed_and_rewrites_only_when_it_is_not(self):
+        opened, backend, config = self.armed_card()
+        before = len(backend.calls)
+        self.assertEqual(opened.ensure_armed(), {'rewritten': False, 'digest': config.digest()})
+        self.assertEqual(len(backend.calls), before, 'the same configuration, armed: nothing is written')
+        opened.trigger_once(0)
+        self.assertEqual(opened.ensure_armed()['rewritten'], True)
+        self.assertEqual(opened.armed, [True, False])
+        opened.all_off()
+        self.assertTrue(opened.ensure_armed()['rewritten'])
+        self.assertFalse(opened.safe)
+        empty, _ = card()
+        with self.assertRaisesRegex(RuntimeError, 'no saved configuration'):
+            empty.ensure_armed()
+
+    def test_the_run_record_names_the_configuration_once_and_holds_no_tables(self):
+        opened, _backend, config = self.armed_card()
+        record = opened.snapshot()
+        self.assertEqual(record, {'card': '0x170000', 'state': 'armed', 'configuration': {
+            'digest': config.digest(), 'shapes': ['flat'],
+            'outputs': [{'awg': 0, 'tones': 2, 'program_rows': 1, 'segments': 1, 'segment_ns': 8, 'peak_sum': 1000, 'source': 'table.csv'}]}})
+        opened.trigger_once(0)
+        self.assertEqual(opened.snapshot()['state'], 'not armed again since a trigger or stop')
+        opened.all_off()
+        self.assertEqual(opened.snapshot()['state'], 'off')
+        self.assertEqual(card()[0].snapshot(), {'card': '0x170000', 'state': 'off'})
+
+    def test_the_capability_is_registered(self):
+        from zlc_plugin.capabilities import contract, members
+        from zlc_atom.devices.addressing.contract import AddressingCardContract
+
+        self.assertIs(contract('addressing.card'), AddressingCardContract)
+        self.assertEqual(set(members('addressing.card')[1]), {'close', 'ensure_armed', 'make_safe', 'snapshot'})
+        self.assertIsInstance(card()[0], AddressingCardContract)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -7,9 +7,10 @@ from typing import Any, Mapping
 from zlc_atom.authoring import AuthoringField, AuthoringSchema
 from zlc_atom.devices import discovered
 from zlc_atom.devices.addressing.backend import card_bus, card_id_text, parse_card_id
+from zlc_atom.devices.addressing.contract import ADDRESSING_OUTPUT
 from zlc_atom.devices.addressing.editor import CONTROL_WINDOW, EDITOR_COMMANDS
 from zlc_atom.devices.addressing.schema import CARD_ID_FIELD, CLOCK_FIELDS, opened_card, validate_card_values
-from zlc_plugin import DeviceType
+from zlc_plugin import DeviceType, PhysicalOutput
 
 MODEL = "Biaozhang PXIED01GXZ neutral-atom addressing card"
 
@@ -102,7 +103,7 @@ DEVICE_TYPES = (
         "addressing.biaozhang_pxied01",
         "addressing",
         BIAOZHANG_PXIED01_SCHEMA,
-        (),
+        ("addressing.card",),
         factory=_factory,
         identity="biaozhang-pxied01:{card_id}",
         resources=("pxie:{card_id}",),
@@ -114,6 +115,9 @@ DEVICE_TYPES = (
         ),
         # The vendor DLL: its addressing and rearrangement builds share one file name and their export names.
         isolated="the vendor's pxie.dll, whose addressing and rearrangement builds share one file name and export names",
+        # Stop all switches both outputs off (AddressingCard.make_safe), even while a command holds the lane.
+        physical_outputs=(PhysicalOutput(ADDRESSING_OUTPUT),),
+        concurrent=("make_safe",),
         commands=EDITOR_COMMANDS,
         control_window=CONTROL_WINDOW,
         log_channels=("zlc_atom.devices.addressing",),

@@ -5,10 +5,11 @@ from __future__ import annotations
 from typing import Any, Mapping
 
 from zlc_atom.authoring import AuthoringChoice, AuthoringField, AuthoringSchema
+from zlc_atom.devices.addressing.contract import ADDRESSING_OUTPUT
 from zlc_atom.devices.addressing.editor import CONTROL_WINDOW, EDITOR_COMMANDS
 from zlc_atom.devices.addressing.schema import CLOCK_FIELDS, opened_card, validate_card_values
 from zlc_atom.devices.addressing.backend import card_id_text
-from zlc_plugin import DeviceType
+from zlc_plugin import DeviceType, PhysicalOutput
 
 from .backend import VIRTUAL_CARDS, InMemoryPxie
 
@@ -32,13 +33,16 @@ DEVICE_TYPES = (
         "addressing.virtual",
         "addressing",
         VIRTUAL_ADDRESSING_SCHEMA,
-        (),
+        ("addressing.card",),
         factory=_factory,
         label="Virtual addressing card",
         description=(
             "The Biaozhang addressing card's driver over an in-memory card: two outputs of up to 64 tones, "
-            "each tone with its own triggered amplitude and phase sequence, edited in the addressing editor."
+            "playing gates of imported shapes on their trigger, edited in the addressing editor."
         ),
+        # Stop all switches both outputs off (AddressingCard.make_safe), even while a command holds the lane.
+        physical_outputs=(PhysicalOutput(ADDRESSING_OUTPUT),),
+        concurrent=("make_safe",),
         commands=EDITOR_COMMANDS,
         control_window=CONTROL_WINDOW,
         log_channels=("zlc_atom.devices.addressing",),

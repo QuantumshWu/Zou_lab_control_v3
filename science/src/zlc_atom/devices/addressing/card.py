@@ -98,6 +98,7 @@ class AddressingCard:
         #: Each output's compiled digest as last written in full (None: none, or All off since).
         self.on_card: tuple[str, str] | None = None
         self._saved_card: tuple[str, str] | None = None
+        self._saved_armed = [False, False]
         #: The configuration a successful Write made the device's own.
         self.saved: CardConfig | None = None
         #: Per output: its sequence is loaded and waits for a trigger.
@@ -231,14 +232,15 @@ class AddressingCard:
             for awg in compiled:
                 self._program(awg)
             self.on_card = tuple(awg.card_digest() for awg in compiled)
+            self.armed = [bool(awg.sequences) for awg in compiled]
             self.saved, self._saved_card = config, self.on_card
+            self._saved_armed = list(self.armed)
             self.restore_note = ""
             if keep and self.store is not None:
                 try:
                     self.store.save(config)
                 except Exception as error:
                     raise RuntimeError(f"written to the card, but not saved for the next open ({self.store.path}): {error}") from error
-            self.armed = [bool(awg.sequences) for awg in compiled]
             _LOG.info("WRITTEN card=%s digest=%s awg0=%d segments awg1=%d segments device=%s", self.card_text,
                       config.digest(), compiled[0].segment_count, compiled[1].segment_count, self.identity)
 
@@ -303,6 +305,61 @@ class AddressingCard:
                 self._call("ssb_run", number)
             self.safe = True
             _LOG.info("ALL OFF card=%s device=%s", self.card_text, self.identity)
+
+    def make_safe(self, output: str) -> None:
+        """Stop all: both outputs all off; the window is told (it shows the card off until Write to card)."""
+
+        del output
+        self.all_off()
+        self._told()
+
+    def _expected_armed(self) -> list[bool]:
+        """Which outputs wait for a trigger once the saved configuration is written."""
+
+        return list(self._saved_armed)
+
+    def ensure_armed(self) -> dict[str, object]:
+        """The saved configuration on the card, each output with a sequence waiting for its trigger: written again
+        only when the card does not hold it so (switched off, stopped, triggered, or never written)."""
+
+        with self._lock:
+            self._require_open()
+            if self.saved is None:
+                raise RuntimeError(f"addressing card {self.card_text} has no saved configuration: Write to card first")
+            rewritten = not (self.holds_saved() and self.armed == self._expected_armed())
+            if rewritten:
+                self.write(self.saved, keep=False)
+                self._told()
+            return {"rewritten": rewritten, "digest": self.saved.digest()}
+
+    def snapshot(self) -> dict[str, object]:
+        """The run record's account of this card, read once per run: the saved configuration's identifier and
+        summary, and whether the card holds it armed (never the per-segment tables)."""
+
+        with self._lock:
+            record: dict[str, object] = {"card": self.card_text}
+            if self.safe:
+                record["state"] = "off"
+            elif not self.holds_saved():
+                record["state"] = "not the saved configuration"
+            elif self.armed != self._expected_armed():
+                record["state"] = "not armed again since a trigger or stop"
+            else:
+                record["state"] = "armed"
+            if self.saved is not None:
+                outputs = []
+                for awg, compiled in zip(self.saved.awgs, self.compile(self.saved)):
+                    if not awg.tones and not awg.program:
+                        continue
+                    item: dict[str, object] = {"awg": awg.awg, "tones": len(awg.tones), "program_rows": len(awg.program),
+                                               "segments": compiled.segment_count, "segment_ns": compiled.segment_ns,
+                                               "peak_sum": compiled.peak_sum}
+                    if awg.source:
+                        item["source"] = awg.source
+                    outputs.append(item)
+                record["configuration"] = {"digest": self.saved.digest(), "outputs": outputs,
+                                           "shapes": [shape.name for shape in self.saved.shapes]}
+            return record
 
     def read_temperature(self) -> float:
         with self._lock:
