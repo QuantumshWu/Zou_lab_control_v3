@@ -118,16 +118,20 @@ class InMemoryPxie:
     def awg_rst(self, card_id: int, awg_id: int) -> int:
         return self._answer("awg_rst", card_id, awg_id)
 
+    # The two timing exports answer the value they set, as the lab's card answered
+    # awg_sequency_num_set(500) with 500 (backend.SETTING_ANSWERS); a failure is still a negative code.
     def awg_sequency_num_set(self, card_id: int, awg_id: int, sequency_num: int) -> int:
         code = self._answer("awg_sequency_num_set", card_id, awg_id, sequency_num)
         if code == 0:
             self.timing.setdefault((card_id, awg_id), {})["num"] = sequency_num
+            return sequency_num
         return code
 
     def awg_sequency_time_set(self, card_id: int, awg_id: int, sequency_time: int) -> int:
         code = self._answer("awg_sequency_time_set", card_id, awg_id, sequency_time)
         if code == 0:
             self.timing.setdefault((card_id, awg_id), {})["time"] = sequency_time
+            return sequency_time
         return code
 
     # ---------------------------------------------------------------- reads

@@ -205,6 +205,18 @@ class Card(unittest.TestCase):
         self.assertEqual(backend.names()[-1], 'Card_Close')
         self.assertFalse(backend.open)
 
+    def test_the_timing_exports_answer_their_value_and_only_a_negative_answer_fails(self):
+        # The lab's card answered awg_sequency_num_set(500) with 500; the vendor program discards both answers.
+        opened, backend = card()
+        config = CardConfig((AwgConfig(0, (Tone(3, 80_000_000, 0),), (Gate((3,), 'ramp', 400),), 250), AwgConfig(1)),
+                            (Shape('ramp', (0.5, 1.0, 0.25), 1000),))
+        opened.write(config)
+        self.assertEqual(backend.timing[(0x170000, 0)], {'num': 3, 'time': 250})
+        self.assertEqual(opened.armed, [True, False])
+        backend.fail['awg_sequency_num_set'] = -3
+        with self.assertRaisesRegex(AddressingCardError, r'awg_sequency_num_set returned -3'):
+            opened.write(config)
+
     def test_write_programs_every_tone_then_the_compiled_sequences_and_waits_for_the_trigger(self):
         opened, backend = card()
         config = CardConfig((AwgConfig(0, (Tone(3, 80_000_000, 1000, 7), Tone(1, 90_000_000, 500)), (Gate((3,), 'ramp', 400),), 250),

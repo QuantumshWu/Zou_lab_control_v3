@@ -32,8 +32,16 @@ class AddressingCardError(RuntimeError):
         self.function, self.code = function, code
 
 
+#: The exports whose answer is not a status: the vendor program discards both answers
+#: (``FormAWG.awg0_sequency_set_Click`` and ``awg1_sequency_num_set_Click`` pop them,
+#: where every other call's answer is stored and tested), and the lab's card answered
+#: ``awg_sequency_num_set(N - 1 = 500)`` with 500.  Only a negative answer -- the
+#: description's failure codes -- is a failure of these two.
+SETTING_ANSWERS = frozenset({"awg_sequency_num_set", "awg_sequency_time_set"})
+
+
 def checked(function: str, code: int) -> None:
-    if code != 0:
+    if code < 0 if function in SETTING_ANSWERS else code != 0:
         raise AddressingCardError(function, int(code))
 
 
@@ -109,4 +117,4 @@ def parse_card_id(text: object) -> int:
     return number
 
 
-__all__ = ["AddressingCardError", "PxieBackend", "RETURN_CODES", "card_bus", "card_id_text", "checked", "parse_card_id"]
+__all__ = ["AddressingCardError", "PxieBackend", "RETURN_CODES", "SETTING_ANSWERS", "card_bus", "card_id_text", "checked", "parse_card_id"]

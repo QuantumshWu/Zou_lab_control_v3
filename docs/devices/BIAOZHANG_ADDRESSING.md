@@ -86,6 +86,7 @@ C# 上位机 `auto_rearrange.exe` 1.3.0.0（寻址版同目录）的 `DllImport`
 | `awg_sequency_time_set(card, awg, t)` | 原值，单位 ×4 ns | 文档 #27、说明书 §3.3；IL |
 | `ra_param_init` | 上位机从不调用；说明书运行步骤也不含它；v3 不调用 | 文档 #16；IL 全量扫描 |
 | 返回值 | 0 成功；-1 板卡打开失败；-2 初始化板卡失败；-3 数据写入失败；-4 card_id 不存在（上位机 `getErrorMsg` 同样四条）。v3 报错格式：`<函数> returned <码>: <英文> (<厂家原文>)` | 文档“函数返回值说明”；IL |
+| `awg_sequency_num_set`、`awg_sequency_time_set` 的返回值 | **不是状态码**：上位机调用后直接丢弃（IL 紧跟 `pop`，其它函数的返回值都存下并判断）；实验室的卡对 `awg_sequency_num_set(500)` 返回了 500。v3 只把这两个函数的负返回值当失败（`backend.SETTING_ANSWERS`），2026-11-30 实机报错后修正 | `awg0_sequency_set_Click`、`awg1_sequency_num_set_Click` IL；实机 |
 
 v3 写卡顺序（每路）：`ra_stop`、`awg_rst`（文档 #24、#25；说明书：退出重排、功能重置，不清 bram）→ 模式内每个分量 `ssb_param_set`
 （表中没有的分量 0 Hz、幅度 0）→ `ssb_param_init`、`ssb_run`（#14、#15，“子波运行”）→ 每个分量 `ra_param_set`
