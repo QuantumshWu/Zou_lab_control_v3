@@ -37,8 +37,9 @@ type Output = {
   awg: number; label: string; trigger_input: string; tones: Tone[]; segment_ticks: number; program: Item[]; compiled: Compiled;
   lanes: { tone: number; spans: Span[] }[]; amplitude_limit: number; armed: boolean; safe: boolean;
 };
-/** The card: its id as the device spells it ("0x170000"), its bus, its clock, its tone mode, its temperature (null until read). */
-type Board = { card_id: string; bus: number; opened: boolean; clock_mode: string; clock_mhz: number; tone_mode: string; temperature_c: number | null };
+/** The card: its PCI location (which card it is), this open's id ("0x130000") and bus, its clock, its tone mode, its
+ * temperature (null: no reading, as a card answering 0 K gives). */
+type Board = { location: string; card_id: string; bus: number; opened: boolean; clock_mode: string; clock_mhz: number; tone_mode: string; temperature_c: number | null };
 type EditorState = {
   open: boolean; status: string; status_word: StatusWord; error: string | null; dirty: boolean; safe: boolean; write_enabled: boolean;
   board: Board; awgs: Output[]; shapes: Shape[]; limits: { channels: number }; hardware_checks: string[];
@@ -313,7 +314,7 @@ class AddressingEditorWindow implements View {
 
   private boardForm(): HTMLElement {
     const body = form("addr-board-form");
-    for (const [key, label] of [["card", "Card ID"], ["bus", "PCI bus"], ["opened", "Opened"], ["clock", "Reference clock"], ["mode", "Tone mode"], ["temperature", "Temperature"]] as const) {
+    for (const [key, label] of [["location", "Location"], ["card", "Card ID (this open)"], ["bus", "PCI bus (this open)"], ["opened", "Opened"], ["clock", "Reference clock"], ["mode", "Tone mode"], ["temperature", "Temperature"]] as const) {
       const value = new Readout("", true);
       this.boardValues.set(key, value);
       body.append(row(label, value.root));
@@ -722,12 +723,13 @@ class AddressingEditorWindow implements View {
   private showBoard(state: EditorState): void {
     const board = state.board;
     const value = (key: string, text: string): void => { const readout = this.boardValues.get(key); if (readout) readout.text = text; };
+    value("location", board.location);
     value("card", board.card_id);
     value("bus", String(board.bus));
     value("opened", board.opened ? "Yes" : "No");
     value("clock", `${board.clock_mode} · ${board.clock_mhz} MHz`);
     value("mode", board.tone_mode);
-    value("temperature", board.temperature_c === null ? "—" : `${board.temperature_c.toFixed(1)} °C`);
+    value("temperature", board.temperature_c === null ? "no reading" : `${board.temperature_c.toFixed(1)} °C`);
     const checks = state.hardware_checks, words = checks;
     if (JSON.stringify(words) !== this.checks.dataset.words) {
       this.checks.dataset.words = JSON.stringify(words);
