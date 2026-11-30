@@ -761,6 +761,8 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
     // Each open SLM Editor's pictures, drawn off the window's turn.
     let slm_proxy = std::sync::Mutex::new(event_loop.create_proxy());
     let mut slm = slm_host::SlmHost::new(Arc::new(move |drawn| { if let Ok(proxy) = slm_proxy.lock() { let _ = proxy.send_event(AppEvent::Slm(drawn)); } }));
+    // Every other device editor's window state: its device's last notice, given to its page when it is up.
+    let mut editors: BTreeMap<windows::Kind, Value> = BTreeMap::new();
     let native_proxy = event_loop.create_proxy();
     builtin.set_native(pulse_host::device_descriptors(), std::rc::Rc::new(move |request| { let _ = native_proxy.send_event(AppEvent::Native(request)); }));
     // This computer on the bench fabric: what the fabric does with a device goes in its log.
@@ -870,10 +872,12 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         // A device's control hides (v2 hide_on_close); its log is over (v2 retires it).
                         Some(kind @ windows::Kind::Control(_)) => { windows.hide(&kind); return Ok(()); }
                         Some(kind @ windows::Kind::Log(_)) => { windows.close(&kind); return Ok(()); }
-                        // Closing an SLM Editor ends it (v2: its window closed for good, the draft with it).
-                        Some(windows::Kind::SlmEditor(device)) => {
-                            windows.close(&windows::Kind::SlmEditor(device.clone()));
-                            slm.forget(&device);
+                        // Closing a device's editor ends it (v2's SLM Editor: its window closed for good, the draft with it).
+                        Some(windows::Kind::Editor(editor, device)) => {
+                            let kind = windows::Kind::Editor(editor, device.clone());
+                            windows.close(&kind);
+                            if editor == windows::Editor::Slm { slm.forget(&device); }
+                            editors.remove(&kind);
                             if workbench.handles_command(&format!("{device}__editor_close")) {
                                 let _ = self_proxy.send_event(AppEvent::Command { window: None, command: json!({"id": 0, "action": format!("{device}__editor_close")}) });
                             }
@@ -1032,11 +1036,11 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                     }
                     if action == "show_window" {
                         let kind = command["window"].as_str().and_then(windows::Kind::parse)
-                            .ok_or("Name a window: devices, task-console, pulse-editor, figure-viewer-<n>, control:<device>, log:<device>, slm-editor:<device> or review:<node>")?;
+                            .ok_or("Name a window: devices, task-console, pulse-editor, figure-viewer-<n>, control:<device>, log:<device>, slm-editor:<device>, addressing-editor:<device> or review:<node>")?;
                         match &kind {
                             // A review window is its run's request's: it opens with it, never on its own.
                             windows::Kind::Review(node) if windows.get(&kind).is_none() => return Err(format!("{node} has no open point review")),
-                            windows::Kind::Control(device) | windows::Kind::Log(device) | windows::Kind::SlmEditor(device) if !live_device(&accepted, device) => {
+                            windows::Kind::Control(device) | windows::Kind::Log(device) | windows::Kind::Editor(_, device) if !live_device(&accepted, device) => {
                                 return Err(format!("No open device {device:?}"));
                             }
                             windows::Kind::FigureViewer(_) if !listed(&kind, &viewers) => return Err(format!("No Figure Viewer {} (open a Figure to make one)", kind.key())),
@@ -1072,7 +1076,9 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                             .map_or_else(PathBuf::new, |path| folder.as_ref().map_or_else(|| workspace.resolve(path), |folder| folder.join(path)));
                         let Some(path) = command["path"].as_str() else {
                             let title = command["title"].as_str().unwrap_or("").to_owned();
-                            let choose = if file { dialog::Choose::Open(command["filter"].as_str().unwrap_or("").to_owned()) } else { dialog::Choose::Folder };
+                            // `save`: a file to write (a device editor's Export…), the Save dialog asking before it overwrites one.
+                            let filter = command["filter"].as_str().unwrap_or("").to_owned();
+                            let choose = if !file { dialog::Choose::Folder } else if command["save"] == true { dialog::Choose::Save(filter) } else { dialog::Choose::Open(filter) };
                             return dialogs.ask(windows.hwnd(from.as_ref()), dialog::Spec { choose, title, start, home }, dialog::Ask::new(from, command), origin.is_operator());
                         };
                         let chosen = folder.as_ref().and_then(|folder| std::path::Path::new(path).strip_prefix(folder).ok())
@@ -1497,15 +1503,17 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                             windows::Kind::PulseEditor => { pulse.dpr = ratio.unwrap_or(1.0); pulse.dispatch(); }
                             // A review draws the live document's panel at the Task Console's ratio.
                             windows::Kind::Devices | windows::Kind::Control(_) | windows::Kind::Log(_) | windows::Kind::Review(_) | windows::Kind::Installer => {}
-                            // An SLM Editor draws its own document at its page's ratio.
-                            windows::Kind::SlmEditor(device) => slm.ready(device, ratio.unwrap_or(1.0)),
+                            // An SLM Editor draws its own document at its page's ratio; another editor draws nothing of the host's.
+                            windows::Kind::Editor(windows::Editor::Slm, device) => slm.ready(device, ratio.unwrap_or(1.0)),
+                            windows::Kind::Editor(..) => {}
                         }
                         windows.page_up(&kind)?;
                         // The live document at the end of this turn: the page holds nothing, and is told every section it reads.
                         presentation.now();
                         // Its title bar: the window's width and whether it is maximized.
                         if let Some(caption) = windows.get(&kind).and_then(|shown| frame::caption(&shown.window)) { windows.send_to(&kind, &caption)?; }
-                        if let windows::Kind::SlmEditor(device) = &kind {
+                        if let Some(message) = editors.get(&kind) { windows.send_to(&kind, message)?; }
+                        if let windows::Kind::Editor(windows::Editor::Slm, device) = &kind {
                             windows.send_to(&kind, &slm.message(device))?;
                             for (panel, sequence, front) in slm.fronts(device) { windows.submit(panel, sequence, front)?; }
                         }
@@ -2026,16 +2034,25 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         presentation.mark(present::Owner::Workbench);
                     }
                 }
-                // An SLM Editor's draft, told by its device: its window's state and pictures.
+                // A device editor's draft, told by its device: its window's state (an SLM Editor's, and its pictures).
                 Event::UserEvent(AppEvent::Plugin(zlc_plugin_host::HostEvent::Notice { instance, name, value, lent })) => {
-                    if name != "slm_editor" { return Ok(()); }
+                    let Some(editor) = windows::Editor::of_notice(&name) else { return Ok(()) };
+                    if editor != windows::Editor::Slm {
+                        // The notice whole, as its page's section of the same name: what the page shows, kept for a page not up yet.
+                        let kind = windows::Kind::Editor(editor, instance.clone());
+                        let mut message = json!({"type": "state"});
+                        message[name.as_str()] = json!({"device": instance, "notice": value});
+                        if !closing { windows.send_to(&kind, &message)?; }
+                        editors.insert(kind, message);
+                        return Ok(());
+                    }
                     crate::trace::point("slm.notice", || json!({"device": instance}));
                     let message = slm.notice(&instance, &value, &lent)?;
-                    if !closing { windows.send_to(&windows::Kind::SlmEditor(instance), &message)?; }
+                    if !closing { windows.send_to(&windows::Kind::Editor(windows::Editor::Slm, instance), &message)?; }
                 }
                 Event::UserEvent(AppEvent::Slm(drawn)) => {
                     if let Some((device, message, fronts)) = slm.drawn(drawn) {
-                        let kind = windows::Kind::SlmEditor(device);
+                        let kind = windows::Kind::Editor(windows::Editor::Slm, device);
                         if !closing {
                             windows.send_to(&kind, &message)?;
                             remote::settle(&message, &mut remote_pending);
@@ -2364,8 +2381,8 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
             if let Err(error) = shown { eprintln!("{}", json!({"type":"desktop-error","error":error})); }
         }
         for kind in windows.kinds().cloned().collect::<Vec<_>>() {
-            if let windows::Kind::Control(device) | windows::Kind::Log(device) | windows::Kind::SlmEditor(device) = &kind {
-                if !live_device(&accepted, device) { windows.close(&kind); slm.forget(device); }
+            if let windows::Kind::Control(device) | windows::Kind::Log(device) | windows::Kind::Editor(_, device) = &kind {
+                if !live_device(&accepted, device) { windows.close(&kind); slm.forget(device); editors.remove(&kind); }
             }
         }
         remote::check_waiters(&accepted, &mut waiters, None);

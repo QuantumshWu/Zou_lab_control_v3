@@ -28,7 +28,7 @@ pub struct TypeDescriptor {
     /// What a device type answers without an open instance (`discover`: its hardware scan;
     /// `resolve`: what a row leaves blank, found before it opens).
     pub queries: Vec<String>,
-    /// The window its Control opens instead of the field form (`slm-editor`); empty for the form.
+    /// The window its Control opens instead of the field form (`slm-editor`, `addressing-editor`); empty for the form.
     pub control_window: String,
     /// The physical instrument a row of this type names, from its settings (v2's bound
     /// identity): `rigol-dg4000:{resource}`. Empty: every row is its own instrument.

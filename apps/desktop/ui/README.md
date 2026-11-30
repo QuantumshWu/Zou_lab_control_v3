@@ -49,7 +49,9 @@ request that engine before opening the interface.
 - `src/views/`: `task_console`, `logic` (rows, Edit pages, panel publishers),
   `device_manager`, `device_control` (Control and Log views), `device_windows`
   (a device's control and log windows), `slm_editor` (an SLM's Control: its
-  SLM Editor window over the device's editor_* commands), `figure_viewer`
+  SLM Editor window over the device's editor_* commands), `addressing_editor`
+  (an addressing card's Control: its gate program, tones and shapes over the
+  device's editor_* commands), `figure_viewer`
   (its own document, `state.viewer`), `board` (panel cards; one per plot
   window), `pulse/` (the Pulse Editor), `gallery`.
 

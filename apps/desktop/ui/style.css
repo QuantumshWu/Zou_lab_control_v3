@@ -722,9 +722,9 @@ body.carrying, body.carrying * { cursor: grabbing !important; }
 .slm-operator-grid .spin { max-width: none; }
 .slm-reset { display: flex; }
 /* The SLM's popup forms: their rows share the popup's height (the grid stretched to the popup's minimum, as Qt's is). */
-.slm-popup-form { grid-auto-rows: 1fr; }
-.slm-popup-form .spin { max-width: none; }
-.slm-popup-form .form-actions { margin-top: 0; }
+.slm-popup-form, .addr-popup-form { grid-auto-rows: 1fr; }
+:is(.slm-popup-form, .addr-popup-form) .spin { max-width: none; }
+:is(.slm-popup-form, .addr-popup-form) .form-actions { margin-top: 0; }
 /* v2 left_panel_stub: where the hidden side panels stood, what they hold and Show under it. */
 .pulse-editor section.card.pulse-side-stub { width: calc(max(68px, round(calc(82px * var(--fluent)), 1px)) * var(--qt)); display: flex; flex-direction: column; align-items: stretch; gap: var(--row-gap); }
 .pulse-stub-label { white-space: pre-line; text-align: center; }
@@ -736,3 +736,50 @@ body.carrying, body.carrying * { cursor: grabbing !important; }
 .pulse-config-row > span > input { width: 100%; height: calc(var(--table-row-h) - 2 * var(--edge)); padding-top: 0; padding-bottom: var(--cap-lift); }
 .pulse-popup-label { display: grid; width: auto; padding-right: var(--label-trail); }
 .pulse-popup-label > .sizer { visibility: hidden; height: 0; }
+
+/* ---------- Addressing Editor (views/addressing_editor.ts) -------------- */
+/* The Task Console's frame: the header (the output chosen, the card), the pages, the strip with the card's commands. */
+.window.addressing-editor > .tabs { flex: 1; }
+.addressing-editor > .header .identity .name { color: var(--muted-ink); }
+.addressing-editor > .header > .summary { flex: 1; }
+.addr-page { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: var(--row-gap); padding: var(--window-pad); }
+.addr-toolbar { flex: none; display: flex; align-items: center; gap: var(--row-gap); min-width: 0; }
+.addr-toolbar .spin { flex: none; width: var(--spin-hint-w); max-width: none; }
+.addr-toolbar .readout-edit { flex: none; }
+/* The compiled summary: label and value pairs a section gap apart. */
+.addr-summary > .readout-edit + .row-label { margin-left: var(--section-gap); }
+.addr-summary .row-label.error, .addr-summary .readout-edit.error { color: var(--red-dark); }
+.addr-issues { flex: none; display: flex; flex-direction: column; max-height: calc(4 * var(--font-line)); overflow: auto; }
+.addr-issue { margin: 0; line-height: var(--font-line); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* FluentTableView: the header row stays at the top, a hairline under each row, numbers set right. */
+.addr-table { flex: 1 1 0; min-width: 0; min-height: calc(var(--table-header-h) + 3 * var(--table-row-h)); overflow: auto; outline: none; align-content: start; display: grid; }
+.addr-table-row { display: grid; grid-template-columns: subgrid; grid-column: 1 / -1; align-items: center; min-height: var(--table-row-h);
+  border-bottom: var(--edge) solid var(--divider); }
+.addr-table-row.head { position: sticky; top: 0; z-index: 1; height: var(--table-header-h); background: var(--surface); font-weight: var(--heading-weight); color: var(--muted-ink); }
+.addr-table-row:not(.head):hover { background: var(--accent-tint); }
+.addr-table-row.selected { background: var(--selected); }
+.addr-cell { min-width: 0; height: 100%; display: flex; align-items: center; justify-content: flex-end; gap: var(--row-gap); box-sizing: border-box;
+  padding: 0 var(--table-cell-pad) var(--cap-lift); white-space: nowrap; font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; }
+.addr-cell.left { justify-content: flex-start; }
+/* A cell holding controls: no capital lift (the controls centre themselves), an edge of air above and below them. */
+.addr-cell.control { padding-top: var(--edge); padding-bottom: var(--edge); }
+.addr-cell.control > select, .addr-cell.control > .check-combo { flex: 1; min-width: 0; }
+.addr-cell > input { width: 100%; min-width: var(--number-edit-min-w); height: calc(var(--table-row-h) - 2 * var(--edge)); padding-top: 0; text-align: right; }
+.addr-cell.left > input { text-align: left; }
+.addr-table.disabled { color: var(--disabled-ink); pointer-events: none; }
+/* The program: a block's row semibold, its gates indented under it; a gate that starts with the one before reads its gap muted. */
+.addr-table-row.block > .addr-cell:first-child { font-weight: var(--heading-weight); }
+.addr-table-row.child > .addr-cell:first-child { padding-left: calc(var(--table-cell-pad) + var(--section-gap)); justify-content: flex-start; }
+.addr-table-row.previous > [data-column="gap"] { color: var(--muted-ink); }
+.addr-repeat.spin { flex: none; width: var(--spin-hint-w); }
+.addr-table-row.noted > [data-column="note"] { color: var(--orange-dark); }
+/* The lanes: every tone of the program on one time axis. */
+.addr-lanes-card { flex: 1 1 0; min-height: calc(var(--table-header-h) + 4 * var(--lane-h)); display: flex; overflow: hidden; }
+.addr-shape { flex: none; height: var(--addr-shape-h); }
+.addr-shape > .group-body { flex: 1; min-height: 0; }
+.addr-shape .title-row .summary-text { text-align: left; }
+.addr-board-form .readout-edit { padding-left: 0; }
+.addr-check { margin: 0; }
+/* The program table as tall as its rows up to a share of the page; the lanes take the rest. */
+.addr-table.addr-program { flex: 0 1 auto; max-height: 45%; }
+.addr-board-form .addr-checks { grid-column: 1 / -1; }

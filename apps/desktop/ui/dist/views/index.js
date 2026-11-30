@@ -3,6 +3,7 @@ import { deviceControl, deviceLog } from "./device_windows.js";
 import { figureViewer } from "./figure_viewer.js";
 import { reviewWindow } from "./point_review.js";
 import { slmEditor } from "./slm_editor.js";
+import { addressingEditor } from "./addressing_editor.js";
 import { gallery } from "./gallery.js";
 import { installation } from "./installation.js";
 import { pulseEditor } from "../pulse/view.js";
@@ -21,6 +22,8 @@ export const WINDOWS = {
     "review": board => reviewWindow(board, query.get("node") ?? ""),
     // An SLM's Control: its SLM Editor (v2 open_slm_control).
     "slm-editor": board => slmEditor(board, query.get("device") ?? ""),
+    // An addressing card's Control: its Addressing Editor.
+    "addressing-editor": () => addressingEditor(query.get("device") ?? ""),
     // installation.exe's one window.
     "installation": () => installation,
     // Development only: every control with fake data.

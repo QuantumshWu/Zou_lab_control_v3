@@ -54,7 +54,7 @@ pub struct TypeDescriptor {
     pub node: Option<Value>,
     #[serde(default = "yes")]
     pub addable: bool,
-    /// The window a device's Control opens instead of the field form ("slm-editor"); empty for the form.
+    /// The window a device's Control opens instead of the field form ("slm-editor", "addressing-editor"); empty for the form.
     #[serde(default)]
     pub control_window: String,
     /// A device with a server of its own (SDK `announce`): the client type Remote on announces
