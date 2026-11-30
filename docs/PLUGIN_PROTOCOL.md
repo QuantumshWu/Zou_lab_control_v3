@@ -85,7 +85,7 @@ A type descriptor (JSON, the only form the core sees):
   "parameters": [Field...],              // instance configuration (authoring schema)
   "physical_outputs": [{"name": "mot_coils"}],   // device only: what Stop all drives safe
   "commands": [Command...],              // operator/AI commands (section 8)
-  "control_window": "slm-editor",        // device only: the window its Control opens ("" = the field form)
+  "control_window": "slm-editor",        // device only: the window its Control opens ("" = the field form; "slm-editor", "addressing-editor")
   "announces": "",                       // device only: the client type its own server is opened as (section 10)
   "identity": "visa:{resource}",         // device only: the instrument a row names, over its parameters ("" = every row its own)
   "resources": ["serial:{port}"],        // device only: the physical resources a row binds, over its parameters (below)
@@ -450,7 +450,9 @@ it is about -- a logger under the type's `log_channels`, or a line ending in
 `narrates` (it has `log_channels` or an `identity`). And `device.notice {instance, name, value}`:
 an open device tells the core a fact of its own outside any request, its arrays lent
 (`HostEvent::Notice`; an SLM Editor's draft, sent whenever it changes -- a solve ends
-long after the command that started it). SDK: `zlc_plugin.notifier()` inside a device
+long after the command that started it; a device editor's state, named after its window: `slm_editor`
+for `slm-editor:<device>`, `addressing_editor` for `addressing-editor:<device>`, whose page is given the
+value whole as its section `addressing_editor {device, notice}`). SDK: `zlc_plugin.notifier()` inside a device
 command gives the instance's `Notifier`, callable from any thread while that device is open.
 And `journal {lines: [{us, src, ev, facts}]}`: what a plugin says for the application's flight
 journal (`zlc_core::journal`, the last hour of commands, runs, board commands, publications and
