@@ -251,7 +251,7 @@ class AddressingEditor:
         config = self.draft.awg(awg)
         table = {tone.index: tone for tone in config.tones}
         order = [tone.index for tone in config.tones]
-        for row in tones:
+        for row in tones or ():
             unknown = set(row) - set(_TONE_NAMES)
             if unknown:
                 raise ValueError(f"unknown tone fields {sorted(unknown)}")
