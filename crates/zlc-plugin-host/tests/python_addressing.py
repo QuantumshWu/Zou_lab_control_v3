@@ -519,6 +519,28 @@ class Saved(unittest.TestCase):
         self.assertTrue(narrow.safe)
         self.assertIn('was not written back', narrow.restore_note)
 
+    def test_a_configuration_written_but_not_saved_is_not_marked_saved(self):
+        class Refusing:
+            path = pathlib.Path('Z:/nowhere/addressing_1.json')
+
+            def load(self):
+                return None
+
+            def save(self, config):
+                raise OSError('the disk is full')
+
+        opened, backend = card(store=Refusing())
+        opened.editor.open(None)
+        command('set_tones', opened, awg=0, tones=[{'index': 0, 'frequency_hz': 5, 'amplitude': 10, 'phase': 0, 'label': ''}])
+        with self.assertRaisesRegex(RuntimeError, 'written to the card, but not saved .*the disk is full'):
+            command('write', opened)
+        state = command('state', opened)
+        self.assertTrue(state['dirty'])
+        self.assertIsNone(state['saved_digest'])
+        self.assertEqual(state['status_word'], 'error')
+        self.assertIn('written to the card, but not saved', state['status'])
+        self.assertEqual(backend.amplitudes(0x170000, 0)[0], 10, 'the card holds it')
+
     def test_an_unreadable_file_leaves_the_card_off_and_says_why(self):
         from zlc_atom.devices.addressing.store import ConfigStore
 

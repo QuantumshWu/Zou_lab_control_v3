@@ -236,14 +236,17 @@ class AddressingCard:
                 self._program(awg)
             self.on_card = tuple(awg.card_digest() for awg in compiled)
             self.armed = [bool(awg.sequences) for awg in compiled]
-            self.saved, self._saved_card = config, self.on_card
-            self._saved_armed = list(self.armed)
-            self.restore_note = ""
+            # Saved first, marked saved after (SPEC §7.6): a configuration the next open would not find is not the
+            # saved one, so the draft stays dirty and the status says the card holds what the file does not.
             if keep and self.store is not None:
                 try:
                     self.store.save(config)
                 except Exception as error:
-                    raise RuntimeError(f"written to the card, but not saved for the next open ({self.store.path}): {error}") from error
+                    raise RuntimeError(f"written to the card, but not saved ({self.store.path}: {error}); the next open "
+                                       "writes back the configuration saved before") from error
+            self.saved, self._saved_card = config, self.on_card
+            self._saved_armed = list(self.armed)
+            self.restore_note = ""
             _LOG.info("WRITTEN card=%s digest=%s awg0=%d segments awg1=%d segments device=%s", self.card_text,
                       config.digest(), compiled[0].segment_count, compiled[1].segment_count, self.identity)
 
