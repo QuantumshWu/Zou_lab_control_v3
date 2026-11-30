@@ -105,17 +105,28 @@ class Compile(unittest.TestCase):
         self.assertTrue(compiled.ok, compiled.issues)
         # 8 ns segments; ramp: 3 samples of 8 ns from 16 ns; flat with it; then twice 8 ns gap + 8 ns pulse.
         # The block follows the row before and those started with it: after the ramp's end at 40 ns.
-        self.assertEqual(compiled.segment_count, 9)
-        self.assertEqual(compiled.sequences[0][0], (0, 0, 500, 1000, 250, 0, 0, 0, 0))
-        self.assertEqual(phases_from_card(compiled.sequences[0][1]), (0, 0, 7, 107, 207, 0, 0, 0, 0))
-        self.assertEqual(compiled.sequences[1][0], (0, 0, 2000, 0, 0, 0, 0, 0, 0))
-        self.assertEqual(compiled.sequences[2][0], (0, 0, 2000, 0, 0, 0, 300, 0, 300))
+        # The block's last pulse ends on 300, held by the card after the sequence: one all-zero segment ends it.
+        self.assertEqual(compiled.segment_count, 10)
+        self.assertEqual(compiled.sequences[0][0], (0, 0, 500, 1000, 250, 0, 0, 0, 0, 0))
+        self.assertEqual(phases_from_card(compiled.sequences[0][1]), (0, 0, 7, 107, 207, 0, 0, 0, 0, 0))
+        self.assertEqual(compiled.sequences[1][0], (0, 0, 2000, 0, 0, 0, 0, 0, 0, 0))
+        self.assertEqual(compiled.sequences[2][0], (0, 0, 2000, 0, 0, 0, 300, 0, 300, 0))
         lanes = {lane['tone']: lane['spans'] for lane in compiled.lanes()}
         self.assertEqual([(span['start_ns'], span['end_ns']) for span in lanes[2]], [(16, 24), (48, 56), (64, 72)])
         self.assertEqual([span.iteration for span in compiled.spans if span.tone == 2], [None, 0, 1])
         self.assertEqual(lanes[2][1], {'start_ns': 48, 'end_ns': 56, 'shape': 'flat', 'scale': 300, 'phase': 0, 'item_path': [2, 0]})
-        self.assertEqual(compiled.summary()['duration_ns'], 72)
+        self.assertEqual(compiled.summary()['duration_ns'], 80)
         self.assertEqual((compiled.peak_sum, compiled.peak_segment), (4500, 2))
+
+    def test_a_program_that_does_not_end_at_zero_gets_one_all_zero_segment(self):
+        ends_high = self.awg([Gate((0,), 'flat', 500)])
+        self.assertEqual((ends_high.segment_count, ends_high.sequences[0][0]), (2, (500, 0)))
+        ends_low = self.awg([Gate((0,), 'ramp', 400), Gate((1,), Shape('down', (1.0, 0.0), 8).name, 300, with_previous=True)])
+        self.assertEqual(ends_low.segment_count, 4, 'the ramp ends at 0.25: one zero segment is added')
+        already = compile_awg(AwgConfig(0, (Tone(0),), (Gate((0,), 'down', 300),), 2), (Shape('down', (1.0, 0.0), 8),), 64)
+        self.assertEqual((already.segment_count, already.sequences[0][0]), (2, (300, 0)), 'already ending at 0: nothing added')
+        full = compile_awg(AwgConfig(0, (Tone(0),), (Gate((0,), 'long', 1),), 2), (Shape('long', (1.0,) * 4096, 8),), 64)
+        self.assertIn('the all-zero segment that ends it last 4097 segments', ' | '.join(full.issues))
 
     def test_a_tone_no_gate_plays_keeps_its_initial_amplitude_and_has_no_sequence(self):
         compiled = self.awg([Gate((0,), 'flat', 100)], tones=(Tone(0, 1, 50), Tone(1, 2, 40)))
@@ -204,10 +215,10 @@ class Card(unittest.TestCase):
         self.assertEqual(names[2:66], ['ssb_param_set'] * 64)
         self.assertEqual(names[66:68], ['ssb_param_init', 'ssb_run'])
         self.assertEqual(names[68:132], ['ra_param_set'] * 64)
-        self.assertEqual(awg0[-2:], [('awg_sequency_num_set', 0x170000, 0, 2), ('awg_sequency_time_set', 0x170000, 0, 250)])
+        self.assertEqual(awg0[-2:], [('awg_sequency_num_set', 0x170000, 0, 3), ('awg_sequency_time_set', 0x170000, 0, 250)])
         self.assertIn(('ssb_param_set', 0x170000, 0, 3, 80_000_000, 1000, 7), awg0)
         self.assertIn(('ssb_param_set', 0x170000, 0, 0, 0, 0, 0), awg0)
-        self.assertIn(('ra_param_set', 0x170000, 0, 3, 1, 3, (0, 1, 2), (200, 400, 100), (0, 0, 0)), awg0)
+        self.assertIn(('ra_param_set', 0x170000, 0, 3, 1, 4, (0, 1, 2, 3), (200, 400, 100, 0), (0, 0, 0, 0)), awg0)
         self.assertIn(('ra_param_set', 0x170000, 0, 1, 0, 0, (), (), ()), awg0, 'a tone no gate plays has ra_en 0')
         self.assertNotIn('awg_sequency_num_set', [call[0] for call in backend.calls if len(call) > 2 and call[2] == 1])
         self.assertEqual(opened.armed, [True, False])
@@ -289,7 +300,7 @@ class Editor(unittest.TestCase):
         state = command('set_program', self.card, awg=1, items=json.dumps(program))
         compiled = state['awgs'][1]['compiled']
         self.assertTrue(compiled['ok'], compiled['issues'])
-        self.assertEqual((compiled['duration_ns'], compiled['resolution_ns'], compiled['peak_sum']), (88, 4, 2000))
+        self.assertEqual((compiled['duration_ns'], compiled['resolution_ns'], compiled['peak_sum']), (92, 4, 2000))
         self.assertEqual(state['awgs'][1]['program'][1]['repeat'], 2)
         with self.assertRaisesRegex(ValueError, 'played by AWG1 \\(DAC2\\) row 1, AWG1 \\(DAC2\\) row 2'):
             command('remove_shape', self.card, name='gauss')
@@ -474,7 +485,7 @@ class Saved(unittest.TestCase):
         again, _ = card(backend, store=store)
         self.assertEqual(again.saved.digest(), written['saved_digest'])
         self.assertTrue(again.holds_saved() and not again.safe and again.armed == [False, True])
-        self.assertEqual(backend.sequences[(0x170000, 1, 2)][2], (0, 0, 0, 0, 1200, 1200))
+        self.assertEqual(backend.sequences[(0x170000, 1, 2)][2], (0, 0, 0, 0, 1200, 1200, 0))
         again.editor.open(None)
         state = command('state', again)
         self.assertFalse(state['dirty'])
@@ -541,7 +552,7 @@ class Run(unittest.TestCase):
         record = opened.snapshot()
         self.assertEqual(record, {'card': '0x170000', 'state': 'armed', 'configuration': {
             'digest': config.digest(), 'shapes': ['flat'],
-            'outputs': [{'awg': 0, 'tones': 2, 'program_rows': 1, 'segments': 1, 'segment_ns': 8, 'peak_sum': 1000, 'source': 'table.csv'}]}})
+            'outputs': [{'awg': 0, 'tones': 2, 'program_rows': 1, 'segments': 2, 'segment_ns': 8, 'peak_sum': 1000, 'source': 'table.csv'}]}})
         opened.trigger_once(0)
         self.assertEqual(opened.snapshot()['state'], 'not armed again since a trigger or stop')
         opened.all_off()

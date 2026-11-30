@@ -10,6 +10,8 @@ Rules:
 * a gate's segment amplitude is ``round(scale x sample)``; outside its gates a gated tone
   plays amplitude 0, and before the trigger every tone plays its initial amplitude; a tone
   no gate plays keeps its initial amplitude and gets no sequence (ra_en 0);
+* the card holds the last segment after the sequence, so when the last segment is not all
+  zero one all-zero segment ends the program (it counts among the segments);
 * two gates on one tone that overlap in time are refused, never added;
 * at most 4096 segments; at every segment (and before the trigger) the tones'
   amplitudes add up to at most 32767; every reason is listed, none is cut to fit;
@@ -232,12 +234,14 @@ def compile_awg(config: AwgConfig, shapes: Mapping[str, Shape] | Sequence[Shape]
         issues.append(f"{label}: the program lasts {count} segments of {grid} ns ({end_ns} ns); the card plays at most {SEGMENT_LIMIT}")
     elif aligned and count:
         steady = sum(tone.amplitude for tone in config.tones if tone.index not in by_tone)
-        total = np.full(count, steady, dtype=np.int64)
+        played: dict[int, tuple[np.ndarray, np.ndarray]] = {}
         for tone, items in sorted(by_tone.items()):
             if tone not in table:
                 continue
-            amplitude = np.zeros(count, dtype=np.int64)
-            phase = np.zeros(count, dtype=np.int64)
+            # One segment more than the gates need: the card holds its last segment after the sequence (manual §1),
+            # so outside its gates a tone is 0 only if the last segment played is all zero (SPEC §7.4).
+            amplitude = np.zeros(count + 1, dtype=np.int64)
+            phase = np.zeros(count + 1, dtype=np.int64)
             for span in items:
                 shape = library.get(span.shape)
                 if shape is None:
@@ -247,11 +251,19 @@ def compile_awg(config: AwgConfig, shapes: Mapping[str, Shape] | Sequence[Shape]
                 amplitude[first:last] = [_rounded(span.scale * shape.samples_amplitude[k]) for k in samples]
                 phase[first:last] = span.phase + (np.asarray(shape.samples_phase, dtype=np.int64)[samples]
                                                   if shape.samples_phase is not None else 0)
-            changes = card_phase_changes(phase.tolist())
+            played[tone] = (amplitude, phase)
+        if any(amplitude[count - 1] for amplitude, _phase in played.values()):
+            count += 1
+            if count > SEGMENT_LIMIT:
+                issues.append(f"{label}: the program and the all-zero segment that ends it last {count} segments of {grid} ns; "
+                              f"the card plays at most {SEGMENT_LIMIT}")
+        total = np.full(count, steady, dtype=np.int64)
+        for tone, (amplitude, phase) in played.items():
+            changes = card_phase_changes(phase[:count].tolist())
             if any(not INT32_MIN <= value <= INT32_MAX for value in changes):
                 issues.append(f"{label} tone {tone}: a segment's phase change is outside a 32-bit integer")
-            sequences[tone] = (tuple(int(value) for value in amplitude), changes)
-            total += amplitude
+            sequences[tone] = (tuple(int(value) for value in amplitude[:count]), changes)
+            total += amplitude[:count]
         segment = int(np.argmax(total))
         if int(total[segment]) > peak:
             peak, peak_segment = int(total[segment]), segment
