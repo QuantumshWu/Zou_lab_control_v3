@@ -10,9 +10,11 @@ reflection only: docs/devices/BIAOZHANG_ADDRESSING.md lists each finding):
 
 * open: ``Card_Find`` (the configured id must be among the cards found; no other is
   opened), ``Card_Close`` then ``Card_Open`` (a handle an earlier open left is released
-  first: the DLL has no query for it; the vendor program does the same), the clock
-  (``ClockCard_REFCLK_Freq``, ``ClockCard_REFCLK_Mode``, DLL #9, #10), ``Clock_Sync_End``
-  (#11, manual §3.2), ``setParams`` (#21: the tone mode);
+  first: the DLL has no query for it; the vendor program does the same), ``PC_Reset`` (#8),
+  the clock (``ClockCard_REFCLK_Freq``, ``ClockCard_REFCLK_Mode``, #9, #10), ``Clock_Sync_End``
+  (#11) -- manual §3.2's procedure for changing the reference clock, which is also right for
+  setting it the first time, so every open follows it (SPEC §7.7) -- and ``setParams`` (#21:
+  the tone mode);
 * write, per output (manual §1 "运行过程": tones set, tones generated, sequence set,
   sequence played on trigger): ``ra_stop`` and ``awg_rst`` (#24, #25: leave a sequence
   under way; the loaded tables are kept, manual §3.3), ``ssb_param_set`` for every tone
@@ -63,8 +65,7 @@ HARDWARE_CHECKS = (
     "Whether ra_run (Trigger once) starts the sequence at once or arms the output for its trigger input.",
     "The full scale of the initial phase code (the lab's tables reach 14912; shown as a raw code).",
     "Which output carries the tones in 1 x 128 mode (the vendor manual calls the tone mode inert in its own program).",
-    "Whether Clock_Sync_End may be repeated on an already synchronised card, and that changing the clock "
-    "needs PC_Reset first (vendor manual); v3 does not reset at open.",
+    "That every open's PC_Reset -> reference clock -> Clock_Sync_End (the manual's procedure for changing the clock, used for the first setting too) leaves the front panel light green after its yellow blink, and whether PC_Reset needs a wait before the clock is set (v3 waits for nothing).",
     "That All off (sequences stopped and cleared, every amplitude 0) leaves both outputs silent.",
 )
 
@@ -165,6 +166,7 @@ class AddressingCard:
             self._call("Card_Open")
             self.opened = True
             try:
+                self._call("PC_Reset")
                 self._call("ClockCard_REFCLK_Freq", self.clock_mhz)
                 self._wait(0.001)
                 self._call("ClockCard_REFCLK_Mode", CLOCK_MODES[self.clock_mode])

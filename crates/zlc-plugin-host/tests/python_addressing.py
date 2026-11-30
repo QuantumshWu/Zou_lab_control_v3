@@ -179,11 +179,13 @@ class Compile(unittest.TestCase):
 class Card(unittest.TestCase):
     def test_open_finds_opens_clocks_and_leaves_the_outputs_off(self):
         opened, backend = card(clock_mode='external', clock_mhz=10)
-        self.assertEqual(backend.names()[:7], ['Card_Find', 'Card_Close', 'Card_Open', 'ClockCard_REFCLK_Freq',
+        # Every open resets the card before its clock is set (the manual's procedure for changing it, SPEC §7.7).
+        self.assertEqual(backend.names()[:8], ['Card_Find', 'Card_Close', 'Card_Open', 'PC_Reset', 'ClockCard_REFCLK_Freq',
                                                'ClockCard_REFCLK_Mode', 'Clock_Sync_End', 'setParams'])
-        self.assertEqual(backend.calls[3], ('ClockCard_REFCLK_Freq', 0x170000, 10))
-        self.assertEqual(backend.calls[4], ('ClockCard_REFCLK_Mode', 0x170000, 1))
-        self.assertEqual(backend.calls[6], ('setParams', 0x170000, 0, 0, 0))
+        self.assertEqual(backend.calls[4], ('ClockCard_REFCLK_Freq', 0x170000, 10))
+        self.assertEqual(backend.calls[5], ('ClockCard_REFCLK_Mode', 0x170000, 1))
+        self.assertEqual(backend.calls[7], ('setParams', 0x170000, 0, 0, 0))
+        self.assertTrue(any('PC_Reset' in check for check in opened.editor.state()['hardware_checks']))
         self.assertTrue(opened.safe)
         self.assertEqual(set(backend.amplitudes(0x170000, 0).values()), {0})
         self.assertEqual(len(backend.amplitudes(0x170000, 1)), 64)

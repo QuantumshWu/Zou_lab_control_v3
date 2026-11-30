@@ -59,7 +59,7 @@ Init 字段：`dll_path`（必填，寻址版 64 位 `pxie.dll`，即厂家 `mul
 - Init 时卡号留空：`Card_Find` 找到恰好一块空闲卡就写入该行；一块没有则附带驱动诊断；多块则列出请操作者选。
   手写的十进制卡号会改写成 `0x170000` 形式。
 - 打开顺序：`Card_Find`（配置的卡号必须在列，否则列出实际找到的卡，不去开别的卡）→ `Card_Close` → 100 ms →
-  `Card_Open` → `ClockCard_REFCLK_Freq` → `ClockCard_REFCLK_Mode` → `Clock_Sync_End` → `setParams(卡, 分量模式, 0, 0)` →
+  `Card_Open` → `PC_Reset` → `ClockCard_REFCLK_Freq` → `ClockCard_REFCLK_Mode` → `Clock_Sync_End` → `setParams(卡, 分量模式, 0, 0)` →
   读温度 → 写回保存的配置（没有则全部关断）。任何一步失败：关卡，错误信息带驱动诊断与 tips。
 - 本类型在独立进程里运行（寻址版与重排版 `pxie.dll` 同名、导出名相同）。
 
@@ -130,6 +130,6 @@ phase 偏移、与上一组结束的间隔 gap_ns 或与上一行同时开始；
 4. 逐段相位值是“与上一段之差”还是“相位本身”（v3 按差值写。反面证据：`hardware_config.csv` 第 5 通道每一段的相位都等于它的初始相位 5396，更像绝对相位）。
 5. 初始相位码值的满量程（实验室表最大 14912）。
 6. 1×128 模式下 128 个分量在哪一路输出（说明书称分量模式在厂家上位机中为无效参数）。
-7. 已同步的卡上重复 `Clock_Sync_End` 是否无害；改参考时钟须先 `PC_Reset`（说明书），v3 打开时不做 `PC_Reset`。
+7. 每次打开都按说明书 §3.2 切换参考时钟的流程做 `PC_Reset` → 设参考时钟 → `Clock_Sync_End`（首次设置也成立）：确认重置后前面板指示灯由黄闪转绿，以及 `PC_Reset` 之后是否需要等待再设时钟（v3 不等待）。
 8. 全部关断（序列停止并清空、所有幅度 0、重新 `ssb_run`）后两路输出确实无信号。
 9. 诊断里 “ADLINK SMBus Controller” 的确切设备名（v3 按名称同时含 ADLINK 与 SMBus 匹配）。
