@@ -9,8 +9,14 @@ from __future__ import annotations
 
 from typing import Sequence
 
-#: The cards the virtual chassis holds: bus 23 and bus 7, as the lab's two cards.
-VIRTUAL_CARDS = (0x170000, 0x070000)
+from zlc_atom.devices.addressing.location import PciCard
+
+#: The virtual chassis: where its two cards sit, and the bus Windows would give each (as two Biaozhang cards).
+VIRTUAL_PCI = (
+    PciCard("PCIROOT(0)#PCI(1C04)#PCI(0000)#PCI(0800)#PCI(0000)", 0x13, 0, 0, "OK"),
+    PciCard("PCIROOT(0)#PCI(1C04)#PCI(0000)#PCI(1000)#PCI(0000)", 0x1A, 0, 0, "OK"),
+)
+VIRTUAL_CARDS = tuple(card.card_id for card in VIRTUAL_PCI)
 
 
 class InMemoryPxie:
@@ -144,4 +150,4 @@ class InMemoryPxie:
         return [str(call[0]) for call in self.calls]
 
 
-__all__ = ["InMemoryPxie", "VIRTUAL_CARDS"]
+__all__ = ["InMemoryPxie", "VIRTUAL_CARDS", "VIRTUAL_PCI"]

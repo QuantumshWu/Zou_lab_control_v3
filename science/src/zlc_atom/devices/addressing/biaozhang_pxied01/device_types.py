@@ -1,4 +1,9 @@
-"""The Biaozhang PXIED01GXZ addressing card this bench can install, and how to find one."""
+"""The Biaozhang PXIED01GXZ addressing card this bench can install, and how to find one.
+
+A row names its card by the card's PCI location path (``addressing.location``): bus numbers
+change with the hardware, so a row never keeps one.  The scan and each open ask Windows
+where the cards are now (``pnp.query_cards``) and ``Card_Find`` which cards the DLL reaches.
+"""
 
 from __future__ import annotations
 
@@ -6,10 +11,11 @@ from typing import Any, Mapping
 
 from zlc_atom.authoring import AuthoringField, AuthoringSchema
 from zlc_atom.devices import discovered
-from zlc_atom.devices.addressing.backend import card_bus, card_id_text, parse_card_id
+from zlc_atom.devices.addressing.backend import card_bus, card_id_text
 from zlc_atom.devices.addressing.card import ADDRESSING_OUTPUT
 from zlc_atom.devices.addressing.editor import CONTROL_WINDOW, EDITOR_COMMANDS
-from zlc_atom.devices.addressing.schema import CARD_ID_FIELD, CLOCK_FIELDS, opened_card, validate_card_values
+from zlc_atom.devices.addressing.location import CardNotAtLocation, LocationUnavailable, PciCard, row_name
+from zlc_atom.devices.addressing.schema import CLOCK_FIELDS, LOCATION_DESCRIPTION, opened_card, validate_card_values
 from zlc_plugin import DeviceType, PhysicalOutput
 
 MODEL = "Biaozhang PXIED01GXZ neutral-atom addressing card"
@@ -18,7 +24,8 @@ BIAOZHANG_PXIED01_SCHEMA = AuthoringSchema(
     (
         AuthoringField("dll_path", "str", "pxie.dll", "", required=True, file_filter="pxie.dll (pxie.dll)",
                        description="the 64-bit pxie.dll of the vendor's addressing build (mult_atom_ra_xz_v2_1_1_a)"),
-        CARD_ID_FIELD,
+        AuthoringField("location", "str", "Card location", "", blank_label="the only card found",
+                       description=LOCATION_DESCRIPTION),
         *CLOCK_FIELDS,
     ),
     validator=validate_card_values,
@@ -31,25 +38,44 @@ def _library(path: str):
     return PxieLibrary(path)
 
 
-def _found(path: str, excluded: frozenset[str]) -> tuple[tuple[int, ...], tuple[int, ...]]:
-    """(cards free to open, cards another row binds), as ``Card_Find`` lists them."""
+def _pci_cards() -> tuple[PciCard, ...]:
+    from .pnp import query_cards
+
+    return query_cards()[0]
+
+
+def _located(path: str, excluded: frozenset[str]) -> tuple[list[PciCard], list[PciCard], list[str]]:
+    """(cards free to add, cards another row binds, why a card ``Card_Find`` lists is not offered): only a card both
+    ``Card_Find`` lists and Windows places is offered."""
 
     from zlc_atom.devices.addressing.backend import AddressingCardError
+    from .pnp import query_cards
 
     code, ids = _library(path).Card_Find()
     if code < 0:
         raise AddressingCardError("Card_Find", code)
+    placed, unlocated = query_cards()
+    by_id = {card.card_id: card for card in placed}
     bound = {item.split(":", 1)[1].lower() for item in excluded if item.lower().startswith("pxie:")}
-    free = tuple(card for card in ids if card_id_text(card).lower() not in bound)
-    return free, tuple(card for card in ids if card_id_text(card).lower() in bound)
+    free, held, said = [], [], list(unlocated)
+    for card_id in ids:
+        card = by_id.get(card_id)
+        if card is None:
+            said.append(f"card {card_id_text(card_id)} (bus {card_bus(card_id)}) is not offered: Windows places no card "
+                        "of the vendor's hardware id on that bus")
+        elif card.location.lower() in bound:
+            held.append(card)
+        else:
+            free.append(card)
+    return free, held, said
 
 
-def _named(cards: tuple[int, ...]) -> str:
-    return ", ".join(f"{card_id_text(card)} (bus {card_bus(card)})" for card in cards)
+def _named(cards: list[PciCard]) -> str:
+    return "; ".join(card.said() for card in cards)
 
 
 def _discover(excluded: frozenset[str] = frozenset()) -> tuple[tuple[dict[str, Any], ...], tuple[str, ...]]:
-    """Every addressing card ``Card_Find`` lists, through the DLL in this type's vendor folder."""
+    """Every card ``Card_Find`` lists that Windows places, through the DLL in this type's vendor folder."""
 
     from zlc_atom.devices.vendor import resolve_vendor_file
 
@@ -57,11 +83,14 @@ def _discover(excluded: frozenset[str] = frozenset()) -> tuple[tuple[dict[str, A
         path = resolve_vendor_file(__file__, "pxie.dll", what="the addressing build's 64-bit pxie.dll")
     except FileNotFoundError as error:
         return (), (str(error),)
-    free, bound = _found(path, excluded)
-    found = tuple(discovered(f"addressing_bus{card_bus(card)}",
-                             BIAOZHANG_PXIED01_SCHEMA.project_values({"dll_path": path, "card_id": card_id_text(card)}))
+    try:
+        free, held, said = _located(path, excluded)
+    except LocationUnavailable as error:
+        return (), (f"{error}; no card is offered, since a card is added by its location",)
+    found = tuple(discovered(row_name(card.location),
+                             BIAOZHANG_PXIED01_SCHEMA.project_values({"dll_path": path, "location": card.location}))
                   for card in free)
-    notes = (f"passed over {_named(bound)}: bound",) if bound else ()
+    notes = tuple(said) + ((f"passed over {_named(held)}: bound",) if held else ())
     if len(free) > 1:
         # Card_Find answers every Biaozhang PXIe card behind the transfer card, whatever its firmware.
         notes += (f"Card_Find lists {len(free)} Biaozhang PXIe cards ({_named(free)}); the DLL cannot tell an addressing "
@@ -71,21 +100,21 @@ def _discover(excluded: frozenset[str] = frozenset()) -> tuple[tuple[dict[str, A
 
 
 def _resolve(values: Mapping[str, Any], excluded: frozenset[str]) -> dict[str, Any]:
-    """A row without its card, on Init: the one card ``Card_Find`` lists; a typed id is written as the vendor writes it."""
+    """A row without its card, on Init: the location of the one card found."""
 
-    if values.get("card_id"):
-        canonical = card_id_text(parse_card_id(values["card_id"]))
-        return {"found": {"card_id": canonical}} if canonical != values["card_id"] else {}
-    free, bound = _found(str(values["dll_path"]), excluded)
-    passed = f" (passed over {_named(bound)}: bound)" if bound else ""
+    if values.get("location"):
+        return {}
+    free, held, said = _located(str(values["dll_path"]), excluded)
+    passed = f" (passed over {_named(held)}: bound)" if held else ""
     if len(free) == 1:
-        return {"found": {"card_id": card_id_text(free[0])}, "note": f"addressing card {_named(free)}{passed}"}
+        return {"found": {"location": free[0].location}, "note": f"addressing card at {free[0].location}{passed}"}
     if not free:
         from .diagnose import driver_diagnosis
 
-        raise RuntimeError(f"Card_Find lists no free addressing card{passed}.\n{driver_diagnosis()}")
-    raise RuntimeError(f"Card_Find lists {len(free)} cards: {_named(free)}{passed}; which one drives this row's waveguides "
-                       "cannot be told from here: choose it in Init")
+        unplaced = f" ({'; '.join(said)})" if said else ""
+        raise RuntimeError(f"no free addressing card is found{passed}{unplaced}.\n{driver_diagnosis()}")
+    raise RuntimeError(f"{len(free)} cards are found: {_named(free)}{passed}; which one drives this row's waveguides "
+                       "cannot be told from here: scan and add that one")
 
 
 class CardOpenFailed(RuntimeError):
@@ -96,8 +125,9 @@ def _factory(key: str, values: Mapping[str, Any]):
     from zlc_atom.devices.addressing.backend import AddressingCardError
 
     try:
-        return opened_card(_library(str(values["dll_path"])), key, values, identity="biaozhang-pxied01:{card_id}", model=MODEL)
-    except (AddressingCardError, OSError) as error:
+        return opened_card(_library(str(values["dll_path"])), values, _pci_cards, identity="biaozhang-pxied01:{location}",
+                           model=MODEL)
+    except (AddressingCardError, CardNotAtLocation, LocationUnavailable, OSError) as error:
         # Only a failure asks Windows: the driver check never runs on a card that opens.
         from .diagnose import driver_diagnosis
 
@@ -111,13 +141,14 @@ DEVICE_TYPES = (
         BIAOZHANG_PXIED01_SCHEMA,
         (),
         factory=_factory,
-        identity="biaozhang-pxied01:{card_id}",
-        resources=("pxie:{card_id}",),
+        identity="biaozhang-pxied01:{location}",
+        resources=("pxie:{location}",),
         label="Biaozhang addressing card",
         description=(
-            "Biaozhang PXIED01GXZ neutral-atom addressing card over its pxie.dll (addressing firmware V2.1.x): two "
-            "outputs of up to 64 tones each playing gates of imported shapes, compiled onto the card's segment "
-            "sequences and played on the trigger inputs (AWG0 DIO7, AWG1 DIO8, both DIO6); edited in the addressing editor."
+            "Biaozhang PXIED01GXZ neutral-atom addressing card over its pxie.dll (addressing firmware V2.1.x), named by "
+            "its PCI location: two outputs of up to 64 tones each playing gates of imported shapes, compiled onto the "
+            "card's segment sequences and played on the trigger inputs (AWG0 DIO7, AWG1 DIO8, both DIO6); edited in "
+            "the addressing editor."
         ),
         # The vendor DLL: its addressing and rearrangement builds share one file name and their export names.
         isolated="the vendor's pxie.dll, whose addressing and rearrangement builds share one file name and export names",

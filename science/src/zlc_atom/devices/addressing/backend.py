@@ -104,17 +104,4 @@ def card_bus(card_id: int) -> int:
     return (int(card_id) >> 16) & 0xFF
 
 
-def parse_card_id(text: object) -> int:
-    """``0x170000`` or ``1507328`` as a card id."""
-
-    value = str(text).strip()
-    try:
-        number = int(value, 16) if value.lower().startswith("0x") else int(value)
-    except ValueError:
-        raise ValueError(f"a card id is a number such as 0x170000 (bus 23), not {value!r}") from None
-    if not 0 <= number <= 0xFFFFFF:
-        raise ValueError(f"a card id is bus << 16 | device << 8 | function, at most 0xFFFFFF, not {value!r}")
-    return number
-
-
-__all__ = ["AddressingCardError", "PxieBackend", "RETURN_CODES", "SETTING_ANSWERS", "card_bus", "card_id_text", "checked", "parse_card_id"]
+__all__ = ["AddressingCardError", "PxieBackend", "RETURN_CODES", "SETTING_ANSWERS", "card_bus", "card_id_text", "checked"]
