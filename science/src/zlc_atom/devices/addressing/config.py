@@ -45,11 +45,9 @@ TONE_MODES: dict[str, tuple[int, int, str]] = {
 
 #: The two outputs and the panel connectors that belong to them (vendor manual §2).
 AWGS: tuple[dict[str, Any], ...] = (
-    {"awg": 0, "label": "AWG0 (DAC1)", "trigger_input": "DIO7", "start_output": "DO0"},
-    {"awg": 1, "label": "AWG1 (DAC2)", "trigger_input": "DIO8", "start_output": "DO1"},
+    {"awg": 0, "label": "AWG0 (DAC1)", "trigger_input": "DIO7"},
+    {"awg": 1, "label": "AWG1 (DAC2)", "trigger_input": "DIO8"},
 )
-#: The connector that triggers both outputs at once (vendor manual §2).
-BOTH_TRIGGER_INPUT = "DIO6"
 
 FORMAT = "zlc.addressing.configuration"
 VERSION = 1
@@ -230,13 +228,13 @@ def gate_from_json(item: object, what: str) -> Gate:
         if name not in item:
             raise ValueError(f"{what} needs {name}")
     tones = item["tones"]
-    if not isinstance(tones, (list, tuple)) or not tones:
-        raise ValueError(f"{what}: tones must be a non-empty list of tone numbers")
+    if not isinstance(tones, (list, tuple)):
+        raise ValueError(f"{what}: tones must be a list of tone numbers")
     numbers = tuple(integer(tone, f"{what} tone") for tone in tones)
     if len(set(numbers)) != len(numbers):
         raise ValueError(f"{what}: a tone is named twice")
-    if not isinstance(item["shape"], str) or not item["shape"]:
-        raise ValueError(f"{what}: shape must name a shape")
+    if not isinstance(item["shape"], str):
+        raise ValueError(f"{what}: shape must be a shape's name")
     with_previous = item.get("with_previous", False)
     if type(with_previous) is not bool:
         raise ValueError(f"{what}: with_previous must be true or false")
@@ -246,7 +244,8 @@ def gate_from_json(item: object, what: str) -> Gate:
 
 def program_from_json(items: object) -> tuple[Gate | Repeat, ...]:
     """A program as the window sends it: gates ``{tones, shape, scale, phase?, gap_ns?, with_previous?}`` and
-    blocks ``{repeat, items: [gate, ...]}``; anything else is refused."""
+    blocks ``{repeat, items: [gate, ...]}``; anything else is refused.  A gate with no tones or no shape yet is a
+    draft the compiler lists, not a refusal here (SPEC §7.2)."""
 
     if not isinstance(items, (list, tuple)):
         raise ValueError("a program is a list of gates and repeat blocks")
@@ -367,7 +366,7 @@ def config_from_json(document: object) -> CardConfig:
     return CardConfig((awgs[0], awgs[1]), tuple(shapes))
 
 
-__all__ = ["AMPLITUDE_LIMIT", "AWGS", "AwgConfig", "BOTH_TRIGGER_INPUT", "CardConfig", "CsvLayout", "DEFAULT_LAYOUT", "Gate",
+__all__ = ["AMPLITUDE_LIMIT", "AWGS", "AwgConfig", "CardConfig", "CsvLayout", "DEFAULT_LAYOUT", "Gate",
            "INT32_MAX", "INT32_MIN", "Repeat", "SEGMENT_LIMIT", "Shape", "TICK_NS", "TONE_MODES", "Tone", "awg_index",
            "config_from_json", "config_json", "digest", "fraction", "gate_json", "integer", "program_from_json", "program_json",
            "shape_from_samples", "tone_mode"]

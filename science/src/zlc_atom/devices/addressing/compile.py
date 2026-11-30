@@ -75,11 +75,8 @@ class Span:
     iteration: int | None = None
 
     def json(self) -> dict[str, Any]:
-        item: dict[str, Any] = {"start_ns": self.start_ns, "end_ns": self.end_ns, "shape": self.shape, "scale": self.scale,
-                                "phase": self.phase, "item_path": list(self.item_path)}
-        if self.iteration is not None:
-            item["iteration"] = self.iteration
-        return item
+        return {"start_ns": self.start_ns, "end_ns": self.end_ns, "shape": self.shape, "scale": self.scale,
+                "phase": self.phase, "item_path": list(self.item_path)}
 
 
 @dataclass(frozen=True)
@@ -168,8 +165,13 @@ def compile_awg(config: AwgConfig, shapes: Mapping[str, Shape] | Sequence[Shape]
     def place(gate: Gate, path: tuple[int, ...], iteration: int | None) -> None:
         nonlocal aligned
         where = f"{label} {_row(path, iteration)}"
+        if not gate.tones:
+            issues.append(f"{where} has no tones")
         shape = library.get(gate.shape)
-        if shape is None:
+        if not gate.shape:
+            issues.append(f"{where} has no shape")
+            duration = 0
+        elif shape is None:
             issues.append(f"{where}: no shape named {gate.shape!r}")
             duration = 0
         else:

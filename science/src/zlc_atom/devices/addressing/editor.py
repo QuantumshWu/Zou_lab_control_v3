@@ -25,7 +25,7 @@ from zlc_atom.authoring import AuthoringField
 from zlc_plugin import Command, FileParam, notifier
 
 from .compile import CompiledAwg
-from .config import (AMPLITUDE_LIMIT, AWGS, BOTH_TRIGGER_INPUT, INT32_MAX, INT32_MIN, SEGMENT_LIMIT, TICK_NS, TONE_MODES,
+from .config import (AMPLITUDE_LIMIT, AWGS, INT32_MAX, INT32_MIN, SEGMENT_LIMIT, TICK_NS,
                      AwgConfig, CardConfig, Gate, Repeat, Shape, Tone, awg_index, integer, program_from_json, program_json,
                      shape_from_samples)
 from .vendor_csv import export_table, import_table
@@ -133,18 +133,9 @@ class AddressingEditor:
     def catalog(self) -> dict[str, Any]:
         """What the editor offers and how it is spelled, for the window and an AI."""
 
-        return {
-            "editor_kind": "addressing", "awgs": [dict(item) for item in AWGS], "both_trigger_input": BOTH_TRIGGER_INPUT,
-            "tick_ns": TICK_NS, "tone_modes": [[value, label] for value, (_code, _count, label) in TONE_MODES.items()],
-            "files": {action: {"save": save, "name": name, "filter": filter_, "title": title}
-                      for action, (save, name, filter_, title) in _FILES.items()},
-            "units": {"frequency_hz": "Hz",
-                      "amplitude": "code, 1/32767 of 1 Vpp (a tone's initial amplitude, a gate's scale)",
-                      "tone_phase": "a tone's initial phase: the card's raw code (its full scale is not documented)",
-                      "gate_phase": "a gate's phase and a shape's phase samples: 1/4096 of 90 degrees",
-                      "samples_amplitude": "normalised 0..1, multiplied by the gate's scale",
-                      "segment_ticks": f"{TICK_NS} ns per tick", "time": "ns"},
-        }
+        return {"editor_kind": "addressing", "tick_ns": TICK_NS,
+                "files": {action: {"save": save, "name": name, "filter": filter_, "title": title}
+                          for action, (save, name, filter_, title) in _FILES.items()}}
 
     def _limits(self) -> dict[str, int]:
         return {"channels": self.card.channels, "segments": SEGMENT_LIMIT, "amplitude_limit": AMPLITUDE_LIMIT}
@@ -153,8 +144,7 @@ class AddressingEditor:
         meta = AWGS[awg.awg]
         notes = self._notes[awg.awg]
         return {
-            "awg": awg.awg, "label": meta["label"], "trigger_input": meta["trigger_input"], "start_output": meta["start_output"],
-            "source": awg.source, "segment_ticks": awg.segment_ticks, "segment_ns": awg.segment_ns,
+            "awg": awg.awg, "label": meta["label"], "trigger_input": meta["trigger_input"], "segment_ticks": awg.segment_ticks,
             "tones": [{"index": tone.index, "frequency_hz": tone.frequency_hz, "amplitude": tone.amplitude, "phase": tone.phase,
                        "label": tone.label, "note": notes.get(tone.index)} for tone in awg.tones],
             "program": program_json(awg.program), "compiled": compiled.summary(), "lanes": compiled.lanes(),
@@ -179,7 +169,7 @@ class AddressingEditor:
             "error": self._error,
             "dirty": saved is None or draft.digest() != saved.digest() or not card.holds_saved(),
             "safe": card.safe, "write_enabled": card.opened and all(awg.ok for awg in compiled),
-            "saved_digest": None if saved is None else saved.digest(), "draft_digest": draft.digest(),
+            "saved_digest": None if saved is None else saved.digest(),
             "board": card.board(), "awgs": [self._awg_state(awg, result) for awg, result in zip(draft.awgs, compiled)],
             "shapes": [self._shape_state(shape) for shape in draft.shapes],
             "limits": self._limits(), "hardware_checks": list(_hardware_checks()),
@@ -245,12 +235,12 @@ class AddressingEditor:
             raise ValueError(f"tone number must be 0..{self.card.channels - 1} in this tone mode, not {index}")
         return index
 
-    def set_tones(self, awg: int, tones: list[dict[str, Any]]) -> None:
-        """Change the named fields of these tones (a tone not in the table is added; ``remove`` takes it out)."""
+    def set_tones(self, awg: int, tones: list[dict[str, Any]] | None) -> None:
+        """Put these whole tone rows in the table (a row replaces the tone of its index, or adds it); ``remove``
+        takes one out.  A row is whole: the core fills a text column left out with "", so a field left out cannot
+        mean "unchanged" on this path (SPEC §7.1)."""
 
-        config = self.draft.awg(awg)
-        table = {tone.index: tone for tone in config.tones}
-        order = [tone.index for tone in config.tones]
+        table = {tone.index: tone for tone in self.draft.awg(awg).tones}
         for row in tones or ():
             unknown = set(row) - set(_TONE_NAMES)
             if unknown:
@@ -258,26 +248,31 @@ class AddressingEditor:
             index = integer(row.get("index"), "index")
             if row.get("remove"):
                 table.pop(index, None)
-                order = [item for item in order if item != index]
                 continue
-            tone = table.get(index) or Tone(self._check_index(index))
-            changes: dict[str, Any] = {}
+            self._check_index(index)
+            values = []
             for name, low, high in (("frequency_hz", 0, INT32_MAX), ("amplitude", 0, AMPLITUDE_LIMIT), ("phase", INT32_MIN, INT32_MAX)):
-                if row.get(name) is not None:
-                    value = integer(row[name], name)
-                    if not low <= value <= high:
-                        raise ValueError(f"tone {index}: {name} must be {low}..{high}, not {value}")
-                    changes[name] = value
-            if row.get("label") is not None:
-                if not isinstance(row["label"], str):
-                    raise ValueError(f"tone {index}: label must be text")
-                changes["label"] = row["label"].strip()
-            table[index] = replace(tone, **changes)
-            if index not in order:
-                order.append(index)
-                order.sort()
-        self._set(replace(config, tones=tuple(table[index] for index in order)))
+                if row.get(name) is None:
+                    raise ValueError(f"tone {index}: a tone row is whole (index, frequency_hz, amplitude, phase, label): "
+                                     f"{name} is missing")
+                value = integer(row[name], name)
+                if not low <= value <= high:
+                    raise ValueError(f"tone {index}: {name} must be {low}..{high}, not {value}")
+                values.append(value)
+            label = row.get("label") or ""
+            if not isinstance(label, str):
+                raise ValueError(f"tone {index}: label must be text")
+            table[index] = Tone(index, *values, label.strip())
+        self._set_table(awg, table)
         self._say("Draft edited; card unchanged")
+
+    def _set_table(self, awg: int, table: dict[int, Tone]) -> None:
+        """The tone table: its existing tones in their order, new ones after them by number."""
+
+        config = self.draft.awg(awg)
+        order = [tone.index for tone in config.tones if tone.index in table]
+        order += sorted(index for index in table if index not in order)
+        self._set(replace(config, tones=tuple(table[index] for index in order)))
 
     def fill_frequencies(self, awg: int, start_hz: int, spacing_hz: int, first: int, count: int) -> None:
         """Tones first..first+count-1 at start, start+spacing, ... (missing tones are added)."""
@@ -291,17 +286,22 @@ class AddressingEditor:
         values = [start + k * spacing for k in range(count)]
         if not all(0 <= value <= INT32_MAX for value in values):
             raise ValueError(f"the frequencies must stay within 0..{INT32_MAX} Hz")
-        self.set_tones(awg, [{"index": first + k, "frequency_hz": value} for k, value in enumerate(values)])
+        table = {tone.index: tone for tone in self.draft.awg(awg).tones}
+        for k, value in enumerate(values):
+            table[first + k] = replace(table.get(first + k) or Tone(first + k), frequency_hz=value)
+        self._set_table(awg, table)
         self._say(f"{AWGS[awg]['label']}: tones {first}..{first + count - 1} at {start} Hz + k x {spacing} Hz; card unchanged")
 
-    def set_program(self, awg: int, items: str | list[dict[str, Any]]) -> None:
-        """The output's whole program, replaced (the window sends it whole on every edit, as JSON text)."""
+    def set_program(self, awg: int, items: str) -> None:
+        """The output's whole program, replaced (the window sends it whole on every edit, as JSON text).
 
-        if isinstance(items, str):
-            from zlc_durable import strict_json_loads
+        An incomplete gate (no tones yet, no shape yet) is a draft: the compiler lists it and Write waits."""
 
-            items = strict_json_loads(items, "the program")
-        self._set(replace(self.draft.awg(awg), program=program_from_json(items)))
+        from zlc_durable import strict_json_loads
+
+        if not isinstance(items, str):
+            raise ValueError("items is the program as JSON text")
+        self._set(replace(self.draft.awg(awg), program=program_from_json(strict_json_loads(items, "the program"))))
         compiled = self.compiled()[awg]
         label = AWGS[awg]["label"]
         if compiled.ok:
@@ -475,8 +475,9 @@ def _int(name: str, label: str, *, required: bool = False, description: str = ""
 _AWG = AuthoringField("awg", "int", "Output", required=True, minimum=0, maximum=1, description="0: AWG0 (DAC1), 1: AWG1 (DAC2)")
 _PATH = AuthoringField("path", "str", "File", required=True, description="a workspace-relative or absolute path on the operator's computer")
 _TONE = (_int("index", "Tone", required=True, description="the tone number (vendor 通道号)"),
-         _int("frequency_hz", "Frequency (Hz)"), _int("amplitude", "Initial amplitude", description="code, 1/32767 of 1 Vpp"),
-         _int("phase", "Initial phase code", description="raw code; full scale not documented"),
+         _int("frequency_hz", "Frequency (Hz)", description="required unless remove"),
+         _int("amplitude", "Initial amplitude", description="code, 1/32767 of 1 Vpp; required unless remove"),
+         _int("phase", "Initial phase code", description="raw code; full scale not documented; required unless remove"),
          AuthoringField("label", "str", "Label", description="what the operator calls this tone (an atom, a site)"),
          AuthoringField("remove", "bool", "Remove", description="take this tone out of the table"))
 _PROGRAM = AuthoringField(
@@ -498,8 +499,8 @@ EDITOR_COMMANDS = (
     Command("editor_export_csv", "Write one output's compiled program as a vendor CSV table the vendor program reads (a table "
             "imported and not changed is written back byte for byte).", _awg_command("export_csv"), (_AWG, _PATH),
             file=FileParam("path", "write")),
-    Command("editor_set_tones", "Change the named fields of these tones of one output (fields left out keep their values; "
-            "a tone not in the table is added; remove takes one out).", _awg_command("set_tones"),
+    Command("editor_set_tones", "Put these whole tone rows {index, frequency_hz, amplitude, phase, label} in one output's "
+            "table (a row replaces its tone or adds it; remove: true takes one out).", _awg_command("set_tones"),
             (_AWG, AuthoringField("tones", "rows", "Tones", columns=_TONE))),
     Command("editor_fill_frequencies", "Set tones first..first+count-1 to start_hz + k x spacing_hz (missing tones are added).",
             _awg_command("fill_frequencies"), (_AWG, _int("start_hz", "Start (Hz)", required=True),

@@ -316,11 +316,6 @@ class AddressingCard:
         self.all_off()
         self._told()
 
-    def _expected_armed(self) -> list[bool]:
-        """Which outputs wait for a trigger once the saved configuration is written."""
-
-        return list(self._saved_armed)
-
     def snapshot(self) -> dict[str, object]:
         """The run record's account of this card, read once per run: the saved configuration's identifier and
         summary, and whether the card holds it armed (never the per-segment tables)."""
@@ -331,7 +326,7 @@ class AddressingCard:
                 record["state"] = "off"
             elif not self.holds_saved():
                 record["state"] = "not the saved configuration"
-            elif self.armed != self._expected_armed():
+            elif self.armed != self._saved_armed:
                 record["state"] = "not armed again since a trigger or stop"
             else:
                 record["state"] = "armed"
@@ -364,8 +359,7 @@ class AddressingCard:
 
     def board(self) -> dict[str, Any]:
         return {"card_id": self.card_text, "bus": self.bus, "opened": self.opened, "clock_mode": self.clock_mode,
-                "clock_mhz": self.clock_mhz, "tone_mode": self.tone_mode, "temperature_c": self.temperature_c,
-                "model": self.model, "backend": self.backend.description}
+                "clock_mhz": self.clock_mhz, "tone_mode": self.tone_mode, "temperature_c": self.temperature_c}
 
     def device_info(self) -> dict[str, str]:
         return {"model": self.model, "card": f"{self.card_text} (bus {self.bus})", "driver": self.backend.description}

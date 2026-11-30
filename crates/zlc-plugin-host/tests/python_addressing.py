@@ -111,9 +111,9 @@ class Compile(unittest.TestCase):
         self.assertEqual(compiled.sequences[1][0], (0, 0, 2000, 0, 0, 0, 0, 0, 0))
         self.assertEqual(compiled.sequences[2][0], (0, 0, 2000, 0, 0, 0, 300, 0, 300))
         lanes = {lane['tone']: lane['spans'] for lane in compiled.lanes()}
-        self.assertEqual([(span['start_ns'], span['end_ns'], span.get('iteration')) for span in lanes[2]],
-                         [(16, 24, None), (48, 56, 0), (64, 72, 1)])
-        self.assertEqual(lanes[2][1]['item_path'], [2, 0])
+        self.assertEqual([(span['start_ns'], span['end_ns']) for span in lanes[2]], [(16, 24), (48, 56), (64, 72)])
+        self.assertEqual([span.iteration for span in compiled.spans if span.tone == 2], [None, 0, 1])
+        self.assertEqual(lanes[2][1], {'start_ns': 48, 'end_ns': 56, 'shape': 'flat', 'scale': 300, 'phase': 0, 'item_path': [2, 0]})
         self.assertEqual(compiled.summary()['duration_ns'], 72)
         self.assertEqual((compiled.peak_sum, compiled.peak_segment), (4500, 2))
 
@@ -234,13 +234,15 @@ class Editor(unittest.TestCase):
     def test_the_state_carries_the_contract(self):
         state = command('state', self.card)
         for key in ('open', 'device', 'status', 'status_word', 'error', 'dirty', 'safe', 'write_enabled', 'saved_digest',
-                    'draft_digest', 'board', 'awgs', 'shapes', 'limits', 'hardware_checks', 'catalog'):
+                    'board', 'awgs', 'shapes', 'limits', 'hardware_checks', 'catalog'):
             self.assertIn(key, state)
         self.assertTrue({'card_id', 'bus', 'opened', 'clock_mode', 'clock_mhz', 'tone_mode', 'temperature_c'} <= set(state['board']))
         self.assertEqual((state['board']['card_id'], state['board']['bus']), ('0x170000', 23))
         self.assertEqual(state['limits'], {'channels': 64, 'segments': 4096, 'amplitude_limit': 32767})
         awg = state['awgs'][1]
-        for key in ('awg', 'label', 'trigger_input', 'source', 'segment_ticks', 'segment_ns', 'tones', 'program', 'compiled',
+        self.assertEqual(set(state['board']), {'card_id', 'bus', 'opened', 'clock_mode', 'clock_mhz', 'tone_mode', 'temperature_c'})
+        self.assertEqual(state['catalog'], {'editor_kind': 'addressing', 'tick_ns': 4, 'files': state['catalog']['files']})
+        for key in ('awg', 'label', 'trigger_input', 'segment_ticks', 'tones', 'program', 'compiled',
                     'lanes', 'amplitude_limit', 'armed', 'safe'):
             self.assertIn(key, awg)
         self.assertEqual(set(awg['compiled']), {'ok', 'issues', 'duration_ns', 'segments_used', 'segments_limit', 'peak_sum',
@@ -253,17 +255,18 @@ class Editor(unittest.TestCase):
         source = self.file('hardware_config_10.csv', TABLE.read_bytes())
         state = command('import_csv', self.card, awg=0, path=source, segment_ns=1000)
         awg = state['awgs'][0]
-        self.assertEqual((len(awg['tones']), awg['source'], awg['compiled']['segments_used'], awg['segment_ns']),
-                         (49, 'hardware_config_10.csv', 501, 1000))
+        self.assertEqual((len(awg['tones']), awg['compiled']['segments_used'], awg['segment_ticks']), (49, 501, 250))
         self.assertEqual(awg['tones'][5], {'index': 5, 'frequency_hz': 100563990, 'amplitude': 865, 'phase': 5396, 'label': '', 'note': None})
         self.assertEqual(awg['lanes'][5]['spans'][0]['end_ns'], 501_000)
         self.assertEqual([shape['name'] for shape in state['shapes']][:2], ['hardware_config_10.csv#5', 'hardware_config_10.csv#6'])
         self.assertEqual(state['shapes'][0]['used_by'], ['AWG0 (DAC1) row 1'])
         self.assertTrue(state['dirty'])
-        state = command('set_tones', self.card, awg=0, tones=[{'index': 0, 'frequency_hz': 1000, 'label': 'atom A'}, {'index': 60, 'amplitude': 7}])
+        state = command('set_tones', self.card, awg=0, tones=[{'index': 0, 'frequency_hz': 1000, 'amplitude': 0, 'phase': 3865, 'label': 'atom A'},
+                                                             {'index': 60, 'frequency_hz': 0, 'amplitude': 7, 'phase': 0, 'label': ''}])
         tones = {tone['index']: tone for tone in state['awgs'][0]['tones']}
         self.assertEqual((tones[0]['frequency_hz'], tones[0]['label'], tones[60]['amplitude']), (1000, 'atom A', 7))
-        command('set_tones', self.card, awg=0, tones=[{'index': 60, 'remove': True}, {'index': 0, 'frequency_hz': 105149765}])
+        command('set_tones', self.card, awg=0, tones=[{'index': 60, 'remove': True},
+                                                      {'index': 0, 'frequency_hz': 105149765, 'amplitude': 0, 'phase': 3865, 'label': ''}])
         state = command('write', self.card)
         self.assertFalse(state['dirty'])
         self.assertTrue(state['awgs'][0]['armed'])
@@ -273,7 +276,7 @@ class Editor(unittest.TestCase):
         self.assertEqual(target.read_bytes(), TABLE.read_bytes(), 'import, edits undone (a label is not in the table) and export')
         state = command('safe', self.card)
         self.assertTrue(state['safe'] and state['dirty'] and not state['awgs'][0]['armed'])
-        command('set_tones', self.card, awg=1, tones=[{'index': 0, 'amplitude': 9}])
+        command('set_tones', self.card, awg=1, tones=[{'index': 0, 'frequency_hz': 1, 'amplitude': 9, 'phase': 0, 'label': ''}])
         self.assertEqual(command('revert', self.card)['awgs'][1]['tones'], [])
 
     def test_shapes_program_and_refusals(self):
@@ -298,10 +301,14 @@ class Editor(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'not a whole number'):
             command('write', self.card)
         self.assertEqual(command('state', self.card)['status_word'], 'error')
+        with self.assertRaisesRegex(ValueError, 'JSON text'):
+            command('set_program', self.card, awg=1, items=[])
         with self.assertRaisesRegex(ValueError, 'blocks are not nested'):
             command('set_program', self.card, awg=1, items=json.dumps([{'repeat': 2, 'items': [{'repeat': 2, 'items': []}]}]))
         with self.assertRaisesRegex(ValueError, 'must be 0..63'):
-            command('set_tones', self.card, awg=1, tones=[{'index': 64}])
+            command('set_tones', self.card, awg=1, tones=[{'index': 64, 'frequency_hz': 1, 'amplitude': 0, 'phase': 0, 'label': ''}])
+        with self.assertRaisesRegex(ValueError, 'a tone row is whole'):
+            command('set_tones', self.card, awg=1, tones=[{'index': 1, 'frequency_hz': 1}])
         with self.assertRaisesRegex(RuntimeError, 'no sequence waiting'):
             command('trigger_once', self.card, awg=0)
 
@@ -314,7 +321,7 @@ class Editor(unittest.TestCase):
 
     def test_trigger_once_and_stop_leave_the_output_unarmed(self):
         command('import_shape', self.card, path=self.file('f.txt', b'1\n'), sample_ns=4)
-        command('set_tones', self.card, awg=0, tones=[{'index': 0, 'frequency_hz': 5}])
+        command('set_tones', self.card, awg=0, tones=[{'index': 0, 'frequency_hz': 5, 'amplitude': 0, 'phase': 0, 'label': ''}])
         command('set_program', self.card, awg=0, items=json.dumps([{'tones': [0], 'shape': 'f', 'scale': 50}]))
         command('write', self.card)
         state = command('trigger_once', self.card, awg=0)
@@ -459,7 +466,7 @@ class Saved(unittest.TestCase):
         first, _ = card(backend, store=store)
         first.editor.open(None)
         command('import_shape', first, path=self.write('pi.txt', b'1\n'), sample_ns=8)
-        command('set_tones', first, awg=1, tones=[{'index': 2, 'frequency_hz': 80_000_000, 'label': 'atom B'}])
+        command('set_tones', first, awg=1, tones=[{'index': 2, 'frequency_hz': 80_000_000, 'amplitude': 0, 'phase': 0, 'label': 'atom B'}])
         command('set_program', first, awg=1, items=json.dumps([{'tones': [2], 'shape': 'pi', 'scale': 1200, 'gap_ns': 16}]))
         written = command('write', first)
         first.close()
@@ -526,6 +533,47 @@ class Run(unittest.TestCase):
         opened.all_off()
         self.assertEqual(opened.snapshot()['state'], 'off')
         self.assertEqual(card()[0].snapshot(), {'card': '0x170000', 'state': 'off'})
+
+
+class ThroughTheCore(unittest.TestCase):
+    """Each command's parameters as the core hands them on: its own projection of the command's declared fields
+    (the native fields.project, complete, as apparatus.rs run_device_command does), then the handler."""
+
+    def setUp(self):
+        import os
+        engine = pathlib.Path(__file__).resolve().parents[3] / 'bin' / 'engine' / 'zlc-desktop.exe'
+        if 'ZLC_NATIVE_EXECUTABLE' not in os.environ and not engine.is_file():
+            self.skipTest('the core\'s projection is native: set ZLC_NATIVE_EXECUTABLE')
+        self.card, self.backend = card()
+        self.card.editor.open(None)
+
+    def send(self, verb, **params):
+        from zlc_plugin.services import call
+
+        declared = next(item for item in EDITOR_COMMANDS if item.name == 'editor_' + verb)
+        answer = call('fields.project', fields=declared.descriptor()['params'], values=params, complete=True)
+        if 'error' in answer:
+            raise ValueError(answer['error']['message'])
+        return declared.handler(self.card, **answer['values'])
+
+    def test_a_tone_row_sent_whole_keeps_its_label(self):
+        tone = {'index': 3, 'frequency_hz': 80_000_000, 'amplitude': 100, 'phase': 7, 'label': 'atom C'}
+        self.send('set_tones', awg=0, tones=[tone])
+        state = self.send('set_tones', awg=0, tones=[{**tone, 'frequency_hz': 81_000_000}])
+        self.assertEqual(state['awgs'][0]['tones'], [{**tone, 'frequency_hz': 81_000_000, 'note': None}])
+        with self.assertRaisesRegex(ValueError, 'a tone row is whole'):
+            self.send('set_tones', awg=0, tones=[{'index': 3, 'frequency_hz': 82_000_000}])
+        state = self.send('set_tones', awg=0, tones=[{'index': 3, 'remove': True}])
+        self.assertEqual(state['awgs'][0]['tones'], [])
+
+    def test_a_gate_not_yet_filled_in_is_a_draft_the_compiler_lists(self):
+        state = self.send('set_program', awg=1, items=json.dumps([{'tones': [], 'shape': '', 'scale': 0, 'phase': 0,
+                                                                   'gap_ns': 0, 'with_previous': False}]))
+        compiled = state['awgs'][1]['compiled']
+        self.assertFalse(compiled['ok'])
+        self.assertEqual(compiled['issues'], ['AWG1 (DAC2) row 1 has no tones', 'AWG1 (DAC2) row 1 has no shape'])
+        self.assertFalse(state['write_enabled'])
+        self.assertEqual(state['awgs'][1]['program'][0]['tones'], [])
 
 
 if __name__ == '__main__':
