@@ -24,8 +24,9 @@ import type { DeviceRow } from "../workbench.js";
 /** One tone: its frequency (whole Hz), its amplitude and phase codes before the trigger, its optional label, and
  * what an import could not take of it (`note`). */
 type Tone = { index: number; frequency_hz: number; amplitude: number; phase: number; label?: string | null; note?: string | null };
-/** A shape of the library: its normalized amplitude samples, its phase codes or none, each sample's length. */
-type Shape = { name: string; samples_amplitude: number[]; samples_phase: number[] | null; sample_ns: number; source: string };
+/** A shape of the card's library (both outputs share it): its normalized amplitude samples, its phase codes or none,
+ * each sample's length, its whole length, and the gates that use it (as the device names them). */
+type Shape = { name: string; samples_amplitude: number[]; samples_phase: number[] | null; sample_ns: number; duration_ns: number; source: string; used_by: string[] };
 type Gate = { tones: number[]; shape: string; scale: number; phase: number; gap_ns: number; with_previous: boolean };
 type Block = { repeat: number; items: Gate[] };
 type Item = Gate | Block;
@@ -34,7 +35,7 @@ type Span = { start_ns: number; end_ns: number; shape: string; scale: number; ph
 type Compiled = { ok: boolean; issues: string[]; duration_ns: number; segments_used: number; segments_limit: number; peak_sum: number; peak_segment: number | null; resolution_ns: number };
 type Output = {
   awg: number; label: string; tones?: Tone[]; rows?: Tone[]; segment_ticks: number; program: Item[]; compiled: Compiled | null;
-  lanes: { tone: number; spans: Span[] }[]; amplitude_limit: number; armed: boolean; safe: boolean; trigger_input?: string; shapes?: Shape[];
+  lanes: { tone: number; spans: Span[] }[]; amplitude_limit: number; armed: boolean; safe: boolean; trigger_input?: string;
 };
 type Board = { card_id: number | string | null; bus: number | null; opened: boolean; clock_mode: string; clock_mhz: number | null; tone_mode: string; temperature_c: number | null };
 /** A thing still to be confirmed on the card itself: its words, or its title and what it is about. */
@@ -43,7 +44,9 @@ type EditorState = {
   open: boolean; device: string; status: string; status_word: StatusWord; error: string | null; dirty: boolean; safe?: boolean; write_enabled?: boolean;
   board: Board; awgs: Output[]; shapes?: Shape[]; limits: { channels: number; segments: number; amplitude_limit: number }; hardware_checks: Check[];
 };
-type Catalog = { tick_ns?: number };
+/** A file the editor reads or writes: its dialog's caption and filter (and whether it saves). */
+type FileSpec = { save: boolean; name: string; filter: string; title: string };
+type Catalog = { tick_ns?: number; files?: Partial<Record<"import_csv" | "export_csv" | "import_shape", FileSpec>> };
 /** The `addressing_editor` notice as its page is given it (windows.rs): its device and the value whole. */
 type Notice = { device: string; notice: (Partial<EditorState> & { state?: EditorState; catalog?: Catalog | null }) | null };
 
@@ -290,7 +293,7 @@ class AddressingEditorWindow implements View {
   private importCsvButton: Button = command("Import vendor CSV…", () => this.csvPopup.toggle(), { title: "Read a vendor CSV table into this output: its tones, a shape for each sequence, a gate for each" });
   private exportCsvButton: Button = command("Export vendor CSV…", () => void this.exportCsv(), { title: "Write this output's compiled program as a vendor CSV table" });
   private csvPopup: Popup;
-  private csvPath = new PathEdit(() => {}, () => void this.browse(this.csvPath, "Vendor CSV table", "Vendor CSV tables (*.csv)"));
+  private csvPath = new PathEdit(() => {}, () => void this.browse(this.csvPath, "import_csv", "Vendor CSV table", "Vendor CSV tables (*.csv)"));
   private csvSegment: NumberBox;
   private ticks: NumberBox;
   private tickTime = new Readout("", true);
@@ -316,7 +319,7 @@ class AddressingEditorWindow implements View {
   private renameShape: Button = command("Rename…", () => void this.rename());
   private removeShape: Button = command("Remove", () => { if (this.shape !== null) this.send("remove_shape", { name: this.shape }, "Removing the shape…"); }, { role: "destructive" });
   private shapePopup: Popup;
-  private shapePath = new PathEdit(() => {}, () => void this.browse(this.shapePath, "Shape", "Shapes (*.txt *.csv);;All files (*.*)"));
+  private shapePath = new PathEdit(() => {}, () => void this.browse(this.shapePath, "import_shape", "Shape", "Shapes (*.txt *.csv);;All files (*.*)"));
   private shapeSample: NumberBox;
   private shapeName = element("input");
   private shapeView = new LaneView({ fill: true });
@@ -435,8 +438,8 @@ class AddressingEditorWindow implements View {
       { key: "source", title: "Source", left: true, text: shape => shape.source || "—", tip: shape => shape.source },
       { key: "samples", title: "Samples", text: shape => String(shape.samples_amplitude.length) },
       { key: "sample", title: "Sample length", text: shape => timeText(shape.sample_ns * 1e-9) },
-      { key: "duration", title: "Duration", text: shape => timeText(shape.samples_amplitude.length * shape.sample_ns * 1e-9) },
-      { key: "used", title: "Used by", left: true, text: shape => this.usedBy(shape.name).join(", ") || "—" },
+      { key: "duration", title: "Duration", text: shape => timeText(shape.duration_ns * 1e-9) },
+      { key: "used", title: "Used by", left: true, text: shape => shape.used_by.join(", ") || "—", tip: shape => shape.used_by.join("\n") },
     ], shape => shape.name, "minmax(max-content, 1fr) minmax(0, 1fr) repeat(3, max-content) minmax(max-content, 1fr)");
     this.shapeTable.chosen = key => { this.shape = key; this.show(); };
     const shapesPage = element("div", "addr-page");
@@ -493,7 +496,7 @@ class AddressingEditorWindow implements View {
 
   private output(): Output | undefined { return this.state?.awgs.find(output => output.awg === this.awg) ?? this.state?.awgs[0]; }
   private tonesOf(output: Output | undefined): Tone[] { return output?.tones ?? output?.rows ?? []; }
-  private shapes(): Shape[] { return this.output()?.shapes ?? this.state?.shapes ?? []; }
+  private shapes(): Shape[] { return this.state?.shapes ?? []; }
   private frequencyScale(): number { return scaleOf(FREQUENCY_UNITS, this.frequencyUnit); }
   private timeScale(): number { return scaleOf(TIME_UNITS, this.timeUnitName); }
   private tickNs(): number { return this.catalog.tick_ns ?? TICK_NS; }
@@ -593,7 +596,8 @@ class AddressingEditorWindow implements View {
     const items = clone(output.program);
     change(items);
     if (pick) this.gate = pathKey(pick);
-    this.send("set_program", { awg: output.awg, items });
+    // The device takes the program as JSON text (its command schema has no free-form array).
+    this.send("set_program", { awg: output.awg, items: JSON.stringify(items) });
   }
 
   private editGate(entry: Entry | undefined, change: (gate: Gate) => void): void {
@@ -681,32 +685,23 @@ class AddressingEditorWindow implements View {
     if (value !== null) this.send("set_tones", { awg: this.awg, tones: [{ index: tone.index, [field]: value }] });
   }
 
-  /** The gates (as "AWGn #k") that use a shape: the Shapes page says it, and Remove says why it would be refused. */
-  private usedBy(name: string): string[] {
-    const uses: string[] = [];
-    for (const output of this.state?.awgs ?? []) {
-      output.program.forEach((item, at) => {
-        if (isBlock(item)) item.items.forEach((gate, inner) => { if (gate.shape === name) uses.push(`AWG${output.awg} #${pathWords([at, inner])}`); });
-        else if (item.shape === name) uses.push(`AWG${output.awg} #${pathWords([at])}`);
-      });
-    }
-    return uses;
-  }
-
   private async rename(): Promise<void> {
     if (this.shape === null) return;
     const name = await prompt("Rename shape", "Name", this.shape);
     if (name && name.trim() && name.trim() !== this.shape) this.send("rename_shape", { name: this.shape, new_name: name.trim() }, "Renaming the shape…");
   }
 
-  private async browse(edit: PathEdit, title: string, filter: string): Promise<void> {
-    const path = await this.ctx.transport.choosePath({ title, filter, start: edit.value });
+  /** A file's Browse…: the dialog's caption and filter as the editor's catalogue names them. */
+  private async browse(edit: PathEdit, file: "import_csv" | "import_shape", title: string, filter: string): Promise<void> {
+    const spec = this.catalog.files?.[file];
+    const path = await this.ctx.transport.choosePath({ title: spec?.title ?? title, filter: spec?.filter ?? filter, start: edit.value });
     if (path) edit.value = path;
   }
 
   private async exportCsv(): Promise<void> {
     const label = this.output()?.label ?? `AWG${this.awg}`;
-    const path = await this.ctx.transport.choosePath({ title: `Export ${label} as a vendor table`, filter: "Vendor CSV tables (*.csv)", start: "", save: true });
+    const spec = this.catalog.files?.export_csv;
+    const path = await this.ctx.transport.choosePath({ title: `${spec?.title ?? "Export"} · ${label}`, filter: spec?.filter ?? "Vendor CSV tables (*.csv)", start: spec?.name ?? "", save: true });
     if (path) this.send("export_csv", { awg: this.awg, path }, "Exporting the vendor table…");
   }
 
@@ -806,7 +801,7 @@ class AddressingEditorWindow implements View {
     this.shapeTable.setRows(shapes, this.shape);
     this.shapeTable.disabled = !live;
     const chosen = shapes.find(shape => shape.name === this.shape);
-    const uses = chosen ? this.usedBy(chosen.name) : [];
+    const uses = chosen?.used_by ?? [];
     this.importShapeButton.disabled = !live;
     this.renameShape.disabled = !live || !chosen;
     this.removeShape.disabled = !live || !chosen || uses.length > 0;
@@ -835,7 +830,8 @@ class AddressingEditorWindow implements View {
     const spans = (output?.lanes ?? []).flatMap(lane => lane.spans);
     const top = Math.max(1, ...spans.map(span => Math.abs(span.scale)));
     const end = Math.max(output?.compiled?.duration_ns ?? 0, ...spans.map(span => span.end_ns), 1);
-    const lanes: Lane[] = (output?.lanes ?? []).map(lane => {
+    // A lane for each tone the program uses.
+    const lanes: Lane[] = (output?.lanes ?? []).filter(lane => lane.spans.length).map(lane => {
       const tone = tones.get(lane.tone);
       return {
         key: String(lane.tone), label: tone ? toneName(tone) : String(lane.tone),
@@ -854,7 +850,7 @@ class AddressingEditorWindow implements View {
     this.shapeBox.title = shape ? shape.name : "Shape";
     setElided(this.shapeSummary, shape ? `${shape.samples_amplitude.length} samples × ${timeText(shape.sample_ns * 1e-9)}${shape.source ? ` · from ${shape.source}` : ""}` : "No shape yet: Import shape…");
     if (!shape) { this.shapeView.set([], 1, null); return; }
-    const span = shape.samples_amplitude.length * shape.sample_ns * 1e-9;
+    const span = shape.duration_ns * 1e-9;
     const phases = shape.samples_phase;
     const reach = phases?.length ? Math.max(1, ...phases.map(Math.abs)) : 1;
     this.shapeView.set([

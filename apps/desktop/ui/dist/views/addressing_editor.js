@@ -298,7 +298,7 @@ class AddressingEditorWindow {
     importCsvButton = command("Import vendor CSV…", () => this.csvPopup.toggle(), { title: "Read a vendor CSV table into this output: its tones, a shape for each sequence, a gate for each" });
     exportCsvButton = command("Export vendor CSV…", () => void this.exportCsv(), { title: "Write this output's compiled program as a vendor CSV table" });
     csvPopup;
-    csvPath = new PathEdit(() => { }, () => void this.browse(this.csvPath, "Vendor CSV table", "Vendor CSV tables (*.csv)"));
+    csvPath = new PathEdit(() => { }, () => void this.browse(this.csvPath, "import_csv", "Vendor CSV table", "Vendor CSV tables (*.csv)"));
     csvSegment;
     ticks;
     tickTime = new Readout("", true);
@@ -326,7 +326,7 @@ class AddressingEditorWindow {
     removeShape = command("Remove", () => { if (this.shape !== null)
         this.send("remove_shape", { name: this.shape }, "Removing the shape…"); }, { role: "destructive" });
     shapePopup;
-    shapePath = new PathEdit(() => { }, () => void this.browse(this.shapePath, "Shape", "Shapes (*.txt *.csv);;All files (*.*)"));
+    shapePath = new PathEdit(() => { }, () => void this.browse(this.shapePath, "import_shape", "Shape", "Shapes (*.txt *.csv);;All files (*.*)"));
     shapeSample;
     shapeName = element("input");
     shapeView = new LaneView({ fill: true });
@@ -450,8 +450,8 @@ class AddressingEditorWindow {
             { key: "source", title: "Source", left: true, text: shape => shape.source || "—", tip: shape => shape.source },
             { key: "samples", title: "Samples", text: shape => String(shape.samples_amplitude.length) },
             { key: "sample", title: "Sample length", text: shape => timeText(shape.sample_ns * 1e-9) },
-            { key: "duration", title: "Duration", text: shape => timeText(shape.samples_amplitude.length * shape.sample_ns * 1e-9) },
-            { key: "used", title: "Used by", left: true, text: shape => this.usedBy(shape.name).join(", ") || "—" },
+            { key: "duration", title: "Duration", text: shape => timeText(shape.duration_ns * 1e-9) },
+            { key: "used", title: "Used by", left: true, text: shape => shape.used_by.join(", ") || "—", tip: shape => shape.used_by.join("\n") },
         ], shape => shape.name, "minmax(max-content, 1fr) minmax(0, 1fr) repeat(3, max-content) minmax(max-content, 1fr)");
         this.shapeTable.chosen = key => { this.shape = key; this.show(); };
         const shapesPage = element("div", "addr-page");
@@ -506,7 +506,7 @@ class AddressingEditorWindow {
     }
     output() { return this.state?.awgs.find(output => output.awg === this.awg) ?? this.state?.awgs[0]; }
     tonesOf(output) { return output?.tones ?? output?.rows ?? []; }
-    shapes() { return this.output()?.shapes ?? this.state?.shapes ?? []; }
+    shapes() { return this.state?.shapes ?? []; }
     frequencyScale() { return scaleOf(FREQUENCY_UNITS, this.frequencyUnit); }
     timeScale() { return scaleOf(TIME_UNITS, this.timeUnitName); }
     tickNs() { return this.catalog.tick_ns ?? TICK_NS; }
@@ -624,7 +624,8 @@ class AddressingEditorWindow {
         change(items);
         if (pick)
             this.gate = pathKey(pick);
-        this.send("set_program", { awg: output.awg, items });
+        // The device takes the program as JSON text (its command schema has no free-form array).
+        this.send("set_program", { awg: output.awg, items: JSON.stringify(items) });
     }
     editGate(entry, change) {
         if (!entry || isBlock(entry.item))
@@ -718,20 +719,6 @@ class AddressingEditorWindow {
         if (value !== null)
             this.send("set_tones", { awg: this.awg, tones: [{ index: tone.index, [field]: value }] });
     }
-    /** The gates (as "AWGn #k") that use a shape: the Shapes page says it, and Remove says why it would be refused. */
-    usedBy(name) {
-        const uses = [];
-        for (const output of this.state?.awgs ?? []) {
-            output.program.forEach((item, at) => {
-                if (isBlock(item))
-                    item.items.forEach((gate, inner) => { if (gate.shape === name)
-                        uses.push(`AWG${output.awg} #${pathWords([at, inner])}`); });
-                else if (item.shape === name)
-                    uses.push(`AWG${output.awg} #${pathWords([at])}`);
-            });
-        }
-        return uses;
-    }
     async rename() {
         if (this.shape === null)
             return;
@@ -739,14 +726,17 @@ class AddressingEditorWindow {
         if (name && name.trim() && name.trim() !== this.shape)
             this.send("rename_shape", { name: this.shape, new_name: name.trim() }, "Renaming the shape…");
     }
-    async browse(edit, title, filter) {
-        const path = await this.ctx.transport.choosePath({ title, filter, start: edit.value });
+    /** A file's Browse…: the dialog's caption and filter as the editor's catalogue names them. */
+    async browse(edit, file, title, filter) {
+        const spec = this.catalog.files?.[file];
+        const path = await this.ctx.transport.choosePath({ title: spec?.title ?? title, filter: spec?.filter ?? filter, start: edit.value });
         if (path)
             edit.value = path;
     }
     async exportCsv() {
         const label = this.output()?.label ?? `AWG${this.awg}`;
-        const path = await this.ctx.transport.choosePath({ title: `Export ${label} as a vendor table`, filter: "Vendor CSV tables (*.csv)", start: "", save: true });
+        const spec = this.catalog.files?.export_csv;
+        const path = await this.ctx.transport.choosePath({ title: `${spec?.title ?? "Export"} · ${label}`, filter: spec?.filter ?? "Vendor CSV tables (*.csv)", start: spec?.name ?? "", save: true });
         if (path)
             this.send("export_csv", { awg: this.awg, path }, "Exporting the vendor table…");
     }
@@ -862,7 +852,7 @@ class AddressingEditorWindow {
         this.shapeTable.setRows(shapes, this.shape);
         this.shapeTable.disabled = !live;
         const chosen = shapes.find(shape => shape.name === this.shape);
-        const uses = chosen ? this.usedBy(chosen.name) : [];
+        const uses = chosen?.used_by ?? [];
         this.importShapeButton.disabled = !live;
         this.renameShape.disabled = !live || !chosen;
         this.removeShape.disabled = !live || !chosen || uses.length > 0;
@@ -890,7 +880,8 @@ class AddressingEditorWindow {
         const spans = (output?.lanes ?? []).flatMap(lane => lane.spans);
         const top = Math.max(1, ...spans.map(span => Math.abs(span.scale)));
         const end = Math.max(output?.compiled?.duration_ns ?? 0, ...spans.map(span => span.end_ns), 1);
-        const lanes = (output?.lanes ?? []).map(lane => {
+        // A lane for each tone the program uses.
+        const lanes = (output?.lanes ?? []).filter(lane => lane.spans.length).map(lane => {
             const tone = tones.get(lane.tone);
             return {
                 key: String(lane.tone), label: tone ? toneName(tone) : String(lane.tone),
@@ -911,7 +902,7 @@ class AddressingEditorWindow {
             this.shapeView.set([], 1, null);
             return;
         }
-        const span = shape.samples_amplitude.length * shape.sample_ns * 1e-9;
+        const span = shape.duration_ns * 1e-9;
         const phases = shape.samples_phase;
         const reach = phases?.length ? Math.max(1, ...phases.map(Math.abs)) : 1;
         this.shapeView.set([

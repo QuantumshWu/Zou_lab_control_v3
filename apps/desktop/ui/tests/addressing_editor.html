@@ -26,7 +26,7 @@ const shapes=[
   {name:'flat',samples_amplitude:[...Array(12)].fill(1),samples_phase:null,sample_ns:SEGMENT_NS*2,source:'flat.txt'},
   {name:'ramp',samples_amplitude:[...Array(20)].map((_,i)=>Number(((i+1)/20).toFixed(3))),samples_phase:[...Array(20)].map((_,i)=>i*40),sample_ns:SEGMENT_NS,source:'ramp_phase.csv'},
   {name:'spare',samples_amplitude:[0,0.5,1,0.5,0],samples_phase:null,sample_ns:SEGMENT_NS,source:'spare.txt'},
-];
+].map(shape=>({...shape,duration_ns:shape.samples_amplitude.length*shape.sample_ns,used_by:[]}));
 const range=(from,count)=>[...Array(count)].map((_,i)=>from+i);
 const gate=(tones,shape,scale,gap_ns,more={})=>({tones,shape,scale,phase:0,gap_ns,with_previous:false,...more});
 // Seven rows of seven tones: each row gated in turn, the middle rows in a block repeated three times.
@@ -53,9 +53,12 @@ const bad=()=>output(1,[gate(range(0,7),'gauss',5600,0),gate(range(7,7),'flat',3
   compiled:{ok:false,issues:['Row 2: gap 100 ns is not a whole number of 248 ns segments','Segment 0: amplitude sum 39600 is over 32767'],duration_ns:0,segments_used:0,segments_limit:4096,peak_sum:39_600,peak_segment:0,resolution_ns:SEGMENT_NS}});
 const state=(more={})=>({editor_kind:'addressing',open:true,device:'addr',status:'Armed: AWG0 waits for DIO7',status_word:'idle',error:null,dirty:true,safe:false,
   board:{card_id:'0x170000',bus:23,opened:true,clock_mode:'internal',clock_mhz:125,tone_mode:'2x64',temperature_c:41.25},
-  awgs:[output(0,program),bad()],shapes,limits:{channels:64,segments:4096,amplitude_limit:32767},
+  awgs:[output(0,program),bad()],shapes:usedBy(shapes,[program,bad().program]),limits:{channels:64,segments:4096,amplitude_limit:32767},
   hardware_checks:['Whether one played sequence needs reloading before the next trigger','The sequence phase: a change per segment or a value'],...more});
 
+/** Each shape's users as the device names them (test data only). */
+function usedBy(list,programs){return list.map(shape=>({...shape,used_by:programs.flatMap((items,awg)=>items.flatMap((item,at)=>
+  'repeat' in item?item.items.flatMap((g,inner)=>g.shape===shape.name?[`AWG${awg} (DAC${awg+1}) row ${at+1}.${inner+1}`]:[]):item.shape===shape.name?[`AWG${awg} (DAC${awg+1}) row ${at+1}`]:[]))}))}
 function setup(){
   const calls=[];
   const transport={pending:new Map(),lastError:'',notice:null,busyText:()=>'',
@@ -78,7 +81,8 @@ function setup(){
   return {view,ctx,calls,notify,sent,$,$$,page,button,tab,show,rows,pick,type};
 }
 const t=setup();
-const lastProgram=()=>t.sent('set_program').at(-1);
+// set_program's items are JSON text (SPEC §4.2).
+const lastProgram=()=>{const sent=t.sent('set_program').at(-1);assert(typeof sent.items==='string','items not JSON text');return {...sent,items:JSON.parse(sent.items)}};
 try {
  await check('opening asks for the editor; the window is ready once its state is in; Program is the first page',async()=>{
    equal(t.calls[0],{action:'addr__editor_open'},'open');assert(!t.view.ready(),'ready without a state');
@@ -180,8 +184,8 @@ try {
    t.show('Shapes');await frame();
    equal(t.rows().map(r=>r.firstElementChild.textContent),['gauss','flat','ramp','spare'],'shapes');
    equal(t.rows()[1].querySelector('[data-column="duration"]').textContent,'5.952 µs','duration');
-   assert(t.rows()[0].querySelector('[data-column="used"]').textContent.startsWith('AWG0 #1, AWG0 #3.1'),'used by');
-   assert(t.button('Remove',t.page()).disabled&&t.button('Remove',t.page()).title.startsWith('Used by AWG0 #1'),'a used shape removable');
+   assert(t.rows()[0].querySelector('[data-column="used"]').textContent.startsWith('AWG0 (DAC1) row 1, AWG0 (DAC1) row 3.1'),'used by');
+   assert(t.button('Remove',t.page()).disabled&&t.button('Remove',t.page()).title.startsWith('Used by AWG0 (DAC1) row 1'),'a used shape removable');
    t.pick(t.rows()[3]);assert(!t.button('Remove',t.page()).disabled,'an unused shape held');
    t.button('Remove',t.page()).click();equal(t.sent('remove_shape').at(-1),{action:'addr__editor_remove_shape',name:'spare'},'remove');
    t.button('Rename…').click();await frame();
