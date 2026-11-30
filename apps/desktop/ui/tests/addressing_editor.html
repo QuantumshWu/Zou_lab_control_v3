@@ -1,0 +1,258 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Addressing Editor tests</title>
+<link rel="stylesheet" href="../style.css">
+<script src="../dist/scale.js"></script>
+<style>body { height: 100vh; } #result { position: fixed; left: 0; bottom: 0; margin: 0; opacity: 0; pointer-events: none; }</style>
+<pre id="result">pending</pre>
+<script type="module">
+// Run with tools/test_ui.ps1 (or headless Edge at 1920×1080; ?tab=program|tones|shapes&awg=0|1&board=1 leaves that
+// page shown for a picture). No native transport: a fake one records every command and answers choose_file; the
+// state is an `addressing_editor` notice as windows.rs gives it (SPEC §4.0): AWG0 with 49 tones and a program of
+// gates and one repeat block that compiles; AWG1 whose program does not (two issues, its peak sum over the limit).
+import {addressingEditor} from '../dist/views/addressing_editor.js';
+import {SpinBox} from '../dist/fluent/spin.js';
+const query=new URLSearchParams(location.search);
+const assert=(condition,message)=>{if(!condition)throw Error(message)};
+const equal=(actual,expected,message)=>assert(JSON.stringify(actual)===JSON.stringify(expected),`${message}: ${JSON.stringify(actual)} != ${JSON.stringify(expected)}`);
+const wait=(ms=30)=>new Promise(resolve=>setTimeout(resolve,ms));
+const frame=()=>new Promise(resolve=>requestAnimationFrame(()=>resolve()));
+const results=[];
+const check=async(name,test)=>{window.__at=name;await test();results.push(name)};
+
+const SEGMENT_NS=248;
+const shapes=[
+  {name:'gauss',samples_amplitude:[...Array(32)].map((_,i)=>Number(Math.exp(-(((i-15.5)/6)**2)).toFixed(4))),samples_phase:null,sample_ns:SEGMENT_NS,source:'gauss32.txt'},
+  {name:'flat',samples_amplitude:[...Array(12)].fill(1),samples_phase:null,sample_ns:SEGMENT_NS*2,source:'flat.txt'},
+  {name:'ramp',samples_amplitude:[...Array(20)].map((_,i)=>Number(((i+1)/20).toFixed(3))),samples_phase:[...Array(20)].map((_,i)=>i*40),sample_ns:SEGMENT_NS,source:'ramp_phase.csv'},
+  {name:'spare',samples_amplitude:[0,0.5,1,0.5,0],samples_phase:null,sample_ns:SEGMENT_NS,source:'spare.txt'},
+].map(shape=>({...shape,duration_ns:shape.samples_amplitude.length*shape.sample_ns,used_by:[]}));
+const range=(from,count)=>[...Array(count)].map((_,i)=>from+i);
+const gate=(tones,shape,scale,gap_ns,more={})=>({tones,shape,scale,phase:0,gap_ns,with_previous:false,...more});
+// Seven rows of seven tones: each row gated in turn, the middle rows in a block repeated three times.
+const program=[gate(range(0,7),'gauss',4000,0),gate(range(7,7),'flat',3000,24800),
+  {repeat:3,items:[gate(range(14,7),'gauss',2500,24800),gate(range(21,7),'ramp',2000,0,{with_previous:true,phase:512})]},
+  gate(range(28,7),'gauss',3500,49600),gate(range(35,7),'flat',3000,24800),gate(range(42,7),'gauss',4200,24800)];
+/** What the device's compiler would say of a program (test data only): each gate after the last one's end and its gap. */
+function compile(items){
+  const lanes=new Map();let cursor=0,last=0;
+  const place=(item,path)=>{const shape=shapes.find(s=>s.name===item.shape);const length=shape.samples_amplitude.length*shape.sample_ns;
+    const start=item.with_previous?last:cursor+item.gap_ns;last=start;cursor=Math.max(cursor,start+length);
+    for(const tone of item.tones){if(!lanes.has(tone))lanes.set(tone,[]);lanes.get(tone).push({start_ns:start,end_ns:start+length,shape:item.shape,scale:item.scale,phase:item.phase,item_path:path})}};
+  items.forEach((item,at)=>{if('repeat' in item)for(let n=0;n<item.repeat;n++)item.items.forEach((g,inner)=>place(g,[at,inner]));else place(item,[at])});
+  return {lanes:[...lanes].sort((a,b)=>a[0]-b[0]).map(([tone,spans])=>({tone,spans})),duration_ns:cursor};
+}
+const tone=index=>({index,frequency_hz:85_000_000+index*250_000,amplitude:0,phase:index*300,label:index%7===0?`row ${index/7}`:'',note:index===48?'重排使能=0 with segments: its sequence was not loaded':null});
+function output(awg,items,more={}){
+  const {lanes,duration_ns}=compile(items);
+  return {awg,label:`AWG${awg} (DAC${awg+1})`,trigger_input:awg?'DIO8':'DIO7',tones:range(0,awg?14:49).map(tone),segment_ticks:62,program:items,lanes,
+    compiled:{ok:true,issues:[],duration_ns,segments_used:Math.ceil(duration_ns/SEGMENT_NS),segments_limit:4096,peak_sum:28_000,peak_segment:1234,resolution_ns:SEGMENT_NS},
+    amplitude_limit:32767,armed:true,safe:false,...more};
+}
+const bad=()=>output(1,[gate(range(0,7),'gauss',5600,0),gate(range(7,7),'flat',3000,100)],{armed:false,
+  compiled:{ok:false,issues:['Row 2: gap 100 ns is not a whole number of 248 ns segments','Segment 0: amplitude sum 39600 is over 32767'],duration_ns:0,segments_used:0,segments_limit:4096,peak_sum:39_600,peak_segment:0,resolution_ns:SEGMENT_NS}});
+// The device's word on writing (SPEC §4.2 write_enabled): open, and both outputs compile.
+const state=(more={})=>({editor_kind:'addressing',open:true,device:'addr',status:'Armed: AWG0 waits for DIO7',status_word:'idle',error:null,dirty:true,safe:false,write_enabled:false,
+  board:{card_id:'0x170000',bus:23,opened:true,clock_mode:'internal',clock_mhz:125,tone_mode:'2x64',temperature_c:41.25},
+  awgs:[output(0,program),bad()],shapes:usedBy(shapes,[program,bad().program]),limits:{channels:64,segments:4096,amplitude_limit:32767},
+  hardware_checks:['Whether one played sequence needs reloading before the next trigger','The sequence phase: a change per segment or a value'],...more});
+
+/** Each shape's users as the device names them (test data only). */
+function usedBy(list,programs){return list.map(shape=>({...shape,used_by:programs.flatMap((items,awg)=>items.flatMap((item,at)=>
+  'repeat' in item?item.items.flatMap((g,inner)=>g.shape===shape.name?[`AWG${awg} (DAC${awg+1}) row ${at+1}.${inner+1}`]:[]):item.shape===shape.name?[`AWG${awg} (DAC${awg+1}) row ${at+1}`]:[]))}))}
+const CATALOG={tick_ns:4,files:{import_csv:{name:'',filter:'Vendor CSV tables (*.csv)',title:'Import vendor CSV'},
+  export_csv:{name:'addressing.csv',filter:'Vendor CSV tables (*.csv)',title:'Export for vendor software'},import_shape:{name:'',filter:'Shapes (*.txt *.csv)',title:'Import shape'}}};
+function setup(){
+  const calls=[];
+  const transport={pending:new Map(),lastError:'',notice:null,busyText:()=>'',
+    send:(command)=>{calls.push(command);return calls.length},post:command=>calls.push(command),
+    request:(command)=>{calls.push(command);return Promise.resolve(null)},
+    choosePath:ask=>{calls.push({action:ask.save?'choose_file(save)':'choose_file',...ask});return Promise.resolve('C:\\data\\file.csv')}};
+  const ctx={transport,latest:{type:'state',devices:[{instance_id:'addr',role:'addressing',state:'open'}]},show:()=>{}};
+  const host=document.createElement('div');host.className='shell-views';document.body.prepend(host);
+  const view=addressingEditor('addr')(ctx);view.root.classList.add('window');host.append(view.root);
+  const notify=value=>view.update({type:'state',addressing_editor:{device:'addr',notice:{state:value,catalog:CATALOG}}});
+  const sent=name=>calls.filter(c=>c.action===`addr__editor_${name}`);
+  const $=selector=>view.root.querySelector(selector), $$=selector=>[...view.root.querySelectorAll(selector)];
+  const page=()=>view.root.querySelector('.tab-page:not([hidden])');
+  const button=(words,within=document)=>[...within.querySelectorAll('button')].find(node=>(node.querySelector('.words > .current')??node).textContent.trim().replace(/\*$/,'')===words);
+  const tab=words=>$$('.tab').find(node=>node.textContent.trim()===words);
+  const show=words=>tab(words).dispatchEvent(new MouseEvent('mousedown',{bubbles:true,button:0}));
+  const rows=()=>[...page().querySelectorAll('.table-row:not(.head)')];
+  const pick=node=>node.firstElementChild.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,button:0,pointerId:1}));
+  const type=(cell,text)=>{cell.dispatchEvent(new MouseEvent('dblclick',{bubbles:true}));const input=cell.querySelector('input');assert(input,'no editor');input.value=text;input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}))};
+  return {view,ctx,calls,notify,sent,$,$$,page,button,tab,show,rows,pick,type};
+}
+const t=setup();
+// set_program's items are JSON text (SPEC §4.2).
+const lastProgram=()=>{const sent=t.sent('set_program').at(-1);assert(typeof sent.items==='string','items not JSON text');return {...sent,items:JSON.parse(sent.items)}};
+try {
+ await check('opening asks for the editor; the window is ready once its state is in; Program is the first page',async()=>{
+   equal(t.calls[0],{action:'addr__editor_open'},'open');assert(!t.view.ready(),'ready without a state');
+   t.notify(state());await frame();assert(t.view.ready(),'not ready with a state');
+   equal(t.$$('.tab').map(n=>n.textContent),['Program','Tones','Shapes'],'pages');
+   assert(!t.$('.selection-grid'),'a lattice');
+ });
+ await check('the program table: a row a gate, a block row with its count and its gates under it',async()=>{
+   equal(t.rows().length,8,'rows');
+   equal(t.rows().map(r=>r.firstElementChild.textContent),['1','2','3','3.1','3.2','4','5','6'],'numbers');
+   const block=t.rows()[2];assert(block.classList.contains('block'),'block row');
+   equal(block.querySelector('.addr-repeat input').value,'3','repeat count');
+   equal(t.rows()[1].querySelector('[data-column="gap"]').textContent,'24.8','gap in µs');
+   equal(t.rows()[1].querySelector('.check-combo-text').textContent,'7, 8, 9, 10, 11, 12, 13','tones');
+   assert(t.rows()[4].classList.contains('previous'),'with previous not marked');
+ });
+ await check('a typed scale, a typed gap (in the shown unit) and the switch send the whole program with that change',async()=>{
+   t.type(t.rows()[0].querySelector('[data-column="scale"]'),'4100');
+   equal(lastProgram().items[0].scale,4100,'scale');equal(lastProgram().items.slice(1),program.slice(1),'the rest kept');
+   t.type(t.rows()[3].querySelector('[data-column="gap"]'),'49.6');
+   equal(lastProgram().items[2].items[0].gap_ns,49600,'gap in ns of the block gate');
+   t.rows()[1].querySelector('.switch').click();
+   equal(lastProgram().items[1].with_previous,true,'with previous');
+   const combo=t.rows()[1].querySelector('.check-combo');combo.click();
+   const list=document.querySelector('.check-menu:popover-open');assert(list,'no tone list');
+   [...list.querySelectorAll('.check-menu-item')].find(n=>n.textContent==='14 · row 2').click();combo.click();await wait();
+   equal(lastProgram().items[1].tones,[7,8,9,10,11,12,13,14],'tones');
+ });
+ await check('Add gate, Move, Duplicate, Repeat and Remove act on the picked row',async()=>{
+   t.pick(t.rows()[0]);t.button('Add gate').click();
+   equal(lastProgram().items.length,program.length+1,'added');equal(lastProgram().items[1],{tones:[],shape:'gauss',scale:0,phase:0,gap_ns:0,with_previous:false},'new gate after the picked');
+   t.pick(t.rows()[3]);t.button('Move down').click();
+   equal(lastProgram().items[2].items.map(g=>g.shape),['ramp','gauss'],'moved inside its block');
+   t.pick(t.rows()[0]);t.button('Duplicate').click();equal(lastProgram().items[1],program[0],'duplicated');
+   t.button('Repeat').click();equal(lastProgram().items[1],{repeat:2,items:[program[1]]},'the picked gate wrapped in a block');
+   t.pick(t.rows()[2]);assert(t.button('Ungroup'),'a block\'s Repeat says Ungroup');t.button('Ungroup').click();
+   equal(lastProgram().items.slice(2,4),program[2].items,'ungrouped');
+   t.pick(t.rows()[5]);t.button('Remove',t.page()).click();equal(lastProgram().items.length,program.length-1,'removed');
+   t.pick(t.rows()[3]);assert(t.button('Repeat').disabled,'Repeat on a block\'s gate (one level only)');
+ });
+ await check('an empty gate (Add gate) is a draft: the compiler\'s issue is listed and Write is held, the row kept',async()=>{
+   const empty={tones:[],shape:'gauss',scale:0,phase:0,gap_ns:0,with_previous:false};
+   const awg0=output(0,[...program,empty],{compiled:{...output(0,program).compiled,ok:false,issues:['Row 7 has no tones']}});
+   t.notify(state({awgs:[awg0,output(1,program.slice(0,2))]}));await frame();
+   equal(t.rows().length,9,'the empty gate\'s row');equal(t.rows()[8].querySelector('.check-combo-text').textContent,'no tones','its tones');
+   equal([...t.page().querySelectorAll('.addr-issue')].map(n=>n.textContent),['Row 7 has no tones'],'the issue');
+   assert(t.button('Write to card').disabled&&t.button('Write to card').title.startsWith('AWG0 (DAC1): Row 7 has no tones'),'Write not held');
+   t.notify(state());await frame();
+ });
+ await check('a folded block hides its gates',async()=>{
+   t.rows()[2].querySelector('.disclosure').click();await frame();
+   equal(t.rows().length,6,'folded');t.rows()[2].querySelector('.disclosure').click();await frame();equal(t.rows().length,8,'unfolded');
+ });
+ await check('the summary says what the program compiles to: duration, segments, resolution, peak sum and its segment',async()=>{
+   const facts=[...t.page().querySelectorAll('.addr-summary .readout-edit')].map(n=>n.textContent);
+   const duration=compile(program).duration_ns;
+   equal(facts,['= 248 ns',`${Number((duration/1e3).toPrecision(6))} µs`,`${Math.ceil(duration/SEGMENT_NS)} / 4096`,'248 ns','28000 / 32767, segment 1234'],'facts');
+   assert(t.page().querySelector('.addr-issues').hidden,'issues shown with none');
+   const box=t.page().querySelector('.addr-summary .spin input');box.focus();box.value='125';box.dispatchEvent(new Event('change'));box.blur();
+   equal(t.sent('set_timing').at(-1),{action:'addr__editor_set_timing',awg:0,segment_ticks:125},'set_timing');
+ });
+ await check('the lanes: one canvas for every tone, painted; a click on a gate picks its row',async()=>{
+   await frame();await frame();
+   const canvas=t.page().querySelector('.lanes canvas');assert(canvas.width>500&&canvas.height>100,`canvas ${canvas.width}×${canvas.height}`);
+   const pixels=canvas.getContext('2d').getImageData(0,0,canvas.width,canvas.height).data;let ink=0;for(let i=0;i<pixels.length;i+=16)if(pixels[i]<200)ink++;
+   assert(ink>200,'nothing drawn');assert(t.page().querySelectorAll('.lanes *').length<5,'an element per gate');
+   const length=name=>{const probe=document.createElement('div');probe.style.height=`var(${name})`;document.body.append(probe);const h=probe.getBoundingClientRect().height;probe.remove();return h};
+   const box=canvas.getBoundingClientRect(), y=box.top+length('--table-header-h')+length('--lane-h')/2;
+   let picked=null;
+   for(let x=box.left+2;x<box.right&&!picked;x+=3){canvas.dispatchEvent(new MouseEvent('click',{bubbles:true,clientX:x,clientY:y}));picked=t.page().querySelector('.table-row.selected')}
+   assert(picked,'no gate picked by a click');equal(picked.firstElementChild.textContent,'1','the first tone\'s first gate');
+ });
+ await check('an output that does not compile: its issues listed, its peak sum red, Write held and saying why',async()=>{
+   t.$$('.header .segmented button')[1].click();await frame();
+   const issues=[...t.page().querySelectorAll('.addr-issue')].map(n=>n.textContent);equal(issues,bad().compiled.issues,'issues');
+   assert(t.page().querySelector('.addr-summary .readout-edit:last-child').classList.contains('error'),'peak not red');
+   equal(t.page().querySelector('.addr-summary .readout-edit:last-child').textContent,'39600 / 32767, segment 0','peak');
+   assert(t.button('Write to card').disabled,'Write enabled');assert(t.button('Write to card').title.startsWith('AWG1 (DAC2): Row 2'),'Write says nothing');
+   t.$$('.header .segmented button')[0].click();await frame();
+ });
+ await check('the File menu: Import vendor CSV… names its file and its segment length; Export for vendor software… asks the Save dialog',async()=>{
+   assert(!t.button('Import vendor CSV…')&&!t.button('Export vendor CSV…'),'the vendor table commands stand on the toolbar');
+   const menu=()=>{t.button('File…').click();const open=document.querySelector('.menu:popover-open');assert(open,'no File menu');return open};
+   equal([...menu().querySelectorAll('.menu-item')].map(n=>n.textContent),['Import vendor CSV…','Export for vendor software…'],'File menu');
+   t.button('Import vendor CSV…',document.querySelector('.menu:popover-open')).click();await frame();
+   const popup=document.querySelector('.popup:popover-open');assert(popup,'no popup');
+   t.button('Browse…',popup).click();await wait();
+   t.button('Import',popup).click();
+   equal(t.sent('import_csv').at(-1),{action:'addr__editor_import_csv',awg:0,path:'C:\\data\\file.csv',segment_ns:248},'import');
+   await wait();t.button('Export for vendor software…',menu()).click();await wait();
+   assert(t.calls.some(c=>c.action==='choose_file(save)'),'export used an open dialog');
+   equal(t.sent('export_csv').at(-1),{action:'addr__editor_export_csv',awg:0,path:'C:\\data\\file.csv'},'export');
+ });
+ await check('Tones: the table, a typed label and frequency sent as whole rows, Add and Remove tone, Fill frequencies…',async()=>{
+   t.show('Tones');await frame();
+   equal(t.rows().length,49,'rows');
+   equal([...t.rows()[7].children].map(c=>c.textContent),['7','row 1','86.75','0','2100',''],'a row');
+   assert(t.rows()[48].classList.contains('noted'),'a note not marked');
+   t.type(t.rows()[3].querySelector('[data-column="label"]'),'probe');
+   equal(t.sent('set_tones').at(-1),{action:'addr__editor_set_tones',awg:0,tones:[{index:3,frequency_hz:85_750_000,amplitude:0,phase:900,label:'probe'}]},'a label sent with its whole row');
+   t.type(t.rows()[3].querySelector('[data-column="frequency"]'),'85.7501');
+   equal(t.sent('set_tones').at(-1).tones,[{index:3,frequency_hz:85_750_100,amplitude:0,phase:900,label:''}],'a frequency sent with its whole row, its label kept');
+   t.type(t.rows()[7].querySelector('[data-column="frequency"]'),'86.8');
+   equal(t.sent('set_tones').at(-1).tones,[{index:7,frequency_hz:86_800_000,amplitude:0,phase:2100,label:'row 1'}],'the label stays with a frequency change');
+   t.button('Add tone').click();equal(t.sent('set_tones').at(-1).tones,[{index:49,frequency_hz:0,amplitude:0,phase:0,label:''}],'add a whole silent row');
+   t.pick(t.rows()[5]);t.button('Remove tone').click();equal(t.sent('set_tones').at(-1).tones,[{index:5,remove:true}],'remove');
+   t.button('Fill frequencies…').click();await frame();
+   const boxes=[...document.querySelectorAll('.popup:popover-open .spin input')];['80','0.5','0','49'].forEach((v,i)=>{boxes[i].value=v});
+   t.button('Fill',document.querySelector('.popup:popover-open')).click();
+   equal(t.sent('fill_frequencies').at(-1),{action:'addr__editor_fill_frequencies',awg:0,start_hz:80_000_000,spacing_hz:500_000,first:0,count:49},'fill');
+ });
+ await check('Shapes: the library, who uses each, Remove held for a used one, Rename and Import',async()=>{
+   t.show('Shapes');await frame();
+   equal(t.rows().map(r=>r.firstElementChild.textContent),['gauss','flat','ramp','spare'],'shapes');
+   equal(t.rows()[1].querySelector('[data-column="duration"]').textContent,'5.952 µs','duration');
+   assert(t.rows()[0].querySelector('[data-column="used"]').textContent.startsWith('AWG0 (DAC1) row 1, AWG0 (DAC1) row 3.1'),'used by');
+   assert(t.button('Remove',t.page()).disabled&&t.button('Remove',t.page()).title.startsWith('Used by AWG0 (DAC1) row 1'),'a used shape removable');
+   t.pick(t.rows()[3]);assert(!t.button('Remove',t.page()).disabled,'an unused shape held');
+   t.button('Remove',t.page()).click();equal(t.sent('remove_shape').at(-1),{action:'addr__editor_remove_shape',name:'spare'},'remove');
+   t.button('Rename…').click();await frame();
+   const dialog=document.querySelector('dialog[open]');dialog.querySelector('input').value='spare2';t.button('OK',dialog).click();await wait();
+   equal(t.sent('rename_shape').at(-1),{action:'addr__editor_rename_shape',name:'spare',new_name:'spare2'},'rename');
+   t.button('Import shape…').click();await frame();
+   const popup=document.querySelector('.popup:popover-open');t.button('Browse…',popup).click();await wait();
+   popup.querySelector('input[placeholder]').value='pulse';t.button('Import',popup).click();
+   equal(t.sent('import_shape').at(-1),{action:'addr__editor_import_shape',path:'C:\\data\\file.csv',sample_ns:248,name:'pulse'},'import');
+   const canvas=t.page().querySelector('.lanes canvas');assert(canvas.width>100,'no shape picture');
+ });
+ await check('the Card popup: the card, its bus, clock, tone mode, temperature, what is to confirm on hardware',async()=>{
+   equal(t.$('.header > button:last-child').textContent,'Card 0x170000 · 41.3 °C','card button');
+   t.$('.header > button:last-child').click();await frame();
+   const popup=document.querySelector('.popup:popover-open');
+   equal([...popup.querySelectorAll('.readout-edit')].map(r=>r.textContent),['0x170000','23','Yes','internal · 125 MHz','2x64','41.3 °C'],'facts');
+   equal(popup.querySelectorAll('.addr-check').length,2,'checks');
+   t.button('Refresh',popup).click();equal(t.sent('refresh').length,1,'refresh');
+ });
+ await check('the strip\'s commands: Write, Trigger once and Stop of the chosen output, All off, Revert',async()=>{
+   t.notify(state({write_enabled:true,awgs:[output(0,program),output(1,program.slice(0,2),{armed:false})]}));await frame();
+   assert(!t.button('Write to card').disabled&&t.button('Write to card').textContent.endsWith('*'),'Write not ready while both compile');
+   for(const words of ['Write to card','Trigger once','Stop','All off','Revert'])t.button(words).click();
+   equal(t.calls.slice(-5).map(c=>[c.action.replace('addr__editor_',''),c.awg]),[['write',undefined],['trigger_once',0],['stop',0],['safe',undefined],['revert',undefined]],'commands');
+   assert(t.button('All off').classList.contains('destructive')&&t.button('Write to card').classList.contains('primary'),'roles');
+   t.$$('.header .segmented button')[1].click();await frame();
+   assert(t.button('Trigger once').disabled&&t.button('Trigger once').title.startsWith('AWG1 (DAC2) is not armed'),'Trigger once on an output not armed');
+   assert(!t.button('Stop').disabled,'Stop held on an output not armed');
+   t.$$('.header .segmented button')[0].click();await frame();
+ });
+ await check('a card not open: its commands held, the strip says the editor\'s error',async()=>{
+   t.notify(state({open:false,error:'Card 0x170000 not found: found 0x180000'}));await frame();
+   for(const words of ['Write to card','Trigger once','Stop','All off','Revert','Add gate','File…'])assert(t.button(words).disabled,`${words} enabled`);
+   equal(t.$('.strip-text').textContent,'Card 0x170000 not found: found 0x180000','strip');
+ });
+ document.getElementById('result').textContent=JSON.stringify({passed:true,count:results.length,results});
+} catch(error) {
+ document.getElementById('result').textContent=JSON.stringify({passed:false,count:results.length,results,error:String(error&&error.stack||error)});
+}
+// A page for a picture: the one asked for.
+const shown=query.get('tab');
+if(shown){
+  document.querySelectorAll('.popup:popover-open, .check-menu:popover-open').forEach(node=>node.hidePopover());
+  t.notify(state());
+  if(query.get('awg')==='1')t.$$('.header .segmented button')[1].click();
+  t.show(shown[0].toUpperCase()+shown.slice(1));
+  if(shown==='program'&&query.get('awg')!=='1')t.pick(t.rows()[3]);
+  if(shown==='shapes')t.pick(t.rows()[2]);
+  if(query.get('board'))t.$('.header > button:last-child').click();
+  await wait(100);SpinBox.fit();await frame();await frame();
+  document.body.dataset.shot='ready';
+}
+</script>

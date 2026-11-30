@@ -25,13 +25,31 @@ pub enum Kind {
     Control(String), Log(String),
     /// A run's point review (v2 PointReviewView in its FluentDialogWindow), by node.
     Review(String),
-    /// An SLM's Control: its SLM Editor (v2 open_slm_control), by device.
-    SlmEditor(String),
+    /// A device's own editor, the window its Control opens (its `control_window`), by device:
+    /// an SLM's SLM Editor (v2 open_slm_control), an addressing card's Addressing Editor.
+    Editor(Editor, String),
     /// installation.exe's one window (installer.rs).
     Installer,
 }
 
 const VIEWER: &str = "figure-viewer-";
+
+/// The device editors: each is a device's `control_window`, its page's view, its window's title and the
+/// `device.notice` its device tells its state by. The draft and its rules are the device's (its editor_*
+/// commands); the window shows what the notice says and sends what the operator does.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum Editor { Slm, Addressing }
+
+impl Editor {
+    pub const ALL: [Editor; 2] = [Editor::Slm, Editor::Addressing];
+    /// The `control_window` a device declares, the page's view and the window name's prefix.
+    pub fn window(self) -> &'static str { match self { Editor::Slm => "slm-editor", Editor::Addressing => "addressing-editor" } }
+    /// After the device's role in the caption.
+    fn title(self) -> &'static str { match self { Editor::Slm => "SLM Editor", Editor::Addressing => "Addressing Editor" } }
+    /// The `device.notice` name its device tells its state by.
+    pub fn notice(self) -> &'static str { match self { Editor::Slm => "slm_editor", Editor::Addressing => "addressing_editor" } }
+    pub fn of_notice(name: &str) -> Option<Editor> { Editor::ALL.into_iter().find(|editor| editor.notice() == name) }
+}
 
 impl Kind {
     /// The name MCP and acceptance scripts address the window by.
@@ -39,7 +57,7 @@ impl Kind {
         match self {
             Kind::Devices => "devices".into(), Kind::TaskConsole => "task-console".into(), Kind::PulseEditor => "pulse-editor".into(),
             Kind::FigureViewer(n) => format!("{VIEWER}{n}"), Kind::Control(device) => format!("control:{device}"), Kind::Log(device) => format!("log:{device}"),
-            Kind::Review(node) => format!("review:{node}"), Kind::SlmEditor(device) => format!("slm-editor:{device}"),
+            Kind::Review(node) => format!("review:{node}"), Kind::Editor(editor, device) => format!("{}:{device}", editor.window()),
             Kind::Installer => "installation".into(),
         }
     }
@@ -51,7 +69,8 @@ impl Kind {
                 .or_else(|| key.strip_prefix("control:").filter(|device| !device.is_empty()).map(|device| Kind::Control(device.into())))
                 .or_else(|| key.strip_prefix("log:").filter(|device| !device.is_empty()).map(|device| Kind::Log(device.into())))
                 .or_else(|| key.strip_prefix("review:").filter(|node| !node.is_empty()).map(|node| Kind::Review(node.into())))
-                .or_else(|| key.strip_prefix("slm-editor:").filter(|device| !device.is_empty()).map(|device| Kind::SlmEditor(device.into()))),
+                .or_else(|| Editor::ALL.into_iter().find_map(|editor| key.strip_prefix(editor.window())?.strip_prefix(':')
+                    .filter(|device| !device.is_empty()).map(|device| Kind::Editor(editor, device.into())))),
         }
     }
     /// v2's window titles; a device's windows are named by its page (`<role> control`, `<role> log@Zou lab`).
@@ -61,7 +80,7 @@ impl Kind {
             Kind::FigureViewer(_) => "FigureViewer@Zou lab".into(), Kind::Control(device) => format!("{device} control"), Kind::Log(device) => format!("{device} log@Zou lab"),
             // Until its page names it with the request's own title.
             Kind::Review(_) => "Review".into(),
-            Kind::SlmEditor(device) => format!("{device} SLM Editor"),
+            Kind::Editor(editor, device) => format!("{device} {}", editor.title()),
             Kind::Installer => "Installation@Zou lab".into(),
         }
     }
@@ -72,7 +91,7 @@ impl Kind {
             Kind::Control(device) => format!("control&device={}", encode(device)),
             Kind::Log(device) => format!("log&device={}", encode(device)),
             Kind::Review(node) => format!("review&node={}", encode(node)),
-            Kind::SlmEditor(device) => format!("slm-editor&device={}", encode(device)),
+            Kind::Editor(editor, device) => format!("{}&device={}", editor.window(), encode(device)),
             other => other.key(),
         }
     }
@@ -86,8 +105,8 @@ impl Kind {
             Kind::Control(_) | Kind::Log(_) => section == "devices",
             Kind::FigureViewer(_) => false,
             Kind::Review(_) => matches!(section, "logic" | "panels" | "plot_kinds" | "signals"),
-            // Its own pictures and state come by themselves (main.rs slm_host); the device row says its role.
-            Kind::SlmEditor(_) => section == "devices",
+            // Its own state (and an SLM's pictures) come by themselves (main.rs); the device row says its role.
+            Kind::Editor(..) => section == "devices",
             Kind::Installer => section.starts_with("installation"),
         }
     }
@@ -99,7 +118,7 @@ fn encode(text: &str) -> String { text.bytes().map(|byte| if byte.is_ascii_alpha
 pub fn owner(panel: &str) -> Kind {
     if panel == crate::pulse_host::PREVIEW_PANEL { return Kind::PulseEditor; }
     if let Some(node) = panel.strip_prefix(crate::panels::REVIEW_PREFIX) { return Kind::Review(node.into()); }
-    if let Some(device) = crate::slm_host::device_of(panel) { return Kind::SlmEditor(device.into()); }
+    if let Some(device) = crate::slm_host::device_of(panel) { return Kind::Editor(Editor::Slm, device.into()); }
     match crate::panels::viewer_of(panel) { Some(n) => Kind::FigureViewer(n), None => Kind::TaskConsole }
 }
 
@@ -377,5 +396,29 @@ fn serve(root: &PathBuf, request: &wry::http::Request<Vec<u8>>) -> wry::http::Re
             }
         }
         _ => wry::http::Response::builder().status(404).body(b"Resource not found".to_vec().into()).unwrap(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A device's editor is named, parsed, titled and paged by its `control_window`: the SLM's as before,
+    /// the addressing card's beside it; a name without a device is no window.
+    #[test]
+    fn device_editor_windows_are_named_by_their_control_window() {
+        for (editor, window, title) in [(Editor::Slm, "slm-editor", "slm1 SLM Editor"), (Editor::Addressing, "addressing-editor", "slm1 Addressing Editor")] {
+            let kind = Kind::Editor(editor, "slm1".into());
+            assert_eq!(kind.key(), format!("{window}:slm1"));
+            assert_eq!(Kind::parse(&kind.key()), Some(kind.clone()));
+            assert_eq!(kind.title(), title);
+            assert_eq!(kind.page(), format!("{window}&device=slm1"));
+            assert!(kind.reads("devices") && !kind.reads("panels"));
+            assert_eq!(Kind::parse(&format!("{window}:")), None);
+            assert_eq!(Editor::of_notice(editor.notice()), Some(editor));
+        }
+        assert_eq!(Kind::parse("addressing-editor:card a").map(|kind| kind.page()), Some("addressing-editor&device=card%20a".into()));
+        assert_eq!(Kind::parse("addressing-editorx:card"), None);
+        assert_eq!(owner("slm-slm1-target"), Kind::Editor(Editor::Slm, "slm1".into()));
     }
 }

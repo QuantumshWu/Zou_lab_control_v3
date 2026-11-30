@@ -101,8 +101,9 @@ pub struct CloseWindow {
 #[serde(deny_unknown_fields)]
 pub struct ShowWindow {
     /// devices (Devices@Zou lab), task-console (TaskConsole@Zou lab), pulse-editor (PulseGUI@Zou lab), figure-viewer-<n>,
-    /// control:<device>, log:<device>, slm-editor:<device> (an SLM's Editor, whose draft is the device's
-    /// editor_* commands) or review:<node> (a run's open point review); get_state windows lists them.
+    /// control:<device>, log:<device>, a device's editor slm-editor:<device> (an SLM's) or addressing-editor:<device>
+    /// (an addressing card's), whose draft is the device's editor_* commands, or review:<node> (a run's open point
+    /// review); get_state windows lists them.
     pub window: String,
     /// TaskConsole's page to show: monitor or logic.
     pub page: Option<String>,

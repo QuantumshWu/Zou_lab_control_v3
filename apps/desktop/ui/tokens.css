@@ -207,6 +207,7 @@
   --tab-label-h: calc(max(26px, round(calc(32px * var(--fluent)), 1px)) * var(--qt));        /* _tab_label_height */
   --tab-underline: calc(max(2px, round(calc(2px * var(--fluent)), 1px)) * var(--qt));        /* _tab_underline */
   --tab-close: calc(round(up, max(14px, round(calc(18px * var(--fluent)), 1px)), 2px) * var(--qt)); /* close disk, scaled_even_px(18) */
+  --lane-h: var(--table-row-h);                                                              /* LaneView: one waveform lane, a table row high */
   --tab-floor: calc(max(28px, round(calc(34px * var(--fluent)), 1px)) * var(--qt));          /* overflow cap floor */
   --tab-overflow: calc(max(20px, round(calc(26px * var(--fluent)), 1px)) * var(--qt));       /* the corner ⋯ */
   --tab-overflow-margin: calc(max(4px, round(calc(6px * var(--fluent)), 1px)) * var(--qt));
@@ -314,6 +315,12 @@
   --slm-preset-min-h: calc(max(260px, round(calc(360px * var(--fluent)), 1px)) * var(--qt));
   --slm-pupil-min-w: calc(round(calc(430px * var(--fluent)), 1px) * var(--qt));
   --slm-pupil-min-h: calc(max(260px, round(calc(270px * var(--fluent)), 1px)) * var(--qt));
+  /* ---- Addressing Editor (views/addressing_editor.ts; no v2 counterpart: scaled_px as the SLM's popups) ---- */
+  --addr-popup-min-w: calc(round(calc(360px * var(--fluent)), 1px) * var(--qt));   /* Fill frequencies…, Import shape…, Import vendor CSV… */
+  --addr-popup-min-h: calc(max(200px, round(calc(220px * var(--fluent)), 1px)) * var(--qt));
+  --addr-board-min-w: calc(round(calc(420px * var(--fluent)), 1px) * var(--qt));   /* the header's Card popup */
+  --addr-board-min-h: calc(max(200px, round(calc(260px * var(--fluent)), 1px)) * var(--qt));
+  --addr-shape-h: calc(max(140px, round(calc(200px * var(--fluent)), 1px)) * var(--qt));     /* the picked shape's lanes */
   /* The Task Console's Diagnostics popup: a paragraph, one field, a line and two commands. */
   --diagnostics-min-w: calc(round(calc(430px * var(--fluent)), 1px) * var(--qt));
   --diagnostics-min-h: calc(max(260px, round(calc(260px * var(--fluent)), 1px)) * var(--qt));

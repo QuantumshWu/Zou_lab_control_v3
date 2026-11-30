@@ -1,0 +1,138 @@
+# 标彰中性原子寻址卡（PXIED01GXZ）
+
+杭州标彰「中性原子寻址设备」PXIED01GXZ，寻址固件 V2.1.x。一块卡两路输出 AWG0（DAC1）、AWG1（DAC2），
+每路最多 64 个频率分量（1×128 模式见“需在硬件上确认”），每个分量有自己的逐段幅度/相位序列，
+等外部硬件触发播放。v3 里一块卡是一个设备，在设备管理器里点 Control 打开专用窗口 `addressing-editor`。
+
+## 1. v3 中的位置
+
+| 内容 | 位置 |
+|---|---|
+| 设备族（共用逻辑：配置、编译、厂家 CSV、卡、编辑器命令、契约、保存） | `science/src/zlc_atom/devices/addressing/` |
+| 真卡：ctypes 驱动、设备类型 `addressing.biaozhang_pxied01`、驱动诊断 | `.../addressing/biaozhang_pxied01/` |
+| 模拟卡：内存假卡（记录每个调用）、设备类型 `addressing.virtual` | `.../devices/simulation/addressing/` |
+| 测试 | `crates/zlc-plugin-host/tests/python_addressing.py`（`Saved` 一组需要本地引擎写文件：`ZLC_NATIVE_EXECUTABLE`） |
+
+真卡与模拟卡共用同一份卡与编辑器代码，只换后端（`addressing/backend.py` 的 `PxieBackend`：`pxie.dll` 的导出，名字与 DLL 一致）。
+
+## 2. 驱动安装（厂家 `PCIe驱动安装说明.pdf` 与驱动包）
+
+- 驱动包 `drives\pxie\x64\`：`windrvr6.inf`/`windrvr6.sys`（Jungo WinDriver 10.2.0）、`pxie.inf`、`wdapi1020.dll`、`Setup.bat`。
+- `Setup.bat` 做的事：`wdreg -inf windrvr6.inf install`，`wdreg -inf pxie.inf install`，把 `wdapi1020.dll` 复制到
+  `%windir%\System32`（32 位版复制到 `SysWOW64`）。`pxie.dll` 的导入表只依赖 `WDAPI1020.dll`、`WS2_32.dll`、`KERNEL32.dll`。
+- `pxie.inf`：设备名 “PXIe Card”，硬件号 `PCI\VEN_10EE&DEV_8025&SUBSYS_000710EE&REV_00`，设备类 `Jungo`，服务 `WinDriver6`。
+- Win7：右键 `Setup.bat` 以管理员身份运行。
+- Win10/11：驱动未签名，须先进入“禁用驱动程序强制签名”模式：设置 → 更新和安全 → 恢复 → 高级启动“立即重启” →
+  疑难解答 → 高级选项 → 启动设置 → 重启 → 按 7。然后以管理员身份打开 PowerShell/CMD，进入驱动目录（不在 C 盘先切换盘符），
+  运行 `./Setup.bat`（PowerShell 下须加 `./`），出现提示时选“始终安装此驱动程序软件”。
+- v3 不安装、不修改任何驱动；厂家包里的程序与脚本都由操作者自己运行。
+
+## 3. 转接卡 tips（用户原话）与 v3 的对应
+
+记录标彰桥接卡使用 tips：
+1. 确认设备管理器的系统设备中是否有 ADLINK SMBus Controller，以及 jungo 中是否有正确数量的 PXIe Card。
+2. 双击 PXIe Card 确认 PCI 总线后的数字。
+3. 打开上位机根目录下的 config.ini，将 transfercard= 这一行中的一项改成上一步中确认的 PCI 总线数字，保存文件后关闭。
+4. 打开上位机，先点击机箱选择，选 transfercard，再点击板卡-打开。
+
+v3 中：
+- 第 1 步：**打开失败或 Init 找不到卡时自动做**（`biaozhang_pxied01/diagnose.py`，只在失败时运行，用 Windows 自带的
+  `Get-PnpDevice` 只读查询）：ADLINK SMBus Controller 在不在、PXIe Card（`VEN_10EE&DEV_8025`）有几块、各自的总线号和状态、
+  是否在 Jungo 类下、`WinDriver6` 服务、System32 里的 `WDAPI1020.dll`。结论和上面的 tips 原文一起作为错误信息给出。
+- 第 2、3 步：v3 不需要。`Card_Find` 直接给出每块卡的 id = 总线<<16 | 设备<<8 | 功能（`0x170000` = 总线 23），Init 用这个号打开，
+  不读写厂家的 `config.ini`。
+- 第 4 步：= Init 里的打开与时钟同步（见 §4）。
+- 第 2–4 步仍是**厂家上位机**的用法，保留在此供用上位机时参考。
+- 厂家上位机打开失败时会用自带的 `devcon.exe` 把该 PnP 设备禁用再启用（从其 IL 读出）。v3 不做（需要管理员权限、改系统状态）；
+  诊断里若 PXIe Card 状态异常，会提示在设备管理器里禁用再启用或重启。
+- 两块同型号卡的总线号都变了时，程序无法自己分清哪块接哪组波导：Init 的板卡号留空时只在恰好找到一块空闲卡时自动选用，
+  找到多块就列出它们，由操作者在 Init 里选一次。
+
+## 4. 设备：Init、发现、打开
+
+Init 字段：`dll_path`（必填，寻址版 64 位 `pxie.dll`，即厂家 `mult_atom_ra_xz_v2_1_1_a\pxie.dll`）、`card_id`（`0x170000`
+这样的号；留空 = 唯一的空闲卡）、参考时钟 `clock_mode`（内部/外部）与 `clock_mhz`（内部只能 125；外部 10 或 125，前面板 CLK 接同频时钟）、
+分量模式 `tone_mode`（2×64 / 1×128）。
+
+- 发现（硬件扫描）：调用 `Card_Find`，DLL 取自本类型的 `vendor/` 文件夹（把 `pxie.dll` 放进去，或在 `vendor/vendor.json` 写绝对路径），
+  找到的每块卡给出一行（带 DLL 路径和卡号）。已被别的设备行占用的卡号跳过（资源 `pxie:<卡号>`）。
+- Init 时卡号留空：`Card_Find` 找到恰好一块空闲卡就写入该行；一块没有则附带驱动诊断；多块则列出请操作者选。
+  手写的十进制卡号会改写成 `0x170000` 形式。
+- 打开顺序：`Card_Find`（配置的卡号必须在列，否则列出实际找到的卡，不去开别的卡）→ `Card_Close` → 100 ms →
+  `Card_Open` → `PC_Reset` → `ClockCard_REFCLK_Freq` → `ClockCard_REFCLK_Mode` → `Clock_Sync_End` → `setParams(卡, 分量模式, 0, 0)` →
+  读温度 → 写回保存的配置（没有则全部关断）。任何一步失败：关卡，错误信息带驱动诊断与 tips。
+- 本类型在独立进程里运行（寻址版与重排版 `pxie.dll` 同名、导出名相同）。
+
+## 5. DLL：版本与签名确认结果
+
+文件：寻址版 `pxie.dll` 716800 字节，PE 时间戳 2025-06-28 07:51:57 UTC，SHA-256 前缀 `778038715743071f`，**无版本资源**；
+x64（machine 0x8664）。重排版（`mult_atom_ra_v2_18_5\Release\pxie.dll`，2026-02-10）导出名几乎相同，**少 `awg_sequency_num_set`、
+`awg_sequency_time_set`**——v3 用这两个导出区分，载入重排版会直接说明。固件：`atom_xunzhi_v2_1_1`（V2_1_1：解决 seq_num 超过 128 的 bug）、
+`atom_xunzhi_v2_1_2`（V2_1_2：增加背板传输，计数卡/相机卡 ARM 程序控制寻址，2025-10-10）。
+
+签名依据：厂家《Pxie.dll 动态库函数说明》第 1–27 条，并用 PowerShell 5.1 **仅反射加载**（`ReflectionOnlyLoadFrom`，不执行代码）读厂家
+C# 上位机 `auto_rearrange.exe` 1.3.0.0（寻址版同目录）的 `DllImport` 声明与按钮处理函数的 IL 核对：
+
+| 函数 | 确认结果 | 依据 |
+|---|---|---|
+| 全部 | `CallingConvention.Cdecl`，参数与返回均为 32 位 int | 文档每条“引入方法”；上位机 DllImport |
+| `Card_Find(int[] ids)` | 上位机给 32 个元素；返回 <0 失败、0 无卡、>0 为卡数 | 文档 #1；上位机 `FormPCIeDevices.GetDevInfo` IL |
+| `Card_Close(int)` | 无返回值 | 文档 #3；DllImport |
+| `Card_ReadTemp(int, ref float)` | float 输出参数 | 文档 #4；DllImport |
+| `ClockCard_REFCLK_Mode(int, int)` | 文档写成 “ClockCard_REFCLK Mode”（缺下划线），导出名带下划线；0 内部、1 外部 | 文档 #9；导出表；DllImport |
+| `ssb_param_set(card, awg, ch, freq, amp, init_phase)` | 寻址版 6 参（重排版 7 参） | 文档 #12；DllImport |
+| `ra_param_set(card, awg, ch, ra_en, group_count, int[] sequency_id, int[] amplitude, int[] delta_phase)` | 8 参；第 5 参文档名 group_count、上位机名 length_flag，传的是该行“组数”；上位机按 4096 长分配数组，v3 同样 | 文档 #13；DllImport；`awg0_ra_set_Click`、`ProcessCsv` IL |
+| `awg_sequency_num_set(card, awg, n)` | **上位机传 “段数 − 1”**（IL：`ldloc; ldc.i4.1; sub`），文档只说“需要执行序列段数”。v3 传 N−1，列入待确认 | 文档 #26；`awg0_sequency_set_Click` IL |
+| `awg_sequency_time_set(card, awg, t)` | 原值，单位 ×4 ns | 文档 #27、说明书 §3.3；IL |
+| `ra_param_init` | 上位机从不调用；说明书运行步骤也不含它；v3 不调用 | 文档 #16；IL 全量扫描 |
+| 返回值 | 0 成功；-1 板卡打开失败；-2 初始化板卡失败；-3 数据写入失败；-4 card_id 不存在（上位机 `getErrorMsg` 同样四条）。v3 报错格式：`<函数> returned <码>: <英文> (<厂家原文>)` | 文档“函数返回值说明”；IL |
+
+v3 写卡顺序（每路）：`ra_stop`、`awg_rst`（文档 #24、#25；说明书：退出重排、功能重置，不清 bram）→ 模式内每个分量 `ssb_param_set`
+（表中没有的分量 0 Hz、幅度 0）→ `ssb_param_init`、`ssb_run`（#14、#15，“子波运行”）→ 每个分量 `ra_param_set`
+（`ra_en` = 该分量编译后是否有序列）→ 有序列时 `awg_sequency_num_set(N−1)`、`awg_sequency_time_set(段时长)`。之后等待触发：
+AWG0 = DIO7，AWG1 = DIO8，两路同时 = DIO6；DO0/DO1 为序列开始标志输出（说明书 §2）。Trigger once = `ra_run`。
+全部关断 = 每路 `ra_stop`、`awg_rst`、每个分量序列清空（`ra_en=0`、0 段）且幅度 0、`ssb_param_init`、`ssb_run`。
+`setParams` 的增益/开关模式取 0（增益）、变频间隔取 0：说明书称其在厂家上位机中为无效参数。
+
+## 6. 配置模型、编译、厂家 CSV
+
+每路：段时长（×4 ns）、分量表（频率 Hz、初始幅度码值、初始相位码值、标签）、门序列（门 = 一个形状作用于若干分量、按 scale 缩放、
+phase 偏移、与上一组结束的间隔 gap_ns 或与上一行同时开始；一层重复块）。整卡一份形状库（归一化幅度样点 0..1、可选相位样点、
+样点间隔 sample_ns），样点存进配置。`addressing/compile.py` 是唯一的编译：写卡、导出 CSV、编辑器预览与校验都读它。
+
+- 不插值：sample_ns 与 gap_ns 必须是段时长的整数倍；同一分量上重叠的门拒绝；总段数 ≤ 4096；每一段（及触发前初始幅度）
+  同一路所有分量幅度之和 ≤ 32767（各分量各有波形，不削顶的条件是逐段的和）。拒绝时列出全部原因，从不截断。
+- 门外该分量幅度 0；没有门的分量无序列、全程保持初始幅度。卡在序列播完后保持最后一段，所以最后一段不是全零时编译在末尾补一段全零（计入段数）；实验室的表最后一段本就全零，不补，导出仍逐字节相同。
+- 没填完的门（没有分量或没有形状）留在草稿里，由编译列为问题，写卡因此禁用；程序以 JSON 文本整份发送。
+- 分量表每次按整行修改 `{index, frequency_hz, amplitude, phase, label}`（核心会把省略的文字列补成空串，所以不能用“省略 = 不变”）。
+- 段时长默认 1 tick（4 ns，硬件最小值）。
+- 相位：门 phase + 形状相位样点（单位 1/4096 × 90°）是该段的目标相位；写卡值 = 与上一段之差（第一段与 0 之差），
+  即按文档“相位变化”字面实现，集中在 `card_phase_changes`/`phases_from_card` 一处。初始相位是另一种码值（满量程未写明），按原始码值显示。
+- 厂家 CSV（UTF-8 带 BOM、CRLF、中文表头；每行 `重排使能,通道号,频率,幅度,初始相位,组数,` 后接每段 `序列号,幅度,相位`）：
+  导入 = 分量表 + 每个带序列的分量一个形状 `<文件名>#<通道号>`（幅度归一到该行峰值，sample_ns = 导入时给的段时长）+
+  每个这样的分量一个 t=0 的门；同名形状内容相同则复用，不同则新形状取 `名字 (2)` 这样不重复的名字，已有形状永远不被改动；`重排使能=0` 却带序列的行不载入该序列并在该行说明；表格软件补齐的空单元格、BOM、换行方式都保留，
+  未改动的表导出逐字节相同（`hardware_config_10.csv` 与补齐版均测试）。导出 = 编译结果。厂家上位机要求文件路径不含中文。
+
+## 7. 保存、恢复、Stop all、运行
+
+- 「Write to card」成功后，配置（含形状样点）保存为 `.local/addressing/<设备行名>.json`（`zlc.addressing.configuration` 版本 1，
+  可读 JSON，原子写入）。按设备行保存而不是按总线号：行名才说明这块卡接哪组波导。先保存、保存成功才记为保存配置；保存失败时报“已写入板卡但未保存”，草稿保持 dirty，下次打开写回的仍是之前保存的配置。
+- 打开时写回保存的配置并进入等触发；文件读不了或当前分量模式装不下时，卡保持全部关断，原因显示在编辑器状态里（文件保留）。
+- Stop all（物理输出 `addressing`）= 全部关断，可并发于正在执行的命令；两路的每一步都会尝试，全部成功才算已关断（`safe`），否则报告每个失败的步骤；窗口显示已关断，再「Write to card」恢复。关闭设备不改变输出。
+- 运行记录：设备的 `snapshot()` 每次运行由工作台采集一次，写入运行的 apparatus：配置摘要（digest、每路分量数、程序行数、段数、段时长、
+  峰值和、来源表名、形状名）与卡状态（`armed` / `off` / 未重新待触发 / 非保存配置）。不记录逐段数组，不逐发记录。
+- 卡只在**打开**和**「Write to card」**时写入并进入等触发；运行开始时设备不做任何事（v3 没有设备侧的运行开始挂钩，这次也不为它新造机制）。
+  **All off / Stop all 之后必须手动「Write to card」才恢复**；窗口 state 的 `safe` 与运行记录的 `state: off` 都会显示这次运行时卡已关断。
+  每发之间的处理（是否需要重新装载）待硬件确认“一发播完后是否需要重新装载”后再统一设计。
+
+## 8. 需要在硬件上确认的事项
+
+1. 一段序列播完后，不重新写卡能否响应下一次触发（文档没写；v3 在 Trigger once 后标为“未待触发”，要再「Write to card」）。
+2. `ra_run`（Trigger once）是立即播放，还是让该路进入等待 DIO 触发。
+3. `awg_sequency_num_set(N−1)` 是否播放 N 段（文档说“段数”，上位机传 N−1）。
+4. 逐段相位值是“与上一段之差”还是“相位本身”（v3 按差值写。反面证据：`hardware_config.csv` 第 5 通道每一段的相位都等于它的初始相位 5396，更像绝对相位）。
+5. 初始相位码值的满量程（实验室表最大 14912）。
+6. 1×128 模式下 128 个分量在哪一路输出（说明书称分量模式在厂家上位机中为无效参数）。
+7. 每次打开都按说明书 §3.2 切换参考时钟的流程做 `PC_Reset` → 设参考时钟 → `Clock_Sync_End`（首次设置也成立）：确认重置后前面板指示灯由黄闪转绿，以及 `PC_Reset` 之后是否需要等待再设时钟（v3 不等待）。
+8. 全部关断（序列停止并清空、所有幅度 0、重新 `ssb_run`）后两路输出确实无信号。
+9. 诊断里 “ADLINK SMBus Controller” 的确切设备名（v3 按名称同时含 ADLINK 与 SMBus 匹配）。
