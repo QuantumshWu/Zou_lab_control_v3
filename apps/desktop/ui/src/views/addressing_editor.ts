@@ -674,9 +674,12 @@ class AddressingEditorWindow implements View {
       : "Write both outputs' programs to the card and wait for the trigger; this becomes the device's saved configuration";
     this.revert.disabled = !live || !state.dirty;
     this.safe.disabled = !live;
-    this.stop.disabled = this.trigger.disabled = !live || !output;
+    this.stop.disabled = !live || !output;
+    // Trigger once plays what the output holds armed (SPEC §7.10); an output not armed has nothing to play.
+    this.trigger.disabled = !live || !output?.armed;
     this.stop.title = `Stop ${output?.label ?? "the output"}'s sequence`;
-    this.trigger.title = `Trigger ${output?.label ?? "the output"}'s sequence once from the computer (a test; the experiment triggers it by hardware)`;
+    this.trigger.title = output && !output.armed ? `${output.label} is not armed: Write to card arms it`
+      : `Trigger ${output?.label ?? "the output"}'s sequence once from the computer (a test; the experiment triggers it by hardware)`;
   }
 
   /** Every tone the program uses, a lane each; each gate where it landed, drawn as its shape at its scale (one

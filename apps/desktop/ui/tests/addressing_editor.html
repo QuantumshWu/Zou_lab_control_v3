@@ -223,11 +223,15 @@ try {
    t.button('Refresh',popup).click();equal(t.sent('refresh').length,1,'refresh');
  });
  await check('the strip\'s commands: Write, Trigger once and Stop of the chosen output, All off, Revert',async()=>{
-   t.notify(state({write_enabled:true,awgs:[output(0,program),output(1,program.slice(0,2))]}));await frame();
+   t.notify(state({write_enabled:true,awgs:[output(0,program),output(1,program.slice(0,2),{armed:false})]}));await frame();
    assert(!t.button('Write to card').disabled&&t.button('Write to card').textContent.endsWith('*'),'Write not ready while both compile');
    for(const words of ['Write to card','Trigger once','Stop','All off','Revert'])t.button(words).click();
    equal(t.calls.slice(-5).map(c=>[c.action.replace('addr__editor_',''),c.awg]),[['write',undefined],['trigger_once',0],['stop',0],['safe',undefined],['revert',undefined]],'commands');
    assert(t.button('All off').classList.contains('destructive')&&t.button('Write to card').classList.contains('primary'),'roles');
+   t.$$('.header .segmented button')[1].click();await frame();
+   assert(t.button('Trigger once').disabled&&t.button('Trigger once').title.startsWith('AWG1 (DAC2) is not armed'),'Trigger once on an output not armed');
+   assert(!t.button('Stop').disabled,'Stop held on an output not armed');
+   t.$$('.header .segmented button')[0].click();await frame();
  });
  await check('a card not open: its commands held, the strip says the editor\'s error',async()=>{
    t.notify(state({open:false,error:'Card 0x170000 not found: found 0x180000'}));await frame();
