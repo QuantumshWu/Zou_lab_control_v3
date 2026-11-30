@@ -425,7 +425,7 @@ class AddressingEditor:
 
     def refresh(self) -> None:
         temperature = self.card.read_temperature()
-        self._say(f"Card read: {temperature:g} °C")
+        self._say("Card read: " + ("no temperature reading" if temperature is None else f"{temperature:g} °C"))
 
 
 def _hardware_checks() -> tuple[str, ...]:

@@ -193,6 +193,15 @@ class Card(unittest.TestCase):
         self.assertEqual(set(backend.amplitudes(0x170000, 0).values()), {0})
         self.assertEqual(len(backend.amplitudes(0x170000, 1)), 64)
 
+    def test_a_temperature_at_absolute_zero_is_no_reading(self):
+        opened, backend = card()
+        self.assertEqual(opened.board()['temperature_c'], 41.5)
+        backend.temperature_c = -273.15
+        self.assertIsNone(opened.read_temperature())
+        self.assertIsNone(opened.board()['temperature_c'])
+        opened.editor.open(None)
+        self.assertEqual(command('refresh', opened)['status'], 'Card read: no temperature reading')
+
     def test_a_card_not_found_is_named_with_the_cards_that_were_and_none_is_opened(self):
         backend = InMemoryPxie(cards=(0x070000, 0x0A0000))
         with self.assertRaises(AddressingCardError) as raised:

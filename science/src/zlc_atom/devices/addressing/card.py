@@ -43,6 +43,9 @@ from .store import ConfigStore
 
 _LOG = logging.getLogger("zlc_atom.devices.addressing")
 
+#: Absolute zero in °C: a temperature at or below it is no reading.
+ABSOLUTE_ZERO_C = -273.15
+
 #: The physical output Stop all makes safe: both outputs all off (restored only by Write to card).
 ADDRESSING_OUTPUT = "addressing"
 
@@ -372,10 +375,14 @@ class AddressingCard:
                                            "shapes": [shape.name for shape in self.saved.shapes]}
             return record
 
-    def read_temperature(self) -> float:
+    def read_temperature(self) -> float | None:
+        """``Card_ReadTemp`` in °C; None when its answer is not a reading: at or below absolute zero (the lab's
+        two cards answer -273.15 °C, a sensor reading 0 K)."""
+
         with self._lock:
             self._require_open()
-            self.temperature_c = round(float(self._call("Card_ReadTemp")), 2)
+            value = float(self._call("Card_ReadTemp"))
+            self.temperature_c = round(value, 2) if value > ABSOLUTE_ZERO_C else None
             return self.temperature_c
 
     # ----------------------------------------------------------------- facts
