@@ -333,5 +333,112 @@ class Editor(unittest.TestCase):
             opened.close()
 
 
+class RealCard(unittest.TestCase):
+    """The ctypes driver over a stand-in for the DLL's functions (the vendor DLL is never loaded here)."""
+
+    def library(self):
+        import ctypes
+        from zlc_atom.devices.addressing.biaozhang_pxied01.driver import PxieLibrary
+
+        calls = []
+
+        class Function:
+            def __init__(self, name, answer=0):
+                self.name, self.answer = name, answer
+
+            def __call__(self, *args):
+                calls.append((self.name, args))
+                return self.answer(*args) if callable(self.answer) else self.answer
+
+        def find(ids):
+            ids[0], ids[1] = 0x170000, 0x070000
+            return 2
+
+        def temperature(card, value):
+            ctypes.cast(value, ctypes.POINTER(ctypes.c_float)).contents.value = 40.25
+            return 0
+
+        class Dll:
+            def __getattr__(self, name):
+                answer = {'Card_Find': find, 'Card_ReadTemp': temperature, 'Card_Close': None}.get(name, 0)
+                function = Function(name, answer)
+                setattr(self, name, function)
+                return function
+
+        library = PxieLibrary.__new__(PxieLibrary)
+        library._dll, library.description = Dll(), 'stand-in'
+        return library, calls
+
+    def test_the_driver_passes_the_dlls_arguments_as_the_vendor_declares_them(self):
+        library, calls = self.library()
+        self.assertEqual(library.Card_Find(), (2, (0x170000, 0x070000)))
+        self.assertEqual(library.Card_ReadTemp(0x170000), (0, 40.25))
+        library.ra_param_set(0x170000, 1, 5, 1, 3, (0, 1, 2), (7, 8, 9), (0, -1, 2))
+        name, args = calls[-1]
+        self.assertEqual(args[:5], (0x170000, 1, 5, 1, 3))
+        self.assertEqual([len(array) for array in args[5:]], [4096] * 3)
+        self.assertEqual((list(args[6][:4]), list(args[7][:3])), ([7, 8, 9, 0], [0, -1, 2]))
+        with self.assertRaisesRegex(ValueError, '3 entries'):
+            library.ra_param_set(0x170000, 1, 5, 1, 3, (0, 1), (7, 8), (0, 1))
+
+    def test_the_signatures_are_the_vendor_programs_declarations(self):
+        from zlc_atom.devices.addressing.biaozhang_pxied01.driver import _SIGNATURES
+
+        self.assertEqual(len(_SIGNATURES['ssb_param_set'][1]), 6)
+        self.assertEqual(len(_SIGNATURES['ra_param_set'][1]), 8)
+        self.assertIsNone(_SIGNATURES['Card_Close'][0])
+
+    def test_a_dll_that_is_not_there_or_not_the_addressing_build_is_said_so(self):
+        from zlc_atom.devices.addressing.biaozhang_pxied01.driver import DriverMissing, PxieLibrary
+
+        with self.assertRaisesRegex(DriverMissing, 'absolute path'):
+            PxieLibrary('pxie.dll')
+        with self.assertRaisesRegex(DriverMissing, 'is not at'):
+            PxieLibrary(str(pathlib.Path(tempfile.gettempdir()) / 'no-such-folder' / 'pxie.dll'))
+
+    def test_resolve_takes_the_one_free_card_and_names_several(self):
+        from unittest import mock
+        from zlc_atom.devices.addressing.biaozhang_pxied01 import device_types
+
+        library, _calls = self.library()
+        with mock.patch.object(device_types, '_library', return_value=library):
+            values = {'dll_path': 'x', 'card_id': ''}
+            answer = device_types._resolve(values, frozenset({'pxie:0x070000'}))
+            self.assertEqual(answer['found'], {'card_id': '0x170000'})
+            self.assertIn('passed over 0x070000 (bus 7): bound', answer['note'])
+            with self.assertRaisesRegex(RuntimeError, r'lists 2 cards: 0x170000 \(bus 23\), 0x070000 \(bus 7\)'):
+                device_types._resolve(values, frozenset())
+        self.assertEqual(device_types._resolve({'dll_path': 'x', 'card_id': '1507328'}, frozenset()), {'found': {'card_id': '0x170000'}})
+        self.assertEqual(device_types._resolve({'dll_path': 'x', 'card_id': '0x170000'}, frozenset()), {})
+
+    def test_an_open_that_fails_carries_the_driver_check_and_the_tips(self):
+        from unittest import mock
+        from zlc_atom.devices.addressing.biaozhang_pxied01 import device_types, diagnose
+
+        backend = InMemoryPxie(cards=(0x070000,))
+        values = {'dll_path': 'x', 'card_id': '0x170000', 'clock_mode': 'internal', 'clock_mhz': 125, 'tone_mode': '2x64'}
+        with mock.patch.object(device_types, '_library', return_value=backend),                 mock.patch.object(diagnose, 'query_devices', return_value={'devices': [], 'service': ''}):
+            with self.assertRaises(device_types.CardOpenFailed) as raised:
+                device_types._factory('addressing_1', values)
+        said = str(raised.exception)
+        self.assertIn('is not among the cards found: 0x070000 (bus 7)', said)
+        self.assertIn('ADLINK SMBus Controller: NOT among the system devices', said)
+        self.assertIn('1. 确认设备管理器的系统设备中是否有 ADLINK SMBus Controller', said)
+
+    def test_the_driver_check_reads_windows_device_list(self):
+        from zlc_atom.devices.addressing.biaozhang_pxied01.diagnose import conclude
+
+        facts = {'service': 'Running', 'devices': [
+            {'name': 'ADLINK SMBus Controller', 'class': 'System', 'status': 'OK', 'id': r'PCI\VEN_144A&DEV_1', 'location': ''},
+            {'name': 'PXIe Card', 'class': 'Jungo', 'status': 'OK', 'id': r'PCI\VEN_10EE&DEV_8025&SUBSYS_000710EE\4&1', 'location': 'PCI bus 23, device 0, function 0'},
+            {'name': 'PXIe Card', 'class': 'Jungo', 'status': 'Error', 'problem': 'CM_PROB_FAILED_START', 'id': r'PCI\VEN_10EE&DEV_8025&SUBSYS_000710EE\4&2', 'location': 'PCI bus 7, device 0, function 0'}]}
+        lines = conclude(facts, True)
+        self.assertEqual(lines[0], 'ADLINK SMBus Controller: present (OK)')
+        self.assertEqual(lines[1], 'PXIe Card at bus 23: OK, class Jungo')
+        self.assertIn('PXIe Card at bus 7: Error, class Jungo -- Windows reports a problem (CM_PROB_FAILED_START)', lines[2])
+        self.assertIn('PXIe Cards under Jungo: 2 of 2', lines[3])
+        self.assertEqual(lines[-2:], ['WinDriver6 service: Running', 'WDAPI1020.dll in System32: present'])
+
+
 if __name__ == '__main__':
     unittest.main()
