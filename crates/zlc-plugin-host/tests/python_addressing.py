@@ -1,0 +1,650 @@
+"""The addressing card (Biaozhang PXIED01GXZ) over the in-memory card: no DLL is loaded, no card is touched."""
+import json
+import pathlib
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3] / 'science' / 'src'))
+from zlc_atom.devices.addressing import AddressingCard, AddressingCardError
+from zlc_atom.devices.addressing.compile import card_phase_changes, compile_awg, phases_from_card
+from zlc_atom.devices.addressing.config import AwgConfig, CardConfig, Gate, Repeat, Shape, Tone, config_from_json, config_json
+from zlc_atom.devices.addressing.editor import EDITOR_COMMANDS, NOTICE, parse_shape_text
+from zlc_atom.devices.addressing.vendor_csv import export_table, import_table, parse_csv
+from zlc_atom.devices.simulation.addressing import InMemoryPxie
+from zlc_atom.devices.simulation.addressing.device_types import DEVICE_TYPES as VIRTUAL_TYPES
+
+TABLE = pathlib.Path(__file__).resolve().parent / 'addressing_hardware_config_10.csv'
+COMMANDS = {command.name: command.handler for command in EDITOR_COMMANDS}
+FLAT = Shape('flat', (1.0,), 8)
+RAMP = Shape('ramp', (0.5, 1.0, 0.25), 8, (0, 100, 200))
+
+
+def card(backend=None, **options):
+    backend = backend or InMemoryPxie()
+    opened = AddressingCard(backend, card_id=0x170000, wait=lambda seconds: None, **options)
+    opened.open()
+    return opened, backend
+
+
+def command(verb, adapter, **params):
+    return COMMANDS['editor_' + verb](adapter, **params)
+
+
+def compiled_peak(data, tone):
+    row, = [row for row in parse_csv(data)[0] if row.index == tone]
+    return row.amplitudes
+
+
+def roundtrip(data, name='table.csv', segment_ns=4):
+    config, shapes, notes = import_table(data, 0, name, segment_ns)
+    compiled = compile_awg(config, shapes, 64)
+    return export_table(compiled, config.layout), config, shapes, notes, compiled
+
+
+class VendorTable(unittest.TestCase):
+    def test_the_lab_table_imports_as_tones_shapes_and_gates_and_exports_byte_for_byte(self):
+        data = TABLE.read_bytes()
+        exported, config, shapes, notes, compiled = roundtrip(data, 'hardware_config_10.csv', 1000)
+        self.assertEqual(notes, {})
+        self.assertEqual(len(config.tones), 49)
+        self.assertEqual(config.segment_ticks, 250)
+        self.assertEqual([shape.name for shape in shapes][:2], ['hardware_config_10.csv#5', 'hardware_config_10.csv#6'])
+        self.assertEqual(len(shapes), 6)
+        self.assertEqual((shapes[0].sample_ns, len(shapes[0].samples_amplitude), max(shapes[0].samples_amplitude)), (1000, 501, 1.0))
+        self.assertEqual(config.program[:2], (Gate((5,), 'hardware_config_10.csv#5', max(compiled_peak(data, 5)), 0, 0, False),
+                                              Gate((6,), 'hardware_config_10.csv#6', max(compiled_peak(data, 6)), 0, 0, True)))
+        self.assertTrue(compiled.ok, compiled.issues)
+        self.assertEqual(compiled.segment_count, 501)
+        self.assertEqual(compiled.sequences[5][0][:3], (830, 1220, 1525))
+        self.assertEqual(exported, data)
+
+    def test_a_spreadsheet_padded_table_with_phases_keeps_its_bytes(self):
+        lines = TABLE.read_bytes().decode('utf-8-sig').split('\r\n')[:-1]
+        # The lab's other table: every segment carries a phase value, every line padded to the longest.
+        lines = [line if not line.startswith('1,') else ','.join(cell if k < 6 or (k - 6) % 3 != 2 else '5396'
+                                                                for k, cell in enumerate(line.split(','))) for line in lines]
+        width = max(len(line.split(',')) for line in lines)
+        padded = ('﻿' + '\r\n'.join(line + ',' * (width - len(line.split(','))) for line in lines) + '\r\n').encode()
+        exported, config, shapes, _notes, compiled = roundtrip(padded)
+        self.assertEqual(config.layout.pad_to, width)
+        self.assertEqual(shapes[0].samples_phase[:3], (5396, 10792, 16188), 'phase values read as per-segment changes')
+        self.assertEqual(compiled.sequences[5][1][:3], (5396, 5396, 5396))
+        self.assertEqual(exported, padded)
+
+    def test_sequence_enable_is_whether_a_tone_has_a_sequence_and_a_row_that_says_otherwise_is_told(self):
+        data = 'h\r\n0,1,100,5,0,2,0,9,0,1,8,0\r\n1,2,200,6,0,\r\n1,3,300,7,0,2,0,4,0,1,0,0\r\n'.encode()
+        exported, config, shapes, notes, _compiled = roundtrip(data)
+        self.assertIn('重排使能 is 0, so its 2 segments were not loaded', notes[1])
+        self.assertIn('written back as 0', notes[2])
+        self.assertNotIn(3, notes)
+        self.assertEqual([shape.name for shape in shapes], ['table.csv#3'])
+        self.assertEqual(exported, 'h\r\n0,1,100,5,0,\r\n0,2,200,6,0,\r\n1,3,300,7,0,2,0,4,0,1,0,0\r\n'.encode())
+
+    def test_a_table_the_vendor_program_would_misread_is_refused(self):
+        with self.assertRaisesRegex(ValueError, 'header'):
+            parse_csv(b'0,1,100,0,0,\r\n')
+        with self.assertRaisesRegex(ValueError, 'appears twice'):
+            parse_csv('h\r\n0,1,100,0,0,\r\n0,1,200,0,0,\r\n'.encode())
+        with self.assertRaisesRegex(ValueError, 'must be empty'):
+            parse_csv('h\r\n1,1,100,0,0,1,0,5,0,7\r\n'.encode())
+        with self.assertRaisesRegex(ValueError, 'whole number'):
+            parse_csv('h\r\n1,1,100,0,0,2,0,5,0\r\n'.encode())
+        with self.assertRaisesRegex(ValueError, 'multiple of 4 ns'):
+            import_table(TABLE.read_bytes(), 0, 't.csv', 6)
+
+
+class Compile(unittest.TestCase):
+    def awg(self, program, tones=(Tone(0, 1, 0), Tone(1, 2, 0), Tone(2, 3, 0)), ticks=2):
+        return compile_awg(AwgConfig(0, tones, tuple(program), ticks), (FLAT, RAMP), 64)
+
+    def test_gates_land_on_the_grid_after_their_gaps_with_the_row_before_and_repeated(self):
+        compiled = self.awg([Gate((0,), 'ramp', 1000, 7, 16),
+                             Gate((1, 2), 'flat', 2000, with_previous=True),
+                             Repeat(2, (Gate((2,), 'flat', 300, gap_ns=8),))])
+        self.assertTrue(compiled.ok, compiled.issues)
+        # 8 ns segments; ramp: 3 samples of 8 ns from 16 ns; flat with it; then twice 8 ns gap + 8 ns pulse.
+        # The block follows the row before and those started with it: after the ramp's end at 40 ns.
+        # The block's last pulse ends on 300, held by the card after the sequence: one all-zero segment ends it.
+        self.assertEqual(compiled.segment_count, 10)
+        self.assertEqual(compiled.sequences[0][0], (0, 0, 500, 1000, 250, 0, 0, 0, 0, 0))
+        self.assertEqual(phases_from_card(compiled.sequences[0][1]), (0, 0, 7, 107, 207, 0, 0, 0, 0, 0))
+        self.assertEqual(compiled.sequences[1][0], (0, 0, 2000, 0, 0, 0, 0, 0, 0, 0))
+        self.assertEqual(compiled.sequences[2][0], (0, 0, 2000, 0, 0, 0, 300, 0, 300, 0))
+        lanes = {lane['tone']: lane['spans'] for lane in compiled.lanes()}
+        self.assertEqual([(span['start_ns'], span['end_ns']) for span in lanes[2]], [(16, 24), (48, 56), (64, 72)])
+        self.assertEqual([span.iteration for span in compiled.spans if span.tone == 2], [None, 0, 1])
+        self.assertEqual(lanes[2][1], {'start_ns': 48, 'end_ns': 56, 'shape': 'flat', 'scale': 300, 'phase': 0, 'item_path': [2, 0]})
+        self.assertEqual(compiled.summary()['duration_ns'], 80)
+        self.assertEqual((compiled.peak_sum, compiled.peak_segment), (4500, 2))
+
+    def test_a_program_that_does_not_end_at_zero_gets_one_all_zero_segment(self):
+        ends_high = self.awg([Gate((0,), 'flat', 500)])
+        self.assertEqual((ends_high.segment_count, ends_high.sequences[0][0]), (2, (500, 0)))
+        ends_low = self.awg([Gate((0,), 'ramp', 400), Gate((1,), Shape('down', (1.0, 0.0), 8).name, 300, with_previous=True)])
+        self.assertEqual(ends_low.segment_count, 4, 'the ramp ends at 0.25: one zero segment is added')
+        already = compile_awg(AwgConfig(0, (Tone(0),), (Gate((0,), 'down', 300),), 2), (Shape('down', (1.0, 0.0), 8),), 64)
+        self.assertEqual((already.segment_count, already.sequences[0][0]), (2, (300, 0)), 'already ending at 0: nothing added')
+        full = compile_awg(AwgConfig(0, (Tone(0),), (Gate((0,), 'long', 1),), 2), (Shape('long', (1.0,) * 4096, 8),), 64)
+        self.assertIn('the all-zero segment that ends it last 4097 segments', ' | '.join(full.issues))
+
+    def test_a_tone_no_gate_plays_keeps_its_initial_amplitude_and_has_no_sequence(self):
+        compiled = self.awg([Gate((0,), 'flat', 100)], tones=(Tone(0, 1, 50), Tone(1, 2, 40)))
+        self.assertEqual(set(compiled.sequences), {0})
+        self.assertEqual((compiled.peak_sum, compiled.peak_segment), (140, 0))
+
+    def test_no_interpolation_no_overlap_and_every_reason_is_given(self):
+        compiled = self.awg([Gate((0,), 'flat', 100), Gate((0,), 'ramp', 100, with_previous=True),
+                             Gate((1,), 'flat', 100, gap_ns=4), Gate((5,), 'nothing', 100)], ticks=4)
+        issues = ' | '.join(compiled.issues)
+        self.assertIn("shape 'flat' has a sample every 8 ns, not a whole number of 16 ns segments", issues)
+        self.assertIn('row 3: its gap of 4 ns', issues)
+        self.assertIn("row 4: no shape named 'nothing'", issues)
+        self.assertIn('tone 5 is not in the table', issues)
+        self.assertIn('AWG0 (DAC1) tone 0: row 2 starts at 0 ns, before row 1 ends', issues)
+        self.assertEqual(compiled.sequences, {})
+
+    def test_every_segment_sum_is_checked_not_only_the_initial_one(self):
+        tones = (Tone(0, 1, 10000), Tone(1, 2, 10000))
+        compiled = self.awg([Gate((0,), 'ramp', 20000), Gate((1,), 'ramp', 15000, with_previous=True)], tones=tones)
+        self.assertEqual((compiled.peak_sum, compiled.peak_segment), (35000, 1))
+        self.assertIn('add up to 35000 in segment 1, more than 32767', ' | '.join(compiled.issues))
+        opened, backend = card()
+        before = len(backend.calls)
+        config = CardConfig((AwgConfig(0, tones, (Gate((0,), 'ramp', 20000), Gate((1,), 'ramp', 15000, with_previous=True)), 2), AwgConfig(1)),
+                            (RAMP,))
+        with self.assertRaisesRegex(ValueError, 'in segment 1, more than 32767'):
+            opened.write(config)
+        self.assertEqual(len(backend.calls), before, 'nothing reaches the card')
+        initial = self.awg([], tones=(Tone(0, 1, 20000), Tone(1, 2, 20000)))
+        self.assertIn('40000 before the trigger', ' | '.join(initial.issues))
+
+    def test_the_card_holds_at_most_4096_segments(self):
+        long = Shape('long', (1.0,) * 4097, 8)
+        compiled = compile_awg(AwgConfig(0, (Tone(0),), (Gate((0,), 'long', 1),), 2), (long,), 64)
+        self.assertIn('4097 segments', ' | '.join(compiled.issues))
+
+    def test_phase_changes_are_said_in_one_place_and_invert(self):
+        self.assertEqual(card_phase_changes((10, 10, 30, 0)), (10, 0, 20, -30))
+        self.assertEqual(phases_from_card(card_phase_changes((10, 10, 30, 0))), (10, 10, 30, 0))
+
+    def test_the_saved_form_reads_back_the_same(self):
+        config = CardConfig((AwgConfig(0, (Tone(0, 5, 6, 7, 'atom A'),), (Repeat(3, (Gate((0,), 'ramp', 9, 1, 8),)),), 2, 's.csv'), AwgConfig(1)),
+                            (RAMP, FLAT))
+        document = json.loads(json.dumps(config_json(config)))
+        self.assertEqual(config_from_json(document), config)
+        self.assertNotIn('label', document['awgs'][1])
+
+
+class Card(unittest.TestCase):
+    def test_open_finds_opens_clocks_and_leaves_the_outputs_off(self):
+        opened, backend = card(clock_mode='external', clock_mhz=10)
+        # Every open resets the card before its clock is set (the manual's procedure for changing it, SPEC §7.7).
+        self.assertEqual(backend.names()[:8], ['Card_Find', 'Card_Close', 'Card_Open', 'PC_Reset', 'ClockCard_REFCLK_Freq',
+                                               'ClockCard_REFCLK_Mode', 'Clock_Sync_End', 'setParams'])
+        self.assertEqual(backend.calls[4], ('ClockCard_REFCLK_Freq', 0x170000, 10))
+        self.assertEqual(backend.calls[5], ('ClockCard_REFCLK_Mode', 0x170000, 1))
+        self.assertEqual(backend.calls[7], ('setParams', 0x170000, 0, 0, 0))
+        self.assertTrue(any('PC_Reset' in check for check in opened.editor.state()['hardware_checks']))
+        self.assertTrue(opened.safe)
+        self.assertEqual(set(backend.amplitudes(0x170000, 0).values()), {0})
+        self.assertEqual(len(backend.amplitudes(0x170000, 1)), 64)
+
+    def test_a_card_not_found_is_named_with_the_cards_that_were_and_none_is_opened(self):
+        backend = InMemoryPxie(cards=(0x070000, 0x0A0000))
+        with self.assertRaises(AddressingCardError) as raised:
+            card(backend)
+        self.assertIn('0x070000 (bus 7), 0x0A0000 (bus 10)', str(raised.exception))
+        self.assertNotIn('Card_Open', backend.names())
+
+    def test_a_failed_call_says_its_code_in_the_vendors_words_and_closes_the_card(self):
+        backend = InMemoryPxie()
+        backend.fail['Clock_Sync_End'] = -2
+        with self.assertRaisesRegex(AddressingCardError, r'Clock_Sync_End returned -2: the card could not be initialised \(初始化板卡失败\)'):
+            card(backend)
+        self.assertEqual(backend.names()[-1], 'Card_Close')
+        self.assertFalse(backend.open)
+
+    def test_write_programs_every_tone_then_the_compiled_sequences_and_waits_for_the_trigger(self):
+        opened, backend = card()
+        config = CardConfig((AwgConfig(0, (Tone(3, 80_000_000, 1000, 7), Tone(1, 90_000_000, 500)), (Gate((3,), 'ramp', 400),), 250),
+                             AwgConfig(1)), (Shape('ramp', (0.5, 1.0, 0.25), 1000),))
+        del backend.calls[:]
+        opened.write(config)
+        awg0 = [call for call in backend.calls if len(call) > 2 and call[2] == 0]
+        names = [call[0] for call in awg0]
+        self.assertEqual(names[:2], ['ra_stop', 'awg_rst'])
+        self.assertEqual(names[2:66], ['ssb_param_set'] * 64)
+        self.assertEqual(names[66:68], ['ssb_param_init', 'ssb_run'])
+        self.assertEqual(names[68:132], ['ra_param_set'] * 64)
+        self.assertEqual(awg0[-2:], [('awg_sequency_num_set', 0x170000, 0, 3), ('awg_sequency_time_set', 0x170000, 0, 250)])
+        self.assertIn(('ssb_param_set', 0x170000, 0, 3, 80_000_000, 1000, 7), awg0)
+        self.assertIn(('ssb_param_set', 0x170000, 0, 0, 0, 0, 0), awg0)
+        self.assertIn(('ra_param_set', 0x170000, 0, 3, 1, 4, (0, 1, 2, 3), (200, 400, 100, 0), (0, 0, 0, 0)), awg0)
+        self.assertIn(('ra_param_set', 0x170000, 0, 1, 0, 0, (), (), ()), awg0, 'a tone no gate plays has ra_en 0')
+        self.assertNotIn('awg_sequency_num_set', [call[0] for call in backend.calls if len(call) > 2 and call[2] == 1])
+        self.assertEqual(opened.armed, [True, False])
+        self.assertTrue(opened.holds_saved())
+        opened.all_off()
+        self.assertFalse(opened.holds_saved())
+        self.assertEqual(set(backend.amplitudes(0x170000, 0).values()), {0})
+        self.assertEqual({key: value[0] for key, value in backend.sequences.items()}, dict.fromkeys(backend.sequences, 0))
+
+
+class Editor(unittest.TestCase):
+    def setUp(self):
+        self.card, self.backend = card()
+        self.notices = []
+        self.card.editor.open(lambda name, value: self.notices.append((name, value)) or True)
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+
+    def file(self, name, data):
+        path = pathlib.Path(self.folder.name) / name
+        path.write_bytes(data)
+        return str(path)
+
+    def test_the_state_carries_the_contract(self):
+        state = command('state', self.card)
+        for key in ('open', 'device', 'status', 'status_word', 'error', 'dirty', 'safe', 'write_enabled', 'saved_digest',
+                    'board', 'awgs', 'shapes', 'limits', 'hardware_checks', 'catalog'):
+            self.assertIn(key, state)
+        self.assertTrue({'card_id', 'bus', 'opened', 'clock_mode', 'clock_mhz', 'tone_mode', 'temperature_c'} <= set(state['board']))
+        self.assertEqual((state['board']['card_id'], state['board']['bus']), ('0x170000', 23))
+        self.assertEqual(state['limits'], {'channels': 64, 'segments': 4096, 'amplitude_limit': 32767})
+        awg = state['awgs'][1]
+        self.assertEqual(set(state['board']), {'card_id', 'bus', 'opened', 'clock_mode', 'clock_mhz', 'tone_mode', 'temperature_c'})
+        self.assertEqual(state['catalog'], {'editor_kind': 'addressing', 'tick_ns': 4, 'files': state['catalog']['files']})
+        for key in ('awg', 'label', 'trigger_input', 'segment_ticks', 'tones', 'program', 'compiled',
+                    'lanes', 'amplitude_limit', 'armed', 'safe'):
+            self.assertIn(key, awg)
+        self.assertEqual(set(awg['compiled']), {'ok', 'issues', 'duration_ns', 'segments_used', 'segments_limit', 'peak_sum',
+                                                'peak_segment', 'resolution_ns'})
+        self.assertEqual((awg['label'], awg['trigger_input']), ('AWG1 (DAC2)', 'DIO8'))
+        self.assertEqual(self.notices[0][0], NOTICE)
+        self.assertIn('catalog', self.notices[0][1])
+
+    def test_import_write_and_export_the_lab_table(self):
+        source = self.file('hardware_config_10.csv', TABLE.read_bytes())
+        state = command('import_csv', self.card, awg=0, path=source, segment_ns=1000)
+        awg = state['awgs'][0]
+        self.assertEqual((len(awg['tones']), awg['compiled']['segments_used'], awg['segment_ticks']), (49, 501, 250))
+        self.assertEqual(awg['tones'][5], {'index': 5, 'frequency_hz': 100563990, 'amplitude': 865, 'phase': 5396, 'label': '', 'note': None})
+        self.assertEqual(awg['lanes'][5]['spans'][0]['end_ns'], 501_000)
+        self.assertEqual([shape['name'] for shape in state['shapes']][:2], ['hardware_config_10.csv#5', 'hardware_config_10.csv#6'])
+        self.assertEqual(state['shapes'][0]['used_by'], ['AWG0 (DAC1) row 1'])
+        self.assertTrue(state['dirty'])
+        state = command('set_tones', self.card, awg=0, tones=[{'index': 0, 'frequency_hz': 1000, 'amplitude': 0, 'phase': 3865, 'label': 'atom A'},
+                                                             {'index': 60, 'frequency_hz': 0, 'amplitude': 7, 'phase': 0, 'label': ''}])
+        tones = {tone['index']: tone for tone in state['awgs'][0]['tones']}
+        self.assertEqual((tones[0]['frequency_hz'], tones[0]['label'], tones[60]['amplitude']), (1000, 'atom A', 7))
+        command('set_tones', self.card, awg=0, tones=[{'index': 60, 'remove': True},
+                                                      {'index': 0, 'frequency_hz': 105149765, 'amplitude': 0, 'phase': 3865, 'label': ''}])
+        state = command('write', self.card)
+        self.assertFalse(state['dirty'])
+        self.assertTrue(state['awgs'][0]['armed'])
+        self.assertEqual(self.backend.timing[(0x170000, 0)], {'num': 500, 'time': 250})
+        target = pathlib.Path(self.folder.name) / 'out.csv'
+        command('export_csv', self.card, awg=0, path=str(target))
+        self.assertEqual(target.read_bytes(), TABLE.read_bytes(), 'import, edits undone (a label is not in the table) and export')
+        state = command('safe', self.card)
+        self.assertTrue(state['safe'] and state['dirty'] and not state['awgs'][0]['armed'])
+        command('set_tones', self.card, awg=1, tones=[{'index': 0, 'frequency_hz': 1, 'amplitude': 9, 'phase': 0, 'label': ''}])
+        self.assertEqual(command('revert', self.card)['awgs'][1]['tones'], [])
+
+    def test_shapes_program_and_refusals(self):
+        command('fill_frequencies', self.card, awg=1, start_hz=70_000_000, spacing_hz=500_000, first=0, count=3)
+        state = command('import_shape', self.card, path=self.file('gauss.txt', b'amplitude,phase\n0.5,0\n1,10\n0.5,20\n'), sample_ns=8)
+        shape, = state['shapes']
+        self.assertEqual((shape['name'], shape['samples_amplitude'], shape['samples_phase'], shape['duration_ns']),
+                         ('gauss', [0.5, 1.0, 0.5], [0, 10, 20], 24))
+        program = [{'tones': [0, 1], 'shape': 'gauss', 'scale': 1000}, {'repeat': 2, 'items': [{'tones': [2], 'shape': 'gauss', 'scale': 500, 'gap_ns': 8}]}]
+        state = command('set_program', self.card, awg=1, items=json.dumps(program))
+        compiled = state['awgs'][1]['compiled']
+        self.assertTrue(compiled['ok'], compiled['issues'])
+        self.assertEqual((compiled['duration_ns'], compiled['resolution_ns'], compiled['peak_sum']), (92, 4, 2000))
+        self.assertEqual(state['awgs'][1]['program'][1]['repeat'], 2)
+        with self.assertRaisesRegex(ValueError, 'played by AWG1 \\(DAC2\\) row 1, AWG1 \\(DAC2\\) row 2'):
+            command('remove_shape', self.card, name='gauss')
+        state = command('rename_shape', self.card, name='gauss', new_name='pi')
+        self.assertEqual(state['awgs'][1]['program'][0]['shape'], 'pi')
+        state = command('set_timing', self.card, awg=1, segment_ticks=4)
+        self.assertIn('not a whole number of 16 ns segments', ' | '.join(state['awgs'][1]['compiled']['issues']))
+        self.assertFalse(state['write_enabled'])
+        with self.assertRaisesRegex(ValueError, 'not a whole number'):
+            command('write', self.card)
+        self.assertEqual(command('state', self.card)['status_word'], 'error')
+        with self.assertRaisesRegex(ValueError, 'JSON text'):
+            command('set_program', self.card, awg=1, items=[])
+        with self.assertRaisesRegex(ValueError, 'blocks are not nested'):
+            command('set_program', self.card, awg=1, items=json.dumps([{'repeat': 2, 'items': [{'repeat': 2, 'items': []}]}]))
+        with self.assertRaisesRegex(ValueError, 'must be 0..63'):
+            command('set_tones', self.card, awg=1, tones=[{'index': 64, 'frequency_hz': 1, 'amplitude': 0, 'phase': 0, 'label': ''}])
+        with self.assertRaisesRegex(ValueError, 'a tone row is whole'):
+            command('set_tones', self.card, awg=1, tones=[{'index': 1, 'frequency_hz': 1}])
+        with self.assertRaisesRegex(RuntimeError, 'no sequence waiting'):
+            command('trigger_once', self.card, awg=0)
+
+    def test_a_shape_of_a_name_already_here_is_reused_when_the_same_and_named_apart_when_not(self):
+        source = self.file('hardware_config_10.csv', TABLE.read_bytes())
+        command('import_csv', self.card, awg=0, path=source, segment_ns=1000)
+        before = command('state', self.card)
+        self.assertTrue(before['awgs'][0]['compiled']['ok'])
+        # The same table into the other output at the same segment: the same shapes, reused.
+        state = command('import_csv', self.card, awg=1, path=source, segment_ns=1000)
+        self.assertEqual(len(state['shapes']), 6)
+        self.assertIn('6 shapes were already here', state['status'])
+        # At another segment duration: other shapes, which never change the ones AWG0 plays.
+        state = command('import_csv', self.card, awg=1, path=source, segment_ns=500)
+        self.assertEqual(len(state['shapes']), 12)
+        self.assertEqual(state['awgs'][1]['program'][0]['shape'], 'hardware_config_10.csv#5 (2)')
+        kept = {shape['name']: shape for shape in state['shapes']}['hardware_config_10.csv#5']
+        self.assertEqual(kept, {**before['shapes'][0], 'used_by': ['AWG0 (DAC1) row 1']}, 'the shape AWG0 plays is unchanged')
+        self.assertTrue(state['awgs'][0]['compiled']['ok'], 'AWG0 still compiles as before')
+        self.assertEqual(state['awgs'][0]['compiled'], before['awgs'][0]['compiled'])
+        self.assertEqual(state['status_word'], 'warning')
+        state = command('import_shape', self.card, path=self.file('pulse.txt', b'0.5\n1\n'), sample_ns=8, name='hardware_config_10.csv#5')
+        self.assertEqual(state['shapes'][-1]['name'], 'hardware_config_10.csv#5 (3)')
+
+    def test_shape_files(self):
+        self.assertEqual(parse_shape_text(b'0\n2\n4\n'), ((0.0, 0.5, 1.0), None, 4.0))
+        with self.assertRaisesRegex(ValueError, 'negative'):
+            parse_shape_text(b'0.5\n-1\n')
+        with self.assertRaisesRegex(ValueError, 'on every line'):
+            parse_shape_text(b'0.5,1\n0.5\n')
+
+    def test_trigger_once_and_stop_leave_the_output_unarmed(self):
+        command('import_shape', self.card, path=self.file('f.txt', b'1\n'), sample_ns=4)
+        command('set_tones', self.card, awg=0, tones=[{'index': 0, 'frequency_hz': 5, 'amplitude': 0, 'phase': 0, 'label': ''}])
+        command('set_program', self.card, awg=0, items=json.dumps([{'tones': [0], 'shape': 'f', 'scale': 50}]))
+        command('write', self.card)
+        state = command('trigger_once', self.card, awg=0)
+        self.assertEqual(self.backend.calls[-1], ('ra_run', 0x170000, 0))
+        self.assertFalse(state['awgs'][0]['armed'])
+        command('stop', self.card, awg=0)
+        self.assertEqual(self.backend.names()[-2:], ['ra_stop', 'awg_rst'])
+
+    def test_the_virtual_type_opens_the_same_card(self):
+        declared, = VIRTUAL_TYPES
+        self.assertEqual(declared.control_window, 'addressing-editor')
+        opened = declared.factory('addressing_1', {'card_id': '0x070000', 'clock_mode': 'internal', 'clock_mhz': 125, 'tone_mode': '1x128'})
+        try:
+            self.assertEqual((opened.card_id, opened.channels, opened.identity), (0x070000, 128, 'virtual-addressing:addressing_1'))
+        finally:
+            opened.close()
+
+
+class RealCard(unittest.TestCase):
+    """The ctypes driver over a stand-in for the DLL's functions (the vendor DLL is never loaded here)."""
+
+    def library(self):
+        import ctypes
+        from zlc_atom.devices.addressing.biaozhang_pxied01.driver import PxieLibrary
+
+        calls = []
+
+        class Function:
+            def __init__(self, name, answer=0):
+                self.name, self.answer = name, answer
+
+            def __call__(self, *args):
+                calls.append((self.name, args))
+                return self.answer(*args) if callable(self.answer) else self.answer
+
+        def find(ids):
+            ids[0], ids[1] = 0x170000, 0x070000
+            return 2
+
+        def temperature(card, value):
+            ctypes.cast(value, ctypes.POINTER(ctypes.c_float)).contents.value = 40.25
+            return 0
+
+        class Dll:
+            def __getattr__(self, name):
+                answer = {'Card_Find': find, 'Card_ReadTemp': temperature, 'Card_Close': None}.get(name, 0)
+                function = Function(name, answer)
+                setattr(self, name, function)
+                return function
+
+        library = PxieLibrary.__new__(PxieLibrary)
+        library._dll, library.description = Dll(), 'stand-in'
+        return library, calls
+
+    def test_the_driver_passes_the_dlls_arguments_as_the_vendor_declares_them(self):
+        library, calls = self.library()
+        self.assertEqual(library.Card_Find(), (2, (0x170000, 0x070000)))
+        self.assertEqual(library.Card_ReadTemp(0x170000), (0, 40.25))
+        library.ra_param_set(0x170000, 1, 5, 1, 3, (0, 1, 2), (7, 8, 9), (0, -1, 2))
+        name, args = calls[-1]
+        self.assertEqual(args[:5], (0x170000, 1, 5, 1, 3))
+        self.assertEqual([len(array) for array in args[5:]], [4096] * 3)
+        self.assertEqual((list(args[6][:4]), list(args[7][:3])), ([7, 8, 9, 0], [0, -1, 2]))
+        with self.assertRaisesRegex(ValueError, '3 entries'):
+            library.ra_param_set(0x170000, 1, 5, 1, 3, (0, 1), (7, 8), (0, 1))
+
+    def test_the_signatures_are_the_vendor_programs_declarations(self):
+        from zlc_atom.devices.addressing.biaozhang_pxied01.driver import _SIGNATURES
+
+        self.assertEqual(len(_SIGNATURES['ssb_param_set'][1]), 6)
+        self.assertEqual(len(_SIGNATURES['ra_param_set'][1]), 8)
+        self.assertIsNone(_SIGNATURES['Card_Close'][0])
+
+    def test_a_dll_that_is_not_there_or_not_the_addressing_build_is_said_so(self):
+        from zlc_atom.devices.addressing.biaozhang_pxied01.driver import DriverMissing, PxieLibrary
+
+        with self.assertRaisesRegex(DriverMissing, 'absolute path'):
+            PxieLibrary('pxie.dll')
+        with self.assertRaisesRegex(DriverMissing, 'is not at'):
+            PxieLibrary(str(pathlib.Path(tempfile.gettempdir()) / 'no-such-folder' / 'pxie.dll'))
+
+    def test_resolve_takes_the_one_free_card_and_names_several(self):
+        from unittest import mock
+        from zlc_atom.devices.addressing.biaozhang_pxied01 import device_types
+
+        library, _calls = self.library()
+        with mock.patch.object(device_types, '_library', return_value=library):
+            values = {'dll_path': 'x', 'card_id': ''}
+            answer = device_types._resolve(values, frozenset({'pxie:0x070000'}))
+            self.assertEqual(answer['found'], {'card_id': '0x170000'})
+            self.assertIn('passed over 0x070000 (bus 7): bound', answer['note'])
+            with self.assertRaisesRegex(RuntimeError, r'lists 2 cards: 0x170000 \(bus 23\), 0x070000 \(bus 7\)'):
+                device_types._resolve(values, frozenset())
+        self.assertEqual(device_types._resolve({'dll_path': 'x', 'card_id': '1507328'}, frozenset()), {'found': {'card_id': '0x170000'}})
+        self.assertEqual(device_types._resolve({'dll_path': 'x', 'card_id': '0x170000'}, frozenset()), {})
+
+    def test_an_open_that_fails_carries_the_driver_check_and_the_tips(self):
+        from unittest import mock
+        from zlc_atom.devices.addressing.biaozhang_pxied01 import device_types, diagnose
+
+        backend = InMemoryPxie(cards=(0x070000,))
+        values = {'dll_path': 'x', 'card_id': '0x170000', 'clock_mode': 'internal', 'clock_mhz': 125, 'tone_mode': '2x64'}
+        with mock.patch.object(device_types, '_library', return_value=backend),                 mock.patch.object(diagnose, 'query_devices', return_value={'devices': [], 'service': ''}):
+            with self.assertRaises(device_types.CardOpenFailed) as raised:
+                device_types._factory('addressing_1', values)
+        said = str(raised.exception)
+        self.assertIn('is not among the cards found: 0x070000 (bus 7)', said)
+        self.assertIn('ADLINK SMBus Controller: NOT among the system devices', said)
+        self.assertIn('1. 确认设备管理器的系统设备中是否有 ADLINK SMBus Controller', said)
+
+    def test_the_driver_check_reads_windows_device_list(self):
+        from zlc_atom.devices.addressing.biaozhang_pxied01.diagnose import conclude
+
+        facts = {'service': 'Running', 'devices': [
+            {'name': 'ADLINK SMBus Controller', 'class': 'System', 'status': 'OK', 'id': r'PCI\VEN_144A&DEV_1', 'location': ''},
+            {'name': 'PXIe Card', 'class': 'Jungo', 'status': 'OK', 'id': r'PCI\VEN_10EE&DEV_8025&SUBSYS_000710EE\4&1', 'location': 'PCI bus 23, device 0, function 0'},
+            {'name': 'PXIe Card', 'class': 'Jungo', 'status': 'Error', 'problem': 'CM_PROB_FAILED_START', 'id': r'PCI\VEN_10EE&DEV_8025&SUBSYS_000710EE\4&2', 'location': 'PCI bus 7, device 0, function 0'}]}
+        lines = conclude(facts, True)
+        self.assertEqual(lines[0], 'ADLINK SMBus Controller: present (OK)')
+        self.assertEqual(lines[1], 'PXIe Card at bus 23: OK, class Jungo')
+        self.assertIn('PXIe Card at bus 7: Error, class Jungo -- Windows reports a problem (CM_PROB_FAILED_START)', lines[2])
+        self.assertIn('PXIe Cards under Jungo: 2 of 2', lines[3])
+        self.assertEqual(lines[-2:], ['WinDriver6 service: Running', 'WDAPI1020.dll in System32: present'])
+
+
+class Saved(unittest.TestCase):
+    """The saved configuration between opens (its file in a temporary folder; the native helper writes it)."""
+
+    def setUp(self):
+        import os
+        engine = pathlib.Path(__file__).resolve().parents[3] / 'bin' / 'engine' / 'zlc-desktop.exe'
+        if 'ZLC_NATIVE_EXECUTABLE' not in os.environ and not engine.is_file():
+            self.skipTest('the native helper (zlc-desktop) writes files: set ZLC_NATIVE_EXECUTABLE')
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+
+    def test_a_written_configuration_is_written_back_at_the_next_open(self):
+        from zlc_atom.devices.addressing.store import ConfigStore
+
+        store = ConfigStore(pathlib.Path(self.folder.name) / 'addressing_1.json')
+        backend = InMemoryPxie()
+        first, _ = card(backend, store=store)
+        first.editor.open(None)
+        command('import_shape', first, path=self.write('pi.txt', b'1\n'), sample_ns=8)
+        command('set_tones', first, awg=1, tones=[{'index': 2, 'frequency_hz': 80_000_000, 'amplitude': 0, 'phase': 0, 'label': 'atom B'}])
+        command('set_program', first, awg=1, items=json.dumps([{'tones': [2], 'shape': 'pi', 'scale': 1200, 'gap_ns': 16}]))
+        written = command('write', first)
+        first.close()
+        self.assertTrue(store.path.is_file())
+        again, _ = card(backend, store=store)
+        self.assertEqual(again.saved.digest(), written['saved_digest'])
+        self.assertTrue(again.holds_saved() and not again.safe and again.armed == [False, True])
+        self.assertEqual(backend.sequences[(0x170000, 1, 2)][2], (0, 0, 0, 0, 1200, 1200, 0))
+        again.editor.open(None)
+        state = command('state', again)
+        self.assertFalse(state['dirty'])
+        self.assertEqual(state['awgs'][1]['tones'][0]['label'], 'atom B')
+        again.close()
+        # The same configuration on a card opened in a mode it does not fit: kept, not written, the card off.
+        narrow = AddressingCard(backend, card_id=0x170000, wait=lambda seconds: None, store=store, tone_mode_name='2x64')
+        store.save(store.load().with_awg(AwgConfig(1, (Tone(100),), ())))
+        narrow.open()
+        self.assertTrue(narrow.safe)
+        self.assertIn('was not written back', narrow.restore_note)
+
+    def test_a_configuration_written_but_not_saved_is_not_marked_saved(self):
+        class Refusing:
+            path = pathlib.Path('Z:/nowhere/addressing_1.json')
+
+            def load(self):
+                return None
+
+            def save(self, config):
+                raise OSError('the disk is full')
+
+        opened, backend = card(store=Refusing())
+        opened.editor.open(None)
+        command('set_tones', opened, awg=0, tones=[{'index': 0, 'frequency_hz': 5, 'amplitude': 10, 'phase': 0, 'label': ''}])
+        with self.assertRaisesRegex(RuntimeError, 'written to the card, but not saved .*the disk is full'):
+            command('write', opened)
+        state = command('state', opened)
+        self.assertTrue(state['dirty'])
+        self.assertIsNone(state['saved_digest'])
+        self.assertEqual(state['status_word'], 'error')
+        self.assertIn('written to the card, but not saved', state['status'])
+        self.assertEqual(backend.amplitudes(0x170000, 0)[0], 10, 'the card holds it')
+
+    def test_an_unreadable_file_leaves_the_card_off_and_says_why(self):
+        from zlc_atom.devices.addressing.store import ConfigStore
+
+        store = ConfigStore(self.write('addressing_1.json', b'{"format": "something else"}'))
+        opened, _ = card(store=store)
+        self.assertTrue(opened.safe)
+        self.assertIn('cannot be read', opened.restore_note)
+        opened.editor.open(None)
+        self.assertEqual(command('state', opened)['status_word'], 'warning')
+
+    def write(self, name, data):
+        path = pathlib.Path(self.folder.name) / name
+        path.write_bytes(data)
+        return str(path)
+
+
+class Run(unittest.TestCase):
+    def armed_card(self):
+        opened, backend = card()
+        config = CardConfig((AwgConfig(0, (Tone(0, 5, 0), Tone(1, 6, 100)), (Gate((0,), 'flat', 900),), 2, 'table.csv'), AwgConfig(1)), (FLAT,))
+        opened.write(config)
+        return opened, backend, config
+
+    def test_stop_all_switches_both_outputs_off_and_tells_the_window(self):
+        opened, backend, _config = self.armed_card()
+        notices = []
+        opened.editor.open(lambda name, value: notices.append(value) or True)
+        opened.make_safe('addressing')
+        self.assertTrue(opened.safe)
+        self.assertEqual(set(backend.amplitudes(0x170000, 0).values()), {0})
+        self.assertTrue(notices[-1]['state']['safe'])
+        declared, = VIRTUAL_TYPES
+        self.assertEqual([output.name for output in declared.physical_outputs], ['addressing'])
+        self.assertIn('make_safe', declared.concurrent)
+
+    def test_all_off_tries_every_step_of_both_outputs_and_is_safe_only_when_all_succeed(self):
+        opened, backend, _config = self.armed_card()
+        opened.write(CardConfig((AwgConfig(0), AwgConfig(1, (Tone(0, 5, 3000),))), ()))
+        backend.fail['ssb_run'] = -3
+        with self.assertRaisesRegex(RuntimeError, r'2 steps failed .*ssb_run returned -3.*ssb_run returned -3'):
+            opened.make_safe('addressing')
+        self.assertEqual(backend.amplitudes(0x170000, 1)[0], 0, 'the second output was switched off after the first failed')
+        self.assertEqual([call[2] for call in backend.calls if call[0] == 'ssb_run'][-2:], [0, 1])
+        self.assertFalse(opened.safe)
+        self.assertEqual(opened.snapshot()['state'], 'not the saved configuration')
+        del backend.fail['ssb_run']
+        opened.all_off()
+        self.assertTrue(opened.safe)
+
+    def test_the_run_record_names_the_configuration_once_and_holds_no_tables(self):
+        opened, _backend, config = self.armed_card()
+        record = opened.snapshot()
+        self.assertEqual(record, {'card': '0x170000', 'state': 'armed', 'configuration': {
+            'digest': config.digest(), 'shapes': ['flat'],
+            'outputs': [{'awg': 0, 'tones': 2, 'program_rows': 1, 'segments': 2, 'segment_ns': 8, 'peak_sum': 1000, 'source': 'table.csv'}]}})
+        opened.trigger_once(0)
+        self.assertEqual(opened.snapshot()['state'], 'not armed again since a trigger or stop')
+        opened.all_off()
+        self.assertEqual(opened.snapshot()['state'], 'off')
+        self.assertEqual(card()[0].snapshot(), {'card': '0x170000', 'state': 'off'})
+
+
+class ThroughTheCore(unittest.TestCase):
+    """Each command's parameters as the core hands them on: its own projection of the command's declared fields
+    (the native fields.project, complete, as apparatus.rs run_device_command does), then the handler."""
+
+    def setUp(self):
+        import os
+        engine = pathlib.Path(__file__).resolve().parents[3] / 'bin' / 'engine' / 'zlc-desktop.exe'
+        if 'ZLC_NATIVE_EXECUTABLE' not in os.environ and not engine.is_file():
+            self.skipTest('the core\'s projection is native: set ZLC_NATIVE_EXECUTABLE')
+        self.card, self.backend = card()
+        self.card.editor.open(None)
+
+    def send(self, verb, **params):
+        from zlc_plugin.services import call
+
+        declared = next(item for item in EDITOR_COMMANDS if item.name == 'editor_' + verb)
+        answer = call('fields.project', fields=declared.descriptor()['params'], values=params, complete=True)
+        if 'error' in answer:
+            raise ValueError(answer['error']['message'])
+        return declared.handler(self.card, **answer['values'])
+
+    def test_a_tone_row_sent_whole_keeps_its_label(self):
+        tone = {'index': 3, 'frequency_hz': 80_000_000, 'amplitude': 100, 'phase': 7, 'label': 'atom C'}
+        self.send('set_tones', awg=0, tones=[tone])
+        state = self.send('set_tones', awg=0, tones=[{**tone, 'frequency_hz': 81_000_000}])
+        self.assertEqual(state['awgs'][0]['tones'], [{**tone, 'frequency_hz': 81_000_000, 'note': None}])
+        with self.assertRaisesRegex(ValueError, 'a tone row is whole'):
+            self.send('set_tones', awg=0, tones=[{'index': 3, 'frequency_hz': 82_000_000}])
+        state = self.send('set_tones', awg=0, tones=[{'index': 3, 'remove': True}])
+        self.assertEqual(state['awgs'][0]['tones'], [])
+
+    def test_a_gate_not_yet_filled_in_is_a_draft_the_compiler_lists(self):
+        state = self.send('set_program', awg=1, items=json.dumps([{'tones': [], 'shape': '', 'scale': 0, 'phase': 0,
+                                                                   'gap_ns': 0, 'with_previous': False}]))
+        compiled = state['awgs'][1]['compiled']
+        self.assertFalse(compiled['ok'])
+        self.assertEqual(compiled['issues'], ['AWG1 (DAC2) row 1 has no tones', 'AWG1 (DAC2) row 1 has no shape'])
+        self.assertFalse(state['write_enabled'])
+        self.assertEqual(state['awgs'][1]['program'][0]['tones'], [])
+
+
+if __name__ == '__main__':
+    unittest.main()
