@@ -14,6 +14,7 @@ report, and no other card is ever opened.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 import re
 
 
@@ -60,12 +61,12 @@ def check_location(text: object) -> str:
 
 
 def row_name(location: str) -> str:
-    """The device row a location is added as: readable, the same every time, from the location alone
-    (``PCIROOT(0)#PCI(1C04)#PCI(0000)`` -> ``addressing_r0_1c04_0000``)."""
+    """The device row a location is added as, and its saved configuration's file name: short, the same every time,
+    from the location alone -- ``addressing_`` and the first six hex digits of the SHA-1 of the path as Windows
+    writes it (upper case), e.g. ``PCIROOT(0)#PCI(1C04)#PCI(0000)#PCI(0800)#PCI(0000)`` -> ``addressing_44f8a8``.
+    The whole path stays the row's ``location`` parameter, its identity and its resource."""
 
-    root = re.match(r"PCIROOT\(([0-9A-Fa-f]+)\)", location)
-    hops = re.findall(r"PCI\(([0-9A-Fa-f]{4})\)", location)
-    return "addressing_r" + (root.group(1).lower() if root else "x") + "".join(f"_{hop.lower()}" for hop in hops)
+    return "addressing_" + hashlib.sha1(location.upper().encode("ascii")).hexdigest()[:6]
 
 
 def described(cards: tuple[PciCard, ...]) -> str:
