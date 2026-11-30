@@ -166,8 +166,10 @@ fn allowance(relative: f64, floor: f64) -> f64 {
 /// The walks' loss curve (the strata's weights).
 fn walked_loss(accounts: &Accounts, t: f64) -> f64 {
     let Some(paths) = accounts.paths.as_ref() else { return 0.0 };
-    let total: f64 = paths.set.paths.iter().map(|p| p.weight).sum();
-    let lost: f64 = paths.set.paths.iter().filter(|p| p.lost_at.is_some_and(|l| l <= t)).map(|p| p.weight).sum();
+    // LIMIT-Y6 (ZLC_Y6=loss): each walk once (its run's-end path is the same walk).
+    let one = |p: &&crate::paths::Path| !(crate::study::y6("loss") && p.late);
+    let total: f64 = paths.set.paths.iter().filter(one).map(|p| p.weight).sum();
+    let lost: f64 = paths.set.paths.iter().filter(one).filter(|p| p.lost_at.is_some_and(|l| l <= t)).map(|p| p.weight).sum();
     if total > 0.0 {
         lost / total
     } else {
@@ -191,6 +193,8 @@ pub(crate) fn errors(accounts: &Accounts, m: usize, times: &[f64], of_g: &OfG) -
     let nw = paths.windows.len();
     let mut mean = vec![vec![0.0; rows]; nw];
     let mut se = vec![vec![f64::INFINITY; rows]; nw];
+    // LIMIT-Y5 (ZLC_Y5=empty): the windows no walk reads.
+    let mut unread = vec![false; nw];
     for wi in 0..nw {
         let pairs: Vec<(usize, &Vec<f64>, &Vec<f64>)> = accounts
             .walks
@@ -198,6 +202,7 @@ pub(crate) fn errors(accounts: &Accounts, m: usize, times: &[f64], of_g: &OfG) -
             .filter(|w| w.model == 0 && w.window == wi)
             .filter_map(|r| accounts.walks.iter().find(|c| c.model == m && c.path == r.path && c.window == wi).map(|c| (r.path, &r.rows, &c.rows)))
             .collect();
+        unread[wi] = pairs.is_empty();
         let avg = |keep: &dyn Fn(usize) -> bool, s: usize| -> f64 {
             let (mut a, mut w) = (0.0, 0.0);
             for &(p, r, c) in pairs.iter().filter(|x| keep(x.0)) {
@@ -225,9 +230,44 @@ pub(crate) fn errors(accounts: &Accounts, m: usize, times: &[f64], of_g: &OfG) -
             eprintln!("DIAGWIN model {m} window {wi} id {:#x} [{:.2}, {:.2}] row {j}: |mean| {:.4e} q*se {:.4e} (q {:.2}) e_fold {:.2e} e_nodes {:.2e} e_ad {:.2e} e_fibre {:.2e}", paths.window_ids[wi], paths.windows[wi].0, paths.windows[wi].1, top, q * se[wi][j], q, acc.e_fold.get(wi).copied().unwrap_or(0.0), acc.e_nodes.get(wi).copied().unwrap_or(0.0), acc.e_ad.get(wi).copied().unwrap_or(0.0), acc.e_fibre.get(wi).copied().unwrap_or(0.0));
         }
     }
+    // LIMIT-Y5 (ZLC_Y5=empty): an unread window takes its segment's neighbouring read windows; the change across the
+    // gap booked whole (`gap`, into the rows' read beside the other bookings).
+    let mut gap = vec![vec![0.0; rows]; nw];
+    if crate::study::y5("empty") && unread.iter().any(|&u| u) {
+        let seg = |wi: usize| paths.window_ids[wi] >> 32;
+        let read_ws: Vec<usize> = (0..nw).filter(|&i| !unread[i]).collect();
+        let mut filled = 0;
+        for wi in (0..nw).filter(|&i| unread[i]) {
+            let prev = read_ws.iter().copied().filter(|&i| seg(i) == seg(wi) && paths.windows[i].1 <= paths.windows[wi].0).max_by(|&a, &b| paths.windows[a].0.total_cmp(&paths.windows[b].0));
+            let next = read_ws.iter().copied().filter(|&i| seg(i) == seg(wi) && paths.windows[i].0 >= paths.windows[wi].1).min_by(|&a, &b| paths.windows[a].0.total_cmp(&paths.windows[b].0));
+            for s in 0..rows {
+                let ends: Vec<usize> = prev.into_iter().chain(next).collect();
+                let Some(&pick) = ends.iter().max_by(|&&a, &&b| (mean[a][s].abs() + q * se[a][s]).total_cmp(&(mean[b][s].abs() + q * se[b][s]))) else { continue };
+                mean[wi][s] = mean[pick][s];
+                se[wi][s] = se[pick][s];
+                gap[wi][s] = match (prev, next) {
+                    (Some(a), Some(b)) => (mean[b][s] - mean[a][s]).abs(),
+                    _ => mean[pick][s].abs(),
+                };
+            }
+            filled += 1;
+        }
+        eprintln!("Y5 empty windows: {filled} of {nw} unread, filled from their neighbours (model {m})");
+    }
     crate::study::yt("errors rows");
     let (loss, dl, _) = convert::loss(accounts, m, times);
+    // LIMIT-Y3 research (ZLC_Y3LOSSN): the loss look's node error (`convert::loss_nodes`), booked as the rows' is.
+    let loss_nodes: Vec<(f64, bool)> = if std::env::var("ZLC_Y3LOSSN").is_ok() { convert::loss_nodes(accounts, m, times) } else { Vec::new() };
     crate::study::yt("errors loss");
+    // LIMIT-Y4 research: the loss conversion's resolution done twice (ZLC_Y4=bins), the push's and the velocity's node
+    // error (ZLC_Y4=motion), X1's rows estimate on a frozen walk (ZLC_Y4=xad), the rows' run's-end change where the
+    // run's end is not walked (ZLC_Y4=late) -- each booked into its look's read.
+    let loss_bins: Vec<f64> = if crate::study::y4("bins") { convert::loss_bins(accounts, m, times) } else { Vec::new() };
+    let motion_nodes: Vec<[(f64, bool); 6]> = if crate::study::y4("motion") && !accounts.nodes2.is_empty() { convert::motion_nodes(accounts, m, times) } else { Vec::new() };
+    let xad_rows = if crate::study::y4("xad") && crate::study::noorders() { *crate::study::PROBE_XAD_ROWS.lock().unwrap() } else { 0.0 };
+    let late_rows: Option<(f64, Vec<f64>)> = if crate::study::y4("late") && paths.late.is_none() { crate::study::LATE_ROWS.lock().unwrap().clone() } else { None };
+    let row_extra = |t: f64, s: usize| -> f64 { xad_rows + late_rows.as_ref().filter(|l| t >= l.0).and_then(|l| l.1.get(s).copied()).unwrap_or(0.0) };
+    let gap = &gap;
     let (temp, dt, _) = convert::temperature(accounts, m, times);
     crate::study::yt("errors temperature");
     let (motion, _) = convert::motion(accounts, m, times);
@@ -240,6 +280,7 @@ pub(crate) fn errors(accounts: &Accounts, m: usize, times: &[f64], of_g: &OfG) -
     let dt_series: Vec<(f64, f64)> = times.iter().copied().zip(dt.iter().copied()).collect();
     let mut out = Vec::with_capacity(times.len());
     let mut looks = Vec::new();
+    let mut extras: Vec<(Quantity, usize, f64)> = Vec::new();
     let parts_of = |wi: usize| {
         acc.e_fold.get(wi).copied().unwrap_or(0.0) + acc.e_nodes.get(wi).copied().unwrap_or(0.0) + acc.e_ad.get(wi).copied().unwrap_or(0.0) + acc.e_fibre.get(wi).copied().unwrap_or(0.0)
     };
@@ -259,12 +300,14 @@ pub(crate) fn errors(accounts: &Accounts, m: usize, times: &[f64], of_g: &OfG) -
             let series: Vec<(f64, f64)> = if yerr { Vec::new() } else { times.iter().map(|&u| (u, mean[read_at(u, s)][s])).collect() };
             let (_, e_path) = convert::second_order(0.0, 0.0, if yerr { &row_series[s] } else { &series }, t, false, of_g.x, rel_t);
             let d = mean[wi][s].abs();
-            let a = a_of(wi, s);
+            let extra = row_extra(t, s) + gap[wi][s];
+            extras.push((Quantity::Row(s), k, extra));
+            let a = a_of(wi, s) + extra;
             entries.push((Quantity::Row(s), a, e_path));
             looks.push(Look {
                 quantity: Quantity::Row(s),
                 output: k,
-                read: Read { x: d + parts, se: se[wi][s], nu },
+                read: Read { x: d + parts + extra, se: se[wi][s], nu },
                 target: POPULATION_TARGET,
                 nodes: acc.e_nodes.get(wi).copied().unwrap_or(0.0),
                 asymptotic: acc.nodes_asymptotic.get(wi).copied().unwrap_or(true),
@@ -274,14 +317,17 @@ pub(crate) fn errors(accounts: &Accounts, m: usize, times: &[f64], of_g: &OfG) -
         let l = walked_loss(accounts, t);
         let x = if l > 0.0 { dl[k].abs() / l } else { 0.0 };
         let (xd, e_path) = convert::second_order(x, dl[k], &dl_series, t, true, of_g.x, rel_t);
-        entries.push((Quantity::Loss, loss[k].0 + xd, e_path));
+        let (l_nodes, l_asymptotic) = loss_nodes.get(k).copied().unwrap_or((0.0, true));
+        let l_bins = loss_bins.get(k).copied().unwrap_or(0.0);
+        extras.push((Quantity::Loss, k, l_bins));
+        entries.push((Quantity::Loss, loss[k].0 + xd + l_nodes + l_bins, e_path));
         looks.push(Look {
             quantity: Quantity::Loss,
             output: k,
-            read: Read { x: loss[k].0 + xd, se: loss[k].1, nu },
+            read: Read { x: loss[k].0 + xd + l_nodes + l_bins, se: loss[k].1, nu },
             target: POPULATION_TARGET,
-            nodes: 0.0,
-            asymptotic: true,
+            nodes: l_nodes,
+            asymptotic: l_asymptotic,
         });
         // The total temperature: x = |δT/T|.
         // LIMIT-G round 5 (ZLC_T2READ): T_ref of the second order from the run's linear fit of the walked temperature
@@ -333,15 +379,17 @@ pub(crate) fn errors(accounts: &Accounts, m: usize, times: &[f64], of_g: &OfG) -
             ] {
                 let series: Vec<(f64, f64)> = if yerr { Vec::new() } else { times.iter().zip(&motion).map(|(&u, v)| (u, v[j].0)).collect() };
                 let (_, e_path) = convert::second_order(0.0, 0.0, if yerr { &motion_series[j] } else { &series }, t, false, of_g.x, rel_t);
-                entries.push((quantity, motion[k][j].0, e_path));
+                let (m_nodes, m_asymptotic) = motion_nodes.get(k).map_or((0.0, true), |v| v[j]);
+                entries.push((quantity, motion[k][j].0 + m_nodes, e_path));
                 let target = allowance(TEMPERATURE_TARGET * value.abs(), floor);
                 if target > 0.0 && !(matches!(quantity, Quantity::Push(_)) && t == 0.0) {
-                    looks.push(Look { quantity, output: k, read: Read { x: motion[k][j].0, se: motion[k][j].1, nu }, target, nodes: 0.0, asymptotic: true });
+                    looks.push(Look { quantity, output: k, read: Read { x: motion[k][j].0 + m_nodes, se: motion[k][j].1, nu }, target, nodes: m_nodes, asymptotic: m_asymptotic });
                 }
             }
         }
         out.push(ModelErrors { t, entries });
     }
+    *crate::study::Y4_EXTRA.lock().unwrap() = extras;
     (out, looks)
 }
 

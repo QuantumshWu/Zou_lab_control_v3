@@ -128,6 +128,8 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
     // F7's least look-ahead 2 at least (the next node's Rates made before a node's Site) (spec 16 §9.7).
     let block_now = || width.now().max(2);
     let blocks = &model.structure().blocks;
+    // LIMIT-Y6 research (ZLC_Y6=splitsite): a split model of one exact block walked on its parts (`site_making`'s).
+    let blocks: &[Vec<usize>] = if crate::study::y6("splitsite") && model.split().split && blocks.len() == 1 && model.split().parts.len() == 1 { &model.split().parts[0] } else { blocks };
     let states = &model.retained().states;
     let making = Making {
         blocks,

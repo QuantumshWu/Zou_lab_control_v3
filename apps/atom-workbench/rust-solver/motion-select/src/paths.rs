@@ -170,6 +170,10 @@ pub struct Accounts {
     /// path, `rows` empty), the landings' white part and error of the window holding it beside -- the loss's and T's
     /// samples (`convert::pool`), on the finest unit the rates stand on.
     pub nodes: Vec<WalkWindow>,
+    /// LIMIT-Y3 research (ZLC_Y3LOSSN=var): V₂'s and V₄'s node samples (their own F̄ and D_loc at the nodes they stand
+    /// at; the rest V's), for the loss look's node error. Empty otherwise.
+    pub nodes2: Vec<WalkWindow>,
+    pub nodes4: Vec<WalkWindow>,
     /// The paths walked (their weights, groups, histories), as given.
     pub paths: Option<Paths>,
     /// The loss energy's escape value (rad/µs) and ħ/m (µm²/µs).
@@ -201,6 +205,8 @@ struct PathModel {
     windows: Vec<Option<WalkWindow>>,
     /// Per node V recorded its energy rates (`Accounts::nodes`).
     nodes: Vec<WalkWindow>,
+    nodes2: Vec<WalkWindow>,
+    nodes4: Vec<WalkWindow>,
     memory: f64,
     work: Work,
     /// Whether a variant left the densities on this path within the h side (`slow_set::left`): the caller halves h.
@@ -303,10 +309,7 @@ pub(crate) fn probe(paths: &Paths, reference: &Model, pilot: &Model, k: usize) -
         eprintln!("DIAGPROBE windows {:?}; ref rows Some {:?} 2h {:?}; pilot rows {:?} 2h {:?}; path nodes {} t {:?}", paths.windows, r.rows.iter().map(|x| x.is_some()).collect::<Vec<_>>(), r.rows_2h.iter().map(|x| x.is_some()).collect::<Vec<_>>(), c.rows.iter().map(|x| x.is_some()).collect::<Vec<_>>(), c.rows_2h.iter().map(|x| x.is_some()).collect::<Vec<_>>(), path.nodes.len(), (path.nodes.first().map(|n| n.0), path.nodes.last().map(|n| n.0)));
     }
     let mut e = ProbeErrors::default();
-    let order = |a: f64, b: f64, c: f64| match order_check(a, b, c) {
-        Order::Asymptotic => richardson(a - b, 2.0, 2.0).abs(),
-        Order::NotAsymptotic => (a - b).abs(),
-    };
+    let order = |a: f64, b: f64, c: f64| crate::study::node_error(a, b, c).0;
     for wi in 0..paths.windows.len() {
         let rows = |cm: &PathModel, x: usize| -> Option<Vec<f64>> {
             match x {
@@ -479,6 +482,8 @@ fn pre_scan(path: &Path, reference: &Model, from: usize) -> Result<(Vec<CutInput
 /// A model's making (`site::Making`).
 fn site_making(model: &Model, reference: bool) -> site::Making<'_> {
     let blocks = &model.structure().blocks;
+    // LIMIT-Y6 research (ZLC_Y6=splitsite): a split model of one exact block closed on its parts.
+    let blocks: &[Vec<usize>] = if crate::study::y6("splitsite") && model.split().split && blocks.len() == 1 && model.split().parts.len() == 1 { &model.split().parts[0] } else { blocks };
     let states = &model.retained().states;
     site::Making {
         blocks,
@@ -873,6 +878,8 @@ fn finish(paths: &Paths, path: &Path, model: &Model, pw: &mut PathWalk) -> Resul
         e_fibre: s.e_fibre,
         windows: Vec::with_capacity(nw),
         nodes: s_nodes(&pw.s, &sweep),
+        nodes2: if y3_variants() { s_nodes_variant(&pw.s, &sweep, V2, model.scene().hbar_over_mass()) } else { Vec::new() },
+        nodes4: if y3_variants() { s_nodes_variant(&pw.s, &sweep, V4, model.scene().hbar_over_mass()) } else { Vec::new() },
         memory: s.memory,
         coarse,
         work,
@@ -967,6 +974,32 @@ fn s_nodes(s: &Scanned, sweep: &record::Sweep) -> Vec<WalkWindow> {
             jf: sweep.jf.get(k).copied().unwrap_or_default(),
             jlc: sweep.jlc.get(k).copied().unwrap_or_default(),
             ..WalkWindow::default()
+        })
+        .collect()
+}
+
+/// LIMIT-Y3 research: whether the loss's node error reads the variants' own walks (ZLC_Y3LOSSN=var).
+pub(crate) fn y3_variants() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ZLC_Y3LOSSN").as_deref() == Ok("var"))
+}
+
+/// LIMIT-Y3 research (ZLC_Y3LOSSN=var): variant v's node samples -- at each node v stands at and V recorded, V's
+/// sample with v's own F̄ (and so W_a = 2v_aF̄_a/k_B) and v's own D_loc in H_a (the J_lin part V's).
+fn s_nodes_variant(s: &Scanned, sweep: &record::Sweep, v: usize, hm: f64) -> Vec<WalkWindow> {
+    let at: std::collections::HashMap<usize, usize> = s.records.iter().enumerate().map(|(k, (i, _))| (*i, k)).collect();
+    s.reads[v]
+        .iter()
+        .filter_map(|(i, read)| {
+            let k = *at.get(i)?;
+            let r = &s.records[k].1;
+            let mut heating = sweep.heating[k];
+            let mut power = [0.0; 3];
+            for a in 0..3 {
+                heating[a] += hm * 2.0 * (read.diffusion[a] - r.diffusion[a]) / motion_core::units::KT_PER_UK;
+                power[a] = 2.0 * r.velocity[a] * read.force[a] / motion_core::units::KT_PER_UK;
+            }
+            Some(WalkWindow { window: *i, energy: r.energy, heating, power, force: read.force, velocity: r.velocity, trap_force: r.trap_force, ..WalkWindow::default() })
         })
         .collect()
 }
@@ -1089,6 +1122,11 @@ pub(crate) fn walk_kept_many(paths: &Paths, cuts: &Model, mut models: Vec<(&Mode
         before.as_ref().is_none_or(|b| b.start != path.start || path.nodes.len() > b.nodes)
     };
     let width = Width::shared(jobs.iter().filter(|(_, pi, before)| advances(*pi, before)).count());
+    // LIMIT-Y5 research (ZLC_Y5=jobs): each job's start, end, thread CPU, pool thread and width.
+    let y5_t0 = std::time::Instant::now();
+    if crate::study::y5("jobs") {
+        eprintln!("Y5WALK begin: {} jobs, advancing {}, pool threads {}, width {}, process CPU {:.3}", jobs.len(), jobs.iter().filter(|(_, pi, before)| advances(*pi, before)).count(), rayon::current_num_threads(), width.now(), crate::study::process_cpu());
+    }
     // LIMIT-Y2 (ZLC_YALL): one OS thread a job (its scan's nodes made on the pool from outside it, its walk on its
     // own thread), so no job's walk waits under another's on a pool thread's stack (rayon's nested blocking).
     let one_job = |slot: usize, m: usize, pi: usize, before: Option<PathWalk>| {
@@ -1109,7 +1147,11 @@ pub(crate) fn walk_kept_many(paths: &Paths, cuts: &Model, mut models: Vec<(&Mode
                     Ok((pm, pw, Work(w.0 - had.0)))
                 };
                 let __tj = std::time::Instant::now();
+                let (y5_s, y5_c, y5_th, y5_w) = (y5_t0.elapsed().as_secs_f64(), crate::study::thread_cpu(), rayon::current_thread_index(), width.now());
                 let done = run();
+                if crate::study::y5("jobs") {
+                    eprintln!("Y5JOB model {m} path {pi} late {} advancing {advancing} start {y5_s:.3} end {:.3} thread_cpu {:.3} thread {:?} width {y5_w} nodes {}", path.late, y5_t0.elapsed().as_secs_f64(), crate::study::thread_cpu() - y5_c, y5_th, path.nodes.len());
+                }
                 if std::env::var("ZLC_PATHTIMES").is_ok() {
                     // LIMIT-G round 8 research: per job its wall and its thread's CPU, its work and its nodes.
                     if let Ok((_, pw, w)) = &done {
@@ -1188,7 +1230,7 @@ pub(crate) fn combine(paths: &Paths, models: &[&Model], walks: Vec<ModelWalk>) -
                     let win = paths.windows[wi];
                     let inside_win = |node: &WalkWindow| inside(path.nodes[node.window].0, win);
                     let pm = &mut out[m];
-                    for ww in pm.windows[wi].iter_mut().chain(pm.nodes.iter_mut().filter(|n| inside_win(n))) {
+                    for ww in pm.windows[wi].iter_mut().chain(pm.nodes.iter_mut().filter(|n| inside_win(n))).chain(pm.nodes2.iter_mut().filter(|n| inside_win(n))).chain(pm.nodes4.iter_mut().filter(|n| inside_win(n))) {
                         for a in 0..3 {
                             ww.heating[a] += hm * 2.0 * white[a] / motion_core::units::KT_PER_UK;
                             ww.heating_error[a] += hm * 2.0 * error[a] / motion_core::units::KT_PER_UK;
@@ -1215,6 +1257,8 @@ pub(crate) fn combine(paths: &Paths, models: &[&Model], walks: Vec<ModelWalk>) -
         models: Vec::with_capacity(models.len()),
         walks: Vec::new(),
         nodes: Vec::new(),
+        nodes2: Vec::new(),
+        nodes4: Vec::new(),
         paths: Some(paths.clone()),
         escape: 0.0,
         hbar_over_mass: models.first().map(|m| m.scene().hbar_over_mass()).unwrap_or(0.0),
@@ -1230,6 +1274,12 @@ pub(crate) fn combine(paths: &Paths, models: &[&Model], walks: Vec<ModelWalk>) -
             }
             for w in &pm.nodes {
                 accounts.nodes.push(WalkWindow { path: pi, model: mi, ..w.clone() });
+            }
+            for w in &pm.nodes2 {
+                accounts.nodes2.push(WalkWindow { path: pi, model: mi, ..w.clone() });
+            }
+            for w in &pm.nodes4 {
+                accounts.nodes4.push(WalkWindow { path: pi, model: mi, ..w.clone() });
             }
         }
     }
@@ -1259,11 +1309,15 @@ pub(crate) fn combine(paths: &Paths, models: &[&Model], walks: Vec<ModelWalk>) -
                 };
                 // e_nodes: h, 2h, 4h by `order_check` (spec §11).
                 let (e_nodes, asymptotic) = match (level(&c.rows_2h[wi], &r.rows_2h[wi]), level(&c.rows_4h[wi], &r.rows_4h[wi])) {
-                    (Some(d2), Some(d4)) => d1.iter().zip(&d2).zip(&d4).fold((0.0f64, true), |(e, all), ((a, b), c)| match order_check(*a, *b, *c) {
-                        Order::Asymptotic => (e.max(richardson(a - b, 2.0, 2.0).abs()), all),
-                        Order::NotAsymptotic => (e.max((a - b).abs()), false),
+                    (Some(d2), Some(d4)) => d1.iter().zip(&d2).zip(&d4).fold((0.0f64, true), |(e, all), ((a, b), c)| {
+                        let (x, asymptotic) = crate::study::node_error(*a, *b, *c);
+                        (e.max(x), all && asymptotic)
                     }),
                     (Some(d2), None) => (row_gap(&d1, &d2), false),
+                    // LIMIT-Y4 (ZLC_Y4=edge): a window the 2h variant holds no read of (a segment's first outputs on
+                    // a coarse lattice): its node error is not measured -- booked whole as the read itself, not
+                    // asymptotic (h halved where it decides, by the halving's work against what it saves).
+                    _ if crate::study::y4("edge") && mi > 0 => (d1.iter().fold(0.0f64, |m, x| m.max(x.abs())), false),
                     _ => (0.0, true),
                 };
                 window_asymptotic &= asymptotic;
