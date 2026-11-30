@@ -1,0 +1,373 @@
+"""One addressing card's configuration: per output a tone table and a program of gates, and one shape library.
+
+The card (Biaozhang PXIED01GXZ, addressing firmware V2.1.x) plays, on each of its two
+outputs AWG0 (DAC1) and AWG1 (DAC2), a sum of tones.  On the card each tone has a fixed
+frequency, an initial amplitude and phase, and a sequence of up to 4096 segments (a
+target amplitude and a phase change each, every segment ``segment_ticks`` x 4 ns).
+
+v3 does not keep those sequences: it keeps what they are made of (SPEC §1.2) --
+
+* the time grid: ``segment_ticks``;
+* the tone table: each tone's frequency, initial amplitude and phase (codes), a label;
+* the shape library (one per card, shared by both outputs): a shape is a few samples of
+  normalised amplitude (0..1) and optionally phase, one every ``sample_ns``;
+* the program: gates in order (a gate plays a shape on some tones, scaled to a peak
+  amplitude, after a gap or with the gate before), and blocks of gates repeated N times.
+
+:func:`~.compile.compile_awg` places the program on the grid; writing, exporting,
+previewing and checking all use that one result.  Every amplitude is the card's code
+(1/32767 of 1 Vpp), a gate's phase is in the sequence's unit (1/4096 of 90 degrees),
+and a tone's initial phase is a raw code whose full scale the vendor does not document.
+Everything here is data; nothing touches a card.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field, replace
+import hashlib
+import json
+import math
+from typing import Any, Iterable, Mapping
+
+#: One segment tick: ``awg_sequency_time_set``'s unit (vendor manual: "单位 x4ns").
+TICK_NS = 4
+#: The sum of one output's amplitudes at any time may not exceed this (vendor manual).
+AMPLITUDE_LIMIT = 32767
+#: Segments one tone's sequence holds (vendor manual: "最大可设置 4096 段").
+SEGMENT_LIMIT = 4096
+INT32_MIN, INT32_MAX = -(2 ** 31), 2 ** 31 - 1
+
+#: The tone modes ``setParams`` selects: value -> (its ssb_mode code, tones per output, label).
+TONE_MODES: dict[str, tuple[int, int, str]] = {
+    "2x64": (0, 64, "2 x 64 tones"),
+    "1x128": (1, 128, "1 x 128 tones"),
+}
+
+#: The two outputs and the panel connectors that belong to them (vendor manual §2).
+AWGS: tuple[dict[str, Any], ...] = (
+    {"awg": 0, "label": "AWG0 (DAC1)", "trigger_input": "DIO7", "start_output": "DO0"},
+    {"awg": 1, "label": "AWG1 (DAC2)", "trigger_input": "DIO8", "start_output": "DO1"},
+)
+#: The connector that triggers both outputs at once (vendor manual §2).
+BOTH_TRIGGER_INPUT = "DIO6"
+
+FORMAT = "zlc.addressing.configuration"
+VERSION = 1
+
+
+def integer(value: object, what: str) -> int:
+    """``value`` as an int, refusing anything that is not a whole number (a bool included)."""
+
+    if isinstance(value, bool):
+        raise ValueError(f"{what} must be a whole number, not {value!r}")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    raise ValueError(f"{what} must be a whole number, not {value!r}")
+
+
+def fraction(value: object, what: str) -> float:
+    """``value`` as a finite number in 0..1."""
+
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not 0 <= value <= 1:
+        raise ValueError(f"{what} must be a number in 0..1, not {value!r}")
+    return float(value)
+
+
+@dataclass(frozen=True)
+class Tone:
+    """One tone of an output: the vendor's 子波, its index the channel (通道号)."""
+
+    index: int
+    frequency_hz: int = 0
+    #: Amplitude before the trigger (and all the time when no gate plays it), code.
+    amplitude: int = 0
+    #: Initial phase, the card's raw code (full scale not documented by the vendor).
+    phase: int = 0
+    #: What the operator calls it (an atom, a site): v3's own, never sent to the card.
+    label: str = ""
+
+
+@dataclass(frozen=True)
+class Shape:
+    """What a pulse looks like: normalised amplitude samples, optional phase samples, one every ``sample_ns``."""
+
+    name: str
+    samples_amplitude: tuple[float, ...]
+    sample_ns: int
+    #: Phase samples in the sequence's unit (1/4096 of 90 degrees), added to the gate's phase; None: flat.
+    samples_phase: tuple[int, ...] | None = None
+    #: The file it was read from (its name), for the operator.
+    source: str = ""
+
+    @property
+    def duration_ns(self) -> int:
+        return len(self.samples_amplitude) * self.sample_ns
+
+
+@dataclass(frozen=True)
+class Gate:
+    """One shape played on some tones: scaled so its peak is ``scale``, phase-shifted by ``phase``."""
+
+    tones: tuple[int, ...]
+    shape: str
+    scale: int
+    phase: int = 0
+    #: After the end of the row before (and of those started with it); the first row: after the trigger.
+    gap_ns: int = 0
+    #: Starts when the row before starts (its gap is not used).
+    with_previous: bool = False
+
+
+@dataclass(frozen=True)
+class Repeat:
+    """Gates played ``repeat`` times in a row (one level: a block holds gates only)."""
+
+    repeat: int
+    items: tuple[Gate, ...]
+
+
+@dataclass(frozen=True)
+class CsvLayout:
+    """How a vendor CSV was laid out, so a table read from one is written back byte for byte."""
+
+    bom: bool = True
+    newline: str = "\r\n"
+    final_newline: bool = True
+    header: str = "重排使能,通道号,频率,幅度,初始相位,组数,序列号,幅度,相位"
+    #: Every line padded with empty cells to this many (a table last saved by a spreadsheet); None: not padded.
+    pad_to: int | None = None
+
+
+DEFAULT_LAYOUT = CsvLayout()
+
+
+@dataclass(frozen=True)
+class AwgConfig:
+    """One output: its grid, its tone table (in the table's own order) and its program."""
+
+    awg: int
+    tones: tuple[Tone, ...] = ()
+    program: tuple[Gate | Repeat, ...] = ()
+    #: ``awg_sequency_time_set``: each segment lasts this many 4 ns ticks.
+    segment_ticks: int = 1
+    #: The vendor CSV the table came from (its file name), for the operator; empty when built here.
+    source: str = ""
+    layout: CsvLayout = DEFAULT_LAYOUT
+
+    @property
+    def segment_ns(self) -> int:
+        return self.segment_ticks * TICK_NS
+
+    def tone(self, index: int) -> Tone | None:
+        return next((tone for tone in self.tones if tone.index == index), None)
+
+
+def empty_awgs() -> tuple[AwgConfig, AwgConfig]:
+    return AwgConfig(0), AwgConfig(1)
+
+
+@dataclass(frozen=True)
+class CardConfig:
+    """Both outputs of one card and the shapes their programs use."""
+
+    awgs: tuple[AwgConfig, AwgConfig] = field(default_factory=empty_awgs)
+    shapes: tuple[Shape, ...] = ()
+
+    def awg(self, awg: int) -> AwgConfig:
+        return self.awgs[awg_index(awg)]
+
+    def with_awg(self, config: AwgConfig) -> "CardConfig":
+        awgs = list(self.awgs)
+        awgs[config.awg] = config
+        return replace(self, awgs=(awgs[0], awgs[1]))
+
+    def shape(self, name: str) -> Shape | None:
+        return next((shape for shape in self.shapes if shape.name == name), None)
+
+    def digest(self) -> str:
+        """The whole saved configuration (the run record's identifier)."""
+
+        return digest(config_json(self))
+
+
+def digest(value: object) -> str:
+    text = json.dumps(value, separators=(",", ":"), ensure_ascii=True, sort_keys=True)
+    return hashlib.sha256(text.encode("ascii")).hexdigest()[:16]
+
+
+def awg_index(awg: object) -> int:
+    value = integer(awg, "awg")
+    if value not in (0, 1):
+        raise ValueError(f"awg must be 0 (AWG0, DAC1) or 1 (AWG1, DAC2), not {value}")
+    return value
+
+
+def tone_mode(mode: str) -> tuple[int, int, str]:
+    if mode not in TONE_MODES:
+        raise ValueError(f"tone mode must be one of {', '.join(TONE_MODES)}, not {mode!r}")
+    return TONE_MODES[mode]
+
+
+# ------------------------------------------------------------ program as data
+_GATE_KEYS = ("tones", "shape", "scale", "phase", "gap_ns", "with_previous")
+
+
+def _known(item: Mapping[str, Any], names: Iterable[str], what: str) -> None:
+    extra = set(item) - set(names)
+    if extra:
+        raise ValueError(f"{what} has unknown fields {sorted(extra)}")
+
+
+def gate_from_json(item: object, what: str) -> Gate:
+    if not isinstance(item, Mapping):
+        raise ValueError(f"{what} must be an object")
+    if "repeat" in item or "items" in item:
+        raise ValueError(f"{what}: a repeat block holds gates only (blocks are not nested)")
+    _known(item, _GATE_KEYS, what)
+    for name in ("tones", "shape", "scale"):
+        if name not in item:
+            raise ValueError(f"{what} needs {name}")
+    tones = item["tones"]
+    if not isinstance(tones, (list, tuple)) or not tones:
+        raise ValueError(f"{what}: tones must be a non-empty list of tone numbers")
+    numbers = tuple(integer(tone, f"{what} tone") for tone in tones)
+    if len(set(numbers)) != len(numbers):
+        raise ValueError(f"{what}: a tone is named twice")
+    if not isinstance(item["shape"], str) or not item["shape"]:
+        raise ValueError(f"{what}: shape must name a shape")
+    with_previous = item.get("with_previous", False)
+    if type(with_previous) is not bool:
+        raise ValueError(f"{what}: with_previous must be true or false")
+    return Gate(numbers, item["shape"], integer(item["scale"], f"{what} scale"), integer(item.get("phase", 0), f"{what} phase"),
+                integer(item.get("gap_ns", 0), f"{what} gap_ns"), with_previous)
+
+
+def program_from_json(items: object) -> tuple[Gate | Repeat, ...]:
+    """A program as the window sends it: gates ``{tones, shape, scale, phase?, gap_ns?, with_previous?}`` and
+    blocks ``{repeat, items: [gate, ...]}``; anything else is refused."""
+
+    if not isinstance(items, (list, tuple)):
+        raise ValueError("a program is a list of gates and repeat blocks")
+    program: list[Gate | Repeat] = []
+    for number, item in enumerate(items):
+        what = f"program row {number + 1}"
+        if isinstance(item, Mapping) and "repeat" in item:
+            _known(item, ("repeat", "items"), what)
+            count = integer(item["repeat"], f"{what} repeat")
+            inner = item.get("items")
+            if not isinstance(inner, (list, tuple)) or not inner:
+                raise ValueError(f"{what}: a repeat block needs its gates")
+            program.append(Repeat(count, tuple(gate_from_json(gate, f"{what}, gate {k + 1}") for k, gate in enumerate(inner))))
+        else:
+            program.append(gate_from_json(item, what))
+    return tuple(program)
+
+
+def gate_json(gate: Gate) -> dict[str, Any]:
+    return {"tones": list(gate.tones), "shape": gate.shape, "scale": gate.scale, "phase": gate.phase,
+            "gap_ns": gate.gap_ns, "with_previous": gate.with_previous}
+
+
+def program_json(program: tuple[Gate | Repeat, ...]) -> list[dict[str, Any]]:
+    return [{"repeat": item.repeat, "items": [gate_json(gate) for gate in item.items]} if isinstance(item, Repeat)
+            else gate_json(item) for item in program]
+
+
+def shape_from_samples(name: object, amplitude: Iterable[object], sample_ns: object, phase: Iterable[object] | None = None,
+                       source: str = "") -> Shape:
+    if not isinstance(name, str) or not name.strip() or name != name.strip():
+        raise ValueError("a shape needs a name with no surrounding space")
+    samples = tuple(fraction(value, f"shape {name!r} amplitude sample") for value in amplitude)
+    if not samples:
+        raise ValueError(f"shape {name!r} has no samples")
+    spacing = integer(sample_ns, f"shape {name!r} sample_ns")
+    if spacing <= 0:
+        raise ValueError(f"shape {name!r}: sample_ns must be positive")
+    phases = None if phase is None else tuple(integer(value, f"shape {name!r} phase sample") for value in phase)
+    if phases is not None and len(phases) != len(samples):
+        raise ValueError(f"shape {name!r}: {len(phases)} phase samples for {len(samples)} amplitude samples")
+    return Shape(name, samples, spacing, phases, str(source))
+
+
+# --------------------------------------------------------------- persistence
+def _tone_json(tone: Tone) -> dict[str, Any]:
+    item: dict[str, Any] = {"index": tone.index, "frequency_hz": tone.frequency_hz, "amplitude": tone.amplitude, "phase": tone.phase}
+    if tone.label:
+        item["label"] = tone.label
+    return item
+
+
+def _shape_json(shape: Shape) -> dict[str, Any]:
+    item: dict[str, Any] = {"name": shape.name, "sample_ns": shape.sample_ns, "samples_amplitude": list(shape.samples_amplitude)}
+    if shape.samples_phase is not None:
+        item["samples_phase"] = list(shape.samples_phase)
+    if shape.source:
+        item["source"] = shape.source
+    return item
+
+
+def _layout_json(layout: CsvLayout) -> dict[str, Any]:
+    return {name: getattr(layout, name) for name in ("bom", "newline", "final_newline", "header", "pad_to")
+            if getattr(layout, name) != getattr(DEFAULT_LAYOUT, name)}
+
+
+def config_json(config: CardConfig) -> dict[str, Any]:
+    """The saved form: one self-contained JSON document (shapes included); defaults are left out."""
+
+    awgs = []
+    for awg in config.awgs:
+        item: dict[str, Any] = {"awg": awg.awg, "segment_ticks": awg.segment_ticks,
+                                "tones": [_tone_json(tone) for tone in awg.tones], "program": program_json(awg.program)}
+        if awg.source:
+            item["source"] = awg.source
+        layout = _layout_json(awg.layout)
+        if layout:
+            item["csv_layout"] = layout
+        awgs.append(item)
+    return {"format": FORMAT, "version": VERSION, "shapes": [_shape_json(shape) for shape in config.shapes], "awgs": awgs}
+
+
+def config_from_json(document: object) -> CardConfig:
+    """The saved form read back; refuses anything it would not have written."""
+
+    if not isinstance(document, dict) or document.get("format") != FORMAT or document.get("version") != VERSION:
+        raise ValueError(f"not a {FORMAT} version {VERSION} document")
+    _known(document, ("format", "version", "shapes", "awgs"), "the configuration")
+    shapes = []
+    for item in document.get("shapes", []):
+        if not isinstance(item, dict):
+            raise ValueError("a shape must be an object")
+        _known(item, ("name", "sample_ns", "samples_amplitude", "samples_phase", "source"), "a shape")
+        shapes.append(shape_from_samples(item.get("name"), item.get("samples_amplitude", []), item.get("sample_ns"),
+                                         item.get("samples_phase"), str(item.get("source", ""))))
+    items = document.get("awgs")
+    if not isinstance(items, list) or len(items) != 2:
+        raise ValueError("the configuration must hold both outputs")
+    awgs = []
+    for number, item in enumerate(items):
+        if not isinstance(item, dict) or item.get("awg") != number:
+            raise ValueError(f"output {number} is missing or out of order")
+        _known(item, ("awg", "segment_ticks", "tones", "program", "source", "csv_layout"), f"AWG{number}")
+        tones = []
+        for row in item.get("tones", []):
+            if not isinstance(row, dict):
+                raise ValueError(f"AWG{number} has a tone that is not an object")
+            _known(row, ("index", "frequency_hz", "amplitude", "phase", "label"), f"AWG{number} tone")
+            tones.append(Tone(integer(row["index"], "index"), integer(row["frequency_hz"], "frequency_hz"),
+                              integer(row["amplitude"], "amplitude"), integer(row["phase"], "phase"), str(row.get("label", ""))))
+        layout_items = item.get("csv_layout", {})
+        if not isinstance(layout_items, dict):
+            raise ValueError("csv_layout must be an object")
+        _known(layout_items, ("bom", "newline", "final_newline", "header", "pad_to"), "csv_layout")
+        awgs.append(AwgConfig(number, tuple(tones), program_from_json(item.get("program", [])),
+                              integer(item["segment_ticks"], "segment_ticks"), str(item.get("source", "")),
+                              replace(DEFAULT_LAYOUT, **layout_items)))
+    return CardConfig((awgs[0], awgs[1]), tuple(shapes))
+
+
+__all__ = ["AMPLITUDE_LIMIT", "AWGS", "AwgConfig", "BOTH_TRIGGER_INPUT", "CardConfig", "CsvLayout", "DEFAULT_LAYOUT", "Gate",
+           "INT32_MAX", "INT32_MIN", "Repeat", "SEGMENT_LIMIT", "Shape", "TICK_NS", "TONE_MODES", "Tone", "awg_index",
+           "config_from_json", "config_json", "digest", "fraction", "gate_json", "integer", "program_from_json", "program_json",
+           "shape_from_samples", "tone_mode"]
