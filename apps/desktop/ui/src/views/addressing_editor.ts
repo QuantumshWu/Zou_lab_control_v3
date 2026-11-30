@@ -238,10 +238,10 @@ class AddressingEditorWindow implements View {
     // Tones
     this.toneTable = new TableView<Tone>([
       { key: "index", title: "Tone", text: tone => String(tone.index) },
-      { key: "label", title: "Label", left: true, text: tone => tone.label ?? "", commit: (tone, text) => this.send("set_tones", { awg: this.awg, tones: [{ index: tone.index, label: text }] }) },
+      { key: "label", title: "Label", left: true, text: tone => tone.label ?? "", commit: (tone, text) => this.setTone(tone, { label: text }) },
       { key: "frequency", title: "Frequency (MHz)", text: tone => inUnit(tone.frequency_hz, this.frequencyScale()), commit: (tone, text) => {
         const value = this.number(text, false);
-        if (value !== null) this.send("set_tones", { awg: this.awg, tones: [{ index: tone.index, frequency_hz: Math.round(value * this.frequencyScale()) }] });
+        if (value !== null) this.setTone(tone, { frequency_hz: Math.round(value * this.frequencyScale()) });
       } },
       { key: "amplitude", title: "Initial amplitude (code)", text: tone => code(tone.amplitude), commit: (tone, text) => this.toneNumber(tone, "amplitude", text) },
       { key: "phase", title: "Initial phase (code)", text: tone => code(tone.phase), commit: (tone, text) => this.toneNumber(tone, "phase", text) },
@@ -518,12 +518,19 @@ class AddressingEditorWindow implements View {
     const tones = this.tonesOf(this.output());
     const index = tones.length ? Math.max(...tones.map(tone => tone.index)) + 1 : 0;
     this.tone = String(index);
-    this.send("set_tones", { awg: this.awg, tones: [{ index }] });
+    // A new tone is silent: no frequency, no amplitude, no phase, no label.
+    this.setTone({ index, frequency_hz: 0, amplitude: 0, phase: 0, label: "", note: null }, {});
   }
 
   private toneNumber(tone: Tone, field: "amplitude" | "phase", text: string): void {
     const value = this.number(text, true);
-    if (value !== null) this.send("set_tones", { awg: this.awg, tones: [{ index: tone.index, [field]: value }] });
+    if (value !== null) this.setTone(tone, { [field]: value });
+  }
+
+  /** A tone is sent whole (SPEC §7.1): its row as the state holds it, one column changed. */
+  private setTone(tone: Tone, change: Partial<Pick<Tone, "frequency_hz" | "amplitude" | "phase" | "label">>): void {
+    const { index, frequency_hz, amplitude, phase, label } = { ...tone, ...change };
+    this.send("set_tones", { awg: this.awg, tones: [{ index, frequency_hz, amplitude, phase, label }] });
   }
 
   private async rename(): Promise<void> {
