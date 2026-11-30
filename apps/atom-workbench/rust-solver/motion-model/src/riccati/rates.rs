@@ -119,6 +119,16 @@ pub(crate) struct Part {
     pub grad: Vec<C64>,
 }
 
+impl Rates {
+    /// LIMIT-K round 7 (item 1, ZLC_K7WS): the matrices back to this thread's resident storage.
+    pub fn give_back(&mut self) {
+        motion_core::ws::give(std::mem::take(&mut self.gdot));
+        for m in self.g.drain(..).chain(self.a.drain(..)).chain(self.decay.drain(..)) {
+            motion_core::ws::give(m);
+        }
+    }
+}
+
 /// A node's derivative raw material (module documentation). n × n matrices, row-major, on the node's states; the
 /// channels on their nonzeros.
 #[derive(Clone, Debug)]
@@ -158,12 +168,18 @@ impl Rates {
         let beats: Vec<f64> = node.beats().iter().map(|b| b.value).collect();
         let phases: Vec<C64> = beats.iter().map(|&w| C64::cis(-w * t)).collect();
         let mut work = Work(ELEMENTARY * phases.len() as f64);
-        let mut gdot = Mat::zeros(n, n);
+        // LIMIT-K round 7 (item 1): the n × n matrices on the thread's resident storage (ZLC_K7WS; `give_back`).
+        let mut gdot = motion_core::ws::zeros(n, n).into_mat();
         let (mut g, mut a, mut decay) = (Vec::new(), Vec::new(), Vec::new());
+        let copied = |x: &[C64]| {
+            let mut v = motion_core::ws::take_buf(x.len());
+            v.extend_from_slice(x);
+            Mat { rows: n, cols: n, data: v }
+        };
         for (k, ph) in phases.iter().enumerate() {
             let rate = C64::new(0.0, -beats[k]);
-            let gk = Mat { rows: n, cols: n, data: node.generator(k).to_vec() };
-            let mut ak = Mat::zeros(n, n);
+            let gk = copied(node.generator(k));
+            let mut ak = motion_core::ws::zeros(n, n).into_mat();
             for (i, &vi) in velocity.iter().enumerate() {
                 if vi != 0.0 {
                     for (z, x) in ak.data.iter_mut().zip(node.gradient(i, k)) {
@@ -177,7 +193,7 @@ impl Rates {
             work += Work(5.0 * COMPLEX * (n * n) as f64);
             g.push(gk);
             a.push(ak);
-            decay.push(Mat { rows: n, cols: n, data: node.decay(k).to_vec() });
+            decay.push(copied(node.decay(k)));
         }
         let (mut channels, mut parts) = (Vec::new(), Vec::new());
         let half = C64::new(0.0, -0.5);

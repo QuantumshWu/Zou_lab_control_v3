@@ -301,9 +301,11 @@ pub(crate) fn sweep<R: std::borrow::Borrow<Record>>(records: &[R], maps: &Maps, 
         .collect();
     // Every record but the last holds its maps (a missing one refused before any sweep), the two products' work
     // as `Mat::mul` counts it (n·k·m `COMPLEX` each), in the records' order.
+    // LIMIT-K round 4 (ZLC_KPROTO): the prototype's reference records hold no maps -- its J_lin is nought.
+    let nojlin = crate::study::nojlin() || ((std::env::var("ZLC_KPROTO").is_ok() || std::env::var("ZLC_KREFNOJLIN").is_ok()) && records.iter().any(|r| r.u_out.is_none() && r.hand.is_none() && r.u_in.is_none() && r.source[0].is_empty()));
     for k in 0..m.saturating_sub(1) {
         let (a, b) = (records[k], records[k + 1]);
-        if crate::study::nojlin() {
+        if nojlin {
             break;
         }
         let (Some(out), Some(hand), Some(inn)) = (a.u_out, a.hand, b.u_in) else { return Err("a record without its maps".into()) };
@@ -331,7 +333,7 @@ pub(crate) fn sweep<R: std::borrow::Borrow<Record>>(records: &[R], maps: &Maps, 
     for k in (0..m).rev() {
         let r = &records[k];
         let dim = r.source[0].len();
-        let later = match (&z, k + 1 < m && !crate::study::nojlin()) {
+        let later = match (&z, k + 1 < m && !nojlin) {
             (Some(z), true) => {
                 step(records[k], records[k + 1], maps, &mut buf);
                 let (p, w) = Mat::mul(z, &buf.map);

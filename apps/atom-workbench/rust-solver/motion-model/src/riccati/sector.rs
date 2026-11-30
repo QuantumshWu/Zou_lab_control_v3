@@ -117,7 +117,8 @@ impl Sector {
     /// nonzeros (`refill`), not thresholded. Work: `refill`'s.
     fn with_c(spectrum: Spectrum, channels: &[Refill<'_>]) -> (Sector, Work) {
         let (c, work) = refill(&spectrum.basis, channels);
-        if std::env::var("ZLC_KRANK").is_ok() {
+        static KRANK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *KRANK.get_or_init(|| std::env::var("ZLC_KRANK").is_ok()) {
             static K: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             if K.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 300 == 0 {
                 let b = &spectrum.basis;
@@ -943,7 +944,8 @@ pub(super) fn compose<'a>(n: usize, parts: impl Iterator<Item = (usize, &'a Mat)
 /// be (weighted least squares over the slots' off-diagonal elements, ω_a − ω_b = Ω_k), fixed per state count for the
 /// run; none unless ZLC_ROTFRAME is set or the node has no beat.
 pub fn frame_of(node: &Node) -> Option<std::sync::Arc<Vec<f64>>> {
-    if std::env::var("ZLC_ROTFRAME").is_err() {
+    static ROT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ROT.get_or_init(|| std::env::var("ZLC_ROTFRAME").is_ok()) {
         return None;
     }
     let beats = node.beats();

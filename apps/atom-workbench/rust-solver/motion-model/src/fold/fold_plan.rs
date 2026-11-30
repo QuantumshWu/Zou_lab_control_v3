@@ -271,6 +271,9 @@ pub struct Direct {
     /// For H the conjugate places; empty otherwise.
     pub conjugate_places: Vec<u32>,
     pub group: u32,
+    /// LIMIT-K round 4 research (`point::FLAT`): `basis` transposed (element-major, r a row) and `coords` flat
+    /// (atom-major), made on first use.
+    pub flat: std::sync::OnceLock<(Vec<C64>, Vec<C64>)>,
 }
 
 /// One jump element's photon data (§5.10).

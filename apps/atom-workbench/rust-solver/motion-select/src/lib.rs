@@ -15,6 +15,7 @@ pub mod paths;
 mod recheck;
 mod select;
 pub mod study;
+mod selk;
 mod study_floq;
 mod study_randpath;
 #[cfg(test)]

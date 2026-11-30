@@ -350,10 +350,26 @@ pub(crate) fn moments(a: C64, b: C64, h: f64, work: &mut Work) -> [C64; 3] {
 
 /// W⁻¹·M·W of a decomposition (W its right vectors, W⁻¹ its left). Work: two products, counted.
 fn similar(left: &Mat, right: &Mat, m: &Mat, work: &mut Work) -> Mat {
+    // LIMIT-K round 6 (item 2): W⁻¹·0·W is the zero matrix exactly (a frozen node's Λ̃₁ and Λ̃₂): not multiplied.
+    // The counted work stays the two products' (the selection's work account is unchanged).
+    if m.data.iter().all(|z| *z == C64::ZERO) {
+        *work += Work((left.rows * left.cols * m.cols + left.rows * m.cols * right.cols) as f64 * COMPLEX);
+        return Mat::zeros(left.rows, right.cols);
+    }
     let (a, w1) = Mat::mul(left, m);
     let (b, w2) = Mat::mul(&a, right);
     *work += w1 + w2;
     b
+}
+
+/// LIMIT-K: a cell's Λ̃₀ and Λ̃₁ (the research checks).
+impl Cell {
+    pub(crate) fn study_g(&self) -> (&Mat, &Mat) {
+        (&self.g0, &self.g1)
+    }
+    pub(crate) fn study_g2(&self) -> &Mat {
+        &self.g2
+    }
 }
 
 /// The cell of a node from Λ̃₀, Λ̃₁, Λ̃₂ (k × k each). Err where one is not finite. Work: none counted (the sub-steps'

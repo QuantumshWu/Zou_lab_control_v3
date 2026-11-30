@@ -25,7 +25,7 @@ pub(super) use motion_core::units::{ANDERSON, MAP_AGAIN, STALLED_WINDOWS};
 /// A stopped fixed-point iteration: its last iterate x_{k+1} (`next`) and the one before, x_k (`x`), what g made
 /// beside its value at x_k (`aux`), the change d_k relative to x_k, the ratio of its last two changes, the ratio at
 /// its second step (q̂ = ‖x₂ − x₁‖/‖x₁‖), and its steps.
-pub(super) struct Iterated<A> {
+pub struct Iterated<A> {
     pub x: Vec<C64>,
     pub next: Vec<C64>,
     pub aux: A,
@@ -57,7 +57,7 @@ pub(super) fn before_last(x: f64, c: f64) -> f64 {
 /// The error of the last iterate x_{k+1} from its own last change x relative to it and the ratio c of its last two
 /// changes: x·max(1, c/(1 − c)), the geometric tail past it at its own ratio, without bound where c ≥ 1 (the
 /// prototype's `grown`, impl-s refold.rs l.1069–1080: a solve of 𝒮's value and error).
-pub(super) fn after_last(x: f64, c: f64) -> f64 {
+pub fn after_last(x: f64, c: f64) -> f64 {
     if x == 0.0 {
         0.0
     } else if c >= 1.0 {
@@ -71,7 +71,7 @@ pub(super) fn after_last(x: f64, c: f64) -> f64 {
 /// γ_d), stopping no earlier than step `least` (2: X₁ and X₂ for the map's q̂; a solve of 𝒮's value Y₂ on holds the
 /// refill). `g` returns its value, what it made beside it at that x, and its
 /// counted work. None where the iteration does not converge. Work: g's and Anderson's, added to `work`.
-pub(super) fn fixed_point<A>(
+pub fn fixed_point<A>(
     first: Vec<C64>,
     d: usize,
     least: usize,
@@ -93,7 +93,13 @@ pub(super) fn fixed_point<A>(
         let (gx, aux, w) = g(&x);
         *work += w;
         // The second step plain (q̂ is the plain map's), Anderson's mixing from the third.
-        let (next, w) = if steps >= 2 { anderson.next(&x, &gx) } else { (gx, Work::default()) };
+        let (next, w) = if steps >= 2 {
+            let r = anderson.next(&x, &gx);
+            motion_core::ws::give_buf(gx);
+            r
+        } else {
+            (gx, Work::default())
+        };
         *work += w;
         let mut change2 = 0.0;
         for (a, b) in next.iter().zip(&x) {
@@ -123,7 +129,7 @@ pub(super) fn fixed_point<A>(
         if since >= STALLED_WINDOWS * (ANDERSON + 1) {
             return None;
         }
-        x = next;
+        motion_core::ws::give_buf(std::mem::replace(&mut x, next));
         last = change;
     }
 }
@@ -144,6 +150,20 @@ struct Anderson {
     gram: Mat,
 }
 
+/// LIMIT-K round 7 (item 1): a copy on the thread's resident storage (`motion_core::ws`, ZLC_K7WS).
+fn copied(g: &[C64]) -> Vec<C64> {
+    let mut v = motion_core::ws::take_buf(g.len());
+    v.extend_from_slice(g);
+    v
+}
+
+impl Drop for Anderson {
+    fn drop(&mut self) {
+        self.clear();
+        motion_core::ws::give(std::mem::take(&mut self.gram));
+    }
+}
+
 impl Anderson {
     fn new(m: usize) -> Anderson {
         Anderson { m, gs: std::collections::VecDeque::new(), right: Mat::default(), gram: Mat::default() }
@@ -151,8 +171,10 @@ impl Anderson {
 
     /// Forgets the window (the normal equations singular: it restarts).
     fn clear(&mut self) {
-        self.gs.clear();
-        self.right = Mat::default();
+        for v in self.gs.drain(..) {
+            motion_core::ws::give_buf(v);
+        }
+        motion_core::ws::give(std::mem::take(&mut self.right));
     }
 
     /// The next iterate from x and g(x): plain g(x) where no difference is held yet (the first step) or the normal
@@ -166,7 +188,7 @@ impl Anderson {
         let width = self.right.cols;
         let keep_from = usize::from(held >= self.m + 1);
         let cols = if held == 0 { 1 } else { width - keep_from + 1 };
-        let mut next = Mat::zeros(n, cols);
+        let mut next = motion_core::ws::zeros(n, cols).into_mat();
         for i in 0..n {
             let r = g[i] - x[i];
             let new = &mut next.data[i * cols..(i + 1) * cols];
@@ -178,15 +200,19 @@ impl Anderson {
             }
             new[cols - 1] = r;
         }
-        self.right = next;
-        self.gs.push_back((0..n).map(|i| x[i] + (g[i] - x[i])).collect());
+        motion_core::ws::give(std::mem::replace(&mut self.right, next));
+        let mut gv = motion_core::ws::take_buf(n);
+        gv.extend((0..n).map(|i| x[i] + (g[i] - x[i])));
+        self.gs.push_back(gv);
         if self.gs.len() > self.m + 1 {
-            self.gs.pop_front();
+            if let Some(old) = self.gs.pop_front() {
+                motion_core::ws::give_buf(old);
+            }
         }
         work += Work((MOVED * cols as f64 + 3.0) * n as f64);
         let k = self.gs.len() - 1;
         if k == 0 {
-            return (g.to_vec(), work);
+            return (copied(g), work);
         }
         work += Mat::adjoint_mul_into(&self.right, &self.right, &mut self.gram);
         let mut a = Mat::zeros(k, k);
@@ -206,14 +232,15 @@ impl Anderson {
             }
             Err(_) => {
                 self.clear();
-                return (g.to_vec(), work);
+                return (copied(g), work);
             }
         };
         if gamma.data.iter().any(|z| !z.re.is_finite() || !z.im.is_finite()) {
             self.clear();
-            return (g.to_vec(), work);
+            return (copied(g), work);
         }
-        let out = (0..n)
+        let mut out = motion_core::ws::take_buf(n);
+        out.extend((0..n)
             .map(|i| {
                 let mut v = self.gs[k][i];
                 for j in 0..k {
@@ -221,8 +248,7 @@ impl Anderson {
                     v = v - step * gamma[(j, 0)];
                 }
                 v
-            })
-            .collect();
+            }));
         work += Work((COMPLEX + 3.0 * MOVED) * (k * n) as f64);
         (out, work)
     }

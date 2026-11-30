@@ -130,11 +130,11 @@ impl Slow {
         let mut z = self.fold.x.clone();
         // LIMIT-Y2 (ZLC_YSMALL): an order let go (empty) is the frozen node's nought.
         let held = |m: &Mat| !m.data.is_empty();
-        if delta != 0.0 {
+        if delta != 0.0 && !crate::study::kafrozen() {
             if held(&self.x_dot) {
                 *work += z.add_scaled(C64::real(delta), &self.x_dot);
             }
-            if held(&self.x_ddot) {
+            if held(&self.x_ddot) && !crate::study::kano2() {
                 *work += z.add_scaled(C64::real(0.5 * delta * delta), &self.x_ddot);
             }
         }
@@ -826,6 +826,7 @@ fn slow(sector: &Sector, op: DerivOp, op2: Option<DerivOp>, p: &[usize], dual_wa
     // whole sector's cell is `Site::make`'s, by their Taylor work).
     // N's cell on F9's eig(Λ_k) (one decomposition, one place); V's and A's decompose their own Λ when advanced.
     let __t = crate::study::T::new();
+    let (l_tilde1, l_tilde2) = if crate::study::kafrozen() { (Mat::zeros(s, s), Mat::zeros(s, s)) } else if crate::study::kano2() { (l_tilde1, Mat::zeros(s, s)) } else { (l_tilde1, l_tilde2) };
     let made = [cells(&lambda_z2, &l_tilde1, &l_tilde2), cells(&lambda_lag, &l_tilde1, &l_tilde2), cells_on(&fold.lambda, &l_tilde1, &l_tilde2, &e_k, w_k)];
     let [Ok((cv, _)), Ok((ca, _)), Ok((cn, wn))] = made else { return (Made::Unseparated, None, work) };
     work += wn;

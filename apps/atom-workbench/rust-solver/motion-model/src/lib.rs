@@ -28,6 +28,11 @@ pub use model::Model;
 pub fn point_stages_take() -> [(f64, f64, u64); 24] {
     std::mem::take(&mut *fold::point::STAGES_ALL.lock().unwrap())
 }
+/// LIMIT-K round 4 research: the point fold's direct terms on contiguous rows (`fold::point::FLAT`).
+pub fn point_flat(on: bool) {
+    fold::point::FLAT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+pub use node::flat::{with_diag_probes, with_probe_states};
 pub use node::{nodes_made, tensor_index, Channel, ChannelPart, Class, ClassLayout, ComponentLayout, DecayPair, Deviation, FastNoise, Making, Node, NodeLayout, NodeRef, Probes, Probing};
 pub use split::{parts_gap, GapElement, Split, SplitLayout, SplitRecord};
 pub use structure::{zero, Beat, DropBound, DropCandidate, Frame, Retained, Structure, Term, Tier};

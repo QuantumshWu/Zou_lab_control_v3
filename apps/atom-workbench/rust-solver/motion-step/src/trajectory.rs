@@ -358,6 +358,16 @@ pub enum Probe {
 /// loops, and before any point is evaluated once the panels are laid if their points' work would pass it (the same counts
 /// the step keeps) -- and the probe returns `Probe::OverBudget` with the work spent. Within it, the result is the
 /// budgetless probe's, bit for bit.
+thread_local! {
+    /// LIMIT-K round 6 (item 6): the last probe's walked nodes on this thread (the price table's research).
+    pub static PROBE_NODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// LIMIT-K round 6 (item 6): the last priced model's mean walked nodes a step and the step's τ (µs), as f64 bits (the
+/// price table reads the reference's: its nodes a step are the scene's for every explicit model).
+pub static PRICED_NODES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PRICED_TAU: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub fn probe_step(model: &Model, state: &State, tau: f64, seed: u64, trajectory: u64, lattice: f64, budget: f64) -> Result<Probe, String> {
     let retained = &model.retained().states;
     if state.psi.len() != retained.len() {
@@ -388,6 +398,7 @@ pub fn probe_step(model: &Model, state: &State, tau: f64, seed: u64, trajectory:
         over: false,
     };
     let fate = run.advance(&Reads::default(), &[], tau);
+    PROBE_NODES.with(|c| c.set(run.walked.nodes));
     if run.over {
         return Ok(Probe::OverBudget { spent: Work(run.work) });
     }
@@ -427,6 +438,8 @@ impl Trajectory {
     /// inputs, whatever the threads; the loss a first passage by `Scene::loss_energy`; the fate one of held, lost,
     /// unresolved, failed; each window the running sums' difference between its ends. Work: the steps' counted work.
     pub fn run(&self, model: &Model, tau: f64, stops: &[f64], reads: &Reads) -> Outcome {
+        // LIMIT-K round 7 (item 7): a trajectory's own time outside its steps' attempts is the scout's.
+        let _kt = motion_core::kt::enter(motion_core::kt::SCOUT);
         crate::quadrature::tabled_rules();
         let mut run = self.begin(model, tau, reads, None);
         // The binary lattice: every 2^j-th step, τ·2^j the largest within the spacing; none past the end.

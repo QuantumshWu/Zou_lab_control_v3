@@ -129,6 +129,24 @@ pub(crate) fn direct() -> bool {
     flag("ZLC_DIRECT_REF", &C)
 }
 /// X1, X1-dot, Z2 not solved (zero): the non-adiabatic chain off.
+/// LIMIT-K: the variants' cells frozen at their node with the orders' generators (Λ̃₁ = Λ̃₂ = 0) and the lifts at the
+/// node's (no δẊ, ½δ²Ẍ): the prototype's walk with X¹ in the product's scan.
+pub(crate) fn kafrozen() -> bool {
+    static C: OnceLock<bool> = OnceLock::new();
+    flag("ZLC_KAFROZEN", &C) || FORCE_KAF.load(std::sync::atomic::Ordering::Relaxed)
+}
+/// LIMIT-K round 5 (item 6, ZLC_XSAME): X¹'s two-level estimate in one format -- the probe's walk with the orders
+/// solved taken on the frozen cells (no δẊ, no Λ̃₁, Λ̃₂), so that it differs from the frozen walk by X¹ alone.
+pub(crate) static FORCE_KAF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) fn xsame() -> bool {
+    static C: OnceLock<bool> = OnceLock::new();
+    flag("ZLC_XSAME", &C)
+}
+/// LIMIT-K: Λ̃₂ = 0 in the cells and no ½δ²Ẍ in the lifts (the prototype's walk with X¹, Ẋ and Λ̃₁).
+pub(crate) fn kano2() -> bool {
+    static C: OnceLock<bool> = OnceLock::new();
+    flag("ZLC_KANO2", &C)
+}
 pub(crate) fn nox1() -> bool {
     static C: OnceLock<bool> = OnceLock::new();
     flag("ZLC_NOX1", &C)
@@ -196,10 +214,10 @@ pub static TAG: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
 pub(crate) fn print_cpu(at: &str) {
     let pid = std::process::id();
     let out = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-Command", &format!("(Get-Process -Id {pid}).TotalProcessorTime.TotalSeconds")])
+        .args(["-NoProfile", "-Command", &format!("$p = Get-Process -Id {pid}; \"$($p.TotalProcessorTime.TotalSeconds) s KPEAK $([math]::Round($p.PeakWorkingSet64 / 1MB)) MB\"")])
         .output();
     if let Ok(o) = out {
-        eprintln!("CPUAT {at}: {} s", String::from_utf8_lossy(&o.stdout).trim());
+        eprintln!("CPUAT {at}: {}", String::from_utf8_lossy(&o.stdout).trim());
     }
 }
 

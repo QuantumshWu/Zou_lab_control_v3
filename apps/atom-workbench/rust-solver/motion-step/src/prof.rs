@@ -141,13 +141,20 @@ mod on {
 #[cfg(feature = "prof")]
 pub use on::{section, take};
 
-/// No profiling: an empty section (not `Copy`, so a `drop` of it says what it means).
+/// No profiling: an empty section (not `Copy`, so a `drop` of it says what it means). LIMIT-K round 7 (item 7): the
+/// section's time charged to its research class (`motion_core::kt`, ZLC_KT) instead.
 #[cfg(not(feature = "prof"))]
-pub struct Section;
+pub struct Section(#[allow(dead_code)] motion_core::kt::G);
 
-/// No profiling: nothing.
+/// No profiling: the research class only.
 #[cfg(not(feature = "prof"))]
 #[inline(always)]
-pub fn section(_id: Id) -> Section {
-    Section
+pub fn section(id: Id) -> Section {
+    // Only with ZLC_KTSTEP: the hot sections (state_at, hazard) are entered ~3700 times a tilt0 attempt.
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("ZLC_KTSTEP").is_some()) {
+        Section(motion_core::kt::enter(motion_core::kt::STEP_SECTIONS + id as usize))
+    } else {
+        Section(motion_core::kt::G::off())
+    }
 }

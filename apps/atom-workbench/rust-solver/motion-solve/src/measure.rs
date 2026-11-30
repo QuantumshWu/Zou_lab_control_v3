@@ -213,6 +213,10 @@ fn measure() {
     let upto = std::env::var("ZLC_UPTO").unwrap_or_else(|_| "product".into());
     assert!(["scout", "tables", "pilot", "product", "full"].contains(&upto.as_str()), "ZLC_UPTO: scout, tables, pilot, product or full");
     let begun = Instant::now();
+    // LIMIT-K round 8 (ZLC_K8PIN): the pool's threads and this one each on one core.
+    if let Some(l) = motion_core::pin::install() {
+        eprintln!("{l}");
+    }
     let _ = motion_select::study::HOOK.set(crate::study_alloc::take);
     // The pilot's level lines, kept for the summary's levels (the log's own words: tests only).
     let levels: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();

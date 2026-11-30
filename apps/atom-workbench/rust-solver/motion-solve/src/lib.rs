@@ -119,6 +119,7 @@ fn ms(since: Instant) -> f64 {
 
 /// The pipeline on the worker thread (module documentation).
 fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution, String> {
+    motion_core::pin::pin_here();
     let key = key(request);
     let cached = cache().lock().unwrap().get(&key).cloned();
     let mut record = RunRecord::default();

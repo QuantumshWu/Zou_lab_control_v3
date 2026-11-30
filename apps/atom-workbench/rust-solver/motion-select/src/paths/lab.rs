@@ -150,7 +150,13 @@ pub(crate) struct Lab {
 }
 
 /// e^{−iΩt} of a beat value Ω (rad/µs) at t (µs).
-fn phase(omega: f64, t: f64) -> C64 {
+/// LIMIT-G round 9's ZLC_DLOC, read once (LIMIT-K round 6: it was read per slot and axis, every node).
+fn dloc() -> Option<&'static str> {
+    static D: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    D.get_or_init(|| std::env::var("ZLC_DLOC").ok()).as_deref()
+}
+
+pub(crate) fn phase(omega: f64, t: f64) -> C64 {
     if omega == 0.0 {
         C64::ONE
     } else {
@@ -160,7 +166,8 @@ fn phase(omega: f64, t: f64) -> C64 {
 
 /// Σ_k c_k·M_k into one matrix. Work: n² `COMPLEX` per term.
 fn compose<'a>(n: usize, terms: impl Iterator<Item = (C64, &'a [C64])>, work: &mut Work) -> Mat {
-    let mut out = Mat::zeros(n, n);
+    // LIMIT-K round 7 (item 1): on the thread's resident storage (ZLC_K7WS; plain `Mat::zeros` otherwise).
+    let mut out = motion_core::ws::zeros(n, n).into_mat();
     for (c, m) in terms {
         for (o, x) in out.data.iter_mut().zip(m) {
             *o = o.mul_add(c, *x);
@@ -173,6 +180,22 @@ fn compose<'a>(n: usize, terms: impl Iterator<Item = (C64, &'a [C64])>, work: &m
 
 /// The node's operators at t (see the module's text); F_tot and D_loc where the node was made with `Making::probes`.
 /// Work: the compositions, counted.
+/// LIMIT-K round 8: one channel's places and its components' elements' indices into them (`at`, ZLC_K8LAB).
+struct LabChan {
+    parts: Vec<Vec<(u16, u16)>>,
+    at: Vec<(usize, usize)>,
+    idx: Vec<Vec<u32>>,
+}
+
+thread_local! {
+    static LABC: std::cell::RefCell<Vec<Option<LabChan>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn k8_lab() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ZLC_K8LAB").is_ok())
+}
+
 pub(crate) fn at(node: &Node, t: f64) -> (Lab, Work) {
     let n = node.dimension();
     let mut work = Work::default();
@@ -182,7 +205,44 @@ pub(crate) fn at(node: &Node, t: f64) -> (Lab, Work) {
     // without the element adds a nought, which leaves the sum's bits; round 17).
     let views = motion_model::riccati::channel_views(node);
     let mut jumps = Vec::with_capacity(views.len());
-    for ch in &views {
+    // LIMIT-K round 8 (item 2, ZLC_K8LAB): a channel's places and each element's place in them depend on its
+    // components' element lists alone (the model's), not on t or r: kept per thread, checked by content every node,
+    // the same sums in the same order (bitwise the same).
+    if k8_lab() {
+        LABC.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            let want = views.len().max(cache.len());
+            cache.resize_with(want, || None);
+            for (ci, ch) in views.iter().enumerate() {
+                let fresh = match &cache[ci] {
+                    Some(c) => c.parts.len() != ch.parts.len() || c.parts.iter().zip(&ch.parts).any(|(a, p)| a.as_slice() != p.at),
+                    None => true,
+                };
+                if fresh {
+                    let at = motion_model::riccati::union(ch.parts.iter().flat_map(|p| p.at.iter().map(|&(b, a)| (b as usize, a as usize))));
+                    let idx = ch.parts.iter().map(|p| p.at.iter().map(|&(b, a)| at.binary_search(&(b as usize, a as usize)).expect("a place of the channel") as u32).collect()).collect();
+                    cache[ci] = Some(LabChan { parts: ch.parts.iter().map(|p| p.at.to_vec()).collect(), at, idx });
+                }
+                let c = cache[ci].as_ref().expect("made");
+                let len = c.at.len();
+                let mut value = vec![C64::ZERO; len];
+                let mut gradient = [vec![C64::ZERO; len], vec![C64::ZERO; len], vec![C64::ZERO; len]];
+                for (pi, p) in ch.parts.iter().enumerate() {
+                    let ph = phases[p.slot];
+                    for (e, &k) in c.idx[pi].iter().enumerate() {
+                        let k = k as usize;
+                        value[k] = value[k].mul_add(ph, p.value[e]);
+                        for (i, g) in gradient.iter_mut().enumerate() {
+                            g[k] = g[k].mul_add(ph, p.grad[e][i]);
+                        }
+                    }
+                    work += Work((COMPLEX + MOVED) * (4 * p.at.len()) as f64);
+                }
+                jumps.push(Jump { n, at: c.at.clone(), value, gradient });
+            }
+        });
+    }
+    for ch in views.iter().filter(|_| !k8_lab()) {
         let at = motion_model::riccati::union(ch.parts.iter().flat_map(|p| p.at.iter().map(|&(b, a)| (b as usize, a as usize))));
         let mut value = vec![C64::ZERO; at.len()];
         let mut gradient = [vec![C64::ZERO; at.len()], vec![C64::ZERO; at.len()], vec![C64::ZERO; at.len()]];
@@ -207,17 +267,17 @@ pub(crate) fn at(node: &Node, t: f64) -> (Lab, Work) {
     let force = [0, 1, 2].map(|a| compose(n, (0..slots).map(|k| (phases[k], &probes.force[a][k * n2..(k + 1) * n2])), &mut work));
     let mut buffer = Vec::new();
     let diffusion = [0, 1, 2].map(|a| {
-        let mut out = Mat::zeros(n, n);
+        let mut out = motion_core::ws::zeros(n, n).into_mat();
         for (k, ph) in phases.iter().enumerate() {
             probes.diffusion(a, a, k, n, &mut buffer);
             // LIMIT-G round 9 research (ZLC_DLOC=emission|gradient): one part of D_loc alone, for its split.
-            match std::env::var("ZLC_DLOC").as_deref() {
-                Ok("emission") => {
+            match dloc() {
+                Some("emission") => {
                     let r = k * n2..(k + 1) * n2;
                     buffer.clear();
                     buffer.extend_from_slice(&probes.emission[a][r]);
                 }
-                Ok("gradient") => {
+                Some("gradient") => {
                     let r = k * n2..(k + 1) * n2;
                     buffer.clear();
                     buffer.extend_from_slice(&probes.gradient[a][r]);

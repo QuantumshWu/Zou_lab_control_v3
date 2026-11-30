@@ -16,7 +16,7 @@ mod kappa;
 #[cfg(test)]
 mod reference;
 
-pub use general::{eig_in, EigOptions, EigScratch};
+pub use general::{eig_in, eigvals_in, EigOptions, EigScratch};
 
 use crate::complex::C64;
 use crate::dense::Mat;

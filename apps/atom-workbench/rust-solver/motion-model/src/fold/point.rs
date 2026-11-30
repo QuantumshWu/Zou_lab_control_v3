@@ -222,6 +222,8 @@ fn stage(k: usize, clock: &mut std::time::Instant, work: Work, last: &mut f64) {
     *clock = now;
     *last = work.0;
 }
+/// LIMIT-K round 4 research: the direct terms on contiguous rows (bit for bit the default loop).
+pub static FLAT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// LIMIT-G round 9 research (ZLC_POINTSTAGES): the point fold's stages, summed over every thread.
 pub static STAGES_ALL: std::sync::Mutex<[(f64, f64, u64); 24]> = std::sync::Mutex::new([(0.0, 0.0, 0); 24]);
 #[cfg(not(test))]
@@ -763,7 +765,70 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
     buf.cache = Some(cache);
     buf.mats = mats;
     // ---- N6–N7: the tables' elements were written straight into the node above; the direct terms here.
-    for dct in &plan.directs {
+    let flat = FLAT.load(std::sync::atomic::Ordering::Relaxed);
+    for dct in plan.directs.iter().filter(|_| flat) {
+        // LIMIT-K round 4 (FLAT): the same sums on contiguous rows -- the coefficients as four arrays, the basis
+        // element-major -- in the same order of terms (bit for bit the loop below).
+        let r = dct.basis.len();
+        let (bt, ct) = dct.flat.get_or_init(|| {
+            let ne = dct.places.len();
+            let mut bt = vec![C64::ZERO; ne * r];
+            for k in 0..r {
+                for e in 0..ne {
+                    bt[e * r + k] = dct.basis[k][e];
+                }
+            }
+            (bt, dct.coords.iter().flat_map(|c| c.iter().copied()).collect())
+        });
+        assert!(r <= 64, "a direct's basis past 64");
+        let (mut av, mut a0, mut a1, mut a2) = ([C64::ZERO; 64], [C64::ZERO; 64], [C64::ZERO; 64], [C64::ZERO; 64]);
+        let (cv, g0, g1, g2) = (&mut av[..r], &mut a0[..r], &mut a1[..r], &mut a2[..r]);
+        for (ai, &a) in dct.atoms.iter().enumerate() {
+            let (c, g) = point.atom(&atoms.atoms[a as usize]);
+            let row = &ct[ai * r..(ai + 1) * r];
+            for k in 0..r {
+                let x = row[k];
+                cv[k] += x * c;
+                g0[k] += x * g[0];
+                g1[k] += x * g[1];
+                g2[k] += x * g[2];
+            }
+        }
+        for (e, &place) in dct.places.iter().enumerate() {
+            if place == u32::MAX {
+                continue;
+            }
+            let row = &bt[e * r..(e + 1) * r];
+            let (mut v, mut h0, mut h1, mut h2) = (C64::ZERO, C64::ZERO, C64::ZERO, C64::ZERO);
+            for k in 0..r {
+                let u = row[k];
+                v += cv[k] * u;
+                h0 += g0[k] * u;
+                h1 += g1[k] * u;
+                h2 += g2[k] * u;
+            }
+            let g = [h0, h1, h2];
+            let p = place as usize;
+            match dct.target {
+                TableTarget::Jump => {
+                    let we = weights[p];
+                    w_most = w_most.max(we);
+                    node.jump[p] += v.scale(we);
+                    for i in 0..3 {
+                        node.jump_grad[p][i] += g[i].scale(we);
+                    }
+                }
+                _ => {
+                    node.elements[p] += v;
+                    for i in 0..3 {
+                        node.elements[(1 + i) * sn2 + p] += g[i];
+                    }
+                }
+            }
+        }
+        work += Work(COMPLEX * (4 * r * (dct.atoms.len() + dct.places.len())) as f64);
+    }
+    for dct in plan.directs.iter().filter(|_| !flat) {
         let r = dct.basis.len();
         let mut coef = vec![(C64::ZERO, [C64::ZERO; 3]); r];
         for (ai, &a) in dct.atoms.iter().enumerate() {

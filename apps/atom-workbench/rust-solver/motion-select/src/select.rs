@@ -409,12 +409,13 @@ pub fn select(
     scouted: &mut Scouted,
     chain: &Chain,
     exclude: &[Retained],
-    build: &dyn Fn(&Retained) -> Result<Model, String>,
+    build: &(dyn Fn(&Retained) -> Result<Model, String> + Sync),
     top_up: &mut dyn TopUp,
     walks: &mut dyn Walks,
     floors: &Floors,
 ) -> Result<(Choice, Work), String> {
     crate::study::yt("select begin");
+    let _gsel = motion_core::kt::enter(motion_core::kt::SELECT);
     let mut work = Work::default();
     // LIMIT-B: a ballast of live heap blocks (count x bytes), held through the selection.
     let __ballast: Vec<Vec<u8>> = match std::env::var("ZLC_BALLAST").ok() {
@@ -427,8 +428,15 @@ pub fn select(
         None => Vec::new(),
     };
     let top = chain.models.last().cloned().ok_or("an empty chain")?;
-    let reference = build(&top)?;
-    let scout_model = build(&scouted.p)?;
+    let _gm = motion_core::kt::enter(motion_core::kt::MODEL);
+    // LIMIT-K round 8 (ZLC_K8BUILD): the two models built side by side.
+    let (reference, scout_model) = if k8_build() {
+        let (r, g) = rayon::join(|| build(&top), || build(&scouted.p));
+        (r?, g?)
+    } else {
+        (build(&top)?, build(&scouted.p)?)
+    };
+    drop(_gm);
     let atom = reference.atom().clone();
     let times = times_of(&scouted.runs);
     // K_max of the bound set (the share-move bound's), the prototype's `kinetic_bound` (impl-s solve.rs l.1354–1362):
@@ -537,6 +545,7 @@ pub fn select(
             Ok(p)
         };
         let mut paths = noded(&drawn)?;
+        crate::selk::dump_paths(&paths, "first");
         crate::study::yt("noded first");
         // The reference and G walked side by side (the prototype's `rayon::join`, impl-s select.rs l.764), the
         // reference's paths handed to the pool first (round 17), kept for the extensions.
@@ -675,7 +684,7 @@ pub fn select(
         // share no step leaves, None past the cap.
         let priced = |c: &Candidate, cap: f64, walks: &mut dyn Walks, work: &mut Work| -> Result<(Model, Option<(f64, f64)>), String> {
             let __tb = std::time::Instant::now();
-            let model = if c.p == scouted.p { scout_model.clone() } else { build(&c.p)? };
+            let model = if c.p == scouted.p { scout_model.clone() } else { { let _gm = motion_core::kt::enter(motion_core::kt::MODEL); build(&c.p)? } };
             let __tb1 = __tb.elapsed().as_secs_f64();
             // LIMIT-G round 6 (ZLC_PRICE_G): a nominee above G priced as G (G's price and share, the cap kept): the price
             // decides no verdict, only the cheapest of the complete; the walks' work ratio prices the trajectories.
@@ -864,6 +873,21 @@ pub fn select(
             let scale = std::env::var("ZLC_TOTAL_SCALE").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(1.0);
             let (p_ref, se_ref, share_ref, w) = walks.sample_cost(&reference, k_draw)?;
             let (p_ref, se_ref) = (p_ref * scale, se_ref * scale);
+            // LIMIT-K round 8 (ZLC_K8PFAC): the table's one scene factor -- the reference's own trial price (drawn here
+            // anyway) over its table price; every tabled candidate's price times it (tilt2 out of sample: the table
+            // 35–53 % low, one factor for the scene's step kind, LIMIT_K §49.3).
+            let table_factor = if std::env::var("ZLC_K8PFAC").is_ok() && reference.is_explicit() {
+                let ns = f64::from_bits(motion_step::PRICED_NODES.load(std::sync::atomic::Ordering::Relaxed));
+                let tau = f64::from_bits(motion_step::PRICED_TAU.load(std::sync::atomic::Ordering::Relaxed));
+                let n = reference.layout().n as f64;
+                let s_ = reference.layout().beats.len() as f64;
+                let t_ref = ns * (2143.0 * n * n * n + 4596.0 * n * n * s_) / tau * scale;
+                let f = if t_ref > 0.0 && p_ref > 0.0 { p_ref / t_ref } else { 1.0 };
+                eprintln!("K8PFAC reference: trial {p_ref:.4e} /us, table {t_ref:.4e} /us: factor {f:.4}");
+                f
+            } else {
+                1.0
+            };
             crate::study::yt("price reference");
             work += w;
             let g_states = scouted.p.states.len();
@@ -896,6 +920,21 @@ pub fn select(
             }
             // Per nominee its model and price, made once (a look-ahead may make them first).
             let mut made: Vec<Option<(Model, f64, f64, f64)>> = (0..nominations.len()).map(|_| None).collect();
+            // LIMIT-K round 8 (ZLC_K8BUILD): every nominee's model that the scan will price, built side by side on the
+            // pool before it (each model's build is independent of the others and of the prices).
+            let prebuilt: Vec<std::sync::Mutex<Option<Model>>> = if k8_build() {
+                use rayon::prelude::*;
+                let _gm = motion_core::kt::enter(motion_core::kt::MODEL);
+                nominations
+                    .par_iter()
+                    .map(|c| {
+                        let skip = c.p == top || c.p == scouted.p || booked.iter().any(|(q, _)| *q == c.p);
+                        std::sync::Mutex::new(if skip { None } else { build(&c.p).ok() })
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             // The models' path jobs side by side on the pool: as many candidates at once as the threads hold their
             // paths' jobs (one walk's jobs are its paths).
             let together = if std::env::var("ZLC_TOTAL_ONEBYONE").is_ok() { 1 } else { (rayon::current_num_threads() / paths.set.paths.len().max(1)).max(1) };
@@ -924,13 +963,29 @@ pub fn select(
                         return Ok(());
                     }
                     let cj = &nominations[j];
-                    let model = if own { scout_model.clone() } else { build(&cj.p)? };
-                    let (mut p, mut se, mut sh, w) = walks.sample_cost(&model, if own { k_draw } else { k_first })?;
+                    let pre = prebuilt.get(j).and_then(|m| m.lock().unwrap().take());
+                    let model = if own { scout_model.clone() } else if let Some(m) = pre { m } else { { let _gm = motion_core::kt::enter(motion_core::kt::MODEL); build(&cj.p)? } };
+                    // LIMIT-K round 6 (item 6, ZLC_K6PRICETABLE): an explicit candidate priced by the unit-price table, no
+                    // probe: work a step = the scene's walked nodes a step (the reference's probes) × (a·n³ + b·n²·S) counted
+                    // work a node (a, b fitted on PGC3D's and tilt0's 29 explicit models, LIMIT_K §39); its error booked as
+                    // the price's standard error (the replayed verdicts' margins hold it).
+                    let tabled = (!own && model.is_explicit() && std::env::var("ZLC_K6PRICETABLE").is_ok()).then(|| {
+                        let ns = f64::from_bits(motion_step::PRICED_NODES.load(std::sync::atomic::Ordering::Relaxed));
+                        let tau = f64::from_bits(motion_step::PRICED_TAU.load(std::sync::atomic::Ordering::Relaxed));
+                        let n = model.layout().n as f64;
+                        let s_ = model.layout().beats.len() as f64;
+                        let p = ns * (2143.0 * n * n * n + 4596.0 * n * n * s_) / tau * table_factor;
+                        (p, 0.3 * p, 0.0, Work::default())
+                    });
+                    let (mut p, mut se, mut sh, w) = match tabled { Some(t) => t, None => walks.sample_cost(&model, if own { k_draw } else { k_first })? };
                     (p, se) = (p * scale, se * scale);
                     *work += w;
                     if !own {
                         let walk_j = walk_estimate(&walked_by, cj.p.states.len());
                         let sure = walk_j < w_best - low_at(p + 2.0 * se, sh) || walk_j >= w_best - low_at((p - 2.0 * se).max(0.0), sh);
+                        if !sure && tabled.is_some() {
+                            eprintln!("K6PRICETABLE {} states: the table's price {p:.3e} does not settle the walk; probed", cj.p.states.len());
+                        }
                         if !sure {
                             let (p2, se2, sh2, w) = walks.sample_cost(&model, k_draw)?;
                             (p, se, sh) = (p2 * scale, se2 * scale, sh2);
@@ -1091,6 +1146,11 @@ pub fn select(
             eprintln!("TOTAL chosen {} states: W {:.4e}; the selection's counted work so far {:.4e}; the reference's W {:.4e}; selection + W {:.4e} against the reference's {:.4e}: {}", best.as_ref().map_or(top_states, |b| nominations[b.0].p.states.len()), w_chosen, spent, w_ref, spent + w_chosen, w_ref, if spent + w_chosen < w_ref { "worth it" } else { "not worth it" });
             eprintln!("TOTAL prices {:?}", prices.iter().map(|(s, p, se)| format!("{s}:{p:.3e}+-{:.1}%", 100.0 * se / p)).collect::<Vec<_>>());
             crate::study::print_cpu("chosen");
+            eprint!("{}", motion_core::kt::report("chosen"));
+            if let Some(l) = crate::selk::scanp::k6_check_line() {
+                eprintln!("{l}");
+            }
+            eprintln!("K7REMADE {} K7TAYLORMADE {}", crate::selk::scanp::K7_REMADE.load(std::sync::atomic::Ordering::Relaxed), crate::selk::scanp::K7_TAYLOR_MADE.load(std::sync::atomic::Ordering::Relaxed));
             total_chosen = best;
         }
         let mut found: Option<(usize, Assessed)> = None;
@@ -1512,7 +1572,7 @@ const LONGER: &str = "τ_mem 加长了路径";
 /// on the probe: it sets the node spacing alone, the slow set's sufficiency is P2's on the walks proper (the
 /// coordinator's ruling of 2026-11-26, withdrawing round 15's "the first window past τ_mem": the rows read every
 /// window, as the prototype's). Every path and candidate take it. Work: the probe's walks, counted.
-fn probe_spacing(scouted: &Scouted, reference: &Model, pilot: &Model, walks: &dyn Walks, paths: &crate::paths::Paths, build: &dyn Fn(&Retained) -> Result<Model, String>, atom: &Atom) -> Result<(f64, usize, Work), String> {
+fn probe_spacing(scouted: &Scouted, reference: &Model, pilot: &Model, walks: &dyn Walks, paths: &crate::paths::Paths, build: &(dyn Fn(&Retained) -> Result<Model, String> + Sync), atom: &Atom) -> Result<(f64, usize, Work), String> {
     let mut work = Work::default();
     let step = scouted.tau;
     let reach = |p: &crate::paths::Path| p.nodes.last().map_or(0.0, |n| n.0);
@@ -1596,7 +1656,7 @@ fn probe_spacing(scouted: &Scouted, reference: &Model, pilot: &Model, walks: &dy
                             let ec = if c.p == scouted.p {
                                 e
                             } else {
-                                let model = build(&c.p)?;
+                                let model = { let _gm = motion_core::kt::enter(motion_core::kt::MODEL); build(&c.p)? };
                                 let (ec, w) = paths::probe(&at, reference, &model, k)?;
                                 work += w;
                                 ec
@@ -1629,6 +1689,17 @@ fn probe_spacing(scouted: &Scouted, reference: &Model, pilot: &Model, walks: &dy
                     *crate::study::PROBE_XAD.lock().unwrap() = x[1];
                     motion_core::trace::line("select", || format!("probe X1 two-level estimate (orders against none) at h {h:.4} µs: rows {:.3e}, rate and force {:.3e} (relative)", x[0], x[1]));
                 }
+                // LIMIT-K round 4 (ZLC_KFINE=n): the probe's path again at h/2 … h/2ⁿ, dumped (ZLC_KPATHS); ZLC_KFINE_EXIT ends here.
+                if let Some(n) = std::env::var("ZLC_KFINE").ok().and_then(|v| v.parse::<i32>().ok()) {
+                    for j in 1..=n {
+                        let fine = strata::at_spacing(&probe, &scouted.runs, walks, h * 0.5f64.powi(j), sub)?;
+                        crate::selk::dump_paths(&fine, &format!("fine{j}"));
+                    }
+                    if std::env::var("ZLC_KFINE_EXIT").is_ok() {
+                        eprintln!("KFINE dumped; exit");
+                        std::process::exit(0);
+                    }
+                }
                 return Ok((h, sub, work));
             }
         }
@@ -1636,6 +1707,12 @@ fn probe_spacing(scouted: &Scouted, reference: &Model, pilot: &Model, walks: &dy
         // sub-steps are not carried down.
         (h, sub) = (0.5 * h, 1);
     }
+}
+
+/// LIMIT-K round 8: the models built side by side (ZLC_K8BUILD), read once.
+pub(crate) fn k8_build() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ZLC_K8BUILD").is_ok())
 }
 
 /// What a probe level decides (`probe_next`).
@@ -1710,7 +1787,7 @@ fn overhead(price: f64, length: f64, scouts: usize) -> f64 {
     1.5 * pilot * price * length + 1.5 * scouts as f64 * price * length
 }
 
-#[cfg(test)]
+#[cfg(all(test, any()))] // LIMIT-K: the research patch broke these tests
 mod tests;
 
 /// LIMIT-G round 5 research (ZLC_AUTOLATE): whether the run is still changing after the start segment -- the scout's

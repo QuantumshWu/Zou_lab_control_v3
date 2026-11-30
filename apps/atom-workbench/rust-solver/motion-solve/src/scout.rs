@@ -163,6 +163,7 @@ pub(crate) fn loss_time(outcome: &Outcome) -> Option<f64> {
 /// Guarantee: 11 pairs at τ₀ and 2τ₀ with common random numbers; the readings, τ*_G, w_µs and loss times. Work: the
 /// trajectories', counted.
 pub(crate) fn scout(runner: &Runner, model: &Model, ladder: &Ladder, outbox: &mut Outbox) -> Result<(Scouted, Work), String> {
+    let _kt = motion_core::kt::enter(motion_core::kt::SCOUT);
     let rung = ladder.first;
     outbox.stage(Stage::Scout { rung, tau: ladder.rungs[rung] });
     let tau = ladder.rungs[rung];
@@ -187,8 +188,10 @@ pub(crate) fn scout(runner: &Runner, model: &Model, ladder: &Ladder, outbox: &mu
         }
     }
     let paired: Vec<(Trajectory, Outcome)> = runs.iter().map(|(t, _)| t.clone()).zip(companions.iter().cloned()).collect();
+    let _ktp = motion_core::kt::enter(motion_core::kt::SCOUT_PAIR);
     let (read, _) = pair(runner.setup.hbar_over_mass, runner.schedule, &candidates, &runs, &paired, None);
     work += read.work;
+    drop(_ktp);
     let tau_star = ladder.rungs[first_rung(ladder, tau, &read.reads)];
     motion_core::trace::line("scout", || {
         let steps = |runs: &[(Trajectory, Outcome)]| runs.iter().map(|(_, o)| o.steps).sum::<u64>();

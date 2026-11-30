@@ -119,6 +119,20 @@ struct Walker {
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k: usize, whole: bool, can_grow: bool, base: usize, from: usize, mut begin: Begin, landing: &[usize], bridge: Option<(usize, bool)>, width: &super::Width) -> Result<Scanned, String> {
+    // LIMIT-K round 4 (ZLC_KPROTO): the reference's scan on the prototype's nodes (selk::scanp; None: not handled).
+    if crate::selk::scanp::wanted_cand(reference, whole, bridge.is_some(), &begin) {
+        if let Some(r) = crate::selk::scanp::scan_cand(paths, path, model, k, can_grow, base, from, &mut begin, landing) {
+            return r;
+        }
+    }
+    if crate::selk::scanp::wanted(reference, whole, bridge.is_some(), &begin) {
+        if let Some(r) = crate::selk::scanp::scan_ref(paths, path, model, k, can_grow, base, from, &mut begin, landing) {
+            return r;
+        }
+    }
+    use motion_core::kt;
+    let kb = if reference { kt::P_BASE } else { kt::C_BASE };
+    let _gk = kt::enter(kb + kt::OTHER);
     let nodes = &path.nodes;
     let path_end = nodes.len().checked_sub(1).ok_or("a path without nodes")?;
     // The scan's last node: the path's, or the one before a node that failed its check while P can grow.
@@ -395,7 +409,11 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
                             let made = (|| -> Result<(Point, Work), String> {
                                 crate::study::set_big(reference);
                                 let __t = crate::study::T::new();
+                                let kb = if reference { motion_core::kt::P_BASE } else { motion_core::kt::C_BASE };
+                                let _gp = motion_core::kt::enter(kb + motion_core::kt::POINT);
                                 let node = model.point_node(r, kappa, t, super::site::READ)?;
+                                drop(_gp);
+                                let _gr = motion_core::kt::enter(kb + motion_core::kt::RATES);
                                 let mut work = node.work();
                                 __t.add("F1 point node", work.0);
                                 let __t = crate::study::T::new();
@@ -434,8 +452,10 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
                     let job = move || {
                         crate::study::set_big(reference);
                         let __t = crate::study::T::new();
+                        let _gs = motion_core::kt::enter(if reference { motion_core::kt::P_BASE } else { motion_core::kt::C_BASE } + motion_core::kt::SITE);
                         let made = Site::make(&at.0, lo.as_ref().map(|p| &p.1), &at.1, hi.as_ref().map(|p| &p.1), making_ref, k, whole, dual, can_grow);
                         if let Ok((_, w)) = &made { __t.add("=Site::make total", w.0); }
+                        drop(_gs);
                         *stage_b[i].lock().expect("a Site's slot") = Some(made);
                     };
                     if inline { job() } else { scope.spawn(move |_| job()) }
@@ -456,6 +476,10 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
                     };
                     out.separated.insert(i, s.slow());
                     out.slow_k.insert(i, if let Kind::Slow(sl) = &s.kind { Some(sl.p().len()) } else { None });
+                    // LIMIT-K round 5 (ZLC_KDIMS): a candidate's node shape, once a scan.
+                    if !reference && i == from && std::env::var("ZLC_KDIMS").is_ok() {
+                        eprintln!("KDIMS candidate {} states node {i}: sector d {} kind {} n {}", model.retained().states.len(), s.sector.dimension, match &s.kind { Kind::Slow(sl) => format!("slow s {}", sl.p().len()), Kind::Whole(_) => "whole".into() }, s.lab.decay.rows);
+                    }
                     if !whole {
                         out.checked.insert(i, s.separated());
                     }
@@ -496,6 +520,7 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
             }
             if !progressed && walkers.is_none() && made <= last && !stopped && !sites.contains_key(&made.saturating_sub(1)) {
                 // Nothing made yet to start from: help the pool, then look again.
+                let _gw = kt::enter(kb + kt::WAIT);
                 let __t = std::time::Instant::now();
                 let __y = rayon::yield_now();
                 let __dt = __t.elapsed().as_secs_f64();
@@ -529,7 +554,7 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
                                 out.start = i;
                                 t_start = nodes[i].0;
                                 walkers = Some(ws);
-                                arrive_all(&mut out, &sites, walkers.as_mut().expect("set"), paths, model, t_start, landing, &mut work)?;
+                                { let _ga = kt::enter(kb + kt::READ); arrive_all(&mut out, &sites, walkers.as_mut().expect("set"), paths, model, t_start, landing, &mut work)?; }
                             }
                             None if stopped => {
                                 out.work = work;
@@ -574,7 +599,7 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
                             ws.push(Walker { at: i, x, done: false, round: 0.0, prev: None });
                         }
                         walkers = Some(ws);
-                        arrive_all(&mut out, &sites, walkers.as_mut().expect("set"), paths, model, t_start, landing, &mut work)?;
+                        { let _ga = kt::enter(kb + kt::READ); arrive_all(&mut out, &sites, walkers.as_mut().expect("set"), paths, model, t_start, landing, &mut work)?; }
                     }
                 }
             }
@@ -610,13 +635,13 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
                         ws[v].at = next;
                         ws[v].x = x;
                         ws[v].round = round;
-                        let __w = arrive(&mut out, &sites, v, next, &ws[v].x, ws[v].round, paths, model, t_start, landing)?;
+                        let __w = { let _ga = kt::enter(kb + kt::READ); arrive(&mut out, &sites, v, next, &ws[v].x, ws[v].round, paths, model, t_start, landing)? };
                         work += __w;
                         continue;
                     }
                     crate::study::set_big(reference);
                     let __t = crate::study::T::new();
-                    let (x, round, w) = advance(&sites, &mut out, v, ws[v].at, next, &ws[v].x, base)?;
+                    let (x, round, w) = { let _gv = kt::enter(kb + kt::ADV); advance(&sites, &mut out, v, ws[v].at, next, &ws[v].x, base)? };
                     work += w;
                     __t.add(["adv V(maps)", "adv A", "adv N", "adv V2", "adv V4", "adv VF"][v], w.0);
                     ws[v].prev = Some(Station { at: ws[v].at, x: ws[v].x.clone(), round: ws[v].round });
@@ -631,7 +656,7 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
                     }
                     crate::study::set_big(reference);
                     let __t = crate::study::T::new();
-                    let __w = arrive(&mut out, &sites, v, next, &ws[v].x, ws[v].round, paths, model, t_start, landing)?;
+                    let __w = { let _ga = kt::enter(kb + kt::READ); arrive(&mut out, &sites, v, next, &ws[v].x, ws[v].round, paths, model, t_start, landing)? };
                     work += __w;
                     __t.add(["=arrive V", "arrive A", "arrive N", "arrive V2", "arrive V4", "arrive VF"][v], __w.0);
                 }
@@ -652,6 +677,7 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
             }
             if !progressed && !stopped && made <= last {
                 // Waiting for the next Site: help the pool, then look again.
+                let _gw = kt::enter(kb + kt::WAIT);
                 let __t = std::time::Instant::now();
                 let __y = rayon::yield_now();
                 let __dt = __t.elapsed().as_secs_f64();

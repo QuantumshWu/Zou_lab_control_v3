@@ -109,10 +109,12 @@ impl Walks for Replays<'_> {
     }
 
     fn first_rung_cost(&mut self, candidate: &Model, cap: f64) -> Result<Price, String> {
+        let _g = motion_core::kt::enter(motion_core::kt::PRICE);
         self.price(candidate, cap)
     }
 
     fn sample_cost(&mut self, candidate: &Model, k: usize) -> Result<(f64, f64, f64, Work), String> {
+        let _g = motion_core::kt::enter(motion_core::kt::PRICE);
         self.sample_price(candidate, k)
     }
 }
@@ -146,14 +148,36 @@ impl Replays<'_> {
             }
             picks.push(j);
         }
-        let priced: Vec<Option<Probe>> = picks
+        let t_p = std::time::Instant::now();
+        let priced_n: Vec<(Option<Probe>, u64)> = picks
             .par_iter()
             .map(|&i| {
+                let _gk = motion_core::kt::enter(motion_core::kt::PRICE);
                 let (trajectory, state, _) = &states[i];
-                let from = if own { state.clone() } else { onto(candidate, state)? };
-                probe_step(candidate, &from, tau, self.runner.seed, *trajectory, self.runner.lattice, f64::INFINITY).ok()
+                let Some(from) = (if own { Some(state.clone()) } else { onto(candidate, state) }) else { return (None, 0) };
+                let p = probe_step(candidate, &from, tau, self.runner.seed, *trajectory, self.runner.lattice, f64::INFINITY).ok();
+                (p, motion_step::PROBE_NODES.with(|c| c.get()))
             })
             .collect();
+        let priced: Vec<Option<Probe>> = priced_n.iter().map(|(p, _)| p.clone()).collect();
+        if candidate.is_explicit() {
+            // The scene's nodes a step: an explicit model's (G, not explicit, walks one node a step).
+            let nodes: Vec<f64> = priced_n.iter().filter(|(p, _)| p.is_some()).map(|(_, k)| *k as f64).collect();
+            let mean = nodes.iter().sum::<f64>() / nodes.len().max(1) as f64;
+            motion_step::PRICED_NODES.store(mean.to_bits(), std::sync::atomic::Ordering::Relaxed);
+            motion_step::PRICED_TAU.store(tau.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        }
+        if std::env::var("ZLC_K6PRICEFEAT").is_ok() {
+            // LIMIT-K round 6 (item 6): the candidate's structure beside its probes' work and walked nodes.
+            let lay = candidate.layout();
+            let n = lay.n;
+            let excited = candidate.retained().states.iter().filter(|&&st| st >= motion_atom::GROUND).count();
+            let slotted = lay.decay_pairs.iter().filter(|p| p.slot.is_some()).count();
+            let works: Vec<f64> = priced.iter().filter_map(|p| match p { Some(Probe::Priced { work, .. }) => Some(work.0), _ => None }).collect();
+            let nodes: Vec<f64> = priced_n.iter().filter(|(p, _)| p.is_some()).map(|(_, k)| *k as f64).collect();
+            let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len().max(1) as f64;
+            eprintln!("K6PRICEFEAT n {n} excited {excited} slots {} jump_len {} decay_pairs {} slotted_pairs {slotted} clears {} n_q {} blocks {} explicit {} | draws {} work/step {:.4e} nodes/step {:.2} work/node {:.4e} tau {tau} | {:.3} s", lay.beats.len(), lay.jump_len, lay.decay_pairs.len(), lay.clears.len(), lay.n_q, candidate.structure().blocks.len(), candidate.is_explicit(), works.len(), mean(&works), mean(&nodes), mean(&works) / mean(&nodes).max(1e-300), t_p.elapsed().as_secs_f64());
+        }
         let (mut xs, mut refused, mut work) = (Vec::with_capacity(k), 0usize, Work::default());
         for p in &priced {
             match p {
@@ -215,6 +239,7 @@ impl Replays<'_> {
             let priced: Vec<Option<Probe>> = part
                 .par_iter()
                 .map(|(trajectory, state, weight)| {
+                    let _gk = motion_core::kt::enter(motion_core::kt::PRICE);
                     let from = if own { state.clone() } else { onto(candidate, state)? };
                     probe_step(candidate, &from, tau, self.runner.seed, *trajectory, self.runner.lattice, cap * weight).ok()
                 })

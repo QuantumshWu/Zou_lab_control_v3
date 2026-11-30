@@ -331,6 +331,7 @@ impl Step {
     /// state is the step's end, or the lost jump's moment, or unchanged when unresolved. Work: the parts' counted work.
     pub(crate) fn attempt(&self, ctx: &Context, state: &mut State, brownian: &mut Brownian, stops: &[f64]) -> Result<Stepped, StepError> {
         let _pstep = crate::prof::section(crate::prof::Id::Step);
+        let _kt = motion_core::kt::enter(motion_core::kt::STEP_ATTEMPT);
         let (tau, model, hm) = (self.tau, ctx.model, ctx.hbar_over_mass);
         let (half, t0) = (0.5 * tau, state.t);
         let tm = t0 + half;
@@ -933,5 +934,6 @@ struct Known {
 /// A model node, timed under the `prof` feature.
 fn node_at(model: &Model, r: &Vec3, kappa: &Vec3, t: f64, making: Making) -> Result<NodeRef, String> {
     let _p = crate::prof::section(crate::prof::Id::Node);
+    let _kt = motion_core::kt::enter(motion_core::kt::STEP_NODE);
     model.node(*r, *kappa, t, making)
 }

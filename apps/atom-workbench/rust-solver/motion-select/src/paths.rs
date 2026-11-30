@@ -28,17 +28,17 @@
 //! a₁ = |A_A − A_N|, booked e_ad·max(1, q̂/(1 − q̂)); e_fibre §10. Each per window, the paths' weighted mean; A's
 //! statistics from between paths.
 
-mod cell;
-mod hand;
-mod lab;
+pub(crate) mod cell;
+pub(crate) mod hand;
+pub(crate) mod lab;
 mod landed;
 mod parts;
-mod read;
-mod record;
-mod scan;
+pub(crate) mod read;
+pub(crate) mod record;
+pub(crate) mod scan;
 pub(crate) mod site;
-mod slow_set;
-mod start;
+pub(crate) mod slow_set;
+pub(crate) mod start;
 
 pub(crate) use site::ground_pairs;
 
@@ -293,6 +293,7 @@ pub(crate) fn probe_cut(path: &Path, reference: &Model) -> Result<(usize, Work),
 /// two models' walks, counted.
 pub(crate) fn probe(paths: &Paths, reference: &Model, pilot: &Model, k: usize) -> Result<(ProbeErrors, Work), String> {
     let path = paths.set.paths.first().ok_or("a probe without its path")?;
+    crate::selk::dump_paths(paths, "probe");
     let ((r, w1), (c, w2)) = if std::env::var("ZLC_YJOIN").is_ok() {
         let (a, b) = rayon::join(|| run_fixed(paths, path, reference, true, k), || run_fixed(paths, path, pilot, false, k));
         (a?, b?)
@@ -366,7 +367,11 @@ pub(crate) fn probe(paths: &Paths, reference: &Model, pilot: &Model, k: usize) -
 /// scale (the rate's to its own), as `probe` reads e_nodes[1]; and the rows' likewise.
 pub(crate) fn probe_orders(paths: &Paths, reference: &Model, pilot: &Model, k: usize) -> Result<([f64; 2], Work), String> {
     let path = paths.set.paths.first().ok_or("a probe without its path")?;
+    crate::selk::dump_paths(paths, "porders");
     crate::study::FORCE_ORDERS.store(true, std::sync::atomic::Ordering::Relaxed);
+    if crate::study::xsame() {
+        crate::study::FORCE_KAF.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     let yjoin = std::env::var("ZLC_YJOIN").is_ok();
     let pair = || -> Result<_, String> {
         if yjoin {
@@ -378,6 +383,7 @@ pub(crate) fn probe_orders(paths: &Paths, reference: &Model, pilot: &Model, k: u
     };
     let solved = pair();
     crate::study::FORCE_ORDERS.store(false, std::sync::atomic::Ordering::Relaxed);
+    crate::study::FORCE_KAF.store(false, std::sync::atomic::Ordering::Relaxed);
     let ((r, w1), (c, w2)) = solved?;
     crate::study::FORCE_FROZEN.store(true, std::sync::atomic::Ordering::Relaxed);
     let frozen = pair();
@@ -411,7 +417,7 @@ fn window_round(reads: &[&[(usize, Read)]], w: (f64, f64)) -> f64 {
 }
 
 /// The landing nodes marked before the scan (§12): per window the node nearest its drawn time and the next one.
-fn marked(paths: &Paths, path: &Path) -> Vec<usize> {
+pub(crate) fn marked(paths: &Paths, path: &Path) -> Vec<usize> {
     let mut out = Vec::new();
     if crate::study::noland() {
         return out;
@@ -849,7 +855,15 @@ fn finish(paths: &Paths, path: &Path, model: &Model, pw: &mut PathWalk) -> Resul
         Some(kept) => kept.clone(),
         None => {
             let records: Vec<&Record> = pw.s.records.iter().map(|(_, r)| r).collect();
-            let (made, w) = record::sweep(&records, &pw.s.maps, model.scene().hbar_over_mass())?;
+            // LIMIT-K round 4 (ZLC_KREFNOJLIN): the reference's sweep without J_lin (its maps and sources let go), the
+            // prototype's reference records' reading made on the product's own scan.
+            let bare: Vec<Record> = if std::env::var("ZLC_KREFNOJLIN").is_ok() && model.retained().states.len() == motion_atom::STATES {
+                records.iter().map(|r| Record { u_in: None, u_out: None, hand: None, force: Default::default(), source: Default::default(), ..(*r).clone() }).collect()
+            } else {
+                Vec::new()
+            };
+            let records: Vec<&Record> = if bare.is_empty() { records } else { bare.iter().collect() };
+            let (made, w) = { let _gk = motion_core::kt::enter(motion_core::kt::SWEEP); record::sweep(&records, &pw.s.maps, model.scene().hbar_over_mass())? };
             work += w;
             let made = std::sync::Arc::new(made);
             pw.sweep = Some(made.clone());
@@ -1369,3 +1383,10 @@ pub(crate) fn decay_rates(model: &Model, t: f64, r: Vec3, kappa: Vec3) -> Vec<f6
 
 #[cfg(test)]
 mod tests;
+
+/// LIMIT-K research: the slow set's size by the cut at one node (the walk's own rule at its first node).
+pub(crate) fn study_cut(node: &Node, making: &site::Making<'_>) -> Option<usize> {
+    let (sector, _) = node_sector(node, making).ok()?;
+    let c = CutInputs::of_places(sector.pairs(), &sector.mu, &sector.ground_like);
+    cut(&c.moduli, c.floor, c.gap, 0)
+}

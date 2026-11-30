@@ -178,6 +178,7 @@ fn walked_loss(accounts: &Accounts, t: f64) -> f64 {
 /// The candidate m's model errors per output and its looks (spec §2–§3). `of_g` none when m is G itself (its own
 /// terms then are read from it). Work: none counted (the conversions' are negligible).
 pub(crate) fn errors(accounts: &Accounts, m: usize, times: &[f64], of_g: &OfG) -> (Vec<ModelErrors>, Vec<Look>) {
+    let _gk = motion_core::kt::enter(motion_core::kt::ERRORS);
     let (tail, _) = normal_tail(CONFIDENCE);
     let Some(paths) = accounts.paths.as_ref() else { return (Vec::new(), Vec::new()) };
     let acc = &accounts.models[m];
@@ -226,11 +227,17 @@ pub(crate) fn errors(accounts: &Accounts, m: usize, times: &[f64], of_g: &OfG) -
         }
     }
     crate::study::yt("errors rows");
-    let (loss, dl, _) = convert::loss(accounts, m, times);
-    crate::study::yt("errors loss");
-    let (temp, dt, _) = convert::temperature(accounts, m, times);
-    crate::study::yt("errors temperature");
-    let (motion, _) = convert::motion(accounts, m, times);
+    // LIMIT-K round 8 (ZLC_K8JACK): the loss, the temperature and the motion conversions are independent -- side by side.
+    let ((loss, dl, _), ((temp, dt, _), (motion, _))) = if convert::k8_jack() {
+        rayon::join(|| convert::loss(accounts, m, times), || rayon::join(|| convert::temperature(accounts, m, times), || convert::motion(accounts, m, times)))
+    } else {
+        let l = convert::loss(accounts, m, times);
+        crate::study::yt("errors loss");
+        let t = convert::temperature(accounts, m, times);
+        crate::study::yt("errors temperature");
+        let mo = convert::motion(accounts, m, times);
+        ((l), ((t), (mo)))
+    };
     crate::study::yt("errors motion");
     let t_ref = walked_temperature(accounts, times);
     crate::study::yt("errors walked T");

@@ -33,4 +33,4 @@ pub use reference::{stable, Stability};
 pub use step::{Refused, Step};
 #[cfg(feature = "prof")]
 pub use prof::take as prof_take;
-pub use trajectory::{probe_step, Checkpoint, Probe, Fate, Outcome, Reading, Reads, State, Trajectory, Window};
+pub use trajectory::{probe_step, PRICED_NODES, PRICED_TAU, PROBE_NODES, Checkpoint, Probe, Fate, Outcome, Reading, Reads, State, Trajectory, Window};

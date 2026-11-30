@@ -1,4 +1,4 @@
-# What the motion solver's research scripts share (motion_cargo.ps1, motion_measure.ps1, motion_baseline.ps1):
+﻿# What the motion solver's research scripts share (motion_cargo.ps1, motion_measure.ps1, motion_baseline.ps1):
 # the machine's local settings, the toolchain's environment for the rust-solver workspace of any worktree, and the
 # timing lock. Dot-sourced by the scripts beside it.
 #
@@ -73,6 +73,7 @@ function Restore-ZlcMotionEnv($saved) { foreach ($n in $ZlcMotionEnvNames) { [En
 # The timing lock (a directory: creating it is atomic), held around every build and every timed run so that two
 # heavy jobs never share the machine. A lock older than $ZlcMotionLockStaleMinutes is stale: removed, and said so.
 function Enter-ZlcTimingLock([string]$What) {
+    if ($env:ZLC_KNOLOCK) { return }  # LIMIT-K research: the caller (k_hold.ps1) holds the lock
     $owner = Join-Path $ZlcMotionTimingLock 'owner.txt'
     $said = $false
     while ($true) {
@@ -96,7 +97,7 @@ function Enter-ZlcTimingLock([string]$What) {
         }
     }
 }
-function Exit-ZlcTimingLock { Remove-Item -LiteralPath $ZlcMotionTimingLock -Recurse -Force -ErrorAction SilentlyContinue }
+function Exit-ZlcTimingLock { if ($env:ZLC_KNOLOCK) { return }; Remove-Item -LiteralPath $ZlcMotionTimingLock -Recurse -Force -ErrorAction SilentlyContinue }
 
 # The job object type: a memory cap and kill-on-close for a process the scripts start (ZlcJob::Cap).
 function Initialize-ZlcJob {

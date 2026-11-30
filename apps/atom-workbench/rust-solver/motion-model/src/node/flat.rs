@@ -78,6 +78,38 @@ pub struct Probes {
 }
 
 /// The part of the lab-axis pair (a, b) in a symmetric tensor's six: xx, yy, zz, xy, xz, yz.
+thread_local! {
+    /// LIMIT-K round 6 (item 3): the selection reads D_loc,aa alone; on this thread the decay pass then sums the three
+    /// diagonal parts of the emission and the gradient only (the off-diagonal ones are left as they were).
+    static DIAG_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
+    /// LIMIT-K round 7 (item 5): the states whose probe sums the selection reads (its sector's block); empty: all.
+    static PROBE_ON: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// LIMIT-K round 7 (item 5): `f` with the decay pass summing the probes (force, emission, gradient) only on the places
+/// (a, b) with both states in `on` (the decay Γ itself on every place: the generator holds it).
+pub fn with_probe_states<R>(on: &[bool], f: impl FnOnce() -> R) -> R {
+    PROBE_ON.with(|c| {
+        let mut v = c.borrow_mut();
+        v.clear();
+        v.extend_from_slice(on);
+    });
+    let r = f();
+    PROBE_ON.with(|c| c.borrow_mut().clear());
+    r
+}
+
+/// LIMIT-K round 6 (item 3): `f` with the decay pass summing D_loc's diagonal parts alone on this thread.
+pub fn with_diag_probes<R>(f: impl FnOnce() -> R) -> R {
+    let before = DIAG_ONLY.with(|c| c.replace(true));
+    let r = f();
+    DIAG_ONLY.with(|c| c.set(before));
+    r
+}
+
 pub fn tensor_index(a: usize, b: usize) -> usize {
     match (a.min(b), a.max(b)) {
         (0, 0) => 0,
@@ -256,6 +288,10 @@ impl Node {
     /// The beat slots (borrowed from the layout), the rest beat first.
     pub fn beats(&self) -> &[Beat] {
         &self.layout.beats
+    }
+    /// LIMIT-K round 5 research: the layout (the decay pairs, the patterns) for the selection's composition at t.
+    pub fn layout_of(&self) -> &NodeLayout {
+        &self.layout
     }
     /// S, the slots.
     pub fn slots(&self) -> usize {
@@ -480,10 +516,14 @@ impl Node {
         let layout = self.layout.clone();
         let parts = if layout.patterns.is_empty() { Probing::NONE } else { self.probes_made };
         let probes = parts.any();
+        let diag = DIAG_ONLY.with(|c| c.get());
+        let nd = if diag { 3 } else { 6 };
         let mut count = 0usize;
         const END: u32 = u32::MAX;
         let mut rows = std::mem::take(&mut self.rows);
         let mut sums = std::mem::take(&mut self.probe_sums);
+        let on = PROBE_ON.with(|c| std::mem::take(&mut *c.borrow_mut()));
+        let masked = on.len() == n;
         if probes {
             sums.clear();
             sums.resize(self.decay.len(), [C64::ZERO; 15]);
@@ -521,7 +561,7 @@ impl Node {
                     let xy = x.conj() * y;
                     self.decay[at] += xy;
                     count += 1;
-                    if probes {
+                    if probes && (!masked || (on[al as usize] && on[ar as usize])) {
                         let gxc = [gx[0].conj(), gx[1].conj(), gx[2].conj()];
                         let cell = &mut sums[at];
                         if parts.force {
@@ -533,12 +573,19 @@ impl Node {
                             count += 6;
                         }
                         if parts.emission {
-                            for k in 0..6 {
+                            for k in 0..nd {
                                 cell[3 + k] += xy * emitted[k];
                             }
-                            count += 6;
+                            count += nd;
                         }
-                        if parts.gradient {
+                        if parts.gradient && diag {
+                            // The diagonal alone: (p_aa + p_aa)·¼, bit for bit the full branch's.
+                            for a in 0..3 {
+                                let p = gxc[a] * gy[a];
+                                cell[9 + a] += (p + p) * 0.25;
+                            }
+                            count += 6;
+                        } else if parts.gradient {
                             // ∂_aL†∂_bL once for each (a, b).
                             let p: [[C64; 3]; 3] = std::array::from_fn(|a| std::array::from_fn(|b| gxc[a] * gy[b]));
                             for (k, &(a, b)) in PAIRS.iter().enumerate() {
@@ -551,6 +598,7 @@ impl Node {
             }
         }
         self.rows = rows;
+        PROBE_ON.with(|c| *c.borrow_mut() = on);
         if probes {
             let slots = self.slots();
             let half_i = C64::new(0.0, 0.5);
@@ -562,12 +610,12 @@ impl Node {
                     }
                 }
                 if parts.emission {
-                    for k in 0..6 {
+                    for k in 0..nd {
                         self.probes.emission[k][at] = cell[3 + k];
                     }
                 }
                 if parts.gradient {
-                    for k in 0..6 {
+                    for k in 0..nd {
                         self.probes.gradient[k][at] = cell[9 + k];
                     }
                 }

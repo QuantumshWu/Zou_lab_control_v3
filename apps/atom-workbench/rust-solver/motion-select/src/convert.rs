@@ -85,13 +85,24 @@ fn walks<'a>(accounts: &'a Accounts, keep: &dyn Fn(usize) -> bool) -> Vec<Walk<'
 fn with_jackknife<const K: usize>(
     accounts: &Accounts,
     times: &[f64],
-    once: &dyn Fn(&dyn Fn(usize) -> bool) -> Vec<[f64; K]>,
+    once: &(dyn Fn(&(dyn Fn(usize) -> bool + Sync)) -> Vec<[f64; K]> + Sync),
 ) -> Vec<[(f64, f64); K]> {
-    let all = once(&|_| true);
     let g = groups(accounts);
     let group_of = |i: usize| accounts.paths.as_ref().map(|p| p.set.paths[i].group).unwrap_or(0);
-    let loo: Vec<Vec<[f64; K]>> =
-        if g.len() >= 2 { g.iter().map(|&out| once(&|i| group_of(i) != out)).collect() } else { Vec::new() };
+    // LIMIT-K round 8 (ZLC_K8JACK): the whole set and every group left out are independent conversions -- made side
+    // by side on the pool, each the same arithmetic as one by one (bitwise the same).
+    let (all, loo): (Vec<[f64; K]>, Vec<Vec<[f64; K]>>) = if k8_jack() {
+        use rayon::prelude::*;
+        let mut outs: Vec<Vec<[f64; K]>> = (0..=if g.len() >= 2 { g.len() } else { 0 })
+            .into_par_iter()
+            .map(|j| if j == 0 { once(&|_| true) } else { let out = g[j - 1]; once(&|i| group_of(i) != out) })
+            .collect();
+        let all = outs.remove(0);
+        (all, outs)
+    } else {
+        let all = once(&|_| true);
+        (all, if g.len() >= 2 { g.iter().map(|&out| once(&|i| group_of(i) != out)).collect() } else { Vec::new() })
+    };
     (0..times.len())
         .map(|k| {
             std::array::from_fn(|j| {
@@ -104,6 +115,12 @@ fn with_jackknife<const K: usize>(
             })
         })
         .collect()
+}
+
+/// LIMIT-K round 8: the jackknife's conversions side by side (ZLC_K8JACK), read once.
+pub(crate) fn k8_jack() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ZLC_K8JACK").is_ok())
 }
 
 /// The readings' time lattice: the walks' reading spacing, else the outputs'.
@@ -122,7 +139,7 @@ fn lattice(accounts: &Accounts, times: &[f64]) -> f64 {
 pub fn loss(accounts: &Accounts, candidate: usize, times: &[f64]) -> (Vec<(f64, f64)>, Vec<f64>, Work) {
     let length = accounts.paths.as_ref().map(|p| p.run).unwrap_or(0.0).max(times.iter().copied().fold(0.0, f64::max));
     let step = lattice(accounts, times);
-    let once = |keep: &dyn Fn(usize) -> bool| -> Vec<[f64; 2]> {
+    let once = |keep: &(dyn Fn(usize) -> bool + Sync)| -> Vec<[f64; 2]> {
         let w = walks(accounts, keep);
         let s = pool::samples(accounts, candidate, keep);
         let b = pool::bins(&s);
@@ -209,7 +226,7 @@ pub fn temperature(accounts: &Accounts, candidate: usize, times: &[f64]) -> (Vec
     if let Some(k) = response::active().then(|| response::kernel(times)).flatten() {
         return temperature_by_response(accounts, candidate, times, &k);
     }
-    let once = |keep: &dyn Fn(usize) -> bool| -> Vec<[f64; 2]> {
+    let once = |keep: &(dyn Fn(usize) -> bool + Sync)| -> Vec<[f64; 2]> {
         let w = walks(accounts, keep);
         let s = pool::samples(accounts, candidate, keep);
         let b = pool::bins(&s);
@@ -243,7 +260,7 @@ fn temperature_by_response(accounts: &Accounts, candidate: usize, times: &[f64],
         let bd = k.along(&|e| [0, 1, 2].map(|a| pool::at(b, e, &|x| x.bound[a])));
         (0..times.len()).map(|j| (k.total(set, &dp, j, 0.0), k.total(set, &bd, j, 0.0).abs())).collect()
     };
-    let once = |keep: &dyn Fn(usize) -> bool| -> Vec<[f64; 2]> {
+    let once = |keep: &(dyn Fn(usize) -> bool + Sync)| -> Vec<[f64; 2]> {
         let b = pool::bins(&pool::samples(accounts, candidate, keep));
         read(&b, 0).into_iter().map(|(dt, bound)| [dt.abs() + bound, dt]).collect()
     };
@@ -450,7 +467,7 @@ pub(crate) fn relaxation_of(accounts: &Accounts) -> [f64; 3] {
 /// The push's and the mean velocity's A per axis and output time (spec §2.4): [push x, y, z, velocity x, y, z], each
 /// (A, SE). Owner: "推力与速度的换算". Work: the regressions' (negligible, not counted).
 pub fn motion(accounts: &Accounts, candidate: usize, times: &[f64]) -> (Vec<[(f64, f64); 6]>, Work) {
-    let once = |keep: &dyn Fn(usize) -> bool| -> Vec<[f64; 6]> {
+    let once = |keep: &(dyn Fn(usize) -> bool + Sync)| -> Vec<[f64; 6]> {
         let w = walks(accounts, keep);
         let s = pool::samples(accounts, candidate, keep);
         relax::motion(&s, &w, times, accounts.hbar_over_mass)

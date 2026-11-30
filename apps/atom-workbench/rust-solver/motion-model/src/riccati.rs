@@ -38,7 +38,7 @@
 //! **K_f** (§8): `fast_noise` from (X, Y, Λ_F) in closed form (`14_step.md` §7 step 5), the fast coordinate's factor
 //! made once a fold (`fast_solve`), the smaller of the q- and the s-dimensional forms.
 
-mod iterate;
+pub mod iterate;
 mod kron;
 mod rates;
 mod sector;

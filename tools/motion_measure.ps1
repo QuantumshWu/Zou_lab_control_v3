@@ -29,7 +29,8 @@ param(
     [switch]$Record,
     [string]$Commit,
     [string]$Affinity,
-    [string]$Baselines
+    [string]$Baselines,
+    [string]$Exe
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'motion_common.ps1')
@@ -45,8 +46,9 @@ if (-not $Request) {
 $Request = (Resolve-Path -LiteralPath $Request).Path
 if (-not $TargetDir) { $TargetDir = Join-Path $workspace 'target' }
 
-# The test executable: built (under the lock) and found by cargo's own report of it.
+# The test executable: built (under the lock) and found by cargo's own report of it; -Exe (LIMIT_K round 6) runs a kept copy.
 $saved = Save-ZlcMotionEnv
+if ($Exe) { $source = $Exe } else {
 try {
     $cargo = Set-ZlcMotionCargoEnv $Worktree $TargetDir
     $arguments = @('test', '--manifest-path', (Join-Path $workspace 'Cargo.toml'), '--release', '--target', 'x86_64-pc-windows-msvc', '-p', 'motion-solve', '--lib', '--no-run', '--message-format=json')
@@ -67,6 +69,7 @@ try {
     if (-not $built) { throw 'cargo named no motion_solve test executable' }
     $source = $built.executable
 } finally { Restore-ZlcMotionEnv $saved }
+}
 
 $runDir = Join-Path $TargetDir 'measure'
 New-Item -ItemType Directory -Force -Path $runDir | Out-Null
