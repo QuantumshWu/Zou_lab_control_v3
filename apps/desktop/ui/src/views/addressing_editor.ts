@@ -12,7 +12,7 @@
 // its `addressing_editor` notice); this page draws what the notice states and
 // sends what the operator does -- it compiles and checks nothing.
 import {
-  CheckCombo, ComboBox, GroupBox, LaneView, PathEdit, Popup, Readout, Segmented, StatusStrip, TabWidget, command, element, form, frame,
+  CheckCombo, ComboBox, GroupBox, LaneView, Menu, PathEdit, Popup, Readout, Segmented, StatusStrip, TabWidget, command, element, form, frame,
   prompt, row, ruledList, setElided, setState, setText, setTitle, spinBox, statusDot, summary, switchButton, setChecked, timeText,
   type Lane, type SpinBox, type StatusWord, type Value, type Command as Button,
 } from "../fluent/index.js";
@@ -34,7 +34,7 @@ type Item = Gate | Block;
 type Span = { start_ns: number; end_ns: number; shape: string; scale: number; phase: number; item_path: number[] };
 type Compiled = { ok: boolean; issues: string[]; duration_ns: number; segments_used: number; segments_limit: number; peak_sum: number; peak_segment: number | null; resolution_ns: number };
 type Output = {
-  awg: number; label: string; tones?: Tone[]; rows?: Tone[]; segment_ticks: number; program: Item[]; compiled: Compiled | null;
+  awg: number; label: string; tones: Tone[]; segment_ticks: number; program: Item[]; compiled: Compiled | null;
   lanes: { tone: number; spans: Span[] }[]; amplitude_limit: number; armed: boolean; safe: boolean; trigger_input?: string;
 };
 type Board = { card_id: number | string | null; bus: number | null; opened: boolean; clock_mode: string; clock_mhz: number | null; tone_mode: string; temperature_c: number | null };
@@ -290,8 +290,8 @@ class AddressingEditorWindow implements View {
   private duplicate: Button = command("Duplicate", () => this.copy());
   private remove: Button = command("Remove", () => this.removeEntry(), { role: "destructive" });
   private timeUnits = new ComboBox(value => { this.timeUnitName = String(value); this.show(); });
-  private importCsvButton: Button = command("Import vendor CSV…", () => this.csvPopup.toggle(), { title: "Read a vendor CSV table into this output: its tones, a shape for each sequence, a gate for each" });
-  private exportCsvButton: Button = command("Export vendor CSV…", () => void this.exportCsv(), { title: "Write this output's compiled program as a vendor CSV table" });
+  /** The vendor's CSV table in and out, in one menu (as the Devices window's New… lists its templates). */
+  private fileButton: Button = command("File…", () => this.fileMenu(), { title: "The vendor software's CSV table: import one into this output, or export this output for it" });
   private csvPopup: Popup;
   private csvPath = new PathEdit(() => {}, () => void this.browse(this.csvPath, "import_csv", "Vendor CSV table", "Vendor CSV tables (*.csv)"));
   private csvSegment: NumberBox;
@@ -365,7 +365,7 @@ class AddressingEditorWindow implements View {
     this.timeUnits.setChoices(TIME_UNITS.map(([unit]) => [unit, unit] as [Value, string]));
     this.timeUnits.value = this.timeUnitName;
     edits.append(this.addGate.root, this.group.root, this.up.root, this.down.root, this.duplicate.root, this.remove.root, element("span", "spacer"),
-      element("span", "row-label", "Time in"), this.timeUnits.root, this.importCsvButton.root, this.exportCsvButton.root);
+      element("span", "row-label", "Time in"), this.timeUnits.root, this.fileButton.root);
     this.csvSegment = new NumberBox("Segment length (ns)", true, () => [1, null], () => TICK_NS);
     this.csvSegment.show(TICK_NS * 62);
     const csv = form("addr-popup-form");
@@ -377,7 +377,7 @@ class AddressingEditorWindow implements View {
       this.send("import_csv", { awg: this.awg, path, segment_ns }, "Importing the vendor table…");
     }, { role: "primary" }).root);
     csv.append(row("File", this.csvPath.root), row("Segment length (ns)", this.csvSegment.spin.root), csvActions);
-    this.csvPopup = new Popup(this.importCsvButton, csv, ["--addr-popup-min-w", "--addr-popup-min-h"]);
+    this.csvPopup = new Popup(this.fileButton, csv, ["--addr-popup-min-w", "--addr-popup-min-h"]);
     // What the program compiles to, and its one setting: the segment length.
     const timing = element("div", "addr-toolbar addr-summary");
     this.ticks = new NumberBox("Segment length", true, () => [1, null], () => 1, value => {
@@ -495,7 +495,7 @@ class AddressingEditorWindow implements View {
   }
 
   private output(): Output | undefined { return this.state?.awgs.find(output => output.awg === this.awg) ?? this.state?.awgs[0]; }
-  private tonesOf(output: Output | undefined): Tone[] { return output?.tones ?? output?.rows ?? []; }
+  private tonesOf(output: Output | undefined): Tone[] { return output?.tones ?? []; }
   private shapes(): Shape[] { return this.state?.shapes ?? []; }
   private frequencyScale(): number { return scaleOf(FREQUENCY_UNITS, this.frequencyUnit); }
   private timeScale(): number { return scaleOf(TIME_UNITS, this.timeUnitName); }
@@ -698,6 +698,13 @@ class AddressingEditorWindow implements View {
     if (path) edit.value = path;
   }
 
+  private fileMenu(): void {
+    new Menu([
+      { label: "Import vendor CSV…", title: "Read a vendor CSV table into this output: its tones, a shape for each sequence, a gate for each", action: () => this.csvPopup.toggle() },
+      { label: "Export for vendor software…", title: "Write this output's compiled program as the vendor software's CSV table", action: () => void this.exportCsv() },
+    ]).openBelow(this.fileButton.root);
+  }
+
   private async exportCsv(): Promise<void> {
     const label = this.output()?.label ?? `AWG${this.awg}`;
     const spec = this.catalog.files?.export_csv;
@@ -758,7 +765,7 @@ class AddressingEditorWindow implements View {
     this.addGate.disabled = !live || !output;
     this.group.disabled = !live || !entry || entry.child;
     for (const button of [this.up, this.down, this.duplicate, this.remove]) button.disabled = !live || !entry;
-    this.importCsvButton.disabled = this.exportCsvButton.disabled = !live || !output;
+    this.fileButton.disabled = !live || !output;
     if (output) {
       this.ticks.show(output.segment_ticks);
       setText(this.tickTime.root, `= ${timeText(output.segment_ticks * this.tickNs() * 1e-9)}`);

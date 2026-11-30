@@ -11,7 +11,7 @@
 // compilation, its rules and the card are the device's (its editor_* commands,
 // its `addressing_editor` notice); this page draws what the notice states and
 // sends what the operator does -- it compiles and checks nothing.
-import { CheckCombo, ComboBox, GroupBox, LaneView, PathEdit, Popup, Readout, Segmented, StatusStrip, TabWidget, command, element, form, frame, prompt, row, ruledList, setElided, setState, setText, setTitle, spinBox, statusDot, summary, switchButton, setChecked, timeText, } from "../fluent/index.js";
+import { CheckCombo, ComboBox, GroupBox, LaneView, Menu, PathEdit, Popup, Readout, Segmented, StatusStrip, TabWidget, command, element, form, frame, prompt, row, ruledList, setElided, setState, setText, setTitle, spinBox, statusDot, summary, switchButton, setChecked, timeText, } from "../fluent/index.js";
 import { queueStatus } from "../shell.js";
 const isBlock = (item) => "repeat" in item;
 const clone = (value) => JSON.parse(JSON.stringify(value));
@@ -295,8 +295,8 @@ class AddressingEditorWindow {
     duplicate = command("Duplicate", () => this.copy());
     remove = command("Remove", () => this.removeEntry(), { role: "destructive" });
     timeUnits = new ComboBox(value => { this.timeUnitName = String(value); this.show(); });
-    importCsvButton = command("Import vendor CSV…", () => this.csvPopup.toggle(), { title: "Read a vendor CSV table into this output: its tones, a shape for each sequence, a gate for each" });
-    exportCsvButton = command("Export vendor CSV…", () => void this.exportCsv(), { title: "Write this output's compiled program as a vendor CSV table" });
+    /** The vendor's CSV table in and out, in one menu (as the Devices window's New… lists its templates). */
+    fileButton = command("File…", () => this.fileMenu(), { title: "The vendor software's CSV table: import one into this output, or export this output for it" });
     csvPopup;
     csvPath = new PathEdit(() => { }, () => void this.browse(this.csvPath, "import_csv", "Vendor CSV table", "Vendor CSV tables (*.csv)"));
     csvSegment;
@@ -370,7 +370,7 @@ class AddressingEditorWindow {
         this.timeUnits.root.classList.add("unit-picker");
         this.timeUnits.setChoices(TIME_UNITS.map(([unit]) => [unit, unit]));
         this.timeUnits.value = this.timeUnitName;
-        edits.append(this.addGate.root, this.group.root, this.up.root, this.down.root, this.duplicate.root, this.remove.root, element("span", "spacer"), element("span", "row-label", "Time in"), this.timeUnits.root, this.importCsvButton.root, this.exportCsvButton.root);
+        edits.append(this.addGate.root, this.group.root, this.up.root, this.down.root, this.duplicate.root, this.remove.root, element("span", "spacer"), element("span", "row-label", "Time in"), this.timeUnits.root, this.fileButton.root);
         this.csvSegment = new NumberBox("Segment length (ns)", true, () => [1, null], () => TICK_NS);
         this.csvSegment.show(TICK_NS * 62);
         const csv = form("addr-popup-form");
@@ -383,7 +383,7 @@ class AddressingEditorWindow {
             this.send("import_csv", { awg: this.awg, path, segment_ns }, "Importing the vendor table…");
         }, { role: "primary" }).root);
         csv.append(row("File", this.csvPath.root), row("Segment length (ns)", this.csvSegment.spin.root), csvActions);
-        this.csvPopup = new Popup(this.importCsvButton, csv, ["--addr-popup-min-w", "--addr-popup-min-h"]);
+        this.csvPopup = new Popup(this.fileButton, csv, ["--addr-popup-min-w", "--addr-popup-min-h"]);
         // What the program compiles to, and its one setting: the segment length.
         const timing = element("div", "addr-toolbar addr-summary");
         this.ticks = new NumberBox("Segment length", true, () => [1, null], () => 1, value => {
@@ -505,7 +505,7 @@ class AddressingEditorWindow {
         return this.ctx.transport.send({ action: `${this.device}__editor_${name}`, ...params }, feedback);
     }
     output() { return this.state?.awgs.find(output => output.awg === this.awg) ?? this.state?.awgs[0]; }
-    tonesOf(output) { return output?.tones ?? output?.rows ?? []; }
+    tonesOf(output) { return output?.tones ?? []; }
     shapes() { return this.state?.shapes ?? []; }
     frequencyScale() { return scaleOf(FREQUENCY_UNITS, this.frequencyUnit); }
     timeScale() { return scaleOf(TIME_UNITS, this.timeUnitName); }
@@ -733,6 +733,12 @@ class AddressingEditorWindow {
         if (path)
             edit.value = path;
     }
+    fileMenu() {
+        new Menu([
+            { label: "Import vendor CSV…", title: "Read a vendor CSV table into this output: its tones, a shape for each sequence, a gate for each", action: () => this.csvPopup.toggle() },
+            { label: "Export for vendor software…", title: "Write this output's compiled program as the vendor software's CSV table", action: () => void this.exportCsv() },
+        ]).openBelow(this.fileButton.root);
+    }
     async exportCsv() {
         const label = this.output()?.label ?? `AWG${this.awg}`;
         const spec = this.catalog.files?.export_csv;
@@ -802,7 +808,7 @@ class AddressingEditorWindow {
         this.group.disabled = !live || !entry || entry.child;
         for (const button of [this.up, this.down, this.duplicate, this.remove])
             button.disabled = !live || !entry;
-        this.importCsvButton.disabled = this.exportCsvButton.disabled = !live || !output;
+        this.fileButton.disabled = !live || !output;
         if (output) {
             this.ticks.show(output.segment_ticks);
             setText(this.tickTime.root, `= ${timeText(output.segment_ticks * this.tickNs() * 1e-9)}`);

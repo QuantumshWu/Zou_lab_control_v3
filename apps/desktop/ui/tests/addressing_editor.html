@@ -154,13 +154,16 @@ try {
    assert(t.button('Write to card').disabled,'Write enabled');assert(t.button('Write to card').title.startsWith('AWG1 (DAC2): Row 2'),'Write says nothing');
    t.$$('.header .segmented button')[0].click();await frame();
  });
- await check('Import vendor CSV… names its file and its segment length; Export asks the Save dialog',async()=>{
-   t.button('Import vendor CSV…').click();await frame();
+ await check('the File menu: Import vendor CSV… names its file and its segment length; Export for vendor software… asks the Save dialog',async()=>{
+   assert(!t.button('Import vendor CSV…')&&!t.button('Export vendor CSV…'),'the vendor table commands stand on the toolbar');
+   const menu=()=>{t.button('File…').click();const open=document.querySelector('.menu:popover-open');assert(open,'no File menu');return open};
+   equal([...menu().querySelectorAll('.menu-item')].map(n=>n.textContent),['Import vendor CSV…','Export for vendor software…'],'File menu');
+   t.button('Import vendor CSV…',document.querySelector('.menu:popover-open')).click();await frame();
    const popup=document.querySelector('.popup:popover-open');assert(popup,'no popup');
    t.button('Browse…',popup).click();await wait();
    t.button('Import',popup).click();
    equal(t.sent('import_csv').at(-1),{action:'addr__editor_import_csv',awg:0,path:'C:\\data\\file.csv',segment_ns:248},'import');
-   t.button('Export vendor CSV…').click();await wait();
+   await wait();t.button('Export for vendor software…',menu()).click();await wait();
    assert(t.calls.some(c=>c.action==='choose_file(save)'),'export used an open dialog');
    equal(t.sent('export_csv').at(-1),{action:'addr__editor_export_csv',awg:0,path:'C:\\data\\file.csv'},'export');
  });
@@ -214,7 +217,7 @@ try {
  });
  await check('a card not open: its commands held, the strip says the editor\'s error',async()=>{
    t.notify(state({open:false,error:'Card 0x170000 not found: found 0x180000'}));await frame();
-   for(const words of ['Write to card','Trigger once','Stop','All off','Revert','Add gate','Import vendor CSV…'])assert(t.button(words).disabled,`${words} enabled`);
+   for(const words of ['Write to card','Trigger once','Stop','All off','Revert','Add gate','File…'])assert(t.button(words).disabled,`${words} enabled`);
    equal(t.$('.strip-text').textContent,'Card 0x170000 not found: found 0x180000','strip');
  });
  document.getElementById('result').textContent=JSON.stringify({passed:true,count:results.length,results});
