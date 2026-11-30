@@ -12,7 +12,7 @@
 // its `addressing_editor` notice); this page draws what the notice states and
 // sends what the operator does -- it compiles and checks nothing.
 import {
-  CheckCombo, ComboBox, GroupBox, LaneView, Menu, PathEdit, TableView, Popup, Readout, Segmented, StatusStrip, TabWidget, command, element, form, frame,
+  CheckCombo, ComboBox, GroupBox, LaneView, Menu, PathEdit, TableView, Popup, Readout, readoutText, Segmented, StatusStrip, TabWidget, command, element, form, frame,
   prompt, row, ruledList, setElided, setState, setText, setTitle, spinBox, statusDot, summary, switchButton, setChecked, timeText,
   type Lane, type SpinBox, type StatusWord, type Value, type Command as Button,
 } from "../fluent/index.js";
@@ -32,9 +32,9 @@ type Block = { repeat: number; items: Gate[] };
 type Item = Gate | Block;
 /** One gate where it landed on one tone, for the lanes. */
 type Span = { start_ns: number; end_ns: number; shape: string; scale: number; phase: number; item_path: number[] };
-type Compiled = { ok: boolean; issues: string[]; duration_ns: number; segments_used: number; segments_limit: number; peak_sum: number; peak_segment: number | null; resolution_ns: number };
+type Compiled = { ok: boolean; issues: string[]; duration_ns: number; segments_used: number; segments_limit: number; peak_sum: number; peak_segment: number | null; grid_ns: number; grid_set_by: string };
 type Output = {
-  awg: number; label: string; trigger_input: string; tones: Tone[]; segment_ticks: number; program: Item[]; compiled: Compiled;
+  awg: number; label: string; trigger_input: string; tones: Tone[]; program: Item[]; compiled: Compiled;
   lanes: { tone: number; spans: Span[] }[]; amplitude_limit: number; armed: boolean; safe: boolean;
 };
 /** The card: its PCI location (which card it is), this open's id ("0x130000") and bus, its clock, its tone mode, its
@@ -117,6 +117,8 @@ class AddressingEditorWindow implements View {
   private boardButton: Button = command("Card", () => this.boardPopup.toggle(), { title: "The card: its bus, clock, tone mode, temperature and what is to confirm on hardware" });
   private boardPopup: Popup;
   private boardValues = new Map<string, Readout>();
+  /** The card's location in full (it names the card): wrapping, a line break offered after each `#` of the path. */
+  private locationText = readoutText();
   private checks = ruledList("addr-checks");
   private checksTitle = element("div", "section-title");
   private tabs = new TabWidget();
@@ -134,8 +136,6 @@ class AddressingEditorWindow implements View {
   private csvPopup: Popup;
   private csvPath = new PathEdit(() => {}, () => void this.browse(this.csvPath, "import_csv"));
   private csvSegment: NumberBox;
-  private ticks: NumberBox;
-  private tickTime = new Readout("", true);
   private facts = new Map<string, Readout>();
   private peakLabel = element("span", "row-label", "Peak sum");
   private issues = element("div", "addr-issues");
@@ -216,13 +216,8 @@ class AddressingEditorWindow implements View {
     }, { role: "primary" }).root);
     csv.append(row("File", this.csvPath.root), row("Segment length (ns)", this.csvSegment.spin.root), csvActions);
     this.csvPopup = new Popup(this.fileButton, csv, ["--addr-popup-min-w", "--addr-popup-min-h"]);
-    // What the program compiles to, and its one setting: the segment length.
+    // What the program compiles to; its resolution is derived from the program (no setting).
     const timing = element("div", "addr-toolbar addr-summary");
-    this.ticks = new NumberBox("Segment length", true, () => [1, null], () => 1, value => {
-      if (value !== this.output()?.segment_ticks) this.send("set_timing", { awg: this.awg, segment_ticks: value }, "Setting the segment length…");
-    });
-    this.ticks.spin.root.title = "Each segment's length, in ticks of the card's sequence clock";
-    timing.append(element("span", "row-label", "Segment length (ticks)"), this.ticks.spin.root, this.tickTime.root);
     for (const [key, words] of [["duration", "Duration"], ["segments", "Segments"], ["resolution", "Resolution"], ["peak", ""]] as const) {
       const value = new Readout("", true);
       this.facts.set(key, value);
@@ -314,7 +309,8 @@ class AddressingEditorWindow implements View {
 
   private boardForm(): HTMLElement {
     const body = form("addr-board-form");
-    for (const [key, label] of [["location", "Location"], ["card", "Card ID (this open)"], ["bus", "PCI bus (this open)"], ["opened", "Opened"], ["clock", "Reference clock"], ["mode", "Tone mode"], ["temperature", "Temperature"]] as const) {
+    body.append(row("Location", this.locationText));
+    for (const [key, label] of [["card", "Card ID (this open)"], ["bus", "PCI bus (this open)"], ["opened", "Opened"], ["clock", "Reference clock"], ["mode", "Tone mode"], ["temperature", "Temperature"]] as const) {
       const value = new Readout("", true);
       this.boardValues.set(key, value);
       body.append(row(label, value.root));
@@ -543,10 +539,10 @@ class AddressingEditorWindow implements View {
     if (path) edit.value = path;
   }
 
-  /** An import's popup, its length box at the chosen output's segment length (SPEC §7.9: a default with a source). */
+  /** An import's popup, its length box at the chosen output's derived resolution (the card's tick when it has none). */
   private openAtSegment(popup: Popup, box: NumberBox): void {
     const output = this.output();
-    if (!popup.open && output) box.show(output.segment_ticks * this.tickNs());
+    if (!popup.open && output) box.show(output.compiled.grid_ns || this.tickNs());
     popup.toggle();
   }
 
@@ -617,16 +613,11 @@ class AddressingEditorWindow implements View {
     this.group.disabled = !live || !entry || entry.child;
     for (const button of [this.up, this.down, this.duplicate, this.remove]) button.disabled = !live || !entry;
     this.fileButton.disabled = !live || !output;
-    if (output) {
-      this.ticks.show(output.segment_ticks);
-      setText(this.tickTime.root, `= ${timeText(output.segment_ticks * this.tickNs() * 1e-9)}`);
-    }
-    this.ticks.disabled = !live || !output;
     const fact = (key: string, text: string): void => { const readout = this.facts.get(key); if (readout) setText(readout.root, text); };
     if (compiled && output) {
       fact("duration", timeText(compiled.duration_ns * 1e-9));
       fact("segments", `${compiled.segments_used} / ${compiled.segments_limit}`);
-      fact("resolution", timeText(compiled.resolution_ns * 1e-9));
+      fact("resolution", compiled.grid_ns ? `${timeText(compiled.grid_ns * 1e-9)} (${compiled.grid_set_by})` : "—");
       const where = compiled.peak_segment === null ? "before the trigger" : `segment ${compiled.peak_segment}`;
       fact("peak", `${compiled.peak_sum} / ${output.amplitude_limit}, ${where}`);
       const peak = this.facts.get("peak")!.root;
@@ -723,7 +714,12 @@ class AddressingEditorWindow implements View {
   private showBoard(state: EditorState): void {
     const board = state.board;
     const value = (key: string, text: string): void => { const readout = this.boardValues.get(key); if (readout) readout.text = text; };
-    value("location", board.location);
+    if (this.locationText.title !== board.location) {
+      this.locationText.title = board.location;
+      // Each hop of the path with "#" kept on it, and a line break offered after it (no character is added).
+      this.locationText.replaceChildren(...board.location.split("#").flatMap((hop, index, hops) =>
+        index < hops.length - 1 ? [document.createTextNode(`${hop}#`), document.createElement("wbr")] : [document.createTextNode(hop)]));
+    }
     value("card", board.card_id);
     value("bus", String(board.bus));
     value("opened", board.opened ? "Yes" : "No");

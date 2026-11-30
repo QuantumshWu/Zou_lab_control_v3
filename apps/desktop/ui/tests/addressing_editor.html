@@ -45,12 +45,12 @@ function compile(items){
 const tone=index=>({index,frequency_hz:85_000_000+index*250_000,amplitude:0,phase:index*300,label:index%7===0?`row ${index/7}`:'',note:index===48?'重排使能=0 with segments: its sequence was not loaded':null});
 function output(awg,items,more={}){
   const {lanes,duration_ns}=compile(items);
-  return {awg,label:`AWG${awg} (DAC${awg+1})`,trigger_input:awg?'DIO8':'DIO7',tones:range(0,awg?14:49).map(tone),segment_ticks:62,program:items,lanes,
-    compiled:{ok:true,issues:[],duration_ns,segments_used:Math.ceil(duration_ns/SEGMENT_NS),segments_limit:4096,peak_sum:28_000,peak_segment:1234,resolution_ns:SEGMENT_NS},
+  return {awg,label:`AWG${awg} (DAC${awg+1})`,trigger_input:awg?'DIO8':'DIO7',tones:range(0,awg?14:49).map(tone),program:items,lanes,
+    compiled:{ok:true,issues:[],duration_ns,segments_used:Math.ceil(duration_ns/SEGMENT_NS),segments_limit:4096,peak_sum:28_000,peak_segment:1234,grid_ns:SEGMENT_NS,grid_set_by:"set by shape 'gauss' (248 ns samples)"},
     amplitude_limit:32767,armed:true,safe:false,...more};
 }
 const bad=()=>output(1,[gate(range(0,7),'gauss',5600,0),gate(range(7,7),'flat',3000,100)],{armed:false,
-  compiled:{ok:false,issues:['Row 2: gap 100 ns is not a whole number of 248 ns segments','Segment 0: amplitude sum 39600 is over 32767'],duration_ns:0,segments_used:0,segments_limit:4096,peak_sum:39_600,peak_segment:0,resolution_ns:SEGMENT_NS}});
+  compiled:{ok:false,issues:['AWG1 (DAC2) row 2: its gap of 102 ns is not a whole number of 4 ns (the card\'s tick)','Segment 0: amplitude sum 39600 is over 32767'],duration_ns:0,segments_used:0,segments_limit:4096,peak_sum:39_600,peak_segment:0,grid_ns:0,grid_set_by:''}});
 // The device's word on writing (SPEC §4.2 write_enabled): open, and both outputs compile.
 const state=(more={})=>({editor_kind:'addressing',open:true,device:'addr',status:'Armed: AWG0 waits for DIO7',status_word:'idle',error:null,dirty:true,safe:false,write_enabled:false,
   board:{location:'PCIROOT(0)#PCI(1C04)#PCI(0000)#PCI(0800)#PCI(0000)',card_id:'0x130000',bus:19,opened:true,clock_mode:'internal',clock_mhz:125,tone_mode:'2x64',temperature_c:41.25},
@@ -142,10 +142,11 @@ try {
  await check('the summary says what the program compiles to: duration, segments, resolution, peak sum and its segment',async()=>{
    const facts=[...t.page().querySelectorAll('.addr-summary .readout-edit')].map(n=>n.textContent);
    const duration=compile(program).duration_ns;
-   equal(facts,['= 248 ns',`${Number((duration/1e3).toPrecision(6))} µs`,`${Math.ceil(duration/SEGMENT_NS)} / 4096`,'248 ns','28000 / 32767, segment 1234'],'facts');
+   equal(facts,[`${Number((duration/1e3).toPrecision(6))} µs`,`${Math.ceil(duration/SEGMENT_NS)} / 4096`,"248 ns (set by shape 'gauss' (248 ns samples))",'28000 / 32767, segment 1234'],'facts');
    assert(t.page().querySelector('.addr-issues').hidden,'issues shown with none');
-   const box=t.page().querySelector('.addr-summary .spin input');box.focus();box.value='125';box.dispatchEvent(new Event('change'));box.blur();
-   equal(t.sent('set_timing').at(-1),{action:'addr__editor_set_timing',awg:0,segment_ticks:125},'set_timing');
+   // The resolution is derived from the program: there is no segment length to type.
+   equal(t.page().querySelectorAll('.addr-summary input').length,0,'no segment length box');
+   assert(![...t.page().querySelectorAll('.row-label')].some(n=>/Segment length/.test(n.textContent)),'no Segment length label');
  });
  await check('the lanes: one canvas for every tone, painted; a click on a gate picks its row',async()=>{
    await frame();await frame();
@@ -163,7 +164,7 @@ try {
    const issues=[...t.page().querySelectorAll('.addr-issue')].map(n=>n.textContent);equal(issues,bad().compiled.issues,'issues');
    assert(t.page().querySelector('.addr-summary .readout-edit:last-child').classList.contains('error'),'peak not red');
    equal(t.page().querySelector('.addr-summary .readout-edit:last-child').textContent,'39600 / 32767, segment 0','peak');
-   assert(t.button('Write to card').disabled,'Write enabled');assert(t.button('Write to card').title.startsWith('AWG1 (DAC2): Row 2'),'Write says nothing');
+   assert(t.button('Write to card').disabled,'Write enabled');assert(t.button('Write to card').title.startsWith('AWG1 (DAC2): AWG1 (DAC2) row 2: its gap of 102 ns'),'Write says nothing');
    t.$$('.header .segmented button')[0].click();await frame();
  });
  await check('the File menu: Import vendor CSV… names its file and its segment length; Export for vendor software… asks the Save dialog',async()=>{
@@ -218,12 +219,17 @@ try {
    equal(t.$('.header > button:last-child').textContent,'Card 0x130000 · 41.3 °C','card button');
    t.$('.header > button:last-child').click();await frame();
    const popup=document.querySelector('.popup:popover-open');
-   equal([...popup.querySelectorAll('.readout-edit')].map(r=>r.textContent),['PCIROOT(0)#PCI(1C04)#PCI(0000)#PCI(0800)#PCI(0000)','0x130000','19','Yes','internal · 125 MHz','2x64','41.3 °C'],'facts');
+   equal([...popup.querySelectorAll('.readout-edit')].map(r=>r.textContent),['0x130000','19','Yes','internal · 125 MHz','2x64','41.3 °C'],'facts');
+   // The location in full (it names the card), a line break offered after each '#', never elided.
+   const where=popup.querySelector('.readout-text');
+   equal(where.textContent,'PCIROOT(0)#PCI(1C04)#PCI(0000)#PCI(0800)#PCI(0000)','location');
+   equal(where.querySelectorAll('wbr').length,4,'breaks after #');
+   assert(where.getBoundingClientRect().right<=popup.getBoundingClientRect().right+0.5,'location inside the popup');
    equal(popup.querySelectorAll('.addr-check').length,2,'checks');
    t.button('Refresh',popup).click();equal(t.sent('refresh').length,1,'refresh');
    // A card answering 0 K (the lab's cards: -273.15 °C) has no reading: Python sends null.
    t.notify(state({board:{...state().board,temperature_c:null}}));await frame();
-   equal([...popup.querySelectorAll('.readout-edit')].map(r=>r.textContent)[6],'no reading','no reading');
+   equal([...popup.querySelectorAll('.readout-edit')].map(r=>r.textContent)[5],'no reading','no reading');
    equal(t.$('.header > button:last-child').textContent,'Card 0x130000','card button without a reading');
    t.notify(state());await frame();
  });

@@ -3,10 +3,17 @@
 Writing to the card, exporting the vendor CSV, the editor's preview and its checks all
 read :func:`compile_awg`'s result; nothing else turns a program into segments (SPEC §1.2).
 
+The grid is not a setting: it is derived (:func:`program_grid`).  Every gate starts at a
+sum of gaps and shape durations and every sample lasts its shape's ``sample_ns``, so the
+program is exactly representable on segments of ``g`` ns if and only if ``g`` divides every
+``sample_ns`` of a shape the program plays and every non-zero ``gap_ns``.  The coarsest
+such ``g`` is their greatest common divisor: a coarser grid cannot hold the program, a finer
+one plays the same waveform with more segments of the card's 4096.  The card's own limit is
+its 4 ns tick: every ``sample_ns`` and gap must be a whole number of ticks.
+
 Rules:
 
-* no interpolation: a shape's ``sample_ns`` and every ``gap_ns`` must be whole multiples
-  of the segment duration; each sample is held for ``sample_ns / segment_ns`` segments;
+* no interpolation: each sample is held for ``sample_ns / grid`` segments;
 * a gate's segment amplitude is ``round(scale x sample)``; outside its gates a gated tone
   plays amplitude 0, and before the trigger every tone plays its initial amplitude; a tone
   no gate plays keeps its initial amplitude and gets no sequence (ra_en 0);
@@ -87,7 +94,10 @@ class CompiledAwg:
 
     awg: int
     tones: tuple[Tone, ...]
-    segment_ticks: int
+    #: The derived segment duration in ns (0: no gate plays, no sequence); ``awg_sequency_time_set`` gets grid_ns / 4.
+    grid_ns: int
+    #: What decided the grid, for the operator ("set by shape 'pi' (8 ns samples)"); "" without a grid.
+    grid_set_by: str
     #: Segments played after the trigger (every gated tone's sequence is this long).
     segment_count: int
     #: tone -> (segment amplitudes, card phase values); only tones a gate plays.
@@ -103,24 +113,26 @@ class CompiledAwg:
         return not self.issues
 
     @property
-    def segment_ns(self) -> int:
-        return self.segment_ticks * TICK_NS
+    def segment_ticks(self) -> int:
+        """The grid in the card's 4 ns ticks (``awg_sequency_time_set``)."""
+
+        return self.grid_ns // TICK_NS
 
     @property
     def duration_ns(self) -> int:
-        return self.segment_count * self.segment_ns
+        return self.segment_count * self.grid_ns
 
     def card_digest(self) -> str:
         """What the card holds once this is written: two results with one digest program it alike."""
 
-        return digest({"awg": self.awg, "ticks": self.segment_ticks, "count": self.segment_count,
+        return digest({"awg": self.awg, "grid_ns": self.grid_ns, "count": self.segment_count,
                        "tones": sorted([tone.index, tone.frequency_hz, tone.amplitude, tone.phase] for tone in self.tones),
                        "sequences": {str(index): [list(amps), list(phases)] for index, (amps, phases) in sorted(self.sequences.items())}})
 
     def summary(self) -> dict[str, Any]:
         return {"ok": self.ok, "issues": list(self.issues), "duration_ns": self.duration_ns, "segments_used": self.segment_count,
                 "segments_limit": SEGMENT_LIMIT, "peak_sum": self.peak_sum, "peak_segment": self.peak_segment,
-                "resolution_ns": self.segment_ns}
+                "grid_ns": self.grid_ns, "grid_set_by": self.grid_set_by}
 
     def lanes(self) -> list[dict[str, Any]]:
         """Per tone of the table, where gates play it (the editor's swim lanes)."""
@@ -133,6 +145,22 @@ def _row(path: tuple[int, ...], iteration: int | None) -> str:
     if len(path) == 1:
         return f"row {path[0] + 1}"
     return f"row {path[0] + 1}, gate {path[1] + 1}" + ("" if iteration is None else f" (repeat {iteration + 1})")
+
+
+def program_grid(inputs: list[tuple[int, str]]) -> tuple[int, str]:
+    """The coarsest grid that holds every ``(ns, what)`` input exactly -- their greatest common divisor -- and what
+    set it: the inputs equal to it, or, when none is, all of them (their common divisor).  (0, "") without inputs."""
+
+    values = sorted({value for value, _what in inputs if value > 0})
+    if not values:
+        return 0, ""
+    grid = math.gcd(*values)
+    named: list[str] = []
+    for value, what in inputs:
+        if (value == grid or grid not in values) and what not in named:
+            named.append(what)
+    words = ", ".join(named[:3]) + (f" and {len(named) - 3} more" if len(named) > 3 else "")
+    return grid, f"set by {words}" if grid in values else f"set by the common divisor of {words}"
 
 
 # ------------------------------------------------------------------ compile
@@ -156,12 +184,10 @@ def compile_awg(config: AwgConfig, shapes: Mapping[str, Shape] | Sequence[Shape]
             issues.append(f"{name}: initial amplitude must be 0..{AMPLITUDE_LIMIT}")
         if not INT32_MIN <= tone.phase <= INT32_MAX:
             issues.append(f"{name}: initial phase code is outside a 32-bit integer")
-    grid = config.segment_ticks * TICK_NS
-    if not 1 <= config.segment_ticks <= INT32_MAX:
-        issues.append(f"{label}: segment duration must be 1..{INT32_MAX} ticks of {TICK_NS} ns")
-        grid = TICK_NS
     aligned = True
     spans: list[Span] = []
+    #: What the grid must hold: (ns, what) for each played shape's sample spacing and each gap used.
+    inputs: list[tuple[int, str]] = []
     state = {"last_start": 0, "group_end": 0, "first": True}
 
     def place(gate: Gate, path: tuple[int, ...], iteration: int | None) -> None:
@@ -178,13 +204,18 @@ def compile_awg(config: AwgConfig, shapes: Mapping[str, Shape] | Sequence[Shape]
             duration = 0
         else:
             duration = shape.duration_ns
-            if shape.sample_ns % grid:
+            if shape.sample_ns <= 0 or shape.sample_ns % TICK_NS:
                 aligned = False
-                issues.append(f"{where}: shape {shape.name!r} has a sample every {shape.sample_ns} ns, not a whole number "
-                              f"of {grid} ns segments")
-        if gate.gap_ns < 0 or gate.gap_ns % grid:
-            aligned = False
-            issues.append(f"{where}: its gap of {gate.gap_ns} ns is not a whole number of {grid} ns segments")
+                issues.append(f"{where}: shape {shape.name!r} has a sample every {shape.sample_ns} ns; the card's segments "
+                              f"are whole numbers of {TICK_NS} ns")
+            else:
+                inputs.append((shape.sample_ns, f"shape {shape.name!r} ({shape.sample_ns} ns samples)"))
+        if not (gate.with_previous and not state["first"]):
+            if gate.gap_ns < 0 or gate.gap_ns % TICK_NS:
+                aligned = False
+                issues.append(f"{where}: its gap of {gate.gap_ns} ns is not a whole number of {TICK_NS} ns (the card's tick)")
+            elif gate.gap_ns:
+                inputs.append((gate.gap_ns, f"gap {gate.gap_ns} ns in {label} {_row(path, None)}"))
         if not 0 <= gate.scale <= AMPLITUDE_LIMIT:
             issues.append(f"{where}: scale must be 0..{AMPLITUDE_LIMIT}")
         if not INT32_MIN <= gate.phase <= INT32_MAX:
@@ -226,12 +257,13 @@ def compile_awg(config: AwgConfig, shapes: Mapping[str, Shape] | Sequence[Shape]
                               f"before {_row(before.item_path, before.iteration)} ends at {before.end_ns} ns")
 
     initial = sum(tone.amplitude for tone in config.tones)
+    grid, set_by = program_grid(inputs) if aligned else (0, "")
     end_ns = max((span.end_ns for span in spans), default=0)
-    count = -(-end_ns // grid)
+    count = end_ns // grid if grid else 0
     sequences: dict[int, tuple[tuple[int, ...], tuple[int, ...]]] = {}
     peak, peak_segment = initial, None
     if count > SEGMENT_LIMIT:
-        issues.append(f"{label}: the program lasts {count} segments of {grid} ns ({end_ns} ns); the card plays at most {SEGMENT_LIMIT}")
+        issues.append(f"{label}: grid {grid} ns is {set_by}; {count} segments ({end_ns} ns) > {SEGMENT_LIMIT}")
     elif aligned and count:
         steady = sum(tone.amplitude for tone in config.tones if tone.index not in by_tone)
         played: dict[int, tuple[np.ndarray, np.ndarray]] = {}
@@ -255,8 +287,8 @@ def compile_awg(config: AwgConfig, shapes: Mapping[str, Shape] | Sequence[Shape]
         if any(amplitude[count - 1] for amplitude, _phase in played.values()):
             count += 1
             if count > SEGMENT_LIMIT:
-                issues.append(f"{label}: the program and the all-zero segment that ends it last {count} segments of {grid} ns; "
-                              f"the card plays at most {SEGMENT_LIMIT}")
+                issues.append(f"{label}: grid {grid} ns is {set_by}; {count} segments with the all-zero one that ends the "
+                              f"program > {SEGMENT_LIMIT}")
         total = np.full(count, steady, dtype=np.int64)
         for tone, (amplitude, phase) in played.items():
             changes = card_phase_changes(phase[:count].tolist())
@@ -272,8 +304,7 @@ def compile_awg(config: AwgConfig, shapes: Mapping[str, Shape] | Sequence[Shape]
         issues.append(f"{label}: the tones' amplitudes add up to {peak} {moment}, more than {AMPLITUDE_LIMIT}")
     if issues:
         sequences = {}
-    return CompiledAwg(config.awg, config.tones, config.segment_ticks, count, sequences, tuple(spans),
-                       tuple(issues), peak, peak_segment)
+    return CompiledAwg(config.awg, config.tones, grid, set_by, count, sequences, tuple(spans), tuple(issues), peak, peak_segment)
 
 
-__all__ = ["CompiledAwg", "Span", "card_phase_changes", "compile_awg", "phases_from_card"]
+__all__ = ["CompiledAwg", "Span", "card_phase_changes", "compile_awg", "phases_from_card", "program_grid"]

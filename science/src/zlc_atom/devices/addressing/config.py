@@ -3,18 +3,17 @@
 The card (Biaozhang PXIED01GXZ, addressing firmware V2.1.x) plays, on each of its two
 outputs AWG0 (DAC1) and AWG1 (DAC2), a sum of tones.  On the card each tone has a fixed
 frequency, an initial amplitude and phase, and a sequence of up to 4096 segments (a
-target amplitude and a phase change each, every segment ``segment_ticks`` x 4 ns).
+target amplitude and a phase change each, every segment a whole number of 4 ns ticks).
 
 v3 does not keep those sequences: it keeps what they are made of (SPEC §1.2) --
 
-* the time grid: ``segment_ticks``;
 * the tone table: each tone's frequency, initial amplitude and phase (codes), a label;
 * the shape library (one per card, shared by both outputs): a shape is a few samples of
   normalised amplitude (0..1) and optionally phase, one every ``sample_ns``;
 * the program: gates in order (a gate plays a shape on some tones, scaled to a peak
   amplitude, after a gap or with the gate before), and blocks of gates repeated N times.
 
-:func:`~.compile.compile_awg` places the program on the grid; writing, exporting,
+:func:`~.compile.compile_awg` derives the grid from the program and places it there; writing, exporting,
 previewing and checking all use that one result.  Every amplitude is the card's code
 (1/32767 of 1 Vpp), a gate's phase is in the sequence's unit (1/4096 of 90 degrees),
 and a tone's initial phase is a raw code whose full scale the vendor does not document.
@@ -58,7 +57,8 @@ def trigger_words(awgs: list[int]) -> str:
     return " / ".join(AWGS[awg]["trigger_input"] for awg in awgs) + f" (or {BOTH_TRIGGER_INPUT}: both outputs)"
 
 FORMAT = "zlc.addressing.configuration"
-VERSION = 1
+#: 2: the segment grid is derived from the program, no longer kept (a version 1 file is not read).
+VERSION = 2
 
 
 def integer(value: object, what: str) -> int:
@@ -151,20 +151,14 @@ DEFAULT_LAYOUT = CsvLayout()
 
 @dataclass(frozen=True)
 class AwgConfig:
-    """One output: its grid, its tone table (in the table's own order) and its program."""
+    """One output: its tone table (in the table's own order) and its program; its grid is derived when compiled."""
 
     awg: int
     tones: tuple[Tone, ...] = ()
     program: tuple[Gate | Repeat, ...] = ()
-    #: ``awg_sequency_time_set``: each segment lasts this many 4 ns ticks.
-    segment_ticks: int = 1
     #: The vendor CSV the table came from (its file name), for the operator; empty when built here.
     source: str = ""
     layout: CsvLayout = DEFAULT_LAYOUT
-
-    @property
-    def segment_ns(self) -> int:
-        return self.segment_ticks * TICK_NS
 
     def tone(self, index: int) -> Tone | None:
         return next((tone for tone in self.tones if tone.index == index), None)
@@ -290,8 +284,9 @@ def shape_from_samples(name: object, amplitude: Iterable[object], sample_ns: obj
     if not samples:
         raise ValueError(f"shape {name!r} has no samples")
     spacing = integer(sample_ns, f"shape {name!r} sample_ns")
-    if spacing <= 0:
-        raise ValueError(f"shape {name!r}: sample_ns must be positive")
+    if spacing <= 0 or spacing % TICK_NS:
+        raise ValueError(f"shape {name!r}: a sample every {spacing} ns; the card's segments are whole numbers of "
+                         f"{TICK_NS} ns, so the spacing must be a positive multiple of {TICK_NS} ns")
     phases = None if phase is None else tuple(integer(value, f"shape {name!r} phase sample") for value in phase)
     if phases is not None and len(phases) != len(samples):
         raise ValueError(f"shape {name!r}: {len(phases)} phase samples for {len(samples)} amplitude samples")
@@ -325,7 +320,7 @@ def config_json(config: CardConfig) -> dict[str, Any]:
 
     awgs = []
     for awg in config.awgs:
-        item: dict[str, Any] = {"awg": awg.awg, "segment_ticks": awg.segment_ticks,
+        item: dict[str, Any] = {"awg": awg.awg,
                                 "tones": [_tone_json(tone) for tone in awg.tones], "program": program_json(awg.program)}
         if awg.source:
             item["source"] = awg.source
@@ -356,7 +351,7 @@ def config_from_json(document: object) -> CardConfig:
     for number, item in enumerate(items):
         if not isinstance(item, dict) or item.get("awg") != number:
             raise ValueError(f"output {number} is missing or out of order")
-        _known(item, ("awg", "segment_ticks", "tones", "program", "source", "csv_layout"), f"AWG{number}")
+        _known(item, ("awg", "tones", "program", "source", "csv_layout"), f"AWG{number}")
         tones = []
         for row in item.get("tones", []):
             if not isinstance(row, dict):
@@ -368,8 +363,7 @@ def config_from_json(document: object) -> CardConfig:
         if not isinstance(layout_items, dict):
             raise ValueError("csv_layout must be an object")
         _known(layout_items, ("bom", "newline", "final_newline", "header", "pad_to"), "csv_layout")
-        awgs.append(AwgConfig(number, tuple(tones), program_from_json(item.get("program", [])),
-                              integer(item["segment_ticks"], "segment_ticks"), str(item.get("source", "")),
+        awgs.append(AwgConfig(number, tuple(tones), program_from_json(item.get("program", [])), str(item.get("source", "")),
                               replace(DEFAULT_LAYOUT, **layout_items)))
     return CardConfig((awgs[0], awgs[1]), tuple(shapes))
 
