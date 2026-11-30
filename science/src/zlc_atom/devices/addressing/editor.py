@@ -318,16 +318,19 @@ class AddressingEditor:
 
     # --------------------------------------------------------------- shapes
     def _adopt(self, shape: Shape) -> tuple[str, str]:
-        """``shape`` into the library without touching a shape already there (SPEC §7.5): one of the same name and
-        the same content is used as it is; one of the same name and other content keeps it, and this one takes the
-        first free name ``name (2)``, ``name (3)``, ...  Answers the name it goes by and what was done ("" if plain)."""
+        """``shape`` into the library without touching a shape already there (SPEC §7.5).  A shape is the same by its
+        content -- samples, phases and spacing -- whatever it is called: one already there is used as it is.  Only
+        other content is added, under its own name, or the first free ``name (2)``, ``name (3)``, ... when that is
+        taken.  Answers the name it goes by and what was done ("" if plain)."""
 
-        held = self.draft.shape(shape.name)
-        if held is None:
+        content = (shape.samples_amplitude, shape.samples_phase, shape.sample_ns)
+        same = next((held for held in self.draft.shapes
+                     if (held.samples_amplitude, held.samples_phase, held.sample_ns) == content), None)
+        if same is not None:
+            return same.name, "reused"
+        if self.draft.shape(shape.name) is None:
             self.draft = replace(self.draft, shapes=self.draft.shapes + (shape,))
             return shape.name, ""
-        if (held.samples_amplitude, held.samples_phase, held.sample_ns) == (shape.samples_amplitude, shape.samples_phase, shape.sample_ns):
-            return held.name, "reused"
         number = 2
         while self.draft.shape(f"{shape.name} ({number})") is not None:
             number += 1
