@@ -2,3 +2,6 @@
 # line endings a label it plainly contains is reported missing. Whatever a
 # clone's core.autocrlf, a .bat is checked out with CRLF.
 *.bat text eol=crlf
+
+# A vendor table is tested byte for byte: its BOM and CRLF lines stay as the vendor wrote them.
+crates/zlc-plugin-host/tests/*.csv binary

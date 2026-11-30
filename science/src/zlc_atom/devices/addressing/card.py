@@ -1,0 +1,289 @@
+"""One addressing card behind any backend: its open sequence, writing a configuration, its outputs.
+
+The real card and the virtual one are this class over different backends
+(:class:`~.backend.PxieBackend`); the editor's commands, the device's open and its
+safe state are written once, here and in :mod:`.editor`.
+
+What the card is told, and on what evidence (the vendor's DLL description and manual;
+where they are silent, the vendor's own C# program for this firmware, read by
+reflection only: docs/devices/BIAOZHANG_ADDRESSING.md lists each finding):
+
+* open: ``Card_Find`` (the configured id must be among the cards found; no other is
+  opened), ``Card_Close`` then ``Card_Open`` (a handle an earlier open left is released
+  first: the DLL has no query for it; the vendor program does the same), the clock
+  (``ClockCard_REFCLK_Freq``, ``ClockCard_REFCLK_Mode``, DLL #9, #10), ``Clock_Sync_End``
+  (#11, manual §3.2), ``setParams`` (#21: the tone mode);
+* write, per output (manual §1 "运行过程": tones set, tones generated, sequence set,
+  sequence played on trigger): ``ra_stop`` and ``awg_rst`` (#24, #25: leave a sequence
+  under way; the loaded tables are kept, manual §3.3), ``ssb_param_set`` for every tone
+  of the mode (#12; a tone the table does not hold: 0 Hz, amplitude 0), ``ssb_param_init``
+  and ``ssb_run`` (#14, #15), ``ra_param_set`` for every tone (#13: ra_en is whether the
+  tone has a sequence, group_count its segments), then, when a sequence is loaded,
+  ``awg_sequency_num_set`` and ``awg_sequency_time_set`` (#26, #27).  The output then
+  waits for its trigger input (manual §2: AWG0 DIO7, AWG1 DIO8, both DIO6).
+  ``ra_param_init`` (#16) is not called: the manual's run steps do not name it and the
+  vendor program never calls it;
+* all off: per output ``ra_stop``, ``awg_rst``, every tone's sequence cleared and its
+  amplitude 0, ``ssb_param_init`` and ``ssb_run``.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from typing import Any, Callable
+
+from .backend import AddressingCardError, PxieBackend, card_bus, card_id_text, checked
+from .config import AWGS, CardConfig, TICK_NS, card_issues, tone_mode
+
+_LOG = logging.getLogger("zlc_atom.devices.addressing")
+
+#: ``ClockCard_REFCLK_Mode``'s codes (vendor DLL description #9).
+CLOCK_MODES = {"internal": 0, "external": 1}
+#: ``ClockCard_REFCLK_Freq``'s values in MHz (#10): internal is 125 MHz only.
+CLOCK_MHZ = (125, 10)
+#: ``setParams``'s gain/switch mode and frequency-change interval: gain mode, no interval (the
+#: addressing firmware's tones keep their frequency; the vendor manual calls both inert).
+AMP_MODE_GAIN, A_SHIFT = 0, 0
+
+#: What only the hardware can say: shown in the editor and the device's documentation until confirmed.
+HARDWARE_CHECKS = (
+    "That awg_sequency_num_set(N - 1) plays N segments: the DLL description calls its value the number of "
+    "segments to play, but the vendor program passes its segment count minus one; v3 passes N - 1.",
+    "Whether an output needs Write to card again after a sequence has played before it answers its next "
+    "trigger (the vendor documents neither way; v3 marks the output not armed after Trigger once).",
+    "Whether ra_run (Trigger once) starts the sequence at once or arms the output for its trigger input.",
+    "The full scale of the initial phase code (the lab's tables reach 14912; shown as a raw code).",
+    "Which output carries the tones in 1 x 128 mode (the vendor manual calls the tone mode inert in its own program).",
+    "Whether Clock_Sync_End may be repeated on an already synchronised card, and that changing the clock "
+    "needs PC_Reset first (vendor manual); v3 does not reset at open.",
+    "That All off (sequences stopped and cleared, every amplitude 0) leaves both outputs silent.",
+)
+
+
+def _wait(seconds: float) -> None:
+    time.sleep(seconds)
+
+
+class AddressingCard:
+    """One opened card: its facts, what it holds, and the actions on it."""
+
+    model = "Biaozhang PXIED01GXZ neutral-atom addressing card"
+
+    def __init__(self, backend: PxieBackend, *, card_id: int, clock_mode: str = "internal", clock_mhz: int = 125,
+                 tone_mode_name: str = "2x64", identity: str = "", model: str = "",
+                 wait: Callable[[float], None] = _wait) -> None:
+        if clock_mode not in CLOCK_MODES:
+            raise ValueError(f"reference clock must be internal or external, not {clock_mode!r}")
+        if clock_mhz not in CLOCK_MHZ or (clock_mode == "internal" and clock_mhz != 125):
+            raise ValueError("the internal reference clock is 125 MHz; an external one is 10 or 125 MHz")
+        self.ssb_mode, self.channels, _label = tone_mode(tone_mode_name)
+        self.backend, self.card_id = backend, int(card_id)
+        self.clock_mode, self.clock_mhz, self.tone_mode = clock_mode, int(clock_mhz), tone_mode_name
+        self.identity = identity or f"addressing:{card_id_text(card_id)}"
+        if model:
+            self.model = model
+        self._wait = wait
+        self._lock = threading.RLock()
+        self.opened = False
+        #: The configuration last written to the card in full (None: none, or All off since).
+        self.on_card: CardConfig | None = None
+        #: The configuration a successful Write made the device's own.
+        self.saved: CardConfig | None = None
+        #: Per output: its sequence is loaded and waits for a trigger.
+        self.armed = [False, False]
+        #: Both outputs were switched off (All off, Stop all) and nothing was written since.
+        self.safe = False
+        self.temperature_c: float | None = None
+        #: Who is told when the card changes outside an editor command (the editor, once opened).
+        self.listeners: list[Callable[[], None]] = []
+        from .editor import AddressingEditor
+
+        self.editor = AddressingEditor(self)
+
+    # ---------------------------------------------------------------- calls
+    def _call(self, function: str, *args: Any) -> Any:
+        answer = getattr(self.backend, function)(self.card_id, *args)
+        if function == "Card_ReadTemp":
+            code, value = answer
+            checked(function, code)
+            return value
+        checked(function, answer)
+        return answer
+
+    @property
+    def card_text(self) -> str:
+        return card_id_text(self.card_id)
+
+    @property
+    def bus(self) -> int:
+        return card_bus(self.card_id)
+
+    def _told(self) -> None:
+        for listener in list(self.listeners):
+            try:
+                listener()
+            except Exception:  # noqa: BLE001 -- a window that cannot be told never fails the card
+                _LOG.exception("addressing editor notice failed")
+
+    # ----------------------------------------------------------------- open
+    def found_cards(self) -> tuple[int, ...]:
+        """``Card_Find``: the card ids on this computer."""
+
+        code, ids = self.backend.Card_Find()
+        if code < 0:
+            raise AddressingCardError("Card_Find", int(code))
+        return tuple(int(card) for card in ids)
+
+    def open(self) -> None:
+        """Find, open, clock and mode the card, then switch its outputs off."""
+
+        with self._lock:
+            found = self.found_cards()
+            if self.card_id not in found:
+                listed = ", ".join(f"{card_id_text(card)} (bus {card_bus(card)})" for card in found) or "none"
+                raise AddressingCardError("Card_Find", -4, f"card {self.card_text} (bus {self.bus}) is not among the "
+                                          f"cards found: {listed}; choose one of them in Init (no other card is opened)")
+            # A handle an earlier open of this card left is released first (the DLL cannot be asked); the
+            # vendor program's open does the same and waits 100 ms between.
+            self.backend.Card_Close(self.card_id)
+            self._wait(0.1)
+            self._call("Card_Open")
+            self.opened = True
+            try:
+                self._call("ClockCard_REFCLK_Freq", self.clock_mhz)
+                self._wait(0.001)
+                self._call("ClockCard_REFCLK_Mode", CLOCK_MODES[self.clock_mode])
+                self._call("Clock_Sync_End")
+                self._call("setParams", self.ssb_mode, AMP_MODE_GAIN, A_SHIFT)
+                self.read_temperature()
+                self.all_off()
+            except BaseException:
+                self.close()
+                raise
+            _LOG.info("OPENED card=%s bus=%d clock=%s/%d MHz tones=%s device=%s", self.card_text, self.bus,
+                      self.clock_mode, self.clock_mhz, self.tone_mode, self.identity)
+
+    def close(self) -> None:
+        """Release the card; its outputs keep what they play (All off switches them off)."""
+
+        with self._lock:
+            self.editor.close()
+            if self.opened:
+                self.opened = False
+                self.backend.Card_Close(self.card_id)
+                _LOG.info("CLOSED card=%s device=%s", self.card_text, self.identity)
+
+    def _require_open(self) -> None:
+        if not self.opened:
+            raise RuntimeError(f"addressing card {self.card_text} is not open")
+
+    # ---------------------------------------------------------------- write
+    def write(self, config: CardConfig) -> None:
+        """Program both outputs with ``config`` and leave each waiting for its trigger; it becomes the saved one.
+
+        Refused, with every reason, when the table cannot be written as it stands.
+        """
+
+        issues = card_issues(config, self.channels)
+        if issues:
+            raise ValueError("not written: " + "; ".join(issues))
+        with self._lock:
+            self._require_open()
+            self.on_card, self.armed = None, [False, False]
+            self.safe = False
+            for awg in config.awgs:
+                self._program(awg)
+            self.on_card, self.saved = config, config
+            self.armed = [awg.segment_count > 0 for awg in config.awgs]
+            _LOG.info("WRITTEN card=%s digest=%s awg0=%d tones/%d segments awg1=%d tones/%d segments device=%s",
+                      self.card_text, config.digest(), len(config.awgs[0].rows), config.awgs[0].segment_count,
+                      len(config.awgs[1].rows), config.awgs[1].segment_count, self.identity)
+
+    def _program(self, awg) -> None:
+        number = awg.awg
+        self._call("ra_stop", number)
+        self._call("awg_rst", number)
+        tones = {tone.index: tone for tone in awg.rows}
+        for channel in range(self.channels):
+            tone = tones.get(channel)
+            self._call("ssb_param_set", number, channel, *((tone.frequency_hz, tone.amplitude, tone.phase) if tone else (0, 0, 0)))
+        self._call("ssb_param_init", number)
+        self._call("ssb_run", number)
+        for channel in range(self.channels):
+            tone = tones.get(channel)
+            if tone is None:
+                self._call("ra_param_set", number, channel, 0, 0, (), (), ())
+            else:
+                self._call("ra_param_set", number, channel, 1 if tone.segments else 0, tone.segments, tone.sequence_ids,
+                           tone.sequence_amplitude, tone.sequence_phase)
+        if awg.segment_count:
+            # The segments played minus one: what the vendor program passes (its IL subtracts 1 from
+            # Sequency_Num), where the DLL description says only "the number of segments to play".
+            self._call("awg_sequency_num_set", number, awg.segment_count - 1)
+            self._call("awg_sequency_time_set", number, awg.segment_ticks)
+
+    # -------------------------------------------------------------- actions
+    def trigger_once(self, awg: int) -> None:
+        """One software start of ``awg``'s loaded sequence (``ra_run``), for a test without the trigger line."""
+
+        with self._lock:
+            self._require_open()
+            if not self.armed[awg]:
+                raise RuntimeError(f"{AWGS[awg]['label']} has no sequence waiting: Write to card first")
+            self._call("ra_run", awg)
+            # Whether it re-arms by itself is not documented: it is shown as not armed until written again.
+            self.armed[awg] = False
+            _LOG.info("TRIGGERED awg=%d card=%s device=%s", awg, self.card_text, self.identity)
+
+    def stop(self, awg: int) -> None:
+        """Leave ``awg``'s sequence and reset its sequencer (``ra_stop``, ``awg_rst``; the loaded tables stay)."""
+
+        with self._lock:
+            self._require_open()
+            self._call("ra_stop", awg)
+            self._call("awg_rst", awg)
+            self.armed[awg] = False
+            _LOG.info("STOPPED awg=%d card=%s device=%s", awg, self.card_text, self.identity)
+
+    def all_off(self) -> None:
+        """Both outputs silent: sequences stopped and cleared, every tone's amplitude 0."""
+
+        with self._lock:
+            self._require_open()
+            self.on_card, self.armed = None, [False, False]
+            for number in (0, 1):
+                self._call("ra_stop", number)
+                self._call("awg_rst", number)
+                for channel in range(self.channels):
+                    self._call("ra_param_set", number, channel, 0, 0, (), (), ())
+                for channel in range(self.channels):
+                    self._call("ssb_param_set", number, channel, 0, 0, 0)
+                self._call("ssb_param_init", number)
+                self._call("ssb_run", number)
+            self.safe = True
+            _LOG.info("ALL OFF card=%s device=%s", self.card_text, self.identity)
+
+    def read_temperature(self) -> float:
+        with self._lock:
+            self._require_open()
+            self.temperature_c = round(float(self._call("Card_ReadTemp")), 2)
+            return self.temperature_c
+
+    # ----------------------------------------------------------------- facts
+    def holds_saved(self) -> bool:
+        """The card holds the saved configuration as written (not switched off since)."""
+
+        return self.saved is not None and self.on_card is not None and self.on_card.card_digest() == self.saved.card_digest()
+
+    def board(self) -> dict[str, Any]:
+        return {"card_id": self.card_text, "bus": self.bus, "opened": self.opened, "clock_mode": self.clock_mode,
+                "clock_mhz": self.clock_mhz, "tone_mode": self.tone_mode, "temperature_c": self.temperature_c,
+                "model": self.model, "backend": self.backend.description}
+
+    def device_info(self) -> dict[str, str]:
+        return {"model": self.model, "card": f"{self.card_text} (bus {self.bus})", "driver": self.backend.description}
+
+
+__all__ = ["AddressingCard", "CLOCK_MHZ", "CLOCK_MODES", "HARDWARE_CHECKS"]
