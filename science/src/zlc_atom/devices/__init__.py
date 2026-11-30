@@ -239,10 +239,15 @@ class RecordQueue:
             self._condition.notify_all()
 
 
-def discovered(instance: str, parameters: dict) -> dict:
-    """One hardware-scan find: the id (and name) it suggests, as v2's scan named it, and its parameters."""
+def discovered(instance: str, parameters: dict, note: str = "") -> dict:
+    """One hardware-scan find: the id (and name) it suggests, as v2's scan named it, and its parameters; ``note``, one
+    line for the operator on what hardware this is (an addressing card's bus and location), shown with the find in the
+    Device Manager and never part of the row it adds."""
 
-    return {"instance_id": instance, "role": instance, "parameters": dict(parameters)}
+    found = {"instance_id": instance, "role": instance, "parameters": dict(parameters)}
+    if note:
+        found["note"] = str(note)
+    return found
 
 
 def underscored(text: object) -> str:

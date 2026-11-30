@@ -32,13 +32,27 @@ impl Entry {
     }
 }
 
+/// One find of the last hardware scan: the row it would add, and the scan's one line on what hardware it found
+/// (`note`, for the operator: an addressing card's bus and location). The line is the scan's, never the row's:
+/// Add puts the entry alone into the draft, so it is in no apparatus file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Find { pub entry: Entry, pub note: Option<String> }
+
+impl Find {
+    fn tree(&self) -> Value {
+        let mut tree = self.entry.tree();
+        if let Some(note) = &self.note { tree["note"] = json!(note); }
+        tree
+    }
+}
+
 pub struct Apparatus {
     pub path: PathBuf,
     pub simulation: Map<String, Value>,
     pub draft: Vec<Entry>,
     /// The draft as last read or saved (dirty = differs).
     baseline: Value,
-    pub discovered: Vec<Entry>,
+    pub discovered: Vec<Find>,
     /// Why the file at `path` was not read in full (it could not be read, or entries or
     /// settings were left out): the draft is not that file, and Save does not replace it
     /// unless asked to (v2 `_path_unread`).
@@ -73,7 +87,7 @@ pub enum Settling { Init, Apply, Close(String), Shutdown, Restart { device: Stri
 /// A hardware scan in flight: who asked, the types still to answer (`queued`: of them, those not
 /// asked yet, waiting for a type of their resource kind), what came back, the bound resources every
 /// type is handed, and those of a kind a scanned type binds, which it passed over (`COM3 (n100)`).
-pub struct Scan { request: u64, asked: Vec<String>, pending: Vec<String>, queued: Vec<String>, found: Vec<Entry>, reasons: Vec<(String, Vec<String>)>,
+pub struct Scan { request: u64, asked: Vec<String>, pending: Vec<String>, queued: Vec<String>, found: Vec<Find>, reasons: Vec<(String, Vec<String>)>,
                   excluded: Vec<String>, passed: Vec<String> }
 
 /// What a row's resolve answer comes to (`pin`): the row it opens as (with what was found), the
@@ -465,7 +479,10 @@ impl Workbench {
                     let role = item["role"].as_str().map(str::trim).filter(|role| !role.is_empty()).unwrap_or(&instance_id).to_owned();
                     let kind = item["type_id"].as_str().filter(|kind| self.catalog.get(kind).is_some_and(|item| item.is_device())).unwrap_or(type_id);
                     match parameters(kind, item["parameters"].as_object().unwrap_or(&Map::new())) {
-                        Ok(parameters) => finds.push(Entry { instance_id, role, type_id: kind.to_owned(), parameters, units: BTreeMap::new() }),
+                        Ok(parameters) => finds.push(Find {
+                            entry: Entry { instance_id, role, type_id: kind.to_owned(), parameters, units: BTreeMap::new() },
+                            note: item["note"].as_str().map(str::trim).filter(|note| !note.is_empty()).map(str::to_owned),
+                        }),
                         Err(error) => reasons.push(error),
                     }
                 }
@@ -497,7 +514,7 @@ impl Workbench {
         let rank = |family: &String| scan.asked.iter().position(|asked| asked == family).unwrap_or(usize::MAX);
         for (_, families) in &mut scan.reasons { families.sort_by_key(rank); }
         scan.reasons.sort_by_key(|(_, families)| families.first().map_or(usize::MAX, rank));
-        scan.found.sort_by_key(|entry| rank(&entry.type_id));
+        scan.found.sort_by_key(|find| rank(&find.entry.type_id));
         let count = scan.found.len();
         let mut message = format!("discovered {count} device{}", if count == 1 { "" } else { "s" });
         for (reason, families) in &scan.reasons { message.push_str(&format!("; {}: {reason}", families.join(", "))); }
@@ -510,7 +527,9 @@ impl Workbench {
     }
 
     pub(crate) fn add_discovered(&mut self, id: &str) -> Result<Value, String> {
-        let entry = self.apparatus.discovered.iter().find(|entry| entry.instance_id == id).cloned().ok_or_else(|| format!("No discovered device {id:?}"))?;
+        // The row alone: the scan's note stays the scan's.
+        let entry = self.apparatus.discovered.iter().find(|find| find.entry.instance_id == id).map(|find| find.entry.clone())
+            .ok_or_else(|| format!("No discovered device {id:?}"))?;
         // v2's words for a device already there; a node's id is said as Add device says it.
         // A loaded device the draft dropped comes back as itself (Apply keeps it open).
         if self.apparatus.draft.iter().any(|item| item.instance_id == entry.instance_id || item.role == entry.role) {
@@ -1434,7 +1453,7 @@ impl Workbench {
             "types": self.catalog.devices().map(crate::TypeDescriptor::summary).collect::<Vec<_>>(),
             "unavailable": self.catalog.errors.iter().map(|(module, reason)| json!({"module": module, "reason": reason})).collect::<Vec<_>>(),
             "templates": self.catalog.templates.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>(),
-            "discovered": self.apparatus.discovered.iter().map(Entry::tree).collect::<Vec<_>>(),
+            "discovered": self.apparatus.discovered.iter().map(Find::tree).collect::<Vec<_>>(),
             "action": action,
             "report": {"text": self.report.0, "severity": self.report.1},
             // v2's busy words: the scan, else the device change under way.

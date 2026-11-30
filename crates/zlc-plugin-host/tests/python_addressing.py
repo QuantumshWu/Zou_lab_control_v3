@@ -585,6 +585,8 @@ class RealCard(unittest.TestCase):
                 found, notes = device_types._discover()
                 self.assertEqual([(item['instance_id'], item['parameters']['location']) for item in found],
                                  [('addressing_44f8a8', VIRTUAL_PCI[0].location)])
+                # The scan's line on the card: its bus today and its location (the Device Manager shows it with the find).
+                self.assertEqual(found[0]['note'], f'PCI bus 23 (0x170000) · {VIRTUAL_PCI[0].location}')
                 self.assertIn('card 0x070000 (bus 7) is not offered', notes[0])
                 self.assertEqual(device_types._resolve({'dll_path': 'x', 'location': ''}, frozenset())['found'],
                                  {'location': VIRTUAL_PCI[0].location})

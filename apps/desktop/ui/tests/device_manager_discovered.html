@@ -17,8 +17,10 @@ const frame=()=>new Promise(resolve=>requestAnimationFrame(()=>resolve()));
 
 const discovered=[
   {instance_id:'dcam_0',role:'dcam_0',type_id:'camera.dcam',parameters:{}},
-  {instance_id:'addressing_44f8a8',role:'addressing_44f8a8',type_id:'addressing.biaozhang_pxied01',parameters:{location:'PCIROOT(0)#PCI(1C04)#PCI(0000)#PCI(0800)#PCI(0000)'}},
-  {instance_id:'addressing_5b1d0e',role:'addressing_5b1d0e',type_id:'addressing.biaozhang_pxied01',parameters:{location:'PCIROOT(0)#PCI(1C04)#PCI(0000)#PCI(1000)#PCI(0000)'}},
+  {instance_id:'addressing_44f8a8',role:'addressing_44f8a8',type_id:'addressing.biaozhang_pxied01',parameters:{location:'PCIROOT(0)#PCI(1C04)#PCI(0000)#PCI(0800)#PCI(0000)'},
+   note:'PCI bus 19 (0x130000) · PCIROOT(0)#PCI(1C04)#PCI(0000)#PCI(0800)#PCI(0000)'},
+  {instance_id:'addressing_5b1d0e',role:'addressing_5b1d0e',type_id:'addressing.biaozhang_pxied01',parameters:{location:'PCIROOT(0)#PCI(1C04)#PCI(0000)#PCI(1000)#PCI(0000)'},
+   note:'PCI bus 26 (0x1A0000) · PCIROOT(0)#PCI(1C04)#PCI(0000)#PCI(1000)#PCI(0000)'},
   {instance_id:'dg4000_USB0__0x1AB1__0x0641',role:'dg4000_USB0__0x1AB1__0x0641',type_id:'waveform.dg4000',parameters:{}},
 ];
 const device=(instance_id,role,type_id,family,more={})=>({instance_id,role,type_id,family,controls:[],state:'open',pending:null,error:null,claimed_by:[],physical_outputs:[],commands:[],published:false,publishable:true,...more});
@@ -50,6 +52,16 @@ try {
       const lines=[textTop(title),textTop(detail),textTop(add)];
       assert(Math.max(...lines)-Math.min(...lines)<0.75,`${title.textContent}: text tops (name, type line, Add) ${lines.map(y=>y.toFixed(2)).join(', ')}`);
     }
+  });
+  await check('a find\'s note follows its type and id, cut at the row\'s end, the whole row in its tooltip; Add sends the id alone',async()=>{
+    const rows=[...view.root.querySelectorAll('.config-column.right .group')[0].querySelectorAll('.list-row')];
+    const card=rows[1],detail=card.querySelector('.list-detail');
+    assert(detail.textContent==='addressing.biaozhang_pxied01 · addressing_44f8a8 · PCI bus 19 (0x130000) · PCIROOT(0)#PCI(1C04)#PCI(0000)#PCI(0800)#PCI(0000)',`detail ${detail.textContent}`);
+    assert(card.title==='addressing_44f8a8\naddressing.biaozhang_pxied01 · addressing_44f8a8 · PCI bus 19 (0x130000) · PCIROOT(0)#PCI(1C04)#PCI(0000)#PCI(0800)#PCI(0000)',`tooltip ${card.title}`);
+    assert(getComputedStyle(detail).textOverflow==='ellipsis'&&detail.getBoundingClientRect().right<=card.querySelector('button').getBoundingClientRect().left,'the line runs under Add');
+    assert(rows[0].querySelector('.list-detail').textContent==='camera.dcam · dcam_0','a find without a note says its type and id only');
+    card.querySelector('button').click();
+    const sent=calls.at(-1);assert(JSON.stringify(sent)===JSON.stringify({action:'add_discovered',instance_id:'addressing_44f8a8'}),`Add sent ${JSON.stringify(sent)}`);
   });
   await check('the loaded session: a name over its type, the commands beside them',async()=>{
     const rows=[...view.root.querySelectorAll('.config-column.right .group')[1].querySelectorAll('.list-row')];

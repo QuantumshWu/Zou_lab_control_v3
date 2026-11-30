@@ -39,7 +39,8 @@ export type Apparatus = {
   types: DeviceType[];
   unavailable: { module: string; reason: string }[];
   templates: string[];
-  discovered: { instance_id: string; type_id: string; role: string; parameters?: Record<string, unknown> }[];
+  /** The last scan's finds; `note`: the scan's one line on the hardware found (never part of the row Add puts in the draft). */
+  discovered: { instance_id: string; type_id: string; role: string; parameters?: Record<string, unknown>; note?: string }[];
   action: "init" | "apply" | "shut_down" | null;
   busy: string | null;
   /** The Device Manager's last line (v2 _report): text and its status word. */
