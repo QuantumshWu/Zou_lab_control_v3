@@ -102,8 +102,6 @@ class AddressingEditorWindow {
     csvPopup;
     csvPath = new PathEdit(() => { }, () => void this.browse(this.csvPath, "import_csv"));
     csvSegment;
-    ticks;
-    tickTime = new Readout("", true);
     facts = new Map();
     peakLabel = element("span", "row-label", "Peak sum");
     issues = element("div", "addr-issues");
@@ -185,14 +183,8 @@ class AddressingEditorWindow {
         }, { role: "primary" }).root);
         csv.append(row("File", this.csvPath.root), row("Segment length (ns)", this.csvSegment.spin.root), csvActions);
         this.csvPopup = new Popup(this.fileButton, csv, ["--addr-popup-min-w", "--addr-popup-min-h"]);
-        // What the program compiles to, and its one setting: the segment length.
+        // What the program compiles to; its resolution is derived from the program (no setting).
         const timing = element("div", "addr-toolbar addr-summary");
-        this.ticks = new NumberBox("Segment length", true, () => [1, null], () => 1, value => {
-            if (value !== this.output()?.segment_ticks)
-                this.send("set_timing", { awg: this.awg, segment_ticks: value }, "Setting the segment length…");
-        });
-        this.ticks.spin.root.title = "Each segment's length, in ticks of the card's sequence clock";
-        timing.append(element("span", "row-label", "Segment length (ticks)"), this.ticks.spin.root, this.tickTime.root);
         for (const [key, words] of [["duration", "Duration"], ["segments", "Segments"], ["resolution", "Resolution"], ["peak", ""]]) {
             const value = new Readout("", true);
             this.facts.set(key, value);
@@ -540,11 +532,11 @@ class AddressingEditorWindow {
         if (path)
             edit.value = path;
     }
-    /** An import's popup, its length box at the chosen output's segment length (SPEC §7.9: a default with a source). */
+    /** An import's popup, its length box at the chosen output's derived resolution (the card's tick when it has none). */
     openAtSegment(popup, box) {
         const output = this.output();
         if (!popup.open && output)
-            box.show(output.segment_ticks * this.tickNs());
+            box.show(output.compiled.grid_ns || this.tickNs());
         popup.toggle();
     }
     fileMenu() {
@@ -619,17 +611,12 @@ class AddressingEditorWindow {
         for (const button of [this.up, this.down, this.duplicate, this.remove])
             button.disabled = !live || !entry;
         this.fileButton.disabled = !live || !output;
-        if (output) {
-            this.ticks.show(output.segment_ticks);
-            setText(this.tickTime.root, `= ${timeText(output.segment_ticks * this.tickNs() * 1e-9)}`);
-        }
-        this.ticks.disabled = !live || !output;
         const fact = (key, text) => { const readout = this.facts.get(key); if (readout)
             setText(readout.root, text); };
         if (compiled && output) {
             fact("duration", timeText(compiled.duration_ns * 1e-9));
             fact("segments", `${compiled.segments_used} / ${compiled.segments_limit}`);
-            fact("resolution", timeText(compiled.resolution_ns * 1e-9));
+            fact("resolution", compiled.grid_ns ? `${timeText(compiled.grid_ns * 1e-9)} (${compiled.grid_set_by})` : "—");
             const where = compiled.peak_segment === null ? "before the trigger" : `segment ${compiled.peak_segment}`;
             fact("peak", `${compiled.peak_sum} / ${output.amplitude_limit}, ${where}`);
             const peak = this.facts.get("peak").root;
