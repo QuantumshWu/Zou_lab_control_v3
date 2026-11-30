@@ -522,6 +522,20 @@ class Run(unittest.TestCase):
         self.assertEqual([output.name for output in declared.physical_outputs], ['addressing'])
         self.assertIn('make_safe', declared.concurrent)
 
+    def test_all_off_tries_every_step_of_both_outputs_and_is_safe_only_when_all_succeed(self):
+        opened, backend, _config = self.armed_card()
+        opened.write(CardConfig((AwgConfig(0), AwgConfig(1, (Tone(0, 5, 3000),))), ()))
+        backend.fail['ssb_run'] = -3
+        with self.assertRaisesRegex(RuntimeError, r'2 steps failed .*ssb_run returned -3.*ssb_run returned -3'):
+            opened.make_safe('addressing')
+        self.assertEqual(backend.amplitudes(0x170000, 1)[0], 0, 'the second output was switched off after the first failed')
+        self.assertEqual([call[2] for call in backend.calls if call[0] == 'ssb_run'][-2:], [0, 1])
+        self.assertFalse(opened.safe)
+        self.assertEqual(opened.snapshot()['state'], 'not the saved configuration')
+        del backend.fail['ssb_run']
+        opened.all_off()
+        self.assertTrue(opened.safe)
+
     def test_the_run_record_names_the_configuration_once_and_holds_no_tables(self):
         opened, _backend, config = self.armed_card()
         record = opened.snapshot()

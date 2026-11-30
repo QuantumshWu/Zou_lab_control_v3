@@ -292,29 +292,48 @@ class AddressingCard:
             _LOG.info("STOPPED awg=%d card=%s device=%s", awg, self.card_text, self.identity)
 
     def all_off(self) -> None:
-        """Both outputs silent: sequences stopped and cleared, every tone's amplitude 0."""
+        """Both outputs silent: sequences stopped and cleared, every tone's amplitude 0.
+
+        Every step of both outputs is tried whatever another answered (SPEC §7.3): one failed call never
+        leaves the other output playing.  Only when all succeed is the card safe; otherwise every failed
+        step is named in one error.
+        """
 
         with self._lock:
             self._require_open()
-            self.on_card, self.armed = None, [False, False]
+            self.on_card, self.armed, self.safe = None, [False, False], False
+            failed: list[str] = []
+
+            def attempt(function: str, *args: Any) -> None:
+                try:
+                    self._call(function, *args)
+                except Exception as error:  # noqa: BLE001 -- collected: the remaining steps still run
+                    failed.append(str(error) if isinstance(error, AddressingCardError) else f"{function}: {error}")
+
             for number in (0, 1):
-                self._call("ra_stop", number)
-                self._call("awg_rst", number)
+                attempt("ra_stop", number)
+                attempt("awg_rst", number)
                 for channel in range(self.channels):
-                    self._call("ra_param_set", number, channel, 0, 0, (), (), ())
+                    attempt("ra_param_set", number, channel, 0, 0, (), (), ())
                 for channel in range(self.channels):
-                    self._call("ssb_param_set", number, channel, 0, 0, 0)
-                self._call("ssb_param_init", number)
-                self._call("ssb_run", number)
+                    attempt("ssb_param_set", number, channel, 0, 0, 0)
+                attempt("ssb_param_init", number)
+                attempt("ssb_run", number)
+            if failed:
+                _LOG.warning("ALL OFF FAILED card=%s steps=%d device=%s", self.card_text, len(failed), self.identity)
+                raise RuntimeError(f"All off did not complete on card {self.card_text}: {len(failed)} steps failed "
+                                   f"(the others were done): " + "; ".join(failed))
             self.safe = True
             _LOG.info("ALL OFF card=%s device=%s", self.card_text, self.identity)
 
     def make_safe(self, output: str) -> None:
-        """Stop all: both outputs all off; the window is told (it shows the card off until Write to card)."""
+        """Stop all: both outputs all off; the window is told either way (it shows the card off until Write to card)."""
 
         del output
-        self.all_off()
-        self._told()
+        try:
+            self.all_off()
+        finally:
+            self._told()
 
     def snapshot(self) -> dict[str, object]:
         """The run record's account of this card, read once per run: the saved configuration's identifier and
