@@ -225,7 +225,10 @@ class AddressingEditor:
             if not self.is_open:
                 self.is_open = True
                 self._start_from_saved()
-                self._say("Draft is the saved configuration" if self.card.saved else "No saved configuration yet")
+                if self.card.restore_note:
+                    self._say(f"The card is off: {self.card.restore_note}", "warning")
+                else:
+                    self._say("Draft is the saved configuration" if self.card.saved else "No saved configuration yet")
             self.tell(everything=True)
 
     def close(self) -> None:

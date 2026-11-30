@@ -440,5 +440,61 @@ class RealCard(unittest.TestCase):
         self.assertEqual(lines[-2:], ['WinDriver6 service: Running', 'WDAPI1020.dll in System32: present'])
 
 
+class Saved(unittest.TestCase):
+    """The saved configuration between opens (its file in a temporary folder; the native helper writes it)."""
+
+    def setUp(self):
+        import os
+        engine = pathlib.Path(__file__).resolve().parents[3] / 'bin' / 'engine' / 'zlc-desktop.exe'
+        if 'ZLC_NATIVE_EXECUTABLE' not in os.environ and not engine.is_file():
+            self.skipTest('the native helper (zlc-desktop) writes files: set ZLC_NATIVE_EXECUTABLE')
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+
+    def test_a_written_configuration_is_written_back_at_the_next_open(self):
+        from zlc_atom.devices.addressing.store import ConfigStore
+
+        store = ConfigStore(pathlib.Path(self.folder.name) / 'addressing_1.json')
+        backend = InMemoryPxie()
+        first, _ = card(backend, store=store)
+        first.editor.open(None)
+        command('import_shape', first, path=self.write('pi.txt', b'1\n'), sample_ns=8)
+        command('set_tones', first, awg=1, tones=[{'index': 2, 'frequency_hz': 80_000_000, 'label': 'atom B'}])
+        command('set_program', first, awg=1, items=json.dumps([{'tones': [2], 'shape': 'pi', 'scale': 1200, 'gap_ns': 16}]))
+        written = command('write', first)
+        first.close()
+        self.assertTrue(store.path.is_file())
+        again, _ = card(backend, store=store)
+        self.assertEqual(again.saved.digest(), written['saved_digest'])
+        self.assertTrue(again.holds_saved() and not again.safe and again.armed == [False, True])
+        self.assertEqual(backend.sequences[(0x170000, 1, 2)][2], (0, 0, 0, 0, 1200, 1200))
+        again.editor.open(None)
+        state = command('state', again)
+        self.assertFalse(state['dirty'])
+        self.assertEqual(state['awgs'][1]['tones'][0]['label'], 'atom B')
+        again.close()
+        # The same configuration on a card opened in a mode it does not fit: kept, not written, the card off.
+        narrow = AddressingCard(backend, card_id=0x170000, wait=lambda seconds: None, store=store, tone_mode_name='2x64')
+        store.save(store.load().with_awg(AwgConfig(1, (Tone(100),), ())))
+        narrow.open()
+        self.assertTrue(narrow.safe)
+        self.assertIn('was not written back', narrow.restore_note)
+
+    def test_an_unreadable_file_leaves_the_card_off_and_says_why(self):
+        from zlc_atom.devices.addressing.store import ConfigStore
+
+        store = ConfigStore(self.write('addressing_1.json', b'{"format": "something else"}'))
+        opened, _ = card(store=store)
+        self.assertTrue(opened.safe)
+        self.assertIn('cannot be read', opened.restore_note)
+        opened.editor.open(None)
+        self.assertEqual(command('state', opened)['status_word'], 'warning')
+
+    def write(self, name, data):
+        path = pathlib.Path(self.folder.name) / name
+        path.write_bytes(data)
+        return str(path)
+
+
 if __name__ == '__main__':
     unittest.main()

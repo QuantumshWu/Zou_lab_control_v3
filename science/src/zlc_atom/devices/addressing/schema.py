@@ -9,6 +9,7 @@ from zlc_atom.authoring import AuthoringChoice, AuthoringField
 from .backend import PxieBackend, card_id_text, parse_card_id
 from .card import AddressingCard
 from .config import TONE_MODES
+from .store import ConfigStore
 
 CARD_ID_FIELD = AuthoringField(
     "card_id", "str", "Card", "", blank_label="the only card found",
@@ -32,15 +33,17 @@ def validate_card_values(values: Mapping[str, Any]) -> None:
         raise ValueError("the internal reference clock is 125 MHz")
 
 
-def opened_card(backend: PxieBackend, key: str, values: Mapping[str, Any], *, identity: str, model: str = "") -> AddressingCard:
-    """One card opened with an Init row's values (a blank card id is resolved before this)."""
+def opened_card(backend: PxieBackend, key: str, values: Mapping[str, Any], *, identity: str, model: str = "",
+                store: ConfigStore | None = None) -> AddressingCard:
+    """One card opened with an Init row's values (a blank card id is resolved before this), its saved
+    configuration (the row's, :class:`~.store.ConfigStore`) written back."""
 
     if not values.get("card_id"):
         raise ValueError("no card chosen: choose one of the cards found in Init")
     card_id = parse_card_id(values["card_id"])
     card = AddressingCard(backend, card_id=card_id, clock_mode=str(values["clock_mode"]), clock_mhz=int(values["clock_mhz"]),
                           tone_mode_name=str(values["tone_mode"]), identity=identity.format(card_id=card_id_text(card_id)),
-                          model=model)
+                          model=model, store=ConfigStore.for_row(key) if store is None else store)
     card.open()
     return card
 

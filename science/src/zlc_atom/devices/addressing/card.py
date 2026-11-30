@@ -37,6 +37,7 @@ from typing import Any, Callable
 from .backend import AddressingCardError, PxieBackend, card_bus, card_id_text, checked
 from .compile import CompiledAwg, compile_awg
 from .config import AWGS, CardConfig, tone_mode
+from .store import ConfigStore
 
 _LOG = logging.getLogger("zlc_atom.devices.addressing")
 
@@ -75,7 +76,7 @@ class AddressingCard:
     model = "Biaozhang PXIED01GXZ neutral-atom addressing card"
 
     def __init__(self, backend: PxieBackend, *, card_id: int, clock_mode: str = "internal", clock_mhz: int = 125,
-                 tone_mode_name: str = "2x64", identity: str = "", model: str = "",
+                 tone_mode_name: str = "2x64", identity: str = "", model: str = "", store: "ConfigStore | None" = None,
                  wait: Callable[[float], None] = _wait) -> None:
         if clock_mode not in CLOCK_MODES:
             raise ValueError(f"reference clock must be internal or external, not {clock_mode!r}")
@@ -88,6 +89,10 @@ class AddressingCard:
         if model:
             self.model = model
         self._wait = wait
+        #: Where a written configuration is kept for the next open (None: kept in memory only).
+        self.store = store
+        #: Why the saved configuration was not written back at open (empty: it was, or there was none).
+        self.restore_note = ""
         self._lock = threading.RLock()
         self.opened = False
         #: Each output's compiled digest as last written in full (None: none, or All off since).
@@ -141,7 +146,7 @@ class AddressingCard:
         return tuple(int(card) for card in ids)
 
     def open(self) -> None:
-        """Find, open, clock and mode the card, then switch its outputs off."""
+        """Find, open, clock and mode the card, then write its saved configuration back (none: all off)."""
 
         with self._lock:
             found = self.found_cards()
@@ -162,12 +167,31 @@ class AddressingCard:
                 self._call("Clock_Sync_End")
                 self._call("setParams", self.ssb_mode, AMP_MODE_GAIN, A_SHIFT)
                 self.read_temperature()
-                self.all_off()
+                self._restore()
             except BaseException:
                 self.close()
                 raise
             _LOG.info("OPENED card=%s bus=%d clock=%s/%d MHz tones=%s device=%s", self.card_text, self.bus,
                       self.clock_mode, self.clock_mhz, self.tone_mode, self.identity)
+
+    def _restore(self) -> None:
+        """The saved configuration written to the card again; when there is none, or it cannot be, all off."""
+
+        try:
+            saved = None if self.store is None else self.store.load()
+        except ValueError as error:
+            saved, self.restore_note = None, str(error)
+        if saved is not None:
+            try:
+                self.write(saved, keep=False)
+                _LOG.info("RESTORED card=%s digest=%s device=%s", self.card_text, saved.digest(), self.identity)
+                return
+            except ValueError as error:
+                # Not this card's any more (another tone mode): it stays saved, the card stays off.
+                self.saved, self.restore_note = saved, f"the saved configuration was not written back: {error}"
+        if self.restore_note:
+            _LOG.warning("NOT RESTORED card=%s: %s device=%s", self.card_text, self.restore_note, self.identity)
+        self.all_off()
 
     def close(self) -> None:
         """Release the card; its outputs keep what they play (All off switches them off)."""
@@ -189,8 +213,9 @@ class AddressingCard:
 
         return tuple(compile_awg(awg, config.shapes, self.channels) for awg in config.awgs)  # type: ignore[return-value]
 
-    def write(self, config: CardConfig) -> None:
-        """Program both outputs with ``config`` and leave each waiting for its trigger; it becomes the saved one.
+    def write(self, config: CardConfig, *, keep: bool = True) -> None:
+        """Program both outputs with ``config`` and leave each waiting for its trigger; it becomes the saved one
+        (``keep``: written to the store for the next open).
 
         Refused, with every reason, when it does not compile.
         """
@@ -207,6 +232,12 @@ class AddressingCard:
                 self._program(awg)
             self.on_card = tuple(awg.card_digest() for awg in compiled)
             self.saved, self._saved_card = config, self.on_card
+            self.restore_note = ""
+            if keep and self.store is not None:
+                try:
+                    self.store.save(config)
+                except Exception as error:
+                    raise RuntimeError(f"written to the card, but not saved for the next open ({self.store.path}): {error}") from error
             self.armed = [bool(awg.sequences) for awg in compiled]
             _LOG.info("WRITTEN card=%s digest=%s awg0=%d segments awg1=%d segments device=%s", self.card_text,
                       config.digest(), compiled[0].segment_count, compiled[1].segment_count, self.identity)
