@@ -1,6 +1,6 @@
 """The addressing card's editor window as the card's own commands.
 
-One open card's draft -- per output its segment grid, tone table and program of gates,
+One open card's draft -- per output its tone table and program of gates (the segment grid is derived from it),
 and the card's shape library -- and every action of its window: the vendor CSV in and
 out, shapes in, tone and program edits, Write to card, Trigger once, Stop, All off,
 Revert and Refresh.  The window (``addressing-editor``) and an MCP client are two
@@ -143,7 +143,7 @@ class AddressingEditor:
         meta = AWGS[awg.awg]
         notes = self._notes[awg.awg]
         return {
-            "awg": awg.awg, "label": meta["label"], "trigger_input": trigger_words([awg.awg]), "segment_ticks": awg.segment_ticks,
+            "awg": awg.awg, "label": meta["label"], "trigger_input": trigger_words([awg.awg]),
             "tones": [{"index": tone.index, "frequency_hz": tone.frequency_hz, "amplitude": tone.amplitude, "phase": tone.phase,
                        "label": tone.label, "note": notes.get(tone.index)} for tone in awg.tones],
             "program": program_json(awg.program), "compiled": compiled.summary(), "lanes": compiled.lanes(),
@@ -306,13 +306,6 @@ class AddressingEditor:
         else:
             self._say(f"{label}: program edited; it cannot be written as it stands ({len(compiled.issues)} issues)", "warning")
 
-    def set_timing(self, awg: int, segment_ticks: int) -> None:
-        ticks = integer(segment_ticks, "segment_ticks")
-        if not 1 <= ticks <= INT32_MAX:
-            raise ValueError(f"segment_ticks must be 1..{INT32_MAX}")
-        self._set(replace(self.draft.awg(awg), segment_ticks=ticks))
-        self._say(f"{AWGS[awg]['label']}: segments of {ticks * TICK_NS} ns; card unchanged")
-
     # --------------------------------------------------------------- shapes
     def _adopt(self, shape: Shape) -> tuple[str, str]:
         """``shape`` into the library without touching a shape already there (SPEC §7.5).  A shape is the same by its
@@ -384,7 +377,7 @@ class AddressingEditor:
         self._notes[awg].update(notes)
         compiled = self.compiled()[awg]
         said = [f"{AWGS[awg]['label']}: {len(config.tones)} tones and {len(shapes)} shapes read from {source.name}",
-                f"{compiled.segment_count} segments of {config.segment_ns} ns" if shapes else "no sequence"]
+                f"{compiled.segment_count} segments of {compiled.grid_ns} ns" if compiled.grid_ns else "no sequence"]
         if reused:
             said.append(f"{reused} shapes were already here and are used as they are")
         if renamed:
@@ -533,8 +526,6 @@ EDITOR_COMMANDS = (
                                                _int("first", "First tone", required=True), _int("count", "Count", required=True))),
     Command("editor_set_program", "Replace one output's whole program: gates {tones, shape, scale, phase?, gap_ns?, "
             "with_previous?} and blocks {repeat, items: [gate, ...]} (one level).", _awg_command("set_program"), (_AWG, _PROGRAM)),
-    Command("editor_set_timing", "Set one output's segment duration in ticks of 4 ns (its time resolution).",
-            _awg_command("set_timing"), (_AWG, _int("segment_ticks", "Segment duration (x 4 ns)", required=True))),
     Command("editor_import_shape", "Read a shape file (one sample per line: amplitude 0..1, optionally a phase code) into the "
             "card's shape library, a sample every sample_ns; name defaults to the file's name.", _card_command("import_shape"),
             (_PATH, _int("sample_ns", "Sample spacing (ns)", required=True), AuthoringField("name", "str", "Name")),

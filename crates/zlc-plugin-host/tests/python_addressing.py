@@ -51,7 +51,7 @@ class VendorTable(unittest.TestCase):
         exported, config, shapes, notes, compiled = roundtrip(data, 'hardware_config_10.csv', 1000)
         self.assertEqual(notes, {})
         self.assertEqual(len(config.tones), 49)
-        self.assertEqual(config.segment_ticks, 250)
+        self.assertEqual(compile_awg(config, shapes, 64).grid_ns, 1000)
         self.assertEqual([shape.name for shape in shapes][:2], ['hardware_config_10.csv#5', 'hardware_config_10.csv#6'])
         self.assertEqual(len(shapes), 6)
         self.assertEqual((shapes[0].sample_ns, len(shapes[0].samples_amplitude), max(shapes[0].samples_amplitude)), (1000, 501, 1.0))
@@ -98,8 +98,8 @@ class VendorTable(unittest.TestCase):
 
 
 class Compile(unittest.TestCase):
-    def awg(self, program, tones=(Tone(0, 1, 0), Tone(1, 2, 0), Tone(2, 3, 0)), ticks=2):
-        return compile_awg(AwgConfig(0, tones, tuple(program), ticks), (FLAT, RAMP), 64)
+    def awg(self, program, tones=(Tone(0, 1, 0), Tone(1, 2, 0), Tone(2, 3, 0)), shapes=(FLAT, RAMP)):
+        return compile_awg(AwgConfig(0, tones, tuple(program)), shapes, 64)
 
     def test_gates_land_on_the_grid_after_their_gaps_with_the_row_before_and_repeated(self):
         compiled = self.awg([Gate((0,), 'ramp', 1000, 7, 16),
@@ -126,10 +126,51 @@ class Compile(unittest.TestCase):
         self.assertEqual((ends_high.segment_count, ends_high.sequences[0][0]), (2, (500, 0)))
         ends_low = self.awg([Gate((0,), 'ramp', 400), Gate((1,), Shape('down', (1.0, 0.0), 8).name, 300, with_previous=True)])
         self.assertEqual(ends_low.segment_count, 4, 'the ramp ends at 0.25: one zero segment is added')
-        already = compile_awg(AwgConfig(0, (Tone(0),), (Gate((0,), 'down', 300),), 2), (Shape('down', (1.0, 0.0), 8),), 64)
+        already = compile_awg(AwgConfig(0, (Tone(0),), (Gate((0,), 'down', 300),)), (Shape('down', (1.0, 0.0), 8),), 64)
         self.assertEqual((already.segment_count, already.sequences[0][0]), (2, (300, 0)), 'already ending at 0: nothing added')
-        full = compile_awg(AwgConfig(0, (Tone(0),), (Gate((0,), 'long', 1),), 2), (Shape('long', (1.0,) * 4096, 8),), 64)
-        self.assertIn('the all-zero segment that ends it last 4097 segments', ' | '.join(full.issues))
+        full = compile_awg(AwgConfig(0, (Tone(0),), (Gate((0,), 'long', 1),)), (Shape('long', (1.0,) * 4096, 8),), 64)
+        self.assertIn("grid 8 ns is set by shape 'long' (8 ns samples); 4097 segments with the all-zero one", ' | '.join(full.issues))
+
+    def test_the_grid_is_the_greatest_common_divisor_of_what_the_program_plays(self):
+        from zlc_atom.devices.addressing.compile import program_grid
+
+        self.assertEqual(program_grid([]), (0, ''))
+        self.assertEqual(program_grid([(1000, "shape 'a' (1000 ns samples)")]), (1000, "set by shape 'a' (1000 ns samples)"))
+        self.assertEqual(program_grid([(12, 'a'), (8, 'b'), (8, 'c')])[0], 4)
+        self.assertEqual(program_grid([(12, 'a'), (8, 'b')])[1], 'set by the common divisor of a, b')
+        pi, wait = Shape('pi', (1.0,) * 3, 20), Shape('wait', (0.5,), 100)
+        cases = [([Gate((0,), 'pi', 100)], 20),                                     # one shape: its spacing
+                 ([Gate((0,), 'pi', 100), Gate((1,), 'wait', 100, gap_ns=40)], 20),   # gcd(20, 100, 40)
+                 ([Gate((0,), 'wait', 100), Gate((1,), 'wait', 100, gap_ns=60)], 20),  # gcd(100, 60)
+                 ([Gate((0,), 'wait', 100), Gate((1,), 'wait', 100, gap_ns=0)], 100),  # a zero gap sets nothing
+                 ([Gate((0,), 'wait', 100), Gate((1,), 'pi', 100, gap_ns=8, with_previous=True)], 20),  # an unused gap neither
+                 ([], 0)]
+        for program, grid in cases:
+            compiled = self.awg(program, shapes=(pi, wait))
+            self.assertTrue(compiled.ok, compiled.issues)
+            self.assertEqual(compiled.grid_ns, grid, program)
+        empty = self.awg([], shapes=(pi, wait))
+        self.assertEqual((empty.segment_count, empty.sequences, empty.grid_set_by), (0, {}, ''))
+        # The same waveform on the derived grid as on any finer one: a 100 ns sample is 5 segments of 20 ns.
+        mixed = self.awg([Gate((0,), 'wait', 100), Gate((1,), 'pi', 100, gap_ns=40)], shapes=(pi, wait))
+        self.assertEqual(mixed.sequences[0][0][:5], (50,) * 5)
+        self.assertEqual(mixed.segment_count, 5 + 2 + 3 + 1)
+
+    def test_a_grid_too_fine_for_4096_segments_says_what_set_it(self):
+        wait = Shape('wait', (1.0,) * 250, 1000)
+        compiled = self.awg([Gate((0,), 'wait', 100), Gate((1,), 'wait', 100, gap_ns=1004)], shapes=(wait,))
+        issue = ' | '.join(compiled.issues)
+        self.assertIn('grid 4 ns is set by the common divisor of', issue)
+        self.assertIn('gap 1004 ns in AWG0 (DAC1) row 2', issue)
+        self.assertIn('125251 segments (501004 ns)', issue)
+        self.assertIn('> 4096', issue)
+
+    def test_a_spacing_that_is_not_whole_card_ticks_is_refused(self):
+        from zlc_atom.devices.addressing.config import shape_from_samples
+
+        with self.assertRaisesRegex(ValueError, "a sample every 6 ns; the card's segments are whole numbers of 4 ns"):
+            shape_from_samples('odd', (1.0,), 6)
+        self.assertEqual(shape_from_samples('even', (1.0,), 8).sample_ns, 8)
 
     def test_a_tone_no_gate_plays_keeps_its_initial_amplitude_and_has_no_sequence(self):
         compiled = self.awg([Gate((0,), 'flat', 100)], tones=(Tone(0, 1, 50), Tone(1, 2, 40)))
@@ -138,10 +179,9 @@ class Compile(unittest.TestCase):
 
     def test_no_interpolation_no_overlap_and_every_reason_is_given(self):
         compiled = self.awg([Gate((0,), 'flat', 100), Gate((0,), 'ramp', 100, with_previous=True),
-                             Gate((1,), 'flat', 100, gap_ns=4), Gate((5,), 'nothing', 100)], ticks=4)
+                             Gate((1,), 'flat', 100, gap_ns=6), Gate((5,), 'nothing', 100)])
         issues = ' | '.join(compiled.issues)
-        self.assertIn("shape 'flat' has a sample every 8 ns, not a whole number of 16 ns segments", issues)
-        self.assertIn('row 3: its gap of 4 ns', issues)
+        self.assertIn('row 3: its gap of 6 ns is not a whole number of 4 ns', issues)
         self.assertIn("row 4: no shape named 'nothing'", issues)
         self.assertIn('tone 5 is not in the table', issues)
         self.assertIn('AWG0 (DAC1) tone 0: row 2 starts at 0 ns, before row 1 ends', issues)
@@ -154,7 +194,7 @@ class Compile(unittest.TestCase):
         self.assertIn('add up to 35000 in segment 1, more than 32767', ' | '.join(compiled.issues))
         opened, backend = card()
         before = len(backend.calls)
-        config = CardConfig((AwgConfig(0, tones, (Gate((0,), 'ramp', 20000), Gate((1,), 'ramp', 15000, with_previous=True)), 2), AwgConfig(1)),
+        config = CardConfig((AwgConfig(0, tones, (Gate((0,), 'ramp', 20000), Gate((1,), 'ramp', 15000, with_previous=True))), AwgConfig(1)),
                             (RAMP,))
         with self.assertRaisesRegex(ValueError, 'in segment 1, more than 32767'):
             opened.write(config)
@@ -164,7 +204,7 @@ class Compile(unittest.TestCase):
 
     def test_the_card_holds_at_most_4096_segments(self):
         long = Shape('long', (1.0,) * 4097, 8)
-        compiled = compile_awg(AwgConfig(0, (Tone(0),), (Gate((0,), 'long', 1),), 2), (long,), 64)
+        compiled = compile_awg(AwgConfig(0, (Tone(0),), (Gate((0,), 'long', 1),)), (long,), 64)
         self.assertIn('4097 segments', ' | '.join(compiled.issues))
 
     def test_phase_changes_are_said_in_one_place_and_invert(self):
@@ -172,7 +212,7 @@ class Compile(unittest.TestCase):
         self.assertEqual(phases_from_card(card_phase_changes((10, 10, 30, 0))), (10, 10, 30, 0))
 
     def test_the_saved_form_reads_back_the_same(self):
-        config = CardConfig((AwgConfig(0, (Tone(0, 5, 6, 7, 'atom A'),), (Repeat(3, (Gate((0,), 'ramp', 9, 1, 8),)),), 2, 's.csv'), AwgConfig(1)),
+        config = CardConfig((AwgConfig(0, (Tone(0, 5, 6, 7, 'atom A'),), (Repeat(3, (Gate((0,), 'ramp', 9, 1, 8),)),), 's.csv'), AwgConfig(1)),
                             (RAMP, FLAT))
         document = json.loads(json.dumps(config_json(config)))
         self.assertEqual(config_from_json(document), config)
@@ -220,7 +260,7 @@ class Card(unittest.TestCase):
     def test_the_timing_exports_answer_their_value_and_only_a_negative_answer_fails(self):
         # The lab's card answered awg_sequency_num_set(500) with 500; the vendor program discards both answers.
         opened, backend = card()
-        config = CardConfig((AwgConfig(0, (Tone(3, 80_000_000, 0),), (Gate((3,), 'ramp', 400),), 250), AwgConfig(1)),
+        config = CardConfig((AwgConfig(0, (Tone(3, 80_000_000, 0),), (Gate((3,), 'ramp', 400),)), AwgConfig(1)),
                             (Shape('ramp', (0.5, 1.0, 0.25), 1000),))
         opened.write(config)
         self.assertEqual(backend.timing[(0x170000, 0)], {'num': 3, 'time': 250})
@@ -231,7 +271,7 @@ class Card(unittest.TestCase):
 
     def test_write_programs_every_tone_then_the_compiled_sequences_and_waits_for_the_trigger(self):
         opened, backend = card()
-        config = CardConfig((AwgConfig(0, (Tone(3, 80_000_000, 1000, 7), Tone(1, 90_000_000, 500)), (Gate((3,), 'ramp', 400),), 250),
+        config = CardConfig((AwgConfig(0, (Tone(3, 80_000_000, 1000, 7), Tone(1, 90_000_000, 500)), (Gate((3,), 'ramp', 400),)),
                              AwgConfig(1)), (Shape('ramp', (0.5, 1.0, 0.25), 1000),))
         del backend.calls[:]
         opened.write(config)
@@ -278,17 +318,17 @@ class Editor(unittest.TestCase):
         awg = state['awgs'][1]
         self.assertEqual(set(state['board']), {'location', 'card_id', 'bus', 'opened', 'clock_mode', 'clock_mhz', 'tone_mode', 'temperature_c'})
         self.assertEqual(state['catalog'], {'editor_kind': 'addressing', 'tick_ns': 4, 'files': state['catalog']['files']})
-        for key in ('awg', 'label', 'trigger_input', 'segment_ticks', 'tones', 'program', 'compiled',
+        for key in ('awg', 'label', 'trigger_input', 'tones', 'program', 'compiled',
                     'lanes', 'amplitude_limit', 'armed', 'safe'):
             self.assertIn(key, awg)
         self.assertEqual(set(awg['compiled']), {'ok', 'issues', 'duration_ns', 'segments_used', 'segments_limit', 'peak_sum',
-                                                'peak_segment', 'resolution_ns'})
+                                                'peak_segment', 'grid_ns', 'grid_set_by'})
         self.assertEqual((awg['label'], awg['trigger_input']), ('AWG1 (DAC2)', 'DIO8 (or DIO6: both outputs)'))
         self.assertEqual(self.notices[0][0], NOTICE)
         self.assertIn('catalog', self.notices[0][1])
 
     def test_every_notice_carries_the_catalog(self):
-        command('set_timing', self.card, awg=0, segment_ticks=5)
+        command('set_tones', self.card, awg=0, tones=[{'index': 0, 'frequency_hz': 1, 'amplitude': 0, 'phase': 0, 'label': ''}])
         command('fill_frequencies', self.card, awg=1, start_hz=70_000_000, spacing_hz=1, first=0, count=2)
         self.card.make_safe('addressing')
         self.assertEqual(len(self.notices), 3, "open and two edits; All off of a card already off changes nothing")
@@ -300,7 +340,7 @@ class Editor(unittest.TestCase):
         source = self.file('hardware_config_10.csv', TABLE.read_bytes())
         state = command('import_csv', self.card, awg=0, path=source, segment_ns=1000)
         awg = state['awgs'][0]
-        self.assertEqual((len(awg['tones']), awg['compiled']['segments_used'], awg['segment_ticks']), (49, 501, 250))
+        self.assertEqual((len(awg['tones']), awg['compiled']['segments_used'], awg['compiled']['grid_ns']), (49, 501, 1000))
         self.assertEqual(awg['tones'][5], {'index': 5, 'frequency_hz': 100563990, 'amplitude': 865, 'phase': 5396, 'label': '', 'note': None})
         self.assertEqual(awg['lanes'][5]['spans'][0]['end_ns'], 501_000)
         self.assertEqual([shape['name'] for shape in state['shapes']][:2], ['hardware_config_10.csv#5', 'hardware_config_10.csv#6'])
@@ -334,14 +374,16 @@ class Editor(unittest.TestCase):
         state = command('set_program', self.card, awg=1, items=json.dumps(program))
         compiled = state['awgs'][1]['compiled']
         self.assertTrue(compiled['ok'], compiled['issues'])
-        self.assertEqual((compiled['duration_ns'], compiled['resolution_ns'], compiled['peak_sum']), (92, 4, 2000))
+        self.assertEqual((compiled['duration_ns'], compiled['grid_ns'], compiled['peak_sum']), (96, 8, 2000))
+        self.assertEqual(compiled['grid_set_by'], "set by shape 'gauss' (8 ns samples), gap 8 ns in AWG1 (DAC2) row 2, gate 1")
         self.assertEqual(state['awgs'][1]['program'][1]['repeat'], 2)
         with self.assertRaisesRegex(ValueError, 'played by AWG1 \\(DAC2\\) row 1, AWG1 \\(DAC2\\) row 2'):
             command('remove_shape', self.card, name='gauss')
         state = command('rename_shape', self.card, name='gauss', new_name='pi')
         self.assertEqual(state['awgs'][1]['program'][0]['shape'], 'pi')
-        state = command('set_timing', self.card, awg=1, segment_ticks=4)
-        self.assertIn('not a whole number of 16 ns segments', ' | '.join(state['awgs'][1]['compiled']['issues']))
+        program[1]['items'][0]['gap_ns'] = 10
+        state = command('set_program', self.card, awg=1, items=json.dumps([dict(program[0], shape='pi'), {'repeat': 2, 'items': [dict(program[1]['items'][0], shape='pi')]}]))
+        self.assertIn('its gap of 10 ns is not a whole number of 4 ns', ' | '.join(state['awgs'][1]['compiled']['issues']))
         self.assertFalse(state['write_enabled'])
         with self.assertRaisesRegex(ValueError, 'not a whole number'):
             command('write', self.card)
@@ -648,7 +690,7 @@ class Saved(unittest.TestCase):
         again, _ = card(backend, store=store)
         self.assertEqual(again.saved.digest(), written['saved_digest'])
         self.assertTrue(again.holds_saved() and not again.safe and again.armed == [False, True])
-        self.assertEqual(backend.sequences[(0x170000, 1, 2)][2], (0, 0, 0, 0, 1200, 1200, 0))
+        self.assertEqual(backend.sequences[(0x170000, 1, 2)][2], (0, 0, 1200, 0))
         again.editor.open(None)
         state = command('state', again)
         self.assertFalse(state['dirty'])
@@ -702,7 +744,7 @@ class Saved(unittest.TestCase):
 class Run(unittest.TestCase):
     def armed_card(self):
         opened, backend = card()
-        config = CardConfig((AwgConfig(0, (Tone(0, 5, 0), Tone(1, 6, 100)), (Gate((0,), 'flat', 900),), 2, 'table.csv'), AwgConfig(1)), (FLAT,))
+        config = CardConfig((AwgConfig(0, (Tone(0, 5, 0), Tone(1, 6, 100)), (Gate((0,), 'flat', 900),), 'table.csv'), AwgConfig(1)), (FLAT,))
         opened.write(config)
         return opened, backend, config
 
@@ -737,7 +779,7 @@ class Run(unittest.TestCase):
         record = opened.snapshot()
         self.assertEqual(record, {'card': '0x170000', 'state': 'armed', 'configuration': {
             'digest': config.digest(), 'shapes': ['flat'],
-            'outputs': [{'awg': 0, 'tones': 2, 'program_rows': 1, 'segments': 2, 'segment_ns': 8, 'peak_sum': 1000, 'source': 'table.csv'}]}})
+            'outputs': [{'awg': 0, 'tones': 2, 'program_rows': 1, 'segments': 2, 'grid_ns': 8, 'peak_sum': 1000, 'source': 'table.csv'}]}})
         opened.trigger_once(0)
         self.assertEqual(opened.snapshot()['state'], 'not armed again since a trigger or stop')
         opened.all_off()

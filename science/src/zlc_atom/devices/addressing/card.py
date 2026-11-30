@@ -366,7 +366,7 @@ class AddressingCard:
                     if not awg.tones and not awg.program:
                         continue
                     item: dict[str, object] = {"awg": awg.awg, "tones": len(awg.tones), "program_rows": len(awg.program),
-                                               "segments": compiled.segment_count, "segment_ns": compiled.segment_ns,
+                                               "segments": compiled.segment_count, "grid_ns": compiled.grid_ns,
                                                "peak_sum": compiled.peak_sum}
                     if awg.source:
                         item["source"] = awg.source

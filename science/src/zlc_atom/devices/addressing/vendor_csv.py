@@ -176,7 +176,7 @@ def import_table(data: bytes, awg: int, file_name: str, segment_ns: int) -> tupl
                                          phases if any(phases) else None, file_name))
         program.append(Gate((row.index,), name, peak, 0, 0, bool(program)))
     tones = tuple(Tone(row.index, row.frequency_hz, row.amplitude, row.phase) for row in rows)
-    return AwgConfig(awg, tones, tuple(program), segment_ns // TICK_NS, file_name, layout), tuple(shapes), notes
+    return AwgConfig(awg, tones, tuple(program), file_name, layout), tuple(shapes), notes
 
 
 def export_table(compiled: CompiledAwg, layout: CsvLayout) -> bytes:
