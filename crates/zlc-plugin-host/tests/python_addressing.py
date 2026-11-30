@@ -264,6 +264,15 @@ class Editor(unittest.TestCase):
         self.assertEqual(self.notices[0][0], NOTICE)
         self.assertIn('catalog', self.notices[0][1])
 
+    def test_every_notice_carries_the_catalog(self):
+        command('set_timing', self.card, awg=0, segment_ticks=5)
+        command('fill_frequencies', self.card, awg=1, start_hz=70_000_000, spacing_hz=1, first=0, count=2)
+        self.card.make_safe('addressing')
+        self.assertEqual(len(self.notices), 3, "open and two edits; All off of a card already off changes nothing")
+        for name, value in self.notices:
+            self.assertEqual((name, set(value)), (NOTICE, {'state', 'catalog'}))
+            self.assertEqual(value['catalog'], self.notices[0][1]['catalog'])
+
     def test_import_write_and_export_the_lab_table(self):
         source = self.file('hardware_config_10.csv', TABLE.read_bytes())
         state = command('import_csv', self.card, awg=0, path=source, segment_ns=1000)
