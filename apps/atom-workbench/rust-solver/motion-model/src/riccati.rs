@@ -124,6 +124,42 @@ struct Basis {
     pair_blocks: Vec<(usize, usize, usize)>,
 }
 
+impl Sector {
+    /// LIMIT-Y2 research: bytes held -- (C, the dressed basis with its index vectors, μ and the rest).
+    pub fn study_bytes(&self) -> (usize, usize, usize) {
+        let b = &self.basis;
+        let basis = 16 * (b.v.data.len() + b.w.data.len()) + 16 * b.pairs.len() + 8 * (b.full.len() + b.ground.len() + b.ground_at.len() + b.states.len()) + 16 * b.blocks.len() + 24 * b.pair_blocks.len();
+        (16 * self.c.data.len(), basis, 16 * self.mu.len() + self.ground_like.len())
+    }
+}
+
+impl Sector {
+    /// LIMIT-Y2 research (ZLC_YSMALL): the row vectors f (one per u, d places) of the readings tr(Oρ) with O = u·u†
+    /// (rank one), f_(ab) = (V†OV)_ba = y_b·conj(y_a), y = V†u -- `functional`'s on a rank-one O at n² a row.
+    pub fn study_rank1_rows(&self, us: &[Vec<C64>]) -> Mat {
+        let b = &self.basis;
+        let n = b.n;
+        let d = self.dimension;
+        let mut out = Mat::zeros(us.len(), d);
+        for (r, u) in us.iter().enumerate() {
+            // y = V†u: y_a = Σ_i conj(V_ia)·u_i.
+            let y: Vec<C64> = (0..n).map(|a| (0..n).fold(C64::ZERO, |acc, i| acc.mul_add(b.v[(i, a)].conj(), u[i]))).collect();
+            for (k, &full) in b.full.iter().enumerate() {
+                let (a, bb) = (full / n, full % n);
+                out[(r, k)] = y[bb] * y[a].conj();
+            }
+        }
+        out
+    }
+}
+
+impl Fold {
+    /// LIMIT-Y2 research: bytes held -- (X̃, ΔX̃, B_S + C_S + C_F, Λ and the rest).
+    pub fn study_bytes(&self) -> (usize, usize, usize, usize) {
+        (16 * self.x.data.len(), 16 * self.dx.data.len(), 16 * (self.b_s.data.len() + self.c_s.data.len() + self.c_f.data.len()), 16 * (self.lambda.data.len() + self.den.len() + self.z_s.data.len() + self.mu_s.len() + self.mu_f.len()) + 8 * (self.p.len() + self.f.len()))
+    }
+}
+
 impl Basis {
     /// The sector's places of a full n × n dressed matrix (row-major). Work: none counted (the callers').
     fn gather(&self, full: &[C64]) -> Vec<C64> {
@@ -241,6 +277,7 @@ pub fn fold_slow(sector: &Sector, p: &[usize]) -> Result<(Fold, Work), Unseparat
     let d = sector.dimension;
     debug_assert!(!p.is_empty() && p.windows(2).all(|w| w[0] < w[1]) && p.iter().all(|&k| k < d), "a slow set within the sector");
     let basis = &sector.basis;
+    let __t0 = std::time::Instant::now();
     let mut in_p = vec![false; d];
     for &k in p {
         in_p[k] = true;
@@ -274,10 +311,14 @@ pub fn fold_slow(sector: &Sector, p: &[usize]) -> Result<(Fold, Work), Unseparat
         }
     }
     work += Work((DIVISION + 2.0 * COMPLEX) * (q * s) as f64);
+    piece(0, __t0);
+    let __t0 = std::time::Instant::now();
     let (bc, w) = basis.land(&c_s, &f);
     work += w;
     let first: Vec<C64> = bc.data.iter().zip(&den).map(|(a, r)| -(*a * *r)).collect();
     work += Work(COMPLEX * (q * s) as f64);
+    piece(1, __t0);
+    let __t0 = std::time::Instant::now();
     // The map's buffers on this thread, reused over its steps and from fold to fold (the products written in place,
     // round 16; every entry written before it is read). Z_S the last step's, as the fixed point hands back.
     let (mapped, z_s) = SLOW.with(|cell| -> Result<_, Unseparated> {
@@ -286,18 +327,56 @@ pub fn fold_slow(sector: &Sector, p: &[usize]) -> Result<(Fold, Work), Unseparat
         xm.rows = q;
         xm.cols = s;
         xm.data.resize(q * s, C64::ZERO);
-        let map = |x: &[C64]| -> (Vec<C64>, (), Work) {
+        let lim_g = std::env::var("ZLC_XCHECK").is_ok();
+        let map = |x: &[C64]| -> (Vec<C64>, Mat, Work) {
             xm.data.copy_from_slice(x);
             let mut w = Mat::mul_into(&c_f, xm, wm);
             w += wm.add_scaled(C64::ONE, &c_s);
             let w1 = basis.land_parts_into(wm, p, &f, zs, zf);
             let w2 = Mat::mul_into(xm, zs, xz);
             let next = xz.data.iter().zip(&zf.data).zip(&den).map(|((a, b), r)| (*a - *b) * *r).collect();
-            (next, (), w + w1 + w2 + Work(2.0 * COMPLEX * (q * s) as f64))
+            (next, if lim_g { zs.clone() } else { Mat::default() }, w + w1 + w2 + Work(2.0 * COMPLEX * (q * s) as f64))
         };
-        let mapped = fixed_point(first, d, 2, &mut work, map).ok_or(Unseparated { what: Stage::Map })?;
+        static LEAST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let least = *LEAST.get_or_init(|| std::env::var("ZLC_MAPS").ok().and_then(|v| v.parse().ok()).unwrap_or(2));
+        static LEVEL: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        let level = *LEVEL.get_or_init(|| std::env::var("ZLC_XLEVEL").ok().and_then(|v| v.parse().ok()));
+        let mut map = map;
+        let xcheck = std::env::var("ZLC_XCHECK").is_ok();
+        let (zs0, zs1) = if xcheck {
+            let (_, z0, _) = map(&vec![C64::ZERO; first.len()]);
+            let (_, z1, _) = map(&first);
+            (Some(z0), Some(z1))
+        } else {
+            (None, None)
+        };
+        let mapped = match level {
+            Some(l) => {
+                // LIMIT-G: X = 0 (level 0) or the closed-form first map X1 (level 1), one map for Z_S and the change.
+                let x0 = if l == 0 { vec![C64::ZERO; first.len()] } else { first };
+                let (gx, aux, w) = map(&x0);
+                work += w;
+                let size = iterate::frobenius(&x0).max(iterate::frobenius(&gx)).max(f64::MIN_POSITIVE);
+                let change = gx.iter().zip(&x0).map(|(a, b)| (*a - *b).norm_sqr()).sum::<f64>().sqrt();
+                iterate::Iterated { x: x0, next: gx, aux, relative: change / size, ratio: 0.0, first_ratio: change / size, steps: 1 }
+            }
+            None => fixed_point(first, d, least, &mut work, map).ok_or(Unseparated { what: Stage::Map })?,
+        };
+        if let (Some(z0), Some(z1)) = (&zs0, &zs1) {
+            static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let k = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if k % 97 == 0 {
+                let nz = |a: &Mat, b: &Mat| a.data.iter().zip(&b.data).map(|(x, y)| (*x - *y).norm_sqr()).sum::<f64>().sqrt();
+                let norm_l = zs.data.iter().map(|x| x.norm_sqr()).sum::<f64>().sqrt() + mu_s.iter().map(|x| x.norm_sqr()).sum::<f64>().sqrt();
+                let maxel = |a: &Mat, b: &Mat| a.data.iter().zip(&b.data).map(|(x, y)| (*x - *y).norm_sqr().sqrt()).fold(0.0f64, f64::max);
+                let maxz = zs.data.iter().map(|x| x.norm_sqr().sqrt()).fold(0.0f64, f64::max);
+                eprintln!("XCHECK fold {k} s {s} q {q}: |Z(X=0) - Z(conv)| {:.3e} |Z(X1) - Z(conv)| {:.3e} (|Lambda| {:.3e}; max element diff X1 {:.3e}, X=0 {:.3e}, max |Z| {:.3e}; steps {})", nz(z0, zs), nz(z1, zs), norm_l, maxel(z1, zs), maxel(z0, zs), maxz, mapped.steps);
+            }
+        }
         Ok((mapped, zs.clone()))
     })?;
+    piece(2, __t0);
+    let __t0 = std::time::Instant::now();
     let dx = Mat { rows: q, cols: s, data: mapped.next.iter().zip(&mapped.x).map(|(a, b)| *a - *b).collect() };
     let x = Mat { rows: q, cols: s, data: mapped.x };
     let mut lambda = z_s.clone();
@@ -305,6 +384,7 @@ pub fn fold_slow(sector: &Sector, p: &[usize]) -> Result<(Fold, Work), Unseparat
         lambda[(i, i)] = lambda[(i, i)] + *m;
     }
     work += Work(MOVED * (2 * q * s + s * s) as f64);
+    piece(3, __t0);
     let fold = Fold {
         x,
         lambda,
@@ -689,3 +769,20 @@ fn operator_of(basis: &Basis, f: &[C64]) -> (Mat, Work) {
 
 #[cfg(test)]
 mod tests;
+
+/// LIMIT-G: per-piece thread time of the fold and the sector (ns, calls), printed and cleared by `limit_pieces`.
+pub static PIECES: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
+pub(crate) fn piece(i: usize, t0: std::time::Instant) {
+    PIECES[i].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+/// The pieces' totals (ms) as a line, cleared.
+pub fn limit_pieces() -> String {
+    let names = ["fold: B_S, C_S/C_F copies, mu, den", "fold: land B_F C_S, X1", "fold: the map (C_F X, land, X Z_S)", "fold: dx, lambda, struct", "sector: generator + spectrum", "sector: channels composed", "sector: refill C", "", "", "", "", "", "", "", "", ""];
+    let mut out = String::from("PIECES");
+    for (i, n) in names.iter().enumerate() {
+        if n.is_empty() { continue; }
+        let v = PIECES[i].swap(0, std::sync::atomic::Ordering::Relaxed);
+        out += &format!(" | {n}: {:.3} ms", v as f64 * 1e-6);
+    }
+    out
+}

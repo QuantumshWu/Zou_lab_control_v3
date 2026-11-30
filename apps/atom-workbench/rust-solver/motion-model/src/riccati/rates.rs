@@ -141,6 +141,11 @@ pub struct Rates {
 }
 
 impl Rates {
+    /// LIMIT-G round 5 research: the Rates of a frozen node, which reads only t and the velocity (no derivative is
+    /// solved): the raw material left empty.
+    pub fn bare(t: f64, velocity: [f64; 3]) -> Rates {
+        Rates { t, velocity, gdot: Mat::zeros(0, 0), channels: Vec::new(), beats: Vec::new(), phases: Vec::new(), g: Vec::new(), a: Vec::new(), decay: Vec::new(), parts: Vec::new() }
+    }
     /// The Rates of a node at (t, v) (spec 16 §9.3 F2). Owner: "相邻节点交接的导数原料 Rates". Precondition: the node
     /// at the path's point of time t; `velocity` the path's v there. Guarantee: the module documentation's
     /// quantities; the channels' on their nonzeros (`ChannelRates`), read off the node's sparse components

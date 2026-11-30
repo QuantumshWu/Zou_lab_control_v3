@@ -27,6 +27,9 @@ pub(crate) struct Sample {
     /// Per axis the reference's force and the difference δF (1/µm/µs).
     pub force: [f64; 3],
     pub d_force: [f64; 3],
+    /// LIMIT-G round 9 (ZLC_ALPHA=slope): the sample's own kinetic temperature per axis v_a²·m/k_B (µK).
+    pub kin: [f64; 3],
+    pub vel: [f64; 3],
 }
 
 /// The energy rate of a heating H_a (µK/µs) on one axis: d(KE_a)/dt = ½k_B·Ṫ_a, as rad/µs per µs.
@@ -78,6 +81,8 @@ pub(crate) fn sample(r: &WalkWindow, c: &WalkWindow, weight: f64, hbar_over_mass
         bound: [0.0; 3],
         force: r.force,
         d_force: [0.0; 3],
+        kin: r.velocity.map(|v| v * v / (hbar_over_mass * KT_PER_UK)),
+        vel: r.velocity,
     };
     for a in 0..3 {
         let v = r.velocity[a];

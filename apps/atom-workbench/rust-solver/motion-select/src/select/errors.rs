@@ -91,7 +91,7 @@ pub(crate) fn walked_temperature(accounts: &Accounts, times: &[f64]) -> Vec<f64>
             if p.lost_at.is_some_and(|l| l <= t) {
                 continue;
             }
-            if let Some(&(_, _, v)) = p.history.iter().take_while(|x| x.0 <= t).last() {
+            if let Some(&(_, _, v)) = p.history[..p.history.partition_point(|x| x.0 <= t)].last() {
                 w += p.weight;
                 for a in 0..3 {
                     m1[a] += p.weight * v[a];
@@ -124,7 +124,7 @@ pub(crate) fn walked_velocity(accounts: &Accounts, times: &[f64]) -> Vec<[f64; 3
         .map(|&t| {
             let (mut w, mut m) = (0.0, [0.0; 3]);
             for p in paths.set.paths.iter().filter(|p| !p.lost_at.is_some_and(|l| l <= t)) {
-                if let Some(&(_, _, v)) = p.history.iter().take_while(|x| x.0 <= t).last() {
+                if let Some(&(_, _, v)) = p.history[..p.history.partition_point(|x| x.0 <= t)].last() {
                     w += p.weight;
                     for a in 0..3 {
                         m[a] += p.weight * v[a];
@@ -219,10 +219,21 @@ pub(crate) fn errors(accounts: &Accounts, m: usize, times: &[f64], of_g: &OfG) -
             }
         }
     }
+    if crate::study::diag() {
+        for wi in 0..nw {
+            let (j, top) = (0..rows).map(|r| (r, mean[wi][r].abs())).fold((0, 0.0), |b, x| if x.1 > b.1 { x } else { b });
+            eprintln!("DIAGWIN model {m} window {wi} id {:#x} [{:.2}, {:.2}] row {j}: |mean| {:.4e} q*se {:.4e} (q {:.2}) e_fold {:.2e} e_nodes {:.2e} e_ad {:.2e} e_fibre {:.2e}", paths.window_ids[wi], paths.windows[wi].0, paths.windows[wi].1, top, q * se[wi][j], q, acc.e_fold.get(wi).copied().unwrap_or(0.0), acc.e_nodes.get(wi).copied().unwrap_or(0.0), acc.e_ad.get(wi).copied().unwrap_or(0.0), acc.e_fibre.get(wi).copied().unwrap_or(0.0));
+        }
+    }
+    crate::study::yt("errors rows");
     let (loss, dl, _) = convert::loss(accounts, m, times);
+    crate::study::yt("errors loss");
     let (temp, dt, _) = convert::temperature(accounts, m, times);
+    crate::study::yt("errors temperature");
     let (motion, _) = convert::motion(accounts, m, times);
+    crate::study::yt("errors motion");
     let t_ref = walked_temperature(accounts, times);
+    crate::study::yt("errors walked T");
     let v_ref = walked_velocity(accounts, times);
     let push_ref = reference_push(accounts);
     let dl_series: Vec<(f64, f64)> = times.iter().copied().zip(dl.iter().copied()).collect();
@@ -235,14 +246,18 @@ pub(crate) fn errors(accounts: &Accounts, m: usize, times: &[f64], of_g: &OfG) -
     let a_of = |wi: usize, s: usize| mean[wi][s].abs() + if se[wi][s].is_finite() { q * se[wi][s] } else { 0.0 } + parts_of(wi);
     // Of the windows an output time reads, row s's larger (spec 16 §9.1).
     let read_at = |u: f64, s: usize| -> usize { windows_of(paths, u).into_iter().max_by(|&x, &y| a_of(x, s).total_cmp(&a_of(y, s))).unwrap_or(0) };
+    // LIMIT-Y (ZLC_YERR): the series over the outputs do not depend on the output read; made once.
+    let yerr = std::env::var("ZLC_YERR").is_ok();
+    let row_series: Vec<Vec<(f64, f64)>> = if yerr { (0..rows).map(|s| times.iter().map(|&u| (u, mean[read_at(u, s)][s])).collect()).collect() } else { Vec::new() };
+    let motion_series: Vec<Vec<(f64, f64)>> = if yerr { (0..6).map(|j| times.iter().zip(&motion).map(|(&u, v)| (u, v[j].0)).collect()).collect() } else { Vec::new() };
     for (k, &t) in times.iter().enumerate() {
         let rel_t = of_g.relative_t.get(k).copied().unwrap_or(0.0);
         let mut entries = Vec::with_capacity(rows + 8);
         for s in 0..rows {
             let wi = read_at(t, s);
             let parts = parts_of(wi);
-            let series: Vec<(f64, f64)> = times.iter().map(|&u| (u, mean[read_at(u, s)][s])).collect();
-            let (_, e_path) = convert::second_order(0.0, 0.0, &series, t, false, of_g.x, rel_t);
+            let series: Vec<(f64, f64)> = if yerr { Vec::new() } else { times.iter().map(|&u| (u, mean[read_at(u, s)][s])).collect() };
+            let (_, e_path) = convert::second_order(0.0, 0.0, if yerr { &row_series[s] } else { &series }, t, false, of_g.x, rel_t);
             let d = mean[wi][s].abs();
             let a = a_of(wi, s);
             entries.push((Quantity::Row(s), a, e_path));
@@ -269,19 +284,42 @@ pub(crate) fn errors(accounts: &Accounts, m: usize, times: &[f64], of_g: &OfG) -
             asymptotic: true,
         });
         // The total temperature: x = |δT/T|.
-        let x = if t_ref[k] > 0.0 { dt[k].abs() / t_ref[k] } else { 0.0 };
+        // LIMIT-G round 5 (ZLC_T2READ): T_ref of the second order from the run's linear fit of the walked temperature
+        // over the outputs (not one window's few walks); the second-order term's own error by the delta method
+        // (se·2x) into the read's se; where x ≥ 1 the expansion does not converge and the read is the first order alone
+        // (good for "clearly beyond" only).
+        let t2read = std::env::var("ZLC_T2READ").is_ok();
+        let t_fit = if t2read { t_fit_at(times, &t_ref, t) } else { t_ref[k] };
+        let x = if t_fit > 0.0 { dt[k].abs() / t_fit } else { 0.0 };
         let (xd, e_path) = convert::second_order(x, dt[k], &dt_series, t, true, of_g.x, rel_t);
+        let (xd, se_t) = if t2read { if x < 1.0 { (xd, temp[k].1 * (1.0 + 2.0 * x)) } else { (0.0, temp[k].1) } } else { (xd, temp[k].1) };
+        // The second order only adds (x·|δT| ≥ 0): the first order is the read's lower part, and where it alone is
+        // clearly past the target the read is that, with its own se ("clearly beyond" on the first order).
+        let t_target_here = allowance(TEMPERATURE_TARGET * t_ref[k], of_g.floors.t_sc);
+        let (xd, se_t) = if t2read && temp[k].0 - CONFIDENCE * temp[k].1 > t_target_here { (0.0, temp[k].1) } else { (xd, se_t) };
         entries.push((Quantity::Temperature, temp[k].0 + xd, e_path));
         // T's allowance √((0.1·T)² + T_sc²) (spec 01 §2).
         let t_target = allowance(TEMPERATURE_TARGET * t_ref[k], of_g.floors.t_sc);
+        if std::env::var("ZLC_TDIAG").is_ok() && (k % 40 == 0 || k + 1 == times.len() || (m >= 2 && std::env::var("ZLC_TDIAG").as_deref() == Ok("all"))) {
+            eprintln!("TDIAG model {m} t {t:.1}: first-order |dT|+bound {:.3e} (se {:.3e}), dT {:.3e}, T_ref {:.3e}, x {:.3e}, second-order x|dT| {:.3e}, read {:.3e}, target {:.3e}", temp[k].0, temp[k].1, dt[k], t_fit, x, xd, temp[k].0 + xd, t_target);
+        }
+        // LIMIT-G round 4 (ZLC_TNODES): the temperature's node error, the probe's relative rate-and-force error times
+        // T_ref, booked into its read and marked as e_nodes (h halved where it decides the verdict).
+        let t_nodes = if std::env::var("ZLC_TNODES").is_ok() { *crate::study::PROBE_MOTION.lock().unwrap() * t_ref[k] } else { 0.0 };
+        // LIMIT-G round 5 (ZLC_TXAD): on a frozen walk (no order solved) X¹'s two-level estimate at the probe, times
+        // T_ref, booked into the temperature's read as its e_nodes is (the same reading's account completed).
+        let t_nodes = t_nodes + if std::env::var("ZLC_TXAD").is_ok() && crate::study::noorders() { *crate::study::PROBE_XAD.lock().unwrap() * t_ref[k] } else { 0.0 };
+        if std::env::var("ZLC_TDIAG").as_deref() == Ok("all") && m >= 1 {
+            eprintln!("TNODEX model {m} t {t:.1}: t_nodes {t_nodes:.6e} T_fit {t_fit:.6e} T_ref {:.6e} target {t_target:.6e}", t_ref[k]);
+        }
         if t_target > 0.0 {
             looks.push(Look {
                 quantity: Quantity::Temperature,
                 output: k,
-                read: Read { x: temp[k].0 + xd, se: temp[k].1, nu },
+                read: Read { x: temp[k].0 + xd + t_nodes, se: se_t, nu },
                 target: t_target,
-                nodes: 0.0,
-                asymptotic: true,
+                nodes: t_nodes,
+                asymptotic: t_nodes == 0.0,
             });
         }
         // The push and the mean velocity per axis (instantaneous readings), relative 0.1 with the floors v_sc and
@@ -293,8 +331,8 @@ pub(crate) fn errors(accounts: &Accounts, m: usize, times: &[f64], of_g: &OfG) -
                 (a, Quantity::Push(a), push_ref[a], push_floor),
                 (a + 3, Quantity::Velocity(a), v_ref[k][a], v_sc),
             ] {
-                let series: Vec<(f64, f64)> = times.iter().zip(&motion).map(|(&u, v)| (u, v[j].0)).collect();
-                let (_, e_path) = convert::second_order(0.0, 0.0, &series, t, false, of_g.x, rel_t);
+                let series: Vec<(f64, f64)> = if yerr { Vec::new() } else { times.iter().zip(&motion).map(|(&u, v)| (u, v[j].0)).collect() };
+                let (_, e_path) = convert::second_order(0.0, 0.0, if yerr { &motion_series[j] } else { &series }, t, false, of_g.x, rel_t);
                 entries.push((quantity, motion[k][j].0, e_path));
                 let target = allowance(TEMPERATURE_TARGET * value.abs(), floor);
                 if target > 0.0 && !(matches!(quantity, Quantity::Push(_)) && t == 0.0) {
@@ -306,3 +344,17 @@ pub(crate) fn errors(accounts: &Accounts, m: usize, times: &[f64], of_g: &OfG) -
     }
     (out, looks)
 }
+
+/// LIMIT-G round 5: the walked temperature's least-squares line over the outputs (those with T > 0), at t.
+fn t_fit_at(times: &[f64], t_ref: &[f64], t: f64) -> f64 {
+    let pts: Vec<(f64, f64)> = times.iter().zip(t_ref).filter(|(_, &y)| y > 0.0).map(|(&a, &b)| (a, b)).collect();
+    if pts.len() < 2 {
+        return pts.first().map_or(0.0, |p| p.1);
+    }
+    let n = pts.len() as f64;
+    let (tm, ym) = (pts.iter().map(|p| p.0).sum::<f64>() / n, pts.iter().map(|p| p.1).sum::<f64>() / n);
+    let var: f64 = pts.iter().map(|p| (p.0 - tm).powi(2)).sum();
+    let slope = if var > 0.0 { pts.iter().map(|p| (p.0 - tm) * (p.1 - ym)).sum::<f64>() / var } else { 0.0 };
+    (ym + slope * (t - tm)).max(0.0)
+}
+

@@ -17,7 +17,7 @@
 use super::hand::{full, matrix, Transfer};
 use super::read::{reading, rows_of, Read};
 use super::record::{record, Maps, Record};
-use super::site::{order_of, stride, substeps, Kind, Making, Site, A, N, V, VARIANTS};
+use super::site::{order_of, stride, substeps, Kind, Making, Site, A, N, V, VARIANTS, VF};
 use motion_model::riccati::Rates;
 use motion_model::NodeRef;
 use super::start::{enter, Target};
@@ -136,6 +136,36 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
         p_states: states,
         q_states: &model.fold_plan().q,
     };
+    if let Ok(span) = std::env::var("ZLC_FLOQNODE") {
+        let span: f64 = span.parse().unwrap_or(50.0);
+        let want_n: usize = std::env::var("ZLC_FLOQPATH_N").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
+        static TESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if states.len() == want_n && crate::study_floq::READINGS.lock().unwrap().is_some() && !TESTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let gs: Vec<usize> = (0..states.len()).filter(|&j| states[j] < motion_atom::GROUND).collect();
+            let make = |t: f64| -> Option<motion_model::NodeRef> {
+                let (r, kappa) = crate::study_floq::interp(t)?;
+                model.point_node(r, kappa, t, super::site::BARE).ok()
+            };
+            crate::study_floq::node_spacing_test(&make, &gs, span);
+        }
+    }
+    if std::env::var("ZLC_FLOQPATH").is_ok() {
+        let want_n: usize = std::env::var("ZLC_FLOQPATH_N").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
+        static WALKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if states.len() == want_n && !WALKED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let gs: Vec<usize> = (0..states.len()).filter(|&j| states[j] < motion_atom::GROUND).collect();
+            eprintln!("FLOQPATH path: {} nodes, t {:.3}..{:.3} us, first spacing {:.4} us", nodes.len(), nodes[0].0, nodes[nodes.len() - 1].0, nodes.get(1).map_or(0.0, |x| x.0 - nodes[0].0));
+            let fine = crate::study_floq::fine_nodes();
+            let list: &[(f64, motion_core::Vec3, motion_core::Vec3)] = if fine.is_empty() { nodes } else { &fine };
+            eprintln!("FLOQPATH walking {} nodes ({}), t {:.3}..{:.3}", list.len(), if fine.is_empty() { "the path's" } else { "fine, Hermite between the walk's readings" }, list[0].0, list[list.len() - 1].0);
+            for &(t, r, kappa) in list.iter() {
+                let Ok(node) = model.point_node(r, kappa, t, super::site::BARE) else { eprintln!("FLOQPATH: node failed at {t}"); break };
+                crate::study_floq::path_node(&node, t, &gs);
+                if crate::study_floq::PATH.lock().unwrap().as_ref().is_some_and(|r| r.done()) { break; }
+            }
+            eprintln!("FLOQPATH path walk over");
+        }
+    }
     let mut work = Work::default();
     let mut made_nodes: BTreeMap<usize, (NodeRef, Rates)> = BTreeMap::new();
     let mut sites: BTreeMap<usize, Site> = BTreeMap::new();
@@ -162,6 +192,9 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
         stations: Default::default(),
     };
     let mut walkers: Option<Vec<Walker>> = None;
+    // LIMIT-G round 4 (ZLC_LEAN): V's states by node, which A, N and V_F take on frozen nodes.
+    let mut vx: BTreeMap<usize, (Vec<C64>, f64)> = BTreeMap::new();
+    let begin_nodes: Vec<usize> = match &begin { Begin::Entry(e) => e.iter().map(|x| x.0).collect(), _ => Vec::new() };
     let mut entry_states: Option<[(usize, Vec<C64>); VARIANTS]> = match &begin {
         Begin::Entry(e) => Some(e.clone()),
         Begin::Scout(_) | Begin::Resume { .. } => None,
@@ -208,7 +241,140 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
     let mut spawned_a: Vec<bool> = (0..count).map(|i| points.contains_key(&i)).collect();
     let mut spawned_b = vec![false; count];
     let making_ref = &making;
-    let early = rayon::scope(|scope| -> Result<bool, String> {
+    // LIMIT-G round 9 (ZLC_SYNCENTRY): a rescan's entry nodes -- its start -- and their neighbours' points made here,
+    // in the caller's thread, before any is handed to the pool: the entry stands when the walkers start, the bridge
+    // taken onto it as it stands (LIMIT-G §56: the race of an entry's Site still on the pool).
+    let sync_upto: Option<usize> = if std::env::var("ZLC_SYNCENTRY").is_ok() { begin_nodes.iter().copied().max() } else { None };
+    let __scan_t = std::time::Instant::now();
+    // LIMIT-Y2 (ZLC_YALL): every node of the scan made first -- all the points on the pool at once, then all the
+    // Sites -- and only then walked in node order (the loop below finds every slot filled and spawns nothing).
+    let yall = std::env::var("ZLC_YALL").is_ok() && sync_upto.is_none() && !stopped;
+    let mut yall_built = 0.0;
+    if yall {
+        use rayon::prelude::*;
+        let lo_i = made.saturating_sub(1);
+        let want: Vec<usize> = (lo_i..=last).filter(|i| !points.contains_key(i)).collect();
+        let made_points: Vec<(usize, Result<(Point, Work), String>)> = want
+            .par_iter()
+            .map(|&i| {
+                let (t, r, kappa) = nodes[i];
+                crate::study::set_big(reference);
+                let made = (|| -> Result<(Point, Work), String> {
+                    let node = model.point_node(r, kappa, t, super::site::READ)?;
+                    let mut work = node.work();
+                    let (rates, w) = if crate::study::lean() { (Rates::bare(t, kappa.map(|k| making_ref.hbar_over_mass * k)), motion_core::Work::default()) } else { Rates::of(&node, kappa.map(|k| making_ref.hbar_over_mass * k), t) };
+                    work += w;
+                    Ok((std::sync::Arc::new((node, rates)), work))
+                })();
+                (i, made)
+            })
+            .collect();
+        for (i, m) in made_points {
+            spawned_a[i] = true;
+            *stage_a[i].lock().expect("a point's slot") = Some(m);
+        }
+        // The points in order (their work booked in node order), as the loop takes them.
+        for i in lo_i..=last {
+            if points.contains_key(&i) {
+                continue;
+            }
+            let Some(done) = stage_a[i].lock().expect("a point's slot").take() else { break };
+            let (pt, w) = done?;
+            work += w;
+            points.insert(i, pt);
+        }
+        let sites_made: Vec<(usize, MadeSite)> = (made..=last)
+            .into_par_iter()
+            .filter_map(|i| {
+                let lo = if i > 0 { points.get(&(i - 1)).cloned() } else { None };
+                let hi = if i < last { points.get(&(i + 1)).cloned() } else { None };
+                let at = points.get(&i).cloned()?;
+                if !(i == 0 || lo.is_some()) || !(i >= last || hi.is_some()) {
+                    return None;
+                }
+                let dual = i == from || landing.contains(&i) || std::env::var("ZLC_YJF").is_ok();
+                crate::study::set_big(reference);
+                Some((i, Site::make(&at.0, lo.as_ref().map(|p| &p.1), &at.1, hi.as_ref().map(|p| &p.1), making_ref, k, whole, dual, can_grow)))
+            })
+            .collect();
+        let mut sites_made = sites_made;
+        if std::env::var("ZLC_YPRE").is_ok() && !crate::study::nojlin() && !crate::study::slow_interp() && !crate::study::interp() {
+            // LIMIT-Y2 (ZLC_YPRE): V's stretches between neighbours (U_out, T, U_in) and the record's covectors made
+            // here on the pool, as `advance` and `record` make them, so V's walk reads them.
+            let made_sites: BTreeMap<usize, &Site> = sites_made.iter().filter_map(|(i, m)| match m { Ok((Some(s), _)) => Some((*i, s)), _ => None }).collect();
+            let n_sub = substeps(V, base);
+            let pairs: Vec<(usize, Result<(Mat, Mat, f64, Mat, f64, Work), String>)> = made_sites
+                .keys()
+                .copied()
+                .filter(|i| made_sites.contains_key(&(i + 1)))
+                .collect::<Vec<_>>()
+                .into_par_iter()
+                .map(|a| {
+                    let (sa, sb) = (made_sites[&a], made_sites[&(a + 1)]);
+                    let r = (|| -> Result<(Mat, Mat, f64, Mat, f64, Work), String> {
+                        let mut work = Work::default();
+                        let delta = 0.5 * (sb.t - sa.t);
+                        let z_made: Option<Mat> = match &sa.kind {
+                            Kind::Slow(_) if crate::study::lean() => None,
+                            Kind::Slow(s) => Some(s.lift(0, delta, &mut work)),
+                            Kind::Whole(_) => None,
+                        };
+                        let z: Option<&Mat> = match (&sa.kind, &z_made) {
+                            (_, Some(m)) => Some(m),
+                            (Kind::Slow(s), None) => Some(&s.fold.x),
+                            _ => None,
+                        };
+                        let (t, w) = Transfer::of(sa, sb)?;
+                        work += w;
+                        let (u_out, r1, w1) = cell(sa, 0).map(0.0, delta, n_sub)?;
+                        let (hand, w2) = matrix(&t, sa, z);
+                        let (u_in, r2, w3) = cell(sb, 0).map(-delta, 0.0, n_sub)?;
+                        work += w1 + w2 + w3;
+                        Ok((u_out, hand, r1, u_in, r2, work))
+                    })();
+                    (a, r)
+                })
+                .collect();
+            let covs: Vec<(usize, [Vec<C64>; 3], Work)> = made_sites
+                .iter()
+                .filter(|(_, s)| s.lab.force.is_some())
+                .map(|(i, s)| (*i, *s))
+                .collect::<Vec<_>>()
+                .into_par_iter()
+                .map(|(i, s)| {
+                    let mut w = Work::default();
+                    let f = super::record::covectors_lifted(s, &mut w);
+                    (i, f, w)
+                })
+                .collect();
+            drop(made_sites);
+            let mut by: BTreeMap<usize, &mut Site> = sites_made.iter_mut().filter_map(|(i, m)| match m { Ok((Some(s), _)) => Some((*i, s)), _ => None }).collect();
+            for (a, r) in pairs {
+                if let Ok((u_out, hand, r1, u_in, r2, w)) = r {
+                    work += w;
+                    if let Some(s) = by.get_mut(&a) {
+                        s.pre_v = Some((u_out, hand, r1));
+                    }
+                    if let Some(s) = by.get_mut(&(a + 1)) {
+                        s.pre_in = Some((u_in, r2));
+                    }
+                }
+            }
+            for (i, f, w) in covs {
+                work += w;
+                if let Some(s) = by.get_mut(&i) {
+                    s.pre_force = Some(f);
+                }
+            }
+        }
+        for (i, m) in sites_made {
+            spawned_b[i] = true;
+            *stage_b[i].lock().expect("a Site's slot") = Some(m);
+        }
+        yall_built = __scan_t.elapsed().as_secs_f64();
+    }
+    // LIMIT-Y2: in place (the same as `scope` on a pool thread; on a job's own thread under ZLC_YALL its walk stays there).
+    let early = rayon::in_place_scope(|scope| -> Result<bool, String> {
         let (stage_a, stage_b) = (&stage_a, &stage_b);
         loop {
             if walkers.as_ref().is_some_and(|w| w.iter().all(|w| w.done)) {
@@ -219,21 +385,28 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
             let mut progressed = false;
             if made <= last && !stopped {
                 // Stage A: the points from the node before `made` up to `block` + 1 ahead, in order.
-                let ahead = (made + block).min(last);
+                let ahead = (made + block).max(sync_upto.map_or(0, |m| m + 1)).min(last);
                 for i in made.saturating_sub(1)..=ahead {
                     if !spawned_a[i] {
                         spawned_a[i] = true;
                         let (t, r, kappa) = nodes[i];
-                        scope.spawn(move |_| {
+                        let inline = sync_upto.is_some_and(|m| i <= m + 1);
+                        let job = move || {
                             let made = (|| -> Result<(Point, Work), String> {
+                                crate::study::set_big(reference);
+                                let __t = crate::study::T::new();
                                 let node = model.point_node(r, kappa, t, super::site::READ)?;
                                 let mut work = node.work();
-                                let (rates, w) = Rates::of(&node, kappa.map(|k| making_ref.hbar_over_mass * k), t);
+                                __t.add("F1 point node", work.0);
+                                let __t = crate::study::T::new();
+                                let (rates, w) = if crate::study::lean() { (Rates::bare(t, kappa.map(|k| making_ref.hbar_over_mass * k)), motion_core::Work::default()) } else { Rates::of(&node, kappa.map(|k| making_ref.hbar_over_mass * k), t) };
                                 work += w;
+                                __t.add("F2 rates", w.0);
                                 Ok((std::sync::Arc::new((node, rates)), work))
                             })();
                             *stage_a[i].lock().expect("a point's slot") = Some(made);
-                        });
+                        };
+                        if inline { job() } else { scope.spawn(move |_| job()) }
                     }
                 }
                 // The points made, taken in order (their work booked in node order).
@@ -248,7 +421,7 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
                     progressed = true;
                 }
                 // Stage B: the Sites whose neighbours' points stand, at most `block` ahead.
-                for i in made..(made + block).min(last + 1) {
+                for i in made..(made + block).max(sync_upto.map_or(0, |m| m + 1)).min(last + 1) {
                     if spawned_b[i] {
                         continue;
                     }
@@ -256,11 +429,16 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
                     let hi = if i < last { points.get(&(i + 1)).cloned() } else { None };
                     let (Some(at), true, true) = (points.get(&i).cloned(), i == 0 || lo.is_some(), i >= last || hi.is_some()) else { continue };
                     spawned_b[i] = true;
-                    let dual = i == from || landing.contains(&i);
-                    scope.spawn(move |_| {
+                    let dual = i == from || landing.contains(&i) || std::env::var("ZLC_YJF").is_ok();
+                    let inline = sync_upto.is_some_and(|m| i <= m);
+                    let job = move || {
+                        crate::study::set_big(reference);
+                        let __t = crate::study::T::new();
                         let made = Site::make(&at.0, lo.as_ref().map(|p| &p.1), &at.1, hi.as_ref().map(|p| &p.1), making_ref, k, whole, dual, can_grow);
+                        if let Ok((_, w)) = &made { __t.add("=Site::make total", w.0); }
                         *stage_b[i].lock().expect("a Site's slot") = Some(made);
-                    });
+                    };
+                    if inline { job() } else { scope.spawn(move |_| job()) }
                 }
                 // The Sites made, taken in node order as they come.
                 while made <= last {
@@ -286,6 +464,9 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
                             out.memory = out.memory.max(sl.memory);
                         }
                     }
+                    if std::env::var("ZLC_YSIZE").is_ok() {
+                        crate::study::size_report("made", reference, &s);
+                    }
                     sites.insert(i, s);
                     made = i + 1;
                 }
@@ -295,7 +476,10 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
                     out.work = work;
                     return Ok(true);
                 }
-                if let (Some(b), Some(sb)) = (before.take(), sites.get(&from)) {
+                // LIMIT-G round 8 (ZLC_ENTRYWAIT): the bridge's node a taken only once node `from`'s Site is made.
+                let wait = std::env::var("ZLC_ENTRYWAIT").is_ok() && !sites.contains_key(&from);
+                let ready = sites.contains_key(&from) && !wait;
+                if let (Some(b), Some(sb)) = (if ready || std::env::var("ZLC_SYNCENTRY").is_err() { before.take() } else { None }, sites.get(&from)) {
                     let delta = 0.5 * (sb.t - b.t);
                     let z = match &b.kind {
                         Kind::Slow(sl) => Some(sl.lift(0, delta, &mut work)),
@@ -312,8 +496,16 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
             }
             if !progressed && walkers.is_none() && made <= last && !stopped && !sites.contains_key(&made.saturating_sub(1)) {
                 // Nothing made yet to start from: help the pool, then look again.
-                if rayon::yield_now().is_none() {
-                    std::thread::yield_now();
+                let __t = std::time::Instant::now();
+                let __y = rayon::yield_now();
+                let __dt = __t.elapsed().as_secs_f64();
+                crate::study::set_big(reference);
+                match __y {
+                    Some(rayon::Yield::Executed) => crate::study::add("=scan yield: ran a task", 0.0, __dt),
+                    _ => {
+                        std::thread::yield_now();
+                        crate::study::add("=scan yield: idle", 0.0, __t.elapsed().as_secs_f64());
+                    }
                 }
                 continue;
             }
@@ -351,6 +543,15 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
                         }
                     }
                     Begin::Resume { .. } => return Err("an extension's stations not set".into()),
+                    Begin::Entry(_) if std::env::var("ZLC_ENTRYWAIT").is_ok()
+                        && entry_states.as_ref().is_some_and(|st| st.iter().any(|(i, _)| !sites.contains_key(i) && *i >= made))
+                        && !stopped =>
+                    {
+                        // LIMIT-G round 8: an entry node not made yet (its Site still being made on the pool, the
+                        // point nodes ahead of it): wait for it, not "beyond its first block".
+                        let _ = rayon::yield_now();
+                        continue;
+                    }
                     Begin::Entry(_) => {
                         let states = entry_states.take().expect("once");
                         let mut ws = Vec::with_capacity(VARIANTS);
@@ -360,6 +561,7 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
                                     out.work = work;
                                     return Ok(true);
                                 }
+                                eprintln!("DIAGENTRY variant {v} entry node {i}; from {from}; made {made}; sites {:?}; points {:?}; entries {:?}", sites.keys().collect::<Vec<_>>(), points.keys().collect::<Vec<_>>(), begin_nodes);
                                 return Err("a rescan's entry beyond its first block".into());
                             }
                             let site = sites.get_mut(&i).expect("made");
@@ -391,32 +593,85 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
                     if next >= made {
                         break;
                     }
+                    if crate::study::lean() && (v == A || v == N || v == VF) && matches!(sites[&ws[v].at].kind, Kind::Slow(_)) && matches!(sites[&next].kind, Kind::Slow(_)) {
+                        if !vx.contains_key(&ws[v].at) && ws[V].at == ws[v].at {
+                            vx.insert(ws[V].at, (ws[V].x.clone(), ws[V].round));
+                        }
+                        static CHECKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                        if let Some((xv, _)) = vx.get(&ws[v].at) {
+                            if CHECKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 {
+                                let d = xv.iter().zip(&ws[v].x).map(|(a, b)| (*a - *b).norm_sqr()).sum::<f64>().sqrt();
+                                let nrm = xv.iter().map(|a| a.norm_sqr()).sum::<f64>().sqrt();
+                                eprintln!("LEANCHECK variant {v} at node {}: |x - x_V| {d:.3e} (|x_V| {nrm:.3e})", ws[v].at);
+                            }
+                        }
+                        let Some((x, round)) = vx.get(&next).cloned() else { break };
+                        ws[v].prev = Some(Station { at: ws[v].at, x: ws[v].x.clone(), round: ws[v].round });
+                        ws[v].at = next;
+                        ws[v].x = x;
+                        ws[v].round = round;
+                        let __w = arrive(&mut out, &sites, v, next, &ws[v].x, ws[v].round, paths, model, t_start, landing)?;
+                        work += __w;
+                        continue;
+                    }
+                    crate::study::set_big(reference);
+                    let __t = crate::study::T::new();
                     let (x, round, w) = advance(&sites, &mut out, v, ws[v].at, next, &ws[v].x, base)?;
                     work += w;
+                    __t.add(["adv V(maps)", "adv A", "adv N", "adv V2", "adv V4", "adv VF"][v], w.0);
                     ws[v].prev = Some(Station { at: ws[v].at, x: ws[v].x.clone(), round: ws[v].round });
                     ws[v].at = next;
                     ws[v].x = x;
                     ws[v].round += round;
-                    work += arrive(&mut out, &sites, v, next, &ws[v].x, ws[v].round, paths, model, t_start, landing)?;
+                    if v == V && crate::study::lean() {
+                        if !vx.contains_key(&ws[V].prev.as_ref().map_or(usize::MAX, |p| p.at)) {
+                            if let Some(p) = &ws[V].prev { vx.insert(p.at, (p.x.clone(), p.round)); }
+                        }
+                        vx.insert(next, (ws[V].x.clone(), ws[V].round));
+                    }
+                    crate::study::set_big(reference);
+                    let __t = crate::study::T::new();
+                    let __w = arrive(&mut out, &sites, v, next, &ws[v].x, ws[v].round, paths, model, t_start, landing)?;
+                    work += __w;
+                    __t.add(["=arrive V", "arrive A", "arrive N", "arrive V2", "arrive V4", "arrive VF"][v], __w.0);
                 }
             }
             // Let go of the sites no variant needs (and of the folds no start or landing reads).
             let keep_from = ws.iter().filter(|w| !w.done).map(|w| w.at).min().unwrap_or(usize::MAX);
+            if std::env::var("ZLC_YSIZE").is_ok() {
+                for (_, s) in sites.range(..keep_from) {
+                    crate::study::size_report("let go", reference, s);
+                }
+            }
             sites.retain(|&i, _| i >= keep_from);
+            vx.retain(|&i, _| i >= keep_from);
             for (&i, s) in sites.iter_mut() {
-                if i != out.start && !landing.contains(&i) {
+                if i != out.start && !landing.contains(&i) && std::env::var("ZLC_YJF").is_err() {
                     s.dual = None;
                 }
             }
             if !progressed && !stopped && made <= last {
                 // Waiting for the next Site: help the pool, then look again.
-                if rayon::yield_now().is_none() {
-                    std::thread::yield_now();
+                let __t = std::time::Instant::now();
+                let __y = rayon::yield_now();
+                let __dt = __t.elapsed().as_secs_f64();
+                crate::study::set_big(reference);
+                match __y {
+                    Some(rayon::Yield::Executed) => crate::study::add("=scan yield: ran a task", 0.0, __dt),
+                    _ => {
+                        std::thread::yield_now();
+                        crate::study::add("=scan yield: idle", 0.0, __t.elapsed().as_secs_f64());
+                    }
                 }
             }
         }
         Ok(false)
     })?;
+    crate::study::set_big(reference);
+    crate::study::add("=scan wall (per scan)", 0.0, __scan_t.elapsed().as_secs_f64());
+    if yall && std::env::var("ZLC_YALL_LOG").is_ok() {
+        eprintln!("YALL scan {} nodes {}..={}: built {:.3} s, walked {:.3} s", if reference { "reference" } else { "candidate" }, from, last, yall_built, __scan_t.elapsed().as_secs_f64() - yall_built);
+    }
     if early {
         return Ok(out);
     }
@@ -450,16 +705,139 @@ fn advance(sites: &BTreeMap<usize, Site>, out: &mut Scanned, v: usize, a: usize,
     let (o, n_sub) = (order_of(v), substeps(v, base));
     let cell_a = cell(sa, o);
     let cell_b = cell(sb, o);
-    let z = match &sa.kind {
+    if v == V && !crate::study::nojlin() && b == a + 1 {
+        if let (Some((u_out, hand, r1)), Some((u_in, r2))) = (&sa.pre_v, &sb.pre_in) {
+            // LIMIT-Y2 (ZLC_YPRE): the stretch made with the nodes (its work booked there).
+            let (x1, w1) = u_out.apply(x);
+            let (x2, w2) = hand.apply(&x1);
+            let (x3, w3) = u_in.apply(&x2);
+            work += w1 + w2 + w3;
+            if out.records.last().is_some_and(|(i, _)| *i == a) {
+                let (u_out, hand) = (out.maps.put(u_out), out.maps.put(hand));
+                let (_, r) = out.records.last_mut().expect("the node's record");
+                r.u_out = Some(u_out);
+                r.hand = Some(hand);
+            }
+            out.pending_in = Some((b, u_in.clone()));
+            return Ok((x3, r1 + r2, work));
+        }
+    }
+    let __t = crate::study::T::new();
+    let __w0 = work.0;
+    // LIMIT-G round 4 (ZLC_LEAN): on a frozen node Z = X̃ itself (every order nought), read in place, not copied.
+    let z_made: Option<Mat> = match &sa.kind {
+        Kind::Slow(_) if crate::study::lean() => None,
         Kind::Slow(s) => Some(s.lift(o, delta, &mut work)),
         Kind::Whole(_) => None,
     };
+    let z: Option<&Mat> = match (&sa.kind, &z_made) {
+        (_, Some(m)) => Some(m),
+        (Kind::Slow(s), None) => Some(&s.fold.x),
+        _ => None,
+    };
+    if v == V { __t.add(" .advV lift Z", work.0 - __w0); }
+    let __t = crate::study::T::new();
     let (t, w) = Transfer::of(sa, sb)?;
     work += w;
-    if v == V {
+    if v == V { __t.add(" .advV transfer", w.0); }
+    if crate::study::slow_interp() {
+        if let (Kind::Slow(slo_a), Kind::Slow(slo_b)) = (&sa.kind, &sb.kind) {
+            let h = sb.t - sa.t;
+            let (hand, back) = if std::env::var("ZLC_DIFFMAN").is_ok() && slo_a.p().len() == slo_b.p().len() {
+                // LIMIT-G: b's manifold [I; X̃_b] brought to a's dressed coordinates, its P part u_P: the b slow
+                // coordinates of an a-coordinate state on b's manifold are u_P⁻¹ x (hand), b's Λ in a's u_P Λ_b u_P⁻¹.
+                let (tb, w) = Transfer::of(sb, sa)?;
+                work += w;
+                let d = sa.sector.dimension;
+                let s = slo_a.p().len();
+                let mut up = Mat::zeros(s, s);
+                for j in 0..s {
+                    let mut e = vec![C64::ZERO; s];
+                    e[j] = C64::ONE;
+                    let xq: Vec<C64> = (0..slo_b.q.len()).map(|r| slo_b.fold.x[(r, j)]).collect();
+                    let col_b = super::parts::assemble(d, slo_b.p(), &slo_b.q, &e, &xq);
+                    let (col_a, w) = tb.apply_blocks(&col_b);
+                    work += w;
+                    for (i, &pi) in slo_a.p().iter().enumerate() {
+                        up[(i, j)] = col_a[pi];
+                    }
+                }
+                let inv = inverse(&up).ok_or("LIMIT-G: u_P singular")?;
+                work += Work(motion_core::COMPLEX * (s * s * s) as f64);
+                (inv, up)
+            } else {
+                let za = slo_a.lift(o, 0.0, &mut work);
+                let zb = slo_b.lift(o, 0.0, &mut work);
+                let (hand, w1) = matrix(&t, sa, Some(&za));
+                let (tb, w2) = Transfer::of(sb, sa)?;
+                let (back, w3) = matrix(&tb, sb, Some(&zb));
+                work += w1 + w2 + w3;
+                (hand, back)
+            };
+            let la = &slo_a.fold.lambda;
+            let (m1, w4) = Mat::mul(&slo_b.fold.lambda, &hand);
+            let (lb, w5) = Mat::mul(&back, &m1);
+            let (p1, w6) = Mat::mul(&lb, la);
+            let (p2, w7) = Mat::mul(la, &lb);
+            work += w4 + w5 + w6 + w7;
+            let n = la.rows;
+            let mut g = Mat::zeros(n, n);
+            for i in 0..n * n {
+                g.data[i] = (la.data[i] + lb.data[i]).scale(0.5) + (p1.data[i] - p2.data[i]).scale(h / 12.0);
+            }
+            let zero = Mat::zeros(n, n);
+            let (cellm, _) = super::cell::cells(&g, &zero, &zero)?;
+            if v == V && !crate::study::nojlin() {
+                let (u_out, r1, w1) = cellm.map(0.0, h, 1)?;
+                let u_in = Mat::identity(hand.rows);
+                let (x1, w2) = u_out.apply(x);
+                let (x3, w3) = hand.apply(&x1);
+                work += w1 + w2 + w3;
+                if out.records.last().is_some_and(|(i, _)| *i == a) {
+                    let (u_out, hand) = (out.maps.put(&u_out), out.maps.put(&hand));
+                    let (_, r) = out.records.last_mut().expect("the node's record");
+                    r.u_out = Some(u_out);
+                    r.hand = Some(hand);
+                }
+                out.pending_in = Some((b, u_in));
+                return Ok((x3, r1, work));
+            }
+            let (x1, r1, w1) = cellm.advance(x, 0.0, h, 1)?;
+            let (x3, w2) = hand.apply(&x1);
+            work += w1 + w2;
+            return Ok((x3, r1, work));
+        }
+    }
+    if crate::study::interp() {
+        let (tb, w) = Transfer::of(sb, sa)?;
+        work += w;
+        static CHECKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !CHECKED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            let (p, _) = t.apply(x);
+            let (q, _) = t.apply_blocks(x);
+            let diff = p.iter().zip(&q).map(|(a, b)| (*a - *b).norm_sqr()).fold(0.0f64, f64::max).sqrt();
+            let (back, _) = tb.apply_blocks(&q);
+            let inv = back.iter().zip(x).map(|(a, b)| (*a - *b).norm_sqr()).fold(0.0f64, f64::max).sqrt();
+            eprintln!("INTERPCHECK blockwise vs elementwise {diff:.3e}; T_ba T_ab - I on x {inv:.3e}; |x| {:.3e}", x.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt());
+        }
+        let ab = |y: &[C64], wk: &mut Work| { let (r, w) = t.apply_blocks(y); *wk += w; r };
+        let ba = |y: &[C64], wk: &mut Work| { let (r, w) = tb.apply_blocks(y); *wk += w; r };
+        if let Some(ya) = super::cell::interp_advance(cell_a, cell_b, &ab, &ba, x, sb.t - sa.t, 2 * n_sub, &mut work) {
+            let (yb, w) = t.apply_blocks(&ya);
+            work += w;
+            return Ok((yb, 0.0, work));
+        }
+    }
+    if v == V && !crate::study::nojlin() {
+        let __t = crate::study::T::new();
         let (u_out, r1, w1) = cell_a.map(0.0, delta, n_sub)?;
-        let (hand, w2) = matrix(&t, sa, z.as_ref());
+        __t.add(" .advV cell maps (out)", w1.0);
+        let __t = crate::study::T::new();
+        let (hand, w2) = matrix(&t, sa, z);
+        __t.add(" .advV hand matrix", w2.0);
+        let __t = crate::study::T::new();
         let (u_in, r2, w3) = cell_b.map(-delta, 0.0, n_sub)?;
+        __t.add(" .advV cell maps (in)", w3.0);
         work += w1 + w2 + w3;
         let round = r1 + r2;
         let (x1, w1) = u_out.apply(x);
@@ -476,11 +854,59 @@ fn advance(sites: &BTreeMap<usize, Site>, out: &mut Scanned, v: usize, a: usize,
         return Ok((x3, round, work));
     }
     let (x1, r1, w1) = cell_a.advance(x, 0.0, delta, n_sub)?;
-    let (wf, w2) = full(sa, &x1, z.as_ref());
+    let (wf, w2) = full(sa, &x1, z);
     let (x2, w3) = t.apply(&wf);
     let (x3, r2, w4) = cell_b.advance(&x2, -delta, 0.0, n_sub)?;
+    if crate::study::diag() {
+        let fin = |v: &[C64]| v.iter().all(|z| z.re.is_finite() && z.im.is_finite());
+        if fin(x) && !fin(&x3) {
+            let lam = match &sa.kind { Kind::Slow(sl) => format!("slow k {}", sl.p().len()), Kind::Whole(_) => "whole".into() };
+            let zf = z.map(|m| m.data.iter().all(|q| q.re.is_finite() && q.im.is_finite()));
+            eprintln!("DIAGNAN variant {v} {a}->{b} t {:.2}->{:.2} delta {delta:.3} n_sub {n_sub} kind {lam}: after cell_a {} lift finite {:?} after full {} after transfer {} after cell_b {}; |x| {:.3e} |x1| {:.3e}", sa.t, sb.t, fin(&x1), zf, fin(&wf), fin(&x2), fin(&x3), x.iter().map(|q| q.norm_sqr()).sum::<f64>().sqrt(), x1.iter().map(|q| q.norm_sqr()).sum::<f64>().sqrt());
+        }
+    }
     work += w1 + w2 + w3 + w4;
     Ok((x3, r1 + r2, work))
+}
+
+/// LIMIT-G: a small complex inverse by Gauss–Jordan with partial pivoting.
+fn inverse(a: &Mat) -> Option<Mat> {
+    let n = a.rows;
+    let mut m = a.clone();
+    let mut inv = Mat::identity(n);
+    for c in 0..n {
+        let p = (c..n).max_by(|&x, &y| m[(x, c)].norm_sqr().total_cmp(&m[(y, c)].norm_sqr()))?;
+        if m[(p, c)].norm_sqr() == 0.0 {
+            return None;
+        }
+        if p != c {
+            for k in 0..n {
+                let (x, y) = (m[(c, k)], m[(p, k)]);
+                m[(c, k)] = y;
+                m[(p, k)] = x;
+                let (x, y) = (inv[(c, k)], inv[(p, k)]);
+                inv[(c, k)] = y;
+                inv[(p, k)] = x;
+            }
+        }
+        let piv = C64::ONE / m[(c, c)];
+        for k in 0..n {
+            m[(c, k)] = m[(c, k)] * piv;
+            inv[(c, k)] = inv[(c, k)] * piv;
+        }
+        for r in 0..n {
+            if r != c {
+                let f = m[(r, c)];
+                if f != C64::ZERO {
+                    for k in 0..n {
+                        m[(r, k)] = m[(r, k)] - f * m[(c, k)];
+                        inv[(r, k)] = inv[(r, k)] - f * inv[(c, k)];
+                    }
+                }
+            }
+        }
+    }
+    Some(inv)
 }
 
 /// A site's cell for the lift order o (the whole sector's one cell for every variant).
@@ -501,11 +927,13 @@ fn arrive(out: &mut Scanned, sites: &BTreeMap<usize, Site>, v: usize, i: usize, 
         Kind::Slow(s) => Some(s.lift(o, 0.0, &mut work)),
         Kind::Whole(_) => None,
     };
+    let __t = crate::study::T::new();
     let (w, wk) = full(site, x, z.as_ref());
     work += wk;
     let (mut read, rho, wk) = reading(site, &w, v != A && v != N);
     read.round = round;
     work += wk;
+    if v == V { __t.add("arrive V: lift+read", work.0); }
     // The window entries: the first separated node of each window the variant reads.
     for (wi, win) in paths.windows.iter().enumerate() {
         if site.t >= win.0 && site.t <= win.1 && site.separated() {
@@ -516,8 +944,10 @@ fn arrive(out: &mut Scanned, sites: &BTreeMap<usize, Site>, v: usize, i: usize, 
         }
     }
     if v == V {
+        let __t = crate::study::T::new();
         let (mut rec, wk) = record(site, &read, &rho, model);
         work += wk;
+        __t.add("arrive V: record", wk.0);
         if let Some((b, u_in)) = out.pending_in.take() {
             if b == i {
                 rec.u_in = Some(out.maps.put(&u_in));
@@ -525,11 +955,17 @@ fn arrive(out: &mut Scanned, sites: &BTreeMap<usize, Site>, v: usize, i: usize, 
         }
         out.records.push((i, rec));
         if let Kind::Slow(s) = &site.kind {
+            let __t = crate::study::T::new();
             let (d, wk) = sufficiency(site, s, x, read.trace, (site.t - t_start).min(s.memory));
             work += wk;
+            __t.add("arrive V: sufficiency", wk.0);
             out.checks.push(Check { node: i, d, solve: s.solve_error, ratio: s.fold.c });
             if landing.contains(&i) {
-                if let Some(l) = landed(site, &rho, &mut work) {
+                let __t = crate::study::T::new();
+                let __w0 = work.0;
+                let __l = landed(site, &rho, &mut work);
+                __t.add("arrive V: landing", work.0 - __w0);
+                if let Some(l) = __l {
                     out.landed.push(Landed { node: i, ..l });
                 }
             }
@@ -546,6 +982,14 @@ fn arrive(out: &mut Scanned, sites: &BTreeMap<usize, Site>, v: usize, i: usize, 
 /// d_k = max_r |inst_r| + rate_r·span, span = min(t − t_start, 1/ν_min). Work: ≈ 2q·s + r·q + s·r and two readings.
 fn sufficiency(site: &Site, s: &super::site::Slow, x: &[C64], trace: f64, span: f64) -> (f64, Work) {
     let mut work = Work::default();
+    if let Some((ri, rr)) = &s.suff {
+        // LIMIT-Y2 (ZLC_YSMALL): the two row maps made at the node.
+        let (inst, w1) = ri.apply(x);
+        let (rate, w2) = rr.apply(x);
+        work += w1 + w2;
+        let dk = inst.iter().zip(&rate).map(|(a, b)| (a.abs() + b.abs() * span) / trace.abs()).fold(0.0, f64::max);
+        return (dk, work);
+    }
     let d = site.sector.dimension;
     let (u1, w) = s.fold.dx.apply(x);
     work += w;

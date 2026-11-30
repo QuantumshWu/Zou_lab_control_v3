@@ -88,6 +88,10 @@ pub(crate) struct Record {
     pub hand: Option<MapAt>,
     pub force: [Vec<C64>; 3],
     pub source: [Vec<C64>; 3],
+    /// LIMIT-Y (ZLC_YJF): the coherent force's source F_a rho - tr(F_a rho) rho on the same places.
+    pub source_f: Option<[Vec<C64>; 3]>,
+    /// LIMIT-Y (ZLC_YJF): the jump source on the dual's slow coordinates.
+    pub source_jc: Option<[Vec<C64>; 3]>,
     pub energy: f64,
     pub trap_force: Vec3,
     pub curvature: Vec3,
@@ -108,25 +112,43 @@ fn places(site: &Site) -> Vec<usize> {
 /// covectors', the sources' and the scene's, counted.
 pub(crate) fn record(site: &Site, read: &Read, rho: &Mat, model: &Model) -> (Record, Work) {
     let mut work = Work::default();
-    let n = rho.rows;
+    let force: [Vec<C64>; 3] = match &site.pre_force {
+        // LIMIT-Y2 (ZLC_YPRE): made with the node (its work booked there).
+        Some(f) => f.clone(),
+        None => covectors_lifted(site, &mut work),
+    };
+    record_rest(site, read, rho, model, force, work)
+}
+
+/// The record's force covectors on V's lift as the record makes them (the lift, then `force_covectors`). Work: counted.
+pub(crate) fn covectors_lifted(site: &Site, work: &mut Work) -> [Vec<C64>; 3] {
     let z = match &site.kind {
-        Kind::Slow(s) => Some(s.lift(V, 0.0, &mut work)),
+        Kind::Slow(s) => Some(s.lift(V, 0.0, work)),
         Kind::Whole(_) => None,
     };
+    force_covectors(site, z.as_ref(), work)
+}
+
+/// The record's force covectors on V's lift (one product F_Q·Z). Work: counted.
+pub(crate) fn force_covectors(site: &Site, z: Option<&Mat>, work: &mut Work) -> [Vec<C64>; 3] {
     let probes = site.lab.force.as_ref().expect("a scanned node holds its probes");
-    // The three axes' covectors on V's lift at once (one product F_Q·Z).
     let fs: Vec<Vec<C64>> = (0..3)
         .map(|a| {
             let (f, w) = site.sector.functional(&probes[a]);
-            work += w;
+            *work += w;
             f
         })
         .collect();
-    let fs = match (&site.kind, &z) {
-        (Kind::Slow(s), Some(z)) => slow_functionals(&fs, s.p(), &s.q, z, &mut work),
+    let fs = match (&site.kind, z) {
+        (Kind::Slow(s), Some(z)) => slow_functionals(&fs, s.p(), &s.q, z, work),
         _ => fs,
     };
-    let force: [Vec<C64>; 3] = fs.try_into().expect("three axes");
+    fs.try_into().expect("three axes")
+}
+
+fn record_rest(site: &Site, read: &Read, rho: &Mat, model: &Model, force: [Vec<C64>; 3], mut work: Work) -> (Record, Work) {
+    let n = rho.rows;
+    let probes = site.lab.force.as_ref().expect("a scanned node holds its probes");
     let at = places(site);
     // The J_lin sources src_a = Σ_c b_c,a·L_cρL_c† − (Σ_c b_c,a·λ_c)·ρ: each channel's kick (its three axes at once)
     // and L_cρL_c† (no axis in it) made once.
@@ -154,10 +176,47 @@ pub(crate) fn record(site: &Site, read: &Read, rho: &Mat, model: &Model) -> (Rec
     }
     let source = [0, 1, 2].map(|a| {
         work += src[a].add_scaled(C64::real(-mean[a]), rho);
+        if std::env::var("ZLC_REC2").is_ok() {
+            // LIMIT-G round 9: the source on P's places alone (the sweeps read no other).
+            let (v, w) = site.sector.embed_at(&src[a], &at);
+            work += w;
+            if std::env::var("ZLC_NODE2CHECK").is_ok() {
+                let (wv, _) = site.sector.embed(&src[a]);
+                let full = take(&wv, &at);
+                let (d, m) = full.iter().zip(&v).fold((0.0f64, 0.0f64), |(d, m), (x, y)| (d.max((*x - *y).norm_sqr().sqrt()), m.max(x.norm_sqr().sqrt())));
+                crate::study::check("REC2 source", d, m);
+            }
+            return v;
+        }
         let (wv, w) = site.sector.embed(&src[a]);
         work += w;
         take(&wv, &at)
     });
+    // The slow coordinates of a sector vector by the dual: v_P - Y v_Q (first order of (I - YX)^-1(v_P - Y v_Q)).
+    let slow_of = |m: &Mat| -> Option<Vec<C64>> {
+        let (Kind::Slow(s), Some(d)) = (&site.kind, site.dual.as_ref()) else { return None };
+        let (v, _) = site.sector.embed(m);
+        let p = s.p();
+        Some((0..p.len()).map(|i| { let mut x = v[p[i]]; for (j, &qj) in s.q.iter().enumerate() { x = x - d.y[(i, j)] * v[qj]; } x }).collect())
+    };
+    let yjf = std::env::var("ZLC_YJF").is_ok();
+    let source_f = if yjf {
+        let f: Vec<Option<Vec<C64>>> = (0..3).map(|a| {
+            let (mut fr, _) = Mat::mul(&probes[a], rho);
+            let tr: C64 = (0..n).fold(C64::ZERO, |s, i| s + fr[(i, i)]);
+            let _ = fr.add_scaled(C64::ZERO - tr, rho);
+            slow_of(&fr)
+        }).collect();
+        if f.iter().all(|x| x.is_some()) { let mut it = f.into_iter().map(|x| x.unwrap()); Some([it.next().unwrap(), it.next().unwrap(), it.next().unwrap()]) } else { None }
+    } else {
+        None
+    };
+    let source_jc = if yjf {
+        let f: Vec<Option<Vec<C64>>> = (0..3).map(|a| slow_of(&src[a])).collect();
+        if f.iter().all(|x| x.is_some()) { let mut it = f.into_iter().map(|x| x.unwrap()); Some([it.next().unwrap(), it.next().unwrap(), it.next().unwrap()]) } else { None }
+    } else {
+        None
+    };
     let depths = model.depths();
     let (loss, w) = model.scene().loss_energy(&depths, &site.r, &site.kappa, &read.populations);
     work += w;
@@ -178,6 +237,8 @@ pub(crate) fn record(site: &Site, read: &Read, rho: &Mat, model: &Model) -> (Rec
         hand: None,
         force,
         source,
+        source_f,
+        source_jc,
         energy: loss.energy,
         trap_force,
         curvature,
@@ -193,6 +254,10 @@ pub(crate) fn record(site: &Site, read: &Read, rho: &Mat, model: &Model) -> (Rec
 pub(crate) struct Sweep {
     pub heating: Vec<Vec3>,
     pub power: Vec<Vec3>,
+    /// LIMIT-Y (ZLC_YJF): (ħ/m)·J_lin,a/k_B and (ħ/m)·J_F,a/k_B per record (µK/µs).
+    pub jlin: Vec<Vec3>,
+    pub jf: Vec<Vec3>,
+    pub jlc: Vec<Vec3>,
 }
 
 /// The caller's buffers of a step's map (`step`): the three maps read from the block, the half and the map.
@@ -238,6 +303,9 @@ pub(crate) fn sweep<R: std::borrow::Borrow<Record>>(records: &[R], maps: &Maps, 
     // as `Mat::mul` counts it (n·k·m `COMPLEX` each), in the records' order.
     for k in 0..m.saturating_sub(1) {
         let (a, b) = (records[k], records[k + 1]);
+        if crate::study::nojlin() {
+            break;
+        }
         let (Some(out), Some(hand), Some(inn)) = (a.u_out, a.hand, b.u_in) else { return Err("a record without its maps".into()) };
         work += Work((hand.rows * hand.cols * out.cols) as f64 * COMPLEX) + Work((inn.rows * inn.cols * out.cols) as f64 * COMPLEX);
     }
@@ -250,6 +318,9 @@ pub(crate) fn sweep<R: std::borrow::Borrow<Record>>(records: &[R], maps: &Maps, 
     }
     let mut heating = vec![[0.0; 3]; m];
     let mut power = vec![[0.0; 3]; m];
+    let mut jl_out = vec![[0.0; 3]; m];
+    let mut jf_out = vec![[0.0; 3]; m];
+    let mut jlc_out = vec![[0.0; 3]; m];
     for (k, r) in records.iter().enumerate() {
         for a in 0..3 {
             power[k][a] = 2.0 * r.velocity[a] * r.mean_force[a] / KT_PER_UK;
@@ -260,7 +331,7 @@ pub(crate) fn sweep<R: std::borrow::Borrow<Record>>(records: &[R], maps: &Maps, 
     for k in (0..m).rev() {
         let r = &records[k];
         let dim = r.source[0].len();
-        let later = match (&z, k + 1 < m) {
+        let later = match (&z, k + 1 < m && !crate::study::nojlin()) {
             (Some(z), true) => {
                 step(records[k], records[k + 1], maps, &mut buf);
                 let (p, w) = Mat::mul(z, &buf.map);
@@ -280,6 +351,21 @@ pub(crate) fn sweep<R: std::borrow::Borrow<Record>>(records: &[R], maps: &Maps, 
             }
             work += Work(COMPLEX * dim as f64);
             heating[k][a] = hm * (2.0 * r.diffusion[a] + 2.0 * j_lin.re) / KT_PER_UK;
+            jl_out[k][a] = hm * 2.0 * j_lin.re / KT_PER_UK;
+            if let Some(sf) = &r.source_f {
+                let mut j_f = C64::ZERO;
+                for (yi, si) in y.iter().zip(&sf[a]) {
+                    j_f = j_f.mul_add(*yi, *si);
+                }
+                jf_out[k][a] = hm * 2.0 * j_f.re / KT_PER_UK;
+            }
+            if let Some(sj) = &r.source_jc {
+                let mut j_c = C64::ZERO;
+                for (yi, si) in y.iter().zip(&sj[a]) {
+                    j_c = j_c.mul_add(*yi, *si);
+                }
+                jlc_out[k][a] = hm * 2.0 * j_c.re / KT_PER_UK;
+            }
             for (j, alpha) in [phi[k][a][1][0], phi[k][a][1][1]].into_iter().enumerate() {
                 let out = &mut zn.data[(2 * a + j) * dim..(2 * a + j + 1) * dim];
                 for ((o, f), l) in out.iter_mut().zip(&r.force[a]).zip(row(2 * a + j)) {
@@ -289,5 +375,5 @@ pub(crate) fn sweep<R: std::borrow::Borrow<Record>>(records: &[R], maps: &Maps, 
         }
         z = Some(zn);
     }
-    Ok((Sweep { heating, power }, work))
+    Ok((Sweep { heating, power, jlin: jl_out, jf: jf_out, jlc: jlc_out }, work))
 }

@@ -45,7 +45,10 @@ impl Sector {
     /// `14_step.md` §7 steps 1–2). Precondition: `eig` the block decomposition of g's rest part, as `of`'s. Guarantee:
     /// as `of`'s, μ from g. Work: the closure's reads, μ and C (`refill`), counted.
     pub fn of_generator(node: &Node, g: &Mat, eig: &BlockEig, t: f64) -> Result<(Sector, Work), String> {
+        let __t0 = std::time::Instant::now();
         let (spectrum, mut work) = spectrum_with(node, g, eig, t)?;
+        super::piece(4, __t0);
+        let __t0 = std::time::Instant::now();
         let n = node.dimension();
         let phases: Vec<C64> = node.beats().iter().map(|w| C64::cis(-w.value * t)).collect();
         // Each channel on its values' nonzeros, composed there, read off the node's sparse components.
@@ -62,11 +65,19 @@ impl Sector {
                     *z = z.mul_add(v, ph);
                 }
             }
+            if let Some(om) = frame_of(node) {
+                for (z, &(a, b)) in l.iter_mut().zip(at.iter()) {
+                    *z = *z * C64::cis((om[a as usize] - om[b as usize]) * t);
+                }
+            }
             work += Work(COMPLEX * (c.parts.len() * at.len()) as f64);
             sparse.push((at, l));
         }
         let terms: Vec<Refill<'_>> = sparse.iter().map(|(at, l)| Refill { at, mats: vec![l.as_slice()], pairs: vec![(0, 0, 1.0)] }).collect();
+        super::piece(5, __t0);
+        let __t0 = std::time::Instant::now();
         let (sector, w) = Sector::with_c(spectrum, &terms);
+        super::piece(6, __t0);
         Ok((sector, work + w))
     }
 
@@ -106,6 +117,31 @@ impl Sector {
     /// nonzeros (`refill`), not thresholded. Work: `refill`'s.
     fn with_c(spectrum: Spectrum, channels: &[Refill<'_>]) -> (Sector, Work) {
         let (c, work) = refill(&spectrum.basis, channels);
+        if std::env::var("ZLC_KRANK").is_ok() {
+            static K: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            if K.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 300 == 0 {
+                let b = &spectrum.basis;
+                let (n, g) = (b.n, b.g);
+                let dim = g * n;
+                let mut m = Mat::zeros(dim, dim);
+                for (row, &ij) in b.ground.iter().enumerate() {
+                    if ij == usize::MAX { continue; }
+                    let (i, j) = (ij / g, ij % g);
+                    for (col, &(aa, bb)) in b.pairs.iter().enumerate() {
+                        m[(i * n + aa, j * n + bb)] = c[(row, col)];
+                    }
+                }
+                // Hermitian part (C = Σ ℓ⊗ℓ̄ makes M Hermitian PSD where every (i,a),(j,b) is a place).
+                let mut h = Mat::zeros(dim, dim);
+                for x in 0..dim { for y in 0..dim { h[(x, y)] = (m[(x, y)] + m[(y, x)].conj()).scale(0.5); } }
+                if let Ok((e, _)) = motion_core::eigh(&h) {
+                    let top = e.values.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+                    let count = |tol: f64| e.values.iter().filter(|v| v.abs() > tol * top).count();
+                    let herm_err = (0..dim * dim).map(|k| (m.data[k] - h.data[k]).norm_sqr()).sum::<f64>().sqrt();
+                    eprintln!("KRANK channels {} r {} d {}: Kronecker rank of C (eigenvalues above 1e-3, 1e-6, 1e-10, 1e-14 of the top {:.3e}): {} {} {} {}; anti-Hermitian part {:.2e}", channels.len(), c.rows, c.cols, top, count(1e-3), count(1e-6), count(1e-10), count(1e-14), herm_err);
+                }
+            }
+        }
         let Spectrum { dimension, mu, ground_like, basis, t } = spectrum;
         (Sector { dimension, mu, c, ground_like, basis, t }, work)
     }
@@ -124,6 +160,14 @@ pub fn generator_at(node: &Node, t: f64) -> (Mat, Work) {
         }
     }
     work += Work(COMPLEX * (phases.len() * n * n) as f64);
+    if let Some(om) = frame_of(node) {
+        for a in 0..n {
+            for c in 0..n {
+                g.data[a * n + c] = g.data[a * n + c] * C64::cis((om[a] - om[c]) * t);
+            }
+            g.data[a * n + a] = g.data[a * n + a] - C64::real(om[a]);
+        }
+    }
     (g, work)
 }
 
@@ -303,6 +347,44 @@ impl Sector {
         let (wr, w1) = Mat::mul(&self.basis.w, rho);
         let (out, w2) = Mat::mul(&wr, &self.basis.w.adjoint());
         (self.basis.gather(&out.data), w1 + w2 + Work(MOVED * self.dimension as f64))
+    }
+
+    /// LIMIT-G round 9 (ZLC_REC2): `embed` on the places `at` (indices into the sector's places) alone: (WρW†)_ij =
+    /// Σ_l (Wρ)_il·conj(W_jl), the rows of Wρ made only for the places' distinct i. Guarantee: `take(embed(ρ).0, at)`
+    /// to the rounding of the products' order. Work: |I|·n² + |at|·n complex multiply-adds, counted.
+    pub fn embed_at(&self, rho: &Mat, at: &[usize]) -> (Vec<C64>, Work) {
+        let n = self.basis.n;
+        let w = &self.basis.w;
+        let mut row_of = vec![usize::MAX; n];
+        let mut rows: Vec<Vec<C64>> = Vec::new();
+        let mut out = Vec::with_capacity(at.len());
+        for &p in at {
+            let k = self.basis.full[p];
+            let (i, j) = (k / n, k % n);
+            if row_of[i] == usize::MAX {
+                row_of[i] = rows.len();
+                let mut r = vec![C64::ZERO; n];
+                for kk in 0..n {
+                    let wik = w.data[i * n + kk];
+                    if wik == C64::ZERO {
+                        continue;
+                    }
+                    let rr = &rho.data[kk * n..(kk + 1) * n];
+                    for (x, y) in r.iter_mut().zip(rr) {
+                        *x = x.mul_add(wik, *y);
+                    }
+                }
+                rows.push(r);
+            }
+            let r = &rows[row_of[i]];
+            let wj = &w.data[j * n..(j + 1) * n];
+            let mut z = C64::ZERO;
+            for (x, y) in r.iter().zip(wj) {
+                z = z.mul_add(*x, y.conj());
+            }
+            out.push(z);
+        }
+        (out, Work(COMPLEX * (rows.len() * n * n + at.len() * n) as f64))
     }
 
     /// The lab density ρ = Vρ̂V† (n × n) of a dressed coordinate ρ̂ (d, place order; the places off the sector
@@ -855,4 +937,110 @@ pub(super) fn compose<'a>(n: usize, parts: impl Iterator<Item = (usize, &'a Mat)
         *work += Work(COMPLEX * (n * n) as f64);
     }
     m
+}
+
+/// LIMIT-G: the rotating frame ω_s (rad/µs, one per node state) in which the generator's beats are as static as can
+/// be (weighted least squares over the slots' off-diagonal elements, ω_a − ω_b = Ω_k), fixed per state count for the
+/// run; none unless ZLC_ROTFRAME is set or the node has no beat.
+pub fn frame_of(node: &Node) -> Option<std::sync::Arc<Vec<f64>>> {
+    if std::env::var("ZLC_ROTFRAME").is_err() {
+        return None;
+    }
+    let beats = node.beats();
+    if beats.iter().all(|b| b.value == 0.0) {
+        return None;
+    }
+    static CACHE: std::sync::Mutex<Vec<(usize, std::sync::Arc<Vec<f64>>)>> = std::sync::Mutex::new(Vec::new());
+    let n = node.dimension();
+    if let Some(f) = CACHE.lock().unwrap().iter().find(|(m, _)| *m == n).map(|x| x.1.clone()) {
+        return Some(f);
+    }
+    let mut nm = vec![0.0f64; n * n];
+    let mut rhs = vec![0.0f64; n];
+    let mut top = 0.0f64;
+    for k in 0..beats.len() {
+        for x in node.generator(k) {
+            top = top.max(x.norm_sqr());
+        }
+    }
+    for (k, b) in beats.iter().enumerate() {
+        let gk = node.generator(k);
+        for a in 0..n {
+            for c in 0..n {
+                if a == c {
+                    continue;
+                }
+                let w = gk[a * n + c].norm_sqr();
+                if w <= 1e-24 * top {
+                    continue;
+                }
+                nm[a * n + a] += w;
+                nm[c * n + c] += w;
+                nm[a * n + c] -= w;
+                nm[c * n + a] -= w;
+                rhs[a] += w * b.value;
+                rhs[c] -= w * b.value;
+            }
+        }
+    }
+    let tr: f64 = (0..n).map(|a| nm[a * n + a]).sum::<f64>() / n as f64;
+    for a in 0..n {
+        nm[a * n + a] += 1e-9 * tr.max(1e-300);
+    }
+    // Gaussian elimination.
+    let mut m = nm;
+    let mut y = rhs;
+    for col in 0..n {
+        let p = (col..n).max_by(|&i, &j| m[i * n + col].abs().total_cmp(&m[j * n + col].abs())).unwrap();
+        if p != col {
+            for k in 0..n {
+                m.swap(col * n + k, p * n + k);
+            }
+            y.swap(col, p);
+        }
+        let piv = m[col * n + col];
+        if piv == 0.0 {
+            continue;
+        }
+        for r in 0..n {
+            if r != col {
+                let f = m[r * n + col] / piv;
+                if f != 0.0 {
+                    for k in 0..n {
+                        m[r * n + k] -= f * m[col * n + k];
+                    }
+                    y[r] -= f * y[col];
+                }
+            }
+        }
+    }
+    let omega: Vec<f64> = (0..n).map(|a| if m[a * n + a] != 0.0 { y[a] / m[a * n + a] } else { 0.0 }).collect();
+    // The residual: per slot the largest |Ω_k − (ω_a − ω_b)| over elements above 1e-6 of the largest, with its size.
+    let mut report = Vec::new();
+    for (k, b) in beats.iter().enumerate() {
+        let gk = node.generator(k);
+        let (mut worst, mut amp) = (0.0f64, 0.0f64);
+        let mut diag_amp = 0.0f64;
+        for a in 0..n {
+            for c in 0..n {
+                let v = gk[a * n + c].norm_sqr().sqrt();
+                if a == c {
+                    if b.value != 0.0 { diag_amp = diag_amp.max(v); }
+                    continue;
+                }
+                if v * v <= 1e-12 * top {
+                    continue;
+                }
+                let r = (b.value - (omega[a] - omega[c])).abs();
+                if r * v > worst * amp.max(1e-300) || worst == 0.0 {
+                    if r > 1e-9 { worst = r; amp = v; }
+                }
+            }
+        }
+        report.push(format!("slot {k} Ω {:.3}: worst residual {:.3e} rad/µs on |G| {:.2e}, diagonal |G| {:.2e}", b.value, worst, amp, diag_amp));
+    }
+    eprintln!("ROTFRAME n {n}: ω = {:?}; {}", omega.iter().map(|w| format!("{w:.3}")).collect::<Vec<_>>(), report.join("; "));
+    let f = std::sync::Arc::new(omega);
+    CACHE.lock().unwrap().push((n, f.clone()));
+    Some(f)
 }

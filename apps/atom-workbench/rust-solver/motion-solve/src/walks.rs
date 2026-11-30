@@ -46,6 +46,8 @@ pub(crate) struct Replays<'a> {
     pub runs: &'a [(Trajectory, Outcome)],
     /// The scout's walked nodes, on which a candidate that runs trajectories buys its tables (`18_solve.md` §2).
     pub walked: &'a Walked,
+    /// LIMIT-G round 9 research (ZLC_TOTAL): the walked states, replayed once for every sampled price.
+    pub cache: std::sync::OnceLock<Vec<(u64, State, f64)>>,
 }
 
 impl Walks for Replays<'_> {
@@ -54,6 +56,31 @@ impl Walks for Replays<'_> {
         // Err after the trajectory's loss, unresolved stop or failure: a state there is held.
         let (state, _) = trajectory.state_at(self.ran_on(trajectory), outcome, t)?;
         Ok(WalkState { t: state.t, held: true, r: state.r, kappa: state.kappa, ground: ground_block(&state.psi)? })
+    }
+
+    fn states_at(&self, run: &(Trajectory, Outcome), times: &[f64]) -> Result<Vec<WalkState>, String> {
+        if std::env::var("ZLC_BATCHREPLAY").is_err() {
+            return times.iter().map(|&t| self.state_at(run, t)).collect();
+        }
+        let (trajectory, outcome) = run;
+        if std::env::var("ZLC_YREPLAY").is_ok() && times.len() > 1 {
+            // LIMIT-Y: the times cut into contiguous pieces, each replayed as before from the checkpoint before its
+            // first time (a time's state is its replay from the checkpoint before it, whichever piece holds it), side by side.
+            use rayon::prelude::*;
+            let pieces = times.len().min(16);
+            let groups: Vec<(usize, usize)> = (0..pieces).map(|q| (q * times.len() / pieces, (q + 1) * times.len() / pieces)).filter(|g| g.1 > g.0).collect();
+            let model = self.ran_on(trajectory);
+            let parts: Vec<Result<Vec<motion_step::State>, String>> = groups.par_iter().map(|&(a, b)| trajectory.states_at(model, outcome, &times[a..b])).collect();
+            let mut out = Vec::with_capacity(times.len());
+            for p in parts {
+                for state in p? {
+                    out.push(WalkState { t: state.t, held: true, r: state.r, kappa: state.kappa, ground: ground_block(&state.psi)? });
+                }
+            }
+            return Ok(out);
+        }
+        let states = trajectory.states_at(self.ran_on(trajectory), outcome, times)?;
+        states.into_iter().map(|state| Ok(WalkState { t: state.t, held: true, r: state.r, kappa: state.kappa, ground: ground_block(&state.psi)? })).collect()
     }
 
     fn scout_cost(&mut self, candidate: &Model) -> Result<(f64, Work), String> {
@@ -84,9 +111,74 @@ impl Walks for Replays<'_> {
     fn first_rung_cost(&mut self, candidate: &Model, cap: f64) -> Result<Price, String> {
         self.price(candidate, cap)
     }
+
+    fn sample_cost(&mut self, candidate: &Model, k: usize) -> Result<(f64, f64, f64, Work), String> {
+        self.sample_price(candidate, k)
+    }
 }
 
 impl Replays<'_> {
+    /// LIMIT-G round 9 research (ZLC_TOTAL): `price` on k of the walked states, drawn systematically by dwell (the
+    /// weighted mean's own draw): the mean of their prices, its standard error (the draws' spread over √k), the share
+    /// no step is taken from, the probes' counted work. Bit-equal per state to `price`'s.
+    pub fn sample_price(&self, candidate: &Model, k: usize) -> Result<(f64, f64, f64, Work), String> {
+        use rayon::prelude::*;
+        let tau = self.ladder.rungs[self.ladder.first];
+        let own = candidate.retained() == self.model.retained();
+        if self.cache.get().is_none() {
+            let states = self.runner.walked_states(self.before.unwrap_or(self.model), self.runs)?;
+            let _ = self.cache.set(states);
+        }
+        let states = self.cache.get().expect("set");
+        let dwell: f64 = states.iter().map(|(_, _, w)| w).sum();
+        if !(dwell > 0.0) || states.is_empty() {
+            return Err(format!("no walked state to price the candidate of {} states at {tau} µs", candidate.retained().states.len()));
+        }
+        let k = k.max(2).min(states.len());
+        // Systematic draw by dwell: the state whose cumulative dwell holds (i + ½)/k of the whole.
+        let mut picks = Vec::with_capacity(k);
+        let (mut acc, mut j) = (0.0, 0usize);
+        for i in 0..k {
+            let at = (i as f64 + 0.5) / k as f64 * dwell;
+            while j + 1 < states.len() && acc + states[j].2 < at {
+                acc += states[j].2;
+                j += 1;
+            }
+            picks.push(j);
+        }
+        let priced: Vec<Option<Probe>> = picks
+            .par_iter()
+            .map(|&i| {
+                let (trajectory, state, _) = &states[i];
+                let from = if own { state.clone() } else { onto(candidate, state)? };
+                probe_step(candidate, &from, tau, self.runner.seed, *trajectory, self.runner.lattice, f64::INFINITY).ok()
+            })
+            .collect();
+        let (mut xs, mut refused, mut work) = (Vec::with_capacity(k), 0usize, Work::default());
+        for p in &priced {
+            match p {
+                Some(Probe::Priced { length, work: counted, jump_power }) if *length > 0.0 => {
+                    xs.push(counted.0 / length + jump_power);
+                    work += *counted;
+                }
+                Some(Probe::Priced { work: counted, .. }) => {
+                    work += *counted;
+                    refused += 1;
+                    xs.push(0.0);
+                }
+                Some(Probe::OverBudget { spent }) => work += *spent,
+                None => {
+                    refused += 1;
+                    xs.push(0.0);
+                }
+            }
+        }
+        let m = xs.len().max(1) as f64;
+        let mean = xs.iter().sum::<f64>() / m;
+        let var = xs.iter().map(|x| (x - mean) * (x - mean)).sum::<f64>() / (m - 1.0).max(1.0);
+        Ok((mean, (var / m).sqrt(), refused as f64 / m, work))
+    }
+
     /// The model a run ran on: a scout trajectory's (`scout::scout_numbers`) G before its tables, where there is one;
     /// else `model`.
     fn ran_on(&self, trajectory: &Trajectory) -> &Model {

@@ -91,6 +91,15 @@ pub(crate) fn reading(site: &Site, w: &[C64], temperature: bool) -> (Read, Mat, 
     if let (true, Some(f), Some(d)) = (temperature, &lab.force, &lab.diffusion) {
         force = [0, 1, 2].map(|a| read(&f[a], &mut work));
         diffusion = [0, 1, 2].map(|a| read(&d[a], &mut work));
+        // LIMIT-G round 9 (ZLC_FASTK): the explicit model's fast part, as the step adds it: Re tr(K_a F_a ρ) −
+        // tr(K_a ρ)·tr(F_a ρ) (K_a Hermitian; the step's 2·sym(...) on the second moment's rate, D half of it).
+        if let Some(k) = &lab.fast {
+            for a in 0..3 {
+                let (kf, w) = Mat::mul(&k[a], &f[a]);
+                work += w;
+                diffusion[a] += read(&kf, &mut work) - read(&k[a], &mut work) * force[a];
+            }
+        }
     }
     let mut populations = [0.0; GROUND];
     let g = GROUND.min(rho.rows);

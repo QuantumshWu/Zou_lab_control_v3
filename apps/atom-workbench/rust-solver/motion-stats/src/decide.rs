@@ -109,7 +109,8 @@ impl Read {
     /// `student_t_quantile`.
     pub fn family(reads: &[Read], bounds: &[f64], tail: f64) -> Verdict {
         assert_eq!(reads.len(), bounds.len(), "one bound per reading");
-        let among = sidak(tail, reads.len());
+        let n_family = std::env::var("ZLC_FAMILY_N").ok().and_then(|v| v.parse::<usize>().ok()).map_or(reads.len(), |n| n.min(reads.len()));
+        let among = sidak(tail, n_family);
         let mut within = true;
         for (read, &bound) in reads.iter().zip(bounds) {
             if read.judge(bound, student_t_quantile(read.nu, 0.5 * among)) == Verdict::Beyond {

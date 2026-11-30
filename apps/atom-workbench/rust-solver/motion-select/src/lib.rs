@@ -14,6 +14,9 @@ mod nominate;
 pub mod paths;
 mod recheck;
 mod select;
+pub mod study;
+mod study_floq;
+mod study_randpath;
 #[cfg(test)]
 mod testing;
 

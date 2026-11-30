@@ -37,6 +37,147 @@ pub(crate) struct Cell {
     /// The node-frozen form's sub-steps by (start, length) (the coordinator's ruling of 2026-11-25, round 12): each
     /// one's Ω̃ made once, for every map and advance over it; none where Ω̃ is not finite or its Taylor costs more.
     omegas: Mutex<Vec<((u64, u64), Arc<Option<Omega>>)>>,
+    /// LIMIT-B prototype: the whole sector advanced directly, diag(mu) + B C frozen at the node (ETDRK4).
+    direct: Option<Arc<Direct>>,
+}
+
+/// LIMIT-B prototype: the dressed sector generator diag(mu) + B C.
+#[derive(Debug)]
+pub(crate) struct Direct {
+    pub mu: Vec<C64>,
+    pub b: Mat,
+    pub c: Mat,
+}
+
+/// e^z, phi1, phi2, phi3 (series for small |z|).
+fn phis(z: C64) -> (C64, C64, C64, C64) {
+    let ez = z.exp();
+    if z.norm_sqr() < 0.25 {
+        let mut p = [C64::ZERO; 3];
+        for k in 1..=3usize {
+            let mut fact = 1.0f64;
+            for i in 1..=k {
+                fact *= i as f64;
+            }
+            let mut sum = C64::ZERO;
+            let mut zn = C64::ONE;
+            for n in 0..18usize {
+                if n > 0 {
+                    fact *= (n + k) as f64;
+                    zn = zn * z;
+                }
+                sum = sum + zn.scale(1.0 / fact);
+            }
+            p[k - 1] = sum;
+        }
+        (ez, p[0], p[1], p[2])
+    } else {
+        let p1 = (ez - C64::ONE) / z;
+        let p2 = (ez - C64::ONE - z) / (z * z);
+        let p3 = (ez - C64::ONE - z - (z * z).scale(0.5)) / (z * z * z);
+        (ez, p1, p2, p3)
+    }
+}
+
+impl Direct {
+    fn n(&self, y: &[C64], work: &mut Work) -> Vec<C64> {
+        let (cy, w1) = self.c.apply(y);
+        let (bc, w2) = self.b.apply(&cy);
+        *work += w1 + w2;
+        bc
+    }
+    /// ETDRK4 (Cox--Matthews) over h in n sub-steps.
+    fn advance(&self, x: &[C64], h: f64, n: usize, work: &mut Work) -> Vec<C64> {
+        let n = n.max(1);
+        let dt = h / n as f64;
+        let d = self.mu.len();
+        let co: Vec<(C64, C64, C64, C64, C64, C64)> = self
+            .mu
+            .iter()
+            .map(|&m| {
+                let (e2, p1h, _, _) = phis(m.scale(0.5 * dt));
+                let (e, p1, p2, p3) = phis(m.scale(dt));
+                let f1 = p1 - p2.scale(3.0) + p3.scale(4.0);
+                let f2 = p2 - p3.scale(2.0);
+                let f3 = p3.scale(4.0) - p2;
+                (e2, p1h.scale(0.5 * dt), e, f1.scale(dt), f2.scale(2.0 * dt), f3.scale(dt))
+            })
+            .collect();
+        *work += Work(motion_core::ELEMENTARY * 4.0 * d as f64);
+        let mut y = x.to_vec();
+        for _ in 0..n {
+            let ny = self.n(&y, work);
+            let a: Vec<C64> = (0..d).map(|i| co[i].0 * y[i] + co[i].1 * ny[i]).collect();
+            let na = self.n(&a, work);
+            let b: Vec<C64> = (0..d).map(|i| co[i].0 * y[i] + co[i].1 * na[i]).collect();
+            let nb = self.n(&b, work);
+            let c: Vec<C64> = (0..d).map(|i| co[i].0 * a[i] + co[i].1 * (nb[i].scale(2.0) - ny[i])).collect();
+            let nc = self.n(&c, work);
+            y = (0..d).map(|i| co[i].2 * y[i] + co[i].3 * ny[i] + co[i].4 * (na[i] + nb[i]) + co[i].5 * nc[i]).collect();
+            *work += Work(motion_core::COMPLEX * 12.0 * d as f64);
+        }
+        y
+    }
+}
+
+impl Direct {
+    fn l(&self, y: &[C64], work: &mut Work) -> Vec<C64> {
+        let n = self.n(y, work);
+        (0..y.len()).map(|i| self.mu[i] * y[i] + n[i]).collect()
+    }
+}
+
+/// LIMIT-G: ETDRK4 from node a to node b on a's coordinates, the generator linear in time from a's to b's (b's taken to
+/// a's coordinates through the transfers): L(s) = D_a + N_a + (s/T)(T_ba L_b T_ab − L_a), the change in the remainder.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn interp_advance(ca: &Cell, cb: &Cell, ab: &dyn Fn(&[C64], &mut Work) -> Vec<C64>, ba: &dyn Fn(&[C64], &mut Work) -> Vec<C64>, x: &[C64], total: f64, n: usize, work: &mut Work) -> Option<Vec<C64>> {
+    let (da, db) = (ca.direct.as_ref()?, cb.direct.as_ref()?);
+    let n = n.max(1);
+    let dt = total / n as f64;
+    let d = da.mu.len();
+    let co: Vec<(C64, C64, C64, C64, C64, C64)> = da
+        .mu
+        .iter()
+        .map(|&m| {
+            let (e2, p1h, _, _) = phis(m.scale(0.5 * dt));
+            let (e, p1, p2, p3) = phis(m.scale(dt));
+            let f1 = p1 - p2.scale(3.0) + p3.scale(4.0);
+            let f2 = p2 - p3.scale(2.0);
+            let f3 = p3.scale(4.0) - p2;
+            (e2, p1h.scale(0.5 * dt), e, f1.scale(dt), f2.scale(2.0 * dt), f3.scale(dt))
+        })
+        .collect();
+    let rem = |s: f64, y: &[C64], work: &mut Work| -> Vec<C64> {
+        let na = da.n(y, work);
+        let frac = s / total;
+        if frac == 0.0 {
+            return na;
+        }
+        let la: Vec<C64> = (0..d).map(|i| da.mu[i] * y[i] + na[i]).collect();
+        let yb = ab(y, work);
+        let lb = db.l(&yb, work);
+        let lba = ba(&lb, work);
+        (0..d).map(|i| na[i] + (lba[i] - la[i]).scale(frac)).collect()
+    };
+    let mut y = x.to_vec();
+    for k in 0..n {
+        let s0 = k as f64 * dt;
+        let ny = rem(s0, &y, work);
+        let a: Vec<C64> = (0..d).map(|i| co[i].0 * y[i] + co[i].1 * ny[i]).collect();
+        let na = rem(s0 + 0.5 * dt, &a, work);
+        let b: Vec<C64> = (0..d).map(|i| co[i].0 * y[i] + co[i].1 * na[i]).collect();
+        let nb = rem(s0 + 0.5 * dt, &b, work);
+        let c: Vec<C64> = (0..d).map(|i| co[i].0 * a[i] + co[i].1 * (nb[i].scale(2.0) - ny[i])).collect();
+        let nc = rem(s0 + dt, &c, work);
+        y = (0..d).map(|i| co[i].2 * y[i] + co[i].3 * ny[i] + co[i].4 * (na[i] + nb[i]) + co[i].5 * nc[i]).collect();
+    }
+    Some(y)
+}
+
+/// LIMIT-B prototype: a direct whole-sector cell.
+pub(crate) fn direct_cell(mu: Vec<C64>, b: Mat, c: Mat) -> Cell {
+    let d = mu.len();
+    Cell { g0: Mat::zeros(d, 1), g1: Mat::zeros(1, 1), g2: Mat::zeros(1, 1), steps: Mutex::new(Vec::new()), frozen: std::sync::OnceLock::new(), omegas: Mutex::new(Vec::new()), direct: Some(Arc::new(Direct { mu, b, c })) }
 }
 
 /// One node-frozen sub-step: Ω̃ over its Taylor segments, their count, and e^{λh′/2}.
@@ -107,7 +248,7 @@ struct Frozen {
 
 impl Clone for Cell {
     fn clone(&self) -> Cell {
-        Cell { g0: self.g0.clone(), g1: self.g1.clone(), g2: self.g2.clone(), steps: Mutex::new(Vec::new()), frozen: std::sync::OnceLock::new(), omegas: Mutex::new(Vec::new()) }
+        Cell { g0: self.g0.clone(), g1: self.g1.clone(), g2: self.g2.clone(), steps: Mutex::new(Vec::new()), frozen: std::sync::OnceLock::new(), omegas: Mutex::new(Vec::new()), direct: self.direct.clone() }
     }
 }
 
@@ -222,7 +363,7 @@ pub(crate) fn cells(g0: &Mat, g1: &Mat, g2: &Mat) -> Result<(Cell, Work), String
     if !finite(g0) || !finite(g1) || !finite(g2) {
         return Err("the cell's generator is not finite".into());
     }
-    Ok((Cell { g0: g0.clone(), g1: g1.clone(), g2: g2.clone(), steps: Mutex::new(Vec::new()), frozen: std::sync::OnceLock::new(), omegas: Mutex::new(Vec::new()) }, Work::default()))
+    Ok((Cell { g0: g0.clone(), g1: g1.clone(), g2: g2.clone(), steps: Mutex::new(Vec::new()), frozen: std::sync::OnceLock::new(), omegas: Mutex::new(Vec::new()), direct: None }, Work::default()))
 }
 
 /// The cell of a node whose Λ̃₀ = `g0` is decomposed already (`made` that decomposition, `cost` its counted work,
@@ -247,6 +388,28 @@ fn k_of(f: &Frozen) -> usize {
 
 impl Cell {
     /// The cell's dimension.
+    /// LIMIT-Y2 research: bytes held, its sub-steps' and Ω̃ caches included.
+    pub(crate) fn study_bytes(&self) -> usize {
+        let m = |x: &Mat| 16 * x.data.len();
+        let mut b = m(&self.g0) + m(&self.g1) + m(&self.g2);
+        for (_, subs) in self.steps.lock().unwrap().iter() {
+            for s in subs.iter() {
+                b += 16 * s.lambda.len() + m(&s.w) + m(&s.w_inv) + m(&s.r1) + m(&s.r2);
+            }
+        }
+        if let Some(Ok(f)) = self.frozen.get() {
+            b += 16 * f.lambda.len() + m(&f.w) + m(&f.w_inv) + m(&f.r1) + m(&f.r2);
+        }
+        for (_, o) in self.omegas.lock().unwrap().iter() {
+            if let Some(o) = o.as_ref() {
+                b += m(&o.scaled) + 16 * o.half.len();
+            }
+        }
+        if let Some(d) = &self.direct {
+            b += 16 * d.mu.len() + m(&d.b) + m(&d.c);
+        }
+        b
+    }
     pub(crate) fn dim(&self) -> usize {
         self.g0.rows
     }
@@ -470,6 +633,23 @@ impl Cell {
         let mut work = Work::default();
         let f = self.frozen(&mut work)?;
         let k = self.dim();
+        if crate::study::lean() && f.r1.data.iter().chain(&f.r2.data).all(|z| *z == C64::ZERO) {
+            // LIMIT-G round 4: a frozen cell with no derivative (no order solved): e^{Λ(b−a)} in its eigenbasis, exact.
+            let (mut xh, w) = Mat::mul(&f.w_inv, x);
+            work += w;
+            let e: Vec<C64> = f.lambda.iter().map(|l| l.scale(b - a).exp()).collect();
+            for i in 0..k {
+                for j in 0..xh.cols {
+                    xh[(i, j)] = xh[(i, j)] * e[i];
+                }
+            }
+            work += Work(COMPLEX * (k * xh.cols) as f64 + ELEMENTARY * k as f64);
+            let (out, w) = Mat::mul(&f.w, &xh);
+            work += w;
+            let re = f.lambda.iter().map(|l| l.re);
+            let spread = re.clone().fold(f64::NEG_INFINITY, f64::max) - re.fold(f64::INFINITY, f64::min);
+            return Ok((out, f.kappa2 * rounding(k_of(f)) * (1.0 + (b - a).abs() * spread.max(0.0)), work));
+        }
         let budget = f.made.0 + 4.0 * COMPLEX * (k * k * k) as f64;
         let (xh, w) = Mat::mul(&f.w_inv, x);
         work += w;
@@ -491,6 +671,9 @@ impl Cell {
     /// The stretch's map a → b (k × k) in `substeps` sub-steps, and its rounding (relative). Err as `subs`. Work: the
     /// sub-steps' decompositions where made, their steps, counted.
     pub(crate) fn map(&self, a: f64, b: f64, substeps: usize) -> Result<(Mat, f64, Work), String> {
+        if self.direct.is_some() {
+            return Err("LIMIT-B: a direct cell has no map".into());
+        }
         if let Some(done) = self.frozen_or_not(&Mat::identity(self.dim()), a, b, substeps) {
             return Ok(done);
         }
@@ -506,6 +689,11 @@ impl Cell {
     /// x advanced from the offset a to b (a ≤ b, offsets from the node) in `substeps` sub-steps, and the rounding
     /// (relative). Err as `subs`. Work: as `map` on one column.
     pub(crate) fn advance(&self, x: &[C64], a: f64, b: f64, substeps: usize) -> Result<(Vec<C64>, f64, Work), String> {
+        if let Some(dc) = &self.direct {
+            let mut work = Work::default();
+            let y = dc.advance(x, b - a, substeps, &mut work);
+            return Ok((y, 0.0, work));
+        }
         if let Some((m, r, w)) = self.frozen_or_not(&Mat { rows: x.len(), cols: 1, data: x.to_vec() }, a, b, substeps) {
             return Ok((m.data, r, w));
         }

@@ -97,6 +97,10 @@ pub trait Walks {
     /// the run's own. Precondition: `run` one of the runs this implementation was made for (the scout's on its model at
     /// τ₀, or the pilot's on P at its τ), t within the run. Work: the replay's, not returned (the solve counts it).
     fn state_at(&self, run: &(Trajectory, Outcome), t: f64) -> Result<WalkState, String>;
+    /// LIMIT-G round 6 research: the states at ascending times, by default one `state_at` each.
+    fn states_at(&self, run: &(Trajectory, Outcome), times: &[f64]) -> Result<Vec<WalkState>, String> {
+        times.iter().map(|&t| self.state_at(run, t)).collect()
+    }
     /// The work per µs of a short scout of `candidate` at its own first-level step (`17_select.md` §4 step 3).
     fn scout_cost(&mut self, candidate: &Model) -> Result<(f64, Work), String>;
     /// `candidate` priced at the ladder's first rung, the longest step its own scout may stand at (the prototype's
@@ -105,6 +109,15 @@ pub trait Walks {
     /// dwell as the price is; and this pricing's counted work. Past it, the work spent to know so -- the pricing may stop
     /// there (the price only decides whether a least W stands below the least found, spec 17 §4 step 3).
     fn first_rung_cost(&mut self, candidate: &Model, cap: f64) -> Result<Price, String>;
+    /// LIMIT-G round 9 research (ZLC_TOTAL): the first-rung price on k walked states drawn by dwell -- its mean work
+    /// per µs, that mean's standard error, the share no step is taken from, the probes' work. By default the whole
+    /// price, its error none.
+    fn sample_cost(&mut self, candidate: &Model, _k: usize) -> Result<(f64, f64, f64, Work), String> {
+        match self.first_rung_cost(candidate, f64::INFINITY)? {
+            Price::Below { per_us, share, work } => Ok((per_us, 0.0, share, work)),
+            Price::Above { .. } => Err("priced past no cap".into()),
+        }
+    }
 }
 
 /// A first-rung price against its cap (`Walks::first_rung_cost`).
@@ -250,6 +263,57 @@ pub fn paths_needed(n: usize, mean: f64, account: f64, se: f64, q: f64, target: 
     Some(next)
 }
 
+/// LIMIT-G round 7 (ZLC_UNIFIED): the family rule's one quantile where a candidate is to be shown within -- each look's
+/// own two-sided t at its ν (`Read::family`: within at one look, the intersection of the looks' tests), the quantile
+/// the verdict reads, the paths' estimate reads and the stop's booking reads.
+/// LIMIT-G round 9 research: the selection by the whole cost (`ZLC_TOTAL`).
+pub(crate) fn total() -> bool {
+    std::env::var("ZLC_TOTAL").is_ok()
+}
+pub(crate) fn unified() -> bool {
+    std::env::var("ZLC_UNIFIED").is_ok()
+}
+fn within_q(nu: f64) -> f64 {
+    motion_stats::student_t_quantile(nu, 0.5 * tail())
+}
+/// The family's far end of a read: max(x, 0) + t(ν)·SE, what `Read::judge` compares with the bound for "within".
+fn far_end(r: &Read) -> f64 {
+    r.x.max(0.0) + within_q(r.nu) * r.se
+}
+/// LIMIT-G round 7: the paths the family's verdict needs to show every look within, on the same quantile it reads --
+/// per look not yet within, n' with max(x, 0) + t(ν')·SE·√(n/n') = target, ν' = (ν + 1)·n'/n − 1 (fixed point);
+/// none where a look's |x| alone reaches its target or the estimate is no number. The largest over the looks.
+fn paths_for_family(n: usize, reads: &[Read], targets: &[f64]) -> Option<f64> {
+    let mut most: f64 = n as f64;
+    for (r, &b) in reads.iter().zip(targets) {
+        if far_end(r) <= b {
+            continue;
+        }
+        let room = b - r.x.max(0.0);
+        if room <= 0.0 || !r.se.is_finite() {
+            return None;
+        }
+        let mut np = n as f64 * (within_q(r.nu) * r.se / room).powi(2);
+        for _ in 0..20 {
+            let nu2 = ((r.nu + 1.0) * np / n as f64 - 1.0).max(1.0).ceil();
+            np = n as f64 * (within_q(nu2) * r.se / room).powi(2);
+        }
+        if !np.is_finite() {
+            return None;
+        }
+        most = most.max(np);
+    }
+    Some(most)
+}
+/// The doubling's step from n_pass (spec §5): 2n, or n_pass rounded up where below 2n (at least n + 1); none where the
+/// extra work is not less than the saving.
+fn next_paths(n: usize, n_pass: f64, extra: &dyn Fn(f64) -> f64, saving: f64) -> Option<usize> {
+    if !n_pass.is_finite() || extra(n_pass) >= saving {
+        return None;
+    }
+    Some(if n_pass < 2.0 * n as f64 { (n_pass.ceil() as usize).max(n + 1) } else { 2 * n })
+}
+
 /// Whether e_nodes decides a verdict (spec 16 §11): the verdict with the looks' non-asymptotic e_nodes taken out
 /// differs from the verdict with it.
 fn decided_by_nodes(errors: &[ModelErrors], looks: &[Look], reads: &[Read], targets: &[f64], verdict: Judgement) -> bool {
@@ -350,7 +414,18 @@ pub fn select(
     walks: &mut dyn Walks,
     floors: &Floors,
 ) -> Result<(Choice, Work), String> {
+    crate::study::yt("select begin");
     let mut work = Work::default();
+    // LIMIT-B: a ballast of live heap blocks (count x bytes), held through the selection.
+    let __ballast: Vec<Vec<u8>> = match std::env::var("ZLC_BALLAST").ok() {
+        Some(v) => {
+            let (n, b) = v.split_once('x').map(|(a, b)| (a.parse::<usize>().unwrap_or(0), b.parse::<usize>().unwrap_or(0))).unwrap_or((0, 0));
+            let out: Vec<Vec<u8>> = (0..n).map(|i| vec![(i % 251) as u8; b]).collect();
+            eprintln!("BALLAST {n} x {b} bytes held");
+            out
+        }
+        None => Vec::new(),
+    };
     let top = chain.models.last().cloned().ok_or("an empty chain")?;
     let reference = build(&top)?;
     let scout_model = build(&scouted.p)?;
@@ -377,14 +452,16 @@ pub fn select(
     // τ₀: the longest τ_mem over the walks' own starts (the prototype's, impl-s solve.rs l.2916–2918: `paths::memory`
     // at each trail's first checkpoint, the largest), L = min(T, 5τ_mem): the trajectories' start states, not their
     // first reading, whose time is the user's first output. Infinite where no start separates.
+    crate::study::yt("models built");
     let (mut memory, w) = starts_memory(&reference, &scouted.runs);
     work += w;
+    crate::study::yt("tau0");
     let mut length = length_of(memory, run_length);
     motion_core::trace::line("select", || format!("τ₀ {memory:.3} µs over {} starts, L {length:.1} µs, run {run_length:.1} µs", scouted.runs.len()));
     let mut counts: Vec<(String, String)> = vec![("tau0_us".into(), format!("{memory:.4}"))];
     // τ₀: the windows' grid is anchored at it (spec §9.1).
     let anchor = if memory.is_finite() { memory } else { 0.0 };
-    let mut n = WALKS;
+    let mut n = std::env::var("ZLC_PATHS_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(WALKS);
     let mut halvings = 0;
     let mut spacing: Option<(f64, usize)> = None;
     // The reference's and G's walks kept from round to round while the node spacing stands (spec §6: L grown by a
@@ -392,28 +469,75 @@ pub fn select(
     // again. Let go where h is halved.
     let mut kept: Option<(f64, paths::Kept, paths::Kept)> = None;
     let mut kept_candidates: Vec<(Retained, f64, paths::Kept)> = Vec::new();
+    // LIMIT-G round 9 (ZLC_TOTAL): the last round's least-W complete candidate, walked first in the next.
+    let mut prev_best: Option<Retained> = None;
+    // LIMIT-G round 9 (ZLC_TOTAL): the candidates booked at their far end (not worth doubling for), with the paths
+    // their verdict needed (none: their estimate itself past the target): the booking stands while fewer paths.
+    let mut booked: Vec<(Retained, Option<f64>)> = Vec::new();
     loop {
         if scouted.runs.len() < n {
             work += top_up.top_up(scouted, n - scouted.runs.len())?;
+        }
+        if std::env::var("ZLC_TRESP").is_ok() {
+            // LIMIT-G round 11: the response's ensemble -- the scout's runs, topped up on a copy (the paths' draw
+            // unchanged) to ZLC_TRESP_N walks at τ*_G; once, kept while it holds at least that many.
+            let want: usize = std::env::var("ZLC_TRESP_N").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+            if want > scouted.runs.len() {
+                if crate::convert::response::size() < want {
+                    let begun = std::time::Instant::now();
+                    let mut copy = scouted.clone();
+                    let more = want - copy.runs.len();
+                    work += top_up.top_up(&mut copy, more)?;
+                    crate::convert::response::set(strata::ensemble(&copy.runs, &scout_model));
+                    eprintln!("DIAGTRESP ensemble topped up to {} walks in {:.1} s", copy.runs.len(), begun.elapsed().as_secs_f64());
+                }
+            } else {
+                crate::convert::response::set(strata::ensemble(&scouted.runs, &scout_model));
+            }
         }
         // The start segments first (spec §9.1 先后), at the node spacing and the sub-steps the probe sets once (spec 16
         // §11; the prototype's `spacing`).
         let read_from = if memory.is_finite() { memory } else { 0.0 };
         let drawn = strata::draw(&scouted.runs, &scout_model, &*walks, n, length, run_length, anchor, read_from, scouted.tau)?;
         if spacing.is_none() {
-            let (h, sub, w) = probe_spacing(scouted, &reference, &scout_model, &*walks, &drawn)?;
+            if let Some(h) = std::env::var("ZLC_FORCE_H").ok().and_then(|v| v.parse::<f64>().ok()) {
+                spacing = Some((h, std::env::var("ZLC_FORCE_SUB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1)));
+                eprintln!("FORCED h {h}");
+            } else {
+            crate::study::yt("drawn");
+            let (h, sub, w) = probe_spacing(scouted, &reference, &scout_model, &*walks, &drawn, build, &atom)?;
+            crate::study::yt("probe done");
             work += w;
             spacing = Some((h, sub));
+            }
         }
         let (h, sub) = spacing.expect("probed");
         let noded = |p: &crate::paths::Paths| -> Result<crate::paths::Paths, String> {
+            let __t = std::time::Instant::now();
             let mut p = strata::at_spacing(p, &scouted.runs, &*walks, h, sub)?;
             for _ in 0..halvings {
                 p = strata::refine(&p, &scouted.runs, &*walks)?;
             }
+            if let Some(k) = std::env::var("ZLC_NODES").ok().and_then(|v| v.parse::<usize>().ok()) {
+                for q in p.set.paths.iter_mut() {
+                    q.nodes.truncate(k);
+                }
+            }
+            // LIMIT-Z research (ZLC_RANDPATH): the nodes by random polylines in the bound region.
+            if crate::study_randpath::active() {
+                crate::study_randpath::replace(&mut p, &scout_model, &scouted.runs)?;
+            }
+            if std::env::var("ZLC_RPDUMP").is_ok() && std::env::var("ZLC_RP_RATES").is_ok() {
+                crate::study_randpath::dump_rates(&p, &reference, "ref");
+                crate::study_randpath::dump_rates(&p, &scout_model, "g");
+            }
+            if crate::study::diag() {
+                eprintln!("DIAGNODED {} paths, {} nodes, replays {:.2} s", p.set.paths.len(), p.set.paths.iter().map(|q| q.nodes.len()).sum::<usize>(), __t.elapsed().as_secs_f64());
+            }
             Ok(p)
         };
         let mut paths = noded(&drawn)?;
+        crate::study::yt("noded first");
         // The reference and G walked side by side (the prototype's `rayon::join`, impl-s select.rs l.764), the
         // reference's paths handed to the pool first (round 17), kept for the extensions.
         let (ref_before, g_before) = match kept.take() {
@@ -424,12 +548,15 @@ pub fn select(
             }
         };
         let begun = std::time::Instant::now();
+        crate::study::begin();
         let (r, g) = two(paths::walk_kept_many(&paths, &reference, vec![(&reference, true, ref_before), (&scout_model, false, g_before)]));
         let ((mut ref_walk, mut ref_kept, w1), (mut g_walk, mut g_kept, w2)) = (r?, g?);
         work += w1 + w2;
         trace_walk("first", &paths, (w1, w2), begun, &mut counts);
+        crate::study::yt("walk first");
         let (mut first, w) = paths::combine(&paths, &[&reference, &scout_model], vec![ref_walk.clone(), g_walk.clone()])?;
         work += w;
+        crate::study::yt("combine first");
         // h halved first where it is too coarse on some path (spec 16 §11 before §7.4). Its least is set by the h/2h
         // accounts alone: the path nodes are the walks' states replayed (`Walks::state_at`) at any time, so the walks'
         // own step bounds nothing; only the run's time round-off does.
@@ -446,14 +573,18 @@ pub fn select(
             memory = first.memory;
             length = length_of(memory, run_length);
             paths = noded(&strata::draw(&scouted.runs, &scout_model, &*walks, n, length, run_length, anchor, memory, scouted.tau)?)?;
+            crate::study::yt("noded extend");
             let begun = std::time::Instant::now();
+        crate::study::begin();
             let (r, g) = two(paths::walk_kept_many(&paths, &reference, vec![(&reference, true, Some(ref_kept)), (&scout_model, false, Some(g_kept))]));
             let ((rw, rk, w1), (gw, gk, w2)) = (r?, g?);
             (ref_walk, ref_kept, g_walk, g_kept) = (rw, rk, gw, gk);
             work += w1 + w2;
             trace_walk("extend", &paths, (w1, w2), begun, &mut counts);
+            crate::study::yt("walk extend");
             let (f, w) = paths::combine(&paths, &[&reference, &scout_model], vec![ref_walk.clone(), g_walk.clone()])?;
             work += w;
+            crate::study::yt("combine extend");
             first = f;
             coarse = first.coarse;
             if coarse {
@@ -465,7 +596,23 @@ pub fn select(
             continue;
         }
         // Then the run's ends, once, at the final L (spec §9.1 先后): from each walk's replay at T − L.
-        if run_length > 2.0 * length {
+        let late_wanted = if std::env::var("ZLC_AUTOLATE").as_deref() == Ok("read") {
+            // LIMIT-G round 6: against the account on the read itself -- G's temperature read's change from the start
+            // segment's state distribution to the run's end's, with its se and the unsampled energies' bound, within the
+            // temperature's allowance at the end; the held share as before.
+            let hist = strata::histories(&scouted.runs, &scout_model);
+            let (dt, se, out) = crate::convert::end_change(&first, &hist, memory, length, run_length);
+            let t_end = errors::walked_temperature(&first, &[run_length]).first().copied().unwrap_or(0.0);
+            let allowed = (motion_core::units::TEMPERATURE_TARGET * t_end).hypot(floors.t_sc);
+            let held = still_changing_held(&scouted.runs, length, run_length);
+            // LIMIT-G round 7 (ZLC_UNIFIED): the family's one quantile here too, t at the walks' ν.
+            let q_end = if unified() { within_q((hist.len().max(2) - 1) as f64) } else { CONFIDENCE };
+            let changing = dt.abs() + q_end * se + out > allowed || held;
+            motion_core::trace::line("select", || format!("run's end by the read: G's temperature change {dt:.3e} ± {se:.3e} µK, unsampled energies {out:.3e} µK, against {allowed:.3e} µK (T {t_end:.2} µK); held share changing {held}: {}", if changing { "the run's end walked" } else { "no run's-end segment" }));
+            crate::study::yt("run's end read");
+            changing
+        } else if std::env::var("ZLC_AUTOLATE").is_ok() { still_changing(&scouted.runs, reference.scene().hbar_over_mass(), length, run_length) } else { true };
+        if run_length > 2.0 * length && std::env::var("ZLC_NOLATE").is_err() && late_wanted {
             let late = strata::with_late(&strata::draw(&scouted.runs, &scout_model, &*walks, n, length, run_length, anchor, memory, scouted.tau)?, &scouted.runs, &scout_model, &*walks, anchor, memory)?;
             let late_only = crate::paths::Paths { set: crate::paths::PathSet { paths: late.set.paths.iter().filter(|p| p.late).cloned().collect() }, ..late.clone() };
             let late_noded = noded(&late_only)?;
@@ -473,6 +620,7 @@ pub fn select(
             paths.late = late.late;
             strata::windows(&mut paths, anchor, memory);
             let begun = std::time::Instant::now();
+        crate::study::begin();
             let (r, g) = two(paths::walk_kept_many(&paths, &reference, vec![(&reference, true, Some(ref_kept)), (&scout_model, false, Some(g_kept))]));
             let ((rw, rk, w1), (gw, gk, w2)) = (r?, g?);
             (ref_walk, ref_kept, g_walk, g_kept) = (rw, rk, gw, gk);
@@ -496,8 +644,29 @@ pub fn select(
             .into_iter()
             .filter(|c| scouted.p.states.iter().all(|s| c.p.states.contains(s)))
             .filter(|c| !exclude.contains(&c.p))
+            // LIMIT-H research: ZLC_ONLY="25,31" judges G and the one candidate of G's states plus these alone.
+            .filter(|c| match std::env::var("ZLC_CHAIN") {
+                // LIMIT-G round 7 research: the chain fixed for a split selection (sets of states beside G's, ';' apart).
+                Ok(v) => {
+                    c.p == scouted.p
+                        || v.split(';').any(|set| {
+                            let extra: Vec<usize> = set.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                            c.p.states.len() == scouted.p.states.len() + extra.len() && extra.iter().all(|e| c.p.states.contains(e))
+                        })
+                }
+                Err(_) => true,
+            })
+            .filter(|c| match std::env::var("ZLC_ONLY") {
+                Ok(v) => {
+                    let extra: Vec<usize> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                    c.p == scouted.p || (c.p.states.len() == scouted.p.states.len() + extra.len() && extra.iter().all(|e| c.p.states.contains(e)))
+                }
+                Err(_) => true,
+            })
             .collect();
+        crate::study::yt("nominated");
         let of_g = of_model(&first, &atom, 1, &times, floors);
+        crate::study::yt("of_g");
         let g_work = g_walk.work().0.max(f64::MIN_POSITIVE);
         let per_us_t = scouted.work_per_us.0 * run_length;
         // One candidate walked and judged against the reference and G (its model index 2; G itself is model 1 of
@@ -505,8 +674,24 @@ pub fn select(
         // A nominee's model and its first-rung price against `cap` (`Walks::first_rung_cost`): the price a µs and the
         // share no step leaves, None past the cap.
         let priced = |c: &Candidate, cap: f64, walks: &mut dyn Walks, work: &mut Work| -> Result<(Model, Option<(f64, f64)>), String> {
+            let __tb = std::time::Instant::now();
             let model = if c.p == scouted.p { scout_model.clone() } else { build(&c.p)? };
-            match walks.first_rung_cost(&model, cap)? {
+            let __tb1 = __tb.elapsed().as_secs_f64();
+            // LIMIT-G round 6 (ZLC_PRICE_G): a nominee above G priced as G (G's price and share, the cap kept): the price
+            // decides no verdict, only the cheapest of the complete; the walks' work ratio prices the trajectories.
+            static G_PRICE: std::sync::Mutex<Option<(f64, f64)>> = std::sync::Mutex::new(None);
+            let lazy = std::env::var("ZLC_PRICE_G").is_ok() && c.p != scouted.p && G_PRICE.lock().unwrap().is_some();
+            let __pr = if lazy {
+                let (per_us, share) = G_PRICE.lock().unwrap().unwrap();
+                if per_us < cap { Price::Below { per_us, share, work: Work::default() } } else { Price::Above { work: Work::default() } }
+            } else {
+                walks.first_rung_cost(&model, cap)?
+            };
+            if c.p == scouted.p {
+                if let Price::Below { per_us, share, .. } = &__pr { *G_PRICE.lock().unwrap() = Some((*per_us, *share)); }
+            }
+            if std::env::var("ZLC_TIMES").is_ok() { eprintln!("TIMES candidate {} states build {:.2} s price {:.2} s", c.p.states.len(), __tb1, __tb.elapsed().as_secs_f64() - __tb1); }
+            match __pr {
                 Price::Below { per_us, share, work: w } => {
                     *work += w;
                     Ok((model, Some((per_us, share))))
@@ -524,6 +709,9 @@ pub fn select(
                 (_, None) => Err("priced past no cap".to_string()),
             }
         };
+        // LIMIT-G round 9 (ZLC_TOTAL): candidates walked together ahead of their judgement (one pool, the paths'
+        // jobs of several models side by side), taken here by `assess`.
+        let prewalked: std::cell::RefCell<Vec<(Retained, Result<(paths::ModelWalk, paths::Kept, Work), String>)>> = std::cell::RefCell::new(Vec::new());
         let assess = |c: &Candidate, model: Model, share: f64, work: &mut Work| -> Result<Assessed, String> {
             let (model, accounts, m, path_work) = if c.p == scouted.p {
                 (model, first.clone(), 1, g_work)
@@ -532,14 +720,32 @@ pub fn select(
                     let mut st = stash.borrow_mut();
                     st.iter().position(|(p, at, _)| *p == c.p && *at == paths.spacing).map(|i| st.remove(i).2)
                 };
-                let (cw, ck, w) = paths::walk_kept(&paths, &model, false, &reference, before)?;
+                let __t0 = std::time::Instant::now();
+                if crate::study::on() { crate::study::begin(); }
+                if std::env::var("ZLC_PATHTIMES").is_ok() { crate::study::print_mem(&format!("before candidate {}", c.p.states.len())); }
+                let pre = {
+                    let mut pw = prewalked.borrow_mut();
+                    pw.iter().position(|(p, _)| *p == c.p).map(|i| pw.remove(i).1)
+                };
+                let (cw, ck, w) = match pre {
+                    Some(r) => r?,
+                    None => paths::walk_kept(&paths, &model, false, &reference, before)?,
+                };
+                if crate::study::on() {
+                    let nn: usize = paths.set.paths.iter().map(|p| p.nodes.len()).sum();
+                    crate::study::dump(&format!("cand{}", c.p.states.len()), nn);
+                }
+                if std::env::var("ZLC_TIMES").is_ok() { eprintln!("TIMES candidate {} states walk {:.2} s, work {:.3e}; tables {} explicit {} point refusals {} split parts {} beats {} fold blocks {}", c.p.states.len(), __t0.elapsed().as_secs_f64(), w.0, model.tables().is_some(), model.is_explicit(), model.point_refusals(), model.split().part_count(), model.structure().beats.len(), model.fold_plan().blocks.len()); }
                 *work += w;
                 let path_work = cw.work().0;
+                let __tc = std::time::Instant::now();
                 let (accounts, w) =
                     paths::combine(&paths, &[&reference, &scout_model, &model], vec![ref_walk.clone(), g_walk.clone(), cw])?;
+                if std::env::var("ZLC_TIMES").is_ok() { eprintln!("TIMES candidate {} states combine {:.2} s", c.p.states.len(), __tc.elapsed().as_secs_f64()); }
                 *work += w;
                 // Its τ_mem past L/5 (the reference's and G's are within): L grows, this walk kept to extend.
-                if length_of(accounts.memory, run_length) > length {
+                let ltol = std::env::var("ZLC_LTOL").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(1.0);
+                if length_of(accounts.memory, run_length) > ltol * length {
                     motion_core::trace::line("select", || format!("candidate {} states: its τ_mem {:.3} µs lengthens L, the round again", c.p.states.len(), accounts.memory));
                     longer.set(Some(longer.get().map_or(accounts.memory, |m| m.max(accounts.memory))));
                     stash.borrow_mut().push((c.p.clone(), paths.spacing, ck));
@@ -547,7 +753,12 @@ pub fn select(
                 }
                 (model, accounts, 2, path_work)
             };
+            let __t1 = std::time::Instant::now();
+            *crate::study::TAG.lock().unwrap() = c.p.states.len();
+            crate::study::yt(&format!("assess {} before errors", c.p.states.len()));
             let (mut errs, mut looks) = errors(&accounts, m, &times, &of_g);
+            crate::study::yt(&format!("assess {} errors", c.p.states.len()));
+            if std::env::var("ZLC_TIMES").is_ok() { eprintln!("TIMES candidate {} states errors {:.2} s", c.p.states.len(), __t1.elapsed().as_secs_f64()); }
             // The share no step leaves, booked whole into the account and its reads (the prototype's `unresolved`).
             if share > 0.0 {
                 for (k, e) in errs.iter_mut().enumerate() {
@@ -559,13 +770,75 @@ pub fn select(
                     l.read.x += unstepped(l.quantity, share, kinetic_max, spreads.path(l.output));
                 }
             }
+            // LIMIT-Y2 research (ZLC_YNOT): the temperature recorded, not judged -- its looks written (ZLC_YDUMP_T, full
+            // precision: states, output, t, x, se, nodes, target) and then left out of the looks and the account (its
+            // verdict moves past the pilot, another line's).
+            if std::env::var("ZLC_YNOT").is_ok() {
+                if let Ok(f) = std::env::var("ZLC_YDUMP_T") {
+                    use std::io::Write as _;
+                    let mut s = String::new();
+                    for l in looks.iter().filter(|l| l.quantity == Quantity::Temperature) {
+                        s += &format!("{}	{}	{:.6}	{:.17e}	{:.17e}	{:.17e}	{:.17e}
+", c.p.states.len(), l.output, times[l.output], l.read.x, l.read.se, l.nodes, l.target);
+                    }
+                    if let Ok(mut fh) = std::fs::OpenOptions::new().create(true).append(true).open(&f) { let _ = fh.write_all(s.as_bytes()); }
+                }
+                looks.retain(|l| l.quantity != Quantity::Temperature);
+                for e in errs.iter_mut() {
+                    e.entries.retain(|x| x.0 != Quantity::Temperature);
+                }
+            }
             let e_path = e_path_of(&errs, &looks);
+            let e_path = if std::env::var("ZLC_NOEPATH").is_ok() { vec![0.0; e_path.len()] } else { e_path };
             let (reads, targets) = reads_of(&looks, Some(&e_path));
+            if let Ok(f) = std::env::var("ZLC_YDUMP") {
+                // LIMIT-Y: every look, full precision: states, quantity, output, t, x, se, nodes, target, the read with e_path.
+                use std::io::Write as _;
+                let mut s = String::new();
+                for (i, l) in looks.iter().enumerate() {
+                    s += &format!("{}	{:?}	{}	{:.6}	{:.17e}	{:.17e}	{:.17e}	{:.17e}	{:.17e}
+", c.p.states.len(), l.quantity, l.output, times[l.output], l.read.x, l.read.se, l.nodes, l.target, reads[i].x);
+                }
+                if let Ok(mut fh) = std::fs::OpenOptions::new().create(true).append(true).open(&f) { let _ = fh.write_all(s.as_bytes()); }
+            }
             let verdict = judge(&errs, &reads, &targets);
             motion_core::trace::line("select", || {
                 let t: Vec<String> = tightest(&looks, &reads, &targets).into_iter().map(|(a, b)| format!("{a} ({b})")).collect();
                 format!("candidate {} states {:?}: {verdict:?}; tightest {}", c.p.states.len(), c.p.states, t.join("; "))
             });
+            static JUDGED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let __j = JUDGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if crate::study::diag() {
+                let mut v: Vec<(f64, usize)> = reads.iter().zip(&targets).enumerate().map(|(i, (r, t))| (r.x / t, i)).collect();
+                v.sort_by(|a, b| b.0.total_cmp(&a.0));
+                for &(_, i) in v.iter().take(6) {
+                    let l = &looks[i];
+                    let q = motion_stats::student_t_quantile(l.read.nu, 0.5 * tail());
+                    eprintln!("DIAGLOOK {:?}@{} t {:.1}: x {:.4e} (e_path {:.3e}) se {:.3e} nu {} target {:.4e} family-q {:.2} two-sided-q(conf) {:.2} looks {}", l.quantity, l.output, times[l.output], reads[i].x, e_path[i], l.read.se, l.read.nu, l.target, motion_stats::student_t_quantile(l.read.nu, 0.5 * tail() / looks.len() as f64), q, looks.len());
+                }
+            }
+            if std::env::var("ZLC_EXIT_JUDGED").ok().and_then(|v| v.parse::<usize>().ok()).is_some_and(|n| __j >= n) {
+                crate::study::print_cpu("exit"); eprintln!("EXIT after {__j} judged");
+                std::process::exit(0);
+            }
+            if let Ok(wf) = std::env::var("ZLC_WLOOKS") {
+                // LIMIT-G round 8 research: what a candidate's W reads -- per temperature look its scout spread, target
+                // and read; the other looks' largest need at their own reads; to a file (stderr through the guard's
+                // pipe costs ~10 ms a line).
+                use std::io::Write as _;
+                let mut out = String::new();
+                let other = spreads.need(&looks.iter().filter(|l| l.quantity != Quantity::Temperature).copied().collect::<Vec<_>>(), &|l| l.read.most(CONFIDENCE));
+                let other0 = spreads.need(&looks.iter().filter(|l| l.quantity != Quantity::Temperature).copied().collect::<Vec<_>>(), &|_| 0.0);
+                out += &format!("WCAND {} states: per_trajectory {:.6e} per_us_t {:.6e} path_work {:.6e} g_work {:.6e} ref_work {:.6e} have {} need_most {:.6e} need_least {:.6e} need0 {:.6e} other_most {:.6e} other0 {:.6e}
+", c.p.states.len(), per_us_t * path_work / g_work, per_us_t, path_work, g_work, ref_walk.work().0, scouted.runs.len(), spreads.need(&looks, &|l| l.read.most(CONFIDENCE)), spreads.need(&looks, &|l| l.read.least(CONFIDENCE)), spreads.need(&looks, &|_| 0.0), other, other0);
+                for l in looks.iter().filter(|l| l.quantity == Quantity::Temperature) {
+                    out += &format!("WLOOK {} states T@{} t {:.4}: target {:.6e} sigma {:.6e} x {:.6e} se {:.6e} nu {}
+", c.p.states.len(), l.output, times[l.output], l.target, spreads.sigma(l).unwrap_or(f64::NAN), l.read.x, l.read.se, l.read.nu);
+                }
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&wf) {
+                    let _ = f.write_all(out.as_bytes());
+                }
+            }
             let nodes = decided_by_nodes(&errs, &looks, &reads, &targets, verdict);
             Ok(Assessed { model, errs, looks, verdict, nodes, path_work, per_trajectory: per_us_t * path_work / g_work })
         };
@@ -575,15 +848,263 @@ pub fn select(
         // steps 1–2).
         let mut record: Vec<(Candidate, Judgement, Work)> = Vec::new();
         let mut failures: Vec<(Retained, String)> = Vec::new();
+        // LIMIT-G round 9 research (ZLC_TOTAL): the selection by the whole cost -- selection, pilot and product in one
+        // unit, the counted work. Every candidate priced at its own first rung on a draw of the walked states
+        // (`Walks::sample_cost`); a candidate walked only where walking it costs less than the most it can save, W(the
+        // one that would be chosen without it) - W(its own lower end); an undecided one booked as pending, its doubling
+        // decided after the scan, against the one chosen without deciding it; the doubling's work per path the
+        // judged walks' own (jw/n), the W's unit.
+        let mut total_chosen: Option<(usize, Assessed, f64)> = None;
+        if total() {
+            let k_draw = std::env::var("ZLC_TOTAL_K").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(64);
+            let scouts = scouted.runs.len();
+            let t_price = std::time::Instant::now();
+            // ZLC_TOTAL_SCALE: the formal runs priced at another step's cost (LIMIT-F's step prototype against this
+            // code's step, measured per scene) -- the formal run's price, not the selection's walks.
+            let scale = std::env::var("ZLC_TOTAL_SCALE").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(1.0);
+            let (p_ref, se_ref, share_ref, w) = walks.sample_cost(&reference, k_draw)?;
+            let (p_ref, se_ref) = (p_ref * scale, se_ref * scale);
+            crate::study::yt("price reference");
+            work += w;
+            let g_states = scouted.p.states.len();
+            let top_states = top.states.len();
+            // The walks' measured work by states (G, the reference, every walked candidate): a candidate's walk
+            // estimated from the nearest measured on each side, linear in the states between.
+            let mut walked_by: Vec<(usize, f64)> = vec![(g_states, g_work), (top_states, ref_walk.work().0)];
+            let walk_estimate = |walked_by: &[(usize, f64)], s: usize| -> f64 {
+                let lo = walked_by.iter().filter(|x| x.0 <= s).max_by_key(|x| x.0).copied().unwrap_or(walked_by[0]);
+                let hi = walked_by.iter().filter(|x| x.0 >= s).min_by_key(|x| x.0).copied().unwrap_or(walked_by[1]);
+                if hi.0 == lo.0 { lo.1 } else { lo.1 + (hi.1 - lo.1) * (s - lo.0) as f64 / (hi.0 - lo.0) as f64 }
+            };
+            let mut judged_work = ref_walk.work().0;
+            let mut need0_looks: Vec<Look> = Vec::new();
+            let mut w_ref = f64::INFINITY;
+            let mut best: Option<(usize, Assessed, f64)> = None;
+            let mut pending: Vec<(usize, Assessed, f64)> = Vec::new();
+            let mut nodes_decide = false;
+            let mut prices: Vec<(usize, f64, f64)> = Vec::new();
+            // The order: G (walked with the reference), then the last round's choice -- by the evidence the one most
+            // likely complete at the least W --, then the chain's order.
+            let mut order: Vec<usize> = (0..nominations.len()).collect();
+            if let Some(pb) = &prev_best {
+                if let Some(i) = nominations.iter().position(|c| &c.p == pb) {
+                    if i > 0 {
+                        order.retain(|&j| j != i);
+                        order.insert(1, i);
+                    }
+                }
+            }
+            // Per nominee its model and price, made once (a look-ahead may make them first).
+            let mut made: Vec<Option<(Model, f64, f64, f64)>> = (0..nominations.len()).map(|_| None).collect();
+            // The models' path jobs side by side on the pool: as many candidates at once as the threads hold their
+            // paths' jobs (one walk's jobs are its paths).
+            let together = if std::env::var("ZLC_TOTAL_ONEBYONE").is_ok() { 1 } else { (rayon::current_num_threads() / paths.set.paths.len().max(1)).max(1) };
+            let order_list = order.clone();
+            let k_first = rayon::current_num_threads().max(2);
+            for (oi, k) in order.into_iter().enumerate() {
+                let c = &nominations[k];
+                let own = c.p == scouted.p;
+                if c.p == top {
+                    // The reference itself: walked already, complete at no model error, its W the fallback's.
+                    continue;
+                }
+                let t_c = std::time::Instant::now();
+                let w_best = best.as_ref().map_or(w_ref, |b| b.2);
+                let is_booked = |p: &Retained| booked.iter().find(|(q, _)| q == p).is_some_and(|(_, np)| np.map_or(true, |x| (n as f64) < x));
+                if !own && is_booked(&c.p) {
+                    eprintln!("TOTAL candidate {} states: booked at its far end in an earlier round ({n} paths now): not walked", c.p.states.len());
+                    record.push((c.clone(), Judgement::Incomplete, Work(0.0)));
+                    continue;
+                }
+                let low_at = |p: f64, share: f64| least_w(spreads.need(&need0_looks, &|l| unstepped(l.quantity, share, kinetic_max, spreads.path(l.output))), p, run_length, scouts);
+                // The price drawn on few states first; drawn on more only where its error (2 se, at its two ends)
+                // could turn the decision it feeds.
+                let price_of = |j: usize, own: bool, work: &mut Work, walks: &mut dyn Walks, made: &mut Vec<Option<(Model, f64, f64, f64)>>| -> Result<(), String> {
+                    if made[j].is_some() {
+                        return Ok(());
+                    }
+                    let cj = &nominations[j];
+                    let model = if own { scout_model.clone() } else { build(&cj.p)? };
+                    let (mut p, mut se, mut sh, w) = walks.sample_cost(&model, if own { k_draw } else { k_first })?;
+                    (p, se) = (p * scale, se * scale);
+                    *work += w;
+                    if !own {
+                        let walk_j = walk_estimate(&walked_by, cj.p.states.len());
+                        let sure = walk_j < w_best - low_at(p + 2.0 * se, sh) || walk_j >= w_best - low_at((p - 2.0 * se).max(0.0), sh);
+                        if !sure {
+                            let (p2, se2, sh2, w) = walks.sample_cost(&model, k_draw)?;
+                            (p, se, sh) = (p2 * scale, se2 * scale, sh2);
+                            *work += w;
+                        }
+                    }
+                    made[j] = Some((model, p, se, sh));
+                    Ok(())
+                };
+                price_of(k, own, &mut work, &mut *walks, &mut made)?;
+                crate::study::yt(&format!("price {}", c.p.states.len()));
+                let walk_c = walk_estimate(&walked_by, c.p.states.len());
+                let (model, p_c, se_c, share_c) = made[k].take().expect("priced");
+                prices.push((c.p.states.len(), p_c, se_c));
+                if !own && std::env::var("ZLC_TOTAL_PRICEONLY").is_ok() {
+                    // Research: the pricing alone, timed (the walks skipped).
+                    eprintln!("TOTAL priced {} states: {:.4e} +- {:.2e} /us in {:.2} s", c.p.states.len(), p_c, se_c, t_c.elapsed().as_secs_f64());
+                    continue;
+                }
+                if !own {
+                    let low_c = low_at(p_c, share_c);
+                    let worth = walk_c < w_best - low_c;
+                    eprintln!("TOTAL candidate {} states: price {:.4e} +- {:.2e} /us (share {:.3}, {:.2} s); W low {:.4e}; walk est {:.4e}; best W {:.4e}: {}", c.p.states.len(), p_c, se_c, share_c, t_c.elapsed().as_secs_f64(), low_c, walk_c, w_best, if worth { "walked" } else { "not worth walking" });
+                    if !worth {
+                        record.push((c.clone(), Judgement::Incomplete, Work(0.0)));
+                        failures.push((c.p.clone(), "not worth walking: its walk costs more than it can save".into()));
+                        // Measured on tilt0: the price is not monotone in the states (16 states below 15's: fewer beats),
+                        // so the least W's premise does not stand -- every later one is priced and asked.
+                        continue;
+                    }
+                }
+                if !own && together > 1 && prewalked.borrow().iter().all(|(p, _)| *p != c.p) {
+                    // The next nominees in the order that are worth walking against the same best, walked with it.
+                    let mut batch: Vec<usize> = Vec::new();
+                    for &j in order_list[oi + 1..].iter() {
+                        if batch.len() + 1 >= together {
+                            break;
+                        }
+                        let cj = &nominations[j];
+                        if cj.p == top || cj.p == scouted.p || is_booked(&cj.p) {
+                            continue;
+                        }
+                        price_of(j, false, &mut work, &mut *walks, &mut made)?;
+                        let (_, pj, _, shj) = made[j].as_ref().expect("priced");
+                        if walk_estimate(&walked_by, cj.p.states.len()) < w_best - low_at(*pj, *shj) {
+                            batch.push(j);
+                        }
+                    }
+                    if !batch.is_empty() {
+                        let t_b = std::time::Instant::now();
+                        let mut list: Vec<(&Model, bool, Option<paths::Kept>)> = vec![(&model, false, None)];
+                        for &j in &batch {
+                            list.push((&made[j].as_ref().expect("priced").0, false, None));
+                        }
+                        let results = paths::walk_kept_many(&paths, &reference, list);
+                        let mut pw = prewalked.borrow_mut();
+                        let mut results = results.into_iter();
+                        pw.push((c.p.clone(), results.next().expect("its walk")));
+                        for (&j, r) in batch.iter().zip(results) {
+                            pw.push((nominations[j].p.clone(), r));
+                        }
+                        eprintln!("TOTAL walked together: {} states with {:?} in {:.2} s", c.p.states.len(), batch.iter().map(|&j| nominations[j].p.states.len()).collect::<Vec<_>>(), t_b.elapsed().as_secs_f64());
+                    }
+                }
+                let a = match assess(c, model, share_c, &mut work) {
+                    Ok(a) => a,
+                    Err(_) if longer.get().is_some() => break,
+                    Err(reason) => {
+                        eprintln!("NOMINEE FAILED {} states: {reason}", c.p.states.len());
+                        record.push((c.clone(), Judgement::Incomplete, Work(0.0)));
+                        failures.push((c.p.clone(), reason));
+                        continue;
+                    }
+                };
+                if own {
+                    g_price = Some((p_c, share_c));
+                    need0_looks = a.looks.clone();
+                    w_ref = least_w(spreads.need(&need0_looks, &|l| unstepped(l.quantity, share_ref, kinetic_max, spreads.path(l.output))), p_ref, run_length, scouts);
+                    eprintln!("TOTAL reference {} states: price {:.4e} +- {:.2e} /us; W {:.4e}; G price {:.4e} +- {:.2e} (the scout's {:.4e}); pricing {:.2} s", top_states, p_ref, se_ref, w_ref, p_c, se_c, scouted.work_per_us.0, t_price.elapsed().as_secs_f64());
+                } else {
+                    judged_work += a.path_work;
+                    walked_by.push((c.p.states.len(), a.path_work));
+                }
+                nodes_decide |= a.nodes;
+                let w_c = work_of(&spreads, &a.looks, p_c * run_length, false) + if own { 0.0 } else { overhead(p_c, run_length, scouts) };
+                eprintln!("TOTAL candidate {} states judged {:?}; walk {:.4e}; W {:.4e}", c.p.states.len(), a.verdict, a.path_work, w_c);
+                record.push((c.clone(), a.verdict, Work(if a.verdict == Judgement::Complete { w_c } else { 0.0 })));
+                match a.verdict {
+                    Judgement::Complete => {
+                        if w_c < best.as_ref().map_or(f64::INFINITY, |b| b.2) {
+                            best = Some((k, a, w_c));
+                        }
+                    }
+                    Judgement::Undecided => pending.push((k, a, p_c)),
+                    Judgement::Incomplete => {}
+                }
+            }
+            if std::env::var("ZLC_TOTAL_PRICEONLY").is_ok() {
+                crate::study::print_cpu("priced");
+                eprintln!("EXIT after the pricing");
+                std::process::exit(0);
+            }
+            if let Some(m) = longer.get() {
+                memory = m;
+                length = length_of(memory, run_length);
+                kept_candidates = stash.take();
+                continue;
+            }
+            if nodes_decide && halvable {
+                halvings += 1;
+                motion_core::trace::line("select", || format!("h halved: e_nodes decides a verdict (halvings {halvings})"));
+                continue;
+            }
+            // The pending, in the chain's order: doubled where reaching the paths its verdict needs costs less than
+            // deciding it saves against the one chosen without it; else booked at the family's far end.
+            let w_best = best.as_ref().map_or(w_ref, |b| b.2);
+            let have = scouted.runs.len();
+            let per_path = judged_work / n as f64;
+            let mut double_to: Option<usize> = None;
+            for (k, a, p_c) in pending {
+                let (reads, targets) = reads_of(&a.looks, Some(&e_path_of(&a.errs, &a.looks)));
+                // The round is walked again on every path, the old ones too (the walks are not kept across a doubling).
+                let extra = |n_pass: f64| per_path * n_pass.max(n as f64) + (n_pass.ceil() as usize).saturating_sub(have) as f64 * per_us_t;
+                let low = work_of(&spreads, &a.looks, p_c * run_length, true) + overhead(p_c, run_length, scouts);
+                let saving = (w_best - low).max(0.0);
+                let np = paths_for_family(n, &reads, &targets);
+                let more = if std::env::var("ZLC_NODOUBLE").is_ok() { None } else { np.and_then(|x| next_paths(n, x, &extra, saving)) };
+                eprintln!("TOTAL pending {} states at {n} paths: needs {:?} paths, extra {:.4e} against saving {:.4e} (best W {:.4e} - low {:.4e}): {}", nominations[k].p.states.len(), np.map(|x| (x * 10.0).round() / 10.0), np.map_or(f64::NAN, |x| extra(x)), saving, w_best, low, if more.is_some() { "doubled" } else { "booked at its far end" });
+                if let Some(m) = more {
+                    double_to = Some(m);
+                    if std::env::var("ZLC_EXIT_DOUBLE").is_ok() {
+                        crate::study::print_cpu("exit");
+                        eprintln!("EXIT at the doubling to {m} paths");
+                        std::process::exit(0);
+                    }
+                    break;
+                }
+                booked.push((nominations[k].p.clone(), np));
+                let upper: Vec<Read> = reads.iter().map(|r| Read { x: far_end(r), se: 0.0, ..*r }).collect();
+                if judge(&a.errs, &upper, &targets) == Judgement::Complete {
+                    let w_c = work_of(&spreads, &a.looks, p_c * run_length, false) + overhead(p_c, run_length, scouts);
+                    if w_c < best.as_ref().map_or(f64::INFINITY, |b| b.2) {
+                        let mut a = a;
+                        for (l, u) in a.looks.iter_mut().zip(&upper) {
+                            l.read = *u;
+                        }
+                        best = Some((k, a, w_c));
+                    }
+                }
+            }
+            if let Some(m) = double_to {
+                prev_best = best.as_ref().map(|b| nominations[b.0].p.clone());
+                n = m;
+                continue;
+            }
+            let spent = work.0;
+            let w_chosen = best.as_ref().map_or(w_ref, |b| b.2);
+            eprintln!("TOTAL chosen {} states: W {:.4e}; the selection's counted work so far {:.4e}; the reference's W {:.4e}; selection + W {:.4e} against the reference's {:.4e}: {}", best.as_ref().map_or(top_states, |b| nominations[b.0].p.states.len()), w_chosen, spent, w_ref, spent + w_chosen, w_ref, if spent + w_chosen < w_ref { "worth it" } else { "not worth it" });
+            eprintln!("TOTAL prices {:?}", prices.iter().map(|(s, p, se)| format!("{s}:{p:.3e}+-{:.1}%", 100.0 * se / p)).collect::<Vec<_>>());
+            crate::study::print_cpu("chosen");
+            total_chosen = best;
+        }
         let mut found: Option<(usize, Assessed)> = None;
         let mut undecided: Option<(usize, Assessed)> = None;
+        let mut double_to: Option<usize> = None;
         let mut nodes_decide = false;
         let mut judged_work = ref_walk.work().0;
-        let mut next = 0;
+        let mut next = if total() { nominations.len() } else { 0 };
         while next < nominations.len() {
             let k = next;
             next += 1;
+            let __tp = std::time::Instant::now();
             let a = match unbounded(priced(&nominations[k], f64::INFINITY, &mut *walks, &mut work)).and_then(|(model, price, share)| {
+                if std::env::var("ZLC_TIMES").is_ok() { eprintln!("TIMES candidate {} states build+price {:.2} s", nominations[k].p.states.len(), __tp.elapsed().as_secs_f64()); }
                 if nominations[k].p == scouted.p {
                     g_price = Some((price, share));
                 }
@@ -592,6 +1113,7 @@ pub fn select(
                 Ok(a) => a,
                 Err(_) if longer.get().is_some() => break,
                 Err(reason) => {
+                    eprintln!("NOMINEE FAILED {} states: {reason}", nominations[k].p.states.len());
                     record.push((nominations[k].clone(), Judgement::Incomplete, Work(0.0)));
                     failures.push((nominations[k].p.clone(), reason));
                     continue;
@@ -601,9 +1123,51 @@ pub fn select(
             nodes_decide |= a.nodes;
             record.push((nominations[k].clone(), a.verdict, Work(0.0)));
             match a.verdict {
+                Judgement::Complete if std::env::var("ZLC_WALKALL").is_ok() => {
+                    // LIMIT-G round 7 research: a segment of a split selection walks every nominee (pooled offline).
+                    if found.is_none() {
+                        found = Some((k, a));
+                    }
+                }
                 Judgement::Complete => {
                     found = Some((k, a));
                     break;
+                }
+                Judgement::Undecided if unified() => {
+                    // LIMIT-G round 7: every undecided nominee by the one rule -- the paths the family's verdict needs
+                    // (its own quantile), doubled where that costs less than deciding saves, else booked at the
+                    // family's far end (the verdict's own quantile) and the scan goes on.
+                    let (reads, targets) = reads_of(&a.looks, Some(&e_path_of(&a.errs, &a.looks)));
+                    let have = scouted.runs.len();
+                    let jw = judged_work;
+                    let extra = |n_pass: f64| {
+                        let more = (n_pass - n as f64).max(0.0);
+                        jw / g_work * per_us_t / n as f64 * more + (n_pass.ceil() as usize).saturating_sub(have) as f64 * per_us_t
+                    };
+                    // The 32-state W: its trajectories at no model error (the looks' need₀) times its work per
+                    // trajectory (the old code took one trajectory's work for W, so that the saving read nought).
+                    let top_w = per_us_t * ref_walk.work().0 / g_work * spreads.need(&a.looks, &|_| 0.0);
+                    let saving = (top_w - work_of(&spreads, &a.looks, a.per_trajectory, true)).max(0.0);
+                    let np = paths_for_family(n, &reads, &targets);
+                    let more = if std::env::var("ZLC_NODOUBLE").is_ok() { None } else { np.and_then(|x| next_paths(n, x, &extra, saving)) };
+                    motion_core::trace::line("select", || format!("nominee {k} undecided at {n} paths: the family needs {:?} paths, extra work {:.3e} against saving {:.3e}: {}", np.map(|x| (x * 10.0).round() / 10.0), np.map_or(f64::NAN, |x| extra(x)), saving, if more.is_some() { "doubled" } else { "booked at its far end" }));
+                    if let Some(m) = more {
+                        if std::env::var("ZLC_EXIT_DOUBLE").is_ok() {
+                            crate::study::print_cpu("exit"); eprintln!("EXIT at the doubling to {m} paths (nominee {k})");
+                            std::process::exit(0);
+                        }
+                        double_to = Some(m);
+                        break;
+                    }
+                    let upper: Vec<Read> = reads.iter().map(|r| Read { x: far_end(r), se: 0.0, ..*r }).collect();
+                    if judge(&a.errs, &upper, &targets) == Judgement::Complete {
+                        let mut a = a;
+                        for (l, u) in a.looks.iter_mut().zip(&upper) {
+                            l.read = *u;
+                        }
+                        found = Some((k, a));
+                        break;
+                    }
                 }
                 Judgement::Undecided => {
                     undecided = Some((k, a));
@@ -626,6 +1190,12 @@ pub fn select(
             motion_core::trace::line("select", || format!("h halved: e_nodes decides a verdict (halvings {halvings})"));
             continue;
         }
+        if let Some(m) = double_to {
+            n = m;
+            continue;
+        }
+        // LIMIT-G round 5 (ZLC_EARLYHALVE): a later nomination whose verdict e_nodes decides halves h at once too.
+        let mut late_nodes = false;
         // The doubling (spec §5).
         if let Some((k, a)) = undecided.take() {
             let worst = a
@@ -672,6 +1242,10 @@ pub fn select(
                         }
                     };
                     record.push((nominations[j].clone(), b.verdict, Work(0.0)));
+                    if b.nodes && halvable && std::env::var("ZLC_EARLYHALVE").is_ok() {
+                        late_nodes = true;
+                        break;
+                    }
                     if b.verdict == Judgement::Complete {
                         found = Some((j, b));
                         break;
@@ -685,17 +1259,29 @@ pub fn select(
             kept_candidates = stash.take();
             continue;
         }
+        if late_nodes {
+            found = None;
+            halvings += 1;
+            motion_core::trace::line("select", || format!("h halved: e_nodes decides a later nomination's verdict (halvings {halvings})"));
+            continue;
+        }
         // The first complete one's W on its own step; each later nomination whose W's lower end (no model error, at the
         // first level's cost) lies below the least W found is judged and short-scouted in turn (spec §4 steps 3–4).
-        let mut chosen: Option<(usize, Assessed, f64)> = None;
+        let mut chosen: Option<(usize, Assessed, f64)> = total_chosen;
         if let Some((k, a)) = found {
             let per_us = if nominations[k].p == scouted.p {
                 Ok(scouted.work_per_us.0)
             } else {
+                if std::env::var("ZLC_PRICE_G").is_ok() {
+                    // LIMIT-G round 7: the found one's price a µs by its path work against G's (as `per_trajectory`),
+                    // not its own tables built and stepped.
+                    Ok(scouted.work_per_us.0 * a.path_work / g_work)
+                } else {
                 walks.scout_cost(&a.model).map(|(w_us, w)| {
                     work += w;
                     w_us
                 })
+                }
             };
             let own = nominations[k].p == scouted.p;
             match per_us {
@@ -773,7 +1359,8 @@ pub fn select(
                 };
                 let mut wb = 0.0;
                 if b.verdict == Judgement::Complete {
-                    match walks.scout_cost(&b.model) {
+                    let priced_b = if std::env::var("ZLC_PRICE_G").is_ok() { Ok((scouted.work_per_us.0 * b.path_work / g_work, Work::default())) } else { walks.scout_cost(&b.model) };
+                    match priced_b {
                         Ok((w_us, w)) => {
                             work += w;
                             wb = work_of(&spreads, &b.looks, w_us * run_length, false) + overhead(w_us, run_length, scouts);
@@ -822,6 +1409,10 @@ pub fn select(
             motion_core::trace::line("select", || format!("chosen {} states; the recheck's condition: without e_path {bare:?}, with {booked:?}", p.states.len()));
             motion_core::trace::line("select", || format!("counts {}", counts.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ")));
         }
+        if std::env::var("ZLC_EXIT_CHOSEN").is_ok() {
+            crate::study::print_cpu("exit"); eprintln!("EXIT after the choice: {} states", p.states.len());
+            std::process::exit(0);
+        }
         let context = Context { reference, chosen: model, atom, times, n, spacing: paths.spacing, substeps: paths.substeps, length, run: run_length, memory, anchor, step: scouted.tau, floors: *floors, looks, e_path };
         return Ok((Choice { p, accounts: errs, record, failures, context: Some(Arc::new(context)) }, work));
     }
@@ -837,6 +1428,12 @@ fn trace_walk(what: &str, paths: &crate::paths::Paths, work: (Work, Work), begun
     let late: usize = paths.set.paths.iter().filter(|p| p.late).map(|p| p.nodes.len()).sum();
     counts.push((format!("nodes.{what}"), format!("{start}+{late}")));
     counts.push((format!("work.{what}"), format!("{:.4e}+{:.4e}", work.0 .0, work.1 .0)));
+    crate::study::end(what);
+    crate::study::dump(what, start + late);
+    if std::env::var("ZLC_STOPAT").ok().as_deref() == Some(what) {
+        eprintln!("STOPAT {what}: {:.2} s", begun.elapsed().as_secs_f64());
+        std::process::exit(0);
+    }
     motion_core::trace::line("select", || {
         format!(
             "walk {what}: {} paths, nodes {start} start + {late} run's end, h {:.4} µs, {} sub-steps, L {:.1} µs; work reference {:.3e}, G {:.3e}; {:.1} s",
@@ -880,7 +1477,9 @@ fn length_of(memory: f64, run: f64) -> f64 {
     if !memory.is_finite() {
         return run;
     }
-    run.min(5.0 * memory)
+    static M: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    let k = *M.get_or_init(|| std::env::var("ZLC_LMEM").ok().and_then(|v| v.parse().ok()).unwrap_or(5.0));
+    run.min(k * memory)
 }
 
 /// The longest τ_mem over the runs' start states (`paths::initial_memory` at t = 0 on each trajectory's start; the
@@ -913,7 +1512,7 @@ const LONGER: &str = "τ_mem 加长了路径";
 /// on the probe: it sets the node spacing alone, the slow set's sufficiency is P2's on the walks proper (the
 /// coordinator's ruling of 2026-11-26, withdrawing round 15's "the first window past τ_mem": the rows read every
 /// window, as the prototype's). Every path and candidate take it. Work: the probe's walks, counted.
-fn probe_spacing(scouted: &Scouted, reference: &Model, pilot: &Model, walks: &dyn Walks, paths: &crate::paths::Paths) -> Result<(f64, usize, Work), String> {
+fn probe_spacing(scouted: &Scouted, reference: &Model, pilot: &Model, walks: &dyn Walks, paths: &crate::paths::Paths, build: &dyn Fn(&Retained) -> Result<Model, String>, atom: &Atom) -> Result<(f64, usize, Work), String> {
     let mut work = Work::default();
     let step = scouted.tau;
     let reach = |p: &crate::paths::Path| p.nodes.last().map_or(0.0, |n| n.0);
@@ -936,7 +1535,10 @@ fn probe_spacing(scouted: &Scouted, reference: &Model, pilot: &Model, walks: &dy
     }
     let finest = step * 0.5f64.powi(FINEST_LEVEL);
     let most_substeps = 1usize << FINEST_LEVEL;
-    let (rows, motion) = (paths::share(), paths::motion_share());
+    // LIMIT-G round 4 (ZLC_MARGIN): no shares -- the probe asks only that the node error alone stays below the targets
+    // themselves and converges; what it leaves is booked into the looks (e_nodes, and the temperature's by ZLC_TNODES)
+    // and h halved where it decides a verdict.
+    let (rows, motion) = if std::env::var("ZLC_MARGIN").is_ok() { (motion_core::units::POPULATION_TARGET, motion_core::units::TEMPERATURE_TARGET) } else { (paths::share(), paths::motion_share()) };
     let mut sub = 1usize;
     let mut cut = None;
     // Per level h and the pilot's A's e_nodes (the convergence's reference).
@@ -954,10 +1556,12 @@ fn probe_spacing(scouted: &Scouted, reference: &Model, pilot: &Model, walks: &dy
             }
         };
         let begun = std::time::Instant::now();
+        crate::study::begin();
         let (e, w) = paths::probe(&at, reference, pilot, k)?;
         work += w;
         levels.push((h, e));
-        let level = |then: &str| {
+        crate::study::yt(&format!("probe level h {h:.4}"));
+                let level = |then: &str| {
             let nodes = at.set.paths.first().map_or(0, |p| p.nodes.len());
             motion_core::trace::line("select", || {
                 format!(
@@ -967,6 +1571,7 @@ fn probe_spacing(scouted: &Scouted, reference: &Model, pilot: &Model, walks: &dy
             })
         };
         let coarser = levels.iter().rev().skip(1).find(|l| l.0 > h).map(|l| l.1);
+        YTAKE_HERE.store(std::env::var("ZLC_YTAKE").ok().and_then(|v| v.parse::<f64>().ok()).is_some_and(|x| h <= x * (1.0 + 1e-9)), std::sync::atomic::Ordering::Relaxed);
         match probe_next(e, sub, h <= finest, sub >= most_substeps, coarser, (rows, motion)) {
             ProbeNext::Halve(why) => level(why),
             ProbeNext::Double => {
@@ -974,8 +1579,56 @@ fn probe_spacing(scouted: &Scouted, reference: &Model, pilot: &Model, walks: &dy
                 sub *= 2;
                 continue;
             }
+            ProbeNext::Take(why) if std::env::var("ZLC_PROBE_TOP").is_ok() && h > finest && {
+                // LIMIT-G round 6 (ZLC_PROBE_TOP): the margin the verdict will leave, read on the probe's walk -- the
+                // nominations of the probe's own accounts walked on it in their order, the first whose model difference
+                // with its node error lies within the targets (the predicted complete); where its node error booked
+                // turns it past them, the node error decides and h is halved here (the registered rule: a node error booked
+                // may not decide the verdict; EARLYHALVE stays the check on the full walks).
+                let mut halve = false;
+                crate::study::yt("probe top begin");
+                match crate::paths::run(&at, &[reference, pilot]) {
+                    Ok((acc, w)) => {
+                        work += w;
+                        let noms: Vec<Candidate> = nominate(&acc, atom).into_iter().filter(|c| scouted.p.states.iter().all(|x| c.p.states.contains(x))).collect();
+                        for c in &noms {
+                            // G itself first (its probe at h is this level's own, `e`).
+                            let ec = if c.p == scouted.p {
+                                e
+                            } else {
+                                let model = build(&c.p)?;
+                                let (ec, w) = paths::probe(&at, reference, &model, k)?;
+                                work += w;
+                                ec
+                            };
+                            let (er, et) = (ec.nodes[0] + ec.steps[0], ec.nodes[1] + ec.steps[1]);
+                            let complete = ec.diff[0] <= motion_core::units::POPULATION_TARGET && ec.diff[1] <= motion_core::units::TEMPERATURE_TARGET;
+                            motion_core::trace::line("select", || format!("probe top: h {h:.4} nominee {} states: difference {:.3e} / {:.3e}, node error {er:.3e} / {et:.3e}{}", c.p.states.len(), ec.diff[0], ec.diff[1], if complete { " -- the predicted complete" } else { "" }));
+                            if complete {
+                                // Complete without its node error; with it booked, not: the node error decides.
+                                halve = ec.diff[0] + er > motion_core::units::POPULATION_TARGET || ec.diff[1] + et > motion_core::units::TEMPERATURE_TARGET;
+                                break;
+                            }
+                        }
+                    }
+                    Err(e) => motion_core::trace::line("select", || format!("probe top: no accounts ({e})")),
+                }
+                crate::study::yt("probe top end");
+                halve
+            } => level("h halved: the node error would decide the predicted complete nominee's verdict"),
             ProbeNext::Take(why) => {
                 level(why);
+                if let Some((_, e)) = levels.last() {
+                    *crate::study::PROBE_MOTION.lock().unwrap() = e.nodes[1] + e.steps[1];
+                }
+                if std::env::var("ZLC_PROBE_XAD").is_ok() {
+                    crate::study::yt("probe before X1");
+                    let (x, w) = paths::probe_orders(&at, reference, pilot, k)?;
+                    crate::study::yt("probe X1");
+                    work += w;
+                    *crate::study::PROBE_XAD.lock().unwrap() = x[1];
+                    motion_core::trace::line("select", || format!("probe X1 two-level estimate (orders against none) at h {h:.4} µs: rows {:.3e}, rate and force {:.3e} (relative)", x[0], x[1]));
+                }
                 return Ok((h, sub, work));
             }
         }
@@ -1002,6 +1655,8 @@ enum ProbeNext {
 /// sixteen, the shares 2e-3 / 4e-3); else e_steps past its shares doubles the sub-steps (to `most` at most); else the
 /// level is taken where e_nodes with e_steps is within the shares and no larger than half the coarser level's
 /// (`coarser`), or at the finest level; else h halved.
+/// LIMIT-Y (ZLC_YTAKE): set by `probe_spacing` at a level at or finer than ZLC_YTAKE.
+static YTAKE_HERE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 fn probe_next(e: paths::ProbeErrors, sub: usize, finest: bool, most: bool, coarser: Option<paths::ProbeErrors>, shares: (f64, f64)) -> ProbeNext {
     let (rows, motion) = shares;
     if sub == 1 && (e.nodes[0] > rows || e.nodes[1] > motion) && !finest {
@@ -1011,7 +1666,7 @@ fn probe_next(e: paths::ProbeErrors, sub: usize, finest: bool, most: bool, coars
         return ProbeNext::Double;
     }
     let met = e.nodes[0] + e.steps[0] <= rows && e.nodes[1] + e.steps[1] <= motion;
-    let converging = coarser.is_some_and(|c| e.nodes[0] <= 0.5 * c.nodes[0] && e.nodes[1] <= 0.5 * c.nodes[1]);
+    let converging = coarser.is_some_and(|c| e.nodes[0] <= 0.5 * c.nodes[0] && e.nodes[1] <= 0.5 * c.nodes[1]) || YTAKE_HERE.load(std::sync::atomic::Ordering::Relaxed);
     if met && converging {
         ProbeNext::Take("taken")
     } else if finest {
@@ -1057,3 +1712,66 @@ fn overhead(price: f64, length: f64, scouts: usize) -> f64 {
 
 #[cfg(test)]
 mod tests;
+
+/// LIMIT-G round 5 research (ZLC_AUTOLATE): whether the run is still changing after the start segment -- the scout's
+/// held walks' kinetic temperature (the axes' mean of (ħκ/m)², per walk averaged over its readings) and held share on
+/// [L/2, L] against [T − L/2, T], per walk the difference; changing where the walks' mean difference of either is
+/// clearly not nought (|mean| > CONFIDENCE·se, se from the walks' spread). Printed.
+/// The held share's half of `still_changing`: changing where its change with 2·se passes the population's target.
+fn still_changing_held(runs: &[(motion_step::Trajectory, motion_step::Outcome)], length: f64, run_length: f64) -> bool {
+    let share = |o: &motion_step::Outcome, a: f64, b: f64| -> Option<f64> {
+        let inside: Vec<_> = o.readings.iter().filter(|r| r.t >= a && r.t <= b).collect();
+        (!inside.is_empty()).then(|| inside.iter().filter(|r| r.held).count() as f64 / inside.len() as f64)
+    };
+    let mid = 0.5 * (length + run_length);
+    let d: Vec<f64> = runs.iter().filter_map(|(_, o)| Some(share(o, mid, run_length)? - share(o, length, mid)?)).collect();
+    let n = d.len() as f64;
+    if n < 2.0 {
+        return true;
+    }
+    let m = d.iter().sum::<f64>() / n;
+    let se = (d.iter().map(|x| (x - m).powi(2)).sum::<f64>() / (n - 1.0) / n).sqrt();
+    m.abs() + CONFIDENCE * se > motion_core::units::POPULATION_TARGET
+}
+
+fn still_changing(runs: &[(motion_step::Trajectory, motion_step::Outcome)], hm: f64, length: f64, run_length: f64) -> bool {
+    let window = |o: &motion_step::Outcome, a: f64, b: f64| -> Option<(f64, f64)> {
+        let inside: Vec<_> = o.readings.iter().filter(|r| r.t >= a && r.t <= b).collect();
+        if inside.is_empty() {
+            return None;
+        }
+        let held = inside.iter().filter(|r| r.held).count() as f64 / inside.len() as f64;
+        let k: Vec<f64> = inside.iter().filter(|r| r.held).map(|r| (0..3).map(|i| (hm * r.kappa[i]).powi(2)).sum::<f64>() / 3.0).collect();
+        let kin = if k.is_empty() { 0.0 } else { k.iter().sum::<f64>() / k.len() as f64 };
+        Some((kin, held))
+    };
+    let mut d: Vec<(f64, f64)> = Vec::new();
+    for (_, o) in runs {
+        let mid = 0.5 * (length + run_length);
+        if let (Some(a), Some(b)) = (window(o, length, mid), window(o, mid, run_length)) {
+            d.push((b.0 - a.0, b.1 - a.1));
+        }
+    }
+    let n = d.len() as f64;
+    if n < 2.0 {
+        return true;
+    }
+    let test = |f: &dyn Fn(&(f64, f64)) -> f64| -> (f64, f64) {
+        let m = d.iter().map(f).sum::<f64>() / n;
+        let var = d.iter().map(|x| (f(x) - m).powi(2)).sum::<f64>() / (n - 1.0);
+        (m, (var / n).sqrt())
+    };
+    let (mk, sk) = test(&|x| x.0);
+    let (mh, sh) = test(&|x| x.1);
+    // Not changing only where the change with its uncertainty lies clearly within the targets (the account, not nought):
+    // the kinetic part against the temperature's target share of the start window's own, the held share against the
+    // population's.
+    let base = {
+        let v: Vec<f64> = runs.iter().filter_map(|(_, o)| window(o, length, 0.5 * (length + run_length))).map(|x| x.0).collect();
+        if v.is_empty() { 0.0 } else { v.iter().sum::<f64>() / v.len() as f64 }
+    };
+    let changing = mk.abs() + CONFIDENCE * sk > motion_core::units::TEMPERATURE_TARGET * base || mh.abs() + CONFIDENCE * sh > motion_core::units::POPULATION_TARGET;
+    motion_core::trace::line("select", || format!("run's end: the scout's {} walks, kinetic (ħκ/m)² {base:.3e}, change {mk:.3e} ± {sk:.3e}, held share change {mh:.3e} ± {sh:.3e}: {}", d.len(), if changing { "still changing, the run's end walked" } else { "not changing, no run's-end segment" }));
+    changing
+}
+

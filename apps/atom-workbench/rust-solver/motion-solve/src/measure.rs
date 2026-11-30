@@ -213,6 +213,7 @@ fn measure() {
     let upto = std::env::var("ZLC_UPTO").unwrap_or_else(|_| "product".into());
     assert!(["scout", "tables", "pilot", "product", "full"].contains(&upto.as_str()), "ZLC_UPTO: scout, tables, pilot, product or full");
     let begun = Instant::now();
+    let _ = motion_select::study::HOOK.set(crate::study_alloc::take);
     // The pilot's level lines, kept for the summary's levels (the log's own words: tests only).
     let levels: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
     // The selection's counts line, the last one (a recheck selects again): the summary's `select.*` keys.
@@ -396,4 +397,228 @@ fn measure() {
     m.end(&mut summary, "product");
     finish(summary, outbox);
     drain.join().unwrap();
+}
+
+/// LIMIT-C research (temporary, not for the product): the same trajectories (numbers, seeds, starts, random streams)
+/// on two models -- G and a larger one of the chain (`ZLC_C_TOP`, default the last) -- at one step; per output the
+/// difference of the two estimates and its jackknife over the groups taken together (the paired SE) against the
+/// two estimates' own SEs combined as if independent. `ZLC_C_N` trajectories (default 16), `ZLC_C_TAU` the step
+/// (the largest rung at or below it).
+#[test]
+#[ignore = "a measurement (LIMIT-C)"]
+fn limit_c_paired() {
+    use motion_stats::estimate_leaves;
+    use crate::observe::observation;
+    use crate::runs::Ask;
+    let path = std::env::var("ZLC_REQUEST").expect("ZLC_REQUEST");
+    let n: u64 = std::env::var("ZLC_C_N").ok().and_then(|s| s.parse().ok()).unwrap_or(16);
+    let want_tau: f64 = std::env::var("ZLC_C_TAU").ok().and_then(|s| s.parse().ok()).unwrap_or(0.48);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let line: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let request = Request::from_native(&line).unwrap();
+    let (setup, _) = Setup::of(&request).unwrap();
+    let chain = Chain::of(&setup.atom);
+    let top: usize = std::env::var("ZLC_C_TOP").ok().and_then(|s| s.parse().ok()).unwrap_or(chain.models.len() - 1);
+    let duration = *request.times_us.last().unwrap();
+    let at = |node: &Node, blocks: &[Vec<usize>]| memory(node, blocks, setup.hbar_over_mass);
+    let g = Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), chain.models[0].clone(), None, duration, &at).unwrap().0;
+    let big = Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), chain.models[top].clone(), None, duration, &at).unwrap().0;
+    let (reported, _) = setup.reported(&g).unwrap();
+    let schedule = Schedule::new(&request.times_us, &reported, setup.hbar_over_mass);
+    let (ladder, _) = scout::ladder_of(&setup, &schedule).unwrap();
+    let tau = ladder.rungs.iter().copied().filter(|&r| r <= want_tau * (1.0 + 1e-9)).fold(0.0_f64, f64::max);
+    let runner = Runner::new(&setup, &schedule, SEED, 2.0 * ladder.rungs[ladder.first]);
+    let numbers: Vec<u64> = (0..n).collect();
+    eprintln!("LIMITC models: G {} states, big {} states (chain {} of {}); tau {tau}; n {n}; chain sizes {:?}", g.retained().states.len(), big.retained().states.len(), top, chain.models.len(), chain.models.iter().map(|m| m.states.len()).collect::<Vec<_>>());
+    let t0 = Instant::now();
+    let (rg, _) = runner.run(&g, &numbers, tau, Ask { points: &[], states: false });
+    let wg = t0.elapsed().as_secs_f64();
+    let t1 = Instant::now();
+    let (rb, _) = runner.run(&big, &numbers, tau, Ask { points: &[], states: false });
+    let wb = t1.elapsed().as_secs_f64();
+    let sg: u64 = rg.iter().map(|(_, o)| o.steps).sum();
+    let sb: u64 = rb.iter().map(|(_, o)| o.steps).sum();
+    let jg: u64 = rg.iter().map(|(_, o)| o.jumps).sum();
+    let jb: u64 = rb.iter().map(|(_, o)| o.jumps).sum();
+    eprintln!("LIMITC wall G {wg:.2} s ({sg} steps, {jg} jumps), big {wb:.2} s ({sb} steps, {jb} jumps)");
+    let fates = |r: &[(Trajectory, Outcome)]| r.iter().map(|(_, o)| format!("{:?}", o.fate).chars().take(4).collect::<String>()).collect::<Vec<_>>().join(",");
+    eprintln!("LIMITC fates G [{}] big [{}]", fates(&rg), fates(&rb));
+    let groups = ((n as usize) + motion_core::units::GROUP - 1) / motion_core::units::GROUP;
+    let initial = setup.initial();
+    let context = &schedule.context;
+    // Per output: (quantity name, D, se_pair, se_unpaired).
+    for k in 1..schedule.times.len() {
+        let t = schedule.times[k];
+        let og: Vec<_> = rg.iter().map(|r| observation(&initial, &schedule, r, k)).collect();
+        let ob: Vec<_> = rb.iter().map(|r| observation(&initial, &schedule, r, k)).collect();
+        let (eg, lg, _) = estimate_leaves(t, &og, groups, context);
+        let (eb, lb, _) = estimate_leaves(t, &ob, groups, context);
+        let mut out = format!("LIMITC t {t:.2}");
+        let mut quantity = |name: &str, get: &dyn Fn(&motion_stats::Outputs) -> Option<(f64, Option<f64>)>| {
+            let (Some((vg, sg)), Some((vb, sb))) = (get(&eg), get(&eb)) else { return };
+            let d = vb - vg;
+            let leave: Option<Vec<f64>> = lg.iter().zip(&lb).map(|(a, b)| Some(get(b)?.0 - get(a)?.0)).collect();
+            let sp = leave.filter(|l| l.len() >= 2).map(|l| motion_stats::jackknife(&l));
+            let su = match (sg, sb) { (Some(a), Some(b)) => Some((a * a + b * b).sqrt()), _ => None };
+            out += &format!(" | {name} D {d:.4e} sp {} su {} G {vg:.4e}", sp.map_or("-".into(), |x| format!("{x:.3e}")), su.map_or("-".into(), |x| format!("{x:.3e}")));
+        };
+        quantity("loss", &|o| Some((o.loss.value, o.loss.se)));
+        for s in [0usize, 3, 5, 7] {
+            quantity(&format!("row{s}"), &|o| o.rows.get(s).map(|e| (e.value, e.se)));
+        }
+        quantity("Ttot", &|o| o.temperature_total.map(|e| (e.value, e.se)));
+        quantity("Tx", &|o| o.temperature[0].map(|e| (e.value, e.se)));
+        quantity("Ty", &|o| o.temperature[1].map(|e| (e.value, e.se)));
+        quantity("Tz", &|o| o.temperature[2].map(|e| (e.value, e.se)));
+        quantity("TG", &|o| o.temperature_total.map(|e| (e.value, e.se)));
+        quantity("vx", &|o| o.velocity[0].map(|e| (e.value, e.se)));
+        quantity("ax", &|o| o.push[0].map(|e| (e.value, e.se)));
+        eprintln!("{out}");
+    }
+}
+
+/// LIMIT-C research (temporary): the same `ZLC_C_N` trajectories of G (tables bought on a scout, as the pilot) at τ,
+/// 2τ and 4τ (`ZLC_C_TAU`, the largest rung at or below it); per output and quantity the booked error of the τ level
+/// e₁ = (Q_τ − Q_2τ)/3, and the error of the coarse pair's extrapolation Q_x = (4Q_2τ − Q_4τ)/3 against the fine pair's
+/// Q₀ ≈ (4Q_τ − Q_2τ)/3, i.e. (5Q_2τ − Q_4τ − 4Q_τ)/3, each with the jackknife over the groups.
+#[test]
+#[ignore = "a measurement (LIMIT-C)"]
+fn limit_c_richardson() {
+    use motion_stats::estimate_leaves;
+    use crate::observe::observation;
+    use crate::runs::Ask;
+    let path = std::env::var("ZLC_REQUEST").expect("ZLC_REQUEST");
+    let n: u64 = std::env::var("ZLC_C_N").ok().and_then(|s| s.parse().ok()).unwrap_or(176);
+    let want_tau: f64 = std::env::var("ZLC_C_TAU").ok().and_then(|s| s.parse().ok()).unwrap_or(0.48);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let line: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let request = Request::from_native(&line).unwrap();
+    let (setup, _) = Setup::of(&request).unwrap();
+    let chain = Chain::of(&setup.atom);
+    let duration = *request.times_us.last().unwrap();
+    let at = |node: &Node, blocks: &[Vec<usize>]| memory(node, blocks, setup.hbar_over_mass);
+    let g = Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), chain.models[0].clone(), None, duration, &at).unwrap().0;
+    let (reported, _) = setup.reported(&g).unwrap();
+    let schedule = Schedule::new(&request.times_us, &reported, setup.hbar_over_mass);
+    let (ladder, _) = scout::ladder_of(&setup, &schedule).unwrap();
+    let runner = Runner::new(&setup, &schedule, SEED, 2.0 * ladder.rungs[ladder.first]);
+    let (tx, rx) = channel();
+    let drain = std::thread::spawn(move || while rx.recv().is_ok() {});
+    let mut outbox = Outbox::new(tx);
+    let (scouted, _) = scout::scout(&runner, &g, &ladder, &mut outbox).unwrap();
+    let mut bought = g.clone();
+    bought.buy(&scouted.walked).unwrap();
+    drop(outbox);
+    drain.join().unwrap();
+    let tau = ladder.rungs.iter().copied().filter(|&r| r <= want_tau * (1.0 + 1e-9)).fold(0.0_f64, f64::max);
+    let numbers: Vec<u64> = (0..n).collect();
+    let mut levels = Vec::new();
+    for m in [1.0, 2.0, 4.0] {
+        let t0 = Instant::now();
+        let (r, _) = runner.run(&bought, &numbers, m * tau, Ask { points: &[], states: false });
+        let steps: u64 = r.iter().map(|(_, o)| o.steps).sum();
+        eprintln!("LIMITCR level {} µs: {steps} steps, {:.2} s", m * tau, t0.elapsed().as_secs_f64());
+        levels.push(r);
+    }
+    let groups = ((n as usize) + motion_core::units::GROUP - 1) / motion_core::units::GROUP;
+    let initial = setup.initial();
+    let context = &schedule.context;
+    for k in 1..schedule.times.len() {
+        let t = schedule.times[k];
+        let est: Vec<_> = levels.iter().map(|r| {
+            let o: Vec<_> = r.iter().map(|x| observation(&initial, &schedule, x, k)).collect();
+            let (e, l, _) = estimate_leaves(t, &o, groups, context);
+            (e, l)
+        }).collect();
+        let mut out = format!("LIMITCR t {t:.2}");
+        let mut quantity = |name: &str, get: &dyn Fn(&motion_stats::Outputs) -> Option<f64>| {
+            let comb = |a: &motion_stats::Outputs, b: &motion_stats::Outputs, c: &motion_stats::Outputs| -> Option<(f64, f64, f64)> {
+                let (q1, q2, q4) = (get(a)?, get(b)?, get(c)?);
+                Some((q1, (q1 - q2) / 3.0, (5.0 * q2 - q4 - 4.0 * q1) / 3.0))
+            };
+            let Some((q1, e1, ex)) = comb(&est[0].0, &est[1].0, &est[2].0) else { return };
+            let leaves: Option<Vec<(f64, f64, f64)>> = (0..est[0].1.len()).map(|i| comb(&est[0].1[i], &est[1].1[i], &est[2].1[i])).collect();
+            let (s1, sx) = match leaves.filter(|l| l.len() >= 2) {
+                Some(l) => (motion_stats::jackknife(&l.iter().map(|x| x.1).collect::<Vec<_>>()), motion_stats::jackknife(&l.iter().map(|x| x.2).collect::<Vec<_>>())),
+                None => (f64::NAN, f64::NAN),
+            };
+            out += &format!(" | {name} Q {q1:.5e} e1 {e1:.3e} se {s1:.2e} ex {ex:.3e} se {sx:.2e}");
+        };
+        quantity("loss", &|o| Some(o.loss.value));
+        for s in 0..32usize {
+            quantity(&format!("row{s}"), &|o| o.rows.get(s).map(|e| e.value));
+        }
+        quantity("Ttot", &|o| o.temperature_total.map(|e| e.value));
+        for a in 0..3usize {
+            quantity(&format!("T{a}"), &|o| o.temperature[a].map(|e| e.value));
+            quantity(&format!("v{a}"), &|o| o.velocity[a].map(|e| e.value));
+            quantity(&format!("a{a}"), &|o| o.push[a].map(|e| e.value));
+        }
+        eprintln!("{out}");
+    }
+}
+
+/// LIMIT-C research (temporary): the pilot's reads on PGC3D for the seeds `ZLC_C_SEEDS` ("a-b"): per seed the scout,
+/// G's tables, the same 176 trajectories at 0.237 (first 88), 0.474, 0.949 and 1.897 µs, and `pilot::pair` as the
+/// pilot reads its levels -- rung 0 (0.949/1.897, 88), rung 1 (0.474/0.949 with 1.897, 88 and 176), rung 2
+/// (0.237/0.474 with 0.949, 88) --; every look's read (x, se, ν, order refuted) printed, for an offline replay.
+#[test]
+#[ignore = "a measurement (LIMIT-C)"]
+fn limit_c_pilot_dump() {
+    use crate::runs::Ask;
+    let path = std::env::var("ZLC_REQUEST").expect("ZLC_REQUEST");
+    let seeds = std::env::var("ZLC_C_SEEDS").unwrap_or_else(|_| "0-0".into());
+    let (a, b) = seeds.split_once('-').map(|(a, b)| (a.parse::<u64>().unwrap(), b.parse::<u64>().unwrap())).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let line: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let request = Request::from_native(&line).unwrap();
+    let (setup, _) = Setup::of(&request).unwrap();
+    let chain = Chain::of(&setup.atom);
+    let duration = *request.times_us.last().unwrap();
+    let at = |node: &Node, blocks: &[Vec<usize>]| memory(node, blocks, setup.hbar_over_mass);
+    let g = Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), chain.models[0].clone(), None, duration, &at).unwrap().0;
+    let (reported, _) = setup.reported(&g).unwrap();
+    let schedule = Schedule::new(&request.times_us, &reported, setup.hbar_over_mass);
+    let (ladder, _) = scout::ladder_of(&setup, &schedule).unwrap();
+    for seed in a..=b {
+        let t0 = Instant::now();
+        let runner = Runner::new(&setup, &schedule, seed, 2.0 * ladder.rungs[ladder.first]);
+        let (tx, rx) = channel();
+        let drain = std::thread::spawn(move || while rx.recv().is_ok() {});
+        let mut outbox = Outbox::new(tx);
+        let (scouted, _) = scout::scout(&runner, &g, &ladder, &mut outbox).unwrap();
+        drop(outbox);
+        drain.join().unwrap();
+        let mut bought = g.clone();
+        bought.buy(&scouted.walked).unwrap();
+        let candidates = runner.candidates();
+        let all: Vec<u64> = (0..176).collect();
+        let half: Vec<u64> = (0..88).collect();
+        let r1 = ladder.rungs[1];
+        let (l1, _) = runner.run(&bought, &all, r1, Ask { points: &candidates, states: false });
+        let (l0, _) = runner.run(&bought, &all, 2.0 * r1, Ask { points: &candidates, states: false });
+        let (l00, _) = runner.run(&bought, &all, 4.0 * r1, Ask { points: &candidates, states: false });
+        // LIMIT-G round 8 (ZLC_C_DEEP): rung 2 on all 176 and rung 3 (0.118 at PGC3D's ladder) on 88 besides.
+        let deep = std::env::var("ZLC_C_DEEP").is_ok();
+        let (l2, _) = runner.run(&bought, if deep { &all } else { &half }, 0.5 * r1, Ask { points: &candidates, states: false });
+        let hm = setup.hbar_over_mass;
+        let mut reads: Vec<(&str, pilot::PairRead)> = vec![
+            ("r0/88", pilot::pair(hm, &schedule, &candidates, &l0[..88], &l00[..88], None).0),
+            ("r1/88", pilot::pair(hm, &schedule, &candidates, &l1[..88], &l0[..88], Some(&l00[..88])).0),
+            ("r1/176", pilot::pair(hm, &schedule, &candidates, &l1, &l0, Some(&l00)).0),
+            ("r2/88", pilot::pair(hm, &schedule, &candidates, &l2[..88], &l1[..88], Some(&l0[..88])).0),
+        ];
+        if deep {
+            reads.push(("r2/176", pilot::pair(hm, &schedule, &candidates, &l2, &l1, Some(&l0)).0));
+            let (l3, _) = runner.run(&bought, &half, 0.25 * r1, Ask { points: &candidates, states: false });
+            reads.push(("r3/88", pilot::pair(hm, &schedule, &candidates, &l3, &l2[..88], Some(&l1[..88])).0));
+        }
+        for (tag, r) in &reads {
+            eprintln!("LIMITCP seed {seed} {tag} verdict {:?} looks {} times {}", r.verdict(), r.looks.len(), r.times.len());
+            for (i, (l, x)) in r.looks.iter().zip(&r.reads).enumerate() {
+                eprintln!("LIMITCPL {seed} {tag} {:?} {:.4} {:.4} {:.6e} {:.6e} {} {}", l.quantity, l.window[0], l.window[1], x.x, x.se, x.nu, r.not_asymptotic[i] as u8);
+            }
+        }
+        eprintln!("LIMITCP seed {seed} done in {:.1} s", t0.elapsed().as_secs_f64());
+    }
 }

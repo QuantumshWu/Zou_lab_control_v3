@@ -458,12 +458,27 @@ impl Trajectory {
         }
         let held_or_lost = matches!(fate, Fate::Held | Fate::Lost { .. });
         let values = std::mem::replace(&mut run.windows, Windows::new(&Reads::default())).close(reads, held_or_lost);
+        // LIMIT-C research (temporary): ZLC_C_FASTWIN=1 matches the windows to the readings by a map, not every
+        // window against every reading.
+        static FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *FAST.get_or_init(|| std::env::var("ZLC_C_FASTWIN").as_deref() == Ok("1")) {
+            let mut at: std::collections::HashMap<u64, usize> = std::collections::HashMap::with_capacity(run.readings.len());
+            for (i, r) in run.readings.iter().enumerate() {
+                at.insert(r.t.to_bits(), i);
+            }
+            for (window, value) in reads.windows.iter().zip(&values) {
+                if let Some(&i) = at.get(&window.at.to_bits()) {
+                    run.readings[i].windows[window.axis] = value.clone();
+                }
+            }
+        } else {
         for reading in &mut run.readings {
             for (window, value) in reads.windows.iter().zip(&values) {
                 if window.at == reading.t {
                     reading.windows[window.axis] = value.clone();
                 }
             }
+        }
         }
         Outcome {
             readings: run.readings,
@@ -501,6 +516,60 @@ impl Trajectory {
     /// step end's state as the step left it, a time inside a step the bystander's (the propagation's state there, the
     /// position and momentum the step's path's with its exact bridge). Err where t lies after the trajectory's loss,
     /// unresolved stop or failure, or beyond its end. Work: the replayed steps'.
+    /// LIMIT-G round 6 research: the states at the ascending times `times`, one replay a checkpoint's stretch with
+    /// every time inside it a stop (`state_at` replays once a time); a time on a step end by `state_at` itself.
+    pub fn states_at(&self, model: &Model, outcome: &Outcome, times: &[f64]) -> Result<Vec<State>, String> {
+        let tau = outcome.checkpoints.first().map_or(f64::NAN, |c| c.tau);
+        let mut out: Vec<Option<State>> = vec![None; times.len()];
+        let mut i = 0;
+        while i < times.len() {
+            let (k, on_end) = locate(times[i], tau);
+            if on_end {
+                out[i] = Some(self.state_at(model, outcome, times[i])?.0);
+                i += 1;
+                continue;
+            }
+            let ci = outcome.checkpoints.iter().rposition(|c| c.steps <= k).ok_or("no checkpoint before the time")?;
+            let next = outcome.checkpoints.get(ci + 1).map(|c| c.steps);
+            let mut j = i;
+            let mut stops = Vec::new();
+            while j < times.len() {
+                let (kj, ej) = locate(times[j], tau);
+                if ej || next.is_some_and(|n| kj >= n) {
+                    break;
+                }
+                stops.push(times[j]);
+                j += 1;
+            }
+            let ended = match &outcome.fate {
+                Fate::Held => None,
+                Fate::Lost { t } | Fate::Unresolved { t } | Fate::Failed { t, .. } => Some(*t),
+            };
+            let last = *stops.last().unwrap();
+            if ended.is_some_and(|e| last > e) || last > self.end {
+                return Err(format!("no state at {last} µs: the trajectory ended"));
+            }
+            let checkpoint = &outcome.checkpoints[ci];
+            let mut run = self.begin(model, checkpoint.tau, &Reads::default(), Some(checkpoint));
+            let total = steps_to(last.min(self.end), checkpoint.tau);
+            while run.steps < total {
+                if run.step_on_grid(&Reads::default(), &stops).is_some() {
+                    break;
+                }
+            }
+            for (o, t) in out[i..j].iter_mut().zip(&stops) {
+                *o = run.states.iter().find(|s| s.t == *t).cloned();
+            }
+            for x in i..j {
+                if out[x].is_none() {
+                    out[x] = Some(self.state_at(model, outcome, times[x])?.0);
+                }
+            }
+            i = j;
+        }
+        Ok(out.into_iter().map(|x| x.unwrap()).collect())
+    }
+
     pub fn state_at(&self, model: &Model, outcome: &Outcome, t: f64) -> Result<(State, Work), String> {
         let ended = match &outcome.fate {
             Fate::Held => None,

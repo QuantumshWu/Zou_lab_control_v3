@@ -16,6 +16,7 @@ mod looks;
 mod messages;
 mod observe;
 mod pilot;
+mod study_stream;
 mod product;
 mod result;
 mod runs;
@@ -24,6 +25,11 @@ mod setup;
 mod walks;
 #[cfg(test)]
 mod testkit;
+#[cfg(test)]
+mod study_alloc;
+#[cfg(test)]
+#[global_allocator]
+static STUDY_ALLOC: study_alloc::StudyAlloc = study_alloc::StudyAlloc;
 
 pub use messages::{Message, Stage};
 pub use motion_select::Scouted;
@@ -174,7 +180,7 @@ fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution, String> {
     let mut exclude: Vec<Retained> = Vec::new();
     let mut top_up = scout::ScoutTopUp { runner: &runner, model: &g_bought, done: 0 };
     let scout_runs = scouted.runs.clone();
-    let mut scout_walks = walks::Replays { runner: &runner, model: &g_bought, before: Some(&scout_model), ladder: &ladder, runs: &scout_runs, walked: &walked };
+    let mut scout_walks = walks::Replays { runner: &runner, model: &g_bought, before: Some(&scout_model), ladder: &ladder, runs: &scout_runs, walked: &walked, cache: Default::default() };
     let floors = walks::floors(&scouted.runs, &schedule, setup.hbar_over_mass);
     let (choice, model, settled) = loop {
         let t1 = Instant::now();
@@ -203,7 +209,7 @@ fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution, String> {
         let (settled, w) = pilot::pilot(&runner, &model, is_g, &ladder, &scouted, &choice, &mut outbox)?;
         record.stage_times_ms.push(("先导".into(), ms(t2)));
         record.stage_work.push(("先导".into(), w.0));
-        let pilot_walks = walks::Replays { runner: &runner, model: &model, before: None, ladder: &ladder, runs: &settled.runs, walked: &walked };
+        let pilot_walks = walks::Replays { runner: &runner, model: &model, before: None, ladder: &ladder, runs: &settled.runs, walked: &walked, cache: Default::default() };
         let (rechecked, w) = recheck(&choice, &settled.runs, &pilot_walks)?;
         if rechecked.done {
             record.stage_work.push(("复判".into(), w.0));

@@ -42,6 +42,7 @@
 mod dual;
 mod pool;
 mod relax;
+pub(crate) mod response;
 
 use crate::paths::Accounts;
 use dual::Walk;
@@ -151,14 +152,197 @@ pub fn loss(accounts: &Accounts, candidate: usize, times: &[f64]) -> (Vec<(f64, 
 /// δT. Work: the regressions' (negligible, not counted).
 pub fn temperature(accounts: &Accounts, candidate: usize, times: &[f64]) -> (Vec<(f64, f64)>, Vec<f64>, Work) {
     let alpha = relaxation_of(accounts);
+    // LIMIT-G round 6 (ZLC_TSAMP=prefix): the candidate's samples against the reference, every node, for the offline readings.
+    if let (Ok(prefix), Some(paths)) = (std::env::var("ZLC_TSAMP"), accounts.paths.as_ref()) {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::File::create(match *crate::study::TAG.lock().unwrap() { 0 => format!("{prefix}_m{candidate}.tsv"), n => format!("{prefix}_m{candidate}_s{n}.tsv") }) {
+            let _ = writeln!(f, "# alpha {} {} {} memory {} late {:?} spacing {}", alpha[0], alpha[1], alpha[2], paths.memory, paths.late, paths.spacing);
+            let _ = writeln!(f, "path	walk	group	late	pweight	t	E	weight	dP0	dP1	dP2	P0	P1	P2	b0	b1	b2	H0	H1	H2	dH0	dH1	dH2");
+            let at: std::collections::HashMap<(usize, usize), &crate::paths::WalkWindow> = accounts.nodes.iter().filter(|x| x.model == candidate).map(|x| ((x.path, x.window), x)).collect();
+            for r in accounts.nodes.iter().filter(|w| w.model == 0) {
+                let Some(c) = at.get(&(r.path, r.window)) else { continue };
+                let p = &paths.set.paths[r.path];
+                let t = p.nodes.get(r.window).map_or(f64::NAN, |n| n.0);
+                let s = pool::sample(r, c, p.weight * paths.spacing, accounts.hbar_over_mass);
+                let _ = writeln!(f, "{}	{}	{}	{}	{}	{}	{:e}	{:e}	{:e}	{:e}	{:e}	{:e}	{:e}	{:e}	{:e}	{:e}	{:e}	{:e}	{:e}	{:e}	{:e}	{:e}	{:e}", r.path, p.walk, p.group, p.late as u8, p.weight, t, s.energy, s.weight, s.d_power[0], s.d_power[1], s.d_power[2], s.power[0], s.power[1], s.power[2], s.bound[0], s.bound[1], s.bound[2], r.heating[0], r.heating[1], r.heating[2], c.heating[0] - r.heating[0], c.heating[1] - r.heating[1], c.heating[2] - r.heating[2]);
+            }
+        }
+    }
+    // LIMIT-Z research (ZLC_RPDUMP=prefix): every node's place, velocity, energy and raw quantities, reference and
+    // candidate -- the photon rate, F̄, H_a, W_a and the shown rows.
+    if let (Ok(prefix), Some(paths)) = (std::env::var("ZLC_RPDUMP"), accounts.paths.as_ref()) {
+        use std::io::Write;
+        let name = match *crate::study::TAG.lock().unwrap() { 0 => format!("{prefix}_m{candidate}.tsv"), n => format!("{prefix}_m{candidate}_s{n}.tsv") };
+        if let Ok(f) = std::fs::File::create(name) {
+            let mut f = std::io::BufWriter::new(f);
+            let _ = writeln!(f, "# memory {} spacing {} length {} late {:?} paths {}", paths.memory, paths.spacing, paths.length, paths.late, paths.set.paths.len());
+            let mut head = String::from("path	walk	group	late	pweight	t	rx	ry	rz	vx	vy	vz	E	rate	drate	F0	F1	F2	dF0	dF1	dF2	H0	H1	H2	dH0	dH1	dH2	W0	W1	W2	dW0	dW1	dW2");
+            let nrows = accounts.nodes.iter().find(|x| x.model == 0).map_or(0, |x| x.rows.len());
+            for k in 0..nrows {
+                head += &format!("	R{k}");
+            }
+            for k in 0..nrows {
+                head += &format!("	dR{k}");
+            }
+            head += "	JL0	JL1	JL2	JF0	JF1	JF2	cJL0	cJL1	cJL2	cJF0	cJF1	cJF2	JLc0	JLc1	JLc2	cJLc0	cJLc1	cJLc2";
+            let _ = writeln!(f, "{head}");
+            let at: std::collections::HashMap<(usize, usize), &crate::paths::WalkWindow> = accounts.nodes.iter().filter(|x| x.model == candidate).map(|x| ((x.path, x.window), x)).collect();
+            for r in accounts.nodes.iter().filter(|w| w.model == 0) {
+                let Some(c) = at.get(&(r.path, r.window)) else { continue };
+                let p = &paths.set.paths[r.path];
+                let Some(nd) = p.nodes.get(r.window) else { continue };
+                let mut line = format!("{}	{}	{}	{}	{:e}	{:.5}	{:.5e}	{:.5e}	{:.5e}	{:.5e}	{:.5e}	{:.5e}	{:.6e}	{:.6e}	{:.4e}", r.path, p.walk, p.group, p.late as u8, p.weight, nd.0, nd.1[0], nd.1[1], nd.1[2], r.velocity[0], r.velocity[1], r.velocity[2], r.energy, r.rate, c.rate - r.rate);
+                for a in 0..3 { line += &format!("	{:.5e}", r.force[a]); }
+                for a in 0..3 { line += &format!("	{:.4e}", c.force[a] - r.force[a]); }
+                for a in 0..3 { line += &format!("	{:.5e}", r.heating[a]); }
+                for a in 0..3 { line += &format!("	{:.4e}", c.heating[a] - r.heating[a]); }
+                for a in 0..3 { line += &format!("	{:.5e}", r.power[a]); }
+                for a in 0..3 { line += &format!("	{:.4e}", c.power[a] - r.power[a]); }
+                for k in 0..nrows { line += &format!("	{:.4e}", r.rows.get(k).copied().unwrap_or(f64::NAN)); }
+                for k in 0..nrows { line += &format!("	{:.3e}", c.rows.get(k).copied().unwrap_or(f64::NAN) - r.rows.get(k).copied().unwrap_or(f64::NAN)); }
+                for v in [r.jlin, r.jf, c.jlin, c.jf, r.jlc, c.jlc] { for a in 0..3 { line += &format!("	{:.5e}", v[a]); } }
+                let _ = writeln!(f, "{line}");
+            }
+        }
+    }
+    // LIMIT-G round 11 (ZLC_TRESP): the response read on the scout ensemble (`response`), no α.
+    if let Some(k) = response::active().then(|| response::kernel(times)).flatten() {
+        return temperature_by_response(accounts, candidate, times, &k);
+    }
     let once = |keep: &dyn Fn(usize) -> bool| -> Vec<[f64; 2]> {
         let w = walks(accounts, keep);
         let s = pool::samples(accounts, candidate, keep);
         let b = pool::bins(&s);
-        relax::temperature(&b, &w, times, alpha).into_iter().map(|(dt, bound)| [dt.abs() + bound, dt]).collect()
+        relax::temperature(&b, &w, times, alpha, None).into_iter().map(|(dt, bound)| [dt.abs() + bound, dt]).collect()
     };
-    let out = with_jackknife(accounts, times, &once);
+    let mut out = with_jackknife(accounts, times, &once);
+    // LIMIT-G round 7 (ZLC_UNIFIED): the read's unsampled energies booked as the run's-end rule books them -- on all
+    // the walks, beside the read, no jackknife (a range's end is no smooth statistic: its delete-one spread is no
+    // standard error).
+    if crate::select::unified() && std::env::var("ZLC_NOEXTRAP").is_err() {
+        let w = walks(accounts, &|_| true);
+        let s = pool::samples(accounts, candidate, &|_| true);
+        let b = pool::bins(&s);
+        let range = s.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |m, x| (m.0.min(x.energy), m.1.max(x.energy)));
+        let with = relax::temperature(&b, &w, times, alpha, Some(range));
+        let without = relax::temperature(&b, &w, times, alpha, None);
+        for (o, (a, z)) in out.iter_mut().zip(with.iter().zip(&without)) {
+            o[0].0 += a.1 - z.1;
+        }
+    }
     (out.iter().map(|v| v[0]).collect(), out.iter().map(|v| v[1].0).collect(), Work::default())
+}
+
+/// LIMIT-G round 11 (ZLC_TRESP): the total temperature's A by the scout ensemble's response kernel. δP̄_b(s) the scout
+/// walks' mean of the bins' δP_b at their energy; δT(t) = Σ_b ∫ c_b(s, t)·δP̄_b(s) ds; the landings' bounds and the
+/// unsampled energies' term converted alike (absolute); the SE the paths' jackknife (bins, kernel held) and the
+/// kernel's (the scout's groups, bins held) together.
+fn temperature_by_response(accounts: &Accounts, candidate: usize, times: &[f64], k: &response::Kernel) -> (Vec<(f64, f64)>, Vec<f64>, Work) {
+    let read = |b: &[pool::Bin], set: usize| -> Vec<(f64, f64)> {
+        let dp = k.along(&|e| [0, 1, 2].map(|a| pool::at(b, e, &|x| x.d_power[a])));
+        let bd = k.along(&|e| [0, 1, 2].map(|a| pool::at(b, e, &|x| x.bound[a])));
+        (0..times.len()).map(|j| (k.total(set, &dp, j, 0.0), k.total(set, &bd, j, 0.0).abs())).collect()
+    };
+    let once = |keep: &dyn Fn(usize) -> bool| -> Vec<[f64; 2]> {
+        let b = pool::bins(&pool::samples(accounts, candidate, keep));
+        read(&b, 0).into_iter().map(|(dt, bound)| [dt.abs() + bound, dt]).collect()
+    };
+    let mut out = with_jackknife(accounts, times, &once);
+    let s_all = pool::samples(accounts, candidate, &|_| true);
+    let b_all = pool::bins(&s_all);
+    let nsets = k.sets.len();
+    let mut parts: Vec<[f64; 6]> = out.iter().map(|o| [o[1].0, o[0].0 - o[1].0.abs(), 0.0, o[0].1, 0.0, 0.0]).collect();
+    if nsets > 2 {
+        let loo: Vec<Vec<(f64, f64)>> = (1..nsets).map(|set| read(&b_all, set)).collect();
+        for (j, o) in out.iter_mut().enumerate() {
+            let se_k = jackknife(&loo.iter().map(|v| v[j].0.abs() + v[j].1).collect::<Vec<f64>>());
+            parts[j][4] = se_k;
+            o[0].1 = if o[0].1.is_finite() { o[0].1.hypot(se_k) } else { o[0].1 };
+            o[1].1 = if o[1].1.is_finite() { o[1].1.hypot(se_k) } else { o[1].1 };
+        }
+    }
+    if crate::select::unified() && std::env::var("ZLC_NOEXTRAP").is_err() && !b_all.is_empty() {
+        let (lo, hi) = s_all.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |m, x| (m.0.min(x.energy), m.1.max(x.energy)));
+        let big: [f64; 3] = [0, 1, 2].map(|a| b_all.iter().map(|b| b.d_power[a].abs()).fold(0.0, f64::max));
+        let outside = k.along(&|e| if e < lo || e > hi { big } else { [0.0; 3] });
+        for (j, o) in out.iter_mut().enumerate() {
+            let x = k.total(0, &outside, j, 0.0).abs();
+            parts[j][2] = x;
+            o[0].0 += x;
+        }
+    }
+    if let (true, Ok(prefix)) = (crate::study::diag(), std::env::var("ZLC_TSAMP")) {
+        let mut text = String::from("t	dT	bound	outside	se_paths	se_kernel
+");
+        for (j, p) in parts.iter().enumerate() {
+            text += &format!("{:.3}	{:.4e}	{:.4e}	{:.4e}	{:.4e}	{:.4e}
+", times[j], p[0], p[1], p[2], p[3], p[4]);
+        }
+        let _ = std::fs::write(format!("{prefix}_tr_m{candidate}.tsv"), text);
+    }
+    if crate::study::diag() {
+        let dp = k.along(&|e| [0, 1, 2].map(|a| pool::at(&b_all, e, &|x| x.d_power[a])));
+        let n = times.len();
+        for &j in &[n / 8, n / 4, n / 2, 3 * n / 4, n.saturating_sub(1)] {
+            if j < n {
+                let ax = k.per_axis(&dp, j);
+                let m: Vec<f64> = (0..3).map(|a| dp.iter().zip(&k.s).filter(|(_, s)| s.0 <= times[j]).map(|(d, _)| d[a]).sum::<f64>() / dp.len().max(1) as f64).collect();
+                eprintln!("DIAGTR m{candidate} t {:.1} dT per axis {:.3?} total {:.3} ± {:.3} (A {:.3}) mean dP {:?}", times[j], ax, out[j][1].0, out[j][1].1, out[j][0].0, m);
+            }
+        }
+    }
+    (out.iter().map(|v| v[0]).collect(), out.iter().map(|v| v[1].0).collect(), Work::default())
+}
+
+/// LIMIT-G round 6 research (ZLC_AUTOLATE=read): what leaving the run's end unwalked would put into G's temperature
+/// read. G's δP_a(E) from its start-segment samples (the bins the read uses), along every scout walk's energies; per
+/// walk its mean over the run's end [(L+T)/2, T] less its mean over the start segment's read part [τ_mem, L]; the
+/// walks' mean and se; relaxed to T as the read relaxes it (each axis × min(1/α_a, T − L), the axes' mean). Beside it
+/// the share of the end's readings outside the samples' energies times the bins' largest |δP| alike (held there, not
+/// known). Returns (ΔT, se, outside bound) in µK.
+pub(crate) fn end_change(accounts: &Accounts, histories: &[Vec<(f64, f64, motion_core::Vec3)>], memory: f64, length: f64, run_length: f64) -> (f64, f64, f64) {
+    let s = pool::samples(accounts, 1, &|_| true);
+    let b = pool::bins(&s);
+    if b.is_empty() {
+        return (f64::INFINITY, 0.0, 0.0);
+    }
+    let alpha = relaxation_of(accounts);
+    // LIMIT-G round 11 (ZLC_TRESP): the same conversion as the read -- the response at T of the total temperature to a
+    // unit power on axis b held over [L, T], ×3 (the sum below divides by 3).
+    let gain: Option<[f64; 3]> = response::active().then(|| response::kernel(&[run_length])).flatten().map(|k| {
+        [0, 1, 2].map(|b| {
+            let unit: Vec<[f64; 3]> = k.s.iter().map(|_| { let mut u = [0.0; 3]; u[b] = 1.0; u }).collect();
+            3.0 * k.total(0, &unit, 0, length)
+        })
+    });
+    let span = |a: usize| if let Some(g) = gain { g[a] } else if alpha[a] > 0.0 { (1.0 / alpha[a]).min(run_length - length) } else { run_length - length };
+    let (lo, hi) = s.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |m, x| (m.0.min(x.energy), m.1.max(x.energy)));
+    let big = (0..3).map(|a| b.iter().map(|x| x.d_power[a].abs()).fold(0.0, f64::max) * span(a)).sum::<f64>() / 3.0;
+    let mid = 0.5 * (length + run_length);
+    let mut d = Vec::new();
+    let (mut outside, mut count) = (0.0, 0.0);
+    for h in histories {
+        let mean = |a: f64, z: f64| -> Option<f64> {
+            let v: Vec<f64> = h.iter().filter(|x| x.0 >= a && x.0 <= z).map(|x| (0..3).map(|k| pool::at(&b, x.1, &|y| y.d_power[k]) * span(k)).sum::<f64>() / 3.0).collect();
+            (!v.is_empty()).then(|| v.iter().sum::<f64>() / v.len() as f64)
+        };
+        if let (Some(x0), Some(x1)) = (mean(memory.min(length), length), mean(mid, run_length)) {
+            d.push(x1 - x0);
+        }
+        for x in h.iter().filter(|x| x.0 >= mid) {
+            count += 1.0;
+            if x.1 < lo || x.1 > hi {
+                outside += 1.0;
+            }
+        }
+    }
+    let n = d.len() as f64;
+    if n < 2.0 {
+        return (f64::INFINITY, 0.0, 0.0);
+    }
+    let m = d.iter().sum::<f64>() / n;
+    let se = (d.iter().map(|x| (x - m).powi(2)).sum::<f64>() / (n - 1.0) / n).sqrt();
+    (m, se, if count > 0.0 { outside / count * big } else { 0.0 })
 }
 
 /// The temperature's relaxation rate per lab axis over the run (`relax::relaxation`): H_a the reference's heating, its
@@ -172,6 +356,57 @@ pub fn temperature(accounts: &Accounts, candidate: usize, times: &[f64]) -> (Vec
 /// rule on its own walks (`recheck`). Work: negligible.
 pub(crate) fn relaxation_of(accounts: &Accounts) -> [f64; 3] {
     let Some(paths) = accounts.paths.as_ref() else { return [0.0; 3] };
+    if matches!(std::env::var("ZLC_ALPHA").as_deref(), Ok("slope") | Ok("friction")) || (crate::study::diag() && std::env::var("ZLC_ALPHA_BOTH").is_ok()) {
+        // LIMIT-G round 9: α_a = −∂P_a/∂T_a, the reference's own power P_a = H_a + W_a against the samples' own
+        // kinetic temperature on the axis (a weighted least-squares slope) -- the model's relaxation, not the scout
+        // walks' temperature trend (the scout runs at its first, coarse rung).
+        let s = pool::samples(accounts, 1, &|_| true);
+        let alpha = [0, 1, 2].map(|a| {
+            let w: f64 = s.iter().map(|x| x.weight).sum();
+            let (tm, pm) = (s.iter().map(|x| x.weight * x.kin[a]).sum::<f64>() / w, s.iter().map(|x| x.weight * x.power[a]).sum::<f64>() / w);
+            let var: f64 = s.iter().map(|x| x.weight * (x.kin[a] - tm).powi(2)).sum();
+            let cov: f64 = s.iter().map(|x| x.weight * (x.kin[a] - tm) * (x.power[a] - pm)).sum();
+            if var > 0.0 { (-cov / var).max(0.0) } else { 0.0 }
+        });
+        // ZLC_ALPHA_TOTAL: the axes read together -- one α of the summed power against the summed kinetic temperature
+        // (axes that exchange energy within the run relax as one).
+        let alpha = if std::env::var("ZLC_ALPHA_TOTAL").is_ok() {
+            let w: f64 = s.iter().map(|x| x.weight).sum();
+            let tk = |x: &pool::Sample| x.kin.iter().sum::<f64>();
+            let pk = |x: &pool::Sample| x.power.iter().sum::<f64>();
+            let (tm, pm) = (s.iter().map(|x| x.weight * tk(x)).sum::<f64>() / w, s.iter().map(|x| x.weight * pk(x)).sum::<f64>() / w);
+            let var: f64 = s.iter().map(|x| x.weight * (tk(x) - tm).powi(2)).sum();
+            let cov: f64 = s.iter().map(|x| x.weight * (tk(x) - tm) * (pk(x) - pm)).sum();
+            let one = if var > 0.0 { (-cov / var).max(0.0) } else { 0.0 };
+            [one; 3]
+        } else {
+            alpha
+        };
+        if crate::study::diag() {
+            eprintln!("DIAGALPHA slope -> alpha {alpha:?}");
+        }
+        // ZLC_ALPHA=friction: the friction alone -- the reference's mean force against the sample's velocity on the
+        // axis (dv/dt = (ħ/m)·F̄, γ_a = −(ħ/m)·∂F̄_a/∂v_a by the weighted least-squares slope; the conservative force,
+        // odd in place and even in velocity, falls out of the covariance), α_a = 2γ_a (the kinetic energy's rate).
+        let fr = [0, 1, 2].map(|a| {
+            let w: f64 = s.iter().map(|x| x.weight).sum();
+            let (vm, fm) = (s.iter().map(|x| x.weight * x.vel[a]).sum::<f64>() / w, s.iter().map(|x| x.weight * x.force[a]).sum::<f64>() / w);
+            let var: f64 = s.iter().map(|x| x.weight * (x.vel[a] - vm).powi(2)).sum();
+            let cov: f64 = s.iter().map(|x| x.weight * (x.vel[a] - vm) * (x.force[a] - fm)).sum();
+            if var > 0.0 { (-2.0 * accounts.hbar_over_mass * cov / var).max(0.0) } else { 0.0 }
+        });
+        if crate::study::diag() {
+            eprintln!("DIAGALPHA friction -> alpha {fr:?}");
+        }
+        if std::env::var("ZLC_ALPHA").as_deref() == Ok("friction") {
+            return fr;
+        }
+        if std::env::var("ZLC_ALPHA").as_deref() == Ok("slope") {
+            return alpha;
+        }
+    }
+    {
+    }
     let (mut heating, mut weight) = ([0.0; 3], 0.0);
     for w in accounts.walks.iter().filter(|w| w.model == 0) {
         let (w0, w1) = paths.windows[w.window];
@@ -195,7 +430,7 @@ pub(crate) fn relaxation_of(accounts: &Accounts) -> [f64; 3] {
                     if p.lost_at.is_some_and(|l| l <= t) {
                         continue;
                     }
-                    if let Some(&(_, _, v)) = p.history.iter().take_while(|x| x.0 <= t).last() {
+                    if let Some(&(_, _, v)) = p.history[..p.history.partition_point(|x| x.0 <= t)].last() {
                         w += p.weight;
                         m1 += p.weight * v[a];
                         m2 += p.weight * v[a] * v[a];
@@ -205,6 +440,9 @@ pub(crate) fn relaxation_of(accounts: &Accounts) -> [f64; 3] {
             })
             .collect();
         (temperature[a], warming[a]) = relax::trend(&points);
+    }
+    if crate::study::diag() {
+        eprintln!("DIAGALPHA heating {heating:?} T {temperature:?} Tdot {warming:?} -> alpha {:?}", relax::relaxation(heating, temperature, warming));
     }
     relax::relaxation(heating, temperature, warming)
 }
@@ -243,7 +481,15 @@ pub fn second_order(x: f64, delta: f64, series: &[(f64, f64)], t: f64, integral:
             0.0
         } else {
             let i = series.iter().position(|p| p.0 >= t).unwrap_or(n - 1).clamp(1, n - 1);
-            (series[i].1 - series[i - 1].1) / (series[i].0 - series[i - 1].0)
+            // LIMIT-G round 11: the slope over a stretch of at least the series' median spacing -- outputs that
+            // nearly coincide (PGC3D: 0.001 µs apart) carry no derivative finer than the readings' own lattice.
+            let mut gaps: Vec<f64> = series.windows(2).map(|w| w[1].0 - w[0].0).filter(|g| *g > 0.0).collect();
+            gaps.sort_by(f64::total_cmp);
+            // The clock's shift is t − t/(1 + x̄_G): the finite difference over that span is what e_clock estimates
+            // (the derivative is its small-x limit), and it does not amplify a read's scatter between outputs.
+            let least = gaps.get(gaps.len() / 2).copied().unwrap_or(0.0).max(t - t / (1.0 + x_g.abs()));
+            let j = (0..i).rev().find(|&j| series[i].0 - series[j].0 >= least).unwrap_or(i - 1);
+            if series[i].0 > series[j].0 { (series[i].1 - series[j].1) / (series[i].0 - series[j].0) } else { 0.0 }
         };
         x_g * (t * slope - here).abs()
     } else {

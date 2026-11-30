@@ -142,7 +142,7 @@ pub(crate) fn step_verdict(reads: &[Read]) -> Verdict {
 /// The stage log's account of a pair's read (`motion_core::trace`): the looks, those whose estimate is above the bound
 /// and those whose near end at one look is, the refuted orders, and the worst three looks -- quantity, window,
 /// estimate, SE, ν, and the near ends at the family's tail and at one look.
-fn worst_looks(read: &PairRead) -> String {
+pub(crate) fn worst_looks(read: &PairRead) -> String {
     let m = read.reads.len();
     let mut order: Vec<usize> = (0..m).collect();
     order.sort_by(|&a, &b| read.reads[b].x.total_cmp(&read.reads[a].x));
@@ -287,6 +287,26 @@ pub(crate) fn pair<R: Borrow<(Trajectory, Outcome)> + Sync>(
     };
     let scales = Scales::of(photon_k2(fine), schedule.context.trap_frequencies, hbar_over_mass);
     let context = &schedule.context;
+    let fl = |_: usize, t: f64| estimate_leaves(t, &observe(fine, t), g, context);
+    let cl = |_: usize, t: f64| estimate_leaves(t, &observe(coarse, t), g, context);
+    let ccl = |_: usize, t: f64| estimate_leaves(t, &observe(coarsest.expect("held"), t), g, context);
+    let read = pair_core(schedule, candidates, g, &scales, &fl, &cl, coarsest.map(|_| &ccl as &(dyn Fn(usize, f64) -> (Outputs, Vec<Outputs>, Work) + Sync)));
+    let observed = read.times.iter().map(|&t| observe(fine, t)).collect();
+    (read, observed)
+}
+
+/// LIMIT-G round 9 (ZLC_STREAM): `pair` with each level read through `leaves(candidate index, t)` -- the runs'
+/// observations or the groups' streamed sums alike.
+pub(crate) fn pair_core(
+    schedule: &Schedule,
+    candidates: &[f64],
+    g: usize,
+    scales: &Scales,
+    fine_leaves: &(dyn Fn(usize, f64) -> (Outputs, Vec<Outputs>, Work) + Sync),
+    coarse_leaves: &(dyn Fn(usize, f64) -> (Outputs, Vec<Outputs>, Work) + Sync),
+    coarsest: Option<&(dyn Fn(usize, f64) -> (Outputs, Vec<Outputs>, Work) + Sync)>,
+) -> PairRead {
+    let scales = scales;
     let mut work = Work::default();
     // Every candidate's levels, and its reading for the analysis times: the run level's loss, shown rows and each
     // axis's T, then each one's level error with its jackknife (`15_stats.md` §5).
@@ -295,9 +315,10 @@ pub(crate) fn pair<R: Borrow<(Trajectory, Outcome)> + Sync>(
     // pool; gathered in the candidates' order and their work summed in it, as one thread would.
     let per: Vec<(Levels, AnalysisReading, Work)> = candidates
         .par_iter()
-        .map(|&t| {
-            let (f, fl, w1) = estimate_leaves(t, &observe(fine, t), g, context);
-            let (c, cl, w2) = estimate_leaves(t, &observe(coarse, t), g, context);
+        .enumerate()
+        .map(|(ci, &t)| {
+            let (f, fl, w1) = fine_leaves(ci, t);
+            let (c, cl, w2) = coarse_leaves(ci, t);
             let read_of = |o: &Outputs, i: usize| -> Option<f64> { analysed(o).get(i).copied().flatten().map(|e| e.value) };
             let mut values: Vec<Estimate> = analysed(&f).into_iter().map(|e| e.unwrap_or(unread)).collect();
             for i in 0..values.len() {
@@ -321,11 +342,12 @@ pub(crate) fn pair<R: Borrow<(Trajectory, Outcome)> + Sync>(
     let times = analysis_times(&readings, schedule.window);
     let at: Vec<usize> = times.iter().map(|t| candidates.iter().position(|c| c == t).expect("an analysis time is a candidate")).collect();
     // The third level at the analysis times, with its leave-outs (the order's reads are of the same estimator).
-    let third: Option<Vec<(Outputs, Vec<Outputs>)>> = coarsest.map(|runs| {
+    let third: Option<Vec<(Outputs, Vec<Outputs>)>> = coarsest.map(|leaves| {
         times
             .iter()
-            .map(|&t| {
-                let (o, l, w) = estimate_leaves(t, &observe(runs, t), g, context);
+            .zip(&at)
+            .map(|(&t, &ci)| {
+                let (o, l, w) = leaves(ci, t);
                 work += w;
                 (o, l)
             })
@@ -369,8 +391,7 @@ pub(crate) fn pair<R: Borrow<(Trajectory, Outcome)> + Sync>(
     }
     read.not_asymptotic = refuted(&read.reads, &orders);
     read.work = work;
-    let observed = times.iter().map(|&t| observe(fine, t)).collect();
-    (read, observed)
+    read
 }
 
 /// A window's read of the mean square of a per-time value (the old engine's `mean_squares`, estimate.rs l.1500–1545):
@@ -458,7 +479,7 @@ pub(crate) fn first_rung(ladder: &Ladder, tau: f64, reads: &[Read]) -> usize {
 
 /// The step errors c of the outputs (the quantity's unit; the far end of the reading), per output: each output's
 /// quantities under a target at their share there (`PairRead::share_at`) times their target; empty at t = 0.
-fn step_errors_at(read: &PairRead, schedule: &Schedule, outputs: &[Outputs], scales: &Scales) -> Vec<Vec<(Quantity, f64)>> {
+pub(crate) fn step_errors_at(read: &PairRead, schedule: &Schedule, outputs: &[Outputs], scales: &Scales) -> Vec<Vec<(Quantity, f64)>> {
     outputs
         .iter()
         .enumerate()
@@ -505,6 +526,9 @@ pub(crate) fn unseen_count() -> f64 {
 /// selection's; `scouted` the scout's readings (and, with P = G -- `is_g`, `model` the bought G --, its trajectories
 /// that ran on this model, reused where they are at the same step). Guarantee: τ the least W among the clearly read levels; c per look. Work: the pairs' trajectories, counted.
 pub(crate) fn pilot(runner: &Runner, model: &Model, is_g: bool, ladder: &Ladder, scouted: &Scouted, choice: &Choice, outbox: &mut Outbox) -> Result<(Settled, Work), String> {
+    if std::env::var("ZLC_STREAM").is_ok() {
+        return crate::study_stream::pilot_streamed(runner, model, is_g, ladder, scouted, choice, outbox);
+    }
     let setup = runner.setup;
     let schedule = runner.schedule;
     let mut work = Work::default();

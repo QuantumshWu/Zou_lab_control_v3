@@ -24,6 +24,10 @@ pub use fold::{
     LegSum, Rs, SegmentShape, Table, TableTarget, Tweezer,
 };
 pub use model::Model;
+/// LIMIT-G round 9 research: the point fold's stages (time s, work, calls) taken.
+pub fn point_stages_take() -> [(f64, f64, u64); 24] {
+    std::mem::take(&mut *fold::point::STAGES_ALL.lock().unwrap())
+}
 pub use node::{nodes_made, tensor_index, Channel, ChannelPart, Class, ClassLayout, ComponentLayout, DecayPair, Deviation, FastNoise, Making, Node, NodeLayout, NodeRef, Probes, Probing};
 pub use split::{parts_gap, GapElement, Split, SplitLayout, SplitRecord};
 pub use structure::{zero, Beat, DropBound, DropCandidate, Frame, Retained, Structure, Term, Tier};

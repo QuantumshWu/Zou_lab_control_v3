@@ -36,7 +36,7 @@ mod parts;
 mod read;
 mod record;
 mod scan;
-mod site;
+pub(crate) mod site;
 mod slow_set;
 mod start;
 
@@ -152,6 +152,12 @@ pub struct WalkWindow {
     pub trap_force: Vec3,
     /// The shown rows (32).
     pub rows: Vec<f64>,
+    /// LIMIT-Z research: the photon rate tr(Γρ) (1/µs) of V's read at the node (nodes only; zero elsewhere).
+    pub rate: f64,
+    /// LIMIT-Y (ZLC_YJF): the heating's J_lin part and the coherent force's counterpart J_F (µK/µs, nodes only).
+    pub jlin: Vec3,
+    pub jf: Vec3,
+    pub jlc: Vec3,
 }
 
 /// `run`'s output (spec §13): per model its account, and the per-window quantities.
@@ -269,6 +275,8 @@ pub(crate) fn motion_share() -> f64 {
 pub(crate) struct ProbeErrors {
     pub nodes: [f64; 2],
     pub steps: [f64; 2],
+    /// LIMIT-G round 6: the model difference itself at h (rows' largest |A|; rate and force relative, as nodes[1]).
+    pub diff: [f64; 2],
 }
 
 /// The probe's slow set (the prototype's, impl-s select.rs l.760: the reference's `slow_set` on the probe at its
@@ -285,8 +293,15 @@ pub(crate) fn probe_cut(path: &Path, reference: &Model) -> Result<(usize, Work),
 /// two models' walks, counted.
 pub(crate) fn probe(paths: &Paths, reference: &Model, pilot: &Model, k: usize) -> Result<(ProbeErrors, Work), String> {
     let path = paths.set.paths.first().ok_or("a probe without its path")?;
-    let (r, w1) = run_fixed(paths, path, reference, true, k)?;
-    let (c, w2) = run_fixed(paths, path, pilot, false, k)?;
+    let ((r, w1), (c, w2)) = if std::env::var("ZLC_YJOIN").is_ok() {
+        let (a, b) = rayon::join(|| run_fixed(paths, path, reference, true, k), || run_fixed(paths, path, pilot, false, k));
+        (a?, b?)
+    } else {
+        (run_fixed(paths, path, reference, true, k)?, run_fixed(paths, path, pilot, false, k)?)
+    };
+    if crate::study::diag() {
+        eprintln!("DIAGPROBE windows {:?}; ref rows Some {:?} 2h {:?}; pilot rows {:?} 2h {:?}; path nodes {} t {:?}", paths.windows, r.rows.iter().map(|x| x.is_some()).collect::<Vec<_>>(), r.rows_2h.iter().map(|x| x.is_some()).collect::<Vec<_>>(), c.rows.iter().map(|x| x.is_some()).collect::<Vec<_>>(), c.rows_2h.iter().map(|x| x.is_some()).collect::<Vec<_>>(), path.nodes.len(), (path.nodes.first().map(|n| n.0), path.nodes.last().map(|n| n.0)));
+    }
     let mut e = ProbeErrors::default();
     let order = |a: f64, b: f64, c: f64| match order_check(a, b, c) {
         Order::Asymptotic => richardson(a - b, 2.0, 2.0).abs(),
@@ -302,7 +317,12 @@ pub(crate) fn probe(paths: &Paths, reference: &Model, pilot: &Model, k: usize) -
             }
         };
         let diff = |x: usize| -> Option<Vec<f64>> { Some(difference(&rows(&c, x)?, &rows(&r, x)?)) };
+        if crate::study::diag() {
+            let mx = |v: &Option<Vec<f64>>| v.as_ref().map(|v| v.iter().fold(0.0f64, |m, x| m.max(x.abs())));
+            eprintln!("DIAGPROBEA window {wi}: max|A| V {:?} V2 {:?} V4 {:?} VF {:?}; ref rows V {:?}; reads ref V {} cand V {}", mx(&diff(0)), mx(&diff(1)), mx(&diff(2)), mx(&diff(3)), rows(&r, 0).map(|v| v.iter().take(8).map(|x| format!("{x:.4}")).collect::<Vec<_>>()), r.rows.len(), c.rows.len());
+        }
         if let (Some(a), Some(b)) = (diff(0), diff(1)) {
+            e.diff[0] = e.diff[0].max(a.iter().fold(0.0f64, |m, x| m.max(x.abs())));
             let nodes = match diff(2) {
                 Some(c4) => a.iter().zip(&b).zip(&c4).map(|((x, y), z)| order(*x, *y, *z)).fold(0.0, f64::max),
                 None => row_gap(&a, &b),
@@ -325,6 +345,7 @@ pub(crate) fn probe(paths: &Paths, reference: &Model, pilot: &Model, k: usize) -
             if !(scale[i] > 0.0) {
                 continue;
             }
+            e.diff[1] = e.diff[1].max(a[i].abs() / scale[i]);
             if let Some(b) = d(1) {
                 let nodes = match d(2) {
                     Some(c4) => order(a[i], b[i], c4[i]),
@@ -340,6 +361,49 @@ pub(crate) fn probe(paths: &Paths, reference: &Model, pilot: &Model, k: usize) -
     Ok((e, w1 + w2))
 }
 
+/// LIMIT-G round 5 research: X¹'s two-level estimate at the probe -- the pilot-against-reference rate and force walked
+/// as they are and again with no order solved (`study::FORCE_FROZEN`), their largest change relative to the force's
+/// scale (the rate's to its own), as `probe` reads e_nodes[1]; and the rows' likewise.
+pub(crate) fn probe_orders(paths: &Paths, reference: &Model, pilot: &Model, k: usize) -> Result<([f64; 2], Work), String> {
+    let path = paths.set.paths.first().ok_or("a probe without its path")?;
+    crate::study::FORCE_ORDERS.store(true, std::sync::atomic::Ordering::Relaxed);
+    let yjoin = std::env::var("ZLC_YJOIN").is_ok();
+    let pair = || -> Result<_, String> {
+        if yjoin {
+            let (a, b) = rayon::join(|| run_fixed(paths, path, reference, true, k), || run_fixed(paths, path, pilot, false, k));
+            Ok((a?, b?))
+        } else {
+            Ok((run_fixed(paths, path, reference, true, k)?, run_fixed(paths, path, pilot, false, k)?))
+        }
+    };
+    let solved = pair();
+    crate::study::FORCE_ORDERS.store(false, std::sync::atomic::Ordering::Relaxed);
+    let ((r, w1), (c, w2)) = solved?;
+    crate::study::FORCE_FROZEN.store(true, std::sync::atomic::Ordering::Relaxed);
+    let frozen = pair();
+    crate::study::FORCE_FROZEN.store(false, std::sync::atomic::Ordering::Relaxed);
+    let ((rf, w3), (cf, w4)) = frozen?;
+    let mut e = [0.0f64; 2];
+    for wi in 0..paths.windows.len() {
+        let rows = |cm: &PathModel| cm.rows[wi].as_ref().map(|z| z[2].clone());
+        if let (Some(a), Some(b), Some(fa), Some(fb)) = (rows(&c), rows(&r), rows(&cf), rows(&rf)) {
+            let d1 = difference(&a, &b);
+            let d0 = difference(&fa, &fb);
+            e[0] = e[0].max(d1.iter().zip(&d0).map(|(x, y)| (x - y).abs()).fold(0.0, f64::max));
+        }
+        let motion = |cm: &PathModel| cm.motion[0].get(wi).copied().flatten();
+        let (Some(rv), Some(cv), Some(rvf), Some(cvf)) = (motion(&r), motion(&c), motion(&rf), motion(&cf)) else { continue };
+        let force_scale = rv[1..].iter().fold(0.0f64, |m, x| m.max(x.abs()));
+        let scale = [rv[0].abs(), force_scale, force_scale, force_scale];
+        for i in 0..4 {
+            if scale[i] > 0.0 {
+                e[1] = e[1].max(((cv[i] - rv[i]) - (cvf[i] - rvf[i])).abs() / scale[i]);
+            }
+        }
+    }
+    Ok((e, w1 + w2 + w3 + w4))
+}
+
 /// The lattice rounding of a window (relative): the largest accumulated rounding of the given variants' reads in it
 /// (spec §7.4 "同窗格子舍入"); 0 where the window holds none.
 fn window_round(reads: &[&[(usize, Read)]], w: (f64, f64)) -> f64 {
@@ -349,6 +413,9 @@ fn window_round(reads: &[&[(usize, Read)]], w: (f64, f64)) -> f64 {
 /// The landing nodes marked before the scan (§12): per window the node nearest its drawn time and the next one.
 fn marked(paths: &Paths, path: &Path) -> Vec<usize> {
     let mut out = Vec::new();
+    if crate::study::noland() {
+        return out;
+    }
     for (wi, _) in paths.windows.iter().enumerate() {
         if let Some((i, j)) = landed::drawn(paths, path, wi) {
             out.push(i);
@@ -440,13 +507,7 @@ fn node_spectrum(node: &Node, making: &site::Making<'_>) -> Result<(Spectrum, Wo
 /// A node's Ĝ(t) decomposition, refined where the making says. Work: counted.
 fn node_eig(node: &Node, making: &site::Making<'_>) -> Result<(motion_model::BlockEig, Work), String> {
     let n = node.dimension();
-    let mut g0 = Mat::zeros(n, n);
-    for (slot, b) in node.beats().iter().enumerate() {
-        let ph = C64::cis(-b.value * node.t);
-        for (e, x) in g0.data.iter_mut().zip(node.generator(slot)) {
-            *e = e.mul_add(*x, ph);
-        }
-    }
+    let (g0, _) = motion_model::riccati::generator_at(node, node.t);
     let mut work = Work(motion_core::COMPLEX * (node.beats().len() * n * n) as f64);
     let (mut eig, w) = decompose(&g0, making.blocks).map_err(|e| format!("the block decomposition did not converge ({e:?})"))?;
     work += w;
@@ -507,6 +568,11 @@ fn run_fixed(paths: &Paths, path: &Path, model: &Model, reference: bool, k: usiz
     let landing = marked(paths, path);
     // One job at a time on the pool (the probe): the pool's every thread its Sites' width.
     let s = scan(paths, path, model, reference, k, false, false, paths.substeps.max(1), 0, Begin::Scout(path.ground.clone()), &landing, None, &Width::fixed(rayon::current_num_threads()))?;
+    if crate::study::diag() {
+        let rv = &s.reads[V];
+        let show: Vec<String> = rv.iter().map(|(i, r)| format!("n{i} t{:.2} r7 {:.6} r3 {:.6}", r.t, r.rows.get(7).copied().unwrap_or(0.0), r.rows.get(3).copied().unwrap_or(0.0))).collect();
+        eprintln!("DIAGRUNFIXED model states {} reference {} k {} start {} reads/variant {:?} separated {:?} V reads {:?}", model.retained().states.len(), reference, k, s.start, s.reads.iter().map(|r| r.len()).collect::<Vec<_>>(), s.separated.values().filter(|&&x| x).count(), show);
+    }
     let mut pw = PathWalk { s, inputs: Vec::new(), k, whole: false, coarse: false, nodes: path.nodes.len(), start: path.start, work: Work::default(), sweep: None };
     finish(paths, path, model, &mut pw)
 }
@@ -530,7 +596,9 @@ impl Width {
     }
     /// The width now.
     pub(crate) fn now(&self) -> usize {
-        self.threads.div_ceil(self.advancing.load(std::sync::atomic::Ordering::Relaxed).max(1)).max(1)
+        static MUL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let mul = *MUL.get_or_init(|| std::env::var("ZLC_WIDTH_MUL").ok().and_then(|v| v.parse().ok()).unwrap_or(1));
+        mul * self.threads.div_ceil(self.advancing.load(std::sync::atomic::Ordering::Relaxed).max(1)).max(1)
     }
     /// An advancing job done.
     fn done(&self) {
@@ -560,6 +628,10 @@ pub(crate) struct PathWalk {
 /// their count. The densities first (`slow_set::left`: h halved by the caller where the h side holds the excursion,
 /// else P grown at that window), then the structure's accounts. Work: the rescans', in the scan's.
 fn settle(paths: &Paths, path: &Path, model: &Model, reference: bool, landing: &[usize], pw: &mut PathWalk, width: &Width) -> Result<(), String> {
+    if crate::study::direct() && reference {
+        pw.coarse = false;
+        return Ok(());
+    }
     let base = paths.substeps.max(1);
     let inputs = &pw.inputs;
     let grows = |k: usize| majority_above(inputs, k).is_some();
@@ -592,7 +664,22 @@ fn settle(paths: &Paths, path: &Path, model: &Model, reference: bool, landing: &
             Some((id, e)) if e[V].0 > 0 => {
                 let e: [(usize, Vec<C64>); VARIANTS] = e.try_into().expect("one per variant");
                 let from = e[V].0;
-                let new = scan(paths, path, model, reference, k, whole, grows(k), base, from, Begin::Entry(e.clone()), landing, Some(old_k), width)?;
+                // LIMIT-Y2 (ZLC_YBRIDGE): the bridge's node before the entry made on the slow set its record stands on
+                // (the scan that made the records before the entry: P may have grown several times from one window,
+                // the records before it all from the first scan), not the last scan's.
+                let bridge_k = if std::env::var("ZLC_YBRIDGE").is_ok() && from > 0 {
+                    match s.slow_k.get(&(from - 1)) {
+                        Some(Some(kb)) => (*kb, false),
+                        Some(None) => (old_k.0, true),
+                        None => old_k,
+                    }
+                } else {
+                    old_k
+                };
+                if std::env::var("ZLC_YBRIDGE").is_ok() && bridge_k != old_k {
+                    eprintln!("YBRIDGE walk {} entry {from}: the bridge on the records' slow set {:?}, not the last scan's {:?}", path.walk, bridge_k, old_k);
+                }
+                let new = scan(paths, path, model, reference, k, whole, grows(k), base, from, Begin::Entry(e.clone()), landing, Some(bridge_k), width)?;
                 let bridge = new.bridge.clone();
                 let mut s = merge(s, new, &e, id);
                 if let Some((hand, u_in)) = bridge {
@@ -860,6 +947,9 @@ fn finish(paths: &Paths, path: &Path, model: &Model, pw: &mut PathWalk) -> Resul
 /// Per node V recorded its energy rates (`Accounts::nodes`): the loss energy, H_a and W_a from the sweeps, F̄, v and the
 /// trap's force.
 fn s_nodes(s: &Scanned, sweep: &record::Sweep) -> Vec<WalkWindow> {
+    // LIMIT-Z research (ZLC_RPDUMP): V's photon rate and rows at the node beside its energy rates.
+    let dump = std::env::var("ZLC_RPDUMP").is_ok();
+    let reads: std::collections::HashMap<usize, &Read> = if dump { s.reads[V].iter().map(|(i, r)| (*i, r)).collect() } else { Default::default() };
     s.records
         .iter()
         .enumerate()
@@ -871,6 +961,11 @@ fn s_nodes(s: &Scanned, sweep: &record::Sweep) -> Vec<WalkWindow> {
             force: r.mean_force,
             velocity: r.velocity,
             trap_force: r.trap_force,
+            rate: reads.get(i).map_or(0.0, |x| x.rate),
+            rows: reads.get(i).map_or_else(Vec::new, |x| x.rows.clone()),
+            jlin: sweep.jlin.get(k).copied().unwrap_or_default(),
+            jf: sweep.jf.get(k).copied().unwrap_or_default(),
+            jlc: sweep.jlc.get(k).copied().unwrap_or_default(),
             ..WalkWindow::default()
         })
         .collect()
@@ -971,6 +1066,9 @@ pub(crate) fn walk_kept(paths: &Paths, model: &Model, reference: bool, cuts: &Mo
 /// path order. Work: per model the paths' new work, counted (an extended path's what the extension added).
 pub(crate) fn walk_kept_many(paths: &Paths, cuts: &Model, mut models: Vec<(&Model, bool, Option<Kept>)>) -> Vec<Result<(ModelWalk, Kept, Work), String>> {
     let np = paths.set.paths.len();
+    for (m, _, _) in models.iter() {
+        crate::study::register_waves(m);
+    }
     let mut olds: Vec<BTreeMap<(u64, bool), PathWalk>> = Vec::with_capacity(models.len());
     let mut jobs: Vec<(usize, usize, Option<PathWalk>)> = Vec::with_capacity(models.len() * np);
     for (m, (_, _, kept)) in models.iter_mut().enumerate() {
@@ -991,13 +1089,13 @@ pub(crate) fn walk_kept_many(paths: &Paths, cuts: &Model, mut models: Vec<(&Mode
         before.as_ref().is_none_or(|b| b.start != path.start || path.nodes.len() > b.nodes)
     };
     let width = Width::shared(jobs.iter().filter(|(_, pi, before)| advances(*pi, before)).count());
-    rayon::scope_fifo(|scope| {
-        for (slot, (m, pi, before)) in jobs.into_iter().enumerate() {
-            let (model, reference) = (models[m].0, models[m].1);
-            let results = &results;
-            let width = &width;
-            let advancing = advances(pi, &before);
-            scope.spawn_fifo(move |_| {
+    // LIMIT-Y2 (ZLC_YALL): one OS thread a job (its scan's nodes made on the pool from outside it, its walk on its
+    // own thread), so no job's walk waits under another's on a pool thread's stack (rayon's nested blocking).
+    let one_job = |slot: usize, m: usize, pi: usize, before: Option<PathWalk>| {
+        let (model, reference) = (models[m].0, models[m].1);
+        let results = &results;
+        let width = &width;
+        let advancing = advances(pi, &before);
                 let path = &paths.set.paths[pi];
                 let run = || -> Done {
                     let had = before.as_ref().filter(|b| b.start == path.start).map_or(Work::default(), |b| b.work + b.s.work);
@@ -1010,14 +1108,34 @@ pub(crate) fn walk_kept_many(paths: &Paths, cuts: &Model, mut models: Vec<(&Mode
                     // What this call added: the walk's growth and the sweeps (made again on every finish).
                     Ok((pm, pw, Work(w.0 - had.0)))
                 };
+                let __tj = std::time::Instant::now();
                 let done = run();
+                if std::env::var("ZLC_PATHTIMES").is_ok() {
+                    // LIMIT-G round 8 research: per job its wall and its thread's CPU, its work and its nodes.
+                    if let Ok((_, pw, w)) = &done {
+                        eprintln!("PATHTIME states {} path {} late {} nodes {} wall {:.3} work {:.4e} k {}", model.retained().states.len(), pi, path.late, pw.nodes, __tj.elapsed().as_secs_f64(), w.0, pw.k);
+                    }
+                }
                 if advancing {
                     width.done();
                 }
                 *results[slot].lock().expect("a job's slot") = Some(done);
-            });
-        }
-    });
+    };
+    if std::env::var("ZLC_YALL").is_ok() {
+        std::thread::scope(|ts| {
+            for (slot, (m, pi, before)) in jobs.into_iter().enumerate() {
+                let one_job = &one_job;
+                ts.spawn(move || one_job(slot, m, pi, before));
+            }
+        });
+    } else {
+        rayon::scope_fifo(|scope| {
+            for (slot, (m, pi, before)) in jobs.into_iter().enumerate() {
+                let one_job = &one_job;
+                scope.spawn_fifo(move |_| one_job(slot, m, pi, before));
+            }
+        });
+    }
     let mut results = results.into_iter().map(|r| r.into_inner().expect("a job's slot").expect("every job ran"));
     let mut out = Vec::with_capacity(models.len());
     for old in olds {
@@ -1165,10 +1283,15 @@ pub(crate) fn combine(paths: &Paths, models: &[&Model], walks: Vec<ModelWalk>) -
                     e_ad
                 } else {
                     let q = if a1 > 0.0 { e_ad / a1 } else { f64::INFINITY };
-                    if q < 1.0 { e_ad * (q / (1.0 - q)).max(1.0) } else { f64::INFINITY }
+                    if q < 1.0 { e_ad * (q / (1.0 - q)).max(1.0) } else if crate::study::yusable() { a1 + e_ad } else { f64::INFINITY }
                 };
                 let e_fold = c.e_fold[wi] + r.e_fold[wi];
                 let e_fibre = c.e_fibre + r.e_fibre;
+                if crate::study::diag() && mi > 0 {
+                    eprintln!("DIAGFOLD model {mi} window {wi} path {pi} e_fold cand {:.3e} ref {:.3e}", c.e_fold[wi], r.e_fold[wi]);
+                    let g = |x: &[f64], y: &[f64]| x.iter().zip(y).fold(0.0f64, |m, (a, b)| m.max((a - b).abs()));
+                    eprintln!("DIAGCOMB model {mi} window {wi} [{:.2},{:.2}] path {pi} late {} A {a:.3e} a1 {a1:.3e} e_ad {:.3e} e_nodes {e_nodes:.3e} e_steps {e_steps:.3e} e_fold {e_fold:.3e} refVN {:.3e} candVN {:.3e} refVA {:.3e}", paths.windows[wi].0, paths.windows[wi].1, paths.set.paths[pi].late, row_gap(&d1, &a_a), g(&rr[2], &rr[0]), g(&cr[2], &cr[0]), g(&rr[2], &rr[1]));
+                }
                 let wgt = paths.set.paths[pi].weight;
                 for (s, v) in sums.iter_mut().zip([a, e_nodes, e_steps, e_fold, e_ad, e_fibre]) {
                     *s += wgt * v;
@@ -1214,6 +1337,33 @@ pub fn memory_at(node: &Node, blocks: &[Vec<usize>], hbar_over_mass: f64) -> f64
     match riccati::separated(&fold, &[]) {
         (true, Some(e), _) => riccati::memory(&e.values),
         _ => f64::INFINITY,
+    }
+}
+
+/// LIMIT-Z research: the slow generator's decay rates −Re λ (1/µs) at one node of `model`, the trace mode taken out,
+/// slowest first (`memory_at`'s eigenvalues); empty where the node does not separate.
+pub(crate) fn decay_rates(model: &Model, t: f64, r: Vec3, kappa: Vec3) -> Vec<f64> {
+    let Ok(node) = model.point_node(r, kappa, t, site::BARE) else { return Vec::new() };
+    let blocks = &model.structure().blocks;
+    let ground: Vec<usize> = blocks.iter().map(|b| b.iter().filter(|&&i| i < motion_atom::GROUND).count()).collect();
+    let making = site::Making { blocks, ground: Some(ground), hbar_over_mass: model.scene().hbar_over_mass(), p_states: &[], q_states: &[] };
+    let Ok((sector, _)) = node_sector(&node, &making) else { return Vec::new() };
+    let c = CutInputs::of_places(sector.pairs(), &sector.mu, &sector.ground_like);
+    let Some(k) = cut(&c.moduli, c.floor, c.gap, 0) else { return Vec::new() };
+    let p = site::slow_set(&sector, k);
+    let Ok((fold, _)) = riccati::fold_slow(&sector, &p) else { return Vec::new() };
+    match riccati::separated(&fold, &[]) {
+        (true, Some(e), _) => {
+            let v = &e.values;
+            if v.len() <= 1 {
+                return Vec::new();
+            }
+            let trace = (0..v.len()).min_by(|&a, &b| v[a].abs().total_cmp(&v[b].abs())).unwrap();
+            let mut rates: Vec<f64> = v.iter().enumerate().filter(|&(i, _)| i != trace).map(|(_, x)| -x.re).collect();
+            rates.sort_by(f64::total_cmp);
+            rates
+        }
+        _ => Vec::new(),
     }
 }
 

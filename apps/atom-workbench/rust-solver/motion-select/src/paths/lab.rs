@@ -143,6 +143,8 @@ pub(crate) struct Lab {
     /// its probes (no temperature reads it).
     pub force: Option<[Mat; 3]>,
     pub diffusion: Option<[Mat; 3]>,
+    /// LIMIT-G round 9 (ZLC_FASTK): the explicit model's K_f per axis (n × n, lab), the step's fast part.
+    pub fast: Option<[Mat; 3]>,
     /// Γ(t) = Σ_c L_c†L_c composed (1/µs): the photon rate tr(Γρ).
     pub decay: Mat,
 }
@@ -199,7 +201,7 @@ pub(crate) fn at(node: &Node, t: f64) -> (Lab, Work) {
         jumps.push(Jump { n, at, value, gradient });
     }
     let decay = compose(n, phases.iter().enumerate().map(|(k, ph)| (*ph, node.decay(k))), &mut work);
-    let Some(probes) = node.probes() else { return (Lab { n, jumps, force: None, diffusion: None, decay }, work) };
+    let Some(probes) = node.probes() else { return (Lab { n, jumps, force: None, diffusion: None, fast: None, decay }, work) };
     let n2 = n * n;
     let slots = phases.len();
     let force = [0, 1, 2].map(|a| compose(n, (0..slots).map(|k| (phases[k], &probes.force[a][k * n2..(k + 1) * n2])), &mut work));
@@ -208,6 +210,20 @@ pub(crate) fn at(node: &Node, t: f64) -> (Lab, Work) {
         let mut out = Mat::zeros(n, n);
         for (k, ph) in phases.iter().enumerate() {
             probes.diffusion(a, a, k, n, &mut buffer);
+            // LIMIT-G round 9 research (ZLC_DLOC=emission|gradient): one part of D_loc alone, for its split.
+            match std::env::var("ZLC_DLOC").as_deref() {
+                Ok("emission") => {
+                    let r = k * n2..(k + 1) * n2;
+                    buffer.clear();
+                    buffer.extend_from_slice(&probes.emission[a][r]);
+                }
+                Ok("gradient") => {
+                    let r = k * n2..(k + 1) * n2;
+                    buffer.clear();
+                    buffer.extend_from_slice(&probes.gradient[a][r]);
+                }
+                _ => {}
+            }
             for (o, x) in out.data.iter_mut().zip(&buffer) {
                 *o = o.mul_add(*ph, *x);
             }
@@ -216,7 +232,7 @@ pub(crate) fn at(node: &Node, t: f64) -> (Lab, Work) {
         work += Work((COMPLEX + 3.0 * MOVED) * (slots * n2) as f64);
         out
     });
-    (Lab { n, jumps, force: Some(force), diffusion: Some(diffusion), decay }, work)
+    (Lab { n, jumps, force: Some(force), diffusion: Some(diffusion), fast: None, decay }, work)
 }
 
 /// The jump's mean kick per jump along each axis on ρ, b_a = Im tr(ρL†∂_aL)/tr(ρL†L) (1/µm), and its rate tr(ρL†L)
@@ -237,4 +253,94 @@ pub(crate) fn kick(jump: &Jump, rho: &Mat) -> ([f64; 3], f64, Work) {
         }
     }
     (b, rate, work)
+}
+
+
+/// LIMIT-G round 9 research (ZLC_FASTK): the explicit model's K_f on the node (the step's `noise::fast_part`), where
+/// the node holds an excited state and its force probes; the all-ground model adds none (its absorbed recoil is in its
+/// channels' gradients). The Doppler diagonal is left out (a first test).
+pub(crate) fn with_fast(lab: &mut Lab, node: &Node, t: f64, blocks: &[Vec<usize>], explicit: bool, p: &[usize], hbar_over_mass: f64) {
+    if !explicit || std::env::var("ZLC_FASTK").is_err() {
+        return;
+    }
+    let Some(force) = lab.force.as_ref() else { return };
+    // The path's Doppler diagonal K_s·v, as the step adds it (ZLC_FASTK=nodoppler leaves it out).
+    let v = node.kappa.map(|k| hbar_over_mass * k);
+    let doppler: Vec<f64> = match (std::env::var("ZLC_FASTK").as_deref(), crate::study::waves_of(p)) {
+        (Ok("nodoppler"), _) | (_, None) => vec![0.0; lab.n],
+        (_, Some(w)) => w.iter().map(|k| k[0] * v[0] + k[1] * v[1] + k[2] * v[2]).collect(),
+    };
+    match motion_step::study_fast_k(node, blocks, t, force, &doppler) {
+        Ok(k) => lab.fast = Some(k),
+        Err(e) => {
+            static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 {
+                eprintln!("FASTK failed at t {t}: {e}");
+            }
+        }
+    }
+}
+
+/// LIMIT-Y2 research (ZLC_YKF, with ZLC_FASTK): K_f read off the node's own fold (the Site's decomposition, sector and
+/// fold on P; the dual made once more where the node holds none), not a second decomposition, sector and fold
+/// (`motion_step::study_fast_k`). It is the frozen node's K_f: no Doppler diagonal (the Site's generator holds none).
+/// ZLC_YKF=reuse takes it; ZLC_YKF=check keeps the old K_f and compares, element-wise over every node: the reused one
+/// against `fast_part` with no Doppler diagonal (the same quantity: to its rounding), and `fast_part` with the
+/// diagonal against without (the Doppler's part). Falls back to `with_fast` where P is not every ground-like place
+/// (the step's slow set) or the dual does not converge.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn with_fast_reuse(lab: &mut Lab, node: &Node, t: f64, blocks: &[Vec<usize>], sector: &motion_model::riccati::Sector, fold: &motion_model::riccati::Fold, dual: Option<&motion_model::riccati::Dual>, explicit: bool, p: &[usize], hbar_over_mass: f64) {
+    use motion_model::riccati;
+    if !explicit || std::env::var("ZLC_FASTK").is_err() {
+        return;
+    }
+    let mode = std::env::var("ZLC_YKF").unwrap_or_default();
+    let all_ground = sector.ground_like.iter().filter(|&&g| g).count();
+    let fallback = |lab: &mut Lab, why: &str| {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 {
+            eprintln!("YKF fallback at t {t}: {why}");
+        }
+        crate::study::add("=YKF fallback", 0.0, 0.0);
+        with_fast(lab, node, t, blocks, explicit, p, hbar_over_mass);
+    };
+    if fold.p.len() != all_ground && std::env::var("ZLC_YKF_STRICT").is_ok() {
+        return fallback(lab, &format!("P {} of {} ground-like places", fold.p.len(), all_ground));
+    }
+    let Some(force) = lab.force.clone() else { return };
+    let __t = std::time::Instant::now();
+    let made;
+    let dual = match dual {
+        Some(d) => d,
+        None => match riccati::dual(fold) {
+            Ok((d, _)) => {
+                made = d;
+                &made
+            }
+            Err(_) => return fallback(lab, "the dual did not converge"),
+        },
+    };
+    let Ok((solve, _)) = riccati::fast_solve(fold, dual) else { return fallback(lab, "the fast solve is singular") };
+    let (k, _) = riccati::fast_noise(fold, dual, &solve, &force);
+    let reused: [Mat; 3] = k.map(|h| h.0);
+    crate::study::add("=YKF reuse (thread s)", 0.0, __t.elapsed().as_secs_f64());
+    if mode == "check" {
+        let __t = std::time::Instant::now();
+        with_fast(lab, node, t, blocks, explicit, p, hbar_over_mass);
+        crate::study::add("=YKF old (thread s)", 0.0, __t.elapsed().as_secs_f64());
+        let zero = vec![0.0; lab.n];
+        if let (Some(old), Ok(still)) = (lab.fast.as_ref(), motion_step::study_fast_k(node, blocks, t, &force, &zero)) {
+            let size = |m: &[Mat; 3]| m.iter().flat_map(|x| x.data.iter()).map(|z| z.abs()).fold(0.0f64, f64::max);
+            let diff = |a: &[Mat; 3], b: &[Mat; 3]| a.iter().zip(b).flat_map(|(x, y)| x.data.iter().zip(&y.data)).map(|(u, v)| (*u - *v).abs()).fold(0.0f64, f64::max);
+            let scale = size(&still);
+            crate::study::check("YKF reuse vs fast_part, no Doppler (abs)", diff(&reused, &still), scale);
+            crate::study::check("YKF reuse vs fast_part, no Doppler (rel)", diff(&reused, &still) / scale, 1.0);
+            crate::study::check("YKF fast_part Doppler vs none (rel)", diff(old, &still) / scale, 1.0);
+            eprintln!("YKFNODE {t:.6} n {} P {} of {} reuse-vs-nodop {:.3e} dop-vs-nodop {:.3e} reuse-vs-old {:.3e} scale {:.3e}", lab.n, fold.p.len(), all_ground, diff(&reused, &still) / scale, diff(old, &still) / scale, diff(&reused, old) / scale, scale);
+            // The reading's part, tr(K F ρ) − tr(Kρ)tr(Fρ), on the node's own steady state is the caller's: here the
+            // operators' sizes alone.
+        }
+        return;
+    }
+    lab.fast = Some(reused);
 }

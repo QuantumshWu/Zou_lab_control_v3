@@ -54,7 +54,7 @@ impl Spreads {
     }
 
     /// A look's per-trajectory spread σ = SE·√n on the scout, none where it has no SE.
-    fn sigma(&self, look: &Look) -> Option<f64> {
+    pub(crate) fn sigma(&self, look: &Look) -> Option<f64> {
         let (o, n) = self.outputs.get(look.output)?;
         let e: Option<&Estimate> = match look.quantity {
             Quantity::Row(s) => o.rows.get(s),

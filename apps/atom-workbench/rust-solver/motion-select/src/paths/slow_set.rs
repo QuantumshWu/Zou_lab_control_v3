@@ -69,7 +69,9 @@ pub(crate) fn majority(cuts: &[usize]) -> usize {
 /// the whole path again (e_fibre past the share, or a node check failing before the first window); none where
 /// usable. Work: none counted.
 pub(crate) fn usable(paths: &Paths, path: &Path, s: &Scanned) -> Option<Option<usize>> {
+    let why = std::env::var("ZLC_RP_WHY").is_ok();
     if s.e_fibre > share() {
+        if why { eprintln!("WHY walk {} e_fibre {:.3e} > share {:.3e}", path.walk, s.e_fibre, share()); }
         return Some(None);
     }
     // The node check (§5): an unseparated node from the start on makes its window's cut unusable; before the first
@@ -82,6 +84,7 @@ pub(crate) fn usable(paths: &Paths, path: &Path, s: &Scanned) -> Option<Option<u
     }
     for (wi, &win) in paths.windows.iter().enumerate() {
         if failed.iter().any(|&t| inside(t, win)) {
+            if why { eprintln!("WHY walk {} window {wi} node check failed at {:?}", path.walk, failed.iter().filter(|&&t| inside(t, win)).take(3).collect::<Vec<_>>()); }
             return Some(Some(wi));
         }
         let rows: Option<Vec<Vec<f64>>> = [N, A, V].iter().map(|&v| window_rows(&s.reads[v], win)).collect();
@@ -92,13 +95,25 @@ pub(crate) fn usable(paths: &Paths, path: &Path, s: &Scanned) -> Option<Option<u
             let floor = round * z[2].iter().fold(0.0f64, |m, x| m.max(x.abs()));
             if a1 > floor || e_ad > floor {
                 let q = if a1 > 0.0 { e_ad / a1 } else { f64::INFINITY };
-                if q >= 1.0 || e_ad * (q / (1.0 - q)).max(1.0) > share() {
+                // LIMIT-Y2 (ZLC_YUSABLE): the booked absolute error against the share, the account's own rule -- the
+                // geometric tail e_ad·max(1, q̂/(1 − q̂)) where the series is seen converging (q̂ < 1), else the whole
+                // correction a₁ + e_ad (as the order check books |A_h − A_2h| whole where not asymptotic) -- not the
+                // ratio of two terms that can both stand at their rounding.
+                let fails = if crate::study::yusable() {
+                    let booked = if q < 1.0 { e_ad * (q / (1.0 - q)).max(1.0) } else { a1 + e_ad };
+                    booked > share()
+                } else {
+                    q >= 1.0 || e_ad * (q / (1.0 - q)).max(1.0) > share()
+                };
+                if fails {
+                    if why { eprintln!("WHY walk {} window {wi} {:?}: a1 {a1:.3e} e_ad {e_ad:.3e} q {q:.3e} floor {floor:.3e} share {:.3e}", path.walk, win, share()); }
                     return Some(Some(wi));
                 }
             }
         }
         let t_of = |c: &Check| path.nodes[c.node].0;
         if s.checks.iter().any(|c| inside(t_of(c), win) && !(c.ratio < 1.0)) {
+            if why { eprintln!("WHY walk {} window {wi} map ratio {:?}", path.walk, s.checks.iter().filter(|c| inside(t_of(c), win) && !(c.ratio < 1.0)).take(3).map(|c| (t_of(c), c.ratio)).collect::<Vec<_>>()); }
             return Some(Some(wi));
         }
     }
@@ -135,6 +150,7 @@ pub(crate) fn left(paths: &Paths, s: &Scanned) -> Option<Left> {
             (Some(a), Some(b), None) => row_gap(&a, &b),
             _ => 0.0,
         };
+        if std::env::var("ZLC_RP_WHY").is_ok() { eprintln!("WHY left window {wi} {:?}: rows out by {out:.3e} (share {:.3e}, round {round:.3e}), h side {h_side:.3e}", win, share()); }
         return Some(if out <= h_side { Left::H } else { Left::P(wi) });
     }
     None

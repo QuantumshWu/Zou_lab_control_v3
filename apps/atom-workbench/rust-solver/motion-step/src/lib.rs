@@ -13,6 +13,12 @@ mod domain;
 mod jump;
 mod kick;
 mod noise;
+
+/// LIMIT-G round 9 research (ZLC_FASTK): the step's K_f on a node (`noise::fast_part`, the explicit model's fast part
+/// of the force correlation), for the selection's temperature reading -- the same quantity the step adds.
+pub fn study_fast_k(node: &motion_model::Node, blocks: &[Vec<usize>], t: f64, probes: &[motion_core::Mat; 3], doppler: &[f64]) -> Result<[motion_core::Mat; 3], String> {
+    noise::fast_part(node, blocks, t, probes, doppler).map(|(f, _)| f.k.map(|h| h.0))
+}
 mod photon;
 mod picture;
 mod prof;

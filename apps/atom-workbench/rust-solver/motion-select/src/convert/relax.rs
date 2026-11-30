@@ -37,14 +37,21 @@ fn along(bins: &[Bin], walks: &[Walk<'_>], f: &dyn Fn(&Bin) -> f64) -> Vec<(f64,
     // The lattice: the first walk's reading times (every walk read at the same times; held walks only).
     let Some(grid) = walks.iter().map(|w| w.history).max_by_key(|h| h.len()) else { return Vec::new() };
     let mut out = Vec::with_capacity(grid.len());
+    // LIMIT-G round 8: each walk's last reading at or before s by a cursor that only moves forward (the grid is
+    // ascending), not a scan from the walk's start at every s -- the same reading, the same sums in the same order.
+    let mut cursor = vec![0usize; walks.len()];
     for (k, &(s, _, _)) in grid.iter().enumerate() {
         let next = grid.get(k + 1).map_or(s, |x| x.0);
         let (mut sum, mut wsum) = (0.0, 0.0);
-        for w in walks {
+        for (w, c) in walks.iter().zip(cursor.iter_mut()) {
+            while *c < w.history.len() && w.history[*c].0 <= s {
+                *c += 1;
+            }
             if w.lost_at.is_some_and(|l| l <= s) {
                 continue;
             }
-            if let Some(&(_, e, _)) = w.history.iter().take_while(|x| x.0 <= s).last() {
+            if *c > 0 {
+                let e = w.history[*c - 1].1;
                 sum += w.weight * at(bins, e, f);
                 wsum += w.weight;
             }
@@ -54,6 +61,33 @@ fn along(bins: &[Bin], walks: &[Walk<'_>], f: &dyn Fn(&Bin) -> f64) -> Vec<(f64,
     out
 }
 
+/// LIMIT-G round 7: the held walks' weighted share at each reading whose energy `out` marks, on `along`'s lattice.
+fn along_share(walks: &[Walk<'_>], out: &dyn Fn(f64) -> bool) -> Vec<(f64, f64, f64)> {
+    let Some(grid) = walks.iter().map(|w| w.history).max_by_key(|h| h.len()) else { return Vec::new() };
+    let mut res = Vec::with_capacity(grid.len());
+    let mut cursor = vec![0usize; walks.len()];
+    for (k, &(s, _, _)) in grid.iter().enumerate() {
+        let next = grid.get(k + 1).map_or(s, |x| x.0);
+        let (mut sum, mut wsum) = (0.0, 0.0);
+        for (w, c) in walks.iter().zip(cursor.iter_mut()) {
+            while *c < w.history.len() && w.history[*c].0 <= s {
+                *c += 1;
+            }
+            if w.lost_at.is_some_and(|l| l <= s) {
+                continue;
+            }
+            if let Some(&(_, e, _)) = (*c > 0).then(|| &w.history[*c - 1]) {
+                if out(e) {
+                    sum += w.weight;
+                }
+                wsum += w.weight;
+            }
+        }
+        res.push((s, next - s, if wsum > 0.0 { sum / wsum } else { 0.0 }));
+    }
+    res
+}
+
 /// ∫₀ᵗ e^{−α(t−s)}·g(s) ds on the lattice (s, ds, g).
 fn relax(series: &[(f64, f64, f64)], alpha: f64, t: f64) -> f64 {
     series.iter().filter(|x| x.0 < t).map(|&(s, ds, g)| (-alpha * (t - s)).exp() * g * ds.min(t - s)).sum()
@@ -61,15 +95,32 @@ fn relax(series: &[(f64, f64, f64)], alpha: f64, t: f64) -> f64 {
 
 /// Per output the total temperature's first-order δT and the landings' heating errors converted alike (µK), relaxed
 /// at the rates `alpha` (`relaxation`).
-pub(crate) fn temperature(bins: &[Bin], walks: &[Walk<'_>], times: &[f64], alpha: [f64; 3]) -> Vec<(f64, f64)> {
+///
+/// LIMIT-G round 7 (ZLC_UNIFIED, `range` the samples' energies): where a held walk's energy lies outside the samples'
+/// the read holds the end bin (`at`), not known there; that share of the held weight times the bins' largest |δP_a|,
+/// relaxed alike, is booked beside the landings' errors -- the run's-end rule's unsampled term (`end_change`) on the
+/// read itself.
+pub(crate) fn temperature(bins: &[Bin], walks: &[Walk<'_>], times: &[f64], alpha: [f64; 3], range: Option<(f64, f64)>) -> Vec<(f64, f64)> {
     let dp: Vec<Vec<(f64, f64, f64)>> = (0..3).map(|a| along(bins, walks, &|b| b.d_power[a])).collect();
+    let big: [f64; 3] = [0, 1, 2].map(|a| bins.iter().map(|b| b.d_power[a].abs()).fold(0.0, f64::max));
+    let outside = range.map(|(lo, hi)| along_share(walks, &|e| e < lo || e > hi));
     let bound: Vec<Vec<(f64, f64, f64)>> = (0..3).map(|a| along(bins, walks, &|b| b.bound[a])).collect();
+    if crate::study::diag() {
+        let n = times.len();
+        for &k in &[n / 8, n / 4, n / 2, 3 * n / 4, n.saturating_sub(1)] {
+            if let Some(&t) = times.get(k) {
+                let per: Vec<String> = (0..3).map(|a| format!("{:.3e}/{:.3e}", relax(&dp[a], alpha[a], t), relax(&bound[a], alpha[a], t))).collect();
+                let mean_dp: Vec<String> = (0..3).map(|a| { let v: Vec<f64> = dp[a].iter().filter(|x| x.0 < t).map(|x| x.2).collect(); format!("{:.3e}", v.iter().sum::<f64>() / v.len().max(1) as f64) }).collect();
+                eprintln!("DIAGT t {t:.1} alpha {alpha:?} dT/bound per axis {per:?} mean dP per axis {mean_dp:?}");
+            }
+        }
+    }
     times
         .iter()
         .map(|&t| {
             let dt: f64 = (0..3).map(|a| relax(&dp[a], alpha[a], t)).sum::<f64>() / 3.0;
             let bt: f64 = (0..3).map(|a| relax(&bound[a], alpha[a], t).abs()).sum::<f64>() / 3.0;
-            (dt, bt)
+            (dt, bt + outside.as_ref().map_or(0.0, |o| (0..3).map(|a| big[a] * relax(o, alpha[a], t)).sum::<f64>() / 3.0))
         })
         .collect()
 }

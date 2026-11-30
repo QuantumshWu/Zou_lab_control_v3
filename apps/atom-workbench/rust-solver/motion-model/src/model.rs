@@ -296,6 +296,11 @@ impl Model {
             }
             let sups: Vec<f64> = candidates.iter().map(|c| c.1).collect();
             let bound = DropBound::choose(&sups, &per_prefix, readings, duration, ORDER, 1.0);
+            if std::env::var("ZLC_DROPDIAG").is_ok() {
+                let mut y = 0.0;
+                let rows: Vec<String> = candidates.iter().map(|(c, v)| { y += v; format!("{c:?} sup {v:.3e} (Y {y:.3e}, D(T) {:.3e})", 0.5 * (2.0 * y * duration).exp_m1()) }).collect();
+                eprintln!("DROPDIAG n {} T {duration} us: {} candidates: {:?}; chosen prefix {:?} y {:.3e}", p.states.len(), candidates.len(), rows, bound.prefix, bound.y);
+            }
             if !bound.prefix.is_empty() {
                 structure = structure.dropping(&candidates, bound);
                 let (r, w) = Rs::of(tweezer.clone(), &structure, &p)?;

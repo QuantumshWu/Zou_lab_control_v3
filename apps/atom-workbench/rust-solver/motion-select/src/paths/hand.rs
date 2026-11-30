@@ -94,6 +94,30 @@ impl Transfer {
     }
 
     /// σ_b = M_P·w of a full coordinate w on a's places (d_a). Work: Σ_rows b_X·b_Y `COMPLEX`, counted.
+    /// LIMIT-G: the transfer block by block, K_X σ_XY K_Y† (a's and b's places the same layout: every block pair's
+    /// b_X × b_Y matrix row by row, pair after pair). Work: two products a pair, counted.
+    pub(crate) fn apply_blocks(&self, w: &[C64]) -> (Vec<C64>, Work) {
+        let nb = self.sizes.len();
+        let mut out = vec![C64::ZERO; w.len()];
+        let mut work = Work::default();
+        for x in 0..nb {
+            for y in 0..nb {
+                let first = self.start[x * nb + y];
+                if first == usize::MAX {
+                    continue;
+                }
+                let (bx, by) = (self.sizes[x], self.sizes[y]);
+                let sigma = Mat { rows: bx, cols: by, data: w[first..first + bx * by].to_vec() };
+                let (ks, w1) = Mat::mul(&self.k[x], &sigma);
+                let ky_h = Mat { rows: by, cols: by, data: (0..by * by).map(|e| self.k[y][(e % by, e / by)].conj()).collect() };
+                let (r, w2) = Mat::mul(&ks, &ky_h);
+                work += w1 + w2;
+                out[first..first + bx * by].copy_from_slice(&r.data);
+            }
+        }
+        (out, work)
+    }
+
     pub(crate) fn apply(&self, w: &[C64]) -> (Vec<C64>, Work) {
         let nb = self.sizes.len();
         let mut out = Vec::with_capacity(self.rows.len());
@@ -139,6 +163,85 @@ pub(crate) fn full(a: &Site, x: &[C64], z: Option<&Mat>) -> (Vec<C64>, Work) {
 /// T = M_P·[I; Z] = M_{P,P} + M_{P,Q}·Z (s_b × s_a), the value variant's hand-over matrix: M_P made dense once and
 /// one product (M_P itself on a's whole sector). Work: M_P's elements, the product and the sum, counted.
 pub(crate) fn matrix(t: &Transfer, a: &Site, z: Option<&Mat>) -> (Mat, Work) {
+    if std::env::var("ZLC_HANDSPARSE").is_ok() {
+        if let (Kind::Slow(s), Some(z)) = (&a.kind, z) {
+            let fast = sparse(t, a.sector.dimension, s.p(), &s.q, z);
+            if std::env::var("ZLC_HANDCHECK").is_ok() {
+                // LIMIT-G round 8 research: the dense form beside it, element by element.
+                let (m, _) = dense_matrix(t, a, Some(z));
+                let mut most: f64 = 0.0;
+                let mut size: f64 = 0.0;
+                for (x, y) in m.data.iter().zip(&fast.0.data) {
+                    most = most.max((*x - *y).norm_sqr().sqrt());
+                    size = size.max(x.norm_sqr().sqrt());
+                }
+                static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 500 == 0 {
+                    eprintln!("HANDCHECK {}x{}: max |dense - sparse| {most:.3e} of max |T| {size:.3e}", m.rows, m.cols);
+                }
+            }
+            return fast;
+        }
+    }
+    dense_matrix(t, a, z)
+}
+
+/// LIMIT-G round 8 (ZLC_HANDSPARSE): T = M_{P,P} + M_{P,Q}·Z from M_P's own structure -- row (a′, b′) holds only its
+/// block pair's b_X·b_Y elements K_X[a′, i]·conj(K_Y[b′, j]), so a row's product with Z is those elements times their
+/// rows of Z, not a dense s_b × q times q × s_a product over the zeros. What is made: per row its pair's elements,
+/// each a P column's sum or an axpy of Z's row. Work: Σ_rows b_X·b_Y·(1 + s_a·[in Q]) `COMPLEX`, counted.
+fn sparse(t: &Transfer, d: usize, p: &[usize], q: &[usize], z: &Mat) -> (Mat, Work) {
+    // Each of a's places: its column in P, or its row of Z.
+    const NONE: usize = usize::MAX;
+    let mut in_p = vec![NONE; d];
+    let mut in_q = vec![NONE; d];
+    for (j, &place) in p.iter().enumerate() {
+        in_p[place] = j;
+    }
+    for (j, &place) in q.iter().enumerate() {
+        in_q[place] = j;
+    }
+    let sa = p.len();
+    let nb = t.sizes.len();
+    let mut out = Mat::zeros(t.rows.len(), sa);
+    let mut prod = vec![C64::ZERO; sa];
+    let mut count = 0usize;
+    for (r, &(ra, rb)) in t.rows.iter().enumerate() {
+        let (x, y) = (t.block_of[ra], t.block_of[rb]);
+        let first = t.start[x * nb + y];
+        if first == usize::MAX {
+            continue;
+        }
+        let (la, lb) = (t.local[ra], t.local[rb]);
+        let (kx, ky) = (&t.k[x], &t.k[y]);
+        let by = t.sizes[y];
+        prod.iter_mut().for_each(|v| *v = C64::ZERO);
+        let row = &mut out.data[r * sa..(r + 1) * sa];
+        for i in 0..t.sizes[x] {
+            let ki = kx[(la, i)];
+            for jj in 0..by {
+                let place = first + i * by + jj;
+                let m = ki * ky[(lb, jj)].conj();
+                if in_q[place] != NONE {
+                    let zr = &z.data[in_q[place] * sa..(in_q[place] + 1) * sa];
+                    for (o, &zv) in prod.iter_mut().zip(zr) {
+                        *o = o.mul_add(m, zv);
+                    }
+                    count += sa;
+                } else if in_p[place] != NONE {
+                    row[in_p[place]] += m;
+                }
+                count += 1;
+            }
+        }
+        for (o, v) in row.iter_mut().zip(&prod) {
+            *o += *v;
+        }
+    }
+    (out, Work(COMPLEX * count as f64))
+}
+
+fn dense_matrix(t: &Transfer, a: &Site, z: Option<&Mat>) -> (Mat, Work) {
     let (mp, mut work) = t.dense(a.sector.dimension);
     let (Kind::Slow(s), Some(z)) = (&a.kind, z) else { return (mp, work) };
     let columns = |of: &[usize]| -> Mat {

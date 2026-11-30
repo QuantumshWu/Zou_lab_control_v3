@@ -54,7 +54,7 @@ mod draft;
 pub(crate) mod fold_plan;
 mod legs;
 mod plan;
-mod point;
+pub(crate) mod point;
 mod reference;
 mod slots;
 pub(crate) mod spectra;

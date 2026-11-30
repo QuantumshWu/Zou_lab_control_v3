@@ -222,8 +222,22 @@ fn stage(k: usize, clock: &mut std::time::Instant, work: Work, last: &mut f64) {
     *clock = now;
     *last = work.0;
 }
+/// LIMIT-G round 9 research (ZLC_POINTSTAGES): the point fold's stages, summed over every thread.
+pub static STAGES_ALL: std::sync::Mutex<[(f64, f64, u64); 24]> = std::sync::Mutex::new([(0.0, 0.0, 0); 24]);
 #[cfg(not(test))]
-fn stage(_: usize, _: &mut std::time::Instant, _: Work, _: &mut f64) {}
+fn stage(k: usize, clock: &mut std::time::Instant, work: Work, last: &mut f64) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("ZLC_POINTSTAGES").is_ok()) {
+        return;
+    }
+    let now = std::time::Instant::now();
+    let mut s = STAGES_ALL.lock().unwrap();
+    s[k].0 += (now - *clock).as_secs_f64();
+    s[k].1 += work.0 - *last;
+    s[k].2 += 1;
+    *clock = now;
+    *last = work.0;
+}
 
 /// The point fold into `node` (§7.2). Precondition: `node` started on this model's layout, its slots the plan's beats.
 /// Guarantee: every cell the plan's formula at the point, up to rounding and the booked span (`dropped`). Work: counted

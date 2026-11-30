@@ -96,13 +96,33 @@ pub(crate) fn draw(
         (true, true) => (0, 0),
     };
     let (n_held, n_lost) = (n_held.min(held.len()), n_lost.min(lost.len()));
+    // LIMIT-G round 6 (ZLC_TSAMP=prefix): every scout run's history (t, loss energy, velocity), for the offline readings.
+    if let Ok(prefix) = std::env::var("ZLC_TSAMP") {
+        use std::io::Write;
+        let depths = model.depths();
+        let hm = model.scene().hbar_over_mass();
+        if let Ok(mut f) = std::fs::File::create(format!("{prefix}_hist.tsv")) {
+            let _ = writeln!(f, "walk	group	lost_at	t	E	vx	vy	vz	rx	ry	rz");
+            for (traj, outcome) in runs {
+                let la = lost_at(outcome).unwrap_or(-1.0);
+                for r in outcome.readings.iter().filter(|r| r.held) {
+                    let (loss, _) = model.scene().loss_energy(&depths, &r.r, &r.kappa, &ground(&r.rows));
+                    let _ = writeln!(f, "{}	{}	{}	{}	{:e}	{:e}	{:e}	{:e}	{:e}	{:e}	{:e}", traj.start.trajectory, traj.start.trajectory as usize / GROUP, la, r.t, loss.energy, hm * r.kappa[0], hm * r.kappa[1], hm * r.kappa[2], r.r[0], r.r[1], r.r[2]);
+                }
+            }
+        }
+    }
     let mut set = PathSet::default();
     for (stratum, take, lost_stratum) in [(&held, n_held, false), (&lost, n_lost, true)] {
         if take == 0 {
             continue;
         }
         let share = stratum.len() as f64 / total;
-        for &i in stratum.iter().take(take) {
+        // LIMIT-G round 4 (ZLC_PATHS_SKIP=k): the paths from the stratum's (k+1)-th walk on, for a selection split by walks.
+        let skip: usize = std::env::var("ZLC_PATHS_SKIP").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        // LIMIT-G round 7 research (ZLC_SKIP_WALKS=a,b): walks the reference's walk refuses left out of a split run.
+        let bad: Vec<u64> = std::env::var("ZLC_SKIP_WALKS").ok().map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_default();
+        for &i in stratum.iter().filter(|&&i| !bad.contains(&(runs[i].0.start.trajectory as u64))).skip(skip).take(take) {
             if let Some(p) = path(&runs[i], model, walks, share / take as f64, lost_stratum, None, length)? {
                 set.paths.push(p);
             }
@@ -111,6 +131,45 @@ pub(crate) fn draw(
     let mut paths = Paths { set, spacing: spacing(runs), length, windows: Vec::new(), window_ids: Vec::new(), run, late: None, substeps: 1, step, memory };
     windows(&mut paths, anchor, memory);
     Ok(paths)
+}
+
+/// LIMIT-G round 6 research: every run's held readings as (t, loss energy, velocity), as a path's history.
+pub(crate) fn histories(runs: &[(Trajectory, Outcome)], model: &Model) -> Vec<Vec<(f64, f64, Vec3)>> {
+    let depths = model.depths();
+    let hm = model.scene().hbar_over_mass();
+    runs.iter()
+        .map(|(_, o)| {
+            o.readings
+                .iter()
+                .filter(|r| r.held)
+                .map(|r| {
+                    let (loss, _) = model.scene().loss_energy(&depths, &r.r, &r.kappa, &ground(&r.rows));
+                    (r.t, loss.energy, [hm * r.kappa[0], hm * r.kappa[1], hm * r.kappa[2]])
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// LIMIT-G round 11 (ZLC_TRESP): the scout ensemble for the temperature's response -- every run's every reading (t,
+/// held, loss energy, r, v), its group.
+pub(crate) fn ensemble(runs: &[(Trajectory, Outcome)], model: &Model) -> crate::convert::response::Ensemble {
+    let depths = model.depths();
+    let hm = model.scene().hbar_over_mass();
+    let walks = runs
+        .iter()
+        .map(|(_, o)| {
+            o.readings
+                .iter()
+                .map(|r| {
+                    let e = if r.held { model.scene().loss_energy(&depths, &r.r, &r.kappa, &ground(&r.rows)).0.energy } else { 0.0 };
+                    (r.t, r.held, e, r.r, [hm * r.kappa[0], hm * r.kappa[1], hm * r.kappa[2]])
+                })
+                .collect()
+        })
+        .collect();
+    let groups = runs.iter().map(|(t, _)| t.start.trajectory as usize / GROUP).collect();
+    crate::convert::response::Ensemble { walks, groups, hm_kt: hm * motion_core::units::KT_PER_UK }
 }
 
 /// The paths with their walks' run's-end segments [T − L, T] beside the start segments where T > 2L (spec §9.1): one
@@ -161,6 +220,14 @@ fn path(run: &(Trajectory, Outcome), model: &Model, walks: &dyn Walks, weight: f
         Some(f) => (f, f + length),
     };
     let mut nodes: Vec<(f64, Vec3, Vec3)> = outcome.readings.iter().filter(|r| r.held && r.t >= lo && r.t <= hi).map(|r| (r.t, r.r, r.kappa)).collect();
+    if std::env::var("ZLC_FLOQPATH").is_ok() || std::env::var("ZLC_FLOQNODE").is_ok() {
+        let mut g = crate::study_floq::READINGS.lock().unwrap();
+        if g.is_none() {
+            let all: Vec<(f64, Vec3, Vec3)> = outcome.readings.iter().take_while(|r| r.held).map(|r| (r.t, r.r, r.kappa)).collect();
+            eprintln!("FLOQPATH readings: walk {}, {} held readings, t {:.3}..{:.3} us", traj.start.trajectory, all.len(), all.first().map_or(0.0, |x| x.0), all.last().map_or(0.0, |x| x.0));
+            *g = Some((all, hm));
+        }
+    }
     // The run's end starts at T − L itself, its state the walk's replay there (spec §9.1, §10).
     let start = match from {
         None => match nodes.first() {
@@ -168,6 +235,10 @@ fn path(run: &(Trajectory, Outcome), model: &Model, walks: &dyn Walks, weight: f
             None => return Ok(None),
         },
         Some(f) => {
+            // LIMIT-G round 7 research: a walk lost before T − L has no run's end (its replay there is refused).
+            if nodes.is_empty() {
+                return Ok(None);
+            }
             let s = walks.state_at(run, f)?;
             if !s.held || nodes.is_empty() {
                 return Ok(None);
@@ -213,6 +284,39 @@ pub(crate) fn at_spacing(paths: &Paths, runs: &[(Trajectory, Outcome)], walks: &
         let cut = ended.filter(|&e| e < to);
         let mut nodes = Vec::new();
         let mut k = 0usize;
+        // LIMIT-G round 6 (ZLC_BATCHREPLAY): the lattice's times first, their states by one replay a checkpoint's stretch.
+        if std::env::var("ZLC_BATCHREPLAY").is_ok() {
+            let mut times = Vec::new();
+            loop {
+                let t = p.start + h * k as f64;
+                if cut.is_some_and(|e| t >= e) {
+                    break;
+                }
+                let last = cut.is_none() && t >= to - motion_core::units::rounding(4) * to.abs().max(1.0);
+                times.push(if last { to } else { t });
+                if last {
+                    break;
+                }
+                k += 1;
+            }
+            let states = walks.states_at(run, &times)?;
+            if std::env::var("ZLC_NODECHECK").is_ok() {
+                let mut bad = 0;
+                for (s, &t) in states.iter().zip(&times) {
+                    let o = walks.state_at(run, t)?;
+                    if o.t != s.t || o.r != s.r || o.kappa != s.kappa || o.ground != s.ground { bad += 1; }
+                }
+                eprintln!("NODECHECK path walk {} late {}: {} nodes, {} differ", p.walk, p.late, times.len(), bad);
+            }
+            for s in states {
+                if !s.held {
+                    break;
+                }
+                nodes.push((s.t, s.r, s.kappa));
+            }
+            p.nodes = nodes;
+            continue;
+        }
         loop {
             let t = p.start + h * k as f64;
             if cut.is_some_and(|e| t >= e) {

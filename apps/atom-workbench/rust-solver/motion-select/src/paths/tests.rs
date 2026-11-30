@@ -488,3 +488,62 @@ fn trace_adjoint(a: &motion_core::Mat, b: &motion_core::Mat, _work: &mut Work) -
     }
     s
 }
+
+/// LIMIT-G: the node's kernels at their sizes on this machine (PGC3D reference: r 64, q 542, s 34, block 24), each
+/// timed alone, warm, the least of 50 rounds: what the fold's, C's and the eigenproblems' arithmetic costs when done
+/// by the crate's own kernels without the node's copies and allocations.
+#[test]
+#[ignore = "LIMIT-G timing"]
+fn limit_g_node_kernels() {
+    use motion_core::{Mat, C64};
+    let fill = |r: usize, c: usize, seed: u64| -> Mat {
+        let mut s = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let mut m = Mat::zeros(r, c);
+        for x in m.data.iter_mut() {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let a = ((s >> 11) as f64) / ((1u64 << 53) as f64) - 0.5;
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let b = ((s >> 11) as f64) / ((1u64 << 53) as f64) - 0.5;
+            *x = C64::new(a, b);
+        }
+        m
+    };
+    let best = |f: &mut dyn FnMut()| -> f64 {
+        let mut b = f64::INFINITY;
+        for _ in 0..50 {
+            let t = std::time::Instant::now();
+            f();
+            b = b.min(t.elapsed().as_secs_f64());
+        }
+        b * 1e3
+    };
+    let (r, q, s, n, g) = (64usize, 542usize, 34usize, 24usize, 8usize);
+    let cf = fill(r, q, 1);
+    let x = fill(q, s, 2);
+    let mut out = Mat::zeros(r, s);
+    let t_cfx = best(&mut || { let _ = Mat::mul_into(&cf, &x, &mut out); });
+    // B_F C_S by the Kronecker form: per slow column U c U† (24×8 · 8×8 · 8×24).
+    let u = fill(n, g, 3);
+    let cs: Vec<Mat> = (0..s).map(|j| fill(g, g, 10 + j as u64)).collect();
+    let uh = Mat { rows: g, cols: n, data: (0..g * n).map(|e| u[(e % n, e / n)].conj()).collect() };
+    let mut t1 = Mat::zeros(n, g);
+    let mut t2 = Mat::zeros(n, n);
+    let t_land = best(&mut || { for c in &cs { let _ = Mat::mul_into(&u, c, &mut t1); let _ = Mat::mul_into(&t1, &uh, &mut t2); } });
+    // C by 19 rank-one Kronecker terms on 64 × 576: Σ_k vec(ℓ_k) vec(ℓ̄_k), ℓ_k 8 × 24.
+    let ls: Vec<Mat> = (0..19).map(|k| fill(g, n, 100 + k as u64)).collect();
+    let mut c = Mat::zeros(g * g, n * n);
+    let t_c = best(&mut || {
+        for v in c.data.iter_mut() { *v = C64::ZERO; }
+        for l in &ls {
+            for i in 0..g { for j in 0..g {
+                let row = &mut c.data[(i * g + j) * n * n..(i * g + j + 1) * n * n];
+                for a in 0..n { let lia = l[(i, a)]; for b in 0..n { row[a * n + b] = row[a * n + b].mul_add(lia, l[(j, b)].conj()); } }
+            } }
+        }
+    });
+    let b24 = fill(n, n, 7);
+    let t_eig24 = best(&mut || { let _ = motion_core::eig(&b24); });
+    let b34 = fill(s, s, 8);
+    let t_eig34 = best(&mut || { let _ = motion_core::eig(&b34); });
+    eprintln!("LIMITG kernels (ms, least of 50): C_F X (64x542x34, {:.2e} cMAC) {t_cfx:.4} -> {:.3} ns/cMAC; B_F C_S by Kronecker (34 x (24x8x8 + 24x8x24)) {t_land:.4}; C by 19 Kronecker terms (19 x 64 x 576 = {:.2e} cMAC) {t_c:.4}; eig 24x24 {t_eig24:.4}; eig 34x34 {t_eig34:.4}", (r * q * s) as f64, t_cfx * 1e6 / (r * q * s) as f64, (19 * 64 * 576) as f64);
+}

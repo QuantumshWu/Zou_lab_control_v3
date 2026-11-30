@@ -111,7 +111,12 @@ pub(crate) fn ladder_by(length: f64, prior: f64, inside: &dyn Fn(f64) -> bool, o
 
 /// The scout's trajectory numbers: the first trajectory of each of the first `SCOUT_GROUPS` groups.
 pub(crate) fn scout_numbers() -> Vec<u64> {
-    (0..SCOUT_GROUPS).map(|g| (g * GROUP) as u64).collect()
+    (0..scout_groups()).map(|g| (g * GROUP) as u64).collect()
+}
+
+/// LIMIT-G round 5 research (ZLC_SCOUT_GROUPS): the scout's group count, `SCOUT_GROUPS` by default.
+pub(crate) fn scout_groups() -> usize {
+    std::env::var("ZLC_SCOUT_GROUPS").ok().and_then(|v| v.parse().ok()).unwrap_or(SCOUT_GROUPS)
 }
 
 /// The top-up's numbers after `done` top-ups, the next `n` (spec intro): the scout's groups completed first, then
@@ -120,10 +125,10 @@ pub(crate) fn top_up_numbers(done: usize, n: usize) -> Vec<u64> {
     let per = GROUP - 1;
     (done..done + n)
         .map(|i| {
-            if i < SCOUT_GROUPS * per {
+            if i < scout_groups() * per {
                 ((i / per) * GROUP + 1 + i % per) as u64
             } else {
-                (SCOUT_GROUPS * GROUP + (i - SCOUT_GROUPS * per)) as u64
+                (scout_groups() * GROUP + (i - scout_groups() * per)) as u64
             }
         })
         .collect()
@@ -173,6 +178,14 @@ pub(crate) fn scout(runner: &Runner, model: &Model, ladder: &Ladder, outbox: &mu
     let (companions, w) = runner.run(model, &numbers, 2.0 * tau, Ask { points: &candidates, states: false });
     work += w;
     let companions: Vec<Outcome> = companions.into_iter().map(|(_, o)| o).collect();
+    if std::env::var("ZLC_DIAG").is_ok() {
+        for (t, o) in &runs {
+            eprintln!("DIAGSCOUT trajectory {} fate {:?} readings {} steps-work {:.3e}", t.start.trajectory, o.fate, o.readings.len(), o.work.0);
+        }
+        for o in &companions {
+            eprintln!("DIAGSCOUT companion fate {:?}", o.fate);
+        }
+    }
     let paired: Vec<(Trajectory, Outcome)> = runs.iter().map(|(t, _)| t.clone()).zip(companions.iter().cloned()).collect();
     let (read, _) = pair(runner.setup.hbar_over_mass, runner.schedule, &candidates, &runs, &paired, None);
     work += read.work;
