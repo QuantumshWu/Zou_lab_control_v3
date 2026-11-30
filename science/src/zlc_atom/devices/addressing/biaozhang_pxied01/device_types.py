@@ -61,7 +61,13 @@ def _discover(excluded: frozenset[str] = frozenset()) -> tuple[tuple[dict[str, A
     found = tuple(discovered(f"addressing_bus{card_bus(card)}",
                              BIAOZHANG_PXIED01_SCHEMA.project_values({"dll_path": path, "card_id": card_id_text(card)}))
                   for card in free)
-    return found, ((f"passed over {_named(bound)}: bound",) if bound else ())
+    notes = (f"passed over {_named(bound)}: bound",) if bound else ()
+    if len(free) > 1:
+        # Card_Find answers every Biaozhang PXIe card behind the transfer card, whatever its firmware.
+        notes += (f"Card_Find lists {len(free)} Biaozhang PXIe cards ({_named(free)}); the DLL cannot tell an addressing "
+                  "card from the chassis' other Biaozhang cards (rearrangement, counter): add only the one that drives "
+                  "the waveguide AOD",)
+    return found, notes
 
 
 def _resolve(values: Mapping[str, Any], excluded: frozenset[str]) -> dict[str, Any]:

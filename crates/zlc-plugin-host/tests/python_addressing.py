@@ -462,6 +462,30 @@ class RealCard(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '3 entries'):
             library.ra_param_set(0x170000, 1, 5, 1, 3, (0, 1), (7, 8), (0, 1))
 
+    def test_two_cards_never_enter_the_dll_at_once(self):
+        # Two cards opened together in one process: the second Card_Find answered -2 (2026-11-30).
+        import threading
+        import time
+        from zlc_atom.devices.addressing.biaozhang_pxied01.driver import OneAtATime
+
+        inside, overlaps = [0], []
+
+        class Dll:
+            def Card_Open(self, card):
+                inside[0] += 1
+                overlaps.append(inside[0])
+                time.sleep(0.01)
+                inside[0] -= 1
+                return 0
+
+        dll = OneAtATime(Dll())
+        threads = [threading.Thread(target=dll.Card_Open, args=(card,)) for card in (0x130000, 0x1A0000, 0x170000)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(overlaps, [1, 1, 1])
+
     def test_the_signatures_are_the_vendor_programs_declarations(self):
         from zlc_atom.devices.addressing.biaozhang_pxied01.driver import _SIGNATURES
 

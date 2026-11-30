@@ -24,6 +24,7 @@ tables were read).
 from __future__ import annotations
 
 import ctypes
+import threading
 from pathlib import Path
 from typing import Sequence
 
@@ -84,6 +85,30 @@ def file_version(path: str | Path) -> str:
     return f"{high >> 16}.{high & 0xFFFF}.{low >> 16}.{low & 0xFFFF}"
 
 
+#: One call into pxie.dll at a time in this process, whichever card it is for.  The DLL keeps
+#: one WinDriver session for every card it serves, and is not safe to enter from two threads:
+#: on 2026-11-30 the lab's two cards (bus 19 and 26) opened at once in one plugin process and
+#: the second open's Card_Find answered -2 (library initialisation failed), where the same
+#: two opened one after the other earlier that day.
+DLL_LOCK = threading.RLock()
+
+
+class OneAtATime:
+    """A loaded DLL whose every call holds :data:`DLL_LOCK` for the call's duration."""
+
+    def __init__(self, dll: object) -> None:
+        self._dll = dll
+
+    def __getattr__(self, name: str):
+        function = getattr(self._dll, name)
+
+        def call(*args):
+            with DLL_LOCK:
+                return function(*args)
+
+        return call
+
+
 class PxieLibrary:
     """The DLL's exports as :class:`~zlc_atom.devices.addressing.backend.PxieBackend` methods."""
 
@@ -110,6 +135,7 @@ class PxieLibrary:
         for name, (result, arguments) in _SIGNATURES.items():
             function = getattr(self._dll, name)
             function.restype, function.argtypes = result, arguments
+        self._dll = OneAtATime(self._dll)
         self.path = dll
         version = file_version(dll)
         self.description = f"pxie.dll (addressing build{', ' + version if version else ''}) at {dll}"
