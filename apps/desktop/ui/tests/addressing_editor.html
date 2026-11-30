@@ -219,12 +219,17 @@ try {
    equal(t.$('.header > button:last-child').textContent,'Card 0x130000 · 41.3 °C','card button');
    t.$('.header > button:last-child').click();await frame();
    const popup=document.querySelector('.popup:popover-open');
-   equal([...popup.querySelectorAll('.readout-edit')].map(r=>r.textContent),['PCIROOT(0)#PCI(1C04)#PCI(0000)#PCI(0800)#PCI(0000)','0x130000','19','Yes','internal · 125 MHz','2x64','41.3 °C'],'facts');
+   equal([...popup.querySelectorAll('.readout-edit')].map(r=>r.textContent),['0x130000','19','Yes','internal · 125 MHz','2x64','41.3 °C'],'facts');
+   // The location in full (it names the card), a line break offered after each '#', never elided.
+   const where=popup.querySelector('.readout-text');
+   equal(where.textContent,'PCIROOT(0)#PCI(1C04)#PCI(0000)#PCI(0800)#PCI(0000)','location');
+   equal(where.querySelectorAll('wbr').length,4,'breaks after #');
+   assert(where.getBoundingClientRect().right<=popup.getBoundingClientRect().right+0.5,'location inside the popup');
    equal(popup.querySelectorAll('.addr-check').length,2,'checks');
    t.button('Refresh',popup).click();equal(t.sent('refresh').length,1,'refresh');
    // A card answering 0 K (the lab's cards: -273.15 °C) has no reading: Python sends null.
    t.notify(state({board:{...state().board,temperature_c:null}}));await frame();
-   equal([...popup.querySelectorAll('.readout-edit')].map(r=>r.textContent)[6],'no reading','no reading');
+   equal([...popup.querySelectorAll('.readout-edit')].map(r=>r.textContent)[5],'no reading','no reading');
    equal(t.$('.header > button:last-child').textContent,'Card 0x130000','card button without a reading');
    t.notify(state());await frame();
  });

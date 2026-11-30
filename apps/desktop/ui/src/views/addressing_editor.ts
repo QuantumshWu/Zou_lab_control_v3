@@ -12,7 +12,7 @@
 // its `addressing_editor` notice); this page draws what the notice states and
 // sends what the operator does -- it compiles and checks nothing.
 import {
-  CheckCombo, ComboBox, GroupBox, LaneView, Menu, PathEdit, TableView, Popup, Readout, Segmented, StatusStrip, TabWidget, command, element, form, frame,
+  CheckCombo, ComboBox, GroupBox, LaneView, Menu, PathEdit, TableView, Popup, Readout, readoutText, Segmented, StatusStrip, TabWidget, command, element, form, frame,
   prompt, row, ruledList, setElided, setState, setText, setTitle, spinBox, statusDot, summary, switchButton, setChecked, timeText,
   type Lane, type SpinBox, type StatusWord, type Value, type Command as Button,
 } from "../fluent/index.js";
@@ -117,6 +117,8 @@ class AddressingEditorWindow implements View {
   private boardButton: Button = command("Card", () => this.boardPopup.toggle(), { title: "The card: its bus, clock, tone mode, temperature and what is to confirm on hardware" });
   private boardPopup: Popup;
   private boardValues = new Map<string, Readout>();
+  /** The card's location in full (it names the card): wrapping, a line break offered after each `#` of the path. */
+  private locationText = readoutText();
   private checks = ruledList("addr-checks");
   private checksTitle = element("div", "section-title");
   private tabs = new TabWidget();
@@ -307,7 +309,8 @@ class AddressingEditorWindow implements View {
 
   private boardForm(): HTMLElement {
     const body = form("addr-board-form");
-    for (const [key, label] of [["location", "Location"], ["card", "Card ID (this open)"], ["bus", "PCI bus (this open)"], ["opened", "Opened"], ["clock", "Reference clock"], ["mode", "Tone mode"], ["temperature", "Temperature"]] as const) {
+    body.append(row("Location", this.locationText));
+    for (const [key, label] of [["card", "Card ID (this open)"], ["bus", "PCI bus (this open)"], ["opened", "Opened"], ["clock", "Reference clock"], ["mode", "Tone mode"], ["temperature", "Temperature"]] as const) {
       const value = new Readout("", true);
       this.boardValues.set(key, value);
       body.append(row(label, value.root));
@@ -711,7 +714,12 @@ class AddressingEditorWindow implements View {
   private showBoard(state: EditorState): void {
     const board = state.board;
     const value = (key: string, text: string): void => { const readout = this.boardValues.get(key); if (readout) readout.text = text; };
-    value("location", board.location);
+    if (this.locationText.title !== board.location) {
+      this.locationText.title = board.location;
+      // Each hop of the path with "#" kept on it, and a line break offered after it (no character is added).
+      this.locationText.replaceChildren(...board.location.split("#").flatMap((hop, index, hops) =>
+        index < hops.length - 1 ? [document.createTextNode(`${hop}#`), document.createElement("wbr")] : [document.createTextNode(hop)]));
+    }
     value("card", board.card_id);
     value("bus", String(board.bus));
     value("opened", board.opened ? "Yes" : "No");
