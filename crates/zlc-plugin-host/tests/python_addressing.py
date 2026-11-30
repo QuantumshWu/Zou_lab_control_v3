@@ -264,6 +264,15 @@ class Editor(unittest.TestCase):
         self.assertEqual(self.notices[0][0], NOTICE)
         self.assertIn('catalog', self.notices[0][1])
 
+    def test_every_notice_carries_the_catalog(self):
+        command('set_timing', self.card, awg=0, segment_ticks=5)
+        command('fill_frequencies', self.card, awg=1, start_hz=70_000_000, spacing_hz=1, first=0, count=2)
+        self.card.make_safe('addressing')
+        self.assertEqual(len(self.notices), 3, "open and two edits; All off of a card already off changes nothing")
+        for name, value in self.notices:
+            self.assertEqual((name, set(value)), (NOTICE, {'state', 'catalog'}))
+            self.assertEqual(value['catalog'], self.notices[0][1]['catalog'])
+
     def test_import_write_and_export_the_lab_table(self):
         source = self.file('hardware_config_10.csv', TABLE.read_bytes())
         state = command('import_csv', self.card, awg=0, path=source, segment_ns=1000)
@@ -345,6 +354,25 @@ class Editor(unittest.TestCase):
         self.assertEqual(state['status_word'], 'warning')
         state = command('import_shape', self.card, path=self.file('pulse.txt', b'0.5\n1\n'), sample_ns=8, name='hardware_config_10.csv#5')
         self.assertEqual(state['shapes'][-1]['name'], 'hardware_config_10.csv#5 (3)')
+
+    def test_a_shape_is_the_same_by_its_content_whatever_it_is_called(self):
+        source = self.file('hardware_config_10.csv', TABLE.read_bytes())
+        command('import_csv', self.card, awg=0, path=source, segment_ns=1000)
+        command('import_csv', self.card, awg=1, path=source, segment_ns=500)
+        # Imported again at either duration: every shape is one already here (under its "(2)" name too).
+        for awg, segment_ns in ((1, 500), (0, 1000), (1, 500)):
+            state = command('import_csv', self.card, awg=awg, path=source, segment_ns=segment_ns)
+            self.assertEqual(len(state['shapes']), 12)
+        self.assertEqual(state['awgs'][1]['program'][0]['shape'], 'hardware_config_10.csv#5 (2)')
+        self.assertTrue(all(awg['compiled']['ok'] for awg in state['awgs']))
+        pulse = self.file('pulse.txt', b'0.5\n1\n')
+        state = command('import_shape', self.card, path=pulse, sample_ns=8, name='pi')
+        state = command('import_shape', self.card, path=self.file('again.txt', b'0.5\n1\n'), sample_ns=8, name='other')
+        self.assertEqual([shape['name'] for shape in state['shapes']].count('pi'), 1)
+        self.assertNotIn('other', [shape['name'] for shape in state['shapes']])
+        self.assertIn("already here: that one is used", state['status'])
+        state = command('import_shape', self.card, path=pulse, sample_ns=4, name='pi')
+        self.assertIn('pi (2)', [shape['name'] for shape in state['shapes']], 'other spacing: other content')
 
     def test_shape_files(self):
         self.assertEqual(parse_shape_text(b'0\n2\n4\n'), ((0.0, 0.5, 1.0), None, 4.0))

@@ -7,7 +7,7 @@ Revert and Refresh.  The window (``addressing-editor``) and an MCP client are tw
 clients of the same ``editor_*`` commands; neither holds a rule of the editor's.
 
 Whenever the draft or the card changes the editor sends one ``device.notice`` named
-``addressing_editor`` with the whole state (the first one with the catalog).  The state
+``addressing_editor`` with the whole state and the catalog (every notice is complete).  The state
 carries each output's compiled summary and where its gates land (``lanes``) and every
 shape's samples; the per-segment arrays are never sent: the window draws gates from
 lanes and shapes.  The contract is SPEC §4.2 of the addressing work
@@ -116,7 +116,6 @@ class AddressingEditor:
         self._notify: Callable[[str, Any], bool] | None = None
         self._status, self._error = ("", "idle"), None
         self._told_state: dict[str, Any] | None = None
-        self._catalog_told = False
         #: Per output: what an import did not take from a row as written (tone -> why), until the next import or Revert.
         self._notes: tuple[dict[int, str], dict[int, str]] = ({}, {})
         self._compiled: tuple[CardConfig, tuple[CompiledAwg, CompiledAwg]] | None = None
@@ -177,21 +176,19 @@ class AddressingEditor:
 
     # --------------------------------------------------------------- telling
     def tell(self, *, everything: bool = False) -> None:
-        """One notice with the state (and the catalog the first time), when it changed."""
+        """One notice with the state and the catalog, when the state changed (``everything``: even if not).
+
+        Every notice carries the (small) catalog: the desktop keeps only a device's last notice, so a window
+        must be able to start from any one of them, whatever came before (SPEC §4.2)."""
 
         with self._lock:
             if not self.is_open or self._notify is None:
                 return
-            if everything:
-                self._catalog_told, self._told_state = False, None
             state = self.state()
-            if state == self._told_state and self._catalog_told:
+            if state == self._told_state and not everything:
                 return
-            value: dict[str, Any] = {"state": state}
-            if not self._catalog_told:
-                value["catalog"] = self.catalog()
-            if self._notify(NOTICE, value):
-                self._told_state, self._catalog_told = state, True
+            if self._notify(NOTICE, {"state": state, "catalog": self.catalog()}):
+                self._told_state = state
             elif not getattr(self._notify, "alive", True):
                 self.close()
 
@@ -224,7 +221,7 @@ class AddressingEditor:
     def close(self) -> None:
         with self._lock:
             self.is_open, self._notify = False, None
-            self._told_state, self._catalog_told = None, False
+            self._told_state = None
 
     # ---------------------------------------------------------------- edits
     def _set(self, config: AwgConfig) -> None:
@@ -318,16 +315,19 @@ class AddressingEditor:
 
     # --------------------------------------------------------------- shapes
     def _adopt(self, shape: Shape) -> tuple[str, str]:
-        """``shape`` into the library without touching a shape already there (SPEC §7.5): one of the same name and
-        the same content is used as it is; one of the same name and other content keeps it, and this one takes the
-        first free name ``name (2)``, ``name (3)``, ...  Answers the name it goes by and what was done ("" if plain)."""
+        """``shape`` into the library without touching a shape already there (SPEC §7.5).  A shape is the same by its
+        content -- samples, phases and spacing -- whatever it is called: one already there is used as it is.  Only
+        other content is added, under its own name, or the first free ``name (2)``, ``name (3)``, ... when that is
+        taken.  Answers the name it goes by and what was done ("" if plain)."""
 
-        held = self.draft.shape(shape.name)
-        if held is None:
+        content = (shape.samples_amplitude, shape.samples_phase, shape.sample_ns)
+        same = next((held for held in self.draft.shapes
+                     if (held.samples_amplitude, held.samples_phase, held.sample_ns) == content), None)
+        if same is not None:
+            return same.name, "reused"
+        if self.draft.shape(shape.name) is None:
             self.draft = replace(self.draft, shapes=self.draft.shapes + (shape,))
             return shape.name, ""
-        if (held.samples_amplitude, held.samples_phase, held.sample_ns) == (shape.samples_amplitude, shape.samples_phase, shape.sample_ns):
-            return held.name, "reused"
         number = 2
         while self.draft.shape(f"{shape.name} ({number})") is not None:
             number += 1
