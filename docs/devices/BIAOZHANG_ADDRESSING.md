@@ -11,7 +11,6 @@
 | 设备族（共用逻辑：配置、编译、厂家 CSV、卡、编辑器命令、契约、保存） | `science/src/zlc_atom/devices/addressing/` |
 | 真卡：ctypes 驱动、设备类型 `addressing.biaozhang_pxied01`、驱动诊断 | `.../addressing/biaozhang_pxied01/` |
 | 模拟卡：内存假卡（记录每个调用）、设备类型 `addressing.virtual` | `.../devices/simulation/addressing/` |
-| 能力 `addressing.card` | `science/src/zlc_plugin/capabilities.py` → `addressing/contract.py` |
 | 测试 | `crates/zlc-plugin-host/tests/python_addressing.py`（`Saved` 一组需要本地引擎写文件：`ZLC_NATIVE_EXECUTABLE`） |
 
 真卡与模拟卡共用同一份卡与编辑器代码，只换后端（`addressing/backend.py` 的 `PxieBackend`：`pxie.dll` 的导出，名字与 DLL 一致）。
@@ -119,15 +118,16 @@ phase 偏移、与上一组结束的间隔 gap_ns 或与上一行同时开始；
 - Stop all（物理输出 `addressing`）= 全部关断，可并发于正在执行的命令；窗口显示已关断，再「Write to card」恢复。关闭设备不改变输出。
 - 运行记录：设备的 `snapshot()` 每次运行由工作台采集一次，写入运行的 apparatus：配置摘要（digest、每路分量数、程序行数、段数、段时长、
   峰值和、来源表名、形状名）与卡状态（`armed` / `off` / 未重新待触发 / 非保存配置）。不记录逐段数组，不逐发记录。
-- `ensure_armed()`（能力 `addressing.card`）：卡已持有保存配置且该待触发的路都在待触发时不重写，否则重写，并回答是否重写。
-  **v3 目前没有设备侧的“运行开始”挂钩**：设备只在被运行节点调用时得知运行开始，现有节点没有调用它；由协调者决定挂在哪里。
+- 卡只在**打开**和**「Write to card」**时写入并进入等触发；运行开始时设备不做任何事（v3 没有设备侧的运行开始挂钩，这次也不为它新造机制）。
+  **All off / Stop all 之后必须手动「Write to card」才恢复**；窗口 state 的 `safe` 与运行记录的 `state: off` 都会显示这次运行时卡已关断。
+  每发之间的处理（是否需要重新装载）待硬件确认“一发播完后是否需要重新装载”后再统一设计。
 
 ## 8. 需要在硬件上确认的事项
 
-1. 一段序列播完后，不重新写卡能否响应下一次触发（文档没写；v3 在 Trigger once 后标为“未待触发”，`ensure_armed` 会重写）。
+1. 一段序列播完后，不重新写卡能否响应下一次触发（文档没写；v3 在 Trigger once 后标为“未待触发”，要再「Write to card」）。
 2. `ra_run`（Trigger once）是立即播放，还是让该路进入等待 DIO 触发。
 3. `awg_sequency_num_set(N−1)` 是否播放 N 段（文档说“段数”，上位机传 N−1）。
-4. 逐段相位值是“与上一段之差”还是“相位本身”（v3 按差值写；hardware_config.csv 每段都写了与初始相位相同的码值 5396，与“差值”读法不太吻合）。
+4. 逐段相位值是“与上一段之差”还是“相位本身”（v3 按差值写。反面证据：`hardware_config.csv` 第 5 通道每一段的相位都等于它的初始相位 5396，更像绝对相位）。
 5. 初始相位码值的满量程（实验室表最大 14912）。
 6. 1×128 模式下 128 个分量在哪一路输出（说明书称分量模式在厂家上位机中为无效参数）。
 7. 已同步的卡上重复 `Clock_Sync_End` 是否无害；改参考时钟须先 `PC_Reset`（说明书），v3 打开时不做 `PC_Reset`。

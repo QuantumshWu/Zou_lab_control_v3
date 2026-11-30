@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any, Mapping
 
 from zlc_atom.authoring import AuthoringChoice, AuthoringField, AuthoringSchema
-from zlc_atom.devices.addressing.contract import ADDRESSING_OUTPUT
+from zlc_atom.devices.addressing.card import ADDRESSING_OUTPUT
 from zlc_atom.devices.addressing.editor import CONTROL_WINDOW, EDITOR_COMMANDS
 from zlc_atom.devices.addressing.schema import CLOCK_FIELDS, opened_card, validate_card_values
 from zlc_atom.devices.addressing.backend import card_id_text
@@ -33,7 +33,7 @@ DEVICE_TYPES = (
         "addressing.virtual",
         "addressing",
         VIRTUAL_ADDRESSING_SCHEMA,
-        ("addressing.card",),
+        (),
         factory=_factory,
         label="Virtual addressing card",
         description=(

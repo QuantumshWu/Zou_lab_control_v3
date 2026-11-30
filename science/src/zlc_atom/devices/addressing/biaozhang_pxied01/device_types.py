@@ -7,7 +7,7 @@ from typing import Any, Mapping
 from zlc_atom.authoring import AuthoringField, AuthoringSchema
 from zlc_atom.devices import discovered
 from zlc_atom.devices.addressing.backend import card_bus, card_id_text, parse_card_id
-from zlc_atom.devices.addressing.contract import ADDRESSING_OUTPUT
+from zlc_atom.devices.addressing.card import ADDRESSING_OUTPUT
 from zlc_atom.devices.addressing.editor import CONTROL_WINDOW, EDITOR_COMMANDS
 from zlc_atom.devices.addressing.schema import CARD_ID_FIELD, CLOCK_FIELDS, opened_card, validate_card_values
 from zlc_plugin import DeviceType, PhysicalOutput
@@ -103,7 +103,7 @@ DEVICE_TYPES = (
         "addressing.biaozhang_pxied01",
         "addressing",
         BIAOZHANG_PXIED01_SCHEMA,
-        ("addressing.card",),
+        (),
         factory=_factory,
         identity="biaozhang-pxied01:{card_id}",
         resources=("pxie:{card_id}",),

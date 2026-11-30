@@ -41,6 +41,9 @@ from .store import ConfigStore
 
 _LOG = logging.getLogger("zlc_atom.devices.addressing")
 
+#: The physical output Stop all makes safe: both outputs all off (restored only by Write to card).
+ADDRESSING_OUTPUT = "addressing"
+
 #: ``ClockCard_REFCLK_Mode``'s codes (vendor DLL description #9).
 CLOCK_MODES = {"internal": 0, "external": 1}
 #: ``ClockCard_REFCLK_Freq``'s values in MHz (#10): internal is 125 MHz only.
@@ -318,20 +321,6 @@ class AddressingCard:
 
         return list(self._saved_armed)
 
-    def ensure_armed(self) -> dict[str, object]:
-        """The saved configuration on the card, each output with a sequence waiting for its trigger: written again
-        only when the card does not hold it so (switched off, stopped, triggered, or never written)."""
-
-        with self._lock:
-            self._require_open()
-            if self.saved is None:
-                raise RuntimeError(f"addressing card {self.card_text} has no saved configuration: Write to card first")
-            rewritten = not (self.holds_saved() and self.armed == self._expected_armed())
-            if rewritten:
-                self.write(self.saved, keep=False)
-                self._told()
-            return {"rewritten": rewritten, "digest": self.saved.digest()}
-
     def snapshot(self) -> dict[str, object]:
         """The run record's account of this card, read once per run: the saved configuration's identifier and
         summary, and whether the card holds it armed (never the per-segment tables)."""
@@ -382,4 +371,4 @@ class AddressingCard:
         return {"model": self.model, "card": f"{self.card_text} (bus {self.bus})", "driver": self.backend.description}
 
 
-__all__ = ["AddressingCard", "CLOCK_MHZ", "CLOCK_MODES", "HARDWARE_CHECKS"]
+__all__ = ["ADDRESSING_OUTPUT", "AddressingCard", "CLOCK_MHZ", "CLOCK_MODES", "HARDWARE_CHECKS"]

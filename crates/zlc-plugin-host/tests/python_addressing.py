@@ -515,21 +515,6 @@ class Run(unittest.TestCase):
         self.assertEqual([output.name for output in declared.physical_outputs], ['addressing'])
         self.assertIn('make_safe', declared.concurrent)
 
-    def test_a_run_finds_the_saved_configuration_armed_and_rewrites_only_when_it_is_not(self):
-        opened, backend, config = self.armed_card()
-        before = len(backend.calls)
-        self.assertEqual(opened.ensure_armed(), {'rewritten': False, 'digest': config.digest()})
-        self.assertEqual(len(backend.calls), before, 'the same configuration, armed: nothing is written')
-        opened.trigger_once(0)
-        self.assertEqual(opened.ensure_armed()['rewritten'], True)
-        self.assertEqual(opened.armed, [True, False])
-        opened.all_off()
-        self.assertTrue(opened.ensure_armed()['rewritten'])
-        self.assertFalse(opened.safe)
-        empty, _ = card()
-        with self.assertRaisesRegex(RuntimeError, 'no saved configuration'):
-            empty.ensure_armed()
-
     def test_the_run_record_names_the_configuration_once_and_holds_no_tables(self):
         opened, _backend, config = self.armed_card()
         record = opened.snapshot()
@@ -541,14 +526,6 @@ class Run(unittest.TestCase):
         opened.all_off()
         self.assertEqual(opened.snapshot()['state'], 'off')
         self.assertEqual(card()[0].snapshot(), {'card': '0x170000', 'state': 'off'})
-
-    def test_the_capability_is_registered(self):
-        from zlc_plugin.capabilities import contract, members
-        from zlc_atom.devices.addressing.contract import AddressingCardContract
-
-        self.assertIs(contract('addressing.card'), AddressingCardContract)
-        self.assertEqual(set(members('addressing.card')[1]), {'close', 'ensure_armed', 'make_safe', 'snapshot'})
-        self.assertIsInstance(card()[0], AddressingCardContract)
 
 
 if __name__ == '__main__':
