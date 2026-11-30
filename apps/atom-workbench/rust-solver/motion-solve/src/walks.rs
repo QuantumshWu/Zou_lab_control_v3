@@ -117,6 +117,10 @@ impl Walks for Replays<'_> {
         let _g = motion_core::kt::enter(motion_core::kt::PRICE);
         self.sample_price(candidate, k)
     }
+
+    fn sample_cost_many(&mut self, candidates: &[&Model], k: usize) -> Result<Vec<Result<(f64, f64, f64, Work), String>>, String> {
+        self.sample_price_many(candidates, k)
+    }
 }
 
 impl Replays<'_> {
@@ -201,6 +205,72 @@ impl Replays<'_> {
         let mean = xs.iter().sum::<f64>() / m;
         let var = xs.iter().map(|x| (x - mean) * (x - mean)).sum::<f64>() / (m - 1.0).max(1.0);
         Ok((mean, (var / m).sqrt(), refused as f64 / m, work))
+    }
+
+    /// LIMIT-Y3 research (ZLC_Y3PRICE=batch): `sample_price` of several candidates, every candidate's k probes on the
+    /// pool together; per candidate the same picks, probes and sums in the same order (bit-equal to one by one).
+    pub fn sample_price_many(&self, candidates: &[&Model], k: usize) -> Result<Vec<Result<(f64, f64, f64, Work), String>>, String> {
+        use rayon::prelude::*;
+        let tau = self.ladder.rungs[self.ladder.first];
+        if self.cache.get().is_none() {
+            let states = self.runner.walked_states(self.before.unwrap_or(self.model), self.runs)?;
+            let _ = self.cache.set(states);
+        }
+        let states = self.cache.get().expect("set");
+        let dwell: f64 = states.iter().map(|(_, _, w)| w).sum();
+        if !(dwell > 0.0) || states.is_empty() {
+            return Ok(candidates.iter().map(|c| Err(format!("no walked state to price the candidate of {} states at {tau} µs", c.retained().states.len()))).collect());
+        }
+        let k = k.max(2).min(states.len());
+        let mut picks = Vec::with_capacity(k);
+        let (mut acc, mut j) = (0.0, 0usize);
+        for i in 0..k {
+            let at = (i as f64 + 0.5) / k as f64 * dwell;
+            while j + 1 < states.len() && acc + states[j].2 < at {
+                acc += states[j].2;
+                j += 1;
+            }
+            picks.push(j);
+        }
+        let tasks: Vec<(usize, usize)> = (0..candidates.len()).flat_map(|m| picks.iter().map(move |&i| (m, i))).collect();
+        let probes: Vec<Option<Probe>> = tasks
+            .par_iter()
+            .map(|&(m, i)| {
+                let candidate = candidates[m];
+                let own = candidate.retained() == self.model.retained();
+                let (trajectory, state, _) = &states[i];
+                let from = if own { state.clone() } else { onto(candidate, state)? };
+                probe_step(candidate, &from, tau, self.runner.seed, *trajectory, self.runner.lattice, f64::INFINITY).ok()
+            })
+            .collect();
+        Ok(probes
+            .chunks(k)
+            .map(|priced| {
+                let (mut xs, mut refused, mut work) = (Vec::with_capacity(k), 0usize, Work::default());
+                for p in priced {
+                    match p {
+                        Some(Probe::Priced { length, work: counted, jump_power }) if *length > 0.0 => {
+                            xs.push(counted.0 / length + jump_power);
+                            work += *counted;
+                        }
+                        Some(Probe::Priced { work: counted, .. }) => {
+                            work += *counted;
+                            refused += 1;
+                            xs.push(0.0);
+                        }
+                        Some(Probe::OverBudget { spent }) => work += *spent,
+                        None => {
+                            refused += 1;
+                            xs.push(0.0);
+                        }
+                    }
+                }
+                let m = xs.len().max(1) as f64;
+                let mean = xs.iter().sum::<f64>() / m;
+                let var = xs.iter().map(|x| (x - mean) * (x - mean)).sum::<f64>() / (m - 1.0).max(1.0);
+                Ok((mean, (var / m).sqrt(), refused as f64 / m, work))
+            })
+            .collect())
     }
 
     /// The model a run ran on: a scout trajectory's (`scout::scout_numbers`) G before its tables, where there is one;

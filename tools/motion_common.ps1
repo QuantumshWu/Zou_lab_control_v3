@@ -82,18 +82,18 @@ function Enter-ZlcTimingLock([string]$What) {
             Set-Content -LiteralPath $owner -Value "$ZlcMotionLockOwner $What $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')" -Encoding utf8
             return
         } catch {
-            $age = if (Test-Path -LiteralPath $owner) { ((Get-Date) - (Get-Item -LiteralPath $owner).LastWriteTime).TotalMinutes } else { 0 }
+            $age = try { if (Test-Path -LiteralPath $owner) { ((Get-Date) - (Get-Item -LiteralPath $owner -ErrorAction Stop).LastWriteTime).TotalMinutes } else { 0 } } catch { 0 }
             if ($age -gt $ZlcMotionLockStaleMinutes) {
                 Write-Host "timing lock: stale ($([int]$age) min, $(Get-Content -LiteralPath $owner -Raw)) -- removed"
                 Remove-Item -LiteralPath $ZlcMotionTimingLock -Recurse -Force -ErrorAction SilentlyContinue
                 continue
             }
             if (-not $said) {
-                $held = if (Test-Path -LiteralPath $owner) { (Get-Content -LiteralPath $owner -Raw).Trim() } else { '?' }
+                $held = try { (Get-Content -LiteralPath $owner -Raw -ErrorAction Stop).Trim() } catch { '?' }
                 Write-Host "timing lock: held by $held; waiting"
                 $said = $true
             }
-            Start-Sleep -Seconds 10
+            Start-Sleep -Seconds 1
         }
     }
 }

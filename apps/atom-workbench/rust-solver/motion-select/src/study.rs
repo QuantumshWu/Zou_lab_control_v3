@@ -331,3 +331,75 @@ pub(crate) fn yusable() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("ZLC_YUSABLE").is_ok())
 }
+
+/// LIMIT-Y4 research (ZLC_Y4): the unified selection rules, by option (a comma list; `all` every one).
+/// LIMIT-Y5 research: ZLC_Y5 options (comma-separated; "all" = the adopted set).
+pub(crate) fn y5(o: &str) -> bool {
+    static S: OnceLock<String> = OnceLock::new();
+    let s = S.get_or_init(|| std::env::var("ZLC_Y5").unwrap_or_default());
+    s.split(',').any(|x| x == o || (x == "all" && Y5_ALL.contains(&o)))
+}
+/// LIMIT-Y6 research: ZLC_Y6 options (comma-separated): `loss` the loss look by the walks' occupation and the exact
+/// difference (`convert::flux`), `nocoarse` no "too coarse" halving (a research shortcut for scenes too dear to halve).
+pub(crate) fn y6(o: &str) -> bool {
+    static S: OnceLock<String> = OnceLock::new();
+    let s = S.get_or_init(|| std::env::var("ZLC_Y6").unwrap_or_default());
+    s.split(',').any(|x| x == o)
+}
+/// The options ZLC_Y5=all turns on.
+pub(crate) const Y5_ALL: &[&str] = &[];
+
+/// LIMIT-Y5 research: this thread's kernel + user CPU seconds (GetThreadTimes).
+pub(crate) fn thread_cpu() -> f64 {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThread() -> isize;
+        fn GetThreadTimes(h: isize, c: *mut u64, e: *mut u64, k: *mut u64, u: *mut u64) -> i32;
+    }
+    let (mut c, mut e, mut k, mut u) = (0u64, 0u64, 0u64, 0u64);
+    unsafe {
+        GetThreadTimes(GetCurrentThread(), &mut c, &mut e, &mut k, &mut u);
+    }
+    (k + u) as f64 * 1e-7
+}
+
+pub(crate) fn y4(o: &str) -> bool {
+    static S: OnceLock<String> = OnceLock::new();
+    let s = S.get_or_init(|| std::env::var("ZLC_Y4").unwrap_or_default());
+    s.split(',').any(|x| x == o || (x == "all" && o != "order" && o != "xad"))
+}
+
+/// LIMIT-Y4 research (ZLC_Y4=order): a node error from the reads a, b, c at h, 2h, 4h, and whether it is asymptotic.
+/// Off: the registered `order_check` with |a - b|/3 (ratio in [0, 8]) or |a - b| whole. On: the tail by the measured
+/// ratio r = (c - b)/(b - a) -- |a - b|/(min(r, 4) - 1) where 1 < r <= 8 (r = 4 the scheme's order, /3; a ratio below
+/// four, a lower order seen, books more), else |a - b| whole and not asymptotic (no contraction seen: r <= 1 or a sign
+/// change).
+pub(crate) fn node_error(a: f64, b: f64, c: f64) -> (f64, bool) {
+    if !y4("order") {
+        return match motion_stats::order_check(a, b, c) {
+            motion_stats::Order::Asymptotic => (motion_stats::richardson(a - b, 2.0, 2.0).abs(), true),
+            motion_stats::Order::NotAsymptotic => ((a - b).abs(), false),
+        };
+    }
+    let (fine, coarse) = (b - a, c - b);
+    if fine == 0.0 {
+        return (0.0, coarse == 0.0);
+    }
+    let r = coarse / fine;
+    if r > 1.0 && r <= 8.0 {
+        (fine.abs() / (r.min(4.0) - 1.0), true)
+    } else {
+        (fine.abs(), false)
+    }
+}
+
+/// LIMIT-Y4 research (ZLC_Y4=xad): X1's two-level estimate on the rows at the probe's taken level (absolute), booked
+/// into the rows on a frozen walk.
+pub(crate) static PROBE_XAD_ROWS: Mutex<f64> = Mutex::new(0.0);
+
+/// LIMIT-Y4 research (ZLC_Y4=late): where the run's end is not walked, from T - L on, the rows' predicted change per
+/// row (the read's change from the start segment's energies to the run's end's, booked).
+pub(crate) static LATE_ROWS: Mutex<Option<(f64, Vec<f64>)>> = Mutex::new(None);
+
+/// LIMIT-Y4 research: the last `errors` call's other booked parts per look (quantity, output, booked), for the looks' dump.
+pub(crate) static Y4_EXTRA: Mutex<Vec<(motion_stats::Quantity, usize, f64)>> = Mutex::new(Vec::new());

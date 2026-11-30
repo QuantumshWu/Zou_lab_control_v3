@@ -241,6 +241,17 @@ fn measure() {
     let request = Request::from_native(&line).unwrap_or_else(|e| panic!("refused: {e}"));
     let threads = std::thread::available_parallelism().map_or(0, |n| n.get());
     let mut summary = Summary::default();
+    if std::env::var("ZLC_Y4CLUST").is_ok() {
+        // LIMIT-Y4 research: the clusters and the largest cross shares, labelled, then exit.
+        let (cl, mut sh) = motion_atom::Atom::cluster_shares(&request).unwrap();
+        let label = |c: usize| cl[c].states.iter().map(|&s| request.states[s].clone()).collect::<Vec<_>>().join("+");
+        eprintln!("Y4CLUST {} clusters: {}", cl.len(), (0..cl.len()).map(|c| format!("[{}]", label(c))).collect::<Vec<_>>().join(" "));
+        sh.sort_by(|a, b| b.2.total_cmp(&a.2));
+        for (a, b, x) in sh.iter().take(40) {
+            eprintln!("Y4CLUST share {:.4e} {} ~ {}", x, label(*a), label(*b));
+        }
+        return;
+    }
     summary.count("upto", &upto);
     summary.count("threads", threads);
     summary.count("outputs", request.times_us.len());

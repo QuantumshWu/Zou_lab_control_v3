@@ -40,6 +40,7 @@
 //! **Node deviation** (§2.6): the table nodes' ∫x dt converted as `13_node.md` §4, beside A.
 
 mod dual;
+mod flux;
 mod pool;
 mod relax;
 pub(crate) mod response;
@@ -89,9 +90,10 @@ fn with_jackknife<const K: usize>(
 ) -> Vec<[(f64, f64); K]> {
     let g = groups(accounts);
     let group_of = |i: usize| accounts.paths.as_ref().map(|p| p.set.paths[i].group).unwrap_or(0);
+    // research/merge: LIMIT-Y3 (ZLC_Y3PAR) made the same side-by-side jackknife; either switch takes this one path
     // LIMIT-K round 8 (ZLC_K8JACK): the whole set and every group left out are independent conversions -- made side
     // by side on the pool, each the same arithmetic as one by one (bitwise the same).
-    let (all, loo): (Vec<[f64; K]>, Vec<Vec<[f64; K]>>) = if k8_jack() {
+    let (all, loo): (Vec<[f64; K]>, Vec<Vec<[f64; K]>>) = if k8_jack() || std::env::var("ZLC_Y3PAR").is_ok() {
         use rayon::prelude::*;
         let mut outs: Vec<Vec<[f64; K]>> = (0..=if g.len() >= 2 { g.len() } else { 0 })
             .into_par_iter()
@@ -137,16 +139,198 @@ fn lattice(accounts: &Accounts, times: &[f64]) -> f64 {
 /// Guarantee: per output (|δL| + the self-check's |ΔL|/L·|δL|, its jackknife SE), and the signed δL. Work: bins ×
 /// time points × a constant (negligible, not counted).
 pub fn loss(accounts: &Accounts, candidate: usize, times: &[f64]) -> (Vec<(f64, f64)>, Vec<f64>, Work) {
+    let once = |keep: &(dyn Fn(usize) -> bool + Sync)| -> Vec<[f64; 2]> { loss_once(accounts, candidate, times, keep, 1) };
+    if std::env::var("ZLC_Y4LDIAG").is_ok() {
+        // LIMIT-Y4 research: what the loss's delete-a-group reads differ by -- the bins' top and the largest |δL|.
+        let g = groups(accounts);
+        let group_of = |i: usize| accounts.paths.as_ref().map(|p| p.set.paths[i].group).unwrap_or(0);
+        for j in 0..=g.len() {
+            let keep = |i: usize| j == 0 || group_of(i) != g[j - 1];
+            let s = pool::samples(accounts, candidate, &keep);
+            let b = pool::bins(&s);
+            let v = loss_once(accounts, candidate, times, &keep, 1);
+            let (k, x) = v.iter().enumerate().fold((0, 0.0f64), |m, (k, x)| if x[1].abs() > m.1.abs() { (k, x[1]) } else { m });
+            let top: Vec<String> = b.iter().rev().take(3).map(|x| format!("{:.3}(mu {:.2e} D {:.2e} dmu {:.2e} dD {:.2e})", x.energy, x.mu, x.diffusion, x.d_mu, x.d_diffusion)).collect();
+            eprintln!("Y4LDIAG model {candidate} {}: samples {} bins {} escape {:.3} top {:?}; largest dL {:.4e} at {:.1}; at the end {:.4e}", if j == 0 { "all".to_string() } else { format!("without group {}", g[j - 1]) }, s.len(), b.len(), accounts.escape, top, x, times[k], v.last().map_or(0.0, |x| x[1]));
+        }
+    }
+    let out = with_jackknife(accounts, times, &once);
+    if let Ok(prefix) = std::env::var("ZLC_Y6DUMP").map_err(|_| ()).and_then(|p| if candidate <= 2 { Ok(p) } else { Err(()) }) {
+        y6_dump(&prefix, accounts, candidate, times, &out);
+    }
+    (out.iter().map(|v| v[0]).collect(), out.iter().map(|v| v[1].0).collect(), Work::default())
+}
+
+/// LIMIT-Y6 research (ZLC_Y6DUMP=prefix): the loss conversion's inputs and outputs, one file a call.
+fn y6_dump(prefix: &str, accounts: &Accounts, candidate: usize, times: &[f64], out: &[[(f64, f64); 2]]) {
+    use std::fmt::Write as _;
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let Some(paths) = accounts.paths.as_ref() else { return };
+    let mut s = String::new();
+    let _ = writeln!(s, "H	{}	{:.17e}	{:.17e}	{:.17e}	{:.17e}	{}", candidate, accounts.escape, lattice(accounts, times), paths.run, paths.spacing, paths.late.map_or(-1.0, |x| x));
+    for (k, t) in times.iter().enumerate() {
+        let _ = writeln!(s, "T	{}	{:.17e}	{:.17e}	{:.17e}	{:.17e}", k, t, out[k][0].0, out[k][0].1, out[k][1].0);
+    }
+    for (i, p) in paths.set.paths.iter().enumerate() {
+        let _ = writeln!(s, "P	{}	{}	{}	{}	{}	{:.17e}	{:.17e}	{}", i, p.walk, p.group, p.lost as u8, p.late as u8, p.weight, p.lost_at.unwrap_or(-1.0), p.history.len());
+        for h in &p.history {
+            let _ = writeln!(s, "Y	{}	{:.17e}	{:.17e}	{:.6e}	{:.6e}	{:.6e}", i, h.0, h.1, h.2[0], h.2[1], h.2[2]);
+        }
+    }
+    for (m, tag) in [(candidate, "S"), (1, "G")] {
+        for stride in [1usize, 2, 4] {
+            for x in pool::samples_strided(accounts, m, &|_| true, stride) {
+                let _ = writeln!(s, "{}	{}	{}	{:.17e}	{:.17e}	{:.17e}	{:.17e}	{:.17e}	{:.17e}", tag, stride, x.path, x.weight, x.energy, x.mu, x.diffusion, x.d_mu, x.d_diffusion);
+            }
+        }
+    }
+    let _ = std::fs::write(format!("{prefix}_c{candidate}_{n}.tsv"), s);
+}
+
+/// LIMIT-Y3 research (ZLC_Y3LOSSN): the loss look's node error, as the rows' e_nodes (paths.rs `combine`, spec 16
+/// §11) -- the read at h (every node), 2h (every second) and 4h (every fourth) on the same paths, by `order_check`:
+/// asymptotic |Δ|/3, otherwise |Δ| whole; per output (error, asymptotic), over the booked read and the signed δL both.
+pub(crate) fn loss_nodes(accounts: &Accounts, candidate: usize, times: &[f64]) -> Vec<(f64, bool)> {
+    let at = |s: usize| loss_once(accounts, candidate, times, &|_| true, s);
+    let (a, b, c) = (at(1), at(2), at(4));
+    if std::env::var("ZLC_YT").is_ok() {
+        let n = |st: usize| pool::samples_strided(accounts, candidate, &|_| true, st).len();
+        eprintln!("Y3LOSSN model {candidate}: samples at h, 2h, 4h {} {} {}", n(1), n(2), n(4));
+    }
+    (0..times.len())
+        .map(|k| {
+            (0..2).fold((0.0f64, true), |(e, all), j| {
+                let (x, asymptotic) = crate::study::node_error(a[k][j], b[k][j], c[k][j]);
+                (e.max(x), all && asymptotic)
+            })
+        })
+        .collect()
+}
+
+/// The loss read on the paths `keep`, the samples on every `stride`-th node (`loss`'s, stride 1).
+fn loss_once(accounts: &Accounts, candidate: usize, times: &[f64], keep: &dyn Fn(usize) -> bool, stride: usize) -> Vec<[f64; 2]> {
+    loss_once_f(accounts, candidate, times, keep, stride, 1.0)
+}
+
+/// LIMIT-Y4 research (ZLC_Y4=bins): the loss conversion's own resolution, done twice -- the bins at their count and at
+/// half of it; per output the larger change of the booked read and of the signed dL, booked whole (no order known).
+pub(crate) fn loss_bins(accounts: &Accounts, candidate: usize, times: &[f64]) -> Vec<f64> {
+    let (a, b) = rayon::join(|| loss_once_f(accounts, candidate, times, &|_| true, 1, 1.0), || loss_once_f(accounts, candidate, times, &|_| true, 1, 0.5));
+    // LIMIT-Y6 (ZLC_Y6=loss): the tail's continuation done twice too (the fit over the upper half and the upper
+    // quarter of the walks' time), its change booked beside the resolution's.
+    let tail: Vec<[f64; 2]> = if crate::study::y6("loss") { flux::loss_once(accounts, candidate, times, &|_| true, 1, 1.0, 0.25) } else { a.clone() };
+    (0..times.len()).map(|k| (0..2).map(|j| (a[k][j] - b[k][j]).abs()).fold(0.0, f64::max) + (0..2).map(|j| (a[k][j] - tail[k][j]).abs()).fold(0.0, f64::max)).collect()
+}
+
+/// LIMIT-Y4 research (ZLC_Y4=motion): the push's and the mean velocity's node error, as the loss's (`loss_nodes`):
+/// the reads on the variants' own node samples at h, 2h, 4h, by `node_error`; per output and component.
+pub(crate) fn motion_nodes(accounts: &Accounts, candidate: usize, times: &[f64]) -> Vec<[(f64, bool); 6]> {
+    let at = |stride: usize| {
+        let w = walks(accounts, &|_| true);
+        let s = pool::samples_strided(accounts, candidate, &|_| true, stride);
+        relax::motion(&s, &w, times, accounts.hbar_over_mass)
+    };
+    let (a, b, c) = (at(1), at(2), at(4));
+    (0..times.len()).map(|k| std::array::from_fn(|j| crate::study::node_error(a[k][j], b[k][j], c[k][j]))).collect()
+}
+
+/// LIMIT-Y4 research (ZLC_Y4=late): the rows' change from the start segment to the run's end, as the temperature's
+/// leg of `end_change`: G's row differences on the start segment's nodes (past tau_mem) binned by energy (equal count),
+/// read along each scout walk on [tau_mem, L] and on [T - L, T]; per row the walks' mean change, its se, and the share
+/// of the late readings outside the sampled energies times the bins' largest |dR| (the end held). Returns per row
+/// |mean| + q*se + outside.
+pub(crate) fn end_change_rows(accounts: &Accounts, histories: &[Vec<(f64, f64, motion_core::Vec3)>], memory: f64, length: f64, run_length: f64, q: f64) -> Vec<f64> {
+    let Some(paths) = accounts.paths.as_ref() else { return Vec::new() };
+    let g: std::collections::HashMap<(usize, usize), &crate::paths::WalkWindow> = accounts.nodes.iter().filter(|x| x.model == 1).map(|x| ((x.path, x.window), x)).collect();
+    let mut s: Vec<(f64, f64, Vec<f64>)> = Vec::new();
+    for r in accounts.nodes.iter().filter(|w| w.model == 0) {
+        let p = &paths.set.paths[r.path];
+        if p.late || !p.nodes.get(r.window).is_some_and(|n| n.0 >= memory.min(length)) {
+            continue;
+        }
+        let Some(c) = g.get(&(r.path, r.window)) else { continue };
+        s.push((r.energy, p.weight, c.rows.iter().zip(&r.rows).map(|(a, b)| a - b).collect()));
+    }
+    if s.len() < 2 {
+        return Vec::new();
+    }
+    let rows = s[0].2.len();
+    s.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let nb = ((s.len() as f64).sqrt().ceil() as usize).clamp(1, s.len());
+    let total: f64 = s.iter().map(|x| x.1).sum();
+    let mut bins: Vec<(f64, f64, Vec<f64>)> = vec![(0.0, 0.0, vec![0.0; rows]); nb];
+    let mut acc = 0.0;
+    for x in &s {
+        let k = ((nb as f64 * (acc + 0.5 * x.1) / total) as usize).min(nb - 1);
+        acc += x.1;
+        bins[k].0 += x.1 * x.0;
+        bins[k].1 += x.1;
+        for (a, d) in bins[k].2.iter_mut().zip(&x.2) {
+            *a += x.1 * d;
+        }
+    }
+    let bins: Vec<(f64, Vec<f64>)> = bins.into_iter().filter(|b| b.1 > 0.0).map(|b| (b.0 / b.1, b.2.iter().map(|x| x / b.1).collect())).collect();
+    let (lo, hi) = (bins.first().map_or(0.0, |b| b.0), bins.last().map_or(0.0, |b| b.0));
+    let at = |e: f64, j: usize| -> f64 {
+        match bins.iter().position(|b| b.0 >= e) {
+            None => bins.last().map_or(0.0, |b| b.1[j]),
+            Some(0) => bins[0].1[j],
+            Some(i) => {
+                let (a, b) = (&bins[i - 1], &bins[i]);
+                a.1[j] + (e - a.0) / (b.0 - a.0) * (b.1[j] - a.1[j])
+            }
+        }
+    };
+    let largest: Vec<f64> = (0..rows).map(|j| bins.iter().map(|b| b.1[j].abs()).fold(0.0, f64::max)).collect();
+    let mut d: Vec<Vec<f64>> = Vec::new();
+    let (mut outside, mut count) = (0.0, 0.0);
+    for h in histories {
+        let mean = |a: f64, z: f64, j: usize| -> Option<f64> {
+            let v: Vec<f64> = h.iter().filter(|x| x.0 >= a && x.0 <= z).map(|x| at(x.1, j)).collect();
+            (!v.is_empty()).then(|| v.iter().sum::<f64>() / v.len() as f64)
+        };
+        let row: Option<Vec<f64>> = (0..rows).map(|j| Some(mean(run_length - length, run_length, j)? - mean(memory.min(length), length, j)?)).collect();
+        if let Some(r) = row {
+            d.push(r);
+        }
+        for x in h.iter().filter(|x| x.0 >= run_length - length) {
+            count += 1.0;
+            if x.1 < lo || x.1 > hi {
+                outside += 1.0;
+            }
+        }
+    }
+    let n = d.len() as f64;
+    if n < 2.0 {
+        return vec![f64::INFINITY; rows];
+    }
+    let share = if count > 0.0 { outside / count } else { 0.0 };
+    (0..rows)
+        .map(|j| {
+            let m = d.iter().map(|r| r[j]).sum::<f64>() / n;
+            let se = (d.iter().map(|r| (r[j] - m).powi(2)).sum::<f64>() / (n - 1.0) / n).sqrt();
+            m.abs() + q * se + share * largest[j]
+        })
+        .collect()
+}
+
+fn loss_once_f(accounts: &Accounts, candidate: usize, times: &[f64], keep: &dyn Fn(usize) -> bool, stride: usize, factor: f64) -> Vec<[f64; 2]> {
+    // LIMIT-Y6 research (ZLC_Y6=loss): the walks' occupation and the exact difference (`flux`), the tail fit over the
+    // upper half of the walks' time.
+    if crate::study::y6("loss") {
+        return flux::loss_once(accounts, candidate, times, keep, stride, factor, 0.5);
+    }
     let length = accounts.paths.as_ref().map(|p| p.run).unwrap_or(0.0).max(times.iter().copied().fold(0.0, f64::max));
     let step = lattice(accounts, times);
-    let once = |keep: &(dyn Fn(usize) -> bool + Sync)| -> Vec<[f64; 2]> {
+    {
         let w = walks(accounts, keep);
-        let s = pool::samples(accounts, candidate, keep);
-        let b = pool::bins(&s);
+        let s = pool::samples_strided(accounts, candidate, keep, stride);
+        let b = pool::bins_f(&s, factor);
         let Ok(back) = dual::backward(&b, accounts.escape, length, step) else { return vec![[0.0, 0.0]; times.len()] };
         let dl = dual::delta_loss(&b, &back, &w, times);
         // The self-check: the pooled model's L against the scout's curve on G mapped to the reference.
-        let bg = pool::bins(&pool::samples(accounts, 1, keep));
+        let bg = pool::bins_f(&pool::samples_strided(accounts, 1, keep, stride), factor);
         let dl_g = dual::delta_loss(&bg, &back, &w, times);
         let l_model = dual::model_loss(&back, &w, times);
         let l_walk = dual::walked_loss(&w, times);
@@ -159,9 +343,7 @@ pub fn loss(accounts: &Accounts, candidate: usize, times: &[f64]) -> (Vec<(f64, 
                 [dl[k].abs() + check, dl[k]]
             })
             .collect()
-    };
-    let out = with_jackknife(accounts, times, &once);
-    (out.iter().map(|v| v[0]).collect(), out.iter().map(|v| v[1].0).collect(), Work::default())
+    }
 }
 
 /// The total temperature's A per output time (spec §2.3). Owner: "温度的 D_loc、W，弛豫率 α".

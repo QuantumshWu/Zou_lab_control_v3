@@ -45,22 +45,34 @@ fn momentum_diffusion(h: f64, hbar_over_mass: f64) -> f64 {
 /// The samples of model `candidate` against the reference (model 0), the paths `keep` alone (the jackknife leaves a
 /// group out). Work: a few per sample (not counted: the conversions' work is negligible, spec §2.2).
 pub(crate) fn samples(accounts: &Accounts, candidate: usize, keep: &dyn Fn(usize) -> bool) -> Vec<Sample> {
+    samples_strided(accounts, candidate, keep, 1)
+}
+
+/// LIMIT-Y3 research (ZLC_Y3LOSSN): `samples` on every `stride`-th node of each path (its place on the path), each
+/// weighted `stride` times the node spacing -- the same paths read at `stride` times h.
+pub(crate) fn samples_strided(accounts: &Accounts, candidate: usize, keep: &dyn Fn(usize) -> bool, stride: usize) -> Vec<Sample> {
     let Some(paths) = accounts.paths.as_ref() else { return Vec::new() };
     let hm = accounts.hbar_over_mass;
     // One sample a node V recorded on both models (`Accounts::nodes`): the finest unit the rates stand on, so the
     // samples do not depend on how the windows are cut (the energy bins average them); its weight the path's times the
     // node spacing. From the current τ_mem on in its segment (the prototype's T over the stretches past the memory time;
     // the opening's transient is the rows' alone).
-    let at: std::collections::HashMap<(usize, usize), &WalkWindow> = accounts.nodes.iter().filter(|x| x.model == candidate).map(|x| ((x.path, x.window), x)).collect();
+    // LIMIT-Y3 (ZLC_Y3LOSSN=var): at 2 and 4 the variants' own node samples where they are kept (every one of them).
+    let (set, every) = match stride {
+        2 if !accounts.nodes2.is_empty() => (&accounts.nodes2, 1),
+        4 if !accounts.nodes4.is_empty() => (&accounts.nodes4, 1),
+        _ => (&accounts.nodes, stride),
+    };
+    let at: std::collections::HashMap<(usize, usize), &WalkWindow> = set.iter().filter(|x| x.model == candidate).map(|x| ((x.path, x.window), x)).collect();
     let read = |p: usize, node: usize| {
         let path = &paths.set.paths[p];
         let origin = if path.late { paths.late.unwrap_or(0.0) } else { 0.0 };
         path.nodes.get(node).is_some_and(|n| n.0 - origin >= paths.memory.min(paths.length))
     };
     let mut out = Vec::new();
-    for r in accounts.nodes.iter().filter(|w| w.model == 0 && keep(w.path) && read(w.path, w.window)) {
+    for r in set.iter().filter(|w| w.model == 0 && keep(w.path) && read(w.path, w.window) && w.window % every == 0) {
         let Some(c) = at.get(&(r.path, r.window)) else { continue };
-        out.push(sample(r, c, paths.set.paths[r.path].weight * paths.spacing, hm));
+        out.push(sample(r, c, paths.set.paths[r.path].weight * paths.spacing * stride as f64, hm));
     }
     out
 }
@@ -116,6 +128,11 @@ pub(crate) struct Bin {
 /// passes each k/n_b, n_b = ⌈√(paths × readings per path)⌉ (at most the samples). Guarantee: centres strictly
 /// ascending (bins of one centre merged).
 pub(crate) fn bins(samples: &[Sample]) -> Vec<Bin> {
+    bins_f(samples, 1.0)
+}
+
+/// LIMIT-Y4 research (ZLC_Y4=bins): `bins` with the bin count times `factor` (at least one).
+pub(crate) fn bins_f(samples: &[Sample], factor: f64) -> Vec<Bin> {
     if samples.is_empty() {
         return Vec::new();
     }
@@ -123,7 +140,7 @@ pub(crate) fn bins(samples: &[Sample]) -> Vec<Bin> {
     paths.sort_unstable();
     paths.dedup();
     let per_path = samples.len() as f64 / paths.len() as f64;
-    let nb = ((paths.len() as f64 * per_path).sqrt().ceil() as usize).clamp(1, samples.len());
+    let nb = (((paths.len() as f64 * per_path).sqrt() * factor).ceil() as usize).clamp(1, samples.len());
     let mut order: Vec<&Sample> = samples.iter().collect();
     order.sort_by(|a, b| a.energy.total_cmp(&b.energy));
     let total: f64 = order.iter().map(|s| s.weight).sum();
