@@ -296,6 +296,61 @@ fn point_rates(model: &Model, path: &Path, i: usize, cand: bool) -> Result<(Opti
     Ok((mask, node, rates))
 }
 
+/// LIMIT-M2 (item 4, ZLC_M2STREAM=<mul>): the nodes made as a stream (module text of `Stream`); None: by segments.
+fn stream_mul() -> Option<f64> {
+    static S: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("ZLC_M2STREAM").ok().map(|v| v.parse().unwrap_or(1.0)))
+}
+
+/// LIMIT-M2 (item 4): the prototype's scans making their nodes as a stream now (the window's divisor).
+static STREAMING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// LIMIT-M2 (item 4): a stream task's per-thread buffers, taken out while the task runs (a task the thread runs while it
+/// waits inside another finds none and makes its own).
+thread_local! {
+    static STREAM_SCRATCH: std::cell::RefCell<Option<(Scratch, Tally)>> = const { std::cell::RefCell::new(None) };
+}
+
+fn with_scratch<R>(f: impl FnOnce(&mut Scratch, &mut Tally) -> R) -> R {
+    let mut st = STREAM_SCRATCH.with(|c| c.borrow_mut().take()).unwrap_or_default();
+    let r = f(&mut st.0, &mut st.1);
+    STREAM_SCRATCH.with(|c| *c.borrow_mut() = Some(st));
+    r
+}
+
+type PointMade = Result<(Option<Vec<bool>>, motion_model::NodeRef, Rates), String>;
+
+/// LIMIT-M2 (item 4): one scan's node stream: per node its slots (stage A: point node and Rates, where the second order
+/// is made; stage B: the node), what was handed to the pool, and the Rates and point nodes taken from stage A.
+struct Stream {
+    a: std::sync::Arc<Vec<std::sync::Mutex<Option<PointMade>>>>,
+    b: std::sync::Arc<Vec<std::sync::Mutex<Option<Result<(PNode, f64), String>>>>>,
+    spawned_a: Vec<bool>,
+    spawned_b: Vec<bool>,
+    rates: BTreeMap<usize, std::sync::Arc<Rates>>,
+    points: BTreeMap<usize, (Option<Vec<bool>>, motion_model::NodeRef)>,
+    mul: f64,
+}
+
+impl Stream {
+    fn new(count: usize, mul: f64) -> Stream {
+        Stream {
+            a: std::sync::Arc::new((0..count).map(|_| std::sync::Mutex::new(None)).collect()),
+            b: std::sync::Arc::new((0..count).map(|_| std::sync::Mutex::new(None)).collect()),
+            spawned_a: vec![false; count],
+            spawned_b: vec![false; count],
+            rates: BTreeMap::new(),
+            points: BTreeMap::new(),
+            mul,
+        }
+    }
+
+    fn window(&self) -> usize {
+        let active = STREAMING.load(std::sync::atomic::Ordering::Relaxed).max(1) as f64;
+        ((self.mul * rayon::current_num_threads() as f64 / active).ceil() as usize).max(2)
+    }
+}
+
 fn seg_len() -> usize {
     static S: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *S.get_or_init(|| std::env::var("ZLC_KSEG").ok().and_then(|v| v.parse().ok()).unwrap_or(32))
@@ -742,7 +797,104 @@ fn scan_impl(cand: bool, paths: &Paths, path: &Path, model: &Model, k: usize, ca
     let old_read = std::env::var("ZLC_K6OLDREAD").is_ok() && !cand;
     let mut pending: Vec<Arr> = Vec::new();
     let mut rs = RdScratch { cand, ..Default::default() };
-    let result: Result<(), String> = (|| {
+    let streaming = stream_mul();
+    struct Active(bool);
+    impl Drop for Active {
+        fn drop(&mut self) {
+            if self.0 {
+                STREAMING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+    let _active = Active(streaming.is_some());
+    if streaming.is_some() {
+        STREAMING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    let stream_cell: std::cell::RefCell<Option<Stream>> = std::cell::RefCell::new(streaming.map(|m| Stream::new(path_end + 1, m)));
+    let result: Result<(), String> = rayon::in_place_scope(|scope| (|| {
+        let stream_cell = &stream_cell;
+        // LIMIT-M2 (item 4): hand out the nodes up to W ahead of `made` and take the made ones in order from `made`
+        // (none where the next is not made yet).
+        let take_stream = |made: usize, last: usize| -> Result<Vec<Result<(PNode, f64), String>>, String> {
+            let mut guard = stream_cell.borrow_mut();
+            let st = guard.as_mut().expect("streaming");
+            let hi = (made + st.window() - 1).min(last);
+            let two = ord2() && lag;
+            if two {
+                for j in made.saturating_sub(1)..=(hi + 1).min(path_end) {
+                    if !st.spawned_a[j] {
+                        st.spawned_a[j] = true;
+                        let slots = st.a.clone();
+                        scope.spawn(move |_| {
+                            let made = point_rates(model, path, j, cand);
+                            *slots[j].lock().unwrap() = Some(made);
+                        });
+                    }
+                }
+                for j in made.saturating_sub(1)..=(hi + 1).min(path_end) {
+                    if st.rates.contains_key(&j) {
+                        continue;
+                    }
+                    let got = st.a[j].lock().unwrap().take();
+                    if let Some(r) = got {
+                        let (mask, node, rates) = r?;
+                        st.rates.insert(j, std::sync::Arc::new(rates));
+                        if j >= made {
+                            st.points.insert(j, (mask, node));
+                        }
+                    }
+                }
+                for i in made..=hi {
+                    let ready = st.rates.contains_key(&i) && (i == 0 || st.rates.contains_key(&(i - 1))) && (i >= path_end || st.rates.contains_key(&(i + 1)));
+                    if st.spawned_b[i] || !ready {
+                        continue;
+                    }
+                    st.spawned_b[i] = true;
+                    let node = st.points.remove(&i);
+                    let at = st.rates[&i].clone();
+                    let lo = if i > 0 { Some(st.rates[&(i - 1)].clone()) } else { None };
+                    let up = if i < path_end { Some(st.rates[&(i + 1)].clone()) } else { None };
+                    let slots = st.b.clone();
+                    scope.spawn(move |_| {
+                        let made = with_scratch(|sc, tl| {
+                            let before = tl.total();
+                            let pre = Pre { node, at: &at, lo: lo.as_deref(), hi: up.as_deref() };
+                            make_with(model, path, i, k, lag, cand, Some(pre), sc, tl).map(|p| (p, tl.total() - before))
+                        });
+                        *slots[i].lock().unwrap() = Some(made);
+                    });
+                }
+            } else {
+                for i in made..=hi {
+                    if !st.spawned_b[i] {
+                        st.spawned_b[i] = true;
+                        let slots = st.b.clone();
+                        scope.spawn(move |_| {
+                            let made = with_scratch(|sc, tl| {
+                                let before = tl.total();
+                                make(model, path, i, k, lag, cand, sc, tl).map(|p| (p, tl.total() - before))
+                            });
+                            *slots[i].lock().unwrap() = Some(made);
+                        });
+                    }
+                }
+            }
+            let mut out = Vec::new();
+            let mut i = made;
+            while i <= last {
+                let got = st.b[i].lock().unwrap().take();
+                match got {
+                    Some(r) => out.push(r),
+                    None => break,
+                }
+                i += 1;
+            }
+            // The Rates a node still to be made reads: from the one before the next on.
+            let keep = i.saturating_sub(1);
+            st.rates.retain(|&j, _| j >= keep);
+            Ok(out)
+        };
+        let mut took = true;
         // The nodes [a, z], made on the pool.
         let build_seg1 = |a: usize, z: usize| -> Vec<Result<(PNode, f64), String>> {
             let _gw = motion_core::kt::enter(motion_core::kt::R_SEGWAIT);
@@ -804,14 +956,25 @@ fn scan_impl(cand: bool, paths: &Paths, path: &Path, model: &Model, k: usize, ca
         let build_seg = |a: usize, z: usize| -> Vec<Result<(PNode, f64), String>> { if two { build_seg2(a, z) } else { build_seg1(a, z) } };
         let mut ahead: Option<(usize, Vec<Result<(PNode, f64), String>>)> = None;
         loop {
+            // LIMIT-M2 (item 4): nothing new taken the last time round: the pool helped (another task run here) while
+            // the next node is being made.
+            if streaming.is_some() && !took {
+                let _gw = motion_core::kt::enter(motion_core::kt::R_SEGWAIT);
+                if !matches!(rayon::yield_now(), Some(rayon::Yield::Executed)) {
+                    std::thread::yield_now();
+                }
+            }
+            took = false;
             // The next segment, made on the pool (ZLC_K8PIPE: made while the one before is walked, below).
             if made <= last && !stopped {
                 let (lo_seg, built) = match ahead.take() {
                     Some((a, built)) => (a, built),
+                    None if streaming.is_some() => (made, take_stream(made, last)?),
                     None => (made, build_seg(made, (made + seg - 1).min(last))),
                 };
                 debug_assert_eq!(lo_seg, made);
-                let hi = made + built.len() - 1;
+                took = !built.is_empty();
+                let hi = (made + built.len()).wrapping_sub(1);
                 for (j, b) in built.into_iter().enumerate() {
                     let i = made + j;
                     let (p, c) = b?;
@@ -836,7 +999,10 @@ fn scan_impl(cand: bool, paths: &Paths, path: &Path, model: &Model, k: usize, ca
                     }
                     held.insert(i, p);
                 }
-                made = if stopped { last + 1 } else { hi + 1 };
+                made = if stopped { last + 1 } else { hi.wrapping_add(1) };
+            }
+            if streaming.is_some() && !took && walkers.is_some() && made <= last && !stopped {
+                continue;
             }
             if walkers.is_none() {
                 let Some(&i) = held.keys().find(|&&i| i >= from && i <= last) else {
@@ -943,7 +1109,7 @@ fn scan_impl(cand: bool, paths: &Paths, path: &Path, model: &Model, k: usize, ca
                 return Err("KPROTO: walkers stuck".into());
             }
         }
-    })();
+    })());
     if let Err(e) = result {
         if e.starts_with("KPROTO") {
             FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
