@@ -526,7 +526,9 @@ fn limit_c_richardson() {
     drop(outbox);
     drain.join().unwrap();
     let tau = ladder.rungs.iter().copied().filter(|&r| r <= want_tau * (1.0 + 1e-9)).fold(0.0_f64, f64::max);
-    let numbers: Vec<u64> = (0..n).collect();
+    // LIMIT_S part 4: ZLC_C_FIRST (default 0) the first trajectory number, so that runs can be pooled
+    let first: u64 = std::env::var("ZLC_C_FIRST").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let numbers: Vec<u64> = (first..first + n).collect();
     let mut levels = Vec::new();
     // LIMIT_S part 3: ZLC_C_LEVELS (default 3) levels τ, 2τ, 4τ; with fewer, each level's reads alone (LIMITCQ)
     let nlev = std::env::var("ZLC_C_LEVELS").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(3).clamp(1, 3);
@@ -543,7 +545,8 @@ fn limit_c_richardson() {
     for k in 1..schedule.times.len() {
         let t = schedule.times[k];
         let est: Vec<_> = levels.iter().map(|r| {
-            let o: Vec<_> = r.iter().map(|x| observation(&initial, &schedule, x, k)).collect();
+            // LIMIT_S part 4: groups counted from ZLC_C_FIRST (a multiple of GROUP)
+            let o: Vec<_> = r.iter().map(|x| { let mut ob = observation(&initial, &schedule, x, k); ob.group -= first as usize / motion_core::units::GROUP; ob }).collect();
             let (e, l, _) = estimate_leaves(t, &o, groups, context);
             (e, l)
         }).collect();
