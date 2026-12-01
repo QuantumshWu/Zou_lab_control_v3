@@ -466,7 +466,7 @@ class Editor(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'on every line'):
             parse_shape_text(b'0.5,1\n0.5\n')
 
-    def test_trigger_once_and_stop_leave_the_output_unarmed(self):
+    def test_trigger_once_leaves_the_output_unarmed_and_there_is_no_stop(self):
         command('import_shape', self.card, path=self.file('f.txt', b'1\n'), sample_ns=4)
         command('set_tones', self.card, awg=0, tones=[{'index': 0, 'frequency_hz': 5, 'idle': 0, 'phase': 0, 'label': ''}])
         command('set_program', self.card, awg=0, items=json.dumps([{'tones': [0], 'shape': 'f', 'scale': 50}]))
@@ -475,8 +475,8 @@ class Editor(unittest.TestCase):
         state = command('trigger_once', self.card, awg=0)
         self.assertEqual(self.backend.calls[-1], ('ra_run', 0x170000, 0))
         self.assertFalse(state['awgs'][0]['armed'])
-        command('stop', self.card, awg=0)
-        self.assertEqual(self.backend.names()[-2:], ['ra_stop', 'awg_rst'])
+        # Switching off is All off alone: a sequencer reset left the tones' idle level playing on the card.
+        self.assertNotIn('editor_stop', COMMANDS)
 
     def test_the_virtual_type_opens_the_same_card(self):
         declared, = VIRTUAL_TYPES
@@ -801,7 +801,7 @@ class Run(unittest.TestCase):
             'digest': config.digest(), 'shapes': ['flat'],
             'outputs': [{'awg': 0, 'tones': 2, 'program_rows': 1, 'segments': 2, 'grid_ns': 8, 'peak_sum': 1000, 'source': 'table.csv'}]}})
         opened.trigger_once(0)
-        self.assertEqual(opened.snapshot()['state'], 'not armed again since a trigger or stop')
+        self.assertEqual(opened.snapshot()['state'], 'not armed again since a trigger')
         opened.all_off()
         self.assertEqual(opened.snapshot()['state'], 'off')
         self.assertEqual(card()[0].snapshot(), {'card': '0x170000', 'state': 'off'})

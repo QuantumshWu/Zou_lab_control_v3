@@ -297,16 +297,6 @@ class AddressingCard:
             self.armed[awg] = False
             _LOG.info("TRIGGERED awg=%d card=%s device=%s", awg, self.card_text, self.identity)
 
-    def stop(self, awg: int) -> None:
-        """Leave ``awg``'s sequence and reset its sequencer (``ra_stop``, ``awg_rst``; the loaded tables stay)."""
-
-        with self._lock:
-            self._require_open()
-            self._call("ra_stop", awg)
-            self._call("awg_rst", awg)
-            self.armed[awg] = False
-            _LOG.info("STOPPED awg=%d card=%s device=%s", awg, self.card_text, self.identity)
-
     def all_off(self) -> None:
         """Both outputs silent: sequences stopped and cleared, every tone's amplitude 0.
 
@@ -362,7 +352,7 @@ class AddressingCard:
             elif not self.holds_saved():
                 record["state"] = "not the saved configuration"
             elif self.armed != self._saved_armed:
-                record["state"] = "not armed again since a trigger or stop"
+                record["state"] = "not armed again since a trigger"
             else:
                 record["state"] = "armed"
             if self.saved is not None:

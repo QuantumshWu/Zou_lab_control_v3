@@ -2,7 +2,7 @@
 
 One open card's draft -- per output its tone table and program of gates (the segment grid is derived from it),
 and the card's shape library -- and every action of its window: the vendor CSV in and
-out, shapes in, tone and program edits, Write to card, Trigger once, Stop, All off,
+out, shapes in, tone and program edits, Write to card, Trigger once, All off,
 Revert and Refresh.  The window (``addressing-editor``) and an MCP client are two
 clients of the same ``editor_*`` commands; neither holds a rule of the editor's.
 
@@ -406,10 +406,6 @@ class AddressingEditor:
         self.card.trigger_once(awg)
         self._say(f"{AWGS[awg]['label']} triggered once; Write to card arms it again", "warning")
 
-    def stop(self, awg: int) -> None:
-        self.card.stop(awg)
-        self._say(f"{AWGS[awg]['label']} stopped; Write to card arms it again", "warning")
-
     def safe(self) -> None:
         self.card.all_off()
         self._say("All off: both outputs silent; Write to card restores", "warning")
@@ -542,8 +538,6 @@ EDITOR_COMMANDS = (
             _card_command("write"), drives=True),
     Command("editor_trigger_once", "Start one output's loaded sequence once from software (ra_run), for a test without "
             "the trigger line.", _awg_command("trigger_once"), (_AWG,), drives=True),
-    Command("editor_stop", "Stop one output's sequence and reset its sequencer (ra_stop, awg_rst).", _awg_command("stop"),
-            (_AWG,), drives=True),
     Command("editor_safe", "All off: both outputs' sequences stopped and cleared and every amplitude 0; Write to card "
             "restores.", _card_command("safe"), drives=True),
     Command("editor_revert", "Return the draft to the saved configuration.", _card_command("revert")),
