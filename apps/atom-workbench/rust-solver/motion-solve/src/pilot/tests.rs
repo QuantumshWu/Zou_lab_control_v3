@@ -201,6 +201,7 @@ fn limit_p_the_prices_pick_stand_double_and_finer() {
         }
         None
     };
+    let stand = |far: &[f64], start: usize| count(far, start).map(|c| c as f64);
     let level = |x: f64, se: f64| PairRead {
         looks: vec![PairLook { window: [0.0, 1.0], quantity: Quantity::Loss }],
         reads: vec![Read { x, se, nu: 10.0 }],
@@ -211,7 +212,7 @@ fn limit_p_the_prices_pick_stand_double_and_finer() {
     let way = |x: f64, se: f64| {
         let read = level(x, se);
         let ahead = decide::ahead(&read, &[None]);
-        decide::price(&ahead, 88, [1.0, 0.56, 1.8], f64::INFINITY, true, true, true, &count)
+        decide::price(&ahead, 88, [1.0, 0.56, 1.8], f64::INFINITY, true, true, true, &count, &stand)
     };
     let s = way(0.2, 0.1);
     assert_eq!(s.way, Some(decide::Way::Stand), "{:?}", s.prices);
@@ -224,8 +225,8 @@ fn limit_p_the_prices_pick_stand_double_and_finer() {
     // Nothing priced and no way below: more pairs where room is left; else the end.
     let read = level(1e4, 1.0);
     let ahead = decide::ahead(&read, &[None]);
-    assert_eq!(decide::price(&ahead, 88, [1.0, 0.56, 1.8], f64::INFINITY, true, true, false, &count).way, Some(decide::Way::Double));
-    assert_eq!(decide::price(&ahead, 88, [1.0, 0.56, 1.8], f64::INFINITY, true, false, false, &count).way, None);
+    assert_eq!(decide::price(&ahead, 88, [1.0, 0.56, 1.8], f64::INFINITY, true, true, false, &count, &stand).way, Some(decide::Way::Double));
+    assert_eq!(decide::price(&ahead, 88, [1.0, 0.56, 1.8], f64::INFINITY, true, false, false, &count, &stand).way, None);
     // The level above, in the signal: μ̂ follows it, so a noisy high read is priced on the signal.
     let up = Read { x: 16.0, se: 0.5, nu: 10.0 };
     assert!((decide::signal(&Read { x: 3.0, se: 2.0, nu: 10.0 }, Some(&up)) - 1.0).abs() < 0.01);
@@ -247,4 +248,50 @@ fn limit_p_no_room_is_not_standable() {
     assert_eq!(crate::product::stop_count(&[look(0.5, 0.9), look(0.1, 0.1)], 88, 88), None, "no room: not standable");
     assert_eq!(crate::product::stop_count(&[look(0.5, 0.5), look(0.1, 0.1)], 88, 88), Some(88));
     assert_eq!(crate::product::stop_count(&[look(1.2, 0.5), look(0.1, 0.1)], 88, 88), Some(88), "A ≥ ε: not chased");
+}
+
+/// LIMIT-P part 3 (§11): standing's count in expectation over the reads' own distribution. A total T whose target
+/// follows its estimate: far from the pole (c well under the floor T_sc) the expectation stays near the count on the
+/// read; near it (c/ε = 0.95, c above T_sc) it is many times that count -- the target falls with T̂ on part of the
+/// draws --, and bounded by the cap; a look with no room on the read is not standable.
+#[test]
+fn limit_p_standing_counts_in_expectation() {
+    use crate::product::{expected_count, stop_count, Aim, Drift};
+    use motion_stats::{Account, Look};
+    let (t, t_sc, se) = (100.0, 10.86, 5.0);
+    let eps = crate::looks::temperature_target(t, t_sc);
+    let look = |step: f64| Look {
+        output: 1,
+        quantity: Quantity::Temperature,
+        account: Account { model: 0.0, step, statistics: 2.2 * se, target: eps },
+        read: Read { x: step, se, nu: 10.0 },
+    };
+    let drift = [Drift { value: t, aim: Aim::Temperature(t_sc) }];
+    let far = look(0.3 * eps);
+    let (e, p) = expected_count(&[far], &drift, 88, 88).expect("standable");
+    assert_eq!(Some(p), stop_count(&[far], 88, 88));
+    assert!(e >= 0.8 * p as f64 && e <= 2.0 * p as f64, "far from the pole: {e} against {p}");
+    let near = look(0.95 * eps);
+    let (e, p) = expected_count(&[near], &drift, 88, 88).expect("standable on the read");
+    assert!(e > 2.0 * p as f64 && e <= motion_core::units::MOST_TRAJECTORIES as f64, "near the pole: {e} against {p}");
+    assert!(expected_count(&[look(1.01 * eps)], &drift, 88, 88).is_none(), "no room on the read");
+}
+
+/// LIMIT-P part 3 (§12): with the level above's read, the part of the group means' variance that moves as τ^{2p} is
+/// split off: made-up reads from v = v₀ + v₁ at τ and v₀ + 2^{2p}v₁ at 2τ give the next level's far end on
+/// v₀ + v₁/2^{2p}; without the level above, all of v stays.
+#[test]
+fn limit_p_the_split_moves_with_tau() {
+    let (g, mu, v0, v1) = (11.0, 0.5, 1.0, 3.0);
+    let carry = 2_f64.powi(2 * motion_core::units::ORDER);
+    let own = Read { x: mu, se: decide::spread(mu, v0 + v1, g), nu: g - 1.0 };
+    let up = Read { x: mu * carry, se: decide::spread(mu * carry, v0 + carry * v1, g), nu: g - 1.0 };
+    let tail = Booking::One.tail(g - 1.0, 1);
+    let want = |v: f64| mu / carry + tail * decide::spread(mu / carry, v, g);
+    let split = decide::far_after(&own, Some(&up), g, 1.0 / carry, Booking::One, 1);
+    assert!((split / want(v0 + v1 / carry) - 1.0).abs() < 1e-9, "split: {split} against {}", want(v0 + v1 / carry));
+    let whole = decide::far_after(&own, None, g, 1.0 / carry, Booking::One, 1);
+    assert!((whole / want(v0 + v1) - 1.0).abs() < 1e-9, "no level above: {whole}");
+    let doubled = decide::far_after(&own, Some(&up), 2.0 * g, 1.0, Booking::One, 1);
+    assert!((doubled / (mu + Booking::One.tail(2.0 * g - 1.0, 1) * decide::spread(mu, v0 + v1, 2.0 * g)) - 1.0).abs() < 1e-9, "doubling keeps v");
 }

@@ -604,7 +604,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, is_g: bool, ladder: &Ladder,
     let rule = decide::rule();
     let mut read_at: HashMap<u64, PairRead> = HashMap::new();
     let mut expect: Option<(decide::Way, Vec<(PairLook, f64)>)> = None;
-    let mut counted: Vec<(f64, usize, usize, usize)> = Vec::new();
+    let mut counted: Vec<(f64, f64, usize, usize, usize)> = Vec::new();
     let mut stood_reads: Vec<PairRead> = Vec::new();
     loop {
         outbox.stage(Stage::Pilot { rung, tau: ladder.rungs[rung] });
@@ -620,6 +620,28 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, is_g: bool, ladder: &Ladder,
         let read_from = clock.map(|c| c.elapsed().as_secs_f64());
         let (mut read, observed) = pair(setup.hbar_over_mass, schedule, &candidates, &fine, &coarse, coarsest.as_deref());
         read.booking = rule;
+        // LIMIT-P part 3 (§12's check, research only: `ZLC_PILOT_DUMP=reads`): every look of every read, with the level
+        // above's read of it from the same runs (2τ against 4τ), into the stage log; no result reads it.
+        if std::env::var("ZLC_PILOT_DUMP").is_ok_and(|v| v.contains("reads")) {
+            for (i, (l, r)) in read.looks.iter().zip(&read.reads).enumerate() {
+                let up = read.upper.get(i).copied().flatten();
+                trace::line("pilot", || {
+                    format!(
+                        "LIMITPR {rung} {groups} {:?} {} {} x {:e} se {:e} nu {} up {:e} {:e} {} refuted {}",
+                        l.quantity,
+                        l.window[0],
+                        l.window[1],
+                        r.x,
+                        r.se,
+                        r.nu,
+                        up.map_or(f64::NAN, |u| u.x),
+                        up.map_or(f64::NAN, |u| u.se),
+                        up.map_or(f64::NAN, |u| u.nu),
+                        read.not_asymptotic.get(i).copied().unwrap_or(false) as u8
+                    )
+                });
+            }
+        }
         trace::line("pilot", || {
             let since = |x: Option<f64>| clock.map_or(0.0, |c| c.elapsed().as_secs_f64()) - x.unwrap_or(0.0);
             let steps = |runs: &[&(Trajectory, Outcome)]| runs.iter().map(|(_, o)| o.steps).sum::<u64>();
@@ -673,7 +695,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, is_g: bool, ladder: &Ladder,
                     )
                 });
             }
-            let count = |far: &[f64], start: usize| -> Option<usize> {
+            let ledger_on = |far: &[f64]| -> motion_stats::Ledger {
                 let step_errors = outputs
                     .iter()
                     .enumerate()
@@ -690,8 +712,45 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, is_g: bool, ladder: &Ladder,
                     .collect();
                 let held = Settled { tau, rung, step_errors, analysis: Vec::new(), analysis_errors, analysis_observations: Vec::new(), runs: Vec::new(), groups };
                 let accounting = Accounting { model, choice: Some(choice), settled: Some(&held) };
-                let (ledger, _, _, _) = crate::product::ledger(schedule, &accounting, &runs, &outputs, &analysis_outputs, setup.hbar_over_mass);
-                crate::product::stop_count(ledger.looks(), n, start)
+                crate::product::ledger(schedule, &accounting, &runs, &outputs, &analysis_outputs, setup.hbar_over_mass).0
+            };
+            let count = |far: &[f64], start: usize| -> Option<usize> { crate::product::stop_count(ledger_on(far).looks(), n, start) };
+            // LIMIT-P part 3 (§11): standing's count in expectation over the reads' own distribution; each look's
+            // estimate and how its target follows it, in the ledger's order (outputs after t = 0, then the analysis times).
+            let drifts: Vec<crate::product::Drift> = {
+                use crate::product::{Aim, Drift};
+                let aim = |q: Quantity, k: Option<usize>| match q {
+                    Quantity::Temperature => Aim::Temperature(scales.t_sc),
+                    Quantity::Velocity(_) => Aim::Relative(scales.v_sc),
+                    Quantity::Push(a) => Aim::Relative(scales.v_sc / k.map_or(1.0, |k| schedule.halves[k][a])),
+                    _ => Aim::Fixed,
+                };
+                let mut all = Vec::new();
+                for (k, o) in outputs.iter().enumerate() {
+                    if o.t == 0.0 {
+                        continue;
+                    }
+                    all.extend(quantities(o, schedule.halves[k], &scales).into_iter().map(|(q, e, _)| Drift { value: e.value, aim: aim(q, Some(k)) }));
+                }
+                for o in &analysis_outputs {
+                    all.extend(analysis_quantities(o, &scales).into_iter().map(|(q, e, _)| Drift { value: e.value, aim: aim(q, None) }));
+                }
+                all
+            };
+            let point = std::cell::Cell::new(None);
+            // Research (§11.3, only with `ZLC_PILOT_DUMP`): the expectation with only the target's drift (the SE as
+            // read) and with only the SE's spread (no drift), beside the whole; the stage log's, no decision reads them.
+            let parts = std::cell::Cell::new(None);
+            let dump = std::env::var("ZLC_PILOT_DUMP").is_ok();
+            let stand = |far: &[f64], start: usize| -> Option<f64> {
+                let ledger = ledger_on(far);
+                let e = crate::product::expected_count(ledger.looks(), &drifts, n, start);
+                point.set(e.map(|x| x.1));
+                if dump {
+                    let of = |shift, spread| crate::product::expected_count_of(ledger.looks(), &drifts, n, start, shift, spread).map_or(f64::NAN, |x| x.0);
+                    parts.set(Some((of(true, false), of(false, true))));
+                }
+                e.map(|x| x.0)
             };
             let above: Vec<Option<Read>> = (0..read.reads.len())
                 .map(|i| {
@@ -708,7 +767,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, is_g: bool, ladder: &Ladder,
             let doubled = (2 * groups * motion_core::units::GROUP) as u64 <= MOST_TRAJECTORIES;
             let stood = settled.iter().map(|s| s.0).fold(f64::INFINITY, f64::min);
             let refused = read.not_asymptotic.iter().any(|&b| b);
-            let priced = decide::price(&ahead, n, [w_t, w_2t, w_h], stood, !refused, doubled, next.is_some(), &count);
+            let priced = decide::price(&ahead, n, [w_t, w_2t, w_h], stood, !refused, doubled, next.is_some(), &count, &stand);
             trace::line("pilot", || {
                 let worst = (0..ahead.now.len()).max_by(|&a, &b| ahead.now[a].total_cmp(&ahead.now[b]));
                 let look = worst.map_or("none".to_string(), |i| {
@@ -729,12 +788,14 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, is_g: bool, ladder: &Ladder,
                     )
                 });
                 let most = |v: &[f64]| v.iter().copied().fold(0.0_f64, f64::max);
-                let c = |x: Option<usize>| x.map_or("none".to_string(), |x| x.to_string());
+                let c = |x: Option<f64>| x.map_or("none".to_string(), |x| format!("{x:.0}"));
                 format!(
-                    "rung {rung}: {booking:?} tail, {n} pairs{}: R_S {:.3e} (here N {}), R_D {:.3e} (N {}), R_F {:.3e} (N {}); w tau {w_t:.3e} 2tau {w_2t:.3e} tau/2 {w_h:.3e}; the largest F {:.3} F_D {:.3} F_F {:.3}; the worst look {look}: {}",
+                    "rung {rung}: {booking:?} tail, {n} pairs{}: R_S {:.3e} (here N {}, on the read {}), R_D {:.3e} (N {}), R_F {:.3e} (N {}); w tau {w_t:.3e} 2tau {w_2t:.3e} tau/2 {w_h:.3e}; the largest F {:.3} F_D {:.3} F_F {:.3}; the worst look {look}: {}",
                     if refused { ", order refuted" } else { "" },
                     priced.prices[0],
                     c(priced.counts[0]),
+                    point.get().map_or("none".to_string(), |x: usize| x.to_string())
+                        + &parts.get().map_or(String::new(), |(a, b): (f64, f64)| format!(", drift only {a:.0}, spread only {b:.0}")),
                     priced.prices[1],
                     c(priced.counts[1]),
                     priced.prices[2],
@@ -746,13 +807,13 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, is_g: bool, ladder: &Ladder,
                 )
             });
             if let Some(c) = priced.counts[0] {
-                let here = (c as f64 - n as f64).max(0.0) * w_t;
+                let here = (c - n as f64).max(0.0) * w_t;
                 let step_errors = step_errors_at(&read, schedule, &outputs, &scales);
                 let analysis_errors = analysis_outputs
                     .iter()
                     .map(|o| analysis_quantities(o, &scales).into_iter().filter_map(|(q, _, target)| read.share_at(o.t, q).map(|c| (q, c * target))).collect())
                     .collect();
-                counted.push((here, c, rung, n));
+                counted.push((here, c, point.get().unwrap_or(0), rung, n));
                 stood_reads.push(read.clone());
                 settled.push((here, Settled { tau, rung, step_errors, analysis, analysis_errors, analysis_observations: observed, runs, groups }));
             }
@@ -842,7 +903,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, is_g: bool, ladder: &Ladder,
     if rule.is_some() {
         let least = counted.iter().min_by(|a, b| a.0.total_cmp(&b.0)).copied();
         trace::line("pilot", || match least {
-            Some((r, c, at, n)) => format!("stood at rung {at} on {n} pairs: R {r:.3e}, the product's count {c}"),
+            Some((r, c, p, at, n)) => format!("stood at rung {at} on {n} pairs: R {r:.3e}, the product's count {c:.0} in expectation ({p} on the read)"),
             None => "no level read may stand".to_string(),
         });
         // LIMIT-P's coverage check (`ZLC_PILOT_DUMP`, research only): the stood level's looks, each far end at both tails.
@@ -850,6 +911,17 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, is_g: bool, ladder: &Ladder,
         if let (Some(i), true) = (least, std::env::var("ZLC_PILOT_DUMP").is_ok()) {
             let read = &stood_reads[i];
             let m = read.reads.len();
+            // LIMIT-P part 3 (§13, the velocity's and the push's coverage): their targets and estimates per output time.
+            let runs = &settled[i].1.runs;
+            let scales = Scales::of(photon_k2(runs), schedule.context.trap_frequencies, setup.hbar_over_mass);
+            let (outputs, _) = outputs_of(&setup.initial(), schedule, runs);
+            for (k, o) in outputs.iter().enumerate() {
+                for (q, e, target) in quantities(o, schedule.halves[k], &scales) {
+                    if matches!(q, Quantity::Velocity(_) | Quantity::Push(_)) {
+                        trace::line("pilot", || format!("LIMITPT {} {q:?} target {target:e} value {:e}", o.t, e.value));
+                    }
+                }
+            }
             for (l, r) in read.looks.iter().zip(&read.reads) {
                 trace::line("pilot", || {
                     format!(
