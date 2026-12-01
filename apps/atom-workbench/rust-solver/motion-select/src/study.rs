@@ -160,6 +160,11 @@ pub(crate) fn m2tog() -> bool {
     static C: OnceLock<bool> = OnceLock::new();
     flag("ZLC_M2TOG", &C)
 }
+/// LIMIT-M2 (item 5, ZLC_M2KEEP): the nominees' models and their price draws kept from round to round of a selection.
+pub(crate) fn m2keep() -> bool {
+    static C: OnceLock<bool> = OnceLock::new();
+    flag("ZLC_M2KEEP", &C)
+}
 pub(crate) fn nox1() -> bool {
     static C: OnceLock<bool> = OnceLock::new();
     flag("ZLC_NOX1", &C)

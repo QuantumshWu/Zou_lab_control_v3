@@ -522,6 +522,46 @@ pub fn select(
     // LIMIT-G round 9 (ZLC_TOTAL): the candidates booked at their far end (not worth doubling for), with the paths
     // their verdict needed (none: their estimate itself past the target): the booking stands while fewer paths.
     let mut booked: Vec<(Retained, Option<f64>)> = Vec::new();
+    // LIMIT-M2 (item 5, ZLC_M2KEEP): kept from round to round (each a function of the nominee alone, not of h, L or the
+    // paths -- the draws are of the scout's states, measured equal round to round): the nominees' models, and the
+    // price draws by (states, draws) -> (price, se, share); a kept draw costs no work.
+    let m2keep = crate::study::m2keep();
+    let keep_models: std::cell::RefCell<Vec<(Retained, Model)>> = std::cell::RefCell::new(Vec::new());
+    let keep_draws: std::cell::RefCell<Vec<(Retained, usize, (f64, f64, f64))>> = std::cell::RefCell::new(Vec::new());
+    let draw = |walks: &mut dyn Walks, model: &Model, k: usize| -> Result<(f64, f64, f64, Work), String> {
+        if m2keep {
+            if let Some((_, _, x)) = keep_draws.borrow().iter().find(|(p, kk, _)| p == model.retained() && *kk == k) {
+                return Ok((x.0, x.1, x.2, Work::default()));
+            }
+        }
+        let r = walks.sample_cost(model, k)?;
+        if m2keep {
+            keep_draws.borrow_mut().push((model.retained().clone(), k, (r.0, r.1, r.2)));
+        }
+        Ok(r)
+    };
+    let draw_many = |walks: &mut dyn Walks, models: &[&Model], k: usize| -> Result<Vec<Result<(f64, f64, f64, Work), String>>, String> {
+        if !m2keep {
+            return walks.sample_cost_many(models, k);
+        }
+        let held: Vec<Option<(f64, f64, f64)>> = models.iter().map(|m| keep_draws.borrow().iter().find(|(p, kk, _)| p == m.retained() && *kk == k).map(|x| x.2)).collect();
+        let todo: Vec<&Model> = models.iter().zip(&held).filter(|(_, h)| h.is_none()).map(|(m, _)| *m).collect();
+        let mut fresh = if todo.is_empty() { Vec::new() } else { walks.sample_cost_many(&todo, k)? }.into_iter();
+        let mut out = Vec::with_capacity(models.len());
+        for (m, h) in models.iter().zip(held) {
+            match h {
+                Some(x) => out.push(Ok((x.0, x.1, x.2, Work::default()))),
+                None => {
+                    let r = fresh.next().expect("drawn");
+                    if let Ok(r) = &r {
+                        keep_draws.borrow_mut().push((m.retained().clone(), k, (r.0, r.1, r.2)));
+                    }
+                    out.push(r);
+                }
+            }
+        }
+        Ok(out)
+    };
     loop {
         if scouted.runs.len() < n {
             work += top_up.top_up(scouted, n - scouted.runs.len())?;
@@ -979,7 +1019,7 @@ pub fn select(
                 }
             };
             if !lazy_ref {
-                let (p_ref, se_ref, share_ref, w) = walks.sample_cost(&reference, k_draw)?;
+                let (p_ref, se_ref, share_ref, w) = draw(&mut *walks, &reference, k_draw)?;
                 ref_price = Some((p_ref * scale, se_ref * scale, share_ref));
                 ref_trial.set(ref_price);
                 factor_from(p_ref * scale);
@@ -1023,13 +1063,27 @@ pub fn select(
             let prebuilt: Vec<std::sync::Mutex<Option<Model>>> = if k8_build() {
                 use rayon::prelude::*;
                 let _gm = motion_core::kt::enter(motion_core::kt::MODEL);
-                nominations
+                // LIMIT-M2 (ZLC_M2KEEP): a model an earlier round built, taken again.
+                let held: Vec<Option<Model>> = nominations.iter().map(|c| if m2keep { keep_models.borrow().iter().find(|(p, _)| *p == c.p).map(|x| x.1.clone()) } else { None }).collect();
+                let out: Vec<std::sync::Mutex<Option<Model>>> = nominations
                     .par_iter()
-                    .map(|c| {
+                    .zip(held)
+                    .map(|(c, h)| {
                         let skip = c.p == top || c.p == scouted.p || booked.iter().any(|(q, _)| *q == c.p);
-                        std::sync::Mutex::new(if skip { None } else { build(&c.p).ok() })
+                        std::sync::Mutex::new(if skip { None } else if h.is_some() { h } else { build(&c.p).ok() })
                     })
-                    .collect()
+                    .collect();
+                if m2keep {
+                    let mut km = keep_models.borrow_mut();
+                    for (c, m) in nominations.iter().zip(&out) {
+                        if let Some(m) = m.lock().unwrap().as_ref() {
+                            if !km.iter().any(|(p, _)| *p == c.p) {
+                                km.push((c.p.clone(), m.clone()));
+                            }
+                        }
+                    }
+                }
+                out
             } else {
                 Vec::new()
             };
@@ -1046,7 +1100,7 @@ pub fn select(
                         let (p, se, sh) = match ref_trial.get() {
                             Some((p, se, sh)) => (p / scale, se / scale, sh),
                             None => {
-                                let (p, se, sh, w) = walks.sample_cost(&reference, k_draw)?;
+                                let (p, se, sh, w) = draw(&mut *walks, &reference, k_draw)?;
                                 work += w;
                                 ref_trial.set(Some((p * scale, se * scale, sh)));
                                 factor_from(p * scale);
@@ -1099,7 +1153,7 @@ pub fn select(
                         // research/merge: the table reads the reference's trial (nodes a step, scene factor); drawn here
                         // if the lazy reference (ZLC_Y3PRICE=lazyref) has not drawn it yet.
                         if ref_trial.get().is_none() {
-                            let (p_r, se_r, sh_r, w) = walks.sample_cost(&reference, k_draw)?;
+                            let (p_r, se_r, sh_r, w) = draw(&mut *walks, &reference, k_draw)?;
                             *work += w;
                             ref_trial.set(Some((p_r * scale, se_r * scale, sh_r)));
                             factor_from(p_r * scale);
@@ -1109,7 +1163,7 @@ pub fn select(
                     } else {
                         None
                     };
-                    let (mut p, mut se, mut sh, w) = match tabled { Some(t) => t, None => walks.sample_cost(&model, if own { k_draw } else { k_first })? };
+                    let (mut p, mut se, mut sh, w) = match tabled { Some(t) => t, None => draw(&mut *walks, &model, if own { k_draw } else { k_first })? };
                     crate::study::yt(&format!("price {} sampled {}", cj.p.states.len(), if tabled.is_some() { 0 } else if own { k_draw } else { k_first }));
                     (p, se) = (p * scale, se * scale);
                     *work += w;
@@ -1120,7 +1174,7 @@ pub fn select(
                             eprintln!("K6PRICETABLE {} states: the table's price {p:.3e} does not settle the walk; probed", cj.p.states.len());
                         }
                         if !sure {
-                            let (p2, se2, sh2, w) = walks.sample_cost(&model, k_draw)?;
+                            let (p2, se2, sh2, w) = draw(&mut *walks, &model, k_draw)?;
                             (p, se, sh) = (p2 * scale, se2 * scale, sh2);
                             *work += w;
                         }
@@ -1144,14 +1198,14 @@ pub fn select(
                     let table_on = std::env::var("ZLC_K6PRICETABLE").is_ok();
                     let tab: Vec<bool> = models.iter().map(|m| table_on && m.is_explicit()).collect();
                     if tab.iter().any(|&t| t) && ref_trial.get().is_none() {
-                        let (p_r, se_r, sh_r, w) = walks.sample_cost(&reference, k_draw)?;
+                        let (p_r, se_r, sh_r, w) = draw(&mut *walks, &reference, k_draw)?;
                         work += w;
                         ref_trial.set(Some((p_r * scale, se_r * scale, sh_r)));
                         factor_from(p_r * scale);
                         crate::study::yt("price reference (for the table)");
                     }
                     let refs: Vec<&Model> = models.iter().zip(&tab).filter(|(_, &t)| !t).map(|(m, _)| m).collect();
-                    let mut drawn = if refs.is_empty() { Vec::new() } else { walks.sample_cost_many(&refs, k_first)? }.into_iter();
+                    let mut drawn = if refs.is_empty() { Vec::new() } else { draw_many(&mut *walks, &refs, k_first)? }.into_iter();
                     let priced: Vec<Result<(f64, f64, f64, Work), String>> = models.iter().zip(&tab).map(|(m, &t)| if t { Ok(table_price(m, table_factor.get())) } else { drawn.next().expect("drawn") }).collect();
                     crate::study::yt("price batch sampled");
                     for (((j, model), r), &t) in todo.into_iter().zip(models).zip(priced).zip(&tab) {
@@ -1164,7 +1218,7 @@ pub fn select(
                             eprintln!("K6PRICETABLE {} states: the table's price {p:.3e} does not settle the walk; probed", nominations[j].p.states.len());
                         }
                         if !sure {
-                            let (p2, se2, sh2, w) = walks.sample_cost(&model, k_draw)?;
+                            let (p2, se2, sh2, w) = draw(&mut *walks, &model, k_draw)?;
                             (p, se, sh) = (p2 * scale, se2 * scale, sh2);
                             work += w;
                         }
