@@ -296,6 +296,12 @@ fn point_rates(model: &Model, path: &Path, i: usize, cand: bool) -> Result<(Opti
     Ok((mask, node, rates))
 }
 
+/// LIMIT-M2 (item 3, ZLC_M2CANDX): the prototype takes the candidates with excited states too (with K_f).
+fn m2candx() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ZLC_M2CANDX").is_ok())
+}
+
 /// LIMIT-M2 (item 2, ZLC_M2LAND): the reference's landings and its start's e_fibre on the prototype's node.
 fn m2land() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -370,7 +376,8 @@ fn make(model: &Model, path: &Path, i: usize, k: usize, lag: bool, cand: bool, s
 /// LIMIT-M2 (item 2): whether node i of a scan from `from` is one a landing or the start reads on the prototype (its
 /// dual's second iterate made, its dual, C, W_g and K kept).
 fn keeps(cand: bool, i: usize, from: usize, landing: &[usize]) -> bool {
-    m2land() && !cand && (i == from || landing.contains(&i))
+    // A candidate's node holds the dual only with K_f (one with excited states, ZLC_M2CANDX: `make_with`).
+    m2land() && (i == from || landing.contains(&i)) && (!cand || m2candx())
 }
 
 thread_local! {
@@ -401,7 +408,11 @@ fn make_with(model: &Model, path: &Path, i: usize, k: usize, lag: bool, cand: bo
     let ground: Vec<usize> = blocks.iter().map(|b| b.iter().filter(|&&i| states[i] < GROUND).count()).collect();
     // A candidate: no K_f (the product's `with_fast` makes none on a model without excited states) and no ground
     // refinement (the product makes a candidate's sites without the reference's ground counts).
-    let o = Opts { k, kf: !cand, judge: true, dual_map: keep };
+    // LIMIT-M2 (item 3): a candidate with excited states takes K_f (the product's `with_fast`), as the reference.
+    let excited = states.iter().any(|&st| st >= GROUND);
+    let kf = !cand || (excited && m2candx());
+    let keep = keep && kf;
+    let o = Opts { k, kf, judge: true, dual_map: keep };
     let kernel_of = |node: &motion_model::NodeRef, sc: &mut Scratch, tl: &mut Tally| {
         super::kernel::SOLVE_ERR.with(|e| e.set(0.0));
         let _g = motion_core::kt::enter(cls(cand, motion_core::kt::R_KERNEL, motion_core::kt::K_KERNEL));
@@ -691,7 +702,11 @@ impl PNode {
             fast.data[pl] = bd[fi];
         }
         let fb = self.unembed(&fast);
-        let top = (0..m).map(|a| fb[(a, a)].abs()).fold(0.0, f64::max);
+        // The shown rows: a candidate's through its shown lift (the folded-out states' too), the reference's diagonal.
+        let top = match &self.cx {
+            Some(cx) => lift_rows(&cx.lift, &nd.states, m, n, &fb.data).iter().map(|x| x.abs()).fold(0.0, f64::max),
+            None => (0..m).map(|a| fb[(a, a)].abs()).fold(0.0, f64::max),
+        };
         Ok(top / tr.abs())
     }
 
@@ -840,7 +855,7 @@ pub(crate) fn scan_ref(paths: &Paths, path: &Path, model: &Model, k: usize, can_
 pub(crate) fn scan_cand(paths: &Paths, path: &Path, model: &Model, k: usize, can_grow: bool, base: usize, from: usize, begin: &mut Begin, landing: &[usize]) -> Option<Result<Scanned, String>> {
     // Only a candidate of ground states alone (G): one with excited states takes K_f (the product's `with_fast`), not
     // checked here against the product -- its scan stays the product's.
-    if model.retained().states.iter().any(|&st| st >= GROUND) {
+    if model.retained().states.iter().any(|&st| st >= GROUND) && !m2candx() {
         return None;
     }
     scan_impl(true, paths, path, model, k, can_grow, base, from, begin, landing)
@@ -1129,7 +1144,7 @@ fn scan_impl(cand: bool, paths: &Paths, path: &Path, model: &Model, k: usize, ca
                 // e_fibre: the product's own start (its dual), on V; LIMIT-M2 (item 2): the prototype's node where it holds
                 // the dual.
                 let _gp = motion_core::kt::enter(motion_core::kt::R_PSITE);
-                if m2land() && !cand && held[&i].dual_held() {
+                if m2land() && held[&i].dual_held() {
                     out.e_fibre = held[&i].e_fibre(ground, &ws[V].x, lag)?;
                 } else if let Some(mut site) = product_site(model, path, i, k, lag, cand)? {
                     let (_, e_fibre, _) = crate::paths::start::enter(&mut site, crate::paths::start::Target::Ground(ground), 0, true)?;
@@ -1527,7 +1542,7 @@ fn arrive_node(out: &mut Scanned, held: &BTreeMap<usize, PNode>, arrs: &[Arr], r
             };
             d_suff = d;
             out.checks.push(Check { node: i, d, solve: nd.solve_err, ratio: nd.ratio });
-            if landing.contains(&i) && m2land() && !cand && nd.dual_held() {
+            if landing.contains(&i) && m2land() && nd.dual_held() {
                 if let Some(l) = nd.landed(&rho) {
                     out.landed.push(l);
                 }
