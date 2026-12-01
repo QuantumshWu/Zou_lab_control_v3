@@ -61,7 +61,7 @@ fn limit_s_pair() {
     eprintln!("LIMS scene {name} tau {tau} trajectories {ntraj} steps {steps} readings every {every}; us/step existing {:.2} prototype {:.2}; fallbacks {}", us[0], us[1], crate::step::FALLBACKS.with(|c| c.get()));
     {
         use motion_model::limit_a_counters as lc;
-        eprintln!("LIMS lean nodes laid {} laid again at more terms {} read again in full {}; lean terms (generator, jump) {} {}", lc::LEAN_LAID.load(Relaxed), lc::LEAN_MORE.load(Relaxed), lc::LEAN_AGAIN.load(Relaxed), lc::LEAN_J_READ[0].load(Relaxed), lc::LEAN_J_READ[1].load(Relaxed));
+        eprintln!("LIMS lean nodes laid {} laid again at more terms {} read again in full {}; lean terms (generator, jump) {} {}", lc::LEAN_LAID.with(|c| c.get()), lc::LEAN_MORE.with(|c| c.get()), lc::LEAN_AGAIN.with(|c| c.get()), lc::LEAN_J_READ[0].load(Relaxed), lc::LEAN_J_READ[1].load(Relaxed));
     }
     let (mut same_jumps, mut tot) = (0, [0u64; 2]);
     let (mut wk, mut dev) = ([0.0f64; 2], [[0.0f64; 2]; 2]);
@@ -224,7 +224,7 @@ fn limit_s_node() {
         );
     }
     let lc = &motion_model::limit_a_counters::LEAN_J_READ;
-    eprintln!("LIMSN2 lean laid {} laid again at more terms {} read again in full {}; tables' lean terms (generator, jump) {} {}", motion_model::limit_a_counters::LEAN_LAID.load(Relaxed), motion_model::limit_a_counters::LEAN_MORE.load(Relaxed), motion_model::limit_a_counters::LEAN_AGAIN.load(Relaxed), lc[0].load(Relaxed), lc[1].load(Relaxed));
+    eprintln!("LIMSN2 lean laid {} laid again at more terms {} read again in full {}; tables' lean terms (generator, jump) {} {}", motion_model::limit_a_counters::LEAN_LAID.with(|c| c.get()), motion_model::limit_a_counters::LEAN_MORE.with(|c| c.get()), motion_model::limit_a_counters::LEAN_AGAIN.with(|c| c.get()), lc[0].load(Relaxed), lc[1].load(Relaxed));
 }
 
 /// LIMIT_S part 2 (LIMIT_N2 §5.6): tilt0's explicit 9-state model (states 0–7 and 25, the existing step), tables

@@ -198,11 +198,13 @@ pub fn lean_node() -> bool {
 /// the rest as the full node, the Chebyshev degrees cut and the single-precision table); a node whose own tails are
 /// beyond the share is read again in full (`LEAN_AGAIN`), as the full node takes a term more there.
 pub static LEAN_PIECE: AtomicBool = AtomicBool::new(false);
-/// LIMIT_S part 2: lean nodes laid, and of them read again in full (their tails beyond the share).
-pub static LEAN_LAID: AtomicU64 = AtomicU64::new(0);
-pub static LEAN_AGAIN: AtomicU64 = AtomicU64::new(0);
-/// LIMIT_S part 2: lean nodes laid again lean at more terms (their own tails asked them).
-pub static LEAN_MORE: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    /// LIMIT_S part 2 (this thread's): lean nodes laid, of them with terms laid on top (their own tails asked them),
+    /// and read again in full (beyond the share with every lean term).
+    pub static LEAN_LAID: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub static LEAN_MORE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub static LEAN_AGAIN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 /// LIMIT_S part 2: the last purchase's lean terms [generator, jump] (the tests' print).
 pub static LEAN_J_READ: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 thread_local! {

@@ -998,7 +998,10 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     };
     let lean = crate::limit_a_counters::lean_node();
     // LIMIT_S part 2: the lean node by piece -- the tables' terms per kind, every node's own deviation (no cache)
-    let lean_piece = lean && !making.lift && tables.lean_j[0] > 0 && crate::limit_a_counters::LEAN_PIECE.load(std::sync::atomic::Ordering::Relaxed) && crate::limit_a_counters::LEAN_F32.load(std::sync::atomic::Ordering::Relaxed);
+    // (by piece, the prototype's first-node cache is never read, a reading's lifted node included: that node is the
+    // full one, D8–D11 at its own point)
+    let by_piece = lean && tables.lean_j[0] > 0 && crate::limit_a_counters::LEAN_PIECE.load(std::sync::atomic::Ordering::Relaxed);
+    let lean_piece = by_piece && !making.lift && crate::limit_a_counters::LEAN_F32.load(std::sync::atomic::Ordering::Relaxed);
     // the terms per kind: the tables' (`LEAN_J_AT` a research override, unset)
     let lean_j = crate::limit_a_counters::LEAN_J_AT.with(|c| c.get()).unwrap_or(tables.lean_j);
     if lean && sc.lean_of != tables as *const Tables as usize {
@@ -1006,8 +1009,8 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
         sc.lean_segs.clear();
         sc.lean_of = tables as *const Tables as usize;
     }
-    let cached = if lean && !lean_piece { sc.lean.iter().find(|c| c.0 == piece).map(|c| (c.0, c.1, c.2)) } else { None };
-    let cached_jk = if lean && !lean_piece { sc.lean.iter().find(|c| c.0 == piece).map(|c| (c.3, c.4)) } else { None };
+    let cached = if lean && !by_piece { sc.lean.iter().find(|c| c.0 == piece).map(|c| (c.0, c.1, c.2)) } else { None };
+    let cached_jk = if lean && !by_piece { sc.lean.iter().find(|c| c.0 == piece).map(|c| (c.3, c.4)) } else { None };
     work += read_norms(fold, tables, piece, point, sc)?;
     stage(0, &mut clock, work, &mut last);
     // D3 (the terms J < J*, the bought pair's larger: the kernel's one pass reads them), the weights, D4.
@@ -1155,7 +1158,7 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
             }
             if more > 0 || need[0] == 0 || need[1] == 0 {
                 // no lean terms bring it within the share: the full node (its D11 goes on to the held terms, beyond)
-                crate::limit_a_counters::LEAN_AGAIN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crate::limit_a_counters::LEAN_AGAIN.with(|c| c.set(c.get() + 1));
                 let again = node.start(point.r, point.kappa, point.t, making);
                 crate::limit_a_counters::NO_LEAN.with(|c| c.set(true));
                 let made = node_into(fold, tables, point, making, rule, inputs, split, sc, node);
@@ -1166,7 +1169,7 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
             }
             // the terms its own tails ask, laid on top (as the full node's D11 lays a term more)
             more += 1;
-            crate::limit_a_counters::LEAN_MORE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::limit_a_counters::LEAN_MORE.with(|c| c.set(c.get() + 1));
             let top = need[0].max(need[1]);
             if top > reached {
                 work += coords(fold, point, sc, reached, top, tables.held);
@@ -1180,7 +1183,7 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
         }
         j = laid[0].max(laid[1]);
         lean_most = most;
-        crate::limit_a_counters::LEAN_LAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::limit_a_counters::LEAN_LAID.with(|c| c.set(c.get() + 1));
     }
     let mut most = if cached.is_some() { [[0.0f64; 2]; KINDS] } else if lean_piece { lean_most } else { loop {
         let most = kinds(&sc.cells, node);
@@ -1297,7 +1300,7 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
             kind_terms = kinds_own_terms(sc, row, &most0, share, tables.held, j);
         }
     }
-    if lean && !lean_piece {
+    if lean && !by_piece {
         // per kind (generator, jump) the least J whose own tails are within the share, as D8 does for all kinds
         // together; the deviation with the kinds' own tails in place of the common one (the account)
         let mut jk = [j; 2];
@@ -1701,7 +1704,10 @@ fn lean_lay(fold: &FoldPlan, tables: &Tables, piece: usize, jfrom: [usize; 2], j
                 }
             }
         }
-        crate::limit_a_counters::LEAN_BYTES.fetch_add((ls.terms * m * 2 * kp * 4) as u64, std::sync::atomic::Ordering::Relaxed);
+        // part 2: the process-wide counters only while counting (16 threads on one cache line cost the lean node its gain)
+        if crate::limit_a_counters::on() {
+            crate::limit_a_counters::LEAN_BYTES.fetch_add((ls.terms * m * 2 * kp * 4) as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         if ls.kept == 0 {
             continue;
         }
@@ -1920,7 +1926,9 @@ fn lean_lay(fold: &FoldPlan, tables: &Tables, piece: usize, jfrom: [usize; 2], j
             c.3 = nj as u64;
         }
     }
-    crate::limit_a_counters::LEAN_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if crate::limit_a_counters::on() {
+        crate::limit_a_counters::LEAN_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     Work(counted)
 }
 
