@@ -933,8 +933,13 @@ impl Kernel {
         for &(a, b, _, g, _) in &self.small {
             self.amp[a as usize] += ab(g) * tau * ab(self.y[b as usize]);
         }
-        for p in 0..n {
-            self.amp[p] *= (self.lam[p].im.abs() * tau).exp().max(1.0);
+        if GAMP.load(std::sync::atomic::Ordering::Relaxed) {
+            // LIMIT_S part 5: the explicit kernel's bound in x (`limit_f16::amp_in_x`, one implementation)
+            crate::limit_f16::amp_in_x(&self.w, &self.pairs, n, inp.x0, &mut self.amp);
+        } else {
+            for p in 0..n {
+                self.amp[p] *= (self.lam[p].im.abs() * tau).exp().max(1.0);
+            }
         }
         ksub(on, 9, &mut sclock);
         let blocks = inp.blocks;
@@ -982,7 +987,7 @@ impl Kernel {
                 Some(k) => self.sig[e] * per > inp.tol * k,
                 None => self.sig[e] > inp.tol * scale,
             };
-            if big || ring > inp.tol {
+            if big || ring > inp.tol || crate::limit_f16::KEEP_ALL_HERE.with(|c| c.get()) {
                 self.kept.push((a, b));
                 rates.push((self.lam[ai] - self.lam[bi]).re.abs());
             } else {
@@ -4425,6 +4430,8 @@ thread_local! {
 pub(crate) static FAST_ABS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// LIMIT STUDY F: the walk's block mat-vecs with the block sizes constants (3 + 5 or 5 + 3), fused multiply-adds.
+/// LIMIT_S part 5 (`LIMS_GAMP=1`, default off): the G kernel's pair amplitudes by the bound in x (`limit_f16::amp_in_x`).
+pub(crate) static GAMP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// LIMIT_S part 4 (`LIMS_GWALK=1`, default off): the G kernel's walk by `limit_f16::expm_block` with its rests booked.
 pub(crate) static GWALK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub(crate) static FIX35: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

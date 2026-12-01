@@ -384,3 +384,403 @@ fn all_ground_unchanged() {
     eprintln!("LIMSX ground: {} trajectories, jumps {:?}; equal {}", off.len(), off.iter().map(|o| o.jumps).collect::<Vec<_>>(), off == on);
     assert!(!model.is_explicit() && off == on);
 }
+
+/// LIMIT_S part 5: RK4 on a kernel input's own generator (`OwnedIn`, block centres out as the kernel's frame), the
+/// state and ln N = ln(‖x‖²/‖x(0)‖²) at each of `times` (ascending, in [0, τ]), at most `per_tau` steps a τ.
+pub(crate) fn rk4_at(inp: &crate::limit_f16::StepIn, centre: &[f64], times: &[f64], per_tau: f64) -> Vec<(f64, Vec<motion_core::C64>)> {
+    use motion_core::C64;
+    let n = inp.n;
+    let apply = |t: f64, x: &[C64], out: &mut [C64]| {
+        for p in 0..n {
+            let mut acc = C64::ZERO;
+            for q in 0..n {
+                acc = acc.mul_add(inp.g0[p * n + q], x[q]);
+            }
+            acc -= x[p].scale(centre[p]);
+            for (m, nu, pk) in &inp.gk {
+                let ph = *pk * C64::cis(-nu * t);
+                let mut a2 = C64::ZERO;
+                for q in 0..n {
+                    let mut e = C64::ZERO;
+                    for (pw, part) in m.iter().enumerate() {
+                        if let Some(g) = part {
+                            e += g[p * n + q].scale(t.powi(pw as i32));
+                        }
+                    }
+                    a2 = a2.mul_add(e, x[q]);
+                }
+                acc += ph * a2;
+            }
+            out[p] = C64::new(acc.im, -acc.re);
+        }
+    };
+    let norm0: f64 = inp.x0.iter().map(|c| c.norm_sqr()).sum();
+    let mut x = inp.x0.to_vec();
+    let (mut k1, mut k2, mut k3, mut k4, mut yv) = (vec![C64::ZERO; n], vec![C64::ZERO; n], vec![C64::ZERO; n], vec![C64::ZERO; n], vec![C64::ZERO; n]);
+    let mut t = 0.0f64;
+    let mut out = Vec::new();
+    for &target in times {
+        let span = target - t;
+        if span > 0.0 {
+            let steps = ((span / inp.tau * per_tau).ceil() as usize).max(1);
+            let dt = span / steps as f64;
+            for _ in 0..steps {
+                apply(t, &x, &mut k1);
+                for p in 0..n {
+                    yv[p] = x[p] + k1[p].scale(0.5 * dt);
+                }
+                apply(t + 0.5 * dt, &yv, &mut k2);
+                for p in 0..n {
+                    yv[p] = x[p] + k2[p].scale(0.5 * dt);
+                }
+                apply(t + 0.5 * dt, &yv, &mut k3);
+                for p in 0..n {
+                    yv[p] = x[p] + k3[p].scale(dt);
+                }
+                apply(t + dt, &yv, &mut k4);
+                for p in 0..n {
+                    x[p] = x[p] + (k1[p] + k2[p].scale(2.0) + k3[p].scale(2.0) + k4[p]).scale(dt / 6.0);
+                }
+                t += dt;
+            }
+        }
+        t = target;
+        let nr: f64 = x.iter().map(|c| c.norm_sqr()).sum();
+        out.push(((nr / norm0).ln(), x.clone()));
+    }
+    out
+}
+
+/// LIMIT_S part 5: the jump pieces the step wrote (`LIMS_JDUMP`; `LIMS_REPLAY=<dir>`) replayed: the kernel run as the step
+/// runs it (the whole piece, the jump search, the run to s*), each against RK4 (`LIMS_NREF` steps a τ, default 40000;
+/// `LIMS_NREF2` a second RK4 for its own convergence): ln N on the whole run's nodes, the search's partial gap at s*, the
+/// run to s* and its nodes, and the states at s*.
+#[test]
+#[ignore = "limit study S: run by name"]
+fn limit_s_replay() {
+    use crate::limit_f16::{Kernel as K16, StepIn as In16};
+    use motion_core::C64;
+    let dir = std::env::var("LIMS_REPLAY").expect("LIMS_REPLAY=<dir>");
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "txt")).collect();
+    files.sort();
+    let most = envf("LIMS_REPLAY_N", 1e9) as usize;
+    let nref = envf("LIMS_NREF", 40000.0);
+    let nref2 = envf("LIMS_NREF2", 0.0);
+    let fresh = || {
+        let mut k = K16::default();
+        k.taylor = 3;
+        k.magnus2 = true;
+        k
+    };
+    let rel = |a: &[C64], b: &[C64]| -> f64 {
+        let d: f64 = a.iter().zip(b).map(|(x, y)| (*x - *y).norm_sqr()).sum();
+        let s: f64 = b.iter().map(|y| y.norm_sqr()).sum();
+        (d / s).sqrt()
+    };
+    for path in files.iter().take(most) {
+        let own = crate::step::OwnedIn::read(path.to_str().unwrap());
+        let m = own.meta.clone();
+        crate::limit_f16::WALK_CTL.store(m[9] > 0.0, Relaxed);
+        crate::limit_f16::AMP_BOUND.store(m[10] > 0.0, Relaxed);
+        crate::limit_f16::KEEP_ALL.store(m[11] > 0.0, Relaxed);
+        crate::limit_f16::M2X.store(envf("LIMS_M2X", 0.0) > 0.0, Relaxed);
+        let inp = own.input();
+        let len = inp.tau;
+        let mut whole = fresh();
+        whole.run(&inp);
+        let target = m[2];
+        let sj = whole.jump_time(&inp, target, 1e-12 * len).unwrap_or(f64::NAN);
+        let inp2 = In16 { tau: sj, gk: inp.gk.clone(), sums: inp.sums.clone(), grads: inp.grads.clone(), ..inp };
+        let mut part = fresh();
+        part.run(&inp2);
+        let ia = whole.node_s.partition_point(|&t| t <= sj).max(1) - 1;
+        let mut xs = Vec::new();
+        let search = whole.x_at(&inp, sj, &mut xs);
+        // RK4 at the whole run's nodes, s* and the run to s*'s nodes
+        let mut times: Vec<f64> = whole.node_s.iter().chain(part.node_s.iter()).copied().chain([sj]).filter(|&t| t > 0.0).collect();
+        times.sort_by(|a, b| a.total_cmp(b));
+        times.dedup();
+        let at = |t: f64| -> usize { times.iter().position(|&q| q == t).unwrap() };
+        let r = rk4_at(&inp, &whole.centre, &times, nref);
+        let (ln_ref, x_ref) = (r[at(sj)].0, r[at(sj)].1.clone());
+        let conv = if nref2 > 0.0 {
+            let r2 = rk4_at(&inp, &whole.centre, &times, nref2);
+            r.iter().zip(&r2).map(|(a, b)| (a.0 - b.0).abs()).fold(0.0, f64::max)
+        } else {
+            f64::NAN
+        };
+        if envf("LIMS_RV_NODES", 0.0) > 0.0 {
+            for (&s, &l) in whole.node_s.iter().zip(&whole.node_ln) {
+                if s > 0.0 {
+                    eprintln!("LIMS5N {s:.6e} {l:.9e} {:.9e}", r[at(s)].0);
+                }
+            }
+        }
+        let node_d: Vec<f64> = whole.node_s.iter().zip(&whole.node_ln).map(|(&s, &l)| if s > 0.0 { (l - r[at(s)].0).abs() } else { 0.0 }).collect();
+        let part_d = part.node_s.iter().zip(&part.node_ln).map(|(&s, &l)| if s > 0.0 { (l - r[at(s)].0).abs() } else { 0.0 }).fold(0.0, f64::max);
+        let to_ia = node_d[..=ia].iter().copied().fold(0.0, f64::max);
+        eprintln!(
+            "LIMS5 replay {}: piece from {:.4}tau len {:.4e} s* {:.4e} (step's {:.4e}); points whole {} part {} (step's {} {}); gap {ia} [{:.4e}, {:.4e}] of {} nodes; whole law {:.6e} (step's {:.6e}) RK4 {:.6e}",
+            path.file_name().unwrap().to_string_lossy(),
+            m[0] / m[1],
+            len,
+            sj,
+            m[3],
+            whole.points,
+            part.points,
+            m[7],
+            m[8],
+            whole.node_s[ia],
+            whole.node_s.get(ia + 1).copied().unwrap_or(f64::NAN),
+            whole.node_s.len(),
+            whole.law,
+            m[6],
+            r[r.len() - 1].0
+        );
+        eprintln!(
+            "LIMS5   ln N at s*: RK4 {ln_ref:.6e}; search {search:.6e} (d {:.2e}); run to s* {:.6e} (d {:.2e}); whole's nodes |d| to the gap {to_ia:.2e}, at its right end {:.2e}, largest {:.2e}; run to s*'s nodes largest {part_d:.2e}; RK4 own (NREF2) {conv:.1e}",
+            search - ln_ref,
+            part.law,
+            part.law - ln_ref,
+            node_d.get(ia + 1).copied().unwrap_or(f64::NAN),
+            node_d.iter().copied().fold(0.0, f64::max)
+        );
+        eprintln!(
+            "LIMS5   state at s*: |x_search - RK4|/|x| {:.2e}; |x_part - RK4|/|x| {:.2e}; booked: whole walk {:.2e} part walk {:.2e} gap {:.2e} (step's {:.2e} {:.2e} {:.2e}); |Omega_1| max a gap whole {:.2e} part {:.2e}",
+            rel(&xs, &x_ref),
+            rel(&part.x_end, &x_ref),
+            whole.walk_err,
+            part.walk_err,
+            whole.gap_err_at(sj),
+            m[12],
+            m[13],
+            m[14],
+            whole.walk_rmax,
+            part.walk_rmax
+        );
+        if m.len() > 16 {
+            // the step's resolved run to s* (2x points up to 60, every pair) against RK4, and the run to s* again at 60
+            let mut kf = fresh();
+            kf.force_points = 60;
+            kf.run(&inp2);
+            let tf: Vec<f64> = kf.node_s.iter().copied().filter(|&t| t > 0.0).collect();
+            let rf = rk4_at(&inp2, &kf.centre, &tf, nref);
+            let worst = kf.node_ln[1..].iter().zip(&rf).map(|(l, r)| (l - r.0).abs()).fold(0.0, f64::max);
+            eprintln!("LIMS5   resolved (step's) {:.6e} d {:.2e}; run to s* at 60 points {:.6e} d {:.2e} (its nodes largest {worst:.2e})", m[16], m[16] - ln_ref, kf.law, kf.law - rf[rf.len() - 1].0);
+        }
+        // LIMIT_S part 5: the whole run again with more points (`LIMS_RV_POINTS`, e.g. "2,3": times its own; at most
+        // 60) and without Omega_2 (`LIMS_RV_M2=1`): ln N at the end and the largest |d ln N| on its own nodes against RK4
+        let variants: Vec<f64> = std::env::var("LIMS_RV_POINTS").ok().map(|v| v.split(',').map(|x| x.parse().unwrap()).collect()).unwrap_or_default();
+        let mut cases: Vec<(usize, bool)> = variants.iter().map(|&f| (((whole.points as f64 * f).round() as usize).min(60), true)).collect();
+        if envf("LIMS_RV_M2", 0.0) > 0.0 {
+            cases.push((0, false));
+        }
+        for (fp, m2) in cases {
+            let mut kv = fresh();
+            kv.force_points = fp;
+            kv.magnus2 = m2;
+            kv.run(&inp);
+            let tv: Vec<f64> = kv.node_s.iter().copied().filter(|&t| t > 0.0).collect();
+            let rv = rk4_at(&inp, &kv.centre, &tv, nref);
+            let worst = kv.node_ln[1..].iter().zip(&rv).map(|(l, r)| (l - r.0).abs()).fold(0.0, f64::max);
+            let xe = rel(&kv.x_end, &rv[rv.len() - 1].1);
+            eprintln!("LIMS5   variant points {} magnus2 {m2}: law - RK4 {:.2e}, largest node |d ln N| {worst:.2e}, |x_end - RK4|/|x| {xe:.2e}, booked walk {:.2e}", kv.points, kv.law - rv[rv.len() - 1].0, kv.walk_err);
+        }
+    }
+}
+
+/// LIMIT_S part 5: RK4 over a whole kernel input with the kick's sums by Simpson on the same grid (as `limit_f9`):
+/// (kick, x(τ), ln N(τ)).
+pub(crate) fn rk4_kick(inp: &crate::limit_f16::StepIn, centre: &[f64], per_tau: f64) -> ([f64; 3], Vec<motion_core::C64>, f64, Vec<motion_core::C64>) {
+    use motion_core::C64;
+    let n = inp.n;
+    let nref = ((per_tau as usize) / 2 * 2).max(2);
+    let dt = inp.tau / nref as f64;
+    let lagw = |t: f64, j: Option<usize>| match j {
+        None => 1.0,
+        Some(j) => {
+            let s = inp.lag.0 + t / inp.lag.1;
+            [2.0 * s * s - s, 1.0 - 4.0 * s * s, 2.0 * s * s + s][j]
+        }
+    };
+    let nq = inp.sums.len();
+    let mut sref = vec![C64::ZERO; nq * n * n];
+    let norm0: f64 = inp.x0.iter().map(|c| c.norm_sqr()).sum();
+    let mut x = inp.x0.to_vec();
+    for i in 0..=nref {
+        let t = i as f64 * dt;
+        let wt = if i == 0 || i == nref { 1.0 } else if i % 2 == 1 { 4.0 } else { 2.0 } * dt / 3.0;
+        let nr: f64 = x.iter().map(|c| c.norm_sqr()).sum();
+        for (q, &(nk, pk, j)) in inp.sums.iter().enumerate() {
+            let c = (pk * C64::cis(-nk * t)).scale(wt / nr * lagw(t, j));
+            for a in 0..n {
+                for b in 0..n {
+                    sref[q * n * n + a * n + b] += c * x[a] * x[b].conj();
+                }
+            }
+        }
+        if i == nref {
+            break;
+        }
+        let r = rk4_at_from(inp, centre, &x, t, t + dt);
+        x = r;
+    }
+    let mut kick = [0.0f64; 3];
+    for (i, k) in kick.iter_mut().enumerate() {
+        let mut f = 0.0;
+        for q in 0..nq {
+            let gm = inp.grads[q][i];
+            for p in 0..n {
+                for r in 0..n {
+                    f += (gm[p * n + r] * sref[q * n * n + r * n + p]).re;
+                }
+            }
+        }
+        *k = -f;
+    }
+    let ln = (x.iter().map(|c| c.norm_sqr()).sum::<f64>() / norm0).ln();
+    (kick, x, ln, sref)
+}
+
+/// One RK4 step of the kernel input's generator (block centres out) from t0 to t1.
+fn rk4_at_from(inp: &crate::limit_f16::StepIn, centre: &[f64], x: &[motion_core::C64], t0: f64, t1: f64) -> Vec<motion_core::C64> {
+    use motion_core::C64;
+    let n = inp.n;
+    let apply = |t: f64, x: &[C64], out: &mut [C64]| {
+        for p in 0..n {
+            let mut acc = C64::ZERO;
+            for q in 0..n {
+                acc = acc.mul_add(inp.g0[p * n + q], x[q]);
+            }
+            acc -= x[p].scale(centre[p]);
+            for (m, nu, pk) in &inp.gk {
+                let ph = *pk * C64::cis(-nu * t);
+                let mut a2 = C64::ZERO;
+                for q in 0..n {
+                    let mut e = C64::ZERO;
+                    for (pw, part) in m.iter().enumerate() {
+                        if let Some(g) = part {
+                            e += g[p * n + q].scale(t.powi(pw as i32));
+                        }
+                    }
+                    a2 = a2.mul_add(e, x[q]);
+                }
+                acc += ph * a2;
+            }
+            out[p] = C64::new(acc.im, -acc.re);
+        }
+    };
+    let dt = t1 - t0;
+    let (mut k1, mut k2, mut k3, mut k4, mut yv) = (vec![C64::ZERO; n], vec![C64::ZERO; n], vec![C64::ZERO; n], vec![C64::ZERO; n], vec![C64::ZERO; n]);
+    apply(t0, x, &mut k1);
+    for p in 0..n {
+        yv[p] = x[p] + k1[p].scale(0.5 * dt);
+    }
+    apply(t0 + 0.5 * dt, &yv, &mut k2);
+    for p in 0..n {
+        yv[p] = x[p] + k2[p].scale(0.5 * dt);
+    }
+    apply(t0 + 0.5 * dt, &yv, &mut k3);
+    for p in 0..n {
+        yv[p] = x[p] + k3[p].scale(dt);
+    }
+    apply(t1, &yv, &mut k4);
+    (0..n).map(|p| x[p] + (k1[p] + k2[p].scale(2.0) + k3[p].scale(2.0) + k4[p]).scale(dt / 6.0)).collect()
+}
+
+/// LIMIT_S part 5: the step's pieces sampled (`LIMS_JDUMP_EVERY`; files s*.txt, meta[17] = 0 a whole piece, 1 a run to
+/// s*) checked against RK4 as LIMIT_S §22.2 checks: truth = max(|x − x_RK4|/|x|, |Δ ln N|/2) at the run's end, booked =
+/// max(booked, tol) + walk_err (relative, what the step books a unit time), and the kick's relative error; one line a
+/// piece (`LIMS5C`).
+#[test]
+#[ignore = "limit study S: run by name"]
+fn limit_s_check() {
+    use crate::limit_f16::Kernel as K16;
+    let dir = std::env::var("LIMS_REPLAY").expect("LIMS_REPLAY=<dir>");
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.file_name().is_some_and(|x| x.to_string_lossy().starts_with('s'))).collect();
+    files.sort();
+    let most = envf("LIMS_REPLAY_N", 1e9) as usize;
+    let nref = envf("LIMS_NREF", 40000.0);
+    crate::limit_f16::M2X.store(envf("LIMS_M2X", 0.0) > 0.0, Relaxed);
+    for path in files.iter().take(most) {
+        let own = crate::step::OwnedIn::read(path.to_str().unwrap());
+        let m = own.meta.clone();
+        crate::limit_f16::WALK_CTL.store(m[9] > 0.0, Relaxed);
+        crate::limit_f16::AMP_BOUND.store(m[10] > 0.0, Relaxed);
+        crate::limit_f16::KEEP_ALL.store(m[11] > 0.0, Relaxed);
+        let mut inp = own.input();
+        // knobs: the cap (LIMS_CK_CAP; a large value = no Filon pair), the points (LIMS_CK_POINTS), the dressing
+        // (LIMF_DRESS9 bits, as limit_f9)
+        if let Some(c) = std::env::var("LIMS_CK_CAP").ok().and_then(|v| v.parse::<f64>().ok()) {
+            inp.cap = Some(c);
+        }
+        let d9 = envf("LIMF_DRESS9", 0.0) as u64;
+        crate::limit_f16::DRESS9.store(d9 & 1 != 0, Relaxed);
+        crate::limit_f16::DRESS9_NEG.store(d9 & 2 != 0, Relaxed);
+        crate::limit_f16::DRESS9_EXACT.store(d9 & 4 != 0, Relaxed);
+        crate::limit_f16::DRESS9_ALL.store(d9 & 8 != 0, Relaxed); crate::limit_f16::DRESS9_EVERY.store(d9 & 16 != 0, Relaxed);
+        let mut k = K16::default();
+        k.taylor = 3;
+        k.magnus2 = true;
+        k.force_points = envf("LIMS_CK_POINTS", 0.0) as usize;
+        k.run(&inp);
+        let per = nref * inp.tau / m[1];
+        let (kick, x_ref, ln_ref, sref) = rk4_kick(&inp, &k.centre, per.max(2000.0));
+        let d: f64 = k.x_end.iter().zip(&x_ref).map(|(a, b)| (*a - *b).norm_sqr()).sum();
+        let sx: f64 = x_ref.iter().map(|b| b.norm_sqr()).sum();
+        let truth = (d / sx).sqrt().max((k.law - ln_ref).abs() / 2.0);
+        let booked = k.booked.max(inp.tol) + k.walk_err;
+        let kn = kick.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-300);
+        let kerr = (0..3).map(|i| (k.kick[i] - kick[i]).powi(2)).sum::<f64>().sqrt() / kn;
+        let kap = inp.grads.len();
+        eprintln!(
+            "LIMS5C {} kind {} from {:.4} len/tau {:.4} points {} |Omega_1| {:.2e}: truth {truth:.3e} booked {booked:.3e} ratio {:.3e}; dlnN {:.2e}; kick rel {kerr:.3e} (|k| {kn:.3e}, sums {kap}); Filon {} kept {}",
+            path.file_name().unwrap().to_string_lossy(),
+            m.get(17).copied().unwrap_or(0.0),
+            m[0] / m[1],
+            inp.tau / m[1],
+            k.points,
+            k.walk_rmax,
+            truth / booked,
+            k.law - ln_ref,
+            k.filon.len(),
+            k.kept.len()
+        );
+        if envf("LIMS_CK_PAIRS", 0.0) > 0.0 {
+            // per pair (eigen basis) its share of the kick error: −Re Σ_q (V†∂_iG_q V)_ba (Ŝ^kern_ab − W S^ref W†_ab)
+            let (n, nn, nq) = (inp.n, inp.n * inp.n, inp.sums.len());
+            let mut rows: Vec<(usize, usize, f64, bool, f64, f64)> = Vec::new();
+            for &(a, b) in &k.pairs {
+                let (a, b) = (a as usize, b as usize);
+                let mut df = [0.0f64; 3];
+                let mut sd = 0.0f64;
+                for q in 0..nq {
+                    let mut sr = motion_core::C64::ZERO;
+                    for p in 0..n {
+                        for r in 0..n {
+                            sr += k.w[a * n + p] * sref[q * nn + p * n + r] * k.w[b * n + r].conj();
+                        }
+                    }
+                    let sk = k.sums[q * nn + a * n + b];
+                    sd = sd.max((sk - sr).abs() / sr.abs().max(1e-300));
+                    for (i, d) in df.iter_mut().enumerate() {
+                        let gm = inp.grads[q][i];
+                        let mut gba = motion_core::C64::ZERO;
+                        for p in 0..n {
+                            for r in 0..n {
+                                gba += k.v[p * n + b].conj() * gm[p * n + r] * k.v[r * n + a];
+                            }
+                        }
+                        *d -= (gba * (sk - sr)).re;
+                    }
+                }
+                let filon = k.filon.iter().any(|&(x, y)| x as usize == a && y as usize == b);
+                let dk = df.iter().map(|v| v * v).sum::<f64>().sqrt() / kn;
+                rows.push((a, b, dk, filon, (k.lam[a] - k.lam[b]).re, sd));
+            }
+            rows.sort_by(|x, y| y.2.total_cmp(&x.2));
+            let im: Vec<String> = k.lam.iter().map(|l| format!("{:.1}", l.im)).collect();
+            eprintln!("LIMS5P {} worst pairs (a, b, dkick/|k|, Filon, Re(la-lb), |dS|/|S|): {}; Im lambda [{}]", path.file_name().unwrap().to_string_lossy(), rows.iter().take(4).map(|r| format!("({}, {}, {:.1e}, {}, {:.1}, {:.1e})", r.0, r.1, r.2, if r.3 { "F" } else { "-" }, r.4, r.5)).collect::<Vec<_>>().join(" "), im.join(" "));
+        }
+    }
+}

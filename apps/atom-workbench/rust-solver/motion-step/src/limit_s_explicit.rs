@@ -224,6 +224,7 @@ impl Step {
                 let mut kk = kk.borrow_mut();
                 let (whole, part) = &mut *kk;
                 whole.run(&inp);
+                jsample(&inp, s_a, tau, 0.0, &*whole);
                 RUN_SUMS.with(|c| {
                     let mut x = c.get();
                     x[0] += 1.0;
@@ -341,6 +342,20 @@ impl Step {
                             *part = fresh;
                         }
                         part.run(&inp2);
+                        jsample(&inp2, s_a, tau, 1.0, &*part);
+                        if let Some(Some((dir, most))) = JDUMP.get() {
+                            // LIMIT_S part 5 (diagnostic): the piece's input when the search and the run to s* disagree
+                            let ia = whole.node_s.partition_point(|&t| t <= sj).max(1) - 1;
+                            let search = whole.ln_norm_at(&inp, ia, sj, None);
+                            if (search - part.law).abs() > 1e-3 {
+                                let k = JDUMP_K.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if k < *most {
+                                    use std::sync::atomic::Ordering::Relaxed;
+                                    let meta = vec![s_a, tau, target, sj, search, part.law, whole.law, whole.points as f64, part.points as f64, crate::limit_f16::WALK_CTL.load(Relaxed) as u8 as f64, crate::limit_f16::AMP_BOUND.load(Relaxed) as u8 as f64, crate::limit_f16::KEEP_ALL.load(Relaxed) as u8 as f64, whole.walk_err, part.walk_err, whole.gap_err_at(sj), ia as f64];
+                                    let _ = OwnedIn::of(&inp, meta).write(&format!("{dir}/j{k:03}.txt"));
+                                }
+                            }
+                        }
                         if JCHK.load(std::sync::atomic::Ordering::Relaxed) {
                             let mut fresh = crate::limit_f16::Kernel::default();
                             fresh.taylor = 3;
@@ -414,6 +429,17 @@ impl Step {
                                     x[5] += (search - target).abs();
                                     c.set(x);
                                 });
+                                if dp.max(ds) > 1e-3 {
+                                    // LIMIT_S part 5 (diagnostic): these pieces too (`LIMS_JDUMP`)
+                                    if let Some(Some((dir, most))) = JDUMP.get() {
+                                        let k = JDUMP_K.fetch_add(1, Relaxed);
+                                        if k < *most {
+                                            let ia = whole.node_s.partition_point(|&t| t <= sj).max(1) - 1;
+                                            let meta = vec![s_a, tau, target, sj, search, part.law, whole.law, whole.points as f64, part.points as f64, crate::limit_f16::WALK_CTL.load(Relaxed) as u8 as f64, crate::limit_f16::AMP_BOUND.load(Relaxed) as u8 as f64, crate::limit_f16::KEEP_ALL.load(Relaxed) as u8 as f64, whole.walk_err, part.walk_err, whole.gap_err_at(sj), ia as f64, fine_law];
+                                            let _ = OwnedIn::of(&inp, meta).write(&format!("{dir}/r{k:03}.txt"));
+                                        }
+                                    }
+                                }
                                 if dp.max(ds) > 1e-3 && JCHK_SAID.fetch_add(1, Relaxed) < 8 {
                                     let gap = whole.node_s.partition_point(|&t| t <= sj);
                                     eprintln!("LIMS4 jump check: s* {sj:.4e} of piece {len:.4e} (from {s_a:.4e}), gap {gap} of {} nodes [{:.4e}, {:.4e}]; target {target:.5e} search {search:.5e} part {:.5e} (points {}) resolved {fine_law:.5e} (points {fine_pts}); whole points {}", whole.node_s.len(), whole.node_s[gap.max(1) - 1], whole.node_s.get(gap).copied().unwrap_or(f64::NAN), part.law, part.points, whole.points);
@@ -575,5 +601,197 @@ impl Step {
         *state = State { t: t0 + tau, r: r1, kappa: k1, psi: psi.iter().map(|c| c.scale(sc)).collect(), jumps: state.jumps, log_norm: law_a, cut: None, pending: pending_end };
         work += 6.0 * COMPLEX * elements as f64 + 6.0 * ELEMENTARY + 60.0 + n as f64 * (ELEMENTARY + 2.0 * COMPLEX);
         Ok(Stepped { deviation: deviation(&nodes, tau, kernel_err), unresolved: false, lost: None, readings, photons, fast_account, walked, hazard: start_hazard, jump_work, path: Some(path), work: Work(work) })
+    }
+}
+
+/// LIMIT_S part 5 (diagnostic, `LIMS_JDUMP=<dir>`): a piece whose jump search and run to s* disagree in ln N by more than
+/// 1e-3 has its kernel input written to `<dir>/j<k>.txt` (the first `LIMS_JDUMP_N`, default 40) for the RK4 replay
+/// (`limit_s_tests::limit_s_replay`). Read once a process (`mstep_init`).
+pub(crate) static JDUMP: std::sync::OnceLock<Option<(String, usize)>> = std::sync::OnceLock::new();
+static JDUMP_K: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// LIMIT_S part 5 (diagnostic, `LIMS_JSAMPLE=<dir>`): every `LIMS_JSAMPLE_EVERY`-th kernel run of the explicit step (whole
+/// pieces and runs to s*) written to `<dir>/s<k>.txt` (at most `LIMS_JSAMPLE_N`) for `limit_s_tests::limit_s_check`.
+pub(crate) static JSAMPLE: std::sync::OnceLock<Option<(String, usize, usize)>> = std::sync::OnceLock::new();
+static JSAMPLE_K: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn jsample(inp: &crate::limit_f16::StepIn, s_a: f64, tau: f64, kind: f64, k: &crate::limit_f16::Kernel) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if let Some(Some((dir, every, most))) = JSAMPLE.get() {
+        let c = JSAMPLE_K.fetch_add(1, Relaxed);
+        if c % every.max(&1) == 0 && c / every.max(&1) < *most {
+            let mut meta = vec![s_a, tau, 0.0, 0.0, 0.0, 0.0, k.law, k.points as f64, 0.0, crate::limit_f16::WALK_CTL.load(Relaxed) as u8 as f64, crate::limit_f16::AMP_BOUND.load(Relaxed) as u8 as f64, crate::limit_f16::KEEP_ALL.load(Relaxed) as u8 as f64, k.walk_err, 0.0, 0.0, 0.0, f64::NAN];
+            meta.push(kind);
+            let _ = OwnedIn::of(inp, meta).write(&format!("{dir}/s{:05}.txt", c / every.max(&1)));
+        }
+    }
+}
+
+/// LIMIT_S part 5: an explicit kernel's input owned (written and read back bit for bit, f64 as hex bits), with the
+/// step's facts about it (`meta`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct OwnedIn {
+    pub n: usize,
+    pub blocks: Vec<Vec<usize>>,
+    pub g0: Vec<C64>,
+    pub gk: Vec<([Option<Vec<C64>>; 3], f64, C64)>,
+    pub sums: Vec<(f64, C64, Option<usize>)>,
+    pub lag: (f64, f64),
+    pub grads: Vec<[Vec<C64>; 3]>,
+    pub tau: f64,
+    pub x0: Vec<C64>,
+    pub tol: f64,
+    pub cap: Option<f64>,
+    pub kick_scale: Option<f64>,
+    pub meta: Vec<f64>,
+}
+
+impl OwnedIn {
+    pub(crate) fn of(inp: &crate::limit_f16::StepIn, meta: Vec<f64>) -> OwnedIn {
+        OwnedIn {
+            n: inp.n,
+            blocks: inp.blocks.to_vec(),
+            g0: inp.g0.to_vec(),
+            gk: inp.gk.iter().map(|(m, nu, p)| ([m[0].map(|x| x.to_vec()), m[1].map(|x| x.to_vec()), m[2].map(|x| x.to_vec())], *nu, *p)).collect(),
+            sums: inp.sums.clone(),
+            lag: inp.lag,
+            grads: inp.grads.iter().map(|g| [g[0].to_vec(), g[1].to_vec(), g[2].to_vec()]).collect(),
+            tau: inp.tau,
+            x0: inp.x0.to_vec(),
+            tol: inp.tol,
+            cap: inp.cap,
+            kick_scale: inp.kick_scale,
+            meta,
+        }
+    }
+
+    pub(crate) fn input(&self) -> crate::limit_f16::StepIn<'_> {
+        crate::limit_f16::StepIn {
+            n: self.n,
+            blocks: &self.blocks,
+            g0: &self.g0,
+            gk: self.gk.iter().map(|(m, nu, p)| ([m[0].as_deref(), m[1].as_deref(), m[2].as_deref()], *nu, *p)).collect(),
+            sums: self.sums.clone(),
+            lag: self.lag,
+            grads: self.grads.iter().map(|g| [g[0].as_slice(), g[1].as_slice(), g[2].as_slice()]).collect(),
+            tau: self.tau,
+            x0: &self.x0,
+            tol: self.tol,
+            cap: self.cap,
+            kick_scale: self.kick_scale,
+        }
+    }
+
+    pub(crate) fn write(&self, path: &str) -> std::io::Result<()> {
+        let mut o = String::new();
+        let f = |o: &mut String, x: f64| o.push_str(&format!("{:016x} ", x.to_bits()));
+        let c = |o: &mut String, z: C64| {
+            o.push_str(&format!("{:016x} {:016x} ", z.re.to_bits(), z.im.to_bits()));
+        };
+        let u = |o: &mut String, k: usize| o.push_str(&format!("{k} "));
+        u(&mut o, self.n);
+        u(&mut o, self.blocks.len());
+        for b in &self.blocks {
+            u(&mut o, b.len());
+            for &p in b {
+                u(&mut o, p);
+            }
+        }
+        for z in &self.g0 {
+            c(&mut o, *z);
+        }
+        u(&mut o, self.gk.len());
+        for (m, nu, p) in &self.gk {
+            for part in m {
+                match part {
+                    None => u(&mut o, 0),
+                    Some(v) => {
+                        u(&mut o, 1);
+                        for z in v {
+                            c(&mut o, *z);
+                        }
+                    }
+                }
+            }
+            f(&mut o, *nu);
+            c(&mut o, *p);
+        }
+        u(&mut o, self.sums.len());
+        for (nu, p, j) in &self.sums {
+            f(&mut o, *nu);
+            c(&mut o, *p);
+            u(&mut o, j.map_or(9, |j| j));
+        }
+        f(&mut o, self.lag.0);
+        f(&mut o, self.lag.1);
+        u(&mut o, self.grads.len());
+        for g in &self.grads {
+            for m in g {
+                for z in m {
+                    c(&mut o, *z);
+                }
+            }
+        }
+        f(&mut o, self.tau);
+        for z in &self.x0 {
+            c(&mut o, *z);
+        }
+        f(&mut o, self.tol);
+        u(&mut o, self.cap.is_some() as usize);
+        f(&mut o, self.cap.unwrap_or(0.0));
+        u(&mut o, self.kick_scale.is_some() as usize);
+        f(&mut o, self.kick_scale.unwrap_or(0.0));
+        u(&mut o, self.meta.len());
+        for &m in &self.meta {
+            f(&mut o, m);
+        }
+        std::fs::write(path, o)
+    }
+
+    pub(crate) fn read(path: &str) -> OwnedIn {
+        let text = std::fs::read_to_string(path).unwrap();
+        let toks: Vec<&str> = text.split_whitespace().collect();
+        let mut k = 0usize;
+        fn next<'a>(t: &[&'a str], k: &mut usize) -> &'a str {
+            *k += 1;
+            t[*k - 1]
+        }
+        let ru = |k: &mut usize| -> usize { next(&toks, k).parse().unwrap() };
+        let rf = |k: &mut usize| -> f64 { f64::from_bits(u64::from_str_radix(next(&toks, k), 16).unwrap()) };
+        let rc = |k: &mut usize| -> C64 {
+            let re = rf(k);
+            C64::new(re, rf(k))
+        };
+        let n = ru(&mut k);
+        let nb = ru(&mut k);
+        let blocks: Vec<Vec<usize>> = (0..nb).map(|_| { let m = ru(&mut k); (0..m).map(|_| ru(&mut k)).collect() }).collect();
+        let g0: Vec<C64> = (0..n * n).map(|_| rc(&mut k)).collect();
+        let ngk = ru(&mut k);
+        let gk = (0..ngk)
+            .map(|_| {
+                let m: [Option<Vec<C64>>; 3] = std::array::from_fn(|_| if ru(&mut k) == 1 { Some((0..n * n).map(|_| rc(&mut k)).collect()) } else { None });
+                let nu = rf(&mut k);
+                (m, nu, rc(&mut k))
+            })
+            .collect();
+        let ns = ru(&mut k);
+        let sums = (0..ns)
+            .map(|_| {
+                let nu = rf(&mut k);
+                let p = rc(&mut k);
+                let j = ru(&mut k);
+                (nu, p, if j == 9 { None } else { Some(j) })
+            })
+            .collect();
+        let lag = (rf(&mut k), rf(&mut k));
+        let ng = ru(&mut k);
+        let grads = (0..ng).map(|_| std::array::from_fn(|_| (0..n * n).map(|_| rc(&mut k)).collect())).collect();
+        let tau = rf(&mut k);
+        let x0 = (0..n).map(|_| rc(&mut k)).collect();
+        let tol = rf(&mut k);
+        let cap = if ru(&mut k) == 1 { Some(rf(&mut k)) } else { rf(&mut k); None };
+        let kick_scale = if ru(&mut k) == 1 { Some(rf(&mut k)) } else { rf(&mut k); None };
+        let nm = ru(&mut k);
+        let meta = (0..nm).map(|_| rf(&mut k)).collect();
+        OwnedIn { n, blocks, g0, gk, sums, lag, grads, tau, x0, tol, cap, kick_scale, meta }
     }
 }

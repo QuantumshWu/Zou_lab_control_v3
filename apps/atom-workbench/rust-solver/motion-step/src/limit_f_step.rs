@@ -25,6 +25,16 @@ thread_local! {
 }
 
 thread_local! {
+    /// LIMIT_S part 5 (diagnostic): the G step's pair check's own kernel
+    static GKCHK_KERNEL: std::cell::RefCell<crate::limit_f::Kernel> = std::cell::RefCell::new({
+        let mut a = crate::limit_f::Kernel::default();
+        a.taylor = 3;
+        a.magnus2 = true;
+        a
+    });
+}
+
+thread_local! {
     /// ns per part: reference, node, prelude, kernel (whole), kernel (before the jump), jumps, diffusion, brownian, end, steps
     pub(crate) static KT: std::cell::Cell<[u64; 10]> = const { std::cell::Cell::new([0; 10]) };
 }
@@ -327,6 +337,40 @@ impl Step {
                 whole.reuse = REUSE.load(std::sync::atomic::Ordering::Relaxed) && s_a > 0.0;
                 whole.keep_rule = KEEPRULE.load(std::sync::atomic::Ordering::Relaxed) && s_a > 0.0;
                 whole.run(&inp);
+                if KCHK.load(std::sync::atomic::Ordering::Relaxed) && !whole.keep_rule {
+                    // LIMIT_S part 5 (diagnostic, LIMS_KCHK=1 on a G model): the piece again with every pair kept,
+                    // the kicks compared (`KCHK_SUMS`, the explicit step's format)
+                    let dropped = whole.pairs.len().saturating_sub(whole.kept.len() + whole.filon.len());
+                    let k_all = GKCHK_KERNEL.with(|c| {
+                        let mut c = c.borrow_mut();
+                        crate::limit_f16::KEEP_ALL_HERE.with(|h| h.set(true));
+                        c.run(&inp);
+                        crate::limit_f16::KEEP_ALL_HERE.with(|h| h.set(false));
+                        c.kick
+                    });
+                    let k_drop = whole.kick;
+                    let kn = kh.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-300);
+                    let d: [f64; 3] = std::array::from_fn(|a| k_drop[a] - k_all[a]);
+                    let d2: f64 = d.iter().map(|x| x * x).sum();
+                    let k2: f64 = k_all.iter().map(|x| x * x).sum();
+                    let along: f64 = (0..3).map(|a| d[a] * kh[a] / kn).sum();
+                    KCHK_SUMS.with(|c| {
+                        let mut x = c.get();
+                        x[0] += 1.0;
+                        x[1] += (dropped > 0) as u8 as f64;
+                        x[2] += dropped as f64;
+                        x[3] += d2;
+                        x[4] += k2;
+                        x[5] += along;
+                        x[6] += along * along;
+                        x[7] = x[7].max(d2.sqrt() / k2.sqrt().max(1e-300));
+                        if d2 > 1e-6 * k2 {
+                            x[8] += 1.0;
+                            x[9] += (s_a > 0.0) as u8 as f64;
+                        }
+                        c.set(x);
+                    });
+                }
                 if whole.keep_rule && REMCHK.load(std::sync::atomic::Ordering::Relaxed) {
                     // the light piece (the step's rule kept) against a full kernel on the same piece
                     part.reuse = false;
@@ -970,8 +1014,21 @@ pub(crate) fn mstep_init() {
         JCHK.store(f("LIMS_JCHK", 0.0) > 0.0, Relaxed);
         JEXACT.store(f("LIMS_JEXACT", 0.0) > 0.0, Relaxed);
         PFRESH.store(f("LIMS_PFRESH", 0.0) > 0.0, Relaxed);
+        // LIMIT_S part 5 (diagnostic): the disagreeing jump pieces' inputs to a directory (LIMS_JDUMP=<dir>)
+        let _ = JSAMPLE.set(std::env::var("LIMS_JSAMPLE").ok().map(|d| (d, f("LIMS_JSAMPLE_EVERY", 50.0) as usize, f("LIMS_JSAMPLE_N", 200.0) as usize)));
+        let _ = JDUMP.set(std::env::var("LIMS_JDUMP").ok().map(|d| (d, f("LIMS_JDUMP_N", 40.0) as usize)));
         crate::limit_f::GWALK.store(f("LIMS_GWALK", 0.0) > 0.0, Relaxed);
+        // LIMIT_S part 5: the G kernel's pair bound in x (LIMS_GAMP=1)
+        crate::limit_f::GAMP.store(f("LIMS_GAMP", 0.0) > 0.0, Relaxed);
         crate::limit_f16::AMP_BOUND.store(f("LIMS_AMP", 0.0) > 0.0, Relaxed);
+        // LIMIT_S part 5: the explicit walk's second Magnus term of the regular couplings exactly (LIMS_M2X=1)
+        crate::limit_f16::M2X.store(f("LIMS_M2X", 0.0) > 0.0, Relaxed);
+        // LIMIT_S part 5: the explicit kernel's dressing of the Filon envelopes in the step (LIMF_DRESS9 bits, as limit_f9)
+        let d9 = f("LIMF_DRESS9", 0.0) as u64;
+        crate::limit_f16::DRESS9.store(d9 & 1 != 0, Relaxed);
+        crate::limit_f16::DRESS9_NEG.store(d9 & 2 != 0, Relaxed);
+        crate::limit_f16::DRESS9_EXACT.store(d9 & 4 != 0, Relaxed);
+        crate::limit_f16::DRESS9_ALL.store(d9 & 8 != 0, Relaxed); crate::limit_f16::DRESS9_EVERY.store(d9 & 16 != 0, Relaxed);
         lc::LEAN_F32.store(b("LIMF_LEANK"), Relaxed);
         lc::F64_KERNEL.store(f("LIMF_KF32", 1.0) == 0.0, Relaxed);
         lc::LEAN_JK.store(b("LIMF_JK"), Relaxed);

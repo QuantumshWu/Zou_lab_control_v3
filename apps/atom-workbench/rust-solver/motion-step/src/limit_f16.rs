@@ -210,6 +210,18 @@ pub(crate) struct Kernel {
     pub walk_terms: usize,
     pub walk_gaps: usize,
     pub walk_rmax: f64,
+    /// LIMIT_S part 5 (`LIMS_M2X=1`): the walk's second Magnus term of the regular couplings exactly (`x2_prepare`):
+    /// per slot pair (k, k') and power d the antiderivative's coefficients of [Ĝ_k(s), P_k'(s)] (SoA, pairs' order),
+    /// the elements whose rate is small (by quadrature: pair, its two states, the slot pair, Z_d, rate), their phase at
+    /// the last node, and per stored node N(s) and those phases (the partial gaps take Ω₂ from them)
+    pub x2_on: bool,
+    pub x2_re: Vec<f64>,
+    pub x2_im: Vec<f64>,
+    pub x2_combo: Vec<(usize, usize)>,
+    pub x2_small: Vec<(usize, usize, usize, usize, [C64; 5], C64)>,
+    pub x2_prev: Vec<C64>,
+    pub node_n: Vec<f64>,
+    pub node_x2s: Vec<C64>,
 }
 
 fn tick(on: bool, t: &mut std::time::Instant, acc: &mut u64) {
@@ -593,16 +605,7 @@ impl Kernel {
             // the step (‖x(0)‖ kept as the common scale). The first-order sum above is no bound (a component zero at the
             // start and fed through two couplings gets 0), and its factor e^{|Im λ_a|τ} -- y's growth, which x does not
             // have -- makes the decaying components' pairs look e^{Γτ/2} larger than the ground ones' and drops those
-            let x0n = inp.x0.iter().map(|c| c.norm_sqr()).sum::<f64>().sqrt();
-            for a in 0..n {
-                self.amp[a] = 0.0;
-            }
-            for &(a, p) in &self.pairs {
-                self.amp[a as usize] += self.w[a as usize * n + p as usize].norm_sqr();
-            }
-            for a in 0..n {
-                self.amp[a] = self.amp[a].sqrt() * x0n;
-            }
+            amp_in_x(&self.w, &self.pairs, n, inp.x0, &mut self.amp);
         }
         if !AMP_BOUND.load(std::sync::atomic::Ordering::Relaxed) {
             for p in 0..n {
@@ -861,7 +864,9 @@ impl Kernel {
         let spacing = tau / nt.max(1) as f64;
         for (fi, &(a, b)) in self.filon.iter().enumerate() {
             filon_pi[fi] = pair_of(a as usize, b as usize);
-            unres[fi] = (self.lam[a as usize] - self.lam[b as usize]).re.abs() * spacing > std::f64::consts::PI;
+            // LIMIT_S part 5 (`LIMF_DRESS9` bit 16): every Filon pair dressed -- the Nyquist test on the node spacing does
+            // not resolve the envelope's micromotion for the Legendre interpolation (a short piece, LIMIT_S §34.7)
+            unres[fi] = DRESS9_EVERY.load(std::sync::atomic::Ordering::Relaxed) || (self.lam[a as usize] - self.lam[b as usize]).re.abs() * spacing > std::f64::consts::PI;
         }
         let dsign = if DRESS9_NEG.load(std::sync::atomic::Ordering::Relaxed) { -1.0 } else { 1.0 };
         let norm0: f64 = inp.x0.iter().map(|c| c.norm_sqr()).sum();
@@ -888,6 +893,37 @@ impl Kernel {
                 aai[pi] += g[0].im;
             }
         }
+        // LIMIT_S part 5: Ω₂ of the regular couplings exactly (`LIMS_M2X=1`); N(0) and the small elements' phases at 0
+        let m2x = m2 && M2X.load(std::sync::atomic::Ordering::Relaxed);
+        self.x2_on = m2x;
+        let (mut n_prev_r, mut n_prev_i) = ([0.0f64; 256], [0.0f64; 256]);
+        if m2x {
+            self.x2_prepare(inp, np, nb, &boff, &bsz, &poff, &perm);
+            let (one, zero) = ([1.0f64; 16], [0.0f64; 16]);
+            let (h1, h0) = ([1.0f64; 64], [0.0f64; 64]);
+            self.x2_n_at(0.0, (&one, &zero, &one, &zero), (&h1[..kc], &h0[..kc]), nb, &boff, &bsz, &poff, &mut n_prev_r, &mut n_prev_i);
+        }
+        let (mut sar, mut sai) = ([0.0f64; 256], [0.0f64; 256]);
+        let mut mix_loc = [(0usize, 0usize, 0usize, 0usize, 0usize); 64];
+        let mut nmix = 0usize;
+        if m2x {
+            for e in 0..nsmall {
+                let (pi, la, lb, _, _, _) = small_loc[e];
+                if mix_loc[..nmix].iter().any(|t| t.0 == pi) {
+                    continue;
+                }
+                let bi = (0..nb).find(|&b| la >= boff[b] && la < boff[b] + bsz[b]).unwrap();
+                mix_loc[nmix] = (pi, poff[bi], bsz[bi], la - boff[bi], lb - boff[bi]);
+                nmix += 1;
+            }
+        }
+        if m2x {
+            for e in 0..nsmall {
+                let (pi, _, _, _, g, _) = small_loc[e];
+                sar[pi] += g[0].re;
+                sai[pi] += g[0].im;
+            }
+        }
         let (mut zr, mut zi, mut xr, mut xi) = ([0.0f64; 16], [0.0f64; 16], [0.0f64; 16], [0.0f64; 16]);
         let (mut rr, mut ri) = ([0.0f64; 256], [0.0f64; 256]);
         let mut emag = [0.0f64; 16];
@@ -910,6 +946,8 @@ impl Kernel {
         self.node_y.clear();
         self.node_m.clear();
         self.node_small.clear();
+        self.node_n.clear();
+        self.node_x2s.clear();
         let push_node = |me: &mut Kernel, s: f64, ln: f64, yr: &[f64; 16], yi: &[f64; 16], mpr: &[f64; 256], mpi: &[f64; 256]| {
             me.node_s.push(s);
             me.node_ln.push(ln);
@@ -923,6 +961,11 @@ impl Kernel {
             }
         };
         push_node(self, 0.0, 0.0, &yr, &yi, &mpr, &mpi);
+        if m2x {
+            self.node_n.extend_from_slice(&n_prev_r);
+            self.node_n.extend_from_slice(&n_prev_i);
+            self.node_x2s.extend_from_slice(&self.x2_prev);
+        }
         let walk_ctl = WALK_CTL.load(std::sync::atomic::Ordering::Relaxed);
         self.walk_err = 0.0;
         self.walk_lower = 0.0;
@@ -981,6 +1024,37 @@ impl Kernel {
                     }
                 }
                 tick(on, &mut c2, &mut self.ns[7]);
+                let (mut o2mr, mut o2mi) = ([0.0f64; 256], [0.0f64; 256]);
+                if m2x {
+                    // LIMIT_S part 5: Ω₂ = ½(N(s) − N(s_prev) − [Ω₁, M(s_prev)]) on the regular couplings
+                    let (mut nr_, mut ni_) = ([0.0f64; 256], [0.0f64; 256]);
+                    self.x2_n_at(s, (&er, &ei, &ir, &ii), (&hr[..kc], &hi[..kc]), nb, &boff, &bsz, &poff, &mut nr_, &mut ni_);
+                    let (mut dr, mut di) = ([0.0f64; 256], [0.0f64; 256]);
+                    for pi in 0..np {
+                        dr[pi] = nr_[pi] - n_prev_r[pi];
+                        di[pi] = ni_[pi] - n_prev_i[pi];
+                    }
+                    for e in 0..self.x2_small.len() {
+                        let (pi, la, lc, ci, z, om) = self.x2_small[e];
+                        let add = self.x2_prev[e] * x2_gap(&z, om, s_prev, dt);
+                        dr[pi] += add.re;
+                        di[pi] += add.im;
+                        let (k, k2) = self.x2_combo[ci];
+                        self.x2_prev[e] = C64::new(ir[la], ii[la]) * C64::new(er[lc], ei[lc]) * C64::new(hr[k], hi[k]) * C64::new(hr[k2], hi[k2]);
+                    }
+                    let (mut mp_r, mut mp_i) = (mpr, mpi);
+                    for pi in 0..np {
+                        mp_r[pi] -= omr[pi];
+                        mp_i[pi] -= omi[pi];
+                    }
+                    x2_omega2((&omr, &omi), (&mp_r, &mp_i), (&dr, &di), nb, &bsz, &poff, &mut o2mr, &mut o2mi);
+                    for pi in 0..np {
+                        omr[pi] += o2mr[pi];
+                        omi[pi] += o2mi[pi];
+                    }
+                    n_prev_r = nr_;
+                    n_prev_i = ni_;
+                }
                 for si in 0..nsmall {
                     let (pi, la, lb, ki, g, omega) = small_loc[si];
                     let now = C64::new(ir[la], ii[la]) * C64::new(er[lb], ei[lb]) * C64::new(hr[ki], hi[ki]);
@@ -991,6 +1065,8 @@ impl Kernel {
                 }
                 tick(on, &mut c2, &mut self.ns[8]);
                 let (mut w2r, mut w2i) = ([0.0f64; 16], [0.0f64; 16]);
+                // LIMIT_S part 5: Ω₂y of the exact part (in the exponent), for the booking only
+                let (mut o2yr, mut o2yi) = ([0.0f64; 16], [0.0f64; 16]);
                 if m2 {
                     abr[..np].fill(0.0);
                     abi[..np].fill(0.0);
@@ -1020,13 +1096,61 @@ impl Kernel {
                             }
                         }
                     }
+                    let (mut sbr, mut sbi) = ([0.0f64; 256], [0.0f64; 256]);
                     for e in 0..nsmall {
                         let (pi, la, lb, ki, g, _) = small_loc[e];
                         let now = (g[0] + g[1].scale(s) + g[2].scale(s * s)) * C64::new(ir[la], ii[la]) * C64::new(er[lb], ei[lb]) * C64::new(hr[ki], hi[ki]);
                         abr[pi] += now.re;
                         abi[pi] += now.im;
+                        sbr[pi] += now.re;
+                        sbi[pi] += now.im;
                     }
                     let f = dt * dt / 12.0;
+                    if m2x {
+                        // LIMIT_S part 5: the endpoint formula only where a small element takes part:
+                        // [A_b, A_a] − [R_b, R_a] = [A_b, S_a] + [S_b, R_a] (A = R + S; R the regular part, its Ω₂ exact)
+                        let (mut rar, mut rai) = (aar, aai);
+                        for pi in 0..np {
+                            rar[pi] -= sar[pi];
+                            rai[pi] -= sai[pi];
+                        }
+                        // the whole Ω₂ in the exponent: the mixed part as a matrix beside the exact one (a vector added
+                        // after e^Ω would leave an O(Ω₁Ω₂) error, LIMIT_S §34.4); S sparse (the small elements' places)
+                        for &(pi, po, m, r, q) in &mix_loc[..nmix] {
+                            let (sa_r, sa_i, sb_r, sb_i) = (sar[pi], sai[pi], sbr[pi], sbi[pi]);
+                            for x in 0..m {
+                                // A_b S_a (column q) − R_a S_b (column q)
+                                let (u, w) = (po + x * m + r, po + x * m + q);
+                                let cr = abr[u] * sa_r - abi[u] * sa_i - (rar[u] * sb_r - rai[u] * sb_i);
+                                let ci = abr[u] * sa_i + abi[u] * sa_r - (rar[u] * sb_i + rai[u] * sb_r);
+                                o2mr[w] += f * cr;
+                                o2mi[w] += f * ci;
+                                omr[w] += f * cr;
+                                omi[w] += f * ci;
+                                // − S_a A_b (row r) + S_b R_a (row r)
+                                let (u, w) = (po + q * m + x, po + r * m + x);
+                                let cr = -(sa_r * abr[u] - sa_i * abi[u]) + sb_r * rar[u] - sb_i * rai[u];
+                                let ci = -(sa_r * abi[u] + sa_i * abr[u]) + sb_r * rai[u] + sb_i * rar[u];
+                                o2mr[w] += f * cr;
+                                o2mi[w] += f * ci;
+                                omr[w] += f * cr;
+                                omi[w] += f * ci;
+                            }
+                        }
+                        for bi in 0..nb {
+                            let (so, m, po) = (boff[bi], bsz[bi], poff[bi]);
+                            let (mut tr, mut tim) = ([0.0f64; 16], [0.0f64; 16]);
+                            tr[..m].copy_from_slice(&yr[so..so + m]);
+                            tim[..m].copy_from_slice(&yi[so..so + m]);
+                            let (o2r_, o2i_) = blk_mv(&o2mr, &o2mi, po, m, &tr, &tim);
+                            for r in 0..m {
+                                o2yr[so + r] = o2r_[r];
+                                o2yi[so + r] = o2i_[r];
+                            }
+                        }
+                        sar = sbr;
+                        sai = sbi;
+                    } else {
                     for bi in 0..nb {
                         let (so, m, po) = (boff[bi], bsz[bi], poff[bi]);
                         let mv = |xr_: &[f64; 256], xi_: &[f64; 256], vr_: &[f64; 16], vi_: &[f64; 16]| -> ([f64; 16], [f64; 16]) {
@@ -1055,6 +1179,7 @@ impl Kernel {
                             w2i[so + r] = f * (u2i[r] - v2i[r]);
                         }
                     }
+                    }
                     aar = abr;
                     aai = abi;
                 }
@@ -1075,7 +1200,7 @@ impl Kernel {
                         self.walk_rmax = self.walk_rmax.max(rb);
                         rest += re;
                         if m2 {
-                            let w = (so..so + m).map(|j| (w2r[j] * w2r[j] + w2i[j] * w2i[j]) * wd[j] * wd[j]).sum::<f64>().sqrt();
+                            let w = (so..so + m).map(|j| ((w2r[j] + o2yr[j]).powi(2) + (w2i[j] + o2yi[j]).powi(2)) * wd[j] * wd[j]).sum::<f64>().sqrt();
                             w2n += w * w;
                             mag += w * rb;
                         }
@@ -1142,6 +1267,11 @@ impl Kernel {
                 }
             }
             push_node(self, s, (nrm / norm0).ln(), &yr, &yi, &mpr, &mpi);
+            if m2x {
+                self.node_n.extend_from_slice(&n_prev_r);
+                self.node_n.extend_from_slice(&n_prev_i);
+                self.node_x2s.extend_from_slice(&self.x2_prev);
+            }
             if walk_ctl {
                 self.node_err.push(gap_err);
                 gap_err = 0.0;
@@ -1722,6 +1852,31 @@ impl Kernel {
                     }
                 }
             }
+            if self.x2_on {
+                // LIMIT_S part 5: the partial gap's Ω₂ of the regular couplings, as the walk's (`LIMS_M2X=1`)
+                let (mut nr_, mut ni_) = ([0.0f64; 256], [0.0f64; 256]);
+                self.x2_n_at(s, (er, ei, &ir, &ii), (&ore[n..n + kc], &oim[n..n + kc]), l.nb, &l.boff, &l.bsz, &l.poff, &mut nr_, &mut ni_);
+                let ns = self.x2_small.len();
+                for pi in 0..np {
+                    nr_[pi] -= self.node_n[i * 512 + pi];
+                    ni_[pi] -= self.node_n[i * 512 + 256 + pi];
+                }
+                for e in 0..ns {
+                    let (pi, _, _, _, z, om) = self.x2_small[e];
+                    let add = self.node_x2s[i * ns + e] * x2_gap(&z, om, si0, dt);
+                    nr_[pi] += add.re;
+                    ni_[pi] += add.im;
+                }
+                let (mut o2r, mut o2i) = ([0.0f64; 256], [0.0f64; 256]);
+                let (mut mp_r, mut mp_i) = ([0.0f64; 256], [0.0f64; 256]);
+                mp_r[..np].copy_from_slice(&mprev[..np]);
+                mp_i[..np].copy_from_slice(&mprev[256..256 + np]);
+                x2_omega2((&omr, &omi), (&mp_r, &mp_i), (&nr_, &ni_), l.nb, &l.bsz, &l.poff, &mut o2r, &mut o2i);
+                for pi in 0..np {
+                    omr[pi] += o2r[pi];
+                    omi[pi] += o2i[pi];
+                }
+            }
             for si in 0..l.nsmall {
                 let (pi, _la, _lb, _ki, g, omega) = l.small[si];
                 let add = self.node_small[i * l.nsmall + si] * gap_integral(g, omega, si0, dt);
@@ -1892,6 +2047,218 @@ pub(crate) static DRESS9_ALL: std::sync::atomic::AtomicBool = std::sync::atomic:
 pub(crate) static WALK_CTL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// LIMIT_S part 4 (diagnostic, `LIMS_KEEPALL=1`): every pair kept for the kick (none dropped by the amplitude bound).
 pub(crate) static KEEP_ALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// LIMIT_S part 5 (`LIMS_M2X=1`, default off): the walk's (and the partial gaps') second Magnus term of the regular
+/// couplings exactly (`Kernel::x2_prepare`), the endpoint formula kept only where a small element takes part.
+pub(crate) static M2X: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// LIMIT_S part 5 (`LIMF_DRESS9` bit 16): every Filon pair dressed (its envelope and its cross term), not only those the
+/// node spacing leaves unresolved.
+pub(crate) static DRESS9_EVERY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// One block's matrix (m × m at po, SoA) times a vector (m).
+fn blk_mv(xr: &[f64; 256], xi: &[f64; 256], po: usize, m: usize, vr: &[f64; 16], vi: &[f64; 16]) -> ([f64; 16], [f64; 16]) {
+    let (mut or_, mut oi_) = ([0.0f64; 16], [0.0f64; 16]);
+    for r in 0..m {
+        let (mut accr, mut acci) = (0.0, 0.0);
+        for c in 0..m {
+            let pi = po + r * m + c;
+            accr += xr[pi] * vr[c] - xi[pi] * vi[c];
+            acci += xr[pi] * vi[c] + xi[pi] * vr[c];
+        }
+        or_[r] = accr;
+        oi_[r] = acci;
+    }
+    (or_, oi_)
+}
+
+/// LIMIT_S part 5: Ω₂ = ½(ΔN − [Ω₁, M_prev]) per block (Ω₁ = M(s) − M(s_prev) of the regular couplings, ΔN = ∫[A, M]
+/// over the gap), into `out`.
+#[allow(clippy::too_many_arguments)]
+fn x2_omega2(o1: (&[f64; 256], &[f64; 256]), mp: (&[f64; 256], &[f64; 256]), dn: (&[f64; 256], &[f64; 256]), nb: usize, bsz: &[usize; 4], poff: &[usize; 4], out_r: &mut [f64; 256], out_i: &mut [f64; 256]) {
+    for bi in 0..nb {
+        let (m, po) = (bsz[bi], poff[bi]);
+        for r in 0..m {
+            for c in 0..m {
+                let (mut ar, mut ai) = (0.0, 0.0);
+                for q in 0..m {
+                    let (x, y) = (po + r * m + q, po + q * m + c);
+                    // Ω₁[r,q]·M[q,c] − M[r,q]·Ω₁[q,c]
+                    ar += o1.0[x] * mp.0[y] - o1.1[x] * mp.1[y] - (mp.0[x] * o1.0[y] - mp.1[x] * o1.1[y]);
+                    ai += o1.0[x] * mp.1[y] + o1.1[x] * mp.0[y] - (mp.0[x] * o1.1[y] + mp.1[x] * o1.0[y]);
+                }
+                let pi = po + r * m + c;
+                out_r[pi] = 0.5 * (dn.0[pi] - ar);
+                out_i[pi] = 0.5 * (dn.1[pi] - ai);
+            }
+        }
+    }
+}
+
+/// LIMIT_S part 5: ∫_0^h e^{iωu} Σ_d z_d (s0 + u)^d du for a small rate (|ω|h ≲ 2): the polynomial re-expanded at s0,
+/// the moments ∫_0^h e^{iωu}u^e du = h^{e+1} Σ_k (iωh)^k / (k!(k + e + 1)) summed to rounding.
+fn x2_gap(z: &[C64; 5], omega: C64, s0: f64, h: f64) -> C64 {
+    const BIN: [[f64; 5]; 5] = [[1.0, 0.0, 0.0, 0.0, 0.0], [1.0, 1.0, 0.0, 0.0, 0.0], [1.0, 2.0, 1.0, 0.0, 0.0], [1.0, 3.0, 3.0, 1.0, 0.0], [1.0, 4.0, 6.0, 4.0, 1.0]];
+    let mut q = [C64::ZERO; 5];
+    let mut sp = [1.0f64; 5];
+    for d in 1..5 {
+        sp[d] = sp[d - 1] * s0;
+    }
+    for d in 0..5 {
+        if z[d] == C64::ZERO {
+            continue;
+        }
+        for e in 0..=d {
+            q[e] += z[d].scale(BIN[d][e] * sp[d - e]);
+        }
+    }
+    let zh = C64::new(-omega.im * h, omega.re * h);
+    let mut mu = [C64::ZERO; 5];
+    let mut term = C64::ONE;
+    for k in 0..60 {
+        let mut most = 0.0f64;
+        for e in 0..5 {
+            let t = term.scale(1.0 / (k + e + 1) as f64);
+            mu[e] += t;
+            most = most.max(t.abs());
+        }
+        if most < 1e-18 * mu[0].abs().max(1e-300) {
+            break;
+        }
+        term = term * zh.scale(1.0 / (k + 1) as f64);
+    }
+    let mut acc = C64::ZERO;
+    let mut hp = h;
+    for e in 0..5 {
+        acc += q[e] * mu[e].scale(hp);
+        hp *= h;
+    }
+    acc
+}
+
+impl Kernel {
+    /// LIMIT_S part 5: per run, the antiderivative of the regular couplings' commutator [A(s), M(s)] -- A = E⁻¹ΣH_kĜ_k(s)E
+    /// (Ĝ_k quadratic), M its antiderivative (`gp`), so [A, M] = E⁻¹ Σ_{k,k'} H_kH_k' Z_{kk'}(s) E with Z a quartic of
+    /// block products, constant over the run; per element its rate ω = λ_a − λ_c − ν_k − ν_k': the antiderivative
+    /// e^{iωs}ΣR_d s^d by parts where |ω|·max(τ, 0.25) ≥ 2 (the kernel's own rule for a regular element), else the
+    /// element kept for the gaps' quadrature (`x2_gap`).
+    #[allow(clippy::too_many_arguments)]
+    fn x2_prepare(&mut self, inp: &StepIn, np: usize, nb: usize, boff: &[usize; 4], bsz: &[usize; 4], poff: &[usize; 4], perm: &[usize; 16]) {
+        let kc = inp.gk.len();
+        self.x2_combo.clear();
+        for k in 0..kc {
+            for k2 in 0..kc {
+                self.x2_combo.push((k, k2));
+            }
+        }
+        let nc = self.x2_combo.len();
+        self.x2_re.clear();
+        self.x2_re.resize(nc * 5 * np, 0.0);
+        self.x2_im.clear();
+        self.x2_im.resize(nc * 5 * np, 0.0);
+        self.x2_small.clear();
+        let tau = inp.tau;
+        let at = |k: usize, pw: usize, pi: usize| (k * 3 + pw) * np + pi;
+        for ci in 0..nc {
+            let (k, k2) = self.x2_combo[ci];
+            let nus = inp.gk[k].1 + inp.gk[k2].1;
+            for bi in 0..nb {
+                let (so, m, po) = (boff[bi], bsz[bi], poff[bi]);
+                for r in 0..m {
+                    for c in 0..m {
+                        let pi = po + r * m + c;
+                        let mut z = [C64::ZERO; 5];
+                        for i in 0..=self.maxpow[k] {
+                            for j in 0..=self.maxpow[k2] {
+                                let mut acc = C64::ZERO;
+                                for q in 0..m {
+                                    let (x, y) = (po + r * m + q, po + q * m + c);
+                                    let ga_x = C64::new(self.ga_re[at(k, i, x)], self.ga_im[at(k, i, x)]);
+                                    let gp_y = C64::new(self.gp_re[at(k2, j, y)], self.gp_im[at(k2, j, y)]);
+                                    let gp_x = C64::new(self.gp_re[at(k2, j, x)], self.gp_im[at(k2, j, x)]);
+                                    let ga_y = C64::new(self.ga_re[at(k, i, y)], self.ga_im[at(k, i, y)]);
+                                    acc += ga_x * gp_y - gp_x * ga_y;
+                                }
+                                z[i + j] += acc;
+                            }
+                        }
+                        if z.iter().all(|x| *x == C64::ZERO) {
+                            continue;
+                        }
+                        let (a, cc) = (perm[so + r], perm[so + c]);
+                        let om = self.lam[a] - self.lam[cc] - C64::real(nus);
+                        if om.abs() * tau.max(0.25) < 2.0 {
+                            self.x2_small.push((pi, so + r, so + c, ci, z, om));
+                        } else {
+                            let zz = C64::new(-om.im, om.re);
+                            let mut rr = [C64::ZERO; 5];
+                            rr[4] = z[4] / zz;
+                            for d in (0..4).rev() {
+                                rr[d] = (z[d] - rr[d + 1].scale((d + 1) as f64)) / zz;
+                            }
+                            for d in 0..5 {
+                                self.x2_re[(ci * 5 + d) * np + pi] = rr[d].re;
+                                self.x2_im[(ci * 5 + d) * np + pi] = rr[d].im;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.x2_prev.clear();
+        self.x2_prev.resize(self.x2_small.len(), C64::ONE);
+    }
+
+    /// LIMIT_S part 5: N(s) = E⁻¹(s)[Σ_{k,k'} H_k(s)H_k'(s) Σ_d s^d R_{kk'd}]E(s) on the regular elements (the phases
+    /// E, E⁻¹ in the walk's local order, H per slot, all at s).
+    #[allow(clippy::too_many_arguments)]
+    fn x2_n_at(&self, s: f64, e: (&[f64], &[f64], &[f64], &[f64]), h: (&[f64], &[f64]), nb: usize, boff: &[usize; 4], bsz: &[usize; 4], poff: &[usize; 4], out_r: &mut [f64; 256], out_i: &mut [f64; 256]) {
+        let (er, ei, ir, ii) = e;
+        let np: usize = (0..nb).map(|b| bsz[b] * bsz[b]).sum();
+        let (mut pr, mut pim) = ([0.0f64; 256], [0.0f64; 256]);
+        for (ci, &(k, k2)) in self.x2_combo.iter().enumerate() {
+            let hh = C64::new(h.0[k], h.1[k]) * C64::new(h.0[k2], h.1[k2]);
+            let mut sp = 1.0;
+            for d in 0..5 {
+                let (c_r, c_i) = (hh.re * sp, hh.im * sp);
+                let gr = &self.x2_re[(ci * 5 + d) * np..(ci * 5 + d + 1) * np];
+                let gi = &self.x2_im[(ci * 5 + d) * np..(ci * 5 + d + 1) * np];
+                for pi in 0..np {
+                    pr[pi] += c_r * gr[pi] - c_i * gi[pi];
+                    pim[pi] += c_r * gi[pi] + c_i * gr[pi];
+                }
+                sp *= s;
+            }
+        }
+        for bi in 0..nb {
+            let (so, m, po) = (boff[bi], bsz[bi], poff[bi]);
+            for r in 0..m {
+                let (a_r, a_i) = (ir[so + r], ii[so + r]);
+                for c in 0..m {
+                    let pi = po + r * m + c;
+                    let (b_r, b_i) = (er[so + c], ei[so + c]);
+                    let (ur, ui) = (a_r * b_r - a_i * b_i, a_r * b_i + a_i * b_r);
+                    out_r[pi] = pr[pi] * ur - pim[pi] * ui;
+                    out_i[pi] = pr[pi] * ui + pim[pi] * ur;
+                }
+            }
+        }
+    }
+}
+
+/// LIMIT_S part 4/5: the pairs' amplitude bound in x, one implementation for both kernels (`LIMS_AMP`, `LIMS_GAMP`):
+/// amp_a = ‖w_a‖·‖x(0)‖, w_a row a of the block's left eigenvectors -- |(E y)_a| = |(W x)_a| ≤ ‖w_a‖‖x(s)‖ at every s,
+/// and the kick divides by ‖x(s)‖², so whatever the couplings do within the step (‖x(0)‖ the common scale).
+pub(crate) fn amp_in_x(w: &[C64], pairs: &[(u8, u8)], n: usize, x0: &[C64], amp: &mut Vec<f64>) {
+    let x0n = x0.iter().map(|c| c.norm_sqr()).sum::<f64>().sqrt();
+    amp.clear();
+    amp.resize(n, 0.0);
+    for &(a, p) in pairs {
+        amp[a as usize] += w[a as usize * n + p as usize].norm_sqr();
+    }
+    for a in amp.iter_mut() {
+        *a = a.sqrt() * x0n;
+    }
+}
+
 /// LIMIT_S part 4 (`LIMS_AMP=1`): the pairs' amplitude bound a true bound in x, ‖w_a‖·‖x(0)‖.
 pub(crate) static AMP_BOUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 thread_local! {
