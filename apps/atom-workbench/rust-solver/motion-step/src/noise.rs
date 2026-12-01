@@ -333,10 +333,10 @@ pub(crate) fn through(l: &Mat3, v: &Vec3) -> Vec3 {
 mod tests;
 
 /// LIMIT_S research (LIMIT_N2 §5, from LIMIT_N's `xstudy`): the explicit model's fast part's non-positive part kept
-/// pending (`State::pending`) instead of factored with the channels' rate. On with `ZLC_NX_PENDING=1` or `ZLC_MSTEP=1`.
+/// pending (`State::pending`) instead of factored with the channels' rate. On with `ZLC_NX_PENDING=1` (not with `ZLC_MSTEP` alone: explicit models run the existing step).
 pub(crate) fn pending_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("ZLC_NX_PENDING").as_deref() == Ok("1") || std::env::var("ZLC_MSTEP").as_deref() == Ok("1"))
+    *ON.get_or_init(|| std::env::var("ZLC_NX_PENDING").as_deref() == Ok("1"))
 }
 thread_local! {
     /// The last `diffusion`'s fast part on the second moment's rate, within + withinᵀ (1/µm²/µs), where `pending_on`.

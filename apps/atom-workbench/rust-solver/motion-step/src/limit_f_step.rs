@@ -61,8 +61,17 @@ impl Step {
     /// LIMIT_S: the prototype's step, handed back to the existing step (the state as it came) where the kernel panics.
     pub(crate) fn attempt_mstep(&self, ctx: &Context, state: &mut State, brownian: &mut Brownian, stops: &[f64]) -> Result<Stepped, StepError> {
         let saved = state.clone();
+        let clock = std::time::Instant::now();
+        let start = (state.t, state.r, state.kappa, state.jumps);
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.attempt_kernel(ctx, state, brownian, stops))) {
-            Ok(r) => r,
+            Ok(r) => {
+                // LIMIT_S diagnosis: a step far slower than any normal one (> 20 ms), with its inputs
+                let dt = clock.elapsed().as_secs_f64();
+                if dt > 0.02 {
+                    eprintln!("LIMS slow step {:.3} s: t {} tau {} r {:?} kappa {:?} jumps {} -> {} n {} explicit {} split {} blocks {:?}", dt, start.0, self.tau, start.1, start.2, start.3, state.jumps, state.psi.len(), ctx.explicit, ctx.model.split().split, ctx.blocks);
+                }
+                r
+            }
             Err(_) => {
                 *state = saved;
                 FALLBACKS.with(|c| c.set(c.get() + 1));
@@ -86,7 +95,10 @@ impl Step {
         KT.with(|c| { let mut a = c.get(); a[9] += 1; c.set(a); });
         // A: the reference, the middle node, the prediction, the frame (as `attempt`).
         let _pr = crate::prof::section(crate::prof::Id::Reference);
-        let (reference, (rh, kh), w_ref) = Reference::at(&|p| ctx.potential(p), &state.r, &state.kappa, half, hm).map_err(|(e, _)| refuse(e))?;
+        crate::reference::REF_SCOPE.with(|c| c.set(true));
+        let made = Reference::at(&|p| ctx.potential(p), &state.r, &state.kappa, half, hm);
+        crate::reference::REF_SCOPE.with(|c| c.set(false));
+        let (reference, (rh, kh), w_ref) = made.map_err(|(e, _)| refuse(e))?;
         // LIMIT_S: the counted work (the product's units: `COMPLEX` a complex multiply-add) and the kernel's own error
         // ∫ (relative) ds over the step's pieces, booked as the existing step books its dense output's (`deviation`).
         let mut work = w_ref.0;
@@ -185,7 +197,17 @@ impl Step {
         let fraction = |t: f64| (t - tm) / tau;
         let mut next_stop = 0usize;
         let mut buf: Vec<C64> = Vec::with_capacity(n);
+        let mut pieces = 0usize;
         loop {
+            pieces += 1;
+            if pieces > 10_000 {
+                // LIMIT_S diagnosis: a step that does not end (printed once a thread)
+                thread_local! { static SAID: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+                if !SAID.with(|c| c.replace(true)) {
+                    eprintln!("LIMS stuck step: t0 {t0} tau {tau} s_a {s_a} n {n} blocks {:?} split {} slots {slots} active {} jumps {} law {law_a} threshold {log_threshold} hazard {start_hazard} x {:?}", ctx.blocks, model.split().split, active.len(), state.jumps, x_a.iter().map(|c| c.norm_sqr()).collect::<Vec<_>>());
+                }
+                return Err(refuse("the prototype's step does not end".into()));
+            }
             let len = tau - s_a;
             let u0 = s_a / tau - 0.5;
             let gk: Vec<(&[C64], f64, C64)> = active.iter().map(|&k| (mid.generator(k), nu[k] * 1.0, phase(k, u0))).collect();
@@ -960,6 +982,9 @@ pub(crate) fn mstep_init() {
         crate::limit_f_closed::CVEC.store(b("LIMF_CVEC"), Relaxed);
         // the Brownian ends snapped to the tree (LIMIT_F) only where asked: off, the same increments as the existing step
         crate::brownian::SNAP.store(f("LIMF_SNAP", 0.0) > 0.0, Relaxed);
+        // only on models with bought tables (the pilot's, the product's, the top-up's): the scout's steps and so the
+        // selection's inputs stay the existing step's (`ZLC_MSTEP_TABLED=1`)
+        MSTEP_TABLED.store(std::env::var("ZLC_MSTEP_TABLED").as_deref() == Ok("1"), Relaxed);
         KERNEL_STEP.store(true, Relaxed);
     });
 }
@@ -976,3 +1001,19 @@ thread_local! {
 
 /// LIMIT_S: the used slots cached from a thread's first node of a model (LIMIT_F's `REUSE` did it; off by default).
 pub(crate) static SLOT_CACHE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// LIMIT_S: the prototype only on models with tables (`ZLC_MSTEP_TABLED=1`).
+pub(crate) static MSTEP_TABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// LIMIT_S: the prototype's gate (open by default). With `ZLC_MSTEP_AFTER=select` the solve closes it from its start to
+/// the chosen model and opens it for the pilot and the product (`mstep_gate`): the scout's, the top-up's and the
+/// selection's own trajectories stay the existing step's, so the selection reads what it read without the prototype.
+pub(crate) static MSTEP_GATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// LIMIT_S: open or close the prototype's gate, only where `ZLC_MSTEP_AFTER=select` (else the gate stays open).
+pub fn mstep_gate(open: bool) {
+    static AFTER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *AFTER.get_or_init(|| std::env::var("ZLC_MSTEP_AFTER").as_deref() == Ok("select")) {
+        MSTEP_GATE.store(open, std::sync::atomic::Ordering::Relaxed);
+    }
+}

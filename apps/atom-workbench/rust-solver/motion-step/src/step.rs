@@ -336,7 +336,7 @@ impl Step {
         // LIMIT_S research switch (`ZLC_MSTEP`, default off): a trajectory's step on a G model by the prototype kernel
         // (`limit_f_step.rs`); a probe's (finite budget) and an explicit model's stay this step's.
         mstep_init();
-        if KERNEL_STEP.load(std::sync::atomic::Ordering::Relaxed) && !ctx.explicit && ctx.budget.is_infinite() && !KERNEL_STEP_OFF.with(|c| c.get()) {
+        if KERNEL_STEP.load(std::sync::atomic::Ordering::Relaxed) && !ctx.explicit && ctx.budget.is_infinite() && !KERNEL_STEP_OFF.with(|c| c.get()) && (!MSTEP_TABLED.load(std::sync::atomic::Ordering::Relaxed) || ctx.model.tables().is_some()) && MSTEP_GATE.load(std::sync::atomic::Ordering::Relaxed) {
             return self.attempt_mstep(ctx, state, brownian, stops);
         }
         let _pstep = crate::prof::section(crate::prof::Id::Step);

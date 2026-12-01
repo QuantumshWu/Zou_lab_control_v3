@@ -38,7 +38,7 @@ mod limit_s_tests;
 
 pub use cut::Weighed;
 pub use reference::{stable, Stability};
-pub use step::{Refused, Step};
+pub use step::{mstep_gate, Refused, Step};
 #[cfg(feature = "prof")]
 pub use prof::take as prof_take;
 pub use trajectory::{probe_step, PRICED_NODES, PRICED_TAU, PROBE_NODES, Checkpoint, Probe, Fate, Outcome, Reading, Reads, State, Trajectory, Window};

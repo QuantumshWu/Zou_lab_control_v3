@@ -117,7 +117,7 @@ impl Reference {
     /// The reference of the expansion `q` at p: K's principal axes by the Hermitian decomposition (`motion_core::eigh`
     /// of the real symmetric 3 × 3). Work: the decomposition's + 45.
     pub fn of(q: &Quadratic, p: &Vec3) -> Result<(Reference, Work), String> {
-        if REF_STACK.load(std::sync::atomic::Ordering::Relaxed) {
+        if REF_STACK.load(std::sync::atomic::Ordering::Relaxed) && REF_SCOPE.with(|c| c.get()) {
             let (curvatures, axes) = jacobi3(q);
             let gradients = [dot(&axes[0], &q.gradient), dot(&axes[1], &q.gradient), dot(&axes[2], &q.gradient)];
             return Ok((Reference { p: *p, potential: *q, axes, curvatures, gradients }, Work(45.0)));
@@ -291,4 +291,9 @@ fn jacobi3(q: &Quadratic) -> ([f64; 3], [[f64; 3]; 3]) {
     let vals = [a[idx[0]][idx[0]], a[idx[1]][idx[1]], a[idx[2]][idx[2]]];
     let col = |j: usize| [v[0][j], v[1][j], v[2][j]];
     (vals, [col(idx[0]), col(idx[1]), col(idx[2])])
+}
+
+thread_local! {
+    /// LIMIT_S: the stack form acts only inside the prototype's step (set around its `Reference::at`).
+    pub(crate) static REF_SCOPE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
