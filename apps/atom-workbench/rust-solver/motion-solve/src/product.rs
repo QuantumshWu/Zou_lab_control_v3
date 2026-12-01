@@ -45,6 +45,142 @@ pub(crate) fn batch_size(current: usize, needs: &[f64]) -> usize {
     capped / GROUP * GROUP
 }
 
+/// LIMIT-P (`ZLC_PILOT`; `LIMIT_P_pilot_spread.md` §4.2 item 2): the trajectories the product stops at on these
+/// accounts, its own stop (`Ledger::stop`) and its own batches (`batch_size` on `need_of`, the unseen share's count
+/// beside), each look's statistics carried from the `read_on` trajectories it was read on as N^{−1/2}, its groups
+/// as N/`GROUP`; from `start` trajectories. None where some look the model leaves room in (A < ε) has none left
+/// (A² + c² ≥ ε²: not standable, spec item 3), or the stop is not reached by `MOST_TRAJECTORIES`. A look with A ≥ ε
+/// is not chased, as the product's. Work: a few per look per batch, none counted.
+pub(crate) fn stop_count(looks: &[Look], read_on: usize, start: usize) -> Option<usize> {
+    if looks.iter().any(|l| l.account.model < l.account.target && !(room_of(l) > 0.0)) {
+        return None;
+    }
+    drawn_count(looks, None, read_on, start)
+}
+
+/// A look's room ε² − A² − c².
+fn room_of(l: &Look) -> f64 {
+    l.account.target * l.account.target - l.account.model * l.account.model - l.account.step * l.account.step
+}
+
+/// LIMIT-P part 3 (`LIMIT_P_pilot_spread.md` §11): how a look's target moves with its estimate -- the rows and the
+/// loss not; the total T by `temperature_target`; the velocity and the push by `relative_target` on their floors.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Aim {
+    Fixed,
+    Temperature(f64),
+    Relative(f64),
+}
+
+/// A look's estimate and how its target follows it (§11), in the ledger's order of looks.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Drift {
+    pub value: f64,
+    pub aim: Aim,
+}
+
+/// The count on one draw (z, w) of the reads' own distribution (§11.1 item 3), or on the read itself (none): at N,
+/// with f = n/N, the estimate x̂ + z·(se/√w)·√(1 − f), the target by its aim there, the SE se·√(f·(f + (1 − f)/w)).
+/// None where a chased look's room is gone at some N read, or the stop is not reached by `MOST_TRAJECTORIES`.
+fn drawn_count(looks: &[Look], draw: Option<(&[Drift], f64, f64)>, read_on: usize, start: usize) -> Option<usize> {
+    let chased: Vec<(usize, &Look)> = looks.iter().enumerate().filter(|(_, l)| room_of(l) > 0.0).collect();
+    let at = |n: usize| -> Option<(Verdict, Vec<f64>)> {
+        let f = read_on as f64 / n as f64;
+        let mut needs = vec![unseen_count()];
+        let mut scaled = Vec::with_capacity(chased.len());
+        for &(i, l) in &chased {
+            let (spread, target) = match draw {
+                None => (f.sqrt(), l.account.target),
+                Some((drifts, z, w)) => {
+                    let d = drifts[i];
+                    let shift = if l.read.se.is_finite() { z * l.read.se / w.sqrt() * (1.0 - f).max(0.0).sqrt() } else { 0.0 };
+                    let target = match d.aim {
+                        Aim::Fixed => l.account.target,
+                        Aim::Temperature(t_sc) => crate::looks::temperature_target(d.value + shift, t_sc),
+                        Aim::Relative(floor) => crate::looks::relative_target(d.value + shift, floor),
+                    };
+                    ((f * (f + (1.0 - f) / w)).sqrt(), target)
+                }
+            };
+            let account = Account { target, ..l.account };
+            let room = target * target - account.model * account.model - account.step * account.step;
+            if !(room > 0.0) {
+                return None;
+            }
+            let se = if l.read.se.is_finite() && l.read.nu.is_finite() { Some(l.read.se * spread) } else { None };
+            let e = motion_stats::Estimate { value: 0.0, se, groups: n / GROUP };
+            if let Some(need) = need_of(n, &e, room).filter(|x| x.is_finite()) {
+                needs.push(need);
+            }
+            scaled.push(Look { account: Account { statistics: own_interval(&e), ..account }, read: evidence(account.model, account.step, &e), ..*l });
+        }
+        Some((Ledger::new(scaled).stop(), needs))
+    };
+    let mut n = start;
+    loop {
+        let (stop, needs) = at(n)?;
+        if stop == Verdict::Within {
+            return Some(n);
+        }
+        if n as u64 >= MOST_TRAJECTORIES {
+            return None;
+        }
+        let size = batch_size(n, &needs);
+        if size == 0 {
+            return None;
+        }
+        if size == GROUP && needs.iter().copied().fold(0.0_f64, f64::max) <= n as f64 {
+            // From here one group a batch: the stop is monotone in N, so the least within by halving.
+            let top = MOST_TRAJECTORIES as usize;
+            if at(top).map(|x| x.0) != Some(Verdict::Within) {
+                return None;
+            }
+            let (mut lo, mut hi) = (n / GROUP, top / GROUP);
+            while hi - lo > 1 {
+                let mid = (lo + hi) / 2;
+                if at(mid * GROUP).map(|x| x.0) == Some(Verdict::Within) { hi = mid } else { lo = mid }
+            }
+            return Some(hi * GROUP);
+        }
+        n += size;
+    }
+}
+
+/// LIMIT-P part 3 (`LIMIT_P_pilot_spread.md` §11.4): the count standing here costs in expectation -- E[min(N, cap)]
+/// over the estimates' drift, one z ~ N(0, 1) for every look on a grid of step 1/4 over |z| ≤ 5, moving each estimate
+/// and so its target; the SE carried as read (w = 1: each look's se² is unbiased for σ²/n and the count linear in it,
+/// while a draw of σ shared by the looks overpriced the measured counts by 44 %, the binding look's se being the
+/// family's extreme already). A draw whose room is gone or whose stop is beyond the cap counts the cap. None where the
+/// read itself is not standable (`stop_count`'s none). Also the count on the read itself. Research: `ZLC_PILOT_SE=draw`
+/// adds the shared w ~ χ²_ν/ν draw (8 equal-probability bins), as first written. Work: 41 counts (·8 with the draw), in
+/// parallel; none counted.
+pub(crate) fn expected_count(looks: &[Look], drifts: &[Drift], read_on: usize, start: usize) -> Option<(f64, usize)> {
+    let draw = std::env::var("ZLC_PILOT_SE").is_ok_and(|v| v == "draw");
+    expected_count_of(looks, drifts, read_on, start, true, draw)
+}
+
+/// `expected_count` with either part of the draw held at its middle (research, §11.3: which part carries the
+/// expectation): `shift` false holds z = 0 (no target drift), `spread` false holds w = 1 (the SE as read).
+pub(crate) fn expected_count_of(looks: &[Look], drifts: &[Drift], read_on: usize, start: usize, shift: bool, spread: bool) -> Option<(f64, usize)> {
+    use rayon::prelude::*;
+    assert_eq!(looks.len(), drifts.len(), "one drift per look");
+    let point = stop_count(looks, read_on, start)?;
+    let nu = (read_on / GROUP).saturating_sub(1).max(1) as f64;
+    const BINS: usize = 8;
+    let bins = if spread { BINS } else { 1 };
+    let ws: Vec<f64> = if !spread { vec![1.0] } else { (0..BINS).map(|k| motion_stats::chi_square_quantile(nu, 1.0 - (k as f64 + 0.5) / BINS as f64) / nu).collect() };
+    let zs: Vec<(f64, f64)> = (if shift { -20..=20 } else { 0..=0 }).map(|k| {
+        let z = k as f64 / 4.0;
+        (z, (-0.5 * z * z).exp())
+    }).collect();
+    let norm: f64 = zs.iter().map(|x| x.1).sum::<f64>() * bins as f64;
+    let cap = MOST_TRAJECTORIES as f64;
+    let nodes: Vec<(f64, f64, f64)> = ws.iter().flat_map(|&w| zs.iter().map(move |&(z, p)| (z, w, p))).collect();
+    let counts: Vec<f64> = nodes.par_iter().map(|&(z, w, _)| drawn_count(looks, Some((drifts, z, w)), read_on, start).map_or(cap, |c| (c as f64).min(cap))).collect();
+    let mean = nodes.iter().zip(&counts).map(|(x, c)| x.2 * c).sum::<f64>() / norm;
+    Some((mean, point))
+}
+
 /// What the accounts read besides the outputs (skeleton-added): the model for its strict bounds, the selection's
 /// A, the pilot's c.
 pub(crate) struct Accounting<'a> {
