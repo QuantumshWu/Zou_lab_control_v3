@@ -336,7 +336,30 @@ mod tests;
 /// pending (`State::pending`) instead of factored with the channels' rate. On with `ZLC_NX_PENDING=1` (not with `ZLC_MSTEP` alone: explicit models run the existing step).
 pub(crate) fn pending_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("ZLC_NX_PENDING").as_deref() == Ok("1"))
+    *ON.get_or_init(|| std::env::var("ZLC_NX_PENDING").as_deref() == Ok("1")) || PENDING_FORCE.load(std::sync::atomic::Ordering::Relaxed)
+}
+/// LIMIT_S part 2: the research tests' switch for `pending_on` within one process (off: the environment's alone).
+pub(crate) static PENDING_FORCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// LIMIT_S part 2: the research tests' record of each explicit step's Σ τ(ΛΛᵀ)_zz and Σ τ (`NX_SUMS` [4], [5]).
+pub(crate) static NX_RECORD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+thread_local! {
+    /// LIMIT_S part 2 (the tests of LIMIT_N2 §5.6), where `pending_on`: on the z axis Σ τ·W_zz (the fast part's rate
+    /// as the step reads it), Σ drawn_zz, Σ Δpending_zz, the largest step's |drawn + Δpending − τW| over the step's
+    /// |τW| (all elements), Σ τ(ΛΛᵀ)_zz (all the step injects, channels too), Σ τ.
+    pub(crate) static NX_SUMS: std::cell::Cell<[f64; 6]> = const { std::cell::Cell::new([0.0; 6]) };
+}
+
+/// LIMIT_S part 2 (LIMIT_N2 §5.2 item 5): `factor` where its input must be positive semidefinite (the channels' part
+/// with the drawn fast part): refused, the least eigenvalue given, where a direction is negative beyond the rounding
+/// `factor` itself allows (its largest, after two columns: 3γ_N·S·6), instead of a Λ with ΛΛᵀ ≠ C.
+pub(crate) fn factor_strict(rate: &Mat3, scale: f64, links: usize) -> Result<(Mat3, Work), f64> {
+    let (values, _) = eigen3(rate);
+    let least = values.iter().copied().fold(f64::INFINITY, f64::min);
+    let allowed = 3.0 * rounding(links) * scale * 6.0;
+    if !(least >= -allowed) {
+        return Err(least);
+    }
+    Ok(factor(rate, scale, links))
 }
 thread_local! {
     /// The last `diffusion`'s fast part on the second moment's rate, within + withinᵀ (1/µm²/µs), where `pending_on`.

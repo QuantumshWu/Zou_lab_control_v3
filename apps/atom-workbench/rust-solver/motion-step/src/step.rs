@@ -887,10 +887,36 @@ impl Step {
                 }
                 scale = scale.max(drawn[a][a] / tau);
             }
+            // part 2: the tests' sums (LIMIT_N2 §5.6): what is drawn and kept against τW
+            crate::noise::NX_SUMS.with(|c| {
+                let mut x = c.get();
+                x[0] += tau * within[2][2];
+                x[1] += drawn[2][2];
+                x[2] += pending[2][2] - state.pending[2][2];
+                // the split's rounding is relative to what it splits, pending + τW
+                let size = (0..3).flat_map(|a| (0..3).map(move |b| (a, b))).map(|(a, b)| (tau * within[a][b]).abs().max(cov[a][b].abs())).fold(0.0, f64::max);
+                let off = (0..3).flat_map(|a| (0..3).map(move |b| (a, b))).map(|(a, b)| (drawn[a][b] + pending[a][b] - state.pending[a][b] - tau * within[a][b]).abs()).fold(0.0, f64::max);
+                if size > 0.0 {
+                    x[3] = x[3].max(off / size);
+                }
+                c.set(x);
+            });
             pending_end = pending;
             work += 600.0;
         }
-        let (lambda, w) = factor(&rate, scale, 4 * n + 13);
+        let (lambda, w) = if fast.is_some() && crate::noise::pending_on() {
+            crate::noise::factor_strict(&rate, scale, 4 * n + 13).map_err(|least| refuse(format!("the diffusion's rate is not positive semidefinite (least eigenvalue {least:.3e})"), work))?
+        } else {
+            factor(&rate, scale, 4 * n + 13)
+        };
+        if fast.is_some() && crate::noise::NX_RECORD.load(std::sync::atomic::Ordering::Relaxed) {
+            crate::noise::NX_SUMS.with(|c| {
+                let mut x = c.get();
+                x[4] += tau * (0..3).map(|k| lambda[2][k] * lambda[2][k]).sum::<f64>();
+                x[5] += tau;
+                c.set(x);
+            });
+        }
         work += w.0;
         let _pb = crate::prof::section(crate::prof::Id::Brownian);
         let (dw, dz, w) = brownian.increment(t0, t0 + tau);

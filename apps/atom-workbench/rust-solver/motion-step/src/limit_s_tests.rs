@@ -227,3 +227,122 @@ fn limit_s_node() {
     eprintln!("LIMSN2 lean laid {} laid again at more terms {} read again in full {}; tables' lean terms (generator, jump) {} {}", motion_model::limit_a_counters::LEAN_LAID.load(Relaxed), motion_model::limit_a_counters::LEAN_MORE.load(Relaxed), motion_model::limit_a_counters::LEAN_AGAIN.load(Relaxed), lc[0].load(Relaxed), lc[1].load(Relaxed));
 }
 
+/// LIMIT_S part 2 (LIMIT_N2 §5.6): tilt0's explicit 9-state model (states 0–7 and 25, the existing step), tables
+/// bought on a first trajectory as the runs do.
+fn explicit9(tau: f64, end: f64) -> (motion_model::Model, usize) {
+    use motion_atom::{Atom, Scene, GROUND};
+    use motion_model::{Model, Retained, Tweezer};
+    use std::sync::Arc;
+    let file = std::env::var("LIMS_X_FILE").unwrap_or_else(|_| "PGC1D_TILT_0.json".into());
+    let request = crate::limit_f_tests::native(&file);
+    let atom = Arc::new(Atom::of(&request).unwrap().0);
+    let scene = Arc::new(Scene::of(&request, &atom).unwrap().0);
+    let tweezer = Arc::new(Tweezer::of(scene.clone(), atom.clone()).unwrap().0);
+    let g = (0..GROUND).max_by(|&a, &b| request.initial_density[(a, a)].re.total_cmp(&request.initial_density[(b, b)].re)).unwrap();
+    let keep: Vec<usize> = std::env::var("LIMS_X_KEEP").unwrap_or_else(|_| "0,1,2,3,4,5,6,7,25".into()).split(',').map(|x| x.parse().unwrap()).collect();
+    let (mut model, _) = Model::build(scene, atom, tweezer, Retained { states: keep }, None, end + 1.0, &|_, _| 0.0).unwrap();
+    let first = Trajectory { start: Start { trajectory: 1, state: g, r: [0.05, 0.0, 0.0], kappa: [1.0, -1.0, 0.5] }, seed: 1, lattice: 2.0 * tau, end, spacing: end }.run(&model, tau, &[end], &Reads::default());
+    model.buy(&first.walked).unwrap();
+    (model, g)
+}
+
+/// The explicit runs' sums (`noise::NX_SUMS`) over `ntraj` trajectories (numbers 100.., seed 7, one Brownian lattice
+/// for every τ so the two step sizes share their paths).
+fn nx_runs(model: &motion_model::Model, g: usize, tau: f64, end: f64, ntraj: u64) -> ([f64; 6], u64) {
+    crate::noise::NX_SUMS.with(|c| c.set([0.0; 6]));
+    let mut steps = 0;
+    for id in 0..ntraj {
+        let o = Trajectory { start: Start { trajectory: 100 + id, state: g, r: [0.05, 0.0, 0.0], kappa: [1.0, -1.0, 0.5] }, seed: 7, lattice: 0.62, end, spacing: end }.run(model, tau, &[end], &Reads::default());
+        steps += o.steps;
+    }
+    (crate::noise::NX_SUMS.with(|c| c.get()), steps)
+}
+
+/// LIMIT_N2 §5.6 `explicit_injection_equals_rate`: tilt0 9 states, 4 trajectories to 61 µs, τ = 0.077: on z the
+/// second moment the step injects for the fast part (drawn + Δpending) sums to Σ τ·W_zz to 1e-10 (relative), and
+/// every step closes (drawn + Δpending = τW) to 1e-12 of what it splits (pending + τW).
+#[test]
+#[ignore = "limit study S part 2: run by name"]
+fn explicit_injection_equals_rate() {
+    crate::noise::PENDING_FORCE.store(true, Relaxed);
+    crate::noise::NX_RECORD.store(true, Relaxed);
+    let (tau, end) = (envf("LIMA_TAU", 0.0775), envf("LIMS_END", 61.0));
+    let (model, g) = explicit9(tau, end);
+    assert!(model.is_explicit(), "an explicit model");
+    let (x, steps) = nx_runs(&model, g, tau, end, envf("LIMF_NTRAJ", 4.0) as u64);
+    let rel = (x[1] + x[2] - x[0]).abs() / x[0].abs().max(1e-300);
+    eprintln!("LIMSX injection: steps {steps}; sum tauW_zz {:.6e}, sum drawn_zz {:.6e}, sum dpending_zz {:.6e}; (drawn + dpending - tauW)/tauW {rel:.2e}; largest step's {:.2e}; injected all z per us {:.4e}", x[0], x[1], x[2], x[3], x[4] / x[5]);
+    assert!(x[0] != 0.0 && rel <= 1e-10 && x[3] <= 1e-12);
+}
+
+/// LIMIT_N2 §5.6 `explicit_white_noise_step_independent`: the same model, 16 trajectories to 101 µs at τ = 0.077 and
+/// 0.155 (same numbers, seeds and Brownian lattice): the z second moment injected a µs (Σ τ(ΛΛᵀ)_zz / Σ τ) at the two
+/// in 0.9–1.1 of each other with the pending kept; printed without it too (LIMIT_N: 0.17–5.7 before).
+#[test]
+#[ignore = "limit study S part 2: run by name"]
+fn explicit_white_noise_step_independent() {
+    crate::noise::NX_RECORD.store(true, Relaxed);
+    let end = envf("LIMS_END", 101.0);
+    let n = envf("LIMF_NTRAJ", 16.0) as u64;
+    let taus = [0.0775, 0.155];
+    let mut rate = [[0.0f64; 2]; 2];
+    for (side, on) in [false, true].into_iter().enumerate() {
+        crate::noise::PENDING_FORCE.store(on, Relaxed);
+        for (i, &tau) in taus.iter().enumerate() {
+            let (model, g) = explicit9(tau, end);
+            let t0 = std::time::Instant::now();
+            let (x, steps) = nx_runs(&model, g, tau, end, n);
+            rate[side][i] = x[4] / x[5];
+            eprintln!("LIMSX white: pending {on} tau {tau}: steps {steps} ({:.1} s); injected z per us {:.4e}", t0.elapsed().as_secs_f64(), rate[side][i]);
+        }
+        eprintln!("LIMSX white: pending {on}: ratio 0.077/0.155 {:.3}", rate[side][0] / rate[side][1]);
+    }
+    let r = rate[1][0] / rate[1][1];
+    assert!((0.9..=1.1).contains(&r), "ratio {r}");
+}
+
+/// LIMIT_N2 §5.6 `pending_replay_bitwise`: an explicit trajectory with the pending kept, its states at step ends
+/// replayed from checkpoints four steps apart (`state_at`) against the same trajectory's checkpoints at every step:
+/// bit-equal, the pending too; at least one jump inside a replayed stretch with the pending nonzero across it.
+#[test]
+#[ignore = "limit study S part 2: run by name"]
+fn pending_replay_bitwise() {
+    crate::noise::PENDING_FORCE.store(true, Relaxed);
+    let (tau, end) = (0.155, envf("LIMS_END", 31.0));
+    let (model, g) = explicit9(tau, end);
+    let start = Start { trajectory: 5, state: g, r: [0.05, 0.0, 0.0], kappa: [1.0, -1.0, 0.5] };
+    let every = Trajectory { start: start.clone(), seed: 7, lattice: 4.0 * tau, end, spacing: tau }.run(&model, tau, &[end], &Reads::default());
+    let sparse_t = Trajectory { start, seed: 7, lattice: 4.0 * tau, end, spacing: 4.0 * tau };
+    let sparse = sparse_t.run(&model, tau, &[end], &Reads::default());
+    let (mut compared, mut across, mut nonzero) = (0, 0, 0);
+    for w in every.checkpoints.windows(2) {
+        let (a, b) = (w[0].state_of(), w[1].state_of());
+        let (got, _) = sparse_t.state_at(&model, &sparse, b.t).unwrap();
+        assert!(got.r == b.r && got.kappa == b.kappa && got.psi == b.psi && got.pending == b.pending && got.jumps == b.jumps, "at t {}", b.t);
+        compared += 1;
+        if b.jumps > a.jumps {
+            across += 1;
+            nonzero += (a.pending != [[0.0; 3]; 3] && b.pending != [[0.0; 3]; 3]) as usize;
+        }
+    }
+    eprintln!("LIMSX replay: {compared} step ends bit-equal; {across} with a jump in the step, {nonzero} of them with the pending nonzero on both sides");
+    assert!(compared > 0 && nonzero > 0);
+}
+
+/// LIMIT_N2 §5.6 `all_ground_unchanged`: G (8 states) on tilt0, 4 trajectories, the pending switch off and on: the
+/// outcomes equal (no fast part, so the pending's code is never entered).
+#[test]
+#[ignore = "limit study S part 2: run by name"]
+fn all_ground_unchanged() {
+    let tau = 0.31;
+    let (model, g, _) = crate::limit_f_tests::scene("tilt0", tau);
+    let end = 62.0;
+    let run = || -> Vec<crate::trajectory::Outcome> { (0..4).map(|id| Trajectory { start: Start { trajectory: 200 + id, state: g, r: [0.05, 0.0, 0.0], kappa: [1.0, -1.0, 0.5] }, seed: 7, lattice: 2.0 * tau, end, spacing: 4.0 * tau }.run(&model, tau, &[end], &Reads::default())).collect() };
+    crate::noise::PENDING_FORCE.store(false, Relaxed);
+    let off = run();
+    crate::noise::PENDING_FORCE.store(true, Relaxed);
+    let on = run();
+    crate::noise::PENDING_FORCE.store(false, Relaxed);
+    eprintln!("LIMSX ground: {} trajectories, jumps {:?}; equal {}", off.len(), off.iter().map(|o| o.jumps).collect::<Vec<_>>(), off == on);
+    assert!(!model.is_explicit() && off == on);
+}
