@@ -245,6 +245,57 @@ fn k8_pipe() -> bool {
     *ON.get_or_init(|| std::env::var("ZLC_K8PIPE").is_ok())
 }
 
+/// LIMIT-M2 (item 1, ZLC_M2ORD2): the cell's second order (Ẍ, Λ̃₂) on the prototype's nodes, from the node's and its
+/// neighbours' Rates (stage A makes every node's point node and Rates, stage B the kernels), as the product's Site.
+pub(crate) fn ord2() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ZLC_M2ORD2").is_ok())
+}
+
+/// LIMIT-M2: a node's point node made ahead (stage A) and the Rates the kernel reads (its own and its neighbours').
+struct Pre<'a> {
+    node: Option<(Option<Vec<bool>>, motion_model::NodeRef)>,
+    at: &'a Rates,
+    lo: Option<&'a Rates>,
+    hi: Option<&'a Rates>,
+}
+
+/// The point node at path node i (the probe sums on `on`'s states where given: ZLC_K7BLOCK).
+fn point_node(model: &Model, path: &Path, i: usize, cand: bool, on: Option<&[bool]>) -> Result<motion_model::NodeRef, String> {
+    let (t, r, kappa) = path.nodes[i];
+    let _g = motion_core::kt::enter(cls(cand, motion_core::kt::R_POINT, motion_core::kt::K_POINT));
+    // LIMIT-K round 6 (item 3): the prototype reads no lift (its reads are V·x̂·V† on the block) and D_loc's diagonal
+    // alone: the node made without the lift and with the diagonal sums (ZLC_K6POINT0: as the round-5 READ).
+    // LIMIT-K round 7 (item 5, ZLC_K7BLOCK): the probe sums on the sector's block alone (the thread's last sector).
+    let made = || {
+        if point_full() {
+            model.point_node(r, kappa, t, READ)
+        } else if cand {
+            // A candidate's rows read the folded-out states through the node's lift.
+            motion_model::with_diag_probes(|| model.point_node(r, kappa, t, READ))
+        } else {
+            motion_model::with_diag_probes(|| model.point_node(r, kappa, t, SEL))
+        }
+    };
+    match on {
+        Some(on) => motion_model::with_probe_states(on, made),
+        None => made(),
+    }
+}
+
+/// LIMIT-M2 stage A: the point node at i (with the thread's mask) and its Rates.
+fn point_rates(model: &Model, path: &Path, i: usize, cand: bool) -> Result<(Option<Vec<bool>>, motion_model::NodeRef, Rates), String> {
+    let blocks = &model.structure().blocks;
+    let states = &model.retained().states;
+    let mask = if k7_block() { super::kernel::last_sector_states(blocks, states.len()) } else { None };
+    let node = point_node(model, path, i, cand, mask.as_deref())?;
+    let (t, _, kappa) = path.nodes[i];
+    let hm = model.scene().hbar_over_mass();
+    let _g = motion_core::kt::enter(cls(cand, motion_core::kt::R_KERNEL, motion_core::kt::K_KERNEL));
+    let (rates, _) = Rates::of(&node, kappa.map(|x| hm * x), t);
+    Ok((mask, node, rates))
+}
+
 fn seg_len() -> usize {
     static S: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *S.get_or_init(|| std::env::var("ZLC_KSEG").ok().and_then(|v| v.parse().ok()).unwrap_or(32))
@@ -252,31 +303,25 @@ fn seg_len() -> usize {
 
 #[allow(clippy::too_many_arguments)]
 fn make(model: &Model, path: &Path, i: usize, k: usize, lag: bool, cand: bool, sc: &mut Scratch, tl: &mut Tally) -> Result<PNode, String> {
+    make_with(model, path, i, k, lag, cand, None, sc, tl)
+}
+
+/// `make`, with the point node and the Rates made ahead (LIMIT-M2 stage A) where `pre` is given.
+#[allow(clippy::too_many_arguments)]
+fn make_with(model: &Model, path: &Path, i: usize, k: usize, lag: bool, cand: bool, mut pre: Option<Pre<'_>>, sc: &mut Scratch, tl: &mut Tally) -> Result<PNode, String> {
     let (t, r, kappa) = path.nodes[i];
     let blocks = &model.structure().blocks;
     let states = &model.retained().states;
-    let point = |on: Option<&[bool]>| -> Result<motion_model::NodeRef, String> {
-        let _g = motion_core::kt::enter(cls(cand, motion_core::kt::R_POINT, motion_core::kt::K_POINT));
-        // LIMIT-K round 6 (item 3): the prototype reads no lift (its reads are V·x̂·V† on the block) and D_loc's diagonal
-        // alone: the node made without the lift and with the diagonal sums (ZLC_K6POINT0: as the round-5 READ).
-        // LIMIT-K round 7 (item 5, ZLC_K7BLOCK): the probe sums on the sector's block alone (the thread's last sector).
-        let made = || {
-            if point_full() {
-                model.point_node(r, kappa, t, READ)
-            } else if cand {
-                // A candidate's rows read the folded-out states through the node's lift.
-                motion_model::with_diag_probes(|| model.point_node(r, kappa, t, READ))
-            } else {
-                motion_model::with_diag_probes(|| model.point_node(r, kappa, t, SEL))
-            }
-        };
-        match on {
-            Some(on) => motion_model::with_probe_states(on, made),
-            None => made(),
+    let point = |on: Option<&[bool]>| point_node(model, path, i, cand, on);
+    let (mask, mut node) = match pre.as_mut().and_then(|p| p.node.take()) {
+        Some(made) => made,
+        None => {
+            let mask = if k7_block() { super::kernel::last_sector_states(blocks, states.len()) } else { None };
+            let node = point(mask.as_deref())?;
+            (mask, node)
         }
     };
-    let mask = if k7_block() { super::kernel::last_sector_states(blocks, states.len()) } else { None };
-    let mut node = point(mask.as_deref())?;
+    let o2 = pre.as_ref().map(|p| super::kernel::Ord2 { at: p.at, lo: p.lo, hi: p.hi });
     let hm = model.scene().hbar_over_mass();
     let vel = kappa.map(|x| hm * x);
     let ground: Vec<usize> = blocks.iter().map(|b| b.iter().filter(|&&i| states[i] < GROUND).count()).collect();
@@ -288,7 +333,7 @@ fn make(model: &Model, path: &Path, i: usize, k: usize, lag: bool, cand: bool, s
         let _g = motion_core::kt::enter(cls(cand, motion_core::kt::R_KERNEL, motion_core::kt::K_KERNEL));
         super::kernel::NO_REFINE.with(|c| c.set(cand));
         super::kernel::KEEP_CF.with(|c| c.set(true));
-        let made = kernel::build_with(node, lag.then_some(vel), blocks, &ground, &o, sc, tl);
+        let made = kernel::build_with2(node, lag.then_some(vel), o2.as_ref().filter(|_| lag), blocks, &ground, &o, sc, tl);
         super::kernel::NO_REFINE.with(|c| c.set(false));
         super::kernel::KEEP_CF.with(|c| c.set(false));
         made
@@ -332,8 +377,10 @@ fn make(model: &Model, path: &Path, i: usize, k: usize, lag: bool, cand: bool, s
         let e = e.expect("decomposed");
         // ZLC_XSAME / ZLC_KAFROZEN: the frozen cells (Λ̃₁ = 0), the product's `site` likewise.
         let lt1 = if crate::study::kafrozen() { &zero } else { &kn.ltilde1 };
-        let (cv, _) = cells(&kn.lambda_lag, lt1, &zero)?;
-        let (cn, _) = cells_on(&kn.lambda, lt1, &zero, &e, Work::default())?;
+        // LIMIT-M2: Λ̃₂ where made (ZLC_M2ORD2; none with ZLC_KANO2, as the product's `site`).
+        let lt2 = if crate::study::kafrozen() || crate::study::kano2() || kn.ltilde2.data.is_empty() { &zero } else { &kn.ltilde2 };
+        let (cv, _) = cells(&kn.lambda_lag, lt1, lt2)?;
+        let (cn, _) = cells_on(&kn.lambda, lt1, lt2, &e, Work::default())?;
         (cv, Some(cn))
     } else if let Some(e) = e {
         // Frozen: V's and N's cells are the same cell (Λ, no Λ̃): made once (LIMIT-K round 6, item 2).
@@ -418,6 +465,14 @@ impl PNode {
                     d = d.mul_add(*a, *b);
                 }
                 acc += d.scale(delta);
+                // LIMIT-M2: ½δ²Ẍ where made.
+                if !nd.xddot.data.is_empty() && !crate::study::kano2() {
+                    let mut d2 = C64::ZERO;
+                    for (a, b) in nd.xddot.data[fi * s..(fi + 1) * s].iter().zip(x) {
+                        d2 = d2.mul_add(*a, *b);
+                    }
+                    acc += d2.scale(0.5 * delta * delta);
+                }
             }
             full.data[pl] = acc;
         }
@@ -689,7 +744,7 @@ fn scan_impl(cand: bool, paths: &Paths, path: &Path, model: &Model, k: usize, ca
     let mut rs = RdScratch { cand, ..Default::default() };
     let result: Result<(), String> = (|| {
         // The nodes [a, z], made on the pool.
-        let build_seg = |a: usize, z: usize| -> Vec<Result<(PNode, f64), String>> {
+        let build_seg1 = |a: usize, z: usize| -> Vec<Result<(PNode, f64), String>> {
             let _gw = motion_core::kt::enter(motion_core::kt::R_SEGWAIT);
             (a..=z)
                 .into_par_iter()
@@ -702,6 +757,51 @@ fn scan_impl(cand: bool, paths: &Paths, path: &Path, model: &Model, k: usize, ca
                 )
                 .collect()
         };
+        // LIMIT-M2 (ZLC_M2ORD2): the point nodes and Rates made ahead (stage A), kept past a segment for its last node's
+        // and the next one's neighbours: node index -> (its point node until its kernel takes it, its Rates).
+        let carry: std::sync::Mutex<(BTreeMap<usize, (Option<Vec<bool>>, motion_model::NodeRef)>, BTreeMap<usize, std::sync::Arc<Rates>>)> = std::sync::Mutex::new(Default::default());
+        let two = ord2() && lag;
+        let build_seg2 = |a: usize, z: usize| -> Vec<Result<(PNode, f64), String>> {
+            let _gw = motion_core::kt::enter(motion_core::kt::R_SEGWAIT);
+            let (lo_i, hi_i) = (a.saturating_sub(1), (z + 1).min(path_end));
+            let need: Vec<usize> = {
+                let c = carry.lock().unwrap();
+                (lo_i..=hi_i).filter(|j| !c.1.contains_key(j)).collect()
+            };
+            let made: Vec<(usize, Result<(Option<Vec<bool>>, motion_model::NodeRef, Rates), String>)> = need.into_par_iter().map(|j| (j, point_rates(model, path, j, cand))).collect();
+            {
+                let mut c = carry.lock().unwrap();
+                for (j, m) in made {
+                    match m {
+                        Ok((mask, node, rates)) => {
+                            c.1.insert(j, std::sync::Arc::new(rates));
+                            if j >= a {
+                                c.0.insert(j, (mask, node));
+                            }
+                        }
+                        Err(e) => return vec![Err(e)],
+                    }
+                }
+            }
+            let rates: BTreeMap<usize, std::sync::Arc<Rates>> = carry.lock().unwrap().1.range(lo_i..=hi_i).map(|(j, r)| (*j, r.clone())).collect();
+            let built: Vec<Result<(PNode, f64), String>> = (a..=z)
+                .into_par_iter()
+                .map_init(
+                    || (Scratch::default(), Tally::default()),
+                    |(sc, tl), i| {
+                        let before = tl.total();
+                        let node = carry.lock().unwrap().0.remove(&i);
+                        let pre = Pre { node, at: &rates[&i], lo: if i > 0 { Some(&*rates[&(i - 1)]) } else { None }, hi: if i < path_end { Some(&*rates[&(i + 1)]) } else { None } };
+                        make_with(model, path, i, k, lag, cand, Some(pre), sc, tl).map(|p| (p, tl.total() - before))
+                    },
+                )
+                .collect();
+            let mut c = carry.lock().unwrap();
+            c.1.retain(|&j, _| j >= z);
+            c.0.retain(|&j, _| j > z);
+            built
+        };
+        let build_seg = |a: usize, z: usize| -> Vec<Result<(PNode, f64), String>> { if two { build_seg2(a, z) } else { build_seg1(a, z) } };
         let mut ahead: Option<(usize, Vec<Result<(PNode, f64), String>>)> = None;
         loop {
             // The next segment, made on the pool (ZLC_K8PIPE: made while the one before is walked, below).
@@ -1270,6 +1370,10 @@ fn advance_mapped(a: &PNode, b: &PNode, x: &[C64], lag: bool, nsub: usize, rs: &
         z.add_scaled(C64::ONE, &ka.x1);
         if delta != 0.0 && !crate::study::kafrozen() {
             z.add_scaled(C64::real(delta), &ka.xdot);
+            // LIMIT-M2: ½δ²Ẍ where made.
+            if !ka.xddot.data.is_empty() && !crate::study::kano2() {
+                z.add_scaled(C64::real(0.5 * delta * delta), &ka.xddot);
+            }
         }
     }
     // H (m × m·s): column block j the full coordinate of a's slow unit j lifted.

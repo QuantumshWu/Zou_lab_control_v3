@@ -147,6 +147,12 @@ pub(crate) fn kano2() -> bool {
     static C: OnceLock<bool> = OnceLock::new();
     flag("ZLC_KANO2", &C)
 }
+/// LIMIT-M2 (check only): V's second-order part Z² off (V's cell on Λ_lag, its lift without Z²): the product's V is
+/// its A, as the prototype's -- so that the prototype with ZLC_M2ORD2 is checked against the product to rounding.
+pub(crate) fn m2noz2() -> bool {
+    static C: OnceLock<bool> = OnceLock::new();
+    flag("ZLC_M2NOZ2", &C)
+}
 pub(crate) fn nox1() -> bool {
     static C: OnceLock<bool> = OnceLock::new();
     flag("ZLC_NOX1", &C)

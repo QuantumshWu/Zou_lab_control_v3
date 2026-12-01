@@ -45,7 +45,7 @@ mod sector;
 
 pub use kron::FastBlock;
 pub use rates::{channel_views, union, ChannelRates, ChannelView, PartView, Rates};
-pub use sector::{generator_at, DerivOp};
+pub use sector::{generator_at, second_parts, DerivOp};
 
 use iterate::{after_last, before_last, fixed_point, frobenius};
 use motion_core::{eig, units, Eig, Herm, Lu, Mat, Work, COMPLEX, C64, DIVISION, MOVED};

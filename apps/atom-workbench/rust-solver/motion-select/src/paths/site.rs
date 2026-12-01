@@ -141,7 +141,7 @@ impl Slow {
         if o <= 1 && held(&self.x1) {
             *work += z.add_scaled(C64::ONE, &self.x1);
         }
-        if o == 0 && held(&self.z2) {
+        if o == 0 && held(&self.z2) && !crate::study::m2noz2() {
             *work += z.add_scaled(C64::ONE, &self.z2);
         }
         z
@@ -827,7 +827,7 @@ fn slow(sector: &Sector, op: DerivOp, op2: Option<DerivOp>, p: &[usize], dual_wa
     // N's cell on F9's eig(Λ_k) (one decomposition, one place); V's and A's decompose their own Λ when advanced.
     let __t = crate::study::T::new();
     let (l_tilde1, l_tilde2) = if crate::study::kafrozen() { (Mat::zeros(s, s), Mat::zeros(s, s)) } else if crate::study::kano2() { (l_tilde1, Mat::zeros(s, s)) } else { (l_tilde1, l_tilde2) };
-    let made = [cells(&lambda_z2, &l_tilde1, &l_tilde2), cells(&lambda_lag, &l_tilde1, &l_tilde2), cells_on(&fold.lambda, &l_tilde1, &l_tilde2, &e_k, w_k)];
+    let made = [cells(if crate::study::m2noz2() { &lambda_lag } else { &lambda_z2 }, &l_tilde1, &l_tilde2), cells(&lambda_lag, &l_tilde1, &l_tilde2), cells_on(&fold.lambda, &l_tilde1, &l_tilde2, &e_k, w_k)];
     let [Ok((cv, _)), Ok((ca, _)), Ok((cn, wn))] = made else { return (Made::Unseparated, None, work) };
     work += wn;
     __t.add("F11 cells", wn.0);

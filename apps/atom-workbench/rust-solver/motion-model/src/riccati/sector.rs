@@ -436,95 +436,9 @@ impl Sector {
     /// on the ground rows. `Err` where neither neighbour is given, or the neighbours' slots and channels differ from
     /// the node's. Work: the differences n² per slot and component, the dressing, the refill products, counted.
     pub fn second_derivative_op(&self, prev: Option<&Rates>, cur: &Rates, next: Option<&Rates>) -> Result<(DerivOp, Work), String> {
-        let n = self.basis.n;
-        if prev.is_none() && next.is_none() {
-            return Err("the second derivative wants a neighbouring node".into());
-        }
-        for other in [prev, next].into_iter().flatten() {
-            if other.g.len() != cur.g.len() || other.parts.len() != cur.parts.len() || other.parts.iter().zip(&cur.parts).any(|(a, b)| a.len() != b.len()) {
-                return Err("the neighbouring node's slots or channels differ".into());
-            }
-        }
-        let mut work = Work::default();
-        // The first and second differences of an amplitude f at the three nodes.
-        let diff = |f: &dyn Fn(&Rates) -> &Mat, second: bool, work: &mut Work| -> Mat {
-            let f0 = f(cur);
-            let mut out = Mat::zeros(n, n);
-            match (prev, next) {
-                (Some(p), Some(q)) => {
-                    let (h1, h2) = (cur.t - p.t, q.t - cur.t);
-                    let den = h1 * h2 * (h1 + h2);
-                    let (fm, fp) = (f(p), f(q));
-                    for idx in 0..n * n {
-                        let (up, down) = (fp.data[idx] - f0.data[idx], f0.data[idx] - fm.data[idx]);
-                        out.data[idx] = if second {
-                            (up.scale(h1) - down.scale(h2)).scale(2.0 / den)
-                        } else {
-                            (up.scale(h1 * h1) + down.scale(h2 * h2)).scale(1.0 / den)
-                        };
-                    }
-                }
-                (Some(p), None) if !second => {
-                    let h = cur.t - p.t;
-                    for idx in 0..n * n {
-                        out.data[idx] = (f0.data[idx] - f(p).data[idx]).scale(1.0 / h);
-                    }
-                }
-                (None, Some(q)) if !second => {
-                    let h = q.t - cur.t;
-                    for idx in 0..n * n {
-                        out.data[idx] = (f(q).data[idx] - f0.data[idx]).scale(1.0 / h);
-                    }
-                }
-                _ => {}
-            }
-            *work += Work(4.0 * COMPLEX * (n * n) as f64);
-            out
-        };
-        let half = C64::new(0.0, -0.5);
-        let mut gdd = Mat::zeros(n, n);
-        for k in 0..cur.g.len() {
-            let rate = C64::new(0.0, -cur.beats[k]);
-            let ph = cur.phases[k];
-            let a_dot = diff(&|r: &Rates| &r.a[k], false, &mut work);
-            let g1 = diff(&|r: &Rates| &r.decay[k], false, &mut work);
-            let g2 = diff(&|r: &Rates| &r.decay[k], true, &mut work);
-            for idx in 0..n * n {
-                let gk_dot = cur.a[k].data[idx] + half * g1.data[idx];
-                let gk_ddot = a_dot.data[idx] + half * g2.data[idx];
-                let x = rate * rate * cur.g[k].data[idx] + (rate * gk_dot).scale(2.0) + gk_ddot;
-                gdd.data[idx] = gdd.data[idx].mul_add(x, ph);
-            }
-            work += Work(6.0 * COMPLEX * (n * n) as f64);
-        }
+        let (gdd, sparse, mut work) = second_parts(self.basis.n, prev, cur, next)?;
         let (ahat, w) = self.dressed_blocks(&gdd);
         work += w;
-        // L̈_c per channel on the union of the three nodes' patterns (a neighbour's nonzeros may differ), its
-        // components' gradients differenced there.
-        let mut sparse: Vec<(Vec<(usize, usize)>, [Vec<C64>; 3])> = Vec::with_capacity(cur.parts.len());
-        for (c, comps) in cur.parts.iter().enumerate() {
-            let mut at: Vec<(usize, usize)> = [prev, Some(cur), next].into_iter().flatten().flat_map(|r| r.channels[c].at.iter().copied()).collect();
-            at.sort_unstable();
-            at.dedup();
-            let m = at.len();
-            let mut ldd = vec![C64::ZERO; m];
-            for (j, part) in comps.iter().enumerate() {
-                let rate = C64::new(0.0, -cur.beats[part.slot]);
-                let ph = cur.phases[part.slot];
-                let on = |r: &Rates, f: &dyn Fn(&Part) -> &Vec<C64>| spread(&r.channels[c].at, f(&r.parts[c][j]), &at);
-                let (value, grad) = (on(cur, &|p| &p.value), on(cur, &|p| &p.grad));
-                let l_dot = sparse_diff(prev.map(|r| on(r, &|p| &p.grad)), &grad, next.map(|r| on(r, &|p| &p.grad)), [prev.map(|r| r.t), Some(cur.t), next.map(|r| r.t)]);
-                for e in 0..m {
-                    let x = rate * rate * value[e] + (rate * grad[e]).scale(2.0) + l_dot[e];
-                    ldd[e] = ldd[e].mul_add(x, ph);
-                }
-                work += Work((9.0 * COMPLEX + 3.0 * MOVED) * m as f64);
-            }
-            let l = spread(&cur.channels[c].at, &cur.channels[c].l, &at);
-            let ldot = spread(&cur.channels[c].at, &cur.channels[c].ldot, &at);
-            work += Work(2.0 * MOVED * m as f64);
-            sparse.push((at, [ldd, ldot, l]));
-        }
         // L̈⊗L̄ + 2L̇⊗L̇̄ + L⊗L̈̄ per channel.
         let terms: Vec<Refill<'_>> = sparse.iter().map(|(at, [ldd, ldot, l])| Refill { at, mats: vec![ldd, ldot, l], pairs: vec![(0, 2, 1.0), (1, 1, 2.0), (2, 0, 1.0)] }).collect();
         let (c, w) = refill(&self.basis, &terms);
@@ -1045,4 +959,98 @@ pub fn frame_of(node: &Node) -> Option<std::sync::Arc<Vec<f64>>> {
     let f = std::sync::Arc::new(omega);
     CACHE.lock().unwrap().push((n, f.clone()));
     Some(f)
+}
+
+/// LIMIT-M2 (research; the selection's prototype reads it too): L̂̈'s raw parts at a node from its Rates and its
+/// neighbours' (`Sector::second_derivative_op`'s first half, moved here unchanged): G̈_lab (n × n) and per channel its
+/// union pattern with L̈_c, L̇_c, L_c there. `Err` as `second_derivative_op`. Work: counted as there.
+#[allow(clippy::type_complexity)]
+pub fn second_parts(n: usize, prev: Option<&Rates>, cur: &Rates, next: Option<&Rates>) -> Result<(Mat, Vec<(Vec<(usize, usize)>, [Vec<C64>; 3])>, Work), String> {
+    if prev.is_none() && next.is_none() {
+        return Err("the second derivative wants a neighbouring node".into());
+    }
+    for other in [prev, next].into_iter().flatten() {
+        if other.g.len() != cur.g.len() || other.parts.len() != cur.parts.len() || other.parts.iter().zip(&cur.parts).any(|(a, b)| a.len() != b.len()) {
+            return Err("the neighbouring node's slots or channels differ".into());
+        }
+    }
+    let mut work = Work::default();
+    // The first and second differences of an amplitude f at the three nodes.
+    let diff = |f: &dyn Fn(&Rates) -> &Mat, second: bool, work: &mut Work| -> Mat {
+        let f0 = f(cur);
+        let mut out = Mat::zeros(n, n);
+        match (prev, next) {
+            (Some(p), Some(q)) => {
+                let (h1, h2) = (cur.t - p.t, q.t - cur.t);
+                let den = h1 * h2 * (h1 + h2);
+                let (fm, fp) = (f(p), f(q));
+                for idx in 0..n * n {
+                    let (up, down) = (fp.data[idx] - f0.data[idx], f0.data[idx] - fm.data[idx]);
+                    out.data[idx] = if second {
+                        (up.scale(h1) - down.scale(h2)).scale(2.0 / den)
+                    } else {
+                        (up.scale(h1 * h1) + down.scale(h2 * h2)).scale(1.0 / den)
+                    };
+                }
+            }
+            (Some(p), None) if !second => {
+                let h = cur.t - p.t;
+                for idx in 0..n * n {
+                    out.data[idx] = (f0.data[idx] - f(p).data[idx]).scale(1.0 / h);
+                }
+            }
+            (None, Some(q)) if !second => {
+                let h = q.t - cur.t;
+                for idx in 0..n * n {
+                    out.data[idx] = (f(q).data[idx] - f0.data[idx]).scale(1.0 / h);
+                }
+            }
+            _ => {}
+        }
+        *work += Work(4.0 * COMPLEX * (n * n) as f64);
+        out
+    };
+    let half = C64::new(0.0, -0.5);
+    let mut gdd = Mat::zeros(n, n);
+    for k in 0..cur.g.len() {
+        let rate = C64::new(0.0, -cur.beats[k]);
+        let ph = cur.phases[k];
+        let a_dot = diff(&|r: &Rates| &r.a[k], false, &mut work);
+        let g1 = diff(&|r: &Rates| &r.decay[k], false, &mut work);
+        let g2 = diff(&|r: &Rates| &r.decay[k], true, &mut work);
+        for idx in 0..n * n {
+            let gk_dot = cur.a[k].data[idx] + half * g1.data[idx];
+            let gk_ddot = a_dot.data[idx] + half * g2.data[idx];
+            let x = rate * rate * cur.g[k].data[idx] + (rate * gk_dot).scale(2.0) + gk_ddot;
+            gdd.data[idx] = gdd.data[idx].mul_add(x, ph);
+        }
+        work += Work(6.0 * COMPLEX * (n * n) as f64);
+    }
+    // L̈_c per channel on the union of the three nodes' patterns (a neighbour's nonzeros may differ), its
+    // components' gradients differenced there.
+    let mut sparse: Vec<(Vec<(usize, usize)>, [Vec<C64>; 3])> = Vec::with_capacity(cur.parts.len());
+    for (c, comps) in cur.parts.iter().enumerate() {
+        let mut at: Vec<(usize, usize)> = [prev, Some(cur), next].into_iter().flatten().flat_map(|r| r.channels[c].at.iter().copied()).collect();
+        at.sort_unstable();
+        at.dedup();
+        let m = at.len();
+        let mut ldd = vec![C64::ZERO; m];
+        for (j, part) in comps.iter().enumerate() {
+            let rate = C64::new(0.0, -cur.beats[part.slot]);
+            let ph = cur.phases[part.slot];
+            let on = |r: &Rates, f: &dyn Fn(&Part) -> &Vec<C64>| spread(&r.channels[c].at, f(&r.parts[c][j]), &at);
+            let (value, grad) = (on(cur, &|p| &p.value), on(cur, &|p| &p.grad));
+            let l_dot = sparse_diff(prev.map(|r| on(r, &|p| &p.grad)), &grad, next.map(|r| on(r, &|p| &p.grad)), [prev.map(|r| r.t), Some(cur.t), next.map(|r| r.t)]);
+            for e in 0..m {
+                let x = rate * rate * value[e] + (rate * grad[e]).scale(2.0) + l_dot[e];
+                ldd[e] = ldd[e].mul_add(x, ph);
+            }
+            work += Work((9.0 * COMPLEX + 3.0 * MOVED) * m as f64);
+        }
+        let l = spread(&cur.channels[c].at, &cur.channels[c].l, &at);
+        let ldot = spread(&cur.channels[c].at, &cur.channels[c].ldot, &at);
+        work += Work(2.0 * MOVED * m as f64);
+        sparse.push((at, [ldd, ldot, l]));
+    }
+    Ok((gdd, sparse, work))
 }
