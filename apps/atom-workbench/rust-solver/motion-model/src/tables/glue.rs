@@ -98,6 +98,7 @@ pub(crate) fn table_node(model: &Arc<ModelId>, side: &ModelSide, tables: &Tables
     let (truncation, member_spread) = inputs_at(side, point);
     let inputs = NodeInputs { truncation, member_spread };
     let rule = TermsRule::Share(tables.share);
+    let lima_t0 = crate::limit_a_counters::on().then(std::time::Instant::now);
     let made = with_buffers(model.id, |b| {
         let sc = b.table.get_or_insert_with(|| Box::new(TableScratch::default()));
         let sc = sc.downcast_mut::<TableScratch>().expect("the table scratch");
@@ -105,6 +106,11 @@ pub(crate) fn table_node(model: &Arc<ModelId>, side: &ModelSide, tables: &Tables
     });
     match made {
         Ok(m) => {
+            if crate::limit_a_counters::on() {
+                crate::limit_a_counters::piece(m.piece);
+                crate::limit_a_counters::TERMS[m.terms.min(7)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crate::limit_a_counters::TERMS_NS[m.terms.min(7)].fetch_add(lima_t0.map_or(0, |t| t.elapsed().as_nanos() as u64), std::sync::atomic::Ordering::Relaxed);
+            }
             if m.beyond {
                 tables.beyond.fetch_add(1, Ordering::Relaxed);
             }

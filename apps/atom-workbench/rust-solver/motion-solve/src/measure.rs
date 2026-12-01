@@ -553,11 +553,12 @@ fn limit_c_richardson() {
             };
             let Some((q1, e1, ex)) = comb(&est[0].0, &est[1].0, &est[2].0) else { return };
             let leaves: Option<Vec<(f64, f64, f64)>> = (0..est[0].1.len()).map(|i| comb(&est[0].1[i], &est[1].1[i], &est[2].1[i])).collect();
-            let (s1, sx) = match leaves.filter(|l| l.len() >= 2) {
-                Some(l) => (motion_stats::jackknife(&l.iter().map(|x| x.1).collect::<Vec<_>>()), motion_stats::jackknife(&l.iter().map(|x| x.2).collect::<Vec<_>>())),
-                None => (f64::NAN, f64::NAN),
+            let (s1, sx, sq) = match leaves.filter(|l| l.len() >= 2) {
+                Some(l) => (motion_stats::jackknife(&l.iter().map(|x| x.1).collect::<Vec<_>>()), motion_stats::jackknife(&l.iter().map(|x| x.2).collect::<Vec<_>>()), motion_stats::jackknife(&l.iter().map(|x| x.0).collect::<Vec<_>>())),
+                None => (f64::NAN, f64::NAN, f64::NAN),
             };
-            out += &format!(" | {name} Q {q1:.5e} e1 {e1:.3e} se {s1:.2e} ex {ex:.3e} se {sx:.2e}");
+            // LIMIT_S: the τ level's own standard error too (the step prototype against the existing step)
+            out += &format!(" | {name} Q {q1:.5e} sq {sq:.2e} e1 {e1:.3e} se {s1:.2e} ex {ex:.3e} se {sx:.2e}");
         };
         quantity("loss", &|o| Some(o.loss.value));
         for s in 0..32usize {

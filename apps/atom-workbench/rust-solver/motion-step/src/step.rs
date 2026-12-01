@@ -330,6 +330,12 @@ impl Step {
     /// point, the decomposition, a state that is no number); `Failed` where the model gives no number. On success the
     /// state is the step's end, or the lost jump's moment, or unchanged when unresolved. Work: the parts' counted work.
     pub(crate) fn attempt(&self, ctx: &Context, state: &mut State, brownian: &mut Brownian, stops: &[f64]) -> Result<Stepped, StepError> {
+        // LIMIT_S research switch (`ZLC_MSTEP`, default off): a trajectory's step on a G model by the prototype kernel
+        // (`limit_f_step.rs`); a probe's (finite budget) and an explicit model's stay this step's.
+        mstep_init();
+        if KERNEL_STEP.load(std::sync::atomic::Ordering::Relaxed) && !ctx.explicit && ctx.budget.is_infinite() && !KERNEL_STEP_OFF.with(|c| c.get()) {
+            return self.attempt_mstep(ctx, state, brownian, stops);
+        }
         let _pstep = crate::prof::section(crate::prof::Id::Step);
         let _kt = motion_core::kt::enter(motion_core::kt::STEP_ATTEMPT);
         let (tau, model, hm) = (self.tau, ctx.model, ctx.hbar_over_mass);
@@ -937,3 +943,5 @@ fn node_at(model: &Model, r: &Vec3, kappa: &Vec3, t: f64, making: Making) -> Res
     let _kt = motion_core::kt::enter(motion_core::kt::STEP_NODE);
     model.node(*r, *kappa, t, making)
 }
+
+include!("limit_f_step.rs");

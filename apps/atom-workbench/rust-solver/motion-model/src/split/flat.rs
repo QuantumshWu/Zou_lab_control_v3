@@ -154,6 +154,10 @@ pub fn lay_split(split: &mut Split, plan: &mut FoldPlan, folded: &[usize], gone:
 }
 
 thread_local! {
+    /// LIMIT F round 25: per split layout (its address) the dressing's distinct sources and its terms on them.
+    static COMPACT: RefCell<(usize, Vec<u32>, Vec<(u32, u32, u32)>)> = const { RefCell::new((0, Vec::new(), Vec::new())) };
+}
+thread_local! {
     /// The split's per-node scratch: S and ∇S per entry, the jumps and their gradients before the dressing.
     #[allow(clippy::type_complexity)]
     static SCRATCH: RefCell<(Vec<C64>, Vec<[C64; 3]>, Vec<C64>, Vec<[C64; 3]>)> = const { RefCell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new())) };
@@ -174,6 +178,25 @@ pub fn split_into_flat(split: &Split, layout: &NodeLayout, node: &mut Node) -> W
     let d: Vec<f64> = (0..n).map(|a| node.elements[a * n + a].re).collect();
     let dd: [Vec<f64>; 3] = std::array::from_fn(|i| (0..n).map(|a| node.elements[(1 + i) * sn2 + a * n + a].re).collect());
     let mut count = 0usize;
+    let timed = crate::limit_a_counters::NODE_STAGES_ON.load(std::sync::atomic::Ordering::Relaxed);
+    let fast = crate::limit_a_counters::node_fast();
+    let mut tclock = std::time::Instant::now();
+    let mut tmark = |i: usize| {
+        if timed {
+            let now = std::time::Instant::now();
+            crate::limit_a_counters::SPLIT_NS[i].fetch_add((now - tclock).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            tclock = now;
+        }
+    };
+    if fast & 4 != 0 {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let mut srcs: Vec<u32> = lay.dressing_terms.iter().map(|t| t.1).collect();
+            srcs.sort_unstable();
+            srcs.dedup();
+            eprintln!("LIMF   split shape: folded cells {}, product terms {}, between {}, dressing terms {} (distinct sources {}), jump elements {}", lay.folded.iter().map(|f| f.1.len()).sum::<usize>(), lay.product_terms.len(), lay.between.len(), lay.dressing_terms.len(), srcs.len(), node.jump.len());
+        });
+    }
     SCRATCH.with(|scratch| {
         let mut scratch = scratch.borrow_mut();
         let (s, ds, jumps, jump_grads) = &mut *scratch;
@@ -192,6 +215,7 @@ pub fn split_into_flat(split: &Split, layout: &NodeLayout, node: &mut Node) -> W
             }
         }
         count += s.len() * 7;
+        tmark(0);
         for &(t, si, v, sign) in &lay.product_terms {
             let (t, si, v) = (t as usize, si as usize, v as usize);
             let (sv, vv) = (s[si], node.elements[v]);
@@ -202,15 +226,46 @@ pub fn split_into_flat(split: &Split, layout: &NodeLayout, node: &mut Node) -> W
             }
         }
         count += lay.product_terms.len() * 8;
+        tmark(1);
         for &c in &lay.between {
             for i in 0..4 {
                 node.elements[i * sn2 + c as usize] = C64::ZERO;
             }
         }
+        tmark(2);
+        if fast & 16 != 0 {
+            // only the dressing's distinct sources copied (once per layout: the sources and the terms renumbered)
+            COMPACT.with(|c| {
+                let mut c = c.borrow_mut();
+                let key = lay as *const SplitLayout as usize;
+                if c.0 != key {
+                    let mut srcs: Vec<u32> = lay.dressing_terms.iter().map(|t| t.1).collect();
+                    srcs.sort_unstable();
+                    srcs.dedup();
+                    let terms = lay.dressing_terms.iter().map(|&(t, src, si)| (t, srcs.binary_search(&src).unwrap() as u32, si)).collect();
+                    *c = (key, srcs, terms);
+                }
+                let (_, srcs, terms) = &*c;
+                jumps.clear();
+                jumps.extend(srcs.iter().map(|&i| node.jump[i as usize]));
+                jump_grads.clear();
+                jump_grads.extend(srcs.iter().map(|&i| node.jump_grad[i as usize]));
+                tmark(3);
+                for &(t, src, si) in terms {
+                    let (t, src, si) = (t as usize, src as usize, si as usize);
+                    let (l, sv) = (jumps[src], s[si]);
+                    node.jump[t] -= l * sv;
+                    for i in 0..3 {
+                        node.jump_grad[t][i] -= jump_grads[src][i] * sv + l * ds[si][i];
+                    }
+                }
+            });
+        } else {
         jumps.clear();
         jumps.extend_from_slice(&node.jump);
         jump_grads.clear();
         jump_grads.extend_from_slice(&node.jump_grad);
+        tmark(3);
         for &(t, src, si) in &lay.dressing_terms {
             let (t, src, si) = (t as usize, src as usize, si as usize);
             let (l, sv) = (jumps[src], s[si]);
@@ -219,6 +274,8 @@ pub fn split_into_flat(split: &Split, layout: &NodeLayout, node: &mut Node) -> W
                 node.jump_grad[t][i] -= jump_grads[src][i] * sv + l * ds[si][i];
             }
         }
+        }
+        tmark(4);
         count += lay.dressing_terms.len() * 7;
     });
     let w = Work(COMPLEX * count as f64 + DIVISION * lay.folded.iter().map(|f| f.1.len()).sum::<usize>() as f64 + MOVED * (4 * lay.between.len() + 2 * node.jump.len()) as f64);

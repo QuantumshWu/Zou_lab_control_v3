@@ -151,6 +151,11 @@ impl Checkpoint {
     pub fn t(&self) -> f64 {
         self.state.t
     }
+    /// LIMIT STUDY F: the stored state.
+    #[cfg(test)]
+    pub(crate) fn state_of(&self) -> &State {
+        &self.state
+    }
 }
 
 /// The step grid (spec 14 §9): a time as its step index and whether it is that index's grid point t_k = k·τ (within the

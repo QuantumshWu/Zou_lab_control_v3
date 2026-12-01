@@ -1,0 +1,1795 @@
+//! LIMIT STUDY F: the kernel of limit_f.rs for n ≤ 16 (pairs ≤ 256), the couplings a quadratic in t per slot (the
+//! explicit models' three nodes), the sums per (slot, node) with the Lagrange weights. Generated from limit_f.rs.
+#![allow(dead_code)]
+//! LIMIT STUDY F (research only, never committed): one step's kernel for the G models (n ≤ 8, exact blocks), every
+//! scene through the same algorithm (LIMIT_F_stepkernel.md §2):
+//! 1. the rest generator's eigen-decomposition per block, its centre out (a common phase per block cancels in every
+//!    within-block form);
+//! 2. the beat slots kept only where they hold a number; in the eigen-basis each coupling entry turns at its own known
+//!    frequency ω = λ_p − λ_q − ν_k;
+//! 3. the interaction picture y (x = V e^{−i(Λ−C)s} y) carried node to node by the first Magnus term integrated
+//!    exactly at those frequencies, M(s) = E⁻¹(s)·[Σ_k H_k(s)·(Ĝ_k ⊘ iω)]·E(s), Ω₁ = M(s_b) − M(s_a); an entry with
+//!    |ω|τ small by its own series; e^{Ω₁} by three Taylor terms;
+//! 4. one Gauss–Legendre rule over the step; the pairs (a, b) whose kick form or ringing matters to the target kept,
+//!    the others booked; among the kept, those turning faster than the cap integrated against their own phase exactly
+//!    (Filon weights on the same nodes: the envelope e^{(Im λ_a + Im λ_b)s}y_a y_b*H_k/‖x‖² is slow), the rest on the
+//!    nodes; the cap chosen by the cheapest total;
+//! 5. the kick contracted with V†∂G_kV once; the survival law the norm's log (an identity of the no-jump evolution);
+//!    the middle and the end states.
+//! The phases of all nodes in one batch (`cexp_batch`). Every buffer in the workspace, made once.
+use motion_core::C64;
+
+/// e^{a + ib} for every (a, b), branch-free: exp by 2^k·e^r (|r| ≤ ln2/2, degree 13), sin/cos by Cody–Waite reduction
+/// to |r| ≤ π/4 (degrees 15/16) and the quadrant's signs as arithmetic.
+pub(crate) fn cexp_batch_unused(re: &[f64], im: &[f64], out_re: &mut [f64], out_im: &mut [f64]) {
+    const LN2: f64 = std::f64::consts::LN_2;
+    const P1: f64 = 1.570_796_326_734_125_6;
+    const P2: f64 = 6.077_100_506_303_966e-11;
+    const P3: f64 = 2.022_266_248_795_950_7e-21;
+    let n = re.len();
+    for i in 0..n {
+        let a = re[i];
+        let k = (a / LN2).round();
+        let r = a - k * LN2;
+        let mut e = 1.0 / 6227020800.0;
+        e = e * r + 1.0 / 479001600.0;
+        e = e * r + 1.0 / 39916800.0;
+        e = e * r + 1.0 / 3628800.0;
+        e = e * r + 1.0 / 362880.0;
+        e = e * r + 1.0 / 40320.0;
+        e = e * r + 1.0 / 5040.0;
+        e = e * r + 1.0 / 720.0;
+        e = e * r + 1.0 / 120.0;
+        e = e * r + 1.0 / 24.0;
+        e = e * r + 1.0 / 6.0;
+        e = e * r + 0.5;
+        e = e * r + 1.0;
+        e = e * r + 1.0;
+        let scale = f64::from_bits(((k as i64 + 1023) << 52) as u64);
+        let m = e * scale;
+        let b = im[i];
+        let q = (b / P1).round();
+        let t = ((b - q * P1) - q * P2) - q * P3;
+        let t2 = t * t;
+        let mut s = -1.0 / 1307674368000.0;
+        s = s * t2 + 1.0 / 6227020800.0;
+        s = s * t2 - 1.0 / 39916800.0;
+        s = s * t2 + 1.0 / 362880.0;
+        s = s * t2 - 1.0 / 5040.0;
+        s = s * t2 + 1.0 / 120.0;
+        s = s * t2 - 1.0 / 6.0;
+        s = s * t2 + 1.0;
+        s *= t;
+        let mut c = 1.0 / 20922789888000.0;
+        c = c * t2 - 1.0 / 87178291200.0;
+        c = c * t2 + 1.0 / 479001600.0;
+        c = c * t2 - 1.0 / 3628800.0;
+        c = c * t2 + 1.0 / 40320.0;
+        c = c * t2 - 1.0 / 720.0;
+        c = c * t2 + 1.0 / 24.0;
+        c = c * t2 - 0.5;
+        c = c * t2 + 1.0;
+        let j = q - 4.0 * (q * 0.25).floor();
+        let (j0, j1, j2, j3) = ((j == 0.0) as u8 as f64, (j == 1.0) as u8 as f64, (j == 2.0) as u8 as f64, (j == 3.0) as u8 as f64);
+        let cs = c * (j0 - j2) + s * (j3 - j1);
+        let sn = s * (j0 - j2) + c * (j1 - j3);
+        out_re[i] = m * cs;
+        out_im[i] = m * sn;
+    }
+}
+
+/// The kernel's inputs for one step (the step's own prelude made them: the middle node at r_h, its Doppler frame).
+pub(crate) struct StepIn<'a> {
+    pub n: usize,
+    pub blocks: &'a [Vec<usize>],
+    /// G_0 + diag(Doppler), n × n
+    pub g0: &'a [C64],
+    /// The coupling slots (k ≥ 1 with a number): generator, rate ν_k in time from the step's start, phase P_k at s = 0.
+    pub gk: Vec<([Option<&'a [C64]>; 3], f64, C64)>,
+    /// The sums' slots: (ν, P at t = 0, the node j of the Lagrange weight or None); `grads` one a sum slot.
+    pub sums: Vec<(f64, C64, Option<usize>)>,
+    /// The Lagrange weights' frame: s = frac0 + t/τ_full (`step::lagrange`).
+    pub lag: (f64, f64),
+    /// The kick's forms per summed slot (0 first, then the coupling slots in order): per axis ∂_iG (n × n).
+    pub grads: Vec<[&'a [C64]; 3]>,
+    pub tau: f64,
+    pub x0: &'a [C64],
+    /// The target relative accuracy of the step's integrals.
+    pub tol: f64,
+    /// Force the cap (rad/µs; ∞: no Filon pair) instead of choosing it.
+    pub cap: Option<f64>,
+    /// The kick's expected size (1/µm, e.g. the step's predicted τ·force): the dropped pairs are then booked against
+    /// it (absolute bound ≤ tol·kick_scale) instead of against the largest pair.
+    pub kick_scale: Option<f64>,
+}
+
+/// Per-section nanoseconds of the last runs (`Kernel::timing`).
+pub(crate) const SECTIONS16: [&str; 11] = ["decompose", "couplings + forms", "pairs + rule", "phases", "walk", "Filon pairs", "kick", "walk: P,M", "walk: small", "walk: taylor", "walk: x, sums"];
+
+#[derive(Default)]
+pub(crate) struct Kernel {
+    pub lam: Vec<C64>,
+    pub centre: Vec<f64>,
+    pub v: Vec<C64>,
+    pub w: Vec<C64>,
+    pub pairs: Vec<(u8, u8)>,
+    pub block_of: Vec<usize>,
+    /// [slot][nn] Ĝ_k ⊘ iω (the regular entries)
+    pub gp: Vec<C64>,
+    /// the entries with |ω|τ < 0.05: (p, q, slot, g, ω)
+    pub small: Vec<(u8, u8, u8, [C64; 3], C64)>,
+    pub has_coupling: bool,
+    pub kept: Vec<(u8, u8)>,
+    pub filon: Vec<(u8, u8)>,
+    pub booked: f64,
+    pub forms: Vec<C64>,
+    pub times: Vec<f64>,
+    pub weights: Vec<f64>,
+    pub ph_re: Vec<f64>,
+    pub ph_im: Vec<f64>,
+    pub out_re: Vec<f64>,
+    pub out_im: Vec<f64>,
+    pub sums: Vec<C64>,
+    pub y: Vec<C64>,
+    pub om: Vec<C64>,
+    pub mprev: Vec<C64>,
+    pub mnow: Vec<C64>,
+    pub pk: Vec<C64>,
+    pub tmp: Vec<C64>,
+    pub tmp2: Vec<C64>,
+    pub z: Vec<C64>,
+    pub x: Vec<C64>,
+    pub x_mid: Vec<C64>,
+    pub x_end: Vec<C64>,
+    pub amp: Vec<f64>,
+    pub sig: Vec<f64>,
+    pub small_prev: Vec<C64>,
+    /// Filon: per Filon pair and node the envelope g, per (pair, slot) the sum
+    pub env: Vec<C64>,
+    pub kick: [f64; 3],
+    pub law: f64,
+    pub points: usize,
+    pub bandwidth: f64,
+    pub scratch: motion_core::EigScratch,
+    pub g0m: motion_core::Mat,
+    pub timing: bool,
+    pub ns: [u64; 11],
+    pub table: Option<std::sync::Arc<RuleTable>>,
+    pub rates: Vec<f64>,
+    pub cands: Vec<f64>,
+    pub gp_re: Vec<f64>,
+    pub gp_im: Vec<f64>,
+    pub colnorm: Vec<f64>,
+    pub slab: Vec<C64>,
+    pub pidx: Vec<usize>,
+    pub pa: Vec<u8>,
+    pub pb: Vec<u8>,
+    pub mp: Vec<C64>,
+    pub omp: Vec<C64>,
+    pub pr: Vec<f64>,
+    pub pim: Vec<f64>,
+    pub leg: Vec<f64>,
+    pub leg_m: usize,
+    pub bes: Vec<f64>,
+    pub old_eig: bool,
+    pub lay: Lay,
+    pub norm0: f64,
+    pub node_s: Vec<f64>,
+    pub node_ln: Vec<f64>,
+    pub node_y: Vec<f64>,
+    pub node_m: Vec<f64>,
+    pub node_small: Vec<C64>,
+    pub jump_evals: usize,
+    pub maxpow: Vec<usize>,
+    pub hat: Vec<C64>,
+    pub sr: Vec<f64>,
+    pub sim: Vec<f64>,
+    pub warm: bool,
+    pub warm_rounds: [u64; 9],
+    pub prev_v: Vec<[C64; 256]>,
+    pub prev_w: Vec<[C64; 256]>,
+    pub prev_m: Vec<usize>,
+    pub booked_abs: f64,
+    pub pwall: Vec<C64>,
+    pub taylor: usize,
+    pub force_points: usize,
+    pub magnus2: bool,
+    pub ga: Vec<C64>,
+    pub ga_re: Vec<f64>,
+    pub ga_im: Vec<f64>,
+}
+
+fn tick(on: bool, t: &mut std::time::Instant, acc: &mut u64) {
+    if on {
+        let now = std::time::Instant::now();
+        *acc += (now - *t).as_nanos() as u64;
+        *t = now;
+    }
+}
+
+/// j_l(x) for l < m into `out`: upward from j₀, j₁ where l < |x| (stable there), Miller's downward recurrence from
+/// above for the rest, normalized on j₀. j_l(−x) = (−1)^l j_l(x).
+fn spherical_bessels(x: f64, m: usize, out: &mut Vec<f64>) {
+    out.clear();
+    out.resize(m, 0.0);
+    let ax = x.abs();
+    if ax < 1e-8 {
+        out[0] = 1.0;
+        return;
+    }
+    let (j0, j1) = (ax.sin() / ax, ax.sin() / (ax * ax) - ax.cos() / ax);
+    if ax >= m as f64 {
+        out[0] = j0;
+        if m > 1 {
+            out[1] = j1;
+        }
+        for l in 1..m.saturating_sub(1) {
+            out[l + 1] = (2 * l + 1) as f64 / ax * out[l] - out[l - 1];
+        }
+    } else {
+        let top = (m + 16 + ax as usize).min(127);
+        let inv = 1.0 / ax;
+        let (mut f1, mut f0) = (0.0f64, 1e-300f64);
+        let mut vals = [0.0f64; 128];
+        vals[top] = f0;
+        for l in (1..=top).rev() {
+            let fm = (2 * l + 1) as f64 * inv * f0 - f1;
+            f1 = f0;
+            f0 = fm;
+            vals[l - 1] = f0;
+            if f0.abs() > 1e200 {
+                for v in vals[l - 1..=top].iter_mut() {
+                    *v *= 1e-200;
+                }
+                f0 *= 1e-200;
+                f1 *= 1e-200;
+            }
+        }
+        let norm = if j0.abs() > j1.abs() { j0 / vals[0] } else { j1 / vals[1] };
+        for l in 0..m {
+            out[l] = vals[l] * norm;
+        }
+    }
+    if x < 0.0 {
+        for (l, v) in out.iter_mut().enumerate() {
+            if l % 2 == 1 {
+                *v = -*v;
+            }
+        }
+    }
+}
+
+/// Per m the largest κ whose rule needs no more than m points (`points_for` at κ), for one tolerance; made once.
+pub(crate) struct RuleTable {
+    pub tol: f64,
+    pub gauss: Vec<f64>,
+    pub interp: Vec<f64>,
+}
+
+static RULE_TABLES: std::sync::Mutex<Vec<std::sync::Arc<RuleTable>>> = std::sync::Mutex::new(Vec::new());
+/// LIMIT F round 25: the Filon pairs' first-order dressing (the fast couplings' P z) taken out of their envelope and
+/// integrated on the nodes: ρ̂_ab = z̃_a z̃_b* (Filon, z̃ = z − P^f z) + (P^f z)_a z_b* + z_a (P^f z)_b* (nodes), P^f the
+/// walk's P on the Filon pairs only.
+pub(crate) static DRESS9: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// LIMIT F round 25: the dressing's sign flipped (diagnostic).
+pub(crate) static DRESS9_NEG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// LIMIT F round 25: the split made exact: Filon on z̃_a z̃_b* + w_a w_b* (both fast), nodes on w_a z̃_b* + z̃_a w_b*.
+pub(crate) static DRESS9_EXACT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+impl RuleTable {
+    /// One table per tolerance for the process (built once: about 40 ms).
+    pub fn shared(tol: f64) -> std::sync::Arc<RuleTable> {
+        let mut all = RULE_TABLES.lock().unwrap();
+        if let Some(t) = all.iter().find(|t| t.tol == tol) {
+            return t.clone();
+        }
+        let t = std::sync::Arc::new(RuleTable::new(tol));
+        all.push(t.clone());
+        t
+    }
+    pub fn new(tol: f64) -> RuleTable {
+        let last = |f: &dyn Fn(f64) -> usize, m: usize| -> f64 {
+            // the largest κ with f(κ) ≤ m, by bisection on [0, 4m]
+            let (mut lo, mut hi) = (0.0f64, 4.0 * m as f64 + 4.0);
+            if f(hi) <= m {
+                return hi;
+            }
+            for _ in 0..60 {
+                let mid = 0.5 * (lo + hi);
+                if f(mid) <= m { lo = mid } else { hi = mid }
+            }
+            lo
+        };
+        let tail_l = |kappa: f64| -> usize {
+            let mut l = (kappa - 0.5).ceil().max(0.0) as usize;
+            if kappa > 0.0 {
+                while crate::quadrature::tail(kappa, l) > tol {
+                    l += 1;
+                }
+            }
+            l
+        };
+        let g = |k: f64| ((tail_l(k) + 4 + 1) / 2).max(3);
+        let i = |k: f64| (tail_l(k) + 2).max(3);
+        RuleTable { tol, gauss: (0..400).map(|m| last(&g, m)).collect(), interp: (0..400).map(|m| last(&i, m)).collect() }
+    }
+    pub fn gauss_points(&self, kappa: f64) -> usize {
+        self.gauss.partition_point(|&k| k < kappa).max(3)
+    }
+    pub fn interp_points(&self, kappa: f64) -> usize {
+        self.interp.partition_point(|&k| k < kappa).max(3)
+    }
+}
+
+/// The fewest Gauss–Legendre points over a width τ for a bandwidth (rad/µs), the Bessel tail below tol, degree 4.
+#[allow(dead_code)]
+fn points_for(bw: f64, tau: f64, tol: f64) -> usize {
+    let kappa = 0.5 * bw * tau;
+    let mut l = (kappa - 0.5).ceil().max(0.0) as usize;
+    if kappa > 0.0 {
+        while crate::quadrature::tail(kappa, l) > tol {
+            l += 1;
+        }
+    }
+    ((l + 4 + 1) / 2).max(3)
+}
+
+impl Kernel {
+    pub fn run(&mut self, inp: &StepIn) {
+        let lagw = |t: f64, j: Option<usize>| -> f64 {
+            match j {
+                None => 1.0,
+                Some(j) => {
+                    let s = inp.lag.0 + t / inp.lag.1;
+                    [2.0 * s * s - s, 1.0 - 4.0 * s * s, 2.0 * s * s + s][j]
+                }
+            }
+        };
+        let n = inp.n;
+        let nn = n * n;
+        let tau = inp.tau;
+        let on = self.timing;
+        let mut clock = std::time::Instant::now();
+        // 1. blocks' eigen-decomposition (centres out)
+        self.g0m.rows = n;
+        self.g0m.cols = n;
+        self.g0m.data.clear();
+        self.g0m.data.extend_from_slice(inp.g0);
+        self.lam.clear();
+        self.lam.resize(n, C64::ZERO);
+        self.centre.clear();
+        self.centre.resize(n, 0.0);
+        self.v.clear();
+        self.v.resize(nn, C64::ZERO);
+        self.w.clear();
+        self.w.resize(nn, C64::ZERO);
+        self.pairs.clear();
+        self.block_of.clear();
+        self.block_of.resize(n, 0);
+        for (bi, b) in inp.blocks.iter().enumerate() {
+            for &p in b {
+                self.block_of[p] = bi;
+            }
+        }
+        if self.old_eig {
+            let (eig, _) = motion_core::eig_blocks_in(&self.g0m, inp.blocks, motion_core::EigOptions { kappa: false, centre: true }, &mut self.scratch).expect("eig");
+            for (block, e) in eig.blocks.iter().zip(&eig.eigs) {
+                let c = block.iter().map(|&p| inp.g0[p * n + p].re).sum::<f64>() / block.len() as f64;
+                for (kk, &i) in block.iter().enumerate() {
+                    self.lam[i] = e.values[kk] - C64::real(c);
+                    self.centre[i] = c;
+                    for (l, &j) in block.iter().enumerate() {
+                        self.v[j * n + i] = e.right[(l, kk)];
+                        self.w[i * n + j] = e.left[(kk, l)];
+                    }
+                }
+                for &a in block {
+                    for &b in block {
+                        self.pairs.push((a as u8, b as u8));
+                    }
+                }
+            }
+            drop(eig);
+        } else {
+            if self.prev_v.len() != inp.blocks.len() {
+                self.prev_v = vec![[C64::ZERO; 256]; inp.blocks.len()];
+                self.prev_w = vec![[C64::ZERO; 256]; inp.blocks.len()];
+                self.prev_m = vec![0; inp.blocks.len()];
+            }
+            for (bi, block) in inp.blocks.iter().enumerate() {
+                let m = block.len();
+                let c = block.iter().map(|&p| inp.g0[p * n + p].re).sum::<f64>() / m as f64;
+                let mut a = [C64::ZERO; 256];
+                for (r, &p) in block.iter().enumerate() {
+                    for (cc, &q) in block.iter().enumerate() {
+                        a[r * m + cc] = inp.g0[p * n + q];
+                    }
+                    a[r * m + r] -= C64::real(c);
+                }
+                let (mut vals, mut rt, mut lf) = ([C64::ZERO; 16], [C64::ZERO; 256], [C64::ZERO; 256]);
+                let mut warmed = false;
+                if self.warm && self.prev_m[bi] == m {
+                    rt = self.prev_v[bi];
+                    lf = self.prev_w[bi];
+                    match Err::<usize, ()>(()) {
+                        Ok(r) => {
+                            warmed = true;
+                            self.warm_rounds[r.min(7)] += 1;
+                        }
+                        Err(()) => self.warm_rounds[8] += 1,
+                    }
+                }
+                if !warmed {
+                    eig_small(&a, m, &mut vals, &mut rt, &mut lf).expect("eig_small");
+                }
+                self.prev_v[bi] = rt;
+                self.prev_w[bi] = lf;
+                self.prev_m[bi] = m;
+                for (kk, &i) in block.iter().enumerate() {
+                    self.lam[i] = vals[kk];
+                    self.centre[i] = c;
+                    for (l, &j) in block.iter().enumerate() {
+                        self.v[j * n + i] = rt[l * m + kk];
+                        self.w[i * n + j] = lf[kk * m + l];
+                    }
+                }
+                for &a in block {
+                    for &b in block {
+                        self.pairs.push((a as u8, b as u8));
+                    }
+                }
+            }
+        }
+        tick(on, &mut clock, &mut self.ns[0]);
+        // 2. couplings Ĝ_k = W G_k V on the blocks' pairs, as Ĝ ⊘ iω (regular) or the small list
+        let kc = inp.gk.len();
+        self.gp.clear();
+        self.gp.resize(3 * kc * nn, C64::ZERO);
+        self.ga.clear();
+        self.ga.resize(3 * kc * nn, C64::ZERO);
+        self.maxpow.clear();
+        self.small.clear();
+        self.has_coupling = false;
+        let mut tmp = std::mem::take(&mut self.tmp);
+        tmp.clear();
+        tmp.resize(nn, C64::ZERO);
+        let mut hat = std::mem::take(&mut self.hat);
+        hat.clear();
+        hat.resize(3 * nn, C64::ZERO);
+        for (ki, (orders, nu, ph)) in inp.gk.iter().enumerate() {
+            let (nu, ph) = (*nu, *ph);
+            let mut top = 0usize;
+            for (pw, mat) in orders.iter().enumerate() {
+                let Some(gk) = mat else { continue };
+                top = pw;
+                for &(p, b) in &self.pairs {
+                    let (p, b) = (p as usize, b as usize);
+                    let mut s = C64::ZERO;
+                    for &q in &inp.blocks[self.block_of[p]] {
+                        s = s.mul_add(gk[p * n + q], self.v[q * n + b]);
+                    }
+                    tmp[p * n + b] = s;
+                }
+                for &(a, b) in &self.pairs {
+                    let (a, b) = (a as usize, b as usize);
+                    let mut s = C64::ZERO;
+                    for &p in &inp.blocks[self.block_of[a]] {
+                        s = s.mul_add(self.w[a * n + p], tmp[p * n + b]);
+                    }
+                    hat[pw * nn + a * n + b] = C64::new(0.0, -1.0) * s * ph;
+                }
+            }
+            self.maxpow.push(top);
+            for &(a, b) in &self.pairs {
+                let (a, b) = (a as usize, b as usize);
+                let g = [hat[a * n + b], hat[nn + a * n + b], hat[2 * nn + a * n + b]];
+                if g.iter().all(|z| *z == C64::ZERO) {
+                    continue;
+                }
+                self.has_coupling = true;
+                let omega = self.lam[a] - self.lam[b] - C64::real(nu);
+                let thr = if g[1] == C64::ZERO && g[2] == C64::ZERO { 0.05 } else { 2.0 };
+                if omega.abs() * tau.max(0.25) < thr {
+                    self.small.push((a as u8, b as u8, ki as u8, g, omega));
+                } else {
+                    let z = C64::new(-omega.im, omega.re);
+                    let (z1, z2, z3) = (C64::ONE / z, C64::ONE / (z * z), C64::ONE / (z * z * z));
+                    let at = |pw: usize| (ki * 3 + pw) * nn + a * n + b;
+                    self.gp[at(0)] = g[0] * z1 - g[1] * z2 + g[2] * z3.scale(2.0);
+                    self.gp[at(1)] = g[1] * z1 - g[2] * z2.scale(2.0);
+                    self.gp[at(2)] = g[2] * z1;
+                    for pw in 0..3 {
+                        self.ga[at(pw)] = g[pw];
+                    }
+                }
+            }
+            for e in hat.iter_mut() {
+                *e = C64::ZERO;
+            }
+        }
+        self.hat = hat;
+        let np = self.pairs.len();
+        self.gp_re.clear();
+        self.gp_im.clear();
+        self.ga_re.clear();
+        self.ga_im.clear();
+        for ki in 0..kc {
+            for pw in 0..3 {
+                for &(a, b) in &self.pairs {
+                    let g = self.gp[(ki * 3 + pw) * nn + a as usize * n + b as usize];
+                    self.gp_re.push(g.re);
+                    self.gp_im.push(g.im);
+                    let g = self.ga[(ki * 3 + pw) * nn + a as usize * n + b as usize];
+                    self.ga_re.push(g.re);
+                    self.ga_im.push(g.im);
+                }
+            }
+        }
+        let _ = np;
+        let slots = inp.grads.len();
+        if false {
+        for (s, gr) in inp.grads.iter().enumerate() {
+            for (i, gi) in gr.iter().enumerate() {
+                for &(p, b) in &self.pairs {
+                    let (p, b) = (p as usize, b as usize);
+                    let mut acc = C64::ZERO;
+                    for &q in &inp.blocks[self.block_of[p]] {
+                        acc = acc.mul_add(gi[p * n + q], self.v[q * n + b]);
+                    }
+                    tmp[p * n + b] = acc;
+                }
+                let f = &mut self.forms[(s * 3 + i) * nn..(s * 3 + i + 1) * nn];
+                for &(a, b) in &self.pairs {
+                    let (a, b) = (a as usize, b as usize);
+                    let mut acc = C64::ZERO;
+                    for &p in &inp.blocks[self.block_of[a]] {
+                        acc = acc.mul_add(self.v[p * n + a].conj(), tmp[p * n + b]);
+                    }
+                    f[a * n + b] = acc;
+                }
+            }
+        }
+        }
+        self.tmp = tmp;
+        tick(on, &mut clock, &mut self.ns[1]);
+        // 4. y(0) = W x0; amplitudes; the pairs that matter; the cap; the rule
+        self.y.clear();
+        self.y.resize(n, C64::ZERO);
+        for &(a, p) in &self.pairs {
+            self.y[a as usize] = self.y[a as usize].mul_add(self.w[a as usize * n + p as usize], inp.x0[p as usize]);
+        }
+        self.amp.clear();
+        self.amp.extend(self.y.iter().map(|c| c.abs()));
+        for ki in 0..kc {
+            for pw in 0..3 {
+                for &(a, b) in &self.pairs {
+                    let g = self.gp[(ki * 3 + pw) * nn + a as usize * n + b as usize];
+                    if g != C64::ZERO {
+                        // |e^{iωt}·(B₀ + B₁t + B₂t²)| at both ends
+                        self.amp[a as usize] += 2.0 * g.abs() * tau.powi(pw as i32) * self.y[b as usize].abs();
+                    }
+                }
+            }
+        }
+        for &(a, b, _, g, _) in &self.small {
+            self.amp[a as usize] += (g[0].abs() * tau + g[1].abs() * tau * tau / 2.0 + g[2].abs() * tau.powi(3) / 3.0) * self.y[b as usize].abs();
+        }
+        for p in 0..n {
+            self.amp[p] *= (self.lam[p].im.abs() * tau).exp().max(1.0);
+        }
+        let blocks = inp.blocks;
+        let block_of = &self.block_of;
+        let metric = |v: &[C64], a: usize, b: usize| -> f64 { blocks[block_of[a]].iter().fold(C64::ZERO, |s, &r| s.mul_add(v[r * n + a].conj(), v[r * n + b])).abs() };
+        let mut scale = 0.0f64;
+        self.colnorm.clear();
+        for a in 0..n {
+            self.colnorm.push(blocks[block_of[a]].iter().map(|&r| self.v[r * n + a].abs()).sum::<f64>());
+        }
+        self.sig.clear();
+        let mut gmax = [0.0f64; 16];
+        for gr in &inp.grads {
+            for gi in gr {
+                for &(p, q) in &self.pairs {
+                    let b = block_of[p as usize];
+                    gmax[b] = gmax[b].max(gi[p as usize * n + q as usize].abs());
+                }
+            }
+        }
+        for &(a, b) in &self.pairs {
+            let (a, b) = (a as usize, b as usize);
+            let s = gmax[block_of[a]] * self.colnorm[a] * self.colnorm[b] * self.amp[a] * self.amp[b];
+            scale = scale.max(s);
+            self.sig.push(s);
+        }
+        let nscale: f64 = (0..n).map(|a| self.amp[a] * self.amp[a] * metric(&self.v, a, a)).sum();
+        self.kept.clear();
+        self.booked = 0.0;
+        self.booked_abs = 0.0;
+        // a dropped pair's share of the kick: slots × τ × sig / min‖x‖² (|Ŝ_ab| ≤ τ amp_a amp_b / min‖x‖²)
+        let n_min = inp.x0.iter().map(|c| c.norm_sqr()).sum::<f64>() * (-2.0 * (0..n).map(|p| self.lam[p].im.abs()).fold(0.0, f64::max) * tau).exp();
+        let per = inp.grads.len() as f64 * tau / n_min.max(1e-300);
+        let mut rates = std::mem::take(&mut self.rates);
+        rates.clear();
+        for (e, &(a, b)) in self.pairs.iter().enumerate() {
+            let (ai, bi) = (a as usize, b as usize);
+            let ring = if ai != bi { metric(&self.v, ai, bi) * self.amp[ai] * self.amp[bi] / nscale.max(1e-300) } else { 0.0 };
+            let big = match inp.kick_scale {
+                Some(k) => self.sig[e] * per > inp.tol * k,
+                None => self.sig[e] > inp.tol * scale,
+            };
+            if big || ring > inp.tol {
+                self.kept.push((a, b));
+                rates.push((self.lam[ai] - self.lam[bi]).re.abs());
+            } else {
+                self.booked += self.sig[e] / scale.max(1e-300);
+                self.booked_abs += self.sig[e] * per;
+            }
+        }
+        let tone = inp.gk.iter().map(|g| g.1.abs()).fold(0.0, f64::max);
+        let decay = 2.0 * (0..n).map(|p| self.lam[p].im.abs()).fold(0.0, f64::max);
+        if self.table.as_ref().map_or(true, |t| t.tol != inp.tol) {
+            self.table = Some(RuleTable::shared(inp.tol));
+        }
+        let table = self.table.as_ref().unwrap();
+        // the cap: the cheapest of "every pair on the nodes below it, the faster ones by Filon"
+        self.cands.clear();
+        self.cands.extend_from_slice(&rates);
+        self.cands.push(f64::INFINITY);
+        self.cands.sort_by(f64::total_cmp);
+        self.cands.dedup();
+        let (mut best_cost, mut cap, mut m_best) = (f64::INFINITY, f64::INFINITY, 3usize);
+        let kept_len = self.kept.len();
+        let np_all = self.pairs.len();
+        let pw_all: usize = self.maxpow.iter().map(|p| p + 1).sum();
+        let nr = self.cands.len() - 1;
+        let mut try_cap = |c: f64, spread: f64, nf: usize| {
+            let kappa = 0.5 * (2.0 * (spread + tone) + tone + decay) * tau;
+            let m = if nf > 0 { table.interp_points(kappa) } else { table.gauss_points(kappa) };
+            let cost = m as f64 * (40.0 + np_all as f64 * (pw_all as f64 + 10.0) + (kept_len - nf) as f64 * slots as f64) + nf as f64 * (0.5 * (m * m) as f64 + (m * slots) as f64);
+            if cost < best_cost {
+                best_cost = cost;
+                cap = c;
+                m_best = m;
+            }
+        };
+        match inp.cap {
+            Some(c) => {
+                let spread = rates.iter().copied().filter(|&r| r <= c).fold(0.0, f64::max);
+                let nf = rates.iter().filter(|&&r| r > c).count();
+                try_cap(c, spread, nf)
+            }
+            None => {
+                // self.cands: the distinct rates ascending, then ∞; rates above cands[i]: those of the sorted list after it
+                let mut sorted = [0.0f64; 256];
+                let nk = rates.len();
+                sorted[..nk].copy_from_slice(&rates);
+                sorted[..nk].sort_by(f64::total_cmp);
+                let mut j = 0;
+                for (i, &c) in self.cands.iter().enumerate() {
+                    while j < nk && sorted[j] <= c {
+                        j += 1;
+                    }
+                    let spread = if i < nr { c } else if nk > 0 { sorted[nk - 1] } else { 0.0 };
+                    try_cap(c, spread, nk - j);
+                }
+            }
+        }
+        let spread = rates.iter().copied().filter(|&r| r <= cap).fold(0.0, f64::max);
+        self.bandwidth = 2.0 * (spread + tone) + tone;
+        self.filon.clear();
+        let mut k2 = Vec::with_capacity(self.kept.len());
+        for (&(a, b), &r) in self.kept.iter().zip(&rates) {
+            if r > cap {
+                self.filon.push((a, b));
+            } else {
+                k2.push((a, b));
+            }
+        }
+        self.kept = k2;
+        let m = m_best.max(self.force_points);
+        self.points = m;
+        let rule = crate::quadrature::rule(m);
+        self.times.clear();
+        self.weights.clear();
+        for (t, wt) in rule.nodes.iter().zip(&rule.weights) {
+            self.times.push(0.5 * tau * (t + 1.0));
+            self.weights.push(0.5 * tau * wt);
+        }
+        let mid_at = self.times.partition_point(|&t| t < 0.5 * tau);
+        self.times.insert(mid_at, 0.5 * tau);
+        self.weights.insert(mid_at, -1.0);
+        self.times.push(tau);
+        self.weights.push(-2.0);
+        let nt = self.times.len();
+        tick(on, &mut clock, &mut self.ns[2]);
+        // 5. the phases: E_p = e^{−iλ_p s}, Einv_p = e^{iλ_p s}, H_k = e^{−iν_k s}
+        let ks = inp.sums.len();
+        let rows = n + kc + ks;
+        self.ph_re.clear();
+        self.ph_im.clear();
+        for &s in &self.times {
+            for p in 0..n {
+                self.ph_re.push(self.lam[p].im * s);
+                self.ph_im.push(-self.lam[p].re * s);
+            }
+            for g in &inp.gk {
+                self.ph_re.push(0.0);
+                self.ph_im.push(-g.1 * s);
+            }
+            for g in &inp.sums {
+                self.ph_re.push(0.0);
+                self.ph_im.push(-g.0 * s);
+            }
+        }
+        self.out_re.clear();
+        self.out_re.resize(self.ph_re.len(), 0.0);
+        self.out_im.clear();
+        self.out_im.resize(self.ph_re.len(), 0.0);
+        crate::limit_f::cexp_batch(&self.ph_re, &self.ph_im, &mut self.out_re, &mut self.out_im);
+        tick(on, &mut clock, &mut self.ns[3]);
+        // 6. walk the nodes
+        self.sums.clear();
+        self.sums.resize(slots * nn, C64::ZERO);
+        for buf in [&mut self.om, &mut self.mprev, &mut self.mnow, &mut self.pk] {
+            buf.clear();
+            buf.resize(nn, C64::ZERO);
+        }
+        self.z.clear();
+        self.z.resize(n, C64::ZERO);
+        self.x.clear();
+        self.x.resize(n, C64::ZERO);
+        self.tmp.clear();
+        self.tmp.resize(n, C64::ZERO);
+        self.tmp2.clear();
+        self.tmp2.resize(n, C64::ZERO);
+        self.small_prev.clear();
+        self.small_prev.resize(self.small.len(), C64::ONE);
+        let nfp = self.filon.len();
+        self.env.clear();
+        self.env.resize(nfp * slots * (nt + 1), C64::ZERO);
+        // the walk in the blocks' own order, everything on the stack, real and imaginary parts apart (SoA):
+        // states j = boff[b] + r, pairs pi = poff[b] + r·m + c (the order of self.pairs)
+        let np = self.pairs.len();
+        assert!(n <= 16 && np <= 256 && slots <= 64);
+        let nb = inp.blocks.len();
+        let (mut perm, mut lpos) = ([0usize; 16], [0usize; 16]);
+        let (mut boff, mut bsz, mut poff) = ([0usize; 4], [0usize; 4], [0usize; 4]);
+        {
+            let (mut so, mut po) = (0, 0);
+            for (bi, blk) in inp.blocks.iter().enumerate() {
+                boff[bi] = so;
+                bsz[bi] = blk.len();
+                poff[bi] = po;
+                for (j, &q) in blk.iter().enumerate() {
+                    perm[so + j] = q;
+                    lpos[q] = so + j;
+                }
+                so += blk.len();
+                po += blk.len() * blk.len();
+            }
+        }
+        let (mut vr, mut vi) = ([0.0f64; 256], [0.0f64; 256]);
+        let mut keep = [0.0f64; 256];
+        let (mut mpr, mut mpi, mut omr, mut omi) = ([0.0f64; 256], [0.0f64; 256], [0.0f64; 256], [0.0f64; 256]);
+        for bi in 0..nb {
+            let (so, m, po) = (boff[bi], bsz[bi], poff[bi]);
+            for r in 0..m {
+                for c in 0..m {
+                    let vv = self.v[perm[so + r] * n + perm[so + c]];
+                    vr[po + r * m + c] = vv.re;
+                    vi[po + r * m + c] = vv.im;
+                }
+            }
+        }
+        let block_of = &self.block_of;
+        let pair_of = |a: usize, b: usize| -> usize {
+            let (la, lb) = (lpos[a], lpos[b]);
+            let bi = block_of[a];
+            poff[bi] + (la - boff[bi]) * bsz[bi] + (lb - boff[bi])
+        };
+        for &(a, b) in &self.kept {
+            keep[pair_of(a as usize, b as usize)] = 1.0;
+        }
+        let mut small_loc = [(0usize, 0usize, 0usize, 0usize, [C64::ZERO; 3], C64::ZERO); 64];
+        let nsmall = self.small.len();
+        assert!(nsmall <= 64, "small entries {nsmall}");
+        for (e, &(a, b, ki, g, omega)) in self.small.iter().enumerate() {
+            small_loc[e] = (pair_of(a as usize, b as usize), lpos[a as usize], lpos[b as usize], ki as usize, g, omega);
+        }
+        if self.has_coupling {
+            for ki in 0..kc {
+                let gr = &self.gp_re[ki * 3 * np..(ki * 3 + 1) * np];
+                let gi = &self.gp_im[ki * 3 * np..(ki * 3 + 1) * np];
+                for ((m_r, m_i), (g_r, g_i)) in mpr[..np].iter_mut().zip(mpi[..np].iter_mut()).zip(gr.iter().zip(gi)) {
+                    *m_r += g_r;
+                    *m_i += g_i;
+                }
+            }
+        }
+        let (mut yr, mut yi) = ([0.0f64; 16], [0.0f64; 16]);
+        for j in 0..n {
+            yr[j] = self.y[perm[j]].re;
+            yi[j] = self.y[perm[j]].im;
+        }
+        let (mut sr, mut sim) = (std::mem::take(&mut self.sr), std::mem::take(&mut self.sim));
+        sr.clear();
+        sr.resize(slots * 256, 0.0);
+        sim.clear();
+        sim.resize(slots * 256, 0.0);
+        let mut slot_c = [C64::ZERO; 64];
+        let mut filon_loc = [(0usize, 0usize, 0.0f64); 256];
+        for (fi, &(a, b)) in self.filon.iter().enumerate() {
+            filon_loc[fi] = (lpos[a as usize], lpos[b as usize], self.lam[a as usize].im + self.lam[b as usize].im);
+        }
+        let dress = DRESS9.load(std::sync::atomic::Ordering::Relaxed) && self.has_coupling;
+        let mut filon_pi = [0usize; 256];
+        // a pair the nodes cannot resolve: its rate over the node spacing beyond π (Nyquist on the walk's grid)
+        let mut unres = [false; 256];
+        let spacing = tau / nt.max(1) as f64;
+        for (fi, &(a, b)) in self.filon.iter().enumerate() {
+            filon_pi[fi] = pair_of(a as usize, b as usize);
+            unres[fi] = (self.lam[a as usize] - self.lam[b as usize]).re.abs() * spacing > std::f64::consts::PI;
+        }
+        let dsign = if DRESS9_NEG.load(std::sync::atomic::Ordering::Relaxed) { -1.0 } else { 1.0 };
+        let norm0: f64 = inp.x0.iter().map(|c| c.norm_sqr()).sum();
+        let mut s_prev = 0.0;
+        let mut gauss_i = 0usize;
+        let (mut er, mut ei, mut ir, mut ii) = ([0.0f64; 16], [0.0f64; 16], [0.0f64; 16], [0.0f64; 16]);
+        let (mut hr, mut hi) = ([0.0f64; 128], [0.0f64; 128]);
+        let (mut pr, mut pim) = ([0.0f64; 256], [0.0f64; 256]);
+        // the second Magnus term on the vector, Ω₂y ≈ (h²/12)(A_b(A_a y) − A_a(A_b y)), A = dM/ds at the gap's ends
+        let m2 = self.magnus2 && self.has_coupling;
+        let (mut aar, mut aai, mut abr, mut abi) = ([0.0f64; 256], [0.0f64; 256], [0.0f64; 256], [0.0f64; 256]);
+        if m2 {
+            for ki in 0..kc {
+                let gr = &self.ga_re[ki * 3 * np..(ki * 3 + 1) * np];
+                let gi = &self.ga_im[ki * 3 * np..(ki * 3 + 1) * np];
+                for ((a_r, a_i), (g_r, g_i)) in aar[..np].iter_mut().zip(aai[..np].iter_mut()).zip(gr.iter().zip(gi)) {
+                    *a_r += g_r;
+                    *a_i += g_i;
+                }
+            }
+            for e in 0..nsmall {
+                let (pi, _, _, _, g, _) = small_loc[e];
+                aar[pi] += g[0].re;
+                aai[pi] += g[0].im;
+            }
+        }
+        let (mut zr, mut zi, mut xr, mut xi) = ([0.0f64; 16], [0.0f64; 16], [0.0f64; 16], [0.0f64; 16]);
+        let (mut rr, mut ri) = ([0.0f64; 256], [0.0f64; 256]);
+        let mut emag = [0.0f64; 16];
+        // the layout and the node store for the jump search
+        self.lay.perm = perm;
+        self.lay.boff = boff;
+        self.lay.bsz = bsz;
+        self.lay.poff = poff;
+        self.lay.nb = nb;
+        self.lay.np = np;
+        self.lay.vr = vr;
+        self.lay.vi = vi;
+        self.lay.nsmall = nsmall;
+        for e in 0..nsmall {
+            self.lay.small[e] = small_loc[e];
+        }
+        self.norm0 = norm0;
+        self.node_s.clear();
+        self.node_ln.clear();
+        self.node_y.clear();
+        self.node_m.clear();
+        self.node_small.clear();
+        let push_node = |me: &mut Kernel, s: f64, ln: f64, yr: &[f64; 16], yi: &[f64; 16], mpr: &[f64; 256], mpi: &[f64; 256]| {
+            me.node_s.push(s);
+            me.node_ln.push(ln);
+            me.node_y.extend_from_slice(yr);
+            me.node_y.extend_from_slice(yi);
+            me.node_m.extend_from_slice(mpr);
+            me.node_m.extend_from_slice(mpi);
+            let k = me.lay.nsmall;
+            for e in 0..k {
+                me.node_small.push(me.small_prev[e]);
+            }
+        };
+        push_node(self, 0.0, 0.0, &yr, &yi, &mpr, &mpi);
+        for ti in 0..nt {
+            let s = self.times[ti];
+            let dt = s - s_prev;
+            let base = ti * rows;
+            for j in 0..n {
+                er[j] = self.out_re[base + perm[j]];
+                ei[j] = self.out_im[base + perm[j]];
+                let m2 = 1.0 / (er[j] * er[j] + ei[j] * ei[j]);
+                ir[j] = er[j] * m2;
+                ii[j] = -ei[j] * m2;
+            }
+            for ki in 0..kc {
+                hr[ki] = self.out_re[base + n + ki];
+                hi[ki] = self.out_im[base + n + ki];
+            }
+            let mut c2 = clock;
+            if self.has_coupling {
+                // P = Σ_k H_k·(Ĝ_k ⊘ iω) over the pairs, M = Einv_a·P·E_b, Ω₁ = M − M_prev
+                pr[..np].fill(0.0);
+                pim[..np].fill(0.0);
+                for ki in 0..kc {
+                    for pw in 0..=self.maxpow[ki] {
+                        let tp = s.powi(pw as i32);
+                        let (h_r, h_i) = (hr[ki] * tp, hi[ki] * tp);
+                        let gr = &self.gp_re[(ki * 3 + pw) * np..(ki * 3 + pw + 1) * np];
+                        let gi = &self.gp_im[(ki * 3 + pw) * np..(ki * 3 + pw + 1) * np];
+                        for ((p_r, p_i), (g_r, g_i)) in pr[..np].iter_mut().zip(pim[..np].iter_mut()).zip(gr.iter().zip(gi)) {
+                            *p_r += h_r * g_r - h_i * g_i;
+                            *p_i += h_r * g_i + h_i * g_r;
+                        }
+                    }
+                }
+                for bi in 0..nb {
+                    let (so, m, po) = (boff[bi], bsz[bi], poff[bi]);
+                    for r in 0..m {
+                        let (a_r, a_i) = (ir[so + r], ii[so + r]);
+                        for c in 0..m {
+                            let pi = po + r * m + c;
+                            let (b_r, b_i) = (er[so + c], ei[so + c]);
+                            let (ur, ui) = (a_r * b_r - a_i * b_i, a_r * b_i + a_i * b_r);
+                            let (m_r, m_i) = (pr[pi] * ur - pim[pi] * ui, pr[pi] * ui + pim[pi] * ur);
+                            omr[pi] = m_r - mpr[pi];
+                            omi[pi] = m_i - mpi[pi];
+                            mpr[pi] = m_r;
+                            mpi[pi] = m_i;
+                        }
+                    }
+                }
+                tick(on, &mut c2, &mut self.ns[7]);
+                for si in 0..nsmall {
+                    let (pi, la, lb, ki, g, omega) = small_loc[si];
+                    let now = C64::new(ir[la], ii[la]) * C64::new(er[lb], ei[lb]) * C64::new(hr[ki], hi[ki]);
+                    let add = self.small_prev[si] * gap_integral(g, omega, s_prev, dt);
+                    omr[pi] += add.re;
+                    omi[pi] += add.im;
+                    self.small_prev[si] = now;
+                }
+                tick(on, &mut c2, &mut self.ns[8]);
+                let (mut w2r, mut w2i) = ([0.0f64; 16], [0.0f64; 16]);
+                if m2 {
+                    abr[..np].fill(0.0);
+                    abi[..np].fill(0.0);
+                    for ki in 0..kc {
+                        for pw in 0..=self.maxpow[ki] {
+                            let tp = s.powi(pw as i32);
+                            let (h_r, h_i) = (hr[ki] * tp, hi[ki] * tp);
+                            let gr = &self.ga_re[(ki * 3 + pw) * np..(ki * 3 + pw + 1) * np];
+                            let gi = &self.ga_im[(ki * 3 + pw) * np..(ki * 3 + pw + 1) * np];
+                            for ((a_r, a_i), (g_r, g_i)) in abr[..np].iter_mut().zip(abi[..np].iter_mut()).zip(gr.iter().zip(gi)) {
+                                *a_r += h_r * g_r - h_i * g_i;
+                                *a_i += h_r * g_i + h_i * g_r;
+                            }
+                        }
+                    }
+                    for bi in 0..nb {
+                        let (so, m, po) = (boff[bi], bsz[bi], poff[bi]);
+                        for r in 0..m {
+                            let (a_r, a_i) = (ir[so + r], ii[so + r]);
+                            for c in 0..m {
+                                let pi = po + r * m + c;
+                                let (b_r, b_i) = (er[so + c], ei[so + c]);
+                                let (ur, ui) = (a_r * b_r - a_i * b_i, a_r * b_i + a_i * b_r);
+                                let (q_r, q_i) = (abr[pi], abi[pi]);
+                                abr[pi] = q_r * ur - q_i * ui;
+                                abi[pi] = q_r * ui + q_i * ur;
+                            }
+                        }
+                    }
+                    for e in 0..nsmall {
+                        let (pi, la, lb, ki, g, _) = small_loc[e];
+                        let now = (g[0] + g[1].scale(s) + g[2].scale(s * s)) * C64::new(ir[la], ii[la]) * C64::new(er[lb], ei[lb]) * C64::new(hr[ki], hi[ki]);
+                        abr[pi] += now.re;
+                        abi[pi] += now.im;
+                    }
+                    let f = dt * dt / 12.0;
+                    for bi in 0..nb {
+                        let (so, m, po) = (boff[bi], bsz[bi], poff[bi]);
+                        let mv = |xr_: &[f64; 256], xi_: &[f64; 256], vr_: &[f64; 16], vi_: &[f64; 16]| -> ([f64; 16], [f64; 16]) {
+                            let (mut or_, mut oi_) = ([0.0f64; 16], [0.0f64; 16]);
+                            for r in 0..m {
+                                let (mut accr, mut acci) = (0.0, 0.0);
+                                for c in 0..m {
+                                    let pi = po + r * m + c;
+                                    accr += xr_[pi] * vr_[c] - xi_[pi] * vi_[c];
+                                    acci += xr_[pi] * vi_[c] + xi_[pi] * vr_[c];
+                                }
+                                or_[r] = accr;
+                                oi_[r] = acci;
+                            }
+                            (or_, oi_)
+                        };
+                        let (mut tr, mut tim) = ([0.0f64; 16], [0.0f64; 16]);
+                        tr[..m].copy_from_slice(&yr[so..so + m]);
+                        tim[..m].copy_from_slice(&yi[so..so + m]);
+                        let (u1r, u1i) = mv(&aar, &aai, &tr, &tim);
+                        let (u2r, u2i) = mv(&abr, &abi, &u1r, &u1i);
+                        let (v1r, v1i) = mv(&abr, &abi, &tr, &tim);
+                        let (v2r, v2i) = mv(&aar, &aai, &v1r, &v1i);
+                        for r in 0..m {
+                            w2r[so + r] = f * (u2r[r] - v2r[r]);
+                            w2i[so + r] = f * (u2i[r] - v2i[r]);
+                        }
+                    }
+                    aar = abr;
+                    aai = abi;
+                }
+                // y ← (1 + Ω + Ω²/2 + Ω³/6) y, block-dense
+                for bi in 0..nb {
+                    let (so, m, po) = (boff[bi], bsz[bi], poff[bi]);
+                    let (mut tr, mut tim) = ([0.0f64; 16], [0.0f64; 16]);
+                    tr[..m].copy_from_slice(&yr[so..so + m]);
+                    tim[..m].copy_from_slice(&yi[so..so + m]);
+                    for order in 1..=self.taylor {
+                        let f = 1.0 / order as f64;
+                        let (mut ur, mut ui) = ([0.0f64; 16], [0.0f64; 16]);
+                        for r in 0..m {
+                            let (mut accr, mut acci) = (0.0, 0.0);
+                            for c in 0..m {
+                                let pi = po + r * m + c;
+                                accr += omr[pi] * tr[c] - omi[pi] * tim[c];
+                                acci += omr[pi] * tim[c] + omi[pi] * tr[c];
+                            }
+                            ur[r] = accr * f;
+                            ui[r] = acci * f;
+                        }
+                        for r in 0..m {
+                            tr[r] = ur[r];
+                            tim[r] = ui[r];
+                            yr[so + r] += ur[r];
+                            yi[so + r] += ui[r];
+                        }
+                    }
+                }
+                if m2 {
+                    for j in 0..n {
+                        yr[j] += w2r[j];
+                        yi[j] += w2i[j];
+                    }
+                }
+                tick(on, &mut c2, &mut self.ns[9]);
+            }
+            s_prev = s;
+            // z = E∘y, x = V z, ‖x‖²
+            let mut nrm = 0.0;
+            for j in 0..n {
+                zr[j] = er[j] * yr[j] - ei[j] * yi[j];
+                zi[j] = er[j] * yi[j] + ei[j] * yr[j];
+            }
+            for bi in 0..nb {
+                let (so, m, po) = (boff[bi], bsz[bi], poff[bi]);
+                for r in 0..m {
+                    let (mut accr, mut acci) = (0.0, 0.0);
+                    for c in 0..m {
+                        let pi = po + r * m + c;
+                        accr += vr[pi] * zr[so + c] - vi[pi] * zi[so + c];
+                        acci += vr[pi] * zi[so + c] + vi[pi] * zr[so + c];
+                    }
+                    xr[so + r] = accr;
+                    xi[so + r] = acci;
+                    nrm += accr * accr + acci * acci;
+                }
+            }
+            push_node(self, s, (nrm / norm0).ln(), &yr, &yi, &mpr, &mpi);
+            let wt = self.weights[ti];
+            if nfp > 0 {
+                for j in 0..n {
+                    emag[j] = (er[j] * er[j] + ei[j] * ei[j]).sqrt();
+                }
+            }
+            if wt > 0.0 {
+                // ρ̂ = w·z z†/‖x‖² on the kept pairs, then every slot's sum gets H_k P_k ρ̂
+                let f = wt / nrm;
+                for bi in 0..nb {
+                    let (so, m, po) = (boff[bi], bsz[bi], poff[bi]);
+                    for r in 0..m {
+                        let (a_r, a_i) = (zr[so + r] * f, zi[so + r] * f);
+                        for c in 0..m {
+                            let pi = po + r * m + c;
+                            let (b_r, b_i) = (zr[so + c], zi[so + c]);
+                            rr[pi] = (a_r * b_r + a_i * b_i) * keep[pi];
+                            ri[pi] = (a_i * b_r - a_r * b_i) * keep[pi];
+                        }
+                    }
+                }
+                for si in 0..slots {
+                    let (_, pk, node_j) = inp.sums[si];
+                    let hk = (C64::new(self.out_re[base + n + kc + si], self.out_im[base + n + kc + si]) * pk).scale(lagw(s, node_j));
+                    slot_c[si] = hk;
+                    let (cr, ci) = (hk.re, hk.im);
+                    let (acc_r, acc_i) = (&mut sr[si * 256..si * 256 + np], &mut sim[si * 256..si * 256 + np]);
+                    for ((s_r, s_i), (r_r, r_i)) in acc_r.iter_mut().zip(acc_i.iter_mut()).zip(rr[..np].iter().zip(&ri[..np])) {
+                        *s_r += cr * r_r - ci * r_i;
+                        *s_i += cr * r_i + ci * r_r;
+                    }
+                }
+                // DRESS9: w = P^f z on the Filon pairs; ỹ = y − Einv∘w for the envelopes; the slow part on the nodes
+                let (mut wdr, mut wdi) = ([0.0f64; 16], [0.0f64; 16]);
+                let (mut ytr, mut yti) = (yr, yi);
+                if dress {
+                    for fi in (0..nfp).filter(|&fi| unres[fi]) {
+                        let (la, lb, _) = filon_loc[fi];
+                        let pf = filon_pi[fi];
+                        let (p_r, p_i) = (dsign * pr[pf], dsign * pim[pf]);
+                        wdr[la] += p_r * zr[lb] - p_i * zi[lb];
+                        wdi[la] += p_r * zi[lb] + p_i * zr[lb];
+                    }
+                    for j in 0..n {
+                        ytr[j] = yr[j] - (ir[j] * wdr[j] - ii[j] * wdi[j]);
+                        yti[j] = yi[j] - (ir[j] * wdi[j] + ii[j] * wdr[j]);
+                    }
+                    let f = wt / nrm;
+                    for fi in (0..nfp).filter(|&fi| unres[fi]) {
+                        let (la, lb, _) = filon_loc[fi];
+                        let pf = filon_pi[fi];
+                        // C = w_a z_b* + z_a w_b* (EXACT: with z̃ = z − w in place of z)
+                        let ex = DRESS9_EXACT.load(std::sync::atomic::Ordering::Relaxed);
+                        let (zbr, zbi, zar, zai) = if ex { (zr[lb] - wdr[lb], zi[lb] - wdi[lb], zr[la] - wdr[la], zi[la] - wdi[la]) } else { (zr[lb], zi[lb], zr[la], zi[la]) };
+                        let c = C64::new(wdr[la], wdi[la]) * C64::new(zbr, -zbi) + C64::new(zar, zai) * C64::new(wdr[lb], -wdi[lb]);
+                        let c = c.scale(f);
+                        for si in 0..slots {
+                            let h = slot_c[si];
+                            sr[si * 256 + pf] += h.re * c.re - h.im * c.im;
+                            sim[si * 256 + pf] += h.re * c.im + h.im * c.re;
+                        }
+                    }
+                }
+                // the Filon pairs' envelope at this node: e^{(Im λ_a + Im λ_b)s} y_a y_b* H_k P_k / ‖x‖²
+                for fi in 0..nfp {
+                    let (la, lb, dsum) = filon_loc[fi];
+                    let _ = dsum;
+                    let (ya, yb) = if dress && (unres[fi] || DRESS9_ALL.load(std::sync::atomic::Ordering::Relaxed)) { (C64::new(ytr[la], yti[la]), C64::new(ytr[lb], yti[lb])) } else { (C64::new(yr[la], yi[la]), C64::new(yr[lb], yi[lb])) };
+                    let mut yy = ya * yb.conj();
+                    if dress && unres[fi] && DRESS9_EXACT.load(std::sync::atomic::Ordering::Relaxed) {
+                        // + (Einv w)_a (Einv w)_b*
+                        let wa = C64::new(ir[la], ii[la]) * C64::new(wdr[la], wdi[la]);
+                        let wb = C64::new(ir[lb], ii[lb]) * C64::new(wdr[lb], wdi[lb]);
+                        yy += wa * wb.conj();
+                    }
+                    let e = yy * (emag[la] * emag[lb] / nrm);
+                    for si in 0..slots {
+                        self.env[(fi * slots + si) * (nt + 1) + gauss_i] = e * slot_c[si];
+                    }
+                }
+                gauss_i += 1;
+            } else {
+                let out = if wt == -1.0 { &mut self.x_mid } else { &mut self.x_end };
+                out.clear();
+                out.resize(n, C64::ZERO);
+                for j in 0..n {
+                    out[perm[j]] = C64::new(xr[j], xi[j]);
+                }
+                if wt != -1.0 {
+                    self.law = (nrm / norm0).ln();
+                }
+            }
+            clock = c2;
+            tick(on, &mut clock, &mut self.ns[10]);
+        }
+        for j in 0..n {
+            self.y[perm[j]] = C64::new(yr[j], yi[j]);
+        }
+        for si in 0..slots {
+            let sm = &mut self.sums[si * nn..(si + 1) * nn];
+            for (pi, &(a, b)) in self.pairs.iter().enumerate() {
+                sm[a as usize * n + b as usize] = C64::new(sr[si * 256 + pi], sim[si * 256 + pi]);
+            }
+        }
+        tick(on, &mut clock, &mut self.ns[4]);
+        // 7. the Filon pairs: Ŝ_ab = (τ/2)e^{−iΔτ/2}Σ_i pw_i(−Δτ/2)·g_i, Δ = Re(λ_a − λ_b)
+        if nfp > 0 {
+            if self.leg_m != m {
+                // P_l(t_i)·(2l + 1)·w_i, [i][l]
+                self.leg.clear();
+                for i in 0..m {
+                    let t = rule.nodes[i];
+                    let (mut p0, mut p1) = (1.0f64, t);
+                    for l in 0..m {
+                        let pl = if l == 0 { p0 } else { p1 };
+                        self.leg.push(pl * (2 * l + 1) as f64 * rule.weights[i]);
+                        if l >= 1 {
+                            let p2 = ((2 * l + 1) as f64 * t * p1 - l as f64 * p0) / (l + 1) as f64;
+                            p0 = p1;
+                            p1 = p2;
+                        }
+                    }
+                }
+                self.leg_m = m;
+            }
+            let mut pwall = std::mem::take(&mut self.pwall);
+            pwall.clear();
+            pwall.resize(nfp * m, C64::ZERO);
+            let mut done = [usize::MAX; 256];
+            let (mut bre, mut bim) = ([0.0f64; 128], [0.0f64; 128]);
+            for (fi, &(a, b)) in self.filon.iter().enumerate() {
+                let (a, b) = (a as usize, b as usize);
+                let delta = (self.lam[a] - self.lam[b]).re;
+                if let Some(rj) = self.filon[..fi].iter().position(|&(c, d)| c as usize == b && d as usize == a) {
+                    for i in 0..m {
+                        pwall[fi * m + i] = pwall[rj * m + i].conj();
+                    }
+                    done[fi] = rj;
+                } else {
+                    let kappa = -delta * tau * 0.5;
+                    spherical_bessels(kappa, m, &mut self.bes);
+                    // i^l j_l(κ) split: even l to the real part, odd to the imaginary, with the signs of i^l
+                    for l in 0..m {
+                        let sg = if l % 4 < 2 { 1.0 } else { -1.0 };
+                        if l % 2 == 0 {
+                            bre[l] = sg * self.bes[l];
+                            bim[l] = 0.0;
+                        } else {
+                            bre[l] = 0.0;
+                            bim[l] = sg * self.bes[l];
+                        }
+                    }
+                    for i in 0..m {
+                        let row = &self.leg[i * m..(i + 1) * m];
+                        let (mut sr, mut si_) = (0.0f64, 0.0f64);
+                        for l in 0..m {
+                            sr += row[l] * bre[l];
+                            si_ += row[l] * bim[l];
+                        }
+                        pwall[fi * m + i] = C64::new(sr, si_);
+                    }
+                }
+                let pw = &pwall[fi * m..fi * m + m];
+                let shift = C64::cis(-delta * tau * 0.5).scale(0.5 * tau);
+                for si in 0..slots {
+                    let env = &self.env[(fi * slots + si) * (nt + 1)..];
+                    let mut acc = C64::ZERO;
+                    for i in 0..m {
+                        acc = acc.mul_add(pw[i], env[i]);
+                    }
+                    self.sums[si * nn + a * n + b] += shift * acc;
+                }
+            }
+            self.pwall = pwall;
+        }
+        tick(on, &mut clock, &mut self.ns[5]);
+        // 8. the kick: S_lab = V Ŝ V† per slot (S_lab[q][p] = Σ x_q x_p*), −Σ Re Σ_pq ∂G[p][q]·S_lab[q][p]
+        self.slab.clear();
+        self.slab.resize(nn, C64::ZERO);
+        self.kick = [0.0; 3];
+        let mut t2 = std::mem::take(&mut self.om);
+        for si in 0..slots {
+            let sm = &self.sums[si * nn..(si + 1) * nn];
+            // T = V Ŝ (blocks), S_lab = T V†
+            for &(q, b) in &self.pairs {
+                let (q, b) = (q as usize, b as usize);
+                let mut acc = C64::ZERO;
+                for &a in &inp.blocks[self.block_of[q]] {
+                    acc = acc.mul_add(self.v[q * n + a], sm[a * n + b]);
+                }
+                t2[q * n + b] = acc;
+            }
+            for &(q, p) in &self.pairs {
+                let (q, p) = (q as usize, p as usize);
+                let mut acc = C64::ZERO;
+                for &b in &inp.blocks[self.block_of[p]] {
+                    acc = acc.mul_add(t2[q * n + b], self.v[p * n + b].conj());
+                }
+                self.slab[q * n + p] = acc;
+            }
+            for i in 0..3 {
+                let gm = inp.grads[si][i];
+                let mut f = 0.0;
+                for &(p, q) in &self.pairs {
+                    let (p, q) = (p as usize, q as usize);
+                    f += (gm[p * n + q] * self.slab[q * n + p]).re;
+                }
+                self.kick[i] -= f;
+            }
+        }
+        self.om = t2;
+        tick(on, &mut clock, &mut self.ns[6]);
+        self.rates = rates;
+    }
+}
+
+
+/// The eigen-decomposition of one small block (m ≤ 8), row by row in `a` (its centre already removed), with
+/// everything on the stack: Householder to Hessenberg, the shifted QR sweeps to the Schur form T = Q†AQ (the same
+/// steps as `motion_core::eig_in`), T's right eigenvectors X (unit upper triangular, back substitution) and, in
+/// place of V's LU inverse, X⁻¹ by a second back substitution (no pivots, no divisions: X has a unit diagonal):
+/// V = Q·X·N (columns of unit 2-norm), W = V⁻¹ = N⁻¹·X⁻¹·Q†. Values, V and W row by row, stride m.
+trait Abs1 {
+    fn a1(self) -> f64;
+}
+impl Abs1 for C64 {
+    #[inline]
+    fn a1(self) -> f64 {
+        self.re.abs() + self.im.abs()
+    }
+}
+
+pub(crate) fn eig_small(a: &[C64], m: usize, vals: &mut [C64], right: &mut [C64], left: &mut [C64]) -> Result<(), ()> {
+    const ULP: f64 = f64::EPSILON;
+    let n = m;
+    let mut h = [C64::ZERO; 256];
+    let mut q = [C64::ZERO; 256]; // column by column
+    h[..n * n].copy_from_slice(&a[..n * n]);
+    for k in 0..n {
+        q[k * n + k] = C64::ONE;
+    }
+    // Hessenberg
+    let mut v = [C64::ZERO; 16];
+    let mut s = [C64::ZERO; 16];
+    for k in 0..n.saturating_sub(2) {
+        let lo = k + 1;
+        for i in lo..n {
+            v[i] = h[i * n + k];
+        }
+        let tail: f64 = v[lo + 1..n].iter().map(|z| z.norm_sqr()).sum();
+        if tail == 0.0 {
+            continue;
+        }
+        let x0 = v[lo];
+        let norm = (x0.norm_sqr() + tail).sqrt();
+        let size = x0.abs();
+        let phase = if size == 0.0 { C64::ONE } else { x0.scale(1.0 / size) };
+        v[lo] = x0 + phase.scale(norm);
+        let beta = 2.0 / (v[lo].norm_sqr() + tail);
+        let top = -phase.scale(norm);
+        for j in lo..n {
+            s[j] = C64::ZERO;
+        }
+        for i in lo..n {
+            let f = v[i].conj();
+            for j in lo..n {
+                s[j] = s[j].mul_add(f, h[i * n + j]);
+            }
+        }
+        for j in lo..n {
+            s[j] = s[j].scale(beta);
+        }
+        for i in lo..n {
+            for j in lo..n {
+                h[i * n + j] -= v[i] * s[j];
+            }
+        }
+        h[lo * n + k] = top;
+        for i in lo + 1..n {
+            h[i * n + k] = C64::ZERO;
+        }
+        for r in 0..n {
+            let mut t = C64::ZERO;
+            for j in lo..n {
+                t = t.mul_add(h[r * n + j], v[j]);
+            }
+            let t = t.scale(beta);
+            for j in lo..n {
+                h[r * n + j] -= t * v[j].conj();
+            }
+        }
+        for r in 0..n {
+            let mut t = C64::ZERO;
+            for j in lo..n {
+                t = t.mul_add(q[j * n + r], v[j]);
+            }
+            s[r] = t.scale(beta);
+        }
+        for j in lo..n {
+            let c = v[j].conj();
+            for r in 0..n {
+                q[j * n + r] -= s[r] * c;
+            }
+        }
+    }
+    // Schur
+    let hyp = |a: f64, b: f64| -> f64 { if a.max(b) > 8.0e-145 && a.max(b) < 1.2e144 { (a * a + b * b).sqrt() } else { a.hypot(b) } };
+    let modulus = |z: C64| hyp(z.re.abs(), z.im.abs());
+    let root = |z: C64| -> C64 {
+        if z.re == 0.0 && z.im == 0.0 {
+            return C64::ZERO;
+        }
+        let t = (0.5 * (z.re.abs() + modulus(z))).sqrt();
+        if z.re >= 0.0 {
+            C64::new(t, z.im / (2.0 * t))
+        } else {
+            C64::new(z.im.abs() / (2.0 * t), t.copysign(z.im))
+        }
+    };
+    let small = f64::MIN_POSITIVE * (n as f64 / ULP);
+    if n > 1 {
+        let most = 30 * n;
+        let (mut total, mut i) = (0usize, n - 1);
+        let mut its = 0usize;
+        while i > 0 {
+            let mut l = 0;
+            for k in (1..=i).rev() {
+                let at = |r: usize, c: usize| h[r * n + c];
+                let sub = at(k, k - 1).a1();
+                let neg = if sub <= small {
+                    true
+                } else {
+                    let mut test = at(k - 1, k - 1).a1() + at(k, k).a1();
+                    if test == 0.0 {
+                        if k >= 2 {
+                            test += at(k - 1, k - 2).a1();
+                        }
+                        if k < i {
+                            test += at(k + 1, k).a1();
+                        }
+                    }
+                    if sub > ULP * test {
+                        false
+                    } else {
+                        let up = at(k - 1, k).a1();
+                        let (ab, ba) = (sub.max(up), sub.min(up));
+                        let diff = (at(k - 1, k - 1) - at(k, k)).a1();
+                        let corner = at(k, k).a1();
+                        let (aa, bb) = (corner.max(diff), corner.min(diff));
+                        let s = aa + ab;
+                        ba * (ab / s) <= small.max(ULP * (bb * (aa / s)))
+                    }
+                };
+                if neg {
+                    h[k * n + k - 1] = C64::ZERO;
+                    l = k;
+                    break;
+                }
+            }
+            if l == i {
+                i -= 1;
+                its = 0;
+                continue;
+            }
+            total += 1;
+            its += 1;
+            if total > most {
+                return Err(());
+            }
+            let at = |h: &[C64; 256], r: usize, c: usize| h[r * n + c];
+            let mu = if its % 20 == 0 {
+                at(&h, i, i) + C64::real(0.75 * at(&h, i, i - 1).a1())
+            } else if its % 10 == 0 {
+                at(&h, l, l) + C64::real(0.75 * at(&h, l + 1, l).a1())
+            } else {
+                let t = at(&h, i, i);
+                let u = root(at(&h, i - 1, i)) * root(at(&h, i, i - 1));
+                let su = u.a1();
+                if su == 0.0 {
+                    t
+                } else {
+                    let x = (at(&h, i - 1, i - 1) - t).scale(0.5);
+                    let sx = x.a1();
+                    let sc = su.max(sx);
+                    let (xs, us) = (x.scale(1.0 / sc), u.scale(1.0 / sc));
+                    let mut y = root(xs * xs + us * us).scale(sc);
+                    if sx > 0.0 {
+                        let unit = x.scale(1.0 / sx);
+                        if unit.re * y.re + unit.im * y.im < 0.0 {
+                            y = -y;
+                        }
+                    }
+                    t - u * (u / (x + y))
+                }
+            };
+            for k in l..i {
+                let (x, y) = if k == l { (at(&h, k, k) - mu, at(&h, k + 1, k)) } else { (at(&h, k, k - 1), at(&h, k + 1, k - 1)) };
+                let (c, sn) = if y.re == 0.0 && y.im == 0.0 {
+                    (1.0, C64::ZERO)
+                } else {
+                    let (ax, ay) = (modulus(x), modulus(y));
+                    if ax == 0.0 {
+                        (0.0, y.conj().scale(1.0 / ay))
+                    } else {
+                        let nm = hyp(ax, ay);
+                        (ax / nm, x.scale(1.0 / ax) * y.conj().scale(1.0 / nm))
+                    }
+                };
+                let from = if k == l { l } else { k - 1 };
+                for j in from..n {
+                    let (u0, w0) = (h[k * n + j], h[(k + 1) * n + j]);
+                    h[k * n + j] = u0.scale(c) + sn * w0;
+                    h[(k + 1) * n + j] = w0.scale(c) - sn.conj() * u0;
+                }
+                if k > l {
+                    h[(k + 1) * n + k - 1] = C64::ZERO;
+                }
+                let rows = (k + 2).min(i) + 1;
+                for r in 0..rows {
+                    let (u0, w0) = (h[r * n + k], h[r * n + k + 1]);
+                    h[r * n + k] = u0.scale(c) + w0 * sn.conj();
+                    h[r * n + k + 1] = w0.scale(c) - u0 * sn;
+                }
+                for r in 0..n {
+                    let (u0, w0) = (q[k * n + r], q[(k + 1) * n + r]);
+                    q[k * n + r] = u0.scale(c) + w0 * sn.conj();
+                    q[(k + 1) * n + r] = w0.scale(c) - u0 * sn;
+                }
+            }
+        }
+    }
+    for k in 0..n {
+        vals[k] = h[k * n + k];
+    }
+    // X (unit upper triangular, column k: T x = λ_k x), its inverse Y, V = Q X N, W = N⁻¹ Y Q†
+    let mut xm = [C64::ZERO; 256];
+    for k in 0..n {
+        xm[k * n + k] = C64::ONE;
+        let lambda = vals[k];
+        let floor = (ULP * lambda.a1()).max(small);
+        for j in (0..k).rev() {
+            let mut sum = C64::ZERO;
+            for l in j + 1..=k {
+                sum = sum.mul_add(h[j * n + l], xm[l * n + k]);
+            }
+            let mut d = h[j * n + j] - lambda;
+            if d.a1() < floor {
+                d = C64::real(floor);
+            }
+            xm[j * n + k] = -(sum / d);
+        }
+    }
+    let mut ym = [C64::ZERO; 256];
+    for k in 0..n {
+        ym[k * n + k] = C64::ONE;
+        for j in (0..k).rev() {
+            let mut sum = C64::ZERO;
+            for l in j + 1..=k {
+                sum = sum.mul_add(xm[j * n + l], ym[l * n + k]);
+            }
+            ym[j * n + k] = -sum;
+        }
+    }
+    for k in 0..n {
+        let mut nrm = 0.0;
+        for r in 0..n {
+            let mut t = C64::ZERO;
+            for l in 0..=k {
+                t = t.mul_add(q[l * n + r], xm[l * n + k]);
+            }
+            right[r * n + k] = t;
+            nrm += t.norm_sqr();
+        }
+        let nrm = nrm.sqrt();
+        if !(nrm > 0.0 && nrm.is_finite()) {
+            return Err(());
+        }
+        let inv = 1.0 / nrm;
+        for r in 0..n {
+            right[r * n + k] = right[r * n + k].scale(inv);
+        }
+        // row k of W: nrm·Σ_{l ≥ k} Y[k][l]·conj(Q[r][l])
+        for r in 0..n {
+            let mut t = C64::ZERO;
+            for l in k..n {
+                t = t.mul_add(ym[k * n + l], q[l * n + r].conj());
+            }
+            left[k * n + r] = t.scale(nrm);
+        }
+    }
+    Ok(())
+}
+
+/// The walk's layout kept for the partial-gap evaluations of the jump search (`Kernel::ln_norm_at`).
+#[derive(Clone, Copy)]
+pub(crate) struct Lay {
+    pub perm: [usize; 16],
+    pub boff: [usize; 4],
+    pub bsz: [usize; 4],
+    pub poff: [usize; 4],
+    pub nb: usize,
+    pub np: usize,
+    pub vr: [f64; 256],
+    pub vi: [f64; 256],
+    pub small: [(usize, usize, usize, usize, [C64; 3], C64); 64],
+    pub nsmall: usize,
+}
+
+impl Default for Lay {
+    fn default() -> Lay {
+        Lay { perm: [0; 16], boff: [0; 4], bsz: [0; 4], poff: [0; 4], nb: 0, np: 0, vr: [0.0; 256], vi: [0.0; 256], small: [(0, 0, 0, 0, [C64::ZERO; 3], C64::ZERO); 64], nsmall: 0 }
+    }
+}
+
+impl Kernel {
+    /// ln N(s) = ln(‖x(s)‖²/‖x(0)‖²) for s after the walk's node `i` (kept in the node store): the same Magnus step
+    /// from node i to s -- the phases at s (n + kc exponentials), M(s) − M(s_i) exactly, the small entries' series,
+    /// three Taylor terms, x = V·E∘y -- the cost of one node.
+    pub fn ln_norm_at(&self, inp: &StepIn, i: usize, s: f64, mut out: Option<&mut Vec<C64>>) -> f64 {
+        let n = inp.n;
+        let kc = inp.gk.len();
+        let l = &self.lay;
+        let np = l.np;
+        let (mut pre, mut pim_) = ([0.0f64; 160], [0.0f64; 160]);
+        for p in 0..n {
+            pre[p] = self.lam[l.perm[p]].im * s;
+            pim_[p] = -self.lam[l.perm[p]].re * s;
+        }
+        for k in 0..kc {
+            pre[n + k] = 0.0;
+            pim_[n + k] = -inp.gk[k].1 * s;
+        }
+        let (mut ore, mut oim) = ([0.0f64; 160], [0.0f64; 160]);
+        crate::limit_f::cexp_batch(&pre[..n + kc], &pim_[..n + kc], &mut ore[..n + kc], &mut oim[..n + kc]);
+        let (er, ei) = (&ore[..n], &oim[..n]);
+        let (mut ir, mut ii) = ([0.0f64; 16], [0.0f64; 16]);
+        for j in 0..n {
+            let m2 = 1.0 / (er[j] * er[j] + ei[j] * ei[j]);
+            ir[j] = er[j] * m2;
+            ii[j] = -ei[j] * m2;
+        }
+        let si0 = self.node_s[i];
+        let dt = s - si0;
+        let ys = &self.node_y[i * 32..i * 32 + 32];
+        let (mut yr, mut yi) = ([0.0f64; 16], [0.0f64; 16]);
+        yr[..n].copy_from_slice(&ys[..n]);
+        yi[..n].copy_from_slice(&ys[16..16 + n]);
+        if self.has_coupling {
+            let mprev = &self.node_m[i * 512..i * 512 + 512];
+            let (mut pr, mut pim) = ([0.0f64; 256], [0.0f64; 256]);
+            for k in 0..kc {
+                for pw in 0..=self.maxpow[k] {
+                    let tp = s.powi(pw as i32);
+                    let (h_r, h_i) = (ore[n + k] * tp, oim[n + k] * tp);
+                    let gr = &self.gp_re[(k * 3 + pw) * np..(k * 3 + pw + 1) * np];
+                    let gi = &self.gp_im[(k * 3 + pw) * np..(k * 3 + pw + 1) * np];
+                    for ((p_r, p_i), (g_r, g_i)) in pr[..np].iter_mut().zip(pim[..np].iter_mut()).zip(gr.iter().zip(gi)) {
+                        *p_r += h_r * g_r - h_i * g_i;
+                        *p_i += h_r * g_i + h_i * g_r;
+                    }
+                }
+            }
+            let (mut omr, mut omi) = ([0.0f64; 256], [0.0f64; 256]);
+            for bi in 0..l.nb {
+                let (so, m, po) = (l.boff[bi], l.bsz[bi], l.poff[bi]);
+                for r in 0..m {
+                    let (a_r, a_i) = (ir[so + r], ii[so + r]);
+                    for c in 0..m {
+                        let pi = po + r * m + c;
+                        let (b_r, b_i) = (er[so + c], ei[so + c]);
+                        let (ur, ui) = (a_r * b_r - a_i * b_i, a_r * b_i + a_i * b_r);
+                        omr[pi] = pr[pi] * ur - pim[pi] * ui - mprev[pi];
+                        omi[pi] = pr[pi] * ui + pim[pi] * ur - mprev[256 + pi];
+                    }
+                }
+            }
+            for si in 0..l.nsmall {
+                let (pi, _la, _lb, _ki, g, omega) = l.small[si];
+                let add = self.node_small[i * l.nsmall + si] * gap_integral(g, omega, si0, dt);
+                omr[pi] += add.re;
+                omi[pi] += add.im;
+            }
+            for bi in 0..l.nb {
+                let (so, m, po) = (l.boff[bi], l.bsz[bi], l.poff[bi]);
+                let (mut tr, mut tim) = ([0.0f64; 16], [0.0f64; 16]);
+                tr[..m].copy_from_slice(&yr[so..so + m]);
+                tim[..m].copy_from_slice(&yi[so..so + m]);
+                for order in 1..=self.taylor {
+                    let f = 1.0 / order as f64;
+                    let (mut ur, mut ui) = ([0.0f64; 16], [0.0f64; 16]);
+                    for r in 0..m {
+                        let (mut accr, mut acci) = (0.0, 0.0);
+                        for c in 0..m {
+                            let pi = po + r * m + c;
+                            accr += omr[pi] * tr[c] - omi[pi] * tim[c];
+                            acci += omr[pi] * tim[c] + omi[pi] * tr[c];
+                        }
+                        ur[r] = accr * f;
+                        ui[r] = acci * f;
+                    }
+                    for r in 0..m {
+                        tr[r] = ur[r];
+                        tim[r] = ui[r];
+                        yr[so + r] += ur[r];
+                        yi[so + r] += ui[r];
+                    }
+                }
+            }
+        }
+        let mut nrm = 0.0;
+        let (mut zr, mut zi) = ([0.0f64; 16], [0.0f64; 16]);
+        for j in 0..n {
+            zr[j] = er[j] * yr[j] - ei[j] * yi[j];
+            zi[j] = er[j] * yi[j] + ei[j] * yr[j];
+        }
+        for bi in 0..l.nb {
+            let (so, m, po) = (l.boff[bi], l.bsz[bi], l.poff[bi]);
+            for r in 0..m {
+                let (mut accr, mut acci) = (0.0, 0.0);
+                for c in 0..m {
+                    let pi = po + r * m + c;
+                    accr += l.vr[pi] * zr[so + c] - l.vi[pi] * zi[so + c];
+                    acci += l.vr[pi] * zi[so + c] + l.vi[pi] * zr[so + c];
+                }
+                nrm += accr * accr + acci * acci;
+                if let Some(o) = out.as_deref_mut() {
+                    if o.len() != n {
+                        o.clear();
+                        o.resize(n, C64::ZERO);
+                    }
+                    o[l.perm[so + r]] = C64::new(accr, acci);
+                }
+            }
+        }
+        (nrm / self.norm0).ln()
+    }
+
+    /// x(s) (the kernel's frame: block centres out) and ln N(s) for any s in [0, τ], from the latest stored node at or
+    /// before s.
+    pub fn x_at(&self, inp: &StepIn, s: f64, out: &mut Vec<C64>) -> f64 {
+        let i = self.node_s.partition_point(|&t| t <= s).max(1) - 1;
+        self.ln_norm_at(inp, i, s, Some(out))
+    }
+
+    /// The jump time: s* in (0, τ] with ln N(s*) = `target` (< 0), None when the step's law stays above it.
+    /// ln N falls monotonically (d‖x‖²/ds = −x†Γx); the bracket from the nodes' stored values, then the Illinois
+    /// false position on ln N(s) − target, each evaluation a partial gap from the bracket's left node.
+    pub fn jump_time(&mut self, inp: &StepIn, target: f64, tol_s: f64) -> Option<f64> {
+        self.jump_evals = 0;
+        if self.law > target {
+            return None;
+        }
+        // nodes by time: the walk's Gauss nodes ascend, τ/2 and τ come after them
+        let nn = self.node_s.len();
+        // the store is in time order (the walk's)
+        let mut ia = 0;
+        let mut ib = nn - 1;
+        for w in 0..nn - 1 {
+            let (a, b) = (w, w + 1);
+            if self.node_ln[a] >= target && self.node_ln[b] < target {
+                ia = a;
+                ib = b;
+                break;
+            }
+        }
+        let (mut sa, mut fa) = (self.node_s[ia], self.node_ln[ia] - target);
+        let (mut sb, mut fb) = (self.node_s[ib], self.node_ln[ib] - target);
+        let mut side = 0i32;
+        let mut s = sa;
+        for _ in 0..40 {
+            s = (sa * fb - sb * fa) / (fb - fa);
+            let f = self.ln_norm_at(inp, ia, s, None) - target;
+            self.jump_evals += 1;
+            if f.abs() < 1e-13 || (sb - sa) < tol_s {
+                break;
+            }
+            if f > 0.0 {
+                sa = s;
+                fa = f;
+                if side == 1 {
+                    fb *= 0.5;
+                }
+                side = 1;
+            } else {
+                sb = s;
+                fb = f;
+                if side == -1 {
+                    fa *= 0.5;
+                }
+                side = -1;
+            }
+        }
+        Some(s)
+    }
+}
+
+
+/// ∫_{t_a}^{t_a + h} e^{iω(t − t_a)}(g₀ + g₁t + g₂t²) dt by 4-point Gauss–Legendre, e^{iωu} by its series (|ω|h small:
+/// the small entries' own integral, exact to rounding for |ω|h ≤ 0.1).
+fn gap_integral(g: [C64; 3], omega: C64, ta: f64, h: f64) -> C64 {
+    const X: [f64; 4] = [-0.861136311594052575, -0.339981043584856265, 0.339981043584856265, 0.861136311594052575];
+    const W: [f64; 4] = [0.347854845137453857, 0.652145154862546143, 0.652145154862546143, 0.347854845137453857];
+    let mut acc = C64::ZERO;
+    for q in 0..4 {
+        let u = 0.5 * h * (1.0 + X[q]);
+        let z = C64::new(-omega.im * u, omega.re * u);
+        let mut e = C64::ONE;
+        let mut term = C64::ONE;
+        for k in 1..10 {
+            term = term * z.scale(1.0 / k as f64);
+            e += term;
+        }
+        let t = ta + u;
+        acc += e * (g[0] + g[1].scale(t) + g[2].scale(t * t)).scale(W[q]);
+    }
+    acc.scale(0.5 * h)
+}
+/// LIMIT F round 26: the dressing taken out of every Filon pair's envelope (the resolved ones too: their members carry
+/// the fast couplings' dressing, which the nodes alias), the cross term C only on the unresolved pairs.
+pub(crate) static DRESS9_ALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

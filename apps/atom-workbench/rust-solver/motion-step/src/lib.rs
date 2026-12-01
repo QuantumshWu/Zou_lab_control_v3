@@ -27,6 +27,14 @@ mod reference;
 mod step;
 mod trajectory;
 mod windows;
+mod limit_f;
+#[cfg(test)]
+mod limit_f16;
+mod limit_f_closed;
+#[cfg(test)]
+mod limit_f_tests;
+#[cfg(test)]
+mod limit_s_tests;
 
 pub use cut::Weighed;
 pub use reference::{stable, Stability};
