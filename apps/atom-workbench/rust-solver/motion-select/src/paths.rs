@@ -799,15 +799,15 @@ fn settle(paths: &Paths, path: &Path, model: &Model, reference: bool, landing: &
     // larger cut would (it cannot walk a node on the whole sector); the product's Site asks it. So where P would grow,
     // the stretch is scanned again at the same P on the product first (`scanp::FORCE_PRODUCT`): a node no larger cut
     // separates is walked there on the whole sector and the scan goes on; only where it stops at the same place again
-    // (a larger cut separates) does P grow, as before. Progress: the nodes checked so far.
+    // (a larger cut separates) does P grow, as before. Once per window the scan grows P from (LIMIT-M5's first try
+    // counted the nodes checked instead, and on tilt0 seed 7 rescanned one window seven times without end).
     let same_first = crate::study::y7("nodegap");
-    let progress = |s: &Scanned| s.checked.values().filter(|v| **v).count();
-    let mut tried_same: Option<usize> = None;
+    let mut tried_same: Vec<Option<usize>> = Vec::new();
     while let Some(Some(at)) = next {
         let old_k = (pw.k, pw.whole);
-        let same = same_first && !pw.whole && tried_same.is_none_or(|was| progress(&pw.s) > was);
+        let same = same_first && !pw.whole && !tried_same.contains(&at);
         if same {
-            tried_same = Some(progress(&pw.s));
+            tried_same.push(at);
         } else if let Some(above) = majority_above(inputs, pw.k) {
             pw.k = above;
         } else if !pw.whole {
