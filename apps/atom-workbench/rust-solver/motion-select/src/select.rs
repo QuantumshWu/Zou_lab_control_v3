@@ -1417,6 +1417,9 @@ pub fn select(
                 eprintln!("{l}");
             }
             eprintln!("K7REMADE {} K7TAYLORMADE {}", crate::selk::scanp::K7_REMADE.load(std::sync::atomic::Ordering::Relaxed), crate::selk::scanp::K7_TAYLOR_MADE.load(std::sync::atomic::Ordering::Relaxed));
+            if let Some(l) = crate::selk::scanp::m2t_line() {
+                eprintln!("{l}");
+            }
             total_chosen = best;
         }
         let mut found: Option<(usize, Assessed)> = None;

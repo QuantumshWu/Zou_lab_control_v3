@@ -292,8 +292,33 @@ fn point_rates(model: &Model, path: &Path, i: usize, cand: bool) -> Result<(Opti
     let (t, _, kappa) = path.nodes[i];
     let hm = model.scene().hbar_over_mass();
     let _g = motion_core::kt::enter(cls(cand, motion_core::kt::R_KERNEL, motion_core::kt::K_KERNEL));
+    let t0 = std::time::Instant::now();
     let (rates, _) = Rates::of(&node, kappa.map(|x| hm * x), t);
+    if m2t() {
+        let mut tl = Tally::default();
+        tl.secs[10] = t0.elapsed().as_secs_f64();
+        m2t_add(cand, &tl);
+    }
     Ok((mask, node, rates))
+}
+
+/// LIMIT-M2 (measurement only, ZLC_M2T): the kernel's parts summed over the nodes made (reference, candidate).
+pub(crate) static M2T: [std::sync::Mutex<Option<Tally>>; 2] = [std::sync::Mutex::new(None), std::sync::Mutex::new(None)];
+pub(crate) fn m2t() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ZLC_M2T").is_ok())
+}
+pub(crate) fn m2t_line() -> Option<String> {
+    if !m2t() {
+        return None;
+    }
+    let f = |i: usize| M2T[i].lock().unwrap().as_ref().map_or("none".to_string(), |t| t.line());
+    Some(format!("M2T reference {}
+M2T candidate {}", f(0), f(1)))
+}
+fn m2t_add(cand: bool, t: &Tally) {
+    let mut g = M2T[cand as usize].lock().unwrap();
+    g.get_or_insert_with(Tally::default).merge(t);
 }
 
 /// LIMIT-M2 (item 3, ZLC_M2CANDX): the prototype takes the candidates with excited states too (with K_f).
@@ -418,7 +443,16 @@ fn make_with(model: &Model, path: &Path, i: usize, k: usize, lag: bool, cand: bo
         let _g = motion_core::kt::enter(cls(cand, motion_core::kt::R_KERNEL, motion_core::kt::K_KERNEL));
         super::kernel::NO_REFINE.with(|c| c.set(cand));
         super::kernel::KEEP_CF.with(|c| c.set(true));
-        let made = kernel::build_with2(node, lag.then_some(vel), o2.as_ref().filter(|_| lag), blocks, &ground, &o, sc, tl);
+        let made = if m2t() {
+            let mut tn = Tally::default();
+            let made = kernel::build_with2(node, lag.then_some(vel), o2.as_ref().filter(|_| lag), blocks, &ground, &o, sc, &mut tn);
+            tn.nodes = 1;
+            m2t_add(cand, &tn);
+            tl.merge(&tn);
+            made
+        } else {
+            kernel::build_with2(node, lag.then_some(vel), o2.as_ref().filter(|_| lag), blocks, &ground, &o, sc, tl)
+        };
         super::kernel::NO_REFINE.with(|c| c.set(false));
         super::kernel::KEEP_CF.with(|c| c.set(false));
         made
