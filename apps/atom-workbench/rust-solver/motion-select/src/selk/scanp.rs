@@ -296,6 +296,12 @@ fn point_rates(model: &Model, path: &Path, i: usize, cand: bool) -> Result<(Opti
     Ok((mask, node, rates))
 }
 
+/// LIMIT-M2 (item 2, ZLC_M2LAND): the reference's landings and its start's e_fibre on the prototype's node.
+fn m2land() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ZLC_M2LAND").is_ok())
+}
+
 /// LIMIT-M2 (item 4, ZLC_M2STREAM=<mul>): the nodes made as a stream (module text of `Stream`); None: by segments.
 fn stream_mul() -> Option<f64> {
     static S: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
@@ -361,9 +367,22 @@ fn make(model: &Model, path: &Path, i: usize, k: usize, lag: bool, cand: bool, s
     make_with(model, path, i, k, lag, cand, None, sc, tl)
 }
 
+/// LIMIT-M2 (item 2): whether node i of a scan from `from` is one a landing or the start reads on the prototype (its
+/// dual's second iterate made, its dual, C, W_g and K kept).
+fn keeps(cand: bool, i: usize, from: usize, landing: &[usize]) -> bool {
+    m2land() && !cand && (i == from || landing.contains(&i))
+}
+
+thread_local! {
+    /// LIMIT-M2 (item 2): the node being made is one a landing or the start reads (`keeps`).
+    static KEEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// `make`, with the point node and the Rates made ahead (LIMIT-M2 stage A) where `pre` is given.
 #[allow(clippy::too_many_arguments)]
 fn make_with(model: &Model, path: &Path, i: usize, k: usize, lag: bool, cand: bool, mut pre: Option<Pre<'_>>, sc: &mut Scratch, tl: &mut Tally) -> Result<PNode, String> {
+    // LIMIT-M2 (item 2): read first (a task this thread runs while it waits inside may set it again).
+    let keep = KEEP.with(|c| c.replace(false));
     let (t, r, kappa) = path.nodes[i];
     let blocks = &model.structure().blocks;
     let states = &model.retained().states;
@@ -382,7 +401,7 @@ fn make_with(model: &Model, path: &Path, i: usize, k: usize, lag: bool, cand: bo
     let ground: Vec<usize> = blocks.iter().map(|b| b.iter().filter(|&&i| states[i] < GROUND).count()).collect();
     // A candidate: no K_f (the product's `with_fast` makes none on a model without excited states) and no ground
     // refinement (the product makes a candidate's sites without the reference's ground counts).
-    let o = Opts { k, kf: !cand, judge: true, dual_map: false };
+    let o = Opts { k, kf: !cand, judge: true, dual_map: keep };
     let kernel_of = |node: &motion_model::NodeRef, sc: &mut Scratch, tl: &mut Tally| {
         super::kernel::SOLVE_ERR.with(|e| e.set(0.0));
         let _g = motion_core::kt::enter(cls(cand, motion_core::kt::R_KERNEL, motion_core::kt::K_KERNEL));
@@ -458,7 +477,7 @@ fn make_with(model: &Model, path: &Path, i: usize, k: usize, lag: bool, cand: bo
     // LIMIT-K round 7 (item 1, ZLC_K7WS): what the scan reads no more goes back to this (the making) thread's storage
     // now: the dual, C_S, K's matrix, the lab's composed operators and K_f (the read table holds them), and on the
     // reference C_F and W_g (its sufficiency reads (B·C_F)_S).
-    if super::ws::on() && std::env::var_os("ZLC_K6OLDREAD").is_none() && !k6_check() {
+    if super::ws::on() && std::env::var_os("ZLC_K6OLDREAD").is_none() && !k6_check() && !keep {
         kn.give_unread(cand);
     }
     drop(_g);
@@ -591,6 +610,91 @@ impl PNode {
         }
         (Read { t: self.t, rows, force, diffusion, rho: None, populations, trace: tr, rate, round: 0.0 }, rho)
     }
+    /// LIMIT-M2 (item 2): whether this node holds what a landing and e_fibre read (its dual and its error, C, W_g, K).
+    fn dual_held(&self) -> bool {
+        self.kn.dual_err.is_some() && !self.kn.y.data.is_empty() && !self.kn.kmat.data.is_empty() && !self.kn.c_f.data.is_empty()
+    }
+
+    /// LIMIT-M2 (item 2): the landing at this node of V's lab density ρ (trace one), the product's `scan::landed`: the
+    /// jumps' landed density Σ_c L_cρL_c†/λ, its n_opt by the prototype's `KNode::landing` (to rounding, LIMIT_K §14.1),
+    /// its error n_opt times the dual's, the kicks Σ_c b_c,a²·λ_c.
+    fn landed(&self, rho: &Mat) -> Option<crate::paths::scan::Landed> {
+        let n = rho.rows;
+        let mut l = Mat::zeros(n, n);
+        let mut rate = 0.0;
+        let mut kicks = [0.0; 3];
+        for j in &self.kn.lab.jumps {
+            let (kick, lambda, _) = crate::paths::lab::kick(j, rho);
+            let (lr, _) = j.mul(None, rho);
+            let (lrl, _) = j.mul_adjoint(&lr);
+            l.add_scaled(C64::ONE, &lrl);
+            rate += lambda;
+            for a in 0..3 {
+                kicks[a] += kick[a] * kick[a] * lambda;
+            }
+        }
+        if rate <= 0.0 {
+            return None;
+        }
+        for x in l.data.iter_mut() {
+            *x = x.scale(1.0 / rate);
+        }
+        let (excess, _) = self.kn.landing(&l);
+        Some(crate::paths::scan::Landed { node: self.idx, excess, error: excess.abs() * self.kn.dual_err.unwrap_or(f64::INFINITY), kicks })
+    }
+
+    /// LIMIT-M2 (item 2): e_fibre of the start on V at this node (the product's `start::enter`, `Target::Ground`, fibre):
+    /// the rest of the ground target past the least squares fit, its dressed coordinate, the fast fibre's part
+    /// b_d = w_Q − X̃ρ_P ((I − YX̃)ρ_P = w_P − Y·w_Q) as [Y·b_d; b_d]; its largest shown row over the lifted start's trace.
+    fn e_fibre(&self, ground: &[C64], sigma: &[C64], lag: bool) -> Result<f64, String> {
+        let nd = &self.kn;
+        let (n, m, s) = (nd.n, nd.m, nd.p.len());
+        let g = GROUND.min(n);
+        let lifted = self.lift(sigma, order_of(V), lag, 0.0);
+        let rb = self.unembed(&lifted);
+        let tr: f64 = (0..m).map(|a| rb[(a, a)].re).sum();
+        let mut rest = Mat::zeros(m, m);
+        let mut any = false;
+        for i in 0..g {
+            for l in 0..g {
+                let (a, b) = (nd.local[i], nd.local[l]);
+                if a == usize::MAX || b == usize::MAX {
+                    continue;
+                }
+                let r = ground[i * GROUND + l] - rb[(a, b)];
+                any |= r != C64::ZERO;
+                rest[(a, b)] = r;
+            }
+        }
+        if !any {
+            return Ok(0.0);
+        }
+        let (t1, _) = Mat::mul(&nd.w, &rest);
+        let (wd, _) = Mat::mul(&t1, &nd.w.adjoint());
+        let wp: Vec<C64> = nd.p.iter().map(|&pl| wd.data[pl]).collect();
+        let wq: Vec<C64> = nd.q.iter().map(|&pl| wd.data[pl]).collect();
+        let (yx, _) = Mat::mul(&nd.y, &nd.x);
+        let (yw, _) = nd.y.apply(&wq);
+        let mut mm = Mat::identity(s);
+        mm.add_scaled(-C64::ONE, &yx);
+        let rhs: Vec<C64> = wp.iter().zip(&yw).map(|(x, y)| *x - *y).collect();
+        let (lu, _) = Lu::factor(&mm).map_err(|_| "the fast fibre meets the slow block".to_string())?;
+        let (rho_p, _) = lu.solve(&Mat { rows: s, cols: 1, data: rhs });
+        let (xr, _) = nd.x.apply(&rho_p.data);
+        let bd: Vec<C64> = wq.iter().zip(&xr).map(|(x, y)| *x - *y).collect();
+        let (yb, _) = nd.y.apply(&bd);
+        let mut fast = Mat::zeros(m, m);
+        for (j, &pl) in nd.p.iter().enumerate() {
+            fast.data[pl] = yb[j];
+        }
+        for (fi, &pl) in nd.q.iter().enumerate() {
+            fast.data[pl] = bd[fi];
+        }
+        let fb = self.unembed(&fast);
+        let top = (0..m).map(|a| fb[(a, a)].abs()).fold(0.0, f64::max);
+        Ok(top / tr.abs())
+    }
+
     /// The start on this node of the order o (the product's `start::enter` least squares, `Target::Ground`).
     fn enter(&self, ground: &[C64], o: usize, lag: bool) -> Result<Vec<C64>, String> {
         let nd = &self.kn;
@@ -859,6 +963,7 @@ fn scan_impl(cand: bool, paths: &Paths, path: &Path, model: &Model, k: usize, ca
                         let made = with_scratch(|sc, tl| {
                             let before = tl.total();
                             let pre = Pre { node, at: &at, lo: lo.as_deref(), hi: up.as_deref() };
+                            KEEP.with(|c| c.set(keeps(cand, i, from, landing)));
                             make_with(model, path, i, k, lag, cand, Some(pre), sc, tl).map(|p| (p, tl.total() - before))
                         });
                         *slots[i].lock().unwrap() = Some(made);
@@ -872,6 +977,7 @@ fn scan_impl(cand: bool, paths: &Paths, path: &Path, model: &Model, k: usize, ca
                         scope.spawn(move |_| {
                             let made = with_scratch(|sc, tl| {
                                 let before = tl.total();
+                                KEEP.with(|c| c.set(keeps(cand, i, from, landing)));
                                 make(model, path, i, k, lag, cand, sc, tl).map(|p| (p, tl.total() - before))
                             });
                             *slots[i].lock().unwrap() = Some(made);
@@ -904,6 +1010,7 @@ fn scan_impl(cand: bool, paths: &Paths, path: &Path, model: &Model, k: usize, ca
                     || (Scratch::default(), Tally::default()),
                     |(sc, tl), i| {
                         let before = tl.total();
+                        KEEP.with(|c| c.set(keeps(cand, i, from, landing)));
                         make(model, path, i, k, lag, cand, sc, tl).map(|p| (p, tl.total() - before))
                     },
                 )
@@ -944,6 +1051,7 @@ fn scan_impl(cand: bool, paths: &Paths, path: &Path, model: &Model, k: usize, ca
                         let before = tl.total();
                         let node = carry.lock().unwrap().0.remove(&i);
                         let pre = Pre { node, at: &rates[&i], lo: if i > 0 { Some(&*rates[&(i - 1)]) } else { None }, hi: if i < path_end { Some(&*rates[&(i + 1)]) } else { None } };
+                        KEEP.with(|c| c.set(keeps(cand, i, from, landing)));
                         make_with(model, path, i, k, lag, cand, Some(pre), sc, tl).map(|p| (p, tl.total() - before))
                     },
                 )
@@ -1018,9 +1126,12 @@ fn scan_impl(cand: bool, paths: &Paths, path: &Path, model: &Model, k: usize, ca
                     let x = held[&i].enter(ground, order_of(v), lag)?;
                     ws.push(Walker { at: i, x, done: false, round: 0.0, prev: None });
                 }
-                // e_fibre: the product's own start (its dual), on V.
+                // e_fibre: the product's own start (its dual), on V; LIMIT-M2 (item 2): the prototype's node where it holds
+                // the dual.
                 let _gp = motion_core::kt::enter(motion_core::kt::R_PSITE);
-                if let Some(mut site) = product_site(model, path, i, k, lag, cand)? {
+                if m2land() && !cand && held[&i].dual_held() {
+                    out.e_fibre = held[&i].e_fibre(ground, &ws[V].x, lag)?;
+                } else if let Some(mut site) = product_site(model, path, i, k, lag, cand)? {
                     let (_, e_fibre, _) = crate::paths::start::enter(&mut site, crate::paths::start::Target::Ground(ground), 0, true)?;
                     out.e_fibre = e_fibre;
                 }
@@ -1155,7 +1266,11 @@ fn arrive(out: &mut Scanned, held: &BTreeMap<usize, PNode>, v: usize, i: usize, 
         let d = sufficiency(nd, x, lag, read.trace, span);
         drop(_gs);
         out.checks.push(Check { node: i, d, solve: nd.solve_err, ratio: nd.ratio });
-        if landing.contains(&i) {
+        if landing.contains(&i) && m2land() && nd.dual_held() {
+            if let Some(l) = nd.landed(&rho) {
+                out.landed.push(l);
+            }
+        } else if landing.contains(&i) {
             let _gp = motion_core::kt::enter(motion_core::kt::R_PSITE);
             if let Some(site) = product_site(model, path, i, k, lag, false)? {
                 let mut w = Work::default();
@@ -1412,7 +1527,11 @@ fn arrive_node(out: &mut Scanned, held: &BTreeMap<usize, PNode>, arrs: &[Arr], r
             };
             d_suff = d;
             out.checks.push(Check { node: i, d, solve: nd.solve_err, ratio: nd.ratio });
-            if landing.contains(&i) {
+            if landing.contains(&i) && m2land() && !cand && nd.dual_held() {
+                if let Some(l) = nd.landed(&rho) {
+                    out.landed.push(l);
+                }
+            } else if landing.contains(&i) {
                 let _gp = motion_core::kt::enter(motion_core::kt::R_PSITE);
                 if let Some(site) = product_site(model, path, i, k, lag, cand)? {
                     let mut w = Work::default();

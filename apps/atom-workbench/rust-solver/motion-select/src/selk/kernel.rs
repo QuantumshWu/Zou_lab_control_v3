@@ -129,6 +129,9 @@ pub(crate) struct KNode {
     /// Λ̃₂ = L̂̈_P + 2(L̂̇·[0; Ẋ])_P + R_Ẍ (s × s); empty where not made.
     pub xddot: Mat,
     pub ltilde2: Mat,
+    /// LIMIT-M2 (item 2): the dual's error by the product's rule where its second iterate was made (`Opts::dual_map`)
+    /// and the product's dual stops there; None otherwise.
+    pub dual_err: Option<f64>,
     pub steps: [usize; 2],
     /// The ground pairs (rows of C) and K = I + V₁·D⁻¹·B_F (r × r, where K_f is made): the landing's.
     pub rr: Vec<(usize, usize)>,
@@ -882,6 +885,7 @@ pub(crate) fn build_with2(node: &Node, velocity: Option<[f64; 3]>, ord2: Option<
     let mut dy = Mat::default();
     let mut kf = None;
     let mut kmat_keep = Mat::default();
+    let mut dual_err = None;
     if o.kf && lab.force.is_some() {
         // B_S (s × r): B_S[j, (i, l)] = W[c, gl_i]·conj(W[d', gl_l]), (c, d') = P_j.
         shape(&mut sc.bs, s, r);
@@ -900,7 +904,7 @@ pub(crate) fn build_with2(node: &Node, velocity: Option<[f64; 3]>, ord2: Option<
             }
         }
         let cm = (s * r * qn + s * qn) as f64;
-        if o.dual_map && r == g * g {
+        if o.dual_map {
             // The product's second iterate (its stop): V₁ = C_F + C_S·Y₁, Y₁·B_F, (B_S − Y₁B_F)·V₁ ⊘ denᵀ.
             let (mut v1, _) = Mat::mul(&c_s, &y);
             v1.add_scaled(C64::ONE, &c_f);
@@ -916,7 +920,10 @@ pub(crate) fn build_with2(node: &Node, velocity: Option<[f64; 3]>, ord2: Option<
                 let (t1, _) = Mat::mul(&wgt, &mm);
                 let wgc = Mat { rows: m, cols: g, data: wg.data.iter().map(|z| z.conj()).collect() };
                 let (t2, _) = Mat::mul(&t1, &wgc);
-                yb.data[j * r..(j + 1) * r].copy_from_slice(&t2.data);
+                // LIMIT-M2: the ground pairs of C's rows (all g² of them, row-major, where r = g²).
+                for (rho, &(i, l)) in rr.iter().enumerate() {
+                    yb.data[j * r + rho] = t2.data[i * g + l];
+                }
             }
             let mut lead = sc.bs.clone();
             lead.add_scaled(-C64::ONE, &yb);
@@ -926,6 +933,15 @@ pub(crate) fn build_with2(node: &Node, velocity: Option<[f64; 3]>, ord2: Option<
                 for fi in 0..qn {
                     dy.data[j * qn + fi] = top.data[j * qn + fi] * den[fi * s + j] - y.data[j * qn + fi];
                 }
+            }
+            // LIMIT-M2 (item 2): the product's dual stops at its second step where the change is at round-off or its
+            // ratio to the first iterate below MAP_AGAIN (`iterate::fixed_point`); its value is then Y₁ and its error
+            // `before_last(|Y₂ − Y₁|/|Y₁|, the same ratio)`. Not stopping there: None (the product's Site is made).
+            let fro = |v: &[C64]| v.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
+            let (change, size) = (fro(&dy.data), fro(&y.data));
+            let ratio = if size > 0.0 { change / size } else { 0.0 };
+            if change <= motion_core::units::rounding(places.len().max(1)) * size || ratio < motion_core::units::MAP_AGAIN || size == 0.0 {
+                dual_err = Some(motion_model::riccati::iterate::before_last(if size > 0.0 { change / size } else { 0.0 }, ratio));
             }
         }
         tally.add(6, cm, &mut at);
@@ -1063,7 +1079,7 @@ pub(crate) fn build_with2(node: &Node, velocity: Option<[f64; 3]>, ord2: Option<
     } else {
         Mat::default()
     };
-    Ok(KNode { t, n, m, states: states.to_vec(), local: local.to_vec(), v, w, nu, p, q, mu_s, mu_f, x, dx, lambda, y, dy, kf, lab, c_s, wg, c_f, places: places.to_vec(), xdot, x1, lambda_lag, ltilde1, xddot, ltilde2, steps, rr: rr.to_vec(), kmat: kmat_keep, bscf })
+    Ok(KNode { t, n, m, states: states.to_vec(), local: local.to_vec(), v, w, nu, p, q, mu_s, mu_f, x, dx, lambda, y, dy, kf, lab, c_s, wg, c_f, places: places.to_vec(), xdot, x1, lambda_lag, ltilde1, xddot, ltilde2, dual_err, steps, rr: rr.to_vec(), kmat: kmat_keep, bscf })
 }
 
 /// The sector's structure as `build_with` reads it: (block_of, member, the touched blocks, their states in order, each

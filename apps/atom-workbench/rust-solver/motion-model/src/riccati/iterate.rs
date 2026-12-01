@@ -44,7 +44,7 @@ pub(super) fn frobenius(x: &[C64]) -> f64 {
 /// bounded by the stop's own guarantee on the tail's ratio -- every ratio past the stop below `MAP_AGAIN`, and the
 /// last read c where it is larger -- x/(1 − max(c, MAP_AGAIN)) (the coordinator's ruling of 2026-11-25: at k = 1 the
 /// read c is q̂, the first step's size, not the tail's ratio), without bound where c ≥ 1.
-pub(super) fn before_last(x: f64, c: f64) -> f64 {
+pub fn before_last(x: f64, c: f64) -> f64 {
     if x == 0.0 {
         0.0
     } else if c >= 1.0 {
