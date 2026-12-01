@@ -28,7 +28,7 @@ mod step;
 mod trajectory;
 mod windows;
 mod limit_f;
-#[cfg(test)]
+// LIMIT_S part 2: always built (the explicit models' whole step, `limit_s_explicit.rs`)
 mod limit_f16;
 mod limit_f_closed;
 #[cfg(test)]

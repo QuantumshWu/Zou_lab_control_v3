@@ -336,7 +336,7 @@ impl Step {
         // LIMIT_S research switch (`ZLC_MSTEP`, default off): a trajectory's step on a G model by the prototype kernel
         // (`limit_f_step.rs`); a probe's (finite budget) and an explicit model's stay this step's.
         mstep_init();
-        if KERNEL_STEP.load(std::sync::atomic::Ordering::Relaxed) && !ctx.explicit && ctx.budget.is_infinite() && !KERNEL_STEP_OFF.with(|c| c.get()) && (!MSTEP_TABLED.load(std::sync::atomic::Ordering::Relaxed) || ctx.model.tables().is_some()) && MSTEP_GATE.load(std::sync::atomic::Ordering::Relaxed) {
+        if KERNEL_STEP.load(std::sync::atomic::Ordering::Relaxed) && (!ctx.explicit || KERNEL_EXPLICIT.load(std::sync::atomic::Ordering::Relaxed)) && ctx.budget.is_infinite() && !KERNEL_STEP_OFF.with(|c| c.get()) && (!MSTEP_TABLED.load(std::sync::atomic::Ordering::Relaxed) || ctx.model.tables().is_some()) && MSTEP_GATE.load(std::sync::atomic::Ordering::Relaxed) {
             return self.attempt_mstep(ctx, state, brownian, stops);
         }
         let _pstep = crate::prof::section(crate::prof::Id::Step);
@@ -856,21 +856,12 @@ impl Step {
         let mut fast_k: Option<([Herm; 3], [Mat; 3])> = None;
         let mut fast_account = (0.0, 0.0);
         if let Some((minus, plus)) = &ends {
-            let times = [t0, tm, t0 + tau];
-            let own = |node: &Node, t: f64| -> Result<([Mat; 3], Work), StepError> {
-                let ph: Vec<C64> = beats.iter().map(|b| C64::cis(-b * t)).collect();
-                total_force(node, &ph).map_err(StepError::Failed)
-            };
-            let ((fm, w0), (f0, w1), (fp, w2)) = (own(minus, times[0])?, own(&mid, times[1])?, own(plus, times[2])?);
-            work += w0.0 + w1.0 + w2.0;
             let beat = nu.iter().map(|v| v.abs()).fold(0.0, f64::max);
             let _pk = crate::prof::section(crate::prof::Id::KfTotal);
-            let slope: [Mat; 3] = std::array::from_fn(|a| Mat { rows: n, cols: n, data: fp[a].data.iter().zip(&fm[a].data).map(|(p, m)| (*p - *m).scale(1.0 / tau)).collect() });
-            work += 6.0 * (n * n) as f64;
-            let (k, account, w) = fast_noise_on_step(&mid, &ctx.blocks, tm, &f0, &slope, v, &state_doppler, beat).map_err(StepError::Failed)?;
-            work += w.0;
-            fast_account = (account.0 * tau, account.1 * tau);
-            fast_k = Some((k, f0));
+            // LIMIT_S part 2: the one place both steps take the fast part from (`explicit_fast_part`)
+            let (k, account) = explicit_fast_part([minus, &mid, plus], [t0, tm, t0 + tau], &beats, &ctx.blocks, v, &state_doppler, beat, tau, &mut work)?;
+            fast_account = account;
+            fast_k = Some(k);
         }
         let fast = fast_k.as_ref().map(|(k, f)| (k, f));
         let (mut rate, drift, mut scale, w) = diffusion(&channels, model.classes(), &gradient, fast, &x_m);
@@ -989,3 +980,4 @@ fn node_at(model: &Model, r: &Vec3, kappa: &Vec3, t: f64, making: Making) -> Res
 }
 
 include!("limit_f_step.rs");
+include!("limit_s_explicit.rs");

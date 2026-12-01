@@ -1,0 +1,381 @@
+// LIMIT_S part 2 (research only, included into step.rs): the step prototype's whole step on an explicit model (the
+// limit_f16 kernel: three nodes, each slot's couplings a quadratic in t, the kick's sums with the Lagrange weights).
+// Everything around the kernel -- the reference, the nodes and their places, the prediction, the Doppler frame, the
+// photon at the jump on the three nodes, the loss, the diffusion with the fast part (its pending part, LIMIT_N2 §5),
+// the Brownian increment and the second half flow -- is the existing step's. Pieces after a jump: the kernel again from
+// the jump (its polynomials and phases shifted), no remainder. Switch: `LIMF_X=1` under `ZLC_MSTEP=1`.
+
+/// LIMIT_S part 2: the explicit models' steps to the prototype (`LIMF_X=1`).
+pub(crate) static KERNEL_EXPLICIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+thread_local! {
+    static KERNELS16: std::cell::RefCell<(crate::limit_f16::Kernel, crate::limit_f16::Kernel)> = std::cell::RefCell::new({
+        let mut a = crate::limit_f16::Kernel::default();
+        a.taylor = 3;
+        a.magnus2 = true;
+        let mut b = crate::limit_f16::Kernel::default();
+        b.taylor = 3;
+        b.magnus2 = true;
+        (a, b)
+    });
+}
+
+/// The fast part of an explicit step's diffusion (`14_step.md` §7 step 7): the probes F_tot on each node at its own
+/// time, K_f by the folds (`fast_noise_on_step`), its account (∫ map error, white-noise error). The one place both
+/// steps take it from: LIMIT_Y9's handling of a K_f map that does not converge goes here (`fast_noise_on_step`'s
+/// result, read before it is used).
+#[allow(clippy::too_many_arguments)]
+/// Its counted work added to `work` part by part (the existing step's order, so its sum is the same bits).
+pub(crate) fn explicit_fast_part(nodes: [&Node; 3], times: [f64; 3], beats: &[f64], blocks: &[Vec<usize>], v: Vec3, doppler: &[f64], beat: f64, tau: f64, work: &mut f64) -> Result<(([Herm; 3], [Mat; 3]), (f64, f64)), StepError> {
+    let n = nodes[1].dimension();
+    let own = |node: &Node, t: f64| -> Result<([Mat; 3], Work), StepError> {
+        let ph: Vec<C64> = beats.iter().map(|b| C64::cis(-b * t)).collect();
+        total_force(node, &ph).map_err(StepError::Failed)
+    };
+    let ((fm, w0), (f0, w1), (fp, w2)) = (own(nodes[0], times[0])?, own(nodes[1], times[1])?, own(nodes[2], times[2])?);
+    *work += w0.0 + w1.0 + w2.0;
+    let slope: [Mat; 3] = std::array::from_fn(|a| Mat { rows: n, cols: n, data: fp[a].data.iter().zip(&fm[a].data).map(|(p, m)| (*p - *m).scale(1.0 / tau)).collect() });
+    *work += 6.0 * (n * n) as f64;
+    let (k, account, w) = fast_noise_on_step(nodes[1], blocks, times[1], &f0, &slope, v, doppler, beat).map_err(StepError::Failed)?;
+    *work += w.0;
+    Ok(((k, f0), (account.0 * tau, account.1 * tau)))
+}
+
+impl Step {
+    pub(crate) fn attempt_kernel_explicit(&self, ctx: &Context, state: &mut State, brownian: &mut Brownian, stops: &[f64]) -> Result<Stepped, StepError> {
+        use crate::limit_f16::StepIn as In16;
+        let (tau, model, hm) = (self.tau, ctx.model, ctx.hbar_over_mass);
+        let (half, t0) = (0.5 * tau, state.t);
+        let tm = t0 + half;
+        let refuse = |reason: String| StepError::Refused(Refused { t: t0, reason }, Work(0.0));
+        let tol = f64::from_bits(KERNEL_TOL.load(std::sync::atomic::Ordering::Relaxed));
+        crate::reference::REF_SCOPE.with(|c| c.set(true));
+        let made = Reference::at(&|p| ctx.potential(p), &state.r, &state.kappa, half, hm);
+        crate::reference::REF_SCOPE.with(|c| c.set(false));
+        let (reference, (rh, kh), w_ref) = made.map_err(|(e, _)| refuse(e))?;
+        let mut work = w_ref.0;
+        let mut kernel_err = 0.0f64;
+        // the prototype's node switches act on its own nodes only (`limit_a_counters::SCOPE`)
+        let scoped_node = |r: &Vec3, t: f64, making: Making| -> Result<NodeRef, StepError> {
+            struct Scope;
+            impl Drop for Scope {
+                fn drop(&mut self) {
+                    motion_model::limit_a_counters::SCOPE.with(|c| c.set(false));
+                }
+            }
+            motion_model::limit_a_counters::SCOPE.with(|c| c.set(true));
+            let _scope = Scope;
+            node_at(model, r, &kh, t, making).map_err(StepError::Failed)
+        };
+        let mid = scoped_node(&rh, tm, Making { lift: !stops.is_empty(), probes: motion_model::Probing::FORCE })?;
+        work += mid.work().0;
+        let (n, slots) = (mid.dimension(), mid.beats().len());
+        let beats: Vec<f64> = mid.beats().iter().map(|b| b.value).collect();
+        let at_middle: Vec<C64> = beats.iter().map(|b| C64::cis(-b * tm)).collect();
+        let norm0: f64 = state.psi.iter().map(|c| c.norm_sqr()).sum();
+        let reference_gradient = reference.force_at(&rh);
+        let mut predicted = [0.0; 3];
+        for (i, p) in predicted.iter_mut().enumerate() {
+            let mut f = 0.0;
+            for k in 0..slots {
+                f += (at_middle[k] * ctx.pattern.form(mid.gradient(i, k), &state.psi)).re;
+            }
+            *p = tau * (-f / norm0 + reference_gradient[i]);
+        }
+        work += 3.0 * slots as f64 * COMPLEX * (n * n + n) as f64 + slots as f64 * ELEMENTARY;
+        let kp: Vec3 = std::array::from_fn(|a| kh[a] + 0.5 * predicted[a]);
+        let v: Vec3 = kp.map(|k| hm * k);
+        let state_doppler: Vec<f64> = ctx.waves.iter().map(|k| k[0] * v[0] + k[1] * v[1] + k[2] * v[2]).collect();
+        let nu: Vec<f64> = (0..slots).map(|k| beats[k] - ctx.beats.get(k).map_or(0.0, |(c, _)| ctx.doppler(c, &kp))).collect();
+        let to_x = |psi: &[C64], s: f64| -> Vec<C64> { psi.iter().zip(&state_doppler).map(|(c, d)| *c * C64::cis(-d * tau * s)).collect() };
+        let to_psi = |x: &[C64], s: f64| -> Vec<C64> { x.iter().zip(&state_doppler).map(|(c, d)| *c * C64::cis(d * tau * s)).collect() };
+        let x0 = to_x(&state.psi, -0.5);
+        let minus = scoped_node(&std::array::from_fn(|a| rh[a] - v[a] * half), t0, Making { lift: false, probes: motion_model::Probing::FORCE })?;
+        let plus = scoped_node(&std::array::from_fn(|a| rh[a] + v[a] * half), t0 + tau, Making { lift: false, probes: motion_model::Probing::FORCE })?;
+        work += minus.work().0 + plus.work().0;
+        let nodes: [&Node; 3] = [&minus, &mid, &plus];
+        let phase = |k: usize, s: f64| at_middle[k] * C64::cis(-nu[k] * tau * s);
+        let start_hazard = {
+            let l = lagrange(true, 0.0);
+            let norm: f64 = x0.iter().map(|c| c.norm_sqr()).sum();
+            let mut h = 0.0;
+            for (node, lj) in nodes.iter().zip(&l) {
+                for k in 0..slots {
+                    h += lj * (phase(k, 0.0) * ctx.pattern.form(node.decay(k), &x0)).re;
+                }
+            }
+            h / norm
+        };
+        work += (3 * slots) as f64 * COMPLEX * (n * n + n) as f64;
+        let (intensity, _) = model.scene().light().intensity_share(&rh);
+        let mut walked = Walked::default();
+        for node in [&minus, &mid, &plus] {
+            let (s, _) = model.scene().light().intensity_share(&node.r);
+            walked.note(&node.kappa, s);
+        }
+        let split = model.split();
+        let certificate = split.split.then(|| (model.reach(), split.kappa_split.as_slice()));
+        let elements: usize = mid.classes().iter().flat_map(|c| c.components.iter()).map(|c| c.entries.len()).sum();
+        let gathered = mid.classes().iter().map(|c| c.components.len()).sum::<usize>();
+        let jump_work = 4.0 * COMPLEX * (elements * 3) as f64 + COMPLEX * (n * n) as f64 * gathered as f64 * 4.0 + 9.0 * COMPLEX * n as f64 + 2.0 * (3.0 * ELEMENTARY + 30.0) + 12.0 * n as f64 + 2.0 * ELEMENTARY;
+        if !resolved(ctx.limit, certificate, start_hazard, intensity, &kh) {
+            return Ok(Stepped { deviation: (0.0, 0.0), unresolved: true, lost: None, readings: Vec::new(), photons: Vec::new(), fast_account: (0.0, 0.0), walked, hazard: start_hazard, jump_work, path: None, work: Work(work) });
+        }
+        // B: G_0 (the middle's rest slot, the Doppler diagonal); per slot with a number its quadratic in t from the
+        // step's start, a₀ + a₁t + a₂t² (the rest slot's constant part in G_0); the kick's sums per (slot, node).
+        let nonzero = |m: &[C64]| m.iter().any(|z| *z != C64::ZERO);
+        let mut g0: Vec<C64> = mid.generator(0).to_vec();
+        for (s, d) in state_doppler.iter().enumerate() {
+            g0[s * n + s] += C64::real(*d);
+        }
+        let active: Vec<usize> = (0..slots).filter(|&k| nodes.iter().any(|nd| nonzero(nd.generator(k)) || (0..3).any(|i| nonzero(nd.gradient(i, k))))).collect();
+        let mut polys: Vec<[Vec<C64>; 3]> = Vec::new();
+        for &k in &active {
+            let (gm, gc, gp) = (minus.generator(k), mid.generator(k), plus.generator(k));
+            let c1: Vec<C64> = (0..n * n).map(|e| gp[e] - gm[e]).collect();
+            let c2: Vec<C64> = (0..n * n).map(|e| (gp[e] + gm[e] - gc[e].scale(2.0)).scale(2.0)).collect();
+            let c0: Vec<C64> = if k == 0 { vec![C64::ZERO; n * n] } else { gc.to_vec() };
+            let a0: Vec<C64> = (0..n * n).map(|e| c0[e] - c1[e].scale(0.5) + c2[e].scale(0.25)).collect();
+            let a1: Vec<C64> = (0..n * n).map(|e| (c1[e] - c2[e]).scale(1.0 / tau)).collect();
+            let a2: Vec<C64> = (0..n * n).map(|e| c2[e].scale(1.0 / (tau * tau))).collect();
+            polys.push([a0, a1, a2]);
+        }
+        work += (active.len() * 8 * n * n) as f64;
+        let sum_slots: Vec<usize> = std::iter::once(0).chain(active.iter().copied().filter(|&k| k > 0)).collect();
+        let mut grads: Vec<[&[C64]; 3]> = Vec::new();
+        for &k in &sum_slots {
+            for node in nodes {
+                grads.push([node.gradient(0, k), node.gradient(1, k), node.gradient(2, k)]);
+            }
+        }
+        let mut stream = Stream::new(ctx.seed, Purpose::Jump(state.jumps), ctx.trajectory);
+        let mut log_threshold = stream.uniform().ln();
+        let (mut s_a, mut x_a, mut law_a) = (0.0f64, x0, state.log_norm);
+        let (mut kick_sum, mut jump_kick, mut photons) = ([0.0f64; 3], [0.0f64; 3], Vec::new());
+        let mut x_mid: Option<Vec<C64>> = None;
+        let mut readings = Vec::new();
+        let fraction = |t: f64| (t - tm) / tau;
+        let mut next_stop = 0usize;
+        let mut buf: Vec<C64> = Vec::with_capacity(n);
+        let mut pieces = 0usize;
+        loop {
+            pieces += 1;
+            if pieces > 10_000 {
+                return Err(refuse("the prototype's explicit step does not end".into()));
+            }
+            let len = tau - s_a;
+            // the piece's own start: each polynomial re-expanded at s_a, each phase at s_a
+            let shifted: Vec<[Vec<C64>; 3]> = polys
+                .iter()
+                .map(|[a0, a1, a2]| {
+                    let b0: Vec<C64> = (0..n * n).map(|e| a0[e] + a1[e].scale(s_a) + a2[e].scale(s_a * s_a)).collect();
+                    let b1: Vec<C64> = (0..n * n).map(|e| a1[e] + a2[e].scale(2.0 * s_a)).collect();
+                    [b0, b1, a2.clone()]
+                })
+                .collect();
+            fn some(m: &[C64]) -> Option<&[C64]> {
+                if m.iter().any(|z| *z != C64::ZERO) { Some(m) } else { None }
+            }
+            let gk: Vec<([Option<&[C64]>; 3], f64, C64)> = shifted.iter().zip(&active).map(|(p, &k)| ([some(&p[0]), some(&p[1]), some(&p[2])], nu[k], phase(k, s_a / tau - 0.5))).collect();
+            let mut sums: Vec<(f64, C64, Option<usize>)> = Vec::new();
+            for &k in &sum_slots {
+                for j in 0..3 {
+                    sums.push((nu[k], phase(k, s_a / tau - 0.5), Some(j)));
+                }
+            }
+            let inp = In16 { n, blocks: &ctx.blocks, g0: &g0, gk, sums, lag: (s_a / tau - 0.5, tau), grads: grads.clone(), tau: len, x0: &x_a, tol, cap: None, kick_scale: KICK_SCALED.load(std::sync::atomic::Ordering::Relaxed).then(|| predicted.iter().map(|p| p.abs()).fold(0.0, f64::max).max(1e-6)) };
+            let target = log_threshold - law_a;
+            let (jump, k_part, law_part, x_end, reads, xm) = KERNELS16.with(|kk| {
+                let mut kk = kk.borrow_mut();
+                let (whole, part) = &mut *kk;
+                whole.run(&inp);
+                let jump = whole.jump_time(&inp, target, 1e-12 * tau);
+                let mut centre = [0.0f64; 16];
+                centre[..n].copy_from_slice(&whole.centre[..n]);
+                let back = move |x: &mut Vec<C64>, s: f64| {
+                    for (p, c) in x.iter_mut().enumerate() {
+                        *c = *c * C64::cis(-centre[p] * s);
+                    }
+                };
+                let end = jump.unwrap_or(len);
+                kernel_err += whole.booked.max(tol) * end;
+                work += 8.0 * (n * n * n) as f64 * COMPLEX + (whole.points.max(1) * (3 * inp.gk.len() + 4 * sum_slots.len()) * n * n) as f64 * COMPLEX;
+                let mut reads: Vec<(usize, f64, Vec<C64>, f64)> = Vec::new();
+                while next_stop < stops.len() {
+                    let u = fraction(stops[next_stop]);
+                    let s = ((u + 0.5) * tau - s_a).max(0.0);
+                    if s > end {
+                        break;
+                    }
+                    let ln = whole.x_at(&inp, s, &mut buf);
+                    let mut x = buf.clone();
+                    back(&mut x, s);
+                    reads.push((next_stop, u, x, ln));
+                    next_stop += 1;
+                }
+                let mut xm = None;
+                if x_mid.is_none() && half - s_a <= end {
+                    let s = (half - s_a).max(0.0);
+                    whole.x_at(&inp, s, &mut buf);
+                    let mut x = buf.clone();
+                    back(&mut x, s);
+                    xm = Some(x);
+                }
+                match jump {
+                    None => {
+                        let mut x = whole.x_end.clone();
+                        back(&mut x, len);
+                        (None, whole.kick, whole.law, x, reads, xm)
+                    }
+                    Some(sj) => {
+                        // the kick and the state at the jump: the kernel again on [s_a, s_a + s*]
+                        let inp2 = In16 { tau: sj, gk: inp.gk.clone(), sums: inp.sums.clone(), grads: inp.grads.clone(), ..inp };
+                        part.run(&inp2);
+                        let mut x = part.x_end.clone();
+                        let mut c2 = [0.0f64; 16];
+                        c2[..n].copy_from_slice(&part.centre[..n]);
+                        for (p, c) in x.iter_mut().enumerate() {
+                            *c = *c * C64::cis(-c2[p] * sj);
+                        }
+                        work += 8.0 * (n * n * n) as f64 * COMPLEX + (part.points.max(1) * (3 * inp.gk.len() + 4 * sum_slots.len()) * n * n) as f64 * COMPLEX;
+                        (Some(sj), part.kick, part.law, x, reads, xm)
+                    }
+                }
+            });
+            if xm.is_some() {
+                x_mid = xm;
+            }
+            for (_, u, x, ln) in reads {
+                let (rows, lifted, _) = ctx.rows(&mid, &x);
+                let norm: f64 = x.iter().map(|c| c.norm_sqr()).sum();
+                let psi: Vec<C64> = to_psi(&x, u).iter().map(|c| c.scale(1.0 / norm.sqrt())).collect();
+                readings.push(Bystander { t: stops[readings.len()], rows, lifted, psi, jumps: state.jumps, log_norm: law_a + ln });
+            }
+            for a in 0..3 {
+                kick_sum[a] += k_part[a];
+            }
+            if !x_end.iter().all(|c| c.re.is_finite() && c.im.is_finite()) {
+                return Err(refuse("the propagated state is not a number".into()));
+            }
+            match jump {
+                None => {
+                    law_a += law_part;
+                    x_a = x_end;
+                    break;
+                }
+                Some(sj) => {
+                    let u = (s_a + sj) / tau - 0.5;
+                    let ph: Vec<C64> = (0..slots).map(|k| phase(k, u)).collect();
+                    let (channels, w) = channels_at(&ctx.channels, &nodes, &lagrange(true, u), &ph);
+                    work += w.0;
+                    let (photon, _) = emit(&channels, model.classes(), model.atom().lab_map(), &x_end, &mut stream).map_err(StepError::Failed)?;
+                    for a in 0..3 {
+                        jump_kick[a] += photon.recoil[a] + photon.absorbed[a];
+                    }
+                    photons.push(photon.wave_number);
+                    work += jump_work;
+                    state.jumps += 1;
+                    stream = Stream::new(ctx.seed, Purpose::Jump(state.jumps), ctx.trajectory);
+                    log_threshold = stream.uniform().ln();
+                    x_a = photon.state;
+                    law_a = 0.0;
+                    s_a += sj;
+                    let at_jump: Vec3 = std::array::from_fn(|a| kh[a] + jump_kick[a]);
+                    let (loss, _) = model.scene().loss_energy(&ctx.depths, &rh, &at_jump, &ctx.ground_populations(&x_a));
+                    if loss.energy > loss.escape {
+                        let t = t0 + s_a;
+                        *state = State { t, r: rh, kappa: at_jump, psi: to_psi(&x_a, u), jumps: state.jumps, log_norm: 0.0, cut: None, pending: state.pending };
+                        let path = Path { reference, t0, tau, r0: state.r, kappa0: state.kappa, drive: [0.0; 3], factor: [[0.0; 3]; 3], increment: [0.0; 3], moment: [0.0; 3], hbar_over_mass: hm };
+                        return Ok(Stepped { deviation: deviation(&nodes, tau, kernel_err), unresolved: false, lost: Some(t), readings, photons, fast_account: (0.0, 0.0), walked, hazard: start_hazard, jump_work, path: Some(path), work: Work(work) });
+                    }
+                    if s_a >= tau * (1.0 - 1e-12) {
+                        x_mid.get_or_insert_with(|| x_a.clone());
+                        break;
+                    }
+                    if x_mid.is_none() && s_a >= half {
+                        x_mid = Some(x_a.clone());
+                    }
+                }
+            }
+        }
+        if next_stop < stops.len() {
+            let (rows, lifted, _) = ctx.rows(&mid, &x_a);
+            let norm: f64 = x_a.iter().map(|c| c.norm_sqr()).sum();
+            let psi: Vec<C64> = to_psi(&x_a, 0.5).iter().map(|c| c.scale(1.0 / norm.sqrt())).collect();
+            for &t in &stops[next_stop..] {
+                readings.push(Bystander { t, rows: rows.clone(), lifted, psi: psi.clone(), jumps: state.jumps, log_norm: law_a });
+            }
+        }
+        let dk: Vec3 = std::array::from_fn(|i| kick_sum[i] + tau * reference_gradient[i]);
+        let x_m = x_mid.expect("the middle is passed");
+        // the diffusion as the existing step takes it on an explicit model: the channels at the middle, the node's
+        // second moment, the fast part (its non-positive part kept pending where `pending_on`)
+        let (channels, w) = channels_at(&ctx.channels, &[&mid], &[1.0], &at_middle);
+        work += w.0;
+        let (gradient, w) = mid.gradient_moment(&at_middle, &x_m);
+        work += w.0;
+        let beat = nu.iter().map(|v| v.abs()).fold(0.0, f64::max);
+        let (fast_k, fast_account) = explicit_fast_part(nodes, [t0, tm, t0 + tau], &beats, &ctx.blocks, v, &state_doppler, beat, tau, &mut work)?;
+        let fast = Some((&fast_k.0, &fast_k.1));
+        let (mut rate, drift, mut scale, w) = diffusion(&channels, model.classes(), &gradient, fast, &x_m);
+        work += w.0;
+        let mut pending_end = state.pending;
+        if crate::noise::pending_on() {
+            let within = crate::noise::LAST_WITHIN.with(|c| c.get());
+            let cov: motion_core::Mat3 = std::array::from_fn(|a| std::array::from_fn(|b| state.pending[a][b] + tau * within[a][b]));
+            let (drawn, pending) = crate::noise::split3(&cov);
+            for a in 0..3 {
+                for b in 0..3 {
+                    rate[a][b] += drawn[a][b] / tau - within[a][b];
+                }
+                scale = scale.max(drawn[a][a] / tau);
+            }
+            if crate::noise::NX_RECORD.load(std::sync::atomic::Ordering::Relaxed) {
+                crate::noise::NX_SUMS.with(|c| {
+                    let mut x = c.get();
+                    x[0] += tau * within[2][2];
+                    x[1] += drawn[2][2];
+                    x[2] += pending[2][2] - state.pending[2][2];
+                    let size = (0..3).flat_map(|a| (0..3).map(move |b| (a, b))).map(|(a, b)| (tau * within[a][b]).abs().max(cov[a][b].abs())).fold(0.0, f64::max);
+                    let off = (0..3).flat_map(|a| (0..3).map(move |b| (a, b))).map(|(a, b)| (drawn[a][b] + pending[a][b] - state.pending[a][b] - tau * within[a][b]).abs()).fold(0.0, f64::max);
+                    if size > 0.0 {
+                        x[3] = x[3].max(off / size);
+                    }
+                    c.set(x);
+                });
+            }
+            pending_end = pending;
+            work += 600.0;
+        }
+        let (lambda, w) = if crate::noise::pending_on() {
+            crate::noise::factor_strict(&rate, scale, 4 * n + 13).map_err(|least| refuse(format!("the diffusion's rate is not positive semidefinite (least eigenvalue {least:.3e})")))?
+        } else {
+            factor(&rate, scale, 4 * n + 13)
+        };
+        work += w.0;
+        if crate::noise::NX_RECORD.load(std::sync::atomic::Ordering::Relaxed) {
+            crate::noise::NX_SUMS.with(|c| {
+                let mut x = c.get();
+                x[4] += tau * (0..3).map(|k| lambda[2][k] * lambda[2][k]).sum::<f64>();
+                x[5] += tau;
+                c.set(x);
+            });
+        }
+        let (dw, dz, _) = brownian.increment(t0, t0 + tau);
+        let (push, shift) = spreading(&reference, hm, tau, &through(&lambda, &dw), &through(&lambda, &dz));
+        let change: Vec3 = std::array::from_fn(|a| dk[a] + jump_kick[a] + tau * drift[a] + push[a]);
+        let k_mid: Vec3 = std::array::from_fn(|a| kh[a] + change[a]);
+        let r_mid: Vec3 = std::array::from_fn(|a| rh[a] - hm * shift[a]);
+        let (r1, k1, _) = reference.flow(&r_mid, &k_mid, half, hm);
+        let psi = to_psi(&x_a, 0.5);
+        let norm: f64 = psi.iter().map(|c| c.norm_sqr()).sum();
+        if !(norm > 0.0 && norm.is_finite()) || !r1.iter().chain(&k1).all(|x| x.is_finite()) {
+            return Err(refuse("the step's end is not a number".into()));
+        }
+        let sc = 1.0 / norm.sqrt();
+        let path = Path { reference, t0, tau, r0: state.r, kappa0: state.kappa, drive: change.map(|c| c / tau), factor: lambda, increment: dw, moment: dz, hbar_over_mass: hm };
+        *state = State { t: t0 + tau, r: r1, kappa: k1, psi: psi.iter().map(|c| c.scale(sc)).collect(), jumps: state.jumps, log_norm: law_a, cut: None, pending: pending_end };
+        work += 6.0 * COMPLEX * elements as f64 + 6.0 * ELEMENTARY + 60.0 + n as f64 * (ELEMENTARY + 2.0 * COMPLEX);
+        Ok(Stepped { deviation: deviation(&nodes, tau, kernel_err), unresolved: false, lost: None, readings, photons, fast_account, walked, hazard: start_hazard, jump_work, path: Some(path), work: Work(work) })
+    }
+}

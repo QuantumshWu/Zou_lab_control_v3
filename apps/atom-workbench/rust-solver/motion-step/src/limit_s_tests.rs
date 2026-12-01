@@ -16,9 +16,14 @@ fn limit_s_pair() {
     let name = std::env::var("LIMA_SCENE").unwrap_or_else(|_| "pgc3d".into());
     let tau = envf("LIMA_TAU", match name.as_str() { "tilt0" => 0.62, "tilt2" => 0.31, _ => 0.4741346189956611 });
     let ntraj = envf("LIMF_NTRAJ", 24.0) as u64;
-    let (mut model, g, _) = scene(&name, tau);
     let steps = envf("LIMA_STEPS", 200.0) as usize;
     let end = steps as f64 * tau;
+    // part 2: LIMS_X=1 the explicit model (LIMS_X_FILE, LIMS_X_KEEP; `explicit9`), its steps to the prototype with LIMF_X=1
+    let explicit = envf("LIMS_X", 0.0) > 0.0;
+    let (mut model, g) = if explicit { explicit9(tau, end) } else { let (m, g, _) = scene(&name, tau); (m, g) };
+    crate::noise::NX_RECORD.store(explicit, Relaxed);
+    let mut white = [0.0f64; 2];
+    let mut k2 = [[0.0f64; 3]; 2];
     let every = envf("LIMS_EVERY", 10.0) as usize;
     let stops: Vec<f64> = (1..=steps / every).map(|i| (i * every) as f64 * tau).collect();
     let same = envf("LIMS_SAME", 1e-6);
@@ -35,6 +40,7 @@ fn limit_s_pair() {
     for mode in 0..2 {
         crate::step::KERNEL_STEP.store(mode == 1, Relaxed);
         motion_model::limit_a_counters::NODE_STAGES_ON.store(stages && mode == 1, Relaxed);
+        crate::noise::NX_SUMS.with(|c| c.set([0.0; 6]));
         let t0 = std::time::Instant::now();
         let mut made = 0u64;
         let o: Vec<_> = (0..ntraj)
@@ -45,6 +51,15 @@ fn limit_s_pair() {
             })
             .collect();
         us[mode] = t0.elapsed().as_secs_f64() / made.max(1) as f64 * 1e6;
+        let x = crate::noise::NX_SUMS.with(|c| c.get());
+        white[mode] = x[4] / x[5].max(1e-300);
+        for out in &o {
+            if let Some(r) = out.readings.last() {
+                for a in 0..3 {
+                    k2[mode][a] += r.kappa[a] * r.kappa[a] / ntraj as f64;
+                }
+            }
+        }
         outs.push(o);
     }
     crate::step::KERNEL_STEP.store(false, Relaxed);
@@ -59,6 +74,9 @@ fn limit_s_pair() {
     let c = q[0].max(1) as f64;
     eprintln!("LIMS kernel calls {} per step {:.2}: nodes {:.1} rule points {:.1} pairs {:.1} kept {:.1} Filon {:.1}; calls' own time {:.1} us each (walk), {:.1} (reused)", q[0], q[0] as f64 / (steps as f64 * ntraj as f64), q[1] as f64 / c, q[2] as f64 / c, q[3] as f64 / c, q[4] as f64 / c, q[5] as f64 / c, q[26] as f64 / 1e3 / c, q[27] as f64 / 1e3 / q[8].max(1) as f64);
     eprintln!("LIMS scene {name} tau {tau} trajectories {ntraj} steps {steps} readings every {every}; us/step existing {:.2} prototype {:.2}; fallbacks {}", us[0], us[1], crate::step::FALLBACKS.with(|c| c.get()));
+    if explicit {
+        eprintln!("LIMS explicit: n {}; injected z second moment a us existing {:.4e} prototype {:.4e}; mean kappa^2 at the last reading (x, y, z) existing {:?} prototype {:?}", model.retained().states.len(), white[0], white[1], k2[0].map(|v| (v * 10.0).round() / 10.0), k2[1].map(|v| (v * 10.0).round() / 10.0));
+    }
     {
         use motion_model::limit_a_counters as lc;
         eprintln!("LIMS lean nodes laid {} laid again at more terms {} read again in full {}; lean terms (generator, jump) {} {}", lc::LEAN_LAID.with(|c| c.get()), lc::LEAN_MORE.with(|c| c.get()), lc::LEAN_AGAIN.with(|c| c.get()), lc::LEAN_J_READ[0].load(Relaxed), lc::LEAN_J_READ[1].load(Relaxed));
