@@ -86,5 +86,40 @@ impl Spreads {
     }
 }
 
+impl Spreads {
+    /// LIMIT-M4 (item 3, ZLC_M4NEED): the trajectories the looks need as the product's stop reads them (`motion-solve`
+    /// `looks::need_of`, the run's own interval at one look): N = max over the looks of t(ν_N)²·σ²/(ε² − A²), the
+    /// Student t at the two-sided tail of CONFIDENCE at ν_N = N/GROUP − 1 (fixed point), A by `a_of` (the product's A:
+    /// the selection's booked model error with its e_path). Infinite where a look's A leaves no room; one at least. The
+    /// step's share c² (the pilot's, unknown here) is not in it: the run's c may only raise N.
+    pub(crate) fn need_product(&self, looks: &[Look], a_of: &dyn Fn(&Look) -> f64) -> f64 {
+        let mut m: f64 = 0.0;
+        for l in looks {
+            let a = a_of(l);
+            let r2 = l.target * l.target - a * a;
+            if r2 <= 0.0 {
+                return f64::INFINITY;
+            }
+            if let Some(s) = self.sigma(l) {
+                m = m.max(s * s / r2);
+            }
+        }
+        let tail = motion_stats::normal_tail(CONFIDENCE).0;
+        let mut n = (CONFIDENCE * CONFIDENCE * m).max(1.0);
+        for _ in 0..30 {
+            let nu = (n / GROUP as f64 - 1.0).max(1.0);
+            let q = motion_stats::student_t_quantile(nu, 0.5 * tail);
+            n = (q * q * m).max(1.0);
+        }
+        n
+    }
+    /// LIMIT-M4 (item 3, diagnostics): per look σ and its own need t²σ²/(ε² − A²) at quantile `q` (none without σ).
+    pub(crate) fn look_need(&self, l: &Look, a: f64, q: f64) -> (Option<f64>, f64) {
+        let r2 = l.target * l.target - a * a;
+        let s = self.sigma(l);
+        (s, if r2 <= 0.0 { f64::INFINITY } else { s.map_or(0.0, |s| q * q * s * s / r2) })
+    }
+}
+
 #[cfg(test)]
 mod tests;

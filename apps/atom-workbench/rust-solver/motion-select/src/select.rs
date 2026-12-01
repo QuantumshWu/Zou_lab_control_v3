@@ -284,6 +284,52 @@ fn within_q(nu: f64) -> f64 {
 fn far_end(r: &Read) -> f64 {
     r.x.max(0.0) + within_q(r.nu) * r.se
 }
+/// LIMIT-M4: the near end W's lower end takes -- at W's quantile: the family's t(ν) under ZLC_M4NEED (the product's A
+/// is booked at it), CONFIDENCE before.
+fn near_end(r: &Read) -> f64 {
+    if crate::study::m4need() { (r.x - within_q(r.nu) * r.se).max(0.0) } else { r.least(CONFIDENCE) }
+}
+/// LIMIT-M4 (ZLC_M4NEAR): the near end the verdict does not exclude -- x less the family's Šidák quantile times SE
+/// (what `Read::family` reads for "beyond", over m looks capped as there): an undecided look may lie as low as this.
+fn family_near(r: &Read, m: usize) -> f64 {
+    let n_family = std::env::var("ZLC_FAMILY_N").ok().and_then(|v| v.parse::<usize>().ok()).map_or(m, |n| n.min(m)).max(1);
+    let t = motion_stats::student_t_quantile(r.nu, 0.5 * motion_stats::sidak(tail(), n_family));
+    (r.x - t * r.se).max(0.0)
+}
+/// LIMIT-M4 (ZLC_M4NEAR): W's lower end on that same supposition -- every look at the near end the verdict does not
+/// exclude (`family_near` on the verdict's own reads), the N as `work_of` takes it.
+fn work_near(spreads: &need::Spreads, looks: &[Look], reads: &[Read], errs: &[ModelErrors], per_trajectory: f64) -> f64 {
+    let m = reads.len();
+    let near: Vec<f64> = reads.iter().map(|r| family_near(r, m)).collect();
+    let at = |l: &Look| looks.iter().position(|x| std::ptr::eq(x, l)).map_or(0.0, |i| near[i]);
+    if crate::study::m4need() {
+        spreads.need_product(looks, &|l| at(l) + booked(errs, l).1) * per_trajectory
+    } else {
+        spreads.need(looks, &|l| at(l)) * per_trajectory
+    }
+}
+/// LIMIT-M4: the model error a look's entry books for the product (A, none where the entry is missing) and its e_path.
+fn booked(errs: &[ModelErrors], l: &Look) -> (Option<f64>, f64) {
+    errs.get(l.output).and_then(|m| m.entries.iter().find(|x| x.0 == l.quantity)).map_or((None, 0.0), |x| (Some(x.1), x.2))
+}
+/// LIMIT-M4 (item 3): the chosen candidate's N, the selection's own way and the product's, with the three looks that
+/// set the product's (printed at the choice; the measurement's reader).
+fn need_diag(spreads: &need::Spreads, looks: &[Look], errs: &[ModelErrors], times: &[f64]) {
+    let old = spreads.need(looks, &|l| l.read.most(CONFIDENCE));
+    let new = spreads.need_product(looks, &|l| { let (a, ep) = booked(errs, l); a.unwrap_or_else(|| far_end(&l.read)) + ep });
+    let mut per: Vec<(f64, String)> = looks
+        .iter()
+        .map(|l| {
+            let (a, ep) = booked(errs, l);
+            let aa = a.unwrap_or_else(|| far_end(&l.read)) + ep;
+            let (s, n2) = spreads.look_need(l, aa, CONFIDENCE);
+            let (_, n_old) = spreads.look_need(l, l.read.most(CONFIDENCE), CONFIDENCE);
+            (n2, format!("{:?}@{} t {:.1}: x {:.3e} se {:.2e} most(2) {:.3e} booked A {:.3e} e_path {:.2e} sigma {:.3e}: need(z=2) old {:.0} with booked A {:.0}", l.quantity, l.output, times.get(l.output).copied().unwrap_or(f64::NAN), l.read.x, l.read.se, l.read.most(CONFIDENCE), a.unwrap_or(f64::NAN), ep, s.unwrap_or(f64::NAN), n_old, n2))
+        })
+        .collect();
+    per.sort_by(|a, b| b.0.total_cmp(&a.0));
+    eprintln!("M4NEED chosen: N the selection's own {old:.1}, the product's way (booked A + e_path, t at nu_N) {new:.1}; top looks: {}", per.iter().take(3).map(|x| x.1.clone()).collect::<Vec<_>>().join(" | "));
+}
 /// LIMIT-G round 7: the paths the family's verdict needs to show every look within, on the same quantile it reads --
 /// per look not yet within, n' with max(x, 0) + t(ν')·SE·√(n/n') = target, ν' = (ν + 1)·n'/n − 1 (fixed point);
 /// none where a look's |x| alone reaches its target or the estimate is no number. The largest over the looks.
@@ -296,7 +342,10 @@ fn paths_for_family(n: usize, reads: &[Read], targets: &[f64]) -> Option<f64> {
         // LIMIT-M3 (A, ZLC_M3DECIDE): the paths that decide the look, either way -- a read past its target is decided
         // where its near end clears the target (room x - b), as one short of it where its far end does (b - x); not
         // "never" (U3 then booked a pending nominee at its far end on a read a few se past its target).
-        let room = if crate::study::m3decide() { (b - r.x.max(0.0)).abs() } else { b - r.x.max(0.0) };
+        // LIMIT-M4 (ZLC_M4NEAR): on the supposition the saving is priced on (W low: every look at its near end, the
+        // W's quantile), the paths that bring the look within there -- the cost and the saving of one comparison
+        // under one supposition (U1); a read on its target is no longer "infinitely many".
+        let room = if crate::study::m4near() { b - family_near(r, reads.len()) } else if crate::study::m3decide() { (b - r.x.max(0.0)).abs() } else { b - r.x.max(0.0) };
         if room <= 0.0 || !r.se.is_finite() {
             return None;
         }
@@ -385,7 +434,16 @@ pub(crate) fn of_model(accounts: &Accounts, atom: &Atom, m: usize, times: &[f64]
 
 /// A complete candidate's work W (spec §3): the trajectories its looks need (`need::Spreads::need`, real
 /// trajectories by the scout's per-trajectory spreads) times its work per trajectory over the run.
-fn work_of(spreads: &need::Spreads, looks: &[Look], per_trajectory: f64, low: bool) -> f64 {
+fn work_of(spreads: &need::Spreads, looks: &[Look], errs: &[ModelErrors], per_trajectory: f64, low: bool) -> f64 {
+    // LIMIT-M4 (item 3, ZLC_M4NEED): W with the product's N (U1): A the model error the product books (the entry's A
+    // with its e_path), its near end the look's near end at the same quantile with the same e_path; the quantile the
+    // product's interval reads (`need_product`).
+    if crate::study::m4need() {
+        return spreads.need_product(looks, &|l| {
+            let (a, ep) = booked(errs, l);
+            if low { near_end(&l.read) + ep } else { a.unwrap_or_else(|| far_end(&l.read)) + ep }
+        }) * per_trajectory;
+    }
     let q = CONFIDENCE;
     spreads.need(looks, &|l| if low { l.read.least(q) } else { l.read.most(q) }) * per_trajectory
 }
@@ -1328,9 +1386,9 @@ pub fn select(
                 if a.nodes_any {
                     // W's lower end as the verdict would stand with its node errors gone (what halving is for).
                     let less: Vec<Look> = a.looks.iter().map(|l| Look { read: Read { x: l.read.x - l.nodes, ..l.read }, ..*l }).collect();
-                    node_decided.push((c.p.states.len(), work_of(&spreads, &less, p_c * run_length, true) + if own { 0.0 } else { overhead(p_c, run_length, scouts) }));
+                    node_decided.push((c.p.states.len(), work_of(&spreads, &less, &a.errs, p_c * run_length, true) + if own { 0.0 } else { overhead(p_c, run_length, scouts) }));
                 }
-                let w_c = work_of(&spreads, &a.looks, p_c * run_length, false) + if own { 0.0 } else { overhead(p_c, run_length, scouts) };
+                let w_c = work_of(&spreads, &a.looks, &a.errs, p_c * run_length, false) + if own { 0.0 } else { overhead(p_c, run_length, scouts) };
                 eprintln!("TOTAL candidate {} states judged {:?}; walk {:.4e}; W {:.4e}", c.p.states.len(), a.verdict, a.path_work, w_c);
                 record.push((c.clone(), a.verdict, Work(if a.verdict == Judgement::Complete { w_c } else { 0.0 })));
                 match a.verdict {
@@ -1403,7 +1461,7 @@ pub fn select(
                 let (reads, targets) = if crate::study::y4("same") { (a.reads.clone(), a.looks.iter().map(|l| l.target).collect()) } else { reads_of(&a.looks, Some(&e_path_of(&a.errs, &a.looks))) };
                 // The round is walked again on every path, the old ones too (the walks are not kept across a doubling).
                 let extra = |n_pass: f64| per_path * n_pass.max(n as f64) + (n_pass.ceil() as usize).saturating_sub(have) as f64 * per_us_t;
-                let low = work_of(&spreads, &a.looks, p_c * run_length, true) + overhead(p_c, run_length, scouts);
+                let low = if crate::study::m4near() { work_near(&spreads, &a.looks, &reads, &a.errs, p_c * run_length) } else { work_of(&spreads, &a.looks, &a.errs, p_c * run_length, true) } + overhead(p_c, run_length, scouts);
                 let saving = (w_best - low).max(0.0);
                 let np = paths_for_family(n, &reads, &targets);
                 let more = if std::env::var("ZLC_NODOUBLE").is_ok() { None } else { np.and_then(|x| next_paths(n, x, &extra, saving)) };
@@ -1420,7 +1478,7 @@ pub fn select(
                 booked.push((nominations[k].p.clone(), np));
                 let upper: Vec<Read> = reads.iter().map(|r| Read { x: far_end(r), se: 0.0, ..*r }).collect();
                 if judge(&a.errs, &upper, &targets) == Judgement::Complete {
-                    let w_c = work_of(&spreads, &a.looks, p_c * run_length, false) + overhead(p_c, run_length, scouts);
+                    let w_c = work_of(&spreads, &a.looks, &a.errs, p_c * run_length, false) + overhead(p_c, run_length, scouts);
                     if w_c < best.as_ref().map_or(f64::INFINITY, |b| b.2) {
                         let mut a = a;
                         for (l, u) in a.looks.iter_mut().zip(&upper) {
@@ -1438,6 +1496,9 @@ pub fn select(
             ensure_ref!();
             let spent = work.0;
             let w_chosen = best.as_ref().map_or(w_ref, |b| b.2);
+            if let Some(b) = best.as_ref().filter(|_| crate::study::m4need() || std::env::var("ZLC_M4NEEDDIAG").is_ok()) {
+                need_diag(&spreads, &b.1.looks, &b.1.errs, &times);
+            }
             eprintln!("TOTAL chosen {} states: W {:.4e}; the selection's counted work so far {:.4e}; the reference's W {:.4e}; selection + W {:.4e} against the reference's {:.4e}: {}", best.as_ref().map_or(top_states, |b| nominations[b.0].p.states.len()), w_chosen, spent, w_ref, spent + w_chosen, w_ref, if spent + w_chosen < w_ref { "worth it" } else { "not worth it" });
             eprintln!("TOTAL prices {:?}", prices.iter().map(|(s, p, se)| format!("{s}:{p:.3e}+-{:.1}%", 100.0 * se / p)).collect::<Vec<_>>());
             crate::study::print_cpu("chosen");
@@ -1505,7 +1566,7 @@ pub fn select(
                     // The 32-state W: its trajectories at no model error (the looks' need₀) times its work per
                     // trajectory (the old code took one trajectory's work for W, so that the saving read nought).
                     let top_w = per_us_t * ref_walk.work().0 / g_work * spreads.need(&a.looks, &|_| 0.0);
-                    let saving = (top_w - work_of(&spreads, &a.looks, a.per_trajectory, true)).max(0.0);
+                    let saving = (top_w - work_of(&spreads, &a.looks, &a.errs, a.per_trajectory, true)).max(0.0);
                     let np = paths_for_family(n, &reads, &targets);
                     let more = if std::env::var("ZLC_NODOUBLE").is_ok() { None } else { np.and_then(|x| next_paths(n, x, &extra, saving)) };
                     motion_core::trace::line("select", || format!("nominee {k} undecided at {n} paths: the family needs {:?} paths, extra work {:.3e} against saving {:.3e}: {}", np.map(|x| (x * 10.0).round() / 10.0), np.map_or(f64::NAN, |x| extra(x)), saving, if more.is_some() { "doubled" } else { "booked at its far end" }));
@@ -1570,7 +1631,7 @@ pub fn select(
                 };
                 // The saving against the 32-state W (none complete found yet).
                 let top_w = per_us_t * ref_walk.work().0 / g_work;
-                let saving = (top_w - work_of(&spreads, &a.looks, a.per_trajectory, true)).max(0.0);
+                let saving = (top_w - work_of(&spreads, &a.looks, &a.errs, a.per_trajectory, true)).max(0.0);
                 if let Some(more) = paths_needed(n, l.read.x, 0.0, l.read.se, q, l.target, &extra, saving) {
                     n = more;
                     continue;
@@ -1644,7 +1705,7 @@ pub fn select(
             let own = nominations[k].p == scouted.p;
             match per_us {
                 Ok(per_us) => {
-                    let w = work_of(&spreads, &a.looks, per_us * run_length, false)
+                    let w = work_of(&spreads, &a.looks, &a.errs, per_us * run_length, false)
                         + if own { 0.0 } else { overhead(per_us, run_length, scouted.runs.len()) };
                     if let Some(r) = record.iter_mut().find(|r| r.0 == nominations[k]) {
                         r.2 = Work(w);
@@ -1721,7 +1782,7 @@ pub fn select(
                     match priced_b {
                         Ok((w_us, w)) => {
                             work += w;
-                            wb = work_of(&spreads, &b.looks, w_us * run_length, false) + overhead(w_us, run_length, scouts);
+                            wb = work_of(&spreads, &b.looks, &b.errs, w_us * run_length, false) + overhead(w_us, run_length, scouts);
                         }
                         Err(reason) => {
                             b.verdict = Judgement::Incomplete;
@@ -1886,7 +1947,17 @@ fn probe_spacing(scouted: &Scouted, reference: &Model, pilot: &Model, walks: &dy
     let one = strata::stretch(&scouted.runs, pilot, walks, longest.walk, 0.0, span)?.ok_or("the probe's walk holds no reading")?;
     let window = (0.0, span);
     motion_core::trace::line("select", || format!("probe on walk {} over [0, {span:.2}] µs", longest.walk));
-    let probe = crate::paths::Paths { set: crate::paths::PathSet { paths: vec![one] }, spacing: paths.spacing, length: span, windows: vec![window], window_ids: vec![0], run: paths.run, late: None, substeps: 1, step: paths.step, memory: 0.0 };
+    // LIMIT-M4 (ZLC_M4PROBEWIN): the verdict's own windows on [0, span] (the start segment's grid, cut at span).
+    let (pw, pids): (Vec<(f64, f64)>, Vec<u64>) = if crate::study::m4probewin() {
+        paths.windows.iter().zip(&paths.window_ids).filter(|(w, id)| *id >> 32 == 0 && w.0 < span).map(|(w, id)| ((w.0, w.1.min(span)), *id)).unzip()
+    } else {
+        (vec![window], vec![0])
+    };
+    let (pw, pids) = if pw.is_empty() { (vec![window], vec![0]) } else { (pw, pids) };
+    if crate::study::m4probewin() {
+        motion_core::trace::line("select", || format!("probe windows {}", pw.iter().map(|w| format!("[{:.2}, {:.2}]", w.0, w.1)).collect::<Vec<_>>().join(" ")));
+    }
+    let probe = crate::paths::Paths { set: crate::paths::PathSet { paths: vec![one] }, spacing: paths.spacing, length: span, windows: pw, window_ids: pids, run: paths.run, late: None, substeps: 1, step: paths.step, memory: 0.0 };
     let mut h = step;
     while 2.0 * h * 8.0 <= span {
         h *= 2.0;
@@ -1918,11 +1989,93 @@ fn probe_spacing(scouted: &Scouted, reference: &Model, pilot: &Model, walks: &dy
         };
         let begun = std::time::Instant::now();
         crate::study::begin();
+        // LIMIT-M4 (item 2, ZLC_M4PORDER): the second order's would-be count on this level's first-order nodes.
+        let porder = crate::study::m4porder() && crate::study::m3order() && !crate::study::noorders() && !crate::selk::scanp::ord2();
+        if porder {
+            let _ = crate::selk::kernel::ord2_would_take();
+        }
         let (e, w) = paths::probe(&at, reference, pilot, k)?;
         work += w;
         levels.push((h, e));
         crate::study::yt(&format!("probe level h {h:.4}"));
-                let level = |then: &str| {
+        // LIMIT-G round 6 (ZLC_PROBE_TOP): the margin the verdict will leave, read on the probe's walk -- the
+        // nominations of the probe's own accounts walked on it in their order, the first whose model difference
+        // with its node error lies within the targets (the predicted complete); where its node error booked
+        // turns it past them, the node error decides and h is halved here (the registered rule: a node error booked
+        // may not decide the verdict; EARLYHALVE stays the check on the full walks).
+        let top_halves = |at: &crate::paths::Paths, e: paths::ProbeErrors, work: &mut Work| -> Result<bool, String> {
+            let mut halve = false;
+            crate::study::yt("probe top begin");
+            match crate::paths::run(&at, &[reference, pilot]) {
+                Ok((acc, w)) => {
+                    *work += w;
+                    let noms: Vec<Candidate> = nominate(&acc, atom).into_iter().filter(|c| scouted.p.states.iter().all(|x| c.p.states.contains(x))).collect();
+                    for c in &noms {
+                        // G itself first (its probe at h is this level's own, `e`).
+                        let ec = if c.p == scouted.p {
+                            e
+                        } else {
+                            let model = { let _gm = motion_core::kt::enter(motion_core::kt::MODEL); build(&c.p)? };
+                            let (ec, w) = paths::probe(&at, reference, &model, k)?;
+                            *work += w;
+                            ec
+                        };
+                        let (er, et) = (ec.nodes[0] + ec.steps[0], ec.nodes[1] + ec.steps[1]);
+                        let rows_only = std::env::var("ZLC_Y3PROBE").as_deref() == Ok("rows") || crate::study::y4("probe");
+                        let complete = ec.diff[0] <= motion_core::units::POPULATION_TARGET && (rows_only || ec.diff[1] <= motion_core::units::TEMPERATURE_TARGET);
+                        motion_core::trace::line("select", || format!("probe top: h {h:.4} nominee {} states: difference {:.3e} / {:.3e}, node error {er:.3e} / {et:.3e}{}", c.p.states.len(), ec.diff[0], ec.diff[1], if complete { " -- the predicted complete" } else { "" }));
+                        if complete {
+                            // Complete without its node error; with it booked, not: the node error decides.
+                            halve = ec.diff[0] + er > motion_core::units::POPULATION_TARGET || (!rows_only && ec.diff[1] + et > motion_core::units::TEMPERATURE_TARGET);
+                            break;
+                        }
+                    }
+                }
+                Err(e) => motion_core::trace::line("select", || format!("probe top: no accounts ({e})")),
+            }
+            crate::study::yt("probe top end");
+            Ok(halve)
+        };
+        let coarser = levels.iter().rev().skip(1).find(|l| l.0 > h).map(|l| l.1);
+        YTAKE_HERE.store(std::env::var("ZLC_YTAKE").ok().and_then(|v| v.parse::<f64>().ok()).is_some_and(|x| h <= x * (1.0 + 1e-9)), std::sync::atomic::Ordering::Relaxed);
+        let decide = |e: paths::ProbeErrors, work: &mut Work| -> Result<ProbeNext, String> {
+            let next = probe_next(e, sub, h <= finest, sub >= most_substeps, coarser, (rows, motion));
+            Ok(if matches!(next, ProbeNext::Take(_)) && std::env::var("ZLC_PROBE_TOP").is_ok() && h > finest && top_halves(&at, e, work)? {
+                ProbeNext::Halve("h halved: the node error would decide the predicted complete nominee's verdict")
+            } else {
+                next
+            })
+        };
+        let mut next = decide(e, &mut work)?;
+        let mut e = e;
+        // LIMIT-M4 (item 2, ZLC_M4PORDER): the probe reads the cell's order as the verdict does (U1) -- where this
+        // level would halve h on a first-order cell with the orders solved and one sub-step, the same h with the second
+        // order is the other way out; its work this level's walks plus the second order's would-be count on their
+        // nodes, against halving's, twice this level's (U3: the cheaper; the probe's own re-read is the price of
+        // looking). Taken where the second order passes here; else back to the first order and halved.
+        if let ProbeNext::Halve(why) = next {
+            if porder && h > finest && sub == 1 {
+                let would = crate::selk::kernel::ord2_would_take() * motion_core::COMPLEX;
+                let (halving, up) = (2.0 * w.0, w.0 + would);
+                if up < halving {
+                    crate::study::ORD2_UP.store(true, std::sync::atomic::Ordering::Relaxed);
+                    let (e2, w2) = paths::probe(&at, reference, pilot, k)?;
+                    work += w2;
+                    let n2 = decide(e2, &mut work)?;
+                    let took = matches!(n2, ProbeNext::Take(_));
+                    motion_core::trace::line("select", || format!("probe order at h {h:.4}: first order {why} (e_nodes {:.3e}); halving's work {halving:.4e}, the second order's {up:.4e} (would-be {would:.4e}); second order e_nodes {:.3e} / {:.3e}: {}", e.nodes[0], e2.nodes[0], e2.nodes[1], if took { "taken" } else { "not taken, halved" }));
+                    if took {
+                        levels.pop();
+                        levels.push((h, e2));
+                        e = e2;
+                        next = ProbeNext::Take("taken with the second order (cheaper than halving)");
+                    } else {
+                        crate::study::ORD2_UP.store(false, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+        let level = |then: &str| {
             let nodes = at.set.paths.first().map_or(0, |p| p.nodes.len());
             motion_core::trace::line("select", || {
                 format!(
@@ -1931,53 +2084,13 @@ fn probe_spacing(scouted: &Scouted, reference: &Model, pilot: &Model, walks: &dy
                 )
             })
         };
-        let coarser = levels.iter().rev().skip(1).find(|l| l.0 > h).map(|l| l.1);
-        YTAKE_HERE.store(std::env::var("ZLC_YTAKE").ok().and_then(|v| v.parse::<f64>().ok()).is_some_and(|x| h <= x * (1.0 + 1e-9)), std::sync::atomic::Ordering::Relaxed);
-        match probe_next(e, sub, h <= finest, sub >= most_substeps, coarser, (rows, motion)) {
+        match next {
             ProbeNext::Halve(why) => level(why),
             ProbeNext::Double => {
                 level("sub-steps doubled");
                 sub *= 2;
                 continue;
             }
-            ProbeNext::Take(why) if std::env::var("ZLC_PROBE_TOP").is_ok() && h > finest && {
-                // LIMIT-G round 6 (ZLC_PROBE_TOP): the margin the verdict will leave, read on the probe's walk -- the
-                // nominations of the probe's own accounts walked on it in their order, the first whose model difference
-                // with its node error lies within the targets (the predicted complete); where its node error booked
-                // turns it past them, the node error decides and h is halved here (the registered rule: a node error booked
-                // may not decide the verdict; EARLYHALVE stays the check on the full walks).
-                let mut halve = false;
-                crate::study::yt("probe top begin");
-                match crate::paths::run(&at, &[reference, pilot]) {
-                    Ok((acc, w)) => {
-                        work += w;
-                        let noms: Vec<Candidate> = nominate(&acc, atom).into_iter().filter(|c| scouted.p.states.iter().all(|x| c.p.states.contains(x))).collect();
-                        for c in &noms {
-                            // G itself first (its probe at h is this level's own, `e`).
-                            let ec = if c.p == scouted.p {
-                                e
-                            } else {
-                                let model = { let _gm = motion_core::kt::enter(motion_core::kt::MODEL); build(&c.p)? };
-                                let (ec, w) = paths::probe(&at, reference, &model, k)?;
-                                work += w;
-                                ec
-                            };
-                            let (er, et) = (ec.nodes[0] + ec.steps[0], ec.nodes[1] + ec.steps[1]);
-                            let rows_only = std::env::var("ZLC_Y3PROBE").as_deref() == Ok("rows") || crate::study::y4("probe");
-                            let complete = ec.diff[0] <= motion_core::units::POPULATION_TARGET && (rows_only || ec.diff[1] <= motion_core::units::TEMPERATURE_TARGET);
-                            motion_core::trace::line("select", || format!("probe top: h {h:.4} nominee {} states: difference {:.3e} / {:.3e}, node error {er:.3e} / {et:.3e}{}", c.p.states.len(), ec.diff[0], ec.diff[1], if complete { " -- the predicted complete" } else { "" }));
-                            if complete {
-                                // Complete without its node error; with it booked, not: the node error decides.
-                                halve = ec.diff[0] + er > motion_core::units::POPULATION_TARGET || (!rows_only && ec.diff[1] + et > motion_core::units::TEMPERATURE_TARGET);
-                                break;
-                            }
-                        }
-                    }
-                    Err(e) => motion_core::trace::line("select", || format!("probe top: no accounts ({e})")),
-                }
-                crate::study::yt("probe top end");
-                halve
-            } => level("h halved: the node error would decide the predicted complete nominee's verdict"),
             ProbeNext::Take(why) => {
                 level(why);
                 if let Some((_, e)) = levels.last() {

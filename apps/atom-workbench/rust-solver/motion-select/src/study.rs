@@ -152,6 +152,36 @@ pub(crate) fn kano2() -> bool {
 /// (`ORD2_UP`) where its work (the round's walk plus the second order's would-be count) is less than halving's and less
 /// than the most it saves (U3); default first order.
 /// LIMIT-M3 (A, ZLC_M3DECIDE): the doubling's path estimate to decide a pending look either way (`paths_for_family`).
+/// LIMIT-M4 (ZLC_M4NEAR): a pending look's doubling estimated on the supposition the saving is priced on -- the look at
+/// its near end (`Read::least` at the W's quantile, the W low the saving takes): the paths that bring it within there.
+pub(crate) fn m4near() -> bool {
+    static C: OnceLock<bool> = OnceLock::new();
+    flag("ZLC_M4NEAR", &C)
+}
+/// LIMIT-M4 (ZLC_M4PROBEWIN): the probe reads the verdict's windows on its span (the start segment's grid) and books a
+/// window its 2h variant holds no read of as the verdict does (whole, `Y4=edge`), not one window over the span.
+pub(crate) fn m4probewin() -> bool {
+    static C: OnceLock<bool> = OnceLock::new();
+    flag("ZLC_M4PROBEWIN", &C)
+}
+/// LIMIT-M4 (item 2, ZLC_M4PORDER): the probe sets the cell's order with the spacing -- where a level would halve on
+/// a first-order cell, the second order at the same h where it costs less than halving and passes (`probe_spacing`).
+pub(crate) fn m4porder() -> bool {
+    static C: OnceLock<bool> = OnceLock::new();
+    flag("ZLC_M4PORDER", &C)
+}
+/// LIMIT-M4 (item 3, ZLC_M4NEED): the selection's W with the product's N -- the A it books with its e_path, the
+/// quantile the product's interval reads (`work_of`, `need::Spreads::need_product`).
+pub(crate) fn m4need() -> bool {
+    static C: OnceLock<bool> = OnceLock::new();
+    flag("ZLC_M4NEED", &C)
+}
+/// LIMIT-M4 (item 4, ZLC_M4SOLVEERR): the product's site books a 𝒮 solve's error only where its solution enters the
+/// reading (`paths::site::slow`).
+pub(crate) fn m4solveerr() -> bool {
+    static C: OnceLock<bool> = OnceLock::new();
+    flag("ZLC_M4SOLVEERR", &C)
+}
 pub(crate) fn m3decide() -> bool {
     static C: OnceLock<bool> = OnceLock::new();
     flag("ZLC_M3DECIDE", &C)

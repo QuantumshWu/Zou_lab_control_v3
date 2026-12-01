@@ -682,13 +682,20 @@ fn slow(sector: &Sector, op: DerivOp, op2: Option<DerivOp>, p: &[usize], dual_wa
     // F8: the five solves (spec §9.3), their sep readings kept for F9.
     let mut seps: Vec<Option<f64>> = Vec::new();
     let mut solve_error: f64 = 0.0;
-    let mut solve = |fold: &Fold, rhs: &Mat, scale: f64, work: &mut Work| -> Option<riccati::Solved> {
+    // LIMIT-M4 (item 4, ZLC_M4SOLVEERR): a solve's error is booked where its solution enters the reading -- Ẋ and X¹
+    // always (the first-order cell), Ẍ where the cell is second order (Λ̃₂, ½δ²Ẍ) or V carries Z² (Ẋ¹'s right-hand
+    // side), Ẋ¹ and Z² where V carries Z²; before, all five whatever the format.
+    let m4 = crate::study::m4solveerr();
+    let (book_xdd, book_z2) = (!m4 || !crate::study::kano2() || !crate::study::m2noz2(), !m4 || !crate::study::m2noz2());
+    let mut solve = |fold: &Fold, rhs: &Mat, scale: f64, work: &mut Work, book: bool| -> Option<riccati::Solved> {
         let __t = crate::study::T::new();
         let (solved, w) = riccati::solve_s(fold, rhs, scale).ok()?;
         *work += w;
         __t.add("F8 solve_s (x5)", w.0);
         seps.push(solved.sep);
-        solve_error = solve_error.max(solved.err);
+        if book {
+            solve_error = solve_error.max(solved.err);
+        }
         Some(solved)
     };
     let x = &fold.x;
@@ -707,14 +714,14 @@ fn slow(sector: &Sector, op: DerivOp, op2: Option<DerivOp>, p: &[usize], dual_wa
     };
     drop(l1_q);
     mark!("F8 L1 apply");
-    let Some(xd) = solve(&fold, &combine(-1.0, &ric, 0.0, &ric), scale, &mut work) else { return (Made::Unseparated, Some((op, op2)), work) };
+    let Some(xd) = solve(&fold, &combine(-1.0, &ric, 0.0, &ric), scale, &mut work, true) else { return (Made::Unseparated, Some((op, op2)), work) };
     drop(ric);
     let (x_dot, r_xd) = (xd.y, xd.r_s);
     mark!("F8 X-dot");
     let (x1, r_x1) = if crate::study::nox1() {
         (Mat::zeros(x_dot.rows, x_dot.cols), Mat::zeros(s, s))
     } else {
-        let Some(x1s) = solve(&fold, &x_dot, frobenius(&x_dot), &mut work) else { return (Made::Unseparated, Some((op, op2)), work) };
+        let Some(x1s) = solve(&fold, &x_dot, frobenius(&x_dot), &mut work, true) else { return (Made::Unseparated, Some((op, op2)), work) };
         (x1s.y, x1s.r_s)
     };
     mark!("F8 X1");
@@ -755,7 +762,7 @@ fn slow(sector: &Sector, op: DerivOp, op2: Option<DerivOp>, p: &[usize], dual_wa
         let scale = frobenius(&ric2) + 2.0 * frobenius(&inner) + 2.0 * frobenius(&xr);
         (rhs, scale)
     };
-    let Some(xdd) = solve(&fold, &rhs, scale, &mut work) else { return (Made::Unseparated, None, work) };
+    let Some(xdd) = solve(&fold, &rhs, scale, &mut work, book_xdd) else { return (Made::Unseparated, None, work) };
     drop(rhs);
     let (x_ddot, r_xdd) = (xdd.y, xdd.r_s);
     mark!("F8 X-ddot");
@@ -784,7 +791,7 @@ fn slow(sector: &Sector, op: DerivOp, op2: Option<DerivOp>, p: &[usize], dual_wa
     let rhs1 = combine(1.0, &x_ddot, -1.0, &s_dot);
     let scale1 = frobenius(&x_ddot) + frobenius(&s_dot);
     drop(s_dot);
-    let Some(x1d) = solve(&fold, &rhs1, scale1, &mut work) else { return (Made::Unseparated, None, work) };
+    let Some(x1d) = solve(&fold, &rhs1, scale1, &mut work, book_z2) else { return (Made::Unseparated, None, work) };
     drop(rhs1);
     // Z² = solve(Ẋ¹ + X¹·R_X¹), Λ_Z² = Λ_lag + R_Z².
     let (xrx, w) = Mat::mul(&x1, &r_x1);
@@ -792,7 +799,7 @@ fn slow(sector: &Sector, op: DerivOp, op2: Option<DerivOp>, p: &[usize], dual_wa
     let rhs2 = sum(&x1d.y, &xrx);
     let scale2 = frobenius(&x1d.y) + frobenius(&xrx);
     drop((x1d, xrx));
-    let Some(z2s) = solve(&fold, &rhs2, scale2, &mut work) else { return (Made::Unseparated, None, work) };
+    let Some(z2s) = solve(&fold, &rhs2, scale2, &mut work, book_z2) else { return (Made::Unseparated, None, work) };
     drop(rhs2);
     let (z2, r_z2) = (z2s.y, z2s.r_s);
     let lambda_z2 = sum(&lambda_lag, &r_z2);

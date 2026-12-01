@@ -328,6 +328,15 @@ pub(crate) fn probe(paths: &Paths, reference: &Model, pilot: &Model, k: usize) -
             let mx = |v: &Option<Vec<f64>>| v.as_ref().map(|v| v.iter().fold(0.0f64, |m, x| m.max(x.abs())));
             eprintln!("DIAGPROBEA window {wi}: max|A| V {:?} V2 {:?} V4 {:?} VF {:?}; ref rows V {:?}; reads ref V {} cand V {}", mx(&diff(0)), mx(&diff(1)), mx(&diff(2)), mx(&diff(3)), rows(&r, 0).map(|v| v.iter().take(8).map(|x| format!("{x:.4}")).collect::<Vec<_>>()), r.rows.len(), c.rows.len());
         }
+        // LIMIT-M4 (ZLC_M4PROBEWIN): a window the 2h variant holds no read of is booked as the verdict books it
+        // (`Y4=edge`): its node error not measured, the read itself whole.
+        if crate::study::m4probewin() && crate::study::y4("edge") && diff(1).is_none() {
+            if let Some(a) = diff(0) {
+                let whole = a.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+                e.diff[0] = e.diff[0].max(whole);
+                e.nodes[0] = e.nodes[0].max(whole);
+            }
+        }
         if let (Some(a), Some(b)) = (diff(0), diff(1)) {
             e.diff[0] = e.diff[0].max(a.iter().fold(0.0f64, |m, x| m.max(x.abs())));
             let nodes = match diff(2) {
