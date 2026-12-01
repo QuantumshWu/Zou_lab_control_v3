@@ -93,6 +93,15 @@ fn limit_s_pair() {
             eprintln!("LIMS4 explicit kernel runs {}: mean points {:.1} pairs {:.1} kept {:.1} Filon {:.1}; walk's largest |Omega_1|_F a gap mean {:.3e} max {:.3e}", x[0], x[1] / x[0], x[2] / x[0], x[3] / x[0], x[4] / x[0], x[5] / x[0], x[6]);
         }
     }
+    {
+        let x = crate::step::GX_SUMS.with(|c| c.get());
+        if x[0] > 0.0 {
+            let ns = crate::step::kt16_ns();
+            let tot: u64 = ns.iter().take(7).sum();
+            eprintln!("LIMS6 GX whole runs {}: Taylor terms a gap {:.2}, gaps a run {:.1}, x2 ops a run {:.3e}, walk_err mean {:.2e}; runs to s* {} mean points {:.1}; small x2 entries a run {:.1}; sections (us a whole run) {}", x[0], x[1] / x[2].max(1.0), x[2] / x[0], x[3] / x[0], x[4] / x[0], x[5], x[6] / x[5].max(1.0), x[7] / x[0], crate::limit_f16::SECTIONS16.iter().zip(ns.iter()).map(|(n, v)| format!("{n} {:.1}", *v as f64 / 1e3 / x[0])).collect::<Vec<_>>().join(", "));
+            let _ = tot;
+        }
+    }
     eprintln!("LIMS4 jumps {} missing the law by > 1e-6: {}, largest miss {:.2e}", crate::step::JUMP_MISS[0].load(Relaxed), crate::step::JUMP_MISS[1].load(Relaxed), f64::from_bits(crate::step::JUMP_MISS[2].load(Relaxed)));
     if explicit {
         eprintln!("LIMS explicit: n {}; injected z second moment a us existing {:.4e} prototype {:.4e}; mean kappa^2 at the last reading (x, y, z) existing {:?} prototype {:?}", model.retained().states.len(), white[0], white[1], k2[0].map(|v| (v * 10.0).round() / 10.0), k2[1].map(|v| (v * 10.0).round() / 10.0));
@@ -702,6 +711,9 @@ fn limit_s_check() {
     let most = envf("LIMS_REPLAY_N", 1e9) as usize;
     let nref = envf("LIMS_NREF", 40000.0);
     crate::limit_f16::M2X.store(envf("LIMS_M2X", 0.0) > 0.0, Relaxed);
+    crate::limit_f16::X2THR.store(envf("LIMS_X2THR", 0.0) > 0.0, Relaxed);
+    crate::limit_f16::FEST.store(envf("LIMS_FEST", 0.0) > 0.0, Relaxed);
+    crate::limit_f16::FEST_BOOK_ONLY.store(envf("LIMS_FEST", 0.0) == 2.0, Relaxed);
     for path in files.iter().take(most) {
         let own = crate::step::OwnedIn::read(path.to_str().unwrap());
         let m = own.meta.clone();
@@ -730,6 +742,10 @@ fn limit_s_check() {
         let sx: f64 = x_ref.iter().map(|b| b.norm_sqr()).sum();
         let truth = (d / sx).sqrt().max((k.law - ln_ref).abs() / 2.0);
         let booked = k.booked.max(inp.tol) + k.walk_err;
+        if envf("LIMS_CK_LOWER", 0.0) > 0.0 {
+            // LIMIT_S part 6: the walk's next-term estimate beside the embedded pair
+            eprintln!("LIMS6L {} walk_err {:.3e} walk_lower {:.3e} booked {:.3e} filon_est {:.3e} retry {} kmicro {:.1} points {}", path.file_name().unwrap().to_string_lossy(), k.walk_err, k.walk_lower, k.booked.max(inp.tol), k.filon_est, k.filon_retry, k.filon_kmicro, k.points);
+        }
         let kn = kick.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-300);
         let kerr = (0..3).map(|i| (k.kick[i] - kick[i]).powi(2)).sum::<f64>().sqrt() / kn;
         let kap = inp.grads.len();
@@ -782,5 +798,95 @@ fn limit_s_check() {
             let im: Vec<String> = k.lam.iter().map(|l| format!("{:.1}", l.im)).collect();
             eprintln!("LIMS5P {} worst pairs (a, b, dkick/|k|, Filon, Re(la-lb), |dS|/|S|): {}; Im lambda [{}]", path.file_name().unwrap().to_string_lossy(), rows.iter().take(4).map(|r| format!("({}, {}, {:.1e}, {}, {:.1}, {:.1e})", r.0, r.1, r.2, if r.3 { "F" } else { "-" }, r.4, r.5)).collect::<Vec<_>>().join(" "), im.join(" "));
         }
+    }
+}
+
+/// LIMIT_S part 6: the G step's pieces sampled (`LIMS_JSAMPLE`, files g*.txt written by `step::gsample`) against RK4 on
+/// the same generator over the same piece [0, end]: what the step took (x(end), ln N(end), the kick over [0, end], as
+/// written in the file's meta) against RK4's (`LIMS_NREF` steps a τ, default 40000; `LIMS_NREF2=1` RK4 at twice that
+/// as its own convergence). One line a piece (`LIMS6G`): start (0 the step's, else after a jump), branch (0 closed, 1
+/// kernel, 2 remainder), jumped, truth = max(|x − x_RK4|/|x_RK4|, |Δ ln N|/2), booked (a unit time, as the step
+/// books), the kick's relative error.
+#[test]
+#[ignore = "limit study S: run by name"]
+fn limit_s_gcheck() {
+    let dir = std::env::var("LIMS_REPLAY").expect("LIMS_REPLAY=<dir>");
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.file_name().is_some_and(|x| x.to_string_lossy().starts_with('g'))).collect();
+    files.sort();
+    let most = envf("LIMS_REPLAY_N", 1e9) as usize;
+    let nref = envf("LIMS_NREF", 40000.0);
+    let twice = envf("LIMS_NREF2", 0.0) > 0.0;
+    for path in files.iter().take(most) {
+        let own = crate::step::OwnedIn::read(path.to_str().unwrap());
+        let m = own.meta.clone();
+        let n = own.n;
+        let mut inp = own.input();
+        let end = m[2];
+        inp.tau = end;
+        // the kernel's centres out (RK4 in the kernel's frame: x̃ = x·e^{ics}), as limit_s_check
+        let centre: Vec<f64> = (0..n).map(|p| m[12 + 2 * n + p]).collect();
+        let per = (nref * end / m[1]).max(2000.0);
+        let (kick, x_ref, ln_ref, _) = rk4_kick(&inp, &centre, per);
+        let xs: Vec<motion_core::C64> = (0..n).map(|p| motion_core::C64::new(m[12 + 2 * p], m[13 + 2 * p]) * motion_core::C64::cis(centre[p] * end)).collect();
+        let d: f64 = xs.iter().zip(&x_ref).map(|(a, b)| (*a - *b).norm_sqr()).sum();
+        let sx: f64 = x_ref.iter().map(|b| b.norm_sqr()).sum();
+        let tx = (d / sx).sqrt();
+        let dl = m[4] - ln_ref;
+        let truth = tx.max(dl.abs() / 2.0);
+        let kn = kick.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-300);
+        let kerr = (0..3).map(|i| (m[5 + i] - kick[i]).powi(2)).sum::<f64>().sqrt() / kn;
+        let mut selfd = f64::NAN;
+        if twice {
+            let (k2, x2, _, _) = rk4_kick(&inp, &centre, 2.0 * per);
+            let dx: f64 = x2.iter().zip(&x_ref).map(|(a, b)| (*a - *b).norm_sqr()).sum::<f64>().sqrt() / sx.sqrt();
+            let dk = (0..3).map(|i| (k2[i] - kick[i]).powi(2)).sum::<f64>().sqrt() / kn;
+            selfd = dx.max(dk);
+        }
+        let booked = m[3];
+        if envf("LIMS_RERUN", 0.0) > 0.0 {
+            // the explicit kernel on the same piece (GX's kernel; for the G branches the kernel GX would put there), its
+            // walk's two estimates: the embedded pair (walk_err, booked) and the next term (walk_lower)
+            crate::limit_f16::WALK_CTL.store(true, Relaxed);
+            crate::limit_f16::AMP_BOUND.store(true, Relaxed);
+            crate::limit_f16::M2X.store(envf("LIMS_M2X", 1.0) > 0.0, Relaxed);
+            crate::limit_f16::X2THR.store(envf("LIMS_X2THR", 0.0) > 0.0, Relaxed);
+            let d9 = envf("LIMF_DRESS9", 0.0) as u64;
+            crate::limit_f16::DRESS9.store(d9 & 1 != 0, Relaxed);
+            crate::limit_f16::DRESS9_EVERY.store(d9 & 16 != 0, Relaxed);
+            let mut k = crate::limit_f16::Kernel::default();
+            k.taylor = 3;
+            k.magnus2 = true;
+            k.run(&inp);
+            let d: f64 = (0..n).map(|p| (k.x_end[p] * motion_core::C64::cis((centre[p] - k.centre[p]) * end) - x_ref[p]).norm_sqr()).sum();
+            let t2 = (d / sx).sqrt().max((k.law - ln_ref).abs() / 2.0);
+            let ke = (0..3).map(|i| (k.kick[i] - kick[i]).powi(2)).sum::<f64>().sqrt() / kn;
+            eprintln!(
+                "LIMS6R {} truth {t2:.3e} kick {ke:.3e} | booked {:.3e} walk_err {:.3e} walk_lower {:.3e} | truth/walk_err {:.3e} truth/walk_lower {:.3e} | points {} filon {} gaps {} terms {} rmax {:.2e}",
+                path.file_name().unwrap().to_string_lossy(),
+                k.booked.max(inp.tol),
+                k.walk_err,
+                k.walk_lower,
+                t2 / k.walk_err.max(1e-300),
+                t2 / k.walk_lower.max(1e-300),
+                k.points,
+                k.filon.len(),
+                k.walk_gaps,
+                k.walk_terms,
+                k.walk_rmax
+            );
+        }
+        eprintln!(
+            "LIMS6G {} from {:.4} len/tau {:.4} branch {} jumped {} points {} filon {} slots {}: truth {truth:.3e} booked {booked:.3e} ratio {:.3e}; dx {tx:.2e} dlnN {dl:.2e}; kick rel {kerr:.3e} ratio {:.3e} (|k| {kn:.3e}); ref self {selfd:.1e}",
+            path.file_name().unwrap().to_string_lossy(),
+            m[0] / m[1],
+            end / m[1],
+            m[8],
+            m[9],
+            m[10],
+            m[11],
+            inp.gk.len(),
+            truth / booked.max(1e-300),
+            kerr / booked.max(1e-300),
+        );
     }
 }

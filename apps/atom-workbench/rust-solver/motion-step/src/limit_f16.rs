@@ -193,6 +193,13 @@ pub(crate) struct Kernel {
     pub pwall: Vec<C64>,
     pub taylor: usize,
     pub force_points: usize,
+    /// LIMIT_S part 6 (`LIMS_FEST=1`): the Filon pairs' interpolation error of the last run (relative to the kick), booked
+    /// into `booked`; the runs redone at the points resolving the envelopes' micromotion; the micromotion's largest κ
+    pub filon_est: f64,
+    pub filon_retry: usize,
+    pub filon_kmicro: f64,
+    retrying: bool,
+    bes2: Vec<f64>,
     pub magnus2: bool,
     pub ga: Vec<C64>,
     pub ga_re: Vec<f64>,
@@ -215,9 +222,16 @@ pub(crate) struct Kernel {
     /// the elements whose rate is small (by quadrature: pair, its two states, the slot pair, Z_d, rate), their phase at
     /// the last node, and per stored node N(s) and those phases (the partial gaps take Ω₂ from them)
     pub x2_on: bool,
+    /// LIMIT_S part 6: the exact Ω₂'s own operations in the last run (complex multiply-adds; the counted work adds them)
+    pub x2_ops: f64,
     pub x2_re: Vec<f64>,
     pub x2_im: Vec<f64>,
     pub x2_combo: Vec<(usize, usize)>,
+    /// LIMIT_S part 6: the regular part of N by its rate: the slot pairs (k, k') with the same ν_k + ν_k' summed into one
+    /// (a representative pair for H_k H_k', each P folded in Ĝ), with its highest power of s; `x2_gre/x2_gim` [group][d][pair]
+    pub x2_grp: Vec<(usize, usize, usize)>,
+    pub x2_gre: Vec<f64>,
+    pub x2_gim: Vec<f64>,
     pub x2_small: Vec<(usize, usize, usize, usize, [C64; 5], C64)>,
     pub x2_prev: Vec<C64>,
     pub node_n: Vec<f64>,
@@ -970,6 +984,7 @@ impl Kernel {
         self.walk_err = 0.0;
         self.walk_lower = 0.0;
         self.walk_terms = 0;
+        self.x2_ops = 0.0;
         self.walk_gaps = 0;
         self.walk_rmax = 0.0;
         self.node_err.clear();
@@ -1048,6 +1063,9 @@ impl Kernel {
                         mp_i[pi] -= omi[pi];
                     }
                     x2_omega2((&omr, &omi), (&mp_r, &mp_i), (&dr, &di), nb, &bsz, &poff, &mut o2mr, &mut o2mi);
+                    // LIMIT_S part 6: N at the node (combos x 5 powers x pairs, the rotation 2 a pair), the block
+                    // commutators (2m^3 a block), the small elements' moments (~40 each), the mixed part (4m a place)
+                    self.x2_ops += (self.x2_grp.iter().map(|g| g.2 + 1).sum::<usize>() * np + 2 * np + (0..nb).map(|b| 2 * bsz[b] * bsz[b] * bsz[b]).sum::<usize>() + 40 * self.x2_small.len() + (0..nmix).map(|e| 4 * mix_loc[e].2).sum::<usize>()) as f64;
                     for pi in 0..np {
                         omr[pi] += o2mr[pi];
                         omi[pi] += o2mi[pi];
@@ -1382,6 +1400,9 @@ impl Kernel {
         }
         tick(on, &mut clock, &mut self.ns[4]);
         // 7. the Filon pairs: Ŝ_ab = (τ/2)e^{−iΔτ/2}Σ_i pw_i(−Δτ/2)·g_i, Δ = Re(λ_a − λ_b)
+        let fest = FEST.load(std::sync::atomic::Ordering::Relaxed);
+        let mut fest_abs = 0.0f64;
+        let fgmax = gmax;
         if nfp > 0 {
             if self.leg_m != m {
                 // P_l(t_i)·(2l + 1)·w_i, [i][l]
@@ -1440,6 +1461,17 @@ impl Kernel {
                 }
                 let pw = &pwall[fi * m..fi * m + m];
                 let shift = C64::cis(-delta * tau * 0.5).scale(0.5 * tau);
+                // LIMIT_S part 6 (`LIMS_FEST`): the moment's interpolation error from the envelope's own Legendre tail,
+                // |Σ_{l≥m} c_l 2(−i)^l j_l(κ)|·τ/2 ≤ (|c_{m−1}| + |c_{m−2}|)·2·max_{l≥m−2}|j_l(κ)|·τ/2 (the degree m−1 and
+                // m−3 interpolants on the same nodes: an embedded pair), times the kick's contraction bound of the pair
+                let jt = if fest && m >= 3 {
+                    let kap = (delta * tau * 0.5).abs();
+                    let top = (kap.ceil() as usize + 4).max(m);
+                    spherical_bessels(kap, top, &mut self.bes2);
+                    self.bes2[(m - 2)..].iter().fold(0.0f64, |x, v| x.max(v.abs()))
+                } else {
+                    0.0
+                };
                 for si in 0..slots {
                     let env = &self.env[(fi * slots + si) * (nt + 1)..];
                     let mut acc = C64::ZERO;
@@ -1447,6 +1479,15 @@ impl Kernel {
                         acc = acc.mul_add(pw[i], env[i]);
                     }
                     self.sums[si * nn + a * n + b] += shift * acc;
+                    if fest && m >= 3 {
+                        let (mut c1, mut c2) = (C64::ZERO, C64::ZERO);
+                        for i in 0..m {
+                            c1 = c1.mul_add(C64::real(0.5 * self.leg[i * m + m - 1]), env[i]);
+                            c2 = c2.mul_add(C64::real(0.5 * self.leg[i * m + m - 2]), env[i]);
+                        }
+                        let wk = fgmax[self.block_of[a]] * self.colnorm[a] * self.colnorm[b];
+                        fest_abs += (c1.abs() + c2.abs()) * 2.0 * jt * 0.5 * tau * wk;
+                    }
                 }
             }
             self.pwall = pwall;
@@ -1489,8 +1530,45 @@ impl Kernel {
         self.om = t2;
         tick(on, &mut clock, &mut self.ns[6]);
         self.rates = rates;
+        self.filon_est = 0.0;
+        if fest && nfp > 0 {
+            let kn = self.kick.iter().map(|v| v * v).sum::<f64>().sqrt();
+            self.filon_est = fest_abs / kn.max(1e-300);
+            // the envelopes' micromotion: a Filon pair's members fed by the regular couplings at their own rates
+            let mut wmax = [0.0f64; 16];
+            for ki in 0..kc {
+                for &(a, b) in &self.pairs {
+                    let (a, b) = (a as usize, b as usize);
+                    if (0..3).any(|pw| self.gp[(ki * 3 + pw) * nn + a * n + b] != C64::ZERO) {
+                        let r = ((self.lam[a] - self.lam[b]).re - inp.gk[ki].1).abs();
+                        wmax[a] = wmax[a].max(r);
+                        wmax[b] = wmax[b].max(r);
+                    }
+                }
+            }
+            let kmicro = self.filon.iter().map(|&(a, b)| 0.5 * wmax[a as usize].max(wmax[b as usize]) * tau).fold(0.0, f64::max);
+            self.filon_kmicro = kmicro;
+            let m_need = self.table.as_ref().unwrap().interp_points(kmicro).min(100);
+            // one rule with the closed branch: points up while the estimate does not fit tol (once: to the points that
+            // resolve the micromotion), else the estimate booked
+            if !self.retrying && !FEST_BOOK_ONLY.load(std::sync::atomic::Ordering::Relaxed) && self.filon_est > inp.tol && m_need > m {
+                self.retrying = true;
+                let fp = self.force_points;
+                self.force_points = m_need;
+                self.run(inp);
+                self.force_points = fp;
+                self.retrying = false;
+                self.filon_retry += 1;
+                return;
+            }
+            self.booked += self.filon_est;
+        }
     }
 }
+
+/// LIMIT_S part 6 (`LIMS_FEST=1`, default off): the Filon pairs' interpolation error estimated and booked, the run redone
+/// at the points resolving the envelopes' micromotion when it does not fit tol (`Kernel::filon_est`).
+pub(crate) static FEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 
 /// The eigen-decomposition of one small block (m ≤ 8), row by row in `a` (its centre already removed), with
@@ -2110,12 +2188,13 @@ fn x2_gap(z: &[C64; 5], omega: C64, s0: f64, h: f64) -> C64 {
             q[e] += z[d].scale(BIN[d][e] * sp[d - e]);
         }
     }
+    let top = (0..5).rev().find(|&d| z[d] != C64::ZERO).unwrap_or(0);
     let zh = C64::new(-omega.im * h, omega.re * h);
     let mut mu = [C64::ZERO; 5];
     let mut term = C64::ONE;
     for k in 0..60 {
         let mut most = 0.0f64;
-        for e in 0..5 {
+        for e in 0..=top {
             let t = term.scale(1.0 / (k + e + 1) as f64);
             mu[e] += t;
             most = most.max(t.abs());
@@ -2127,7 +2206,7 @@ fn x2_gap(z: &[C64; 5], omega: C64, s0: f64, h: f64) -> C64 {
     }
     let mut acc = C64::ZERO;
     let mut hp = h;
-    for e in 0..5 {
+    for e in 0..=top {
         acc += q[e] * mu[e].scale(hp);
         hp *= h;
     }
@@ -2185,8 +2264,20 @@ impl Kernel {
                         }
                         let (a, cc) = (perm[so + r], perm[so + c]);
                         let om = self.lam[a] - self.lam[cc] - C64::real(nus);
-                        if om.abs() * tau.max(0.25) < 2.0 {
-                            self.x2_small.push((pi, so + r, so + c, ci, z, om));
+                        // LIMIT_S part 6: the small-rate rule of Ω₁ (`thr`): a constant Z loses ε/(|ω|h) by its antiderivative,
+                        // a polynomial one up to ε/(|ω|h)^5 -- the series only where the antiderivative cancels
+                        let thr2 = if X2THR.load(std::sync::atomic::Ordering::Relaxed) && z[1..].iter().all(|v| *v == C64::ZERO) { 0.05 } else { 2.0 };
+                        if om.abs() * tau.max(0.25) < thr2 {
+                            // LIMIT_S part 6: one entry a (pair, rate): the same ω and the same H_k H_k' (start phases in Ĝ)
+                            let same = self.x2_small.iter().position(|e| e.0 == pi && { let (k3, k4) = self.x2_combo[e.3]; let nu2 = inp.gk[k3].1 + inp.gk[k4].1; (nu2 - nus).abs() <= 1e-12 * (1.0 + nus.abs()) });
+                            match same {
+                                Some(e) => {
+                                    for d in 0..5 {
+                                        self.x2_small[e].4[d] += z[d];
+                                    }
+                                }
+                                None => self.x2_small.push((pi, so + r, so + c, ci, z, om)),
+                            }
                         } else {
                             let zz = C64::new(-om.im, om.re);
                             let mut rr = [C64::ZERO; 5];
@@ -2203,6 +2294,40 @@ impl Kernel {
                 }
             }
         }
+        // LIMIT_S part 6: one term a rate (H_k H_k' depends on ν_k + ν_k' only, the start phases being in Ĝ), each to its
+        // highest power: the same N, fewer products a node
+        self.x2_grp.clear();
+        self.x2_gre.clear();
+        self.x2_gim.clear();
+        let mut gnu: Vec<f64> = Vec::new();
+        for ci in 0..nc {
+            let (k, k2) = self.x2_combo[ci];
+            let nus = inp.gk[k].1 + inp.gk[k2].1;
+            let mut deg = None;
+            for d in 0..5 {
+                if self.x2_re[(ci * 5 + d) * np..(ci * 5 + d + 1) * np].iter().chain(&self.x2_im[(ci * 5 + d) * np..(ci * 5 + d + 1) * np]).any(|v| *v != 0.0) {
+                    deg = Some(d);
+                }
+            }
+            let Some(deg) = deg else { continue };
+            let g = match gnu.iter().position(|&v| (v - nus).abs() <= 1e-12 * (1.0 + nus.abs())) {
+                Some(g) => g,
+                None => {
+                    gnu.push(nus);
+                    self.x2_grp.push((k, k2, 0));
+                    self.x2_gre.resize(self.x2_grp.len() * 5 * np, 0.0);
+                    self.x2_gim.resize(self.x2_grp.len() * 5 * np, 0.0);
+                    self.x2_grp.len() - 1
+                }
+            };
+            self.x2_grp[g].2 = self.x2_grp[g].2.max(deg);
+            for d in 0..=deg {
+                for pi in 0..np {
+                    self.x2_gre[(g * 5 + d) * np + pi] += self.x2_re[(ci * 5 + d) * np + pi];
+                    self.x2_gim[(g * 5 + d) * np + pi] += self.x2_im[(ci * 5 + d) * np + pi];
+                }
+            }
+        }
         self.x2_prev.clear();
         self.x2_prev.resize(self.x2_small.len(), C64::ONE);
     }
@@ -2214,13 +2339,13 @@ impl Kernel {
         let (er, ei, ir, ii) = e;
         let np: usize = (0..nb).map(|b| bsz[b] * bsz[b]).sum();
         let (mut pr, mut pim) = ([0.0f64; 256], [0.0f64; 256]);
-        for (ci, &(k, k2)) in self.x2_combo.iter().enumerate() {
+        for (ci, &(k, k2, deg)) in self.x2_grp.iter().enumerate() {
             let hh = C64::new(h.0[k], h.1[k]) * C64::new(h.0[k2], h.1[k2]);
             let mut sp = 1.0;
-            for d in 0..5 {
+            for d in 0..=deg {
                 let (c_r, c_i) = (hh.re * sp, hh.im * sp);
-                let gr = &self.x2_re[(ci * 5 + d) * np..(ci * 5 + d + 1) * np];
-                let gi = &self.x2_im[(ci * 5 + d) * np..(ci * 5 + d + 1) * np];
+                let gr = &self.x2_gre[(ci * 5 + d) * np..(ci * 5 + d + 1) * np];
+                let gi = &self.x2_gim[(ci * 5 + d) * np..(ci * 5 + d + 1) * np];
                 for pi in 0..np {
                     pr[pi] += c_r * gr[pi] - c_i * gi[pi];
                     pim[pi] += c_r * gi[pi] + c_i * gr[pi];
@@ -2325,3 +2450,9 @@ pub(crate) fn expm_block(omr: &[f64], omi: &[f64], po: usize, m: usize, yr: &mut
     rest += f64::EPSILON * summed;
     (k, rest, r)
 }
+
+/// LIMIT_S part 6 (`LIMS_X2THR=1`): the exact Ω₂'s small-rate series only below Ω₁'s own threshold where Z is constant.
+pub(crate) static X2THR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// LIMIT_S part 6 (`LIMS_FEST=2`): the Filon estimate booked only, never a run redone (diagnostic).
+pub(crate) static FEST_BOOK_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

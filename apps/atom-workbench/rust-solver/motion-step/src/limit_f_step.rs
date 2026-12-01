@@ -234,6 +234,7 @@ impl Step {
             let inp = StepIn { n, blocks: &ctx.blocks, g0: &g0, gk, grads: grads.clone(), tau: len, x0: &x_seg, tol, cap: None, kick_scale: KICK_SCALED.load(std::sync::atomic::Ordering::Relaxed).then(|| predicted.iter().map(|p| p.abs()).fold(0.0, f64::max).max(1e-6)), harmonic: 0.0 };
             // LIMIT F round 26: no coupling in the step -- the kernel's closed-form limit (`limit_f_closed`)
             let closed_on = CLOSED.load(std::sync::atomic::Ordering::Relaxed) && inp.gk.is_empty();
+            let ke0 = kernel_err;
             let outcome = if closed_on { KERNELS.with(|kk| CLOSEDK.with(|cc| {
                 let mut kk = kk.borrow_mut();
                 let (whole, part) = &mut *kk;
@@ -331,7 +332,112 @@ impl Step {
                     CLDIFF.with(|c| c.borrow_mut().push([dk / sc, dl, djump, eb[0], eb[1], eb[2], eb[3], cl.est / sc, cl.m as f64, rk.0, rk.1, rk.2, rk.3, end / tau]));
                 }
                 (jump, kick, law, x, reads, xm)
-            })) } else { KERNELS.with(|kk| {
+            })) } else if GX.load(std::sync::atomic::Ordering::Relaxed) { KERNELS16.with(|kk| {
+                // LIMIT_S part 6 (`LIMS_GX=1`): the explicit kernel on the G piece, pieces as the explicit step's
+                let mut kk = kk.borrow_mut();
+                let (whole, part) = &mut *kk;
+                let mut sums: Vec<(f64, C64, Option<usize>)> = vec![(0.0, C64::ONE, None)];
+                sums.extend(inp.gk.iter().map(|g| (g.1, g.2, None)));
+                let inp16 = crate::limit_f16::StepIn { n, blocks: &ctx.blocks, g0: &g0, gk: inp.gk.iter().map(|g| ([Some(g.0), None, None], g.1, g.2)).collect(), sums, lag: (0.0, 1.0), grads: inp.grads.clone(), tau: len, x0: &x_seg, tol, cap: None, kick_scale: inp.kick_scale };
+                whole.timing = KT16.load(std::sync::atomic::Ordering::Relaxed);
+                whole.run(&inp16);
+                RUN_SUMS.with(|c| {
+                    let mut x = c.get();
+                    x[0] += 1.0;
+                    x[1] += whole.points as f64;
+                    x[2] += whole.pairs.len() as f64;
+                    x[3] += whole.kept.len() as f64;
+                    x[4] += whole.filon.len() as f64;
+                    x[5] += whole.walk_rmax;
+                    x[6] = x[6].max(whole.walk_rmax);
+                    c.set(x);
+                });
+                GX_SUMS.with(|c| {
+                    let mut x = c.get();
+                    x[0] += 1.0;
+                    x[1] += whole.walk_terms as f64;
+                    x[2] += whole.walk_gaps as f64;
+                    x[3] += whole.x2_ops;
+                    x[4] += whole.walk_err;
+                    x[7] += whole.x2_small.len() as f64;
+                    c.set(x);
+                });
+                INTACT.with(|c| c.set(false));
+                let target = log_threshold - law_a;
+                let jump = whole.jump_time(&inp16, target, 1e-12 * tau);
+                let mut centre = [0.0f64; 16];
+                centre[..n].copy_from_slice(&whole.centre[..n]);
+                let back = move |x: &mut Vec<C64>, s: f64| {
+                    for (p, c) in x.iter_mut().enumerate() {
+                        *c = *c * C64::cis(-centre[p] * s);
+                    }
+                };
+                let end = jump.unwrap_or(len);
+                if crate::limit_f16::WALK_CTL.load(std::sync::atomic::Ordering::Relaxed) && !(whole.walk_err < 1.0) {
+                    WALK_UNRESOLVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    std::panic::resume_unwind(Box::new("walk unresolved"));
+                }
+                kernel_err += whole.booked.max(tol) * end;
+                if jump.is_none() {
+                    kernel_err += whole.walk_err * end;
+                }
+                let gw = |k: &crate::limit_f16::Kernel| -> f64 {
+                    (k.walk_terms as f64 - 3.0 * k.walk_gaps as f64).max(0.0) * (n * n) as f64 * COMPLEX + if X2WORK.load(std::sync::atomic::Ordering::Relaxed) { k.x2_ops * COMPLEX } else { 0.0 }
+                };
+                work += if s_a == 0.0 { 8.0 * (n * n * n) as f64 * COMPLEX } else { 0.0 } + (whole.points.max(1) * (inp.gk.len() + 4) * n * n) as f64 * COMPLEX + gw(&*whole);
+                let mut reads: Vec<(usize, f64, Vec<C64>, f64)> = Vec::new();
+                while next_stop < stops.len() {
+                    let u = fraction(stops[next_stop]);
+                    let s = ((u + 0.5) * tau - s_a).max(0.0);
+                    if s > end {
+                        break;
+                    }
+                    let ln = whole.x_at(&inp16, s, &mut buf);
+                    let mut x = buf.clone();
+                    back(&mut x, s);
+                    reads.push((next_stop, u, x, ln));
+                    next_stop += 1;
+                }
+                let mut xm = None;
+                if x_mid.is_none() && half - s_a <= end {
+                    let s = (half - s_a).max(0.0);
+                    whole.x_at(&inp16, s, &mut buf);
+                    let mut x = buf.clone();
+                    back(&mut x, s);
+                    xm = Some(x);
+                }
+                match jump {
+                    None => {
+                        let mut x = whole.x_end.clone();
+                        back(&mut x, len);
+                        (None, whole.kick, whole.law, x, reads, xm)
+                    }
+                    Some(sj) => {
+                        let inp2 = crate::limit_f16::StepIn { tau: sj, gk: inp16.gk.clone(), sums: inp16.sums.clone(), grads: inp16.grads.clone(), ..inp16 };
+                        part.timing = KT16.load(std::sync::atomic::Ordering::Relaxed);
+                        part.run(&inp2);
+                        GX_SUMS.with(|c| {
+                            let mut x = c.get();
+                            x[5] += 1.0;
+                            x[6] += part.points as f64;
+                            c.set(x);
+                        });
+                        if crate::limit_f16::WALK_CTL.load(std::sync::atomic::Ordering::Relaxed) && !(part.walk_err < 1.0) {
+                            WALK_UNRESOLVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            std::panic::resume_unwind(Box::new("walk unresolved"));
+                        }
+                        kernel_err += part.walk_err * sj + whole.gap_err_at(sj) * sj;
+                        work += (part.points.max(1) * (inp.gk.len() + 4) * n * n) as f64 * COMPLEX + gw(&*part);
+                        let mut x = part.x_end.clone();
+                        let mut c2 = [0.0f64; 16];
+                        c2[..n].copy_from_slice(&part.centre[..n]);
+                        for (p, c) in x.iter_mut().enumerate() {
+                            *c = *c * C64::cis(-c2[p] * sj);
+                        }
+                        (Some(sj), part.kick, part.law, x, reads, xm)
+                    }
+                }
+            }) } else { KERNELS.with(|kk| {
                 let mut kk = kk.borrow_mut();
                 let (whole, part) = &mut *kk;
                 whole.reuse = REUSE.load(std::sync::atomic::Ordering::Relaxed) && s_a > 0.0;
@@ -478,6 +584,15 @@ impl Step {
                 }
             }) };
             let (jump, k_part, law_part, x_end, reads, xm) = outcome;
+            // LIMIT_S part 6 (diagnostic, `LIMS_JSAMPLE=<dir>`): this piece's input and what the step took from it
+            if let Some(Some(_)) = JSAMPLE.get() {
+                let end = jump.unwrap_or(len);
+                let gx = !closed_on && GX.load(std::sync::atomic::Ordering::Relaxed);
+                let (pts, nf) = if closed_on { CLOSEDK.with(|c| (c.borrow().m as f64, 0.0)) } else if gx { KERNELS16.with(|kk| { let k = kk.borrow(); (k.0.points as f64, k.0.filon.len() as f64) }) } else { KERNELS.with(|kk| { let k = kk.borrow(); (k.0.points as f64, k.0.filon.len() as f64) }) };
+                // the centres of the kernel that made x(end) (with a jump under GX the run to s*: its own; else the whole's)
+                let centre: Vec<f64> = if gx { KERNELS16.with(|kk| { let k = kk.borrow(); if jump.is_some() { k.1.centre[..n].to_vec() } else { k.0.centre[..n].to_vec() } }) } else { KERNELS.with(|kk| kk.borrow().0.centre[..n].to_vec()) };
+                gsample(&inp, vec![s_a, tau, end, (kernel_err - ke0) / end.max(1e-300), law_part, k_part[0], k_part[1], k_part[2], if closed_on { 0.0 } else if gx { 3.0 } else { 1.0 }, jump.is_some() as u8 as f64, pts, nf], &x_end, &centre);
+            }
             if xm.is_some() {
                 x_mid = xm;
             }
@@ -583,6 +698,13 @@ impl Step {
                                 return None;
                             }
                             let xe: Vec<C64> = whole.x_end.iter().enumerate().map(|(p, c)| *c * C64::cis(-whole.centre[p] * len)).collect();
+                            if let Some(Some(_)) = JSAMPLE.get() {
+                                // LIMIT_S part 6 (diagnostic): the remainder piece [s*, len] as its own input (no booking)
+                                let u0 = s_a / tau - 0.5;
+                                let gk: Vec<(&[C64], f64, C64)> = active.iter().map(|&k| (mid.generator(k), nu[k], phase(k, u0))).collect();
+                                let inp_r = StepIn { gk, grads: inp.grads.clone(), tau: len - sj, x0: &x_a, ..inp };
+                                gsample(&inp_r, vec![s_a, tau, len - sj, 0.0, whole.law, whole.kick[0], whole.kick[1], whole.kick[2], 2.0, 0.0, whole.points as f64, whole.filon.len() as f64], &xe, &whole.centre[..n]);
+                            }
                             let xm: Option<Vec<C64>> = (half_rel > sj).then(|| whole.x_mid.iter().enumerate().map(|(p, c)| *c * C64::cis(-whole.centre[p] * half_rel)).collect());
                             if REMCHK.load(std::sync::atomic::Ordering::Relaxed) {
                                 // the same piece by a second kernel on [s*, len] from the new state (the rerun's inputs)
@@ -1023,6 +1145,14 @@ pub(crate) fn mstep_init() {
         crate::limit_f16::AMP_BOUND.store(f("LIMS_AMP", 0.0) > 0.0, Relaxed);
         // LIMIT_S part 5: the explicit walk's second Magnus term of the regular couplings exactly (LIMS_M2X=1)
         crate::limit_f16::M2X.store(f("LIMS_M2X", 0.0) > 0.0, Relaxed);
+        // LIMIT_S part 6: the exact Ω₂'s operations in the counted work (LIMS_X2WORK=1); G's coupled steps by the explicit
+        // kernel (LIMS_GX=1)
+        X2WORK.store(f("LIMS_X2WORK", 0.0) > 0.0, Relaxed);
+        GX.store(f("LIMS_GX", 0.0) > 0.0, Relaxed);
+        KT16.store(f("LIMS_KT16", 0.0) > 0.0, Relaxed);
+        crate::limit_f16::X2THR.store(f("LIMS_X2THR", 0.0) > 0.0, Relaxed);
+        crate::limit_f16::FEST.store(f("LIMS_FEST", 0.0) > 0.0, Relaxed);
+        crate::limit_f16::FEST_BOOK_ONLY.store(f("LIMS_FEST", 0.0) == 2.0, Relaxed);
         // LIMIT_S part 5: the explicit kernel's dressing of the Filon envelopes in the step (LIMF_DRESS9 bits, as limit_f9)
         let d9 = f("LIMF_DRESS9", 0.0) as u64;
         crate::limit_f16::DRESS9.store(d9 & 1 != 0, Relaxed);
@@ -1098,4 +1228,55 @@ pub fn mstep_gate(open: bool) {
     if *AFTER.get_or_init(|| std::env::var("ZLC_MSTEP_AFTER").as_deref() == Ok("select")) {
         MSTEP_GATE.store(open, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// LIMIT_S part 6 (diagnostic, `LIMS_JSAMPLE=<dir>`): a G step's piece (every `LIMS_JSAMPLE_EVERY`-th, at most
+/// `LIMS_JSAMPLE_N`) written as the explicit kernel's input (`OwnedIn`: each slot's generator its constant part, every
+/// sum slot without a Lagrange weight) to `<dir>/g<k>.txt`, with what the step took from it in `meta`: [s_a, τ, end,
+/// booked a unit time, ln N(end), kick (3), branch (0 closed, 1 kernel, 2 remainder), jumped, points, Filon pairs,
+/// then x(end) (re, im) in the step's frame, then the kernel's centres] for `limit_s_tests::limit_s_gcheck`.
+fn gsample(inp: &crate::limit_f::StepIn, mut meta: Vec<f64>, x_end: &[C64], centre: &[f64]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if let Some(Some((dir, every, most))) = JSAMPLE.get() {
+        let c = JSAMPLE_K.fetch_add(1, Relaxed);
+        if c % every.max(&1) == 0 && c / every.max(&1) < *most {
+            for z in x_end {
+                meta.push(z.re);
+                meta.push(z.im);
+            }
+            meta.extend_from_slice(centre);
+            let mut sums = vec![(0.0, C64::ONE, None)];
+            sums.extend(inp.gk.iter().map(|g| (g.1, g.2, None)));
+            let own = OwnedIn {
+                n: inp.n,
+                blocks: inp.blocks.to_vec(),
+                g0: inp.g0.to_vec(),
+                gk: inp.gk.iter().map(|g| ([Some(g.0.to_vec()), None, None], g.1, g.2)).collect(),
+                sums,
+                lag: (0.0, 1.0),
+                grads: inp.grads.iter().map(|g| [g[0].to_vec(), g[1].to_vec(), g[2].to_vec()]).collect(),
+                tau: inp.tau,
+                x0: inp.x0.to_vec(),
+                tol: inp.tol,
+                cap: inp.cap,
+                kick_scale: inp.kick_scale,
+                meta,
+            };
+            let _ = own.write(&format!("{dir}/g{:05}.txt", c / every.max(&1)));
+        }
+    }
+}
+
+/// LIMIT_S part 6 (diagnostic, `LIMS_KT16=1`): the explicit kernel's section times under GX (`kt16_ns`).
+pub(crate) static KT16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+thread_local! {
+    /// LIMIT_S part 6: GX's whole runs, Taylor terms, gaps, Ω₂ ops, walk_err; runs to s*, their points
+    pub(crate) static GX_SUMS: std::cell::Cell<[f64; 8]> = const { std::cell::Cell::new([0.0; 8]) };
+}
+/// LIMIT_S part 6: this thread's explicit kernels' section nanoseconds (whole, part), summed.
+pub(crate) fn kt16_ns() -> [u64; 11] {
+    KERNELS16.with(|k| {
+        let k = k.borrow();
+        std::array::from_fn(|i| k.0.ns[i] + k.1.ns[i])
+    })
 }

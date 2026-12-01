@@ -303,6 +303,10 @@ impl Step {
                     work += (whole.walk_terms as f64 - 3.0 * whole.walk_gaps as f64).max(0.0) * (n * n) as f64 * COMPLEX;
                 }
                 work += 8.0 * (n * n * n) as f64 * COMPLEX + (whole.points.max(1) * (3 * inp.gk.len() + 4 * sum_slots.len()) * n * n) as f64 * COMPLEX;
+                if X2WORK.load(std::sync::atomic::Ordering::Relaxed) {
+                    // LIMIT_S part 6 (`LIMS_X2WORK=1`): the exact Ω₂'s operations counted
+                    work += whole.x2_ops * COMPLEX;
+                }
                 let mut reads: Vec<(usize, f64, Vec<C64>, f64)> = Vec::new();
                 while next_stop < stops.len() {
                     let u = fraction(stops[next_stop]);
@@ -462,6 +466,9 @@ impl Step {
                             *c = *c * C64::cis(-c2[p] * sj);
                         }
                         work += 8.0 * (n * n * n) as f64 * COMPLEX + (part.points.max(1) * (3 * inp.gk.len() + 4 * sum_slots.len()) * n * n) as f64 * COMPLEX;
+                        if X2WORK.load(std::sync::atomic::Ordering::Relaxed) {
+                            work += part.x2_ops * COMPLEX;
+                        }
                         (Some(sj), part.kick, part.law, x, reads, xm)
                     }
                 }
@@ -795,3 +802,11 @@ impl OwnedIn {
         OwnedIn { n, blocks, g0, gk, sums, lag, grads, tau, x0, tol, cap, kick_scale, meta }
     }
 }
+
+/// LIMIT_S part 6 (`LIMS_X2WORK=1`, default off: the counted work unchanged): the exact Ω₂'s operations (`Kernel::x2_ops`)
+/// in the step's counted work.
+pub(crate) static X2WORK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// LIMIT_S part 6 (`LIMS_GX=1`, default off): a G model's steps with a coupling slot by the explicit kernel (`limit_f16`,
+/// each slot's generator its constant part, every sum slot unweighted), its pieces as the explicit step's (the run to s*,
+/// the kernel again after a jump; no remainder): one walk, one Ω₂, one pair rule, one booking for both kinds of model.
+pub(crate) static GX: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
