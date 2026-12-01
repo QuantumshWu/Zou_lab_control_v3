@@ -17,8 +17,9 @@ Rules:
 * a gate's segment amplitude is ``round(scale x sample)``; outside its gates a gated tone
   plays amplitude 0, and before the trigger every tone plays its idle amplitude; a tone
   no gate plays keeps its idle amplitude and gets no sequence (ra_en 0);
-* the card holds the last segment after the sequence, so when the last segment is not all
-  zero one all-zero segment ends the program (it counts among the segments);
+* the card holds the last segment after the sequence (vendor manual §1), and outside its gates
+  a tone plays 0: so every program with a sequence ends with one all-zero segment, whatever
+  its gates end on (it counts among the segments and against the 4096);
 * two gates on one tone that overlap in time are refused, never added;
 * at most 4096 segments; at every segment (and before the trigger) the tones'
   amplitudes add up to at most 32767; every reason is listed, none is cut to fit;
@@ -259,21 +260,22 @@ def compile_awg(config: AwgConfig, shapes: Mapping[str, Shape] | Sequence[Shape]
     initial = sum(tone.idle for tone in config.tones)
     grid, set_by = program_grid(inputs) if aligned else (0, "")
     end_ns = max((span.end_ns for span in spans), default=0)
-    count = end_ns // grid if grid else 0
+    # The gates' segments and the all-zero one that ends every sequence (the card holds its last segment).
+    count = end_ns // grid + 1 if grid else 0
     sequences: dict[int, tuple[tuple[int, ...], tuple[int, ...]]] = {}
     peak, peak_segment = initial, None
     if count > SEGMENT_LIMIT:
-        issues.append(f"{label}: grid {grid} ns is {set_by}; {count} segments ({end_ns} ns) > {SEGMENT_LIMIT}")
+        issues.append(f"{label}: grid {grid} ns is {set_by}; {count} segments ({end_ns} ns and the all-zero one that ends "
+                      f"the program) > {SEGMENT_LIMIT}")
     elif aligned and count:
         steady = sum(tone.idle for tone in config.tones if tone.index not in by_tone)
         played: dict[int, tuple[np.ndarray, np.ndarray]] = {}
         for tone, items in sorted(by_tone.items()):
             if tone not in table:
                 continue
-            # One segment more than the gates need: the card holds its last segment after the sequence (manual §1),
-            # so outside its gates a tone is 0 only if the last segment played is all zero (SPEC §7.4).
-            amplitude = np.zeros(count + 1, dtype=np.int64)
-            phase = np.zeros(count + 1, dtype=np.int64)
+            # The last segment stays 0 (amplitude and phase): no gate reaches it.
+            amplitude = np.zeros(count, dtype=np.int64)
+            phase = np.zeros(count, dtype=np.int64)
             for span in items:
                 shape = library.get(span.shape)
                 if shape is None:
@@ -284,18 +286,13 @@ def compile_awg(config: AwgConfig, shapes: Mapping[str, Shape] | Sequence[Shape]
                 phase[first:last] = span.phase + (np.asarray(shape.samples_phase, dtype=np.int64)[samples]
                                                   if shape.samples_phase is not None else 0)
             played[tone] = (amplitude, phase)
-        if any(amplitude[count - 1] for amplitude, _phase in played.values()):
-            count += 1
-            if count > SEGMENT_LIMIT:
-                issues.append(f"{label}: grid {grid} ns is {set_by}; {count} segments with the all-zero one that ends the "
-                              f"program > {SEGMENT_LIMIT}")
         total = np.full(count, steady, dtype=np.int64)
         for tone, (amplitude, phase) in played.items():
-            changes = card_phase_changes(phase[:count].tolist())
+            changes = card_phase_changes(phase.tolist())
             if any(not INT32_MIN <= value <= INT32_MAX for value in changes):
                 issues.append(f"{label} tone {tone}: a segment's phase change is outside a 32-bit integer")
-            sequences[tone] = (tuple(int(value) for value in amplitude[:count]), changes)
-            total += amplitude[:count]
+            sequences[tone] = (tuple(int(value) for value in amplitude), changes)
+            total += amplitude
         segment = int(np.argmax(total))
         if int(total[segment]) > peak:
             peak, peak_segment = int(total[segment]), segment
