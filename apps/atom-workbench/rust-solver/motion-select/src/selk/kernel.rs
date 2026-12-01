@@ -1428,8 +1428,11 @@ fn envf(c: &std::sync::OnceLock<bool>, name: &str) -> bool {
 /// ZLC_MAPS without ZLC_XLEVEL: the least number of maps.
 fn maps_least() -> Option<usize> {
     static M: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    *M.get_or_init(|| match (std::env::var("ZLC_MAPS"), std::env::var("ZLC_XLEVEL")) {
-        (Ok(least), Err(_)) => Some(least.parse().unwrap_or(2)),
+    // LIMIT-M6 (research, ZLC_M6MAPS=k): the prototype's least number of maps k, apart from the product's ZLC_MAPS
+    // (which the product's own fold_slow reads too); unset: as ZLC_MAPS.
+    *M.get_or_init(|| match (std::env::var("ZLC_M6MAPS").ok().and_then(|v| v.parse().ok()), std::env::var("ZLC_MAPS"), std::env::var("ZLC_XLEVEL")) {
+        (Some(k), _, Err(_)) => Some(k),
+        (None, Ok(least), Err(_)) => Some(least.parse().unwrap_or(2)),
         _ => None,
     })
 }

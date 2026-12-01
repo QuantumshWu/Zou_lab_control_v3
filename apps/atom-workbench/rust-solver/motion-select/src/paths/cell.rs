@@ -194,6 +194,12 @@ thread_local! {
     static TAYLOR: std::cell::RefCell<(Mat, Mat)> = std::cell::RefCell::new((Mat::default(), Mat::default()));
 }
 
+/// LIMIT-M6 (research): `frozen_step` on a map's columns by e^{Ω̃} made once (ZLC_M6EXPM).
+fn m6expm() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ZLC_M6EXPM").is_ok())
+}
+
 /// e^{Ω̃}·y by its Taylor series in `segments` segments of Ω̃/segments (`Omega::scaled`), each summed until a term is
 /// within the round-off of the sum (`UNIT_ROUNDOFF`, the largest moduli; at most 60 terms), the terms on the thread's
 /// buffers (`TAYLOR`). Work: per term the product (`Mat::mul_into`), its scaling, the two moduli and the sum, counted.
@@ -334,15 +340,54 @@ pub(crate) fn kernels_counted(w: C64) -> ([C64; 3], [C64; 3], Work) {
     }
 }
 
+/// LIMIT-M6 (research, ZLC_M6KER): `kernels_counted`'s φ (psi false) or ψ alone -- the three chains a caller reads,
+/// each with the same arithmetic as there; the work counted as `kernels_counted` counts it (the decisions that read
+/// counted work stay as they were).
+pub(crate) fn kernels_one(w: C64, psi: bool) -> ([C64; 3], Work) {
+    if !m6ker() {
+        let (p, q, wk) = kernels_counted(w);
+        return (if psi { q } else { p }, wk);
+    }
+    if w.abs() <= 1.0 {
+        let c = kernel_series();
+        let mut out = [C64::ZERO; 3];
+        let col = psi as usize;
+        for row in c.iter().rev() {
+            for m in 0..3 {
+                out[m] = out[m] * w + C64::real(row[col][m]);
+            }
+        }
+        (out, Work((6 * c.len()) as f64 * (COMPLEX + 0.5 * MOVED) + DIVISION))
+    } else {
+        let e = w.exp();
+        let p0 = (e - C64::ONE) / w;
+        let out = if psi {
+            let q1 = (p0 - C64::ONE) / w;
+            let q2 = (q1.scale(2.0) - C64::ONE) / w;
+            [p0, q1, q2]
+        } else {
+            let p1 = (e - p0) / w;
+            let p2 = (e - p1.scale(2.0)) / w;
+            [p0, p1, p2]
+        };
+        (out, Work(KERNEL_RECURSION))
+    }
+}
+
+fn m6ker() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ZLC_M6KER").is_ok())
+}
+
 /// J_m = ∫₀^h τ^m e^{a(h − τ) + bτ} dτ, m = 0, 1, 2, the slower decay taken out: e^{ah}h^{m+1}φ_m((b − a)h) where
 /// Re b ≤ Re a, e^{bh}h^{m+1}ψ_m((a − b)h) otherwise. Work: the kernels' as performed, one exp, three products and
 /// scalings, counted.
 pub(crate) fn moments(a: C64, b: C64, h: f64, work: &mut Work) -> [C64; 3] {
     let (e, k, w) = if b.re <= a.re {
-        let (phi, _, w) = kernels_counted((b - a).scale(h));
+        let (phi, w) = kernels_one((b - a).scale(h), false);
         ((a.scale(h)).exp(), phi, w)
     } else {
-        let (_, psi, w) = kernels_counted((a - b).scale(h));
+        let (psi, w) = kernels_one((a - b).scale(h), true);
         ((b.scale(h)).exp(), psi, w)
     };
     *work += w + Work(ELEMENTARY + 4.5 * COMPLEX + 2.0 * MOVED);
@@ -562,14 +607,14 @@ impl Cell {
                 let d = f.lambda[i] - f.lambda[j];
                 // J_m = ∫_{−a}^{a} τ^m e^{−dτ} dτ = e^{da}(2a)^{m+1}∫₀¹(u − ½)^m e^{wu} du, w = −2ad.
                 let w = d.scale(-2.0 * a);
-                let (phi, psi, wk) = kernels_counted(if w.re <= 0.0 { w } else { -w });
+                let (one, wk) = kernels_one(if w.re <= 0.0 { w } else { -w }, w.re > 0.0);
                 w_kernels += wk;
                 let ik: [C64; 3] = if w.re <= 0.0 {
-                    phi
+                    one
                 } else {
                     turned += 1;
                     let e = w.exp();
-                    [e * psi[0], e * psi[1], e * psi[2]]
+                    [e * one[0], e * one[1], e * one[2]]
                 };
                 let k0 = ik[0];
                 let k1 = ik[1] - ik[0].scale(0.5);
@@ -635,7 +680,25 @@ impl Cell {
             out
         };
         let y = half(x, work);
-        let y = taylor(o, &y, work);
+        // LIMIT-M6 (research, ZLC_M6EXPM): on many columns (a stretch's map) e^{Ω̃} made once as a matrix -- one
+        // segment's Taylor on the identity, then raised to the segments' power by products -- and applied, instead of
+        // every segment's Taylor on all the columns (the same series to round-off; segments·terms·k³ → (terms +
+        // segments)·k³).
+        let y = if x.cols > 1 && o.segments > 1 && m6expm() {
+            let one = Omega { scaled: o.scaled.clone(), segments: 1, half: Vec::new() };
+            let e1 = taylor(&one, &Mat::identity(k), work);
+            let mut e = e1.clone();
+            for _ in 1..o.segments {
+                let (p, w) = Mat::mul(&e1, &e);
+                *work += w;
+                e = p;
+            }
+            let (p, w) = Mat::mul(&e, &y);
+            *work += w;
+            p
+        } else {
+            taylor(o, &y, work)
+        };
         half(&y, work)
     }
 

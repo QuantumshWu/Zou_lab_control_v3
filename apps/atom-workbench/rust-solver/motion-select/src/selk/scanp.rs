@@ -1822,6 +1822,37 @@ fn advance_mapped(a: &PNode, b: &PNode, x: &[C64], lag: bool, nsub: usize, rs: &
         }
     }
     let (kk, _) = Mat::mul(&b.kn.w, &ka.v);
+    let mut hand = Mat::zeros(sb, sa);
+    if m6hand() {
+        // LIMIT-M6 (research, ZLC_M6HAND): only the rows of K·H that b's slow places read (their first index, the
+        // ground-like dressed states: 8 of m), the same products on those rows -- each entry the same sum.
+        let mut rows: Vec<usize> = b.kn.p.iter().map(|&pl| pl / m).collect();
+        rows.sort_unstable();
+        rows.dedup();
+        let nr = rows.len();
+        let mut at = vec![usize::MAX; m];
+        for (k, &r) in rows.iter().enumerate() {
+            at[r] = k;
+        }
+        let mut ks = Mat::zeros(nr, m);
+        for (k, &r) in rows.iter().enumerate() {
+            ks.data[k * m..(k + 1) * m].copy_from_slice(&kk.data[r * m..(r + 1) * m]);
+        }
+        let (t, _) = Mat::mul(&ks, &h);
+        let mut tv = Mat::zeros(nr * sa, m);
+        for j in 0..sa {
+            for r in 0..nr {
+                tv.data[(j * nr + r) * m..(j * nr + r + 1) * m].copy_from_slice(&t.data[r * wide + j * m..r * wide + j * m + m]);
+            }
+        }
+        let (full, _) = Mat::mul(&tv, &kk.adjoint());
+        for (i, &pl) in b.kn.p.iter().enumerate() {
+            let (r, c) = (at[pl / m], pl % m);
+            for j in 0..sa {
+                hand.data[i * sa + j] = full.data[(j * nr + r) * m + c];
+            }
+        }
+    } else {
     let (t, _) = Mat::mul(&kk, &h);
     let mut tv = Mat::zeros(m * sa, m);
     for j in 0..sa {
@@ -1842,6 +1873,12 @@ fn advance_mapped(a: &PNode, b: &PNode, x: &[C64], lag: bool, nsub: usize, rs: &
     rs.vmaps.insert(a.idx, (u_out, hand));
     rs.uin.insert(b.idx, u_in);
     Ok((x3, r1 + r2))
+}
+
+/// LIMIT-M6 (research): the hand-off's products on the rows b reads (ZLC_M6HAND).
+fn m6hand() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ZLC_M6HAND").is_ok())
 }
 
 /// V's U_out and T onto the records of their nodes (made where V left the node; the record may stand in an earlier
