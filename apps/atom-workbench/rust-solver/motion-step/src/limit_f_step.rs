@@ -1165,11 +1165,17 @@ pub(crate) fn mstep_init() {
         WORK7.store(f("LIMS_WORK7", 0.0) > 0.0, Relaxed);
         GX.store(f("LIMS_GX", 0.0) > 0.0, Relaxed);
         KT16.store(f("LIMS_KT16", 0.0) > 0.0, Relaxed);
+        crate::limit_s_fdress::FDT_ON.store(f("LIMS_KT16", 0.0) > 0.0, Relaxed);
         crate::limit_f16::X2THR.store(f("LIMS_X2THR", 0.0) > 0.0, Relaxed);
         crate::limit_f16::FEST.store(f("LIMS_FEST", 0.0) > 0.0, Relaxed);
         crate::limit_f16::FEST_BOOK_ONLY.store(f("LIMS_FEST", 0.0) == 2.0, Relaxed);
         // LIMIT_S part 7: the kick's sums by the dressed quadrature (LIMS_FDRESS=1)
         crate::limit_s_fdress::FDRESS.store(f("LIMS_FDRESS", 0.0) > 0.0, Relaxed);
+        // LIMIT_S part 8: the dressed quadrature at its arithmetic (LIMS_FD8=1; =2 both, compared)
+        crate::limit_s_fd8::FD8.store(f("LIMS_FD8", 0.0) as u8, Relaxed);
+        // LIMIT_S part 8: the explicit kernel's runs with subnormals flushed (LIMS_FTZ=1)
+        crate::limit_f16::FTZ.store(f("LIMS_FTZ", 0.0) > 0.0, Relaxed);
+        crate::limit_f16::W8.store(f("LIMS_W8", 0.0) > 0.0, Relaxed);
         // LIMIT_S part 5: the explicit kernel's dressing of the Filon envelopes in the step (LIMF_DRESS9 bits, as limit_f9)
         let d9 = f("LIMF_DRESS9", 0.0) as u64;
         crate::limit_f16::DRESS9.store(d9 & 1 != 0, Relaxed);

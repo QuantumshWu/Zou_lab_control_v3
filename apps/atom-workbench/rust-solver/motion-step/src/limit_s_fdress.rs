@@ -24,6 +24,15 @@ use motion_core::C64;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 pub(crate) static FDRESS: AtomicBool = AtomicBool::new(false);
+/// LIMIT_S part 8 (diagnostic, with `LIMS_KT16=1`): the dressed quadrature's sections in TSC cycles, and its counts.
+pub(crate) static FDT_ON: AtomicBool = AtomicBool::new(false);
+pub(crate) const FDT_NAMES: [&str; 12] = ["setup", "Filon weights", "cancel/dd lists", "node: inverse", "node: P.A + P2", "node: Tinv, v, sigma", "node: Nm', c_p", "node: weights", "node: dd factors, norm", "node: Tinv s Tinv^H, estimate", "kick_of x2", "dd bound, sums"];
+thread_local! {
+    pub(crate) static FDT: std::cell::Cell<[u64; 12]> = const { std::cell::Cell::new([0; 12]) };
+    /// runs, nodes, Σ_node Σ_b mb³, Σ_node Σ_b mb², Σ_run unres, Σ_run unres·m², Σ_run Σ|cancel|, Σ_run |dd|,
+    /// Σ_node used pairs, Σ_run slots, Σ_run np, Σ_run m
+    pub(crate) static FDC: std::cell::Cell<[f64; 12]> = const { std::cell::Cell::new([0.0; 12]) };
+}
 
 /// a ← a·b (m × m, row-major)
 fn mul(a: &[C64], b: &[C64], m: usize, out: &mut [C64]) {
@@ -124,6 +133,19 @@ impl Kernel {
         let m = self.points;
         debug_assert_eq!(mg, m);
         let mut ops = 0.0f64;
+        let ton = FDT_ON.load(Relaxed);
+        let mut tacc = [0u64; 12];
+        let mut tc = if ton { motion_core::kt::rdtsc() } else { 0 };
+        macro_rules! sec {
+            ($k:expr) => {
+                if ton {
+                    let t = motion_core::kt::rdtsc();
+                    tacc[$k] += t.wrapping_sub(tc);
+                    tc = t;
+                }
+            };
+        }
+        let mut cnt = [0.0f64; 12];
         // the pairs: their states (blocks' order), Δ = Re(λ_a − λ_b), Nm = V†V
         let mut pa = [0usize; 256];
         let mut pb = [0usize; 256];
@@ -148,6 +170,7 @@ impl Kernel {
                 }
             }
         }
+        sec!(0);
         let resolved = &self.fd.resolved;
         // the Filon weights of each unresolved pair at the nodes: value_i -> shift·pw_i·e^{iΔ s_i} (the kernel's Filon)
         let leg = crate::limit_f16::legendre_rows(rule, m);
@@ -177,6 +200,7 @@ impl Kernel {
             }
             ops += (m * m) as f64;
         }
+        sec!(1);
         let unres: Vec<usize> = (0..np).filter(|&pi| !resolved[pi]).collect();
         // per unresolved (a,b): the unresolved p whose sum with it is resolved (-> Gauss); the doubly fast rest (booked)
         let table = self.table.as_ref().unwrap().clone();
@@ -208,6 +232,23 @@ impl Kernel {
         let mut ds = vec![C64::ZERO; slots * np];
         let (mut pmax, mut p2max) = (0.0f64, 0.0f64);
         let lam_p: Vec<C64> = (0..n).map(|j| self.lam[perm[j]]).collect();
+        if ton {
+            cnt[0] = 1.0;
+            cnt[1] = mg as f64;
+            cnt[4] = unres.len() as f64;
+            cnt[5] = (unres.len() * m * m) as f64;
+            cnt[6] = cancel.iter().map(|c| c.len()).sum::<usize>() as f64;
+            cnt[7] = dd.len() as f64;
+            cnt[9] = slots as f64;
+            cnt[10] = np as f64;
+            cnt[11] = m as f64;
+            for bi in 0..nb {
+                cnt[2] += (mg * bsz[bi] * bsz[bi] * bsz[bi]) as f64;
+                cnt[3] += (mg * bsz[bi] * bsz[bi]) as f64;
+            }
+            cnt[8] = (mg * use_pair.iter().filter(|&&u| u).count()) as f64;
+        }
+        sec!(2);
         for i in 0..mg {
             let z = &self.fd.z[i * n..(i + 1) * n];
             let pd = &self.fd.pd[i * np..(i + 1) * np];
@@ -237,6 +278,7 @@ impl Kernel {
                 }
                 let mut t1i = [C64::ZERO; 256];
                 inverse(&a[..mm], mb, &mut t1i[..mm]);
+                sec!(3);
                 let mut pa_ = [C64::ZERO; 256];
                 mul(&pd[po..po + mm], &a_all[po..po + mm], mb, &mut pa_[..mm]);
                 // P₂ on the unresolved (r, c): K_rc = Σ_k kx_rk T1⁻¹_kc, kx = Â_S − PÂ (Â_S only where it is slow: on a
@@ -261,6 +303,7 @@ impl Kernel {
                         ip2[r * mb + c] = e;
                     }
                 }
+                sec!(4);
                 // T⁻¹ = T1⁻¹(1 + P₂); v = (1 − P₂)(T1 z)
                 mul(&t1i[..mm], &ip2[..mm], mb, &mut ti[po..po + mm]);
                 let mut v1 = [C64::ZERO; 16];
@@ -287,6 +330,7 @@ impl Kernel {
                         sig[po + r * mb + c] = v[r] * v[c].conj();
                     }
                 }
+                sec!(5);
                 let mut y = [C64::ZERO; 256];
                 mul(&nm[po..po + mm], &ti[po..po + mm], mb, &mut y[..mm]);
                 for r in 0..mb {
@@ -305,6 +349,7 @@ impl Kernel {
                     }
                 }
                 ops += (6 * mm * mb + 4 * mm) as f64;
+                sec!(6);
             }
             // N_S = N − N_F (tr(Nm'σ) = ‖x‖² for this T, to O(P₂²))
             let ns = nx - nf.re;
@@ -331,6 +376,7 @@ impl Kernel {
                 }
             }
             ops += (np * 3 + unres.len() * (unres.len() + 2)) as f64;
+            sec!(7);
             // the doubly fast products' factors at this node: A_p = σ_p e^{iΔ_p s}/N_S, B_p = c_p e^{iΔ_p s}/N_S, their
             // largest size and variation over the nodes (g = A_ab B_p: max|g| ≤ maxA maxB, TV(g) ≤ maxA TV(B) + maxB TV(A))
             for &p in &unres {
@@ -351,6 +397,7 @@ impl Kernel {
             let gabs: f64 = (0..np).filter(|&pi| use_pair[pi]).map(|pi| wk(pi) * sig[pi].abs()).sum::<f64>() / ns * h.iter().map(|c| c.abs()).sum::<f64>();
             b_norm += w * gabs * nfa * nfa / (1.0 - nfa).max(1e-3);
             ops += (unres.len() * 8 + np * 2) as f64;
+            sec!(8);
             // r = T⁻¹ σ̃ T⁻† per block -> Ŝ_q += h_q r; the estimate: E = P₂(Wσ) − W(P₂σ) and its mirror, Ŝ'_q += h_q E
             for bi in 0..nb {
                 let (mb, po) = (bsz[bi], poff[bi]);
@@ -386,6 +433,7 @@ impl Kernel {
                 }
                 ops += (2 * mm * mb + 2 * slots * mm + 2 * mm * mb) as f64;
             }
+            sec!(9);
         }
         // the sums in the kernel's layout (eigen-basis indices)
         let kick_of = |sm: &[C64]| -> [f64; 3] {
@@ -426,6 +474,7 @@ impl Kernel {
         // result's slaving error (the first order's error; the result has the second), with the margins of what the
         // linearization leaves out (T⁻¹ − 1 ~ P, the next order ~ P₂/P)
         let b_pair = kd.iter().map(|v| v * v).sum::<f64>().sqrt() / kn * (1.0 + 2.0 * pmax + p2max / pmax.max(1e-300));
+        sec!(10);
         let mut b_dd = 0.0f64;
         // one integration by parts on [0, τ]: |∫g e^{−iωs}| ≤ (|g(0)| + |g(τ)| + ∫|g'|)/|ω|, on the nodes by the factors
         for &(ab, p, om) in &dd {
@@ -444,6 +493,23 @@ impl Kernel {
             }
         }
         ops += (2 * slots * np * 16) as f64;
+        sec!(11);
+        if ton {
+            FDT.with(|c| {
+                let mut a = c.get();
+                for k in 0..12 {
+                    a[k] += tacc[k];
+                }
+                c.set(a);
+            });
+            FDC.with(|c| {
+                let mut a = c.get();
+                for k in 0..12 {
+                    a[k] += cnt[k];
+                }
+                c.set(a);
+            });
+        }
         self.fd.b_pair = b_pair;
         self.fd.b_dd = b_dd;
         self.fd.b_norm = b_norm;

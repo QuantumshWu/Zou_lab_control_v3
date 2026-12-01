@@ -39,6 +39,57 @@ thread_local! {
     });
 }
 thread_local! {
+    /// LIMIT_S part 8 (diagnostic, `LIMS_KT16=1`): the explicit step's parts in TSC cycles: before the pieces, a piece's
+    /// input, the whole run, the jump search, readings and the rest of a piece, the run to s*, a jump's emission and
+    /// loss, after the pieces (diffusion, flow)
+    pub(crate) static XT: std::cell::Cell<[u64; 8]> = const { std::cell::Cell::new([0; 8]) };
+}
+thread_local! {
+    /// LIMIT_S part 8 (diagnostic): "after pieces" split: channels + gradient moment, fast part, diffusion, the rest
+    pub(crate) static XT2: std::cell::Cell<[u64; 4]> = const { std::cell::Cell::new([0; 4]) };
+}
+thread_local! {
+    /// LIMIT_S part 8 (diagnostic): counted work of the whole runs, the runs to s*, the fast part, the whole steps
+    pub(crate) static XW: std::cell::Cell<[f64; 4]> = const { std::cell::Cell::new([0.0; 4]) };
+}
+fn xw(k: usize, w: f64) {
+    XW.with(|c| {
+        let mut a = c.get();
+        a[k] += w;
+        c.set(a);
+    });
+}
+thread_local! {
+    /// LIMIT_S part 8 (diagnostic): the existing step's fast part, TSC cycles
+    pub(crate) static EXT_FAST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+pub(crate) const XT2_NAMES: [&str; 4] = ["channels, gradient moment", "fast part", "diffusion", "noise, flow, rest"];
+#[inline]
+fn xt2(on: bool, k: usize, t: &mut u64) {
+    if on {
+        let now = motion_core::kt::rdtsc();
+        XT2.with(|c| {
+            let mut a = c.get();
+            a[k] += now.wrapping_sub(*t);
+            c.set(a);
+        });
+        *t = now;
+    }
+}
+pub(crate) const XT_NAMES: [&str; 8] = ["before pieces", "piece input", "whole run", "jump search", "readings, rest", "run to s*", "jump: emit, loss", "after pieces"];
+#[inline]
+fn xt(on: bool, k: usize, t: &mut u64) {
+    if on {
+        let now = motion_core::kt::rdtsc();
+        XT.with(|c| {
+            let mut a = c.get();
+            a[k] += now.wrapping_sub(*t);
+            c.set(a);
+        });
+        *t = now;
+    }
+}
+thread_local! {
     static KERNELS16: std::cell::RefCell<(crate::limit_f16::Kernel, crate::limit_f16::Kernel)> = std::cell::RefCell::new({
         let mut a = crate::limit_f16::Kernel::default();
         a.taylor = 3;
@@ -79,6 +130,8 @@ impl Step {
         let tm = t0 + half;
         let refuse = |reason: String| StepError::Refused(Refused { t: t0, reason }, Work(0.0));
         let tol = f64::from_bits(KERNEL_TOL.load(std::sync::atomic::Ordering::Relaxed));
+        let xon = KT16.load(std::sync::atomic::Ordering::Relaxed);
+        let mut tx = if xon { motion_core::kt::rdtsc() } else { 0 };
         crate::reference::REF_SCOPE.with(|c| c.set(true));
         let made = Reference::at(&|p| ctx.potential(p), &state.r, &state.kappa, half, hm);
         crate::reference::REF_SCOPE.with(|c| c.set(false));
@@ -193,7 +246,9 @@ impl Step {
         let mut next_stop = 0usize;
         let mut buf: Vec<C64> = Vec::with_capacity(n);
         let mut pieces = 0usize;
+        xt(xon, 0, &mut tx);
         loop {
+            xt(xon, 6, &mut tx);
             pieces += 1;
             if pieces > 10_000 {
                 return Err(refuse("the prototype's explicit step does not end".into()));
@@ -220,10 +275,14 @@ impl Step {
             }
             let inp = In16 { n, blocks: &ctx.blocks, g0: &g0, gk, sums, lag: (s_a / tau - 0.5, tau), grads: grads.clone(), tau: len, x0: &x_a, tol, cap: None, kick_scale: KICK_SCALED.load(std::sync::atomic::Ordering::Relaxed).then(|| predicted.iter().map(|p| p.abs()).fold(0.0, f64::max).max(1e-6)) };
             let target = log_threshold - law_a;
+            xt(xon, 1, &mut tx);
             let (jump, k_part, law_part, x_end, reads, xm) = KERNELS16.with(|kk| {
                 let mut kk = kk.borrow_mut();
                 let (whole, part) = &mut *kk;
+                whole.timing = xon;
+                part.timing = xon;
                 whole.run(&inp);
+                xt(xon, 2, &mut tx);
                 jsample(&inp, s_a, tau, 0.0, &*whole);
                 RUN_SUMS.with(|c| {
                     let mut x = c.get();
@@ -269,6 +328,7 @@ impl Step {
                     });
                 }
                 let jump = whole.jump_time(&inp, target, 1e-12 * tau);
+                xt(xon, 3, &mut tx);
                 let mut centre = [0.0f64; 16];
                 centre[..n].copy_from_slice(&whole.centre[..n]);
                 let back = move |x: &mut Vec<C64>, s: f64| {
@@ -298,6 +358,7 @@ impl Step {
                     // books its dense output's
                     kernel_err += whole.walk_err * end;
                 }
+                let wk_a = work;
                 if whole.walk_gaps > 0 {
                     // the Taylor terms beyond the three the work counts, one block-dense product each
                     work += (whole.walk_terms as f64 - 3.0 * whole.walk_gaps as f64).max(0.0) * (n * n) as f64 * COMPLEX;
@@ -314,6 +375,9 @@ impl Step {
                 if WORK7.load(std::sync::atomic::Ordering::Relaxed) && whole.fest_discard > 0 {
                     // LIMIT_S part 7: the run a Filon rerun discarded
                     work += 8.0 * (n * n * n) as f64 * COMPLEX + (whole.fest_discard * (3 * inp.gk.len() + 4 * sum_slots.len()) * n * n) as f64 * COMPLEX;
+                }
+                if xon {
+                    xw(0, work - wk_a);
                 }
                 let mut reads: Vec<(usize, f64, Vec<C64>, f64)> = Vec::new();
                 while next_stop < stops.len() {
@@ -353,7 +417,9 @@ impl Step {
                             fresh.magnus2 = true;
                             *part = fresh;
                         }
+                        xt(xon, 4, &mut tx);
                         part.run(&inp2);
+                        xt(xon, 5, &mut tx);
                         jsample(&inp2, s_a, tau, 1.0, &*part);
                         if let Some(Some((dir, most))) = JDUMP.get() {
                             // LIMIT_S part 5 (diagnostic): the piece's input when the search and the run to s* disagree
@@ -464,6 +530,7 @@ impl Step {
                         }
                         // LIMIT_S part 3: the walk to the jump, and the jump search's partial gap (its Ω₂ left out)
                         kernel_err += part.walk_err * sj + whole.gap_err_at(sj) * sj;
+                        let wk_b = work;
                         if part.walk_gaps > 0 {
                             work += (part.walk_terms as f64 - 3.0 * part.walk_gaps as f64).max(0.0) * (n * n) as f64 * COMPLEX;
                         }
@@ -483,10 +550,14 @@ impl Step {
                         if WORK7.load(std::sync::atomic::Ordering::Relaxed) && part.fest_discard > 0 {
                             work += 8.0 * (n * n * n) as f64 * COMPLEX + (part.fest_discard * (3 * inp.gk.len() + 4 * sum_slots.len()) * n * n) as f64 * COMPLEX;
                         }
+                        if xon {
+                            xw(1, work - wk_b);
+                        }
                         (Some(sj), part.kick, part.law, x, reads, xm)
                     }
                 }
             });
+            xt(xon, 4, &mut tx);
             if xm.is_some() {
                 x_mid = xm;
             }
@@ -543,6 +614,7 @@ impl Step {
                 }
             }
         }
+        xt(xon, 6, &mut tx);
         if next_stop < stops.len() {
             let (rows, lifted, _) = ctx.rows(&mid, &x_a);
             let norm: f64 = x_a.iter().map(|c| c.norm_sqr()).sum();
@@ -555,15 +627,23 @@ impl Step {
         let x_m = x_mid.expect("the middle is passed");
         // the diffusion as the existing step takes it on an explicit model: the channels at the middle, the node's
         // second moment, the fast part (its non-positive part kept pending where `pending_on`)
+        let mut t2 = tx;
         let (channels, w) = channels_at(&ctx.channels, &[&mid], &[1.0], &at_middle);
         work += w.0;
         let (gradient, w) = mid.gradient_moment(&at_middle, &x_m);
         work += w.0;
+        xt2(xon, 0, &mut t2);
         let beat = nu.iter().map(|v| v.abs()).fold(0.0, f64::max);
+        let wk_f = work;
         let (fast_k, fast_account) = explicit_fast_part(nodes, [t0, tm, t0 + tau], &beats, &ctx.blocks, v, &state_doppler, beat, tau, &mut work)?;
+        if xon {
+            xw(2, work - wk_f);
+        }
+        xt2(xon, 1, &mut t2);
         let fast = Some((&fast_k.0, &fast_k.1));
         let (mut rate, drift, mut scale, w) = diffusion(&channels, model.classes(), &gradient, fast, &x_m);
         work += w.0;
+        xt2(xon, 2, &mut t2);
         let mut pending_end = state.pending;
         if crate::noise::pending_on() {
             let within = crate::noise::LAST_WITHIN.with(|c| c.get());
@@ -621,6 +701,11 @@ impl Step {
         let path = Path { reference, t0, tau, r0: state.r, kappa0: state.kappa, drive: change.map(|c| c / tau), factor: lambda, increment: dw, moment: dz, hbar_over_mass: hm };
         *state = State { t: t0 + tau, r: r1, kappa: k1, psi: psi.iter().map(|c| c.scale(sc)).collect(), jumps: state.jumps, log_norm: law_a, cut: None, pending: pending_end };
         work += 6.0 * COMPLEX * elements as f64 + 6.0 * ELEMENTARY + 60.0 + n as f64 * (ELEMENTARY + 2.0 * COMPLEX);
+        xt2(xon, 3, &mut t2);
+        xt(xon, 7, &mut tx);
+        if xon {
+            xw(3, work);
+        }
         Ok(Stepped { deviation: deviation(&nodes, tau, kernel_err), unresolved: false, lost: None, readings, photons, fast_account, walked, hazard: start_hazard, jump_work, path: Some(path), work: Work(work) })
     }
 }

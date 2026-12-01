@@ -33,6 +33,8 @@ mod limit_f16;
 mod limit_f_closed;
 // LIMIT_S part 7: the kick's sums by the dressed quadrature (LIMS_FDRESS=1)
 mod limit_s_fdress;
+// LIMIT_S part 8: the dressed quadrature at its arithmetic (LIMS_FD8=1)
+mod limit_s_fd8;
 #[cfg(test)]
 mod limit_f_tests;
 #[cfg(test)]

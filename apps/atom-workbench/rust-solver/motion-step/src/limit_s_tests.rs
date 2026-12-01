@@ -42,6 +42,17 @@ fn limit_s_pair() {
         motion_model::limit_a_counters::NODE_STAGES_ON.store(stages && mode == 1, Relaxed);
         crate::noise::NX_SUMS.with(|c| c.set([0.0; 6]));
         let t0 = std::time::Instant::now();
+        let c0 = motion_core::kt::rdtsc();
+        crate::step::EXT_FAST.with(|c| c.set(0));
+        if mode == 1 {
+            crate::step::XT.with(|c| c.set([0; 8]));
+            crate::step::XT2.with(|c| c.set([0; 4]));
+            crate::step::XW.with(|c| c.set([0.0; 4]));
+            crate::limit_f16::W2T.with(|c| c.set([0; 4]));
+            crate::limit_f16::W2C.with(|c| c.set([0.0; 4]));
+            crate::limit_s_fdress::FDT.with(|c| c.set([0; 12]));
+            crate::limit_s_fdress::FDC.with(|c| c.set([0.0; 12]));
+        }
         let mut made = 0u64;
         let o: Vec<_> = (0..ntraj)
             .map(|id| {
@@ -51,6 +62,34 @@ fn limit_s_pair() {
             })
             .collect();
         us[mode] = t0.elapsed().as_secs_f64() / made.max(1) as f64 * 1e6;
+        if mode == 0 && crate::step::KT16.load(Relaxed) {
+            let cyc_per_us = motion_core::kt::rdtsc().wrapping_sub(c0) as f64 / (t0.elapsed().as_secs_f64() * 1e6);
+            eprintln!("LIMS8 existing step: fast part {:.1} us a step of {:.1}", crate::step::EXT_FAST.with(|c| c.get()) as f64 / cyc_per_us / made.max(1) as f64, us[0]);
+        }
+        if mode == 1 && crate::step::KT16.load(Relaxed) {
+            // LIMIT_S part 8: the prototype's step by parts (µs a step; TSC cycles to µs by this loop's own rate)
+            let cyc_per_us = motion_core::kt::rdtsc().wrapping_sub(c0) as f64 / (t0.elapsed().as_secs_f64() * 1e6);
+            let per = made.max(1) as f64;
+            let x = crate::step::XT.with(|c| c.get());
+            let tot: u64 = x.iter().sum();
+            eprintln!("LIMS8 step parts (us a step; TSC {:.1} cycles/us; sum {:.1} of {:.1}): {}", cyc_per_us, tot as f64 / cyc_per_us / per, us[1], crate::step::XT_NAMES.iter().zip(x.iter()).map(|(nm, v)| format!("{nm} {:.1}", *v as f64 / cyc_per_us / per)).collect::<Vec<_>>().join(", "));
+            let xw = crate::step::XW.with(|c| c.get());
+            let x2 = crate::step::XT2.with(|c| c.get());
+            eprintln!("LIMS8 counted work a step: whole runs {:.4e} (per us {:.0}), runs to s* {:.4e} (per us {:.0}), fast part {:.4e} (per us {:.0}), whole step {:.4e} (per us {:.0}); the rest {:.4e} (per us {:.0})", xw[0] / per, xw[0] / per / (x[2] as f64 / cyc_per_us / per), xw[1] / per, xw[1] / per / (x[5] as f64 / cyc_per_us / per).max(1e-9), xw[2] / per, xw[2] / per / (x2[1] as f64 / cyc_per_us / per).max(1e-9), xw[3] / per, xw[3] / per / us[1], (xw[3] - xw[0] - xw[1] - xw[2]) / per, (xw[3] - xw[0] - xw[1] - xw[2]) / per / (us[1] - (x[2] + x[5] + x2[1]) as f64 / cyc_per_us / per));
+            eprintln!("LIMS8 after pieces (us a step): {}", crate::step::XT2_NAMES.iter().zip(x2.iter()).map(|(nm, v)| format!("{nm} {:.1}", *v as f64 / cyc_per_us / per)).collect::<Vec<_>>().join(", "));
+            let w2 = crate::limit_f16::W2T.with(|c| c.get());
+            let w2c = crate::limit_f16::W2C.with(|c| c.get());
+            eprintln!("LIMS8 walk small (us a step): {}; counts a walked node: small Omega_2 elements {:.1}, N combos x powers {:.1}, small first-order elements {:.1} ({:.1} nodes a step)", crate::limit_f16::W2T_NAMES.iter().zip(w2.iter()).map(|(nm, v)| format!("{nm} {:.1}", *v as f64 / cyc_per_us / per)).collect::<Vec<_>>().join(", "), w2c[1] / w2c[0].max(1.0), w2c[2] / w2c[0].max(1.0), w2c[3] / w2c[0].max(1.0), w2c[0] / per);
+            let ns = crate::step::kt16_ns();
+            eprintln!("LIMS8 kernel sections (us a step, whole + to s*): {}", crate::limit_f16::SECTIONS16.iter().zip(ns.iter()).map(|(nm, v)| format!("{nm} {:.1}", *v as f64 / 1e3 / per)).collect::<Vec<_>>().join(", "));
+            let f = crate::limit_s_fdress::FDT.with(|c| c.get());
+            let ftot: u64 = f.iter().sum();
+            let names: &[&str] = if crate::limit_s_fd8::FD8.load(Relaxed) == 1 { &crate::limit_s_fd8::FD8T_NAMES } else { &crate::limit_s_fdress::FDT_NAMES };
+            eprintln!("LIMS8 dressed quadrature (us a step; sum {:.1}): {}", ftot as f64 / cyc_per_us / per, names.iter().zip(f.iter()).map(|(nm, v)| format!("{nm} {:.1}", *v as f64 / cyc_per_us / per)).collect::<Vec<_>>().join(", "));
+            let q = crate::limit_s_fdress::FDC.with(|c| c.get());
+            let r = q[0].max(1.0);
+            eprintln!("LIMS8 dressed quadrature counts: runs {} ({:.2} a step); a run: nodes {:.1}, sum_b mb^3 a node {:.1}, sum_b mb^2 a node {:.1}, unresolved {:.1}, unres*m^2 {:.0}, cancel {:.1}, doubly fast {:.1}, used pairs a node {:.1}, slots {:.1}, pairs {:.1}, m {:.1}", q[0], q[0] / per, q[1] / r, q[2] / q[1].max(1.0), q[3] / q[1].max(1.0), q[4] / r, q[5] / r, q[6] / r, q[7] / r, q[8] / q[1].max(1.0), q[9] / r, q[10] / r, q[11] / r);
+        }
         let x = crate::noise::NX_SUMS.with(|c| c.get());
         white[mode] = x[4] / x[5].max(1e-300);
         for out in &o {
@@ -100,6 +139,12 @@ fn limit_s_pair() {
             let tot: u64 = ns.iter().take(7).sum();
             eprintln!("LIMS6 GX whole runs {}: Taylor terms a gap {:.2}, gaps a run {:.1}, x2 ops a run {:.3e}, walk_err mean {:.2e}; runs to s* {} mean points {:.1}; small x2 entries a run {:.1}; sections (us a whole run) {}", x[0], x[1] / x[2].max(1.0), x[2] / x[0], x[3] / x[0], x[4] / x[0], x[5], x[6] / x[5].max(1.0), x[7] / x[0], crate::limit_f16::SECTIONS16.iter().zip(ns.iter()).map(|(n, v)| format!("{n} {:.1}", *v as f64 / 1e3 / x[0])).collect::<Vec<_>>().join(", "));
             let _ = tot;
+        }
+    }
+    {
+        let x = crate::limit_s_fd8::FD8_CMP.with(|c| c.get());
+        if x[0] > 0.0 {
+            eprintln!("LIMS8 FD8 against part 7 over {} runs: largest |d sums|/max|sums| {:.3e}, largest |d booked|/booked {:.3e}", x[0], x[1], x[2]);
         }
     }
     eprintln!("LIMS4 jumps {} missing the law by > 1e-6: {}, largest miss {:.2e}", crate::step::JUMP_MISS[0].load(Relaxed), crate::step::JUMP_MISS[1].load(Relaxed), f64::from_bits(crate::step::JUMP_MISS[2].load(Relaxed)));
@@ -715,6 +760,9 @@ fn limit_s_check() {
     crate::limit_f16::FEST.store(envf("LIMS_FEST", 0.0) > 0.0, Relaxed);
     crate::limit_f16::FEST_BOOK_ONLY.store(envf("LIMS_FEST", 0.0) == 2.0, Relaxed);
     crate::limit_s_fdress::FDRESS.store(envf("LIMS_FDRESS", 0.0) > 0.0, Relaxed);
+    crate::limit_s_fd8::FD8.store(envf("LIMS_FD8", 0.0) as u8, Relaxed);
+    crate::limit_f16::FTZ.store(envf("LIMS_FTZ", 0.0) > 0.0, Relaxed);
+    crate::limit_f16::W8.store(envf("LIMS_W8", 0.0) > 0.0, Relaxed);
     for path in files.iter().take(most) {
         let own = crate::step::OwnedIn::read(path.to_str().unwrap());
         let m = own.meta.clone();

@@ -865,7 +865,12 @@ impl Step {
             let beat = nu.iter().map(|v| v.abs()).fold(0.0, f64::max);
             let _pk = crate::prof::section(crate::prof::Id::KfTotal);
             // LIMIT_S part 2: the one place both steps take the fast part from (`explicit_fast_part`)
+            let xf = motion_core::kt::rdtsc();
             let (k, account) = explicit_fast_part([minus, &mid, plus], [t0, tm, t0 + tau], &beats, &ctx.blocks, v, &state_doppler, beat, tau, &mut work)?;
+            if KT16.load(std::sync::atomic::Ordering::Relaxed) {
+                // LIMIT_S part 8 (diagnostic): the existing step's fast part, TSC cycles
+                EXT_FAST.with(|c| c.set(c.get() + motion_core::kt::rdtsc().wrapping_sub(xf)));
+            }
             fast_account = account;
             fast_k = Some(k);
         }

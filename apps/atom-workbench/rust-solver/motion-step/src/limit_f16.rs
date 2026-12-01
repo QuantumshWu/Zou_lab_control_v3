@@ -103,6 +103,26 @@ pub(crate) struct StepIn<'a> {
     pub kick_scale: Option<f64>,
 }
 
+thread_local! {
+    /// LIMIT_S part 8 (diagnostic): the walk's "small" section in TSC cycles: N at the node, the small Ω₂ elements, the
+    /// block commutators, the small first-order elements; counts: nodes, Σ small Ω₂ elements, Σ N's combos×powers,
+    /// Σ small first-order elements
+    pub(crate) static W2T: std::cell::Cell<[u64; 4]> = const { std::cell::Cell::new([0; 4]) };
+    pub(crate) static W2C: std::cell::Cell<[f64; 4]> = const { std::cell::Cell::new([0.0; 4]) };
+}
+pub(crate) const W2T_NAMES: [&str; 4] = ["N at the node", "small Omega_2 elements", "block commutators", "small first-order elements"];
+#[inline]
+fn w2t(on: bool, k: usize, t: &mut u64) {
+    if on {
+        let now = motion_core::kt::rdtsc();
+        W2T.with(|c| {
+            let mut a = c.get();
+            a[k] += now.wrapping_sub(*t);
+            c.set(a);
+        });
+        *t = now;
+    }
+}
 /// Per-section nanoseconds of the last runs (`Kernel::timing`).
 pub(crate) const SECTIONS16: [&str; 11] = ["decompose", "couplings + forms", "pairs + rule", "phases", "walk", "Filon pairs", "kick", "walk: P,M", "walk: small", "walk: taylor", "walk: x, sums"];
 
@@ -240,6 +260,9 @@ pub(crate) struct Kernel {
     pub node_x2s: Vec<C64>,
     /// LIMIT_S part 7 (`LIMS_FDRESS=1`): what the walk stores at the Gauss nodes for the dressed quadrature
     pub fd: crate::limit_s_fdress::FdStore,
+    /// LIMIT_S part 8 (`LIMS_FD8`): its scratch and absolute booked parts; with `LIMS_FD8=2` part 7's booked (compared)
+    pub fd8: crate::limit_s_fd8::Fd8Scratch,
+    pub fd8_old: f64,
 }
 
 fn tick(on: bool, t: &mut std::time::Instant, acc: &mut u64) {
@@ -440,6 +463,7 @@ fn points_for(bw: f64, tau: f64, tol: f64) -> usize {
 
 impl Kernel {
     pub fn run(&mut self, inp: &StepIn) {
+        let _ftz = FtzGuard::new();
         let lagw = |t: f64, j: Option<usize>| -> f64 {
             match j {
                 None => 1.0,
@@ -1141,10 +1165,22 @@ impl Kernel {
                 }
                 tick(on, &mut c2, &mut self.ns[7]);
                 let (mut o2mr, mut o2mi) = ([0.0f64; 256], [0.0f64; 256]);
+                let mut tw = if on { motion_core::kt::rdtsc() } else { 0 };
+                if on {
+                    W2C.with(|c| {
+                        let mut a = c.get();
+                        a[0] += 1.0;
+                        a[1] += self.x2_small.len() as f64;
+                        a[2] += self.x2_grp.iter().map(|g| g.2 + 1).sum::<usize>() as f64;
+                        a[3] += nsmall as f64;
+                        c.set(a);
+                    });
+                }
                 if m2x {
                     // LIMIT_S part 5: Ω₂ = ½(N(s) − N(s_prev) − [Ω₁, M(s_prev)]) on the regular couplings
                     let (mut nr_, mut ni_) = ([0.0f64; 256], [0.0f64; 256]);
                     self.x2_n_at(s, (&er, &ei, &ir, &ii), (&hr[..kc], &hi[..kc]), nb, &boff, &bsz, &poff, &mut nr_, &mut ni_);
+                    w2t(on, 0, &mut tw);
                     let (mut dr, mut di) = ([0.0f64; 256], [0.0f64; 256]);
                     for pi in 0..np {
                         dr[pi] = nr_[pi] - n_prev_r[pi];
@@ -1158,6 +1194,7 @@ impl Kernel {
                         let (k, k2) = self.x2_combo[ci];
                         self.x2_prev[e] = C64::new(ir[la], ii[la]) * C64::new(er[lc], ei[lc]) * C64::new(hr[k], hi[k]) * C64::new(hr[k2], hi[k2]);
                     }
+                    w2t(on, 1, &mut tw);
                     let (mut mp_r, mut mp_i) = (mpr, mpi);
                     for pi in 0..np {
                         mp_r[pi] -= omr[pi];
@@ -1174,6 +1211,7 @@ impl Kernel {
                     n_prev_r = nr_;
                     n_prev_i = ni_;
                 }
+                w2t(on, 2, &mut tw);
                 for si in 0..nsmall {
                     let (pi, la, lb, ki, g, omega) = small_loc[si];
                     let now = C64::new(ir[la], ii[la]) * C64::new(er[lb], ei[lb]) * C64::new(hr[ki], hi[ki]);
@@ -1182,6 +1220,7 @@ impl Kernel {
                     omi[pi] += add.im;
                     self.small_prev[si] = now;
                 }
+                w2t(on, 3, &mut tw);
                 tick(on, &mut c2, &mut self.ns[8]);
                 let (mut w2r, mut w2i) = ([0.0f64; 16], [0.0f64; 16]);
                 // LIMIT_S part 5: Ω₂y of the exact part (in the exponent), for the booking only
@@ -1558,8 +1597,36 @@ impl Kernel {
             for fi in 0..nfp {
                 use_pair[filon_pi[fi]] = true;
             }
-            let b = self.fdress(inp, &fgmax, &use_pair, &rule);
-            self.booked += b;
+            match crate::limit_s_fd8::FD8.load(std::sync::atomic::Ordering::Relaxed) {
+                0 => {
+                    let b = self.fdress(inp, &fgmax, &use_pair, &rule);
+                    self.booked += b;
+                }
+                1 => self.fdress8(inp, &fgmax, &use_pair, &rule),
+                _ => {
+                    // LIMIT_S part 8 (diagnostic): both; part 7's kept, the differences recorded
+                    let b = self.fdress(inp, &fgmax, &use_pair, &rule);
+                    self.booked += b;
+                    self.fd8_old = b;
+                    let old = self.sums.clone();
+                    let ops7 = self.fd.ops;
+                    let parts7 = (self.fd.b_pair, self.fd.b_dd, self.fd.b_norm);
+                    self.fdress8(inp, &fgmax, &use_pair, &rule);
+                    let big = old.iter().map(|c| c.abs()).fold(1e-300, f64::max);
+                    let d = old.iter().zip(&self.sums).map(|(a, b)| (*a - *b).abs()).fold(0.0, f64::max) / big;
+                    crate::limit_s_fd8::FD8_CMP.with(|c| {
+                        let mut x = c.get();
+                        x[0] += 1.0;
+                        x[1] = x[1].max(d);
+                        c.set(x);
+                    });
+                    self.sums = old;
+                    self.fd.ops = ops7;
+                    self.fd.b_pair = parts7.0;
+                    self.fd.b_dd = parts7.1;
+                    self.fd.b_norm = parts7.2;
+                }
+            }
         }
         if nfp > 0 && !fd {
             if self.leg_m != m {
@@ -1686,6 +1753,30 @@ impl Kernel {
             }
         }
         self.om = t2;
+        if fd {
+            match crate::limit_s_fd8::FD8.load(std::sync::atomic::Ordering::Relaxed) {
+                0 => {}
+                1 => self.fd8_relative(),
+                _ => {
+                    let kn = self.kick.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-300);
+                    let a = self.fd8.abs;
+                    let b8 = (a[0] + a[1] + a[2]) / kn;
+                    let d = (b8 - self.fd8_old).abs() / self.fd8_old.abs().max(1e-300);
+                    let p7 = (self.fd.b_pair, self.fd.b_dd, self.fd.b_norm);
+                    if d > 1e-9 {
+                        static SAID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
+                            eprintln!("LIMS8 FD8 booked differs {d:.3e}: part 7 pair {:.6e} dd {:.6e} norm {:.6e}; FD8 pair {:.6e} dd {:.6e} norm {:.6e}; kd {:?} factor {:.6e} kn {:.6e} points {} tau {:.4e}", p7.0, p7.1, p7.2, a[0] / kn, a[1] / kn, a[2] / kn, self.fd8.kd, self.fd8.pair_factor, kn, self.points, inp.tau);
+                        }
+                    }
+                    crate::limit_s_fd8::FD8_CMP.with(|c| {
+                        let mut x = c.get();
+                        x[2] = x[2].max(d);
+                        c.set(x);
+                    });
+                }
+            }
+        }
         tick(on, &mut clock, &mut self.ns[6]);
         self.rates = rates;
         self.filon_est = 0.0;
@@ -2288,6 +2379,37 @@ pub(crate) static KEEP_ALL: std::sync::atomic::AtomicBool = std::sync::atomic::A
 /// LIMIT_S part 5 (`LIMS_M2X=1`, default off): the walk's (and the partial gaps') second Magnus term of the regular
 /// couplings exactly (`Kernel::x2_prepare`), the endpoint formula kept only where a small element takes part.
 pub(crate) static M2X: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// LIMIT_S part 8 (`LIMS_FTZ=1`, default off): the run with subnormal results flushed to zero and subnormal inputs read as
+/// zero (MXCSR FTZ|DAZ), the caller's mode restored after it. What it changes is below 2.2e-308 absolute in each
+/// operation; what it saves is the microcode assist each subnormal operand or result costs (states that hold almost
+/// nothing: their products with each other fall below the normal range).
+pub(crate) static FTZ: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// LIMIT_S part 8 (`LIMS_W8=1`, default off): the exact Ω₂'s small-element series stopped by |t|² < (1e-18|μ₀|)² (the
+/// same rule as |t| < 1e-18|μ₀|, without a hypot a term), the block commutators at a fixed size.
+pub(crate) static W8: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) struct FtzGuard(Option<u32>);
+impl FtzGuard {
+    #[allow(deprecated)]
+    pub(crate) fn new() -> FtzGuard {
+        if FTZ.load(std::sync::atomic::Ordering::Relaxed) {
+            unsafe {
+                let old = std::arch::x86_64::_mm_getcsr();
+                std::arch::x86_64::_mm_setcsr(old | 0x8040);
+                FtzGuard(Some(old))
+            }
+        } else {
+            FtzGuard(None)
+        }
+    }
+}
+impl Drop for FtzGuard {
+    #[allow(deprecated)]
+    fn drop(&mut self) {
+        if let Some(old) = self.0 {
+            unsafe { std::arch::x86_64::_mm_setcsr(old) }
+        }
+    }
+}
 /// LIMIT_S part 5 (`LIMF_DRESS9` bit 16): every Filon pair dressed (its envelope and its cross term), not only those the
 /// node spacing leaves unresolved.
 pub(crate) static DRESS9_EVERY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -2312,6 +2434,22 @@ fn blk_mv(xr: &[f64; 256], xi: &[f64; 256], po: usize, m: usize, vr: &[f64; 16],
 /// over the gap), into `out`.
 #[allow(clippy::too_many_arguments)]
 fn x2_omega2(o1: (&[f64; 256], &[f64; 256]), mp: (&[f64; 256], &[f64; 256]), dn: (&[f64; 256], &[f64; 256]), nb: usize, bsz: &[usize; 4], poff: &[usize; 4], out_r: &mut [f64; 256], out_i: &mut [f64; 256]) {
+    if W8.load(std::sync::atomic::Ordering::Relaxed) {
+        // LIMIT_S part 8: Ω₁M and MΩ₁ as fixed-size block products
+        for bi in 0..nb {
+            let (m, po) = (bsz[bi], poff[bi]);
+            let mm = m * m;
+            let (mut ar, mut ai) = ([0.0f64; 256], [0.0f64; 256]);
+            let (mut br, mut bi_) = ([0.0f64; 256], [0.0f64; 256]);
+            crate::limit_s_fd8::mmul(&o1.0[po..po + mm], &o1.1[po..po + mm], &mp.0[po..po + mm], &mp.1[po..po + mm], m, &mut ar[..mm], &mut ai[..mm]);
+            crate::limit_s_fd8::mmul(&mp.0[po..po + mm], &mp.1[po..po + mm], &o1.0[po..po + mm], &o1.1[po..po + mm], m, &mut br[..mm], &mut bi_[..mm]);
+            for e in 0..mm {
+                out_r[po + e] = 0.5 * (dn.0[po + e] - (ar[e] - br[e]));
+                out_i[po + e] = 0.5 * (dn.1[po + e] - (ai[e] - bi_[e]));
+            }
+        }
+        return;
+    }
     for bi in 0..nb {
         let (m, po) = (bsz[bi], poff[bi]);
         for r in 0..m {
@@ -2352,6 +2490,28 @@ fn x2_gap(z: &[C64; 5], omega: C64, s0: f64, h: f64) -> C64 {
     let zh = C64::new(-omega.im * h, omega.re * h);
     let mut mu = [C64::ZERO; 5];
     let mut term = C64::ONE;
+    if W8.load(std::sync::atomic::Ordering::Relaxed) {
+        for k in 0..60 {
+            let mut most = 0.0f64;
+            for e in 0..=top {
+                let t = term.scale(1.0 / (k + e + 1) as f64);
+                mu[e] += t;
+                most = most.max(t.re * t.re + t.im * t.im);
+            }
+            let lim = 1e-18 * mu[0].abs().max(1e-300);
+            if most < lim * lim {
+                break;
+            }
+            term = term * zh.scale(1.0 / (k + 1) as f64);
+        }
+        let mut acc = C64::ZERO;
+        let mut hp = h;
+        for e in 0..=top {
+            acc += q[e] * mu[e].scale(hp);
+            hp *= h;
+        }
+        return acc;
+    }
     for k in 0..60 {
         let mut most = 0.0f64;
         for e in 0..=top {
