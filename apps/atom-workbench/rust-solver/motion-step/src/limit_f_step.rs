@@ -959,6 +959,8 @@ pub(crate) fn mstep_init() {
         lc::LEAN_PIECE.store(f("LIMF_LEANP", 1.0) > 0.0, Relaxed);
         // LIMIT_S part 2: the explicit models' steps to the prototype's explicit whole step only where asked (LIMF_X=1)
         KERNEL_EXPLICIT.store(f("LIMF_X", 0.0) > 0.0, Relaxed);
+        // LIMIT_S part 3: the explicit kernel's walk under error control, its rests booked (LIMS_WALK=1)
+        crate::limit_f16::WALK_CTL.store(f("LIMS_WALK", 0.0) > 0.0, Relaxed);
         lc::LEAN_F32.store(b("LIMF_LEANK"), Relaxed);
         lc::F64_KERNEL.store(f("LIMF_KF32", 1.0) == 0.0, Relaxed);
         lc::LEAN_JK.store(b("LIMF_JK"), Relaxed);

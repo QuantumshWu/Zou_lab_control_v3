@@ -7,6 +7,8 @@
 
 /// LIMIT_S part 2: the explicit models' steps to the prototype (`LIMF_X=1`).
 pub(crate) static KERNEL_EXPLICIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// LIMIT_S part 3: the steps handed to the existing step because the walk was unresolved (`LIMS_WALK=1`).
+pub(crate) static WALK_UNRESOLVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 thread_local! {
     static KERNELS16: std::cell::RefCell<(crate::limit_f16::Kernel, crate::limit_f16::Kernel)> = std::cell::RefCell::new({
@@ -198,7 +200,31 @@ impl Step {
                     }
                 };
                 let end = jump.unwrap_or(len);
+                // LIMIT_S part 3: a walk whose own error is not below the state itself (its e^Ω not resolved, or its
+                // rounding as large as the result) carries no information: the existing step takes this step (the
+                // prototype's fallback, an unwind without the panic hook)
+                if crate::limit_f16::WALK_CTL.load(std::sync::atomic::Ordering::Relaxed) && !(whole.walk_err < 1.0) {
+                    if WALK_UNRESOLVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                        eprintln!("LIMS3 unresolved: tau {tau:.4} piece {len:.4} from {s_a:.4} walk_err {:.3e} next-term {:.3e} rmax {:.3e} terms {} gaps {} points {}", whole.walk_err, whole.walk_lower, whole.walk_rmax, whole.walk_terms, whole.walk_gaps, whole.points);
+                    }
+                    std::panic::resume_unwind(Box::new("walk unresolved"));
+                }
+                if !whole.walk_err.is_finite() {
+                    static SAID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                    if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 {
+                        eprintln!("LIMS3 walk not finite: tau {tau:.4} piece {len:.4} points {} gaps {} terms {} rmax {:.3e}", whole.points, whole.walk_gaps, whole.walk_terms, whole.walk_rmax);
+                    }
+                }
                 kernel_err += whole.booked.max(tol) * end;
+                if jump.is_none() {
+                    // LIMIT_S part 3: the walk's rests (relative to the state) over the piece, as the existing step
+                    // books its dense output's
+                    kernel_err += whole.walk_err * end;
+                }
+                if whole.walk_gaps > 0 {
+                    // the Taylor terms beyond the three the work counts, one block-dense product each
+                    work += (whole.walk_terms as f64 - 3.0 * whole.walk_gaps as f64).max(0.0) * (n * n) as f64 * COMPLEX;
+                }
                 work += 8.0 * (n * n * n) as f64 * COMPLEX + (whole.points.max(1) * (3 * inp.gk.len() + 4 * sum_slots.len()) * n * n) as f64 * COMPLEX;
                 let mut reads: Vec<(usize, f64, Vec<C64>, f64)> = Vec::new();
                 while next_stop < stops.len() {
@@ -231,6 +257,15 @@ impl Step {
                         // the kick and the state at the jump: the kernel again on [s_a, s_a + s*]
                         let inp2 = In16 { tau: sj, gk: inp.gk.clone(), sums: inp.sums.clone(), grads: inp.grads.clone(), ..inp };
                         part.run(&inp2);
+                        if crate::limit_f16::WALK_CTL.load(std::sync::atomic::Ordering::Relaxed) && !(part.walk_err < 1.0) {
+                            WALK_UNRESOLVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            std::panic::resume_unwind(Box::new("walk unresolved"));
+                        }
+                        // LIMIT_S part 3: the walk to the jump, and the jump search's partial gap (its Ω₂ left out)
+                        kernel_err += part.walk_err * sj + whole.gap_err_at(sj) * sj;
+                        if part.walk_gaps > 0 {
+                            work += (part.walk_terms as f64 - 3.0 * part.walk_gaps as f64).max(0.0) * (n * n) as f64 * COMPLEX;
+                        }
                         let mut x = part.x_end.clone();
                         let mut c2 = [0.0f64; 16];
                         c2[..n].copy_from_slice(&part.centre[..n]);

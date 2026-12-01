@@ -89,7 +89,9 @@ pub(crate) fn scene(name: &str, tau: f64) -> (Model, usize, Vec<State>) {
     let steps = envf("LIMA_STEPS", 200.0);
     let end = steps * tau;
     let (mut model, _) = Model::build(scene, atom, tweezer, Retained { states: (0..GROUND).collect() }, None, end + 1.0, &|_, _| 0.0).unwrap();
-    let start = Start { trajectory: 3, state: g, r: [0.05, 0.0, 0.0], kappa: [1.0, -1.0, 0.5] };
+    // LIMIT_S part 3: the start's κ from LIMS_K ("kx,ky,kz", a hot atom's), else the cold one
+    let k0: [f64; 3] = std::env::var("LIMS_K").ok().map(|v| { let x: Vec<f64> = v.split(',').map(|t| t.parse().unwrap()).collect(); [x[0], x[1], x[2]] }).unwrap_or([1.0, -1.0, 0.5]);
+    let start = Start { trajectory: 3, state: g, r: [0.05, 0.0, 0.0], kappa: k0 };
     let first = Trajectory { start: start.clone(), seed: 1, lattice: 2.0 * tau, end, spacing: 1.0 }.run(&model, tau, &[end], &Reads::default());
     model.buy(&first.walked).unwrap();
     let every = Trajectory { start, seed: 1, lattice: 2.0 * tau, end, spacing: tau }.run(&model, tau, &[end], &Reads::default());
@@ -1244,6 +1246,8 @@ fn limit_f9() {
     kern.taylor = envf("LIMF_TAYLOR9", 3.0) as usize;
     kern.magnus2 = true;
     kern.force_points = envf("LIMF_POINTS9", 0.0) as usize;
+    crate::limit_f16::WALK_CTL.store(envf("LIMS_WALK", 0.0) > 0.0, std::sync::atomic::Ordering::Relaxed);
+    let mut worst_ratio = 0.0f64;
     let (mut e_kick, mut e_law, mut e_x) = (0.0f64, 0.0f64, 0.0f64);
     let (mut ex_psi, mut ker_psi, mut ex_law, mut compared) = (0.0f64, 0.0f64, 0.0f64, 0usize);
     let (mut t_sum, mut pts, mut ex_time) = (0.0f64, 0usize, 0.0f64);
@@ -1363,6 +1367,30 @@ fn limit_f9() {
                 }
             }
             eprintln!("LIMF9   couplings by |ω| band (<50, 50-500, 500-1200, >=1200 rad/us): max |c|/|ω| {:.2e} {:.2e} {:.2e} {:.2e}; max |c| {:.2e} {:.2e} {:.2e} {:.2e} rad/us", bands[0], bands[1], bands[2], bands[3], most_c[0], most_c[1], most_c[2], most_c[3]);
+        }
+        if envf("LIMS_INTERP", 0.0) > 0.0 {
+            // LIMIT_S part 3: the model's generator along the step's straight path against the kernel's quadratic
+            // through the three nodes, at s = t/τ − ½ in {±1/4, ±3/8}: the largest element difference per slot, and
+            // Σ_slots max|ΔG|·τ (rad, a bound on the state error a step's interpolation can make)
+            let (mut worst, mut scale_g) = (0.0f64, 0.0f64);
+            for &s in &[-0.375f64, -0.25, 0.25, 0.375] {
+                let at = model.node(std::array::from_fn(|a| rh[a] + v[a] * s * tau), kh, tm + s * tau, motion_model::Making::default()).unwrap();
+                let mut sum = 0.0;
+                for &k in &active {
+                    let (gm, gc, gp, gt) = (minus.generator(k), mid.generator(k), plus.generator(k), at.generator(k));
+                    let mut most = 0.0f64;
+                    for e in 0..n * n {
+                        let c1 = gp[e] - gm[e];
+                        let c2 = (gp[e] + gm[e] - gc[e].scale(2.0)).scale(2.0);
+                        let q = gc[e] + c1.scale(s) + c2.scale(s * s);
+                        most = most.max((gt[e] - q).abs());
+                        scale_g = scale_g.max(gc[e].abs());
+                    }
+                    sum += most;
+                }
+                worst = worst.max(sum);
+            }
+            eprintln!("LIMS3 interp |kappa| {:.0} |v|tau {:.3} um: sum over slots of max|dG| {:.3e} rad/us (largest |G| element {:.1e}), times tau {:.3e} rad", st.kappa.iter().map(|k| k * k).sum::<f64>().sqrt(), (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt() * tau, worst, scale_g, worst * tau);
         }
         let sum_slots: Vec<usize> = std::iter::once(0).chain(active.iter().copied().filter(|&k| k > 0)).collect();
         let mut sums: Vec<(f64, C64, Option<usize>)> = Vec::new();
@@ -1655,6 +1683,16 @@ fn limit_f9() {
         e_law = e_law.max((kern.law - law_ref).abs());
         let xn = x.iter().map(|c| c.norm_sqr()).sum::<f64>().sqrt();
         e_x = e_x.max((0..n).map(|p| (kern.x_end[p] - x[p]).abs()).fold(0.0, f64::max) / xn);
+        {
+            // LIMIT_S part 3: the walk's booked error (relative to the state) against RK4's x_end and law/2
+            let ex1 = (0..n).map(|p| (kern.x_end[p] - x[p]).norm_sqr()).sum::<f64>().sqrt() / xn;
+            let el1 = (kern.law - law_ref).abs();
+            let truth = ex1.max(0.5 * el1);
+            let booked = kern.walk_err.max(kern.booked.max(tol));
+            worst_ratio = worst_ratio.max(truth / booked);
+            eprintln!("LIMS3 lower |kappa| {:.0}: next-term estimate {:.2e}; truth/next {:.2e}", st.kappa.iter().map(|k| k * k).sum::<f64>().sqrt(), kern.walk_lower, truth / kern.walk_lower.max(kern.booked.max(tol)));
+            eprintln!("LIMS3 walk |kappa| {:.0}: points {} gaps {} terms/gap {:.2} rmax {:.2e}; booked walk {:.2e} (with tol {:.2e}); RK4 x_end rel {:.2e} law {:.2e}; truth/booked {:.2e}", st.kappa.iter().map(|k| k * k).sum::<f64>().sqrt(), kern.points, kern.walk_gaps, kern.walk_terms as f64 / kern.walk_gaps.max(1) as f64, kern.walk_rmax, kern.walk_err, booked, ex1, el1, truth / booked);
+        }
         // the existing step from the same state
         let mut ex = st.clone();
         let mut br = crate::brownian::Brownian::new(1, 3, 2.0 * tau);
@@ -1681,6 +1719,7 @@ fn limit_f9() {
     eprintln!("LIMF9 {name} chain {chain} tau {tau}: kernel {:.2} us a step (no-jump part, mean of the least of 5 x 10), points up to {pts}, Filon pairs {}, small entries {}; the existing step {:.0} us (one attempt, mean)", t_sum / np, kern.filon.len(), kern.small.len(), ex_time / np);
     eprintln!("LIMF9   sections (last state, us): {}", crate::limit_f16::SECTIONS16.iter().zip(kern.ns.iter()).map(|(nm, ns)| format!("{nm} {:.2}", *ns as f64 * 1e-3)).collect::<Vec<_>>().join(", "));
     eprintln!("LIMF9   kernel against RK4: kick rel {e_kick:.2e}, law abs {e_law:.2e}, x_end rel {e_x:.2e}");
+    eprintln!("LIMS3 worst truth/booked {worst_ratio:.2e} (WALK_CTL {})", crate::limit_f16::WALK_CTL.load(std::sync::atomic::Ordering::Relaxed));
     eprintln!("LIMF9   on {compared} no-jump steps: 1 - |<psi|ref>| existing {ex_psi:.2e}, kernel {ker_psi:.2e}; law abs existing {ex_law:.2e}, kernel {e_law:.2e}");
 }
 

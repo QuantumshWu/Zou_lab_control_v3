@@ -74,6 +74,7 @@ fn limit_s_pair() {
     let c = q[0].max(1) as f64;
     eprintln!("LIMS kernel calls {} per step {:.2}: nodes {:.1} rule points {:.1} pairs {:.1} kept {:.1} Filon {:.1}; calls' own time {:.1} us each (walk), {:.1} (reused)", q[0], q[0] as f64 / (steps as f64 * ntraj as f64), q[1] as f64 / c, q[2] as f64 / c, q[3] as f64 / c, q[4] as f64 / c, q[5] as f64 / c, q[26] as f64 / 1e3 / c, q[27] as f64 / 1e3 / q[8].max(1) as f64);
     eprintln!("LIMS scene {name} tau {tau} trajectories {ntraj} steps {steps} readings every {every}; us/step existing {:.2} prototype {:.2}; fallbacks {}", us[0], us[1], crate::step::FALLBACKS.with(|c| c.get()));
+    eprintln!("LIMS3 walk unresolved (handed to the existing step): {}", crate::step::WALK_UNRESOLVED.load(std::sync::atomic::Ordering::Relaxed));
     if explicit {
         eprintln!("LIMS explicit: n {}; injected z second moment a us existing {:.4e} prototype {:.4e}; mean kappa^2 at the last reading (x, y, z) existing {:?} prototype {:?}", model.retained().states.len(), white[0], white[1], k2[0].map(|v| (v * 10.0).round() / 10.0), k2[1].map(|v| (v * 10.0).round() / 10.0));
     }
