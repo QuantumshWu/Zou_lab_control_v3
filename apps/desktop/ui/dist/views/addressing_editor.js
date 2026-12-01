@@ -7,7 +7,7 @@
 // peak amplitude sum, issues), and every tone's lane on one time axis with the
 // gates drawn as their shapes; the Tones page is the tone table; the Shapes
 // page the shape library.  The strip under them says the editor's status, with
-// Revert, All off, Stop, Trigger once and Write to card.  The configuration, its
+// Revert, All off, Trigger once and Write to card.  The configuration, its
 // compilation, its rules and the card are the device's (its editor_* commands,
 // its `addressing_editor` notice); this page draws what the notice states and
 // sends what the operator does -- it compiles and checks nothing.
@@ -138,7 +138,6 @@ class AddressingEditorWindow {
     strip = new StatusStrip();
     revert = command("Revert", () => this.send("revert", {}, "Reverting to the saved configuration…"), { title: "Put the draft back to the configuration last written to the card" });
     safe = command("All off", () => this.send("safe", {}, "Switching every tone off…"), { role: "destructive", title: "Set every tone's amplitude of both outputs to zero and stop their sequences; Write to card brings them back" });
-    stop = command("Stop", () => this.send("stop", { awg: this.awg }, "Stopping the sequence…"), { role: "destructive" });
     trigger = command("Trigger once", () => this.send("trigger_once", { awg: this.awg }, "Triggering once…"));
     write = command("Write to card", () => this.send("write", {}, "Writing to the card…"), { role: "primary" });
     constructor(ctx, device) {
@@ -205,7 +204,7 @@ class AddressingEditorWindow {
                     if (value !== null)
                         this.setTone(tone, { frequency_hz: Math.round(value * this.frequencyScale()) });
                 } },
-            { key: "amplitude", title: "Initial amplitude (code)", text: tone => code(tone.amplitude), commit: (tone, text) => this.toneNumber(tone, "amplitude", text) },
+            { key: "idle", title: "Idle (before trigger)", text: tone => code(tone.idle), commit: (tone, text) => this.toneNumber(tone, "idle", text) },
             { key: "phase", title: "Initial phase (code)", text: tone => code(tone.phase), commit: (tone, text) => this.toneNumber(tone, "phase", text) },
             { key: "note", title: "Note", left: true, text: tone => tone.note ?? "", tip: tone => tone.note ?? "" },
         ], tone => String(tone.index), "repeat(5, max-content) minmax(max-content, 1fr)", tone => ({ noted: Boolean(tone.note) }));
@@ -277,7 +276,7 @@ class AddressingEditorWindow {
         this.tabs.addPermanent("shapes", "Shapes", shapesPage);
         this.tabs.setCurrent("program");
         // The strip: what the editor says, and its commands.
-        this.strip.trailing.append(this.revert.root, this.safe.root, this.stop.root, this.trigger.root, this.write.root);
+        this.strip.trailing.append(this.revert.root, this.safe.root, this.trigger.root, this.write.root);
         this.root.append(header, this.tabs.root, this.strip.root);
         ctx.transport.send({ action: `${device}__editor_open` }, "Opening the Addressing Editor…");
     }
@@ -508,8 +507,8 @@ class AddressingEditorWindow {
         const tones = this.tonesOf(this.output());
         const index = tones.length ? Math.max(...tones.map(tone => tone.index)) + 1 : 0;
         this.tone = String(index);
-        // A new tone is silent: no frequency, no amplitude, no phase, no label.
-        this.setTone({ index, frequency_hz: 0, amplitude: 0, phase: 0, label: "", note: null }, {});
+        // A new tone is silent: no frequency, idle 0 (dark), no phase, no label.
+        this.setTone({ index, frequency_hz: 0, idle: 0, phase: 0, label: "", note: null }, {});
     }
     toneNumber(tone, field, text) {
         const value = this.number(text, true);
@@ -518,8 +517,8 @@ class AddressingEditorWindow {
     }
     /** A tone is sent whole (SPEC §7.1): its row as the state holds it, one column changed. */
     setTone(tone, change) {
-        const { index, frequency_hz, amplitude, phase, label } = { ...tone, ...change };
-        this.send("set_tones", { awg: this.awg, tones: [{ index, frequency_hz, amplitude, phase, label }] });
+        const { index, frequency_hz, idle, phase, label } = { ...tone, ...change };
+        this.send("set_tones", { awg: this.awg, tones: [{ index, frequency_hz, idle, phase, label }] });
     }
     async rename() {
         if (this.shape === null)
@@ -674,10 +673,8 @@ class AddressingEditorWindow {
             : "Write both outputs' programs to the card and wait for the trigger; this becomes the device's saved configuration";
         this.revert.disabled = !live || !state.dirty;
         this.safe.disabled = !live;
-        this.stop.disabled = !live || !output;
         // Trigger once plays what the output holds armed (SPEC §7.10); an output not armed has nothing to play.
         this.trigger.disabled = !live || !output?.armed;
-        this.stop.title = `Stop ${output?.label ?? "the output"}'s sequence`;
         this.trigger.title = output && !output.armed ? `${output.label} is not armed: Write to card arms it`
             : `Trigger ${output?.label ?? "the output"}'s sequence once from the computer (a test; the experiment triggers it by hardware)`;
     }
