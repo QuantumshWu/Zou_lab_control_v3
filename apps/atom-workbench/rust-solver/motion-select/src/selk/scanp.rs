@@ -417,7 +417,15 @@ fn make(model: &Model, path: &Path, i: usize, k: usize, lag: bool, cand: bool, s
 /// dual's second iterate made, its dual, C, W_g and K kept).
 fn keeps(cand: bool, i: usize, from: usize, landing: &[usize]) -> bool {
     // A candidate's node holds the dual only with K_f (one with excited states, ZLC_M2CANDX: `make_with`).
-    m2land() && (i == from || landing.contains(&i)) && (!cand || m2candx())
+    m2land() && (i == from || landing.contains(&i)) && (!cand || m2candx() || m3gland())
+}
+
+/// LIMIT-M3 (item 4, ZLC_M3GLAND, with ZLC_M2LAND): a ground-only candidate's (G's) landing and start nodes made with
+/// the dual (the kernel's K_f block run there, its K_f then dropped: G's reads take none, as the product's), so that
+/// its landings and start's e_fibre are read on the prototype's node, not on a product Site.
+fn m3gland() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ZLC_M3GLAND").is_ok())
 }
 
 thread_local! {
@@ -450,7 +458,8 @@ fn make_with(model: &Model, path: &Path, i: usize, k: usize, lag: bool, cand: bo
     // refinement (the product makes a candidate's sites without the reference's ground counts).
     // LIMIT-M2 (item 3): a candidate with excited states takes K_f (the product's `with_fast`), as the reference.
     let excited = states.iter().any(|&st| st >= GROUND);
-    let kf = !cand || (excited && m2candx());
+    let g_dual = cand && !excited && keep && m3gland();
+    let kf = !cand || (excited && m2candx()) || g_dual;
     let keep = keep && kf;
     let o = Opts { k, kf, judge: true, dual_map: keep };
     let kernel_of = |node: &motion_model::NodeRef, sc: &mut Scratch, tl: &mut Tally| {
@@ -479,6 +488,14 @@ fn make_with(model: &Model, path: &Path, i: usize, k: usize, lag: bool, cand: bo
             K7_REMADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             node = point(None)?;
             kn = kernel_of(&node, sc, tl)?;
+        }
+    }
+    if g_dual {
+        // LIMIT-M3 (item 4): G reads no K_f; its dual, C and K stay for the landing.
+        if let Some(k) = kn.kf.take() {
+            for m in k {
+                super::ws::give(m);
+            }
         }
     }
     let _g = motion_core::kt::enter(cls(cand, motion_core::kt::R_CELLS, motion_core::kt::K_CELLS));
