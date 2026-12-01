@@ -293,7 +293,10 @@ fn paths_for_family(n: usize, reads: &[Read], targets: &[f64]) -> Option<f64> {
         if far_end(r) <= b {
             continue;
         }
-        let room = b - r.x.max(0.0);
+        // LIMIT-M3 (A, ZLC_M3DECIDE): the paths that decide the look, either way -- a read past its target is decided
+        // where its near end clears the target (room x - b), as one short of it where its far end does (b - x); not
+        // "never" (U3 then booked a pending nominee at its far end on a read a few se past its target).
+        let room = if crate::study::m3decide() { (b - r.x.max(0.0)).abs() } else { b - r.x.max(0.0) };
         if room <= 0.0 || !r.se.is_finite() {
             return None;
         }

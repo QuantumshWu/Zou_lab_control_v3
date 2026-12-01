@@ -151,6 +151,11 @@ pub(crate) fn kano2() -> bool {
 /// verdict on a first-order cell with the orders solved, the round again at the same h with the second order
 /// (`ORD2_UP`) where its work (the round's walk plus the second order's would-be count) is less than halving's and less
 /// than the most it saves (U3); default first order.
+/// LIMIT-M3 (A, ZLC_M3DECIDE): the doubling's path estimate to decide a pending look either way (`paths_for_family`).
+pub(crate) fn m3decide() -> bool {
+    static C: OnceLock<bool> = OnceLock::new();
+    flag("ZLC_M3DECIDE", &C)
+}
 pub(crate) fn m3order() -> bool {
     static C: OnceLock<bool> = OnceLock::new();
     flag("ZLC_M3ORDER", &C)
