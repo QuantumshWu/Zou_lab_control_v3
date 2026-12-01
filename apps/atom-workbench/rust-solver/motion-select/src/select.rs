@@ -637,6 +637,8 @@ pub fn select(
     let m5 = crate::study::m5flow();
     let (mut at_h, mut at_would) = (0.0f64, 0.0f64);
     let mut spacing: Option<(f64, usize)> = None;
+    // LIMIT-M6 (ZLC_M6NEST): the spacing the kept nodes were last walked at.
+    let mut m6_spacing: Option<f64> = None;
     // The reference's and G's walks kept from round to round while the node spacing stands (spec §6: L grown by a
     // candidate's τ_mem, more paths), and the walk of a candidate whose τ_mem grew L: what was walked is not walked
     // again. Let go where h is halved.
@@ -716,6 +718,19 @@ pub fn select(
             if let Some(h) = std::env::var("ZLC_FORCE_H").ok().and_then(|v| v.parse::<f64>().ok()) {
                 spacing = Some((h, std::env::var("ZLC_FORCE_SUB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1)));
                 eprintln!("FORCED h {h}");
+            } else if std::env::var("ZLC_M6NOPROBE").is_ok() {
+                // LIMIT-M6 (research, ZLC_M6NOPROBE; B, LIMIT_M6 §5): no probe -- the verdict's own rounds from the
+                // probe's first level (the coarsest spacing with eight nodes on the start segment's span), first order,
+                // one sub-step; the verdict's reads halve it (the node error's rule, k at once) and raise the order.
+                let step = scouted.tau;
+                let reach = |p: &crate::paths::Path| p.nodes.last().map_or(0.0, |n| n.0);
+                let span = drawn.set.paths.iter().filter(|p| !p.late).map(reach).fold(0.0f64, f64::max).min(drawn.memory.max(step));
+                let mut h = step;
+                while 2.0 * h * 8.0 <= span {
+                    h *= 2.0;
+                }
+                motion_core::trace::line("select", || format!("M6 no probe: the rounds from h {h:.4} µs (span {span:.2} µs)"));
+                spacing = Some((h, 1));
             } else {
             crate::study::yt("drawn");
             let (h, sub, w) = probe_spacing(scouted, &reference, &scout_model, &*walks, &drawn, build, &atom)?;
@@ -755,6 +770,12 @@ pub fn select(
             Ok(p)
         };
         let mut paths = noded(&drawn)?;
+        // LIMIT-M6 (ZLC_M6NEST): a new spacing: the kept nodes no walk at it reads let go.
+        if crate::selk::scanp::m6nest() && m6_spacing != Some(paths.spacing) {
+            m6_spacing = Some(paths.spacing);
+            let (kept_n, bytes) = crate::selk::scanp::nest_epoch();
+            motion_core::trace::line("select", || format!("M6 nest: spacing {:.4} µs, {kept_n} nodes kept ({:.1} MB)", paths.spacing, bytes as f64 / 1048576.0));
+        }
         crate::selk::dump_paths(&paths, "first");
         crate::study::yt("noded first");
         // The reference and G walked side by side (the prototype's `rayon::join`, impl-s select.rs l.764), the
@@ -1474,6 +1495,10 @@ pub fn select(
             }
             if m5 {
                 at_h += judged_work + g_work;
+                // LIMIT-M6 (ZLC_M6NEST): the nodes taken again count as the lattice's at what they cost when made.
+                if crate::selk::scanp::m6nest() {
+                    at_h += crate::selk::scanp::nest_reused_take() * motion_core::COMPLEX;
+                }
                 at_would += crate::selk::kernel::ord2_would_take() * motion_core::COMPLEX;
             }
             if let Some(m) = longer.get() {
@@ -1491,7 +1516,8 @@ pub fn select(
                 let most = node_decided.iter().map(|x| w_best - x.1).fold(f64::NEG_INFINITY, f64::max);
                 // LIMIT-M5: the halvings the most-saving candidate's verdict needs, priced on all walked at h.
                 let k_halve = if m5 { node_decided.iter().zip(&node_k).filter(|(x, _)| w_best - x.1 == most).map(|(_, k)| *k).next().unwrap_or(1) } else { 1 };
-                let cost = if m5 { 2f64.powi(k_halve as i32) * at_h } else { 2.0 * (judged_work + g_work) };
+                // LIMIT-M6 (ZLC_M6NEST): halving k times makes only the new nodes, (2^k − 1) times the lattice's.
+                let cost = if m5 && crate::selk::scanp::m6nest() { (2f64.powi(k_halve as i32) - 1.0) * at_h } else if m5 { 2f64.powi(k_halve as i32) * at_h } else { 2.0 * (judged_work + g_work) };
                 let halve = !node_decided.is_empty() && most > cost;
                 // LIMIT-M3 (decision 2, U3 to the scheme's order): the second order a second way out where the orders
                 // are solved on a first-order cell -- the round again at h with it, its work this round's walks plus
@@ -1503,6 +1529,10 @@ pub fn select(
                     motion_core::trace::line("select", || format!("order: verdicts a node error decides {:?}; halving's work {cost:.4e}, the second order's {cost2:.4e} (would-be {would:.4e}), the most they save {most:.4e}: {}", node_decided.iter().map(|x| x.0).collect::<Vec<_>>(), if up { "second order" } else if halve { "halved" } else { "kept, booked" }));
                     if up {
                         crate::study::ORD2_UP.store(true, std::sync::atomic::Ordering::Relaxed);
+                        // LIMIT-M6 (ZLC_M6NEST): no first-order node is taken again with the cell's second order.
+                        if crate::selk::scanp::m6nest() {
+                            crate::selk::scanp::nest_clear();
+                        }
                         kept = None;
                         kept_candidates.clear();
                         stash.borrow_mut().clear();
@@ -1904,6 +1934,11 @@ pub fn select(
                 counts.push((format!("tight{}", i + 1), t));
             }
             motion_core::trace::line("select", || format!("chosen {} states; the recheck's condition: without e_path {bare:?}, with {booked:?}", p.states.len()));
+            if crate::selk::scanp::m6nest() {
+                crate::selk::scanp::nest_clear();
+                let o = std::sync::atomic::Ordering::Relaxed;
+                motion_core::trace::line("select", || format!("M6 nest: nodes taken again {}, kept {}, most bytes kept {:.1} MB", crate::selk::scanp::NEST_TAKEN.load(o), crate::selk::scanp::NEST_PUT.load(o), crate::selk::scanp::NEST_PEAK.load(o) as f64 / 1048576.0));
+            }
             motion_core::trace::line("select", || format!("counts {}", counts.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ")));
         }
         if std::env::var("ZLC_EXIT_CHOSEN").is_ok() {

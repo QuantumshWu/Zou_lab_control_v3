@@ -85,6 +85,104 @@ struct PNode {
     /// LIMIT-K round 7 (item 2, ZLC_K7TAYLOR): a frozen node's two exponentials e^{Λδ} (Taylor, `expo`), no eig(Λ):
     /// (δ, map, rounding) from the previous boundary and to the next one.
     ex: Option<Taylor>,
+    /// LIMIT-M6 (ZLC_M6NEST): the node's point key where it may be kept for another spacing, and whether it was made
+    /// with a landing's extras (`keeps`).
+    nkey: Option<NestKey>,
+    made_keep: bool,
+    /// LIMIT-M6: the counted multiply-adds the node cost when made (a node taken again costs none; its first making
+    /// stays the lattice's, `NEST_REUSED`).
+    built: f64,
+}
+
+/// LIMIT-M6 (research, ZLC_M6NEST): a node's value depends on its point (t, r, κ), the model, the slow set's size, the
+/// orders and -- with the cell's second order -- its neighbours' points; not on the spacing otherwise. A node made at
+/// h is the even node of h/2: kept, it is taken again instead of made again (B, LIMIT_M6 §5).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct NestKey {
+    model: u64,
+    cand: bool,
+    k: usize,
+    lag: bool,
+    t: u64,
+    r: [u64; 3],
+    kappa: [u64; 3],
+}
+
+pub(crate) fn m6nest() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ZLC_M6NEST").is_ok())
+}
+
+fn m6nest_ref() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ZLC_M6NEST").as_deref() == Ok("ref"))
+}
+
+/// The kept nodes, each with the epoch (spacing changes so far) it was last made or taken in.
+static NEST: std::sync::Mutex<Option<std::collections::HashMap<NestKey, (u64, PNode)>>> = std::sync::Mutex::new(None);
+static NEST_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Nodes taken from the kept ones, made, and the most bytes kept (measurement).
+pub(crate) static NEST_TAKEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub(crate) static NEST_PUT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub(crate) static NEST_PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The counted multiply-adds of the nodes taken again since the last `nest_reused_take` (f64 bits): what they cost
+/// when made, the lattice's work a halving's price is reckoned on.
+static NEST_REUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) fn nest_reused_take() -> f64 {
+    f64::from_bits(NEST_REUSED.swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
+fn nest_key(model: &Model, cand: bool, k: usize, lag: bool, path: &Path, i: usize) -> NestKey {
+    let (t, r, kappa) = path.nodes[i];
+    let mut h = 0xcbf29ce484222325u64;
+    for &x in &model.retained().states {
+        h = (h ^ x as u64).wrapping_mul(0x100000001b3);
+    }
+    NestKey { model: h, cand, k, lag, t: t.to_bits(), r: r.map(f64::to_bits), kappa: kappa.map(f64::to_bits) }
+}
+
+fn nest_take(key: &NestKey, keep: bool) -> Option<PNode> {
+    let mut g = NEST.lock().unwrap();
+    let map = g.as_mut()?;
+    match map.get(key) {
+        Some((_, p)) if p.made_keep || !keep => {}
+        _ => return None,
+    }
+    NEST_TAKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let p = map.remove(key).map(|x| x.1)?;
+    let _ = NEST_REUSED.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |b| Some((f64::from_bits(b) + p.built).to_bits()));
+    Some(p)
+}
+
+fn nest_put(p: PNode) {
+    let Some(key) = p.nkey else { return };
+    let epoch = NEST_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
+    let mut g = NEST.lock().unwrap();
+    let map = g.get_or_insert_with(Default::default);
+    NEST_PUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    map.insert(key, (epoch, p));
+}
+
+/// LIMIT-M6: the spacing changed: the kept nodes not made or taken since the change before let go (they lie on no
+/// path the walks at the new spacing read); returns (kept, bytes).
+pub(crate) fn nest_epoch() -> (usize, usize) {
+    let e = NEST_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let mut g = NEST.lock().unwrap();
+    let Some(map) = g.as_mut() else { return (0, 0) };
+    map.retain(|_, (pe, _)| *pe + 1 >= e);
+    let bytes = map.values().map(|(_, p)| p.kn.bytes()).sum::<usize>();
+    NEST_PEAK.fetch_max(bytes, std::sync::atomic::Ordering::Relaxed);
+    (map.len(), bytes)
+}
+
+/// LIMIT-M6: every kept node let go (the orders changed: no key can be taken again; or the selection ends).
+pub(crate) fn nest_clear() {
+    let mut g = NEST.lock().unwrap();
+    if let Some(map) = g.as_ref() {
+        let bytes = map.values().map(|(_, p)| p.kn.bytes()).sum::<usize>();
+        NEST_PEAK.fetch_max(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+    *g = None;
 }
 
 /// LIMIT-K round 7 (item 2): a frozen node's Taylor exponentials: Λ's powers, and e^{Λδ} by half-spacing δ as the
@@ -450,6 +548,20 @@ fn make_with(model: &Model, path: &Path, i: usize, k: usize, lag: bool, cand: bo
     // LIMIT-M2 (item 2): read first (a task this thread runs while it waits inside may set it again).
     let keep = KEEP.with(|c| c.replace(false));
     let (t, r, kappa) = path.nodes[i];
+    // LIMIT-M6 (ZLC_M6NEST): a node at this point kept from another spacing (not with the cell's second order: its
+    // value reads the neighbours').
+    // ZLC_M6NEST=ref: the reference's nodes alone (each costs ~10 times a candidate's; LIMIT_M6 §5.4: kept whole, every
+    // model's nodes did not fit in memory past the second halving).
+    let nkey = (m6nest() && !(ord2() && lag) && !(cand && m6nest_ref())).then(|| nest_key(model, cand, k, lag, path, i));
+    if let Some(key) = &nkey {
+        // Whether this node is made with a landing's extras (as below: `keep && kf`).
+        let excited = model.retained().states.iter().any(|&st| st >= GROUND);
+        let keep_made = keep && (!cand || (excited && m2candx()) || (cand && !excited && keep && m3gland()));
+        if let Some(mut p) = nest_take(key, keep_made) {
+            p.idx = i;
+            return Ok(p);
+        }
+    }
     let blocks = &model.structure().blocks;
     let states = &model.retained().states;
     let point = |on: Option<&[bool]>| point_node(model, path, i, cand, on);
@@ -570,7 +682,37 @@ fn make_with(model: &Model, path: &Path, i: usize, k: usize, lag: bool, cand: bo
         kn.give_unread(cand);
     }
     drop(_g);
-    Ok(PNode { t, r, kappa, vel, kn, cell_v, cell_n, memory, separated, solve_err, ratio, ro, cx, rcov, idx: i, ex })
+    if let Some(f) = m6_nodehash() {
+        // LIMIT-M6 (measurement only, ZLC_M6NODEHASH=<file>): the node's values hashed with its point, to read whether
+        // a node at the same point is the same node at another spacing (B's premise (i)).
+        fn eat(h: &mut u64, m: &Mat) {
+            for z in &m.data {
+                for b in [z.re.to_bits(), z.im.to_bits()] {
+                    *h = (*h ^ b).wrapping_mul(0x100000001b3);
+                }
+            }
+        }
+        let mut h = 0xcbf29ce484222325u64;
+        let k = &kn;
+        for m in [&k.v, &k.w, &k.x, &k.dx, &k.lambda, &k.x1, &k.xdot, &k.lambda_lag, &k.ltilde1] {
+            eat(&mut h, m);
+        }
+        let h1 = h;
+        for m in [&k.xddot, &k.ltilde2] {
+            eat(&mut h, m);
+        }
+        let line = format!("{}	{}	{}	{}	{:016x}	{:016x}	{:016x}	{:016x}	{:016x}	{:016x}	{}	{}
+", cand as u8, k.p.len(), lag as u8, i, t.to_bits(), r[0].to_bits() ^ r[1].to_bits().rotate_left(21) ^ r[2].to_bits().rotate_left(42), kappa[0].to_bits() ^ kappa[1].to_bits().rotate_left(21) ^ kappa[2].to_bits().rotate_left(42), h1, h, memory.to_bits(), k.xddot.data.is_empty() as u8, model.retained().states.len());
+        use std::io::Write;
+        let _ = f.lock().unwrap().write_all(line.as_bytes());
+    }
+    Ok(PNode { t, r, kappa, vel, kn, cell_v, cell_n, memory, separated, solve_err, ratio, ro, cx, rcov, idx: i, ex, nkey, made_keep: keep, built: 0.0 })
+}
+
+/// LIMIT-M6 (measurement only): the node-hash file (ZLC_M6NODEHASH).
+fn m6_nodehash() -> Option<&'static std::sync::Mutex<std::fs::File>> {
+    static F: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+    F.get_or_init(|| std::env::var("ZLC_M6NODEHASH").ok().and_then(|p| std::fs::File::create(p).ok()).map(std::sync::Mutex::new)).as_ref()
 }
 
 impl Drop for PNode {
@@ -1180,7 +1322,10 @@ fn scan_impl(cand: bool, paths: &Paths, path: &Path, model: &Model, k: usize, ca
                 let hi = (made + built.len()).wrapping_sub(1);
                 for (j, b) in built.into_iter().enumerate() {
                     let i = made + j;
-                    let (p, c) = b?;
+                    let (mut p, c) = b?;
+                    if c > 0.0 {
+                        p.built = c;
+                    }
                     cm += c;
                     NODES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if !p.separated {
@@ -1360,13 +1505,27 @@ fn scan_impl(cand: bool, paths: &Paths, path: &Path, model: &Model, k: usize, ca
                 return Ok(());
             }
             let keep_from = ws.iter().filter(|w| !w.done).map(|w| w.at).min().unwrap_or(usize::MAX);
-            held.retain(|&i, _| i >= keep_from);
+            if m6nest() {
+                let gone: Vec<usize> = held.range(..keep_from).map(|(&i, _)| i).collect();
+                for i in gone {
+                    if let Some(p) = held.remove(&i) {
+                        nest_put(p);
+                    }
+                }
+            } else {
+                held.retain(|&i, _| i >= keep_from);
+            }
             vx.retain(|&i, _| i >= keep_from);
             if made > last && ahead.is_none() {
                 return Err("KPROTO: walkers stuck".into());
             }
         }
     })());
+    if m6nest() {
+        for (_, p) in std::mem::take(&mut held) {
+            nest_put(p);
+        }
+    }
     if let Err(e) = result {
         if e.starts_with("KPROTO") {
             FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
