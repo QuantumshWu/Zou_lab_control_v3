@@ -91,6 +91,11 @@ pub(crate) struct PairRead {
     /// The analysis times the windows lie between.
     pub times: Vec<f64>,
     pub work: Work,
+    /// LIMIT-P (`ZLC_PILOT`): per look the pair above's read (2τ against 4τ, uncarried) where a third level was held.
+    pub upper: Vec<Option<Read>>,
+    /// LIMIT-P (`ZLC_PILOT`): the booking's far end F = max(x, 0) + t_b·se at the tail `Booking`; none: the
+    /// product's far end at the family's Šidák tail, √max(x + t·se, 0) (bit for bit as before).
+    pub booking: Option<Booking>,
 }
 
 impl PairRead {
@@ -108,7 +113,25 @@ impl PairRead {
     /// Šidák tail (what the ledger books as c).
     pub fn step_share(&self, i: usize) -> f64 {
         let r = &self.reads[i];
-        r.most(quantile(r.nu, self.reads.len())).max(0.0).sqrt() * STEP_SHARE
+        match self.booking {
+            None => r.most(quantile(r.nu, self.reads.len())).max(0.0).sqrt() * STEP_SHARE,
+            Some(_) => self.far(i).max(0.0).sqrt() * STEP_SHARE,
+        }
+    }
+    /// LIMIT-P: a look's booked far end F = max(x, 0) + t_b(ν, m)·se, relative to the share's square (spec 4.2 item 1).
+    pub fn far(&self, i: usize) -> f64 {
+        let r = &self.reads[i];
+        r.x.max(0.0) + self.booking.unwrap_or(Booking::Family).tail(r.nu, self.reads.len()) * r.se
+    }
+    /// LIMIT-P: `share_at` with each look's far end given (`far`, relative to the share's square): what a level would
+    /// book on other reads of the same looks.
+    pub fn share_with(&self, t: f64, q: Quantity, far: &[f64]) -> Option<f64> {
+        let (first, last) = (self.times.first().copied()?, self.times.last().copied()?);
+        let t = t.clamp(first, last);
+        (0..self.looks.len())
+            .filter(|&i| self.looks[i].quantity == q && self.looks[i].window[0] <= t && t <= self.looks[i].window[1])
+            .map(|i| far[i].max(0.0).sqrt() * STEP_SHARE)
+            .reduce(f64::max)
     }
     /// A quantity's step error at the time t as a share of its target there: the window holding t -- the larger of
     /// the two at an analysis time, the first window before the first time, the last after the last --; none where
@@ -390,6 +413,7 @@ pub(crate) fn pair_core(
         }
     }
     read.not_asymptotic = refuted(&read.reads, &orders);
+    read.upper = orders.iter().map(|o| o.map(|(u, _)| u)).collect();
     read.work = work;
     read
 }
@@ -576,6 +600,12 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, is_g: bool, ladder: &Ladder,
     let mut rung = first_rung(ladder, scouted.tau, &scouted.step_reads);
     let mut groups = SCOUT_GROUPS;
     let mut settled: Vec<(f64, Settled)> = Vec::new();
+    // LIMIT-P (`ZLC_PILOT`, `decide`): the one decision; off, none of the below is read.
+    let rule = decide::rule();
+    let mut read_at: HashMap<u64, PairRead> = HashMap::new();
+    let mut expect: Option<(decide::Way, Vec<(PairLook, f64)>)> = None;
+    let mut counted: Vec<(f64, usize, usize, usize)> = Vec::new();
+    let mut stood_reads: Vec<PairRead> = Vec::new();
     loop {
         outbox.stage(Stage::Pilot { rung, tau: ladder.rungs[rung] });
         let tau = ladder.rungs[rung];
@@ -588,7 +618,8 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, is_g: bool, ladder: &Ladder,
         let (fine, coarse) = (level(tau).expect("the level's runs"), level(2.0 * tau).expect("the companion's runs"));
         let coarsest = level(4.0 * tau);
         let read_from = clock.map(|c| c.elapsed().as_secs_f64());
-        let (read, observed) = pair(setup.hbar_over_mass, schedule, &candidates, &fine, &coarse, coarsest.as_deref());
+        let (mut read, observed) = pair(setup.hbar_over_mass, schedule, &candidates, &fine, &coarse, coarsest.as_deref());
+        read.booking = rule;
         trace::line("pilot", || {
             let since = |x: Option<f64>| clock.map_or(0.0, |c| c.elapsed().as_secs_f64()) - x.unwrap_or(0.0);
             let steps = |runs: &[&(Trajectory, Outcome)]| runs.iter().map(|(_, o)| o.steps).sum::<u64>();
@@ -609,6 +640,137 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, is_g: bool, ladder: &Ladder,
         work += read.work;
         let per_us = work_per_us(&fine);
         let n = fine.len();
+        if let Some(booking) = rule {
+            let scales = Scales::of(photon_k2(&fine), schedule.context.trap_frequencies, setup.hbar_over_mass);
+            let (outputs, w) = outputs_of(&setup.initial(), schedule, &fine);
+            work += w;
+            let analysis = read.times.clone();
+            let analysis_outputs: Vec<Outputs> = analysis.iter().zip(&observed).map(|(&t, obs)| estimate(t, obs, groups, &schedule.context).0).collect();
+            let kept = |t: f64| schedule.times.contains(&t) || analysis.contains(&t);
+            let runs: Vec<(Trajectory, Outcome)> = fine
+                .iter()
+                .map(|&(t, o)| {
+                    let readings = o.readings.iter().filter(|r| kept(r.t)).cloned().collect();
+                    (t.clone(), Outcome { readings, checkpoints: o.checkpoints.clone(), fate: o.fate.clone(), walked: o.walked.clone(), ..*o })
+                })
+                .collect();
+            // What the way taken last said this read would be, against what it is (the prediction's reader).
+            if let Some((way, said)) = expect.take() {
+                trace::line("pilot", || {
+                    let mut pairs: Vec<(f64, f64, &PairLook)> =
+                        said.iter().filter_map(|(l, p)| read.looks.iter().position(|x| x == l).map(|i| (*p, read.far(i), l))).collect();
+                    pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
+                    let said_most = pairs.iter().map(|p| p.0).fold(0.0_f64, f64::max);
+                    let read_most = pairs.iter().map(|p| p.1).fold(0.0_f64, f64::max);
+                    let mut ratios: Vec<f64> = pairs.iter().filter(|p| p.0 >= 1.0).map(|p| p.1 / p.0).collect();
+                    ratios.sort_by(f64::total_cmp);
+                    let median = ratios.get(ratios.len() / 2).copied().unwrap_or(f64::NAN);
+                    let top: Vec<String> = pairs.iter().take(3).map(|(p, r, l)| format!("{:?} [{:.1}, {:.1}] {p:.3} -> {r:.3}", l.quantity, l.window[0], l.window[1])).collect();
+                    format!(
+                        "rung {rung}: after {way:?}, the far end said against read: the largest {said_most:.3} -> {read_most:.3}; median read/said {median:.3} over {} looks said >= 1; {}",
+                        ratios.len(),
+                        top.join("; ")
+                    )
+                });
+            }
+            let count = |far: &[f64], start: usize| -> Option<usize> {
+                let step_errors = outputs
+                    .iter()
+                    .enumerate()
+                    .map(|(k, o)| {
+                        if o.t == 0.0 {
+                            return Vec::new();
+                        }
+                        quantities(o, schedule.halves[k], &scales).into_iter().filter_map(|(q, _, target)| read.share_with(o.t, q, far).map(|c| (q, c * target))).collect()
+                    })
+                    .collect();
+                let analysis_errors = analysis_outputs
+                    .iter()
+                    .map(|o| analysis_quantities(o, &scales).into_iter().filter_map(|(q, _, target)| read.share_with(o.t, q, far).map(|c| (q, c * target))).collect())
+                    .collect();
+                let held = Settled { tau, rung, step_errors, analysis: Vec::new(), analysis_errors, analysis_observations: Vec::new(), runs: Vec::new(), groups };
+                let accounting = Accounting { model, choice: Some(choice), settled: Some(&held) };
+                let (ledger, _, _, _) = crate::product::ledger(schedule, &accounting, &runs, &outputs, &analysis_outputs, setup.hbar_over_mass);
+                crate::product::stop_count(ledger.looks(), n, start)
+            };
+            let above: Vec<Option<Read>> = (0..read.reads.len())
+                .map(|i| {
+                    read.upper.get(i).copied().flatten().or_else(|| {
+                        read_at.get(&(2.0 * tau).to_bits()).and_then(|r| r.looks.iter().position(|l| *l == read.looks[i]).map(|j| r.reads[j]))
+                    })
+                })
+                .collect();
+            let ahead = decide::ahead(&read, &above);
+            let w_t = per_us * schedule.end;
+            let w_2t = work_per_us(&coarse) * schedule.end;
+            let w_h = if w_2t > 0.0 { w_t * w_t / w_2t } else { 2.0 * w_t };
+            let next = ladder.below(rung);
+            let doubled = (2 * groups * motion_core::units::GROUP) as u64 <= MOST_TRAJECTORIES;
+            let stood = settled.iter().map(|s| s.0).fold(f64::INFINITY, f64::min);
+            let refused = read.not_asymptotic.iter().any(|&b| b);
+            let priced = decide::price(&ahead, n, [w_t, w_2t, w_h], stood, !refused, doubled, next.is_some(), &count);
+            trace::line("pilot", || {
+                let worst = (0..ahead.now.len()).max_by(|&a, &b| ahead.now[a].total_cmp(&ahead.now[b]));
+                let look = worst.map_or("none".to_string(), |i| {
+                    let (l, r) = (&read.looks[i], &read.reads[i]);
+                    let up = above[i].map_or("none".to_string(), |u| format!("{:.3} se {:.3}", u.x, u.se));
+                    format!(
+                        "{:?} [{:.1}, {:.1}] x {:.3} se {:.3} nu {} above {up} mu {:.3}: F {:.3}, F_D {:.3}, F_F {:.3}",
+                        l.quantity,
+                        l.window[0],
+                        l.window[1],
+                        r.x,
+                        r.se,
+                        r.nu,
+                        decide::signal(r, above[i].as_ref().filter(|_| !read.not_asymptotic[i])),
+                        ahead.now[i],
+                        ahead.double[i],
+                        ahead.finer[i]
+                    )
+                });
+                let most = |v: &[f64]| v.iter().copied().fold(0.0_f64, f64::max);
+                let c = |x: Option<usize>| x.map_or("none".to_string(), |x| x.to_string());
+                format!(
+                    "rung {rung}: {booking:?} tail, {n} pairs{}: R_S {:.3e} (here N {}), R_D {:.3e} (N {}), R_F {:.3e} (N {}); w tau {w_t:.3e} 2tau {w_2t:.3e} tau/2 {w_h:.3e}; the largest F {:.3} F_D {:.3} F_F {:.3}; the worst look {look}: {}",
+                    if refused { ", order refuted" } else { "" },
+                    priced.prices[0],
+                    c(priced.counts[0]),
+                    priced.prices[1],
+                    c(priced.counts[1]),
+                    priced.prices[2],
+                    c(priced.counts[2]),
+                    most(&ahead.now),
+                    most(&ahead.double),
+                    most(&ahead.finer),
+                    priced.way.map_or("the end".to_string(), |w| format!("{w:?}"))
+                )
+            });
+            if let Some(c) = priced.counts[0] {
+                let here = (c as f64 - n as f64).max(0.0) * w_t;
+                let step_errors = step_errors_at(&read, schedule, &outputs, &scales);
+                let analysis_errors = analysis_outputs
+                    .iter()
+                    .map(|o| analysis_quantities(o, &scales).into_iter().filter_map(|(q, _, target)| read.share_at(o.t, q).map(|c| (q, c * target))).collect())
+                    .collect();
+                counted.push((here, c, rung, n));
+                stood_reads.push(read.clone());
+                settled.push((here, Settled { tau, rung, step_errors, analysis, analysis_errors, analysis_observations: observed, runs, groups }));
+            }
+            match priced.way {
+                Some(decide::Way::Double) => {
+                    expect = Some((decide::Way::Double, read.looks.iter().cloned().zip(ahead.double.iter().copied()).collect()));
+                    read_at.insert(tau.to_bits(), read);
+                    groups *= 2;
+                }
+                Some(decide::Way::Finer) => {
+                    expect = Some((decide::Way::Finer, read.looks.iter().cloned().zip(ahead.finer.iter().copied()).collect()));
+                    read_at.insert(tau.to_bits(), read);
+                    rung = next.expect("a rung below");
+                }
+                Some(decide::Way::Stand) | None => break,
+            }
+            continue;
+        }
         match read.verdict() {
             Verdict::Beyond => match ladder.below(rung) {
                 Some(next) => {
@@ -677,12 +839,43 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, is_g: bool, ladder: &Ladder,
             }
         }
     }
+    if rule.is_some() {
+        let least = counted.iter().min_by(|a, b| a.0.total_cmp(&b.0)).copied();
+        trace::line("pilot", || match least {
+            Some((r, c, at, n)) => format!("stood at rung {at} on {n} pairs: R {r:.3e}, the product's count {c}"),
+            None => "no level read may stand".to_string(),
+        });
+        // LIMIT-P's coverage check (`ZLC_PILOT_DUMP`, research only): the stood level's looks, each far end at both tails.
+        let least = (0..counted.len()).min_by(|&a, &b| counted[a].0.total_cmp(&counted[b].0));
+        if let (Some(i), true) = (least, std::env::var("ZLC_PILOT_DUMP").is_ok()) {
+            let read = &stood_reads[i];
+            let m = read.reads.len();
+            for (l, r) in read.looks.iter().zip(&read.reads) {
+                trace::line("pilot", || {
+                    format!(
+                        "LIMITPD {:?} {} {} x {:e} se {:e} nu {} fam {:e} one {:e}",
+                        l.quantity,
+                        l.window[0],
+                        l.window[1],
+                        r.x,
+                        r.se,
+                        r.nu,
+                        r.x.max(0.0) + Booking::Family.tail(r.nu, m) * r.se,
+                        r.x.max(0.0) + Booking::One.tail(r.nu, m) * r.se
+                    )
+                });
+            }
+        }
+    }
     let best = settled.into_iter().min_by(|a, b| a.0.total_cmp(&b.0)).map(|s| s.1);
     match best {
         Some(s) => Ok((s, work)),
         None => Err(format!("先导在梯子底（{} 步）仍读不出在目标内的步长误差", motion_core::units::MOST_STEPS)),
     }
 }
+
+mod decide;
+pub(crate) use decide::Booking;
 
 #[cfg(test)]
 mod tests;

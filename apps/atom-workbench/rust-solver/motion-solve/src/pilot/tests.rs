@@ -147,3 +147,104 @@ fn an_unclear_level_with_a_look_beyond_at_one_look_goes_down_without_doubling() 
     assert_eq!(unclear_course(&unclear, true, 3.0, 2.0, true), Course::Below);
     assert_eq!(unclear_course(&unclear, false, 1.0, 2.0, false), Course::End);
 }
+
+/// LIMIT-P (`decide`, spec 4.3 (a)): a read's own variance, Var(x) = 4μv/g + 2v²/(g(g − 1)) for the mean of the g
+/// group means' products two by two, against a Monte Carlo of synthetic group means; and v back from se.
+#[test]
+fn limit_p_the_read_variance_is_the_u_statistic_one() {
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut uniform = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        ((state >> 11) as f64 + 0.5) / (1u64 << 53) as f64
+    };
+    let mut normal = move || (-2.0 * uniform().ln()).sqrt() * (2.0 * PI * uniform()).cos();
+    for (g, m, v) in [(11usize, 0.0_f64, 1.0_f64), (11, 0.6, 1.0), (22, 2.0, 0.5), (4, 1.0, 1.0)] {
+        let reps = 200_000;
+        let (mut s1, mut s2) = (0.0, 0.0);
+        for _ in 0..reps {
+            let (mut sum, mut squares) = (0.0, 0.0);
+            for _ in 0..g {
+                let y = m + v.sqrt() * normal();
+                sum += y;
+                squares += y * y;
+            }
+            let x = (sum * sum - squares) / (g * (g - 1)) as f64;
+            s1 += x;
+            s2 += x * x;
+        }
+        let mean = s1 / reps as f64;
+        let var = s2 / reps as f64 - mean * mean;
+        let gf = g as f64;
+        let said = decide::spread(m * m, v, gf).powi(2);
+        assert!((mean - m * m).abs() < 5.0 * (said / reps as f64).sqrt() + 1e-12, "unbiased: {mean} against {}", m * m);
+        assert!((var / said - 1.0).abs() < 0.03, "g {g} m {m} v {v}: Monte Carlo {var}, the formula {said}");
+        let back = decide::noise(m * m, said.sqrt(), gf);
+        assert!((back / v - 1.0).abs() < 1e-9, "v back {back} against {v}");
+    }
+}
+
+/// LIMIT-P (spec 4.3 (b)): the prices on three made-up reads pick each way -- standable and cheapest: stand; a far end
+/// near the pole on noise: double; a signal far above the room: the next level. w = [1, 0.56, 1.8] as PGC3D's.
+#[test]
+fn limit_p_the_prices_pick_stand_double_and_finer() {
+    // The product's count made up: the least start·2^k with F/5 + s²·n/N ≤ 1, s² = 1/2 on the n pairs read.
+    let count = |far: &[f64], start: usize| -> Option<usize> {
+        let f = far.iter().copied().fold(0.0_f64, f64::max);
+        let mut n = start;
+        while n <= 16384 {
+            if f / 5.0 + 0.5 * 88.0 / n as f64 <= 1.0 {
+                return Some(n);
+            }
+            n *= 2;
+        }
+        None
+    };
+    let level = |x: f64, se: f64| PairRead {
+        looks: vec![PairLook { window: [0.0, 1.0], quantity: Quantity::Loss }],
+        reads: vec![Read { x, se, nu: 10.0 }],
+        not_asymptotic: vec![false],
+        booking: Some(Booking::Family),
+        ..PairRead::default()
+    };
+    let way = |x: f64, se: f64| {
+        let read = level(x, se);
+        let ahead = decide::ahead(&read, &[None]);
+        decide::price(&ahead, 88, [1.0, 0.56, 1.8], f64::INFINITY, true, true, true, &count)
+    };
+    let s = way(0.2, 0.1);
+    assert_eq!(s.way, Some(decide::Way::Stand), "{:?}", s.prices);
+    let d = way(1.0, 1.5);
+    assert_eq!(d.way, Some(decide::Way::Double), "{:?} {:?}", d.prices, d.counts);
+    assert!(d.prices[0].is_finite() && d.prices[0] > d.prices[1], "standable, but at the pole: {:?}", d.prices);
+    let f = way(30.0, 2.0);
+    assert_eq!(f.way, Some(decide::Way::Finer), "{:?} {:?}", f.prices, f.counts);
+    assert!(f.prices[0].is_infinite() && f.prices[1].is_infinite(), "no room here, nor on more pairs: {:?}", f.prices);
+    // Nothing priced and no way below: more pairs where room is left; else the end.
+    let read = level(1e4, 1.0);
+    let ahead = decide::ahead(&read, &[None]);
+    assert_eq!(decide::price(&ahead, 88, [1.0, 0.56, 1.8], f64::INFINITY, true, true, false, &count).way, Some(decide::Way::Double));
+    assert_eq!(decide::price(&ahead, 88, [1.0, 0.56, 1.8], f64::INFINITY, true, false, false, &count).way, None);
+    // The level above, in the signal: μ̂ follows it, so a noisy high read is priced on the signal.
+    let up = Read { x: 16.0, se: 0.5, nu: 10.0 };
+    assert!((decide::signal(&Read { x: 3.0, se: 2.0, nu: 10.0 }, Some(&up)) - 1.0).abs() < 0.01);
+}
+
+/// LIMIT-P (spec 4.3 (c)): a look with model room (A < ε) and none left with the step (A² + c² ≥ ε²) makes the level
+/// not standable -- the count none --, not dropped from the count as `need_of` drops it; a look with A ≥ ε is not
+/// chased at any τ and leaves the count alone.
+#[test]
+fn limit_p_no_room_is_not_standable() {
+    use motion_stats::{Account, Look};
+    let look = |model: f64, step: f64| Look {
+        output: 1,
+        quantity: Quantity::Loss,
+        account: Account { model, step, statistics: 0.02, target: 1.0 },
+        read: Read { x: model.hypot(step), se: 0.01, nu: 10.0 },
+    };
+    assert!(need_of(88, &Estimate { value: 0.0, se: Some(0.01), groups: 11 }, 1.0 - 0.25 - 0.81).is_none(), "need_of drops it");
+    assert_eq!(crate::product::stop_count(&[look(0.5, 0.9), look(0.1, 0.1)], 88, 88), None, "no room: not standable");
+    assert_eq!(crate::product::stop_count(&[look(0.5, 0.5), look(0.1, 0.1)], 88, 88), Some(88));
+    assert_eq!(crate::product::stop_count(&[look(1.2, 0.5), look(0.1, 0.1)], 88, 88), Some(88), "A ≥ ε: not chased");
+}

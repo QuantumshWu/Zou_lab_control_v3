@@ -45,6 +45,64 @@ pub(crate) fn batch_size(current: usize, needs: &[f64]) -> usize {
     capped / GROUP * GROUP
 }
 
+/// LIMIT-P (`ZLC_PILOT`; `LIMIT_P_pilot_spread.md` §4.2 item 2): the trajectories the product stops at on these
+/// accounts, its own stop (`Ledger::stop`) and its own batches (`batch_size` on `need_of`, the unseen share's count
+/// beside), each look's statistics carried from the `read_on` trajectories it was read on as N^{−1/2}, its groups
+/// as N/`GROUP`; from `start` trajectories. None where some look the model leaves room in (A < ε) has none left
+/// (A² + c² ≥ ε²: not standable, spec item 3), or the stop is not reached by `MOST_TRAJECTORIES`. A look with A ≥ ε
+/// is not chased, as the product's. Work: a few per look per batch, none counted.
+pub(crate) fn stop_count(looks: &[Look], read_on: usize, start: usize) -> Option<usize> {
+    let room = |l: &Look| l.account.target * l.account.target - l.account.model * l.account.model - l.account.step * l.account.step;
+    if looks.iter().any(|l| l.account.model < l.account.target && !(room(l) > 0.0)) {
+        return None;
+    }
+    let chased: Vec<&Look> = looks.iter().filter(|l| room(l) > 0.0).collect();
+    let at = |n: usize| -> (Verdict, Vec<f64>) {
+        let scale = (read_on as f64 / n as f64).sqrt();
+        let mut needs = vec![unseen_count()];
+        let scaled: Vec<Look> = chased
+            .iter()
+            .map(|l| {
+                let se = if l.read.se.is_finite() && l.read.nu.is_finite() { Some(l.read.se * scale) } else { None };
+                let e = motion_stats::Estimate { value: 0.0, se, groups: n / GROUP };
+                if let Some(need) = need_of(n, &e, room(l)).filter(|x| x.is_finite()) {
+                    needs.push(need);
+                }
+                Look { account: Account { statistics: own_interval(&e), ..l.account }, read: evidence(l.account.model, l.account.step, &e), ..**l }
+            })
+            .collect();
+        (Ledger::new(scaled).stop(), needs)
+    };
+    let mut n = start;
+    loop {
+        let (stop, needs) = at(n);
+        if stop == Verdict::Within {
+            return Some(n);
+        }
+        if n as u64 >= MOST_TRAJECTORIES {
+            return None;
+        }
+        let size = batch_size(n, &needs);
+        if size == 0 {
+            return None;
+        }
+        if size == GROUP && needs.iter().copied().fold(0.0_f64, f64::max) <= n as f64 {
+            // From here one group a batch: the stop is monotone in N, so the least within by halving.
+            let top = MOST_TRAJECTORIES as usize;
+            if at(top).0 != Verdict::Within {
+                return None;
+            }
+            let (mut lo, mut hi) = (n / GROUP, top / GROUP);
+            while hi - lo > 1 {
+                let mid = (lo + hi) / 2;
+                if at(mid * GROUP).0 == Verdict::Within { hi = mid } else { lo = mid }
+            }
+            return Some(hi * GROUP);
+        }
+        n += size;
+    }
+}
+
 /// What the accounts read besides the outputs (skeleton-added): the model for its strict bounds, the selection's
 /// A, the pilot's c.
 pub(crate) struct Accounting<'a> {
