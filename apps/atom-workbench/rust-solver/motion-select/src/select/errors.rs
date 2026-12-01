@@ -31,6 +31,8 @@ pub(crate) struct Look {
     /// where e_nodes decides a verdict and the check is not asymptotic).
     pub nodes: f64,
     pub asymptotic: bool,
+    /// LIMIT-M7 (ZLC_M7MAPS): the part e_fold holds of the read (rows; nought elsewhere).
+    pub fold: f64,
 }
 
 /// The windows an output time reads (spec 16 §9.1; V3 select.rs l.133–136; the windows are times on the run, their
@@ -331,6 +333,7 @@ pub(crate) fn errors(accounts: &Accounts, m: usize, times: &[f64], of_g: &OfG) -
                 target: POPULATION_TARGET,
                 nodes: acc.e_nodes.get(wi).copied().unwrap_or(0.0),
                 asymptotic: acc.nodes_asymptotic.get(wi).copied().unwrap_or(true),
+                fold: acc.e_fold.get(wi).copied().unwrap_or(0.0),
             });
         }
         // The loss (spec §2.2, §2.5): x = |δL|/L.
@@ -348,6 +351,7 @@ pub(crate) fn errors(accounts: &Accounts, m: usize, times: &[f64], of_g: &OfG) -
             target: POPULATION_TARGET,
             nodes: l_nodes,
             asymptotic: l_asymptotic,
+            fold: 0.0,
         });
         // The total temperature: x = |δT/T|.
         // LIMIT-G round 5 (ZLC_T2READ): T_ref of the second order from the run's linear fit of the walked temperature
@@ -386,6 +390,7 @@ pub(crate) fn errors(accounts: &Accounts, m: usize, times: &[f64], of_g: &OfG) -
                 target: t_target,
                 nodes: t_nodes,
                 asymptotic: t_nodes == 0.0,
+                fold: 0.0,
             });
         }
         // The push and the mean velocity per axis (instantaneous readings), relative 0.1 with the floors v_sc and
@@ -403,7 +408,7 @@ pub(crate) fn errors(accounts: &Accounts, m: usize, times: &[f64], of_g: &OfG) -
                 entries.push((quantity, motion[k][j].0 + m_nodes, e_path));
                 let target = allowance(TEMPERATURE_TARGET * value.abs(), floor);
                 if target > 0.0 && !(matches!(quantity, Quantity::Push(_)) && t == 0.0) {
-                    looks.push(Look { quantity, output: k, read: Read { x: motion[k][j].0 + m_nodes, se: motion[k][j].1, nu }, target, nodes: m_nodes, asymptotic: m_asymptotic });
+                    looks.push(Look { quantity, output: k, read: Read { x: motion[k][j].0 + m_nodes, se: motion[k][j].1, nu }, target, nodes: m_nodes, asymptotic: m_asymptotic, fold: 0.0 });
                 }
             }
         }

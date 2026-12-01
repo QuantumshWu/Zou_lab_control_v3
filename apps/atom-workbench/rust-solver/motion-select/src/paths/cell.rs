@@ -374,6 +374,12 @@ pub(crate) fn kernels_one(w: C64, psi: bool) -> ([C64; 3], Work) {
     }
 }
 
+/// LIMIT-M7 (ZLC_M7OMEGA): `Cell::omega_of_m7`.
+fn m7omega() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ZLC_M7OMEGA").is_ok())
+}
+
 fn m6ker() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("ZLC_M6KER").is_ok())
@@ -474,6 +480,13 @@ impl Cell {
     }
     pub(crate) fn dim(&self) -> usize {
         self.g0.rows
+    }
+
+    /// LIMIT-M7 (ZLC_M7COMPACT): the stretches' caches let go (sub-steps' decompositions and Ω̃ by (start, length):
+    /// they depend on the spacing; a kept node's cell at another spacing makes its own).
+    pub(crate) fn drop_caches(&self) {
+        self.steps.lock().expect("the cell's steps").clear();
+        self.omegas.lock().expect("the cell's sub-steps").clear();
     }
 
     /// The counted work of one step of this cell's e^{Ω̃} by its Taylor series from the node to the offset b (the
@@ -596,6 +609,9 @@ impl Cell {
     /// Ω̃ of the sub-step [s0, s0 + h′] in the node-frozen form and its largest absolute row sum ‖Ω̃‖₁, the norm its
     /// Taylor segments are counted by (`omega`, `taylor_work`). Work: the k² kernels and moments as performed, counted.
     fn omega_of(f: &Frozen, s0: f64, hp: f64, work: &mut Work) -> (Mat, f64) {
+        if m7omega() && m6ker() {
+            return Cell::omega_of_m7(f, s0, hp, work);
+        }
         let k = f.lambda.len();
         let a = 0.5 * hp;
         let c = s0 + a;
@@ -629,6 +645,88 @@ impl Cell {
         }
         // Beside the kernels, per element: d, w, k1, k2 (four sums, three scalings), e^{da}, the three J's (products and
         // scalings), Ω̃'s two products, five scalings and three sums; e^{w} and its three products where turned.
+        *work += w_kernels
+            + Work((ELEMENTARY + 8.0 * COMPLEX + 7.0 * MOVED) * (k * k) as f64 + (ELEMENTARY + 3.0 * COMPLEX) * turned as f64);
+        let norm = (0..k).map(|i| (0..k).map(|j| om[(i, j)].abs()).sum::<f64>()).fold(0.0, f64::max);
+        *work += Work((DIVISION + MOVED) * (k * k) as f64);
+        (om, norm)
+    }
+
+    /// LIMIT-M7 (research, ZLC_M7OMEGA with ZLC_M6KER): `omega_of` with the kernels' series (|w| ≤ 1, the Horner
+    /// chains) four elements at a time -- each lane the very operations of `kernels_one` on its own element, so the
+    /// same bits; the four chains' latencies overlap instead of one element's three chains waiting on each other. The
+    /// rest element by element as `omega_of`, the counted work summed in the same order.
+    fn omega_of_m7(f: &Frozen, s0: f64, hp: f64, work: &mut Work) -> (Mat, f64) {
+        let k = f.lambda.len();
+        let a = 0.5 * hp;
+        let c = s0 + a;
+        let kk = k * k;
+        // Per element: its kernel argument (Re ≤ 0), which chains, and its kernels where the series takes them.
+        let mut arg = vec![C64::ZERO; kk];
+        let mut col = vec![0usize; kk];
+        let mut one = vec![[C64::ZERO; 3]; kk];
+        let mut series: Vec<usize> = Vec::with_capacity(kk);
+        for i in 0..k {
+            for j in 0..k {
+                let e = i * k + j;
+                let d = f.lambda[i] - f.lambda[j];
+                let w = d.scale(-2.0 * a);
+                arg[e] = if w.re <= 0.0 { w } else { -w };
+                col[e] = (w.re > 0.0) as usize;
+                if arg[e].abs() <= 1.0 {
+                    series.push(e);
+                } else {
+                    one[e] = kernels_one(arg[e], col[e] == 1).0;
+                }
+            }
+        }
+        let coef = kernel_series();
+        let mut g = 0;
+        while g < series.len() {
+            let lanes = (series.len() - g).min(4);
+            let idx: [usize; 4] = std::array::from_fn(|l| series[g + l.min(lanes - 1)]);
+            let mut out = [[C64::ZERO; 3]; 4];
+            for row in coef.iter().rev() {
+                for l in 0..4 {
+                    let (w, cl) = (arg[idx[l]], col[idx[l]]);
+                    for m in 0..3 {
+                        out[l][m] = out[l][m] * w + C64::real(row[cl][m]);
+                    }
+                }
+            }
+            for l in 0..lanes {
+                one[idx[l]] = out[l];
+            }
+            g += lanes;
+        }
+        let series_work = Work((6 * coef.len()) as f64 * (COMPLEX + 0.5 * MOVED) + DIVISION);
+        let mut om = Mat::zeros(k, k);
+        let mut w_kernels = Work::default();
+        let mut turned = 0usize;
+        for i in 0..k {
+            for j in 0..k {
+                let e = i * k + j;
+                let d = f.lambda[i] - f.lambda[j];
+                let w = d.scale(-2.0 * a);
+                w_kernels += if arg[e].abs() <= 1.0 { series_work } else { Work(KERNEL_RECURSION) };
+                let ik: [C64; 3] = if w.re <= 0.0 {
+                    one[e]
+                } else {
+                    turned += 1;
+                    let ex = w.exp();
+                    [ex * one[e][0], ex * one[e][1], ex * one[e][2]]
+                };
+                let k0 = ik[0];
+                let k1 = ik[1] - ik[0].scale(0.5);
+                let k2 = ik[2] - ik[1] + ik[0].scale(0.25);
+                let pre = (d.scale(a)).exp();
+                let l = 2.0 * a;
+                let j0 = pre * k0.scale(l);
+                let j1 = pre * k1.scale(l * l);
+                let j2 = pre * k2.scale(l * l * l);
+                om[(i, j)] = f.r1[(i, j)] * (j0.scale(c) + j1) + f.r2[(i, j)] * (j0.scale(c * c) + j1.scale(2.0 * c) + j2).scale(0.5);
+            }
+        }
         *work += w_kernels
             + Work((ELEMENTARY + 8.0 * COMPLEX + 7.0 * MOVED) * (k * k) as f64 + (ELEMENTARY + 3.0 * COMPLEX) * turned as f64);
         let norm = (0..k).map(|i| (0..k).map(|j| om[(i, j)].abs()).sum::<f64>()).fold(0.0, f64::max);

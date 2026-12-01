@@ -98,6 +98,37 @@ pub(crate) struct Opts {
     pub dual_map: bool,
 }
 
+/// LIMIT-M7 (measurement only, ZLC_M7T): sub-part timers inside the kernel's parts, per thread (seconds and calls).
+pub(crate) const M7T_N: usize = 32;
+thread_local! {
+    pub(crate) static M7T: std::cell::RefCell<([f64; M7T_N], [u64; M7T_N])> = const { std::cell::RefCell::new(([0.0; M7T_N], [0; M7T_N])) };
+}
+pub(crate) fn m7t_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ZLC_M7T").is_ok())
+}
+/// LIMIT-M7 (ZLC_M7AND): the fold's map and the solves of 𝒮 by `iterate::fixed_point_m7` (Anderson's normal equations
+/// kept up to date; the same iteration to round-off).
+fn m7and() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ZLC_M7AND").is_ok())
+}
+
+/// Adds the time since `at` to sub-part `slot` and restarts `at` (nothing without ZLC_M7T).
+#[inline]
+pub(crate) fn m7t(slot: usize, at: &mut Instant) {
+    if m7t_on() {
+        let now = Instant::now();
+        let d = now.duration_since(*at).as_secs_f64();
+        *at = now;
+        M7T.with(|c| {
+            let mut c = c.borrow_mut();
+            c.0[slot] += d;
+            c.1[slot] += 1;
+        });
+    }
+}
+
 /// The node.
 pub(crate) struct KNode {
     pub t: f64,
@@ -148,6 +179,9 @@ pub(crate) struct KNode {
     pub kmat: Mat,
     /// LIMIT-K round 6 (item 1): (B·C_F)_S (s × q) where K_f is made (the dual's), kept for the sufficiency's rate part.
     pub bscf: Mat,
+    /// LIMIT-M7 (ZLC_M7COMPACT): a kept node's sufficiency as two m × s covector blocks (`scanp::compact`), ΔX̃ and
+    /// (B·C_F)_S let go: E_i, the diagonal of V·[0; ΔX̃x]·V†, and E_r, that of V's lift of (B·C_F)_S·ΔX̃x.
+    pub suff: Option<(Mat, Mat)>,
 }
 
 /// The per-thread buffers (shaped on their own capacity: no allocation once they hold the largest node).
@@ -190,6 +224,7 @@ fn shape(m: &mut Mat, rows: usize, cols: usize) {
 /// row j the landed m × m matrix W_g·G_j·W_g† in place order). Returns the counted multiply-adds.
 fn land(wg: &Mat, wgh: &Mat, cols: &Mat, rr: &[(usize, usize)], g: usize, m: usize, sc_gcat: &mut Mat, sc_tcat: &mut Mat, sc_tstack: &mut Mat, out: &mut Mat) -> f64 {
     let k = cols.cols;
+    let mut t7 = Instant::now();
     // Gcat (g × g·k): Gcat[i, j·g + l] = cols[(i·g + l), j].
     shape(sc_gcat, g, g * k);
     for (rho, &(i, l)) in rr.iter().enumerate() {
@@ -198,7 +233,9 @@ fn land(wg: &Mat, wgh: &Mat, cols: &Mat, rr: &[(usize, usize)], g: usize, m: usi
             sc_gcat.data[i * g * k + j * g + l] = *z;
         }
     }
+    m7t(8, &mut t7);
     Mat::mul_into(wg, sc_gcat, sc_tcat);
+    m7t(9, &mut t7);
     // Tstack (k·m × g): row j·m + a = Tcat[a, j·g .. j·g + g].
     shape(sc_tstack, k * m, g);
     for a in 0..m {
@@ -207,10 +244,93 @@ fn land(wg: &Mat, wgh: &Mat, cols: &Mat, rr: &[(usize, usize)], g: usize, m: usi
             sc_tstack.data[(j * m + a) * g..(j * m + a) * g + g].copy_from_slice(src);
         }
     }
+    m7t(10, &mut t7);
     Mat::mul_into(sc_tstack, wgh, out);
+    m7t(11, &mut t7);
     out.rows = k;
     out.cols = m * m;
     (m * g * g * k + k * m * g * m) as f64
+}
+
+/// LIMIT-M7 (research, ZLC_M7LT): `land`'s output place-major -- the landed value of place (a, b) in column j at
+/// (b·m + a)·k + j (`lx`), so a place's k columns are one contiguous run and the P and Q rows the kernel reads are
+/// row copies, not reads d apart. The same products: Tcat' = W_g·G' (G' the columns as g × g·k, row i the ground rows
+/// (i, l)'s columns in l order -- the columns' own memory where the ground pairs are all g² in order), T'' (g × m·k)
+/// its runs moved, R = conj(W_g)·T'' (m × m·k): every element the same terms in the same order as `land`'s (the left
+/// and right operands of a product swap, which leaves each FMA's product and the two sums' addition as they were),
+/// so the same bits. Returns the counted multiply-adds (`land`'s).
+#[allow(clippy::too_many_arguments)]
+fn land_t(wg: &Mat, wgc: &Mat, cols: &Mat, rr: &[(usize, usize)], g: usize, m: usize, sc_gcat: &mut Mat, sc_tcat: &mut Mat, sc_tstack: &mut Mat, out: &mut Mat) -> f64 {
+    let k = cols.cols;
+    let mut t7 = Instant::now();
+    let full = rr.len() == g * g && rr.iter().enumerate().all(|(rho, &(i, l))| rho == i * g + l);
+    if full {
+        sc_gcat.rows = g;
+        sc_gcat.cols = g * k;
+        sc_gcat.data.clear();
+        sc_gcat.data.extend_from_slice(&cols.data[..g * g * k]);
+    } else {
+        shape(sc_gcat, g, g * k);
+        for (rho, &(i, l)) in rr.iter().enumerate() {
+            sc_gcat.data[i * g * k + l * k..i * g * k + l * k + k].copy_from_slice(&cols.data[rho * k..(rho + 1) * k]);
+        }
+    }
+    m7t(8, &mut t7);
+    Mat::mul_into(wg, sc_gcat, sc_tcat);
+    m7t(9, &mut t7);
+    // T'' (g × m·k): T''[l, a·k + j] = Tcat'[a, l·k + j].
+    shape(sc_tstack, g, m * k);
+    for a in 0..m {
+        for l in 0..g {
+            sc_tstack.data[l * m * k + a * k..l * m * k + a * k + k].copy_from_slice(&sc_tcat.data[a * g * k + l * k..a * g * k + l * k + k]);
+        }
+    }
+    m7t(10, &mut t7);
+    Mat::mul_into(wgc, sc_tstack, out);
+    m7t(11, &mut t7);
+    (m * g * g * k + k * m * g * m) as f64
+}
+
+/// LIMIT-M7 (ZLC_M7LT): where `land`'s (lt false) or `land_t`'s (lt true) output holds place pl's column j (k columns).
+#[inline]
+fn lx(lt: bool, pl: usize, j: usize, m: usize, k: usize) -> usize {
+    if lt {
+        (pl % m) * m * k + (pl / m) * k + j
+    } else {
+        j * m * m + pl
+    }
+}
+
+/// The start and the column step of place pl's k columns in `land`'s or `land_t`'s output.
+#[inline]
+fn lrun(lt: bool, pl: usize, m: usize, k: usize) -> (usize, usize) {
+    if lt {
+        (lx(true, pl, 0, m, k), 1)
+    } else {
+        (pl, m * m)
+    }
+}
+
+/// `land` or `land_t` by the switch.
+#[allow(clippy::too_many_arguments)]
+fn land_by(lt: bool, wg: &Mat, wgh: &Mat, wgc: &Mat, cols: &Mat, rr: &[(usize, usize)], g: usize, m: usize, sc_gcat: &mut Mat, sc_tcat: &mut Mat, sc_tstack: &mut Mat, out: &mut Mat) -> f64 {
+    if lt {
+        land_t(wg, wgc, cols, rr, g, m, sc_gcat, sc_tcat, sc_tstack, out)
+    } else {
+        land(wg, wgh, cols, rr, g, m, sc_gcat, sc_tcat, sc_tstack, out)
+    }
+}
+
+/// LIMIT-M7 (ZLC_M7KROWS): `rows_t` in chunks of rows.
+fn m7krows() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ZLC_M7KROWS").is_ok())
+}
+
+/// LIMIT-M7 (ZLC_M7LT).
+pub(crate) fn m7lt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ZLC_M7LT").is_ok())
 }
 
 /// LIMIT-K item 4 (ZLC_KCBLK): C (or Ċ, `sym`) on the member block pairs alone. a1 (g·m × N) the left channels'
@@ -316,6 +436,7 @@ pub(crate) struct Ord2<'a> {
 /// into `out` (s × d). Returns the counted multiply-adds.
 #[allow(clippy::too_many_arguments)]
 fn block_apply(ahat: &[WMat], cols: &Mat, scale: f64, out: &mut Mat, ublocks: &[usize], member: &[bool], base: &[usize], blocks: &[Vec<usize>], nbl: usize, s: usize, d: usize, m: usize) -> f64 {
+    let lt = m7lt();
     let mut cm = 0.0;
     for &xb in ublocks {
         for &yb in ublocks {
@@ -323,6 +444,7 @@ fn block_apply(ahat: &[WMat], cols: &Mat, scale: f64, out: &mut Mat, ublocks: &[
                 continue;
             }
             let (ox, oy, bx, by) = (base[xb], base[yb], blocks[xb].len(), blocks[yb].len());
+            let mut t7 = Instant::now();
             let mut wide = ws::zeros(bx, by * s);
             let mut tall = ws::zeros(bx * s, by);
             for a in 0..bx {
@@ -334,17 +456,20 @@ fn block_apply(ahat: &[WMat], cols: &Mat, scale: f64, out: &mut Mat, ublocks: &[
                     }
                 }
             }
+            m7t(20, &mut t7);
             let left = ws::mul(&ahat[xb], &wide);
             let right = ws::mul(&tall, &ws::adjoint(&ahat[yb]));
             cm += ((bx * bx * by + bx * by * by) * s) as f64;
+            m7t(21, &mut t7);
             for a in 0..bx {
                 for b in 0..by {
                     for j in 0..s {
                         let z = left.data[a * by * s + j * by + b] + right.data[(j * bx + a) * by + b];
-                        out.data[j * d + (ox + a) * m + oy + b] += if scale == 1.0 { z } else { z.scale(scale) };
+                        out.data[lx(lt, (ox + a) * m + oy + b, j, m, s)] += if scale == 1.0 { z } else { z.scale(scale) };
                     }
                 }
             }
+            m7t(22, &mut t7);
         }
     }
     cm
@@ -375,7 +500,9 @@ pub(crate) fn build_with2(node: &Node, velocity: Option<[f64; 3]>, ord2: Option<
     let g = GROUND.min(n);
     tally.add(0, 0.0, &mut at);
     // The node's operators at t (the product's `lab::at`: jumps, decay, F_tot, D_loc).
-    let (lab, _) = lab::at(node, t);
+    // LIMIT-M7 (ZLC_M7LAB): made after the sector, Γ, F_tot and D_loc on its block alone (`lab::at_on`).
+    let m7lab = lab::m7lab();
+    let mut lab_slot = if m7lab { None } else { Some(lab::at(node, t).0) };
     tally.add(1, 0.0, &mut at);
     // The sector (`riccati::sector::spectrum_of`): the ground blocks' diagonal pairs closed under the jumps; the
     // blocks it touches (U), their dressed states one after the other, V and W block-diagonal on them.
@@ -388,6 +515,14 @@ pub(crate) fn build_with2(node: &Node, velocity: Option<[f64; 3]>, ord2: Option<
     let st = sector_structure(node, &eig.eig.blocks, n, g)?;
     let (block_of, member, ublocks, states, base, m, local, places, rank, rr) = (&st.0[..], &st.1[..], &st.2[..], &st.3[..], &st.4[..], st.5, &st.6[..], &st.7[..], &st.8[..], &st.9[..]);
     let d = m * m;
+    if m7lab {
+        let t_lab = Instant::now();
+        lab_slot = Some(lab::at_on(node, t, Some(states)).0);
+        let dur = t_lab.elapsed();
+        tally.secs[1] += dur.as_secs_f64();
+        at += dur;
+    }
+    let lab = lab_slot.expect("the node's operators");
     let mut v = Mat::zeros(m, m);
     let mut w = Mat::zeros(m, m);
     let mut nu = vec![C64::ZERO; m];
@@ -575,13 +710,15 @@ pub(crate) fn build_with2(node: &Node, velocity: Option<[f64; 3]>, ord2: Option<
         }
     }
     let wgh = wg.adjoint();
+    let lt7 = m7lt();
+    let wgc = if lt7 { Mat { rows: m, cols: g, data: wg.data.iter().map(|z| z.conj()).collect() } } else { Mat::default() };
     // X₁ = −(B_F·C_S) ⊘ den.
-    let mut cm = land(&wg, &wgh, &c_s, &rr, g, m, &mut sc.gcat, &mut sc.tcat, &mut sc.tstack, &mut sc.yall);
+    let mut cm = land_by(lt7, &wg, &wgh, &wgc, &c_s, &rr, g, m, &mut sc.gcat, &mut sc.tcat, &mut sc.tstack, &mut sc.yall);
     let mut x = ws::zeros(qn, s).into_mat();
-    for j in 0..s {
-        let row = &sc.yall.data[j * d..(j + 1) * d];
-        for (fi, &pl) in q.iter().enumerate() {
-            x.data[fi * s + j] = -(row[pl] * den[fi * s + j]);
+    for (fi, &pl) in q.iter().enumerate() {
+        let (b0, st) = lrun(lt7, pl, m, s);
+        for j in 0..s {
+            x.data[fi * s + j] = -(sc.yall.data[b0 + j * st] * den[fi * s + j]);
         }
     }
     cm += (qn * s) as f64;
@@ -596,29 +733,50 @@ pub(crate) fn build_with2(node: &Node, velocity: Option<[f64; 3]>, ord2: Option<
         let mut mcm = 0.0;
         let mut xm = ws::zeros(qn, s);
         let map = |xv: &[C64]| -> (Vec<C64>, (), motion_core::Work) {
+            let mut t7 = Instant::now();
             xm.data.copy_from_slice(xv);
+            m7t(0, &mut t7);
             Mat::mul_into(&c_f, &xm, &mut wv);
+            m7t(1, &mut t7);
             for (z, y) in wv.data.iter_mut().zip(&c_s.data) {
                 *z += *y;
             }
-            mcm += (r * qn * s) as f64 + land(&wg, &wgh, &wv, &rr, g, m, &mut ga, &mut ta, &mut st, &mut out);
-            for j in 0..s {
-                for (i, &pl) in p.iter().enumerate() {
-                    zs.data[i * s + j] = out.data[j * d + pl];
+            m7t(2, &mut t7);
+            mcm += (r * qn * s) as f64 + land_by(lt7, &wg, &wgh, &wgc, &wv, &rr, g, m, &mut ga, &mut ta, &mut st, &mut out);
+            m7t(3, &mut t7);
+            for (i, &pl) in p.iter().enumerate() {
+                let (b0, stp) = lrun(lt7, pl, m, s);
+                for j in 0..s {
+                    zs.data[i * s + j] = out.data[b0 + j * stp];
                 }
             }
+            m7t(4, &mut t7);
             Mat::mul_into(&xm, &zs, &mut xz);
             mcm += (qn * s * s) as f64;
+            m7t(5, &mut t7);
             let mut next = ws::take_buf(qn * s);
-            next.extend((0..qn * s).map(|e| (xz.data[e] - out.data[(e % s) * d + q[e / s]]) * den[e]));
+            if lt7 {
+                for (fi, &pl) in q.iter().enumerate() {
+                    let b0 = lx(true, pl, 0, m, s);
+                    next.extend((0..s).map(|j| (xz.data[fi * s + j] - out.data[b0 + j]) * den[fi * s + j]));
+                }
+            } else {
+                next.extend((0..qn * s).map(|e| (xz.data[e] - out.data[(e % s) * d + q[e / s]]) * den[e]));
+            }
+            m7t(6, &mut t7);
             (next, (), motion_core::Work::default())
         };
         let mut wk = motion_core::Work::default();
         let mut first = ws::take_buf(x.data.len());
         first.extend_from_slice(&x.data);
-        let it = motion_model::riccati::iterate::fixed_point(first, places.len(), least, &mut wk, map).ok_or("the fold's map does not converge")?;
+        let mut t7 = Instant::now();
+        let it = if m7and() { motion_model::riccati::iterate::fixed_point_m7(first, places.len(), least, &mut wk, map) } else { motion_model::riccati::iterate::fixed_point(first, places.len(), least, &mut wk, map) }.ok_or("the fold's map does not converge")?;
+        m7t(7, &mut t7);
         cm += mcm;
         map_steps = it.steps;
+        if m7maps() && it.steps == least {
+            M7_AT_LEAST.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         ws::give_buf(std::mem::replace(&mut x.data, it.x));
         ws::give_buf(it.next);
         MAP_RATIO.with(|c| c.set(it.ratio));
@@ -630,12 +788,12 @@ pub(crate) fn build_with2(node: &Node, velocity: Option<[f64; 3]>, ord2: Option<
         *z += *y;
     }
     let mut cm = (r * qn * s) as f64;
-    cm += land(&wg, &wgh, &sc.w1, &rr, g, m, &mut sc.gcat, &mut sc.tcat, &mut sc.tstack, &mut sc.yall);
+    cm += land_by(lt7, &wg, &wgh, &wgc, &sc.w1, &rr, g, m, &mut sc.gcat, &mut sc.tcat, &mut sc.tstack, &mut sc.yall);
     let mut lambda = ws::zeros(s, s).into_mat();
-    for j in 0..s {
-        let row = &sc.yall.data[j * d..(j + 1) * d];
-        for (i, &pl) in p.iter().enumerate() {
-            lambda.data[i * s + j] = row[pl];
+    for (i, &pl) in p.iter().enumerate() {
+        let (b0, stp) = lrun(lt7, pl, m, s);
+        for j in 0..s {
+            lambda.data[i * s + j] = sc.yall.data[b0 + j * stp];
         }
     }
     let mut dx = Mat::default();
@@ -644,10 +802,10 @@ pub(crate) fn build_with2(node: &Node, velocity: Option<[f64; 3]>, ord2: Option<
         Mat::mul_into(&x, &lambda, &mut sc.xz);
         cm += (qn * s * s) as f64;
         dx = ws::zeros(qn, s).into_mat();
-        for j in 0..s {
-            let row = &sc.yall.data[j * d..(j + 1) * d];
-            for (fi, &pl) in q.iter().enumerate() {
-                let x2 = (sc.xz.data[fi * s + j] - row[pl]) * den[fi * s + j];
+        for (fi, &pl) in q.iter().enumerate() {
+            let (b0, stp) = lrun(lt7, pl, m, s);
+            for j in 0..s {
+                let x2 = (sc.xz.data[fi * s + j] - sc.yall.data[b0 + j * stp]) * den[fi * s + j];
                 dx.data[fi * s + j] = x2 - x.data[fi * s + j];
             }
         }
@@ -747,7 +905,7 @@ pub(crate) fn build_with2(node: &Node, velocity: Option<[f64; 3]>, ord2: Option<
             *z += *y;
         }
         let su = std::mem::take(&mut sc.su);
-        let lc = land(&wg, &wgh, &su, &rr, g, m, &mut sc.gcat, &mut sc.tcat, &mut sc.tstack, &mut sc.yall);
+        let lc = land_by(lt7, &wg, &wgh, &wgc, &su, &rr, g, m, &mut sc.gcat, &mut sc.tcat, &mut sc.tstack, &mut sc.yall);
         cm += lc;
         would += lc;
         sc.su = su;
@@ -768,12 +926,16 @@ pub(crate) fn build_with2(node: &Node, velocity: Option<[f64; 3]>, ord2: Option<
         // L̂̇_P (s × s), L̂̇_Q (q × s); 𝒮(Ẋ) = −(L̂̇_Q − X·L̂̇_P).
         let mut l1p = ws::zeros(s, s);
         let mut l1q = ws::zeros(qn, s);
-        for j in 0..s {
-            for (i, &pl) in p.iter().enumerate() {
-                l1p.data[i * s + j] = l1.data[j * d + pl];
+        for (i, &pl) in p.iter().enumerate() {
+            let (b0, stp) = lrun(lt7, pl, m, s);
+            for j in 0..s {
+                l1p.data[i * s + j] = l1.data[b0 + j * stp];
             }
-            for (fi, &pl) in q.iter().enumerate() {
-                l1q.data[fi * s + j] = l1.data[j * d + pl];
+        }
+        for (fi, &pl) in q.iter().enumerate() {
+            let (b0, stp) = lrun(lt7, pl, m, s);
+            for j in 0..s {
+                l1q.data[fi * s + j] = l1.data[b0 + j * stp];
             }
         }
         let xl = ws::mul(&x, &l1p);
@@ -783,7 +945,7 @@ pub(crate) fn build_with2(node: &Node, velocity: Option<[f64; 3]>, ord2: Option<
             *z = -(*z - *y);
         }
         tally.add(11, cm, &mut at);
-        let sv = Solver { x: &x, z_s: &z_s, c_f: &c_f, den: &den, wg: &wg, wgh: &wgh, rr: &rr, p: &p, q: &q, g, m, dim: places.len() };
+        let sv = Solver { x: &x, z_s: &z_s, c_f: &c_f, den: &den, wg: &wg, wgh: &wgh, rr: &rr, wgc: &wgc, p: &p, q: &q, g, m, dim: places.len() };
         SOLVE_ERR.with(|e| e.set(0.0));
         let (yd, rd, c1, n1) = sv.solve(&rhs, sc)?;
         if ord2.is_none() {
@@ -922,7 +1084,7 @@ pub(crate) fn build_with2(node: &Node, velocity: Option<[f64; 3]>, ord2: Option<
                 *z += y.scale(2.0);
             }
             let mut landed = Mat::default();
-            cm += land(&wg, &wgh, &u, &rr, g, m, &mut sc.gcat, &mut sc.tcat, &mut sc.tstack, &mut landed);
+            cm += land_by(lt7, &wg, &wgh, &wgc, &u, &rr, g, m, &mut sc.gcat, &mut sc.tcat, &mut sc.tstack, &mut landed);
             for (z, y) in l23.data.iter_mut().zip(&landed.data) {
                 *z += *y;
             }
@@ -936,12 +1098,16 @@ pub(crate) fn build_with2(node: &Node, velocity: Option<[f64; 3]>, ord2: Option<
             cm += block_apply(&ahat, &cols3, 2.0, &mut l23, ublocks, member, base, &eig.eig.blocks, nbl, s, d, m);
             let mut l23p = ws::zeros(s, s);
             let mut rhs2 = ws::zeros(qn, s);
-            for j in 0..s {
-                for (i, &pl) in p.iter().enumerate() {
-                    l23p.data[i * s + j] = l23.data[j * d + pl];
+            for (i, &pl) in p.iter().enumerate() {
+                let (b0, stp) = lrun(lt7, pl, m, s);
+                for j in 0..s {
+                    l23p.data[i * s + j] = l23.data[b0 + j * stp];
                 }
-                for (fi, &pl) in q.iter().enumerate() {
-                    rhs2.data[fi * s + j] = l23.data[j * d + pl];
+            }
+            for (fi, &pl) in q.iter().enumerate() {
+                let (b0, stp) = lrun(lt7, pl, m, s);
+                for j in 0..s {
+                    rhs2.data[fi * s + j] = l23.data[b0 + j * stp];
                 }
             }
             let xl = ws::mul(&x, &l23p);
@@ -1033,7 +1199,40 @@ pub(crate) fn build_with2(node: &Node, velocity: Option<[f64; 3]>, ord2: Option<
         let dinv: Vec<C64> = mu_f.iter().map(|z| C64::ONE / *z).collect();
         let wgc = Mat { rows: m, cols: g, data: wg.data.iter().map(|z| z.conj()).collect() };
         let wgt = transpose(&wg);
+        // LIMIT-M7 (research, ZLC_M7KROWS): the rows in chunks of eight -- every product element depends on its own row
+        // and column alone (each sum in ascending inner index), so the same bits; the stacked m × m matrices of a chunk
+        // (74 KB) stay in the core's cache instead of the whole source's (r rows: 590 KB).
         let rows_t = |src: &Mat, sc_m: &mut Mat, sc_u: &mut Mat, sc_v: &mut Mat, sc_r: &mut Mat| -> (WMat, f64) {
+            if m7krows() {
+                let nrows = src.rows;
+                let mut out = ws::zeros(nrows, r);
+                const CH: usize = 8;
+                let mut r0 = 0;
+                while r0 < nrows {
+                    let nc = CH.min(nrows - r0);
+                    shape(sc_m, nc * m, m);
+                    for c in 0..nc {
+                        for (fi, &pl) in q.iter().enumerate() {
+                            sc_m.data[c * d + pl] = src.data[(r0 + c) * qn + fi] * dinv[fi];
+                        }
+                    }
+                    Mat::mul_into(sc_m, &wgc, sc_u);
+                    shape(sc_v, m, nc * g);
+                    for c in 0..nc {
+                        for a in 0..m {
+                            sc_v.data[a * nc * g + c * g..a * nc * g + c * g + g].copy_from_slice(&sc_u.data[(c * m + a) * g..(c * m + a) * g + g]);
+                        }
+                    }
+                    Mat::mul_into(&wgt, sc_v, sc_r);
+                    for c in 0..nc {
+                        for (rho, &(i, l)) in rr.iter().enumerate() {
+                            out.data[(r0 + c) * r + rho] = sc_r.data[i * nc * g + c * g + l];
+                        }
+                    }
+                    r0 += nc;
+                }
+                return (out, (nrows * qn + nrows * m * m * g + nrows * g * g * m) as f64);
+            }
             let nrows = src.rows;
             shape(sc_m, nrows * m, m);
             for rho in 0..nrows {
@@ -1164,7 +1363,7 @@ pub(crate) fn build_with2(node: &Node, velocity: Option<[f64; 3]>, ord2: Option<
     } else {
         Mat::default()
     };
-    Ok(KNode { t, n, m, states: states.to_vec(), local: local.to_vec(), v, w, nu, p, q, mu_s, mu_f, x, dx, lambda, y, dy, kf, lab, c_s, wg, c_f, places: places.to_vec(), xdot, x1, lambda_lag, ltilde1, xddot, ltilde2, dual_err, steps, rr: rr.to_vec(), kmat: kmat_keep, bscf })
+    Ok(KNode { t, n, m, states: states.to_vec(), local: local.to_vec(), v, w, nu, p, q, mu_s, mu_f, x, dx, lambda, y, dy, kf, lab, c_s, wg, c_f, places: places.to_vec(), xdot, x1, lambda_lag, ltilde1, xddot, ltilde2, dual_err, steps, rr: rr.to_vec(), kmat: kmat_keep, bscf, suff: None })
 }
 
 /// The sector's structure as `build_with` reads it: (block_of, member, the touched blocks, their states in order, each
@@ -1355,6 +1554,8 @@ struct Solver<'a> {
     wg: &'a Mat,
     wgh: &'a Mat,
     rr: &'a [(usize, usize)],
+    /// LIMIT-M7 (ZLC_M7LT): conj(W_g) where `land_t` lands.
+    wgc: &'a Mat,
     p: &'a [usize],
     q: &'a [usize],
     g: usize,
@@ -1373,28 +1574,43 @@ impl Solver<'_> {
         let Scratch { gcat, tcat, tstack, sy, su, sl, sns, snf, sxn, syz, .. } = sc;
         let mut per = 0.0;
         let jacobi = |y: &[C64]| -> (Vec<C64>, (), motion_core::Work) {
+            let mut t7 = Instant::now();
             shape(sy, qn, s);
             sy.data.copy_from_slice(y);
+            m7t(12, &mut t7);
             Mat::mul_into(self.c_f, sy, su);
-            let c = land(self.wg, self.wgh, su, self.rr, self.g, self.m, gcat, tcat, tstack, sl);
+            m7t(13, &mut t7);
+            let lt = m7lt();
+            let c = land_by(lt, self.wg, self.wgh, self.wgc, su, self.rr, self.g, self.m, gcat, tcat, tstack, sl);
+            m7t(14, &mut t7);
             shape(sns, s, s);
             shape(snf, qn, s);
-            for j in 0..s {
-                for (i, &pl) in self.p.iter().enumerate() {
-                    sns.data[i * s + j] = sl.data[j * d + pl];
-                }
-                for (fi, &pl) in self.q.iter().enumerate() {
-                    snf.data[fi * s + j] = sl.data[j * d + pl];
+            for (i, &pl) in self.p.iter().enumerate() {
+                let (b0, stp) = lrun(lt, pl, self.m, s);
+                for j in 0..s {
+                    sns.data[i * s + j] = sl.data[b0 + j * stp];
                 }
             }
+            for (fi, &pl) in self.q.iter().enumerate() {
+                let (b0, stp) = lrun(lt, pl, self.m, s);
+                for j in 0..s {
+                    snf.data[fi * s + j] = sl.data[b0 + j * stp];
+                }
+            }
+            m7t(15, &mut t7);
             Mat::mul_into(self.x, sns, sxn);
+            m7t(16, &mut t7);
             Mat::mul_into(sy, self.z_s, syz);
+            m7t(17, &mut t7);
             per = (self.rr.len() * qn * s) as f64 + c + 2.0 * (qn * s * s) as f64;
             let mut next = ws::take_buf(qn * s);
             next.extend((0..qn * s).map(|k| (rhs.data[k] - (snf.data[k] - sxn.data[k] - syz.data[k])) * self.den[k]));
+            m7t(18, &mut t7);
             (next, (), motion_core::Work::default())
         };
-        let it = motion_model::riccati::iterate::fixed_point(first, self.dim, 2, &mut work, jacobi).ok_or("a solve of S did not converge")?;
+        let mut t7 = Instant::now();
+        let it = if m7and() { motion_model::riccati::iterate::fixed_point_m7(first, self.dim, 2, &mut work, jacobi) } else { motion_model::riccati::iterate::fixed_point(first, self.dim, 2, &mut work, jacobi) }.ok_or("a solve of S did not converge")?;
+        m7t(19, &mut t7);
         // g was called steps − 1 times (the first iterate is closed form).
         cm += per * (it.steps - 1) as f64;
         // The solve's error as the product's `solve_s` reads it: after_last(change/|Y|, ratio).
@@ -1405,11 +1621,13 @@ impl Solver<'_> {
         ws::give_buf(it.x);
         let y = Mat { rows: qn, cols: s, data: it.next };
         Mat::mul_into(self.c_f, &y, su);
-        cm += (self.rr.len() * qn * s) as f64 + land(self.wg, self.wgh, su, self.rr, self.g, self.m, gcat, tcat, tstack, sl);
+        let lt = m7lt();
+        cm += (self.rr.len() * qn * s) as f64 + land_by(lt, self.wg, self.wgh, self.wgc, su, self.rr, self.g, self.m, gcat, tcat, tstack, sl);
         let mut r_s = ws::zeros(s, s).into_mat();
-        for j in 0..s {
-            for (i, &pl) in self.p.iter().enumerate() {
-                r_s.data[i * s + j] = sl.data[j * d + pl];
+        for (i, &pl) in self.p.iter().enumerate() {
+            let (b0, stp) = lrun(lt, pl, self.m, s);
+            for j in 0..s {
+                r_s.data[i * s + j] = sl.data[b0 + j * stp];
             }
         }
         Ok((y, r_s, cm, it.steps))
@@ -1425,8 +1643,40 @@ static KKEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 fn envf(c: &std::sync::OnceLock<bool>, name: &str) -> bool {
     *c.get_or_init(|| std::env::var(name).is_ok())
 }
+/// LIMIT-M7 (ZLC_M7MAPS): the prototype's least number of maps set by the fold's account -- from the least at which the
+/// two-level estimate stands (3: X₁ closed form, X₂ the plain map that reads ĉ, Anderson from the third), one more
+/// each time e_fold decides a verdict (`select.rs`); per round whether a node stopped at the least.
+pub(crate) fn m7maps() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ZLC_M7MAPS").is_ok() && std::env::var("ZLC_XLEVEL").is_err())
+}
+/// The least now; 0 before the first read, which takes ZLC_M7MAPS's value where it is a number (a test of the way out
+/// from fewer), else 3.
+static M7_LEAST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+fn m7_least() -> usize {
+    let v = M7_LEAST.load(std::sync::atomic::Ordering::Relaxed);
+    if v > 0 {
+        return v;
+    }
+    let start = std::env::var("ZLC_M7MAPS").ok().and_then(|x| x.parse::<usize>().ok()).filter(|&k| k >= 2).unwrap_or(3);
+    let _ = M7_LEAST.compare_exchange(0, start, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed);
+    M7_LEAST.load(std::sync::atomic::Ordering::Relaxed)
+}
+static M7_AT_LEAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// (the least number of maps now, whether a node's map stopped at it since the last call); clears the latter.
+pub(crate) fn m7maps_state() -> (usize, bool) {
+    (m7_least(), M7_AT_LEAST.swap(false, std::sync::atomic::Ordering::Relaxed))
+}
+pub(crate) fn m7maps_more() {
+    m7_least();
+    M7_LEAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// ZLC_MAPS without ZLC_XLEVEL: the least number of maps.
 fn maps_least() -> Option<usize> {
+    if m7maps() {
+        return Some(m7_least());
+    }
     static M: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     // LIMIT-M6 (research, ZLC_M6MAPS=k): the prototype's least number of maps k, apart from the product's ZLC_MAPS
     // (which the product's own fold_slow reads too); unset: as ZLC_MAPS.
@@ -1512,7 +1762,7 @@ impl KNode {
         let mats = [&self.v, &self.w, &self.x, &self.dx, &self.lambda, &self.y, &self.dy, &self.c_s, &self.wg, &self.c_f, &self.xdot, &self.x1, &self.lambda_lag, &self.ltilde1].iter().map(|x| m(x)).sum::<usize>();
         let lab = m(&self.lab.decay) + o(&self.lab.force) + o(&self.lab.diffusion) + o(&self.lab.fast) + self.lab.jumps.iter().map(|j| 16 * (j.at.len() + j.value.len() + j.gradient.iter().map(|g| g.len()).sum::<usize>())).sum::<usize>();
         let vecs = 8 * (self.states.len() + self.local.len() + self.p.len() + self.q.len() + self.places.len()) + 16 * (self.nu.len() + self.mu_s.len() + self.mu_f.len());
-        mats + lab + o(&self.kf) + vecs
+        mats + lab + o(&self.kf) + vecs + m(&self.bscf) + self.suff.as_ref().map_or(0, |e| m(&e.0) + m(&e.1))
     }
 }
 

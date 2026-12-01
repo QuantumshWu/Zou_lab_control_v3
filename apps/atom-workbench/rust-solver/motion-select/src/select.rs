@@ -421,6 +421,16 @@ fn decided_by_nodes(errors: &[ModelErrors], looks: &[Look], reads: &[Read], targ
     judge(errors, &less, targets) != verdict
 }
 
+/// LIMIT-M7 (ZLC_M7MAPS): whether e_fold decides a verdict -- the verdict with every look's e_fold taken out differs
+/// (the fold's U3 way out: one more map, as halving is e_nodes').
+fn decided_by_fold(errors: &[ModelErrors], looks: &[Look], reads: &[Read], targets: &[f64], verdict: Judgement) -> bool {
+    if looks.iter().all(|l| l.fold == 0.0) {
+        return false;
+    }
+    let less: Vec<Read> = looks.iter().zip(reads).map(|(l, r)| Read { x: r.x - l.fold, ..*r }).collect();
+    judge(errors, &less, targets) != verdict
+}
+
 /// LIMIT-Y4 research (ZLC_Y4=halve): `decided_by_nodes` over every look's node error, asymptotic or not.
 fn decided_by_nodes_any(errors: &[ModelErrors], looks: &[Look], reads: &[Read], targets: &[f64], verdict: Judgement) -> bool {
     if looks.iter().all(|l| l.nodes == 0.0) {
@@ -1123,7 +1133,8 @@ pub fn select(
             }
             let nodes = decided_by_nodes(&errs, &looks, &reads, &targets, verdict);
             let nodes_any = decided_by_nodes_any(&errs, &looks, &reads, &targets, verdict);
-            Ok(Assessed { model, errs, looks, verdict, nodes, path_work, per_trajectory: per_us_t * path_work / g_work, reads, nodes_any })
+            let fold = crate::selk::kernel::m7maps() && decided_by_fold(&errs, &looks, &reads, &targets, verdict);
+            Ok(Assessed { model, errs, looks, verdict, nodes, path_work, per_trajectory: per_us_t * path_work / g_work, reads, nodes_any, fold })
         };
         // A nominee priced and assessed, a failure of either recorded.
         let mut g_price: Option<(f64, f64)> = None;
@@ -1200,6 +1211,8 @@ pub fn select(
             let mut node_decided: Vec<(usize, f64)> = Vec::new();
             // LIMIT-M5: per node-decided candidate, the halvings that settle its verdict (`halvings_to_settle`).
             let mut node_k: Vec<usize> = Vec::new();
+            // LIMIT-M7 (ZLC_M7MAPS): per candidate whose verdict e_fold decides, its states and W's lower end.
+            let mut fold_decided: Vec<(usize, f64)> = Vec::new();
             let most_halvings = (1..=12).take_while(|j| 0.5f64.powi(*j) * paths.spacing > motion_core::units::rounding(1) * run_length).count();
             let mut prices: Vec<(usize, f64, f64)> = Vec::new();
             // The order: G (walked with the reference), then the last round's choice -- by the evidence the one most
@@ -1475,6 +1488,11 @@ pub fn select(
                     node_decided.push((c.p.states.len(), work_of(&spreads, &less, &a.errs, p_c * run_length, true) + if own { 0.0 } else { overhead(p_c, run_length, scouts) }));
                     node_k.push(if m5 { halvings_to_settle(&a.errs, &a.looks, &a.reads, most_halvings) } else { 1 });
                 }
+                if a.fold {
+                    // W's lower end as the verdict would stand with its e_fold gone (what one more map is for).
+                    let less: Vec<Look> = a.looks.iter().map(|l| Look { read: Read { x: l.read.x - l.fold, ..l.read }, ..*l }).collect();
+                    fold_decided.push((c.p.states.len(), work_of(&spreads, &less, &a.errs, p_c * run_length, true) + if own { 0.0 } else { overhead(p_c, run_length, scouts) }));
+                }
                 let w_c = work_of(&spreads, &a.looks, &a.errs, p_c * run_length, false) + if own { 0.0 } else { overhead(p_c, run_length, scouts) };
                 eprintln!("TOTAL candidate {} states judged {:?}; walk {:.4e}; W {:.4e}", c.p.states.len(), a.verdict, a.path_work, w_c);
                 record.push((c.clone(), a.verdict, Work(if a.verdict == Judgement::Complete { w_c } else { 0.0 })));
@@ -1506,6 +1524,28 @@ pub fn select(
                 length = length_of(memory, run_length);
                 kept_candidates = stash.take();
                 continue;
+            }
+            // LIMIT-M7 (ZLC_M7MAPS): a verdict e_fold decides takes one more map (U3's way out for the fold, as halving
+            // is the node error's) where its work -- the round made again at h, every node's map once more -- is less
+            // than the most it saves (W of the one chosen now less that candidate's W without e_fold); else e_fold stays
+            // booked. Only where a node stopped at the least number of maps (more least changes nothing otherwise).
+            if m5 && crate::selk::kernel::m7maps() && !fold_decided.is_empty() {
+                let w_best = best.as_ref().map_or(w_ref, |b| b.2);
+                let most = fold_decided.iter().map(|x| w_best - x.1).fold(f64::NEG_INFINITY, f64::max);
+                let (least, at_least) = crate::selk::kernel::m7maps_state();
+                let more = most > at_h && at_least;
+                motion_core::trace::line("select", || format!("M7 maps: verdicts e_fold decides {:?}; least maps {least} (a node stopped there: {at_least}); the round again {at_h:.4e} against the most it saves {most:.4e}: {}", fold_decided.iter().map(|x| x.0).collect::<Vec<_>>(), if more { "one more map" } else { "kept, booked" }));
+                eprintln!("M7 maps: verdicts e_fold decides {:?}; least {least}, stopped there {at_least}; again {at_h:.4e} vs saves {most:.4e}: {}", fold_decided.iter().map(|x| x.0).collect::<Vec<_>>(), if more { "one more map" } else { "booked" });
+                if more {
+                    crate::selk::kernel::m7maps_more();
+                    if crate::selk::scanp::m6nest() {
+                        crate::selk::scanp::nest_clear();
+                    }
+                    kept = None;
+                    kept_candidates.clear();
+                    stash.borrow_mut().clear();
+                    continue;
+                }
             }
             // LIMIT-Y4 (ZLC_Y4=halve): a verdict a node error decides (asymptotic or not) halves h where halving's work
             // -- the round walked again at h/2, twice its walks' -- is less than the most it can save, W(the one chosen
@@ -1937,6 +1977,9 @@ pub fn select(
             if crate::selk::scanp::m6nest() {
                 crate::selk::scanp::nest_clear();
                 let o = std::sync::atomic::Ordering::Relaxed;
+                if crate::selk::scanp::m7compact() {
+                    eprintln!("{}", crate::selk::scanp::m7parts_line());
+                }
                 motion_core::trace::line("select", || format!("M6 nest: nodes taken again {}, kept {}, most bytes kept {:.1} MB", crate::selk::scanp::NEST_TAKEN.load(o), crate::selk::scanp::NEST_PUT.load(o), crate::selk::scanp::NEST_PEAK.load(o) as f64 / 1048576.0));
             }
             motion_core::trace::line("select", || format!("counts {}", counts.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ")));
@@ -2324,6 +2367,8 @@ struct Assessed {
     /// look's node error (asymptotic or not) differs (ZLC_Y4=halve).
     reads: Vec<Read>,
     nodes_any: bool,
+    /// LIMIT-M7 (ZLC_M7MAPS): whether its verdict without any look's e_fold differs.
+    fold: bool,
     /// Its walk's counted work on the paths, and its work per trajectory before a short scout (G's per µs × T,
     /// scaled by the paths' work).
     path_work: f64,

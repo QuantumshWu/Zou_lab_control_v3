@@ -1785,3 +1785,137 @@ fn limit_k_eig_alt() {
     }
     eprintln!("KEIG best of {rounds} (cpu {cpu}, {nn} nodes, k {k}): us/node eig(kappa) {:.1} eig(no kappa) {:.1} values only {:.1} two Taylor exps {:.1} two eig-path maps {:.1}", best[0], best[1], best[2], best[3], best[4]);
 }
+
+/// LIMIT-M7: a bitwise digest of a node's outputs (every matrix the scan reads), for "the same numbers" across switches.
+fn m7_digest(kn: &KNode, h: &mut u64) {
+    let mut eat = |m: &Mat| {
+        for z in &m.data {
+            for b in [z.re.to_bits(), z.im.to_bits()] {
+                *h = (*h ^ b).wrapping_mul(0x100000001b3);
+            }
+        }
+        *h = (*h ^ (m.rows as u64 * 7919 + m.cols as u64)).wrapping_mul(0x100000001b3);
+    };
+    for m in [&kn.v, &kn.w, &kn.x, &kn.dx, &kn.lambda, &kn.y, &kn.dy, &kn.c_s, &kn.wg, &kn.c_f, &kn.xdot, &kn.x1, &kn.lambda_lag, &kn.ltilde1, &kn.xddot, &kn.ltilde2, &kn.kmat, &kn.bscf] {
+        eat(m);
+    }
+    if let Some(k) = &kn.kf {
+        for m in k {
+            eat(m);
+        }
+    }
+    for z in kn.mu_s.iter().chain(&kn.mu_f).chain(&kn.nu) {
+        *h = (*h ^ z.re.to_bits() ^ z.im.to_bits().rotate_left(17)).wrapping_mul(0x100000001b3);
+    }
+}
+
+/// LIMIT-M7: the reference's node as the scan makes it (with X¹ where ZLC_M7LAG, the cell's second order from the
+/// neighbours' Rates where ZLC_M7ORD2, K_f, the judge), on a dumped path's nodes, timed alone on one pinned core:
+/// per node ms, the parts (`Tally`), and a digest of every output (bit for bit across switches). ZLC_KPAR=n: n threads
+/// pinned to ZLC_K8MASK's cores at once (the concurrent per-node cost).
+#[test]
+#[ignore = "LIMIT-M7 research"]
+fn limit_m7_node() {
+    let cpu: usize = env_or("ZLC_KCPU", "10").parse().unwrap();
+    pin(cpu);
+    let rounds: usize = env_or("ZLC_KROUNDS", "3").parse().unwrap();
+    let (reference, _) = models();
+    let (_, path) = the_path();
+    let blocks = &reference.structure().blocks;
+    let ground = ground_counts(&reference);
+    let hm = reference.scene().hbar_over_mass();
+    let sel = motion_model::Making { lift: false, probes: motion_model::Probing::ALL };
+    let t0 = std::time::Instant::now();
+    let nodes: Vec<NodeRef> = path.nodes.iter().map(|&(t, r, kappa)| motion_model::with_diag_probes(|| reference.point_node(r, kappa, t, sel)).expect("the node")).collect();
+    let point_ms = t0.elapsed().as_secs_f64() / nodes.len() as f64 * 1e3;
+    let k: usize = env_or("ZLC_KK", "34").parse().unwrap();
+    let lag = std::env::var("ZLC_M7LAG").is_ok();
+    let ord2 = std::env::var("ZLC_M7ORD2").is_ok();
+    let vel: Vec<[f64; 3]> = path.nodes.iter().map(|&(_, _, kappa)| kappa.map(|x| hm * x)).collect();
+    let t1 = std::time::Instant::now();
+    let rates: Vec<Rates> = if ord2 { nodes.iter().zip(&vel).map(|(n, v)| Rates::of(n, *v, n.t).0).collect() } else { Vec::new() };
+    let rates_ms = t1.elapsed().as_secs_f64() / nodes.len() as f64 * 1e3;
+    let o = Opts { k, kf: true, judge: true, dual_map: false };
+    let count = nodes.len() as f64;
+    let one = |i: usize, sc: &mut Scratch, tl: &mut Tally, h: &mut u64| {
+        let o2 = ord2.then(|| kernel::Ord2 { at: &rates[i], lo: i.checked_sub(1).map(|j| &rates[j]), hi: rates.get(i + 1) });
+        kernel::KEEP_CF.with(|c| c.set(true));
+        let mut kn = kernel::build_with2(&nodes[i], lag.then_some(vel[i]), o2.as_ref(), blocks, &ground, &o, sc, tl).expect("the node");
+        kernel::KEEP_CF.with(|c| c.set(false));
+        m7_digest(&kn, h);
+        *h = (*h ^ kernel::MAP_RATIO.with(|c| c.get()).to_bits() ^ kernel::SOLVE_ERR.with(|c| c.get()).to_bits().rotate_left(29)).wrapping_mul(0x100000001b3);
+        kn.give_unread(false);
+        kn.give_back();
+    };
+    let mut best = f64::INFINITY;
+    let mut tbest = Tally::default();
+    let mut sbest = ([0.0; kernel::M7T_N], [0u64; kernel::M7T_N]);
+    let mut digest = 0u64;
+    let mut sc = Scratch::default();
+    for round in 0..rounds {
+        let mut tl = Tally::default();
+        let mut h = 0xcbf29ce484222325u64;
+        kernel::M7T.with(|c| *c.borrow_mut() = ([0.0; kernel::M7T_N], [0; kernel::M7T_N]));
+        let c0 = thread_cpu();
+        for i in 0..nodes.len() {
+            one(i, &mut sc, &mut tl, &mut h);
+        }
+        let per = (thread_cpu() - c0) / count * 1e3;
+        eprintln!("M7NODE round {round}: {per:.4} ms/node digest {h:016x}");
+        if round > 0 && h != digest {
+            eprintln!("M7NODE digest differs between rounds");
+        }
+        digest = h;
+        if per < best {
+            best = per;
+            tbest = tl;
+            sbest = kernel::M7T.with(|c| *c.borrow());
+        }
+    }
+    eprintln!("M7NODE best of {rounds} over {} nodes (cpu {cpu}, k {k}, lag {lag}, ord2 {ord2}): {best:.4} ms/node; point {point_ms:.4} ms/node, Rates {rates_ms:.4} ms/node; digest {digest:016x}", nodes.len());
+    eprintln!("M7NODE parts {}", tbest.line());
+    let subs: Vec<String> = (0..kernel::M7T_N).filter(|&i| sbest.1[i] > 0).map(|i| format!("{i}={:.1}us/{:.1}", sbest.0[i] / count * 1e6, sbest.1[i] as f64 / count)).collect();
+    eprintln!("M7SUB per node (us/calls): {}", subs.join(" "));
+    if let Some(np) = std::env::var("ZLC_KPAR").ok().and_then(|v| v.parse::<usize>().ok()) {
+        use rayon::prelude::*;
+        let mask = std::env::var("ZLC_K8MASK").ok().and_then(|v| usize::from_str_radix(&v, 16).ok()).unwrap_or(0x3C03);
+        let cores: Vec<usize> = (0..64).filter(|b| mask >> b & 1 == 1).collect();
+        let list = cores.clone();
+        extern "system" {
+            fn GetCurrentThread() -> isize;
+            fn SetThreadAffinityMask(thread: isize, mask: usize) -> usize;
+            fn GetCurrentProcess() -> isize;
+            fn SetProcessAffinityMask(process: isize, mask: usize) -> i32;
+        }
+        // SAFETY: pseudo-handles and masks of existing CPUs.
+        unsafe { SetProcessAffinityMask(GetCurrentProcess(), mask) };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(np)
+            .start_handler(move |i| unsafe {
+                SetThreadAffinityMask(GetCurrentThread(), 1usize << list[i % list.len()]);
+            })
+            .build()
+            .unwrap();
+        let mut bestp = f64::INFINITY;
+        for round in 0..rounds {
+            let busy: f64 = pool.install(|| {
+                (0..nodes.len())
+                    .into_par_iter()
+                    .map_init(
+                        || (Scratch::default(), Tally::default()),
+                        |(sc, tl), i| {
+                            let c0 = std::time::Instant::now();
+                            let mut h = 0u64;
+                            one(i, sc, tl, &mut h);
+                            c0.elapsed().as_secs_f64()
+                        },
+                    )
+                    .sum()
+            });
+            let per = busy / count * 1e3;
+            bestp = bestp.min(per);
+            eprintln!("M7PAR round {round}: {np} threads on {cores:?}: {per:.4} ms/node (each node's elapsed time on its core)");
+        }
+        eprintln!("M7PAR best of {rounds}: {np} threads {bestp:.4} ms/node against one thread {best:.4}");
+    }
+}

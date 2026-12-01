@@ -31,7 +31,7 @@ fn runs() -> Vec<(Trajectory, Outcome)> {
 }
 
 fn look(x: f64) -> Look {
-    Look { quantity: Quantity::Row(0), output: 0, read: Read { x, se: 0.0, nu: 3.0 }, target: 0.05, nodes: 0.0, asymptotic: true }
+    Look { quantity: Quantity::Row(0), output: 0, read: Read { x, se: 0.0, nu: 3.0 }, target: 0.05, nodes: 0.0, asymptotic: true, fold: 0.0 }
 }
 
 #[test]

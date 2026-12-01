@@ -149,18 +149,185 @@ fn nest_take(key: &NestKey, keep: bool) -> Option<PNode> {
         _ => return None,
     }
     NEST_TAKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let p = map.remove(key).map(|x| x.1)?;
+    let mut p = map.remove(key).map(|x| x.1)?;
+    if let Some(ex) = &mut p.ex {
+        if ex.pw.p[0].data.is_empty() {
+            ex.pw = super::expo::powers(&p.kn.lambda);
+        }
+    }
     let _ = NEST_REUSED.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |b| Some((f64::from_bits(b) + p.built).to_bits()));
     Some(p)
 }
 
-fn nest_put(p: PNode) {
+fn nest_put(mut p: PNode) {
     let Some(key) = p.nkey else { return };
+    if m7compact() {
+        compact(&mut p, key.lag);
+        // Measurement: the kept nodes' bytes by part (printed when the kept ones are let go).
+        let m = |x: &Mat| 16 * x.data.len();
+        let k = &p.kn;
+        let jumps = k.lab.jumps.iter().map(|j| 16 * (j.at.len() + j.value.len() + j.gradient.iter().map(|g| g.len()).sum::<usize>())).sum::<usize>();
+        let ex = p.ex.as_ref().map_or(0, |e| e.pw.p.iter().map(m).sum::<usize>());
+        let parts = [m(&k.x), m(&k.x1) + m(&k.xdot), m(&k.v) + m(&k.w) + m(&k.lambda) + m(&k.lambda_lag) + m(&k.ltilde1), m(&p.ro.ops) + m(&p.ro.vh), p.cell_v.study_bytes() + p.cell_n.as_ref().map_or(0, |c| c.study_bytes()), ex, jumps, k.suff.as_ref().map_or(0, |e| m(&e.0) + m(&e.1)), pnode_bytes(&p)];
+        let mut g = M7PARTS.lock().unwrap();
+        g.0 += 1;
+        for (a, b) in g.1.iter_mut().zip(parts) {
+            *a += b as f64;
+        }
+    }
     let epoch = NEST_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
     let mut g = NEST.lock().unwrap();
     let map = g.get_or_insert_with(Default::default);
     NEST_PUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     map.insert(key, (epoch, p));
+}
+
+/// LIMIT-M7 (research, ZLC_M7COMPACT, with ZLC_M6NEST): a node kept for another spacing holds only what the walk
+/// and the reads take of it, in buffers of its own size (`compact`).
+pub(crate) fn m7compact() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ZLC_M7COMPACT").is_ok())
+}
+
+/// LIMIT-M7 (measurement): kept nodes and their bytes by part (X; X¹ + Ẋ; V, W, Λs; read table; cells; Taylor powers;
+/// jumps; sufficiency covectors; all).
+pub(crate) static M7PARTS: std::sync::Mutex<(usize, [f64; 9])> = std::sync::Mutex::new((0, [0.0; 9]));
+pub(crate) fn m7parts_line() -> String {
+    let g = M7PARTS.lock().unwrap();
+    let n = g.0.max(1) as f64;
+    let names = ["X", "X1+Xdot", "V,W,Lambda", "read table", "cells", "Taylor powers", "jumps", "suff covectors", "all"];
+    format!("M7 kept node bytes (mean over {} put): {}", g.0, names.iter().zip(g.1.iter()).map(|(a, b)| format!("{a} {:.1} KB", b / n / 1024.0)).collect::<Vec<_>>().join(", "))
+}
+
+/// A matrix moved to a buffer of its own size (the thread's resident buffer it held goes back to the storage).
+fn exact(m: &mut Mat) {
+    if m.data.capacity() > m.data.len() {
+        let own = Mat { rows: m.rows, cols: m.cols, data: m.data.clone() };
+        super::ws::give(std::mem::replace(m, own));
+    }
+}
+
+/// LIMIT-M7 (ZLC_M7COMPACT): what a node kept for another spacing holds -- the slow coordinates' lifts X, X¹, Ẋ, V
+/// and W, the cells' generators and frozen decomposition, the read table, the records' covectors -- and no more: the
+/// sufficiency's ΔX̃ (q × s) and (B·C_F)_S (s × q) folded into the two m × s covector blocks its reads take
+/// (`KNode::suff`: E_i = D_Q·ΔX̃, E_r = (D_P + D_Q·X_V)·((B·C_F)_S·ΔX̃), D[a, (b, c)] = V_ab·conj(V_ac), X_V V's lift),
+/// the cells' stretch caches and a frozen node's Taylor exponentials by half-spacing let go (spacing's), every kept
+/// matrix in a buffer of its own size.
+fn compact(p: &mut PNode, lag: bool) {
+    let kn = &mut p.kn;
+    if kn.suff.is_none() && !kn.dx.data.is_empty() {
+        let (m, s, qn) = (kn.m, kn.p.len(), kn.q.len());
+        let mut dq = Mat::zeros(m, qn);
+        let mut dp = Mat::zeros(m, s);
+        for a in 0..m {
+            let row = &kn.v.data[a * m..(a + 1) * m];
+            for (fi, &pl) in kn.q.iter().enumerate() {
+                dq.data[a * qn + fi] = row[pl / m] * row[pl % m].conj();
+            }
+            for (j, &pl) in kn.p.iter().enumerate() {
+                dp.data[a * s + j] = row[pl / m] * row[pl % m].conj();
+            }
+        }
+        let (ei, _) = Mat::mul(&dq, &kn.dx);
+        let with1 = lag && order_of(V) <= 1;
+        let xl = if with1 {
+            let mut z = kn.x.clone();
+            z.add_scaled(C64::ONE, &kn.x1);
+            z
+        } else {
+            kn.x.clone()
+        };
+        let (mut g, _) = Mat::mul(&dq, &xl);
+        g.add_scaled(C64::ONE, &dp);
+        let sx = if kn.bscf.data.is_empty() {
+            // (B·C_F)_S column by column where it was not kept (`bs_cf`).
+            let mut out = Mat::zeros(s, s);
+            for j in 0..s {
+                let col: Vec<C64> = (0..qn).map(|fi| kn.dx.data[fi * s + j]).collect();
+                let (u2, _) = kn.bs_cf(&col);
+                for i in 0..s {
+                    out.data[i * s + j] = u2[i];
+                }
+            }
+            out
+        } else {
+            Mat::mul(&kn.bscf, &kn.dx).0
+        };
+        let (er, _) = Mat::mul(&g, &sx);
+        kn.suff = Some((ei, er));
+        super::ws::give(std::mem::take(&mut kn.dx));
+        super::ws::give(std::mem::take(&mut kn.bscf));
+    }
+    for mm in [&mut kn.x, &mut kn.x1, &mut kn.xdot, &mut kn.v, &mut kn.w, &mut kn.lambda, &mut kn.lambda_lag, &mut kn.ltilde1] {
+        exact(mm);
+    }
+    // The jumps' elements whose column lies off the block let go: every reader of a kept node takes them on a ρ (or
+    // ρL†) nought there (`sources_m7`, `landed`, `kick`), where they add only noughts that leave each sum as it was.
+    if m7src() {
+        let mut on = vec![false; kn.n];
+        for &x in &kn.states {
+            on[x] = true;
+        }
+        for j in kn.lab.jumps.iter_mut() {
+            let keep: Vec<bool> = j.at.iter().map(|&(_, c)| on[c]).collect();
+            let mut it = keep.iter();
+            j.at.retain(|_| *it.next().unwrap());
+            let mut it = keep.iter();
+            j.value.retain(|_| *it.next().unwrap());
+            for g in j.gradient.iter_mut() {
+                let mut it = keep.iter();
+                g.retain(|_| *it.next().unwrap());
+                g.shrink_to_fit();
+            }
+            j.at.shrink_to_fit();
+            j.value.shrink_to_fit();
+        }
+    }
+    exact(&mut p.ro.ops);
+    exact(&mut p.ro.vh);
+    p.cell_v.drop_caches();
+    if let Some(c) = &p.cell_n {
+        c.drop_caches();
+    }
+    if let Some(ex) = &mut p.ex {
+        ex.maps.lock().unwrap().clear();
+        // Λ's powers made again from Λ when taken (`nest_take`: the same function on the same Λ, the same bits).
+        for m in ex.pw.p.iter_mut() {
+            super::ws::give(std::mem::take(m));
+        }
+    }
+    // A landing's or the start's extras (the dual, C, W_g, K): let go -- taken again at a node the new spacing reads a
+    // landing at, the node is made again with them (`nest_take` takes a kept node for such a node only where made so).
+    if p.made_keep {
+        let k = &mut p.kn;
+        for m in [&mut k.y, &mut k.dy, &mut k.c_s, &mut k.c_f, &mut k.wg, &mut k.kmat] {
+            super::ws::give(std::mem::take(m));
+        }
+        p.made_keep = false;
+    }
+}
+
+/// LIMIT-M7: d_k from a kept node's covectors (`compact`): max over the block's states of (|E_i·x| + |E_r·x|·span)/|tr|.
+fn suff_d(e: &(Mat, Mat), x: &[C64], m: usize, trace: f64, span: f64) -> f64 {
+    let s = x.len();
+    (0..m)
+        .map(|a| {
+            let (mut ri, mut rr) = (C64::ZERO, C64::ZERO);
+            for j in 0..s {
+                ri = ri.mul_add(e.0.data[a * s + j], x[j]);
+                rr = rr.mul_add(e.1.data[a * s + j], x[j]);
+            }
+            (ri.abs() + rr.abs() * span) / trace.abs()
+        })
+        .fold(0.0, f64::max)
+}
+
+/// LIMIT-M7: a kept node's bytes -- its kernel's matrices (`KNode::bytes`), the read table, the cells with their
+/// caches, a frozen node's Taylor powers and exponentials.
+fn pnode_bytes(p: &PNode) -> usize {
+    let m = |x: &Mat| 16 * x.data.len();
+    let ex = p.ex.as_ref().map_or(0, |e| e.pw.p.iter().map(m).sum::<usize>() + e.maps.lock().unwrap().iter().map(|(_, x, _)| m(x)).sum::<usize>());
+    p.kn.bytes() + m(&p.ro.ops) + m(&p.ro.vh) + p.cell_v.study_bytes() + p.cell_n.as_ref().map_or(0, |c| c.study_bytes()) + ex
 }
 
 /// LIMIT-M6: the spacing changed: the kept nodes not made or taken since the change before let go (they lie on no
@@ -170,7 +337,7 @@ pub(crate) fn nest_epoch() -> (usize, usize) {
     let mut g = NEST.lock().unwrap();
     let Some(map) = g.as_mut() else { return (0, 0) };
     map.retain(|_, (pe, _)| *pe + 1 >= e);
-    let bytes = map.values().map(|(_, p)| p.kn.bytes()).sum::<usize>();
+    let bytes = map.values().map(|(_, p)| pnode_bytes(p)).sum::<usize>();
     NEST_PEAK.fetch_max(bytes, std::sync::atomic::Ordering::Relaxed);
     (map.len(), bytes)
 }
@@ -179,7 +346,7 @@ pub(crate) fn nest_epoch() -> (usize, usize) {
 pub(crate) fn nest_clear() {
     let mut g = NEST.lock().unwrap();
     if let Some(map) = g.as_ref() {
-        let bytes = map.values().map(|(_, p)| p.kn.bytes()).sum::<usize>();
+        let bytes = map.values().map(|(_, p)| pnode_bytes(p)).sum::<usize>();
         NEST_PEAK.fetch_max(bytes, std::sync::atomic::Ordering::Relaxed);
     }
     *g = None;
@@ -988,6 +1155,9 @@ fn advance(a: &PNode, b: &PNode, x: &[C64], o: usize, lag: bool, nsub: usize, ca
 /// d_k (the product's `sufficiency`): inst = rows of [0; ΔX̃x], rate = rows of V's lift of (B_S·C_F·ΔX̃x), over tr.
 fn sufficiency(nd: &PNode, x: &[C64], lag: bool, trace: f64, span: f64) -> f64 {
     let kn = &nd.kn;
+    if let Some(e) = &kn.suff {
+        return suff_d(e, x, kn.m, trace, span);
+    }
     let (u1, _) = kn.dx.apply(x);
     let (m, s) = (kn.m, kn.p.len());
     let mut inst = Mat::zeros(m, m);
@@ -1669,7 +1839,7 @@ fn arrive_node(out: &mut Scanned, held: &BTreeMap<usize, PNode>, arrs: &[Arr], r
     let ka = arrs.len();
     let vpos = arrs.iter().position(|a| a.v == V);
     // V's sufficiency: u1 = ΔX̃x (q), u2 = (B·C_F·u1)_S (s).
-    let suff = vpos.map(|p| {
+    let suff = vpos.filter(|_| kn.suff.is_none()).map(|p| {
         let u1 = gemv(&kn.dx, &arrs[p].x);
         let u2 = if kn.bscf.data.is_empty() { kn.bs_cf(&u1).0 } else { gemv(&kn.bscf, &u1) };
         (u1, u2)
@@ -1824,15 +1994,19 @@ fn arrive_node(out: &mut Scanned, held: &BTreeMap<usize, PNode>, arrs: &[Arr], r
             out.records.push((i, rec));
             drop(_gr);
             let span = (nd.t - t_start).min(nd.memory);
+            let d = if let Some(e) = &kn.suff {
+                suff_d(e, &a.x, m, tr, span)
+            } else {
             let rr = &rs.rb.data[ka * mm..(ka + 1) * mm];
             let ri = &rs.rb.data[nl * mm..(nl + 1) * mm];
-            let d = match &nd.cx {
+            match &nd.cx {
                 // A candidate's rows through its shown lift (the product's `rows_of`), the folded-out states' too.
                 Some(cx) => {
                     let (a, b) = (lift_rows(&cx.lift, st, m, n, ri), lift_rows(&cx.lift, st, m, n, rr));
                     a.iter().zip(&b).map(|(x, y)| (x.abs() + y.abs() * span) / tr.abs()).fold(0.0, f64::max)
                 }
                 None => (0..m).map(|x| (ri[x * m + x].abs() + rr[x * m + x].abs() * span) / tr.abs()).fold(0.0, f64::max),
+            }
             };
             d_suff = d;
             out.checks.push(Check { node: i, d, solve: nd.solve_err, ratio: nd.ratio });
@@ -1899,6 +2073,9 @@ pub(crate) fn k6_check_line() -> Option<String> {
 /// LIMIT-K round 6 (item 4): the J_lin sources on P's places (the product's `record_rest`): src_a = Σ_c b_c,a·L_cρL_c† −
 /// (Σ_c b_c,a·λ_c)·ρ, b_c,a = Im tr(∂_aL_c·ρL_c†)/λ_c, λ_c = tr(L_cρL_c†); then W·src·W† on the block at P's places.
 fn sources(nd: &PNode, rho: &Mat) -> [Vec<C64>; 3] {
+    if m7src() {
+        return sources_m7(nd, rho);
+    }
     let kn = &nd.kn;
     let (m, n) = (kn.m, kn.n);
     let mut work = Work::default();
@@ -1927,6 +2104,67 @@ fn sources(nd: &PNode, rho: &Mat) -> [Vec<C64>; 3] {
         for x in 0..m {
             for y in 0..m {
                 blk.data[x * m + y] = src[a].data[st[x] * n + st[y]];
+            }
+        }
+        let (t1, _) = Mat::mul(&kn.w, &blk);
+        let (e, _) = Mat::mul(&t1, &wh);
+        kn.p.iter().map(|&pl| e.data[pl]).collect()
+    })
+}
+
+/// LIMIT-M7 (research, ZLC_M7SRC): `sources` on the block alone -- ρ is nought off the block's states, so ρ·L†'s
+/// rows off them are nought and every term they give leaves a sum as it was; the sources are read on the block: each
+/// element the same sums in the same order, on the thread's buffers (the same bits).
+fn m7src() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ZLC_M7SRC").is_ok())
+}
+
+thread_local! {
+    #[allow(clippy::type_complexity)]
+    static SRC: std::cell::RefCell<(Vec<(usize, usize, C64)>, Vec<crate::paths::lab::Sums>, Vec<C64>, Vec<C64>, Vec<usize>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())) };
+}
+
+fn sources_m7(nd: &PNode, rho: &Mat) -> [Vec<C64>; 3] {
+    let kn = &nd.kn;
+    let (m, n) = (kn.m, kn.n);
+    let st = &kn.states;
+    let mut src = [vec![C64::ZERO; m * m], vec![C64::ZERO; m * m], vec![C64::ZERO; m * m]];
+    let mut mean = [0.0; 3];
+    SRC.with(|c| {
+        let mut c = c.borrow_mut();
+        let (by_k, sums, arows, lrl, pos) = &mut *c;
+        pos.clear();
+        pos.resize(n, usize::MAX);
+        for (x, &s) in st.iter().enumerate() {
+            pos[s] = x;
+        }
+        for j in &kn.lab.jumps {
+            j.mul_adjoint_rows(rho, st, by_k, sums, arows);
+            j.mul_on(arows, st, pos, sums, lrl);
+            let rate = j.trace_with_rows(None, arows, pos).re;
+            let mut bk = [0.0; 3];
+            if rate > 0.0 {
+                for (a, b) in bk.iter_mut().enumerate() {
+                    *b = j.trace_with_rows(Some(a), arows, pos).im / rate;
+                }
+            }
+            for a in 0..3 {
+                mean[a] += bk[a] * rate;
+                let alpha = C64::real(bk[a]);
+                for (x, y) in src[a].iter_mut().zip(lrl.iter()) {
+                    *x = x.mul_add(alpha, *y);
+                }
+            }
+        }
+    });
+    let wh = kn.w.adjoint();
+    [0, 1, 2].map(|a| {
+        let mut blk = Mat::zeros(m, m);
+        let alpha = C64::real(-mean[a]);
+        for x in 0..m {
+            for y in 0..m {
+                blk.data[x * m + y] = src[a][x * m + y].mul_add(alpha, rho.data[st[x] * n + st[y]]);
             }
         }
         let (t1, _) = Mat::mul(&kn.w, &blk);

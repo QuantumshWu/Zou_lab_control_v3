@@ -4,7 +4,7 @@ use motion_stats::Quantity;
 #[test]
 fn the_recheck_is_wanted_exactly_where_e_path_decides() {
     let accounts = vec![ModelErrors { t: 1.0, entries: vec![(Quantity::Loss, 0.03, 0.03)] }];
-    let look = Look { quantity: Quantity::Loss, output: 0, read: Read { x: 0.03, se: 0.001, nu: 10.0 }, target: 0.05, nodes: 0.0, asymptotic: true };
+    let look = Look { quantity: Quantity::Loss, output: 0, read: Read { x: 0.03, se: 0.001, nu: 10.0 }, target: 0.05, nodes: 0.0, asymptotic: true, fold: 0.0 };
     // Complete without e_path (0.03), beyond with it (0.06): wanted.
     assert!(wanted(&accounts, &[look], &[0.03]));
     // Complete either way: not wanted.

@@ -76,6 +76,31 @@ pub fn fixed_point<A>(
     d: usize,
     least: usize,
     work: &mut Work,
+    g: impl FnMut(&[C64]) -> (Vec<C64>, A, Work),
+) -> Option<Iterated<A>> {
+    fixed_point_with(first, d, least, work, false, g)
+}
+
+/// LIMIT-M7 (research, ZLC_M7AND; the selection's prototype only): `fixed_point` with Anderson's normal equations
+/// kept up to date by the new column's inner products alone (2k + 1 of them a step, not the (k + 1)² of the whole
+/// product) and the window's columns held apart (not copied a step): the same iteration, its Gram matrix summed in
+/// another order (round-off).
+pub fn fixed_point_m7<A>(
+    first: Vec<C64>,
+    d: usize,
+    least: usize,
+    work: &mut Work,
+    g: impl FnMut(&[C64]) -> (Vec<C64>, A, Work),
+) -> Option<Iterated<A>> {
+    fixed_point_with(first, d, least, work, true, g)
+}
+
+fn fixed_point_with<A>(
+    first: Vec<C64>,
+    d: usize,
+    least: usize,
+    work: &mut Work,
+    fast: bool,
     mut g: impl FnMut(&[C64]) -> (Vec<C64>, A, Work),
 ) -> Option<Iterated<A>> {
     let len = first.len();
@@ -87,6 +112,7 @@ pub fn fixed_point<A>(
         return None;
     }
     let mut anderson = Anderson::new(ANDERSON);
+    let mut fast_and = fast.then(|| Fast::new(ANDERSON));
     let mut last = size1;
     let (mut smallest, mut since, mut steps, mut first_ratio) = (size1, 0usize, 1usize, 0.0);
     loop {
@@ -94,7 +120,10 @@ pub fn fixed_point<A>(
         *work += w;
         // The second step plain (q̂ is the plain map's), Anderson's mixing from the third.
         let (next, w) = if steps >= 2 {
-            let r = anderson.next(&x, &gx);
+            let r = match fast_and.as_mut() {
+                Some(f) => f.next(&x, &gx),
+                None => anderson.next(&x, &gx),
+            };
             motion_core::ws::give_buf(gx);
             r
         } else {
@@ -131,6 +160,150 @@ pub fn fixed_point<A>(
         }
         motion_core::ws::give_buf(std::mem::replace(&mut x, next));
         last = change;
+    }
+}
+
+/// LIMIT-M7: Anderson(m) as `Anderson`, its window's residual differences Δr_j and last residual r_k held as separate
+/// vectors (a ring, nothing copied a step) and the normal equations' matrix [ΔR, r_k]†[ΔR, r_k] kept: a step adds
+/// one difference (its inner products with the held ones and with the new r_k) and replaces r_k's column.
+struct Fast {
+    m: usize,
+    gs: std::collections::VecDeque<Vec<C64>>,
+    /// Δr_0 … Δr_{k−1}, oldest first.
+    dr: std::collections::VecDeque<Vec<C64>>,
+    /// r_k (empty before the first step).
+    r: Vec<C64>,
+    /// ⟨Δr_p, Δr_q⟩ for the held differences (k × k, row-major on `cap`), ⟨Δr_p, r_k⟩, ⟨r_k, r_k⟩ unused.
+    dd: Vec<C64>,
+    dk: Vec<C64>,
+}
+
+/// Σ conj(a_i)·b_i, four running sums.
+fn dot(a: &[C64], b: &[C64]) -> C64 {
+    let mut acc = [C64::ZERO; 4];
+    let chunks = a.len() / 4;
+    for c in 0..chunks {
+        for l in 0..4 {
+            let i = 4 * c + l;
+            acc[l] = acc[l].mul_add(a[i].conj(), b[i]);
+        }
+    }
+    let mut s = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+    for i in 4 * chunks..a.len() {
+        s = s.mul_add(a[i].conj(), b[i]);
+    }
+    s
+}
+
+impl Drop for Fast {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+impl Fast {
+    fn new(m: usize) -> Fast {
+        Fast { m, gs: std::collections::VecDeque::new(), dr: std::collections::VecDeque::new(), r: Vec::new(), dd: Vec::new(), dk: Vec::new() }
+    }
+
+    fn clear(&mut self) {
+        for v in self.gs.drain(..).chain(self.dr.drain(..)) {
+            motion_core::ws::give_buf(v);
+        }
+        motion_core::ws::give_buf(std::mem::take(&mut self.r));
+        self.dd.clear();
+        self.dk.clear();
+    }
+
+    /// As `Anderson::next`. Work: the residual, 2k + 1 inner products, the k × k solve and the mixing, counted.
+    fn next(&mut self, x: &[C64], g: &[C64]) -> (Vec<C64>, Work) {
+        let n = x.len();
+        let mut work = Work::default();
+        let mut r = motion_core::ws::take_buf(n);
+        r.extend((0..n).map(|i| g[i] - x[i]));
+        let mut gv = motion_core::ws::take_buf(n);
+        gv.extend((0..n).map(|i| x[i] + (g[i] - x[i])));
+        let held = self.gs.len();
+        if held > 0 {
+            // The new difference Δr = r − r_k; the oldest let go past m + 1 iterates.
+            if held >= self.m + 1 {
+                if let Some(v) = self.dr.pop_front() {
+                    motion_core::ws::give_buf(v);
+                }
+                let k = self.dr.len() + 1;
+                let mut dd = Vec::with_capacity(k * k);
+                for p in 1..k {
+                    for q in 1..k {
+                        dd.push(self.dd[p * k + q]);
+                    }
+                }
+                self.dd = dd;
+            }
+            let mut d = motion_core::ws::take_buf(n);
+            d.extend(r.iter().zip(&self.r).map(|(a, b)| *a - *b));
+            let k = self.dr.len();
+            let mut dd = vec![C64::ZERO; (k + 1) * (k + 1)];
+            for p in 0..k {
+                for q in 0..k {
+                    dd[p * (k + 1) + q] = self.dd[p * k + q];
+                }
+                let z = dot(&self.dr[p], &d);
+                dd[p * (k + 1) + k] = z;
+                dd[k * (k + 1) + p] = z.conj();
+            }
+            dd[k * (k + 1) + k] = dot(&d, &d);
+            self.dd = dd;
+            self.dr.push_back(d);
+            work += Work(COMPLEX * ((k + 1) * n) as f64);
+        }
+        motion_core::ws::give_buf(std::mem::replace(&mut self.r, r));
+        self.gs.push_back(gv);
+        if self.gs.len() > self.m + 1 {
+            if let Some(old) = self.gs.pop_front() {
+                motion_core::ws::give_buf(old);
+            }
+        }
+        work += Work((MOVED + 3.0) * n as f64);
+        let k = self.gs.len() - 1;
+        if k == 0 {
+            return (copied(g), work);
+        }
+        self.dk = (0..k).map(|p| dot(&self.dr[p], &self.r)).collect();
+        work += Work(COMPLEX * (k * n) as f64);
+        let mut a = Mat::zeros(k, k);
+        let mut rhs = Mat::zeros(k, 1);
+        for p in 0..k {
+            for q in 0..k {
+                a[(p, q)] = self.dd[p * k + q];
+            }
+            rhs[(p, 0)] = self.dk[p];
+        }
+        let gamma = match Lu::factor(&a) {
+            Ok((lu, w)) => {
+                work += w;
+                let (sol, w) = lu.solve(&rhs);
+                work += w;
+                sol
+            }
+            Err(_) => {
+                self.clear();
+                return (copied(g), work);
+            }
+        };
+        if gamma.data.iter().any(|z| !z.re.is_finite() || !z.im.is_finite()) {
+            self.clear();
+            return (copied(g), work);
+        }
+        let mut out = motion_core::ws::take_buf(n);
+        out.extend_from_slice(&self.gs[k]);
+        for j in 0..k {
+            let (lo, hi, gj) = (&self.gs[j], &self.gs[j + 1], gamma[(j, 0)]);
+            for i in 0..n {
+                out[i] = out[i] - (hi[i] - lo[i]) * gj;
+            }
+        }
+        work += Work((COMPLEX + 3.0 * MOVED) * (k * n) as f64);
+        (out, work)
     }
 }
 

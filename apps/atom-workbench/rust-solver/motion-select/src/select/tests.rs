@@ -66,7 +66,7 @@ fn the_velocity_and_push_references_read_the_walks_and_the_reference() {
 #[test]
 fn e_nodes_decides_only_where_taking_it_out_changes_the_verdict() {
     let e = vec![errors_at(1.0, 0.0, 0.0)];
-    let look = |x: f64, nodes: f64, asymptotic: bool| Look { quantity: Quantity::Loss, output: 0, read: Read { x, se: 0.001, nu: 10.0 }, target: 0.05, nodes, asymptotic };
+    let look = |x: f64, nodes: f64, asymptotic: bool| Look { quantity: Quantity::Loss, output: 0, read: Read { x, se: 0.001, nu: 10.0 }, target: 0.05, nodes, asymptotic, fold: 0.0 };
     let check = |l: Look| {
         let reads = [l.read];
         let v = judge(&e, &reads, &[0.05]);

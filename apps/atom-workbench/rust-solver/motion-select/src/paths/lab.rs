@@ -29,7 +29,7 @@ pub(crate) struct Jump {
 /// product summed here over a matrix's nonzeros alone is the kernel's bit for bit (a nought term adds a nought, which
 /// leaves a sum's bits). The kernel's AVX2/FMA build; its scalar fallback sums otherwise.
 #[derive(Clone, Copy, Default)]
-struct Sums {
+pub(crate) struct Sums {
     re: (f64, f64),
     im: (f64, f64),
 }
@@ -122,6 +122,80 @@ impl Jump {
         s
     }
 
+    /// LIMIT-M7 (ZLC_M7SRC): `mul_adjoint`'s rows `rows` alone (the others of a matrix nought there are nought:
+    /// their sums stay +0), into `out` (rows.len() × n, row r the row rows[r]) -- each element the same sums.
+    pub(crate) fn mul_adjoint_rows(&self, a: &Mat, rows: &[usize], by_k: &mut Vec<(usize, usize, C64)>, sums: &mut Vec<Sums>, out: &mut Vec<C64>) {
+        let n = self.n;
+        by_k.clear();
+        by_k.extend(self.at.iter().zip(&self.value).map(|(&(j, k), v)| (k, j, v.conj())));
+        by_k.sort_unstable_by_key(|x| (x.0, x.1));
+        out.clear();
+        out.resize(rows.len() * n, C64::ZERO);
+        sums.clear();
+        sums.resize(n, Sums::default());
+        for (r, &i) in rows.iter().enumerate() {
+            sums.iter_mut().for_each(|s| *s = Sums::default());
+            for &(k, j, w) in by_k.iter() {
+                sums[j].add(a.data[i * a.cols + k], w);
+            }
+            for (o, s) in out[r * n..(r + 1) * n].iter_mut().zip(sums.iter()) {
+                *o = s.join();
+            }
+        }
+    }
+
+    /// LIMIT-M7 (ZLC_M7SRC): `mul(None, b)`'s elements (u, v) for u, v in `on` alone, b given by its rows `on` (the
+    /// others nought: their terms leave the sums as they are), into `out` (on.len()² row-major) -- the same sums.
+    /// `pos[k]` the place of row k in `on` (usize::MAX off it).
+    pub(crate) fn mul_on(&self, brows: &[C64], on: &[usize], pos: &[usize], sums: &mut Vec<Sums>, out: &mut Vec<C64>) {
+        let (n, mm) = (self.n, on.len());
+        out.clear();
+        out.resize(mm * mm, C64::ZERO);
+        sums.clear();
+        sums.resize(mm, Sums::default());
+        let mut e = 0;
+        while e < self.at.len() {
+            let row = self.at[e].0;
+            let start = e;
+            while e < self.at.len() && self.at[e].0 == row {
+                e += 1;
+            }
+            let pu = pos[row];
+            if pu == usize::MAX {
+                continue;
+            }
+            sums.iter_mut().for_each(|s| *s = Sums::default());
+            for x in start..e {
+                let (k, a) = (self.at[x].1, self.value[x]);
+                let pk = pos[k];
+                if pk == usize::MAX {
+                    continue;
+                }
+                let brow = &brows[pk * n..(pk + 1) * n];
+                for (s, &v) in sums.iter_mut().zip(on) {
+                    s.add(a, brow[v]);
+                }
+            }
+            for (o, s) in out[pu * mm..(pu + 1) * mm].iter_mut().zip(sums.iter()) {
+                *o = s.join();
+            }
+        }
+    }
+
+    /// LIMIT-M7: `trace_with` on a matrix given by its rows `on` (`pos` as `mul_on`), the others nought.
+    pub(crate) fn trace_with_rows(&self, which: Option<usize>, brows: &[C64], pos: &[usize]) -> C64 {
+        let n = self.n;
+        let mut s = C64::ZERO;
+        for (&(i, j), x) in self.at.iter().zip(self.of(which)) {
+            let pj = pos[j];
+            if pj == usize::MAX {
+                continue;
+            }
+            s = s.mul_add(*x, brows[pj * n + i]);
+        }
+        s
+    }
+
     /// M as a dense n × n matrix (the tests' reference).
     #[cfg(test)]
     pub(crate) fn dense(&self, which: Option<usize>) -> Mat {
@@ -197,6 +271,19 @@ fn k8_lab() -> bool {
 }
 
 pub(crate) fn at(node: &Node, t: f64) -> (Lab, Work) {
+    at_on(node, t, None)
+}
+
+/// LIMIT-M7 (research, ZLC_M7LAB): whether the selection's prototype composes Γ, F_tot and D_loc on its block alone.
+pub(crate) fn m7lab() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ZLC_M7LAB").is_ok())
+}
+
+/// `at`, with Γ, F_tot and D_loc composed only at the places (st[a], st[b]) of the block `on` where given (each such
+/// element the same sum in the same order, the rest nought): the prototype reads them there alone (`read_ops`, the
+/// reads' `rd`, `force_cov`, K_f's functionals). The jumps whole.
+pub(crate) fn at_on(node: &Node, t: f64, on: Option<&[usize]>) -> (Lab, Work) {
     let n = node.dimension();
     let mut work = Work::default();
     let phases: Vec<C64> = node.beats().iter().map(|b| phase(b.value, t)).collect();
@@ -259,6 +346,42 @@ pub(crate) fn at(node: &Node, t: f64) -> (Lab, Work) {
             work += Work((COMPLEX + MOVED) * (4 * p.at.len()) as f64);
         }
         jumps.push(Jump { n, at, value, gradient });
+    }
+    if let Some(st) = on {
+        // The block's flat places, row-major in the block's order.
+        let places: Vec<usize> = st.iter().flat_map(|&a| st.iter().map(move |&b| a * n + b)).collect();
+        let on_block = |terms: &mut dyn FnMut(usize, &mut Vec<C64>), work: &mut Work| -> Mat {
+            let mut out = motion_core::ws::zeros(n, n).into_mat();
+            let mut vals = Vec::with_capacity(places.len());
+            for (k, ph) in phases.iter().enumerate() {
+                terms(k, &mut vals);
+                for (&e, x) in places.iter().zip(&vals) {
+                    out.data[e] = out.data[e].mul_add(*ph, *x);
+                }
+            }
+            *work += Work((COMPLEX + MOVED) * (phases.len() * places.len()) as f64);
+            out
+        };
+        let decay = on_block(&mut |k, v| {
+            let d = node.decay(k);
+            v.clear();
+            v.extend(places.iter().map(|&e| d[e]));
+        }, &mut work);
+        let Some(probes) = node.probes() else { return (Lab { n, jumps, force: None, diffusion: None, fast: None, decay }, work) };
+        let n2 = n * n;
+        let force = [0, 1, 2].map(|a| on_block(&mut |k, v| {
+            let f = &probes.force[a][k * n2..(k + 1) * n2];
+            v.clear();
+            v.extend(places.iter().map(|&e| f[e]));
+        }, &mut work));
+        let diffusion = [0, 1, 2].map(|a| on_block(&mut |k, v| {
+            // `Probes::diffusion(a, a, k)`'s element: emission + gradient.
+            let ti = motion_model::tensor_index(a, a);
+            let (em, gr) = (&probes.emission[ti][k * n2..(k + 1) * n2], &probes.gradient[ti][k * n2..(k + 1) * n2]);
+            v.clear();
+            v.extend(places.iter().map(|&e| em[e] + gr[e]));
+        }, &mut work));
+        return (Lab { n, jumps, force: Some(force), diffusion: Some(diffusion), fast: None, decay }, work);
     }
     let decay = compose(n, phases.iter().enumerate().map(|(k, ph)| (*ph, node.decay(k))), &mut work);
     let Some(probes) = node.probes() else { return (Lab { n, jumps, force: None, diffusion: None, fast: None, decay }, work) };
