@@ -54,6 +54,8 @@ pub struct Tables {
     pub(crate) pair: [usize; 2],
     pub(crate) refused: AtomicU64,
     pub(crate) beyond: AtomicU64,
+    /// LIMIT_S part 2: the lean node's terms [generator, jump] (0: none read; `limit_a_counters::LEAN_PIECE`).
+    pub(crate) lean_j: [usize; 2],
 }
 
 impl Tables {
@@ -66,8 +68,9 @@ impl Tables {
     pub fn describe(&self) -> String {
         let pieces: Vec<String> = self.pieces.iter().map(|p| if p.void { format!("[{:.4}, {:.4}] void", p.range[0], p.range[1]) } else { format!("[{:.4}, {:.4}] {:.1e}/{:.1e}", p.range[0], p.range[1], p.worst[0], p.worst[1]) }).collect();
         let worst = self.pieces.iter().filter(|p| !p.void).fold([0.0f64; 2], |w, p| [w[0].max(p.worst[0]), w[1].max(p.worst[1])]);
+        let lean = if self.lean_j[0] > 0 { format!("; lean terms (generator, jump) {:?}", self.lean_j) } else { String::new() };
         format!(
-            "{} pieces ({} void) from s = {:.4}, bounds at most [{:.1e}, {:.1e}]: {}; terms held {}, chosen {:?}, share [{:.2e}, {:.2e}], dropped {:.1e}",
+            "{} pieces ({} void) from s = {:.4}, bounds at most [{:.1e}, {:.1e}]: {}; terms held {}, chosen {:?}, share [{:.2e}, {:.2e}], dropped {:.1e}{lean}",
             self.pieces.len(),
             self.pieces.iter().filter(|p| p.void).count(),
             self.low,
@@ -928,6 +931,8 @@ pub(crate) struct Made {
     /// The piece read and the kinds' largest [value, gradient] (generator, jump, lift).
     pub piece: usize,
     pub most: [[f64; 2]; KINDS],
+    /// LIMIT_S part 2: per kind [generator, jump] its own least terms at the share (only where `KIND_TERMS` asks).
+    pub kind_terms: [usize; 2],
 }
 
 #[cfg(test)]
@@ -992,13 +997,17 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
         None => return Err(if point.s < tables.low { Refused::Below } else { Refused::Void }),
     };
     let lean = crate::limit_a_counters::lean_node();
+    // LIMIT_S part 2: the lean node by piece -- the tables' terms per kind, every node's own deviation (no cache)
+    let lean_piece = lean && !making.lift && tables.lean_j[0] > 0 && crate::limit_a_counters::LEAN_PIECE.load(std::sync::atomic::Ordering::Relaxed) && crate::limit_a_counters::LEAN_F32.load(std::sync::atomic::Ordering::Relaxed);
+    // the terms per kind: the tables' (`LEAN_J_AT` a research override, unset)
+    let lean_j = crate::limit_a_counters::LEAN_J_AT.with(|c| c.get()).unwrap_or(tables.lean_j);
     if lean && sc.lean_of != tables as *const Tables as usize {
         sc.lean.clear();
         sc.lean_segs.clear();
         sc.lean_of = tables as *const Tables as usize;
     }
-    let cached = if lean { sc.lean.iter().find(|c| c.0 == piece).map(|c| (c.0, c.1, c.2)) } else { None };
-    let cached_jk = if lean { sc.lean.iter().find(|c| c.0 == piece).map(|c| (c.3, c.4)) } else { None };
+    let cached = if lean && !lean_piece { sc.lean.iter().find(|c| c.0 == piece).map(|c| (c.0, c.1, c.2)) } else { None };
+    let cached_jk = if lean && !lean_piece { sc.lean.iter().find(|c| c.0 == piece).map(|c| (c.3, c.4)) } else { None };
     work += read_norms(fold, tables, piece, point, sc)?;
     stage(0, &mut clock, work, &mut last);
     // D3 (the terms J < J*, the bought pair's larger: the kernel's one pass reads them), the weights, D4.
@@ -1007,7 +1016,7 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     stage(12, &mut clock, work, &mut last);
     work += coords(fold, point, sc, 0, reach, tables.held);
     stage(13, &mut clock, work, &mut last);
-    let lean_fast = cached.is_some() && !making.lift && crate::limit_a_counters::LEAN_F32.load(std::sync::atomic::Ordering::Relaxed);
+    let lean_fast = lean_piece || (cached.is_some() && !making.lift && crate::limit_a_counters::LEAN_F32.load(std::sync::atomic::Ordering::Relaxed));
     if lean && !lean_fast {
         let i = if making.lift { 0 } else if cached.is_none() { 1 } else { 2 };
         crate::limit_a_counters::LEAN_MISS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1019,7 +1028,7 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     work += Work(24.0 * node.jump.len() as f64);
     stage(14, &mut clock, work, &mut last);
     // D4 needs ψ at J = 0 only (its powers are of the atoms' shifts).
-    if !lean_fast {
+    if !lean_fast || lean_piece {
         work += tail_prep(fold, tables, point, sc);
     }
     stage(1, &mut clock, work, &mut last);
@@ -1050,7 +1059,7 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
         (sc.aside, sc.aside_jump) = (aside, aside_jump);
         most
     };
-    let most0 = if cached.is_some() && !making.lift { [[0.0f64; 2]; KINDS] } else { most_with(sc, node) };
+    let most0 = if (cached.is_some() && !making.lift) || lean_piece { [[0.0f64; 2]; KINDS] } else { most_with(sc, node) };
     work += most0_work;
     // The tails [rates at j, friction at j − 1] of the given kinds: the generator's and the jumps' choose the node's
     // terms, the lift's its own (a reading is a bystander: the lift never adds a term to the generator).
@@ -1066,6 +1075,7 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     let tails = |sc: &TableScratch, most: &[[f64; 2]; KINDS], j: usize| tails_of(sc, most, j, false);
     // D8.
     let mut j = match rule {
+        _ if lean_piece => lean_j[0].max(lean_j[1]),
         _ if cached.is_some() => cached.unwrap().1,
         TermsRule::Exactly(j) => j.clamp(1, tables.held),
         TermsRule::Share(share) => {
@@ -1096,14 +1106,14 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
             reached = jl;
         }
         let per_kind = crate::limit_a_counters::LEAN_JK.load(std::sync::atomic::Ordering::Relaxed);
-        let jk = match cached_jk {
+        let jk = if lean_piece { lean_j } else { match cached_jk {
             Some((jk, tk)) if per_kind && jl == j => {
                 node.deviation = tk;
                 jk
             }
             _ => [jl, jl],
-        };
-        lean_lay(fold, tables, piece, jk, &point.grad_s, sc, node);
+        } };
+        work += lean_lay(fold, tables, piece, [0; 2], jk, &point.grad_s, sc, node);
     } else if j > reached {
         work += coords(fold, point, sc, reached, j, tables.held);
         work += sum_levels(fold, tables, piece, sc, making, reached, j);
@@ -1117,7 +1127,62 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     }
     stage(10, &mut clock, work, &mut last);
     let mut beyond = false;
-    let mut most = if cached.is_some() { [[0.0f64; 2]; KINDS] } else { loop {
+    // LIMIT_S part 2: the lean node by piece -- its own largest values (D11's `kinds`), its kinds' own tails at their
+    // terms; beyond the share it is read again in full (the full node takes a term more there)
+    let mut lean_tails = [[0.0f64; 2]; 2];
+    let mut lean_most = [[0.0f64; 2]; KINDS];
+    let mut lean_ranges: Vec<([usize; 2], [usize; 2])> = Vec::new();
+    if lean_piece {
+        lean_ranges.push(([0; 2], lean_j));
+        let share = tables.share;
+        let within = |x: [f64; 2]| x[0] <= share[0] && x[1] <= share[1];
+        let mut laid = lean_j;
+        let mut most = kinds(&sc.cells, node);
+        work += most_work;
+        let mut more = 0;
+        loop {
+            let (mut over, mut need) = (false, laid);
+            for kind in 0..2 {
+                let at = |jj: usize| [tail_of(sc, kind, row, jj, most[kind][0]), tail_of(sc, kind, row, jj.saturating_sub(1), most[kind][0])];
+                lean_tails[kind] = at(laid[kind]);
+                if !within(lean_tails[kind]) {
+                    over = true;
+                    need[kind] = (laid[kind] + 1..=tables.held).find(|&j2| within(at(j2))).unwrap_or(0);
+                }
+            }
+            if !over {
+                break;
+            }
+            if more > 0 || need[0] == 0 || need[1] == 0 {
+                // no lean terms bring it within the share: the full node (its D11 goes on to the held terms, beyond)
+                crate::limit_a_counters::LEAN_AGAIN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let again = node.start(point.r, point.kappa, point.t, making);
+                crate::limit_a_counters::NO_LEAN.with(|c| c.set(true));
+                let made = node_into(fold, tables, point, making, rule, inputs, split, sc, node);
+                crate::limit_a_counters::NO_LEAN.with(|c| c.set(false));
+                // the lean try's work and the restart's are spent too
+                node.work += work + again;
+                return made;
+            }
+            // the terms its own tails ask, laid on top (as the full node's D11 lays a term more)
+            more += 1;
+            crate::limit_a_counters::LEAN_MORE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let top = need[0].max(need[1]);
+            if top > reached {
+                work += coords(fold, point, sc, reached, top, tables.held);
+                reached = top;
+            }
+            work += lean_lay(fold, tables, piece, laid, need, &point.grad_s, sc, node);
+            lean_ranges.push((laid, need));
+            laid = need;
+            most = kinds(&sc.cells, node);
+            work += most_work;
+        }
+        j = laid[0].max(laid[1]);
+        lean_most = most;
+        crate::limit_a_counters::LEAN_LAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    let mut most = if cached.is_some() { [[0.0f64; 2]; KINDS] } else if lean_piece { lean_most } else { loop {
         let most = kinds(&sc.cells, node);
         work += most_work;
         stage(11, &mut clock, work, &mut last);
@@ -1155,6 +1220,7 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     // sizes (D8's look-ahead on the lift's kind), the given J under `Exactly`; its sums continued as far, the lift laid
     // there. The generator above is laid already and is not touched: a lifted node's generator is the unlifted one's.
     let mut lift_terms = None;
+    let mut kind_terms = [j; 2];
     if making.lift {
         let j_lift = match rule {
             TermsRule::Exactly(_) => j,
@@ -1183,7 +1249,8 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
         ([0.0f64; 2], 0.0f64, [0.0f64; 4])
     } else {
     // D11: the deviation (spec §4) of the dynamics -- the lift is read, it does not move the trajectory.
-    let tail = tails(sc, &most, j);
+    // LIMIT_S part 2: the lean node by piece books its kinds' own tails at their own terms.
+    let tail = if lean_piece { [lean_tails[0][0].max(lean_tails[1][0]), lean_tails[0][1].max(lean_tails[1][1])] } else { tails(sc, &most, j) };
     let (interpolation, lift_interpolation) = interpolation(fold, tables, piece, point, sc, j, lift_terms, &most);
     // The lift's interpolation bound, absolute on each element, beside its tail: the reading's account (the shown rows').
     node.lift_tail += lift_interpolation;
@@ -1220,7 +1287,17 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     };
     let whole = shifted + tables.dropped + x_w + direct_tw;
     node.deviation = [tail[0] + interpolation[0] + whole, tail[1] + interpolation[1] + whole];
-    if lean {
+    if lean_piece {
+        // the Chebyshev degrees cut (m' < m) and the single-precision table, bounded per term (`LeanSeg::err`)
+        let b = lean_err(fold, tables, piece, sc, &lean_ranges, &point.grad_s, &most);
+        node.deviation = [node.deviation[0] + b[0], node.deviation[1] + b[1]];
+    }
+    if crate::limit_a_counters::KIND_TERMS.with(|c| c.get()) {
+        if let TermsRule::Share(share) = rule {
+            kind_terms = kinds_own_terms(sc, row, &most0, share, tables.held, j);
+        }
+    }
+    if lean && !lean_piece {
         // per kind (generator, jump) the least J whose own tails are within the share, as D8 does for all kinds
         // together; the deviation with the kinds' own tails in place of the common one (the account)
         let mut jk = [j; 2];
@@ -1296,7 +1373,7 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     stage(9, &mut clock, work, &mut last);
     // The node's work is this sum (D12's decay, which also counts itself on the node, once).
     node.work = work;
-    Ok(Made { tail, shifted, interpolation, terms: j, beyond, piece, most })
+    Ok(Made { tail, shifted, interpolation, terms: j, beyond, piece, most, kind_terms })
 }
 
 #[cfg(test)]
@@ -1332,7 +1409,7 @@ mod tests {
             })
             .collect();
         let tp = TablePiece { range: piece.range, void: false, m: piece.m, samples: piece.samples, sample_norms: piece.sample_norms, drift: piece.drift, moved: piece.moved, worst: piece.worst, bounds: piece.bounds };
-        let tables = Tables { held: orders, low: 0.5, pieces: vec![tp], segments, dropped: 0.0, share: [1e-6, 1e-4], pair: [2, 2], refused: AtomicU64::new(0), beyond: AtomicU64::new(0) };
+        let tables = Tables { held: orders, low: 0.5, pieces: vec![tp], segments, dropped: 0.0, share: [1e-6, 1e-4], pair: [2, 2], refused: AtomicU64::new(0), beyond: AtomicU64::new(0), lean_j: [0; 2] };
         (p, tables)
     }
 
@@ -1457,9 +1534,13 @@ pub(crate) struct LeanSeg {
     dest: Vec<(u8, u32, u32)>,
     /// LIMIT F round 27: a jump segment whose places are one ascending run lo..lo + kept (`JDIRECT` adds into it)
     jrun: Option<u32>,
+    /// LIMIT_S part 2: per term [value, slope] the largest over the segment's placed elements of Σ_{d ≥ m'} |a_d| and
+    /// Σ_{d ≥ m'} d²|a_d|·2/(b − a) (the degrees cut) plus u·Σ_{d < m'} the same (the f32 table, u = 2⁻²⁴).
+    err: Vec<[f64; 2]>,
 }
 
-fn lean_build(fold: &FoldPlan, tables: &Tables, piece: usize, k: usize, j: usize) -> LeanSeg {
+/// (LIMIT_S part 2: the terms j0..j, j0 = 0 the prototype's; a later range is a node's increment, laid on top.)
+fn lean_build(fold: &FoldPlan, tables: &Tables, piece: usize, k: usize, j0: usize, j: usize) -> LeanSeg {
     let st = &tables.segments[k];
     let p = &tables.pieces[piece];
     let (m_full, padded, held) = (p.m, st.padded, tables.held);
@@ -1485,7 +1566,7 @@ fn lean_build(fold: &FoldPlan, tables: &Tables, piece: usize, k: usize, j: usize
     let term_span = m_full * 2 * padded;
     let old_term = |kk: usize, jj: usize| kk * held + jj;
     let mut keep: Vec<usize> = (0..padded)
-        .filter(|&e| dest_of[e].is_some() && (0..rw * rz).any(|kk| (0..j).any(|jj| (0..m).any(|d| {
+        .filter(|&e| dest_of[e].is_some() && (0..rw * rz).any(|kk| (j0..j).any(|jj| (0..m).any(|d| {
             let b = old_term(kk, jj) * term_span + d * 2 * padded;
             table[b + e] != 0.0 || table[b + padded + e] != 0.0
         }))))
@@ -1497,11 +1578,12 @@ fn lean_build(fold: &FoldPlan, tables: &Tables, piece: usize, k: usize, j: usize
     }
     let kept = keep.len();
     let kp = kept.div_ceil(4) * 4;
-    let terms = rw * rz * j;
+    let nj = j - j0;
+    let terms = rw * rz * nj;
     let mut coef = vec![0.0f32; terms * m * 2 * kp];
     for kk in 0..rw * rz {
-        for jj in 0..j {
-            let (src, dst) = (old_term(kk, jj) * term_span, (kk * j + jj) * m * 2 * kp);
+        for jj in j0..j {
+            let (src, dst) = (old_term(kk, jj) * term_span, (kk * nj + jj - j0) * m * 2 * kp);
             for d in 0..m {
                 for (i, &e) in keep.iter().enumerate() {
                     coef[dst + d * 2 * kp + i] = table[src + d * 2 * padded + e] as f32;
@@ -1514,8 +1596,8 @@ fn lean_build(fold: &FoldPlan, tables: &Tables, piece: usize, k: usize, j: usize
     let mut coef64: Vec<f64> = coef64;
     // the f64 copy from the f64 table (not through f32)
     for kk in 0..rw * rz {
-        for jj in 0..j {
-            let (src, dst) = (old_term(kk, jj) * term_span, (kk * j + jj) * m * 2 * kp);
+        for jj in j0..j {
+            let (src, dst) = (old_term(kk, jj) * term_span, (kk * nj + jj - j0) * m * 2 * kp);
             for d in 0..m {
                 for (i, &e) in keep.iter().enumerate() {
                     coef64[dst + d * 2 * kp + i] = table[src + d * 2 * padded + e];
@@ -1541,12 +1623,37 @@ fn lean_build(fold: &FoldPlan, tables: &Tables, piece: usize, k: usize, j: usize
     }
     let dest: Vec<(u8, u32, u32)> = keep.iter().map(|&e| dest_of[e].unwrap()).collect();
     let jrun = (!dest.is_empty() && dest.iter().all(|d| d.0 == 1) && dest.windows(2).all(|w| w[1].1 == w[0].1 + 1)).then(|| dest[0].1);
-    LeanSeg { kept, padded: kp, terms, m, coef, coef64, dest, jrun }
+    // LIMIT_S part 2: the per-term error bounds (every placed element, kept or not)
+    let scale = if p.range[1] > p.range[0] { 2.0 / (p.range[1] - p.range[0]) } else { 0.0 };
+    let u = f32::EPSILON as f64 * 0.5;
+    let mut err = vec![[0.0f64; 2]; terms];
+    for kk in 0..rw * rz {
+        for jj in j0..j {
+            let src = old_term(kk, jj) * term_span;
+            let mut top = [0.0f64; 2];
+            for e in (0..padded).filter(|&e| dest_of[e].is_some()) {
+                let mut x = [0.0f64; 2];
+                for d in 0..m_full {
+                    let a = C64::new(table[src + d * 2 * padded + e], table[src + d * 2 * padded + padded + e]).abs();
+                    let w = if d < m { u } else { 1.0 };
+                    x[0] += w * a;
+                    x[1] += w * (d * d) as f64 * scale * a;
+                }
+                top = [top[0].max(x[0]), top[1].max(x[1])];
+            }
+            err[kk * nj + jj - j0] = top;
+        }
+    }
+    LeanSeg { kept, padded: kp, terms, m, coef, coef64, dest, jrun, err }
 }
 
 /// LIMIT STUDY F: D7 and D10 on the lean tables: the terms J < j of every non-lift segment, the ten sums per kept
 /// element in f64 from the f32 table, laid straight to the node's places (as `lay`).
-fn lean_lay(fold: &FoldPlan, tables: &Tables, piece: usize, jk: [usize; 2], grad_s: &[f64; 3], sc: &mut TableScratch, node: &mut Node) {
+/// (LIMIT_S part 2: the terms jfrom..jk per kind [generator, jump], added to the node; jfrom = 0 the prototype's.)
+/// Work (part 2; the prototype counted none): the kernel's per element and term (m + 5) `COMPLEX` + 4 a term, the
+/// write-out's 3 + 8·`MOVED` an element, as `sum_terms` and `lay` count theirs.
+fn lean_lay(fold: &FoldPlan, tables: &Tables, piece: usize, jfrom: [usize; 2], jk: [usize; 2], grad_s: &[f64; 3], sc: &mut TableScratch, node: &mut Node) -> Work {
+    let mut counted = 0.0f64;
     let (n2, slots) = (node.dimension() * node.dimension(), node.slots());
     let mut acc = std::mem::take(&mut sc.lean_acc);
     let jdirect = crate::limit_a_counters::JDIRECT.load(std::sync::atomic::Ordering::Relaxed) && !crate::limit_a_counters::LEAN_K8.load(std::sync::atomic::Ordering::Relaxed) && !crate::limit_a_counters::LEAN_I8.load(std::sync::atomic::Ordering::Relaxed) && !crate::limit_a_counters::F64_KERNEL.load(std::sync::atomic::Ordering::Relaxed);
@@ -1569,10 +1676,15 @@ fn lean_lay(fold: &FoldPlan, tables: &Tables, piece: usize, jk: [usize; 2], grad
             continue;
         }
         let j = if seg.target == TableTarget::Generator { jk[0] } else { jk[1] };
-        let at = match sc.lean_segs.iter().position(|(key, _)| *key == (piece, k, j)) {
+        let j0 = if seg.target == TableTarget::Generator { jfrom[0] } else { jfrom[1] };
+        if j0 >= j {
+            continue;
+        }
+        let nterm = j - j0;
+        let at = match sc.lean_segs.iter().position(|(key, _)| *key == (piece, k, lean_key(j0, j))) {
             Some(i) => i,
             None => {
-                sc.lean_segs.push(((piece, k, j), lean_build(fold, tables, piece, k, j)));
+                sc.lean_segs.push(((piece, k, lean_key(j0, j)), lean_build(fold, tables, piece, k, j0, j)));
                 sc.lean_segs.len() - 1
             }
         };
@@ -1580,6 +1692,7 @@ fn lean_lay(fold: &FoldPlan, tables: &Tables, piece: usize, jk: [usize; 2], grad
         let zf = seg.amplitude_family as usize;
         let ls = &sc.lean_segs[at].1;
         let (kp, m) = (ls.padded, ls.m);
+        counted += (m as f64 + 5.0) * COMPLEX * (kp * ls.terms) as f64 + 4.0 * ls.terms as f64 + (3.0 + 8.0 * MOVED) * ls.kept as f64;
         if crate::limit_a_counters::LEAN_BENCH.load(std::sync::atomic::Ordering::Relaxed) {
             if let Ok(mut log) = crate::limit_a_counters::LEAN_LOG.lock() {
                 let line = format!("lean segment {k} ({:?}): kept {} (padded {kp}), terms {} = rw {rw} x rz {rz} x J {j}, m {m}, bytes {}", seg.target, ls.kept, ls.terms, ls.terms * m * 2 * kp * 4);
@@ -1601,7 +1714,7 @@ fn lean_lay(fold: &FoldPlan, tables: &Tables, piece: usize, jk: [usize; 2], grad
             // the AVX kernel of D7 on the lean f64 copy
             let mut terms = std::mem::take(&mut sc.terms);
             terms.clear();
-            for jj in 0..j {
+            for jj in j0..j {
                 for kpp in 0..rw {
                     let (phi, dphi) = match seg.leg_family {
                         Some(wf) => sc.phi[wf as usize][kpp],
@@ -1611,7 +1724,7 @@ fn lean_lay(fold: &FoldPlan, tables: &Tables, piece: usize, jk: [usize; 2], grad
                         let (psi, dpsi) = sc.phi[zf][jj * rz + kz];
                         let c = phi * psi;
                         let grad = [dphi[0] * psi + phi * dpsi[0], dphi[1] * psi + phi * dpsi[1], dphi[2] * psi + phi * dpsi[2]];
-                        terms.push(Term { index: (kpp * rz + kz) * j + jj, c, grad });
+                        terms.push(Term { index: (kpp * rz + kz) * nterm + jj - j0, c, grad });
                     }
                 }
             }
@@ -1621,7 +1734,7 @@ fn lean_lay(fold: &FoldPlan, tables: &Tables, piece: usize, jk: [usize; 2], grad
         } else {
             let mut terms = std::mem::take(&mut sc.terms);
             terms.clear();
-            for jj in 0..j {
+            for jj in j0..j {
                 for kpp in 0..rw {
                     let (phi, dphi) = match seg.leg_family {
                         Some(wf) => sc.phi[wf as usize][kpp],
@@ -1631,7 +1744,7 @@ fn lean_lay(fold: &FoldPlan, tables: &Tables, piece: usize, jk: [usize; 2], grad
                         let (psi, dpsi) = sc.phi[zf][jj * rz + kz];
                         let c = phi * psi;
                         let grad = [dphi[0] * psi + phi * dpsi[0], dphi[1] * psi + phi * dpsi[1], dphi[2] * psi + phi * dpsi[2]];
-                        terms.push(Term { index: (kpp * rz + kz) * j + jj, c, grad });
+                        terms.push(Term { index: (kpp * rz + kz) * nterm + jj - j0, c, grad });
                     }
                 }
             }
@@ -1808,6 +1921,7 @@ fn lean_lay(fold: &FoldPlan, tables: &Tables, piece: usize, jk: [usize; 2], grad
         }
     }
     crate::limit_a_counters::LEAN_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Work(counted)
 }
 
 /// LIMIT F round 27: `lean_f32_lanes` adding into sums of another row stride (`JDIRECT`: the node-wide jump sums).
@@ -2250,6 +2364,83 @@ unsafe fn direct_flat(fold: &FoldPlan, x: &[(C64, [C64; 3])], we: &[f64], block:
 /// node's coefficients: per element Σ_terms |c|·Σ_{d≥mm} |coef| for the value (|T_d| ≤ 1), and Σ_terms (|∇c| + |c|·d²·|∇s|)
 /// ·Σ |coef| for the gradient (|T'_d| ≤ d²); the largest over the elements, relative to the kind's largest value
 /// (`most0`, as the tails are). Returns [value, gradient] as the larger over the two kinds.
+/// LIMIT_S part 2: per kind [generator, jump] the least terms whose own tails are within the share, as D8 takes them
+/// for all kinds together (over the first term's largest values, the tail at J = 1 grown), at most the node's J.
+fn kinds_own_terms(sc: &TableScratch, row: usize, most0: &[[f64; 2]; KINDS], share: [f64; 2], held: usize, j: usize) -> [usize; 2] {
+    let mut jk = [j; 2];
+    for kind in 0..2 {
+        let t_at = |jj: usize| [tail_of(sc, kind, row, jj, most0[kind][0]), tail_of(sc, kind, row, jj.saturating_sub(1), most0[kind][0])];
+        let t1 = t_at(1);
+        let grown = 1.0 + t1[0];
+        let jj = if t1[0] <= share[0] && t1[1] <= share[1] {
+            1
+        } else {
+            (2..=held).find(|&jj| {
+                let x = t_at(jj);
+                x[0] / grown <= share[0] && x[1] / grown <= share[1]
+            })
+            .unwrap_or(held)
+        };
+        jk[kind] = jj.min(j).max(1);
+    }
+    jk
+}
+
+/// LIMIT_S part 2: a lean segment's key for the terms j0..j.
+fn lean_key(j0: usize, j: usize) -> usize {
+    j0 * 1000 + j
+}
+
+/// LIMIT_S part 2: the lean node's error beside the full node's [values, gradients], relative to each kind's largest
+/// value (the tails' unit): per term (`LeanSeg::err`) the Chebyshev degrees m'..m cut and the single-precision table's
+/// rounding, times the term's coefficient |φψ| (values) and |∇(φψ)| plus |φψ|·|∇s| (gradients, the slope's degree
+/// weight d² with the piece's 2/(b − a)). Σ over terms of the largest element's bound ≥ the largest element's sum.
+fn lean_err(fold: &FoldPlan, tables: &Tables, piece: usize, sc: &TableScratch, ranges: &[([usize; 2], [usize; 2])], grad_s: &[f64; 3], most: &[[f64; 2]; KINDS]) -> [f64; 2] {
+    let gs = (grad_s[0] * grad_s[0] + grad_s[1] * grad_s[1] + grad_s[2] * grad_s[2]).sqrt();
+    let mut acc = [[0.0f64; 2]; 2];
+    for (k, seg) in fold.segments.iter().enumerate() {
+        let kind = match seg.target {
+            TableTarget::Generator => 0usize,
+            TableTarget::Jump => 1,
+            TableTarget::Lift => continue,
+        };
+        for &(jfrom, jto) in ranges {
+        let (j0, j) = (jfrom[kind], jto[kind]);
+        if j0 >= j {
+            continue;
+        }
+        let nj = j - j0;
+        let Some(ls) = sc.lean_segs.iter().find(|(key, _)| *key == (piece, k, lean_key(j0, j))).map(|x| &x.1) else { continue };
+        let (rw, rz) = ranks(fold, k);
+        let zf = seg.amplitude_family as usize;
+        for kp in 0..rw {
+            let (phi, dphi) = match seg.leg_family {
+                Some(wf) => sc.phi[wf as usize][kp],
+                None => (C64::ONE, [C64::ZERO; 3]),
+            };
+            for kz in 0..rz {
+                for jj in j0..j {
+                    let (psi, dpsi) = sc.phi[zf][jj * rz + kz];
+                    let c = (phi * psi).abs();
+                    let gc = (0..3).map(|i| (dphi[i] * psi + phi * dpsi[i]).norm_sqr()).sum::<f64>().sqrt();
+                    let [e0, e2] = ls.err[(kp * rz + kz) * nj + jj - j0];
+                    acc[kind][0] += c * e0;
+                    acc[kind][1] += gc * e0 + c * gs * e2;
+                }
+            }
+        }
+        }
+    }
+    let _ = tables;
+    let mut out = [0.0f64; 2];
+    for kind in 0..2 {
+        if most[kind][0] > 0.0 {
+            out = [out[0].max(acc[kind][0] / most[kind][0]), out[1].max(acc[kind][1] / most[kind][0])];
+        }
+    }
+    out
+}
+
 fn cheb_bound(fold: &FoldPlan, tables: &Tables, piece: usize, sc: &TableScratch, jk: [usize; 2], mm: usize, grad_s: &[f64; 3], most: &[[f64; 2]; KINDS]) -> [f64; 2] {
     let p = &tables.pieces[piece];
     let (m, held) = (p.m, tables.held);

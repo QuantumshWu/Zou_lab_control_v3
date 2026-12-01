@@ -947,6 +947,9 @@ pub(crate) fn mstep_init() {
         // the prototype's lean node only where asked (LIMF_LEAN=1): its J and booked deviation are its thread's first node's in
         // the piece, so a run is not reproducible, and its force differs from the full node by up to its x_T (LIMIT_S §3.3)
         lc::LEAN_NODE.store(f("LIMF_LEAN", 0.0) > 0.0, Relaxed);
+        // LIMIT_S part 2: the lean node by piece (its terms the tables', every node's own deviation; LIMF_LEANP=0 the
+        // prototype's first-node cache)
+        lc::LEAN_PIECE.store(f("LIMF_LEANP", 1.0) > 0.0, Relaxed);
         lc::LEAN_F32.store(b("LIMF_LEANK"), Relaxed);
         lc::F64_KERNEL.store(f("LIMF_KF32", 1.0) == 0.0, Relaxed);
         lc::LEAN_JK.store(b("LIMF_JK"), Relaxed);

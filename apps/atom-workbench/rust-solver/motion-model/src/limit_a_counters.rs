@@ -189,7 +189,38 @@ pub fn scoped() -> bool {
 }
 #[inline]
 pub fn lean_node() -> bool {
-    LEAN_NODE.load(std::sync::atomic::Ordering::Relaxed) && scoped()
+    LEAN_NODE.load(std::sync::atomic::Ordering::Relaxed) && scoped() && !NO_LEAN.with(|c| c.get())
+}
+
+/// LIMIT_S part 2 (`LIMF_LEANP`, default on with the lean node `LIMF_LEAN`): the lean node by piece. Its terms per kind are the tables'
+/// (`Tables::lean_j`, read once at the purchase on its points: no node, thread or order chooses them); every lean
+/// node books its own deviation (its kinds' tails at their terms over its own largest values, the interpolation bound,
+/// the rest as the full node, the Chebyshev degrees cut and the single-precision table); a node whose own tails are
+/// beyond the share is read again in full (`LEAN_AGAIN`), as the full node takes a term more there.
+pub static LEAN_PIECE: AtomicBool = AtomicBool::new(false);
+/// LIMIT_S part 2: lean nodes laid, and of them read again in full (their tails beyond the share).
+pub static LEAN_LAID: AtomicU64 = AtomicU64::new(0);
+pub static LEAN_AGAIN: AtomicU64 = AtomicU64::new(0);
+/// LIMIT_S part 2: lean nodes laid again lean at more terms (their own tails asked them).
+pub static LEAN_MORE: AtomicU64 = AtomicU64::new(0);
+/// LIMIT_S part 2: the last purchase's lean terms [generator, jump] (the tests' print).
+pub static LEAN_J_READ: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+thread_local! {
+    /// LIMIT_S part 2: the full node for this read (a lean node's read again).
+    pub static NO_LEAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// LIMIT_S part 2: the lean node's terms for this read (a lean node laid again at the terms its own tails ask).
+    pub static LEAN_J_AT: std::cell::Cell<Option<[usize; 2]>> = const { std::cell::Cell::new(None) };
+    /// LIMIT_S part 2: the purchase asks the full node for its kinds' own terms (`Made::kind_terms`).
+    pub static KIND_TERMS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// LIMIT_S part 2: the purchase reads the kinds' terms for the lean node by piece (`ZLC_MSTEP=1` with `LIMF_LEAN` and
+/// `LIMF_LEANP` on; read from the environment, as the step's switches are set only at its first step).
+pub fn lean_piece_wanted() -> bool {
+    static W: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *W.get_or_init(|| {
+        let f = |k: &str, d: f64| -> f64 { std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d) };
+        std::env::var("ZLC_MSTEP").as_deref() == Ok("1") && f("LIMF_LEAN", 0.0) > 0.0 && f("LIMF_LEANP", 1.0) > 0.0
+    }) || LEAN_PIECE.load(std::sync::atomic::Ordering::Relaxed)
 }
 #[inline]
 pub fn node_fast() -> u64 {

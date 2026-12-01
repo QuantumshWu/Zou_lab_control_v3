@@ -31,8 +31,10 @@ fn limit_s_pair() {
     model.buy(&motion_model::Walked::reduce(walks.iter())).unwrap();
     let mut outs = Vec::new();
     let mut us = [0.0f64; 2];
+    let stages = envf("LIMS_STAGES", 0.0) > 0.0;
     for mode in 0..2 {
         crate::step::KERNEL_STEP.store(mode == 1, Relaxed);
+        motion_model::limit_a_counters::NODE_STAGES_ON.store(stages && mode == 1, Relaxed);
         let t0 = std::time::Instant::now();
         let mut made = 0u64;
         let o: Vec<_> = (0..ntraj)
@@ -46,10 +48,21 @@ fn limit_s_pair() {
         outs.push(o);
     }
     crate::step::KERNEL_STEP.store(false, Relaxed);
+    motion_model::limit_a_counters::NODE_STAGES_ON.store(false, Relaxed);
+    if stages {
+        // the table node's stages (ns a prototype step; read.rs `stage(k)`), and the lean kernel's own
+        let per = (ntraj as f64 * steps as f64).max(1.0);
+        let st: Vec<String> = (0..16).map(|k| format!("{k}:{:.0}", motion_model::limit_a_counters::NODE_STAGES[k].load(Relaxed) as f64 / per)).collect();
+        eprintln!("LIMS node stages ns a step: {}", st.join(" "));
+    }
     let q = crate::limit_f::KSTAT.with(|c| c.get());
     let c = q[0].max(1) as f64;
     eprintln!("LIMS kernel calls {} per step {:.2}: nodes {:.1} rule points {:.1} pairs {:.1} kept {:.1} Filon {:.1}; calls' own time {:.1} us each (walk), {:.1} (reused)", q[0], q[0] as f64 / (steps as f64 * ntraj as f64), q[1] as f64 / c, q[2] as f64 / c, q[3] as f64 / c, q[4] as f64 / c, q[5] as f64 / c, q[26] as f64 / 1e3 / c, q[27] as f64 / 1e3 / q[8].max(1) as f64);
     eprintln!("LIMS scene {name} tau {tau} trajectories {ntraj} steps {steps} readings every {every}; us/step existing {:.2} prototype {:.2}; fallbacks {}", us[0], us[1], crate::step::FALLBACKS.with(|c| c.get()));
+    {
+        use motion_model::limit_a_counters as lc;
+        eprintln!("LIMS lean nodes laid {} laid again at more terms {} read again in full {}; lean terms (generator, jump) {} {}", lc::LEAN_LAID.load(Relaxed), lc::LEAN_MORE.load(Relaxed), lc::LEAN_AGAIN.load(Relaxed), lc::LEAN_J_READ[0].load(Relaxed), lc::LEAN_J_READ[1].load(Relaxed));
+    }
     let (mut same_jumps, mut tot) = (0, [0u64; 2]);
     let (mut wk, mut dev) = ([0.0f64; 2], [[0.0f64; 2]; 2]);
     for id in 0..ntraj as usize {
@@ -160,10 +173,57 @@ fn limit_s_node() {
             d
         };
         let (d1, d2) = (cmp(&first), cmp(&lean));
+        // part 2: in the tails' unit (each kind's largest value): generator values, its gradients, the jump elements
+        let top = |v: &mut f64, a: &[C64]| *v = a.iter().map(|z| z.abs()).fold(*v, f64::max);
+        let (mut mg, mut mj) = (0.0f64, 0.0f64);
+        for k in 0..full.beats().len() {
+            top(&mut mg, full.generator(k));
+        }
+        for c in 0..full.classes().len() {
+            for kk in 0..full.classes()[c].components.len() {
+                top(&mut mj, full.component(c, kk).1);
+            }
+        }
+        let unit = |b: &motion_model::Node| -> [f64; 3] {
+            let mut d = [0.0f64; 3];
+            for k in 0..full.beats().len() {
+                d[0] = d[0].max(full.generator(k).iter().zip(b.generator(k)).map(|(x, y)| (*x - *y).abs()).fold(0.0, f64::max) / mg.max(1e-300));
+                for a in 0..3 {
+                    d[1] = d[1].max(full.gradient(a, k).iter().zip(b.gradient(a, k)).map(|(x, y)| (*x - *y).abs()).fold(0.0, f64::max) / mg.max(1e-300));
+                }
+            }
+            for c in 0..full.classes().len() {
+                for kk in 0..full.classes()[c].components.len() {
+                    d[2] = d[2].max(full.component(c, kk).1.iter().zip(b.component(c, kk).1).map(|(x, y)| (*x - *y).abs()).fold(0.0, f64::max) / mj.max(1e-300));
+                }
+            }
+            d
+        };
+        let u2 = unit(&lean);
+        // the gradients against the gradients' own largest (the force's relative error), beside x_T
+        let mut gtop = 0.0f64;
+        let mut gd = 0.0f64;
+        for k in 0..full.beats().len() {
+            for a in 0..3 {
+                top(&mut gtop, full.gradient(a, k));
+                gd = gd.max(full.gradient(a, k).iter().zip(lean.gradient(a, k)).map(|(x, y)| (*x - *y).abs()).fold(0.0, f64::max));
+            }
+        }
+        eprintln!("LIMSN3 point {i}: gradients lean-full over their largest {:.2e}; x_T full {:.2e} lean {:.2e}", gd / gtop.max(1e-300), full.deviation()[1], lean.deviation()[1]);
+        // the same point read twice on the lean path: one number (no cache, no order)
+        let same = (0..full.beats().len()).all(|k| first.generator(k) == lean.generator(k) && first.decay(k) == lean.decay(k)) && first.deviation() == lean.deviation();
         let dv = full.deviation();
         eprintln!(
             "LIMSN point {i} t {:.2}: first-in-piece gen {:.1e} grad {:.1e} decay {:.1e} jump {:.1e}; lean gen {:.1e} grad {:.1e} decay {:.1e} jump {:.1e}; full deviation [{:.1e}, {:.1e}], lean books [{:.1e}, {:.1e}]",
             st.t, d1[0], d1[1], d1[2], d1[3], d2[0], d2[1], d2[2], d2[3], dv[0], dv[1], lean.deviation()[0], lean.deviation()[1]
         );
+        eprintln!(
+            "LIMSN2 point {i}: in the kinds' unit lean-full gen {:.2e} grad {:.2e} jump {:.2e}; full books [{:.2e}, {:.2e}] lean books [{:.2e}, {:.2e}]; within (gen<=x_pop sum, grad<=x_T sum, jump<=x_pop sum) {} {} {}; twice the same {same}",
+            u2[0], u2[1], u2[2], dv[0], dv[1], lean.deviation()[0], lean.deviation()[1],
+            u2[0] <= dv[0] + lean.deviation()[0], u2[1] <= dv[1] + lean.deviation()[1], u2[2] <= dv[0] + lean.deviation()[0]
+        );
     }
+    let lc = &motion_model::limit_a_counters::LEAN_J_READ;
+    eprintln!("LIMSN2 lean laid {} laid again at more terms {} read again in full {}; tables' lean terms (generator, jump) {} {}", motion_model::limit_a_counters::LEAN_LAID.load(Relaxed), motion_model::limit_a_counters::LEAN_MORE.load(Relaxed), motion_model::limit_a_counters::LEAN_AGAIN.load(Relaxed), lc[0].load(Relaxed), lc[1].load(Relaxed));
 }
+
