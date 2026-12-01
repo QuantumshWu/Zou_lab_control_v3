@@ -7,7 +7,7 @@
 // peak amplitude sum, issues), and every tone's lane on one time axis with the
 // gates drawn as their shapes; the Tones page is the tone table; the Shapes
 // page the shape library.  The strip under them says the editor's status, with
-// Revert, All off, Stop, Trigger once and Write to card.  The configuration, its
+// Revert, All off, Trigger once and Write to card.  The configuration, its
 // compilation, its rules and the card are the device's (its editor_* commands,
 // its `addressing_editor` notice); this page draws what the notice states and
 // sends what the operator does -- it compiles and checks nothing.
@@ -21,9 +21,10 @@ import { queueStatus, type View, type ViewContext } from "../shell.js";
 import type { DeviceRow } from "../workbench.js";
 
 // ------------------------------------------------------------------ the contract (SPEC §1.2, §4.0)
-/** One tone: its frequency (whole Hz), its amplitude and phase codes before the trigger, its label ("" for none), and
- * what an import could not take of it (`note`). */
-type Tone = { index: number; frequency_hz: number; amplitude: number; phase: number; label: string; note: string | null };
+/** One tone: its frequency (whole Hz), its idle (the amplitude code it plays before the trigger, and all the time when
+ * no gate plays it; 0 keeps it dark), its initial phase code, its label ("" for none), and what an import could not
+ * take of it (`note`). */
+type Tone = { index: number; frequency_hz: number; idle: number; phase: number; label: string; note: string | null };
 /** A shape of the card's library (both outputs share it): its normalized amplitude samples, its phase codes or none,
  * each sample's length, its whole length, and the gates that use it (as the device names them). */
 type Shape = { name: string; samples_amplitude: number[]; samples_phase: number[] | null; sample_ns: number; duration_ns: number; source: string; used_by: string[] };
@@ -170,7 +171,6 @@ class AddressingEditorWindow implements View {
     { title: "Put the draft back to the configuration last written to the card" });
   private safe: Button = command("All off", () => this.send("safe", {}, "Switching every tone off…"),
     { role: "destructive", title: "Set every tone's amplitude of both outputs to zero and stop their sequences; Write to card brings them back" });
-  private stop: Button = command("Stop", () => this.send("stop", { awg: this.awg }, "Stopping the sequence…"), { role: "destructive" });
   private trigger: Button = command("Trigger once", () => this.send("trigger_once", { awg: this.awg }, "Triggering once…"));
   private write: Button = command("Write to card", () => this.send("write", {}, "Writing to the card…"), { role: "primary" });
 
@@ -235,7 +235,7 @@ class AddressingEditorWindow implements View {
         const value = this.number(text, false);
         if (value !== null) this.setTone(tone, { frequency_hz: Math.round(value * this.frequencyScale()) });
       } },
-      { key: "amplitude", title: "Initial amplitude (code)", text: tone => code(tone.amplitude), commit: (tone, text) => this.toneNumber(tone, "amplitude", text) },
+      { key: "idle", title: "Idle (before trigger)", text: tone => code(tone.idle), commit: (tone, text) => this.toneNumber(tone, "idle", text) },
       { key: "phase", title: "Initial phase (code)", text: tone => code(tone.phase), commit: (tone, text) => this.toneNumber(tone, "phase", text) },
       { key: "note", title: "Note", left: true, text: tone => tone.note ?? "", tip: tone => tone.note ?? "" },
     ], tone => String(tone.index), "repeat(5, max-content) minmax(max-content, 1fr)", tone => ({ noted: Boolean(tone.note) }));
@@ -302,7 +302,7 @@ class AddressingEditorWindow implements View {
     this.tabs.addPermanent("shapes", "Shapes", shapesPage);
     this.tabs.setCurrent("program");
     // The strip: what the editor says, and its commands.
-    this.strip.trailing.append(this.revert.root, this.safe.root, this.stop.root, this.trigger.root, this.write.root);
+    this.strip.trailing.append(this.revert.root, this.safe.root, this.trigger.root, this.write.root);
     this.root.append(header, this.tabs.root, this.strip.root);
     ctx.transport.send({ action: `${device}__editor_open` }, "Opening the Addressing Editor…");
   }
@@ -511,19 +511,19 @@ class AddressingEditorWindow implements View {
     const tones = this.tonesOf(this.output());
     const index = tones.length ? Math.max(...tones.map(tone => tone.index)) + 1 : 0;
     this.tone = String(index);
-    // A new tone is silent: no frequency, no amplitude, no phase, no label.
-    this.setTone({ index, frequency_hz: 0, amplitude: 0, phase: 0, label: "", note: null }, {});
+    // A new tone is silent: no frequency, idle 0 (dark), no phase, no label.
+    this.setTone({ index, frequency_hz: 0, idle: 0, phase: 0, label: "", note: null }, {});
   }
 
-  private toneNumber(tone: Tone, field: "amplitude" | "phase", text: string): void {
+  private toneNumber(tone: Tone, field: "idle" | "phase", text: string): void {
     const value = this.number(text, true);
     if (value !== null) this.setTone(tone, { [field]: value });
   }
 
   /** A tone is sent whole (SPEC §7.1): its row as the state holds it, one column changed. */
-  private setTone(tone: Tone, change: Partial<Pick<Tone, "frequency_hz" | "amplitude" | "phase" | "label">>): void {
-    const { index, frequency_hz, amplitude, phase, label } = { ...tone, ...change };
-    this.send("set_tones", { awg: this.awg, tones: [{ index, frequency_hz, amplitude, phase, label }] });
+  private setTone(tone: Tone, change: Partial<Pick<Tone, "frequency_hz" | "idle" | "phase" | "label">>): void {
+    const { index, frequency_hz, idle, phase, label } = { ...tone, ...change };
+    this.send("set_tones", { awg: this.awg, tones: [{ index, frequency_hz, idle, phase, label }] });
   }
 
   private async rename(): Promise<void> {
@@ -666,10 +666,8 @@ class AddressingEditorWindow implements View {
       : "Write both outputs' programs to the card and wait for the trigger; this becomes the device's saved configuration";
     this.revert.disabled = !live || !state.dirty;
     this.safe.disabled = !live;
-    this.stop.disabled = !live || !output;
     // Trigger once plays what the output holds armed (SPEC §7.10); an output not armed has nothing to play.
     this.trigger.disabled = !live || !output?.armed;
-    this.stop.title = `Stop ${output?.label ?? "the output"}'s sequence`;
     this.trigger.title = output && !output.armed ? `${output.label} is not armed: Write to card arms it`
       : `Trigger ${output?.label ?? "the output"}'s sequence once from the computer (a test; the experiment triggers it by hardware)`;
   }

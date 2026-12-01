@@ -40,9 +40,23 @@ def compiled_peak(data, tone):
 
 
 def roundtrip(data, name='table.csv', segment_ns=4):
-    config, shapes, notes = import_table(data, 0, name, segment_ns)
+    config, shapes, notes, _idle_dropped = import_table(data, 0, name, segment_ns)
     compiled = compile_awg(config, shapes, 64)
     return export_table(compiled, config.layout), config, shapes, notes, compiled
+
+
+def without_idle(data):
+    """``data`` with every tone's 幅度 (column 4, the level before the trigger) 0 -- what a table exports after its import,
+    which never takes that column as idle; every other byte as it was."""
+    text = data.decode('utf-8')
+    newline = '\r\n' if '\r\n' in text else '\n'
+    lines = text.split(newline)
+    for number in range(1, len(lines)):
+        cells = lines[number].split(',')
+        if len(cells) > 3:
+            cells[3] = '0'
+            lines[number] = ','.join(cells)
+    return newline.join(lines).encode('utf-8')
 
 
 class VendorTable(unittest.TestCase):
@@ -60,7 +74,11 @@ class VendorTable(unittest.TestCase):
         self.assertTrue(compiled.ok, compiled.issues)
         self.assertEqual(compiled.segment_count, 501)
         self.assertEqual(compiled.sequences[5][0][:3], (830, 1220, 1525))
-        self.assertEqual(exported, data)
+        # The 幅度 column is never idle: every tone dark before the trigger, and only that column changes on export.
+        self.assertTrue(import_table(data, 0, 'hardware_config_10.csv', 1000)[3], 'the table had a lit tone')
+        self.assertEqual({tone.idle for tone in config.tones}, {0})
+        self.assertNotEqual(exported, data)
+        self.assertEqual(exported, without_idle(data))
 
     def test_a_spreadsheet_padded_table_with_phases_keeps_its_bytes(self):
         lines = TABLE.read_bytes().decode('utf-8-sig').split('\r\n')[:-1]
@@ -73,7 +91,7 @@ class VendorTable(unittest.TestCase):
         self.assertEqual(config.layout.pad_to, width)
         self.assertEqual(shapes[0].samples_phase[:3], (5396, 10792, 16188), 'phase values read as per-segment changes')
         self.assertEqual(compiled.sequences[5][1][:3], (5396, 5396, 5396))
-        self.assertEqual(exported, padded)
+        self.assertEqual(exported, without_idle(padded))
 
     def test_sequence_enable_is_whether_a_tone_has_a_sequence_and_a_row_that_says_otherwise_is_told(self):
         data = 'h\r\n0,1,100,5,0,2,0,9,0,1,8,0\r\n1,2,200,6,0,\r\n1,3,300,7,0,2,0,4,0,1,0,0\r\n'.encode()
@@ -82,7 +100,7 @@ class VendorTable(unittest.TestCase):
         self.assertIn('written back as 0', notes[2])
         self.assertNotIn(3, notes)
         self.assertEqual([shape.name for shape in shapes], ['table.csv#3'])
-        self.assertEqual(exported, 'h\r\n0,1,100,5,0,\r\n0,2,200,6,0,\r\n1,3,300,7,0,2,0,4,0,1,0,0\r\n'.encode())
+        self.assertEqual(exported, 'h\r\n0,1,100,0,0,\r\n0,2,200,0,0,\r\n1,3,300,0,0,2,0,4,0,1,0,0\r\n'.encode())
 
     def test_a_table_the_vendor_program_would_misread_is_refused(self):
         with self.assertRaisesRegex(ValueError, 'header'):
@@ -328,7 +346,7 @@ class Editor(unittest.TestCase):
         self.assertIn('catalog', self.notices[0][1])
 
     def test_every_notice_carries_the_catalog(self):
-        command('set_tones', self.card, awg=0, tones=[{'index': 0, 'frequency_hz': 1, 'amplitude': 0, 'phase': 0, 'label': ''}])
+        command('set_tones', self.card, awg=0, tones=[{'index': 0, 'frequency_hz': 1, 'idle': 0, 'phase': 0, 'label': ''}])
         command('fill_frequencies', self.card, awg=1, start_hz=70_000_000, spacing_hz=1, first=0, count=2)
         self.card.make_safe('addressing')
         self.assertEqual(len(self.notices), 3, "open and two edits; All off of a card already off changes nothing")
@@ -341,27 +359,29 @@ class Editor(unittest.TestCase):
         state = command('import_csv', self.card, awg=0, path=source, segment_ns=1000)
         awg = state['awgs'][0]
         self.assertEqual((len(awg['tones']), awg['compiled']['segments_used'], awg['compiled']['grid_ns']), (49, 501, 1000))
-        self.assertEqual(awg['tones'][5], {'index': 5, 'frequency_hz': 100563990, 'amplitude': 865, 'phase': 5396, 'label': '', 'note': None})
+        self.assertEqual(awg['tones'][5], {'index': 5, 'frequency_hz': 100563990, 'idle': 0, 'phase': 5396, 'label': '', 'note': None})
+        self.assertIn("the file's 幅度 column (pre-trigger level) was not loaded: idle is 0 for every tone", state['status'])
+        self.assertEqual(state['status_word'], 'warning')
         self.assertEqual(awg['lanes'][5]['spans'][0]['end_ns'], 501_000)
         self.assertEqual([shape['name'] for shape in state['shapes']][:2], ['hardware_config_10.csv#5', 'hardware_config_10.csv#6'])
         self.assertEqual(state['shapes'][0]['used_by'], ['AWG0 (DAC1) row 1'])
         self.assertTrue(state['dirty'])
-        state = command('set_tones', self.card, awg=0, tones=[{'index': 0, 'frequency_hz': 1000, 'amplitude': 0, 'phase': 3865, 'label': 'atom A'},
-                                                             {'index': 60, 'frequency_hz': 0, 'amplitude': 7, 'phase': 0, 'label': ''}])
+        state = command('set_tones', self.card, awg=0, tones=[{'index': 0, 'frequency_hz': 1000, 'idle': 0, 'phase': 3865, 'label': 'atom A'},
+                                                             {'index': 60, 'frequency_hz': 0, 'idle': 7, 'phase': 0, 'label': ''}])
         tones = {tone['index']: tone for tone in state['awgs'][0]['tones']}
-        self.assertEqual((tones[0]['frequency_hz'], tones[0]['label'], tones[60]['amplitude']), (1000, 'atom A', 7))
+        self.assertEqual((tones[0]['frequency_hz'], tones[0]['label'], tones[60]['idle']), (1000, 'atom A', 7))
         command('set_tones', self.card, awg=0, tones=[{'index': 60, 'remove': True},
-                                                      {'index': 0, 'frequency_hz': 105149765, 'amplitude': 0, 'phase': 3865, 'label': ''}])
+                                                      {'index': 0, 'frequency_hz': 105149765, 'idle': 0, 'phase': 3865, 'label': ''}])
         state = command('write', self.card)
         self.assertFalse(state['dirty'])
         self.assertTrue(state['awgs'][0]['armed'])
         self.assertEqual(self.backend.timing[(0x170000, 0)], {'num': 500, 'time': 250})
         target = pathlib.Path(self.folder.name) / 'out.csv'
         command('export_csv', self.card, awg=0, path=str(target))
-        self.assertEqual(target.read_bytes(), TABLE.read_bytes(), 'import, edits undone (a label is not in the table) and export')
+        self.assertEqual(target.read_bytes(), without_idle(TABLE.read_bytes()), 'import, edits undone (a label is not in the table) and export')
         state = command('safe', self.card)
         self.assertTrue(state['safe'] and state['dirty'] and not state['awgs'][0]['armed'])
-        command('set_tones', self.card, awg=1, tones=[{'index': 0, 'frequency_hz': 1, 'amplitude': 9, 'phase': 0, 'label': ''}])
+        command('set_tones', self.card, awg=1, tones=[{'index': 0, 'frequency_hz': 1, 'idle': 9, 'phase': 0, 'label': ''}])
         self.assertEqual(command('revert', self.card)['awgs'][1]['tones'], [])
 
     def test_shapes_program_and_refusals(self):
@@ -393,7 +413,7 @@ class Editor(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'blocks are not nested'):
             command('set_program', self.card, awg=1, items=json.dumps([{'repeat': 2, 'items': [{'repeat': 2, 'items': []}]}]))
         with self.assertRaisesRegex(ValueError, 'must be 0..63'):
-            command('set_tones', self.card, awg=1, tones=[{'index': 64, 'frequency_hz': 1, 'amplitude': 0, 'phase': 0, 'label': ''}])
+            command('set_tones', self.card, awg=1, tones=[{'index': 64, 'frequency_hz': 1, 'idle': 0, 'phase': 0, 'label': ''}])
         with self.assertRaisesRegex(ValueError, 'a tone row is whole'):
             command('set_tones', self.card, awg=1, tones=[{'index': 1, 'frequency_hz': 1}])
         with self.assertRaisesRegex(RuntimeError, 'no sequence waiting'):
@@ -446,17 +466,17 @@ class Editor(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'on every line'):
             parse_shape_text(b'0.5,1\n0.5\n')
 
-    def test_trigger_once_and_stop_leave_the_output_unarmed(self):
+    def test_trigger_once_leaves_the_output_unarmed_and_there_is_no_stop(self):
         command('import_shape', self.card, path=self.file('f.txt', b'1\n'), sample_ns=4)
-        command('set_tones', self.card, awg=0, tones=[{'index': 0, 'frequency_hz': 5, 'amplitude': 0, 'phase': 0, 'label': ''}])
+        command('set_tones', self.card, awg=0, tones=[{'index': 0, 'frequency_hz': 5, 'idle': 0, 'phase': 0, 'label': ''}])
         command('set_program', self.card, awg=0, items=json.dumps([{'tones': [0], 'shape': 'f', 'scale': 50}]))
         command('write', self.card)
         self.assertIn('waits for DIO7 (or DIO6: both outputs)', command('state', self.card)['status'])
         state = command('trigger_once', self.card, awg=0)
         self.assertEqual(self.backend.calls[-1], ('ra_run', 0x170000, 0))
         self.assertFalse(state['awgs'][0]['armed'])
-        command('stop', self.card, awg=0)
-        self.assertEqual(self.backend.names()[-2:], ['ra_stop', 'awg_rst'])
+        # Switching off is All off alone: a sequencer reset left the tones' idle level playing on the card.
+        self.assertNotIn('editor_stop', COMMANDS)
 
     def test_the_virtual_type_opens_the_same_card(self):
         declared, = VIRTUAL_TYPES
@@ -682,7 +702,7 @@ class Saved(unittest.TestCase):
         first, _ = card(backend, store=store)
         first.editor.open(None)
         command('import_shape', first, path=self.write('pi.txt', b'1\n'), sample_ns=8)
-        command('set_tones', first, awg=1, tones=[{'index': 2, 'frequency_hz': 80_000_000, 'amplitude': 0, 'phase': 0, 'label': 'atom B'}])
+        command('set_tones', first, awg=1, tones=[{'index': 2, 'frequency_hz': 80_000_000, 'idle': 0, 'phase': 0, 'label': 'atom B'}])
         command('set_program', first, awg=1, items=json.dumps([{'tones': [2], 'shape': 'pi', 'scale': 1200, 'gap_ns': 16}]))
         written = command('write', first)
         first.close()
@@ -715,7 +735,7 @@ class Saved(unittest.TestCase):
 
         opened, backend = card(store=Refusing())
         opened.editor.open(None)
-        command('set_tones', opened, awg=0, tones=[{'index': 0, 'frequency_hz': 5, 'amplitude': 10, 'phase': 0, 'label': ''}])
+        command('set_tones', opened, awg=0, tones=[{'index': 0, 'frequency_hz': 5, 'idle': 10, 'phase': 0, 'label': ''}])
         with self.assertRaisesRegex(RuntimeError, 'written to the card, but not saved .*the disk is full'):
             command('write', opened)
         state = command('state', opened)
@@ -781,7 +801,7 @@ class Run(unittest.TestCase):
             'digest': config.digest(), 'shapes': ['flat'],
             'outputs': [{'awg': 0, 'tones': 2, 'program_rows': 1, 'segments': 2, 'grid_ns': 8, 'peak_sum': 1000, 'source': 'table.csv'}]}})
         opened.trigger_once(0)
-        self.assertEqual(opened.snapshot()['state'], 'not armed again since a trigger or stop')
+        self.assertEqual(opened.snapshot()['state'], 'not armed again since a trigger')
         opened.all_off()
         self.assertEqual(opened.snapshot()['state'], 'off')
         self.assertEqual(card()[0].snapshot(), {'card': '0x170000', 'state': 'off'})
@@ -809,7 +829,7 @@ class ThroughTheCore(unittest.TestCase):
         return declared.handler(self.card, **answer['values'])
 
     def test_a_tone_row_sent_whole_keeps_its_label(self):
-        tone = {'index': 3, 'frequency_hz': 80_000_000, 'amplitude': 100, 'phase': 7, 'label': 'atom C'}
+        tone = {'index': 3, 'frequency_hz': 80_000_000, 'idle': 100, 'phase': 7, 'label': 'atom C'}
         self.send('set_tones', awg=0, tones=[tone])
         state = self.send('set_tones', awg=0, tones=[{**tone, 'frequency_hz': 81_000_000}])
         self.assertEqual(state['awgs'][0]['tones'], [{**tone, 'frequency_hz': 81_000_000, 'note': None}])

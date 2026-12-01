@@ -15,8 +15,8 @@ Rules:
 
 * no interpolation: each sample is held for ``sample_ns / grid`` segments;
 * a gate's segment amplitude is ``round(scale x sample)``; outside its gates a gated tone
-  plays amplitude 0, and before the trigger every tone plays its initial amplitude; a tone
-  no gate plays keeps its initial amplitude and gets no sequence (ra_en 0);
+  plays amplitude 0, and before the trigger every tone plays its idle amplitude; a tone
+  no gate plays keeps its idle amplitude and gets no sequence (ra_en 0);
 * the card holds the last segment after the sequence, so when the last segment is not all
   zero one all-zero segment ends the program (it counts among the segments);
 * two gates on one tone that overlap in time are refused, never added;
@@ -126,7 +126,7 @@ class CompiledAwg:
         """What the card holds once this is written: two results with one digest program it alike."""
 
         return digest({"awg": self.awg, "grid_ns": self.grid_ns, "count": self.segment_count,
-                       "tones": sorted([tone.index, tone.frequency_hz, tone.amplitude, tone.phase] for tone in self.tones),
+                       "tones": sorted([tone.index, tone.frequency_hz, tone.idle, tone.phase] for tone in self.tones),
                        "sequences": {str(index): [list(amps), list(phases)] for index, (amps, phases) in sorted(self.sequences.items())}})
 
     def summary(self) -> dict[str, Any]:
@@ -180,8 +180,8 @@ def compile_awg(config: AwgConfig, shapes: Mapping[str, Shape] | Sequence[Shape]
             issues.append(f"{name}: the tone number must be 0..{channels - 1} in this tone mode")
         if not 0 <= tone.frequency_hz <= INT32_MAX:
             issues.append(f"{name}: frequency must be 0..{INT32_MAX} Hz")
-        if not 0 <= tone.amplitude <= AMPLITUDE_LIMIT:
-            issues.append(f"{name}: initial amplitude must be 0..{AMPLITUDE_LIMIT}")
+        if not 0 <= tone.idle <= AMPLITUDE_LIMIT:
+            issues.append(f"{name}: idle must be 0..{AMPLITUDE_LIMIT}")
         if not INT32_MIN <= tone.phase <= INT32_MAX:
             issues.append(f"{name}: initial phase code is outside a 32-bit integer")
     aligned = True
@@ -256,7 +256,7 @@ def compile_awg(config: AwgConfig, shapes: Mapping[str, Shape] | Sequence[Shape]
                 issues.append(f"{label} tone {tone}: {_row(after.item_path, after.iteration)} starts at {after.start_ns} ns, "
                               f"before {_row(before.item_path, before.iteration)} ends at {before.end_ns} ns")
 
-    initial = sum(tone.amplitude for tone in config.tones)
+    initial = sum(tone.idle for tone in config.tones)
     grid, set_by = program_grid(inputs) if aligned else (0, "")
     end_ns = max((span.end_ns for span in spans), default=0)
     count = end_ns // grid if grid else 0
@@ -265,7 +265,7 @@ def compile_awg(config: AwgConfig, shapes: Mapping[str, Shape] | Sequence[Shape]
     if count > SEGMENT_LIMIT:
         issues.append(f"{label}: grid {grid} ns is {set_by}; {count} segments ({end_ns} ns) > {SEGMENT_LIMIT}")
     elif aligned and count:
-        steady = sum(tone.amplitude for tone in config.tones if tone.index not in by_tone)
+        steady = sum(tone.idle for tone in config.tones if tone.index not in by_tone)
         played: dict[int, tuple[np.ndarray, np.ndarray]] = {}
         for tone, items in sorted(by_tone.items()):
             if tone not in table:
@@ -300,7 +300,7 @@ def compile_awg(config: AwgConfig, shapes: Mapping[str, Shape] | Sequence[Shape]
         if int(total[segment]) > peak:
             peak, peak_segment = int(total[segment]), segment
     if peak > AMPLITUDE_LIMIT:
-        moment = "before the trigger (initial amplitudes)" if peak_segment is None else f"in segment {peak_segment}"
+        moment = "before the trigger (idle amplitudes)" if peak_segment is None else f"in segment {peak_segment}"
         issues.append(f"{label}: the tones' amplitudes add up to {peak} {moment}, more than {AMPLITUDE_LIMIT}")
     if issues:
         sequences = {}
