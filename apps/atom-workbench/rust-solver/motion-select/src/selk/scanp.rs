@@ -214,8 +214,19 @@ fn exact(m: &mut Mat) {
 /// the cells' stretch caches and a frozen node's Taylor exponentials by half-spacing let go (spacing's), every kept
 /// matrix in a buffer of its own size.
 fn compact(p: &mut PNode, lag: bool) {
+    compact_with(p, lag, !m7late());
+}
+
+/// LIMIT-M7 (ZLC_M7COMPACT=late): the sufficiency's covectors made only for the nodes still kept when the spacing
+/// halves (`nest_epoch`, on the pool) -- the nodes of a round no halving follows never pay for them.
+fn m7late() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ZLC_M7COMPACT").as_deref() == Ok("late"))
+}
+
+fn compact_with(p: &mut PNode, lag: bool, covectors: bool) {
     let kn = &mut p.kn;
-    if kn.suff.is_none() && !kn.dx.data.is_empty() {
+    if covectors && kn.suff.is_none() && !kn.dx.data.is_empty() {
         let (m, s, qn) = (kn.m, kn.p.len(), kn.q.len());
         let mut dq = Mat::zeros(m, qn);
         let mut dp = Mat::zeros(m, s);
@@ -337,6 +348,14 @@ pub(crate) fn nest_epoch() -> (usize, usize) {
     let mut g = NEST.lock().unwrap();
     let Some(map) = g.as_mut() else { return (0, 0) };
     map.retain(|_, (pe, _)| *pe + 1 >= e);
+    if m7compact() && m7late() {
+        use rayon::prelude::*;
+        let mut all: Vec<&mut PNode> = map.values_mut().map(|(_, p)| p).collect();
+        all.par_iter_mut().for_each(|p| {
+            let lag = p.nkey.is_some_and(|k| k.lag);
+            compact_with(p, lag, true);
+        });
+    }
     let bytes = map.values().map(|(_, p)| pnode_bytes(p)).sum::<usize>();
     NEST_PEAK.fetch_max(bytes, std::sync::atomic::Ordering::Relaxed);
     (map.len(), bytes)
