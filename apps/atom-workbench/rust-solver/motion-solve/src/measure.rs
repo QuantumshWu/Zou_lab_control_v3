@@ -330,7 +330,7 @@ fn measure() {
     let chain = Chain::of(&setup.atom);
     let duration = *request.times_us.last().unwrap();
     let at = |node: &Node, blocks: &[Vec<usize>]| memory(node, blocks, setup.hbar_over_mass);
-    let g = Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), chain.models[0].clone(), None, duration, &at).unwrap().0;
+    let g = Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), given_model(&chain), None, duration, &at).unwrap().0;
     let (reported, _) = setup.reported(&g).unwrap();
     let schedule = Schedule::new(&request.times_us, &reported, setup.hbar_over_mass);
     let (ladder, _) = scout::ladder_of(&setup, &schedule).unwrap();
@@ -436,7 +436,7 @@ fn limit_c_paired() {
     let top: usize = std::env::var("ZLC_C_TOP").ok().and_then(|s| s.parse().ok()).unwrap_or(chain.models.len() - 1);
     let duration = *request.times_us.last().unwrap();
     let at = |node: &Node, blocks: &[Vec<usize>]| memory(node, blocks, setup.hbar_over_mass);
-    let g = Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), chain.models[0].clone(), None, duration, &at).unwrap().0;
+    let g = Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), given_model(&chain), None, duration, &at).unwrap().0;
     let big = Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), chain.models[top].clone(), None, duration, &at).unwrap().0;
     let (reported, _) = setup.reported(&g).unwrap();
     let schedule = Schedule::new(&request.times_us, &reported, setup.hbar_over_mass);
@@ -512,7 +512,7 @@ fn limit_c_richardson() {
     let chain = Chain::of(&setup.atom);
     let duration = *request.times_us.last().unwrap();
     let at = |node: &Node, blocks: &[Vec<usize>]| memory(node, blocks, setup.hbar_over_mass);
-    let g = Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), chain.models[0].clone(), None, duration, &at).unwrap().0;
+    let g = Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), given_model(&chain), None, duration, &at).unwrap().0;
     let (reported, _) = setup.reported(&g).unwrap();
     let schedule = Schedule::new(&request.times_us, &reported, setup.hbar_over_mass);
     let (ladder, _) = scout::ladder_of(&setup, &schedule).unwrap();
@@ -592,7 +592,7 @@ fn limit_c_pilot_dump() {
     let chain = Chain::of(&setup.atom);
     let duration = *request.times_us.last().unwrap();
     let at = |node: &Node, blocks: &[Vec<usize>]| memory(node, blocks, setup.hbar_over_mass);
-    let g = Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), chain.models[0].clone(), None, duration, &at).unwrap().0;
+    let g = Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), given_model(&chain), None, duration, &at).unwrap().0;
     let (reported, _) = setup.reported(&g).unwrap();
     let schedule = Schedule::new(&request.times_us, &reported, setup.hbar_over_mass);
     let (ladder, _) = scout::ladder_of(&setup, &schedule).unwrap();
@@ -636,5 +636,16 @@ fn limit_c_pilot_dump() {
             }
         }
         eprintln!("LIMITCP seed {seed} done in {:.1} s", t0.elapsed().as_secs_f64());
+    }
+}
+
+/// LIMIT_S part 2 (research): the given model of the measurements that run one (`-Upto` before `full`, the
+/// Richardson): `ZLC_X_KEEP` the retained states ("0,1,...,7,25") or `chainK` the structure chain's K-th model; unset
+/// the chain's first (G), as before.
+fn given_model(chain: &Chain) -> motion_model::Retained {
+    match std::env::var("ZLC_X_KEEP") {
+        Ok(v) if v.starts_with("chain") => chain.models[v[5..].parse::<usize>().unwrap()].clone(),
+        Ok(v) => motion_model::Retained { states: v.split(',').map(|x| x.trim().parse().unwrap()).collect() },
+        Err(_) => chain.models[0].clone(),
     }
 }
