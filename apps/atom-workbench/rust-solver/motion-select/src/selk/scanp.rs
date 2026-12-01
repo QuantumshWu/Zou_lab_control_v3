@@ -73,6 +73,8 @@ struct PNode {
     ro: ReadOps,
     /// LIMIT-K round 6 (item 4): a candidate's shown lift and V's force covectors on the slow coordinates.
     cx: Option<CandX>,
+    /// LIMIT-M3 (ZLC_M3JLIN): the reference's V force covectors (its records' J_lin).
+    rcov: Option<[Vec<C64>; 3]>,
     /// The node's index on the path.
     idx: usize,
     /// LIMIT-K round 7 (item 2, ZLC_K7TAYLOR): a frozen node's two exponentials e^{Λδ} (Taylor, `expo`), no eig(Λ):
@@ -127,6 +129,12 @@ fn cand_extra(kn: &KNode, node: &motion_model::Node, model: &Model, lag: bool) -
             }
         }
     }
+    CandX { lift, cov: force_cov(kn, n, lag) }
+}
+
+/// V's force covectors f_P + f_Q·Z on the slow coordinates (f_(ab) = (V†F_aV)_ba on the places, Z = V's lift at
+/// δ = 0; the product's `force_covectors`): a candidate's (`cand_extra`) and, LIMIT-M3 (ZLC_M3JLIN), the reference's.
+fn force_cov(kn: &KNode, n: usize, lag: bool) -> [Vec<C64>; 3] {
     let (m, s, qn) = (kn.m, kn.p.len(), kn.q.len());
     let st = &kn.states;
     let f = kn.lab.force.as_ref().expect("a read node holds its probes");
@@ -155,8 +163,7 @@ fn cand_extra(kn: &KNode, node: &motion_model::Node, model: &Model, lag: bool) -
         z.add_scaled(C64::ONE, &kn.x1);
     }
     let (prod, _) = Mat::mul(&fq, &z);
-    let cov = [0, 1, 2].map(|ax| (0..s).map(|j| fp.data[ax * s + j] + prod.data[ax * s + j]).collect());
-    CandX { lift, cov }
+    [0, 1, 2].map(|ax| (0..s).map(|j| fp.data[ax * s + j] + prod.data[ax * s + j]).collect())
 }
 
 /// LIMIT-K round 6 (item 1): a node's reads are linear in the lifted state; what does not depend on the state is made
@@ -331,6 +338,14 @@ fn m2candx() -> bool {
 fn m2land() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("ZLC_M2LAND").is_ok())
+}
+
+/// LIMIT-M3 (decision 1, ZLC_M3JLIN): the reference's records on the prototype hold J_lin's maps and sources as a
+/// candidate's do (V's force covectors on its lift, the sources, V advanced by its maps), so that its J_lin is read
+/// by the same definition as the product's -- not taken as nought.
+pub(crate) fn m3jlin() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ZLC_M3JLIN").is_ok() && !crate::study::nojlin())
 }
 
 /// LIMIT-M2 (item 4, ZLC_M2STREAM=<mul>): the nodes made as a stream (module text of `Stream`); None: by segments.
@@ -519,6 +534,7 @@ fn make_with(model: &Model, path: &Path, i: usize, k: usize, lag: bool, cand: bo
     };
     let ro = read_ops(&kn, cand);
     let cx = cand.then(|| cand_extra(&kn, &node, model, lag));
+    let rcov = (!cand && m3jlin()).then(|| force_cov(&kn, node.dimension(), lag));
     // LIMIT-K round 7 (item 1, ZLC_K7WS): what the scan reads no more goes back to this (the making) thread's storage
     // now: the dual, C_S, K's matrix, the lab's composed operators and K_f (the read table holds them), and on the
     // reference C_F and W_g (its sufficiency reads (B·C_F)_S).
@@ -526,7 +542,7 @@ fn make_with(model: &Model, path: &Path, i: usize, k: usize, lag: bool, cand: bo
         kn.give_unread(cand);
     }
     drop(_g);
-    Ok(PNode { t, r, kappa, vel, kn, cell_v, cell_n, memory, separated, solve_err, ratio, ro, cx, idx: i, ex })
+    Ok(PNode { t, r, kappa, vel, kn, cell_v, cell_n, memory, separated, solve_err, ratio, ro, cx, rcov, idx: i, ex })
 }
 
 impl Drop for PNode {
@@ -1225,7 +1241,7 @@ fn scan_impl(cand: bool, paths: &Paths, path: &Path, model: &Model, k: usize, ca
                             // Frozen: A, N and V_F are V's at the node (the product's ZLC_LEAN copies).
                             vx.get(&next).cloned().ok_or("KPROTO: V not at the node")?
                         } else {
-                            let (x, r) = if cand && v == V && !crate::study::nojlin() && next == ws[v].at + 1 {
+                            let (x, r) = if (cand || m3jlin()) && v == V && !crate::study::nojlin() && next == ws[v].at + 1 {
                                 advance_mapped(&held[&ws[v].at], &held[&next], &ws[v].x, lag, substeps(v, base), &mut rs)?
                             } else {
                                 advance(&held[&ws[v].at], &held[&next], &ws[v].x, order_of(v), lag, substeps(v, base), cand)?
@@ -1560,6 +1576,10 @@ fn arrive_node(out: &mut Scanned, held: &BTreeMap<usize, PNode>, arrs: &[Arr], r
                 rec.force = cx.cov.clone();
                 rec.source = sources(nd, &rho);
                 rec.u_in = rs.uin.remove(&i).map(|u| out.maps.put(&u));
+            } else if let Some(cov) = &nd.rcov {
+                rec.force = cov.clone();
+                rec.source = sources(nd, &rho);
+                rec.u_in = rs.uin.remove(&i).map(|u| out.maps.put(&u));
             }
             out.records.push((i, rec));
             drop(_gr);
@@ -1679,7 +1699,7 @@ fn sources(nd: &PNode, rho: &Mat) -> [Vec<C64>; 3] {
 /// cell to the boundary, T = P_b(K·[I; Z]·K†) (K = W_b·V_a, Z a's lift at the boundary), U_in = b's cell from the
 /// boundary; the state through the three, the maps kept for the records (J_lin's backward sweep).
 fn advance_mapped(a: &PNode, b: &PNode, x: &[C64], lag: bool, nsub: usize, rs: &mut RdScratch) -> Result<(Vec<C64>, f64), String> {
-    let _g = motion_core::kt::enter(motion_core::kt::K_ADV);
+    let _g = motion_core::kt::enter(cls(rs.cand, motion_core::kt::R_ADV, motion_core::kt::K_ADV));
     let o = order_of(V);
     let delta = 0.5 * (b.t - a.t);
     let (u_out, r1) = match a.taylor_map(delta) {
