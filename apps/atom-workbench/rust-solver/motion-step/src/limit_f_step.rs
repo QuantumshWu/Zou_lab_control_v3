@@ -62,13 +62,16 @@ impl Step {
     pub(crate) fn attempt_mstep(&self, ctx: &Context, state: &mut State, brownian: &mut Brownian, stops: &[f64]) -> Result<Stepped, StepError> {
         let saved = state.clone();
         let clock = std::time::Instant::now();
+        let cyc0 = motion_core::kt::tcyc();
         let start = (state.t, state.r, state.kappa, state.jumps);
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.attempt_kernel(ctx, state, brownian, stops))) {
             Ok(r) => {
                 // LIMIT_S diagnosis: a step far slower than any normal one (> 20 ms), with its inputs
                 let dt = clock.elapsed().as_secs_f64();
                 if dt > 0.02 {
-                    eprintln!("LIMS slow step {:.3} s: t {} tau {} r {:?} kappa {:?} jumps {} -> {} n {} explicit {} split {} blocks {:?}", dt, start.0, self.tau, start.1, start.2, start.3, state.jumps, state.psi.len(), ctx.explicit, ctx.model.split().split, ctx.blocks);
+                    // part 2: the thread's own cycles in the step (the time it ran, not the wall) and the stops in it
+                    let cyc = motion_core::kt::tcyc().wrapping_sub(cyc0) as f64;
+                    eprintln!("LIMS slow step {:.3} s ({:.1} Mcyc own, {} stops): t {} tau {} r {:?} kappa {:?} jumps {} -> {} n {} explicit {} split {} blocks {:?}", dt, cyc / 1e6, stops.len(), start.0, self.tau, start.1, start.2, start.3, state.jumps, state.psi.len(), ctx.explicit, ctx.model.split().split, ctx.blocks);
                 }
                 r
             }
@@ -84,6 +87,10 @@ impl Step {
     }
 
     pub(crate) fn attempt_kernel(&self, ctx: &Context, state: &mut State, brownian: &mut Brownian, stops: &[f64]) -> Result<Stepped, StepError> {
+        if ctx.explicit {
+            // LIMIT_S part 2 (`LIMF_X=1`): the explicit models' whole step
+            return self.attempt_kernel_explicit(ctx, state, brownian, stops);
+        }
         use crate::limit_f::StepIn;
         let _pstep = crate::prof::section(crate::prof::Id::Step);
         let (tau, model, hm) = (self.tau, ctx.model, ctx.hbar_over_mass);
@@ -950,6 +957,8 @@ pub(crate) fn mstep_init() {
         // LIMIT_S part 2: the lean node by piece (its terms the tables', every node's own deviation; LIMF_LEANP=0 the
         // prototype's first-node cache)
         lc::LEAN_PIECE.store(f("LIMF_LEANP", 1.0) > 0.0, Relaxed);
+        // LIMIT_S part 2: the explicit models' steps to the prototype's explicit whole step only where asked (LIMF_X=1)
+        KERNEL_EXPLICIT.store(f("LIMF_X", 0.0) > 0.0, Relaxed);
         lc::LEAN_F32.store(b("LIMF_LEANK"), Relaxed);
         lc::F64_KERNEL.store(f("LIMF_KF32", 1.0) == 0.0, Relaxed);
         lc::LEAN_JK.store(b("LIMF_JK"), Relaxed);
