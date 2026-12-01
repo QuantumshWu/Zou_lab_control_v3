@@ -348,6 +348,12 @@ pub(crate) fn m3jlin() -> bool {
     *ON.get_or_init(|| std::env::var("ZLC_M3JLIN").is_ok() && !crate::study::nojlin())
 }
 
+/// LIMIT-M3 (item 5, ZLC_M3VPAR): the six variants of a path advanced side by side (`scan_impl`'s walk).
+fn m3vpar() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ZLC_M3VPAR").is_ok())
+}
+
 /// LIMIT-M2 (item 4, ZLC_M2STREAM=<mul>): the nodes made as a stream (module text of `Stream`); None: by segments.
 fn stream_mul() -> Option<f64> {
     static S: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
@@ -1239,6 +1245,57 @@ fn scan_impl(cand: bool, paths: &Paths, path: &Path, model: &Model, k: usize, ca
                 let ws = walkers.as_mut().expect("started");
                 if lean && !vx.contains_key(&ws[V].at) {
                     vx.insert(ws[V].at, (ws[V].x.clone(), ws[V].round));
+                }
+                // LIMIT-M3 (item 5, ZLC_M3VPAR): the variants walk side by side on the pool -- each variant's advance
+                // along the path is its own serial chain; one after another they made the path's serial part (tilt2:
+                // 3.7 ms a node of 16.8), so few paths left could not fill the cores. Not where A, N, V_F copy V's
+                // states (lean) or the arrivals are read one by one.
+                if m3vpar() && !lean && !old_read {
+                    let rs_m = std::sync::Mutex::new(&mut rs);
+                    let held_r = &held;
+                    let mut outs: Vec<Result<Vec<Arr>, String>> = (0..VARIANTS).map(|_| Ok(Vec::new())).collect();
+                    rayon::scope(|sc| {
+                        for (v, (w, o)) in ws.iter_mut().zip(outs.iter_mut()).enumerate() {
+                            let rs_m = &rs_m;
+                            sc.spawn(move |_| {
+                                let mut arrs = Vec::new();
+                                let r = (|| -> Result<(), String> {
+                                    loop {
+                                        if w.done {
+                                            break;
+                                        }
+                                        let next = w.at + stride(v);
+                                        if next > last {
+                                            w.done = true;
+                                            break;
+                                        }
+                                        if next >= made {
+                                            break;
+                                        }
+                                        let (x, r) = if (cand || m3jlin()) && v == V && !crate::study::nojlin() && next == w.at + 1 {
+                                            let mut g = rs_m.lock().unwrap();
+                                            advance_mapped(&held_r[&w.at], &held_r[&next], &w.x, lag, substeps(v, base), &mut g)?
+                                        } else {
+                                            advance(&held_r[&w.at], &held_r[&next], &w.x, order_of(v), lag, substeps(v, base), cand)?
+                                        };
+                                        let round = w.round + r;
+                                        w.prev = Some(Station { at: w.at, x: std::mem::take(&mut w.x), round: w.round });
+                                        w.at = next;
+                                        w.x = x;
+                                        w.round = round;
+                                        arrs.push(Arr { v, i: next, x: w.x.clone(), round });
+                                    }
+                                    Ok(())
+                                })();
+                                *o = r.map(|_| arrs);
+                            });
+                        }
+                    });
+                    for o in outs {
+                        pending.extend(o?);
+                    }
+                    flush(&mut out, &held, &mut pending, &mut rs, paths, path, model, k, lag, t_start, landing)?;
+                    return Ok(());
                 }
                 for v in 0..VARIANTS {
                     loop {
