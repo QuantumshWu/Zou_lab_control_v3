@@ -2,12 +2,12 @@
 
 The card (Biaozhang PXIED01GXZ, addressing firmware V2.1.x) plays, on each of its two
 outputs AWG0 (DAC1) and AWG1 (DAC2), a sum of tones.  On the card each tone has a fixed
-frequency, an initial amplitude and phase, and a sequence of up to 4096 segments (a
+frequency, an initial amplitude (played until the trigger) and phase, and a sequence of up to 4096 segments (a
 target amplitude and a phase change each, every segment a whole number of 4 ns ticks).
 
 v3 does not keep those sequences: it keeps what they are made of (SPEC §1.2) --
 
-* the tone table: each tone's frequency, initial amplitude and phase (codes), a label;
+* the tone table: each tone's frequency, idle amplitude and initial phase (codes), a label;
 * the shape library (one per card, shared by both outputs): a shape is a few samples of
   normalised amplitude (0..1) and optionally phase, one every ``sample_ns``;
 * the program: gates in order (a gate plays a shape on some tones, scaled to a peak
@@ -57,8 +57,9 @@ def trigger_words(awgs: list[int]) -> str:
     return " / ".join(AWGS[awg]["trigger_input"] for awg in awgs) + f" (or {BOTH_TRIGGER_INPUT}: both outputs)"
 
 FORMAT = "zlc.addressing.configuration"
-#: 2: the segment grid is derived from the program, no longer kept (a version 1 file is not read).
-VERSION = 2
+#: 2: the segment grid is derived from the program, no longer kept; 3: a tone's "amplitude" is "idle" (an older file
+#: is not read).
+VERSION = 3
 
 
 def integer(value: object, what: str) -> int:
@@ -87,8 +88,9 @@ class Tone:
 
     index: int
     frequency_hz: int = 0
-    #: Amplitude before the trigger (and all the time when no gate plays it), code.
-    amplitude: int = 0
+    #: Idle: the amplitude the tone plays before the trigger (and all the time when no gate plays it), code -- the
+    #: DLL's ssb_param_set amp.  0 by default: a tone is dark until its gates play it; a value lights it continuously.
+    idle: int = 0
     #: Initial phase, the card's raw code (full scale not documented by the vendor).
     phase: int = 0
     #: What the operator calls it (an atom, a site): v3's own, never sent to the card.
@@ -295,7 +297,7 @@ def shape_from_samples(name: object, amplitude: Iterable[object], sample_ns: obj
 
 # --------------------------------------------------------------- persistence
 def _tone_json(tone: Tone) -> dict[str, Any]:
-    item: dict[str, Any] = {"index": tone.index, "frequency_hz": tone.frequency_hz, "amplitude": tone.amplitude, "phase": tone.phase}
+    item: dict[str, Any] = {"index": tone.index, "frequency_hz": tone.frequency_hz, "idle": tone.idle, "phase": tone.phase}
     if tone.label:
         item["label"] = tone.label
     return item
@@ -356,9 +358,9 @@ def config_from_json(document: object) -> CardConfig:
         for row in item.get("tones", []):
             if not isinstance(row, dict):
                 raise ValueError(f"AWG{number} has a tone that is not an object")
-            _known(row, ("index", "frequency_hz", "amplitude", "phase", "label"), f"AWG{number} tone")
+            _known(row, ("index", "frequency_hz", "idle", "phase", "label"), f"AWG{number} tone")
             tones.append(Tone(integer(row["index"], "index"), integer(row["frequency_hz"], "frequency_hz"),
-                              integer(row["amplitude"], "amplitude"), integer(row["phase"], "phase"), str(row.get("label", ""))))
+                              integer(row["idle"], "idle"), integer(row["phase"], "phase"), str(row.get("label", ""))))
         layout_items = item.get("csv_layout", {})
         if not isinstance(layout_items, dict):
             raise ValueError("csv_layout must be an object")

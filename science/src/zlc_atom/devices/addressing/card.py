@@ -62,6 +62,8 @@ AMP_MODE_GAIN, A_SHIFT = 0, 0
 
 #: What only the hardware can say: shown in the editor and the device's documentation until confirmed.
 HARDWARE_CHECKS = (
+    "That a tone whose idle (ssb_param_set amp) is 0 plays its sequence at each segment's amplitude after the trigger: "
+    "the gain/switch mode setParams selects is said to be inert on the addressing card (vendor manual), so it is to confirm.",
     "How the card takes a segment's phase value: v3 sends each segment's change from the segment before "
     "(the vendor's words 'phase change', taken literally; compile.card_phase_changes), not the phase itself.",
     "That awg_sequency_num_set(N - 1) plays N segments: the DLL description calls its value the number of "
@@ -268,7 +270,7 @@ class AddressingCard:
         tones = {tone.index: tone for tone in awg.tones}
         for channel in range(self.channels):
             tone = tones.get(channel)
-            self._call("ssb_param_set", number, channel, *((tone.frequency_hz, tone.amplitude, tone.phase) if tone else (0, 0, 0)))
+            self._call("ssb_param_set", number, channel, *((tone.frequency_hz, tone.idle, tone.phase) if tone else (0, 0, 0)))
         self._call("ssb_param_init", number)
         self._call("ssb_run", number)
         for channel in range(self.channels):

@@ -135,10 +135,18 @@ def format_csv(rows: tuple[VendorRow, ...], layout: CsvLayout) -> bytes:
     return ((_BOM if layout.bom else "") + text).encode("utf-8")
 
 
-def import_table(data: bytes, awg: int, file_name: str, segment_ns: int) -> tuple[AwgConfig, tuple[Shape, ...], dict[int, str]]:
+#: Said once when a table's 幅度 column holds a non-zero level that was not taken as idle.
+IDLE_NOT_LOADED = ("the file's 幅度 column (pre-trigger level) was not loaded: idle is 0 for every tone; set Idle (before "
+                   "trigger) by hand to light a tone continuously")
+
+
+def import_table(data: bytes, awg: int, file_name: str,
+                 segment_ns: int) -> tuple[AwgConfig, tuple[Shape, ...], dict[int, str], bool]:
     """A vendor table as one output's configuration: its tones, the shapes it brings, one gate each at t = 0.
 
-    Also answers what was not taken from a row as written (tone -> why).
+    Also answers what was not taken from a row as written (tone -> why), and whether the table's 幅度 column (the
+    level a tone plays before the trigger) held a non-zero value: it is never taken as idle, so every tone is dark
+    until its gates play it (a lit tone is set by hand).
     """
 
     if segment_ns <= 0 or segment_ns % TICK_NS:
@@ -175,21 +183,22 @@ def import_table(data: bytes, awg: int, file_name: str, segment_ns: int) -> tupl
         shapes.append(shape_from_samples(name, (value / peak if peak else 0.0 for value in row.amplitudes), segment_ns,
                                          phases if any(phases) else None, file_name))
         program.append(Gate((row.index,), name, peak, 0, 0, bool(program)))
-    tones = tuple(Tone(row.index, row.frequency_hz, row.amplitude, row.phase) for row in rows)
-    return AwgConfig(awg, tones, tuple(program), file_name, layout), tuple(shapes), notes
+    tones = tuple(Tone(row.index, row.frequency_hz, 0, row.phase) for row in rows)
+    return (AwgConfig(awg, tones, tuple(program), file_name, layout), tuple(shapes), notes,
+            any(row.amplitude for row in rows))
 
 
 def export_table(compiled: CompiledAwg, layout: CsvLayout) -> bytes:
-    """The compiled output as the vendor's table (重排使能 = whether the tone has a sequence)."""
+    """The compiled output as the vendor's table (重排使能 = whether the tone has a sequence, 幅度 = its idle)."""
 
     if not compiled.ok:
         raise ValueError("not exported: " + "; ".join(compiled.issues))
     rows = []
     for tone in compiled.tones:
         amplitudes, phases = compiled.sequences.get(tone.index, ((), ()))
-        rows.append(VendorRow(1 if amplitudes else 0, tone.index, tone.frequency_hz, tone.amplitude, tone.phase,
+        rows.append(VendorRow(1 if amplitudes else 0, tone.index, tone.frequency_hz, tone.idle, tone.phase,
                               tuple(range(len(amplitudes))), amplitudes, phases))
     return format_csv(tuple(rows), layout)
 
 
-__all__ = ["VendorRow", "export_table", "format_csv", "import_table", "parse_csv"]
+__all__ = ["IDLE_NOT_LOADED", "VendorRow", "export_table", "format_csv", "import_table", "parse_csv"]

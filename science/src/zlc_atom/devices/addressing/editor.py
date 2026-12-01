@@ -28,7 +28,7 @@ from .compile import CompiledAwg
 from .config import (AMPLITUDE_LIMIT, AWGS, INT32_MAX, INT32_MIN, SEGMENT_LIMIT, TICK_NS,
                      AwgConfig, CardConfig, Gate, Repeat, Shape, Tone, awg_index, integer, program_from_json, program_json,
                      shape_from_samples, trigger_words)
-from .vendor_csv import export_table, import_table
+from .vendor_csv import IDLE_NOT_LOADED, export_table, import_table
 
 if TYPE_CHECKING:
     from .card import AddressingCard
@@ -41,7 +41,7 @@ _FILES = {
     "export_csv": (True, "hardware_config.csv", "Vendor table (*.csv)", "Export vendor table"),
     "import_shape": (False, "", "Shape samples (*.csv *.txt)", "Import shape"),
 }
-_TONE_NAMES = ("index", "frequency_hz", "amplitude", "phase", "label", "remove")
+_TONE_NAMES = ("index", "frequency_hz", "idle", "phase", "label", "remove")
 _NUMBER = re.compile(r"[-+]?(\d+(\.\d*)?|\.\d+)([eE][-+]?\d+)?")
 
 
@@ -144,7 +144,7 @@ class AddressingEditor:
         notes = self._notes[awg.awg]
         return {
             "awg": awg.awg, "label": meta["label"], "trigger_input": trigger_words([awg.awg]),
-            "tones": [{"index": tone.index, "frequency_hz": tone.frequency_hz, "amplitude": tone.amplitude, "phase": tone.phase,
+            "tones": [{"index": tone.index, "frequency_hz": tone.frequency_hz, "idle": tone.idle, "phase": tone.phase,
                        "label": tone.label, "note": notes.get(tone.index)} for tone in awg.tones],
             "program": program_json(awg.program), "compiled": compiled.summary(), "lanes": compiled.lanes(),
             "amplitude_limit": AMPLITUDE_LIMIT, "armed": self.card.armed[awg.awg], "safe": self.card.safe,
@@ -248,9 +248,9 @@ class AddressingEditor:
                 continue
             self._check_index(index)
             values = []
-            for name, low, high in (("frequency_hz", 0, INT32_MAX), ("amplitude", 0, AMPLITUDE_LIMIT), ("phase", INT32_MIN, INT32_MAX)):
+            for name, low, high in (("frequency_hz", 0, INT32_MAX), ("idle", 0, AMPLITUDE_LIMIT), ("phase", INT32_MIN, INT32_MAX)):
                 if row.get(name) is None:
-                    raise ValueError(f"tone {index}: a tone row is whole (index, frequency_hz, amplitude, phase, label): "
+                    raise ValueError(f"tone {index}: a tone row is whole (index, frequency_hz, idle, phase, label): "
                                      f"{name} is missing")
                 value = integer(row[name], name)
                 if not low <= value <= high:
@@ -364,7 +364,7 @@ class AddressingEditor:
     # ---------------------------------------------------------------- files
     def import_csv(self, awg: int, path: str, segment_ns: int) -> None:
         source = Path(path)
-        config, shapes, notes = import_table(source.read_bytes(), awg, source.name, integer(segment_ns, "segment_ns"))
+        config, shapes, notes, idle_dropped = import_table(source.read_bytes(), awg, source.name, integer(segment_ns, "segment_ns"))
         named, reused, renamed = {}, 0, []
         for shape in shapes:
             named[shape.name], done = self._adopt(shape)
@@ -384,7 +384,9 @@ class AddressingEditor:
             said.append(f"{len(renamed)} differ from shapes of the same names, which are kept: {', '.join(renamed)}")
         if notes:
             said.append(f"{len(notes)} rows not taken as written (see their notes)")
-        self._say("; ".join(said) + "; card unchanged", "warning" if notes or renamed else "idle")
+        if idle_dropped:
+            said.append(IDLE_NOT_LOADED)
+        self._say("; ".join(said) + "; card unchanged", "warning" if notes or renamed or idle_dropped else "idle")
 
     def export_csv(self, awg: int, path: str) -> None:
         config = self.draft.awg(awg)
@@ -494,7 +496,8 @@ _AWG = AuthoringField("awg", "int", "Output", required=True, minimum=0, maximum=
 _PATH = AuthoringField("path", "str", "File", required=True, description="a workspace-relative or absolute path on the operator's computer")
 _TONE = (_int("index", "Tone", required=True, description="the tone number (vendor 通道号)"),
          _int("frequency_hz", "Frequency (Hz)", description="required unless remove"),
-         _int("amplitude", "Initial amplitude", description="code, 1/32767 of 1 Vpp; required unless remove"),
+         _int("idle", "Idle (before trigger)", description="the amplitude played before the trigger, and all the time by a "
+              "tone no gate plays; code, 1/32767 of 1 Vpp; 0 keeps the tone dark; required unless remove"),
          _int("phase", "Initial phase code", description="raw code; full scale not documented; required unless remove"),
          AuthoringField("label", "str", "Label", description="what the operator calls this tone (an atom, a site)"),
          AuthoringField("remove", "bool", "Remove", description="take this tone out of the table"))
@@ -517,7 +520,7 @@ EDITOR_COMMANDS = (
     Command("editor_export_csv", "Write one output's compiled program as a vendor CSV table the vendor program reads (a table "
             "imported and not changed is written back byte for byte).", _awg_command("export_csv"), (_AWG, _PATH),
             file=FileParam("path", "write")),
-    Command("editor_set_tones", "Put these whole tone rows {index, frequency_hz, amplitude, phase, label} in one output's "
+    Command("editor_set_tones", "Put these whole tone rows {index, frequency_hz, idle, phase, label} in one output's "
             "table (a row replaces its tone or adds it; remove: true takes one out).", _awg_command("set_tones"),
             (_AWG, AuthoringField("tones", "rows", "Tones", columns=_TONE))),
     Command("editor_fill_frequencies", "Set tones first..first+count-1 to start_hz + k x spacing_hz (missing tones are added).",
