@@ -430,6 +430,24 @@ fn decided_by_nodes_any(errors: &[ModelErrors], looks: &[Look], reads: &[Read], 
     judge(errors, &less, targets) != verdict
 }
 
+/// LIMIT-M5 (ZLC_M5FLOW): the halvings that settle a verdict a node error decides -- the least k at which the verdict
+/// with every asymptotic node error shrunk to 4^-k of itself (the registered order check's own premise, |a-b|/3: the
+/// error goes as h^2) is the verdict with the node errors gone; a non-asymptotic one is not shrunk (no prediction). None
+/// reaches it within `most`: one (the step the reading supports).
+fn halvings_to_settle(errors: &[ModelErrors], looks: &[Look], reads: &[Read], most: usize) -> usize {
+    let targets: Vec<f64> = looks.iter().map(|l| l.target).collect();
+    let gone: Vec<Read> = looks.iter().zip(reads).map(|(l, r)| Read { x: r.x - l.nodes, ..*r }).collect();
+    let gone = judge(errors, &gone, &targets);
+    for k in 1..=most {
+        let f = 1.0 - 0.25f64.powi(k as i32);
+        let at: Vec<Read> = looks.iter().zip(reads).map(|(l, r)| if l.asymptotic { Read { x: r.x - l.nodes * f, ..*r } } else { *r }).collect();
+        if judge(errors, &at, &targets) == gone {
+            return k;
+        }
+    }
+    1
+}
+
 /// The looks' reads and targets.
 fn reads_of(looks: &[Look], with: Option<&[f64]>) -> (Vec<Read>, Vec<f64>) {
     let reads = looks
@@ -612,6 +630,12 @@ pub fn select(
     let anchor = if memory.is_finite() { memory } else { 0.0 };
     let mut n = std::env::var("ZLC_PATHS_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(WALKS);
     let mut halvings = 0;
+    // LIMIT-M5 (ZLC_M5FLOW): the work walked so far at this spacing and order (every round's reference, G and
+    // candidates' walks since the walks were last let go) and the second order's would-be count on those nodes: the one
+    // base every way out is priced on (halving walks it all again at h/2^k, the order at the same h with the second
+    // order, a doubling only the new paths -- what the walks kept make true).
+    let m5 = crate::study::m5flow();
+    let (mut at_h, mut at_would) = (0.0f64, 0.0f64);
     let mut spacing: Option<(f64, usize)> = None;
     // The reference's and G's walks kept from round to round while the node spacing stands (spec §6: L grown by a
     // candidate's τ_mem, more paths), and the walk of a candidate whose τ_mem grew L: what was walked is not walked
@@ -738,6 +762,7 @@ pub fn select(
         let (ref_before, g_before) = match kept.take() {
             Some((at, r, g)) if at == paths.spacing => (Some(r), Some(g)),
             _ => {
+                (at_h, at_would) = (0.0, 0.0);
                 kept_candidates.clear();
                 (None, None)
             }
@@ -1152,6 +1177,9 @@ pub fn select(
             let mut nodes_decide = false;
             // LIMIT-Y4 (ZLC_Y4=halve): per candidate whose verdict a node error decides, its states and W's lower end.
             let mut node_decided: Vec<(usize, f64)> = Vec::new();
+            // LIMIT-M5: per node-decided candidate, the halvings that settle its verdict (`halvings_to_settle`).
+            let mut node_k: Vec<usize> = Vec::new();
+            let most_halvings = (1..=12).take_while(|j| 0.5f64.powi(*j) * paths.spacing > motion_core::units::rounding(1) * run_length).count();
             let mut prices: Vec<(usize, f64, f64)> = Vec::new();
             // The order: G (walked with the reference), then the last round's choice -- by the evidence the one most
             // likely complete at the least W --, then the chain's order.
@@ -1424,6 +1452,7 @@ pub fn select(
                     // W's lower end as the verdict would stand with its node errors gone (what halving is for).
                     let less: Vec<Look> = a.looks.iter().map(|l| Look { read: Read { x: l.read.x - l.nodes, ..l.read }, ..*l }).collect();
                     node_decided.push((c.p.states.len(), work_of(&spreads, &less, &a.errs, p_c * run_length, true) + if own { 0.0 } else { overhead(p_c, run_length, scouts) }));
+                    node_k.push(if m5 { halvings_to_settle(&a.errs, &a.looks, &a.reads, most_halvings) } else { 1 });
                 }
                 let w_c = work_of(&spreads, &a.looks, &a.errs, p_c * run_length, false) + if own { 0.0 } else { overhead(p_c, run_length, scouts) };
                 eprintln!("TOTAL candidate {} states judged {:?}; walk {:.4e}; W {:.4e}", c.p.states.len(), a.verdict, a.path_work, w_c);
@@ -1443,6 +1472,10 @@ pub fn select(
                 eprintln!("EXIT after the pricing");
                 std::process::exit(0);
             }
+            if m5 {
+                at_h += judged_work + g_work;
+                at_would += crate::selk::kernel::ord2_would_take() * motion_core::COMPLEX;
+            }
             if let Some(m) = longer.get() {
                 memory = m;
                 length = length_of(memory, run_length);
@@ -1455,15 +1488,17 @@ pub fn select(
             // booked.
             let nodes_decide = if crate::study::y4("halve") {
                 let w_best = best.as_ref().map_or(w_ref, |b| b.2);
-                let cost = 2.0 * (judged_work + g_work);
                 let most = node_decided.iter().map(|x| w_best - x.1).fold(f64::NEG_INFINITY, f64::max);
+                // LIMIT-M5: the halvings the most-saving candidate's verdict needs, priced on all walked at h.
+                let k_halve = if m5 { node_decided.iter().zip(&node_k).filter(|(x, _)| w_best - x.1 == most).map(|(_, k)| *k).next().unwrap_or(1) } else { 1 };
+                let cost = if m5 { 2f64.powi(k_halve as i32) * at_h } else { 2.0 * (judged_work + g_work) };
                 let halve = !node_decided.is_empty() && most > cost;
                 // LIMIT-M3 (decision 2, U3 to the scheme's order): the second order a second way out where the orders
                 // are solved on a first-order cell -- the round again at h with it, its work this round's walks plus
                 // the second order's would-be count on their nodes; the cheaper of the two that saves more than it costs.
-                let would = crate::selk::kernel::ord2_would_take() * motion_core::COMPLEX;
+                let would = if m5 { at_would } else { crate::selk::kernel::ord2_would_take() * motion_core::COMPLEX };
                 if crate::study::m3order() && !node_decided.is_empty() && !crate::study::noorders() && !crate::selk::scanp::ord2() {
-                    let cost2 = judged_work + g_work + would;
+                    let cost2 = if m5 { at_h + would } else { judged_work + g_work + would };
                     let up = most > cost2 && (!halve || cost2 < cost);
                     motion_core::trace::line("select", || format!("order: verdicts a node error decides {:?}; halving's work {cost:.4e}, the second order's {cost2:.4e} (would-be {would:.4e}), the most they save {most:.4e}: {}", node_decided.iter().map(|x| x.0).collect::<Vec<_>>(), if up { "second order" } else if halve { "halved" } else { "kept, booked" }));
                     if up {
@@ -1475,6 +1510,10 @@ pub fn select(
                     }
                 }
                 eprintln!("Y4 halving: verdicts a node error decides {:?}; halving's work {:.4e} against the most it saves {:.4e} (W chosen {:.4e}): {}", node_decided.iter().map(|x| x.0).collect::<Vec<_>>(), cost, most, w_best, if halve { "halved" } else { "kept, booked" });
+                if m5 && halve {
+                    motion_core::trace::line("select", || format!("M5 halvings at once: {k_halve} (the walked work at h {at_h:.4e}; per candidate {:?})", node_decided.iter().map(|x| x.0).zip(node_k.iter().copied()).collect::<Vec<_>>()));
+                    halvings += k_halve as i32 - 1;
+                }
                 halve
             } else {
                 nodes_decide
@@ -1497,7 +1536,9 @@ pub fn select(
                 // LIMIT-Y4 (ZLC_Y4=same): the verdict's own reads, the same quantile and the same e_path.
                 let (reads, targets) = if crate::study::y4("same") { (a.reads.clone(), a.looks.iter().map(|l| l.target).collect()) } else { reads_of(&a.looks, Some(&e_path_of(&a.errs, &a.looks))) };
                 // The round is walked again on every path, the old ones too (the walks are not kept across a doubling).
-                let extra = |n_pass: f64| per_path * n_pass.max(n as f64) + (n_pass.ceil() as usize).saturating_sub(have) as f64 * per_us_t;
+                // LIMIT-M5: the walks are kept across a doubling (the same spacing): only the new paths are walked, at the
+                // work a path has taken at h so far (every model walked on it).
+                let extra = |n_pass: f64| (if m5 { at_h / n as f64 * (n_pass.ceil() - n as f64).max(0.0) } else { per_path * n_pass.max(n as f64) }) + (n_pass.ceil() as usize).saturating_sub(have) as f64 * per_us_t;
                 let low = if crate::study::m4near() { work_near(&spreads, &a.looks, &reads, &a.errs, p_c * run_length) } else { work_of(&spreads, &a.looks, &a.errs, p_c * run_length, true) } + overhead(p_c, run_length, scouts);
                 let saving = (w_best - low).max(0.0);
                 let np = paths_for_family(n, &reads, &targets);
@@ -1994,7 +2035,21 @@ fn probe_spacing(scouted: &Scouted, reference: &Model, pilot: &Model, walks: &dy
     if crate::study::m4probewin() {
         motion_core::trace::line("select", || format!("probe windows {}", pw.iter().map(|w| format!("[{:.2}, {:.2}]", w.0, w.1)).collect::<Vec<_>>().join(" ")));
     }
-    let probe = crate::paths::Paths { set: crate::paths::PathSet { paths: vec![one] }, spacing: paths.spacing, length: span, windows: pw, window_ids: pids, run: paths.run, late: None, substeps: 1, step: paths.step, memory: 0.0 };
+    // LIMIT-M5 (ZLC_M5FLOW): the probe on every start path (the longest first: its slow set is the probe's), each from
+    // its replay at 0 to its reach or the span -- the verdict's reading is their mean (U1), not one path's.
+    let mut set = vec![one];
+    if crate::study::m5flow() {
+        for p in paths.set.paths.iter().filter(|p| !p.late && p.walk != longest.walk) {
+            let to = reach(p).min(span);
+            if to > 0.0 {
+                if let Some(q) = strata::stretch(&scouted.runs, pilot, walks, p.walk, 0.0, to)? {
+                    set.push(q);
+                }
+            }
+        }
+        motion_core::trace::line("select", || format!("probe on {} start paths (their mean, the verdict's reading)", set.len()));
+    }
+    let probe = crate::paths::Paths { set: crate::paths::PathSet { paths: set }, spacing: paths.spacing, length: span, windows: pw, window_ids: pids, run: paths.run, late: None, substeps: 1, step: paths.step, memory: 0.0 };
     let mut h = step;
     while 2.0 * h * 8.0 <= span {
         h *= 2.0;

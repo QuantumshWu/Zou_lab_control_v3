@@ -120,12 +120,24 @@ pub(crate) fn end(tag: &str) {
     }
 }
 
+/// LIMIT-M5 (ZLC_M5FLOW): the selection's flow as the one structure LIMIT_M5_select_flow.md §1 derives from U1-U3 -- the
+/// decisions' switches of M3/M4 on as parts of it (the run's end from the reference, `M3LATE`; a pending look's paths
+/// to decide it, `M3DECIDE`, on the saving's supposition, `M4NEAR`; the solve
+/// errors booked where they enter, `M4SOLVEERR`; the order a way out, `M3ORDER`, `M4PORDER`; the probe on the
+/// verdict's windows, `M4PROBEWIN`; Y7's `nodegap`), and its own: the probe reads the verdict's reading (every start
+/// path, their mean), the three ways out priced on the work walked at the spacing, the halvings a deciding node error
+/// needs taken at once where it is asymptotic. Off: bit for bit as before. `M4NEED` (W in the product's terms) stays its
+/// own switch: with c unknown it makes a complete candidate's W infinite (LIMIT_M5 §3.1), a decision for the user.
+pub(crate) fn m5flow() -> bool {
+    static C: OnceLock<bool> = OnceLock::new();
+    flag("ZLC_M5FLOW", &C)
+}
 /// LIMIT-Y7 research (brought by LIMIT-M5): ZLC_Y7 options, comma-separated -- here `nodegap` alone: P grows only where a
 /// larger cut separates the unseparated node, else that node alone takes the whole sector (`Site::make`, `settle`).
 pub(crate) fn y7(o: &str) -> bool {
     static S: OnceLock<String> = OnceLock::new();
     let s = S.get_or_init(|| std::env::var("ZLC_Y7").unwrap_or_default());
-    s.split(',').any(|x| x == o)
+    s.split(',').any(|x| x == o) || (o == "nodegap" && m5flow())
 }
 
 fn flag(name: &str, cell: &'static OnceLock<bool>) -> bool {
@@ -164,19 +176,19 @@ pub(crate) fn kano2() -> bool {
 /// its near end (`Read::least` at the W's quantile, the W low the saving takes): the paths that bring it within there.
 pub(crate) fn m4near() -> bool {
     static C: OnceLock<bool> = OnceLock::new();
-    flag("ZLC_M4NEAR", &C)
+    flag("ZLC_M4NEAR", &C) || m5flow()
 }
 /// LIMIT-M4 (ZLC_M4PROBEWIN): the probe reads the verdict's windows on its span (the start segment's grid) and books a
 /// window its 2h variant holds no read of as the verdict does (whole, `Y4=edge`), not one window over the span.
 pub(crate) fn m4probewin() -> bool {
     static C: OnceLock<bool> = OnceLock::new();
-    flag("ZLC_M4PROBEWIN", &C)
+    flag("ZLC_M4PROBEWIN", &C) || m5flow()
 }
 /// LIMIT-M4 (item 2, ZLC_M4PORDER): the probe sets the cell's order with the spacing -- where a level would halve on
 /// a first-order cell, the second order at the same h where it costs less than halving and passes (`probe_spacing`).
 pub(crate) fn m4porder() -> bool {
     static C: OnceLock<bool> = OnceLock::new();
-    flag("ZLC_M4PORDER", &C)
+    flag("ZLC_M4PORDER", &C) || m5flow()
 }
 /// LIMIT-M4 (item 3, ZLC_M4NEED): the selection's W with the product's N -- the A it books with its e_path, the
 /// quantile the product's interval reads (`work_of`, `need::Spreads::need_product`).
@@ -188,15 +200,15 @@ pub(crate) fn m4need() -> bool {
 /// reading (`paths::site::slow`).
 pub(crate) fn m4solveerr() -> bool {
     static C: OnceLock<bool> = OnceLock::new();
-    flag("ZLC_M4SOLVEERR", &C)
+    flag("ZLC_M4SOLVEERR", &C) || m5flow()
 }
 pub(crate) fn m3decide() -> bool {
     static C: OnceLock<bool> = OnceLock::new();
-    flag("ZLC_M3DECIDE", &C)
+    flag("ZLC_M3DECIDE", &C) || m5flow()
 }
 pub(crate) fn m3order() -> bool {
     static C: OnceLock<bool> = OnceLock::new();
-    flag("ZLC_M3ORDER", &C)
+    flag("ZLC_M3ORDER", &C) || m5flow()
 }
 /// LIMIT-M3 (decision 2): the selection took the second order (ZLC_M3ORDER): the prototype's cells to the second
 /// order (`selk::scanp::ord2`), the product's with Λ̃₂ and ½δ²Ẍ (no KANO2).

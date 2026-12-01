@@ -373,5 +373,5 @@ pub(crate) fn refine(paths: &Paths, runs: &[(Trajectory, Outcome)], walks: &dyn 
 /// alone.
 pub(crate) fn m3late() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("ZLC_M3LATE").is_ok())
+    *ON.get_or_init(|| std::env::var("ZLC_M3LATE").is_ok() || crate::study::m5flow())
 }

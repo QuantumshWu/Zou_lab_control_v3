@@ -301,6 +301,9 @@ pub(crate) fn probe_cut(path: &Path, reference: &Model) -> Result<(usize, Work),
 /// the slow set holds is P2's on the walks proper (the prototype's `spacing`, impl-s select.rs l.763–764). Work: the
 /// two models' walks, counted.
 pub(crate) fn probe(paths: &Paths, reference: &Model, pilot: &Model, k: usize) -> Result<(ProbeErrors, Work), String> {
+    if crate::study::m5flow() && paths.set.paths.len() > 1 {
+        return probe_mean(paths, reference, pilot, k);
+    }
     let path = paths.set.paths.first().ok_or("a probe without its path")?;
     crate::selk::dump_paths(paths, "probe");
     let ((r, w1), (c, w2)) = if std::env::var("ZLC_YJOIN").is_ok() {
@@ -375,6 +378,132 @@ pub(crate) fn probe(paths: &Paths, reference: &Model, pilot: &Model, k: usize) -
         }
     }
     Ok((e, w1 + w2))
+}
+
+/// LIMIT-M5 (ZLC_M5FLOW): the probe on every start path, read as the verdict reads -- per window and variant the mean
+/// over the paths of the model's difference (the verdict's reading is the paths' mean, U1), its node error the two-pass
+/// difference of those means (h, 2h; 4h for the order), its sub-steps' likewise; a window or variant is read over the
+/// paths that hold the variant's h read, and taken only where every one of them holds this variant too (else not read,
+/// booked as `probe` books a missing 2h variant). The paths walked one after another, each on the whole pool (`run_fixed`),
+/// summed in their order: the same numbers on any thread count.
+fn probe_mean(paths: &Paths, reference: &Model, pilot: &Model, k: usize) -> Result<(ProbeErrors, Work), String> {
+    crate::selk::dump_paths(paths, "probe");
+    let mut work = Work::default();
+    let mut pairs: Vec<(PathModel, PathModel)> = Vec::with_capacity(paths.set.paths.len());
+    for path in &paths.set.paths {
+        if path.nodes.is_empty() {
+            continue;
+        }
+        let ((r, w1), (c, w2)) = if std::env::var("ZLC_YJOIN").is_ok() {
+            let (a, b) = rayon::join(|| run_fixed(paths, path, reference, true, k), || run_fixed(paths, path, pilot, false, k));
+            (a?, b?)
+        } else {
+            (run_fixed(paths, path, reference, true, k)?, run_fixed(paths, path, pilot, false, k)?)
+        };
+        work += w1 + w2;
+        pairs.push((r, c));
+    }
+    if pairs.is_empty() {
+        return Err("a probe without its paths".into());
+    }
+    let mut e = ProbeErrors::default();
+    let order = |a: f64, b: f64, c: f64| crate::study::node_error(a, b, c).0;
+    let rows = |cm: &PathModel, wi: usize, x: usize| -> Option<Vec<f64>> {
+        match x {
+            0 => cm.rows[wi].as_ref().map(|z| z[2].clone()),
+            1 => cm.rows_2h[wi].clone(),
+            2 => cm.rows_4h[wi].clone(),
+            _ => cm.rows_sub[wi].clone(),
+        }
+    };
+    let motion = |cm: &PathModel, wi: usize, x: usize| cm.motion[x].get(wi).copied().flatten();
+    for wi in 0..paths.windows.len() {
+        // The paths that read this window at h on both models.
+        let held: Vec<&(PathModel, PathModel)> = pairs.iter().filter(|(r, c)| rows(r, wi, 0).is_some() && rows(c, wi, 0).is_some()).collect();
+        let diff = |x: usize| -> Option<Vec<f64>> {
+            if held.is_empty() {
+                return None;
+            }
+            let mut sum: Option<Vec<f64>> = None;
+            for (r, c) in &held {
+                let d = difference(&rows(c, wi, x)?, &rows(r, wi, x)?);
+                match sum.as_mut() {
+                    None => sum = Some(d),
+                    Some(s) => {
+                        if s.len() != d.len() {
+                            return None;
+                        }
+                        for (a, b) in s.iter_mut().zip(&d) {
+                            *a += b;
+                        }
+                    }
+                }
+            }
+            let n = held.len() as f64;
+            sum.map(|v| v.into_iter().map(|x| x / n).collect())
+        };
+        if crate::study::m4probewin() && crate::study::y4("edge") && diff(1).is_none() {
+            if let Some(a) = diff(0) {
+                let whole = a.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+                e.diff[0] = e.diff[0].max(whole);
+                e.nodes[0] = e.nodes[0].max(whole);
+            }
+        }
+        if let (Some(a), Some(b)) = (diff(0), diff(1)) {
+            e.diff[0] = e.diff[0].max(a.iter().fold(0.0f64, |m, x| m.max(x.abs())));
+            let nodes = match diff(2) {
+                Some(c4) => a.iter().zip(&b).zip(&c4).map(|((x, y), z)| order(*x, *y, *z)).fold(0.0, f64::max),
+                None => row_gap(&a, &b),
+            };
+            e.nodes[0] = e.nodes[0].max(nodes);
+            if let Some(f) = diff(3) {
+                e.steps[0] = e.steps[0].max(a.iter().zip(&f).map(|(x, y)| richardson(x - y, 2.0, 2.0).abs()).fold(0.0, f64::max));
+            }
+        }
+        // The rate and force: the paths' means likewise, relative to the reference's mean scale.
+        let mheld: Vec<&(PathModel, PathModel)> = pairs.iter().filter(|(r, c)| motion(r, wi, 0).is_some() && motion(c, wi, 0).is_some()).collect();
+        if mheld.is_empty() {
+            continue;
+        }
+        let n = mheld.len() as f64;
+        let mut rv = [0.0f64; 4];
+        for (r, _) in &mheld {
+            let v = motion(r, wi, 0).expect("held");
+            for i in 0..4 {
+                rv[i] += v[i] / n;
+            }
+        }
+        let d = |x: usize| -> Option<[f64; 4]> {
+            let mut s = [0.0f64; 4];
+            for (r, c) in &mheld {
+                let (cx, rx) = (motion(c, wi, x)?, motion(r, wi, x)?);
+                for i in 0..4 {
+                    s[i] += (cx[i] - rx[i]) / n;
+                }
+            }
+            Some(s)
+        };
+        let force_scale = rv[1..].iter().fold(0.0f64, |m, x| m.max(x.abs()));
+        let scale = [rv[0].abs(), force_scale, force_scale, force_scale];
+        let Some(a) = d(0) else { continue };
+        for i in 0..4 {
+            if !(scale[i] > 0.0) {
+                continue;
+            }
+            e.diff[1] = e.diff[1].max(a[i].abs() / scale[i]);
+            if let Some(b) = d(1) {
+                let nodes = match d(2) {
+                    Some(c4) => order(a[i], b[i], c4[i]),
+                    None => (a[i] - b[i]).abs(),
+                };
+                e.nodes[1] = e.nodes[1].max(nodes / scale[i]);
+            }
+            if let Some(f) = d(3) {
+                e.steps[1] = e.steps[1].max(richardson(a[i] - f[i], 2.0, 2.0).abs() / scale[i]);
+            }
+        }
+    }
+    Ok((e, work))
 }
 
 /// LIMIT-G round 5 research: X¹'s two-level estimate at the probe -- the pilot-against-reference rate and force walked
@@ -666,6 +795,14 @@ fn settle(paths: &Paths, path: &Path, model: &Model, reference: bool, landing: &
         }
     };
     let mut next = at_of(&pw.s);
+    // LIMIT-M5 (with ZLC_Y7=nodegap): the prototype stops before a node that does not separate without asking whether a
+    // larger cut would (it cannot walk a node on the whole sector); the product's Site asks it. So where P would grow,
+    // the stretch is scanned again at the same P on the product first (`scanp::FORCE_PRODUCT`): a node no larger cut
+    // separates is walked there on the whole sector and the scan goes on; only where it stops at the same place again
+    // (a larger cut separates) does P grow, as before. Progress: the nodes checked so far.
+    let same_first = crate::study::y7("nodegap");
+    let progress = |s: &Scanned| s.checked.values().filter(|v| **v).count();
+    let mut tried_same: Option<usize> = None;
     while let Some(Some(at)) = next {
         let old_k = (pw.k, pw.whole);
         let same = same_first && !pw.whole && tried_same.is_none_or(|was| progress(&pw.s) > was);
@@ -801,14 +938,6 @@ fn extend_path(paths: &Paths, path: &Path, model: &Model, reference: bool, cuts:
     let Some(stations) = pw.s.stations.iter().cloned().collect::<Option<Vec<Station>>>() else {
         return walk_path(paths, path, model, reference, cuts, width);
     };
-    // LIMIT-M5 (with ZLC_Y7=nodegap): the prototype stops before a node that does not separate without asking whether a
-    // larger cut would (it cannot walk a node on the whole sector); the product's Site asks it. So where P would grow,
-    // the stretch is scanned again at the same P on the product first (`scanp::FORCE_PRODUCT`): a node no larger cut
-    // separates is walked there on the whole sector and the scan goes on; only where it stops at the same place again
-    // (a larger cut separates) does P grow, as before. Progress: the nodes checked so far.
-    let same_first = crate::study::y7("nodegap");
-    let progress = |s: &Scanned| s.checked.values().filter(|v| **v).count();
-    let mut tried_same: Option<usize> = None;
     let stations: [Station; VARIANTS] = stations.try_into().expect("one per variant");
     let landing = marked(paths, path);
     let (more, w) = pre_scan(path, cuts, pw.nodes)?;
