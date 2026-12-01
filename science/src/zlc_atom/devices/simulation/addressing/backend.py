@@ -7,6 +7,7 @@ the calls in order (:attr:`InMemoryPxie.calls`) and what each output would play.
 
 from __future__ import annotations
 
+import ctypes
 from typing import Sequence
 
 from zlc_atom.devices.addressing.location import PciCard
@@ -65,7 +66,8 @@ class InMemoryPxie:
         self.open.discard(card_id)
 
     def Card_ReadTemp(self, card_id: int) -> tuple[int, float]:
-        return self._answer("Card_ReadTemp", card_id), self.temperature_c
+        # The DLL answers a 32-bit float; the virtual card answers the same float, not the double it was given.
+        return self._answer("Card_ReadTemp", card_id), ctypes.c_float(self.temperature_c).value
 
     def PC_Reset(self, card_id: int) -> int:
         return self._answer("PC_Reset", card_id)

@@ -31,6 +31,7 @@ reflection only: docs/devices/BIAOZHANG_ADDRESSING.md lists each finding):
 
 from __future__ import annotations
 
+import ctypes
 import logging
 import threading
 import time
@@ -43,8 +44,10 @@ from .store import ConfigStore
 
 _LOG = logging.getLogger("zlc_atom.devices.addressing")
 
-#: Absolute zero in °C: a temperature at or below it is no reading.
-ABSOLUTE_ZERO_C = -273.15
+#: Absolute zero in °C as the DLL states it: ``Card_ReadTemp`` answers a 32-bit float, in which
+#: -273.15 is -273.1499938..., above the double -273.15 -- so the bound is taken in that float.
+#: A temperature at or below it is no reading.
+ABSOLUTE_ZERO_C = ctypes.c_float(-273.15).value
 
 #: The physical output Stop all makes safe: both outputs all off (restored only by Write to card).
 ADDRESSING_OUTPUT = "addressing"
