@@ -261,6 +261,7 @@ impl Clone for Cell {
 
 /// One sub-step frozen at its middle: λ, W, W⁻¹, R₁, R₂, κ₂(W), its length h′.
 #[derive(Debug)]
+#[derive(Clone)]
 struct Sub {
     lambda: Vec<C64>,
     w: Mat,
@@ -269,6 +270,8 @@ struct Sub {
     r2: Mat,
     kappa2: f64,
     h: f64,
+    /// LIMIT-M8: the sub-step's middle offset (its generator's), for `subs`' reuse by middle and length.
+    c: f64,
 }
 
 
@@ -530,12 +533,27 @@ impl Cell {
         let mut out = Vec::with_capacity(n);
         for step in 0..n {
             let c = a + hp * (step as f64 + 0.5);
+            // LIMIT-M8 (item 2): a sub-step of the same middle and length made already in another stretch of this cell
+            // is the same generator, the same decomposition (counted under ZLC_M8EIGT; taken under ZLC_M8SUBREUSE).
+            if m8_on() || m8subreuse() {
+                let found = self.steps.lock().expect("the cell's steps").iter().find_map(|(_, v)| v.iter().find(|x| x.c.to_bits() == c.to_bits() && x.h.to_bits() == hp.to_bits()).cloned());
+                if let Some(x) = found {
+                    M8EIG[0][2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if m8subreuse() {
+                        out.push(x);
+                        continue;
+                    }
+                }
+            }
             let mut g = self.g0.clone();
             *work += g.add_scaled(C64::real(c), &self.g1);
             *work += g.add_scaled(C64::real(0.5 * c * c), &self.g2);
             let mut gd = self.g1.clone();
             *work += gd.add_scaled(C64::real(c), &self.g2);
+            m8_dump(&g);
+            let t8 = m8_on().then(std::time::Instant::now);
             let (e, w) = eig(&g).map_err(|e| format!("a sub-step's generator does not decompose ({e:?})"))?;
+            m8_count(0, t8);
             *work += w;
             let r1 = similar(&e.left, &e.right, &gd, work);
             let r2 = similar(&e.left, &e.right, &self.g2, work);
@@ -543,7 +561,7 @@ impl Cell {
             if !finite(&r1.data) || !finite(&r2.data) || !finite(&e.values) {
                 return Err("a sub-step's Ω̃ is not finite".into());
             }
-            out.push(Sub { lambda: e.values, w: e.right, w_inv: e.left, r1, r2, kappa2: e.kappa2, h: hp });
+            out.push(Sub { lambda: e.values, w: e.right, w_inv: e.left, r1, r2, kappa2: e.kappa2, h: hp, c });
         }
         let v = Arc::new(out);
         self.steps.lock().expect("the cell's steps").push((key, v.clone()));
@@ -593,7 +611,9 @@ impl Cell {
         let made = self.frozen.get_or_init(|| {
             let _kt = motion_core::kt::enter(motion_core::kt::ADV_FROZEN);
             let mut w = Work::default();
+            let t8 = m8_on().then(std::time::Instant::now);
             let (e, wk) = eig(&self.g0).map_err(|e| format!("the cell's generator does not decompose ({e:?})"))?;
+            m8_count(1, t8);
             w += wk;
             let r1 = similar(&e.left, &e.right, &self.g1, &mut w);
             let r2 = similar(&e.left, &e.right, &self.g2, &mut w);
@@ -929,3 +949,46 @@ pub(crate) fn times(a: &[[f64; 2]; 2], b: &[[f64; 2]; 2]) -> [[f64; 2]; 2] {
 
 #[cfg(test)]
 mod tests;
+
+/// LIMIT-M8 (measurement only, ZLC_M8EIGT): the cells' decompositions counted and timed -- [0] a stretch's sub-steps,
+/// [1] the node-frozen form's -- (calls, nanoseconds, dimension summed).
+pub(crate) static M8EIG: [[std::sync::atomic::AtomicU64; 3]; 2] = [
+    [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)],
+    [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)],
+];
+pub(crate) fn m8_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ZLC_M8EIGT").is_ok())
+}
+fn m8_count(i: usize, t: Option<std::time::Instant>) {
+    if let Some(t) = t {
+        use std::sync::atomic::Ordering::Relaxed;
+        M8EIG[i][0].fetch_add(1, Relaxed);
+        M8EIG[i][1].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+    }
+}
+/// LIMIT-M8 (measurement only, ZLC_M8EIGDUMP=<file>): the first 400 sub-step generators written (n, then re, im of
+/// each element as little-endian f64), for the isolated decomposition benchmark.
+fn m8_dump(g: &Mat) {
+    static F: std::sync::OnceLock<Option<std::sync::Mutex<(std::fs::File, usize)>>> = std::sync::OnceLock::new();
+    let f = F.get_or_init(|| std::env::var("ZLC_M8EIGDUMP").ok().and_then(|p| std::fs::File::create(p).ok()).map(|f| std::sync::Mutex::new((f, 0))));
+    if let Some(f) = f {
+        use std::io::Write;
+        let mut f = f.lock().unwrap();
+        if f.1 < 400 {
+            f.1 += 1;
+            let mut b: Vec<u8> = (g.rows as u64).to_le_bytes().to_vec();
+            for z in &g.data {
+                b.extend_from_slice(&z.re.to_le_bytes());
+                b.extend_from_slice(&z.im.to_le_bytes());
+            }
+            let _ = f.0.write_all(&b);
+        }
+    }
+}
+
+/// LIMIT-M8 (item 2, research): `subs` takes a sub-step of the same middle and length from the cell's other stretches.
+fn m8subreuse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ZLC_M8SUBREUSE").is_ok())
+}

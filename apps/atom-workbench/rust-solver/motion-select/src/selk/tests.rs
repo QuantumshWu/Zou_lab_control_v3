@@ -1876,6 +1876,34 @@ fn limit_m7_node() {
     eprintln!("M7NODE parts {}", tbest.line());
     let subs: Vec<String> = (0..kernel::M7T_N).filter(|&i| sbest.1[i] > 0).map(|i| format!("{i}={:.1}us/{:.1}", sbest.0[i] / count * 1e6, sbest.1[i] as f64 / count)).collect();
     eprintln!("M7SUB per node (us/calls): {}", subs.join(" "));
+    if std::env::var("ZLC_M8POINT").is_ok() {
+        // LIMIT-M8: the point nodes again as the scan makes them (the probe sums on the thread's last sector, the
+        // scan's `with_diag_probes` and SEL), best of the rounds, with the fold's stage clock (ZLC_POINTSTAGES).
+        let mask = kernel::last_sector_states(blocks, nodes[0].dimension());
+        let mut bestp = f64::INFINITY;
+        let mut st_best = [(0.0, 0.0, 0u64); 24];
+        for round in 0..rounds {
+            let _ = motion_model::point_stages_take();
+            let t0 = std::time::Instant::now();
+            for &(t, r, kappa) in &path.nodes {
+                let made = || motion_model::with_diag_probes(|| reference.point_node(r, kappa, t, sel));
+                let nd = match &mask {
+                    Some(on) => motion_model::with_probe_states(on, made),
+                    None => made(),
+                };
+                std::hint::black_box(nd.expect("the node"));
+            }
+            let per = t0.elapsed().as_secs_f64() / count * 1e3;
+            let st = motion_model::point_stages_take();
+            eprintln!("M8POINT round {round}: {per:.4} ms/node (mask {})", mask.is_some());
+            if per < bestp {
+                bestp = per;
+                st_best = st;
+            }
+        }
+        let line: Vec<String> = st_best.iter().enumerate().filter(|(_, x)| x.2 > 0).map(|(k, (s, w, c))| format!("{k}={:.1}us/{:.2e}w/{:.1}", s / count * 1e6, w / count, *c as f64 / count)).collect();
+        eprintln!("M8POINT best {bestp:.4} ms/node; stages (us/work/calls per node): {}", line.join(" "));
+    }
     if let Some(np) = std::env::var("ZLC_KPAR").ok().and_then(|v| v.parse::<usize>().ok()) {
         use rayon::prelude::*;
         let mask = std::env::var("ZLC_K8MASK").ok().and_then(|v| usize::from_str_radix(&v, 16).ok()).unwrap_or(0x3C03);
@@ -1897,25 +1925,85 @@ fn limit_m7_node() {
             .build()
             .unwrap();
         let mut bestp = f64::INFINITY;
+        // LIMIT-M8: each pool thread keeps one Scratch (as the run's threads do), the node list repeated ZLC_KPARREP
+        // times per round; the threads' CPU seconds read by a broadcast before and after.
+        thread_local! { static PSC: std::cell::RefCell<(Scratch, Tally)> = std::cell::RefCell::new((Scratch::default(), Tally::default())); }
+        let reps: usize = env_or("ZLC_KPARREP", "4").parse().unwrap();
+        let total = nodes.len() * reps;
         for round in 0..rounds {
+            pool.broadcast(|_| PSC.with(|c| c.borrow_mut().1 = Tally::default()));
+            let cpu0: f64 = pool.broadcast(|_| thread_cpu_os()).iter().sum();
+            let w0 = std::time::Instant::now();
             let busy: f64 = pool.install(|| {
-                (0..nodes.len())
+                (0..total)
                     .into_par_iter()
-                    .map_init(
-                        || (Scratch::default(), Tally::default()),
-                        |(sc, tl), i| {
-                            let c0 = std::time::Instant::now();
-                            let mut h = 0u64;
-                            one(i, sc, tl, &mut h);
-                            c0.elapsed().as_secs_f64()
-                        },
-                    )
+                    .with_max_len(1)
+                    .map(|j| {
+                        let c0 = std::time::Instant::now();
+                        let mut h = 0u64;
+                        PSC.with(|c| {
+                            let mut c = c.borrow_mut();
+                            let (sc, tl) = &mut *c;
+                            one(j % nodes.len(), sc, tl, &mut h);
+                        });
+                        c0.elapsed().as_secs_f64()
+                    })
                     .sum()
             });
-            let per = busy / count * 1e3;
+            let wall = w0.elapsed().as_secs_f64();
+            let cpu1: f64 = pool.broadcast(|_| thread_cpu_os()).iter().sum();
+            let per = busy / total as f64 * 1e3;
+            if per < bestp {
+                let mut tp = Tally::default();
+                for t in pool.broadcast(|_| PSC.with(|c| c.borrow().1.clone())) {
+                    tp.merge(&t);
+                }
+                eprintln!("M7PAR parts {}", tp.line());
+            }
             bestp = bestp.min(per);
-            eprintln!("M7PAR round {round}: {np} threads on {cores:?}: {per:.4} ms/node (each node's elapsed time on its core)");
+            eprintln!("M7PAR round {round}: {np} threads on {cores:?}: {per:.4} ms/node (each node's elapsed time on its core); cpu {:.4} ms/node; wall x threads {:.4} ms/node", (cpu1 - cpu0) / total as f64 * 1e3, wall * np as f64 / total as f64 * 1e3);
         }
         eprintln!("M7PAR best of {rounds}: {np} threads {bestp:.4} ms/node against one thread {best:.4}");
     }
+}
+
+/// LIMIT-M8 (measurement): the dumped sub-step generators (`cell::m8_dump`, ZLC_M8EIGDUMP) decomposed one by one,
+/// best of 3 per matrix: the values alone, the decomposition on kept scratch without κ₂, `eig` (fresh scratch, κ₂).
+#[test]
+#[ignore = "LIMIT-M8 research"]
+fn limit_m8_eig_dump() {
+    let path = std::env::var("ZLC_M8EIGDUMP").unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let mut mats = Vec::new();
+    let mut at = 0;
+    while at + 8 <= bytes.len() {
+        let n = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()) as usize;
+        at += 8;
+        let mut m = Mat::zeros(n, n);
+        for z in m.data.iter_mut() {
+            let re = f64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+            let im = f64::from_le_bytes(bytes[at + 8..at + 16].try_into().unwrap());
+            *z = C64::new(re, im);
+            at += 16;
+        }
+        mats.push(m);
+    }
+    let best = |f: &mut dyn FnMut()| -> f64 {
+        (0..3).map(|_| {
+            let t = std::time::Instant::now();
+            f();
+            t.elapsed().as_secs_f64()
+        }).fold(f64::INFINITY, f64::min)
+    };
+    let (mut tv, mut ti, mut te) = (0.0, 0.0, 0.0);
+    let mut sc = motion_core::EigScratch::new();
+    let mut vals = Vec::new();
+    let mut out = motion_core::Eig::default();
+    for a in &mats {
+        tv += best(&mut || { std::hint::black_box(motion_core::eigvals_in(a, &mut sc, &mut vals).unwrap()); });
+        ti += best(&mut || { std::hint::black_box(motion_core::eig_in(a, motion_core::EigOptions { kappa: false, centre: false }, &mut sc, &mut out).unwrap()); });
+        te += best(&mut || { std::hint::black_box(motion_core::eig(a).unwrap()); });
+    }
+    let n = mats.len() as f64;
+    eprintln!("M8EIGDUMP {} matrices (n {}): values {:.1} us, decomposition (kept scratch, no kappa) {:.1} us, eig with kappa {:.1} us", mats.len(), mats.first().map_or(0, |m| m.rows), tv / n * 1e6, ti / n * 1e6, te / n * 1e6);
 }

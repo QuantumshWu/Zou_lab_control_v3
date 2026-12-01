@@ -327,6 +327,18 @@ fn m7krows() -> bool {
     *ON.get_or_init(|| std::env::var("ZLC_M7KROWS").is_ok())
 }
 
+/// LIMIT-M8 (item 4, ZLC_M8SIG): the sector's pattern check in one pass a part.
+fn m8sig() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ZLC_M8SIG").is_ok())
+}
+
+/// LIMIT-M8 (ZLC_M8TILE): the kernel's strided element-wise loops in tiles.
+fn m8tile() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ZLC_M8TILE").is_ok())
+}
+
 /// LIMIT-M7 (ZLC_M7LT).
 pub(crate) fn m7lt() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1146,10 +1158,25 @@ pub(crate) fn build_with2(node: &Node, velocity: Option<[f64; 3]>, ord2: Option<
         // Y₁ = (B_S·C_F) ⊘ denᵀ (s × q).
         Mat::mul_into(&sc.bs, &c_f, &mut sc.bscf);
         y = ws::zeros(s, qn).into_mat();
+        if m8tile() {
+            // LIMIT-M8 (ZLC_M8TILE): the same element-wise products in tiles of 64 fast places, so den (q × s, read
+            // down its columns here) is taken a tile at a time (64·s elements) instead of one element per line.
+            let mut f0 = 0;
+            while f0 < qn {
+                let f1 = (f0 + 64).min(qn);
+                for j in 0..s {
+                    for fi in f0..f1 {
+                        y.data[j * qn + fi] = sc.bscf.data[j * qn + fi] * den[fi * s + j];
+                    }
+                }
+                f0 = f1;
+            }
+        } else {
         for j in 0..s {
             for fi in 0..qn {
                 y.data[j * qn + fi] = sc.bscf.data[j * qn + fi] * den[fi * s + j];
             }
+        }
         }
         let cm = (s * r * qn + s * qn) as f64;
         if o.dual_map {
@@ -1406,6 +1433,29 @@ pub(crate) fn last_sector_states(blocks: &[Vec<usize>], n: usize) -> Option<Vec<
 fn sig_of(views: &[motion_model::riccati::ChannelView<'_>], block_of: &[usize], nbl: usize, out: &mut Vec<u64>) {
     let words = (nbl * nbl).div_ceil(64);
     out.clear();
+    if m8sig() {
+        // LIMIT-M8 (item 4, ZLC_M8SIG): the same four maps of a part in one pass over its elements (the same bits).
+        for ch in views {
+            for part in &ch.parts {
+                let at = out.len();
+                out.resize(at + 4 * words, 0);
+                for (e, &(i, c)) in part.at.iter().enumerate() {
+                    let bit = block_of[c as usize] * nbl + block_of[i as usize];
+                    let (w, b) = (bit / 64, 1u64 << (bit % 64));
+                    if part.value[e] != C64::ZERO {
+                        out[at + w] |= b;
+                    }
+                    let g = &part.grad[e];
+                    for x in 0..3 {
+                        if g[x] != C64::ZERO {
+                            out[at + (1 + x) * words + w] |= b;
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
     for ch in views {
         for part in &ch.parts {
             for which in [None, Some(0), Some(1), Some(2)] {

@@ -609,8 +609,22 @@ pub(crate) fn m2t_line() -> Option<String> {
         return None;
     }
     let f = |i: usize| M2T[i].lock().unwrap().as_ref().map_or("none".to_string(), |t| t.line());
+    let c = |i: usize| M8COLD[i].lock().unwrap().as_ref().map_or("none".to_string(), |t| t.line());
+    let e = |i: usize| {
+        let x = &crate::paths::cell::M8EIG[i];
+        let n = x[0].load(std::sync::atomic::Ordering::Relaxed);
+        format!("{n} calls {:.1} us each (same middle and length found {})", x[1].load(std::sync::atomic::Ordering::Relaxed) as f64 * 1e-3 / n.max(1) as f64, x[2].load(std::sync::atomic::Ordering::Relaxed))
+    };
     Some(format!("M2T reference {}
-M2T candidate {}", f(0), f(1)))
+M2T candidate {}
+M8COLD reference {}
+M8EIG sub-steps {}; frozen {}", f(0), f(1), c(0), e(0), e(1)))
+}
+/// LIMIT-M8 (measurement only, ZLC_M8TWICE with ZLC_M2T): the first of two makings of each node, summed.
+pub(crate) static M8COLD: [std::sync::Mutex<Option<Tally>>; 2] = [std::sync::Mutex::new(None), std::sync::Mutex::new(None)];
+fn m8twice() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ZLC_M8TWICE").is_ok())
 }
 fn m2t_add(cand: bool, t: &Tally) {
     let mut g = M2T[cand as usize].lock().unwrap();
@@ -777,6 +791,17 @@ fn make_with(model: &Model, path: &Path, i: usize, k: usize, lag: bool, cand: bo
         super::kernel::NO_REFINE.with(|c| c.set(cand));
         super::kernel::KEEP_CF.with(|c| c.set(true));
         let made = if m2t() {
+            if m8twice() {
+                // LIMIT-M8 (measurement only, ZLC_M8TWICE): the node made once more before, its parts summed apart
+                // (`M8COLD`), its matrices given back: the counted node below is made warm.
+                let mut tc = Tally::default();
+                if let Ok(mut k0) = kernel::build_with2(node, lag.then_some(vel), o2.as_ref().filter(|_| lag), blocks, &ground, &o, sc, &mut tc) {
+                    k0.give_back();
+                }
+                tc.nodes = 1;
+                let mut g = M8COLD[cand as usize].lock().unwrap();
+                g.get_or_insert_with(Tally::default).merge(&tc);
+            }
             let mut tn = Tally::default();
             let made = kernel::build_with2(node, lag.then_some(vel), o2.as_ref().filter(|_| lag), blocks, &ground, &o, sc, &mut tn);
             tn.nodes = 1;

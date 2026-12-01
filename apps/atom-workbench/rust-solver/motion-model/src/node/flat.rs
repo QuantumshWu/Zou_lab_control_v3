@@ -266,17 +266,18 @@ impl Node {
         let cells = self.decay.len();
         let len = |made: bool| if made { cells } else { 0 };
         let (lf, lg, le) = (len(making.probes.force), len(making.probes.gradient), len(making.probes.emission));
-        for v in self.probes.force.iter_mut() {
-            v.clear();
-            v.resize(lf, C64::ZERO);
-        }
-        for v in self.probes.gradient.iter_mut() {
-            v.clear();
-            v.resize(lg, C64::ZERO);
-        }
-        for v in self.probes.emission.iter_mut() {
-            v.clear();
-            v.resize(le, C64::ZERO);
+        // LIMIT-M8 (item 3, ZLC_M8PROBE): where the probe sums are taken on a block (`with_probe_states`), the decay
+        // pass writes the block's places alone and nothing reads the others: the arrays kept at their length, not
+        // cleared (module text of `finish_decay`'s block branch).
+        let blockwise = m8probe() && PROBE_ON.with(|c| c.borrow().len() == self.layout.n);
+        for (vs, l) in [(&mut self.probes.force[..], lf), (&mut self.probes.gradient[..], lg), (&mut self.probes.emission[..], le)] {
+            for v in vs.iter_mut() {
+                if blockwise && v.len() == l {
+                    continue;
+                }
+                v.clear();
+                v.resize(l, C64::ZERO);
+            }
         }
         Work(MOVED * (self.layout.clears.len() + self.decay.len() + 2 * self.jump.len() + lift_len + 3 * lf + 6 * (lg + le)) as f64)
     }
@@ -524,7 +525,37 @@ impl Node {
         let mut sums = std::mem::take(&mut self.probe_sums);
         let on = PROBE_ON.with(|c| std::mem::take(&mut *c.borrow_mut()));
         let masked = on.len() == n;
-        if probes {
+        // LIMIT-M8 (item 3, ZLC_M8PROBE): on a block (masked) the probe sums accumulate straight into the probe arrays
+        // on the block's places (zeroed first; the same terms in the same order as `sums`' cells, the same final
+        // combination), no slots·n²·15 sum array, and the places off the block are not touched.
+        let block = probes && masked && m8probe();
+        let slots_n = self.slots();
+        let sn2_all = slots_n * n * n;
+        let on_list: Vec<usize> = if block { (0..n).filter(|&a| on[a]).collect() } else { Vec::new() };
+        if block {
+            for slot in 0..slots_n {
+                for &a in &on_list {
+                    for &b in &on_list {
+                        let at = slot * n * n + a * n + b;
+                        if parts.force {
+                            for x in 0..3 {
+                                self.probes.force[x][at] = C64::ZERO;
+                            }
+                        }
+                        if parts.emission {
+                            for k in 0..nd {
+                                self.probes.emission[k][at] = C64::ZERO;
+                            }
+                        }
+                        if parts.gradient {
+                            for k in 0..nd {
+                                self.probes.gradient[k][at] = C64::ZERO;
+                            }
+                        }
+                    }
+                }
+            }
+        } else if probes {
             sums.clear();
             sums.resize(self.decay.len(), [C64::ZERO; 15]);
         }
@@ -561,7 +592,36 @@ impl Node {
                     let xy = x.conj() * y;
                     self.decay[at] += xy;
                     count += 1;
-                    if probes && (!masked || (on[al as usize] && on[ar as usize])) {
+                    if block && on[al as usize] && on[ar as usize] {
+                        let gxc = [gx[0].conj(), gx[1].conj(), gx[2].conj()];
+                        let pr = &mut self.probes;
+                        if parts.force {
+                            let xc = x.conj();
+                            for a in 0..3 {
+                                pr.force[a][at] += xc * gy[a] - gxc[a] * y;
+                            }
+                            count += 6;
+                        }
+                        if parts.emission {
+                            for k in 0..nd {
+                                pr.emission[k][at] += xy * emitted[k];
+                            }
+                            count += nd;
+                        }
+                        if parts.gradient && diag {
+                            for a in 0..3 {
+                                let p = gxc[a] * gy[a];
+                                pr.gradient[a][at] += (p + p) * 0.25;
+                            }
+                            count += 6;
+                        } else if parts.gradient {
+                            let p: [[C64; 3]; 3] = std::array::from_fn(|a| std::array::from_fn(|b| gxc[a] * gy[b]));
+                            for (k, &(a, b)) in PAIRS.iter().enumerate() {
+                                pr.gradient[k][at] += (p[a][b] + p[b][a]) * 0.25;
+                            }
+                            count += 12;
+                        }
+                    } else if probes && !block && (!masked || (on[al as usize] && on[ar as usize])) {
                         let gxc = [gx[0].conj(), gx[1].conj(), gx[2].conj()];
                         let cell = &mut sums[at];
                         if parts.force {
@@ -598,8 +658,22 @@ impl Node {
             }
         }
         self.rows = rows;
+        if block && parts.force {
+            let half_i = C64::new(0.0, 0.5);
+            for slot in 0..slots_n {
+                for &a in &on_list {
+                    for &b in &on_list {
+                        let at = slot * n * n + a * n + b;
+                        for x in 0..3 {
+                            self.probes.force[x][at] = -self.elements[(1 + x) * sn2_all + at] - half_i * self.probes.force[x][at];
+                        }
+                    }
+                }
+            }
+            count += 3 * sn2_all;
+        }
         PROBE_ON.with(|c| *c.borrow_mut() = on);
-        if probes {
+        if probes && !block {
             let slots = self.slots();
             let half_i = C64::new(0.0, 0.5);
             let sn2 = slots * n * n;
@@ -967,4 +1041,10 @@ mod probe_tests {
         assert!((trace - want).abs() <= 1e-13 * want, "{trace} against Γk²/2 = {want}");
         assert!((node.decay(0)[3].re - gamma).abs() <= 1e-13 * gamma, "Γ itself");
     }
+}
+
+/// LIMIT-M8 (item 3, research): the decay pass's probe sums on the masked block alone (`finish_decay`).
+fn m8probe() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ZLC_M8PROBE").is_ok())
 }

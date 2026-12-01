@@ -290,6 +290,7 @@ pub(crate) fn at_on(node: &Node, t: f64, on: Option<&[usize]>) -> (Lab, Work) {
     // The jumps from the node's sparse components (`riccati::channel_views`), kept sparse on the places they hold
     // (round 18), each element summed over the components in their order as the dense composition sums it (a component
     // without the element adds a nought, which leaves the sum's bits; round 17).
+    let mut t8 = std::time::Instant::now();
     let views = motion_model::riccati::channel_views(node);
     let mut jumps = Vec::with_capacity(views.len());
     // LIMIT-K round 8 (item 2, ZLC_K8LAB): a channel's places and each element's place in them depend on its
@@ -347,6 +348,7 @@ pub(crate) fn at_on(node: &Node, t: f64, on: Option<&[usize]>) -> (Lab, Work) {
         }
         jumps.push(Jump { n, at, value, gradient });
     }
+    crate::selk::kernel::m7t(24, &mut t8);
     if let Some(st) = on {
         // The block's flat places, row-major in the block's order.
         let places: Vec<usize> = st.iter().flat_map(|&a| st.iter().map(move |&b| a * n + b)).collect();
@@ -367,6 +369,7 @@ pub(crate) fn at_on(node: &Node, t: f64, on: Option<&[usize]>) -> (Lab, Work) {
             v.clear();
             v.extend(places.iter().map(|&e| d[e]));
         }, &mut work);
+        crate::selk::kernel::m7t(25, &mut t8);
         let Some(probes) = node.probes() else { return (Lab { n, jumps, force: None, diffusion: None, fast: None, decay }, work) };
         let n2 = n * n;
         let force = [0, 1, 2].map(|a| on_block(&mut |k, v| {
@@ -381,6 +384,7 @@ pub(crate) fn at_on(node: &Node, t: f64, on: Option<&[usize]>) -> (Lab, Work) {
             v.clear();
             v.extend(places.iter().map(|&e| em[e] + gr[e]));
         }, &mut work));
+        crate::selk::kernel::m7t(26, &mut t8);
         return (Lab { n, jumps, force: Some(force), diffusion: Some(diffusion), fast: None, decay }, work);
     }
     let decay = compose(n, phases.iter().enumerate().map(|(k, ph)| (*ph, node.decay(k))), &mut work);

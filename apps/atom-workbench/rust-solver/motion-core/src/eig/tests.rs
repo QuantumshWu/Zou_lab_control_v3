@@ -391,3 +391,27 @@ fn kappa2_timing() {
         );
     }
 }
+
+/// LIMIT-M8 (a measurement, ignored): µs per call at n = 34 -- the values alone (`eigvals_in`), the decomposition
+/// without κ₂ (on kept scratch, `eig_in`), with κ₂ (`eig`).
+#[test]
+#[ignore = "a measurement, run by name"]
+fn limit_m8_eig_parts() {
+    for n in [24usize, 34] {
+        let a = random(n, n, 900 + n as u64);
+        let reps = 400;
+        let mut sc = super::EigScratch::new();
+        let mut vals = Vec::new();
+        let t_vals = least_us(reps, &mut || {
+            std::hint::black_box(super::general::eigvals_in(&a, &mut sc, &mut vals).unwrap());
+        });
+        let mut out = super::Eig::default();
+        let t_in = least_us(reps, &mut || {
+            std::hint::black_box(super::general::eig_in(&a, super::EigOptions { kappa: false, centre: false }, &mut sc, &mut out).unwrap());
+        });
+        let t_k = least_us(reps, &mut || {
+            std::hint::black_box(eig(&a).unwrap());
+        });
+        println!("M8EIG n {n}: values {t_vals:.1} us, decomposition (kept scratch, no kappa) {t_in:.1} us, eig with kappa {t_k:.1} us");
+    }
+}
