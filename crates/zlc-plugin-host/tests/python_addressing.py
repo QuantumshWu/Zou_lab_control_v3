@@ -45,18 +45,39 @@ def roundtrip(data, name='table.csv', segment_ns=4):
     return export_table(compiled, config.layout), config, shapes, notes, compiled
 
 
-def without_idle(data):
-    """``data`` with every tone's 幅度 (column 4, the level before the trigger) 0 -- what a table exports after its import,
-    which never takes that column as idle; every other byte as it was."""
+def as_exported(data):
+    """What a vendor table exports after its import, derived from the table by the rules alone:
+    every tone's 幅度 (column 4, the level before the trigger) is 0, since it is never taken as idle; every sequence
+    ends with one all-zero segment (the card holds its last one), so its 组数 is one more and it gains the cells
+    ``序列号, 0, phase`` where the phase change returns the tone to 0 (minus the sum of the row's changes); a padded
+    table is padded to its new longest line.  Every other byte as it was.  (For tables whose rows all import: a row
+    with segments under 重排使能 0 is not loaded.)"""
     text = data.decode('utf-8')
+    bom = text.startswith('\ufeff')
+    text = text[1:] if bom else text
     newline = '\r\n' if '\r\n' in text else '\n'
-    lines = text.split(newline)
-    for number in range(1, len(lines)):
-        cells = lines[number].split(',')
-        if len(cells) > 3:
-            cells[3] = '0'
-            lines[number] = ','.join(cells)
-    return newline.join(lines).encode('utf-8')
+    final = text.endswith(newline)
+    lines = [line.split(',') for line in (text[:-len(newline)] if final else text).split(newline)]
+    widths = {len(cells) for cells in lines}
+    padded = len(widths) == 1
+    out = []
+    for number, cells in enumerate(lines):
+        if number == 0:
+            out.append(cells[:max(k for k, cell in enumerate(cells) if cell or k == 0) + 1] if padded else cells)
+            continue
+        count = int(cells[5]) if len(cells) > 5 and cells[5] else 0
+        cells = cells[:6 + 3 * count] if count else cells[:6]
+        cells[3] = '0'
+        if count:
+            changes = [int(cell) for cell in cells[8::3]]
+            cells[5] = str(count + 1)
+            cells += [str(count), '0', str(-sum(changes))]
+        out.append(cells)
+    if padded:
+        width = max(max(widths), *(len(cells) for cells in out))
+        out = [cells + [''] * (width - len(cells)) for cells in out]
+    body = newline.join(','.join(cells) for cells in out) + (newline if final else '')
+    return (('\ufeff' if bom else '') + body).encode('utf-8')
 
 
 class VendorTable(unittest.TestCase):
@@ -72,13 +93,14 @@ class VendorTable(unittest.TestCase):
         self.assertEqual(config.program[:2], (Gate((5,), 'hardware_config_10.csv#5', max(compiled_peak(data, 5)), 0, 0, False),
                                               Gate((6,), 'hardware_config_10.csv#6', max(compiled_peak(data, 6)), 0, 0, True)))
         self.assertTrue(compiled.ok, compiled.issues)
-        self.assertEqual(compiled.segment_count, 501)
+        # The table's longest sequence and the all-zero segment that ends every program.
+        self.assertEqual(compiled.segment_count, max(len(row.ids) for row in parse_csv(data)[0]) + 1)
         self.assertEqual(compiled.sequences[5][0][:3], (830, 1220, 1525))
         # The 幅度 column is never idle: every tone dark before the trigger, and only that column changes on export.
         self.assertTrue(import_table(data, 0, 'hardware_config_10.csv', 1000)[3], 'the table had a lit tone')
         self.assertEqual({tone.idle for tone in config.tones}, {0})
         self.assertNotEqual(exported, data)
-        self.assertEqual(exported, without_idle(data))
+        self.assertEqual(exported, as_exported(data))
 
     def test_a_spreadsheet_padded_table_with_phases_keeps_its_bytes(self):
         lines = TABLE.read_bytes().decode('utf-8-sig').split('\r\n')[:-1]
@@ -91,7 +113,7 @@ class VendorTable(unittest.TestCase):
         self.assertEqual(config.layout.pad_to, width)
         self.assertEqual(shapes[0].samples_phase[:3], (5396, 10792, 16188), 'phase values read as per-segment changes')
         self.assertEqual(compiled.sequences[5][1][:3], (5396, 5396, 5396))
-        self.assertEqual(exported, without_idle(padded))
+        self.assertEqual(exported, as_exported(padded))
 
     def test_sequence_enable_is_whether_a_tone_has_a_sequence_and_a_row_that_says_otherwise_is_told(self):
         data = 'h\r\n0,1,100,5,0,2,0,9,0,1,8,0\r\n1,2,200,6,0,\r\n1,3,300,7,0,2,0,4,0,1,0,0\r\n'.encode()
@@ -100,7 +122,7 @@ class VendorTable(unittest.TestCase):
         self.assertIn('written back as 0', notes[2])
         self.assertNotIn(3, notes)
         self.assertEqual([shape.name for shape in shapes], ['table.csv#3'])
-        self.assertEqual(exported, 'h\r\n0,1,100,0,0,\r\n0,2,200,0,0,\r\n1,3,300,0,0,2,0,4,0,1,0,0\r\n'.encode())
+        self.assertEqual(exported, 'h\r\n0,1,100,0,0,\r\n0,2,200,0,0,\r\n1,3,300,0,0,3,0,4,0,1,0,0,2,0,0\r\n'.encode())
 
     def test_a_table_the_vendor_program_would_misread_is_refused(self):
         with self.assertRaisesRegex(ValueError, 'header'):
@@ -139,15 +161,22 @@ class Compile(unittest.TestCase):
         self.assertEqual(compiled.summary()['duration_ns'], 80)
         self.assertEqual((compiled.peak_sum, compiled.peak_segment), (4500, 2))
 
-    def test_a_program_that_does_not_end_at_zero_gets_one_all_zero_segment(self):
+    def test_every_program_ends_with_one_all_zero_segment(self):
+        down = Shape('down', (1.0, 0.0), 8)
         ends_high = self.awg([Gate((0,), 'flat', 500)])
         self.assertEqual((ends_high.segment_count, ends_high.sequences[0][0]), (2, (500, 0)))
-        ends_low = self.awg([Gate((0,), 'ramp', 400), Gate((1,), Shape('down', (1.0, 0.0), 8).name, 300, with_previous=True)])
-        self.assertEqual(ends_low.segment_count, 4, 'the ramp ends at 0.25: one zero segment is added')
-        already = compile_awg(AwgConfig(0, (Tone(0),), (Gate((0,), 'down', 300),)), (Shape('down', (1.0, 0.0), 8),), 64)
-        self.assertEqual((already.segment_count, already.sequences[0][0]), (2, (300, 0)), 'already ending at 0: nothing added')
+        ends_low = self.awg([Gate((0,), 'ramp', 400), Gate((1,), 'down', 300, with_previous=True)], shapes=(FLAT, RAMP, down))
+        self.assertEqual((ends_low.segment_count, ends_low.sequences[0][0], ends_low.sequences[1][0]),
+                         (4, (200, 400, 100, 0), (300, 0, 0, 0)))
+        ends_at_zero = self.awg([Gate((0,), 'down', 300)], shapes=(down,))
+        self.assertEqual((ends_at_zero.segment_count, ends_at_zero.sequences[0][0]), (3, (300, 0, 0)), 'whatever the gate ends on')
+        self.assertEqual(self.awg([Gate((0,), 'flat', 7, phase=9)]).sequences[0][1], (9, -9), 'the phase returns to 0 too')
+        fits = compile_awg(AwgConfig(0, (Tone(0),), (Gate((0,), 'long', 1),)), (Shape('long', (1.0,) * 4095, 8),), 64)
+        self.assertEqual((fits.ok, fits.segment_count), (True, 4096))
         full = compile_awg(AwgConfig(0, (Tone(0),), (Gate((0,), 'long', 1),)), (Shape('long', (1.0,) * 4096, 8),), 64)
-        self.assertIn("grid 8 ns is set by shape 'long' (8 ns samples); 4097 segments with the all-zero one", ' | '.join(full.issues))
+        self.assertIn("grid 8 ns is set by shape 'long' (8 ns samples); 4097 segments (32768 ns and the all-zero one that ends "
+                      "the program) > 4096", ' | '.join(full.issues))
+        self.assertEqual(self.awg([]).segment_count, 0, 'no program, no sequence')
 
     def test_the_grid_is_the_greatest_common_divisor_of_what_the_program_plays(self):
         from zlc_atom.devices.addressing.compile import program_grid
@@ -180,7 +209,7 @@ class Compile(unittest.TestCase):
         issue = ' | '.join(compiled.issues)
         self.assertIn('grid 4 ns is set by the common divisor of', issue)
         self.assertIn('gap 1004 ns in AWG0 (DAC1) row 2', issue)
-        self.assertIn('125251 segments (501004 ns)', issue)
+        self.assertIn('125252 segments (501004 ns and the all-zero one that ends the program)', issue)
         self.assertIn('> 4096', issue)
 
     def test_a_spacing_that_is_not_whole_card_ticks_is_refused(self):
@@ -223,7 +252,7 @@ class Compile(unittest.TestCase):
     def test_the_card_holds_at_most_4096_segments(self):
         long = Shape('long', (1.0,) * 4097, 8)
         compiled = compile_awg(AwgConfig(0, (Tone(0),), (Gate((0,), 'long', 1),)), (long,), 64)
-        self.assertIn('4097 segments', ' | '.join(compiled.issues))
+        self.assertIn('4098 segments', ' | '.join(compiled.issues))
 
     def test_phase_changes_are_said_in_one_place_and_invert(self):
         self.assertEqual(card_phase_changes((10, 10, 30, 0)), (10, 0, 20, -30))
@@ -358,7 +387,7 @@ class Editor(unittest.TestCase):
         source = self.file('hardware_config_10.csv', TABLE.read_bytes())
         state = command('import_csv', self.card, awg=0, path=source, segment_ns=1000)
         awg = state['awgs'][0]
-        self.assertEqual((len(awg['tones']), awg['compiled']['segments_used'], awg['compiled']['grid_ns']), (49, 501, 1000))
+        self.assertEqual((len(awg['tones']), awg['compiled']['segments_used'], awg['compiled']['grid_ns']), (49, 501 + 1, 1000), "the table's 501 segments and the all-zero one")
         self.assertEqual(awg['tones'][5], {'index': 5, 'frequency_hz': 100563990, 'idle': 0, 'phase': 5396, 'label': '', 'note': None})
         self.assertIn("the file's 幅度 column (pre-trigger level) was not loaded: idle is 0 for every tone", state['status'])
         self.assertEqual(state['status_word'], 'warning')
@@ -375,10 +404,10 @@ class Editor(unittest.TestCase):
         state = command('write', self.card)
         self.assertFalse(state['dirty'])
         self.assertTrue(state['awgs'][0]['armed'])
-        self.assertEqual(self.backend.timing[(0x170000, 0)], {'num': 500, 'time': 250})
+        self.assertEqual(self.backend.timing[(0x170000, 0)], {'num': 501, 'time': 250})
         target = pathlib.Path(self.folder.name) / 'out.csv'
         command('export_csv', self.card, awg=0, path=str(target))
-        self.assertEqual(target.read_bytes(), without_idle(TABLE.read_bytes()), 'import, edits undone (a label is not in the table) and export')
+        self.assertEqual(target.read_bytes(), as_exported(TABLE.read_bytes()), 'import, edits undone (a label is not in the table) and export')
         state = command('safe', self.card)
         self.assertTrue(state['safe'] and state['dirty'] and not state['awgs'][0]['armed'])
         command('set_tones', self.card, awg=1, tones=[{'index': 0, 'frequency_hz': 1, 'idle': 9, 'phase': 0, 'label': ''}])
