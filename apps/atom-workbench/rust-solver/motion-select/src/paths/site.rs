@@ -176,6 +176,9 @@ pub(crate) struct Site {
     pub pre_v: Option<(Mat, Mat, f64)>,
     pub pre_in: Option<(Mat, f64)>,
     pub pre_force: Option<[Vec<C64>; 3]>,
+    /// LIMIT-Y7 (ZLC_Y7=nodegap, brought from the Y7 line by LIMIT-M5): the node separates on no cut above P either --
+    /// walked on the whole sector itself, its node check not a reason to grow the path's P.
+    pub y7_nogap: bool,
 }
 
 impl Site {
@@ -206,6 +209,11 @@ impl Site {
         self.sep
     }
 
+    /// LIMIT-Y7 (ZLC_Y7=nodegap): whether no cut above P separates the node (`y7_nogap`).
+    pub(crate) fn y7_nogap(&self) -> bool {
+        self.y7_nogap
+    }
+
     /// Whether the node is advanced on its slow block (its fold at hand: a landing reads it).
     pub(crate) fn slow(&self) -> bool {
         matches!(self.kind, Kind::Slow(_))
@@ -220,6 +228,8 @@ impl Site {
     /// the whole sector's cell cannot be made. Work: every part's, counted.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn make(node: &Node, lo: Option<&Rates>, at: &Rates, hi: Option<&Rates>, making: &Making<'_>, k: usize, whole: bool, dual_wanted: bool, can_grow: bool) -> Result<(Option<Site>, Work), String> {
+        #[allow(unused_mut)]
+        let mut y7_nogap = false;
         let t = at.t;
         let mut work = Work::default();
         let __t = crate::study::T::new();
@@ -386,7 +396,7 @@ impl Site {
                     work += w;
                     __t.add("F13 lab", w.0);
                     let v = at.velocity;
-                    let mut site = Site { t, r: node.r, kappa: node.kappa, v, eig, sector, lab, lift: shown_lift(node, making), kind: Kind::Slow(s), sep: true, dual, pre_v: None, pre_in: None, pre_force: None };
+                    let mut site = Site { t, r: node.r, kappa: node.kappa, v, eig, sector, lab, lift: shown_lift(node, making), kind: Kind::Slow(s), sep: true, dual, pre_v: None, pre_in: None, pre_force: None, y7_nogap };
                     if !dual_wanted && std::env::var("ZLC_YSMALL").is_ok() {
                         let __t = crate::study::T::new();
                         compact(&mut site);
@@ -412,7 +422,7 @@ impl Site {
             work += w;
             __t.add("F13 lab", w.0);
             let v = at.velocity;
-            let site = Site { t, r: node.r, kappa: node.kappa, v, eig, sector, lab, lift: shown_lift(node, making), kind: Kind::Whole(cell), sep: true, dual: None, pre_v: None, pre_in: None, pre_force: None };
+            let site = Site { t, r: node.r, kappa: node.kappa, v, eig, sector, lab, lift: shown_lift(node, making), kind: Kind::Whole(cell), sep: true, dual: None, pre_v: None, pre_in: None, pre_force: None, y7_nogap };
             return Ok((Some(site), work));
         }
         mark!("F3-F4 sector");
@@ -452,7 +462,49 @@ impl Site {
         }
         let sep = !matches!(made, Made::Unseparated);
         if !sep && !whole && can_grow {
-            return Ok((None, work));
+            if !crate::study::y7("nodegap") {
+                return Ok((None, work));
+            }
+            // LIMIT-Y7 (ZLC_Y7=nodegap): P grows only where a larger P separates this node. The cuts above P at this
+            // node alone, each folded and checked; the first that separates hands the node back (P grows from the
+            // window's entry, as before); none: the node is walked on the whole sector itself (§4.5 item 5), its
+            // check no reason to grow the path's P. (The Y7 line's code, zlc_v4_select paths/site.rs, as it stands.)
+            let c = super::CutInputs::of_places(sector.pairs(), &sector.mu, &sector.ground_like);
+            let mut above = k;
+            let mut some = false;
+            while let Some(k2) = super::slow_set::cut(&c.moduli, c.floor, c.gap, above) {
+                let p2 = slow_set(&sector, k2);
+                if p2.len() >= sector.dimension {
+                    break;
+                }
+                let (op, op2) = match ops.take() {
+                    Some(held) => held,
+                    None => {
+                        let (op, w) = sector.derivative_op(at);
+                        work += w;
+                        let op2 = if lo.is_some() || hi.is_some() {
+                            let (o, w) = sector.second_derivative_op(lo, at, hi)?;
+                            work += w;
+                            Some(o)
+                        } else {
+                            None
+                        };
+                        (op, op2)
+                    }
+                };
+                let (m, back, w) = slow(&sector, op, op2, &p2, dual_wanted);
+                work += w;
+                ops = back;
+                if !matches!(m, Made::Unseparated) {
+                    some = true;
+                    break;
+                }
+                above = k2;
+            }
+            if some {
+                return Ok((None, work));
+            }
+            y7_nogap = true;
         }
         // The whole sector's cell, its operators held or made again (the same numbers).
         let whole_of = |ops: &mut Option<(DerivOp, Option<DerivOp>)>, work: &mut Work| -> Result<Cell, String> {
@@ -521,7 +573,7 @@ impl Site {
         __t.add("F13 lab", w.0);
         mark!("lab");
         let v = at.velocity;
-        let site = Site { t, r: node.r, kappa: node.kappa, v, eig, sector, lab, lift: shown_lift(node, making), kind, sep, dual, pre_v: None, pre_in: None, pre_force: None };
+        let site = Site { t, r: node.r, kappa: node.kappa, v, eig, sector, lab, lift: shown_lift(node, making), kind, sep, dual, pre_v: None, pre_in: None, pre_force: None, y7_nogap };
         mark!("Site made");
         Ok((Some(site), work))
     }

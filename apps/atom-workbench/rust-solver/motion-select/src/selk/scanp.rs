@@ -29,16 +29,21 @@ use motion_model::Model;
 use std::collections::BTreeMap;
 
 /// Whether the prototype takes this scan.
+thread_local! {
+    /// LIMIT-M5 (with ZLC_Y7=nodegap): this thread's next scan on the product (`paths::settle`'s rescan at the same P).
+    pub(crate) static FORCE_PRODUCT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub(crate) fn wanted(reference: bool, whole: bool, bridge: bool, begin: &Begin) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("ZLC_KPROTO").is_ok()) && reference && !whole && !bridge && !matches!(begin, Begin::Entry(_))
+    *ON.get_or_init(|| std::env::var("ZLC_KPROTO").is_ok()) && !FORCE_PRODUCT.with(|f| f.get()) && reference && !whole && !bridge && !matches!(begin, Begin::Entry(_))
 }
 
 /// LIMIT-K round 6 (item 4, ZLC_K6CAND): whether the prototype takes this candidate's scan (as `wanted`, not the
 /// reference).
 pub(crate) fn wanted_cand(reference: bool, whole: bool, bridge: bool, begin: &Begin) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("ZLC_K6CAND").is_ok() && std::env::var("ZLC_KPROTO").is_ok()) && !reference && !whole && !bridge && !matches!(begin, Begin::Entry(_))
+    *ON.get_or_init(|| std::env::var("ZLC_K6CAND").is_ok() && std::env::var("ZLC_KPROTO").is_ok()) && !FORCE_PRODUCT.with(|f| f.get()) && !reference && !whole && !bridge && !matches!(begin, Begin::Entry(_))
 }
 
 /// The class of a part: the reference's or the candidate's.

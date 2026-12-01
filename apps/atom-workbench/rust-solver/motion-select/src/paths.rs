@@ -668,7 +668,10 @@ fn settle(paths: &Paths, path: &Path, model: &Model, reference: bool, landing: &
     let mut next = at_of(&pw.s);
     while let Some(Some(at)) = next {
         let old_k = (pw.k, pw.whole);
-        if let Some(above) = majority_above(inputs, pw.k) {
+        let same = same_first && !pw.whole && tried_same.is_none_or(|was| progress(&pw.s) > was);
+        if same {
+            tried_same = Some(progress(&pw.s));
+        } else if let Some(above) = majority_above(inputs, pw.k) {
             pw.k = above;
         } else if !pw.whole {
             pw.whole = true;
@@ -722,7 +725,10 @@ fn settle(paths: &Paths, path: &Path, model: &Model, reference: bool, landing: &
                 s
             }
             _ => {
-                let new = scan(paths, path, model, reference, k, whole, grows(k), base, 0, Begin::Scout(path.ground.clone()), landing, None, width)?;
+                crate::selk::scanp::FORCE_PRODUCT.with(|f| f.set(same));
+                let new = scan(paths, path, model, reference, k, whole, grows(k), base, 0, Begin::Scout(path.ground.clone()), landing, None, width);
+                crate::selk::scanp::FORCE_PRODUCT.with(|f| f.set(false));
+                let new = new?;
                 Scanned { work: s.work + new.work, ..new }
             }
         };
@@ -795,6 +801,14 @@ fn extend_path(paths: &Paths, path: &Path, model: &Model, reference: bool, cuts:
     let Some(stations) = pw.s.stations.iter().cloned().collect::<Option<Vec<Station>>>() else {
         return walk_path(paths, path, model, reference, cuts, width);
     };
+    // LIMIT-M5 (with ZLC_Y7=nodegap): the prototype stops before a node that does not separate without asking whether a
+    // larger cut would (it cannot walk a node on the whole sector); the product's Site asks it. So where P would grow,
+    // the stretch is scanned again at the same P on the product first (`scanp::FORCE_PRODUCT`): a node no larger cut
+    // separates is walked there on the whole sector and the scan goes on; only where it stops at the same place again
+    // (a larger cut separates) does P grow, as before. Progress: the nodes checked so far.
+    let same_first = crate::study::y7("nodegap");
+    let progress = |s: &Scanned| s.checked.values().filter(|v| **v).count();
+    let mut tried_same: Option<usize> = None;
     let stations: [Station; VARIANTS] = stations.try_into().expect("one per variant");
     let landing = marked(paths, path);
     let (more, w) = pre_scan(path, cuts, pw.nodes)?;

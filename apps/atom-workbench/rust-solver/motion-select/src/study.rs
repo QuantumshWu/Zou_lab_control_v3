@@ -120,6 +120,14 @@ pub(crate) fn end(tag: &str) {
     }
 }
 
+/// LIMIT-Y7 research (brought by LIMIT-M5): ZLC_Y7 options, comma-separated -- here `nodegap` alone: P grows only where a
+/// larger cut separates the unseparated node, else that node alone takes the whole sector (`Site::make`, `settle`).
+pub(crate) fn y7(o: &str) -> bool {
+    static S: OnceLock<String> = OnceLock::new();
+    let s = S.get_or_init(|| std::env::var("ZLC_Y7").unwrap_or_default());
+    s.split(',').any(|x| x == o)
+}
+
 fn flag(name: &str, cell: &'static OnceLock<bool>) -> bool {
     *cell.get_or_init(|| std::env::var(name).is_ok())
 }

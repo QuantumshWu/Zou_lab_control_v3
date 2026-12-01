@@ -483,7 +483,7 @@ pub(crate) fn scan(paths: &Paths, path: &Path, model: &Model, reference: bool, k
                         eprintln!("KDIMS candidate {} states node {i}: sector d {} kind {} n {}", model.retained().states.len(), s.sector.dimension, match &s.kind { Kind::Slow(sl) => format!("slow s {}", sl.p().len()), Kind::Whole(_) => "whole".into() }, s.lab.decay.rows);
                     }
                     if !whole {
-                        out.checked.insert(i, s.separated());
+                        out.checked.insert(i, s.separated() || s.y7_nogap());
                     }
                     if let Kind::Slow(sl) = &s.kind {
                         if sl.memory.is_finite() {
