@@ -1221,7 +1221,9 @@ fn limit_f9() {
     states.dedup();
     let end = steps * tau;
     let (mut model, _) = Model::build(scene, atom, tweezer, Retained { states }, None, end + 1.0, &|_, _| 0.0).unwrap();
-    let start = Start { trajectory: 3, state: g, r: [0.05, 0.0, 0.0], kappa: [1.0, -1.0, 0.5] };
+    // LIMIT_S part 2: the start's κ from LIMS_K ("kx,ky,kz", a hot atom's), else the cold one
+    let k0: [f64; 3] = std::env::var("LIMS_K").ok().map(|v| { let x: Vec<f64> = v.split(',').map(|t| t.parse().unwrap()).collect(); [x[0], x[1], x[2]] }).unwrap_or([1.0, -1.0, 0.5]);
+    let start = Start { trajectory: 3, state: g, r: [0.05, 0.0, 0.0], kappa: k0 };
     let first = Trajectory { start: start.clone(), seed: 1, lattice: 2.0 * tau, end, spacing: 1.0 }.run(&model, tau, &[end], &Reads::default());
     model.buy(&first.walked).unwrap();
     let every = Trajectory { start, seed: 1, lattice: 2.0 * tau, end, spacing: tau }.run(&model, tau, &[end], &Reads::default());
