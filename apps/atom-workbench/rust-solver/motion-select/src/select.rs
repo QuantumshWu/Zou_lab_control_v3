@@ -333,6 +333,43 @@ fn need_diag(spreads: &need::Spreads, looks: &[Look], errs: &[ModelErrors], time
 /// LIMIT-G round 7: the paths the family's verdict needs to show every look within, on the same quantile it reads --
 /// per look not yet within, n' with max(x, 0) + t(ν')·SE·√(n/n') = target, ν' = (ν + 1)·n'/n − 1 (fixed point);
 /// none where a look's |x| alone reaches its target or the estimate is no number. The largest over the looks.
+/// LIMIT-M4 (ZLC_M4NEAR): the doubling's go and its step. Go: the paths on the saving's supposition (`family_near`)
+/// cost less than the saving. Step: from the reading itself (room target − x, the H §20.3 estimate), 2n where it gives
+/// none or more -- the best case decides whether, the reading how far. Returns (the go's paths, the step).
+fn doubling(n: usize, reads: &[Read], targets: &[f64], extra: &dyn Fn(f64) -> f64, saving: f64) -> (Option<f64>, Option<usize>) {
+    let go = paths_for_family(n, reads, targets);
+    if !go.is_some_and(|x| x.is_finite() && extra(x) < saving) {
+        return (go, None);
+    }
+    let step = paths_at_read(n, reads, targets);
+    (go, Some(match step {
+        Some(x) if x.is_finite() && x < 2.0 * n as f64 => (x.ceil() as usize).max(n + 1),
+        _ => 2 * n,
+    }))
+}
+/// H §20.3's estimate on the reading itself (room target − max(x, 0)); none where a look's x reaches its target.
+fn paths_at_read(n: usize, reads: &[Read], targets: &[f64]) -> Option<f64> {
+    let mut most: f64 = n as f64;
+    for (r, &b) in reads.iter().zip(targets) {
+        if far_end(r) <= b {
+            continue;
+        }
+        let room = b - r.x.max(0.0);
+        if room <= 0.0 || !r.se.is_finite() {
+            return None;
+        }
+        let mut np = n as f64 * (within_q(r.nu) * r.se / room).powi(2);
+        for _ in 0..20 {
+            let nu2 = ((r.nu + 1.0) * np / n as f64 - 1.0).max(1.0).ceil();
+            np = n as f64 * (within_q(nu2) * r.se / room).powi(2);
+        }
+        if !np.is_finite() {
+            return None;
+        }
+        most = most.max(np);
+    }
+    Some(most)
+}
 fn paths_for_family(n: usize, reads: &[Read], targets: &[f64]) -> Option<f64> {
     let mut most: f64 = n as f64;
     for (r, &b) in reads.iter().zip(targets) {
@@ -1464,7 +1501,7 @@ pub fn select(
                 let low = if crate::study::m4near() { work_near(&spreads, &a.looks, &reads, &a.errs, p_c * run_length) } else { work_of(&spreads, &a.looks, &a.errs, p_c * run_length, true) } + overhead(p_c, run_length, scouts);
                 let saving = (w_best - low).max(0.0);
                 let np = paths_for_family(n, &reads, &targets);
-                let more = if std::env::var("ZLC_NODOUBLE").is_ok() { None } else { np.and_then(|x| next_paths(n, x, &extra, saving)) };
+                let more = if std::env::var("ZLC_NODOUBLE").is_ok() { None } else { if crate::study::m4near() { doubling(n, &reads, &targets, &extra, saving).1 } else { np.and_then(|x| next_paths(n, x, &extra, saving)) } };
                 eprintln!("TOTAL pending {} states at {n} paths: needs {:?} paths, extra {:.4e} against saving {:.4e} (best W {:.4e} - low {:.4e}): {}", nominations[k].p.states.len(), np.map(|x| (x * 10.0).round() / 10.0), np.map_or(f64::NAN, |x| extra(x)), saving, w_best, low, if more.is_some() { "doubled" } else { "booked at its far end" });
                 if let Some(m) = more {
                     double_to = Some(m);
@@ -1568,7 +1605,7 @@ pub fn select(
                     let top_w = per_us_t * ref_walk.work().0 / g_work * spreads.need(&a.looks, &|_| 0.0);
                     let saving = (top_w - work_of(&spreads, &a.looks, &a.errs, a.per_trajectory, true)).max(0.0);
                     let np = paths_for_family(n, &reads, &targets);
-                    let more = if std::env::var("ZLC_NODOUBLE").is_ok() { None } else { np.and_then(|x| next_paths(n, x, &extra, saving)) };
+                    let more = if std::env::var("ZLC_NODOUBLE").is_ok() { None } else { if crate::study::m4near() { doubling(n, &reads, &targets, &extra, saving).1 } else { np.and_then(|x| next_paths(n, x, &extra, saving)) } };
                     motion_core::trace::line("select", || format!("nominee {k} undecided at {n} paths: the family needs {:?} paths, extra work {:.3e} against saving {:.3e}: {}", np.map(|x| (x * 10.0).round() / 10.0), np.map_or(f64::NAN, |x| extra(x)), saving, if more.is_some() { "doubled" } else { "booked at its far end" }));
                     if let Some(m) = more {
                         if std::env::var("ZLC_EXIT_DOUBLE").is_ok() {
