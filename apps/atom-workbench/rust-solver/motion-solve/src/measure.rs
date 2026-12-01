@@ -330,7 +330,7 @@ fn measure() {
     let chain = Chain::of(&setup.atom);
     let duration = *request.times_us.last().unwrap();
     let at = |node: &Node, blocks: &[Vec<usize>]| memory(node, blocks, setup.hbar_over_mass);
-    let g = Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), chain.models[0].clone(), None, duration, &at).unwrap().0;
+    let g = Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), given_model(&chain), None, duration, &at).unwrap().0;
     let (reported, _) = setup.reported(&g).unwrap();
     let schedule = Schedule::new(&request.times_us, &reported, setup.hbar_over_mass);
     let (ladder, _) = scout::ladder_of(&setup, &schedule).unwrap();
@@ -436,7 +436,7 @@ fn limit_c_paired() {
     let top: usize = std::env::var("ZLC_C_TOP").ok().and_then(|s| s.parse().ok()).unwrap_or(chain.models.len() - 1);
     let duration = *request.times_us.last().unwrap();
     let at = |node: &Node, blocks: &[Vec<usize>]| memory(node, blocks, setup.hbar_over_mass);
-    let g = Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), chain.models[0].clone(), None, duration, &at).unwrap().0;
+    let g = Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), given_model(&chain), None, duration, &at).unwrap().0;
     let big = Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), chain.models[top].clone(), None, duration, &at).unwrap().0;
     let (reported, _) = setup.reported(&g).unwrap();
     let schedule = Schedule::new(&request.times_us, &reported, setup.hbar_over_mass);
@@ -512,7 +512,7 @@ fn limit_c_richardson() {
     let chain = Chain::of(&setup.atom);
     let duration = *request.times_us.last().unwrap();
     let at = |node: &Node, blocks: &[Vec<usize>]| memory(node, blocks, setup.hbar_over_mass);
-    let g = Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), chain.models[0].clone(), None, duration, &at).unwrap().0;
+    let g = Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), given_model(&chain), None, duration, &at).unwrap().0;
     let (reported, _) = setup.reported(&g).unwrap();
     let schedule = Schedule::new(&request.times_us, &reported, setup.hbar_over_mass);
     let (ladder, _) = scout::ladder_of(&setup, &schedule).unwrap();
@@ -526,9 +526,13 @@ fn limit_c_richardson() {
     drop(outbox);
     drain.join().unwrap();
     let tau = ladder.rungs.iter().copied().filter(|&r| r <= want_tau * (1.0 + 1e-9)).fold(0.0_f64, f64::max);
-    let numbers: Vec<u64> = (0..n).collect();
+    // LIMIT_S part 4: ZLC_C_FIRST (default 0) the first trajectory number, so that runs can be pooled
+    let first: u64 = std::env::var("ZLC_C_FIRST").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let numbers: Vec<u64> = (first..first + n).collect();
     let mut levels = Vec::new();
-    for m in [1.0, 2.0, 4.0] {
+    // LIMIT_S part 3: ZLC_C_LEVELS (default 3) levels τ, 2τ, 4τ; with fewer, each level's reads alone (LIMITCQ)
+    let nlev = std::env::var("ZLC_C_LEVELS").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(3).clamp(1, 3);
+    for m in [1.0, 2.0, 4.0].into_iter().take(nlev) {
         let t0 = Instant::now();
         let (r, _) = runner.run(&bought, &numbers, m * tau, Ask { points: &[], states: false });
         let steps: u64 = r.iter().map(|(_, o)| o.steps).sum();
@@ -541,23 +545,37 @@ fn limit_c_richardson() {
     for k in 1..schedule.times.len() {
         let t = schedule.times[k];
         let est: Vec<_> = levels.iter().map(|r| {
-            let o: Vec<_> = r.iter().map(|x| observation(&initial, &schedule, x, k)).collect();
+            // LIMIT_S part 4: groups counted from ZLC_C_FIRST (a multiple of GROUP)
+            let o: Vec<_> = r.iter().map(|x| { let mut ob = observation(&initial, &schedule, x, k); ob.group -= first as usize / motion_core::units::GROUP; ob }).collect();
             let (e, l, _) = estimate_leaves(t, &o, groups, context);
             (e, l)
         }).collect();
         let mut out = format!("LIMITCR t {t:.2}");
+        let mut per = format!("LIMITCQ t {t:.2}");
         let mut quantity = |name: &str, get: &dyn Fn(&motion_stats::Outputs) -> Option<f64>| {
+            // LIMIT_S part 3: each level's read and its jackknife se over the groups
+            per += &format!(" | {name}");
+            for (q, l) in &est {
+                let Some(v) = get(q) else { continue };
+                let lv: Option<Vec<f64>> = l.iter().map(|x| get(x)).collect();
+                let se = lv.filter(|x| x.len() >= 2).map_or(f64::NAN, |x| motion_stats::jackknife(&x));
+                per += &format!(" {v:.5e} se {se:.2e};");
+            }
+            if est.len() < 3 {
+                return;
+            }
             let comb = |a: &motion_stats::Outputs, b: &motion_stats::Outputs, c: &motion_stats::Outputs| -> Option<(f64, f64, f64)> {
                 let (q1, q2, q4) = (get(a)?, get(b)?, get(c)?);
                 Some((q1, (q1 - q2) / 3.0, (5.0 * q2 - q4 - 4.0 * q1) / 3.0))
             };
             let Some((q1, e1, ex)) = comb(&est[0].0, &est[1].0, &est[2].0) else { return };
             let leaves: Option<Vec<(f64, f64, f64)>> = (0..est[0].1.len()).map(|i| comb(&est[0].1[i], &est[1].1[i], &est[2].1[i])).collect();
-            let (s1, sx) = match leaves.filter(|l| l.len() >= 2) {
-                Some(l) => (motion_stats::jackknife(&l.iter().map(|x| x.1).collect::<Vec<_>>()), motion_stats::jackknife(&l.iter().map(|x| x.2).collect::<Vec<_>>())),
-                None => (f64::NAN, f64::NAN),
+            let (s1, sx, sq) = match leaves.filter(|l| l.len() >= 2) {
+                Some(l) => (motion_stats::jackknife(&l.iter().map(|x| x.1).collect::<Vec<_>>()), motion_stats::jackknife(&l.iter().map(|x| x.2).collect::<Vec<_>>()), motion_stats::jackknife(&l.iter().map(|x| x.0).collect::<Vec<_>>())),
+                None => (f64::NAN, f64::NAN, f64::NAN),
             };
-            out += &format!(" | {name} Q {q1:.5e} e1 {e1:.3e} se {s1:.2e} ex {ex:.3e} se {sx:.2e}");
+            // LIMIT_S: the τ level's own standard error too (the step prototype against the existing step)
+            out += &format!(" | {name} Q {q1:.5e} sq {sq:.2e} e1 {e1:.3e} se {s1:.2e} ex {ex:.3e} se {sx:.2e}");
         };
         quantity("loss", &|o| Some(o.loss.value));
         for s in 0..32usize {
@@ -569,7 +587,10 @@ fn limit_c_richardson() {
             quantity(&format!("v{a}"), &|o| o.velocity[a].map(|e| e.value));
             quantity(&format!("a{a}"), &|o| o.push[a].map(|e| e.value));
         }
-        eprintln!("{out}");
+        eprintln!("{per}");
+        if est.len() == 3 {
+            eprintln!("{out}");
+        }
     }
 }
 
@@ -591,7 +612,7 @@ fn limit_c_pilot_dump() {
     let chain = Chain::of(&setup.atom);
     let duration = *request.times_us.last().unwrap();
     let at = |node: &Node, blocks: &[Vec<usize>]| memory(node, blocks, setup.hbar_over_mass);
-    let g = Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), chain.models[0].clone(), None, duration, &at).unwrap().0;
+    let g = Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), given_model(&chain), None, duration, &at).unwrap().0;
     let (reported, _) = setup.reported(&g).unwrap();
     let schedule = Schedule::new(&request.times_us, &reported, setup.hbar_over_mass);
     let (ladder, _) = scout::ladder_of(&setup, &schedule).unwrap();
@@ -635,5 +656,16 @@ fn limit_c_pilot_dump() {
             }
         }
         eprintln!("LIMITCP seed {seed} done in {:.1} s", t0.elapsed().as_secs_f64());
+    }
+}
+
+/// LIMIT_S part 2 (research): the given model of the measurements that run one (`-Upto` before `full`, the
+/// Richardson): `ZLC_X_KEEP` the retained states ("0,1,...,7,25") or `chainK` the structure chain's K-th model; unset
+/// the chain's first (G), as before.
+fn given_model(chain: &Chain) -> motion_model::Retained {
+    match std::env::var("ZLC_X_KEEP") {
+        Ok(v) if v.starts_with("chain") => chain.models[v[5..].parse::<usize>().unwrap()].clone(),
+        Ok(v) => motion_model::Retained { states: v.split(',').map(|x| x.trim().parse().unwrap()).collect() },
+        Err(_) => chain.models[0].clone(),
     }
 }

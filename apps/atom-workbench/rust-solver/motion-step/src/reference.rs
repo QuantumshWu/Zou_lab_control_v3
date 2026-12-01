@@ -117,6 +117,11 @@ impl Reference {
     /// The reference of the expansion `q` at p: K's principal axes by the Hermitian decomposition (`motion_core::eigh`
     /// of the real symmetric 3 × 3). Work: the decomposition's + 45.
     pub fn of(q: &Quadratic, p: &Vec3) -> Result<(Reference, Work), String> {
+        if REF_STACK.load(std::sync::atomic::Ordering::Relaxed) && REF_SCOPE.with(|c| c.get()) {
+            let (curvatures, axes) = jacobi3(q);
+            let gradients = [dot(&axes[0], &q.gradient), dot(&axes[1], &q.gradient), dot(&axes[2], &q.gradient)];
+            return Ok((Reference { p: *p, potential: *q, axes, curvatures, gradients }, Work(45.0)));
+        }
         let mut k = Mat { rows: 3, cols: 3, data: vec![C64::ZERO; 9] };
         for a in 0..3 {
             for b in 0..3 {
@@ -237,3 +242,58 @@ impl Reference {
 
 #[cfg(test)]
 mod tests;
+
+/// LIMIT STUDY F: `Reference::of` by a cyclic Jacobi on the stack (no `Mat`, no `eigh` allocation).
+pub(crate) static REF_STACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The symmetrized Hessian's eigenvalues (ascending) and unit eigenvectors (axes[i] the i-th), cyclic Jacobi to round-off.
+fn jacobi3(q: &Quadratic) -> ([f64; 3], [[f64; 3]; 3]) {
+    let mut a = [[0.0f64; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            a[i][j] = 0.5 * (q.hessian[i][j] + q.hessian[j][i]);
+        }
+    }
+    let mut v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    for _ in 0..50 {
+        let off = a[0][1].abs() + a[0][2].abs() + a[1][2].abs();
+        let scale = a[0][0].abs() + a[1][1].abs() + a[2][2].abs() + off;
+        if off <= 1e-3 * f64::EPSILON * scale.max(f64::MIN_POSITIVE) {
+            break;
+        }
+        for (p, r) in [(0usize, 1usize), (0, 2), (1, 2)] {
+            if a[p][r] == 0.0 {
+                continue;
+            }
+            let theta = (a[r][r] - a[p][p]) / (2.0 * a[p][r]);
+            let t = if theta == 0.0 { 1.0 } else { theta.signum() / (theta.abs() + (theta * theta + 1.0).sqrt()) };
+            let c = 1.0 / (t * t + 1.0).sqrt();
+            let s = t * c;
+            for k in 0..3 {
+                let (akp, akr) = (a[k][p], a[k][r]);
+                a[k][p] = c * akp - s * akr;
+                a[k][r] = s * akp + c * akr;
+            }
+            for k in 0..3 {
+                let (apk, ark) = (a[p][k], a[r][k]);
+                a[p][k] = c * apk - s * ark;
+                a[r][k] = s * apk + c * ark;
+            }
+            for k in 0..3 {
+                let (vkp, vkr) = (v[k][p], v[k][r]);
+                v[k][p] = c * vkp - s * vkr;
+                v[k][r] = s * vkp + c * vkr;
+            }
+        }
+    }
+    let mut idx = [0usize, 1, 2];
+    idx.sort_by(|&x, &y| a[x][x].total_cmp(&a[y][y]));
+    let vals = [a[idx[0]][idx[0]], a[idx[1]][idx[1]], a[idx[2]][idx[2]]];
+    let col = |j: usize| [v[0][j], v[1][j], v[2][j]];
+    (vals, [col(idx[0]), col(idx[1]), col(idx[2])])
+}
+
+thread_local! {
+    /// LIMIT_S: the stack form acts only inside the prototype's step (set around its `Reference::at`).
+    pub(crate) static REF_SCOPE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}

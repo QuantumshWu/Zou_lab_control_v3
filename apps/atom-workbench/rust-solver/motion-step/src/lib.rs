@@ -27,10 +27,22 @@ mod reference;
 mod step;
 mod trajectory;
 mod windows;
+mod limit_f;
+// LIMIT_S part 2: always built (the explicit models' whole step, `limit_s_explicit.rs`)
+mod limit_f16;
+mod limit_f_closed;
+// LIMIT_S part 7: the kick's sums by the dressed quadrature (LIMS_FDRESS=1)
+mod limit_s_fdress;
+// LIMIT_S part 8: the dressed quadrature at its arithmetic (LIMS_FD8=1)
+mod limit_s_fd8;
+#[cfg(test)]
+mod limit_f_tests;
+#[cfg(test)]
+mod limit_s_tests;
 
 pub use cut::Weighed;
 pub use reference::{stable, Stability};
-pub use step::{Refused, Step};
+pub use step::{mstep_gate, Refused, Step};
 #[cfg(feature = "prof")]
 pub use prof::take as prof_take;
 pub use trajectory::{probe_step, PRICED_NODES, PRICED_TAU, PROBE_NODES, Checkpoint, Probe, Fate, Outcome, Reading, Reads, State, Trajectory, Window};

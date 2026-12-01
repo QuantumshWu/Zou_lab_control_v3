@@ -63,7 +63,7 @@ fn assemble(fold: &FoldPlan, cache: &mut Samples, pieces: &[Bounded], orders: us
         }
         out.push(TablePiece { range: p.range, void, m: p.m, samples: p.samples.clone(), sample_norms: p.sample_norms.clone(), drift: p.drift.clone(), moved: p.moved, worst: p.worst, bounds: p.bounds.clone() });
     }
-    let tables = Tables { held: orders, low, pieces: out, segments: segs, dropped: fold.dropped, share: [0.0; 2], pair: [0; 2], refused: AtomicU64::new(0), beyond: AtomicU64::new(0) };
+    let tables = Tables { held: orders, low, pieces: out, segments: segs, dropped: fold.dropped, share: [0.0; 2], pair: [0; 2], refused: AtomicU64::new(0), beyond: AtomicU64::new(0), lean_j: [0; 2] };
     Ok((tables, work))
 }
 
@@ -379,6 +379,22 @@ pub(crate) fn buy(pur: &Purchase) -> Result<(Result<Tables, NoTables>, Work), St
     let _ = KINDS;
     tables.share = reread;
     tables.pair = pair;
+    // LIMIT_S part 2: the lean node's terms per kind, once, on the same points at the share (the most any asks)
+    if crate::limit_a_counters::lean_piece_wanted() {
+        let mut lj = [1usize; 2];
+        crate::limit_a_counters::KIND_TERMS.with(|c| c.set(true));
+        for &k in &pts {
+            if let Some((made, node, _)) = node_at(pur, &tables, [0.0; 3], k, Making::default(), TermsRule::Share(reread), &mut sc) {
+                lj = [lj[0].max(made.kind_terms[0]), lj[1].max(made.kind_terms[1])];
+                work += node.work();
+            }
+        }
+        crate::limit_a_counters::KIND_TERMS.with(|c| c.set(false));
+        tables.lean_j = lj;
+        for (a, &j) in crate::limit_a_counters::LEAN_J_READ.iter().zip(&lj) {
+            a.store(j as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
     Ok((Ok(tables), work))
 }
 

@@ -92,6 +92,9 @@ pub(crate) fn diffusion(
                 within[a][b] = inner(&kx[a], &ftot[b]).re / norm - mean_k[a] * mean_f[b];
             }
         }
+        if pending_on() {
+            LAST_WITHIN.with(|c| c.set(std::array::from_fn(|a| std::array::from_fn(|b| within[a][b] + within[b][a]))));
+        }
         for a in 0..3 {
             for b in 0..3 {
                 c2[a][b] += within[a][b] + within[b][a];
@@ -328,3 +331,91 @@ pub(crate) fn through(l: &Mat3, v: &Vec3) -> Vec3 {
 
 #[cfg(test)]
 mod tests;
+
+/// LIMIT_S research (LIMIT_N2 §5, from LIMIT_N's `xstudy`): the explicit model's fast part's non-positive part kept
+/// pending (`State::pending`) instead of factored with the channels' rate. On with `ZLC_NX_PENDING=1` (not with `ZLC_MSTEP` alone: explicit models run the existing step).
+pub(crate) fn pending_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ZLC_NX_PENDING").as_deref() == Ok("1")) || PENDING_FORCE.load(std::sync::atomic::Ordering::Relaxed)
+}
+/// LIMIT_S part 2: the research tests' switch for `pending_on` within one process (off: the environment's alone).
+pub(crate) static PENDING_FORCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// LIMIT_S part 2: the research tests' record of each explicit step's Σ τ(ΛΛᵀ)_zz and Σ τ (`NX_SUMS` [4], [5]).
+pub(crate) static NX_RECORD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+thread_local! {
+    /// LIMIT_S part 2 (the tests of LIMIT_N2 §5.6), where `pending_on`: on the z axis Σ τ·W_zz (the fast part's rate
+    /// as the step reads it), Σ drawn_zz, Σ Δpending_zz, the largest step's |drawn + Δpending − τW| over the step's
+    /// |τW| (all elements), Σ τ(ΛΛᵀ)_zz (all the step injects, channels too), Σ τ.
+    pub(crate) static NX_SUMS: std::cell::Cell<[f64; 6]> = const { std::cell::Cell::new([0.0; 6]) };
+}
+
+/// LIMIT_S part 2 (LIMIT_N2 §5.2 item 5): `factor` where its input must be positive semidefinite (the channels' part
+/// with the drawn fast part): refused, the least eigenvalue given, where a direction is negative beyond the rounding
+/// `factor` itself allows (its largest, after two columns: 3γ_N·S·6), instead of a Λ with ΛΛᵀ ≠ C.
+pub(crate) fn factor_strict(rate: &Mat3, scale: f64, links: usize) -> Result<(Mat3, Work), f64> {
+    let (values, _) = eigen3(rate);
+    let least = values.iter().copied().fold(f64::INFINITY, f64::min);
+    let allowed = 3.0 * rounding(links) * scale * 6.0;
+    if !(least >= -allowed) {
+        return Err(least);
+    }
+    Ok(factor(rate, scale, links))
+}
+thread_local! {
+    /// The last `diffusion`'s fast part on the second moment's rate, within + withinᵀ (1/µm²/µs), where `pending_on`.
+    pub(crate) static LAST_WITHIN: std::cell::Cell<motion_core::Mat3> = const { std::cell::Cell::new([[0.0; 3]; 3]) };
+}
+
+/// A symmetric 3 × 3 matrix's eigenvalues and unit eigenvectors (columns), by cyclic Jacobi rotations to round-off.
+pub(crate) fn eigen3(m: &motion_core::Mat3) -> ([f64; 3], [[f64; 3]; 3]) {
+    let mut a: [[f64; 3]; 3] = std::array::from_fn(|i| std::array::from_fn(|j| 0.5 * (m[i][j] + m[j][i])));
+    let mut v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    for _ in 0..50 {
+        let off = a[0][1].abs() + a[0][2].abs() + a[1][2].abs();
+        let size = a[0][0].abs() + a[1][1].abs() + a[2][2].abs();
+        if off == 0.0 || off <= 1e-17 * size {
+            break;
+        }
+        for (p, q) in [(0, 1), (0, 2), (1, 2)] {
+            if a[p][q] == 0.0 {
+                continue;
+            }
+            let theta = (a[q][q] - a[p][p]) / (2.0 * a[p][q]);
+            let t = if theta == 0.0 { 1.0 } else { theta.signum() / (theta.abs() + (theta * theta + 1.0).sqrt()) };
+            let c = 1.0 / (t * t + 1.0).sqrt();
+            let s = t * c;
+            for k in 0..3 {
+                let (akp, akq) = (a[k][p], a[k][q]);
+                a[k][p] = c * akp - s * akq;
+                a[k][q] = s * akp + c * akq;
+            }
+            for k in 0..3 {
+                let (apk, aqk) = (a[p][k], a[q][k]);
+                a[p][k] = c * apk - s * aqk;
+                a[q][k] = s * apk + c * aqk;
+            }
+            for k in 0..3 {
+                let (vkp, vkq) = (v[k][p], v[k][q]);
+                v[k][p] = c * vkp - s * vkq;
+                v[k][q] = s * vkp + c * vkq;
+            }
+        }
+    }
+    ([a[0][0], a[1][1], a[2][2]], v)
+}
+
+/// The positive and the other part of a symmetric covariance (the old engine's `split`): they add up to it; an
+/// eigenvalue that is not a number goes to the drawn part.
+pub(crate) fn split3(c: &motion_core::Mat3) -> (motion_core::Mat3, motion_core::Mat3) {
+    let (values, v) = eigen3(c);
+    let (mut drawn, mut pending) = ([[0.0; 3]; 3], [[0.0; 3]; 3]);
+    for (k, lambda) in values.iter().enumerate() {
+        let part = if !(*lambda <= 0.0) { &mut drawn } else { &mut pending };
+        for a in 0..3 {
+            for b in 0..3 {
+                part[a][b] += lambda * v[a][k] * v[b][k];
+            }
+        }
+    }
+    (drawn, pending)
+}

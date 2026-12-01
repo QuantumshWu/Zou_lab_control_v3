@@ -111,12 +111,18 @@ fn fixed_point_with<A>(
     if !size1.is_finite() {
         return None;
     }
+    if crate::limit_a_counters::on() {
+        crate::limit_a_counters::FIXED_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     let mut anderson = Anderson::new(ANDERSON);
     let mut fast_and = fast.then(|| Fast::new(ANDERSON));
     let mut last = size1;
     let (mut smallest, mut since, mut steps, mut first_ratio) = (size1, 0usize, 1usize, 0.0);
     loop {
         let (gx, aux, w) = g(&x);
+        if crate::limit_a_counters::on() {
+            crate::limit_a_counters::MAP_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         *work += w;
         // The second step plain (q̂ is the plain map's), Anderson's mixing from the third.
         let (next, w) = if steps >= 2 {

@@ -38,7 +38,7 @@ mod kinematics;
 
 pub use kinematics::Kinematics;
 mod fit;
-mod read;
+pub(crate) mod read;
 mod purchase;
 mod glue;
 mod reach;

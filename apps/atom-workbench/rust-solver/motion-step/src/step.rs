@@ -62,6 +62,9 @@ pub struct State {
     /// The cut as the last stretch weighed it (`cut::Weighed`), none where it is to be weighed anew: at the start and
     /// after a jump. Reader: the next step's `cut::choose`; checkpoints carry it, so a replay weighs as the run did.
     pub cut: Option<cut::Weighed>,
+    /// LIMIT_S research (`noise::pending_on`; default off, and then zero): the explicit model's fast part's covariance
+    /// not yet drawn (1/µm², negative semidefinite), carried across steps and jumps (LIMIT_N2 §5).
+    pub pending: motion_core::Mat3,
 }
 
 impl State {
@@ -330,6 +333,12 @@ impl Step {
     /// point, the decomposition, a state that is no number); `Failed` where the model gives no number. On success the
     /// state is the step's end, or the lost jump's moment, or unchanged when unresolved. Work: the parts' counted work.
     pub(crate) fn attempt(&self, ctx: &Context, state: &mut State, brownian: &mut Brownian, stops: &[f64]) -> Result<Stepped, StepError> {
+        // LIMIT_S research switch (`ZLC_MSTEP`, default off): a trajectory's step on a G model by the prototype kernel
+        // (`limit_f_step.rs`); a probe's (finite budget) and an explicit model's stay this step's.
+        mstep_init();
+        if KERNEL_STEP.load(std::sync::atomic::Ordering::Relaxed) && (!ctx.explicit || KERNEL_EXPLICIT.load(std::sync::atomic::Ordering::Relaxed)) && ctx.budget.is_infinite() && !KERNEL_STEP_OFF.with(|c| c.get()) && (!MSTEP_TABLED.load(std::sync::atomic::Ordering::Relaxed) || ctx.model.tables().is_some()) && MSTEP_GATE.load(std::sync::atomic::Ordering::Relaxed) {
+            return self.attempt_mstep(ctx, state, brownian, stops);
+        }
         let _pstep = crate::prof::section(crate::prof::Id::Step);
         let _kt = motion_core::kt::enter(motion_core::kt::STEP_ATTEMPT);
         let (tau, model, hm) = (self.tau, ctx.model, ctx.hbar_over_mass);
@@ -391,6 +400,12 @@ impl Step {
             Some((minus, plus)) => vec![minus, &mid, plus],
             None => vec![&mid],
         };
+        // LIMIT_S part 4: the nodes' quadratic along the path, booked (`LIMS_INTERPB`; relative error × τ, as the dense
+        // output's quintic)
+        let interp_booked = if INTERP_BOOK.load(std::sync::atomic::Ordering::Relaxed) { interp_bound(&nodes, slots, &v, tau) * tau } else { 0.0 };
+        if interp_booked > 0.0 {
+            work += (24 * slots * n * n) as f64;
+        }
         // The Lagrange values (nodes' count of them) and the slots' phases at s, on the stack and into a reused
         // scratch: no allocation a point.
         let lag = |s: f64| lagrange(ctx.explicit, s);
@@ -809,10 +824,10 @@ impl Step {
                         work += w1.0 + ELEMENTARY + 4.0 * n as f64;
                         if loss.energy > loss.escape {
                             let t = tm + tau * j.u;
-                            *state = State { t, r: rh, kappa: at_jump, psi: to_psi(&x_a, j.u), jumps: state.jumps, log_norm: 0.0, cut: None };
+                            *state = State { t, r: rh, kappa: at_jump, psi: to_psi(&x_a, j.u), jumps: state.jumps, log_norm: 0.0, cut: None, pending: state.pending };
                             // The step before the jump on the reference flow alone (the windows and readings take it).
                             let path = Path { reference, t0, tau, r0: r_start, kappa0: kappa_start, drive: [0.0; 3], factor: [[0.0; 3]; 3], increment: [0.0; 3], moment: [0.0; 3], hbar_over_mass: hm };
-                            return Ok(Stepped { deviation: deviation(&nodes, tau, interpolated), unresolved: false, lost: Some(t), readings, photons, fast_account: (0.0, 0.0), walked, hazard: start_hazard, jump_work, path: Some(path), work: Work(work) });
+                            return Ok(Stepped { deviation: deviation(&nodes, tau, interpolated + interp_booked), unresolved: false, lost: Some(t), readings, photons, fast_account: (0.0, 0.0), walked, hazard: start_hazard, jump_work, path: Some(path), work: Work(work) });
                         }
                     }
                 }
@@ -847,26 +862,63 @@ impl Step {
         let mut fast_k: Option<([Herm; 3], [Mat; 3])> = None;
         let mut fast_account = (0.0, 0.0);
         if let Some((minus, plus)) = &ends {
-            let times = [t0, tm, t0 + tau];
-            let own = |node: &Node, t: f64| -> Result<([Mat; 3], Work), StepError> {
-                let ph: Vec<C64> = beats.iter().map(|b| C64::cis(-b * t)).collect();
-                total_force(node, &ph).map_err(StepError::Failed)
-            };
-            let ((fm, w0), (f0, w1), (fp, w2)) = (own(minus, times[0])?, own(&mid, times[1])?, own(plus, times[2])?);
-            work += w0.0 + w1.0 + w2.0;
             let beat = nu.iter().map(|v| v.abs()).fold(0.0, f64::max);
             let _pk = crate::prof::section(crate::prof::Id::KfTotal);
-            let slope: [Mat; 3] = std::array::from_fn(|a| Mat { rows: n, cols: n, data: fp[a].data.iter().zip(&fm[a].data).map(|(p, m)| (*p - *m).scale(1.0 / tau)).collect() });
-            work += 6.0 * (n * n) as f64;
-            let (k, account, w) = fast_noise_on_step(&mid, &ctx.blocks, tm, &f0, &slope, v, &state_doppler, beat).map_err(StepError::Failed)?;
-            work += w.0;
-            fast_account = (account.0 * tau, account.1 * tau);
-            fast_k = Some((k, f0));
+            // LIMIT_S part 2: the one place both steps take the fast part from (`explicit_fast_part`)
+            let xf = motion_core::kt::rdtsc();
+            let (k, account) = explicit_fast_part([minus, &mid, plus], [t0, tm, t0 + tau], &beats, &ctx.blocks, v, &state_doppler, beat, tau, &mut work)?;
+            if KT16.load(std::sync::atomic::Ordering::Relaxed) {
+                // LIMIT_S part 8 (diagnostic): the existing step's fast part, TSC cycles
+                EXT_FAST.with(|c| c.set(c.get() + motion_core::kt::rdtsc().wrapping_sub(xf)));
+            }
+            fast_account = account;
+            fast_k = Some(k);
         }
         let fast = fast_k.as_ref().map(|(k, f)| (k, f));
-        let (rate, drift, scale, w) = diffusion(&channels, model.classes(), &gradient, fast, &x_m);
+        let (mut rate, drift, mut scale, w) = diffusion(&channels, model.classes(), &gradient, fast, &x_m);
         work += w.0;
-        let (lambda, w) = factor(&rate, scale, 4 * n + 13);
+        // LIMIT_S research (`noise::pending_on`, LIMIT_N2 §5): the fast part's non-positive part kept pending.
+        let mut pending_end = state.pending;
+        if fast.is_some() && crate::noise::pending_on() {
+            let within = crate::noise::LAST_WITHIN.with(|c| c.get());
+            let cov: motion_core::Mat3 = std::array::from_fn(|a| std::array::from_fn(|b| state.pending[a][b] + tau * within[a][b]));
+            let (drawn, pending) = crate::noise::split3(&cov);
+            for a in 0..3 {
+                for b in 0..3 {
+                    rate[a][b] += drawn[a][b] / tau - within[a][b];
+                }
+                scale = scale.max(drawn[a][a] / tau);
+            }
+            // part 2: the tests' sums (LIMIT_N2 §5.6): what is drawn and kept against τW
+            crate::noise::NX_SUMS.with(|c| {
+                let mut x = c.get();
+                x[0] += tau * within[2][2];
+                x[1] += drawn[2][2];
+                x[2] += pending[2][2] - state.pending[2][2];
+                // the split's rounding is relative to what it splits, pending + τW
+                let size = (0..3).flat_map(|a| (0..3).map(move |b| (a, b))).map(|(a, b)| (tau * within[a][b]).abs().max(cov[a][b].abs())).fold(0.0, f64::max);
+                let off = (0..3).flat_map(|a| (0..3).map(move |b| (a, b))).map(|(a, b)| (drawn[a][b] + pending[a][b] - state.pending[a][b] - tau * within[a][b]).abs()).fold(0.0, f64::max);
+                if size > 0.0 {
+                    x[3] = x[3].max(off / size);
+                }
+                c.set(x);
+            });
+            pending_end = pending;
+            work += 600.0;
+        }
+        let (lambda, w) = if fast.is_some() && crate::noise::pending_on() {
+            crate::noise::factor_strict(&rate, scale, 4 * n + 13).map_err(|least| refuse(format!("the diffusion's rate is not positive semidefinite (least eigenvalue {least:.3e})"), work))?
+        } else {
+            factor(&rate, scale, 4 * n + 13)
+        };
+        if fast.is_some() && crate::noise::NX_RECORD.load(std::sync::atomic::Ordering::Relaxed) {
+            crate::noise::NX_SUMS.with(|c| {
+                let mut x = c.get();
+                x[4] += tau * (0..3).map(|k| lambda[2][k] * lambda[2][k]).sum::<f64>();
+                x[5] += tau;
+                c.set(x);
+            });
+        }
         work += w.0;
         let _pb = crate::prof::section(crate::prof::Id::Brownian);
         let (dw, dz, w) = brownian.increment(t0, t0 + tau);
@@ -897,9 +949,9 @@ impl Step {
             moment: dz,
             hbar_over_mass: hm,
         };
-        *state = State { t: t0 + tau, r: r1, kappa: k1, psi: psi.iter().map(|c| c.scale(scale)).collect(), jumps: state.jumps, log_norm: law_a, cut: weighed };
+        *state = State { t: t0 + tau, r: r1, kappa: k1, psi: psi.iter().map(|c| c.scale(scale)).collect(), jumps: state.jumps, log_norm: law_a, cut: weighed, pending: pending_end };
         work += n as f64 * (ELEMENTARY + 2.0 * COMPLEX);
-        Ok(Stepped { deviation: deviation(&nodes, tau, interpolated), unresolved: false, lost: None, readings, photons, fast_account, walked, hazard: start_hazard, jump_work, path: Some(path), work: Work(work) })
+        Ok(Stepped { deviation: deviation(&nodes, tau, interpolated + interp_booked), unresolved: false, lost: None, readings, photons, fast_account, walked, hazard: start_hazard, jump_work, path: Some(path), work: Work(work) })
     }
 }
 
@@ -931,9 +983,55 @@ struct Known {
     x: Option<Vec<C64>>,
 }
 
+/// LIMIT_S part 4 (`LIMS_INTERPB=1`): book the three nodes' quadratic in s along the step's path.
+pub(crate) static INTERP_BOOK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// LIMIT_S part 4: a bound (rad, relative state error) on the step's error from taking each slot's generator along the
+/// path as the quadratic through the three nodes at s = −½, 0, ½ (s = t/τ − ½), from the nodes' own data: each node
+/// also holds ∂_i G_k, so the path slope τ v·∇G_k at each node is known. The quadratic q misses the slopes by δ_j; the
+/// quintic Hermite interpolant H through values and slopes is H = q + ω₃·ρ (ω₃ = s³ − s/4, zero at the nodes, ω₃' = ½,
+/// −¼, ½ there) with ρ the quadratic through ρ_j = δ_j/ω₃'(s_j). |G − q| ≈ |ω₃ρ| (the embedded pair: the Hermite
+/// interpolant is three orders better); the bound is Σ_slots max_s max_e |ω₃(s)ρ_e(s)|·τ (the same measure as the
+/// truth test `LIMS_INTERP`). The one implementation both steps book. Work: ~ 12·slots·n² flops.
+pub(crate) fn interp_bound(nodes: &[&Node], slots: usize, v: &Vec3, tau: f64) -> f64 {
+    if nodes.len() != 3 {
+        return 0.0;
+    }
+    let n = nodes[1].dimension();
+    const S: [f64; 7] = [-0.4, -0.2887, -0.15, 0.0, 0.15, 0.2887, 0.4];
+    let mut total = 0.0;
+    for k in 0..slots {
+        let g: [&[C64]; 3] = std::array::from_fn(|j| nodes[j].generator(k));
+        let grad: [[&[C64]; 3]; 3] = std::array::from_fn(|j| std::array::from_fn(|i| nodes[j].gradient(i, k)));
+        let mut most = 0.0f64;
+        for e in 0..n * n {
+            let (gm, g0, gp) = (g[0][e], g[1][e], g[2][e]);
+            // q(s) = g0 + c1 s + c2 s², q'(s) = c1 + 2 c2 s
+            let c1 = gp - gm;
+            let c2 = (gp + gm - g0.scale(2.0)).scale(2.0);
+            let slope = |j: usize| -> C64 { (0..3).fold(C64::ZERO, |acc, i| acc + grad[j][i][e].scale(v[i] * tau)) };
+            let d: [C64; 3] = [slope(0) - (c1 - c2), slope(1) - c1, slope(2) - (c1 + c2)];
+            if d.iter().all(|z| *z == C64::ZERO) {
+                continue;
+            }
+            let r = [d[0].scale(2.0), d[1].scale(-4.0), d[2].scale(2.0)];
+            for &s in &S {
+                let l = [2.0 * s * s - s, 1.0 - 4.0 * s * s, 2.0 * s * s + s];
+                let rho = r[0].scale(l[0]) + r[1].scale(l[1]) + r[2].scale(l[2]);
+                most = most.max((rho.scale(s * s * s - 0.25 * s)).abs());
+            }
+        }
+        total += most;
+    }
+    total * tau
+}
+
 /// A model node, timed under the `prof` feature.
 fn node_at(model: &Model, r: &Vec3, kappa: &Vec3, t: f64, making: Making) -> Result<NodeRef, String> {
     let _p = crate::prof::section(crate::prof::Id::Node);
     let _kt = motion_core::kt::enter(motion_core::kt::STEP_NODE);
     model.node(*r, *kappa, t, making)
 }
+
+include!("limit_f_step.rs");
+include!("limit_s_explicit.rs");
