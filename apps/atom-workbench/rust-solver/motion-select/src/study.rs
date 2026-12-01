@@ -153,6 +153,13 @@ pub(crate) fn m2noz2() -> bool {
     static C: OnceLock<bool> = OnceLock::new();
     flag("ZLC_M2NOZ2", &C)
 }
+/// LIMIT-M2 (item 6, ZLC_M2TOG): candidates walked together take their kept walks from the stash (a round again on a
+/// longer L extends them), as one walked alone does: the readings no longer depend on how many walk together (the
+/// pool's threads over the paths).
+pub(crate) fn m2tog() -> bool {
+    static C: OnceLock<bool> = OnceLock::new();
+    flag("ZLC_M2TOG", &C)
+}
 pub(crate) fn nox1() -> bool {
     static C: OnceLock<bool> = OnceLock::new();
     flag("ZLC_NOX1", &C)

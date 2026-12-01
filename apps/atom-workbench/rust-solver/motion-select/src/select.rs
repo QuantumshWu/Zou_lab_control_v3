@@ -1212,9 +1212,17 @@ pub fn select(
                     }
                     if !batch.is_empty() {
                         let t_b = std::time::Instant::now();
-                        let mut list: Vec<(&Model, bool, Option<paths::Kept>)> = vec![(&model, false, None)];
+                        // LIMIT-M2 (item 6, ZLC_M2TOG): each one's kept walk from the stash, as `assess` takes it alone.
+                        let from_stash = |p: &Retained| -> Option<paths::Kept> {
+                            if !crate::study::m2tog() {
+                                return None;
+                            }
+                            let mut st = stash.borrow_mut();
+                            st.iter().position(|(q, at, _)| q == p && *at == paths.spacing).map(|i| st.remove(i).2)
+                        };
+                        let mut list: Vec<(&Model, bool, Option<paths::Kept>)> = vec![(&model, false, from_stash(&c.p))];
                         for &j in &batch {
-                            list.push((&made[j].as_ref().expect("priced").0, false, None));
+                            list.push((&made[j].as_ref().expect("priced").0, false, from_stash(&nominations[j].p)));
                         }
                         let results = paths::walk_kept_many(&paths, &reference, list);
                         let mut pw = prewalked.borrow_mut();
