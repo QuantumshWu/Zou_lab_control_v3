@@ -2032,6 +2032,9 @@ fn probe_spacing(scouted: &Scouted, reference: &Model, pilot: &Model, walks: &dy
             let _ = crate::selk::kernel::ord2_would_take();
         }
         let (e, w) = paths::probe(&at, reference, pilot, k)?;
+        // The would-be count of the reference's and G's first-order nodes at this level alone (before the probe top's
+        // walks add theirs).
+        let would = if porder { crate::selk::kernel::ord2_would_take() * motion_core::COMPLEX } else { 0.0 };
         work += w;
         levels.push((h, e));
         crate::study::yt(&format!("probe level h {h:.4}"));
@@ -2092,7 +2095,6 @@ fn probe_spacing(scouted: &Scouted, reference: &Model, pilot: &Model, walks: &dy
         // looking). Taken where the second order passes here; else back to the first order and halved.
         if let ProbeNext::Halve(why) = next {
             if porder && h > finest && sub == 1 {
-                let would = crate::selk::kernel::ord2_would_take() * motion_core::COMPLEX;
                 let (halving, up) = (2.0 * w.0, w.0 + would);
                 if up < halving {
                     crate::study::ORD2_UP.store(true, std::sync::atomic::Ordering::Relaxed);
