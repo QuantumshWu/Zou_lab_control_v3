@@ -21,8 +21,8 @@ use super::ws::{self, WMat};
 use std::time::Instant;
 
 /// The parts, in `Tally`'s order.
-pub(crate) const PARTS: [&str; 18] = ["eig", "lab", "kraus", "C", "X1", "map", "dualY", "K", "Kf", "rest", "rates", "Ldot", "solve", "decomp", "refine", "sector", "Lddot", "solve2"];
-const NP: usize = 18;
+pub(crate) const PARTS: [&str; 22] = ["eig", "lab", "kraus", "C", "X1", "map", "dualY", "K", "Kf", "rest", "rates", "Ldot", "solve", "decomp", "refine", "sector", "Lddot", "solve2", "L2raw", "L2a2", "L2fill", "L2prod"];
+const NP: usize = 22;
 
 /// Counted complex multiply-adds and seconds per part, over the nodes made.
 #[derive(Default, Clone, Debug)]
@@ -163,6 +163,10 @@ pub(crate) struct Scratch {
     snf: Mat,
     sxn: Mat,
     syz: Mat,
+    // LIMIT-M3 (item 2, ZLC_M3L2): G̈'s places and values on a touched block, L̈_c on a channel's pattern.
+    gpl: Vec<usize>,
+    gval: Vec<C64>,
+    ldd: Vec<C64>,
 }
 
 fn shape(m: &mut Mat, rows: usize, cols: usize) {
@@ -460,8 +464,14 @@ pub(crate) fn build_with2(node: &Node, velocity: Option<[f64; 3]>, ord2: Option<
     tally.add(2, cm, &mut at);
     // ZLC_KCBLK: the block maps (ground blocks with their eig block, place blocks (block, base, len), rows and places).
     let kcblk = envf(&KCBLK, "ZLC_KCBLK");
+    // LIMIT-M2 (ZLC_M2BLK): the block maps made for C̈ too.
+    static M2BLK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let m2blk = ord2.is_some() && envf(&M2BLK, "ZLC_M2BLK");
+    // LIMIT-M3 (item 2, ZLC_M3L2): the second order's raw parts where they are read (`second_gdd_at`, `second_ldd_same`).
+    static M3L2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let m3l2 = || envf(&M3L2, "ZLC_M3L2");
     let (mut gb, mut xb, mut row_of, mut slot): (Vec<(usize, Vec<usize>)>, Vec<(usize, usize, usize)>, Vec<usize>, Vec<(bool, usize)>) = Default::default();
-    if kcblk {
+    if kcblk || m2blk {
         for i in 0..g {
             match gb.iter_mut().find(|(b, _)| *b == block_of[i]) {
                 Some((_, v)) => v.push(i),
@@ -781,10 +791,20 @@ pub(crate) fn build_with2(node: &Node, velocity: Option<[f64; 3]>, ord2: Option<
             // C̈·[I; X̃] + 2·Ċ_F·Ẋ and the block parts of Â₂ on [I; X̃] and of 2Â on [0; Ẋ]; 𝒮(Ẍ) = −(L₂₃_Q − X̃·L₂₃_P)
             // + 2·Ẋ·Λ̃₁ (= the product's −(L2_Q − X̃L2_P) − 2[(L3_Q − X̃L3_P) − Ẋ·L1_P] + 2Ẋ·R_Ẋ); Λ̃₂ = L₂₃_P + R_Ẍ.
             let mut cm = 0.0;
+            let mut given = 0.0;
             let mut u = ws::zeros(r, s);
             let mut l23 = ws::zeros(s, d);
             if o2.lo.is_some() || o2.hi.is_some() {
-                let (gdd, sparse, _) = motion_model::riccati::second_parts(n, o2.lo, rates, o2.hi)?;
+                // LIMIT-M3 (item 2, ZLC_M3L2): the raw parts where they are read, else `second_parts` whole.
+                let fast = m3l2() && (0..rates.channels.len()).all(|c| [o2.lo, o2.hi].into_iter().flatten().all(|o| o.channels.get(c).is_some_and(|x| x.at == rates.channels[c].at)));
+                let (gdd, sparse) = if fast {
+                    (Mat::default(), Vec::new())
+                } else {
+                    let (gdd, sparse, _) = motion_model::riccati::second_parts(n, o2.lo, rates, o2.hi)?;
+                    (gdd, sparse)
+                };
+                tally.add(18, 0.0, &mut at);
+                let c_a2 = cm;
                 // Â₂_x = W_x·(−iG̈|_x)·V_x per touched block.
                 let mut ahat2: Vec<WMat> = (0..nbl).map(|_| WMat(Mat::default())).collect();
                 for &xb in ublocks {
@@ -792,23 +812,48 @@ pub(crate) fn build_with2(node: &Node, velocity: Option<[f64; 3]>, ord2: Option<
                     let bl = &eig.eig.blocks[xb];
                     let bx = bl.len();
                     let mut mx = ws::zeros(bx, bx);
+                    if fast {
+                        sc.gpl.clear();
+                        for i in 0..bx {
+                            for j in 0..bx {
+                                sc.gpl.push(bl[i] * n + bl[j]);
+                            }
+                        }
+                        sc.gval.clear();
+                        sc.gval.resize(bx * bx, C64::ZERO);
+                        motion_model::riccati::second_gdd_at(o2.lo, rates, o2.hi, &sc.gpl, &mut sc.gval)?;
+                        for (z, y) in mx.data.iter_mut().zip(&sc.gval) {
+                            *z = C64::new(y.im, -y.re);
+                        }
+                    } else {
                     for i in 0..bx {
                         for j in 0..bx {
                             let z = gdd.data[bl[i] * n + bl[j]];
                             mx.data[i * bx + j] = C64::new(z.im, -z.re);
                         }
                     }
+                    }
                     let t1 = ws::mul(&e.left, &mx);
                     ahat2[xb] = ws::mul(&t1, &e.right);
                     cm += 2.0 * (bx * bx * bx) as f64;
                 }
+                tally.add(19, cm - c_a2, &mut at);
+                let c_fill = cm;
                 // C̈ = Σ_c L̈⊗L̄ + 2L̇⊗L̇̄ + L⊗L̈̄ by one product: M = [𝒜̈, 𝒜̇]·[𝒜; 𝒜̇]† (g·m × g·m over 2N),
                 // C̈_(ij),(ab) = M[(i,a),(j,b)] + conj(M[(j,b),(i,a)]) (𝒜̇𝒜̇† Hermitian: its two halves are the 2L̇⊗L̇̄).
-                let nc = sparse.len();
+                let nc = if fast { rates.channels.len() } else { sparse.len() };
                 let gm = g * m;
                 shape(&mut sc.gcat, gm, 2 * nc);
                 shape(&mut sc.tcat, 2 * nc, gm);
-                for (c, (pat, [ldd, ldot, l])) in sparse.iter().enumerate() {
+                for c in 0..nc {
+                    let (pat, ldd, ldot, l): (&[(usize, usize)], &[C64], &[C64], &[C64]) = if fast {
+                        motion_model::riccati::second_ldd_same(o2.lo, rates, o2.hi, c, &mut sc.ldd);
+                        let ch = &rates.channels[c];
+                        (&ch.at, &sc.ldd, &ch.ldot, &ch.l)
+                    } else {
+                        let (pat, [ldd, ldot, l]) = &sparse[c];
+                        (pat, ldd, ldot, l)
+                    };
                     for (e, &(i, kk)) in pat.iter().enumerate() {
                         let lk = local[kk];
                         if i >= g || lk == usize::MAX {
@@ -828,12 +873,18 @@ pub(crate) fn build_with2(node: &Node, velocity: Option<[f64; 3]>, ord2: Option<
                 for z in sc.tcat.data.iter_mut() {
                     *z = z.conj();
                 }
+                tally.add(20, cm - c_fill, &mut at);
+                let c_prod = cm;
+                let mut cdd_f = ws::zeros(r, qn);
+                if m2blk {
+                    // C̈_S into u, C̈_F, on the member block pairs alone.
+                    cm += blocked(&sc.gcat, &sc.tcat, true, &gb, &xb, &member, nbl, m, g, &row_of, &slot, &mut u, &mut cdd_f);
+                } else {
                 Mat::mul_into(&sc.gcat, &sc.tcat, &mut sc.cfull);
                 cm += (gm * gm * 2 * nc) as f64;
                 let mm = &sc.cfull.data;
                 let at2 = |i: usize, jj: usize, pl: usize| mm[(i * m + pl / m) * gm + jj * m + pl % m] + mm[(jj * m + pl % m) * gm + i * m + pl / m].conj();
                 // C̈·[I; X̃] (r × s).
-                let mut cdd_f = ws::zeros(r, qn);
                 for (row, &(i, jj)) in rr.iter().enumerate() {
                     for (j, &pl) in p.iter().enumerate() {
                         u.data[row * s + j] = at2(i, jj, pl);
@@ -842,6 +893,9 @@ pub(crate) fn build_with2(node: &Node, velocity: Option<[f64; 3]>, ord2: Option<
                         cdd_f.data[row * qn + j] = at2(i, jj, pl);
                     }
                 }
+                }
+                tally.add(21, cm - c_prod, &mut at);
+                given = cm;
                 let cx = ws::mul(&cdd_f, &x);
                 cm += (r * qn * s) as f64;
                 for (z, y) in u.data.iter_mut().zip(&cx.data) {
@@ -884,7 +938,7 @@ pub(crate) fn build_with2(node: &Node, velocity: Option<[f64; 3]>, ord2: Option<
             for ((z, a), b) in rhs2.data.iter_mut().zip(&xl.data).zip(&xdl.data) {
                 *z = -(*z - *a) + b.scale(2.0);
             }
-            tally.add(16, cm, &mut at);
+            tally.add(16, cm - given, &mut at);
             let (ydd, rdd, c3, _) = sv.solve(&rhs2, sc)?;
             let mut lt2 = l23p.into_mat();
             lt2.add_scaled(C64::ONE, &rdd);

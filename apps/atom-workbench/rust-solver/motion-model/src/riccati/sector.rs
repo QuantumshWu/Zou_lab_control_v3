@@ -961,6 +961,106 @@ pub fn frame_of(node: &Node) -> Option<std::sync::Arc<Vec<f64>>> {
     Some(f)
 }
 
+/// LIMIT-M3 (item 2): `second_parts`' G̈ at the flat places `places` (row·n + column) alone, into `out` -- the same
+/// arithmetic element by element, no n × n matrix made (the prototype reads G̈ on its touched blocks only). `Err` as
+/// `second_parts`.
+pub fn second_gdd_at(prev: Option<&Rates>, cur: &Rates, next: Option<&Rates>, places: &[usize], out: &mut [C64]) -> Result<(), String> {
+    if prev.is_none() && next.is_none() {
+        return Err("the second derivative wants a neighbouring node".into());
+    }
+    for other in [prev, next].into_iter().flatten() {
+        if other.g.len() != cur.g.len() || other.parts.len() != cur.parts.len() || other.parts.iter().zip(&cur.parts).any(|(a, b)| a.len() != b.len()) {
+            return Err("the neighbouring node's slots or channels differ".into());
+        }
+    }
+    for z in out.iter_mut() {
+        *z = C64::ZERO;
+    }
+    let half = C64::new(0.0, -0.5);
+    // `second_parts`' `diff`, one element: first (second = false) or second difference of f at the three nodes.
+    let w = match (prev, next) {
+        (Some(p), Some(q)) => {
+            let (h1, h2) = (cur.t - p.t, q.t - cur.t);
+            (h1, h2, h1 * h2 * (h1 + h2))
+        }
+        (Some(p), None) => (cur.t - p.t, 0.0, 0.0),
+        (None, Some(q)) => (0.0, q.t - cur.t, 0.0),
+        (None, None) => unreachable!(),
+    };
+    let diff = |fm: Option<C64>, f0: C64, fp: Option<C64>, second: bool| -> C64 {
+        match (fm, fp) {
+            (Some(fm), Some(fp)) => {
+                let (h1, h2, den) = w;
+                let (up, down) = (fp - f0, f0 - fm);
+                if second {
+                    (up.scale(h1) - down.scale(h2)).scale(2.0 / den)
+                } else {
+                    (up.scale(h1 * h1) + down.scale(h2 * h2)).scale(1.0 / den)
+                }
+            }
+            (Some(fm), None) if !second => (f0 - fm).scale(1.0 / w.0),
+            (None, Some(fp)) if !second => (fp - f0).scale(1.0 / w.1),
+            _ => C64::ZERO,
+        }
+    };
+    for k in 0..cur.g.len() {
+        let rate = C64::new(0.0, -cur.beats[k]);
+        let ph = cur.phases[k];
+        for (o, &idx) in out.iter_mut().zip(places) {
+            let a_dot = diff(prev.map(|r| r.a[k].data[idx]), cur.a[k].data[idx], next.map(|r| r.a[k].data[idx]), false);
+            let (dm, d0, dp) = (prev.map(|r| r.decay[k].data[idx]), cur.decay[k].data[idx], next.map(|r| r.decay[k].data[idx]));
+            let g1 = diff(dm, d0, dp, false);
+            let g2 = diff(dm, d0, dp, true);
+            let gk_dot = cur.a[k].data[idx] + half * g1;
+            let gk_ddot = a_dot + half * g2;
+            let x = rate * rate * cur.g[k].data[idx] + (rate * gk_dot).scale(2.0) + gk_ddot;
+            *o = o.mul_add(x, ph);
+        }
+    }
+    Ok(())
+}
+
+/// LIMIT-M3 (item 2): `second_parts`' L̈_c of channel `c` where the neighbours' patterns are the node's own (the
+/// common case; their union is then the node's pattern, and L̇_c, L_c there are the node's `ChannelRates`): into
+/// `ldd` on the node's pattern, the same arithmetic element by element, no vector made. False (nothing written)
+/// where a neighbour's pattern differs -- the caller takes `second_parts`. Precondition: `second_gdd_at`'s checks
+/// passed.
+pub fn second_ldd_same(prev: Option<&Rates>, cur: &Rates, next: Option<&Rates>, c: usize, ldd: &mut Vec<C64>) -> bool {
+    let at = &cur.channels[c].at;
+    for o in [prev, next].into_iter().flatten() {
+        if o.channels[c].at != *at {
+            return false;
+        }
+    }
+    let m = at.len();
+    ldd.clear();
+    ldd.resize(m, C64::ZERO);
+    let t0 = cur.t;
+    for (j, part) in cur.parts[c].iter().enumerate() {
+        let rate = C64::new(0.0, -cur.beats[part.slot]);
+        let ph = cur.phases[part.slot];
+        let (value, grad) = (&part.value, &part.grad);
+        let gm = prev.map(|r| &r.parts[c][j].grad);
+        let gp = next.map(|r| &r.parts[c][j].grad);
+        for e in 0..m {
+            // `sparse_diff` at e.
+            let l_dot = match (gm, gp) {
+                (Some(fm), Some(fp)) => {
+                    let (h1, h2) = (t0 - prev.unwrap().t, next.unwrap().t - t0);
+                    let den = h1 * h2 * (h1 + h2);
+                    ((fp[e] - grad[e]).scale(h1 * h1) + (grad[e] - fm[e]).scale(h2 * h2)).scale(1.0 / den)
+                }
+                (Some(fm), None) => (grad[e] - fm[e]).scale(1.0 / (t0 - prev.unwrap().t)),
+                (None, Some(fp)) => (fp[e] - grad[e]).scale(1.0 / (next.unwrap().t - t0)),
+                (None, None) => C64::ZERO,
+            };
+            let x = rate * rate * value[e] + (rate * grad[e]).scale(2.0) + l_dot;
+            ldd[e] = ldd[e].mul_add(x, ph);
+        }
+    }
+    true
+}
+
 /// LIMIT-M2 (research; the selection's prototype reads it too): L̂̈'s raw parts at a node from its Rates and its
 /// neighbours' (`Sector::second_derivative_op`'s first half, moved here unchanged): G̈_lab (n × n) and per channel its
 /// union pattern with L̈_c, L̇_c, L_c there. `Err` as `second_derivative_op`. Work: counted as there.
