@@ -203,6 +203,7 @@ fn taylor(o: &Omega, y: &Mat, work: &mut Work) -> Mat {
         let mut buffers = cell.borrow_mut();
         let (term, next) = &mut *buffers;
         for _ in 0..o.segments {
+            let _kt = motion_core::kt::enter(if sum.cols > 1 { motion_core::kt::ADV_SEG_MAT } else { motion_core::kt::ADV_SEG_VEC });
             (term.rows, term.cols) = (sum.rows, sum.cols);
             term.data.clear();
             term.data.extend_from_slice(&sum.data);
@@ -465,6 +466,7 @@ impl Cell {
         if let Some((_, v)) = self.steps.lock().expect("the cell's steps").iter().find(|(k, _)| *k == key) {
             return Ok(v.clone());
         }
+        let _kt = motion_core::kt::enter(motion_core::kt::ADV_SUBS);
         let n = substeps.max(1);
         let hp = (b - a) / n as f64;
         let mut out = Vec::with_capacity(n);
@@ -503,6 +505,7 @@ impl Cell {
 
     /// One sub-step on columns (k × m), its moments formed once. Work: k² moments, k²·m products, the basis changes.
     fn step(sub: &Sub, x: &Mat, work: &mut Work) -> Mat {
+        let _kt = motion_core::kt::enter(motion_core::kt::ADV_STEP);
         let k = sub.lambda.len();
         let (xh, w) = Mat::mul(&sub.w_inv, x);
         *work += w;
@@ -530,6 +533,7 @@ impl Cell {
     /// The node-frozen decomposition (made once). Work: counted where made.
     fn frozen(&self, work: &mut Work) -> Result<&Frozen, String> {
         let made = self.frozen.get_or_init(|| {
+            let _kt = motion_core::kt::enter(motion_core::kt::ADV_FROZEN);
             let mut w = Work::default();
             let (e, wk) = eig(&self.g0).map_err(|e| format!("the cell's generator does not decompose ({e:?})"))?;
             w += wk;
@@ -597,6 +601,7 @@ impl Cell {
         if let Some((_, o)) = self.omegas.lock().expect("the cell's sub-steps").iter().find(|(k, _)| *k == key) {
             return o.clone();
         }
+        let _kt = motion_core::kt::enter(motion_core::kt::ADV_OMEGA);
         let (k, a) = (f.lambda.len(), 0.5 * hp);
         let (om, norm) = Cell::omega_of(f, s0, hp, work);
         let segments_f = norm.ceil().max(1.0);
@@ -617,6 +622,7 @@ impl Cell {
     /// One node-frozen sub-step on columns x̂ (eigenbasis): e^{Λh′/2}·e^{Ω̃}·e^{Λh′/2}, e^{Ω̃} by Taylor in its
     /// segments. Work: the halves' and the Taylor's products, counted.
     fn frozen_step(o: &Omega, x: &Mat, work: &mut Work) -> Mat {
+        let _kt = motion_core::kt::enter(motion_core::kt::ADV_TAYLOR);
         let k = o.half.len();
         let half = |m: &Mat, work: &mut Work| -> Mat {
             let mut out = m.clone();

@@ -9,7 +9,7 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
 
-pub const N: usize = 72;
+pub const N: usize = 80;
 /// LIMIT-K round 7 (item 7): motion-step's profiled sections, class STEP_SECTIONS + section id.
 pub const STEP_SECTIONS: usize = 48;
 pub const NONE: usize = 0;
@@ -57,6 +57,18 @@ pub const STEP_NODE: usize = 44;
 pub const STEP_ATTEMPT: usize = 45;
 pub const SCOUT_PAIR: usize = 46;
 pub const K_OTHER2: usize = 43;
+/// LIMIT-M6 (measurement): the advance's parts -- a sub-step's Ω̃ made, the frozen form's Taylor steps, a sub-step's
+/// decomposition made (the per-sub-step form), its step applied, the hand-off between the nodes, the frozen cell's
+/// decomposition made.
+pub const ADV_OMEGA: usize = 72;
+pub const ADV_TAYLOR: usize = 73;
+pub const ADV_SUBS: usize = 74;
+pub const ADV_STEP: usize = 75;
+pub const ADV_HAND: usize = 76;
+pub const ADV_FROZEN: usize = 77;
+/// LIMIT-M6: one Taylor segment on many columns (a map) and on one (a state).
+pub const ADV_SEG_MAT: usize = 78;
+pub const ADV_SEG_VEC: usize = 79;
 
 pub static NAMES: [&str; N] = [
     "none", "select (main, rest)", "R scan rest", "R point node", "R kernel build", "R eig+cells", "R advance", "R read+record+check",
@@ -65,6 +77,7 @@ pub static NAMES: [&str; N] = [
     "model build", "errors", "J_lin sweep", "R segment wait", "K(cand) point node", "K(cand) kernel", "K(cand) advance", "K(cand) read",
     "K(cand) back sweep", "R read: K_f F products", "R walk loop", "scout", "point: decay+probes", "R read: record_of", "R read: sufficiency", "R read ops (per node)", "R read check (K6)", "K(cand) cells+ops", "K(cand) scan rest", "step: node (model.node)", "step: attempt (rest)", "scout: pairing", "-",
     "S step (total)", "S reference", "S node", "S hazard", "S picture: decompose + transform", "S quadrature: envelope", "S propagate: begin (routes)", "S propagate: state_at", "S quadrature: panels (states, sums, law)", "S quadrature: cut choose", "S quadrature: cut panels", "S jump: search", "S jump: photon", "S kick", "S diffusion", "S brownian", "S kf (total)", "S kf: decompose", "S kf: sector", "S kf: fold_slow", "S kf: fast_noise", "S kf: first order", "S channels", "S -",
+    "adv: omega made", "adv: taylor steps", "adv: subs made (eig)", "adv: sub-step applied", "adv: hand-off", "adv: frozen made (eig)", "adv: taylor segment (map)", "adv: taylor segment (state)",
 ];
 
 pub struct Block {

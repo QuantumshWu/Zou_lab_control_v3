@@ -826,11 +826,13 @@ fn advance(a: &PNode, b: &PNode, x: &[C64], o: usize, lag: bool, nsub: usize, ca
             (x1, r1)
         }
     };
+    let _kh = motion_core::kt::enter(motion_core::kt::ADV_HAND);
     let full = a.lift(&x1, o, lag, delta);
     let (kk, _) = Mat::mul(&b.kn.w, &a.kn.v);
     let (t1, _) = Mat::mul(&kk, &full);
     let (rb, _) = Mat::mul(&t1, &kk.adjoint());
     let x2: Vec<C64> = b.kn.p.iter().map(|&pl| rb.data[pl]).collect();
+    drop(_kh);
     let (x3, r2) = match b.taylor_apply(delta, &x2) {
         Some(done) => done,
         None => {
@@ -1795,6 +1797,7 @@ fn advance_mapped(a: &PNode, b: &PNode, x: &[C64], lag: bool, nsub: usize, rs: &
             (u, r)
         }
     };
+    let _kh = motion_core::kt::enter(motion_core::kt::ADV_HAND);
     let ka = &a.kn;
     let (m, sa, sb) = (ka.m, ka.p.len(), b.kn.p.len());
     // Z at the boundary (q × s): X, with X¹ and δ·Ẋ where the orders are solved (the product's `Slow::lift`).
@@ -1827,11 +1830,11 @@ fn advance_mapped(a: &PNode, b: &PNode, x: &[C64], lag: bool, nsub: usize, rs: &
         }
     }
     let (full, _) = Mat::mul(&tv, &kk.adjoint());
-    let mut hand = Mat::zeros(sb, sa);
     for (i, &pl) in b.kn.p.iter().enumerate() {
         for j in 0..sa {
             hand.data[i * sa + j] = full.data[j * m * m + pl];
         }
+    }
     }
     let (x1, _) = u_out.apply(x);
     let (x2, _) = hand.apply(&x1);

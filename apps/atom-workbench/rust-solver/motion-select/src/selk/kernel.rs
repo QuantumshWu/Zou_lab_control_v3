@@ -33,7 +33,13 @@ pub(crate) struct Tally {
     /// LIMIT-K round 5: allocations by part (the test binary's allocator counts them on the thread, `NALLOC`).
     pub allocs: [f64; NP],
     pub last: u64,
+    /// LIMIT-M6 (measurement only): summed over the nodes -- n, m, s, q, r, the channels, the fold map's steps, the
+    /// two 𝒮 solves' steps (`DIMS`).
+    pub dims: [f64; 8],
 }
+
+/// LIMIT-M6: the names of `Tally::dims`.
+pub(crate) const DIMS: [&str; 8] = ["n", "m", "s", "q", "r", "nc", "maps", "solves"];
 
 thread_local! {
     /// LIMIT-K round 5: this thread's allocations so far (counted by the selk test binary's allocator).
@@ -59,6 +65,9 @@ impl Tally {
             self.secs[i] += o.secs[i];
             self.allocs[i] += o.allocs[i];
         }
+        for i in 0..8 {
+            self.dims[i] += o.dims[i];
+        }
         self.nodes += o.nodes;
     }
     pub(crate) fn line(&self) -> String {
@@ -71,7 +80,8 @@ impl Tally {
             ts += self.secs[i];
         }
         let al: String = (0..NP).map(|i| format!(" {}={:.0}", PARTS[i], self.allocs[i] / n)).collect();
-        format!("per node:{s} | total {:.3e} cmac {:.1} us ({:.3} ns/cmac) | allocs/node{al} total {:.0}", tc / n, ts / n * 1e6, ts / tc.max(1.0) * 1e9, self.allocs.iter().sum::<f64>() / n)
+        let dm: String = (0..8).map(|i| format!(" {}={:.2}", DIMS[i], self.dims[i] / n)).collect();
+        format!("per node:{s} | total {:.3e} cmac {:.1} us ({:.3} ns/cmac) | allocs/node{al} total {:.0} | mean{dm} nodes {}", tc / n, ts / n * 1e6, ts / tc.max(1.0) * 1e9, self.allocs.iter().sum::<f64>() / n, self.nodes)
     }
 }
 
@@ -578,6 +588,7 @@ pub(crate) fn build_with2(node: &Node, velocity: Option<[f64; 3]>, ord2: Option<
     // LIMIT-K round 4: the product's map iterated where it is (ZLC_MAPS without ZLC_XLEVEL, `riccati::fold_slow`'s
     // fixed point from X₁, at least ZLC_MAPS steps): X̃ = its last iterate before the last map, c its last ratio.
     MAP_RATIO.with(|c| c.set(0.0));
+    let mut map_steps = 0usize;
     if let Some(least) = maps_least() {
         let (mut wv, mut ga, mut ta, mut st, mut out) = (Mat::default(), Mat::default(), Mat::default(), Mat::default(), Mat::default());
         let mut xz = Mat::default();
@@ -607,6 +618,7 @@ pub(crate) fn build_with2(node: &Node, velocity: Option<[f64; 3]>, ord2: Option<
         first.extend_from_slice(&x.data);
         let it = motion_model::riccati::iterate::fixed_point(first, places.len(), least, &mut wk, map).ok_or("the fold's map does not converge")?;
         cm += mcm;
+        map_steps = it.steps;
         ws::give_buf(std::mem::replace(&mut x.data, it.x));
         ws::give_buf(it.next);
         MAP_RATIO.with(|c| c.set(it.ratio));
@@ -1140,6 +1152,9 @@ pub(crate) fn build_with2(node: &Node, velocity: Option<[f64; 3]>, ord2: Option<
         kf = Some(ops);
     }
     tally.nodes += 1;
+    for (i, v) in [n, m, s, qn, r, lab.jumps.len(), map_steps, steps[0] + steps[1]].into_iter().enumerate() {
+        tally.dims[i] += v as f64;
+    }
     let c_f = if envf(&KKEEP, "ZLC_KKEEP") || KEEP_CF.with(|c| c.get()) { c_f.into_mat() } else { Mat::default() };
     let c_s = c_s.into_mat();
     ws::give_buf(den);
