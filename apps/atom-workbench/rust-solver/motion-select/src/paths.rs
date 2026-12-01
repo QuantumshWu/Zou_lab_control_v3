@@ -920,6 +920,10 @@ fn finish(paths: &Paths, path: &Path, model: &Model, pw: &mut PathWalk) -> Resul
         let d = inner.iter().map(|c| c.d).fold(0.0, f64::max);
         let solve = inner.iter().map(|c| c.solve).fold(0.0, f64::max);
         pm.e_fold.push(if c_hat < 1.0 { d * grown + solve * a1 } else { f64::INFINITY });
+        // LIMIT-M3 (measurement only, ZLC_M3FOLDDIAG): e_fold's parts per path and window.
+        if std::env::var_os("ZLC_M3FOLDDIAG").is_some() {
+            eprintln!("M3FOLD states {} walk {} late {} window {wi} nodes {} d {d:.6e} solve {solve:.6e} a1 {a1:.6e} c_hat {c_hat:.6e} e_fold {:.6e}", model.retained().states.len(), path.walk, path.late as u8, inner.len(), pm.e_fold[wi]);
+        }
         // The window's own place in `Paths::windows`: the conversions pair the reference's and a candidate's records
         // window by window by it (spec 17 §2).
         let mut ww = WalkWindow { window: wi, ..WalkWindow::default() };
