@@ -198,6 +198,8 @@ pub(crate) struct Kernel {
     pub filon_est: f64,
     pub filon_retry: usize,
     pub filon_kmicro: f64,
+    /// LIMIT_S part 7: the points of the run a Filon rerun discarded (0 without a rerun; the counted work adds it)
+    pub fest_discard: usize,
     retrying: bool,
     bes2: Vec<f64>,
     pub magnus2: bool,
@@ -236,6 +238,8 @@ pub(crate) struct Kernel {
     pub x2_prev: Vec<C64>,
     pub node_n: Vec<f64>,
     pub node_x2s: Vec<C64>,
+    /// LIMIT_S part 7 (`LIMS_FDRESS=1`): what the walk stores at the Gauss nodes for the dressed quadrature
+    pub fd: crate::limit_s_fdress::FdStore,
 }
 
 fn tick(on: bool, t: &mut std::time::Instant, acc: &mut u64) {
@@ -296,6 +300,67 @@ fn spherical_bessels(x: f64, m: usize, out: &mut Vec<f64>) {
             }
         }
     }
+}
+
+/// LIMIT_S part 7: the spherical Bessels for the dressed quadrature's Filon weights and the Filon estimate (`LIMS_FEST`):
+/// as `spherical_bessels`, but the downward recursion started at m + 16 + |x| whatever its size (the old one stops at
+/// 127 and indexes past its 128-long store once m > 128 with |x| < m: the part-six FEST reruns panicked there).
+pub(crate) fn spherical_bessels_pub(x: f64, m: usize, out: &mut Vec<f64>) {
+    let ax = x.abs();
+    if ax < 1e-8 || ax >= m as f64 || m + 16 + (ax as usize) <= 127 {
+        return spherical_bessels(x, m, out);
+    }
+    out.clear();
+    out.resize(m, 0.0);
+    let (j0, j1) = (ax.sin() / ax, ax.sin() / (ax * ax) - ax.cos() / ax);
+    let top = m + 16 + ax as usize;
+    let inv = 1.0 / ax;
+    let (mut f1, mut f0) = (0.0f64, 1e-300f64);
+    let mut vals = vec![0.0f64; top + 1];
+    vals[top] = f0;
+    for l in (1..=top).rev() {
+        let fm = (2 * l + 1) as f64 * inv * f0 - f1;
+        f1 = f0;
+        f0 = fm;
+        vals[l - 1] = f0;
+        if f0.abs() > 1e200 {
+            for v in vals[l - 1..=top].iter_mut() {
+                *v *= 1e-200;
+            }
+            f0 *= 1e-200;
+            f1 *= 1e-200;
+        }
+    }
+    let norm = if j0.abs() > j1.abs() { j0 / vals[0] } else { j1 / vals[1] };
+    for l in 0..m {
+        out[l] = vals[l] * norm;
+    }
+    if x < 0.0 {
+        for (l, v) in out.iter_mut().enumerate() {
+            if l % 2 == 1 {
+                *v = -*v;
+            }
+        }
+    }
+}
+
+/// LIMIT_S part 7: P_l(t_i)·(2l + 1)·w_i, [i][l] (the Filon weights' rows, as the Filon section builds them).
+pub(crate) fn legendre_rows(rule: &motion_core::Rule, m: usize) -> Vec<f64> {
+    let mut leg = Vec::with_capacity(m * m);
+    for i in 0..m {
+        let t = rule.nodes[i];
+        let (mut p0, mut p1) = (1.0f64, t);
+        for l in 0..m {
+            let pl = if l == 0 { p0 } else { p1 };
+            leg.push(pl * (2 * l + 1) as f64 * rule.weights[i]);
+            if l >= 1 {
+                let p2 = ((2 * l + 1) as f64 * t * p1 - l as f64 * p0) / (l + 1) as f64;
+                p0 = p1;
+                p1 = p2;
+            }
+        }
+    }
+    leg
 }
 
 /// Per m the largest κ whose rule needs no more than m points (`points_for` at κ), for one tolerance; made once.
@@ -692,9 +757,15 @@ impl Kernel {
         let np_all = self.pairs.len();
         let pw_all: usize = self.maxpow.iter().map(|p| p + 1).sum();
         let nr = self.cands.len() - 1;
+        // LIMIT_S part 7 (`LIMS_FDRESS`): a rule the table cannot give (κ past its last entry: it answers its length,
+        // 400, which resolves nothing near κ) is no candidate
+        let fd_rule = crate::limit_s_fdress::FDRESS.load(std::sync::atomic::Ordering::Relaxed);
         let mut try_cap = |c: f64, spread: f64, nf: usize| {
             let kappa = 0.5 * (2.0 * (spread + tone) + tone + decay) * tau;
             let m = if nf > 0 { table.interp_points(kappa) } else { table.gauss_points(kappa) };
+            if fd_rule && m >= table.interp.len().min(table.gauss.len()) {
+                return;
+            }
             let cost = m as f64 * (40.0 + np_all as f64 * (pw_all as f64 + 10.0) + (kept_len - nf) as f64 * slots as f64) + nf as f64 * (0.5 * (m * m) as f64 + (m * slots) as f64);
             if cost < best_cost {
                 best_cost = cost;
@@ -990,6 +1061,36 @@ impl Kernel {
         self.node_err.clear();
         self.node_err.push(0.0);
         let mut gap_err = 0.0f64;
+        // LIMIT_S part 7 (`LIMS_FDRESS=1`): the pairs whose own rate the nodes resolve, the coupling entries whose
+        // micromotion they do not (the kernel's interpolation rule at this run's m); the node store emptied
+        let fd = crate::limit_s_fdress::FDRESS.load(std::sync::atomic::Ordering::Relaxed);
+        if fd {
+            let table = self.table.as_ref().unwrap().clone();
+            let res = |r: f64| {
+                let p = table.interp_points(0.5 * r.abs() * tau);
+                p < table.interp.len() && p <= m
+            };
+            let st = &mut self.fd;
+            st.z.clear();
+            st.pd.clear();
+            st.a_s.clear();
+            st.a_all.clear();
+            st.nrm.clear();
+            st.s.clear();
+            st.w.clear();
+            st.h.clear();
+            st.resolved.clear();
+            st.dressed.clear();
+            st.dressed.resize(kc * np, false);
+            for (pi, &(a, b)) in self.pairs.iter().enumerate() {
+                let d = (self.lam[a as usize] - self.lam[b as usize]).re;
+                st.resolved.push(res(d));
+                for ki in 0..kc {
+                    let regular = (0..3).any(|pw| self.gp_re[(ki * 3 + pw) * np + pi] != 0.0 || self.gp_im[(ki * 3 + pw) * np + pi] != 0.0);
+                    st.dressed[ki * np + pi] = regular && !res(d - inp.gk[ki].1);
+                }
+            }
+        }
         for ti in 0..nt {
             let s = self.times[ti];
             let dt = s - s_prev;
@@ -1300,7 +1401,52 @@ impl Kernel {
                     emag[j] = (er[j] * er[j] + ei[j] * ei[j]).sqrt();
                 }
             }
-            if wt > 0.0 {
+            if wt > 0.0 && fd {
+                // LIMIT_S part 7: the node's z, ‖x‖², h_q, and per pair the dressed P, Â without the dressed entries, Â
+                for j in 0..n {
+                    self.fd.z.push(C64::new(zr[j], zi[j]));
+                }
+                self.fd.nrm.push(nrm);
+                self.fd.s.push(s);
+                self.fd.w.push(wt);
+                for si in 0..slots {
+                    let (_, pk, node_j) = inp.sums[si];
+                    self.fd.h.push((C64::new(self.out_re[base + n + kc + si], self.out_im[base + n + kc + si]) * pk).scale(lagw(s, node_j)));
+                }
+                let at = self.fd.pd.len();
+                self.fd.pd.resize(at + np, C64::ZERO);
+                self.fd.a_s.resize(at + np, C64::ZERO);
+                self.fd.a_all.resize(at + np, C64::ZERO);
+                if self.has_coupling {
+                    for ki in 0..kc {
+                        let hk = C64::new(hr[ki], hi[ki]);
+                        for pw in 0..=self.maxpow[ki] {
+                            let tp = hk.scale(s.powi(pw as i32));
+                            let o = (ki * 3 + pw) * np;
+                            for pi in 0..np {
+                                let ga = C64::new(self.ga_re[o + pi], self.ga_im[o + pi]);
+                                if ga == C64::ZERO {
+                                    continue;
+                                }
+                                let a = tp * ga;
+                                self.fd.a_all[at + pi] += a;
+                                if self.fd.dressed[ki * np + pi] {
+                                    self.fd.pd[at + pi] += tp * C64::new(self.gp_re[o + pi], self.gp_im[o + pi]);
+                                } else {
+                                    self.fd.a_s[at + pi] += a;
+                                }
+                            }
+                        }
+                    }
+                    for e in 0..nsmall {
+                        let (pi, _, _, ki, g, _) = small_loc[e];
+                        let a = (g[0] + g[1].scale(s) + g[2].scale(s * s)) * C64::new(hr[ki], hi[ki]);
+                        self.fd.a_all[at + pi] += a;
+                        self.fd.a_s[at + pi] += a;
+                    }
+                }
+                gauss_i += 1;
+            } else if wt > 0.0 {
                 // ρ̂ = w·z z†/‖x‖² on the kept pairs, then every slot's sum gets H_k P_k ρ̂
                 let f = wt / nrm;
                 for bi in 0..nb {
@@ -1403,7 +1549,19 @@ impl Kernel {
         let fest = FEST.load(std::sync::atomic::Ordering::Relaxed);
         let mut fest_abs = 0.0f64;
         let fgmax = gmax;
-        if nfp > 0 {
+        if fd {
+            // LIMIT_S part 7: every pair's sum by the dressed quadrature (`limit_s_fdress`), its rests booked
+            let mut use_pair = vec![false; np];
+            for pi in 0..np {
+                use_pair[pi] = keep[pi] > 0.0;
+            }
+            for fi in 0..nfp {
+                use_pair[filon_pi[fi]] = true;
+            }
+            let b = self.fdress(inp, &fgmax, &use_pair, &rule);
+            self.booked += b;
+        }
+        if nfp > 0 && !fd {
             if self.leg_m != m {
                 // P_l(t_i)·(2l + 1)·w_i, [i][l]
                 self.leg.clear();
@@ -1467,7 +1625,7 @@ impl Kernel {
                 let jt = if fest && m >= 3 {
                     let kap = (delta * tau * 0.5).abs();
                     let top = (kap.ceil() as usize + 4).max(m);
-                    spherical_bessels(kap, top, &mut self.bes2);
+                    spherical_bessels_pub(kap, top, &mut self.bes2);
                     self.bes2[(m - 2)..].iter().fold(0.0f64, |x, v| x.max(v.abs()))
                 } else {
                     0.0
@@ -1531,6 +1689,7 @@ impl Kernel {
         tick(on, &mut clock, &mut self.ns[6]);
         self.rates = rates;
         self.filon_est = 0.0;
+        self.fest_discard = 0;
         if fest && nfp > 0 {
             let kn = self.kick.iter().map(|v| v * v).sum::<f64>().sqrt();
             self.filon_est = fest_abs / kn.max(1e-300);
@@ -1559,6 +1718,7 @@ impl Kernel {
                 self.force_points = fp;
                 self.retrying = false;
                 self.filon_retry += 1;
+                self.fest_discard = m;
                 return;
             }
             self.booked += self.filon_est;

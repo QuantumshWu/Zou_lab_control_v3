@@ -361,6 +361,8 @@ pub(crate) struct Kernel {
     /// LIMIT_S part 4 (`LIMS_GWALK=1`): the walk's own error relative to ‖y‖ in the state's norm, summed over the gaps
     /// (e^Ω's rest by `limit_f16::expm_block`, the Magnus rest by the embedded pair ‖Ω₂y‖), as the explicit kernel's.
     pub walk_err: f64,
+    /// LIMIT_S part 7 (`LIMS_GBOOK=1`): the remainder piece's walk rests (relative, summed over the gaps it advances)
+    pub rem_err: f64,
     pub lam: Vec<C64>,
     pub centre: Vec<f64>,
     pub v: Vec<C64>,
@@ -1647,6 +1649,12 @@ impl Kernel {
                     let w2: f64 = (0..n).map(|j| w2r[j] * w2r[j] + w2i[j] * w2i[j]).sum();
                     let (r1, r2) = ((o1 / ynorm2).sqrt(), (w2 / ynorm2).sqrt());
                     self.mag_est[0] += r2;
+                    if !gwalk && GBOOK.load(std::sync::atomic::Ordering::Relaxed) {
+                        // LIMIT_S part 7: the gap's rests booked -- the embedded pair ||Omega_2 y|| and the Taylor rest
+                        let on = (0..np).map(|e| omr[e] * omr[e] + omi[e] * omi[e]).sum::<f64>().sqrt();
+                        let (lo, hi) = self.lam.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), c| (l.min(c.im), h.max(c.im)));
+                        self.walk_err += ((hi - lo) * inp.tau).exp() * (r2 + on.powi(4) / 24.0 * on.exp());
+                    }
                     self.mag_est[1] += r1 * r2;
                     self.mag_est[2] += r2 * r2;
                     for j in 0..n {
@@ -3939,7 +3947,10 @@ impl Kernel {
         };
         let taylor = self.taylor;
         // one gap: y ← (1 + sΩ + Ω²/2 + sΩ³/6)y + sΩ₂y, Ω₂y = (h²/12)(A_b(A_a y) − A_a(A_b y)) from the start y
+        let gbook = GBOOK.load(std::sync::atomic::Ordering::Relaxed);
+        let rem_acc = std::cell::Cell::new(0.0f64);
         let advance = |yr: &mut [f64; 8], yi: &mut [f64; 8], omr: &[f64], omi: &[f64], sign: f64, a: Option<(&[f64], &[f64], &[f64], &[f64], f64)>| {
+            let y2 = (0..n).map(|j| yr[j] * yr[j] + yi[j] * yi[j]).sum::<f64>().max(1e-300);
             let (mut w2r, mut w2i) = ([0.0f64; 8], [0.0f64; 8]);
             let mut with2 = false;
             if let Some((aar, aai, abr, abi, h)) = a {
@@ -3975,6 +3986,12 @@ impl Kernel {
                     yr[j] += w2r[j];
                     yi[j] += w2i[j];
                 }
+            }
+            if gbook {
+                // LIMIT_S part 7: this gap's rests, as the walk books them
+                let w2 = (0..n).map(|j| w2r[j] * w2r[j] + w2i[j] * w2i[j]).sum::<f64>();
+                let on = omr.iter().zip(omi).map(|(a, b)| a * a + b * b).sum::<f64>().sqrt();
+                rem_acc.set(rem_acc.get() + (w2 / y2).sqrt() + on.powi(4) / 24.0 * on.exp());
             }
         };
         // y_new(s*) = E(s*)⁻¹ ∘ W x_new (local order)
@@ -4183,6 +4200,8 @@ impl Kernel {
             }
         }
         self.kick_from_sums(inp, slots);
+        let (lo, hi) = self.lam.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), c| (l.min(c.im), h.max(c.im)));
+        self.rem_err = if gbook { ((hi - lo) * inp.tau).exp() * rem_acc.get() } else { 0.0 };
         Some(())
     }
 
@@ -4434,6 +4453,9 @@ pub(crate) static FAST_ABS: std::sync::atomic::AtomicBool = std::sync::atomic::A
 pub(crate) static GAMP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// LIMIT_S part 4 (`LIMS_GWALK=1`, default off): the G kernel's walk by `limit_f16::expm_block` with its rests booked.
 pub(crate) static GWALK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// LIMIT_S part 7 (`LIMS_GBOOK=1`, default off): the G kernel's own walk (any of its forms, arithmetic unchanged) booked by
+/// the embedded pair ||Omega_2 y|| and the Taylor rest per gap, the remainder piece likewise (`Kernel::rem_err`).
+pub(crate) static GBOOK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub(crate) static FIX35: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// LIMIT F round 24: the walk's per-node block work in fixed sizes 3 + 5: one outer product Einv x E a node shared by the
 /// rotations of M and A, those and Omega_1 elementwise over the pairs, rho-hat by a fixed-size outer product.

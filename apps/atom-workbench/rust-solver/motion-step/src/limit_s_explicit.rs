@@ -307,6 +307,14 @@ impl Step {
                     // LIMIT_S part 6 (`LIMS_X2WORK=1`): the exact Ω₂'s operations counted
                     work += whole.x2_ops * COMPLEX;
                 }
+                if crate::limit_s_fdress::FDRESS.load(std::sync::atomic::Ordering::Relaxed) {
+                    // LIMIT_S part 7: the dressed quadrature's operations
+                    work += whole.fd.ops * COMPLEX;
+                }
+                if WORK7.load(std::sync::atomic::Ordering::Relaxed) && whole.fest_discard > 0 {
+                    // LIMIT_S part 7: the run a Filon rerun discarded
+                    work += 8.0 * (n * n * n) as f64 * COMPLEX + (whole.fest_discard * (3 * inp.gk.len() + 4 * sum_slots.len()) * n * n) as f64 * COMPLEX;
+                }
                 let mut reads: Vec<(usize, f64, Vec<C64>, f64)> = Vec::new();
                 while next_stop < stops.len() {
                     let u = fraction(stops[next_stop]);
@@ -468,6 +476,12 @@ impl Step {
                         work += 8.0 * (n * n * n) as f64 * COMPLEX + (part.points.max(1) * (3 * inp.gk.len() + 4 * sum_slots.len()) * n * n) as f64 * COMPLEX;
                         if X2WORK.load(std::sync::atomic::Ordering::Relaxed) {
                             work += part.x2_ops * COMPLEX;
+                        }
+                        if crate::limit_s_fdress::FDRESS.load(std::sync::atomic::Ordering::Relaxed) {
+                            work += part.fd.ops * COMPLEX;
+                        }
+                        if WORK7.load(std::sync::atomic::Ordering::Relaxed) && part.fest_discard > 0 {
+                            work += 8.0 * (n * n * n) as f64 * COMPLEX + (part.fest_discard * (3 * inp.gk.len() + 4 * sum_slots.len()) * n * n) as f64 * COMPLEX;
                         }
                         (Some(sj), part.kick, part.law, x, reads, xm)
                     }
@@ -806,6 +820,27 @@ impl OwnedIn {
 /// LIMIT_S part 6 (`LIMS_X2WORK=1`, default off: the counted work unchanged): the exact Ω₂'s operations (`Kernel::x2_ops`)
 /// in the step's counted work.
 pub(crate) static X2WORK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// LIMIT_S part 7 (`LIMS_WORK7=1`, default off): the counted work made whole -- GX's pieces by the explicit kernel's own
+/// formula, a Filon rerun's discarded run counted.
+pub(crate) static WORK7: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// LIMIT_S part 7: the explicit kernel's counted work of one run (n states, its coupling and summed slots).
+pub(crate) fn run_work16(k: &crate::limit_f16::Kernel, n: usize, slots: usize, sums: usize) -> f64 {
+    let per_point = (3 * slots + 4 * sums) * n * n;
+    let mut w = 8.0 * (n * n * n) as f64 * COMPLEX + (k.points.max(1) * per_point) as f64 * COMPLEX;
+    if k.walk_gaps > 0 {
+        w += (k.walk_terms as f64 - 3.0 * k.walk_gaps as f64).max(0.0) * (n * n) as f64 * COMPLEX;
+    }
+    if X2WORK.load(std::sync::atomic::Ordering::Relaxed) {
+        w += k.x2_ops * COMPLEX;
+    }
+    if crate::limit_s_fdress::FDRESS.load(std::sync::atomic::Ordering::Relaxed) {
+        w += k.fd.ops * COMPLEX;
+    }
+    if k.fest_discard > 0 {
+        w += 8.0 * (n * n * n) as f64 * COMPLEX + (k.fest_discard * per_point) as f64 * COMPLEX;
+    }
+    w
+}
 /// LIMIT_S part 6 (`LIMS_GX=1`, default off): a G model's steps with a coupling slot by the explicit kernel (`limit_f16`,
 /// each slot's generator its constant part, every sum slot unweighted), its pieces as the explicit step's (the run to s*,
 /// the kernel again after a jump; no remainder): one walk, one Ω₂, one pair rule, one booking for both kinds of model.

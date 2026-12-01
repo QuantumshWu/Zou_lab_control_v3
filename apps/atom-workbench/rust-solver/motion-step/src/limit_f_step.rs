@@ -384,7 +384,12 @@ impl Step {
                 let gw = |k: &crate::limit_f16::Kernel| -> f64 {
                     (k.walk_terms as f64 - 3.0 * k.walk_gaps as f64).max(0.0) * (n * n) as f64 * COMPLEX + if X2WORK.load(std::sync::atomic::Ordering::Relaxed) { k.x2_ops * COMPLEX } else { 0.0 }
                 };
-                work += if s_a == 0.0 { 8.0 * (n * n * n) as f64 * COMPLEX } else { 0.0 } + (whole.points.max(1) * (inp.gk.len() + 4) * n * n) as f64 * COMPLEX + gw(&*whole);
+                work += if WORK7.load(std::sync::atomic::Ordering::Relaxed) {
+                    // LIMIT_S part 7: GX's run by the explicit kernel's own count
+                    run_work16(&*whole, n, inp16.gk.len(), inp16.sums.len())
+                } else {
+                    (if s_a == 0.0 { 8.0 * (n * n * n) as f64 * COMPLEX } else { 0.0 }) + (whole.points.max(1) * (inp.gk.len() + 4) * n * n) as f64 * COMPLEX + gw(&*whole)
+                };
                 let mut reads: Vec<(usize, f64, Vec<C64>, f64)> = Vec::new();
                 while next_stop < stops.len() {
                     let u = fraction(stops[next_stop]);
@@ -427,7 +432,11 @@ impl Step {
                             std::panic::resume_unwind(Box::new("walk unresolved"));
                         }
                         kernel_err += part.walk_err * sj + whole.gap_err_at(sj) * sj;
-                        work += (part.points.max(1) * (inp.gk.len() + 4) * n * n) as f64 * COMPLEX + gw(&*part);
+                        work += if WORK7.load(std::sync::atomic::Ordering::Relaxed) {
+                            run_work16(&*part, n, inp16.gk.len(), inp16.sums.len())
+                        } else {
+                            (part.points.max(1) * (inp.gk.len() + 4) * n * n) as f64 * COMPLEX + gw(&*part)
+                        };
                         let mut x = part.x_end.clone();
                         let mut c2 = [0.0f64; 16];
                         c2[..n].copy_from_slice(&part.centre[..n]);
@@ -703,7 +712,7 @@ impl Step {
                                 let u0 = s_a / tau - 0.5;
                                 let gk: Vec<(&[C64], f64, C64)> = active.iter().map(|&k| (mid.generator(k), nu[k], phase(k, u0))).collect();
                                 let inp_r = StepIn { gk, grads: inp.grads.clone(), tau: len - sj, x0: &x_a, ..inp };
-                                gsample(&inp_r, vec![s_a, tau, len - sj, 0.0, whole.law, whole.kick[0], whole.kick[1], whole.kick[2], 2.0, 0.0, whole.points as f64, whole.filon.len() as f64], &xe, &whole.centre[..n]);
+                                gsample(&inp_r, vec![s_a, tau, len - sj, if crate::limit_f::GBOOK.load(std::sync::atomic::Ordering::Relaxed) { tol + whole.rem_err } else { 0.0 }, whole.law, whole.kick[0], whole.kick[1], whole.kick[2], 2.0, 0.0, whole.points as f64, whole.filon.len() as f64], &xe, &whole.centre[..n]);
                             }
                             let xm: Option<Vec<C64>> = (half_rel > sj).then(|| whole.x_mid.iter().enumerate().map(|(p, c)| *c * C64::cis(-whole.centre[p] * half_rel)).collect());
                             if REMCHK.load(std::sync::atomic::Ordering::Relaxed) {
@@ -737,10 +746,12 @@ impl Step {
                                 }
                                 REMX.with(|c| c.borrow_mut().push((dk, dka / ks, sj / len, whole.filon.len() as u8, kmin, kmax, mm as u8)));
                             }
-                            Some((whole.kick, whole.law, xe, xm))
+                            Some((whole.kick, whole.law, xe, xm, whole.rem_err))
                         });
                         jt(6, tj);
-                        if let Some((kr, lr, xe, xm)) = done {
+                        if let Some((kr, lr, xe, xm, rem_err)) = done {
+                            // LIMIT_S part 7 (`LIMS_GBOOK`): the remainder's walk rests over [s*, len] (zero with it off)
+                            kernel_err += rem_err * (len - sj);
                             for a in 0..3 {
                                 kick_sum[a] += kr[a];
                             }
@@ -1140,6 +1151,8 @@ pub(crate) fn mstep_init() {
         let _ = JSAMPLE.set(std::env::var("LIMS_JSAMPLE").ok().map(|d| (d, f("LIMS_JSAMPLE_EVERY", 50.0) as usize, f("LIMS_JSAMPLE_N", 200.0) as usize)));
         let _ = JDUMP.set(std::env::var("LIMS_JDUMP").ok().map(|d| (d, f("LIMS_JDUMP_N", 40.0) as usize)));
         crate::limit_f::GWALK.store(f("LIMS_GWALK", 0.0) > 0.0, Relaxed);
+        // LIMIT_S part 7: the G walk's own rests booked (LIMS_GBOOK=1)
+        crate::limit_f::GBOOK.store(f("LIMS_GBOOK", 0.0) > 0.0, Relaxed);
         // LIMIT_S part 5: the G kernel's pair bound in x (LIMS_GAMP=1)
         crate::limit_f::GAMP.store(f("LIMS_GAMP", 0.0) > 0.0, Relaxed);
         crate::limit_f16::AMP_BOUND.store(f("LIMS_AMP", 0.0) > 0.0, Relaxed);
@@ -1148,11 +1161,15 @@ pub(crate) fn mstep_init() {
         // LIMIT_S part 6: the exact Ω₂'s operations in the counted work (LIMS_X2WORK=1); G's coupled steps by the explicit
         // kernel (LIMS_GX=1)
         X2WORK.store(f("LIMS_X2WORK", 0.0) > 0.0, Relaxed);
+        // LIMIT_S part 7: the counted work made whole (LIMS_WORK7=1)
+        WORK7.store(f("LIMS_WORK7", 0.0) > 0.0, Relaxed);
         GX.store(f("LIMS_GX", 0.0) > 0.0, Relaxed);
         KT16.store(f("LIMS_KT16", 0.0) > 0.0, Relaxed);
         crate::limit_f16::X2THR.store(f("LIMS_X2THR", 0.0) > 0.0, Relaxed);
         crate::limit_f16::FEST.store(f("LIMS_FEST", 0.0) > 0.0, Relaxed);
         crate::limit_f16::FEST_BOOK_ONLY.store(f("LIMS_FEST", 0.0) == 2.0, Relaxed);
+        // LIMIT_S part 7: the kick's sums by the dressed quadrature (LIMS_FDRESS=1)
+        crate::limit_s_fdress::FDRESS.store(f("LIMS_FDRESS", 0.0) > 0.0, Relaxed);
         // LIMIT_S part 5: the explicit kernel's dressing of the Filon envelopes in the step (LIMF_DRESS9 bits, as limit_f9)
         let d9 = f("LIMF_DRESS9", 0.0) as u64;
         crate::limit_f16::DRESS9.store(d9 & 1 != 0, Relaxed);

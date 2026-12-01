@@ -714,6 +714,7 @@ fn limit_s_check() {
     crate::limit_f16::X2THR.store(envf("LIMS_X2THR", 0.0) > 0.0, Relaxed);
     crate::limit_f16::FEST.store(envf("LIMS_FEST", 0.0) > 0.0, Relaxed);
     crate::limit_f16::FEST_BOOK_ONLY.store(envf("LIMS_FEST", 0.0) == 2.0, Relaxed);
+    crate::limit_s_fdress::FDRESS.store(envf("LIMS_FDRESS", 0.0) > 0.0, Relaxed);
     for path in files.iter().take(most) {
         let own = crate::step::OwnedIn::read(path.to_str().unwrap());
         let m = own.meta.clone();
@@ -749,6 +750,10 @@ fn limit_s_check() {
         let kn = kick.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-300);
         let kerr = (0..3).map(|i| (k.kick[i] - kick[i]).powi(2)).sum::<f64>().sqrt() / kn;
         let kap = inp.grads.len();
+        if crate::limit_s_fdress::FDRESS.load(Relaxed) {
+            // LIMIT_S part 7: the dressed quadrature's booked parts against the kick's true error
+            eprintln!("LIMS7F {} kind {} len/tau {:.4} points {}: kick rel {kerr:.3e} booked {:.3e} (pair {:.2e} dd {:.2e} norm {:.2e}) ratio {:.3e}", path.file_name().unwrap().to_string_lossy(), m.get(17).copied().unwrap_or(0.0), inp.tau / m[1], k.points, k.booked.max(inp.tol), k.fd.b_pair, k.fd.b_dd, k.fd.b_norm, kerr / k.booked.max(inp.tol));
+        }
         eprintln!(
             "LIMS5C {} kind {} from {:.4} len/tau {:.4} points {} |Omega_1| {:.2e}: truth {truth:.3e} booked {booked:.3e} ratio {:.3e}; dlnN {:.2e}; kick rel {kerr:.3e} (|k| {kn:.3e}, sums {kap}); Filon {} kept {}",
             path.file_name().unwrap().to_string_lossy(),

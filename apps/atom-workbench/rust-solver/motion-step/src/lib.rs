@@ -31,6 +31,8 @@ mod limit_f;
 // LIMIT_S part 2: always built (the explicit models' whole step, `limit_s_explicit.rs`)
 mod limit_f16;
 mod limit_f_closed;
+// LIMIT_S part 7: the kick's sums by the dressed quadrature (LIMS_FDRESS=1)
+mod limit_s_fdress;
 #[cfg(test)]
 mod limit_f_tests;
 #[cfg(test)]
