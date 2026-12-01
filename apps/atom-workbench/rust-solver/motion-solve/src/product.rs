@@ -146,13 +146,17 @@ fn drawn_count(looks: &[Look], draw: Option<(&[Drift], f64, f64)>, read_on: usiz
     }
 }
 
-/// LIMIT-P part 3 (`LIMIT_P_pilot_spread.md` §11): the count standing here costs in expectation -- E[min(N, cap)]
-/// over the reads' own distribution, one draw (z, w) for every look: z ~ N(0, 1) on a grid of step 1/4 over |z| ≤ 5,
-/// w ~ χ²_ν/ν (ν the groups read less one) at the middles of 8 equal-probability bins; a draw whose room is gone or
-/// whose stop is beyond the cap counts the cap. None where the read itself is not standable (`stop_count`'s none).
-/// Also the count on the read itself. Work: 41·8 counts, in parallel; none counted.
+/// LIMIT-P part 3 (`LIMIT_P_pilot_spread.md` §11.4): the count standing here costs in expectation -- E[min(N, cap)]
+/// over the estimates' drift, one z ~ N(0, 1) for every look on a grid of step 1/4 over |z| ≤ 5, moving each estimate
+/// and so its target; the SE carried as read (w = 1: each look's se² is unbiased for σ²/n and the count linear in it,
+/// while a draw of σ shared by the looks overpriced the measured counts by 44 %, the binding look's se being the
+/// family's extreme already). A draw whose room is gone or whose stop is beyond the cap counts the cap. None where the
+/// read itself is not standable (`stop_count`'s none). Also the count on the read itself. Research: `ZLC_PILOT_SE=draw`
+/// adds the shared w ~ χ²_ν/ν draw (8 equal-probability bins), as first written. Work: 41 counts (·8 with the draw), in
+/// parallel; none counted.
 pub(crate) fn expected_count(looks: &[Look], drifts: &[Drift], read_on: usize, start: usize) -> Option<(f64, usize)> {
-    expected_count_of(looks, drifts, read_on, start, true, true)
+    let draw = std::env::var("ZLC_PILOT_SE").is_ok_and(|v| v == "draw");
+    expected_count_of(looks, drifts, read_on, start, true, draw)
 }
 
 /// `expected_count` with either part of the draw held at its middle (research, §11.3: which part carries the
