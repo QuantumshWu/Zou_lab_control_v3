@@ -510,7 +510,7 @@ mod on_a_scene {
         let (reference, g) = models(SCENE, RUN);
         let runs = runs(&g);
         let replays = Replays { model: &g };
-        let at = |length: f64| crate::select::with_late(&crate::select::draw(&runs, &g, &replays, WALKS, length, RUN, 0.5, 0.0, TAU).unwrap(), &runs, &g, &replays, 0.5, 0.0).unwrap();
+        let at = |length: f64| crate::select::with_late(&crate::select::draw(&runs, &g, &replays, WALKS, length, RUN, 0.5, 0.0, TAU).unwrap(), &runs, &g, &replays, 0.5, 0.0, None).unwrap();
         let (before, after) = (at(0.5), at(0.75));
         assert_eq!(after.late, Some(RUN - 0.75));
         assert!(after.set.paths.iter().filter(|p| p.late).all(|p| p.start == RUN - 0.75) && after.set.paths.iter().any(|p| p.late));

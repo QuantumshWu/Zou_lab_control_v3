@@ -63,7 +63,9 @@ pub(crate) fn grid(origin: f64, anchor: f64, length: f64, step: f64, segment: u6
 pub(crate) fn windows(paths: &mut Paths, anchor: f64, memory: f64) {
     let mut all = grid(0.0, anchor, paths.length, paths.step, 0);
     if let Some(late) = paths.late {
-        all.extend(grid(late, anchor, paths.length, paths.step, 1));
+        // LIMIT-M3 (ZLC_M3LATE): the run's end's grid to T (its length the reference's L, T − its start).
+        let ll = if m3late() { paths.run - late } else { paths.length };
+        all.extend(grid(late, anchor, ll, paths.step, 1));
     }
     paths.windows = all.iter().map(|x| x.0).collect();
     paths.window_ids = all.iter().map(|x| x.1).collect();
@@ -176,12 +178,14 @@ pub(crate) fn ensemble(runs: &[(Trajectory, Outcome)], model: &Model) -> crate::
 /// for each start segment's walk that holds its atom past T − L, to its loss or T, its start state the walk's replay
 /// at T − L, its weight and group its walk's; the windows again. None added where T ≤ 2L. Precondition: no run's-end
 /// segment yet. Work: none counted (the replays are the solve's).
-pub(crate) fn with_late(paths: &Paths, runs: &[(Trajectory, Outcome)], model: &Model, walks: &dyn Walks, anchor: f64, memory: f64) -> Result<Paths, String> {
+/// LIMIT-M3 (decision 3, ZLC_M3LATE): `late_length` the run's end's length where given -- the reference's L, the same
+/// for every candidate and not moved by a candidate's τ_mem (its last bits set no start) -- its start T − late_length.
+pub(crate) fn with_late(paths: &Paths, runs: &[(Trajectory, Outcome)], model: &Model, walks: &dyn Walks, anchor: f64, memory: f64, late_length: Option<f64>) -> Result<Paths, String> {
     let mut out = paths.clone();
     if !(paths.run > 2.0 * paths.length) {
         return Ok(out);
     }
-    let from = paths.run - paths.length;
+    let from = paths.run - late_length.map_or(paths.length, |l| l.min(paths.length));
     for p in paths.set.paths.iter().filter(|p| !p.late) {
         let run = runs.iter().find(|(t, _)| t.start.trajectory == p.walk).ok_or("a path's walk is not among the runs")?;
         if let Some(late) = path(run, model, walks, p.weight, p.lost, Some(from), paths.length)? {
@@ -362,4 +366,12 @@ pub(crate) fn refine(paths: &Paths, runs: &[(Trajectory, Outcome)], walks: &dyn 
     }
     out.spacing *= 0.5;
     Ok(out)
+}
+
+/// LIMIT-M3 (decision 3, ZLC_M3LATE): the run's end starts at T − L_ref, L_ref = 5·(the reference's longest τ_mem: its
+/// starts' τ₀ and its walked nodes'), the same for every candidate; a candidate's τ_mem lengthens the start segments
+/// alone.
+pub(crate) fn m3late() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ZLC_M3LATE").is_ok())
 }

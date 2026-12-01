@@ -503,6 +503,9 @@ pub fn select(
     }
     let (mut memory, w) = starts_memory(&reference, &scouted.runs);
     work += w;
+    // LIMIT-M3 (decision 3, ZLC_M3LATE): the reference's own longest τ_mem (its starts', then its walked nodes'): the
+    // run's end's start T − 5·it, the same for every candidate.
+    let mut ref_memory = memory;
     crate::study::yt("tau0");
     let mut length = length_of(memory, run_length);
     motion_core::trace::line("select", || format!("τ₀ {memory:.3} µs over {} starts, L {length:.1} µs, run {run_length:.1} µs", scouted.runs.len()));
@@ -648,6 +651,7 @@ pub fn select(
         crate::study::yt("walk first");
         let (mut first, w) = paths::combine(&paths, &[&reference, &scout_model], vec![ref_walk.clone(), g_walk.clone()])?;
         work += w;
+        ref_memory = ref_memory.max(first.memories[0]);
         crate::study::yt("combine first");
         // h halved first where it is too coarse on some path (spec 16 §11 before §7.4). Its least is set by the h/2h
         // accounts alone: the path nodes are the walks' states replayed (`Walks::state_at`) at any time, so the walks'
@@ -680,6 +684,7 @@ pub fn select(
             work += w;
             crate::study::yt("combine extend");
             first = f;
+            ref_memory = ref_memory.max(first.memories[0]);
             coarse = first.coarse;
             if coarse {
                 break;
@@ -739,7 +744,10 @@ pub fn select(
             changing
         } else if std::env::var("ZLC_AUTOLATE").is_ok() { still_changing(&scouted.runs, reference.scene().hbar_over_mass(), length, run_length) } else { true };
         if run_length > 2.0 * length && std::env::var("ZLC_NOLATE").is_err() && late_wanted {
-            let late = strata::with_late(&strata::draw(&scouted.runs, &scout_model, &*walks, n, length, run_length, anchor, memory, scouted.tau)?, &scouted.runs, &scout_model, &*walks, anchor, memory)?;
+            let late = strata::with_late(&strata::draw(&scouted.runs, &scout_model, &*walks, n, length, run_length, anchor, memory, scouted.tau)?, &scouted.runs, &scout_model, &*walks, anchor, memory, strata::m3late().then(|| length_of(ref_memory, run_length)))?;
+            if strata::m3late() {
+                motion_core::trace::line("select", || format!("run's end from the reference's τ_mem {ref_memory:.3} µs: T − {:.3} µs (L {length:.3} µs)", length_of(ref_memory, run_length)));
+            }
             let late_only = crate::paths::Paths { set: crate::paths::PathSet { paths: late.set.paths.iter().filter(|p| p.late).cloned().collect() }, ..late.clone() };
             let late_noded = noded(&late_only)?;
             paths.set.paths.extend(late_noded.set.paths);

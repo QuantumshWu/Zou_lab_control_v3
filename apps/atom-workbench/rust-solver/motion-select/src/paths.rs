@@ -181,6 +181,9 @@ pub struct Accounts {
     pub hbar_over_mass: f64,
     /// The longest τ_mem over the path nodes of every model (µs) (spec §6).
     pub memory: f64,
+    /// LIMIT-M3 (decision 3): per model its longest τ_mem over the path nodes (µs) -- the reference's (model 0) sets
+    /// the run's end's start (ZLC_M3LATE).
+    pub memories: Vec<f64>,
     /// Whether the node spacing h is too coarse on some path of some model (§11 before §7.4): the selection halves h
     /// and walks again before it reads the accounts.
     pub coarse: bool,
@@ -1277,12 +1280,14 @@ pub(crate) fn combine(paths: &Paths, models: &[&Model], walks: Vec<ModelWalk>) -
         escape: 0.0,
         hbar_over_mass: models.first().map(|m| m.scene().hbar_over_mass()).unwrap_or(0.0),
         memory: 0.0,
+        memories: vec![0.0; models.len()],
         coarse: all.iter().flatten().any(|pm| pm.coarse),
         work: per_model,
     };
     for (pi, pms) in all.iter().enumerate() {
         for (mi, pm) in pms.iter().enumerate() {
             accounts.memory = accounts.memory.max(pm.memory);
+            accounts.memories[mi] = accounts.memories[mi].max(pm.memory);
             for w in pm.windows.iter().flatten() {
                 accounts.walks.push(WalkWindow { path: pi, model: mi, ..w.clone() });
             }
