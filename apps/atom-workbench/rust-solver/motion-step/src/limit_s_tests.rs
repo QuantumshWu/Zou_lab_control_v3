@@ -75,6 +75,25 @@ fn limit_s_pair() {
     eprintln!("LIMS kernel calls {} per step {:.2}: nodes {:.1} rule points {:.1} pairs {:.1} kept {:.1} Filon {:.1}; calls' own time {:.1} us each (walk), {:.1} (reused)", q[0], q[0] as f64 / (steps as f64 * ntraj as f64), q[1] as f64 / c, q[2] as f64 / c, q[3] as f64 / c, q[4] as f64 / c, q[5] as f64 / c, q[26] as f64 / 1e3 / c, q[27] as f64 / 1e3 / q[8].max(1) as f64);
     eprintln!("LIMS scene {name} tau {tau} trajectories {ntraj} steps {steps} readings every {every}; us/step existing {:.2} prototype {:.2}; fallbacks {}", us[0], us[1], crate::step::FALLBACKS.with(|c| c.get()));
     eprintln!("LIMS3 walk unresolved (handed to the existing step): {}", crate::step::WALK_UNRESOLVED.load(std::sync::atomic::Ordering::Relaxed));
+    {
+        let x = crate::step::KCHK_SUMS.with(|c| c.get());
+        if x[0] > 0.0 {
+            eprintln!("LIMS4 kick check (dropped pairs against every pair kept): runs {} with a pair dropped {} (mean dropped {:.2}); rms |dk|/rms |k| {:.3e}; mean dk along kappa {:.3e} (rms {:.3e}) 1/um; largest |dk|/|k| {:.2e}; runs |dk|>1e-3|k| {} of them after a jump {}", x[0], x[1], x[2] / x[0], (x[3] / x[4].max(1e-300)).sqrt(), x[5] / x[0], (x[6] / x[0]).sqrt(), x[7], x[8], x[9]);
+        }
+    }
+    {
+        let x = crate::step::JCHK_SUMS.with(|c| c.get());
+        if x[0] > 0.0 {
+            eprintln!("LIMS4 jump law check over {} jumps: |kernel to s* - resolved| mean {:.2e} max {:.2e}; |search's partial gap - resolved| mean {:.2e} max {:.2e}; |search - target| mean {:.2e}; |fresh kernel to s* - kernel to s*| mean {:.2e} max {:.2e}; |fresh whole - whole| mean {:.2e} max {:.2e}", x[0], x[1] / x[0], x[3], x[2] / x[0], x[4], x[5] / x[0], x[6] / x[0], x[7], x[8] / x[0], x[9]);
+        }
+    }
+    {
+        let x = crate::step::RUN_SUMS.with(|c| c.get());
+        if x[0] > 0.0 {
+            eprintln!("LIMS4 explicit kernel runs {}: mean points {:.1} pairs {:.1} kept {:.1} Filon {:.1}; walk's largest |Omega_1|_F a gap mean {:.3e} max {:.3e}", x[0], x[1] / x[0], x[2] / x[0], x[3] / x[0], x[4] / x[0], x[5] / x[0], x[6]);
+        }
+    }
+    eprintln!("LIMS4 jumps {} missing the law by > 1e-6: {}, largest miss {:.2e}", crate::step::JUMP_MISS[0].load(Relaxed), crate::step::JUMP_MISS[1].load(Relaxed), f64::from_bits(crate::step::JUMP_MISS[2].load(Relaxed)));
     if explicit {
         eprintln!("LIMS explicit: n {}; injected z second moment a us existing {:.4e} prototype {:.4e}; mean kappa^2 at the last reading (x, y, z) existing {:?} prototype {:?}", model.retained().states.len(), white[0], white[1], k2[0].map(|v| (v * 10.0).round() / 10.0), k2[1].map(|v| (v * 10.0).round() / 10.0));
     }

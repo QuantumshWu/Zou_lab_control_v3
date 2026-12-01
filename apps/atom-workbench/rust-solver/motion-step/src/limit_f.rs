@@ -358,6 +358,9 @@ pub(crate) const SECTIONS: [&str; 11] = ["decompose", "couplings + forms", "pair
 
 #[derive(Default, Clone)]
 pub(crate) struct Kernel {
+    /// LIMIT_S part 4 (`LIMS_GWALK=1`): the walk's own error relative to ‖y‖ in the state's norm, summed over the gaps
+    /// (e^Ω's rest by `limit_f16::expm_block`, the Magnus rest by the embedded pair ‖Ω₂y‖), as the explicit kernel's.
+    pub walk_err: f64,
     pub lam: Vec<C64>,
     pub centre: Vec<f64>,
     pub v: Vec<C64>,
@@ -656,6 +659,7 @@ impl Kernel {
     }
 
     fn run_body(&mut self, inp: &StepIn) {
+        self.walk_err = 0.0;
         let n = inp.n;
         let nn = n * n;
         let tau = inp.tau;
@@ -1244,7 +1248,8 @@ impl Kernel {
         let (mut rot_r, mut rot_i) = ([0.0f64; 64], [0.0f64; 64]);
         let fixn = FIXN.load(std::sync::atomic::Ordering::Relaxed) && nb == 2 && ((bsz[0] == 3 && bsz[1] == 5) || (bsz[0] == 5 && bsz[1] == 3));
         let mut emag = [0.0f64; 8];
-        let wv = fixn && WVEC.load(std::sync::atomic::Ordering::Relaxed) && !WV_OFF.with(|c| c.get());
+        let gwalk = GWALK.load(std::sync::atomic::Ordering::Relaxed);
+        let wv = !gwalk && fixn && WVEC.load(std::sync::atomic::Ordering::Relaxed) && !WV_OFF.with(|c| c.get());
         let mut dmap = [0usize; 64];
         let wf = wv && WFUSE.load(std::sync::atomic::Ordering::Relaxed) && np <= 36 && kc <= 8;
         let mut gpad = [[0.0f64; 320]; 4];
@@ -1564,7 +1569,25 @@ impl Kernel {
                 // y ← (1 + Ω + Ω²/2 + Ω³/6) y, block-dense
                 let ynorm2: f64 = (0..n).map(|j| yr[j] * yr[j] + yi[j] * yi[j]).sum();
                 let mut o1 = 0.0f64;
-                if FIX35.load(std::sync::atomic::Ordering::Relaxed) {
+                if gwalk {
+                    // LIMIT_S part 4: the one e^Ω (limit_f16::expm_block) in the state's own norm ‖E∘y‖, to the gap's
+                    // share of tol, its rest and the Magnus rest ‖Ω₂y‖ booked (the explicit kernel's walk, §22)
+                    let mut wd = [0.0f64; 8];
+                    for j in 0..n {
+                        wd[j] = (er[j] * er[j] + ei[j] * ei[j]).sqrt();
+                    }
+                    let ynorm = (0..n).map(|j| (yr[j] * yr[j] + yi[j] * yi[j]) * wd[j] * wd[j]).sum::<f64>().sqrt().max(1e-300);
+                    let target = inp.tol * ynorm * dt.abs() / inp.tau;
+                    let mut rest = 0.0f64;
+                    for bi in 0..nb {
+                        let (so, m, po) = (boff[bi], bsz[bi], poff[bi]);
+                        let (_, re, _) = crate::limit_f16::expm_block(&omr, &omi, po, m, &mut yr, &mut yi, so, &wd, target);
+                        rest += re;
+                    }
+                    let w2n = if m2 { (0..n).map(|j| (w2r[j] * w2r[j] + w2i[j] * w2i[j]) * wd[j] * wd[j]).sum::<f64>().sqrt() } else { 0.0 };
+                    self.walk_err += (rest + w2n) / ynorm;
+                    o1 = ynorm2 * 0.0;
+                } else if FIX35.load(std::sync::atomic::Ordering::Relaxed) {
                     let (mut tr, mut tim) = (yr, yi);
                     for order in 1..=self.taylor {
                         let f = 1.0 / order as f64;
@@ -2487,6 +2510,20 @@ impl Kernel {
                 omr[pi] += add.re;
                 omi[pi] += add.im;
             }
+            if GWALK.load(std::sync::atomic::Ordering::Relaxed) {
+                // LIMIT_S part 4: the partial gap's e^Ω by the one implementation (its Ω₂ left out, as the explicit
+                // kernel's search; at most its gap's share of the booked walk error)
+                let mut wd = [0.0f64; 8];
+                for j in 0..n {
+                    wd[j] = (er[j] * er[j] + ei[j] * ei[j]).sqrt();
+                }
+                let ynorm = (0..n).map(|j| (yr[j] * yr[j] + yi[j] * yi[j]) * wd[j] * wd[j]).sum::<f64>().sqrt().max(1e-300);
+                let target = inp.tol * ynorm * dt.abs() / inp.tau;
+                for bi in 0..l.nb {
+                    let (so, m, po) = (l.boff[bi], l.bsz[bi], l.poff[bi]);
+                    crate::limit_f16::expm_block(&omr, &omi, po, m, &mut yr, &mut yi, so, &wd, target);
+                }
+            } else {
             for bi in 0..l.nb {
                 let (so, m, po) = (l.boff[bi], l.bsz[bi], l.poff[bi]);
                 let (mut tr, mut tim) = ([0.0f64; 8], [0.0f64; 8]);
@@ -2512,6 +2549,7 @@ impl Kernel {
                         yi[so + r] += ui[r];
                     }
                 }
+            }
             }
         }
         let mut nrm = 0.0;
@@ -4387,6 +4425,8 @@ thread_local! {
 pub(crate) static FAST_ABS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// LIMIT STUDY F: the walk's block mat-vecs with the block sizes constants (3 + 5 or 5 + 3), fused multiply-adds.
+/// LIMIT_S part 4 (`LIMS_GWALK=1`, default off): the G kernel's walk by `limit_f16::expm_block` with its rests booked.
+pub(crate) static GWALK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub(crate) static FIX35: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// LIMIT F round 24: the walk's per-node block work in fixed sizes 3 + 5: one outer product Einv x E a node shared by the
 /// rotations of M and A, those and Omega_1 elementwise over the pairs, rho-hat by a fixed-size outer product.

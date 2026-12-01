@@ -400,6 +400,12 @@ impl Step {
             Some((minus, plus)) => vec![minus, &mid, plus],
             None => vec![&mid],
         };
+        // LIMIT_S part 4: the nodes' quadratic along the path, booked (`LIMS_INTERPB`; relative error × τ, as the dense
+        // output's quintic)
+        let interp_booked = if INTERP_BOOK.load(std::sync::atomic::Ordering::Relaxed) { interp_bound(&nodes, slots, &v, tau) * tau } else { 0.0 };
+        if interp_booked > 0.0 {
+            work += (24 * slots * n * n) as f64;
+        }
         // The Lagrange values (nodes' count of them) and the slots' phases at s, on the stack and into a reused
         // scratch: no allocation a point.
         let lag = |s: f64| lagrange(ctx.explicit, s);
@@ -821,7 +827,7 @@ impl Step {
                             *state = State { t, r: rh, kappa: at_jump, psi: to_psi(&x_a, j.u), jumps: state.jumps, log_norm: 0.0, cut: None, pending: state.pending };
                             // The step before the jump on the reference flow alone (the windows and readings take it).
                             let path = Path { reference, t0, tau, r0: r_start, kappa0: kappa_start, drive: [0.0; 3], factor: [[0.0; 3]; 3], increment: [0.0; 3], moment: [0.0; 3], hbar_over_mass: hm };
-                            return Ok(Stepped { deviation: deviation(&nodes, tau, interpolated), unresolved: false, lost: Some(t), readings, photons, fast_account: (0.0, 0.0), walked, hazard: start_hazard, jump_work, path: Some(path), work: Work(work) });
+                            return Ok(Stepped { deviation: deviation(&nodes, tau, interpolated + interp_booked), unresolved: false, lost: Some(t), readings, photons, fast_account: (0.0, 0.0), walked, hazard: start_hazard, jump_work, path: Some(path), work: Work(work) });
                         }
                     }
                 }
@@ -940,7 +946,7 @@ impl Step {
         };
         *state = State { t: t0 + tau, r: r1, kappa: k1, psi: psi.iter().map(|c| c.scale(scale)).collect(), jumps: state.jumps, log_norm: law_a, cut: weighed, pending: pending_end };
         work += n as f64 * (ELEMENTARY + 2.0 * COMPLEX);
-        Ok(Stepped { deviation: deviation(&nodes, tau, interpolated), unresolved: false, lost: None, readings, photons, fast_account, walked, hazard: start_hazard, jump_work, path: Some(path), work: Work(work) })
+        Ok(Stepped { deviation: deviation(&nodes, tau, interpolated + interp_booked), unresolved: false, lost: None, readings, photons, fast_account, walked, hazard: start_hazard, jump_work, path: Some(path), work: Work(work) })
     }
 }
 
@@ -970,6 +976,49 @@ struct Known {
     parent: usize,
     points: Vec<(f64, f64, Vec<C64>)>,
     x: Option<Vec<C64>>,
+}
+
+/// LIMIT_S part 4 (`LIMS_INTERPB=1`): book the three nodes' quadratic in s along the step's path.
+pub(crate) static INTERP_BOOK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// LIMIT_S part 4: a bound (rad, relative state error) on the step's error from taking each slot's generator along the
+/// path as the quadratic through the three nodes at s = −½, 0, ½ (s = t/τ − ½), from the nodes' own data: each node
+/// also holds ∂_i G_k, so the path slope τ v·∇G_k at each node is known. The quadratic q misses the slopes by δ_j; the
+/// quintic Hermite interpolant H through values and slopes is H = q + ω₃·ρ (ω₃ = s³ − s/4, zero at the nodes, ω₃' = ½,
+/// −¼, ½ there) with ρ the quadratic through ρ_j = δ_j/ω₃'(s_j). |G − q| ≈ |ω₃ρ| (the embedded pair: the Hermite
+/// interpolant is three orders better); the bound is Σ_slots max_s max_e |ω₃(s)ρ_e(s)|·τ (the same measure as the
+/// truth test `LIMS_INTERP`). The one implementation both steps book. Work: ~ 12·slots·n² flops.
+pub(crate) fn interp_bound(nodes: &[&Node], slots: usize, v: &Vec3, tau: f64) -> f64 {
+    if nodes.len() != 3 {
+        return 0.0;
+    }
+    let n = nodes[1].dimension();
+    const S: [f64; 7] = [-0.4, -0.2887, -0.15, 0.0, 0.15, 0.2887, 0.4];
+    let mut total = 0.0;
+    for k in 0..slots {
+        let g: [&[C64]; 3] = std::array::from_fn(|j| nodes[j].generator(k));
+        let grad: [[&[C64]; 3]; 3] = std::array::from_fn(|j| std::array::from_fn(|i| nodes[j].gradient(i, k)));
+        let mut most = 0.0f64;
+        for e in 0..n * n {
+            let (gm, g0, gp) = (g[0][e], g[1][e], g[2][e]);
+            // q(s) = g0 + c1 s + c2 s², q'(s) = c1 + 2 c2 s
+            let c1 = gp - gm;
+            let c2 = (gp + gm - g0.scale(2.0)).scale(2.0);
+            let slope = |j: usize| -> C64 { (0..3).fold(C64::ZERO, |acc, i| acc + grad[j][i][e].scale(v[i] * tau)) };
+            let d: [C64; 3] = [slope(0) - (c1 - c2), slope(1) - c1, slope(2) - (c1 + c2)];
+            if d.iter().all(|z| *z == C64::ZERO) {
+                continue;
+            }
+            let r = [d[0].scale(2.0), d[1].scale(-4.0), d[2].scale(2.0)];
+            for &s in &S {
+                let l = [2.0 * s * s - s, 1.0 - 4.0 * s * s, 2.0 * s * s + s];
+                let rho = r[0].scale(l[0]) + r[1].scale(l[1]) + r[2].scale(l[2]);
+                most = most.max((rho.scale(s * s * s - 0.25 * s)).abs());
+            }
+        }
+        total += most;
+    }
+    total * tau
 }
 
 /// A model node, timed under the `prof` feature.

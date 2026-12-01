@@ -587,8 +587,27 @@ impl Kernel {
         for &(a, b, _, g, _) in &self.small {
             self.amp[a as usize] += (g[0].abs() * tau + g[1].abs() * tau * tau / 2.0 + g[2].abs() * tau.powi(3) / 3.0) * self.y[b as usize].abs();
         }
-        for p in 0..n {
-            self.amp[p] *= (self.lam[p].im.abs() * tau).exp().max(1.0);
+        if AMP_BOUND.load(std::sync::atomic::Ordering::Relaxed) {
+            // LIMIT_S part 4: a pair's share of the kick is through x, not y: (E y)_a = (W x)_a, |(W x(s))_a| ≤ ‖w_a‖·‖x(s)‖,
+            // and the kick divides by ‖x(s)‖², so ‖w_a‖ bounds component a at every s whatever the couplings do within
+            // the step (‖x(0)‖ kept as the common scale). The first-order sum above is no bound (a component zero at the
+            // start and fed through two couplings gets 0), and its factor e^{|Im λ_a|τ} -- y's growth, which x does not
+            // have -- makes the decaying components' pairs look e^{Γτ/2} larger than the ground ones' and drops those
+            let x0n = inp.x0.iter().map(|c| c.norm_sqr()).sum::<f64>().sqrt();
+            for a in 0..n {
+                self.amp[a] = 0.0;
+            }
+            for &(a, p) in &self.pairs {
+                self.amp[a as usize] += self.w[a as usize * n + p as usize].norm_sqr();
+            }
+            for a in 0..n {
+                self.amp[a] = self.amp[a].sqrt() * x0n;
+            }
+        }
+        if !AMP_BOUND.load(std::sync::atomic::Ordering::Relaxed) {
+            for p in 0..n {
+                self.amp[p] *= (self.lam[p].im.abs() * tau).exp().max(1.0);
+            }
         }
         let blocks = inp.blocks;
         let block_of = &self.block_of;
@@ -621,6 +640,7 @@ impl Kernel {
         // a dropped pair's share of the kick: slots × τ × sig / min‖x‖² (|Ŝ_ab| ≤ τ amp_a amp_b / min‖x‖²)
         let n_min = inp.x0.iter().map(|c| c.norm_sqr()).sum::<f64>() * (-2.0 * (0..n).map(|p| self.lam[p].im.abs()).fold(0.0, f64::max) * tau).exp();
         let per = inp.grads.len() as f64 * tau / n_min.max(1e-300);
+        let keep_all = KEEP_ALL.load(std::sync::atomic::Ordering::Relaxed) || KEEP_ALL_HERE.with(|c| c.get());
         let mut rates = std::mem::take(&mut self.rates);
         rates.clear();
         for (e, &(a, b)) in self.pairs.iter().enumerate() {
@@ -630,7 +650,7 @@ impl Kernel {
                 Some(k) => self.sig[e] * per > inp.tol * k,
                 None => self.sig[e] > inp.tol * scale,
             };
-            if big || ring > inp.tol {
+            if big || ring > inp.tol || keep_all {
                 self.kept.push((a, b));
                 rates.push((self.lam[ai] - self.lam[bi]).re.abs());
             } else {
@@ -1870,6 +1890,14 @@ pub(crate) static DRESS9_ALL: std::sync::atomic::AtomicBool = std::sync::atomic:
 /// LIMIT_S part 3: the walk's error control (`LIMS_WALK=1`, default off): e^Ω by `expm_block` and the walk's rests
 /// booked (`Kernel::walk_err`).
 pub(crate) static WALK_CTL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// LIMIT_S part 4 (diagnostic, `LIMS_KEEPALL=1`): every pair kept for the kick (none dropped by the amplitude bound).
+pub(crate) static KEEP_ALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// LIMIT_S part 4 (`LIMS_AMP=1`): the pairs' amplitude bound a true bound in x, ‖w_a‖·‖x(0)‖.
+pub(crate) static AMP_BOUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+thread_local! {
+    /// LIMIT_S part 4 (diagnostic): the same, for this thread's next runs only (the pair check `LIMS_KCHK`).
+    pub(crate) static KEEP_ALL_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// e^Ω y on one block (Ω's m×m entries at po.., y's at so..), Taylor terms until the rest's bound is within `target`
 /// (absolute): after the k-th term u_k the rest is at most ‖u_k‖·(r/(k+1))/(1 − r/(k+2)) with r = ‖DΩD⁻¹‖_F ≥ the

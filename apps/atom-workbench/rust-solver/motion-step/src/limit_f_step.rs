@@ -354,6 +354,8 @@ impl Step {
                 };
                 let end = jump.unwrap_or(len);
                 kernel_err += whole.booked.max(tol) * end;
+                // LIMIT_S part 4: the walk's own rests (`LIMS_GWALK`; zero with it off)
+                kernel_err += whole.walk_err * end;
                 work += if s_a == 0.0 { 8.0 * (n * n * n) as f64 * COMPLEX } else { 0.0 } + (whole.points.max(1) * (inp.gk.len() + 4) * n * n) as f64 * COMPLEX;
                 // the readings and the middle inside [s_a, s_a + end]
                 let mut reads: Vec<(usize, f64, Vec<C64>, f64)> = Vec::new();
@@ -961,6 +963,15 @@ pub(crate) fn mstep_init() {
         KERNEL_EXPLICIT.store(f("LIMF_X", 0.0) > 0.0, Relaxed);
         // LIMIT_S part 3: the explicit kernel's walk under error control, its rests booked (LIMS_WALK=1)
         crate::limit_f16::WALK_CTL.store(f("LIMS_WALK", 0.0) > 0.0, Relaxed);
+        // LIMIT_S part 4 (diagnostic): the explicit kernel keeps every pair for the kick (LIMS_KEEPALL=1)
+        crate::limit_f16::KEEP_ALL.store(f("LIMS_KEEPALL", 0.0) > 0.0, Relaxed);
+        KCHK.store(f("LIMS_KCHK", 0.0) > 0.0, Relaxed);
+        INTERP_BOOK.store(f("LIMS_INTERPB", 0.0) > 0.0, Relaxed);
+        JCHK.store(f("LIMS_JCHK", 0.0) > 0.0, Relaxed);
+        JEXACT.store(f("LIMS_JEXACT", 0.0) > 0.0, Relaxed);
+        PFRESH.store(f("LIMS_PFRESH", 0.0) > 0.0, Relaxed);
+        crate::limit_f::GWALK.store(f("LIMS_GWALK", 0.0) > 0.0, Relaxed);
+        crate::limit_f16::AMP_BOUND.store(f("LIMS_AMP", 0.0) > 0.0, Relaxed);
         lc::LEAN_F32.store(b("LIMF_LEANK"), Relaxed);
         lc::F64_KERNEL.store(f("LIMF_KF32", 1.0) == 0.0, Relaxed);
         lc::LEAN_JK.store(b("LIMF_JK"), Relaxed);

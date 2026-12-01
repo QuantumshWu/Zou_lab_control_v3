@@ -134,6 +134,8 @@ fn limit_f_kernel() {
     kern.b_scale = envf("LIMF_BSCALE", 1.0);
     kern.taylor = envf("LIMF_TAYLOR", 3.0) as usize;
     kern.force_points = envf("LIMF_POINTS", 0.0) as usize;
+    // LIMIT_S part 4: the walk by expm_block with its rests booked (LIMS_GWALK=1)
+    crate::limit_f::GWALK.store(envf("LIMS_GWALK", 0.0) > 0.0, std::sync::atomic::Ordering::Relaxed);
     kern.magnus2 = envf("LIMF_M2", 0.0) > 0.0;
     let (mut e_kick, mut e_law, mut e_x, mut e_mid) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
     let (mut ex_psi, mut ker_psi, mut ex_law, mut compared) = (0.0f64, 0.0f64, 0.0f64, 0usize);
@@ -369,6 +371,12 @@ fn limit_f_kernel() {
         let rel = |a: &[C64], b: &[C64]| a.iter().zip(b).map(|(x, y)| (*x - *y).norm_sqr()).sum::<f64>().sqrt() / b.iter().map(|c| c.norm_sqr()).sum::<f64>().sqrt();
         e_x = e_x.max(rel(&kern.x_end, &x));
         e_mid = e_mid.max(rel(&kern.x_mid, &xmid_ref));
+        {
+            // LIMIT_S part 4: the booked walk against the reference (as LIMS3 on the explicit kernel)
+            let truth = rel(&kern.x_end, &x).max(0.5 * (kern.law - law_ref).abs());
+            let booked = kern.walk_err.max(kern.booked.max(tol));
+            eprintln!("LIMS4 G walk |kappa| {:.0}: booked walk {:.2e} (with tol {:.2e}); x_end rel {:.2e} law {:.2e}; truth/booked {:.2e}", st.kappa.iter().map(|k| k * k).sum::<f64>().sqrt(), kern.walk_err, booked, rel(&kern.x_end, &x), (kern.law - law_ref).abs(), truth / booked);
+        }
         // the existing step from the same state: its end state and law against the reference (no-jump steps)
         let mut ex = st.clone();
         let mut br = crate::brownian::Brownian::new(1, 3, 2.0 * tau);
@@ -1247,6 +1255,11 @@ fn limit_f9() {
     kern.magnus2 = true;
     kern.force_points = envf("LIMF_POINTS9", 0.0) as usize;
     crate::limit_f16::WALK_CTL.store(envf("LIMS_WALK", 0.0) > 0.0, std::sync::atomic::Ordering::Relaxed);
+    // LIMIT_S part 4: the pair rules (LIMS_KEEPALL, LIMS_AMP) and the start state a pure state (LIMS_X0 = its index: a
+    // jump's landing, every other component zero)
+    crate::limit_f16::KEEP_ALL.store(envf("LIMS_KEEPALL", 0.0) > 0.0, std::sync::atomic::Ordering::Relaxed);
+    crate::limit_f16::AMP_BOUND.store(envf("LIMS_AMP", 0.0) > 0.0, std::sync::atomic::Ordering::Relaxed);
+    let pure: Option<usize> = std::env::var("LIMS_X0").ok().and_then(|v| v.parse().ok());
     let mut worst_ratio = 0.0f64;
     let (mut e_kick, mut e_law, mut e_x) = (0.0f64, 0.0f64, 0.0f64);
     let (mut ex_psi, mut ker_psi, mut ex_law, mut compared) = (0.0f64, 0.0f64, 0.0f64, 0usize);
@@ -1276,6 +1289,7 @@ fn limit_f9() {
         let plus = model.node(std::array::from_fn(|a| rh[a] + v[a] * half), kh, st.t + tau, motion_model::Making::default()).unwrap();
         let nodes = [&*minus, &*mid, &*plus];
         let x0: Vec<C64> = st.psi.iter().zip(&d).map(|(c, dd)| *c * C64::cis(dd * tau * 0.5)).collect();
+        let x0: Vec<C64> = match pure { Some(g) => (0..n).map(|p| if p == g { C64::real(1.0) } else { C64::ZERO }).collect(), None => x0 };
         let mut g0: Vec<C64> = mid.generator(0).to_vec();
         for s in 0..n {
             g0[s * n + s] += C64::real(d[s]);
@@ -1391,6 +1405,8 @@ fn limit_f9() {
                 worst = worst.max(sum);
             }
             eprintln!("LIMS3 interp |kappa| {:.0} |v|tau {:.3} um: sum over slots of max|dG| {:.3e} rad/us (largest |G| element {:.1e}), times tau {:.3e} rad", st.kappa.iter().map(|k| k * k).sum::<f64>().sqrt(), (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt() * tau, worst, scale_g, worst * tau);
+            let est = crate::step::interp_bound(&nodes, slots, &v, tau);
+            eprintln!("LIMS4 interp |kappa| {:.0}: truth {:.3e} rad, Hermite estimate {:.3e} rad, truth/estimate {:.2e}", st.kappa.iter().map(|k| k * k).sum::<f64>().sqrt(), worst * tau, est, worst * tau / est.max(1e-300));
         }
         let sum_slots: Vec<usize> = std::iter::once(0).chain(active.iter().copied().filter(|&k| k > 0)).collect();
         let mut sums: Vec<(f64, C64, Option<usize>)> = Vec::new();
@@ -1583,10 +1599,17 @@ fn limit_f9() {
         let (mut k1, mut k2, mut k3, mut k4, mut yv) = (vec![C64::ZERO; n], vec![C64::ZERO; n], vec![C64::ZERO; n], vec![C64::ZERO; n], vec![C64::ZERO; n]);
         let nq = sums.len();
         let mut sref = vec![C64::ZERO; nq * n * n];
+        // LIMIT_S part 4 (LIMS_SCHK=f): ln N at s_c = f·τ by RK4, by the kernel's partial gap, by a kernel run to s_c
+        let schk = envf("LIMS_SCHK", 0.0);
+        let i_c = (schk * nref as f64).round() as usize;
+        let mut ln_c = f64::NAN;
         for i in 0..=nref {
             let t = i as f64 * dt;
             let wt = if i == 0 || i == nref { 1.0 } else if i % 2 == 1 { 4.0 } else { 2.0 } * dt / 3.0;
             let nr: f64 = x.iter().map(|c| c.norm_sqr()).sum();
+            if schk > 0.0 && i == i_c {
+                ln_c = (nr / norm0).ln();
+            }
             for (q, &(nk, pk, j)) in sums.iter().enumerate() {
                 let c = (pk * C64::cis(-nk * t)).scale(wt / nr * lagw(t, j.unwrap()));
                 for a in 0..n {
@@ -1617,6 +1640,17 @@ fn limit_f9() {
         }
         let law_ref = (x.iter().map(|c| c.norm_sqr()).sum::<f64>() / norm0).ln();
         let mut kick_ref = [0.0f64; 3];
+        if schk > 0.0 {
+            let s_c = i_c as f64 * dt;
+            let ia = kern.node_s.partition_point(|&q| q <= s_c).max(1) - 1;
+            let gap = kern.ln_norm_at(&inp, ia, s_c, None);
+            let inp_c = In16 { tau: s_c, gk: inp.gk.clone(), sums: inp.sums.clone(), grads: inp.grads.clone(), ..inp };
+            let mut k2 = K16::default();
+            k2.taylor = kern.taylor;
+            k2.magnus2 = true;
+            k2.run(&inp_c);
+            eprintln!("LIMS4 schk s_c {s_c:.4e} (node {ia} at {:.4e}, next {:.4e}): ln N RK4 {ln_c:.6e}; partial gap {gap:.6e} (d {:.2e}); run to s_c {:.6e} (d {:.2e}, points {}); whole at tau {:.6e} vs RK4 {:.6e}", kern.node_s[ia], kern.node_s.get(ia + 1).copied().unwrap_or(f64::NAN), gap - ln_c, k2.law, k2.law - ln_c, k2.points, kern.law, law_ref);
+        }
         for i in 0..3 {
             let mut f = 0.0;
             for q in 0..nq {

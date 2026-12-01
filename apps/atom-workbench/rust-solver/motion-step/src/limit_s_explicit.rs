@@ -9,7 +9,35 @@
 pub(crate) static KERNEL_EXPLICIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// LIMIT_S part 3: the steps handed to the existing step because the walk was unresolved (`LIMS_WALK=1`).
 pub(crate) static WALK_UNRESOLVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// LIMIT_S part 4 (diagnostic): the jumps, those whose state at the found time misses the threshold's law by more than
+/// 1e-6, and the largest miss (f64 bits).
+pub(crate) static JUMP_MISS: [std::sync::atomic::AtomicU64; 3] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
+/// LIMIT_S part 4 (diagnostic, `LIMS_KCHK=1`): every piece's kernel run again with every pair kept, the two kicks
+/// compared (`KCHK_SUMS`: runs, runs with a pair dropped, pairs dropped, Σ|Δk|², Σ|k|², Σ Δk·κ̂, Σ (Δk·κ̂)², the largest
+/// |Δk|/|k|, runs with |Δk| > 1e-3|k|, of those on a piece after a jump).
+pub(crate) static KCHK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// LIMIT_S part 4 (diagnostic, `LIMS_JCHK=1`): at each jump the law at s* by a resolved kernel run (2× points up to 60, every
+/// pair) against the search's partial gap and the kernel's run to s* (`JCHK_SUMS`: jumps, Σ|part − resolved|,
+/// Σ|search − resolved|, their largest, Σ|search − target|).
+pub(crate) static JCHK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// LIMIT_S part 4 (diagnostic, `LIMS_JEXACT=1`): the jump time refined on the kernel's own run to it.
+pub(crate) static JEXACT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// LIMIT_S part 4 (diagnostic, `LIMS_PFRESH=1`): the run to s* by a fresh kernel.
+pub(crate) static PFRESH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static JCHK_SAID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+thread_local! {
+    pub(crate) static KCHK_SUMS: std::cell::Cell<[f64; 10]> = const { std::cell::Cell::new([0.0; 10]) };
+    /// LIMIT_S part 4 (research counts): whole runs, Σ points, Σ pairs, Σ kept (on the nodes), Σ Filon, Σ walk rmax, largest rmax
+    pub(crate) static RUN_SUMS: std::cell::Cell<[f64; 7]> = const { std::cell::Cell::new([0.0; 7]) };
+    pub(crate) static JCHK_SUMS: std::cell::Cell<[f64; 10]> = const { std::cell::Cell::new([0.0; 10]) };
+    static KCHK_KERNEL: std::cell::RefCell<crate::limit_f16::Kernel> = std::cell::RefCell::new({
+        let mut a = crate::limit_f16::Kernel::default();
+        a.taylor = 3;
+        a.magnus2 = true;
+        a
+    });
+}
 thread_local! {
     static KERNELS16: std::cell::RefCell<(crate::limit_f16::Kernel, crate::limit_f16::Kernel)> = std::cell::RefCell::new({
         let mut a = crate::limit_f16::Kernel::default();
@@ -96,6 +124,11 @@ impl Step {
         let plus = scoped_node(&std::array::from_fn(|a| rh[a] + v[a] * half), t0 + tau, Making { lift: false, probes: motion_model::Probing::FORCE })?;
         work += minus.work().0 + plus.work().0;
         let nodes: [&Node; 3] = [&minus, &mid, &plus];
+        // LIMIT_S part 4: the nodes' quadratic along the path, booked as the existing step books it (`interp_bound`)
+        if INTERP_BOOK.load(std::sync::atomic::Ordering::Relaxed) {
+            kernel_err += interp_bound(&nodes, slots, &v, tau) * tau;
+            work += (24 * slots * n * n) as f64;
+        }
         let phase = |k: usize, s: f64| at_middle[k] * C64::cis(-nu[k] * tau * s);
         let start_hazard = {
             let l = lagrange(true, 0.0);
@@ -191,6 +224,49 @@ impl Step {
                 let mut kk = kk.borrow_mut();
                 let (whole, part) = &mut *kk;
                 whole.run(&inp);
+                RUN_SUMS.with(|c| {
+                    let mut x = c.get();
+                    x[0] += 1.0;
+                    x[1] += whole.points as f64;
+                    x[2] += whole.pairs.len() as f64;
+                    x[3] += whole.kept.len() as f64;
+                    x[4] += whole.filon.len() as f64;
+                    x[5] += whole.walk_rmax;
+                    x[6] = x[6].max(whole.walk_rmax);
+                    c.set(x);
+                });
+                if KCHK.load(std::sync::atomic::Ordering::Relaxed) {
+                    let (dropped, all, k_drop) = (whole.pairs.len().saturating_sub(whole.kept.len() + whole.filon.len()), whole.pairs.len(), whole.kick);
+                    let k_all = KCHK_KERNEL.with(|c| {
+                        let mut c = c.borrow_mut();
+                        crate::limit_f16::KEEP_ALL_HERE.with(|h| h.set(true));
+                        c.run(&inp);
+                        crate::limit_f16::KEEP_ALL_HERE.with(|h| h.set(false));
+                        c.kick
+                    });
+                    let _ = all;
+                    let kn = kh.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-300);
+                    let d: [f64; 3] = std::array::from_fn(|a| k_drop[a] - k_all[a]);
+                    let d2: f64 = d.iter().map(|x| x * x).sum();
+                    let k2: f64 = k_all.iter().map(|x| x * x).sum();
+                    let along: f64 = (0..3).map(|a| d[a] * kh[a] / kn).sum();
+                    KCHK_SUMS.with(|c| {
+                        let mut x = c.get();
+                        x[0] += 1.0;
+                        x[1] += (dropped > 0) as u8 as f64;
+                        x[2] += dropped as f64;
+                        x[3] += d2;
+                        x[4] += k2;
+                        x[5] += along;
+                        x[6] += along * along;
+                        x[7] = x[7].max(d2.sqrt() / k2.sqrt().max(1e-300));
+                        if d2 > 1e-6 * k2 {
+                            x[8] += 1.0;
+                            x[9] += (s_a > 0.0) as u8 as f64;
+                        }
+                        c.set(x);
+                    });
+                }
                 let jump = whole.jump_time(&inp, target, 1e-12 * tau);
                 let mut centre = [0.0f64; 16];
                 centre[..n].copy_from_slice(&whole.centre[..n]);
@@ -255,8 +331,95 @@ impl Step {
                     }
                     Some(sj) => {
                         // the kick and the state at the jump: the kernel again on [s_a, s_a + s*]
-                        let inp2 = In16 { tau: sj, gk: inp.gk.clone(), sums: inp.sums.clone(), grads: inp.grads.clone(), ..inp };
+                        let mut sj = sj;
+                        let mut inp2 = In16 { tau: sj, gk: inp.gk.clone(), sums: inp.sums.clone(), grads: inp.grads.clone(), ..inp };
+                        if PFRESH.load(std::sync::atomic::Ordering::Relaxed) {
+                            // LIMIT_S part 4 (diagnostic): the run to s* by a kernel with nothing left from its last run
+                            let mut fresh = crate::limit_f16::Kernel::default();
+                            fresh.taylor = 3;
+                            fresh.magnus2 = true;
+                            *part = fresh;
+                        }
                         part.run(&inp2);
+                        if JCHK.load(std::sync::atomic::Ordering::Relaxed) {
+                            let mut fresh = crate::limit_f16::Kernel::default();
+                            fresh.taylor = 3;
+                            fresh.magnus2 = true;
+                            fresh.run(&inp2);
+                            let d = (fresh.law - part.law).abs();
+                            // and the piece's whole run by a fresh kernel against `whole`'s
+                            let mut fw = crate::limit_f16::Kernel::default();
+                            fw.taylor = 3;
+                            fw.magnus2 = true;
+                            fw.run(&inp);
+                            let dw = (fw.law - whole.law).abs();
+                            JCHK_SUMS.with(|c| {
+                                let mut x = c.get();
+                                x[6] += d;
+                                x[7] = x[7].max(d);
+                                x[8] += dw;
+                                x[9] = x[9].max(dw);
+                                c.set(x);
+                            });
+                        }
+                        if JEXACT.load(std::sync::atomic::Ordering::Relaxed) {
+                            // LIMIT_S part 4 (diagnostic): s* moved until the run to it meets the threshold's law (secant
+                            // from the bracket's left node)
+                            let ia = whole.node_s.partition_point(|&t| t <= sj).max(1) - 1;
+                            let (mut s0, mut f0) = (whole.node_s[ia], whole.node_ln[ia] - target);
+                            let mut f1 = part.law - target;
+                            for _ in 0..8 {
+                                if f1.abs() < 1e-10 || f1 == f0 {
+                                    break;
+                                }
+                                let s2 = (sj - f1 * (sj - s0) / (f1 - f0)).clamp(1e-12 * len, len);
+                                s0 = sj;
+                                f0 = f1;
+                                sj = s2;
+                                inp2.tau = sj;
+                                part.run(&inp2);
+                                f1 = part.law - target;
+                            }
+                        }
+                        {
+                            use std::sync::atomic::Ordering::Relaxed;
+                            let miss = (part.law - target).abs();
+                            JUMP_MISS[0].fetch_add(1, Relaxed);
+                            if miss > 1e-6 {
+                                JUMP_MISS[1].fetch_add(1, Relaxed);
+                            }
+                            if miss.is_finite() {
+                                JUMP_MISS[2].fetch_max(miss.to_bits(), Relaxed);
+                            }
+                            if JCHK.load(Relaxed) {
+                                // the law at s* by a resolved run: four times the points, every pair
+                                let (fine_law, fine_pts) = KCHK_KERNEL.with(|c| {
+                                    let mut c = c.borrow_mut();
+                                    c.force_points = (2 * part.points.max(whole.points)).min(60);
+                                    crate::limit_f16::KEEP_ALL_HERE.with(|h| h.set(true));
+                                    c.run(&inp2);
+                                    crate::limit_f16::KEEP_ALL_HERE.with(|h| h.set(false));
+                                    c.force_points = 0;
+                                    (c.law, c.points)
+                                });
+                                let search = whole.ln_norm_at(&inp, whole.node_s.partition_point(|&t| t <= sj).max(1) - 1, sj, None);
+                                let (dp, ds) = ((part.law - fine_law).abs(), (search - fine_law).abs());
+                                JCHK_SUMS.with(|c| {
+                                    let mut x = c.get();
+                                    x[0] += 1.0;
+                                    x[1] += dp;
+                                    x[2] += ds;
+                                    x[3] = x[3].max(dp);
+                                    x[4] = x[4].max(ds);
+                                    x[5] += (search - target).abs();
+                                    c.set(x);
+                                });
+                                if dp.max(ds) > 1e-3 && JCHK_SAID.fetch_add(1, Relaxed) < 8 {
+                                    let gap = whole.node_s.partition_point(|&t| t <= sj);
+                                    eprintln!("LIMS4 jump check: s* {sj:.4e} of piece {len:.4e} (from {s_a:.4e}), gap {gap} of {} nodes [{:.4e}, {:.4e}]; target {target:.5e} search {search:.5e} part {:.5e} (points {}) resolved {fine_law:.5e} (points {fine_pts}); whole points {}", whole.node_s.len(), whole.node_s[gap.max(1) - 1], whole.node_s.get(gap).copied().unwrap_or(f64::NAN), part.law, part.points, whole.points);
+                                }
+                            }
+                        }
                         if crate::limit_f16::WALK_CTL.load(std::sync::atomic::Ordering::Relaxed) && !(part.walk_err < 1.0) {
                             WALK_UNRESOLVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             std::panic::resume_unwind(Box::new("walk unresolved"));
