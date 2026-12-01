@@ -146,7 +146,7 @@ fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution, String> {
     let (reported, _) = setup.reported(&scout_model)?;
     let schedule = Schedule::new(&request.times_us, &reported, setup.hbar_over_mass);
     let (ladder, _) = scout::ladder_of(&setup, &schedule)?;
-    let runner = Runner::new(&setup, &schedule, SEED, 2.0 * ladder.rungs[ladder.first]);
+    let runner = Runner::new(&setup, &schedule, std::env::var("ZLC_SEED").ok().and_then(|x| x.parse::<u64>().ok()).unwrap_or(SEED), 2.0 * ladder.rungs[ladder.first]);
     record.stage_times_ms.push(("建模".into(), ms(started)));
 
     // The scout, up the structural chain where G runs away at every start (`17_select.md` §1).
