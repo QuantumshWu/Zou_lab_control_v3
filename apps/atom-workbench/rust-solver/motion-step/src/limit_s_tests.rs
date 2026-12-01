@@ -22,7 +22,9 @@ fn limit_s_pair() {
     let every = envf("LIMS_EVERY", 10.0) as usize;
     let stops: Vec<f64> = (1..=steps / every).map(|i| (i * every) as f64 * tau).collect();
     let same = envf("LIMS_SAME", 1e-6);
-    let start = |id: u64| Start { trajectory: 100 + id, state: g, r: [0.05, 0.0, 0.0], kappa: [1.0, -1.0, 0.5] };
+    // the start's κ (1/µm): LIMS_K="kx,ky,kz" (a hot atom's, e.g. a whole run's thermal start), else LIMIT_F's cold one
+    let k0: [f64; 3] = std::env::var("LIMS_K").ok().map(|v| { let x: Vec<f64> = v.split(',').map(|t| t.parse().unwrap()).collect(); [x[0], x[1], x[2]] }).unwrap_or([1.0, -1.0, 0.5]);
+    let start = |id: u64| Start { trajectory: 100 + id, state: g, r: [0.05, 0.0, 0.0], kappa: k0 };
     // the tables on these trajectories' own walk (as a run buys them on its scout's)
     crate::step::KERNEL_STEP.store(false, Relaxed);
     let walks: Vec<motion_model::Walked> = (0..ntraj).map(|id| Trajectory { start: start(id), seed: 7, lattice: 2.0 * tau, end, spacing: end }.run(&model, tau, &stops, &Reads::default()).walked).collect();
@@ -44,6 +46,9 @@ fn limit_s_pair() {
         outs.push(o);
     }
     crate::step::KERNEL_STEP.store(false, Relaxed);
+    let q = crate::limit_f::KSTAT.with(|c| c.get());
+    let c = q[0].max(1) as f64;
+    eprintln!("LIMS kernel calls {} per step {:.2}: nodes {:.1} rule points {:.1} pairs {:.1} kept {:.1} Filon {:.1}; calls' own time {:.1} us each (walk), {:.1} (reused)", q[0], q[0] as f64 / (steps as f64 * ntraj as f64), q[1] as f64 / c, q[2] as f64 / c, q[3] as f64 / c, q[4] as f64 / c, q[5] as f64 / c, q[26] as f64 / 1e3 / c, q[27] as f64 / 1e3 / q[8].max(1) as f64);
     eprintln!("LIMS scene {name} tau {tau} trajectories {ntraj} steps {steps} readings every {every}; us/step existing {:.2} prototype {:.2}; fallbacks {}", us[0], us[1], crate::step::FALLBACKS.with(|c| c.get()));
     let (mut same_jumps, mut tot) = (0, [0u64; 2]);
     let (mut wk, mut dev) = ([0.0f64; 2], [[0.0f64; 2]; 2]);
