@@ -107,7 +107,7 @@ impl Spreads {
         let tail = motion_stats::normal_tail(CONFIDENCE).0;
         let mut n = (CONFIDENCE * CONFIDENCE * m).max(1.0);
         for _ in 0..30 {
-            let nu = (n / GROUP as f64 - 1.0).max(1.0);
+            let nu = ((n / GROUP as f64).ceil() - 1.0).max(1.0);
             let q = motion_stats::student_t_quantile(nu, 0.5 * tail);
             n = (q * q * m).max(1.0);
         }
