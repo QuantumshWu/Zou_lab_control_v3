@@ -62,6 +62,9 @@ pub struct State {
     /// The cut as the last stretch weighed it (`cut::Weighed`), none where it is to be weighed anew: at the start and
     /// after a jump. Reader: the next step's `cut::choose`; checkpoints carry it, so a replay weighs as the run did.
     pub cut: Option<cut::Weighed>,
+    /// LIMIT_S research (`noise::pending_on`; default off, and then zero): the explicit model's fast part's covariance
+    /// not yet drawn (1/µm², negative semidefinite), carried across steps and jumps (LIMIT_N2 §5).
+    pub pending: motion_core::Mat3,
 }
 
 impl State {
@@ -815,7 +818,7 @@ impl Step {
                         work += w1.0 + ELEMENTARY + 4.0 * n as f64;
                         if loss.energy > loss.escape {
                             let t = tm + tau * j.u;
-                            *state = State { t, r: rh, kappa: at_jump, psi: to_psi(&x_a, j.u), jumps: state.jumps, log_norm: 0.0, cut: None };
+                            *state = State { t, r: rh, kappa: at_jump, psi: to_psi(&x_a, j.u), jumps: state.jumps, log_norm: 0.0, cut: None, pending: state.pending };
                             // The step before the jump on the reference flow alone (the windows and readings take it).
                             let path = Path { reference, t0, tau, r0: r_start, kappa0: kappa_start, drive: [0.0; 3], factor: [[0.0; 3]; 3], increment: [0.0; 3], moment: [0.0; 3], hbar_over_mass: hm };
                             return Ok(Stepped { deviation: deviation(&nodes, tau, interpolated), unresolved: false, lost: Some(t), readings, photons, fast_account: (0.0, 0.0), walked, hazard: start_hazard, jump_work, path: Some(path), work: Work(work) });
@@ -870,8 +873,23 @@ impl Step {
             fast_k = Some((k, f0));
         }
         let fast = fast_k.as_ref().map(|(k, f)| (k, f));
-        let (rate, drift, scale, w) = diffusion(&channels, model.classes(), &gradient, fast, &x_m);
+        let (mut rate, drift, mut scale, w) = diffusion(&channels, model.classes(), &gradient, fast, &x_m);
         work += w.0;
+        // LIMIT_S research (`noise::pending_on`, LIMIT_N2 §5): the fast part's non-positive part kept pending.
+        let mut pending_end = state.pending;
+        if fast.is_some() && crate::noise::pending_on() {
+            let within = crate::noise::LAST_WITHIN.with(|c| c.get());
+            let cov: motion_core::Mat3 = std::array::from_fn(|a| std::array::from_fn(|b| state.pending[a][b] + tau * within[a][b]));
+            let (drawn, pending) = crate::noise::split3(&cov);
+            for a in 0..3 {
+                for b in 0..3 {
+                    rate[a][b] += drawn[a][b] / tau - within[a][b];
+                }
+                scale = scale.max(drawn[a][a] / tau);
+            }
+            pending_end = pending;
+            work += 600.0;
+        }
         let (lambda, w) = factor(&rate, scale, 4 * n + 13);
         work += w.0;
         let _pb = crate::prof::section(crate::prof::Id::Brownian);
@@ -903,7 +921,7 @@ impl Step {
             moment: dz,
             hbar_over_mass: hm,
         };
-        *state = State { t: t0 + tau, r: r1, kappa: k1, psi: psi.iter().map(|c| c.scale(scale)).collect(), jumps: state.jumps, log_norm: law_a, cut: weighed };
+        *state = State { t: t0 + tau, r: r1, kappa: k1, psi: psi.iter().map(|c| c.scale(scale)).collect(), jumps: state.jumps, log_norm: law_a, cut: weighed, pending: pending_end };
         work += n as f64 * (ELEMENTARY + 2.0 * COMPLEX);
         Ok(Stepped { deviation: deviation(&nodes, tau, interpolated), unresolved: false, lost: None, readings, photons, fast_account, walked, hazard: start_hazard, jump_work, path: Some(path), work: Work(work) })
     }

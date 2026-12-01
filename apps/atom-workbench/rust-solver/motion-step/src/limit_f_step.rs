@@ -484,7 +484,7 @@ impl Step {
                     jt(5, tj);
                     if loss.energy > loss.escape {
                         let t = t0 + s_a;
-                        *state = State { t, r: rh, kappa: at_jump, psi: to_psi(&x_a, u), jumps: state.jumps, log_norm: 0.0, cut: None };
+                        *state = State { t, r: rh, kappa: at_jump, psi: to_psi(&x_a, u), jumps: state.jumps, log_norm: 0.0, cut: None, pending: state.pending };
                         let path = Path { reference, t0, tau, r0: state.r, kappa0: state.kappa, drive: [0.0; 3], factor: [[0.0; 3]; 3], increment: [0.0; 3], moment: [0.0; 3], hbar_over_mass: hm };
                         return Ok(Stepped { deviation: deviation(&[&mid], tau, kernel_err), unresolved: false, lost: Some(t), readings, photons, fast_account: (0.0, 0.0), walked, hazard: start_hazard, jump_work, path: Some(path), work: Work(work) });
                     }
@@ -638,7 +638,7 @@ impl Step {
         let sc = 1.0 / norm.sqrt();
         kt(8, &mut clk);
         let path = Path { reference, t0, tau, r0: state.r, kappa0: state.kappa, drive: change.map(|c| c / tau), factor: lambda, increment: dw, moment: dz, hbar_over_mass: hm };
-        *state = State { t: t0 + tau, r: r1, kappa: k1, psi: psi.iter().map(|c| c.scale(sc)).collect(), jumps: state.jumps, log_norm: law_a, cut: None };
+        *state = State { t: t0 + tau, r: r1, kappa: k1, psi: psi.iter().map(|c| c.scale(sc)).collect(), jumps: state.jumps, log_norm: law_a, cut: None, pending: state.pending };
         work += 6.0 * COMPLEX * elements as f64 + 6.0 * ELEMENTARY + 60.0 + n as f64 * (ELEMENTARY + 2.0 * COMPLEX);
         Ok(Stepped { deviation: deviation(&[&mid], tau, kernel_err), unresolved: false, lost: None, readings, photons, fast_account: (0.0, 0.0), walked, hazard: start_hazard, jump_work, path: Some(path), work: Work(work) })
     }
