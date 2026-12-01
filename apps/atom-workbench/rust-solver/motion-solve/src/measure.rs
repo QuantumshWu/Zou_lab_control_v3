@@ -528,7 +528,9 @@ fn limit_c_richardson() {
     let tau = ladder.rungs.iter().copied().filter(|&r| r <= want_tau * (1.0 + 1e-9)).fold(0.0_f64, f64::max);
     let numbers: Vec<u64> = (0..n).collect();
     let mut levels = Vec::new();
-    for m in [1.0, 2.0, 4.0] {
+    // LIMIT_S part 3: ZLC_C_LEVELS (default 3) levels τ, 2τ, 4τ; with fewer, each level's reads alone (LIMITCQ)
+    let nlev = std::env::var("ZLC_C_LEVELS").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(3).clamp(1, 3);
+    for m in [1.0, 2.0, 4.0].into_iter().take(nlev) {
         let t0 = Instant::now();
         let (r, _) = runner.run(&bought, &numbers, m * tau, Ask { points: &[], states: false });
         let steps: u64 = r.iter().map(|(_, o)| o.steps).sum();
@@ -546,7 +548,19 @@ fn limit_c_richardson() {
             (e, l)
         }).collect();
         let mut out = format!("LIMITCR t {t:.2}");
+        let mut per = format!("LIMITCQ t {t:.2}");
         let mut quantity = |name: &str, get: &dyn Fn(&motion_stats::Outputs) -> Option<f64>| {
+            // LIMIT_S part 3: each level's read and its jackknife se over the groups
+            per += &format!(" | {name}");
+            for (q, l) in &est {
+                let Some(v) = get(q) else { continue };
+                let lv: Option<Vec<f64>> = l.iter().map(|x| get(x)).collect();
+                let se = lv.filter(|x| x.len() >= 2).map_or(f64::NAN, |x| motion_stats::jackknife(&x));
+                per += &format!(" {v:.5e} se {se:.2e};");
+            }
+            if est.len() < 3 {
+                return;
+            }
             let comb = |a: &motion_stats::Outputs, b: &motion_stats::Outputs, c: &motion_stats::Outputs| -> Option<(f64, f64, f64)> {
                 let (q1, q2, q4) = (get(a)?, get(b)?, get(c)?);
                 Some((q1, (q1 - q2) / 3.0, (5.0 * q2 - q4 - 4.0 * q1) / 3.0))
@@ -570,7 +584,10 @@ fn limit_c_richardson() {
             quantity(&format!("v{a}"), &|o| o.velocity[a].map(|e| e.value));
             quantity(&format!("a{a}"), &|o| o.push[a].map(|e| e.value));
         }
-        eprintln!("{out}");
+        eprintln!("{per}");
+        if est.len() == 3 {
+            eprintln!("{out}");
+        }
     }
 }
 

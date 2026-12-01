@@ -146,7 +146,10 @@ fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution, String> {
     let (reported, _) = setup.reported(&scout_model)?;
     let schedule = Schedule::new(&request.times_us, &reported, setup.hbar_over_mass);
     let (ladder, _) = scout::ladder_of(&setup, &schedule)?;
-    let runner = Runner::new(&setup, &schedule, SEED, 2.0 * ladder.rungs[ladder.first]);
+    // LIMIT_S part 3 (research): ZLC_SEED, another draw of the same request (the measuring entry reads the same on
+    // the given model); default the solve's SEED, bit for bit.
+    let seed = std::env::var("ZLC_SEED").ok().and_then(|x| x.parse::<u64>().ok()).unwrap_or(SEED);
+    let runner = Runner::new(&setup, &schedule, seed, 2.0 * ladder.rungs[ladder.first]);
     record.stage_times_ms.push(("建模".into(), ms(started)));
 
     // The scout, up the structural chain where G runs away at every start (`17_select.md` §1).
