@@ -603,6 +603,8 @@ pub fn select(
             }
         }
         let (h, sub) = spacing.expect("probed");
+        // LIMIT-M3 (decision 2): the second order's would-be count from this round's walks on (the probe's not).
+        let _ = crate::selk::kernel::ord2_would_take();
         let noded = |p: &crate::paths::Paths| -> Result<crate::paths::Paths, String> {
             let __t = std::time::Instant::now();
             // LIMIT-Y4 (ZLC_Y4=noref): a halved round's nodes by the lattice at h/2^k at once (its replays batched as the
@@ -1358,6 +1360,22 @@ pub fn select(
                 let cost = 2.0 * (judged_work + g_work);
                 let most = node_decided.iter().map(|x| w_best - x.1).fold(f64::NEG_INFINITY, f64::max);
                 let halve = !node_decided.is_empty() && most > cost;
+                // LIMIT-M3 (decision 2, U3 to the scheme's order): the second order a second way out where the orders
+                // are solved on a first-order cell -- the round again at h with it, its work this round's walks plus
+                // the second order's would-be count on their nodes; the cheaper of the two that saves more than it costs.
+                let would = crate::selk::kernel::ord2_would_take() * motion_core::COMPLEX;
+                if crate::study::m3order() && !node_decided.is_empty() && !crate::study::noorders() && !crate::selk::scanp::ord2() {
+                    let cost2 = judged_work + g_work + would;
+                    let up = most > cost2 && (!halve || cost2 < cost);
+                    motion_core::trace::line("select", || format!("order: verdicts a node error decides {:?}; halving's work {cost:.4e}, the second order's {cost2:.4e} (would-be {would:.4e}), the most they save {most:.4e}: {}", node_decided.iter().map(|x| x.0).collect::<Vec<_>>(), if up { "second order" } else if halve { "halved" } else { "kept, booked" }));
+                    if up {
+                        crate::study::ORD2_UP.store(true, std::sync::atomic::Ordering::Relaxed);
+                        kept = None;
+                        kept_candidates.clear();
+                        stash.borrow_mut().clear();
+                        continue;
+                    }
+                }
                 eprintln!("Y4 halving: verdicts a node error decides {:?}; halving's work {:.4e} against the most it saves {:.4e} (W chosen {:.4e}): {}", node_decided.iter().map(|x| x.0).collect::<Vec<_>>(), cost, most, w_best, if halve { "halved" } else { "kept, booked" });
                 halve
             } else {

@@ -145,8 +145,19 @@ pub(crate) fn xsame() -> bool {
 /// LIMIT-K: Λ̃₂ = 0 in the cells and no ½δ²Ẍ in the lifts (the prototype's walk with X¹, Ẋ and Λ̃₁).
 pub(crate) fn kano2() -> bool {
     static C: OnceLock<bool> = OnceLock::new();
-    flag("ZLC_KANO2", &C)
+    flag("ZLC_KANO2", &C) && !ORD2_UP.load(std::sync::atomic::Ordering::Relaxed)
 }
+/// LIMIT-M3 (decision 2, ZLC_M3ORDER): the cell's order as a way out beside halving -- where a node error decides a
+/// verdict on a first-order cell with the orders solved, the round again at the same h with the second order
+/// (`ORD2_UP`) where its work (the round's walk plus the second order's would-be count) is less than halving's and less
+/// than the most it saves (U3); default first order.
+pub(crate) fn m3order() -> bool {
+    static C: OnceLock<bool> = OnceLock::new();
+    flag("ZLC_M3ORDER", &C)
+}
+/// LIMIT-M3 (decision 2): the selection took the second order (ZLC_M3ORDER): the prototype's cells to the second
+/// order (`selk::scanp::ord2`), the product's with Λ̃₂ and ½δ²Ẍ (no KANO2).
+pub(crate) static ORD2_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// LIMIT-M2 (check only): V's second-order part Z² off (V's cell on Λ_lag, its lift without Z²): the product's V is
 /// its A, as the prototype's -- so that the prototype with ZLC_M2ORD2 is checked against the product to rounding.
 pub(crate) fn m2noz2() -> bool {

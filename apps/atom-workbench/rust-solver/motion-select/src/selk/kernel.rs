@@ -651,6 +651,10 @@ pub(crate) fn build_with2(node: &Node, velocity: Option<[f64; 3]>, ord2: Option<
         // Â_x = W_x·(−iĠ|_x)·V_x per touched block.
         let mut ahat: Vec<WMat> = (0..nbl).map(|_| WMat(Mat::default())).collect();
         let mut cm = 0.0;
+        // LIMIT-M3 (decision 2): the counts the cell's second order would add here (`ORD2_WOULD`), part by part as
+        // `ord2` counts them: Â₂ as Â, the fill twice Ċ's, the product on 2N, two r·q·s, two block parts, one landing,
+        // 2·q·s², one more solve.
+        let mut would = 0.0;
         for &xb in ublocks {
             let e = &eig.eig.eigs[xb];
             let bl = &eig.eig.blocks[xb];
@@ -665,11 +669,13 @@ pub(crate) fn build_with2(node: &Node, velocity: Option<[f64; 3]>, ord2: Option<
             let t1 = ws::mul(&e.left, &mx);
             let a = ws::mul(&t1, &e.right);
             cm += 2.0 * (bx * bx * bx) as f64;
+            would += 2.0 * (bx * bx * bx) as f64;
             ahat[xb] = a;
         }
         // Ċ by one product: M = 𝒜̇·𝒜† (g·m × g·m over the N channels), Ċ_(ij),(ab) = M[(i,a),(j,b)] + conj(M[(j,b),(i,a)]).
         let nc = rates.channels.len();
         let gm = g * m;
+        let c_fill = cm;
         shape(&mut sc.gcat, gm, nc);
         shape(&mut sc.tcat, nc, gm);
         for (c, ch) in rates.channels.iter().enumerate() {
@@ -689,9 +695,11 @@ pub(crate) fn build_with2(node: &Node, velocity: Option<[f64; 3]>, ord2: Option<
             }
             cm += (2 * ch.at.len() * m) as f64;
         }
+        would += 2.0 * (cm - c_fill);
         for z in sc.tcat.data.iter_mut() {
             *z = z.conj();
         }
+        would += (gm * gm * 2 * nc) as f64 + 2.0 * (r * qn * s) as f64 + 2.0 * (qn * s * s) as f64;
         let mut cd_s = ws::zeros(r, s);
         let mut cd_f = ws::zeros(r, qn);
         if kcblk {
@@ -717,7 +725,9 @@ pub(crate) fn build_with2(node: &Node, velocity: Option<[f64; 3]>, ord2: Option<
             *z += *y;
         }
         let su = std::mem::take(&mut sc.su);
-        cm += land(&wg, &wgh, &su, &rr, g, m, &mut sc.gcat, &mut sc.tcat, &mut sc.tstack, &mut sc.yall);
+        let lc = land(&wg, &wgh, &su, &rr, g, m, &mut sc.gcat, &mut sc.tcat, &mut sc.tstack, &mut sc.yall);
+        cm += lc;
+        would += lc;
         sc.su = su;
         // The block part on the member pairs: Â_x·m_xy + m_xy·Â_y† on all s columns at once.
         let mut cols = ws::zeros(s, d);
@@ -730,7 +740,9 @@ pub(crate) fn build_with2(node: &Node, velocity: Option<[f64; 3]>, ord2: Option<
             }
         }
         let l1 = &mut sc.yall;
-        cm += block_apply(&ahat, &cols, 1.0, l1, ublocks, member, base, &eig.eig.blocks, nbl, s, d, m);
+        let bc = block_apply(&ahat, &cols, 1.0, l1, ublocks, member, base, &eig.eig.blocks, nbl, s, d, m);
+        cm += bc;
+        would += 2.0 * bc;
         // L̂̇_P (s × s), L̂̇_Q (q × s); 𝒮(Ẋ) = −(L̂̇_Q − X·L̂̇_P).
         let mut l1p = ws::zeros(s, s);
         let mut l1q = ws::zeros(qn, s);
@@ -752,6 +764,10 @@ pub(crate) fn build_with2(node: &Node, velocity: Option<[f64; 3]>, ord2: Option<
         let sv = Solver { x: &x, z_s: &z_s, c_f: &c_f, den: &den, wg: &wg, wgh: &wgh, rr: &rr, p: &p, q: &q, g, m, dim: places.len() };
         SOLVE_ERR.with(|e| e.set(0.0));
         let (yd, rd, c1, n1) = sv.solve(&rhs, sc)?;
+        if ord2.is_none() {
+            let add = would + c1;
+            let _ = ORD2_WOULD.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |b| Some((f64::from_bits(b) + add).to_bits()));
+        }
         let (y1, r1, c2, n2) = sv.solve(&yd, sc)?;
         let mut lag = ws::copy(&lambda).into_mat();
         lag.add_scaled(C64::ONE, &r1);
@@ -1237,6 +1253,15 @@ fn sector_structure(node: &Node, blocks: &[Vec<usize>], n: usize, g: usize) -> R
         }
         Ok(made)
     })
+}
+
+/// LIMIT-M3 (decision 2): the counted complex multiply-adds the cell's second order would have added to the
+/// first-order nodes made since the last `ord2_would_take` (f64 bits).
+static ORD2_WOULD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// LIMIT-M3 (decision 2): the second order's would-be count since the last take (`ORD2_WOULD`), reset to nought.
+pub(crate) fn ord2_would_take() -> f64 {
+    f64::from_bits(ORD2_WOULD.swap(0, std::sync::atomic::Ordering::Relaxed))
 }
 
 thread_local! {

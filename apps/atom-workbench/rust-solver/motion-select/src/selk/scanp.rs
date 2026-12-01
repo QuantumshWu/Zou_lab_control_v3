@@ -256,7 +256,7 @@ fn k8_pipe() -> bool {
 /// neighbours' Rates (stage A makes every node's point node and Rates, stage B the kernels), as the product's Site.
 pub(crate) fn ord2() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("ZLC_M2ORD2").is_ok())
+    *ON.get_or_init(|| std::env::var("ZLC_M2ORD2").is_ok()) || crate::study::ORD2_UP.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// LIMIT-M2: a node's point node made ahead (stage A) and the Rates the kernel reads (its own and its neighbours').
