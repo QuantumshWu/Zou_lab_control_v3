@@ -1,3 +1,4 @@
+use motion_core::larger;
 use super::*;
 use crate::looks::need_of;
 use crate::testkit::{outcome, reading, tally, trajectory};
@@ -171,7 +172,7 @@ fn the_read_variance_is_the_u_statistic_one() {
 fn the_prices_pick_stand_double_and_finer() {
     // The product's count made up: the least start·2^k with F/5 + s²·n/N ≤ 1, s² = 1/2 on the n pairs read.
     let count = |far: &[f64], start: usize| -> Option<usize> {
-        let f = far.iter().copied().fold(0.0_f64, f64::max);
+        let f = far.iter().copied().fold(0.0_f64, larger);
         let mut n = start;
         while n <= 16384 {
             if f / 5.0 + 0.5 * 88.0 / n as f64 <= 1.0 {

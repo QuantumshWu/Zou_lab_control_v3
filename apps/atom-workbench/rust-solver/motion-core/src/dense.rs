@@ -315,14 +315,26 @@ impl Lu {
     }
 }
 
-/// The larger of a and b, NaN where either is NaN: a maximum folded with it carries a NaN to whatever reads it
-/// (`f64::max` would drop it).
+/// The larger of a and b, NaN where either is NaN: the one way a maximum is folded (FINAL_8state_pipeline §5 item
+/// 7). `f64::max` takes the other side of a NaN, so a diverged value would be read as none -- a step accepted on a
+/// NaN error once (S2, h = 15.2 µs); folded with this the NaN reaches whatever reads it, and a bound compared
+/// `x <= bound` fails on it.
 #[inline]
-pub(crate) fn larger(a: f64, b: f64) -> f64 {
+pub fn larger(a: f64, b: f64) -> f64 {
     if a.is_nan() || b.is_nan() {
         f64::NAN
     } else {
         a.max(b)
+    }
+}
+
+/// The smaller of a and b, NaN where either is NaN: the one way a minimum is folded (`larger`).
+#[inline]
+pub fn smaller(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else {
+        a.min(b)
     }
 }
 

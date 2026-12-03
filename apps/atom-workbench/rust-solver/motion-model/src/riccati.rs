@@ -38,6 +38,8 @@
 //! **K_f** (§8): `fast_noise` from (X, Y, Λ_F) in closed form (`14_step.md` §7 step 5), the fast coordinate's factor
 //! made once a fold (`fast_solve`), the smaller of the q- and the s-dimensional forms.
 
+use motion_core::smaller;
+use motion_core::larger;
 pub mod iterate;
 mod kron;
 mod rates;
@@ -307,10 +309,10 @@ pub fn separated(fold: &Fold, seps: &[Option<f64>]) -> (bool, Option<Eig>, Work)
     let Ok((e, mut work)) = eig(&fold.lambda) else { return (false, None, Work::default()) };
     let s = fold.p.len();
     let mu_s = &fold.mu_s;
-    let near = |v: C64, of: &[C64]| of.iter().map(|m| (*m - v).abs()).fold(f64::INFINITY, f64::min);
-    let moved = e.values.iter().map(|&v| near(v, mu_s)).fold(0.0, f64::max);
-    let read = seps.iter().flatten().copied().fold(f64::INFINITY, f64::min);
-    let sep = if read.is_finite() { read } else { e.values.iter().map(|&v| near(v, &fold.mu_f)).fold(f64::INFINITY, f64::min) };
+    let near = |v: C64, of: &[C64]| of.iter().map(|m| (*m - v).abs()).fold(f64::INFINITY, smaller);
+    let moved = e.values.iter().map(|&v| near(v, mu_s)).fold(0.0, larger);
+    let read = seps.iter().flatten().copied().fold(f64::INFINITY, smaller);
+    let sep = if read.is_finite() { read } else { e.values.iter().map(|&v| near(v, &fold.mu_f)).fold(f64::INFINITY, smaller) };
     work += Work((s * fold.dimension) as f64);
     (moved < sep, Some(e), work)
 }
@@ -323,7 +325,7 @@ pub fn memory(eigenvalues: &[C64]) -> f64 {
         return f64::INFINITY;
     }
     let trace = (0..eigenvalues.len()).min_by(|&a, &b| eigenvalues[a].abs().total_cmp(&eigenvalues[b].abs())).unwrap();
-    let slowest = eigenvalues.iter().enumerate().filter(|&(i, _)| i != trace).map(|(_, v)| -v.re).filter(|&r| r > 0.0).fold(f64::INFINITY, f64::min);
+    let slowest = eigenvalues.iter().enumerate().filter(|&(i, _)| i != trace).map(|(_, v)| -v.re).filter(|&r| r > 0.0).fold(f64::INFINITY, smaller);
     if slowest.is_finite() {
         1.0 / slowest
     } else {

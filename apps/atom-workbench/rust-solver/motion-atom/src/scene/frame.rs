@@ -32,6 +32,7 @@
 //! carrier's n_ν is not carried: under the RWA only the tweezer's counter-rotating coupling holds the carrier, with
 //! n_tw ≠ 0.
 
+use motion_core::larger;
 use super::{tweezer_axis, Scene};
 use crate::request::{Level, Manifold, GROUND, STATES};
 use motion_core::C64;
@@ -387,8 +388,8 @@ impl Floquet {
             let at = |l: Lev| bet.iter().find(|b| b.0 == l).map_or(0.0, |b| b.1);
             let residual: Vec<(f64, f64)> = terms.iter().map(|&(amp, f, dm, lg, le, _)| (amp, f - alpha * dm as f64 - (at(le) - at(lg)))).collect();
             assert!(residual.iter().all(|r| !r.0.is_nan() && !r.1.is_nan()), "the frame's terms are not numbers");
-            let score = residual.iter().filter(|r| r.1.abs() > STATIC).map(|r| r.0).fold(0.0, f64::max);
-            let band = residual.iter().filter(|r| r.0 > BAND * strongest).map(|r| r.1.abs()).fold(0.0, f64::max);
+            let score = residual.iter().filter(|r| r.1.abs() > STATIC).map(|r| r.0).fold(0.0, larger);
+            let band = residual.iter().filter(|r| r.0 > BAND * strongest).map(|r| r.1.abs()).fold(0.0, larger);
             let better = match &best {
                 None => true,
                 Some((s, _, _, b)) => score < s - TIE * strongest || ((score - s).abs() <= TIE * strongest && band < b - TIE),

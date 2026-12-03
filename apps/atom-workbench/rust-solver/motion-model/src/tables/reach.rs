@@ -13,6 +13,7 @@
 //!   failing columns' bounds on that box are infinite. The boxes are common to all columns.
 //! - It gives every folded block amplitude's elementwise upper bound.
 
+use motion_core::larger;
 use super::{ReachColumn, Tabled};
 use crate::fold::Rs;
 use motion_core::{Lu, Mat, Work, C64, DIVISION, MOVED};
@@ -124,7 +125,7 @@ fn column(block: &super::Affine, col: &ReachColumn, s_lo: f64, s_hi: f64, kappa_
         }
     }
     work += Work((d * d * d) as f64);
-    let worst = (0..d).map(|i| n[i * d..(i + 1) * d].iter().sum::<f64>()).fold(0.0, f64::max);
+    let worst = (0..d).map(|i| n[i * d..(i + 1) * d].iter().sum::<f64>()).fold(0.0, larger);
     if !(worst < 1.0) {
         return (None, worst, work);
     }

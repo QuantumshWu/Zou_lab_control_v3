@@ -1,3 +1,4 @@
+use crate::larger;
 use super::*;
 
 fn ulp(x: f64) -> f64 {
@@ -37,7 +38,7 @@ fn quad_gauss_legendre_is_exact_to_its_degree() {
 fn quad_gauss_legendre_beyond_a_hundred_is_newton_s() {
     for n in [101usize, 102, 150, 543, 1031, 4097] {
         let rule = gauss_legendre(n);
-        let largest = rule.weights.iter().cloned().fold(0.0, f64::max);
+        let largest = rule.weights.iter().cloned().fold(0.0, larger);
         for k in 1..=n.div_ceil(2) {
             let (x, w) = newton(n, k);
             let (y, v) = (rule.nodes[n - k], rule.weights[n - k]);

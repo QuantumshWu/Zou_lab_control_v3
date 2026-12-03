@@ -2,6 +2,7 @@
 //! exact spectrum per folded block, ŵ and Λ shared by every segment, the values, slopes and inner terms per
 //! (sum, basis vector, column, member), the one kernel `sum_terms` (`13_node.md` §8) and the one write.
 
+use motion_core::larger;
 use super::atoms::Factor;
 use super::dense::{from_fn, Spectrum};
 use super::fold_plan::*;
@@ -345,7 +346,7 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
                         let offs: Vec<f64> = (0..mm)
                             .map(|m| zf.member.iter().position(|&x| x as usize == m).map_or(0.0, |a| -zf.shifts[a]) + point.members[z.family as usize].get(m).copied().unwrap_or(0.0))
                             .collect();
-                        let far = offs.iter().map(|f| f.abs()).fold(0.0, f64::max);
+                        let far = offs.iter().map(|f| f.abs()).fold(0.0, larger);
                         let r0 = read.norms[q];
                         let r = if far * r0 < 1.0 { r0 / (1.0 - far * r0) } else { f64::INFINITY };
                         // max|D| and max|z| over the sum's columns and members, z = z_a(s) + f_m (the table road's), once per
@@ -800,8 +801,8 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
         node.elements[s * n + s] += C64::real(f);
     }
     // N8's sizes: the largest generator value and jump element before the decay.
-    let most_h = node.elements[..sn2].iter().map(|z| z.norm_sqr()).fold(0.0, f64::max).sqrt();
-    let most_l = node.jump.iter().map(|z| z.norm_sqr()).fold(0.0, f64::max).sqrt();
+    let most_h = node.elements[..sn2].iter().map(|z| z.norm_sqr()).fold(0.0, larger).sqrt();
+    let most_l = node.jump.iter().map(|z| z.norm_sqr()).fold(0.0, larger).sqrt();
     stage(20, &mut clock, work, &mut last);
     // The decay once: Σ L†L here, or where the run splits after the dressing (spec §6.2, `13_node.md` §8 D12).
     work += match split {
@@ -827,7 +828,7 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
         let x_tw = r_fold * point.s * tail[0];
         let eps_tw = if x_tw < 1.0 { x_tw / (1.0 - x_tw) } else { f64::INFINITY };
         let q = node.lift.len() / 4;
-        let most_lift = node.lift[..q].iter().map(|z| z.norm_sqr()).fold(0.0, f64::max).sqrt();
+        let most_lift = node.lift[..q].iter().map(|z| z.norm_sqr()).fold(0.0, larger).sqrt();
         node.lift_tail = (eps_tw + plan.dropped) * most_lift;
     }
     work += Work((2 * (sn2 + node.jump.len())) as f64);

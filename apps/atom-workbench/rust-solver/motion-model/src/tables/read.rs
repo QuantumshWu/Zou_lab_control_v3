@@ -2,6 +2,8 @@
 //! plan, the point's coefficients (D1) given. The point fold writes through the same functions (`direct_into`, `lay`,
 //! `finish`; 12 §7.2 N7).
 
+use motion_core::larger;
+use motion_core::smaller;
 use super::fit::ranks;
 use super::kernel::{sum_terms_levels, KernelSource, Slopes, Term, ROWS};
 use crate::fold::{FoldPlan, FoldPoint as Point, TableTarget};
@@ -242,9 +244,9 @@ fn read_norms(fold: &FoldPlan, tables: &Tables, piece: usize, point: &Point, sc:
                     f64::INFINITY
                 }
             })
-            .fold(f64::INFINITY, f64::min);
+            .fold(f64::INFINITY, smaller);
         let f = sum.family as usize;
-        let delta = (0..fold.families[f].atoms.len()).map(|i| shift_at(fold, point, f, i).abs()).fold(0.0, f64::max);
+        let delta = (0..fold.families[f].atoms.len()).map(|i| shift_at(fold, point, f, i).abs()).fold(0.0, larger);
         let rho = delta * norm;
         if !(rho < 1.0) || !norm.is_finite() {
             return Err(Refused::Diverges);
@@ -320,7 +322,7 @@ fn tail_of(sc: &TableScratch, kind: usize, row: usize, j: usize, most: f64) -> f
         return 0.0;
     }
     let g = &sc.grouped[kind];
-    (0..g.len() / row).map(|i| g[i * row + j] / most).fold(0.0, f64::max)
+    (0..g.len() / row).map(|i| g[i * row + j] / most).fold(0.0, larger)
 }
 
 /// D5: T_d(x) and T_d′(x)·2/(b − a) on a piece. Work: 6 per point.
@@ -731,7 +733,7 @@ fn most_values(fold: &FoldPlan, cells: &[u32], (sums, at): (&[Vec<f64>], usize),
     for &p in cells {
         most[0][0] = most[0][0].max(aside[p as usize].norm_sqr());
     }
-    most[1][0] = aside_jump.iter().map(|v| v.norm_sqr()).fold(0.0, f64::max);
+    most[1][0] = aside_jump.iter().map(|v| v.norm_sqr()).fold(0.0, larger);
     most[2][0] = lift;
     for k in most.iter_mut() {
         k[0] = k[0].sqrt();
@@ -745,7 +747,7 @@ fn lift_most(node: &Node) -> [f64; 2] {
         return [0.0; 2];
     }
     let q = node.lift.len() / 4;
-    [node.lift[..q].iter().map(|x| x.norm_sqr()).fold(0.0, f64::max).sqrt(), node.lift[q..].iter().map(|x| x.norm_sqr()).fold(0.0, f64::max).sqrt()]
+    [node.lift[..q].iter().map(|x| x.norm_sqr()).fold(0.0, larger).sqrt(), node.lift[q..].iter().map(|x| x.norm_sqr()).fold(0.0, larger).sqrt()]
 }
 
 /// most (spec §3.2, the s₂′ denominator; PLAN l.265): the largest moduli per kind [value, gradient] on the node as
@@ -770,8 +772,8 @@ pub(crate) fn kinds(cells: &[u32], node: &Node) -> [[f64; 2]; KINDS] {
     }
     if !node.lift.is_empty() {
         let q = node.lift.len() / 4;
-        sq[2][0] = node.lift[..q].iter().map(|x| x.norm_sqr()).fold(0.0, f64::max);
-        sq[2][1] = node.lift[q..].iter().map(|x| x.norm_sqr()).fold(0.0, f64::max);
+        sq[2][0] = node.lift[..q].iter().map(|x| x.norm_sqr()).fold(0.0, larger);
+        sq[2][1] = node.lift[q..].iter().map(|x| x.norm_sqr()).fold(0.0, larger);
     }
     sq.map(|k| k.map(f64::sqrt))
 }
@@ -816,7 +818,7 @@ fn interpolation(fold: &FoldPlan, tables: &Tables, piece: usize, point: &Point, 
         for j in 0..if leg { 1 } else { terms } {
             mods.push((0..r).fold((0.0, 0.0), |(a, b), k| {
                 let (v, g) = sc.phi[f][j * r + k];
-                (a + v.abs(), b + g.iter().map(|x| x.abs()).fold(0.0, f64::max))
+                (a + v.abs(), b + g.iter().map(|x| x.abs()).fold(0.0, larger))
             }));
         }
         sc.moduli_at.resize(fold.families.len(), 0);
@@ -827,7 +829,7 @@ fn interpolation(fold: &FoldPlan, tables: &Tables, piece: usize, point: &Point, 
         g.clear();
         g.resize(4 * counts[k], 0.0);
     }
-    let ds = point.grad_s.iter().map(|x| x.abs()).fold(0.0, f64::max);
+    let ds = point.grad_s.iter().map(|x| x.abs()).fold(0.0, larger);
     for (ti, t) in fold.tables.iter().enumerate() {
         let kind = kind_of(t.target);
         if kind == 2 && lift.is_none() {
@@ -853,7 +855,7 @@ fn interpolation(fold: &FoldPlan, tables: &Tables, piece: usize, point: &Point, 
     }
     // Per kind its groups' [value, gradient, through, slope] four apart: the largest of each.
     let mut out = [0.0f64; 4];
-    let top = |k: usize, i: usize| groups[k].iter().skip(i).step_by(4).copied().fold(0.0, f64::max);
+    let top = |k: usize, i: usize| groups[k].iter().skip(i).step_by(4).copied().fold(0.0, larger);
     let lifted = top(2, 0);
     for k in 0..KINDS - 1 {
         let top = |i: usize| top(k, i);
@@ -1196,17 +1198,17 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
         let tabled = fold.tables.iter().filter(|t| making.lift || t.target != TableTarget::Lift).count();
         work += Work(4.0 * ELEMENTARY * coordinates as f64 + 12.0 * (tabled * terms) as f64);
     }
-    let r_p = p.sample_norms.iter().copied().fold(0.0, f64::max);
+    let r_p = p.sample_norms.iter().copied().fold(0.0, larger);
     let x_tw = r_p * point.s * inputs.truncation[0];
     let eps = p.moved[0] + if x_tw < 1.0 { x_tw / (1.0 - x_tw) } else { f64::INFINITY };
-    let rho = sc.rho.iter().copied().fold(0.0, f64::max);
+    let rho = sc.rho.iter().copied().fold(0.0, larger);
     let mut shifted = 0.0f64;
     for k in (0..KINDS).filter(|&k| k != lift_kind) {
         if most[k][0] > 0.0 {
             shifted = shifted.max(eps / (1.0 - rho) * tail_of(sc, k, row, row - 1, most[k][0]));
         }
     }
-    let w_most = sc.weights.iter().copied().fold(0.0, f64::max);
+    let w_most = sc.weights.iter().copied().fold(0.0, larger);
     let x_w = if most[1][0] > 0.0 && inputs.member_spread < 1.0 {
         let eps_w = 1.5 * inputs.member_spread * (1.0 + inputs.member_spread).sqrt();
         eps_w * tail_of(sc, 1, row, 0, most[1][0])
@@ -1361,8 +1363,8 @@ pub(crate) fn tails_at(fold: &FoldPlan, point: &Point, sc: &TableScratch, j: usi
         }
         (0..KINDS)
             .filter(|&k| k != 2 || making.lift)
-            .map(|k| if most[k][0] > 0.0 { grouped[k].iter().copied().fold(0.0, f64::max) / most[k][0] } else { 0.0 })
-            .fold(0.0, f64::max)
+            .map(|k| if most[k][0] > 0.0 { grouped[k].iter().copied().fold(0.0, larger) / most[k][0] } else { 0.0 })
+            .fold(0.0, larger)
     };
     [side(j), side(j.saturating_sub(1))]
 }
@@ -1389,7 +1391,7 @@ mod direct_tests {
                         g[i] += c[k].1[i] * basis[k][e];
                     }
                 }
-                let scale = v.abs().max(g.iter().map(|x| x.abs()).fold(0.0, f64::max)).max(1.0);
+                let scale = v.abs().max(g.iter().map(|x| x.abs()).fold(0.0, larger)).max(1.0);
                 assert!((out[e].0 - v).abs() <= 1e-14 * scale, "r {r} count {count} value {e}");
                 for i in 0..3 {
                     assert!((out[e].1[i] - g[i]).abs() <= 1e-14 * scale, "r {r} count {count} gradient {i} {e}");

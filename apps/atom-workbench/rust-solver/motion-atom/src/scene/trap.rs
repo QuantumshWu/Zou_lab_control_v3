@@ -12,6 +12,7 @@
 //! reference state's smooth light shift under all light), and a step's reference potential V_ref (`14_step.md` §1).
 //! The caller passes the potential, so the one search serves all three.
 
+use motion_core::larger;
 use super::{Quadratic, Scene};
 use crate::request::GROUND;
 use motion_core::units::rounding;
@@ -40,7 +41,7 @@ impl Scene {
     /// bit; the focus is never taken in place of a minimum not found.
     pub fn trap(&self, v: &dyn Fn(&Vec3) -> (Quadratic, Work)) -> Result<(Trap, Work), String> {
         let not_a_number = |r: Vec3| format!("光镊的势能在 {r:?} µm 处不是数（模型的缺陷）");
-        let length = 1.0 / self.light.field.beams().iter().map(|b| b.wave_number).fold(0.0, f64::max);
+        let length = 1.0 / self.light.field.beams().iter().map(|b| b.wave_number).fold(0.0, larger);
         let noise = |q: &Quadratic| rounding(GROUND + 2) * q.value.abs();
         let mut work = Work(0.0);
         let mut r = [0.0; 3];

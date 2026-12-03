@@ -1,3 +1,4 @@
+use crate::{larger, smaller};
 use super::*;
 use crate::dense::tests::random;
 use crate::units::UNIT_ROUNDOFF;
@@ -17,7 +18,7 @@ fn hermitian(n: usize, index: u64) -> Mat {
 fn residual(a: &Mat, v: &Mat, lambda: &[C64]) -> f64 {
     let (av, _) = Mat::mul(a, v);
     let n = a.rows;
-    (0..n).flat_map(|i| (0..n).map(move |j| (i, j))).map(|(i, j)| (av[(i, j)] - v[(i, j)] * lambda[j]).abs()).fold(0.0, f64::max)
+    (0..n).flat_map(|i| (0..n).map(move |j| (i, j))).map(|(i, j)| (av[(i, j)] - v[(i, j)] * lambda[j]).abs()).fold(0.0, larger)
 }
 
 fn norm2(a: &Mat) -> f64 {
@@ -48,7 +49,7 @@ fn eig_eigh_decomposes_to_round_off() {
         let r = residual(a, &e.vectors, &lambda);
         assert!(r <= (n as f64) * UNIT_ROUNDOFF * scale.max(f64::MIN_POSITIVE) * 4.0, "n {n}: residual {r:e}, ‖A‖ {scale:e}, {:.1} n·u·‖A‖", r / ((n as f64) * UNIT_ROUNDOFF * scale));
         let (g, _) = Mat::adjoint_mul(&e.vectors, &e.vectors);
-        let off = (0..n).flat_map(|i| (0..n).map(move |j| (i, j))).map(|(i, j)| (g[(i, j)] - if i == j { C64::ONE } else { C64::ZERO }).abs()).fold(0.0, f64::max);
+        let off = (0..n).flat_map(|i| (0..n).map(move |j| (i, j))).map(|(i, j)| (g[(i, j)] - if i == j { C64::ONE } else { C64::ZERO }).abs()).fold(0.0, larger);
         assert!(off <= (n as f64) * UNIT_ROUNDOFF * 4.0, "n {n}: ‖V†V − I‖ {off:e}");
     }
     // The degenerate spectrum's values.
@@ -70,7 +71,7 @@ fn eig_general_decomposes_to_round_off() {
         let r = residual(&a, &e.right, &e.values);
         assert!(r <= (n as f64) * UNIT_ROUNDOFF * scale * 4.0, "n {n}: residual {:.1} n·u·‖A‖", r / ((n as f64) * UNIT_ROUNDOFF * scale));
         let (wv, _) = Mat::mul(&e.left, &e.right);
-        let off = (0..n).flat_map(|i| (0..n).map(move |j| (i, j))).map(|(i, j)| (wv[(i, j)] - if i == j { C64::ONE } else { C64::ZERO }).abs()).fold(0.0, f64::max);
+        let off = (0..n).flat_map(|i| (0..n).map(move |j| (i, j))).map(|(i, j)| (wv[(i, j)] - if i == j { C64::ONE } else { C64::ZERO }).abs()).fold(0.0, larger);
         assert!(off <= (n as f64) * UNIT_ROUNDOFF * e.kappa2 * 4.0, "n {n}: ‖WV − I‖ {off:e}, κ₂ {}", e.kappa2);
         for k in 0..n {
             let col: f64 = (0..n).map(|r| e.right[(r, k)].norm_sqr()).sum();
@@ -175,7 +176,7 @@ fn least_us(reps: usize, f: &mut dyn FnMut()) -> f64 {
             }
             start.elapsed().as_secs_f64() * 1e6 / reps as f64
         })
-        .fold(f64::INFINITY, f64::min)
+        .fold(f64::INFINITY, smaller)
 }
 
 /// Per size, single thread, release: µs per call of the reference (the implementation before round 14, `reference`)

@@ -2,6 +2,7 @@
 //! W lower bound, `measured`, `target_of`, `terms_for`, the reread share). Crate-internal until the switch-over (the
 //! model's `buy` then calls `buy`).
 
+use motion_core::{larger, smaller};
 use super::fit::{bounded, fill, ranks, Bounded, Residuals, Run, Samples};
 use super::read::{node_into, tails_at, Made, NodeInputs, SegmentTable, TablePiece, TableScratch, Tables, TermsRule, KINDS};
 use crate::fold::{FoldPlan, FoldPoint as Point};
@@ -144,7 +145,7 @@ fn rho_reach(pur: &Purchase, cache: &mut Samples) -> Result<f64, String> {
             let fam = &pur.fold.families[f];
             let delta = (0..fam.atoms.len())
                 .map(|i| (fam.shifts[i] - point.members.get(f).and_then(|v| v.get(fam.member[i] as usize)).copied().unwrap_or(0.0)).abs())
-                .fold(0.0, f64::max);
+                .fold(0.0, larger);
             most = most.max(delta * sample.rn[z]);
         }
     }
@@ -294,7 +295,7 @@ pub(crate) fn buy(pur: &Purchase) -> Result<(Result<Tables, NoTables>, Work), St
         }
         tails.push(row_t);
         counted.push(row_w);
-        let min_at = |j: usize| counted[j].iter().copied().fold(f64::INFINITY, f64::min);
+        let min_at = |j: usize| counted[j].iter().copied().fold(f64::INFINITY, smaller);
         let lower = factor0 * (min_at(j_max) + 3.0 * min_at(1)) / 4.0;
         if best.map_or(false, |b| lower >= b.0) {
             break;
@@ -305,7 +306,7 @@ pub(crate) fn buy(pur: &Purchase) -> Result<(Result<Tables, NoTables>, Work), St
                 if jr.max(jf) != j_max {
                     continue;
                 }
-                let share = [(0..4).map(|a| tails[jr][a][0]).fold(0.0, f64::max), (0..4).map(|a| tails[jf][a][1]).fold(0.0, f64::max)];
+                let share = [(0..4).map(|a| tails[jr][a][0]).fold(0.0, larger), (0..4).map(|a| tails[jf][a][1]).fold(0.0, larger)];
                 let taken: Vec<usize> = (0..4).map(|a| (1..=j_max).find(|&j| tails[j][a][0] <= share[0] && tails[j][a][1] <= share[1]).unwrap_or(j_max)).collect();
                 let mean = (0..4).map(|a| counted[taken[a]][a]).sum::<f64>() / 4.0;
                 let whole = [2.0 * share[0] + floor + fold.dropped, 2.0 * share[1] + floor + fold.dropped];

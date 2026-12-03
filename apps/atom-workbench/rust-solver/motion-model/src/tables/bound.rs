@@ -97,6 +97,7 @@ pub(crate) fn bernstein(c: f64, r: f64, k: f64, half: f64, m: usize, power: i32)
 
 #[cfg(test)]
 mod tests {
+    use motion_core::{larger, smaller};
     use super::*;
 
     /// σ_m is the farthest distance to the nearest second-kind point on a fine grid, within the bound.
@@ -104,7 +105,7 @@ mod tests {
     fn bound_spacing_holds_the_points() {
         for m in [2usize, 3, 5, 9, 17] {
             let pts: Vec<f64> = (0..m).map(|j| (j as f64 * std::f64::consts::PI / (m - 1) as f64).cos()).collect();
-            let far = (0..=2000).map(|i| -1.0 + 2.0 * i as f64 / 2000.0).map(|x| pts.iter().map(|p| (p - x).abs()).fold(f64::INFINITY, f64::min)).fold(0.0, f64::max);
+            let far = (0..=2000).map(|i| -1.0 + 2.0 * i as f64 / 2000.0).map(|x| pts.iter().map(|p| (p - x).abs()).fold(f64::INFINITY, smaller)).fold(0.0, larger);
             assert!(far <= spacing(m) * (1.0 + 1e-12), "m {m}: {far} > {}", spacing(m));
         }
     }
@@ -121,7 +122,7 @@ mod tests {
         assert_eq!(bernstein(c, r, 0.0, half, 5, 2), [0.0; 2]);
         let y = 1.0 / (k * half) - spacing(5);
         let most = y + (y * y + 1.0).sqrt();
-        let grid = (1..2000).map(|g| 1.0 + (most - 1.0) * 1e-8f64.powf(1.0 - g as f64 / 2000.0)).map(|rho| at_rho(c, r, k, half, 5, 2, rho)[0]).fold(f64::INFINITY, f64::min);
+        let grid = (1..2000).map(|g| 1.0 + (most - 1.0) * 1e-8f64.powf(1.0 - g as f64 / 2000.0)).map(|rho| at_rho(c, r, k, half, 5, 2, rho)[0]).fold(f64::INFINITY, smaller);
         assert!(b5[0] <= grid * (1.0 + 1e-9), "{} vs grid {grid}", b5[0]);
     }
 }

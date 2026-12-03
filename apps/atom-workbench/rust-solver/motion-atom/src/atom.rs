@@ -55,6 +55,7 @@
 //! for ω ≤ 0, so W(ω) = (ω/c)^{3/2}, W = 0 at ω ≤ 0; multiplied once on each final output element at its own photon
 //! frequency (`13_node.md` §1).
 
+use motion_core::larger;
 mod clusters;
 mod dipole;
 mod symmetry;
@@ -269,7 +270,7 @@ pub(crate) fn from_fn(rows: usize, cols: usize, f: impl Fn(usize, usize) -> C64)
 
 /// The largest modulus of a matrix's elements.
 pub(crate) fn max_abs(m: &Mat) -> f64 {
-    m.data.iter().map(|z| z.abs()).fold(0.0, f64::max)
+    m.data.iter().map(|z| z.abs()).fold(0.0, larger)
 }
 
 /// Re⟨a, b⟩ in the Frobenius product.

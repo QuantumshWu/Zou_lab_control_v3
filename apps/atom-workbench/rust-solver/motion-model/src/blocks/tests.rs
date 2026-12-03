@@ -1,5 +1,6 @@
 //! Tests of the block eigen-decomposition (spec `13_node.md` §6), on a small hand-made generator.
 
+use motion_core::smaller;
 use super::*;
 
 /// A 10-state generator: ground 0..8 (small energies), excited 8, 9 at 50 − 3i rad/µs; 0, 1 ↔ 8 and 2 ↔ 9 coupled.
@@ -106,7 +107,7 @@ fn refine_ground_centres_and_keeps_the_ground_subspace() {
         // The values moved by −c_g, to the rounding of the original values (the Ritz step may reorder the
         // ground-like ones among themselves).
         for (a, v) in e.values.iter().enumerate() {
-            let near = before[k].iter().map(|o| (*v - (*o - C64::real(centre))).abs()).fold(f64::INFINITY, f64::min);
+            let near = before[k].iter().map(|o| (*v - (*o - C64::real(centre))).abs()).fold(f64::INFINITY, smaller);
             assert!(near <= 1e-9, "block {k}, value {a}: {v:?} off the old values by {near:e}");
         }
     }

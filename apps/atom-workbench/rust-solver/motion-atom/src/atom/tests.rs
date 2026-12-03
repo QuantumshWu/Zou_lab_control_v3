@@ -1,3 +1,4 @@
+use motion_core::larger;
 use super::*;
 use crate::testing::scene;
 
@@ -51,8 +52,8 @@ fn the_dipole_basis_reproduces_every_beam_and_fills_from_the_emission() {
         }
         let tilt: f64 = name.split('~').find_map(|v| v.strip_prefix("tilt")).map_or(0.0, |d| d.parse().unwrap());
         if let Some((_, d)) = whole.iter().find(|(t, _)| *t == tilt) {
-            let top = (0..3).map(|q| max_abs(&d[q])).fold(0.0, f64::max);
-            let off = (0..3).map(|q| atom.dipoles[q].data.iter().zip(&d[q].data).map(|(a, b)| (*a - *b).abs()).fold(0.0, f64::max)).fold(0.0, f64::max);
+            let top = (0..3).map(|q| max_abs(&d[q])).fold(0.0, larger);
+            let off = (0..3).map(|q| atom.dipoles[q].data.iter().zip(&d[q].data).map(|(a, b)| (*a - *b).abs()).fold(0.0, larger)).fold(0.0, larger);
             let phased = (0..3).all(|q| {
                 let (a, b) = (&atom.dipoles[q], &d[q]);
                 let (i, _) = b.data.iter().enumerate().max_by(|x, y| x.1.abs().total_cmp(&y.1.abs())).unwrap();
@@ -86,10 +87,10 @@ fn the_reduced_emission_is_the_dipole_on_the_lab_axes() {
         let lab: [C64; 3] = std::array::from_fn(|a| (0..3).fold(C64::ZERO, |s, q| s + w[a][q] * e_q[q]));
         let back: [C64; 3] = std::array::from_fn(|q| (0..3).fold(C64::ZERO, |s, a| s + w[a][q].conj() * lab[a]));
         for q in 0..3 {
-            assert!((back[q] - e_q[q]).abs() <= 1e-14 * e_q.iter().map(|z| z.abs()).fold(0.0, f64::max));
+            assert!((back[q] - e_q[q]).abs() <= 1e-14 * e_q.iter().map(|z| z.abs()).fold(0.0, larger));
         }
         if !name.contains("tilt") && !name.contains("ellip") {
-            let size = lab.iter().map(|z| z.abs()).fold(0.0, f64::max);
+            let size = lab.iter().map(|z| z.abs()).fold(0.0, larger);
             assert!(lab[0].abs() <= 1e-12 * size && lab[1].abs() <= 1e-12 * size, "{name}: the tweezer's π along z: {lab:?}");
         }
         for a in 0..3 {
@@ -98,7 +99,7 @@ fn the_reduced_emission_is_the_dipole_on_the_lab_axes() {
                 assert!((inner - if a == b { C64::ONE } else { C64::ZERO }).abs() <= 1e-14, "{name}: W unitary");
             }
         }
-        let top = (0..3).map(|a| max_abs(&atom.reduced_emission[a])).fold(0.0, f64::max);
+        let top = (0..3).map(|a| max_abs(&atom.reduced_emission[a])).fold(0.0, larger);
         for a in 0..3 {
             for g in 0..GROUND {
                 for e in GROUND..STATES {
@@ -154,7 +155,7 @@ fn the_symmetry_basis_is_the_angular_momentum_along_the_axis() {
             c.add_scaled(C64::real(-(q as f64 - 1.0)), d);
             assert!(max_abs(&c) <= 1e-12 * max_abs(d), "{name}: [X, D_{}] off by {:e}", q as i32 - 1, max_abs(&c) / max_abs(d));
         }
-        let off_integer = s.m.iter().map(|m| (m - m.round()).abs()).fold(0.0, f64::max);
+        let off_integer = s.m.iter().map(|m| (m - m.round()).abs()).fold(0.0, larger);
         assert!(off_integer <= 1e-12, "{name}: m off the integers {off_integer:e}");
         let u = &s.basis;
         let mut unitary = Mat::adjoint_mul(u, u).0;
@@ -195,7 +196,7 @@ fn the_clusters_partition_the_excited_states_by_their_basis_free_share() {
         let (_, shares, _) = clusters::clusters(&request, &atom.states, &atom.energies).unwrap();
         assert!(shares.iter().all(|s| s.2 <= motion_core::units::POPULATION_TARGET), "{name}: a share above the target");
         let labels: Vec<Vec<&str>> = atom.clusters.iter().map(|c| c.states.iter().map(|&s| request.states[s].as_str()).collect()).collect();
-        eprintln!("{name}: {} clusters, the largest cross share {:.2e}: {labels:?}", atom.clusters.len(), shares.iter().map(|s| s.2).fold(0.0, f64::max));
+        eprintln!("{name}: {} clusters, the largest cross share {:.2e}: {labels:?}", atom.clusters.len(), shares.iter().map(|s| s.2).fold(0.0, larger));
     }
     let mut r = scene("six-beam-3d");
     let (i, j) = (r.states.iter().position(|s| s == "D2-3--2").unwrap(), r.states.iter().position(|s| s == "D2-3-2").unwrap());

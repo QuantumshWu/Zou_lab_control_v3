@@ -14,6 +14,7 @@
 //! The fixed reference state is the trajectory's own initial ground state (the skeleton's `Trajectory` carries no
 //! other; any fixed state is exact, since the kick takes the reference force off again, §4).
 
+use motion_core::larger;
 use motion_atom::Quadratic;
 use motion_core::units::{rounding, UNIT_ROUNDOFF};
 use motion_core::{Mat3, Vec3, Work, DIVISION, ELEMENTARY};
@@ -138,7 +139,7 @@ impl Reference {
         hbar_over_mass: f64,
     ) -> Result<(Reference, (Vec3, Vec3), Work), (String, Work)> {
         let hm = hbar_over_mass;
-        let apart = |a: &Vec3, b: &Vec3| (0..3).map(|i| (a[i] - b[i]).abs()).fold(0.0, f64::max);
+        let apart = |a: &Vec3, b: &Vec3| (0..3).map(|i| (a[i] - b[i]).abs()).fold(0.0, larger);
         let mut p: Vec3 = std::array::from_fn(|a| r[a] + hm * kappa[a] * half);
         let (mut last, mut before, mut contraction) = (f64::INFINITY, *kappa, 0.0_f64);
         let mut work = 0.0;

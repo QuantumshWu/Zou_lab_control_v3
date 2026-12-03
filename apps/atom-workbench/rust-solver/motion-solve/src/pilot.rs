@@ -18,6 +18,8 @@
 //! - **`Settled`**: τ, c per output and quantity (the window's far end at the output's time), the run level's tally;
 //!   the pilot's run-level trajectories stay in the result.
 
+use motion_core::larger;
+use motion_core::smaller;
 use crate::looks::{quantile, quantities, relative_target, temperature_target, two_sided_tail, ModelAccount, Scales};
 use crate::checkpoint::Progress;
 use crate::messages::{Outbox, Stage};
@@ -101,7 +103,7 @@ impl PairRead {
         (0..self.looks.len())
             .filter(|&i| self.looks[i].quantity == q && self.looks[i].window[0] <= t && t <= self.looks[i].window[1])
             .map(|i| far[i].max(0.0).sqrt() * STEP_SHARE)
-            .reduce(f64::max)
+            .reduce(larger)
     }
     /// A quantity's step error at the time t as a share of its target there: the window holding t -- the larger of
     /// the two at an analysis time, the first window before the first time, the last after the last --; none where
@@ -109,7 +111,7 @@ impl PairRead {
     pub fn share_at(&self, t: f64, q: Quantity) -> Option<f64> {
         let (first, last) = (self.times.first().copied()?, self.times.last().copied()?);
         let t = t.clamp(first, last);
-        (0..self.looks.len()).filter(|&i| self.looks[i].quantity == q && self.looks[i].window[0] <= t && t <= self.looks[i].window[1]).map(|i| self.step_share(i)).reduce(f64::max)
+        (0..self.looks.len()).filter(|&i| self.looks[i].quantity == q && self.looks[i].window[0] <= t && t <= self.looks[i].window[1]).map(|i| self.step_share(i)).reduce(larger)
     }
 }
 
@@ -418,7 +420,7 @@ fn refuted(own: &[Read], orders: &[Option<(Read, Read)>]) -> Vec<bool> {
 /// τ* from a pair's reads (plan l.418, K:230–233): τ·ρ^{−1/4}, ρ the worst look's estimate of c²/c_allowed² (a read
 /// is of c², c ∝ τ²); infinite where no look reads a step error.
 pub(crate) fn predicted(tau: f64, reads: &[Read]) -> f64 {
-    let worst = reads.iter().map(|r| r.x).fold(0.0_f64, f64::max);
+    let worst = reads.iter().map(|r| r.x).fold(0.0_f64, larger);
     if worst > 0.0 {
         tau * worst.powf(-0.25)
     } else {
@@ -557,8 +559,8 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
             trace::line("pilot", || {
                 let mut pairs: Vec<(f64, f64, &PairLook)> = said.iter().filter_map(|(l, p)| read.looks.iter().position(|x| x == l).map(|i| (*p, read.far(i), l))).collect();
                 pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
-                let said_most = pairs.iter().map(|p| p.0).fold(0.0_f64, f64::max);
-                let read_most = pairs.iter().map(|p| p.1).fold(0.0_f64, f64::max);
+                let said_most = pairs.iter().map(|p| p.0).fold(0.0_f64, larger);
+                let read_most = pairs.iter().map(|p| p.1).fold(0.0_f64, larger);
                 let mut ratios: Vec<f64> = pairs.iter().filter(|p| p.0 >= 1.0).map(|p| p.1 / p.0).collect();
                 ratios.sort_by(f64::total_cmp);
                 let median = ratios.get(ratios.len() / 2).copied().unwrap_or(f64::NAN);
@@ -621,7 +623,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         let w_h = if w_2t > 0.0 { w_t * w_t / w_2t } else { 2.0 * w_t };
         let next = ladder.below(rung);
         let doubled = (2 * groups * motion_core::units::GROUP) as u64 <= MOST_TRAJECTORIES;
-        let stood = settled.iter().map(|s| s.0).fold(f64::INFINITY, f64::min);
+        let stood = settled.iter().map(|s| s.0).fold(f64::INFINITY, smaller);
         let refused = read.not_asymptotic.iter().any(|&b| b);
         let priced = decide::price(&ahead, n, [w_t, w_2t, w_h], stood, !refused, doubled, next.is_some(), &count, &stand);
         trace::line("pilot", || {
@@ -643,7 +645,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
                     ahead.finer[i]
                 )
             });
-            let most = |v: &[f64]| v.iter().copied().fold(0.0_f64, f64::max);
+            let most = |v: &[f64]| v.iter().copied().fold(0.0_f64, larger);
             let c = |x: Option<f64>| x.map_or("none".to_string(), |x| format!("{x:.0}"));
             format!(
                 "rung {rung}: {n} pairs{}: R_S {:.3e} (here N {}, on the read {}), R_D {:.3e} (N {}), R_F {:.3e} (N {}); w tau {w_t:.3e} 2tau {w_2t:.3e} tau/2 {w_h:.3e}; the largest F {:.3} F_D {:.3} F_F {:.3}; the worst look {look}: {}",

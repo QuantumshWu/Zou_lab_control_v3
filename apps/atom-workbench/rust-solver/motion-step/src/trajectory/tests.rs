@@ -1,3 +1,4 @@
+use motion_core::larger;
 use super::*;
 use motion_atom::{testing, Atom, Scene};
 use motion_model::{Retained, Tweezer};
@@ -171,7 +172,7 @@ fn a_window_is_the_same_whatever_grid_its_sums_are_kept_on() {
             .collect()
     };
     let (ca, cb) = (centred(&a), centred(&b));
-    let scale = ca.iter().map(|x| x.abs()).fold(0.0, f64::max);
+    let scale = ca.iter().map(|x| x.abs()).fold(0.0, larger);
     for (x, y) in ca.iter().zip(&cb) {
         assert!((x - y).abs() <= 1e-12 * scale, "{ca:?} against {cb:?}");
     }

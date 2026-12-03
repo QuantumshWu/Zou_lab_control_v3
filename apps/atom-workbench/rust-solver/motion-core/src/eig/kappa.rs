@@ -29,6 +29,7 @@
 //!
 //! Work: the three n³ products (Ĝ of V, of Ŵ, and ŴV) and the power iterations' O(n²) steps.
 
+use crate::larger;
 use crate::complex::C64;
 use crate::dense::Mat;
 use crate::units::UNIT_ROUNDOFF;
@@ -122,7 +123,7 @@ pub(super) fn norm2_up(m: &Mat) -> (Up, Work, usize) {
         *ti = (*ti + under).sqrt();
     }
     let kt = (r as u32 + 3).div_ceil(2) + 1;
-    let tmax = t.iter().fold(0.0, |s: f64, &x| s.max(x));
+    let tmax = t.iter().fold(0.0, |s: f64, &x| larger(s, x));
     let gm = gamma(r + 1);
     // The underflow allowance per element of Bx, an upper bound of: Ĝ's 4rθ times Σx ≤ n; |Ĝ|x's n products, ≤ nθ
     // after their sums; tᵀx's nθ times t_i, and the product's own θ/2, both doubled by the roundings and times γ;
@@ -175,7 +176,7 @@ pub(super) fn norm2_up(m: &Mat) -> (Up, Work, usize) {
         for (xi, yi) in x.iter_mut().zip(&y) {
             *xi = yi - shift * *xi;
         }
-        let top = x.iter().fold(0.0, |s: f64, &v| s.max(v));
+        let top = x.iter().fold(0.0, |s: f64, &v| larger(s, v));
         for xi in x.iter_mut() {
             *xi = (*xi / top).max(U);
         }
@@ -208,7 +209,7 @@ pub(super) fn kappa2_steps(v: &Mat, w: &Mat) -> (f64, Work, [usize; 2]) {
         }
         row_max = row_max.max(row);
     }
-    let col_max = col.iter().fold(0.0, |s: f64, &x| s.max(x));
+    let col_max = col.iter().fold(0.0, |s: f64, &x| larger(s, x));
     // Column and row sums of n entries: count 2 + (n − 1).
     let sums = n as u32 + 1;
     let norms = |m: &Mat| {
@@ -225,7 +226,7 @@ pub(super) fn kappa2_steps(v: &Mat, w: &Mat) -> (f64, Work, [usize; 2]) {
             row_max = row_max.max(row);
         }
         // |re| + |im| one rounding, n − 1 sums.
-        (Up { v: col.iter().fold(0.0, |s: f64, &x| s.max(x)), k: n as u32 }, Up { v: row_max, k: n as u32 })
+        (Up { v: col.iter().fold(0.0, |s: f64, &x| larger(s, x)), k: n as u32 }, Up { v: row_max, k: n as u32 })
     };
     let ((v1, vinf), (w1, winf)) = (norms(v), norms(w));
     let gm = gamma(n + 1);

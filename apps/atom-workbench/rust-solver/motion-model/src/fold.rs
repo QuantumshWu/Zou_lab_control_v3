@@ -46,6 +46,7 @@
 //! (`photon_frequency`); the tweezer's focus field goes to the lab axes by the atom's one map (`Atom::lab_map`); the
 //! node's `fast_noise` is left None (the step makes the explicit model's K_f at its middle by `riccati`).
 
+use motion_core::larger;
 mod atoms;
 mod bounds;
 mod contract;
@@ -370,7 +371,7 @@ impl Rs {
             let l = &self.legs.channels[li];
             let r = &self.legs.hamiltonian[run.right];
             let k_r = match r.coef {
-                Coef::Field { family, .. } | Coef::FieldConj { family, .. } => self.legs.families[family].beams.iter().map(|&b| beams[b].wave_number).fold(0.0, f64::max),
+                Coef::Field { family, .. } | Coef::FieldConj { family, .. } => self.legs.families[family].beams.iter().map(|&b| beams[b].wave_number).fold(0.0, larger),
                 _ => 0.0,
             };
             let k_l = if l.coef == Coef::Tweezer { ktw } else { 0.0 };

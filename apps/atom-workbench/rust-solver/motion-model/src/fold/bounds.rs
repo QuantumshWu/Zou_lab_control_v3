@@ -8,6 +8,7 @@
 //!   k + 2/w₀ + 2/z_R for a Gaussian beam, k for a plane wave.
 //! - **Reach columns**: one per (block, right leg, column), in the lift runs' order -- the fold's amplitude order.
 
+use motion_core::larger;
 use super::dense::moduli;
 use super::legs::Coef;
 use super::plan::Output;
@@ -38,7 +39,7 @@ impl Rs {
             // The column's bond wave vector: the largest over the family's members.
             let (k_abs, k_sq) = match r.coef {
                 Coef::Field { family, .. } | Coef::FieldConj { family, .. } => {
-                    let k = self.legs.families[family].beams.iter().map(|&l| beams[l].wave_number).fold(0.0, f64::max);
+                    let k = self.legs.families[family].beams.iter().map(|&l| beams[l].wave_number).fold(0.0, larger);
                     (k, k * k)
                 }
                 _ => (0.0, 0.0),

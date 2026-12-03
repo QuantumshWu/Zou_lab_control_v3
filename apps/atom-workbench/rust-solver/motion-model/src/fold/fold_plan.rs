@@ -7,6 +7,7 @@
 //! Layouts: every matrix row-major; indices `u32` into the plan's own vectors; a state index is into P (ascending
 //! model states) unless it says "model state" (0..32).
 
+use motion_core::larger;
 use crate::structure::Beat;
 use crate::tables::Reach;
 use motion_atom::{Atom, Floquet as Frame, Scene};
@@ -469,7 +470,7 @@ impl FoldPlan {
         let e = &self.jump_elements[element];
         let w = |m: &Vec<DopplerTerm>| doppler_at(m, kappa);
         let mean = e.members.iter().map(w).sum::<f64>() / e.members.len().max(1) as f64;
-        (mean, e.members.iter().map(|m| (w(m) - mean).abs()).fold(0.0, f64::max))
+        (mean, e.members.iter().map(|m| (w(m) - mean).abs()).fold(0.0, larger))
     }
 
     /// X's bound over the reach |κ| ≤ κ_esc, every jump element at once (§5.10; the table node's x_W, once per model):
@@ -495,7 +496,7 @@ impl FoldPlan {
             let parts: Vec<(Vec3, f64)> = e.members.iter().map(affine).collect();
             let mean_a: Vec3 = std::array::from_fn(|i| parts.iter().map(|p| p.0[i]).sum::<f64>() / m);
             let mean_b = parts.iter().map(|p| p.1).sum::<f64>() / m;
-            let deviation = parts.iter().map(|(a, b)| norm(std::array::from_fn(|i| a[i] - mean_a[i])) * kappa_escape + (b - mean_b).abs()).fold(0.0, f64::max);
+            let deviation = parts.iter().map(|(a, b)| norm(std::array::from_fn(|i| a[i] - mean_a[i])) * kappa_escape + (b - mean_b).abs()).fold(0.0, larger);
             let omega = e.rest_frequency - norm(mean_a) * kappa_escape - mean_b;
             if !(omega > 0.0) {
                 return f64::INFINITY;

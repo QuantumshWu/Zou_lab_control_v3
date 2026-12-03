@@ -18,6 +18,7 @@
 //!   ⌊√n⌋ bins made odd and three at least (n the fullest listed output's held atoms) -- for the display alone, no
 //!   estimate reads them. A listed output with no held atom carries the one before.
 
+use motion_core::larger;
 use crate::looks::{relative_target, Scales, UNMEASURED};
 use crate::observe::{photon_k2, Schedule};
 use crate::setup::Setup;
@@ -156,7 +157,7 @@ pub(crate) fn listed(outputs: usize) -> Vec<usize> {
 
 /// The histograms of one coordinate (spec intro). `samples` per listed output the held atoms' values.
 pub(crate) fn histograms(samples: &[Vec<f64>], outputs: &[usize]) -> Distributions {
-    let reach = samples.iter().flatten().map(|x| x.abs()).fold(f64::MIN_POSITIVE, f64::max);
+    let reach = samples.iter().flatten().map(|x| x.abs()).fold(f64::MIN_POSITIVE, larger);
     let most = samples.iter().map(Vec::len).max().unwrap_or(0);
     let bins = ((most as f64).sqrt() as usize | 1).max(3);
     let width = 2.0 * reach / bins as f64;

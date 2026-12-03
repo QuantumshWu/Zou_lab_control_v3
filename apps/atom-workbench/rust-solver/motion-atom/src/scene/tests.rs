@@ -1,3 +1,4 @@
+use motion_core::larger;
 use super::*;
 use crate::testing::scene;
 use motion_core::units::rounding;
@@ -19,7 +20,7 @@ fn the_dark_scene_is_the_bare_atom() {
     assert_eq!(s.outside_forms(), &request.outside_forms[..]);
     let (at_focus, gradient, work) = s.outside(&[0.0; 3]);
     assert!(work.0 > 0.0);
-    let top = (0..STATES).map(|i| request.hamiltonian[(i, i)].re.abs()).fold(0.0, f64::max);
+    let top = (0..STATES).map(|i| request.hamiltonian[(i, i)].re.abs()).fold(0.0, larger);
     for i in 0..STATES {
         for j in 0..STATES {
             let back = s.bare()[(i, j)] + at_focus[(i, j)];
@@ -46,7 +47,7 @@ fn the_outside_gradient_is_the_form_s_derivative() {
         minus[i] -= h;
         let (op, _, _) = s.outside(&plus);
         let (om, _, _) = s.outside(&minus);
-        let scale = gradient[i].data.iter().map(|z| z.abs()).fold(1e-30, f64::max);
+        let scale = gradient[i].data.iter().map(|z| z.abs()).fold(1e-30, larger);
         for k in 0..STATES * STATES {
             let d = (op.data[k] - om.data[k]) * (0.5 / h);
             assert!((d - gradient[i].data[k]).abs() <= 1e-6 * scale + 1e-6, "∂{i} at {k}");

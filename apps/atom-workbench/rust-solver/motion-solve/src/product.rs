@@ -10,6 +10,7 @@
 //! - **Stop**: every quantity under a target within it; or `MOST_TRAJECTORIES`. A look with A² + c² ≥ ε², which no
 //!   trajectory count lowers, is not chased; the ledger flags it.
 
+use motion_core::larger;
 use crate::looks::{evidence, kind, need_of, own_interval, quantities, ModelAccount, Scales, Strict, UNMEASURED};
 use crate::messages::{Outbox, Stage};
 use crate::observe::{photon_k2, Schedule};
@@ -38,7 +39,7 @@ pub(crate) struct Run {
 /// `MOST_TRAJECTORIES`; one group at least while below the cap. Work: a few per look.
 pub(crate) fn batch_size(current: usize, needs: &[f64]) -> usize {
     let room = (MOST_TRAJECTORIES as usize).saturating_sub(current);
-    let need = needs.iter().copied().fold(0.0_f64, f64::max).ceil();
+    let need = needs.iter().copied().fold(0.0_f64, larger).ceil();
     let want = if need > current as f64 { (need - current as f64).min(current as f64) as usize } else { GROUP };
     let whole = want.div_ceil(GROUP) * GROUP;
     let capped = whole.min(current.max(GROUP)).min(room);
@@ -129,7 +130,7 @@ fn drawn_count(looks: &[Look], draw: Option<(&[Drift], f64, f64)>, read_on: usiz
         if size == 0 {
             return None;
         }
-        if size == GROUP && needs.iter().copied().fold(0.0_f64, f64::max) <= n as f64 {
+        if size == GROUP && needs.iter().copied().fold(0.0_f64, larger) <= n as f64 {
             // From here one group a batch: the stop is monotone in N, so the least within by halving.
             let top = MOST_TRAJECTORIES as usize;
             if at(top).map(|x| x.0) != Some(Verdict::Within) {
@@ -307,7 +308,7 @@ pub(crate) fn ledger(
 /// The ledger's items (the contract's `items`, shown as a table: 近似 | 估计误差 | 处理): each part of the accounts at
 /// its largest share of its target over the looks.
 pub(crate) fn items(looks: &[Look]) -> Vec<Item> {
-    let most = |part: &dyn Fn(&Account) -> f64| looks.iter().map(|l| part(&l.account) / l.account.target).fold(0.0_f64, f64::max);
+    let most = |part: &dyn Fn(&Account) -> f64| looks.iter().map(|l| part(&l.account) / l.account.target).fold(0.0_f64, larger);
     vec![
         Item { label: "模型误差（选态实测，含严格界）".into(), estimate: most(&|a| a.model), action: "在路径上与精确折叠比较实测，换算到各读数，与严格界相加记账".into() },
         Item { label: "时间步长误差".into(), estimate: most(&|a| a.step), action: "先导以 τ 与 2τ 成对运行，两级差分读出，取远端".into() },
@@ -400,7 +401,7 @@ pub(crate) fn product(
         // The checkpoint between two batches (spec §6), with the remaining time at the product's pace so far.
         let done = n - pilot_n;
         // The trajectories still to run: the largest need, no more than the cap.
-        let need = needs.iter().copied().fold(0.0_f64, f64::max).min(MOST_TRAJECTORIES as f64);
+        let need = needs.iter().copied().fold(0.0_f64, larger).min(MOST_TRAJECTORIES as f64);
         let remaining = (done > 0).then(|| started.elapsed().as_secs_f64() * 1e3 / done as f64 * (need - n as f64).max(size as f64));
         let solution = assemble(setup, schedule, assembly, &tally, &outs, &ledger, tau);
         if let Some(s) = progress.next(solution, groups) {

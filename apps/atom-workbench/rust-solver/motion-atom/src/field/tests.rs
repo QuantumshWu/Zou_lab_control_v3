@@ -1,3 +1,4 @@
+use motion_core::larger;
 use super::*;
 use crate::testing::scene;
 use motion_core::units::{rounding, UNIT_ROUNDOFF};
@@ -92,7 +93,7 @@ fn the_beams_of_one_frequency_are_one_field() {
     }
     let node = [0.0, 0.0, std::f64::consts::FRAC_PI_2 / r.beams[l].wave_number];
     let (there, _) = field.at(omega, &node);
-    let top = r.beams[l].field.iter().map(|z| z.abs()).fold(0.0, f64::max);
+    let top = r.beams[l].field.iter().map(|z| z.abs()).fold(0.0, larger);
     assert!(there.e.iter().all(|z| z.abs() <= 1e-12 * top), "a node: {:?}", there.e);
     let (al, am) = (r.beams[l].amplitude(&node).0, r.beams[m].amplitude(&node).0);
     for i in 0..3 {

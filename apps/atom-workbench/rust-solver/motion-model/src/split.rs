@@ -40,6 +40,7 @@
 //! (L′_c P_b), so that the decay `Node::set_decay` makes is Γ′ = Σ_c Σ_b (L′_c P_b)†(L′_c P_b) and the jumps are
 //! drawn by (class, part) as the channels come.
 
+use motion_core::smaller;
 use crate::fold::Draft;
 use crate::structure::{least_work_measure, Structure};
 use crate::tables::Reach;
@@ -106,7 +107,7 @@ impl Split {
 /// Precondition: `radii` per state of P, within its part. Guarantee: the parts' spectra apart when > 0; +∞ without an
 /// element. Work: 3 per element.
 pub fn parts_gap(elements: &[GapElement], radii: &[f64]) -> f64 {
-    elements.iter().map(|e| e.denominator - radii[e.a] - radii[e.b]).fold(f64::INFINITY, f64::min)
+    elements.iter().map(|e| e.denominator - radii[e.a] - radii[e.b]).fold(f64::INFINITY, smaller)
 }
 
 /// A structural element between parts on a slot: (slot, a, b) with |K| the bound of its bond's wave vector (rad/µm).

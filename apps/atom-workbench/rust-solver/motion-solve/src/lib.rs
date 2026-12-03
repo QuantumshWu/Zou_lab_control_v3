@@ -10,6 +10,7 @@
 //!
 //! The public surface is what is re-exported here (`03_engineering.md` §1).
 
+use motion_core::smaller;
 mod checkpoint;
 mod looks;
 mod messages;
@@ -186,7 +187,7 @@ fn refuse_if_all_failed(runs: &[(Trajectory, Outcome)], schedule: &Schedule) -> 
 /// The journal event of the failed trajectories: their count and earliest end (`20_ownership.md` §3), none without.
 fn failures(runs: &[(Trajectory, Outcome)]) -> Option<String> {
     let failed: Vec<f64> = runs.iter().filter_map(|(_, o)| if let Fate::Failed { t, .. } = o.fate { Some(t) } else { None }).collect();
-    let earliest = failed.iter().copied().fold(f64::INFINITY, f64::min);
+    let earliest = failed.iter().copied().fold(f64::INFINITY, smaller);
     (!failed.is_empty()).then(|| format!("{} 条轨迹失败，最早在 t = {earliest} µs", failed.len()))
 }
 

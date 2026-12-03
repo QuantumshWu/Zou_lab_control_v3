@@ -17,6 +17,7 @@
 //!   lost in or before it -- takes the running sums where the trajectory ended for that end (its held part; empty,
 //!   `one` = 0, where both ends are past the loss).
 
+use motion_core::larger;
 use crate::quadrature::{fewest, rule};
 use crate::step::Path;
 use crate::trajectory::{Reads, Window};
@@ -184,7 +185,7 @@ impl Windows {
     fn stretch(&self, from: f64, to: f64, path: &Path, work: &mut f64) -> Stretch {
         let degree = self.binomial.len() - 1;
         let hm = path.hbar_over_mass;
-        let rate = path.reference.curvatures.iter().map(|l| (hm * l.abs()).sqrt()).fold(0.0, f64::max);
+        let rate = path.reference.curvatures.iter().map(|l| (hm * l.abs()).sqrt()).fold(0.0, larger);
         let (c, h) = (0.5 * (from + to), 0.5 * (to - from));
         let mut axes: [([f64; 2], Vec<f64>); 3] = std::array::from_fn(|a| ([0.0; 2], vec![0.0; self.axes[a].degree + 1]));
         if h > 0.0 {

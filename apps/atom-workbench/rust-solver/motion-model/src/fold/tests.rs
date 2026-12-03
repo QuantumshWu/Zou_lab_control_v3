@@ -1,5 +1,6 @@
 //! Tests of the fold (spec `12_structure_fold.md` §5), on the named minimal scenes (`motion_atom::testing`).
 
+use motion_core::larger;
 use super::*;
 use crate::structure::Retained;
 use motion_atom::testing;
@@ -46,7 +47,7 @@ fn fold_tweezer_unit_fold() {
             }
         }
     }
-    let scale = t.data.iter().map(|z| z.abs()).fold(0.0, f64::max);
+    let scale = t.data.iter().map(|z| z.abs()).fold(0.0, larger);
     for i in 0..STATES {
         for j in 0..STATES {
             assert!((t[(i, j)] - t[(j, i)].conj()).abs() <= 64.0 * UNIT_ROUNDOFF * scale, "T not Hermitian at ({i}, {j})");
@@ -345,7 +346,7 @@ fn fold_point_pgc3d_time() {
                 let mut line = format!("POINT snapshot point {k}:");
                 for (ci, &(a, b)) in classes.iter().enumerate() {
                     let most = old[base + a..base + b].iter().fold(0.0_f64, |m, x| m.max(x.abs()));
-                    let diff = (a..b).map(|i| (numbers[base + i] - old[base + i]).abs()).fold(0.0_f64, f64::max);
+                    let diff = (a..b).map(|i| (numbers[base + i] - old[base + i]).abs()).fold(0.0_f64, larger);
                     line += &format!(" class {ci} {:.3e} (most {:.3e});", diff / most.max(f64::MIN_POSITIVE), most);
                 }
                 line += &format!(" deviation old {:.3e} new {:.3e}", old[base + per - 2], numbers[base + per - 2]);
@@ -457,7 +458,7 @@ fn fold_member_spread_bit_for_bit() {
         if !(omega > 0.0) {
             return f64::INFINITY;
         }
-        w.iter().map(|x| (x - mean).abs()).fold(0.0, f64::max) / omega
+        w.iter().map(|x| (x - mean).abs()).fold(0.0, larger) / omega
     };
     assert!(plan.jump_elements.iter().any(|e| e.keys.len() > 1), "members to spread");
     for kappa in [[0.0, 0.0, 0.0], [1.0, -1.0, 0.5], [30.0, -20.0, 10.0], [-7.3, 0.001, 123.4]] {
@@ -613,7 +614,7 @@ fn fold_point_table_road_pgc3d() {
             let mut diff = 0.0_f64;
             for (x, y) in na.iter().zip(&nb) {
                 let most = y.iter().fold(0.0_f64, |m, z| m.max(z.abs()));
-                let d = x.iter().zip(y).map(|(p, q)| (*p - *q).abs()).fold(0.0, f64::max);
+                let d = x.iter().zip(y).map(|(p, q)| (*p - *q).abs()).fold(0.0, larger);
                 diff = diff.max(if most > 0.0 { d / most } else { 0.0 });
             }
             worst_diff = worst_diff.max(diff);
@@ -678,13 +679,13 @@ fn fold_point_table_road_holds() {
             // number -- at a point of symmetry a gradient is rounding alone).
             assert!(x < 1.0, "{name} r {r:?}: the road's Neumann ratio {x:e}");
             let booked = x / (1.0 - x);
-            let kmax = scene.light().field.beams().iter().map(|b| b.wave_number).fold(0.0, f64::max);
+            let kmax = scene.light().field.beams().iter().map(|b| b.wave_number).fold(0.0, larger);
             let most: Vec<f64> = classes.iter().map(|(_, y)| y.iter().fold(0.0_f64, |m, z| m.max(z.abs()))).collect();
             let scale = [most[0], most[0] * kmax, most[2], most[2] * kmax];
             let n = layout.n as f64;
             let mut diff = 0.0_f64;
             for (ci, (x, y)) in classes.iter().enumerate() {
-                let d = x.iter().zip(y).map(|(p, q)| (*p - *q).abs()).fold(0.0, f64::max);
+                let d = x.iter().zip(y).map(|(p, q)| (*p - *q).abs()).fold(0.0, larger);
                 let floor = n * motion_core::units::UNIT_ROUNDOFF * scale[ci];
                 if most[ci] > 0.0 {
                     diff = diff.max(d / most[ci]);
@@ -796,7 +797,7 @@ fn fold_table_sample_noise_pgc3d() {
     let p = &bt.pieces[0];
     eprintln!("NOISE table made in {:.3} s: degree {}, tail {:.3e}, residuals {:?}, about the sums' centres {:?}", t0.elapsed().as_secs_f64(), p.degree, p.tail, p.residual, p.shifted);
     let d = bt.d;
-    eprintln!("NOISE clusters (size, centre): {:?}; off-diagonal max|G0| at s = 1: {:.3e}", bt.clusters.iter().map(|c| (c.states.len(), c.centre)).collect::<Vec<_>>(), { let blk = &plan.blocks[0]; (0..d * d).filter(|k| k / d != k % d).map(|k| (blk.b[k] + blk.s[k]).abs()).fold(0.0, f64::max) });
+    eprintln!("NOISE clusters (size, centre): {:?}; off-diagonal max|G0| at s = 1: {:.3e}", bt.clusters.iter().map(|c| (c.states.len(), c.centre)).collect::<Vec<_>>(), { let blk = &plan.blocks[0]; (0..d * d).filter(|k| k / d != k % d).map(|k| (blk.b[k] + blk.s[k]).abs()).fold(0.0, larger) });
     let rg = super::spectra::ranges(d, &bt.clusters);
     let names: Vec<String> = (0..rg.len()).map(|q| if q == 0 { "W".into() } else if q == 1 { "W~".into() } else if q == rg.len() - 1 { "T^".into() } else { format!("B_{}", q - 2) }).collect();
     let u = motion_core::units::UNIT_ROUNDOFF;
@@ -804,7 +805,7 @@ fn fold_table_sample_noise_pgc3d() {
     let points = super::spectra::lobatto(0.0, 1.0, n);
     let rows: Vec<Vec<C64>> = points.iter().map(|&s| super::spectra::sample(&plan, 0, &bt.clusters, s, 0.0).unwrap().0).collect();
     let width = rows[0].len();
-    let scale: Vec<f64> = rg.iter().map(|&(lo, hi)| rows.iter().flat_map(|r| r[lo..hi].iter()).map(|z| z.abs()).fold(0.0, f64::max)).collect();
+    let scale: Vec<f64> = rg.iter().map(|&(lo, hi)| rows.iter().flat_map(|r| r[lo..hi].iter()).map(|z| z.abs()).fold(0.0, larger)).collect();
     let mut resp = vec![[0.0_f64; 2]; rg.len()];
     for (kind, delta) in [(0usize, (u, 0.0)), (1, (0.0, 2.0 * u))] {
         for seed in 1..=4u64 {
@@ -812,7 +813,7 @@ fn fold_table_sample_noise_pgc3d() {
             for (i, &s) in points.iter().enumerate() {
                 let r = super::spectra::sample(&plan, 0, &bt.clusters, s, 0.0).unwrap().0;
                 for (q, &(lo, hi)) in rg.iter().enumerate() {
-                    let x = (lo..hi).map(|k| (r[k] - rows[i][k]).abs()).fold(0.0, f64::max);
+                    let x = (lo..hi).map(|k| (r[k] - rows[i][k]).abs()).fold(0.0, larger);
                     resp[q][kind] = resp[q][kind].max(x / scale[q]);
                 }
             }
@@ -821,9 +822,9 @@ fn fold_table_sample_noise_pgc3d() {
     }
     let coef = super::spectra::chebyshev(&rows, n);
     for (q, &(lo, hi)) in rg.iter().enumerate() {
-        let c: Vec<f64> = (0..=n).map(|k| coef[k * width + lo..k * width + hi].iter().map(|z| z.abs()).fold(0.0, f64::max)).collect();
+        let c: Vec<f64> = (0..=n).map(|k| coef[k * width + lo..k * width + hi].iter().map(|z| z.abs()).fold(0.0, larger)).collect();
         let cut = super::spectra::standard_chop(&c, f64::EPSILON);
-        let plateau = c[cut.min(n)..].iter().copied().fold(0.0, f64::max);
+        let plateau = c[cut.min(n)..].iter().copied().fold(0.0, larger);
         eprintln!(
             "NOISE {:>4}: scale {:.3e}; G-backward response {:.3e}, row-rounding response {:.3e} (over scale; {:.0} u, {:.0} u); chop cut {cut}, plateau {:.3e} over scale ({:.0} u); the G response times sqrt(2/N) {:.3e}",
             names[q], scale[q], resp[q][0], resp[q][1], resp[q][0] / u, resp[q][1] / u, plateau / scale[q], plateau / scale[q] / u, resp[q][0] * (2.0 / n as f64).sqrt()
@@ -833,7 +834,7 @@ fn fold_table_sample_noise_pgc3d() {
     let (mut kmax, mut pmax, mut gmax, mut gap) = (0.0_f64, 0.0_f64, 0.0_f64, f64::INFINITY);
     for &s in &points {
         let g = Mat { rows: d, cols: d, data: (0..d * d).map(|k| blk.b[k] + blk.s[k] * s).collect() };
-        gmax = gmax.max(g.data.iter().map(|z| z.abs()).fold(0.0, f64::max));
+        gmax = gmax.max(g.data.iter().map(|z| z.abs()).fold(0.0, larger));
         let (sp, _) = super::dense::Spectrum::of_no_kappa(&g).unwrap();
         let (v, vi) = (&sp.eig.right, &sp.eig.left);
         let nb = |m: &Mat| m.norm2_bound().0;

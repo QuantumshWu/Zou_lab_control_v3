@@ -10,6 +10,7 @@
 //!
 //! The ΔG bounds (§3.3) are the fold's residuals per block (`Residuals`), made once per run.
 
+use motion_core::{larger, smaller};
 use super::bound::{bernstein, floor, lebesgue, spacing};
 use crate::fold::{FoldPlan, TableTarget};
 use motion_core::{eig_no_kappa as eig, Chebyshev, Mat, Work, C64, COMPLEX, DIVISION};
@@ -34,7 +35,7 @@ impl Residuals {
         a + b * s_hi
     }
     fn of_states(&self, states: &[u32], s_hi: f64) -> f64 {
-        states.iter().map(|&a| self.delta_e.get(a as usize).map_or(0.0, |[x, y]| x + y * s_hi)).fold(0.0, f64::max)
+        states.iter().map(|&a| self.delta_e.get(a as usize).map_or(0.0, |[x, y]| x + y * s_hi)).fold(0.0, larger)
     }
 }
 
@@ -173,7 +174,7 @@ impl<'a> Samples<'a> {
             for &[c0, c1] in &z.energies {
                 let z0 = c0 + c1 * s;
                 let w: Vec<f64> = bs.values.iter().map(|l| (C64::real(z0) - *l).abs()).collect();
-                let nearest = w.iter().copied().fold(f64::INFINITY, f64::min);
+                let nearest = w.iter().copied().fold(f64::INFINITY, smaller);
                 dmax[zi] = f64::max(dmax[zi], 1.0 / nearest);
                 let (mut diagonal, mut off) = (0.0f64, 0.0f64);
                 for p in 0..d {
@@ -209,7 +210,7 @@ impl<'a> Samples<'a> {
             for u in &z.basis {
                 let (m, w) = Mat::mul(&bs.left, &mat(d, cols, u));
                 work += w;
-                amp[zi] = f64::max(amp[zi], (0..cols).map(|j| col_norm(&m, j)).fold(0.0, f64::max));
+                amp[zi] = f64::max(amp[zi], (0..cols).map(|j| col_norm(&m, j)).fold(0.0, larger));
                 per_k.push(m);
             }
             vu.push(per_k);
@@ -227,12 +228,12 @@ impl<'a> Samples<'a> {
             for b in &l.basis {
                 let (m, w) = Mat::mul(&mat(rows, d, b), &bs.right);
                 work += w;
-                leg[wi] = f64::max(leg[wi], (0..rows).map(|i| row_norm(&m, i)).fold(0.0, f64::max));
+                leg[wi] = f64::max(leg[wi], (0..rows).map(|i| row_norm(&m, i)).fold(0.0, larger));
                 per_k.push(m);
             }
             lv.push(per_k);
         }
-        let identity = blocks.iter().map(|b| b.as_ref().map_or(0.0, |b| (0..b.right.rows).map(|i| row_norm(&b.right, i)).fold(0.0, f64::max))).collect();
+        let identity = blocks.iter().map(|b| b.as_ref().map_or(0.0, |b| (0..b.right.rows).map(|i| row_norm(&b.right, i)).fold(0.0, larger))).collect();
         let v = blocks.iter().map(|b| b.as_ref().map_or_else(Mat::default, |b| b.right.clone())).collect();
         let values = blocks.into_iter().map(|b| b.map_or_else(Vec::new, |b| b.values)).collect();
         let sample = Rc::new(Sample { dmax, kmax, rn, amp, leg, identity, values, vu, lv, v });
@@ -309,7 +310,7 @@ pub(crate) fn bounded(run: &Run, cache: &mut Samples, a: f64, b: f64, orders: us
     }
     let half = 0.5 * (b - a);
     let h = half * spacing(m);
-    let drift: Vec<f64> = plan.amplitudes.iter().map(|z| z.energies.iter().map(|e| e[1].abs()).fold(0.0, f64::max) + run.drift[z.block as usize]).collect();
+    let drift: Vec<f64> = plan.amplitudes.iter().map(|z| z.energies.iter().map(|e| e[1].abs()).fold(0.0, larger) + run.drift[z.block as usize]).collect();
     let (mut ratio, mut most_x, mut moved) = (0.0f64, 0.0f64, [0.0f64; 2]);
     for (zi, z) in plan.amplitudes.iter().enumerate() {
         let mut r_p = 0.0f64;

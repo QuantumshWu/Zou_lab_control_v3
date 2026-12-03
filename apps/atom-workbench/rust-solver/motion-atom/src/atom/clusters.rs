@@ -1,5 +1,6 @@
 //! The level clusters (spec `11_atom_scene.md` §2.1; the parent module's # The level clusters).
 
+use motion_core::smaller;
 use super::{from_fn, largest_singular, lines, Cluster};
 use crate::request::{frequency_of, Level, Request, GROUND, STATES};
 use motion_core::units::{rounding, POPULATION_TARGET};
@@ -108,7 +109,7 @@ pub(crate) fn clusters(request: &Request, states: &[Level], energy: &[f64]) -> R
                 table[i.min(k)][i.max(k)] = x;
             }
         }
-        let lowest = |g: &[usize]| g.iter().map(|&s| energy[s]).fold(f64::INFINITY, f64::min);
+        let lowest = |g: &[usize]| g.iter().map(|&s| energy[s]).fold(f64::INFINITY, smaller);
         let mut order: Vec<usize> = (0..groups.len()).collect();
         order.sort_by(|&x, &y| lowest(&groups[x]).total_cmp(&lowest(&groups[y])));
         let first = out.len();

@@ -1,5 +1,6 @@
 //! Tests of the run model (`13_node.md` §7, `02_pipeline.md` step 5).
 
+use motion_core::larger;
 use super::*;
 use motion_core::C64;
 use crate::fold::tests::{ground, setup};
@@ -31,7 +32,7 @@ fn model_build_and_nodes() {
     let table = model.node(r, kappa, 0.0, Making::default()).expect("the node");
     let point = model.point_node(r, kappa, 0.0, Making::default()).expect("the point node");
     let n = table.dimension();
-    let scale = point.generator(0).iter().map(|z| z.abs()).fold(0.0, f64::max);
+    let scale = point.generator(0).iter().map(|z| z.abs()).fold(0.0, larger);
     let x = table.deviation()[0].max(table.deviation()[1]);
     for k in 0..n * n {
         let d = (table.generator(0)[k] - point.generator(0)[k]).abs();
@@ -462,7 +463,7 @@ fn model_table_most_by_definition() {
 fn model_force_probe_signs() {
     let read = |name: &str, r: Vec3| -> (Vec3, f64, f64) {
         let (scene, atom, tweezer, _) = setup(name);
-        let k_probe = scene.light().field.beams().iter().enumerate().filter(|(i, _)| *i != scene.light().trap_beam).map(|(_, b)| b.wave_number).fold(0.0, f64::max);
+        let k_probe = scene.light().field.beams().iter().enumerate().filter(|(i, _)| *i != scene.light().trap_beam).map(|(_, b)| b.wave_number).fold(0.0, larger);
         let (model, _) = Model::build(scene, atom, tweezer, ground(), None, 100.0, &|_, _| 10.0).expect("the model");
         let node = model.point_node(r, [0.0; 3], 0.0, Making { lift: false, probes: crate::node::Probing::ALL, ..Default::default() }).unwrap();
         let (n, slots) = (node.dimension(), node.slots());
@@ -563,8 +564,8 @@ fn model_force_moment_is_the_probes() {
             }
             v.re / norm
         });
-        let largest = want.iter().map(|v| v.abs()).fold(0.0, f64::max);
-        let worst = (0..3).map(|a| (got[a] - want[a]).abs() / largest).fold(0.0, f64::max);
+        let largest = want.iter().map(|v| v.abs()).fold(0.0, larger);
+        let worst = (0..3).map(|a| (got[a] - want[a]).abs() / largest).fold(0.0, larger);
         eprintln!("FORCE MOMENT {name} (n {n}): {got:?} against {want:?}, largest relative difference {worst:.2e}");
         assert!(worst <= 1e-12, "{name}: {got:?} against {want:?}");
     }
@@ -671,8 +672,8 @@ fn model_purchase_pgc3d_scout() {
             let exact = model.point_node(r, kappa, 0.0, Making::default()).unwrap();
             let sn2 = node.slots() * node.dimension() * node.dimension();
             let class = |a: &[C64], b: &[C64]| {
-                let m = b.iter().map(|z| z.abs()).fold(0.0, f64::max);
-                if m > 0.0 { a.iter().zip(b).map(|(x, y)| (*x - *y).abs()).fold(0.0, f64::max) / m } else { 0.0 }
+                let m = b.iter().map(|z| z.abs()).fold(0.0, larger);
+                if m > 0.0 { a.iter().zip(b).map(|(x, y)| (*x - *y).abs()).fold(0.0, larger) / m } else { 0.0 }
             };
             worst[0] = worst[0].max(class(&node.elements[..sn2], &exact.elements[..sn2])).max(class(&node.jump, &exact.jump));
             worst[1] = worst[1].max(class(&node.elements[sn2..], &exact.elements[sn2..]));
@@ -690,7 +691,7 @@ fn model_purchase_pgc3d_scout() {
             let kappa = [rms[0] * (f * 11.0).cos(), rms[1] * (f * 13.0).sin(), rms[2] * (f * 17.0).cos()];
             for (acc, node) in [(&mut on, model.node(r, kappa, 0.0, lifted).unwrap()), (&mut off, model.point_node(r, kappa, 0.0, lifted).unwrap())] {
                 let q = node.lift.len() / 4;
-                let most = node.lift[..q].iter().map(|z| z.abs()).fold(0.0, f64::max);
+                let most = node.lift[..q].iter().map(|z| z.abs()).fold(0.0, larger);
                 acc[0] = acc[0].max(node.lift_tail());
                 acc[1] = acc[1].max(node.lift_tail() / most);
             }

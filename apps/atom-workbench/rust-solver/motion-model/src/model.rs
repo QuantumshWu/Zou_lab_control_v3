@@ -9,6 +9,7 @@
 //! there (`12_structure_fold.md` §6.4); the tables (`Plan::buy`). Every node the model gives, table or point fold, is
 //! split in place where the model splits (`split_into`).
 
+use motion_core::larger;
 use crate::fold::{point_into, SpectralTables, Atoms, Blocks, FoldPlan, FoldPoint, FoldScratch, Rs, Tweezer};
 use crate::node::flat::{take_node, with_buffers, Making, ModelId, NodeLayout, NodeRef};
 use crate::structure::{factor, layout_of_plan, sup_norms_plan, Account, LayoutSplit};
@@ -110,7 +111,7 @@ fn fold_path(
     let terms = tweezer.powers(kinematics.delta_max)?;
     let atoms: Arc<Atoms> = Atoms::of(scene, atom, tweezer, frame, terms);
     let blocks: Blocks = FoldPlan::blocks(&atoms, frame, p);
-    let absorbed = scene.light().field.beams().iter().map(|b| b.wave_number).fold(0.0, f64::max);
+    let absorbed = scene.light().field.beams().iter().map(|b| b.wave_number).fold(0.0, larger);
     // The structure point's node work of a plan: trap centre, at rest, t = 0.
     let node_work = |plan: &FoldPlan, gone: &[Vec<i32>]| -> Result<f64, String> {
         let layout = Arc::new(layout_of_plan(plan, absorbed, gone, None));
@@ -308,8 +309,8 @@ impl Model {
             }
         }
         let account = Account {
-            population: readings.iter().filter(|r| !r.2).map(|r| r.1).fold(0.0, f64::max),
-            temperature: readings.iter().filter(|r| r.2).map(|r| r.1).fold(0.0, f64::max),
+            population: readings.iter().filter(|r| !r.2).map(|r| r.1).fold(0.0, larger),
+            temperature: readings.iter().filter(|r| r.2).map(|r| r.1).fold(0.0, larger),
         };
         let per_step = if p.states.len() > GROUND { 3.0 } else { 1.0 };
         let (mut path, w) = fold_path(&scene, &atom, &tweezer, &frame, &p, &reach, &account, duration, per_step)?;
@@ -504,7 +505,7 @@ impl Model {
             Ok((value, gradient, w))
         };
         let (value, gradient, mut work) = shift(r)?;
-        let k = light.field.beams().iter().map(|b| b.wave_number).fold(0.0, f64::max);
+        let k = light.field.beams().iter().map(|b| b.wave_number).fold(0.0, larger);
         let h = UNIT_ROUNDOFF.cbrt() / k;
         let mut hessian = [[0.0; 3]; 3];
         for j in 0..3 {

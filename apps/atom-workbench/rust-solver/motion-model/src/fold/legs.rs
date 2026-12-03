@@ -14,6 +14,7 @@
 //!
 //! The tweezer's own couplings are not legs: the unit fold has folded them (`12_structure_fold.md` §5.3).
 
+use motion_core::larger;
 use super::dense::{from_fn, nonzero, zeros};
 use super::reference::{judged, judged_emission, Unit};
 use motion_atom::{Atom, Floquet, Scene, STATES};
@@ -146,7 +147,7 @@ impl Legs {
         }
         for f in families.iter_mut() {
             f.largest = std::array::from_fn(|q| f.fields.iter().map(|e| e[q].re.hypot(e[q].im)).sum());
-            f.wave = f.beams.iter().map(|&l| beams[l].wave_number).fold(0.0, f64::max);
+            f.wave = f.beams.iter().map(|&l| beams[l].wave_number).fold(0.0, larger);
         }
         let mut hamiltonian = Vec::new();
         for (fi, f) in families.iter().enumerate() {

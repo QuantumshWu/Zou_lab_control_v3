@@ -9,6 +9,7 @@
 //! the trajectory's Brownian increment (`brownian.rs`); the second half flow. A step depends on its own inputs alone, no
 //! state across steps (`01_principles.md` §3.8).
 
+use motion_core::larger;
 use crate::brownian::Brownian;
 use crate::domain::{fastest_decay, resolved};
 use crate::kernel::{Kernel, StepIn};
@@ -261,8 +262,8 @@ impl<'m> Context<'m> {
         let lifted = if whole == 0.0 {
             0.0
         } else if whole < total {
-            let most_shown = shown.iter().copied().fold(0.0, f64::max);
-            let most_q = moved.iter().map(|&(s, m)| m + shown[s] * whole).fold(0.0, f64::max);
+            let most_shown = shown.iter().copied().fold(0.0, larger);
+            let most_q = moved.iter().map(|&(s, m)| m + shown[s] * whole).fold(0.0, larger);
             (most_q.max(most_shown * whole) / (total - whole)).min(1.0)
         } else {
             1.0

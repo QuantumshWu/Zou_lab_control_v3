@@ -16,6 +16,7 @@
 //!    the middle and the end states.
 //! The phases of all nodes in one batch (`cexp_batch`). Every buffer in the workspace, made once. A numerical failure
 //! (a non-finite value, a decomposition that cannot be made) is recorded (`kernel_failed`) and the step reports it.
+use motion_core::larger;
 use motion_core::C64;
 
 /// The Taylor terms of e^{Ω₁} on a gap.
@@ -575,8 +576,8 @@ impl Kernel {
                 self.booked += self.sig[e] / scale.max(1e-300);
             }
         }
-        let tone = inp.gk.iter().map(|g| g.1.abs()).fold(0.0, f64::max);
-        let decay = 2.0 * (0..n).map(|p| self.lam[p].im.abs()).fold(0.0, f64::max);
+        let tone = inp.gk.iter().map(|g| g.1.abs()).fold(0.0, larger);
+        let decay = 2.0 * (0..n).map(|p| self.lam[p].im.abs()).fold(0.0, larger);
         if self.table.as_ref().map_or(true, |t| t.tol != inp.tol) {
             self.table = Some(RuleTable::shared(inp.tol));
         }

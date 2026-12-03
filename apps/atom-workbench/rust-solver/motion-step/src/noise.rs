@@ -9,6 +9,7 @@
 //! - The rate is factored (`factor`) and put through the step's Brownian increment and first moment in the reference's
 //!   flow (`spreading`).
 
+use motion_core::larger;
 use crate::photon::ChannelAt;
 use crate::reference::{dot, stumpff, stumpff3, Reference};
 use motion_core::units::rounding;
@@ -61,7 +62,7 @@ pub(crate) fn diffusion(channels: &[ChannelAt], classes: &[Class], x: &[C64]) ->
             c2[i][j] = c2[j][i];
         }
     }
-    let mut scale = (0..3).map(|a| c2[a][a].abs()).fold(0.0_f64, f64::max);
+    let mut scale = (0..3).map(|a| c2[a][a].abs()).fold(0.0_f64, larger);
     for &(class, _, r, m) in &srcs[..ns] {
         if r == 0.0 {
             continue;

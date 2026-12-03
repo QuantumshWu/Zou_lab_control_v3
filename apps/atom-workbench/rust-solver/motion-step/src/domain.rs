@@ -8,6 +8,7 @@
 //! - Either: the trajectory stops there, "unresolved", its state kept as it stopped; its effect on the shown
 //!   quantities booked whole (`15_stats.md` §2).
 
+use motion_core::larger;
 use motion_core::{Mat, Vec3};
 use motion_model::Reach;
 
@@ -17,7 +18,7 @@ pub(crate) fn fastest_decay(emission: &[Mat; 3], ground: usize) -> f64 {
     let n = emission[0].cols;
     (ground..n)
         .map(|e| emission.iter().map(|c| (0..c.rows).map(|g| c[(g, e)].norm_sqr()).sum::<f64>()).sum::<f64>())
-        .fold(0.0, f64::max)
+        .fold(0.0, larger)
 }
 
 /// Whether the state is resolved (spec §8; judgement "轨迹未分辨"). Inputs: the fastest decay `limit` (1/µs), the

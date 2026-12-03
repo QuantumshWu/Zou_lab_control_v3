@@ -26,6 +26,7 @@
 //!   beam that interferes with another beam of its own frequency counts (every beam of a standing wave, a lattice, six
 //!   beams' cooling), at its own wave number. v_T = √(k_BT/m). No bound where no such beam is or the atoms have no
 //!   speed; at most half the run (the request's last output).
+use motion_core::larger;
 use motion_atom::{Atom, Depths, Quadratic, Request, Scene, Trap, GROUND};
 use motion_core::units::{hbar_over_mass, KT_PER_UK, STEP_SHARE, SUB_DOPPLER_RECOILS, TEMPERATURE_TARGET};
 use motion_core::{eigh, Mat, Mat3, Vec3, Work, C64};
@@ -144,7 +145,7 @@ impl Setup {
     /// The stability edge's inputs (spec intro; `14_step.md` §1): ω the prepared wells' largest frequency, ω_k² from
     /// the trap light's state dependence at the focus. Work: one `Beam::amplitude` and a 3 × 3 `eigh`.
     pub fn stability(&self) -> Result<(Stability, Work), String> {
-        let omega = self.wells.iter().flat_map(|w| w.frequencies).fold(0.0, f64::max);
+        let omega = self.wells.iter().flat_map(|w| w.frequencies).fold(0.0, larger);
         let beam = &self.request.beams[self.request.trap_beam];
         let (a, mut work) = beam.amplitude(&[0.0; 3]);
         // ∇∇I = 2 Re(∇a*·∇aᵀ + a*·∇∇a).
@@ -171,8 +172,8 @@ impl Setup {
         let pattern = others()
             .filter(|a| others().filter(|b| b.frequency_index == a.frequency_index).count() > 1)
             .map(|a| a.wave_number)
-            .fold(0.0_f64, f64::max);
-        let recoil = others().map(|b| b.wave_number).fold(0.0_f64, f64::max);
+            .fold(0.0_f64, larger);
+        let recoil = others().map(|b| b.wave_number).fold(0.0_f64, larger);
         let temperature = self.request.temperature_uk;
         let t_sc = SUB_DOPPLER_RECOILS * self.hbar_over_mass * recoil * recoil / KT_PER_UK;
         let allowance = if temperature > 0.0 { TEMPERATURE_TARGET.hypot(t_sc / temperature) } else { f64::INFINITY };

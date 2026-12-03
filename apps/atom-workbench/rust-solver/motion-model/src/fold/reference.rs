@@ -12,6 +12,7 @@
 //! Λ⁽²⁾_â[b, a] = [Λ_â·(E_b + f̄ − G₀†)⁻¹·R_tw]†[b, a]; the outside scattering κ_C·Σ_b α^O_{âb}·Ê_b on the ground
 //! block. The Doppler shifts of the tweezer's keys are the point's (`Rs`), here at rest.
 
+use motion_core::larger;
 use super::bounds::resolvent_moduli;
 use super::dense::{from_fn, nonzero, times, zeros, Spectrum};
 use crate::structure::zero;
@@ -164,7 +165,7 @@ impl Unit {
                 for i in 0..STATES {
                     a[(i, col)] += out[i];
                 }
-                radius = radius.max(rho.iter().map(|z| z.abs()).fold(0.0, f64::max));
+                radius = radius.max(rho.iter().map(|z| z.abs()).fold(0.0, larger));
                 let mut rho_j = rho.clone();
                 for j in 1..POWERS {
                     for (r, base) in rho_j.iter_mut().zip(&rho) {
@@ -183,7 +184,7 @@ impl Unit {
                 let (rm, w) = resolvent_moduli(&spectrum.eig.right, &spectrum.eig.left, &rho);
                 work += w;
                 add_scale(&mut a_scale, col, &moduli_rows(&hd), &rm, &v);
-                largest_r2 = largest_r2.max(rho.iter().map(|z| z.re * z.re + z.im * z.im).fold(0.0, f64::max));
+                largest_r2 = largest_r2.max(rho.iter().map(|z| z.re * z.re + z.im * z.im).fold(0.0, larger));
             }
             let (hn, w) = h.norm2_bound();
             work += w;

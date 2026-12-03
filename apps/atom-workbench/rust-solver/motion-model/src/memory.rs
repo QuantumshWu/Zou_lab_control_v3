@@ -3,6 +3,7 @@
 //! refinement, the Liouville sector, the slow set by the cut, the fold of the slow invariant subspace, the node check
 //! (`riccati::separated`) and `riccati::memory` on eig(Λ).
 
+use motion_core::{larger, smaller};
 use crate::blocks::{decompose, refine_ground};
 use crate::node::Node;
 use crate::riccati::{self, generator_at, Sector};
@@ -46,8 +47,8 @@ fn cut(sector: &Sector) -> Option<usize> {
     let (order, moduli) = ground_order(sector);
     let pairs = sector.pairs();
     let mu = &sector.mu;
-    let floor = order.iter().filter(|&&i| pairs[i].0 == pairs[i].1).map(|&i| mu[i].abs()).fold(0.0, f64::max);
-    let gap = (0..mu.len()).filter(|&i| !sector.ground_like[i]).map(|i| mu[i].abs()).fold(f64::INFINITY, f64::min);
+    let floor = order.iter().filter(|&&i| pairs[i].0 == pairs[i].1).map(|&i| mu[i].abs()).fold(0.0, larger);
+    let gap = (0..mu.len()).filter(|&i| !sector.ground_like[i]).map(|i| mu[i].abs()).fold(f64::INFINITY, smaller);
     let n = moduli.len();
     let mut best: Option<usize> = None;
     let mut best_ratio = f64::NEG_INFINITY;

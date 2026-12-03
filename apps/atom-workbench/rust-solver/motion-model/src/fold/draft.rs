@@ -3,6 +3,8 @@
 //!
 //! Indices: a state is a model state (0..32) unless named "into P"; a sum's columns and rows are into P.
 
+use motion_core::larger;
+use motion_core::smaller;
 use super::dense::{from_fn, Spectrum};
 use super::fold_plan::*;
 use super::plan::components;
@@ -328,8 +330,8 @@ pub(crate) fn draft_of(scene: &Scene, atoms: Arc<Atoms>, frame: &Frame, blocks: 
     let fro = |v: &[C64]| v.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
     // The tops over the values' bounds b_a and over the gradients' g_a = b_a·G_a alike (the span's one rule).
     let gbound_of = |a: usize| bound_of(a) * gradient_of(a);
-    let z_top_with = |b: &dyn Fn(usize) -> f64| amplitudes.iter().map(|z| families[z.family as usize].atoms.iter().map(|&a| fro(&amp_matrix(a as usize, z)) * b(a as usize)).fold(0.0, f64::max) / z.gap_one).fold(0.0, f64::max);
-    let w_top_with = |b: &dyn Fn(usize) -> f64| legs.iter().map(|w| families[w.family as usize].atoms.iter().map(|&a| fro(&leg_matrix(a as usize, w)) * b(a as usize)).fold(0.0, f64::max)).fold(0.0, f64::max);
+    let z_top_with = |b: &dyn Fn(usize) -> f64| amplitudes.iter().map(|z| families[z.family as usize].atoms.iter().map(|&a| fro(&amp_matrix(a as usize, z)) * b(a as usize)).fold(0.0, larger) / z.gap_one).fold(0.0, larger);
+    let w_top_with = |b: &dyn Fn(usize) -> f64| legs.iter().map(|w| families[w.family as usize].atoms.iter().map(|&a| fro(&leg_matrix(a as usize, w)) * b(a as usize)).fold(0.0, larger)).fold(0.0, larger);
     let (z_top, w_top) = (z_top_with(&bound_of), w_top_with(&bound_of));
     let (z_top_g, w_top_g) = (z_top_with(&gbound_of), w_top_with(&gbound_of));
     let mut dropped = 0.0_f64;
@@ -345,7 +347,7 @@ pub(crate) fn draft_of(scene: &Scene, atoms: Arc<Atoms>, frame: &Frame, blocks: 
         let gbounds: Vec<f64> = atoms_f.iter().map(|&a| gbound_of(a)).collect();
         let (top, top_g) = match fam.kind {
             FamilyKind::Amplitude => {
-                let least = |t: f64| fam.sums.iter().map(|&s| t * amplitudes[s as usize].gap_one).fold(f64::INFINITY, f64::min);
+                let least = |t: f64| fam.sums.iter().map(|&s| t * amplitudes[s as usize].gap_one).fold(f64::INFINITY, smaller);
                 (least(z_top), least(z_top_g))
             }
             FamilyKind::Leg => (w_top, w_top_g),
@@ -366,14 +368,14 @@ pub(crate) fn draft_of(scene: &Scene, atoms: Arc<Atoms>, frame: &Frame, blocks: 
                     let cols = z.columns.len();
                     z.column_norms = atoms_f.iter().map(|&a| {
                         let m = amp_matrix(a, z);
-                        (0..cols).map(|j| m.iter().skip(j).step_by(cols).map(|x| x.norm_sqr()).sum::<f64>().sqrt()).fold(0.0, f64::max)
+                        (0..cols).map(|j| m.iter().skip(j).step_by(cols).map(|x| x.norm_sqr()).sum::<f64>().sqrt()).fold(0.0, larger)
                     }).collect();
                     z.basis = slice;
                 }
                 FamilyKind::Leg => {
                     let wsum = &mut legs[s as usize];
                     let dd = blocks.blocks[wsum.block as usize].states.len();
-                    wsum.row_norms = slice.iter().map(|u| u.chunks(dd).map(|r| r.iter().map(|x| x.norm_sqr()).sum::<f64>().sqrt()).fold(0.0, f64::max)).collect();
+                    wsum.row_norms = slice.iter().map(|u| u.chunks(dd).map(|r| r.iter().map(|x| x.norm_sqr()).sum::<f64>().sqrt()).fold(0.0, larger)).collect();
                     wsum.basis = slice;
                 }
             }
@@ -532,10 +534,10 @@ pub(crate) fn draft_of(scene: &Scene, atoms: Arc<Atoms>, frame: &Frame, blocks: 
             .map(|&a| entries.iter().map(|&(b, c)| if landing_of.get(&(a, b, c)) == Some(l) { at(a, b, c) } else { C64::ZERO }).collect())
             .collect();
         let bounds: Vec<f64> = list.iter().map(|&a| bound_of(a)).collect();
-        let top = vectors.iter().zip(&bounds).map(|(v, b)| fro(v) * b).fold(0.0, f64::max);
+        let top = vectors.iter().zip(&bounds).map(|(v, b)| fro(v) * b).fold(0.0, larger);
         // The gradients' bounds alike: the node writes Σ_a ∇x_a·v_a with the same coordinates (§5.9).
         let gbounds: Vec<f64> = list.iter().map(|&a| bound_of(a) * gradient_of(a)).collect();
-        let top_g = vectors.iter().zip(&gbounds).map(|(v, g)| fro(v) * g).fold(0.0, f64::max);
+        let top_g = vectors.iter().zip(&gbounds).map(|(v, g)| fro(v) * g).fold(0.0, larger);
         let (basis, coords, drop_d, w) = span(&vectors, &bounds, top, (&gbounds, top_g));
         work += w;
         dropped = dropped.max(drop_d);

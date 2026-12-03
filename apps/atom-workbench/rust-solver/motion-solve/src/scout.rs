@@ -14,6 +14,7 @@
 //!   function, `pilot::pair`), from which the pilot takes its first level (`pilot::first_rung`).
 //! - **`Scouted`**: the trajectories, the companions, the τ/2τ readings and the walked nodes the tables are bought on.
 
+use motion_core::larger;
 use crate::checkpoint::Progress;
 use crate::messages::{Outbox, Stage};
 use crate::product::{interim, Accounting};
@@ -95,7 +96,7 @@ pub(crate) fn ladder_by(length: f64, prior: f64, inside: &dyn Fn(f64) -> bool, o
     if !omega.is_finite() || !prior.is_finite() && !(prior > 0.0) {
         return Err(refused());
     }
-    let least = [(length / (2.0 * prior)).ceil(), (length * omega / std::f64::consts::PI).floor(), 1.0].into_iter().fold(1.0_f64, f64::max);
+    let least = [(length / (2.0 * prior)).ceil(), (length * omega / std::f64::consts::PI).floor(), 1.0].into_iter().fold(1.0_f64, larger);
     let most = (MOST_STEPS / 2) as f64;
     if !(least <= most) {
         return Err(refused());

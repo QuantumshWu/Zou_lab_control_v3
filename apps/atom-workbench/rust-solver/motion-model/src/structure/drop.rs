@@ -20,6 +20,7 @@
 //! component's element alike, times W at its photon frequency's largest value on the reach. The largest over the
 //! boxes is the sup.
 
+use motion_core::larger;
 use super::Structure;
 use crate::fold::Output;
 use crate::tables::Reach;
@@ -53,8 +54,8 @@ pub struct DropBound {
 
 /// √(‖S‖₁‖S‖∞) of an n × n elementwise bound.
 fn norm_bound(s: &[f64], n: usize) -> f64 {
-    let one = (0..n).map(|j| (0..n).map(|i| s[i * n + j]).sum::<f64>()).fold(0.0, f64::max);
-    let inf = (0..n).map(|i| s[i * n..(i + 1) * n].iter().sum::<f64>()).fold(0.0, f64::max);
+    let one = (0..n).map(|j| (0..n).map(|i| s[i * n + j]).sum::<f64>()).fold(0.0, larger);
+    let inf = (0..n).map(|i| s[i * n..(i + 1) * n].iter().sum::<f64>()).fold(0.0, larger);
     (one * inf).sqrt()
 }
 

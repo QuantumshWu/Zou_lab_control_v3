@@ -1,6 +1,7 @@
 //! The dipole basis D_q and the frame's map (spec `11_atom_scene.md` §2.1; the parent module's # The dipole, # The
 //! emission's fill).
 
+use motion_core::larger;
 use super::from_fn;
 use crate::request::{Request, GROUND, STATES};
 use motion_core::units::rounding;
@@ -60,7 +61,7 @@ pub(crate) fn fit(request: &Request, beams: &[usize]) -> Result<(Fit, Work), Str
             (v, av, sigma)
         })
         .collect();
-    let most = directions.iter().map(|d| d.2).fold(0.0, f64::max);
+    let most = directions.iter().map(|d| d.2).fold(0.0, larger);
     let floor = rounding(2 * rows + 3) * most;
     let mut fit = Fit { dipole: std::array::from_fn(|_| Mat::zeros(STATES, STATES)), residual: 0.0, spanned: vec![], unspanned: vec![] };
     for (v, av, sigma) in &directions {
@@ -203,7 +204,7 @@ pub(crate) fn frame(fit: &Fit, reduced: &[Mat; 3]) -> Result<(Frame, Work), Stri
     for (vk, ck) in &fit.spanned {
         let coefficient: [C64; 3] = std::array::from_fn(|a| (0..3).fold(C64::ZERO, |s, q| s + w_map[a][q] * vk[q].conj()) * (1.0 / kappa));
         let top = super::max_abs(ck);
-        let miss = elements.iter().map(|&(e, g)| (ck[(e, g)] - (0..3).fold(C64::ZERO, |s, a| s + coefficient[a] * raised[a][(e, g)])).abs()).fold(0.0, f64::max);
+        let miss = elements.iter().map(|&(e, g)| (ck[(e, g)] - (0..3).fold(C64::ZERO, |s, a| s + coefficient[a] * raised[a][(e, g)])).abs()).fold(0.0, larger);
         misfit = misfit.max(if top > 0.0 { miss / top } else { 0.0 });
     }
     work += Work(fit.spanned.len() as f64 * elements.len() as f64 * 3.0 * COMPLEX + DIVISION);

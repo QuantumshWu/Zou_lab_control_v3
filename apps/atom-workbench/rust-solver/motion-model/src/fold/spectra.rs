@@ -22,6 +22,7 @@
 //! - **At a node** (impl-n `BlockTable::fill`): the sums at s, every cluster block decomposed exactly B_c = U_c Λ_c U_c⁻¹;
 //!   V = W diag(U_c), V⁻¹ = diag(U_c⁻¹) W̃, λ = c_c + Λ_c, T̂_s = diag(U_c⁻¹) T̂ diag(U_c).
 
+use motion_core::{larger, smaller};
 use super::dense::{from_fn, zeros, Spectrum};
 use super::FoldPlan;
 use motion_atom::Atom;
@@ -109,8 +110,8 @@ pub(crate) struct Read {
 
 /// √(‖M‖₁‖M‖∞) of a d × d row-major matrix.
 pub(crate) fn norm_bound(m: &[C64], d: usize) -> f64 {
-    let one = (0..d).map(|j| (0..d).map(|i| m[i * d + j].abs()).sum::<f64>()).fold(0.0, f64::max);
-    let inf = (0..d).map(|i| m[i * d..(i + 1) * d].iter().map(|z| z.abs()).sum::<f64>()).fold(0.0, f64::max);
+    let one = (0..d).map(|j| (0..d).map(|i| m[i * d + j].abs()).sum::<f64>()).fold(0.0, larger);
+    let inf = (0..d).map(|i| m[i * d..(i + 1) * d].iter().map(|z| z.abs()).sum::<f64>()).fold(0.0, larger);
     (one * inf).sqrt()
 }
 
@@ -182,7 +183,7 @@ pub(super) fn sample(plan: &FoldPlan, x: usize, clusters: &[TableCluster], s: f6
         e[(i, i)] -= C64::real(centre);
     }
     work += Work((2 * d) as f64);
-    let most = e.data.iter().map(|z| z.abs()).fold(0.0, f64::max);
+    let most = e.data.iter().map(|z| z.abs()).fold(0.0, larger);
     if shake > 0.0 {
         for (k, z) in e.data.iter_mut().enumerate() {
             *z += C64::new(jitter(SHAKE_SEED, s, 2 * k as u64), jitter(SHAKE_SEED, s, 2 * k as u64 + 1)).scale(shake * most);
@@ -358,7 +359,7 @@ pub(super) fn standard_chop(coeffs: &[f64], tol: f64) -> usize {
 
 /// Per quantity (`ranges`) its coefficients' moduli from degree 0: at each degree the largest modulus of its entries.
 fn moduli_by_degree(coefficients: &[C64], width: usize, degree: usize, range: (usize, usize)) -> Vec<f64> {
-    (0..=degree).map(|k| coefficients[k * width + range.0..k * width + range.1].iter().map(|z| z.abs()).fold(0.0, f64::max)).collect()
+    (0..=degree).map(|k| coefficients[k * width + range.0..k * width + range.1].iter().map(|z| z.abs()).fold(0.0, larger)).collect()
 }
 
 /// Per quantity the samples' relative accuracy, measured (round 16, item 1; round 17): each sample made again with the
@@ -421,11 +422,11 @@ fn piece(plan: &FoldPlan, x: usize, clusters: &[TableCluster], sums: &[usize], c
         .iter()
         .map(|&q| {
             let c = moduli_by_degree(&coefficients, width, n, q);
-            let top = c.iter().copied().fold(0.0, f64::max);
-            let dropped = c[keep..].iter().copied().fold(0.0, f64::max);
+            let top = c.iter().copied().fold(0.0, larger);
+            let dropped = c[keep..].iter().copied().fold(0.0, larger);
             if top > 0.0 { dropped / top } else { 0.0 }
         })
-        .fold(0.0, f64::max);
+        .fold(0.0, larger);
     let degree = keep - 1;
     let coefficients = coefficients[..(degree + 1) * width].to_vec();
     // The resolvents' norms at the piece's samples.
@@ -625,7 +626,7 @@ impl BlockTable {
                         let m: Vec<C64> = (0..d * d).map(|k| if k / d == k % d { C64::real(e[1]) - blk.s[k] } else { -blk.s[k] }).collect();
                         norm_bound(&m, d)
                     })
-                    .fold(0.0, f64::max)
+                    .fold(0.0, larger)
             })
             .collect();
         // Each sum's centre: its columns' energies at s = ½, their mean.
@@ -756,7 +757,7 @@ impl BlockTable {
                         let q = (s - si).abs() * rn * self.drift[z];
                         if q < 1.0 { rn / (1.0 - q) } else { f64::INFINITY }
                     })
-                    .fold(f64::INFINITY, f64::min)
+                    .fold(f64::INFINITY, smaller)
             })
             .collect();
         work += Work((DIVISION + 3.0) * (self.sums.len() * p.samples.len()) as f64);
@@ -804,7 +805,7 @@ impl BlockTable {
             .centres
             .iter()
             .zip(&p.shifted)
-            .map(|(&c, &res)| kappa * res + own + self.clusters.iter().map(|cl| (cl.centre - c).abs()).fold(0.0, f64::max) * unit)
+            .map(|(&c, &res)| kappa * res + own + self.clusters.iter().map(|cl| (cl.centre - c).abs()).fold(0.0, larger) * unit)
             .collect();
         work += Work(4.0 * (self.centres.len() * self.clusters.len()) as f64);
         Ok((Read { values, right, left, s_hat, norms, residual, shifted }, work))
