@@ -216,7 +216,7 @@ class AddressingEditorWindow {
                     if (value !== null)
                         this.setTone(tone, { frequency_hz: Math.round(value * this.frequencyScale()) });
                 } },
-            { key: "idle", title: "Idle (before trigger)", fit: CODE_SAMPLE, text: tone => code(tone.idle), commit: (tone, text) => this.toneNumber(tone, "idle", text) },
+            { key: "idle", title: "Idle (outside gates)", fit: CODE_SAMPLE, text: tone => code(tone.idle), commit: (tone, text) => this.toneNumber(tone, "idle", text) },
             { key: "phase", title: "Initial phase (code)", fit: CODE_SAMPLE, text: tone => code(tone.phase), commit: (tone, text) => this.toneNumber(tone, "phase", text) },
             { key: "note", title: "Note", left: true, text: tone => tone.note ?? "", tip: tone => tone.note ?? "", grow: 2 },
         ], tone => String(tone.index), tone => ({ noted: Boolean(tone.note) }));

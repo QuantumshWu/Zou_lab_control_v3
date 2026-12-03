@@ -501,8 +501,9 @@ _AWG = AuthoringField("awg", "int", "Output", required=True, minimum=0, maximum=
 _PATH = AuthoringField("path", "str", "File", required=True, description="a workspace-relative or absolute path on the operator's computer")
 _TONE = (_int("index", "Tone", required=True, description="the tone number (vendor 通道号)"),
          _int("frequency_hz", "Frequency (Hz)", description="required unless remove"),
-         _int("idle", "Idle (before trigger)", description="the amplitude played before the trigger, and all the time by a "
-              "tone no gate plays; code, 1/32767 of 1 Vpp; 0 keeps the tone dark; required unless remove"),
+         _int("idle", "Idle (outside gates)", description="the amplitude the tone holds outside its gates: before the "
+              "trigger, between gates, after the last one (and all the time when no gate plays it); code, 1/32767 of 1 Vpp; "
+              "0 keeps the tone dark outside its gates, non-zero keeps it on; required unless remove"),
          _int("phase", "Initial phase code", description="raw code; full scale not documented; required unless remove"),
          AuthoringField("label", "str", "Label", description="what the operator calls this tone (an atom, a site)"),
          AuthoringField("remove", "bool", "Remove", description="take this tone out of the table"))

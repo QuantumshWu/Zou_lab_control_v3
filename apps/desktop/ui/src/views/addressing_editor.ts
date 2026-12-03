@@ -21,8 +21,8 @@ import { queueStatus, type View, type ViewContext } from "../shell.js";
 import type { DeviceRow } from "../workbench.js";
 
 // ------------------------------------------------------------------ the contract (SPEC §1.2, §4.0)
-/** One tone: its frequency (whole Hz), its idle (the amplitude code it plays before the trigger, and all the time when
- * no gate plays it; 0 keeps it dark), its initial phase code, its label ("" for none), and what an import could not
+/** One tone: its frequency (whole Hz), its idle (the amplitude code it holds outside its gates: before the trigger,
+ * between gates, after the last; 0 keeps it dark, non-zero keeps it on), its initial phase code, its label ("" for none), and what an import could not
  * take of it (`note`). */
 type Tone = { index: number; frequency_hz: number; idle: number; phase: number; label: string; note: string | null };
 /** A shape of the card's library (both outputs share it): its normalized amplitude samples, its phase codes or none,
@@ -249,7 +249,7 @@ class AddressingEditorWindow implements View {
         const value = this.number(text, false);
         if (value !== null) this.setTone(tone, { frequency_hz: Math.round(value * this.frequencyScale()) });
       } },
-      { key: "idle", title: "Idle (before trigger)", fit: CODE_SAMPLE, text: tone => code(tone.idle), commit: (tone, text) => this.toneNumber(tone, "idle", text) },
+      { key: "idle", title: "Idle (outside gates)", fit: CODE_SAMPLE, text: tone => code(tone.idle), commit: (tone, text) => this.toneNumber(tone, "idle", text) },
       { key: "phase", title: "Initial phase (code)", fit: CODE_SAMPLE, text: tone => code(tone.phase), commit: (tone, text) => this.toneNumber(tone, "phase", text) },
       { key: "note", title: "Note", left: true, text: tone => tone.note ?? "", tip: tone => tone.note ?? "", grow: 2 },
     ], tone => String(tone.index), tone => ({ noted: Boolean(tone.note) }));

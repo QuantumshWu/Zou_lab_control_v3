@@ -19,12 +19,15 @@ interpolation, on the coarsest grid the card can play.  A sequence is therefore 
 Rules:
 
 * no interpolation: each sample is held for ``sample_ns / grid`` segments;
-* a gate's segment amplitude is ``round(scale x sample)``; outside its gates a gated tone
-  plays amplitude 0, and before the trigger every tone plays its idle amplitude; a tone
-  no gate plays keeps its idle amplitude and gets no sequence (ra_en 0);
-* the card holds the last segment after the sequence (vendor manual §1), and outside its gates
-  a tone plays 0: so every program with a sequence ends with one all-zero segment, whatever
-  its gates end on (it counts among the segments and against the 4096);
+* a gate's segment amplitude is ``round(scale x sample)``; outside its gates every tone holds its
+  idle amplitude: before the trigger (ssb_param_set's amplitude, the card's own behaviour),
+  between gates and after the last one; a tone no gate plays keeps its idle amplitude and gets
+  no sequence (ra_en 0);
+* the card plays a sequence once per start and then holds its last segment (vendor manual §1;
+  measured: it has no looping), so every program with a sequence ends with one segment of every
+  tone's idle amplitude, whatever its gates end on (it counts among the segments and against the
+  4096): with idle 0, the default, an output goes dark after its gates; a tone given an idle is
+  "always on" outside its gates, the vendor program's lasting output;
 * two gates on one tone that overlap in time are refused, never added;
 * at most 4096 segments; at every segment (and before the trigger) the tones'
   amplitudes add up to at most 32767; every reason is listed, none is cut to fit;
@@ -295,12 +298,12 @@ def compile_awg(config: AwgConfig, shapes: Mapping[str, Shape] | Sequence[Shape]
     initial = sum(tone.idle for tone in config.tones)
     grid, set_by = (grid if grid is not None else program_grid(inputs)) if aligned else (0, "")
     end_ns = max((span.end_ns for span in spans), default=0)
-    # The gates' segments and the all-zero one that ends every sequence (the card holds its last segment).
+    # The gates' segments and the idle one that ends every sequence (the card holds its last segment).
     count = end_ns // grid + 1 if grid and end_ns else 0
     sequences: dict[int, tuple[tuple[int, ...], tuple[int, ...]]] = {}
     peak, peak_segment = initial, None
     if count > SEGMENT_LIMIT:
-        issues.append(f"{label}: grid {grid} ns is {set_by}; {count} segments ({end_ns} ns and the all-zero one that ends "
+        issues.append(f"{label}: grid {grid} ns is {set_by}; {count} segments ({end_ns} ns and the idle one that ends "
                       f"the program) > {SEGMENT_LIMIT}; a sequence on this card is at most {SEGMENT_LIMIT} segments of at "
                       f"most {SEGMENT_TICK_LIMIT * TICK_NS} ns, {LONGEST_SEQUENCE_NS / 1e6:.2f} ms")
     elif aligned and count:
@@ -309,8 +312,8 @@ def compile_awg(config: AwgConfig, shapes: Mapping[str, Shape] | Sequence[Shape]
         for tone, items in sorted(by_tone.items()):
             if tone not in table:
                 continue
-            # The last segment stays 0 (amplitude and phase): no gate reaches it.
-            amplitude = np.zeros(count, dtype=np.int64)
+            # Outside its gates (between them and in the last segment, which no gate reaches) a tone holds its idle.
+            amplitude = np.full(count, table[tone].idle, dtype=np.int64)
             phase = np.zeros(count, dtype=np.int64)
             for span in items:
                 shape = library.get(span.shape)

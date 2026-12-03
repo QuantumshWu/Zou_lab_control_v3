@@ -184,7 +184,7 @@ try {
    t.show('Tones');await frame();
    equal(t.rows().length,49,'rows');
    equal([...t.rows()[7].children].map(c=>c.textContent),['7','row 1','86.75','0','2100',''],'a row');
-   assert([...t.page().querySelectorAll('.table-row.head *')].some(n=>n.textContent.trim()==='Idle (before trigger)'),'the Idle (before trigger) column');
+   assert([...t.page().querySelectorAll('.table-row.head *')].some(n=>n.textContent.trim()==='Idle (outside gates)'),'the Idle (outside gates) column');
    assert(![...t.page().querySelectorAll('.table-row.head *')].some(n=>/Initial amplitude/.test(n.textContent)),'an Initial amplitude column');
    assert(t.rows()[48].classList.contains('noted'),'a note not marked');
    t.type(t.rows()[3].querySelector('[data-column="label"]'),'probe');

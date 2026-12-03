@@ -93,8 +93,9 @@ class Tone:
 
     index: int
     frequency_hz: int = 0
-    #: Idle: the amplitude the tone plays before the trigger (and all the time when no gate plays it), code -- the
-    #: DLL's ssb_param_set amp.  0 by default: a tone is dark until its gates play it; a value lights it continuously.
+    #: Idle: the amplitude the tone holds outside its gates -- before the trigger (the DLL's ssb_param_set amp), between
+    #: gates and after the last (compile.py) -- and all the time when no gate plays it; code.  0 by default: a tone is dark
+    #: outside its gates; a value keeps it on (the vendor program's "always on").
     idle: int = 0
     #: Initial phase, the card's raw code (full scale not documented by the vendor).
     phase: int = 0

@@ -136,8 +136,8 @@ def format_csv(rows: tuple[VendorRow, ...], layout: CsvLayout) -> bytes:
 
 
 #: Said once when a table's 幅度 column holds a non-zero level that was not taken as idle.
-IDLE_NOT_LOADED = ("the file's 幅度 column (pre-trigger level) was not loaded: idle is 0 for every tone; set Idle (before "
-                   "trigger) by hand to light a tone continuously")
+IDLE_NOT_LOADED = ("the file's 幅度 column (pre-trigger level) was not loaded: idle is 0 for every tone; set Idle (outside "
+                   "gates) by hand to keep a tone on outside its gates")
 
 
 def import_table(data: bytes, awg: int, file_name: str,
@@ -146,7 +146,7 @@ def import_table(data: bytes, awg: int, file_name: str,
 
     Also answers what was not taken from a row as written (tone -> why), and whether the table's 幅度 column (the
     level a tone plays before the trigger) held a non-zero value: it is never taken as idle, so every tone is dark
-    until its gates play it (a lit tone is set by hand).
+    outside its gates (a tone kept on is set by hand).
     """
 
     if segment_ns <= 0 or segment_ns % TICK_NS:

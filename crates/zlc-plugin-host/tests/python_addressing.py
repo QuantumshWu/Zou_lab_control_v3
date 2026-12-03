@@ -50,7 +50,7 @@ def roundtrip(data, name='table.csv', segment_ns=4):
 def as_exported(data):
     """What a vendor table exports after its import, derived from the table by the rules alone:
     every tone's 幅度 (column 4, the level before the trigger) is 0, since it is never taken as idle; every sequence
-    ends with one all-zero segment (the card holds its last one), so its 组数 is one more and it gains the cells
+    ends with one segment at the tone's idle, here 0 (the card holds its last one), so its 组数 is one more and it gains the cells
     ``序列号, 0, phase`` where the phase change returns the tone to 0 (minus the sum of the row's changes); a padded
     table is padded to its new longest line.  Every other byte as it was.  (For tables whose rows all import: a row
     with segments under 重排使能 0 is not loaded.)"""
@@ -95,7 +95,7 @@ class VendorTable(unittest.TestCase):
         self.assertEqual(config.program[:2], (Gate((5,), 'hardware_config_10.csv#5', max(compiled_peak(data, 5)), 0, 0, False),
                                               Gate((6,), 'hardware_config_10.csv#6', max(compiled_peak(data, 6)), 0, 0, True)))
         self.assertTrue(compiled.ok, compiled.issues)
-        # The table's longest sequence and the all-zero segment that ends every program.
+        # The table's longest sequence and the idle segment that ends every program.
         self.assertEqual(compiled.segment_count, max(len(row.ids) for row in parse_csv(data)[0]) + 1)
         self.assertEqual(compiled.sequences[5][0][:3], (830, 1220, 1525))
         # The 幅度 column is never idle: every tone dark before the trigger, and only that column changes on export.
@@ -150,7 +150,7 @@ class Compile(unittest.TestCase):
         self.assertTrue(compiled.ok, compiled.issues)
         # 8 ns segments; ramp: 3 samples of 8 ns from 16 ns; flat with it; then twice 8 ns gap + 8 ns pulse.
         # The block follows the row before and those started with it: after the ramp's end at 40 ns.
-        # The block's last pulse ends on 300, held by the card after the sequence: one all-zero segment ends it.
+        # The block's last pulse ends on 300, held by the card after the sequence: one idle segment (idle 0) ends it.
         self.assertEqual(compiled.segment_count, 10)
         self.assertEqual(compiled.sequences[0][0], (0, 0, 500, 1000, 250, 0, 0, 0, 0, 0))
         self.assertEqual(phases_from_card(compiled.sequences[0][1]), (0, 0, 7, 107, 207, 0, 0, 0, 0, 0))
@@ -163,7 +163,23 @@ class Compile(unittest.TestCase):
         self.assertEqual(compiled.summary()['duration_ns'], 80)
         self.assertEqual((compiled.peak_sum, compiled.peak_segment), (4500, 2))
 
-    def test_every_program_ends_with_one_all_zero_segment(self):
+    def test_outside_its_gates_a_tone_holds_its_idle_between_gates_and_in_the_last_segment(self):
+        # The card plays a sequence once and holds its last segment (measured): the last one is every tone's idle.
+        tones = (Tone(0, 1, 700), Tone(1, 2, 0), Tone(2, 3, 50))
+        compiled = self.awg([Gate((0, 1), 'flat', 500), Gate((0,), 'flat', 400, gap_ns=16)], tones=tones)
+        self.assertEqual(compiled.segment_count, 5)
+        self.assertEqual(compiled.sequences[0][0], (500, 700, 700, 400, 700), 'idle between the gates and after them')
+        self.assertEqual(compiled.sequences[1][0], (500, 0, 0, 0, 0), 'idle 0: dark outside its gate')
+        self.assertNotIn(2, compiled.sequences, 'a tone no gate plays has no sequence and holds its idle')
+        # The sums count each tone's idle wherever it holds it: 500 + 500 + 50 (tone 2's idle) in segment 0.
+        self.assertEqual((compiled.peak_sum, compiled.peak_segment), (1050, 0))
+        over = self.awg([Gate((1,), 'flat', 32000)], tones=(Tone(0, 1, 800), Tone(1, 2, 0)))
+        self.assertIn('the tones\' amplitudes add up to 32800 in segment 0', ' | '.join(over.issues),
+                      'a gated tone at 32000 and an idle one at 800')
+        between = self.awg([Gate((0,), 'flat', 1000), Gate((1,), 'flat', 32000, gap_ns=8)], tones=(Tone(0, 1, 900), Tone(1, 2, 0)))
+        self.assertIn('32900 in segment 2', ' | '.join(between.issues), 'tone 0 back at its idle while tone 1 plays')
+
+    def test_every_program_ends_with_one_idle_segment(self):
         down = Shape('down', (1.0, 0.0), 8)
         ends_high = self.awg([Gate((0,), 'flat', 500)])
         self.assertEqual((ends_high.segment_count, ends_high.sequences[0][0]), (2, (500, 0)))
@@ -176,7 +192,7 @@ class Compile(unittest.TestCase):
         fits = compile_awg(AwgConfig(0, (Tone(0),), (Gate((0,), 'long', 1),)), (Shape('long', (1.0,) * 4095, 8),), 64)
         self.assertEqual((fits.ok, fits.segment_count), (True, 4096))
         full = compile_awg(AwgConfig(0, (Tone(0),), (Gate((0,), 'long', 1),)), (Shape('long', (1.0,) * 4096, 8),), 64)
-        self.assertIn("grid 8 ns is set by AWG0 (DAC1)'s shape 'long' (8 ns samples); 4097 segments (32768 ns and the all-zero one that ends "
+        self.assertIn("grid 8 ns is set by AWG0 (DAC1)'s shape 'long' (8 ns samples); 4097 segments (32768 ns and the idle one that ends "
                       "the program) > 4096", ' | '.join(full.issues))
         self.assertEqual(self.awg([]).segment_count, 0, 'no program, no sequence')
 
@@ -211,7 +227,7 @@ class Compile(unittest.TestCase):
         issue = ' | '.join(compiled.issues)
         self.assertIn('grid 4 ns is set by the common divisor of', issue)
         self.assertIn('gap 1004 ns in AWG0 (DAC1) row 2', issue)
-        self.assertIn('125252 segments (501004 ns and the all-zero one that ends the program)', issue)
+        self.assertIn('125252 segments (501004 ns and the idle one that ends the program)', issue)
         self.assertIn('> 4096', issue)
 
     def test_a_spacing_that_is_not_whole_card_ticks_is_refused(self):
@@ -396,7 +412,7 @@ class Card(unittest.TestCase):
         self.assertEqual(awg0[-1], ('awg_sequency_num_set', 0x170000, 0, 3))
         self.assertIn(('ssb_param_set', 0x170000, 0, 3, 80_000_000, 1000, 7), awg0)
         self.assertIn(('ssb_param_set', 0x170000, 0, 0, 0, 0, 0), awg0)
-        self.assertIn(('ra_param_set', 0x170000, 0, 3, 1, 4, (0, 1, 2, 3), (200, 400, 100, 0), (0, 0, 0, 0)), awg0)
+        self.assertIn(('ra_param_set', 0x170000, 0, 3, 1, 4, (0, 1, 2, 3), (200, 400, 100, 1000), (0, 0, 0, 0)), awg0)
         self.assertIn(('ra_param_set', 0x170000, 0, 1, 0, 0, (), (), ()), awg0, 'a tone no gate plays has ra_en 0')
         self.assertNotIn('awg_sequency_num_set', [call[0] for call in backend.calls if len(call) > 2 and call[2] == 1])
         self.assertEqual(opened.armed, [True, False])
@@ -456,7 +472,7 @@ class Editor(unittest.TestCase):
         source = self.file('hardware_config_10.csv', TABLE.read_bytes())
         state = command('import_csv', self.card, awg=0, path=source, segment_ns=1000)
         awg = state['awgs'][0]
-        self.assertEqual((len(awg['tones']), awg['compiled']['segments_used'], state['grid_ns']), (49, 501 + 1, 1000), "the table's 501 segments and the all-zero one")
+        self.assertEqual((len(awg['tones']), awg['compiled']['segments_used'], state['grid_ns']), (49, 501 + 1, 1000), "the table's 501 segments and the idle one")
         self.assertEqual(awg['tones'][5], {'index': 5, 'frequency_hz': 100563990, 'idle': 0, 'phase': 5396, 'label': '', 'note': None})
         self.assertIn("the file's 幅度 column (pre-trigger level) was not loaded: idle is 0 for every tone", state['status'])
         self.assertEqual(state['status_word'], 'warning')
