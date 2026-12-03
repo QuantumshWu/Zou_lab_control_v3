@@ -146,7 +146,8 @@ class AddressingEditor:
             "awg": awg.awg, "label": meta["label"], "trigger_input": trigger_words([awg.awg]),
             "tones": [{"index": tone.index, "frequency_hz": tone.frequency_hz, "idle": tone.idle, "phase": tone.phase,
                        "label": tone.label, "note": notes.get(tone.index)} for tone in awg.tones],
-            "program": program_json(awg.program), "compiled": compiled.summary(), "lanes": compiled.lanes(),
+            "program": program_json(awg.program),
+            "durations": list(compiled.durations), "compiled": compiled.summary(), "lanes": compiled.lanes(),
             "amplitude_limit": AMPLITUDE_LIMIT, "armed": self.card.armed[awg.awg], "started": self.card.started[awg.awg], "safe": self.card.safe,
         }
 

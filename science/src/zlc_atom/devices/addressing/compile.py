@@ -124,6 +124,8 @@ class CompiledAwg:
     peak_segment: int | None
     #: What this output's program asks of the grid: (ns, what) for each played shape's spacing and each wait.
     grid_inputs: tuple[tuple[int, str], ...] = ()
+    #: How long each program row lasts, parallel to the program (:func:`program_durations`): the window shows these.
+    durations: tuple[dict[str, Any], ...] = ()
 
     @property
     def ok(self) -> bool:
@@ -161,6 +163,36 @@ def _row(path: tuple[int, ...], iteration: int | None) -> str:
     if len(path) == 1:
         return f"row {path[0] + 1}"
     return f"row {path[0] + 1}, period {path[1] + 1}" + ("" if iteration is None else f" (repeat {iteration + 1})")
+
+
+def period_durations(period: Period, library: Mapping[str, Shape]) -> dict[str, Any]:
+    """``{duration_ns, gates: [ns per gate]}``: each gate lasts its shape, the period its longest gate, a wait its own
+    duration.  None where the length is not known: a gate whose shape is missing or unknown (and so its period), a wait
+    that is not a positive multiple of the tick."""
+
+    gates = [library[gate.shape].duration_ns if gate.shape in library else None for gate in period.gates]
+    if not period.gates:
+        length = period.duration_ns if period.duration_ns > 0 and not period.duration_ns % TICK_NS else None
+    else:
+        length = None if None in gates else max(gates)
+    return {"duration_ns": length, "gates": gates}
+
+
+def program_durations(program: Sequence[Period | Repeat], library: Mapping[str, Shape]) -> tuple[dict[str, Any], ...]:
+    """How long each program row lasts, parallel to the program: a period ``{duration_ns, gates}``, a block
+    ``{duration_ns, items: [period ...]}`` whose duration is its periods' sum times its repeats (None when one of them
+    is unknown, or the block repeats less than once or holds no periods).  The compiler's one account of lengths."""
+
+    rows: list[dict[str, Any]] = []
+    for item in program:
+        if isinstance(item, Repeat):
+            items = [period_durations(period, library) for period in item.items]
+            known = item.items and item.repeat >= 1 and all(entry["duration_ns"] is not None for entry in items)
+            rows.append({"duration_ns": sum(entry["duration_ns"] for entry in items) * item.repeat if known else None,
+                         "items": items})
+        else:
+            rows.append(period_durations(item, library))
+    return tuple(rows)
 
 
 def longest_segment_ticks(ticks: int) -> int:
@@ -349,7 +381,7 @@ def compile_awg(config: AwgConfig, shapes: Mapping[str, Shape] | Sequence[Shape]
     if issues:
         sequences = {}
     return CompiledAwg(config.awg, config.tones, grid, set_by, count, sequences, tuple(spans), tuple(issues), peak, peak_segment,
-                       tuple(inputs))
+                       tuple(inputs), program_durations(config.program, library))
 
 
-__all__ = ["CompiledAwg", "Span", "card_phase_changes", "compile_awg", "compile_card", "longest_segment_ticks", "phases_from_card", "program_grid"]
+__all__ = ["CompiledAwg", "Span", "card_phase_changes", "compile_awg", "compile_card", "longest_segment_ticks", "period_durations", "phases_from_card", "program_durations", "program_grid"]

@@ -178,6 +178,10 @@ class Compile(unittest.TestCase):
         self.assertEqual((lanes[1][0]['period_path'], lanes[1][0]['gate']), ([1], 1))
         self.assertEqual(compiled.summary()['duration_ns'], 80)
         self.assertEqual((compiled.peak_sum, compiled.peak_segment), (4500, 2))
+        # The lengths the window shows, parallel to the program: periods (waits included), gates, a block expanded.
+        self.assertEqual(compiled.durations, ({'duration_ns': 16, 'gates': []}, {'duration_ns': 24, 'gates': [24, 8]},
+                                              {'duration_ns': 32, 'items': [{'duration_ns': 8, 'gates': []},
+                                                                            {'duration_ns': 8, 'gates': [8]}]}))
 
     def test_outside_its_gates_a_tone_holds_its_idle_between_gates_and_in_the_last_segment(self):
         # The card plays a sequence once and holds its last segment (measured): the last one is every tone's idle.
@@ -330,6 +334,14 @@ class Compile(unittest.TestCase):
             '(clear it)',
             'AWG0 (DAC1) row 7: a block has no periods'])
         self.assertEqual(compiled.sequences, {})
+        # A length the draft does not settle is null: an unknown shape (and its period), a wait off the tick, a block
+        # with no periods; a period with a stray duration still lasts its longest shape.
+        self.assertEqual([row['duration_ns'] for row in compiled.durations], [24, None, None, None, None, 8, None])
+        self.assertEqual(compiled.durations[2]['gates'], [None])
+        self.assertEqual(compiled.durations[4]['gates'], [None])
+        unknown_inside = self.awg([Repeat(3, (W(8), P(Gate((0,), 'nothing', 1))))])
+        self.assertEqual(unknown_inside.durations[0]['duration_ns'], None)
+        self.assertEqual(unknown_inside.durations[0]['items'][0]['duration_ns'], 8)
 
     def test_every_segment_sum_is_checked_not_only_the_initial_one(self):
         tones = (Tone(0, 1, 10000), Tone(1, 2, 10000))
@@ -481,7 +493,7 @@ class Editor(unittest.TestCase):
         awg = state['awgs'][1]
         self.assertEqual(set(state['board']), {'location', 'card_id', 'bus', 'opened', 'clock_mode', 'clock_mhz', 'temperature_c'})
         self.assertEqual(state['catalog'], {'editor_kind': 'addressing', 'tick_ns': 4, 'files': state['catalog']['files']})
-        for key in ('awg', 'label', 'trigger_input', 'tones', 'program', 'compiled',
+        for key in ('awg', 'label', 'trigger_input', 'tones', 'program', 'durations', 'compiled',
                     'lanes', 'amplitude_limit', 'armed', 'started', 'safe'):
             self.assertIn(key, awg)
         for key in ('repeat', 'playing'):
