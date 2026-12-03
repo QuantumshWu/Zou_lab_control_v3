@@ -133,6 +133,10 @@ impl Step {
             let _scope = Scope;
             node_at(model, &rh, &kh, tm, Making { lift: !stops.is_empty(), probes: motion_model::Probing::NONE }).map_err(StepError::Failed)?
         };
+        // CHECK8 research (default off): the sparse frozen-point estimate on G's own step (a bystander).
+        if crate::check8::sparse_on() {
+            crate::check8::sparse_hook(&mid, model, ctx.trajectory, t0, tau, stops);
+        }
         work += mid.work().0;
         kt(1, &mut clk);
         let (n, slots) = (mid.dimension(), mid.beats().len());

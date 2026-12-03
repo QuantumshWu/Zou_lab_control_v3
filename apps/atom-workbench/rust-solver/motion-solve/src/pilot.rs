@@ -546,6 +546,9 @@ pub(crate) fn unseen_count() -> f64 {
     n
 }
 
+/// CHECK8 research: runs made before the pilot on its model, (τ's bits, run) (`ZLC_K8_SPA`; empty unless set).
+pub(crate) static PREMADE: std::sync::Mutex<Vec<(u64, (Trajectory, Outcome))>> = std::sync::Mutex::new(Vec::new());
+
 /// The pilot on the chosen model (spec §3). Owner: "步长 τ、c"; judgement "步长". Precondition: `choice` the
 /// selection's; `scouted` the scout's readings (and, with P = G -- `is_g`, `model` the bought G --, its trajectories
 /// that ran on this model, reused where they are at the same step). Guarantee: τ the least W among the clearly read levels; c per look. Work: the pairs' trajectories, counted.
@@ -575,6 +578,11 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, is_g: bool, ladder: &Ladder,
                 made.insert(((2.0 * scouted.tau).to_bits(), run.0.start.trajectory), (run.0.clone(), o.clone()));
             }
         }
+    }
+    // CHECK8 research (`ZLC_K8_SPA` in the measurement entry, default empty): runs made before on this model at a
+    // level's step, the same runs bit for bit as the level's own, taken as made.
+    for (tb, run) in PREMADE.lock().unwrap().drain(..) {
+        made.insert((tb, run.0.start.trajectory), run);
     }
     let assembly = Assembly { method: "先导中".into(), ..Assembly::default() };
     let accounting = Accounting { model, choice: Some(choice), settled: None };

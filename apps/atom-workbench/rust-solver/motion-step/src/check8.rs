@@ -603,10 +603,97 @@ pub(crate) fn reading(mid: &Node, model: &Model, traj: u64, t0: f64, tau: f64, p
         let f = ctx.f.point_node(r, kappa, t, Making { lift: false, probes: Probing::NONE })?;
         READ_PARTS[0].fetch_add(tf.elapsed().as_nanos() as u64, Ordering::Relaxed);
         let ts = std::time::Instant::now();
+        let six = K6.load(Ordering::Relaxed);
+        let kmax: usize = if six { 6 } else { 4 };
+        let Ric { lams, xs, nq, seg, sge, dq } = riccati(&f, &ctx.f, kappa, hm, n, kmax)?;
+        READ_PARTS[1].fetch_add(ts.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let tp = std::time::Instant::now();
+        // Propagate the four.
+        let mut next: [Vec<C64>; 4] = std::array::from_fn(|_| Vec::new());
+        next[0] = propagate(&lam_g, tau, &c.rho[0])?;
+        for m in 0..3 {
+            next[m + 1] = propagate(&lams[m], tau, &c.rho[m + 1])?;
+        }
+        // Populations at the step's end where it reads.
+        let mut pops = [[0.0f64; 32]; 4];
+        if !stops.is_empty() {
+            // G: ground diagonal and the lift's M ρ M†, normalized.
+            pops[0] = pops_g(mid, model, &next[0]);
+            for (mi_, kk) in [2usize, 4, if six { 6 } else { 4 }].iter().enumerate() {
+                let rp = D { r: n, c: n, v: next[mi_ + 1].clone() };
+                let mut xsum = D::zeros(dq, n2);
+                for k in 1..=*kk {
+                    xsum = xsum.add(&xs[k]);
+                }
+                let img = xsum.mul(&D { r: n2, c: 1, v: rp.v.clone() });
+                let mut p = [0.0f64; 32];
+                for i in 0..n {
+                    p[i] = rp.v[i * n + i].re;
+                }
+                for e in 0..nq {
+                    p[n + e] = img.v[seg + sge + e * nq + e].re;
+                }
+                let tot: f64 = p.iter().sum();
+                for x in p.iter_mut() {
+                    *x /= tot;
+                }
+                pops[mi_ + 1] = p;
+            }
+        }
+        READ_PARTS[2].fetch_add(tp.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        c.pending = Some((t0 + tau, next, stops.to_vec(), pops));
+        Ok(())
+    })?;
+    READ_CALLS.fetch_add(1, Ordering::Relaxed);
+    READ_NS.fetch_add(clock.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    Ok(())
+}
+
+/// G's physical populations on a ground density matrix ρ (n², row-major): the ground diagonal and, through the node's
+/// lift, M ρ M† on the fold plan's Q states, normalized by their sum.
+fn pops_g(mid: &Node, model: &Model, rho: &[C64]) -> [f64; 32] {
+    let n = mid.dimension();
+    let rg = D { r: n, c: n, v: rho.to_vec() };
+    let mut p = [0.0f64; 32];
+    for i in 0..n {
+        p[i] = rg.v[i * n + i].re;
+    }
+    if let Some((lift, _)) = mid.lift() {
+        let q = lift.len() / n;
+        let mm = D { r: q, c: n, v: lift.to_vec() };
+        let ex = mm.mul(&rg).mul(&mm.adj());
+        let qs = &model.fold_plan().q;
+        for (k, &s) in qs.iter().enumerate().take(q) {
+            p[s] = ex.v[k * q + k].re;
+        }
+    }
+    let tot: f64 = p.iter().sum();
+    for x in p.iter_mut() {
+        *x /= tot;
+    }
+    p
+}
+
+/// The drive series of F's Liouvillian on the ground block (the reading's, §3.1–§3.2): the Riccati graph's X_k
+/// (k = 1..kmax, dq × n² each; Q's flat layout eg (nq×n) | ge (n×nq) | ee (nq×nq)) and Λ to orders 2, 4 (and 6),
+/// F's node with the Doppler frame −(ħ/m)(K_s·κ + |K_s|²/2) on its diagonal.
+struct Ric {
+    lams: Vec<D>,
+    xs: Vec<D>,
+    nq: usize,
+    seg: usize,
+    sge: usize,
+    dq: usize,
+}
+
+fn riccati(f: &Node, fm: &Model, kappa: motion_core::Vec3, hm: f64, n: usize, kmax: usize) -> Result<Ric, String> {
+    let wv = |k: &motion_core::Vec3| hm * (k[0] * kappa[0] + k[1] * kappa[1] + k[2] * kappa[2] + 0.5 * (k[0] * k[0] + k[1] * k[1] + k[2] * k[2]));
+    let n2 = n * n;
+    {
         let nf = f.dimension();
         let nq = nf - n;
         let mut a = D { r: nf, c: nf, v: f.generator(0).to_vec() };
-        for (s, k) in ctx.f.state_waves().iter().enumerate() {
+        for (s, k) in fm.state_waves().iter().enumerate() {
             a.v[s * nf + s] = a.v[s * nf + s] - C64::real(wv(k));
         }
         let hk = D::block(&a.v, nf, 0..n, 0..n);
@@ -758,8 +845,6 @@ pub(crate) fn reading(mid: &Node, model: &Model, traj: u64, t0: f64, tau: f64, p
             set_column(&mut c1m, ab, &col);
         }
         // `ZLC_K8_K6`: the series to order 6 too (the fourth model O6: the reading's own truncation, two passes).
-        let six = K6.load(Ordering::Relaxed);
-        let kmax: usize = if six { 6 } else { 4 };
         let mut xs: Vec<D> = vec![D::zeros(0, 0), syl(&c1m)];
         let mut pr: Vec<D> = vec![D::zeros(0, 0), to_p(&xs[1], true, false)];
         let mut pb: Vec<D> = vec![D::zeros(0, 0), to_p(&xs[1], false, true)];
@@ -788,66 +873,656 @@ pub(crate) fn reading(mid: &Node, model: &Model, traj: u64, t0: f64, tau: f64, p
                 lams.push(lam.clone());
             }
         }
-        if !six {
+        if kmax < 6 {
             lams.push(lams[1].clone());
         }
-        READ_PARTS[1].fetch_add(ts.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        let tp = std::time::Instant::now();
-        // Propagate the four.
-        let mut next: [Vec<C64>; 4] = std::array::from_fn(|_| Vec::new());
-        next[0] = propagate(&lam_g, tau, &c.rho[0])?;
-        for m in 0..3 {
-            next[m + 1] = propagate(&lams[m], tau, &c.rho[m + 1])?;
+        Ok(Ric { lams, xs, nq, seg, sge, dq })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The sparse frozen-point estimate (CHECK_8state_model_error.md §5; `SP_ON`, default off: off, nothing here runs).
+// At a point (r, κ, t) of G's own trajectory: G's frozen steady state g (its node's ground Liouvillian, the secular
+// one as the reading's, its null vector by one LU with the (0,0) row replaced by the trace) and the steady state one
+// order beyond it, p: the 32-state node's zero-frequency drive series in operator form (Q = eg | ge | ee blocks;
+// q₁ = −A⁻¹C₁p, q_{k+1} = −A⁻¹E₁q_k, S_m p = D p + R₀Σ_{k≤m}q_k + B₁Σ_{k<m}q_k = 0, A⁻¹ by the eigen-decompositions
+// of the 24 × 24 and 8 × 8 blocks), solved for p by GMRES on the trace-zero space preconditioned by G's own LU;
+// or (`SP_ORDER` 0) the reading's Riccati O4 (null vector of Λ≤4, the 960-dim series). The point's population
+// difference N₄(p) − N_G(g) (each normalized by its physical trace) is the first estimate (甲) at an output; the
+// second (乙) carries δρ along the trajectory over a lattice of points (spacing h·2^l per level l), each interval
+// with its own point's generator: δρ ← d + e^{Λ_G Δ}(δρ − d), d = p − g, from δρ = 0 at the start (the exact
+// solution of dδρ/dt = Λ_G δρ − Λ_G d for a piecewise-constant generator and source), read at an output as
+// N₄(g + δρ) − N_G(g) on the latest point.
+
+pub static SP_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The finest lattice's spacing h (µs, f64 bits); 0: no lattice (甲 alone).
+pub static SP_H: AtomicU64 = AtomicU64::new(0);
+pub static SP_LEVELS: AtomicU8 = AtomicU8::new(1);
+/// The zero-frequency series' order m (2, 4, 6); 0: the Riccati O4 (the reading's).
+pub static SP_ORDER: AtomicU8 = AtomicU8::new(4);
+/// 甲 at every output.
+pub static SP_JIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// 乙's carry by the exponential's action on the one vector (`expmv`) instead of Λ_G's eigen-decomposition.
+pub static SP_EXPMV: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub struct SpRec {
+    pub traj: u64,
+    pub t: f64,
+    /// 0: 甲; 1 + l: 乙 on level l.
+    pub kind: u8,
+    pub dn: [f64; 32],
+}
+pub static SP_RECS: Mutex<Vec<SpRec>> = Mutex::new(Vec::new());
+/// The times the estimate reads at (the run's outputs); empty: every stop the step is given.
+pub static SP_AT: std::sync::RwLock<Vec<f64>> = std::sync::RwLock::new(Vec::new());
+/// Thread time (ns) of a point's parts: G's node, F's node, F's blocks (jumps, eigen-decompositions), G's Liouvillian
+/// and LU, the steady state, the eigen-decomposition of Λ_G (乙), the outputs' readings and carries.
+pub static SP_PARTS: [AtomicU64; 7] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+/// Points made for 甲 and for 乙.
+pub static SP_POINTS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+/// S_m applications (GMRES), and the steady states solved.
+pub static SP_OPS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+pub static SP_FAILS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn sparse_on() -> bool {
+    SP_ON.load(Ordering::Relaxed) && CTX.get().is_some()
+}
+
+type Q3 = (D, D, D);
+
+fn is_zero(d: &D) -> bool {
+    d.v.iter().all(|z| *z == C64::ZERO)
+}
+
+/// A node's jump components, sparse: per component its nonzero (row, column, value).
+fn sparse_comps(node: &Node) -> Vec<Vec<(usize, usize, C64)>> {
+    let mut out = Vec::new();
+    for ci in 0..node.classes().len() {
+        for k in 0..node.classes()[ci].components.len() {
+            let (lay, vals, _) = node.component(ci, k);
+            out.push(lay.entries.iter().zip(vals).filter(|(_, v)| **v != C64::ZERO).map(|(&(b, a), v)| (b as usize, a as usize, *v)).collect());
         }
-        // Populations at the step's end where it reads.
-        let mut pops = [[0.0f64; 32]; 4];
-        if !stops.is_empty() {
-            // G: ground diagonal and the lift's M ρ M†, normalized.
-            let rg = D { r: n, c: n, v: next[0].clone() };
-            let mut p = [0.0f64; 32];
-            for i in 0..n {
-                p[i] = rg.v[i * n + i].re;
+    }
+    out
+}
+
+/// The Liouvillian (row-major vec, n² × n²) of Ĝ and sparse channels: −i(Ĝρ − ρĜ†) + Σ LρL† (`liou`'s, sparse).
+fn liou_sparse(g: &D, comps: &[Vec<(usize, usize, C64)>]) -> D {
+    let mut l = liou(g, &[]);
+    let n = g.r;
+    let nn = n * n;
+    for c in comps {
+        for &(i, k, x) in c {
+            for &(j, m, y) in c {
+                let at = (i * n + j) * nn + k * n + m;
+                l.v[at] = l.v[at] + x * y.conj();
             }
-            if let Some((lift, _)) = mid.lift() {
-                let q = lift.len() / n;
-                let mm = D { r: q, c: n, v: lift.to_vec() };
-                let ex = mm.mul(&rg).mul(&mm.adj());
-                let qs = &model.fold_plan().q;
-                for (k, &s) in qs.iter().enumerate().take(q) {
-                    p[s] = ex.v[k * q + k].re;
+        }
+    }
+    l
+}
+
+/// F's node in operator form (module part head), the series in the eigenbases: Q's states in G_Q's right
+/// eigenvectors U (G_Q = U a U⁻¹), K's in H_K's Z (H_K = Z h Z⁻¹); a Q-block x = U x̃ Z† (eg), Z x̃ U† (ge),
+/// U x̃ U† (ee), p = Z p̃ Z†; there A⁻¹ divides elementwise by −i(a_i − h̄_j), −i(h_i − ā_j), −i(a_i − ā_j), the drive is
+/// Ṽ = U⁻¹VZ, W̃ = Z⁻¹WU; the jumps (R₀, and D's) act in the plain basis.
+struct Zop {
+    n: usize,
+    nq: usize,
+    hk: D,
+    hka: D,
+    vt: D,
+    vta: D,
+    wt: D,
+    wta: D,
+    a: Vec<C64>,
+    u: D,
+    ua: D,
+    h: Vec<C64>,
+    z: D,
+    za: D,
+    zi: D,
+    zia: D,
+    /// Σ_c L_c ⊗ L_c* from P (n² × n²) and from Q (n² × dq, Q flat eg | ge | ee), the plain basis, sparse
+    /// (row, column, value).
+    jkk: Vec<(u32, u32, C64)>,
+    jq: Vec<(u32, u32, C64)>,
+    dq: usize,
+}
+
+/// A dense matrix's nonzero elements (row, column, value).
+fn nonzeros(m: &D) -> Vec<(u32, u32, C64)> {
+    let mut out = Vec::new();
+    for i in 0..m.r {
+        for j in 0..m.c {
+            let x = m.v[i * m.c + j];
+            if x != C64::ZERO {
+                out.push((i as u32, j as u32, x));
+            }
+        }
+    }
+    out
+}
+
+impl Zop {
+    fn new(f: &Node, fm: &Model, kappa: motion_core::Vec3, hm: f64, n: usize) -> Result<Zop, String> {
+        let nf = f.dimension();
+        let nq = nf - n;
+        let wv = |k: &motion_core::Vec3| hm * (k[0] * kappa[0] + k[1] * kappa[1] + k[2] * kappa[2] + 0.5 * (k[0] * k[0] + k[1] * k[1] + k[2] * k[2]));
+        let mut a = D { r: nf, c: nf, v: f.generator(0).to_vec() };
+        for (s, k) in fm.state_waves().iter().enumerate() {
+            a.v[s * nf + s] = a.v[s * nf + s] - C64::real(wv(k));
+        }
+        let hk = D::block(&a.v, nf, 0..n, 0..n);
+        let w = D::block(&a.v, nf, 0..n, n..nf);
+        let v = D::block(&a.v, nf, n..nf, 0..n);
+        let gq = D::block(&a.v, nf, n..nf, n..nf);
+        let (seg, sge, see) = (nq * n, n * nq, nq * nq);
+        let dq = seg + sge + see;
+        let n2 = n * n;
+        let mut jkk = D::zeros(n2, n2);
+        let mut jq = D::zeros(n2, dq);
+        for nz in sparse_comps(f) {
+            for &(ra, ci, x) in &nz {
+                if ra >= n {
+                    return Err("check8 sparse: a channel lands outside the ground block".into());
+                }
+                for &(rb, cj, y) in &nz {
+                    let val = x * y.conj();
+                    let row = ra * n + rb;
+                    let (m, at) = match (ci < n, cj < n) {
+                        (true, true) => (&mut jkk, row * n2 + ci * n + cj),
+                        (false, true) => (&mut jq, row * dq + (ci - n) * n + cj),
+                        (true, false) => (&mut jq, row * dq + seg + ci * nq + (cj - n)),
+                        (false, false) => (&mut jq, row * dq + seg + sge + (ci - n) * nq + (cj - n)),
+                    };
+                    m.v[at] = m.v[at] + val;
                 }
             }
-            let tot: f64 = p.iter().sum();
-            for x in p.iter_mut() {
-                *x /= tot;
+        }
+        let egq = eig_no_kappa(&gq.mat()).map_err(|e| format!("check8 eig {e:?}"))?.0;
+        let ehk = eig_no_kappa(&hk.mat()).map_err(|e| format!("check8 eig {e:?}"))?.0;
+        let (u, ui) = (D::of(&egq.right), D::of(&egq.left));
+        let (z, zi) = (D::of(&ehk.right), D::of(&ehk.left));
+        let vt = ui.mul(&v).mul(&z);
+        let wt = zi.mul(&w).mul(&u);
+        Ok(Zop { n, nq, hka: hk.adj(), hk, vta: vt.adj(), vt, wta: wt.adj(), wt, a: egq.values, ua: u.adj(), u, h: ehk.values, za: z.adj(), zia: zi.adj(), z, zi, jkk: nonzeros(&jkk), jq: nonzeros(&jq), dq })
+    }
+    /// A⁻¹ on Q̃ (elementwise).
+    fn ainv(&self, q: &Q3) -> Q3 {
+        let pi = C64::new(0.0, 1.0);
+        let div = |y: &D, l: &[C64], r: &[C64]| -> D {
+            if is_zero(y) {
+                return D::zeros(y.r, y.c);
             }
-            pops[0] = p;
-            for (mi_, kk) in [2usize, 4, if six { 6 } else { 4 }].iter().enumerate() {
-                let rp = D { r: n, c: n, v: next[mi_ + 1].clone() };
-                let mut xsum = D::zeros(dq, n2);
-                for k in 1..=*kk {
-                    xsum = xsum.add(&xs[k]);
+            let mut x = y.clone();
+            for i in 0..y.r {
+                for j in 0..y.c {
+                    x.v[i * y.c + j] = pi * y.v[i * y.c + j] / (l[i] - r[j].conj());
                 }
-                let img = xsum.mul(&D { r: n2, c: 1, v: rp.v.clone() });
-                let mut p = [0.0f64; 32];
+            }
+            x
+        };
+        (div(&q.0, &self.a, &self.h), div(&q.1, &self.h, &self.a), div(&q.2, &self.a, &self.a))
+    }
+    fn c1(&self, pt: &D) -> Q3 {
+        let (mi, pi) = (C64::new(0.0, -1.0), C64::new(0.0, 1.0));
+        (self.vt.mul(pt).scale(mi), pt.mul(&self.vta).scale(pi), D::zeros(self.nq, self.nq))
+    }
+    fn e1(&self, q: &Q3) -> Q3 {
+        let (mi, pi) = (C64::new(0.0, -1.0), C64::new(0.0, 1.0));
+        let (eg, ge, ee) = q;
+        let (n, nq) = (self.n, self.nq);
+        let (a, b) = if is_zero(ee) { (D::zeros(nq, n), D::zeros(n, nq)) } else { (ee.mul(&self.wta).scale(pi), self.wt.mul(ee).scale(mi)) };
+        let c = if is_zero(eg) && is_zero(ge) { D::zeros(nq, nq) } else { self.vt.mul(ge).sub(&eg.mul(&self.vta)).scale(mi) };
+        (a, b, c)
+    }
+    /// B₁ on Q̃, back in the plain basis.
+    fn b1(&self, q: &Q3) -> D {
+        let mi = C64::new(0.0, -1.0);
+        let t = self.wt.mul(&q.0).sub(&q.1.mul(&self.wta)).scale(mi);
+        self.z.mul(&t).mul(&self.za)
+    }
+    /// The jumps on p (plain) and on Q̃ (taken back to the plain basis).
+    fn jump(&self, p: &D, q: &Q3) -> D {
+        let n2 = self.n * self.n;
+        let mut flat = Vec::with_capacity(self.dq);
+        let (eg, ge, ee) = q;
+        flat.extend_from_slice(&if is_zero(eg) { D::zeros(self.nq, self.n) } else { self.u.mul(eg).mul(&self.za) }.v);
+        flat.extend_from_slice(&if is_zero(ge) { D::zeros(self.n, self.nq) } else { self.z.mul(ge).mul(&self.ua) }.v);
+        flat.extend_from_slice(&if is_zero(ee) { D::zeros(self.nq, self.nq) } else { self.u.mul(ee).mul(&self.ua) }.v);
+        let mut out = vec![C64::ZERO; n2];
+        for &(i, j, x) in &self.jkk {
+            out[i as usize] = out[i as usize] + x * p.v[j as usize];
+        }
+        for &(i, j, x) in &self.jq {
+            out[i as usize] = out[i as usize] + x * flat[j as usize];
+        }
+        D { r: self.n, c: self.n, v: out }
+    }
+    /// q̃_1..q̃_m on p (plain).
+    fn series(&self, p: &D, m: usize) -> Vec<Q3> {
+        let pt = self.zi.mul(p).mul(&self.zia);
+        let neg = |q: Q3| -> Q3 { (q.0.scale(C64::real(-1.0)), q.1.scale(C64::real(-1.0)), q.2.scale(C64::real(-1.0))) };
+        let mut qs = vec![neg(self.ainv(&self.c1(&pt)))];
+        for _ in 2..=m {
+            let next = neg(self.ainv(&self.e1(qs.last().unwrap())));
+            qs.push(next);
+        }
+        qs
+    }
+    /// S_m p.
+    fn s(&self, p: &D, m: usize) -> D {
+        let mi = C64::new(0.0, -1.0);
+        let qs = self.series(p, m);
+        let add3 = |a: &Q3, b: &Q3| -> Q3 { (a.0.add(&b.0), a.1.add(&b.1), a.2.add(&b.2)) };
+        let zero = (D::zeros(self.nq, self.n), D::zeros(self.n, self.nq), D::zeros(self.nq, self.nq));
+        let (mut all, mut below) = (zero.clone(), zero);
+        for (k, q) in qs.iter().enumerate() {
+            // q is order k + 1
+            all = add3(&all, q);
+            if k + 1 < m {
+                below = add3(&below, q);
+            }
+        }
+        let mut out = self.hk.mul(p).sub(&p.mul(&self.hka)).scale(mi);
+        out = out.add(&self.jump(p, &all));
+        if !(is_zero(&below.0) && is_zero(&below.1)) {
+            out = out.add(&self.b1(&below));
+        }
+        out
+    }
+    /// The physical populations of p with its excited block Σ_{k≤m} q_k, normalized.
+    fn pops(&self, p: &D, m: usize) -> [f64; 32] {
+        let qs = self.series(p, m);
+        let mut out = [0.0f64; 32];
+        for i in 0..self.n {
+            out[i] = p.v[i * self.n + i].re;
+        }
+        let mut ee = D::zeros(self.nq, self.nq);
+        for q in &qs {
+            if !is_zero(&q.2) {
+                ee = ee.add(&q.2);
+            }
+        }
+        // diag(U ẽ U†)
+        let ue = self.u.mul(&ee);
+        for e in 0..self.nq {
+            let mut acc = C64::ZERO;
+            for j in 0..self.nq {
+                acc = acc + ue.v[e * self.nq + j] * self.ua.v[j * self.nq + e];
+            }
+            out[self.n + e] = acc.re;
+        }
+        let tot: f64 = out.iter().sum();
+        for x in out.iter_mut() {
+            *x /= tot;
+        }
+        out
+    }
+}
+
+/// GMRES for op(x) = b (left-preconditioned operator given), Arnoldi with modified Gram–Schmidt, complex Givens
+/// rotations; stops when the residual is within `tol`·‖b‖ or at the dimension. Returns x, the operator calls, the
+/// relative residual.
+fn gmres(op: &mut dyn FnMut(&[C64]) -> Vec<C64>, b: &[C64], tol: f64) -> (Vec<C64>, usize, f64) {
+    let nd = b.len();
+    let norm = |x: &[C64]| x.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
+    let beta = norm(b);
+    if beta == 0.0 {
+        return (vec![C64::ZERO; nd], 0, 0.0);
+    }
+    let mut vs: Vec<Vec<C64>> = vec![b.iter().map(|z| z.scale(1.0 / beta)).collect()];
+    let mut hcols: Vec<Vec<C64>> = Vec::new();
+    let (mut cs, mut sn): (Vec<f64>, Vec<C64>) = (Vec::new(), Vec::new());
+    let mut g = vec![C64::real(beta)];
+    let mut calls = 0;
+    let mut res = 1.0;
+    for j in 0..nd {
+        let mut w = op(&vs[j]);
+        calls += 1;
+        let mut hcol = vec![C64::ZERO; j + 2];
+        for i in 0..=j {
+            let hij = vs[i].iter().zip(&w).fold(C64::ZERO, |acc, (a, b)| acc + a.conj() * *b);
+            hcol[i] = hij;
+            for (wk, vk) in w.iter_mut().zip(&vs[i]) {
+                *wk = *wk - hij * *vk;
+            }
+        }
+        let hn = norm(&w);
+        hcol[j + 1] = C64::real(hn);
+        for i in 0..j {
+            let (x, y) = (hcol[i], hcol[i + 1]);
+            hcol[i] = x.scale(cs[i]) + sn[i] * y;
+            hcol[i + 1] = -(sn[i].conj() * x) + y.scale(cs[i]);
+        }
+        let (x, y) = (hcol[j], hcol[j + 1]);
+        let rr = (x.norm_sqr() + y.norm_sqr()).sqrt();
+        let (c, s) = if x.abs() == 0.0 { (0.0, C64::ONE) } else { (x.abs() / rr, (x / C64::real(x.abs())) * y.conj() / C64::real(rr)) };
+        cs.push(c);
+        sn.push(s);
+        hcol[j] = x.scale(c) + s * y;
+        hcol[j + 1] = C64::ZERO;
+        let gj = g[j];
+        g[j] = gj.scale(c);
+        g.push(-(s.conj() * gj));
+        hcols.push(hcol);
+        res = g[j + 1].abs() / beta;
+        if res <= tol || hn == 0.0 || j + 1 == nd {
+            // back substitution on the triangle
+            let k = j + 1;
+            let mut y = vec![C64::ZERO; k];
+            for i in (0..k).rev() {
+                let mut acc = g[i];
+                for l in i + 1..k {
+                    acc = acc - hcols[l][i] * y[l];
+                }
+                y[i] = acc / hcols[i][i];
+            }
+            let mut x = vec![C64::ZERO; nd];
+            for (l, yl) in y.iter().enumerate() {
+                for (xk, vk) in x.iter_mut().zip(&vs[l]) {
+                    *xk = *xk + *yl * *vk;
+                }
+            }
+            return (x, calls, res);
+        }
+        vs.push(w.iter().map(|z| z.scale(1.0 / hn)).collect());
+    }
+    (vec![C64::ZERO; nd], calls, res)
+}
+
+enum POrder {
+    /// The zero-frequency series of order m.
+    Z(Box<Zop>, usize),
+    /// The Riccati X≤4 (dq × n²) with nq and the ee offset.
+    R(D, usize, usize),
+}
+
+struct Point {
+    g: Vec<C64>,
+    d: Vec<C64>,
+    ng: [f64; 32],
+    n4: [f64; 32],
+    order: POrder,
+    /// Λ_G's eigen-decomposition (values, right, left), for 乙.
+    eig: Option<(Vec<C64>, D, D)>,
+    /// Λ_G itself, for 乙 by `expmv` (`SP_EXPMV`).
+    lam: Option<motion_core::Mat>,
+}
+
+impl Point {
+    fn pops(&self, x: &[C64]) -> [f64; 32] {
+        let n = 8usize;
+        let p = D { r: n, c: n, v: x.to_vec() };
+        match &self.order {
+            POrder::Z(z, m) => z.pops(&p, *m),
+            POrder::R(xs, nq, off) => {
+                let img = xs.mul(&D { r: n * n, c: 1, v: x.to_vec() });
+                let mut out = [0.0f64; 32];
                 for i in 0..n {
-                    p[i] = rp.v[i * n + i].re;
+                    out[i] = p.v[i * n + i].re;
                 }
-                for e in 0..nq {
-                    p[n + e] = img.v[seg + sge + e * nq + e].re;
+                for e in 0..*nq {
+                    out[n + e] = img.v[off + e * nq + e].re;
                 }
-                let tot: f64 = p.iter().sum();
-                for x in p.iter_mut() {
-                    *x /= tot;
+                let tot: f64 = out.iter().sum();
+                for v in out.iter_mut() {
+                    *v /= tot;
                 }
-                pops[mi_ + 1] = p;
+                out
             }
         }
-        READ_PARTS[2].fetch_add(tp.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        c.pending = Some((t0 + tau, next, stops.to_vec(), pops));
+    }
+    /// δρ carried from `at` by Δ = dt on this point's generator: d + e^{Λ_G Δ}(δρ − d).
+    fn carry(&self, delta: &[C64], dt: f64) -> Vec<C64> {
+        if let Some(lam) = &self.lam {
+            let x: Vec<C64> = delta.iter().zip(&self.d).map(|(a, b)| *a - *b).collect();
+            let (y, _) = motion_core::expmv(lam, dt, &x);
+            return y.iter().zip(&self.d).map(|(a, b)| *a + *b).collect();
+        }
+        let (vals, right, left) = self.eig.as_ref().expect("the point's decomposition");
+        let x = D { r: delta.len(), c: 1, v: delta.iter().zip(&self.d).map(|(a, b)| *a - *b).collect() };
+        let mut y = left.mul(&x);
+        for (k, l) in vals.iter().enumerate() {
+            y.v[k] = y.v[k] * (*l * C64::real(dt)).exp();
+        }
+        let z = right.mul(&y);
+        z.v.iter().zip(&self.d).map(|(a, b)| *a + *b).collect()
+    }
+}
+
+/// The point at G's middle node's (r, κ, t) (module part head).
+fn point(mid: &Node, model: &Model, want_eig: bool) -> Result<Point, String> {
+    let ctx = CTX.get().expect("check8 installed");
+    let n = mid.dimension();
+    if n != motion_atom::GROUND {
+        return Err("check8 sparse: G of 8 states only".into());
+    }
+    let n2 = n * n;
+    let (r, kappa, t) = (mid.r, mid.kappa, mid.t);
+    let hm = ctx.hm;
+    let wv = |k: &motion_core::Vec3| hm * (k[0] * kappa[0] + k[1] * kappa[1] + k[2] * kappa[2] + 0.5 * (k[0] * k[0] + k[1] * k[1] + k[2] * k[2]));
+    let part = |i: usize, c: std::time::Instant| SP_PARTS[i].fetch_add(c.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    let c = std::time::Instant::now();
+    let gnode = model.point_node(r, kappa, t, Making { lift: true, probes: Probing::NONE })?;
+    part(0, c);
+    let c = std::time::Instant::now();
+    let f = ctx.f.point_node(r, kappa, t, Making { lift: false, probes: Probing::NONE })?;
+    part(1, c);
+    // G's Liouvillian, its LU with the trace row, its steady state.
+    let c = std::time::Instant::now();
+    let mut gg = D { r: n, c: n, v: gnode.generator(0).to_vec() };
+    for (s, k) in model.state_waves().iter().enumerate() {
+        gg.v[s * n + s] = gg.v[s * n + s] - C64::real(wv(k));
+    }
+    let lam_g = liou_sparse(&gg, &sparse_comps(&gnode));
+    let mut mt = lam_g.clone();
+    for j in 0..n2 {
+        mt.v[j] = C64::ZERO;
+    }
+    for i in 0..n {
+        mt.v[i * n + i] = C64::ONE;
+    }
+    let (lu, _) = motion_core::Lu::factor(&mt.mat()).map_err(|e| format!("check8 sparse: G's Liouvillian singular {e:?}"))?;
+    let mut e0 = motion_core::Mat::zeros(n2, 1);
+    e0.data[0] = C64::ONE;
+    let g: Vec<C64> = lu.solve(&e0).0.data;
+    let ng = pops_g(&gnode, model, &g);
+    part(3, c);
+    let m = SP_ORDER.load(Ordering::Relaxed) as usize;
+    let (p, order): (Vec<C64>, POrder) = if m > 0 {
+        let c = std::time::Instant::now();
+        let z = Zop::new(&f, &ctx.f, kappa, hm, n)?;
+        part(2, c);
+        let c = std::time::Instant::now();
+        let prec = |r: &D| -> Vec<C64> {
+            let mut rr = motion_core::Mat { rows: n2, cols: 1, data: r.v.clone() };
+            rr.data[0] = C64::ZERO;
+            lu.solve(&rr).0.data
+        };
+        let gd = D { r: n, c: n, v: g.clone() };
+        let b: Vec<C64> = prec(&z.s(&gd, m).scale(C64::real(-1.0)));
+        let mut op = |x: &[C64]| -> Vec<C64> { prec(&z.s(&D { r: n, c: n, v: x.to_vec() }, m)) };
+        let (x, calls, res) = gmres(&mut op, &b, 1e-12);
+        SP_OPS[0].fetch_add(calls as u64 + 1, Ordering::Relaxed);
+        SP_OPS[1].fetch_add(1, Ordering::Relaxed);
+        if !(res <= 1e-9) {
+            return Err(format!("check8 sparse: GMRES residual {res:e} after {calls} calls"));
+        }
+        let p: Vec<C64> = g.iter().zip(&x).map(|(a, b)| *a + *b).collect();
+        part(4, c);
+        (p, POrder::Z(Box::new(z), m))
+    } else {
+        let c = std::time::Instant::now();
+        let ric = riccati(&f, &ctx.f, kappa, hm, n, 4)?;
+        part(2, c);
+        let c = std::time::Instant::now();
+        let (e, _) = eig_no_kappa(&ric.lams[1].mat()).map_err(|e| format!("check8 eig {e:?}"))?;
+        let k = (0..e.values.len()).min_by(|&a, &b| e.values[a].abs().total_cmp(&e.values[b].abs())).unwrap();
+        let mut p: Vec<C64> = (0..n2).map(|i| e.right.data[i * n2 + k]).collect();
+        let tr = (0..n).fold(C64::ZERO, |acc, i| acc + p[i * n + i]);
+        for x in p.iter_mut() {
+            *x = *x / tr;
+        }
+        let mut xsum = D::zeros(ric.dq, n2);
+        for kk in 1..=4 {
+            xsum = xsum.add(&ric.xs[kk]);
+        }
+        part(4, c);
+        (p, POrder::R(xsum, ric.nq, ric.seg + ric.sge))
+    };
+    let d: Vec<C64> = p.iter().zip(&g).map(|(a, b)| *a - *b).collect();
+    let mut pt = Point { g, d, ng, n4: [0.0; 32], order, eig: None, lam: None };
+    pt.n4 = pt.pops(&p);
+    if want_eig && SP_EXPMV.load(Ordering::Relaxed) {
+        pt.lam = Some(lam_g.mat());
+    } else if want_eig {
+        let c = std::time::Instant::now();
+        let (e, _) = eig_no_kappa(&lam_g.mat()).map_err(|e| format!("check8 eig {e:?}"))?;
+        pt.eig = Some((e.values, D::of(&e.right), D::of(&e.left)));
+        part(5, c);
+    }
+    Ok(pt)
+}
+
+#[derive(Clone)]
+struct Level {
+    delta: Vec<C64>,
+    at: f64,
+    pt: Option<std::rc::Rc<Point>>,
+}
+struct SpTraj {
+    next_j: u64,
+    levels: Vec<Level>,
+    /// The step's end, committed when the next step starts there: (t0, t_end, next_j, levels, records).
+    pending: Option<(f64, f64, u64, Vec<Level>, Vec<SpRec>)>,
+}
+thread_local! {
+    static SP_CARRY: RefCell<std::collections::HashMap<u64, SpTraj>> = RefCell::new(std::collections::HashMap::new());
+}
+
+/// Every thread's pending steps committed and the carries dropped (a run's end).
+pub fn sparse_flush() {
+    SP_CARRY.with(|c| {
+        let mut map = c.borrow_mut();
+        let mut out = SP_RECS.lock().unwrap();
+        for (_, tr) in map.drain() {
+            if let Some((_, _, _, _, recs)) = tr.pending {
+                out.extend(recs);
+            }
+        }
+    });
+}
+
+/// The step's sparse part (module part head). Precondition: `sparse_on()`, G's middle node, `stops` in (t0, t0 + τ].
+pub(crate) fn sparse(mid: &Node, model: &Model, traj: u64, t0: f64, tau: f64, stops: &[f64]) -> Result<(), String> {
+    let h = f64::from_bits(SP_H.load(Ordering::Relaxed));
+    let nl = SP_LEVELS.load(Ordering::Relaxed).max(1) as usize;
+    let jia = SP_JIA.load(Ordering::Relaxed);
+    let n2 = mid.dimension() * mid.dimension();
+    let same = |a: f64, b: f64| (a - b).abs() <= 1e-9 * (1.0 + a.abs());
+    SP_CARRY.with(|cell| -> Result<(), String> {
+        let mut map = cell.borrow_mut();
+        let tr = map.entry(traj).or_insert_with(|| SpTraj { next_j: 0, levels: vec![Level { delta: vec![C64::ZERO; n2], at: 0.0, pt: None }; nl], pending: None });
+        if let Some((p0, pend, j, lv, recs)) = tr.pending.take() {
+            if same(pend, t0) {
+                tr.next_j = j;
+                tr.levels = lv;
+                SP_RECS.lock().unwrap().extend(recs);
+            } else if !same(p0, t0) {
+                return Err(format!("check8 sparse: a step at {t0} after one at {p0}..{pend}"));
+            }
+        }
+        let mut levels = tr.levels.clone();
+        let mut next_j = tr.next_j;
+        let mut recs = Vec::new();
+        // The events in time order: lattice points a_j = j·h in [t0, t0 + τ), outputs in (t0, t0 + τ].
+        // h < 0: 乙's points are the run's own outputs (and the trajectory's first step's start), no lattice of its own.
+        let mut events: Vec<(f64, Option<u64>)> = Vec::new();
+        if h < 0.0 && levels[0].pt.is_none() {
+            events.push((t0, Some(0)));
+        }
+        if h > 0.0 {
+            while (next_j as f64) * h < t0 - 1e-9 * (1.0 + t0) {
+                next_j += 1;
+            }
+            while (next_j as f64) * h < t0 + tau - 1e-9 * (1.0 + t0) {
+                events.push((next_j as f64 * h, Some(next_j)));
+                next_j += 1;
+            }
+        }
+        let at = SP_AT.read().unwrap();
+        for &s in stops.iter().filter(|&&s| at.is_empty() || at.iter().any(|&a| (a - s).abs() < 1e-6)) {
+            events.push((s, None));
+            if h < 0.0 {
+                events.push((s, Some(0)));
+            }
+        }
+        events.sort_by(|a, b| a.0.total_cmp(&b.0).then((a.1.is_none()).cmp(&b.1.is_none())));
+        let mut here: Option<std::rc::Rc<Point>> = None;
+        let mut get = |which: usize| -> Result<std::rc::Rc<Point>, String> {
+            if here.is_none() {
+                here = Some(std::rc::Rc::new(point(mid, model, h != 0.0)?));
+                SP_POINTS[which].fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(here.clone().unwrap())
+        };
+        for (s, lattice) in events {
+            // the point made first (its own parts' clocks), then this event's carries and readings
+            let pt_here = match lattice {
+                Some(_) => Some(get(1)?),
+                None if jia => Some(get(0)?),
+                None => None,
+            };
+            let c = std::time::Instant::now();
+            match lattice {
+                Some(j) => {
+                    let pt = pt_here.clone().unwrap();
+                    for (l, lev) in levels.iter_mut().enumerate() {
+                        if j % (1u64 << l) != 0 {
+                            continue;
+                        }
+                        if let Some(prev) = &lev.pt {
+                            lev.delta = prev.carry(&lev.delta, s - lev.at);
+                        }
+                        lev.pt = Some(pt.clone());
+                        lev.at = s;
+                    }
+                }
+                None => {
+                    if let Some(pt) = &pt_here {
+                        let mut dn = [0.0f64; 32];
+                        for i in 0..32 {
+                            dn[i] = pt.n4[i] - pt.ng[i];
+                        }
+                        recs.push(SpRec { traj, t: s, kind: 0, dn });
+                    }
+                    for (l, lev) in levels.iter().enumerate() {
+                        if let Some(pt) = &lev.pt {
+                            let delta = pt.carry(&lev.delta, s - lev.at);
+                            let x: Vec<C64> = pt.g.iter().zip(&delta).map(|(a, b)| *a + *b).collect();
+                            let nx = pt.pops(&x);
+                            let mut dn = [0.0f64; 32];
+                            for i in 0..32 {
+                                dn[i] = nx[i] - pt.ng[i];
+                            }
+                            recs.push(SpRec { traj, t: s, kind: 1 + l as u8, dn });
+                        }
+                    }
+                }
+            }
+            SP_PARTS[6].fetch_add(c.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        tr.pending = Some((t0, t0 + tau, next_j, levels, recs));
         Ok(())
-    })?;
-    READ_CALLS.fetch_add(1, Ordering::Relaxed);
-    READ_NS.fetch_add(clock.elapsed().as_nanos() as u64, Ordering::Relaxed);
-    Ok(())
+    })
+}
+
+/// The step's call: failures counted (the first few printed), never the step's.
+pub(crate) fn sparse_hook(mid: &Node, model: &Model, traj: u64, t0: f64, tau: f64, stops: &[f64]) {
+    if let Err(e) = sparse(mid, model, traj, t0, tau, stops) {
+        if SP_FAILS.fetch_add(1, Ordering::Relaxed) < 5 {
+            eprintln!("CHECK8 sparse failed: {e}");
+        }
+    }
 }

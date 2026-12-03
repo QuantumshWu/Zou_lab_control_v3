@@ -372,6 +372,10 @@ impl Step {
                 }
             }
         }
+        // CHECK8 research (default off): the sparse frozen-point estimate on G's own step (a bystander).
+        if crate::check8::sparse_on() && !ctx.explicit {
+            crate::check8::sparse_hook(&mid, model, ctx.trajectory, t0, tau, stops);
+        }
         // CHECK8 research (default off): the order pair's dense rest slot on a G model's middle node.
         if crate::check8::on() && !crate::check8::reading_on() {
             if ctx.explicit {

@@ -545,6 +545,82 @@ fn measure() {
         summary.count("k8r.steps_read", motion_step::check8::READ_CALLS.load(std::sync::atomic::Ordering::Relaxed));
         m.end(&mut summary, "k8r");
     }
+    // CHECK8 research (`ZLC_K8_SPA`, default off; CHECK_8state_model_error.md §5): the sparse estimate on the pilot's
+    // own first level -- its trajectories run here as the pilot runs them (same numbers, step, points, states kept)
+    // with the estimate on their steps, then handed to the pilot (`pilot::PREMADE`), which runs none of them again;
+    // per output and shown row A = |mean δN| + z·se (the trajectories' mean and standard error; `ZLC_K8_SPKIND` the
+    // estimate booked: 0 甲, 1 + l 乙's level l), booked capped at x·ε (`ZLC_K8_CAP`); the uncapped A reported here.
+    if std::env::var("ZLC_K8_SPA").is_ok() {
+        let m = Mark::now();
+        let clock = Instant::now();
+        let all = motion_model::Retained { states: (0..motion_atom::STATES).collect() };
+        let f = std::sync::Arc::new(Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), all, None, duration, &at).unwrap().0);
+        motion_step::check8::install(f, setup.hbar_over_mass);
+        let model_s = clock.elapsed().as_secs_f64();
+        let cap: Option<f64> = std::env::var("ZLC_K8_CAP").ok().and_then(|x| x.parse().ok());
+        let kind: u8 = std::env::var("ZLC_K8_SPKIND").ok().and_then(|x| x.parse().ok()).unwrap_or(0);
+        sparse_config();
+        *motion_step::check8::SP_AT.write().unwrap() = schedule.times[1..].to_vec();
+        let tau0 = ladder.rungs[pilot::first_rung(&ladder, scouted.tau, &scouted.step_reads)];
+        let numbers = crate::runs::numbers_of_groups(0, crate::scout::SCOUT_GROUPS);
+        let candidates = runner.candidates();
+        let clock = Instant::now();
+        let (runs, _) = runner.run(&bought, &numbers, tau0, crate::runs::Ask { points: &candidates, states: true });
+        rayon::broadcast(|_| motion_step::check8::sparse_flush());
+        motion_step::check8::SP_ON.store(false, std::sync::atomic::Ordering::Relaxed);
+        motion_step::check8::SP_AT.write().unwrap().clear();
+        let runs_s = clock.elapsed().as_secs_f64();
+        let (pj, py, thread_s) = sparse_report();
+        let mut recs = std::mem::take(&mut *motion_step::check8::SP_RECS.lock().unwrap());
+        // the threads' order is not the runs': the sums taken in the trajectories' order
+        recs.sort_by(|a, b| (a.traj, a.kind).cmp(&(b.traj, b.kind)).then(a.t.total_cmp(&b.t)));
+        let (mut worst, mut worst_at, mut over_cap, mut looks_n) = (0.0f64, String::new(), 0usize, 0usize);
+        for k in 1..schedule.times.len() {
+            let t = schedule.times[k];
+            let at_t: Vec<&motion_step::check8::SpRec> = recs.iter().filter(|x| x.kind == kind && (x.t - t).abs() < 1e-6).collect();
+            if at_t.len() < 2 {
+                continue;
+            }
+            let nt = at_t.len() as f64;
+            let mut entries = Vec::new();
+            for st in 0..32usize {
+                let mean: f64 = at_t.iter().map(|x| x.dn[st]).sum::<f64>() / nt;
+                let var: f64 = at_t.iter().map(|x| (x.dn[st] - mean).powi(2)).sum::<f64>() / (nt - 1.0);
+                let se = (var / nt).sqrt();
+                let a = mean.abs() + motion_core::units::CONFIDENCE * se;
+                let target = motion_core::units::POPULATION_TARGET;
+                looks_n += 1;
+                if a / target > worst {
+                    worst = a / target;
+                    worst_at = format!("Row({st})@{t:.1}");
+                }
+                if std::env::var("ZLC_K8_LOOKS").is_ok() {
+                    eprintln!("K8SLOOK {t:.2} Row({st}) mean {mean:.4e} se {se:.3e} A {a:.4e} n {}", at_t.len());
+                }
+                let booked = match cap {
+                    Some(x) if a > x * target => {
+                        over_cap += 1;
+                        x * target
+                    }
+                    _ => a,
+                };
+                entries.push((Quantity::Row(st), booked, 0.0));
+            }
+            choice.accounts.push(motion_select::ModelErrors { t, entries });
+        }
+        summary.count("k8s.tau_us", tau0);
+        summary.count("k8s.trajectories", numbers.len());
+        summary.count("k8s.kind", kind);
+        summary.count("k8s.points", format!("jia{pj},yi{py}"));
+        summary.count("k8s.looks", looks_n);
+        summary.count("k8s.worst", format!("{worst_at}:{worst:.3}"));
+        summary.count("k8s.over_cap", over_cap);
+        summary.time("k8s.model_wall_s", model_s);
+        summary.time("k8s.runs_wall_s", runs_s);
+        summary.time("k8s.estimate_thread_s", thread_s);
+        pilot::PREMADE.lock().unwrap().extend(runs.into_iter().map(|r| (tau0.to_bits(), r)));
+        m.end(&mut summary, "k8s");
+    }
     let m = Mark::now();
     let (settled, w) = pilot::pilot(&runner, &bought, true, &ladder, &scouted, &choice, &mut outbox).unwrap();
     summary.count("pilot.tau_us", settled.tau);
@@ -938,6 +1014,54 @@ fn check8_nodes() {
     eprintln!("CHECK8 wrote {} states to {out}", chosen.len());
 }
 
+/// CHECK8 §5: the sparse estimate's switches from the environment (`ZLC_K8_SPH`, `ZLC_K8_SPL`, `ZLC_K8_SPM`,
+/// `ZLC_K8_SPNOJIA`), the parts' counters cleared, the estimate on.
+fn sparse_config() {
+    use motion_step::check8 as k8;
+    use std::sync::atomic::Ordering::Relaxed;
+    let h: f64 = std::env::var("ZLC_K8_SPH").ok().and_then(|x| x.parse().ok()).unwrap_or(0.0);
+    k8::SP_H.store(h.to_bits(), Relaxed);
+    k8::SP_LEVELS.store(std::env::var("ZLC_K8_SPL").ok().and_then(|x| x.parse().ok()).unwrap_or(1), Relaxed);
+    k8::SP_ORDER.store(std::env::var("ZLC_K8_SPM").ok().and_then(|x| x.parse().ok()).unwrap_or(4), Relaxed);
+    k8::SP_JIA.store(std::env::var("ZLC_K8_SPNOJIA").is_err(), Relaxed);
+    k8::SP_EXPMV.store(std::env::var("ZLC_K8_SPX").is_ok(), Relaxed);
+    for p in &k8::SP_PARTS {
+        p.store(0, Relaxed);
+    }
+    for p in k8::SP_POINTS.iter().chain(k8::SP_OPS.iter()) {
+        p.store(0, Relaxed);
+    }
+    k8::SP_FAILS.store(0, Relaxed);
+    k8::SP_RECS.lock().unwrap().clear();
+    k8::SP_ON.store(true, Relaxed);
+}
+
+/// CHECK8 §5: the points made and their parts' thread time per point.
+fn sparse_report() -> (u64, u64, f64) {
+    use motion_step::check8 as k8;
+    use std::sync::atomic::Ordering::Relaxed;
+    let (pj, py) = (k8::SP_POINTS[0].load(Relaxed), k8::SP_POINTS[1].load(Relaxed));
+    let np = (pj + py).max(1) as f64;
+    let part = |i: usize| k8::SP_PARTS[i].load(Relaxed) as f64 / 1e3;
+    let total: f64 = (0..7).map(part).sum();
+    let ops = k8::SP_OPS[0].load(Relaxed) as f64 / k8::SP_OPS[1].load(Relaxed).max(1) as f64;
+    eprintln!(
+        "CHECK8S points: jia {pj}, yi {py}; per point (µs, thread time): G's node {:.1}, F's node {:.1}, F's blocks {:.1}, G's L+LU {:.1}, steady {:.1}, eig of Λ_G {:.1} (per yi point {:.1}); readings+carries {:.1}; all {:.1}; S applications a steady {ops:.1}; fails {}; thread time all {:.3} s",
+        part(0) / np,
+        part(1) / np,
+        part(2) / np,
+        part(3) / np,
+        part(4) / np,
+        part(5) / np,
+        part(5) / (py.max(1) as f64),
+        part(6) / np,
+        total / np,
+        k8::SP_FAILS.load(Relaxed),
+        total / 1e6
+    );
+    (pj, py, total / 1e6)
+}
+
 /// CHECK8 research (temporary): the order pair on the same trajectories (numbers, starts, random streams) of G at one
 /// step: order 2 (the dense current order) and order 4 (one order more), `motion_step::check8`; with `ZLC_K8_PLAIN` G
 /// itself too, with `ZLC_K8_F` the 32-state model F too. Per output and quantity the pair's difference and its paired
@@ -989,6 +1113,14 @@ fn check8_pair() {
     if reading {
         plan = vec![("G", 10)];
     }
+    // `ZLC_K8_SP` (CHECK_8state_model_error.md §5): G alone, the sparse frozen-point estimate on its own steps --
+    // 甲 at every output, 乙 on a lattice of spacing `ZLC_K8_SPH` µs (0: none; < 0: the outputs) and `ZLC_K8_SPL` levels (h·2^l), the
+    // order `ZLC_K8_SPM` (zero-frequency series, default 4; 0 the Riccati O4); `ZLC_K8_SPNOJIA` 乙 alone.
+    let sp = std::env::var("ZLC_K8_SP").is_ok();
+    if sp {
+        plan = vec![("G", 0)];
+        sparse_config();
+    }
     if std::env::var("ZLC_K8_O2").is_ok() {
         plan.insert(1, ("O2", 2));
     }
@@ -1014,6 +1146,17 @@ fn check8_pair() {
         sets.push((tag, r));
     }
     motion_step::check8::set_order(0);
+    if sp {
+        rayon::broadcast(|_| motion_step::check8::sparse_flush());
+        motion_step::check8::SP_ON.store(false, std::sync::atomic::Ordering::Relaxed);
+        sparse_report();
+        let mut recs = std::mem::take(&mut *motion_step::check8::SP_RECS.lock().unwrap());
+        recs.sort_by(|a, b| a.traj.cmp(&b.traj).then(a.t.total_cmp(&b.t)).then(a.kind.cmp(&b.kind)));
+        for r in &recs {
+            let v: Vec<String> = r.dn.iter().map(|x| format!("{x:.5e}")).collect();
+            eprintln!("K8SP {} {:.4} {} {}", r.traj, r.t, r.kind, v.join(" "));
+        }
+    }
     if std::env::var("ZLC_K8_F").is_ok() {
         let t0 = Instant::now();
         let (r, _) = runner.run(&f, &numbers, tau, Ask { points: &[], states: false });
