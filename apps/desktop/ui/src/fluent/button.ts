@@ -43,6 +43,8 @@ export type CommandOptions = {
   /** Every label this command can say: its slot keeps the widest, so what
    * stands beside it never moves (fit_button_words). */
   words?: readonly string[];
+  /** Words its slot is kept as wide as, never shown (a label whose numbers change: "Card 0x000000 · -000.0 °C"). */
+  reserve?: readonly string[];
   /** Two-click remover: the phrase its tooltip words ("remove this node"). */
   confirm?: string;
 };
@@ -55,13 +57,17 @@ export class Command {
   private label: string;
   private role: Role;
   private dirty = false;
+  /** Whether it can be dirty (its owner sets it): its slot keeps room for its star, so the star never moves its neighbours. */
+  private starred = false;
   private readonly words: HTMLSpanElement | null = null;
+  private readonly reserved: readonly string[];
 
   constructor(text: string, action: () => void, options: CommandOptions = {}) {
     this.root = element("button");
     this.root.type = "button";
     this.label = text;
     this.role = options.role ?? "standard";
+    this.reserved = options.reserve ?? [];
     if (options.glyph) this.root.classList.add("glyph");
     if (options.square) this.root.classList.add("square");
     if (options.title) this.root.title = options.title;
@@ -89,18 +95,25 @@ export class Command {
   setActive(active: boolean): void { this.root.classList.toggle("active", active); }
   /** set_dirty: pressing this would save or apply something new -- drawn
    * primary with a trailing `*`, the one thing on its surface to press. */
-  setDirty(dirty: boolean): void { if (dirty !== this.dirty) { this.dirty = dirty; this.show(); } }
+  setDirty(dirty: boolean): void {
+    if (!this.starred) { this.starred = true; this.show(); }
+    if (dirty !== this.dirty) { this.dirty = dirty; this.show(); }
+  }
+  /** Every word its slot holds room for: what it can say, with its star once it was dirty, and the reserved. */
+  private slot(words: readonly string[]): string[] {
+    return [...words, ...(this.starred ? words.map(word => word.endsWith("*") ? word : `${word}*`) : []), ...this.reserved];
+  }
 
   private show(): void {
     const shown = this.dirty && !this.label.endsWith("*") ? `${this.label}*` : this.label;
     const role = this.dirty ? "primary" : this.role;
     for (const name of ROLE_CLASSES) this.root.classList.toggle(name, name === role);
     if (this.root.classList.contains("glyph")) { setGlyph(this.root, shown, "glyph"); return; }
-    if (!this.words) { if (this.root.textContent !== shown) this.root.textContent = shown; fitWords(this.root, [shown]); return; }
+    if (!this.words) { if (this.root.textContent !== shown) this.root.textContent = shown; fitWords(this.root, this.slot([shown])); return; }
     let current = [...this.words.children].find(node => node.textContent === shown);
     if (!current) { current = element("span", "", shown); this.words.append(current); }
     for (const node of this.words.children) node.classList.toggle("current", node === current);
-    fitWords(this.root, [...this.words.children].map(node => node.textContent ?? ""));
+    fitWords(this.root, this.slot([...this.words.children].map(node => node.textContent ?? "")));
   }
 }
 

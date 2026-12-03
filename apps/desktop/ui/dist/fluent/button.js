@@ -33,12 +33,16 @@ export class Command {
     label;
     role;
     dirty = false;
+    /** Whether it can be dirty (its owner sets it): its slot keeps room for its star, so the star never moves its neighbours. */
+    starred = false;
     words = null;
+    reserved;
     constructor(text, action, options = {}) {
         this.root = element("button");
         this.root.type = "button";
         this.label = text;
         this.role = options.role ?? "standard";
+        this.reserved = options.reserve ?? [];
         if (options.glyph)
             this.root.classList.add("glyph");
         if (options.square)
@@ -78,10 +82,20 @@ export class Command {
     setActive(active) { this.root.classList.toggle("active", active); }
     /** set_dirty: pressing this would save or apply something new -- drawn
      * primary with a trailing `*`, the one thing on its surface to press. */
-    setDirty(dirty) { if (dirty !== this.dirty) {
-        this.dirty = dirty;
-        this.show();
-    } }
+    setDirty(dirty) {
+        if (!this.starred) {
+            this.starred = true;
+            this.show();
+        }
+        if (dirty !== this.dirty) {
+            this.dirty = dirty;
+            this.show();
+        }
+    }
+    /** Every word its slot holds room for: what it can say, with its star once it was dirty, and the reserved. */
+    slot(words) {
+        return [...words, ...(this.starred ? words.map(word => word.endsWith("*") ? word : `${word}*`) : []), ...this.reserved];
+    }
     show() {
         const shown = this.dirty && !this.label.endsWith("*") ? `${this.label}*` : this.label;
         const role = this.dirty ? "primary" : this.role;
@@ -94,7 +108,7 @@ export class Command {
         if (!this.words) {
             if (this.root.textContent !== shown)
                 this.root.textContent = shown;
-            fitWords(this.root, [shown]);
+            fitWords(this.root, this.slot([shown]));
             return;
         }
         let current = [...this.words.children].find(node => node.textContent === shown);
@@ -104,7 +118,7 @@ export class Command {
         }
         for (const node of this.words.children)
             node.classList.toggle("current", node === current);
-        fitWords(this.root, [...this.words.children].map(node => node.textContent ?? ""));
+        fitWords(this.root, this.slot([...this.words.children].map(node => node.textContent ?? "")));
     }
 }
 /** A command button: `command("Save…", save, { role: "primary" }).root`. */
