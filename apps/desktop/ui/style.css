@@ -452,7 +452,9 @@ body.carrying, body.carrying * { cursor: grabbing !important; }
  * an expanded Subpulse's Start and End) it is the line, not a box standing out of the card. */
 .pulse-row > .pulse-label { width: var(--pulse-label-w); max-width: 100%; }
 .pulse-row > input, .pulse-row > select, .pulse-row > .pulse-value { flex: 1; min-width: 0; }
-.pulse-title { flex: 0 1 auto; min-width: 0; height: 100%; font-weight: var(--heading-weight); padding-bottom: 0; }
+/* A card's title: a .heading, its capitals on its row's middle by --cap-lift as every control's words (it had
+ * dropped the padding, its line box centred, 1 px lower than the words beside it). */
+.pulse-title { flex: 0 1 auto; min-width: 0; height: 100%; font-weight: var(--heading-weight); }
 .pulse-ports { display: flex; flex-direction: column; gap: var(--pulse-row-gap); margin-top: calc(var(--section-gap) - var(--row-gap)); }
 /* The side panels (ChannelNamesPanel, ChannelPanel): ONE label column for the
  * labels shown (label_column_width: widest + 10, at least 48, at most
