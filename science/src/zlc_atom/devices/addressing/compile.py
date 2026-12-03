@@ -111,7 +111,7 @@ class CompiledAwg:
     tones: tuple[Tone, ...]
     #: The derived segment duration in ns (0: no gate plays, no sequence); ``awg_sequency_time_set`` gets grid_ns / 4.
     grid_ns: int
-    #: What decided the grid, for the operator ("set by shape 'pi' (8 ns samples)"); "" without a grid.
+    #: What decided the grid, for the operator ("set by shape 'pi' (8 ns per point)"); "" without a grid.
     grid_set_by: str
     #: Segments played after the trigger (every gated tone's sequence is this long).
     segment_count: int
@@ -265,10 +265,10 @@ def compile_awg(config: AwgConfig, shapes: Mapping[str, Shape] | Sequence[Shape]
                 duration = shape.duration_ns
                 if shape.sample_ns <= 0 or shape.sample_ns % TICK_NS:
                     aligned = False
-                    issues.append(f"{at}: shape {shape.name!r} has a sample every {shape.sample_ns} ns; the card's "
+                    issues.append(f"{at}: shape {shape.name!r} has {shape.sample_ns} ns per point; the card's "
                                   f"segments are whole numbers of {TICK_NS} ns")
                 else:
-                    inputs.append((shape.sample_ns, f"{label}'s shape {shape.name!r} ({shape.sample_ns} ns samples)"))
+                    inputs.append((shape.sample_ns, f"{label}'s shape {shape.name!r} ({shape.sample_ns} ns per point)"))
             if not 0 <= gate.scale <= AMPLITUDE_LIMIT:
                 issues.append(f"{at}: scale must be 0..{AMPLITUDE_LIMIT}")
             if not INT32_MIN <= gate.phase <= INT32_MAX:

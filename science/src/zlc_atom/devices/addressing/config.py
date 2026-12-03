@@ -319,16 +319,16 @@ def shape_from_samples(name: object, amplitude: Iterable[object], sample_ns: obj
                        source: str = "") -> Shape:
     if not isinstance(name, str) or not name.strip() or name != name.strip():
         raise ValueError("a shape needs a name with no surrounding space")
-    samples = tuple(fraction(value, f"shape {name!r} amplitude sample") for value in amplitude)
+    samples = tuple(fraction(value, f"shape {name!r} amplitude point") for value in amplitude)
     if not samples:
-        raise ValueError(f"shape {name!r} has no samples")
+        raise ValueError(f"shape {name!r} has no points")
     spacing = integer(sample_ns, f"shape {name!r} sample_ns")
     if spacing <= 0 or spacing % TICK_NS:
-        raise ValueError(f"shape {name!r}: a sample every {spacing} ns; the card's segments are whole numbers of "
-                         f"{TICK_NS} ns, so the spacing must be a positive multiple of {TICK_NS} ns")
-    phases = None if phase is None else tuple(integer(value, f"shape {name!r} phase sample") for value in phase)
+        raise ValueError(f"shape {name!r}: {spacing} ns per point; the card's segments are whole numbers of "
+                         f"{TICK_NS} ns, so the length per point must be a positive multiple of {TICK_NS} ns")
+    phases = None if phase is None else tuple(integer(value, f"shape {name!r} phase point") for value in phase)
     if phases is not None and len(phases) != len(samples):
-        raise ValueError(f"shape {name!r}: {len(phases)} phase samples for {len(samples)} amplitude samples")
+        raise ValueError(f"shape {name!r}: {len(phases)} phase points for {len(samples)} amplitude points")
     return Shape(name, samples, spacing, phases, str(source))
 
 

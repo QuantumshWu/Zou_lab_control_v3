@@ -42,7 +42,7 @@ PLAYS = "it plays its gates once per start; outside the gates each tone holds it
 _FILES = {
     "import_csv": (False, "hardware_config.csv", "Vendor table (*.csv)", "Import vendor table"),
     "export_csv": (True, "hardware_config.csv", "Vendor table (*.csv)", "Export vendor table"),
-    "import_shape": (False, "", "Shape samples (*.csv *.txt)", "Import shape"),
+    "import_shape": (False, "", "Shape points (*.csv *.txt)", "Import shape"),
 }
 _TONE_NAMES = ("index", "frequency_hz", "idle", "phase", "label", "remove")
 _NUMBER = re.compile(r"[-+]?(\d+(\.\d*)?|\.\d+)([eE][-+]?\d+)?")
@@ -84,7 +84,7 @@ def parse_shape_text(data: bytes) -> tuple[tuple[float, ...], tuple[int, ...] | 
             raise ValueError(f"line {number}: a phase code on some lines needs one on every line")
         amplitudes.append(value)
     if not amplitudes:
-        raise ValueError("the shape file holds no samples")
+        raise ValueError("the shape file holds no points")
     peak = max(amplitudes)
     scale = peak if peak > 1 else 1.0
     return tuple(value / scale for value in amplitudes), (tuple(phases) if phases else None), scale
@@ -340,7 +340,7 @@ class AddressingEditor:
         named, done = self._adopt(shape)
         said = {"reused": f"the same as the shape {named!r} already here: that one is used",
                 "renamed": f"a different shape named {name!r} is already here: this one is {named!r}"}.get(done, "")
-        self._say(f"Shape {named!r}: {len(amplitudes)} samples, {shape.duration_ns} ns"
+        self._say(f"Shape {named!r}: {len(amplitudes)} points, {shape.duration_ns} ns"
                   + (f"; amplitudes normalised to their peak {scale:g}" if scale != 1.0 else "")
                   + (f"; {said}" if said else "") + "; card unchanged", "warning" if done == "renamed" else "idle")
 
@@ -558,9 +558,9 @@ EDITOR_COMMANDS = (
     Command("editor_set_program", "Replace one output's whole program: periods end to end, {gates: [{tones, shape, scale, "
             "phase?}], duration_ns?}, and blocks {repeat, items: [period, ...]} (one level).", _awg_command("set_program"),
             (_AWG, _PROGRAM)),
-    Command("editor_import_shape", "Read a shape file (one sample per line: amplitude 0..1, optionally a phase code) into the "
-            "card's shape library, a sample every sample_ns; name defaults to the file's name.", _card_command("import_shape"),
-            (_PATH, _int("sample_ns", "Sample spacing (ns)", required=True), AuthoringField("name", "str", "Name")),
+    Command("editor_import_shape", "Read a shape file (one point per line: amplitude 0..1, optionally a phase code) into the "
+            "card's shape library, sample_ns ns per point; name defaults to the file's name.", _card_command("import_shape"),
+            (_PATH, _int("sample_ns", "Length per point (ns)", required=True), AuthoringField("name", "str", "Name")),
             file=FileParam("path", "read")),
     Command("editor_set_shape", "Change a shape: its name (and every gate that plays it) and/or its length per point "
             "(sample_ns, a positive multiple of 4 ns); a value left out stays.", _card_command("set_shape"),

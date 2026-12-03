@@ -213,7 +213,7 @@ class Compile(unittest.TestCase):
         fits = compile_awg(AwgConfig(0, (Tone(0),), (P(Gate((0,), 'long', 1)),)), (Shape('long', (1.0,) * 4095, 8),), 64)
         self.assertEqual((fits.ok, fits.segment_count), (True, 4096))
         full = compile_awg(AwgConfig(0, (Tone(0),), (P(Gate((0,), 'long', 1)),)), (Shape('long', (1.0,) * 4096, 8),), 64)
-        self.assertIn("grid 8 ns is set by AWG0 (DAC1)'s shape 'long' (8 ns samples); 4097 segments (32768 ns and the idle one that ends "
+        self.assertIn("grid 8 ns is set by AWG0 (DAC1)'s shape 'long' (8 ns per point); 4097 segments (32768 ns and the idle one that ends "
                       "the program) > 4096", ' | '.join(full.issues))
         self.assertEqual(self.awg([]).segment_count, 0, 'no program, no sequence')
 
@@ -221,7 +221,7 @@ class Compile(unittest.TestCase):
         from zlc_atom.devices.addressing.compile import program_grid
 
         self.assertEqual(program_grid([]), (0, ''))
-        self.assertEqual(program_grid([(1000, "shape 'a' (1000 ns samples)")]), (1000, "set by shape 'a' (1000 ns samples)"))
+        self.assertEqual(program_grid([(1000, "shape 'a' (1000 ns per point)")]), (1000, "set by shape 'a' (1000 ns per point)"))
         self.assertEqual(program_grid([(12, 'a'), (8, 'b'), (8, 'c')])[0], 4)
         self.assertEqual(program_grid([(12, 'a'), (8, 'b')])[1], 'set by the common divisor of a, b')
         pi, wait = Shape('pi', (1.0,) * 3, 20), Shape('wait', (0.5,), 100)
@@ -254,7 +254,7 @@ class Compile(unittest.TestCase):
     def test_a_spacing_that_is_not_whole_card_ticks_is_refused(self):
         from zlc_atom.devices.addressing.config import shape_from_samples
 
-        with self.assertRaisesRegex(ValueError, "a sample every 6 ns; the card's segments are whole numbers of 4 ns"):
+        with self.assertRaisesRegex(ValueError, "6 ns per point; the card's segments are whole numbers of 4 ns"):
             shape_from_samples('odd', (1.0,), 6)
         self.assertEqual(shape_from_samples('even', (1.0,), 8).sample_ns, 8)
 
@@ -264,7 +264,7 @@ class Compile(unittest.TestCase):
         self.assertEqual([longest_segment_ticks(ticks) for ticks in (250, 1023, 1024, 625_000, 1031, 2 * 1031)], [250, 1023, 512, 1000, 1, 2])
         # A gcd within 1023 ticks is the grid as it is.
         within = self.awg([P(Gate((0,), 'wait', 100))], shapes=(Shape('wait', (1.0,), 4092),))
-        self.assertEqual((within.grid_ns, within.grid_set_by), (4092, "set by AWG0 (DAC1)'s shape 'wait' (4092 ns samples)"))
+        self.assertEqual((within.grid_ns, within.grid_set_by), (4092, "set by AWG0 (DAC1)'s shape 'wait' (4092 ns per point)"))
         # A longer gcd is divided down to its largest divisor within 1023 ticks: a sample spans several segments, exactly.
         long = self.awg([P(Gate((0,), 'wait', 100))], shapes=(Shape('wait', (0.5, 1.0), 2_500_000),))
         self.assertTrue(long.ok, long.issues)
@@ -300,8 +300,8 @@ class Compile(unittest.TestCase):
         first, second = compile_card(config, 64)
         self.assertEqual((first.grid_ns, second.grid_ns), (4, 4), 'gcd(12, 8, 16)')
         self.assertEqual(first.grid_set_by, second.grid_set_by)
-        self.assertIn("AWG0 (DAC1)'s shape 'twelve' (12 ns samples)", first.grid_set_by)
-        self.assertIn("AWG1 (DAC2)'s shape 'eight' (8 ns samples)", first.grid_set_by)
+        self.assertIn("AWG0 (DAC1)'s shape 'twelve' (12 ns per point)", first.grid_set_by)
+        self.assertIn("AWG1 (DAC2)'s shape 'eight' (8 ns per point)", first.grid_set_by)
         self.assertEqual(first.sequences[0][0], (300, 300, 300, 0))
         self.assertEqual(second.sequences[0][0], (0, 0, 0, 0, 100, 100, 200, 200, 0))
         idle_only = compile_card(CardConfig((AwgConfig(0, (Tone(0),), (P(Gate((0,), 'twelve', 300)),)), AwgConfig(1, (Tone(1, 5, 7),))),
@@ -545,7 +545,7 @@ class Editor(unittest.TestCase):
         compiled = state['awgs'][1]['compiled']
         self.assertTrue(compiled['ok'], compiled['issues'])
         self.assertEqual((compiled['duration_ns'], state['grid_ns'], compiled['peak_sum']), (96, 8, 2000))
-        self.assertEqual(state['grid_set_by'], "set by AWG1 (DAC2)'s shape 'gauss' (8 ns samples), wait 8 ns in AWG1 (DAC2) row 2, period 1")
+        self.assertEqual(state['grid_set_by'], "set by AWG1 (DAC2)'s shape 'gauss' (8 ns per point), wait 8 ns in AWG1 (DAC2) row 2, period 1")
         self.assertEqual(state['awgs'][1]['program'][1]['repeat'], 2)
         state = command('set_shape', self.card, name='gauss', new_name='pi', sample_ns=None)
         program = state['awgs'][1]['program']
