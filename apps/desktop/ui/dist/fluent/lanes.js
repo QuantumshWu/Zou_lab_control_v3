@@ -1,5 +1,8 @@
 import { element, token } from "./dom.js";
 import { fontOf } from "./elide.js";
+const TIME_UNITS = ["s", "ms", "µs", "ns"];
+/** The time axis's title, over the label column. */
+const axisTitle = (unit) => `Time (${unit})`;
 /** The time unit a span is read in: s, ms, µs or ns, the one whose numbers stay from 1 to 1000. */
 export function timeUnit(span) {
     for (const [unit, scale] of [["s", 1], ["ms", 1e-3], ["µs", 1e-6]])
@@ -43,11 +46,14 @@ export class LaneView {
     hover = { lane: -1, item: null };
     frame = 0;
     revealing = null;
+    /** The words the last paint drew and where (canvas px): what a check of the page's texts reads (canvas.textBoxes). */
+    drawn = [];
     picked = () => { };
     constructor(options = {}) {
         this.options = options;
         this.root.classList.toggle("fill", Boolean(options.fill));
         this.root.append(this.canvas, this.sizer);
+        Object.assign(this.canvas, { textBoxes: () => this.drawn });
         this.root.addEventListener("scroll", () => this.schedule());
         new ResizeObserver(() => this.schedule()).observe(this.root);
         // A theme change repaints with its colours.
@@ -66,6 +72,9 @@ export class LaneView {
     }
     /** The lane holding `item` in view, on the next paint (once the view is laid out: a page just shown). */
     reveal(item) { this.revealing = item; this.schedule(); }
+    /** The label column: the lanes' names under the axis's title, `Time (unit)`, which heads it -- as wide as the
+     * widest of them and of the title in any unit, so the title never reaches the first tick's time beside it
+     * (nor does the column change width when the span changes unit). */
     metrics() {
         const axis = token("--table-header-h"), pad = token("--table-cell-pad");
         const lane = this.options.fill ? Math.max(token("--lane-h"), (this.root.clientHeight - axis) / Math.max(1, this.lanes.length)) : token("--lane-h");
@@ -73,8 +82,8 @@ export class LaneView {
         const context = this.canvas.getContext("2d");
         if (context) {
             context.font = fontOf(getComputedStyle(this.root));
-            for (const item of this.lanes)
-                label = Math.max(label, context.measureText(item.label).width + 2 * pad);
+            for (const words of [...this.lanes.map(item => item.label), ...TIME_UNITS.map(unit => axisTitle(unit))])
+                label = Math.max(label, context.measureText(words).width + 2 * pad);
         }
         return { axis, lane, label: Math.ceil(label), pad };
     }
@@ -147,6 +156,17 @@ export class LaneView {
         const colours = this.palette(), dpx = 1 / ratio, style = getComputedStyle(this.root);
         context.font = fontOf(style);
         context.textBaseline = "middle";
+        // Each word drawn, its em box about its middle line (textBaseline "middle"), for canvas.textBoxes.
+        const size = parseFloat(style.fontSize) || 13;
+        this.drawn = [];
+        const say = (words, at, middle, align, clipTop = -Infinity) => {
+            context.textAlign = align;
+            context.fillText(words, at, middle);
+            const wide = context.measureText(words).width, from = align === "center" ? at - wide / 2 : align === "right" ? at - wide : at;
+            const top = Math.max(clipTop, middle - size / 2), bottom = middle + size / 2;
+            if (bottom > top)
+                this.drawn.push({ text: words, left: from, right: from + wide, top, bottom });
+        };
         const left = label, right = width - pad, plot = Math.max(1, right - left);
         const x = (time) => left + (time / this.span) * plot;
         const scroll = this.options.fill ? 0 : this.root.scrollTop;
@@ -169,8 +189,7 @@ export class LaneView {
             for (const mark of marks)
                 context.fillRect(Math.round(x(mark * unitScale) * ratio) / ratio, top, dpx, lane - dpx);
             context.fillStyle = row.muted ? colours.muted : colours.ink;
-            context.textAlign = "left";
-            context.fillText(row.label, pad, top + lane / 2);
+            say(row.label, pad, top + lane / 2, "left", axis);
             for (const item of row.items)
                 this.outline(context, item, top + pad / 2, lane - pad, x, colours, ratio, item.key === this.selected || item.key === this.hover.item);
         }
@@ -181,14 +200,12 @@ export class LaneView {
         context.fillStyle = colours.grid;
         context.fillRect(0, axis - dpx, width, dpx);
         context.fillStyle = colours.muted;
-        context.textAlign = "center";
         for (const mark of marks) {
             const at = x(mark * unitScale), words = String(mark), half = context.measureText(words).width / 2;
             context.fillRect(Math.round(at * ratio) / ratio, axis - pad / 2, dpx, pad / 2);
-            context.fillText(words, Math.min(Math.max(at, left + half), right - half), axis / 2);
+            say(words, Math.min(Math.max(at, left + half), right - half), axis / 2, "center");
         }
-        context.textAlign = "left";
-        context.fillText(`Time (${unit})`, pad, axis / 2);
+        say(axisTitle(unit), pad, axis / 2, "left");
     }
     /** An item's outline: under each pixel column the most and the least of its samples there, filled from the
      * lane's foot, the edge in the trace colour (the strong accent while it is picked or pointed at). */
