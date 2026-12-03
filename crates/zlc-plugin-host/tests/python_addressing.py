@@ -219,6 +219,37 @@ class Compile(unittest.TestCase):
             shape_from_samples('odd', (1.0,), 6)
         self.assertEqual(shape_from_samples('even', (1.0,), 8).sample_ns, 8)
 
+    def test_the_grid_is_at_most_the_cards_longest_segment_of_1023_ticks(self):
+        from zlc_atom.devices.addressing.compile import longest_segment_ticks
+
+        self.assertEqual([longest_segment_ticks(ticks) for ticks in (250, 1023, 1024, 625_000, 1031, 2 * 1031)], [250, 1023, 512, 1000, 1, 2])
+        # A gcd within 1023 ticks is the grid as it is.
+        within = self.awg([Gate((0,), 'wait', 100)], shapes=(Shape('wait', (1.0,), 4092),))
+        self.assertEqual((within.grid_ns, within.grid_set_by), (4092, "set by shape 'wait' (4092 ns samples)"))
+        # A longer gcd is divided down to its largest divisor within 1023 ticks: a sample spans several segments, exactly.
+        long = self.awg([Gate((0,), 'wait', 100)], shapes=(Shape('wait', (0.5, 1.0), 2_500_000),))
+        self.assertTrue(long.ok, long.issues)
+        self.assertEqual(long.grid_ns, 4000)
+        self.assertIn('the gcd 2500000 ns divided down to 4000 ns', long.grid_set_by)
+        self.assertEqual(long.segment_count, 2 * 625 + 1)
+        self.assertEqual(long.sequences[0][0][:625], (50,) * 625)
+        self.assertEqual(long.sequences[0][0][625:1250], (100,) * 625)
+        self.assertEqual(long.segment_ticks, 1000, 'what awg_sequency_time_set is given')
+        self.assertEqual(long.duration_ns, 1251 * 4000)
+
+    def test_a_gcd_that_is_a_large_prime_of_ticks_falls_to_a_small_divisor_and_says_the_longest_sequence(self):
+        # 1031 ticks is prime: the only divisor within 1023 is 1 tick, so 1000 samples need 1031000 segments.
+        prime = self.awg([Gate((0,), 'odd', 100)], shapes=(Shape('odd', (1.0,) * 1000, 4 * 1031),))
+        issue = ' | '.join(prime.issues)
+        self.assertEqual(prime.grid_ns, 4)
+        self.assertIn('the gcd 4124 ns divided down to 4 ns', issue)
+        self.assertIn('1031001 segments', issue)
+        self.assertIn('at most 4096 segments of at most 4092 ns, 16.76 ms', issue)
+        # The lab's case: a program of about 10 s is longer than any sequence the card plays.
+        ten_seconds = self.awg([Gate((0,), 'slow', 100)], shapes=(Shape('slow', (1.0,) * 4, 2_500_000_000),))
+        self.assertIn('16.76 ms', ' | '.join(ten_seconds.issues))
+        self.assertFalse(ten_seconds.ok)
+
     def test_a_tone_no_gate_plays_keeps_its_initial_amplitude_and_has_no_sequence(self):
         compiled = self.awg([Gate((0,), 'flat', 100)], tones=(Tone(0, 1, 50), Tone(1, 2, 40)))
         self.assertEqual(set(compiled.sequences), {0})
@@ -588,6 +619,18 @@ class RealCard(unittest.TestCase):
         for thread in threads:
             thread.join()
         self.assertEqual(overlaps, [1, 1, 1])
+
+    def test_the_driver_refuses_a_segment_longer_than_1023_ticks_or_more_than_4096_segments(self):
+        library, calls = self.library()
+        self.assertEqual(library.awg_sequency_time_set(0x170000, 0, 1023), 0)
+        self.assertEqual(library.awg_sequency_num_set(0x170000, 0, 4095), 0)
+        with self.assertRaisesRegex(ValueError, r'takes 1\.\.1023 ticks'):
+            library.awg_sequency_time_set(0x170000, 0, 1024)
+        with self.assertRaisesRegex(ValueError, r'takes 1\.\.1023 ticks'):
+            library.awg_sequency_time_set(0x170000, 0, 0)
+        with self.assertRaisesRegex(ValueError, r'takes 0\.\.4095'):
+            library.awg_sequency_num_set(0x170000, 0, 4096)
+        self.assertEqual([name for name, _args in calls], ['awg_sequency_time_set', 'awg_sequency_num_set'], 'nothing refused reached the DLL')
 
     def test_the_signatures_are_the_vendor_programs_declarations(self):
         from zlc_atom.devices.addressing.biaozhang_pxied01.driver import _SIGNATURES

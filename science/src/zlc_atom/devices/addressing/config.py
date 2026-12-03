@@ -34,6 +34,13 @@ TICK_NS = 4
 AMPLITUDE_LIMIT = 32767
 #: Segments one tone's sequence holds (vendor manual: "最大可设置 4096 段").
 SEGMENT_LIMIT = 4096
+#: Ticks one segment lasts at most.  The firmware keeps a segment's length in a 10-bit field and the played count
+#: (segments minus one) in a 12-bit one (addressing firmware 2.1.3's debug signal table: awg_block_i/seq_clk_len[9:0],
+#: awg0_seq_num[11:0]); the counter card's SDK writes the same value as a 10-bit "time_interval: 0-1023".  A larger
+#: awg_sequency_time_set value is cut by the hardware, and the sequence plays shorter than written.
+SEGMENT_TICK_LIMIT = 1023
+#: The longest sequence the card plays: 4096 segments of 1023 ticks (~16.76 ms).
+LONGEST_SEQUENCE_NS = SEGMENT_LIMIT * SEGMENT_TICK_LIMIT * TICK_NS
 INT32_MIN, INT32_MAX = -(2 ** 31), 2 ** 31 - 1
 
 #: The tone modes ``setParams`` selects: value -> (its ssb_mode code, tones per output, label).
@@ -370,7 +377,7 @@ def config_from_json(document: object) -> CardConfig:
     return CardConfig((awgs[0], awgs[1]), tuple(shapes))
 
 
-__all__ = ["AMPLITUDE_LIMIT", "AWGS", "AwgConfig", "BOTH_TRIGGER_INPUT", "CardConfig", "CsvLayout", "DEFAULT_LAYOUT", "Gate",
+__all__ = ["AMPLITUDE_LIMIT", "AWGS", "AwgConfig", "BOTH_TRIGGER_INPUT", "LONGEST_SEQUENCE_NS", "SEGMENT_TICK_LIMIT", "CardConfig", "CsvLayout", "DEFAULT_LAYOUT", "Gate",
            "INT32_MAX", "INT32_MIN", "Repeat", "SEGMENT_LIMIT", "Shape", "TICK_NS", "TONE_MODES", "Tone", "awg_index",
            "config_from_json", "config_json", "digest", "fraction", "gate_json", "integer", "program_from_json", "program_json",
            "shape_from_samples", "tone_mode", "trigger_words"]
