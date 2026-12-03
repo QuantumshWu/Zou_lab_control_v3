@@ -200,17 +200,22 @@ try {
    t.button('Fill',document.querySelector('.popup:popover-open')).click();
    equal(t.sent('fill_frequencies').at(-1),{action:'addr__editor_fill_frequencies',awg:0,start_hz:80_000_000,spacing_hz:500_000,first:0,count:49},'fill');
  });
- await check('Shapes: the library, who uses each, Remove held for a used one, Rename and Import',async()=>{
+ await check('Shapes: the library, who uses each, Remove (a used one too), Rename, a typed length per point and Import',async()=>{
    t.show('Shapes');await frame();
    equal(t.rows().map(r=>r.firstElementChild.textContent),['gauss','flat','ramp','spare'],'shapes');
    equal(t.rows()[1].querySelector('[data-column="duration"]').textContent,'5.952 µs','duration');
    assert(t.rows()[0].querySelector('[data-column="used"]').textContent.startsWith('AWG0 (DAC1) row 1, AWG0 (DAC1) row 3.1'),'used by');
-   assert(t.button('Remove',t.page()).disabled&&t.button('Remove',t.page()).title.startsWith('Used by AWG0 (DAC1) row 1'),'a used shape removable');
-   t.pick(t.rows()[3]);assert(!t.button('Remove',t.page()).disabled,'an unused shape held');
-   t.button('Remove',t.page()).click();equal(t.sent('remove_shape').at(-1),{action:'addr__editor_remove_shape',name:'spare'},'remove');
+   equal([...t.page().querySelectorAll('.table-row.head > *')].map(n=>n.textContent),['Name','Source','Points','Length per point (ns)','Duration','Used by'],'columns');
+   equal(t.rows()[1].querySelector('[data-column="sample"]').textContent,'496','length per point in ns');
+   // A used shape can be removed: its gates stay in the draft without a shape (SPEC §4.2 remove_shape).
+   assert(!t.button('Remove',t.page()).disabled&&t.button('Remove',t.page()).title.includes('AWG0 (DAC1) row 1'),'a used shape held, or its users not named');
+   t.button('Remove',t.page()).click();equal(t.sent('remove_shape').at(-1),{action:'addr__editor_remove_shape',name:'gauss'},'remove a used shape');
+   t.pick(t.rows()[3]);t.button('Remove',t.page()).click();equal(t.sent('remove_shape').at(-1),{action:'addr__editor_remove_shape',name:'spare'},'remove');
    t.button('Rename…').click();await frame();
    const dialog=document.querySelector('dialog[open]');dialog.querySelector('input').value='spare2';t.button('OK',dialog).click();await wait();
-   equal(t.sent('rename_shape').at(-1),{action:'addr__editor_rename_shape',name:'spare',new_name:'spare2'},'rename');
+   equal(t.sent('set_shape').at(-1),{action:'addr__editor_set_shape',name:'spare',new_name:'spare2'},'rename');
+   t.type(t.rows()[1].querySelector('[data-column="sample"]'),'992');
+   equal(t.sent('set_shape').at(-1),{action:'addr__editor_set_shape',name:'flat',sample_ns:992},'a typed length per point');
    t.button('Import shape…').click();await frame();
    const popup=document.querySelector('.popup:popover-open');t.button('Browse…',popup).click();await wait();
    popup.querySelector('input[placeholder]').value='pulse';t.button('Import',popup).click();

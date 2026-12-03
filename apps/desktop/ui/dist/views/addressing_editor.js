@@ -131,6 +131,7 @@ class AddressingEditorWindow {
     shapeTable;
     importShapeButton = command("Import shape…", () => this.openAtSegment(this.shapePopup, this.shapeSample), { title: "Read a shape from a text file: one point a line, its amplitude (0 to 1) and optionally its phase code" });
     renameShape = command("Rename…", () => void this.rename());
+    // A shape gates play can be removed too: they stay in the draft, the compiler lists them (SPEC §4.2 remove_shape).
     removeShape = command("Remove", () => { if (this.shape !== null)
         this.send("remove_shape", { name: this.shape }, "Removing the shape…"); }, { role: "destructive" });
     shapePopup;
@@ -255,7 +256,12 @@ class AddressingEditorWindow {
             { key: "name", title: "Name", left: true, text: shape => shape.name, tip: shape => shape.name, fit: "a shape's name of some length", grow: 1 },
             { key: "source", title: "Source", left: true, text: shape => shape.source || "—", tip: shape => shape.source, grow: 1 },
             { key: "samples", title: "Points", text: shape => String(shape.samples_amplitude.length), fit: "00000" },
-            { key: "sample", title: "Length per point", text: shape => timeText(shape.sample_ns * 1e-9), fit: TIME_TEXT_SAMPLE },
+            // Typed: set_shape changes it (and nothing else); the device refuses a length off the card's 4 ns tick.
+            { key: "sample", title: "Length per point (ns)", text: shape => String(shape.sample_ns), fit: "000000000", commit: (shape, text) => {
+                    const sample_ns = this.number(text, true);
+                    if (sample_ns !== null)
+                        this.send("set_shape", { name: shape.name, sample_ns }, "Changing the shape's length per point…");
+                } },
             { key: "duration", title: "Duration", text: shape => timeText(shape.duration_ns * 1e-9), fit: TIME_TEXT_SAMPLE },
             { key: "used", title: "Used by", left: true, text: shape => shape.used_by.join(", ") || "—", tip: shape => shape.used_by.join("\n"), grow: 1 },
         ], shape => shape.name);
@@ -537,7 +543,7 @@ class AddressingEditorWindow {
             return;
         const name = await prompt("Rename shape", "Name", this.shape);
         if (name && name.trim() && name.trim() !== this.shape)
-            this.send("rename_shape", { name: this.shape, new_name: name.trim() }, "Renaming the shape…");
+            this.send("set_shape", { name: this.shape, new_name: name.trim() }, "Renaming the shape…");
     }
     /** A file's Browse…: the dialog's caption and filter as the editor's catalogue names them. */
     async browse(edit, file) {
@@ -676,8 +682,8 @@ class AddressingEditorWindow {
         const uses = chosen?.used_by ?? [];
         this.importShapeButton.disabled = !live;
         this.renameShape.disabled = !live || !chosen;
-        this.removeShape.disabled = !live || !chosen || uses.length > 0;
-        this.removeShape.title = uses.length ? `Used by ${uses.join(", ")}: remove those gates' use of it first` : "Remove this shape from the library";
+        this.removeShape.disabled = !live || !chosen;
+        this.removeShape.title = uses.length ? `Remove this shape from the library: ${uses.join(", ")} will have no shape (a draft, not written) until given one` : "Remove this shape from the library";
         this.showShape(chosen);
         // The strip's commands: Write is held while an output does not compile, or its peak sum is over the limit.
         const held = outputs.filter(item => !item.compiled.ok || over(item));
