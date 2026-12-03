@@ -1,6 +1,6 @@
 @echo off
 rem The addressing card's playback probe in one click (docs\devices\BIAOZHANG_ADDRESSING.md section 8.1):
-rem which step makes a started sequence play once. Close v3 first (or close the card in the Device Manager).
+rem why a sequence v3 writes plays once (round 2: what is written; --round 1: the calls). Close v3 first (or close the card in the Device Manager).
 setlocal DisableDelayedExpansion
 for %%I in ("%~dp0..\..") do set "ZLC_HOME=%%~fI"
 set "ZLC_PYTHON=%ZLC_HOME%\.tools\science-env\Scripts\python.exe"
