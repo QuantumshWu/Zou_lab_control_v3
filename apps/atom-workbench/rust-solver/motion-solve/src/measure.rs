@@ -118,6 +118,35 @@ fn tightest(ledger: &motion_stats::Ledger, summary: &mut Summary) {
     }
 }
 
+/// Per kind of quantity (the rows, the loss, T, the velocity, the push) its look farthest from its target: the whole
+/// account √(A² + c² + S²) over the target, and by the evidence (S at its least, as the stop reads it); then the
+/// ledger's flags and the result's notes -- what an acceptance reads beside the digest.
+fn by_kind(s: &Solution, summary: &mut Summary) {
+    let ledger = &s.approximations;
+    let kind = |q: Quantity| match q {
+        Quantity::Row(_) => "rows",
+        Quantity::Loss => "loss",
+        Quantity::Temperature => "temperature",
+        Quantity::Velocity(_) => "velocity",
+        Quantity::Push(_) => "push",
+    };
+    let evidence: Vec<(usize, f64, f64)> = ledger.tightest(ledger.looks().len());
+    for name in ["rows", "loss", "temperature", "velocity", "push"] {
+        let of = |i: &usize| kind(ledger.looks()[*i].quantity) == name;
+        let whole = (0..ledger.looks().len()).filter(of).map(|i| (i, ledger.looks()[i].account.total() / ledger.looks()[i].account.target)).max_by(|a, b| a.1.total_cmp(&b.1));
+        let by = evidence.iter().find(|(i, _, _)| of(i));
+        if let (Some((i, w)), Some((j, e, _))) = (whole, by) {
+            summary.count(&format!("kind.{name}"), format!("whole {w:.3}@{} evidence {e:.3}@{}", ledger.looks()[i].output, ledger.looks()[*j].output));
+        }
+    }
+    if let Some(f) = &ledger.flagged {
+        summary.count("flagged", f.replace(' ', "_"));
+    }
+    for (k, note) in s.notes.iter().enumerate() {
+        summary.count(&format!("note{k}"), note.replace(' ', "_"));
+    }
+}
+
 /// The result's shown numbers and their accounts as JSON (`ZLC_DUMP`): per output the time, the held populations p,
 /// the loss, the shown error, T per axis and total with their errors, the mean velocity and the push with their errors
 /// -- what a comparison of two engines reads.
@@ -241,6 +270,7 @@ fn measure() {
                 summary.count(&format!("work.{stage}"), format!("{work:.4e}"));
             }
             tightest(&s.approximations, &mut summary);
+            by_kind(&s, &mut summary);
             from_the_log(&levels.lock().unwrap(), &mut summary);
             summary.count("digest", digest(&s));
             if let Ok(file) = std::env::var("ZLC_DUMP") {
