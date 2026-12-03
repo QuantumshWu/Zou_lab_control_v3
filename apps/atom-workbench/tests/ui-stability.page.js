@@ -64,6 +64,11 @@ await check('the labels swapped', ALL, async () => click(document.querySelector(
 await check('the labels cleared', ALL, async () => click([...document.querySelectorAll('.tab-page:not([hidden]) button')].find(node => node.textContent.trim() === '清除')));
 // A disclosure opened under the chart: nothing above it moves.
 await check('a disclosure opened', ALL, async () => { const summary = document.querySelector('.tab-page:not([hidden]) .details-card summary'); if (summary) click(summary); });
+// 跃迁矩元 (a fluent TableView): a row picked picks its pair, the table and everything else standing still.
+const transitionRows = () => [...document.querySelectorAll('.tab-page:not([hidden]) .transition-table .table-row:not(.head)')];
+if (!transitionRows().length) failures.push('跃迁矩元: no rows');
+for (const at of [0, 2]) await check(`a transition picked (${at})`, [...ALL, '.tab-page:not([hidden]) .transition-table', '.tab-page:not([hidden]) .transition-table .table-row.head > *'], async () => click(transitionRows()[at].firstElementChild));
+if (!document.querySelector('#label-first select')?.value) failures.push('a transition picked: its pair not labelled');
 // The population controls.
 await check('the population colouring switched', ALL, async () => { const select = document.querySelector('#population-mode'); select.value = [...select.options].map(o => o.value).find(v => v !== select.value); select.dispatchEvent(new Event('change', { bubbles: true })); });
 await check('the population colouring switched back', ALL, async () => { const select = document.querySelector('#population-mode'); select.value = [...select.options].map(o => o.value).find(v => v !== select.value); select.dispatchEvent(new Event('change', { bubbles: true })); });

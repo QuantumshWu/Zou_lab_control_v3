@@ -250,32 +250,20 @@ details > summary::-webkit-details-marker { display: none; }
 details > summary::before { content: ''; flex: none; width: var(--info-chevron-box); height: var(--info-chevron-box); background: var(--grey); -webkit-mask: var(--info-chevron-mask) center / 100% 100% no-repeat; mask: var(--info-chevron-mask) center / 100% 100% no-repeat; rotate: -90deg; }
 details[open] > summary::before { rotate: none; }
 details > summary > span { font-weight: 400; color: var(--muted-ink); }
-.table-scroll { overflow: auto; max-height: calc(9 * var(--table-row-h)); }
-.transition-table { width: 100%; border-collapse: collapse; text-align: left; font-variant-numeric: tabular-nums; }
-.transition-table th, .transition-table td { height: var(--table-row-h); padding: 0 var(--table-cell-pad); border-bottom: var(--edge) solid var(--divider); white-space: nowrap; }
-.transition-table th { position: sticky; top: 0; height: var(--table-header-h); background: var(--bg); font-weight: 400; color: var(--muted-ink); }
-.transition-table th:first-child { left: 0; z-index: 2; }
-.transition-table td:first-child { position: sticky; left: 0; background: var(--surface); }
-.transition-table tbody tr { cursor: pointer; }
-/* Numbers right-aligned in columns as wide as their longest value: a new value moves no column. */
-.transition-table .num { text-align: right; font-variant-numeric: tabular-nums; }
-.transition-table td.frequency { min-width: 17ch; }
-.transition-table td.rabi { min-width: 9ch; }
-.transition-table td.component { text-align: center; }
-.transition-table tbody tr:hover, .transition-table tbody tr:hover td:first-child { background: var(--accent-tint); }
+/* 跃迁矩元 (a fluent TableView, app.ts transitionTable$): nine rows high, then it scrolls; a row reads as a link to its pair. */
+.table-view.transition-table { max-height: calc(var(--table-header-h) + 9 * var(--table-row-h)); }
+.transition-table .table-row:not(.head) { cursor: pointer; }
+.transition-table .table-cell.control .katex { font-size: 1em; }
 .strength-cell { position: relative; width: calc(3 * var(--control)); height: var(--font-line); border-bottom: var(--segment-rim) solid var(--divider); }
 .strength-cell > span { position: absolute; left: 0; bottom: calc(0px - var(--segment-rim)); height: var(--segment-rim); background: var(--accent-strong); }
 .strength-cell small { position: absolute; right: 0; top: 0; color: var(--muted-ink); }
 .state-label { white-space: nowrap; }
 .solver-readouts.form { margin: var(--row-gap) 0; }
 .solver-error { margin: var(--row-gap) 0; color: var(--red-dark); white-space: normal; overflow-wrap: anywhere; }
-/* 计算详情's approximation ledger of a motion result: each approximation, its estimated error and what the engine did. */
-.ledger-table { width: 100%; margin-top: var(--row-gap); border-collapse: collapse; text-align: left; font-variant-numeric: tabular-nums; }
-.ledger-table th, .ledger-table td { height: var(--table-row-h); padding: 0 var(--table-cell-pad); border-bottom: var(--edge) solid var(--divider); }
-.ledger-table th { font-weight: 400; color: var(--muted-ink); white-space: nowrap; }
-.ledger-table .num { text-align: right; white-space: nowrap; }
-/* The closing line: the items that read zero at the column's precision, not listed one by one. */
-.ledger-table .ledger-rest td { color: var(--muted-ink); }
+/* 计算详情's approximation ledger (a fluent TableView, read only): each approximation, its estimated error and what the
+ * engine did; the items that read zero at the column's precision closed in one line under it. */
+.table-view.ledger-table { margin-top: var(--row-gap); }
+.ledger-rest { margin: var(--row-gap) 0 0; }
 .solver-details > button { margin-top: var(--row-gap); }
 
 /* ---------- 布居演化 ------------------------------------------------------ */

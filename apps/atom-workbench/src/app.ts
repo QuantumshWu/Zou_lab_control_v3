@@ -13,6 +13,7 @@ import {Menu} from '../../desktop/ui/src/fluent/menu.js';
 import {setMiddle} from '../../desktop/ui/src/fluent/elide.js';
 import {drawBadges} from '../../desktop/ui/src/pulse/widgets.js';
 import {Segmented,setChecked,switchButton,checkBox} from '../../desktop/ui/src/fluent/toggles.js';
+import {TableView} from '../../desktop/ui/src/fluent/table.js';
 import {clickState,keepLabels,labelled,swapLabels,withLabel,type LabelSlot,type StateLabels} from './transition-choice.js';
 import {offsetReading,photonFrequencyMHz,setReferenceOffset} from './reference-energy.js';
 import {typedDigits,type Reading} from './unit-input.js';
@@ -946,7 +947,8 @@ function renderDetails(hostId:string,markup:string):void{
   const host=$(hostId),next=element('div');next.innerHTML=markup;const nodes:HTMLElement[]=[];
   for(const incoming of [...next.children] as HTMLElement[]){
     const existing=[...host.children].find(el=>el.className===incoming.className) as HTMLElement|undefined;
-    if(existing){if(existing.innerHTML!==incoming.innerHTML)existing.innerHTML=incoming.innerHTML;nodes.push(existing);}else nodes.push(incoming);
+    if(existing){if(existing.dataset.markup!==incoming.innerHTML){existing.innerHTML=incoming.innerHTML;existing.dataset.markup=incoming.innerHTML;}nodes.push(existing);}
+    else{incoming.dataset.markup=incoming.innerHTML;nodes.push(incoming);}
   }
   reconcileChildren(host,nodes);
 }
@@ -962,14 +964,36 @@ function bindSelection():void{
 }
 /** The table reads the two-state readout's base and unit (ui-design.md §1.8): the chosen base for
  * every row, or under the zero-field default each row against its own two states at zero field. Only components with Ω ≠ 0 are listed. */
-function transitionTable(transitions:Transition[]):{heading:string;rows:string}{
+type TransitionRow={id:string;from:string;to:string;emission:boolean;component:string;componentTip:string;componentWords:string;frequency:string;rabi:string;strength:number};
+function transitionTable(transitions:Transition[]):{heading:string;rows:TransitionRow[]}{
   const listed=transitions.filter(t=>t.rabiMHz>0),ends=(t:Transition)=>transitionEndpoints(t,referenceStateId(scene.lasers.find(l=>l.id===t.laserId)))!;
   const fixed=pairReadout.fixedBase(scene),relative=fixed?.base.kind!=='absolute';
   const pref=pairReadout.chosenUnit(),unit:DetuningUnit=pref&&isDetuningUnit(pref)?pref:relative?'MHz':'THz';
   return {heading:fixed?readingHeading(fixed.base,scene,unit):`ν − ν(零场) / ${unit}`,rows:listed.map(t=>{
   const endpoints=ends(t),mixed=t.mixedPolarization===true,ν=photonValue(endpoints.fromId,endpoints.toId),origin=fixed?.value??photonValue(endpoints.fromId,endpoints.toId,true);
-  return `<tr data-transition="${esc(t.id)}" data-from-state="${endpoints.fromId}" data-to-state="${endpoints.toId}" tabindex="0"><td title="${endpoints.emission?'受激辐射':'吸收'}">${stateCell(endpoints.fromId)} → ${stateCell(endpoints.toId)}</td><td class="component" title="${mixed?'混合背景态：多个球分量相干耦合':t.mLabelApproximate?`光场 q=${t.q}；mF 是混合本征态的主成分标签，标签之差不是严格的 ΔmF`:`光场 q=${t.q}；原子 Δm=${endpoints.deltaM}`}" aria-label="${mixed?'混合分量':t.q===-1?'sigma minus':t.q===0?'pi':'sigma plus'}">${mixed?'混合':math(t.q===-1?'\\sigma^-':t.q===0?'\\pi':'\\sigma^+')}</td><td class="num frequency">${ν&&origin?formatNumber(inUnit(difference(ν,origin),unit),{digits:relative?9:12,signed:relative}):'—'}</td><td class="num rabi">${measuredNumber(t.rabiMHz,4)}</td><td><div class="strength-cell"><span style="width:${Math.min(100,t.strength*t.weight*100)}%"></span><small>${measuredNumber(t.strength*t.weight,4)}</small></div></td></tr>`;
-}).join('')};}
+  return {id:t.id,from:endpoints.fromId,to:endpoints.toId,emission:endpoints.emission,
+    component:mixed?'混合':math(t.q===-1?'\\sigma^-':t.q===0?'\\pi':'\\sigma^+'),
+    componentTip:mixed?'混合背景态：多个球分量相干耦合':t.mLabelApproximate?`光场 q=${t.q}；mF 是混合本征态的主成分标签，标签之差不是严格的 ΔmF`:`光场 q=${t.q}；原子 Δm=${endpoints.deltaM}`,
+    componentWords:mixed?'混合分量':t.q===-1?'sigma minus':t.q===0?'pi':'sigma plus',
+    frequency:ν&&origin?formatNumber(inUnit(difference(ν,origin),unit),{digits:relative?9:12,signed:relative}):'—',rabi:measuredNumber(t.rabiMHz,4),strength:t.strength*t.weight};
+})};}
+/** 跃迁矩元 as a fluent TableView: its rows found by their transition and its two states (a click picks the pair,
+ * as the arrows do), every column as wide as it declares. */
+const markupCell=(html:()=>string)=>(cell:HTMLElement)=>{const markup=html();if(cell.dataset.markup!==markup){cell.dataset.markup=markup;cell.innerHTML=markup;}};
+const transitionTable$=new TableView<TransitionRow>([
+  {key:'route',title:'参考态 → 末态',left:true,grow:1,fit:'5P₃/₂ · F′=3 · m=−3 → 5P₃/₂ · F′=3 · m=−3',tip:row=>row.emission?'受激辐射':'吸收',
+   control:(row,cell)=>markupCell(()=>`${stateCell(row.from)} → ${stateCell(row.to)}`)(cell)},
+  {key:'component',title:'分量',fit:'混合',tip:row=>row.componentTip,control:(row,cell)=>{markupCell(()=>row.component)(cell);cell.setAttribute('aria-label',row.componentWords);}},
+  {key:'frequency',title:'ν − ν(零场) / MHz',text:row=>row.frequency,fit:'−000 000 000.000 000 000'},
+  {key:'rabi',title:'Ω/2π / MHz',text:row=>row.rabi,fit:'0000.000'},
+  {key:'strength',title:'耦合强度',width:'calc(3 * var(--control))',tip:()=>'相对 D2 stretched cycling 跃迁的偶极强度，并乘当前偏振权重',
+   control:(row,cell)=>markupCell(()=>`<div class="strength-cell"><span style="width:${Math.min(100,row.strength*100)}%"></span><small>${measuredNumber(row.strength,4)}</small></div>`)(cell)},
+],row=>row.id);
+transitionTable$.root.classList.add('transition-table');
+transitionTable$.data=row=>({transition:row.id,fromState:row.from,toState:row.to});
+// The arrows pick a row's pair as a click does (the click is the page's delegated one, by data-transition).
+transitionTable$.chosen=id=>{const row=transitionRows.find(row=>row.id===id);if(row)applyLabels({first:row.from,second:row.to});};
+let transitionRows:TransitionRow[]=[];
 
 // ---------------------------------------------------------------- solver
 /** The page whose results are shown: 详情 reads the last analysis page. */
@@ -1195,10 +1219,19 @@ function largestApproximation(ledger:ApproximationLedger):string[]{
  * all lie under, and the largest of them. The totals above are the engine's; nothing is summed here. */
 function approximationLedger(ledger:ApproximationLedger):string{
   const {places,listed,rest}=ledgerRows(ledger.items),[largest]=rest;
-  const rows=listed.map(item=>`<tr><td>${esc(item.label)}</td><td class="num">${formatNumber(item.estimate*100,{places})}%</td><td>${esc(item.action)}</td></tr>`).join('');
-  const closing=largest?`<tr class="ledger-rest"><td colspan="3">${rest.length} 项各不到 ${formatNumber(.5*10**-places,{digits:1})}%，不逐项列出；其中最大的一项：${esc(largest.label)}，${errorPercent(largest.estimate)}</td></tr>`:'';
-  return ledger.items.length?`<table class="ledger-table"><thead><tr><th>近似</th><th class="num">估计误差</th><th>处理</th></tr></thead><tbody>${rows}${closing}</tbody></table>`:'';
+  ledgerShown=listed.map((item,at)=>({key:String(at),label:item.label,error:`${formatNumber(item.estimate*100,{places})}%`,action:item.action}));
+  const closing=largest?`<p class="note wrap ledger-rest">${rest.length} 项各不到 ${formatNumber(.5*10**-places,{digits:1})}%，不逐项列出；其中最大的一项：${esc(largest.label)}，${errorPercent(largest.estimate)}</p>`:'';
+  return ledger.items.length?`<div class="ledger-slot"></div>${closing}`:'';
 }
+/** The ledger as a fluent TableView (read only), mounted in its slot once 详情's markup is in. */
+type LedgerRow={key:string;label:string;error:string;action:string};
+let ledgerShown:LedgerRow[]=[];
+const ledgerTable$=new TableView<LedgerRow>([
+  {key:'label',title:'近似',left:true,grow:2,text:row=>row.label,tip:row=>row.label},
+  {key:'error',title:'估计误差',text:row=>row.error,fit:'000.000%'},
+  {key:'action',title:'处理',left:true,grow:3,text:row=>row.action,tip:row=>row.action},
+],row=>row.key);
+ledgerTable$.root.classList.add('ledger-table');
 /** 详情's first section: what is computed now -- the quantization axis, the levels chart's scope,
  * the sampling and the solve; then the definitions and the model, written once. */
 function renderDetailsPage():void{
@@ -1213,6 +1246,8 @@ function renderDetailsPage():void{
     `运动：光镊「${tweezer!.name}」中的单个原子在三维中运动（半经典），初始温度 ${withUnit(temperature.value,temperature.unit,{digits:6})}；原子的质心是经典质点，内态按量子跳跃演化。偏振梯度冷却的温度偏低（点粒子模型的限制，见下面“运动”的适用范围）；各轴 k_BT < ${SEMICLASSICAL_REGIME}ħω 的时刻在验证范围之外，仅供参考。能级图的长期布居 p̄(T) 是原子静止于焦点时内态的长期布居。`];
   const markup=`<section class="details-current"><h3>当前计算</h3>${[field,...motionLines,...outside,...scope,...sampling].map(line=>`<p>${esc(line)}</p>`).join('')}${solverDetails()}</section>`;
   const host=$('details-current');if(host.dataset.markup!==markup){host.dataset.markup=markup;host.innerHTML=markup;}
+  const ledgerSlot=host.querySelector('.ledger-slot');
+  if(ledgerSlot){if(ledgerTable$.root.parentElement!==ledgerSlot)ledgerSlot.replaceChildren(ledgerTable$.root);ledgerTable$.setRows(ledgerShown,null);}
   const notes=$('details-static');if(!notes.childElementCount)notes.innerHTML=definitionNotes()+modelNotes();
 }
 
@@ -1497,7 +1532,9 @@ function renderResults(allowSolve=true):void{
     // The cards' hover words say their populations (and an estimated error outside the tolerance) from the start.
     paintLevelPopulations(snapshot);
     const table=transitionTable(transitions);
-    renderDetails('levels-details',`<details class="transition-disclosure"><summary>跃迁矩元 <span>${laser?esc(laser.name):spectral}</span></summary><div class="table-scroll"><table class="transition-table"><thead><tr><th>参考态 → 末态</th><th>分量</th><th class="num">${esc(table.heading)}</th><th class="num">Ω/2π / MHz</th><th title="相对 D2 stretched cycling 跃迁的偶极强度，并乘当前偏振权重">耦合强度</th></tr></thead><tbody>${table.rows}</tbody></table></div></details>`);
+    renderDetails('levels-details',`<details class="transition-disclosure"><summary>跃迁矩元 <span>${laser?esc(laser.name):spectral}</span></summary><div class="transition-slot"></div></details>`);
+    const slot=$('levels-details').querySelector('.transition-slot');if(slot&&transitionTable$.root.parentElement!==slot)slot.replaceChildren(transitionTable$.root);
+    transitionRows=table.rows;transitionTable$.titles({frequency:table.heading});transitionTable$.setRows(transitionRows,null);
   }else if(view==='dynamics'){summary(fieldPart);renderDynamics(a);}
   else if(view==='details'){summary(fieldPart);renderDetailsPage();}
   else{
@@ -1600,7 +1637,7 @@ root.addEventListener('keydown',event=>{
     if(root.classList.contains('scene-open')){root.classList.remove('scene-open');syncLayout();toggleScene.root.focus();event.preventDefault();return;}
   }
   if(event.key!=='Enter'&&event.key!==' ')return;
-  const el=(event.target as Element).closest<HTMLElement>('g[data-state],g[data-laser-id],tr[data-transition],[data-clear-label]');if(el){event.preventDefault();el.dispatchEvent(new MouseEvent('click',{bubbles:true}));}
+  const el=(event.target as Element).closest<HTMLElement>('g[data-state],g[data-laser-id],[data-clear-label]');if(el){event.preventDefault();el.dispatchEvent(new MouseEvent('click',{bubbles:true}));}
 
 });
 window.addEventListener('pagehide',()=>cancelObsoleteSolve());
