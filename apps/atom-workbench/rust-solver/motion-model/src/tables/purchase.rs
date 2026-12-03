@@ -3,7 +3,7 @@
 //! model's `buy` then calls `buy`).
 
 use motion_core::{larger, smaller};
-use super::fit::{bounded, fill, ranks, Bounded, Residuals, Run, Samples};
+use super::fit::{bounded, fill, Bounded, Residuals, Run, Samples};
 use super::read::{node_into, tails_at, Made, NodeInputs, SegmentTable, TablePiece, TableScratch, Tables, TermsRule, KINDS};
 use crate::fold::{FoldPlan, FoldPoint as Point};
 use crate::node::flat::{Making, Node, NodeLayout};
@@ -43,11 +43,7 @@ fn assemble(fold: &FoldPlan, cache: &mut Samples, pieces: &[Bounded], orders: us
     let mut segs: Vec<SegmentTable> = fold
         .segments
         .iter()
-        .enumerate()
-        .map(|(k, s)| {
-            let (rank_w, rank_z) = ranks(fold, k);
-            SegmentTable { rank_w, rank_z, padded: s.padded as usize, offset: vec![0], coef: Vec::new() }
-        })
+        .map(|s| SegmentTable { padded: s.padded as usize, offset: vec![0], coef: Vec::new() })
         .collect();
     let mut out = Vec::with_capacity(pieces.len());
     for p in pieces {

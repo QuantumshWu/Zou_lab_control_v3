@@ -44,7 +44,7 @@ impl Sector {
     /// `14_step.md` §7 steps 1–2). Precondition: `eig` the block decomposition of g's rest part, as `of`'s. Guarantee:
     /// as `of`'s, μ from g. Work: the closure's reads, μ and C (`refill`), counted.
     pub fn of_generator(node: &Node, g: &Mat, eig: &BlockEig, t: f64) -> Result<(Sector, Work), String> {
-        let (spectrum, mut work) = spectrum_with(node, g, eig, t)?;
+        let (spectrum, mut work) = spectrum_with(node, g, eig)?;
         let n = node.dimension();
         let phases: Vec<C64> = node.beats().iter().map(|w| C64::cis(-w.value * t)).collect();
         // Each channel on its values' nonzeros, composed there, read off the node's sparse components.
@@ -73,8 +73,8 @@ impl Sector {
     /// nonzeros (`refill`), not thresholded. Work: `refill`'s.
     fn with_c(spectrum: Spectrum, channels: &[Refill<'_>]) -> (Sector, Work) {
         let (c, work) = refill(&spectrum.basis, channels);
-        let Spectrum { dimension, mu, ground_like, basis, t } = spectrum;
-        (Sector { dimension, mu, c, ground_like, basis, t }, work)
+        let Spectrum { dimension, mu, ground_like, basis } = spectrum;
+        (Sector { dimension, mu, c, ground_like, basis }, work)
     }
 }
 
@@ -95,7 +95,7 @@ pub fn generator_at(node: &Node, t: f64) -> (Mat, Work) {
 }
 
 /// The μ part of a node's channels on the generator g (`Sector::spectrum`, `Sector::of_generator`). Work: counted.
-fn spectrum_with(node: &Node, g: &Mat, eig: &BlockEig, t: f64) -> Result<(Spectrum, Work), String> {
+fn spectrum_with(node: &Node, g: &Mat, eig: &BlockEig) -> Result<(Spectrum, Work), String> {
     let n = node.dimension();
     // The channels' components, sparse: their values on the ground rows alone; the closure follows each value's
     // and each gradient's nonzero places apart, as the dense matrices' structure.
@@ -112,12 +112,12 @@ fn spectrum_with(node: &Node, g: &Mat, eig: &BlockEig, t: f64) -> Result<(Spectr
             }
         }
     }
-    spectrum_of(g, eig, t, &maps)
+    spectrum_of(g, eig, &maps)
 }
 
 /// The μ part of the generator `g` (n × n, at time t) on the dressed basis `eig`, the closure following `maps`' (each
 /// a matrix's nonzero places (row, column)) structure (`Sector::spectrum`, `Sector::build`). Work: counted.
-fn spectrum_of(g: &Mat, eig: &BlockEig, t: f64, maps: &[Vec<(usize, usize)>]) -> Result<(Spectrum, Work), String> {
+fn spectrum_of(g: &Mat, eig: &BlockEig, maps: &[Vec<(usize, usize)>]) -> Result<(Spectrum, Work), String> {
     let n = g.rows;
     let mut work = Work::default();
     // The dressed states, block after block, and V, W on the node's states.
@@ -242,7 +242,7 @@ fn spectrum_of(g: &Mat, eig: &BlockEig, t: f64, maps: &[Vec<(usize, usize)>]) ->
     }
     let mut basis = Basis { n, g: ng, v, w, pairs, full, ground, ground_at, blocks, states, pair_blocks };
     basis.pairs.shrink_to_fit();
-    Ok((Spectrum { dimension: d, mu, ground_like, basis: Arc::new(basis), t }, work))
+    Ok((Spectrum { dimension: d, mu, ground_like, basis: Arc::new(basis) }, work))
 }
 
 impl Sector {

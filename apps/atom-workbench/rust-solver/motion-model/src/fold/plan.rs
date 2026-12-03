@@ -103,9 +103,8 @@ pub(crate) struct Direct {
 /// The model fold's plan (module documentation).
 #[derive(Clone, Debug)]
 pub(crate) struct Plan {
-    /// K = P (indices into the 32, ascending) and per state its place in K.
+    /// K = P (indices into the 32, ascending).
     pub kept: Vec<usize>,
-    pub place: Vec<Option<usize>>,
     /// Per state its fast part n_s.
     pub fast: Vec<[i64; 2]>,
     pub blocks: Vec<Block>,
@@ -214,7 +213,6 @@ impl Plan {
         let frame_diagonal: Vec<f64> = (0..STATES).map(|x| -slots.value_of(&frame.states[x])).collect();
         let mut plan = Plan {
             kept,
-            place,
             fast,
             blocks,
             affine,

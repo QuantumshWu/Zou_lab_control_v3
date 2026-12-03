@@ -9,8 +9,8 @@ use super::LegacyNode as Node;
 #[test]
 fn node_nodes_made_counts() {
     let before = nodes_made();
-    let _a = Node::empty([0.0; 3], [0.0; 3], 0.0, 1, vec![0.0], 1);
-    let _b = Node::empty([0.0; 3], [0.0; 3], 0.0, 1, vec![0.0], 1);
+    let _a = Node::empty(1, vec![0.0], 1);
+    let _b = Node::empty(1, vec![0.0], 1);
     // Other tests may make nodes concurrently: at least these two.
     assert!(nodes_made() >= before + 2);
 }

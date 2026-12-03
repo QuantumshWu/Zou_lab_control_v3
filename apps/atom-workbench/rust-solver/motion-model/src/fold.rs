@@ -161,13 +161,11 @@ impl Draft {
 #[derive(Clone, Debug)]
 pub struct Rs {
     tweezer: Arc<Tweezer>,
-    p: Retained,
     pub(crate) legs: Legs,
     pub(crate) plan: DraftPlan,
     /// E_s of the request (rad/µs), for the photon frequencies.
     pub(crate) energies: Vec<f64>,
     pub(crate) carrier: f64,
-    pub(crate) kappa_escape: f64,
     /// The node's beat values, the structure's beats in order (rest first).
     pub(crate) node_beats: Vec<f64>,
     /// Per registered slot its node slot; None where the structure does not carry it (zero or dropped).
@@ -328,10 +326,8 @@ impl Rs {
             energies: tweezer.atom.energies.clone(),
             carrier: tweezer.carrier,
             tweezer,
-            p: p.clone(),
             legs: draft.legs.clone(),
             plan,
-            kappa_escape: draft.kappa_escape,
             node_beats,
             node_slot,
             registry_of,

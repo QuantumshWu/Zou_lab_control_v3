@@ -38,6 +38,9 @@ mod kinematics;
 
 pub use kinematics::Kinematics;
 mod fit;
+/// The segments' ranks (r_w, r_z), for the tests' table sizes.
+#[cfg(test)]
+pub(crate) use fit::ranks as ranks_of;
 pub(crate) mod read;
 mod purchase;
 mod glue;
@@ -90,19 +93,13 @@ use motion_core::{Mat, Vec3, C64};
 
 /// What one element class of a node is (spec §3, "同一类"): a deviation's parts of one class are divided by the
 /// class's largest element modulus at the node. Generator: the generator's cells, taken with the table terms and the
-/// direct terms written, before θ and the decay products are added; Jump: the channel elements; Lift: the lift; each
-/// with its gradient as a class of its own.
+/// direct terms written, before θ and the decay products are added; Jump: the channel elements; Lift: the lift (a
+/// gradient's parts are divided by its value's class).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) enum ElementClass {
     Generator,
-    GeneratorGradient,
     Jump,
-    JumpGradient,
     Lift,
-    LiftGradient,
-}
-
-impl ElementClass {
 }
 
 /// One segment (spec §2.2, "按系数连成段"): the elements of one "leg family × amplitude family" through one folded

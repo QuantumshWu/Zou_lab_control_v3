@@ -24,18 +24,14 @@ use motion_core::{Mat, Work, C64, COMPLEX, DIVISION};
 pub(crate) struct Unit {
     /// The tweezer beam (an index into the beams and the generators).
     pub tw: usize,
-    /// The co-rotating and counter-rotating keys over the generators (`Coupling::frequency`).
+    /// The co-rotating key over the generators (`Coupling::frequency`).
     pub co_key: Vec<i32>,
-    pub counter_key: Vec<i32>,
     /// T at unit amplitude and rest (rad/µs, 32 × 32, Hermitian): the pair part, times |a_tw|² = s at a point.
     pub pair: Mat,
     /// Λ^{tw}_â at unit amplitude (reduced: before W, 32 × 32 with the ground block alone), on the co-rotating key.
     pub channels: [Mat; 3],
     /// The physical decay Γ = Σ_a C_a†C_a (1/µs, 32 × 32).
     pub decay: Mat,
-    /// The bound Σ_c ‖H⁽ᶜ⁾‖²·max_a ‖R(E_a ± f_c)²‖ of T's change per unit Doppler shift (rad/µs per rad/µs): the
-    /// tweezer pair's Doppler dependence the s axis leaves to ΔG (`13_node.md` §2.2).
-    pub doppler_slope: f64,
     /// The Doppler powers (spec 12 §5.2, B3; the prototype's `ORDERS`, impl-n model/rs.rs l.44–47, l.751–754): T_j and
     /// Λ^tw_{â,j} for j = 1 … POWERS − 1, the j-th of (z − w_c)⁻¹ = Σ_j w_c^j R^{j+1}, w_c = s_c·δ (s_c the sign of the
     /// component's tweezer coordinate, δ = w(c_tw) the co-rotating key's Doppler shift at the point).
@@ -138,7 +134,6 @@ impl Unit {
         // The sum of the terms' moduli of every element the unit fold makes, Σ|H†||R||H|: its algebraic zeros (the
         // polarizations' and the paths' cancellations) are the elements within γ_K of it (`structure::zero`).
         let mut a_scale = vec![0.0_f64; STATES * STATES];
-        let mut slope = 0.0_f64;
         let mut powers: Vec<Mat> = (1..POWERS).map(|_| zeros(STATES, STATES)).collect();
         let mut radius = 0.0_f64;
         let mut pair_coefficients = vec![0.0_f64; POWERS];
@@ -147,7 +142,6 @@ impl Unit {
                 continue;
             }
             let hd = h.adjoint();
-            let mut largest_r2 = 0.0_f64;
             // Σ over the columns of ‖Y_{c,j}[:, col]‖², per power.
             let mut y2 = vec![0.0_f64; POWERS];
             for col in 0..STATES {
@@ -184,11 +178,9 @@ impl Unit {
                 let (rm, w) = resolvent_moduli(&spectrum.eig.right, &spectrum.eig.left, &rho);
                 work += w;
                 add_scale(&mut a_scale, col, &moduli_rows(&hd), &rm, &v);
-                largest_r2 = largest_r2.max(rho.iter().map(|z| z.re * z.re + z.im * z.im).fold(0.0, larger));
             }
             let (hn, w) = h.norm2_bound();
             work += w;
-            slope += hn * hn * largest_r2 * spectrum.eig.kappa2;
             for (c, y) in pair_coefficients.iter_mut().zip(&y2) {
                 *c += hn * y.sqrt();
             }
@@ -340,11 +332,9 @@ impl Unit {
         let unit = Unit {
             tw,
             co_key: co.frequency.clone(),
-            counter_key: counter.frequency.clone(),
             pair,
             channels,
             decay,
-            doppler_slope: slope,
             pair_powers,
             channel_powers: channel_power,
             radius,

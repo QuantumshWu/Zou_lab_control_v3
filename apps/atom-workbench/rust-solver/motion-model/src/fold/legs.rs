@@ -79,8 +79,6 @@ pub(crate) struct Legs {
     pub forms: Vec<usize>,
     /// The tweezer's beam.
     pub tw: usize,
-    /// The number of the frame's coordinates.
-    pub coordinates: usize,
     /// Per outside form (the scene's order) the largest |x_i| over the reach (every |a| ≤ 1).
     pub bounds: Vec<[f64; 9]>,
     /// The tweezer's wave number (rad/µm).
@@ -231,7 +229,7 @@ impl Legs {
         for l in hamiltonian.iter_mut().chain(channels.iter_mut()) {
             l.fast = frame.fast(&l.key);
         }
-        (Legs { families, hamiltonian, channels, forms: other, tw, coordinates, bounds, tw_wave: beams[tw].wave_number, focus }, work)
+        (Legs { families, hamiltonian, channels, forms: other, tw, bounds, tw_wave: beams[tw].wave_number, focus }, work)
     }
 }
 
@@ -292,11 +290,9 @@ impl Legs {
     }
 }
 
-/// The coefficients at one point (r, κ, t) (`Tabled::Point`).
+/// The coefficients at one point (r, κ, t) (`Tabled::Point`): its time and what the contraction reads.
 #[derive(Clone, Debug)]
 pub(crate) struct Point {
-    pub r: Vec3,
-    pub kappa: Vec3,
     pub t: f64,
     /// s and ∇s.
     pub s: f64,
@@ -308,8 +304,6 @@ pub(crate) struct Point {
     pub members: Vec<Vec<([C64; 3], [[C64; 3]; 3], f64)>>,
     /// Per outside form (all of the scene's, the tweezer's unused): x_i and ∇x_i.
     pub outside: Vec<([f64; 9], [[f64; 9]; 3])>,
-    /// max_m |w_m| over the families (rad/µs).
-    pub largest_offset: f64,
     /// The tweezer's Doppler shifts of its co-rotating key (for the photon frequencies).
     pub w_tw: f64,
 }
@@ -328,7 +322,6 @@ impl Point {
         let s = a_tw.re * a_tw.re + a_tw.im * a_tw.im;
         let ds: [f64; 3] = std::array::from_fn(|i| 2.0 * (a_tw.conj() * tw_amp.gradient[i]).re);
         let mut members = Vec::with_capacity(legs.families.len());
-        let mut largest_offset = 0.0_f64;
         for f in &legs.families {
             let mut m = Vec::with_capacity(f.beams.len());
             for (k, &l) in f.beams.iter().enumerate() {
@@ -338,7 +331,6 @@ impl Point {
                 let ae: [C64; 3] = std::array::from_fn(|q| amp.a * e[q]);
                 let dae: [[C64; 3]; 3] = std::array::from_fn(|i| std::array::from_fn(|q| amp.gradient[i] * e[q]));
                 let doppler = scene.doppler(&f.keys[k], kappa);
-                largest_offset = largest_offset.max(doppler.abs());
                 work += Work(12.0 * COMPLEX);
                 m.push((ae, dae, doppler));
             }
@@ -353,7 +345,7 @@ impl Point {
         }
         let co_generators: Vec<i32> = (0..scene.generators()).map(|g| (g == legs.tw) as i32).collect();
         let w_tw = scene.doppler(&co_generators, kappa);
-        Ok((Point { r: *r, kappa: *kappa, t, s, ds, a_tw, da_tw: tw_amp.gradient, members, outside, largest_offset, w_tw }, work))
+        Ok((Point { t, s, ds, a_tw, da_tw: tw_amp.gradient, members, outside, w_tw }, work))
     }
 
     /// A leg's coefficient of order J and its gradient. Work: 4·`COMPLEX` per family member, counted by the caller.

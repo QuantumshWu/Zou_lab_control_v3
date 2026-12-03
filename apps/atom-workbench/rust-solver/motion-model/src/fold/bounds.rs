@@ -1,11 +1,6 @@
-//! The fold's side of the strict bounds (`13_node.md` §2.2, §3): ΔG and its gradient on a piece (`residual`), the
-//! reach's per-column data (`reach_columns`), and the resolvent's moduli the unit fold's zero scales read.
+//! The fold's side of the strict bounds (`13_node.md` §3): the reach's per-column data (`reach_columns`), and the
+//! resolvent's moduli the unit fold's zero scales read.
 //!
-//! - **ΔG**: what the s axis leaves out of a folded block's generator -- every other frequency's outside form,
-//!   x_i(E_ω(r)) − x_i(E_ω(0)) with |x_i| at most its largest (`Legs::bounds`), so ‖ΔG‖ ≤ Σ 2·x̄_i·‖O_i,BB‖, and the
-//!   tweezer pair's Doppler dependence, ≤ `Unit::doppler_slope`·w_tw,max(s_hi), w_tw,max(s) = (ħ/m)(|k_tw|·κ_esc·√s
-//!   + |k_tw|²/2). The gradient side: |∇x_i| ≤ 2·x̄_i·g_ω, g_ω the largest |∇a|/|a| bound of the frequency's beams,
-//!   k + 2/w₀ + 2/z_R for a Gaussian beam, k for a plane wave.
 //! - **Reach columns**: one per (block, right leg, column), in the lift runs' order -- the fold's amplitude order.
 
 use motion_core::larger;

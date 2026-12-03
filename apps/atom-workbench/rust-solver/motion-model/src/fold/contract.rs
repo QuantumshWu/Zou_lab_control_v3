@@ -60,8 +60,6 @@ struct Coefficients {
     /// `psi[j * per + o]`, per = outputs for a jump, 1 otherwise.
     psi: Vec<C64>,
     dpsi: Vec<[C64; 3]>,
-    psi_abs: Vec<f64>,
-    dpsi_abs: Vec<f64>,
     per: usize,
     /// Per output, where it is in the model, its node slot (and its class, for a jump).
     targets: Vec<Option<(usize, usize)>>,
@@ -71,11 +69,6 @@ impl Coefficients {
     fn at(&self, j: usize, o: usize) -> usize {
         j * self.per + if self.per == 1 { 0 } else { o }
     }
-}
-
-/// |∇x| for a complex gradient, the Euclidean norm over the axes.
-fn norm3(g: &[C64; 3]) -> f64 {
-    g.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt()
 }
 
 impl Rs {
@@ -133,7 +126,6 @@ impl Rs {
         }
         let n = terms * per;
         let (mut psi, mut dpsi) = (vec![C64::ZERO; n], vec![[C64::ZERO; 3]; n]);
-        let (mut psi_abs, mut dpsi_abs) = (vec![0.0; n], vec![0.0; n]);
         for j in 0..terms {
             if static_leg && j > 0 {
                 break;
@@ -149,16 +141,14 @@ impl Rs {
                     let w = weights[o * members.len() + mi];
                     let k = j * per + o;
                     psi[k] += c * w;
-                    psi_abs[k] += c.abs() * w;
                     for i in 0..3 {
                         dpsi[k][i] += d[i] * w;
                     }
-                    dpsi_abs[k] += norm3(&d) * w;
                 }
             }
         }
         *work += Work(4.0 * COMPLEX * (terms * per * members.len()) as f64);
-        Coefficients { phi, dphi, psi, dpsi, psi_abs, dpsi_abs, per, targets }
+        Coefficients { phi, dphi, psi, dpsi, per, targets }
     }
 
 
@@ -177,7 +167,7 @@ impl Rs {
         let n = plan.kept.len();
         let n2 = n * n;
         let slots = self.node_beats.len();
-        let mut node = Node::empty(point.r, point.kappa, point.t, n, self.node_beats.clone(), STATES);
+        let mut node = Node::empty(n, self.node_beats.clone(), STATES);
         let mut work = Work::default();
         // The direct generator terms and the frame.
         work += self.direct_generator(point, &mut |row, column, k, value, gradient| {

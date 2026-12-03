@@ -92,7 +92,7 @@ fn model() -> (Mat, Vec<Mat>, Vec<Vec<usize>>) {
 /// on H (within the blocks) and on the channels. Ĝ per slot through `set_decay`.
 fn node(t: f64) -> Node {
     let (h, channels, _) = model();
-    let mut node = LegacyNode::empty([0.0; 3], [0.0; 3], t, N, vec![0.0, 7.0], 32);
+    let mut node = LegacyNode::empty(N, vec![0.0, 7.0], 32);
     let r0 = node.elements_of(0);
     node.elements[r0].copy_from_slice(&h.data);
     let r1 = node.elements_of(1);
@@ -144,7 +144,9 @@ fn node(t: f64) -> Node {
         (0, 1) => Some(1),
         _ => None,
     });
-    Node::from_legacy(&node, Class { wave_number: 0.0, spread: 0.0, absorbed: 0.0 })
+    let mut flat = Node::from_legacy(&node, Class { wave_number: 0.0, spread: 0.0, absorbed: 0.0 });
+    flat.t = t;
+    flat
 }
 
 /// The node's Ĝ(t) and channels at (t, x·v): its slots composed, the gradients times x along v, the decay moving

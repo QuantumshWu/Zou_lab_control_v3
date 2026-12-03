@@ -23,7 +23,7 @@ pub fn memory_at(node: &Node, blocks: &[Vec<usize>]) -> f64 {
     let Ok((sector, _)) = Sector::of(node, &eig, node.t) else { return f64::INFINITY };
     let Some(k) = cut(&sector) else { return f64::INFINITY };
     let Ok((fold, _)) = riccati::fold_slow(&sector, &slow_set(&sector, k)) else { return f64::INFINITY };
-    match riccati::separated(&fold, &[]) {
+    match riccati::separated(&fold) {
         (true, Some(e), _) => riccati::memory(&e.values),
         _ => f64::INFINITY,
     }

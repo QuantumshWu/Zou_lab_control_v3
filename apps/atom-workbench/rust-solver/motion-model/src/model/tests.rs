@@ -195,11 +195,12 @@ fn model_time_pgc3d_nodes() {
                     continue;
                 }
                 let st = &t.segments[k];
-                let terms = st.rank_w * st.rank_z * j;
+                let (rank_w, rank_z) = crate::tables::ranks_of(model.fold_plan(), k);
+                let terms = rank_w * rank_z * j;
                 let b = terms * m * 2 * st.padded * 8;
                 bytes += b;
                 // Each term's block contiguous (m·2·padded reals); the blocks of one (k′, k) at J = 0..j side by side.
-                lines += st.rank_w * st.rank_z * (j * m * 2 * st.padded * 8).div_ceil(64);
+                lines += rank_w * rank_z * (j * m * 2 * st.padded * 8).div_ceil(64);
             }
             eprintln!("TIME tables read a node: {} segments, m {m}, J {j}: {bytes} bytes, {lines} cache lines", t.segments.len());
             let mut flush = vec![0u8; 8 << 20];

@@ -3,12 +3,9 @@
 //! second-order fold (−B_F·C_S) ⊘ (μ_f − μ_s)), the second plain g(x₁) (so q̂ = ‖x₂ − x₁‖/‖x₁‖ is the plain map's),
 //! Anderson(5)'s mixing from the third (Walker–Ni 2011).
 //!
-//! - **Stop** from step `least` on (2 for the map), at the first of: the last ratio of successive changes below
-//!   `MAP_AGAIN`, the last change at round-off (≤ γ_d·‖x‖, `units::rounding`). The iterate before the last, x_k, is
-//!   the map's value, with what g made at x_k beside it; x_{k+1} only for the reading. The error read k against
-//!   k + 1: d_k = ‖x_{k+1} − x_k‖ relative to x_k, the ratio c to the change before, booked d_k/(1 − max(c, MAP_AGAIN))
-//!   (`before_last`: the change and the geometric tail beyond it at the stop's bound on the tail's ratio; spec 16
-//!   §3.2–§3.3).
+//! - **Stop** at the first of: the last ratio of successive changes below `MAP_AGAIN` (at the first step the ratio is
+//!   q̂ = ‖x₂ − x₁‖/‖x₁‖), the last change at round-off (≤ γ_d·‖x‖, `units::rounding`). The iterate before the last,
+//!   x_k, is the map's value (what g made at x_k is the caller's).
 //! - **Not converged** (the node unseparated): an iterate not finite, or no new least change over `STALLED_WINDOWS`
 //!   whole Anderson windows, 4·(m + 1) = 24 steps: the span is counted in Anderson(5)'s memory length m + 1 = 6 (the
 //!   iterates one least-squares step mixes) -- Anderson's change need not fall every step (its window restarts), and
@@ -19,62 +16,28 @@ use motion_core::{units, Lu, Mat, Work, COMPLEX, C64, MOVED};
 /// The constants of the rule (`motion_core::units`, spec 10 §1).
 pub(super) use motion_core::units::{ANDERSON, MAP_AGAIN, STALLED_WINDOWS};
 
-/// A stopped fixed-point iteration: its last iterate x_{k+1} (`next`) and the one before, x_k (`x`), what g made
-/// beside its value at x_k (`aux`), the change d_k relative to x_k, the ratio of its last two changes, the ratio at
-/// its second step (q̂ = ‖x₂ − x₁‖/‖x₁‖), and its steps.
-pub struct Iterated<A> {
-    pub x: Vec<C64>,
-    pub next: Vec<C64>,
-    pub aux: A,
-    pub relative: f64,
-    pub ratio: f64,
-    pub first_ratio: f64,
-    pub steps: usize,
-}
-
 /// The Frobenius norm of a flat vector. Work: 3 per element (counted by the callers' sums).
 pub(super) fn frobenius(x: &[C64]) -> f64 {
     x.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt()
 }
 
-/// The error of the iterate before the last, x_k, from the same x and c: the last change and the tail beyond it,
-/// bounded by the stop's own guarantee on the tail's ratio -- every ratio past the stop below `MAP_AGAIN`, and the
-/// last read c where it is larger -- x/(1 − max(c, MAP_AGAIN)) (the coordinator's ruling of 2026-11-25: at k = 1 the
-/// read c is q̂, the first step's size, not the tail's ratio), without bound where c ≥ 1.
-pub fn before_last(x: f64, c: f64) -> f64 {
-    if x == 0.0 {
-        0.0
-    } else if c >= 1.0 {
-        f64::INFINITY
-    } else {
-        x / (1.0 - c.max(MAP_AGAIN))
-    }
-}
-
 /// The iteration x ← g(x) from its first iterate `first` by the module's rule, d the sector's dimension (the rounding
-/// γ_d), stopping no earlier than step `least` (2: X₁ and X₂ for the map's q̂; a solve of 𝒮's value Y₂ on holds the
-/// refill). `g` returns its value, what it made beside it at that x, and its
-/// counted work. None where the iteration does not converge. Work: g's and Anderson's, added to `work`.
-pub fn fixed_point<A>(
-    first: Vec<C64>,
-    d: usize,
-    least: usize,
-    work: &mut Work,
-    mut g: impl FnMut(&[C64]) -> (Vec<C64>, A, Work),
-) -> Option<Iterated<A>> {
+/// γ_d); the last call of `g` is at the value x_k. `g` returns its value and its counted work. Whether the iteration
+/// converged. Work: g's and Anderson's, added to `work`.
+pub fn fixed_point(first: Vec<C64>, d: usize, work: &mut Work, mut g: impl FnMut(&[C64]) -> (Vec<C64>, Work)) -> bool {
     let len = first.len();
     let gamma = units::rounding(d.max(1));
     let mut x = first;
     let size1 = frobenius(&x);
     *work += Work(3.0 * len as f64);
     if !size1.is_finite() {
-        return None;
+        return false;
     }
     let mut anderson = Anderson::new(ANDERSON);
     let mut last = size1;
-    let (mut smallest, mut since, mut steps, mut first_ratio) = (size1, 0usize, 1usize, 0.0);
+    let (mut smallest, mut since, mut steps) = (size1, 0usize, 1usize);
     loop {
-        let (gx, aux, w) = g(&x);
+        let (gx, w) = g(&x);
         *work += w;
         // The second step plain (q̂ is the plain map's), Anderson's mixing from the third.
         let (next, w) = if steps >= 2 {
@@ -90,13 +53,10 @@ pub fn fixed_point<A>(
         let change = change2.sqrt();
         *work += Work((MOVED + 3.0) * len as f64);
         if !change.is_finite() {
-            return None;
+            return false;
         }
         let ratio = if last > 0.0 { change / last } else { 0.0 };
         steps += 1;
-        if steps == 2 {
-            first_ratio = ratio;
-        }
         if change < smallest {
             (smallest, since) = (change, 0);
         } else {
@@ -104,12 +64,11 @@ pub fn fixed_point<A>(
         }
         let size = frobenius(&x);
         *work += Work(3.0 * len as f64);
-        if steps >= least && (change <= gamma * size || ratio < MAP_AGAIN || size1 == 0.0) {
-            let relative = if size > 0.0 { change / size } else { 0.0 };
-            return Some(Iterated { x, next, aux, relative, ratio, first_ratio, steps });
+        if change <= gamma * size || ratio < MAP_AGAIN || size1 == 0.0 {
+            return true;
         }
         if since >= STALLED_WINDOWS * (ANDERSON + 1) {
-            return None;
+            return false;
         }
         x = next;
         last = change;

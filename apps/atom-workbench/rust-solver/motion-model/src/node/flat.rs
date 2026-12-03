@@ -813,7 +813,6 @@ impl Node {
         let n_q = if old.lift.data.is_empty() { 0 } else { old.lift.rows };
         let layout = Arc::new(NodeLayout { n, beats, classes, jump_len: jump.len(), decay_pairs: Vec::new(), n_q, patterns: Vec::new(), clears: Vec::new() });
         let mut node = Node::template(&layout);
-        (node.r, node.kappa, node.t) = (old.r, old.kappa, old.t);
         node.elements.copy_from_slice(&old.elements);
         for (k, d) in old.decay.iter().enumerate() {
             node.decay[k * n * n..(k + 1) * n * n].copy_from_slice(&d.data);
@@ -824,7 +823,6 @@ impl Node {
             node.lift = old.lift.data.clone();
             node.lift.resize(4 * n_q * n, C64::ZERO);
         }
-        node.deviation = [old.deviation.x_pop, old.deviation.x_t];
         node.work = old.work;
         node
     }

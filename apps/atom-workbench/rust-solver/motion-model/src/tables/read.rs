@@ -5,7 +5,7 @@
 use motion_core::larger;
 use motion_core::smaller;
 use super::fit::ranks;
-use super::kernel::{sum_terms_levels, KernelSource, Slopes, Term, ROWS};
+use super::kernel::{sum_terms_levels, KernelSource, Term, ROWS};
 use crate::fold::{FoldPlan, FoldPoint as Point, TableTarget};
 use crate::node::flat::{Making, Node};
 use motion_core::{Work, C64, COMPLEX, ELEMENTARY, MOVED};
@@ -33,8 +33,6 @@ pub(crate) struct TablePiece {
 /// One segment's numbers (spec §2.5): per piece `[term][d][re | im][padded]`, the pieces one after another.
 #[derive(Clone, Debug)]
 pub(crate) struct SegmentTable {
-    pub rank_w: usize,
-    pub rank_z: usize,
     pub padded: usize,
     /// Per piece its start in `coef` (pieces + 1 entries; a void piece's length 0).
     pub offset: Vec<usize>,
@@ -388,7 +386,7 @@ fn sum_levels(fold: &FoldPlan, tables: &Tables, piece: usize, sc: &mut TableScra
         sc.after.clear();
         sc.after.extend((1..=j1 - j0).map(|j| j * rw * rz));
         let table = &st.coef[st.offset[piece]..st.offset[piece + 1]];
-        let src = KernelSource { table, m: p.m, padded, t: &sc.t, slopes: Slopes::Basis(&sc.dt), inner: None };
+        let src = KernelSource { table, m: p.m, padded, t: &sc.t, dt: &sc.dt };
         let terms = std::mem::take(&mut sc.terms);
         let block = ROWS * padded;
         work += sum_terms_levels(&src, &terms, &sc.after, &mut sc.sums[k][j0 * block..j1 * block], &mut sc.whole[k]);
@@ -1284,10 +1282,7 @@ mod tests {
         let segments = coef
             .into_iter()
             .enumerate()
-            .map(|(k, c)| {
-                let (rank_w, rank_z) = ranks(&p, k);
-                SegmentTable { rank_w, rank_z, padded: p.segments[k].padded as usize, offset: vec![0, c.len()], coef: c }
-            })
+            .map(|(k, c)| SegmentTable { padded: p.segments[k].padded as usize, offset: vec![0, c.len()], coef: c })
             .collect();
         let tp = TablePiece { range: piece.range, void: false, m: piece.m, samples: piece.samples, sample_norms: piece.sample_norms, drift: piece.drift, moved: piece.moved, worst: piece.worst, bounds: piece.bounds };
         let tables = Tables { held: orders, low: 0.5, pieces: vec![tp], segments, dropped: 0.0, share: [1e-6, 1e-4], pair: [2, 2], refused: AtomicU64::new(0), beyond: AtomicU64::new(0), lean_j: [0; 2] };
