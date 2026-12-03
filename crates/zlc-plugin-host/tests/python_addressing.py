@@ -511,8 +511,6 @@ class Editor(unittest.TestCase):
         self.assertEqual((compiled['duration_ns'], state['grid_ns'], compiled['peak_sum']), (96, 8, 2000))
         self.assertEqual(state['grid_set_by'], "set by AWG1 (DAC2)'s shape 'gauss' (8 ns samples), gap 8 ns in AWG1 (DAC2) row 2, gate 1")
         self.assertEqual(state['awgs'][1]['program'][1]['repeat'], 2)
-        with self.assertRaisesRegex(ValueError, 'played by AWG1 \\(DAC2\\) row 1, AWG1 \\(DAC2\\) row 2'):
-            command('remove_shape', self.card, name='gauss')
         state = command('rename_shape', self.card, name='gauss', new_name='pi')
         self.assertEqual(state['awgs'][1]['program'][0]['shape'], 'pi')
         program[1]['items'][0]['gap_ns'] = 10
@@ -581,6 +579,28 @@ class Editor(unittest.TestCase):
             parse_shape_text(b'0.5\n-1\n')
         with self.assertRaisesRegex(ValueError, 'on every line'):
             parse_shape_text(b'0.5,1\n0.5\n')
+
+    def shaped(self):
+        command('import_shape', self.card, path=self.file('g.txt', b'0.5\n1\n0.5\n'), sample_ns=8, name='gauss')
+        command('set_tones', self.card, awg=1, tones=[{'index': k, 'frequency_hz': 5, 'idle': 0, 'phase': 0, 'label': ''} for k in (0, 1)])
+        return command('set_program', self.card, awg=1, items=json.dumps(
+            [{'tones': [0], 'shape': 'gauss', 'scale': 1000}, {'repeat': 2, 'items': [{'tones': [1], 'shape': 'gauss', 'scale': 500}]}]))
+
+    def test_a_shape_a_gate_plays_can_be_removed_and_the_gate_stays_a_draft(self):
+        self.assertTrue(self.shaped()['awgs'][1]['compiled']['ok'])
+        state = command('remove_shape', self.card, name='gauss')
+        self.assertEqual(state['shapes'], [])
+        self.assertEqual([item.get('shape') for item in state['awgs'][1]['program']], ['gauss', None])
+        self.assertEqual(state['awgs'][1]['compiled']['issues'],
+                         ["AWG1 (DAC2) row 1: no shape named 'gauss'", "AWG1 (DAC2) row 2, gate 1 (repeat 1): no shape named 'gauss'",
+                          "AWG1 (DAC2) row 2, gate 1 (repeat 2): no shape named 'gauss'"])
+        self.assertFalse(state['write_enabled'])
+        self.assertIn("Shape 'gauss' removed; AWG1 (DAC2) row 1, AWG1 (DAC2) row 2 name no shape now", state['status'])
+        with self.assertRaisesRegex(ValueError, "no shape named 'gauss'"):
+            command('remove_shape', self.card, name='gauss')
+        # A block with no gates yet is a draft too.
+        state = command('set_program', self.card, awg=1, items=json.dumps([{'repeat': 2, 'items': []}]))
+        self.assertEqual(state['awgs'][1]['compiled']['issues'], ['AWG1 (DAC2) row 1: a block has no gates'])
 
     def test_trigger_once_starts_a_sequence_that_plays_once_and_there_is_no_stop(self):
         command('import_shape', self.card, path=self.file('f.txt', b'1\n'), sample_ns=4)

@@ -248,8 +248,8 @@ def gate_from_json(item: object, what: str) -> Gate:
 
 def program_from_json(items: object) -> tuple[Gate | Repeat, ...]:
     """A program as the window sends it: gates ``{tones, shape, scale, phase?, gap_ns?, with_previous?}`` and
-    blocks ``{repeat, items: [gate, ...]}``; anything else is refused.  A gate with no tones or no shape yet is a
-    draft the compiler lists, not a refusal here (SPEC §7.2)."""
+    blocks ``{repeat, items: [gate, ...]}``; anything else is refused.  A gate with no tones or no shape yet, or a block
+    with no gates yet, is a draft the compiler lists, not a refusal here (SPEC §7.2)."""
 
     if not isinstance(items, (list, tuple)):
         raise ValueError("a program is a list of gates and repeat blocks")
@@ -260,8 +260,8 @@ def program_from_json(items: object) -> tuple[Gate | Repeat, ...]:
             _known(item, ("repeat", "items"), what)
             count = integer(item["repeat"], f"{what} repeat")
             inner = item.get("items")
-            if not isinstance(inner, (list, tuple)) or not inner:
-                raise ValueError(f"{what}: a repeat block needs its gates")
+            if not isinstance(inner, (list, tuple)):
+                raise ValueError(f"{what}: a repeat block's items are a list of gates")
             program.append(Repeat(count, tuple(gate_from_json(gate, f"{what}, gate {k + 1}") for k, gate in enumerate(inner))))
         else:
             program.append(gate_from_json(item, what))

@@ -275,6 +275,8 @@ def compile_awg(config: AwgConfig, shapes: Mapping[str, Shape] | Sequence[Shape]
         if isinstance(item, Repeat):
             if item.repeat < 1:
                 issues.append(f"{label} row {row + 1}: a block repeats at least once")
+            if not item.items:
+                issues.append(f"{label} row {row + 1}: a block has no gates")
             if item.items and item.items[0].with_previous:
                 issues.append(f"{label} row {row + 1}: a block's first gate cannot start with the row before the block")
             for iteration in range(max(item.repeat, 0)):

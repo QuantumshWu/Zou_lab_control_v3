@@ -358,13 +358,15 @@ class AddressingEditor:
         self._say(f"Shape {name!r} renamed {new_name!r} (and in the programs); card unchanged")
 
     def remove_shape(self, name: str) -> None:
+        """The shape taken out of the library.  A gate that played it stays in the draft, naming a shape that is not
+        there: the compiler lists it and Write waits, as for a gate with no shape yet (SPEC §7.2)."""
+
         if self.draft.shape(name) is None:
             raise ValueError(f"no shape named {name!r}")
         uses = _uses(self.draft, name)
-        if uses:
-            raise ValueError(f"shape {name!r} is played by {', '.join(uses)}: change those rows first")
         self.draft = replace(self.draft, shapes=tuple(shape for shape in self.draft.shapes if shape.name != name))
-        self._say(f"Shape {name!r} removed; card unchanged")
+        self._say(f"Shape {name!r} removed" + (f"; {', '.join(uses)} name no shape now: change them before Write"
+                                               if uses else "") + "; card unchanged", "warning" if uses else "idle")
 
     # ---------------------------------------------------------------- files
     def import_csv(self, awg: int, path: str, segment_ns: int) -> None:
@@ -541,7 +543,7 @@ EDITOR_COMMANDS = (
             file=FileParam("path", "read")),
     Command("editor_rename_shape", "Rename a shape, and every gate that plays it.", _card_command("rename_shape"),
             (AuthoringField("name", "str", "Shape", required=True), AuthoringField("new_name", "str", "New name", required=True))),
-    Command("editor_remove_shape", "Remove a shape no gate plays (refused, naming the rows, while one does).",
+    Command("editor_remove_shape", "Remove a shape; a gate that played it stays, listed by the compiler until changed.",
             _card_command("remove_shape"), (AuthoringField("name", "str", "Shape", required=True),)),
     Command("editor_write", "Compile the draft and write it to the card (both outputs), each then waiting for its trigger; "
             "on success it is the saved configuration. Refused with every reason when it does not compile.",
