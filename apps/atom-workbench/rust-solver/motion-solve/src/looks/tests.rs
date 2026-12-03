@@ -35,6 +35,8 @@ fn the_model_error_is_linear_between_times_and_none_where_unread() {
     assert_eq!(ModelAccount::default().error(2.0, Quantity::Loss), None);
 }
 
+/// The rows and the loss at the population target; T, the velocity and the push over the held share 1 − L (FINAL
+/// §2.6, §2.9).
 #[test]
 fn quantities_list_rows_loss_and_motion_with_their_targets() {
     let e = |value| Estimate { value, se: Some(0.01), groups: 4 };
@@ -55,9 +57,15 @@ fn quantities_list_rows_loss_and_motion_with_their_targets() {
     assert_eq!(q.len(), 2 + 1 + 1 + 1 + 1);
     assert!(q.iter().filter(|x| matches!(x.0, Quantity::Row(_) | Quantity::Loss)).all(|x| x.2 == POPULATION_TARGET));
     let push = q.iter().find(|x| x.0 == Quantity::Push(1)).unwrap();
-    assert_eq!(push.2, (TEMPERATURE_TARGET * 3.0_f64).max(0.05 / 2.0));
+    assert_eq!(push.2, (TEMPERATURE_TARGET * 3.0_f64).max(0.05 / 2.0) / 0.9);
     let velocity = q.iter().find(|x| x.0 == Quantity::Velocity(0)).unwrap();
-    assert_eq!(velocity.2, 0.05);
+    assert_eq!(velocity.2, 0.05 / 0.9);
+    let t = q.iter().find(|x| x.0 == Quantity::Temperature).unwrap();
+    assert_eq!(t.2, temperature_target(10.0, 0.0) / 0.9);
+    // Nothing held: no target for the held atoms' quantities.
+    let gone = Outputs { loss: e(1.0), ..o.clone() };
+    assert_eq!(target(&gone, Quantity::Temperature, [1.0; 3], &scales), None);
+    assert_eq!(target(&gone, Quantity::Loss, [1.0; 3], &scales), Some(POPULATION_TARGET));
 }
 
 #[test]
@@ -96,4 +104,18 @@ fn the_accounts_s_is_the_looks_own_interval() {
     assert_eq!(own_interval(&e), student_t_quantile(21.0, 0.5 * two_sided_tail()) * 0.01);
     assert!(own_interval(&e) < e.interval(two_sided_tail(), 4731).unwrap());
     assert_eq!(own_interval(&Estimate { se: None, ..e }), f64::INFINITY);
+}
+
+/// The loss's interval is no narrower than Wilson's on its events (FINAL §5 item 7): with no event the jackknife reads
+/// none, Wilson z²/(N + z²); with many events the jackknife's own rules where it is wider; other quantities their own.
+#[test]
+fn the_loss_interval_counts_its_events() {
+    let none = Estimate { value: 0.0, se: Some(0.0), groups: 11 };
+    let s = interval(Quantity::Loss, &none, 88);
+    assert!((s - 4.0 / 92.0).abs() < 1e-15, "{s}");
+    assert_eq!(interval(Quantity::Row(0), &none, 88), 0.0);
+    let many = Estimate { value: 0.5, se: Some(0.2), groups: 11 };
+    assert_eq!(interval(Quantity::Loss, &many, 88), own_interval(&many));
+    assert_eq!(need_on(88, 0.1, 0.0), None);
+    assert!((need_on(88, 0.1, 0.01).unwrap() - 88.0).abs() < 1e-12);
 }

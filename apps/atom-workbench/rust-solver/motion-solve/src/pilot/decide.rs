@@ -13,11 +13,16 @@
 //!   and on the way's (g_o, μ_o, v_o) F_o = max(μ_o + z·se_o, 0) + t(g_o − 1)·se_o.
 //! - **The prices** (item 5): R_S the least over the standable levels read of (N − n)⁺·w, N there the expected count
 //!   over the reads' own distribution (§11; `product::expected_count`); R_D = n(w_τ + w_2τ) + (N_D − 2n)⁺·w_τ;
-//!   R_F = n·w_τ/2 + (N_F − n)⁺·w_τ/2, w_τ/2 = w_τ²/w_2τ; a count of none (no room, over the cap) is infinite. Every
-//!   price infinite: the next level where there is one, else more pairs where room is left, else the end.
+//!   R_F = n·w_τ/2 + (N_F − n)⁺·w_τ/2, w_τ/2 = w_τ²/w_2τ; a count of none (no room, over the cap) is infinite.
+//! - **Every price infinite** (no way reaches a standable level in one move): of the ways that exist, the one whose
+//!   largest far end after it is the least -- the move that brings the binding look nearest its room; on a tie the next
+//!   level --, else the end. Doubling halves a far end the noise holds, the next level one the step error holds: S2
+//!   5 ms reads its loss on decorrelated pairs with F 19.7 now, 9.2 after doubling and 19.7 at the next level, where
+//!   "the next level first" went down the ladder at twice the time a level and never stood (FINAL §2.6 had it so).
 
 use super::PairRead;
 use crate::looks::quantile;
+use motion_core::larger;
 use motion_core::units::ORDER;
 use motion_stats::Read;
 
@@ -155,12 +160,14 @@ pub(crate) fn price(
         Some(Way::Double)
     } else if r_f.is_finite() {
         Some(Way::Finer)
-    } else if finer {
-        Some(Way::Finer)
-    } else if double {
-        Some(Way::Double)
     } else {
-        None
+        let largest = |far: &[f64]| far.iter().copied().fold(0.0, larger);
+        match (double, finer) {
+            (true, true) if largest(&ahead.double) < largest(&ahead.finer) => Some(Way::Double),
+            (_, true) => Some(Way::Finer),
+            (true, false) => Some(Way::Double),
+            (false, false) => None,
+        }
     };
     Priced { prices, counts: [n_s, n_d, n_f], way }
 }

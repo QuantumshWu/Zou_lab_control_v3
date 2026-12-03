@@ -15,12 +15,16 @@
 //! - **One decision a read** (`decide`): stand, double this level's pairs, or read the next level, each priced as the
 //!   work from now on plus the product's after it; the booking's far end F = max(x, 0) + t·se at one look's tail
 //!   (`PairRead::far`). Among the levels that may stand, the least price stands.
+//! - **No refusal** (FINAL §2.6): where no level read may stand -- the ladder's bottom or the trajectory cap reached
+//!   first --, the level read whose largest step error is the least is taken, flagged (`Settled::short`).
+//! - **The held share**: T's, the velocity's and the push's step errors are read against their targets over the held
+//!   share 1 − L of the run level (`looks::target`), as the ledger books them.
 //! - **`Settled`**: τ, c per output and quantity (the window's far end at the output's time), the run level's tally;
 //!   the pilot's run-level trajectories stay in the result.
 
 use motion_core::larger;
 use motion_core::smaller;
-use crate::looks::{quantile, quantities, relative_target, temperature_target, two_sided_tail, ModelAccount, Scales};
+use crate::looks::{estimate_of, quantile, quantities, target, two_sided_tail, ModelAccount, Scales};
 use crate::checkpoint::Progress;
 use crate::messages::{Outbox, Stage};
 use crate::product::{interim, Accounting};
@@ -50,6 +54,8 @@ pub struct Settled {
     pub(crate) tally: Tally,
     /// The groups the pilot ran.
     pub groups: usize,
+    /// No level read may stand: this one has the least step error, not within its targets (flagged in the ledger).
+    pub short: bool,
 }
 
 /// One look of a pair (spec intro): a quantity on a window between two neighbouring analysis times.
@@ -134,6 +140,23 @@ pub(crate) fn step_verdict(reads: &[Read]) -> Verdict {
     }
 }
 
+/// The share of a level's step attempts its scheme refused, over the steps taken (`Outcome::refused`, `steps`).
+pub(crate) fn refused_share(runs: &[(Trajectory, Outcome)]) -> f64 {
+    let (refused, steps) = runs.iter().fold((0u64, 0u64), |a, (_, o)| (a.0 + o.refused, a.1 + o.steps));
+    if steps == 0 {
+        0.0
+    } else {
+        refused as f64 / steps as f64
+    }
+}
+
+/// The refused share above which a level is not taken as converged (FINAL §5 item 7): a step the scheme refuses is
+/// halved, so such a level is not run at its τ, and the accepted steps beside the refused ones sit at the scheme's
+/// edge. Measured (LIMIT_J3 P2.3, "仪表步/步"): S2's 9-state level at 0.475 µs refused 0.47 of its steps and read its loss
+/// +0.050 ± 0.015 off; the levels below refused 0.02–0.03 and 0.006. The plan's number (1.1 attempts a step), not
+/// derived.
+pub(crate) const MOST_REFUSED_SHARE: f64 = 0.1;
+
 /// The stage log's account of a level's runs by their fate -- held, lost, unresolved, failed -- with the median
 /// and the latest end time of each that ended early.
 fn fates(runs: &[(Trajectory, Outcome)]) -> String {
@@ -193,13 +216,7 @@ pub(crate) fn analysed(o: &Outputs) -> Vec<Option<Estimate>> {
 
 /// The estimate of a quantity in the outputs.
 fn value_of(o: &Outputs, q: Quantity) -> Option<f64> {
-    match q {
-        Quantity::Row(s) => o.rows.get(s).map(|e| e.value),
-        Quantity::Loss => Some(o.loss.value),
-        Quantity::Temperature => o.temperature_total.map(|e| e.value),
-        Quantity::Push(a) => o.push[a].map(|e| e.value),
-        Quantity::Velocity(a) => o.velocity[a].map(|e| e.value),
-    }
+    estimate_of(o, q).map(|e| e.value)
 }
 
 /// The quantities a pair reads the step error of, in one order (the old engine's `STEPPED`): the loss, every shown
@@ -211,18 +228,6 @@ fn stepped(rows: usize) -> Vec<Quantity> {
     q.extend((0..3).map(Quantity::Velocity));
     q.extend((0..3).map(Quantity::Push));
     q
-}
-
-/// A quantity's target at a time, of the run level's outputs `o` there (spec intro; `looks`): the population target
-/// on the loss and the rows; T's δT, the velocity's and the push's relative targets with their floors -- the push's
-/// over its window's half width `halves` there; none where the outputs do not read it.
-fn target_of(o: &Outputs, q: Quantity, halves: [f64; 3], scales: &Scales) -> Option<f64> {
-    match q {
-        Quantity::Loss | Quantity::Row(_) => Some(POPULATION_TARGET),
-        Quantity::Temperature => o.temperature_total.map(|t| temperature_target(t.value, scales.t_sc)),
-        Quantity::Velocity(a) => o.velocity[a].map(|v| relative_target(v.value, scales.v_sc)),
-        Quantity::Push(a) => o.push[a].map(|p| relative_target(p.value, scales.v_sc / halves[a])),
-    }
 }
 
 /// The half widths of an output's windows.
@@ -322,7 +327,7 @@ pub(crate) fn pair_core(
     for wi in 1..times.len() {
         let (a, b) = (wi - 1, wi);
         for q in stepped(rows) {
-            let unit = |k: usize| target_of(&levels[at[k]].fine.0, q, halves_at(schedule, times[k]), &scales).filter(|u| *u > 0.0);
+            let unit = |k: usize| target(&levels[at[k]].fine.0, q, halves_at(schedule, times[k]), scales).filter(|u| *u > 0.0);
             let level = |x: &Outputs, y: &Outputs| -> Option<f64> { Some(richardson(value_of(x, q)? - value_of(y, q)?, 2.0, ORDER as f64)) };
             // e₁ of the pair (τ, 2τ); e(2τ) of the pair above (2τ, 4τ), uncarried; e₁ − e(2τ)/2^p, the order's.
             let own = window_read(&times, [a, b], g, &mut work, &|k: usize, leave: Option<usize>| {
@@ -518,6 +523,8 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
     let mut read_at: HashMap<u64, PairRead> = HashMap::new();
     let mut expect: Option<(decide::Way, Vec<(PairLook, f64)>)> = None;
     let mut counted: Vec<(f64, f64, usize, usize, usize)> = Vec::new();
+    // Before any level may stand, the level read with the least largest step error (the fallback, FINAL §2.6).
+    let mut least_step: Option<(f64, Settled)> = None;
     loop {
         outbox.stage(Stage::Pilot { rung, tau: ladder.rungs[rung] });
         let tau = ladder.rungs[rung];
@@ -584,7 +591,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
                     quantities(o, schedule.halves[k], &scales).into_iter().filter_map(|(q, _, target)| read.share_with(o.t, q, far).map(|c| (q, c * target))).collect()
                 })
                 .collect();
-            let held = Settled { tau, rung, step_errors, tally: Tally::default(), groups };
+            let held = Settled { tau, rung, step_errors, tally: Tally::default(), groups, short: false };
             let accounting = Accounting { model, errors: Some(errors), settled: Some(&held) };
             crate::product::ledger(schedule, &accounting, fine, &outputs, setup.hbar_over_mass).0
         };
@@ -604,7 +611,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
                 if o.t == 0.0 {
                     continue;
                 }
-                all.extend(quantities(o, schedule.halves[k], &scales).into_iter().map(|(q, e, _)| Drift { value: e.value, aim: aim(q, Some(k)) }));
+                all.extend(quantities(o, schedule.halves[k], &scales).into_iter().map(|(q, e, _)| Drift { value: e.value, aim: aim(q, Some(k)), held: 1.0 - o.loss.value }));
             }
             all
         };
@@ -625,7 +632,9 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         let doubled = (2 * groups * motion_core::units::GROUP) as u64 <= MOST_TRAJECTORIES;
         let stood = settled.iter().map(|s| s.0).fold(f64::INFINITY, smaller);
         let refused = read.not_asymptotic.iter().any(|&b| b);
-        let priced = decide::price(&ahead, n, [w_t, w_2t, w_h], stood, !refused, doubled, next.is_some(), &count, &stand);
+        let refusals = refused_share(&fine.runs);
+        let standable = !refused && refusals <= MOST_REFUSED_SHARE;
+        let priced = decide::price(&ahead, n, [w_t, w_2t, w_h], stood, standable, doubled, next.is_some(), &count, &stand);
         trace::line("pilot", || {
             let worst = (0..ahead.now.len()).max_by(|&a, &b| ahead.now[a].total_cmp(&ahead.now[b]));
             let look = worst.map_or("none".to_string(), |i| {
@@ -647,9 +656,20 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
             });
             let most = |v: &[f64]| v.iter().copied().fold(0.0_f64, larger);
             let c = |x: Option<f64>| x.map_or("none".to_string(), |x| format!("{x:.0}"));
+            // Where standing has no count: the look whose room is gone (A < ε, A² + c² ≥ ε²), else the cap.
+            let blocked = if priced.counts[0].is_none() {
+                let ledger = ledger_on(&ahead.now);
+                let gone = ledger.looks().iter().filter(|l| l.account.model < l.account.target && !(crate::product::room_of(l) > 0.0)).max_by(|a, b| (a.account.step / a.account.target).total_cmp(&(b.account.step / b.account.target)));
+                gone.map_or("; standing: no room-less look, the stop beyond the cap".to_string(), |l| {
+                    format!("; standing: no room at {:?} output {} (A {:.3e}, c {:.3e}, ε {:.3e})", l.quantity, l.output, l.account.model, l.account.step, l.account.target)
+                })
+            } else {
+                String::new()
+            };
             format!(
-                "rung {rung}: {n} pairs{}: R_S {:.3e} (here N {}, on the read {}), R_D {:.3e} (N {}), R_F {:.3e} (N {}); w tau {w_t:.3e} 2tau {w_2t:.3e} tau/2 {w_h:.3e}; the largest F {:.3} F_D {:.3} F_F {:.3}; the worst look {look}: {}",
+                "rung {rung}: {n} pairs{}{}: R_S {:.3e} (here N {}, on the read {}), R_D {:.3e} (N {}), R_F {:.3e} (N {}); w tau {w_t:.3e} 2tau {w_2t:.3e} tau/2 {w_h:.3e}; the largest F {:.3} F_D {:.3} F_F {:.3}; the worst look {look}: {}",
                 if refused { ", order refuted" } else { "" },
+                if refusals > MOST_REFUSED_SHARE { format!(", {refusals:.3} of its steps refused") } else { String::new() },
                 priced.prices[0],
                 c(priced.counts[0]),
                 point.get().map_or("none".to_string(), |x: usize| x.to_string()),
@@ -661,13 +681,18 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
                 most(&ahead.double),
                 most(&ahead.finer),
                 priced.way.map_or("the end".to_string(), |w| format!("{w:?}"))
-            )
+            ) + &blocked
         });
+        // The level's largest step error as a share of its target: what the fallback takes the least of.
+        let largest = (0..read.reads.len()).map(|i| read.step_share(i)).fold(0.0, larger);
         if let Some(c) = priced.counts[0] {
             let here = (c - n as f64).max(0.0) * w_t;
             let step_errors = step_errors_at(&read, schedule, &outputs, &scales);
             counted.push((here, c, point.get().unwrap_or(0), rung, n));
-            settled.push((here, Settled { tau, rung, step_errors, tally: fine.clone(), groups }));
+            settled.push((here, Settled { tau, rung, step_errors, tally: fine.clone(), groups, short: false }));
+        } else if settled.is_empty() && least_step.as_ref().is_none_or(|(l, _): &(f64, Settled)| largest.total_cmp(l).is_lt()) {
+            let step_errors = step_errors_at(&read, schedule, &outputs, &scales);
+            least_step = Some((largest, Settled { tau, rung, step_errors, tally: fine.clone(), groups, short: true }));
         }
         match priced.way {
             Some(decide::Way::Double) => {
@@ -684,15 +709,17 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         }
     }
     let least = counted.iter().min_by(|a, b| a.0.total_cmp(&b.0)).copied();
-    trace::line("pilot", || match least {
-        Some((r, c, p, at, n)) => format!("stood at rung {at} on {n} pairs: R {r:.3e}, the product's count {c:.0} in expectation ({p} on the read)"),
-        None => "no level read may stand".to_string(),
-    });
     let best = settled.into_iter().min_by(|a, b| a.0.total_cmp(&b.0)).map(|s| s.1);
-    match best {
-        Some(s) => Ok((s, work)),
-        None => Err(format!("先导在梯子底（{} 步）仍读不出在目标内的步长误差", motion_core::units::MOST_STEPS)),
-    }
+    let (chosen, largest) = match (best, least_step) {
+        (Some(s), _) => (s, None),
+        (None, Some((largest, s))) => (s, Some(largest)),
+        (None, None) => unreachable!("the pilot reads one level at least"),
+    };
+    trace::line("pilot", || match (least, largest) {
+        (Some((r, c, p, at, n)), _) => format!("stood at rung {at} on {n} pairs: R {r:.3e}, the product's count {c:.0} in expectation ({p} on the read)"),
+        (None, largest) => format!("no level read may stand: rung {} on {} groups taken, its largest step error {:.3} of its target", chosen.rung, chosen.groups, largest.unwrap_or(f64::NAN)),
+    });
+    Ok((chosen, work))
 }
 
 mod decide;

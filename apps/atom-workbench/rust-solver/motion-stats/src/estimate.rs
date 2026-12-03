@@ -605,13 +605,20 @@ pub fn sidak(p: f64, m: usize) -> f64 {
     -((-p).ln_1p() / m as f64).exp_m1()
 }
 
-/// The unseen share (spec §3): Wilson's far end of n hits in N independent draws at z,
-/// (n + z²/2 + z·√(n(N − n)/N + z²/4))/(N + z²); z²/(N + z²) at n = 0. The one way it is written. Work: a few +
-/// `DIVISION`.
+/// The unseen share (spec §3): Wilson's far end of n hits in N independent draws at z (`wilson`); z²/(N + z²) at
+/// n = 0. Work: a few + `DIVISION`.
 pub fn unseen(hits: u64, draws: u64, z: f64) -> f64 {
-    let (n, total) = (hits as f64, draws as f64);
-    let spread = if draws != 0 { n * (total - n) / total } else { 0.0 };
-    (n + 0.5 * z * z + z * (spread + 0.25 * z * z).sqrt()) / (total + z * z)
+    wilson(hits as f64, draws as f64, z).1
+}
+
+/// Wilson's interval of n hits in N independent draws at z: (n + z²/2 ∓ z·√(n(N − n)/N + z²/4))/(N + z²), n and N
+/// real (a rate's hits at a count it is carried to). The one way it is written: the unseen share's far end, the loss's
+/// interval on its events. Work: a few + 2 `DIVISION`.
+pub fn wilson(hits: f64, draws: f64, z: f64) -> (f64, f64) {
+    let (n, total) = (hits, draws);
+    let spread = if draws != 0.0 { n * (total - n) / total } else { 0.0 };
+    let half = z * (spread + 0.25 * z * z).sqrt();
+    ((n + 0.5 * z * z - half) / (total + z * z), (n + 0.5 * z * z + half) / (total + z * z))
 }
 
 impl Estimate {

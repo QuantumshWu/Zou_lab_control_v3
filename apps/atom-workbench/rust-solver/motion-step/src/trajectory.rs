@@ -97,6 +97,9 @@ pub struct Outcome {
     pub fate: Fate,
     /// The constant steps taken.
     pub steps: u64,
+    /// The step attempts the scheme refused (each halved). Reader: motion-solve's pilot, which does not stand on a
+    /// level whose refused share is too large (`pilot::refused_share`).
+    pub refused: u64,
     /// The jumps made (the photons emitted).
     pub jumps: u64,
     /// Σ k_c² over the emitted photons (rad²/µm²): with `jumps`, the mean k² of T_sc's recoil temperature
@@ -182,6 +185,7 @@ struct Run<'m> {
     work: f64,
     photons: (u64, f64),
     steps: u64,
+    refused: u64,
     /// The constant step (µs).
     tau: f64,
     /// The index of the next stop to read.
@@ -225,6 +229,7 @@ impl<'m> Run<'m> {
             Err(StepError::Failed(reason)) => Some(Fate::Failed { t: t0, reason }),
             Err(StepError::Refused(refused, spent)) => {
                 self.work += spent.0;
+                self.refused += 1;
                 (self.state, self.brownian.branch) = before;
                 if 0.5 * h <= rounding(4) * t0.abs().max(h) {
                     return Some(Fate::Failed { t: t0, reason: format!("refused to the time's round-off: {}", refused.reason) });
@@ -286,7 +291,7 @@ impl Trajectory {
             psi[p] = C64::ONE;
         }
         let state = State { t: 0.0, r: self.start.r, kappa: self.start.kappa, psi, jumps: 0, log_norm: 0.0 };
-        Run { ctx, state, brownian, windows: Windows::new(reads), readings: Vec::new(), deviation: (0.0, 0.0), walked: Walked::default(), work: 0.0, photons: (0, 0.0), steps: 0, tau, next_stop: 0 }
+        Run { ctx, state, brownian, windows: Windows::new(reads), readings: Vec::new(), deviation: (0.0, 0.0), walked: Walked::default(), work: 0.0, photons: (0, 0.0), steps: 0, refused: 0, tau, next_stop: 0 }
     }
 
     /// The run to the end at the constant step τ, reading at `stops` (spec §9). Precondition: τ inside the stability
@@ -318,6 +323,7 @@ impl Trajectory {
             work: Work(run.work),
             fate,
             steps: run.steps,
+            refused: run.refused,
             jumps: run.photons.0,
             photon_k2: run.photons.1,
             walked: run.walked,

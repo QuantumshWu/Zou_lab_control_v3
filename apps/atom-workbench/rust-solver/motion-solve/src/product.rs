@@ -8,10 +8,11 @@
 //!   on the shown quantities no fewer than the unseen share gives (`pilot::unseen_count`). Where the needs are met and
 //!   the evidence still undecided, one group.
 //! - **Stop**: every quantity under a target within it; or `MOST_TRAJECTORIES`. A look with A² + c² ≥ ε², which no
-//!   trajectory count lowers, is not chased; the ledger flags it.
+//!   trajectory count lowers, is not chased; nor is an unread one (fewer than two groups read it: a held atoms'
+//!   quantity where almost none is held); the ledger flags both.
 
 use motion_core::larger;
-use crate::looks::{evidence, kind, need_of, own_interval, quantities, ModelAccount, Scales, Strict, UNMEASURED};
+use crate::looks::{evidence, held_target, interval, kind, need_on, own_interval, quantities, relative_target, temperature_target, ModelAccount, Scales, Strict, UNMEASURED};
 use crate::messages::{Outbox, Stage};
 use crate::observe::{photon_k2, Schedule};
 use crate::pilot::{unseen_count, Settled};
@@ -60,12 +61,13 @@ pub(crate) fn stop_count(looks: &[Look], read_on: usize, start: usize) -> Option
 }
 
 /// A look's room ε² − A² − c².
-fn room_of(l: &Look) -> f64 {
+pub(crate) fn room_of(l: &Look) -> f64 {
     l.account.target * l.account.target - l.account.model * l.account.model - l.account.step * l.account.step
 }
 
 /// How a look's target moves (`LIMIT_P_pilot_spread.md` §11) with its estimate -- the rows and the
-/// loss not; the total T by `temperature_target`; the velocity and the push by `relative_target` on their floors.
+/// loss not; the total T by `temperature_target`; the velocity and the push by `relative_target` on their floors;
+/// each of these over its held share (`looks::held_target`).
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Aim {
     Fixed,
@@ -78,13 +80,16 @@ pub(crate) enum Aim {
 pub(crate) struct Drift {
     pub value: f64,
     pub aim: Aim,
+    /// The held share 1 − L at the look's output.
+    pub held: f64,
 }
 
 /// The count on one draw (z, w) of the reads' own distribution (§11.1 item 3), or on the read itself (none): at N,
 /// with f = n/N, the estimate x̂ + z·(se/√w)·√(1 − f), the target by its aim there, the SE se·√(f·(f + (1 − f)/w)).
 /// None where a chased look's room is gone at some N read, or the stop is not reached by `MOST_TRAJECTORIES`.
 fn drawn_count(looks: &[Look], draw: Option<(&[Drift], f64, f64)>, read_on: usize, start: usize) -> Option<usize> {
-    let chased: Vec<(usize, &Look)> = looks.iter().enumerate().filter(|(_, l)| room_of(l) > 0.0).collect();
+    // The looks a count can bring within (`ledger`'s chased looks).
+    let chased: Vec<(usize, &Look)> = looks.iter().enumerate().filter(|(_, l)| room_of(l) > 0.0 && l.read.se.is_finite()).collect();
     let at = |n: usize| -> Option<(Verdict, Vec<f64>)> {
         let f = read_on as f64 / n as f64;
         let mut needs = vec![unseen_count()];
@@ -95,10 +100,11 @@ fn drawn_count(looks: &[Look], draw: Option<(&[Drift], f64, f64)>, read_on: usiz
                 Some((drifts, z, w)) => {
                     let d = drifts[i];
                     let shift = if l.read.se.is_finite() { z * l.read.se / w.sqrt() * (1.0 - f).max(0.0).sqrt() } else { 0.0 };
+                    let held = |x: f64| held_target(x, d.held).unwrap_or(l.account.target);
                     let target = match d.aim {
                         Aim::Fixed => l.account.target,
-                        Aim::Temperature(t_sc) => crate::looks::temperature_target(d.value + shift, t_sc),
-                        Aim::Relative(floor) => crate::looks::relative_target(d.value + shift, floor),
+                        Aim::Temperature(t_sc) => held(temperature_target(d.value + shift, t_sc)),
+                        Aim::Relative(floor) => held(relative_target(d.value + shift, floor)),
                     };
                     ((f * (f + (1.0 - f) / w)).sqrt(), target)
                 }
@@ -110,10 +116,12 @@ fn drawn_count(looks: &[Look], draw: Option<(&[Drift], f64, f64)>, read_on: usiz
             }
             let se = if l.read.se.is_finite() && l.read.nu.is_finite() { Some(l.read.se * spread) } else { None };
             let e = motion_stats::Estimate { value: 0.0, se, groups: n / GROUP };
-            if let Some(need) = need_of(n, &e, room).filter(|x| x.is_finite()) {
+            // The loss's interval on its events carried as the SE is (it falls no slower than N^{−1/2}).
+            let s = if l.quantity == Quantity::Loss { own_interval(&e).max(l.account.statistics * spread) } else { own_interval(&e) };
+            if let Some(need) = need_on(n, s, room).filter(|x| x.is_finite()) {
                 needs.push(need);
             }
-            scaled.push(Look { account: Account { statistics: own_interval(&e), ..account }, read: evidence(account.model, account.step, &e), ..*l });
+            scaled.push(Look { account: Account { statistics: s, ..account }, read: evidence(account.model, account.step, &e), ..*l });
         }
         Some((Ledger::new(scaled).stop(), needs))
     };
@@ -182,9 +190,11 @@ fn step_of(list: Option<&Vec<(Quantity, f64)>>, q: Quantity) -> f64 {
     list.and_then(|l| l.iter().find(|(x, _)| *x == q)).map_or(0.0, |(_, c)| *c)
 }
 
-/// The ledger of the outputs and every look's need of trajectories (spec §4,
-/// `15_stats.md` §6), and the stop's verdict over the looks a trajectory count can bring within (room > 0). A quantity whose model error is not measured is flagged `UNMEASURED`, never
-/// booked as zero. Work: none counted beyond the estimates already paid for.
+/// The ledger of the outputs and every look's need of trajectories (spec §4, `15_stats.md` §6), and the stop's
+/// verdict over the looks a trajectory count can bring within (room > 0). A population whose model error is not
+/// measured is flagged `UNMEASURED`, never booked as zero; T, the loss, the velocity and the push book the strict
+/// bounds alone (FINAL §2.9). A pilot that took its level short of the targets (`Settled::short`) is flagged.
+/// Work: none counted beyond the estimates already paid for.
 pub(crate) fn ledger(
     schedule: &Schedule,
     accounting: &Accounting,
@@ -235,13 +245,13 @@ pub(crate) fn ledger(
     let mut detail: Vec<(f64, Option<f64>, [(&'static str, f64); 4], Option<f64>)> = Vec::new();
     for p in pending {
         let measured = accounting.errors.and_then(|e| e.error(p.t, p.quantity));
-        if measured.is_none() && !unmeasured.contains(&kind(p.quantity)) {
+        if measured.is_none() && matches!(p.quantity, Quantity::Row(_)) && !unmeasured.contains(&kind(p.quantity)) {
             unmeasured.push(kind(p.quantity));
         }
         let a = measured.unwrap_or(0.0) + p.strict;
-        let s = own_interval(&p.estimate);
+        let s = interval(p.quantity, &p.estimate, n);
         let room = p.target * p.target - a * a - p.step * p.step;
-        if let Some(need) = need_of(n, &p.estimate, room).filter(|x| x.is_finite()) {
+        if let Some(need) = need_on(n, s, room).filter(|x| x.is_finite()) {
             needs.push(need);
         }
         let look = Look {
@@ -250,10 +260,13 @@ pub(crate) fn ledger(
             account: Account { model: a, step: p.step, statistics: s, target: p.target },
             read: evidence(a, p.step, &p.estimate),
         };
-        if room > 0.0 {
+        // Chased: room left, and read (two groups at least: an SE to carry). An unread look -- a held atoms' quantity
+        // where fewer than two groups still hold one -- is not brought within by a count anyone can price; it stays in
+        // the full ledger, flagged as no number.
+        if room > 0.0 && look.read.se.is_finite() {
             chased.push(look);
             if motion_core::trace::on() {
-                detail.push((p.t, measured, p.parts, need_of(n, &p.estimate, room)));
+                detail.push((p.t, measured, p.parts, need_on(n, s, room)));
             }
         }
         looks.push(look);
@@ -293,24 +306,32 @@ pub(crate) fn ledger(
     });
     let mut ledger = Ledger::new(looks);
     ledger.items = items(ledger.looks());
-    if !unmeasured.is_empty() {
-        // The quantities whose model error is not measured: flagged,
-        // their accounts without it (`18_solve.md` §7; the old engine's # The model).
-        let flag = format!("{UNMEASURED}：{}（账里不含它们的模型误差）", unmeasured.join("、"));
+    let mut flag = |words: String| {
         ledger.flagged = Some(match ledger.flagged.take() {
-            Some(f) => format!("{f}；{flag}"),
-            None => flag,
-        });
+            Some(f) => format!("{f}；{words}"),
+            None => words,
+        })
+    };
+    if !unmeasured.is_empty() {
+        // The populations whose model error is not measured: flagged, their accounts without it (`18_solve.md` §7;
+        // the old engine's # The model).
+        flag(format!("{UNMEASURED}：{}（账里不含它们的模型误差）", unmeasured.join("、")));
+    }
+    if let Some(s) = accounting.settled.filter(|s| s.short) {
+        flag(format!("{STEP_SHORT}：先导到步长梯底或条数上限仍读不出在目标内的步长误差，取了步长误差最小的一级（τ = {} µs）", s.tau));
     }
     (ledger, needs, stop, tight)
 }
+
+/// The words of the flag of a pilot that took its level short of the targets (`Settled::short`).
+pub(crate) const STEP_SHORT: &str = "步长误差未达到目标";
 
 /// The ledger's items (the contract's `items`, shown as a table: 近似 | 估计误差 | 处理): each part of the accounts at
 /// its largest share of its target over the looks.
 pub(crate) fn items(looks: &[Look]) -> Vec<Item> {
     let most = |part: &dyn Fn(&Account) -> f64| looks.iter().map(|l| part(&l.account) / l.account.target).fold(0.0_f64, larger);
     vec![
-        Item { label: "模型误差（选态实测，含严格界）".into(), estimate: most(&|a| a.model), action: "在路径上与精确折叠比较实测，换算到各读数，与严格界相加记账".into() },
+        Item { label: "模型误差（布居实测，含严格界）".into(), estimate: most(&|a| a.model), action: "布居：沿轨迹读 8 态对多一阶的差，与严格界相加记账；温度、丢失、速度、推力：只记严格界".into() },
         Item { label: "时间步长误差".into(), estimate: most(&|a| a.step), action: "先导以 τ 与 2τ 成对运行，两级差分读出，取远端".into() },
         Item { label: "统计误差".into(), estimate: most(&|a| a.statistics), action: "删一组刀切，按证据加轨迹直到在目标内或到上限".into() },
     ]

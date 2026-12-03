@@ -19,7 +19,7 @@
 //!   estimate reads them. A listed output with no held atom carries the one before.
 
 use motion_core::larger;
-use crate::looks::{relative_target, Scales, UNMEASURED};
+use crate::looks::{target, Scales, UNMEASURED};
 use crate::observe::{photon_k2, Schedule};
 use crate::setup::Setup;
 use crate::tally::Tally;
@@ -253,11 +253,11 @@ pub(crate) fn assemble(
         s.temperature_total_errors_uk.push(o.temperature_total.and_then(|e| e.se));
         s.mean_velocity_mps.push(o.velocity.map(|e| e.map_or(0.0, |e| e.value)));
         s.mean_velocity_errors_mps.push(o.velocity.map(|e| e.and_then(|e| e.se)));
-        s.mean_velocity_targets_mps.push(o.velocity.map(|e| e.map(|e| relative_target(e.value, scales.v_sc))));
+        s.mean_velocity_targets_mps.push([0, 1, 2].map(|a| target(o, Quantity::Velocity(a), schedule.halves[k], &scales)));
         s.push.push(o.push.map(|e| e.map(|e| e.value)));
         s.push_errors.push(o.push.map(|e| e.and_then(|e| e.se)));
         let h = schedule.halves[k];
-        s.push_targets.push([0, 1, 2].map(|a| o.push[a].map(|e| relative_target(e.value, scales.v_sc / h[a]))));
+        s.push_targets.push([0, 1, 2].map(|a| target(o, Quantity::Push(a), h, &scales)));
         s.mean_occupation.push(occupation);
         loss = loss.max(o.loss.value);
         s.loss_probability.push(loss);
@@ -271,7 +271,10 @@ pub(crate) fn assemble(
     s.totals = totals(ledger.looks(), &s.temperature_total_uk);
     s.reason = reason(ledger, &s.beyond, schedule, runs.len() as u64);
     if let Some(flag) = ledger.flagged.as_deref().and_then(|f| f.split('；').find(|x| x.starts_with(UNMEASURED))) {
-        s.notes.push(format!("{flag}：这些量的估计误差只含步长与统计两项。"));
+        s.notes.push(format!("{flag}：这些量的估计误差只含严格界、步长与统计三项。"));
+    }
+    if let Some(flag) = ledger.flagged.as_deref().and_then(|f| f.split('；').find(|x| x.starts_with(crate::product::STEP_SHORT))) {
+        s.notes.push(format!("{flag}。超出目标的量照实标出。"));
     }
 
     // The distributions at the listed outputs.
@@ -315,7 +318,10 @@ fn reason(ledger: &Ledger, beyond: &[usize], schedule: &Schedule, trajectories: 
 
 /// The result's notes (spec intro): the range of validity, then the run record's items for the user.
 pub(crate) fn notes(record: &RunRecord) -> Vec<String> {
-    let mut notes = vec!["点粒子模型：在冷却方向上温度会偏低（量级见文档的适用范围表）。t = 0 显示的是初始系综的动能温度。".to_string()];
+    let mut notes = vec![
+        "点粒子模型：在冷却方向上温度会偏低（量级见文档的适用范围表）。t = 0 显示的是初始系综的动能温度。".to_string(),
+        "温度、丢失、平均速度、推力的估计误差只含严格界、步长与统计：不估 8 态模型对更大模型的差。温度、速度、推力的误差按仍被抱住的份额计（目标除以 1 − 丢失）。".to_string(),
+    ];
     notes.push(format!("偶极基拟合残差 {:.1e}", record.dipole_residual));
     if let Some((prefix, y, d)) = &record.dropped {
         notes.push(format!("删去的拍：{} 个，Y = {y:.3e}，界 D = {d:.3e}", prefix.len()));

@@ -2,9 +2,13 @@
 //! `15_stats.md` §6; the stop itself is `motion_stats::Ledger`'s, the looks are assembled here from their owners'
 //! numbers).
 //!
-//! - **Targets** (`01_principles.md` §2): the shown rows and the loss `POPULATION_TARGET` absolute; the total T
-//!   δT = √((`TEMPERATURE_TARGET`·T)² + T_sc²); per axis the push and the mean velocity `TEMPERATURE_TARGET` relative,
-//!   with the floors v_sc = √(k_B·T_sc/m) and v_sc/h, h the axis's window half width.
+//! - **Targets** (`01_principles.md` §2; `target`, the one place): the shown rows and the loss `POPULATION_TARGET`
+//!   absolute; the total T δT = √((`TEMPERATURE_TARGET`·T)² + T_sc²); per axis the push and the mean velocity
+//!   `TEMPERATURE_TARGET` relative, with the floors v_sc = √(k_B·T_sc/m) and v_sc/h, h the axis's window half width.
+//! - **The held share** (FINAL_8state_pipeline §2.6, §2.9; the old engine's `step_error` and `temperature_account`):
+//!   T, the velocity and the push describe the atoms still held, so their error counts at the held share 1 − L --
+//!   E·(1 − L) within ε, written once as the target ε/(1 − L). Every term of their accounts (A, c, S) and the pilot's
+//!   step reads are taken against it. The rows need no weight: a shown row is E[A·ρ], the held share already in it.
 //! - **T_sc** = max(`SUB_DOPPLER_RECOILS`·T_rec, ħω̄/2k_B), k_B·T_rec = (ħk)²/m at the mean k² of the photons the
 //!   trajectories' jumps emitted (`Outcome::photon_k2`/`Outcome::jumps`), ω̄ the reported trap's lab-axis mean; zero in a
 //!   scene whose trajectories emit no photon.
@@ -23,7 +27,8 @@ use motion_core::units::{
     CONFIDENCE, KT_PER_UK, POPULATION_TARGET, SUB_DOPPLER_RECOILS, TEMPERATURE_TARGET,
 };
 use motion_core::{gamma_upper, Vec3};
-use motion_stats::{sidak, student_t_quantile, Estimate, Outputs, Quantity, Read};
+use motion_core::larger;
+use motion_stats::{sidak, student_t_quantile, wilson, Estimate, Outputs, Quantity, Read};
 
 /// T's and the velocity's floors of a run (spec intro).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -60,26 +65,49 @@ pub(crate) fn quantile(nu: f64, looks: usize) -> f64 {
     student_t_quantile(nu, 0.5 * sidak(two_sided_tail(), looks.max(1)))
 }
 
-/// Every quantity under a target at an output after t = 0: its estimate and its target (spec intro). `halves` the
-/// output's window half widths per axis.
+/// Every quantity under a target at an output after t = 0: its estimate and its target (`target`), in one order --
+/// the rows, the loss, the total T, per axis the velocity and the push. `halves` the output's window half widths per
+/// axis.
 pub(crate) fn quantities(o: &Outputs, halves: [f64; 3], scales: &Scales) -> Vec<(Quantity, Estimate, f64)> {
-    let mut all = Vec::with_capacity(o.rows.len() + 8);
-    for (s, e) in o.rows.iter().enumerate() {
-        all.push((Quantity::Row(s), *e, POPULATION_TARGET));
-    }
-    all.push((Quantity::Loss, o.loss, POPULATION_TARGET));
-    if let Some(t) = o.temperature_total {
-        all.push((Quantity::Temperature, t, temperature_target(t.value, scales.t_sc)));
-    }
+    let mut order: Vec<Quantity> = (0..o.rows.len()).map(Quantity::Row).collect();
+    order.push(Quantity::Loss);
+    order.push(Quantity::Temperature);
     for a in 0..3 {
-        if let Some(v) = o.velocity[a] {
-            all.push((Quantity::Velocity(a), v, relative_target(v.value, scales.v_sc)));
-        }
-        if let Some(p) = o.push[a] {
-            all.push((Quantity::Push(a), p, relative_target(p.value, scales.v_sc / halves[a])));
-        }
+        order.push(Quantity::Velocity(a));
+        order.push(Quantity::Push(a));
     }
-    all
+    order.into_iter().filter_map(|q| Some((q, estimate_of(o, q)?, target(o, q, halves, scales)?))).collect()
+}
+
+/// A quantity's estimate in the outputs; none where they do not read it.
+pub(crate) fn estimate_of(o: &Outputs, q: Quantity) -> Option<Estimate> {
+    match q {
+        Quantity::Row(s) => o.rows.get(s).copied(),
+        Quantity::Loss => Some(o.loss),
+        Quantity::Temperature => o.temperature_total,
+        Quantity::Velocity(a) => o.velocity[a],
+        Quantity::Push(a) => o.push[a],
+    }
+}
+
+/// A quantity's target at an output, of the outputs `o` there (spec intro): the population target on the rows and
+/// the loss; T's δT, the velocity's and the push's relative targets with their floors -- the push's over the axis's
+/// window half width `halves` there --, each over the held share 1 − L. None where the outputs do not read the
+/// quantity or nothing is held. The one place a target is written: the pilot, the ledger and the result take it here.
+pub(crate) fn target(o: &Outputs, q: Quantity, halves: [f64; 3], scales: &Scales) -> Option<f64> {
+    let held = |x: f64| held_target(x, 1.0 - o.loss.value);
+    match q {
+        Quantity::Row(s) => o.rows.get(s).map(|_| POPULATION_TARGET),
+        Quantity::Loss => Some(POPULATION_TARGET),
+        Quantity::Temperature => o.temperature_total.and_then(|t| held(temperature_target(t.value, scales.t_sc))),
+        Quantity::Velocity(a) => o.velocity[a].and_then(|v| held(relative_target(v.value, scales.v_sc))),
+        Quantity::Push(a) => o.push[a].and_then(|p| held(relative_target(p.value, scales.v_sc / halves[a]))),
+    }
+}
+
+/// A held atoms' quantity's target ε over the held share h (spec intro): ε/h; none where nothing is held.
+pub(crate) fn held_target(target: f64, held: f64) -> Option<f64> {
+    (held > 0.0).then(|| target / held)
 }
 
 /// δT = √((ε_T·T)² + T_sc²) (µK).
@@ -103,15 +131,30 @@ pub(crate) fn own_interval(estimate: &Estimate) -> f64 {
 /// n·S₁²/room. None where no room is left (the look is not chased); unbounded where the interval is unread.
 /// (The family's Šidák tail is the evidence's, `Look::read`, not the need's: AUDIT2_FINAL D9.)
 pub(crate) fn need_of(n: usize, estimate: &Estimate, room: f64) -> Option<f64> {
-    (room > 0.0).then(|| {
-        let s = own_interval(estimate);
-        n as f64 * s * s / room
-    })
+    need_on(n, own_interval(estimate), room)
 }
 
-/// The model error A of the quantities at the output times (FINAL §2.7, the reading of one more order); none read: every
-/// quantity's model error unmeasured -- the ledger flags it (`UNMEASURED`) and the notes say so; it is never booked as
-/// zero.
+/// `need_of` on the interval S given: n·S²/room; none without room.
+pub(crate) fn need_on(n: usize, s: f64, room: f64) -> Option<f64> {
+    (room > 0.0).then(|| n as f64 * s * s / room)
+}
+
+/// A look's interval S on n trajectories (spec intro): its own (`own_interval`); the loss's no narrower than
+/// Wilson's on its events (FINAL §5 item 7; LIMIT_F5 §2.2): the farther end of `motion_stats::wilson` at the rate
+/// p̂·n hits from p̂. Few events read a jackknife too narrow (none at p̂ = 0); many events, the jackknife rules.
+pub(crate) fn interval(q: Quantity, estimate: &Estimate, n: usize) -> f64 {
+    let own = own_interval(estimate);
+    if q != Quantity::Loss || n == 0 {
+        return own;
+    }
+    let p = estimate.value;
+    let (low, high) = wilson(p * n as f64, n as f64, CONFIDENCE);
+    own.max(larger(high - p, p - low))
+}
+
+/// The model error A of the populations at the output times (FINAL §2.7, the reading of one more order). The rows' A
+/// unread is flagged (`UNMEASURED`) and the notes say so; it is never booked as zero. T, the loss, the velocity and
+/// the push have no model reading (FINAL §2.9): their A is the strict bounds alone, unflagged.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct ModelAccount {
     /// Per output time (µs, ascending) each quantity's A, in one order at every time.
@@ -137,7 +180,7 @@ impl ModelAccount {
     }
 }
 
-/// The words of the flag and the notes for the quantities whose model error is not measured (the old engine's
+/// The words of the flag and the notes for the populations whose model error is not measured (the old engine's
 /// "模型误差尚未测得", solve.rs # The model).
 pub(crate) const UNMEASURED: &str = "模型误差尚未测得";
 

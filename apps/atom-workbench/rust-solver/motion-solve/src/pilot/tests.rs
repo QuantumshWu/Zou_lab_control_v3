@@ -202,6 +202,15 @@ fn the_prices_pick_stand_double_and_finer() {
     let f = way(30.0, 2.0);
     assert_eq!(f.way, Some(decide::Way::Finer), "{:?} {:?}", f.prices, f.counts);
     assert!(f.prices[0].is_infinite() && f.prices[1].is_infinite(), "no room here, nor on more pairs: {:?}", f.prices);
+    // Nothing priced, the read held by noise (S2 5 ms rung 2's loss: the level above reads no signal): doubling lowers
+    // the far end, the next level does not -- double.
+    let read = level(7.418, 5.36);
+    let above = Read { x: -0.442, se: 1.884, nu: 10.0 };
+    let ahead = decide::ahead(&read, &[Some(above)]);
+    let p = decide::price(&ahead, 88, [1.0, 0.56, 1.8], f64::INFINITY, true, true, true, &count, &stand);
+    assert!(p.prices.iter().all(|x| x.is_infinite()), "{:?}", p.prices);
+    assert!(ahead.double[0] < ahead.finer[0], "{:?}", ahead);
+    assert_eq!(p.way, Some(decide::Way::Double));
     // Nothing priced and no way below: more pairs where room is left; else the end.
     let read = level(1e4, 1.0);
     let ahead = decide::ahead(&read, &[None]);
@@ -246,7 +255,7 @@ fn standing_counts_in_expectation() {
         account: Account { model: 0.0, step, statistics: 2.2 * se, target: eps },
         read: Read { x: step, se, nu: 10.0 },
     };
-    let drift = [Drift { value: t, aim: Aim::Temperature(t_sc) }];
+    let drift = [Drift { value: t, aim: Aim::Temperature(t_sc), held: 1.0 }];
     let far = look(0.3 * eps);
     let (e, p) = expected_count(&[far], &drift, 88, 88).expect("standable");
     assert_eq!(Some(p), stop_count(&[far], 88, 88));
