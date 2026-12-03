@@ -744,7 +744,7 @@ body.carrying, body.carrying * { cursor: grabbing !important; }
 /* The Task Console's frame: the header (the output chosen, the card), the pages, the strip with the card's commands. */
 .window.addressing-editor > .tabs { flex: 1; }
 .addressing-editor > .header .identity .name { color: var(--muted-ink); }
-.addressing-editor > .header > .summary { flex: 1; }
+.addressing-editor > .header > .summary-text { flex: 1; color: var(--muted-ink); padding-bottom: var(--cap-lift); }
 .addr-page > .table-view { flex: 1 1 0; min-height: calc(var(--table-header-h) + 3 * var(--table-row-h)); }
 .addr-page { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: var(--row-gap); padding: var(--window-pad); }
 .addr-toolbar { flex: none; display: flex; align-items: center; gap: var(--row-gap); min-width: 0; }
@@ -753,7 +753,9 @@ body.carrying, body.carrying * { cursor: grabbing !important; }
 /* The compiled summary: label and value pairs a section gap apart. */
 .addr-summary > .readout-edit + .row-label { margin-left: var(--section-gap); }
 .addr-summary .row-label.error, .addr-summary .readout-edit.error { color: var(--red-dark); }
-.addr-issues { flex: none; display: flex; flex-direction: column; max-height: calc(4 * var(--font-line)); overflow: auto; }
+.addr-issues { flex: none; display: flex; flex-direction: column; height: calc(2 * var(--font-line)); overflow: auto; }
+/* The summary's last value takes the row's rest, its words cut at its end. */
+.addr-summary > .addr-rest { flex: 1 1 0; }
 .addr-issue { margin: 0; line-height: var(--font-line); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 /* The program: a block's row semibold, its gates indented under it; a gate that starts with the one before reads its gap muted. */
 .addr-program .table-row.block > .table-cell:first-child { font-weight: var(--heading-weight); }

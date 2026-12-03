@@ -1,5 +1,5 @@
 import { element } from "./dom.js";
-import { setMiddle } from "./elide.js";
+import { fontOf, measurer, setMiddle } from "./elide.js";
 
 /** FluentReadoutEdit: a read-only but selectable value -- plain TEXT ink on
  * the surface, no box, its text starting where a field's text starts.  A
@@ -22,6 +22,24 @@ export class Readout {
     // The whole text in the tooltip, unless the owner gives it another.
     this.root.title = text;
     setMiddle(this.root, text, "none");
+  }
+
+  private samples: readonly string[] = [];
+  private sizing: ResizeObserver | null = null;
+  /** As wide as the widest of `samples` (the widest values it can show: "4096 / 4096"), so a value with fewer
+   * digits, or another unit, never moves what stands after it; measured in its own font once it is laid out. */
+  reserve(samples: readonly string[]): this {
+    this.samples = samples;
+    this.sizing ??= new ResizeObserver(() => this.fit());
+    this.sizing.observe(this.root);
+    return this;
+  }
+  private fit(): void {
+    if (!this.samples.length || !this.root.isConnected) return;
+    const style = getComputedStyle(this.root), measure = measurer(fontOf(style));
+    const inset = (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0);
+    const width = `${Math.ceil(Math.max(...this.samples.map(measure)) + inset)}px`;
+    if (this.root.style.minWidth !== width) this.root.style.minWidth = width;
   }
 }
 

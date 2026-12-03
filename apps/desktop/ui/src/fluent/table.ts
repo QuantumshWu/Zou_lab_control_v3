@@ -1,15 +1,22 @@
-import { element, setText, setTitle } from "./dom.js";
+import { element, setText, setTitle, token } from "./dom.js";
+import { fontOf, measurer } from "./elide.js";
 
 /** A column: its words, its text (a typed one: what its editor starts from, and what it does with the text typed),
- * or a control the owner keeps in the cell (`control`, told the cell is new the first time). */
+ * or a control the owner keeps in the cell (`control`, told the cell is new the first time).  Its width is declared,
+ * never taken from what it holds now: as wide as its header and `fit` (the widest text it shows, e.g. "-32768") or
+ * `width` (a CSS length, for a control), and `grow` its share of the table's room beyond that.  So a value with more
+ * digits, a cell being typed into or a control's words never move a column; a text wider than its column ends in
+ * an ellipsis, whole in its tooltip. */
 export type TableColumn<R> = {
   key: string; title: string; left?: boolean; text?(row: R): string; draft?(row: R): string; commit?(row: R, text: string): void; editable?(row: R): boolean;
   control?(row: R, cell: HTMLElement, fresh: boolean): void; tip?(row: R): string;
+  fit?: string; width?: string; grow?: number;
 };
 type TableRow<R> = { node: HTMLDivElement; cells: Map<string, HTMLElement>; row: R };
 
 /** FluentTableView over rows the owner holds whole (a few hundred at most): a header row that stays at the top,
- * a hairline under each row, numbers set right in tabular digits, `template` the grid's columns.  A column is
+ * a hairline under each row, numbers set right in tabular digits, the columns as wide as they declare and the rows
+ * one height (a control's, when a column holds controls), whatever they hold or is typed into them.  A column is
  * text, typed text (`commit`), or a control the owner keeps in its cell (`control`: a combo, a check combo, a
  * switch).  A click picks a row (`chosen`); a click on the picked row's typed cell, a double click, Enter or
  * typing types into it -- Enter or leaving commits, Escape cancels, Tab moves to the next typed cell; up and down
@@ -26,19 +33,45 @@ export class TableView<R> {
   private live = true;
   chosen: (key: string) => void = () => {};
 
-  constructor(private columns: TableColumn<R>[], private keyOf: (row: R) => string, template: string, private classes: (row: R) => Record<string, boolean> = () => ({})) {
+  /** The words the column widths were measured for (laid out again only when a header's words change). */
+  private measured = "";
+
+  constructor(private columns: TableColumn<R>[], private keyOf: (row: R) => string, private classes: (row: R) => Record<string, boolean> = () => ({})) {
     this.root.tabIndex = 0;
-    this.root.style.gridTemplateColumns = template;
+    this.root.classList.toggle("controls", columns.some(column => column.control));
     this.root.append(this.head);
     this.root.addEventListener("keydown", event => this.key(event));
+    // Measured in the table's own font, once it is laid out (and again if the window's scale changes it).
+    new ResizeObserver(() => this.layout()).observe(this.root);
     this.titles();
   }
 
-  /** Column words again (a unit changed). */
+  /** Column words again (a unit changed): the columns are measured again for them. */
   titles(words: Record<string, string> = {}): void {
-    for (const column of this.columns) if (words[column.key]) column.title = words[column.key]!;
-    this.head.replaceChildren(...this.columns.map(column => element("span", `table-cell${column.left ? " left" : ""}`, column.title)));
-    for (const entry of this.rows.values()) this.fill(entry, false);
+    let changed = false;
+    for (const column of this.columns) if (words[column.key] && words[column.key] !== column.title) { column.title = words[column.key]!; changed = true; }
+    if (changed || !this.head.children.length) {
+      this.head.replaceChildren(...this.columns.map(column => element("span", `table-cell${column.left ? " left" : ""}`, column.title)));
+      for (const entry of this.rows.values()) this.fill(entry, false);
+    }
+    this.layout();
+  }
+
+  /** The grid's columns from their declarations: header and `fit` measured (the header in its semibold), or the
+   * declared `width`, plus the cell's padding; `grow` shares the room beyond. */
+  private layout(): void {
+    if (!this.root.isConnected) return;
+    const style = getComputedStyle(this.root), font = fontOf(style);
+    const key = `${font}|${token("--table-cell-pad")}|${this.columns.map(column => column.title).join("\u0001")}`;
+    if (key === this.measured) return;
+    this.measured = key;
+    const body = measurer(font), heading = measurer(font.replace(/^(\S+) (\S+)/, `$1 ${style.getPropertyValue("--heading-weight").trim() || "600"}`));
+    const chrome = `2 * var(--table-cell-pad)`;
+    this.root.style.gridTemplateColumns = this.columns.map(column => {
+      const words = Math.ceil(Math.max(heading(column.title), column.fit ? body(column.fit) : 0));
+      const least = column.width ? `max(${column.width}, calc(${words}px + ${chrome}))` : `calc(${words}px + ${chrome})`;
+      return column.grow ? `minmax(${least}, ${column.grow}fr)` : least;
+    }).join(" ");
   }
 
   set disabled(disabled: boolean) {
@@ -50,6 +83,7 @@ export class TableView<R> {
   get current(): string | null { return this.picked; }
 
   setRows(rows: readonly R[], picked: string | null): void {
+    this.layout();
     const order = rows.map(this.keyOf);
     for (const key of [...this.rows.keys()]) if (!order.includes(key)) { this.rows.get(key)!.node.remove(); this.rows.delete(key); }
     for (const item of rows) {
