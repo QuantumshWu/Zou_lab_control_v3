@@ -25,8 +25,9 @@ import type { DeviceRow } from "../workbench.js";
  * between gates, after the last; 0 keeps it dark, non-zero keeps it on), its initial phase code, its label ("" for none), and what an import could not
  * take of it (`note`). */
 type Tone = { index: number; frequency_hz: number; idle: number; phase: number; label: string; note: string | null };
-/** A shape of the card's library (both outputs share it): its normalized amplitude samples, its phase codes or none,
- * each sample's length, its whole length, and the gates that use it (as the device names them). */
+/** A shape of the card's library (both outputs share it): its normalized amplitude points, its phase codes or none,
+ * each point's length (`sample_ns`, shown as "Length per point"), its whole length, and the gates that use it (as the
+ * device names them). */
 type Shape = { name: string; samples_amplitude: number[]; samples_phase: number[] | null; sample_ns: number; duration_ns: number; source: string; used_by: string[] };
 type Gate = { tones: number[]; shape: string; scale: number; phase: number; gap_ns: number; with_previous: boolean };
 type Block = { repeat: number; items: Gate[] };
@@ -165,7 +166,7 @@ class AddressingEditorWindow implements View {
   private fillCount: NumberBox;
   // Shapes
   private shapeTable: TableView<Shape>;
-  private importShapeButton: Button = command("Import shape…", () => this.openAtSegment(this.shapePopup, this.shapeSample), { title: "Read a shape from a text file: one sample a line, its amplitude (0 to 1) and optionally its phase code" });
+  private importShapeButton: Button = command("Import shape…", () => this.openAtSegment(this.shapePopup, this.shapeSample), { title: "Read a shape from a text file: one point a line, its amplitude (0 to 1) and optionally its phase code" });
   private renameShape: Button = command("Rename…", () => void this.rename());
   private removeShape: Button = command("Remove", () => { if (this.shape !== null) this.send("remove_shape", { name: this.shape }, "Removing the shape…"); }, { role: "destructive" });
   private shapePopup: Popup;
@@ -283,8 +284,8 @@ class AddressingEditorWindow implements View {
     this.shapeTable = new TableView<Shape>([
       { key: "name", title: "Name", left: true, text: shape => shape.name, tip: shape => shape.name, fit: "a shape's name of some length", grow: 1 },
       { key: "source", title: "Source", left: true, text: shape => shape.source || "—", tip: shape => shape.source, grow: 1 },
-      { key: "samples", title: "Samples", text: shape => String(shape.samples_amplitude.length), fit: "00000" },
-      { key: "sample", title: "Sample length", text: shape => timeText(shape.sample_ns * 1e-9), fit: TIME_TEXT_SAMPLE },
+      { key: "samples", title: "Points", text: shape => String(shape.samples_amplitude.length), fit: "00000" },
+      { key: "sample", title: "Length per point", text: shape => timeText(shape.sample_ns * 1e-9), fit: TIME_TEXT_SAMPLE },
       { key: "duration", title: "Duration", text: shape => timeText(shape.duration_ns * 1e-9), fit: TIME_TEXT_SAMPLE },
       { key: "used", title: "Used by", left: true, text: shape => shape.used_by.join(", ") || "—", tip: shape => shape.used_by.join("\n"), grow: 1 },
     ], shape => shape.name);
@@ -296,7 +297,7 @@ class AddressingEditorWindow implements View {
     this.shapeBox.header.append(this.shapeSummary);
     this.shapeBox.body.append(this.shapeView.root);
     shapesPage.append(shapeBar, this.shapeTable.root, this.shapeBox.root);
-    this.shapeSample = new NumberBox("Sample length (ns)", true, () => [1, null], () => this.tickNs());
+    this.shapeSample = new NumberBox("Length per point (ns)", true, () => [1, null], () => this.tickNs());
     this.shapeName.type = "text";
     this.shapeName.spellcheck = false;
     this.shapeName.placeholder = "the file's name";
@@ -309,7 +310,7 @@ class AddressingEditorWindow implements View {
       const name = this.shapeName.value.trim();
       this.send("import_shape", { path, sample_ns, ...(name ? { name } : {}) }, "Importing the shape…");
     }, { role: "primary" }).root);
-    shape.append(row("File", this.shapePath.root), row("Sample length (ns)", this.shapeSample.spin.root), row("Name", this.shapeName), shapeActions);
+    shape.append(row("File", this.shapePath.root), row("Length per point (ns)", this.shapeSample.spin.root), row("Name", this.shapeName), shapeActions);
     this.shapePopup = new Popup(this.importShapeButton, shape, ["--addr-popup-min-w", "--addr-popup-min-h"]);
     this.tabs.addPermanent("program", "Program", programPage);
     this.tabs.addPermanent("tones", "Tones", tonesPage);
@@ -721,13 +722,13 @@ class AddressingEditorWindow implements View {
   /** The picked shape: its amplitude samples, and its phase codes when it has them, over its own duration. */
   private showShape(shape: Shape | undefined): void {
     this.shapeBox.title = shape ? shape.name : "Shape";
-    setElided(this.shapeSummary, shape ? `${shape.samples_amplitude.length} samples × ${timeText(shape.sample_ns * 1e-9)}${shape.source ? ` · from ${shape.source}` : ""}` : "No shape yet: Import shape…");
+    setElided(this.shapeSummary, shape ? `${shape.samples_amplitude.length} points × ${timeText(shape.sample_ns * 1e-9)} per point${shape.source ? ` · from ${shape.source}` : ""}` : "No shape yet: Import shape…");
     if (!shape) { this.shapeView.set([], 1, null); return; }
     const span = shape.duration_ns * 1e-9;
     const phases = shape.samples_phase;
     const reach = phases?.length ? Math.max(1, ...phases.map(Math.abs)) : 1;
     this.shapeView.set([
-      { key: "amplitude", label: "Amplitude (0 to 1)", items: [{ key: "amplitude", start: 0, end: span, samples: shape.samples_amplitude, height: 1, tip: `${shape.samples_amplitude.length} samples` }] },
+      { key: "amplitude", label: "Amplitude (0 to 1)", items: [{ key: "amplitude", start: 0, end: span, samples: shape.samples_amplitude, height: 1, tip: `${shape.samples_amplitude.length} points` }] },
       ...(phases?.length ? [{ key: "phase", label: `Phase (to ${reach} code)`, items: [{ key: "phase", start: 0, end: span, samples: phases.map(value => Math.abs(value) / reach), height: 1, tip: "phase codes" }] }] : []),
     ], span, null);
   }
