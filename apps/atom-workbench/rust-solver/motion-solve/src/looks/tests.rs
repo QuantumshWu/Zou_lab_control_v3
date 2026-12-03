@@ -28,8 +28,9 @@ fn two_sided_tail_at_two_sigma() {
 
 #[test]
 fn the_model_error_is_linear_between_times_and_none_where_unread() {
-    let e = ModelAccount { times: vec![(1.0, vec![(Quantity::Loss, 0.01)]), (3.0, vec![(Quantity::Loss, 0.03)])], flags: Vec::new() };
+    let e = ModelAccount { times: vec![(1.0, vec![(Quantity::Loss, 0.01, 0.04)]), (3.0, vec![(Quantity::Loss, 0.03, 0.06)])], flags: Vec::new() };
     assert!((e.error(2.0, Quantity::Loss).unwrap() - 0.02).abs() < 1e-15);
+    assert!((e.reported(2.0, Quantity::Loss).unwrap() - 0.05).abs() < 1e-15, "the read A, uncapped");
     assert_eq!(e.error(5.0, Quantity::Loss), Some(0.03));
     assert_eq!(e.error(2.0, Quantity::Temperature), None, "not measured, not zero");
     assert_eq!(ModelAccount::default().error(2.0, Quantity::Loss), None);
@@ -76,10 +77,10 @@ fn strict_bounds_on_probabilities() {
 }
 
 #[test]
-fn evidence_reads_the_estimates_se() {
-    let r = evidence(3.0, 4.0, &Estimate { value: 1.0, se: Some(0.5), groups: 11 });
+fn a_looks_reading_is_the_estimates_se() {
+    let r = read_of(3.0, 4.0, &Estimate { value: 1.0, se: Some(0.5), groups: 11 });
     assert_eq!((r.x, r.se, r.nu), (5.0, 0.5, 10.0));
-    let none = evidence(3.0, 4.0, &Estimate { value: 1.0, se: None, groups: 1 });
+    let none = read_of(3.0, 4.0, &Estimate { value: 1.0, se: None, groups: 1 });
     assert_eq!((none.se, none.nu), (f64::INFINITY, f64::INFINITY));
 }
 
@@ -97,7 +98,7 @@ fn the_need_takes_one_looks_interval() {
 }
 
 /// The account's S is the look's own interval, at one look (the old engine's `shown_statistics`, `interval`), whatever
-/// the family's size: the family's Šidák tail is the evidence's alone (`motion_stats::Ledger::stop`).
+/// the family's size: the stop takes each look's own account (`motion_stats::Ledger::stop`, FINAL §2.8).
 #[test]
 fn the_accounts_s_is_the_looks_own_interval() {
     let e = Estimate { value: 0.4, se: Some(0.01), groups: 22 };

@@ -19,9 +19,10 @@
 //!   (X̄_pop + X̄_T)·|ā|, X̄(t) the held atoms' mean ∫x dt to the time and x̄ = X̄/end of the whole run); the lift's tail on
 //!   the rows (`Reading::lifted`, the held readings' bounds over the counted trajectories). c the step error the pilot read
 //!   for the look, S the look's own interval, at one look (`own_interval`; the old engine's `shown_statistics` and
-//!   `interval`): the account is each look's own statement of its error; the family's Šidák tail is the evidence's.
-//! - **The evidence** of a look (`Look::read`): x = √(A² + c²), its SE the estimate's, ν the groups read less one; the
-//!   ledger judges it against the target.
+//!   `interval`): the account is each look's own statement of its error, the error the result shows, and the stop
+//!   judges it against the target (FINAL §2.8).
+//! - **The reading** of a look (`Look::read`, `read_of`): x = √(A² + c²), its SE the estimate's, ν the groups read
+//!   less one -- what the product's chased looks and the pilot's count carry to another N.
 
 use motion_core::units::{
     CONFIDENCE, KT_PER_UK, POPULATION_TARGET, SUB_DOPPLER_RECOILS, TEMPERATURE_TARGET,
@@ -129,7 +130,7 @@ pub(crate) fn own_interval(estimate: &Estimate) -> f64 {
 /// The trajectories a look needs (`18_solve.md` §4; the old engine's `Look::need`, solve.rs l.5358–5367): its interval
 /// S at one look (`interval`) -- falling as N^{−1/2} -- within its room ε² − A² − c², from the n trajectories it is
 /// read on: n·S²/room. None where no room is left (the look is not chased); unbounded where the interval is unread.
-/// (The family's Šidák tail is the evidence's, `Look::read`, not the need's: AUDIT2_FINAL D9.)
+/// (One look's interval, as the account's and the stop's: AUDIT2_FINAL D9.)
 pub(crate) fn need_on(n: usize, s: f64, room: f64) -> Option<f64> {
     (room > 0.0).then(|| n as f64 * s * s / room)
 }
@@ -153,17 +154,26 @@ pub(crate) fn interval(q: Quantity, estimate: &Estimate, n: usize) -> f64 {
 /// unflagged.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct ModelAccount {
-    /// Per output time (µs, ascending) each quantity's A as booked (min(A, ε/√2)), in one order at every time.
-    pub times: Vec<(f64, Vec<(Quantity, f64)>)>,
+    /// Per output time (µs, ascending) each quantity's A as booked (min(A, ε/√2)) and as read (the true A), in one
+    /// order at every time: the booked one prices the pilot and the product's chase (the room the step error and the
+    /// statistics keep), the read one is the shown error's and the flags' (FINAL §2.7: the true A is reported).
+    pub times: Vec<(f64, Vec<(Quantity, f64, f64)>)>,
     /// What the reading says besides its numbers (`MODEL_INVALID`, `MODEL_CAPPED`, `MODEL_READ_FAILED`): the ledger
     /// flags each (reader: `product::ledger`, then the result's notes).
     pub flags: Vec<String>,
 }
 
 impl ModelAccount {
-    /// A quantity's A at time t, linear between the output times, held beyond the first and the last; none where it
-    /// is not read. Work: none counted.
+    /// A quantity's A as booked at time t, linear between the output times, held beyond the first and the last; none
+    /// where it is not read. Work: none counted.
     pub fn error(&self, t: f64, quantity: Quantity) -> Option<f64> {
+        self.at(t, quantity, |(_, booked, _)| booked)
+    }
+    /// A quantity's A as read (uncapped) at time t, as `error` interpolates it. Work: none counted.
+    pub fn reported(&self, t: f64, quantity: Quantity) -> Option<f64> {
+        self.at(t, quantity, |(_, _, read)| read)
+    }
+    fn at(&self, t: f64, quantity: Quantity, pick: fn((Quantity, f64, f64)) -> f64) -> Option<f64> {
         let a = &self.times;
         if a.is_empty() {
             return None;
@@ -173,7 +183,7 @@ impl ModelAccount {
             Some(0) => (0, 0, 0.0),
             Some(i) => (i - 1, i, (t - a[i - 1].0) / (a[i].0 - a[i - 1].0)),
         };
-        let of = |k: usize| a[k].1.iter().find(|(q, _)| *q == quantity).map(|(_, x)| *x);
+        let of = |k: usize| a[k].1.iter().find(|e| e.0 == quantity).map(|e| pick(*e));
         let (x, y) = (of(lo)?, of(hi)?);
         Some(x + s * (y - x))
     }
@@ -244,10 +254,9 @@ impl Strict {
     }
 }
 
-/// The evidence of a look (spec intro).
-/// A look without an SE (fewer than two groups read it) carries no evidence: an infinite SE, its degrees of freedom
-/// infinite too, so the ledger reads it as no number and flags it, never as a χ² quantile at ν = 0.
-pub(crate) fn evidence(model: f64, step: f64, estimate: &Estimate) -> Read {
+/// The reading of a look (spec intro). A look without an SE (fewer than two groups read it) carries an infinite SE,
+/// its degrees of freedom infinite too: not chased, and its S no number, so the ledger flags it.
+pub(crate) fn read_of(model: f64, step: f64, estimate: &Estimate) -> Read {
     match estimate.se {
         Some(se) if estimate.groups >= 2 => Read { x: model.hypot(step), se, nu: (estimate.groups - 1) as f64 },
         _ => Read { x: model.hypot(step), se: f64::INFINITY, nu: f64::INFINITY },

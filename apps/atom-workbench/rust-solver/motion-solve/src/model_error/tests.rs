@@ -113,6 +113,7 @@ fn the_account_counts_the_lost_as_zero_and_caps_at_the_target_over_root_two() {
     let cap = POPULATION_TARGET / std::f64::consts::SQRT_2;
     assert!(a1 > cap);
     assert_eq!(account.error(1.0, Quantity::Row(0)), Some(cap));
+    assert_eq!(account.reported(1.0, Quantity::Row(0)), Some(a1), "the true A reported");
     assert_eq!(account.error(1.0, Quantity::Row(1)), Some(0.0));
     assert_eq!(account.flags.len(), 1);
     assert!(account.flags[0].starts_with(MODEL_CAPPED) && !account.flags[0].contains('；'));

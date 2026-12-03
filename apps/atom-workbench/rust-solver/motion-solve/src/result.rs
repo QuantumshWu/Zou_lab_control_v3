@@ -68,7 +68,7 @@ pub struct Solution {
     pub method: String,
     /// The worst output's reason (Chinese) where it is beyond the target.
     pub reason: Option<String>,
-    /// The outputs the evidence puts beyond the target (`Ledger::beyond`).
+    /// The outputs with a look beyond its target (`Ledger::beyond`).
     pub beyond: Vec<usize>,
     pub approximations: Ledger,
     /// The ledger's totals in the contract's meaning (`Totals`).
@@ -303,7 +303,7 @@ pub(crate) fn assemble(
     s
 }
 
-/// The worst output's reason (Chinese) where the evidence puts an output beyond the target (contract §2.3).
+/// The worst output's reason (Chinese) where an output has a look beyond its target (contract §2.3).
 fn reason(ledger: &Ledger, beyond: &[usize], schedule: &Schedule, trajectories: u64) -> Option<String> {
     if beyond.is_empty() {
         return None;

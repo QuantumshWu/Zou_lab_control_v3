@@ -173,27 +173,11 @@ fn the_estimate_is_reproducible() {
     assert_eq!(estimate(1.0, &observations, 4, &context), estimate(1.0, &observations, 4, &context));
 }
 
-/// The normal's tail at z = 2 and its quantile, the χ² quantile against scipy, and the SE's lower end.
+/// The normal's tail at z = 2 and its quantile.
 #[test]
 fn tails_through_the_incomplete_gamma() {
     assert!(close(normal_tail(2.0).0, 0.045_500_263_896_358_4, 1e-13));
     assert!(close(student_t_quantile(f64::INFINITY, 0.025), 1.959_963_984_540_054_5, 1e-13));
-    assert!(close(chi_square_quantile(7.0, 0.05), 14.067_140_449_340_167, 1e-12));
-    let s = Spread { se: 2.0, nu: 7.0 };
-    assert!(close(s.interval_low(0.05, 1), 2.0 * (7.0 / 14.067_140_449_340_167_f64).sqrt(), 1e-12));
-    assert!(s.interval_low(0.05, 4) < s.interval_low(0.05, 1));
-    assert_eq!(Spread { se: 0.0, nu: 7.0 }.interval_low(0.05, 1), 0.0);
-    assert_eq!(Spread { se: 2.0, nu: f64::INFINITY }.interval_low(0.05, 1), 2.0);
-}
-
-/// The SE's lower end is defined below one degree of freedom: no evidence (0), at ν = 0, ν = ½ and ν no number,
-/// without a χ² quantile; s itself at ν = ∞.
-#[test]
-fn interval_low_below_one_degree_of_freedom() {
-    for nu in [0.0, 0.5, f64::NAN] {
-        assert_eq!(Spread { se: 2.0, nu }.interval_low(0.05, 3), 0.0);
-    }
-    assert_eq!(Spread { se: f64::INFINITY, nu: f64::INFINITY }.interval_low(0.05, 3), f64::INFINITY);
 }
 
 /// A leave-out of `estimate_leaves` is the outputs of the observations without that group (renumbered), to the

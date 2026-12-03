@@ -106,9 +106,9 @@ fn digest(s: &Solution) -> String {
     format!("{h:016x}")
 }
 
-/// The ledger's tightest looks by the evidence, as the summary shows them.
+/// The ledger's tightest looks, as the summary shows them.
 fn tightest(ledger: &motion_stats::Ledger, summary: &mut Summary) {
-    for (rank, (i, ratio, _)) in ledger.tightest(3).into_iter().enumerate() {
+    for (rank, (i, ratio)) in ledger.tightest(3).into_iter().enumerate() {
         let l = &ledger.looks()[i];
         let name = match l.quantity {
             Quantity::Row(s) => format!("row{s}"),
@@ -119,8 +119,8 @@ fn tightest(ledger: &motion_stats::Ledger, summary: &mut Summary) {
 }
 
 /// Per kind of quantity (the rows, the loss, T, the velocity, the push) its look farthest from its target: the whole
-/// account √(A² + c² + S²) over the target, and by the evidence (S at its least, as the stop reads it); then the
-/// ledger's flags and the result's notes -- what an acceptance reads beside the digest.
+/// account √(A² + c² + S²) over the target, as the stop reads it, with its parts A, c, S over the target and the SE and ν
+/// read; then the ledger's flags and the result's notes -- what an acceptance reads beside the digest.
 fn by_kind(s: &Solution, summary: &mut Summary) {
     let ledger = &s.approximations;
     let kind = |q: Quantity| match q {
@@ -130,13 +130,16 @@ fn by_kind(s: &Solution, summary: &mut Summary) {
         Quantity::Velocity(_) => "velocity",
         Quantity::Push(_) => "push",
     };
-    let evidence: Vec<(usize, f64, f64)> = ledger.tightest(ledger.looks().len());
     for name in ["rows", "loss", "temperature", "velocity", "push"] {
         let of = |i: &usize| kind(ledger.looks()[*i].quantity) == name;
         let whole = (0..ledger.looks().len()).filter(of).map(|i| (i, ledger.looks()[i].account.total() / ledger.looks()[i].account.target)).max_by(|a, b| a.1.total_cmp(&b.1));
-        let by = evidence.iter().find(|(i, _, _)| of(i));
-        if let (Some((i, w)), Some((j, e, _))) = (whole, by) {
-            summary.count(&format!("kind.{name}"), format!("whole {w:.3}@{} evidence {e:.3}@{}", ledger.looks()[i].output, ledger.looks()[*j].output));
+        if let Some((i, w)) = whole {
+            let l = &ledger.looks()[i];
+            let a = l.account;
+            summary.count(
+                &format!("kind.{name}"),
+                format!("{w:.3}@out{}_A_{:.3}_c_{:.3}_S_{:.3}_se_{:.3e}_nu_{}", l.output, a.model / a.target, a.step / a.target, a.statistics / a.target, l.read.se, l.read.nu),
+            );
         }
     }
     if let Some(f) = &ledger.flagged {
@@ -290,4 +293,71 @@ fn measure() {
     summary.time("all.cpu_s", cpu_seconds() - cpu);
     summary.time("peak_gb", memory_gb().1);
     summary.print();
+}
+
+/// The fates of numbered trajectories (a tool, tests only): the solve's own setup, G, schedule, ladder, scout and
+/// bought tables for the request, then the trajectories of the numbers `ZLC_NUMBERS` ("a..b") run on the ladder's
+/// rung `ZLC_RUNG` to `ZLC_END` µs (default the run's end), their fates written to `ZLC_FATES` as
+/// `i fate t steps refused jumps` lines. The same number and seed is the same trajectory with common random numbers at
+/// any rung or in any binary -- what a paired comparison of one change reads. `ZLC_STOPS=1` reads at the request's
+/// outputs up to the end (no windows); by default nothing is read, which changes no fate (readings are bystanders).
+#[test]
+#[ignore = "a measurement, run by REL8_work r8_run.ps1"]
+fn fates() {
+    use motion_core::units::GROUP;
+    use motion_stats::draw_group;
+    use motion_step::Reads;
+    use rayon::prelude::*;
+    let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k}"));
+    let path = var("ZLC_REQUEST");
+    let seed = std::env::var("ZLC_SEED").ok().map(|x| x.parse::<u64>().unwrap()).unwrap_or(SEED);
+    let rung: usize = var("ZLC_RUNG").parse().unwrap();
+    let (from, to) = {
+        let s = var("ZLC_NUMBERS");
+        let (a, b) = s.split_once("..").expect("ZLC_NUMBERS a..b");
+        (a.parse::<u64>().unwrap(), b.parse::<u64>().unwrap())
+    };
+    let out = var("ZLC_FATES");
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let request = Request::from_native(&serde_json::from_str(&text).unwrap()).unwrap_or_else(|e| panic!("refused: {e}"));
+    let begun = Instant::now();
+    threads::pool().install(|| {
+        let (setup, _) = Setup::of(&request).unwrap();
+        let duration = *request.times_us.last().unwrap();
+        let g = build_g(&setup, duration).unwrap();
+        let (reported, _) = setup.reported(&g).unwrap();
+        let schedule = Schedule::new(&request.times_us, &reported, setup.hbar_over_mass);
+        let (ladder, _) = scout::ladder_of(&setup, &schedule).unwrap();
+        let runner = Runner::new(&setup, &schedule, seed, 2.0 * ladder.rungs[ladder.first]);
+        let (tx, _rx) = channel();
+        let mut outbox = Outbox::new(tx);
+        let (scouted, _) = scout::scout(&runner, &g, &ladder, &mut outbox).unwrap();
+        let mut model = g;
+        model.buy(&scouted.walked).unwrap();
+        let end = std::env::var("ZLC_END").ok().map(|x| x.parse::<f64>().unwrap()).unwrap_or(schedule.end);
+        let stops: Vec<f64> = if std::env::var("ZLC_STOPS").as_deref() == Ok("1") { schedule.stops.iter().copied().filter(|&s| s > 0.0 && s <= end).collect() } else { Vec::new() };
+        let tau = ladder.rungs[rung];
+        eprintln!("rungs {:?} first {}; rung {rung} τ {tau} µs; lattice {} µs; end {end} µs; numbers {from}..{to}; tolerance {:e}; ready at {:.1} s", ladder.rungs.iter().take(6).collect::<Vec<_>>(), ladder.first, runner.lattice, motion_core::units::KERNEL_TOLERANCE, begun.elapsed().as_secs_f64());
+        let components = setup.components();
+        let groups: Vec<u64> = (from / GROUP as u64..to.div_ceil(GROUP as u64)).collect();
+        let starts: Vec<(u64, Vec<motion_stats::Start>)> = groups.par_iter().map(|&g| (g, draw_group(seed, g, &components, setup.request.temperature_uk, setup.hbar_over_mass).0)).collect();
+        let start = |n: u64| starts.iter().find(|(g, _)| *g == n / GROUP as u64).unwrap().1[(n % GROUP as u64) as usize];
+        let reads = Reads::default();
+        let lines: Vec<String> = (from..to)
+            .into_par_iter()
+            .map(|n| {
+                let t = Trajectory { start: start(n), seed, lattice: runner.lattice, end };
+                let o = t.run(&model, tau, &stops, &reads);
+                let (fate, at) = match &o.fate {
+                    Fate::Held => ("held", end),
+                    Fate::Lost { t } => ("lost", *t),
+                    Fate::Unresolved { t } => ("unresolved", *t),
+                    Fate::Failed { t, .. } => ("failed", *t),
+                };
+                format!("{n}\t{fate}\t{at:.6}\t{}\t{}\t{}", o.steps, o.refused, o.jumps)
+            })
+            .collect();
+        std::fs::write(&out, format!("i\tfate\tt\tsteps\trefused\tjumps\n{}\n", lines.join("\n"))).unwrap();
+        eprintln!("{} trajectories written to {out} at {:.1} s", lines.len(), begun.elapsed().as_secs_f64());
+    });
 }

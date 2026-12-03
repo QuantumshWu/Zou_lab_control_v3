@@ -22,8 +22,8 @@
 //!
 //! **Errors** (§3): the delete-a-group jackknife SE² = ((g − 1)/g)·Σ_i(θ_(−i) − θ̄)², each quantity its own; Student
 //! t intervals with the groups read minus one degrees of freedom at the normal's two-sided tail z; Šidák tails
-//! 1 − (1 − p)^{1/m} for m looks; evidence by the SE's lower end s·√(ν/q), q the χ²_ν quantile at the Šidák tail
-//! (`Spread::interval_low`); the unseen share by Wilson's far end, z²/(N + z²) at n = 0 -- the one way it is written.
+//! 1 − (1 − p)^{1/m} for m looks; the unseen share by Wilson's far end, z²/(N + z²) at n = 0 -- the one way it is
+//! written.
 
 use motion_core::units::{KT_PER_UK, UNIT_ROUNDOFF};
 use motion_core::{gamma_upper, Vec3, Work, DIVISION};
@@ -128,13 +128,6 @@ pub struct Estimate {
     pub se: Option<f64>,
     /// The groups that read it.
     pub groups: usize,
-}
-
-/// A standard error with its degrees of freedom, for the evidence's lower end (spec §3).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Spread {
-    pub se: f64,
-    pub nu: f64,
 }
 
 /// A distribution on the contract's bins (contract §2.2): `grid` strictly increasing, the samples' output indices
@@ -591,14 +584,6 @@ pub fn student_t_quantile(nu: f64, tail: f64) -> f64 {
     })
 }
 
-/// The χ²_ν quantile at the upper tail `tail`, P(χ²_ν > q) = Q(ν/2, q/2) = tail (spec §3), by bisection on
-/// `motion_core::gamma_upper` to the last bit. Precondition: ν > 0, 0 < tail < 1. Work: none counted (cached per
-/// thread).
-pub fn chi_square_quantile(nu: f64, tail: f64) -> f64 {
-    assert!(tail > 0.0 && tail < 1.0 && nu > 0.0, "a tail in (0, 1) and ν > 0");
-    cached(1, nu, tail, || bisect(|q| gamma_upper(0.5 * nu, 0.5 * q).0, tail, nu + 1.0))
-}
-
 /// Šidák's per-look tail 1 − (1 − p)^{1/m} for m looks at the family tail p (spec §3), as −expm1(ln1p(−p)/m): to
 /// round-off however small p is. Precondition: m ≥ 1. Work: 2 `ELEMENTARY`.
 pub fn sidak(p: f64, m: usize) -> f64 {
@@ -650,27 +635,6 @@ impl Estimate {
         let a = (2.0 * kinetic_max).sqrt();
         let far = mean_norm.max(a.min(mean_norm + 2.0 * a * w));
         w * (a + far) * (a + far) / KT_PER_UK
-    }
-}
-
-impl Spread {
-    /// The SE's lower end s·√(ν/q), q the χ²_ν quantile at the upper Šidák tail of m looks (spec §3): ν·s²/σ² is
-    /// χ²_ν for normal group means, so a σ below s·√(ν/q) at some look of the family has a chance of at most the
-    /// family's tail. Defined for every input: 0 for no SE; s itself on unlimited degrees of freedom (σ known);
-    /// 0 below one degree of freedom (ν < 1 or no number: fewer than two groups read it, so s·√(ν/q) is not defined
-    /// and nothing bounds σ from below -- no evidence, as the old engine's unread spread). Work:
-    /// `chi_square_quantile` + `DIVISION`.
-    pub fn interval_low(&self, tail: f64, looks: usize) -> f64 {
-        if self.se == 0.0 {
-            return 0.0;
-        }
-        if self.nu == f64::INFINITY {
-            return self.se;
-        }
-        if !(self.nu >= 1.0) {
-            return 0.0;
-        }
-        self.se * (self.nu / chi_square_quantile(self.nu, sidak(tail, looks))).sqrt()
     }
 }
 

@@ -5,7 +5,7 @@ use motion_core::units::GROUP;
 fn batch_size_at_most_doubles_in_whole_groups() {
     assert_eq!(batch_size(88, &[1000.0]), 88, "at most doubling");
     assert_eq!(batch_size(88, &[100.0]), 16, "12 more, rounded up to whole groups");
-    assert_eq!(batch_size(88, &[10.0]), GROUP, "needs met, the evidence undecided: one group");
+    assert_eq!(batch_size(88, &[10.0]), GROUP, "needs met, the stop not yet reached: one group");
     let near = MOST_TRAJECTORIES as usize - 8;
     assert_eq!(batch_size(near, &[1e9]), 8, "within the cap");
     assert_eq!(batch_size(MOST_TRAJECTORIES as usize, &[1e9]), 0);

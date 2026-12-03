@@ -6,13 +6,14 @@
 //!   (`Ledger::stop`).
 //! - **A batch's size**: the trajectories each look needs, n·(S/√(ε² − A² − c²))², at most doubling the total a batch;
 //!   on the shown quantities no fewer than the unseen share gives (`pilot::unseen_count`). Where the needs are met and
-//!   the evidence still undecided, one group.
-//! - **Stop**: every quantity under a target within it; or `MOST_TRAJECTORIES`. A look with A² + c² ≥ ε², which no
+//!   the stop not yet reached (a need read at N, the look read again at more), one group.
+//! - **Stop** (FINAL §2.8): every chased look's whole account √(A² + c² + S²) within its target -- the error the
+//!   result shows; or `MOST_TRAJECTORIES`. A look with A² + c² ≥ ε², which no
 //!   trajectory count lowers, is not chased; nor is an unread one (fewer than two groups read it: a held atoms'
 //!   quantity where almost none is held); the ledger flags both.
 
 use motion_core::larger;
-use crate::looks::{evidence, held_target, interval, kind, need_on, own_interval, quantities, relative_target, temperature_target, ModelAccount, Scales, Strict, UNMEASURED};
+use crate::looks::{held_target, read_of, interval, kind, need_on, own_interval, quantities, relative_target, temperature_target, ModelAccount, Scales, Strict, UNMEASURED};
 use crate::messages::{Outbox, Stage};
 use crate::observe::{photon_k2, Schedule};
 use crate::pilot::{unseen_count, Settled};
@@ -121,7 +122,7 @@ fn drawn_count(looks: &[Look], draw: Option<(&[Drift], f64, f64)>, read_on: usiz
             if let Some(need) = need_on(n, s, room).filter(|x| x.is_finite()) {
                 needs.push(need);
             }
-            scaled.push(Look { account: Account { statistics: s, ..account }, read: evidence(account.model, account.step, &e), ..*l });
+            scaled.push(Look { account: Account { statistics: s, ..account }, read: read_of(account.model, account.step, &e), ..*l });
         }
         Some((Ledger::new(scaled).stop(), needs))
     };
@@ -190,8 +191,10 @@ fn step_of(list: Option<&Vec<(Quantity, f64)>>, q: Quantity) -> f64 {
     list.and_then(|l| l.iter().find(|(x, _)| *x == q)).map_or(0.0, |(_, c)| *c)
 }
 
-/// The ledger of the outputs and every look's need of trajectories (spec §4, `15_stats.md` §6), and the stop's
-/// verdict over the looks a trajectory count can bring within (room > 0). A population whose model error is not
+/// The ledger of the outputs and every look's need of trajectories (spec §4, `15_stats.md` §6), the stop's verdict
+/// over the looks a trajectory count can bring within (room > 0), and the looks as booked -- the rows' model error at
+/// its cap, as the chase reads them: the counts the pilot and the model error's reading price (`stop_count`).
+/// The ledger shows the true A (FINAL §2.7). A population whose model error is not
 /// measured is flagged `UNMEASURED`, never booked as zero; T, the loss, the velocity and the push book the strict
 /// bounds alone (FINAL §2.9). A pilot that took its level short of the targets (`Settled::short`) is flagged, and so
 /// is the first output every atom is lost by.
@@ -202,7 +205,7 @@ pub(crate) fn ledger(
     tally: &Tally,
     outputs: &[Outputs],
     hbar_over_mass: f64,
-) -> (Ledger, Vec<f64>, Verdict, Option<String>) {
+) -> (Ledger, Vec<f64>, Verdict, Option<String>, Vec<Look>) {
     let runs = &tally.runs;
     let scales = Scales::of(photon_k2(runs), schedule.context.trap_frequencies, hbar_over_mass);
     let n = runs.len().max(1);
@@ -239,6 +242,7 @@ pub(crate) fn ledger(
         }
     }
     let mut looks = Vec::with_capacity(pending.len());
+    let mut booked = Vec::with_capacity(pending.len());
     let mut chased = Vec::with_capacity(pending.len());
     let mut needs = vec![unseen_count()];
     let mut unmeasured: Vec<&'static str> = Vec::new();
@@ -250,6 +254,9 @@ pub(crate) fn ledger(
             unmeasured.push(kind(p.quantity));
         }
         let a = measured.unwrap_or(0.0) + p.strict;
+        // The shown account takes the true A (FINAL §2.7), the chase the booked one: a row past the cap is not chased
+        // past the room it leaves, and shows -- and is flagged by -- its whole error.
+        let shown = accounting.errors.and_then(|e| e.reported(p.t, p.quantity)).or(measured).unwrap_or(0.0) + p.strict;
         let s = interval(p.quantity, &p.estimate, n);
         let room = p.target * p.target - a * a - p.step * p.step;
         if let Some(need) = need_on(n, s, room).filter(|x| x.is_finite()) {
@@ -259,7 +266,7 @@ pub(crate) fn ledger(
             output: p.output,
             quantity: p.quantity,
             account: Account { model: a, step: p.step, statistics: s, target: p.target },
-            read: evidence(a, p.step, &p.estimate),
+            read: read_of(a, p.step, &p.estimate),
         };
         // Chased: room left, and read (two groups at least: an SE to carry). An unread look -- a held atoms' quantity
         // where fewer than two groups still hold one -- is not brought within by a count anyone can price; it stays in
@@ -270,18 +277,19 @@ pub(crate) fn ledger(
                 detail.push((p.t, measured, p.parts, need_on(n, s, room)));
             }
         }
-        looks.push(look);
+        booked.push(look);
+        looks.push(Look { account: Account { model: shown, ..look.account }, ..look });
     }
     // The stop's family: the looks trajectories can bring within (spec §4); one with A² + c² ≥ ε² is not chased, the
     // full ledger flags it.
     let family = Ledger::new(chased);
     let stop = family.stop();
     let tight = motion_core::trace::on().then(|| {
-        let say = |i: usize, ratio: f64, least: f64| {
+        let say = |i: usize, ratio: f64| {
             let (l, (t, measured, parts, need)) = (&family.looks()[i], &detail[i]);
             let strict: Vec<String> = parts.iter().filter(|(name, _)| !name.is_empty()).map(|(name, x)| format!("{name} {x:.2e}")).collect();
             format!(
-                "{:?} at {t} µs: {ratio:.3} of its target {:.2e} by the evidence (A {:.2e} = model {} + {}; c {:.2e}; S {:.2e}, at its least {least:.2e}; needs {})",
+                "{:?} at {t} µs: {ratio:.3} of its target {:.2e} (A {:.2e} = model {} + {}; c {:.2e}; S {:.2e}; needs {})",
                 l.quantity,
                 l.account.target,
                 l.account.model,
@@ -293,7 +301,7 @@ pub(crate) fn ledger(
             )
         };
         let worst_need = (0..detail.len()).filter(|&i| detail[i].3.is_some_and(f64::is_finite)).max_by(|&a, &b| detail[a].3.unwrap().total_cmp(&detail[b].3.unwrap()));
-        let tight: Vec<String> = family.tightest(3).into_iter().map(|(i, r, s)| say(i, r, s)).collect();
+        let tight: Vec<String> = family.tightest(3).into_iter().map(|(i, r)| say(i, r)).collect();
         format!(
             "{} looks, {} chased: {:?}; tightest {}; the largest need {}",
             looks.len(),
@@ -330,7 +338,7 @@ pub(crate) fn ledger(
     if let Some(o) = outputs.iter().find(|o| o.t > 0.0 && o.loss.value >= 1.0) {
         flag(format!("t = {} µs 起已无原子留在光阱中（丢失概率 1）：此后的布居、温度与分布沿用此前的值，仅供参考", o.t));
     }
-    (ledger, needs, stop, tight)
+    (ledger, needs, stop, tight, booked)
 }
 
 /// The words of the flag of a pilot that took its level short of the targets (`Settled::short`).
@@ -343,7 +351,7 @@ pub(crate) fn items(looks: &[Look]) -> Vec<Item> {
     vec![
         Item { label: "模型误差（布居实测，含严格界）".into(), estimate: most(&|a| a.model), action: "布居：沿轨迹读 8 态对多一阶的差，与严格界相加记账；温度、丢失、速度、推力：只记严格界".into() },
         Item { label: "时间步长误差".into(), estimate: most(&|a| a.step), action: "先导以 τ 与 2τ 成对运行，两级差分读出，取远端".into() },
-        Item { label: "统计误差".into(), estimate: most(&|a| a.statistics), action: "删一组刀切，按证据加轨迹直到在目标内或到上限".into() },
+        Item { label: "统计误差".into(), estimate: most(&|a| a.statistics), action: "删一组刀切，加轨迹直到每个量的总误差（模型、步长、统计合在一起）在目标内或到上限".into() },
     ]
 }
 
@@ -384,7 +392,7 @@ pub(crate) fn interim(
         return;
     }
     let (outs, _) = tally.outputs(runner.schedule);
-    let (ledger, _, _, _) = ledger(runner.schedule, accounting, tally, &outs, runner.setup.hbar_over_mass);
+    let (ledger, _, _, _, _) = ledger(runner.schedule, accounting, tally, &outs, runner.setup.hbar_over_mass);
     let solution = assemble(runner.setup, runner.schedule, assembly, tally, &outs, &ledger, tau);
     if let Some(s) = progress.next(solution, tally.groups()) {
         outbox.checkpoint(s, None);
@@ -392,7 +400,7 @@ pub(crate) fn interim(
 }
 
 /// The product run to the stop (spec §4). Owner: "批次与停". Precondition: `settled` the pilot's, its run-level
-/// trajectories counted first. Guarantee: stopped by the evidence or at `MOST_TRAJECTORIES`; a checkpoint between
+/// trajectories counted first. Guarantee: stopped with every chased look within its target, or at `MOST_TRAJECTORIES`; a checkpoint between
 /// batches. Work: the trajectories', counted.
 pub(crate) fn product(
     runner: &Runner,
@@ -419,7 +427,7 @@ pub(crate) fn product(
         let (outs, w) = tally.outputs(schedule);
         work += w;
         let n = tally.runs.len();
-        let (ledger, needs, stop, tight) = ledger(schedule, &accounting, &tally, &outs, setup.hbar_over_mass);
+        let (ledger, needs, stop, tight, _) = ledger(schedule, &accounting, &tally, &outs, setup.hbar_over_mass);
         let stopped = stop == Verdict::Within || n as u64 >= MOST_TRAJECTORIES;
         let size = if stopped { 0 } else { batch_size(n, &needs) };
         motion_core::trace::line("product", || {

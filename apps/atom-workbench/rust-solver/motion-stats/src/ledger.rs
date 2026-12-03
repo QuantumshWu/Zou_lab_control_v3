@@ -6,16 +6,16 @@
 //!     dropped and the table deviation;
 //!   - c: the step error the pilot read in the window holding the output;
 //!   - S: the output's own statistical interval.
-//! - **Stop**: every quantity under a target, at every analysis time and output, within its target by the evidence
-//!   (§3), the family taken whole: every output after t = 0, every quantity under a target.
-//! - **Flagging**: the outputs the evidence puts beyond the target go into `Solution::beyond`; the result's state is
-//!   this verdict.
+//! - **Stop** (FINAL_8state_pipeline §2.8): every look -- every quantity under a target at every output after t = 0 --
+//!   has its whole account within its target, √(A² + c² + S²) ≤ ε, S the look's own interval: the error the result
+//!   shows. No look passes on a lower end of its SE.
+//! - **Flagging**: the outputs with a look beyond its target go into `Solution::beyond`; the result's state is this
+//!   verdict.
 //! - **The ledger's shape**: as the contract's `..\contract.md` §2.2 `approximations`: `{totals: {population:
 //!   {error, target}, temperature: {error, target}}, items: [{label, estimate, action}], flagged?, note?}`.
 
 use crate::decide::{Read, Verdict};
-use crate::estimate::{normal_tail, student_t_quantile, Spread};
-use motion_core::units::{CONFIDENCE, POPULATION_TARGET, TEMPERATURE_TARGET};
+use motion_core::units::{POPULATION_TARGET, TEMPERATURE_TARGET};
 
 /// A quantity under a target (skeleton-added).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,7 +51,7 @@ pub struct Look {
     pub output: usize,
     pub quantity: Quantity,
     pub account: Account,
-    /// The reading the evidence is taken on.
+    /// The look's reading: its SE and degrees of freedom (the product's chased looks and the pilot's count carry them).
     pub read: Read,
 }
 
@@ -101,17 +101,9 @@ impl Account {
 }
 
 impl Look {
-    /// The account as the evidence reads it among `looks` looks at the family tail `tail` (spec §3): S at its least,
-    /// the interval at one look times the SE's lower end over its SE (`Spread::interval_low`), no more than S itself.
-    fn evidence(&self, tail: f64, looks: usize) -> Account {
-        let low = Spread { se: self.read.se, nu: self.read.nu }.interval_low(tail, looks);
-        // A lower end of none (no SE, or below one degree of freedom) is no evidence; else ν ≥ 1 or ∞.
-        let least = if low == 0.0 { 0.0 } else { student_t_quantile(self.read.nu, 0.5 * tail) * low };
-        Account { statistics: self.account.statistics.min(least), ..self.account }
-    }
-    /// Beyond its target by the evidence: the account with S at its least exceeds the target, or is no number.
-    fn beyond(&self, tail: f64, looks: usize) -> bool {
-        !(self.evidence(tail, looks).total() <= self.account.target)
+    /// Beyond its target: the whole account √(A² + c² + S²) exceeds the target, or is no number (an unread look).
+    fn beyond(&self) -> bool {
+        !(self.account.total() <= self.account.target)
     }
 }
 
@@ -136,13 +128,12 @@ impl Ledger {
             temperature: largest(&|q| q == Quantity::Temperature, TEMPERATURE_TARGET),
         };
         let mut ledger = Ledger { items: vec![], totals, flagged: None, note: None, looks };
-        let (tail, m) = (normal_tail(CONFIDENCE).0, ledger.looks.len());
-        let beyond: Vec<&Look> = ledger.looks.iter().filter(|l| l.beyond(tail, m)).collect();
+        let beyond: Vec<&Look> = ledger.looks.iter().filter(|l| l.beyond()).collect();
         if let Some(worst) = beyond.iter().max_by(|x, y| (x.account.total() / x.account.target).total_cmp(&(y.account.total() / y.account.target))) {
             let a = worst.account;
             let share = |x: f64| format!("{:.2}", x / a.target);
             ledger.flagged = Some(format!(
-                "输出 {}：误差按证据超出目标，最大为目标的 {} 倍（模型近似 {}、时间步长 {}、统计 {} 倍）",
+                "输出 {}：误差超出目标，最大为目标的 {} 倍（模型近似 {}、时间步长 {}、统计 {} 倍）",
                 outputs_of(&beyond).iter().map(|k| k.to_string()).collect::<Vec<_>>().join("、"),
                 share(a.total()),
                 share(a.model),
@@ -152,41 +143,26 @@ impl Ledger {
         }
         ledger
     }
-    /// The stop's verdict over the family of every look after t = 0 (spec §6). Owner: judgement "停". Guarantee:
-    /// Within when every look is within its target by the evidence (the account with S at its least among the
-    /// family's m looks, at the family's tail P(|N| > z)); Beyond when some look is not -- the evidence says its true
-    /// error exceeds the target, so the run goes on. Work: per look one evidence (a quantile, cached).
+    /// The stop's verdict over every look after t = 0 (FINAL §2.8). Owner: judgement "停". Guarantee: Within when
+    /// every look's whole account is within its target; Beyond when some look's is not. Work: a few per look.
     pub fn stop(&self) -> Verdict {
-        let (tail, m) = (normal_tail(CONFIDENCE).0, self.looks.len());
-        if self.looks.iter().any(|l| l.beyond(tail, m)) {
+        if self.looks.iter().any(|l| l.beyond()) {
             Verdict::Beyond
         } else {
             Verdict::Within
         }
     }
-    /// The `n` looks nearest their targets by the evidence, as `stop` reads them: per look its index into `looks` and
-    /// its account with S at its least, over the target (above 1: beyond). Readers: the stage log. Work: per look one
-    /// evidence.
-    pub fn tightest(&self, n: usize) -> Vec<(usize, f64, f64)> {
-        let (tail, m) = (normal_tail(CONFIDENCE).0, self.looks.len());
-        let mut all: Vec<(usize, f64, f64)> = self
-            .looks
-            .iter()
-            .enumerate()
-            .map(|(i, l)| {
-                let e = l.evidence(tail, m);
-                (i, e.total() / l.account.target, e.statistics)
-            })
-            .collect();
+    /// The `n` looks nearest their targets, as `stop` reads them: per look its index into `looks` and its whole
+    /// account over its target (above 1: beyond). Readers: the stage log, the measurement entry. Work: a few per look.
+    pub fn tightest(&self, n: usize) -> Vec<(usize, f64)> {
+        let mut all: Vec<(usize, f64)> = self.looks.iter().enumerate().map(|(i, l)| (i, l.account.total() / l.account.target)).collect();
         all.sort_by(|a, b| b.1.total_cmp(&a.1));
         all.truncate(n);
         all
     }
-    /// The outputs the evidence puts beyond the target, ascending, each once (`Solution::beyond`). Work: per look one
-    /// evidence.
+    /// The outputs with a look beyond its target, ascending, each once (`Solution::beyond`). Work: a few per look.
     pub fn beyond(&self) -> Vec<usize> {
-        let (tail, m) = (normal_tail(CONFIDENCE).0, self.looks.len());
-        let beyond: Vec<&Look> = self.looks.iter().filter(|l| l.beyond(tail, m)).collect();
+        let beyond: Vec<&Look> = self.looks.iter().filter(|l| l.beyond()).collect();
         outputs_of(&beyond)
     }
     /// The looks.

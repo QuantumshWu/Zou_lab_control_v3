@@ -241,8 +241,10 @@ fn no_room_is_not_standable() {
 
 /// The decision (§11): standing's count in expectation over the reads' own distribution. A total T whose target
 /// follows its estimate: far from the pole (c well under the floor T_sc) the expectation stays near the count on the
-/// read; near it (c/ε = 0.95, c above T_sc) it is many times that count -- the target falls with T̂ on part of the
-/// draws --, and bounded by the cap; a look with no room on the read is not standable.
+/// read; near it (c/ε = 0.95, c above T_sc) it is well above that count -- the target falls with T̂ on part of the
+/// draws -- and above the far look's own ratio, and bounded by the cap; a look with no room on the read is not
+/// standable. (The stop takes S itself within the room, FINAL §2.8: the count on the read near the pole is already
+/// the larger, so the expectation's excess over it is the smaller share of it.)
 #[test]
 fn standing_counts_in_expectation() {
     use crate::product::{expected_count, stop_count, Aim, Drift};
@@ -260,9 +262,10 @@ fn standing_counts_in_expectation() {
     let (e, p) = expected_count(&[far], &drift, 88, 88).expect("standable");
     assert_eq!(Some(p), stop_count(&[far], 88, 88));
     assert!(e >= 0.8 * p as f64 && e <= 2.0 * p as f64, "far from the pole: {e} against {p}");
+    let far_ratio = e / p as f64;
     let near = look(0.95 * eps);
     let (e, p) = expected_count(&[near], &drift, 88, 88).expect("standable on the read");
-    assert!(e > 2.0 * p as f64 && e <= motion_core::units::MOST_TRAJECTORIES as f64, "near the pole: {e} against {p}");
+    assert!(e > 1.5 * p as f64 && e / p as f64 > far_ratio + 0.5 && e <= motion_core::units::MOST_TRAJECTORIES as f64, "near the pole: {e} against {p}, far ratio {far_ratio}");
     assert!(expected_count(&[look(1.01 * eps)], &drift, 88, 88).is_none(), "no room on the read");
 }
 

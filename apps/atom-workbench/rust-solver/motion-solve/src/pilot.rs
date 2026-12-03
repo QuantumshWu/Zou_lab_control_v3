@@ -583,7 +583,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         }
         // The ledger this level would book with each look's far end and the model's account given
         // (`PairRead::share_with`).
-        let ledger_on = |far: &[f64], errors: &ModelAccount| -> motion_stats::Ledger {
+        let ledger_on = |far: &[f64], errors: &ModelAccount| -> Vec<motion_stats::Look> {
             let step_errors = outputs
                 .iter()
                 .enumerate()
@@ -596,9 +596,9 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
                 .collect();
             let held = Settled { tau, rung, step_errors, tally: Tally::default(), groups, short: false };
             let accounting = Accounting { model, errors: Some(errors), settled: Some(&held) };
-            crate::product::ledger(schedule, &accounting, fine, &outputs, setup.hbar_over_mass).0
+            crate::product::ledger(schedule, &accounting, fine, &outputs, setup.hbar_over_mass).4
         };
-        let count = |far: &[f64], start: usize| -> Option<usize> { crate::product::stop_count(ledger_on(far, &errors.borrow()).looks(), n, start) };
+        let count = |far: &[f64], start: usize| -> Option<usize> { crate::product::stop_count(&ledger_on(far, &errors.borrow()), n, start) };
         // Standing's count in expectation over the reads' own distribution: each look's estimate and how its target
         // follows it, in the ledger's order (the outputs after t = 0).
         let drifts: Vec<crate::product::Drift> = {
@@ -620,7 +620,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         };
         let point = std::cell::Cell::new(None);
         let stand = |far: &[f64], start: usize| -> Option<f64> {
-            let e = crate::product::expected_count(ledger_on(far, &errors.borrow()).looks(), &drifts, n, start);
+            let e = crate::product::expected_count(&ledger_on(far, &errors.borrow()), &drifts, n, start);
             point.set(e.map(|x| x.1));
             e.map(|x| x.0)
         };
@@ -638,7 +638,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
             let duration = *setup.request.times_us.last().expect("a request's outputs");
             let (mut started, w) = Reading::start(setup, duration, model, paths, &schedule.times);
             work += w;
-            let price = |account: &ModelAccount| crate::product::stop_count(ledger_on(&ahead.now, account).looks(), n, n);
+            let price = |account: &ModelAccount| crate::product::stop_count(&ledger_on(&ahead.now, account), n, n);
             work += started.more(model, &price, w_t);
             let account = started.account();
             trace_reading("the first level", &started, &account, clock);
@@ -676,7 +676,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
             // Where standing has no count: the look whose room is gone (A < ε, A² + c² ≥ ε²), else the cap.
             let blocked = if priced.counts[0].is_none() {
                 let ledger = ledger_on(&ahead.now, &errors.borrow());
-                let gone = ledger.looks().iter().filter(|l| l.account.model < l.account.target && !(crate::product::room_of(l) > 0.0)).max_by(|a, b| (a.account.step / a.account.target).total_cmp(&(b.account.step / b.account.target)));
+                let gone = ledger.iter().filter(|l| l.account.model < l.account.target && !(crate::product::room_of(l) > 0.0)).max_by(|a, b| (a.account.step / a.account.target).total_cmp(&(b.account.step / b.account.target)));
                 gone.map_or("; standing: no room-less look, the stop beyond the cap".to_string(), |l| {
                     format!("; standing: no room at {:?} output {} (A {:.3e}, c {:.3e}, ε {:.3e})", l.quantity, l.output, l.account.model, l.account.step, l.account.target)
                 })
@@ -740,7 +740,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         let stood = chosen.tally.runs.len();
         let price = |account: &ModelAccount| {
             let accounting = Accounting { model, errors: Some(account), settled: Some(&chosen) };
-            crate::product::stop_count(crate::product::ledger(schedule, &accounting, &chosen.tally, &outputs, setup.hbar_over_mass).0.looks(), stood, stood)
+            crate::product::stop_count(&crate::product::ledger(schedule, &accounting, &chosen.tally, &outputs, setup.hbar_over_mass).4, stood, stood)
         };
         let groups = more.done().groups;
         work += more.more(model, &price, work_per_us(&chosen.tally.runs) * schedule.end);

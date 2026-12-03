@@ -11,8 +11,7 @@
 //! `states`, `timesUs`, `populations` (the held atom's, each row projected onto the probability simplex as the population
 //! core's are), `populationAccuracy` against the method's own target (`POPULATION_TARGET`: each sample's total estimated
 //! error, the solve's `estimated_errors`, grown by its row's projection; its state the engine's verdict, `beyond` the
-//! samples the statistics' evidence over all the outputs together puts beyond the target, with `reason`, where there is
-//! one -- an output's estimate may read above the target and be within it by that evidence, and is not marked),
+//! samples with a look whose whole account exceeds its target, with `reason`, where there is one),
 //! `diagnostics` (`engine`, `traceError` and `initialStateError` of the rows before the projection, `elapsedMs`, `method`,
 //! `device`, `deviceNote`, `approximations`: the ledger -- `totals`, `items`, `flagged`, `note` --, and on a checkpoint
 //! `estimatedRemainingMs`), and `motion`, read by `readMotionResult` in src/solver-types.ts: per lab axis T, its standard
@@ -97,9 +96,8 @@ fn result(request: &Request, initial: &[f64], solution: &Solution, groups: &[lat
         })
         .collect();
     let estimated = errors.iter().fold(0_f64, |a, &b| a.max(b));
-    // The state is the engine's verdict (solve.rs `Solution::beyond`, the stop's and the ledger's one test: by the
-    // statistics' evidence over all the outputs together), not the largest error as shown: an output whose estimate reads
-    // above the target can be within it by that evidence, and one beyond it is flagged in the ledger.
+    // The state is the engine's verdict (`Solution::beyond`, the stop's and the ledger's one test: every look's whole
+    // account within its target, FINAL §2.8); one beyond it is flagged in the ledger.
     let converged = solution.beyond.is_empty();
     let mut result = json!({"states": request.states, "timesUs": times, "populations": populations,
         "populationAccuracy": {"status": if converged {"estimated-converged"} else {"estimated-partial"}, "requestedTolerance": POPULATION_TARGET,

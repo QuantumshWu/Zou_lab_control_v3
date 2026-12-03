@@ -373,7 +373,7 @@ fn account_of(summary: &Summary) -> ModelAccount {
                 if a > cap {
                     beyond.push((a, s, *t));
                 }
-                (Quantity::Row(s), a.min(cap))
+                (Quantity::Row(s), a.min(cap), a)
             })
             .collect();
         account.times.push((*t, entries));
