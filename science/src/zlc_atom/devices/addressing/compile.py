@@ -3,15 +3,18 @@
 Writing to the card, exporting the vendor CSV, the editor's preview and its checks all
 read :func:`compile_awg`'s result; nothing else turns a program into segments (SPEC §1.2).
 
-The grid is not a setting: it is derived (:func:`program_grid`).  Every gate starts at a
-sum of gaps and shape durations and every sample lasts its shape's ``sample_ns``, so the
+The program is periods end to end: every gate of a period starts when the period starts, a period
+lasts as long as its longest shape, and a period with no gates is a wait of its ``duration_ns``.
+
+The grid is not a setting: it is derived (:func:`program_grid`).  Every period starts at a
+sum of shape durations and waits and every sample lasts its shape's ``sample_ns``, so the
 program is exactly representable on segments of ``g`` ns if and only if ``g`` divides every
-``sample_ns`` of a shape the program plays and every non-zero ``gap_ns``.  The coarsest
+``sample_ns`` of a shape the program plays and every wait.  The coarsest
 such ``g`` is their greatest common divisor: a coarser grid cannot hold the program, a finer
 one plays the same waveform with more segments of the card's 4096.  The card's own limits are
-its 4 ns tick (every ``sample_ns`` and gap a whole number of ticks) and its longest segment,
+its 4 ns tick (every ``sample_ns`` and wait a whole number of ticks) and its longest segment,
 1023 ticks (4092 ns: a 10-bit field in the firmware, ``config.SEGMENT_TICK_LIMIT``).  When the
-gcd is longer, the grid is its largest divisor of at most 1023 ticks: every sample and gap is
+gcd is longer, the grid is its largest divisor of at most 1023 ticks: every sample and wait is
 still a whole number of segments (a sample spans several), so the program stays exact, with no
 interpolation, on the coarsest grid the card can play.  A sequence is therefore at most 4096 x
 1023 x 4 ns (~16.76 ms) long.
@@ -21,14 +24,14 @@ Rules:
 * no interpolation: each sample is held for ``sample_ns / grid`` segments;
 * a gate's segment amplitude is ``round(scale x sample)``; outside its gates every tone holds its
   idle amplitude: before the trigger (ssb_param_set's amplitude, the card's own behaviour),
-  between gates and after the last one; a tone no gate plays keeps its idle amplitude and gets
-  no sequence (ra_en 0);
+  after a shorter shape until its period ends, through a wait, and after the last period; a tone
+  no gate plays keeps its idle amplitude and gets no sequence (ra_en 0);
 * the card plays a sequence once per start and then holds its last segment (vendor manual §1;
   measured: it has no looping), so every program with a sequence ends with one segment of every
   tone's idle amplitude, whatever its gates end on (it counts among the segments and against the
   4096): with idle 0, the default, an output goes dark after its gates; a tone given an idle is
   "always on" outside its gates, the vendor program's lasting output;
-* two gates on one tone that overlap in time are refused, never added;
+* one tone in two gates of one period is listed as an issue, never added;
 * at most 4096 segments; at every segment (and before the trigger) the tones'
   amplitudes add up to at most 32767; every reason is listed, none is cut to fit;
 * the phase a gate asks for becomes the card's per-segment value in one place,
@@ -44,7 +47,7 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 
 from .config import (AMPLITUDE_LIMIT, AWGS, INT32_MAX, INT32_MIN, LONGEST_SEQUENCE_NS, SEGMENT_LIMIT, SEGMENT_TICK_LIMIT,
-                     TICK_NS, AwgConfig, CardConfig, Gate, Repeat, Shape,
+                     TICK_NS, AwgConfig, CardConfig, Period, Repeat, Shape,
                      Tone, digest)
 
 
@@ -88,14 +91,16 @@ class Span:
     shape: str
     scale: int
     phase: int
-    #: The program row: (row,) for a gate, (row, gate) inside a repeat block.
-    item_path: tuple[int, ...]
+    #: The period: (row,) for a period of the program, (row, period) inside a repeat block.
+    period_path: tuple[int, ...]
+    #: The gate in its period (0-based).
+    gate: int
     #: The repeat (0-based) inside a block; None outside one.
     iteration: int | None = None
 
     def json(self) -> dict[str, Any]:
         return {"start_ns": self.start_ns, "end_ns": self.end_ns, "shape": self.shape, "scale": self.scale,
-                "phase": self.phase, "item_path": list(self.item_path)}
+                "phase": self.phase, "period_path": list(self.period_path), "gate": self.gate}
 
 
 @dataclass(frozen=True)
@@ -117,7 +122,7 @@ class CompiledAwg:
     peak_sum: int
     #: The segment the peak sum is reached in (0-based); None: before the trigger.
     peak_segment: int | None
-    #: What this output's program asks of the grid: (ns, what) for each played shape's spacing and each gap used.
+    #: What this output's program asks of the grid: (ns, what) for each played shape's spacing and each wait.
     grid_inputs: tuple[tuple[int, str], ...] = ()
 
     @property
@@ -155,7 +160,7 @@ class CompiledAwg:
 def _row(path: tuple[int, ...], iteration: int | None) -> str:
     if len(path) == 1:
         return f"row {path[0] + 1}"
-    return f"row {path[0] + 1}, gate {path[1] + 1}" + ("" if iteration is None else f" (repeat {iteration + 1})")
+    return f"row {path[0] + 1}, period {path[1] + 1}" + ("" if iteration is None else f" (repeat {iteration + 1})")
 
 
 def longest_segment_ticks(ticks: int) -> int:
@@ -193,7 +198,7 @@ def compile_card(config: CardConfig, channels: int) -> tuple[CompiledAwg, Compil
     """Both outputs on the card's one grid.
 
     The segment length is one register for the whole card (``awg_sequency_time_set`` writes it, the DLL's machine code: 0x13A,
-    bits 20..29), so both outputs play on one grid: the coarsest that holds every shape spacing and gap of both
+    bits 20..29), so both outputs play on one grid: the coarsest that holds every shape spacing and wait of both
     programs (:func:`program_grid` over both outputs' inputs)."""
 
     alone = [compile_awg(awg, config.shapes, channels) for awg in config.awgs]
@@ -225,82 +230,83 @@ def compile_awg(config: AwgConfig, shapes: Mapping[str, Shape] | Sequence[Shape]
             issues.append(f"{name}: initial phase code is outside a 32-bit integer")
     aligned = True
     spans: list[Span] = []
-    #: What the grid must hold: (ns, what) for each played shape's sample spacing and each gap used.
+    #: What the grid must hold: (ns, what) for each played shape's sample spacing and each wait.
     inputs: list[tuple[int, str]] = []
-    state = {"last_start": 0, "group_end": 0, "first": True}
+    cursor = 0
 
-    def place(gate: Gate, path: tuple[int, ...], iteration: int | None) -> None:
-        nonlocal aligned
+    def place(period: Period, path: tuple[int, ...], iteration: int | None) -> None:
+        nonlocal aligned, cursor
         where = f"{label} {_row(path, iteration)}"
-        if not gate.tones:
-            issues.append(f"{where} has no tones")
-        shape = library.get(gate.shape)
-        if not gate.shape:
-            issues.append(f"{where} has no shape")
-            duration = 0
-        elif shape is None:
-            issues.append(f"{where}: no shape named {gate.shape!r}")
-            duration = 0
-        else:
-            duration = shape.duration_ns
-            if shape.sample_ns <= 0 or shape.sample_ns % TICK_NS:
+        length = 0
+        if not period.gates:
+            if period.duration_ns <= 0 or period.duration_ns % TICK_NS:
                 aligned = False
-                issues.append(f"{where}: shape {shape.name!r} has a sample every {shape.sample_ns} ns; the card's segments "
-                              f"are whole numbers of {TICK_NS} ns")
+                issues.append(f"{where}: a period with no gates waits its duration, which must be a positive multiple of "
+                              f"{TICK_NS} ns (the card's tick), not {period.duration_ns} ns")
             else:
-                inputs.append((shape.sample_ns, f"{label}'s shape {shape.name!r} ({shape.sample_ns} ns samples)"))
-        if not (gate.with_previous and not state["first"]):
-            if gate.gap_ns < 0 or gate.gap_ns % TICK_NS:
-                aligned = False
-                issues.append(f"{where}: its gap of {gate.gap_ns} ns is not a whole number of {TICK_NS} ns (the card's tick)")
-            elif gate.gap_ns:
-                inputs.append((gate.gap_ns, f"gap {gate.gap_ns} ns in {label} {_row(path, None)}"))
-        if not 0 <= gate.scale <= AMPLITUDE_LIMIT:
-            issues.append(f"{where}: scale must be 0..{AMPLITUDE_LIMIT}")
-        if not INT32_MIN <= gate.phase <= INT32_MAX:
-            issues.append(f"{where}: phase is outside a 32-bit integer")
-        missing = [tone for tone in gate.tones if tone not in table]
-        if missing:
-            issues.append(f"{where}: tone {', '.join(map(str, missing))} is not in the table")
-        if gate.with_previous and not state["first"]:
-            start = state["last_start"]
-            state["group_end"] = max(state["group_end"], start + duration)
-        else:
-            start = 0 if gate.with_previous else state["group_end"] + gate.gap_ns
-            state["group_end"] = start + duration
-        state["last_start"], state["first"] = start, False
-        spans.extend(Span(tone, start, start + duration, gate.shape, gate.scale, gate.phase, path, iteration) for tone in gate.tones)
+                length = period.duration_ns
+                inputs.append((length, f"wait {length} ns in {label} {_row(path, None)}"))
+        elif period.duration_ns:
+            issues.append(f"{where}: a period with gates lasts as long as its longest shape; its duration of "
+                          f"{period.duration_ns} ns is not used (clear it)")
+        first_gate: dict[int, int] = {}
+        for number, gate in enumerate(period.gates):
+            at = f"{where}, gate {number + 1}"
+            if not gate.tones:
+                issues.append(f"{at} has no tones")
+            shape = library.get(gate.shape)
+            if not gate.shape:
+                issues.append(f"{at} has no shape")
+                duration = 0
+            elif shape is None:
+                issues.append(f"{at}: no shape named {gate.shape!r}")
+                duration = 0
+            else:
+                duration = shape.duration_ns
+                if shape.sample_ns <= 0 or shape.sample_ns % TICK_NS:
+                    aligned = False
+                    issues.append(f"{at}: shape {shape.name!r} has a sample every {shape.sample_ns} ns; the card's "
+                                  f"segments are whole numbers of {TICK_NS} ns")
+                else:
+                    inputs.append((shape.sample_ns, f"{label}'s shape {shape.name!r} ({shape.sample_ns} ns samples)"))
+            if not 0 <= gate.scale <= AMPLITUDE_LIMIT:
+                issues.append(f"{at}: scale must be 0..{AMPLITUDE_LIMIT}")
+            if not INT32_MIN <= gate.phase <= INT32_MAX:
+                issues.append(f"{at}: phase is outside a 32-bit integer")
+            missing = [tone for tone in gate.tones if tone not in table]
+            if missing:
+                issues.append(f"{at}: tone {', '.join(map(str, missing))} is not in the table")
+            for tone in gate.tones:
+                if tone in first_gate:
+                    issues.append(f"{where}: tone {tone} is in gates {first_gate[tone] + 1} and {number + 1}; a tone plays "
+                                  "one gate per period")
+                else:
+                    first_gate[tone] = number
+            length = max(length, duration)
+            spans.extend(Span(tone, cursor, cursor + duration, gate.shape, gate.scale, gate.phase, path, number, iteration)
+                         for tone in gate.tones)
+        cursor += length
 
     for row, item in enumerate(config.program):
         if isinstance(item, Repeat):
             if item.repeat < 1:
                 issues.append(f"{label} row {row + 1}: a block repeats at least once")
             if not item.items:
-                issues.append(f"{label} row {row + 1}: a block has no gates")
-            if item.items and item.items[0].with_previous:
-                issues.append(f"{label} row {row + 1}: a block's first gate cannot start with the row before the block")
+                issues.append(f"{label} row {row + 1}: a block has no periods")
             for iteration in range(max(item.repeat, 0)):
-                for number, gate in enumerate(item.items):
-                    if number == 0 and gate.with_previous:
-                        gate = Gate(gate.tones, gate.shape, gate.scale, gate.phase, gate.gap_ns, False)
-                    place(gate, (row, number), iteration)
+                for number, period in enumerate(item.items):
+                    place(period, (row, number), iteration)
         else:
             place(item, (row,), None)
 
     by_tone: dict[int, list[Span]] = {}
     for span in spans:
         by_tone.setdefault(span.tone, []).append(span)
-    for tone, items in sorted(by_tone.items()):
-        items.sort(key=lambda span: (span.start_ns, span.end_ns))
-        for before, after in zip(items, items[1:]):
-            if after.start_ns < before.end_ns:
-                issues.append(f"{label} tone {tone}: {_row(after.item_path, after.iteration)} starts at {after.start_ns} ns, "
-                              f"before {_row(before.item_path, before.iteration)} ends at {before.end_ns} ns")
 
     initial = sum(tone.idle for tone in config.tones)
     grid, set_by = (grid if grid is not None else program_grid(inputs)) if aligned else (0, "")
-    end_ns = max((span.end_ns for span in spans), default=0)
-    # The gates' segments and the idle one that ends every sequence (the card holds its last segment).
+    end_ns = cursor
+    # The periods' segments and the idle one that ends every sequence (the card holds its last segment).
     count = end_ns // grid + 1 if grid and end_ns else 0
     sequences: dict[int, tuple[tuple[int, ...], tuple[int, ...]]] = {}
     peak, peak_segment = initial, None
@@ -314,7 +320,7 @@ def compile_awg(config: AwgConfig, shapes: Mapping[str, Shape] | Sequence[Shape]
         for tone, items in sorted(by_tone.items()):
             if tone not in table:
                 continue
-            # Outside its gates (between them and in the last segment, which no gate reaches) a tone holds its idle.
+            # Outside its gates (after a shorter shape, through waits, in the last segment) a tone holds its idle.
             amplitude = np.full(count, table[tone].idle, dtype=np.int64)
             phase = np.zeros(count, dtype=np.int64)
             for span in items:

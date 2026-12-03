@@ -8,7 +8,7 @@ duration and the number of segments played are not in the file.
 Importing does not take a second path (SPEC §1.2): the table becomes the output's
 tone table, one shape per tone with a sequence (``<file>#<tone>``, amplitude
 normalised to the row's peak, a sample per segment of the duration the operator
-names) and one gate per such tone at t = 0 (scale = the row's peak).  Exporting
+names) and one period holding a gate per such tone (scale = the row's peak).  Exporting
 writes the compiled result.  The first column, 重排使能, is the DLL's ra_en (#13
 "允许重排"): a tone has a sequence exactly when a gate plays it, so it is written as
 whether the tone has one, and a row that carries segments under 重排使能 0 is a
@@ -26,7 +26,7 @@ from dataclasses import dataclass
 import re
 
 from .compile import CompiledAwg, phases_from_card
-from .config import TICK_NS, AwgConfig, CsvLayout, Gate, Shape, Tone, shape_from_samples
+from .config import TICK_NS, AwgConfig, CsvLayout, Gate, Period, Shape, Tone, shape_from_samples
 
 _BOM = "﻿"
 _INTEGER = re.compile(r"-?\d+")
@@ -142,7 +142,7 @@ IDLE_NOT_LOADED = ("the file's 幅度 column (pre-trigger level) was not loaded:
 
 def import_table(data: bytes, awg: int, file_name: str,
                  segment_ns: int) -> tuple[AwgConfig, tuple[Shape, ...], dict[int, str], bool]:
-    """A vendor table as one output's configuration: its tones, the shapes it brings, one gate each at t = 0.
+    """A vendor table as one output's configuration: its tones, the shapes it brings, one period with a gate each.
 
     Also answers what was not taken from a row as written (tone -> why), and whether the table's 幅度 column (the
     level a tone plays before the trigger) held a non-zero value: it is never taken as idle, so every tone is dark
@@ -154,7 +154,7 @@ def import_table(data: bytes, awg: int, file_name: str,
     rows, layout = parse_csv(data)
     notes: dict[int, str] = {}
     shapes: list[Shape] = []
-    program: list[Gate] = []
+    gates: list[Gate] = []
     lengths = sorted({len(row.ids) for row in rows if row.ids and row.enabled})
     for row in rows:
         segments = len(row.ids)
@@ -182,9 +182,11 @@ def import_table(data: bytes, awg: int, file_name: str,
         name = f"{file_name}#{row.index}"
         shapes.append(shape_from_samples(name, (value / peak if peak else 0.0 for value in row.amplitudes), segment_ns,
                                          phases if any(phases) else None, file_name))
-        program.append(Gate((row.index,), name, peak, 0, 0, bool(program)))
+        gates.append(Gate((row.index,), name, peak))
     tones = tuple(Tone(row.index, row.frequency_hz, 0, row.phase) for row in rows)
-    return (AwgConfig(awg, tones, tuple(program), file_name, layout), tuple(shapes), notes,
+    # The table's sequences all start at the trigger: one period, a gate per sequenced tone (each its own shape).
+    program = (Period(tuple(gates)),) if gates else ()
+    return (AwgConfig(awg, tones, program, file_name, layout), tuple(shapes), notes,
             any(row.amplitude for row in rows))
 
 
