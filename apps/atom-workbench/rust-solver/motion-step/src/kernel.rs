@@ -2086,3 +2086,6 @@ pub(crate) fn bmv(nb: usize, boff: &[usize; 4], bsz: &[usize; 4], poff: &[usize;
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -516,6 +516,7 @@ impl Step {
                         } else {
                             whole.reuse = true;
                             whole.run(&inp2);
+                            work += (whole.points.max(1) * (inp2.gk.len() + 4) * n * n) as f64 * COMPLEX;
                             part.kick = whole.kick;
                             part.law = whole.law;
                             part.x_end.clone_from(&whole.x_end);
@@ -625,8 +626,8 @@ impl Step {
                         }
                         next_stop = stops.len();
                     }
-                    // the remainder's walk rests over [s*, len]
-                    kernel_err += rem_err * (len - sj);
+                    // the remainder's walk rests over [s*, len], and its sums at the kernel's tolerance as every piece's
+                    kernel_err += (rem_err + tol) * (len - sj);
                     for a in 0..3 {
                         kick_sum[a] += kr[a];
                     }
