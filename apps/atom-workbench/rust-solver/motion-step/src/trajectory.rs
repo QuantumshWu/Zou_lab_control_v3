@@ -97,8 +97,8 @@ pub struct Outcome {
     pub fate: Fate,
     /// The constant steps taken.
     pub steps: u64,
-    /// The step attempts the scheme refused (each halved). Reader: motion-solve's pilot, which does not stand on a
-    /// level whose refused share is too large (`pilot::refused_share`).
+    /// The step attempts the scheme refused (each halved). Readers: motion-solve's pilot (its stage log) and result
+    /// (a note where any; `pilot::refused_steps`).
     pub refused: u64,
     /// The jumps made (the photons emitted).
     pub jumps: u64,

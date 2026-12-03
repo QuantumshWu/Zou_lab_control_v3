@@ -276,6 +276,10 @@ pub(crate) fn assemble(
     if let Some(flag) = ledger.flagged.as_deref().and_then(|f| f.split('；').find(|x| x.starts_with(crate::product::STEP_SHORT))) {
         s.notes.push(format!("{flag}。超出目标的量照实标出。"));
     }
+    let refused = crate::pilot::refused_steps(runs);
+    if refused > 0 {
+        s.notes.push(format!("步长 τ = {tau:.4} µs 这一级有 {refused} 步因数值失效（参考流的不动点不收敛或状态不是数）被对半分重走；它们不参与收敛判定。"));
+    }
 
     // The distributions at the listed outputs.
     let list = listed(n);

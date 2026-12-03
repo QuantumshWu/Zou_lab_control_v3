@@ -140,22 +140,12 @@ pub(crate) fn step_verdict(reads: &[Read]) -> Verdict {
     }
 }
 
-/// The share of a level's step attempts its scheme refused, over the steps taken (`Outcome::refused`, `steps`).
-pub(crate) fn refused_share(runs: &[(Trajectory, Outcome)]) -> f64 {
-    let (refused, steps) = runs.iter().fold((0u64, 0u64), |a, (_, o)| (a.0 + o.refused, a.1 + o.steps));
-    if steps == 0 {
-        0.0
-    } else {
-        refused as f64 / steps as f64
-    }
+/// A level's step attempts its scheme refused (`Outcome::refused`; each such step halved and taken again). Counted and
+/// reported, never judged: no rule free of a constant ties them to the τ/2τ reading (the coordinator's ruling of
+/// 2026-12-03), and the 8-state kernel refused none on the five scenes.
+pub(crate) fn refused_steps(runs: &[(Trajectory, Outcome)]) -> u64 {
+    runs.iter().map(|(_, o)| o.refused).sum()
 }
-
-/// The refused share above which a level is not taken as converged (FINAL §5 item 7): a step the scheme refuses is
-/// halved, so such a level is not run at its τ, and the accepted steps beside the refused ones sit at the scheme's
-/// edge. Measured (LIMIT_J3 P2.3, "仪表步/步"): S2's 9-state level at 0.475 µs refused 0.47 of its steps and read its loss
-/// +0.050 ± 0.015 off; the levels below refused 0.02–0.03 and 0.006. The plan's number (1.1 attempts a step), not
-/// derived.
-pub(crate) const MOST_REFUSED_SHARE: f64 = 0.1;
 
 /// The stage log's account of a level's runs by their fate -- held, lost, unresolved, failed -- with the median
 /// and the latest end time of each that ended early.
@@ -632,8 +622,8 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         let doubled = (2 * groups * motion_core::units::GROUP) as u64 <= MOST_TRAJECTORIES;
         let stood = settled.iter().map(|s| s.0).fold(f64::INFINITY, smaller);
         let refused = read.not_asymptotic.iter().any(|&b| b);
-        let refusals = refused_share(&fine.runs);
-        let standable = !refused && refusals <= MOST_REFUSED_SHARE;
+        let refusals = refused_steps(&fine.runs);
+        let standable = !refused;
         let priced = decide::price(&ahead, n, [w_t, w_2t, w_h], stood, standable, doubled, next.is_some(), &count, &stand);
         trace::line("pilot", || {
             let worst = (0..ahead.now.len()).max_by(|&a, &b| ahead.now[a].total_cmp(&ahead.now[b]));
@@ -669,7 +659,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
             format!(
                 "rung {rung}: {n} pairs{}{}: R_S {:.3e} (here N {}, on the read {}), R_D {:.3e} (N {}), R_F {:.3e} (N {}); w tau {w_t:.3e} 2tau {w_2t:.3e} tau/2 {w_h:.3e}; the largest F {:.3} F_D {:.3} F_F {:.3}; the worst look {look}: {}",
                 if refused { ", order refuted" } else { "" },
-                if refusals > MOST_REFUSED_SHARE { format!(", {refusals:.3} of its steps refused") } else { String::new() },
+                if refusals > 0 { format!(", {refusals} steps refused and halved") } else { String::new() },
                 priced.prices[0],
                 c(priced.counts[0]),
                 point.get().map_or("none".to_string(), |x: usize| x.to_string()),
