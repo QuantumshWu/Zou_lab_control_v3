@@ -47,7 +47,7 @@ function output(awg,items,more={}){
   const {lanes,duration_ns}=compile(items);
   return {awg,label:`AWG${awg} (DAC${awg+1})`,trigger_input:awg?'DIO8':'DIO7',tones:range(0,awg?14:49).map(tone),program:items,lanes,
     compiled:{ok:true,issues:[],duration_ns,segments_used:Math.ceil(duration_ns/SEGMENT_NS),segments_limit:4096,peak_sum:28_000,peak_segment:1234},
-    amplitude_limit:32767,armed:true,safe:false,...more};
+    amplitude_limit:32767,armed:true,playing:false,safe:false,...more};
 }
 const bad=()=>output(1,[gate(range(0,7),'gauss',5600,0),gate(range(7,7),'flat',3000,100)],{armed:false,
   compiled:{ok:false,issues:['AWG1 (DAC2) row 2: its gap of 102 ns is not a whole number of 4 ns (the card\'s tick)','Segment 0: amplitude sum 39600 is over 32767'],duration_ns:0,segments_used:0,segments_limit:4096,peak_sum:39_600,peak_segment:0}});
@@ -244,6 +244,11 @@ try {
    assert(t.button('All off').classList.contains('destructive')&&t.button('Write to card').classList.contains('primary'),'roles');
    t.$$('.header .segmented button')[1].click();await frame();
    assert(t.button('Trigger once').disabled&&t.button('Trigger once').title.startsWith('AWG1 (DAC2) is not armed'),'Trigger once on an output not armed');
+   t.$$('.header .segmented button')[0].click();await frame();
+   assert(/armed, waiting for DIO7.*; then repeats until All off/.test(t.$('.header').textContent),'armed words');
+   t.notify(state({awgs:[output(0,program,{playing:true}),output(1,program.slice(0,2),{armed:false})]}));await frame();
+   assert(t.$('.header').textContent.includes('playing (repeats until All off)'),'a started output says it repeats until All off');
+   assert(!t.button('Trigger once').disabled,'Trigger once held while playing');
    t.$$('.header .segmented button')[0].click();await frame();
  });
  await check('a card not open: its commands held, the strip says the editor\'s error',async()=>{

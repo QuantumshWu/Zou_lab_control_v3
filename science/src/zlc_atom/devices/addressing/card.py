@@ -74,9 +74,8 @@ HARDWARE_CHECKS = (
     "(the vendor's words 'phase change', taken literally; compile.card_phase_changes), not the phase itself.",
     "That awg_sequency_num_set(N - 1) plays N segments: the DLL description calls its value the number of "
     "segments to play, but the vendor program passes its segment count minus one; v3 passes N - 1.",
-    "Whether an output needs Write to card again after a sequence has played before it answers its next "
-    "trigger (the vendor documents neither way; v3 marks the output not armed after Trigger once).",
-    "Whether ra_run (Trigger once) starts the sequence at once or arms the output for its trigger input.",
+    "What a trigger does while the output is playing (it repeats its sequence once started): restart from the first "
+    "segment, or nothing.",
     "The full scale of the initial phase code (the lab's tables reach 14912; shown as a raw code).",
     "Which output carries the tones in 1 x 128 mode (the vendor manual calls the tone mode inert in its own program).",
     "That every open's PC_Reset -> reference clock -> Clock_Sync_End (the manual's procedure for changing the clock, used for the first setting too) leaves the front panel light green after its yellow blink, and whether PC_Reset needs a wait before the clock is set (v3 waits for nothing).",
@@ -118,11 +117,13 @@ class AddressingCard:
         #: Each output's compiled digest as last written in full (None: none, or All off since).
         self.on_card: tuple[str, str] | None = None
         self._saved_card: tuple[str, str] | None = None
-        self._saved_armed = [False, False]
         #: The configuration a successful Write made the device's own.
         self.saved: CardConfig | None = None
         #: Per output: its sequence is loaded and waits for a trigger.
         self.armed = [False, False]
+        #: Per output: started (Trigger once here, or a trigger the software cannot see) and repeating its sequence
+        #: until All off -- the card's own behaviour, seen on the lab's card with the vendor program's one ra_run.
+        self.playing = [False, False]
         #: Both outputs were switched off (All off, Stop all) and nothing was written since.
         self.safe = False
         self.temperature_c: float | None = None
@@ -249,7 +250,7 @@ class AddressingCard:
             raise ValueError("not written: " + "; ".join(issues))
         with self._lock:
             self._require_open()
-            self.on_card, self.armed = None, [False, False]
+            self.on_card, self.armed, self.playing = None, [False, False], [False, False]
             self.safe = False
             for number in (0, 1):
                 self._call("ra_stop", number)
@@ -269,7 +270,6 @@ class AddressingCard:
                     raise RuntimeError(f"written to the card, but not saved ({self.store.path}: {error}); the next open "
                                        "writes back the configuration saved before") from error
             self.saved, self._saved_card = config, self.on_card
-            self._saved_armed = list(self.armed)
             self.restore_note = ""
             _LOG.info("WRITTEN card=%s digest=%s awg0=%d segments awg1=%d segments device=%s", self.card_text,
                       config.digest(), compiled[0].segment_count, compiled[1].segment_count, self.identity)
@@ -294,16 +294,18 @@ class AddressingCard:
 
     # -------------------------------------------------------------- actions
     def trigger_once(self, awg: int) -> None:
-        """One software start of ``awg``'s loaded sequence (``ra_run``), for a test without the trigger line."""
+        """One software start of ``awg``'s loaded sequence (``ra_run``, a test without the trigger line).
+
+        Once started the output repeats its sequence until All off (on the lab's card, after the vendor program's one
+        ra_run); the all-zero segment that ends every sequence is the pause between two runs."""
 
         with self._lock:
             self._require_open()
             if not self.armed[awg]:
-                raise RuntimeError(f"{AWGS[awg]['label']} has no sequence waiting: Write to card first")
+                raise RuntimeError(f"{AWGS[awg]['label']} has no sequence loaded: Write to card first")
             self._call("ra_run", awg)
-            # Whether it re-arms by itself is not documented: it is shown as not armed until written again.
-            self.armed[awg] = False
-            _LOG.info("TRIGGERED awg=%d card=%s device=%s", awg, self.card_text, self.identity)
+            self.playing[awg] = True
+            _LOG.info("STARTED awg=%d card=%s device=%s", awg, self.card_text, self.identity)
 
     def all_off(self) -> None:
         """Both outputs silent: sequences stopped and cleared, every tone's amplitude 0.
@@ -315,7 +317,7 @@ class AddressingCard:
 
         with self._lock:
             self._require_open()
-            self.on_card, self.armed, self.safe = None, [False, False], False
+            self.on_card, self.armed, self.playing, self.safe = None, [False, False], [False, False], False
             failed: list[str] = []
 
             def attempt(function: str, *args: Any) -> None:
@@ -359,8 +361,8 @@ class AddressingCard:
                 record["state"] = "off"
             elif not self.holds_saved():
                 record["state"] = "not the saved configuration"
-            elif self.armed != self._saved_armed:
-                record["state"] = "not armed again since a trigger"
+            elif any(self.playing):
+                record["state"] = "playing (repeats until All off)"
             else:
                 record["state"] = "armed"
             if self.saved is not None:

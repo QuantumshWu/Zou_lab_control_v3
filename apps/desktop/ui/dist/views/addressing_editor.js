@@ -590,10 +590,12 @@ class AddressingEditorWindow {
         const over = (item) => item.compiled.peak_sum > item.amplitude_limit;
         // Header: where the output stands, and the card.
         if (output) {
-            const stands = !live ? "card not open" : output.safe || state.safe ? "all off" : output.armed ? `armed, waiting for ${output.trigger_input}` : "not armed";
+            // Once started the card repeats an output's sequence until All off (the card's own behaviour).
+            const stands = !live ? "card not open" : output.safe || state.safe ? "all off" : output.playing ? "playing (repeats until All off)"
+                : output.armed ? `armed, waiting for ${output.trigger_input}; then repeats until All off` : "not armed";
             const gates = this.entries(output).filter(entry => !isBlock(entry.item)).length;
             setElided(this.headline, `${this.tonesOf(output).length} tones · ${gates} gate${gates === 1 ? "" : "s"} · ${stands}${state.dirty ? " · the draft differs from the card" : ""}`);
-            setState(this.dot, !live || state.error ? "error" : output.safe || state.safe ? "warning" : output.armed ? "running" : "idle");
+            setState(this.dot, !live || state.error ? "error" : output.safe || state.safe ? "warning" : output.playing || output.armed ? "running" : "idle");
             this.dot.title = stands;
         }
         this.showBoard(state);
@@ -676,7 +678,7 @@ class AddressingEditorWindow {
         // Trigger once plays what the output holds armed (SPEC §7.10); an output not armed has nothing to play.
         this.trigger.disabled = !live || !output?.armed;
         this.trigger.title = output && !output.armed ? `${output.label} is not armed: Write to card arms it`
-            : `Trigger ${output?.label ?? "the output"}'s sequence once from the computer (a test; the experiment triggers it by hardware)`;
+            : `Start ${output?.label ?? "the output"}'s sequence from the computer (a test; the experiment triggers it by hardware); it repeats until All off`;
     }
     /** Every tone the program uses, a lane each; each gate where it landed, drawn as its shape at its scale (one
      * height for the whole output), its parameters in its tooltip; a click on one picks its row. */

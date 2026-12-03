@@ -147,7 +147,7 @@ class AddressingEditor:
             "tones": [{"index": tone.index, "frequency_hz": tone.frequency_hz, "idle": tone.idle, "phase": tone.phase,
                        "label": tone.label, "note": notes.get(tone.index)} for tone in awg.tones],
             "program": program_json(awg.program), "compiled": compiled.summary(), "lanes": compiled.lanes(),
-            "amplitude_limit": AMPLITUDE_LIMIT, "armed": self.card.armed[awg.awg], "safe": self.card.safe,
+            "amplitude_limit": AMPLITUDE_LIMIT, "armed": self.card.armed[awg.awg], "playing": self.card.playing[awg.awg], "safe": self.card.safe,
         }
 
     def _shape_state(self, shape: Shape) -> dict[str, Any]:
@@ -407,7 +407,7 @@ class AddressingEditor:
 
     def trigger_once(self, awg: int) -> None:
         self.card.trigger_once(awg)
-        self._say(f"{AWGS[awg]['label']} triggered once; Write to card arms it again", "warning")
+        self._say(f"{AWGS[awg]['label']} started: it repeats its sequence until All off")
 
     def safe(self) -> None:
         self.card.all_off()

@@ -501,7 +501,7 @@ class Editor(unittest.TestCase):
             command('set_tones', self.card, awg=1, tones=[{'index': 64, 'frequency_hz': 1, 'idle': 0, 'phase': 0, 'label': ''}])
         with self.assertRaisesRegex(ValueError, 'a tone row is whole'):
             command('set_tones', self.card, awg=1, tones=[{'index': 1, 'frequency_hz': 1}])
-        with self.assertRaisesRegex(RuntimeError, 'no sequence waiting'):
+        with self.assertRaisesRegex(RuntimeError, 'no sequence loaded'):
             command('trigger_once', self.card, awg=0)
 
     def test_a_shape_of_a_name_already_here_is_reused_when_the_same_and_named_apart_when_not(self):
@@ -553,15 +553,21 @@ class Editor(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'on every line'):
             parse_shape_text(b'0.5,1\n0.5\n')
 
-    def test_trigger_once_leaves_the_output_unarmed_and_there_is_no_stop(self):
+    def test_trigger_once_starts_a_sequence_that_repeats_until_all_off_and_there_is_no_stop(self):
         command('import_shape', self.card, path=self.file('f.txt', b'1\n'), sample_ns=4)
         command('set_tones', self.card, awg=0, tones=[{'index': 0, 'frequency_hz': 5, 'idle': 0, 'phase': 0, 'label': ''}])
         command('set_program', self.card, awg=0, items=json.dumps([{'tones': [0], 'shape': 'f', 'scale': 50}]))
         command('write', self.card)
         self.assertIn('waits for DIO7 (or DIO6: both outputs)', command('state', self.card)['status'])
+        self.assertFalse(command('state', self.card)['awgs'][0]['playing'])
         state = command('trigger_once', self.card, awg=0)
         self.assertEqual(self.backend.calls[-1], ('ra_run', 0x170000, 0))
-        self.assertFalse(state['awgs'][0]['armed'])
+        # One start, and the card repeats the sequence until All off (the lab's card after the vendor's one ra_run).
+        self.assertEqual((state['awgs'][0]['armed'], state['awgs'][0]['playing'], state['awgs'][1]['playing']), (True, True, False))
+        self.assertIn('AWG0 (DAC1) started: it repeats its sequence until All off', state['status'])
+        self.assertEqual(self.card.snapshot()['state'], 'playing (repeats until All off)')
+        state = command('safe', self.card)
+        self.assertEqual((state['awgs'][0]['armed'], state['awgs'][0]['playing']), (False, False))
         # Switching off is All off alone: a sequencer reset left the tones' idle level playing on the card.
         self.assertNotIn('editor_stop', COMMANDS)
 
@@ -912,7 +918,7 @@ class Run(unittest.TestCase):
             'digest': config.digest(), 'shapes': ['flat'],
             'outputs': [{'awg': 0, 'tones': 2, 'program_rows': 1, 'segments': 2, 'grid_ns': 8, 'peak_sum': 1000, 'source': 'table.csv'}]}})
         opened.trigger_once(0)
-        self.assertEqual(opened.snapshot()['state'], 'not armed again since a trigger')
+        self.assertEqual(opened.snapshot()['state'], 'playing (repeats until All off)')
         opened.all_off()
         self.assertEqual(opened.snapshot()['state'], 'off')
         self.assertEqual(card()[0].snapshot(), {'card': '0x170000', 'state': 'off'})
