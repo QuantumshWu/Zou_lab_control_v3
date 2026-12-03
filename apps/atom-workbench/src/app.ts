@@ -150,15 +150,17 @@ header.append(identity,summaryLine,inspectorToggle.root,examplesCommand.root,imp
 const strip=new StatusStrip({action:['停止',()=>stopSolve()]});strip.root.id='status';strip.text.id='status-text';
 const detailsCommand=command('详情',()=>showView('details'),{role:'quiet'});detailsCommand.hidden=true;
 strip.trailing.prepend(detailsCommand.root);
-// 超出模型范围: under the status line on every page, while a laser's effect is outside the model.
-const scopeLine=element('div','model-scope');scopeLine.id='model-scope';scopeLine.setAttribute('role','note');scopeLine.hidden=true;
-// Under the status line while a motion solve runs: its course, step by step (solve-progress.ts).
+// Outside the model's scope (ui-design.md §6.19): a short mark on the status line, its place always kept, the notes
+// whole in its tooltip and in 详情, where a click on it goes.
+const scopeMark=command('超出模型范围',()=>showView('details'),{role:'quiet'});scopeMark.root.id='model-scope';
+scopeMark.root.classList.add('scope-mark');keepPlace(scopeMark.root,false);
+strip.trailing.prepend(scopeMark.root);
+// While a motion solve runs: its course, step by step (solve-progress.ts).
 const courseStrip=new CourseStrip();courseStrip.root.id='solve-progress';
-// One band under the status line, always there and one height (ui-design.md §6.19, §6.21): a running motion solve's
-// course, else the model-scope notes, else nothing -- a solve starting or ending, or notes coming and going, never
-// moves the workspace under it.
-const statusBand=element('div','status-band');statusBand.append(courseStrip.root,scopeLine);
-workbench.prepend(header,strip.root,statusBand);
+// A running motion solve's course stands on the status line itself, one line high, after its words (cut where the
+// line is short, whole in its tooltip): a solve starting or ending never moves the workspace under it.
+strip.text.after(courseStrip.root);
+workbench.prepend(header,strip.root);
 
 // The three analysis pages and 详情 (v3 FluentTabWidget); each page's own controls on its title
 // row. The analysis pages hold data only; what it means is on 详情.
@@ -365,7 +367,7 @@ function refreshStatus():void{
   const busy=currentSolverBusy();
   strip.show(text+tail,word);if(full)setTitle(strip.root,full+tail);strip.setActionVisible(busy);
   detailsCommand.hidden=!currentSolverError();
-  const shown=shownCourse(),now=performance.now();courseStrip.show(shown&&courseView(shown,now));showScope();
+  const shown=shownCourse(),now=performance.now();courseStrip.show(shown&&courseView(shown,now));
   // The countdown says its next value when it changes, at least once a second; the course's clock at its next second.
   clearTimeout(countdownTimer);const changes=[busy?remainingTime()?.changesInMs:undefined,shown&&clockChangesInMs(now-shown.startedAt,currentStep(shown).sinceMs)].filter((ms):ms is number=>ms!==undefined);
   if(changes.length)countdownTimer=window.setTimeout(refreshStatus,Math.min(1000,...changes));
@@ -1471,12 +1473,9 @@ function levelScope():string[]{
 let scopeNotes:ScopeNote[]=[];
 function renderScope(a:Analysis):void{
   try{scopeNotes=modelScope(scene,a);}catch(error){scopeNotes=[{laserIds:[],kind:'outside-resonance',text:message(error)}];}
-  const markup=scopeNotes.length?`<span class="scope-head">超出模型范围（结果照常给出）：</span>${scopeNotes.map(note=>`<span class="scope-note" data-scope-kind="${note.kind}">${esc(note.text)}</span>`).join('')}`:'';
-  if(scopeLine.dataset.markup!==markup){scopeLine.dataset.markup=markup;scopeLine.innerHTML=markup;setTitle(scopeLine,scopeLine.textContent??'');}
-  showScope();
+  keepPlace(scopeMark.root,scopeNotes.length>0);
+  scopeMark.title=scopeNotes.length?`超出模型范围（结果照常给出）：\n${scopeNotes.map(note=>note.text).join('\n')}\n点击查看详情`:'';
 }
-/** The band shows the scope notes while no course runs in it (they are said again in 详情). */
-function showScope():void{scopeLine.hidden=!scopeNotes.length||!courseStrip.root.hidden;}
 /** 方向与偏振's legend: |B| and each field, every beam in its colour; the selected beam's ∠(k, B)
  * and σ⁻/π/σ⁺ (as in the inspector), each number in a slot as wide as its longest value. */
 function renderSpaceLegend(a:Analysis):void{

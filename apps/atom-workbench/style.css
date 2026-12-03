@@ -158,21 +158,16 @@ input[aria-invalid=true], input.invalid { border-color: var(--red-dark); }
 /* The levels chart's one tag: what its shift includes (B + 光镊); a warning only when it is undefined. */
 /* A fluent .chip, a control high on the title row; its words cut where the row is short. */
 .shift-tag { flex: 0 1 auto; min-width: 0; height: var(--control); display: block; align-content: center; overflow: hidden; text-overflow: ellipsis; }
-/* The band under the status line (app.ts statusBand): always there, two lines high -- a solve's course (its nodes
- * and the line under them), else the model-scope notes cut to two lines (whole in its tooltip and in 详情). */
-.status-band { flex: none; height: calc(2 * var(--font-line)); display: flex; align-items: center; overflow: hidden; }
-.status-band > * { flex: 1; min-width: 0; }
-.model-scope { display: block; max-height: 100%; padding: 0 var(--window-pad); color: var(--orange-dark); white-space: normal; overflow-wrap: anywhere;
-  line-height: var(--font-line); overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
-.model-scope > .scope-note + .scope-note::before { content: " "; }
+/* The model-scope mark on the status line (app.ts scopeMark): a quiet command in the warning's ink, its place kept. */
+#status .scope-mark { flex: none; color: var(--orange-dark); }
 .model-scope[hidden] { display: none; }
 .model-scope > .scope-head { font-weight: 600; }
 /* ---------- a running motion solve's course (solve-progress.ts) ---------- */
-/* Its nodes -- a dot, its words and the line under them -- joined by links, done up to the node in progress; the gauge
- * and its words beside them, on the next line where they do not fit. */
-.solve-progress { display: flex; flex-wrap: nowrap; overflow: hidden; align-items: center; gap: var(--row-gap) calc(2 * var(--row-gap)); padding: 0 var(--window-pad); font-variant-numeric: tabular-nums; }
+/* On the status line after its words, one line high: its nodes -- a dot and its words -- joined by links, done up to
+ * the node in progress; the gauge and its words; cut where the line is short (whole in its tooltip). */
+.solve-progress { flex: 0 1 auto; min-width: 0; display: flex; flex-wrap: nowrap; align-items: center; gap: calc(2 * var(--row-gap)); overflow: hidden; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .solve-progress[hidden], .solve-progress [hidden] { display: none; }
-.course { flex: 0 1 auto; display: flex; align-items: flex-start; min-width: 0; margin: 0; padding: 0; list-style: none; }
+.course { flex: 0 1 auto; display: flex; align-items: center; min-width: 0; margin: 0; padding: 0; list-style: none; }
 .course-node { flex: none; display: grid; grid-template-columns: var(--dot) auto; column-gap: var(--dot-gap); align-items: center; line-height: var(--font-line); white-space: nowrap; }
 .course-dot { grid-row: 1; grid-column: 1; box-sizing: border-box; width: var(--dot); height: var(--dot); border: calc(2 * var(--edge)) solid var(--neutral-fill); border-radius: 50%; background: var(--surface); }
 .course-node[data-state="done"] > .course-dot { border-color: var(--accent-strong); background: var(--accent-strong); }
@@ -180,10 +175,11 @@ input[aria-invalid=true], input.invalid { border-color: var(--red-dark); }
 .course-label { grid-row: 1; grid-column: 2; color: var(--text); }
 .course-node[data-state="current"] > .course-label { font-weight: 600; }
 .course-node[data-state="pending"] > .course-label { color: var(--muted-ink); }
-.course-detail { grid-row: 2; grid-column: 2; color: var(--muted-ink); }
+/* A node's detail is its tooltip's on the one-line course. */
+.course-detail { display: none; }
 /* A link's width, not its basis: the course's own width (its max-content) counts widths, so a basis alone would leave
  * every link at its least. */
-.course-link { flex: 0 1 auto; width: calc(1.5 * var(--control)); min-width: calc(2 * var(--row-gap)); height: calc(2 * var(--edge)); margin: calc(var(--font-line) / 2 - var(--edge)) var(--dot-gap) 0; background: var(--divider); }
+.course-link { flex: 0 1 auto; width: calc(1.5 * var(--control)); min-width: calc(2 * var(--row-gap)); height: calc(2 * var(--edge)); margin: 0 var(--dot-gap); align-self: center; background: var(--divider); }
 .course-link.done { background: var(--accent-strong); }
 .course-gauge { flex: none; width: calc(4 * var(--control)); height: calc(var(--dot) / 2); border-radius: calc(var(--dot) / 4); background: var(--divider); overflow: hidden; }
 .course-fill { display: block; height: 100%; background: var(--accent-strong); }

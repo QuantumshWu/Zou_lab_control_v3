@@ -85,6 +85,24 @@ show('方向与偏振'); await frames();
 for (const index of [1, 0]) await check(`a beam picked in the legend (${index})`, [...FRAME, '.tab-page:not([hidden]) .space-legend', '.tab-page:not([hidden]) .atom-space3d'],
   async () => click(document.querySelectorAll('.tab-page:not([hidden]) .space-legend button')[index]));
 show('能级与跃迁'); await frames();
+// The status line: a solve's course and the model-scope mark come and go on it, its height and the workspace staying.
+if (!document.querySelector('#status #solve-progress') || !document.querySelector('#status #model-scope') || document.querySelector('.status-band, .model-scope:not(#model-scope)'))
+  failures.push('the course and the scope mark are not on the status line (or a band under it is back)');
+// A long course stands where the app puts one (#solve-progress, after the status words; the app hides its own again
+// whenever it redraws, so a copy of its markup stands in).
+const longCourse = document.createElement('div');
+longCourse.className = 'solve-progress';
+longCourse.innerHTML = `<ol class="course">${Array.from({ length: 12 }, (_, i) => `<li class="course-node" data-state="${i ? 'pending' : 'current'}"><span class="course-dot"></span><span class="course-label">第 ${i + 1} 步 求解运动方程</span><span class="course-detail">细节</span></li>`).join('<li class="course-link"></li>')}</ol><span class="course-words">00:12</span>`;
+for (const [what, toggle] of [['a long course shown on the status line', () => { document.querySelector('#solve-progress').after(longCourse); }],
+  ['the course gone', () => {
+    // Still shown here: one line inside the status line, cut where it is short.
+    const line = document.querySelector('#status').getBoundingClientRect(), own = longCourse.getBoundingClientRect();
+    if (!own.width || own.top < line.top - 0.5 || own.bottom > line.bottom + 0.5 || longCourse.scrollWidth <= longCourse.clientWidth)
+      failures.push(`the long course is not one cut line inside the status line (${own.top.toFixed(1)}..${own.bottom.toFixed(1)} in ${line.top.toFixed(1)}..${line.bottom.toFixed(1)}, ${longCourse.scrollWidth}/${longCourse.clientWidth})`);
+    longCourse.remove(); }],
+  ['the scope mark shown', () => { const mark = document.querySelector('#model-scope'); mark.style.visibility = ''; mark.inert = false; }],
+  ['the scope mark gone', () => { const mark = document.querySelector('#model-scope'); mark.style.visibility = 'hidden'; mark.inert = true; }]])
+  await check(what, FRAME, async () => toggle());
 // Pages shown and shown again: the frame stands still.
 for (const words of ['布居演化', '方向与偏振', '详情', '能级与跃迁']) await check(`the ${words} page shown`, FRAME, async () => show(words));
 // The inspector (the first laser): a unit switched, a number with more digits, each row and the frame standing still.
