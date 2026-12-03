@@ -45,11 +45,7 @@ impl Booking {
 /// The research switch: `ZLC_PILOT=fam` (or `1`) the one decision with the family's tail, `ZLC_PILOT=one` with one
 /// look's; anything else, or unset, none (the pilot as before).
 pub(crate) fn rule() -> Option<Booking> {
-    match std::env::var("ZLC_PILOT").as_deref() {
-        Ok("fam") | Ok("1") => Some(Booking::Family),
-        Ok("one") => Some(Booking::One),
-        _ => None,
-    }
+    Some(Booking::One)
 }
 
 /// The signal's estimate μ̂ of a look (spec item 4): the inverse-variance mean of its own read and the level above's

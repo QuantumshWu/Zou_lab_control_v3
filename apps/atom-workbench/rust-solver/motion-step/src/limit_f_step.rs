@@ -1145,11 +1145,13 @@ pub(crate) const CLMS: [usize; 6] = [6, 10, 14, 20, 28, 38];
 pub(crate) fn mstep_init() {
     static DONE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     DONE.get_or_init(|| {
-        if std::env::var("ZLC_MSTEP").as_deref() != Ok("1") {
-            return;
-        }
         use std::sync::atomic::Ordering::Relaxed;
-        let f = |k: &str, d: f64| -> f64 { std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d) };
+        // The release's one setting: the timing set of CHECK8 (`k8_env.ps1`'s `$K8Step`), every other switch at its default.
+        const SET: [(&str, f64); 14] = [
+            ("LIMF_LEAN", 1.0), ("LIMF_X", 1.0), ("LIMS_AMP", 1.0), ("LIMS_FD8", 1.0), ("LIMS_FDRESS", 1.0), ("LIMS_FTZ", 1.0), ("LIMS_GBOOK", 1.0),
+            ("LIMS_INTERPB", 1.0), ("LIMS_M2X", 1.0), ("LIMS_W8", 1.0), ("LIMS_WALK", 1.0), ("LIMS_WORK7", 1.0), ("LIMS_X2THR", 1.0), ("LIMS_X2WORK", 1.0),
+        ];
+        let f = |k: &str, d: f64| -> f64 { SET.iter().find(|x| x.0 == k).map_or(d, |x| x.1) };
         let b = |k: &str| f(k, 1.0) > 0.0;
         use motion_model::limit_a_counters as lc;
         // the prototype's lean node only where asked (LIMF_LEAN=1): its J and booked deviation are its thread's first node's in
@@ -1170,8 +1172,8 @@ pub(crate) fn mstep_init() {
         JEXACT.store(f("LIMS_JEXACT", 0.0) > 0.0, Relaxed);
         PFRESH.store(f("LIMS_PFRESH", 0.0) > 0.0, Relaxed);
         // LIMIT_S part 5 (diagnostic): the disagreeing jump pieces' inputs to a directory (LIMS_JDUMP=<dir>)
-        let _ = JSAMPLE.set(std::env::var("LIMS_JSAMPLE").ok().map(|d| (d, f("LIMS_JSAMPLE_EVERY", 50.0) as usize, f("LIMS_JSAMPLE_N", 200.0) as usize)));
-        let _ = JDUMP.set(std::env::var("LIMS_JDUMP").ok().map(|d| (d, f("LIMS_JDUMP_N", 40.0) as usize)));
+        let _ = JSAMPLE.set(None);
+        let _ = JDUMP.set(None);
         crate::limit_f::GWALK.store(f("LIMS_GWALK", 0.0) > 0.0, Relaxed);
         // LIMIT_S part 7: the G walk's own rests booked (LIMS_GBOOK=1)
         crate::limit_f::GBOOK.store(f("LIMS_GBOOK", 0.0) > 0.0, Relaxed);
@@ -1241,7 +1243,7 @@ pub(crate) fn mstep_init() {
         crate::brownian::SNAP.store(f("LIMF_SNAP", 0.0) > 0.0, Relaxed);
         // only on models with bought tables (the pilot's, the product's, the top-up's): the scout's steps and so the
         // selection's inputs stay the existing step's (`ZLC_MSTEP_TABLED=1`)
-        MSTEP_TABLED.store(std::env::var("ZLC_MSTEP_TABLED").as_deref() == Ok("1"), Relaxed);
+        MSTEP_TABLED.store(false, Relaxed);
         KERNEL_STEP.store(true, Relaxed);
     });
 }

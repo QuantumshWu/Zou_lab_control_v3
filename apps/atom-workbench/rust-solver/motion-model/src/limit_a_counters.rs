@@ -219,10 +219,7 @@ thread_local! {
 /// `LIMF_LEANP` on; read from the environment, as the step's switches are set only at its first step).
 pub fn lean_piece_wanted() -> bool {
     static W: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *W.get_or_init(|| {
-        let f = |k: &str, d: f64| -> f64 { std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d) };
-        std::env::var("ZLC_MSTEP").as_deref() == Ok("1") && f("LIMF_LEAN", 0.0) > 0.0 && f("LIMF_LEANP", 1.0) > 0.0
-    }) || LEAN_PIECE.load(std::sync::atomic::Ordering::Relaxed)
+    *W.get_or_init(|| true) || LEAN_PIECE.load(std::sync::atomic::Ordering::Relaxed)
 }
 #[inline]
 pub fn node_fast() -> u64 {
