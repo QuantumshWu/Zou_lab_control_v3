@@ -1,6 +1,6 @@
 """The addressing card's editor window as the card's own commands.
 
-One open card's draft -- per output its tone table and program of gates (the segment grid is derived from it),
+One open card's draft -- per output its tone table and program of periods (the segment grid is derived from it),
 and the card's shape library -- and every action of its window: the vendor CSV in and
 out, shapes in, tone and program edits, Write to card, Trigger once, All off,
 Revert and Refresh.  The window (``addressing-editor``) and an MCP client are two
@@ -26,7 +26,8 @@ from zlc_plugin import Command, FileParam, notifier
 
 from .compile import CompiledAwg
 from .config import (AMPLITUDE_LIMIT, AWGS, INT32_MAX, INT32_MIN, SEGMENT_LIMIT, TICK_NS,
-                     AwgConfig, CardConfig, Gate, Repeat, Shape, Tone, awg_index, integer, program_from_json, program_json,
+                     AwgConfig, CardConfig, Period, Repeat, Shape, Tone, awg_index, integer, periods, program_from_json,
+                     program_json, with_gates,
                      shape_from_samples, trigger_words)
 from .vendor_csv import IDLE_NOT_LOADED, export_table, import_table
 
@@ -95,16 +96,13 @@ def _uses(config: CardConfig, name: str) -> list[str]:
     where = []
     for awg in config.awgs:
         for row, item in enumerate(awg.program):
-            gates = item.items if isinstance(item, Repeat) else (item,)
-            if any(gate.shape == name for gate in gates):
+            if any(gate.shape == name for period in periods(item) for gate in period.gates):
                 where.append(f"{AWGS[awg.awg]['label']} row {row + 1}")
     return where
 
 
-def _renamed(item: Gate | Repeat, old: str, new: str) -> Gate | Repeat:
-    if isinstance(item, Repeat):
-        return Repeat(item.repeat, tuple(replace(gate, shape=new) if gate.shape == old else gate for gate in item.items))
-    return replace(item, shape=new) if item.shape == old else item
+def _renamed(item: Period | Repeat, old: str, new: str) -> Period | Repeat:
+    return with_gates(item, lambda gate: replace(gate, shape=new) if gate.shape == old else gate)
 
 
 class AddressingEditor:
@@ -297,7 +295,8 @@ class AddressingEditor:
     def set_program(self, awg: int, items: str) -> None:
         """The output's whole program, replaced (the window sends it whole on every edit, as JSON text).
 
-        An incomplete gate (no tones yet, no shape yet) is a draft: the compiler lists it and Write waits."""
+        An incomplete gate (no tones yet, no shape yet), a period with no gates and no duration yet, or a block with no
+        periods yet, is a draft: the compiler lists it and Write waits."""
 
         from zlc_durable import strict_json_loads
 
@@ -397,7 +396,8 @@ class AddressingEditor:
             reused += done == "reused"
             if done == "renamed":
                 renamed.append(f"{shape.name} -> {named[shape.name]}")
-        program = tuple(replace(gate, shape=named.get(gate.shape, gate.shape)) for gate in config.program)
+        program = tuple(with_gates(item, lambda gate: replace(gate, shape=named.get(gate.shape, gate.shape)))
+                        for item in config.program)
         self._set(replace(config, program=program))
         self._notes[awg].clear()
         self._notes[awg].update(notes)
@@ -530,8 +530,9 @@ _TONE = (_int("index", "Tone", required=True, description="the tone number (vend
          AuthoringField("remove", "bool", "Remove", description="take this tone out of the table"))
 _PROGRAM = AuthoringField(
     "items", "str", "Program", required=True,
-    description="JSON text of a list of gates {tones: [int], shape, scale, phase?, gap_ns?, with_previous?} and repeat "
-                "blocks {repeat: N, items: [gate, ...]} (one level)")
+    description="JSON text of a list of periods {gates: [{tones: [int], shape, scale, phase?}], duration_ns?} (the gates "
+                "of a period start together; a period lasts as long as its longest shape; one with no gates waits "
+                "duration_ns) and repeat blocks {repeat: N, items: [period, ...]} (one level)")
 
 #: The editor's commands, one per window action, each with its schema.
 EDITOR_COMMANDS = (
@@ -541,7 +542,7 @@ EDITOR_COMMANDS = (
             "compiled summaries and gate lanes, the shapes, armed and safe.", _state, read_only=True),
     Command("editor_close", "Close the addressing editor: its draft is dropped (the card keeps what it plays).", _close),
     Command("editor_import_csv", "Read a vendor CSV table (重排使能,通道号,频率,幅度,初始相位,组数, then 序列号,幅度,相位 per "
-            "segment) as one output's configuration: its tones, one shape per sequenced tone and a gate each at t = 0. "
+            "segment) as one output's configuration: its tones, one shape per sequenced tone and one period with a gate each. "
             "segment_ns is the table's segment duration (a multiple of 4 ns).", _awg_command("import_csv"),
             (_AWG, _PATH, _int("segment_ns", "Segment duration (ns)", required=True)), file=FileParam("path", "read")),
     Command("editor_export_csv", "Write one output's compiled program as a vendor CSV table the vendor program reads (a table "
@@ -554,8 +555,9 @@ EDITOR_COMMANDS = (
             _awg_command("fill_frequencies"), (_AWG, _int("start_hz", "Start (Hz)", required=True),
                                                _int("spacing_hz", "Spacing (Hz)", required=True),
                                                _int("first", "First tone", required=True), _int("count", "Count", required=True))),
-    Command("editor_set_program", "Replace one output's whole program: gates {tones, shape, scale, phase?, gap_ns?, "
-            "with_previous?} and blocks {repeat, items: [gate, ...]} (one level).", _awg_command("set_program"), (_AWG, _PROGRAM)),
+    Command("editor_set_program", "Replace one output's whole program: periods end to end, {gates: [{tones, shape, scale, "
+            "phase?}], duration_ns?}, and blocks {repeat, items: [period, ...]} (one level).", _awg_command("set_program"),
+            (_AWG, _PROGRAM)),
     Command("editor_import_shape", "Read a shape file (one sample per line: amplitude 0..1, optionally a phase code) into the "
             "card's shape library, a sample every sample_ns; name defaults to the file's name.", _card_command("import_shape"),
             (_PATH, _int("sample_ns", "Sample spacing (ns)", required=True), AuthoringField("name", "str", "Name")),
