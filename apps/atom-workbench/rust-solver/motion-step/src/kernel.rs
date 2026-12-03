@@ -253,7 +253,7 @@ pub(crate) struct Kernel {
 
 /// j_l(x) for l < m into `out`: upward from j₀, j₁ where l < |x| (stable there), Miller's downward recurrence from
 /// above for the rest, normalized on j₀. j_l(−x) = (−1)^l j_l(x).
-fn spherical_bessels(x: f64, m: usize, out: &mut Vec<f64>) {
+pub(crate) fn spherical_bessels(x: f64, m: usize, out: &mut Vec<f64>) {
     out.clear();
     out.resize(m, 0.0);
     let ax = x.abs();
