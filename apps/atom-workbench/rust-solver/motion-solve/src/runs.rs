@@ -72,15 +72,6 @@ impl<'a> Runner<'a> {
     pub fn candidates(&self) -> Vec<f64> {
         let end = self.schedule.end;
         let last = (end / self.lattice).round().max(1.0) as usize;
-        // LIMIT-G round 4 research (ZLC_C_OUTONLY): the candidates are the outputs alone (each at its nearest lattice
-        // point at or after 2τ₀, the run's end kept), not every lattice point -- the readings only where the user reads.
-        if std::env::var("ZLC_C_OUTONLY").is_ok() {
-            let mut ms: Vec<usize> = self.schedule.times.iter().map(|&t| (t / self.lattice).round().max(1.0) as usize).filter(|&m| m < last).collect();
-            ms.push(last);
-            ms.sort_unstable();
-            ms.dedup();
-            return ms.into_iter().map(|m| if m == last { end } else { m as f64 * self.lattice }).collect();
-        }
         (1..=last).map(|m| if m == last { end } else { m as f64 * self.lattice }).collect()
     }
 

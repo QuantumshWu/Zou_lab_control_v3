@@ -295,11 +295,6 @@ impl Model {
             }
             let sups: Vec<f64> = candidates.iter().map(|c| c.1).collect();
             let bound = DropBound::choose(&sups, &per_prefix, readings, duration, ORDER, 1.0);
-            if std::env::var("ZLC_DROPDIAG").is_ok() {
-                let mut y = 0.0;
-                let rows: Vec<String> = candidates.iter().map(|(c, v)| { y += v; format!("{c:?} sup {v:.3e} (Y {y:.3e}, D(T) {:.3e})", 0.5 * (2.0 * y * duration).exp_m1()) }).collect();
-                eprintln!("DROPDIAG n {} T {duration} us: {} candidates: {:?}; chosen prefix {:?} y {:.3e}", p.states.len(), candidates.len(), rows, bound.prefix, bound.y);
-            }
             if !bound.prefix.is_empty() {
                 structure = structure.dropping(&candidates, bound);
                 let (r, w) = Rs::of(tweezer.clone(), &structure, &p)?;
@@ -382,23 +377,15 @@ impl Model {
     /// The node at (r, κ, t) from the model's pool (spec 13 §8, §9): off the tables, or the point fold where they
     /// refuse (counted) or were not bought. Guarantee: the split applied when the model splits. Work: `Node::work()`.
     pub fn node(&self, r: Vec3, kappa: Vec3, t: f64, making: Making) -> Result<NodeRef, String> {
-        let counting = crate::limit_a_counters::on();
-        let t0 = counting.then(std::time::Instant::now);
+        let _step = crate::lean::StepNode::enter(making.lean);
         if let Some(tables) = &self.plan {
             let (point, w) = FoldPoint::of(&self.fold, &self.scene, r, kappa, t);
             if let Ok(mut node) = self.with_side(|side| table_node(&self.id, side, tables, &point, making)) {
                 node.work += w;
-                if let Some(t0) = t0 {
-                    crate::limit_a_counters::node(0, making.lift, making.probes.any(), t0.elapsed().as_nanos() as u64);
-                }
                 return Ok(node);
             }
         }
-        let made = self.point_node(r, kappa, t, making);
-        if let Some(t0) = t0 {
-            crate::limit_a_counters::node(1, making.lift, making.probes.any(), t0.elapsed().as_nanos() as u64);
-        }
-        made
+        self.point_node(r, kappa, t, making)
     }
     /// The point fold's node at (r, κ, t) on the new path (spec 12 §7): a node from the model's pool,
     /// filled by `fold::point_into` with this thread's `FoldScratch`; split in place where the model splits (B13,
@@ -410,15 +397,6 @@ impl Model {
             let scratch = any.downcast_mut::<FoldScratch>().expect("the fold's scratch");
             point_into(&self.fold, Some(&self.spectra), &self.scene, r, kappa, t, making, Some(&self.split), scratch, &mut node)
         })?;
-        Ok(node)
-    }
-    /// The old path's point node (the legacy fold), for the tests that compare the two paths.
-    #[cfg(test)]
-    pub(crate) fn legacy_point_node(&self, r: &Vec3, kappa: &Vec3, t: f64) -> Result<crate::node::LegacyNode, String> {
-        let (mut node, _) = self.rs.point(r, kappa, t)?;
-        if self.split.split {
-            crate::split::split_into(&mut node, &self.split);
-        }
         Ok(node)
     }
     /// The fold's plan (B8–B12), which the tables buy on (`Plan::buy`).

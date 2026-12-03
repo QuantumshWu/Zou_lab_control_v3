@@ -28,6 +28,12 @@ use std::sync::Arc;
 pub struct Making {
     pub lift: bool,
     pub probes: Probing,
+    /// The step's own node (FINAL_8state_pipeline §2.4, `crate::lean`): made lean. Every other node (the model's
+    /// build, the purchase, the reported trap) is the full one.
+    pub lean: bool,
+    /// The kinds' own least terms at the share reported (`Made::kind_terms`): the purchase's reading of
+    /// `Tables::lean_j`.
+    pub kind_terms: bool,
 }
 
 /// Which parts of the probes a node makes (【判定 第十二轮】): each part only where asked, the decay pass's sums cut
@@ -78,38 +84,6 @@ pub struct Probes {
 }
 
 /// The part of the lab-axis pair (a, b) in a symmetric tensor's six: xx, yy, zz, xy, xz, yz.
-thread_local! {
-    /// LIMIT-K round 6 (item 3): the selection reads D_loc,aa alone; on this thread the decay pass then sums the three
-    /// diagonal parts of the emission and the gradient only (the off-diagonal ones are left as they were).
-    static DIAG_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-thread_local! {
-    /// LIMIT-K round 7 (item 5): the states whose probe sums the selection reads (its sector's block); empty: all.
-    static PROBE_ON: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// LIMIT-K round 7 (item 5): `f` with the decay pass summing the probes (force, emission, gradient) only on the places
-/// (a, b) with both states in `on` (the decay Γ itself on every place: the generator holds it).
-pub fn with_probe_states<R>(on: &[bool], f: impl FnOnce() -> R) -> R {
-    PROBE_ON.with(|c| {
-        let mut v = c.borrow_mut();
-        v.clear();
-        v.extend_from_slice(on);
-    });
-    let r = f();
-    PROBE_ON.with(|c| c.borrow_mut().clear());
-    r
-}
-
-/// LIMIT-K round 6 (item 3): `f` with the decay pass summing D_loc's diagonal parts alone on this thread.
-pub fn with_diag_probes<R>(f: impl FnOnce() -> R) -> R {
-    let before = DIAG_ONLY.with(|c| c.replace(true));
-    let r = f();
-    DIAG_ONLY.with(|c| c.set(before));
-    r
-}
-
 pub fn tensor_index(a: usize, b: usize) -> usize {
     match (a.min(b), a.max(b)) {
         (0, 0) => 0,
@@ -266,15 +240,8 @@ impl Node {
         let cells = self.decay.len();
         let len = |made: bool| if made { cells } else { 0 };
         let (lf, lg, le) = (len(making.probes.force), len(making.probes.gradient), len(making.probes.emission));
-        // LIMIT-M8 (item 3, ZLC_M8PROBE): where the probe sums are taken on a block (`with_probe_states`), the decay
-        // pass writes the block's places alone and nothing reads the others: the arrays kept at their length, not
-        // cleared (module text of `finish_decay`'s block branch).
-        let blockwise = m8probe() && PROBE_ON.with(|c| c.borrow().len() == self.layout.n);
         for (vs, l) in [(&mut self.probes.force[..], lf), (&mut self.probes.gradient[..], lg), (&mut self.probes.emission[..], le)] {
             for v in vs.iter_mut() {
-                if blockwise && v.len() == l {
-                    continue;
-                }
                 v.clear();
                 v.resize(l, C64::ZERO);
             }
@@ -289,10 +256,6 @@ impl Node {
     /// The beat slots (borrowed from the layout), the rest beat first.
     pub fn beats(&self) -> &[Beat] {
         &self.layout.beats
-    }
-    /// LIMIT-K round 5 research: the layout (the decay pairs, the patterns) for the selection's composition at t.
-    pub fn layout_of(&self) -> &NodeLayout {
-        &self.layout
     }
     /// S, the slots.
     pub fn slots(&self) -> usize {
@@ -321,7 +284,7 @@ impl Node {
     pub fn classes(&self) -> &[ClassLayout] {
         &self.layout.classes
     }
-    /// LIMIT F round 24: all jump elements and their gradients, flat.
+    /// All jump elements and their gradients, flat.
     pub fn jumps(&self) -> (&[C64], &[[C64; 3]]) {
         (&self.jump, &self.jump_grad)
     }
@@ -513,132 +476,25 @@ impl Node {
         self.work
     }
 
-    /// CHECK8 research (the order pair's dense prototype, `motion-step/src/check8.rs`; never called unless its switch
-    /// is on): the rest slot's Hermitian part H and its three gradients replaced (n × n row-major), the rest-slot
-    /// jump components replaced by `channels(class, axis)` (n × n value and three gradients, only each component's
-    /// own entries written; the largest modulus of what falls outside them returned), the lift replaced where the node
-    /// has one, and the decay made anew (Γ = ΣL†L, every slot's generator H − (i/2)Γ, `finish_decay`). Other slots'
-    /// Hermitian parts kept. Precondition: no probes, an unsplit model.
-    pub fn check8_rewrite(&mut self, h: &[C64], dh: [&[C64]; 3], channels: &dyn Fn(usize, usize) -> Option<(Vec<C64>, [Vec<C64>; 3])>, lift: Option<&[C64]>) -> f64 {
-        let (n, slots) = (self.layout.n, self.layout.beats.len());
-        let n2 = n * n;
-        let half_i = C64::new(0.0, 0.5);
-        // The Hermitian part of every slot: Ĝ + (i/2)Γ.
-        for slot in 0..slots {
-            for k in 0..n2 {
-                let g = self.decay[slot * n2 + k];
-                self.elements[slot * n2 + k] += half_i * g;
-            }
-        }
-        self.elements[..n2].copy_from_slice(h);
-        for i in 0..3 {
-            let at = (1 + i) * slots * n2;
-            self.elements[at..at + n2].copy_from_slice(dh[i]);
-        }
-        let layout = self.layout.clone();
-        let mut outside = 0.0f64;
-        for (ci, class) in layout.classes.iter().enumerate() {
-            let mut axes_done = [false; 3];
-            for c in &class.components {
-                if c.slot != 0 {
-                    continue;
-                }
-                let ax = c.axis as usize;
-                let Some((v, g)) = channels(ci, ax) else { continue };
-                let mut inside = vec![false; n2];
-                for (e, &(b, a)) in c.entries.iter().enumerate() {
-                    let k = b as usize * n + a as usize;
-                    inside[k] = true;
-                    self.jump[c.start as usize + e] = v[k];
-                    self.jump_grad[c.start as usize + e] = [g[0][k], g[1][k], g[2][k]];
-                }
-                if !axes_done[ax] {
-                    axes_done[ax] = true;
-                    for k in 0..n2 {
-                        if !inside[k] {
-                            outside = outside.max(v[k].norm_sqr().sqrt());
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(l) = lift {
-            if !self.lift.is_empty() {
-                let q = l.len().min(self.lift.len());
-                self.lift[..q].copy_from_slice(&l[..q]);
-            }
-        }
-        for x in self.decay.iter_mut() {
-            *x = C64::ZERO;
-        }
-        let w = self.finish_decay();
-        self.work += w;
-        outside
-    }
-
     /// Γ = Σ_c L_c†L_c into `decay` per the layout's ordered decay pairs, and every slot's generator less (i/2)Γ (spec
     /// §1: the one implementation, once per node). Precondition: `decay` cleared since the node started (`start`).
     /// Work: one `COMPLEX` per element pair sharing a row, plus n² `COMPLEX` per slot.
     pub(crate) fn finish_decay(&mut self) -> Work {
-        let timed = crate::limit_a_counters::NODE_STAGES_ON.load(std::sync::atomic::Ordering::Relaxed);
-        let mut tclock = timed.then(std::time::Instant::now);
-        let mut tmark = |i: usize| {
-            if let Some(t) = tclock.as_mut() {
-                let now = std::time::Instant::now();
-                crate::limit_a_counters::DECAY_NS[i].fetch_add((now - *t).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-                *t = now;
-            }
-        };
         let n = self.layout.n;
         let layout = self.layout.clone();
         let parts = if layout.patterns.is_empty() { Probing::NONE } else { self.probes_made };
         let probes = parts.any();
-        let diag = DIAG_ONLY.with(|c| c.get());
-        let nd = if diag { 3 } else { 6 };
         let mut count = 0usize;
         const END: u32 = u32::MAX;
         let mut rows = std::mem::take(&mut self.rows);
         let mut sums = std::mem::take(&mut self.probe_sums);
-        let on = PROBE_ON.with(|c| std::mem::take(&mut *c.borrow_mut()));
-        let masked = on.len() == n;
-        // LIMIT-M8 (item 3, ZLC_M8PROBE): on a block (masked) the probe sums accumulate straight into the probe arrays
-        // on the block's places (zeroed first; the same terms in the same order as `sums`' cells, the same final
-        // combination), no slots·n²·15 sum array, and the places off the block are not touched.
-        let block = probes && masked && m8probe();
-        let slots_n = self.slots();
-        let sn2_all = slots_n * n * n;
-        let on_list: Vec<usize> = if block { (0..n).filter(|&a| on[a]).collect() } else { Vec::new() };
-        if block {
-            for slot in 0..slots_n {
-                for &a in &on_list {
-                    for &b in &on_list {
-                        let at = slot * n * n + a * n + b;
-                        if parts.force {
-                            for x in 0..3 {
-                                self.probes.force[x][at] = C64::ZERO;
-                            }
-                        }
-                        if parts.emission {
-                            for k in 0..nd {
-                                self.probes.emission[k][at] = C64::ZERO;
-                            }
-                        }
-                        if parts.gradient {
-                            for k in 0..nd {
-                                self.probes.gradient[k][at] = C64::ZERO;
-                            }
-                        }
-                    }
-                }
-            }
-        } else if probes {
+        if probes {
             sums.clear();
             sums.resize(self.decay.len(), [C64::ZERO; 15]);
         }
-        // LIMIT STUDY F: without probes, the products grouped by their target cell (one table a layout), summed in a
-        // register and written once (LIMIT_A's prototype).
-        let grouped = !probes && crate::limit_a_counters::lean_node();
-        tmark(0);
+        // the step's node (`crate::lean`): the products grouped by their target cell (one table a layout), summed in
+        // registers and written once
+        let grouped = !probes && crate::lean::lean_node();
         let mut fused = false;
         if grouped {
             GROUPED.with(|g| {
@@ -669,41 +525,17 @@ impl Node {
                     *g = (key, runs, products.iter().map(|p| (p.0, p.1)).collect());
                 }
                 let (_, runs, pairs) = &*g;
-                let fast = crate::limit_a_counters::node_fast();
-                if fast & 4 != 0 {
-                    static ONCE: std::sync::Once = std::sync::Once::new();
-                    ONCE.call_once(|| {
-                        let mut h = [0usize; 10];
-                        for k in 0..runs.len() - 1 {
-                            h[((runs[k + 1].1 - runs[k].1) as usize).min(9)] += 1;
-                        }
-                        eprintln!("LIMF   decay shape: {} products into {} cells, jump elements {}, cells by products (1..9+): {:?}", pairs.len(), runs.len() - 1, self.jump.len(), &h[1..]);
-                    });
-                }
-                if fast & 1 != 0 {
-                    // the conj-products as 128-bit vectors [re, im]: per product two loads, one swap, two FMAs (lanes
-                    // x.re·y.re, x.im·y.im and x.re·y.im, x.im·y.re), four products in flight (eight accumulators) so
-                    // the 4-cycle FMA latency is hidden; the cell's sum joined once at the end
-                    // SAFETY: the products' indices are jump elements of this layout (built from it above), the
-                    // runs' cells decay cells of it; SSE2/AVX in the build.
-                    unsafe { decay_runs(runs, pairs, &self.jump, &mut self.decay, &mut self.elements) };
-                    fused = true;
-                    count += pairs.len();
-                    return;
-                }
-                for k in 0..runs.len() - 1 {
-                    let mut acc = C64::ZERO;
-                    for &(a, b) in &pairs[runs[k].1 as usize..runs[k + 1].1 as usize] {
-                        acc += self.jump[a as usize].conj() * self.jump[b as usize];
-                    }
-                    self.decay[runs[k].0 as usize] += acc;
-                }
+                // the conj-products as 128-bit vectors [re, im]: per product two loads, one swap, two FMAs (lanes
+                // x.re·y.re, x.im·y.im and x.re·y.im, x.im·y.re), four products in flight (eight accumulators) so
+                // the 4-cycle FMA latency is hidden; the cell's sum joined once at the end
+                // SAFETY: the products' indices are jump elements of this layout (built from it above), the
+                // runs' cells decay cells of it; SSE2/AVX in the build.
+                unsafe { decay_runs(runs, pairs, &self.jump, &mut self.decay, &mut self.elements) };
+                fused = true;
                 count += pairs.len();
             });
         }
-        tmark(1);
-        let skip_empty = grouped && crate::limit_a_counters::node_fast() & 16 != 0;
-        for pair in layout.decay_pairs.iter().filter(|_| !grouped && !skip_empty) {
+        for pair in layout.decay_pairs.iter().filter(|_| !grouped) {
             let Some(slot) = pair.slot else { continue };
             let class = &layout.classes[pair.left.0 as usize];
             let l = &class.components[pair.left.1 as usize];
@@ -736,36 +568,7 @@ impl Node {
                     let xy = x.conj() * y;
                     self.decay[at] += xy;
                     count += 1;
-                    if block && on[al as usize] && on[ar as usize] {
-                        let gxc = [gx[0].conj(), gx[1].conj(), gx[2].conj()];
-                        let pr = &mut self.probes;
-                        if parts.force {
-                            let xc = x.conj();
-                            for a in 0..3 {
-                                pr.force[a][at] += xc * gy[a] - gxc[a] * y;
-                            }
-                            count += 6;
-                        }
-                        if parts.emission {
-                            for k in 0..nd {
-                                pr.emission[k][at] += xy * emitted[k];
-                            }
-                            count += nd;
-                        }
-                        if parts.gradient && diag {
-                            for a in 0..3 {
-                                let p = gxc[a] * gy[a];
-                                pr.gradient[a][at] += (p + p) * 0.25;
-                            }
-                            count += 6;
-                        } else if parts.gradient {
-                            let p: [[C64; 3]; 3] = std::array::from_fn(|a| std::array::from_fn(|b| gxc[a] * gy[b]));
-                            for (k, &(a, b)) in PAIRS.iter().enumerate() {
-                                pr.gradient[k][at] += (p[a][b] + p[b][a]) * 0.25;
-                            }
-                            count += 12;
-                        }
-                    } else if probes && !block && (!masked || (on[al as usize] && on[ar as usize])) {
+                    if probes {
                         let gxc = [gx[0].conj(), gx[1].conj(), gx[2].conj()];
                         let cell = &mut sums[at];
                         if parts.force {
@@ -777,19 +580,12 @@ impl Node {
                             count += 6;
                         }
                         if parts.emission {
-                            for k in 0..nd {
+                            for k in 0..6 {
                                 cell[3 + k] += xy * emitted[k];
                             }
-                            count += nd;
-                        }
-                        if parts.gradient && diag {
-                            // The diagonal alone: (p_aa + p_aa)·¼, bit for bit the full branch's.
-                            for a in 0..3 {
-                                let p = gxc[a] * gy[a];
-                                cell[9 + a] += (p + p) * 0.25;
-                            }
                             count += 6;
-                        } else if parts.gradient {
+                        }
+                        if parts.gradient {
                             // ∂_aL†∂_bL once for each (a, b).
                             let p: [[C64; 3]; 3] = std::array::from_fn(|a| std::array::from_fn(|b| gxc[a] * gy[b]));
                             for (k, &(a, b)) in PAIRS.iter().enumerate() {
@@ -802,22 +598,7 @@ impl Node {
             }
         }
         self.rows = rows;
-        if block && parts.force {
-            let half_i = C64::new(0.0, 0.5);
-            for slot in 0..slots_n {
-                for &a in &on_list {
-                    for &b in &on_list {
-                        let at = slot * n * n + a * n + b;
-                        for x in 0..3 {
-                            self.probes.force[x][at] = -self.elements[(1 + x) * sn2_all + at] - half_i * self.probes.force[x][at];
-                        }
-                    }
-                }
-            }
-            count += 3 * sn2_all;
-        }
-        PROBE_ON.with(|c| *c.borrow_mut() = on);
-        if probes && !block {
+        if probes {
             let slots = self.slots();
             let half_i = C64::new(0.0, 0.5);
             let sn2 = slots * n * n;
@@ -828,12 +609,12 @@ impl Node {
                     }
                 }
                 if parts.emission {
-                    for k in 0..nd {
+                    for k in 0..6 {
                         self.probes.emission[k][at] = cell[3 + k];
                     }
                 }
                 if parts.gradient {
-                    for k in 0..nd {
+                    for k in 0..6 {
                         self.probes.gradient[k][at] = cell[9 + k];
                     }
                 }
@@ -845,16 +626,7 @@ impl Node {
         self.probe_sums = sums;
         let half_i = C64::new(0.0, 0.5);
         let slots = self.slots();
-        let mut with_decay = [true; 64];
-        if grouped && slots <= 64 && !(skip_empty && fused) {
-            with_decay = [false; 64];
-            for pair in &layout.decay_pairs {
-                if let Some(sl) = pair.slot {
-                    with_decay[sl as usize] = true;
-                }
-            }
-        }
-        for slot in (0..slots).filter(|&sl| !fused && (sl >= 64 || with_decay[sl])) {
+        for slot in (0..slots).filter(|_| !fused) {
             let range = self.elements_of(slot);
             for (k, e) in range.enumerate() {
                 self.elements[e] -= half_i * self.decay[slot * n * n + k];
@@ -862,12 +634,11 @@ impl Node {
         }
         let w = Work(COMPLEX * (count + slots * n * n) as f64);
         self.work += w;
-        tmark(2);
         w
     }
 }
 
-/// LIMIT F round 24: decay[cell] += Σ conj(jump[a])·jump[b] over each run's products (see `finish_decay`). Safety:
+/// The step's node's decay: decay[cell] += Σ conj(jump[a])·jump[b] over each run's products (see `finish_decay`). Safety:
 /// every index within `jump`, every cell within `decay`.
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
 unsafe fn decay_runs(runs: &[(u32, u32)], pairs: &[(u32, u32)], jump: &[C64], decay: &mut [C64], elements: &mut [C64]) {
@@ -1078,7 +849,7 @@ mod tests {
         Arc::new(NodeLayout { n: 2, beats: vec![rest, up], classes, jump_len: 3, decay_pairs: pairs, n_q: 1, patterns: vec![[[0.4, 0.0, 0.0], [0.0, 0.4, 0.0], [0.0, 0.0, 0.2]]], clears: (0..32).collect() })
     }
 
-    /// The flat layout's accessors read their ranges; the lift only with `Making { lift: true, probes: crate::node::Probing::NONE }`.
+    /// The flat layout's accessors read their ranges; the lift only with `Making { lift: true, probes: crate::node::Probing::NONE, ..Default::default() }`.
     #[test]
     fn flat_node_layout_accessors() {
         let l = layout();
@@ -1092,7 +863,7 @@ mod tests {
         assert_eq!(node.gradient(2, 1)[3], C64::new(31.0, 0.0));
         assert_eq!(node.classes()[0].components.len(), 2);
         assert_eq!(node.component(0, 1).1.len(), 1);
-        node.start([1.0; 3], [0.0; 3], 0.5, Making { lift: true, probes: crate::node::Probing::NONE });
+        node.start([1.0; 3], [0.0; 3], 0.5, Making { lift: true, probes: crate::node::Probing::NONE, ..Default::default() });
         assert!(node.elements.iter().all(|z| *z == C64::ZERO));
         assert_eq!(node.lift().unwrap().0.len(), 2);
         node.start([1.0; 3], [0.0; 3], 0.5, Making::default());
@@ -1170,7 +941,7 @@ mod probe_tests {
             clears: (0..16).collect(),
         });
         let mut node = Node::template(&layout);
-        node.start([0.0; 3], [0.0; 3], 0.0, Making { lift: false, probes: crate::node::Probing::ALL });
+        node.start([0.0; 3], [0.0; 3], 0.0, Making { lift: false, probes: crate::node::Probing::ALL, ..Default::default() });
         let l = [C64::new(1.0, 0.5), C64::new(-0.5, 2.0), C64::new(0.3, -0.1)];
         let g = [[C64::new(0.1, 0.2), C64::new(0.0, 1.0), C64::new(2.0, 0.0)], [C64::new(-1.0, 0.3), C64::new(0.5, 0.5), C64::ZERO], [C64::new(0.2, 0.0), C64::new(0.0, -0.4), C64::new(1.0, 1.0)]];
         node.jump = l.to_vec();
@@ -1237,7 +1008,7 @@ mod probe_tests {
             clears: (0..16).collect(),
         });
         let mut node = Node::template(&layout);
-        node.start([0.0; 3], [0.0; 3], 0.0, Making { lift: false, probes: crate::node::Probing::ALL });
+        node.start([0.0; 3], [0.0; 3], 0.0, Making { lift: false, probes: crate::node::Probing::ALL, ..Default::default() });
         node.jump[0] = C64::real(gamma.sqrt());
         node.finish_decay();
         let probes = node.probes().expect("made with probes");
@@ -1249,13 +1020,7 @@ mod probe_tests {
     }
 }
 
-/// LIMIT-M8 (item 3, research): the decay pass's probe sums on the masked block alone (`finish_decay`).
-fn m8probe() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("ZLC_M8PROBE").is_ok())
-}
-
 thread_local! {
-    /// LIMIT STUDY F: the grouped decay table of the last layout (its address, the runs (target, start), the pairs).
+    /// The step's node: the grouped decay table of the last layout (its address, the runs (target, start), the pairs).
     static GROUPED: std::cell::RefCell<(usize, Vec<(u32, u32)>, Vec<(u32, u32)>)> = std::cell::RefCell::new((0, Vec::new(), Vec::new()));
 }

@@ -124,9 +124,4 @@ impl Slots {
         self.find(&lab)
     }
 
-    /// The slot of Ω_k + Ω_k′, if registered.
-    pub(crate) fn sum(&self, k: usize, k2: usize) -> Option<usize> {
-        let lab: Vec<i32> = self.keys[k].iter().zip(&self.keys[k2]).map(|(a, b)| a + b).collect();
-        self.find(&lab)
-    }
 }

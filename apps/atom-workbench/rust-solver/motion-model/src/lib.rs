@@ -6,16 +6,13 @@
 //! spec calls its functions by the module's name (`riccati::fold`, `riccati::solve_s`, `riccati::separated`,
 //! `riccati::fast_noise`).
 
-// Skeleton: the bodies are `todo!()`; remove this line when the crate is implemented.
-#![allow(dead_code, unused_variables)]
-
 mod blocks;
-pub mod limit_a_counters;
 mod fold;
+mod lean;
 mod memory;
 mod model;
 mod node;
-pub mod riccati;
+mod riccati;
 mod split;
 mod structure;
 mod tables;
@@ -27,15 +24,6 @@ pub use fold::{
 };
 pub use memory::memory_at;
 pub use model::Model;
-/// LIMIT-G round 9 research: the point fold's stages (time s, work, calls) taken.
-pub fn point_stages_take() -> [(f64, f64, u64); 24] {
-    std::mem::take(&mut *fold::point::STAGES_ALL.lock().unwrap())
-}
-/// LIMIT-K round 4 research: the point fold's direct terms on contiguous rows (`fold::point::FLAT`).
-pub fn point_flat(on: bool) {
-    fold::point::FLAT.store(on, std::sync::atomic::Ordering::Relaxed);
-}
-pub use node::flat::{with_diag_probes, with_probe_states};
 pub use node::{nodes_made, tensor_index, Channel, ChannelPart, Class, ClassLayout, ComponentLayout, DecayPair, Deviation, FastNoise, Making, Node, NodeLayout, NodeRef, Probes, Probing};
 pub use split::{parts_gap, GapElement, Split, SplitLayout, SplitRecord};
 pub use structure::{zero, Beat, DropBound, DropCandidate, Frame, Retained, Structure, Term, Tier};

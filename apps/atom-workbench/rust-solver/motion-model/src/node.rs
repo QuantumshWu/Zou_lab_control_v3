@@ -254,14 +254,6 @@ impl LegacyNode {
         work
     }
 
-    /// n, P's states.
-    pub fn dimension(&self) -> usize {
-        self.dimension
-    }
-    /// The beat slots' values (rad/µs), the rest beat first.
-    pub fn beats(&self) -> &[f64] {
-        &self.beats
-    }
     /// Ĝ = H_eff − (i/2)Γ on slot `slot` (rad/µs, n × n row-major) (spec §1). Owner: "节点的 Ĝ". Precondition:
     /// slot < `beats().len()`. Guarantee: its anti-Hermitian decay part is −(i/2)·`decay(slot)`. Work: none counted.
     pub fn generator(&self, slot: usize) -> &[C64] {
@@ -272,45 +264,12 @@ impl LegacyNode {
     pub fn gradient(&self, i: usize, slot: usize) -> &[C64] {
         &self.elements[self.gradient_of(i, slot)]
     }
-    /// Every channel's L_c and ∇L_c, sorted by photon class (spec §1). Owner: "L_c、∇L_c".
-    pub fn channels(&self) -> &[Channel] {
-        &self.channels
-    }
-    /// Γ = Σ_c L_c†L_c on slot `slot` (1/µs, n × n row-major), the one implementation (spec §1). Owner: "衰减
-    /// Γ = ΣL†L". Precondition: slot < `beats().len()`. Guarantee: equal to slot `slot`'s Σ L_c⁽ᵏ′⁾†L_c⁽ᵏ⁾ over
-    /// `channels()` to round-off; on the rest slot Hermitian positive semidefinite.
-    pub fn decay(&self, slot: usize) -> &Mat {
-        &self.decay[slot]
-    }
-    /// K_f and its first order, on explicit models' nodes only (spec §1, `14_step.md` §7).
-    pub fn fast_noise(&self) -> Option<&FastNoise> {
-        self.fast_noise.as_ref()
-    }
-    /// The readings' lift (32 × n): the shown rows of a state x on P (spec §1). Owner: "提升".
-    pub fn lift(&self) -> &Mat {
-        &self.lift
-    }
-    /// The node's strict relative deviation (x_pop, x_T), zero off the tables (spec §4). Owner: "节点偏差".
-    pub fn deviation(&self) -> Deviation {
-        self.deviation
-    }
     /// The flat range of slot `slot`'s generator elements: [slot·n², (slot + 1)·n²). Precondition: slot <
     /// `beats().len()`.
     pub fn elements_of(&self, slot: usize) -> Range<usize> {
         debug_assert!(slot < self.slots());
         let n2 = self.dimension * self.dimension;
         slot * n2..(slot + 1) * n2
-    }
-    /// The channels of photon class `class` (a range into `channels()`, empty when the class has none here).
-    /// Precondition: the channels sorted by class. Work: none counted.
-    pub fn waves_of(&self, class: usize) -> Range<usize> {
-        let lo = self.channels.partition_point(|c| c.class < class);
-        let hi = self.channels.partition_point(|c| c.class <= class);
-        lo..hi
-    }
-    /// The node's counted work (`13_node.md` §7).
-    pub fn work(&self) -> Work {
-        self.work
     }
 }
 

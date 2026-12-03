@@ -540,7 +540,7 @@ pub(crate) fn draft_of(scene: &Scene, atoms: Arc<Atoms>, frame: &Frame, blocks: 
         work += w;
         dropped = dropped.max(drop_d);
         let target = if matches!(l, Landing::H(_)) { TableTarget::Generator } else { TableTarget::Jump };
-        let mut dct = Direct { target, atoms: list.iter().map(|&a| a as u32).collect(), coords, basis, places: Vec::new(), conjugate_places: Vec::new(), group: 0, flat: std::sync::OnceLock::new() };
+        let mut dct = Direct { target, atoms: list.iter().map(|&a| a as u32).collect(), coords, basis, places: Vec::new(), conjugate_places: Vec::new(), group: 0 };
         let mut jumps = Vec::new();
         for &(sb, sa) in &entries {
             match l {

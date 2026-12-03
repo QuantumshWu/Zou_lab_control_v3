@@ -11,8 +11,3 @@ crate-type = ["rlib"]
 motion-core = { path = "../motion-core" }
 
 [dev-dependencies]
-
-[features]
-# Profiling counters, measurement only: off in every released build (03_engineering.md §1).
-prof = []
-

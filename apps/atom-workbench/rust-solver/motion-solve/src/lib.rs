@@ -103,7 +103,6 @@ fn ms(since: Instant) -> f64 {
 
 /// The pipeline on the worker thread (module documentation).
 fn pipeline(request: &Request, seed: u64, mut outbox: Outbox) -> Result<Solution, String> {
-    motion_core::pin::pin_here();
     let mut record = RunRecord::default();
     let started = Instant::now();
     outbox.stage(Stage::Model);

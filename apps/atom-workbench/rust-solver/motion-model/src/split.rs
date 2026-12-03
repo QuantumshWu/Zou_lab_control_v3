@@ -41,10 +41,9 @@
 //! drawn by (class, part) as the channels come.
 
 use crate::fold::Draft;
-use crate::node::{Channel, ChannelPart, LegacyNode as Node};
 use crate::structure::{least_work_measure, Structure};
 use crate::tables::Reach;
-use motion_core::units::{rounding, ORDER, POPULATION_TARGET};
+use motion_core::units::{ORDER, POPULATION_TARGET};
 use motion_core::{Mat, Work, C64, COMPLEX, DIVISION};
 use std::collections::BTreeMap;
 
@@ -209,10 +208,6 @@ pub fn certify(structure: &Structure, reach: &Reach) -> (Split, Work) {
     if n != motion_atom::GROUND {
         return (none(), Work::default());
     }
-    // CHECK8 research (`ZLC_K8NOSPLIT`, default off): G unsplit, for the order pair's dense prototype.
-    if std::env::var("ZLC_K8NOSPLIT").is_ok() {
-        return (none(), Work::default());
-    }
     let part: Vec<[i64; 2]> = plan.kept.iter().map(|&s| plan.fast[s]).collect();
     let parts: Vec<Vec<Vec<usize>>> = structure
         .blocks
@@ -277,22 +272,6 @@ pub fn certify(structure: &Structure, reach: &Reach) -> (Split, Work) {
     (Split { split: true, parts, kappa_split, folded: Vec::new(), record, layout: SplitLayout::default() }, work)
 }
 
-/// Which second-order terms to fold (spec §6.4; judgement "二阶项折不折"). Precondition: `structure_point` the node
-/// at the structure point (trap centre, atom at rest); `memory` τ_mem there; `t` the run's length (µs). Guarantee: the
-/// prefix of least W by §3's rule (sorted by estimate, the smallest left unfolded; target the population target, the
-/// work the node's plus what the folded terms bring); every term's estimate 2ε_k/μ_k + (ε_k²/μ_k)·min(T, τ_mem) in the
-/// record, and η = ‖V‖²/(μ_eff·ω_in), ω_in the largest within-part off-diagonal modulus. Work: per candidate one
-/// ‖V_k‖₂ and one `parts_gap`.
-pub fn second_order(split: &mut Split, structure_point: &Node, memory: f64, t: f64) -> Work {
-    let node = structure_point;
-    let n = node.dimension;
-    let slots = node.beats.len();
-    let h: Vec<Vec<C64>> = (0..slots).map(|k| hamiltonian(node, k)).collect();
-    let channels: usize = node.channels.iter().map(|c| c.components.len()).sum();
-    let (folded, work) = choose_terms(split, &h, &node.beats, n, channels, node.work.0, memory, t);
-    split.folded = folded;
-    work
-}
 
 /// §6.4's choice on the slots' H_k = Ĝ_k + (i/2)Γ_k at the structure point (`second_order`, `second_order_flat`):
 /// the record's terms and remainder written, the folded slots returned. `channels` the node's channel components,
@@ -374,157 +353,6 @@ pub(crate) fn choose_terms(split: &mut Split, h: &[Vec<C64>], beats: &[f64], n: 
     (folded, work + Work(4.0 * (slots * (slots + 1)) as f64))
 }
 
-/// The split applied to a node in place (spec §6.2; owner "拆块的二阶项与缀饰"). Precondition: `split.split`; the
-/// node one of this model's. Guarantee: no element left between parts; the folded terms' ½[S_k, V_k′] on the slot of
-/// Ω_k + Ω_k′; the channels dressed L′ = L(1 − S) and given per part; the decay Lindblad within parts by
-/// `Node::set_decay`; the hazard the parts' channels' jump rates summed. Work: per beat pair the ½[S, V] products,
-/// the dressing and the decay products, counted.
-pub fn split_into(node: &mut Node, split: &Split) -> Work {
-    assert!(split.split, "split_into on a model that does not split");
-    let n = node.dimension;
-    let n2 = n * n;
-    let slots = node.beats.len();
-    let part = part_of(split, n);
-    let mut work = Work::default();
-    // H_k = Ĝ_k + (i/2)Γ_k: the decay is made again from the dressed channels.
-    let mut h: Vec<Vec<C64>> = (0..slots).map(|k| hamiltonian(node, k)).collect();
-    let d = rest_diagonal(&h[0], n);
-    let dd: [Vec<f64>; 3] = std::array::from_fn(|i| {
-        let g = node.gradient_of(i, 0).start;
-        (0..n).map(|a| node.elements[g + a * n + a].re).collect()
-    });
-    let mut v_k: Vec<(Mat, [Mat; 3])> = Vec::with_capacity(slots);
-    let mut s_k: Vec<Option<(Mat, [Mat; 3])>> = vec![None; slots];
-    for k in 0..slots {
-        let (v, _) = between(&h[k], n, &part);
-        let dv: [Mat; 3] = std::array::from_fn(|i| {
-            let g = node.gradient_of(i, k).start;
-            let full: Vec<C64> = node.elements[g..g + n2].to_vec();
-            between(&full, n, &part).0
-        });
-        if split.folded.binary_search(&k).is_ok() {
-            let mut s = zeros(n);
-            let mut ds: [Mat; 3] = std::array::from_fn(|_| zeros(n));
-            for a in 0..n {
-                for b in 0..n {
-                    if part[a] == part[b] || (v[(a, b)] == C64::ZERO && (0..3).all(|i| dv[i][(a, b)] == C64::ZERO)) {
-                        continue;
-                    }
-                    let den = d[a] - d[b] - node.beats[k];
-                    let sab = v[(a, b)] * (1.0 / den);
-                    s[(a, b)] = sab;
-                    for i in 0..3 {
-                        ds[i][(a, b)] = (dv[i][(a, b)] - sab * (dd[i][a] - dd[i][b])) * (1.0 / den);
-                    }
-                    work += Work(DIVISION + 7.0 * COMPLEX);
-                }
-            }
-            s_k[k] = Some((s, ds));
-        }
-        v_k.push((v, dv));
-    }
-    // Zero between parts, in every slot's H and gradient.
-    for k in 0..slots {
-        for a in 0..n {
-            for b in 0..n {
-                if part[a] != part[b] {
-                    h[k][a * n + b] = C64::ZERO;
-                    for i in 0..3 {
-                        let g = node.gradient_of(i, k).start;
-                        node.elements[g + a * n + b] = C64::ZERO;
-                    }
-                }
-            }
-        }
-    }
-    // ½[S_k, V_k′] onto the slot of Ω_k + Ω_k′, its gradient by the product rule.
-    for k in 0..slots {
-        let Some((s, ds)) = &s_k[k] else { continue };
-        for (k2, (v, dv)) in v_k.iter().enumerate() {
-            if split.folded.binary_search(&k2).is_err() {
-                continue;
-            }
-            let Some(target) = slot_of(&node.beats, node.beats[k] + node.beats[k2]) else { continue };
-            let (sv, w1) = Mat::mul(s, v);
-            let (vs, w2) = Mat::mul(v, s);
-            work += w1 + w2;
-            for (x, (a, b)) in h[target].iter_mut().zip(sv.data.iter().zip(&vs.data)) {
-                *x += (*a - *b) * 0.5;
-            }
-            for i in 0..3 {
-                let (a1, w1) = Mat::mul(&ds[i], v);
-                let (a2, w2) = Mat::mul(v, &ds[i]);
-                let (b1, w3) = Mat::mul(s, &dv[i]);
-                let (b2, w4) = Mat::mul(&dv[i], s);
-                work += w1 + w2 + w3 + w4;
-                let g = node.gradient_of(i, target).start;
-                for (o, x) in node.elements[g..g + n2].iter_mut().enumerate() {
-                    *x += (a1.data[o] - a2.data[o] + b1.data[o] - b2.data[o]) * 0.5;
-                }
-            }
-        }
-    }
-    // The generator without decay (set_decay below adds the new one's −(i/2)Γ′).
-    for k in 0..slots {
-        node.elements[k * n2..(k + 1) * n2].copy_from_slice(&h[k]);
-        node.decay[k] = zeros(n);
-    }
-    // The channels dressed at the source: component j of L times (1 − S) with S = Σ_k S_k e^{−iΩ_k t} lands
-    // L_j·S_k on the slot of Ω_j + Ω_k; then each channel given per part (its columns restricted).
-    let mut dressed: Vec<Channel> = Vec::new();
-    for c in &node.channels {
-        let mut comps: BTreeMap<usize, (Mat, [Mat; 3])> = BTreeMap::new();
-        for p in &c.components {
-            let e = comps.entry(p.slot).or_insert_with(|| (zeros(n), std::array::from_fn(|_| zeros(n))));
-            work += e.0.add_scaled(C64::ONE, &p.value);
-            for i in 0..3 {
-                work += e.1[i].add_scaled(C64::ONE, &p.gradient[i]);
-            }
-            for (k, sk) in s_k.iter().enumerate() {
-                let Some((s, ds)) = sk else { continue };
-                let Some(target) = slot_of(&node.beats, node.beats[p.slot] + node.beats[k]) else { continue };
-                let e = comps.entry(target).or_insert_with(|| (zeros(n), std::array::from_fn(|_| zeros(n))));
-                work += Mat::mul_add(&mut e.0, C64::real(-1.0), &p.value, s);
-                for i in 0..3 {
-                    work += Mat::mul_add(&mut e.1[i], C64::real(-1.0), &p.gradient[i], s);
-                    work += Mat::mul_add(&mut e.1[i], C64::real(-1.0), &p.value, &ds[i]);
-                }
-            }
-        }
-        for b in distinct(&part) {
-            let restrict = |m: &Mat| -> Mat {
-                let mut out = m.clone();
-                for row in 0..n {
-                    for col in 0..n {
-                        if part[col] != b {
-                            out[(row, col)] = C64::ZERO;
-                        }
-                    }
-                }
-                out
-            };
-            let components: Vec<ChannelPart> = comps
-                .iter()
-                .map(|(&slot, (v, g))| ChannelPart { slot, value: restrict(v), gradient: std::array::from_fn(|i| restrict(&g[i])) })
-                .filter(|p| p.value.data.iter().chain(p.gradient.iter().flat_map(|g| g.data.iter())).any(|z| *z != C64::ZERO))
-                .collect();
-            if !components.is_empty() {
-                dressed.push(Channel { class: c.class, axis: c.axis, components });
-            }
-        }
-    }
-    dressed.sort_by_key(|c| c.class);
-    node.channels = dressed;
-    node.work += work;
-    let beats = node.beats.clone();
-    let pair = move |left: usize, right: usize| -> Option<usize> {
-        if left == right {
-            return Some(0);
-        }
-        slot_of(&beats, beats[right] - beats[left])
-    };
-    work + node.set_decay(&pair)
-}
 
 /// Every state's part (a global part number), from the split's blocks and parts; a state in no listed part is one of
 /// its own.
@@ -548,20 +376,7 @@ pub(crate) fn part_of(split: &Split, n: usize) -> Vec<usize> {
     part
 }
 
-/// The distinct parts, ascending.
-fn distinct(part: &[usize]) -> Vec<usize> {
-    let mut p = part.to_vec();
-    p.sort_unstable();
-    p.dedup();
-    p
-}
 
-/// H on slot k: Ĝ_k + (i/2)Γ_k.
-fn hamiltonian(node: &Node, k: usize) -> Vec<C64> {
-    let g = node.generator(k);
-    let gamma = node.decay(k);
-    g.iter().zip(&gamma.data).map(|(x, y)| *x + C64::new(0.0, 0.5) * *y).collect()
-}
 
 /// d, the rest slot's real diagonal (rad/µs).
 fn rest_diagonal(h0: &[C64], n: usize) -> Vec<f64> {
@@ -588,11 +403,6 @@ fn zeros(n: usize) -> Mat {
     Mat { rows: n, cols: n, data: vec![C64::ZERO; n * n] }
 }
 
-/// The slot whose beat equals `omega` to the rounding of the values' evaluation (beats are exact integer vectors,
-/// their values one evaluation each: equal beats agree to γ₄ of their moduli).
-fn slot_of(beats: &[f64], omega: f64) -> Option<usize> {
-    beats.iter().position(|&b| (b - omega).abs() <= rounding(4) * (b.abs() + omega.abs()))
-}
 
 /// The split's pre-laid targets (spec `12_structure_fold.md` §6.2), laid at model build by integer beats (`lay_split`);
 /// owned by `Split`, not by the node layout. Every index is the new path's: slots into the node layout's beats, value

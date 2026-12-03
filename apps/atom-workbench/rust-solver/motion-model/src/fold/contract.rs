@@ -19,7 +19,7 @@ use super::legs::{Coef, Point};
 use super::plan::{Output, Run};
 use super::Rs;
 use crate::node::{Channel, ChannelPart, LegacyNode as Node};
-use crate::tables::{ClassInterpolation, ClassScale, ElementClass, FixedSource, Terms};
+use crate::tables::{FixedSource, Terms};
 use motion_atom::{photon_weight, STATES};
 use motion_core::{Mat, Work, C64, COMPLEX, ELEMENTARY};
 use std::collections::BTreeMap;
@@ -161,10 +161,6 @@ impl Rs {
         Coefficients { phi, dphi, psi, dpsi, psi_abs, dpsi_abs, per, targets }
     }
 
-    /// The node at the point from the fixed matrices (module documentation; `Tabled::contract`).
-    pub(crate) fn contract_node(&self, point: &Point, fixed: &dyn FixedSource, terms: Terms) -> Result<Node, String> {
-        self.contract_core(point, fixed, terms, None, true, false)
-    }
 
     /// The contraction with, for the point fold, the folded blocks' own position dependence beyond s
     /// (`inner[axis][segment][J]`, `Plan::fixed_general`), added to the gradients beside φψF′∇s: the product rule's
@@ -372,133 +368,9 @@ impl Rs {
         Work((ELEMENTARY + 8.0 * COMPLEX) * count as f64)
     }
 
-    /// The value and gradient class of a run's outputs.
-    fn classes_of(run: &Run) -> (ElementClass, ElementClass) {
-        match run.output {
-            Output::Pair(_) => (ElementClass::Generator, ElementClass::GeneratorGradient),
-            Output::Jump(_) => (ElementClass::Jump, ElementClass::JumpGradient),
-            Output::Lift => (ElementClass::Lift, ElementClass::LiftGradient),
-        }
-    }
 
-    /// A run's output position (row state, column, node slot): a lift's row is its block's state, the others' a
-    /// place in K.
-    fn position(&self, run: &Run, o: usize, slot: usize) -> (usize, usize, usize) {
-        let cols = run.columns.len();
-        let row = run.rows[o / cols];
-        let row = if run.output == Output::Lift { self.plan.blocks[run.block].states[row] } else { row };
-        (row, run.columns[o % cols], slot)
-    }
 
-    /// Each element class's scales at the point (`Tabled::scales`, `13_node.md` §3): per position the numerator --
-    /// the segments' left-leg row norms times the right legs' column norms times the coefficients' moduli (the value
-    /// class |φ||ψ|, the gradient class |∇φ||ψ| + |φ||∇ψ| + |φ||ψ||∇s|), summed over the segments landing there -- and
-    /// the element as the direct terms and the J = 0 table terms write it, at the positions the tables write (the
-    /// prototype's `h_places`, impl-n `selected.rs` l.575–590; the value, the gradient's largest axis with the source's
-    /// slope), before θ and the decay products; per class the largest numerator and the largest element modulus. The coefficients are the contraction's (`coefficients`), the direct terms its writers'. Work:
-    /// counted.
-    pub(crate) fn class_scales(&self, point: &Point, fixed: &dyn FixedSource) -> (Vec<ClassScale>, Work) {
-        let plan = &self.plan;
-        let mut work = Work::default();
-        let ds = point.ds.iter().map(|x| x * x).sum::<f64>().sqrt();
-        let mut sums: BTreeMap<(ElementClass, usize, usize, usize), (f64, C64)> = BTreeMap::new();
-        for run in &plan.runs {
-            let c = self.coefficients(point, run, 1, false, &mut work);
-            let seg = &plan.segments[run.segment];
-            let (value_class, gradient_class) = Rs::classes_of(run);
-            let f = fixed.matrix(run.segment, 0);
-            let fs = if run.output == Output::Lift { None } else { Some(fixed.slope(run.segment, 0)) };
-            let cols = run.columns.len();
-            let src = &plan.sources[run.segment];
-            let column_norms: Vec<f64> = (0..cols).map(|ci| (0..src.right_columns.rows).map(|i| src.right_columns[(i, ci)].norm_sqr()).sum::<f64>().sqrt()).collect();
-            for o in 0..run.rows.len() * cols {
-                let Some((k, _)) = c.targets[o] else { continue };
-                let key = self.position(run, o, k);
-                let kk = c.at(0, o);
-                let bound = seg.leg_row_norms[o / cols] * column_norms[o % cols];
-                let e = sums.entry((value_class, key.0, key.1, key.2)).or_insert((0.0, C64::ZERO));
-                e.0 += bound * c.phi.abs() * c.psi_abs[kk];
-                e.1 += c.phi * c.psi[kk] * f[o];
-                if let Some(fs) = fs {
-                    let g: [C64; 3] = std::array::from_fn(|i| (c.dphi[i] * c.psi[kk] + c.phi * c.dpsi[kk][i]) * f[o] + c.phi * c.psi[kk] * fs[o] * point.ds[i]);
-                    let largest = g.iter().copied().fold(C64::ZERO, |m, z| if z.abs() > m.abs() { z } else { m });
-                    let e = sums.entry((gradient_class, key.0, key.1, key.2)).or_insert((0.0, C64::ZERO));
-                    e.0 += bound * (norm3(&c.dphi) * c.psi_abs[kk] + c.phi.abs() * c.dpsi_abs[kk] + c.phi.abs() * c.psi_abs[kk] * ds);
-                    e.1 += largest;
-                }
-            }
-            work += Work(4.0 * COMPLEX * (run.rows.len() * cols) as f64);
-        }
-        // The direct terms where the tables write (the prototype's `h_places`, impl-n `selected.rs` l.575–590: the
-        // largest over the positions the tables write, of the node's value there -- the direct entries first, then the
-        // tables'); a position the tables do not write is not in the class's largest.
-        let mut add = |key: (ElementClass, usize, usize, usize), value: C64| {
-            if let Some(e) = sums.get_mut(&key) {
-                e.1 += value;
-            }
-        };
-        let axis_largest = |g: [C64; 3]| g.iter().copied().fold(C64::ZERO, |m, z| if z.abs() > m.abs() { z } else { m });
-        work += self.direct_generator(point, &mut |row, column, k, value, gradient| {
-            add((ElementClass::Generator, row, column, k), value);
-            add((ElementClass::GeneratorGradient, row, column, k), axis_largest(gradient));
-        });
-        work += self.direct_channels(point, &mut |_, _, row, column, k, value, gradient| {
-            add((ElementClass::Jump, row, column, k), value);
-            add((ElementClass::JumpGradient, row, column, k), axis_largest(gradient));
-        });
-        let mut out: BTreeMap<ElementClass, ClassScale> = BTreeMap::new();
-        for ((class, ..), (num, val)) in sums {
-            let e = out.entry(class).or_insert(ClassScale { class, numerator: 0.0, largest: 0.0 });
-            e.numerator = e.numerator.max(num);
-            e.largest = e.largest.max(val.abs());
-        }
-        if let Some(e) = out.get_mut(&ElementClass::Lift) {
-            e.largest = e.largest.max(1.0);
-        }
-        (out.into_values().collect(), work)
-    }
 
-    /// The node's interpolation bound per value class (`Tabled::interpolated`; the prototype's `Interpolated`): per
-    /// position the sums over the segments landing there of |φ||ψ⁽ᴶ⁾|E_J (J < rate), (|∇φ||ψ⁽ᴶ⁾| + |φ||∇ψ⁽ᴶ⁾|)E_J and
-    /// |φ||ψ⁽ᴶ⁾|E′_J|∇s| (J < friction), E and E′ the segment's entry bounds; per class the largest of each. The
-    /// coefficients are the contraction's (`coefficients`). Work: counted.
-    pub(crate) fn class_interpolations(&self, point: &Point, bounds: &[Vec<[f64; 2]>], terms: Terms) -> (Vec<ClassInterpolation>, Work) {
-        let plan = &self.plan;
-        let mut work = Work::default();
-        let ds = point.ds.iter().map(|x| x * x).sum::<f64>().sqrt();
-        let upto = terms.rate.max(terms.friction);
-        let mut sums: BTreeMap<(ElementClass, usize, usize, usize), [f64; 3]> = BTreeMap::new();
-        for run in &plan.runs {
-            let held = bounds[run.segment].len().min(upto);
-            let c = self.coefficients(point, run, held, false, &mut work);
-            let (class, _) = Rs::classes_of(run);
-            for o in 0..run.rows.len() * run.columns.len() {
-                let Some((k, _)) = c.targets[o] else { continue };
-                let key = self.position(run, o, k);
-                let e = sums.entry((class, key.0, key.1, key.2)).or_insert([0.0; 3]);
-                for j in 0..held {
-                    let [ev, es] = bounds[run.segment][j];
-                    let kk = c.at(j, o);
-                    if j < terms.rate {
-                        e[0] += c.phi.abs() * c.psi_abs[kk] * ev;
-                    }
-                    if j < terms.friction {
-                        e[1] += (norm3(&c.dphi) * c.psi_abs[kk] + c.phi.abs() * c.dpsi_abs[kk]) * ev;
-                        e[2] += c.phi.abs() * c.psi_abs[kk] * es * ds;
-                    }
-                }
-            }
-            work += Work((4 * held * run.rows.len() * run.columns.len()) as f64);
-        }
-        let mut out: BTreeMap<ElementClass, ClassInterpolation> = BTreeMap::new();
-        for ((class, ..), [v, t, s]) in sums {
-            let e = out.entry(class).or_insert(ClassInterpolation { class, values: 0.0, through_values: 0.0, slopes: 0.0 });
-            e.values = e.values.max(v);
-            e.through_values = e.through_values.max(t);
-            e.slopes = e.slopes.max(s);
-        }
-        (out.into_values().collect(), work)
-    }
 }
 
 /// out += ½·m elementwise.

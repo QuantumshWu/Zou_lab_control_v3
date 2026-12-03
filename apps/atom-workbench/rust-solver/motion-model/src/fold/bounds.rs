@@ -12,21 +12,9 @@ use super::dense::moduli;
 use super::legs::Coef;
 use super::plan::Output;
 use super::Rs;
-use crate::tables::{ReachColumn, Residual};
-use motion_atom::Beam;
+use crate::tables::ReachColumn;
 use motion_core::{Work, C64, DIVISION};
 
-/// The largest |∇a|/|a| of a beam on the whole space: k for a plane wave, k + 2/w₀ + 2/z_R for a Gaussian beam
-/// (module documentation).
-pub(crate) fn gradient_bound(beam: &Beam) -> f64 {
-    match beam.waist {
-        None => beam.wave_number,
-        Some(w0) => {
-            let zr = 0.5 * beam.wave_number * w0 * w0;
-            beam.wave_number + 2.0 / w0 + 2.0 / zr
-        }
-    }
-}
 
 impl Rs {
     /// The coefficient's largest modulus over the reach (`Legs::largest`).
@@ -34,35 +22,6 @@ impl Rs {
         self.legs.largest(c)
     }
 
-    /// The ΔG bounds on [s_lo, s_hi] (`Tabled::residual`; module documentation). Work: per block and form term one
-    /// 2-norm bound, counted.
-    pub(crate) fn residual_bounds(&self, _s_lo: f64, s_hi: f64) -> (Residual, Work) {
-        let mut work = Work::default();
-        let beams = self.tweezer.scene.light().field.beams();
-        let hm = self.tweezer.scene.hbar_over_mass();
-        let ktw = beams[self.legs.tw].wave_number;
-        let w_max = hm * (ktw * self.kappa_escape * s_hi.max(0.0).sqrt() + 0.5 * ktw * ktw);
-        let forms = self.tweezer.scene.outside_forms();
-        let mut delta_g = 0.0_f64;
-        let mut gradient = 0.0_f64;
-        for blk in &self.plan.blocks {
-            let mut dg = self.tweezer.unit.doppler_slope * w_max;
-            let mut gg = 0.0;
-            for &k in &self.legs.forms {
-                let g_omega = beams.iter().filter(|b| b.frequency_index == forms[k].frequency_index).map(gradient_bound).fold(0.0, f64::max);
-                for (i, m) in forms[k].matrices.iter().enumerate() {
-                    let (sub, _) = super::dense::sub(m, &blk.states, &blk.states);
-                    let (norm, w) = sub.norm2_bound();
-                    work += w;
-                    dg += 2.0 * self.legs.bounds[k][i] * norm;
-                    gg += 2.0 * self.legs.bounds[k][i] * g_omega * norm;
-                }
-            }
-            delta_g = delta_g.max(dg);
-            gradient = gradient.max(gg);
-        }
-        (Residual { delta_g, gradient }, work)
-    }
 
     /// Every folded block column's reach data and the amplitude order's length (`Tabled::reach_columns`).
     pub(crate) fn columns_of_reach(&self) -> (Vec<ReachColumn>, usize) {

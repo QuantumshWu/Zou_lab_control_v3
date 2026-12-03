@@ -52,7 +52,9 @@ pub(crate) const ROWS: usize = 10;
 /// Σ over `terms` of c·x, c·y and ∇c·x (+ c·F^{(i)}), x = Σ_d T_d·tab[term][d], y the slope's sum, added into `sums`
 /// (module documentation). Precondition: `sums.len() ≥ ROWS·padded`; every term's index within the table. Guarantee:
 /// the same terms in one call or split over several (in the same order) give the same bits. Work: per element and term
-/// (m + 5) `COMPLEX` with a slope, (m/2 + 4) without, plus 4 per term.
+/// (m + 5) `COMPLEX` with a slope, (m/2 + 4) without, plus 4 per term. (The tests' form; the nodes call
+/// `sum_terms_levels`.)
+#[cfg(test)]
 pub(crate) fn sum_terms(src: &KernelSource, terms: &[Term], sums: &mut [f64]) -> Work {
     sum_terms_levels(src, terms, &[], &mut [], sums)
 }

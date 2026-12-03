@@ -179,7 +179,7 @@ fn measured(pur: &Purchase, tables: &Tables, j: usize) -> [f64; 3] {
     let mut ratios = [1.0f64, 0.0, 1.0];
     let mut sc = TableScratch::default();
     for &(r, k) in &at {
-        for making in [Making { lift: false, probes: crate::node::Probing::NONE }, Making { lift: true, probes: crate::node::Probing::NONE }] {
+        for making in [Making { lift: false, probes: crate::node::Probing::NONE, ..Default::default() }, Making { lift: true, probes: crate::node::Probing::NONE, ..Default::default() }] {
             let Some((made, _, _)) = node_at(pur, tables, r, k, making, TermsRule::Exactly(j), &mut sc) else { continue };
             let worst = tables.pieces[made.piece].worst;
             let i = made.interpolation;
@@ -379,22 +379,16 @@ pub(crate) fn buy(pur: &Purchase) -> Result<(Result<Tables, NoTables>, Work), St
     let _ = KINDS;
     tables.share = reread;
     tables.pair = pair;
-    // LIMIT_S part 2: the lean node's terms per kind, once, on the same points at the share (the most any asks)
-    if crate::limit_a_counters::lean_piece_wanted() {
-        let mut lj = [1usize; 2];
-        crate::limit_a_counters::KIND_TERMS.with(|c| c.set(true));
-        for &k in &pts {
-            if let Some((made, node, _)) = node_at(pur, &tables, [0.0; 3], k, Making::default(), TermsRule::Share(reread), &mut sc) {
-                lj = [lj[0].max(made.kind_terms[0]), lj[1].max(made.kind_terms[1])];
-                work += node.work();
-            }
-        }
-        crate::limit_a_counters::KIND_TERMS.with(|c| c.set(false));
-        tables.lean_j = lj;
-        for (a, &j) in crate::limit_a_counters::LEAN_J_READ.iter().zip(&lj) {
-            a.store(j as u64, std::sync::atomic::Ordering::Relaxed);
+    // The step's lean node's terms per kind (`crate::lean`), once, on the same points at the share: the most any asks.
+    let mut lj = [1usize; 2];
+    let asking = Making { kind_terms: true, ..Making::default() };
+    for &k in &pts {
+        if let Some((made, node, _)) = node_at(pur, &tables, [0.0; 3], k, asking, TermsRule::Share(reread), &mut sc) {
+            lj = [lj[0].max(made.kind_terms[0]), lj[1].max(made.kind_terms[1])];
+            work += node.work();
         }
     }
+    tables.lean_j = lj;
     Ok((Ok(tables), work))
 }
 

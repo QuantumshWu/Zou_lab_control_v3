@@ -75,7 +75,7 @@ pub(crate) use slots::Slots;
 
 use crate::node::{Class, LegacyNode as Node};
 use crate::structure::{Retained, Structure};
-use crate::tables::{Affine, ClassInterpolation, ClassScale, Fixed, FixedSource, ReachColumn, Residual, Segment, Tabled, Terms};
+use crate::tables::{Affine, ReachColumn, Tabled, Terms};
 use motion_atom::{Atom, Depths, Floquet, Scene, GROUND, STATES};
 use motion_core::units::UNIT_ROUNDOFF;
 use motion_core::{Mat, Vec3, Work, C64};
@@ -279,9 +279,6 @@ impl Tweezer {
     pub(crate) fn scene(&self) -> &Arc<Scene> {
         &self.scene
     }
-    pub(crate) fn atom(&self) -> &Arc<Atom> {
-        &self.atom
-    }
 }
 
 impl Draft {
@@ -468,15 +465,7 @@ impl Rs {
         Ok((node, total))
     }
 
-    /// The tweezer fold this model folds on.
-    pub(crate) fn tweezer(&self) -> &Arc<Tweezer> {
-        &self.tweezer
-    }
 
-    /// P.
-    pub(crate) fn retained(&self) -> &Retained {
-        &self.p
-    }
 }
 
 impl Tabled for Rs {
@@ -485,57 +474,8 @@ impl Tabled for Rs {
     fn blocks(&self) -> &[Affine] {
         &self.plan.affine
     }
-    fn segments(&self) -> &[Segment] {
-        &self.plan.segments
-    }
-    fn fixed_at(&self, s: f64, terms: usize) -> Result<(Fixed, Work), String> {
-        self.plan.fixed_at(&self.legs, s, terms)
-    }
-    fn point(&self, r: &Vec3, kappa: &Vec3, t: f64) -> Result<(Point, Work), String> {
-        Point::of(&self.tweezer.scene, &self.legs, r, kappa, t)
-    }
-    fn intensity(&self, point: &Point) -> f64 {
-        point.s
-    }
-    fn largest_offset(&self, point: &Point) -> f64 {
-        point.largest_offset
-    }
-    fn scales(&self, point: &Point, fixed: &dyn FixedSource) -> (Vec<ClassScale>, Work) {
-        self.class_scales(point, fixed)
-    }
-    fn contract(&self, point: &Point, fixed: &dyn FixedSource, terms: Terms) -> Result<Node, String> {
-        self.contract_node(point, fixed, terms)
-    }
-    fn residual(&self, s_lo: f64, s_hi: f64) -> (Residual, Work) {
-        self.residual_bounds(s_lo, s_hi)
-    }
     fn reach_columns(&self) -> (Vec<ReachColumn>, usize) {
         self.columns_of_reach()
-    }
-    fn legs(&self, segment: usize) -> Option<(&Mat, &Mat)> {
-        let src = &self.plan.sources[segment];
-        Some((&src.left, &src.right_columns))
-    }
-    fn interpolated(&self, point: &Point, bounds: &[Vec<[f64; 2]>], terms: Terms) -> Option<(Vec<ClassInterpolation>, Work)> {
-        Some(self.class_interpolations(point, bounds, terms))
-    }
-    fn dropped(&self) -> f64 {
-        // The segments are the pair products of the physical rank: the legs are the irreducible operators (a carrier's
-        // dipole components, the emission axes, the forms' components), no span is cut (PLAN_FINAL l.43).
-        0.0
-    }
-    fn directions(&self) -> Vec<Vec3> {
-        self.tweezer
-            .scene
-            .light()
-            .field
-            .beams()
-            .iter()
-            .map(|b| {
-                let norm = (b.direction[0].powi(2) + b.direction[1].powi(2) + b.direction[2].powi(2)).sqrt();
-                b.direction.map(|x| x / norm)
-            })
-            .collect()
     }
 }
 

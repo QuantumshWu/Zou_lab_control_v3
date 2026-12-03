@@ -117,7 +117,7 @@ impl Atoms {
         };
         let mut atoms = Vec::new();
         let zero_key = vec![0i32; n];
-        let mut push = |atoms: &mut Vec<AtomTerm>, kind: AtomKind, key: Vec<i32>, f: u32, coefficient: u32, m: &Mat| {
+        let push = |atoms: &mut Vec<AtomTerm>, kind: AtomKind, key: Vec<i32>, f: u32, coefficient: u32, m: &Mat| {
             let matrix = sparse(m);
             if matrix.is_empty() {
                 return;

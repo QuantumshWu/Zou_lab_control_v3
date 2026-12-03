@@ -318,7 +318,6 @@ impl Lu {
 /// The larger of a and b, NaN where either is NaN: a maximum folded with it carries a NaN to whatever reads it
 /// (`f64::max` would drop it).
 #[inline]
-#[inline]
 pub(crate) fn larger(a: f64, b: f64) -> f64 {
     if a.is_nan() || b.is_nan() {
         f64::NAN

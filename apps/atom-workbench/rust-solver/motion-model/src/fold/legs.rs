@@ -16,7 +16,7 @@
 
 use super::dense::{from_fn, nonzero, zeros};
 use super::reference::{judged, judged_emission, Unit};
-use motion_atom::{Atom, Floquet, Scene, GROUND, STATES};
+use motion_atom::{Atom, Floquet, Scene, STATES};
 use motion_core::{Mat, Vec3, Work, C64, COMPLEX};
 
 /// What multiplies a leg at a point.
@@ -389,12 +389,4 @@ impl Point {
     }
 }
 
-/// The zero matrix of the reference's size (32 × 32).
-pub(crate) fn reference_zeros() -> Mat {
-    zeros(STATES, STATES)
-}
 
-/// Whether a state of the basis is a ground state.
-pub(crate) fn is_ground(s: usize) -> bool {
-    s < GROUND
-}

@@ -3,7 +3,7 @@
 //! `finish`; 12 §7.2 N7).
 
 use super::fit::ranks;
-use super::kernel::{sum_terms, sum_terms_levels, KernelSource, Slopes, Term, ROWS};
+use super::kernel::{sum_terms_levels, KernelSource, Slopes, Term, ROWS};
 use crate::fold::{FoldPlan, FoldPoint as Point, TableTarget};
 use crate::node::flat::{Making, Node};
 use motion_core::{Work, C64, COMPLEX, ELEMENTARY, MOVED};
@@ -54,7 +54,8 @@ pub struct Tables {
     pub(crate) pair: [usize; 2],
     pub(crate) refused: AtomicU64,
     pub(crate) beyond: AtomicU64,
-    /// LIMIT_S part 2: the lean node's terms [generator, jump] (0: none read; `limit_a_counters::LEAN_PIECE`).
+    /// The step's lean node's terms [generator, jump] (`crate::lean`), read once at the purchase on its points: the
+    /// most any of them asks per kind (`Made::kind_terms`). 0: none read (the full node everywhere).
     pub(crate) lean_j: [usize; 2],
 }
 
@@ -121,16 +122,10 @@ pub(crate) struct TableScratch {
     /// The values set aside for the kinds' largest before the lay (spec §8 D7, D11 `aside`): the generator's value slots
     /// and the jump elements.
     aside: Vec<C64>,
-    /// LIMIT STUDY F: the lean single-precision tables, per (piece, segment, J) (`LEAN_F32`).
+    /// The lean node's single-precision tables, per (piece, segment, terms) (`LeanSeg`), and its ten sum rows.
     lean_segs: Vec<((usize, usize, usize), LeanSeg)>,
     lean_acc: Vec<f64>,
-    /// LIMIT F round 27 (`JDIRECT`): the node-wide jump sums `[10][stride]` by place.
-    jacc: Vec<f64>,
-    /// LIMIT F round 27 (`JSOA`): the jump store in segment order, `[8][kept]` per segment.
-    jsoa: Vec<f64>,
-    /// LIMIT STUDY F: per piece read so far, the terms J and the deviation of its first node (`LEAN_NODE`).
-    lean: Vec<(usize, usize, [f64; 2], [usize; 2], [f64; 2])>,
-    /// LIMIT_S: the tables the lean caches were read from (a model's clones share its scratch, each its own tables).
+    /// The tables `lean_segs` were read from (a model's clones share its scratch, each its own tables).
     lean_of: usize,
     /// D6's coefficients per basis vector of one direct output.
     direct: Vec<(C64, [C64; 3])>,
@@ -482,25 +477,10 @@ pub(crate) fn lay(fold: &FoldPlan, (sums, at): (&[Vec<f64>], usize), segments_pa
 pub(crate) fn direct_into(fold: &FoldPlan, x: &[(C64, [C64; 3])], we: &[f64], (c, out): (&mut Vec<(C64, [C64; 3])>, &mut Vec<(C64, [C64; 3])>), node: &mut Node) -> Work {
     let (n2, slots) = (node.dimension() * node.dimension(), node.slots());
     let mut work = 0usize;
-    let fast = crate::limit_a_counters::node_fast();
-    if fast & 4 != 0 {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            let v: Vec<String> = fold.directs.iter().map(|d| format!("{:?} r {} atoms {} places {} (held {})", d.target, d.basis.len(), d.atoms.len(), d.places.len(), d.places.iter().filter(|&&p| p != u32::MAX).count())).collect();
-            eprintln!("LIMF   direct shapes ({} outputs): {}", fold.directs.len(), v.join("; "));
-        });
-    }
-    if fast & 2 != 0 && crate::limit_a_counters::direct_flat() {
-        // SAFETY: AVX2 and FMA in the build; the bounds checked inside.
+    if crate::lean::step_node() {
+        // the step's node (`crate::lean`): one flat program. SAFETY: AVX2 and FMA in the build; the bounds checked
+        // inside.
         return unsafe { direct_flat(fold, x, we, slots * n2, node) };
-    }
-    if fast & 2 != 0 {
-        for d in &fold.directs {
-            work += 4 * d.basis.len() * (d.atoms.len() + d.places.iter().filter(|&&p| p != u32::MAX).count());
-            // SAFETY: AVX2 and FMA in the build; the bounds checked inside.
-            unsafe { direct_fast(d, x, we, slots * n2, node) };
-        }
-        return Work(COMPLEX * work as f64);
     }
     for d in &fold.directs {
         let r = d.basis.len();
@@ -552,7 +532,7 @@ pub(crate) fn direct_into(fold: &FoldPlan, x: &[(C64, [C64; 3])], we: &[f64], (c
     Work(COMPLEX * work as f64)
 }
 
-/// LIMIT F round 24: one direct output, both of its sums by one kernel: "a complex number times four complex numbers
+/// D6, one direct output, both of its sums by one kernel: "a complex number times four complex numbers
 /// (value, three gradients) added on", the four as two 256-bit vectors, with their swapped copy kept beside, so a term
 /// is two broadcasts and four FMAs (the products' z.re and z.im halves kept apart, joined by one add-subtract per
 /// output). First c_k = Σ_i q_ik·x_i (atoms), then per element Σ_k basis_k[e]·c_k, added straight to the node's places
@@ -931,7 +911,7 @@ pub(crate) struct Made {
     /// The piece read and the kinds' largest [value, gradient] (generator, jump, lift).
     pub piece: usize,
     pub most: [[f64; 2]; KINDS],
-    /// LIMIT_S part 2: per kind [generator, jump] its own least terms at the share (only where `KIND_TERMS` asks).
+    /// Per kind [generator, jump] its own least terms at the share (only where `Making::kind_terms` asks).
     pub kind_terms: [usize; 2],
 }
 
@@ -960,15 +940,8 @@ fn stage(k: usize, clock: &mut std::time::Instant, work: Work, last: &mut f64) {
     *last = work.0;
 }
 #[cfg(not(test))]
-fn stage(k: usize, clock: &mut std::time::Instant, work: Work, last: &mut f64) {
-    if crate::limit_a_counters::NODE_STAGES_ON.load(std::sync::atomic::Ordering::Relaxed) {
-        let now = std::time::Instant::now();
-        crate::limit_a_counters::NODE_STAGES[k].fetch_add((now - *clock).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-        crate::limit_a_counters::NODE_WORK[k].fetch_add((work.0 - *last).max(0.0) as u64, std::sync::atomic::Ordering::Relaxed);
-        *clock = now;
-        *last = work.0;
-    }
-}
+#[inline(always)]
+fn stage(_k: usize, _clock: &mut std::time::Instant, _work: Work, _last: &mut f64) {}
 
 /// D2–D12 (spec §8): the table node at the point into `node` (taken from the pool and started by the caller). Refused
 /// where the tables do not read the point. `split` the model's split where it splits: D12 then hands the node, at −θ
@@ -976,9 +949,6 @@ fn stage(k: usize, clock: &mut std::time::Instant, work: Work, last: &mut f64) {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making: Making, rule: TermsRule, inputs: &NodeInputs, split: Option<&crate::split::Split>, sc: &mut TableScratch, node: &mut Node) -> Result<Made, Refused> {
     let mut work = Work(0.0);
-    #[cfg(test)]
-    let mut clock = std::time::Instant::now();
-    #[cfg(not(test))]
     let mut clock = std::time::Instant::now();
     let mut last = 0.0f64;
     if sc.cells_of != fold as *const FoldPlan as usize {
@@ -996,21 +966,16 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
         Some(p) => p,
         None => return Err(if point.s < tables.low { Refused::Below } else { Refused::Void }),
     };
-    let lean = crate::limit_a_counters::lean_node();
-    // LIMIT_S part 2: the lean node by piece -- the tables' terms per kind, every node's own deviation (no cache)
-    // (by piece, the prototype's first-node cache is never read, a reading's lifted node included: that node is the
-    // full one, D8–D11 at its own point)
-    let by_piece = lean && tables.lean_j[0] > 0 && crate::limit_a_counters::LEAN_PIECE.load(std::sync::atomic::Ordering::Relaxed);
-    let lean_piece = by_piece && !making.lift && crate::limit_a_counters::LEAN_F32.load(std::sync::atomic::Ordering::Relaxed);
-    // the terms per kind: the tables' (`LEAN_J_AT` a research override, unset)
-    let lean_j = crate::limit_a_counters::LEAN_J_AT.with(|c| c.get()).unwrap_or(tables.lean_j);
+    // The step's node (`crate::lean`): the tables' terms per kind (`Tables::lean_j`) on the single-precision tables,
+    // its own deviation booked (its kinds' tails at their terms, the degrees cut and the rounding). A reading's lifted
+    // node is the full one (D8–D11 at its own point).
+    let lean = crate::lean::lean_node() && tables.lean_j[0] > 0;
+    let lean_piece = lean && !making.lift;
+    let lean_j = tables.lean_j;
     if lean && sc.lean_of != tables as *const Tables as usize {
-        sc.lean.clear();
         sc.lean_segs.clear();
         sc.lean_of = tables as *const Tables as usize;
     }
-    let cached = if lean && !by_piece { sc.lean.iter().find(|c| c.0 == piece).map(|c| (c.0, c.1, c.2)) } else { None };
-    let cached_jk = if lean && !by_piece { sc.lean.iter().find(|c| c.0 == piece).map(|c| (c.3, c.4)) } else { None };
     work += read_norms(fold, tables, piece, point, sc)?;
     stage(0, &mut clock, work, &mut last);
     // D3 (the terms J < J*, the bought pair's larger: the kernel's one pass reads them), the weights, D4.
@@ -1019,21 +984,11 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     stage(12, &mut clock, work, &mut last);
     work += coords(fold, point, sc, 0, reach, tables.held);
     stage(13, &mut clock, work, &mut last);
-    let lean_fast = lean_piece || (cached.is_some() && !making.lift && crate::limit_a_counters::LEAN_F32.load(std::sync::atomic::Ordering::Relaxed));
-    if lean && !lean_fast {
-        let i = if making.lift { 0 } else if cached.is_none() { 1 } else { 2 };
-        crate::limit_a_counters::LEAN_MISS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
-    if !(cached.is_some() && !making.lift) || sc.we.len() != fold.jump_elements.len() {
-        // W_e: once a run on the lean path (it moves 1e-8 with κ)
-        group_weights(fold, point, sc);
-    }
+    group_weights(fold, point, sc);
     work += Work(24.0 * node.jump.len() as f64);
     stage(14, &mut clock, work, &mut last);
     // D4 needs ψ at J = 0 only (its powers are of the atoms' shifts).
-    if !lean_fast || lean_piece {
-        work += tail_prep(fold, tables, point, sc);
-    }
+    work += tail_prep(fold, tables, point, sc);
     stage(1, &mut clock, work, &mut last);
     // D5.
     let p = &tables.pieces[piece];
@@ -1048,7 +1003,7 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     stage(3, &mut clock, work, &mut last);
     // D7 with D9 (【判定 第十三轮】): the kernel once over J < J*, the sums at each J kept (`sum_levels`); most₀ reads
     // the level J = 0 -- the same numbers as a pass of the first term alone, before any choice of J.
-    if !lean_fast {
+    if !lean_piece {
         work += sum_levels(fold, tables, piece, sc, making, 0, reach);
     }
     let mut reached = reach;
@@ -1062,7 +1017,7 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
         (sc.aside, sc.aside_jump) = (aside, aside_jump);
         most
     };
-    let most0 = if (cached.is_some() && !making.lift) || lean_piece { [[0.0f64; 2]; KINDS] } else { most_with(sc, node) };
+    let most0 = if lean_piece { [[0.0f64; 2]; KINDS] } else { most_with(sc, node) };
     work += most0_work;
     // The tails [rates at j, friction at j − 1] of the given kinds: the generator's and the jumps' choose the node's
     // terms, the lift's its own (a reading is a bystander: the lift never adds a term to the generator).
@@ -1079,7 +1034,6 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     // D8.
     let mut j = match rule {
         _ if lean_piece => lean_j[0].max(lean_j[1]),
-        _ if cached.is_some() => cached.unwrap().1,
         TermsRule::Exactly(j) => j.clamp(1, tables.held),
         TermsRule::Share(share) => {
             let t1 = tails(sc, &most0, 1);
@@ -1097,26 +1051,12 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     };
     stage(5, &mut clock, work, &mut last);
     // A J beyond J*: its terms on, continuing the pass (D3, D9).
-    if lean_fast {
+    if lean_piece {
         if j > reached {
             work += coords(fold, point, sc, reached, j, tables.held);
             reached = j;
         }
-        // the lean path's J: the piece's first node's, or (LEAN_JMAX) every term held
-        let jl = if crate::limit_a_counters::LEAN_JMAX.load(std::sync::atomic::Ordering::Relaxed) { tables.held } else { j };
-        if jl > reached {
-            work += coords(fold, point, sc, reached, jl, tables.held);
-            reached = jl;
-        }
-        let per_kind = crate::limit_a_counters::LEAN_JK.load(std::sync::atomic::Ordering::Relaxed);
-        let jk = if lean_piece { lean_j } else { match cached_jk {
-            Some((jk, tk)) if per_kind && jl == j => {
-                node.deviation = tk;
-                jk
-            }
-            _ => [jl, jl],
-        } };
-        work += lean_lay(fold, tables, piece, [0; 2], jk, &point.grad_s, sc, node);
+        work += lean_lay(fold, tables, piece, [0; 2], lean_j, &point.grad_s, sc, node);
     } else if j > reached {
         work += coords(fold, point, sc, reached, j, tables.held);
         work += sum_levels(fold, tables, piece, sc, making, reached, j);
@@ -1125,13 +1065,14 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     // D10 at the J chosen (its level) and most off the node as written; D11's check, a further term laid as its
     // increment (the next level less this one) while short.
     stage(6, &mut clock, work, &mut last);
-    if !lean_fast {
+    if !lean_piece {
         work += lay(fold, (&sc.sums, j - 1), &padded, Part::Dynamics, &point.grad_s, &sc.we, node);
     }
     stage(10, &mut clock, work, &mut last);
     let mut beyond = false;
-    // LIMIT_S part 2: the lean node by piece -- its own largest values (D11's `kinds`), its kinds' own tails at their
-    // terms; beyond the share it is read again in full (the full node takes a term more there)
+    // The lean node: its own largest values (D11's `kinds`), its kinds' own tails at their terms; short of the share
+    // the terms its tails ask are laid on top, once; beyond the share still, it is read again in full (the full node
+    // takes a term more there)
     let mut lean_tails = [[0.0f64; 2]; 2];
     let mut lean_most = [[0.0f64; 2]; KINDS];
     let mut lean_ranges: Vec<([usize; 2], [usize; 2])> = Vec::new();
@@ -1158,18 +1099,14 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
             }
             if more > 0 || need[0] == 0 || need[1] == 0 {
                 // no lean terms bring it within the share: the full node (its D11 goes on to the held terms, beyond)
-                crate::limit_a_counters::LEAN_AGAIN.with(|c| c.set(c.get() + 1));
                 let again = node.start(point.r, point.kappa, point.t, making);
-                crate::limit_a_counters::NO_LEAN.with(|c| c.set(true));
-                let made = node_into(fold, tables, point, making, rule, inputs, split, sc, node);
-                crate::limit_a_counters::NO_LEAN.with(|c| c.set(false));
+                let made = crate::lean::full(|| node_into(fold, tables, point, making, rule, inputs, split, sc, node));
                 // the lean try's work and the restart's are spent too
                 node.work += work + again;
                 return made;
             }
             // the terms its own tails ask, laid on top (as the full node's D11 lays a term more)
             more += 1;
-            crate::limit_a_counters::LEAN_MORE.with(|c| c.set(c.get() + 1));
             let top = need[0].max(need[1]);
             if top > reached {
                 work += coords(fold, point, sc, reached, top, tables.held);
@@ -1183,9 +1120,8 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
         }
         j = laid[0].max(laid[1]);
         lean_most = most;
-        crate::limit_a_counters::LEAN_LAID.with(|c| c.set(c.get() + 1));
     }
-    let mut most = if cached.is_some() { [[0.0f64; 2]; KINDS] } else if lean_piece { lean_most } else { loop {
+    let mut most = if lean_piece { lean_most } else { loop {
         let most = kinds(&sc.cells, node);
         work += most_work;
         stage(11, &mut clock, work, &mut last);
@@ -1247,12 +1183,8 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
         work += Work(3.0 * node.lift.len() as f64);
     }
     let _ = reached;
-    let (tail, shifted, interpolation) = if let Some(c) = cached {
-        node.deviation = c.2;
-        ([0.0f64; 2], 0.0f64, [0.0f64; 4])
-    } else {
-    // D11: the deviation (spec §4) of the dynamics -- the lift is read, it does not move the trajectory.
-    // LIMIT_S part 2: the lean node by piece books its kinds' own tails at their own terms.
+    // D11: the deviation (spec §4) of the dynamics -- the lift is read, it does not move the trajectory. The lean node
+    // books its kinds' own tails at their own terms.
     let tail = if lean_piece { [lean_tails[0][0].max(lean_tails[1][0]), lean_tails[0][1].max(lean_tails[1][1])] } else { tails(sc, &most, j) };
     let (interpolation, lift_interpolation) = interpolation(fold, tables, piece, point, sc, j, lift_terms, &most);
     // The lift's interpolation bound, absolute on each element, beside its tail: the reading's account (the shown rows').
@@ -1295,63 +1227,11 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
         let b = lean_err(fold, tables, piece, sc, &lean_ranges, &point.grad_s, &most);
         node.deviation = [node.deviation[0] + b[0], node.deviation[1] + b[1]];
     }
-    if crate::limit_a_counters::KIND_TERMS.with(|c| c.get()) {
+    if making.kind_terms {
         if let TermsRule::Share(share) = rule {
             kind_terms = kinds_own_terms(sc, row, &most0, share, tables.held, j);
         }
     }
-    if lean && !by_piece {
-        // per kind (generator, jump) the least J whose own tails are within the share, as D8 does for all kinds
-        // together; the deviation with the kinds' own tails in place of the common one (the account)
-        let mut jk = [j; 2];
-        let mut tk = [0.0f64; 2];
-        if let TermsRule::Share(share) = rule {
-            let mut tmax = [0.0f64; 2];
-            for kind in 0..2 {
-                let t_at = |jj: usize| [tail_of(sc, kind, row, jj, most0[kind][0]), tail_of(sc, kind, row, jj.saturating_sub(1), most0[kind][0])];
-                let t1 = t_at(1);
-                let grown = 1.0 + t1[0];
-                let jj = if t1[0] <= share[0] && t1[1] <= share[1] {
-                    1
-                } else {
-                    (2..=tables.held).find(|&jj| {
-                        let x = t_at(jj);
-                        x[0] / grown <= share[0] && x[1] / grown <= share[1]
-                    })
-                    .unwrap_or(tables.held)
-                };
-                jk[kind] = jj.min(j).max(1);
-                if kind == 1 && crate::limit_a_counters::LEAN_JUMP1.load(std::sync::atomic::Ordering::Relaxed) {
-                    jk[kind] = 1;
-                }
-                let x = t_at(jk[kind]);
-                tmax = [tmax[0].max(x[0]), tmax[1].max(x[1])];
-            }
-            tk = [node.deviation[0] - tail[0] + tmax[0], node.deviation[1] - tail[1] + tmax[1]];
-            // the Chebyshev degrees cut to m' (LEAN_M): the dropped coefficients' bound, relative to each kind's largest
-            let mcut = crate::limit_a_counters::LEAN_M.load(std::sync::atomic::Ordering::Relaxed) as usize;
-            let mut log_cheb = String::new();
-            for mm in [tables.pieces[piece].m.saturating_sub(1), tables.pieces[piece].m.saturating_sub(2)] {
-                let b = cheb_bound(fold, tables, piece, sc, jk, mm, &point.grad_s, &most0);
-                log_cheb += &format!(" m {mm}: [{:.2e}, {:.2e}];", b[0], b[1]);
-                if mcut > 0 && mm == mcut {
-                    tk = [tk[0] + b[0], tk[1] + b[1]];
-                }
-            }
-            let t1 = [tail_of(sc, 1, row, 1, most0[1][0]), tail_of(sc, 1, row, 0, most0[1][0])];
-            let tj2 = [tail_of(sc, 1, row, j, most0[1][0]), tail_of(sc, 1, row, j.saturating_sub(1), most0[1][0])];
-            let tg = [tail_of(sc, 0, row, jk[0], most0[0][0]), tail_of(sc, 0, row, jk[0].saturating_sub(1), most0[0][0])];
-            if let Ok(mut log) = crate::limit_a_counters::LEAN_LOG.lock() {
-                log.push(format!("piece {piece} m {}: tails (relative) generator at J {}: [{:.2e}, {:.2e}]; jump at J {j}: [{:.2e}, {:.2e}], at J 1: [{:.2e}, {:.2e}]; Chebyshev cut{log_cheb}", tables.pieces[piece].m, jk[0], tg[0], tg[1], tj2[0], tj2[1], t1[0], t1[1]));
-            }
-        }
-        sc.lean.push((piece, j, node.deviation, jk, tk));
-        if let Ok(mut log) = crate::limit_a_counters::LEAN_LOG.lock() {
-            log.push(format!("piece {piece}: J {j} (all kinds), generator {}, jump {}; deviation now [{:.2e}, {:.2e}], with the kinds' own J [{:.2e}, {:.2e}]", jk[0], jk[1], node.deviation[0], node.deviation[1], tk[0], tk[1]));
-        }
-    }
-    (tail, shifted, interpolation)
-    };
     stage(8, &mut clock, work, &mut last);
     #[cfg(test)]
     if KEEP_BEFORE_D12.with(|k| k.get()) {
@@ -1362,7 +1242,6 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     for (a, &f) in fold.frame_diagonal.iter().enumerate().take(n) {
         node.elements[a * n + a] += C64::real(f);
     }
-    let t12 = std::time::Instant::now();
     work += match split {
         Some(sp) if sp.split => {
             let layout = node.layout.clone();
@@ -1370,9 +1249,6 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
         }
         _ => node.finish_decay(),
     };
-    if crate::limit_a_counters::NODE_STAGES_ON.load(std::sync::atomic::Ordering::Relaxed) {
-        crate::limit_a_counters::DECAY_NS[3].fetch_add(t12.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-    }
     stage(9, &mut clock, work, &mut last);
     // The node's work is this sum (D12's decay, which also counts itself on the node, once).
     node.work = work;
@@ -1523,7 +1399,7 @@ mod direct_tests {
     }
 }
 
-/// LIMIT STUDY F: one segment's lean table for one piece at J terms: the elements that have a place and a nonzero
+/// The lean node's table (`crate::lean`) of one segment for one piece at the terms j0..j: the elements that have a place and a nonzero
 /// coefficient, contiguous, single precision, `[term][d][re | im][kept_padded]`, term = (k′·r_z + k)·J + j; per kept
 /// element its target, place and conjugate place.
 #[derive(Clone, Debug, Default)]
@@ -1533,22 +1409,19 @@ pub(crate) struct LeanSeg {
     terms: usize,
     m: usize,
     coef: Vec<f32>,
-    coef64: Vec<f64>,
     dest: Vec<(u8, u32, u32)>,
-    /// LIMIT F round 27: a jump segment whose places are one ascending run lo..lo + kept (`JDIRECT` adds into it)
-    jrun: Option<u32>,
-    /// LIMIT_S part 2: per term [value, slope] the largest over the segment's placed elements of Σ_{d ≥ m'} |a_d| and
+    /// Per term [value, slope] the largest over the segment's placed elements of Σ_{d ≥ m'} |a_d| and
     /// Σ_{d ≥ m'} d²|a_d|·2/(b − a) (the degrees cut) plus u·Σ_{d < m'} the same (the f32 table, u = 2⁻²⁴).
     err: Vec<[f64; 2]>,
 }
 
-/// (LIMIT_S part 2: the terms j0..j, j0 = 0 the prototype's; a later range is a node's increment, laid on top.)
+/// `LeanSeg` of segment k, piece `piece`, the terms j0..j (j0 > 0: a node's increment, laid on top), its Chebyshev
+/// degrees cut to `crate::lean::LEAN_M`.
 fn lean_build(fold: &FoldPlan, tables: &Tables, piece: usize, k: usize, j0: usize, j: usize) -> LeanSeg {
     let st = &tables.segments[k];
     let p = &tables.pieces[piece];
     let (m_full, padded, held) = (p.m, st.padded, tables.held);
-    let mcut = crate::limit_a_counters::LEAN_M.load(std::sync::atomic::Ordering::Relaxed) as usize;
-    let m = if mcut > 0 { mcut.min(m_full) } else { m_full };
+    let m = crate::lean::LEAN_M.min(m_full);
     let (rw, rz) = ranks(fold, k);
     let table = &st.coef[st.offset[piece]..st.offset[piece + 1]];
     let mut dest_of: Vec<Option<(u8, u32, u32)>> = vec![None; padded];
@@ -1568,17 +1441,12 @@ fn lean_build(fold: &FoldPlan, tables: &Tables, piece: usize, k: usize, j0: usiz
     }
     let term_span = m_full * 2 * padded;
     let old_term = |kk: usize, jj: usize| kk * held + jj;
-    let mut keep: Vec<usize> = (0..padded)
+    let keep: Vec<usize> = (0..padded)
         .filter(|&e| dest_of[e].is_some() && (0..rw * rz).any(|kk| (j0..j).any(|jj| (0..m).any(|d| {
             let b = old_term(kk, jj) * term_span + d * 2 * padded;
             table[b + e] != 0.0 || table[b + padded + e] != 0.0
         }))))
         .collect();
-    // LIMIT F round 26 (LEAN_SORT): the kept elements in their destinations' order (the write-out then walks the node in
-    // order; each element is its own sum, so no value changes)
-    if crate::limit_a_counters::LEAN_SORT.load(std::sync::atomic::Ordering::Relaxed) {
-        keep.sort_by_key(|&e| { let d = dest_of[e].unwrap(); (d.0, d.1) });
-    }
     let kept = keep.len();
     let kp = kept.div_ceil(4) * 4;
     let nj = j - j0;
@@ -1595,38 +1463,8 @@ fn lean_build(fold: &FoldPlan, tables: &Tables, piece: usize, k: usize, j0: usiz
             }
         }
     }
-    let coef64 = coef.iter().map(|&x| x as f64).collect();
-    let mut coef64: Vec<f64> = coef64;
-    // the f64 copy from the f64 table (not through f32)
-    for kk in 0..rw * rz {
-        for jj in j0..j {
-            let (src, dst) = (old_term(kk, jj) * term_span, (kk * nj + jj - j0) * m * 2 * kp);
-            for d in 0..m {
-                for (i, &e) in keep.iter().enumerate() {
-                    coef64[dst + d * 2 * kp + i] = table[src + d * 2 * padded + e];
-                    coef64[dst + d * 2 * kp + kp + i] = table[src + d * 2 * padded + padded + e];
-                }
-            }
-        }
-    }
-    // LIMIT F round 27: the segment's destinations (for the layout study): kind, kept, place range, ascending, contiguous
-    if crate::limit_a_counters::LEAN_BENCH.load(std::sync::atomic::Ordering::Relaxed) || std::env::var("LIMF_SEGDIAG").is_ok() {
-        let d: Vec<(u8, u32, u32)> = keep.iter().map(|&e| dest_of[e].unwrap()).collect();
-        let pl: Vec<u32> = d.iter().map(|x| x.1).collect();
-        let asc = pl.windows(2).all(|w| w[0] < w[1]);
-        let (lo, hi) = (pl.iter().copied().min().unwrap_or(0), pl.iter().copied().max().unwrap_or(0));
-        let cont = asc && (hi - lo + 1) as usize == pl.len();
-        let cj: Vec<u32> = d.iter().map(|x| x.2).collect();
-        let line = format!("segdiag piece {piece} segment {k} kind {} kept {kept} terms {terms} m {m}: places {lo}..={hi} ascending {asc} contiguous {cont}; conj places {}..={}", d.first().map_or(9, |x| x.0), cj.iter().min().unwrap_or(&0), cj.iter().max().unwrap_or(&0));
-        if let Ok(mut log) = crate::limit_a_counters::LEAN_LOG.lock() {
-            if !log.iter().any(|l| l.starts_with(&format!("segdiag piece 0 segment {k} "))) && piece == 0 {
-                log.push(line);
-            }
-        }
-    }
     let dest: Vec<(u8, u32, u32)> = keep.iter().map(|&e| dest_of[e].unwrap()).collect();
-    let jrun = (!dest.is_empty() && dest.iter().all(|d| d.0 == 1) && dest.windows(2).all(|w| w[1].1 == w[0].1 + 1)).then(|| dest[0].1);
-    // LIMIT_S part 2: the per-term error bounds (every placed element, kept or not)
+    // The per-term error bounds (every placed element, kept or not)
     let scale = if p.range[1] > p.range[0] { 2.0 / (p.range[1] - p.range[0]) } else { 0.0 };
     let u = f32::EPSILON as f64 * 0.5;
     let mut err = vec![[0.0f64; 2]; terms];
@@ -1647,33 +1485,18 @@ fn lean_build(fold: &FoldPlan, tables: &Tables, piece: usize, k: usize, j0: usiz
             err[kk * nj + jj - j0] = top;
         }
     }
-    LeanSeg { kept, padded: kp, terms, m, coef, coef64, dest, jrun, err }
+    LeanSeg { kept, padded: kp, terms, m, coef, dest, err }
 }
 
-/// LIMIT STUDY F: D7 and D10 on the lean tables: the terms J < j of every non-lift segment, the ten sums per kept
-/// element in f64 from the f32 table, laid straight to the node's places (as `lay`).
-/// (LIMIT_S part 2: the terms jfrom..jk per kind [generator, jump], added to the node; jfrom = 0 the prototype's.)
-/// Work (part 2; the prototype counted none): the kernel's per element and term (m + 5) `COMPLEX` + 4 a term, the
-/// write-out's 3 + 8·`MOVED` an element, as `sum_terms` and `lay` count theirs.
+/// The lean node's D7 and D10 (`crate::lean`): the terms jfrom..jk per kind [generator, jump] of every non-lift segment
+/// from its single-precision table (`LeanSeg`), the ten sums per kept element in f64, added straight to the node's
+/// places (as `lay`). Work: the kernel's per element and term (m + 5) `COMPLEX` + 4 a term, the write-out's
+/// 3 + 8·`MOVED` an element, as `sum_terms` and `lay` count theirs.
+#[allow(clippy::too_many_arguments)]
 fn lean_lay(fold: &FoldPlan, tables: &Tables, piece: usize, jfrom: [usize; 2], jk: [usize; 2], grad_s: &[f64; 3], sc: &mut TableScratch, node: &mut Node) -> Work {
     let mut counted = 0.0f64;
     let (n2, slots) = (node.dimension() * node.dimension(), node.slots());
     let mut acc = std::mem::take(&mut sc.lean_acc);
-    let jdirect = crate::limit_a_counters::JDIRECT.load(std::sync::atomic::Ordering::Relaxed) && !crate::limit_a_counters::LEAN_K8.load(std::sync::atomic::Ordering::Relaxed) && !crate::limit_a_counters::LEAN_I8.load(std::sync::atomic::Ordering::Relaxed) && !crate::limit_a_counters::F64_KERNEL.load(std::sync::atomic::Ordering::Relaxed);
-    let nj = node.jump.len();
-    let jstride = nj.div_ceil(4) * 4 + 8;
-    let mut jacc = std::mem::take(&mut sc.jacc);
-    let mut jused = false;
-    let jsoa_on = crate::limit_a_counters::JSOA.load(std::sync::atomic::Ordering::Relaxed);
-    let mut jtot = 0usize;
-    let mut jweigh = 0u64;
-    let mut jsegs: Vec<(u32, u32)> = Vec::new();
-    let tj0 = std::time::Instant::now();
-    if jdirect {
-        jacc.clear();
-        jacc.resize(10 * jstride, 0.0);
-    }
-    let mut tz = tj0.elapsed().as_nanos() as u64;
     for (k, seg) in fold.segments.iter().enumerate() {
         if seg.target == TableTarget::Lift {
             continue;
@@ -1696,286 +1519,39 @@ fn lean_lay(fold: &FoldPlan, tables: &Tables, piece: usize, jfrom: [usize; 2], j
         let ls = &sc.lean_segs[at].1;
         let (kp, m) = (ls.padded, ls.m);
         counted += (m as f64 + 5.0) * COMPLEX * (kp * ls.terms) as f64 + 4.0 * ls.terms as f64 + (3.0 + 8.0 * MOVED) * ls.kept as f64;
-        if crate::limit_a_counters::LEAN_BENCH.load(std::sync::atomic::Ordering::Relaxed) {
-            if let Ok(mut log) = crate::limit_a_counters::LEAN_LOG.lock() {
-                let line = format!("lean segment {k} ({:?}): kept {} (padded {kp}), terms {} = rw {rw} x rz {rz} x J {j}, m {m}, bytes {}", seg.target, ls.kept, ls.terms, ls.terms * m * 2 * kp * 4);
-                if !log.contains(&line) {
-                    log.push(line);
-                }
-            }
-        }
-        // part 2: the process-wide counters only while counting (16 threads on one cache line cost the lean node its gain)
-        if crate::limit_a_counters::on() {
-            crate::limit_a_counters::LEAN_BYTES.fetch_add((ls.terms * m * 2 * kp * 4) as u64, std::sync::atomic::Ordering::Relaxed);
-        }
         if ls.kept == 0 {
             continue;
         }
         acc.clear();
         acc.resize(10 * kp, 0.0);
-        let timed = crate::limit_a_counters::NODE_STAGES_ON.load(std::sync::atomic::Ordering::Relaxed);
-        let tl0 = std::time::Instant::now();
-        let mut tl1 = tl0;
-        if crate::limit_a_counters::F64_KERNEL.load(std::sync::atomic::Ordering::Relaxed) {
-            // the AVX kernel of D7 on the lean f64 copy
-            let mut terms = std::mem::take(&mut sc.terms);
-            terms.clear();
-            for jj in j0..j {
-                for kpp in 0..rw {
-                    let (phi, dphi) = match seg.leg_family {
-                        Some(wf) => sc.phi[wf as usize][kpp],
-                        None => (C64::ONE, [C64::ZERO; 3]),
-                    };
-                    for kz in 0..rz {
-                        let (psi, dpsi) = sc.phi[zf][jj * rz + kz];
-                        let c = phi * psi;
-                        let grad = [dphi[0] * psi + phi * dpsi[0], dphi[1] * psi + phi * dpsi[1], dphi[2] * psi + phi * dpsi[2]];
-                        terms.push(Term { index: (kpp * rz + kz) * nterm + jj - j0, c, grad });
-                    }
-                }
-            }
-            let src = KernelSource { table: &ls.coef64, m, padded: kp, t: &sc.t, slopes: Slopes::Basis(&sc.dt), inner: None };
-            sum_terms(&src, &terms, &mut acc);
-            sc.terms = terms;
-        } else {
-            let mut terms = std::mem::take(&mut sc.terms);
-            terms.clear();
-            for jj in j0..j {
-                for kpp in 0..rw {
-                    let (phi, dphi) = match seg.leg_family {
-                        Some(wf) => sc.phi[wf as usize][kpp],
-                        None => (C64::ONE, [C64::ZERO; 3]),
-                    };
-                    for kz in 0..rz {
-                        let (psi, dpsi) = sc.phi[zf][jj * rz + kz];
-                        let c = phi * psi;
-                        let grad = [dphi[0] * psi + phi * dpsi[0], dphi[1] * psi + phi * dpsi[1], dphi[2] * psi + phi * dpsi[2]];
-                        terms.push(Term { index: (kpp * rz + kz) * nterm + jj - j0, c, grad });
-                    }
-                }
-            }
-            assert!(terms.iter().all(|t| (t.index + 1) * m * 2 * kp <= ls.coef.len()) && sc.t.len() >= m && sc.dt.len() >= m && acc.len() >= 10 * kp);
-            tl1 = std::time::Instant::now();
-            // SAFETY: the bounds asserted above; AVX2 and FMA in the build.
-            if let (true, Some(lo)) = (jdirect, ls.jrun) {
-                // SAFETY: lo + kp ≤ nj + 3 < jstride (the run lies in the jump elements, kp ≤ kept + 3); AVX2, FMA
-                assert!(lo as usize + kp <= jstride && jacc.len() == 10 * jstride);
-                unsafe { lean_f32_into(&ls.coef, m, kp, &sc.t, &sc.dt, &terms, jacc.as_mut_ptr().add(lo as usize), jstride) };
-                jused = true;
-            } else if crate::limit_a_counters::LEAN_I8.load(std::sync::atomic::Ordering::Relaxed) {
-                unsafe { lean_i8(&ls.coef, m, kp, &sc.t, &sc.dt, &terms, &mut acc) };
-            } else if crate::limit_a_counters::LEAN_K8.load(std::sync::atomic::Ordering::Relaxed) {
-                unsafe { lean_f32_8(&ls.coef, m, kp, &sc.t, &sc.dt, &terms, &mut acc) };
-            } else {
-                unsafe { lean_f32_lanes(&ls.coef, m, kp, &sc.t, &sc.dt, &terms, &mut acc, 0) };
-            }
-            if crate::limit_a_counters::LEAN_BENCH.load(std::sync::atomic::Ordering::Relaxed) {
-                // SAFETY: as the call above.
-                unsafe { lean_bench(&ls.coef, m, kp, &sc.t, &sc.dt, &terms) };
-            }
-            sc.terms = terms;
-        }
-        let tl2 = std::time::Instant::now();
-        let wfast = crate::limit_a_counters::node_fast() & 8 != 0;
-        let direct_done = jdirect && ls.jrun.is_some();
-        let jw_before = jweigh;
-        // LIMIT F round 27 (JDIRECT 2): the segment's own sum rows kept as the node's jump store (segment order, SoA):
-        // in place of the write-out, one contiguous pass weighs them (value, three gradients with the s-slope's share)
-        if jsoa_on && seg.target == TableTarget::Jump && ls.kept > 0 {
-            let tw = std::time::Instant::now();
-            let kept = ls.kept;
-            let off = jtot;
-            jtot += kept;
-            if sc.jsoa.len() < 8 * (off + kept) + 8 * 1024 {
-                sc.jsoa.resize(8 * (off + kept) + 8 * 1024, 0.0);
-            }
-            let (gs0, gs1, gs2) = (grad_s[0], grad_s[1], grad_s[2]);
-            assert!(kept <= 256 && ls.dest.len() == kept);
-            let mut wbuf = [0.0f64; 256];
-            let wv = &mut wbuf[..kept];
-            for (w, d) in wv.iter_mut().zip(&ls.dest) {
-                *w = sc.we[d.1 as usize];
-            }
-            let wv = &wv[..kept];
-            let r = |row: usize| &acc[row * kp..row * kp + kept];
-            let (v0, v1, y0, y1, a0, a1, b0, b1, c0, c1) = (r(0), r(1), r(2), r(3), r(4), r(5), r(6), r(7), r(8), r(9));
-            let js = &mut sc.jsoa[8 * off..8 * (off + kept)];
-            let (o0, rest) = js.split_at_mut(kept);
-            let (o1, rest) = rest.split_at_mut(kept);
-            let (o2, rest) = rest.split_at_mut(kept);
-            let (o3, rest) = rest.split_at_mut(kept);
-            let (o4, rest) = rest.split_at_mut(kept);
-            let (o5, rest) = rest.split_at_mut(kept);
-            let (o6, o7) = rest.split_at_mut(kept);
-            let (o0, o1, o2, o3, o4, o5, o6, o7) = (&mut o0[..kept], &mut o1[..kept], &mut o2[..kept], &mut o3[..kept], &mut o4[..kept], &mut o5[..kept], &mut o6[..kept], &mut o7[..kept]);
-            for e in 0..kept {
-                let w = wv[e];
-                o0[e] = v0[e] * w;
-                o1[e] = v1[e] * w;
-                o2[e] = (a0[e] + y0[e] * gs0) * w;
-                o3[e] = (a1[e] + y1[e] * gs0) * w;
-                o4[e] = (b0[e] + y0[e] * gs1) * w;
-                o5[e] = (b1[e] + y1[e] * gs1) * w;
-                o6[e] = (c0[e] + y0[e] * gs2) * w;
-                o7[e] = (c1[e] + y1[e] * gs2) * w;
-            }
-            jweigh += tw.elapsed().as_nanos() as u64;
-            jsegs.push((off as u32, at as u32));
-        }
-        if direct_done {
-        } else if wfast {
-            // SAFETY: every destination within the node (asserted), `acc` holds the ten rows of `kp`.
-            unsafe { lean_write(&ls.dest, &acc, kp, grad_s, &sc.we, slots * n2, node) };
-        }
-        for (e, &(tg, place, conj)) in ls.dest.iter().enumerate().filter(|_| !wfast && !direct_done) {
-            let v = C64::new(acc[e], acc[kp + e]);
-            let y = C64::new(acc[2 * kp + e], acc[3 * kp + e]);
-            let g: [C64; 3] = std::array::from_fn(|i| C64::new(acc[(4 + 2 * i) * kp + e], acc[(5 + 2 * i) * kp + e]) + y * grad_s[i]);
-            let place = place as usize;
-            if tg == 0 {
-                let conj = conj as usize;
-                node.elements[place] += v * 0.5;
-                node.elements[conj] += v.conj() * 0.5;
-                for i in 0..3 {
-                    let off = (1 + i) * slots * n2;
-                    node.elements[off + place] += g[i] * 0.5;
-                    node.elements[off + conj] += g[i].conj() * 0.5;
-                }
-            } else {
-                let w = sc.we[place];
-                node.jump[place] += v.scale(w);
-                for i in 0..3 {
-                    node.jump_grad[place][i] += g[i].scale(w);
+        let mut terms = std::mem::take(&mut sc.terms);
+        terms.clear();
+        for jj in j0..j {
+            for kpp in 0..rw {
+                let (phi, dphi) = match seg.leg_family {
+                    Some(wf) => sc.phi[wf as usize][kpp],
+                    None => (C64::ONE, [C64::ZERO; 3]),
+                };
+                for kz in 0..rz {
+                    let (psi, dpsi) = sc.phi[zf][jj * rz + kz];
+                    let c = phi * psi;
+                    let grad = [dphi[0] * psi + phi * dpsi[0], dphi[1] * psi + phi * dpsi[1], dphi[2] * psi + phi * dpsi[2]];
+                    terms.push(Term { index: (kpp * rz + kz) * nterm + jj - j0, c, grad });
                 }
             }
         }
-        if timed {
-            use std::sync::atomic::Ordering::Relaxed;
-            let c = &crate::limit_a_counters::LEAN_NS;
-            c[0].fetch_add((tl1 - tl0).as_nanos() as u64, Relaxed);
-            c[1].fetch_add((tl2 - tl1).as_nanos() as u64, Relaxed);
-            let wo = (tl2.elapsed().as_nanos() as u64).saturating_sub(jweigh - jw_before);
-            c[2].fetch_add(wo, Relaxed);
-            if seg.target == TableTarget::Jump {
-                crate::limit_a_counters::LEAN_NS[4].fetch_add(wo, Relaxed);
-            }
-        }
+        assert!(terms.iter().all(|t| (t.index + 1) * m * 2 * kp <= ls.coef.len()) && sc.t.len() >= m && sc.dt.len() >= m && acc.len() >= 10 * kp);
+        // SAFETY: the bounds asserted above; AVX2 and FMA in the build.
+        unsafe { lean_f32_lanes(&ls.coef, m, kp, &sc.t, &sc.dt, &terms, &mut acc, 0) };
+        sc.terms = terms;
+        // SAFETY: every destination within the node (asserted inside), `acc` holds the ten rows of `kp`.
+        unsafe { lean_write(&ls.dest, &acc, kp, grad_s, &sc.we, slots * n2, node) };
     }
     sc.lean_acc = acc;
-    if jused {
-        // the finishing pass: every jump element once, weighed, its gradients with the s-slope's share
-        let tf = std::time::Instant::now();
-        let (gs0, gs1, gs2) = (grad_s[0], grad_s[1], grad_s[2]);
-        let r = |row: usize| &jacc[row * jstride..row * jstride + nj];
-        let (v0, v1, y0, y1) = (r(0), r(1), r(2), r(3));
-        let (a0, a1, b0, b1, c0, c1) = (r(4), r(5), r(6), r(7), r(8), r(9));
-        let we = &sc.we[..nj];
-        for (p, (jv, jg)) in node.jump.iter_mut().zip(node.jump_grad.iter_mut()).enumerate() {
-            let w = we[p];
-            *jv += C64::new(v0[p] * w, v1[p] * w);
-            jg[0] += C64::new((a0[p] + y0[p] * gs0) * w, (a1[p] + y1[p] * gs0) * w);
-            jg[1] += C64::new((b0[p] + y0[p] * gs1) * w, (b1[p] + y1[p] * gs1) * w);
-            jg[2] += C64::new((c0[p] + y0[p] * gs2) * w, (c1[p] + y1[p] * gs2) * w);
-        }
-        tz += tf.elapsed().as_nanos() as u64;
-    }
-    if jdirect && crate::limit_a_counters::NODE_STAGES_ON.load(std::sync::atomic::Ordering::Relaxed) {
-        crate::limit_a_counters::LEAN_NS[3].fetch_add(tz, std::sync::atomic::Ordering::Relaxed);
-    }
-    sc.jacc = jacc;
-    if jsoa_on {
-        if crate::limit_a_counters::NODE_STAGES_ON.load(std::sync::atomic::Ordering::Relaxed) {
-            crate::limit_a_counters::LEAN_NS[3].fetch_add(jweigh, std::sync::atomic::Ordering::Relaxed);
-        }
-        if crate::limit_a_counters::JSOA_CHECK.load(std::sync::atomic::Ordering::Relaxed) {
-            // every element against the node's jump store at its place (places written by one segment only)
-            let nj = node.jump.len();
-            let mut mult = vec![0u32; nj];
-            for &(_, at) in &jsegs {
-                for d in &sc.lean_segs[at as usize].1.dest {
-                    mult[d.1 as usize] += 1;
-                }
-            }
-            let (mut worst, mut shared, mut total) = (0.0f64, 0u64, 0u64);
-            let scale = node.jump.iter().map(|z| z.abs()).fold(1e-300, f64::max);
-            let gscale = node.jump_grad.iter().flatten().map(|z| z.abs()).fold(1e-300, f64::max);
-            for &(off, at) in &jsegs {
-                let ls = &sc.lean_segs[at as usize].1;
-                let kept = ls.kept;
-                let off = off as usize;
-                for (e, d) in ls.dest.iter().enumerate() {
-                    total += 1;
-                    let p = d.1 as usize;
-                    if mult[p] != 1 {
-                        shared += 1;
-                        continue;
-                    }
-                    let js = &sc.jsoa[8 * off..8 * (off + kept)];
-                    let v = C64::new(js[e], js[kept + e]);
-                    worst = worst.max((v - node.jump[p]).abs() / scale);
-                    for i in 0..3 {
-                        let g = C64::new(js[(2 + 2 * i) * kept + e], js[(3 + 2 * i) * kept + e]);
-                        worst = worst.max((g - node.jump_grad[p][i]).abs() / gscale);
-                    }
-                }
-            }
-            let mut c = crate::limit_a_counters::JSOA_DIFF.lock().unwrap();
-            c.0 = c.0.max(worst);
-            c.1 += shared;
-            c.2 += total;
-            c.3 = nj as u64;
-        }
-    }
-    if crate::limit_a_counters::on() {
-        crate::limit_a_counters::LEAN_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
     Work(counted)
 }
 
-/// LIMIT F round 27: `lean_f32_lanes` adding into sums of another row stride (`JDIRECT`: the node-wide jump sums).
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
-unsafe fn lean_f32_into(table: &[f32], m: usize, padded: usize, t: &[f64], dt: &[f64], terms: &[Term], ap: *mut f64, stride: usize) {
-    use std::arch::x86_64::*;
-    #[inline(always)]
-    unsafe fn onto(y: &mut (__m256d, __m256d), c: C64, x: (__m256d, __m256d)) {
-        let (cr, ci, nci) = (_mm256_set1_pd(c.re), _mm256_set1_pd(c.im), _mm256_set1_pd(-c.im));
-        y.0 = _mm256_fmadd_pd(cr, x.0, _mm256_fmadd_pd(nci, x.1, y.0));
-        y.1 = _mm256_fmadd_pd(cr, x.1, _mm256_fmadd_pd(ci, x.0, y.1));
-    }
-    let term_span = m * 2 * padded;
-    let tp = table.as_ptr();
-    let mut e0 = 0;
-    while e0 < padded {
-        let at = |k: usize| ap.add(k * stride + e0);
-        let mut acc: [(__m256d, __m256d); 5] = std::array::from_fn(|k| (_mm256_loadu_pd(at(2 * k)), _mm256_loadu_pd(at(2 * k + 1))));
-        for term in terms {
-            let base = tp.add(term.index * term_span + e0);
-            let (mut xr, mut xi, mut yr, mut yi) = (_mm256_setzero_pd(), _mm256_setzero_pd(), _mm256_setzero_pd(), _mm256_setzero_pd());
-            for d in 0..m {
-                let re = _mm256_cvtps_pd(_mm_loadu_ps(base.add(d * 2 * padded)));
-                let im = _mm256_cvtps_pd(_mm_loadu_ps(base.add(d * 2 * padded + padded)));
-                let (td, tdd) = (_mm256_set1_pd(*t.get_unchecked(d)), _mm256_set1_pd(*dt.get_unchecked(d)));
-                xr = _mm256_fmadd_pd(td, re, xr);
-                xi = _mm256_fmadd_pd(td, im, xi);
-                yr = _mm256_fmadd_pd(tdd, re, yr);
-                yi = _mm256_fmadd_pd(tdd, im, yi);
-            }
-            onto(&mut acc[0], term.c, (xr, xi));
-            onto(&mut acc[1], term.c, (yr, yi));
-            for i in 0..3 {
-                onto(&mut acc[2 + i], term.grad[i], (xr, xi));
-            }
-        }
-        for (k, (re, im)) in acc.into_iter().enumerate() {
-            _mm256_storeu_pd(at(2 * k), re);
-            _mm256_storeu_pd(at(2 * k + 1), im);
-        }
-        e0 += 4;
-    }
-}
-
-
-/// LIMIT STUDY F: D7 on a single-precision table `[term][d][re | im][padded]`: four elements a step, the ten sums in
+/// The lean node's D7 on a single-precision table `[term][d][re | im][padded]`: four elements a step, the ten sums in
 /// registers over all terms, each table number loaded as f32 and widened (half the bytes of the f64 table).
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
 unsafe fn lean_f32_lanes(table: &[f32], m: usize, padded: usize, t: &[f64], dt: &[f64], terms: &[Term], sums: &mut [f64], e_start: usize) {
@@ -2019,59 +1595,7 @@ unsafe fn lean_f32_lanes(table: &[f32], m: usize, padded: usize, t: &[f64], dt: 
     }
 }
 
-/// LIMIT F round 25: the lean kernel in f32 arithmetic, eight elements a step (the table's numbers used as stored,
-/// the ten sums accumulated in f32 over the terms and added to `sums` in f64 at the end); the last block of four by
-/// the f64 kernel.
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
-unsafe fn lean_f32_8(table: &[f32], m: usize, padded: usize, t: &[f64], dt: &[f64], terms: &[Term], sums: &mut [f64]) {
-    use std::arch::x86_64::*;
-    #[inline(always)]
-    unsafe fn onto(y: &mut (__m256, __m256), c: C64, x: (__m256, __m256)) {
-        let (cr, ci, nci) = (_mm256_set1_ps(c.re as f32), _mm256_set1_ps(c.im as f32), _mm256_set1_ps(-c.im as f32));
-        y.0 = _mm256_fmadd_ps(cr, x.0, _mm256_fmadd_ps(nci, x.1, y.0));
-        y.1 = _mm256_fmadd_ps(cr, x.1, _mm256_fmadd_ps(ci, x.0, y.1));
-    }
-    let term_span = m * 2 * padded;
-    let tp = table.as_ptr();
-    let ap = sums.as_mut_ptr();
-    let end8 = padded / 8 * 8;
-    let mut e0 = 0;
-    while e0 < end8 {
-        let z = _mm256_setzero_ps();
-        let mut acc: [(__m256, __m256); 5] = [(z, z); 5];
-        for term in terms {
-            let base = tp.add(term.index * term_span + e0);
-            let (mut xr, mut xi, mut yr, mut yi) = (z, z, z, z);
-            for d in 0..m {
-                let re = _mm256_loadu_ps(base.add(d * 2 * padded));
-                let im = _mm256_loadu_ps(base.add(d * 2 * padded + padded));
-                let (td, tdd) = (_mm256_set1_ps(*t.get_unchecked(d) as f32), _mm256_set1_ps(*dt.get_unchecked(d) as f32));
-                xr = _mm256_fmadd_ps(td, re, xr);
-                xi = _mm256_fmadd_ps(td, im, xi);
-                yr = _mm256_fmadd_ps(tdd, re, yr);
-                yi = _mm256_fmadd_ps(tdd, im, yi);
-            }
-            onto(&mut acc[0], term.c, (xr, xi));
-            onto(&mut acc[1], term.c, (yr, yi));
-            for i in 0..3 {
-                onto(&mut acc[2 + i], term.grad[i], (xr, xi));
-            }
-        }
-        for (k, (re, im)) in acc.into_iter().enumerate() {
-            for (row, v) in [(2 * k, re), (2 * k + 1, im)] {
-                let o = ap.add(row * padded + e0);
-                _mm256_storeu_pd(o, _mm256_add_pd(_mm256_loadu_pd(o), _mm256_cvtps_pd(_mm256_castps256_ps128(v))));
-                _mm256_storeu_pd(o.add(4), _mm256_add_pd(_mm256_loadu_pd(o.add(4)), _mm256_cvtps_pd(_mm256_extractf128_ps(v, 1))));
-            }
-        }
-        e0 += 8;
-    }
-    if end8 < padded {
-        lean_f32_lanes(table, m, padded, t, dt, terms, sums, end8);
-    }
-}
-
-/// LIMIT F round 25: the lean write-out without bounds checks, the kind hoisted (a segment is one kind): per kept
+/// The lean node's D10, the write-out without bounds checks, the kind hoisted (a segment is one kind): per kept
 /// element its value, s-slope and three gradients from the ten sum rows, the generator's to its place and conjugate
 /// place halved (value and gradients), the jump's weighed into the jump element and its gradients.
 unsafe fn lean_write(dest: &[(u8, u32, u32)], acc: &[f64], kp: usize, grad_s: &[f64; 3], we: &[f64], block: usize, node: &mut Node) {
@@ -2116,140 +1640,7 @@ unsafe fn lean_write(dest: &[(u8, u32, u32)], acc: &[f64], kp: usize, grad_s: &[
     }
 }
 
-/// LIMIT F round 25: the lean kernel with the interpolation x = Σ_d t_d·T_d (and its s-slope) in f32 over eight
-/// elements, widened once to two f64 halves for the five complex products (as `lean_f32_lanes`); the last block of
-/// four by the f64 kernel.
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
-unsafe fn lean_i8(table: &[f32], m: usize, padded: usize, t: &[f64], dt: &[f64], terms: &[Term], sums: &mut [f64]) {
-    use std::arch::x86_64::*;
-    #[inline(always)]
-    unsafe fn onto(y: &mut (__m256d, __m256d), c: C64, x: (__m256d, __m256d)) {
-        let (cr, ci, nci) = (_mm256_set1_pd(c.re), _mm256_set1_pd(c.im), _mm256_set1_pd(-c.im));
-        y.0 = _mm256_fmadd_pd(cr, x.0, _mm256_fmadd_pd(nci, x.1, y.0));
-        y.1 = _mm256_fmadd_pd(cr, x.1, _mm256_fmadd_pd(ci, x.0, y.1));
-    }
-    let term_span = m * 2 * padded;
-    let tp = table.as_ptr();
-    let ap = sums.as_mut_ptr();
-    let end8 = padded / 8 * 8;
-    let tf: Vec<f32> = t.iter().take(m).map(|&x| x as f32).collect();
-    let dtf: Vec<f32> = dt.iter().take(m).map(|&x| x as f32).collect();
-    let mut e0 = 0;
-    while e0 < end8 {
-        let at = |k: usize, h: usize| ap.add(k * padded + e0 + 4 * h);
-        let mut acc: [[(__m256d, __m256d); 5]; 2] = std::array::from_fn(|h| std::array::from_fn(|k| (_mm256_loadu_pd(at(2 * k, h)), _mm256_loadu_pd(at(2 * k + 1, h)))));
-        for term in terms {
-            let base = tp.add(term.index * term_span + e0);
-            let z = _mm256_setzero_ps();
-            let (mut xr, mut xi, mut yr, mut yi) = (z, z, z, z);
-            for d in 0..m {
-                let re = _mm256_loadu_ps(base.add(d * 2 * padded));
-                let im = _mm256_loadu_ps(base.add(d * 2 * padded + padded));
-                let (td, tdd) = (_mm256_set1_ps(*tf.get_unchecked(d)), _mm256_set1_ps(*dtf.get_unchecked(d)));
-                xr = _mm256_fmadd_ps(td, re, xr);
-                xi = _mm256_fmadd_ps(td, im, xi);
-                yr = _mm256_fmadd_ps(tdd, re, yr);
-                yi = _mm256_fmadd_ps(tdd, im, yi);
-            }
-            let lo = |v: __m256| _mm256_cvtps_pd(_mm256_castps256_ps128(v));
-            let hi = |v: __m256| _mm256_cvtps_pd(_mm256_extractf128_ps(v, 1));
-            for h in 0..2 {
-                let (x, y) = if h == 0 { ((lo(xr), lo(xi)), (lo(yr), lo(yi))) } else { ((hi(xr), hi(xi)), (hi(yr), hi(yi))) };
-                let a = &mut acc[h];
-                onto(&mut a[0], term.c, x);
-                onto(&mut a[1], term.c, y);
-                for i in 0..3 {
-                    onto(&mut a[2 + i], term.grad[i], x);
-                }
-            }
-        }
-        for h in 0..2 {
-            for (k, (re, im)) in acc[h].into_iter().enumerate() {
-                _mm256_storeu_pd(at(2 * k, h), re);
-                _mm256_storeu_pd(at(2 * k + 1, h), im);
-            }
-        }
-        e0 += 8;
-    }
-    if end8 < padded {
-        lean_f32_lanes(table, m, padded, t, dt, terms, sums, end8);
-    }
-}
-
-/// LIMIT F round 25: the lean kernel's bench on the real segment (`LEAN_BENCH`), each variant repeated: the kernel
-/// itself; a plain read of the same bytes in the same order (eight vector adds in flight, no other arithmetic); the
-/// kernel with every term on term 0's bytes (the same arithmetic, its numbers in the first-level cache); the f32
-/// kernel (with its largest difference to the f64 sums).
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
-unsafe fn lean_bench(table: &[f32], m: usize, padded: usize, t: &[f64], dt: &[f64], terms: &[Term]) {
-    use std::arch::x86_64::*;
-    use std::sync::atomic::Ordering::Relaxed;
-    const REPS: usize = 20;
-    let span = m * 2 * padded;
-    let mut a = vec![0.0f64; 10 * padded];
-    let mut b = vec![0.0f64; 10 * padded];
-    let ns = &crate::limit_a_counters::LEAN_BENCH_NS;
-    let t0 = std::time::Instant::now();
-    for _ in 0..REPS {
-        a.iter_mut().for_each(|x| *x = 0.0);
-        lean_f32_lanes(table, m, padded, t, dt, terms, &mut a, 0);
-        std::hint::black_box(&a);
-    }
-    ns[0].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
-    let t1 = std::time::Instant::now();
-    let tp = table.as_ptr();
-    for _ in 0..REPS {
-        let z = _mm256_setzero_ps();
-        let mut s = [z; 8];
-        for term in terms {
-            let base = tp.add(term.index * span);
-            let mut i = 0;
-            while i + 64 <= span {
-                for (q, sq) in s.iter_mut().enumerate() {
-                    *sq = _mm256_add_ps(*sq, _mm256_loadu_ps(base.add(i + 8 * q)));
-                }
-                i += 64;
-            }
-            while i + 8 <= span {
-                s[0] = _mm256_add_ps(s[0], _mm256_loadu_ps(base.add(i)));
-                i += 8;
-            }
-        }
-        std::hint::black_box(&s);
-    }
-    ns[1].fetch_add(t1.elapsed().as_nanos() as u64, Relaxed);
-    let zero_terms: Vec<Term> = terms.iter().map(|x| Term { index: 0, ..*x }).collect();
-    let t2 = std::time::Instant::now();
-    for _ in 0..REPS {
-        b.iter_mut().for_each(|x| *x = 0.0);
-        lean_f32_lanes(table, m, padded, t, dt, &zero_terms, &mut b, 0);
-        std::hint::black_box(&b);
-    }
-    ns[2].fetch_add(t2.elapsed().as_nanos() as u64, Relaxed);
-    let t3 = std::time::Instant::now();
-    for _ in 0..REPS {
-        b.iter_mut().for_each(|x| *x = 0.0);
-        lean_f32_8(table, m, padded, t, dt, terms, &mut b);
-        std::hint::black_box(&b);
-    }
-    ns[3].fetch_add(t3.elapsed().as_nanos() as u64, Relaxed);
-    let mut worst = 0.0f64;
-    for row in 0..10 {
-        let ra = &a[row * padded..(row + 1) * padded];
-        let rb = &b[row * padded..(row + 1) * padded];
-        let scale = ra.iter().fold(0.0f64, |x, y| x.max(y.abs()));
-        if scale > 0.0 {
-            worst = worst.max(ra.iter().zip(rb).fold(0.0f64, |x, (p, q)| x.max((p - q).abs())) / scale);
-        }
-    }
-    crate::limit_a_counters::LEAN_BENCH_ERR.fetch_max(worst.to_bits(), Relaxed);
-    crate::limit_a_counters::LEAN_BENCH_REPS.fetch_add(REPS as u64, Relaxed);
-    crate::limit_a_counters::LEAN_BENCH_BYTES.fetch_add((terms.len() * span * 4) as u64, Relaxed);
-    // per term and block of four: 4m FMAs for the interpolation, 20 for the five complex products
-    crate::limit_a_counters::LEAN_BENCH_FMA.fetch_add((terms.len() * (padded / 4) * (4 * m + 20)) as u64, Relaxed);
-}
-
-/// LIMIT F round 25: D6 as one program made once per fold: every output whose flat form (atoms × places) is not
+/// The step's node's D6 as one program made once per fold: every output whose flat form (atoms × places) is not
 /// dearer than its factored one (r·(atoms + places)) expanded to per place W = Σ_k q_ik·basis_k[e] and merged with the
 /// other outputs on the same place (one row a place, its atoms' terms in a register, one write); the rest by
 /// `direct_fast`.
@@ -2310,9 +1701,6 @@ unsafe fn direct_flat(fold: &FoldPlan, x: &[(C64, [C64; 3])], we: &[f64], block:
             rows.push((u32::MAX, false, ents.len() as u32));
             *prog = FlatDirect { key, rows, ents, factored: factored.clone(), flat_terms: 0 };
             prog.flat_terms = prog.ents.len();
-            if let Ok(mut log) = crate::limit_a_counters::LEAN_LOG.lock() {
-                log.push(format!("flat direct: {} rows, {} entries flat; {} outputs factored", prog.rows.len() - 1, prog.ents.len(), factored.len()));
-            }
         }
         #[inline(always)]
         unsafe fn four(z: &(C64, [C64; 3])) -> ([__m256d; 2], [__m256d; 2]) {
@@ -2368,11 +1756,7 @@ unsafe fn direct_flat(fold: &FoldPlan, x: &[(C64, [C64; 3])], we: &[f64], block:
     })
 }
 
-/// LIMIT STUDY F: the bound the Chebyshev degrees d ≥ mm put on each kind's elements (generator 0, jump 1) at the
-/// node's coefficients: per element Σ_terms |c|·Σ_{d≥mm} |coef| for the value (|T_d| ≤ 1), and Σ_terms (|∇c| + |c|·d²·|∇s|)
-/// ·Σ |coef| for the gradient (|T'_d| ≤ d²); the largest over the elements, relative to the kind's largest value
-/// (`most0`, as the tails are). Returns [value, gradient] as the larger over the two kinds.
-/// LIMIT_S part 2: per kind [generator, jump] the least terms whose own tails are within the share, as D8 takes them
+/// Per kind [generator, jump] the least terms whose own tails are within the share, as D8 takes them
 /// for all kinds together (over the first term's largest values, the tail at J = 1 grown), at most the node's J.
 fn kinds_own_terms(sc: &TableScratch, row: usize, most0: &[[f64; 2]; KINDS], share: [f64; 2], held: usize, j: usize) -> [usize; 2] {
     let mut jk = [j; 2];
@@ -2394,12 +1778,12 @@ fn kinds_own_terms(sc: &TableScratch, row: usize, most0: &[[f64; 2]; KINDS], sha
     jk
 }
 
-/// LIMIT_S part 2: a lean segment's key for the terms j0..j.
+/// A lean segment's key for the terms j0..j.
 fn lean_key(j0: usize, j: usize) -> usize {
     j0 * 1000 + j
 }
 
-/// LIMIT_S part 2: the lean node's error beside the full node's [values, gradients], relative to each kind's largest
+/// The lean node's error beside the full node's [values, gradients], relative to each kind's largest
 /// value (the tails' unit): per term (`LeanSeg::err`) the Chebyshev degrees m'..m cut and the single-precision table's
 /// rounding, times the term's coefficient |φψ| (values) and |∇(φψ)| plus |φψ|·|∇s| (gradients, the slope's degree
 /// weight d² with the piece's 2/(b − a)). Σ over terms of the largest element's bound ≥ the largest element's sum.
@@ -2445,58 +1829,6 @@ fn lean_err(fold: &FoldPlan, tables: &Tables, piece: usize, sc: &TableScratch, r
         if most[kind][0] > 0.0 {
             out = [out[0].max(acc[kind][0] / most[kind][0]), out[1].max(acc[kind][1] / most[kind][0])];
         }
-    }
-    out
-}
-
-fn cheb_bound(fold: &FoldPlan, tables: &Tables, piece: usize, sc: &TableScratch, jk: [usize; 2], mm: usize, grad_s: &[f64; 3], most: &[[f64; 2]; KINDS]) -> [f64; 2] {
-    let p = &tables.pieces[piece];
-    let (m, held) = (p.m, tables.held);
-    let gs = (grad_s[0] * grad_s[0] + grad_s[1] * grad_s[1] + grad_s[2] * grad_s[2]).sqrt();
-    let mut out = [0.0f64; 2];
-    for (k, seg) in fold.segments.iter().enumerate() {
-        let kind = match seg.target {
-            TableTarget::Generator => 0usize,
-            TableTarget::Jump => 1,
-            TableTarget::Lift => continue,
-        };
-        if most[kind][0] == 0.0 {
-            continue;
-        }
-        let j = jk[kind];
-        let st = &tables.segments[k];
-        let padded = st.padded;
-        let (rw, rz) = ranks(fold, k);
-        let zf = seg.amplitude_family as usize;
-        let table = &st.coef[st.offset[piece]..st.offset[piece + 1]];
-        let term_span = m * 2 * padded;
-        let mut bv = vec![0.0f64; padded];
-        let mut bg = vec![0.0f64; padded];
-        for jj in 0..j {
-            for kp in 0..rw {
-                let (phi, dphi) = match seg.leg_family {
-                    Some(wf) => sc.phi[wf as usize][kp],
-                    None => (C64::ONE, [C64::ZERO; 3]),
-                };
-                for kz in 0..rz {
-                    let (psi, dpsi) = sc.phi[zf][jj * rz + kz];
-                    let c = (phi * psi).abs();
-                    let gc = (0..3).map(|i| (dphi[i] * psi + phi * dpsi[i]).norm_sqr()).sum::<f64>().sqrt();
-                    let base = ((kp * rz + kz) * held + jj) * term_span;
-                    for d in mm..m {
-                        let w2 = (d * d) as f64;
-                        for e in 0..padded {
-                            let a = C64::new(table[base + d * 2 * padded + e], table[base + d * 2 * padded + padded + e]).abs();
-                            bv[e] += c * a;
-                            bg[e] += (gc + c * w2 * gs) * a;
-                        }
-                    }
-                }
-            }
-        }
-        let mv = bv.iter().copied().fold(0.0, f64::max) / most[kind][0];
-        let mg = bg.iter().copied().fold(0.0, f64::max) / most[kind][0];
-        out = [out[0].max(mv), out[1].max(mg)];
     }
     out
 }

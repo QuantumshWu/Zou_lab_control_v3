@@ -51,112 +51,11 @@ pub(super) fn product(m: usize, n: usize, k: usize, a: Left<'_>, b: &[C64], c: &
     }
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
     {
-        if n == 1 && m7mv() {
-            // SAFETY: the build has AVX2 and FMA (the cfg); the slices hold what the shapes read (asserted above).
-            unsafe { column_avx(m, k, a, b, c) };
-            return;
-        }
         // SAFETY: the build has AVX2 and FMA (the cfg); the slices hold what the shapes read (asserted above).
         unsafe { tiles(m, n, k, a, b, c) };
     }
     #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma")))]
     blocked(m, n, k, a, b, c);
-}
-
-/// LIMIT-M7 (research, ZLC_M7MV): a product on one column (n = 1) without the tile's masked panel of four (a quarter
-/// of its lanes used): each element the tile's very sums -- Σ_k Re(a_ik)·b_k and Σ_k Im(a_ik)·b_k apart, by fused
-/// multiply-adds in ascending k, joined as (re.re − im.im, re.im + im.re) -- so the same bits, two rows at a time.
-fn m7mv() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("ZLC_M7MV").is_ok())
-}
-
-#[cfg_attr(not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma")), allow(dead_code))]
-fn column(m: usize, k: usize, a: Left<'_>, b: &[C64], c: &mut [C64]) {
-    let sign = if a.conj { -1.0 } else { 1.0 };
-    let one = |i: usize| -> C64 {
-        let (mut rr, mut ri, mut ir, mut ii) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
-        for (kk, bk) in b.iter().enumerate().take(k) {
-            let x = a.data[i * a.rows + kk * a.cols];
-            rr = x.re.mul_add(bk.re, rr);
-            ri = x.re.mul_add(bk.im, ri);
-            ir = x.im.mul_add(bk.re, ir);
-            ii = x.im.mul_add(bk.im, ii);
-        }
-        // The tile's flip (exact) and addsub.
-        let (ir, ii) = (sign * ir, sign * ii);
-        C64::new(rr - ii, ri + ir)
-    };
-    let mut i = 0;
-    while i + 1 < m {
-        let (mut r0, mut s0, mut t0, mut u0) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
-        let (mut r1, mut s1, mut t1, mut u1) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
-        for (kk, bk) in b.iter().enumerate().take(k) {
-            let x = a.data[i * a.rows + kk * a.cols];
-            let y = a.data[(i + 1) * a.rows + kk * a.cols];
-            r0 = x.re.mul_add(bk.re, r0);
-            s0 = x.re.mul_add(bk.im, s0);
-            t0 = x.im.mul_add(bk.re, t0);
-            u0 = x.im.mul_add(bk.im, u0);
-            r1 = y.re.mul_add(bk.re, r1);
-            s1 = y.re.mul_add(bk.im, s1);
-            t1 = y.im.mul_add(bk.re, t1);
-            u1 = y.im.mul_add(bk.im, u1);
-        }
-        let (t0, u0, t1, u1) = (sign * t0, sign * u0, sign * t1, sign * u1);
-        c[i] = C64::new(r0 - u0, s0 + t0);
-        c[i + 1] = C64::new(r1 - u1, s1 + t1);
-        i += 2;
-    }
-    if i < m {
-        c[i] = one(i);
-    }
-}
-
-/// LIMIT-M7 (ZLC_M7MV): `column` with one 256-bit vector per row holding its four sums (Re a·b.re, Re a·b.im,
-/// Im a·b.re, Im a·b.im) -- each lane the tile's very FMA chain (the same bits) -- four rows at a time.
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn column_avx(m: usize, k: usize, a: Left<'_>, b: &[C64], c: &mut [C64]) {
-    use std::arch::x86_64::*;
-    let sign = if a.conj { -1.0 } else { 1.0 };
-    let ap = a.data.as_ptr() as *const f64;
-    let bp = b.as_ptr() as *const f64;
-    let finish = |v: __m256d| -> C64 {
-        let mut t = [0.0f64; 4];
-        _mm256_storeu_pd(t.as_mut_ptr(), v);
-        let (rr, ri, ir, ii) = (t[0], t[1], sign * t[2], sign * t[3]);
-        C64::new(rr - ii, ri + ir)
-    };
-    let mut i = 0;
-    while i + 4 <= m {
-        let mut acc = [_mm256_setzero_pd(); 4];
-        for kk in 0..k {
-            // (b.re, b.im, b.re, b.im)
-            let bb = _mm256_broadcast_pd(&*(bp.add(2 * kk) as *const __m128d));
-            for r in 0..4 {
-                let x = ap.add(2 * ((i + r) * a.rows + kk * a.cols));
-                // (x.re, x.re, x.im, x.im)
-                let xx = _mm256_setr_pd(*x, *x, *x.add(1), *x.add(1));
-                acc[r] = _mm256_fmadd_pd(xx, bb, acc[r]);
-            }
-        }
-        for r in 0..4 {
-            c[i + r] = finish(acc[r]);
-        }
-        i += 4;
-    }
-    while i < m {
-        let mut acc = _mm256_setzero_pd();
-        for kk in 0..k {
-            let bb = _mm256_broadcast_pd(&*(bp.add(2 * kk) as *const __m128d));
-            let x = ap.add(2 * (i * a.rows + kk * a.cols));
-            let xx = _mm256_setr_pd(*x, *x, *x.add(1), *x.add(1));
-            acc = _mm256_fmadd_pd(xx, bb, acc);
-        }
-        c[i] = finish(acc);
-        i += 1;
-    }
 }
 
 /// The fallback without AVX2 and FMA: the scalar loop the kernel replaced, blocked 8 × 8 over (i, k, j), each element

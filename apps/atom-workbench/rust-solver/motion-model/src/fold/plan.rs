@@ -439,19 +439,7 @@ impl Plan {
         self.energy[x] + r.frequency + s * self.slope[x]
     }
 
-    /// The exact fixed matrices and slopes at s for J = 0..terms (`Tabled::fixed_at`). Work: per block one
-    /// spectrum, per segment and column the products, counted.
-    pub(crate) fn fixed_at(&self, legs: &Legs, s: f64, terms: usize) -> Result<(Fixed, Work), String> {
-        let (spectra, mut work) = self.spectra_at(s)?;
-        let (exact, w) = self.fixed_general(legs, &spectra, s, None, None, terms, None);
-        work += w;
-        Ok((exact.fixed, work))
-    }
 
-    /// Every block's spectrum at s and its Ŝ = W·S·V (the intensity part in the eigenbasis). Work: counted.
-    pub(crate) fn spectra_at(&self, s: f64) -> Result<(Vec<(Spectrum, Mat)>, Work), String> {
-        self.spectra_with(s, None)
-    }
 
     /// The spectra at s with ΔG (32 × 32) added to every block's generator: the point fold's exact generator.
     pub(crate) fn spectra_with(&self, s: f64, delta: Option<&Mat>) -> Result<(Vec<(Spectrum, Mat)>, Work), String> {
@@ -472,28 +460,6 @@ impl Plan {
         Ok((out, work))
     }
 
-    /// The Doppler series' ratio bound at s: max over the segments' columns of κ₂(V)·max_i |ρ_i(z_a)| over the
-    /// components the column's leg reaches, the bound of ‖R(z_a)‖₂ (times |δ| the series' ρ, `13_node.md` §3). Work:
-    /// per column its ρ.
-    pub(crate) fn resolvent_bound(&self, legs: &Legs, spectra: &[(Spectrum, Mat)], s: f64, shift: Option<&[f64]>) -> (f64, Work) {
-        let mut most = 0.0_f64;
-        let mut work = Work::default();
-        for src in self.sources.iter().filter(|x| x.lift) {
-            let (sp, _) = &spectra[src.block];
-            let r = &legs.hamiltonian[src.right];
-            for (ci, &a) in src.columns.iter().enumerate() {
-                let dz = shift.map_or(0.0, |d| d[self.kept[a]]);
-                let (rho, w) = sp.rho(C64::real(self.z(a, r, s) + dz));
-                work += w;
-                let v: Vec<C64> = (0..src.right_columns.rows).map(|i| src.right_columns[(i, ci)]).collect();
-                let (wd, w) = sp.eig.left.apply(&v);
-                work += w;
-                let largest = rho.iter().zip(&wd).filter(|(_, x)| **x != C64::ZERO).map(|(z, _)| z.abs()).fold(0.0, f64::max);
-                most = most.max(sp.eig.kappa2 * largest);
-            }
-        }
-        (most, work)
-    }
 
     /// Every segment's fixed matrices and slopes from the spectra at s (`shift` the point's ΔE per state) and, where
     /// `inner` is given (per axis, per block the eigenbasis form W·∂_iΔG_BB·V and per state ∂_iΔE), the point fold's

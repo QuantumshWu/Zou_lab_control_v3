@@ -370,59 +370,6 @@ fn values_of(t: f64, s: &Sums, context: &Context) -> Outputs {
     }
 }
 
-/// `estimate` and, with `leaves`, `estimate_leaves`' leave-outs.
-/// LIMIT-G round 9 research (ZLC_STREAM): every group's sufficient sums at one time, added an observation at a time
-/// in the runs' order -- the trajectories' readings let go as they are added (LIMIT-G §25.2, §40).
-#[derive(Clone, Debug)]
-pub struct GroupSums {
-    per_group: Vec<Sums>,
-    work: f64,
-}
-
-impl GroupSums {
-    pub fn new(groups: usize) -> GroupSums {
-        GroupSums { per_group: vec![Sums::zero(0); groups], work: 0.0 }
-    }
-    /// More groups, empty (a doubling).
-    pub fn grow(&mut self, groups: usize) {
-        while self.per_group.len() < groups {
-            self.per_group.push(Sums::zero(0));
-        }
-    }
-    pub fn add(&mut self, o: &Observation) {
-        assert!(o.group < self.per_group.len(), "an observation's group is among the groups read");
-        let s = &mut self.per_group[o.group];
-        if o.status == Status::Held && s.rows.len() < o.rows.len() {
-            s.rows.resize(o.rows.len(), 0.0);
-        }
-        self.work += s.add(o);
-    }
-    /// The numbers held.
-    pub fn numbers(&self) -> usize {
-        self.per_group.iter().map(|g| 3 + g.rows.len() + g.axes.iter().map(|a| 4 + 2 * a.c.len()).sum::<usize>()).sum()
-    }
-}
-
-/// `estimate_leaves` on the groups' sums (bit-equal to it on the same observations in the same order).
-pub fn estimate_leaves_of(t: f64, sums: &GroupSums, groups: usize, context: &Context) -> (Outputs, Vec<Outputs>, Work) {
-    from_sums(t, &sums.per_group[..groups], sums.work, context, true)
-}
-
-/// `estimate` on the groups' sums.
-pub fn estimate_of(t: f64, sums: &GroupSums, groups: usize, context: &Context) -> (Outputs, Work) {
-    let (o, _, w) = from_sums(t, &sums.per_group[..groups], sums.work, context, false);
-    (o, w)
-}
-
-fn from_sums(t: f64, per_group: &[Sums], added: f64, context: &Context, with_leaves: bool) -> (Outputs, Vec<Outputs>, Work) {
-    let rows = per_group.iter().map(|g| g.rows.len()).max().unwrap_or(0);
-    let per_group: Vec<Sums> = per_group.iter().map(|g| {
-        let mut g = g.clone();
-        g.rows.resize(rows, 0.0);
-        g
-    }).collect();
-    finish(t, per_group, rows, added, context, with_leaves)
-}
 
 fn estimated(t: f64, observations: &[Observation], groups: usize, context: &Context, with_leaves: bool) -> (Outputs, Vec<Outputs>, Work) {
     let rows = observations.iter().find(|o| o.status == Status::Held).map_or(0, |o| o.rows.len());

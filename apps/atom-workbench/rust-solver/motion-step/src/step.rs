@@ -19,7 +19,7 @@ use crate::photon::{channels_at, emit, ChannelLayout};
 use crate::reference::Reference;
 use motion_atom::{Depths, Quadratic, GROUND};
 use motion_core::{Purpose, Stream, Vec3, Work, C64, COMPLEX, ELEMENTARY};
-use motion_model::{Making, Model, Node, NodeRef, Walked};
+use motion_model::{Making, Model, Node, Walked};
 
 /// The scheme's own refusal of a step (spec §9): the step is halved; refused down to the time's round-off, the
 /// trajectory fails.
@@ -294,7 +294,6 @@ impl Step {
     /// fails (the state as it came). On success the state is the step's end, or the lost jump's moment, or unchanged
     /// when unresolved. Work: the parts' counted work.
     pub(crate) fn attempt(&self, ctx: &Context, state: &mut State, brownian: &mut Brownian, stops: &[f64]) -> Result<Stepped, StepError> {
-        settings();
         let saved = state.clone();
         crate::kernel::take_kernel_failure();
         let r = self.attempt_kernel(ctx, state, brownian, stops);
@@ -323,7 +322,8 @@ impl Step {
         // ∫ (relative) ds over the step's pieces, booked as the node deviation is (`deviation`).
         let mut work = w_ref.0;
         let mut kernel_err = 0.0f64;
-        let mid = node_at(model, &rh, &kh, tm, Making { lift: !stops.is_empty(), probes: motion_model::Probing::NONE }).map_err(StepError::Failed)?;
+        // The step's node is the lean one (`Making::lean`); every other node of the process is the full one.
+        let mid = model.node(rh, kh, tm, Making { lift: !stops.is_empty(), probes: motion_model::Probing::NONE, lean: true, kind_terms: false }).map_err(StepError::Failed)?;
         work += mid.work().0;
         let (n, slots) = (mid.dimension(), mid.beats().len());
         let beats: Vec<f64> = mid.beats().iter().map(|b| b.value).collect();
@@ -634,35 +634,4 @@ impl Step {
 fn deviation(node: &Node, tau: f64, kernel_err: f64) -> (f64, f64) {
     let [x_pop, x_t] = node.deviation();
     (0.0_f64.max(x_pop) * tau + kernel_err, 0.0_f64.max(x_t) * tau + kernel_err)
-}
-
-/// The step's node: the model's node made by the lean path (motion-model's `limit_a_counters::SCOPE`, set around this
-/// call alone; every other node of the process -- the model's build, the tables, the reported trap -- the full one).
-fn node_at(model: &Model, r: &Vec3, kappa: &Vec3, t: f64, making: Making) -> Result<NodeRef, String> {
-    struct Scope;
-    impl Drop for Scope {
-        fn drop(&mut self) {
-            motion_model::limit_a_counters::SCOPE.with(|c| c.set(false));
-        }
-    }
-    motion_model::limit_a_counters::SCOPE.with(|c| c.set(true));
-    let _scope = Scope;
-    model.node(*r, *kappa, t, making)
-}
-
-/// The settings of motion-model's node for the step (its lean node), set once a process before the first step.
-fn settings() {
-    static DONE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-    DONE.get_or_init(|| {
-        use motion_model::limit_a_counters as lc;
-        use std::sync::atomic::Ordering::Relaxed;
-        lc::LEAN_NODE.store(true, Relaxed);
-        lc::LEAN_PIECE.store(true, Relaxed);
-        lc::LEAN_F32.store(true, Relaxed);
-        lc::F64_KERNEL.store(false, Relaxed);
-        lc::LEAN_JK.store(true, Relaxed);
-        lc::LEAN_M.store(3, Relaxed);
-        lc::NODE_FAST.store(27, Relaxed);
-        lc::DIRECT_FLAT.store(true, Relaxed);
-    });
 }

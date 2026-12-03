@@ -133,7 +133,6 @@ pub(crate) fn work_per_us<R: std::borrow::Borrow<(Trajectory, Outcome)>>(runs: &
 /// The scout on G (spec §2). Owner: "侦察". Guarantee: 11 pairs at the ladder's first level τ₀ and 2τ₀ with common
 /// random numbers; their step-error readings and walked nodes. Work: the trajectories', counted.
 pub(crate) fn scout(runner: &Runner, model: &Model, ladder: &Ladder, outbox: &mut Outbox) -> Result<(Scouted, Work), String> {
-    let _kt = motion_core::kt::enter(motion_core::kt::SCOUT);
     let rung = ladder.first;
     outbox.stage(Stage::Scout { rung, tau: ladder.rungs[rung] });
     let tau = ladder.rungs[rung];
@@ -150,10 +149,8 @@ pub(crate) fn scout(runner: &Runner, model: &Model, ladder: &Ladder, outbox: &mu
     work += w;
     let companions: Vec<Outcome> = companions.into_iter().map(|(_, o)| o).collect();
     let paired: Vec<(Trajectory, Outcome)> = runs.iter().map(|(t, _)| t.clone()).zip(companions.iter().cloned()).collect();
-    let _ktp = motion_core::kt::enter(motion_core::kt::SCOUT_PAIR);
     let (read, _) = pair(runner.setup.hbar_over_mass, runner.schedule, &candidates, &runs, &paired, None);
     work += read.work;
-    drop(_ktp);
     motion_core::trace::line("scout", || {
         let tau_star = ladder.rungs[first_rung(ladder, tau, &read.reads)];
         let steps = |runs: &[(Trajectory, Outcome)]| runs.iter().map(|(_, o)| o.steps).sum::<u64>();

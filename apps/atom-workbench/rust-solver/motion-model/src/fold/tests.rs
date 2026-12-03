@@ -31,10 +31,6 @@ pub(crate) fn fold_of(name: &str, p: &Retained) -> Rs {
     Rs::of(tweezer, &structure, p).expect("the fold").0
 }
 
-/// H = Ĝ + (i/2)Γ on a slot, n × n.
-fn hamiltonian(node: &Node, slot: usize) -> Vec<C64> {
-    node.generator(slot).iter().zip(&node.decay(slot).data).map(|(g, d)| *g + C64::new(0.0, 0.5) * *d).collect()
-}
 
 /// `Tweezer::of`'s guarantees: the pair part Hermitian at unit amplitude; `still` its ground diagonal; the tweezer
 /// (852 nm, red of both lines) lowers every ground state; the channels on the ground block alone.
@@ -110,59 +106,7 @@ fn fold_field_coordinates() {
     }
 }
 
-/// `Rs::point`'s guarantees on the tweezer and a beam, all-ground P: H on the rest slot Hermitian; P's lift rows the
-/// identity; two folds at one point bit for bit equal; zero deviation; the tweezer's channels there.
-#[test]
-fn fold_point_node_invariants() {
-    let rs = fold_of("tweezer-beam", &ground());
-    let r = [0.1, -0.2, 0.3];
-    let kappa = [1.0, 2.0, -3.0];
-    let (node, work) = rs.point(&r, &kappa, 0.5).expect("the point fold");
-    assert!(work.0 > 0.0);
-    let n = node.dimension();
-    assert_eq!(n, GROUND);
-    let h = hamiltonian(&node, 0);
-    let scale = h.iter().map(|z| z.abs()).fold(0.0, f64::max);
-    for a in 0..n {
-        for b in 0..n {
-            assert!((h[a * n + b] - h[b * n + a].conj()).abs() <= 1e3 * UNIT_ROUNDOFF * scale, "H₀ not Hermitian at ({a}, {b})");
-        }
-    }
-    for a in 0..n {
-        assert_eq!(node.lift()[(a, a)], C64::ONE);
-    }
-    assert_eq!(node.deviation(), crate::node::Deviation::default());
-    let (again, _) = rs.point(&r, &kappa, 0.5).unwrap();
-    assert_eq!(again.generator(0), node.generator(0));
-    assert_eq!(again.channels(), node.channels());
-    assert!(!node.channels().is_empty(), "the tweezer scatters");
-}
 
-/// The node's gradient is the derivative of H: ∂_i H against the central difference of the point folds' H at r ± h
-/// (the generator's own gradient, the coefficients' and the s-derivative segments together).
-#[test]
-fn fold_point_gradient_is_the_derivative() {
-    let rs = fold_of("tweezer-beam", &ground());
-    let r = [0.3, 0.2, -0.4];
-    let kappa = [0.0; 3];
-    let (node, _) = rs.point(&r, &kappa, 0.0).unwrap();
-    let n = node.dimension();
-    let h = 1e-4;
-    for i in 0..3 {
-        let mut plus = r;
-        let mut minus = r;
-        plus[i] += h;
-        minus[i] -= h;
-        let hp = hamiltonian(&rs.point(&plus, &kappa, 0.0).unwrap().0, 0);
-        let hm = hamiltonian(&rs.point(&minus, &kappa, 0.0).unwrap().0, 0);
-        let g = node.gradient(i, 0);
-        let scale = g.iter().map(|z| z.abs()).fold(0.0, f64::max).max(1e-30);
-        for k in 0..n * n {
-            let fd = (hp[k] - hm[k]) * (0.5 / h);
-            assert!((fd - g[k]).abs() <= 1e-5 * scale, "axis {i} element {k}: {fd:?} vs {:?}", g[k]);
-        }
-    }
-}
 
 /// The Doppler series: a moving atom's point fold differs from the one at rest and the series converges.
 #[test]
@@ -174,121 +118,7 @@ fn fold_point_doppler_series() {
     assert_ne!(rest.generator(0), moving.generator(0));
 }
 
-/// `Rs::point` is the formula: at the focus and at rest, on the travelling beam's F = 2 ground block, the rest slot's
-/// H equals H0 + T (the tweezer's unit pair) + the frame + ½(A + A†), A = X†·(E_a + f − G₀_QQ)⁻¹·X with G₀ = the
-/// excited levels with the tweezer pair and −(i/2)Γ, every outside form at the focus; and its decay is Σ L†L with
-/// L = W(ω)·Λ·R·X.
-#[test]
-fn fold_point_matches_the_second_order_formula() {
-    let (scene, atom, tweezer, frame) = setup("travelling");
-    let p = ground();
-    let (structure, _) = Structure::of(&tweezer, &frame, &p).unwrap();
-    let (rs, _) = Rs::of(tweezer.clone(), &structure, &p).unwrap();
-    let (node, _) = rs.point(&[0.0; 3], &[0.0; 3], 0.0).unwrap();
-    let n = GROUND;
-    let probe = scene.couplings().iter().find(|c| !c.counter && c.beam != scene.light().trap_beam).unwrap();
-    let f = scene.frequency(&probe.frequency);
-    // At rest the bond still carries the recoil shift, w = ħ|k|²/2m (`12_structure_fold.md` §5.2).
-    let recoil = scene.doppler(&probe.frequency, &[0.0; 3]);
-    let x = &probe.matrix;
-    // G₀ on the excited states (Q): H0 + T − (i/2)(Γ + Γ_tw), as the plan's affine generator at s = 1 (outside forms
-    // at the focus are in H0 already: bare + O(0) = H0).
-    let q: Vec<usize> = (GROUND..STATES).collect();
-    let g0 = from_fn(q.len(), q.len(), |i, j| {
-        let (a, b) = (q[i], q[j]);
-        let h0 = if a == b { C64::real(atom.energies[a]) } else { C64::ZERO };
-        h0 + tweezer.unit.pair[(a, b)] - C64::new(0.0, 0.5) * (tweezer.unit.decay[(a, b)] + tweezer.channel_decay[(a, b)])
-    });
-    let f2: Vec<usize> = (0..GROUND).filter(|&g| atom.states[g].f == 2).collect();
-    let h = hamiltonian(&node, 0);
-    let mut a_mat = vec![C64::ZERO; n * n];
-    for &col in &f2 {
-        // z = E_a + f with E_a the column's static energy at the focus (H0 + T on the diagonal).
-        let z = atom.energies[col] + tweezer.unit.pair[(col, col)].re + f - recoil;
-        let m = from_fn(q.len(), q.len(), |i, j| (if i == j { C64::real(z) } else { C64::ZERO }) - g0[(i, j)]);
-        let (lu, _) = motion_core::Lu::factor(&m).unwrap();
-        let v = from_fn(q.len(), 1, |i, _| x[(q[i], col)]);
-        let (amp, _) = lu.solve(&v);
-        for &row in &f2 {
-            let s: C64 = (0..q.len()).fold(C64::ZERO, |s, i| s + x[(q[i], row)].conj() * amp[(i, 0)]);
-            a_mat[row * n + col] = s;
-        }
-    }
-    // P's hyperfine sideband: the tweezer pair's F = 2 ← F = 1 elements are fast (one φ) and fold through F = 1's
-    // block, (z_a − G₀_F1)⁻¹ with z_a = E_a + T_aa (a static component, f = 0).
-    // (Only where the frame puts F = 1 in a fast part of its own; otherwise its elements are direct terms.)
-    let f1: Vec<usize> = (0..GROUND).filter(|&g| atom.states[g].f == 1 && frame.state_fast[g] != frame.state_fast[f2[0]]).collect();
-    let t = &tweezer.unit.pair;
-    for &col in &f2 {
-        let z = atom.energies[col] + t[(col, col)].re;
-        let m = from_fn(f1.len(), f1.len(), |i, j| {
-            let (a, b) = (f1[i], f1[j]);
-            let g = if a == b { C64::real(atom.energies[a]) } else { C64::ZERO } + t[(a, b)] - C64::new(0.0, 0.5) * tweezer.channel_decay[(a, b)];
-            (if i == j { C64::real(z) } else { C64::ZERO }) - g
-        });
-        let (lu, _) = motion_core::Lu::factor(&m).unwrap();
-        let v = from_fn(f1.len(), 1, |i, _| t[(f1[i], col)]);
-        let (amp, _) = lu.solve(&v);
-        for &row in &f2 {
-            let s: C64 = (0..f1.len()).fold(C64::ZERO, |s, i| s + t[(row, f1[i])] * amp[(i, 0)]);
-            a_mat[row * n + col] += s;
-        }
-    }
-    let largest = f2.iter().map(|&a| a_mat[a * n + a].abs()).fold(0.0, f64::max);
-    assert!(largest > 1e-5, "the probe shifts F = 2: {largest}");
-    for &b in &f2 {
-        for &a in &f2 {
-            let pair = (a_mat[b * n + a] + a_mat[a * n + b].conj()) * 0.5;
-            let direct = if a == b { C64::real(atom.energies[a] + rs.plan.frame_diagonal[a]) } else { C64::ZERO } + tweezer.unit.pair[(b, a)];
-            let residual = h[b * n + a] - direct - pair;
-            assert!(residual.abs() <= 1e-8 * largest + 256.0 * UNIT_ROUNDOFF * direct.abs(), "({b}, {a}): {:?} vs {:?} + {pair:?}", h[b * n + a], direct);
-        }
-    }
-}
 
-/// The point fold's gradient holds the folded blocks' own position dependence beyond s (R·(∇ΔG − ∇ΔE)·R): on a
-/// standing wave whose outside form differs from state to state, ∂_i H against the central difference at r ± h,
-/// Richardson-extrapolated (h and h/2), at a point between the wave's nodes.
-#[test]
-fn fold_point_gradient_holds_the_outside_forms_change() {
-    let mut request = testing::scene("standing-1d");
-    let probe = request.beams.iter().position(|b| b.id != request.beams[request.trap_beam].id).unwrap();
-    let index = request.beams[probe].frequency_index.clone();
-    let form = request.outside_forms.iter_mut().find(|o| o.frequency_index == index).expect("the probe's form");
-    // A state-dependent |E_{-1}|², |E_0|², |E_{+1}|² form: the excited states shift apart from the ground ones.
-    for q in 0..3 {
-        for s in 0..STATES {
-            form.matrices[q][(s, s)] = C64::real(1e-4 * (1.0 + s as f64));
-        }
-    }
-    let (_, _, tweezer, frame) = setup_request(request);
-    let p = ground();
-    let (structure, _) = Structure::of(&tweezer, &frame, &p).unwrap();
-    let (rs, _) = Rs::of(tweezer, &structure, &p).unwrap();
-    let r = [0.07, -0.05, 0.11];
-    let kappa = [0.0; 3];
-    let (node, _) = rs.point(&r, &kappa, 0.0).unwrap();
-    let n = node.dimension();
-    let difference = |i: usize, h: f64| -> Vec<C64> {
-        let mut plus = r;
-        let mut minus = r;
-        plus[i] += h;
-        minus[i] -= h;
-        let hp = hamiltonian(&rs.point(&plus, &kappa, 0.0).unwrap().0, 0);
-        let hm = hamiltonian(&rs.point(&minus, &kappa, 0.0).unwrap().0, 0);
-        hp.iter().zip(&hm).map(|(a, b)| (*a - *b) * (0.5 / h)).collect()
-    };
-    let h = 2e-3;
-    for i in 0..3 {
-        let (d1, d2) = (difference(i, h), difference(i, 0.5 * h));
-        let g = node.gradient(i, 0);
-        let scale = g.iter().map(|z| z.abs()).fold(0.0, f64::max).max(1e-30);
-        for k in 0..n * n {
-            let fd = (d2[k] * 4.0 - d1[k]) * (1.0 / 3.0);
-            assert!((fd - g[k]).abs() <= 1e-8 * scale + 1e-9, "axis {i} element {k}: {fd:?} vs {:?}", g[k]);
-        }
-    }
-}
 
 /// The app's own reference scene R1_TWEEZER (the default tweezer alone, `motion/refs/scenes`): `Tweezer::still` is
 /// finite, negative (a red tweezer lowers every ground state) and of the size of the two-level light shift
@@ -320,37 +150,6 @@ fn fold_tweezer_still_on_r1_tweezer() {
     }
 }
 
-/// `Tabled::scales`' largest moduli hold the direct terms (`13_node.md` §3): on the explicit candidate of the
-/// ground states and the D2 F′ = 3 cluster, in travelling, standing-1d and tweezer-beam, the generator class's largest
-/// is at least every direct term's modulus at the point, s₂′ = numerator/largest at most one (measured on travelling:
-/// largest 2.74e4, numerator 1.25, s₂′ 4.6e-5; without the direct terms the largest was the table terms' 3e-4 alone),
-/// and the tables are bought.
-#[test]
-fn fold_scales_hold_the_direct_terms() {
-    for name in ["travelling", "standing-1d", "tweezer-beam"] {
-        let (scene, atom, tweezer, frame) = setup(name);
-        let cluster = atom.clusters.iter().find(|c| c.line == motion_atom::Manifold::D2 && c.states.iter().any(|&s| atom.states[s].f == 3)).expect("F′ = 3").clone();
-        let mut states: Vec<usize> = (0..GROUND).chain(cluster.states.iter().copied()).collect();
-        states.sort_unstable();
-        let p = Retained { states };
-        let (structure, _) = Structure::of(&tweezer, &frame, &p).unwrap();
-        let (rs, _) = Rs::of(tweezer.clone(), &structure, &p).unwrap();
-        let (point, _) = Point::of(&scene, &rs.legs, &[0.0; 3], &[0.0; 3], 0.0).unwrap();
-        let (fixed, _) = rs.plan.fixed_at(&rs.legs, point.s, 1).unwrap();
-        let (scales, _) = rs.class_scales(&point, &fixed);
-        let mut direct = 0.0_f64;
-        for d in rs.plan.direct.iter().filter(|d| !d.channel && d.slot.is_some()) {
-            let leg = &rs.legs.hamiltonian[d.leg];
-            let (c, _) = point.coef(leg.coef, 0);
-            direct = direct.max((c * leg.matrix[(rs.plan.kept[d.row], rs.plan.kept[d.column])]).abs());
-        }
-        let generator = scales.iter().find(|c| c.class == crate::tables::ElementClass::Generator).expect("the generator class");
-        let s2 = crate::tables::s2(generator);
-        eprintln!("MEASURED {name}: direct {direct:.3e} largest {:.3e} numerator {:.3e} s2' {s2:.3e}", generator.largest, generator.numerator);
-        assert!(generator.largest >= direct, "{name}: {} < {direct}", generator.largest);
-        assert!(s2 <= 1.0, "{name}: s2' = {s2}");
-    }
-}
 
 /// PGC3D's all-ground plan (spec 12 §5.6–§5.8): elements per order, segments, families and ranks, against the spec's
 /// 1198 elements and 28 segments. Ignored: it prints, a measurement.
@@ -406,7 +205,7 @@ fn fold_point_pgc3d_time() {
     let mut node = crate::node::flat::Node::template(&layout);
     let mut buf = crate::fold::FoldScratch::default();
     let (r, kappa) = ([0.05, 0.01, -0.02], [1.0, -1.0, 0.5]);
-    let making = crate::node::flat::Making { lift: false, probes: crate::node::Probing::NONE };
+    let making = crate::node::flat::Making { lift: false, probes: crate::node::Probing::NONE, ..Default::default() };
     let work = crate::fold::point_into(&plan, None, &scene, r, kappa, 0.0, making, None, &mut buf, &mut node).unwrap();
     let reps = 200;
     let t = std::time::Instant::now();
