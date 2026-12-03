@@ -1,7 +1,7 @@
 // Visual invariants every fluent page keeps, checked headless (a classic script: a test page loads it with
 // <script src>, a CDP test evaluates its text; both then call window.visualInvariants).
 //
-//   check(root?, options?) -> string[]   every failure of rules (i), (ii), (iv) and (v) under `root` (default document)
+//   check(root?, options?) -> string[]   every failure of rules (i), (ii), (iv)-(vii) under `root` (default document)
 //   textPlace(node)          -> place    where a text box's or a field's text stands: {capCentre, left, right, align}
 //   samePlace(a, b, name)    -> string[] rule (iii): one text shown, then typed into, stands in one place
 //
@@ -21,12 +21,35 @@
 //        box's middle within half a px of the middle of that container's content box.
 //  (v)   texts side by side on one line (the same size, their lines overlapping, at most three em apart) share a
 //        baseline within half a px: a label and the value in its field, a name and the words after it.
+//  (vi)  nothing stands outside the content box of the box holding it -- a popup, a dialog, a form, a card, a table
+//        cell: every visible element inside the nearest of them lies within its padding (half a px), unless a scroll
+//        area between them holds it (a table's rows below its fold).
+//  (vii) nothing scrolls but the areas that are scroll areas: an element whose content is wider than its box and
+//        that shows a scroll bar for it (overflow auto or scroll) fails unless it is a declared sideways scroll area
+//        (SCROLL_X), and one taller than its box unless a declared scroll area (SCROLL_Y).  A box that cuts its
+//        content (overflow hidden, an ellipsis) is not a scroll bar.
+//
+// A page opens each of its popups and dialogs and checks again: they are their own layer for (i), and (vi), (vii)
+// look inside them as anywhere.
 (() => {
   const TOLERANCE = 0.5;
   const CONTROL_TEXT = "button, select, input:not([type=checkbox]):not([type=radio]):not([type=range]):not([type=color]):not([type=file]), "
     + ".row-label, .field-label, .readout, .heading, .status-text, .section-title, .identity, .table-cell";
   const CENTRING = ".table-cell, .strip, .strip-trailing, .list-row, .row, .field-control, .title-row";
   const LAYER = "dialog, [popover], .popup, .popover, .menu, .drop, .tooltip";
+  /** The boxes that hold content within their padding (rule (vi)). */
+  const HOLDERS = ".popup, dialog, .form, .card, .table-cell";
+  /** What hangs into its holder's padding by design (rule (vi)): a name edited where it stands -- its frame, seen only
+   * under the pointer or while typed into, reaches out by the field's inset so its words stand on the content edge
+   * like the words above and below them (atom-workbench inline-name). */
+  const OVERHANG = ".inline-name, .inline-name-text, .inline-name-edit";
+  /** The declared scroll areas (rule (vii)): lists, tables, canvases, logs and the panels that are pages of rows. */
+  const SCROLL_Y = [".table-view", ".lanes", ".addr-issues", ".menu", ".check-menu", ".drop", ".tree-popup", ".dialog-text", ".flow-graph",
+    ".config-column", ".settings-body", ".logic-editor-body", ".log-text", ".dt-viewport", ".gallery-page", ".point-list", ".pulse-scan",
+    ".pulse-config", ".pulse-timeline", ".pulse-table-body", ".pulse-preview-surface", ".slm-plot-scroll", ".device-control",
+    ".scene-panel", ".scene-list", ".inspector-panel", ".inspector-body", ".tab-page", ".details-card", ".monitor-tree"].join(", ");
+  const SCROLL_X = [".table-view", ".lanes", ".flow-graph", ".log-text", ".dt-viewport", ".pulse-timeline", ".pulse-table-body",
+    ".pulse-preview-surface", ".slm-plot-scroll", ".point-review-plot"].join(", ");
   const metrics = new Map();
   const context = document.createElement("canvas").getContext("2d");
 
@@ -252,9 +275,49 @@
     return failures;
   }
 
-  /** Rules (i), (ii), (iv) and (v) under `root`; `ignore` drops failures whose words match it (each a reason given). */
+  /** Rule (vi): each visible element within the content box of the holder it stands in. */
+  function contained(root) {
+    const failures = [];
+    for (const node of root.querySelectorAll?.("*") ?? []) {
+      if (node.closest("script, style, svg *, option") || node.matches(OVERHANG) || !shown(node)) continue;
+      const holder = node.parentElement?.closest(HOLDERS);
+      if (!holder || !(root === document || root.contains(holder))) continue;
+      // Rows below a scroll area's fold, and what a scroll area holds, are its to show.
+      let scrolled = false;
+      for (let at = node.parentElement; at && at !== holder.parentElement; at = at.parentElement) {
+        const style = getComputedStyle(at);
+        if (at.matches(SCROLL_Y) || at.matches(SCROLL_X) || ["auto", "scroll"].includes(style.overflowX) || ["auto", "scroll"].includes(style.overflowY)) { if (at !== holder || at.matches(`${SCROLL_Y}, ${SCROLL_X}`)) { scrolled = true; break; } }
+      }
+      if (scrolled) continue;
+      const box = node.getBoundingClientRect(), frame = holder.getBoundingClientRect(), style = getComputedStyle(holder);
+      const px = name => parseFloat(style[name]) || 0;
+      const inner = { left: frame.left + px("borderLeftWidth") + px("paddingLeft"), right: frame.right - px("borderRightWidth") - px("paddingRight"),
+        top: frame.top + px("borderTopWidth") + px("paddingTop"), bottom: frame.bottom - px("borderBottomWidth") - px("paddingBottom") };
+      const out = [["left", inner.left - box.left], ["right", box.right - inner.right], ["top", inner.top - box.top], ["bottom", box.bottom - inner.bottom]]
+        .filter(([, by]) => by > TOLERANCE);
+      if (out.length) failures.push(`(vi) ${describe(node)} stands out of ${describe(holder)}'s content box: ${out.map(([side, by]) => `${side} ${by.toFixed(1)} px`).join(", ")}`);
+    }
+    return failures;
+  }
+
+  /** Rule (vii): no scroll bar but a declared scroll area's. */
+  function scrolls(root) {
+    const failures = [];
+    for (const node of [...(root === document ? [document.documentElement] : []), ...(root.querySelectorAll?.("*") ?? [])]) {
+      if (!shown(node)) continue;
+      const style = getComputedStyle(node);
+      const bar = value => value === "auto" || value === "scroll";
+      if (bar(style.overflowX) && node.scrollWidth > node.clientWidth + TOLERANCE && !node.matches(SCROLL_X))
+        failures.push(`(vii) ${describe(node)} scrolls sideways: ${node.scrollWidth} px of content in ${node.clientWidth}`);
+      if (bar(style.overflowY) && node.scrollHeight > node.clientHeight + TOLERANCE && !node.matches(SCROLL_Y))
+        failures.push(`(vii) ${describe(node)} scrolls up and down: ${node.scrollHeight} px of content in ${node.clientHeight}`);
+    }
+    return failures;
+  }
+
+  /** Rules (i), (ii), (iv), (v), (vi) and (vii) under `root`; `ignore` drops failures whose words match it (each a reason given). */
   function check(root = document, options = {}) {
-    const failures = [...overlaps(root), ...centred(root), ...seated(root), ...baselines(root)];
+    const failures = [...overlaps(root), ...centred(root), ...seated(root), ...baselines(root), ...contained(root), ...scrolls(root)];
     return options.ignore ? failures.filter(failure => !options.ignore.some(pattern => pattern.test(failure))) : failures;
   }
 

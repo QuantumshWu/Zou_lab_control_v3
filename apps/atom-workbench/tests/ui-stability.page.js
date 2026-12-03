@@ -126,4 +126,15 @@ for (const words of ['能级与跃迁', '布居演化', '方向与偏振', '详�
   document.querySelectorAll('details').forEach(node => { node.open = true; }); await frames();
   failures.push(...window.visualInvariants.check().map(failure => `${words}: ${failure}`));
 }
+// Its menus and popups opened in turn (示例…), looked at with the page: nothing outside its padding, no scroll bar
+// that is not a scroll area's.
+for (const words of ['示例…']) {
+  checks.push(`${words} looks right`);
+  const opener = [...document.querySelectorAll('button')].find(node => node.textContent.trim() === words);
+  if (!opener) { failures.push(`no ${words}`); continue; }
+  opener.click(); await frames();
+  if (!document.querySelector(':popover-open, dialog[open]')) failures.push(`${words} did not open`);
+  failures.push(...window.visualInvariants.check().map(failure => `${words}: ${failure}`));
+  document.querySelectorAll(':popover-open').forEach(node => node.hidePopover()); await frames();
+}
 return { passed: failures.length === 0, checks, failures };

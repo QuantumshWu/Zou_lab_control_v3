@@ -345,7 +345,7 @@ try {
    same(before,boxes(steady()),'the Tones page\'s longer numbers');
    t.show('Program');t.notify(state());await frame();
  });
- await check('what looks right is checked: no texts overlap, a control\'s text and a cell\'s editor are centred, a cell typed into keeps its text in place (visual_invariants.js), on every page',async()=>{
+ await check('what looks right is checked: no texts overlap, a control\'s text and a cell\'s editor are centred, a cell typed into keeps its text in place, nothing outside its padding or scrolling where it should not (visual_invariants.js), on every page and in every popup',async()=>{
    const V=window.visualInvariants,failures=[];
    const look=async(what)=>{await frame();await frame();failures.push(...V.check(t.view.root).map(f=>`${what}: ${f}`))};
    t.notify(state());t.show('Program');await look('Program');
@@ -366,6 +366,21 @@ try {
    for(const column of ['label','frequency','idle','phase'])await typed(t.rows()[7].querySelector(`[data-column="${column}"]`),`Tones ${column}`);
    t.show('Shapes');await look('Shapes');
    await typed(t.rows()[0].querySelector('[data-column="sample"]'),'Shapes length per point');
+   // Every popup, menu and dialog opened in turn, the whole page looked at with it: nothing outside its padding, no
+   // scroll bar it does not declare (rules (vi), (vii)), its words centred and apart.
+   const shut=async()=>{document.querySelectorAll(':popover-open').forEach(node=>node.hidePopover());document.querySelectorAll('dialog[open]').forEach(node=>node.close());await frame()};
+   const opened=async(what,open)=>{await shut();await open();await frame();await frame();
+     if(!document.querySelector(':popover-open, dialog[open]'))failures.push(`${what}: did not open`);
+     failures.push(...V.check(document).map(f=>`${what}: ${f}`));await shut()};
+   await opened('Import shape…',()=>t.button('Import shape…').click());
+   await opened('Rename…',()=>t.button('Rename…').click());
+   t.show('Program');await frame();
+   await opened('File… menu',()=>t.button('File…').click());
+   await opened('Import vendor CSV…',async()=>{t.button('File…').click();await frame();t.button('Import vendor CSV…',document.querySelector('.menu:popover-open')).click()});
+   await opened('Card',()=>t.$('.header > button:last-child').click());
+   await opened('a gate\'s tones',()=>t.rows()[1].querySelector('.check-combo').click());
+   t.show('Tones');await frame();
+   await opened('Fill frequencies…',()=>t.button('Fill frequencies…').click());
    t.show('Program');await frame();
    equal(failures,[],'visual invariants');
  });
