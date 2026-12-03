@@ -3,6 +3,7 @@
 <title>Device Manager discovered list tests</title>
 <link rel="stylesheet" href="../style.css">
 <script src="../dist/scale.js"></script>
+<script src="visual_invariants.js"></script>
 <style>body { height: 100vh; } #result { position: fixed; left: 0; bottom: 0; margin: 0; opacity: 0; pointer-events: none; }</style>
 <pre id="result">pending</pre>
 <script type="module">
@@ -75,6 +76,11 @@ try {
       const [title,detail]=[row.querySelector('.list-title'),row.querySelector('.list-detail')];
       assert(textTop(detail)>textTop(title),`${title.textContent}: its type not under its name`);
     }
+  });
+  await check('what looks right is checked: no texts overlap, every control\'s text centred, every control centred in its row (visual_invariants.js)',async()=>{
+    await frame();await frame();
+    const failures=window.visualInvariants.check(view.root);
+    assert(!failures.length,failures.join(' | '));
   });
   document.getElementById('result').textContent=JSON.stringify({passed:true,count:results.length,results});
 } catch(error) {

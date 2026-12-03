@@ -3,6 +3,7 @@
 <title>Addressing Editor tests</title>
 <link rel="stylesheet" href="../style.css">
 <script src="../dist/scale.js"></script>
+<script src="visual_invariants.js"></script>
 <style>body { height: 100vh; } #result { position: fixed; left: 0; bottom: 0; margin: 0; opacity: 0; pointer-events: none; }</style>
 <pre id="result">pending</pre>
 <script type="module">
@@ -301,6 +302,30 @@ try {
    same(before,boxes(steady()),'the Tones page\'s longer numbers');
    t.show('Program');t.notify(state());await frame();
  });
+ await check('what looks right is checked: no texts overlap, a control\'s text and a cell\'s editor are centred, a cell typed into keeps its text in place (visual_invariants.js), on every page',async()=>{
+   const V=window.visualInvariants,failures=[];
+   const look=async(what)=>{await frame();await frame();failures.push(...V.check(t.view.root).map(f=>`${what}: ${f}`))};
+   t.notify(state());t.show('Program');await look('Program');
+   // Each typed column of a row, typed into: its editor centred, its text where it stood.
+   const typed=async(cell,what)=>{
+     const before=V.textPlace(cell);cell.dispatchEvent(new MouseEvent('dblclick',{bubbles:true}));await frame();
+     const input=cell.querySelector('input');if(!input){failures.push(`${what}: no editor`);return}
+     failures.push(...V.samePlace(before,V.textPlace(input),what));await look(`${what} typed into`);
+     input.blur();await frame();
+   };
+   for(const column of ['scale','phase','gap'])await typed(t.rows()[1].querySelector(`[data-column="${column}"]`),`Program ${column}`);
+   // Lanes whose names are short: the axis's title still clears the first tick's time.
+   const unnamed=output(0,program);unnamed.tones=unnamed.tones.map(item=>({...item,label:''}));
+   t.notify(state({awgs:[unnamed,bad()]}));await look('Program, tones without labels');
+   t.notify(state());t.$$('.header .segmented button')[1].click();await look('Program of AWG1 (issues)');
+   t.$$('.header .segmented button')[0].click();
+   t.show('Tones');await look('Tones');
+   for(const column of ['label','frequency','idle','phase'])await typed(t.rows()[7].querySelector(`[data-column="${column}"]`),`Tones ${column}`);
+   t.show('Shapes');await look('Shapes');
+   await typed(t.rows()[0].querySelector('[data-column="sample"]'),'Shapes length per point');
+   t.show('Program');await frame();
+   equal(failures,[],'visual invariants');
+ });
  await check('a card not open: its commands held, the strip says the editor\'s error',async()=>{
    t.notify(state({open:false,error:'Card 0x170000 not found: found 0x180000'}));await frame();
    for(const words of ['Write to card','Trigger once','Trigger both','All off','Revert','Add gate','File…'])assert(t.button(words).disabled,`${words} enabled`);
@@ -314,7 +339,9 @@ try {
 const shown=query.get('tab');
 if(shown){
   document.querySelectorAll('.popup:popover-open, .check-menu:popover-open').forEach(node=>node.hidePopover());
-  t.notify(state());
+  // ?labels=0: AWG0's tones without labels (its lanes' names short).
+  const awg0=output(0,program);if(query.get('labels')==='0')awg0.tones=awg0.tones.map(item=>({...item,label:''}));
+  t.notify(state({awgs:[awg0,bad()]}));
   if(query.get('awg')==='1')t.$$('.header .segmented button')[1].click();
   t.show(shown[0].toUpperCase()+shown.slice(1));
   if(shown==='program'&&query.get('awg')!=='1')t.pick(t.rows()[3]);

@@ -118,4 +118,12 @@ await check('a power with more digits', [...FRAME, ...INSPECTOR], async () => {
 });
 // Another object picked in the scene: the frame stands still (the inspector's content is the new object's).
 await check('another object picked', FRAME, async () => click(document.querySelectorAll('.scene-object .object-select')[1]));
+// What looks right (desktop/ui/tests/visual_invariants.js, loaded before this page's checks): on every page, its
+// disclosures open, no texts overlap, every control's text and every editor centred, words side by side on one baseline.
+for (const words of ['能级与跃迁', '布居演化', '方向与偏振', '详情']) {
+  checks.push(`the ${words} page looks right`);
+  show(words); await frames();
+  document.querySelectorAll('details').forEach(node => { node.open = true; }); await frames();
+  failures.push(...window.visualInvariants.check().map(failure => `${words}: ${failure}`));
+}
 return { passed: failures.length === 0, checks, failures };

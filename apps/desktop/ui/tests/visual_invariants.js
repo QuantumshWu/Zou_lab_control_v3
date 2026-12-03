@@ -1,0 +1,267 @@
+// Visual invariants every fluent page keeps, checked headless (a classic script: a test page loads it with
+// <script src>, a CDP test evaluates its text; both then call window.visualInvariants).
+//
+//   check(root?, options?) -> string[]   every failure of rules (i), (ii), (iv) and (v) under `root` (default document)
+//   textPlace(node)          -> place    where a text box's or a field's text stands: {capCentre, left, right, align}
+//   samePlace(a, b, name)    -> string[] rule (iii): one text shown, then typed into, stands in one place
+//
+// The rules, in CSS px, at the page's own fonts and tokens:
+//  (i)   no two visible texts overlap: each text's box (its em box on its line, cut to what clips it) meets no
+//        other's by more than half a px either way -- the texts a canvas draws (canvas.textBoxes(), e.g. LaneView's
+//        axis) count too.  Texts in different layers (a popup, a dialog, a menu over the page) are not compared.
+//  (ii)  a control's text is centred: the middle of its capitals within half a px of the middle of the control's
+//        border box (fluent's rule: the bottom padding --cap-lift puts the capitals, not the line box, on the
+//        middle; scale.ts rounds the baseline to a whole Qt px, so half a px is the most it may be off).  Controls:
+//        button, select, a text-like input, and the one-line text boxes that claim the rule (.row-label,
+//        .field-label, .readout, .heading, .status-text, .section-title, .identity, .table-cell).  A check box
+//        (.check) keeps Qt's CE_CheckBox rule, its words' line box on the middle (fluent.css), and is held to that.
+//  (iii) a cell's text typed into stands where it stood: its capitals' middle and its aligned edge (right for a
+//        number, left for words) within half a px.
+//  (iv)  a control in a container that centres it (a table cell, a strip, a list row, a form row) has its border
+//        box's middle within half a px of the middle of that container's content box.
+//  (v)   texts side by side on one line (the same size, their lines overlapping, at most three em apart) share a
+//        baseline within half a px: a label and the value in its field, a name and the words after it.
+(() => {
+  const TOLERANCE = 0.5;
+  const CONTROL_TEXT = "button, select, input:not([type=checkbox]):not([type=radio]):not([type=range]):not([type=color]):not([type=file]), "
+    + ".row-label, .field-label, .readout, .heading, .status-text, .section-title, .identity, .table-cell";
+  const CENTRING = ".table-cell, .strip, .strip-trailing, .list-row, .row, .field-control, .title-row";
+  const LAYER = "dialog, [popover], .popup, .popover, .menu, .drop, .tooltip";
+  const metrics = new Map();
+  const context = document.createElement("canvas").getContext("2d");
+
+  /** The font of an element's computed style, as a canvas reads it. */
+  const fontOf = style => `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+  /** Blink's line metrics for a font: whole-px ascent and descent, the capitals' height. */
+  function fontMetrics(style) {
+    const font = fontOf(style);
+    if (!metrics.has(font)) {
+      context.font = font;
+      const H = context.measureText("H");
+      metrics.set(font, { ascent: Math.round(H.fontBoundingBoxAscent), descent: Math.round(H.fontBoundingBoxDescent), cap: H.actualBoundingBoxAscent, size: parseFloat(style.fontSize) });
+    }
+    return metrics.get(font);
+  }
+  const width = (style, text) => { context.font = fontOf(style); return context.measureText(text).width; };
+  /** The page's --control in px (a probe a control high). */
+  let control = 0;
+  function controlHeight() {
+    if (!control) {
+      const probe = document.createElement("div");
+      probe.style.cssText = "position:absolute;visibility:hidden;height:var(--control)";
+      document.body.append(probe);
+      control = probe.getBoundingClientRect().height;
+      probe.remove();
+    }
+    return control;
+  }
+
+  /** Whether a node is drawn: in the layout, not hidden, not see-through (nor in a closed disclosure's body). */
+  function shown(node) {
+    if (!node.checkVisibility({ opacityProperty: true, visibilityProperty: true, contentVisibilityAuto: true })) return false;
+    for (let at = node; at && at.nodeType === 1; at = at.parentElement) {
+      const style = getComputedStyle(at);
+      if (style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse" || Number(style.opacity) === 0) return false;
+      if (at.hidden || at.inert) return false;
+    }
+    const box = node.getBoundingClientRect();
+    return box.width > 0 && box.height > 0;
+  }
+
+  /** The rectangle a node is seen through: the viewport cut by every ancestor that clips its overflow. */
+  function clipOf(node) {
+    let clip = { left: 0, top: 0, right: innerWidth, bottom: innerHeight };
+    for (let at = node.parentElement; at; at = at.parentElement) {
+      const style = getComputedStyle(at);
+      if (style.overflowX !== "visible" || style.overflowY !== "visible" || style.contain.includes("paint")) {
+        const box = at.getBoundingClientRect();
+        const left = box.left + at.clientLeft, top = box.top + at.clientTop;
+        clip = { left: Math.max(clip.left, left), top: Math.max(clip.top, top), right: Math.min(clip.right, left + at.clientWidth), bottom: Math.min(clip.bottom, top + at.clientHeight) };
+      }
+    }
+    return clip;
+  }
+  const cut = (box, clip) => ({ left: Math.max(box.left, clip.left), top: Math.max(box.top, clip.top), right: Math.min(box.right, clip.right), bottom: Math.min(box.bottom, clip.bottom) });
+  const area = box => box.right - box.left > TOLERANCE && box.bottom - box.top > TOLERANCE;
+
+  /** Words for a node in a failure. */
+  function describe(node) {
+    if (!node) return "?";
+    const element = node.nodeType === 1 ? node : node.parentElement;
+    const id = element.id ? `#${element.id}` : "", classes = [...element.classList].slice(0, 3).map(name => `.${name}`).join("");
+    const text = (node.nodeType === 1 && "value" in node && node.value !== undefined && node.tagName !== "BUTTON" ? node.value : node.textContent ?? "").trim().replace(/\s+/g, " ").slice(0, 32);
+    return `${element.tagName.toLowerCase()}${id}${classes} "${text}"`;
+  }
+  const layerOf = node => (node.nodeType === 1 ? node : node.parentElement).closest(LAYER);
+
+  /** The text of a field (input, select): its value laid out as Blink lays a field's one line -- centred in the
+   * content box, set to its text-align. */
+  function fieldText(field) {
+    const style = getComputedStyle(field), box = field.getBoundingClientRect(), m = fontMetrics(style);
+    const text = field.tagName === "SELECT" ? field.selectedOptions[0]?.textContent ?? "" : field.value || field.placeholder || "";
+    const px = name => parseFloat(style[name]) || 0;
+    const content = { left: box.left + px("borderLeftWidth") + px("paddingLeft"), right: box.right - px("borderRightWidth") - px("paddingRight"),
+      top: box.top + px("borderTopWidth") + px("paddingTop"), bottom: box.bottom - px("borderBottomWidth") - px("paddingBottom") };
+    const line = m.ascent + m.descent, wide = Math.min(width(style, text), content.right - content.left);
+    const top = content.top + (content.bottom - content.top - line) / 2;
+    const align = style.textAlign === "right" || style.textAlign === "end" ? "right" : style.textAlign === "center" ? "center" : "left";
+    const left = align === "right" ? content.right - wide : align === "center" ? (content.left + content.right - wide) / 2 : content.left;
+    return { text, left, right: left + wide, top, bottom: top + line, capCentre: top + m.ascent - m.cap / 2, emTop: top + (line - m.size) / 2, emBottom: top + (line + m.size) / 2, align };
+  }
+
+  /** Every visible text under `root`: its node, its box (em box, cut to its clip) and its layer. */
+  function texts(root) {
+    const out = [];
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, { acceptNode: node => node.textContent.trim() ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT });
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const parent = node.parentElement;
+      if (!parent || parent.closest("script, style, title, option, svg, canvas, select, button .words > span:not(.current)") || !shown(parent)) continue;
+      const style = getComputedStyle(parent), m = fontMetrics(style), clip = clipOf(node);
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      for (const rect of range.getClientRects()) {
+        if (rect.width < TOLERANCE) continue;
+        const middle = rect.top + rect.height / 2;
+        const box = cut({ left: rect.left, right: rect.right, top: middle - m.size / 2, bottom: middle + m.size / 2 }, clip);
+        // A formula's glyphs (KaTeX) stand on the line's baseline by its own layout, in its own fonts: overlaps only.
+        const baseline = parent.closest(".katex") ? undefined : rect.top + (rect.height - m.ascent - m.descent) / 2 + m.ascent;
+        if (area(box)) out.push({ node, box, layer: layerOf(node), baseline, size: m.size, middle });
+      }
+    }
+    for (const field of root.querySelectorAll?.("input, select") ?? []) {
+      if (!field.matches(CONTROL_TEXT) || !shown(field)) continue;
+      const place = fieldText(field);
+      if (!place.text.trim()) continue;
+      const box = cut({ left: place.left, right: place.right, top: place.emTop, bottom: place.emBottom }, cut(field.getBoundingClientRect(), clipOf(field)));
+      const m = fontMetrics(getComputedStyle(field));
+      if (area(box)) out.push({ node: field, box, layer: layerOf(field), baseline: place.top + m.ascent, size: m.size, middle: (place.top + place.bottom) / 2 });
+    }
+    for (const canvas of root.querySelectorAll?.("canvas") ?? []) {
+      if (typeof canvas.textBoxes !== "function" || !shown(canvas)) continue;
+      const frame = canvas.getBoundingClientRect(), clip = cut(frame, clipOf(canvas));
+      for (const item of canvas.textBoxes()) {
+        const box = cut({ left: frame.left + item.left, right: frame.left + item.right, top: frame.top + item.top, bottom: frame.top + item.bottom }, clip);
+        if (area(box)) out.push({ node: canvas, box, layer: layerOf(canvas), words: item.text });
+      }
+    }
+    return out;
+  }
+
+  /** Rule (i). */
+  function overlaps(root) {
+    const failures = [], all = texts(root);
+    for (let a = 0; a < all.length; a++) for (let b = a + 1; b < all.length; b++) {
+      const p = all[a], q = all[b];
+      if (p.layer !== q.layer || (p.node === q.node && p.words === undefined)) continue;
+      const x = Math.min(p.box.right, q.box.right) - Math.max(p.box.left, q.box.left), y = Math.min(p.box.bottom, q.box.bottom) - Math.max(p.box.top, q.box.top);
+      if (x > TOLERANCE && y > TOLERANCE)
+        failures.push(`(i) texts overlap by ${x.toFixed(1)} x ${y.toFixed(1)} px: ${p.words !== undefined ? `canvas "${p.words}"` : describe(p.node)} and ${q.words !== undefined ? `canvas "${q.words}"` : describe(q.node)}`);
+    }
+    return failures;
+  }
+
+  /** Rule (v): texts side by side on one line -- the same size, their lines overlapping by most of a line, at most
+   * three em apart -- share a baseline (a label and its field, a name and its count, a title and its summary). */
+  function baselines(root) {
+    const failures = [], all = texts(root).filter(item => item.baseline !== undefined);
+    for (let a = 0; a < all.length; a++) for (let b = a + 1; b < all.length; b++) {
+      const p = all[a], q = all[b];
+      if (p.layer !== q.layer || p.node === q.node || Math.abs(p.size - q.size) > 0.01) continue;
+      // A check box's words stand by Qt's rule, not the capitals' (rule (ii)): not compared with words beside them.
+      if ([p, q].some(item => (item.node.nodeType === 1 ? item.node : item.node.parentElement).closest(".check"))) continue;
+      // One line: the box holding both is no more than a couple of lines high (not a panel they both stand in).
+      const range = document.createRange();
+      range.setStartBefore(p.node);
+      range.setEndAfter(q.node);
+      const common = range.commonAncestorContainer;
+      if ((common.nodeType === 1 ? common : common.parentElement).getBoundingClientRect().height > 3 * p.size) continue;
+      const shared = Math.min(p.box.bottom, q.box.bottom) - Math.max(p.box.top, q.box.top);
+      const apart = Math.max(p.box.left, q.box.left) - Math.min(p.box.right, q.box.right);
+      if (shared < 0.6 * p.size || apart > 3 * p.size) continue;
+      const off = q.baseline - p.baseline;
+      if (Math.abs(off) > TOLERANCE) failures.push(`(v) baselines differ by ${Math.abs(off).toFixed(2)} px side by side: ${describe(p.node)} and ${describe(q.node)}`);
+    }
+    return failures;
+  }
+
+  /** Where a text box's or a field's text stands (its first line). */
+  function textPlace(node) {
+    if (node.matches("input, select")) return fieldText(node);
+    const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT, { acceptNode: text => text.textContent.trim() && text.parentElement && shown(text.parentElement)
+      && !text.parentElement.closest(".words > span:not(.current), .katex, svg") ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT });
+    const text = walker.nextNode();
+    if (!text) return null;
+    const range = document.createRange();
+    range.selectNodeContents(text);
+    const rect = range.getClientRects()[0];
+    if (!rect) return null;
+    const style = getComputedStyle(text.parentElement), m = fontMetrics(style), own = getComputedStyle(node);
+    const align = ["flex-end", "end", "right"].includes(own.justifyContent) || own.textAlign === "right" || own.textAlign === "end" ? "right" : "left";
+    const clip = cut(rect, clipOf(text));
+    return { text: text.textContent, left: clip.left, right: clip.right, top: rect.top, bottom: rect.bottom, capCentre: rect.top + (rect.height - m.ascent - m.descent) / 2 + m.ascent - m.cap / 2, align };
+  }
+
+  /** Rule (ii). */
+  function centred(root) {
+    const failures = [];
+    for (const control of root.querySelectorAll?.(CONTROL_TEXT) ?? []) {
+      if (!shown(control)) continue;
+      const box = control.getBoundingClientRect();
+      // A box holding a control (a cell with an editor, a row label wrapping a check) answers to rule (iv).
+      if (!control.matches("input, select") && control.querySelector("input, select, button, .check-combo")) continue;
+      // A combo's face is the select's words: measured in the select's box.  A glyph (−, ×, a chevron) is drawn
+      // centred by its own metrics (ink.ts), not by the capitals.
+      if (control.matches(".combo-face, .glyph")) continue;
+      const face = control.matches("select") ? control.querySelector(":scope > .combo-face") : null;
+      const place = face ? textPlace(face) : textPlace(control);
+      if (!place || !(place.text ?? "").trim()) continue;
+      // Only a text on one line in its box is centred by the rule (a wrapped note is not), and a text box only where it
+      // is a control high (a box its line's height, a readout in running text, has no room to centre in).
+      if (!control.matches("input, select") && place.bottom - place.top > 1.5 * fontMetrics(getComputedStyle(control)).size + 4) continue;
+      if (!control.matches("button, input, select") && box.height < controlHeight() - TOLERANCE) continue;
+      // FluentCheckBox follows Qt's CE_CheckBox (fluent.css .check): its words' line box, not their capitals, on the
+      // middle -- v2's look, kept; its words are then up to --cap-lift / 2 lower than a capital-centred text's.
+      const middle = control.matches(".check") ? (place.top + place.bottom) / 2 : place.capCentre;
+      const off = middle - (box.top + box.height / 2);
+      if (Math.abs(off) > TOLERANCE) failures.push(`(ii) text ${off > 0 ? "low" : "high"} by ${Math.abs(off).toFixed(2)} px in ${describe(control)} (box ${box.height.toFixed(1)} px)`);
+    }
+    return failures;
+  }
+
+  /** Rule (iv). */
+  function seated(root) {
+    const failures = [];
+    for (const control of root.querySelectorAll?.("input:not([type=checkbox]):not([type=radio]), select, button, .check-combo, .spin, .combo") ?? []) {
+      const container = control.parentElement;
+      if (!container?.matches(CENTRING) || !shown(control)) continue;
+      const style = getComputedStyle(container);
+      if (style.display.includes("grid") || (style.display.includes("flex") && style.flexDirection.startsWith("column"))) continue;
+      const box = control.getBoundingClientRect(), frame = container.getBoundingClientRect();
+      const px = name => parseFloat(style[name]) || 0;
+      const top = frame.top + px("borderTopWidth") + px("paddingTop"), bottom = frame.bottom - px("borderBottomWidth") - px("paddingBottom");
+      // A control taller than its container's room is cut or spills, never centred.
+      const off = (box.top + box.bottom) / 2 - (top + bottom) / 2;
+      if (Math.abs(off) > TOLERANCE || box.top < top - TOLERANCE || box.bottom > bottom + TOLERANCE)
+        failures.push(`(iv) ${describe(control)} ${Math.abs(off) <= TOLERANCE ? "spills out of" : `${off > 0 ? "low" : "high"} by ${Math.abs(off).toFixed(2)} px in`} ${describe(container)} (${box.height.toFixed(1)} in ${(bottom - top).toFixed(1)} px)`);
+    }
+    return failures;
+  }
+
+  /** Rule (iii): the same text before and while typed into. */
+  function samePlace(before, after, name = "a cell") {
+    if (!before || !after) return [`(iii) ${name}: no text to compare`];
+    const failures = [], edge = before.align === "right" ? "right" : "left";
+    const dy = after.capCentre - before.capCentre, dx = after[edge] - before[edge];
+    if (Math.abs(dy) > TOLERANCE) failures.push(`(iii) ${name}: typed into, its text moves ${dy > 0 ? "down" : "up"} ${Math.abs(dy).toFixed(2)} px`);
+    if (Math.abs(dx) > TOLERANCE) failures.push(`(iii) ${name}: typed into, its ${edge} edge moves ${dx > 0 ? "right" : "left"} ${Math.abs(dx).toFixed(2)} px`);
+    return failures;
+  }
+
+  /** Rules (i), (ii), (iv) and (v) under `root`; `ignore` drops failures whose words match it (each a reason given). */
+  function check(root = document, options = {}) {
+    const failures = [...overlaps(root), ...centred(root), ...seated(root), ...baselines(root)];
+    return options.ignore ? failures.filter(failure => !options.ignore.some(pattern => pattern.test(failure))) : failures;
+  }
+
+  window.visualInvariants = { check, textPlace, samePlace, texts };
+})();
