@@ -21,13 +21,13 @@ from pathlib import Path
 import re
 from typing import TYPE_CHECKING, Any, Callable
 
-from zlc_atom.authoring import AuthoringField
+from zlc_atom.authoring import AuthoringChoice, AuthoringField
 from zlc_plugin import Command, FileParam, notifier
 
 from .compile import CompiledAwg
-from .config import (AMPLITUDE_LIMIT, AWGS, INT32_MAX, INT32_MIN, SEGMENT_LIMIT, TICK_NS,
+from .config import (AMPLITUDE_LIMIT, AWGS, INT32_MAX, INT32_MIN, REPEAT_MODES, SEGMENT_LIMIT, TICK_NS,
                      AwgConfig, CardConfig, Gate, Repeat, Shape, Tone, awg_index, integer, program_from_json, program_json,
-                     shape_from_samples, trigger_words)
+                     repeat_mode, shape_from_samples, trigger_words)
 from .vendor_csv import IDLE_NOT_LOADED, export_table, import_table
 
 if TYPE_CHECKING:
@@ -146,7 +146,7 @@ class AddressingEditor:
             "awg": awg.awg, "label": meta["label"], "trigger_input": trigger_words([awg.awg]),
             "tones": [{"index": tone.index, "frequency_hz": tone.frequency_hz, "idle": tone.idle, "phase": tone.phase,
                        "label": tone.label, "note": notes.get(tone.index)} for tone in awg.tones],
-            "program": program_json(awg.program), "compiled": compiled.summary(), "lanes": compiled.lanes(),
+            "program": program_json(awg.program), "repeat": awg.repeat, "compiled": compiled.summary(), "lanes": compiled.lanes(),
             "amplitude_limit": AMPLITUDE_LIMIT, "armed": self.card.armed[awg.awg], "playing": self.card.playing[awg.awg], "safe": self.card.safe,
         }
 
@@ -375,7 +375,8 @@ class AddressingEditor:
             if done == "renamed":
                 renamed.append(f"{shape.name} -> {named[shape.name]}")
         program = tuple(replace(gate, shape=named.get(gate.shape, gate.shape)) for gate in config.program)
-        self._set(replace(config, program=program))
+        # The table and its program come from the file; how the output plays stays the draft's.
+        self._set(replace(config, program=program, repeat=self.draft.awg(awg).repeat))
         self._notes[awg].clear()
         self._notes[awg].update(notes)
         compiled = self.compiled()[awg]
@@ -405,13 +406,23 @@ class AddressingEditor:
         armed = [awg for awg in (0, 1) if self.card.armed[awg]]
         self._say("Written to card" + (f"; waits for {trigger_words(armed)}" if armed else "; no sequence loaded"))
 
+    def set_repeat(self, awg: int, repeat: str) -> None:
+        value = repeat_mode(repeat)
+        self._set(replace(self.draft.awg(awg), repeat=value))
+        self._say(f"{AWGS[awg]['label']}: " + ("plays its sequence once per start" if value == "once"
+                                                else "repeats its sequence until All off") + "; Write to card applies it")
+
     def trigger_once(self, awg: int) -> None:
         self.card.trigger_once(awg)
-        self._say(f"{AWGS[awg]['label']} started: it repeats its sequence until All off")
+        self._say(f"{AWGS[awg]['label']} started: " + ("it plays its sequence once" if self.card.written_repeat[awg] == "once"
+                                                         else "it repeats its sequence until All off"))
 
     def trigger_both(self) -> None:
         self.card.trigger_both()
-        self._say("Both outputs started: each repeats its sequence until All off")
+        repeats = {self.card.written_repeat[number] for number in (0, 1) if self.card.playing[number]}
+        self._say("Both outputs started: " + ("each repeats its sequence until All off" if repeats == {"forever"}
+                                              else "each plays its sequence once" if repeats == {"once"}
+                                              else self.card.playing_words()))
 
     def safe(self) -> None:
         self.card.all_off()
@@ -543,6 +554,10 @@ EDITOR_COMMANDS = (
     Command("editor_write", "Compile the draft and write it to the card (both outputs), each then waiting for its trigger; "
             "on success it is the saved configuration. Refused with every reason when it does not compile.",
             _card_command("write"), drives=True),
+    Command("editor_set_repeat", "How one output plays once started: once (its sequence once per start) or forever "
+            "(repeated until All off); Write to card applies it.", _awg_command("set_repeat"),
+            (_AWG, AuthoringField("repeat", "choice", "Playback", "forever", required=True,
+                                  choices=tuple(AuthoringChoice(value, value.capitalize()) for value in REPEAT_MODES))),),
     Command("editor_trigger_once", "Start one output's loaded sequence from software (ra_run), as its own trigger input "
             "would; it repeats until All off.", _awg_command("trigger_once"), (_AWG,), drives=True),
     Command("editor_trigger_both", "Start both outputs' loaded sequences at once from software (ra_runDouble), as the "

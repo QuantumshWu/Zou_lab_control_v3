@@ -37,6 +37,8 @@ type Compiled = { ok: boolean; issues: string[]; duration_ns: number; segments_u
 type Output = {
   awg: number; label: string; trigger_input: string; tones: Tone[]; program: Item[]; compiled: Compiled;
   lanes: { tone: number; spans: Span[] }[]; amplitude_limit: number; armed: boolean; playing: boolean; safe: boolean;
+  /** How the output plays once started: its sequence once, or repeated until All off. */
+  repeat: "once" | "forever";
 };
 /** The card: its PCI location (which card it is), this open's id ("0x130000") and bus, its clock, its tone mode, its
  * temperature (null: no reading, as a card answering 0 K gives). */
@@ -117,6 +119,8 @@ class AddressingEditorWindow implements View {
   private dot = statusDot();
   private outputs = new Segmented(value => this.chooseOutput(Number(value)));
   private headline = summary();
+  // How the chosen output plays once started (Program page, beside its summary).
+  private repeatChoice = new Segmented(value => this.send("set_repeat", { awg: this.awg, repeat: String(value) }, "Setting the playback…"));
   private boardButton: Button = command("Card", () => this.boardPopup.toggle(), { title: "The card: its bus, clock, tone mode, temperature and what is to confirm on hardware" });
   private boardPopup: Popup;
   private boardValues = new Map<string, Readout>();
@@ -229,6 +233,8 @@ class AddressingEditorWindow implements View {
     const lanesCard = frame(true, "addr-lanes-card");
     lanesCard.append(this.lanes.root);
     this.lanes.picked = key => { this.gate = key; this.program.pick(key); this.show(); };
+    this.repeatChoice.setChoices([["once", "Once"], ["forever", "Forever"]]);
+    timing.prepend(element("span", "row-label", "Playback"), this.repeatChoice.root);
     programPage.append(edits, this.program.root, timing, this.issues, lanesCard);
     // Tones
     this.toneTable = new TableView<Tone>([
@@ -595,9 +601,11 @@ class AddressingEditorWindow implements View {
     const over = (item: Output): boolean => item.compiled.peak_sum > item.amplitude_limit;
     // Header: where the output stands, and the card.
     if (output) {
-      // Once started the card repeats an output's sequence until All off (the card's own behaviour).
-      const stands = !live ? "card not open" : output.safe || state.safe ? "all off" : output.playing ? "playing (repeats until All off)"
-        : output.armed ? `armed, waiting for ${output.trigger_input}; then repeats until All off` : "not armed";
+      // Once started an output plays its sequence once, or repeats it until All off (its repeat).
+      const once = output.repeat === "once";
+      const stands = !live ? "card not open" : output.safe || state.safe ? "all off"
+        : output.playing ? (once ? "started (plays its sequence once)" : "playing (repeats until All off)")
+        : output.armed ? `armed, waiting for ${output.trigger_input}; then ${once ? "plays once" : "repeats until All off"}` : "not armed";
       const gates = this.entries(output).filter(entry => !isBlock(entry.item)).length;
       setElided(this.headline, `${this.tonesOf(output).length} tones · ${gates} gate${gates === 1 ? "" : "s"} · ${stands}${state.dirty ? " · the draft differs from the card" : ""}`);
       setState(this.dot, !live || state.error ? "error" : output.safe || state.safe ? "warning" : output.playing || output.armed ? "running" : "idle");
@@ -618,6 +626,9 @@ class AddressingEditorWindow implements View {
     this.group.disabled = !live || !entry || entry.child;
     for (const button of [this.up, this.down, this.duplicate, this.remove]) button.disabled = !live || !entry;
     this.fileButton.disabled = !live || !output;
+    if (output) this.repeatChoice.setCurrent(output.repeat);
+    this.repeatChoice.disabled = !live || !output;
+    this.repeatChoice.root.title = "Once: the sequence plays once per start. Forever: it repeats until All off. Write to card applies it";
     const fact = (key: string, text: string): void => { const readout = this.facts.get(key); if (readout) setText(readout.root, text); };
     if (compiled && output) {
       fact("duration", timeText(compiled.duration_ns * 1e-9));

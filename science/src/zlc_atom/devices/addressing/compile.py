@@ -116,6 +116,8 @@ class CompiledAwg:
     peak_segment: int | None
     #: What this output's program asks of the grid: (ns, what) for each played shape's spacing and each gap used.
     grid_inputs: tuple[tuple[int, str], ...] = ()
+    #: How the output plays once started (the configuration's ``repeat``): it changes what is written.
+    repeat: str = "forever"
 
     @property
     def ok(self) -> bool:
@@ -134,7 +136,7 @@ class CompiledAwg:
     def card_digest(self) -> str:
         """What the card holds once this is written: two results with one digest program it alike."""
 
-        return digest({"awg": self.awg, "grid_ns": self.grid_ns, "count": self.segment_count,
+        return digest({"awg": self.awg, "repeat": self.repeat, "grid_ns": self.grid_ns, "count": self.segment_count,
                        "tones": sorted([tone.index, tone.frequency_hz, tone.idle, tone.phase] for tone in self.tones),
                        "sequences": {str(index): [list(amps), list(phases)] for index, (amps, phases) in sorted(self.sequences.items())}})
 
@@ -338,7 +340,7 @@ def compile_awg(config: AwgConfig, shapes: Mapping[str, Shape] | Sequence[Shape]
     if issues:
         sequences = {}
     return CompiledAwg(config.awg, config.tones, grid, set_by, count, sequences, tuple(spans), tuple(issues), peak, peak_segment,
-                       tuple(inputs))
+                       tuple(inputs), config.repeat)
 
 
 __all__ = ["CompiledAwg", "Span", "card_phase_changes", "compile_awg", "compile_card", "longest_segment_ticks", "phases_from_card", "program_grid"]

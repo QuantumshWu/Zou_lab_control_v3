@@ -1,6 +1,7 @@
 """The addressing card (Biaozhang PXIED01GXZ) over the in-memory card: no DLL is loaded, no card is touched."""
 import ctypes
 import json
+from dataclasses import replace
 import types
 import pathlib
 import sys
@@ -423,7 +424,7 @@ class Editor(unittest.TestCase):
         awg = state['awgs'][1]
         self.assertEqual(set(state['board']), {'location', 'card_id', 'bus', 'opened', 'clock_mode', 'clock_mhz', 'temperature_c'})
         self.assertEqual(state['catalog'], {'editor_kind': 'addressing', 'tick_ns': 4, 'files': state['catalog']['files']})
-        for key in ('awg', 'label', 'trigger_input', 'tones', 'program', 'compiled',
+        for key in ('awg', 'label', 'trigger_input', 'tones', 'program', 'repeat', 'compiled',
                     'lanes', 'amplitude_limit', 'armed', 'safe'):
             self.assertIn(key, awg)
         self.assertEqual(set(awg['compiled']), {'ok', 'issues', 'duration_ns', 'segments_used', 'segments_limit', 'peak_sum',
@@ -929,12 +930,72 @@ class Run(unittest.TestCase):
         record = opened.snapshot()
         self.assertEqual(record, {'card': '0x170000', 'state': 'armed', 'configuration': {
             'digest': config.digest(), 'shapes': ['flat'],
-            'outputs': [{'awg': 0, 'tones': 2, 'program_rows': 1, 'segments': 2, 'grid_ns': 8, 'peak_sum': 1000, 'source': 'table.csv'}]}})
+            'outputs': [{'awg': 0, 'tones': 2, 'program_rows': 1, 'segments': 2, 'grid_ns': 8, 'peak_sum': 1000, 'repeat': 'forever',
+                         'source': 'table.csv'}]}})
         opened.trigger_once(0)
         self.assertEqual(opened.snapshot()['state'], 'playing (repeats until All off)')
         opened.all_off()
         self.assertEqual(opened.snapshot()['state'], 'off')
         self.assertEqual(card()[0].snapshot(), {'card': '0x170000', 'state': 'off'})
+
+
+class Playback(unittest.TestCase):
+    """How an output plays once started: repeat forever (the vendor program's flow) or once (ONCE_STEPS first)."""
+
+    CONFIG = CardConfig((AwgConfig(0, (Tone(0, 5, 0),), (Gate((0,), 'flat', 900),)), AwgConfig(1, (Tone(0, 6, 0),), (Gate((0,), 'flat', 800),))),
+                        (FLAT,))
+
+    def written(self, repeats):
+        opened, backend = card()
+        config = self.CONFIG
+        for number, repeat in enumerate(repeats):
+            config = config.with_awg(replace(config.awgs[number], repeat=repeat))
+        del backend.calls[:]
+        opened.write(config)
+        return opened, backend, config
+
+    def test_once_stops_and_resets_its_output_before_writing_it_and_forever_does_not(self):
+        from zlc_atom.devices.addressing.card import ONCE_STEPS
+
+        _opened, forever, _config = self.written(('forever', 'forever'))
+        self.assertFalse({'ra_stop', 'awg_rst'} & set(forever.names()))
+        opened, once, _config = self.written(('once', 'forever'))
+        self.assertEqual(ONCE_STEPS, ('ra_stop', 'awg_rst'))
+        self.assertEqual(once.calls[:3], [('ra_stop', 0x170000, 0), ('awg_rst', 0x170000, 0), ('ssb_param_set', 0x170000, 0, 0, 5, 0, 0)])
+        self.assertEqual([call for call in once.calls if call[0] in ONCE_STEPS], [('ra_stop', 0x170000, 0), ('awg_rst', 0x170000, 0)],
+                         'only the output that plays once')
+        self.assertEqual(once.calls[2:], forever.calls, 'otherwise the same write')
+        opened.trigger_once(0)
+        self.assertEqual(opened.snapshot()['state'], 'started (plays its sequence once)')
+        self.assertEqual([item['repeat'] for item in opened.snapshot()['configuration']['outputs']], ['once', 'forever'])
+        opened.trigger_both()
+        self.assertEqual(opened.snapshot()['state'], 'AWG0 (DAC1) plays once; AWG1 (DAC2) repeats until All off')
+
+    def test_repeat_is_saved_only_when_once_and_read_back(self):
+        config = self.CONFIG.with_awg(replace(self.CONFIG.awgs[1], repeat='once'))
+        document = config_json(config)
+        self.assertNotIn('repeat', document['awgs'][0])
+        self.assertEqual(document['awgs'][1]['repeat'], 'once')
+        self.assertEqual(config_from_json(document), config)
+        self.assertNotEqual(config.digest(), self.CONFIG.digest())
+        document['awgs'][1]['repeat'] = 'twice'
+        with self.assertRaisesRegex(ValueError, 'repeat must be one of forever, once'):
+            config_from_json(document)
+
+    def test_the_editor_sets_repeat_in_the_draft_and_an_import_keeps_it(self):
+        opened, _backend = card()
+        opened.editor.open(None)
+        state = command('set_repeat', opened, awg=1, repeat='once')
+        self.assertEqual([awg['repeat'] for awg in state['awgs']], ['forever', 'once'])
+        self.assertTrue(state['dirty'])
+        self.assertIn('AWG1 (DAC2): plays its sequence once per start; Write to card applies it', state['status'])
+        with tempfile.TemporaryDirectory() as folder:
+            path = pathlib.Path(folder) / 'table.csv'
+            path.write_bytes((pathlib.Path(__file__).parent / 'addressing_hardware_config_10.csv').read_bytes())
+            state = command('import_csv', opened, awg=1, path=str(path), segment_ns=1000)
+        self.assertEqual(state['awgs'][1]['repeat'], 'once', 'the table does not say how the output plays')
+        with self.assertRaisesRegex(ValueError, 'repeat must be one of'):
+            command('set_repeat', opened, awg=0, repeat='sometimes')
 
 
 class ThroughTheCore(unittest.TestCase):
