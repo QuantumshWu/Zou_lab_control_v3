@@ -735,6 +735,15 @@ dialog.dialog::backdrop { background: transparent; }
 .lanes-canvas { position: sticky; top: 0; display: block; }
 .lanes-sizer { pointer-events: none; }
 
+/* ---------- a disclosure: a quiet control-square button, its chevron pointing where the rows will go -------- */
+.disclosure { position: relative; }
+.disclosure::after {
+  content: ""; position: absolute; inset: 0; background: currentColor;
+  -webkit-mask: var(--chevron-disclosure-down) 0 0 / 100% 100% no-repeat; mask: var(--chevron-disclosure-down) 0 0 / 100% 100% no-repeat;
+}
+.disclosure.open::after { -webkit-mask-image: var(--chevron-disclosure-up); mask-image: var(--chevron-disclosure-up); }
+button.quiet.disclosure { color: var(--text); }
+
 /* ---------- FluentTableView over owner-held rows (fluent/table.ts) ------- */
 /* The header row stays at the top, a hairline under each row, text at the item padding, numbers set right in
  * tabular digits; a cell holding controls has an edge of air above and below them. */
@@ -759,6 +768,11 @@ dialog.dialog::backdrop { background: transparent; }
 .table-cell.editing > input { flex: 1; width: 0; text-align: right; }
 .table-cell.editing.left > input { text-align: left; }
 .table-view.disabled { color: var(--disabled-ink); pointer-events: none; }
+/* Rows in groups (TableTree): the tree's cell a control's (its disclosure a control), its indent the row's depth in
+ * QTreeView's indentation, its words centring their own capitals (the cap lift under them, not under the cell). */
+.table-cell.tree { padding-top: var(--edge); padding-bottom: var(--edge); }
+.table-cell.tree > .tree-indent { flex: none; width: calc(var(--tree-depth, 0) * var(--tree-indent)); margin-right: calc(0px - var(--row-gap)); }
+.table-cell.tree > .tree-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; padding-bottom: var(--cap-lift); }
 
 /* ---------- a reading in a fixed slot ------------------------------------ */
 /* A number right-aligned in a slot as wide as its longest value (tabular digits), so a value of another length

@@ -200,14 +200,6 @@ canvas { display: block; max-width: 100%; height: auto; touch-action: none; user
 .device-header input { flex: 2 1 0; max-width: var(--number-cap); }
 .device-header select { flex: 1 1 0; }
 .device-state.error { color: var(--red-dark); }
-/* The disclosure: a quiet chevron pointing where the parameters will go. */
-.disclosure { position: relative; }
-.disclosure::after {
-  content: ""; position: absolute; inset: 0; background: currentColor;
-  -webkit-mask: var(--chevron-disclosure-down) 0 0 / 100% 100% no-repeat; mask: var(--chevron-disclosure-down) 0 0 / 100% 100% no-repeat;
-}
-.disclosure.open::after { -webkit-mask-image: var(--chevron-disclosure-up); mask-image: var(--chevron-disclosure-up); }
-button.quiet.disclosure { color: var(--text); }
 .list-row { display: flex; align-items: center; gap: var(--row-gap); min-width: 0; }
 .list-identity { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .list-title, .list-detail { line-height: var(--font-line); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

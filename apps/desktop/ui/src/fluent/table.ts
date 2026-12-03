@@ -1,4 +1,4 @@
-import { element, setText, setTitle, token } from "./dom.js";
+import { element, keepPlace, setText, setTitle, token } from "./dom.js";
 import { fontOf, measurer } from "./elide.js";
 
 /** A column: its words, its text (a typed one: what its editor starts from, and what it does with the text typed),
@@ -15,6 +15,11 @@ export type TableColumn<R> = {
   fit?: string; width?: string; grow?: number;
 };
 type TableRow<R> = { node: HTMLDivElement; cells: Map<string, HTMLElement>; row: R };
+/** Rows in groups (a tree, as QTreeView draws one in a table): in `column` (a text column) each row indented by its
+ * `depth` (0 at the top, `deepest` at most) and led by a disclosure where it has rows under it (`open`: whether they
+ * show, null for a row with none); a click on it says `toggle` with the row's key (the owner folds or unfolds it and
+ * gives the rows again). */
+export type TableTree<R> = { column: string; depth(row: R): number; deepest: number; open(row: R): boolean | null; toggle(key: string): void };
 
 /** FluentTableView over rows the owner holds whole (a few hundred at most): a header row that stays at the top,
  * a hairline under each row, numbers set right in tabular digits, the columns as wide as they declare and the rows
@@ -22,7 +27,8 @@ type TableRow<R> = { node: HTMLDivElement; cells: Map<string, HTMLElement>; row:
  * text, typed text (`commit`), or a control the owner keeps in its cell (`control`: a combo, a check combo, a
  * switch).  A click picks a row (`chosen`); a click on the picked row's typed cell, a double click, Enter or
  * typing types into it -- Enter or leaving commits, Escape cancels, Tab moves to the next typed cell; up and down
- * pick the next row.  `classes` marks a row (muted, a block's, a child's).
+ * pick the next row.  `classes` marks a row (muted, a block's, a child's).  `tree` groups the rows: indented under
+ * the row they belong to, a disclosure folding them (TableTree).
  * The data editor's DataTable (a host-held slice, virtual) and the Pulse Editor's value table (pulse/pages.ts
  * ConfigPage) are the same control drawn twice more; they are to move onto this one. */
 export class TableView<R> {
@@ -42,11 +48,12 @@ export class TableView<R> {
   /** The words the column widths were measured for (laid out again only when a header's words change). */
   private measured = "";
 
-  constructor(private columns: TableColumn<R>[], private keyOf: (row: R) => string, private classes: (row: R) => Record<string, boolean> = () => ({})) {
+  constructor(private columns: TableColumn<R>[], private keyOf: (row: R) => string, private classes: (row: R) => Record<string, boolean> = () => ({}),
+              private tree: TableTree<R> | null = null) {
     this.root.tabIndex = 0;
-    // A table that holds controls or is typed into: every row a control high and an edge above and below it, so a
-    // cell's editor -- fluent's own LineEdit -- stands in the row as it stands anywhere else.
-    this.root.classList.toggle("controls", columns.some(column => column.control || column.commit));
+    // A table that holds controls, is typed into or folds (a disclosure is a control): every row a control high and an
+    // edge above and below it, so a cell's editor -- fluent's own LineEdit -- stands in the row as it stands anywhere else.
+    this.root.classList.toggle("controls", Boolean(tree) || columns.some(column => column.control || column.commit));
     this.root.append(this.head);
     this.root.addEventListener("keydown", event => this.key(event));
     // Measured in the table's own font, once it is laid out (and again if the window's scale changes it).
@@ -59,7 +66,7 @@ export class TableView<R> {
     let changed = false;
     for (const column of this.columns) if (words[column.key] && words[column.key] !== column.title) { column.title = words[column.key]!; changed = true; }
     if (changed || !this.head.children.length) {
-      this.head.replaceChildren(...this.columns.map(column => element("span", `table-cell${column.left ? " left" : ""}`, column.title)));
+      this.head.replaceChildren(...this.columns.map(column => element("span", `table-cell${column.left || column.key === this.tree?.column ? " left" : ""}`, column.title)));
       for (const entry of this.rows.values()) this.fill(entry, false);
     }
     this.layout();
@@ -75,9 +82,12 @@ export class TableView<R> {
     this.measured = key;
     const body = measurer(font), heading = measurer(font.replace(/^(\S+) (\S+)/, `$1 ${style.getPropertyValue("--heading-weight").trim() || "600"}`));
     const chrome = `2 * var(--table-cell-pad)`;
+    // The tree's column also holds the deepest indent and a disclosure before its words.
+    const tree = this.tree ? `${this.tree.deepest} * var(--tree-indent) + var(--control) + var(--row-gap)` : "0px";
     this.root.style.gridTemplateColumns = this.columns.map(column => {
       const words = Math.ceil(Math.max(heading(column.title), column.fit ? body(column.fit) : 0));
-      const least = column.width ? `max(${column.width}, calc(${words}px + ${chrome}))` : `calc(${words}px + ${chrome})`;
+      const room = column.key === this.tree?.column ? `${chrome} + ${tree}` : chrome;
+      const least = column.width ? `max(${column.width}, calc(${words}px + ${room}))` : `calc(${words}px + ${room})`;
       return column.grow ? `minmax(${least}, ${column.grow}fr)` : least;
     }).join(" ");
   }
@@ -119,8 +129,17 @@ export class TableView<R> {
     const node = element("div", "table-row");
     const cells = new Map<string, HTMLElement>();
     for (const column of this.columns) {
-      const cell = element("span", `table-cell${column.left ? " left" : ""}${column.control ? " control" : ""}`);
+      const grouped = column.key === this.tree?.column;
+      const cell = element("span", `table-cell${column.left || grouped ? " left" : ""}${column.control ? " control" : ""}${grouped ? " tree" : ""}`);
       cell.dataset.column = column.key;
+      if (grouped) {
+        // Its indent, its disclosure (its place kept where the row has nothing under it), its words.
+        const fold = element("button", "quiet glyph square disclosure");
+        fold.type = "button";
+        fold.tabIndex = -1;
+        fold.addEventListener("click", () => this.tree!.toggle(key));
+        cell.append(element("span", "tree-indent"), fold, element("span", "tree-text"));
+      }
       cells.set(column.key, cell);
       node.append(cell);
     }
@@ -145,6 +164,7 @@ export class TableView<R> {
     for (const column of this.columns) {
       const cell = entry.cells.get(column.key)!;
       if (column.tip) setTitle(cell, column.tip(entry.row));
+      if (column.key === this.tree?.column) { this.treeCell(entry, cell, column); continue; }
       if (column.control) { column.control(entry.row, cell, fresh); continue; }
       if (column.markup) { const markup = column.markup(entry.row); if (cell.dataset.markup !== markup) { cell.dataset.markup = markup; cell.innerHTML = markup; } continue; }
       if (this.editing?.key === this.keyOf(entry.row) && this.editing.column === column.key) continue;
@@ -152,7 +172,22 @@ export class TableView<R> {
     }
   }
 
-  private typed(column: TableColumn<R>, row: R): boolean { return Boolean(column.commit && column.text && !column.control && (column.editable?.(row) ?? true)); }
+  /** The tree's cell: indented by the row's depth, its disclosure open or folded (hidden, its place kept, for a row
+   * with nothing under it), its words. */
+  private treeCell(entry: TableRow<R>, cell: HTMLElement, column: TableColumn<R>): void {
+    const [indent, fold, words] = [...cell.children] as HTMLElement[];
+    const depth = String(this.tree!.depth(entry.row));
+    if (indent!.style.getPropertyValue("--tree-depth") !== depth) indent!.style.setProperty("--tree-depth", depth);
+    const open = this.tree!.open(entry.row);
+    keepPlace(fold!, open !== null);
+    fold!.classList.toggle("open", open === true);
+    setTitle(fold!, open === null ? "" : open ? "Fold the rows under this one" : "Show the rows under this one");
+    setText(words!, column.text?.(entry.row) ?? "");
+  }
+
+  private typed(column: TableColumn<R>, row: R): boolean {
+    return Boolean(column.commit && column.text && !column.control && column.key !== this.tree?.column && (column.editable?.(row) ?? true));
+  }
 
   /** One cell typed into: fluent's LineEdit (the plain `input`, its height, padding and cap-lift untouched) in the
    * cell, the cell's padding (`.editing`) giving way so the typed text stands where the shown text stood. */
