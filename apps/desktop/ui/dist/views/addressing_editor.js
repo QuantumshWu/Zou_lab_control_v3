@@ -68,7 +68,7 @@ const gateKey = (path, gate) => `${pathKey(path)}:${gate}`;
 /** A row's number as the device's issues say it: "row 3", "row 3, period 1", "gate 2". */
 const pathWords = (path) => path.map(at => at + 1).join(".");
 const isWait = (period) => !period.gates.length;
-/** A gate with nothing chosen yet (Add period, Add entry): the library's first shape. */
+/** A gate with nothing chosen yet (Add period, Add gate): the library's first shape. */
 const newGate = (shape) => ({ tones: [], shape, scale: 0, phase: 0 });
 // ------------------------------------------------------------------ the window
 class AddressingEditorWindow {
@@ -107,7 +107,7 @@ class AddressingEditorWindow {
     program;
     addPeriod = command("Add period", () => this.addPeriodAfter(false), { title: "A period after the picked one: gates that start together (one to begin with)" });
     addWait = command("Add wait", () => this.addPeriodAfter(true), { title: "A period with no gates after the picked one: every tone at its idle for the length typed in its Duration" });
-    addEntry = command("Add entry", () => this.addGateTo(), { title: "A gate in the picked period: a shape on some tones, from the period's start" });
+    addGate = command("Add gate", () => this.addGateTo(), { title: "Add a gate to the picked period (after the picked gate): a shape on some tones, from the period's start. A wait picked becomes a period, as long as its longest gate" });
     group = command("Repeat", () => this.groupOrUngroup(), { words: ["Repeat", "Ungroup"] });
     up = command("Move up", () => this.move(-1));
     down = command("Move down", () => this.move(1));
@@ -198,7 +198,7 @@ class AddressingEditorWindow {
         this.timeUnits.root.classList.add("unit-picker");
         this.timeUnits.setChoices(TIME_UNITS.map(([unit]) => [unit, unit]));
         this.timeUnits.value = this.timeUnitName;
-        edits.append(this.addPeriod.root, this.addWait.root, this.addEntry.root, this.group.root, this.up.root, this.down.root, this.duplicate.root, this.remove.root, element("span", "spacer"), element("span", "row-label", "Time in"), this.timeUnits.root, this.fileButton.root);
+        edits.append(this.addPeriod.root, this.addWait.root, this.addGate.root, this.group.root, this.up.root, this.down.root, this.duplicate.root, this.remove.root, element("span", "spacer"), element("span", "row-label", "Time in"), this.timeUnits.root, this.fileButton.root);
         this.csvSegment = new NumberBox("Segment length (ns)", true, () => [1, null], () => this.tickNs());
         const csv = form("addr-popup-form");
         const csvActions = element("div", "form-actions");
@@ -663,7 +663,7 @@ class AddressingEditorWindow {
         this.group.text = entry?.kind === "block" ? "Ungroup" : "Repeat";
         this.group.title = entry?.kind === "block" ? "Give this block's periods back to the program" : "Repeat this period as a block (one level: a block holds periods)";
         this.addPeriod.disabled = this.addWait.disabled = !live || !output;
-        this.addEntry.disabled = !live || !entry || entry.kind === "block";
+        this.addGate.disabled = !live || !entry || entry.kind === "block";
         this.group.disabled = !live || !entry || entry.kind === "gate" || entry.path.length !== 1;
         for (const button of [this.up, this.down, this.duplicate, this.remove])
             button.disabled = !live || !entry;
