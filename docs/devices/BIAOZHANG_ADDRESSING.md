@@ -174,13 +174,11 @@ phase 偏移、与上一组结束的间隔 gap_ns 或与上一行同时开始；
 8. 哪一步让启动后的序列只播一次（`repeat: once` 的实现，`card.ONCE_STEPS`），以及 All off 之后再 Write 是否仍循环：用探针确定。
 9. `repeat: once` 时，下一次触发能否不重新写卡就再播一遍。
 
-### 8.1 播放方式探针 `tools/addressing_playback_probe.py`
+### 8.1 播放方式探针（一键：`bin\scripts\addressing_playback_probe.bat`）
 
-只用 v3 的驱动，不启动应用；先关闭 v3 应用（或在设备管理器里关掉这块卡），探针独占这块卡：
-
-```
-.tools\science-env\Scripts\python.exe tools\addressing_playback_probe.py --dll <寻址版 pxie.dll 的绝对路径> [--card 0x130000]
-```
+只用 v3 的驱动，不启动应用；先关闭 v3 应用（或在设备管理器里关掉这块卡），探针独占这块卡。**双击 `bin\scripts\addressing_playback_probe.bat`**，
+不需要任何参数：DLL 用设备 vendor 文件夹里的 `pxie.dll`（与 v3 扫描同一个）；`Card_Find` 找到多块卡时列出总线号请你选接波导 AOD 的那块；
+结果写到 `<仓库>\workspace\addressing_probe\`。需要时仍可加参数（`--card 0x130000`、`--dll <路径>`、`--simulate --answers 2,2,1,2,2,2`）。
 
 它按上位机的方式开卡（不 All off），在 AWG0 分量 0 写一段斜坡（100 段 × 1000 ns 升到 `--scale`，默认 10000；频率 `--freq-mhz`，默认 80），
 依次跑六种变体，每种写卡后请你把示波器接 AWG0 的 RF（DAC1）或前面板 DO0（AWG0 序列开始标志），触发选 DO0 上升沿、时基约 20 µs/格、

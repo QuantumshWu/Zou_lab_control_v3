@@ -17,9 +17,10 @@
 
 用法（先关闭 v3 应用，或在设备管理器里关掉这块卡：探针独占这块卡）：
 
-  .tools\\science-env\\Scripts\\python.exe tools\\addressing_playback_probe.py --dll <寻址版 pxie.dll 的绝对路径> [--card 0x130000]
+  双击 bin\\scripts\\addressing_playback_probe.bat（一键运行，无需参数）。
 
-  --card 不给时，Card_Find 只找到一块卡就用它；找到多块时列出，请用 --card 指定。
+  DLL 用设备自己的 vendor 文件夹里的 pxie.dll（与 v3 扫描同一个），--dll 可另给；Card_Find 只找到一块卡就用它，
+  找到多块时列出总线号请你选（--card 0x130000 可直接指定）。结果写到 <仓库>\\workspace\\addressing_probe\\。
   --simulate 用虚拟卡跑一遍（不碰硬件）；--answers 2,2,1,2,2,2 按顺序自动回答（1 = 一次，2 = 循环，0 = 看不清）。
   若 V0 就不循环：卡可能停在探针之前某次 All off 之后的状态，重启机箱后再跑。
 """
@@ -36,7 +37,8 @@ import sys
 import time
 from typing import Callable, Iterator, Sequence
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "science" / "src"))
+REPOSITORY = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPOSITORY / "science" / "src"))
 
 from zlc_atom.devices.addressing import AddressingCard  # noqa: E402
 from zlc_atom.devices.addressing.backend import card_id_text, checked  # noqa: E402
@@ -98,7 +100,7 @@ def ramp_config(frequency_hz: int, scale: int) -> CardConfig:
                       (ramp,))
 
 
-def choose_card(backend: object, wanted: str | None) -> int:
+def choose_card(backend: object, wanted: str | None, ask: Callable[[str], str] = input) -> int:
     code, found = backend.Card_Find()
     if code < 0:
         checked("Card_Find", int(code))
@@ -109,8 +111,17 @@ def choose_card(backend: object, wanted: str | None) -> int:
         return card_id
     if len(found) == 1:
         return found[0]
-    raise SystemExit("Card_Find 找到 " + (f"{len(found)} 块卡：{', '.join(map(card_id_text, found))}；请用 --card 指定接波导的那块"
-                                          if found else "0 块卡：检查驱动与插槽"))
+    if not found:
+        raise SystemExit("Card_Find 找到 0 块卡：检查驱动与插槽")
+    # Card_Find lists every Biaozhang card behind the transfer card: the operator names the one driving the waveguides.
+    print(f"Card_Find 找到 {len(found)} 块卡：")
+    for number, card in enumerate(found, 1):
+        print(f"  {number}. {card_id_text(card)}（PCI 总线 {card >> 16}）")
+    while True:
+        picked = ask(f"接波导 AOD 的是哪一块？输入编号 1–{len(found)}：").strip()
+        if picked.isdigit() and 1 <= int(picked) <= len(found):
+            return found[int(picked) - 1]
+        print("请输入列表里的编号。")
 
 
 def run(backend: object, card_id: int, config_for: Callable[[str], CardConfig], answer: Callable[[str], str],
@@ -202,24 +213,29 @@ def _scripted(answers: Iterator[str]) -> Callable[[str], str]:
 
 def main(argv: Sequence[str] | None = None, backend: object | None = None) -> dict[str, object]:
     parser = argparse.ArgumentParser(description="寻址卡播放方式探针：哪一步让序列只播一次")
-    parser.add_argument("--dll", help="寻址版 pxie.dll 的绝对路径（mult_atom_ra_xz_v2_1_1_a\\pxie.dll）")
-    parser.add_argument("--card", help="卡号，如 0x130000（不给：唯一找到的那块）")
+    parser.add_argument("--dll", help="寻址版 pxie.dll 的绝对路径（不给：设备 vendor 文件夹里的 pxie.dll，与 v3 扫描同一个）")
+    parser.add_argument("--card", help="卡号，如 0x130000（不给：只有一块就用它，多块时列出请你选）")
     parser.add_argument("--freq-mhz", type=float, default=80.0, help="斜坡分量的频率，MHz（默认 80）")
     parser.add_argument("--scale", type=int, default=10000, help="斜坡顶点的幅度码值（默认 10000，满量程 32767）")
     parser.add_argument("--simulate", action="store_true", help="用虚拟卡跑（不碰硬件）")
     parser.add_argument("--answers", help="按顺序自动回答，如 2,1,2,2,2（1 一次，2 循环，0 看不清）")
-    parser.add_argument("--out", help="结果 json 的路径（默认当前目录 addressing_playback_probe_<时间>.json）")
+    parser.add_argument("--out", help="结果 json 的路径（默认 <仓库>/workspace/addressing_probe/addressing_playback_probe_<时间>.json）")
     args = parser.parse_args(argv)
     simulated = backend is not None or args.simulate
     if backend is None:
         if args.simulate:
             backend = ProbePxie()
         else:
-            if not args.dll:
-                parser.error("给出 --dll（寻址版 pxie.dll 的绝对路径），或用 --simulate")
+            from zlc_atom.devices.addressing.biaozhang_pxied01 import device_types
             from zlc_atom.devices.addressing.biaozhang_pxied01.driver import PxieLibrary
+            from zlc_atom.devices.vendor import resolve_vendor_file
 
-            backend = PxieLibrary(args.dll)
+            try:
+                dll = args.dll or resolve_vendor_file(device_types.__file__, "pxie.dll",
+                                                      what="the addressing build's 64-bit pxie.dll")
+            except FileNotFoundError as error:
+                raise SystemExit(str(error)) from error
+            backend = PxieLibrary(dll)
     card_id = choose_card(backend, args.card) if args.card or not simulated else backend.Card_Find()[1][0]
     answer = _scripted(iter(args.answers.split(","))) if args.answers else input
     frequency_hz, scale = round(args.freq_mhz * 1e6), int(args.scale)
@@ -237,7 +253,9 @@ def main(argv: Sequence[str] | None = None, backend: object | None = None) -> di
                 "ramp": {"awg": 0, "tone": 0, "frequency_hz": frequency_hz, "segments": SEGMENTS, "segment_ns": SEGMENT_NS,
                          "scale": scale},
                 "results": results, "conclusion": conclusion(results)}
-    out = pathlib.Path(args.out or f"addressing_playback_probe_{now:%Y%m%d_%H%M%S}.json")
+    out = (pathlib.Path(args.out) if args.out else
+           REPOSITORY / "workspace" / "addressing_probe" / f"addressing_playback_probe_{now:%Y%m%d_%H%M%S}.json")
+    out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(document, ensure_ascii=False, indent=2), encoding="utf-8")
     print("\n" + table(results) + "\n\n" + document["conclusion"] + f"\n\n结果已写入 {out.resolve()}")
     return document
