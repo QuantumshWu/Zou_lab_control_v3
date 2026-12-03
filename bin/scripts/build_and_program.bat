@@ -57,8 +57,7 @@ echo.
 echo --program-only loads the VOLATILE FPGA config (lost when the board powers off).  --flash writes
 echo the bitstream into the board's SPI configuration flash so the FPGA AUTO-BOOTS from it on every
 echo power-up -- run it ONCE and the program persists across reboots (no rebuild needed).  Requires the
-echo board MODE jumper on SPI/QSPI boot; set ZLC_PS_CFGMEM_PART if your flash differs from the default
-echo (run 'get_cfgmem_parts' in Vivado to list valid names).
+echo board MODE jumper on SPI/QSPI boot; the flash chip is the one Vivado reads off the board.
 echo.
 echo The default mode SKIPS the (slow) synth+impl only when the Vivado build, target part,
 echo engine/top HDL, create tcl, board XDC, streamer_config and generated geometry all match,

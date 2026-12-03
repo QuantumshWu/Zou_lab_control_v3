@@ -26,7 +26,7 @@ const FPGA: [step: string, label: string, vivado: boolean][] = [
 ];
 const CABLE: Record<string, [string, string]> = {
   fpga_program: ["Program the FPGA", "Program the existing bitstream into the FPGA over the JTAG cable.\n\nThis loads the VOLATILE FPGA config (lost when the board powers off); Flash makes it survive a power cycle."],
-  fpga_flash: ["Program the SPI flash", "Write the bitstream into the board's SPI configuration flash over the JTAG cable, so the FPGA auto-boots from it on every power-up -- run it once and the program persists across reboots.\n\nRequires the board MODE jumper on SPI/QSPI boot; set ZLC_PS_CFGMEM_PART if your flash differs from the default."],
+  fpga_flash: ["Program the SPI flash", "Write the bitstream into the board's SPI configuration flash over the JTAG cable, so the FPGA auto-boots from it on every power-up -- run it once and the program persists across reboots.\n\nRequires the board MODE jumper on SPI/QSPI boot. The flash chip is the one Vivado reads off the board."],
 };
 const FPGA_FREE = new Set(["fpga_estimate"]);
 /** A step's title opening a sentence (v2's FPGA words are lower case: "hardware diagnose"). */

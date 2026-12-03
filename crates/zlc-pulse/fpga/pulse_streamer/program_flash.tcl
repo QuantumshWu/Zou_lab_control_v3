@@ -8,8 +8,8 @@
 #
 # REQUIREMENTS on the bench (one-time):
 #   * the board's MODE jumper/strap must select SPI/QSPI boot (not JTAG) so it loads from flash;
-#   * set ZLC_PS_CFGMEM_PART to YOUR board's SPI flash if it is not the default below -- list the
-#     valid names in Vivado with:  get_cfgmem_parts
+#   * nothing about the flash chip: the script writes to the chip Vivado reads off the board
+#     (see "attach the configuration flash" below).
 proc path_env_or {name default} {
     if {[info exists ::env($name)] && $::env($name) ne ""} { return [file normalize $::env($name)] }
     return $default
@@ -40,9 +40,11 @@ if {[llength $expected_parts] != 1} {
 }
 set expected_device [get_property DEVICE $expected_parts]
 if {$expected_device eq ""} { error "Configured part '$expected_part' has no DEVICE property" }
-# The board's SPI configuration flash.  Default targets the common xc7a35tfgg484 boards
-# (Arty-A7-class, 128 Mb QSPI); OVERRIDE with ZLC_PS_CFGMEM_PART for a different flash.
-set cfgmem_part_name [raw_env_or ZLC_PS_CFGMEM_PART "s25fl128sxxxxxx0-spi-x1_x2_x4"]
+# The flash chip to try first.  Vivado has no "which flash is this?" command: it reads the chip's
+# ID only inside program_hw_cfgmem, after a chip has been named, and stops before erasing if the
+# two differ.  So this name is only the first try; the chip Vivado reads back decides (below).
+# mt25ql128 is what the lab board carries, so there the first try is already right.
+set cfgmem_part_name [raw_env_or ZLC_PS_CFGMEM_PART "mt25ql128-spi-x1_x2_x4"]
 set flash_size_mb [raw_env_or ZLC_PS_CFGMEM_SIZE_MB 16]
 if {![string is integer -strict $flash_size_mb] || $flash_size_mb <= 0} {
     error "ZLC_PS_CFGMEM_SIZE_MB must be a positive integer"
@@ -50,7 +52,7 @@ if {![string is integer -strict $flash_size_mb] || $flash_size_mb <= 0} {
 
 puts "ZLC program_flash: persisting bitstream to SPI flash (survives power cycle)"
 puts "ZLC program_flash bitstream: $bit_path"
-puts "ZLC program_flash cfgmem part: $cfgmem_part_name (override with ZLC_PS_CFGMEM_PART)"
+puts "ZLC program_flash: flash chip tried first: $cfgmem_part_name"
 if {![file exists $bit_path]} { error "Bitstream not found: $bit_path. Build it first (build_and_program.bat --build-only)." }
 
 # --- generate the .mcs configuration-memory image from the .bit (QSPI x4, matching board.xdc) ---
@@ -100,34 +102,56 @@ refresh_hw_device -update_hw_probes false $device
 # --- attach the configuration flash and program the .mcs into it ---
 # Vivado's catalogue repeats one flash chip once per FPGA family it supports, so a single
 # name comes back many times (137 for s25fl128s in 2019.2). What must be unique is the
-# NAME: zero names = unknown chip, two or more = the setting matched different chips.
-set zlc_cfgmem_parts [get_cfgmem_parts -quiet $cfgmem_part_name]
-set zlc_cfgmem_names {}
-foreach zlc_p $zlc_cfgmem_parts { lappend zlc_cfgmem_names [get_property NAME $zlc_p] }
-set zlc_cfgmem_names [lsort -unique $zlc_cfgmem_names]
-if {[llength $zlc_cfgmem_names] != 1} {
-    error "ZLC_PS_CFGMEM_PART '$cfgmem_part_name' must name exactly one flash chip; Vivado knows [llength $zlc_cfgmem_names]: $zlc_cfgmem_names.\n\
-           Run 'get_cfgmem_parts' in Vivado and set ZLC_PS_CFGMEM_PART to your board's SPI flash."
+# NAME: zero names = unknown chip, two or more = the name matched different chips.
+proc zlc_attach_flash {device name mcs_path} {
+    set parts [get_cfgmem_parts -quiet $name]
+    set names {}
+    foreach p $parts { lappend names [get_property NAME $p] }
+    set names [lsort -unique $names]
+    if {[llength $names] != 1} {
+        error "Flash chip '$name' must name exactly one chip in Vivado's catalogue; it names [llength $names]: $names"
+    }
+    catch {delete_hw_cfgmem [get_property PROGRAM.HW_CFGMEM $device]}
+    if {[catch {create_hw_cfgmem -hw_device $device [lindex $parts 0]} err]} {
+        error "Could not attach flash chip '$name': $err"
+    }
+    set cfgmem [get_property PROGRAM.HW_CFGMEM $device]
+    set_property PROGRAM.BLANK_CHECK  0 $cfgmem
+    set_property PROGRAM.ERASE        1 $cfgmem
+    set_property PROGRAM.CFG_PROGRAM  1 $cfgmem
+    set_property PROGRAM.VERIFY       1 $cfgmem
+    set_property PROGRAM.CHECKSUM     0 $cfgmem
+    set_property PROGRAM.ADDRESS_RANGE {use_file} $cfgmem
+    set_property PROGRAM.FILES [list $mcs_path] $cfgmem
+    set_property PROGRAM.UNUSED_PIN_TERMINATION {pull-none} $cfgmem
+    # the cfgmem-helper bitstream (it depends on the chip's interface) goes into the FPGA first
+    create_hw_bitstream -hw_device $device [get_property PROGRAM.HW_CFGMEM_BITFILE $device]
+    program_hw_devices $device
+    return $cfgmem
 }
-set zlc_cfgmem_part [lindex $zlc_cfgmem_parts 0]
-if {[catch {create_hw_cfgmem -hw_device $device $zlc_cfgmem_part} zlc_cfgmem_err]} {
-    error "Could not attach cfgmem part '$cfgmem_part_name': $zlc_cfgmem_err.\n\
-           Run 'get_cfgmem_parts' in Vivado and set ZLC_PS_CFGMEM_PART to your board's SPI flash."
+# The chip Vivado read off the board: program_hw_cfgmem prints "Part identified : <chip>" into
+# this run's log (fpga.ps1 names it) and only the message, not the Tcl error, carries it.
+proc zlc_flash_read_off_board {} {
+    if {![info exists ::env(ZLC_PS_LOG_DIR)]} { return "" }
+    set log [file join $::env(ZLC_PS_LOG_DIR) program_flash.log]
+    if {[catch {set fh [open $log r]; set text [read $fh]; close $fh}]} { return "" }
+    set found [regexp -all -inline {Part identified\s*:\s*(\S+)} $text]
+    if {[llength $found] == 0} { return "" }
+    return [lindex $found end]
 }
-set cfgmem [get_property PROGRAM.HW_CFGMEM $device]
-set_property PROGRAM.BLANK_CHECK  0 $cfgmem
-set_property PROGRAM.ERASE        1 $cfgmem
-set_property PROGRAM.CFG_PROGRAM  1 $cfgmem
-set_property PROGRAM.VERIFY       1 $cfgmem
-set_property PROGRAM.CHECKSUM     0 $cfgmem
-set_property PROGRAM.ADDRESS_RANGE {use_file} $cfgmem
-set_property PROGRAM.FILES [list $mcs_path] $cfgmem
-set_property PROGRAM.UNUSED_PIN_TERMINATION {pull-none} $cfgmem
 
-# load the cfgmem-helper bitstream into the FPGA, then write + verify the flash
-create_hw_bitstream -hw_device $device [get_property PROGRAM.HW_CFGMEM_BITFILE $device]
-program_hw_devices $device
-program_hw_cfgmem -hw_cfgmem $cfgmem
+set cfgmem [zlc_attach_flash $device $cfgmem_part_name $mcs_path]
+if {[catch {program_hw_cfgmem -hw_cfgmem $cfgmem} zlc_flash_err]} {
+    # a chip mismatch stops before the erase, so nothing has been written yet
+    set zlc_chip [zlc_flash_read_off_board]
+    if {$zlc_chip eq "" || [string match -nocase "${zlc_chip}-*" $cfgmem_part_name]} {
+        error "Flash programming failed with '$cfgmem_part_name': $zlc_flash_err (Vivado's reason is in the messages above)"
+    }
+    set cfgmem_part_name "${zlc_chip}-spi-x1_x2_x4"
+    puts "ZLC program_flash: Vivado read flash chip '$zlc_chip' off the board; writing with '$cfgmem_part_name'."
+    set cfgmem [zlc_attach_flash $device $cfgmem_part_name $mcs_path]
+    program_hw_cfgmem -hw_cfgmem $cfgmem
+}
 puts "ZLC program_flash: flash written + verified."
 
 # reboot the FPGA so it loads the freshly-written flash NOW (and on every future power-up)

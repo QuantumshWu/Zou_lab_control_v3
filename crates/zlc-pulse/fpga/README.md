@@ -43,7 +43,7 @@ for Dropbox. Vivado is `ZLC_PS_VIVADO_BIN`, else the newest release under
 `C:` or `D:` `\Xilinx\Vivado` or `\AMD\Vivado`, else `vivado.bat` on PATH --
 the same rule the pulse server's JTAG transport uses. Other overrides:
 `ZLC_PS_XDC` (another board's pin map), `ZLC_PS_FPGA_PART`,
-`ZLC_PS_CFGMEM_PART` / `ZLC_PS_CFGMEM_SIZE_MB` (the SPI flash for `--flash`),
+`ZLC_PS_CFGMEM_PART` (the flash chip `--flash` tries first; the one Vivado reads off the board wins) / `ZLC_PS_CFGMEM_SIZE_MB`,
 `ZLC_PS_HW_SERVER_URL`, and `ZLC_NO_PAUSE=1` for automation.
 
 Every RTL, Tcl, XDC and config file here is v2's, byte for byte (line endings
