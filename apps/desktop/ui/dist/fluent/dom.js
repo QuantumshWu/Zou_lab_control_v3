@@ -49,6 +49,12 @@ export function assign(node, key, value) {
     if (node[key] !== value)
         node[key] = value;
 }
+/** A control that does not apply now keeps its place, blank and out of reach (`inert`), so what stands after it
+ * never moves when it comes and goes (a choice the owner withholds for one view, back in the next). */
+export function keepPlace(node, shown) {
+    assign(node.style, "visibility", shown ? "" : "hidden");
+    assign(node, "inert", !shown);
+}
 /** ElidedLabel: one line that ends in an ellipsis when it does not fit, the
  * whole text in its tooltip. */
 export function elided(text = "", className = "") {

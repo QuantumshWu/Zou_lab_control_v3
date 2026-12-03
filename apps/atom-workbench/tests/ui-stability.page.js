@@ -1,0 +1,98 @@
+// Evaluated in the built Atom Workbench page (dist/index.html) by ui-stability.test.mjs: every interaction a user makes
+// on the default scene -- a state picked on the levels chart or in its pickers, a disclosure opened, a page shown and
+// shown again, a unit switched, a number with more digits, the population controls, another object picked -- leaves
+// what stands around it where it was: the boxes of the window's frame and of the page's controls are compared before
+// and after (0.5 px). Returns {passed, checks, failures}.
+const wait = (ms = 60) => new Promise(resolve => setTimeout(resolve, ms));
+const frames = async () => { for (let i = 0; i < 3; i++) await new Promise(resolve => requestAnimationFrame(() => resolve())); await wait(); };
+const visible = node => node.getClientRects().length > 0 && getComputedStyle(node).visibility !== 'hidden';
+const FRAME = ['.header', '.header > *', '#status', '.scene-panel', '.main-tabs', '.main-tabs .tab-bar', '.main-tabs .tab', '.inspector-panel'];
+const PAGE = ['.tab-page:not([hidden]) .page-title > *', '.tab-page:not([hidden]) .population-toolbar > *', '.tab-page:not([hidden]) .population-data > *',
+  '.tab-page:not([hidden]) .chart-surface', '.tab-page:not([hidden]) .state-selection-panel', '.tab-page:not([hidden]) .selection-top > *',
+  '.tab-page:not([hidden]) .selection-pair > *', '.tab-page:not([hidden]) .selection-endpoint > *', '.tab-page:not([hidden]) .selection-actions > *',
+  '.tab-page:not([hidden]) .compact-readout'];
+const INSPECTOR = ['.inspector-panel .field-label', '.inspector-panel .field-control', '.inspector-panel .field-control > *', '.inspector-panel .section-title'];
+const pick = selectors => selectors.flatMap(selector => [...document.querySelectorAll(selector)].filter(visible).map(node => ({ selector, node })));
+const box = node => { const r = node.getBoundingClientRect(); return [r.left, r.top, r.width, r.height]; };
+const failures = [], checks = [];
+/** `act` changes something; every watched element that existed before must keep its box. */
+async function check(name, selectors, act) {
+  checks.push(name);
+  await frames();
+  const before = pick(selectors).map(item => ({ ...item, box: box(item.node) }));
+  try { await act(); } catch (error) { failures.push(`${name}: the action failed: ${error}`); return; }
+  await frames();
+  for (const item of before) {
+    if (!item.node.isConnected || !visible(item.node)) continue;
+    const after = box(item.node);
+    const moved = item.box.findIndex((value, k) => Math.abs(value - after[k]) > 0.5);
+    if (moved >= 0) {
+      const what = `${item.node.tagName.toLowerCase()}${item.node.id ? '#' + item.node.id : ''}.${[...item.node.classList].join('.')} "${(item.node.textContent ?? '').trim().slice(0, 30)}"`;
+      failures.push(`${name}: ${item.selector} ${what} ${['left', 'top', 'width', 'height'][moved]} ${item.box[moved].toFixed(1)} -> ${after[moved].toFixed(1)}`);
+    }
+  }
+}
+const click = node => { node.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, pointerId: 1 })); node.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }));
+  node.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, button: 0, pointerId: 1 })); node.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, button: 0 })); node.dispatchEvent(new MouseEvent('click', { bubbles: true, button: 0 })); };
+const tab = words => [...document.querySelectorAll('.main-tabs .tab')].find(node => node.textContent.trim() === words);
+const show = words => tab(words).dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }));
+const field = words => [...document.querySelectorAll('.inspector-panel .field')].find(node => node.querySelector('.field-label')?.textContent.trim().startsWith(words));
+/** A tree combo's pick: its box pressed, then a leaf of its tree let go on (groups opened on the way). */
+async function treePick(select, index) {
+  select.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 })); await frames();
+  const list = document.querySelector('.tree-combo-list:popover-open');
+  if (!list) throw Error('no tree opened');
+  for (const heading of list.querySelectorAll('.tree-row.heading:not(.open)')) heading.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, button: 0 }));
+  await frames();
+  const leaves = [...document.querySelectorAll('.tree-combo-list:popover-open .tree-row.leaf')];
+  const leaf = leaves[index] ?? leaves.at(-1);
+  if (!leaf) throw Error('no leaf');
+  leaf.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, button: 0 }));
+}
+
+show('能级与跃迁'); await frames();
+const ALL = [...FRAME, ...PAGE];
+// The levels chart: a state clicked takes label 1, another label 2, then a third replaces 2; then the labels cleared.
+const nodes = () => [...document.querySelectorAll('.tab-page:not([hidden]) .level-node')];
+await check('a state clicked on the chart (label 1)', ALL, async () => click(nodes()[0]));
+await check('another state clicked (label 2)', ALL, async () => click(nodes().at(-1)));
+await check('a third state clicked (replaces 2)', ALL, async () => click(nodes()[Math.floor(nodes().length / 2)]));
+for (const [index, id] of [[0, 'label-first'], [5, 'label-second'], [40, 'label-first']]) {
+  await check(`a state picked in the ${id} picker`, ALL, async () => treePick(document.querySelector(`#${id} select`), index));
+}
+await check('the labels swapped', ALL, async () => click(document.querySelector('#label-swap, .selection-pair button')));
+await check('the labels cleared', ALL, async () => click([...document.querySelectorAll('.tab-page:not([hidden]) button')].find(node => node.textContent.trim() === '清除')));
+// A disclosure opened under the chart: nothing above it moves.
+await check('a disclosure opened', ALL, async () => { const summary = document.querySelector('.tab-page:not([hidden]) .details-card summary'); if (summary) click(summary); });
+// The population controls.
+await check('the population colouring switched', ALL, async () => { const select = document.querySelector('#population-mode'); select.value = [...select.options].map(o => o.value).find(v => v !== select.value); select.dispatchEvent(new Event('change', { bubbles: true })); });
+await check('the population colouring switched back', ALL, async () => { const select = document.querySelector('#population-mode'); select.value = [...select.options].map(o => o.value).find(v => v !== select.value); select.dispatchEvent(new Event('change', { bubbles: true })); });
+await check('the time segmented', ALL, async () => { const segment = [...document.querySelectorAll('.tab-page:not([hidden]) .population-toolbar .segmented button')].at(-1); if (segment) click(segment); });
+// 布居演化's controls: the curves' disclosure opened, a curve ticked, the chart's quantity and its scale switched.
+const DYNAMICS = [...FRAME, '.tab-page:not([hidden]) .dynamics-controls', '.tab-page:not([hidden]) .dynamics-controls > *', '.tab-page:not([hidden]) .page-title > *'];
+show('布居演化'); await frames();
+// Opening it gives it room under it: what stands beside and above it stays.
+await check('the curves disclosure opened', [...FRAME, '.tab-page:not([hidden]) .page-title > *'], async () => click(document.querySelector('.tab-page:not([hidden]) .monitor-controls > summary')));
+await check('a curve ticked', DYNAMICS, async () => click(document.querySelector('.tab-page:not([hidden]) .monitor-controls .check')));
+for (const index of [1, 0]) await check(`the chart quantity ${index}`, DYNAMICS, async () => click(document.querySelectorAll('.tab-page:not([hidden]) .page-title .segmented button')[index]));
+// 方向与偏振's legend: a beam picked shows its angles and shares in fixed slots.
+show('方向与偏振'); await frames();
+for (const index of [1, 0]) await check(`a beam picked in the legend (${index})`, [...FRAME, '.tab-page:not([hidden]) .space-legend', '.tab-page:not([hidden]) .atom-space3d'],
+  async () => click(document.querySelectorAll('.tab-page:not([hidden]) .space-legend button')[index]));
+show('能级与跃迁'); await frames();
+// Pages shown and shown again: the frame stands still.
+for (const words of ['布居演化', '方向与偏振', '详情', '能级与跃迁']) await check(`the ${words} page shown`, FRAME, async () => show(words));
+// The inspector (the first laser): a unit switched, a number with more digits, each row and the frame standing still.
+await check('the power unit switched', [...FRAME, ...INSPECTOR], async () => {
+  const unit = field('功率')?.querySelector('select.unit-picker');
+  if (!unit) throw Error('no power unit');
+  unit.value = [...unit.options].map(option => option.value).find(value => value !== unit.value && value !== '');
+  unit.dispatchEvent(new Event('change', { bubbles: true }));
+});
+await check('a power with more digits', [...FRAME, ...INSPECTOR], async () => {
+  const input = field('功率')?.querySelector('input');
+  input.focus(); input.value = '3.141592653'; input.dispatchEvent(new Event('input', { bubbles: true })); input.dispatchEvent(new Event('change', { bubbles: true })); input.blur();
+});
+// Another object picked in the scene: the frame stands still (the inspector's content is the new object's).
+await check('another object picked', FRAME, async () => click(document.querySelectorAll('.scene-object .object-select')[1]));
+return { passed: failures.length === 0, checks, failures };

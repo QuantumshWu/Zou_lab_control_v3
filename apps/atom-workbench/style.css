@@ -160,13 +160,19 @@ input[aria-invalid=true], input.invalid { border-color: var(--red-dark); }
 .page-title > .summary { flex: 1; min-width: 0; color: var(--muted-ink); padding-bottom: var(--cap-lift); font-variant-numeric: tabular-nums; }
 /* The levels chart's one tag: what its shift includes (B + 光镊); a warning only when it is undefined. */
 .shift-tag { flex: 0 1 auto; min-width: 0; height: var(--control); align-content: center; padding: 0 var(--chip-pad-x) var(--cap-lift); border-radius: var(--radius); background: var(--bg); color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.model-scope { flex: none; display: flex; flex-wrap: wrap; gap: 0 var(--row-gap); padding: 0 var(--window-pad); color: var(--orange-dark); white-space: normal; overflow-wrap: anywhere; }
+/* The band under the status line (app.ts statusBand): always there, two lines high -- a solve's course (its nodes
+ * and the line under them), else the model-scope notes cut to two lines (whole in its tooltip and in 详情). */
+.status-band { flex: none; height: calc(2 * var(--font-line)); display: flex; align-items: center; overflow: hidden; }
+.status-band > * { flex: 1; min-width: 0; }
+.model-scope { display: block; max-height: 100%; padding: 0 var(--window-pad); color: var(--orange-dark); white-space: normal; overflow-wrap: anywhere;
+  line-height: var(--font-line); overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+.model-scope > .scope-note + .scope-note::before { content: " "; }
 .model-scope[hidden] { display: none; }
 .model-scope > .scope-head { font-weight: 600; }
 /* ---------- a running motion solve's course (solve-progress.ts) ---------- */
 /* Its nodes -- a dot, its words and the line under them -- joined by links, done up to the node in progress; the gauge
  * and its words beside them, on the next line where they do not fit. */
-.solve-progress { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: var(--row-gap) calc(2 * var(--row-gap)); padding: 0 var(--window-pad); font-variant-numeric: tabular-nums; }
+.solve-progress { display: flex; flex-wrap: nowrap; overflow: hidden; align-items: center; gap: var(--row-gap) calc(2 * var(--row-gap)); padding: 0 var(--window-pad); font-variant-numeric: tabular-nums; }
 .solve-progress[hidden], .solve-progress [hidden] { display: none; }
 .course { flex: 0 1 auto; display: flex; align-items: flex-start; min-width: 0; margin: 0; padding: 0; list-style: none; }
 .course-node { flex: none; display: grid; grid-template-columns: var(--dot) auto; column-gap: var(--dot-gap); align-items: center; line-height: var(--font-line); white-space: nowrap; }
@@ -197,7 +203,7 @@ input[aria-invalid=true], input.invalid { border-color: var(--red-dark); }
 
 /* The level page's population row: what colours the cards, the fixed scale, F totals, 计算. */
 .population-toolbar { flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: var(--row-gap) var(--section-gap); }
-#population-mode { flex: none; width: auto; }
+#population-mode { flex: none; width: auto; min-width: var(--combo-min, 0px); }
 .population-time-value { min-width: 9ch; text-align: right; padding-bottom: var(--cap-lift); color: var(--muted-ink); font-variant-numeric: tabular-nums; }
 .population-note { padding-bottom: var(--cap-lift); color: var(--orange-dark); }
 /* Populations shown outside the tolerance (ui-design.md §6.16): their estimated error, marked. */
@@ -225,7 +231,8 @@ input[type=range]:hover::-webkit-slider-thumb { background: var(--accent-hover);
 .selection-index circle, .state-selection-number circle { fill: var(--orange-dark); }
 .selection-index text, .state-selection-number text { fill: var(--surface); }
 .state-selection-number { pointer-events: none; }
-.compact-readout { display: flex; flex-wrap: wrap; align-items: center; gap: var(--row-gap) var(--section-gap); color: var(--muted-ink); font-variant-numeric: tabular-nums; }
+.compact-readout { display: flex; flex-wrap: wrap; align-items: center; gap: var(--row-gap) var(--section-gap); color: var(--muted-ink); font-variant-numeric: tabular-nums;
+  /* One line high whatever font draws its marks (a fallback font's taller ⁻²⁹ never grows the row). */ line-height: var(--font-line); }
 .compact-readout:empty { display: none; }
 .selection-actions { display: flex; align-items: center; flex-wrap: wrap; gap: var(--row-gap); }
 .mark-editor { margin-left: auto; display: flex; align-items: center; gap: var(--row-gap); }

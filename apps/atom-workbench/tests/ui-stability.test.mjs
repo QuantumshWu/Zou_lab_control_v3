@@ -1,0 +1,40 @@
+// Nothing in the window moves when the user acts (tests/ui-stability.page.js, evaluated in the built page):
+// the built dist/index.html loaded in headless Edge at 1920x1080 over the DevTools protocol, the default scene,
+// no solver (its calls fail as they do without one). Skipped where Edge is not installed.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {spawn} from 'node:child_process';
+import {existsSync,readFileSync,rmSync} from 'node:fs';
+import {fileURLToPath,pathToFileURL} from 'node:url';
+import {dirname,join} from 'node:path';
+import {tmpdir} from 'node:os';
+
+const here=dirname(fileURLToPath(import.meta.url)),page=join(here,'../dist/index.html');
+const edge=['C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe','C:/Program Files/Microsoft/Edge/Application/msedge.exe'].find(existsSync);
+const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+
+test('no interaction moves what stands around it (headless Edge, 1920x1080)',{skip:!edge&&'Edge is not installed',timeout:180000},async()=>{
+  assert.ok(existsSync(page),'build first: node scripts/build.mjs');
+  const profile=join(tmpdir(),`atom-ui-stability-${process.pid}`),port=9500+process.pid%400;
+  const browser=spawn(edge,['--headless=new','--screen-info={1920x1080}','--window-size=1920,1080','--force-device-scale-factor=1','--disable-gpu',
+    '--allow-file-access-from-files','--no-first-run',`--user-data-dir=${profile}`,`--remote-debugging-port=${port}`,'about:blank'],{stdio:'ignore'});
+  try{
+    let target;
+    for(let i=0;i<100&&!target;i++){try{target=(await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find(t=>t.type==='page');}catch{await sleep(100);}}
+    assert.ok(target,'Edge did not answer');
+    const socket=new WebSocket(target.webSocketDebuggerUrl);await new Promise(resolve=>socket.addEventListener('open',resolve));
+    let id=0;const waiting=new Map();
+    socket.addEventListener('message',event=>{const m=JSON.parse(event.data);if(m.id&&waiting.has(m.id)){waiting.get(m.id)(m);waiting.delete(m.id);}});
+    const call=(method,params={})=>new Promise(resolve=>{const n=++id;waiting.set(n,resolve);socket.send(JSON.stringify({id:n,method,params}));});
+    await call('Emulation.setDeviceMetricsOverride',{width:1920,height:1080,deviceScaleFactor:1,mobile:false});
+    await call('Page.navigate',{url:pathToFileURL(page).href});
+    // The default scene's levels chart drawn (the page analyses it at once; the solver's calls fail without one).
+    for(let i=0;i<100;i++){await sleep(100);const ready=await call('Runtime.evaluate',{expression:"document.querySelectorAll('.level-node').length>0",returnByValue:true});if(ready.result?.result?.value)break;}
+    const answer=await call('Runtime.evaluate',{expression:`(async()=>{${readFileSync(join(here,'ui-stability.page.js'),'utf8')}})()`,awaitPromise:true,returnByValue:true,timeout:150000});
+    socket.close();
+    assert.equal(answer.result?.exceptionDetails,undefined,answer.result?.exceptionDetails?.exception?.description);
+    const result=answer.result.result.value;
+    assert.ok(result.checks.length>=20,`checks run: ${result.checks.length}`);
+    assert.deepEqual(result.failures,[]);
+  }finally{browser.kill();await sleep(500);try{rmSync(profile,{recursive:true,force:true});}catch{}}
+});

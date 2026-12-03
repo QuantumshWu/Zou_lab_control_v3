@@ -4,8 +4,8 @@
 import {Field,alignUnitPickers,form,row as fieldRow,sectionTitle,shareLabelColumn,type FieldSpec} from '../../desktop/ui/src/fluent/form.js';
 import {Dialog,confirm} from '../../desktop/ui/src/fluent/dialog.js';
 import {command,type Command} from '../../desktop/ui/src/fluent/button.js';
-import {element,reconcileChildren,setElided,setTitle,type Value} from '../../desktop/ui/src/fluent/dom.js';
-import {comboFace} from '../../desktop/ui/src/fluent/combo.js';
+import {element,keepPlace,reconcileChildren,setElided,setTitle,type Value} from '../../desktop/ui/src/fluent/dom.js';
+import {ComboBox} from '../../desktop/ui/src/fluent/combo.js';
 import {TreeCombo,type TreeGroup} from '../../desktop/ui/src/fluent/tree_combo.js';
 import {StatusStrip,type StatusWord} from '../../desktop/ui/src/fluent/status.js';
 import {TabWidget} from '../../desktop/ui/src/fluent/tabs.js';
@@ -153,7 +153,11 @@ strip.trailing.prepend(detailsCommand.root);
 const scopeLine=element('div','model-scope');scopeLine.id='model-scope';scopeLine.setAttribute('role','note');scopeLine.hidden=true;
 // Under the status line while a motion solve runs: its course, step by step (solve-progress.ts).
 const courseStrip=new CourseStrip();courseStrip.root.id='solve-progress';
-workbench.prepend(header,strip.root,courseStrip.root,scopeLine);
+// One band under the status line, always there and one height (ui-design.md §6.19, §6.21): a running motion solve's
+// course, else the model-scope notes, else nothing -- a solve starting or ending, or notes coming and going, never
+// moves the workspace under it.
+const statusBand=element('div','status-band');statusBand.append(courseStrip.root,scopeLine);
+workbench.prepend(header,strip.root,statusBand);
 
 // The three analysis pages and 详情 (v3 FluentTabWidget); each page's own controls on its title
 // row. The analysis pages hold data only; what it means is on 详情.
@@ -360,7 +364,7 @@ function refreshStatus():void{
   const busy=currentSolverBusy();
   strip.show(text+tail,word);if(full)setTitle(strip.root,full+tail);strip.setActionVisible(busy);
   detailsCommand.hidden=!currentSolverError();
-  const shown=shownCourse(),now=performance.now();courseStrip.show(shown&&courseView(shown,now));
+  const shown=shownCourse(),now=performance.now();courseStrip.show(shown&&courseView(shown,now));showScope();
   // The countdown says its next value when it changes, at least once a second; the course's clock at its next second.
   clearTimeout(countdownTimer);const changes=[busy?remainingTime()?.changesInMs:undefined,shown&&clockChangesInMs(now-shown.startedAt,currentStep(shown).sinceMs)].filter((ms):ms is number=>ms!==undefined);
   if(changes.length)countdownTimer=window.setTimeout(refreshStatus,Math.min(1000,...changes));
@@ -576,7 +580,8 @@ function selectControl(parent:HTMLElement,label:string,value:string,options:[str
   if(label==='参考态'){
     const tree=new TreeCombo(changed);tree.setTree(stateTree(allLevels(),scene.references),value,'跟随动力学初态');tree.root.setAttribute('aria-label',label);treeOwners.set(tree.root,tree);const r=fieldRow(label,tree.root);r.classList.add('choice-field');parent.append(r);return tree.root;
   }
-  const el=element('select');el.setAttribute('aria-label',label);el.append(comboFace(el),...options.map(([v,t])=>new Option(t,v)));el.value=value;el.onchange=()=>changed(el.value);const r=fieldRow(label,el);r.classList.add('choice-field');parent.append(r);return el;
+  const box=new ComboBox(picked=>changed(String(picked)));box.setChoices(options.map(([v,t])=>[v,t] as [Value,string]));box.value=value;
+  const el=box.root;el.setAttribute('aria-label',label);const r=fieldRow(label,el);r.classList.add('choice-field');parent.append(r);return el;
 }
 function disposeTrees(host:HTMLElement):void{host.querySelectorAll<HTMLSelectElement>('select.tree-combo').forEach(node=>treeOwners.get(node)?.dispose());}
 /** Presets are commands, not modes. Rendering never selects or re-applies one. */
@@ -812,9 +817,9 @@ function frequencySection(f:HTMLElement,object:DefinedFrequency,readout:Frequenc
 }
 /** 初态 (ui-design.md §3): one description, edited here only -- a kind, then what that kind needs. */
 // Four kinds do not fit the scene panel side by side: a combo box.
-const initialKind={root:element('select','initial-kind'),setCurrent(kind:string){if(this.root.value!==kind)this.root.value=kind;}};
-initialKind.root.append(comboFace(initialKind.root),...INITIAL_KINDS.map(([kind,words])=>new Option(words,kind)));initialKind.root.setAttribute('aria-label','初态类型');
-initialKind.root.onchange=()=>{const kind=initialKind.root.value as InitialKind,levels=allLevels();applyInitial(startingSpec(kind,initialSpec(scene),levels));if(kind==='weights')void editInitialWeights();};
+const initialKindBox=new ComboBox(picked=>{const kind=picked as InitialKind,levels=allLevels();applyInitial(startingSpec(kind,initialSpec(scene),levels));if(kind==='weights')void editInitialWeights();});
+initialKindBox.root.classList.add('initial-kind');initialKindBox.setChoices(INITIAL_KINDS.map(([kind,words])=>[kind,words] as [Value,string]));
+const initialKind={root:initialKindBox.root,setCurrent(kind:string){initialKindBox.value=kind;}};initialKind.root.setAttribute('aria-label','初态类型');
 const unpolarizedChoice=new Segmented(manifold=>applyInitial({kind:'unpolarized',manifold:manifold as UnpolarizedManifold}));
 unpolarizedChoice.setChoices(UNPOLARIZED);unpolarizedChoice.root.setAttribute('aria-label','未极化的流形');
 const initialFields=new Map<string,BoundField>();
@@ -915,12 +920,14 @@ function selectionReadout(a:Analysis,l:Laser|undefined):string{
   const pickers=`<div class="selection-top"><div class="selection-pair"><div class="selection-endpoint">${badge('first',1)}<div id="label-first"></div></div><div id="label-swap"></div><div class="selection-endpoint">${badge('second',2)}<div id="label-second"></div></div></div><button class="quiet" id="clear-selection"${from||to?'':' disabled'}>清除</button></div>`;
   const actions=`<div class="selection-actions"><button class="quiet" id="use-as-initial"${physical?'':' disabled'}>设为初态</button><button class="quiet" id="monitor-selected"${[from,to].some(id=>id&&getLevel(id))?'':' disabled'}>观察布居</button><div class="mark-editor"><input id="mark-text" maxlength="32" aria-label="能级标记" placeholder="标记" value="${esc(target&&physical?scene.marks[target]??'':'')}"${physical?'':' disabled'}><button id="save-mark"${physical?'':' disabled'}>标记</button></div></div>`;
   pairValue=pairZeroField=undefined;
-  if(!from||!to)return pickers+actions;
+  // Without two states the readout keeps its rows, each value a dash in its slot: picking the pair fills them in
+  // place and moves nothing (the panel never grows when a state is picked).
+  const slot=(label:string,value:string,width:string,title='')=>`<span${title?` title="${title}"`:''}>${label} <b class="slot ${width}">${value}</b></span>`;
+  if(!from||!to)return `${pickers}<div id="pair-frequency-slot"></div><div class="compact-readout">${slot('|d|','—','dipole')}<span>p₂ <b class="slot percent">—</b></span></div>${actions}`;
   const defined=a.spectroscopy?.status!=='unresolved';
   pairValue=defined?photonValue(from,to):undefined;pairZeroField=photonValue(from,to,true);
   const first=getLevel(from),second=getLevel(to);let coupling='';
   // Each reading in a slot as wide as its longest value, so none moves another.
-  const slot=(label:string,value:string,width:string,title='')=>`<span${title?` title="${title}"`:''}>${label} <b class="slot ${width}">${value}</b></span>`;
   if(first&&second){const referenceLaser=selectedBeam(l)?l:scene.lasers[0],transition=defined&&referenceLaser?spectroscopyCoupling(a,referenceLaser,first.id,second.id):undefined;coupling=!defined?'<span>背景矩元未定义</span>':transition?(transition.allowed?slot('|d|',`${measuredNumber(Math.abs(transition.amplitudeCM)/1e-29,4)} × 10⁻²⁹ C·m`,'dipole','与所示背景能级使用同一基底的电偶极矩元')+(l&&selectedBeam(l)?slot(l.enabled?'Ω/2π':'Ω/2π（停用预览）',`${measuredNumber(transition.rabiMHz,4)} MHz`,'rabi'):''):'<span>E1 禁戒</span>'):'';}
   else coupling='<span>参考能级</span>';
   if(first&&second&&defined&&!scene.lasers.length){const bare=dipoleBetweenStates(first.id,second.id,a.fieldMagnitudeG);coupling=bare.allowed?slot('|d|',`${measuredNumber(Math.abs(bare.amplitudeCM)/1e-29,4)} × 10⁻²⁹ C·m`,'dipole','无光背景的磁场本征态偶极矩元'):'<span>E1 禁戒</span>';}
@@ -1210,8 +1217,11 @@ function renderDetailsPage():void{
 }
 
 // The levels page's population row: what the cards are coloured by, the scale and the F totals.
-const populationMode$=element('select');populationMode$.id='population-mode';populationMode$.setAttribute('aria-label','能级布居着色');
-const populationModeFace=comboFace(populationMode$),meanOption=new Option('长期布居 p̄','mean');populationMode$.append(populationModeFace,meanOption,new Option('指定时刻 p(t)','time'));
+// FluentComboBox: as wide as its widest choice, whichever is picked (a raw select was as wide as the picked one).
+const populationModeBox=new ComboBox(value=>{populationMode=value as 'mean'|'time';update();});
+const populationMode$=populationModeBox.root;populationMode$.id='population-mode';populationMode$.setAttribute('aria-label','能级布居着色');
+/** The mode's choices, the long-time one named for what it is (a resting atom's p̄ while motion is on). */
+function showPopulationModes(meanText:string):void{populationModeBox.setChoices([['mean',meanText],['time','指定时刻 p(t)']]);populationModeBox.value=populationMode;}
 /** p̄(T)'s time T: 1 s · 100 ms (in the toolbar beside the mode; there is no t → ∞). p̄(T) is the
  * population at t = T with only the fast oscillations around T averaged out, not an average over
  * 0–T. A mean run returns both, so changing T shows the other from the cache. */
@@ -1223,7 +1233,6 @@ function horizonText(us:number):string{return us===1e6?'1 s':us===1e5?'100 ms':d
  * solver's echo). While no converged mean is here (pending, refused or unresolved), the horizon
  * being asked for. */
 function meanSymbol(result=currentResult()):string{const mean=result?.mean;return `p̄(${horizonText(mean?.converged&&mean.horizonUs!==undefined?mean.horizonUs:dynamics().meanHorizonUs)})`;}
-populationMode$.onchange=()=>{populationMode=populationMode$.value as 'mean'|'time';update();};
 const populationTime=element('input');populationTime.type='range';populationTime.id='population-time';populationTime.setAttribute('aria-label','布居时间');
 populationTime.oninput=()=>{populationTimeIndex=Number(populationTime.value);update();};
 const populationTimeValue=element('span','population-time-value');populationTimeValue.id='population-time-value';
@@ -1239,7 +1248,7 @@ function populationToolbar():void{
   const snap=populationSnapshot(),result=currentResult(),p=snap.populations;
   if(populationMode$.value!==populationMode)populationMode$.value=populationMode;
   // With motion on p̄(T) is the internal state's, the atom at rest at the focus: named so.
-  const meanText=motionOn()?'静止原子 p̄':'长期布居 p̄';if(meanOption.text!==meanText)meanOption.text=meanText;
+  const meanText=motionOn()?'静止原子 p̄':'长期布居 p̄';showPopulationModes(meanText);
   populationMode$.title=motionOn()?'静止原子 p̄：原子静止于光镊焦点时内态的长期布居（运动只进入时间演化）':'';
   meanHorizon.setCurrent(HORIZONS.find(([,us])=>us===dynamics().meanHorizonUs)![0]);
   const timed=populationMode==='time'&&!!result;populationTime.hidden=!timed;populationTimeValue.hidden=!timed;
@@ -1361,7 +1370,7 @@ function renderDynamics(a:Analysis):void{
   const plotOptions={showTotalExcited:false,timeUnit:d.durationUnit,scale:populationScale,viewportWidth:host.clientWidth,initialId:singleInitialId(),meanLabel:meanSymbol(raw),
     ...(open===undefined?{}:{cursor:Number(open)})};
   const stopped=stoppedHere(),waiting=`<div class="empty-state">${currentSolverError()?esc(solverText(currentSolverError())):stopped?'计算已停止':'正在求解当前场景…'}</div>`;
-  motionViewControl.root.hidden=!motionOn();motionViewControl.setCurrent(shown);populationScaleControl.root.hidden=shown!=='populations';
+  motionViewControl.root.hidden=!motionOn();motionViewControl.setCurrent(shown);keepPlace(populationScaleControl.root,shown==='populations');
   const distribution=shown==='momentum'||shown==='position'?shown:undefined;
   distributionToolbar(!refusal&&motion&&distribution?distributions(motion,distribution,distributionAxis):undefined,raw?.timesUs??[]);
   const reference=motion?.classical.map(inside=>!inside),referenceLegend=reference?.some(Boolean)?`<span class="population-legend accuracy-legend" title="${esc(REFERENCE_WORDS)}"><span class="accuracy-swatch reference-swatch" aria-hidden="true"></span>验证范围之外（k_BT &lt; ${SEMICLASSICAL_REGIME}ħω），仅供参考</span>`:'';
@@ -1428,9 +1437,11 @@ let scopeNotes:ScopeNote[]=[];
 function renderScope(a:Analysis):void{
   try{scopeNotes=modelScope(scene,a);}catch(error){scopeNotes=[{laserIds:[],kind:'outside-resonance',text:message(error)}];}
   const markup=scopeNotes.length?`<span class="scope-head">超出模型范围（结果照常给出）：</span>${scopeNotes.map(note=>`<span class="scope-note" data-scope-kind="${note.kind}">${esc(note.text)}</span>`).join('')}`:'';
-  if(scopeLine.dataset.markup!==markup){scopeLine.dataset.markup=markup;scopeLine.innerHTML=markup;}
-  scopeLine.hidden=!scopeNotes.length;
+  if(scopeLine.dataset.markup!==markup){scopeLine.dataset.markup=markup;scopeLine.innerHTML=markup;setTitle(scopeLine,scopeLine.textContent??'');}
+  showScope();
 }
+/** The band shows the scope notes while no course runs in it (they are said again in 详情). */
+function showScope():void{scopeLine.hidden=!scopeNotes.length||!courseStrip.root.hidden;}
 /** 方向与偏振's legend: |B| and each field, every beam in its colour; the selected beam's ∠(k, B)
  * and σ⁻/π/σ⁺ (as in the inspector), each number in a slot as wide as its longest value. */
 function renderSpaceLegend(a:Analysis):void{
