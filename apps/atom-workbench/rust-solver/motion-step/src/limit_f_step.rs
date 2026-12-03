@@ -12,11 +12,13 @@ thread_local! {
         a.taylor = 3;
         a.magnus2 = true;
         a.timing = std::env::var("LIMF_KTIME").is_ok();
+        a.warm = std::env::var("LIMF_WARM").is_ok();
         a.small_store = std::env::var("LIMF_SMALLSTORE").is_ok();
         a.force_points = std::env::var("LIMF_FPTS").ok().map_or(0, |v| v.parse().unwrap());
         let mut b = crate::limit_f::Kernel::default();
         b.taylor = 3;
         b.magnus2 = true;
+        b.warm = std::env::var("LIMF_WARM").is_ok();
         b.small_store = std::env::var("LIMF_SMALLSTORE").is_ok();
         (a, b)
     });
@@ -953,6 +955,18 @@ pub(crate) static ONE_PASS: std::sync::atomic::AtomicU8 = std::sync::atomic::Ato
 /// Book the dropped pairs against the predicted kick (`StepIn::kick_scale`).
 pub(crate) static KICK_SCALED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The kernels' warm-start rounds (0..7) and fallbacks ([8]).
+pub(crate) fn warm_rounds() -> [u64; 9] {
+    KERNELS.with(|k| {
+        let k = k.borrow();
+        let mut r = k.0.warm_rounds;
+        for i in 0..9 {
+            r[i] += k.1.warm_rounds[i];
+        }
+        r
+    })
+}
+
 /// Reuse the step's decomposition and couplings for the piece before a jump and the pieces after it.
 pub(crate) static REUSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -1205,6 +1219,7 @@ pub(crate) fn mstep_init() {
         crate::limit_f::FAST_ABS.store(b("LIMF_FASTABS"), Relaxed);
         crate::limit_f::FIX35.store(b("LIMF_FIX35"), Relaxed);
         crate::limit_f::FIXN.store(b("LIMF_FIXN"), Relaxed);
+        crate::limit_f::EIGF.store(f("LIMF_EIGF", 7.0) as u64, Relaxed);
         crate::limit_f::CEXP2.store(b("LIMF_CEXP2"), Relaxed);
         crate::limit_f::LEGC.store(b("LIMF_LEGC"), Relaxed);
         crate::limit_f::FILON_PARTIAL.store(f("LIMF_FPART", 0.0) > 0.0, Relaxed);
