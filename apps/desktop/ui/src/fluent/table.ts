@@ -32,6 +32,8 @@ export class TableView<R> {
   private editing: { key: string; column: string; input: HTMLInputElement } | null = null;
   private live = true;
   chosen: (key: string) => void = () => {};
+  /** A row's data attributes (`data-*`), for what finds the row by them (a page's delegated clicks, its focus). */
+  data: (row: R) => Record<string, string> = () => ({});
 
   /** The words the column widths were measured for (laid out again only when a header's words change). */
   private measured = "";
@@ -133,6 +135,7 @@ export class TableView<R> {
 
   private fill(entry: TableRow<R>, fresh: boolean): void {
     for (const [name, on] of Object.entries(this.classes(entry.row))) entry.node.classList.toggle(name, on);
+    for (const [name, value] of Object.entries(this.data(entry.row))) if (entry.node.dataset[name] !== value) entry.node.dataset[name] = value;
     for (const column of this.columns) {
       const cell = entry.cells.get(column.key)!;
       if (column.tip) setTitle(cell, column.tip(entry.row));

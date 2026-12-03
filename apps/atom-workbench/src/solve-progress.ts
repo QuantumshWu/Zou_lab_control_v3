@@ -171,5 +171,7 @@ export class CourseStrip {
       setText(this.gaugeWords,gauge.words);setTitle(this.gauge,gauge.title);setTitle(this.gaugeWords,gauge.title);
     }
     setText(this.words,view.words);
+    // The whole course in the root's tooltip: on the status line it is one line, cut where the line is short.
+    setTitle(this.root,[view.nodes.map(n=>n.detail?`${n.label}（${n.detail}）`:n.label).join(' → '),gauge?.words??'',view.words].filter(Boolean).join('　'));
   }
 }

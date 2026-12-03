@@ -750,3 +750,23 @@ dialog.dialog::backdrop { background: transparent; }
 .table-cell > input { flex: 1; width: 0; min-width: 0; height: calc(var(--table-row-h) - 2 * var(--edge)); padding-top: 0; text-align: right; }
 .table-cell.left > input { text-align: left; }
 .table-view.disabled { color: var(--disabled-ink); pointer-events: none; }
+
+/* ---------- a reading in a fixed slot ------------------------------------ */
+/* A number right-aligned in a slot as wide as its longest value (tabular digits), so a value of another length
+ * never moves what stands after it; a page gives each kind of slot its width (.slot.percent { min-width: 7ch }). */
+.slot { display: inline-block; text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; font-weight: 400; color: var(--text); }
+
+/* ---------- a native disclosure (details/summary), as InfoTree's ---------- */
+/* Its summary a control high, InfoTree's chevron before its words, turned while it is closed. */
+details > summary { display: flex; align-items: center; gap: var(--row-gap); min-height: var(--control); padding-bottom: var(--cap-lift); list-style: none; cursor: pointer; font-weight: var(--heading-weight); }
+details > summary::-webkit-details-marker { display: none; }
+details > summary::before { content: ''; flex: none; width: var(--info-chevron-box); height: var(--info-chevron-box); background: var(--grey); -webkit-mask: var(--info-chevron-mask) center / 100% 100% no-repeat; mask: var(--info-chevron-mask) center / 100% 100% no-repeat; rotate: -90deg; }
+details[open] > summary::before { rotate: none; }
+details > summary > span { font-weight: 400; color: var(--muted-ink); }
+
+/* ---------- a native slider (input type=range) -------------------------- */
+/* A segment rim's track in NEUTRAL_FILL, a check box's disk in ACCENT (ACCENT_HOVER under the pointer). */
+input[type=range] { flex: 1 1 calc(3 * var(--control)); max-width: calc(5 * var(--control)); min-width: var(--control); height: var(--control); padding: 0; border: 0; background: transparent; cursor: pointer; appearance: none; }
+input[type=range]::-webkit-slider-runnable-track { height: var(--segment-rim); border-radius: var(--radius); background: var(--neutral-fill); }
+input[type=range]::-webkit-slider-thumb { appearance: none; width: var(--check-size); height: var(--check-size); margin-top: calc((var(--segment-rim) - var(--check-size)) / 2); border-radius: 50%; background: var(--accent); }
+input[type=range]:hover::-webkit-slider-thumb { background: var(--accent-hover); }

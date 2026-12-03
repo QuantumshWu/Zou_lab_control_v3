@@ -4,8 +4,8 @@
 import {Field,alignUnitPickers,form,row as fieldRow,sectionTitle,shareLabelColumn,type FieldSpec} from '../../desktop/ui/src/fluent/form.js';
 import {Dialog,confirm} from '../../desktop/ui/src/fluent/dialog.js';
 import {command,type Command} from '../../desktop/ui/src/fluent/button.js';
-import {element,reconcileChildren,setElided,setTitle,type Value} from '../../desktop/ui/src/fluent/dom.js';
-import {comboFace} from '../../desktop/ui/src/fluent/combo.js';
+import {element,keepPlace,reconcileChildren,setElided,setTitle,type Value} from '../../desktop/ui/src/fluent/dom.js';
+import {ComboBox} from '../../desktop/ui/src/fluent/combo.js';
 import {TreeCombo,type TreeGroup} from '../../desktop/ui/src/fluent/tree_combo.js';
 import {StatusStrip,type StatusWord} from '../../desktop/ui/src/fluent/status.js';
 import {TabWidget} from '../../desktop/ui/src/fluent/tabs.js';
@@ -13,6 +13,7 @@ import {Menu} from '../../desktop/ui/src/fluent/menu.js';
 import {setMiddle} from '../../desktop/ui/src/fluent/elide.js';
 import {drawBadges} from '../../desktop/ui/src/pulse/widgets.js';
 import {Segmented,setChecked,switchButton,checkBox} from '../../desktop/ui/src/fluent/toggles.js';
+import {TableView} from '../../desktop/ui/src/fluent/table.js';
 import {clickState,keepLabels,labelled,swapLabels,withLabel,type LabelSlot,type StateLabels} from './transition-choice.js';
 import {offsetReading,photonFrequencyMHz,setReferenceOffset} from './reference-energy.js';
 import {typedDigits,type Reading} from './unit-input.js';
@@ -149,17 +150,23 @@ header.append(identity,summaryLine,inspectorToggle.root,examplesCommand.root,imp
 const strip=new StatusStrip({action:['停止',()=>stopSolve()]});strip.root.id='status';strip.text.id='status-text';
 const detailsCommand=command('详情',()=>showView('details'),{role:'quiet'});detailsCommand.hidden=true;
 strip.trailing.prepend(detailsCommand.root);
-// 超出模型范围: under the status line on every page, while a laser's effect is outside the model.
-const scopeLine=element('div','model-scope');scopeLine.id='model-scope';scopeLine.setAttribute('role','note');scopeLine.hidden=true;
-// Under the status line while a motion solve runs: its course, step by step (solve-progress.ts).
+// Outside the model's scope (ui-design.md §6.19): a short mark on the status line, its place always kept, the notes
+// whole in its tooltip and in 详情, where a click on it goes.
+const scopeMark=command('超出模型范围',()=>showView('details'),{role:'quiet'});scopeMark.root.id='model-scope';
+scopeMark.root.classList.add('scope-mark');keepPlace(scopeMark.root,false);
+strip.trailing.prepend(scopeMark.root);
+// While a motion solve runs: its course, step by step (solve-progress.ts).
 const courseStrip=new CourseStrip();courseStrip.root.id='solve-progress';
-workbench.prepend(header,strip.root,courseStrip.root,scopeLine);
+// A running motion solve's course stands on the status line itself, one line high, after its words (cut where the
+// line is short, whole in its tooltip): a solve starting or ending never moves the workspace under it.
+strip.text.after(courseStrip.root);
+workbench.prepend(header,strip.root);
 
 // The three analysis pages and 详情 (v3 FluentTabWidget); each page's own controls on its title
 // row. The analysis pages hold data only; what it means is on 详情.
 const tabs=new TabWidget();tabs.root.classList.add('main-tabs');
 const page=(key:View,markup:string)=>{const node=element('div',`atom-page ${key}-page`);node.innerHTML=markup;return node;};
-const levelsPage=page('levels',`<div class="title-row page-title"><span class="shift-tag" id="shift-tag"></span><span class="shift-warning" id="shift-warning"></span><span class="spacer"></span><span id="levels-commands"></span></div>
+const levelsPage=page('levels',`<div class="title-row page-title"><span class="chip shift-tag" id="shift-tag"></span><span class="shift-warning" id="shift-warning"></span><span class="spacer"></span><span id="levels-commands"></span></div>
 <div class="population-toolbar" id="population-toolbar"></div><div class="chart-surface" id="levels-chart"></div>
 <div id="selection-readout" class="state-selection-panel"></div><section class="details-card" id="levels-details"></section>`);
 const dynamicsPage=page('dynamics',`<div class="title-row page-title"><span class="summary" id="dynamics-beams"></span><span id="dynamics-commands"></span></div>
@@ -407,7 +414,7 @@ function item(kind:ObjectKind,id:string,index:number,name:string,sub:string,enab
   div.append(button,...(toggle?[toggle]:[element('span','object-toggle-gap')]),remove);return div;
 }
 /** The tweezer's badge (tweezer.ts), in the scene list and the 3D legend. */
-function tweezerBadge():HTMLElement{const badge=element('span','tweezer-badge','光镊');badge.title='设为光镊：运动中原子所在的势阱';return badge;}
+function tweezerBadge():HTMLElement{const badge=element('span','chip tweezer-badge','光镊');badge.title='设为光镊：运动中原子所在的势阱';return badge;}
 async function removeObject(kind:ObjectKind,id:string):Promise<void>{
   if(kind==='reference'||kind==='level'){await removeReference(kind,id);return;}
   const object=(kind==='field'?scene.fields:scene.lasers).find(o=>o.id===id);if(!object)return;
@@ -576,7 +583,8 @@ function selectControl(parent:HTMLElement,label:string,value:string,options:[str
   if(label==='参考态'){
     const tree=new TreeCombo(changed);tree.setTree(stateTree(allLevels(),scene.references),value,'跟随动力学初态');tree.root.setAttribute('aria-label',label);treeOwners.set(tree.root,tree);const r=fieldRow(label,tree.root);r.classList.add('choice-field');parent.append(r);return tree.root;
   }
-  const el=element('select');el.setAttribute('aria-label',label);el.append(comboFace(el),...options.map(([v,t])=>new Option(t,v)));el.value=value;el.onchange=()=>changed(el.value);const r=fieldRow(label,el);r.classList.add('choice-field');parent.append(r);return el;
+  const box=new ComboBox(picked=>changed(String(picked)));box.setChoices(options.map(([v,t])=>[v,t] as [Value,string]));box.value=value;
+  const el=box.root;el.setAttribute('aria-label',label);const r=fieldRow(label,el);r.classList.add('choice-field');parent.append(r);return el;
 }
 function disposeTrees(host:HTMLElement):void{host.querySelectorAll<HTMLSelectElement>('select.tree-combo').forEach(node=>treeOwners.get(node)?.dispose());}
 /** Presets are commands, not modes. Rendering never selects or re-applies one. */
@@ -812,9 +820,9 @@ function frequencySection(f:HTMLElement,object:DefinedFrequency,readout:Frequenc
 }
 /** 初态 (ui-design.md §3): one description, edited here only -- a kind, then what that kind needs. */
 // Four kinds do not fit the scene panel side by side: a combo box.
-const initialKind={root:element('select','initial-kind'),setCurrent(kind:string){if(this.root.value!==kind)this.root.value=kind;}};
-initialKind.root.append(comboFace(initialKind.root),...INITIAL_KINDS.map(([kind,words])=>new Option(words,kind)));initialKind.root.setAttribute('aria-label','初态类型');
-initialKind.root.onchange=()=>{const kind=initialKind.root.value as InitialKind,levels=allLevels();applyInitial(startingSpec(kind,initialSpec(scene),levels));if(kind==='weights')void editInitialWeights();};
+const initialKindBox=new ComboBox(picked=>{const kind=picked as InitialKind,levels=allLevels();applyInitial(startingSpec(kind,initialSpec(scene),levels));if(kind==='weights')void editInitialWeights();});
+initialKindBox.root.classList.add('initial-kind');initialKindBox.setChoices(INITIAL_KINDS.map(([kind,words])=>[kind,words] as [Value,string]));
+const initialKind={root:initialKindBox.root,setCurrent(kind:string){initialKindBox.value=kind;}};initialKind.root.setAttribute('aria-label','初态类型');
 const unpolarizedChoice=new Segmented(manifold=>applyInitial({kind:'unpolarized',manifold:manifold as UnpolarizedManifold}));
 unpolarizedChoice.setChoices(UNPOLARIZED);unpolarizedChoice.root.setAttribute('aria-label','未极化的流形');
 const initialFields=new Map<string,BoundField>();
@@ -915,12 +923,14 @@ function selectionReadout(a:Analysis,l:Laser|undefined):string{
   const pickers=`<div class="selection-top"><div class="selection-pair"><div class="selection-endpoint">${badge('first',1)}<div id="label-first"></div></div><div id="label-swap"></div><div class="selection-endpoint">${badge('second',2)}<div id="label-second"></div></div></div><button class="quiet" id="clear-selection"${from||to?'':' disabled'}>清除</button></div>`;
   const actions=`<div class="selection-actions"><button class="quiet" id="use-as-initial"${physical?'':' disabled'}>设为初态</button><button class="quiet" id="monitor-selected"${[from,to].some(id=>id&&getLevel(id))?'':' disabled'}>观察布居</button><div class="mark-editor"><input id="mark-text" maxlength="32" aria-label="能级标记" placeholder="标记" value="${esc(target&&physical?scene.marks[target]??'':'')}"${physical?'':' disabled'}><button id="save-mark"${physical?'':' disabled'}>标记</button></div></div>`;
   pairValue=pairZeroField=undefined;
-  if(!from||!to)return pickers+actions;
+  // Without two states the readout keeps its rows, each value a dash in its slot: picking the pair fills them in
+  // place and moves nothing (the panel never grows when a state is picked).
+  const slot=(label:string,value:string,width:string,title='')=>`<span${title?` title="${title}"`:''}>${label} <b class="slot ${width}">${value}</b></span>`;
+  if(!from||!to)return `${pickers}<div id="pair-frequency-slot"></div><div class="compact-readout">${slot('|d|','—','dipole')}<span>p₂ <b class="slot percent">—</b></span></div>${actions}`;
   const defined=a.spectroscopy?.status!=='unresolved';
   pairValue=defined?photonValue(from,to):undefined;pairZeroField=photonValue(from,to,true);
   const first=getLevel(from),second=getLevel(to);let coupling='';
   // Each reading in a slot as wide as its longest value, so none moves another.
-  const slot=(label:string,value:string,width:string,title='')=>`<span${title?` title="${title}"`:''}>${label} <b class="slot ${width}">${value}</b></span>`;
   if(first&&second){const referenceLaser=selectedBeam(l)?l:scene.lasers[0],transition=defined&&referenceLaser?spectroscopyCoupling(a,referenceLaser,first.id,second.id):undefined;coupling=!defined?'<span>背景矩元未定义</span>':transition?(transition.allowed?slot('|d|',`${measuredNumber(Math.abs(transition.amplitudeCM)/1e-29,4)} × 10⁻²⁹ C·m`,'dipole','与所示背景能级使用同一基底的电偶极矩元')+(l&&selectedBeam(l)?slot(l.enabled?'Ω/2π':'Ω/2π（停用预览）',`${measuredNumber(transition.rabiMHz,4)} MHz`,'rabi'):''):'<span>E1 禁戒</span>'):'';}
   else coupling='<span>参考能级</span>';
   if(first&&second&&defined&&!scene.lasers.length){const bare=dipoleBetweenStates(first.id,second.id,a.fieldMagnitudeG);coupling=bare.allowed?slot('|d|',`${measuredNumber(Math.abs(bare.amplitudeCM)/1e-29,4)} × 10⁻²⁹ C·m`,'dipole','无光背景的磁场本征态偶极矩元'):'<span>E1 禁戒</span>';}
@@ -939,7 +949,8 @@ function renderDetails(hostId:string,markup:string):void{
   const host=$(hostId),next=element('div');next.innerHTML=markup;const nodes:HTMLElement[]=[];
   for(const incoming of [...next.children] as HTMLElement[]){
     const existing=[...host.children].find(el=>el.className===incoming.className) as HTMLElement|undefined;
-    if(existing){if(existing.innerHTML!==incoming.innerHTML)existing.innerHTML=incoming.innerHTML;nodes.push(existing);}else nodes.push(incoming);
+    if(existing){if(existing.dataset.markup!==incoming.innerHTML){existing.innerHTML=incoming.innerHTML;existing.dataset.markup=incoming.innerHTML;}nodes.push(existing);}
+    else{incoming.dataset.markup=incoming.innerHTML;nodes.push(incoming);}
   }
   reconcileChildren(host,nodes);
 }
@@ -955,14 +966,36 @@ function bindSelection():void{
 }
 /** The table reads the two-state readout's base and unit (ui-design.md §1.8): the chosen base for
  * every row, or under the zero-field default each row against its own two states at zero field. Only components with Ω ≠ 0 are listed. */
-function transitionTable(transitions:Transition[]):{heading:string;rows:string}{
+type TransitionRow={id:string;from:string;to:string;emission:boolean;component:string;componentTip:string;componentWords:string;frequency:string;rabi:string;strength:number};
+function transitionTable(transitions:Transition[]):{heading:string;rows:TransitionRow[]}{
   const listed=transitions.filter(t=>t.rabiMHz>0),ends=(t:Transition)=>transitionEndpoints(t,referenceStateId(scene.lasers.find(l=>l.id===t.laserId)))!;
   const fixed=pairReadout.fixedBase(scene),relative=fixed?.base.kind!=='absolute';
   const pref=pairReadout.chosenUnit(),unit:DetuningUnit=pref&&isDetuningUnit(pref)?pref:relative?'MHz':'THz';
   return {heading:fixed?readingHeading(fixed.base,scene,unit):`ν − ν(零场) / ${unit}`,rows:listed.map(t=>{
   const endpoints=ends(t),mixed=t.mixedPolarization===true,ν=photonValue(endpoints.fromId,endpoints.toId),origin=fixed?.value??photonValue(endpoints.fromId,endpoints.toId,true);
-  return `<tr data-transition="${esc(t.id)}" data-from-state="${endpoints.fromId}" data-to-state="${endpoints.toId}" tabindex="0"><td title="${endpoints.emission?'受激辐射':'吸收'}">${stateCell(endpoints.fromId)} → ${stateCell(endpoints.toId)}</td><td class="component" title="${mixed?'混合背景态：多个球分量相干耦合':t.mLabelApproximate?`光场 q=${t.q}；mF 是混合本征态的主成分标签，标签之差不是严格的 ΔmF`:`光场 q=${t.q}；原子 Δm=${endpoints.deltaM}`}" aria-label="${mixed?'混合分量':t.q===-1?'sigma minus':t.q===0?'pi':'sigma plus'}">${mixed?'混合':math(t.q===-1?'\\sigma^-':t.q===0?'\\pi':'\\sigma^+')}</td><td class="num frequency">${ν&&origin?formatNumber(inUnit(difference(ν,origin),unit),{digits:relative?9:12,signed:relative}):'—'}</td><td class="num rabi">${measuredNumber(t.rabiMHz,4)}</td><td><div class="strength-cell"><span style="width:${Math.min(100,t.strength*t.weight*100)}%"></span><small>${measuredNumber(t.strength*t.weight,4)}</small></div></td></tr>`;
-}).join('')};}
+  return {id:t.id,from:endpoints.fromId,to:endpoints.toId,emission:endpoints.emission,
+    component:mixed?'混合':math(t.q===-1?'\\sigma^-':t.q===0?'\\pi':'\\sigma^+'),
+    componentTip:mixed?'混合背景态：多个球分量相干耦合':t.mLabelApproximate?`光场 q=${t.q}；mF 是混合本征态的主成分标签，标签之差不是严格的 ΔmF`:`光场 q=${t.q}；原子 Δm=${endpoints.deltaM}`,
+    componentWords:mixed?'混合分量':t.q===-1?'sigma minus':t.q===0?'pi':'sigma plus',
+    frequency:ν&&origin?formatNumber(inUnit(difference(ν,origin),unit),{digits:relative?9:12,signed:relative}):'—',rabi:measuredNumber(t.rabiMHz,4),strength:t.strength*t.weight};
+})};}
+/** 跃迁矩元 as a fluent TableView: its rows found by their transition and its two states (a click picks the pair,
+ * as the arrows do), every column as wide as it declares. */
+const markupCell=(html:()=>string)=>(cell:HTMLElement)=>{const markup=html();if(cell.dataset.markup!==markup){cell.dataset.markup=markup;cell.innerHTML=markup;}};
+const transitionTable$=new TableView<TransitionRow>([
+  {key:'route',title:'参考态 → 末态',left:true,grow:1,fit:'5P₃/₂ · F′=3 · m=−3 → 5P₃/₂ · F′=3 · m=−3',tip:row=>row.emission?'受激辐射':'吸收',
+   control:(row,cell)=>markupCell(()=>`${stateCell(row.from)} → ${stateCell(row.to)}`)(cell)},
+  {key:'component',title:'分量',fit:'混合',tip:row=>row.componentTip,control:(row,cell)=>{markupCell(()=>row.component)(cell);cell.setAttribute('aria-label',row.componentWords);}},
+  {key:'frequency',title:'ν − ν(零场) / MHz',text:row=>row.frequency,fit:'−000 000 000.000 000 000'},
+  {key:'rabi',title:'Ω/2π / MHz',text:row=>row.rabi,fit:'0000.000'},
+  {key:'strength',title:'耦合强度',width:'calc(3 * var(--control))',tip:()=>'相对 D2 stretched cycling 跃迁的偶极强度，并乘当前偏振权重',
+   control:(row,cell)=>markupCell(()=>`<div class="strength-cell"><span style="width:${Math.min(100,row.strength*100)}%"></span><small>${measuredNumber(row.strength,4)}</small></div>`)(cell)},
+],row=>row.id);
+transitionTable$.root.classList.add('transition-table');
+transitionTable$.data=row=>({transition:row.id,fromState:row.from,toState:row.to});
+// The arrows pick a row's pair as a click does (the click is the page's delegated one, by data-transition).
+transitionTable$.chosen=id=>{const row=transitionRows.find(row=>row.id===id);if(row)applyLabels({first:row.from,second:row.to});};
+let transitionRows:TransitionRow[]=[];
 
 // ---------------------------------------------------------------- solver
 /** The page whose results are shown: 详情 reads the last analysis page. */
@@ -1188,10 +1221,19 @@ function largestApproximation(ledger:ApproximationLedger):string[]{
  * all lie under, and the largest of them. The totals above are the engine's; nothing is summed here. */
 function approximationLedger(ledger:ApproximationLedger):string{
   const {places,listed,rest}=ledgerRows(ledger.items),[largest]=rest;
-  const rows=listed.map(item=>`<tr><td>${esc(item.label)}</td><td class="num">${formatNumber(item.estimate*100,{places})}%</td><td>${esc(item.action)}</td></tr>`).join('');
-  const closing=largest?`<tr class="ledger-rest"><td colspan="3">${rest.length} 项各不到 ${formatNumber(.5*10**-places,{digits:1})}%，不逐项列出；其中最大的一项：${esc(largest.label)}，${errorPercent(largest.estimate)}</td></tr>`:'';
-  return ledger.items.length?`<table class="ledger-table"><thead><tr><th>近似</th><th class="num">估计误差</th><th>处理</th></tr></thead><tbody>${rows}${closing}</tbody></table>`:'';
+  ledgerShown=listed.map((item,at)=>({key:String(at),label:item.label,error:`${formatNumber(item.estimate*100,{places})}%`,action:item.action}));
+  const closing=largest?`<p class="note wrap ledger-rest">${rest.length} 项各不到 ${formatNumber(.5*10**-places,{digits:1})}%，不逐项列出；其中最大的一项：${esc(largest.label)}，${errorPercent(largest.estimate)}</p>`:'';
+  return ledger.items.length?`<div class="ledger-slot"></div>${closing}`:'';
 }
+/** The ledger as a fluent TableView (read only), mounted in its slot once 详情's markup is in. */
+type LedgerRow={key:string;label:string;error:string;action:string};
+let ledgerShown:LedgerRow[]=[];
+const ledgerTable$=new TableView<LedgerRow>([
+  {key:'label',title:'近似',left:true,grow:2,text:row=>row.label,tip:row=>row.label},
+  {key:'error',title:'估计误差',text:row=>row.error,fit:'000.000%'},
+  {key:'action',title:'处理',left:true,grow:3,text:row=>row.action,tip:row=>row.action},
+],row=>row.key);
+ledgerTable$.root.classList.add('ledger-table');
 /** 详情's first section: what is computed now -- the quantization axis, the levels chart's scope,
  * the sampling and the solve; then the definitions and the model, written once. */
 function renderDetailsPage():void{
@@ -1206,12 +1248,17 @@ function renderDetailsPage():void{
     `运动：光镊「${tweezer!.name}」中的单个原子在三维中运动（半经典），初始温度 ${withUnit(temperature.value,temperature.unit,{digits:6})}；原子的质心是经典质点，内态按量子跳跃演化。偏振梯度冷却的温度偏低（点粒子模型的限制，见下面“运动”的适用范围）；各轴 k_BT < ${SEMICLASSICAL_REGIME}ħω 的时刻在验证范围之外，仅供参考。能级图的长期布居 p̄(T) 是原子静止于焦点时内态的长期布居。`];
   const markup=`<section class="details-current"><h3>当前计算</h3>${[field,...motionLines,...outside,...scope,...sampling].map(line=>`<p>${esc(line)}</p>`).join('')}${solverDetails()}</section>`;
   const host=$('details-current');if(host.dataset.markup!==markup){host.dataset.markup=markup;host.innerHTML=markup;}
+  const ledgerSlot=host.querySelector('.ledger-slot');
+  if(ledgerSlot){if(ledgerTable$.root.parentElement!==ledgerSlot)ledgerSlot.replaceChildren(ledgerTable$.root);ledgerTable$.setRows(ledgerShown,null);}
   const notes=$('details-static');if(!notes.childElementCount)notes.innerHTML=definitionNotes()+modelNotes();
 }
 
 // The levels page's population row: what the cards are coloured by, the scale and the F totals.
-const populationMode$=element('select');populationMode$.id='population-mode';populationMode$.setAttribute('aria-label','能级布居着色');
-const populationModeFace=comboFace(populationMode$),meanOption=new Option('长期布居 p̄','mean');populationMode$.append(populationModeFace,meanOption,new Option('指定时刻 p(t)','time'));
+// FluentComboBox: as wide as its widest choice, whichever is picked (a raw select was as wide as the picked one).
+const populationModeBox=new ComboBox(value=>{populationMode=value as 'mean'|'time';update();});
+const populationMode$=populationModeBox.root;populationMode$.id='population-mode';populationMode$.setAttribute('aria-label','能级布居着色');
+/** The mode's choices, the long-time one named for what it is (a resting atom's p̄ while motion is on). */
+function showPopulationModes(meanText:string):void{populationModeBox.setChoices([['mean',meanText],['time','指定时刻 p(t)']]);populationModeBox.value=populationMode;}
 /** p̄(T)'s time T: 1 s · 100 ms (in the toolbar beside the mode; there is no t → ∞). p̄(T) is the
  * population at t = T with only the fast oscillations around T averaged out, not an average over
  * 0–T. A mean run returns both, so changing T shows the other from the cache. */
@@ -1223,7 +1270,6 @@ function horizonText(us:number):string{return us===1e6?'1 s':us===1e5?'100 ms':d
  * solver's echo). While no converged mean is here (pending, refused or unresolved), the horizon
  * being asked for. */
 function meanSymbol(result=currentResult()):string{const mean=result?.mean;return `p̄(${horizonText(mean?.converged&&mean.horizonUs!==undefined?mean.horizonUs:dynamics().meanHorizonUs)})`;}
-populationMode$.onchange=()=>{populationMode=populationMode$.value as 'mean'|'time';update();};
 const populationTime=element('input');populationTime.type='range';populationTime.id='population-time';populationTime.setAttribute('aria-label','布居时间');
 populationTime.oninput=()=>{populationTimeIndex=Number(populationTime.value);update();};
 const populationTimeValue=element('span','population-time-value');populationTimeValue.id='population-time-value';
@@ -1239,7 +1285,7 @@ function populationToolbar():void{
   const snap=populationSnapshot(),result=currentResult(),p=snap.populations;
   if(populationMode$.value!==populationMode)populationMode$.value=populationMode;
   // With motion on p̄(T) is the internal state's, the atom at rest at the focus: named so.
-  const meanText=motionOn()?'静止原子 p̄':'长期布居 p̄';if(meanOption.text!==meanText)meanOption.text=meanText;
+  const meanText=motionOn()?'静止原子 p̄':'长期布居 p̄';showPopulationModes(meanText);
   populationMode$.title=motionOn()?'静止原子 p̄：原子静止于光镊焦点时内态的长期布居（运动只进入时间演化）':'';
   meanHorizon.setCurrent(HORIZONS.find(([,us])=>us===dynamics().meanHorizonUs)![0]);
   const timed=populationMode==='time'&&!!result;populationTime.hidden=!timed;populationTimeValue.hidden=!timed;
@@ -1299,13 +1345,13 @@ function renderDynamicsControls(a:Analysis):void{
   monitors.append(summary);const list=element('div','monitor-tree');monitors.append(list);parent.append(monitors);
   monitorAll.disabled=d.monitoredStateIds.length===states.length;monitorNone.disabled=populationDisplayIds(d).length===0;
   // A derived curve: an F group's sum, or with motion 丢失.
-  const curveBox=(id:string,label:string)=>{const box=checkBox(label,on=>{d.monitorMode='manual';d.monitoredGroupIds=on?[...d.monitoredGroupIds!,id]:d.monitoredGroupIds!.filter(g=>g!==id);update();});box.dataset.monitorGroup=id;box.classList.add('monitor-option');setChecked(box,d.monitoredGroupIds!.includes(id));return box;};
+  const curveBox=(id:string,label:string)=>{const box=checkBox(label,on=>{d.monitorMode='manual';d.monitoredGroupIds=on?[...d.monitoredGroupIds!,id]:d.monitoredGroupIds!.filter(g=>g!==id);update();});box.dataset.monitorGroup=id;setChecked(box,d.monitoredGroupIds!.includes(id));return box;};
   const groupBox=(group:typeof POPULATION_GROUPS[number],label=group.label)=>curveBox(group.id,label);
   list.append(groupBox(POPULATION_GROUPS.find(g=>g.id==='F:excited')!),...motionOn()?[curveBox(LOSS_CURVE.id,`${LOSS_CURVE.label}（原子离开光阱）`)]:[]);
   for(const branch of stateTree(states)){
     const section=element('details','monitor-manifold');section.open=branch.heading==='5S₁/₂';section.append(element('summary','',branch.heading));
-    for(const F of branch.children??[]){const rowNode=element('div','monitor-f-row');const ids=F.leaves.map(l=>l.key),group=POPULATION_GROUPS.find(g=>g.members.length===ids.length&&g.members.every(id=>ids.includes(id)))!;rowNode.append(groupBox(group,`${F.heading} 总布居`));const choices=element('div','monitor-list');
-      for(const leaf of F.leaves){const box=checkBox(leaf.label,on=>{d.monitorMode='manual';d.monitoredStateIds=on?[...d.monitoredStateIds,leaf.key]:d.monitoredStateIds.filter(id=>id!==leaf.key);update();});box.dataset.monitor=leaf.key;box.classList.add('monitor-option');box.setAttribute('aria-label','观察 '+leaf.text);setChecked(box,d.monitoredStateIds.includes(leaf.key));choices.append(box);}
+    for(const F of branch.children??[]){const rowNode=element('div','monitor-f-row');const ids=F.leaves.map(l=>l.key),group=POPULATION_GROUPS.find(g=>g.members.length===ids.length&&g.members.every(id=>ids.includes(id)))!;rowNode.append(groupBox(group,`${F.heading} 总布居`));const choices=element('div','checks monitor-list');
+      for(const leaf of F.leaves){const box=checkBox(leaf.label,on=>{d.monitorMode='manual';d.monitoredStateIds=on?[...d.monitoredStateIds,leaf.key]:d.monitoredStateIds.filter(id=>id!==leaf.key);update();});box.dataset.monitor=leaf.key;box.setAttribute('aria-label','观察 '+leaf.text);setChecked(box,d.monitoredStateIds.includes(leaf.key));choices.append(box);}
       rowNode.append(choices);section.append(rowNode);
     }list.append(section);
   }
@@ -1361,7 +1407,7 @@ function renderDynamics(a:Analysis):void{
   const plotOptions={showTotalExcited:false,timeUnit:d.durationUnit,scale:populationScale,viewportWidth:host.clientWidth,initialId:singleInitialId(),meanLabel:meanSymbol(raw),
     ...(open===undefined?{}:{cursor:Number(open)})};
   const stopped=stoppedHere(),waiting=`<div class="empty-state">${currentSolverError()?esc(solverText(currentSolverError())):stopped?'计算已停止':'正在求解当前场景…'}</div>`;
-  motionViewControl.root.hidden=!motionOn();motionViewControl.setCurrent(shown);populationScaleControl.root.hidden=shown!=='populations';
+  motionViewControl.root.hidden=!motionOn();motionViewControl.setCurrent(shown);keepPlace(populationScaleControl.root,shown==='populations');
   const distribution=shown==='momentum'||shown==='position'?shown:undefined;
   distributionToolbar(!refusal&&motion&&distribution?distributions(motion,distribution,distributionAxis):undefined,raw?.timesUs??[]);
   const reference=motion?.classical.map(inside=>!inside),referenceLegend=reference?.some(Boolean)?`<span class="population-legend accuracy-legend" title="${esc(REFERENCE_WORDS)}"><span class="accuracy-swatch reference-swatch" aria-hidden="true"></span>验证范围之外（k_BT &lt; ${SEMICLASSICAL_REGIME}ħω），仅供参考</span>`:'';
@@ -1427,9 +1473,8 @@ function levelScope():string[]{
 let scopeNotes:ScopeNote[]=[];
 function renderScope(a:Analysis):void{
   try{scopeNotes=modelScope(scene,a);}catch(error){scopeNotes=[{laserIds:[],kind:'outside-resonance',text:message(error)}];}
-  const markup=scopeNotes.length?`<span class="scope-head">超出模型范围（结果照常给出）：</span>${scopeNotes.map(note=>`<span class="scope-note" data-scope-kind="${note.kind}">${esc(note.text)}</span>`).join('')}`:'';
-  if(scopeLine.dataset.markup!==markup){scopeLine.dataset.markup=markup;scopeLine.innerHTML=markup;}
-  scopeLine.hidden=!scopeNotes.length;
+  keepPlace(scopeMark.root,scopeNotes.length>0);
+  scopeMark.title=scopeNotes.length?`超出模型范围（结果照常给出）：\n${scopeNotes.map(note=>note.text).join('\n')}\n点击查看详情`:'';
 }
 /** 方向与偏振's legend: |B| and each field, every beam in its colour; the selected beam's ∠(k, B)
  * and σ⁻/π/σ⁺ (as in the inspector), each number in a slot as wide as its longest value. */
@@ -1439,12 +1484,12 @@ function renderSpaceLegend(a:Analysis):void{
   const swatch=(colour:string,thick=false,dashed=false)=>`<span class="legend-swatch${thick?' thick':''}" style="background:${dashed?`repeating-linear-gradient(90deg, ${colour} 0 3px, transparent 3px 5px)`:colour}"></span>`;
   const isSelected=(kind:'field'|'laser',id:string)=>selection.kind===kind&&selection.id===id;
   const items=[`<span class="legend-item total">${swatch('var(--field-ink)',true)}<span>${fields.length>1?'合成 B':'B'} <b class="slot field">${zero?'0 G':withUnit(a.fieldMagnitudeG,'G',{digits:4})}</b></span></span>`];
-  if(fields.length>1)for(const f of fields)items.push(`<button class="quiet legend-item${isSelected('field',f.id)?' selected':''}" data-field-id="${esc(f.id)}">${swatch('var(--field-ink)')}<span>${esc(f.name)} <b class="slot field">${withUnit(f.magnitudeG,'G',{digits:4})}</b></span></button>`);
+  if(fields.length>1)for(const f of fields)items.push(`<button class="quiet legend-item${isSelected('field',f.id)?' active':''}" data-field-id="${esc(f.id)}">${swatch('var(--field-ink)')}<span>${esc(f.name)} <b class="slot field">${withUnit(f.magnitudeG,'G',{digits:4})}</b></span></button>`);
   for(const l of scene.lasers.filter(l=>l.enabled)){
     const p=a.polarizations[l.id],chosen=isSelected('laser',l.id),detail=chosen&&p?` · ∠(k, B) <b class="slot angle">${formatNumber(p.angleToBDeg,{places:1})}°</b> · σ⁻ <b class="slot percent">${populationPercent(p.minus)}</b> · π <b class="slot percent">${populationPercent(p.pi)}</b> · σ⁺ <b class="slot percent">${populationPercent(p.plus)}</b>`:'';
 
-    const badge=l.id===scene.tweezerId?'<span class="tweezer-badge">光镊</span>':'';
-    items.push(`<button class="quiet legend-item${chosen?' selected':''}" data-laser-id="${esc(l.id)}">${swatch(laserColour(scene,l.id),false,!!l.reflection)}<span>${esc(l.name)}${badge}${detail}</span></button>`);
+    const badge=l.id===scene.tweezerId?'<span class="chip tweezer-badge">光镊</span>':'';
+    items.push(`<button class="quiet legend-item${chosen?' active':''}" data-laser-id="${esc(l.id)}">${swatch(laserColour(scene,l.id),false,!!l.reflection)}<span>${esc(l.name)}${badge}${detail}</span></button>`);
   }
   const markup=items.join('');if($('space-legend').innerHTML!==markup)$('space-legend').innerHTML=markup;
 }
@@ -1486,7 +1531,9 @@ function renderResults(allowSolve=true):void{
     // The cards' hover words say their populations (and an estimated error outside the tolerance) from the start.
     paintLevelPopulations(snapshot);
     const table=transitionTable(transitions);
-    renderDetails('levels-details',`<details class="transition-disclosure"><summary>跃迁矩元 <span>${laser?esc(laser.name):spectral}</span></summary><div class="table-scroll"><table class="transition-table"><thead><tr><th>参考态 → 末态</th><th>分量</th><th class="num">${esc(table.heading)}</th><th class="num">Ω/2π / MHz</th><th title="相对 D2 stretched cycling 跃迁的偶极强度，并乘当前偏振权重">耦合强度</th></tr></thead><tbody>${table.rows}</tbody></table></div></details>`);
+    renderDetails('levels-details',`<details class="transition-disclosure"><summary>跃迁矩元 <span>${laser?esc(laser.name):spectral}</span></summary><div class="transition-slot"></div></details>`);
+    const slot=$('levels-details').querySelector('.transition-slot');if(slot&&transitionTable$.root.parentElement!==slot)slot.replaceChildren(transitionTable$.root);
+    transitionRows=table.rows;transitionTable$.titles({frequency:table.heading});transitionTable$.setRows(transitionRows,null);
   }else if(view==='dynamics'){summary(fieldPart);renderDynamics(a);}
   else if(view==='details'){summary(fieldPart);renderDetailsPage();}
   else{
@@ -1589,7 +1636,7 @@ root.addEventListener('keydown',event=>{
     if(root.classList.contains('scene-open')){root.classList.remove('scene-open');syncLayout();toggleScene.root.focus();event.preventDefault();return;}
   }
   if(event.key!=='Enter'&&event.key!==' ')return;
-  const el=(event.target as Element).closest<HTMLElement>('g[data-state],g[data-laser-id],tr[data-transition],[data-clear-label]');if(el){event.preventDefault();el.dispatchEvent(new MouseEvent('click',{bubbles:true}));}
+  const el=(event.target as Element).closest<HTMLElement>('g[data-state],g[data-laser-id],[data-clear-label]');if(el){event.preventDefault();el.dispatchEvent(new MouseEvent('click',{bubbles:true}));}
 
 });
 window.addEventListener('pagehide',()=>cancelObsoleteSolve());

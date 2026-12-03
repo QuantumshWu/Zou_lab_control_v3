@@ -21,6 +21,8 @@ export class TableView {
     editing = null;
     live = true;
     chosen = () => { };
+    /** A row's data attributes (`data-*`), for what finds the row by them (a page's delegated clicks, its focus). */
+    data = () => ({});
     /** The words the column widths were measured for (laid out again only when a header's words change). */
     measured = "";
     constructor(columns, keyOf, classes = () => ({})) {
@@ -140,6 +142,9 @@ export class TableView {
     fill(entry, fresh) {
         for (const [name, on] of Object.entries(this.classes(entry.row)))
             entry.node.classList.toggle(name, on);
+        for (const [name, value] of Object.entries(this.data(entry.row)))
+            if (entry.node.dataset[name] !== value)
+                entry.node.dataset[name] = value;
         for (const column of this.columns) {
             const cell = entry.cells.get(column.key);
             if (column.tip)
