@@ -1,5 +1,6 @@
-//! The general complex eigen-decomposition as it stood before the working-memory interface (round 14): the tests'
-//! reference, bit for bit and in time, for `general` (test builds only).
+//! The general complex eigen-decomposition as it stood before the working-memory interface (round 14), V's LU
+//! inverse and the moduli by `hypot`: the tests' independent reference, in values and in time, for `general` (test
+//! builds only).
 //!
 //! 1. Householder reduction to Hessenberg form, H = Q†AQ (`hessenberg`).
 //! 2. The single-shift implicit complex QR on H to the Schur form T = Q†AQ, the rotations accumulated in Q (`schur`),
@@ -12,7 +13,7 @@
 //!    - past 30n iterations in all: `EigError`.
 //! 3. T's right eigenvectors by back substitution upwards (LAPACK ztrevc): x_k = 1, x_j = −Σ_{l>j} t_jl x_l/(t_jj − t_kk),
 //!    a denominator below max(ε·|t_kk|, the safe minimum's scale) taken at it; V = Q·X, its columns of unit 2-norm.
-//! 4. W = V⁻¹ by LU; the conditions ‖w_k‖‖v_k‖/|w_k v_k| and κ₂ = ‖V‖₂‖W‖₂ (exact 2-norms).
+//! 4. W = V⁻¹ by LU; κ₂ = ‖V‖₂‖W‖₂ (exact 2-norms).
 
 use super::{reflector, Eig, EigError};
 use crate::complex::C64;
@@ -27,7 +28,7 @@ pub(super) fn eig(a: &Mat, kappa: bool) -> Result<(Eig, Work), EigError> {
     let n = a.rows;
     assert_eq!(n, a.cols, "the eigen-decomposition of a {}x{} matrix", a.rows, a.cols);
     if n == 0 {
-        return Ok((Eig { values: vec![], right: Mat::zeros(0, 0), left: Mat::zeros(0, 0), cond: vec![], kappa2: 1.0 }, Work(0.0)));
+        return Ok((Eig { values: vec![], right: Mat::zeros(0, 0), left: Mat::zeros(0, 0), centre: 0.0, kappa2: 1.0 }, Work(0.0)));
     }
     let mut h = a.clone();
     let mut q = Mat::identity(n);
@@ -76,24 +77,14 @@ pub(super) fn eig(a: &Mat, kappa: bool) -> Result<(Eig, Work), EigError> {
     if !left.data.iter().all(|z| z.is_finite()) {
         return Err(failed);
     }
-    let cond = (0..n)
-        .map(|k| {
-            let wk = &left.data[k * n..(k + 1) * n];
-            let wn = wk.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
-            let vn = (0..n).map(|r| right.data[r * n + k].norm_sqr()).sum::<f64>().sqrt();
-            let dot = (0..n).fold(C64::ZERO, |s, r| s.mul_add(wk[r], right.data[r * n + k]));
-            wn * vn / dot.abs()
-        })
-        .collect();
-    work.0 += (n * n) as f64 * (6.0 + COMPLEX) + n as f64 * 3.0 * DIVISION;
     if !kappa {
-        return Ok((Eig { values, right, left, cond, kappa2: f64::NAN }, work));
+        return Ok((Eig { values, right, left, centre: 0.0, kappa2: f64::NAN }, work));
     }
     let (vn, w) = right.norm2()?;
     work += w;
     let (wn, w) = left.norm2()?;
     work += w;
-    Ok((Eig { values, right, left, cond, kappa2: vn * wn }, work))
+    Ok((Eig { values, right, left, centre: 0.0, kappa2: vn * wn }, work))
 }
 
 /// H ← Q†HQ Hessenberg by Householder reflectors from both sides, Q ← Q·P_k. Returns the work, counted as it runs.

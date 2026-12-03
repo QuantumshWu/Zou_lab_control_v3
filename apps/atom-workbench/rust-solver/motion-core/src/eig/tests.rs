@@ -21,6 +21,19 @@ fn residual(a: &Mat, v: &Mat, lambda: &[C64]) -> f64 {
     (0..n).flat_map(|i| (0..n).map(move |j| (i, j))).map(|(i, j)| (av[(i, j)] - v[(i, j)] * lambda[j]).abs()).fold(0.0, larger)
 }
 
+/// Each value's condition number ‖w_k‖·‖v_k‖/|w_k·v_k|.
+fn conditions(e: &Eig) -> Vec<f64> {
+    let n = e.values.len();
+    (0..n)
+        .map(|k| {
+            let wn = (0..n).map(|r| e.left[(k, r)].norm_sqr()).sum::<f64>().sqrt();
+            let vn = (0..n).map(|r| e.right[(r, k)].norm_sqr()).sum::<f64>().sqrt();
+            let dot = (0..n).fold(C64::ZERO, |acc, r| acc.mul_add(e.left[(k, r)], e.right[(r, k)]));
+            wn * vn / dot.abs()
+        })
+        .collect()
+}
+
 fn norm2(a: &Mat) -> f64 {
     a.norm2().unwrap().0
 }
@@ -77,7 +90,7 @@ fn eig_general_decomposes_to_round_off() {
             let col: f64 = (0..n).map(|r| e.right[(r, k)].norm_sqr()).sum();
             assert!((col - 1.0).abs() <= 8.0 * (n as f64) * UNIT_ROUNDOFF);
         }
-        assert!(e.cond.iter().all(|&c| c >= 1.0 - 1e-12) && e.kappa2 >= 1.0 - 1e-12);
+        assert!(conditions(&e).iter().all(|&c| c >= 1.0 - 1e-12) && e.kappa2 >= 1.0 - 1e-12);
     }
     // Upper triangular: the diagonal, with an exactly repeated pair kept apart by the floor.
     let mut t = random(5, 5, 300);
@@ -138,7 +151,6 @@ fn eig_no_kappa_is_eig_without_its_two_norms() {
         assert_eq!(full.values, bare.values);
         assert_eq!(full.right, bare.right);
         assert_eq!(full.left, bare.left);
-        assert_eq!(full.cond, bare.cond);
         assert!(bare.kappa2.is_nan() && full.kappa2 >= 1.0);
         assert!(wb.0 < wf.0, "n {n}: {} against {}", wb.0, wf.0);
     }
@@ -151,7 +163,7 @@ fn eig_no_kappa_is_eig_without_its_two_norms() {
 /// nodes, G's cells).
 const SIZES: [usize; 6] = [3, 5, 7, 24, 34, 64];
 
-/// A checksum of a decomposition's bits (values, V, W, cond): equal sums, equal bits (to a collision).
+/// A checksum of a decomposition's bits (values, V, W): equal sums, equal bits (to a collision).
 fn bits(e: &Eig) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     let mut eat = |x: f64| {
@@ -162,7 +174,6 @@ fn bits(e: &Eig) -> u64 {
         eat(z.re);
         eat(z.im);
     }
-    e.cond.iter().for_each(|&c| eat(c));
     h
 }
 
@@ -179,7 +190,7 @@ fn least_us(reps: usize, f: &mut dyn FnMut()) -> f64 {
         .fold(f64::INFINITY, smaller)
 }
 
-/// Per size, single thread, release: µs per call of the reference (the implementation before round 14, `reference`)
+/// Per size, single thread, release: µs per call of the reference (round 14's implementation, `reference`)
 /// and of `eig_no_kappa`, `eig_in` on reused scratch, and `eig` with κ₂; the bits of the reference and of the new
 /// against each other, the residual max|AV − VΛ|/(n·u·‖A‖) of each (a measurement, ignored; run by name with
 /// --release --nocapture).
@@ -216,30 +227,66 @@ fn eig_timing() {
     }
 }
 
-/// Round 14: the working-memory implementation is the one before it bit for bit (`reference`), at every timed size
-/// and on matrices far off the origin; `eig_in` on one scratch reused across sizes is `eig_no_kappa`.
+/// The one implementation against the reference (round 14's, V's LU inverse and the moduli apart, test builds only):
+/// the same values to the conditions' round-off, at every timed size and on matrices far off the origin, and W·V = I
+/// no worse; `eig_in` on one scratch reused across sizes is `eig_no_kappa` bit for bit.
 #[test]
-fn eig_in_is_the_reference_bit_for_bit() {
+fn eig_in_agrees_with_the_reference() {
     let mut scratch = EigScratch::new();
     let mut out = Eig::default();
     let options = EigOptions { kappa: false, centre: false };
+    let off = |e: &Eig, n: usize| -> f64 {
+        let (wv, _) = Mat::mul(&e.left, &e.right);
+        (0..n).flat_map(|i| (0..n).map(move |j| (i, j))).map(|(i, j)| (wv[(i, j)] - if i == j { C64::ONE } else { C64::ZERO }).abs()).fold(0.0, larger)
+    };
     for (index, n) in SIZES.iter().chain(&[7, 3, 34]).enumerate() {
-        let mut a = random(*n, *n, 900 + index as u64);
+        let n = *n;
+        let mut a = random(n, n, 900 + index as u64);
         if index % 2 == 1 {
-            for i in 0..*n {
+            for i in 0..n {
                 a[(i, i)] += C64::real(-4.3e4);
             }
         }
         let (old, _) = super::reference::eig(&a, false).unwrap();
         let (new, _) = eig_no_kappa(&a).unwrap();
-        assert_eq!(bits(&old), bits(&new), "n {n}");
+        let scale = norm2(&a);
+        let cond = conditions(&new);
+        for (k, l) in new.values.iter().enumerate() {
+            let near = old.values.iter().map(|m| (*m - *l).abs()).fold(f64::INFINITY, smaller);
+            assert!(near <= 16.0 * n as f64 * UNIT_ROUNDOFF * scale * cond[k], "n {n}: λ {l:?} {near:e} from the reference's");
+        }
+        let (o_new, o_old) = (off(&new, n), off(&old, n));
+        assert!(o_new <= larger(4.0 * o_old, 8.0 * n as f64 * UNIT_ROUNDOFF), "n {n}: ‖WV − I‖ {o_new:e} against the reference's {o_old:e}");
         eig_in(&a, options, &mut scratch, &mut out).unwrap();
         assert_eq!(bits(&out), bits(&new), "n {n}: on reused scratch");
     }
 }
 
-/// The centre (`EigOptions::centre`) is motion-step's shift by hand (f393ef05) bit for bit: A − c·I decomposed, c the
-/// mean of Re a_ii, c added back to the values; κ₂ as without it; blocks each about their own centre.
+/// Far outside `FOURTH_POWERS` (a matrix scaled by 10^±150) the rotations and the shift take their scaled forms: the
+/// values scale with the matrix to round-off and the residual stays at round-off.
+#[test]
+fn eig_scales_far_outside_the_fourth_powers() {
+    for n in [3usize, 5, 8] {
+        let a = random(n, n, 970 + n as u64);
+        let (e, _) = eig_no_kappa(&a).unwrap();
+        let cond = conditions(&e);
+        for f in [1e150, 1e-150] {
+            let mut b = a.clone();
+            b.data.iter_mut().for_each(|z| *z = z.scale(f));
+            let (eb, _) = eig_no_kappa(&b).unwrap();
+            // ‖B‖₂ = f·‖A‖₂ (the 2-norm itself, by A†A, would leave the range).
+            let unit = n as f64 * UNIT_ROUNDOFF * norm2(&a) * f;
+            assert!(residual(&b, &eb.right, &eb.values) <= 4.0 * unit, "n {n} ×{f:e}");
+            for (k, l) in e.values.iter().enumerate() {
+                let near = eb.values.iter().map(|m| (m.scale(1.0 / f) - *l).abs()).fold(f64::INFINITY, smaller);
+                assert!(near <= 16.0 * n as f64 * UNIT_ROUNDOFF * norm2(&a) * cond[k], "n {n} ×{f:e}: λ {l:?} {near:e}");
+            }
+        }
+    }
+}
+
+/// The centre (`EigOptions::centre`) is the shift by hand bit for bit: A − c·I decomposed, c the mean of Re a_ii, kept
+/// in `Eig::centre`; blocks each about their own centre.
 #[test]
 fn eig_in_about_the_centre_is_the_shift_by_hand() {
     for n in [3usize, 5, 7] {
@@ -252,13 +299,11 @@ fn eig_in_about_the_centre_is_the_shift_by_hand() {
         for i in 0..n {
             shifted[(i, i)] -= C64::real(c);
         }
-        let (mut by_hand, _) = eig_no_kappa(&shifted).unwrap();
-        for v in by_hand.values.iter_mut() {
-            *v = *v + C64::real(c);
-        }
+        let (by_hand, _) = eig_no_kappa(&shifted).unwrap();
         let mut out = Eig::default();
         eig_in(&a, EigOptions { kappa: false, centre: true }, &mut EigScratch::new(), &mut out).unwrap();
         assert_eq!(bits(&out), bits(&by_hand), "n {n}");
+        assert_eq!((out.centre, by_hand.centre), (c, 0.0), "n {n}");
     }
     // Blocks, each about its own centre.
     let blocks = vec![vec![0, 3], vec![1, 2, 4]];

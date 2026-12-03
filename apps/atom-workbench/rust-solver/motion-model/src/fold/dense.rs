@@ -66,7 +66,6 @@ impl Spectrum {
             return Ok((Spectrum { eig: e }, work + w));
         }
         let mut values = vec![C64::ZERO; d];
-        let mut cond = vec![0.0; d];
         let mut right = zeros(d, d);
         let mut left = zeros(d, d);
         for part in &parts {
@@ -77,7 +76,6 @@ impl Spectrum {
             // Eigenvalue k of the part takes the slot of its k-th state.
             for (k, &sk) in part.iter().enumerate() {
                 values[sk] = e.values[k];
-                cond[sk] = e.cond[k];
                 for (i, &si) in part.iter().enumerate() {
                     right[(si, sk)] = e.right[(i, k)];
                     left[(sk, si)] = e.left[(k, i)];
@@ -86,7 +84,7 @@ impl Spectrum {
         }
         let (kappa2, w) = kappa2_up(&right, &left);
         work += w;
-        Ok((Spectrum { eig: Eig { values, right, left, cond, kappa2 } }, work))
+        Ok((Spectrum { eig: Eig { values, right, left, centre: 0.0, kappa2 } }, work))
     }
 
     /// `of` without κ₂ (`motion_core::eig_no_kappa`), for the readers of λ, V and W alone (the point fold N3, the
@@ -101,7 +99,6 @@ impl Spectrum {
             return Ok((Spectrum { eig: e }, work + w));
         }
         let mut values = vec![C64::ZERO; d];
-        let mut cond = vec![0.0; d];
         let mut right = zeros(d, d);
         let mut left = zeros(d, d);
         for part in &parts {
@@ -111,14 +108,13 @@ impl Spectrum {
             work += w;
             for (k, &sk) in part.iter().enumerate() {
                 values[sk] = e.values[k];
-                cond[sk] = e.cond[k];
                 for (i, &si) in part.iter().enumerate() {
                     right[(si, sk)] = e.right[(i, k)];
                     left[(sk, si)] = e.left[(k, i)];
                 }
             }
         }
-        Ok((Spectrum { eig: Eig { values, right, left, cond, kappa2: 0.0 } }, work))
+        Ok((Spectrum { eig: Eig { values, right, left, centre: 0.0, kappa2: 0.0 } }, work))
     }
 
     /// ρ_i = 1/(z − λ_i) per eigenvalue: the resolvent's eigenvalues at z. Work: `DIVISION` + 2·`COMPLEX` each.

@@ -1,48 +1,57 @@
-//! The general complex eigen-decomposition (spec `10_core.md` §3.2).
+//! The general complex eigen-decomposition (spec `10_core.md` §3.2), the one implementation of it: the model's
+//! spectra and the step kernel's blocks (motion-step `kernel.rs`) both call `eig_in` (FINAL_8state_pipeline §2.4;
+//! INVENTORY_8state_pipeline X1, F-2, F-60: the kernel's own small-block routine merged here, its faster rotations
+//! and its left vectors kept).
 //!
 //! 1. Householder reduction to Hessenberg form, H = Q†AQ (`hessenberg`).
 //! 2. The single-shift implicit complex QR on H to the Schur form T = Q†AQ, the rotations accumulated in Q (`schur`),
 //!    as LAPACK zlahqr does it:
 //!    - a subdiagonal element is zero where it is below the safe minimum's scale, or where it is within the precision
-//!      of its diagonal neighbours and Ahues & Tisseur's test passes;
+//!      of its diagonal neighbours and Ahues & Tisseur's test passes; searched at every subdiagonal of the window;
 //!    - the shift is Wilkinson's, the eigenvalue of the trailing 2 × 2 nearer its corner; every tenth iteration of a
 //!      window an exceptional shift (0.75 of the subdiagonal's size off the top corner, every twentieth off the
 //!      bottom one);
 //!    - past 30n iterations in all: `EigError`.
 //! 3. T's right eigenvectors by back substitution upwards (LAPACK ztrevc): x_k = 1, x_j = −Σ_{l>j} t_jl x_l/(t_jj − t_kk),
-//!    a denominator below max(ε·|t_kk|, the safe minimum's scale) taken at it; V = Q·X, its columns of unit 2-norm.
-//! 4. W = V⁻¹ by LU; the conditions ‖w_k‖‖v_k‖/|w_k v_k| and κ₂ = ‖V‖₂‖V⁻¹‖₂ as a strict upper bound (`kappa`).
+//!    a denominator below max(ε·|t_kk|, the safe minimum's scale) taken at it. X (unit upper triangular) and V = Q·X·N,
+//!    N scaling V's columns to unit 2-norm.
+//! 4. W = V⁻¹ = N⁻¹·X⁻¹·Q† (Q unitary), X⁻¹ by a second back substitution -- no pivots and no divisions (X has a unit
+//!    diagonal). It replaces V's LU inverse: about n³/6 products in place of n³, and W·V = I to round-off in the
+//!    unitary Q (PGC3D's forces 1.5e-12 → 2e-14, LIMIT_F §4.1). On request κ₂'s strict bound (`kappa`). No value's
+//!    condition number: no one reads one (a caller computes it from V and W).
 //!
 //! **The working memory** (`EigScratch`; the prototype's `Eigen::decompose` on buffers of its own 【原型 t:linalg.rs
 //! l.989–1053】【判定 第十四轮】): H row by row, Q column by column (a column's numbers side by side, as the rotations
-//! and the sums take them), T's eigenvector column, the reflection's vector and sums, V's LU factors and pivots -- kept
-//! between calls and resized only where n changes, so a caller that decomposes many matrices of one size allocates
-//! nothing after the first. The results go into an `Eig` the caller keeps likewise (`eig_in`).
+//! and the sums take them), X and X⁻¹, the reflection's vector and sums -- kept between calls and resized only where n
+//! changes (within their capacity), so a caller that decomposes many matrices allocates nothing after the first. The
+//! results go into an `Eig` the caller keeps likewise (`eig_in`).
 //!
 //! **The rotations** take two numbers a 256-bit vector where the build has AVX2 (`simd`), each product and each sum
-//! the scalar operators' own in the same order. The QR's moduli (`givens`, the shift's roots) are √(a² + b²) where
-//! that neither overflows nor underflows, `hypot` only outside (`hypotenuse`): within 1.5 ulp of `hypot`, so the
-//! decomposition differs from the `hypot` one by rounding alone, at a fraction of its cost.
+//! the scalar operators' own in the same order. The QR's moduli are √(a² + b²) where that neither overflows nor
+//! underflows, `hypot` only outside (`hypotenuse`): within 1.5 ulp of `hypot`. Within the range where the fourth
+//! powers stand (`FOURTH_POWERS`) a rotation takes one root and one division (`givens`), and the shift's root of the
+//! product and of x² + u² goes unscaled (LIMIT_F §48.1, the kernel's "EIGF": −14 % on the step's blocks, residual
+//! ≤ 2.7e-15); outside it the scaled forms.
 //!
-//! **About a centre** (`EigOptions::centre`; the prototype's traceless Ĥ₀ 【原型 t:spectral.rs l.1390–1410】, as
-//! motion-step's picture did it, f393ef05): A − c·I decomposed, c the mean of the diagonal's real parts, and c added
-//! back to every value (a real shift moves no eigenvector); the QR's deflation and the residual then stand at the
+//! **About a centre** (`EigOptions::centre`; the prototype's traceless Ĥ₀ 【原型 t:spectral.rs l.1390–1410】, the
+//! step kernel's frame): A − c·I decomposed, c the mean of the diagonal's real parts, kept in `Eig::centre`; the values
+//! are A − c·I's (the caller adds c where it reads A's own). The QR's deflation and the residual then stand at the
 //! round-off of the spread, not of the offset.
 
 use super::{reflector, Eig, EigError};
 use crate::complex::C64;
 use crate::dense::Mat;
-use crate::work::{Work, COMPLEX, DIVISION, MOVED};
+use crate::work::{Work, COMPLEX, DIVISION};
 
 /// The relative precision LAPACK's tests read ('P' = ε·base): f64::EPSILON.
 const ULP: f64 = f64::EPSILON;
 
-/// What an `eig_in` computes beside λ, V, W and the conditions (spec §3.2).
+/// What an `eig_in` computes beside λ, V and W (spec §3.2).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct EigOptions {
     /// κ₂ = ‖V‖₂‖W‖₂ (its two 2-norms); NaN where false.
     pub kappa: bool,
-    /// Decompose about the centre c = mean Re a_ii: A − c·I, c added back to the values (module documentation).
+    /// Decompose about the centre c = mean Re a_ii: A − c·I, its values, c in `Eig::centre` (module documentation).
     pub centre: bool,
 }
 
@@ -54,13 +63,12 @@ pub struct EigScratch {
     h: Vec<C64>,
     /// Q column by column (n × n).
     q: Vec<C64>,
-    /// T's eigenvector column, the reflection's vector and its sums (n each).
+    /// T's right eigenvectors X and their inverse Y = X⁻¹ (n × n, row by row, unit upper triangular).
     x: Vec<C64>,
+    y: Vec<C64>,
+    /// The reflection's vector and its sums, V's column (n each).
     v: Vec<C64>,
     s: Vec<C64>,
-    /// V's LU factors (n × n, row by row) and pivots.
-    lu: Vec<C64>,
-    pivots: Vec<usize>,
 }
 
 impl EigScratch {
@@ -71,16 +79,14 @@ impl EigScratch {
     fn size(&mut self, n: usize) {
         if self.n != n || self.h.len() != n * n {
             self.n = n;
-            for b in [&mut self.h, &mut self.q, &mut self.lu] {
+            for b in [&mut self.h, &mut self.q, &mut self.x, &mut self.y] {
                 b.clear();
                 b.resize(n * n, C64::ZERO);
             }
-            for b in [&mut self.x, &mut self.v, &mut self.s] {
+            for b in [&mut self.v, &mut self.s] {
                 b.clear();
                 b.resize(n, C64::ZERO);
             }
-            self.pivots.clear();
-            self.pivots.resize(n, 0);
         }
     }
 }
@@ -100,13 +106,13 @@ pub(super) fn eig(a: &Mat, kappa: bool) -> Result<(Eig, Work), EigError> {
 }
 
 /// The general decomposition into the caller's `out` on the caller's scratch (module documentation). Precondition: A
-/// square. Guarantee: `eig`'s, bit for bit; with `centre`, the decomposition of A − c·I with c added back to the
-/// values. Work: `eig`'s, and 2n for the centre.
+/// square. Guarantee: `eig`'s, bit for bit; with `centre`, the decomposition of A − c·I, c in `out.centre` (0
+/// without). Work: `eig`'s, and 2n for the centre.
 pub fn eig_in(a: &Mat, options: EigOptions, scratch: &mut EigScratch, out: &mut Eig) -> Result<Work, EigError> {
     let n = a.rows;
     assert_eq!(n, a.cols, "the eigen-decomposition of a {}x{} matrix", a.rows, a.cols);
     out.values.clear();
-    out.cond.clear();
+    out.centre = 0.0;
     shape(&mut out.right, n);
     shape(&mut out.left, n);
     if n == 0 {
@@ -114,15 +120,15 @@ pub fn eig_in(a: &Mat, options: EigOptions, scratch: &mut EigScratch, out: &mut 
         return Ok(Work(0.0));
     }
     scratch.size(n);
-    let EigScratch { h, q, x, v, s, lu, pivots, .. } = scratch;
+    let EigScratch { h, q, x, y, v, s, .. } = scratch;
     h.copy_from_slice(&a.data);
-    let mut centre = 0.0;
     let mut work = Work(0.0);
     if options.centre {
-        centre = (0..n).map(|i| a.data[i * n + i].re).sum::<f64>() / n as f64;
+        let centre = (0..n).map(|i| a.data[i * n + i].re).sum::<f64>() / n as f64;
         for i in 0..n {
             h[i * n + i] -= C64::real(centre);
         }
+        out.centre = centre;
         work.0 += (2 * n) as f64;
     }
     for (k, column) in q.chunks_exact_mut(n).enumerate() {
@@ -133,27 +139,40 @@ pub fn eig_in(a: &Mat, options: EigOptions, scratch: &mut EigScratch, out: &mut 
     let iterations = schur(h, q, n, &mut work).map_err(|iterations| EigError { dimension: n, iterations })?;
     let failed = EigError { dimension: n, iterations };
     out.values.extend((0..n).map(|i| h[i * n + i]));
-    // T's eigenvectors, x_k = 1, upwards; column k of V = Q·X (X upper triangular) gathered in s, then of unit 2-norm.
+    // X: T's eigenvectors, column k with x_kk = 1, upwards.
     let small = f64::MIN_POSITIVE * (n as f64 / ULP);
-    let right = &mut out.right.data;
+    x.fill(C64::ZERO);
     for k in 0..n {
-        x.fill(C64::ZERO);
-        x[k] = C64::ONE;
+        x[k * n + k] = C64::ONE;
         let lambda = out.values[k];
         let floor = (ULP * lambda.abs1()).max(small);
         for j in (0..k).rev() {
             let row = &h[j * n..(j + 1) * n];
-            let sum = (j + 1..=k).fold(C64::ZERO, |acc, l| acc.mul_add(row[l], x[l]));
+            let sum = (j + 1..=k).fold(C64::ZERO, |acc, l| acc.mul_add(row[l], x[l * n + k]));
             let mut d = row[j] - lambda;
             if d.abs1() < floor {
                 d = C64::real(floor);
             }
-            x[j] = -(sum / d);
+            x[j * n + k] = -(sum / d);
         }
+    }
+    // Y = X⁻¹, column k with y_kk = 1: y_jk = −Σ_{l=j+1..k} x_jl y_lk (X Y = I, X's diagonal 1).
+    y.fill(C64::ZERO);
+    for k in 0..n {
+        y[k * n + k] = C64::ONE;
+        for j in (0..k).rev() {
+            let sum = (j + 1..=k).fold(C64::ZERO, |acc, l| acc.mul_add(x[j * n + l], y[l * n + k]));
+            y[j * n + k] = -sum;
+        }
+    }
+    // Column k of V = Q·X gathered in s, of unit 2-norm (÷ its norm ν_k); row k of W = ν_k·Σ_{l ≥ k} y_kl·q̄_rl.
+    let (right, left) = (&mut out.right.data, &mut out.left.data);
+    for k in 0..n {
         s.fill(C64::ZERO);
-        for (column, &f) in q.chunks_exact(n).zip(x.iter()).take(k + 1) {
-            for (z, y) in s.iter_mut().zip(column) {
-                *z = z.mul_add(*y, f);
+        for (l, column) in q.chunks_exact(n).enumerate().take(k + 1) {
+            let f = x[l * n + k];
+            for (z, e) in s.iter_mut().zip(column) {
+                *z = z.mul_add(*e, f);
             }
         }
         let norm = s.iter().fold(0.0, |acc, z| acc + z.norm_sqr()).sqrt();
@@ -163,29 +182,15 @@ pub fn eig_in(a: &Mat, options: EigOptions, scratch: &mut EigScratch, out: &mut 
         for (r, z) in s.iter().enumerate() {
             right[r * n + k] = z.scale(1.0 / norm);
         }
-        let kf = k as f64;
-        work.0 += kf * (kf + 1.0) / 2.0 * COMPLEX + kf * (DIVISION + 2.0 * COMPLEX + 2.0) + n as f64 * (kf + 1.0) * COMPLEX + n as f64 * 5.0 + DIVISION;
+        for r in 0..n {
+            let t = (k..n).fold(C64::ZERO, |acc, l| acc.mul_add(y[k * n + l], q[l * n + r].conj()));
+            left[k * n + r] = t.scale(norm);
+        }
+        let (kf, nf) = (k as f64, n as f64);
+        work.0 += kf * (kf + 1.0) * COMPLEX + kf * (DIVISION + 2.0 * COMPLEX + 3.0) + nf * (kf + 1.0) * COMPLEX + nf * 5.0 + DIVISION + nf * (nf - kf) * COMPLEX + 2.0 * nf;
     }
-    // W = V⁻¹: V's LU and the solve on the identity, `Lu::factor`'s and `Lu::solve`'s steps in place.
-    lu.copy_from_slice(right);
-    work += factor(lu, pivots, n).map_err(|_| failed)?;
-    work += inverse(lu, pivots, n, &mut out.left.data);
     if !out.left.data.iter().all(|z| z.is_finite()) {
         return Err(failed);
-    }
-    let (right, left) = (&out.right.data, &out.left.data);
-    out.cond.extend((0..n).map(|k| {
-        let wk = &left[k * n..(k + 1) * n];
-        let wn = wk.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
-        let vn = (0..n).map(|r| right[r * n + k].norm_sqr()).sum::<f64>().sqrt();
-        let dot = (0..n).fold(C64::ZERO, |acc, r| acc.mul_add(wk[r], right[r * n + k]));
-        wn * vn / dot.abs()
-    }));
-    work.0 += (n * n) as f64 * (6.0 + COMPLEX) + n as f64 * 3.0 * DIVISION;
-    if options.centre {
-        for value in out.values.iter_mut() {
-            *value = *value + C64::real(centre);
-        }
     }
     out.kappa2 = f64::NAN;
     if options.kappa {
@@ -194,87 +199,6 @@ pub fn eig_in(a: &Mat, options: EigOptions, scratch: &mut EigScratch, out: &mut 
         out.kappa2 = kappa;
     }
     Ok(work)
-}
-
-
-
-/// `Lu::factor` on the n × n `lu` in place: the same steps in the same order. Err at an exactly zero pivot. Work:
-/// `Lu::factor`'s.
-fn factor(lu: &mut [C64], pivots: &mut [usize], n: usize) -> Result<Work, usize> {
-    for (i, p) in pivots.iter_mut().enumerate() {
-        *p = i;
-    }
-    let mut work = 0.0;
-    for k in 0..n {
-        let mut p = k;
-        let mut best = lu[k * n + k].norm_sqr();
-        for i in k + 1..n {
-            let size = lu[i * n + k].norm_sqr();
-            if size > best {
-                (p, best) = (i, size);
-            }
-        }
-        work += (n - k) as f64 * 4.0;
-        if best == 0.0 {
-            return Err(k);
-        }
-        if p != k {
-            for j in 0..n {
-                lu.swap(k * n + j, p * n + j);
-            }
-            pivots.swap(k, p);
-            work += n as f64 * 2.0 * MOVED;
-        }
-        let pivot = lu[k * n + k];
-        let (upper, lower) = lu.split_at_mut((k + 1) * n);
-        let row_k = &upper[k * n..];
-        for row in lower.chunks_exact_mut(n) {
-            let l = row[k] / pivot;
-            row[k] = l;
-            for (x, u) in row[k + 1..].iter_mut().zip(&row_k[k + 1..]) {
-                *x -= l * *u;
-            }
-        }
-        let below = (n - k - 1) as f64;
-        work += below * (DIVISION + 2.0 * COMPLEX) + below * below * COMPLEX;
-    }
-    Ok(Work(work))
-}
-
-/// `Lu::inverse` into `x` (n × n): the permuted identity, then L y = P e and U x = y on all its columns together, as
-/// `Lu::solve` does it. Work: `Lu::solve`'s with n right-hand sides.
-fn inverse(f: &[C64], pivots: &[usize], n: usize, x: &mut [C64]) -> Work {
-    for (i, &p) in pivots.iter().enumerate() {
-        let row = &mut x[i * n..(i + 1) * n];
-        row.fill(C64::ZERO);
-        row[p] = C64::ONE;
-    }
-    for i in 1..n {
-        let (done, rest) = x.split_at_mut(i * n);
-        let row = &mut rest[..n];
-        for j in 0..i {
-            let l = f[i * n + j];
-            for (y, z) in row.iter_mut().zip(&done[j * n..(j + 1) * n]) {
-                *y -= l * *z;
-            }
-        }
-    }
-    for i in (0..n).rev() {
-        let (head, tail) = x.split_at_mut((i + 1) * n);
-        let row = &mut head[i * n..];
-        for j in i + 1..n {
-            let u = f[i * n + j];
-            for (y, z) in row.iter_mut().zip(&tail[(j - i - 1) * n..(j - i) * n]) {
-                *y -= u * *z;
-            }
-        }
-        let d = f[i * n + i];
-        for y in row.iter_mut() {
-            *y = *y / d;
-        }
-    }
-    let nf = n as f64;
-    Work(nf * (nf - 1.0) * nf * COMPLEX + nf * nf * (DIVISION + 2.0 * COMPLEX) + nf * nf * MOVED)
 }
 
 /// H ← Q†HQ Hessenberg by Householder reflectors from both sides, Q ← Q·P_k (Q column by column). Returns the work,
@@ -378,11 +302,31 @@ fn root(z: C64) -> C64 {
     }
 }
 
-/// The Givens rotation G = [[c, s], [−s̄, c]] (c real) with G·[x, y]ᵀ = [r, 0]ᵀ, the moduli by `modulus` (a rotation
-/// is unitary to the moduli's rounding, the same order as `hypot`'s). Work: 2·`DIVISION` + ~12.
+/// The range of the parts' sizes within which |x|²·(|x|² + |y|²) and the shift's squares and products neither
+/// overflow nor underflow (the fourth powers within 10^±280).
+const FOURTH_POWERS: (f64, f64) = (1e-70, 1e70);
+
+/// Whether a number's larger part lies within `FOURTH_POWERS` (or the number is exactly zero, whose powers are exact).
+#[inline]
+fn tame(z: C64) -> bool {
+    let m = z.re.abs().max(z.im.abs());
+    m == 0.0 || (m > FOURTH_POWERS.0 && m < FOURTH_POWERS.1)
+}
+
+/// The Givens rotation G = [[c, s], [−s̄, c]] (c real) with G·[x, y]ᵀ = [r, 0]ᵀ. Within `FOURTH_POWERS` one root and
+/// one division: t = 1/√(|x|²(|x|² + |y|²)), c = |x|²·t, s = x·ȳ·t (LIMIT_F §48.1); outside it the moduli by
+/// `modulus` (a rotation is unitary to the moduli's rounding, the same order as `hypot`'s). Work: 2·`DIVISION` + ~12.
 fn givens(x: C64, y: C64) -> (f64, C64) {
     if y.re == 0.0 && y.im == 0.0 {
         return (1.0, C64::ZERO);
+    }
+    if tame(x) && tame(y) {
+        let (x2, y2) = (x.norm_sqr(), y.norm_sqr());
+        if x2 == 0.0 {
+            return (0.0, y.conj().scale(1.0 / y2.sqrt()));
+        }
+        let t = 1.0 / (x2 * (x2 + y2)).sqrt();
+        return (x2 * t, (x * y.conj()).scale(t));
     }
     let (ax, ay) = (modulus(x), modulus(y));
     if ax == 0.0 {
@@ -455,17 +399,24 @@ fn schur(h: &mut [C64], q: &mut [C64], n: usize, work: &mut Work) -> Result<usiz
         } else if its % 10 == 0 {
             at(h, l, l) + C64::real(0.75 * at(h, l + 1, l).abs1())
         } else {
+            // u = √(h_{i−1,i}·h_{i,i−1}) (its sign is immaterial: u enters as u²), y = √(x² + u²); one root each
+            // within `FOURTH_POWERS`, else the roots apart and the sum scaled.
             let t = at(h, i, i);
-            let u = root(at(h, i - 1, i)) * root(at(h, i, i - 1));
+            let (above, below) = (at(h, i - 1, i), at(h, i, i - 1));
+            let u = if tame(above) && tame(below) { root(above * below) } else { root(above) * root(below) };
             let s = u.abs1();
             if s == 0.0 {
                 t
             } else {
                 let x = (at(h, i - 1, i - 1) - t).scale(0.5);
                 let sx = x.abs1();
-                let s = s.max(sx);
-                let (xs, us) = (x.scale(1.0 / s), u.scale(1.0 / s));
-                let mut y = root(xs * xs + us * us).scale(s);
+                let mut y = if tame(x) && tame(u) {
+                    root(x * x + u * u)
+                } else {
+                    let s = s.max(sx);
+                    let (xs, us) = (x.scale(1.0 / s), u.scale(1.0 / s));
+                    root(xs * xs + us * us).scale(s)
+                };
                 if sx > 0.0 {
                     let unit = x.scale(1.0 / sx);
                     if unit.re * y.re + unit.im * y.im < 0.0 {

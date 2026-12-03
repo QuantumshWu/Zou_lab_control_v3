@@ -4,7 +4,8 @@
 //!   round-off: an off-diagonal element is zero once ≤ u·(|d_i| + |d_{i+1}|) (`eig/hermitian.rs`).
 //! - `eig`: general complex, by Householder to Hessenberg, the single-shift complex QR with Wilkinson and exceptional
 //!   shifts to the Schur form T (LAPACK zhseqr/zlahqr), back substitution for T's right eigenvectors moved to the
-//!   original basis (LAPACK ztrevc), and the left ones W = V⁻¹ by LU (`eig/general.rs`).
+//!   original basis (LAPACK ztrevc), and the left ones W = V⁻¹ by the back substitution's inverse in the unitary
+//!   frame (`eig/general.rs`); the one implementation, the step kernel's blocks included.
 //! - `eig_blocks`: `eig` block by block on a partition the caller gives (the structure's exact blocks, the split's
 //!   parts); it judges no block itself.
 //!
@@ -40,9 +41,9 @@ pub struct Eig {
     pub right: Mat,
     /// W = V⁻¹, n × n row-major, row k the left eigenvector of λ_k.
     pub left: Mat,
-    /// Per eigenvalue its condition number ‖w_k‖·‖v_k‖/|w_k†v_k|.
-    pub cond: Vec<f64>,
-    /// A strict upper bound of the whole set's κ₂(V) = ‖V‖₂‖V⁻¹‖₂ (every rounding counted, the LU inverse's error
+    /// The centre c the values are taken about (`EigOptions::centre`: the values are A − c·I's); 0 without.
+    pub centre: f64,
+    /// A strict upper bound of the whole set's κ₂(V) = ‖V‖₂‖V⁻¹‖₂ (every rounding counted, the inverse's error
     /// included; spec §3.3a), ∞ where ‖WV − I‖₂ may reach 1; NaN from `eig_no_kappa`, which does not compute it.
     pub kappa2: f64,
 }
@@ -74,7 +75,7 @@ pub fn eigh(a: &Mat) -> Result<(Eigh, Work), EigError> {
 
 /// The general complex eigen-decomposition of A (spec §3.2). Owner: "本征分解". Precondition: A square. Guarantee:
 /// ‖AV − VΛ‖ ≤ n·u·‖A‖, W·V = I to n·u·κ₂; `EigError` past 30n QR iterations or where V is not a basis. Work: the
-/// Hessenberg reduction, the QR sweeps, the back substitution, the LU inverse and κ₂'s bound, counted as they run.
+/// Hessenberg reduction, the QR sweeps, the two back substitutions, V and W, and κ₂'s bound, counted as they run.
 pub fn eig(a: &Mat) -> Result<(Eig, Work), EigError> {
     general::eig(a, true)
 }
@@ -90,7 +91,7 @@ pub fn kappa2_up(v: &Mat, w: &Mat) -> (f64, Work) {
     (kappa, work)
 }
 
-/// `eig` without κ₂: the same decomposition (λ, V, W = V⁻¹, each value's condition) by the same implementation, its
+/// `eig` without κ₂: the same decomposition (λ, V, W = V⁻¹) by the same implementation, its
 /// `kappa2` NaN -- for the callers no one reads κ₂ of (its bound, three n³ products and the power iterations, is
 /// about a quarter of `eig`'s work at n = 34). Precondition, guarantee: as `eig` but κ₂. Work: `eig`'s less κ₂'s
 /// bound.

@@ -140,13 +140,12 @@ pub fn refine_ground(eig: &mut BlockEig, generator: &Mat, ground_like: &[usize])
             e.values[col] = small.values[kk];
         }
         work += Work(COMPLEX * (ng * ng * nb) as f64 + 5.0 * (ng * nb) as f64 + DIVISION * ng as f64);
-        // W = V⁻¹ again, and the conditions.
+        // W = V⁻¹ again.
         let (lu, w) = Lu::factor(&e.right).map_err(|_| EigError { dimension: nb, iterations: 0 })?;
         work += w;
         let (inv, w) = lu.inverse();
         work += w;
         e.left = inv;
-        work += conditions(e);
     }
     eig.shift = centre;
     Ok(work)
@@ -206,23 +205,6 @@ fn residuals(a: &Mat, cols: &[Vec<C64>], values: &[C64]) -> (Vec<Vec<C64>>, Work
         })
         .collect();
     (out, work)
-}
-
-/// Each value's condition ‖w_k‖‖v_k‖/|w_k·v_k| of a decomposition whose V and W changed (κ₂ not made: no reader).
-fn conditions(e: &mut Eig) -> Work {
-    let n = e.values.len();
-    let mut work = Work::default();
-    for k in 0..n {
-        let (mut wn, mut vn, mut dot) = (0.0, 0.0, C64::ZERO);
-        for m in 0..n {
-            wn += e.left[(k, m)].norm_sqr();
-            vn += e.right[(m, k)].norm_sqr();
-            dot = dot.mul_add(e.left[(k, m)], e.right[(m, k)]);
-        }
-        e.cond[k] = (wn * vn).sqrt() / dot.abs();
-    }
-    work += Work((COMPLEX + 6.0) * (n * n) as f64 + 3.0 * DIVISION * n as f64);
-    work
 }
 
 #[cfg(test)]
