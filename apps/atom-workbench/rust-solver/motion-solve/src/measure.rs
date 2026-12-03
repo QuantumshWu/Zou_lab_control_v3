@@ -669,3 +669,90 @@ fn given_model(chain: &Chain) -> motion_model::Retained {
         Err(_) => chain.models[0].clone(),
     }
 }
+
+/// CHECK8 research (temporary, not for the product): the nodes of G and of the 32-state explicit model F at the states
+/// G's own trajectories pass (`ZLC_K8_N` trajectories, default 8, at the ladder's first rung, their stored states) --
+/// at the state's momentum and at rest --, written as JSON lines to `ZLC_K8_OUT` for an offline comparison of G, the
+/// order beyond it and F's exact elimination at the frozen node (CHECK_8state_model_error.md §1). Each line: the
+/// model ("G"/"F"), the state (t, r, κ, ψ), n, the beats (coordinates, value), the generator and the three gradients
+/// per slot (n × n, re/im interleaved), the channels (class, axis, per component slot, value, gradients), the lift (G,
+/// with its gradients), the frame diagonal, the state frames and waves, the classes' wave numbers.
+#[test]
+#[ignore = "a measurement (CHECK8)"]
+fn check8_nodes() {
+    use crate::runs::Ask;
+    use motion_core::C64;
+    use std::io::Write;
+    let path = std::env::var("ZLC_REQUEST").expect("ZLC_REQUEST");
+    let n_traj: u64 = std::env::var("ZLC_K8_N").ok().and_then(|s| s.parse().ok()).unwrap_or(8);
+    let per: usize = std::env::var("ZLC_K8_PER").ok().and_then(|s| s.parse().ok()).unwrap_or(4);
+    let out = std::env::var("ZLC_K8_OUT").expect("ZLC_K8_OUT");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let line: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let request = Request::from_native(&line).unwrap();
+    let (setup, _) = Setup::of(&request).unwrap();
+    let chain = Chain::of(&setup.atom);
+    let duration = *request.times_us.last().unwrap();
+    let at = |node: &Node, blocks: &[Vec<usize>]| memory(node, blocks, setup.hbar_over_mass);
+    let g = Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), chain.models[0].clone(), None, duration, &at).unwrap().0;
+    let all = motion_model::Retained { states: (0..motion_atom::STATES).collect() };
+    let f = Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), all, None, duration, &at).unwrap().0;
+    let (reported, _) = setup.reported(&g).unwrap();
+    let schedule = Schedule::new(&request.times_us, &reported, setup.hbar_over_mass);
+    let (ladder, _) = scout::ladder_of(&setup, &schedule).unwrap();
+    let runner = Runner::new(&setup, &schedule, SEED, 2.0 * ladder.rungs[ladder.first]);
+    let numbers: Vec<u64> = (0..n_traj).collect();
+    let tau = ladder.rungs[ladder.first];
+    let (runs, _) = runner.run(&g, &numbers, tau, Ask { points: &[], states: true });
+    let states = runner.walked_states(&g, &runs).unwrap();
+    eprintln!("CHECK8 G {} states (split {}), F {} states; tau {tau}; {} walked states; G slots {}, F slots {}", g.retained().states.len(), g.split().split, f.retained().states.len(), states.len(), g.layout().beats.len(), f.layout().beats.len());
+    // Up to `per` states a trajectory, spread over its walk.
+    let mut chosen: Vec<&(u64, motion_step::State, f64)> = Vec::new();
+    for k in 0..n_traj {
+        let mine: Vec<_> = states.iter().filter(|s| s.0 == k).collect();
+        if mine.is_empty() {
+            continue;
+        }
+        for j in 0..per.min(mine.len()) {
+            chosen.push(mine[(j * mine.len()) / per.min(mine.len())]);
+        }
+    }
+    let cx = |v: &[C64]| -> serde_json::Value { serde_json::Value::Array(v.iter().flat_map(|z| [serde_json::json!(z.re), serde_json::json!(z.im)]).collect()) };
+    let mut file = std::io::BufWriter::new(std::fs::File::create(&out).unwrap());
+    let making = motion_model::Making { lift: true, probes: motion_model::Probing::NONE };
+    for (k, (number, s, _)) in chosen.iter().enumerate() {
+        for (tag, m) in [("G", &g), ("F", &f)] {
+            for (rest, kappa) in [(false, s.kappa), (true, [0.0; 3])] {
+                let node = match m.point_node(s.r, kappa, s.t, making) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        eprintln!("CHECK8 {tag} node refused at state {k}: {e}");
+                        continue;
+                    }
+                };
+                let n = node.dimension();
+                let slots = node.slots();
+                let beats: Vec<serde_json::Value> = node.beats().iter().map(|b| serde_json::json!({"coordinates": b.coordinates, "value": b.value})).collect();
+                let gen: Vec<serde_json::Value> = (0..slots).map(|sl| cx(node.generator(sl))).collect();
+                let grad: Vec<Vec<serde_json::Value>> = (0..3).map(|i| (0..slots).map(|sl| cx(node.gradient(i, sl))).collect()).collect();
+                let channels: Vec<serde_json::Value> = node
+                    .channels()
+                    .iter()
+                    .map(|ch| serde_json::json!({"class": ch.class, "axis": ch.axis, "components": ch.components.iter().map(|p| serde_json::json!({"slot": p.slot, "value": cx(&p.value.data), "gradient": p.gradient.iter().map(|g| cx(&g.data)).collect::<Vec<_>>()})).collect::<Vec<_>>()}))
+                    .collect();
+                let lift = node.lift().map(|(v, gr)| serde_json::json!({"value": cx(v), "gradient": gr.iter().map(|g| cx(g)).collect::<Vec<_>>()}));
+                let rec = serde_json::json!({
+                    "k": k, "number": number, "model": tag, "rest": rest,
+                    "t": s.t, "r": s.r, "kappa": kappa, "kappa_state": s.kappa, "psi": cx(&s.psi),
+                    "n": n, "retained": m.retained().states, "split": m.split().split,
+                    "beats": beats, "generator": gen, "gradient": grad, "channels": channels, "lift": lift,
+                    "q": m.fold_plan().q, "frame_diagonal": m.frame_diagonal(), "state_frames": m.state_frames(),
+                    "state_waves": m.state_waves(), "classes": m.classes().iter().map(|c| c.wave_number).collect::<Vec<_>>(),
+                    "hbar_over_mass": setup.hbar_over_mass, "deviation": node.deviation(),
+                });
+                writeln!(file, "{rec}").unwrap();
+            }
+        }
+    }
+    eprintln!("CHECK8 wrote {} states to {out}", chosen.len());
+}
