@@ -522,9 +522,10 @@ select.unit-picker { flex: none; width: auto; field-sizing: content; }
 }
 .menu:popover-open { display: flex; }
 .menu-item {
-  /* QMenu::item centres its line box (no capital lift): the item is the line plus its padding. */
+  /* Its words' capitals on its middle, as every control's (QMenu::item centred the line box instead): the same
+   * height, the cap lift taken half from above and given below. */
   justify-content: flex-start; height: auto; min-height: 0;
-  padding: var(--menu-item-pad-v) var(--menu-item-pad-h);
+  padding: calc(var(--menu-item-pad-v) - var(--cap-lift) / 2) var(--menu-item-pad-h) calc(var(--menu-item-pad-v) + var(--cap-lift) / 2);
   margin: 0 var(--menu-item-margin); border: none; background: transparent; color: var(--text);
 }
 .menu-item:hover, .menu-item:active { background: var(--accent-tint); }
@@ -688,7 +689,10 @@ dialog.dialog::backdrop { background: transparent; }
 
 /* ---------- FluentPathEdit --------------------------------------------- */
 .path-edit { flex: 1; min-width: 0; display: flex; align-items: center; gap: var(--row-gap); }
-.path-edit input { flex: 1; min-width: var(--path-min); }
+/* Its field wants --path-min and gives way to its row (down to nothing: the path's two ends, elided in the middle),
+ * so Browse… and Refresh always stand inside the row -- a field that would not shrink pushed Browse… out of a
+ * popup's padding and gave the popup a sideways scroll bar. */
+.path-edit input { flex: 1 1 var(--path-min); min-width: 0; }
 .readout-edit.plain { -webkit-user-select: none; user-select: none; cursor: default; }
 
 /* ---------- FluentComboBox set_checkable: a combo that ticks several ---- */
@@ -711,6 +715,8 @@ dialog.dialog::backdrop { background: transparent; }
   height: auto; border: var(--dpx) solid transparent; border-radius: var(--radius); background-clip: padding-box;
   padding: calc(var(--popup-item-pad-v) + var(--edge) - var(--dpx)) calc(var(--popup-item-pad-h) + var(--edge) - var(--dpx)) calc(var(--popup-item-pad-v) + var(--edge) - var(--dpx) + var(--cap-lift));
 }
+/* A check item's words carry their own cap lift (.check .words): the item's padding is even, or they rose twice. */
+.check-menu-item { padding-bottom: calc(var(--popup-item-pad-v) + var(--edge) - var(--dpx)); }
 .check-menu-item:hover { background-color: var(--accent-tint); border-color: transparent; }
 .check-menu-header { justify-content: flex-start; font-weight: var(--heading-weight); background-color: transparent; color: var(--text); }
 .check-menu-header:disabled { color: inherit; background-color: transparent; border-color: transparent; }
@@ -718,6 +724,9 @@ dialog.dialog::backdrop { background: transparent; }
 
 /* ---------- FluentPopup beside its FluentSettingsPopupAnchor ----------- */
 .popup { position: fixed; inset: auto; margin: 0; padding: 0; color: var(--text); box-shadow: none; overflow: auto; }
+/* As wide as its declared minimum (Popup.toggle), never narrower than what it holds needs: its content stays within
+ * its padding and the popup never scrolls sideways. */
+.popup:popover-open { min-width: min-content; }
 .popup:popover-open { display: flex; flex-direction: column; }
 /* A form in a popup fills the card, a card's inset from its border. */
 .popup > .form { flex: 1; padding: var(--card-inset); }
