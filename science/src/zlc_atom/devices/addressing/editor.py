@@ -169,6 +169,9 @@ class AddressingEditor:
             "dirty": saved is None or draft.digest() != saved.digest() or not card.holds_saved(),
             "safe": card.safe, "write_enabled": card.opened and all(awg.ok for awg in compiled),
             "saved_digest": None if saved is None else saved.digest(),
+            # One segment length for the card, both outputs (the card has one register for it).
+            "grid_ns": compiled[0].grid_ns or compiled[1].grid_ns,
+            "grid_set_by": compiled[0].grid_set_by or compiled[1].grid_set_by,
             "board": card.board(), "awgs": [self._awg_state(awg, result) for awg, result in zip(draft.awgs, compiled)],
             "shapes": [self._shape_state(shape) for shape in draft.shapes],
             "limits": self._limits(), "hardware_checks": list(_hardware_checks()),

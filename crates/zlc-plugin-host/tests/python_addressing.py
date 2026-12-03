@@ -174,7 +174,7 @@ class Compile(unittest.TestCase):
         fits = compile_awg(AwgConfig(0, (Tone(0),), (Gate((0,), 'long', 1),)), (Shape('long', (1.0,) * 4095, 8),), 64)
         self.assertEqual((fits.ok, fits.segment_count), (True, 4096))
         full = compile_awg(AwgConfig(0, (Tone(0),), (Gate((0,), 'long', 1),)), (Shape('long', (1.0,) * 4096, 8),), 64)
-        self.assertIn("grid 8 ns is set by shape 'long' (8 ns samples); 4097 segments (32768 ns and the all-zero one that ends "
+        self.assertIn("grid 8 ns is set by AWG0 (DAC1)'s shape 'long' (8 ns samples); 4097 segments (32768 ns and the all-zero one that ends "
                       "the program) > 4096", ' | '.join(full.issues))
         self.assertEqual(self.awg([]).segment_count, 0, 'no program, no sequence')
 
@@ -225,7 +225,7 @@ class Compile(unittest.TestCase):
         self.assertEqual([longest_segment_ticks(ticks) for ticks in (250, 1023, 1024, 625_000, 1031, 2 * 1031)], [250, 1023, 512, 1000, 1, 2])
         # A gcd within 1023 ticks is the grid as it is.
         within = self.awg([Gate((0,), 'wait', 100)], shapes=(Shape('wait', (1.0,), 4092),))
-        self.assertEqual((within.grid_ns, within.grid_set_by), (4092, "set by shape 'wait' (4092 ns samples)"))
+        self.assertEqual((within.grid_ns, within.grid_set_by), (4092, "set by AWG0 (DAC1)'s shape 'wait' (4092 ns samples)"))
         # A longer gcd is divided down to its largest divisor within 1023 ticks: a sample spans several segments, exactly.
         long = self.awg([Gate((0,), 'wait', 100)], shapes=(Shape('wait', (0.5, 1.0), 2_500_000),))
         self.assertTrue(long.ok, long.issues)
@@ -249,6 +249,25 @@ class Compile(unittest.TestCase):
         ten_seconds = self.awg([Gate((0,), 'slow', 100)], shapes=(Shape('slow', (1.0,) * 4, 2_500_000_000),))
         self.assertIn('16.76 ms', ' | '.join(ten_seconds.issues))
         self.assertFalse(ten_seconds.ok)
+
+    def test_both_outputs_play_on_the_cards_one_grid(self):
+        from zlc_atom.devices.addressing.compile import compile_card
+
+        twelve, eight = Shape('twelve', (1.0,), 12), Shape('eight', (0.5, 1.0), 8)
+        config = CardConfig((AwgConfig(0, (Tone(0),), (Gate((0,), 'twelve', 300),)),
+                             AwgConfig(1, (Tone(0),), (Gate((0,), 'eight', 200, gap_ns=16),))), (twelve, eight))
+        alone = [compile_awg(awg, config.shapes, 64).grid_ns for awg in config.awgs]
+        self.assertEqual(alone, [12, 8], 'each alone would have its own')
+        first, second = compile_card(config, 64)
+        self.assertEqual((first.grid_ns, second.grid_ns), (4, 4), 'gcd(12, 8, 16)')
+        self.assertEqual(first.grid_set_by, second.grid_set_by)
+        self.assertIn("AWG0 (DAC1)'s shape 'twelve' (12 ns samples)", first.grid_set_by)
+        self.assertIn("AWG1 (DAC2)'s shape 'eight' (8 ns samples)", first.grid_set_by)
+        self.assertEqual(first.sequences[0][0], (300, 300, 300, 0))
+        self.assertEqual(second.sequences[0][0], (0, 0, 0, 0, 100, 100, 200, 200, 0))
+        idle_only = compile_card(CardConfig((AwgConfig(0, (Tone(0),), (Gate((0,), 'twelve', 300),)), AwgConfig(1, (Tone(1, 5, 7),))),
+                                            (twelve,)), 64)[1]
+        self.assertEqual((idle_only.segment_count, idle_only.sequences), (0, {}), 'an output with no program has no sequence')
 
     def test_a_tone_no_gate_plays_keeps_its_initial_amplitude_and_has_no_sequence(self):
         compiled = self.awg([Gate((0,), 'flat', 100)], tones=(Tone(0, 1, 50), Tone(1, 2, 40)))
@@ -400,7 +419,9 @@ class Editor(unittest.TestCase):
                     'lanes', 'amplitude_limit', 'armed', 'safe'):
             self.assertIn(key, awg)
         self.assertEqual(set(awg['compiled']), {'ok', 'issues', 'duration_ns', 'segments_used', 'segments_limit', 'peak_sum',
-                                                'peak_segment', 'grid_ns', 'grid_set_by'})
+                                                'peak_segment'})
+        self.assertIn('grid_ns', state)
+        self.assertIn('grid_set_by', state)
         self.assertEqual((awg['label'], awg['trigger_input']), ('AWG1 (DAC2)', 'DIO8 (or DIO6: both outputs)'))
         self.assertEqual(self.notices[0][0], NOTICE)
         self.assertIn('catalog', self.notices[0][1])
@@ -418,7 +439,7 @@ class Editor(unittest.TestCase):
         source = self.file('hardware_config_10.csv', TABLE.read_bytes())
         state = command('import_csv', self.card, awg=0, path=source, segment_ns=1000)
         awg = state['awgs'][0]
-        self.assertEqual((len(awg['tones']), awg['compiled']['segments_used'], awg['compiled']['grid_ns']), (49, 501 + 1, 1000), "the table's 501 segments and the all-zero one")
+        self.assertEqual((len(awg['tones']), awg['compiled']['segments_used'], state['grid_ns']), (49, 501 + 1, 1000), "the table's 501 segments and the all-zero one")
         self.assertEqual(awg['tones'][5], {'index': 5, 'frequency_hz': 100563990, 'idle': 0, 'phase': 5396, 'label': '', 'note': None})
         self.assertIn("the file's 幅度 column (pre-trigger level) was not loaded: idle is 0 for every tone", state['status'])
         self.assertEqual(state['status_word'], 'warning')
@@ -454,8 +475,8 @@ class Editor(unittest.TestCase):
         state = command('set_program', self.card, awg=1, items=json.dumps(program))
         compiled = state['awgs'][1]['compiled']
         self.assertTrue(compiled['ok'], compiled['issues'])
-        self.assertEqual((compiled['duration_ns'], compiled['grid_ns'], compiled['peak_sum']), (96, 8, 2000))
-        self.assertEqual(compiled['grid_set_by'], "set by shape 'gauss' (8 ns samples), gap 8 ns in AWG1 (DAC2) row 2, gate 1")
+        self.assertEqual((compiled['duration_ns'], state['grid_ns'], compiled['peak_sum']), (96, 8, 2000))
+        self.assertEqual(state['grid_set_by'], "set by AWG1 (DAC2)'s shape 'gauss' (8 ns samples), gap 8 ns in AWG1 (DAC2) row 2, gate 1")
         self.assertEqual(state['awgs'][1]['program'][1]['repeat'], 2)
         with self.assertRaisesRegex(ValueError, 'played by AWG1 \\(DAC2\\) row 1, AWG1 \\(DAC2\\) row 2'):
             command('remove_shape', self.card, name='gauss')
@@ -495,7 +516,9 @@ class Editor(unittest.TestCase):
         kept = {shape['name']: shape for shape in state['shapes']}['hardware_config_10.csv#5']
         self.assertEqual(kept, {**before['shapes'][0], 'used_by': ['AWG0 (DAC1) row 1']}, 'the shape AWG0 plays is unchanged')
         self.assertTrue(state['awgs'][0]['compiled']['ok'], 'AWG0 still compiles as before')
-        self.assertEqual(state['awgs'][0]['compiled'], before['awgs'][0]['compiled'])
+        # One grid for the card: AWG1's 500 ns shapes make it 500 ns for AWG0 too, which plays the same waveform on it.
+        self.assertEqual((before['grid_ns'], state['grid_ns']), (1000, 500))
+        self.assertEqual(state['awgs'][0]['compiled']['segments_used'], 2 * 501 + 1)
         self.assertEqual(state['status_word'], 'warning')
         state = command('import_shape', self.card, path=self.file('pulse.txt', b'0.5\n1\n'), sample_ns=8, name='hardware_config_10.csv#5')
         self.assertEqual(state['shapes'][-1]['name'], 'hardware_config_10.csv#5 (3)')

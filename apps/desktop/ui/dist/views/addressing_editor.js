@@ -538,7 +538,7 @@ class AddressingEditorWindow {
     openAtSegment(popup, box) {
         const output = this.output();
         if (!popup.open && output)
-            box.show(output.compiled.grid_ns || this.tickNs());
+            box.show(this.state?.grid_ns || this.tickNs());
         popup.toggle();
     }
     fileMenu() {
@@ -618,7 +618,7 @@ class AddressingEditorWindow {
         if (compiled && output) {
             fact("duration", timeText(compiled.duration_ns * 1e-9));
             fact("segments", `${compiled.segments_used} / ${compiled.segments_limit}`);
-            fact("resolution", compiled.grid_ns ? `${timeText(compiled.grid_ns * 1e-9)} (${compiled.grid_set_by})` : "—");
+            fact("resolution", state.grid_ns ? `${timeText(state.grid_ns * 1e-9)} (${state.grid_set_by})` : "—");
             const where = compiled.peak_segment === null ? "before the trigger" : `segment ${compiled.peak_segment}`;
             fact("peak", `${compiled.peak_sum} / ${output.amplitude_limit}, ${where}`);
             const peak = this.facts.get("peak").root;

@@ -46,13 +46,13 @@ const tone=index=>({index,frequency_hz:85_000_000+index*250_000,idle:0,phase:ind
 function output(awg,items,more={}){
   const {lanes,duration_ns}=compile(items);
   return {awg,label:`AWG${awg} (DAC${awg+1})`,trigger_input:awg?'DIO8':'DIO7',tones:range(0,awg?14:49).map(tone),program:items,lanes,
-    compiled:{ok:true,issues:[],duration_ns,segments_used:Math.ceil(duration_ns/SEGMENT_NS),segments_limit:4096,peak_sum:28_000,peak_segment:1234,grid_ns:SEGMENT_NS,grid_set_by:"set by shape 'gauss' (248 ns samples)"},
+    compiled:{ok:true,issues:[],duration_ns,segments_used:Math.ceil(duration_ns/SEGMENT_NS),segments_limit:4096,peak_sum:28_000,peak_segment:1234},
     amplitude_limit:32767,armed:true,safe:false,...more};
 }
 const bad=()=>output(1,[gate(range(0,7),'gauss',5600,0),gate(range(7,7),'flat',3000,100)],{armed:false,
-  compiled:{ok:false,issues:['AWG1 (DAC2) row 2: its gap of 102 ns is not a whole number of 4 ns (the card\'s tick)','Segment 0: amplitude sum 39600 is over 32767'],duration_ns:0,segments_used:0,segments_limit:4096,peak_sum:39_600,peak_segment:0,grid_ns:0,grid_set_by:''}});
+  compiled:{ok:false,issues:['AWG1 (DAC2) row 2: its gap of 102 ns is not a whole number of 4 ns (the card\'s tick)','Segment 0: amplitude sum 39600 is over 32767'],duration_ns:0,segments_used:0,segments_limit:4096,peak_sum:39_600,peak_segment:0}});
 // The device's word on writing (SPEC §4.2 write_enabled): open, and both outputs compile.
-const state=(more={})=>({editor_kind:'addressing',open:true,device:'addr',status:'Armed: AWG0 waits for DIO7',status_word:'idle',error:null,dirty:true,safe:false,write_enabled:false,
+const state=(more={})=>({editor_kind:'addressing',open:true,device:'addr',grid_ns:SEGMENT_NS,grid_set_by:"set by AWG0 (DAC1)'s shape 'gauss' (248 ns samples)",status:'Armed: AWG0 waits for DIO7',status_word:'idle',error:null,dirty:true,safe:false,write_enabled:false,
   board:{location:'PCIROOT(0)#PCI(1C04)#PCI(0000)#PCI(0800)#PCI(0000)',card_id:'0x130000',bus:19,opened:true,clock_mode:'internal',clock_mhz:125,tone_mode:'2x64',temperature_c:41.25},
   awgs:[output(0,program),bad()],shapes:usedBy(shapes,[program,bad().program]),limits:{channels:64,segments:4096,amplitude_limit:32767},
   hardware_checks:['Whether one played sequence needs reloading before the next trigger','The sequence phase: a change per segment or a value'],...more});
@@ -142,7 +142,7 @@ try {
  await check('the summary says what the program compiles to: duration, segments, resolution, peak sum and its segment',async()=>{
    const facts=[...t.page().querySelectorAll('.addr-summary .readout-edit')].map(n=>n.textContent);
    const duration=compile(program).duration_ns;
-   equal(facts,[`${Number((duration/1e3).toPrecision(6))} µs`,`${Math.ceil(duration/SEGMENT_NS)} / 4096`,"248 ns (set by shape 'gauss' (248 ns samples))",'28000 / 32767, segment 1234'],'facts');
+   equal(facts,[`${Number((duration/1e3).toPrecision(6))} µs`,`${Math.ceil(duration/SEGMENT_NS)} / 4096`,"248 ns (set by AWG0 (DAC1)'s shape 'gauss' (248 ns samples))",'28000 / 32767, segment 1234'],'facts');
    assert(t.page().querySelector('.addr-issues').hidden,'issues shown with none');
    // The resolution is derived from the program: there is no segment length to type.
    equal(t.page().querySelectorAll('.addr-summary input').length,0,'no segment length box');

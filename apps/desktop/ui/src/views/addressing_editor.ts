@@ -33,7 +33,7 @@ type Block = { repeat: number; items: Gate[] };
 type Item = Gate | Block;
 /** One gate where it landed on one tone, for the lanes. */
 type Span = { start_ns: number; end_ns: number; shape: string; scale: number; phase: number; item_path: number[] };
-type Compiled = { ok: boolean; issues: string[]; duration_ns: number; segments_used: number; segments_limit: number; peak_sum: number; peak_segment: number | null; grid_ns: number; grid_set_by: string };
+type Compiled = { ok: boolean; issues: string[]; duration_ns: number; segments_used: number; segments_limit: number; peak_sum: number; peak_segment: number | null };
 type Output = {
   awg: number; label: string; trigger_input: string; tones: Tone[]; program: Item[]; compiled: Compiled;
   lanes: { tone: number; spans: Span[] }[]; amplitude_limit: number; armed: boolean; safe: boolean;
@@ -44,6 +44,8 @@ type Board = { location: string; card_id: string; bus: number; opened: boolean; 
 type EditorState = {
   open: boolean; status: string; status_word: StatusWord; error: string | null; dirty: boolean; safe: boolean; write_enabled: boolean;
   board: Board; awgs: Output[]; shapes: Shape[]; limits: { channels: number }; hardware_checks: string[];
+  /** The card's one segment length, both outputs' (0: no sequence), and what set it. */
+  grid_ns: number; grid_set_by: string;
 };
 /** A file the editor reads or writes: its dialog's caption, its filter, its name. */
 type FileSpec = { name: string; filter: string; title: string };
@@ -542,7 +544,7 @@ class AddressingEditorWindow implements View {
   /** An import's popup, its length box at the chosen output's derived resolution (the card's tick when it has none). */
   private openAtSegment(popup: Popup, box: NumberBox): void {
     const output = this.output();
-    if (!popup.open && output) box.show(output.compiled.grid_ns || this.tickNs());
+    if (!popup.open && output) box.show(this.state?.grid_ns || this.tickNs());
     popup.toggle();
   }
 
@@ -617,7 +619,7 @@ class AddressingEditorWindow implements View {
     if (compiled && output) {
       fact("duration", timeText(compiled.duration_ns * 1e-9));
       fact("segments", `${compiled.segments_used} / ${compiled.segments_limit}`);
-      fact("resolution", compiled.grid_ns ? `${timeText(compiled.grid_ns * 1e-9)} (${compiled.grid_set_by})` : "—");
+      fact("resolution", state.grid_ns ? `${timeText(state.grid_ns * 1e-9)} (${state.grid_set_by})` : "—");
       const where = compiled.peak_segment === null ? "before the trigger" : `segment ${compiled.peak_segment}`;
       fact("peak", `${compiled.peak_sum} / ${output.amplitude_limit}, ${where}`);
       const peak = this.facts.get("peak")!.root;

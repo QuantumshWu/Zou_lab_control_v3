@@ -41,7 +41,7 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 
 from .config import (AMPLITUDE_LIMIT, AWGS, INT32_MAX, INT32_MIN, LONGEST_SEQUENCE_NS, SEGMENT_LIMIT, SEGMENT_TICK_LIMIT,
-                     TICK_NS, AwgConfig, Gate, Repeat, Shape,
+                     TICK_NS, AwgConfig, CardConfig, Gate, Repeat, Shape,
                      Tone, digest)
 
 
@@ -114,6 +114,8 @@ class CompiledAwg:
     peak_sum: int
     #: The segment the peak sum is reached in (0-based); None: before the trigger.
     peak_segment: int | None
+    #: What this output's program asks of the grid: (ns, what) for each played shape's spacing and each gap used.
+    grid_inputs: tuple[tuple[int, str], ...] = ()
 
     @property
     def ok(self) -> bool:
@@ -138,8 +140,7 @@ class CompiledAwg:
 
     def summary(self) -> dict[str, Any]:
         return {"ok": self.ok, "issues": list(self.issues), "duration_ns": self.duration_ns, "segments_used": self.segment_count,
-                "segments_limit": SEGMENT_LIMIT, "peak_sum": self.peak_sum, "peak_segment": self.peak_segment,
-                "grid_ns": self.grid_ns, "grid_set_by": self.grid_set_by}
+                "segments_limit": SEGMENT_LIMIT, "peak_sum": self.peak_sum, "peak_segment": self.peak_segment}
 
     def lanes(self) -> list[dict[str, Any]]:
         """Per tone of the table, where gates play it (the editor's swim lanes)."""
@@ -185,8 +186,22 @@ def program_grid(inputs: list[tuple[int, str]]) -> tuple[int, str]:
 
 
 # ------------------------------------------------------------------ compile
-def compile_awg(config: AwgConfig, shapes: Mapping[str, Shape] | Sequence[Shape], channels: int) -> CompiledAwg:
-    """``config``'s program on its grid, with every reason it cannot be written."""
+def compile_card(config: CardConfig, channels: int) -> tuple[CompiledAwg, CompiledAwg]:
+    """Both outputs on the card's one grid.
+
+    The segment length is one register for the whole card (``setParams`` writes it, the DLL's machine code: 0x13A,
+    bits 20..29), so both outputs play on one grid: the coarsest that holds every shape spacing and gap of both
+    programs (:func:`program_grid` over both outputs' inputs)."""
+
+    alone = [compile_awg(awg, config.shapes, channels) for awg in config.awgs]
+    grid = program_grid([item for compiled in alone for item in compiled.grid_inputs])
+    return tuple(compile_awg(awg, config.shapes, channels, grid=grid) for awg in config.awgs)  # type: ignore[return-value]
+
+
+def compile_awg(config: AwgConfig, shapes: Mapping[str, Shape] | Sequence[Shape], channels: int,
+                grid: tuple[int, str] | None = None) -> CompiledAwg:
+    """``config``'s program on its grid (``grid``: the card's, from :func:`compile_card`; None: this program's own),
+    with every reason it cannot be written."""
 
     library = shapes if isinstance(shapes, Mapping) else {shape.name: shape for shape in shapes}
     label = AWGS[config.awg]["label"]
@@ -230,7 +245,7 @@ def compile_awg(config: AwgConfig, shapes: Mapping[str, Shape] | Sequence[Shape]
                 issues.append(f"{where}: shape {shape.name!r} has a sample every {shape.sample_ns} ns; the card's segments "
                               f"are whole numbers of {TICK_NS} ns")
             else:
-                inputs.append((shape.sample_ns, f"shape {shape.name!r} ({shape.sample_ns} ns samples)"))
+                inputs.append((shape.sample_ns, f"{label}'s shape {shape.name!r} ({shape.sample_ns} ns samples)"))
         if not (gate.with_previous and not state["first"]):
             if gate.gap_ns < 0 or gate.gap_ns % TICK_NS:
                 aligned = False
@@ -278,10 +293,10 @@ def compile_awg(config: AwgConfig, shapes: Mapping[str, Shape] | Sequence[Shape]
                               f"before {_row(before.item_path, before.iteration)} ends at {before.end_ns} ns")
 
     initial = sum(tone.idle for tone in config.tones)
-    grid, set_by = program_grid(inputs) if aligned else (0, "")
+    grid, set_by = (grid if grid is not None else program_grid(inputs)) if aligned else (0, "")
     end_ns = max((span.end_ns for span in spans), default=0)
     # The gates' segments and the all-zero one that ends every sequence (the card holds its last segment).
-    count = end_ns // grid + 1 if grid else 0
+    count = end_ns // grid + 1 if grid and end_ns else 0
     sequences: dict[int, tuple[tuple[int, ...], tuple[int, ...]]] = {}
     peak, peak_segment = initial, None
     if count > SEGMENT_LIMIT:
@@ -322,7 +337,8 @@ def compile_awg(config: AwgConfig, shapes: Mapping[str, Shape] | Sequence[Shape]
         issues.append(f"{label}: the tones' amplitudes add up to {peak} {moment}, more than {AMPLITUDE_LIMIT}")
     if issues:
         sequences = {}
-    return CompiledAwg(config.awg, config.tones, grid, set_by, count, sequences, tuple(spans), tuple(issues), peak, peak_segment)
+    return CompiledAwg(config.awg, config.tones, grid, set_by, count, sequences, tuple(spans), tuple(issues), peak, peak_segment,
+                       tuple(inputs))
 
 
-__all__ = ["CompiledAwg", "Span", "card_phase_changes", "compile_awg", "longest_segment_ticks", "phases_from_card", "program_grid"]
+__all__ = ["CompiledAwg", "Span", "card_phase_changes", "compile_awg", "compile_card", "longest_segment_ticks", "phases_from_card", "program_grid"]

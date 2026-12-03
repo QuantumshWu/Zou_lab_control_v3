@@ -38,7 +38,7 @@ import time
 from typing import Any, Callable
 
 from .backend import AddressingCardError, PxieBackend, card_bus, card_id_text, checked
-from .compile import CompiledAwg, compile_awg
+from .compile import CompiledAwg, compile_card
 from .config import AWGS, CardConfig, tone_mode
 from .store import ConfigStore
 
@@ -226,9 +226,9 @@ class AddressingCard:
 
     # ---------------------------------------------------------------- write
     def compile(self, config: CardConfig) -> tuple[CompiledAwg, CompiledAwg]:
-        """Both outputs of ``config`` on their grids, for this card's tone mode (the one compiler)."""
+        """Both outputs of ``config`` on the card's one grid, for this card's tone mode (the one compiler)."""
 
-        return tuple(compile_awg(awg, config.shapes, self.channels) for awg in config.awgs)  # type: ignore[return-value]
+        return compile_card(config, self.channels)
 
     def write(self, config: CardConfig, *, keep: bool = True) -> None:
         """Program both outputs with ``config`` and leave each waiting for its trigger; it becomes the saved one
