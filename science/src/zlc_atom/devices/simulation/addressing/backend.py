@@ -114,6 +114,13 @@ class InMemoryPxie:
             self.running[(card_id, awg_id)] = "sequence"
         return code
 
+    def ra_runDouble(self, card_id: int) -> int:
+        code = self._answer("ra_runDouble", card_id)
+        if code == 0:
+            for awg_id in (0, 1):
+                self.running[(card_id, awg_id)] = "sequence"
+        return code
+
     def ra_stop(self, card_id: int, awg_id: int) -> int:
         code = self._answer("ra_stop", card_id, awg_id)
         if code == 0 and self.running.get((card_id, awg_id)) == "sequence":

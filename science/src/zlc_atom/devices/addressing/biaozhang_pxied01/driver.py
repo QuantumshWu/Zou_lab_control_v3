@@ -50,6 +50,7 @@ _SIGNATURES: dict[str, tuple[object, tuple[object, ...]]] = {
     "ssb_run": (_INT, (_INT, _INT)),
     "ra_param_set": (_INT, (_INT, _INT, _INT, _INT, _INT, ctypes.POINTER(_INT), ctypes.POINTER(_INT), ctypes.POINTER(_INT))),
     "ra_run": (_INT, (_INT, _INT)),
+    "ra_runDouble": (_INT, (_INT,)),
     "ra_stop": (_INT, (_INT, _INT)),
     "awg_rst": (_INT, (_INT, _INT)),
     "awg_sequency_num_set": (_INT, (_INT, _INT, _INT)),
@@ -180,6 +181,9 @@ class PxieLibrary:
 
     def ra_run(self, card_id: int, awg_id: int) -> int:
         return int(self._dll.ra_run(card_id, awg_id))
+
+    def ra_runDouble(self, card_id: int) -> int:
+        return int(self._dll.ra_runDouble(card_id))
 
     def ra_stop(self, card_id: int, awg_id: int) -> int:
         return int(self._dll.ra_stop(card_id, awg_id))

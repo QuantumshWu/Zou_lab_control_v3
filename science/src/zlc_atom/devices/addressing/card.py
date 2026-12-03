@@ -22,7 +22,7 @@ program's calls; the DLL description and manual where the program is silent
   ``awg_sequency_time_set`` once (#27: the DLL's machine code writes it to the card-wide 0x13A,
   whatever the output; at most 1023 ticks).  Nothing is stopped or reset first: the vendor program
   does not.  The output then waits for its trigger (AWG0 DIO7, AWG1 DIO8, both DIO6), or Trigger
-  once (``ra_run``); once started it repeats its sequence until
+  once (``ra_run``) / Trigger both (``ra_runDouble``); once started it repeats its sequence until
   All off (measured with the vendor program).  ``ra_param_init`` (#16) is never called, as by the
   vendor program;
 * all off: per output ``ra_stop``, ``awg_rst``, every tone's sequence cleared and its
@@ -296,6 +296,17 @@ class AddressingCard:
             self.playing[awg] = True
             _LOG.info("STARTED awg=%d card=%s device=%s", awg, self.card_text, self.identity)
 
+    def trigger_both(self) -> None:
+        """Both outputs started at once (``ra_runDouble``, the vendor program's 两维同时重排 -- what the DIO6 input does),
+        each repeating its sequence until All off."""
+
+        with self._lock:
+            self._require_open()
+            if not any(self.armed):
+                raise RuntimeError("no output has a sequence loaded: Write to card first")
+            self._call("ra_runDouble")
+            self.playing = [self.playing[number] or self.armed[number] for number in (0, 1)]
+            _LOG.info("STARTED both card=%s device=%s", self.card_text, self.identity)
 
     def all_off(self) -> None:
         """Both outputs silent: sequences stopped and cleared, every tone's amplitude 0.

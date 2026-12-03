@@ -1,4 +1,5 @@
 """The addressing card (Biaozhang PXIED01GXZ) over the in-memory card: no DLL is loaded, no card is touched."""
+import ctypes
 import json
 import types
 import pathlib
@@ -574,6 +575,22 @@ class Editor(unittest.TestCase):
         # Switching off is All off alone: a sequencer reset left the tones' idle level playing on the card.
         self.assertNotIn('editor_stop', COMMANDS)
 
+    def test_trigger_both_starts_both_outputs_at_once_with_ra_run_double(self):
+        command('import_shape', self.card, path=self.file('f.txt', b'1\n'), sample_ns=4)
+        with self.assertRaisesRegex(RuntimeError, 'no output has a sequence loaded'):
+            command('trigger_both', self.card)
+        for awg in (0, 1):
+            command('set_tones', self.card, awg=awg, tones=[{'index': 0, 'frequency_hz': 5, 'idle': 0, 'phase': 0, 'label': ''}])
+        command('set_program', self.card, awg=0, items=json.dumps([{'tones': [0], 'shape': 'f', 'scale': 50}]))
+        command('write', self.card)
+        state = command('trigger_both', self.card)
+        # The vendor program's 两维同时重排: one call for both outputs, what the DIO6 input does.
+        self.assertEqual(self.backend.calls[-1], ('ra_runDouble', 0x170000))
+        self.assertNotIn('ra_run', self.backend.names())
+        self.assertEqual([(awg['armed'], awg['playing']) for awg in state['awgs']], [(True, True), (False, False)])
+        self.assertIn('Both outputs started: each repeats its sequence until All off', state['status'])
+        self.assertEqual(self.card.snapshot()['state'], 'playing (repeats until All off)')
+        self.assertIn('editor_trigger_both', COMMANDS)
 
     def test_the_virtual_type_opens_the_same_card(self):
         declared, = VIRTUAL_TYPES
@@ -671,6 +688,7 @@ class RealCard(unittest.TestCase):
         self.assertEqual([name for name, _args in calls], ['awg_sequency_time_set', 'awg_sequency_num_set'], 'nothing refused reached the DLL')
         # Exports the vendor program never calls are not declared either.
         self.assertFalse({'PC_Reset', 'setParams'} & set(_SIGNATURES))
+        self.assertEqual(_SIGNATURES['ra_runDouble'][1], (ctypes.c_int,))
 
     def test_the_signatures_are_the_vendor_programs_declarations(self):
         from zlc_atom.devices.addressing.biaozhang_pxied01.driver import _SIGNATURES

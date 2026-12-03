@@ -409,6 +409,10 @@ class AddressingEditor:
         self.card.trigger_once(awg)
         self._say(f"{AWGS[awg]['label']} started: it repeats its sequence until All off")
 
+    def trigger_both(self) -> None:
+        self.card.trigger_both()
+        self._say("Both outputs started: each repeats its sequence until All off")
+
     def safe(self) -> None:
         self.card.all_off()
         self._say("All off: both outputs silent; Write to card restores", "warning")
@@ -541,6 +545,9 @@ EDITOR_COMMANDS = (
             _card_command("write"), drives=True),
     Command("editor_trigger_once", "Start one output's loaded sequence from software (ra_run), as its own trigger input "
             "would; it repeats until All off.", _awg_command("trigger_once"), (_AWG,), drives=True),
+    Command("editor_trigger_both", "Start both outputs' loaded sequences at once from software (ra_runDouble), as the "
+            "both-outputs trigger input (DIO6) would; each repeats until All off.", _card_command("trigger_both"),
+            drives=True),
     Command("editor_safe", "All off: both outputs' sequences stopped and cleared and every amplitude 0; Write to card "
             "restores.", _card_command("safe"), drives=True),
     Command("editor_revert", "Return the draft to the saved configuration.", _card_command("revert")),

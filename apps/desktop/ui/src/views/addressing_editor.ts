@@ -7,7 +7,7 @@
 // peak amplitude sum, issues), and every tone's lane on one time axis with the
 // gates drawn as their shapes; the Tones page is the tone table; the Shapes
 // page the shape library.  The strip under them says the editor's status, with
-// Revert, All off, Trigger once and Write to card.  The configuration, its
+// Revert, All off, Trigger once, Trigger both and Write to card.  The configuration, its
 // compilation, its rules and the card are the device's (its editor_* commands,
 // its `addressing_editor` notice); this page draws what the notice states and
 // sends what the operator does -- it compiles and checks nothing.
@@ -174,6 +174,7 @@ class AddressingEditorWindow implements View {
   private safe: Button = command("All off", () => this.send("safe", {}, "Switching every tone off…"),
     { role: "destructive", title: "Set every tone's amplitude of both outputs to zero and stop their sequences; Write to card brings them back" });
   private trigger: Button = command("Trigger once", () => this.send("trigger_once", { awg: this.awg }, "Triggering once…"));
+  private triggerBoth: Button = command("Trigger both", () => this.send("trigger_both", {}, "Starting both outputs…"));
   private write: Button = command("Write to card", () => this.send("write", {}, "Writing to the card…"), { role: "primary" });
 
   constructor(private ctx: ViewContext, private device: string) {
@@ -304,7 +305,7 @@ class AddressingEditorWindow implements View {
     this.tabs.addPermanent("shapes", "Shapes", shapesPage);
     this.tabs.setCurrent("program");
     // The strip: what the editor says, and its commands.
-    this.strip.trailing.append(this.revert.root, this.safe.root, this.trigger.root, this.write.root);
+    this.strip.trailing.append(this.revert.root, this.safe.root, this.trigger.root, this.triggerBoth.root, this.write.root);
     this.root.append(header, this.tabs.root, this.strip.root);
     ctx.transport.send({ action: `${device}__editor_open` }, "Opening the Addressing Editor…");
   }
@@ -674,6 +675,11 @@ class AddressingEditorWindow implements View {
     this.trigger.disabled = !live || !output?.armed;
     this.trigger.title = output && !output.armed ? `${output.label} is not armed: Write to card arms it`
       : `Start ${output?.label ?? "the output"}'s sequence from the computer (a test; the experiment triggers it by hardware); it repeats until All off`;
+    // Trigger both starts both outputs at once, as the both-outputs trigger input does; something must be armed.
+    const armed = outputs.filter(item => item.armed);
+    this.triggerBoth.disabled = !live || !armed.length;
+    this.triggerBoth.title = !armed.length ? "No output is armed: Write to card arms them"
+      : "Start both outputs' sequences at once from the computer, as DIO6 does (a test); each repeats until All off";
   }
 
   /** Every tone the program uses, a lane each; each gate where it landed, drawn as its shape at its scale (one

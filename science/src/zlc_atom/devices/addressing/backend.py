@@ -79,6 +79,9 @@ class PxieBackend(Protocol):
 
     def ra_run(self, card_id: int, awg_id: int) -> int: ...
 
+    def ra_runDouble(self, card_id: int) -> int:
+        """Both outputs started at once (the vendor program's 两维同时重排)."""
+
     def ra_stop(self, card_id: int, awg_id: int) -> int: ...
 
     def awg_rst(self, card_id: int, awg_id: int) -> int: ...
