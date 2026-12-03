@@ -345,17 +345,36 @@ class AddressingEditor:
                   + (f"; amplitudes normalised to their peak {scale:g}" if scale != 1.0 else "")
                   + (f"; {said}" if said else "") + "; card unchanged", "warning" if done == "renamed" else "idle")
 
-    def rename_shape(self, name: str, new_name: str) -> None:
-        if self.draft.shape(name) is None:
+    def set_shape(self, name: str, new_name: str | None = None, sample_ns: int | None = None) -> None:
+        """A shape's name and its length per point (``sample_ns``) changed in the library and every gate that plays it.
+
+        ``new_name`` "" or None and ``sample_ns`` None leave that one as it is.  The length per point is refused only
+        off the card's tick (a positive multiple of 4 ns, the hardware); a name only when another shape has it (gates
+        name their shape: two of one name could not be told apart).  A shape edited into another's content stays its
+        own (the same content under two names is harmless; merging would rename the operator's rows behind them)."""
+
+        shape = self.draft.shape(name)
+        if shape is None:
             raise ValueError(f"no shape named {name!r}")
-        if not isinstance(new_name, str) or not new_name.strip() or new_name != new_name.strip():
-            raise ValueError("a shape needs a name with no surrounding space")
-        if self.draft.shape(new_name) is not None:
-            raise ValueError(f"a shape named {new_name!r} exists")
-        shapes = tuple(replace(shape, name=new_name) if shape.name == name else shape for shape in self.draft.shapes)
-        awgs = tuple(replace(awg, program=tuple(_renamed(item, name, new_name) for item in awg.program)) for awg in self.draft.awgs)
+        target = (new_name or "").strip() or name
+        if target != name and self.draft.shape(target) is not None:
+            raise ValueError(f"a shape named {target!r} exists")
+        spacing = shape.sample_ns if sample_ns is None else integer(sample_ns, "sample_ns")
+        edited = shape_from_samples(target, shape.samples_amplitude, spacing, shape.samples_phase, shape.source)
+        shapes = tuple(edited if held.name == name else held for held in self.draft.shapes)
+        awgs = tuple(replace(awg, program=tuple(_renamed(item, name, target) for item in awg.program)) for awg in self.draft.awgs)
         self.draft = CardConfig((awgs[0], awgs[1]), shapes)
-        self._say(f"Shape {name!r} renamed {new_name!r} (and in the programs); card unchanged")
+        said = [f"Shape {name!r}"]
+        if target != name:
+            said.append(f"renamed {target!r} (and in the programs)")
+        if spacing != shape.sample_ns:
+            said.append(f"{spacing} ns per point, {edited.duration_ns} ns long")
+        twin = next((held.name for held in shapes if held.name != target and
+                     (held.samples_amplitude, held.samples_phase, held.sample_ns) ==
+                     (edited.samples_amplitude, edited.samples_phase, edited.sample_ns)), None)
+        if twin is not None:
+            said.append(f"now the same as {twin!r} (both kept)")
+        self._say(": ".join([said[0], "; ".join(said[1:]) or "unchanged"]) + "; card unchanged")
 
     def remove_shape(self, name: str) -> None:
         """The shape taken out of the library.  A gate that played it stays in the draft, naming a shape that is not
@@ -541,8 +560,10 @@ EDITOR_COMMANDS = (
             "card's shape library, a sample every sample_ns; name defaults to the file's name.", _card_command("import_shape"),
             (_PATH, _int("sample_ns", "Sample spacing (ns)", required=True), AuthoringField("name", "str", "Name")),
             file=FileParam("path", "read")),
-    Command("editor_rename_shape", "Rename a shape, and every gate that plays it.", _card_command("rename_shape"),
-            (AuthoringField("name", "str", "Shape", required=True), AuthoringField("new_name", "str", "New name", required=True))),
+    Command("editor_set_shape", "Change a shape: its name (and every gate that plays it) and/or its length per point "
+            "(sample_ns, a positive multiple of 4 ns); a value left out stays.", _card_command("set_shape"),
+            (AuthoringField("name", "str", "Shape", required=True), AuthoringField("new_name", "str", "New name"),
+             _int("sample_ns", "Length per point (ns)", description="a positive multiple of 4 ns"))),
     Command("editor_remove_shape", "Remove a shape; a gate that played it stays, listed by the compiler until changed.",
             _card_command("remove_shape"), (AuthoringField("name", "str", "Shape", required=True),)),
     Command("editor_write", "Compile the draft and write it to the card (both outputs), each then waiting for its trigger; "

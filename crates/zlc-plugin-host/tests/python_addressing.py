@@ -511,7 +511,7 @@ class Editor(unittest.TestCase):
         self.assertEqual((compiled['duration_ns'], state['grid_ns'], compiled['peak_sum']), (96, 8, 2000))
         self.assertEqual(state['grid_set_by'], "set by AWG1 (DAC2)'s shape 'gauss' (8 ns samples), gap 8 ns in AWG1 (DAC2) row 2, gate 1")
         self.assertEqual(state['awgs'][1]['program'][1]['repeat'], 2)
-        state = command('rename_shape', self.card, name='gauss', new_name='pi')
+        state = command('set_shape', self.card, name='gauss', new_name='pi', sample_ns=None)
         self.assertEqual(state['awgs'][1]['program'][0]['shape'], 'pi')
         program[1]['items'][0]['gap_ns'] = 10
         state = command('set_program', self.card, awg=1, items=json.dumps([dict(program[0], shape='pi'), {'repeat': 2, 'items': [dict(program[1]['items'][0], shape='pi')]}]))
@@ -601,6 +601,30 @@ class Editor(unittest.TestCase):
         # A block with no gates yet is a draft too.
         state = command('set_program', self.card, awg=1, items=json.dumps([{'repeat': 2, 'items': []}]))
         self.assertEqual(state['awgs'][1]['compiled']['issues'], ['AWG1 (DAC2) row 1: a block has no gates'])
+
+    def test_a_shapes_length_per_point_and_name_change_in_one_command(self):
+        self.shaped()
+        state = command('set_shape', self.card, name='gauss', new_name='', sample_ns=1000)
+        shape, = state['shapes']
+        self.assertEqual((shape['name'], shape['sample_ns'], shape['duration_ns'], shape['samples_amplitude']),
+                         ('gauss', 1000, 3000, [0.5, 1.0, 0.5]))
+        self.assertEqual((state['grid_ns'], state['awgs'][1]['compiled']['duration_ns']), (1000, 9000 + 1000), 'the program follows')
+        self.assertIn("Shape 'gauss': 1000 ns per point, 3000 ns long", state['status'])
+        state = command('set_shape', self.card, name='gauss', new_name='pi', sample_ns=None)
+        self.assertEqual(([shape['name'] for shape in state['shapes']], state['shapes'][0]['sample_ns']), (['pi'], 1000))
+        self.assertEqual({gate['shape'] for gate in [state['awgs'][1]['program'][0], *state['awgs'][1]['program'][1]['items']]}, {'pi'})
+        # Only the hardware's tick limits the length per point; a name only another shape's name.
+        for wrong in (0, -4, 1002):
+            with self.assertRaisesRegex(ValueError, 'positive multiple of 4 ns'):
+                command('set_shape', self.card, name='pi', sample_ns=wrong)
+        command('import_shape', self.card, path=self.file('h.txt', b'0.5\n1\n0.5\n'), sample_ns=8, name='other')
+        with self.assertRaisesRegex(ValueError, "a shape named 'other' exists"):
+            command('set_shape', self.card, name='pi', new_name='other')
+        # Edited into another shape's content: both stay, each its own name.
+        state = command('set_shape', self.card, name='other', sample_ns=1000)
+        self.assertEqual([shape['name'] for shape in state['shapes']], ['pi', 'other'])
+        self.assertIn("now the same as 'pi' (both kept)", state['status'])
+        self.assertNotIn('editor_rename_shape', COMMANDS)
 
     def test_trigger_once_starts_a_sequence_that_plays_once_and_there_is_no_stop(self):
         command('import_shape', self.card, path=self.file('f.txt', b'1\n'), sample_ns=4)
