@@ -50,7 +50,7 @@ def roundtrip(data, name='table.csv', segment_ns=4):
 def as_exported(data):
     """What a vendor table exports after its import, derived from the table by the rules alone:
     every tone's 幅度 (column 4, the level before the trigger) is 0, since it is never taken as idle; every sequence
-    ends with one all-zero segment (the card holds its last one), so its 组数 is one more and it gains the cells
+    ends with one segment at the tone's idle, here 0 (the card holds its last one), so its 组数 is one more and it gains the cells
     ``序列号, 0, phase`` where the phase change returns the tone to 0 (minus the sum of the row's changes); a padded
     table is padded to its new longest line.  Every other byte as it was.  (For tables whose rows all import: a row
     with segments under 重排使能 0 is not loaded.)"""
@@ -95,7 +95,7 @@ class VendorTable(unittest.TestCase):
         self.assertEqual(config.program[:2], (Gate((5,), 'hardware_config_10.csv#5', max(compiled_peak(data, 5)), 0, 0, False),
                                               Gate((6,), 'hardware_config_10.csv#6', max(compiled_peak(data, 6)), 0, 0, True)))
         self.assertTrue(compiled.ok, compiled.issues)
-        # The table's longest sequence and the all-zero segment that ends every program.
+        # The table's longest sequence and the idle segment that ends every program.
         self.assertEqual(compiled.segment_count, max(len(row.ids) for row in parse_csv(data)[0]) + 1)
         self.assertEqual(compiled.sequences[5][0][:3], (830, 1220, 1525))
         # The 幅度 column is never idle: every tone dark before the trigger, and only that column changes on export.
@@ -150,7 +150,7 @@ class Compile(unittest.TestCase):
         self.assertTrue(compiled.ok, compiled.issues)
         # 8 ns segments; ramp: 3 samples of 8 ns from 16 ns; flat with it; then twice 8 ns gap + 8 ns pulse.
         # The block follows the row before and those started with it: after the ramp's end at 40 ns.
-        # The block's last pulse ends on 300, held by the card after the sequence: one all-zero segment ends it.
+        # The block's last pulse ends on 300, held by the card after the sequence: one idle segment (idle 0) ends it.
         self.assertEqual(compiled.segment_count, 10)
         self.assertEqual(compiled.sequences[0][0], (0, 0, 500, 1000, 250, 0, 0, 0, 0, 0))
         self.assertEqual(phases_from_card(compiled.sequences[0][1]), (0, 0, 7, 107, 207, 0, 0, 0, 0, 0))
@@ -163,7 +163,23 @@ class Compile(unittest.TestCase):
         self.assertEqual(compiled.summary()['duration_ns'], 80)
         self.assertEqual((compiled.peak_sum, compiled.peak_segment), (4500, 2))
 
-    def test_every_program_ends_with_one_all_zero_segment(self):
+    def test_outside_its_gates_a_tone_holds_its_idle_between_gates_and_in_the_last_segment(self):
+        # The card plays a sequence once and holds its last segment (measured): the last one is every tone's idle.
+        tones = (Tone(0, 1, 700), Tone(1, 2, 0), Tone(2, 3, 50))
+        compiled = self.awg([Gate((0, 1), 'flat', 500), Gate((0,), 'flat', 400, gap_ns=16)], tones=tones)
+        self.assertEqual(compiled.segment_count, 5)
+        self.assertEqual(compiled.sequences[0][0], (500, 700, 700, 400, 700), 'idle between the gates and after them')
+        self.assertEqual(compiled.sequences[1][0], (500, 0, 0, 0, 0), 'idle 0: dark outside its gate')
+        self.assertNotIn(2, compiled.sequences, 'a tone no gate plays has no sequence and holds its idle')
+        # The sums count each tone's idle wherever it holds it: 500 + 500 + 50 (tone 2's idle) in segment 0.
+        self.assertEqual((compiled.peak_sum, compiled.peak_segment), (1050, 0))
+        over = self.awg([Gate((1,), 'flat', 32000)], tones=(Tone(0, 1, 800), Tone(1, 2, 0)))
+        self.assertIn('the tones\' amplitudes add up to 32800 in segment 0', ' | '.join(over.issues),
+                      'a gated tone at 32000 and an idle one at 800')
+        between = self.awg([Gate((0,), 'flat', 1000), Gate((1,), 'flat', 32000, gap_ns=8)], tones=(Tone(0, 1, 900), Tone(1, 2, 0)))
+        self.assertIn('32900 in segment 2', ' | '.join(between.issues), 'tone 0 back at its idle while tone 1 plays')
+
+    def test_every_program_ends_with_one_idle_segment(self):
         down = Shape('down', (1.0, 0.0), 8)
         ends_high = self.awg([Gate((0,), 'flat', 500)])
         self.assertEqual((ends_high.segment_count, ends_high.sequences[0][0]), (2, (500, 0)))
@@ -176,7 +192,7 @@ class Compile(unittest.TestCase):
         fits = compile_awg(AwgConfig(0, (Tone(0),), (Gate((0,), 'long', 1),)), (Shape('long', (1.0,) * 4095, 8),), 64)
         self.assertEqual((fits.ok, fits.segment_count), (True, 4096))
         full = compile_awg(AwgConfig(0, (Tone(0),), (Gate((0,), 'long', 1),)), (Shape('long', (1.0,) * 4096, 8),), 64)
-        self.assertIn("grid 8 ns is set by AWG0 (DAC1)'s shape 'long' (8 ns samples); 4097 segments (32768 ns and the all-zero one that ends "
+        self.assertIn("grid 8 ns is set by AWG0 (DAC1)'s shape 'long' (8 ns samples); 4097 segments (32768 ns and the idle one that ends "
                       "the program) > 4096", ' | '.join(full.issues))
         self.assertEqual(self.awg([]).segment_count, 0, 'no program, no sequence')
 
@@ -211,7 +227,7 @@ class Compile(unittest.TestCase):
         issue = ' | '.join(compiled.issues)
         self.assertIn('grid 4 ns is set by the common divisor of', issue)
         self.assertIn('gap 1004 ns in AWG0 (DAC1) row 2', issue)
-        self.assertIn('125252 segments (501004 ns and the all-zero one that ends the program)', issue)
+        self.assertIn('125252 segments (501004 ns and the idle one that ends the program)', issue)
         self.assertIn('> 4096', issue)
 
     def test_a_spacing_that_is_not_whole_card_ticks_is_refused(self):
@@ -316,6 +332,12 @@ class Compile(unittest.TestCase):
         document = json.loads(json.dumps(config_json(config)))
         self.assertEqual(config_from_json(document), config)
         self.assertNotIn('label', document['awgs'][1])
+        # Version 4: no output repeat (the card has no looping) and idle holds outside the gates; older files are not read.
+        self.assertEqual(document['version'], 4)
+        with self.assertRaisesRegex(ValueError, 'not a zlc.addressing.configuration version 4 document'):
+            config_from_json(dict(document, version=3))
+        with self.assertRaisesRegex(ValueError, 'repeat'):
+            config_from_json(dict(document, awgs=[dict(document['awgs'][0], repeat='once'), document['awgs'][1]]))
 
 
 class Card(unittest.TestCase):
@@ -390,7 +412,7 @@ class Card(unittest.TestCase):
         self.assertEqual(awg0[-1], ('awg_sequency_num_set', 0x170000, 0, 3))
         self.assertIn(('ssb_param_set', 0x170000, 0, 3, 80_000_000, 1000, 7), awg0)
         self.assertIn(('ssb_param_set', 0x170000, 0, 0, 0, 0, 0), awg0)
-        self.assertIn(('ra_param_set', 0x170000, 0, 3, 1, 4, (0, 1, 2, 3), (200, 400, 100, 0), (0, 0, 0, 0)), awg0)
+        self.assertIn(('ra_param_set', 0x170000, 0, 3, 1, 4, (0, 1, 2, 3), (200, 400, 100, 1000), (0, 0, 0, 0)), awg0)
         self.assertIn(('ra_param_set', 0x170000, 0, 1, 0, 0, (), (), ()), awg0, 'a tone no gate plays has ra_en 0')
         self.assertNotIn('awg_sequency_num_set', [call[0] for call in backend.calls if len(call) > 2 and call[2] == 1])
         self.assertEqual(opened.armed, [True, False])
@@ -424,9 +446,11 @@ class Editor(unittest.TestCase):
         awg = state['awgs'][1]
         self.assertEqual(set(state['board']), {'location', 'card_id', 'bus', 'opened', 'clock_mode', 'clock_mhz', 'temperature_c'})
         self.assertEqual(state['catalog'], {'editor_kind': 'addressing', 'tick_ns': 4, 'files': state['catalog']['files']})
-        for key in ('awg', 'label', 'trigger_input', 'tones', 'program', 'repeat', 'compiled',
-                    'lanes', 'amplitude_limit', 'armed', 'safe'):
+        for key in ('awg', 'label', 'trigger_input', 'tones', 'program', 'compiled',
+                    'lanes', 'amplitude_limit', 'armed', 'started', 'safe'):
             self.assertIn(key, awg)
+        for key in ('repeat', 'playing'):
+            self.assertNotIn(key, awg)
         self.assertEqual(set(awg['compiled']), {'ok', 'issues', 'duration_ns', 'segments_used', 'segments_limit', 'peak_sum',
                                                 'peak_segment'})
         self.assertIn('grid_ns', state)
@@ -448,7 +472,7 @@ class Editor(unittest.TestCase):
         source = self.file('hardware_config_10.csv', TABLE.read_bytes())
         state = command('import_csv', self.card, awg=0, path=source, segment_ns=1000)
         awg = state['awgs'][0]
-        self.assertEqual((len(awg['tones']), awg['compiled']['segments_used'], state['grid_ns']), (49, 501 + 1, 1000), "the table's 501 segments and the all-zero one")
+        self.assertEqual((len(awg['tones']), awg['compiled']['segments_used'], state['grid_ns']), (49, 501 + 1, 1000), "the table's 501 segments and the idle one")
         self.assertEqual(awg['tones'][5], {'index': 5, 'frequency_hz': 100563990, 'idle': 0, 'phase': 5396, 'label': '', 'note': None})
         self.assertIn("the file's 幅度 column (pre-trigger level) was not loaded: idle is 0 for every tone", state['status'])
         self.assertEqual(state['status_word'], 'warning')
@@ -558,21 +582,23 @@ class Editor(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'on every line'):
             parse_shape_text(b'0.5,1\n0.5\n')
 
-    def test_trigger_once_starts_a_sequence_that_repeats_until_all_off_and_there_is_no_stop(self):
+    def test_trigger_once_starts_a_sequence_that_plays_once_and_there_is_no_stop(self):
         command('import_shape', self.card, path=self.file('f.txt', b'1\n'), sample_ns=4)
         command('set_tones', self.card, awg=0, tones=[{'index': 0, 'frequency_hz': 5, 'idle': 0, 'phase': 0, 'label': ''}])
         command('set_program', self.card, awg=0, items=json.dumps([{'tones': [0], 'shape': 'f', 'scale': 50}]))
         command('write', self.card)
-        self.assertIn('waits for DIO7 (or DIO6: both outputs)', command('state', self.card)['status'])
-        self.assertFalse(command('state', self.card)['awgs'][0]['playing'])
+        self.assertIn('waits for DIO7 (or DIO6: both outputs): it plays its gates once per start; outside the gates each '
+                      'tone holds its idle level', command('state', self.card)['status'])
+        self.assertFalse(command('state', self.card)['awgs'][0]['started'])
         state = command('trigger_once', self.card, awg=0)
         self.assertEqual(self.backend.calls[-1], ('ra_run', 0x170000, 0))
-        # One start, and the card repeats the sequence until All off (the lab's card after the vendor's one ra_run).
-        self.assertEqual((state['awgs'][0]['armed'], state['awgs'][0]['playing'], state['awgs'][1]['playing']), (True, True, False))
-        self.assertIn('AWG0 (DAC1) started: it repeats its sequence until All off', state['status'])
-        self.assertEqual(self.card.snapshot()['state'], 'playing (repeats until All off)')
+        # One start plays the sequence once (the card has no looping; measured 2026-12-03).
+        self.assertEqual((state['awgs'][0]['armed'], state['awgs'][0]['started'], state['awgs'][1]['started']), (True, True, False))
+        self.assertIn('AWG0 (DAC1) started (plays once); outside the gates each tone holds its idle level', state['status'])
+        self.assertEqual(self.card.snapshot()['state'], 'started (plays once)')
+        self.assertFalse(any('repeat' in name for name in COMMANDS))
         state = command('safe', self.card)
-        self.assertEqual((state['awgs'][0]['armed'], state['awgs'][0]['playing']), (False, False))
+        self.assertEqual((state['awgs'][0]['armed'], state['awgs'][0]['started']), (False, False))
         # Switching off is All off alone: a sequencer reset left the tones' idle level playing on the card.
         self.assertNotIn('editor_stop', COMMANDS)
 
@@ -588,9 +614,9 @@ class Editor(unittest.TestCase):
         # The vendor program's 两维同时重排: one call for both outputs, what the DIO6 input does.
         self.assertEqual(self.backend.calls[-1], ('ra_runDouble', 0x170000))
         self.assertNotIn('ra_run', self.backend.names())
-        self.assertEqual([(awg['armed'], awg['playing']) for awg in state['awgs']], [(True, True), (False, False)])
-        self.assertIn('Both outputs started: each repeats its sequence until All off', state['status'])
-        self.assertEqual(self.card.snapshot()['state'], 'playing (repeats until All off)')
+        self.assertEqual([(awg['armed'], awg['started']) for awg in state['awgs']], [(True, True), (False, False)])
+        self.assertIn('Both outputs started (each plays once)', state['status'])
+        self.assertEqual(self.card.snapshot()['state'], 'started (plays once)')
         self.assertIn('editor_trigger_both', COMMANDS)
 
     def test_the_virtual_type_opens_the_same_card(self):
@@ -930,181 +956,13 @@ class Run(unittest.TestCase):
         record = opened.snapshot()
         self.assertEqual(record, {'card': '0x170000', 'state': 'armed', 'configuration': {
             'digest': config.digest(), 'shapes': ['flat'],
-            'outputs': [{'awg': 0, 'tones': 2, 'program_rows': 1, 'segments': 2, 'grid_ns': 8, 'peak_sum': 1000, 'repeat': 'forever',
+            'outputs': [{'awg': 0, 'tones': 2, 'program_rows': 1, 'segments': 2, 'grid_ns': 8, 'peak_sum': 1000,
                          'source': 'table.csv'}]}})
         opened.trigger_once(0)
-        self.assertEqual(opened.snapshot()['state'], 'playing (repeats until All off)')
+        self.assertEqual(opened.snapshot()['state'], 'started (plays once)')
         opened.all_off()
         self.assertEqual(opened.snapshot()['state'], 'off')
         self.assertEqual(card()[0].snapshot(), {'card': '0x170000', 'state': 'off'})
-
-
-class Playback(unittest.TestCase):
-    """How an output plays once started: repeat forever (the vendor program's flow) or once (ONCE_STEPS first)."""
-
-    CONFIG = CardConfig((AwgConfig(0, (Tone(0, 5, 0),), (Gate((0,), 'flat', 900),)), AwgConfig(1, (Tone(0, 6, 0),), (Gate((0,), 'flat', 800),))),
-                        (FLAT,))
-
-    def written(self, repeats):
-        opened, backend = card()
-        config = self.CONFIG
-        for number, repeat in enumerate(repeats):
-            config = config.with_awg(replace(config.awgs[number], repeat=repeat))
-        del backend.calls[:]
-        opened.write(config)
-        return opened, backend, config
-
-    def test_once_stops_and_resets_its_output_before_writing_it_and_forever_does_not(self):
-        from zlc_atom.devices.addressing.card import ONCE_STEPS
-
-        _opened, forever, _config = self.written(('forever', 'forever'))
-        self.assertFalse({'ra_stop', 'awg_rst'} & set(forever.names()))
-        opened, once, _config = self.written(('once', 'forever'))
-        self.assertEqual(ONCE_STEPS, ('ra_stop', 'awg_rst'))
-        self.assertEqual(once.calls[:3], [('ra_stop', 0x170000, 0), ('awg_rst', 0x170000, 0), ('ssb_param_set', 0x170000, 0, 0, 5, 0, 0)])
-        self.assertEqual([call for call in once.calls if call[0] in ONCE_STEPS], [('ra_stop', 0x170000, 0), ('awg_rst', 0x170000, 0)],
-                         'only the output that plays once')
-        self.assertEqual(once.calls[2:], forever.calls, 'otherwise the same write')
-        opened.trigger_once(0)
-        self.assertEqual(opened.snapshot()['state'], 'started (plays its sequence once)')
-        self.assertEqual([item['repeat'] for item in opened.snapshot()['configuration']['outputs']], ['once', 'forever'])
-        opened.trigger_both()
-        self.assertEqual(opened.snapshot()['state'], 'AWG0 (DAC1) plays once; AWG1 (DAC2) repeats until All off')
-
-    def test_repeat_is_saved_only_when_once_and_read_back(self):
-        config = self.CONFIG.with_awg(replace(self.CONFIG.awgs[1], repeat='once'))
-        document = config_json(config)
-        self.assertNotIn('repeat', document['awgs'][0])
-        self.assertEqual(document['awgs'][1]['repeat'], 'once')
-        self.assertEqual(config_from_json(document), config)
-        self.assertNotEqual(config.digest(), self.CONFIG.digest())
-        document['awgs'][1]['repeat'] = 'twice'
-        with self.assertRaisesRegex(ValueError, 'repeat must be one of forever, once'):
-            config_from_json(document)
-
-    def test_the_editor_sets_repeat_in_the_draft_and_an_import_keeps_it(self):
-        opened, _backend = card()
-        opened.editor.open(None)
-        state = command('set_repeat', opened, awg=1, repeat='once')
-        self.assertEqual([awg['repeat'] for awg in state['awgs']], ['forever', 'once'])
-        self.assertTrue(state['dirty'])
-        self.assertIn('AWG1 (DAC2): plays its sequence once per start; Write to card applies it', state['status'])
-        with tempfile.TemporaryDirectory() as folder:
-            path = pathlib.Path(folder) / 'table.csv'
-            path.write_bytes((pathlib.Path(__file__).parent / 'addressing_hardware_config_10.csv').read_bytes())
-            state = command('import_csv', opened, awg=1, path=str(path), segment_ns=1000)
-        self.assertEqual(state['awgs'][1]['repeat'], 'once', 'the table does not say how the output plays')
-        with self.assertRaisesRegex(ValueError, 'repeat must be one of'):
-            command('set_repeat', opened, awg=0, repeat='sometimes')
-
-
-class PlaybackProbe(unittest.TestCase):
-    """tools/addressing_playback_probe.py over the virtual card, answered by script."""
-
-    @staticmethod
-    def probe():
-        import importlib.util
-
-        path = pathlib.Path(__file__).resolve().parents[3] / 'tools' / 'addressing_playback_probe.py'
-        spec = importlib.util.spec_from_file_location('addressing_playback_probe', path)
-        probe = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(probe)
-        return probe
-
-    def ran(self, probe, backend, *arguments):
-        import contextlib
-        import io
-
-        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()) as said:
-            out = pathlib.Path(folder) / 'probe.json'
-            document = probe.main(['--card', '0x170000', *arguments, '--out', str(out)], backend=backend)
-            self.assertEqual(json.loads(out.read_text(encoding='utf-8')), document)
-        return document, said.getvalue()
-
-    def test_round_two_changes_one_thing_in_what_is_written_and_names_what_made_it_loop(self):
-        probe = self.probe()
-        backend = probe.ProbePxie(TEST_CARDS)
-        document, said = self.ran(probe, backend, '--answers', '1,1,1,2,1,1,2')
-        self.assertEqual(document['round'], 2)
-        self.assertEqual([(item['variant'], item['answer']) for item in document['results']],
-                         [('D0', 'once'), ('D1', 'once'), ('D2', 'once'), ('D3', 'forever'), ('D4', 'once'), ('D7', 'once'),
-                          ('D5', 'forever')])
-        self.assertEqual(document['conclusion'], '单独改动这一处就从一次变成循环：D3（不补末尾全零段（序列停在斜坡顶点））。')
-        self.assertIn('D3    循环', said)
-        calls = backend.calls
-        opens = [k for k, call in enumerate(calls) if call[0] == 'Card_Open'] + [len(calls)]
-        runs = [calls[start:end] for start, end in zip(opens, opens[1:])]
-        self.assertEqual(len(runs), 7)
-        written = [run[5:next(k for k, call in enumerate(run) if call[0] == 'ra_run')] for run in runs]
-        # D0 is what the app writes (forever), call for call: the plan is AddressingCard.write's.
-        app = InMemoryPxie(TEST_CARDS)
-        opened = AddressingCard(app, card_id=0x170000, wait=lambda seconds: None)
-        opened.open()
-        del app.calls[:]
-        opened.write(probe.ramp_config(80_000_000, 10000, 1))
-        self.assertEqual(written[0], app.calls)
-        self.assertEqual(runs[0][:5], [('Card_Open', 0x170000), ('ClockCard_REFCLK_Freq', 0x170000, 125),
-                                       ('ClockCard_REFCLK_Mode', 0x170000, 0), ('Clock_Sync_End', 0x170000),
-                                       ('Card_ReadTemp', 0x170000)], 'the vendor program\'s open, nothing switched off')
-        differs = lambda run: [call for call in run if call not in written[0]]
-        tone = ('ssb_param_set', 0x170000, 1, 0, 80_000_000)
-        self.assertEqual(differs(written[1]), [(*tone, 10000, 0)], 'D1: the idle is the top amplitude')
-        self.assertEqual(differs(written[2]), [])
-        self.assertEqual([call[3] for call in written[2] if call[0] in ('ssb_param_set', 'ra_param_set') and call[2] == 1], [0, 0],
-                         'D2: only the probed tone of AWG1')
-        d3 = differs(written[3])
-        self.assertEqual([call[0] for call in d3], ['ra_param_set', 'awg_sequency_num_set'])
-        self.assertEqual((d3[0][5], d3[0][7][-1], d3[1][3]), (100, 10000, 99), 'D3: 100 segments ending at the top, N-1 = 99')
-        self.assertEqual(differs(written[4]), [('awg_sequency_num_set', 0x170000, 0, 100)], 'D4: AWG0 told the same count')
-        self.assertEqual([call[3] for call in written[5] if call[0] == 'awg_sequency_num_set'], [500], 'D7: 501 segments')
-        d5 = written[5 + 1]
-        self.assertFalse([call for call in d5 if len(call) > 2 and call[2] == 0], 'D5 writes nothing to the other output')
-        rows = [call for call in d5 if call[0] == 'ra_param_set']
-        self.assertEqual((len(rows), sum(call[4] for call in rows)), (49, 6))
-        self.assertIn(('ssb_param_set', 0x170000, 1, 5, 100563990, 865, 5396), d5)
-        self.assertEqual(d5[-2:], [('awg_sequency_num_set', 0x170000, 1, 500), ('awg_sequency_time_set', 0x170000, 1, 250)])
-        self.assertEqual({call[0] for run in runs for call in run if call[0].startswith('ra_run')}, {'ra_run'})
-        self.assertTrue(all(run[-1][0] == 'Card_Close' for run in runs), 'every variant switched off and closed')
-
-    def test_round_two_says_when_only_the_vendor_table_loops_or_nothing_does(self):
-        probe = self.probe()
-        results = lambda answers: [{'variant': name, 'answer': answer} for (name, _d, _h), answer in zip(probe.DATA_VARIANTS, answers)]
-        self.assertIn('厂家表原样上卡循环', probe.data_conclusion(results(['once'] * 6 + ['forever'])))
-        self.assertIn('差别不在写进卡的数据', probe.data_conclusion(results(['once'] * 7)))
-        self.assertIn('与第一轮的“一次”不同', probe.data_conclusion(results(['forever'] * 7)))
-
-    def test_round_one_runs_its_steps_and_the_answers_name_the_step(self):
-        probe = self.probe()
-        backend = probe.ProbePxie(TEST_CARDS)
-        document, said = self.ran(probe, backend, '--round', '1', '--answers', '2,2,1,2,2,2')
-        self.assertEqual([(item['variant'], item['answer']) for item in document['results']],
-                         [('V0', 'forever'), ('V5', 'forever'), ('V1', 'once'), ('V2', 'forever'), ('V3', 'forever'), ('V4', 'forever')])
-        self.assertIn('只播一次的变体：V1', document['conclusion'])
-        self.assertIn('V1    一次', said)
-        names = backend.names()
-        opens = [k for k, name in enumerate(names) if name == 'Card_Open'] + [len(names)]
-        runs = [names[start:end] for start, end in zip(opens, opens[1:])]
-        self.assertEqual(len(runs), 6)
-        # The open is the vendor program's: nothing switched off before V0's write (the app's open would All off).
-        self.assertEqual(runs[0][:runs[0].index('ssb_param_set')], ['Card_Open', 'ClockCard_REFCLK_Freq', 'ClockCard_REFCLK_Mode',
-                                                                     'Clock_Sync_End', 'Card_ReadTemp'])
-        self.assertEqual(runs[1][5:7], ['ra_stop', 'awg_rst'], 'V5: All off first')
-        # The probed output is the waveguide's, AWG1 by default: V1 stops and resets it just before its own tones are written.
-        calls = backend.calls
-        starts = [k for k, call in enumerate(calls) if call[0] == 'Card_Open'] + [len(calls)]
-        v1 = calls[starts[2]:starts[3]]
-        first_awg1_tone = next(k for k, call in enumerate(v1) if call[0] == 'ssb_param_set' and call[2] == 1)
-        self.assertEqual([call[:3] for call in v1[first_awg1_tone - 2:first_awg1_tone]],
-                         [('ra_stop', 0x170000, 1), ('awg_rst', 0x170000, 1)], 'V1: AWG1 stopped and reset before its write')
-        self.assertNotIn(('ra_stop', 0x170000, 0), [call[:3] for call in v1[:first_awg1_tone]], 'V1 leaves AWG0 alone')
-        self.assertEqual({call[2] for call in calls if call[0] == 'ra_run'}, {1}, 'Trigger once starts AWG1')
-        self.assertEqual(document['ramp']['awg'], 1)
-        self.assertEqual(runs[3][5], 'PC_Reset')
-        self.assertEqual(runs[4][5], 'setParams')
-        self.assertEqual(['ra_run' in run for run in runs], [True, True, True, True, True, False])
-        self.assertIn('ra_runDouble', runs[5])
-        self.assertTrue(all(run[-1] == 'Card_Close' for run in runs), 'every variant switched off and closed')
-        self.assertEqual(document['ramp']['segments'], 100)
 
 
 class ThroughTheCore(unittest.TestCase):

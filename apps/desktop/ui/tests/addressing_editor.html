@@ -47,7 +47,7 @@ function output(awg,items,more={}){
   const {lanes,duration_ns}=compile(items);
   return {awg,label:`AWG${awg} (DAC${awg+1})`,trigger_input:awg?'DIO8':'DIO7',tones:range(0,awg?14:49).map(tone),program:items,lanes,
     compiled:{ok:true,issues:[],duration_ns,segments_used:Math.ceil(duration_ns/SEGMENT_NS),segments_limit:4096,peak_sum:28_000,peak_segment:1234},
-    amplitude_limit:32767,armed:true,playing:false,safe:false,repeat:'forever',...more};
+    amplitude_limit:32767,armed:true,started:false,safe:false,...more};
 }
 const bad=()=>output(1,[gate(range(0,7),'gauss',5600,0),gate(range(7,7),'flat',3000,100)],{armed:false,
   compiled:{ok:false,issues:['AWG1 (DAC2) row 2: its gap of 102 ns is not a whole number of 4 ns (the card\'s tick)','Segment 0: amplitude sum 39600 is over 32767'],duration_ns:0,segments_used:0,segments_limit:4096,peak_sum:39_600,peak_segment:0}});
@@ -184,7 +184,7 @@ try {
    t.show('Tones');await frame();
    equal(t.rows().length,49,'rows');
    equal([...t.rows()[7].children].map(c=>c.textContent),['7','row 1','86.75','0','2100',''],'a row');
-   assert([...t.page().querySelectorAll('.table-row.head *')].some(n=>n.textContent.trim()==='Idle (before trigger)'),'the Idle (before trigger) column');
+   assert([...t.page().querySelectorAll('.table-row.head *')].some(n=>n.textContent.trim()==='Idle (outside gates)'),'the Idle (outside gates) column');
    assert(![...t.page().querySelectorAll('.table-row.head *')].some(n=>/Initial amplitude/.test(n.textContent)),'an Initial amplitude column');
    assert(t.rows()[48].classList.contains('noted'),'a note not marked');
    t.type(t.rows()[3].querySelector('[data-column="label"]'),'probe');
@@ -246,24 +246,12 @@ try {
    t.$$('.header .segmented button')[1].click();await frame();
    assert(t.button('Trigger once').disabled&&t.button('Trigger once').title.startsWith('AWG1 (DAC2) is not armed'),'Trigger once on an output not armed');
    t.$$('.header .segmented button')[0].click();await frame();
-   assert(/armed, waiting for DIO7.*; then repeats until All off/.test(t.$('.header').textContent),'armed words');
-   t.notify(state({awgs:[output(0,program,{playing:true}),output(1,program.slice(0,2),{armed:false})]}));await frame();
-   assert(t.$('.header').textContent.includes('playing (repeats until All off)'),'a started output says it repeats until All off');
-   assert(!t.button('Trigger once').disabled,'Trigger once held while playing');
+   assert(/armed, waiting for DIO7.*; plays its gates once per start/.test(t.$('.header').textContent),'armed words');
+   t.notify(state({awgs:[output(0,program,{started:true}),output(1,program.slice(0,2),{armed:false})]}));await frame();
+   assert(t.$('.header').textContent.includes('started (plays once)'),'a started output says it plays once');
+   assert(!/repeat|Playback/.test(t.$('.header').textContent+t.page().querySelector('.addr-summary')?.textContent),'no looping words');
+   assert(!t.button('Trigger once').disabled,'Trigger once held once started');
    t.$$('.header .segmented button')[0].click();await frame();
- });
- await check('Playback beside the summary: Once / Forever, sent as set_repeat; the header says what a start does',async()=>{
-   t.notify(state());await frame();
-   const choice=document.querySelector('.addr-summary [role=radiogroup]');
-   equal([...choice.querySelectorAll('[role=radio]')].map(b=>[b.textContent,b.getAttribute('aria-checked')]),[['Once','false'],['Forever','true']],'choices');
-   choice.querySelectorAll('[role=radio]')[0].click();
-   equal(t.sent('set_repeat').at(-1),{action:'addr__editor_set_repeat',awg:0,repeat:'once'},'set_repeat');
-   t.notify(state({awgs:[output(0,program,{repeat:'once'}),bad()]}));await frame();
-   equal(choice.querySelectorAll('[role=radio]')[0].getAttribute('aria-checked'),'true','Once current');
-   assert(/armed, waiting for DIO7.*; then plays once/.test(t.$('.header').textContent),'armed words with once');
-   t.notify(state({awgs:[output(0,program,{repeat:'once',playing:true}),bad()]}));await frame();
-   assert(t.$('.header').textContent.includes('started (plays its sequence once)'),'a started output with once');
-   t.notify(state());await frame();
  });
  await check('nothing moves: editing a cell, longer values, the summary numbers, issues, a dirty Write, the card\'s temperature',async()=>{
    const box=node=>{const r=node.getBoundingClientRect();return [r.left,r.top,r.width,r.height]};

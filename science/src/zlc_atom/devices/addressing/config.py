@@ -62,9 +62,9 @@ def trigger_words(awgs: list[int]) -> str:
     return " / ".join(AWGS[awg]["trigger_input"] for awg in awgs) + f" (or {BOTH_TRIGGER_INPUT}: both outputs)"
 
 FORMAT = "zlc.addressing.configuration"
-#: 2: the segment grid is derived from the program, no longer kept; 3: a tone's "amplitude" is "idle" (an older file
-#: is not read).
-VERSION = 3
+#: 2: the segment grid is derived from the program, no longer kept; 3: a tone's "amplitude" is "idle"; 4: no output
+#: "repeat" (the card has no looping), and a tone's idle holds outside its gates too (an older file is not read).
+VERSION = 4
 
 
 def integer(value: object, what: str) -> int:
@@ -93,8 +93,9 @@ class Tone:
 
     index: int
     frequency_hz: int = 0
-    #: Idle: the amplitude the tone plays before the trigger (and all the time when no gate plays it), code -- the
-    #: DLL's ssb_param_set amp.  0 by default: a tone is dark until its gates play it; a value lights it continuously.
+    #: Idle: the amplitude the tone holds outside its gates -- before the trigger (the DLL's ssb_param_set amp), between
+    #: gates and after the last (compile.py) -- and all the time when no gate plays it; code.  0 by default: a tone is dark
+    #: outside its gates; a value keeps it on (the vendor program's "always on").
     idle: int = 0
     #: Initial phase, the card's raw code (full scale not documented by the vendor).
     phase: int = 0
@@ -155,16 +156,6 @@ class CsvLayout:
 
 DEFAULT_LAYOUT = CsvLayout()
 
-#: How an output plays once started: ``forever`` repeats its sequence until All off (the vendor program's flow);
-#: ``once`` plays it once per start (card.ONCE_STEPS make it so).  Default first.
-REPEAT_MODES = ("forever", "once")
-
-
-def repeat_mode(value: object) -> str:
-    if value not in REPEAT_MODES:
-        raise ValueError(f"repeat must be one of {', '.join(REPEAT_MODES)}, not {value!r}")
-    return str(value)
-
 
 @dataclass(frozen=True)
 class AwgConfig:
@@ -176,11 +167,6 @@ class AwgConfig:
     #: The vendor CSV the table came from (its file name), for the operator; empty when built here.
     source: str = ""
     layout: CsvLayout = DEFAULT_LAYOUT
-    #: How the output plays once started (:data:`REPEAT_MODES`).
-    repeat: str = "forever"
-
-    def __post_init__(self) -> None:
-        repeat_mode(self.repeat)
 
     def tone(self, index: int) -> Tone | None:
         return next((tone for tone in self.tones if tone.index == index), None)
@@ -343,8 +329,6 @@ def config_json(config: CardConfig) -> dict[str, Any]:
         layout = _layout_json(awg.layout)
         if layout:
             item["csv_layout"] = layout
-        if awg.repeat != REPEAT_MODES[0]:
-            item["repeat"] = awg.repeat
         awgs.append(item)
     return {"format": FORMAT, "version": VERSION, "shapes": [_shape_json(shape) for shape in config.shapes], "awgs": awgs}
 
@@ -369,7 +353,7 @@ def config_from_json(document: object) -> CardConfig:
     for number, item in enumerate(items):
         if not isinstance(item, dict) or item.get("awg") != number:
             raise ValueError(f"output {number} is missing or out of order")
-        _known(item, ("awg", "tones", "program", "source", "csv_layout", "repeat"), f"AWG{number}")
+        _known(item, ("awg", "tones", "program", "source", "csv_layout"), f"AWG{number}")
         tones = []
         for row in item.get("tones", []):
             if not isinstance(row, dict):
@@ -382,11 +366,11 @@ def config_from_json(document: object) -> CardConfig:
             raise ValueError("csv_layout must be an object")
         _known(layout_items, ("bom", "newline", "final_newline", "header", "pad_to"), "csv_layout")
         awgs.append(AwgConfig(number, tuple(tones), program_from_json(item.get("program", [])), str(item.get("source", "")),
-                              replace(DEFAULT_LAYOUT, **layout_items), repeat_mode(item.get("repeat", REPEAT_MODES[0]))))
+                              replace(DEFAULT_LAYOUT, **layout_items)))
     return CardConfig((awgs[0], awgs[1]), tuple(shapes))
 
 
-__all__ = ["AMPLITUDE_LIMIT", "AWGS", "AwgConfig", "BOTH_TRIGGER_INPUT", "CHANNELS", "LONGEST_SEQUENCE_NS", "REPEAT_MODES", "SEGMENT_TICK_LIMIT", "CardConfig", "CsvLayout", "DEFAULT_LAYOUT", "Gate",
+__all__ = ["AMPLITUDE_LIMIT", "AWGS", "AwgConfig", "BOTH_TRIGGER_INPUT", "CHANNELS", "LONGEST_SEQUENCE_NS", "SEGMENT_TICK_LIMIT", "CardConfig", "CsvLayout", "DEFAULT_LAYOUT", "Gate",
            "INT32_MAX", "INT32_MIN", "Repeat", "SEGMENT_LIMIT", "Shape", "TICK_NS", "Tone", "awg_index",
            "config_from_json", "config_json", "digest", "fraction", "gate_json", "integer", "program_from_json", "program_json",
-           "repeat_mode", "shape_from_samples", "trigger_words"]
+           "shape_from_samples", "trigger_words"]

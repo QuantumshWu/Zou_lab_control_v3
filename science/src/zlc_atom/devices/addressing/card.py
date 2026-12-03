@@ -18,14 +18,14 @@ program's calls; the DLL description and manual where the program is silent
   a tone the table does not hold: 0 Hz, idle 0), ``ssb_param_init`` and ``ssb_run`` (#14, #15,
   "子波运行"), ``ra_param_set`` for every tone (#13: ra_en is whether the tone has a sequence,
   group_count its segments), and, when a sequence is loaded, ``awg_sequency_num_set`` (#26: the
-  segments minus one, per output in 0x12C's halves); an output whose ``repeat`` is ``once`` is first
-  stopped and reset (``ONCE_STEPS``, until the playback probe shows which step it is).  Then the card's one segment length,
+  segments minus one, per output in 0x12C's halves).  Then the card's one segment length,
   ``awg_sequency_time_set`` once (#27: the DLL's machine code writes it to the card-wide 0x13A,
   whatever the output; at most 1023 ticks).  Nothing is stopped or reset first: the vendor program
   does not.  The output then waits for its trigger (AWG0 DIO7, AWG1 DIO8, both DIO6), or Trigger
-  once (``ra_run``) / Trigger both (``ra_runDouble``); once started it repeats its sequence until
-  All off (measured with the vendor program).  ``ra_param_init`` (#16) is never called, as by the
-  vendor program;
+  once (``ra_run``) / Trigger both (``ra_runDouble``).  Each start plays the sequence once and the
+  card then holds its last segment (measured on the lab's card, 2026-12-03: it has no looping); the
+  compiler ends every sequence on each tone's idle level, so outside its gates a tone holds its idle
+  before, between and after them.  ``ra_param_init`` (#16) is never called, as by the vendor program;
 * all off: per output ``ra_stop``, ``awg_rst``, every tone's sequence cleared and its
   amplitude 0, ``ssb_param_init`` and ``ssb_run``.
 """
@@ -59,27 +59,15 @@ CLOCK_MODES = {"internal": 0, "external": 1}
 CLOCK_MHZ = (125, 10)
 
 #: What only the hardware can say: shown in the editor and the device's documentation until confirmed.
-#: What a write adds, per output, before programming one whose ``repeat`` is ``once``.  The vendor program's flow
-#: (``forever``) repeats a started sequence until All off; v3's earlier flow, which also reset the card at every open
-#: (PC_Reset), set setParams and stopped and reset each output before writing, played it once.  Which of those steps
-#: makes it play once is for tools/addressing_playback_probe.py to show on the card; until then ``once`` is the
-#: write's stop and reset (the manual calls them leaving the sequence and resetting its run), the likeliest.
-ONCE_STEPS = ("ra_stop", "awg_rst")
-
 HARDWARE_CHECKS = (
-    "That a tone whose idle (ssb_param_set amp) is 0 plays its sequence at each segment's amplitude after the trigger "
-    "(the card's gain/switch mode is left as it is: neither v3 nor the vendor program sets it).",
     "How the card takes a segment's phase value: v3 sends each segment's change from the segment before "
     "(the vendor's words 'phase change', taken literally; compile.card_phase_changes), not the phase itself.",
     "That awg_sequency_num_set(N - 1) plays N segments: the DLL description calls its value the number of "
     "segments to play, but the vendor program passes its segment count minus one; v3 passes N - 1.",
-    "What a trigger does while the output is playing (it repeats its sequence once started): restart from the first "
-    "segment, or nothing.",
+    "What a trigger does while the output is still playing its sequence: restart from the first segment, or nothing.",
+    "That the next trigger plays the sequence again without a new Write.",
     "The full scale of the initial phase code (the lab's tables reach 14912; shown as a raw code).",
     "That All off (sequences stopped and cleared, every amplitude 0) leaves both outputs silent.",
-    "Which step makes an output play its sequence once (repeat: once): v3 stops and resets the output before writing "
-    "it (ra_stop, awg_rst), to be confirmed by tools/addressing_playback_probe.py on the card.",
-    "With repeat once: whether the next trigger plays the sequence again without a new Write.",
 )
 
 
@@ -122,16 +110,13 @@ class AddressingCard:
         self.saved: CardConfig | None = None
         #: Per output: its sequence is loaded and waits for a trigger.
         self.armed = [False, False]
-        #: Per output: started (Trigger once or Trigger both here; a hardware trigger the software cannot see) -- with
-        #: repeat forever repeating its sequence until All off (seen on the lab's card after the vendor program's one
-        #: ra_run), with repeat once playing it once.
-        self.playing = [False, False]
+        #: Per output: started here (Trigger once or Trigger both; a hardware trigger the software cannot see): it plays
+        #: its sequence once, then holds the last segment (each tone's idle level).
+        self.started = [False, False]
         #: Both outputs were switched off (All off, Stop all) and nothing was written since.
         self.safe = False
         self.temperature_c: float | None = None
         #: Who is told when the card changes outside an editor command (the editor, once opened).
-        #: Each output's repeat as last written (what a start does).
-        self.written_repeat = ["forever", "forever"]
         self.listeners: list[Callable[[], None]] = []
         from .editor import AddressingEditor
 
@@ -253,7 +238,7 @@ class AddressingCard:
             raise ValueError("not written: " + "; ".join(issues))
         with self._lock:
             self._require_open()
-            self.on_card, self.armed, self.playing = None, [False, False], [False, False]
+            self.on_card, self.armed, self.started = None, [False, False], [False, False]
             self.safe = False
             for awg in compiled:
                 self._program(awg)
@@ -264,7 +249,6 @@ class AddressingCard:
                 self._call("awg_sequency_time_set", 0, ticks)
             self.on_card = tuple(awg.card_digest() for awg in compiled)
             self.armed = [bool(awg.sequences) for awg in compiled]
-            self.written_repeat = [awg.repeat for awg in compiled]
             # Saved first, marked saved after (SPEC §7.6): a configuration the next open would not find is not the
             # saved one, so the draft stays dirty and the status says the card holds what the file does not.
             if keep and self.store is not None:
@@ -280,9 +264,6 @@ class AddressingCard:
 
     def _program(self, awg: CompiledAwg) -> None:
         number = awg.awg
-        if awg.repeat == "once":
-            for step in ONCE_STEPS:
-                self._call(step, number)
         tones = {tone.index: tone for tone in awg.tones}
         for channel in range(self.channels):
             tone = tones.get(channel)
@@ -303,28 +284,26 @@ class AddressingCard:
     def trigger_once(self, awg: int) -> None:
         """One software start of ``awg``'s loaded sequence (``ra_run``, a test without the trigger line).
 
-        Once started the output repeats its sequence until All off (repeat forever; on the lab's card, after the vendor
-        program's one ra_run; the all-zero segment that ends every sequence is the pause between two runs), or plays it
-        once (repeat once)."""
+        The output plays its sequence once, then holds its last segment: every tone at its idle level."""
 
         with self._lock:
             self._require_open()
             if not self.armed[awg]:
                 raise RuntimeError(f"{AWGS[awg]['label']} has no sequence loaded: Write to card first")
             self._call("ra_run", awg)
-            self.playing[awg] = True
+            self.started[awg] = True
             _LOG.info("STARTED awg=%d card=%s device=%s", awg, self.card_text, self.identity)
 
     def trigger_both(self) -> None:
         """Both outputs started at once (``ra_runDouble``, the vendor program's 两维同时重排 -- what the DIO6 input does),
-        each repeating its sequence until All off."""
+        each playing its sequence once."""
 
         with self._lock:
             self._require_open()
             if not any(self.armed):
                 raise RuntimeError("no output has a sequence loaded: Write to card first")
             self._call("ra_runDouble")
-            self.playing = [self.playing[number] or self.armed[number] for number in (0, 1)]
+            self.started = [self.started[number] or self.armed[number] for number in (0, 1)]
             _LOG.info("STARTED both card=%s device=%s", self.card_text, self.identity)
 
     def all_off(self) -> None:
@@ -337,7 +316,7 @@ class AddressingCard:
 
         with self._lock:
             self._require_open()
-            self.on_card, self.armed, self.playing, self.safe = None, [False, False], [False, False], False
+            self.on_card, self.armed, self.started, self.safe = None, [False, False], [False, False], False
             failed: list[str] = []
 
             def attempt(function: str, *args: Any) -> None:
@@ -381,8 +360,8 @@ class AddressingCard:
                 record["state"] = "off"
             elif not self.holds_saved():
                 record["state"] = "not the saved configuration"
-            elif any(self.playing):
-                record["state"] = self.playing_words()
+            elif any(self.started):
+                record["state"] = "started (plays once)"
             else:
                 record["state"] = "armed"
             if self.saved is not None:
@@ -392,7 +371,7 @@ class AddressingCard:
                         continue
                     item: dict[str, object] = {"awg": awg.awg, "tones": len(awg.tones), "program_rows": len(awg.program),
                                                "segments": compiled.segment_count, "grid_ns": compiled.grid_ns,
-                                               "peak_sum": compiled.peak_sum, "repeat": awg.repeat}
+                                               "peak_sum": compiled.peak_sum}
                     if awg.source:
                         item["source"] = awg.source
                     outputs.append(item)
@@ -411,17 +390,6 @@ class AddressingCard:
             return self.temperature_c
 
     # ----------------------------------------------------------------- facts
-    def playing_words(self) -> str:
-        """What the started outputs do, in the run record's and the window's words."""
-
-        repeats = {self.written_repeat[number] for number in (0, 1) if self.playing[number]}
-        if repeats == {"forever"}:
-            return "playing (repeats until All off)"
-        if repeats == {"once"}:
-            return "started (plays its sequence once)"
-        return "; ".join(f"{AWGS[number]['label']} " + ("repeats until All off" if self.written_repeat[number] == "forever"
-                                                          else "plays once") for number in (0, 1) if self.playing[number])
-
     def holds_saved(self) -> bool:
         """The card holds the saved configuration as written (not switched off since)."""
 
@@ -437,4 +405,4 @@ class AddressingCard:
                 "driver": self.backend.description}
 
 
-__all__ = ["ADDRESSING_OUTPUT", "AddressingCard", "CLOCK_MHZ", "CLOCK_MODES", "HARDWARE_CHECKS", "ONCE_STEPS"]
+__all__ = ["ADDRESSING_OUTPUT", "AddressingCard", "CLOCK_MHZ", "CLOCK_MODES", "HARDWARE_CHECKS"]
