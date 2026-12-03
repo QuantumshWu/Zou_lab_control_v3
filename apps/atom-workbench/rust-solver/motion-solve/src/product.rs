@@ -193,7 +193,8 @@ fn step_of(list: Option<&Vec<(Quantity, f64)>>, q: Quantity) -> f64 {
 /// The ledger of the outputs and every look's need of trajectories (spec §4, `15_stats.md` §6), and the stop's
 /// verdict over the looks a trajectory count can bring within (room > 0). A population whose model error is not
 /// measured is flagged `UNMEASURED`, never booked as zero; T, the loss, the velocity and the push book the strict
-/// bounds alone (FINAL §2.9). A pilot that took its level short of the targets (`Settled::short`) is flagged.
+/// bounds alone (FINAL §2.9). A pilot that took its level short of the targets (`Settled::short`) is flagged, and so
+/// is the first output every atom is lost by.
 /// Work: none counted beyond the estimates already paid for.
 pub(crate) fn ledger(
     schedule: &Schedule,
@@ -323,6 +324,11 @@ pub(crate) fn ledger(
     }
     if let Some(s) = accounting.settled.filter(|s| s.short) {
         flag(format!("{STEP_SHORT}：先导到步长梯底或条数上限仍读不出在目标内的步长误差，取了步长误差最小的一级（τ = {} µs）", s.tau));
+    }
+    // Every atom lost from some output on (contract §2.2): the held atom's rows, T and distributions there carry the
+    // last held values (`result.rs`), said once, from the first such output.
+    if let Some(o) = outputs.iter().find(|o| o.t > 0.0 && o.loss.value >= 1.0) {
+        flag(format!("t = {} µs 起已无原子留在光阱中（丢失概率 1）：此后的布居、温度与分布沿用此前的值，仅供参考", o.t));
     }
     (ledger, needs, stop, tight)
 }
