@@ -106,13 +106,7 @@ v3 写卡顺序与厂家上位机 2.1.5 的按钮顺序逐项一致（之前不�
 AWG0 = DIO7，AWG1 = DIO8，两路同时 = DIO6；DO0/DO1 为序列开始标志输出（说明书 §2）。
 窗口：Trigger once = 所选一路 `ra_run`（上位机“开始波形变化”）；Trigger both = `ra_runDouble`（上位机“两维同时重排”，与 DIO6 相同）。
 
-**播放方式 `repeat`（每路一个，存进保存配置；Program 页摘要行的 Playback：Once / Forever）**：`forever`（默认，保存文件里不写）=
-上面与上位机对齐的流程，启动后循环播放直到 All off；`once` = 写这一路之前先做 `card.ONCE_STEPS`，启动后只播一次。
-已知：上位机流程循环；v3 旧流程（每次开卡 `PC_Reset` + `setParams`、写卡前 `ra_stop` + `awg_rst`）只播一次——单次来自其中某一步，
-哪一步由下面 §8 的探针在卡上确定。确定之前 `ONCE_STEPS` = 写前 `ra_stop` + `awg_rst`（说明书称这两步为退出重排、重置序列运行，最可疑），
-列入 hardware_checks。窗口与运行记录写明方式：启动后 forever 显示 “playing (repeats until All off)”，once 显示 “started (plays its sequence once)”。
-
-**启动后循环播放直到 All off（实测，以实测为准）**：厂家上位机的“开始波形变化”只调用一次 `ra_run`（IL 里没有定时器或循环），用户实测上位机启动后波形一直重复，直到“退出重排”（`ra_stop`）。所以重复是卡本身的行为：一次启动（Trigger once、Trigger both 或外部触发）之后，该路循环播放它的序列，直到 All off。说明书 §1 的“序列播放完成后保持序列最后的参数的波形”与实测不符，以实测为准。每条序列末尾那段全零（见 §6）就是两遍之间的间隔。窗口里启动后该路显示 “playing (repeats until All off)”；外部触发软件看不到，所以“armed”的文字写明“then repeats until All off”。
+**每次启动播一遍（实测，§8.1）**：卡没有循环播放功能。一次启动（Trigger once、Trigger both 或外部触发）把序列播一遍，播完保持最后一段（说明书 §1“序列播放完成后保持序列最后的参数的波形”）。v3 让最后一段是每个分量的 idle（§6），所以播完每个分量回到 idle 电平。窗口里启动后该路显示 “started (plays once)”；等触发时显示 “armed, waiting for …; plays its gates once per start”。厂家上位机下的“一直有输出”是分量的初始幅度（v3 的 idle）在 `ssb_run` 之后持续输出，不是循环。
 全部关断 = 每路 `ra_stop`、`awg_rst`、每个分量序列清空（`ra_en=0`、0 段）且幅度 0、`ssb_param_init`、`ssb_run`。
 增益/开关模式与分量模式 v3 都不设：`awg_sequency_time_set` 每次把它们清零，与上位机一样（说明书称它们在厂家上位机中为无效参数）。
 
@@ -140,7 +134,7 @@ phase 偏移、与上一组结束的间隔 gap_ns 或与上一行同时开始；
 - 没填完的门（没有分量或没有形状）留在草稿里，由编译列为问题，写卡因此禁用；程序以 JSON 文本整份发送。
 - 分量表每次按整行修改 `{index, frequency_hz, amplitude, phase, label}`（核心会把省略的文字列补成空串，所以不能用“省略 = 不变”）。
 - 段数超过 4096 时，问题里写明格子由哪些形状/间隔决定（例如 “grid 4 ns is set by … gap 1004 ns in … row 2; 125251 segments > 4096”）。
-- 保存配置格式为第 3 版（不含段时长，分量的初始幅度字段名为 `idle`）；更早版本的文件读不了：打开时卡保持关断并在编辑器状态里说明原因，需重新导入表格、「Write to card」一次。
+- 保存配置格式为第 4 版（不含段时长，分量的初始幅度字段名为 `idle`，没有每路的播放方式 `repeat`：卡没有循环）；更早版本的文件读不了：打开时卡保持关断并在编辑器状态里说明原因，需重新导入表格、「Write to card」一次。
 - 相位：门 phase + 形状相位样点（单位 1/4096 × 90°）是该段的目标相位；写卡值 = 与上一段之差（第一段与 0 之差），
   即按文档“相位变化”字面实现，集中在 `card_phase_changes`/`phases_from_card` 一处。初始相位是另一种码值（满量程未写明），按原始码值显示。
 - 厂家 CSV（UTF-8 带 BOM、CRLF、中文表头；每行 `重排使能,通道号,频率,幅度,初始相位,组数,` 后接每段 `序列号,幅度,相位`）：
@@ -155,11 +149,10 @@ phase 偏移、与上一组结束的间隔 gap_ns 或与上一行同时开始；
 - 打开时写回保存的配置并进入等触发；文件读不了或当前分量模式装不下时，卡保持全部关断，原因显示在编辑器状态里（文件保留）。
 - Stop all（物理输出 `addressing`）= 全部关断，可并发于正在执行的命令；两路的每一步都会尝试，全部成功才算已关断（`safe`），否则报告每个失败的步骤；窗口显示已关断，再「Write to card」恢复。关闭设备不改变输出。
 - 运行记录：设备的 `snapshot()` 每次运行由工作台采集一次，写入运行的 apparatus：配置摘要（digest、每路分量数、程序行数、段数、推出的格子 grid_ns、
-  峰值和、播放方式 `repeat`、来源表名、形状名）与卡状态（`armed` / `playing (repeats until All off)` / `started (plays its sequence once)` /
-  两路不同时逐路写明 / `off` / 非保存配置）。不记录逐段数组，不逐发记录。
+  峰值和、来源表名、形状名）与卡状态（`armed` / `started (plays once)` / `off` / 非保存配置）。不记录逐段数组，不逐发记录。
 - 卡只在**打开**和**「Write to card」**时写入并进入等触发；运行开始时设备不做任何事（v3 没有设备侧的运行开始挂钩，这次也不为它新造机制）。
   **All off / Stop all 之后必须手动「Write to card」才恢复**；窗口 state 的 `safe` 与运行记录的 `state: off` 都会显示这次运行时卡已关断。
-  已知（实测）：启动后该路循环播放直到 All off，不需要重新装载；每发之间的处理不另做设计。
+  已知（实测）：每次启动播一遍、播完保持最后一段；播完后下一次触发能否不重新写卡再播一遍待确认（§8）。
 
 ## 8. 需要在硬件上确认的事项
 
