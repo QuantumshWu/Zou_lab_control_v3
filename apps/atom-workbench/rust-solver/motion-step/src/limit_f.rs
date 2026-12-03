@@ -407,6 +407,9 @@ pub(crate) struct Kernel {
     pub bandwidth: f64,
     pub scratch: motion_core::EigScratch,
     pub g0m: motion_core::Mat,
+    /// CHECK8 §6: the block handed to `motion_core::eig_in` and its decomposition (kept between steps).
+    pub eig_a: motion_core::Mat,
+    pub eig_out: motion_core::Eig,
     pub timing: bool,
     pub ns: [u64; 11],
     pub table: Option<std::sync::Arc<RuleTable>>,
@@ -426,7 +429,6 @@ pub(crate) struct Kernel {
     pub leg: Vec<f64>,
     pub leg_m: usize,
     pub bes: Vec<f64>,
-    pub old_eig: bool,
     pub lay: Lay,
     pub norm0: f64,
     pub node_s: Vec<f64>,
@@ -450,11 +452,6 @@ pub(crate) struct Kernel {
     pub reuse: bool,
     pub last_ph: Vec<C64>,
     pub mag_est: [f64; 3],
-    pub warm: bool,
-    pub warm_rounds: [u64; 9],
-    pub prev_v: Vec<[C64; 64]>,
-    pub prev_w: Vec<[C64; 64]>,
-    pub prev_m: Vec<usize>,
     pub booked_abs: f64,
     pub pwall: Vec<C64>,
     pub taylor: usize,
@@ -694,93 +691,41 @@ impl Kernel {
                 self.block_of[p] = bi;
             }
         }
-        if self.old_eig {
-            let (eig, _) = motion_core::eig_blocks_in(&self.g0m, inp.blocks, motion_core::EigOptions { kappa: false, centre: true }, &mut self.scratch).expect("eig");
-            for (block, e) in eig.blocks.iter().zip(&eig.eigs) {
-                let c = block.iter().map(|&p| inp.g0[p * n + p].re).sum::<f64>() / block.len() as f64;
+        // CHECK8 §6: each block by the framework's general decomposition (`motion_core::eig_in`, the one
+        // implementation of "本征分解"), on the block with its centre removed; a failure is the step's, reported.
+        for block in inp.blocks.iter() {
+            let m = block.len();
+            let c = block.iter().map(|&p| inp.g0[p * n + p].re).sum::<f64>() / m as f64;
+            self.eig_a.rows = m;
+            self.eig_a.cols = m;
+            self.eig_a.data.clear();
+            for &p in block.iter() {
+                self.eig_a.data.extend(block.iter().map(|&q| inp.g0[p * n + q]));
+            }
+            for r in 0..m {
+                self.eig_a.data[r * m + r] -= C64::real(c);
+            }
+            if let Err(e) = motion_core::eig_in(&self.eig_a, motion_core::EigOptions { kappa: false, centre: false }, &mut self.scratch, &mut self.eig_out) {
+                crate::limit_f::kernel_failed(format!("the kernel's block decomposition (block {block:?}): {e:?}"));
                 for (kk, &i) in block.iter().enumerate() {
-                    self.lam[i] = e.values[kk] - C64::real(c);
+                    self.lam[i] = self.eig_a.data[kk * m + kk];
+                    self.centre[i] = c;
+                    self.v[i * n + i] = C64::ONE;
+                    self.w[i * n + i] = C64::ONE;
+                }
+            } else {
+                for (kk, &i) in block.iter().enumerate() {
+                    self.lam[i] = self.eig_out.values[kk];
                     self.centre[i] = c;
                     for (l, &j) in block.iter().enumerate() {
-                        self.v[j * n + i] = e.right[(l, kk)];
-                        self.w[i * n + j] = e.left[(kk, l)];
-                    }
-                }
-                for &a in block {
-                    for &b in block {
-                        self.pairs.push((a as u8, b as u8));
+                        self.v[j * n + i] = self.eig_out.right[(l, kk)];
+                        self.w[i * n + j] = self.eig_out.left[(kk, l)];
                     }
                 }
             }
-            drop(eig);
-        } else {
-            if self.prev_v.len() != inp.blocks.len() {
-                self.prev_v = vec![[C64::ZERO; 64]; inp.blocks.len()];
-                self.prev_w = vec![[C64::ZERO; 64]; inp.blocks.len()];
-                self.prev_m = vec![0; inp.blocks.len()];
-            }
-            // LIMIT F round 24 (EIG_TWO): both blocks decomposed together, their QR sweeps interleaved
-            let mut two: Option<[([C64; 8], [C64; 64], [C64; 64]); 2]> = None;
-            if EIG_TWO.load(std::sync::atomic::Ordering::Relaxed) && inp.blocks.len() == 2 && !self.warm {
-                let mut aa = [[C64::ZERO; 64]; 2];
-                for (bi, block) in inp.blocks.iter().enumerate() {
-                    let m = block.len();
-                    let c = block.iter().map(|&p| inp.g0[p * n + p].re).sum::<f64>() / m as f64;
-                    for (r, &p) in block.iter().enumerate() {
-                        for (cc, &q) in block.iter().enumerate() {
-                            aa[bi][r * m + cc] = inp.g0[p * n + q];
-                        }
-                        aa[bi][r * m + r] -= C64::real(c);
-                    }
-                }
-                let mut out = [([C64::ZERO; 8], [C64::ZERO; 64], [C64::ZERO; 64]); 2];
-                let [o0, o1] = &mut out;
-                eig_two([&aa[0], &aa[1]], [inp.blocks[0].len(), inp.blocks[1].len()], [&mut o0.0, &mut o1.0], [&mut o0.1, &mut o1.1], [&mut o0.2, &mut o1.2]).expect("eig_two");
-                two = Some(out);
-            }
-            for (bi, block) in inp.blocks.iter().enumerate() {
-                let m = block.len();
-                let c = block.iter().map(|&p| inp.g0[p * n + p].re).sum::<f64>() / m as f64;
-                let mut a = [C64::ZERO; 64];
-                for (r, &p) in block.iter().enumerate() {
-                    for (cc, &q) in block.iter().enumerate() {
-                        a[r * m + cc] = inp.g0[p * n + q];
-                    }
-                    a[r * m + r] -= C64::real(c);
-                }
-                let (mut vals, mut rt, mut lf) = ([C64::ZERO; 8], [C64::ZERO; 64], [C64::ZERO; 64]);
-                let mut warmed = false;
-                if self.warm && self.prev_m[bi] == m {
-                    rt = self.prev_v[bi];
-                    lf = self.prev_w[bi];
-                    match eig_warm(&a, m, &mut vals, &mut rt, &mut lf) {
-                        Ok(r) => {
-                            warmed = true;
-                            self.warm_rounds[r.min(7)] += 1;
-                        }
-                        Err(()) => self.warm_rounds[8] += 1,
-                    }
-                }
-                if let Some(t) = &two {
-                    (vals, rt, lf) = t[bi];
-                } else if !warmed {
-                    eig_small(&a, m, &mut vals, &mut rt, &mut lf).expect("eig_small");
-                }
-                self.prev_v[bi] = rt;
-                self.prev_w[bi] = lf;
-                self.prev_m[bi] = m;
-                for (kk, &i) in block.iter().enumerate() {
-                    self.lam[i] = vals[kk];
-                    self.centre[i] = c;
-                    for (l, &j) in block.iter().enumerate() {
-                        self.v[j * n + i] = rt[l * m + kk];
-                        self.w[i * n + j] = lf[kk * m + l];
-                    }
-                }
-                for &a in block {
-                    for &b in block {
-                        self.pairs.push((a as u8, b as u8));
-                    }
+            for &a in block {
+                for &b in block {
+                    self.pairs.push((a as u8, b as u8));
                 }
             }
         }
@@ -1999,380 +1944,21 @@ impl Kernel {
 }
 
 
-/// The eigen-decomposition of one small block (m ≤ 8), row by row in `a` (its centre already removed), with
-/// everything on the stack: Householder to Hessenberg, the shifted QR sweeps to the Schur form T = Q†AQ (the same
-/// steps as `motion_core::eig_in`), T's right eigenvectors X (unit upper triangular, back substitution) and, in
-/// place of V's LU inverse, X⁻¹ by a second back substitution (no pivots, no divisions: X has a unit diagonal):
-/// V = Q·X·N (columns of unit 2-norm), W = V⁻¹ = N⁻¹·X⁻¹·Q†. Values, V and W row by row, stride m.
-trait Abs1 {
-    fn a1(self) -> f64;
-}
-impl Abs1 for C64 {
-    #[inline]
-    fn a1(self) -> f64 {
-        self.re.abs() + self.im.abs()
-    }
-}
-
-pub(crate) fn eig_small(a: &[C64], m: usize, vals: &mut [C64], right: &mut [C64], left: &mut [C64]) -> Result<(), ()> {
-    if EIG_FIXED.load(std::sync::atomic::Ordering::Relaxed) {
-        match m {
-            3 => return eig_fixed::<3>(a, vals, right, left),
-            5 => return eig_fixed::<5>(a, vals, right, left),
-            _ => {}
-        }
-    }
-    eig_body(a, m, vals, right, left)
-}
-/// LIMIT STUDY F: eig_small with the size a constant (the compiler unrolls the fixed loops).
-pub(crate) static EIG_COUNT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-pub(crate) static EIG_FIXED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 thread_local! {
-    /// QR sweeps of the last decompositions (sum, calls) by size 3 / 5
-    pub(crate) static EIG_SWEEPS: std::cell::Cell<[u64; 4]> = const { std::cell::Cell::new([0; 4]) };
+    /// CHECK8 §6: a kernel failure of this thread's current step (the first one kept), taken by the step
+    /// (`Step::attempt_mstep`) and reported as the step's failure -- never a panic, never a silent fallback.
+    static KERNEL_FAILURE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
-#[inline(never)]
-fn eig_fixed<const N: usize>(a: &[C64], vals: &mut [C64], right: &mut [C64], left: &mut [C64]) -> Result<(), ()> {
-    eig_body(a, N, vals, right, left)
+pub(crate) fn kernel_failed(why: String) {
+    KERNEL_FAILURE.with(|c| {
+        let mut f = c.borrow_mut();
+        if f.is_none() {
+            *f = Some(why);
+        }
+    });
 }
-#[inline(always)]
-fn eig_body(a: &[C64], m: usize, vals: &mut [C64], right: &mut [C64], left: &mut [C64]) -> Result<(), ()> {
-    let n = m;
-    let (mut h, mut q) = eig_hess(a, n);
-    if n > 1 {
-        let mut st = (n - 1, 0usize, 0usize);
-        while !eig_sweep(&mut h, &mut q, n, &mut st)? {}
-    }
-    eig_post(&h, &q, n, vals, right, left)
-}
-
-/// LIMIT F round 24: two blocks' decompositions with their QR sweeps interleaved (one sweep of each in turn), so the
-/// square roots and divisions of one block's chain overlap the other's (the out-of-order window spans both).
-pub(crate) fn eig_two(a: [&[C64]; 2], m: [usize; 2], vals: [&mut [C64]; 2], right: [&mut [C64]; 2], left: [&mut [C64]; 2]) -> Result<(), ()> {
-    let (mut h0, mut q0) = eig_hess(a[0], m[0]);
-    let (mut h1, mut q1) = eig_hess(a[1], m[1]);
-    let (mut s0, mut s1) = ((m[0].max(1) - 1, 0usize, 0usize), (m[1].max(1) - 1, 0usize, 0usize));
-    let (mut d0, mut d1) = (m[0] <= 1, m[1] <= 1);
-    while !(d0 && d1) {
-        if !d0 {
-            d0 = eig_sweep(&mut h0, &mut q0, m[0], &mut s0)?;
-        }
-        if !d1 {
-            d1 = eig_sweep(&mut h1, &mut q1, m[1], &mut s1)?;
-        }
-    }
-    let [v0, v1] = vals;
-    let [r0, r1] = right;
-    let [l0, l1] = left;
-    eig_post(&h0, &q0, m[0], v0, r0, l0)?;
-    eig_post(&h1, &q1, m[1], v1, r1, l1)
-}
-pub(crate) static EIG_TWO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-#[inline(always)]
-pub(crate) fn eig_hess(a: &[C64], n: usize) -> ([C64; 64], [C64; 64]) {
-    const ULP: f64 = f64::EPSILON;
-    let mut h = [C64::ZERO; 64];
-    let mut q = [C64::ZERO; 64]; // column by column
-    h[..n * n].copy_from_slice(&a[..n * n]);
-    for k in 0..n {
-        q[k * n + k] = C64::ONE;
-    }
-    // Hessenberg
-    let mut v = [C64::ZERO; 8];
-    let mut s = [C64::ZERO; 8];
-    for k in 0..n.saturating_sub(2) {
-        let lo = k + 1;
-        for i in lo..n {
-            v[i] = h[i * n + k];
-        }
-        let tail: f64 = v[lo + 1..n].iter().map(|z| z.norm_sqr()).sum();
-        if tail == 0.0 {
-            continue;
-        }
-        let x0 = v[lo];
-        let norm = (x0.norm_sqr() + tail).sqrt();
-        let size = x0.abs();
-        let phase = if size == 0.0 { C64::ONE } else { x0.scale(1.0 / size) };
-        v[lo] = x0 + phase.scale(norm);
-        let beta = 2.0 / (v[lo].norm_sqr() + tail);
-        let top = -phase.scale(norm);
-        for j in lo..n {
-            s[j] = C64::ZERO;
-        }
-        for i in lo..n {
-            let f = v[i].conj();
-            for j in lo..n {
-                s[j] = s[j].mul_add(f, h[i * n + j]);
-            }
-        }
-        for j in lo..n {
-            s[j] = s[j].scale(beta);
-        }
-        for i in lo..n {
-            for j in lo..n {
-                h[i * n + j] -= v[i] * s[j];
-            }
-        }
-        h[lo * n + k] = top;
-        for i in lo + 1..n {
-            h[i * n + k] = C64::ZERO;
-        }
-        for r in 0..n {
-            let mut t = C64::ZERO;
-            for j in lo..n {
-                t = t.mul_add(h[r * n + j], v[j]);
-            }
-            let t = t.scale(beta);
-            for j in lo..n {
-                h[r * n + j] -= t * v[j].conj();
-            }
-        }
-        for r in 0..n {
-            let mut t = C64::ZERO;
-            for j in lo..n {
-                t = t.mul_add(q[j * n + r], v[j]);
-            }
-            s[r] = t.scale(beta);
-        }
-        for j in lo..n {
-            let c = v[j].conj();
-            for r in 0..n {
-                q[j * n + r] -= s[r] * c;
-            }
-        }
-    }
-    (h, q)
-}
-
-/// One deflation search and, while the active part is not split off, one QR sweep; `st` = (i, its, total). Ok(true)
-/// when the whole matrix is triangular.
-#[inline(always)]
-pub(crate) fn eig_sweep(h: &mut [C64; 64], q: &mut [C64; 64], n: usize, st: &mut (usize, usize, usize)) -> Result<bool, ()> {
-    const ULP: f64 = f64::EPSILON;
-    // Schur
-    let hyp = |a: f64, b: f64| -> f64 { if a.max(b) > 8.0e-145 && a.max(b) < 1.2e144 { (a * a + b * b).sqrt() } else { a.hypot(b) } };
-    let modulus = |z: C64| hyp(z.re.abs(), z.im.abs());
-    let root = |z: C64| -> C64 {
-        if z.re == 0.0 && z.im == 0.0 {
-            return C64::ZERO;
-        }
-        let t = (0.5 * (z.re.abs() + modulus(z))).sqrt();
-        if z.re >= 0.0 {
-            C64::new(t, z.im / (2.0 * t))
-        } else {
-            C64::new(z.im.abs() / (2.0 * t), t.copysign(z.im))
-        }
-    };
-    let small = f64::MIN_POSITIVE * (n as f64 / ULP);
-    let most = 30 * n;
-    let (mut i, mut its, mut total) = *st;
-    if i == 0 {
-        return Ok(true);
-    }
-    let eigf = EIGF.load(std::sync::atomic::Ordering::Relaxed);
-    let fast_root = |z: C64| -> C64 {
-        if z.re == 0.0 && z.im == 0.0 {
-            return C64::ZERO;
-        }
-        let t = (0.5 * (z.re.abs() + z.norm_sqr().sqrt())).sqrt();
-        if z.re >= 0.0 {
-            C64::new(t, z.im / (2.0 * t))
-        } else {
-            C64::new(z.im.abs() / (2.0 * t), t.copysign(z.im))
-        }
-    };
-    {
-            let mut l = 0;
-            let checks = if eigf & 2 != 0 { 2 } else { usize::MAX };
-            for k in (1..=i).rev().take(checks) {
-                let at = |r: usize, c: usize| h[r * n + c];
-                let sub = at(k, k - 1).a1();
-                let neg = if sub <= small {
-                    true
-                } else {
-                    let mut test = at(k - 1, k - 1).a1() + at(k, k).a1();
-                    if test == 0.0 {
-                        if k >= 2 {
-                            test += at(k - 1, k - 2).a1();
-                        }
-                        if k < i {
-                            test += at(k + 1, k).a1();
-                        }
-                    }
-                    if sub > ULP * test {
-                        false
-                    } else {
-                        let up = at(k - 1, k).a1();
-                        let (ab, ba) = (sub.max(up), sub.min(up));
-                        let diff = (at(k - 1, k - 1) - at(k, k)).a1();
-                        let corner = at(k, k).a1();
-                        let (aa, bb) = (corner.max(diff), corner.min(diff));
-                        let s = aa + ab;
-                        ba * (ab / s) <= small.max(ULP * (bb * (aa / s)))
-                    }
-                };
-                if neg {
-                    h[k * n + k - 1] = C64::ZERO;
-                    l = k;
-                    break;
-                }
-            }
-            if l == i {
-                i -= 1;
-                its = 0;
-                *st = (i, its, total);
-                return Ok(i == 0);
-            }
-            total += 1;
-            its += 1;
-            if EIG_COUNT.load(std::sync::atomic::Ordering::Relaxed) {
-                EIG_SWEEPS.with(|c| {
-                    let mut a = c.get();
-                    a[if n == 3 { 0 } else { 2 }] += 1;
-                    c.set(a);
-                });
-            }
-            if total > most {
-                return Err(());
-            }
-            let at = |h: &[C64; 64], r: usize, c: usize| h[r * n + c];
-            let mu = if its % 20 == 0 {
-                at(&h, i, i) + C64::real(0.75 * at(&h, i, i - 1).a1())
-            } else if its % 10 == 0 {
-                at(&h, l, l) + C64::real(0.75 * at(&h, l + 1, l).a1())
-            } else {
-                let t = at(&h, i, i);
-                let u = if eigf & 4 != 0 { fast_root(at(&h, i - 1, i) * at(&h, i, i - 1)) } else { root(at(&h, i - 1, i)) * root(at(&h, i, i - 1)) };
-                let su = u.a1();
-                if su == 0.0 {
-                    t
-                } else {
-                    let x = (at(&h, i - 1, i - 1) - t).scale(0.5);
-                    let sx = x.a1();
-                    let sc = su.max(sx);
-                    let (xs, us) = (x.scale(1.0 / sc), u.scale(1.0 / sc));
-                    let mut y = if eigf & 4 != 0 { fast_root(x * x + u * u) } else { root(xs * xs + us * us).scale(sc) };
-                    if sx > 0.0 {
-                        let unit = x.scale(1.0 / sx);
-                        if unit.re * y.re + unit.im * y.im < 0.0 {
-                            y = -y;
-                        }
-                    }
-                    t - u * (u / (x + y))
-                }
-            };
-            for k in l..i {
-                let (x, y) = if k == l { (at(&h, k, k) - mu, at(&h, k + 1, k)) } else { (at(&h, k, k - 1), at(&h, k + 1, k - 1)) };
-                let (c, sn) = if y.re == 0.0 && y.im == 0.0 {
-                    (1.0, C64::ZERO)
-                } else if eigf & 1 != 0 {
-                    let (x2, y2) = (x.norm_sqr(), y.norm_sqr());
-                    if x2 == 0.0 {
-                        (0.0, y.conj().scale(1.0 / y2.sqrt()))
-                    } else {
-                        let t = 1.0 / (x2 * (x2 + y2)).sqrt();
-                        (x2 * t, (x * y.conj()).scale(t))
-                    }
-                } else {
-                    let (ax, ay) = (modulus(x), modulus(y));
-                    if ax == 0.0 {
-                        (0.0, y.conj().scale(1.0 / ay))
-                    } else {
-                        let nm = hyp(ax, ay);
-                        (ax / nm, x.scale(1.0 / ax) * y.conj().scale(1.0 / nm))
-                    }
-                };
-                let from = if k == l { l } else { k - 1 };
-                for j in from..n {
-                    let (u0, w0) = (h[k * n + j], h[(k + 1) * n + j]);
-                    h[k * n + j] = u0.scale(c) + sn * w0;
-                    h[(k + 1) * n + j] = w0.scale(c) - sn.conj() * u0;
-                }
-                if k > l {
-                    h[(k + 1) * n + k - 1] = C64::ZERO;
-                }
-                let rows = (k + 2).min(i) + 1;
-                for r in 0..rows {
-                    let (u0, w0) = (h[r * n + k], h[r * n + k + 1]);
-                    h[r * n + k] = u0.scale(c) + w0 * sn.conj();
-                    h[r * n + k + 1] = w0.scale(c) - u0 * sn;
-                }
-                for r in 0..n {
-                    let (u0, w0) = (q[k * n + r], q[(k + 1) * n + r]);
-                    q[k * n + r] = u0.scale(c) + w0 * sn.conj();
-                    q[(k + 1) * n + r] = w0.scale(c) - u0 * sn;
-                }
-            }
-    }
-    *st = (i, its, total);
-    Ok(i == 0)
-}
-
-#[inline(always)]
-pub(crate) fn eig_post(h: &[C64; 64], q: &[C64; 64], n: usize, vals: &mut [C64], right: &mut [C64], left: &mut [C64]) -> Result<(), ()> {
-    const ULP: f64 = f64::EPSILON;
-    let small = f64::MIN_POSITIVE * (n as f64 / ULP);
-    for k in 0..n {
-        vals[k] = h[k * n + k];
-    }
-    // X (unit upper triangular, column k: T x = λ_k x), its inverse Y, V = Q X N, W = N⁻¹ Y Q†
-    let mut xm = [C64::ZERO; 64];
-    for k in 0..n {
-        xm[k * n + k] = C64::ONE;
-        let lambda = vals[k];
-        let floor = (ULP * lambda.a1()).max(small);
-        for j in (0..k).rev() {
-            let mut sum = C64::ZERO;
-            for l in j + 1..=k {
-                sum = sum.mul_add(h[j * n + l], xm[l * n + k]);
-            }
-            let mut d = h[j * n + j] - lambda;
-            if d.a1() < floor {
-                d = C64::real(floor);
-            }
-            xm[j * n + k] = -(sum / d);
-        }
-    }
-    let mut ym = [C64::ZERO; 64];
-    for k in 0..n {
-        ym[k * n + k] = C64::ONE;
-        for j in (0..k).rev() {
-            let mut sum = C64::ZERO;
-            for l in j + 1..=k {
-                sum = sum.mul_add(xm[j * n + l], ym[l * n + k]);
-            }
-            ym[j * n + k] = -sum;
-        }
-    }
-    for k in 0..n {
-        let mut nrm = 0.0;
-        for r in 0..n {
-            let mut t = C64::ZERO;
-            for l in 0..=k {
-                t = t.mul_add(q[l * n + r], xm[l * n + k]);
-            }
-            right[r * n + k] = t;
-            nrm += t.norm_sqr();
-        }
-        let nrm = nrm.sqrt();
-        if !(nrm > 0.0 && nrm.is_finite()) {
-            return Err(());
-        }
-        let inv = 1.0 / nrm;
-        for r in 0..n {
-            right[r * n + k] = right[r * n + k].scale(inv);
-        }
-        // row k of W: nrm·Σ_{l ≥ k} Y[k][l]·conj(Q[r][l])
-        for r in 0..n {
-            let mut t = C64::ZERO;
-            for l in k..n {
-                t = t.mul_add(ym[k * n + l], q[l * n + r].conj());
-            }
-            left[k * n + r] = t.scale(nrm);
-        }
-    }
-    Ok(())
+pub(crate) fn take_kernel_failure() -> Option<String> {
+    KERNEL_FAILURE.with(|c| c.borrow_mut().take())
 }
 
 /// The walk's layout kept for the partial-gap evaluations of the jump search (`Kernel::ln_norm_at`).
@@ -3012,85 +2598,6 @@ pub(crate) fn lane_walk2_plain<const L: usize>(w: &mut LaneWalk<L>) {
 #[target_feature(enable = "avx2,fma")]
 pub(crate) unsafe fn lane_walk2_avx2<const L: usize>(w: &mut LaneWalk<L>) {
     lane_walk2_body(w)
-}
-
-/// The eigen-decomposition of a block refined from the previous step's (`v`, `w` hold it on entry, block-local, row by
-/// row, stride m): A = W(G − cI)V, X_pq = A_pq/(A_qq − A_pp), V ← V(1 + X), W ← (1 − X + X²)W, until the largest
-/// off-diagonal |A_pq| is at the rounding of A; one Newton–Schulz step W ← W(2 − VW) at the end. Err (the caller
-/// falls back to `eig_small`) where some |A_pq| ≥ 0.3·|A_qq − A_pp| or after 6 rounds. Returns the rounds.
-pub(crate) fn eig_warm(a: &[C64], m: usize, vals: &mut [C64], v: &mut [C64], w: &mut [C64]) -> Result<usize, ()> {
-    let mm = m * m;
-    let mut t = [C64::ZERO; 64];
-    let mut ah = [C64::ZERO; 64];
-    let mat = |x: &[C64], y: &[C64], out: &mut [C64]| {
-        for r in 0..m {
-            for c in 0..m {
-                let mut s = C64::ZERO;
-                for k in 0..m {
-                    s = s.mul_add(x[r * m + k], y[k * m + c]);
-                }
-                out[r * m + c] = s;
-            }
-        }
-    };
-    let scale = a[..mm].iter().map(|z| z.abs()).fold(0.0, f64::max).max(1e-300);
-    for round in 0..7 {
-        mat(&a[..mm], &v[..mm], &mut t[..mm]);
-        mat(&w[..mm], &t[..mm], &mut ah[..mm]);
-        let mut off = 0.0f64;
-        let mut ratio = 0.0f64;
-        for p in 0..m {
-            for q in 0..m {
-                if p != q {
-                    let gap = (ah[q * m + q] - ah[p * m + p]).abs();
-                    off = off.max(ah[p * m + q].abs());
-                    ratio = ratio.max(ah[p * m + q].abs() / gap.max(1e-300));
-                }
-            }
-        }
-        if off <= 64.0 * f64::EPSILON * scale {
-            for p in 0..m {
-                vals[p] = ah[p * m + p];
-            }
-            // W ← W(2 − VW)
-            mat(&v[..mm], &w[..mm], &mut t[..mm]);
-            for p in 0..m {
-                for q in 0..m {
-                    t[p * m + q] = -t[p * m + q] + if p == q { C64::real(2.0) } else { C64::ZERO };
-                }
-            }
-            mat(&w[..mm], &t[..mm], &mut ah[..mm]);
-            w[..mm].copy_from_slice(&ah[..mm]);
-            return Ok(round);
-        }
-        if ratio >= 0.3 || round == 6 {
-            return Err(());
-        }
-        let mut x = [C64::ZERO; 64];
-        for p in 0..m {
-            for q in 0..m {
-                if p != q {
-                    x[p * m + q] = ah[p * m + q] / (ah[q * m + q] - ah[p * m + p]);
-                }
-            }
-        }
-        // V ← V(1 + X)
-        mat(&v[..mm], &x[..mm], &mut t[..mm]);
-        for e in 0..mm {
-            v[e] += t[e];
-        }
-        // W ← (1 − X + X²)W
-        let mut x2 = [C64::ZERO; 64];
-        mat(&x[..mm], &x[..mm], &mut x2[..mm]);
-        for e in 0..mm {
-            x2[e] -= x[e];
-        }
-        mat(&x2[..mm], &w[..mm], &mut t[..mm]);
-        for e in 0..mm {
-            w[e] += t[e];
-        }
-    }
-    Err(())
 }
 
 // ---- limit study F, way A: the beats folded (the secular second order into a slow generator), the force by its
@@ -4687,9 +4194,6 @@ pub(crate) fn lane_from<const L: usize>(caps: &[&LaneCap]) -> LaneWalk<L> {
         nrm: [0.0; L],
     }
 }
-/// LIMIT F round 25: the Givens rotations with one root and one division (bit 1); the convergence check on the last
-/// two subdiagonals only (bit 2); the shift from one complex root of the product (bit 4).
-pub(crate) static EIGF: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static CEXP2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// LIMIT F round 28: `cexp_batch3` in place of `cexp_batch2`.
 pub(crate) static CEXP3: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

@@ -12,13 +12,11 @@ thread_local! {
         a.taylor = 3;
         a.magnus2 = true;
         a.timing = std::env::var("LIMF_KTIME").is_ok();
-        a.warm = std::env::var("LIMF_WARM").is_ok();
         a.small_store = std::env::var("LIMF_SMALLSTORE").is_ok();
         a.force_points = std::env::var("LIMF_FPTS").ok().map_or(0, |v| v.parse().unwrap());
         let mut b = crate::limit_f::Kernel::default();
         b.taylor = 3;
         b.magnus2 = true;
-        b.warm = std::env::var("LIMF_WARM").is_ok();
         b.small_store = std::env::var("LIMF_SMALLSTORE").is_ok();
         (a, b)
     });
@@ -67,33 +65,51 @@ fn kt(i: usize, t: &mut std::time::Instant) {
 /// The kernel's tolerance for the step (`limit_f::StepIn::tol`).
 pub(crate) static KERNEL_TOL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x3E45798EE2308C3A); // 1e-8
 
+/// LIMIT_S part 3's designed handover: a walk whose own error is not below the state itself carries no information and
+/// the existing step takes this step. It leaves the kernel's nested pieces by an unwind without the panic hook, with
+/// this payload alone; `attempt_mstep` takes only it.
+pub(crate) struct WalkHandover;
+
+thread_local! {
+    /// LIMIT_S: the existing step for this attempt (the walk's handover).
+    pub(crate) static KERNEL_STEP_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl Step {
-    /// LIMIT_S: the prototype's step, handed back to the existing step (the state as it came) where the kernel panics.
+    /// LIMIT_S: the prototype's step. CHECK8 §6: a failure inside the kernel (its block decomposition) is the step's
+    /// failure, reported with its reason (`StepError::Failed`), the state as it came. The one handover kept is the
+    /// designed one (`WalkHandover`: the existing step takes this step, counted in `WALK_UNRESOLVED`); any other unwind
+    /// is a defect and goes on (before, every panic was caught here and the step silently redone by the existing step).
     pub(crate) fn attempt_mstep(&self, ctx: &Context, state: &mut State, brownian: &mut Brownian, stops: &[f64]) -> Result<Stepped, StepError> {
         let saved = state.clone();
         let clock = std::time::Instant::now();
         let cyc0 = motion_core::kt::tcyc();
         let start = (state.t, state.r, state.kappa, state.jumps);
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.attempt_kernel(ctx, state, brownian, stops))) {
-            Ok(r) => {
-                // LIMIT_S diagnosis: a step far slower than any normal one (> 20 ms), with its inputs
-                let dt = clock.elapsed().as_secs_f64();
-                if dt > 0.02 {
-                    // part 2: the thread's own cycles in the step (the time it ran, not the wall) and the stops in it
-                    let cyc = motion_core::kt::tcyc().wrapping_sub(cyc0) as f64;
-                    eprintln!("LIMS slow step {:.3} s ({:.1} Mcyc own, {} stops): t {} tau {} r {:?} kappa {:?} jumps {} -> {} n {} explicit {} split {} blocks {:?}", dt, cyc / 1e6, stops.len(), start.0, self.tau, start.1, start.2, start.3, state.jumps, state.psi.len(), ctx.explicit, ctx.model.split().split, ctx.blocks);
-                }
-                r
-            }
-            Err(_) => {
+        crate::limit_f::take_kernel_failure();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.attempt_kernel(ctx, state, brownian, stops)));
+        if let Some(why) = crate::limit_f::take_kernel_failure() {
+            *state = saved;
+            return Err(StepError::Failed(why));
+        }
+        let r = match caught {
+            Ok(r) => r,
+            Err(payload) if payload.is::<WalkHandover>() => {
                 *state = saved;
-                FALLBACKS.with(|c| c.set(c.get() + 1));
                 KERNEL_STEP_OFF.with(|c| c.set(true));
                 let r = self.attempt(ctx, state, brownian, stops);
                 KERNEL_STEP_OFF.with(|c| c.set(false));
-                r
+                return r;
             }
+            Err(payload) => std::panic::resume_unwind(payload),
+        };
+        // LIMIT_S diagnosis: a step far slower than any normal one (> 20 ms), with its inputs
+        let dt = clock.elapsed().as_secs_f64();
+        if dt > 0.02 {
+            // part 2: the thread's own cycles in the step (the time it ran, not the wall) and the stops in it
+            let cyc = motion_core::kt::tcyc().wrapping_sub(cyc0) as f64;
+            eprintln!("LIMS slow step {:.3} s ({:.1} Mcyc own, {} stops): t {} tau {} r {:?} kappa {:?} jumps {} -> {} n {} explicit {} split {} blocks {:?}", dt, cyc / 1e6, stops.len(), start.0, self.tau, start.1, start.2, start.3, state.jumps, state.psi.len(), ctx.explicit, ctx.model.split().split, ctx.blocks);
         }
+        r
     }
 
     pub(crate) fn attempt_kernel(&self, ctx: &Context, state: &mut State, brownian: &mut Brownian, stops: &[f64]) -> Result<Stepped, StepError> {
@@ -379,7 +395,7 @@ impl Step {
                 let end = jump.unwrap_or(len);
                 if crate::limit_f16::WALK_CTL.load(std::sync::atomic::Ordering::Relaxed) && !(whole.walk_err < 1.0) {
                     WALK_UNRESOLVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    std::panic::resume_unwind(Box::new("walk unresolved"));
+                    std::panic::resume_unwind(Box::new(WalkHandover));
                 }
                 kernel_err += whole.booked.max(tol) * end;
                 if jump.is_none() {
@@ -433,7 +449,7 @@ impl Step {
                         });
                         if crate::limit_f16::WALK_CTL.load(std::sync::atomic::Ordering::Relaxed) && !(part.walk_err < 1.0) {
                             WALK_UNRESOLVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            std::panic::resume_unwind(Box::new("walk unresolved"));
+                            std::panic::resume_unwind(Box::new(WalkHandover));
                         }
                         kernel_err += part.walk_err * sj + whole.gap_err_at(sj) * sj;
                         work += if WORK7.load(std::sync::atomic::Ordering::Relaxed) {
@@ -937,18 +953,6 @@ pub(crate) static ONE_PASS: std::sync::atomic::AtomicU8 = std::sync::atomic::Ato
 /// Book the dropped pairs against the predicted kick (`StepIn::kick_scale`).
 pub(crate) static KICK_SCALED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The kernels' warm-start rounds (0..7) and fallbacks ([8]).
-pub(crate) fn warm_rounds() -> [u64; 9] {
-    KERNELS.with(|k| {
-        let k = k.borrow();
-        let mut r = k.0.warm_rounds;
-        for i in 0..9 {
-            r[i] += k.1.warm_rounds[i];
-        }
-        r
-    })
-}
-
 /// Reuse the step's decomposition and couplings for the piece before a jump and the pieces after it.
 pub(crate) static REUSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -1201,7 +1205,6 @@ pub(crate) fn mstep_init() {
         crate::limit_f::FAST_ABS.store(b("LIMF_FASTABS"), Relaxed);
         crate::limit_f::FIX35.store(b("LIMF_FIX35"), Relaxed);
         crate::limit_f::FIXN.store(b("LIMF_FIXN"), Relaxed);
-        crate::limit_f::EIGF.store(f("LIMF_EIGF", 7.0) as u64, Relaxed);
         crate::limit_f::CEXP2.store(b("LIMF_CEXP2"), Relaxed);
         crate::limit_f::LEGC.store(b("LIMF_LEGC"), Relaxed);
         crate::limit_f::FILON_PARTIAL.store(f("LIMF_FPART", 0.0) > 0.0, Relaxed);
@@ -1226,16 +1229,6 @@ pub(crate) fn mstep_init() {
         MSTEP_TABLED.store(std::env::var("ZLC_MSTEP_TABLED").as_deref() == Ok("1"), Relaxed);
         KERNEL_STEP.store(true, Relaxed);
     });
-}
-
-thread_local! {
-    /// LIMIT_S: attempts handed back to the existing step after the kernel panicked (a decomposition that gave no number).
-    pub(crate) static FALLBACKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
-thread_local! {
-    /// LIMIT_S: the existing step for this attempt (the prototype's fallback).
-    pub(crate) static KERNEL_STEP_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// LIMIT_S: the used slots cached from a thread's first node of a model (LIMIT_F's `REUSE` did it; off by default).

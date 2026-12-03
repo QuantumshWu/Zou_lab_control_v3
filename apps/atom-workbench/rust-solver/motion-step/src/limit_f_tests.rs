@@ -128,7 +128,6 @@ fn limit_f_kernel() {
         eprintln!("LIMF   kernel switches in effect: ABL {} FASTABS {} FIX35 {} FIXN {} CEXP2 {} FFAST {}", crate::limit_f::ABL.load(Relaxed), crate::limit_f::FAST_ABS.load(Relaxed), crate::limit_f::FIX35.load(Relaxed), crate::limit_f::FIXN.load(Relaxed), crate::limit_f::CEXP2.load(Relaxed), crate::limit_f::FFAST.load(Relaxed));
     }
     let mut kern = Kernel::default();
-    kern.old_eig = std::env::var("LIMF_EIG").map_or(false, |v| v == "old");
     kern.small_store = std::env::var("LIMF_SMALLSTORE").is_ok();
     kern.mode_a = envf("LIMF_A", 0.0) > 0.0;
     kern.b_scale = envf("LIMF_BSCALE", 1.0);
@@ -193,10 +192,9 @@ fn limit_f_kernel() {
                     let hs: Vec<_> = (0..t)
                         .map(|_| {
                             let inp = &inp;
-                            let (old, tay, m2) = (kern.old_eig, kern.taylor, kern.magnus2);
+                            let (tay, m2) = (kern.taylor, kern.magnus2);
                             sc.spawn(move || {
                                 let mut k = Kernel::default();
-                                k.old_eig = old;
                                 k.taylor = tay;
                                 k.magnus2 = m2;
                                 for _ in 0..200 {
@@ -533,208 +531,6 @@ fn limit_f_lanes() {
     }
 }
 
-#[test]
-#[ignore = "limit study F: run by name"]
-fn limit_f_eig() {
-    crate::limit_f::EIGF.store(envf("LIMF_EIGF", 0.0) as u64, std::sync::atomic::Ordering::Relaxed);
-    eprintln!("LIMF   eig switches in effect: EIGF {}", crate::limit_f::EIGF.load(std::sync::atomic::Ordering::Relaxed));
-    let mut st = 12345u64;
-    let mut rnd = move || -> f64 {
-        st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        ((st >> 11) as f64 / (1u64 << 53) as f64) - 0.5
-    };
-    // LIMIT F round 24: a 3x3 and a 5x5 block one after the other against eig_two (sweeps interleaved), 64 pairs,
-    // 10 rounds the fewest; the results compared bit for bit
-    {
-        let mut mk = |m: usize| -> Vec<C64> {
-            let mut a = vec![C64::ZERO; m * m];
-            for r in 0..m {
-                for c in r..m {
-                    let v = C64::new(50.0 * rnd(), if r == c { 0.0 } else { 50.0 * rnd() });
-                    a[r * m + c] += v;
-                    if r != c {
-                        a[c * m + r] += v.conj();
-                    }
-                }
-            }
-            for r in 0..m {
-                for c in 0..m {
-                    a[r * m + c] += C64::new(0.0, -1.5 * (rnd() + 0.5) * if r == c { 1.0 } else { 0.3 });
-                }
-            }
-            let cen = (0..m).map(|i| a[i * m + i].re).sum::<f64>() / m as f64;
-            for i in 0..m {
-                a[i * m + i] -= C64::real(cen);
-            }
-            a
-        };
-        let pairs: Vec<(Vec<C64>, Vec<C64>)> = (0..64).map(|_| (mk(3), mk(5))).collect();
-        let (mut t_seq, mut t_two) = (f64::INFINITY, f64::INFINITY);
-        let mut same = true;
-        for _ in 0..10 {
-            let t0 = std::time::Instant::now();
-            for _ in 0..20 {
-                for (a3, a5) in &pairs {
-                    let (mut v3, mut r3, mut l3) = ([C64::ZERO; 8], [C64::ZERO; 64], [C64::ZERO; 64]);
-                    let (mut v5, mut r5, mut l5) = ([C64::ZERO; 8], [C64::ZERO; 64], [C64::ZERO; 64]);
-                    crate::limit_f::eig_small(a3, 3, &mut v3, &mut r3, &mut l3).unwrap();
-                    crate::limit_f::eig_small(a5, 5, &mut v5, &mut r5, &mut l5).unwrap();
-                    std::hint::black_box((&l3, &l5));
-                }
-            }
-            t_seq = t_seq.min(t0.elapsed().as_secs_f64() / (20.0 * 64.0) * 1e9);
-            let t0 = std::time::Instant::now();
-            for _ in 0..20 {
-                for (a3, a5) in &pairs {
-                    let (mut v3, mut r3, mut l3) = ([C64::ZERO; 8], [C64::ZERO; 64], [C64::ZERO; 64]);
-                    let (mut v5, mut r5, mut l5) = ([C64::ZERO; 8], [C64::ZERO; 64], [C64::ZERO; 64]);
-                    crate::limit_f::eig_two([a3, a5], [3, 5], [&mut v3, &mut v5], [&mut r3, &mut r5], [&mut l3, &mut l5]).unwrap();
-                    std::hint::black_box((&l3, &l5));
-                }
-            }
-            t_two = t_two.min(t0.elapsed().as_secs_f64() / (20.0 * 64.0) * 1e9);
-        }
-        for (a3, a5) in &pairs {
-            let (mut v3, mut r3, mut l3) = ([C64::ZERO; 8], [C64::ZERO; 64], [C64::ZERO; 64]);
-            let (mut v5, mut r5, mut l5) = ([C64::ZERO; 8], [C64::ZERO; 64], [C64::ZERO; 64]);
-            crate::limit_f::eig_small(a3, 3, &mut v3, &mut r3, &mut l3).unwrap();
-            crate::limit_f::eig_small(a5, 5, &mut v5, &mut r5, &mut l5).unwrap();
-            let (mut w3, mut s3, mut k3) = ([C64::ZERO; 8], [C64::ZERO; 64], [C64::ZERO; 64]);
-            let (mut w5, mut s5, mut k5) = ([C64::ZERO; 8], [C64::ZERO; 64], [C64::ZERO; 64]);
-            crate::limit_f::eig_two([a3, a5], [3, 5], [&mut w3, &mut w5], [&mut s3, &mut s5], [&mut k3, &mut k5]).unwrap();
-            same &= v3 == w3 && r3 == s3 && l3 == k3 && v5 == w5 && r5 == s5 && l5 == k5;
-        }
-        eprintln!("LIMF eig 3x3 + 5x5: one after the other {t_seq:.0} ns, interleaved (eig_two) {t_two:.0} ns; results bit for bit the same: {same}");
-        // the parts: Hessenberg; Hessenberg + the QR sweeps; the whole (with X, its inverse, V, W)
-        for (m, sel) in [(3usize, 0usize), (5, 1)] {
-            let mut t = [f64::INFINITY; 3];
-            for _ in 0..10 {
-                for part in 0..3 {
-                    let t0 = std::time::Instant::now();
-                    for _ in 0..20 {
-                        for pr in &pairs {
-                            let a = if sel == 0 { &pr.0 } else { &pr.1 };
-                            let (mut h, mut q) = crate::limit_f::eig_hess(a, m);
-                            if part >= 1 {
-                                let mut st = (m - 1, 0usize, 0usize);
-                                while !crate::limit_f::eig_sweep(&mut h, &mut q, m, &mut st).unwrap() {}
-                            }
-                            if part == 2 {
-                                let (mut v, mut r, mut l) = ([C64::ZERO; 8], [C64::ZERO; 64], [C64::ZERO; 64]);
-                                crate::limit_f::eig_post(&h, &q, m, &mut v, &mut r, &mut l).unwrap();
-                                std::hint::black_box(&l);
-                            }
-                            std::hint::black_box((&h, &q));
-                        }
-                    }
-                    t[part] = t[part].min(t0.elapsed().as_secs_f64() / (20.0 * 64.0) * 1e9);
-                }
-            }
-            eprintln!("LIMF eig {m}x{m} parts: Hessenberg {:.0} ns, QR sweeps {:.0} ns, vectors and inverse {:.0} ns", t[0], t[1] - t[0], t[2] - t[1]);
-        }
-    }
-    for m in [3usize, 5, 8, 16, 24] {
-        // a light-shift-like Hermitian part (spread ~ 50 rad/us) minus i/2 a decay (~ 3 /us), 64 matrices
-        let mats: Vec<Vec<C64>> = (0..64)
-            .map(|_| {
-                let mut a = vec![C64::ZERO; m * m];
-                for r in 0..m {
-                    for c in r..m {
-                        let v = C64::new(50.0 * rnd(), if r == c { 0.0 } else { 50.0 * rnd() });
-                        a[r * m + c] += v;
-                        if r != c {
-                            a[c * m + r] += v.conj();
-                        }
-                    }
-                }
-                for r in 0..m {
-                    for c in 0..m {
-                        a[r * m + c] += C64::new(0.0, -1.5 * (rnd() + 0.5) * if r == c { 1.0 } else { 0.3 });
-                    }
-                }
-                let cen = (0..m).map(|i| a[i * m + i].re).sum::<f64>() / m as f64;
-                for i in 0..m {
-                    a[i * m + i] -= C64::real(cen);
-                }
-                a
-            })
-            .collect();
-        let (mut vals, mut rt, mut lf) = ([C64::ZERO; 8], [C64::ZERO; 64], [C64::ZERO; 64]);
-        let mut worst = 0.0f64;
-        for a in &mats {
-            if m > 8 {
-                continue;
-            }
-            crate::limit_f::eig_small(a, m, &mut vals, &mut rt, &mut lf).unwrap();
-            let scale = a.iter().map(|z| z.abs()).fold(0.0, f64::max);
-            for r in 0..m {
-                for k in 0..m {
-                    let mut av = C64::ZERO;
-                    for c in 0..m {
-                        av = av.mul_add(a[r * m + c], rt[c * m + k]);
-                    }
-                    worst = worst.max((av - rt[r * m + k] * vals[k]).abs() / scale);
-                    let mut wv = C64::ZERO;
-                    for c in 0..m {
-                        wv = wv.mul_add(lf[r * m + c], rt[c * m + k]);
-                    }
-                    worst = worst.max((wv - if r == k { C64::ONE } else { C64::ZERO }).abs());
-                }
-            }
-        }
-        let mut best_small = f64::INFINITY;
-        for _ in 0..10 {
-            let t0 = std::time::Instant::now();
-            for _ in 0..20 {
-                for a in mats.iter().filter(|_| m <= 8) {
-                    crate::limit_f::eig_small(a, m, &mut vals, &mut rt, &mut lf).unwrap();
-                    std::hint::black_box(&lf);
-                }
-            }
-            best_small = best_small.min(t0.elapsed().as_secs_f64() / (20.0 * 64.0) * 1e9);
-        }
-        // the same with the size a constant, and the QR sweeps a matrix
-        let mut best_fixed = f64::INFINITY;
-        crate::limit_f::EIG_FIXED.store(true, std::sync::atomic::Ordering::Relaxed);
-        for _ in 0..10 {
-            let t0 = std::time::Instant::now();
-            for _ in 0..20 {
-                for a in mats.iter().filter(|_| m <= 8) {
-                    crate::limit_f::eig_small(a, m, &mut vals, &mut rt, &mut lf).unwrap();
-                    std::hint::black_box(&lf);
-                }
-            }
-            best_fixed = best_fixed.min(t0.elapsed().as_secs_f64() / (20.0 * 64.0) * 1e9);
-        }
-        crate::limit_f::EIG_FIXED.store(false, std::sync::atomic::Ordering::Relaxed);
-        crate::limit_f::EIG_COUNT.store(true, std::sync::atomic::Ordering::Relaxed);
-        crate::limit_f::EIG_SWEEPS.with(|c| c.set([0; 4]));
-        for a in mats.iter().filter(|_| m <= 8) {
-            crate::limit_f::eig_small(a, m, &mut vals, &mut rt, &mut lf).unwrap();
-        }
-        crate::limit_f::EIG_COUNT.store(false, std::sync::atomic::Ordering::Relaxed);
-        let sw = crate::limit_f::EIG_SWEEPS.with(|c| c.get());
-        if m <= 8 {
-            eprintln!("LIMF eig {m}x{m}: size fixed {best_fixed:.0} ns; QR sweeps a matrix {:.2}", (sw[0] + sw[2]) as f64 / 64.0);
-        }
-        let mut scratch = motion_core::EigScratch::new();
-        let mut out = motion_core::Eig::default();
-        let mut best_core = f64::INFINITY;
-        let mats_m: Vec<motion_core::Mat> = mats.iter().map(|a| motion_core::Mat { rows: m, cols: m, data: a.clone() }).collect();
-        for _ in 0..10 {
-            let t0 = std::time::Instant::now();
-            for _ in 0..20 {
-                for a in &mats_m {
-                    motion_core::eig_in(a, motion_core::EigOptions { kappa: false, centre: true }, &mut scratch, &mut out).unwrap();
-                    std::hint::black_box(&out);
-                }
-            }
-            best_core = best_core.min(t0.elapsed().as_secs_f64() / (20.0 * 64.0) * 1e9);
-        }
-        eprintln!("LIMF eig {m}x{m}: eig_small {:.0} ns, motion_core::eig_in (scratch kept, same size) {:.0} ns; residual |AV - V L|/|A| and |WV - I| up to {worst:.1e}", best_small, best_core);
-    }
-}
-
 /// Whole trajectories: the existing step against the kernel step (`step::attempt_kernel`, with the Brownian ends
 /// snapped), the same starts, seeds and trajectory numbers; per mode the wall time a step and, at four reading times,
 /// the held share, the shown rows and κ's mean and variance; and the pairs' own differences (the same random numbers).
@@ -783,7 +579,6 @@ fn limit_f_traj() {
         crate::step::PCHECK.store(mode == 1 && envf("LIMF_PCHECK", 0.0) > 0.0, Relaxed);
         crate::step::REMOLD.store(envf("LIMF_REMOLD", 0.0) > 0.0, Relaxed);
         crate::limit_f::REM_GATE.store(envf("LIMF_REMGATE", 0.0) > 0.0, Relaxed);
-        crate::limit_f::EIG_FIXED.store(mode == 1 && envf("LIMF_EIGFIX", 0.0) > 0.0, Relaxed);
         crate::limit_f::FILON_PARTIAL.store(mode == 1 && envf("LIMF_FPART", 0.0) > 0.0, Relaxed);
         crate::limit_f::FAST_ABS.store(mode == 1 && envf("LIMF_FASTABS", 0.0) > 0.0, Relaxed);
         crate::limit_f::FIX35.store(mode == 1 && envf("LIMF_FIX35", 0.0) > 0.0, Relaxed);
@@ -795,14 +590,12 @@ fn limit_f_traj() {
         crate::limit_f::RULE2.store(mode == 1 && envf("LIMF_RULE2", 0.0) > 0.0, Relaxed);
         crate::limit_f::LEGC.store(mode == 1 && envf("LIMF_LEGC", 0.0) > 0.0, Relaxed);
         crate::limit_f::STORE2.store(mode == 1 && envf("LIMF_STORE2", 0.0) > 0.0, Relaxed);
-        crate::limit_f::EIGF.store(if mode == 1 { envf("LIMF_EIGF", 0.0) as u64 } else { 0 }, Relaxed);
         crate::limit_f::LANECAP.store(mode == 1 && envf("LIMF_LANECAP", 0.0) > 0.0, Relaxed);
         crate::photon::UFAST.store(mode == 1 && envf("LIMF_UFAST", 0.0) > 0.0, Relaxed);
         crate::photon::UFAST2.store(mode == 1 && envf("LIMF_UFAST2", 0.0) > 0.0, Relaxed);
         crate::photon::UBANKS.store(envf("LIMF_UBANKS", 4.0) as u64, Relaxed);
         crate::photon::UDIAG.store(envf("LIMF_UDIAG", 0.0) > 0.0, Relaxed);
         crate::photon::UCHECK.store(mode == 1 && envf("LIMF_UCHECK", 0.0) > 0.0, Relaxed);
-        crate::limit_f::EIG_TWO.store(mode == 1 && envf("LIMF_EIG2", 0.0) > 0.0, Relaxed);
         crate::step::RK4CHK.store(mode == 1 && envf("LIMF_RK4", 0.0) > 0.0, Relaxed);
         motion_model::limit_a_counters::NODE_FAST.store(if mode == 1 { envf("LIMF_NFAST", 0.0) as u64 } else { 0 }, Relaxed);
         motion_model::limit_a_counters::JDIRECT.store(mode == 1 && envf("LIMF_JDIRECT", 0.0) > 0.0, Relaxed);
@@ -825,7 +618,6 @@ fn limit_f_traj() {
         eprintln!("LIMF   round 28 switches: WT {} WVEC {} WCHECK {} WFUSE {} CEXP3 {} CVEC {}", crate::limit_f::WT.load(Relaxed), crate::limit_f::WVEC.load(Relaxed), crate::limit_f::WCHECK.load(Relaxed), crate::limit_f::WFUSE.load(Relaxed), crate::limit_f::CEXP3.load(Relaxed), crate::limit_f_closed::CVEC.load(Relaxed));
         crate::photon::ECHECK.store(mode == 1 && envf("LIMF_ECHECK", 0.0) > 0.0, Relaxed);
         crate::photon::GATHER_CHECK.store(mode == 1 && envf("LIMF_GCHECK", 0.0) > 0.0, Relaxed);
-        crate::limit_f::EIG_COUNT.store(mode == 1 && envf("LIMF_EIGCOUNT", 0.0) > 0.0, Relaxed);
         crate::step::KEEPRULE.store(mode == 1 && envf("LIMF_KEEPRULE", 0.0) > 0.0, Relaxed);
         crate::step::REMCHK.store(mode == 1 && envf("LIMF_REMCHK", 0.0) > 0.0, Relaxed);
         crate::step::CLOSED.store(mode == 1 && envf("LIMF_CLOSED", 0.0) > 0.0, Relaxed);
@@ -897,8 +689,7 @@ fn limit_f_traj() {
                 });
             }
             eprintln!("LIMF   one-pass diffusion against noise::diffusion (when checked): C {:.1e}, drift {:.1e}", oc.0, oc.1);
-            eprintln!("LIMF   warm-start rounds 0..7 and fallbacks: {:?}", crate::step::warm_rounds());
-            eprintln!("LIMF   switches in effect: NFAST {} GFAST {} FUSED {} GCHECK {} FIX35 {} FIXN {} EIG2 {} REM {} FASTABS {} FPART {} LEAN {} ONE {} K8 {} I8 {} DFLAT {} CEXP2 {} FFAST {} PFAST {} FCHECK {} RULE2 {} LEGC {} STORE2 {} EIGF {} UFAST {} UCHECK {} LANECAP {}; flat gather against the loop (when checked): {:.1e}", motion_model::limit_a_counters::NODE_FAST.load(Relaxed), crate::photon::GATHER_FAST.load(Relaxed), crate::photon::FUSED.load(Relaxed), crate::photon::GATHER_CHECK.load(Relaxed), crate::limit_f::FIX35.load(Relaxed), crate::limit_f::FIXN.load(Relaxed), crate::limit_f::EIG_TWO.load(Relaxed), crate::step::REMAINDER.load(Relaxed), crate::limit_f::FAST_ABS.load(Relaxed), crate::limit_f::FILON_PARTIAL.load(Relaxed), motion_model::limit_a_counters::LEAN_NODE.load(Relaxed), crate::step::ONE_PASS.load(Relaxed), motion_model::limit_a_counters::LEAN_K8.load(Relaxed), motion_model::limit_a_counters::LEAN_I8.load(Relaxed), motion_model::limit_a_counters::DIRECT_FLAT.load(Relaxed), crate::limit_f::CEXP2.load(Relaxed), crate::limit_f::FFAST.load(Relaxed), crate::limit_f::PFAST.load(Relaxed), crate::limit_f::FCHECK.load(Relaxed), crate::limit_f::RULE2.load(Relaxed), crate::limit_f::LEGC.load(Relaxed), crate::limit_f::STORE2.load(Relaxed), crate::limit_f::EIGF.load(Relaxed), crate::photon::UFAST.load(Relaxed), crate::photon::UCHECK.load(Relaxed), crate::limit_f::LANECAP.load(Relaxed), crate::photon::GATHER_DIFF.with(|c| c.get()));
+            eprintln!("LIMF   switches in effect: NFAST {} GFAST {} FUSED {} GCHECK {} FIX35 {} FIXN {} REM {} FASTABS {} FPART {} LEAN {} ONE {} K8 {} I8 {} DFLAT {} CEXP2 {} FFAST {} PFAST {} FCHECK {} RULE2 {} LEGC {} STORE2 {} UFAST {} UCHECK {} LANECAP {}; flat gather against the loop (when checked): {:.1e}", motion_model::limit_a_counters::NODE_FAST.load(Relaxed), crate::photon::GATHER_FAST.load(Relaxed), crate::photon::FUSED.load(Relaxed), crate::photon::GATHER_CHECK.load(Relaxed), crate::limit_f::FIX35.load(Relaxed), crate::limit_f::FIXN.load(Relaxed), crate::step::REMAINDER.load(Relaxed), crate::limit_f::FAST_ABS.load(Relaxed), crate::limit_f::FILON_PARTIAL.load(Relaxed), motion_model::limit_a_counters::LEAN_NODE.load(Relaxed), crate::step::ONE_PASS.load(Relaxed), motion_model::limit_a_counters::LEAN_K8.load(Relaxed), motion_model::limit_a_counters::LEAN_I8.load(Relaxed), motion_model::limit_a_counters::DIRECT_FLAT.load(Relaxed), crate::limit_f::CEXP2.load(Relaxed), crate::limit_f::FFAST.load(Relaxed), crate::limit_f::PFAST.load(Relaxed), crate::limit_f::FCHECK.load(Relaxed), crate::limit_f::RULE2.load(Relaxed), crate::limit_f::LEGC.load(Relaxed), crate::limit_f::STORE2.load(Relaxed), crate::photon::UFAST.load(Relaxed), crate::photon::UCHECK.load(Relaxed), crate::limit_f::LANECAP.load(Relaxed), crate::photon::GATHER_DIFF.with(|c| c.get()));
             let q = crate::limit_f::KSTAT.with(|c| c.get());
             let c = q[0].max(1) as f64;
             eprintln!("LIMF   kernel calls {:.3} a step ({} on a reused decomposition); per call: nodes {:.1}, rule points {:.1}, pairs {:.1}, kept on the nodes {:.1}, Filon {:.1} ({:.1} with own weights), slots {:.2}; sub-sections (us a step): y+amp {:.2}, norms+gmax+sig {:.2}, kept loop {:.2}, cap {:.2}, rule+times {:.2}, Filon weights {:.2}, Filon sums {:.2}", c / st, q[8], q[1] as f64 / c, q[2] as f64 / c, q[3] as f64 / c, q[4] as f64 / c, q[5] as f64 / c, q[6] as f64 / c, q[7] as f64 / c, q[9] as f64 / st * 1e-3, q[10] as f64 / st * 1e-3, q[11] as f64 / st * 1e-3, q[12] as f64 / st * 1e-3, q[13] as f64 / st * 1e-3, q[14] as f64 / st * 1e-3, q[15] as f64 / st * 1e-3);
@@ -1027,8 +818,6 @@ fn limit_f_traj() {
             let d2 = crate::photon::DIFF2.with(|c| c.get()); eprintln!("LIMF   diffusion AVX pass: list rebuilds {}, inside {:.2} us a call, before it {:.2} us a call ({} calls)", d2[0], d2[1] as f64 / d2[2].max(1) as f64 * 1e-3, d2[3] as f64 / d2[2].max(1) as f64 * 1e-3, d2[2]);
             let d3 = crate::photon::DIFF3.with(|c| c.get()); eprintln!("LIMF   diffusion AVX diagnostics: a second pass at once {:.2} us, an empty timed span {:.3} us ({} calls)", d3[0] as f64 / d3[2].max(1) as f64 * 1e-3, d3[1] as f64 / d3[2].max(1) as f64 * 1e-3, d3[2]);
             let d4 = crate::photon::DIFF4.with(|c| c.get()); eprintln!("LIMF   diffusion AVX parts: entries only {:.2} us, moments only {:.2} us", d4[0] as f64 / d3[2].max(1) as f64 * 1e-3, d4[1] as f64 / d3[2].max(1) as f64 * 1e-3);
-            let sw = crate::limit_f::EIG_SWEEPS.with(|c| c.get());
-            eprintln!("LIMF   QR sweeps (when counted): 3x3 blocks {}, 5x5 blocks {} over {} steps", sw[0], sw[2], times[1].1);
             let fs = crate::limit_f::FILON_SKIP.with(|c| c.get());
             eprintln!("LIMF   partial weights: calls without Filon pairs {}, with {}, of these skipped (|κ| below margin·m²) {}; checked against a kernel {}; Filon pairs by the Gauss rule on [−1, u] {}", (fs >> 32) & 0xffff, fs >> 48, fs & 0xffffffff, crate::step::PCOUNT.with(|c| c.get()), crate::limit_f::FILON_QUAD.with(|c| c.get()));
             let pd = crate::step::PDIFF.with(|c| c.get());
@@ -1119,10 +908,8 @@ fn limit_f_par() {
         crate::step::PCHECK.store(true && envf("LIMF_PCHECK", 0.0) > 0.0, Relaxed);
         crate::step::REMOLD.store(envf("LIMF_REMOLD", 0.0) > 0.0, Relaxed);
         crate::limit_f::REM_GATE.store(envf("LIMF_REMGATE", 0.0) > 0.0, Relaxed);
-        crate::limit_f::EIG_FIXED.store(true && envf("LIMF_EIGFIX", 0.0) > 0.0, Relaxed);
         crate::limit_f::FILON_PARTIAL.store(true && envf("LIMF_FPART", 0.0) > 0.0, Relaxed);
         crate::limit_f::FAST_ABS.store(true && envf("LIMF_FASTABS", 0.0) > 0.0, Relaxed);
-        crate::limit_f::EIG_COUNT.store(true && envf("LIMF_EIGCOUNT", 0.0) > 0.0, Relaxed);
         crate::step::KEEPRULE.store(true && envf("LIMF_KEEPRULE", 0.0) > 0.0, Relaxed);
         crate::step::REMCHK.store(true && envf("LIMF_REMCHK", 0.0) > 0.0, Relaxed);
         crate::limit_f::FIX35.store(envf("LIMF_FIX35", 0.0) > 0.0, Relaxed);
@@ -1133,7 +920,6 @@ fn limit_f_par() {
         crate::limit_f::RULE2.store(envf("LIMF_RULE2", 0.0) > 0.0, Relaxed);
         crate::limit_f::LEGC.store(envf("LIMF_LEGC", 0.0) > 0.0, Relaxed);
         crate::limit_f::STORE2.store(envf("LIMF_STORE2", 0.0) > 0.0, Relaxed);
-        crate::limit_f::EIGF.store(envf("LIMF_EIGF", 0.0) as u64, Relaxed);
         crate::photon::UFAST.store(envf("LIMF_UFAST", 0.0) > 0.0, Relaxed);
         crate::photon::EFAST.store(envf("LIMF_EFAST", 0.0) > 0.0, Relaxed);
         crate::limit_f::XAT0.store(envf("LIMF_XAT0", 0.0) > 0.0, Relaxed);
@@ -1348,7 +1134,7 @@ fn limit_f9() {
                     }
                 }
                 let (mut lam, mut v, mut w) = ([C64::ZERO; 8], [C64::ZERO; 64], [C64::ZERO; 64]);
-                crate::limit_f::eig_small(&a, m, &mut lam, &mut v, &mut w).unwrap();
+                eig_block_of(&a, m, &mut lam, &mut v, &mut w);
                 for (ai, &k) in active.iter().enumerate() {
                     let nu_k = if k == 0 { 0.0 } else { meta[ai].0 };
                     for (which, scale) in [(0usize, 1.0), (1, tau), (2, tau * tau)] {
@@ -1446,7 +1232,7 @@ fn limit_f9() {
                     }
                 }
                 let (mut lam, mut v, mut w) = ([C64::ZERO; 8], [C64::ZERO; 64], [C64::ZERO; 64]);
-                crate::limit_f::eig_small(&a, m, &mut lam, &mut v, &mut w).unwrap();
+                eig_block_of(&a, m, &mut lam, &mut v, &mut w);
                 let hat = |gm: &[C64]| -> Vec<C64> {
                     let mut h = vec![C64::ZERO; m * m];
                     for ra in 0..m {
@@ -2359,4 +2145,50 @@ fn limit_f_ubench() {
     for l in &lines {
         eprintln!("LIMF ubench {l}");
     }
+}
+
+/// The tests' block decomposition: the framework's (`motion_core::eig_no_kappa`), laid out as the kernel lays it out
+/// (values; V and W = V⁻¹ row by row, stride m).
+fn eig_block_of(a: &[C64], m: usize, lam: &mut [C64], v: &mut [C64], w: &mut [C64]) {
+    let (e, _) = motion_core::eig_no_kappa(&motion_core::Mat { rows: m, cols: m, data: a[..m * m].to_vec() }).unwrap();
+    for k in 0..m {
+        lam[k] = e.values[k];
+        for l in 0..m {
+            v[l * m + k] = e.right[(l, k)];
+            w[k * m + l] = e.left[(k, l)];
+        }
+    }
+}
+
+/// CHECK8 §6: the S2 block the kernel's own QR (deflation searched at the bottom two positions only) did not reduce in
+/// 240 sweeps -- an 8 × 8 G₀ block, its centre removed, with couplings of 1e-25 beside entries of 1e3 (captured from
+/// the S2 run, `EIGFAIL` dump); the kernel's decomposition (the framework's) decomposes it: AV = VΛ and WV = I to
+/// rounding, the values those of the diagonal to the couplings' order.
+#[test]
+fn kernel_block_decomposition_s2_case() {
+    let a: [C64; 64] = [C64::new(-1.0319087871047127e3, -1.1536037843586733e-1), C64::new(-3.6956680767560617e-25, -3.695669332373726e-25), C64::new(0e0, 0e0), C64::new(3.600996431184359e-1, -2.7596026032924614e-1), C64::new(0e0, 0e0), C64::new(0e0, 0e0), C64::new(0e0, 0e0), C64::new(0e0, 0e0), C64::new(3.6956680767560617e-25, -3.695669332373726e-25), C64::new(-1.0452075495484282e3, -9.103860646058877e-2), C64::new(-1.95336374119065e-25, -1.953362945694203e-25), C64::new(0e0, 0e0), C64::new(4.8662525534526396e-1, -3.21719170842293e-1), C64::new(0e0, 0e0), C64::new(0e0, 0e0), C64::new(0e0, 0e0), C64::new(0e0, 0e0), C64::new(1.95336374119065e-25, -1.953362945694203e-25), C64::new(-1.058047153553231e3, -5.0792998694848795e-2), C64::new(0e0, 0e0), C64::new(0e0, 0e0), C64::new(3.877029843625687e-1, -2.3913001279421245e-1), C64::new(0e0, 0e0), C64::new(0e0, 0e0), C64::new(3.758816138538631e-1, 2.530773307429718e-1), C64::new(0e0, 0e0), C64::new(0e0, 0e0), C64::new(6.039631304370048e2, -5.308627059663428e-2), C64::new(-5.054202650345277e-25, -5.054202662873016e-25), C64::new(0e0, 0e0), C64::new(0e0, 0e0), C64::new(0e0, 0e0), C64::new(0e0, 0e0), C64::new(5.038168974663002e-1, 2.943812840489975e-1), C64::new(0e0, 0e0), C64::new(5.054202650345277e-25, -5.054202662873016e-25), C64::new(6.163376634398218e2, -1.3267411858394618e-1), C64::new(3.3474214048260615e-25, 3.3474224500486625e-25), C64::new(0e0, 0e0), C64::new(0e0, 0e0), C64::new(0e0, 0e0), C64::new(0e0, 0e0), C64::new(4.0015690149461475e-1, 2.1822028600711665e-1), C64::new(0e0, 0e0), C64::new(-3.3474214048260615e-25, 3.3474224500486625e-25), C64::new(6.281587206160223e2, -2.6476312175968736e-1), C64::new(-3.134256387692211e-25, -3.134257657213084e-25), C64::new(0e0, 0e0), C64::new(0e0, 0e0), C64::new(0e0, 0e0), C64::new(0e0, 0e0), C64::new(0e0, 0e0), C64::new(0e0, 0e0), C64::new(3.134256387692211e-25, -3.134257657213084e-25), C64::new(6.390140365573162e2, -5.286608121556893e-1), C64::new(-2.538821691539309e-25, -2.538822631336841e-25), C64::new(0e0, 0e0), C64::new(0e0, 0e0), C64::new(0e0, 0e0), C64::new(0e0, 0e0), C64::new(0e0, 0e0), C64::new(0e0, 0e0), C64::new(2.538821691539309e-25, -2.538822631336841e-25), C64::new(6.476899391562057e2, -1.2195466296622743e0)];
+    let m = 8;
+    let (mut lam, mut v, mut w) = ([C64::ZERO; 8], [C64::ZERO; 64], [C64::ZERO; 64]);
+    eig_block_of(&a, m, &mut lam, &mut v, &mut w);
+    let scale = a.iter().map(|z| z.abs()).fold(0.0, f64::max);
+    let (mut res, mut ident) = (0.0f64, 0.0f64);
+    for r in 0..m {
+        for k in 0..m {
+            let (mut av, mut wv) = (C64::ZERO, C64::ZERO);
+            for c in 0..m {
+                av = av.mul_add(a[r * m + c], v[c * m + k]);
+                wv = wv.mul_add(w[r * m + c], v[c * m + k]);
+            }
+            res = res.max((av - v[r * m + k] * lam[k]).abs() / scale);
+            ident = ident.max((wv - if r == k { C64::ONE } else { C64::ZERO }).abs());
+        }
+    }
+    assert!(res < 1e-14, "AV − VΛ relative {res:e}");
+    assert!(ident < 1e-13, "WV − I {ident:e}");
+    let mut d: Vec<f64> = (0..m).map(|i| a[i * m + i].re).collect();
+    let mut l: Vec<f64> = lam.iter().map(|z| z.re).collect();
+    d.sort_by(f64::total_cmp);
+    l.sort_by(f64::total_cmp);
+    let far = d.iter().zip(&l).map(|(x, y)| (x - y).abs()).fold(0.0, f64::max);
+    assert!(far < 1e-2, "values against the diagonal {far:e}");
 }

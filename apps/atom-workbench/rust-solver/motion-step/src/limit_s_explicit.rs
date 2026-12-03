@@ -344,7 +344,7 @@ impl Step {
                     if WALK_UNRESOLVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
                         eprintln!("LIMS3 unresolved: tau {tau:.4} piece {len:.4} from {s_a:.4} walk_err {:.3e} next-term {:.3e} rmax {:.3e} terms {} gaps {} points {}", whole.walk_err, whole.walk_lower, whole.walk_rmax, whole.walk_terms, whole.walk_gaps, whole.points);
                     }
-                    std::panic::resume_unwind(Box::new("walk unresolved"));
+                    std::panic::resume_unwind(Box::new(WalkHandover));
                 }
                 if !whole.walk_err.is_finite() {
                     static SAID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -526,7 +526,7 @@ impl Step {
                         }
                         if crate::limit_f16::WALK_CTL.load(std::sync::atomic::Ordering::Relaxed) && !(part.walk_err < 1.0) {
                             WALK_UNRESOLVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            std::panic::resume_unwind(Box::new("walk unresolved"));
+                            std::panic::resume_unwind(Box::new(WalkHandover));
                         }
                         // LIMIT_S part 3: the walk to the jump, and the jump search's partial gap (its Ω₂ left out)
                         kernel_err += part.walk_err * sj + whole.gap_err_at(sj) * sj;
