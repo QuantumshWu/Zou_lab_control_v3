@@ -109,7 +109,7 @@ AWG0 = DIO7，AWG1 = DIO8，两路同时 = DIO6；DO0/DO1 为序列开始标志�
 **播放方式 `repeat`（每路一个，存进保存配置；Program 页摘要行的 Playback：Once / Forever）**：`forever`（默认，保存文件里不写）=
 上面与上位机对齐的流程，启动后循环播放直到 All off；`once` = 写这一路之前先做 `card.ONCE_STEPS`，启动后只播一次。
 已知：上位机流程循环；v3 旧流程（每次开卡 `PC_Reset` + `setParams`、写卡前 `ra_stop` + `awg_rst`）只播一次——单次来自其中某一步，
-哪一步要在卡上确定。确定之前 `ONCE_STEPS` = 写前 `ra_stop` + `awg_rst`（说明书称这两步为退出重排、重置序列运行，最可疑），
+哪一步由下面 §8 的探针在卡上确定。确定之前 `ONCE_STEPS` = 写前 `ra_stop` + `awg_rst`（说明书称这两步为退出重排、重置序列运行，最可疑），
 列入 hardware_checks。窗口与运行记录写明方式：启动后 forever 显示 “playing (repeats until All off)”，once 显示 “started (plays its sequence once)”。
 
 **启动后循环播放直到 All off（实测，以实测为准）**：厂家上位机的“开始波形变化”只调用一次 `ra_run`（IL 里没有定时器或循环），用户实测上位机启动后波形一直重复，直到“退出重排”（`ra_stop`）。所以重复是卡本身的行为：一次启动（Trigger once、Trigger both 或外部触发）之后，该路循环播放它的序列，直到 All off。说明书 §1 的“序列播放完成后保持序列最后的参数的波形”与实测不符，以实测为准。每条序列末尾那段全零（见 §6）就是两遍之间的间隔。窗口里启动后该路显示 “playing (repeats until All off)”；外部触发软件看不到，所以“armed”的文字写明“then repeats until All off”。
@@ -171,6 +171,29 @@ phase 偏移、与上一组结束的间隔 gap_ns 或与上一行同时开始；
 5. 初始相位码值的满量程（实验室表最大 14912）。
 6. 全部关断（序列停止并清空、所有幅度 0、重新 `ssb_run`）后两路输出确实无信号。
 7. 诊断里 “ADLINK SMBus Controller” 的确切设备名（v3 按名称同时含 ADLINK 与 SMBus 匹配）。
-8. 哪一步让启动后的序列只播一次（`repeat: once` 的实现，`card.ONCE_STEPS`），以及 All off 之后再 Write 是否仍循环。
+8. 哪一步让启动后的序列只播一次（`repeat: once` 的实现，`card.ONCE_STEPS`），以及 All off 之后再 Write 是否仍循环：用探针确定。
 9. `repeat: once` 时，下一次触发能否不重新写卡就再播一遍。
 
+### 8.1 播放方式探针 `tools/addressing_playback_probe.py`
+
+只用 v3 的驱动，不启动应用；先关闭 v3 应用（或在设备管理器里关掉这块卡），探针独占这块卡：
+
+```
+.tools\science-env\Scripts\python.exe tools\addressing_playback_probe.py --dll <寻址版 pxie.dll 的绝对路径> [--card 0x130000]
+```
+
+它按上位机的方式开卡（不 All off），在 AWG0 分量 0 写一段斜坡（100 段 × 1000 ns 升到 `--scale`，默认 10000；频率 `--freq-mhz`，默认 80），
+依次跑六种变体，每种写卡后请你把示波器接 AWG0 的 RF（DAC1）或前面板 DO0（AWG0 序列开始标志），触发选 DO0 上升沿、时基约 20 µs/格、
+「正常」触发，按回车启动，再回答：只出现一次 → 1，每约 101 µs 重复 → 2，看不清 → 0。每种结束时 All off。
+
+| 变体 | 做法 |
+|---|---|
+| V0 | 上位机流程（v3 现在的开卡与写卡），第一个跑 |
+| V5 | V0，但写卡前先 All off（应用里 All off 后再 Write 就是这样；V5 只播一次说明 All off 留下单次，之后的变体不能单独归因） |
+| V1 | V0 + 写卡前 `ra_stop` + `awg_rst`（即现在的 `repeat: once`） |
+| V2 | V0 + 开卡后 `PC_Reset` → 参考时钟 → `Clock_Sync_End` |
+| V3 | V0 + 开卡后 `setParams(卡, 0, 0, 0)` |
+| V4 | V0，用 `ra_runDouble` 启动 |
+
+最后打印结果表与结论，并写 `addressing_playback_probe_<时间>.json`（`--out` 可改），据此定 `ONCE_STEPS`。
+V0 就不循环时，卡可能停在探针之前某次 All off 之后的状态：重启机箱后再跑。`--simulate --answers 2,2,1,2,2,2` 在虚拟卡上走一遍。

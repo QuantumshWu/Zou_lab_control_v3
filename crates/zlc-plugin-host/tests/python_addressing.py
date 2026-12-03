@@ -998,6 +998,45 @@ class Playback(unittest.TestCase):
             command('set_repeat', opened, awg=0, repeat='sometimes')
 
 
+class PlaybackProbe(unittest.TestCase):
+    """tools/addressing_playback_probe.py over the virtual card, answered by script."""
+
+    def test_every_variant_runs_its_steps_and_the_answers_name_the_step(self):
+        import contextlib
+        import importlib.util
+        import io
+
+        path = pathlib.Path(__file__).resolve().parents[3] / 'tools' / 'addressing_playback_probe.py'
+        spec = importlib.util.spec_from_file_location('addressing_playback_probe', path)
+        probe = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(probe)
+        backend = probe.ProbePxie(TEST_CARDS)
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()) as said:
+            out = pathlib.Path(folder) / 'probe.json'
+            document = probe.main(['--card', '0x170000', '--answers', '2,2,1,2,2,2', '--out', str(out)], backend=backend)
+            self.assertEqual(json.loads(out.read_text(encoding='utf-8')), document)
+        self.assertEqual([(item['variant'], item['answer']) for item in document['results']],
+                         [('V0', 'forever'), ('V5', 'forever'), ('V1', 'once'), ('V2', 'forever'), ('V3', 'forever'), ('V4', 'forever')])
+        self.assertIn('只播一次的变体：V1', document['conclusion'])
+        self.assertIn('V1    一次', said.getvalue())
+        names = backend.names()
+        opens = [k for k, name in enumerate(names) if name == 'Card_Open'] + [len(names)]
+        runs = [names[start:end] for start, end in zip(opens, opens[1:])]
+        self.assertEqual(len(runs), 6)
+        # The open is the vendor program's: nothing switched off before V0's write (the app's open would All off).
+        self.assertEqual(runs[0][:runs[0].index('ssb_param_set')], ['Card_Open', 'ClockCard_REFCLK_Freq', 'ClockCard_REFCLK_Mode',
+                                                                     'Clock_Sync_End', 'Card_ReadTemp'])
+        self.assertEqual(runs[1][5:7], ['ra_stop', 'awg_rst'], 'V5: All off first')
+        self.assertEqual(runs[2][5:7], ['ra_stop', 'awg_rst'], 'V1: AWG0 stopped and reset before its write')
+        self.assertEqual(runs[2][7:9], ['ssb_param_set', 'ssb_param_set'])
+        self.assertEqual(runs[3][5], 'PC_Reset')
+        self.assertEqual(runs[4][5], 'setParams')
+        self.assertEqual(['ra_run' in run for run in runs], [True, True, True, True, True, False])
+        self.assertIn('ra_runDouble', runs[5])
+        self.assertTrue(all(run[-1] == 'Card_Close' for run in runs), 'every variant switched off and closed')
+        self.assertEqual(document['ramp']['segments'], 100)
+
+
 class ThroughTheCore(unittest.TestCase):
     """Each command's parameters as the core hands them on: its own projection of the command's declared fields
     (the native fields.project, complete, as apparatus.rs run_device_command does), then the handler."""
