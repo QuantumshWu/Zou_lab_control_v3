@@ -8,10 +8,13 @@
 //!   trajectories (`Strict::lifted`). t = 0 reads the trajectory's start (`observe::observation`).
 //! - **Per listed output** (`result::listed`): the held atoms' (r, κ), for the distributions alone.
 //! - **The runs** stay, their readings emptied: the fate, the steps, the jumps, the photons, ∫x dt and the work.
+//! - **The paths**, only where asked (`keep_paths`: the pilot's first level, for the model error's reading, FINAL
+//!   §2.7): per run its start and its (r, κ) at each reading time it is held at, until taken (`take_paths`).
 //! - **Order**: a level's runs are added in their numbers' order, so every sum is the same bit for bit whatever the
 //!   threads and however the runs were chunked. The groups are numbered from 0 without a gap (trajectory number /
 //!   `GROUP`): every level runs whole groups from the first.
 
+use crate::model_error::Path;
 use crate::observe::{group_of, observation_at, reading_at, Schedule};
 use motion_core::{Vec3, Work};
 use motion_stats::{GroupSums, Observation, Outputs};
@@ -36,6 +39,8 @@ pub(crate) struct Tally {
     initial: Vec<f64>,
     /// The runs in their numbers' order, their readings let go.
     pub runs: Vec<(Trajectory, Outcome)>,
+    /// The runs' paths where kept (module documentation).
+    paths: Option<Vec<Path>>,
 }
 
 impl Tally {
@@ -43,7 +48,17 @@ impl Tally {
     pub fn new(times: Vec<f64>, listed: Vec<f64>, initial: Vec<f64>) -> Tally {
         let n = times.len();
         let samples = vec![Vec::new(); listed.len()];
-        Tally { times, sums: vec![GroupSums::default(); n], deviation: vec![((0.0, 0.0), 0); n], lifted: vec![(0.0, 0); n], listed, samples, initial, runs: Vec::new() }
+        Tally { times, sums: vec![GroupSums::default(); n], deviation: vec![((0.0, 0.0), 0); n], lifted: vec![(0.0, 0); n], listed, samples, initial, runs: Vec::new(), paths: None }
+    }
+
+    /// The runs added from now on keep their paths (module documentation).
+    pub fn keep_paths(&mut self) {
+        self.paths.get_or_insert_with(Vec::new);
+    }
+
+    /// The paths kept, in the runs' order; none kept from now on.
+    pub fn take_paths(&mut self) -> Vec<Path> {
+        self.paths.take().unwrap_or_default()
     }
 
     /// The tally of the schedule's outputs (t = 0 among them), the distributions' samples at the listed outputs.
@@ -90,6 +105,17 @@ impl Tally {
             for (trajectory, outcome) in &runs {
                 let held = if t == 0.0 { Some((trajectory.start.r, trajectory.start.kappa)) } else { reading_at(outcome, t).map(|r| (r.r, r.kappa)) };
                 self.samples[i].extend(held);
+            }
+        }
+        if let Some(paths) = &mut self.paths {
+            for (trajectory, outcome) in &runs {
+                let mut points = vec![(0.0, trajectory.start.r, trajectory.start.kappa)];
+                points.extend(self.times.iter().filter(|&&t| t > 0.0).filter_map(|&t| reading_at(outcome, t).map(|r| (t, r.r, r.kappa))));
+                let lost = match outcome.fate {
+                    Fate::Lost { t } => Some(t),
+                    _ => None,
+                };
+                paths.push(Path { number: trajectory.start.trajectory, points, lost });
             }
         }
         for (trajectory, mut outcome) in runs {

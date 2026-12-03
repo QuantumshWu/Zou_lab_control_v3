@@ -1,0 +1,523 @@
+//! The model error of the populations (FINAL_8state_pipeline §2.7; CHECK_8state_model_error.md §5 the reading, §7.4
+//! the early signal; the research prototype `check8.rs` `sparse`, ported without its switches). Owner of the rows' A.
+//!
+//! - **Input**: the pilot's first level's trajectories, read through the one reading path (`Tally::keep_paths`,
+//!   FINAL §2.5): each one's start (t = 0) and the outputs it is held at, with its (r, κ) there.
+//! - **Each point** (`point`), at its (r, κ, t): G's node (the point fold, with its lift) and its Liouvillian Λ_G
+//!   (Ĝ the rest slot with the Doppler frame, `series::rest`; its jumps, every element pair within a component); G's
+//!   steady state g (Λ_G·g = 0, tr g = 1: the LU of Λ_G with its first row the trace's); the 32-state model F's node
+//!   and its zero-frequency series (`series`); per order m of `ORDERS` the steady state p_m of S_m, p_m = g + d_m,
+//!   S_m·d_m = −S_m·g with tr d_m = 0, by GMRES preconditioned by that LU; Λ_G's eigen-decomposition.
+//! - **Each trajectory** carries its deviation from point to point by G's own slow relaxation, exactly between two
+//!   points: δ ← d + e^{Λ_G Δ}(δ − d), d and Λ_G the earlier point's, δ = 0 at the start; at each output read
+//!   N_m(g + δ_m) − N_G(g) per state -- N_m the populations of the series at order m (`Series::populations`), N_G G's own
+//!   (its ground diagonal and the lift's excited diagonal, `ground_populations`).
+//! - **At each output and state**, over the trajectories counted there (those held, read; those lost before it, zero:
+//!   a shown row is E[held·ρ]): the reading = the mean at m = 4; its own error = `CONFIDENCE` × its standard error
+//!   + |mean at m = 6 − mean at m = 4| (the series' next order); A = |reading| + its own error.
+//! - **Group by group** (`GROUP` trajectories) by the least total work (`Reading::more`): the first group after the
+//!   pilot's first level (its starts give the early signal, its A the pilot's prices); another only where the
+//!   product's trajectories it saves -- its standard errors carried as N^{−1/2} -- cost more than a group's reading,
+//!   priced on the latest ledger the pilot has: its first level's, then, after it stands, the stood level's. A ledger
+//!   with no count either way (no room at that level: tilt0's first level, its loss's step error 4.4 targets) cannot
+//!   price a group, and the reading waits for the next (FINAL §2.7, corrected in the implementation).
+//! - **The booking**: min(A, ε/√2) in the account (FINAL §2.6: the step error and the statistics keep the room
+//!   √(ε² − ε²/2)); the true A is reported, each row beyond the cap flagged `MODEL_CAPPED`.
+//! - **The early signal** (CHECK8 §7.4): on the first group's starts, where the next order's change of the frozen
+//!   reading, max_s |Z₆ − Z₄|, exceeds the reading itself, max_s |Z₄ − G| (Z_m = N_m(p_m)), the series does not converge
+//!   there: flagged `MODEL_INVALID` at once (the interim checkpoints carry it).
+//! - **Failures** are reported, never hidden: F not built or a point not made (an eigen-decomposition, G's steady
+//!   state, or a GMRES that does not reach its tolerance) leaves the trajectory out, flagged `MODEL_READ_FAILED` with
+//!   its count and first reason; no trajectory read leaves the rows unmeasured (`looks::UNMEASURED`).
+//! - Known limits (FINAL §2.7, in the result's notes): the reading does not condition on the internal state's
+//!   correlation with the motion; on fast atoms it reads about 8–9 % short (no path-dependent order).
+
+mod series;
+
+use crate::looks::{ModelAccount, MODEL_CAPPED, MODEL_INVALID, MODEL_READ_FAILED};
+use crate::setup::Setup;
+use motion_atom::STATES;
+use motion_core::units::{CONFIDENCE, GROUP, MOST_TRAJECTORIES, POPULATION_TARGET, UNIT_ROUNDOFF};
+use motion_core::{eig_no_kappa, gmres, Eig, Lu, Mat, Vec3, Work, C64, COMPLEX, ELEMENTARY, MOVED};
+use motion_model::{memory_at, Making, Model, Node, Retained};
+use motion_stats::Quantity;
+use rayon::prelude::*;
+use series::{components, normalize, rest, Series};
+
+/// The series' orders read (module documentation): m = 4 the reading (one order more than G's second-order fold),
+/// m = 6 the next, for the reading's own error.
+pub(crate) const ORDERS: [usize; 2] = [4, 6];
+
+/// GMRES's relative residual for the steady states: √u. The solve's error enters a reading as at most that share of
+/// d (the LU of Λ_G is the operator's dominant part, so the preconditioned residual is the relative error), eight
+/// orders below the share of ε a reading resolves; u itself the recursively updated residual does not reliably reach.
+fn tolerance() -> f64 {
+    UNIT_ROUNDOFF.sqrt()
+}
+
+/// A trajectory's path on the pilot's first level (module documentation).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Path {
+    pub number: u64,
+    /// (t, r, κ): the start at t = 0, then each output it is held at, ascending.
+    pub points: Vec<(f64, Vec3, Vec3)>,
+    /// Where it was lost: it counts zero at the outputs from then on.
+    pub lost: Option<f64>,
+}
+
+/// One trajectory's readings: per output it is held at (t, per order N_m(g + δ_m) − N_G(g)); on its start the frozen
+/// N_m(p_m) − N_G(g) (the early signal's).
+struct Readings {
+    at: Vec<(f64, [[f64; STATES]; 2])>,
+    frozen: [[f64; STATES]; 2],
+    lost: Option<f64>,
+}
+
+/// One point's parts (module documentation).
+struct Point {
+    g: Vec<C64>,
+    /// Per order d_m = p_m − g.
+    d: [Vec<C64>; 2],
+    /// N_G(g).
+    ground: [f64; STATES],
+    series: Series,
+    /// Λ_G's decomposition, for the carry.
+    eig: Eig,
+}
+
+/// F, the 32-state model (every state retained), built for the request as G is (`build_g`). Work: the build's, not
+/// returned.
+fn build_f(setup: &Setup, duration: f64) -> Result<Model, String> {
+    let memory = |node: &Node, blocks: &[Vec<usize>]| memory_at(node, blocks);
+    let all = Retained { states: (0..STATES).collect() };
+    Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), all, None, duration, &memory).map(|(m, _)| m)
+}
+
+/// The Liouvillian (n² × n², ρ row-major) of Ĝ and the jumps: −i(Ĝρ − ρĜ†) + Σ_c L_c ρ L_c†, every element pair
+/// within a component. Work: the elements set.
+fn liouvillian(g: &Mat, jumps: &[Vec<(usize, usize, C64)>]) -> (Mat, Work) {
+    let n = g.rows;
+    let nn = n * n;
+    let mut l = Mat::zeros(nn, nn);
+    let mut count = 0usize;
+    for i in 0..n {
+        for j in 0..n {
+            let row = i * n + j;
+            for k in 0..n {
+                let x = g.data[i * n + k];
+                if x != C64::ZERO {
+                    l.data[row * nn + k * n + j] = l.data[row * nn + k * n + j] - C64::I * x;
+                }
+                let y = g.data[j * n + k].conj();
+                if y != C64::ZERO {
+                    l.data[row * nn + i * n + k] = l.data[row * nn + i * n + k] + C64::I * y;
+                }
+                count += 2;
+            }
+        }
+    }
+    for c in jumps {
+        for &(i, k, x) in c {
+            for &(j, m, y) in c {
+                let at = (i * n + j) * nn + k * n + m;
+                l.data[at] = l.data[at].mul_add(x, y.conj());
+                count += 1;
+            }
+        }
+    }
+    (l, Work(count as f64 * COMPLEX + (nn * nn) as f64 * MOVED))
+}
+
+/// G's physical populations of a ground density matrix ρ (n², row-major), indexed by the atom's states: its ground
+/// diagonal and, through the node's lift M, the diagonal of M ρ M† on the fold's Q states; normalized. Work: the
+/// products.
+fn ground_populations(node: &Node, model: &Model, rho: &[C64]) -> ([f64; STATES], Work) {
+    let n = node.dimension();
+    let mut p = [0.0; STATES];
+    for i in 0..n {
+        p[i] = rho[i * n + i].re;
+    }
+    let mut work = Work::default();
+    if let Some((lift, _)) = node.lift() {
+        let q = lift.len() / n;
+        let m = Mat { rows: q, cols: n, data: lift.to_vec() };
+        let (mr, w1) = Mat::mul(&m, &Mat { rows: n, cols: n, data: rho.to_vec() });
+        work += w1;
+        for (k, &s) in model.fold_plan().q.iter().enumerate().take(q) {
+            p[s] = (0..n).fold(C64::ZERO, |acc, j| acc.mul_add(mr.data[k * n + j], m.data[k * n + j].conj())).re;
+        }
+        work += Work((q * n) as f64 * COMPLEX);
+    }
+    normalize(&mut p);
+    (p, work)
+}
+
+/// The point at (t, r, κ) (module documentation); with `frozen`, also N_m(p_m) − N_G(g). Err where a part fails.
+/// Work: the nodes' and every part's.
+fn point(g_model: &Model, f_model: &Model, hbar_over_mass: f64, (t, r, kappa): (f64, Vec3, Vec3), frozen: bool) -> Result<(Point, Option<[[f64; STATES]; 2]>, Work), String> {
+    let making = Making { lift: true, ..Making::default() };
+    let node = g_model.point_node(r, kappa, t, making)?;
+    let mut work = node.work();
+    let n = node.dimension();
+    let n2 = n * n;
+    let (lambda, w) = liouvillian(&rest(&node, g_model, kappa, hbar_over_mass), &components(&node));
+    work += w;
+    // Λ_G with its first row the trace's: its LU solves the steady state and preconditions the series' solves.
+    let mut traced = lambda.clone();
+    for j in 0..n2 {
+        traced.data[j] = C64::ZERO;
+    }
+    for i in 0..n {
+        traced.data[i * n + i] = C64::ONE;
+    }
+    let (lu, w) = Lu::factor(&traced).map_err(|e| format!("G 的刘维尔算子奇异（第 {} 列）", e.column))?;
+    work += w;
+    let mut unit = Mat::zeros(n2, 1);
+    unit.data[0] = C64::ONE;
+    let (g, w) = lu.solve(&unit);
+    work += w;
+    let g = g.data;
+    let (ground, w) = ground_populations(&node, g_model, &g);
+    work += w;
+    let f_node = f_model.point_node(r, kappa, t, Making::default())?;
+    work += f_node.work();
+    let (series, w) = Series::new(&f_node, f_model, kappa, hbar_over_mass, n)?;
+    work += w;
+    let solve = |x: Vec<C64>| -> (Vec<C64>, Work) {
+        let mut b = Mat { rows: n2, cols: 1, data: x };
+        b.data[0] = C64::ZERO;
+        let (y, w) = lu.solve(&b);
+        (y.data, w)
+    };
+    let as_mat = |x: &[C64]| Mat { rows: n, cols: n, data: x.to_vec() };
+    let mut d: [Vec<C64>; 2] = Default::default();
+    for (k, &m) in ORDERS.iter().enumerate() {
+        let (sg, w) = series.apply(&as_mat(&g), m);
+        work += w;
+        let (b, w) = solve(sg.data.iter().map(|z| -*z).collect());
+        work += w;
+        let mut op = |x: &[C64]| {
+            let (s, w1) = series.apply(&as_mat(x), m);
+            let (y, w2) = solve(s.data);
+            (y, w1 + w2)
+        };
+        let (solved, w) = gmres(&mut op, &b, tolerance());
+        work += w;
+        if !(solved.residual <= tolerance()) {
+            return Err(format!("{m} 阶稳态的 GMRES 在 {} 次后残差 {:.1e}，未到 {:.1e}", solved.calls, solved.residual, tolerance()));
+        }
+        d[k] = solved.x;
+    }
+    let (eig, w) = eig_no_kappa(&lambda).map_err(|e| format!("G 的刘维尔算子分解失败：{e:?}"))?;
+    work += w;
+    let point = Point { g, d, ground, series, eig };
+    let frozen = if frozen {
+        let mut z = [[0.0; STATES]; 2];
+        for (k, &m) in ORDERS.iter().enumerate() {
+            let p: Vec<C64> = point.g.iter().zip(&point.d[k]).map(|(a, b)| *a + *b).collect();
+            let (np, w) = point.series.populations(&as_mat(&p), m);
+            work += w;
+            for s in 0..STATES {
+                z[k][s] = np[s] - point.ground[s];
+            }
+        }
+        Some(z)
+    } else {
+        None
+    };
+    Ok((point, frozen, work))
+}
+
+impl Point {
+    /// δ carried over Δ on this point's generator: d + e^{Λ_G Δ}(δ − d) (order k's d). Work: the two products and the
+    /// exponentials.
+    fn carry(&self, delta: &[C64], k: usize, dt: f64) -> (Vec<C64>, Work) {
+        let x: Vec<C64> = delta.iter().zip(&self.d[k]).map(|(a, b)| *a - *b).collect();
+        let (mut y, w1) = self.eig.left.apply(&x);
+        for (yk, l) in y.iter_mut().zip(&self.eig.values) {
+            *yk = *yk * (*l * C64::real(dt)).exp();
+        }
+        let (z, w2) = self.eig.right.apply(&y);
+        let n = z.len() as f64;
+        (z.iter().zip(&self.d[k]).map(|(a, b)| *a + *b).collect(), w1 + w2 + Work(n * (ELEMENTARY + 2.0 * COMPLEX)))
+    }
+
+    /// N_m(g + δ) − N_G(g), order k. Work: the series'.
+    fn read(&self, delta: &[C64], k: usize) -> ([f64; STATES], Work) {
+        let n = (self.g.len() as f64).sqrt() as usize;
+        let x: Vec<C64> = self.g.iter().zip(delta).map(|(a, b)| *a + *b).collect();
+        let (np, w) = self.series.populations(&Mat { rows: n, cols: n, data: x }, ORDERS[k]);
+        let mut out = [0.0; STATES];
+        for s in 0..STATES {
+            out[s] = np[s] - self.ground[s];
+        }
+        (out, w)
+    }
+}
+
+/// One trajectory's readings from its points (module documentation). Work: the carries' and the readings'.
+fn carried(path: &Path, points: Vec<Point>, frozen: [[f64; STATES]; 2]) -> (Readings, Work) {
+    let mut work = Work::default();
+    let n2 = points[0].g.len();
+    let mut delta = [vec![C64::ZERO; n2], vec![C64::ZERO; n2]];
+    let mut at = Vec::with_capacity(points.len() - 1);
+    for i in 1..points.len() {
+        let dt = path.points[i].0 - path.points[i - 1].0;
+        let mut reading = [[0.0; STATES]; 2];
+        for k in 0..ORDERS.len() {
+            let (next, w) = points[i - 1].carry(&delta[k], k, dt);
+            work += w;
+            delta[k] = next;
+            let (r, w) = points[i].read(&delta[k], k);
+            work += w;
+            reading[k] = r;
+        }
+        at.push((path.points[i].0, reading));
+    }
+    (Readings { at, frozen, lost: path.lost }, work)
+}
+
+/// One group's paths read, their points made in parallel (module documentation). Per path its readings or the reason
+/// a point failed. Work: summed in the paths' order.
+fn read_group(g_model: &Model, f_model: &Model, hbar_over_mass: f64, paths: &[Path]) -> (Vec<Result<Readings, String>>, Work) {
+    let jobs: Vec<(usize, usize)> = paths.iter().enumerate().flat_map(|(i, p)| (0..p.points.len()).map(move |k| (i, k))).collect();
+    let made: Vec<Result<(Point, Option<[[f64; STATES]; 2]>, Work), String>> = jobs.par_iter().map(|&(i, k)| point(g_model, f_model, hbar_over_mass, paths[i].points[k], k == 0)).collect();
+    let mut per_path: Vec<Result<(Vec<Point>, [[f64; STATES]; 2]), String>> = paths.iter().map(|p| Ok((Vec::with_capacity(p.points.len()), [[0.0; STATES]; 2]))).collect();
+    let mut work = Work::default();
+    for (&(i, _), m) in jobs.iter().zip(made) {
+        match (m, &mut per_path[i]) {
+            (Ok((point, frozen, w)), Ok((points, f))) => {
+                work += w;
+                if let Some(z) = frozen {
+                    *f = z;
+                }
+                points.push(point);
+            }
+            (Err(e), slot @ Ok(_)) => *slot = Err(e),
+            (_, Err(_)) => {}
+        }
+    }
+    let read: Vec<(Result<Readings, String>, Work)> = per_path
+        .into_par_iter()
+        .zip(paths.par_iter())
+        .map(|(made, path)| match made {
+            Ok((points, frozen)) => {
+                let (r, w) = carried(path, points, frozen);
+                (Ok(r), w)
+            }
+            Err(e) => (Err(e), Work::default()),
+        })
+        .collect();
+    let mut out = Vec::with_capacity(read.len());
+    for (r, w) in read {
+        work += w;
+        out.push(r);
+    }
+    (out, work)
+}
+
+/// Per output after t = 0 and state: (the reading, its standard error, the next order's change, the trajectories
+/// counted), from the trajectories read; the standard errors carried to `more` trajectories more as N^{−1/2}. None
+/// at an output fewer than two trajectories count at.
+type Summary = Vec<(f64, Option<Vec<(f64, f64, f64)>>)>;
+
+fn summarize(read: &[Readings], times: &[f64], more: usize) -> Summary {
+    times
+        .iter()
+        .filter(|&&t| t > 0.0)
+        .map(|&t| {
+            let counted: Vec<Option<&[[f64; STATES]; 2]>> = read
+                .iter()
+                .filter_map(|r| match r.at.binary_search_by(|x| x.0.total_cmp(&t)) {
+                    Ok(i) => Some(Some(&r.at[i].1)),
+                    Err(_) => r.lost.filter(|&lost| lost <= t).map(|_| None),
+                })
+                .collect();
+            let n = counted.len();
+            if n < 2 {
+                return (t, None);
+            }
+            let value = |c: &Option<&[[f64; STATES]; 2]>, k: usize, s: usize| c.map_or(0.0, |x| x[k][s]);
+            let rows = (0..STATES)
+                .map(|s| {
+                    let mean4 = counted.iter().map(|c| value(c, 0, s)).sum::<f64>() / n as f64;
+                    let mean6 = counted.iter().map(|c| value(c, 1, s)).sum::<f64>() / n as f64;
+                    let var = counted.iter().map(|c| (value(c, 0, s) - mean4).powi(2)).sum::<f64>() / (n - 1) as f64;
+                    let se = (var / (n + more) as f64).sqrt();
+                    (mean4, se, (mean6 - mean4).abs())
+                })
+                .collect();
+            (t, Some(rows))
+        })
+        .collect()
+}
+
+/// A = |reading| + `CONFIDENCE`·se + the next order's change.
+fn error_of((reading, se, next): (f64, f64, f64)) -> f64 {
+    reading.abs() + CONFIDENCE * se + next
+}
+
+/// The account of a summary: per output each row's A booked at min(A, ε/√2); the rows beyond the cap flagged with
+/// their true A.
+fn account_of(summary: &Summary) -> ModelAccount {
+    let cap = POPULATION_TARGET / std::f64::consts::SQRT_2;
+    let mut account = ModelAccount::default();
+    let mut beyond: Vec<(f64, usize, f64)> = Vec::new();
+    for (t, rows) in summary {
+        let Some(rows) = rows else { continue };
+        let entries = rows
+            .iter()
+            .enumerate()
+            .map(|(s, &x)| {
+                let a = error_of(x);
+                if a > cap {
+                    beyond.push((a, s, *t));
+                }
+                (Quantity::Row(s), a.min(cap))
+            })
+            .collect();
+        account.times.push((*t, entries));
+    }
+    if let Some(&(a, s, t)) = beyond.iter().max_by(|x, y| x.0.total_cmp(&y.0)) {
+        account.flags.push(format!(
+            "{MODEL_CAPPED}：{} 个布居读数的模型误差超过目标/√2 = {cap:.3e}，最大 A = {a:.3e}（第 {s} 态，t = {t} µs），记账按封顶",
+            beyond.len()
+        ));
+    }
+    account
+}
+
+/// The early signal on the first group's starts (module documentation): the flag where some start's next order
+/// changes the frozen reading by more than the reading itself.
+fn early_signal(read: &[Readings]) -> Option<String> {
+    let most = |z: &[f64; STATES]| z.iter().map(|x| x.abs()).fold(0.0_f64, f64::max);
+    let ratios: Vec<f64> = read
+        .iter()
+        .map(|r| {
+            let change: [f64; STATES] = std::array::from_fn(|s| r.frozen[1][s] - r.frozen[0][s]);
+            // No change at all (no light: F's series is G's own): the series converges, whatever the reading.
+            if most(&change) == 0.0 { 0.0 } else { most(&change) / most(&r.frozen[0]) }
+        })
+        .collect();
+    let over = ratios.iter().filter(|&&x| !(x <= 1.0)).count();
+    (over > 0).then(|| {
+        let worst = ratios.iter().copied().fold(0.0_f64, |a, b| if b.is_nan() { f64::INFINITY } else { a.max(b) });
+        format!("{MODEL_INVALID}：首组 {} 个起点里 {over} 个上，多一阶的改变比读数本身还大（最大比 {worst:.2}），8 态展开不收敛", read.len())
+    })
+}
+
+/// What the reading did, for the run's trace.
+pub(crate) struct Done {
+    pub groups: usize,
+    pub trajectories: usize,
+    pub failed: usize,
+    /// The largest true A over its target.
+    pub largest: f64,
+    /// The points made, and F's build (s).
+    pub points: usize,
+    pub build_s: f64,
+}
+
+/// The reading in progress (module documentation): F, the first level's paths, the trajectories read so far.
+pub(crate) struct Reading {
+    /// None where F could not be built (flagged).
+    f_model: Option<Model>,
+    hbar_over_mass: f64,
+    paths: Vec<Path>,
+    times: Vec<f64>,
+    read: Vec<Readings>,
+    groups: usize,
+    failed: usize,
+    first_failure: Option<String>,
+    /// The early signal and F's failure.
+    flags: Vec<String>,
+    /// The last group's work: what one more group costs.
+    last: Work,
+    /// For the trace (`Done`).
+    points: usize,
+    build_s: f64,
+}
+
+impl Reading {
+    /// F built and the first group read, the early signal on its starts (module documentation). Work: the group's.
+    pub fn start(setup: &Setup, duration: f64, g_model: &Model, paths: Vec<Path>, times: &[f64]) -> (Reading, Work) {
+        let clock = std::time::Instant::now();
+        let (f_model, flags) = match build_f(setup, duration) {
+            Ok(f) => (Some(f), Vec::new()),
+            Err(e) => (None, vec![format!("{MODEL_READ_FAILED}：32 态模型建不起来（{e}）")]),
+        };
+        let build_s = clock.elapsed().as_secs_f64();
+        let mut reading = Reading { f_model, hbar_over_mass: setup.hbar_over_mass, paths, times: times.to_vec(), read: Vec::new(), groups: 0, failed: 0, first_failure: None, flags, last: Work::default(), points: 0, build_s };
+        let work = reading.group(g_model);
+        if let Some(signal) = early_signal(&reading.read) {
+            reading.flags.push(signal);
+        }
+        (reading, work)
+    }
+
+    /// The next group read, where there is one and F is built. Work: the group's.
+    fn group(&mut self, g_model: &Model) -> Work {
+        let Some(f_model) = &self.f_model else { return Work::default() };
+        let from = self.groups * GROUP;
+        if from >= self.paths.len() {
+            return Work::default();
+        }
+        let these = &self.paths[from..(from + GROUP).min(self.paths.len())];
+        let (results, w) = read_group(g_model, f_model, self.hbar_over_mass, these);
+        self.groups += 1;
+        self.points += these.iter().map(|p| p.points.len()).sum::<usize>();
+        for r in results {
+            match r {
+                Ok(x) => self.read.push(x),
+                Err(e) => {
+                    self.failed += 1;
+                    self.first_failure.get_or_insert(e);
+                }
+            }
+        }
+        self.last = w;
+        w
+    }
+
+    /// Groups read while the next is worth its work (module documentation): the product's trajectories it saves --
+    /// `price` the count on an account (none: no room or beyond the cap, counted at `MOST_TRAJECTORIES`), the standard
+    /// errors carried a group on -- times `per_trajectory` beyond the last group's work. Where `price` has no count
+    /// either way, this ledger cannot tell: the reading stops for now. Work: the groups'.
+    pub fn more(&mut self, g_model: &Model, price: &dyn Fn(&ModelAccount) -> Option<usize>, per_trajectory: f64) -> Work {
+        let mut work = Work::default();
+        while self.f_model.is_some() && self.groups * GROUP < self.paths.len() && self.read.len() >= 2 {
+            let (now, next) = (price(&account_of(&summarize(&self.read, &self.times, 0))), price(&account_of(&summarize(&self.read, &self.times, GROUP))));
+            if now.is_none() && next.is_none() {
+                break;
+            }
+            let count = |c: Option<usize>| c.map_or(MOST_TRAJECTORIES as f64, |c| c as f64);
+            if !((count(now) - count(next)) * per_trajectory > self.last.0) {
+                break;
+            }
+            work += self.group(g_model);
+        }
+        work
+    }
+
+    /// The account of what is read (module documentation), with every flag. Work: none counted.
+    pub fn account(&self) -> ModelAccount {
+        let mut account = account_of(&summarize(&self.read, &self.times, 0));
+        let mut flags = self.flags.clone();
+        if let Some(e) = &self.first_failure {
+            flags.push(format!("{MODEL_READ_FAILED}：{} 条轨迹的点算不出（首个原因：{e}），读数不含它们", self.failed));
+        }
+        flags.append(&mut account.flags);
+        account.flags = flags;
+        account
+    }
+
+    /// What the reading did.
+    pub fn done(&self) -> Done {
+        let summary = summarize(&self.read, &self.times, 0);
+        let largest = summary.iter().filter_map(|(_, r)| r.as_ref()).flatten().map(|&x| error_of(x) / POPULATION_TARGET).fold(0.0, f64::max);
+        Done { groups: self.groups, trajectories: self.read.len(), failed: self.failed, largest, points: self.points, build_s: self.build_s }
+    }
+}
+
+#[cfg(test)]
+mod tests;

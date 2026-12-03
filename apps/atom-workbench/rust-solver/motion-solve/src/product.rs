@@ -317,6 +317,10 @@ pub(crate) fn ledger(
         // the old engine's # The model).
         flag(format!("{UNMEASURED}：{}（账里不含它们的模型误差）", unmeasured.join("、")));
     }
+    // What the model error's reading said besides its numbers (`ModelAccount::flags`).
+    for words in accounting.errors.map_or(&[][..], |e| &e.flags[..]) {
+        flag(words.clone());
+    }
     if let Some(s) = accounting.settled.filter(|s| s.short) {
         flag(format!("{STEP_SHORT}：先导到步长梯底或条数上限仍读不出在目标内的步长误差，取了步长误差最小的一级（τ = {} µs）", s.tau));
     }

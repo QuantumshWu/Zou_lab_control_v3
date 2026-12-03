@@ -5,7 +5,8 @@
 //! The pipeline (FINAL §2): validation, the scene and the atom (`setup.rs`); G, the 8 ground states with every excited
 //! state folded at second order (`motion_model::Model::build`); the reported trap and the run's schedule
 //! (`observe.rs`); the ladder and the scout (`scout.rs`); the tables bought on the scout's walked nodes
-//! (`Model::buy`); the pilot (`pilot.rs`); the product (`product.rs`); the result (`result.rs`). Every stage reads its
+//! (`Model::buy`); the pilot (`pilot.rs`), the rows' model error read on its first level against the 32-state model
+//! (`model_error.rs`, FINAL §2.7); the product (`product.rs`); the result (`result.rs`). Every stage reads its
 //! trajectories through one reading path (`tally.rs`, FINAL §2.5).
 //!
 //! The public surface is what is re-exported here (`03_engineering.md` §1).
@@ -14,6 +15,7 @@ use motion_core::smaller;
 mod checkpoint;
 mod looks;
 mod messages;
+mod model_error;
 mod observe;
 mod pilot;
 mod product;
@@ -30,7 +32,6 @@ pub use pilot::Settled;
 pub use result::{RunRecord, Solution, Totals};
 pub use scout::{Ladder, Scouted};
 
-use looks::ModelAccount;
 use messages::{Clock, Outbox};
 use motion_atom::{Request, GROUND};
 use motion_core::units::SEED;
@@ -135,9 +136,8 @@ fn pipeline(request: &Request, seed: u64, mut outbox: Outbox) -> Result<Solution
     record.stage_times_ms.push(("买表".into(), ms(t1)));
     record.stage_work.push(("买表".into(), w.0));
 
-    let errors = ModelAccount::default();
     let t2 = Instant::now();
-    let (settled, w) = pilot::pilot(&runner, &model, &ladder, &scouted, &errors, &mut outbox)?;
+    let (settled, errors, w) = pilot::pilot(&runner, &model, &ladder, &scouted, &mut outbox)?;
     record.stage_times_ms.push(("先导".into(), ms(t2)));
     record.stage_work.push(("先导".into(), w.0));
 

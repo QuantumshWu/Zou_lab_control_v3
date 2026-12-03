@@ -152,13 +152,17 @@ pub(crate) fn interval(q: Quantity, estimate: &Estimate, n: usize) -> f64 {
     own.max(larger(high - p, p - low))
 }
 
-/// The model error A of the populations at the output times (FINAL §2.7, the reading of one more order). The rows' A
-/// unread is flagged (`UNMEASURED`) and the notes say so; it is never booked as zero. T, the loss, the velocity and
-/// the push have no model reading (FINAL §2.9): their A is the strict bounds alone, unflagged.
+/// The model error A of the populations at the output times (FINAL §2.7, the reading of one more order,
+/// `model_error.rs`). The rows' A unread is flagged (`UNMEASURED`) and the notes say so; it is never booked as zero.
+/// T, the loss, the velocity and the push have no model reading (FINAL §2.9): their A is the strict bounds alone,
+/// unflagged.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct ModelAccount {
-    /// Per output time (µs, ascending) each quantity's A, in one order at every time.
+    /// Per output time (µs, ascending) each quantity's A as booked (min(A, ε/√2)), in one order at every time.
     pub times: Vec<(f64, Vec<(Quantity, f64)>)>,
+    /// What the reading says besides its numbers (`MODEL_INVALID`, `MODEL_CAPPED`, `MODEL_READ_FAILED`): the ledger
+    /// flags each (reader: `product::ledger`, then the result's notes).
+    pub flags: Vec<String>,
 }
 
 impl ModelAccount {
@@ -183,6 +187,16 @@ impl ModelAccount {
 /// The words of the flag and the notes for the populations whose model error is not measured (the old engine's
 /// "模型误差尚未测得", solve.rs # The model).
 pub(crate) const UNMEASURED: &str = "模型误差尚未测得";
+
+/// The flag of the early signal (FINAL §2.7): the 8-state expansion does not converge on the first group's starts.
+pub(crate) const MODEL_INVALID: &str = "8 态模型在这里不成立";
+
+/// The flag of the rows whose model error passes the cap ε/√2 (FINAL §2.7): booked at the cap, the target not reached
+/// for the model's reason.
+pub(crate) const MODEL_CAPPED: &str = "目标未达到，原因是模型误差";
+
+/// The flag of a model error reading that failed in part or whole (F not built, a point not made).
+pub(crate) const MODEL_READ_FAILED: &str = "模型误差读法失败";
 
 /// A quantity's kind in words, for the flag.
 pub(crate) fn kind(q: Quantity) -> &'static str {

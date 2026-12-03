@@ -19,7 +19,7 @@
 //!   estimate reads them. A listed output with no held atom carries the one before.
 
 use motion_core::larger;
-use crate::looks::{target, Scales, UNMEASURED};
+use crate::looks::{target, Scales, MODEL_CAPPED, MODEL_INVALID, MODEL_READ_FAILED, UNMEASURED};
 use crate::observe::{photon_k2, Schedule};
 use crate::setup::Setup;
 use crate::tally::Tally;
@@ -276,6 +276,12 @@ pub(crate) fn assemble(
     if let Some(flag) = ledger.flagged.as_deref().and_then(|f| f.split('；').find(|x| x.starts_with(crate::product::STEP_SHORT))) {
         s.notes.push(format!("{flag}。超出目标的量照实标出。"));
     }
+    // The model error's reading's own flags (`ModelAccount::flags`), each a note.
+    for flag in ledger.flagged.as_deref().into_iter().flat_map(|f| f.split('；')) {
+        if [MODEL_INVALID, MODEL_CAPPED, MODEL_READ_FAILED].iter().any(|p| flag.starts_with(p)) {
+            s.notes.push(format!("{flag}。"));
+        }
+    }
     let refused = crate::pilot::refused_steps(runs);
     if refused > 0 {
         s.notes.push(format!("步长 τ = {tau:.4} µs 这一级有 {refused} 步因数值失效（参考流的不动点不收敛或状态不是数）被对半分重走；它们不参与收敛判定。"));
@@ -325,6 +331,7 @@ pub(crate) fn notes(record: &RunRecord) -> Vec<String> {
     let mut notes = vec![
         "点粒子模型：在冷却方向上温度会偏低（量级见文档的适用范围表）。t = 0 显示的是初始系综的动能温度。".to_string(),
         "温度、丢失、平均速度、推力的估计误差只含严格界、步长与统计：不估 8 态模型对更大模型的差。温度、速度、推力的误差按仍被抱住的份额计（目标除以 1 − 丢失）。".to_string(),
+        "布居的模型误差沿先导首级轨迹读 8 态对多一阶（32 态展开）的差；这个读法不带条件，读不到内态与运动的关联，在快原子上少读约 8–9 %。".to_string(),
     ];
     notes.push(format!("偶极基拟合残差 {:.1e}", record.dipole_residual));
     if let Some((prefix, y, d)) = &record.dropped {

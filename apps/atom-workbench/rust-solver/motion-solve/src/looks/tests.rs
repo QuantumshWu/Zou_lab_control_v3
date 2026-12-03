@@ -28,7 +28,7 @@ fn two_sided_tail_at_two_sigma() {
 
 #[test]
 fn the_model_error_is_linear_between_times_and_none_where_unread() {
-    let e = ModelAccount { times: vec![(1.0, vec![(Quantity::Loss, 0.01)]), (3.0, vec![(Quantity::Loss, 0.03)])] };
+    let e = ModelAccount { times: vec![(1.0, vec![(Quantity::Loss, 0.01)]), (3.0, vec![(Quantity::Loss, 0.03)])], flags: Vec::new() };
     assert!((e.error(2.0, Quantity::Loss).unwrap() - 0.02).abs() < 1e-15);
     assert_eq!(e.error(5.0, Quantity::Loss), Some(0.03));
     assert_eq!(e.error(2.0, Quantity::Temperature), None, "not measured, not zero");
