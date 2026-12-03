@@ -13,7 +13,7 @@
 // its `addressing_editor` notice); this page draws what the notice states and
 // sends what the operator does -- it compiles and checks nothing.
 import {
-  CheckCombo, ComboBox, GroupBox, LaneView, Menu, PathEdit, TableView, Popup, Readout, readoutText, Segmented, StatusStrip, TabWidget, command, element, form, frame,
+  CheckCombo, ComboBox, GroupBox, LaneView, Menu, PathEdit, Splitter, TableView, Popup, Readout, readoutText, Segmented, StatusStrip, TabWidget, command, element, form, frame,
   prompt, row, ruledList, setElided, setState, setText, setTitle, spinBox, statusDot, summary, timeText,
   type Lane, type SpinBox, type StatusWord, type Value, type Command as Button,
 } from "../fluent/index.js";
@@ -172,6 +172,8 @@ class AddressingEditorWindow implements View {
   private peakLabel = element("span", "row-label", "Peak sum");
   private issues = element("div", "addr-issues");
   private lanes = new LaneView();
+  /** The program table and its lanes (the share kept while the window lives: a page shown again keeps it). */
+  private programSplit: Splitter;
   // Tones
   private toneTable: TableView<Tone>;
   private frequencyUnits = new ComboBox(value => { this.frequencyUnit = String(value); this.show(); });
@@ -197,6 +199,7 @@ class AddressingEditorWindow implements View {
   private shapeView = new LaneView({ fill: true });
   private shapeBox = new GroupBox("Shape");
   private shapeSummary = summary();
+  private shapesSplit: Splitter;
   // the strip
   private strip = new StatusStrip();
   private revert: Button = command("Revert", () => this.send("revert", {}, "Reverting to the saved configuration…"),
@@ -270,7 +273,11 @@ class AddressingEditorWindow implements View {
     lanesCard.append(this.lanes.root);
     // A gate picked on the lanes: its row shown (its period and block unfolded) and picked.
     this.lanes.picked = key => { const [path = ""] = key.split(":"); this.collapsed.delete(path); this.collapsed.delete(path.split(".")[0]!); this.gate = key; this.show(); this.program.pick(key); };
-    programPage.append(edits, this.program.root, timing, this.issues, lanesCard);
+    // The table above, what it compiles to and the lanes below, the operator's splitter between them (the table two
+    // thirds of the room by default: the program is what is edited here).
+    this.programSplit = new Splitter([this.program.root], [timing, this.issues, lanesCard],
+      { share: "--addr-program-share", least: ["--addr-program-least", "--addr-lanes-least"], title: "Drag to share the room between the program and its lanes; double-click for the usual share" });
+    programPage.append(edits, this.programSplit.root);
     // Tones
     this.toneTable = new TableView<Tone>([
       { key: "index", title: "Tone", text: tone => String(tone.index), fit: "000" },
@@ -329,7 +336,9 @@ class AddressingEditorWindow implements View {
     this.shapeBox.root.classList.add("addr-shape");
     this.shapeBox.header.append(this.shapeSummary);
     this.shapeBox.body.append(this.shapeView.root);
-    shapesPage.append(shapeBar, this.shapeTable.root, this.shapeBox.root);
+    this.shapesSplit = new Splitter([this.shapeTable.root], [this.shapeBox.root],
+      { share: "--addr-shapes-share", least: ["--addr-shapes-least", "--addr-shape-least"], title: "Drag to share the room between the library and the picked shape; double-click for the usual share" });
+    shapesPage.append(shapeBar, this.shapesSplit.root);
     this.shapeSample = new NumberBox("Length per point (ns)", true, () => [1, null], () => this.tickNs());
     this.shapeName.type = "text";
     this.shapeName.spellcheck = false;

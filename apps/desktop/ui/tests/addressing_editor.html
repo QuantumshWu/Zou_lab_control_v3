@@ -384,6 +384,44 @@ try {
    t.show('Program');await frame();
    equal(failures,[],'visual invariants');
  });
+ await check('the program has most of the page: a splitter between it and its lanes, dragged, keyed, reset, kept across pages; the Shapes page alike',async()=>{
+   t.notify(state());t.show('Program');await frame();await frame();
+   const split=t.page().querySelector('.splitter'),handle=split.querySelector(':scope > .split-handle');
+   const [top,bottom]=[...split.querySelectorAll(':scope > .split-pane')];const height=node=>node.getBoundingClientRect().height;
+   assert(top.contains(t.page().querySelector('.addr-program'))&&bottom.contains(t.page().querySelector('.addr-lanes-card')),'the table above, the lanes below');
+   const share=()=>height(top)/(height(top)+height(bottom));
+   assert(Math.abs(share()-0.667)<0.02,`the table's share by default: ${share().toFixed(3)}`);
+   assert(height(top)>=t.page().querySelector('.table-row.head').getBoundingClientRect().height+5*t.rows()[0].getBoundingClientRect().height-0.5,'fewer than five rows shown');
+   const failures=[];const look=async what=>{await frame();await frame();failures.push(...window.visualInvariants.check(t.view.root).map(f=>`${what}: ${f}`))};
+   await look('default');
+   // Dragged up by 200 px: the table smaller, the lanes larger by as much.
+   const [a,b]=[height(top),height(bottom)],grip=handle.getBoundingClientRect(),y=grip.top+grip.height/2;
+   handle.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,button:0,pointerId:7,clientY:y}));
+   handle.dispatchEvent(new PointerEvent('pointermove',{bubbles:true,pointerId:7,clientY:y-200}));
+   handle.dispatchEvent(new PointerEvent('pointerup',{bubbles:true,pointerId:7,clientY:y-200}));await frame();
+   assert(Math.abs(height(top)-(a-200))<1.5&&Math.abs(height(bottom)-(b+200))<1.5,`dragged: ${height(top)} / ${height(bottom)} from ${a} / ${b}`);
+   await look('dragged');
+   // Dragged past the top: held at the table's least size.
+   handle.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,button:0,pointerId:7,clientY:y-200}));
+   handle.dispatchEvent(new PointerEvent('pointermove',{bubbles:true,pointerId:7,clientY:0}));
+   handle.dispatchEvent(new PointerEvent('pointerup',{bubbles:true,pointerId:7,clientY:0}));await frame();
+   const least=parseFloat(getComputedStyle(top).minHeight);assert(Math.abs(height(top)-least)<1.5,`held at its least: ${height(top)} for ${least}`);
+   await look('at its least');
+   // A key moves it a control's height; the page shown again keeps the share; a double click puts the default back.
+   handle.focus();const before=height(top);handle.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown',bubbles:true}));await frame();
+   assert(height(top)>before+10,'ArrowDown did not move it');
+   const kept=height(top);t.show('Tones');await frame();t.show('Program');await frame();await frame();
+   assert(Math.abs(height(top)-kept)<1,'the share not kept across pages');
+   handle.dispatchEvent(new MouseEvent('dblclick',{bubbles:true}));await frame();
+   assert(Math.abs(share()-0.667)<0.02,`a double click: ${share().toFixed(3)}`);
+   // The Shapes page: the library above, the picked shape below, two thirds and a third.
+   t.show('Shapes');await frame();await frame();
+   const [library,picture]=[...t.page().querySelectorAll('.splitter > .split-pane')];
+   assert(Math.abs(height(library)/(height(library)+height(picture))-0.667)<0.02,'the Shapes page\'s share');
+   await look('Shapes');
+   t.show('Program');await frame();
+   equal(failures,[],'visual invariants');
+ });
  await check('a card not open: its commands held, the strip says the editor\'s error',async()=>{
    t.notify(state({open:false,error:'Card 0x170000 not found: found 0x180000'}));await frame();
    for(const words of ['Write to card','Trigger once','Trigger both','All off','Revert','Add period','Add wait','File…'])assert(t.button(words).disabled,`${words} enabled`);
