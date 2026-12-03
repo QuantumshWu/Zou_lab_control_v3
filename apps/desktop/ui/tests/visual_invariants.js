@@ -13,8 +13,8 @@
 //        border box (fluent's rule: the bottom padding --cap-lift puts the capitals, not the line box, on the
 //        middle; scale.ts rounds the baseline to a whole Qt px, so half a px is the most it may be off).  Controls:
 //        button, select, a text-like input, and the one-line text boxes that claim the rule (.row-label,
-//        .field-label, .readout, .heading, .status-text, .section-title, .identity, .table-cell).  A check box
-//        (.check) keeps Qt's CE_CheckBox rule, its words' line box on the middle (fluent.css), and is held to that.
+//        .field-label, .readout, .heading, .status-text, .section-title, .identity, .table-cell) -- one rule, no
+//        control excepted.
 //  (iii) a cell's text typed into stands where it stood: its capitals' middle and its aligned edge (right for a
 //        number, left for words) within half a px.
 //  (iv)  a control in a container that centres it (a table cell, a strip, a list row, a form row) has its border
@@ -167,8 +167,6 @@
     for (let a = 0; a < all.length; a++) for (let b = a + 1; b < all.length; b++) {
       const p = all[a], q = all[b];
       if (p.layer !== q.layer || p.node === q.node || Math.abs(p.size - q.size) > 0.01) continue;
-      // A check box's words stand by Qt's rule, not the capitals' (rule (ii)): not compared with words beside them.
-      if ([p, q].some(item => (item.node.nodeType === 1 ? item.node : item.node.parentElement).closest(".check"))) continue;
       // One line: the box holding both is no more than a couple of lines high (not a panel they both stand in).
       const range = document.createRange();
       range.setStartBefore(p.node);
@@ -219,10 +217,7 @@
       // is a control high (a box its line's height, a readout in running text, has no room to centre in).
       if (!control.matches("input, select") && place.bottom - place.top > 1.5 * fontMetrics(getComputedStyle(control)).size + 4) continue;
       if (!control.matches("button, input, select") && box.height < controlHeight() - TOLERANCE) continue;
-      // FluentCheckBox follows Qt's CE_CheckBox (fluent.css .check): its words' line box, not their capitals, on the
-      // middle -- v2's look, kept; its words are then up to --cap-lift / 2 lower than a capital-centred text's.
-      const middle = control.matches(".check") ? (place.top + place.bottom) / 2 : place.capCentre;
-      const off = middle - (box.top + box.height / 2);
+      const off = place.capCentre - (box.top + box.height / 2);
       if (Math.abs(off) > TOLERANCE) failures.push(`(ii) text ${off > 0 ? "low" : "high"} by ${Math.abs(off).toFixed(2)} px in ${describe(control)} (box ${box.height.toFixed(1)} px)`);
     }
     return failures;

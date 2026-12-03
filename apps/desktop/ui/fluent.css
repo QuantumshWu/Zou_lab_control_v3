@@ -317,7 +317,9 @@ select.unit-picker { flex: none; width: auto; field-sizing: content; }
 .row-switch:last-child { margin-right: 0; }
 
 /* ---------- FluentCheckBox --------------------------------------------- */
-/* Qt's CE_CheckBox centres the label's line box (not its capitals) beside the centred box. */
+/* The box on the control's middle, its words' capitals on that middle too: the one rule every control's words
+ * keep (--cap-lift under the words, not under the box).  Qt's CE_CheckBox centred the words' line box instead,
+ * cap-lift / 2 lower than every other control's words beside it. */
 .check {
   justify-content: flex-start; gap: var(--check-gap); padding: 0;
   border: 0; background: transparent; color: var(--text);
@@ -325,7 +327,7 @@ select.unit-picker { flex: none; width: auto; field-sizing: content; }
    * one letter): the words end in an ellipsis instead of running on. */
   flex: 0 1 auto; min-width: 0; max-width: 100%;
 }
-.check .words { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.check .words { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding-bottom: var(--cap-lift); }
 .check:hover, .check:active, .check:disabled, .check:disabled:hover { background: transparent; border-color: transparent; }
 .check .box {
   position: relative; flex: none; width: var(--check-size); height: var(--check-size);
