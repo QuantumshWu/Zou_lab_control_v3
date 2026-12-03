@@ -234,7 +234,7 @@ class Compile(unittest.TestCase):
         self.assertEqual(long.segment_count, 2 * 625 + 1)
         self.assertEqual(long.sequences[0][0][:625], (50,) * 625)
         self.assertEqual(long.sequences[0][0][625:1250], (100,) * 625)
-        self.assertEqual(long.segment_ticks, 1000, "what setParams' segment length is given")
+        self.assertEqual(long.segment_ticks, 1000, "what awg_sequency_time_set is given")
         self.assertEqual(long.duration_ns, 1251 * 4000)
 
     def test_a_gcd_that_is_a_large_prime_of_ticks_falls_to_a_small_divisor_and_says_the_longest_sequence(self):
@@ -319,13 +319,12 @@ class Compile(unittest.TestCase):
 class Card(unittest.TestCase):
     def test_open_finds_opens_clocks_and_leaves_the_outputs_off(self):
         opened, backend = card(clock_mode='external', clock_mhz=10)
-        # Every open resets the card before its clock is set (the manual's procedure for changing it, SPEC §7.7).
-        self.assertEqual(backend.names()[:8], ['Card_Find', 'Card_Close', 'Card_Open', 'PC_Reset', 'ClockCard_REFCLK_Freq',
-                                               'ClockCard_REFCLK_Mode', 'Clock_Sync_End', 'setParams'])
-        self.assertEqual(backend.calls[4], ('ClockCard_REFCLK_Freq', 0x170000, 10))
-        self.assertEqual(backend.calls[5], ('ClockCard_REFCLK_Mode', 0x170000, 1))
-        self.assertEqual(backend.calls[7], ('setParams', 0x170000, 0, 0, 0))
-        self.assertTrue(any('PC_Reset' in check for check in opened.editor.state()['hardware_checks']))
+        # The vendor program's open and clock buttons, call for call: no PC_Reset, no setParams.
+        self.assertEqual(backend.calls[:7], [('Card_Find',), ('Card_Close', 0x170000), ('Card_Open', 0x170000),
+                                             ('ClockCard_REFCLK_Freq', 0x170000, 10), ('ClockCard_REFCLK_Mode', 0x170000, 1),
+                                             ('Clock_Sync_End', 0x170000), ('Card_ReadTemp', 0x170000)])
+        self.assertFalse({'PC_Reset', 'setParams', 'awg_sequency_time_set'} & set(backend.names()))
+        self.assertFalse(any('PC_Reset' in check or '128' in check for check in opened.editor.state()['hardware_checks']))
         self.assertTrue(opened.safe)
         self.assertEqual(set(backend.amplitudes(0x170000, 0).values()), {0})
         self.assertEqual(len(backend.amplitudes(0x170000, 1)), 64)
@@ -360,7 +359,7 @@ class Card(unittest.TestCase):
         config = CardConfig((AwgConfig(0, (Tone(3, 80_000_000, 0),), (Gate((3,), 'ramp', 400),)), AwgConfig(1)),
                             (Shape('ramp', (0.5, 1.0, 0.25), 1000),))
         opened.write(config)
-        self.assertEqual((backend.timing[(0x170000, 0)], backend.params[0x170000]['ticks']), ({'num': 3}, 250))
+        self.assertEqual((backend.timing[(0x170000, 0)], backend.segment_ticks[0x170000]), ({'num': 3}, 250))
         self.assertEqual(opened.armed, [True, False])
         backend.fail['awg_sequency_num_set'] = -3
         with self.assertRaisesRegex(AddressingCardError, r'awg_sequency_num_set returned -3'):
@@ -372,12 +371,16 @@ class Card(unittest.TestCase):
                              AwgConfig(1)), (Shape('ramp', (0.5, 1.0, 0.25), 1000),))
         del backend.calls[:]
         opened.write(config)
-        # Both outputs leave what they play, then the card's one register: tone mode, gain mode and segment length.
-        self.assertEqual(backend.calls[:5], [('ra_stop', 0x170000, 0), ('awg_rst', 0x170000, 0), ('ra_stop', 0x170000, 1),
-                                             ('awg_rst', 0x170000, 1), ('setParams', 0x170000, 0, 0, 250)])
-        self.assertEqual(backend.names().count('setParams'), 1)
-        self.assertNotIn('awg_sequency_time_set', backend.names())
-        awg0 = [call for call in backend.calls[5:] if call[2] == 0]
+        # The vendor program's buttons, in its order, nothing stopped or reset first: per output every tone's
+        # ssb_param_set, ssb_param_init, ssb_run, every tone's ra_param_set, awg_sequency_num_set (when a sequence is
+        # loaded); then the card's one segment length, once.
+        names = backend.names()
+        tones = ['ssb_param_set'] * 64 + ['ssb_param_init', 'ssb_run'] + ['ra_param_set'] * 64
+        self.assertEqual(names, tones + ['awg_sequency_num_set'] + tones + ['awg_sequency_time_set'])
+        self.assertEqual([call[2] for call in backend.calls[:-1]], [0] * 131 + [1] * 130, 'AWG0 first, then AWG1')
+        self.assertEqual(backend.calls[-1], ('awg_sequency_time_set', 0x170000, 0, 250))
+        self.assertFalse({'PC_Reset', 'setParams', 'ra_stop', 'awg_rst', 'ra_param_init'} & set(names))
+        awg0 = [call for call in backend.calls if call[2] == 0 and call[0] != 'awg_sequency_time_set']
         names = [call[0] for call in awg0]
         self.assertEqual(names[0:64], ['ssb_param_set'] * 64)
         self.assertEqual(names[64:66], ['ssb_param_init', 'ssb_run'])
@@ -417,7 +420,7 @@ class Editor(unittest.TestCase):
         self.assertEqual((state['board']['card_id'], state['board']['bus']), ('0x170000', 23))
         self.assertEqual(state['limits'], {'channels': 64, 'segments': 4096, 'amplitude_limit': 32767})
         awg = state['awgs'][1]
-        self.assertEqual(set(state['board']), {'location', 'card_id', 'bus', 'opened', 'clock_mode', 'clock_mhz', 'tone_mode', 'temperature_c'})
+        self.assertEqual(set(state['board']), {'location', 'card_id', 'bus', 'opened', 'clock_mode', 'clock_mhz', 'temperature_c'})
         self.assertEqual(state['catalog'], {'editor_kind': 'addressing', 'tick_ns': 4, 'files': state['catalog']['files']})
         for key in ('awg', 'label', 'trigger_input', 'tones', 'program', 'compiled',
                     'lanes', 'amplitude_limit', 'armed', 'safe'):
@@ -460,7 +463,7 @@ class Editor(unittest.TestCase):
         state = command('write', self.card)
         self.assertFalse(state['dirty'])
         self.assertTrue(state['awgs'][0]['armed'])
-        self.assertEqual((self.backend.timing[(0x170000, 0)], self.backend.params[0x170000]['ticks']), ({'num': 501}, 250))
+        self.assertEqual((self.backend.timing[(0x170000, 0)], self.backend.segment_ticks[0x170000]), ({'num': 501}, 250))
         target = pathlib.Path(self.folder.name) / 'out.csv'
         command('export_csv', self.card, awg=0, path=str(target))
         self.assertEqual(target.read_bytes(), as_exported(TABLE.read_bytes()), 'import, edits undone (a label is not in the table) and export')
@@ -571,12 +574,13 @@ class Editor(unittest.TestCase):
         # Switching off is All off alone: a sequencer reset left the tones' idle level playing on the card.
         self.assertNotIn('editor_stop', COMMANDS)
 
+
     def test_the_virtual_type_opens_the_same_card(self):
         declared, = VIRTUAL_TYPES
         self.assertEqual(declared.control_window, 'addressing-editor')
-        opened = declared.factory('addressing_1', {'location': VIRTUAL_PCI[1].location, 'clock_mode': 'internal', 'clock_mhz': 125, 'tone_mode': '1x128'})
+        opened = declared.factory('addressing_1', {'location': VIRTUAL_PCI[1].location, 'clock_mode': 'internal', 'clock_mhz': 125})
         try:
-            self.assertEqual((opened.card_id, opened.channels, opened.identity), (0x1A0000, 128, 'virtual-addressing:addressing_1'))
+            self.assertEqual((opened.card_id, opened.channels, opened.identity), (0x1A0000, 64, 'virtual-addressing:addressing_1'))
         finally:
             opened.close()
 
@@ -657,25 +661,16 @@ class RealCard(unittest.TestCase):
         from zlc_atom.devices.addressing.biaozhang_pxied01.driver import _SIGNATURES
 
         library, calls = self.library()
-        self.assertEqual(library.setParams(0x170000, 1, 0, 1023), 0)
-        self.assertEqual(library.setParams(0x170000, 0, 0, 0), 0, 'the open sets the tone mode with no segment length')
+        self.assertEqual(library.awg_sequency_time_set(0x170000, 0, 1023), 0)
         self.assertEqual(library.awg_sequency_num_set(0x170000, 0, 4095), 0)
-        with self.assertRaisesRegex(ValueError, r'segment length of 0\.\.1023 ticks'):
-            library.setParams(0x170000, 0, 0, 1024)
+        for ticks in (0, 1024):
+            with self.assertRaisesRegex(ValueError, r'takes 1\.\.1023 ticks'):
+                library.awg_sequency_time_set(0x170000, 0, ticks)
         with self.assertRaisesRegex(ValueError, r'takes 0\.\.4095'):
             library.awg_sequency_num_set(0x170000, 0, 4096)
-        self.assertEqual([name for name, _args in calls], ['setParams', 'setParams', 'awg_sequency_num_set'], 'nothing refused reached the DLL')
-        self.assertNotIn('awg_sequency_time_set', _SIGNATURES, 'v3 never calls it: it clears the tone mode')
-
-    def test_a_write_keeps_the_tone_mode_with_the_segment_length(self):
-        backend = InMemoryPxie(TEST_CARDS)
-        opened = AddressingCard(backend, card_id=0x170000, wait=lambda seconds: None, tone_mode_name='1x128')
-        opened.open()
-        opened.write(CardConfig((AwgConfig(0, (Tone(100, 5, 0),), (Gate((100,), 'ramp', 400),)), AwgConfig(1)),
-                                (Shape('ramp', (0.5, 1.0, 0.25), 1000),)))
-        self.assertEqual(backend.params[0x170000], {'ssb_mode': 1, 'amp_mode': 0, 'ticks': 250})
-        self.assertEqual([call for call in backend.calls if call[0] == 'setParams'],
-                         [('setParams', 0x170000, 1, 0, 0), ('setParams', 0x170000, 1, 0, 250)], 'the open, then the write')
+        self.assertEqual([name for name, _args in calls], ['awg_sequency_time_set', 'awg_sequency_num_set'], 'nothing refused reached the DLL')
+        # Exports the vendor program never calls are not declared either.
+        self.assertFalse({'PC_Reset', 'setParams'} & set(_SIGNATURES))
 
     def test_the_signatures_are_the_vendor_programs_declarations(self):
         from zlc_atom.devices.addressing.biaozhang_pxied01.driver import _SIGNATURES
@@ -718,7 +713,7 @@ class RealCard(unittest.TestCase):
         from zlc_atom.devices.addressing.biaozhang_pxied01 import device_types
 
         here, there = VIRTUAL_PCI[0].location, VIRTUAL_PCI[1].location
-        values = {'dll_path': 'x', 'location': here, 'clock_mode': 'internal', 'clock_mhz': 125, 'tone_mode': '2x64'}
+        values = {'dll_path': 'x', 'location': here, 'clock_mode': 'internal', 'clock_mhz': 125}
         for buses in ({here: 0x13, there: 0x1A}, {here: 0x1A, there: 0x13}):
             backend = InMemoryPxie(cards=(0x130000, 0x1A0000))
             with mock.patch.object(device_types, '_library', return_value=backend), \
@@ -735,7 +730,7 @@ class RealCard(unittest.TestCase):
 
         backend = InMemoryPxie(cards=(0x130000, 0x1A0000))
         moved = 'PCIROOT(0)#PCI(1C04)#PCI(0000)#PCI(1800)#PCI(0000)'
-        values = {'dll_path': 'x', 'location': moved, 'clock_mode': 'internal', 'clock_mhz': 125, 'tone_mode': '2x64'}
+        values = {'dll_path': 'x', 'location': moved, 'clock_mode': 'internal', 'clock_mhz': 125}
         with mock.patch.object(device_types, '_library', return_value=backend), \
                 mock.patch.object(device_types, '_pci_cards', return_value=self.chassis({VIRTUAL_PCI[0].location: 0x13, VIRTUAL_PCI[1].location: 0x1A})), \
                 mock.patch.object(diagnose, 'query_devices', return_value={'devices': [], 'service': ''}):
@@ -833,8 +828,8 @@ class Saved(unittest.TestCase):
         self.assertFalse(state['dirty'])
         self.assertEqual(state['awgs'][1]['tones'][0]['label'], 'atom B')
         again.close()
-        # The same configuration on a card opened in a mode it does not fit: kept, not written, the card off.
-        narrow = AddressingCard(backend, card_id=0x170000, wait=lambda seconds: None, store=store, tone_mode_name='2x64')
+        # A saved configuration the card cannot hold (a tone past 63): kept, not written, the card off.
+        narrow = AddressingCard(backend, card_id=0x170000, wait=lambda seconds: None, store=store)
         store.save(store.load().with_awg(AwgConfig(1, (Tone(100),), ())))
         narrow.open()
         self.assertTrue(narrow.safe)

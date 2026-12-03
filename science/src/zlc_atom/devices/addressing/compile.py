@@ -101,7 +101,7 @@ class CompiledAwg:
 
     awg: int
     tones: tuple[Tone, ...]
-    #: The derived segment duration in ns (0: no gate plays, no sequence); ``setParams`` gets grid_ns / 4 as its a_shift.
+    #: The derived segment duration in ns (0: no gate plays, no sequence); ``awg_sequency_time_set`` gets grid_ns / 4.
     grid_ns: int
     #: What decided the grid, for the operator ("set by shape 'pi' (8 ns samples)"); "" without a grid.
     grid_set_by: str
@@ -123,7 +123,7 @@ class CompiledAwg:
 
     @property
     def segment_ticks(self) -> int:
-        """The grid in the card's 4 ns ticks (``setParams``' a_shift, the card-wide segment length)."""
+        """The grid in the card's 4 ns ticks (``awg_sequency_time_set``'s value, the card-wide segment length)."""
 
         return self.grid_ns // TICK_NS
 
@@ -189,7 +189,7 @@ def program_grid(inputs: list[tuple[int, str]]) -> tuple[int, str]:
 def compile_card(config: CardConfig, channels: int) -> tuple[CompiledAwg, CompiledAwg]:
     """Both outputs on the card's one grid.
 
-    The segment length is one register for the whole card (``setParams`` writes it, the DLL's machine code: 0x13A,
+    The segment length is one register for the whole card (``awg_sequency_time_set`` writes it, the DLL's machine code: 0x13A,
     bits 20..29), so both outputs play on one grid: the coarsest that holds every shape spacing and gap of both
     programs (:func:`program_grid` over both outputs' inputs)."""
 
@@ -213,7 +213,7 @@ def compile_awg(config: AwgConfig, shapes: Mapping[str, Shape] | Sequence[Shape]
             issues.append(f"{name} appears twice in the table")
         table[tone.index] = tone
         if not 0 <= tone.index < channels:
-            issues.append(f"{name}: the tone number must be 0..{channels - 1} in this tone mode")
+            issues.append(f"{name}: the tone number must be 0..{channels - 1}")
         if not 0 <= tone.frequency_hz <= INT32_MAX:
             issues.append(f"{name}: frequency must be 0..{INT32_MAX} Hz")
         if not 0 <= tone.idle <= AMPLITUDE_LIMIT:

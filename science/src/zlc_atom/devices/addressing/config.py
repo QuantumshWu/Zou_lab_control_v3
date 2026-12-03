@@ -37,17 +37,15 @@ SEGMENT_LIMIT = 4096
 #: Ticks one segment lasts at most.  The firmware keeps a segment's length in a 10-bit field and the played count
 #: (segments minus one) in a 12-bit one (addressing firmware 2.1.3's debug signal table: awg_block_i/seq_clk_len[9:0],
 #: awg0_seq_num[11:0]); the counter card's SDK writes the same value as a 10-bit "time_interval: 0-1023".  A larger
-#: segment length is cut by the hardware (and, written through awg_sequency_time_set, spills into the tone mode bits).
+#: segment length is cut by the hardware (and, written through awg_sequency_time_set, spills into the mode bits).
 SEGMENT_TICK_LIMIT = 1023
 #: The longest sequence the card plays: 4096 segments of 1023 ticks (~16.76 ms).
 LONGEST_SEQUENCE_NS = SEGMENT_LIMIT * SEGMENT_TICK_LIMIT * TICK_NS
 INT32_MIN, INT32_MAX = -(2 ** 31), 2 ** 31 - 1
 
-#: The tone modes ``setParams`` selects: value -> (its ssb_mode code, tones per output, label).
-TONE_MODES: dict[str, tuple[int, int, str]] = {
-    "2x64": (0, 64, "2 x 64 tones"),
-    "1x128": (1, 128, "1 x 128 tones"),
-}
+#: Tones per output: the card's 2 x 64 mode, the one the vendor program's PC path uses (it never calls setParams,
+#: whose 1 x 128 mode v3 does not offer).
+CHANNELS = 64
 
 #: The two outputs and the panel connectors that belong to them (vendor manual §2).
 AWGS: tuple[dict[str, Any], ...] = (
@@ -213,12 +211,6 @@ def awg_index(awg: object) -> int:
     return value
 
 
-def tone_mode(mode: str) -> tuple[int, int, str]:
-    if mode not in TONE_MODES:
-        raise ValueError(f"tone mode must be one of {', '.join(TONE_MODES)}, not {mode!r}")
-    return TONE_MODES[mode]
-
-
 # ------------------------------------------------------------ program as data
 _GATE_KEYS = ("tones", "shape", "scale", "phase", "gap_ns", "with_previous")
 
@@ -377,7 +369,7 @@ def config_from_json(document: object) -> CardConfig:
     return CardConfig((awgs[0], awgs[1]), tuple(shapes))
 
 
-__all__ = ["AMPLITUDE_LIMIT", "AWGS", "AwgConfig", "BOTH_TRIGGER_INPUT", "LONGEST_SEQUENCE_NS", "SEGMENT_TICK_LIMIT", "CardConfig", "CsvLayout", "DEFAULT_LAYOUT", "Gate",
-           "INT32_MAX", "INT32_MIN", "Repeat", "SEGMENT_LIMIT", "Shape", "TICK_NS", "TONE_MODES", "Tone", "awg_index",
+__all__ = ["AMPLITUDE_LIMIT", "AWGS", "AwgConfig", "BOTH_TRIGGER_INPUT", "CHANNELS", "LONGEST_SEQUENCE_NS", "SEGMENT_TICK_LIMIT", "CardConfig", "CsvLayout", "DEFAULT_LAYOUT", "Gate",
+           "INT32_MAX", "INT32_MIN", "Repeat", "SEGMENT_LIMIT", "Shape", "TICK_NS", "Tone", "awg_index",
            "config_from_json", "config_json", "digest", "fraction", "gate_json", "integer", "program_from_json", "program_json",
-           "shape_from_samples", "tone_mode", "trigger_words"]
+           "shape_from_samples", "trigger_words"]

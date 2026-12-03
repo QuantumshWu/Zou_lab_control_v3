@@ -4,32 +4,27 @@ The real card and the virtual one are this class over different backends
 (:class:`~.backend.PxieBackend`); the editor's commands, the device's open and its
 safe state are written once, here and in :mod:`.editor`.
 
-What the card is told, and on what evidence (the vendor's DLL description and manual;
-where they are silent, the vendor's own C# program for this firmware, read by
-reflection only: docs/devices/BIAOZHANG_ADDRESSING.md lists each finding):
+What the card is told, and on what evidence: the vendor's own C# program for this firmware (its
+2.1.5 IL, read by reflection only), call for call, since the card plays as it should after that
+program's calls; the DLL description and manual where the program is silent
+(docs/devices/BIAOZHANG_ADDRESSING.md lists each finding):
 
-* open: ``Card_Find`` (the configured id must be among the cards found; no other is
-  opened), ``Card_Close`` then ``Card_Open`` (a handle an earlier open left is released
-  first: the DLL has no query for it; the vendor program does the same), ``PC_Reset`` (#8),
-  the clock (``ClockCard_REFCLK_Freq``, ``ClockCard_REFCLK_Mode``, #9, #10), ``Clock_Sync_End``
-  (#11) -- manual §3.2's procedure for changing the reference clock, which is also right for
-  setting it the first time, so every open follows it (SPEC §7.7) -- and ``setParams`` (#21:
-  the tone mode);
-* write: both outputs ``ra_stop`` and ``awg_rst`` (#24, #25: leave a sequence under way;
-  the loaded tables are kept, manual §3.3), then the card's one segment length with
-  ``setParams(card, tone mode, 0, ticks)`` -- the DLL's machine code writes setParams'
-  ``a_shift`` and ``awg_sequency_time_set``'s value to the same card-wide register (0x13A,
-  bits 20..29), but awg_sequency_time_set clears the tone mode with it, so setParams writes
-  the three at once and awg_sequency_time_set is not called; then, per output (manual §1
-  "运行过程": tones set, tones generated, sequence set, sequence played on trigger):
-  ``ssb_param_set`` for every tone
-  of the mode (#12; a tone the table does not hold: 0 Hz, amplitude 0), ``ssb_param_init``
-  and ``ssb_run`` (#14, #15), ``ra_param_set`` for every tone (#13: ra_en is whether the
-  tone has a sequence, group_count its segments), then, when a sequence is loaded,
-  ``awg_sequency_num_set`` (#26; per output: 0x12C's low and high halves).  The output then
-  waits for its trigger input (manual §2: AWG0 DIO7, AWG1 DIO8, both DIO6).
-  ``ra_param_init`` (#16) is not called: the manual's run steps do not name it and the
-  vendor program never calls it;
+* open: ``Card_Find`` (the configured id must be among the cards found; no other is opened),
+  ``Card_Close``, 100 ms, ``Card_Open`` (the vendor program's open), then the reference clock as
+  its clock buttons set it: ``ClockCard_REFCLK_Freq``, 1 ms, ``ClockCard_REFCLK_Mode``, and
+  ``Clock_Sync_End``.  No ``PC_Reset`` and no ``setParams``: the vendor program calls neither when
+  it opens or programs a card in the PC;
+* write, per output, in the vendor program's button order: ``ssb_param_set`` for every tone (#12;
+  a tone the table does not hold: 0 Hz, idle 0), ``ssb_param_init`` and ``ssb_run`` (#14, #15,
+  "子波运行"), ``ra_param_set`` for every tone (#13: ra_en is whether the tone has a sequence,
+  group_count its segments), and, when a sequence is loaded, ``awg_sequency_num_set`` (#26: the
+  segments minus one, per output in 0x12C's halves).  Then the card's one segment length,
+  ``awg_sequency_time_set`` once (#27: the DLL's machine code writes it to the card-wide 0x13A,
+  whatever the output; at most 1023 ticks).  Nothing is stopped or reset first: the vendor program
+  does not.  The output then waits for its trigger (AWG0 DIO7, AWG1 DIO8, both DIO6), or Trigger
+  once (``ra_run``); once started it repeats its sequence until
+  All off (measured with the vendor program).  ``ra_param_init`` (#16) is never called, as by the
+  vendor program;
 * all off: per output ``ra_stop``, ``awg_rst``, every tone's sequence cleared and its
   amplitude 0, ``ssb_param_init`` and ``ssb_run``.
 """
@@ -44,7 +39,7 @@ from typing import Any, Callable
 
 from .backend import AddressingCardError, PxieBackend, card_bus, card_id_text, checked
 from .compile import CompiledAwg, compile_card
-from .config import AWGS, CardConfig, tone_mode
+from .config import AWGS, CHANNELS, CardConfig
 from .store import ConfigStore
 
 _LOG = logging.getLogger("zlc_atom.devices.addressing")
@@ -61,15 +56,11 @@ ADDRESSING_OUTPUT = "addressing"
 CLOCK_MODES = {"internal": 0, "external": 1}
 #: ``ClockCard_REFCLK_Freq``'s values in MHz (#10): internal is 125 MHz only.
 CLOCK_MHZ = (125, 10)
-#: ``setParams``'s gain/switch mode: gain (the vendor manual calls it inert on this card).  Its last argument is
-#: the card's segment length in ticks (the register awg_sequency_time_set also writes): 0 at open, where only the tone
-#: mode is set -- the saved configuration written right after (or the next Write) sets the length with its sequences.
-AMP_MODE_GAIN = 0
 
 #: What only the hardware can say: shown in the editor and the device's documentation until confirmed.
 HARDWARE_CHECKS = (
-    "That a tone whose idle (ssb_param_set amp) is 0 plays its sequence at each segment's amplitude after the trigger: "
-    "the gain/switch mode setParams selects is said to be inert on the addressing card (vendor manual), so it is to confirm.",
+    "That a tone whose idle (ssb_param_set amp) is 0 plays its sequence at each segment's amplitude after the trigger "
+    "(the card's gain/switch mode is left as it is: neither v3 nor the vendor program sets it).",
     "How the card takes a segment's phase value: v3 sends each segment's change from the segment before "
     "(the vendor's words 'phase change', taken literally; compile.card_phase_changes), not the phase itself.",
     "That awg_sequency_num_set(N - 1) plays N segments: the DLL description calls its value the number of "
@@ -77,8 +68,6 @@ HARDWARE_CHECKS = (
     "What a trigger does while the output is playing (it repeats its sequence once started): restart from the first "
     "segment, or nothing.",
     "The full scale of the initial phase code (the lab's tables reach 14912; shown as a raw code).",
-    "Which output carries the tones in 1 x 128 mode (the vendor manual calls the tone mode inert in its own program).",
-    "That every open's PC_Reset -> reference clock -> Clock_Sync_End (the manual's procedure for changing the clock, used for the first setting too) leaves the front panel light green after its yellow blink, and whether PC_Reset needs a wait before the clock is set (v3 waits for nothing).",
     "That All off (sequences stopped and cleared, every amplitude 0) leaves both outputs silent.",
 )
 
@@ -93,15 +82,16 @@ class AddressingCard:
     model = "Biaozhang PXIED01GXZ neutral-atom addressing card"
 
     def __init__(self, backend: PxieBackend, *, card_id: int, location: str = "", clock_mode: str = "internal",
-                 clock_mhz: int = 125, tone_mode_name: str = "2x64", identity: str = "", model: str = "",
+                 clock_mhz: int = 125, identity: str = "", model: str = "",
                  store: "ConfigStore | None" = None, wait: Callable[[float], None] = _wait) -> None:
         if clock_mode not in CLOCK_MODES:
             raise ValueError(f"reference clock must be internal or external, not {clock_mode!r}")
         if clock_mhz not in CLOCK_MHZ or (clock_mode == "internal" and clock_mhz != 125):
             raise ValueError("the internal reference clock is 125 MHz; an external one is 10 or 125 MHz")
-        self.ssb_mode, self.channels, _label = tone_mode(tone_mode_name)
+        #: Tones per output: 64 (2 x 64, the mode the vendor program's PC path always uses: it never calls setParams).
+        self.channels = CHANNELS
         self.backend, self.card_id = backend, int(card_id)
-        self.clock_mode, self.clock_mhz, self.tone_mode = clock_mode, int(clock_mhz), tone_mode_name
+        self.clock_mode, self.clock_mhz = clock_mode, int(clock_mhz)
         #: The card's PCI location path: which card this is.  ``card_id`` is only this open's fact (its bus now).
         self.location = location
         self.identity = identity or f"addressing:{location or card_id_text(card_id)}"
@@ -168,7 +158,7 @@ class AddressingCard:
         return tuple(int(card) for card in ids)
 
     def open(self) -> None:
-        """Find, open, clock and mode the card, then write its saved configuration back (none: all off)."""
+        """Find, open and clock the card as the vendor program does, then write its saved configuration back (none: all off)."""
 
         with self._lock:
             found = self.found_cards()
@@ -184,19 +174,18 @@ class AddressingCard:
             self._call("Card_Open")
             self.opened = True
             try:
-                self._call("PC_Reset")
+                # The vendor program's clock buttons: frequency, 1 ms, mode; then "时钟同步完成".
                 self._call("ClockCard_REFCLK_Freq", self.clock_mhz)
                 self._wait(0.001)
                 self._call("ClockCard_REFCLK_Mode", CLOCK_MODES[self.clock_mode])
                 self._call("Clock_Sync_End")
-                self._call("setParams", self.ssb_mode, AMP_MODE_GAIN, 0)
                 self.read_temperature()
                 self._restore()
             except BaseException:
                 self.close()
                 raise
-            _LOG.info("OPENED card=%s bus=%d clock=%s/%d MHz tones=%s device=%s", self.card_text, self.bus,
-                      self.clock_mode, self.clock_mhz, self.tone_mode, self.identity)
+            _LOG.info("OPENED card=%s bus=%d clock=%s/%d MHz device=%s", self.card_text, self.bus,
+                      self.clock_mode, self.clock_mhz, self.identity)
 
     def _restore(self) -> None:
         """The saved configuration written to the card again; when there is none, or it cannot be, all off."""
@@ -252,13 +241,13 @@ class AddressingCard:
             self._require_open()
             self.on_card, self.armed, self.playing = None, [False, False], [False, False]
             self.safe = False
-            for number in (0, 1):
-                self._call("ra_stop", number)
-                self._call("awg_rst", number)
-            # One register for the card: the tone mode, gain mode and both outputs' segment length, written once.
-            self._call("setParams", self.ssb_mode, AMP_MODE_GAIN, max(awg.segment_ticks for awg in compiled))
             for awg in compiled:
                 self._program(awg)
+            ticks = max(awg.segment_ticks for awg in compiled)
+            if ticks:
+                # The card's one segment length (0x13A), both outputs': once, after the segment counts, as the vendor
+                # program's 序列设置 does; its output argument is not read by the DLL.
+                self._call("awg_sequency_time_set", 0, ticks)
             self.on_card = tuple(awg.card_digest() for awg in compiled)
             self.armed = [bool(awg.sequences) for awg in compiled]
             # Saved first, marked saved after (SPEC §7.6): a configuration the next open would not find is not the
@@ -306,6 +295,7 @@ class AddressingCard:
             self._call("ra_run", awg)
             self.playing[awg] = True
             _LOG.info("STARTED awg=%d card=%s device=%s", awg, self.card_text, self.identity)
+
 
     def all_off(self) -> None:
         """Both outputs silent: sequences stopped and cleared, every tone's amplitude 0.
@@ -399,7 +389,7 @@ class AddressingCard:
     def board(self) -> dict[str, Any]:
         return {"location": self.location, "card_id": self.card_text, "bus": self.bus, "opened": self.opened,
                 "clock_mode": self.clock_mode,
-                "clock_mhz": self.clock_mhz, "tone_mode": self.tone_mode, "temperature_c": self.temperature_c}
+                "clock_mhz": self.clock_mhz, "temperature_c": self.temperature_c}
 
     def device_info(self) -> dict[str, str]:
         return {"model": self.model, "location": self.location, "card": f"{self.card_text} (bus {self.bus}, this open)",

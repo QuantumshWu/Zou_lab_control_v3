@@ -1,7 +1,7 @@
 # 标彰中性原子寻址卡（PXIED01GXZ）
 
 杭州标彰「中性原子寻址设备」PXIED01GXZ，寻址固件 V2.1.x。一块卡两路输出 AWG0（DAC1）、AWG1（DAC2），
-每路最多 64 个频率分量（1×128 模式见“需在硬件上确认”），每个分量有自己的逐段幅度/相位序列，
+每路 64 个频率分量（2×64 模式，与厂家上位机相同；不提供 1×128），每个分量有自己的逐段幅度/相位序列，
 等外部硬件触发播放。v3 里一块卡是一个设备，在设备管理器里点 Control 打开专用窗口 `addressing-editor`。
 
 ## 1. v3 中的位置
@@ -51,8 +51,7 @@ v3 中：
 ## 4. 设备：Init、发现、打开
 
 Init 字段：`dll_path`（必填，寻址版 64 位 `pxie.dll`，即厂家 `mult_atom_ra_xz_v2_1_1_a\pxie.dll`）、`location`（卡的 PCI 位置路径，
-如 `PCIROOT(0)#PCI(1C04)#PCI(0000)#PCI(0800)#PCI(0000)`，由扫描给出，只取决于插在哪个槽；留空 = 唯一的空闲卡）、参考时钟 `clock_mode`（内部/外部）与 `clock_mhz`（内部只能 125；外部 10 或 125，前面板 CLK 接同频时钟）、
-分量模式 `tone_mode`（2×64 / 1×128）。
+如 `PCIROOT(0)#PCI(1C04)#PCI(0000)#PCI(0800)#PCI(0000)`，由扫描给出，只取决于插在哪个槽；留空 = 唯一的空闲卡）、参考时钟 `clock_mode`（内部/外部）与 `clock_mhz`（内部只能 125；外部 10 或 125，前面板 CLK 接同频时钟）。
 
 - 卡在哪里：Windows 自带的 PnP 信息（`Get-PnpDevice` / `Get-PnpDeviceProperty`，只读，限时 20 s）：硬件号 `PCI\VEN_10EE&DEV_8025`
   的每块卡的位置路径（`DEVPKEY_Device_LocationPaths` 中以 `PCIROOT(` 开头的那条）、总线（`DEVPKEY_Device_BusNumber`）、
@@ -64,8 +63,9 @@ Init 字段：`dll_path`（必填，寻址版 64 位 `pxie.dll`，即厂家 `mul
 - Init 时位置留空：恰好一块空闲且有位置的卡就写入它的位置；一块没有则附带驱动诊断；多块则列出，请扫描后添加接波导的那块。
 - 打开顺序：按位置在 Windows 当前报告的卡中找到它 → 由它现在的总线/设备/功能得到本次的卡号 → `Card_Find`（该卡号必须在列）→
   `Card_Close` → 100 ms →
-  `Card_Open` → `PC_Reset` → `ClockCard_REFCLK_Freq` → `ClockCard_REFCLK_Mode` → `Clock_Sync_End` → `setParams(卡, 分量模式, 0, 0)` →
-  读温度 → 写回保存的配置（没有则全部关断）。位置找不到时打开失败，列出 Windows 现在报告的每块卡的总线和位置，**绝不去开别的卡**。
+  `Card_Open`（与厂家上位机的打开相同）→ `ClockCard_REFCLK_Freq` → 1 ms → `ClockCard_REFCLK_Mode` → `Clock_Sync_End`（上位机时钟按钮与“时钟同步完成”的顺序）→
+  读温度 → 写回保存的配置（没有则全部关断）。**不调用 `PC_Reset`，不调用 `setParams`**：厂家上位机打开、编程 PC 端的卡时都不调用它们。
+  分量模式只用 2×64（上位机 PC 端从不调用 `setParams`，卡停在 2×64）；Init 里不再有 1×128 选项。位置找不到时打开失败，列出 Windows 现在报告的每块卡的总线和位置，**绝不去开别的卡**。
   任何一步失败：关卡，错误信息带驱动诊断与 tips。Board 面板与 device_info 显示位置，以及本次打开时的卡号与总线号。
 - 从旧版本（按卡号 `card_id` 建的设备行）升级：旧行不再能打开。删除旧行，重新硬件扫描，添加接波导的那块卡；旧的保存配置按旧行名存放，
   新行按位置命名，需重新导入表格并「Write to card」一次。
@@ -93,31 +93,31 @@ C# 上位机 `auto_rearrange.exe` 1.3.0.0（寻址版同目录）的 `DllImport`
 | `ssb_param_set(card, awg, ch, freq, amp, init_phase)` | 寻址版 6 参（重排版 7 参） | 文档 #12；DllImport |
 | `ra_param_set(card, awg, ch, ra_en, group_count, int[] sequency_id, int[] amplitude, int[] delta_phase)` | 8 参；第 5 参文档名 group_count、上位机名 length_flag，传的是该行“组数”；上位机按 4096 长分配数组，v3 同样 | 文档 #13；DllImport；`awg0_ra_set_Click`、`ProcessCsv` IL |
 | `awg_sequency_num_set(card, awg, n)` | **上位机传 “段数 − 1”**（IL：`ldloc; ldc.i4.1; sub`），文档只说“需要执行序列段数”。v3 传 N−1，列入待确认 | 文档 #26；`awg0_sequency_set_Click` IL |
-| `awg_sequency_time_set(card, awg, t)` | 单位 ×4 ns；**不看 awg**：写的是整卡唯一的寄存器 0x13A（bit 20..29），同时把 0x13A 其余位（分量模式、增益模式）清零。**v3 不调用它**，段时长由 `setParams` 一次写全（见下方寄存器表） | 文档 #27、说明书 §3.3；IL；2.1.5 pxie.dll 机器码 |
+| `awg_sequency_time_set(card, awg, t)` | 单位 ×4 ns；**不看 awg**：写的是整卡唯一的寄存器 0x13A（bit 20..29），同时把 0x13A 其余位（分量模式、增益模式）清零（与上位机相同，卡停在 2×64、增益模式 0）。v3 每次写卡只调用一次（两路共用），t 为 1..1023，驱动拒绝其它值 | 文档 #27、说明书 §3.3；IL；2.1.5 pxie.dll 机器码 |
 | `ra_param_init` | 上位机从不调用；说明书运行步骤也不含它；v3 不调用 | 文档 #16；IL 全量扫描 |
 | 返回值 | 0 成功；-1 板卡打开失败；-2 初始化板卡失败；-3 数据写入失败；-4 card_id 不存在（上位机 `getErrorMsg` 同样四条）。v3 报错格式：`<函数> returned <码>: <英文> (<厂家原文>)` | 文档“函数返回值说明”；IL |
 | `awg_sequency_num_set`、`awg_sequency_time_set` 的返回值 | **不是状态码**：上位机调用后直接丢弃（IL 紧跟 `pop`，其它函数的返回值都存下并判断）；实验室的卡对 `awg_sequency_num_set(500)` 返回了 500。v3 只把这两个函数的负返回值当失败（`backend.SETTING_ANSWERS`），2026-11-30 实机报错后修正 | `awg0_sequency_set_Click`、`awg1_sequency_num_set_Click` IL；实机 |
 
-v3 写卡顺序：两路各 `ra_stop`、`awg_rst`（文档 #24、#25；说明书：退出重排、功能重置，不清 bram）→
-`setParams(卡, 分量模式, 0, 格子 tick)` 一次写全整卡的分量模式、增益模式与两路共用的段时长 → 每路：模式内每个分量 `ssb_param_set`
-（表中没有的分量 0 Hz、idle 0）→ `ssb_param_init`、`ssb_run`（#14、#15，“子波运行”）→ 每个分量 `ra_param_set`
-（`ra_en` = 该分量编译后是否有序列）→ 有序列时 `awg_sequency_num_set(N−1)`。打开时 `setParams(卡, 分量模式, 0, 0)` 只定分量模式，
-段时长随紧接着写回的保存配置（或下一次 Write）一起写入。之后等待触发：
-AWG0 = DIO7，AWG1 = DIO8，两路同时 = DIO6；DO0/DO1 为序列开始标志输出（说明书 §2）。Trigger once = `ra_run`（一个起始脉冲）。
+v3 写卡顺序与厂家上位机 2.1.5 的按钮顺序逐项一致（之前不加的都不加：**写参数前不 `ra_stop`、不 `awg_rst`，不 `setParams`，不 `PC_Reset`**）：
+每路（先 AWG0 再 AWG1）：64 个分量各 `ssb_param_set`（#12；表中没有的分量 0 Hz、idle 0）→ `ssb_param_init`、`ssb_run`（#14、#15，“子波运行”）→
+64 个分量各 `ra_param_set`（#13；`ra_en` = 该分量编译后是否有序列）→ 有序列时 `awg_sequency_num_set(N−1)`（#26）；
+两路写完后，有序列时 `awg_sequency_time_set(卡, 0, 格子 tick)` **一次**（#27，整卡共用的段时长）。之后等待触发：
+AWG0 = DIO7，AWG1 = DIO8，两路同时 = DIO6；DO0/DO1 为序列开始标志输出（说明书 §2）。
+窗口：Trigger once = 所选一路 `ra_run`（上位机“开始波形变化”）。
 
 **启动后循环播放直到 All off（实测，以实测为准）**：厂家上位机的“开始波形变化”只调用一次 `ra_run`（IL 里没有定时器或循环），用户实测上位机启动后波形一直重复，直到“退出重排”（`ra_stop`）。所以重复是卡本身的行为：一次启动（Trigger once 或外部触发）之后，该路循环播放它的序列，直到 All off。说明书 §1 的“序列播放完成后保持序列最后的参数的波形”与实测不符，以实测为准。每条序列末尾那段全零（见 §6）就是两遍之间的间隔。窗口里启动后该路显示 “playing (repeats until All off)”；外部触发软件看不到，所以“armed”的文字写明“then repeats until All off”。
 全部关断 = 每路 `ra_stop`、`awg_rst`、每个分量序列清空（`ra_en=0`、0 段）且幅度 0、`ssb_param_init`、`ssb_run`。
-`setParams` 的增益/开关模式取 0（增益）：说明书称其在厂家上位机中为无效参数；它的第 4 个参数（文档称“变频时间间隔”）在寻址卡上就是段时长。
+增益/开关模式与分量模式 v3 都不设：`awg_sequency_time_set` 每次把它们清零，与上位机一样（说明书称它们在厂家上位机中为无效参数）。
 
 ### 5.1 控制寄存器（2.1.5 pxie.dll 导出函数的机器码读出；只记事实）
 
 | 寄存器 | 写入方 | 内容 |
 |---|---|---|
 | 0x12F（AWG0）/ 0x135（AWG1） | 各控制函数 | 每个函数是一个脉冲：写 0 → 写该位 → 写 0。`ra_run`=0x1，`ra_stop`=0x2，`ssb_run`=0x4，`ra_param_init`=0x8，`ssb_param_init`=0x10，`awg_rst`=0x80；`ra_runDouble`=0x20、`dac_sync_ssb_run`=0x40 只在 0x12F |
-| 0x13A（整卡一个） | `setParams`；`awg_sequency_time_set` | `setParams` 写 `(ssb_mode<<30) + (amp_mode<<17) + (a_shift<<20)`；`awg_sequency_time_set(card, awg, t)` 不看 awg，先写 0 再写 `t<<20`。所以段时长是整卡一个、两路共用；`awg_sequency_time_set` 会把分量模式清零（1×128 会被切回 2×64）；t ≥ 1024 会溢出到 bit 30（分量模式）。计数卡 ARM 源码的 `freq_conversion(time_interval)` 写的是同一字段（bit 20..29，`time_interval: 0-1023`） |
+| 0x13A（整卡一个） | `setParams`；`awg_sequency_time_set` | `setParams` 写 `(ssb_mode<<30) + (amp_mode<<17) + (a_shift<<20)`；`awg_sequency_time_set(card, awg, t)` 不看 awg，先写 0 再写 `t<<20`。所以段时长是整卡一个、两路共用；`awg_sequency_time_set` 会把分量模式、增益模式清零（上位机也如此，卡停在 2×64）；t ≥ 1024 会溢出到 bit 30（分量模式）。计数卡 ARM 源码的 `freq_conversion(time_interval)` 写的是同一字段（bit 20..29，`time_interval: 0-1023`） |
 | 0x12C | `awg_sequency_num_set` | 低 16 位 AWG0、高 16 位 AWG1 的播放段数（减 1） |
 
-因此 v3：两路用同一个格子（编译时取两路所有采样间隔与非零间隔的最大公约数，再取不超过 1023 tick 的最大约数），用 `setParams` 一次写入，不调用 `awg_sequency_time_set`。
+因此 v3：两路用同一个格子（编译时取两路所有采样间隔与非零间隔的最大公约数，再取不超过 1023 tick 的最大约数），每次写卡用 `awg_sequency_time_set` 写一次（与上位机相同的调用），不调用 `setParams`。
 
 ## 6. 配置模型、编译、厂家 CSV
 
@@ -157,11 +157,9 @@ phase 偏移、与上一组结束的间隔 gap_ns 或与上一行同时开始；
 
 1. 播放中（启动后循环播放时）再来一次触发（DIO 或 Trigger once）会怎样：从头重新开始，还是被忽略。
    已知（实测）：`ra_run` 立即启动，之后循环播放直到 All off（原先“播完是否需要重新装载”“ra_run 是立即播放还是等待触发”两条由此关闭）。
-2. 由 `setParams` 写入的段时长（寄存器 0x13A bit 20..29）对两路都生效（机器码如此，未在示波器上看过）。
+2. 由 `awg_sequency_time_set` 写入的段时长（寄存器 0x13A bit 20..29）对两路都生效（机器码如此，未在示波器上看过）。
 3. `awg_sequency_num_set(N−1)` 是否播放 N 段（文档说“段数”，上位机传 N−1）。
 4. 逐段相位值是“与上一段之差”还是“相位本身”（v3 按差值写。反面证据：`hardware_config.csv` 第 5 通道每一段的相位都等于它的初始相位 5396，更像绝对相位）。
 5. 初始相位码值的满量程（实验室表最大 14912）。
-6. 1×128 模式下 128 个分量在哪一路输出（说明书称分量模式在厂家上位机中为无效参数）。
-7. 每次打开都按说明书 §3.2 切换参考时钟的流程做 `PC_Reset` → 设参考时钟 → `Clock_Sync_End`（首次设置也成立）：确认重置后前面板指示灯由黄闪转绿，以及 `PC_Reset` 之后是否需要等待再设时钟（v3 不等待）。
-8. 全部关断（序列停止并清空、所有幅度 0、重新 `ssb_run`）后两路输出确实无信号。
-9. 诊断里 “ADLINK SMBus Controller” 的确切设备名（v3 按名称同时含 ADLINK 与 SMBus 匹配）。
+6. 全部关断（序列停止并清空、所有幅度 0、重新 `ssb_run`）后两路输出确实无信号。
+7. 诊断里 “ADLINK SMBus Controller” 的确切设备名（v3 按名称同时含 ADLINK 与 SMBus 匹配）。

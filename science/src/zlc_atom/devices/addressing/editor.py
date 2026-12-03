@@ -232,7 +232,7 @@ class AddressingEditor:
 
     def _check_index(self, index: int) -> int:
         if not 0 <= index < self.card.channels:
-            raise ValueError(f"tone number must be 0..{self.card.channels - 1} in this tone mode, not {index}")
+            raise ValueError(f"tone number must be 0..{self.card.channels - 1}, not {index}")
         return index
 
     def set_tones(self, awg: int, tones: list[dict[str, Any]] | None) -> None:
@@ -539,8 +539,8 @@ EDITOR_COMMANDS = (
     Command("editor_write", "Compile the draft and write it to the card (both outputs), each then waiting for its trigger; "
             "on success it is the saved configuration. Refused with every reason when it does not compile.",
             _card_command("write"), drives=True),
-    Command("editor_trigger_once", "Start one output's loaded sequence once from software (ra_run), for a test without "
-            "the trigger line.", _awg_command("trigger_once"), (_AWG,), drives=True),
+    Command("editor_trigger_once", "Start one output's loaded sequence from software (ra_run), as its own trigger input "
+            "would; it repeats until All off.", _awg_command("trigger_once"), (_AWG,), drives=True),
     Command("editor_safe", "All off: both outputs' sequences stopped and cleared and every amplitude 0; Write to card "
             "restores.", _card_command("safe"), drives=True),
     Command("editor_revert", "Return the draft to the saved configuration.", _card_command("revert")),

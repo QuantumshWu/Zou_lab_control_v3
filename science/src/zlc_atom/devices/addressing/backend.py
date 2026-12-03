@@ -37,7 +37,7 @@ class AddressingCardError(RuntimeError):
 #: where every other call's answer is stored and tested), and the lab's card answered
 #: ``awg_sequency_num_set(N - 1 = 500)`` with 500.  Only a negative answer -- the
 #: description's failure codes -- is a failure of these two.
-SETTING_ANSWERS = frozenset({"awg_sequency_num_set"})
+SETTING_ANSWERS = frozenset({"awg_sequency_num_set", "awg_sequency_time_set"})
 
 
 def checked(function: str, code: int) -> None:
@@ -61,15 +61,11 @@ class PxieBackend(Protocol):
 
     def Card_ReadTemp(self, card_id: int) -> tuple[int, float]: ...
 
-    def PC_Reset(self, card_id: int) -> int: ...
-
     def ClockCard_REFCLK_Mode(self, card_id: int, mode: int) -> int: ...
 
     def ClockCard_REFCLK_Freq(self, card_id: int, freq: int) -> int: ...
 
     def Clock_Sync_End(self, card_id: int) -> int: ...
-
-    def setParams(self, card_id: int, ssb_mode: int, amp_mode: int, a_shift: int) -> int: ...
 
     def ssb_param_set(self, card_id: int, awg_id: int, ch_id: int, freq: int, amp: int, init_phase: int) -> int: ...
 
@@ -88,6 +84,9 @@ class PxieBackend(Protocol):
     def awg_rst(self, card_id: int, awg_id: int) -> int: ...
 
     def awg_sequency_num_set(self, card_id: int, awg_id: int, sequency_num: int) -> int: ...
+
+    def awg_sequency_time_set(self, card_id: int, awg_id: int, sequency_time: int) -> int:
+        """The card's one segment length in ticks: the DLL writes it to the card-wide 0x13A whatever ``awg_id`` is."""
 
 
 
