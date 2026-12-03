@@ -29,7 +29,9 @@ export class TableView<R> {
   private rows = new Map<string, TableRow<R>>();
   private order: string[] = [];
   private picked: string | null = null;
-  private editing: { key: string; column: string; input: HTMLInputElement } | null = null;
+  /** The cell typed into, and how it ends (called, not left to a blur: an editor that never had the focus -- a
+   * window in the background -- fires none, and was left standing in its cell). */
+  private editing: { key: string; column: string; input: HTMLInputElement; finish: (keep: boolean, next: string | null) => void } | null = null;
   private live = true;
   chosen: (key: string) => void = () => {};
   /** A row's data attributes (`data-*`), for what finds the row by them (a page's delegated clicks, its focus). */
@@ -40,7 +42,9 @@ export class TableView<R> {
 
   constructor(private columns: TableColumn<R>[], private keyOf: (row: R) => string, private classes: (row: R) => Record<string, boolean> = () => ({})) {
     this.root.tabIndex = 0;
-    this.root.classList.toggle("controls", columns.some(column => column.control));
+    // A table that holds controls or is typed into: every row a control high and an edge above and below it, so a
+    // cell's editor -- fluent's own LineEdit -- stands in the row as it stands anywhere else.
+    this.root.classList.toggle("controls", columns.some(column => column.control || column.commit));
     this.root.append(this.head);
     this.root.addEventListener("keydown", event => this.key(event));
     // Measured in the table's own font, once it is laid out (and again if the window's scale changes it).
@@ -79,7 +83,7 @@ export class TableView<R> {
   set disabled(disabled: boolean) {
     this.live = !disabled;
     this.root.classList.toggle("disabled", disabled);
-    if (disabled) this.editing?.input.blur();
+    if (disabled) this.editing?.finish(true, null);
   }
 
   get current(): string | null { return this.picked; }
@@ -147,11 +151,12 @@ export class TableView<R> {
 
   private typed(column: TableColumn<R>, row: R): boolean { return Boolean(column.commit && column.text && !column.control && (column.editable?.(row) ?? true)); }
 
-  /** One cell typed into, over the cell's whole box. */
+  /** One cell typed into: fluent's LineEdit (the plain `input`, its height, padding and cap-lift untouched) in the
+   * cell, the cell's padding (`.editing`) giving way so the typed text stands where the shown text stood. */
   private edit(key: string, name: string, typed: string | null): void {
     const entry = this.rows.get(key), column = this.columns.find(item => item.key === name), cell = entry?.cells.get(name);
     if (!entry || !column || !cell || !this.live || !this.typed(column, entry.row)) return;
-    this.editing?.input.blur();
+    this.editing?.finish(true, null);
     if (this.picked !== key) { this.pick(key); this.chosen(key); }
     const draft = (row: R): string => column.draft?.(row) ?? column.text!(row);
     const input = element("input");
@@ -159,18 +164,22 @@ export class TableView<R> {
     input.spellcheck = false;
     input.value = typed ?? draft(entry.row);
     cell.replaceChildren(input);
-    this.editing = { key, column: name, input };
+    cell.classList.add("editing");
     let done = false;
     const finish = (keep: boolean, next: string | null): void => {
       if (done) return;
       done = true;
       this.editing = null;
+      // The table keeps the keyboard when its editor had it (Enter, Escape, Tab, a click away inside the window).
+      const focused = document.activeElement === input;
       const text = input.value.trim(), row = this.rows.get(key)?.row ?? entry.row;
+      cell.classList.remove("editing");
       cell.textContent = column.text!(row);
       if (keep && text !== draft(row)) column.commit!(row, text);
-      this.root.focus({ preventScroll: true });
+      if (focused) this.root.focus({ preventScroll: true });
       if (next) setTimeout(() => this.edit(key, next, null));
     };
+    this.editing = { key, column: name, input, finish };
     input.addEventListener("keydown", event => {
       event.stopPropagation();
       if (event.key === "Enter") { event.preventDefault(); finish(true, null); }

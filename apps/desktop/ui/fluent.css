@@ -744,11 +744,15 @@ dialog.dialog::backdrop { background: transparent; }
 .table-cell.left { justify-content: flex-start; }
 .table-cell.control { padding-top: var(--edge); padding-bottom: var(--edge); }
 .table-cell.control > select, .table-cell.control > .check-combo { flex: 1; min-width: 0; }
-/* A table holding controls: every row a control high and an edge above and below it, whatever a row holds. */
+/* A table holding controls or typed into: every row a control high and an edge above and below it, whatever a row
+ * holds.  (A row of --table-row-h is less than a control: an editor squeezed into it was a LineEdit of its own.) */
 .table-view.controls .table-row:not(.head) { height: calc(var(--control) + 2 * var(--edge)); }
-/* A cell typed into: its editor fills the cell's box, never wider than its column, never taller than its row. */
-.table-cell > input { flex: 1; width: 0; min-width: 0; height: calc(var(--table-row-h) - 2 * var(--edge)); padding-top: 0; text-align: right; }
-.table-cell.left > input { text-align: left; }
+/* A cell typed into holds fluent's LineEdit as it is anywhere (the plain input rule: a control high, its text at
+ * --field-text-inset, its capitals on its middle); the cell gives up its vertical padding and keeps only what
+ * puts the typed text where the shown text stood: --table-cell-pad less the field's own inset. */
+.table-cell.editing { padding: 0 max(0px, calc(var(--table-cell-pad) - var(--field-text-inset))); }
+.table-cell.editing > input { flex: 1; width: 0; text-align: right; }
+.table-cell.editing.left > input { text-align: left; }
 .table-view.disabled { color: var(--disabled-ink); pointer-events: none; }
 
 /* ---------- a reading in a fixed slot ------------------------------------ */

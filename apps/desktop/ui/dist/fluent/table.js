@@ -18,6 +18,8 @@ export class TableView {
     rows = new Map();
     order = [];
     picked = null;
+    /** The cell typed into, and how it ends (called, not left to a blur: an editor that never had the focus -- a
+     * window in the background -- fires none, and was left standing in its cell). */
     editing = null;
     live = true;
     chosen = () => { };
@@ -30,7 +32,9 @@ export class TableView {
         this.keyOf = keyOf;
         this.classes = classes;
         this.root.tabIndex = 0;
-        this.root.classList.toggle("controls", columns.some(column => column.control));
+        // A table that holds controls or is typed into: every row a control high and an edge above and below it, so a
+        // cell's editor -- fluent's own LineEdit -- stands in the row as it stands anywhere else.
+        this.root.classList.toggle("controls", columns.some(column => column.control || column.commit));
         this.root.append(this.head);
         this.root.addEventListener("keydown", event => this.key(event));
         // Measured in the table's own font, once it is laid out (and again if the window's scale changes it).
@@ -74,7 +78,7 @@ export class TableView {
         this.live = !disabled;
         this.root.classList.toggle("disabled", disabled);
         if (disabled)
-            this.editing?.input.blur();
+            this.editing?.finish(true, null);
     }
     get current() { return this.picked; }
     setRows(rows, picked) {
@@ -159,12 +163,13 @@ export class TableView {
         }
     }
     typed(column, row) { return Boolean(column.commit && column.text && !column.control && (column.editable?.(row) ?? true)); }
-    /** One cell typed into, over the cell's whole box. */
+    /** One cell typed into: fluent's LineEdit (the plain `input`, its height, padding and cap-lift untouched) in the
+     * cell, the cell's padding (`.editing`) giving way so the typed text stands where the shown text stood. */
     edit(key, name, typed) {
         const entry = this.rows.get(key), column = this.columns.find(item => item.key === name), cell = entry?.cells.get(name);
         if (!entry || !column || !cell || !this.live || !this.typed(column, entry.row))
             return;
-        this.editing?.input.blur();
+        this.editing?.finish(true, null);
         if (this.picked !== key) {
             this.pick(key);
             this.chosen(key);
@@ -175,21 +180,26 @@ export class TableView {
         input.spellcheck = false;
         input.value = typed ?? draft(entry.row);
         cell.replaceChildren(input);
-        this.editing = { key, column: name, input };
+        cell.classList.add("editing");
         let done = false;
         const finish = (keep, next) => {
             if (done)
                 return;
             done = true;
             this.editing = null;
+            // The table keeps the keyboard when its editor had it (Enter, Escape, Tab, a click away inside the window).
+            const focused = document.activeElement === input;
             const text = input.value.trim(), row = this.rows.get(key)?.row ?? entry.row;
+            cell.classList.remove("editing");
             cell.textContent = column.text(row);
             if (keep && text !== draft(row))
                 column.commit(row, text);
-            this.root.focus({ preventScroll: true });
+            if (focused)
+                this.root.focus({ preventScroll: true });
             if (next)
                 setTimeout(() => this.edit(key, next, null));
         };
+        this.editing = { key, column: name, input, finish };
         input.addEventListener("keydown", event => {
             event.stopPropagation();
             if (event.key === "Enter") {
