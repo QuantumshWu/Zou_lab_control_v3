@@ -4,18 +4,18 @@
 //! The step on G (one node a step): the reference's half flow to (r_h, κ_h) (`reference.rs`); the middle node at
 //! (r_h, κ_h, t_m); the path's momentum κ_p = κ_h + Δκ/2 predicted from the force on the start state at the middle node,
 //! its velocity v = (ħ/m)κ_p for the Doppler frame; the propagation B on [0, τ] by the known-frequency kernel
-//! (`limit_f.rs`; its closed form where no coupling slot is active, `limit_f_closed.rs`) in pieces split at the jumps,
+//! (`kernel.rs`; its closed form where no coupling slot is active, `closed.rs`) in pieces split at the jumps,
 //! with the photons (`photon.rs`) and the loss after each jump; the diffusion on the middle state (`noise.rs`) through
 //! the trajectory's Brownian increment (`brownian.rs`); the second half flow. A step depends on its own inputs alone, no
 //! state across steps (`01_principles.md` §3.8).
 
 use crate::brownian::Brownian;
 use crate::domain::{fastest_decay, resolved};
-use crate::limit_f::{Kernel, StepIn};
-use crate::limit_f_closed::Closed;
+use crate::kernel::{Kernel, StepIn};
+use crate::closed::Closed;
 use crate::noise::{diffusion, factor, spreading, through};
 use crate::pattern::Pattern;
-use crate::photon::{channels_at, emit, emit_fused, ChannelLayout};
+use crate::photon::{channels_at, emit, ChannelLayout};
 use crate::reference::Reference;
 use motion_atom::{Depths, Quadratic, GROUND};
 use motion_core::{Purpose, Stream, Vec3, Work, C64, COMPLEX, ELEMENTARY};
@@ -277,21 +277,13 @@ pub(crate) fn ground_populations(rows: &[f64]) -> [f64; GROUND] {
 }
 
 thread_local! {
-    /// The step's kernels on this thread: the whole step's and the piece before a jump's (`limit_f::Kernel`), and the
-    /// closed form for a step without couplings (`limit_f_closed::Closed`). Their buffers are reused step after step; no
+    /// The step's kernels on this thread: the whole step's and the piece before a jump's (`kernel::Kernel`), and the
+    /// closed form for a step without couplings (`closed::Closed`). Their buffers are reused step after step; no
     /// number carries from one step to the next.
-    static KERNELS: std::cell::RefCell<(Kernel, Kernel, Closed)> = std::cell::RefCell::new({
-        let mut a = Kernel::default();
-        a.taylor = 3;
-        a.magnus2 = true;
-        let mut b = Kernel::default();
-        b.taylor = 3;
-        b.magnus2 = true;
-        (a, b, Closed::default())
-    });
+    static KERNELS: std::cell::RefCell<(Kernel, Kernel, Closed)> = std::cell::RefCell::new((Kernel::default(), Kernel::default(), Closed::default()));
 }
 
-/// The kernel's tolerance for the step (`limit_f::StepIn::tol`).
+/// The kernel's tolerance for the step (`kernel::StepIn::tol`).
 const KERNEL_TOL: f64 = 1e-8;
 
 impl Step {
@@ -304,18 +296,18 @@ impl Step {
     pub(crate) fn attempt(&self, ctx: &Context, state: &mut State, brownian: &mut Brownian, stops: &[f64]) -> Result<Stepped, StepError> {
         settings();
         let saved = state.clone();
-        crate::limit_f::take_kernel_failure();
+        crate::kernel::take_kernel_failure();
         let r = self.attempt_kernel(ctx, state, brownian, stops);
-        if let Some(why) = crate::limit_f::take_kernel_failure() {
+        if let Some(why) = crate::kernel::take_kernel_failure() {
             *state = saved;
             return Err(StepError::Failed(why));
         }
         r
     }
 
-    /// The step by the known-frequency kernel (`limit_f.rs`): the reference's half flow, the middle node, the predicted
+    /// The step by the known-frequency kernel (`kernel.rs`): the reference's half flow, the middle node, the predicted
     /// path momentum and its Doppler frame; the propagation on [0, τ] in pieces split at the jumps -- the closed form
-    /// where no coupling slot is active (`limit_f_closed.rs`), else the kernel, the piece before a jump by its own nodes' partial
+    /// where no coupling slot is active (`closed.rs`), else the kernel, the piece before a jump by its own nodes' partial
     /// weights, the piece after it by the walk's own gaps (`Kernel::remainder`) where no reading lies after it; the
     /// photons; the diffusion in one pass over the channels at the middle state; the Brownian increment and the second
     /// half flow.
@@ -406,7 +398,7 @@ impl Step {
             let u0 = s_a / tau - 0.5;
             let gk: Vec<(&[C64], f64, C64)> = active.iter().map(|&k| (mid.generator(k), nu[k], phase(k, u0))).collect();
             let x_seg = x_a.clone();
-            let inp = StepIn { n, blocks: &ctx.blocks, g0: &g0, gk, grads: grads.clone(), tau: len, x0: &x_seg, tol, cap: None, kick_scale: None, harmonic: 0.0 };
+            let inp = StepIn { n, blocks: &ctx.blocks, g0: &g0, gk, grads: grads.clone(), tau: len, x0: &x_seg, tol };
             // Whether the whole piece's kernel still holds its own node store after a jump (the remainder reads it).
             let mut intact = false;
             let outcome = KERNELS.with(|kk| {
@@ -422,7 +414,6 @@ impl Step {
                     // No coupling in the step: the kernel's closed-form limit.
                     if s_a == 0.0 {
                         whole.reuse = false;
-                        whole.keep_rule = false;
                         whole.decomp_only = true;
                         whole.run(&inp);
                         whole.decomp_only = false;
@@ -463,7 +454,6 @@ impl Step {
                     return (jump, kick, law, x, reads, xm);
                 }
                 whole.reuse = s_a > 0.0;
-                whole.keep_rule = false;
                 whole.run(&inp);
                 let target = log_threshold - law_a;
                 let jump = whole.jump_time(&inp, target, 1e-12 * tau);
@@ -513,7 +503,6 @@ impl Step {
                             part.x_end.clone_from(&buf);
                         } else {
                             whole.reuse = true;
-                            whole.keep_rule = false;
                             whole.run(&inp2);
                             part.kick = whole.kick;
                             part.law = whole.law;
@@ -548,15 +537,9 @@ impl Step {
             };
             let u = (s_a + sj) / tau - 0.5;
             let ph: Vec<C64> = (0..slots).map(|k| phase(k, u)).collect();
-            // The photon from the gathered channels where they hold the jump, else from the channels at the jump, each
-            // on the jump's own stream (renewed after the jump).
-            let (photon, _) = match emit_fused(&ctx.channels, &mid, &ph, model.classes(), model.atom().lab_map(), &x_end, &mut stream.clone()) {
-                Some(r) => r.map_err(StepError::Failed)?,
-                None => {
-                    let (channels, _) = channels_at(&ctx.channels, &[&mid], &[1.0], &ph);
-                    emit(&channels, model.classes(), model.atom().lab_map(), &x_end, &mut stream).map_err(StepError::Failed)?
-                }
-            };
+            // The photon from the channels at the jump, on the jump's own stream (renewed after the jump).
+            let (channels, _) = channels_at(&ctx.channels, &[&mid], &[1.0], &ph);
+            let (photon, _) = emit(&channels, model.classes(), model.atom().lab_map(), &x_end, &mut stream).map_err(StepError::Failed)?;
             for a in 0..3 {
                 jump_kick[a] += photon.recoil[a] + photon.absorbed[a];
             }
@@ -667,8 +650,7 @@ fn node_at(model: &Model, r: &Vec3, kappa: &Vec3, t: f64, making: Making) -> Res
     model.node(*r, *kappa, t, making)
 }
 
-/// The settings of the kernel and of the parts it reads (`limit_f.rs`, `limit_f_closed.rs`, `photon.rs`,
-/// `brownian.rs`, motion-model's node), set once a process before the first step.
+/// The settings of motion-model's node for the step (its lean node), set once a process before the first step.
 fn settings() {
     static DONE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     DONE.get_or_init(|| {
@@ -682,27 +664,5 @@ fn settings() {
         lc::LEAN_M.store(3, Relaxed);
         lc::NODE_FAST.store(27, Relaxed);
         lc::DIRECT_FLAT.store(true, Relaxed);
-        crate::limit_f::GWALK.store(false, Relaxed);
-        crate::limit_f::GBOOK.store(true, Relaxed);
-        crate::limit_f::GAMP.store(false, Relaxed);
-        crate::limit_f::FAST_ABS.store(true, Relaxed);
-        crate::limit_f::FIX35.store(true, Relaxed);
-        crate::limit_f::FIXN.store(true, Relaxed);
-        crate::limit_f::EIGF.store(7, Relaxed);
-        crate::limit_f::CEXP2.store(true, Relaxed);
-        crate::limit_f::LEGC.store(true, Relaxed);
-        crate::limit_f::FILON_PARTIAL.store(false, Relaxed);
-        crate::limit_f::FFAST.store(false, Relaxed);
-        crate::limit_f::PFAST.store(false, Relaxed);
-        crate::limit_f::STORE2.store(false, Relaxed);
-        crate::photon::GATHER_FAST.store(true, Relaxed);
-        crate::photon::FUSED.store(true, Relaxed);
-        crate::limit_f::XAT0.store(true, Relaxed);
-        crate::limit_f_closed::QFAST.store(true, Relaxed);
-        crate::limit_f::WVEC.store(true, Relaxed);
-        crate::limit_f::WFUSE.store(true, Relaxed);
-        crate::limit_f::CEXP3.store(true, Relaxed);
-        crate::limit_f_closed::CVEC.store(true, Relaxed);
-        crate::brownian::SNAP.store(false, Relaxed);
     });
 }

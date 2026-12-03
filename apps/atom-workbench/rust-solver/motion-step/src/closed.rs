@@ -1,6 +1,6 @@
-//! LIMIT STUDY F round 26 (research only, never committed): the step kernel's limit with no coupling inside the
-//! step. With no beat slot carrying a number (or all of them booked), y is constant over the step, x(s) = V E(s) y,
-//! E = e^{-iΛs}, and everything the step reads is a closed form in y and N(s) = ‖x(s)‖²:
+//! The closed form of a step (or a piece of it) with no coupling inside it (FINAL_8state_pipeline §2.4; the
+//! derivation LIMIT_F_stepkernel.md, round 26). With no beat slot carrying a number (or all of them booked), y is
+//! constant over the step, x(s) = V E(s) y, E = e^{-iΛs}, and everything the step reads is a closed form in y and N(s) = ‖x(s)‖²:
 //! - the law ln N(s)/N(0) and x(s) exactly at any s (the jump search, the readings, the middle and the end);
 //! - the kick's pair sums Ŝ_ab = y_a ȳ_b ∫ e^{-iΔ_ab s} env_ab(s) ds, env_ab = e^{(Im λ_a + Im λ_b)s}/N(s), by the
 //!   envelope's Legendre projection on m Gauss nodes and each pair's exact moments ∫P_l e^{-iκt} = 2(-i)^l j_l(κ):
@@ -43,9 +43,7 @@ pub(crate) struct Closed {
     pub est: f64,
     pub m: usize,
     pub kick: [f64; 3],
-    pub fixed_m: usize,
     pub scale_now: f64,
-    pub no_fast: bool,
     pub m_req: usize,
     pub m_floor: usize,
     pub kap: [f64; MAXP],
@@ -60,9 +58,7 @@ pub(crate) struct Closed {
     pub b_oi: Vec<f64>,
     pub b_env: Vec<f64>,
     pub b_bl: Vec<f64>,
-    pub b_jl: Vec<f64>,
     pub b_terms: Vec<(f64, u16, u16, bool)>,
-    pub timing: bool,
 }
 
 impl Default for Closed {
@@ -88,9 +84,7 @@ impl Default for Closed {
             est: 0.0,
             m: 0,
             kick: [0.0; 3],
-            fixed_m: 0,
             scale_now: 0.0,
-            no_fast: false,
             m_req: 0,
             m_floor: 4,
             kap: [0.0; MAXP],
@@ -105,26 +99,9 @@ impl Default for Closed {
             b_oi: vec![0.0; MAXN * MAXM],
             b_env: vec![0.0; MAXP * MAXM],
             b_bl: vec![0.0; MAXP * MAXM],
-            b_jl: vec![0.0; MAXP * MAXM],
             b_terms: Vec::with_capacity(4096),
-            timing: false,
         }
     }
-}
-
-/// LIMIT F round 28: the closed kick's envelope weights without branches, B accumulated in registers four pairs at a
-/// time (the same order of operations), |z| by sqrt(re^2 + im^2) in the estimate's sums.
-pub(crate) static CVEC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-thread_local! {
-    /// [calls, Σm, retries, prepare ns, jump ns, kick ns, x ns, jump evaluations, m histogram 3..=37 at 8..=42;
-    /// 48.. ns of nodes+envelopes, B, moments, fast terms + kick; first-order terms carried, fast components]
-    pub(crate) static CSTAT: std::cell::Cell<[u64; 80]> = const { std::cell::Cell::new([0; 80]) };
-}
-#[inline(always)]
-pub(crate) fn cst(i: usize, v: u64) {
-    CSTAT.with(|c| unsafe {
-        (*c.as_ptr())[i] += v;
-    });
 }
 
 /// j_0 … j_{m-1}(x) (spherical Bessel functions of the first kind) given sin x, cos x; Miller's downward
@@ -215,9 +192,8 @@ fn contract(j: &[f64; MAXM], b: &[f64; MAXM], m: usize) -> C64 {
 impl Closed {
     /// The step's decomposition from the kernel (its lam, v, w, centred per block) and the step's forms
     /// F_i = V† ∂_iG V on the upper pairs (∂_iG V once per block column, then one dot per pair).
-    pub fn prepare(&mut self, k: &crate::limit_f::Kernel, inp: &crate::limit_f::StepIn) {
-        let t = std::time::Instant::now();
-        // LIMIT_S: no memory across steps (a step depends on its own inputs alone; the threads take steps in any order)
+    pub fn prepare(&mut self, k: &crate::kernel::Kernel, inp: &crate::kernel::StepIn) {
+        // no memory across steps (a step depends on its own inputs alone; the threads take steps in any order)
         self.m_floor = 0;
         let n = inp.n;
         self.n = n;
@@ -292,7 +268,6 @@ impl Closed {
             }
         }
         self.tol = inp.tol;
-        cst(3, t.elapsed().as_nanos() as u64);
     }
 
     /// y = W x0 for a piece starting at x0 (the kernel's frame at the piece's start).
@@ -316,7 +291,7 @@ impl Closed {
             er[a] = self.lam[a].im * s;
             ei[a] = -self.lam[a].re * s;
         }
-        crate::limit_f::cexp_batch2(&er[..n], &ei[..n], &mut or_[..n], &mut oi[..n]);
+        crate::kernel::cexp_batch(&er[..n], &ei[..n], &mut or_[..n], &mut oi[..n]);
         for a in 0..n {
             u[a] = self.y[a] * C64::new(or_[a], oi[a]);
         }
@@ -342,7 +317,6 @@ impl Closed {
     }
 
     pub fn x_at(&self, s: f64, out: &mut Vec<C64>) -> f64 {
-        let t = std::time::Instant::now();
         let n = self.n;
         let mut u = [C64::ZERO; MAXN];
         self.u_at(s, &mut u);
@@ -356,16 +330,13 @@ impl Closed {
             out[r] = acc;
         }
         let nr: f64 = out.iter().map(|c| c.norm_sqr()).sum();
-        cst(6, t.elapsed().as_nanos() as u64);
         (nr / self.n0).ln()
     }
 
     /// The first s in (0, len] with ln N(s)/N(0) = target (N falls monotonically), to tol_s.
     pub fn jump(&self, target: f64, len: f64, tol_s: f64) -> Option<f64> {
-        let t = std::time::Instant::now();
         let ln0 = self.n0.ln();
         let (ne, _) = self.norm_d(len);
-        let mut evals = 1u64;
         let res = if ne.ln() - ln0 > target {
             None
         } else {
@@ -374,7 +345,6 @@ impl Closed {
             let mut s = len * (target / (ne.ln() - ln0)).clamp(0.0, 1.0);
             for _ in 0..60 {
                 let (nn, dn) = self.norm_d(s);
-                evals += 1;
                 let f = nn.ln() - ln0 - target;
                 if f > 0.0 { lo = s } else { hi = s }
                 let step = f / (dn / nn);
@@ -390,8 +360,6 @@ impl Closed {
             }
             Some(s)
         };
-        cst(7, evals);
-        cst(4, t.elapsed().as_nanos() as u64);
         res
     }
 
@@ -424,10 +392,8 @@ impl Closed {
 
     /// The kick on [s0, s1] of the piece (s from the piece's start), m from the account (module comment).
     pub fn kick_on(&mut self, s0: f64, s1: f64, scale: f64) -> [f64; 3] {
-        let t = std::time::Instant::now();
-        let tk0 = crate::limit_f::rdtsc();
         self.ends(s0, s1);
-        let mut m = if self.fixed_m > 0 { self.fixed_m } else { self.m_req.max(self.m_floor).max(4) };
+        let mut m = self.m_req.max(self.m_floor).max(4);
         let mut retries = 0;
         self.aggr = false;
         let kick = loop {
@@ -435,13 +401,11 @@ impl Closed {
             let (k, est) = self.kick_m(s0, s1, m);
             let sc = scale.max(k.iter().fold(0.0f64, |a, b| a.max(b.abs())));
             self.est = est / sc.max(1e-300);
-            if self.fixed_m > 0 || est <= self.tol * sc || m + 2 > MAXM - 1 {
-                if self.fixed_m == 0 {
-                    if retries > 0 {
-                        self.m_floor = (m - 1).max(4);
-                    } else if est < 1e-2 * self.tol * sc && self.m_floor > 4 {
-                        self.m_floor -= 1;
-                    }
+            if est <= self.tol * sc || m + 2 > MAXM - 1 {
+                if retries > 0 {
+                    self.m_floor = (m - 1).max(4);
+                } else if est < 1e-2 * self.tol * sc && self.m_floor > 4 {
+                    self.m_floor -= 1;
                 }
                 break k;
             }
@@ -455,12 +419,6 @@ impl Closed {
         };
         self.m = m;
         self.kick = kick;
-        cst(0, 1);
-        cst(1, m as u64);
-        cst(2, retries);
-        cst(8 + (m.min(37) - 3), 1);
-        cst(5, t.elapsed().as_nanos() as u64);
-        cst(70, crate::limit_f::rdtsc().wrapping_sub(tk0));
         kick
     }
 
@@ -477,7 +435,7 @@ impl Closed {
                 er[n + a] = self.lam[a].im * s1;
             }
             let _ = &mut ei;
-            crate::limit_f::cexp_batch2(&er[..2 * n], &ei[..2 * n], &mut or_[..2 * n], &mut oi[..2 * n]);
+            crate::kernel::cexp_batch(&er[..2 * n], &ei[..2 * n], &mut or_[..2 * n], &mut oi[..2 * n]);
             for a in 0..n {
                 let ya = self.y[a].abs();
                 a0[a] = ya * or_[a];
@@ -526,13 +484,6 @@ impl Closed {
         self.m_req = mreq.min(MAXM - 2);
     }
 
-    /// The kick at a fixed m and its estimate (absolute).
-    pub fn kick_fixed(&mut self, s0: f64, s1: f64, m: usize) -> ([f64; 3], f64) {
-        self.ends(s0, s1);
-        self.scale_now = 0.0;
-        self.kick_m(s0, s1, m)
-    }
-
     #[inline(always)]
     fn contract_kick(&self, shat: &[C64; MAXP]) -> [f64; 3] {
         let mut kick = [0.0f64; 3];
@@ -551,21 +502,6 @@ impl Closed {
     /// The kick at m nodes and its estimate (absolute) (module comment).
     fn kick_m(&mut self, s0: f64, s1: f64, m: usize) -> ([f64; 3], f64) {
         self.table(m);
-        let tm = self.timing;
-        let mut clk = std::time::Instant::now();
-        let mut tc = crate::limit_f::rdtsc();
-        let tsub = |on: bool, i: usize, t: &mut u64| {
-            if on {
-                let now = crate::limit_f::rdtsc();
-                cst(i, now.wrapping_sub(*t));
-                *t = now;
-            }
-        };
-        if tm {
-            cst(66, 1);
-            cst(67, (m * m) as u64);
-            cst(68, m as u64);
-        }
         let n = self.n;
         let h = 0.5 * (s1 - s0);
         let nup = self.nup;
@@ -597,7 +533,7 @@ impl Closed {
                 e * (2 * m - 1) as f64 * j[m - 1].abs() / (1.0 - kap / (2 * m + 1) as f64) > tol
             });
             if unresolved {
-                if !self.no_fast && e * e <= tol {
+                if e * e <= tol {
                     fast[nf] = p;
                     isfast[p] = true;
                     nf += 1;
@@ -607,7 +543,6 @@ impl Closed {
                 }
             }
         }
-        tsub(tm, 60, &mut tc);
         {
             let nodes = &self.nodes[m];
             for i in 0..m {
@@ -618,15 +553,13 @@ impl Closed {
                 }
             }
         }
-        crate::limit_f::cexp_batch2(&er[..m * n], &ei[..m * n], &mut or_[..m * n], &mut oi[..m * n]);
-        tsub(tm, 61, &mut tc);
-        let cvec = CVEC.load(std::sync::atomic::Ordering::Relaxed);
+        crate::kernel::cexp_batch(&er[..m * n], &ei[..m * n], &mut or_[..m * n], &mut oi[..m * n]);
         let mut wgtp = [0.0f64; MAXP];
         for p in 0..nup {
             wgtp[p] = if isfast[p] { 0.0 } else if self.diag[p] { 1.0 } else { 2.0 };
         }
         let mut i0 = 0;
-        while cvec && i0 < m {
+        while i0 < m {
             let (mut ur, mut ui, mut g4) = ([[0.0f64; 4]; MAXN], [[0.0f64; 4]; MAXN], [[0.0f64; 4]; MAXN]);
             for a in 0..n {
                 let y = self.y[a];
@@ -661,97 +594,27 @@ impl Closed {
             }
             i0 += 4;
         }
-        for i in (0..m).filter(|_| false) {
-            let mut u = [C64::ZERO; MAXN];
-            let mut g = [0.0f64; MAXN];
-            for a in 0..n {
-                let e = C64::new(or_[i * n + a], oi[i * n + a]);
-                u[a] = self.y[a] * e;
-            }
-            for a in 0..n {
-                g[a] = (or_[i * n + a] * or_[i * n + a] + oi[i * n + a] * oi[i * n + a]).sqrt();
-            }
-            let mut nn = 0.0;
-            for p in 0..nup {
-                let (a, b) = (self.pa[p], self.pb[p]);
-                let t = (u[a].conj() * self.mab[p] * u[b]).re;
-                nn += wgtp[p] * t;
-            }
-            let inv = 1.0 / nn;
-            let row = &mut env[i * MAXP..i * MAXP + nup];
-            for p in 0..nup {
-                row[p] = g[self.pa[p]] * g[self.pb[p]] * inv;
-            }
-        }
-        for i in (0..m).filter(|_| !cvec) {
-            let mut u = [C64::ZERO; MAXN];
-            let mut g = [0.0f64; MAXN];
-            for a in 0..n {
-                let e = C64::new(or_[i * n + a], oi[i * n + a]);
-                u[a] = self.y[a] * e;
-                g[a] = (e.re * e.re + e.im * e.im).sqrt();
-            }
-            let mut nn = 0.0;
-            for p in 0..nup {
-                let (a, b) = (self.pa[p], self.pb[p]);
-                let t = (u[a].conj() * self.mab[p] * u[b]).re;
-                let wgt = if isfast[p] { 0.0 } else if self.diag[p] { 1.0 } else { 2.0 };
-                nn += wgt * t;
-            }
-            let inv = 1.0 / nn;
-            let row = &mut env[i * MAXP..i * MAXP + nup];
-            for p in 0..nup {
-                row[p] = g[self.pa[p]] * g[self.pb[p]] * inv;
-            }
-        }
-        tsub(tm, 62, &mut tc);
-        if tm {
-            cst(48, clk.elapsed().as_nanos() as u64);
-            clk = std::time::Instant::now();
-        }
         // B[l][p] = Σ_i L[l][i] env[i][p]
         let lt = &self.leg[m];
-        if cvec {
-            let np4 = (nup + 3) & !3;
-            for l in 0..m {
-                let lrow = &lt[l * m..(l + 1) * m];
-                let mut p = 0;
-                while p < np4 {
-                    let c0 = lrow[0];
-                    let e0 = &env[p..p + 4];
-                    let mut acc = [c0 * e0[0], c0 * e0[1], c0 * e0[2], c0 * e0[3]];
-                    for i in 1..m {
-                        let c = lrow[i];
-                        let e = &env[i * MAXP + p..i * MAXP + p + 4];
-                        for t in 0..4 {
-                            acc[t] += c * e[t];
-                        }
-                    }
-                    bl[l * MAXP + p..l * MAXP + p + 4].copy_from_slice(&acc);
-                    p += 4;
-                }
-            }
-        }
-        for l in (0..m).filter(|_| !cvec) {
+        let np4 = (nup + 3) & !3;
+        for l in 0..m {
             let lrow = &lt[l * m..(l + 1) * m];
-            let (head, _) = bl[l * MAXP..].split_at_mut(nup);
-            let c0 = lrow[0];
-            for p in 0..nup {
-                head[p] = c0 * env[p];
-            }
-            for i in 1..m {
-                let c = lrow[i];
-                let e = &env[i * MAXP..i * MAXP + nup];
-                for p in 0..nup {
-                    head[p] += c * e[p];
+            let mut p = 0;
+            while p < np4 {
+                let c0 = lrow[0];
+                let e0 = &env[p..p + 4];
+                let mut acc = [c0 * e0[0], c0 * e0[1], c0 * e0[2], c0 * e0[3]];
+                for i in 1..m {
+                    let c = lrow[i];
+                    let e = &env[i * MAXP + p..i * MAXP + p + 4];
+                    for t in 0..4 {
+                        acc[t] += c * e[t];
+                    }
                 }
+                bl[l * MAXP + p..l * MAXP + p + 4].copy_from_slice(&acc);
+                p += 4;
             }
         }
-        if tm {
-            cst(49, clk.elapsed().as_nanos() as u64);
-            clk = std::time::Instant::now();
-        }
-        tsub(tm, 71, &mut tc);
         let zero = [0.0f64; MAXP];
         let mut ki = [0.0f64; MAXP];
         let mut pim = [0.0f64; MAXP];
@@ -761,16 +624,15 @@ impl Closed {
             pim[p] = -d * (s0 + h);
         }
         let (mut cr, mut ci) = ([0.0f64; MAXP], [0.0f64; MAXP]);
-        crate::limit_f::cexp_batch2(&zero[..nup], &ki[..nup], &mut cr[..nup], &mut ci[..nup]);
+        crate::kernel::cexp_batch(&zero[..nup], &ki[..nup], &mut cr[..nup], &mut ci[..nup]);
         let (mut sr, mut si) = ([0.0f64; MAXP], [0.0f64; MAXP]);
-        crate::limit_f::cexp_batch2(&zero[..nup], &pim[..nup], &mut sr[..nup], &mut si[..nup]);
+        crate::kernel::cexp_batch(&zero[..nup], &pim[..nup], &mut sr[..nup], &mut si[..nup]);
         let mut shat = [C64::ZERO; MAXP];
         let mut est = 0.0f64;
         let mut ssum = 0.0f64;
         // the Bessel functions of every off-diagonal pair at once, lanes over the pairs (jt[l·MAXP + k], k over od):
         // the upward recurrence for |κ| ≥ m, Miller's downward from one common start for 1e-3 ≤ |κ| < m (no rescale
         // up to a start of 70), the series below
-        tsub(tm, 63, &mut tc);
         let mut jt = std::mem::take(&mut self.b_jt);
         if jt.len() < MAXM * MAXP {
             jt.resize(MAXM * MAXP, 0.0);
@@ -841,28 +703,7 @@ impl Closed {
                         b[g] = 0.0;
                     }
                     // the contiguous-lane version measured slower (out\i7_*: Bessels 458-541 against 390-400 ns), off
-                    let cvec_j = false;
-                    if cvec_j {
-                        let mut jl = std::mem::take(&mut self.b_jl);
-                        for l in (1..=top).rev() {
-                            let c = (2 * l + 1) as f64;
-                            for g in 0..ndn {
-                                let fm = c * inv[g] * a[g] - b[g];
-                                b[g] = a[g];
-                                a[g] = fm;
-                            }
-                            if l - 1 < m {
-                                jl[(l - 1) * MAXP..(l - 1) * MAXP + ndn].copy_from_slice(&a[..ndn]);
-                            }
-                        }
-                        for l in 0..m {
-                            for g in 0..ndn {
-                                jt[l * MAXP + dn[g]] = jl[l * MAXP + g];
-                            }
-                        }
-                        self.b_jl = jl;
-                    }
-                    for l in (1..=top).rev().filter(|_| !cvec_j) {
+                    for l in (1..=top).rev() {
                         let c = (2 * l + 1) as f64;
                         for g in 0..ndn {
                             let fm = c * inv[g] * a[g] - b[g];
@@ -902,12 +743,11 @@ impl Closed {
                 }
             }
         }
-        tsub(tm, 64, &mut tc);
         for p in 0..nup {
             if self.diag[p] {
                 let a = self.pa[p];
                 shat[p] = C64::real(self.y[a].norm_sqr() * bl[p] * h);
-                ssum += if cvec { shat[p].norm_sqr().sqrt() } else { shat[p].abs() } * self.fw[p];
+                ssum += shat[p].norm_sqr().sqrt() * self.fw[p];
             }
         }
         for k in 0..nod {
@@ -938,17 +778,12 @@ impl Closed {
             let jm = jt[(m - 1) * MAXP + k].abs().max(jt[(m - 2) * MAXP + k].abs());
             let jw = if kap >= (m - 2) as f64 { jm.max(1.0 / kap) } else { jm };
             shat[p] = yy * C64::new(sr[p], si[p]) * integral.scale(h);
-            ssum += if cvec { shat[p].norm_sqr().sqrt() } else { shat[p].abs() } * self.fw[p];
-            est += (if cvec { yy.norm_sqr().sqrt() } else { yy.abs() } * h) * (bl[(m - 1) * MAXP + p].abs() + bl[(m - 2) * MAXP + p].abs()) * jw * self.fw[p];
+            ssum += shat[p].norm_sqr().sqrt() * self.fw[p];
+            est += (yy.norm_sqr().sqrt() * h) * (bl[(m - 1) * MAXP + p].abs() + bl[(m - 2) * MAXP + p].abs()) * jw * self.fw[p];
         }
         self.b_jt = jt;
         est += stay * ssum;
         self.stay_est = stay * ssum;
-        tsub(tm, 65, &mut tc);
-        if tm {
-            cst(50, clk.elapsed().as_nanos() as u64);
-            clk = std::time::Instant::now();
-        }
         // the fast components to first order. Bound per (pair p, component q, sign):
         // |y_a y_b|·ε_q·h·max env_p·min(2, 2/|κ'|)·fw_p (×2 off the diagonal). Per component the sum of its bounds
         // with min(…) ≤ 2 first; the components whose total fits are booked whole, the others term by term, the
@@ -978,53 +813,35 @@ impl Closed {
                 let coef = self.mab[q].scale(self.y[a].norm_sqr() * self.y[b].norm_sqr());
                 shat[q] -= coef.scale(b0 * h);
             }
-            let mut c2 = std::time::Instant::now();
-            if tm {
-                cst(54, clk.elapsed().as_nanos() as u64);
-            }
             let mut dabh = [0.0f64; MAXP];
             for p in 0..nup {
                 dabh[p] = (self.lam[self.pa[p]] - self.lam[self.pb[p]]).re * h;
             }
             let mut rest = 0.0f64;
-            let qfast = QFAST.load(std::sync::atomic::Ordering::Relaxed);
             for k in 0..nf {
                 let q = fast[k];
                 let dq = dabh[q];
-                let mut s = 0.0;
-                if qfast {
-                    // round 27: min(2, 2/|κ|) = 2/max(1, |κ|), branch-free over the pairs (vectorised)
-                    let mut acc = [0.0f64; 4];
-                    let mut p = 0;
-                    while p + 4 <= nup {
-                        for l in 0..4 {
-                            let km = (dabh[p + l] - dq).abs().max(1.0);
-                            let kp = (dabh[p + l] + dq).abs().max(1.0);
-                            acc[l] += base[p + l] * (2.0 / km + 2.0 / kp);
-                        }
-                        p += 4;
+                // min(2, 2/|κ|) = 2/max(1, |κ|), branch-free over the pairs (vectorised)
+                let mut acc = [0.0f64; 4];
+                let mut p = 0;
+                while p + 4 <= nup {
+                    for l in 0..4 {
+                        let km = (dabh[p + l] - dq).abs().max(1.0);
+                        let kp = (dabh[p + l] + dq).abs().max(1.0);
+                        acc[l] += base[p + l] * (2.0 / km + 2.0 / kp);
                     }
-                    while p < nup {
-                        let km = (dabh[p] - dq).abs().max(1.0);
-                        let kp = (dabh[p] + dq).abs().max(1.0);
-                        acc[0] += base[p] * (2.0 / km + 2.0 / kp);
-                        p += 1;
-                    }
-                    s = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+                    p += 4;
                 }
-                for p in (0..nup).filter(|_| !qfast) {
-                    let km = (dabh[p] - dq).abs().max(1e-300);
-                    let kp = (dabh[p] + dq).abs().max(1e-300);
-                    s += base[p] * ((2.0f64).min(2.0 / km) + (2.0f64).min(2.0 / kp));
+                while p < nup {
+                    let km = (dabh[p] - dq).abs().max(1.0);
+                    let kp = (dabh[p] + dq).abs().max(1.0);
+                    acc[0] += base[p] * (2.0 / km + 2.0 / kp);
+                    p += 1;
                 }
+                let mut s = (acc[0] + acc[1]) + (acc[2] + acc[3]);
                 // the resonant term is carried
                 s -= base[q] * 2.0;
                 rest += self.epsc[q] * s;
-            }
-            let mut carried = 0u64;
-            if tm {
-                cst(55, c2.elapsed().as_nanos() as u64);
-                c2 = std::time::Instant::now();
             }
             if rest + est > room {
                 terms.clear();
@@ -1042,32 +859,24 @@ impl Closed {
                         }
                     }
                 }
-                if tm {
-                    cst(56, c2.elapsed().as_nanos() as u64);
-                    c2 = std::time::Instant::now();
-                }
-                cst(58, terms.len() as u64);
-                cst(59, 1);
-                // round 27 (QFAST): the order by binary exponent buckets (one pass): whole buckets from the largest
+                // the order by binary exponent buckets (one pass): whole buckets from the largest
                 // down, each term carried once, until the rest fits (within a factor 2 of the greedy order)
                 let mut order: Vec<u16> = Vec::new();
-                if qfast {
-                    let mut cnt = [0u16; 2048];
-                    for t in terms.iter() {
-                        cnt[(t.0.to_bits() >> 52) as usize & 2047] += 1;
-                    }
-                    let mut start = [0u16; 2049];
-                    let mut acc = 0u16;
-                    for e in (0..2048).rev() {
-                        start[e] = acc;
-                        acc += cnt[e];
-                    }
-                    order.resize(terms.len(), 0);
-                    for (ti, t) in terms.iter().enumerate() {
-                        let e = (t.0.to_bits() >> 52) as usize & 2047;
-                        order[start[e] as usize] = ti as u16;
-                        start[e] += 1;
-                    }
+                let mut cnt = [0u16; 2048];
+                for t in terms.iter() {
+                    cnt[(t.0.to_bits() >> 52) as usize & 2047] += 1;
+                }
+                let mut start = [0u16; 2049];
+                let mut acc = 0u16;
+                for e in (0..2048).rev() {
+                    start[e] = acc;
+                    acc += cnt[e];
+                }
+                order.resize(terms.len(), 0);
+                for (ti, t) in terms.iter().enumerate() {
+                    let e = (t.0.to_bits() >> 52) as usize & 2047;
+                    order[start[e] as usize] = ti as u16;
+                    start[e] += 1;
                 }
                 let mut oi = 0usize;
                 loop {
@@ -1076,22 +885,13 @@ impl Closed {
                     }
                     let mut bi = usize::MAX;
                     let mut bv = 0.0f64;
-                    if qfast {
-                        while oi < order.len() && terms[order[oi] as usize].0 == 0.0 {
-                            oi += 1;
-                        }
-                        if oi < order.len() {
-                            bi = order[oi] as usize;
-                            bv = terms[bi].0;
-                            oi += 1;
-                        }
-                    } else {
-                        for (ti, t) in terms.iter().enumerate() {
-                            if t.0 > bv {
-                                bv = t.0;
-                                bi = ti;
-                            }
-                        }
+                    while oi < order.len() && terms[order[oi] as usize].0 == 0.0 {
+                        oi += 1;
+                    }
+                    if oi < order.len() {
+                        bi = order[oi] as usize;
+                        bv = terms[bi].0;
+                        oi += 1;
                     }
                     let _ = bv;
                     if bi == usize::MAX {
@@ -1101,7 +901,6 @@ impl Closed {
                     terms[bi].0 = 0.0;
                     let (p, q) = (p as usize, q as usize);
                     rest -= bound;
-                    carried += 1;
                     let (a, b) = (self.pa[p], self.pb[p]);
                     let (c, d) = (self.pa[q], self.pb[q]);
                     let dab = (self.lam[a] - self.lam[b]).re;
@@ -1129,16 +928,8 @@ impl Closed {
                     shat[p] -= coef * C64::cis(-dd * (s0 + h)) * integral.scale(h);
                 }
             }
-            if tm {
-                cst(57, c2.elapsed().as_nanos() as u64);
-            }
             est += rest.max(0.0) + eps2 * ssum;
             kick = self.contract_kick(&shat);
-            cst(52, carried);
-            cst(53, nf as u64);
-        }
-        if tm {
-            cst(51, clk.elapsed().as_nanos() as u64);
         }
         self.b_er = er;
         self.b_ei = ei;
@@ -1149,28 +940,4 @@ impl Closed {
         self.b_terms = terms;
         (kick, est)
     }
-
-    /// The non-orthogonal part of N over [0, len] by the pair's κ = |Δ|len/2: the largest
-    /// 2|y_a||y_b||M_ab|e^{γ_ab s}/N(s) at both ends among κ < 1, 1–4, 4–16, ≥ 16.
-    pub fn eps_bins(&self, len: f64) -> [f64; 4] {
-        let mut e = [0.0f64; 4];
-        for &s in &[0.0, len] {
-            let (nn, _) = self.norm_d(s);
-            for p in 0..self.nup {
-                if self.diag[p] {
-                    continue;
-                }
-                let (a, b) = (self.pa[p], self.pb[p]);
-                let g = ((self.lam[a].im + self.lam[b].im) * s).exp();
-                let v = 2.0 * self.y[a].abs() * self.y[b].abs() * self.mab[p].abs() * g / nn;
-                let kap = ((self.lam[a] - self.lam[b]).re * 0.5 * len).abs();
-                let bin = if kap < 1.0 { 0 } else if kap < 4.0 { 1 } else if kap < 16.0 { 2 } else { 3 };
-                e[bin] = e[bin].max(v);
-            }
-        }
-        e
-    }
 }
-
-/// LIMIT F round 27: the first-order terms' bound summed branch-free and their order by exponent buckets.
-pub(crate) static QFAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

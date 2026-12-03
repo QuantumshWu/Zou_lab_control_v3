@@ -119,15 +119,6 @@ impl Brownian {
     /// (ΔW, ΔZ) of [t0, t1] inside the node `id` of [lo, hi] with values `v`: the node itself where it lies inside,
     /// its halves otherwise, and at the deepest level a bridge at the cut from `Bridge(time)`.
     fn within(&mut self, id: u64, lo: f64, hi: f64, v: [Vec3; 2], t0: f64, t1: f64, work: &mut f64) -> [Vec3; 2] {
-        // LIMIT STUDY F: an end within the time's rounding of the node's ends or middle is taken as that boundary.
-        let (t0, t1) = if SNAP.load(std::sync::atomic::Ordering::Relaxed) {
-            let eps = 64.0 * f64::EPSILON * hi.abs().max(lo.abs());
-            let m = 0.5 * (lo + hi);
-            let snap = |t: f64| if (t - lo).abs() <= eps { lo } else if (t - hi).abs() <= eps { hi } else if (t - m).abs() <= eps { m } else { t };
-            (snap(t0), snap(t1))
-        } else {
-            (t0, t1)
-        };
         if t0 <= lo && t1 >= hi {
             return v;
         }
@@ -158,7 +149,7 @@ impl Brownian {
         }
         let base = id - heap;
         let (left_id, right_id) = (base + 2 * heap, base + 2 * heap + 1);
-        // at most two pieces, on the stack (LIMIT STUDY F: no allocation a call)
+        // at most two pieces, on the stack (no allocation a call)
         let mut pieces = [([[0.0; 3]; 2], 0.0, 0.0); 2];
         let mut np = 0;
         if t0 < mid {
@@ -217,5 +208,3 @@ fn join(pieces: &[([Vec3; 2], f64, f64)]) -> [Vec3; 2] {
 #[cfg(test)]
 mod tests;
 
-/// LIMIT STUDY F: the ends snapped to the tree's boundaries (`within`).
-pub(crate) static SNAP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
