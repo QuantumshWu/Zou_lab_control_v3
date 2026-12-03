@@ -85,6 +85,9 @@ pub(crate) struct Bystander {
 pub struct Step {
     /// τ (µs).
     pub tau: f64,
+    /// The kernel's tolerance b (`kernel::StepIn::tol`), relative per µs; the trajectory gives
+    /// `units::KERNEL_TOLERANCE` (FINAL §2.10).
+    pub tol: f64,
 }
 
 /// The step's in-step path the readings and windows take (spec §9): the reference flow from the start with the
@@ -285,9 +288,6 @@ thread_local! {
     static KERNELS: std::cell::RefCell<(Kernel, Kernel, Closed)> = std::cell::RefCell::new((Kernel::default(), Kernel::default(), Closed::default()));
 }
 
-/// The kernel's tolerance for the step (`kernel::StepIn::tol`).
-const KERNEL_TOL: f64 = 1e-8;
-
 impl Step {
     /// One step from `state` (spec §1–§8; judgement "一步是否被拒"). Precondition: `brownian` the trajectory's paths;
     /// `stops` the reading times in (t, t + τ]. Guarantee: second order; self-reversible in its conservative part; the
@@ -317,7 +317,7 @@ impl Step {
         let (half, t0) = (0.5 * tau, state.t);
         let tm = t0 + half;
         let refuse = |reason: String| StepError::Refused(Refused { t: t0, reason }, Work(0.0));
-        let tol = KERNEL_TOL;
+        let tol = self.tol;
         // A: the reference, the middle node, the prediction, the frame.
         let (reference, (rh, kh), w_ref) = Reference::at(&|p| ctx.potential(p), &state.r, &state.kappa, half, hm).map_err(|(e, _)| refuse(e))?;
         // The counted work (the product's units: `COMPLEX` a complex multiply-add) and the kernel's own error

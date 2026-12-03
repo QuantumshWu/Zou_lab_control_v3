@@ -21,7 +21,7 @@ use crate::step::{Context, Path, Step, StepError, Stepped};
 pub use crate::step::State;
 use crate::windows::Windows;
 use motion_atom::GROUND;
-use motion_core::units::rounding;
+use motion_core::units::{rounding, KERNEL_TOLERANCE};
 use motion_core::{Purpose, Stream, Vec3, Work, C64};
 use motion_model::{Model, Walked};
 use motion_stats::{AxisWindow, Start};
@@ -225,7 +225,7 @@ impl<'m> Run<'m> {
         let t0 = self.state.t;
         let inside = inside.to_vec();
         let before = (self.state.clone(), self.brownian.branch.clone());
-        match (Step { tau: h }).attempt(&self.ctx, &mut self.state, &mut self.brownian, &inside) {
+        match (Step { tau: h, tol: KERNEL_TOLERANCE }).attempt(&self.ctx, &mut self.state, &mut self.brownian, &inside) {
             Err(StepError::Failed(reason)) => Some(Fate::Failed { t: t0, reason }),
             Err(StepError::Refused(refused, spent)) => {
                 self.work += spent.0;
