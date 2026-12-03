@@ -24,7 +24,7 @@ use crate::messages::{Outbox, Stage};
 use crate::product::{interim, Accounting};
 use crate::result::Assembly;
 use crate::observe::{group_of, observation_at, outputs_of, photon_k2, Schedule};
-use crate::runs::{numbers_of_groups, Ask, Runner};
+use crate::runs::{numbers_of_groups, Runner};
 use crate::scout::{work_per_us, Ladder, Scouted, SCOUT_GROUPS};
 use motion_core::units::{CONFIDENCE, MOST_TRAJECTORIES, ORDER, POPULATION_TARGET, STEP_SHARE};
 use motion_core::units::rounding;
@@ -512,15 +512,15 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
     let assembly = Assembly { method: "先导中".into(), ..Assembly::default() };
     let accounting = Accounting { model, errors: Some(errors), settled: None };
     let mut progress = Progress::default();
-    // Every level read at every candidate in its runs; the run level's states kept, the companion's not.
+    // Every level read at every candidate in its runs.
     let candidates = runner.candidates();
     // A level's runs made where missing; the level read by reference into `made` below, never copied.
-    let mut level_runs = |tau: f64, groups: usize, states: bool, work: &mut Work, made: &mut HashMap<(u64, u64), (Trajectory, Outcome)>, outbox: &mut Outbox| {
+    let mut level_runs = |tau: f64, groups: usize, work: &mut Work, made: &mut HashMap<(u64, u64), (Trajectory, Outcome)>, outbox: &mut Outbox| {
         let numbers = numbers_of_groups(0, groups);
         let missing: Vec<u64> = numbers.iter().copied().filter(|n| !made.contains_key(&(tau.to_bits(), *n))).collect();
         if !missing.is_empty() {
             let mut runs = Vec::new();
-            *work += runner.run_chunked(model, &missing, tau, Ask { points: &candidates, states }, &mut runs, &mut |done| {
+            *work += runner.run_chunked(model, &missing, tau, &candidates, &mut runs, &mut |done| {
                 interim(runner, &accounting, &assembly, done, tau, &mut progress, outbox)
             });
             for run in runs {
@@ -540,8 +540,8 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         outbox.stage(Stage::Pilot { rung, tau: ladder.rungs[rung] });
         let tau = ladder.rungs[rung];
         let clock = trace::on().then(std::time::Instant::now);
-        level_runs(tau, groups, true, &mut work, &mut made, outbox);
-        level_runs(2.0 * tau, groups, false, &mut work, &mut made, outbox);
+        level_runs(tau, groups, &mut work, &mut made, outbox);
+        level_runs(2.0 * tau, groups, &mut work, &mut made, outbox);
         let ran = clock.map(|c| c.elapsed().as_secs_f64());
         let numbers = numbers_of_groups(0, groups);
         let level = |tau: f64| -> Option<Vec<&(Trajectory, Outcome)>> { numbers.iter().map(|n| made.get(&(tau.to_bits(), *n))).collect() };
@@ -581,7 +581,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
             .iter()
             .map(|&(t, o)| {
                 let readings = o.readings.iter().filter(|r| kept(r.t)).cloned().collect();
-                (t.clone(), Outcome { readings, checkpoints: o.checkpoints.clone(), fate: o.fate.clone(), walked: o.walked.clone(), ..*o })
+                (t.clone(), Outcome { readings, fate: o.fate.clone(), walked: o.walked.clone(), ..*o })
             })
             .collect();
         // What the way taken last said this read would be, against what it is (the prediction's reader).

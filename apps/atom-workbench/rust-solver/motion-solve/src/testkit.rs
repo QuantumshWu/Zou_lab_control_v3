@@ -6,12 +6,12 @@ use motion_step::{Fate, Outcome, Reading, Trajectory};
 
 /// A trajectory of a number at the origin.
 pub(crate) fn trajectory(number: u64, end: f64) -> Trajectory {
-    Trajectory { start: Start { trajectory: number, state: 0, r: [0.0; 3], kappa: [0.1, 0.2, 0.3] }, seed: 0, lattice: 1.0, end, spacing: end }
+    Trajectory { start: Start { trajectory: number, state: 0, r: [0.0; 3], kappa: [0.1, 0.2, 0.3] }, seed: 0, lattice: 1.0, end }
 }
 
 /// An outcome of a fate with its readings, work and photons.
 pub(crate) fn outcome(fate: Fate, readings: Vec<Reading>, work: f64, jumps: u64, photon_k2: f64) -> Outcome {
-    Outcome { readings, deviation: (0.0, 0.0), work: Work(work), fate, checkpoints: vec![], steps: 0, jumps, photon_k2, walked: motion_model::Walked::default(), fast_account: (0.0, 0.0) }
+    Outcome { readings, deviation: (0.0, 0.0), work: Work(work), fate, steps: 0, jumps, photon_k2, walked: motion_model::Walked::default() }
 }
 
 /// A reading at t with the given rows and κ, no windows.

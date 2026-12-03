@@ -6,7 +6,7 @@ fn trap(omega: [f64; 3]) -> Trap {
 }
 
 #[test]
-fn schedule_windows_end_and_spacing() {
+fn schedule_windows_and_end() {
     let omega = [2.0, 1.0, 0.5];
     let times: Vec<f64> = (0..11).map(|i| i as f64).collect();
     let s = Schedule::new(&times, &trap(omega), 1e-3);
@@ -15,8 +15,6 @@ fn schedule_windows_end_and_spacing() {
     assert_eq!(s.halves[10], [PI / 2.0, PI, 2.0 * PI]);
     assert_eq!(s.end, 10.0 + 2.0 * PI);
     assert_eq!(s.window, PI);
-    assert!(s.spacing <= s.window / 4.0 && s.spacing > s.window / 8.0);
-    assert_eq!((s.end / s.spacing).log2().fract(), 0.0);
     assert_eq!(s.stops, times[1..].to_vec());
     assert_eq!(s.reads.windows.len(), 30);
     let full = s.reads.windows.iter().find(|w| w.at == 10.0 && w.axis == 0).unwrap();

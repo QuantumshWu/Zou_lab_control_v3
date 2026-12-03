@@ -7,8 +7,6 @@
 //!   time powers the output itself; the degree `motion_stats::shape_degree(ω_a·h)`.
 //! - **The run's end**: the last output plus its longest half window, so that every window closes inside the run:
 //!   end = t_last + min(max_a π/ω_a, t_last).
-//! - **The checkpoints' spacing** (`14_step.md` §10): the largest end/2^j at or below a quarter of the shortest
-//!   window (one period of the fastest axis).
 //! - **The analysis times' windows** (`analysis_windows`): T is read at an analysis time too, its windows cut at
 //!   both ends of the run; a run reads them when its reading times and window table hold them (`with_points`).
 //! - **t = 0** shows the initial ensemble (`15_stats.md` §1): its rows the request's diagonal, its windows the instant
@@ -27,7 +25,7 @@ use motion_stats::{estimate, shape_degree, AxisWindow, Context, Observation, Out
 use motion_step::{Fate, Outcome, Reads, Reading, Trajectory, Window};
 use std::f64::consts::PI;
 
-/// The output times, their windows, the run's end and the checkpoints' spacing (spec intro).
+/// The output times, their windows and the run's end (spec intro).
 #[derive(Clone, Debug)]
 pub(crate) struct Schedule {
     /// The request's output times (µs), t₀ = 0.
@@ -38,8 +36,6 @@ pub(crate) struct Schedule {
     pub end: f64,
     /// The shortest window (µs): one period of the fastest lab axis.
     pub window: f64,
-    /// The checkpoints' spacing (µs).
-    pub spacing: f64,
     /// The reading times: every output after t = 0.
     pub stops: Vec<f64>,
     /// The window table.
@@ -58,10 +54,6 @@ impl Schedule {
         let longest = omega.iter().fold(0.0_f64, |m, &w| m.max(PI / w));
         let end = last + longest.min(last);
         let window = 2.0 * PI / omega.iter().fold(0.0_f64, |m, &w| m.max(w));
-        let mut spacing = end;
-        while spacing > window / 4.0 {
-            spacing *= 0.5;
-        }
         let stops: Vec<f64> = times.iter().copied().filter(|&t| t > 0.0).collect();
         let mut windows = Vec::new();
         for (k, &t) in times.iter().enumerate() {
@@ -77,7 +69,6 @@ impl Schedule {
             halves,
             end,
             window,
-            spacing,
             stops,
             reads: Reads { windows },
             context: Context { hbar_over_mass, trap_frequencies: omega },

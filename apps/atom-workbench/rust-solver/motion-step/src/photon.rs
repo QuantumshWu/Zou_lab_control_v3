@@ -125,7 +125,6 @@ impl ChannelLayout {
 /// nodes of the layout's model; `phases[k]` slot k's phase at the time. Work: per node and element 4 `COMPLEX`, the
 /// channels' entries moved.
 pub(crate) fn channels_at<'a>(layout: &'a ChannelLayout, nodes: &[&Node], lagrange: &[f64], phases: &[C64]) -> (Vec<ChannelAt<'a>>, Work) {
-    let _p = crate::prof::section(crate::prof::Id::Channels);
     let n = layout.n;
     let mut work = 0.0;
     let mut out: Vec<ChannelAt> = layout

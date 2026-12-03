@@ -359,7 +359,7 @@ pub(crate) const SECTIONS: [&str; 11] = ["decompose", "couplings + forms", "pair
 #[derive(Default, Clone)]
 pub(crate) struct Kernel {
     /// LIMIT_S part 4 (`LIMS_GWALK=1`): the walk's own error relative to ‖y‖ in the state's norm, summed over the gaps
-    /// (e^Ω's rest by `limit_f16::expm_block`, the Magnus rest by the embedded pair ‖Ω₂y‖), as the explicit kernel's.
+    /// (e^Ω's rest by `expm_block`, the Magnus rest by the embedded pair ‖Ω₂y‖), as the explicit kernel's.
     pub walk_err: f64,
     /// LIMIT_S part 7 (`LIMS_GBOOK=1`): the remainder piece's walk rests (relative, summed over the gaps it advances)
     pub rem_err: f64,
@@ -972,8 +972,8 @@ impl Kernel {
             self.amp[a as usize] += ab(g) * tau * ab(self.y[b as usize]);
         }
         if GAMP.load(std::sync::atomic::Ordering::Relaxed) {
-            // LIMIT_S part 5: the explicit kernel's bound in x (`limit_f16::amp_in_x`, one implementation)
-            crate::limit_f16::amp_in_x(&self.w, &self.pairs, n, inp.x0, &mut self.amp);
+            // LIMIT_S part 5: the explicit kernel's bound in x (`amp_in_x`, one implementation)
+            amp_in_x(&self.w, &self.pairs, n, inp.x0, &mut self.amp);
         } else {
             for p in 0..n {
                 self.amp[p] *= (self.lam[p].im.abs() * tau).exp().max(1.0);
@@ -1025,7 +1025,7 @@ impl Kernel {
                 Some(k) => self.sig[e] * per > inp.tol * k,
                 None => self.sig[e] > inp.tol * scale,
             };
-            if big || ring > inp.tol || crate::limit_f16::KEEP_ALL_HERE.with(|c| c.get()) {
+            if big || ring > inp.tol {
                 self.kept.push((a, b));
                 rates.push((self.lam[ai] - self.lam[bi]).re.abs());
             } else {
@@ -1613,7 +1613,7 @@ impl Kernel {
                 let ynorm2: f64 = (0..n).map(|j| yr[j] * yr[j] + yi[j] * yi[j]).sum();
                 let mut o1 = 0.0f64;
                 if gwalk {
-                    // LIMIT_S part 4: the one e^Ω (limit_f16::expm_block) in the state's own norm ‖E∘y‖, to the gap's
+                    // LIMIT_S part 4: the one e^Ω (expm_block) in the state's own norm ‖E∘y‖, to the gap's
                     // share of tol, its rest and the Magnus rest ‖Ω₂y‖ booked (the explicit kernel's walk, §22)
                     let mut wd = [0.0f64; 8];
                     for j in 0..n {
@@ -1624,7 +1624,7 @@ impl Kernel {
                     let mut rest = 0.0f64;
                     for bi in 0..nb {
                         let (so, m, po) = (boff[bi], bsz[bi], poff[bi]);
-                        let (_, re, _) = crate::limit_f16::expm_block(&omr, &omi, po, m, &mut yr, &mut yi, so, &wd, target);
+                        let (_, re, _) = expm_block(&omr, &omi, po, m, &mut yr, &mut yi, so, &wd, target);
                         rest += re;
                     }
                     let w2n = if m2 { (0..n).map(|j| (w2r[j] * w2r[j] + w2i[j] * w2i[j]) * wd[j] * wd[j]).sum::<f64>().sqrt() } else { 0.0 };
@@ -1735,8 +1735,6 @@ impl Kernel {
             wsub(wsec, 6, &mut wc);
             if abl & 1 == 0 {
             push_node(self, s, lnv, &yr, &yi, &mpr, &mpi);
-            if STORE2.load(std::sync::atomic::Ordering::Relaxed) && !crate::step::REMAINDER.load(std::sync::atomic::Ordering::Relaxed) {
-            } else {
             if self.has_coupling {
                 self.gap_om.extend_from_slice(&omr[..64]);
                 self.gap_om.extend_from_slice(&omi[..64]);
@@ -1745,7 +1743,6 @@ impl Kernel {
             }
             self.gap_a.extend_from_slice(&aar[..64]);
             self.gap_a.extend_from_slice(&aai[..64]);
-            }
             for j in 0..n {
                 self.node_e.push(C64::new(er[j], ei[j]));
             }
@@ -2588,7 +2585,7 @@ impl Kernel {
                 let target = inp.tol * ynorm * dt.abs() / inp.tau;
                 for bi in 0..l.nb {
                     let (so, m, po) = (l.boff[bi], l.bsz[bi], l.poff[bi]);
-                    crate::limit_f16::expm_block(&omr, &omi, po, m, &mut yr, &mut yi, so, &wd, target);
+                    expm_block(&omr, &omi, po, m, &mut yr, &mut yi, so, &wd, target);
                 }
             } else {
             for bi in 0..l.nb {
@@ -4503,9 +4500,9 @@ thread_local! {
 pub(crate) static FAST_ABS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// LIMIT STUDY F: the walk's block mat-vecs with the block sizes constants (3 + 5 or 5 + 3), fused multiply-adds.
-/// LIMIT_S part 5 (`LIMS_GAMP=1`, default off): the G kernel's pair amplitudes by the bound in x (`limit_f16::amp_in_x`).
+/// LIMIT_S part 5 (`LIMS_GAMP=1`, default off): the G kernel's pair amplitudes by the bound in x (`amp_in_x`).
 pub(crate) static GAMP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// LIMIT_S part 4 (`LIMS_GWALK=1`, default off): the G kernel's walk by `limit_f16::expm_block` with its rests booked.
+/// LIMIT_S part 4 (`LIMS_GWALK=1`, default off): the G kernel's walk by `expm_block` with its rests booked.
 pub(crate) static GWALK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// LIMIT_S part 7 (`LIMS_GBOOK=1`, default off): the G kernel's own walk (any of its forms, arithmetic unchanged) booked by
 /// the embedded pair ||Omega_2 y|| and the Taylor rest per gap, the remainder piece likewise (`Kernel::rem_err`).
@@ -5146,4 +5143,79 @@ pub(crate) unsafe fn lane_walk4f(w: &mut LaneWalk<4>) {
         _mm256_storeu_pd(w.si[q].as_mut_ptr(), si[q]);
     }
     _mm256_storeu_pd(w.nrm.as_mut_ptr(), nrm);
+}
+
+/// LIMIT_S part 4/5: the pairs' amplitude bound in x, one implementation for both kernels (`LIMS_AMP`, `LIMS_GAMP`):
+/// amp_a = ‖w_a‖·‖x(0)‖, w_a row a of the block's left eigenvectors -- |(E y)_a| = |(W x)_a| ≤ ‖w_a‖‖x(s)‖ at every s,
+/// and the kick divides by ‖x(s)‖², so whatever the couplings do within the step (‖x(0)‖ the common scale).
+pub(crate) fn amp_in_x(w: &[C64], pairs: &[(u8, u8)], n: usize, x0: &[C64], amp: &mut Vec<f64>) {
+    let x0n = x0.iter().map(|c| c.norm_sqr()).sum::<f64>().sqrt();
+    amp.clear();
+    amp.resize(n, 0.0);
+    for &(a, p) in pairs {
+        amp[a as usize] += w[a as usize * n + p as usize].norm_sqr();
+    }
+    for a in amp.iter_mut() {
+        *a = a.sqrt() * x0n;
+    }
+}
+
+/// e^Ω y on one block (Ω's m×m entries at po.., y's at so..), Taylor terms until the rest's bound is within `target`
+/// (absolute): after the k-th term u_k the rest is at most ‖u_k‖·(r/(k+1))/(1 − r/(k+2)) with r = ‖DΩD⁻¹‖_F ≥ the
+/// operator norm (r < k + 2); at most 60 terms. Every norm is the weighted one ‖Dv‖, D = diag(`w`) = |E(s)| (w at
+/// so..): the state's own norm (‖E∘y‖ is x's up to V) -- in y's plain norm the decaying states' entries carry e^{Γs/2}
+/// both in Ω and in y, a gap with ‖Ω‖_F in the thousands that moves x by little (LIMIT_S §22.5). The sum's rounding, ε·Σ‖u_k‖, is part of the rest (a gap with a large
+/// ‖Ω‖ sums terms far larger than the result). Returns (terms, the rest's bound, r). One implementation for both
+/// kernels' walks and their partial gaps.
+pub(crate) fn expm_block(omr: &[f64], omi: &[f64], po: usize, m: usize, yr: &mut [f64], yi: &mut [f64], so: usize, w: &[f64], target: f64) -> (usize, f64, f64) {
+    let mut r2 = 0.0;
+    for row in 0..m {
+        for c in 0..m {
+            let e = po + row * m + c;
+            let f = w[so + row] / w[so + c].max(1e-300);
+            r2 += (omr[e] * omr[e] + omi[e] * omi[e]) * f * f;
+        }
+    }
+    let r = r2.sqrt();
+    let (mut tr, mut tim) = ([0.0f64; 16], [0.0f64; 16]);
+    tr[..m].copy_from_slice(&yr[so..so + m]);
+    tim[..m].copy_from_slice(&yi[so..so + m]);
+    let mut rest = f64::INFINITY;
+    let mut k = 0usize;
+    let mut summed = 0.0f64;
+    while k < 60 {
+        k += 1;
+        let f = 1.0 / k as f64;
+        let (mut ur, mut ui) = ([0.0f64; 16], [0.0f64; 16]);
+        let mut t2 = 0.0;
+        for row in 0..m {
+            let (mut accr, mut acci) = (0.0, 0.0);
+            for c in 0..m {
+                let pi = po + row * m + c;
+                accr += omr[pi] * tr[c] - omi[pi] * tim[c];
+                acci += omr[pi] * tim[c] + omi[pi] * tr[c];
+            }
+            ur[row] = accr * f;
+            ui[row] = acci * f;
+            t2 += (ur[row] * ur[row] + ui[row] * ui[row]) * w[so + row] * w[so + row];
+        }
+        for row in 0..m {
+            tr[row] = ur[row];
+            tim[row] = ui[row];
+            yr[so + row] += ur[row];
+            yi[so + row] += ui[row];
+        }
+        let kk = k as f64;
+        summed += t2.sqrt();
+        rest = if r < kk + 2.0 { t2.sqrt() * (r / (kk + 1.0)) / (1.0 - r / (kk + 2.0)) } else { f64::INFINITY };
+        if t2 == 0.0 {
+            rest = 0.0;
+            break;
+        }
+        if rest <= target {
+            break;
+        }
+    }
+    rest += f64::EPSILON * summed;
+    (k, rest, r)
 }

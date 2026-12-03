@@ -16,7 +16,7 @@
 
 use motion_atom::Quadratic;
 use motion_core::units::{rounding, UNIT_ROUNDOFF};
-use motion_core::{eigh, Mat, Mat3, Vec3, Work, C64, DIVISION, ELEMENTARY};
+use motion_core::{Mat3, Vec3, Work, DIVISION, ELEMENTARY};
 
 /// What the stability edge reads (skeleton-added: `stable(τ)` needs ω and ω_k²).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -114,31 +114,12 @@ const ROUNDS: usize = f64::MANTISSA_DIGITS as usize;
 const FLOW_WORK: f64 = 3.0 * (2.0 * ELEMENTARY + DIVISION) + 48.0;
 
 impl Reference {
-    /// The reference of the expansion `q` at p: K's principal axes by the Hermitian decomposition (`motion_core::eigh`
-    /// of the real symmetric 3 × 3). Work: the decomposition's + 45.
-    pub fn of(q: &Quadratic, p: &Vec3) -> Result<(Reference, Work), String> {
-        if REF_STACK.load(std::sync::atomic::Ordering::Relaxed) && REF_SCOPE.with(|c| c.get()) {
-            let (curvatures, axes) = jacobi3(q);
-            let gradients = [dot(&axes[0], &q.gradient), dot(&axes[1], &q.gradient), dot(&axes[2], &q.gradient)];
-            return Ok((Reference { p: *p, potential: *q, axes, curvatures, gradients }, Work(45.0)));
-        }
-        let mut k = Mat { rows: 3, cols: 3, data: vec![C64::ZERO; 9] };
-        for a in 0..3 {
-            for b in 0..3 {
-                // Symmetrized: the Hessian is symmetric to its rounding.
-                k[(a, b)] = C64::real(0.5 * (q.hessian[a][b] + q.hessian[b][a]));
-            }
-        }
-        let (e, w) = eigh(&k).map_err(|e| format!("the reference's curvature has no decomposition ({e:?})"))?;
-        let mut axes = [[0.0; 3]; 3];
-        for (a, axis) in axes.iter_mut().enumerate() {
-            for (b, x) in axis.iter_mut().enumerate() {
-                *x = e.vectors[(b, a)].re;
-            }
-        }
-        let curvatures = [e.values[0], e.values[1], e.values[2]];
+    /// The reference of the expansion `q` at p: K's principal axes by a cyclic Jacobi on the symmetrized Hessian
+    /// (`jacobi3`). Work: 45.
+    pub fn of(q: &Quadratic, p: &Vec3) -> (Reference, Work) {
+        let (curvatures, axes) = jacobi3(q);
         let gradients = [dot(&axes[0], &q.gradient), dot(&axes[1], &q.gradient), dot(&axes[2], &q.gradient)];
-        Ok((Reference { p: *p, potential: *q, axes, curvatures, gradients }, Work(w.0 + 45.0)))
+        (Reference { p: *p, potential: *q, axes, curvatures, gradients }, Work(45.0))
     }
 
     /// The reference of a half step from (r, κ) (spec §1): p the fixed point of "the half flow on V_ref(p) from (r, κ)
@@ -164,7 +145,7 @@ impl Reference {
         for _ in 0..ROUNDS {
             let (q, w) = potential(&p);
             work += w.0;
-            let (reference, w) = Reference::of(&q, &p).map_err(|e| (e, Work(work)))?;
+            let (reference, w) = Reference::of(&q, &p);
             work += w.0 + FLOW_WORK + 12.0;
             let ((rh, kh), sizes) = reference.reach(r, kappa, half, hm, &[0.0; 3]);
             let moved = apart(&rh, &p);
@@ -243,9 +224,6 @@ impl Reference {
 #[cfg(test)]
 mod tests;
 
-/// LIMIT STUDY F: `Reference::of` by a cyclic Jacobi on the stack (no `Mat`, no `eigh` allocation).
-pub(crate) static REF_STACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 /// The symmetrized Hessian's eigenvalues (ascending) and unit eigenvectors (axes[i] the i-th), cyclic Jacobi to round-off.
 fn jacobi3(q: &Quadratic) -> ([f64; 3], [[f64; 3]; 3]) {
     let mut a = [[0.0f64; 3]; 3];
@@ -291,9 +269,4 @@ fn jacobi3(q: &Quadratic) -> ([f64; 3], [[f64; 3]; 3]) {
     let vals = [a[idx[0]][idx[0]], a[idx[1]][idx[1]], a[idx[2]][idx[2]]];
     let col = |j: usize| [v[0][j], v[1][j], v[2][j]];
     (vals, [col(idx[0]), col(idx[1]), col(idx[2])])
-}
-
-thread_local! {
-    /// LIMIT_S: the stack form acts only inside the prototype's step (set around its `Reference::at`).
-    pub(crate) static REF_SCOPE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }

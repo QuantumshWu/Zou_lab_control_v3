@@ -11,8 +11,7 @@
 //!   `MOST_STEPS` steps; still unstable there, the request is refused with its message.
 //! - **What runs**: the first trajectory of each of the first `SCOUT_GROUPS` = 11 groups, in pairs at τ₀ and 2τ₀ -- the
 //!   same trajectory, the same jumps' draws, the same Brownian path; 11 groups match the pilot's 88 trajectories
-//!   【R2 §2.3】. Both read at every analysis candidate (`Runner::candidates`), the run level's states kept, the
-//!   companion's not. The pair reads the step error per look (the pilot's same function, `pilot::pair`), from which
+//!   【R2 §2.3】. Both read at every analysis candidate (`Runner::candidates`). The pair reads the step error per look (the pilot's same function, `pilot::pair`), from which
 //!   the pilot takes its first level (`pilot::first_rung`).
 //! - **`Scouted`**: the trajectories, the companions, the τ/2τ readings and the walked nodes the tables are bought on.
 
@@ -22,7 +21,7 @@ use crate::product::{interim, Accounting};
 use crate::result::Assembly;
 use crate::observe::{time_run, Schedule};
 use crate::pilot::{first_rung, pair};
-use crate::runs::{Ask, Runner};
+use crate::runs::Runner;
 use crate::setup::Setup;
 use motion_core::units::{GROUP, MOST_STEPS};
 use motion_core::Work;
@@ -144,10 +143,10 @@ pub(crate) fn scout(runner: &Runner, model: &Model, ladder: &Ladder, outbox: &mu
     let mut progress = Progress::default();
     let mut runs = Vec::new();
     let candidates = runner.candidates();
-    let mut work = runner.run_chunked(model, &numbers, tau, Ask { points: &candidates, states: true }, &mut runs, &mut |done| {
+    let mut work = runner.run_chunked(model, &numbers, tau, &candidates, &mut runs, &mut |done| {
         interim(runner, &accounting, &assembly, done, tau, &mut progress, outbox)
     });
-    let (companions, w) = runner.run(model, &numbers, 2.0 * tau, Ask { points: &candidates, states: false });
+    let (companions, w) = runner.run(model, &numbers, 2.0 * tau, &candidates);
     work += w;
     let companions: Vec<Outcome> = companions.into_iter().map(|(_, o)| o).collect();
     let paired: Vec<(Trajectory, Outcome)> = runs.iter().map(|(t, _)| t.clone()).zip(companions.iter().cloned()).collect();

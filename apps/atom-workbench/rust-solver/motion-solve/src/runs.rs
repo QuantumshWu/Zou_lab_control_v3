@@ -20,16 +20,6 @@ use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-/// What a run asks of its trajectories besides their outputs: the analysis times read on the way (their windows
-/// added, `Schedule::with_points`), and whether their states are kept for a later reader (`Trajectory::state_at`: the
-/// selection's walks, the recheck, the pricing; AUDIT2_FINAL E11 -- a trajectory nobody reads the states of stores
-/// none).
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Ask<'p> {
-    pub points: &'p [f64],
-    pub states: bool,
-}
-
 /// The run's trajectories' common inputs (spec intro).
 pub(crate) struct Runner<'a> {
     pub setup: &'a Setup,
@@ -69,13 +59,11 @@ impl<'a> Runner<'a> {
         work
     }
 
-    /// The trajectory of a number, its states kept on the schedule's lattice or not at all. Precondition: its group
-    /// drawn.
-    fn trajectory(&self, number: u64, states: bool) -> Trajectory {
+    /// The trajectory of a number. Precondition: its group drawn.
+    fn trajectory(&self, number: u64) -> Trajectory {
         let group = number / GROUP as u64;
         let start = self.starts.lock().unwrap()[&group][(number % GROUP as u64) as usize];
-        let spacing = if states { self.schedule.spacing } else { f64::INFINITY };
-        Trajectory { start, seed: self.seed, lattice: self.lattice, end: self.schedule.end, spacing }
+        Trajectory { start, seed: self.seed, lattice: self.lattice, end: self.schedule.end }
     }
 
     /// The analysis times' candidates (`15_stats.md` §5; the old engine's `grid`, solve.rs l.2221): the step ends
@@ -96,22 +84,22 @@ impl<'a> Runner<'a> {
         (1..=last).map(|m| if m == last { end } else { m as f64 * self.lattice }).collect()
     }
 
-    /// The trajectories of the numbers run on the model at τ, in the numbers' order, read at the outputs and at what
-    /// `ask` asks: the same trajectories bit for bit whatever is read (the readings are bystanders), the readings at the
-    /// points besides. Guarantee: bit-for-bit the same whatever the threads. Work: the draws' and the trajectories',
+    /// The trajectories of the numbers run on the model at τ, in the numbers' order, read at the outputs and at the
+    /// analysis times `points` (their windows added, `Schedule::with_points`): the same trajectories bit for bit whatever
+    /// is read (the readings are bystanders), the readings at the points besides. Guarantee: bit-for-bit the same whatever the threads. Work: the draws' and the trajectories',
     /// summed in order.
-    pub fn run(&self, model: &Model, numbers: &[u64], tau: f64, ask: Ask) -> (Vec<(Trajectory, Outcome)>, Work) {
+    pub fn run(&self, model: &Model, numbers: &[u64], tau: f64, points: &[f64]) -> (Vec<(Trajectory, Outcome)>, Work) {
         let extended;
-        let (stops, reads) = if ask.points.is_empty() {
+        let (stops, reads) = if points.is_empty() {
             (&self.schedule.stops, &self.schedule.reads)
         } else {
-            extended = self.schedule.with_points(ask.points);
+            extended = self.schedule.with_points(points);
             (&extended.0, &extended.1)
         };
         let mut groups: Vec<u64> = numbers.iter().map(|&n| n / GROUP as u64).collect();
         groups.dedup();
         let mut work = self.draw(&groups);
-        let trajectories: Vec<Trajectory> = numbers.iter().map(|&n| self.trajectory(n, ask.states)).collect();
+        let trajectories: Vec<Trajectory> = numbers.iter().map(|&n| self.trajectory(n)).collect();
         let runs: Vec<(Trajectory, Outcome)> = trajectories
             .into_par_iter()
             .map(|t| {
@@ -125,21 +113,21 @@ impl<'a> Runner<'a> {
         (runs, work)
     }
 
-    /// `run` in chunks of whole groups, `between` called after each chunk with every run so far (for the checkpoints,
-    /// `18_solve.md` §6). The chunks change nothing of the result. Work: `run`'s.
+    /// `run` in chunks of whole groups, `between` called after each chunk with every run so far (for the interim
+    /// results, `18_solve.md` §6). The chunks change nothing of the result. Work: `run`'s.
     pub fn run_chunked(
         &self,
         model: &Model,
         numbers: &[u64],
         tau: f64,
-        ask: Ask,
+        points: &[f64],
         done: &mut Vec<(Trajectory, Outcome)>,
         between: &mut dyn FnMut(&[(Trajectory, Outcome)]),
     ) -> Work {
         let chunk = GROUP * rayon::current_num_threads().max(1);
         let mut work = Work::default();
         for part in numbers.chunks(chunk) {
-            let (runs, w) = self.run(model, part, tau, ask);
+            let (runs, w) = self.run(model, part, tau, points);
             work += w;
             done.extend(runs);
             between(done);

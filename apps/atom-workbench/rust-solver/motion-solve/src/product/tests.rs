@@ -17,14 +17,6 @@ fn batch_size_at_most_doubles_in_whole_groups() {
 }
 
 #[test]
-fn fast_items_only_where_drawn() {
-    assert!(fast_items((0.0, 0.0)).is_empty());
-    let v = fast_items((0.02, 0.0));
-    assert_eq!(v.len(), 1);
-    assert_eq!(v[0].estimate, 0.02);
-}
-
-#[test]
 fn items_take_each_part_at_its_largest_share() {
     let read = motion_stats::Read { x: 0.0, se: 0.0, nu: 1.0 };
     let look = |model: f64, step: f64, statistics: f64, target: f64| Look {
@@ -101,7 +93,7 @@ fn the_lifts_tail_is_in_the_readings_account() {
     assert!((held_lift(&runs, 1.0) - 0.004).abs() < 1e-15);
     assert!((held_lift(&runs, 2.0) - 0.002).abs() < 1e-15, "the lost one counted, its rows none");
     assert_eq!(held_lift(&runs, 2.5), 0.0);
-    let s = Strict { uncounted: 0.0, dropped: 0.0, deviation: (0.0, 0.0), rate: (0.0, 0.0), lifted: 0.003, kinetic: 0.0, fast: 0.0 };
+    let s = Strict { uncounted: 0.0, dropped: 0.0, deviation: (0.0, 0.0), rate: (0.0, 0.0), lifted: 0.003, kinetic: 0.0 };
     assert_eq!(s.bound(Quantity::Row(3), 0.4, 0.0, [0.0; 3], [0.0; 3]), 0.003);
     assert_eq!(s.bound(Quantity::Loss, 0.1, 0.0, [0.0; 3], [0.0; 3]), 0.0);
     assert_eq!(s.bound(Quantity::Temperature, 10.0, 0.0, [0.0; 3], [0.0; 3]), 0.0);
