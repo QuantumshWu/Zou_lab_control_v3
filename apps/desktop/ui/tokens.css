@@ -207,7 +207,9 @@
   --tab-label-h: calc(max(26px, round(calc(32px * var(--fluent)), 1px)) * var(--qt));        /* _tab_label_height */
   --tab-underline: calc(max(2px, round(calc(2px * var(--fluent)), 1px)) * var(--qt));        /* _tab_underline */
   --tab-close: calc(round(up, max(14px, round(calc(18px * var(--fluent)), 1px)), 2px) * var(--qt)); /* close disk, scaled_even_px(18) */
-  --lane-h: var(--table-row-h);                                                              /* LaneView: one waveform lane, a table row high */
+  --lane-h: var(--table-row-h);
+  --splitter-size: var(--row-gap);                                                            /* FluentSplitter: its handle as wide as the gap it stands in */
+  --splitter-grip: calc(2 * var(--control));                                                  /* its grip's length, the divider's ink on the handle's middle */                                                              /* LaneView: one waveform lane, a table row high */
   --tab-floor: calc(max(28px, round(calc(34px * var(--fluent)), 1px)) * var(--qt));          /* overflow cap floor */
   --tab-overflow: calc(max(20px, round(calc(26px * var(--fluent)), 1px)) * var(--qt));       /* the corner ⋯ */
   --tab-overflow-margin: calc(max(4px, round(calc(6px * var(--fluent)), 1px)) * var(--qt));
@@ -320,7 +322,15 @@
   --addr-popup-min-h: calc(max(200px, round(calc(220px * var(--fluent)), 1px)) * var(--qt));
   --addr-board-min-w: calc(round(calc(420px * var(--fluent)), 1px) * var(--qt));   /* the header's Card popup */
   --addr-board-min-h: calc(max(200px, round(calc(260px * var(--fluent)), 1px)) * var(--qt));
-  --addr-shape-h: calc(max(140px, round(calc(200px * var(--fluent)), 1px)) * var(--qt));     /* the picked shape's lanes */
+  /* The Program page: the table two thirds of the room, the lanes the rest (the operator moves the splitter); the
+   * table never less than its header and five rows, the summary, issues and lanes never less than four lanes. */
+  --addr-program-share: 0.667;
+  --addr-program-least: calc(var(--table-header-h) + 5 * (var(--control) + 2 * var(--edge)));
+  --addr-lanes-least: calc(var(--control) + 2 * var(--font-line) + 2 * var(--row-gap) + var(--table-header-h) + 4 * var(--lane-h) + 2 * var(--edge));
+  /* The Shapes page: the library two thirds, the picked shape's picture the rest. */
+  --addr-shapes-share: 0.667;
+  --addr-shapes-least: calc(var(--table-header-h) + 3 * (var(--control) + 2 * var(--edge)));
+  --addr-shape-least: calc(max(140px, round(calc(160px * var(--fluent)), 1px)) * var(--qt));
   /* The Task Console's Diagnostics popup: a paragraph, one field, a line and two commands. */
   --diagnostics-min-w: calc(round(calc(430px * var(--fluent)), 1px) * var(--qt));
   --diagnostics-min-h: calc(max(260px, round(calc(260px * var(--fluent)), 1px)) * var(--qt));

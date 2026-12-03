@@ -13,7 +13,7 @@
 // its `addressing_editor` notice); this page draws what the notice states and
 // sends what the operator does -- it compiles and checks nothing.
 import {
-  CheckCombo, ComboBox, GroupBox, LaneView, Menu, PathEdit, TableView, Popup, Readout, readoutText, Segmented, StatusStrip, TabWidget, command, element, form, frame,
+  CheckCombo, ComboBox, GroupBox, LaneView, Menu, PathEdit, Splitter, TableView, Popup, Readout, readoutText, Segmented, StatusStrip, TabWidget, command, element, form, frame,
   prompt, row, ruledList, setElided, setState, setText, setTitle, spinBox, statusDot, summary, timeText,
   type Lane, type SpinBox, type StatusWord, type Value, type Command as Button,
 } from "../fluent/index.js";
@@ -118,7 +118,7 @@ const gateKey = (path: readonly number[], gate: number): string => `${pathKey(pa
 /** A row's number as the device's issues say it: "row 3", "row 3, period 1", "gate 2". */
 const pathWords = (path: readonly number[]): string => path.map(at => at + 1).join(".");
 const isWait = (period: Period): boolean => !period.gates.length;
-/** A gate with nothing chosen yet (Add period, Add entry): the library's first shape. */
+/** A gate with nothing chosen yet (Add period, Add gate): the library's first shape. */
 const newGate = (shape: string): Gate => ({ tones: [], shape, scale: 0, phase: 0 });
 
 // ------------------------------------------------------------------ the window
@@ -156,7 +156,7 @@ class AddressingEditorWindow implements View {
   private program: TableView<Entry>;
   private addPeriod: Button = command("Add period", () => this.addPeriodAfter(false), { title: "A period after the picked one: gates that start together (one to begin with)" });
   private addWait: Button = command("Add wait", () => this.addPeriodAfter(true), { title: "A period with no gates after the picked one: every tone at its idle for the length typed in its Duration" });
-  private addEntry: Button = command("Add entry", () => this.addGateTo(), { title: "A gate in the picked period: a shape on some tones, from the period's start" });
+  private addGate: Button = command("Add gate", () => this.addGateTo(), { title: "Add a gate to the picked period (after the picked gate): a shape on some tones, from the period's start. A wait picked becomes a period, as long as its longest gate" });
   private group: Button = command("Repeat", () => this.groupOrUngroup(), { words: ["Repeat", "Ungroup"] });
   private up: Button = command("Move up", () => this.move(-1));
   private down: Button = command("Move down", () => this.move(1));
@@ -172,6 +172,8 @@ class AddressingEditorWindow implements View {
   private peakLabel = element("span", "row-label", "Peak sum");
   private issues = element("div", "addr-issues");
   private lanes = new LaneView();
+  /** The program table and its lanes (the share kept while the window lives: a page shown again keeps it). */
+  private programSplit: Splitter;
   // Tones
   private toneTable: TableView<Tone>;
   private frequencyUnits = new ComboBox(value => { this.frequencyUnit = String(value); this.show(); });
@@ -197,6 +199,7 @@ class AddressingEditorWindow implements View {
   private shapeView = new LaneView({ fill: true });
   private shapeBox = new GroupBox("Shape");
   private shapeSummary = summary();
+  private shapesSplit: Splitter;
   // the strip
   private strip = new StatusStrip();
   private revert: Button = command("Revert", () => this.send("revert", {}, "Reverting to the saved configuration…"),
@@ -242,7 +245,7 @@ class AddressingEditorWindow implements View {
     this.timeUnits.root.classList.add("unit-picker");
     this.timeUnits.setChoices(TIME_UNITS.map(([unit]) => [unit, unit] as [Value, string]));
     this.timeUnits.value = this.timeUnitName;
-    edits.append(this.addPeriod.root, this.addWait.root, this.addEntry.root, this.group.root, this.up.root, this.down.root, this.duplicate.root, this.remove.root, element("span", "spacer"),
+    edits.append(this.addPeriod.root, this.addWait.root, this.addGate.root, this.group.root, this.up.root, this.down.root, this.duplicate.root, this.remove.root, element("span", "spacer"),
       element("span", "row-label", "Time in"), this.timeUnits.root, this.fileButton.root);
     this.csvSegment = new NumberBox("Segment length (ns)", true, () => [1, null], () => this.tickNs());
     const csv = form("addr-popup-form");
@@ -270,7 +273,11 @@ class AddressingEditorWindow implements View {
     lanesCard.append(this.lanes.root);
     // A gate picked on the lanes: its row shown (its period and block unfolded) and picked.
     this.lanes.picked = key => { const [path = ""] = key.split(":"); this.collapsed.delete(path); this.collapsed.delete(path.split(".")[0]!); this.gate = key; this.show(); this.program.pick(key); };
-    programPage.append(edits, this.program.root, timing, this.issues, lanesCard);
+    // The table above, what it compiles to and the lanes below, the operator's splitter between them (the table two
+    // thirds of the room by default: the program is what is edited here).
+    this.programSplit = new Splitter([this.program.root], [timing, this.issues, lanesCard],
+      { share: "--addr-program-share", least: ["--addr-program-least", "--addr-lanes-least"], title: "Drag to share the room between the program and its lanes; double-click for the usual share" });
+    programPage.append(edits, this.programSplit.root);
     // Tones
     this.toneTable = new TableView<Tone>([
       { key: "index", title: "Tone", text: tone => String(tone.index), fit: "000" },
@@ -329,7 +336,9 @@ class AddressingEditorWindow implements View {
     this.shapeBox.root.classList.add("addr-shape");
     this.shapeBox.header.append(this.shapeSummary);
     this.shapeBox.body.append(this.shapeView.root);
-    shapesPage.append(shapeBar, this.shapeTable.root, this.shapeBox.root);
+    this.shapesSplit = new Splitter([this.shapeTable.root], [this.shapeBox.root],
+      { share: "--addr-shapes-share", least: ["--addr-shapes-least", "--addr-shape-least"], title: "Drag to share the room between the library and the picked shape; double-click for the usual share" });
+    shapesPage.append(shapeBar, this.shapesSplit.root);
     this.shapeSample = new NumberBox("Length per point (ns)", true, () => [1, null], () => this.tickNs());
     this.shapeName.type = "text";
     this.shapeName.spellcheck = false;
@@ -681,7 +690,7 @@ class AddressingEditorWindow implements View {
     this.group.text = entry?.kind === "block" ? "Ungroup" : "Repeat";
     this.group.title = entry?.kind === "block" ? "Give this block's periods back to the program" : "Repeat this period as a block (one level: a block holds periods)";
     this.addPeriod.disabled = this.addWait.disabled = !live || !output;
-    this.addEntry.disabled = !live || !entry || entry.kind === "block";
+    this.addGate.disabled = !live || !entry || entry.kind === "block";
     this.group.disabled = !live || !entry || entry.kind === "gate" || entry.path.length !== 1;
     for (const button of [this.up, this.down, this.duplicate, this.remove]) button.disabled = !live || !entry;
     this.fileButton.disabled = !live || !output;

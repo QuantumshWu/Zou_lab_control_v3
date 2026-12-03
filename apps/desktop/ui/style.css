@@ -757,12 +757,13 @@ body.carrying, body.carrying * { cursor: grabbing !important; }
 .addr-program .table-row:not(.wait) > [data-column="duration"] { color: var(--muted-ink); }
 .addressing-editor .table-row.noted > [data-column="note"] { color: var(--orange-dark); }
 /* The lanes: every tone of the program on one time axis. */
-.addr-lanes-card { flex: 1 1 0; min-height: calc(var(--table-header-h) + 4 * var(--lane-h)); display: flex; overflow: hidden; }
-.addr-shape { flex: none; height: var(--addr-shape-h); }
+.addr-lanes-card { flex: 1 1 0; min-height: 0; display: flex; overflow: hidden; }
+/* In a splitter's pane a table, the lanes and the picked shape fill what the pane is given (its least size the
+ * splitter's token). */
+.addressing-editor .split-pane > .table-view { flex: 1 1 0; min-height: 0; max-height: none; }
+.addr-shape { flex: 1 1 0; min-height: 0; }
 .addr-shape > .group-body { flex: 1; min-height: 0; }
 .addr-shape .title-row .summary-text { text-align: left; }
 .addr-board-form .readout-edit { padding-left: 0; }
 .addr-check { margin: 0; }
-/* The program table as tall as its rows up to a share of the page; the lanes take the rest. */
-.table-view.addr-program { flex: 0 1 auto; max-height: 45%; }
 .addr-board-form .addr-checks { grid-column: 1 / -1; }

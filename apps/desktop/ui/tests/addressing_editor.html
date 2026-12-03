@@ -138,17 +138,17 @@ try {
    [...list.querySelectorAll('.check-menu-item')].find(n=>n.textContent==='14 · row 2').click();combo.click();await wait();
    equal(lastProgram().items[1].gates[0].tones,[7,8,9,10,11,12,13,14],'tones');
  });
- await check('Add period, Add wait, Add entry, Move, Duplicate, Repeat and Remove act on the picked row',async()=>{
-   const words=['Add period','Add wait','Add entry','Repeat','Move up','Move down','Duplicate','Remove'];
+ await check('Add period, Add wait, Add gate, Move, Duplicate, Repeat and Remove act on the picked row',async()=>{
+   const words=['Add period','Add wait','Add gate','Repeat','Move up','Move down','Duplicate','Remove'];
    t.pick(t.rows()[0]);equal([...t.page().querySelectorAll('.addr-toolbar:not(.addr-summary) > button')].slice(0,8).map(n=>(n.querySelector('.words > .current')??n).textContent.trim()),words,'the commands');
    const fresh={tones:[],shape:'gauss',scale:0,phase:0};
    t.pick(t.rows()[1]);t.button('Add period').click();
    equal(lastProgram().items[1],{gates:[fresh]},'a period after the picked gate\'s');
    t.pick(t.rows()[0]);t.button('Add wait').click();equal(lastProgram().items[1],{gates:[]},'a wait after the picked period');
    t.pick(t.rows()[6]);t.button('Add wait').click();equal(lastProgram().items[3].items[1],{gates:[]},'a wait in the block, after its period');
-   t.pick(t.rows()[7]);t.button('Add entry').click();equal(lastProgram().items[3].items[0].gates,[program[3].items[0].gates[0],fresh,program[3].items[0].gates[1]],'an entry after the picked gate');
-   t.pick(t.rows()[4]);t.button('Add entry').click();equal(lastProgram().items[2],{gates:[fresh]},'an entry in a wait: a period, its length its gates\'');
-   t.pick(t.rows()[5]);assert(t.button('Add entry').disabled,'Add entry on a block');
+   t.pick(t.rows()[7]);t.button('Add gate').click();equal(lastProgram().items[3].items[0].gates,[program[3].items[0].gates[0],fresh,program[3].items[0].gates[1]],'a gate after the picked gate');
+   t.pick(t.rows()[4]);t.button('Add gate').click();equal(lastProgram().items[2],{gates:[fresh]},'a gate in a wait: a period, its length its gates\'');
+   t.pick(t.rows()[5]);assert(t.button('Add gate').disabled,'Add gate on a block');
    t.pick(t.rows()[8]);t.button('Move up').click();
    equal(lastProgram().items[3].items[0].gates.map(g=>g.shape),['ramp','gauss'],'a gate moved inside its period');
    t.pick(t.rows()[2]);t.button('Move down').click();equal(lastProgram().items.slice(1,3),[program[2],program[1]],'a period moved');
@@ -162,7 +162,7 @@ try {
    t.pick(t.rows()[3]);t.button('Remove',t.page()).click();equal(lastProgram().items[1].gates,[],'a gate removed');
    t.pick(t.rows()[12]);t.button('Remove',t.page()).click();equal(lastProgram().items.length,program.length-1,'a wait removed');
  });
- await check('an empty entry (Add entry) is a draft: the compiler\'s issue is listed and Write is held, the row kept',async()=>{
+ await check('an empty gate (Add gate) is a draft: the compiler\'s issue is listed and Write is held, the row kept',async()=>{
    const empty={tones:[],shape:'gauss',scale:0,phase:0};
    const awg0=output(0,[...program,period(empty),{gates:[]},period(gate(range(0,7),'gone',100))],{compiled:{...output(0,program).compiled,ok:false,issues:['AWG0 (DAC1) row 9, gate 1 has no tones']}});
    t.notify(state({awgs:[awg0,output(1,program.slice(0,2))]}));await frame();
@@ -345,7 +345,7 @@ try {
    same(before,boxes(steady()),'the Tones page\'s longer numbers');
    t.show('Program');t.notify(state());await frame();
  });
- await check('what looks right is checked: no texts overlap, a control\'s text and a cell\'s editor are centred, a cell typed into keeps its text in place (visual_invariants.js), on every page',async()=>{
+ await check('what looks right is checked: no texts overlap, a control\'s text and a cell\'s editor are centred, a cell typed into keeps its text in place, nothing outside its padding or scrolling where it should not (visual_invariants.js), on every page and in every popup',async()=>{
    const V=window.visualInvariants,failures=[];
    const look=async(what)=>{await frame();await frame();failures.push(...V.check(t.view.root).map(f=>`${what}: ${f}`))};
    t.notify(state());t.show('Program');await look('Program');
@@ -366,6 +366,59 @@ try {
    for(const column of ['label','frequency','idle','phase'])await typed(t.rows()[7].querySelector(`[data-column="${column}"]`),`Tones ${column}`);
    t.show('Shapes');await look('Shapes');
    await typed(t.rows()[0].querySelector('[data-column="sample"]'),'Shapes length per point');
+   // Every popup, menu and dialog opened in turn, the whole page looked at with it: nothing outside its padding, no
+   // scroll bar it does not declare (rules (vi), (vii)), its words centred and apart.
+   const shut=async()=>{document.querySelectorAll(':popover-open').forEach(node=>node.hidePopover());document.querySelectorAll('dialog[open]').forEach(node=>node.close());await frame()};
+   const opened=async(what,open)=>{await shut();await open();await frame();await frame();
+     if(!document.querySelector(':popover-open, dialog[open]'))failures.push(`${what}: did not open`);
+     failures.push(...V.check(document).map(f=>`${what}: ${f}`));await shut()};
+   await opened('Import shape…',()=>t.button('Import shape…').click());
+   await opened('Rename…',()=>t.button('Rename…').click());
+   t.show('Program');await frame();
+   await opened('File… menu',()=>t.button('File…').click());
+   await opened('Import vendor CSV…',async()=>{t.button('File…').click();await frame();t.button('Import vendor CSV…',document.querySelector('.menu:popover-open')).click()});
+   await opened('Card',()=>t.$('.header > button:last-child').click());
+   await opened('a gate\'s tones',()=>t.rows()[1].querySelector('.check-combo').click());
+   t.show('Tones');await frame();
+   await opened('Fill frequencies…',()=>t.button('Fill frequencies…').click());
+   t.show('Program');await frame();
+   equal(failures,[],'visual invariants');
+ });
+ await check('the program has most of the page: a splitter between it and its lanes, dragged, keyed, reset, kept across pages; the Shapes page alike',async()=>{
+   t.notify(state());t.show('Program');await frame();await frame();
+   const split=t.page().querySelector('.splitter'),handle=split.querySelector(':scope > .split-handle');
+   const [top,bottom]=[...split.querySelectorAll(':scope > .split-pane')];const height=node=>node.getBoundingClientRect().height;
+   assert(top.contains(t.page().querySelector('.addr-program'))&&bottom.contains(t.page().querySelector('.addr-lanes-card')),'the table above, the lanes below');
+   const share=()=>height(top)/(height(top)+height(bottom));
+   assert(Math.abs(share()-0.667)<0.02,`the table's share by default: ${share().toFixed(3)}`);
+   assert(height(top)>=t.page().querySelector('.table-row.head').getBoundingClientRect().height+5*t.rows()[0].getBoundingClientRect().height-0.5,'fewer than five rows shown');
+   const failures=[];const look=async what=>{await frame();await frame();failures.push(...window.visualInvariants.check(t.view.root).map(f=>`${what}: ${f}`))};
+   await look('default');
+   // Dragged up by 200 px: the table smaller, the lanes larger by as much.
+   const [a,b]=[height(top),height(bottom)],grip=handle.getBoundingClientRect(),y=grip.top+grip.height/2;
+   handle.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,button:0,pointerId:7,clientY:y}));
+   handle.dispatchEvent(new PointerEvent('pointermove',{bubbles:true,pointerId:7,clientY:y-200}));
+   handle.dispatchEvent(new PointerEvent('pointerup',{bubbles:true,pointerId:7,clientY:y-200}));await frame();
+   assert(Math.abs(height(top)-(a-200))<1.5&&Math.abs(height(bottom)-(b+200))<1.5,`dragged: ${height(top)} / ${height(bottom)} from ${a} / ${b}`);
+   await look('dragged');
+   // Dragged past the top: held at the table's least size.
+   handle.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,button:0,pointerId:7,clientY:y-200}));
+   handle.dispatchEvent(new PointerEvent('pointermove',{bubbles:true,pointerId:7,clientY:0}));
+   handle.dispatchEvent(new PointerEvent('pointerup',{bubbles:true,pointerId:7,clientY:0}));await frame();
+   const least=parseFloat(getComputedStyle(top).minHeight);assert(Math.abs(height(top)-least)<1.5,`held at its least: ${height(top)} for ${least}`);
+   await look('at its least');
+   // A key moves it a control's height; the page shown again keeps the share; a double click puts the default back.
+   handle.focus();const before=height(top);handle.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown',bubbles:true}));await frame();
+   assert(height(top)>before+10,'ArrowDown did not move it');
+   const kept=height(top);t.show('Tones');await frame();t.show('Program');await frame();await frame();
+   assert(Math.abs(height(top)-kept)<1,'the share not kept across pages');
+   handle.dispatchEvent(new MouseEvent('dblclick',{bubbles:true}));await frame();
+   assert(Math.abs(share()-0.667)<0.02,`a double click: ${share().toFixed(3)}`);
+   // The Shapes page: the library above, the picked shape below, two thirds and a third.
+   t.show('Shapes');await frame();await frame();
+   const [library,picture]=[...t.page().querySelectorAll('.splitter > .split-pane')];
+   assert(Math.abs(height(library)/(height(library)+height(picture))-0.667)<0.02,'the Shapes page\'s share');
+   await look('Shapes');
    t.show('Program');await frame();
    equal(failures,[],'visual invariants');
  });
