@@ -142,8 +142,8 @@ try {
  await check('the summary says what the program compiles to: duration, segments, resolution, peak sum and its segment',async()=>{
    const facts=[...t.page().querySelectorAll('.addr-summary .readout-edit')].map(n=>n.textContent);
    const duration=compile(program).duration_ns;
-   equal(facts,[`${Number((duration/1e3).toPrecision(6))} µs`,`${Math.ceil(duration/SEGMENT_NS)} / 4096`,"248 ns (set by AWG0 (DAC1)'s shape 'gauss' (248 ns samples))",'28000 / 32767, segment 1234'],'facts');
-   assert(t.page().querySelector('.addr-issues').hidden,'issues shown with none');
+   equal(facts,[`${Number((duration/1e3).toPrecision(6))} µs`,`${Math.ceil(duration/SEGMENT_NS)} / 4096`,'28000 / 32767, segment 1234',"248 ns (set by AWG0 (DAC1)'s shape 'gauss' (248 ns samples))"],'facts');
+   equal([...t.page().querySelectorAll('.addr-issue')].map(n=>n.textContent),['No issues: the program compiles.'],'no issues said');
    // The resolution is derived from the program: there is no segment length to type.
    equal(t.page().querySelectorAll('.addr-summary input').length,0,'no segment length box');
    assert(![...t.page().querySelectorAll('.row-label')].some(n=>/Segment length/.test(n.textContent)),'no Segment length label');
@@ -162,8 +162,8 @@ try {
  await check('an output that does not compile: its issues listed, its peak sum red, Write held and saying why',async()=>{
    t.$$('.header .segmented button')[1].click();await frame();
    const issues=[...t.page().querySelectorAll('.addr-issue')].map(n=>n.textContent);equal(issues,bad().compiled.issues,'issues');
-   assert(t.page().querySelector('.addr-summary .readout-edit:last-child').classList.contains('error'),'peak not red');
-   equal(t.page().querySelector('.addr-summary .readout-edit:last-child').textContent,'39600 / 32767, segment 0','peak');
+   assert(t.page().querySelectorAll('.addr-summary .readout-edit')[2].classList.contains('error'),'peak not red');
+   equal(t.page().querySelectorAll('.addr-summary .readout-edit')[2].textContent,'39600 / 32767, segment 0','peak');
    assert(t.button('Write to card').disabled,'Write enabled');assert(t.button('Write to card').title.startsWith('AWG1 (DAC2): AWG1 (DAC2) row 2: its gap of 102 ns'),'Write says nothing');
    t.$$('.header .segmented button')[0].click();await frame();
  });
@@ -265,6 +265,49 @@ try {
    assert(t.$('.header').textContent.includes('started (plays its sequence once)'),'a started output with once');
    t.notify(state());await frame();
  });
+ await check('nothing moves: editing a cell, longer values, the summary numbers, issues, a dirty Write, the card\'s temperature',async()=>{
+   const box=node=>{const r=node.getBoundingClientRect();return [r.left,r.top,r.width,r.height]};
+   const boxes=nodes=>nodes.map(box);
+   const same=(before,after,what)=>before.forEach((b,i)=>b.forEach((v,k)=>assert(Math.abs(v-after[i][k])<=0.5,
+     `${what}: element ${i} moved or resized (${['left','top','width','height'][k]} ${v.toFixed(2)} -> ${after[i][k].toFixed(2)})`)));
+   t.notify(state());t.show('Program');await frame();await frame();
+   const steady=()=>[t.page().querySelector('.table-view'),...t.page().querySelectorAll('.table-row.head > *'),...t.rows().slice(0,3).flatMap(r=>[r,...r.children]),
+     ...t.page().querySelectorAll('.addr-summary > *'),t.page().querySelector('.addr-lanes-card'),...t.$$('.strip-trailing > button'),t.$('.header > button:last-child')].filter(Boolean);
+   const edit=async(cell,text)=>{
+     const before=boxes(steady());
+     cell.dispatchEvent(new MouseEvent('dblclick',{bubbles:true}));await frame();
+     const input=cell.querySelector('input');assert(input,`no editor in ${cell.dataset.column}`);
+     same(before,boxes(steady()),`opening the ${cell.dataset.column} editor`);
+     input.value=text;input.dispatchEvent(new Event('input',{bubbles:true}));await frame();
+     same(before,boxes(steady()),`typing ${text} into ${cell.dataset.column}`);
+     input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));await frame();
+     same(before,boxes(steady()),`committing ${cell.dataset.column}`);
+   };
+   for(const column of ['scale','phase','gap'])await edit(t.rows()[0].querySelector(`[data-column="${column}"]`),'-1234567.891');
+   // The device's longer numbers, the summary's numbers from one digit to many, issues where there were none.
+   let before=boxes(steady());
+   const long=output(0,[gate(range(0,7),'gauss',32767,123456789,{phase:-16383}),...program.slice(1)]);
+   long.compiled={...long.compiled,duration_ns:16_760_000,segments_used:4095,peak_sum:32767,peak_segment:4095};
+   t.notify(state({awgs:[long,bad()]}));await frame();await frame();
+   same(before,boxes(steady()),'the device\'s longer numbers');
+   const short=output(0,program);short.compiled={...short.compiled,duration_ns:4,segments_used:1,peak_sum:5,peak_segment:0};
+   t.notify(state({awgs:[short,bad()]}));await frame();await frame();
+   same(before,boxes(steady()),'the summary\'s one-digit numbers');
+   const issued=output(0,program);issued.compiled={...issued.compiled,ok:false,issues:['AWG0 (DAC1) row 7 has no tones','AWG0 (DAC1) row 2: its gap is not a whole number of 4 ns']};
+   t.notify(state({awgs:[issued,bad()]}));await frame();await frame();
+   same(before,boxes(steady()),'issues appearing');
+   t.notify(state({write_enabled:true,dirty:true,awgs:[output(0,program),output(1,program.slice(0,2))]}));await frame();await frame();
+   before=boxes(steady());
+   t.notify(state({write_enabled:true,dirty:false,board:{...state().board,temperature_c:-5.75},awgs:[output(0,program),output(1,program.slice(0,2))]}));await frame();await frame();
+   same(before,boxes(steady()),'Write no longer dirty, another temperature');
+   // The Tones page: each typed column, then a longer frequency from the device.
+   t.show('Tones');await frame();await frame();
+   for(const column of ['label','frequency','idle','phase'])await edit(t.rows()[1].querySelector(`[data-column="${column}"]`),column==='label'?'a much longer label than before':'-1234567.891234');
+   before=boxes(steady());
+   t.notify(state({awgs:[{...output(0,program),tones:range(0,49).map(i=>({...tone(i),frequency_hz:1_234_567_891+i,idle:-32768}))},bad()]}));await frame();await frame();
+   same(before,boxes(steady()),'the Tones page\'s longer numbers');
+   t.show('Program');t.notify(state());await frame();
+ });
  await check('a card not open: its commands held, the strip says the editor\'s error',async()=>{
    t.notify(state({open:false,error:'Card 0x170000 not found: found 0x180000'}));await frame();
    for(const words of ['Write to card','Trigger once','Trigger both','All off','Revert','Add gate','File…'])assert(t.button(words).disabled,`${words} enabled`);
@@ -284,6 +327,10 @@ if(shown){
   if(shown==='program'&&query.get('awg')!=='1')t.pick(t.rows()[3]);
   if(shown==='shapes')t.pick(t.rows()[2]);
   if(query.get('board'))t.$('.header > button:last-child').click();
+  // ?edit=<column>: that cell of the first row typed into (a long value), for a picture of the table while editing.
+  const editing=query.get('edit');
+  if(editing){const cell=t.rows()[0].querySelector(`[data-column="${editing}"]`);cell.dispatchEvent(new MouseEvent('dblclick',{bubbles:true}));
+    const input=cell.querySelector('input');if(input){input.value='-1234567.891';input.dispatchEvent(new Event('input',{bubbles:true}))}}
   await wait(100);SpinBox.fit();await frame();await frame();
   document.body.dataset.shot='ready';
 }

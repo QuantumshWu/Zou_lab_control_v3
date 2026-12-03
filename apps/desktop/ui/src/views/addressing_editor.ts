@@ -63,6 +63,12 @@ const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 const FREQUENCY_UNITS: readonly [string, number][] = [["Hz", 1], ["kHz", 1e3], ["MHz", 1e6]];
 const TIME_UNITS: readonly [string, number][] = [["ns", 1], ["µs", 1e3], ["ms", 1e6]];
 const scaleOf = (units: readonly [string, number][], unit: string): number => units.find(([name]) => name === unit)?.[1] ?? 1;
+/** The widest each kind of column shows, so its width never follows what it holds: a 16-bit code, a frequency in
+ * the finest unit's digits, a time in the picked unit, a time read in the unit that suits it (timeText). */
+const CODE_SAMPLE = "-32768";
+const FREQUENCY_SAMPLE = "0000000000.000";
+const TIME_SAMPLE = "-00000000.000";
+const TIME_TEXT_SAMPLE = "000.000 ms";
 /** A whole number of base units in `scale`, every digit it has. */
 const inUnit = (value: number, scale: number): string => String(Number((value / scale).toFixed(Math.max(0, Math.round(Math.log10(scale))))));
 const code = (value: number): string => String(Math.round(value));
@@ -121,7 +127,7 @@ class AddressingEditorWindow implements View {
   private headline = summary();
   // How the chosen output plays once started (Program page, beside its summary).
   private repeatChoice = new Segmented(value => this.send("set_repeat", { awg: this.awg, repeat: String(value) }, "Setting the playback…"));
-  private boardButton: Button = command("Card", () => this.boardPopup.toggle(), { title: "The card: its bus, clock, tone mode, temperature and what is to confirm on hardware" });
+  private boardButton: Button = command("Card", () => this.boardPopup.toggle(), { reserve: ["Card 0x000000 · -000.0 °C"], title: "The card: its bus, clock, tone mode, temperature and what is to confirm on hardware" });
   private boardPopup: Popup;
   private boardValues = new Map<string, Readout>();
   /** The card's location in full (it names the card): wrapping, a line break offered after each `#` of the path. */
@@ -191,18 +197,17 @@ class AddressingEditorWindow implements View {
     this.boardPopup = new Popup(this.boardButton, this.boardForm(), ["--addr-board-min-w", "--addr-board-min-h"]);
     // Program
     this.program = new TableView<Entry>([
-      { key: "at", title: "#", text: entry => pathWords(entry.path) },
-      { key: "tones", title: "Tones", left: true, control: (entry, cell, fresh) => this.tonesCell(entry, cell, fresh) },
-      { key: "shape", title: "Shape", left: true, control: (entry, cell, fresh) => this.shapeCell(entry, cell, fresh) },
-      { key: "scale", editable: entry => !isBlock(entry.item), title: "Scale (code)", text: entry => isBlock(entry.item) ? "" : code(entry.item.scale),
+      { key: "at", title: "#", text: entry => pathWords(entry.path), fit: CODE_SAMPLE },
+      { key: "tones", title: "Tones", left: true, control: (entry, cell, fresh) => this.tonesCell(entry, cell, fresh), width: "var(--signal-combo-w)", grow: 2 },
+      { key: "shape", title: "Shape", left: true, control: (entry, cell, fresh) => this.shapeCell(entry, cell, fresh), width: "var(--kind-combo-w)", grow: 1 },
+      { key: "scale", fit: CODE_SAMPLE, editable: entry => !isBlock(entry.item), title: "Scale (code)", text: entry => isBlock(entry.item) ? "" : code(entry.item.scale),
         commit: (entry, text) => this.editGate(entry, gate => { gate.scale = this.number(text, true) ?? gate.scale; }) },
-      { key: "phase", editable: entry => !isBlock(entry.item), title: "Phase (code)", text: entry => isBlock(entry.item) ? "" : code(entry.item.phase),
+      { key: "phase", fit: CODE_SAMPLE, editable: entry => !isBlock(entry.item), title: "Phase (code)", text: entry => isBlock(entry.item) ? "" : code(entry.item.phase),
         commit: (entry, text) => this.editGate(entry, gate => { gate.phase = this.number(text, true) ?? gate.phase; }) },
-      { key: "gap", editable: entry => !isBlock(entry.item), title: "Gap (µs)", text: entry => isBlock(entry.item) ? "" : inUnit(entry.item.gap_ns, this.timeScale()),
+      { key: "gap", fit: TIME_SAMPLE, editable: entry => !isBlock(entry.item), title: "Gap (µs)", text: entry => isBlock(entry.item) ? "" : inUnit(entry.item.gap_ns, this.timeScale()),
         commit: (entry, text) => this.editGate(entry, gate => { const value = this.number(text, false); if (value !== null) gate.gap_ns = Math.round(value * this.timeScale()); }) },
-      { key: "previous", title: "With previous", left: true, control: (entry, cell, fresh) => this.previousCell(entry, cell, fresh) },
-    ], entry => entry.key, "max-content minmax(max-content, 2fr) minmax(max-content, 1fr) repeat(3, max-content) minmax(max-content, 1fr)",
-    entry => ({ block: isBlock(entry.item), child: entry.child, previous: !isBlock(entry.item) && entry.item.with_previous }));
+      { key: "previous", title: "With previous", left: true, control: (entry, cell, fresh) => this.previousCell(entry, cell, fresh), grow: 1 },
+    ], entry => entry.key, entry => ({ block: isBlock(entry.item), child: entry.child, previous: !isBlock(entry.item) && entry.item.with_previous }));
     this.program.chosen = key => { this.gate = key; this.lanes.reveal(key); this.show(); };
     this.program.root.classList.add("addr-program");
     const programPage = element("div", "addr-page");
@@ -225,8 +230,12 @@ class AddressingEditorWindow implements View {
     this.csvPopup = new Popup(this.fileButton, csv, ["--addr-popup-min-w", "--addr-popup-min-h"]);
     // What the program compiles to; its resolution is derived from the program (no setting).
     const timing = element("div", "addr-toolbar addr-summary");
-    for (const [key, words] of [["duration", "Duration"], ["segments", "Segments"], ["resolution", "Resolution"], ["peak", ""]] as const) {
-      const value = new Readout("", true);
+    // Each number as wide as the widest it can say, so none moves the next; the resolution (and what set it, words
+    // of any length) closes the row and takes what is left, its words cut there and whole in its tooltip.
+    for (const [key, words, samples] of [["duration", "Duration", ["000.000 ms", "000.000 µs", "000.000 ns"]], ["segments", "Segments", ["0000 / 0000"]],
+                                         ["peak", "", ["00000 / 00000, before the trigger", "00000 / 00000, segment 0000"]], ["resolution", "Resolution", []]] as const) {
+      const value = new Readout("", true).reserve(samples);
+      if (key === "resolution") value.root.classList.add("addr-rest");
       this.facts.set(key, value);
       timing.append(key === "peak" ? this.peakLabel : element("span", "row-label", words), value.root);
     }
@@ -238,16 +247,16 @@ class AddressingEditorWindow implements View {
     programPage.append(edits, this.program.root, timing, this.issues, lanesCard);
     // Tones
     this.toneTable = new TableView<Tone>([
-      { key: "index", title: "Tone", text: tone => String(tone.index) },
-      { key: "label", title: "Label", left: true, text: tone => tone.label, commit: (tone, text) => this.setTone(tone, { label: text }) },
-      { key: "frequency", title: "Frequency (MHz)", text: tone => inUnit(tone.frequency_hz, this.frequencyScale()), commit: (tone, text) => {
+      { key: "index", title: "Tone", text: tone => String(tone.index), fit: "000" },
+      { key: "label", title: "Label", left: true, fit: "a tone's label of some length", grow: 1, text: tone => tone.label, commit: (tone, text) => this.setTone(tone, { label: text }) },
+      { key: "frequency", title: "Frequency (MHz)", fit: FREQUENCY_SAMPLE, text: tone => inUnit(tone.frequency_hz, this.frequencyScale()), commit: (tone, text) => {
         const value = this.number(text, false);
         if (value !== null) this.setTone(tone, { frequency_hz: Math.round(value * this.frequencyScale()) });
       } },
-      { key: "idle", title: "Idle (before trigger)", text: tone => code(tone.idle), commit: (tone, text) => this.toneNumber(tone, "idle", text) },
-      { key: "phase", title: "Initial phase (code)", text: tone => code(tone.phase), commit: (tone, text) => this.toneNumber(tone, "phase", text) },
-      { key: "note", title: "Note", left: true, text: tone => tone.note ?? "", tip: tone => tone.note ?? "" },
-    ], tone => String(tone.index), "repeat(5, max-content) minmax(max-content, 1fr)", tone => ({ noted: Boolean(tone.note) }));
+      { key: "idle", title: "Idle (before trigger)", fit: CODE_SAMPLE, text: tone => code(tone.idle), commit: (tone, text) => this.toneNumber(tone, "idle", text) },
+      { key: "phase", title: "Initial phase (code)", fit: CODE_SAMPLE, text: tone => code(tone.phase), commit: (tone, text) => this.toneNumber(tone, "phase", text) },
+      { key: "note", title: "Note", left: true, text: tone => tone.note ?? "", tip: tone => tone.note ?? "", grow: 2 },
+    ], tone => String(tone.index), tone => ({ noted: Boolean(tone.note) }));
     this.toneTable.chosen = key => { this.tone = key; this.show(); };
     const tonesPage = element("div", "addr-page");
     const toneBar = element("div", "addr-toolbar");
@@ -276,13 +285,13 @@ class AddressingEditorWindow implements View {
     this.fillPopup = new Popup(this.fillButton, fill, ["--addr-popup-min-w", "--addr-popup-min-h"]);
     // Shapes
     this.shapeTable = new TableView<Shape>([
-      { key: "name", title: "Name", left: true, text: shape => shape.name },
-      { key: "source", title: "Source", left: true, text: shape => shape.source || "—", tip: shape => shape.source },
-      { key: "samples", title: "Samples", text: shape => String(shape.samples_amplitude.length) },
-      { key: "sample", title: "Sample length", text: shape => timeText(shape.sample_ns * 1e-9) },
-      { key: "duration", title: "Duration", text: shape => timeText(shape.duration_ns * 1e-9) },
-      { key: "used", title: "Used by", left: true, text: shape => shape.used_by.join(", ") || "—", tip: shape => shape.used_by.join("\n") },
-    ], shape => shape.name, "minmax(max-content, 1fr) minmax(0, 1fr) repeat(3, max-content) minmax(max-content, 1fr)");
+      { key: "name", title: "Name", left: true, text: shape => shape.name, tip: shape => shape.name, fit: "a shape's name of some length", grow: 1 },
+      { key: "source", title: "Source", left: true, text: shape => shape.source || "—", tip: shape => shape.source, grow: 1 },
+      { key: "samples", title: "Samples", text: shape => String(shape.samples_amplitude.length), fit: "00000" },
+      { key: "sample", title: "Sample length", text: shape => timeText(shape.sample_ns * 1e-9), fit: TIME_TEXT_SAMPLE },
+      { key: "duration", title: "Duration", text: shape => timeText(shape.duration_ns * 1e-9), fit: TIME_TEXT_SAMPLE },
+      { key: "used", title: "Used by", left: true, text: shape => shape.used_by.join(", ") || "—", tip: shape => shape.used_by.join("\n"), grow: 1 },
+    ], shape => shape.name);
     this.shapeTable.chosen = key => { this.shape = key; this.show(); };
     const shapesPage = element("div", "addr-page");
     const shapeBar = element("div", "addr-toolbar");
@@ -629,7 +638,7 @@ class AddressingEditorWindow implements View {
     if (output) this.repeatChoice.setCurrent(output.repeat);
     this.repeatChoice.disabled = !live || !output;
     this.repeatChoice.root.title = "Once: the sequence plays once per start. Forever: it repeats until All off. Write to card applies it";
-    const fact = (key: string, text: string): void => { const readout = this.facts.get(key); if (readout) setText(readout.root, text); };
+    const fact = (key: string, text: string): void => { const readout = this.facts.get(key); if (readout) readout.text = text; };
     if (compiled && output) {
       fact("duration", timeText(compiled.duration_ns * 1e-9));
       fact("segments", `${compiled.segments_used} / ${compiled.segments_limit}`);
@@ -641,12 +650,13 @@ class AddressingEditorWindow implements View {
       this.peakLabel.classList.toggle("error", over(output));
       setTitle(peak, `The largest sum of the tones' amplitudes over the segments (and before the trigger), against the card's ${output.amplitude_limit}`);
     } else for (const key of this.facts.keys()) fact(key, "—");
+    // The issues' place is always there, two lines high (more scroll), so issues coming and going never move the lanes.
     const issues = compiled?.issues ?? [];
     if (JSON.stringify(issues) !== this.issues.dataset.words) {
       this.issues.dataset.words = JSON.stringify(issues);
-      this.issues.replaceChildren(...issues.map(issue => { const line = element("p", "ink addr-issue", issue); line.dataset.state = "error"; line.title = issue; return line; }));
+      this.issues.replaceChildren(...(issues.length ? issues.map(issue => { const line = element("p", "ink addr-issue", issue); line.dataset.state = "error"; line.title = issue; return line; })
+        : [element("p", "note addr-issue", compiled ? "No issues: the program compiles." : "")]));
     }
-    this.issues.hidden = !issues.length;
     this.showLanes(output);
     // Tones
     const tones = this.tonesOf(output);

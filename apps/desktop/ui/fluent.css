@@ -734,7 +734,7 @@ dialog.dialog::backdrop { background: transparent; }
 /* The header row stays at the top, a hairline under each row, text at the item padding, numbers set right in
  * tabular digits; a cell holding controls has an edge of air above and below them. */
 .table-view { min-width: 0; min-height: 0; overflow: auto; outline: none; align-content: start; display: grid; }
-.table-row { display: grid; grid-template-columns: subgrid; grid-column: 1 / -1; align-items: center; min-height: var(--table-row-h);
+.table-row { display: grid; grid-template-columns: subgrid; grid-column: 1 / -1; align-items: center; height: var(--table-row-h);
   border-bottom: var(--edge) solid var(--divider); }
 .table-row.head { position: sticky; top: 0; z-index: 1; height: var(--table-header-h); background: var(--surface); font-weight: var(--heading-weight); color: var(--muted-ink); }
 .table-row:not(.head):hover { background: var(--accent-tint); }
@@ -744,6 +744,9 @@ dialog.dialog::backdrop { background: transparent; }
 .table-cell.left { justify-content: flex-start; }
 .table-cell.control { padding-top: var(--edge); padding-bottom: var(--edge); }
 .table-cell.control > select, .table-cell.control > .check-combo { flex: 1; min-width: 0; }
-.table-cell > input { width: 100%; min-width: var(--number-edit-min-w); height: calc(var(--table-row-h) - 2 * var(--edge)); padding-top: 0; text-align: right; }
+/* A table holding controls: every row a control high and an edge above and below it, whatever a row holds. */
+.table-view.controls .table-row:not(.head) { height: calc(var(--control) + 2 * var(--edge)); }
+/* A cell typed into: its editor fills the cell's box, never wider than its column, never taller than its row. */
+.table-cell > input { flex: 1; width: 0; min-width: 0; height: calc(var(--table-row-h) - 2 * var(--edge)); padding-top: 0; text-align: right; }
 .table-cell.left > input { text-align: left; }
 .table-view.disabled { color: var(--disabled-ink); pointer-events: none; }
