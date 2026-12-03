@@ -52,6 +52,9 @@ input[aria-invalid=true], input.invalid { border-color: var(--red-dark); }
 /* ---------- a name edited where it stands (inline-name.ts) -------------- */
 /* The name and its edit share one box -- the field's edge and inner padding -- so editing moves nothing. */
 .inline-name { display: inline-flex; align-items: center; min-width: 0; }
+/* A heading's name edited where it stands: its words' box (a control high, its own --cap-lift) centres its capitals;
+ * the heading's --cap-lift on the box holding it lifted them twice, 1.5 px above the words beside it. */
+.inline-name.heading { padding-bottom: 0; }
 .inline-name-text, .inline-name-edit { box-sizing: border-box; height: var(--control); padding: 0 calc(var(--field-text-inset) - var(--edge)) var(--cap-lift); border: var(--edge) solid transparent; border-radius: var(--radius); font: inherit; font-weight: var(--heading-weight); }
 .inline-name-text { display: block; min-width: 0; overflow: hidden; white-space: nowrap; align-content: center; cursor: text; }
 .inline-name-text:hover { border-color: var(--placeholder); }
@@ -237,10 +240,12 @@ input[aria-invalid=true], input.invalid { border-color: var(--red-dark); }
 /* 跃迁矩元 (a fluent TableView, app.ts transitionTable$): nine rows high, then it scrolls; a row reads as a link to its pair. */
 .table-view.transition-table { max-height: calc(var(--table-header-h) + 9 * var(--table-row-h)); }
 .transition-table .table-row:not(.head) { cursor: pointer; }
-.transition-table .table-cell.control .katex { font-size: 1em; }
-.strength-cell { position: relative; width: calc(3 * var(--control)); height: var(--font-line); border-bottom: var(--segment-rim) solid var(--divider); }
-.strength-cell > span { position: absolute; left: 0; bottom: calc(0px - var(--segment-rim)); height: var(--segment-rim); background: var(--accent-strong); }
-.strength-cell small { position: absolute; right: 0; top: 0; color: var(--muted-ink); }
+.transition-table .table-cell .katex { font-size: 1em; }
+/* 耦合强度: its number a cell's number (on the row's line, as the numbers beside it), a meter under that line the
+ * cell's width -- the number had stood smaller at the top of a box of its own, 2.5 px above the row's middle. */
+.transition-table .table-cell[data-column="strength"] { position: relative; color: var(--muted-ink); }
+.strength-track { position: absolute; left: var(--table-cell-pad); right: var(--table-cell-pad); bottom: calc((100% + var(--cap-lift) - var(--font-line)) / 2 - var(--segment-rim)); height: var(--segment-rim); background: var(--divider); }
+.strength-track > span { position: absolute; left: 0; top: 0; height: 100%; background: var(--accent-strong); }
 .state-label { white-space: nowrap; }
 .solver-readouts.form { margin: var(--row-gap) 0; }
 .solver-error { margin: var(--row-gap) 0; color: var(--red-dark); white-space: normal; overflow-wrap: anywhere; }

@@ -200,14 +200,6 @@ canvas { display: block; max-width: 100%; height: auto; touch-action: none; user
 .device-header input { flex: 2 1 0; max-width: var(--number-cap); }
 .device-header select { flex: 1 1 0; }
 .device-state.error { color: var(--red-dark); }
-/* The disclosure: a quiet chevron pointing where the parameters will go. */
-.disclosure { position: relative; }
-.disclosure::after {
-  content: ""; position: absolute; inset: 0; background: currentColor;
-  -webkit-mask: var(--chevron-disclosure-down) 0 0 / 100% 100% no-repeat; mask: var(--chevron-disclosure-down) 0 0 / 100% 100% no-repeat;
-}
-.disclosure.open::after { -webkit-mask-image: var(--chevron-disclosure-up); mask-image: var(--chevron-disclosure-up); }
-button.quiet.disclosure { color: var(--text); }
 .list-row { display: flex; align-items: center; gap: var(--row-gap); min-width: 0; }
 .list-identity { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .list-title, .list-detail { line-height: var(--font-line); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -452,7 +444,9 @@ body.carrying, body.carrying * { cursor: grabbing !important; }
  * an expanded Subpulse's Start and End) it is the line, not a box standing out of the card. */
 .pulse-row > .pulse-label { width: var(--pulse-label-w); max-width: 100%; }
 .pulse-row > input, .pulse-row > select, .pulse-row > .pulse-value { flex: 1; min-width: 0; }
-.pulse-title { flex: 0 1 auto; min-width: 0; height: 100%; font-weight: var(--heading-weight); padding-bottom: 0; }
+/* A card's title: a .heading, its capitals on its row's middle by --cap-lift as every control's words (it had
+ * dropped the padding, its line box centred, 1 px lower than the words beside it). */
+.pulse-title { flex: 0 1 auto; min-width: 0; height: 100%; font-weight: var(--heading-weight); }
 .pulse-ports { display: flex; flex-direction: column; gap: var(--pulse-row-gap); margin-top: calc(var(--section-gap) - var(--row-gap)); }
 /* The side panels (ChannelNamesPanel, ChannelPanel): ONE label column for the
  * labels shown (label_column_width: widest + 10, at least 48, at most
@@ -757,11 +751,10 @@ body.carrying, body.carrying * { cursor: grabbing !important; }
 /* The summary's last value takes the row's rest, its words cut at its end. */
 .addr-summary > .addr-rest { flex: 1 1 0; }
 .addr-issue { margin: 0; line-height: var(--font-line); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-/* The program: a block's row semibold, its gates indented under it; a gate that starts with the one before reads its gap muted. */
-.addr-program .table-row.block > .table-cell:first-child { font-weight: var(--heading-weight); }
-.addr-program .table-row.child > .table-cell:first-child { padding-left: calc(var(--table-cell-pad) + var(--section-gap)); justify-content: flex-start; }
-.addr-program .table-row.previous > [data-column="gap"] { color: var(--muted-ink); }
-.addr-repeat.spin { flex: none; width: var(--spin-hint-w); }
+/* The program (a TableView tree): a block's and a period's words semibold, their rows under them indented; a length
+ * the device derives (a period's, a gate's, a block's) muted, a wait's -- typed -- in the text ink. */
+.addr-program .table-row:is(.block, .period) > [data-column="step"] { font-weight: var(--heading-weight); }
+.addr-program .table-row:not(.wait) > [data-column="duration"] { color: var(--muted-ink); }
 .addressing-editor .table-row.noted > [data-column="note"] { color: var(--orange-dark); }
 /* The lanes: every tone of the program on one time axis. */
 .addr-lanes-card { flex: 1 1 0; min-height: calc(var(--table-header-h) + 4 * var(--lane-h)); display: flex; overflow: hidden; }

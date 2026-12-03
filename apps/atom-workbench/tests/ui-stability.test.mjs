@@ -1,4 +1,5 @@
-// Nothing in the window moves when the user acts (tests/ui-stability.page.js, evaluated in the built page):
+// Nothing in the window moves when the user acts, and every page looks right by the shared visual checks
+// (tests/ui-stability.page.js and desktop/ui/tests/visual_invariants.js, evaluated in the built page):
 // the built dist/index.html loaded in headless Edge at 1920x1080 over the DevTools protocol, the default scene,
 // no solver (its calls fail as they do without one). Skipped where Edge is not installed.
 import test from 'node:test';
@@ -30,6 +31,8 @@ test('no interaction moves what stands around it (headless Edge, 1920x1080)',{sk
     await call('Page.navigate',{url:pathToFileURL(page).href});
     // The default scene's levels chart drawn (the page analyses it at once; the solver's calls fail without one).
     for(let i=0;i<100;i++){await sleep(100);const ready=await call('Runtime.evaluate',{expression:"document.querySelectorAll('.level-node').length>0",returnByValue:true});if(ready.result?.result?.value)break;}
+    // The shared visual checks (window.visualInvariants), then this page's.
+    await call('Runtime.evaluate',{expression:readFileSync(join(here,'../../desktop/ui/tests/visual_invariants.js'),'utf8')});
     const answer=await call('Runtime.evaluate',{expression:`(async()=>{${readFileSync(join(here,'ui-stability.page.js'),'utf8')}})()`,awaitPromise:true,returnByValue:true,timeout:150000});
     socket.close();
     assert.equal(answer.result?.exceptionDetails,undefined,answer.result?.exceptionDetails?.exception?.description);

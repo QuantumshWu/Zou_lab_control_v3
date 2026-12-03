@@ -1,4 +1,4 @@
-"""One addressing card's configuration: per output a tone table and a program of gates, and one shape library.
+"""One addressing card's configuration: per output a tone table and a program of periods, and one shape library.
 
 The card (Biaozhang PXIED01GXZ, addressing firmware V2.1.x) plays, on each of its two
 outputs AWG0 (DAC1) and AWG1 (DAC2), a sum of tones.  On the card each tone has a fixed
@@ -10,8 +10,9 @@ v3 does not keep those sequences: it keeps what they are made of (SPEC §1.2) --
 * the tone table: each tone's frequency, idle amplitude and initial phase (codes), a label;
 * the shape library (one per card, shared by both outputs): a shape is a few samples of
   normalised amplitude (0..1) and optionally phase, one every ``sample_ns``;
-* the program: gates in order (a gate plays a shape on some tones, scaled to a peak
-  amplitude, after a gap or with the gate before), and blocks of gates repeated N times.
+* the program: periods in order, end to end, and blocks of periods repeated N times.  A period holds gates
+  (a gate plays a shape on some tones, scaled to a peak amplitude) that all start when the period starts; it
+  lasts as long as its longest shape.  A period with no gates is a wait of its own ``duration_ns``.
 
 :func:`~.compile.compile_awg` derives the grid from the program and places it there; writing, exporting,
 previewing and checking all use that one result.  Every amplitude is the card's code
@@ -63,8 +64,9 @@ def trigger_words(awgs: list[int]) -> str:
 
 FORMAT = "zlc.addressing.configuration"
 #: 2: the segment grid is derived from the program, no longer kept; 3: a tone's "amplitude" is "idle"; 4: no output
-#: "repeat" (the card has no looping), and a tone's idle holds outside its gates too (an older file is not read).
-VERSION = 4
+#: "repeat" (the card has no looping), and a tone's idle holds outside its gates too; 5: the program is periods (no gap,
+#: no "with previous") (an older file is not read).
+VERSION = 5
 
 
 def integer(value: object, what: str) -> int:
@@ -122,24 +124,30 @@ class Shape:
 
 @dataclass(frozen=True)
 class Gate:
-    """One shape played on some tones: scaled so its peak is ``scale``, phase-shifted by ``phase``."""
+    """One shape played on some tones from the start of its period: scaled so its peak is ``scale``, phase-shifted by
+    ``phase``.  After the shape the tones hold their idle until the period ends."""
 
     tones: tuple[int, ...]
     shape: str
     scale: int
     phase: int = 0
-    #: After the end of the row before (and of those started with it); the first row: after the trigger.
-    gap_ns: int = 0
-    #: Starts when the row before starts (its gap is not used).
-    with_previous: bool = False
+
+
+@dataclass(frozen=True)
+class Period:
+    """Gates that start together; the period lasts as long as its longest shape.  With no gates, a wait of
+    ``duration_ns`` (every tone at its idle); a period with gates has no duration of its own (0)."""
+
+    gates: tuple[Gate, ...] = ()
+    duration_ns: int = 0
 
 
 @dataclass(frozen=True)
 class Repeat:
-    """Gates played ``repeat`` times in a row (one level: a block holds gates only)."""
+    """Periods played ``repeat`` times in a row (one level: a block holds periods only)."""
 
     repeat: int
-    items: tuple[Gate, ...]
+    items: tuple[Period, ...]
 
 
 @dataclass(frozen=True)
@@ -163,7 +171,7 @@ class AwgConfig:
 
     awg: int
     tones: tuple[Tone, ...] = ()
-    program: tuple[Gate | Repeat, ...] = ()
+    program: tuple[Period | Repeat, ...] = ()
     #: The vendor CSV the table came from (its file name), for the operator; empty when built here.
     source: str = ""
     layout: CsvLayout = DEFAULT_LAYOUT
@@ -213,7 +221,7 @@ def awg_index(awg: object) -> int:
 
 
 # ------------------------------------------------------------ program as data
-_GATE_KEYS = ("tones", "shape", "scale", "phase", "gap_ns", "with_previous")
+_GATE_KEYS = ("tones", "shape", "scale", "phase")
 
 
 def _known(item: Mapping[str, Any], names: Iterable[str], what: str) -> None:
@@ -225,8 +233,6 @@ def _known(item: Mapping[str, Any], names: Iterable[str], what: str) -> None:
 def gate_from_json(item: object, what: str) -> Gate:
     if not isinstance(item, Mapping):
         raise ValueError(f"{what} must be an object")
-    if "repeat" in item or "items" in item:
-        raise ValueError(f"{what}: a repeat block holds gates only (blocks are not nested)")
     _known(item, _GATE_KEYS, what)
     for name in ("tones", "shape", "scale"):
         if name not in item:
@@ -239,59 +245,90 @@ def gate_from_json(item: object, what: str) -> Gate:
         raise ValueError(f"{what}: a tone is named twice")
     if not isinstance(item["shape"], str):
         raise ValueError(f"{what}: shape must be a shape's name")
-    with_previous = item.get("with_previous", False)
-    if type(with_previous) is not bool:
-        raise ValueError(f"{what}: with_previous must be true or false")
-    return Gate(numbers, item["shape"], integer(item["scale"], f"{what} scale"), integer(item.get("phase", 0), f"{what} phase"),
-                integer(item.get("gap_ns", 0), f"{what} gap_ns"), with_previous)
+    return Gate(numbers, item["shape"], integer(item["scale"], f"{what} scale"), integer(item.get("phase", 0), f"{what} phase"))
 
 
-def program_from_json(items: object) -> tuple[Gate | Repeat, ...]:
-    """A program as the window sends it: gates ``{tones, shape, scale, phase?, gap_ns?, with_previous?}`` and
-    blocks ``{repeat, items: [gate, ...]}``; anything else is refused.  A gate with no tones or no shape yet is a
-    draft the compiler lists, not a refusal here (SPEC §7.2)."""
+def period_from_json(item: object, what: str) -> Period:
+    if not isinstance(item, Mapping):
+        raise ValueError(f"{what} must be a period {{gates, duration_ns?}}")
+    if "repeat" in item or "items" in item:
+        raise ValueError(f"{what}: a repeat block holds periods only (blocks are not nested)")
+    _known(item, ("gates", "duration_ns"), what)
+    gates = item.get("gates", [])
+    if not isinstance(gates, (list, tuple)):
+        raise ValueError(f"{what}: gates must be a list")
+    return Period(tuple(gate_from_json(gate, f"{what}, gate {k + 1}") for k, gate in enumerate(gates)),
+                  integer(item.get("duration_ns", 0), f"{what} duration_ns"))
+
+
+def program_from_json(items: object) -> tuple[Period | Repeat, ...]:
+    """A program as the window sends it: periods ``{gates: [{tones, shape, scale, phase?}], duration_ns?}`` and blocks
+    ``{repeat, items: [period, ...]}``; anything else is refused.  A gate with no tones or no shape yet, a period with
+    no gates and no duration yet, or a block with no periods yet, is a draft the compiler lists, not a refusal here
+    (SPEC §7.2)."""
 
     if not isinstance(items, (list, tuple)):
-        raise ValueError("a program is a list of gates and repeat blocks")
-    program: list[Gate | Repeat] = []
+        raise ValueError("a program is a list of periods and repeat blocks")
+    program: list[Period | Repeat] = []
     for number, item in enumerate(items):
         what = f"program row {number + 1}"
         if isinstance(item, Mapping) and "repeat" in item:
             _known(item, ("repeat", "items"), what)
             count = integer(item["repeat"], f"{what} repeat")
             inner = item.get("items")
-            if not isinstance(inner, (list, tuple)) or not inner:
-                raise ValueError(f"{what}: a repeat block needs its gates")
-            program.append(Repeat(count, tuple(gate_from_json(gate, f"{what}, gate {k + 1}") for k, gate in enumerate(inner))))
+            if not isinstance(inner, (list, tuple)):
+                raise ValueError(f"{what}: a repeat block's items are a list of periods")
+            program.append(Repeat(count, tuple(period_from_json(period, f"{what}, period {k + 1}") for k, period in enumerate(inner))))
         else:
-            program.append(gate_from_json(item, what))
+            program.append(period_from_json(item, what))
     return tuple(program)
 
 
 def gate_json(gate: Gate) -> dict[str, Any]:
-    return {"tones": list(gate.tones), "shape": gate.shape, "scale": gate.scale, "phase": gate.phase,
-            "gap_ns": gate.gap_ns, "with_previous": gate.with_previous}
+    return {"tones": list(gate.tones), "shape": gate.shape, "scale": gate.scale, "phase": gate.phase}
 
 
-def program_json(program: tuple[Gate | Repeat, ...]) -> list[dict[str, Any]]:
-    return [{"repeat": item.repeat, "items": [gate_json(gate) for gate in item.items]} if isinstance(item, Repeat)
-            else gate_json(item) for item in program]
+def period_json(period: Period) -> dict[str, Any]:
+    item: dict[str, Any] = {"gates": [gate_json(gate) for gate in period.gates]}
+    if period.duration_ns:
+        item["duration_ns"] = period.duration_ns
+    return item
+
+
+def program_json(program: tuple[Period | Repeat, ...]) -> list[dict[str, Any]]:
+    return [{"repeat": item.repeat, "items": [period_json(period) for period in item.items]} if isinstance(item, Repeat)
+            else period_json(item) for item in program]
+
+
+def periods(item: Period | Repeat) -> tuple[Period, ...]:
+    """The periods of one program row: a block's, or the row itself."""
+
+    return item.items if isinstance(item, Repeat) else (item,)
+
+
+def with_gates(item: Period | Repeat, change) -> Period | Repeat:
+    """One program row with ``change`` applied to every gate in it."""
+
+    def period(each: Period) -> Period:
+        return replace(each, gates=tuple(change(gate) for gate in each.gates))
+
+    return Repeat(item.repeat, tuple(period(each) for each in item.items)) if isinstance(item, Repeat) else period(item)
 
 
 def shape_from_samples(name: object, amplitude: Iterable[object], sample_ns: object, phase: Iterable[object] | None = None,
                        source: str = "") -> Shape:
     if not isinstance(name, str) or not name.strip() or name != name.strip():
         raise ValueError("a shape needs a name with no surrounding space")
-    samples = tuple(fraction(value, f"shape {name!r} amplitude sample") for value in amplitude)
+    samples = tuple(fraction(value, f"shape {name!r} amplitude point") for value in amplitude)
     if not samples:
-        raise ValueError(f"shape {name!r} has no samples")
+        raise ValueError(f"shape {name!r} has no points")
     spacing = integer(sample_ns, f"shape {name!r} sample_ns")
     if spacing <= 0 or spacing % TICK_NS:
-        raise ValueError(f"shape {name!r}: a sample every {spacing} ns; the card's segments are whole numbers of "
-                         f"{TICK_NS} ns, so the spacing must be a positive multiple of {TICK_NS} ns")
-    phases = None if phase is None else tuple(integer(value, f"shape {name!r} phase sample") for value in phase)
+        raise ValueError(f"shape {name!r}: {spacing} ns per point; the card's segments are whole numbers of "
+                         f"{TICK_NS} ns, so the length per point must be a positive multiple of {TICK_NS} ns")
+    phases = None if phase is None else tuple(integer(value, f"shape {name!r} phase point") for value in phase)
     if phases is not None and len(phases) != len(samples):
-        raise ValueError(f"shape {name!r}: {len(phases)} phase samples for {len(samples)} amplitude samples")
+        raise ValueError(f"shape {name!r}: {len(phases)} phase points for {len(samples)} amplitude points")
     return Shape(name, samples, spacing, phases, str(source))
 
 
@@ -371,6 +408,7 @@ def config_from_json(document: object) -> CardConfig:
 
 
 __all__ = ["AMPLITUDE_LIMIT", "AWGS", "AwgConfig", "BOTH_TRIGGER_INPUT", "CHANNELS", "LONGEST_SEQUENCE_NS", "SEGMENT_TICK_LIMIT", "CardConfig", "CsvLayout", "DEFAULT_LAYOUT", "Gate",
-           "INT32_MAX", "INT32_MIN", "Repeat", "SEGMENT_LIMIT", "Shape", "TICK_NS", "Tone", "awg_index",
-           "config_from_json", "config_json", "digest", "fraction", "gate_json", "integer", "program_from_json", "program_json",
+           "INT32_MAX", "INT32_MIN", "Period", "Repeat", "SEGMENT_LIMIT", "Shape", "TICK_NS", "Tone", "awg_index",
+           "config_from_json", "config_json", "digest", "fraction", "gate_json", "integer", "period_from_json", "period_json", "periods",
+           "program_from_json", "program_json", "with_gates",
            "shape_from_samples", "trigger_words"]

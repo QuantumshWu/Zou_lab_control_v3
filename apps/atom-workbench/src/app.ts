@@ -981,15 +981,14 @@ function transitionTable(transitions:Transition[]):{heading:string;rows:Transiti
 })};}
 /** 跃迁矩元 as a fluent TableView: its rows found by their transition and its two states (a click picks the pair,
  * as the arrows do), every column as wide as it declares. */
-const markupCell=(html:()=>string)=>(cell:HTMLElement)=>{const markup=html();if(cell.dataset.markup!==markup){cell.dataset.markup=markup;cell.innerHTML=markup;}};
 const transitionTable$=new TableView<TransitionRow>([
   {key:'route',title:'参考态 → 末态',left:true,grow:1,fit:'5P₃/₂ · F′=3 · m=−3 → 5P₃/₂ · F′=3 · m=−3',tip:row=>row.emission?'受激辐射':'吸收',
-   control:(row,cell)=>markupCell(()=>`${stateCell(row.from)} → ${stateCell(row.to)}`)(cell)},
-  {key:'component',title:'分量',fit:'混合',tip:row=>row.componentTip,control:(row,cell)=>{markupCell(()=>row.component)(cell);cell.setAttribute('aria-label',row.componentWords);}},
+   markup:row=>`${stateCell(row.from)} → ${stateCell(row.to)}`},
+  {key:'component',title:'分量',fit:'混合',tip:row=>row.componentTip,markup:row=>`<span aria-label="${esc(row.componentWords)}">${row.component}</span>`},
   {key:'frequency',title:'ν − ν(零场) / MHz',text:row=>row.frequency,fit:'−000 000 000.000 000 000'},
   {key:'rabi',title:'Ω/2π / MHz',text:row=>row.rabi,fit:'0000.000'},
   {key:'strength',title:'耦合强度',width:'calc(3 * var(--control))',tip:()=>'相对 D2 stretched cycling 跃迁的偶极强度，并乘当前偏振权重',
-   control:(row,cell)=>markupCell(()=>`<div class="strength-cell"><span style="width:${Math.min(100,row.strength*100)}%"></span><small>${measuredNumber(row.strength,4)}</small></div>`)(cell)},
+   markup:row=>`<span class="strength-track"><span style="width:${Math.min(100,row.strength*100)}%"></span></span>${measuredNumber(row.strength,4)}`},
 ],row=>row.id);
 transitionTable$.root.classList.add('transition-table');
 transitionTable$.data=row=>({transition:row.id,fromState:row.from,toState:row.to});
@@ -1488,7 +1487,7 @@ function renderSpaceLegend(a:Analysis):void{
   for(const l of scene.lasers.filter(l=>l.enabled)){
     const p=a.polarizations[l.id],chosen=isSelected('laser',l.id),detail=chosen&&p?` · ∠(k, B) <b class="slot angle">${formatNumber(p.angleToBDeg,{places:1})}°</b> · σ⁻ <b class="slot percent">${populationPercent(p.minus)}</b> · π <b class="slot percent">${populationPercent(p.pi)}</b> · σ⁺ <b class="slot percent">${populationPercent(p.plus)}</b>`:'';
 
-    const badge=l.id===scene.tweezerId?'<span class="chip tweezer-badge">光镊</span>':'';
+    const badge=l.id===scene.tweezerId?'<span class="chip inline tweezer-badge">光镊</span>':'';
     items.push(`<button class="quiet legend-item${chosen?' active':''}" data-laser-id="${esc(l.id)}">${swatch(laserColour(scene,l.id),false,!!l.reflection)}<span>${esc(l.name)}${badge}${detail}</span></button>`);
   }
   const markup=items.join('');if($('space-legend').innerHTML!==markup)$('space-legend').innerHTML=markup;

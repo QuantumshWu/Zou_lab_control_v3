@@ -1,6 +1,6 @@
 """The addressing card's editor window as the card's own commands.
 
-One open card's draft -- per output its tone table and program of gates (the segment grid is derived from it),
+One open card's draft -- per output its tone table and program of periods (the segment grid is derived from it),
 and the card's shape library -- and every action of its window: the vendor CSV in and
 out, shapes in, tone and program edits, Write to card, Trigger once, All off,
 Revert and Refresh.  The window (``addressing-editor``) and an MCP client are two
@@ -26,7 +26,8 @@ from zlc_plugin import Command, FileParam, notifier
 
 from .compile import CompiledAwg
 from .config import (AMPLITUDE_LIMIT, AWGS, INT32_MAX, INT32_MIN, SEGMENT_LIMIT, TICK_NS,
-                     AwgConfig, CardConfig, Gate, Repeat, Shape, Tone, awg_index, integer, program_from_json, program_json,
+                     AwgConfig, CardConfig, Period, Repeat, Shape, Tone, awg_index, integer, periods, program_from_json,
+                     program_json, with_gates,
                      shape_from_samples, trigger_words)
 from .vendor_csv import IDLE_NOT_LOADED, export_table, import_table
 
@@ -41,7 +42,7 @@ PLAYS = "it plays its gates once per start; outside the gates each tone holds it
 _FILES = {
     "import_csv": (False, "hardware_config.csv", "Vendor table (*.csv)", "Import vendor table"),
     "export_csv": (True, "hardware_config.csv", "Vendor table (*.csv)", "Export vendor table"),
-    "import_shape": (False, "", "Shape samples (*.csv *.txt)", "Import shape"),
+    "import_shape": (False, "", "Shape points (*.csv *.txt)", "Import shape"),
 }
 _TONE_NAMES = ("index", "frequency_hz", "idle", "phase", "label", "remove")
 _NUMBER = re.compile(r"[-+]?(\d+(\.\d*)?|\.\d+)([eE][-+]?\d+)?")
@@ -83,7 +84,7 @@ def parse_shape_text(data: bytes) -> tuple[tuple[float, ...], tuple[int, ...] | 
             raise ValueError(f"line {number}: a phase code on some lines needs one on every line")
         amplitudes.append(value)
     if not amplitudes:
-        raise ValueError("the shape file holds no samples")
+        raise ValueError("the shape file holds no points")
     peak = max(amplitudes)
     scale = peak if peak > 1 else 1.0
     return tuple(value / scale for value in amplitudes), (tuple(phases) if phases else None), scale
@@ -95,16 +96,13 @@ def _uses(config: CardConfig, name: str) -> list[str]:
     where = []
     for awg in config.awgs:
         for row, item in enumerate(awg.program):
-            gates = item.items if isinstance(item, Repeat) else (item,)
-            if any(gate.shape == name for gate in gates):
+            if any(gate.shape == name for period in periods(item) for gate in period.gates):
                 where.append(f"{AWGS[awg.awg]['label']} row {row + 1}")
     return where
 
 
-def _renamed(item: Gate | Repeat, old: str, new: str) -> Gate | Repeat:
-    if isinstance(item, Repeat):
-        return Repeat(item.repeat, tuple(replace(gate, shape=new) if gate.shape == old else gate for gate in item.items))
-    return replace(item, shape=new) if item.shape == old else item
+def _renamed(item: Period | Repeat, old: str, new: str) -> Period | Repeat:
+    return with_gates(item, lambda gate: replace(gate, shape=new) if gate.shape == old else gate)
 
 
 class AddressingEditor:
@@ -148,7 +146,8 @@ class AddressingEditor:
             "awg": awg.awg, "label": meta["label"], "trigger_input": trigger_words([awg.awg]),
             "tones": [{"index": tone.index, "frequency_hz": tone.frequency_hz, "idle": tone.idle, "phase": tone.phase,
                        "label": tone.label, "note": notes.get(tone.index)} for tone in awg.tones],
-            "program": program_json(awg.program), "compiled": compiled.summary(), "lanes": compiled.lanes(),
+            "program": program_json(awg.program),
+            "durations": list(compiled.durations), "compiled": compiled.summary(), "lanes": compiled.lanes(),
             "amplitude_limit": AMPLITUDE_LIMIT, "armed": self.card.armed[awg.awg], "started": self.card.started[awg.awg], "safe": self.card.safe,
         }
 
@@ -297,7 +296,8 @@ class AddressingEditor:
     def set_program(self, awg: int, items: str) -> None:
         """The output's whole program, replaced (the window sends it whole on every edit, as JSON text).
 
-        An incomplete gate (no tones yet, no shape yet) is a draft: the compiler lists it and Write waits."""
+        An incomplete gate (no tones yet, no shape yet), a period with no gates and no duration yet, or a block with no
+        periods yet, is a draft: the compiler lists it and Write waits."""
 
         from zlc_durable import strict_json_loads
 
@@ -341,30 +341,51 @@ class AddressingEditor:
         named, done = self._adopt(shape)
         said = {"reused": f"the same as the shape {named!r} already here: that one is used",
                 "renamed": f"a different shape named {name!r} is already here: this one is {named!r}"}.get(done, "")
-        self._say(f"Shape {named!r}: {len(amplitudes)} samples, {shape.duration_ns} ns"
+        self._say(f"Shape {named!r}: {len(amplitudes)} points, {shape.duration_ns} ns"
                   + (f"; amplitudes normalised to their peak {scale:g}" if scale != 1.0 else "")
                   + (f"; {said}" if said else "") + "; card unchanged", "warning" if done == "renamed" else "idle")
 
-    def rename_shape(self, name: str, new_name: str) -> None:
-        if self.draft.shape(name) is None:
+    def set_shape(self, name: str, new_name: str | None = None, sample_ns: int | None = None) -> None:
+        """A shape's name and its length per point (``sample_ns``) changed in the library and every gate that plays it.
+
+        ``new_name`` "" or None and ``sample_ns`` None leave that one as it is.  The length per point is refused only
+        off the card's tick (a positive multiple of 4 ns, the hardware); a name only when another shape has it (gates
+        name their shape: two of one name could not be told apart).  A shape edited into another's content stays its
+        own (the same content under two names is harmless; merging would rename the operator's rows behind them)."""
+
+        shape = self.draft.shape(name)
+        if shape is None:
             raise ValueError(f"no shape named {name!r}")
-        if not isinstance(new_name, str) or not new_name.strip() or new_name != new_name.strip():
-            raise ValueError("a shape needs a name with no surrounding space")
-        if self.draft.shape(new_name) is not None:
-            raise ValueError(f"a shape named {new_name!r} exists")
-        shapes = tuple(replace(shape, name=new_name) if shape.name == name else shape for shape in self.draft.shapes)
-        awgs = tuple(replace(awg, program=tuple(_renamed(item, name, new_name) for item in awg.program)) for awg in self.draft.awgs)
+        target = (new_name or "").strip() or name
+        if target != name and self.draft.shape(target) is not None:
+            raise ValueError(f"a shape named {target!r} exists")
+        spacing = shape.sample_ns if sample_ns is None else integer(sample_ns, "sample_ns")
+        edited = shape_from_samples(target, shape.samples_amplitude, spacing, shape.samples_phase, shape.source)
+        shapes = tuple(edited if held.name == name else held for held in self.draft.shapes)
+        awgs = tuple(replace(awg, program=tuple(_renamed(item, name, target) for item in awg.program)) for awg in self.draft.awgs)
         self.draft = CardConfig((awgs[0], awgs[1]), shapes)
-        self._say(f"Shape {name!r} renamed {new_name!r} (and in the programs); card unchanged")
+        said = [f"Shape {name!r}"]
+        if target != name:
+            said.append(f"renamed {target!r} (and in the programs)")
+        if spacing != shape.sample_ns:
+            said.append(f"{spacing} ns per point, {edited.duration_ns} ns long")
+        twin = next((held.name for held in shapes if held.name != target and
+                     (held.samples_amplitude, held.samples_phase, held.sample_ns) ==
+                     (edited.samples_amplitude, edited.samples_phase, edited.sample_ns)), None)
+        if twin is not None:
+            said.append(f"now the same as {twin!r} (both kept)")
+        self._say(": ".join([said[0], "; ".join(said[1:]) or "unchanged"]) + "; card unchanged")
 
     def remove_shape(self, name: str) -> None:
+        """The shape taken out of the library.  A gate that played it stays in the draft, naming a shape that is not
+        there: the compiler lists it and Write waits, as for a gate with no shape yet (SPEC §7.2)."""
+
         if self.draft.shape(name) is None:
             raise ValueError(f"no shape named {name!r}")
         uses = _uses(self.draft, name)
-        if uses:
-            raise ValueError(f"shape {name!r} is played by {', '.join(uses)}: change those rows first")
         self.draft = replace(self.draft, shapes=tuple(shape for shape in self.draft.shapes if shape.name != name))
-        self._say(f"Shape {name!r} removed; card unchanged")
+        self._say(f"Shape {name!r} removed" + (f"; {', '.join(uses)} name no shape now: change them before Write"
+                                               if uses else "") + "; card unchanged", "warning" if uses else "idle")
 
     # ---------------------------------------------------------------- files
     def import_csv(self, awg: int, path: str, segment_ns: int) -> None:
@@ -376,7 +397,8 @@ class AddressingEditor:
             reused += done == "reused"
             if done == "renamed":
                 renamed.append(f"{shape.name} -> {named[shape.name]}")
-        program = tuple(replace(gate, shape=named.get(gate.shape, gate.shape)) for gate in config.program)
+        program = tuple(with_gates(item, lambda gate: replace(gate, shape=named.get(gate.shape, gate.shape)))
+                        for item in config.program)
         self._set(replace(config, program=program))
         self._notes[awg].clear()
         self._notes[awg].update(notes)
@@ -509,8 +531,9 @@ _TONE = (_int("index", "Tone", required=True, description="the tone number (vend
          AuthoringField("remove", "bool", "Remove", description="take this tone out of the table"))
 _PROGRAM = AuthoringField(
     "items", "str", "Program", required=True,
-    description="JSON text of a list of gates {tones: [int], shape, scale, phase?, gap_ns?, with_previous?} and repeat "
-                "blocks {repeat: N, items: [gate, ...]} (one level)")
+    description="JSON text of a list of periods {gates: [{tones: [int], shape, scale, phase?}], duration_ns?} (the gates "
+                "of a period start together; a period lasts as long as its longest shape; one with no gates waits "
+                "duration_ns) and repeat blocks {repeat: N, items: [period, ...]} (one level)")
 
 #: The editor's commands, one per window action, each with its schema.
 EDITOR_COMMANDS = (
@@ -520,7 +543,7 @@ EDITOR_COMMANDS = (
             "compiled summaries and gate lanes, the shapes, armed and safe.", _state, read_only=True),
     Command("editor_close", "Close the addressing editor: its draft is dropped (the card keeps what it plays).", _close),
     Command("editor_import_csv", "Read a vendor CSV table (重排使能,通道号,频率,幅度,初始相位,组数, then 序列号,幅度,相位 per "
-            "segment) as one output's configuration: its tones, one shape per sequenced tone and a gate each at t = 0. "
+            "segment) as one output's configuration: its tones, one shape per sequenced tone and one period with a gate each. "
             "segment_ns is the table's segment duration (a multiple of 4 ns).", _awg_command("import_csv"),
             (_AWG, _PATH, _int("segment_ns", "Segment duration (ns)", required=True)), file=FileParam("path", "read")),
     Command("editor_export_csv", "Write one output's compiled program as a vendor CSV table the vendor program reads (a table "
@@ -533,15 +556,18 @@ EDITOR_COMMANDS = (
             _awg_command("fill_frequencies"), (_AWG, _int("start_hz", "Start (Hz)", required=True),
                                                _int("spacing_hz", "Spacing (Hz)", required=True),
                                                _int("first", "First tone", required=True), _int("count", "Count", required=True))),
-    Command("editor_set_program", "Replace one output's whole program: gates {tones, shape, scale, phase?, gap_ns?, "
-            "with_previous?} and blocks {repeat, items: [gate, ...]} (one level).", _awg_command("set_program"), (_AWG, _PROGRAM)),
-    Command("editor_import_shape", "Read a shape file (one sample per line: amplitude 0..1, optionally a phase code) into the "
-            "card's shape library, a sample every sample_ns; name defaults to the file's name.", _card_command("import_shape"),
-            (_PATH, _int("sample_ns", "Sample spacing (ns)", required=True), AuthoringField("name", "str", "Name")),
+    Command("editor_set_program", "Replace one output's whole program: periods end to end, {gates: [{tones, shape, scale, "
+            "phase?}], duration_ns?}, and blocks {repeat, items: [period, ...]} (one level).", _awg_command("set_program"),
+            (_AWG, _PROGRAM)),
+    Command("editor_import_shape", "Read a shape file (one point per line: amplitude 0..1, optionally a phase code) into the "
+            "card's shape library, sample_ns ns per point; name defaults to the file's name.", _card_command("import_shape"),
+            (_PATH, _int("sample_ns", "Length per point (ns)", required=True), AuthoringField("name", "str", "Name")),
             file=FileParam("path", "read")),
-    Command("editor_rename_shape", "Rename a shape, and every gate that plays it.", _card_command("rename_shape"),
-            (AuthoringField("name", "str", "Shape", required=True), AuthoringField("new_name", "str", "New name", required=True))),
-    Command("editor_remove_shape", "Remove a shape no gate plays (refused, naming the rows, while one does).",
+    Command("editor_set_shape", "Change a shape: its name (and every gate that plays it) and/or its length per point "
+            "(sample_ns, a positive multiple of 4 ns); a value left out stays.", _card_command("set_shape"),
+            (AuthoringField("name", "str", "Shape", required=True), AuthoringField("new_name", "str", "New name"),
+             _int("sample_ns", "Length per point (ns)", description="a positive multiple of 4 ns"))),
+    Command("editor_remove_shape", "Remove a shape; a gate that played it stays, listed by the compiler until changed.",
             _card_command("remove_shape"), (AuthoringField("name", "str", "Shape", required=True),)),
     Command("editor_write", "Compile the draft and write it to the card (both outputs), each then waiting for its trigger; "
             "on success it is the saved configuration. Refused with every reason when it does not compile.",

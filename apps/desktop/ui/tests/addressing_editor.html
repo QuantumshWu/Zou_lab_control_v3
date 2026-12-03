@@ -3,13 +3,15 @@
 <title>Addressing Editor tests</title>
 <link rel="stylesheet" href="../style.css">
 <script src="../dist/scale.js"></script>
+<script src="visual_invariants.js"></script>
 <style>body { height: 100vh; } #result { position: fixed; left: 0; bottom: 0; margin: 0; opacity: 0; pointer-events: none; }</style>
 <pre id="result">pending</pre>
 <script type="module">
 // Run with tools/test_ui.ps1 (or headless Edge at 1920×1080; ?tab=program|tones|shapes&awg=0|1&board=1 leaves that
 // page shown for a picture). No native transport: a fake one records every command and answers choose_file; the
-// state is an `addressing_editor` notice as windows.rs gives it (SPEC §4.0): AWG0 with 49 tones and a program of
-// gates and one repeat block that compiles; AWG1 whose program does not (two issues, its peak sum over the limit).
+// state is an `addressing_editor` notice as windows.rs gives it (SPEC §4.0, §4.2 the period model): AWG0 with 49
+// tones and a program of periods, waits and one repeat block that compiles; AWG1 whose program does not (two
+// issues, its peak sum over the limit).
 import {addressingEditor} from '../dist/views/addressing_editor.js';
 import {SpinBox} from '../dist/fluent/spin.js';
 const query=new URLSearchParams(location.search);
@@ -28,38 +30,55 @@ const shapes=[
   {name:'spare',samples_amplitude:[0,0.5,1,0.5,0],samples_phase:null,sample_ns:SEGMENT_NS,source:'spare.txt'},
 ].map(shape=>({...shape,duration_ns:shape.samples_amplitude.length*shape.sample_ns,used_by:[]}));
 const range=(from,count)=>[...Array(count)].map((_,i)=>from+i);
-const gate=(tones,shape,scale,gap_ns,more={})=>({tones,shape,scale,phase:0,gap_ns,with_previous:false,...more});
-// Seven rows of seven tones: each row gated in turn, the middle rows in a block repeated three times.
-const program=[gate(range(0,7),'gauss',4000,0),gate(range(7,7),'flat',3000,24800),
-  {repeat:3,items:[gate(range(14,7),'gauss',2500,24800),gate(range(21,7),'ramp',2000,0,{with_previous:true,phase:512})]},
-  gate(range(28,7),'gauss',3500,49600),gate(range(35,7),'flat',3000,24800),gate(range(42,7),'gauss',4200,24800)];
-/** What the device's compiler would say of a program (test data only): each gate after the last one's end and its gap. */
+const gate=(tones,shape,scale,more={})=>({tones,shape,scale,phase:0,...more});
+const period=(...gates)=>({gates});
+const pause=duration_ns=>({gates:[],duration_ns});
+// Seven rows of seven tones, each row's gate a period of its own with waits between; rows 2 and 3 together in one
+// period of a block repeated three times.
+const program=[period(gate(range(0,7),'gauss',4000)),period(gate(range(7,7),'flat',3000)),pause(24800),
+  {repeat:3,items:[period(gate(range(14,7),'gauss',2500),gate(range(21,7),'ramp',2000,{phase:512})),pause(24800)]},
+  period(gate(range(28,7),'gauss',3500)),pause(49600),period(gate(range(35,7),'flat',3000)),period(gate(range(42,7),'gauss',4200))];
+/** The program's rows, every period and block unfolded: their words in the # column. */
+const ROWS=['1 · Period','Gate 1','2 · Period','Gate 1','3 · Wait','4 · Repeat','4.1 · Period','Gate 1','Gate 2','4.2 · Wait',
+  '5 · Period','Gate 1','6 · Wait','7 · Period','Gate 1','8 · Period','Gate 1'];
+/** What the device's compiler would say of a program (test data only): each period after the last, its gates from its
+ * start, as long as its longest shape (a wait its own length). */
 function compile(items){
-  const lanes=new Map();let cursor=0,last=0;
-  const place=(item,path)=>{const shape=shapes.find(s=>s.name===item.shape);const length=shape.samples_amplitude.length*shape.sample_ns;
-    const start=item.with_previous?last:cursor+item.gap_ns;last=start;cursor=Math.max(cursor,start+length);
-    for(const tone of item.tones){if(!lanes.has(tone))lanes.set(tone,[]);lanes.get(tone).push({start_ns:start,end_ns:start+length,shape:item.shape,scale:item.scale,phase:item.phase,item_path:path})}};
-  items.forEach((item,at)=>{if('repeat' in item)for(let n=0;n<item.repeat;n++)item.items.forEach((g,inner)=>place(g,[at,inner]));else place(item,[at])});
+  const lanes=new Map();let cursor=0;
+  const place=(item,path)=>{let length=item.gates.length?0:item.duration_ns??0;
+    item.gates.forEach((g,number)=>{const shape=shapes.find(s=>s.name===g.shape);const span=shape?shape.samples_amplitude.length*shape.sample_ns:0;length=Math.max(length,span);
+      for(const tone of g.tones){if(!lanes.has(tone))lanes.set(tone,[]);lanes.get(tone).push({start_ns:cursor,end_ns:cursor+span,shape:g.shape,scale:g.scale,phase:g.phase,period_path:path,gate:number})}});
+    cursor+=length};
+  items.forEach((item,at)=>{if('repeat' in item)for(let n=0;n<item.repeat;n++)item.items.forEach((inner,number)=>place(inner,[at,number]));else place(item,[at])});
   return {lanes:[...lanes].sort((a,b)=>a[0]-b[0]).map(([tone,spans])=>({tone,spans})),duration_ns:cursor};
+}
+/** The compiler's lengths row for row (test data only): a gate its shape, a period its longest gate, a wait its own
+ * (a positive multiple of 4 ns, else null), a block its periods' sum times its count; null where one is open. */
+function durations(items){
+  const length=name=>{const shape=shapes.find(s=>s.name===name);return shape?shape.samples_amplitude.length*shape.sample_ns:null};
+  const period=p=>{const gates=p.gates.map(g=>length(g.shape));
+    const own=p.gates.length?(gates.includes(null)?null:Math.max(...gates)):(p.duration_ns>0&&p.duration_ns%4===0?p.duration_ns:null);return {duration_ns:own,gates}};
+  return items.map(item=>{if(!('repeat' in item))return period(item);const inner=item.items.map(period);
+    return {duration_ns:inner.length&&item.repeat>=1&&!inner.some(p=>p.duration_ns===null)?item.repeat*inner.reduce((sum,p)=>sum+p.duration_ns,0):null,items:inner}});
 }
 const tone=index=>({index,frequency_hz:85_000_000+index*250_000,idle:0,phase:index*300,label:index%7===0?`row ${index/7}`:'',note:index===48?'重排使能=0 with segments: its sequence was not loaded':null});
 function output(awg,items,more={}){
   const {lanes,duration_ns}=compile(items);
-  return {awg,label:`AWG${awg} (DAC${awg+1})`,trigger_input:awg?'DIO8':'DIO7',tones:range(0,awg?14:49).map(tone),program:items,lanes,
+  return {awg,label:`AWG${awg} (DAC${awg+1})`,trigger_input:awg?'DIO8':'DIO7',tones:range(0,awg?14:49).map(tone),program:items,durations:durations(items),lanes,
     compiled:{ok:true,issues:[],duration_ns,segments_used:Math.ceil(duration_ns/SEGMENT_NS),segments_limit:4096,peak_sum:28_000,peak_segment:1234},
     amplitude_limit:32767,armed:true,started:false,safe:false,...more};
 }
-const bad=()=>output(1,[gate(range(0,7),'gauss',5600,0),gate(range(7,7),'flat',3000,100)],{armed:false,
-  compiled:{ok:false,issues:['AWG1 (DAC2) row 2: its gap of 102 ns is not a whole number of 4 ns (the card\'s tick)','Segment 0: amplitude sum 39600 is over 32767'],duration_ns:0,segments_used:0,segments_limit:4096,peak_sum:39_600,peak_segment:0}});
+const bad=()=>output(1,[period(gate(range(0,7),'gauss',5600)),pause(102),period(gate(range(7,7),'flat',3000))],{armed:false,
+  compiled:{ok:false,issues:['AWG1 (DAC2) row 2: a period with no gates waits its duration, which must be a positive multiple of 4 ns (the card\'s tick), not 102 ns','Segment 0: amplitude sum 39600 is over 32767'],duration_ns:0,segments_used:0,segments_limit:4096,peak_sum:39_600,peak_segment:0}});
 // The device's word on writing (SPEC §4.2 write_enabled): open, and both outputs compile.
-const state=(more={})=>({editor_kind:'addressing',open:true,device:'addr',grid_ns:SEGMENT_NS,grid_set_by:"set by AWG0 (DAC1)'s shape 'gauss' (248 ns samples)",status:'Armed: AWG0 waits for DIO7',status_word:'idle',error:null,dirty:true,safe:false,write_enabled:false,
+const state=(more={})=>({editor_kind:'addressing',open:true,device:'addr',grid_ns:SEGMENT_NS,grid_set_by:"set by AWG0 (DAC1)'s shape 'gauss' (248 ns per point)",status:'Armed: AWG0 waits for DIO7',status_word:'idle',error:null,dirty:true,safe:false,write_enabled:false,
   board:{location:'PCIROOT(0)#PCI(1C04)#PCI(0000)#PCI(0800)#PCI(0000)',card_id:'0x130000',bus:19,opened:true,clock_mode:'internal',clock_mhz:125,temperature_c:41.25},
   awgs:[output(0,program),bad()],shapes:usedBy(shapes,[program,bad().program]),limits:{channels:64,segments:4096,amplitude_limit:32767},
   hardware_checks:['Whether one played sequence needs reloading before the next trigger','The sequence phase: a change per segment or a value'],...more});
 
 /** Each shape's users as the device names them (test data only). */
 function usedBy(list,programs){return list.map(shape=>({...shape,used_by:programs.flatMap((items,awg)=>items.flatMap((item,at)=>
-  'repeat' in item?item.items.flatMap((g,inner)=>g.shape===shape.name?[`AWG${awg} (DAC${awg+1}) row ${at+1}.${inner+1}`]:[]):item.shape===shape.name?[`AWG${awg} (DAC${awg+1}) row ${at+1}`]:[]))}))}
+  ('repeat' in item?item.items:[item]).some(p=>p.gates.some(g=>g.shape===shape.name))?[`AWG${awg} (DAC${awg+1}) row ${at+1}`]:[]))}))}
 const CATALOG={tick_ns:4,files:{import_csv:{name:'',filter:'Vendor CSV tables (*.csv)',title:'Import vendor CSV'},
   export_csv:{name:'addressing.csv',filter:'Vendor CSV tables (*.csv)',title:'Export for vendor software'},import_shape:{name:'',filter:'Shapes (*.txt *.csv)',title:'Import shape'}}};
 function setup(){
@@ -93,56 +112,81 @@ try {
    equal(t.$$('.tab').map(n=>n.textContent),['Program','Tones','Shapes'],'pages');
    assert(!t.$('.selection-grid'),'a lattice');
  });
- await check('the program table: a row a gate, a block row with its count and its gates under it',async()=>{
-   equal(t.rows().length,8,'rows');
-   equal(t.rows().map(r=>r.firstElementChild.textContent),['1','2','3','3.1','3.2','4','5','6'],'numbers');
-   const block=t.rows()[2];assert(block.classList.contains('block'),'block row');
-   equal(block.querySelector('.addr-repeat input').value,'3','repeat count');
-   equal(t.rows()[1].querySelector('[data-column="gap"]').textContent,'24.8','gap in µs');
-   equal(t.rows()[1].querySelector('.check-combo-text').textContent,'7, 8, 9, 10, 11, 12, 13','tones');
-   assert(t.rows()[4].classList.contains('previous'),'with previous not marked');
+ await check('the program table: a row a period (a wait, a block), each period\'s gates under it, indented',async()=>{
+   equal(t.rows().map(r=>r.firstElementChild.textContent),ROWS,'rows');
+   const row=words=>t.rows()[ROWS.indexOf(words)];
+   assert(row('4 · Repeat').classList.contains('block')&&row('3 · Wait').classList.contains('wait'),'block and wait rows not marked');
+   equal(row('4 · Repeat').querySelector('[data-column="repeat"]').textContent,'3','repeat count');
+   equal(row('3 · Wait').querySelector('[data-column="duration"]').textContent,'24.8','a wait\'s length in µs');
+   equal(t.rows()[2].querySelector('[data-column="duration"]').textContent,'5.952','a period\'s length: its longest shape');
+   equal(t.rows()[3].querySelector('.check-combo-text').textContent,'7, 8, 9, 10, 11, 12, 13','tones');
+   assert(!t.page().querySelector('[data-column="gap"], [data-column="previous"]'),'a gap or with-previous column');
+   // Indented by depth: a period's gate one step, a block's period's gate two.
+   const indent=node=>node.querySelector('.tree-indent').getBoundingClientRect().width;
+   assert(indent(t.rows()[1])>0&&indent(t.rows()[7])>indent(t.rows()[1])&&indent(t.rows()[0])===0,'not indented by depth');
  });
- await check('a typed scale, a typed gap (in the shown unit) and the switch send the whole program with that change',async()=>{
-   t.type(t.rows()[0].querySelector('[data-column="scale"]'),'4100');
-   equal(lastProgram().items[0].scale,4100,'scale');equal(lastProgram().items.slice(1),program.slice(1),'the rest kept');
-   t.type(t.rows()[3].querySelector('[data-column="gap"]'),'49.6');
-   equal(lastProgram().items[2].items[0].gap_ns,49600,'gap in ns of the block gate');
-   t.rows()[1].querySelector('.switch').click();
-   equal(lastProgram().items[1].with_previous,true,'with previous');
-   const combo=t.rows()[1].querySelector('.check-combo');combo.click();
+ await check('a typed scale, a typed wait (in the shown unit), a block\'s count and the tones send the whole program with that change',async()=>{
+   t.type(t.rows()[1].querySelector('[data-column="scale"]'),'4100');
+   equal(lastProgram().items[0].gates[0].scale,4100,'scale');equal(lastProgram().items.slice(1),program.slice(1),'the rest kept');
+   t.type(t.rows()[9].querySelector('[data-column="duration"]'),'49.6');
+   equal(lastProgram().items[3].items[1],{gates:[],duration_ns:49600},'a block\'s wait in ns');
+   t.type(t.rows()[5].querySelector('[data-column="repeat"]'),'5');
+   equal(lastProgram().items[3].repeat,5,'the block\'s count');
+   assert(!t.rows()[2].querySelector('[data-column="duration"] input')&&(t.rows()[2].querySelector('[data-column="duration"]').dispatchEvent(new MouseEvent('dblclick',{bubbles:true})),!t.rows()[2].querySelector('[data-column="duration"] input')),'a period\'s length typed into');
+   const combo=t.rows()[3].querySelector('.check-combo');combo.click();
    const list=document.querySelector('.check-menu:popover-open');assert(list,'no tone list');
    [...list.querySelectorAll('.check-menu-item')].find(n=>n.textContent==='14 · row 2').click();combo.click();await wait();
-   equal(lastProgram().items[1].tones,[7,8,9,10,11,12,13,14],'tones');
+   equal(lastProgram().items[1].gates[0].tones,[7,8,9,10,11,12,13,14],'tones');
  });
- await check('Add gate, Move, Duplicate, Repeat and Remove act on the picked row',async()=>{
-   t.pick(t.rows()[0]);t.button('Add gate').click();
-   equal(lastProgram().items.length,program.length+1,'added');equal(lastProgram().items[1],{tones:[],shape:'gauss',scale:0,phase:0,gap_ns:0,with_previous:false},'new gate after the picked');
-   t.pick(t.rows()[3]);t.button('Move down').click();
-   equal(lastProgram().items[2].items.map(g=>g.shape),['ramp','gauss'],'moved inside its block');
-   t.pick(t.rows()[0]);t.button('Duplicate').click();equal(lastProgram().items[1],program[0],'duplicated');
-   t.button('Repeat').click();equal(lastProgram().items[1],{repeat:2,items:[program[1]]},'the picked gate wrapped in a block');
-   t.pick(t.rows()[2]);assert(t.button('Ungroup'),'a block\'s Repeat says Ungroup');t.button('Ungroup').click();
-   equal(lastProgram().items.slice(2,4),program[2].items,'ungrouped');
-   t.pick(t.rows()[5]);t.button('Remove',t.page()).click();equal(lastProgram().items.length,program.length-1,'removed');
-   t.pick(t.rows()[3]);assert(t.button('Repeat').disabled,'Repeat on a block\'s gate (one level only)');
+ await check('Add period, Add wait, Add entry, Move, Duplicate, Repeat and Remove act on the picked row',async()=>{
+   const words=['Add period','Add wait','Add entry','Repeat','Move up','Move down','Duplicate','Remove'];
+   t.pick(t.rows()[0]);equal([...t.page().querySelectorAll('.addr-toolbar:not(.addr-summary) > button')].slice(0,8).map(n=>(n.querySelector('.words > .current')??n).textContent.trim()),words,'the commands');
+   const fresh={tones:[],shape:'gauss',scale:0,phase:0};
+   t.pick(t.rows()[1]);t.button('Add period').click();
+   equal(lastProgram().items[1],{gates:[fresh]},'a period after the picked gate\'s');
+   t.pick(t.rows()[0]);t.button('Add wait').click();equal(lastProgram().items[1],{gates:[]},'a wait after the picked period');
+   t.pick(t.rows()[6]);t.button('Add wait').click();equal(lastProgram().items[3].items[1],{gates:[]},'a wait in the block, after its period');
+   t.pick(t.rows()[7]);t.button('Add entry').click();equal(lastProgram().items[3].items[0].gates,[program[3].items[0].gates[0],fresh,program[3].items[0].gates[1]],'an entry after the picked gate');
+   t.pick(t.rows()[4]);t.button('Add entry').click();equal(lastProgram().items[2],{gates:[fresh]},'an entry in a wait: a period, its length its gates\'');
+   t.pick(t.rows()[5]);assert(t.button('Add entry').disabled,'Add entry on a block');
+   t.pick(t.rows()[8]);t.button('Move up').click();
+   equal(lastProgram().items[3].items[0].gates.map(g=>g.shape),['ramp','gauss'],'a gate moved inside its period');
+   t.pick(t.rows()[2]);t.button('Move down').click();equal(lastProgram().items.slice(1,3),[program[2],program[1]],'a period moved');
+   t.pick(t.rows()[0]);t.button('Duplicate').click();equal(lastProgram().items.slice(0,2),[program[0],program[0]],'duplicated');
+   // The duplicate is picked (in the device's next state it is row 2): Repeat wraps that row.
+   t.button('Repeat').click();equal(lastProgram().items[1],{repeat:2,items:[program[1]]},'the picked period wrapped in a block');
+   t.pick(t.rows()[5]);assert(t.button('Ungroup'),'a block\'s Repeat says Ungroup');t.button('Ungroup').click();
+   equal(lastProgram().items.slice(3,5),program[3].items,'ungrouped');
+   t.pick(t.rows()[6]);assert(t.button('Repeat').disabled,'Repeat on a block\'s period (one level only)');
+   t.pick(t.rows()[1]);assert(t.button('Repeat').disabled,'Repeat on a gate');
+   t.pick(t.rows()[3]);t.button('Remove',t.page()).click();equal(lastProgram().items[1].gates,[],'a gate removed');
+   t.pick(t.rows()[12]);t.button('Remove',t.page()).click();equal(lastProgram().items.length,program.length-1,'a wait removed');
  });
- await check('an empty gate (Add gate) is a draft: the compiler\'s issue is listed and Write is held, the row kept',async()=>{
-   const empty={tones:[],shape:'gauss',scale:0,phase:0,gap_ns:0,with_previous:false};
-   const awg0=output(0,[...program,empty],{compiled:{...output(0,program).compiled,ok:false,issues:['Row 7 has no tones']}});
+ await check('an empty entry (Add entry) is a draft: the compiler\'s issue is listed and Write is held, the row kept',async()=>{
+   const empty={tones:[],shape:'gauss',scale:0,phase:0};
+   const awg0=output(0,[...program,period(empty),{gates:[]},period(gate(range(0,7),'gone',100))],{compiled:{...output(0,program).compiled,ok:false,issues:['AWG0 (DAC1) row 9, gate 1 has no tones']}});
    t.notify(state({awgs:[awg0,output(1,program.slice(0,2))]}));await frame();
-   equal(t.rows().length,9,'the empty gate\'s row');equal(t.rows()[8].querySelector('.check-combo-text').textContent,'no tones','its tones');
-   equal([...t.page().querySelectorAll('.addr-issue')].map(n=>n.textContent),['Row 7 has no tones'],'the issue');
-   assert(t.button('Write to card').disabled&&t.button('Write to card').title.startsWith('AWG0 (DAC1): Row 7 has no tones'),'Write not held');
+   equal(t.rows().length,ROWS.length+5,'the drafts\' rows');equal(t.rows()[ROWS.length+1].querySelector('.check-combo-text').textContent,'no tones','its tones');
+   // A length the draft leaves open is the compiler's null, shown "—": a new wait without one, a shape not in the library.
+   equal(t.rows().slice(ROWS.length+2).map(r=>r.querySelector('[data-column="duration"]').textContent),['—','—','—'],'open lengths');
+   equal(t.rows()[ROWS.length].querySelector('[data-column="duration"]').textContent,'7.936','an empty entry\'s period: its shape\'s length');
+   equal([...t.page().querySelectorAll('.addr-issue')].map(n=>n.textContent),['AWG0 (DAC1) row 9, gate 1 has no tones'],'the issue');
+   assert(t.button('Write to card').disabled&&t.button('Write to card').title.startsWith('AWG0 (DAC1): AWG0 (DAC1) row 9, gate 1 has no tones'),'Write not held');
    t.notify(state());await frame();
  });
- await check('a folded block hides its gates',async()=>{
-   t.rows()[2].querySelector('.disclosure').click();await frame();
-   equal(t.rows().length,6,'folded');t.rows()[2].querySelector('.disclosure').click();await frame();equal(t.rows().length,8,'unfolded');
+ await check('a folded block hides its periods, a folded period its gates; a wait and a gate have nothing to fold',async()=>{
+   const fold=index=>t.rows()[index].querySelector('.disclosure');
+   assert(fold(4).style.visibility==='hidden'&&fold(1).style.visibility==='hidden','a wait or a gate shows a disclosure');
+   fold(5).click();await frame();equal(t.rows().length,ROWS.length-4,'the block folded');
+   fold(5).click();await frame();equal(t.rows().length,ROWS.length,'the block unfolded');
+   fold(0).click();await frame();equal(t.rows().length,ROWS.length-1,'a period folded');
+   assert(!fold(0).classList.contains('open'),'a folded period\'s disclosure open');
+   fold(0).click();await frame();equal(t.rows().length,ROWS.length,'a period unfolded');
  });
  await check('the summary says what the program compiles to: duration, segments, resolution, peak sum and its segment',async()=>{
    const facts=[...t.page().querySelectorAll('.addr-summary .readout-edit')].map(n=>n.textContent);
    const duration=compile(program).duration_ns;
-   equal(facts,[`${Number((duration/1e3).toPrecision(6))} µs`,`${Math.ceil(duration/SEGMENT_NS)} / 4096`,'28000 / 32767, segment 1234',"248 ns (set by AWG0 (DAC1)'s shape 'gauss' (248 ns samples))"],'facts');
+   equal(facts,[`${Number((duration/1e3).toPrecision(6))} µs`,`${Math.ceil(duration/SEGMENT_NS)} / 4096`,'28000 / 32767, segment 1234',"248 ns (set by AWG0 (DAC1)'s shape 'gauss' (248 ns per point))"],'facts');
    equal([...t.page().querySelectorAll('.addr-issue')].map(n=>n.textContent),['No issues: the program compiles.'],'no issues said');
    // The resolution is derived from the program: there is no segment length to type.
    equal(t.page().querySelectorAll('.addr-summary input').length,0,'no segment length box');
@@ -157,14 +201,14 @@ try {
    const box=canvas.getBoundingClientRect(), y=box.top+length('--table-header-h')+length('--lane-h')/2;
    let picked=null;
    for(let x=box.left+2;x<box.right&&!picked;x+=3){canvas.dispatchEvent(new MouseEvent('click',{bubbles:true,clientX:x,clientY:y}));picked=t.page().querySelector('.table-row.selected')}
-   assert(picked,'no gate picked by a click');equal(picked.firstElementChild.textContent,'1','the first tone\'s first gate');
+   assert(picked,'no gate picked by a click');equal(t.rows().indexOf(picked),1,'the first tone\'s gate: row 1\'s gate 1');
  });
  await check('an output that does not compile: its issues listed, its peak sum red, Write held and saying why',async()=>{
    t.$$('.header .segmented button')[1].click();await frame();
    const issues=[...t.page().querySelectorAll('.addr-issue')].map(n=>n.textContent);equal(issues,bad().compiled.issues,'issues');
    assert(t.page().querySelectorAll('.addr-summary .readout-edit')[2].classList.contains('error'),'peak not red');
    equal(t.page().querySelectorAll('.addr-summary .readout-edit')[2].textContent,'39600 / 32767, segment 0','peak');
-   assert(t.button('Write to card').disabled,'Write enabled');assert(t.button('Write to card').title.startsWith('AWG1 (DAC2): AWG1 (DAC2) row 2: its gap of 102 ns'),'Write says nothing');
+   assert(t.button('Write to card').disabled,'Write enabled');assert(t.button('Write to card').title.startsWith('AWG1 (DAC2): AWG1 (DAC2) row 2: a period with no gates'),'Write says nothing');
    t.$$('.header .segmented button')[0].click();await frame();
  });
  await check('the File menu: Import vendor CSV… names its file and its segment length; Export for vendor software… asks the Save dialog',async()=>{
@@ -200,17 +244,22 @@ try {
    t.button('Fill',document.querySelector('.popup:popover-open')).click();
    equal(t.sent('fill_frequencies').at(-1),{action:'addr__editor_fill_frequencies',awg:0,start_hz:80_000_000,spacing_hz:500_000,first:0,count:49},'fill');
  });
- await check('Shapes: the library, who uses each, Remove held for a used one, Rename and Import',async()=>{
+ await check('Shapes: the library, who uses each, Remove (a used one too), Rename, a typed length per point and Import',async()=>{
    t.show('Shapes');await frame();
    equal(t.rows().map(r=>r.firstElementChild.textContent),['gauss','flat','ramp','spare'],'shapes');
    equal(t.rows()[1].querySelector('[data-column="duration"]').textContent,'5.952 µs','duration');
-   assert(t.rows()[0].querySelector('[data-column="used"]').textContent.startsWith('AWG0 (DAC1) row 1, AWG0 (DAC1) row 3.1'),'used by');
-   assert(t.button('Remove',t.page()).disabled&&t.button('Remove',t.page()).title.startsWith('Used by AWG0 (DAC1) row 1'),'a used shape removable');
-   t.pick(t.rows()[3]);assert(!t.button('Remove',t.page()).disabled,'an unused shape held');
-   t.button('Remove',t.page()).click();equal(t.sent('remove_shape').at(-1),{action:'addr__editor_remove_shape',name:'spare'},'remove');
+   assert(t.rows()[0].querySelector('[data-column="used"]').textContent.startsWith('AWG0 (DAC1) row 1, AWG0 (DAC1) row 4'),'used by');
+   equal([...t.page().querySelectorAll('.table-row.head > *')].map(n=>n.textContent),['Name','Source','Points','Length per point (ns)','Duration','Used by'],'columns');
+   equal(t.rows()[1].querySelector('[data-column="sample"]').textContent,'496','length per point in ns');
+   // A used shape can be removed: its gates stay in the draft without a shape (SPEC §4.2 remove_shape).
+   assert(!t.button('Remove',t.page()).disabled&&t.button('Remove',t.page()).title.includes('AWG0 (DAC1) row 1'),'a used shape held, or its users not named');
+   t.button('Remove',t.page()).click();equal(t.sent('remove_shape').at(-1),{action:'addr__editor_remove_shape',name:'gauss'},'remove a used shape');
+   t.pick(t.rows()[3]);t.button('Remove',t.page()).click();equal(t.sent('remove_shape').at(-1),{action:'addr__editor_remove_shape',name:'spare'},'remove');
    t.button('Rename…').click();await frame();
    const dialog=document.querySelector('dialog[open]');dialog.querySelector('input').value='spare2';t.button('OK',dialog).click();await wait();
-   equal(t.sent('rename_shape').at(-1),{action:'addr__editor_rename_shape',name:'spare',new_name:'spare2'},'rename');
+   equal(t.sent('set_shape').at(-1),{action:'addr__editor_set_shape',name:'spare',new_name:'spare2'},'rename');
+   t.type(t.rows()[1].querySelector('[data-column="sample"]'),'992');
+   equal(t.sent('set_shape').at(-1),{action:'addr__editor_set_shape',name:'flat',sample_ns:992},'a typed length per point');
    t.button('Import shape…').click();await frame();
    const popup=document.querySelector('.popup:popover-open');t.button('Browse…',popup).click();await wait();
    popup.querySelector('input[placeholder]').value='pulse';t.button('Import',popup).click();
@@ -271,17 +320,17 @@ try {
      input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));await frame();
      same(before,boxes(steady()),`committing ${cell.dataset.column}`);
    };
-   for(const column of ['scale','phase','gap'])await edit(t.rows()[0].querySelector(`[data-column="${column}"]`),'-1234567.891');
+   for(const [at,column] of [[1,'scale'],[1,'phase'],[4,'duration'],[5,'repeat']])await edit(t.rows()[at].querySelector(`[data-column="${column}"]`),'-1234567.891');
    // The device's longer numbers, the summary's numbers from one digit to many, issues where there were none.
    let before=boxes(steady());
-   const long=output(0,[gate(range(0,7),'gauss',32767,123456789,{phase:-16383}),...program.slice(1)]);
+   const long=output(0,[period(gate(range(0,7),'gauss',32767,{phase:-16383})),program[1],pause(123456788),...program.slice(3)]);
    long.compiled={...long.compiled,duration_ns:16_760_000,segments_used:4095,peak_sum:32767,peak_segment:4095};
    t.notify(state({awgs:[long,bad()]}));await frame();await frame();
    same(before,boxes(steady()),'the device\'s longer numbers');
    const short=output(0,program);short.compiled={...short.compiled,duration_ns:4,segments_used:1,peak_sum:5,peak_segment:0};
    t.notify(state({awgs:[short,bad()]}));await frame();await frame();
    same(before,boxes(steady()),'the summary\'s one-digit numbers');
-   const issued=output(0,program);issued.compiled={...issued.compiled,ok:false,issues:['AWG0 (DAC1) row 7 has no tones','AWG0 (DAC1) row 2: its gap is not a whole number of 4 ns']};
+   const issued=output(0,program);issued.compiled={...issued.compiled,ok:false,issues:['AWG0 (DAC1) row 7 has no tones','AWG0 (DAC1) row 3: a period with no gates waits its duration, which must be a positive multiple of 4 ns (the card tick), not 0 ns']};
    t.notify(state({awgs:[issued,bad()]}));await frame();await frame();
    same(before,boxes(steady()),'issues appearing');
    t.notify(state({write_enabled:true,dirty:true,awgs:[output(0,program),output(1,program.slice(0,2))]}));await frame();await frame();
@@ -296,9 +345,33 @@ try {
    same(before,boxes(steady()),'the Tones page\'s longer numbers');
    t.show('Program');t.notify(state());await frame();
  });
+ await check('what looks right is checked: no texts overlap, a control\'s text and a cell\'s editor are centred, a cell typed into keeps its text in place (visual_invariants.js), on every page',async()=>{
+   const V=window.visualInvariants,failures=[];
+   const look=async(what)=>{await frame();await frame();failures.push(...V.check(t.view.root).map(f=>`${what}: ${f}`))};
+   t.notify(state());t.show('Program');await look('Program');
+   // Each typed column of a row, typed into: its editor centred, its text where it stood.
+   const typed=async(cell,what)=>{
+     const before=V.textPlace(cell);cell.dispatchEvent(new MouseEvent('dblclick',{bubbles:true}));await frame();
+     const input=cell.querySelector('input');if(!input){failures.push(`${what}: no editor`);return}
+     failures.push(...V.samePlace(before,V.textPlace(input),what));await look(`${what} typed into`);
+     input.blur();await frame();
+   };
+   for(const [at,column] of [[1,'scale'],[1,'phase'],[4,'duration'],[5,'repeat']])await typed(t.rows()[at].querySelector(`[data-column="${column}"]`),`Program ${column}`);
+   // Lanes whose names are short: the axis's title still clears the first tick's time.
+   const unnamed=output(0,program);unnamed.tones=unnamed.tones.map(item=>({...item,label:''}));
+   t.notify(state({awgs:[unnamed,bad()]}));await look('Program, tones without labels');
+   t.notify(state());t.$$('.header .segmented button')[1].click();await look('Program of AWG1 (issues)');
+   t.$$('.header .segmented button')[0].click();
+   t.show('Tones');await look('Tones');
+   for(const column of ['label','frequency','idle','phase'])await typed(t.rows()[7].querySelector(`[data-column="${column}"]`),`Tones ${column}`);
+   t.show('Shapes');await look('Shapes');
+   await typed(t.rows()[0].querySelector('[data-column="sample"]'),'Shapes length per point');
+   t.show('Program');await frame();
+   equal(failures,[],'visual invariants');
+ });
  await check('a card not open: its commands held, the strip says the editor\'s error',async()=>{
    t.notify(state({open:false,error:'Card 0x170000 not found: found 0x180000'}));await frame();
-   for(const words of ['Write to card','Trigger once','Trigger both','All off','Revert','Add gate','File…'])assert(t.button(words).disabled,`${words} enabled`);
+   for(const words of ['Write to card','Trigger once','Trigger both','All off','Revert','Add period','Add wait','File…'])assert(t.button(words).disabled,`${words} enabled`);
    equal(t.$('.strip-text').textContent,'Card 0x170000 not found: found 0x180000','strip');
  });
  document.getElementById('result').textContent=JSON.stringify({passed:true,count:results.length,results});
@@ -309,15 +382,17 @@ try {
 const shown=query.get('tab');
 if(shown){
   document.querySelectorAll('.popup:popover-open, .check-menu:popover-open').forEach(node=>node.hidePopover());
-  t.notify(state());
+  // ?labels=0: AWG0's tones without labels (its lanes' names short).
+  const awg0=output(0,program);if(query.get('labels')==='0')awg0.tones=awg0.tones.map(item=>({...item,label:''}));
+  t.notify(state({awgs:[awg0,bad()]}));
   if(query.get('awg')==='1')t.$$('.header .segmented button')[1].click();
   t.show(shown[0].toUpperCase()+shown.slice(1));
   if(shown==='program'&&query.get('awg')!=='1')t.pick(t.rows()[3]);
   if(shown==='shapes')t.pick(t.rows()[2]);
   if(query.get('board'))t.$('.header > button:last-child').click();
-  // ?edit=<column>: that cell of the first row typed into (a long value), for a picture of the table while editing.
+  // ?edit=<column>: that cell of the first gate's row typed into (a long value), for a picture of the table while editing.
   const editing=query.get('edit');
-  if(editing){const cell=t.rows()[0].querySelector(`[data-column="${editing}"]`);cell.dispatchEvent(new MouseEvent('dblclick',{bubbles:true}));
+  if(editing){const cell=t.rows()[1].querySelector(`[data-column="${editing}"]`);cell.dispatchEvent(new MouseEvent('dblclick',{bubbles:true}));
     const input=cell.querySelector('input');if(input){input.value='-1234567.891';input.dispatchEvent(new Event('input',{bubbles:true}))}}
   await wait(100);SpinBox.fit();await frame();await frame();
   document.body.dataset.shot='ready';

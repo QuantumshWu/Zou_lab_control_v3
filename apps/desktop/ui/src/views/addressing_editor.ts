@@ -1,11 +1,12 @@
 // "<role> Addressing Editor" (an addressing card's Control): the header chooses
 // the output (AWG0, AWG1) and says how the card stands (its Board popup: the
 // card, its clock, its tone mode, its temperature, what is still to confirm on
-// hardware); the Program page is the output's gate program -- a table of gates
-// (tones, shape, scale, phase, gap, with previous) and one level of repeat
-// blocks, its timing and what it compiles to (duration, segments, resolution,
-// peak amplitude sum, issues), and every tone's lane on one time axis with the
-// gates drawn as their shapes; the Tones page is the tone table; the Shapes
+// hardware); the Program page is the output's program -- periods one after
+// another (each a set of gates that start together: tones, shape, scale, phase;
+// a period without gates a wait of its own length) and one level of repeat
+// blocks of periods, its timing and what it compiles to (duration, segments,
+// resolution, peak amplitude sum, issues), and every tone's lane on one time axis
+// with the gates drawn as their shapes; the Tones page is the tone table; the Shapes
 // page the shape library.  The strip under them says the editor's status, with
 // Revert, All off, Trigger once, Trigger both and Write to card.  The configuration, its
 // compilation, its rules and the card are the device's (its editor_* commands,
@@ -13,7 +14,7 @@
 // sends what the operator does -- it compiles and checks nothing.
 import {
   CheckCombo, ComboBox, GroupBox, LaneView, Menu, PathEdit, TableView, Popup, Readout, readoutText, Segmented, StatusStrip, TabWidget, command, element, form, frame,
-  prompt, row, ruledList, setElided, setState, setText, setTitle, spinBox, statusDot, summary, switchButton, setChecked, timeText,
+  prompt, row, ruledList, setElided, setState, setText, setTitle, spinBox, statusDot, summary, timeText,
   type Lane, type SpinBox, type StatusWord, type Value, type Command as Button,
 } from "../fluent/index.js";
 import type { State } from "../protocol.js";
@@ -25,17 +26,26 @@ import type { DeviceRow } from "../workbench.js";
  * between gates, after the last; 0 keeps it dark, non-zero keeps it on), its initial phase code, its label ("" for none), and what an import could not
  * take of it (`note`). */
 type Tone = { index: number; frequency_hz: number; idle: number; phase: number; label: string; note: string | null };
-/** A shape of the card's library (both outputs share it): its normalized amplitude samples, its phase codes or none,
- * each sample's length, its whole length, and the gates that use it (as the device names them). */
+/** A shape of the card's library (both outputs share it): its normalized amplitude points, its phase codes or none,
+ * each point's length (`sample_ns`, shown as "Length per point"), its whole length, and the gates that use it (as the
+ * device names them). */
 type Shape = { name: string; samples_amplitude: number[]; samples_phase: number[] | null; sample_ns: number; duration_ns: number; source: string; used_by: string[] };
-type Gate = { tones: number[]; shape: string; scale: number; phase: number; gap_ns: number; with_previous: boolean };
-type Block = { repeat: number; items: Gate[] };
-type Item = Gate | Block;
-/** One gate where it landed on one tone, for the lanes. */
-type Span = { start_ns: number; end_ns: number; shape: string; scale: number; phase: number; item_path: number[] };
+/** A gate: a shape played on some tones at a scale and a phase, from its period's start (SPEC §4.2, the period model). */
+type Gate = { tones: number[]; shape: string; scale: number; phase: number };
+/** A period: gates that start together, as long as its longest shape; without gates, a wait of `duration_ns`. */
+type Period = { gates: Gate[]; duration_ns?: number };
+/** A repeat block: periods played `repeat` times (one level). */
+type Block = { repeat: number; items: Period[] };
+type Item = Period | Block;
+/** One gate where it landed on one tone, for the lanes: its period ([row] or [row, period in its block]) and its gate. */
+type Span = { start_ns: number; end_ns: number; shape: string; scale: number; phase: number; period_path: number[]; gate: number };
+/** The compiler's lengths, row for row with the program (SPEC §4.2 awgs[].durations): a period's (a wait's own) and each
+ * of its gates', a block's and each of its periods'; null where the draft does not settle one. */
+type PeriodLength = { duration_ns: number | null; gates: (number | null)[] };
+type BlockLength = { duration_ns: number | null; items: PeriodLength[] };
 type Compiled = { ok: boolean; issues: string[]; duration_ns: number; segments_used: number; segments_limit: number; peak_sum: number; peak_segment: number | null };
 type Output = {
-  awg: number; label: string; trigger_input: string; tones: Tone[]; program: Item[]; compiled: Compiled;
+  awg: number; label: string; trigger_input: string; tones: Tone[]; program: Item[]; durations: (PeriodLength | BlockLength)[]; compiled: Compiled;
   lanes: { tone: number; spans: Span[] }[]; amplitude_limit: number; armed: boolean;
   /** Started here (Trigger once / Trigger both): it plays its gates once (the card has no looping). */
   started: boolean; safe: boolean;
@@ -98,10 +108,18 @@ class NumberBox {
 }
 
 // ------------------------------------------------------------------ the program's rows
-/** One row of the program table: a gate (at the top level or in a block) or a block, by its path. */
-type Entry = { key: string; path: number[]; item: Item; child: boolean };
+/** One row of the program table: a block, a period (at the top or in a block: its `path`) or a gate of a period. */
+type Entry =
+  | { kind: "block"; key: string; path: [number]; item: Block }
+  | { kind: "period"; key: string; path: number[]; item: Period }
+  | { kind: "gate"; key: string; path: number[]; gate: number; item: Gate };
 const pathKey = (path: readonly number[]): string => path.join(".");
+const gateKey = (path: readonly number[], gate: number): string => `${pathKey(path)}:${gate}`;
+/** A row's number as the device's issues say it: "row 3", "row 3, period 1", "gate 2". */
 const pathWords = (path: readonly number[]): string => path.map(at => at + 1).join(".");
+const isWait = (period: Period): boolean => !period.gates.length;
+/** A gate with nothing chosen yet (Add period, Add entry): the library's first shape. */
+const newGate = (shape: string): Gate => ({ tones: [], shape, scale: 0, phase: 0 });
 
 // ------------------------------------------------------------------ the window
 class AddressingEditorWindow implements View {
@@ -117,6 +135,7 @@ class AddressingEditorWindow implements View {
   private awg = 0;
   private frequencyUnit = "MHz";
   private timeUnitName = "µs";
+  /** The picked row of the program (a block, a period or a gate, by its key). */
   private gate: string | null = null;
   private tone: string | null = null;
   private shape: string | null = null;
@@ -135,7 +154,9 @@ class AddressingEditorWindow implements View {
   private tabs = new TabWidget();
   // Program
   private program: TableView<Entry>;
-  private addGate: Button = command("Add gate", () => this.addAfter());
+  private addPeriod: Button = command("Add period", () => this.addPeriodAfter(false), { title: "A period after the picked one: gates that start together (one to begin with)" });
+  private addWait: Button = command("Add wait", () => this.addPeriodAfter(true), { title: "A period with no gates after the picked one: every tone at its idle for the length typed in its Duration" });
+  private addEntry: Button = command("Add entry", () => this.addGateTo(), { title: "A gate in the picked period: a shape on some tones, from the period's start" });
   private group: Button = command("Repeat", () => this.groupOrUngroup(), { words: ["Repeat", "Ungroup"] });
   private up: Button = command("Move up", () => this.move(-1));
   private down: Button = command("Move down", () => this.move(1));
@@ -165,8 +186,9 @@ class AddressingEditorWindow implements View {
   private fillCount: NumberBox;
   // Shapes
   private shapeTable: TableView<Shape>;
-  private importShapeButton: Button = command("Import shape…", () => this.openAtSegment(this.shapePopup, this.shapeSample), { title: "Read a shape from a text file: one sample a line, its amplitude (0 to 1) and optionally its phase code" });
+  private importShapeButton: Button = command("Import shape…", () => this.openAtSegment(this.shapePopup, this.shapeSample), { title: "Read a shape from a text file: one point a line, its amplitude (0 to 1) and optionally its phase code" });
   private renameShape: Button = command("Rename…", () => void this.rename());
+  // A shape gates play can be removed too: they stay in the draft, the compiler lists them (SPEC §4.2 remove_shape).
   private removeShape: Button = command("Remove", () => { if (this.shape !== null) this.send("remove_shape", { name: this.shape }, "Removing the shape…"); }, { role: "destructive" });
   private shapePopup: Popup;
   private shapePath = new PathEdit(() => {}, () => void this.browse(this.shapePath, "import_shape"));
@@ -195,17 +217,24 @@ class AddressingEditorWindow implements View {
     this.boardPopup = new Popup(this.boardButton, this.boardForm(), ["--addr-board-min-w", "--addr-board-min-h"]);
     // Program
     this.program = new TableView<Entry>([
-      { key: "at", title: "#", text: entry => pathWords(entry.path), fit: CODE_SAMPLE },
+      { key: "step", title: "#", text: entry => this.stepWords(entry), fit: "00.00 · Period", grow: 1 },
+      { key: "repeat", title: "Repeat ×", fit: "0000", editable: entry => entry.kind === "block", text: entry => entry.kind === "block" ? String(entry.item.repeat) : "",
+        commit: (entry, text) => { const value = this.number(text, true); if (value !== null && entry.kind === "block") this.editBlock(entry.path[0], block => { block.repeat = value; }); } },
       { key: "tones", title: "Tones", left: true, control: (entry, cell, fresh) => this.tonesCell(entry, cell, fresh), width: "var(--signal-combo-w)", grow: 2 },
       { key: "shape", title: "Shape", left: true, control: (entry, cell, fresh) => this.shapeCell(entry, cell, fresh), width: "var(--kind-combo-w)", grow: 1 },
-      { key: "scale", fit: CODE_SAMPLE, editable: entry => !isBlock(entry.item), title: "Scale (code)", text: entry => isBlock(entry.item) ? "" : code(entry.item.scale),
+      { key: "scale", fit: CODE_SAMPLE, editable: entry => entry.kind === "gate", title: "Scale (code)", text: entry => entry.kind === "gate" ? code(entry.item.scale) : "",
         commit: (entry, text) => this.editGate(entry, gate => { gate.scale = this.number(text, true) ?? gate.scale; }) },
-      { key: "phase", fit: CODE_SAMPLE, editable: entry => !isBlock(entry.item), title: "Phase (code)", text: entry => isBlock(entry.item) ? "" : code(entry.item.phase),
+      { key: "phase", fit: CODE_SAMPLE, editable: entry => entry.kind === "gate", title: "Phase (code)", text: entry => entry.kind === "gate" ? code(entry.item.phase) : "",
         commit: (entry, text) => this.editGate(entry, gate => { gate.phase = this.number(text, true) ?? gate.phase; }) },
-      { key: "gap", fit: TIME_SAMPLE, editable: entry => !isBlock(entry.item), title: "Gap (µs)", text: entry => isBlock(entry.item) ? "" : inUnit(entry.item.gap_ns, this.timeScale()),
-        commit: (entry, text) => this.editGate(entry, gate => { const value = this.number(text, false); if (value !== null) gate.gap_ns = Math.round(value * this.timeScale()); }) },
-      { key: "previous", title: "With previous", left: true, control: (entry, cell, fresh) => this.previousCell(entry, cell, fresh), grow: 1 },
-    ], entry => entry.key, entry => ({ block: isBlock(entry.item), child: entry.child, previous: !isBlock(entry.item) && entry.item.with_previous }));
+      // A wait's length is typed; every row shows its length as the compiler gives it ("—" where the draft leaves it open).
+      { key: "duration", fit: TIME_SAMPLE, title: "Duration (µs)", editable: entry => entry.kind === "period" && isWait(entry.item),
+        text: entry => { const ns = this.lengthOf(entry); return ns === null ? "—" : inUnit(ns, this.timeScale()); },
+        draft: entry => entry.kind === "period" && entry.item.duration_ns ? inUnit(entry.item.duration_ns, this.timeScale()) : "",
+        commit: (entry, text) => { const value = this.number(text, false); if (value !== null && entry.kind === "period") this.editPeriod(entry.path, period => { period.duration_ns = Math.round(value * this.timeScale()); }); } },
+    ], entry => entry.key, entry => ({ block: entry.kind === "block", period: entry.kind === "period", gate: entry.kind === "gate", wait: entry.kind === "period" && isWait(entry.item) }),
+    { column: "step", deepest: 2, depth: entry => entry.kind === "gate" ? entry.path.length : entry.path.length - 1,
+      open: entry => entry.kind === "gate" || (entry.kind === "period" && isWait(entry.item)) ? null : !this.collapsed.has(entry.key),
+      toggle: key => { if (this.collapsed.has(key)) this.collapsed.delete(key); else this.collapsed.add(key); this.show(); } });
     this.program.chosen = key => { this.gate = key; this.lanes.reveal(key); this.show(); };
     this.program.root.classList.add("addr-program");
     const programPage = element("div", "addr-page");
@@ -213,7 +242,7 @@ class AddressingEditorWindow implements View {
     this.timeUnits.root.classList.add("unit-picker");
     this.timeUnits.setChoices(TIME_UNITS.map(([unit]) => [unit, unit] as [Value, string]));
     this.timeUnits.value = this.timeUnitName;
-    edits.append(this.addGate.root, this.group.root, this.up.root, this.down.root, this.duplicate.root, this.remove.root, element("span", "spacer"),
+    edits.append(this.addPeriod.root, this.addWait.root, this.addEntry.root, this.group.root, this.up.root, this.down.root, this.duplicate.root, this.remove.root, element("span", "spacer"),
       element("span", "row-label", "Time in"), this.timeUnits.root, this.fileButton.root);
     this.csvSegment = new NumberBox("Segment length (ns)", true, () => [1, null], () => this.tickNs());
     const csv = form("addr-popup-form");
@@ -239,7 +268,8 @@ class AddressingEditorWindow implements View {
     }
     const lanesCard = frame(true, "addr-lanes-card");
     lanesCard.append(this.lanes.root);
-    this.lanes.picked = key => { this.gate = key; this.program.pick(key); this.show(); };
+    // A gate picked on the lanes: its row shown (its period and block unfolded) and picked.
+    this.lanes.picked = key => { const [path = ""] = key.split(":"); this.collapsed.delete(path); this.collapsed.delete(path.split(".")[0]!); this.gate = key; this.show(); this.program.pick(key); };
     programPage.append(edits, this.program.root, timing, this.issues, lanesCard);
     // Tones
     this.toneTable = new TableView<Tone>([
@@ -283,8 +313,12 @@ class AddressingEditorWindow implements View {
     this.shapeTable = new TableView<Shape>([
       { key: "name", title: "Name", left: true, text: shape => shape.name, tip: shape => shape.name, fit: "a shape's name of some length", grow: 1 },
       { key: "source", title: "Source", left: true, text: shape => shape.source || "—", tip: shape => shape.source, grow: 1 },
-      { key: "samples", title: "Samples", text: shape => String(shape.samples_amplitude.length), fit: "00000" },
-      { key: "sample", title: "Sample length", text: shape => timeText(shape.sample_ns * 1e-9), fit: TIME_TEXT_SAMPLE },
+      { key: "samples", title: "Points", text: shape => String(shape.samples_amplitude.length), fit: "00000" },
+      // Typed: set_shape changes it (and nothing else); the device refuses a length off the card's 4 ns tick.
+      { key: "sample", title: "Length per point (ns)", text: shape => String(shape.sample_ns), fit: "000000000", commit: (shape, text) => {
+        const sample_ns = this.number(text, true);
+        if (sample_ns !== null) this.send("set_shape", { name: shape.name, sample_ns }, "Changing the shape's length per point…");
+      } },
       { key: "duration", title: "Duration", text: shape => timeText(shape.duration_ns * 1e-9), fit: TIME_TEXT_SAMPLE },
       { key: "used", title: "Used by", left: true, text: shape => shape.used_by.join(", ") || "—", tip: shape => shape.used_by.join("\n"), grow: 1 },
     ], shape => shape.name);
@@ -296,7 +330,7 @@ class AddressingEditorWindow implements View {
     this.shapeBox.header.append(this.shapeSummary);
     this.shapeBox.body.append(this.shapeView.root);
     shapesPage.append(shapeBar, this.shapeTable.root, this.shapeBox.root);
-    this.shapeSample = new NumberBox("Sample length (ns)", true, () => [1, null], () => this.tickNs());
+    this.shapeSample = new NumberBox("Length per point (ns)", true, () => [1, null], () => this.tickNs());
     this.shapeName.type = "text";
     this.shapeName.spellcheck = false;
     this.shapeName.placeholder = "the file's name";
@@ -309,7 +343,7 @@ class AddressingEditorWindow implements View {
       const name = this.shapeName.value.trim();
       this.send("import_shape", { path, sample_ns, ...(name ? { name } : {}) }, "Importing the shape…");
     }, { role: "primary" }).root);
-    shape.append(row("File", this.shapePath.root), row("Sample length (ns)", this.shapeSample.spin.root), row("Name", this.shapeName), shapeActions);
+    shape.append(row("File", this.shapePath.root), row("Length per point (ns)", this.shapeSample.spin.root), row("Name", this.shapeName), shapeActions);
     this.shapePopup = new Popup(this.importShapeButton, shape, ["--addr-popup-min-w", "--addr-popup-min-h"]);
     this.tabs.addPermanent("program", "Program", programPage);
     this.tabs.addPermanent("tones", "Tones", tonesPage);
@@ -354,55 +388,56 @@ class AddressingEditorWindow implements View {
     return integer ? Math.round(value) : value;
   }
 
-  /** The program's rows: each top-level item, a block's gates under it unless it is folded. */
+  /** The program's rows: each block, its periods under it, each period's gates under it -- unless folded. */
   private entries(output: Output | undefined): Entry[] {
     const rows: Entry[] = [];
+    const period = (item: Period, path: number[]): void => {
+      const key = pathKey(path);
+      rows.push({ kind: "period", key, path, item });
+      if (!this.collapsed.has(key)) item.gates.forEach((gate, at) => rows.push({ kind: "gate", key: gateKey(path, at), path, gate: at, item: gate }));
+    };
     (output?.program ?? []).forEach((item, at) => {
-      rows.push({ key: pathKey([at]), path: [at], item, child: false });
-      if (isBlock(item) && !this.collapsed.has(pathKey([at]))) item.items.forEach((gate, inner) => rows.push({ key: pathKey([at, inner]), path: [at, inner], item: gate, child: true }));
+      if (!isBlock(item)) { period(item, [at]); return; }
+      rows.push({ kind: "block", key: pathKey([at]), path: [at], item });
+      if (!this.collapsed.has(pathKey([at]))) item.items.forEach((inner, number) => period(inner, [at, number]));
     });
     return rows;
   }
 
-  /** The gates by the tones' names, in a check combo; a block's row its fold, its count and its gates instead. */
+  /** A row's words in the # column: the device's numbering (its issues say "row 3, period 1, gate 2"). */
+  private stepWords(entry: Entry): string {
+    if (entry.kind === "gate") return `Gate ${entry.gate + 1}`;
+    if (entry.kind === "block") return `${pathWords(entry.path)} · Repeat`;
+    return `${pathWords(entry.path)} · ${isWait(entry.item) ? "Wait" : "Period"}`;
+  }
+
+  /** How long a row plays, as the compiler says (awgs[].durations): null where the draft does not settle it. */
+  private lengthOf(entry: Entry): number | null {
+    const lengths = this.output()?.durations ?? [];
+    const top = lengths[entry.path[0]!];
+    if (entry.kind === "block") return top?.duration_ns ?? null;
+    const period = (entry.path.length === 2 ? (top as BlockLength | undefined)?.items?.[entry.path[1]!] : top as PeriodLength | undefined);
+    return entry.kind === "gate" ? period?.gates?.[entry.gate] ?? null : period?.duration_ns ?? null;
+  }
+
+  /** A gate's tones by their names, in a check combo; a block's and a period's cell empty. */
   private tonesCell(entry: Entry, cell: HTMLElement, fresh: boolean): void {
-    const block = isBlock(entry.item);
-    if (fresh || cell.dataset.kind !== (block ? "block" : "gate")) {
-      cell.dataset.kind = block ? "block" : "gate";
-      cell.replaceChildren();
-      if (block) {
-        const fold = element("button", "quiet glyph square disclosure");
-        fold.type = "button";
-        fold.addEventListener("click", () => { const key = this.blockKey(cell); if (this.collapsed.has(key)) this.collapsed.delete(key); else this.collapsed.add(key); this.show(); });
-        const count = new NumberBox("Repeat", true, () => [1, null], () => 1, value => this.editBlock(this.blockKey(cell), block => { block.repeat = value; }));
-        count.spin.root.classList.add("addr-repeat");
-        (cell as HTMLElement & { count?: NumberBox }).count = count;
-        cell.append(fold, element("span", "row-label", "Repeat ×"), count.spin.root, element("span", "note addr-block-note"));
-      } else {
-        const combo = new CheckCombo("no tones");
-        combo.edited = values => this.editGate(this.entryOf(cell), gate => { gate.tones = values.map(Number); });
-        (cell as HTMLElement & { combo?: CheckCombo }).combo = combo;
-        cell.append(combo.root);
-      }
+    if (entry.kind !== "gate") { if (cell.dataset.kind !== "none") { cell.dataset.kind = "none"; cell.replaceChildren(); } return; }
+    if (fresh || cell.dataset.kind !== "gate") {
+      cell.dataset.kind = "gate";
+      const combo = new CheckCombo("no tones");
+      combo.edited = values => this.editGate(this.entryOf(cell), gate => { gate.tones = values.map(Number); });
+      (cell as HTMLElement & { combo?: CheckCombo }).combo = combo;
+      cell.replaceChildren(combo.root);
     }
     cell.dataset.path = entry.key;
-    const tones = this.tonesOf(this.output());
-    if (isBlock(entry.item)) {
-      const folded = this.collapsed.has(entry.key);
-      const fold = cell.querySelector<HTMLButtonElement>(".disclosure")!;
-      fold.classList.toggle("open", !folded);
-      fold.title = folded ? "Show this block's gates" : "Fold this block's gates";
-      (cell as HTMLElement & { count?: NumberBox }).count!.show(entry.item.repeat);
-      setText(cell.querySelector(".addr-block-note")!, `${entry.item.items.length} gate${entry.item.items.length === 1 ? "" : "s"}`);
-    } else {
-      const combo = (cell as HTMLElement & { combo?: CheckCombo }).combo!;
-      combo.set(tones.map(tone => ({ value: String(tone.index), label: toneName(tone) })), entry.item.tones.map(String));
-      combo.disabled = !this.state?.open;
-    }
+    const combo = (cell as HTMLElement & { combo?: CheckCombo }).combo!;
+    combo.set(this.tonesOf(this.output()).map(tone => ({ value: String(tone.index), label: toneName(tone) })), entry.item.tones.map(String));
+    combo.disabled = !this.state?.open;
   }
 
   private shapeCell(entry: Entry, cell: HTMLElement, fresh: boolean): void {
-    if (isBlock(entry.item)) { if (cell.dataset.kind !== "block") { cell.dataset.kind = "block"; cell.replaceChildren(); } return; }
+    if (entry.kind !== "gate") { if (cell.dataset.kind !== "none") { cell.dataset.kind = "none"; cell.replaceChildren(); } return; }
     if (fresh || cell.dataset.kind !== "gate") {
       cell.dataset.kind = "gate";
       const combo = new ComboBox(value => { if (value !== null) this.editGate(this.entryOf(cell), gate => { gate.shape = String(value); }); }, "no shape");
@@ -417,86 +452,106 @@ class AddressingEditorWindow implements View {
     combo.disabled = !this.state?.open;
   }
 
-  private previousCell(entry: Entry, cell: HTMLElement, fresh: boolean): void {
-    if (isBlock(entry.item)) { if (cell.dataset.kind !== "block") { cell.dataset.kind = "block"; cell.replaceChildren(); } return; }
-    if (fresh || cell.dataset.kind !== "gate") {
-      cell.dataset.kind = "gate";
-      const toggle = switchButton(on => this.editGate(this.entryOf(cell), gate => { gate.with_previous = on; }));
-      toggle.title = "Start with the row before (its gap is not used)";
-      cell.replaceChildren(toggle);
-    }
-    cell.dataset.path = entry.key;
-    const toggle = cell.querySelector<HTMLButtonElement>(".switch")!;
-    setChecked(toggle, entry.item.with_previous);
-    toggle.disabled = !this.state?.open;
-  }
-
   private entryOf(cell: HTMLElement): Entry | undefined { return this.entries(this.output()).find(entry => entry.key === cell.dataset.path); }
-  private blockKey(cell: HTMLElement): string { return cell.dataset.path ?? ""; }
 
   // ------------------------------------------------------------- intents
   private chooseOutput(awg: number): void { this.awg = awg; this.gate = this.tone = null; this.show(); }
 
   /** The whole program sent again with one change (the device takes the program whole). */
-  private setProgram(change: (items: Item[]) => void, pick?: number[]): void {
+  private setProgram(change: (items: Item[]) => void): void {
     const output = this.output();
     if (!output) return;
     const items = clone(output.program);
     change(items);
-    if (pick) this.gate = pathKey(pick);
     // The device takes the program as JSON text (its command schema has no free-form array).
     this.send("set_program", { awg: output.awg, items: JSON.stringify(items) });
   }
 
-  private editGate(entry: Entry | undefined, change: (gate: Gate) => void): void {
-    if (!entry || isBlock(entry.item)) return;
-    this.setProgram(items => {
-      const [at, inner] = entry.path;
-      const holder = items[at!]!;
-      const gate = inner === undefined ? holder as Gate : (holder as Block).items[inner]!;
-      change(gate);
-    });
+  /** The list a period stands in (the program's, or its block's) and its place there. */
+  private static periodList(items: Item[], path: readonly number[]): [Item[], number] {
+    return path.length === 1 ? [items, path[0]!] : [(items[path[0]!] as Block).items, path[1]!];
   }
 
-  private editBlock(key: string, change: (block: Block) => void): void {
-    const at = Number(key.split(".")[0]);
+  private editPeriod(path: readonly number[], change: (period: Period) => void): void {
+    this.setProgram(items => { const [list, at] = AddressingEditorWindow.periodList(items, path); change(list[at] as Period); });
+  }
+
+  private editGate(entry: Entry | undefined, change: (gate: Gate) => void): void {
+    if (entry?.kind !== "gate") return;
+    this.editPeriod(entry.path, period => { const gate = period.gates[entry.gate]; if (gate) change(gate); });
+  }
+
+  private editBlock(at: number, change: (block: Block) => void): void {
     this.setProgram(items => { const block = items[at]; if (block && isBlock(block)) change(block); });
   }
 
   private picked(): Entry | undefined { return this.entries(this.output()).find(entry => entry.key === this.gate); }
 
-  /** A new gate after the picked row (inside its block when it is a block's gate), else at the end. */
-  private addAfter(): void {
-    const shape = this.shapes()[0]?.name ?? "";
-    const gate: Gate = { tones: [], shape, scale: 0, phase: 0, gap_ns: 0, with_previous: false };
+  /** A period (or a wait) after the picked row's period -- in its block when it is a block's -- or after the picked
+   * block, else at the end. */
+  private addPeriodAfter(wait: boolean): void {
+    // A new wait has no length: a draft (the device lists it) until the operator types one in its Duration cell.
+    const period: Period = wait ? { gates: [] } : { gates: [newGate(this.shapes()[0]?.name ?? "")] };
     const entry = this.picked();
     this.setProgram(items => {
-      if (entry?.child) { (items[entry.path[0]!] as Block).items.splice(entry.path[1]! + 1, 0, gate); this.gate = pathKey([entry.path[0]!, entry.path[1]! + 1]); }
-      else { const at = entry ? entry.path[0]! + 1 : items.length; items.splice(at, 0, gate); this.gate = pathKey([at]); }
+      if (entry && entry.kind !== "block" && entry.path.length === 2) {
+        const [at, inner] = entry.path as [number, number];
+        (items[at] as Block).items.splice(inner + 1, 0, period);
+        this.gate = pathKey([at, inner + 1]);
+      } else {
+        const at = entry ? entry.path[0]! + 1 : items.length;
+        items.splice(at, 0, period);
+        this.gate = pathKey([at]);
+      }
     });
   }
 
-  /** A top-level gate becomes a block repeating it (twice); a block gives its gates back to the program. */
+  /** A gate in the picked period (after the picked gate; a wait becomes a period, its length its gates'). */
+  private addGateTo(): void {
+    const entry = this.picked();
+    if (!entry || entry.kind === "block") return;
+    const gate = newGate(this.shapes()[0]?.name ?? "");
+    this.editPeriod(entry.path, period => {
+      const at = entry.kind === "gate" ? entry.gate + 1 : period.gates.length;
+      period.gates.splice(at, 0, gate);
+      delete period.duration_ns;
+      this.collapsed.delete(pathKey(entry.path));
+      this.gate = gateKey(entry.path, at);
+    });
+  }
+
+  /** A period of the program becomes a block repeating it (twice); a block gives its periods back to the program. */
   private groupOrUngroup(): void {
     const entry = this.picked();
-    if (!entry || entry.child) return;
+    if (!entry || entry.kind === "gate" || entry.path.length !== 1) return;
     const at = entry.path[0]!;
     this.setProgram(items => {
       const item = items[at]!;
       if (isBlock(item)) items.splice(at, 1, ...item.items);
       else items.splice(at, 1, { repeat: 2, items: [item] });
-    }, [at]);
+    });
+    this.gate = pathKey([at]);
+  }
+
+  /** The list the picked row stands in (a gate's period's gates, a period's program or block, a block's program),
+   * its place there, and the key a row at another place there has. */
+  private placeOf(items: Item[], entry: Entry): [unknown[], number, (at: number) => string] {
+    if (entry.kind === "gate") {
+      const [list, at] = AddressingEditorWindow.periodList(items, entry.path);
+      return [(list[at] as Period).gates, entry.gate, to => gateKey(entry.path, to)];
+    }
+    if (entry.path.length === 2) return [(items[entry.path[0]!] as Block).items, entry.path[1]!, to => pathKey([entry.path[0]!, to])];
+    return [items, entry.path[0]!, to => pathKey([to])];
   }
 
   private move(step: number): void {
     const entry = this.picked();
     if (!entry) return;
     this.setProgram(items => {
-      const list: Item[] = entry.child ? (items[entry.path[0]!] as Block).items : items;
-      const at = entry.path[entry.path.length - 1]!, to = at + step;
+      const [list, at, key] = this.placeOf(items, entry), to = at + step;
       if (to < 0 || to >= list.length) return;
-      [list[at], list[to]] = [list[to]!, list[at]!];
-      this.gate = pathKey(entry.child ? [entry.path[0]!, to] : [to]);
+      [list[at], list[to]] = [list[to], list[at]];
+      this.gate = key(to);
     });
   }
 
@@ -504,10 +559,9 @@ class AddressingEditorWindow implements View {
     const entry = this.picked();
     if (!entry) return;
     this.setProgram(items => {
-      const list: Item[] = entry.child ? (items[entry.path[0]!] as Block).items : items;
-      const at = entry.path[entry.path.length - 1]!;
-      list.splice(at + 1, 0, clone(list[at]!));
-      this.gate = pathKey(entry.child ? [entry.path[0]!, at + 1] : [at + 1]);
+      const [list, at, key] = this.placeOf(items, entry);
+      list.splice(at + 1, 0, clone(list[at]));
+      this.gate = key(at + 1);
     });
   }
 
@@ -515,8 +569,8 @@ class AddressingEditorWindow implements View {
     const entry = this.picked();
     if (!entry) return;
     this.setProgram(items => {
-      const list: Item[] = entry.child ? (items[entry.path[0]!] as Block).items : items;
-      list.splice(entry.path[entry.path.length - 1]!, 1);
+      const [list, at] = this.placeOf(items, entry);
+      list.splice(at, 1);
       this.gate = null;
     });
   }
@@ -543,7 +597,7 @@ class AddressingEditorWindow implements View {
   private async rename(): Promise<void> {
     if (this.shape === null) return;
     const name = await prompt("Rename shape", "Name", this.shape);
-    if (name && name.trim() && name.trim() !== this.shape) this.send("rename_shape", { name: this.shape, new_name: name.trim() }, "Renaming the shape…");
+    if (name && name.trim() && name.trim() !== this.shape) this.send("set_shape", { name: this.shape, new_name: name.trim() }, "Renaming the shape…");
   }
 
   /** A file's Browse…: the dialog's caption and filter as the editor's catalogue names them. */
@@ -610,24 +664,25 @@ class AddressingEditorWindow implements View {
       const stands = !live ? "card not open" : output.safe || state.safe ? "all off"
         : output.started ? "started (plays once)"
         : output.armed ? `armed, waiting for ${output.trigger_input}; plays its gates once per start` : "not armed";
-      const gates = this.entries(output).filter(entry => !isBlock(entry.item)).length;
-      setElided(this.headline, `${this.tonesOf(output).length} tones · ${gates} gate${gates === 1 ? "" : "s"} · ${stands}${state.dirty ? " · the draft differs from the card" : ""}`);
+      const periods = output.program.reduce((sum, item) => sum + (isBlock(item) ? item.items.length : 1), 0);
+      setElided(this.headline, `${this.tonesOf(output).length} tones · ${periods} period${periods === 1 ? "" : "s"} · ${stands}${state.dirty ? " · the draft differs from the card" : ""}`);
       setState(this.dot, !live || state.error ? "error" : output.safe || state.safe ? "warning" : output.started || output.armed ? "running" : "idle");
       this.dot.title = stands;
     }
     this.showBoard(state);
     // Program: its rows, its timing and what it compiles to, the lanes.
     this.timeUnits.value = this.timeUnitName;
-    this.program.titles({ gap: `Gap (${this.timeUnitName})` });
+    this.program.titles({ duration: `Duration (${this.timeUnitName})` });
     const entries = this.entries(output);
     if (this.gate !== null && !entries.some(entry => entry.key === this.gate)) this.gate = null;
     this.program.setRows(entries, this.gate);
     this.program.disabled = !live;
     const entry = this.picked();
-    this.group.text = entry && isBlock(entry.item) ? "Ungroup" : "Repeat";
-    this.group.title = entry && isBlock(entry.item) ? "Give this block's gates back to the program" : "Repeat this gate as a block (one level: a block holds gates)";
-    this.addGate.disabled = !live || !output;
-    this.group.disabled = !live || !entry || entry.child;
+    this.group.text = entry?.kind === "block" ? "Ungroup" : "Repeat";
+    this.group.title = entry?.kind === "block" ? "Give this block's periods back to the program" : "Repeat this period as a block (one level: a block holds periods)";
+    this.addPeriod.disabled = this.addWait.disabled = !live || !output;
+    this.addEntry.disabled = !live || !entry || entry.kind === "block";
+    this.group.disabled = !live || !entry || entry.kind === "gate" || entry.path.length !== 1;
     for (const button of [this.up, this.down, this.duplicate, this.remove]) button.disabled = !live || !entry;
     this.fileButton.disabled = !live || !output;
     const fact = (key: string, text: string): void => { const readout = this.facts.get(key); if (readout) readout.text = text; };
@@ -671,8 +726,8 @@ class AddressingEditorWindow implements View {
     const uses = chosen?.used_by ?? [];
     this.importShapeButton.disabled = !live;
     this.renameShape.disabled = !live || !chosen;
-    this.removeShape.disabled = !live || !chosen || uses.length > 0;
-    this.removeShape.title = uses.length ? `Used by ${uses.join(", ")}: remove those gates' use of it first` : "Remove this shape from the library";
+    this.removeShape.disabled = !live || !chosen;
+    this.removeShape.title = uses.length ? `Remove this shape from the library: ${uses.join(", ")} will have no shape (a draft, not written) until given one` : "Remove this shape from the library";
     this.showShape(chosen);
     // The strip's commands: Write is held while an output does not compile, or its peak sum is over the limit.
     const held = outputs.filter(item => !item.compiled.ok || over(item));
@@ -709,9 +764,9 @@ class AddressingEditorWindow implements View {
       return {
         key: String(lane.tone), label: tone ? toneName(tone) : String(lane.tone),
         items: lane.spans.map(span => ({
-          key: pathKey(span.item_path), start: span.start_ns * 1e-9, end: span.end_ns * 1e-9, samples: shapes.get(span.shape)?.samples_amplitude ?? [1],
+          key: gateKey(span.period_path, span.gate), start: span.start_ns * 1e-9, end: span.end_ns * 1e-9, samples: shapes.get(span.shape)?.samples_amplitude ?? [1],
           height: Math.abs(span.scale) / top,
-          tip: `#${pathWords(span.item_path)} · ${span.shape} · scale ${span.scale} · phase ${span.phase} · ${timeText(span.start_ns * 1e-9)} to ${timeText(span.end_ns * 1e-9)}`,
+          tip: `${pathWords(span.period_path)}, gate ${span.gate + 1} · ${span.shape} · scale ${span.scale} · phase ${span.phase} · ${timeText(span.start_ns * 1e-9)} to ${timeText(span.end_ns * 1e-9)}`,
         })),
       };
     });
@@ -721,13 +776,13 @@ class AddressingEditorWindow implements View {
   /** The picked shape: its amplitude samples, and its phase codes when it has them, over its own duration. */
   private showShape(shape: Shape | undefined): void {
     this.shapeBox.title = shape ? shape.name : "Shape";
-    setElided(this.shapeSummary, shape ? `${shape.samples_amplitude.length} samples × ${timeText(shape.sample_ns * 1e-9)}${shape.source ? ` · from ${shape.source}` : ""}` : "No shape yet: Import shape…");
+    setElided(this.shapeSummary, shape ? `${shape.samples_amplitude.length} points × ${timeText(shape.sample_ns * 1e-9)} per point${shape.source ? ` · from ${shape.source}` : ""}` : "No shape yet: Import shape…");
     if (!shape) { this.shapeView.set([], 1, null); return; }
     const span = shape.duration_ns * 1e-9;
     const phases = shape.samples_phase;
     const reach = phases?.length ? Math.max(1, ...phases.map(Math.abs)) : 1;
     this.shapeView.set([
-      { key: "amplitude", label: "Amplitude (0 to 1)", items: [{ key: "amplitude", start: 0, end: span, samples: shape.samples_amplitude, height: 1, tip: `${shape.samples_amplitude.length} samples` }] },
+      { key: "amplitude", label: "Amplitude (0 to 1)", items: [{ key: "amplitude", start: 0, end: span, samples: shape.samples_amplitude, height: 1, tip: `${shape.samples_amplitude.length} points` }] },
       ...(phases?.length ? [{ key: "phase", label: `Phase (to ${reach} code)`, items: [{ key: "phase", start: 0, end: span, samples: phases.map(value => Math.abs(value) / reach), height: 1, tip: "phase codes" }] }] : []),
     ], span, null);
   }

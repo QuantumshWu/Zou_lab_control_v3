@@ -1,4 +1,4 @@
-import { element, setText, setTitle, token } from "./dom.js";
+import { element, keepPlace, setText, setTitle, token } from "./dom.js";
 import { fontOf, measurer } from "./elide.js";
 /** FluentTableView over rows the owner holds whole (a few hundred at most): a header row that stays at the top,
  * a hairline under each row, numbers set right in tabular digits, the columns as wide as they declare and the rows
@@ -6,18 +6,22 @@ import { fontOf, measurer } from "./elide.js";
  * text, typed text (`commit`), or a control the owner keeps in its cell (`control`: a combo, a check combo, a
  * switch).  A click picks a row (`chosen`); a click on the picked row's typed cell, a double click, Enter or
  * typing types into it -- Enter or leaving commits, Escape cancels, Tab moves to the next typed cell; up and down
- * pick the next row.  `classes` marks a row (muted, a block's, a child's).
+ * pick the next row.  `classes` marks a row (muted, a block's, a child's).  `tree` groups the rows: indented under
+ * the row they belong to, a disclosure folding them (TableTree).
  * The data editor's DataTable (a host-held slice, virtual) and the Pulse Editor's value table (pulse/pages.ts
  * ConfigPage) are the same control drawn twice more; they are to move onto this one. */
 export class TableView {
     columns;
     keyOf;
     classes;
+    tree;
     root = element("div", "table-view card bordered");
     head = element("div", "table-row head");
     rows = new Map();
     order = [];
     picked = null;
+    /** The cell typed into, and how it ends (called, not left to a blur: an editor that never had the focus -- a
+     * window in the background -- fires none, and was left standing in its cell). */
     editing = null;
     live = true;
     chosen = () => { };
@@ -25,12 +29,15 @@ export class TableView {
     data = () => ({});
     /** The words the column widths were measured for (laid out again only when a header's words change). */
     measured = "";
-    constructor(columns, keyOf, classes = () => ({})) {
+    constructor(columns, keyOf, classes = () => ({}), tree = null) {
         this.columns = columns;
         this.keyOf = keyOf;
         this.classes = classes;
+        this.tree = tree;
         this.root.tabIndex = 0;
-        this.root.classList.toggle("controls", columns.some(column => column.control));
+        // A table that holds controls, is typed into or folds (a disclosure is a control): every row a control high and an
+        // edge above and below it, so a cell's editor -- fluent's own LineEdit -- stands in the row as it stands anywhere else.
+        this.root.classList.toggle("controls", Boolean(tree) || columns.some(column => column.control || column.commit));
         this.root.append(this.head);
         this.root.addEventListener("keydown", event => this.key(event));
         // Measured in the table's own font, once it is laid out (and again if the window's scale changes it).
@@ -46,7 +53,7 @@ export class TableView {
                 changed = true;
             }
         if (changed || !this.head.children.length) {
-            this.head.replaceChildren(...this.columns.map(column => element("span", `table-cell${column.left ? " left" : ""}`, column.title)));
+            this.head.replaceChildren(...this.columns.map(column => element("span", `table-cell${column.left || column.key === this.tree?.column ? " left" : ""}`, column.title)));
             for (const entry of this.rows.values())
                 this.fill(entry, false);
         }
@@ -64,9 +71,12 @@ export class TableView {
         this.measured = key;
         const body = measurer(font), heading = measurer(font.replace(/^(\S+) (\S+)/, `$1 ${style.getPropertyValue("--heading-weight").trim() || "600"}`));
         const chrome = `2 * var(--table-cell-pad)`;
+        // The tree's column also holds the deepest indent and a disclosure before its words.
+        const tree = this.tree ? `${this.tree.deepest} * var(--tree-indent) + var(--control) + var(--row-gap)` : "0px";
         this.root.style.gridTemplateColumns = this.columns.map(column => {
             const words = Math.ceil(Math.max(heading(column.title), column.fit ? body(column.fit) : 0));
-            const least = column.width ? `max(${column.width}, calc(${words}px + ${chrome}))` : `calc(${words}px + ${chrome})`;
+            const room = column.key === this.tree?.column ? `${chrome} + ${tree}` : chrome;
+            const least = column.width ? `max(${column.width}, calc(${words}px + ${room}))` : `calc(${words}px + ${room})`;
             return column.grow ? `minmax(${least}, ${column.grow}fr)` : least;
         }).join(" ");
     }
@@ -74,7 +84,7 @@ export class TableView {
         this.live = !disabled;
         this.root.classList.toggle("disabled", disabled);
         if (disabled)
-            this.editing?.input.blur();
+            this.editing?.finish(true, null);
     }
     get current() { return this.picked; }
     setRows(rows, picked) {
@@ -113,8 +123,17 @@ export class TableView {
         const node = element("div", "table-row");
         const cells = new Map();
         for (const column of this.columns) {
-            const cell = element("span", `table-cell${column.left ? " left" : ""}${column.control ? " control" : ""}`);
+            const grouped = column.key === this.tree?.column;
+            const cell = element("span", `table-cell${column.left || grouped ? " left" : ""}${column.control ? " control" : ""}${grouped ? " tree" : ""}`);
             cell.dataset.column = column.key;
+            if (grouped) {
+                // Its indent, its disclosure (its place kept where the row has nothing under it), its words.
+                const fold = element("button", "quiet glyph square disclosure");
+                fold.type = "button";
+                fold.tabIndex = -1;
+                fold.addEventListener("click", () => this.tree.toggle(key));
+                cell.append(element("span", "tree-indent"), fold, element("span", "tree-text"));
+            }
             cells.set(column.key, cell);
             node.append(cell);
         }
@@ -149,8 +168,20 @@ export class TableView {
             const cell = entry.cells.get(column.key);
             if (column.tip)
                 setTitle(cell, column.tip(entry.row));
+            if (column.key === this.tree?.column) {
+                this.treeCell(entry, cell, column);
+                continue;
+            }
             if (column.control) {
                 column.control(entry.row, cell, fresh);
+                continue;
+            }
+            if (column.markup) {
+                const markup = column.markup(entry.row);
+                if (cell.dataset.markup !== markup) {
+                    cell.dataset.markup = markup;
+                    cell.innerHTML = markup;
+                }
                 continue;
             }
             if (this.editing?.key === this.keyOf(entry.row) && this.editing.column === column.key)
@@ -158,13 +189,29 @@ export class TableView {
             setText(cell, column.text?.(entry.row) ?? "");
         }
     }
-    typed(column, row) { return Boolean(column.commit && column.text && !column.control && (column.editable?.(row) ?? true)); }
-    /** One cell typed into, over the cell's whole box. */
+    /** The tree's cell: indented by the row's depth, its disclosure open or folded (hidden, its place kept, for a row
+     * with nothing under it), its words. */
+    treeCell(entry, cell, column) {
+        const [indent, fold, words] = [...cell.children];
+        const depth = String(this.tree.depth(entry.row));
+        if (indent.style.getPropertyValue("--tree-depth") !== depth)
+            indent.style.setProperty("--tree-depth", depth);
+        const open = this.tree.open(entry.row);
+        keepPlace(fold, open !== null);
+        fold.classList.toggle("open", open === true);
+        setTitle(fold, open === null ? "" : open ? "Fold the rows under this one" : "Show the rows under this one");
+        setText(words, column.text?.(entry.row) ?? "");
+    }
+    typed(column, row) {
+        return Boolean(column.commit && column.text && !column.control && column.key !== this.tree?.column && (column.editable?.(row) ?? true));
+    }
+    /** One cell typed into: fluent's LineEdit (the plain `input`, its height, padding and cap-lift untouched) in the
+     * cell, the cell's padding (`.editing`) giving way so the typed text stands where the shown text stood. */
     edit(key, name, typed) {
         const entry = this.rows.get(key), column = this.columns.find(item => item.key === name), cell = entry?.cells.get(name);
         if (!entry || !column || !cell || !this.live || !this.typed(column, entry.row))
             return;
-        this.editing?.input.blur();
+        this.editing?.finish(true, null);
         if (this.picked !== key) {
             this.pick(key);
             this.chosen(key);
@@ -175,21 +222,26 @@ export class TableView {
         input.spellcheck = false;
         input.value = typed ?? draft(entry.row);
         cell.replaceChildren(input);
-        this.editing = { key, column: name, input };
+        cell.classList.add("editing");
         let done = false;
         const finish = (keep, next) => {
             if (done)
                 return;
             done = true;
             this.editing = null;
+            // The table keeps the keyboard when its editor had it (Enter, Escape, Tab, a click away inside the window).
+            const focused = document.activeElement === input;
             const text = input.value.trim(), row = this.rows.get(key)?.row ?? entry.row;
+            cell.classList.remove("editing");
             cell.textContent = column.text(row);
             if (keep && text !== draft(row))
                 column.commit(row, text);
-            this.root.focus({ preventScroll: true });
+            if (focused)
+                this.root.focus({ preventScroll: true });
             if (next)
                 setTimeout(() => this.edit(key, next, null));
         };
+        this.editing = { key, column: name, input, finish };
         input.addEventListener("keydown", event => {
             event.stopPropagation();
             if (event.key === "Enter") {

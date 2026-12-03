@@ -317,7 +317,9 @@ select.unit-picker { flex: none; width: auto; field-sizing: content; }
 .row-switch:last-child { margin-right: 0; }
 
 /* ---------- FluentCheckBox --------------------------------------------- */
-/* Qt's CE_CheckBox centres the label's line box (not its capitals) beside the centred box. */
+/* The box on the control's middle, its words' capitals on that middle too: the one rule every control's words
+ * keep (--cap-lift under the words, not under the box).  Qt's CE_CheckBox centred the words' line box instead,
+ * cap-lift / 2 lower than every other control's words beside it. */
 .check {
   justify-content: flex-start; gap: var(--check-gap); padding: 0;
   border: 0; background: transparent; color: var(--text);
@@ -325,7 +327,7 @@ select.unit-picker { flex: none; width: auto; field-sizing: content; }
    * one letter): the words end in an ellipsis instead of running on. */
   flex: 0 1 auto; min-width: 0; max-width: 100%;
 }
-.check .words { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.check .words { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding-bottom: var(--cap-lift); }
 .check:hover, .check:active, .check:disabled, .check:disabled:hover { background: transparent; border-color: transparent; }
 .check .box {
   position: relative; flex: none; width: var(--check-size); height: var(--check-size);
@@ -563,6 +565,9 @@ dialog.dialog::backdrop { background: transparent; }
   padding: 0 var(--chip-pad-x) var(--cap-lift); border-radius: var(--radius); background: var(--bg); white-space: nowrap;
 }
 .chip-shape { color: var(--muted-ink); }
+/* A chip among words (a name's badge in a line): its box overhangs the line instead of making it taller -- a taller
+ * line box moved the words beside it off the middle --, its words on the line's baseline. */
+.chip.inline { margin-top: calc((var(--font-line) + var(--cap-lift) - var(--chip-h)) / 2); margin-bottom: calc((var(--font-line) - var(--cap-lift) - var(--chip-h)) / 2); }
 .legend-empty { display: flex; align-items: center; height: var(--chip-h); padding: 0 var(--chip-pad-x) var(--cap-lift); color: var(--muted-ink); }
 
 /* ---------- FluentSelectionGrid ---------------------------------------- */
@@ -730,6 +735,15 @@ dialog.dialog::backdrop { background: transparent; }
 .lanes-canvas { position: sticky; top: 0; display: block; }
 .lanes-sizer { pointer-events: none; }
 
+/* ---------- a disclosure: a quiet control-square button, its chevron pointing where the rows will go -------- */
+.disclosure { position: relative; }
+.disclosure::after {
+  content: ""; position: absolute; inset: 0; background: currentColor;
+  -webkit-mask: var(--chevron-disclosure-down) 0 0 / 100% 100% no-repeat; mask: var(--chevron-disclosure-down) 0 0 / 100% 100% no-repeat;
+}
+.disclosure.open::after { -webkit-mask-image: var(--chevron-disclosure-up); mask-image: var(--chevron-disclosure-up); }
+button.quiet.disclosure { color: var(--text); }
+
 /* ---------- FluentTableView over owner-held rows (fluent/table.ts) ------- */
 /* The header row stays at the top, a hairline under each row, text at the item padding, numbers set right in
  * tabular digits; a cell holding controls has an edge of air above and below them. */
@@ -744,12 +758,21 @@ dialog.dialog::backdrop { background: transparent; }
 .table-cell.left { justify-content: flex-start; }
 .table-cell.control { padding-top: var(--edge); padding-bottom: var(--edge); }
 .table-cell.control > select, .table-cell.control > .check-combo { flex: 1; min-width: 0; }
-/* A table holding controls: every row a control high and an edge above and below it, whatever a row holds. */
+/* A table holding controls or typed into: every row a control high and an edge above and below it, whatever a row
+ * holds.  (A row of --table-row-h is less than a control: an editor squeezed into it was a LineEdit of its own.) */
 .table-view.controls .table-row:not(.head) { height: calc(var(--control) + 2 * var(--edge)); }
-/* A cell typed into: its editor fills the cell's box, never wider than its column, never taller than its row. */
-.table-cell > input { flex: 1; width: 0; min-width: 0; height: calc(var(--table-row-h) - 2 * var(--edge)); padding-top: 0; text-align: right; }
-.table-cell.left > input { text-align: left; }
+/* A cell typed into holds fluent's LineEdit as it is anywhere (the plain input rule: a control high, its text at
+ * --field-text-inset, its capitals on its middle); the cell gives up its vertical padding and keeps only what
+ * puts the typed text where the shown text stood: --table-cell-pad less the field's own inset. */
+.table-cell.editing { padding: 0 max(0px, calc(var(--table-cell-pad) - var(--field-text-inset))); }
+.table-cell.editing > input { flex: 1; width: 0; text-align: right; }
+.table-cell.editing.left > input { text-align: left; }
 .table-view.disabled { color: var(--disabled-ink); pointer-events: none; }
+/* Rows in groups (TableTree): the tree's cell a control's (its disclosure a control), its indent the row's depth in
+ * QTreeView's indentation, its words centring their own capitals (the cap lift under them, not under the cell). */
+.table-cell.tree { padding-top: var(--edge); padding-bottom: var(--edge); }
+.table-cell.tree > .tree-indent { flex: none; width: calc(var(--tree-depth, 0) * var(--tree-indent)); margin-right: calc(0px - var(--row-gap)); }
+.table-cell.tree > .tree-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; padding-bottom: var(--cap-lift); }
 
 /* ---------- a reading in a fixed slot ------------------------------------ */
 /* A number right-aligned in a slot as wide as its longest value (tabular digits), so a value of another length
