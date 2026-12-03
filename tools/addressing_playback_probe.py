@@ -58,7 +58,7 @@ VARIANTS: tuple[tuple[str, str, dict[str, object]], ...] = (
 )
 ANSWERS = {"1": "once", "2": "forever", "0": "unclear"}
 WORDS = {"once": "一次", "forever": "循环", "unclear": "看不清"}
-#: The ramp: one tone on AWG0, 100 segments of 1000 ns rising to SCALE, then the all-zero segment (101 µs a pass).
+#: The ramp: one tone on the output probed, 100 segments of 1000 ns rising to SCALE, then the all-zero segment (101 µs a pass).
 SEGMENTS, SEGMENT_NS = 100, 1000
 
 
@@ -94,10 +94,16 @@ def extra_call(backend: object, card_id: int, name: str, *args: int) -> None:
     checked(name, int(code))
 
 
-def ramp_config(frequency_hz: int, scale: int) -> CardConfig:
+def output_words(awg: int) -> tuple[str, str, str]:
+    """The output's name, its RF connector and its start-flag output (vendor manual §2: DAC1/DO0 = AWG0, DAC2/DO1 = AWG1)."""
+
+    return f"AWG{awg}", f"DAC{awg + 1}", f"DO{awg}"
+
+
+def ramp_config(frequency_hz: int, scale: int, awg: int) -> CardConfig:
     ramp = Shape("probe ramp", tuple((k + 1) / SEGMENTS for k in range(SEGMENTS)), SEGMENT_NS)
-    return CardConfig((AwgConfig(0, (Tone(0, frequency_hz, 0, 0, "probe"),), (Gate((0,), ramp.name, scale),)), AwgConfig(1)),
-                      (ramp,))
+    probed = AwgConfig(awg, (Tone(0, frequency_hz, 0, 0, "probe"),), (Gate((0,), ramp.name, scale),))
+    return CardConfig(tuple(probed if number == awg else AwgConfig(number) for number in (0, 1)), (ramp,))
 
 
 def choose_card(backend: object, wanted: str | None, ask: Callable[[str], str] = input) -> int:
@@ -125,9 +131,10 @@ def choose_card(backend: object, wanted: str | None, ask: Callable[[str], str] =
 
 
 def run(backend: object, card_id: int, config_for: Callable[[str], CardConfig], answer: Callable[[str], str],
-        say: Callable[[str], None], wait: Callable[[float], None] = time.sleep) -> list[dict[str, object]]:
+        say: Callable[[str], None], wait: Callable[[float], None] = time.sleep, awg: int = 1) -> list[dict[str, object]]:
     """Every variant on the card in turn: open, its extra step, write, start, ask, all off, close."""
 
+    output, dac, flag = output_words(awg)
     results = []
     for name, description, how in VARIANTS:
         say(f"\n======== {name}：{description} ========")
@@ -151,17 +158,17 @@ def run(backend: object, card_id: int, config_for: Callable[[str], CardConfig], 
             repeat = str(how.get("repeat", "forever"))
             card.write(config_for(repeat), keep=False)
             if repeat == "once":
-                steps.append("ra_stop + awg_rst on AWG0 before writing it")
-            answer(f"已写卡，AWG0 (DAC1) 等待启动。\n"
-                   f"  示波器：接 AWG0 的 RF 输出（DAC1），或前面板 DO0（AWG0 的序列开始标志）；\n"
-                   f"  触发源选 DO0 上升沿（或 RF），时基约 20 µs/格，触发方式选「正常」。\n"
+                steps.append(f"ra_stop + awg_rst on {output} before writing it")
+            answer(f"已写卡，{output} ({dac}) 等待启动。\n"
+                   f"  示波器：接 {output} 的 RF 输出（{dac}），或前面板 {flag}（{output} 的序列开始标志）；\n"
+                   f"  触发源选 {flag} 上升沿（或 RF），时基约 20 µs/格，触发方式选「正常」。\n"
                    f"  准备好后按回车，脚本启动输出。")
             if how.get("both"):
                 card.trigger_both()
                 steps.append("started with ra_runDouble")
             else:
-                card.trigger_once(0)
-                steps.append("started with ra_run(AWG0)")
+                card.trigger_once(awg)
+                steps.append(f"started with ra_run({output})")
             reply = ""
             while reply not in ANSWERS:
                 reply = answer(f"已启动。看示波器：一段约 {SEGMENTS * SEGMENT_NS // 1000} µs 由低到高的斜坡，之后约 1 µs 为零。\n"
@@ -215,6 +222,8 @@ def main(argv: Sequence[str] | None = None, backend: object | None = None) -> di
     parser = argparse.ArgumentParser(description="寻址卡播放方式探针：哪一步让序列只播一次")
     parser.add_argument("--dll", help="寻址版 pxie.dll 的绝对路径（不给：设备 vendor 文件夹里的 pxie.dll，与 v3 扫描同一个）")
     parser.add_argument("--card", help="卡号，如 0x130000（不给：只有一块就用它，多块时列出请你选）")
+    parser.add_argument("--awg", type=int, choices=(0, 1), default=1,
+                        help="探测哪一路：接波导 AOD 的那一路（实验室是 AWG1 = DAC2，默认 1）")
     parser.add_argument("--freq-mhz", type=float, default=80.0, help="斜坡分量的频率，MHz（默认 80）")
     parser.add_argument("--scale", type=int, default=10000, help="斜坡顶点的幅度码值（默认 10000，满量程 32767）")
     parser.add_argument("--simulate", action="store_true", help="用虚拟卡跑（不碰硬件）")
@@ -239,18 +248,20 @@ def main(argv: Sequence[str] | None = None, backend: object | None = None) -> di
     card_id = choose_card(backend, args.card) if args.card or not simulated else backend.Card_Find()[1][0]
     answer = _scripted(iter(args.answers.split(","))) if args.answers else input
     frequency_hz, scale = round(args.freq_mhz * 1e6), int(args.scale)
-    print(f"卡 {card_id_text(card_id)}，{backend.description}；斜坡：AWG0 分量 0，{frequency_hz} Hz，"
+    awg = int(args.awg)
+    output, dac, _flag = output_words(awg)
+    print(f"卡 {card_id_text(card_id)}，{backend.description}；斜坡：{output}（{dac}）分量 0，{frequency_hz} Hz，"
           f"{SEGMENTS} 段 × {SEGMENT_NS} ns，顶点幅度 {scale}")
 
     def config_for(repeat: str) -> CardConfig:
-        config = ramp_config(frequency_hz, scale)
-        return config.with_awg(replace(config.awgs[0], repeat=repeat))
+        config = ramp_config(frequency_hz, scale, awg)
+        return config.with_awg(replace(config.awgs[awg], repeat=repeat))
 
-    results = run(backend, card_id, config_for, answer, print, (lambda seconds: None) if simulated else time.sleep)
+    results = run(backend, card_id, config_for, answer, print, (lambda seconds: None) if simulated else time.sleep, awg)
     now = _dt.datetime.now()
     document = {"probe": "addressing_playback", "time": now.isoformat(timespec="seconds"), "simulated": simulated,
                 "card": card_id_text(card_id), "driver": backend.description,
-                "ramp": {"awg": 0, "tone": 0, "frequency_hz": frequency_hz, "segments": SEGMENTS, "segment_ns": SEGMENT_NS,
+                "ramp": {"awg": awg, "tone": 0, "frequency_hz": frequency_hz, "segments": SEGMENTS, "segment_ns": SEGMENT_NS,
                          "scale": scale},
                 "results": results, "conclusion": conclusion(results)}
     out = (pathlib.Path(args.out) if args.out else

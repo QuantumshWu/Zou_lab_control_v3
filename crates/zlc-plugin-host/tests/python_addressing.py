@@ -1027,8 +1027,16 @@ class PlaybackProbe(unittest.TestCase):
         self.assertEqual(runs[0][:runs[0].index('ssb_param_set')], ['Card_Open', 'ClockCard_REFCLK_Freq', 'ClockCard_REFCLK_Mode',
                                                                      'Clock_Sync_End', 'Card_ReadTemp'])
         self.assertEqual(runs[1][5:7], ['ra_stop', 'awg_rst'], 'V5: All off first')
-        self.assertEqual(runs[2][5:7], ['ra_stop', 'awg_rst'], 'V1: AWG0 stopped and reset before its write')
-        self.assertEqual(runs[2][7:9], ['ssb_param_set', 'ssb_param_set'])
+        # The probed output is the waveguide's, AWG1 by default: V1 stops and resets it just before its own tones are written.
+        calls = backend.calls
+        starts = [k for k, call in enumerate(calls) if call[0] == 'Card_Open'] + [len(calls)]
+        v1 = calls[starts[2]:starts[3]]
+        first_awg1_tone = next(k for k, call in enumerate(v1) if call[0] == 'ssb_param_set' and call[2] == 1)
+        self.assertEqual([call[:3] for call in v1[first_awg1_tone - 2:first_awg1_tone]],
+                         [('ra_stop', 0x170000, 1), ('awg_rst', 0x170000, 1)], 'V1: AWG1 stopped and reset before its write')
+        self.assertNotIn(('ra_stop', 0x170000, 0), [call[:3] for call in v1[:first_awg1_tone]], 'V1 leaves AWG0 alone')
+        self.assertEqual({call[2] for call in calls if call[0] == 'ra_run'}, {1}, 'Trigger once starts AWG1')
+        self.assertEqual(document['ramp']['awg'], 1)
         self.assertEqual(runs[3][5], 'PC_Reset')
         self.assertEqual(runs[4][5], 'setParams')
         self.assertEqual(['ra_run' in run for run in runs], [True, True, True, True, True, False])
