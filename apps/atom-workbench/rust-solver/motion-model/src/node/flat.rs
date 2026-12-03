@@ -513,6 +513,69 @@ impl Node {
         self.work
     }
 
+    /// CHECK8 research (the order pair's dense prototype, `motion-step/src/check8.rs`; never called unless its switch
+    /// is on): the rest slot's Hermitian part H and its three gradients replaced (n × n row-major), the rest-slot
+    /// jump components replaced by `channels(class, axis)` (n × n value and three gradients, only each component's
+    /// own entries written; the largest modulus of what falls outside them returned), the lift replaced where the node
+    /// has one, and the decay made anew (Γ = ΣL†L, every slot's generator H − (i/2)Γ, `finish_decay`). Other slots'
+    /// Hermitian parts kept. Precondition: no probes, an unsplit model.
+    pub fn check8_rewrite(&mut self, h: &[C64], dh: [&[C64]; 3], channels: &dyn Fn(usize, usize) -> Option<(Vec<C64>, [Vec<C64>; 3])>, lift: Option<&[C64]>) -> f64 {
+        let (n, slots) = (self.layout.n, self.layout.beats.len());
+        let n2 = n * n;
+        let half_i = C64::new(0.0, 0.5);
+        // The Hermitian part of every slot: Ĝ + (i/2)Γ.
+        for slot in 0..slots {
+            for k in 0..n2 {
+                let g = self.decay[slot * n2 + k];
+                self.elements[slot * n2 + k] += half_i * g;
+            }
+        }
+        self.elements[..n2].copy_from_slice(h);
+        for i in 0..3 {
+            let at = (1 + i) * slots * n2;
+            self.elements[at..at + n2].copy_from_slice(dh[i]);
+        }
+        let layout = self.layout.clone();
+        let mut outside = 0.0f64;
+        for (ci, class) in layout.classes.iter().enumerate() {
+            let mut axes_done = [false; 3];
+            for c in &class.components {
+                if c.slot != 0 {
+                    continue;
+                }
+                let ax = c.axis as usize;
+                let Some((v, g)) = channels(ci, ax) else { continue };
+                let mut inside = vec![false; n2];
+                for (e, &(b, a)) in c.entries.iter().enumerate() {
+                    let k = b as usize * n + a as usize;
+                    inside[k] = true;
+                    self.jump[c.start as usize + e] = v[k];
+                    self.jump_grad[c.start as usize + e] = [g[0][k], g[1][k], g[2][k]];
+                }
+                if !axes_done[ax] {
+                    axes_done[ax] = true;
+                    for k in 0..n2 {
+                        if !inside[k] {
+                            outside = outside.max(v[k].norm_sqr().sqrt());
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(l) = lift {
+            if !self.lift.is_empty() {
+                let q = l.len().min(self.lift.len());
+                self.lift[..q].copy_from_slice(&l[..q]);
+            }
+        }
+        for x in self.decay.iter_mut() {
+            *x = C64::ZERO;
+        }
+        let w = self.finish_decay();
+        self.work += w;
+        outside
+    }
+
     /// Γ = Σ_c L_c†L_c into `decay` per the layout's ordered decay pairs, and every slot's generator less (i/2)Γ (spec
     /// §1: the one implementation, once per node). Precondition: `decay` cleared since the node started (`start`).
     /// Work: one `COMPLEX` per element pair sharing a row, plus n² `COMPLEX` per slot.

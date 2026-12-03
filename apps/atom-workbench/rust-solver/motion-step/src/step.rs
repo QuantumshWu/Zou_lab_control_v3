@@ -259,8 +259,10 @@ impl<'m> Context<'m> {
     pub fn rows(&self, node: &Node, x: &[C64]) -> (Vec<f64>, f64, Work) {
         let retained = &self.model.retained().states;
         let mut rows = vec![0.0; motion_atom::STATES];
+        // CHECK8 research (default off): the ground rows on (1 − ½A)x (order 4).
+        let shown_x = if crate::check8::on() && !self.explicit { crate::check8::shown(x) } else { x.to_vec() };
         for (p, &s) in retained.iter().enumerate() {
-            rows[s] = x[p].norm_sqr();
+            rows[s] = shown_x[p].norm_sqr();
         }
         let mut work = 4.0 * motion_atom::STATES as f64;
         let mut moved: Vec<(usize, f64)> = Vec::new();
@@ -336,7 +338,7 @@ impl Step {
         // LIMIT_S research switch (`ZLC_MSTEP`, default off): a trajectory's step on a G model by the prototype kernel
         // (`limit_f_step.rs`); a probe's (finite budget) and an explicit model's stay this step's.
         mstep_init();
-        if KERNEL_STEP.load(std::sync::atomic::Ordering::Relaxed) && (!ctx.explicit || KERNEL_EXPLICIT.load(std::sync::atomic::Ordering::Relaxed)) && ctx.budget.is_infinite() && !KERNEL_STEP_OFF.with(|c| c.get()) && (!MSTEP_TABLED.load(std::sync::atomic::Ordering::Relaxed) || ctx.model.tables().is_some()) && MSTEP_GATE.load(std::sync::atomic::Ordering::Relaxed) {
+        if KERNEL_STEP.load(std::sync::atomic::Ordering::Relaxed) && (!ctx.explicit || KERNEL_EXPLICIT.load(std::sync::atomic::Ordering::Relaxed)) && ctx.budget.is_infinite() && !KERNEL_STEP_OFF.with(|c| c.get()) && (!MSTEP_TABLED.load(std::sync::atomic::Ordering::Relaxed) || ctx.model.tables().is_some()) && MSTEP_GATE.load(std::sync::atomic::Ordering::Relaxed) && !crate::check8::plain() {
             return self.attempt_mstep(ctx, state, brownian, stops);
         }
         let _pstep = crate::prof::section(crate::prof::Id::Step);
@@ -359,7 +361,16 @@ impl Step {
         // The middle node: with the lift on a reading step; with the probes only on an explicit model (K_f's force
         // operators); the second moment is read on the state (`Node::gradient_moment`) [prototype int:selected.rs
         // l.3894–3907].
-        let mid = node_at(model, &rh, &kh, tm, Making { lift: !stops.is_empty(), probes: if ctx.explicit { motion_model::Probing::FORCE } else { motion_model::Probing::NONE } }).map_err(StepError::Failed)?;
+        #[allow(unused_mut)]
+        let mut mid = node_at(model, &rh, &kh, tm, Making { lift: !stops.is_empty(), probes: if ctx.explicit { motion_model::Probing::FORCE } else { motion_model::Probing::NONE } }).map_err(StepError::Failed)?;
+        // CHECK8 research (default off): the order pair's dense rest slot on a G model's middle node.
+        if crate::check8::on() {
+            if ctx.explicit {
+                crate::check8::clear();
+            } else {
+                crate::check8::rewrite(&mut mid).map_err(StepError::Failed)?;
+            }
+        }
         work += mid.work().0;
         let (n, slots) = (mid.dimension(), mid.beats().len());
         let beats: Vec<f64> = mid.beats().iter().map(|b| b.value).collect();
@@ -815,6 +826,13 @@ impl Step {
                         log_threshold = stream.uniform().ln();
                         x_a = photon.state;
                         law_a = 0.0;
+                        // CHECK8 research (default off): the order pair's slip at the landing (order 4).
+                        if crate::check8::on() {
+                            if let Some((y, ln)) = crate::check8::slip(&x_a) {
+                                x_a = y;
+                                law_a = ln;
+                            }
+                        }
                         weighed = None;
                         s_a = j.u;
                         // The loss, a first passage after the jump, at r_h.

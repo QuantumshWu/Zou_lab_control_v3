@@ -209,6 +209,10 @@ pub fn certify(structure: &Structure, reach: &Reach) -> (Split, Work) {
     if n != motion_atom::GROUND {
         return (none(), Work::default());
     }
+    // CHECK8 research (`ZLC_K8NOSPLIT`, default off): G unsplit, for the order pair's dense prototype.
+    if std::env::var("ZLC_K8NOSPLIT").is_ok() {
+        return (none(), Work::default());
+    }
     let part: Vec<[i64; 2]> = plan.kept.iter().map(|&s| plan.fast[s]).collect();
     let parts: Vec<Vec<Vec<usize>>> = structure
         .blocks

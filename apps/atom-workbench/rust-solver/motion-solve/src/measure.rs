@@ -381,7 +381,105 @@ fn measure() {
         return;
     }
 
-    let choice = Choice::given(g.retained().clone());
+    #[allow(unused_mut)]
+    let mut choice = Choice::given(g.retained().clone());
+    // CHECK8 research (`ZLC_K8_PAIR`, default off): the order pair before the pilot -- G and one order more
+    // (`motion_step::check8`, order 4) on the pilot's first level's trajectories and step; per output and quantity
+    // A = |D| + z·se (D the pair's difference, se its paired jackknife), into the choice's model errors; for the
+    // budgets A capped at x·ε (`ZLC_K8_CAP` = x; unset: no cap). The uncapped A is reported here (stage log and summary).
+    if std::env::var("ZLC_K8_PAIR").is_ok() {
+        let m = Mark::now();
+        let all = motion_model::Retained { states: (0..motion_atom::STATES).collect() };
+        let f = std::sync::Arc::new(Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), all, None, duration, &at).unwrap().0);
+        motion_step::check8::install(f, setup.hbar_over_mass);
+        let cap: Option<f64> = std::env::var("ZLC_K8_CAP").ok().and_then(|x| x.parse().ok());
+        let tau0 = ladder.rungs[pilot::first_rung(&ladder, scouted.tau, &scouted.step_reads)];
+        let numbers = crate::runs::numbers_of_groups(0, crate::scout::SCOUT_GROUPS);
+        let ask = crate::runs::Ask { points: &[], states: false };
+        motion_step::check8::PLAIN.store(true, std::sync::atomic::Ordering::Relaxed);
+        motion_step::check8::set_order(0);
+        let (rg, _) = runner.run(&bought, &numbers, tau0, ask);
+        let tg = m.0.elapsed().as_secs_f64();
+        motion_step::check8::set_order(4);
+        let (r4, _) = runner.run(&bought, &numbers, tau0, ask);
+        motion_step::check8::set_order(0);
+        motion_step::check8::PLAIN.store(false, std::sync::atomic::Ordering::Relaxed);
+        let t4 = m.0.elapsed().as_secs_f64() - tg;
+        let scales = crate::looks::Scales::of(crate::observe::photon_k2(&rg), schedule.context.trap_frequencies, setup.hbar_over_mass);
+        let groups = numbers.len() / motion_core::units::GROUP;
+        let initial = setup.initial();
+        let value = |o: &motion_stats::Outputs, q: Quantity| -> Option<f64> {
+            match q {
+                Quantity::Row(s) => o.rows.get(s).map(|e| e.value),
+                Quantity::Loss => Some(o.loss.value),
+                Quantity::Temperature => o.temperature_total.map(|e| e.value),
+                Quantity::Push(a) => o.push[a].map(|e| e.value),
+                Quantity::Velocity(a) => o.velocity[a].map(|e| e.value),
+            }
+        };
+        let (mut worst, mut worst_at, mut beyond, mut over_cap, mut looks_n) = (0.0f64, String::new(), 0usize, 0usize, 0usize);
+        let mut worst_kind: std::collections::BTreeMap<String, (f64, f64)> = Default::default();
+        for k in 1..schedule.times.len() {
+            let t = schedule.times[k];
+            let og: Vec<_> = rg.iter().map(|x| crate::observe::observation(&initial, &schedule, x, k)).collect();
+            let o4: Vec<_> = r4.iter().map(|x| crate::observe::observation(&initial, &schedule, x, k)).collect();
+            let (eg, lg, _) = motion_stats::estimate_leaves(t, &og, groups, &schedule.context);
+            let (e4, l4, _) = motion_stats::estimate_leaves(t, &o4, groups, &schedule.context);
+            let mut entries = Vec::new();
+            for (q, e, target) in crate::looks::quantities(&eg, schedule.halves[k], &scales) {
+                let Some(v4) = value(&e4, q) else { continue };
+                let d = v4 - e.value;
+                let leave: Option<Vec<f64>> = lg.iter().zip(&l4).map(|(a, b)| Some(value(b, q)? - value(a, q)?)).collect();
+                let se = leave.filter(|x| x.len() >= 2).map_or(f64::INFINITY, |x| motion_stats::jackknife(&x));
+                let a = d.abs() + motion_core::units::CONFIDENCE * se;
+                looks_n += 1;
+                if a >= target {
+                    beyond += 1;
+                }
+                let booked = match cap {
+                    Some(x) if a > x * target => {
+                        over_cap += 1;
+                        x * target
+                    }
+                    _ => a,
+                };
+                let r = a / target;
+                if r > worst {
+                    worst = r;
+                    worst_at = format!("{q:?}@{t:.1}");
+                }
+                let kind = match q {
+                    Quantity::Row(_) => "row",
+                    Quantity::Loss => "loss",
+                    Quantity::Temperature => "T",
+                    Quantity::Push(_) => "push",
+                    Quantity::Velocity(_) => "v",
+                }
+                .to_string();
+                let w = worst_kind.entry(kind).or_insert((0.0, 0.0));
+                w.0 = w.0.max(r);
+                w.1 = w.1.max(d.abs() / target);
+                entries.push((q, booked, 0.0));
+                if std::env::var("ZLC_K8_LOOKS").is_ok() {
+                    eprintln!("K8LOOK {t:.2} {q:?} G {:.5e} O4 {v4:.5e} D {d:.4e} se {se:.3e} A {a:.4e} target {target:.4e}", e.value);
+                }
+            }
+            choice.accounts.push(motion_select::ModelErrors { t, entries });
+        }
+        summary.count("k8.tau_us", tau0);
+        summary.count("k8.pairs", numbers.len());
+        summary.count("k8.looks", looks_n);
+        summary.count("k8.beyond_target_by_model", beyond);
+        summary.count("k8.over_cap", over_cap);
+        summary.count("k8.worst", format!("{worst_at}:{worst:.3}"));
+        for (k, (r, d)) in &worst_kind {
+            summary.count(&format!("k8.worst_{k}"), format!("A/eps={r:.3},|D|/eps={d:.3}"));
+        }
+        summary.count("k8.rewrites", motion_step::check8::CALLS.load(std::sync::atomic::Ordering::Relaxed));
+        summary.time("k8.g_wall_s", tg);
+        summary.time("k8.o4_wall_s", t4);
+        m.end(&mut summary, "k8");
+    }
     let m = Mark::now();
     let (settled, w) = pilot::pilot(&runner, &bought, true, &ladder, &scouted, &choice, &mut outbox).unwrap();
     summary.count("pilot.tau_us", settled.tau);
@@ -754,5 +852,186 @@ fn check8_nodes() {
             }
         }
     }
+    // The point nodes' single-thread cost on these states (G, and F the dense next order would read each step).
+    for (tag, m) in [("G", &g), ("F", &f)] {
+        for lift in [false, true] {
+            let mk = motion_model::Making { lift, probes: motion_model::Probing::NONE };
+            let t0 = std::time::Instant::now();
+            let mut calls = 0usize;
+            let mut wsum = 0.0;
+            for _ in 0..20 {
+                for (_, s, _) in &chosen {
+                    if let Ok(n) = m.point_node(s.r, s.kappa, s.t, mk) {
+                        wsum += n.work().0;
+                        calls += 1;
+                    }
+                }
+            }
+            eprintln!("CHECK8 cost {tag} lift {lift}: {:.1} µs a point node ({calls} calls), work {:.3e} a node", t0.elapsed().as_secs_f64() * 1e6 / calls.max(1) as f64, wsum / calls.max(1) as f64);
+        }
+    }
     eprintln!("CHECK8 wrote {} states to {out}", chosen.len());
+}
+
+/// CHECK8 research (temporary): the order pair on the same trajectories (numbers, starts, random streams) of G at one
+/// step: order 2 (the dense current order) and order 4 (one order more), `motion_step::check8`; with `ZLC_K8_PLAIN` G
+/// itself too, with `ZLC_K8_F` the 32-state model F too. Per output and quantity the pair's difference and its paired
+/// jackknife over the groups. `ZLC_K8_N` trajectories (default 32) from `ZLC_K8_FIRST`, `ZLC_K8_TAU` the step (the
+/// largest rung at or below it); G with tables bought on a scout, as the pilot.
+#[test]
+#[ignore = "a measurement (CHECK8)"]
+fn check8_pair() {
+    use motion_stats::estimate_leaves;
+    use crate::observe::observation;
+    use crate::runs::Ask;
+    let path = std::env::var("ZLC_REQUEST").expect("ZLC_REQUEST");
+    let n: u64 = std::env::var("ZLC_K8_N").ok().and_then(|s| s.parse().ok()).unwrap_or(32);
+    let first: u64 = std::env::var("ZLC_K8_FIRST").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let want_tau: f64 = std::env::var("ZLC_K8_TAU").ok().and_then(|s| s.parse().ok()).unwrap_or(0.48);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let line: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let request = Request::from_native(&line).unwrap();
+    let (setup, _) = Setup::of(&request).unwrap();
+    let chain = Chain::of(&setup.atom);
+    let duration = *request.times_us.last().unwrap();
+    let at = |node: &Node, blocks: &[Vec<usize>]| memory(node, blocks, setup.hbar_over_mass);
+    let g = Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), chain.models[0].clone(), None, duration, &at).unwrap().0;
+    let all = motion_model::Retained { states: (0..motion_atom::STATES).collect() };
+    let f = std::sync::Arc::new(Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), all, None, duration, &at).unwrap().0);
+    motion_step::check8::install(f.clone(), setup.hbar_over_mass);
+    let (reported, _) = setup.reported(&g).unwrap();
+    let schedule = Schedule::new(&request.times_us, &reported, setup.hbar_over_mass);
+    let (ladder, _) = scout::ladder_of(&setup, &schedule).unwrap();
+    let runner = Runner::new(&setup, &schedule, SEED, 2.0 * ladder.rungs[ladder.first]);
+    let (tx, rx) = channel();
+    let drain = std::thread::spawn(move || while rx.recv().is_ok() {});
+    let mut outbox = Outbox::new(tx);
+    let (scouted, _) = scout::scout(&runner, &g, &ladder, &mut outbox).unwrap();
+    let mut bought = g.clone();
+    bought.buy(&scouted.walked).unwrap();
+    drop(outbox);
+    drain.join().unwrap();
+    let tau = ladder.rungs.iter().copied().filter(|&r| r <= want_tau * (1.0 + 1e-9)).fold(0.0_f64, f64::max);
+    let numbers: Vec<u64> = (first..first + n).collect();
+    eprintln!("CHECK8P G {} states split {} tables {}; tau {tau}; n {n} from {first}", g.retained().states.len(), g.split().split, bought.tables().is_some());
+    let mut sets: Vec<(&str, Vec<(Trajectory, Outcome)>)> = Vec::new();
+    let mut plan: Vec<(&str, u8)> = vec![("G", 0), ("O4", 4)];
+    if std::env::var("ZLC_K8_NOO4").is_ok() {
+        plan.pop();
+    }
+    if std::env::var("ZLC_K8_O2").is_ok() {
+        plan.insert(1, ("O2", 2));
+    }
+    for (tag, order) in plan {
+        motion_step::check8::set_order(order);
+        motion_step::check8::CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
+        motion_step::check8::NS.store(0, std::sync::atomic::Ordering::Relaxed);
+        motion_step::check8::SLIPS.store(0, std::sync::atomic::Ordering::Relaxed);
+        let t0 = Instant::now();
+        let (r, _) = runner.run(&bought, &numbers, tau, Ask { points: &[], states: false });
+        let steps: u64 = r.iter().map(|(_, o)| o.steps).sum();
+        let jumps: u64 = r.iter().map(|(_, o)| o.jumps).sum();
+        let calls = motion_step::check8::CALLS.load(std::sync::atomic::Ordering::Relaxed);
+        let ns = motion_step::check8::NS.load(std::sync::atomic::Ordering::Relaxed);
+        let fails = r.iter().filter(|(_, o)| matches!(o.fate, Fate::Failed { .. })).count();
+        eprintln!("CHECK8P run {tag}: wall {:.2} s, {steps} steps, {jumps} jumps, {calls} rewrites ({:.1} µs each, thread time), {} slips, outside max {:.3e}, failed {fails}", t0.elapsed().as_secs_f64(), ns as f64 / 1e3 / calls.max(1) as f64, motion_step::check8::SLIPS.load(std::sync::atomic::Ordering::Relaxed), *motion_step::check8::OUTSIDE.lock().unwrap());
+        sets.push((tag, r));
+    }
+    motion_step::check8::set_order(0);
+    if std::env::var("ZLC_K8_F").is_ok() {
+        let t0 = Instant::now();
+        let (r, _) = runner.run(&f, &numbers, tau, Ask { points: &[], states: false });
+        let steps: u64 = r.iter().map(|(_, o)| o.steps).sum();
+        eprintln!("CHECK8P run F: wall {:.2} s, {steps} steps", t0.elapsed().as_secs_f64());
+        sets.push(("F", r));
+    }
+    let groups = ((n as usize) + motion_core::units::GROUP - 1) / motion_core::units::GROUP;
+    let initial = setup.initial();
+    let context = &schedule.context;
+    for k in 1..schedule.times.len() {
+        let t = schedule.times[k];
+        let est: Vec<_> = sets
+            .iter()
+            .map(|(_, r)| {
+                let o: Vec<_> = r.iter().map(|x| { let mut ob = observation(&initial, &schedule, x, k); ob.group -= first as usize / motion_core::units::GROUP; ob }).collect();
+                estimate_leaves(t, &o, groups, context)
+            })
+            .collect();
+        let mut out = format!("CHECK8V t {t:.2}");
+        let mut quantity = |name: &str, get: &dyn Fn(&motion_stats::Outputs) -> Option<f64>| {
+            out += &format!(" | {name}");
+            for (i, (e, _, _)) in est.iter().enumerate() {
+                out += &format!(" {}={}", sets[i].0, get(e).map_or("-".into(), |v| format!("{v:.5e}")));
+            }
+            // every set against the first non-G one (O2): the paired difference and its jackknife
+            let base = sets.iter().position(|s| s.0 == "G").unwrap();
+            for (i, (e, l, _)) in est.iter().enumerate() {
+                if i == base {
+                    continue;
+                }
+                let (Some(v), Some(b)) = (get(e), get(&est[base].0)) else { continue };
+                let leave: Option<Vec<f64>> = l.iter().zip(&est[base].1).map(|(a, bb)| Some(get(a)? - get(bb)?)).collect();
+                let sp = leave.filter(|x| x.len() >= 2).map_or(f64::NAN, |x| motion_stats::jackknife(&x));
+                out += &format!(" D{}={:.4e}±{:.2e}", sets[i].0, v - b, sp);
+            }
+        };
+        quantity("loss", &|o| Some(o.loss.value));
+        for s in 0..32usize {
+            quantity(&format!("row{s}"), &|o| o.rows.get(s).map(|e| e.value));
+        }
+        quantity("Ttot", &|o| o.temperature_total.map(|e| e.value));
+        for a in 0..3usize {
+            quantity(&format!("T{a}"), &|o| o.temperature[a].map(|e| e.value));
+            quantity(&format!("v{a}"), &|o| o.velocity[a].map(|e| e.value));
+            quantity(&format!("a{a}"), &|o| o.push[a].map(|e| e.value));
+        }
+        eprintln!("{out}");
+    }
+    // ZLC_K8_WIN="a,b": per quantity the mean over the outputs in [a, b] µs, each set against G, the jackknife over the
+    // groups of the window means (the truth batches' estimator, LIMIT_T_truth_steps.md second part).
+    if let Ok(win) = std::env::var("ZLC_K8_WIN") {
+        let (a, b) = win.split_once(',').map(|(a, b)| (a.parse::<f64>().unwrap(), b.parse::<f64>().unwrap())).unwrap();
+        let ks: Vec<usize> = (1..schedule.times.len()).filter(|&k| schedule.times[k] >= a && schedule.times[k] <= b).collect();
+        let per: Vec<Vec<(motion_stats::Outputs, Vec<motion_stats::Outputs>)>> = sets
+            .iter()
+            .map(|(_, r)| {
+                ks.iter()
+                    .map(|&k| {
+                        let o: Vec<_> = r.iter().map(|x| { let mut ob = observation(&initial, &schedule, x, k); ob.group -= first as usize / motion_core::units::GROUP; ob }).collect();
+                        let (e, l, _) = estimate_leaves(schedule.times[k], &o, groups, context);
+                        (e, l)
+                    })
+                    .collect()
+            })
+            .collect();
+        let base = sets.iter().position(|s| s.0 == "G").unwrap();
+        let mut names: Vec<(String, Box<dyn Fn(&motion_stats::Outputs) -> Option<f64>>)> = vec![("loss".into(), Box::new(|o| Some(o.loss.value))), ("Ttot".into(), Box::new(|o| o.temperature_total.map(|e| e.value)))];
+        for x in 0..3usize {
+            names.push((format!("T{x}"), Box::new(move |o| o.temperature[x].map(|e| e.value))));
+        }
+        for s in 0..32usize {
+            names.push((format!("row{s}"), Box::new(move |o| o.rows.get(s).map(|e| e.value))));
+        }
+        for (name, get) in &names {
+            let mean = |i: usize, leaf: Option<usize>| -> Option<f64> {
+                let v: Option<Vec<f64>> = per[i].iter().map(|(e, l)| get(match leaf { None => e, Some(j) => &l[j] })).collect();
+                v.map(|v| v.iter().sum::<f64>() / v.len() as f64)
+            };
+            let mut line = format!("K8WIN {a}-{b} {name}");
+            for i in 0..sets.len() {
+                line += &format!(" {}={}", sets[i].0, mean(i, None).map_or("-".into(), |v| format!("{v:.5e}")));
+            }
+            for i in 0..sets.len() {
+                if i == base {
+                    continue;
+                }
+                let (Some(v), Some(g0)) = (mean(i, None), mean(base, None)) else { continue };
+                let nl = per[i][0].1.len();
+                let leave: Option<Vec<f64>> = (0..nl).map(|j| Some(mean(i, Some(j))? - mean(base, Some(j))?)).collect();
+                let sp = leave.filter(|x| x.len() >= 2).map_or(f64::NAN, |x| motion_stats::jackknife(&x));
+                line += &format!(" D{}={:.4e}±{:.3e}", sets[i].0, v - g0, sp);
+            }
+            eprintln!("{line}");
+        }
+    }
 }
