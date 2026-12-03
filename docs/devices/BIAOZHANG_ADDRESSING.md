@@ -93,17 +93,29 @@ C# 上位机 `auto_rearrange.exe` 1.3.0.0（寻址版同目录）的 `DllImport`
 | `ssb_param_set(card, awg, ch, freq, amp, init_phase)` | 寻址版 6 参（重排版 7 参） | 文档 #12；DllImport |
 | `ra_param_set(card, awg, ch, ra_en, group_count, int[] sequency_id, int[] amplitude, int[] delta_phase)` | 8 参；第 5 参文档名 group_count、上位机名 length_flag，传的是该行“组数”；上位机按 4096 长分配数组，v3 同样 | 文档 #13；DllImport；`awg0_ra_set_Click`、`ProcessCsv` IL |
 | `awg_sequency_num_set(card, awg, n)` | **上位机传 “段数 − 1”**（IL：`ldloc; ldc.i4.1; sub`），文档只说“需要执行序列段数”。v3 传 N−1，列入待确认 | 文档 #26；`awg0_sequency_set_Click` IL |
-| `awg_sequency_time_set(card, awg, t)` | 原值，单位 ×4 ns | 文档 #27、说明书 §3.3；IL |
+| `awg_sequency_time_set(card, awg, t)` | 单位 ×4 ns；**不看 awg**：写的是整卡唯一的寄存器 0x13A（bit 20..29），同时把 0x13A 其余位（分量模式、增益模式）清零。**v3 不调用它**，段时长由 `setParams` 一次写全（见下方寄存器表） | 文档 #27、说明书 §3.3；IL；2.1.5 pxie.dll 机器码 |
 | `ra_param_init` | 上位机从不调用；说明书运行步骤也不含它；v3 不调用 | 文档 #16；IL 全量扫描 |
 | 返回值 | 0 成功；-1 板卡打开失败；-2 初始化板卡失败；-3 数据写入失败；-4 card_id 不存在（上位机 `getErrorMsg` 同样四条）。v3 报错格式：`<函数> returned <码>: <英文> (<厂家原文>)` | 文档“函数返回值说明”；IL |
 | `awg_sequency_num_set`、`awg_sequency_time_set` 的返回值 | **不是状态码**：上位机调用后直接丢弃（IL 紧跟 `pop`，其它函数的返回值都存下并判断）；实验室的卡对 `awg_sequency_num_set(500)` 返回了 500。v3 只把这两个函数的负返回值当失败（`backend.SETTING_ANSWERS`），2026-11-30 实机报错后修正 | `awg0_sequency_set_Click`、`awg1_sequency_num_set_Click` IL；实机 |
 
-v3 写卡顺序（每路）：`ra_stop`、`awg_rst`（文档 #24、#25；说明书：退出重排、功能重置，不清 bram）→ 模式内每个分量 `ssb_param_set`
-（表中没有的分量 0 Hz、幅度 0）→ `ssb_param_init`、`ssb_run`（#14、#15，“子波运行”）→ 每个分量 `ra_param_set`
-（`ra_en` = 该分量编译后是否有序列）→ 有序列时 `awg_sequency_num_set(N−1)`、`awg_sequency_time_set(格子 / 4 ns)`。之后等待触发：
+v3 写卡顺序：两路各 `ra_stop`、`awg_rst`（文档 #24、#25；说明书：退出重排、功能重置，不清 bram）→
+`setParams(卡, 分量模式, 0, 格子 tick)` 一次写全整卡的分量模式、增益模式与两路共用的段时长 → 每路：模式内每个分量 `ssb_param_set`
+（表中没有的分量 0 Hz、idle 0）→ `ssb_param_init`、`ssb_run`（#14、#15，“子波运行”）→ 每个分量 `ra_param_set`
+（`ra_en` = 该分量编译后是否有序列）→ 有序列时 `awg_sequency_num_set(N−1)`。打开时 `setParams(卡, 分量模式, 0, 0)` 只定分量模式，
+段时长随紧接着写回的保存配置（或下一次 Write）一起写入。之后等待触发：
 AWG0 = DIO7，AWG1 = DIO8，两路同时 = DIO6；DO0/DO1 为序列开始标志输出（说明书 §2）。Trigger once = `ra_run`。
 全部关断 = 每路 `ra_stop`、`awg_rst`、每个分量序列清空（`ra_en=0`、0 段）且幅度 0、`ssb_param_init`、`ssb_run`。
-`setParams` 的增益/开关模式取 0（增益）、变频间隔取 0：说明书称其在厂家上位机中为无效参数。
+`setParams` 的增益/开关模式取 0（增益）：说明书称其在厂家上位机中为无效参数；它的第 4 个参数（文档称“变频时间间隔”）在寻址卡上就是段时长。
+
+### 5.1 控制寄存器（2.1.5 pxie.dll 导出函数的机器码读出；只记事实）
+
+| 寄存器 | 写入方 | 内容 |
+|---|---|---|
+| 0x12F（AWG0）/ 0x135（AWG1） | 各控制函数 | 每个函数是一个脉冲：写 0 → 写该位 → 写 0。`ra_run`=0x1，`ra_stop`=0x2，`ssb_run`=0x4，`ra_param_init`=0x8，`ssb_param_init`=0x10，`awg_rst`=0x80；`ra_runDouble`=0x20、`dac_sync_ssb_run`=0x40 只在 0x12F |
+| 0x13A（整卡一个） | `setParams`；`awg_sequency_time_set` | `setParams` 写 `(ssb_mode<<30) + (amp_mode<<17) + (a_shift<<20)`；`awg_sequency_time_set(card, awg, t)` 不看 awg，先写 0 再写 `t<<20`。所以段时长是整卡一个、两路共用；`awg_sequency_time_set` 会把分量模式清零（1×128 会被切回 2×64）；t ≥ 1024 会溢出到 bit 30（分量模式）。计数卡 ARM 源码的 `freq_conversion(time_interval)` 写的是同一字段（bit 20..29，`time_interval: 0-1023`） |
+| 0x12C | `awg_sequency_num_set` | 低 16 位 AWG0、高 16 位 AWG1 的播放段数（减 1） |
+
+因此 v3：两路用同一个格子（编译时取两路所有采样间隔与非零间隔的最大公约数，再取不超过 1023 tick 的最大约数），用 `setParams` 一次写入，不调用 `awg_sequency_time_set`。
 
 ## 6. 配置模型、编译、厂家 CSV
 

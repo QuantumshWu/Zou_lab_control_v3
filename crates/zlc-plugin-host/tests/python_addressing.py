@@ -234,7 +234,7 @@ class Compile(unittest.TestCase):
         self.assertEqual(long.segment_count, 2 * 625 + 1)
         self.assertEqual(long.sequences[0][0][:625], (50,) * 625)
         self.assertEqual(long.sequences[0][0][625:1250], (100,) * 625)
-        self.assertEqual(long.segment_ticks, 1000, 'what awg_sequency_time_set is given')
+        self.assertEqual(long.segment_ticks, 1000, "what setParams' segment length is given")
         self.assertEqual(long.duration_ns, 1251 * 4000)
 
     def test_a_gcd_that_is_a_large_prime_of_ticks_falls_to_a_small_divisor_and_says_the_longest_sequence(self):
@@ -360,7 +360,7 @@ class Card(unittest.TestCase):
         config = CardConfig((AwgConfig(0, (Tone(3, 80_000_000, 0),), (Gate((3,), 'ramp', 400),)), AwgConfig(1)),
                             (Shape('ramp', (0.5, 1.0, 0.25), 1000),))
         opened.write(config)
-        self.assertEqual(backend.timing[(0x170000, 0)], {'num': 3, 'time': 250})
+        self.assertEqual((backend.timing[(0x170000, 0)], backend.params[0x170000]['ticks']), ({'num': 3}, 250))
         self.assertEqual(opened.armed, [True, False])
         backend.fail['awg_sequency_num_set'] = -3
         with self.assertRaisesRegex(AddressingCardError, r'awg_sequency_num_set returned -3'):
@@ -372,13 +372,17 @@ class Card(unittest.TestCase):
                              AwgConfig(1)), (Shape('ramp', (0.5, 1.0, 0.25), 1000),))
         del backend.calls[:]
         opened.write(config)
-        awg0 = [call for call in backend.calls if len(call) > 2 and call[2] == 0]
+        # Both outputs leave what they play, then the card's one register: tone mode, gain mode and segment length.
+        self.assertEqual(backend.calls[:5], [('ra_stop', 0x170000, 0), ('awg_rst', 0x170000, 0), ('ra_stop', 0x170000, 1),
+                                             ('awg_rst', 0x170000, 1), ('setParams', 0x170000, 0, 0, 250)])
+        self.assertEqual(backend.names().count('setParams'), 1)
+        self.assertNotIn('awg_sequency_time_set', backend.names())
+        awg0 = [call for call in backend.calls[5:] if call[2] == 0]
         names = [call[0] for call in awg0]
-        self.assertEqual(names[:2], ['ra_stop', 'awg_rst'])
-        self.assertEqual(names[2:66], ['ssb_param_set'] * 64)
-        self.assertEqual(names[66:68], ['ssb_param_init', 'ssb_run'])
-        self.assertEqual(names[68:132], ['ra_param_set'] * 64)
-        self.assertEqual(awg0[-2:], [('awg_sequency_num_set', 0x170000, 0, 3), ('awg_sequency_time_set', 0x170000, 0, 250)])
+        self.assertEqual(names[0:64], ['ssb_param_set'] * 64)
+        self.assertEqual(names[64:66], ['ssb_param_init', 'ssb_run'])
+        self.assertEqual(names[66:130], ['ra_param_set'] * 64)
+        self.assertEqual(awg0[-1], ('awg_sequency_num_set', 0x170000, 0, 3))
         self.assertIn(('ssb_param_set', 0x170000, 0, 3, 80_000_000, 1000, 7), awg0)
         self.assertIn(('ssb_param_set', 0x170000, 0, 0, 0, 0, 0), awg0)
         self.assertIn(('ra_param_set', 0x170000, 0, 3, 1, 4, (0, 1, 2, 3), (200, 400, 100, 0), (0, 0, 0, 0)), awg0)
@@ -456,7 +460,7 @@ class Editor(unittest.TestCase):
         state = command('write', self.card)
         self.assertFalse(state['dirty'])
         self.assertTrue(state['awgs'][0]['armed'])
-        self.assertEqual(self.backend.timing[(0x170000, 0)], {'num': 501, 'time': 250})
+        self.assertEqual((self.backend.timing[(0x170000, 0)], self.backend.params[0x170000]['ticks']), ({'num': 501}, 250))
         target = pathlib.Path(self.folder.name) / 'out.csv'
         command('export_csv', self.card, awg=0, path=str(target))
         self.assertEqual(target.read_bytes(), as_exported(TABLE.read_bytes()), 'import, edits undone (a label is not in the table) and export')
@@ -644,16 +648,28 @@ class RealCard(unittest.TestCase):
         self.assertEqual(overlaps, [1, 1, 1])
 
     def test_the_driver_refuses_a_segment_longer_than_1023_ticks_or_more_than_4096_segments(self):
+        from zlc_atom.devices.addressing.biaozhang_pxied01.driver import _SIGNATURES
+
         library, calls = self.library()
-        self.assertEqual(library.awg_sequency_time_set(0x170000, 0, 1023), 0)
+        self.assertEqual(library.setParams(0x170000, 1, 0, 1023), 0)
+        self.assertEqual(library.setParams(0x170000, 0, 0, 0), 0, 'the open sets the tone mode with no segment length')
         self.assertEqual(library.awg_sequency_num_set(0x170000, 0, 4095), 0)
-        with self.assertRaisesRegex(ValueError, r'takes 1\.\.1023 ticks'):
-            library.awg_sequency_time_set(0x170000, 0, 1024)
-        with self.assertRaisesRegex(ValueError, r'takes 1\.\.1023 ticks'):
-            library.awg_sequency_time_set(0x170000, 0, 0)
+        with self.assertRaisesRegex(ValueError, r'segment length of 0\.\.1023 ticks'):
+            library.setParams(0x170000, 0, 0, 1024)
         with self.assertRaisesRegex(ValueError, r'takes 0\.\.4095'):
             library.awg_sequency_num_set(0x170000, 0, 4096)
-        self.assertEqual([name for name, _args in calls], ['awg_sequency_time_set', 'awg_sequency_num_set'], 'nothing refused reached the DLL')
+        self.assertEqual([name for name, _args in calls], ['setParams', 'setParams', 'awg_sequency_num_set'], 'nothing refused reached the DLL')
+        self.assertNotIn('awg_sequency_time_set', _SIGNATURES, 'v3 never calls it: it clears the tone mode')
+
+    def test_a_write_keeps_the_tone_mode_with_the_segment_length(self):
+        backend = InMemoryPxie(TEST_CARDS)
+        opened = AddressingCard(backend, card_id=0x170000, wait=lambda seconds: None, tone_mode_name='1x128')
+        opened.open()
+        opened.write(CardConfig((AwgConfig(0, (Tone(100, 5, 0),), (Gate((100,), 'ramp', 400),)), AwgConfig(1)),
+                                (Shape('ramp', (0.5, 1.0, 0.25), 1000),)))
+        self.assertEqual(backend.params[0x170000], {'ssb_mode': 1, 'amp_mode': 0, 'ticks': 250})
+        self.assertEqual([call for call in backend.calls if call[0] == 'setParams'],
+                         [('setParams', 0x170000, 1, 0, 0), ('setParams', 0x170000, 1, 0, 250)], 'the open, then the write')
 
     def test_the_signatures_are_the_vendor_programs_declarations(self):
         from zlc_atom.devices.addressing.biaozhang_pxied01.driver import _SIGNATURES

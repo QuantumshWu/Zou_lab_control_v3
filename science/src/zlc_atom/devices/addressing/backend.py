@@ -37,7 +37,7 @@ class AddressingCardError(RuntimeError):
 #: where every other call's answer is stored and tested), and the lab's card answered
 #: ``awg_sequency_num_set(N - 1 = 500)`` with 500.  Only a negative answer -- the
 #: description's failure codes -- is a failure of these two.
-SETTING_ANSWERS = frozenset({"awg_sequency_num_set", "awg_sequency_time_set"})
+SETTING_ANSWERS = frozenset({"awg_sequency_num_set"})
 
 
 def checked(function: str, code: int) -> None:
@@ -89,7 +89,6 @@ class PxieBackend(Protocol):
 
     def awg_sequency_num_set(self, card_id: int, awg_id: int, sequency_num: int) -> int: ...
 
-    def awg_sequency_time_set(self, card_id: int, awg_id: int, sequency_time: int) -> int: ...
 
 
 def card_id_text(card_id: int) -> str:

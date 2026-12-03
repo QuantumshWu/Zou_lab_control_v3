@@ -36,6 +36,7 @@ class InMemoryPxie:
         self.ssb: dict[tuple[int, int, int], tuple[int, int, int]] = {}
         self.sequences: dict[tuple[int, int, int], tuple[int, tuple[int, ...], tuple[int, ...], tuple[int, ...]]] = {}
         self.timing: dict[tuple[int, int], dict[str, int]] = {}
+        self.params: dict[int, dict[str, int]] = {}
         self.running: dict[tuple[int, int], str] = {}
         self._channels = channels
 
@@ -82,7 +83,11 @@ class InMemoryPxie:
         return self._answer("Clock_Sync_End", card_id)
 
     def setParams(self, card_id: int, ssb_mode: int, amp_mode: int, a_shift: int) -> int:
-        return self._answer("setParams", card_id, ssb_mode, amp_mode, a_shift)
+        code = self._answer("setParams", card_id, ssb_mode, amp_mode, a_shift)
+        if code == 0:
+            # One register for the card: the tone mode and the segment length both outputs play.
+            self.params[card_id] = {"ssb_mode": ssb_mode, "amp_mode": amp_mode, "ticks": a_shift}
+        return code
 
     def ssb_param_set(self, card_id: int, awg_id: int, ch_id: int, freq: int, amp: int, init_phase: int) -> int:
         code = self._answer("ssb_param_set", card_id, awg_id, ch_id, freq, amp, init_phase)
@@ -126,20 +131,13 @@ class InMemoryPxie:
     def awg_rst(self, card_id: int, awg_id: int) -> int:
         return self._answer("awg_rst", card_id, awg_id)
 
-    # The two timing exports answer the value they set, as the lab's card answered
-    # awg_sequency_num_set(500) with 500 (backend.SETTING_ANSWERS); a failure is still a negative code.
+    # The segment count answers the value it set, as the lab's card answered awg_sequency_num_set(500) with 500
+    # (backend.SETTING_ANSWERS); a failure is still a negative code.
     def awg_sequency_num_set(self, card_id: int, awg_id: int, sequency_num: int) -> int:
         code = self._answer("awg_sequency_num_set", card_id, awg_id, sequency_num)
         if code == 0:
             self.timing.setdefault((card_id, awg_id), {})["num"] = sequency_num
             return sequency_num
-        return code
-
-    def awg_sequency_time_set(self, card_id: int, awg_id: int, sequency_time: int) -> int:
-        code = self._answer("awg_sequency_time_set", card_id, awg_id, sequency_time)
-        if code == 0:
-            self.timing.setdefault((card_id, awg_id), {})["time"] = sequency_time
-            return sequency_time
         return code
 
     # ---------------------------------------------------------------- reads

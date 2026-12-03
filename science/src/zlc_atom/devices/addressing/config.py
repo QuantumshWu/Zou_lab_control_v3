@@ -28,7 +28,7 @@ import json
 import math
 from typing import Any, Iterable, Mapping
 
-#: One segment tick: ``awg_sequency_time_set``'s unit (vendor manual: "单位 x4ns").
+#: One segment tick: the segment length's unit (vendor manual: "单位 x4ns").
 TICK_NS = 4
 #: The sum of one output's amplitudes at any time may not exceed this (vendor manual).
 AMPLITUDE_LIMIT = 32767
@@ -37,7 +37,7 @@ SEGMENT_LIMIT = 4096
 #: Ticks one segment lasts at most.  The firmware keeps a segment's length in a 10-bit field and the played count
 #: (segments minus one) in a 12-bit one (addressing firmware 2.1.3's debug signal table: awg_block_i/seq_clk_len[9:0],
 #: awg0_seq_num[11:0]); the counter card's SDK writes the same value as a 10-bit "time_interval: 0-1023".  A larger
-#: awg_sequency_time_set value is cut by the hardware, and the sequence plays shorter than written.
+#: segment length is cut by the hardware (and, written through awg_sequency_time_set, spills into the tone mode bits).
 SEGMENT_TICK_LIMIT = 1023
 #: The longest sequence the card plays: 4096 segments of 1023 ticks (~16.76 ms).
 LONGEST_SEQUENCE_NS = SEGMENT_LIMIT * SEGMENT_TICK_LIMIT * TICK_NS

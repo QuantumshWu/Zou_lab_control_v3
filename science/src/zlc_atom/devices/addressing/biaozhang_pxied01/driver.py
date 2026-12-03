@@ -55,7 +55,6 @@ _SIGNATURES: dict[str, tuple[object, tuple[object, ...]]] = {
     "ra_stop": (_INT, (_INT, _INT)),
     "awg_rst": (_INT, (_INT, _INT)),
     "awg_sequency_num_set": (_INT, (_INT, _INT, _INT)),
-    "awg_sequency_time_set": (_INT, (_INT, _INT, _INT)),
 }
 
 
@@ -168,6 +167,11 @@ class PxieLibrary:
         return int(self._dll.Clock_Sync_End(card_id))
 
     def setParams(self, card_id: int, ssb_mode: int, amp_mode: int, a_shift: int) -> int:
+        # a_shift is the card's segment length in ticks (0x13A bits 20..29, the DLL's machine code): 10 bits, so 1..1023
+        # for a sequence and 0 where none is set (the open); a larger value would spill into the tone mode (bit 30).
+        if not 0 <= a_shift <= SEGMENT_TICK_LIMIT:
+            raise ValueError(f"setParams takes a segment length of 0..{SEGMENT_TICK_LIMIT} ticks of 4 ns (the card's "
+                             f"longest segment), not {a_shift}")
         return int(self._dll.setParams(card_id, ssb_mode, amp_mode, a_shift))
 
     def ssb_param_set(self, card_id: int, awg_id: int, ch_id: int, freq: int, amp: int, init_phase: int) -> int:
@@ -201,13 +205,6 @@ class PxieLibrary:
         if not 0 <= sequency_num < SEGMENT_LIMIT:
             raise ValueError(f"awg_sequency_num_set takes 0..{SEGMENT_LIMIT - 1} (segments played minus one), not {sequency_num}")
         return int(self._dll.awg_sequency_num_set(card_id, awg_id, sequency_num))
-
-    def awg_sequency_time_set(self, card_id: int, awg_id: int, sequency_time: int) -> int:
-        # The firmware's segment length is 10 bits: a larger value is cut and the sequence plays shorter than written.
-        if not 1 <= sequency_time <= SEGMENT_TICK_LIMIT:
-            raise ValueError(f"awg_sequency_time_set takes 1..{SEGMENT_TICK_LIMIT} ticks of 4 ns (the card's longest "
-                             f"segment), not {sequency_time}")
-        return int(self._dll.awg_sequency_time_set(card_id, awg_id, sequency_time))
 
 
 __all__ = ["ADDRESSING_EXPORTS", "DriverMissing", "FIND_SLOTS", "PxieLibrary", "file_version"]

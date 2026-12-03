@@ -15,13 +15,18 @@ reflection only: docs/devices/BIAOZHANG_ADDRESSING.md lists each finding):
   (#11) -- manual §3.2's procedure for changing the reference clock, which is also right for
   setting it the first time, so every open follows it (SPEC §7.7) -- and ``setParams`` (#21:
   the tone mode);
-* write, per output (manual §1 "运行过程": tones set, tones generated, sequence set,
-  sequence played on trigger): ``ra_stop`` and ``awg_rst`` (#24, #25: leave a sequence
-  under way; the loaded tables are kept, manual §3.3), ``ssb_param_set`` for every tone
+* write: both outputs ``ra_stop`` and ``awg_rst`` (#24, #25: leave a sequence under way;
+  the loaded tables are kept, manual §3.3), then the card's one segment length with
+  ``setParams(card, tone mode, 0, ticks)`` -- the DLL's machine code writes setParams'
+  ``a_shift`` and ``awg_sequency_time_set``'s value to the same card-wide register (0x13A,
+  bits 20..29), but awg_sequency_time_set clears the tone mode with it, so setParams writes
+  the three at once and awg_sequency_time_set is not called; then, per output (manual §1
+  "运行过程": tones set, tones generated, sequence set, sequence played on trigger):
+  ``ssb_param_set`` for every tone
   of the mode (#12; a tone the table does not hold: 0 Hz, amplitude 0), ``ssb_param_init``
   and ``ssb_run`` (#14, #15), ``ra_param_set`` for every tone (#13: ra_en is whether the
   tone has a sequence, group_count its segments), then, when a sequence is loaded,
-  ``awg_sequency_num_set`` and ``awg_sequency_time_set`` (#26, #27).  The output then
+  ``awg_sequency_num_set`` (#26; per output: 0x12C's low and high halves).  The output then
   waits for its trigger input (manual §2: AWG0 DIO7, AWG1 DIO8, both DIO6).
   ``ra_param_init`` (#16) is not called: the manual's run steps do not name it and the
   vendor program never calls it;
@@ -56,9 +61,10 @@ ADDRESSING_OUTPUT = "addressing"
 CLOCK_MODES = {"internal": 0, "external": 1}
 #: ``ClockCard_REFCLK_Freq``'s values in MHz (#10): internal is 125 MHz only.
 CLOCK_MHZ = (125, 10)
-#: ``setParams``'s gain/switch mode and frequency-change interval: gain mode, no interval (the
-#: addressing firmware's tones keep their frequency; the vendor manual calls both inert).
-AMP_MODE_GAIN, A_SHIFT = 0, 0
+#: ``setParams``'s gain/switch mode: gain (the vendor manual calls it inert on this card).  Its last argument is
+#: the card's segment length in ticks (the register awg_sequency_time_set also writes): 0 at open, where only the tone
+#: mode is set -- the saved configuration written right after (or the next Write) sets the length with its sequences.
+AMP_MODE_GAIN = 0
 
 #: What only the hardware can say: shown in the editor and the device's documentation until confirmed.
 HARDWARE_CHECKS = (
@@ -182,7 +188,7 @@ class AddressingCard:
                 self._wait(0.001)
                 self._call("ClockCard_REFCLK_Mode", CLOCK_MODES[self.clock_mode])
                 self._call("Clock_Sync_End")
-                self._call("setParams", self.ssb_mode, AMP_MODE_GAIN, A_SHIFT)
+                self._call("setParams", self.ssb_mode, AMP_MODE_GAIN, 0)
                 self.read_temperature()
                 self._restore()
             except BaseException:
@@ -245,6 +251,11 @@ class AddressingCard:
             self._require_open()
             self.on_card, self.armed = None, [False, False]
             self.safe = False
+            for number in (0, 1):
+                self._call("ra_stop", number)
+                self._call("awg_rst", number)
+            # One register for the card: the tone mode, gain mode and both outputs' segment length, written once.
+            self._call("setParams", self.ssb_mode, AMP_MODE_GAIN, max(awg.segment_ticks for awg in compiled))
             for awg in compiled:
                 self._program(awg)
             self.on_card = tuple(awg.card_digest() for awg in compiled)
@@ -265,8 +276,6 @@ class AddressingCard:
 
     def _program(self, awg: CompiledAwg) -> None:
         number = awg.awg
-        self._call("ra_stop", number)
-        self._call("awg_rst", number)
         tones = {tone.index: tone for tone in awg.tones}
         for channel in range(self.channels):
             tone = tones.get(channel)
@@ -282,7 +291,6 @@ class AddressingCard:
             # The segments played minus one: what the vendor program passes (its IL subtracts 1 from
             # Sequency_Num), where the DLL description says only "the number of segments to play".
             self._call("awg_sequency_num_set", number, awg.segment_count - 1)
-            self._call("awg_sequency_time_set", number, awg.segment_ticks)
 
     # -------------------------------------------------------------- actions
     def trigger_once(self, awg: int) -> None:

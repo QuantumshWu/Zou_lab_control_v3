@@ -101,7 +101,7 @@ class CompiledAwg:
 
     awg: int
     tones: tuple[Tone, ...]
-    #: The derived segment duration in ns (0: no gate plays, no sequence); ``awg_sequency_time_set`` gets grid_ns / 4.
+    #: The derived segment duration in ns (0: no gate plays, no sequence); ``setParams`` gets grid_ns / 4 as its a_shift.
     grid_ns: int
     #: What decided the grid, for the operator ("set by shape 'pi' (8 ns samples)"); "" without a grid.
     grid_set_by: str
@@ -123,7 +123,7 @@ class CompiledAwg:
 
     @property
     def segment_ticks(self) -> int:
-        """The grid in the card's 4 ns ticks (``awg_sequency_time_set``)."""
+        """The grid in the card's 4 ns ticks (``setParams``' a_shift, the card-wide segment length)."""
 
         return self.grid_ns // TICK_NS
 
