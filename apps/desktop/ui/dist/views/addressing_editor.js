@@ -7,7 +7,7 @@
 // peak amplitude sum, issues), and every tone's lane on one time axis with the
 // gates drawn as their shapes; the Tones page is the tone table; the Shapes
 // page the shape library.  The strip under them says the editor's status, with
-// Revert, All off, Trigger once and Write to card.  The configuration, its
+// Revert, All off, Trigger once, Trigger both and Write to card.  The configuration, its
 // compilation, its rules and the card are the device's (its editor_* commands,
 // its `addressing_editor` notice); this page draws what the notice states and
 // sends what the operator does -- it compiles and checks nothing.
@@ -82,6 +82,8 @@ class AddressingEditorWindow {
     dot = statusDot();
     outputs = new Segmented(value => this.chooseOutput(Number(value)));
     headline = summary();
+    // How the chosen output plays once started (Program page, beside its summary).
+    repeatChoice = new Segmented(value => this.send("set_repeat", { awg: this.awg, repeat: String(value) }, "Setting the playback…"));
     boardButton = command("Card", () => this.boardPopup.toggle(), { title: "The card: its bus, clock, tone mode, temperature and what is to confirm on hardware" });
     boardPopup;
     boardValues = new Map();
@@ -139,6 +141,7 @@ class AddressingEditorWindow {
     revert = command("Revert", () => this.send("revert", {}, "Reverting to the saved configuration…"), { title: "Put the draft back to the configuration last written to the card" });
     safe = command("All off", () => this.send("safe", {}, "Switching every tone off…"), { role: "destructive", title: "Set every tone's amplitude of both outputs to zero and stop their sequences; Write to card brings them back" });
     trigger = command("Trigger once", () => this.send("trigger_once", { awg: this.awg }, "Triggering once…"));
+    triggerBoth = command("Trigger both", () => this.send("trigger_both", {}, "Starting both outputs…"));
     write = command("Write to card", () => this.send("write", {}, "Writing to the card…"), { role: "primary" });
     constructor(ctx, device) {
         this.ctx = ctx;
@@ -194,6 +197,8 @@ class AddressingEditorWindow {
         const lanesCard = frame(true, "addr-lanes-card");
         lanesCard.append(this.lanes.root);
         this.lanes.picked = key => { this.gate = key; this.program.pick(key); this.show(); };
+        this.repeatChoice.setChoices([["once", "Once"], ["forever", "Forever"]]);
+        timing.prepend(element("span", "row-label", "Playback"), this.repeatChoice.root);
         programPage.append(edits, this.program.root, timing, this.issues, lanesCard);
         // Tones
         this.toneTable = new TableView([
@@ -276,14 +281,14 @@ class AddressingEditorWindow {
         this.tabs.addPermanent("shapes", "Shapes", shapesPage);
         this.tabs.setCurrent("program");
         // The strip: what the editor says, and its commands.
-        this.strip.trailing.append(this.revert.root, this.safe.root, this.trigger.root, this.write.root);
+        this.strip.trailing.append(this.revert.root, this.safe.root, this.trigger.root, this.triggerBoth.root, this.write.root);
         this.root.append(header, this.tabs.root, this.strip.root);
         ctx.transport.send({ action: `${device}__editor_open` }, "Opening the Addressing Editor…");
     }
     boardForm() {
         const body = form("addr-board-form");
         body.append(row("Location", this.locationText));
-        for (const [key, label] of [["card", "Card ID (this open)"], ["bus", "PCI bus (this open)"], ["opened", "Opened"], ["clock", "Reference clock"], ["mode", "Tone mode"], ["temperature", "Temperature"]]) {
+        for (const [key, label] of [["card", "Card ID (this open)"], ["bus", "PCI bus (this open)"], ["opened", "Opened"], ["clock", "Reference clock"], ["temperature", "Temperature"]]) {
             const value = new Readout("", true);
             this.boardValues.set(key, value);
             body.append(row(label, value.root));
@@ -538,7 +543,7 @@ class AddressingEditorWindow {
     openAtSegment(popup, box) {
         const output = this.output();
         if (!popup.open && output)
-            box.show(output.compiled.grid_ns || this.tickNs());
+            box.show(this.state?.grid_ns || this.tickNs());
         popup.toggle();
     }
     fileMenu() {
@@ -590,10 +595,14 @@ class AddressingEditorWindow {
         const over = (item) => item.compiled.peak_sum > item.amplitude_limit;
         // Header: where the output stands, and the card.
         if (output) {
-            const stands = !live ? "card not open" : output.safe || state.safe ? "all off" : output.armed ? `armed, waiting for ${output.trigger_input}` : "not armed";
+            // Once started an output plays its sequence once, or repeats it until All off (its repeat).
+            const once = output.repeat === "once";
+            const stands = !live ? "card not open" : output.safe || state.safe ? "all off"
+                : output.playing ? (once ? "started (plays its sequence once)" : "playing (repeats until All off)")
+                    : output.armed ? `armed, waiting for ${output.trigger_input}; then ${once ? "plays once" : "repeats until All off"}` : "not armed";
             const gates = this.entries(output).filter(entry => !isBlock(entry.item)).length;
             setElided(this.headline, `${this.tonesOf(output).length} tones · ${gates} gate${gates === 1 ? "" : "s"} · ${stands}${state.dirty ? " · the draft differs from the card" : ""}`);
-            setState(this.dot, !live || state.error ? "error" : output.safe || state.safe ? "warning" : output.armed ? "running" : "idle");
+            setState(this.dot, !live || state.error ? "error" : output.safe || state.safe ? "warning" : output.playing || output.armed ? "running" : "idle");
             this.dot.title = stands;
         }
         this.showBoard(state);
@@ -613,12 +622,16 @@ class AddressingEditorWindow {
         for (const button of [this.up, this.down, this.duplicate, this.remove])
             button.disabled = !live || !entry;
         this.fileButton.disabled = !live || !output;
+        if (output)
+            this.repeatChoice.setCurrent(output.repeat);
+        this.repeatChoice.disabled = !live || !output;
+        this.repeatChoice.root.title = "Once: the sequence plays once per start. Forever: it repeats until All off. Write to card applies it";
         const fact = (key, text) => { const readout = this.facts.get(key); if (readout)
             setText(readout.root, text); };
         if (compiled && output) {
             fact("duration", timeText(compiled.duration_ns * 1e-9));
             fact("segments", `${compiled.segments_used} / ${compiled.segments_limit}`);
-            fact("resolution", compiled.grid_ns ? `${timeText(compiled.grid_ns * 1e-9)} (${compiled.grid_set_by})` : "—");
+            fact("resolution", state.grid_ns ? `${timeText(state.grid_ns * 1e-9)} (${state.grid_set_by})` : "—");
             const where = compiled.peak_segment === null ? "before the trigger" : `segment ${compiled.peak_segment}`;
             fact("peak", `${compiled.peak_sum} / ${output.amplitude_limit}, ${where}`);
             const peak = this.facts.get("peak").root;
@@ -676,7 +689,12 @@ class AddressingEditorWindow {
         // Trigger once plays what the output holds armed (SPEC §7.10); an output not armed has nothing to play.
         this.trigger.disabled = !live || !output?.armed;
         this.trigger.title = output && !output.armed ? `${output.label} is not armed: Write to card arms it`
-            : `Trigger ${output?.label ?? "the output"}'s sequence once from the computer (a test; the experiment triggers it by hardware)`;
+            : `Start ${output?.label ?? "the output"}'s sequence from the computer (a test; the experiment triggers it by hardware); it repeats until All off`;
+        // Trigger both starts both outputs at once, as the both-outputs trigger input does; something must be armed.
+        const armed = outputs.filter(item => item.armed);
+        this.triggerBoth.disabled = !live || !armed.length;
+        this.triggerBoth.title = !armed.length ? "No output is armed: Write to card arms them"
+            : "Start both outputs' sequences at once from the computer, as DIO6 does (a test); each repeats until All off";
     }
     /** Every tone the program uses, a lane each; each gate where it landed, drawn as its shape at its scale (one
      * height for the whole output), its parameters in its tooltip; a click on one picks its row. */
@@ -729,7 +747,6 @@ class AddressingEditorWindow {
         value("bus", String(board.bus));
         value("opened", board.opened ? "Yes" : "No");
         value("clock", `${board.clock_mode} · ${board.clock_mhz} MHz`);
-        value("mode", board.tone_mode);
         value("temperature", board.temperature_c === null ? "no reading" : `${board.temperature_c.toFixed(1)} °C`);
         const checks = state.hardware_checks, words = checks;
         if (JSON.stringify(words) !== this.checks.dataset.words) {

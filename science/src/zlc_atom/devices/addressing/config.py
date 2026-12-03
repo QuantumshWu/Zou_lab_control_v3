@@ -28,7 +28,7 @@ import json
 import math
 from typing import Any, Iterable, Mapping
 
-#: One segment tick: ``awg_sequency_time_set``'s unit (vendor manual: "单位 x4ns").
+#: One segment tick: the segment length's unit (vendor manual: "单位 x4ns").
 TICK_NS = 4
 #: The sum of one output's amplitudes at any time may not exceed this (vendor manual).
 AMPLITUDE_LIMIT = 32767
@@ -37,17 +37,15 @@ SEGMENT_LIMIT = 4096
 #: Ticks one segment lasts at most.  The firmware keeps a segment's length in a 10-bit field and the played count
 #: (segments minus one) in a 12-bit one (addressing firmware 2.1.3's debug signal table: awg_block_i/seq_clk_len[9:0],
 #: awg0_seq_num[11:0]); the counter card's SDK writes the same value as a 10-bit "time_interval: 0-1023".  A larger
-#: awg_sequency_time_set value is cut by the hardware, and the sequence plays shorter than written.
+#: segment length is cut by the hardware (and, written through awg_sequency_time_set, spills into the mode bits).
 SEGMENT_TICK_LIMIT = 1023
 #: The longest sequence the card plays: 4096 segments of 1023 ticks (~16.76 ms).
 LONGEST_SEQUENCE_NS = SEGMENT_LIMIT * SEGMENT_TICK_LIMIT * TICK_NS
 INT32_MIN, INT32_MAX = -(2 ** 31), 2 ** 31 - 1
 
-#: The tone modes ``setParams`` selects: value -> (its ssb_mode code, tones per output, label).
-TONE_MODES: dict[str, tuple[int, int, str]] = {
-    "2x64": (0, 64, "2 x 64 tones"),
-    "1x128": (1, 128, "1 x 128 tones"),
-}
+#: Tones per output: the card's 2 x 64 mode, the one the vendor program's PC path uses (it never calls setParams,
+#: whose 1 x 128 mode v3 does not offer).
+CHANNELS = 64
 
 #: The two outputs and the panel connectors that belong to them (vendor manual §2).
 AWGS: tuple[dict[str, Any], ...] = (
@@ -157,6 +155,16 @@ class CsvLayout:
 
 DEFAULT_LAYOUT = CsvLayout()
 
+#: How an output plays once started: ``forever`` repeats its sequence until All off (the vendor program's flow);
+#: ``once`` plays it once per start (card.ONCE_STEPS make it so).  Default first.
+REPEAT_MODES = ("forever", "once")
+
+
+def repeat_mode(value: object) -> str:
+    if value not in REPEAT_MODES:
+        raise ValueError(f"repeat must be one of {', '.join(REPEAT_MODES)}, not {value!r}")
+    return str(value)
+
 
 @dataclass(frozen=True)
 class AwgConfig:
@@ -168,6 +176,11 @@ class AwgConfig:
     #: The vendor CSV the table came from (its file name), for the operator; empty when built here.
     source: str = ""
     layout: CsvLayout = DEFAULT_LAYOUT
+    #: How the output plays once started (:data:`REPEAT_MODES`).
+    repeat: str = "forever"
+
+    def __post_init__(self) -> None:
+        repeat_mode(self.repeat)
 
     def tone(self, index: int) -> Tone | None:
         return next((tone for tone in self.tones if tone.index == index), None)
@@ -211,12 +224,6 @@ def awg_index(awg: object) -> int:
     if value not in (0, 1):
         raise ValueError(f"awg must be 0 (AWG0, DAC1) or 1 (AWG1, DAC2), not {value}")
     return value
-
-
-def tone_mode(mode: str) -> tuple[int, int, str]:
-    if mode not in TONE_MODES:
-        raise ValueError(f"tone mode must be one of {', '.join(TONE_MODES)}, not {mode!r}")
-    return TONE_MODES[mode]
 
 
 # ------------------------------------------------------------ program as data
@@ -336,6 +343,8 @@ def config_json(config: CardConfig) -> dict[str, Any]:
         layout = _layout_json(awg.layout)
         if layout:
             item["csv_layout"] = layout
+        if awg.repeat != REPEAT_MODES[0]:
+            item["repeat"] = awg.repeat
         awgs.append(item)
     return {"format": FORMAT, "version": VERSION, "shapes": [_shape_json(shape) for shape in config.shapes], "awgs": awgs}
 
@@ -360,7 +369,7 @@ def config_from_json(document: object) -> CardConfig:
     for number, item in enumerate(items):
         if not isinstance(item, dict) or item.get("awg") != number:
             raise ValueError(f"output {number} is missing or out of order")
-        _known(item, ("awg", "tones", "program", "source", "csv_layout"), f"AWG{number}")
+        _known(item, ("awg", "tones", "program", "source", "csv_layout", "repeat"), f"AWG{number}")
         tones = []
         for row in item.get("tones", []):
             if not isinstance(row, dict):
@@ -373,11 +382,11 @@ def config_from_json(document: object) -> CardConfig:
             raise ValueError("csv_layout must be an object")
         _known(layout_items, ("bom", "newline", "final_newline", "header", "pad_to"), "csv_layout")
         awgs.append(AwgConfig(number, tuple(tones), program_from_json(item.get("program", [])), str(item.get("source", "")),
-                              replace(DEFAULT_LAYOUT, **layout_items)))
+                              replace(DEFAULT_LAYOUT, **layout_items), repeat_mode(item.get("repeat", REPEAT_MODES[0]))))
     return CardConfig((awgs[0], awgs[1]), tuple(shapes))
 
 
-__all__ = ["AMPLITUDE_LIMIT", "AWGS", "AwgConfig", "BOTH_TRIGGER_INPUT", "LONGEST_SEQUENCE_NS", "SEGMENT_TICK_LIMIT", "CardConfig", "CsvLayout", "DEFAULT_LAYOUT", "Gate",
-           "INT32_MAX", "INT32_MIN", "Repeat", "SEGMENT_LIMIT", "Shape", "TICK_NS", "TONE_MODES", "Tone", "awg_index",
+__all__ = ["AMPLITUDE_LIMIT", "AWGS", "AwgConfig", "BOTH_TRIGGER_INPUT", "CHANNELS", "LONGEST_SEQUENCE_NS", "REPEAT_MODES", "SEGMENT_TICK_LIMIT", "CardConfig", "CsvLayout", "DEFAULT_LAYOUT", "Gate",
+           "INT32_MAX", "INT32_MIN", "Repeat", "SEGMENT_LIMIT", "Shape", "TICK_NS", "Tone", "awg_index",
            "config_from_json", "config_json", "digest", "fraction", "gate_json", "integer", "program_from_json", "program_json",
-           "shape_from_samples", "tone_mode", "trigger_words"]
+           "repeat_mode", "shape_from_samples", "trigger_words"]

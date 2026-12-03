@@ -8,7 +8,6 @@ from zlc_atom.authoring import AuthoringChoice, AuthoringField
 
 from .backend import PxieBackend
 from .card import AddressingCard
-from .config import TONE_MODES
 from .location import PciCard, check_location, locate, row_name
 from .store import ConfigStore
 
@@ -20,8 +19,6 @@ CLOCK_FIELDS = (
     AuthoringField("clock_mhz", "choice", "Reference frequency", 125, required=True, segmented=True,
                    choices=(AuthoringChoice(125, "125 MHz"), AuthoringChoice(10, "10 MHz")),
                    description="internal: 125 MHz; external: the frequency fed to the front panel's CLK"),
-    AuthoringField("tone_mode", "choice", "Tones", "2x64", required=True, segmented=True,
-                   choices=tuple(AuthoringChoice(value, label) for value, (_code, _count, label) in TONE_MODES.items())),
 )
 
 
@@ -42,7 +39,7 @@ def opened_card(backend: PxieBackend, values: Mapping[str, Any], cards: Callable
     location = check_location(values["location"])
     found = locate(location, cards())
     card = AddressingCard(backend, card_id=found.card_id, location=location, clock_mode=str(values["clock_mode"]),
-                          clock_mhz=int(values["clock_mhz"]), tone_mode_name=str(values["tone_mode"]),
+                          clock_mhz=int(values["clock_mhz"]),
                           identity=identity.format(location=location), model=model,
                           store=ConfigStore.for_row(row_name(location)) if store is None else store)
     card.open()

@@ -10,6 +10,7 @@ from __future__ import annotations
 import ctypes
 from typing import Sequence
 
+from zlc_atom.devices.addressing.config import CHANNELS
 from zlc_atom.devices.addressing.location import PciCard
 
 #: The virtual chassis: where its two cards sit, and the bus Windows would give each (as two Biaozhang cards).
@@ -25,7 +26,7 @@ class InMemoryPxie:
 
     description = "in-memory card (virtual)"
 
-    def __init__(self, cards: Sequence[int] = VIRTUAL_CARDS, *, channels: int = 128) -> None:
+    def __init__(self, cards: Sequence[int] = VIRTUAL_CARDS, *, channels: int = CHANNELS) -> None:
         self.cards = tuple(int(card) for card in cards)
         self.calls: list[tuple[object, ...]] = []
         self.open: set[int] = set()
@@ -36,6 +37,8 @@ class InMemoryPxie:
         self.ssb: dict[tuple[int, int, int], tuple[int, int, int]] = {}
         self.sequences: dict[tuple[int, int, int], tuple[int, tuple[int, ...], tuple[int, ...], tuple[int, ...]]] = {}
         self.timing: dict[tuple[int, int], dict[str, int]] = {}
+        #: card -> its one segment length in ticks (awg_sequency_time_set; the card-wide 0x13A).
+        self.segment_ticks: dict[int, int] = {}
         self.running: dict[tuple[int, int], str] = {}
         self._channels = channels
 
@@ -69,9 +72,6 @@ class InMemoryPxie:
         # The DLL answers a 32-bit float; the virtual card answers the same float, not the double it was given.
         return self._answer("Card_ReadTemp", card_id), ctypes.c_float(self.temperature_c).value
 
-    def PC_Reset(self, card_id: int) -> int:
-        return self._answer("PC_Reset", card_id)
-
     def ClockCard_REFCLK_Mode(self, card_id: int, mode: int) -> int:
         return self._answer("ClockCard_REFCLK_Mode", card_id, mode)
 
@@ -80,9 +80,6 @@ class InMemoryPxie:
 
     def Clock_Sync_End(self, card_id: int) -> int:
         return self._answer("Clock_Sync_End", card_id)
-
-    def setParams(self, card_id: int, ssb_mode: int, amp_mode: int, a_shift: int) -> int:
-        return self._answer("setParams", card_id, ssb_mode, amp_mode, a_shift)
 
     def ssb_param_set(self, card_id: int, awg_id: int, ch_id: int, freq: int, amp: int, init_phase: int) -> int:
         code = self._answer("ssb_param_set", card_id, awg_id, ch_id, freq, amp, init_phase)
@@ -117,6 +114,13 @@ class InMemoryPxie:
             self.running[(card_id, awg_id)] = "sequence"
         return code
 
+    def ra_runDouble(self, card_id: int) -> int:
+        code = self._answer("ra_runDouble", card_id)
+        if code == 0:
+            for awg_id in (0, 1):
+                self.running[(card_id, awg_id)] = "sequence"
+        return code
+
     def ra_stop(self, card_id: int, awg_id: int) -> int:
         code = self._answer("ra_stop", card_id, awg_id)
         if code == 0 and self.running.get((card_id, awg_id)) == "sequence":
@@ -126,8 +130,8 @@ class InMemoryPxie:
     def awg_rst(self, card_id: int, awg_id: int) -> int:
         return self._answer("awg_rst", card_id, awg_id)
 
-    # The two timing exports answer the value they set, as the lab's card answered
-    # awg_sequency_num_set(500) with 500 (backend.SETTING_ANSWERS); a failure is still a negative code.
+    # The two sequence settings answer the value they set, as the lab's card answered awg_sequency_num_set(500) with
+    # 500 (backend.SETTING_ANSWERS); a failure is still a negative code.
     def awg_sequency_num_set(self, card_id: int, awg_id: int, sequency_num: int) -> int:
         code = self._answer("awg_sequency_num_set", card_id, awg_id, sequency_num)
         if code == 0:
@@ -138,7 +142,8 @@ class InMemoryPxie:
     def awg_sequency_time_set(self, card_id: int, awg_id: int, sequency_time: int) -> int:
         code = self._answer("awg_sequency_time_set", card_id, awg_id, sequency_time)
         if code == 0:
-            self.timing.setdefault((card_id, awg_id), {})["time"] = sequency_time
+            # One register for the card (the DLL does not read awg_id): both outputs play this segment length.
+            self.segment_ticks[card_id] = sequency_time
             return sequency_time
         return code
 

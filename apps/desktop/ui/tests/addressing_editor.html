@@ -46,14 +46,14 @@ const tone=index=>({index,frequency_hz:85_000_000+index*250_000,idle:0,phase:ind
 function output(awg,items,more={}){
   const {lanes,duration_ns}=compile(items);
   return {awg,label:`AWG${awg} (DAC${awg+1})`,trigger_input:awg?'DIO8':'DIO7',tones:range(0,awg?14:49).map(tone),program:items,lanes,
-    compiled:{ok:true,issues:[],duration_ns,segments_used:Math.ceil(duration_ns/SEGMENT_NS),segments_limit:4096,peak_sum:28_000,peak_segment:1234,grid_ns:SEGMENT_NS,grid_set_by:"set by shape 'gauss' (248 ns samples)"},
-    amplitude_limit:32767,armed:true,safe:false,...more};
+    compiled:{ok:true,issues:[],duration_ns,segments_used:Math.ceil(duration_ns/SEGMENT_NS),segments_limit:4096,peak_sum:28_000,peak_segment:1234},
+    amplitude_limit:32767,armed:true,playing:false,safe:false,repeat:'forever',...more};
 }
 const bad=()=>output(1,[gate(range(0,7),'gauss',5600,0),gate(range(7,7),'flat',3000,100)],{armed:false,
-  compiled:{ok:false,issues:['AWG1 (DAC2) row 2: its gap of 102 ns is not a whole number of 4 ns (the card\'s tick)','Segment 0: amplitude sum 39600 is over 32767'],duration_ns:0,segments_used:0,segments_limit:4096,peak_sum:39_600,peak_segment:0,grid_ns:0,grid_set_by:''}});
+  compiled:{ok:false,issues:['AWG1 (DAC2) row 2: its gap of 102 ns is not a whole number of 4 ns (the card\'s tick)','Segment 0: amplitude sum 39600 is over 32767'],duration_ns:0,segments_used:0,segments_limit:4096,peak_sum:39_600,peak_segment:0}});
 // The device's word on writing (SPEC §4.2 write_enabled): open, and both outputs compile.
-const state=(more={})=>({editor_kind:'addressing',open:true,device:'addr',status:'Armed: AWG0 waits for DIO7',status_word:'idle',error:null,dirty:true,safe:false,write_enabled:false,
-  board:{location:'PCIROOT(0)#PCI(1C04)#PCI(0000)#PCI(0800)#PCI(0000)',card_id:'0x130000',bus:19,opened:true,clock_mode:'internal',clock_mhz:125,tone_mode:'2x64',temperature_c:41.25},
+const state=(more={})=>({editor_kind:'addressing',open:true,device:'addr',grid_ns:SEGMENT_NS,grid_set_by:"set by AWG0 (DAC1)'s shape 'gauss' (248 ns samples)",status:'Armed: AWG0 waits for DIO7',status_word:'idle',error:null,dirty:true,safe:false,write_enabled:false,
+  board:{location:'PCIROOT(0)#PCI(1C04)#PCI(0000)#PCI(0800)#PCI(0000)',card_id:'0x130000',bus:19,opened:true,clock_mode:'internal',clock_mhz:125,temperature_c:41.25},
   awgs:[output(0,program),bad()],shapes:usedBy(shapes,[program,bad().program]),limits:{channels:64,segments:4096,amplitude_limit:32767},
   hardware_checks:['Whether one played sequence needs reloading before the next trigger','The sequence phase: a change per segment or a value'],...more});
 
@@ -142,7 +142,7 @@ try {
  await check('the summary says what the program compiles to: duration, segments, resolution, peak sum and its segment',async()=>{
    const facts=[...t.page().querySelectorAll('.addr-summary .readout-edit')].map(n=>n.textContent);
    const duration=compile(program).duration_ns;
-   equal(facts,[`${Number((duration/1e3).toPrecision(6))} µs`,`${Math.ceil(duration/SEGMENT_NS)} / 4096`,"248 ns (set by shape 'gauss' (248 ns samples))",'28000 / 32767, segment 1234'],'facts');
+   equal(facts,[`${Number((duration/1e3).toPrecision(6))} µs`,`${Math.ceil(duration/SEGMENT_NS)} / 4096`,"248 ns (set by AWG0 (DAC1)'s shape 'gauss' (248 ns samples))",'28000 / 32767, segment 1234'],'facts');
    assert(t.page().querySelector('.addr-issues').hidden,'issues shown with none');
    // The resolution is derived from the program: there is no segment length to type.
    equal(t.page().querySelectorAll('.addr-summary input').length,0,'no segment length box');
@@ -217,11 +217,11 @@ try {
    equal(t.sent('import_shape').at(-1),{action:'addr__editor_import_shape',path:'C:\\data\\file.csv',sample_ns:248,name:'pulse'},'import');
    const canvas=t.page().querySelector('.lanes canvas');assert(canvas.width>100,'no shape picture');
  });
- await check('the Card popup: the card\'s location, this open\'s id and bus, clock, tone mode, temperature, what is to confirm on hardware',async()=>{
+ await check('the Card popup: the card\'s location, this open\'s id and bus, clock, temperature (no tone mode), what is to confirm on hardware',async()=>{
    equal(t.$('.header > button:last-child').textContent,'Card 0x130000 · 41.3 °C','card button');
    t.$('.header > button:last-child').click();await frame();
    const popup=document.querySelector('.popup:popover-open');
-   equal([...popup.querySelectorAll('.readout-edit')].map(r=>r.textContent),['0x130000','19','Yes','internal · 125 MHz','2x64','41.3 °C'],'facts');
+   equal([...popup.querySelectorAll('.readout-edit')].map(r=>r.textContent),['0x130000','19','Yes','internal · 125 MHz','41.3 °C'],'facts');
    // The location in full (it names the card), a line break offered after each '#', never elided.
    const where=popup.querySelector('.readout-text');
    equal(where.textContent,'PCIROOT(0)#PCI(1C04)#PCI(0000)#PCI(0800)#PCI(0000)','location');
@@ -231,24 +231,43 @@ try {
    t.button('Refresh',popup).click();equal(t.sent('refresh').length,1,'refresh');
    // A card answering 0 K (the lab's cards: -273.15 °C) has no reading: Python sends null.
    t.notify(state({board:{...state().board,temperature_c:null}}));await frame();
-   equal([...popup.querySelectorAll('.readout-edit')].map(r=>r.textContent)[5],'no reading','no reading');
+   equal([...popup.querySelectorAll('.readout-edit')].map(r=>r.textContent)[4],'no reading','no reading');
    equal(t.$('.header > button:last-child').textContent,'Card 0x130000','card button without a reading');
    t.notify(state());await frame();
  });
- await check('the strip\'s commands: Write, Trigger once of the chosen output, All off, Revert; no Stop',async()=>{
+ await check('the strip\'s commands: Write, Trigger once of the chosen output, Trigger both, All off, Revert; no Stop',async()=>{
    t.notify(state({write_enabled:true,awgs:[output(0,program),output(1,program.slice(0,2),{armed:false})]}));await frame();
    assert(!t.button('Write to card').disabled&&t.button('Write to card').textContent.endsWith('*'),'Write not ready while both compile');
-   for(const words of ['Write to card','Trigger once','All off','Revert'])t.button(words).click();
-   equal(t.calls.slice(-4).map(c=>[c.action.replace('addr__editor_',''),c.awg]),[['write',undefined],['trigger_once',0],['safe',undefined],['revert',undefined]],'commands');
+   for(const words of ['Write to card','Trigger once','Trigger both','All off','Revert'])t.button(words).click();
+   equal(t.calls.slice(-5).map(c=>[c.action.replace('addr__editor_',''),c.awg]),[['write',undefined],['trigger_once',0],['trigger_both',undefined],['safe',undefined],['revert',undefined]],'commands');
+   assert(t.button('Trigger both').title.includes('DIO6'),'Trigger both names DIO6');
    assert(![...document.querySelectorAll('button')].some(b=>b.textContent.trim()==='Stop'),'a Stop button');
    assert(t.button('All off').classList.contains('destructive')&&t.button('Write to card').classList.contains('primary'),'roles');
    t.$$('.header .segmented button')[1].click();await frame();
    assert(t.button('Trigger once').disabled&&t.button('Trigger once').title.startsWith('AWG1 (DAC2) is not armed'),'Trigger once on an output not armed');
    t.$$('.header .segmented button')[0].click();await frame();
+   assert(/armed, waiting for DIO7.*; then repeats until All off/.test(t.$('.header').textContent),'armed words');
+   t.notify(state({awgs:[output(0,program,{playing:true}),output(1,program.slice(0,2),{armed:false})]}));await frame();
+   assert(t.$('.header').textContent.includes('playing (repeats until All off)'),'a started output says it repeats until All off');
+   assert(!t.button('Trigger once').disabled,'Trigger once held while playing');
+   t.$$('.header .segmented button')[0].click();await frame();
+ });
+ await check('Playback beside the summary: Once / Forever, sent as set_repeat; the header says what a start does',async()=>{
+   t.notify(state());await frame();
+   const choice=document.querySelector('.addr-summary [role=radiogroup]');
+   equal([...choice.querySelectorAll('[role=radio]')].map(b=>[b.textContent,b.getAttribute('aria-checked')]),[['Once','false'],['Forever','true']],'choices');
+   choice.querySelectorAll('[role=radio]')[0].click();
+   equal(t.sent('set_repeat').at(-1),{action:'addr__editor_set_repeat',awg:0,repeat:'once'},'set_repeat');
+   t.notify(state({awgs:[output(0,program,{repeat:'once'}),bad()]}));await frame();
+   equal(choice.querySelectorAll('[role=radio]')[0].getAttribute('aria-checked'),'true','Once current');
+   assert(/armed, waiting for DIO7.*; then plays once/.test(t.$('.header').textContent),'armed words with once');
+   t.notify(state({awgs:[output(0,program,{repeat:'once',playing:true}),bad()]}));await frame();
+   assert(t.$('.header').textContent.includes('started (plays its sequence once)'),'a started output with once');
+   t.notify(state());await frame();
  });
  await check('a card not open: its commands held, the strip says the editor\'s error',async()=>{
    t.notify(state({open:false,error:'Card 0x170000 not found: found 0x180000'}));await frame();
-   for(const words of ['Write to card','Trigger once','All off','Revert','Add gate','File…'])assert(t.button(words).disabled,`${words} enabled`);
+   for(const words of ['Write to card','Trigger once','Trigger both','All off','Revert','Add gate','File…'])assert(t.button(words).disabled,`${words} enabled`);
    equal(t.$('.strip-text').textContent,'Card 0x170000 not found: found 0x180000','strip');
  });
  document.getElementById('result').textContent=JSON.stringify({passed:true,count:results.length,results});
