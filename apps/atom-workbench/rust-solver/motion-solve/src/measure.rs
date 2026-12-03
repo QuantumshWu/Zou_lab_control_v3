@@ -480,6 +480,71 @@ fn measure() {
         summary.time("k8.o4_wall_s", t4);
         m.end(&mut summary, "k8");
     }
+    // CHECK8 research (`ZLC_K8_READA`, default off): the reading (§3.2) before the pilot -- G's first `ZLC_K8_READN`
+    // trajectories (default 16) at the pilot's first level's step, each carrying G's and one order more's unconditioned
+    // ground state (`motion_step::check8`, order 10); per output and shown row A = |mean δN| + z·se into the choice's
+    // model errors (the other quantities unmeasured), for the budgets capped at x·ε (`ZLC_K8_CAP`).
+    if std::env::var("ZLC_K8_READA").is_ok() {
+        let m = Mark::now();
+        let all = motion_model::Retained { states: (0..motion_atom::STATES).collect() };
+        let f = std::sync::Arc::new(Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), all, None, duration, &at).unwrap().0);
+        motion_step::check8::install(f, setup.hbar_over_mass);
+        let cap: Option<f64> = std::env::var("ZLC_K8_CAP").ok().and_then(|x| x.parse().ok());
+        let nread: usize = std::env::var("ZLC_K8_READN").ok().and_then(|x| x.parse().ok()).unwrap_or(16);
+        let tau0 = ladder.rungs[pilot::first_rung(&ladder, scouted.tau, &scouted.step_reads)];
+        let numbers: Vec<u64> = (0..nread as u64).collect();
+        motion_step::check8::READINGS.lock().unwrap().clear();
+        motion_step::check8::PLAIN.store(true, std::sync::atomic::Ordering::Relaxed);
+        motion_step::check8::set_order(10);
+        let _ = runner.run(&bought, &numbers, tau0, crate::runs::Ask { points: &[], states: false });
+        rayon::broadcast(|_| motion_step::check8::flush());
+        motion_step::check8::set_order(0);
+        motion_step::check8::PLAIN.store(false, std::sync::atomic::Ordering::Relaxed);
+        let recs = std::mem::take(&mut *motion_step::check8::READINGS.lock().unwrap());
+        let groups = (nread / motion_core::units::GROUP).max(1);
+        let (mut worst, mut worst_at, mut over_cap) = (0.0f64, String::new(), 0usize);
+        for k in 1..schedule.times.len() {
+            let t = schedule.times[k];
+            let at_t: Vec<&(u64, f64, [[f64; 32]; 4])> = recs.iter().filter(|x| (x.1 - t).abs() < 1e-6).collect();
+            if at_t.is_empty() {
+                continue;
+            }
+            let mut entries = Vec::new();
+            for st in 0..32usize {
+                let diff = |x: &&(u64, f64, [[f64; 32]; 4])| x.2[2][st] - x.2[0][st];
+                let mean: f64 = at_t.iter().map(diff).sum::<f64>() / at_t.len() as f64;
+                let mut leave = Vec::new();
+                for gi in 0..groups {
+                    let kept: Vec<f64> = at_t.iter().filter(|x| (x.0 as usize) / motion_core::units::GROUP != gi).map(diff).collect();
+                    if !kept.is_empty() {
+                        leave.push(kept.iter().sum::<f64>() / kept.len() as f64);
+                    }
+                }
+                let se = if leave.len() >= 2 { motion_stats::jackknife(&leave) } else { 0.0 };
+                let a = mean.abs() + motion_core::units::CONFIDENCE * se;
+                let target = motion_core::units::POPULATION_TARGET;
+                if a / target > worst {
+                    worst = a / target;
+                    worst_at = format!("Row({st})@{t:.1}");
+                }
+                let booked = match cap {
+                    Some(x) if a > x * target => {
+                        over_cap += 1;
+                        x * target
+                    }
+                    _ => a,
+                };
+                entries.push((Quantity::Row(st), booked, 0.0));
+            }
+            choice.accounts.push(motion_select::ModelErrors { t, entries });
+        }
+        summary.count("k8r.tau_us", tau0);
+        summary.count("k8r.trajectories", nread);
+        summary.count("k8r.worst", format!("{worst_at}:{worst:.3}"));
+        summary.count("k8r.over_cap", over_cap);
+        summary.count("k8r.steps_read", motion_step::check8::READ_CALLS.load(std::sync::atomic::Ordering::Relaxed));
+        m.end(&mut summary, "k8r");
+    }
     let m = Mark::now();
     let (settled, w) = pilot::pilot(&runner, &bought, true, &ladder, &scouted, &choice, &mut outbox).unwrap();
     summary.count("pilot.tau_us", settled.tau);
@@ -919,6 +984,11 @@ fn check8_pair() {
     if std::env::var("ZLC_K8_NOO4").is_ok() {
         plan.pop();
     }
+    let reading = std::env::var("ZLC_K8_READ").is_ok();
+    motion_step::check8::K6.store(std::env::var("ZLC_K8_K6").is_ok(), std::sync::atomic::Ordering::Relaxed);
+    if reading {
+        plan = vec![("G", 10)];
+    }
     if std::env::var("ZLC_K8_O2").is_ok() {
         plan.insert(1, ("O2", 2));
     }
@@ -933,6 +1003,12 @@ fn check8_pair() {
         let jumps: u64 = r.iter().map(|(_, o)| o.jumps).sum();
         let calls = motion_step::check8::CALLS.load(std::sync::atomic::Ordering::Relaxed);
         let ns = motion_step::check8::NS.load(std::sync::atomic::Ordering::Relaxed);
+        if order == 10 {
+            rayon::broadcast(|_| motion_step::check8::flush());
+            let calls = motion_step::check8::READ_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+            let part = |i: usize| motion_step::check8::READ_PARTS[i].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e3 / calls.max(1) as f64;
+            eprintln!("CHECK8R reading: {calls} steps read, {:.1} µs each (thread time: F's node {:.1}, the series {:.1}, the carry {:.1}), {} failed", motion_step::check8::READ_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e3 / calls.max(1) as f64, part(0), part(1), part(2), motion_step::check8::READ_FAILS.load(std::sync::atomic::Ordering::Relaxed));
+        }
         let fails = r.iter().filter(|(_, o)| matches!(o.fate, Fate::Failed { .. })).count();
         eprintln!("CHECK8P run {tag}: wall {:.2} s, {steps} steps, {jumps} jumps, {calls} rewrites ({:.1} µs each, thread time), {} slips, outside max {:.3e}, failed {fails}", t0.elapsed().as_secs_f64(), ns as f64 / 1e3 / calls.max(1) as f64, motion_step::check8::SLIPS.load(std::sync::atomic::Ordering::Relaxed), *motion_step::check8::OUTSIDE.lock().unwrap());
         sets.push((tag, r));
@@ -986,6 +1062,38 @@ fn check8_pair() {
             quantity(&format!("a{a}"), &|o| o.push[a].map(|e| e.value));
         }
         eprintln!("{out}");
+    }
+    // The reading's populations: per output time and model the trajectory mean of (model − G's carried ρ) per state,
+    // the jackknife over the groups.
+    if reading {
+        let recs = std::mem::take(&mut *motion_step::check8::READINGS.lock().unwrap());
+        let mut times: Vec<f64> = recs.iter().map(|x| x.1).collect();
+        times.sort_by(|a, b| a.total_cmp(b));
+        times.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+        let names = ["G", "O2", "O4", if std::env::var("ZLC_K8_K6").is_ok() { "O6" } else { "O4again" }];
+        for &t in &times {
+            let at: Vec<&(u64, f64, [[f64; 32]; 4])> = recs.iter().filter(|x| (x.1 - t).abs() < 1e-9).collect();
+            let mut line = format!("K8READ t {t:.2} n {}", at.len());
+            for m in 1..4 {
+                let mut parts = Vec::new();
+                for st in 0..32usize {
+                    let diff = |x: &&(u64, f64, [[f64; 32]; 4])| x.2[m][st] - x.2[0][st];
+                    let all: f64 = at.iter().map(diff).sum::<f64>() / at.len() as f64;
+                    let mut leave = Vec::new();
+                    for gidx in 0..groups {
+                        let kept: Vec<f64> = at.iter().filter(|x| ((x.0 - first) as usize) / motion_core::units::GROUP != gidx).map(diff).collect();
+                        if !kept.is_empty() {
+                            leave.push(kept.iter().sum::<f64>() / kept.len() as f64);
+                        }
+                    }
+                    let se = if leave.len() >= 2 { motion_stats::jackknife(&leave) } else { f64::NAN };
+                    parts.push(format!("{all:.4e}±{se:.2e}"));
+                }
+                let g0: f64 = at.iter().map(|x| x.2[0][..8].iter().sum::<f64>()).sum::<f64>() / at.len() as f64;
+                line += &format!(" | {} {} [ground share G {g0:.5}]", names[m], parts.join(" "));
+            }
+            eprintln!("{line}");
+        }
     }
     // ZLC_K8_WIN="a,b": per quantity the mean over the outputs in [a, b] µs, each set against G, the jackknife over the
     // groups of the window means (the truth batches' estimator, LIMIT_T_truth_steps.md second part).

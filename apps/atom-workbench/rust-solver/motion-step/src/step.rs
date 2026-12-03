@@ -363,8 +363,17 @@ impl Step {
         // l.3894–3907].
         #[allow(unused_mut)]
         let mut mid = node_at(model, &rh, &kh, tm, Making { lift: !stops.is_empty(), probes: if ctx.explicit { motion_model::Probing::FORCE } else { motion_model::Probing::NONE } }).map_err(StepError::Failed)?;
+        // CHECK8 research (default off): the reading's deterministic carry on G's own step.
+        if crate::check8::reading_on() && !ctx.explicit {
+            if let Err(e) = crate::check8::reading(&mid, model, ctx.trajectory, t0, tau, &state.psi, stops) {
+                crate::check8::READ_FAILS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if crate::check8::READ_FAILS.load(std::sync::atomic::Ordering::Relaxed) < 5 {
+                    eprintln!("CHECK8 reading failed: {e}");
+                }
+            }
+        }
         // CHECK8 research (default off): the order pair's dense rest slot on a G model's middle node.
-        if crate::check8::on() {
+        if crate::check8::on() && !crate::check8::reading_on() {
             if ctx.explicit {
                 crate::check8::clear();
             } else {
