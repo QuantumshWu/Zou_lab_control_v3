@@ -98,11 +98,19 @@ current_hw_device $device
 refresh_hw_device -update_hw_probes false $device
 
 # --- attach the configuration flash and program the .mcs into it ---
-set zlc_cfgmem_parts [get_cfgmem_parts $cfgmem_part_name]
-if {[llength $zlc_cfgmem_parts] != 1} {
-    error "Expected exactly one cfgmem part named '$cfgmem_part_name', found [llength $zlc_cfgmem_parts]: $zlc_cfgmem_parts"
+# Vivado's catalogue repeats one flash chip once per FPGA family it supports, so a single
+# name comes back many times (137 for s25fl128s in 2019.2). What must be unique is the
+# NAME: zero names = unknown chip, two or more = the setting matched different chips.
+set zlc_cfgmem_parts [get_cfgmem_parts -quiet $cfgmem_part_name]
+set zlc_cfgmem_names {}
+foreach zlc_p $zlc_cfgmem_parts { lappend zlc_cfgmem_names [get_property NAME $zlc_p] }
+set zlc_cfgmem_names [lsort -unique $zlc_cfgmem_names]
+if {[llength $zlc_cfgmem_names] != 1} {
+    error "ZLC_PS_CFGMEM_PART '$cfgmem_part_name' must name exactly one flash chip; Vivado knows [llength $zlc_cfgmem_names]: $zlc_cfgmem_names.\n\
+           Run 'get_cfgmem_parts' in Vivado and set ZLC_PS_CFGMEM_PART to your board's SPI flash."
 }
-if {[catch {create_hw_cfgmem -hw_device $device $zlc_cfgmem_parts} zlc_cfgmem_err]} {
+set zlc_cfgmem_part [lindex $zlc_cfgmem_parts 0]
+if {[catch {create_hw_cfgmem -hw_device $device $zlc_cfgmem_part} zlc_cfgmem_err]} {
     error "Could not attach cfgmem part '$cfgmem_part_name': $zlc_cfgmem_err.\n\
            Run 'get_cfgmem_parts' in Vivado and set ZLC_PS_CFGMEM_PART to your board's SPI flash."
 }
