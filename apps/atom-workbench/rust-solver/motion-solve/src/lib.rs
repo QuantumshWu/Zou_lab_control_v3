@@ -24,6 +24,7 @@ mod runs;
 mod scout;
 mod setup;
 mod tally;
+mod threads;
 #[cfg(test)]
 mod testkit;
 
@@ -45,10 +46,10 @@ use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::time::Instant;
 
 /// The solve of a request (spec §1): the pipeline of the module documentation at the run's seed `SEED`. The pipeline
-/// runs on a worker thread and its messages reach the caller's thread through a channel, which sends them (§6); a
-/// panic of the pipeline is raised again on the caller's thread. Refusals before any trajectory runs carry their
-/// reason (§5). Guarantee: bit-for-bit the same result for the same request, whatever the threads; partial results
-/// are never withheld. Work: the stages' counted work.
+/// runs on a worker thread in the solve's pool (`threads`, FINAL §2.11) and its messages reach the caller's thread
+/// through a channel, which sends them (§6); a panic of the pipeline is raised again on the caller's thread. Refusals
+/// before any trajectory runs carry their reason (§5). Guarantee: bit-for-bit the same result for the same request,
+/// whatever the threads; partial results are never withheld. Work: the stages' counted work.
 pub fn solve(request: &Request, send: &mut dyn FnMut(Message)) -> Result<Solution, String> {
     solve_seeded(request, SEED, send)
 }
@@ -57,7 +58,7 @@ pub fn solve(request: &Request, send: &mut dyn FnMut(Message)) -> Result<Solutio
 pub(crate) fn solve_seeded(request: &Request, seed: u64, send: &mut dyn FnMut(Message)) -> Result<Solution, String> {
     let (tx, rx) = channel();
     std::thread::scope(|scope| {
-        let worker = scope.spawn(move || pipeline(request, seed, Outbox::new(tx)));
+        let worker = scope.spawn(move || threads::pool().install(|| pipeline(request, seed, Outbox::new(tx))));
         let mut clock = Clock::new(nodes_made());
         loop {
             match rx.recv_timeout(clock.left()) {

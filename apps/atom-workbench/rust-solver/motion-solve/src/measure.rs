@@ -199,7 +199,7 @@ fn measure() {
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
     let line: serde_json::Value = serde_json::from_str(&text).unwrap();
     let request = Request::from_native(&line).unwrap_or_else(|e| panic!("refused: {e}"));
-    let threads = std::thread::available_parallelism().map_or(0, |n| n.get());
+    let threads = crate::threads::workers();
     let mut summary = Summary::default();
     summary.count("threads", threads);
     summary.count("outputs", request.times_us.len());
