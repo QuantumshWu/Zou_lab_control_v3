@@ -23,20 +23,17 @@ use crate::checkpoint::Progress;
 use crate::messages::{Outbox, Stage};
 use crate::product::{interim, Accounting};
 use crate::result::Assembly;
-use crate::observe::{group_of, observation_at, outputs_of, photon_k2, Schedule};
+use crate::observe::{photon_k2, Schedule};
 use crate::runs::{numbers_of_groups, Runner};
+use crate::tally::Tally;
 use crate::scout::{work_per_us, Ladder, Scouted, SCOUT_GROUPS};
 use motion_core::units::{CONFIDENCE, MOST_TRAJECTORIES, ORDER, POPULATION_TARGET, STEP_SHARE};
 use motion_core::units::rounding;
 use motion_core::{trace, Work};
 use motion_model::Model;
-use motion_stats::{
-    analysis_times, estimate, estimate_leaves, jackknife, richardson, sidak, student_t_quantile, unseen, AnalysisReading, Estimate,
-    Observation, Outputs, Quantity, Read, Verdict,
-};
+use motion_stats::{analysis_times, jackknife, richardson, sidak, student_t_quantile, unseen, AnalysisReading, Estimate, Outputs, Quantity, Read, Verdict};
 use motion_step::{Outcome, Trajectory};
 use rayon::prelude::*;
-use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::f64::consts::PI;
 
@@ -51,10 +48,8 @@ pub struct Settled {
     /// The analysis times (µs) and their looks' c (the loss and the shown rows).
     pub analysis: Vec<f64>,
     pub analysis_errors: Vec<Vec<(Quantity, f64)>>,
-    /// The run-level trajectories' observations at the analysis times, `[time][run]`.
-    pub analysis_observations: Vec<Vec<Observation>>,
-    /// The pilot's run-level trajectories and outcomes, kept in the result.
-    pub runs: Vec<(Trajectory, Outcome)>,
+    /// The run level's tally at the outputs and the analysis times (its trajectories kept in the result).
+    pub(crate) tally: Tally,
     /// The groups the pilot ran.
     pub groups: usize,
 }
@@ -143,7 +138,7 @@ pub(crate) fn step_verdict(reads: &[Read]) -> Verdict {
 
 /// The stage log's account of a level's runs by their fate -- held, lost, unresolved, failed -- with the median
 /// and the latest end time of each that ended early.
-fn fates(runs: &[&(Trajectory, Outcome)]) -> String {
+fn fates(runs: &[(Trajectory, Outcome)]) -> String {
     use motion_step::Fate;
     let (mut held, mut ends) = (0usize, [Vec::new(), Vec::new(), Vec::new()]);
     for (_, o) in runs {
@@ -255,31 +250,16 @@ struct Levels {
 /// products two by two (unbiased: no noise floor), its spread the jackknife of the same without each group; zero
 /// where within its own rounding. A read x of that relative to STEP_SHARE², ν the groups less one. `coarsest` the
 /// same trajectories at 4τ where run: a look whose three levels refute the order (`refuted`: the old engine's
-/// statistical test, on the looks the order bears on) is not within. Returns the read and the run level's observations at the analysis times (`[time][run]`).
-/// Work: the estimators'.
-pub(crate) fn pair<R: Borrow<(Trajectory, Outcome)> + Sync>(
-    hbar_over_mass: f64,
-    schedule: &Schedule,
-    candidates: &[f64],
-    fine: &[R],
-    coarse: &[R],
-    coarsest: Option<&[R]>,
-) -> (PairRead, Vec<Vec<Observation>>) {
-    let mut labels: Vec<usize> = fine.iter().map(|run| group_of(run.borrow().0.start.trajectory)).collect();
-    labels.sort_unstable();
-    labels.dedup();
-    let g = labels.len();
-    let observe = |runs: &[R], t: f64| -> Vec<Observation> {
-        runs.iter().map(|run| observation_at(run.borrow(), t)).map(|o| Observation { group: labels.binary_search(&o.group).expect("a run's group"), ..o }).collect()
-    };
-    let scales = Scales::of(photon_k2(fine), schedule.context.trap_frequencies, hbar_over_mass);
+/// statistical test, on the looks the order bears on) is not within. The levels read through their tallies (`Tally`,
+/// the same groups). Work: the estimators'.
+pub(crate) fn pair(hbar_over_mass: f64, schedule: &Schedule, candidates: &[f64], fine: &Tally, coarse: &Tally, coarsest: Option<&Tally>) -> PairRead {
+    let g = fine.groups();
+    let scales = Scales::of(photon_k2(&fine.runs), schedule.context.trap_frequencies, hbar_over_mass);
     let context = &schedule.context;
-    let fl = |_: usize, t: f64| estimate_leaves(t, &observe(fine, t), g, context);
-    let cl = |_: usize, t: f64| estimate_leaves(t, &observe(coarse, t), g, context);
-    let ccl = |_: usize, t: f64| estimate_leaves(t, &observe(coarsest.expect("held"), t), g, context);
-    let read = pair_core(schedule, candidates, g, &scales, &fl, &cl, coarsest.map(|_| &ccl as &(dyn Fn(usize, f64) -> (Outputs, Vec<Outputs>, Work) + Sync)));
-    let observed = read.times.iter().map(|&t| observe(fine, t)).collect();
-    (read, observed)
+    let fl = |_: usize, t: f64| fine.leaves(t, context);
+    let cl = |_: usize, t: f64| coarse.leaves(t, context);
+    let ccl = |_: usize, t: f64| coarsest.expect("held").leaves(t, context);
+    pair_core(schedule, candidates, g, &scales, &fl, &cl, coarsest.map(|_| &ccl as &(dyn Fn(usize, f64) -> (Outputs, Vec<Outputs>, Work) + Sync)))
 }
 
 /// `pair` with each level read through `leaves(candidate index, t)`.
@@ -498,15 +478,15 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
     let setup = runner.setup;
     let schedule = runner.schedule;
     let mut work = Work::default();
-    // Runs already made on this model: (τ bits, number) -> run. The scout's ran on G before the purchase, on the
-    // point fold, and are this model's own only where no tables were bought.
-    let mut made: HashMap<(u64, u64), (Trajectory, Outcome)> = HashMap::new();
+    // The scout's runs, reused where they are this model's own: they ran on G before the purchase, on the point fold,
+    // so only where no tables were bought. (τ bits, number) -> run.
+    let mut reusable: HashMap<(u64, u64), (Trajectory, Outcome)> = HashMap::new();
     if model.tables().is_none() {
         for run in &scouted.runs {
-            made.insert((scouted.tau.to_bits(), run.0.start.trajectory), run.clone());
+            reusable.insert((scouted.tau.to_bits(), run.0.start.trajectory), run.clone());
         }
         for (run, o) in scouted.runs.iter().zip(&scouted.companions) {
-            made.insert(((2.0 * scouted.tau).to_bits(), run.0.start.trajectory), (run.0.clone(), o.clone()));
+            reusable.insert(((2.0 * scouted.tau).to_bits(), run.0.start.trajectory), (run.0.clone(), o.clone()));
         }
     }
     let assembly = Assembly { method: "先导中".into(), ..Assembly::default() };
@@ -514,19 +494,29 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
     let mut progress = Progress::default();
     // Every level read at every candidate in its runs.
     let candidates = runner.candidates();
-    // A level's runs made where missing; the level read by reference into `made` below, never copied.
-    let mut level_runs = |tau: f64, groups: usize, work: &mut Work, made: &mut HashMap<(u64, u64), (Trajectory, Outcome)>, outbox: &mut Outbox| {
-        let numbers = numbers_of_groups(0, groups);
-        let missing: Vec<u64> = numbers.iter().copied().filter(|n| !made.contains_key(&(tau.to_bits(), *n))).collect();
-        if !missing.is_empty() {
-            let mut runs = Vec::new();
-            *work += runner.run_chunked(model, &missing, tau, &candidates, &mut runs, &mut |done| {
-                interim(runner, &accounting, &assembly, done, tau, &mut progress, outbox)
-            });
-            for run in runs {
-                made.insert((tau.to_bits(), run.0.start.trajectory), run);
+    // Each level's tally, by τ: its runs from the first group on, read as they end (`Tally::add`).
+    let mut levels: HashMap<u64, Tally> = HashMap::new();
+    let mut level_runs = |tau: f64, groups: usize, work: &mut Work, levels: &mut HashMap<u64, Tally>, outbox: &mut Outbox| {
+        let tally = levels.entry(tau.to_bits()).or_insert_with(|| Tally::of_schedule(schedule, &candidates, setup.initial()));
+        let numbers: Vec<u64> = numbers_of_groups(0, groups).into_iter().skip(tally.runs.len()).collect();
+        let (mut reused, mut missing) = (Vec::new(), Vec::new());
+        for n in numbers {
+            match reusable.remove(&(tau.to_bits(), n)) {
+                Some(run) => reused.push(run),
+                None => missing.push(n),
             }
         }
+        // Each chunk with the reused runs before its last, in the numbers' order.
+        let mut reused = reused.into_iter().peekable();
+        *work += runner.run_chunked(model, &missing, tau, &candidates, &mut |chunk| {
+            let last = chunk.last().map_or(u64::MAX, |r| r.0.start.trajectory);
+            let mut runs: Vec<(Trajectory, Outcome)> = std::iter::from_fn(|| reused.next_if(|r| r.0.start.trajectory < last)).collect();
+            runs.extend(chunk);
+            runs.sort_by_key(|r| r.0.start.trajectory);
+            tally.add(runs);
+            interim(runner, &accounting, &assembly, tally, tau, &mut progress, outbox)
+        });
+        tally.add(reused.collect());
     };
 
     let mut rung = first_rung(ladder, scouted.tau, &scouted.step_reads);
@@ -540,27 +530,27 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         outbox.stage(Stage::Pilot { rung, tau: ladder.rungs[rung] });
         let tau = ladder.rungs[rung];
         let clock = trace::on().then(std::time::Instant::now);
-        level_runs(tau, groups, &mut work, &mut made, outbox);
-        level_runs(2.0 * tau, groups, &mut work, &mut made, outbox);
+        level_runs(tau, groups, &mut work, &mut levels, outbox);
+        level_runs(2.0 * tau, groups, &mut work, &mut levels, outbox);
         let ran = clock.map(|c| c.elapsed().as_secs_f64());
-        let numbers = numbers_of_groups(0, groups);
-        let level = |tau: f64| -> Option<Vec<&(Trajectory, Outcome)>> { numbers.iter().map(|n| made.get(&(tau.to_bits(), *n))).collect() };
-        let (fine, coarse) = (level(tau).expect("the level's runs"), level(2.0 * tau).expect("the companion's runs"));
-        let coarsest = level(4.0 * tau);
+        let n = groups * motion_core::units::GROUP;
+        let (fine, coarse) = (&levels[&tau.to_bits()], &levels[&(2.0 * tau).to_bits()]);
+        // The third level where it holds the same trajectories (a level above read on as many groups).
+        let coarsest = levels.get(&(4.0 * tau).to_bits()).filter(|t| t.runs.len() == n);
         let read_from = clock.map(|c| c.elapsed().as_secs_f64());
-        let (read, observed) = pair(setup.hbar_over_mass, schedule, &candidates, &fine, &coarse, coarsest.as_deref());
+        let read = pair(setup.hbar_over_mass, schedule, &candidates, fine, coarse, coarsest);
         trace::line("pilot", || {
             let since = |x: Option<f64>| clock.map_or(0.0, |c| c.elapsed().as_secs_f64()) - x.unwrap_or(0.0);
-            let steps = |runs: &[&(Trajectory, Outcome)]| runs.iter().map(|(_, o)| o.steps).sum::<u64>();
+            let steps = |runs: &[(Trajectory, Outcome)]| runs.iter().map(|(_, o)| o.steps).sum::<u64>();
             format!(
                 "rung {rung} τ {tau} µs, {} pairs ({} groups), steps τ {} + 2τ {}{}: {:?}; {}; {}; {:.2} s (the runs {:.2} s, the read {:.2} s)",
-                fine.len(),
+                fine.runs.len(),
                 groups,
-                steps(&fine),
-                steps(&coarse),
+                steps(&fine.runs),
+                steps(&coarse.runs),
                 if coarsest.is_some() { ", 4τ held" } else { "" },
                 read.verdict(),
-                fates(&fine),
+                fates(&fine.runs),
                 worst_looks(&read),
                 clock.map_or(0.0, |c| c.elapsed().as_secs_f64()),
                 ran.unwrap_or(0.0),
@@ -568,22 +558,15 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
             )
         });
         work += read.work;
-        let per_us = work_per_us(&fine);
-        let n = fine.len();
-        let scales = Scales::of(photon_k2(&fine), schedule.context.trap_frequencies, setup.hbar_over_mass);
-        let (outputs, w) = outputs_of(&setup.initial(), schedule, &fine);
+        let per_us = work_per_us(&fine.runs);
+        let scales = Scales::of(photon_k2(&fine.runs), schedule.context.trap_frequencies, setup.hbar_over_mass);
+        let (outputs, w) = fine.outputs(schedule);
         work += w;
         let analysis = read.times.clone();
-        let analysis_outputs: Vec<Outputs> = analysis.iter().zip(&observed).map(|(&t, obs)| estimate(t, obs, groups, &schedule.context).0).collect();
-        // The run level's readings the result and the product read: the outputs' and the analysis times'.
-        let kept = |t: f64| schedule.times.contains(&t) || analysis.contains(&t);
-        let runs: Vec<(Trajectory, Outcome)> = fine
-            .iter()
-            .map(|&(t, o)| {
-                let readings = o.readings.iter().filter(|r| kept(r.t)).cloned().collect();
-                (t.clone(), Outcome { readings, fate: o.fate.clone(), walked: o.walked.clone(), ..*o })
-            })
-            .collect();
+        let analysis_outputs: Vec<Outputs> = analysis.iter().map(|&t| fine.estimate(t, &schedule.context).0).collect();
+        // The run level's tally the result and the product read: at the outputs and the analysis times.
+        let kept: Vec<f64> = schedule.times.iter().chain(&analysis).copied().collect();
+        let runs = fine.keeping(&kept);
         // What the way taken last said this read would be, against what it is (the prediction's reader).
         if let Some((way, said)) = expect.take() {
             trace::line("pilot", || {
@@ -618,7 +601,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
                 .iter()
                 .map(|o| analysis_quantities(o, &scales).into_iter().filter_map(|(q, _, target)| read.share_with(o.t, q, far).map(|c| (q, c * target))).collect())
                 .collect();
-            let held = Settled { tau, rung, step_errors, analysis: Vec::new(), analysis_errors, analysis_observations: Vec::new(), runs: Vec::new(), groups };
+            let held = Settled { tau, rung, step_errors, analysis: Vec::new(), analysis_errors, tally: Tally::default(), groups };
             let accounting = Accounting { model, errors: Some(errors), settled: Some(&held) };
             crate::product::ledger(schedule, &accounting, &runs, &outputs, &analysis_outputs, setup.hbar_over_mass).0
         };
@@ -656,7 +639,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
             .collect();
         let ahead = decide::ahead(&read, &above);
         let w_t = per_us * schedule.end;
-        let w_2t = work_per_us(&coarse) * schedule.end;
+        let w_2t = work_per_us(&coarse.runs) * schedule.end;
         let w_h = if w_2t > 0.0 { w_t * w_t / w_2t } else { 2.0 * w_t };
         let next = ladder.below(rung);
         let doubled = (2 * groups * motion_core::units::GROUP) as u64 <= MOST_TRAJECTORIES;
@@ -708,7 +691,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
                 .map(|o| analysis_quantities(o, &scales).into_iter().filter_map(|(q, _, target)| read.share_at(o.t, q).map(|c| (q, c * target))).collect())
                 .collect();
             counted.push((here, c, point.get().unwrap_or(0), rung, n));
-            settled.push((here, Settled { tau, rung, step_errors, analysis, analysis_errors, analysis_observations: observed, runs, groups }));
+            settled.push((here, Settled { tau, rung, step_errors, analysis, analysis_errors, tally: runs, groups }));
         }
         match priced.way {
             Some(decide::Way::Double) => {

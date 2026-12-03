@@ -26,13 +26,13 @@ fn schedule_windows_and_end() {
 fn observations_count_held_lost_and_uncounted() {
     let s = Schedule::new(&[0.0, 1.0, 2.0], &trap([1.0; 3]), 1e-3);
     let initial = vec![0.25; 4];
-    let held = (trajectory(9, s.end), outcome(Fate::Lost { t: 1.5 }, vec![reading(1.0, true, vec![1.0], [0.0; 3])], 0.0, 0, 0.0));
-    let o = observation(&initial, &s, &held, 1);
+    let held = (trajectory(9, s.end), outcome(Fate::Lost { t: 1.5 }, vec![reading(1.0, vec![1.0], [0.0; 3])], 0.0, 0, 0.0));
+    let o = observation_at(&held, 1.0);
     assert_eq!((o.status, o.group), (Status::Held, 1));
-    assert_eq!(observation(&initial, &s, &held, 2).status, Status::Lost);
+    assert_eq!(observation_at(&held, 2.0).status, Status::Lost, "nothing read after the loss: lost there");
     let failed = (trajectory(0, s.end), outcome(Fate::Failed { t: 0.5, reason: "x".into() }, vec![], 0.0, 0, 0.0));
-    assert_eq!(observation(&initial, &s, &failed, 1).status, Status::Uncounted);
-    let start = observation(&initial, &s, &failed, 0);
+    assert_eq!(observation_at(&failed, 1.0).status, Status::Uncounted);
+    let start = at_start(&initial, &failed.0, 0);
     assert_eq!(start.status, Status::Held);
     assert_eq!(start.rows, initial);
     let w = start.windows[2].as_ref().unwrap();
@@ -49,7 +49,6 @@ fn photon_k2_and_time_run() {
     assert_eq!(photon_k2(&runs[..0]), None);
     assert_eq!(time_run(&runs[0].0, &runs[0].1), 10.0);
     assert_eq!(time_run(&runs[1].0, &runs[1].1), 4.0);
-    assert_eq!(groups_of(&runs), 1);
 }
 
 #[test]
@@ -69,27 +68,4 @@ fn analysis_windows_are_centred_and_cut_at_both_ends() {
     let (stops, reads) = s.with_points(&[5.0, 10.0]);
     assert_eq!(stops, vec![5.0, 10.0]);
     assert_eq!(reads.windows.len(), s.reads.windows.len() + 3);
-}
-
-/// The outputs of runs whose groups do not start at 0 (the pilot's doubled groups, read at a checkpoint before the
-/// earlier ones are joined): the estimators take them as groups 0..g, the same outputs as the same runs numbered from 0
-/// (judgement AUDIT2_FINAL E6: the count of groups against their numbers).
-#[test]
-fn outputs_of_runs_of_later_groups_are_those_of_the_same_runs_numbered_from_0() {
-    let s = Schedule::new(&[0.0, 1.0], &trap([1.0; 3]), 1e-3);
-    let initial = vec![0.25; 4];
-    let runs = |first: u64| -> Vec<(Trajectory, Outcome)> {
-        (0..4)
-            .map(|i| {
-                let held = i % 3 != 0;
-                let fate = if held { Fate::Held } else { Fate::Lost { t: 0.5 } };
-                let readings = if held { vec![reading(1.0, true, vec![0.1 * i as f64, 0.9], [0.1 * i as f64, 0.2, 0.3])] } else { vec![] };
-                (trajectory(first + 4 * i, s.end), outcome(fate, readings, 0.0, 0, 0.0))
-            })
-            .collect()
-    };
-    let (late, _) = outputs_of(&initial, &s, &runs(8 * 11));
-    let (early, _) = outputs_of(&initial, &s, &runs(0));
-    assert_eq!(late, early);
-    assert!(late[1].loss.se.is_some());
 }

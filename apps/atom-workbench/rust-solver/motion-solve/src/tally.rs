@@ -1,0 +1,189 @@
+//! The one reading path (FINAL_8state_pipeline §2.5; spec `15_stats.md` §2): a level's trajectories reduced at its
+//! reading times as they finish, their readings let go. The scout, the pilot, the product and the result read a level
+//! through its tally alone.
+//!
+//! - **Per reading time**: every group's sums (`motion_stats::GroupSums`, the estimators' one input), the held
+//!   readings' ∫x dt summed with their count (X̄(t), `13_node.md` §4) and the lift's tail summed over the counted
+//!   trajectories (`Strict::lifted`). t = 0 reads the trajectory's start (`observe::observation`).
+//! - **Per listed output** (`result::listed`): the held atoms' (r, κ), for the distributions alone.
+//! - **The runs** stay, their readings emptied: the fate, the steps, the jumps, the photons, ∫x dt and the work.
+//! - **Order**: a level's runs are added in their numbers' order, so every sum is the same bit for bit whatever the
+//!   threads and however the runs were chunked. The groups are numbered from 0 without a gap (trajectory number /
+//!   `GROUP`): every level runs whole groups from the first.
+
+use crate::observe::{group_of, observation_at, reading_at, Schedule};
+use motion_core::{Vec3, Work};
+use motion_stats::{GroupSums, Observation, Outputs};
+use motion_step::{Fate, Outcome, Trajectory};
+use rayon::prelude::*;
+
+/// A level's readings reduced (module documentation).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Tally {
+    /// The reading times (µs), ascending, t = 0 among them where read.
+    times: Vec<f64>,
+    /// Per reading time every group's sums.
+    sums: Vec<GroupSums>,
+    /// Per reading time Σ of the held readings' ∫x dt (x_pop, x_T) and their count.
+    deviation: Vec<((f64, f64), usize)>,
+    /// Per reading time Σ of the held readings' lift tails and the counted trajectories.
+    lifted: Vec<(f64, usize)>,
+    /// The listed outputs' times and per listed time the held atoms' (r, κ).
+    listed: Vec<f64>,
+    samples: Vec<Vec<(Vec3, Vec3)>>,
+    /// The request's diagonal (the rows at t = 0).
+    initial: Vec<f64>,
+    /// The runs in their numbers' order, their readings let go.
+    pub runs: Vec<(Trajectory, Outcome)>,
+}
+
+impl Tally {
+    /// An empty tally read at `times` (ascending), the distributions' samples kept at `listed` (among the times).
+    pub fn new(times: Vec<f64>, listed: Vec<f64>, initial: Vec<f64>) -> Tally {
+        let n = times.len();
+        let samples = vec![Vec::new(); listed.len()];
+        Tally { times, sums: vec![GroupSums::default(); n], deviation: vec![((0.0, 0.0), 0); n], lifted: vec![(0.0, 0); n], listed, samples, initial, runs: Vec::new() }
+    }
+
+    /// The tally of the schedule's outputs and the analysis times `points` (ascending, after t = 0), the
+    /// distributions' samples at the listed outputs.
+    pub fn of_schedule(schedule: &Schedule, points: &[f64], initial: Vec<f64>) -> Tally {
+        let mut times: Vec<f64> = schedule.times.iter().chain(points).copied().collect();
+        times.sort_by(f64::total_cmp);
+        times.dedup();
+        let listed = crate::result::listed(schedule.times.len()).into_iter().map(|k| schedule.times[k]).collect();
+        Tally::new(times, listed, initial)
+    }
+
+    /// The same runs read at fewer times (`keep` among this tally's): their sums as they stand.
+    pub fn keeping(&self, keep: &[f64]) -> Tally {
+        let index: Vec<usize> = self.times.iter().enumerate().filter(|(_, t)| keep.contains(t)).map(|(i, _)| i).collect();
+        Tally {
+            times: index.iter().map(|&i| self.times[i]).collect(),
+            sums: index.iter().map(|&i| self.sums[i].clone()).collect(),
+            deviation: index.iter().map(|&i| self.deviation[i]).collect(),
+            lifted: index.iter().map(|&i| self.lifted[i]).collect(),
+            listed: self.listed.clone(),
+            samples: self.samples.clone(),
+            initial: self.initial.clone(),
+            runs: self.runs.clone(),
+        }
+    }
+
+    /// Runs added in their numbers' order, each read at every reading time and its readings let go. Precondition: the
+    /// numbers past the last added; each run read at the tally's times after t = 0. Work: none counted (the
+    /// estimators' sums count theirs).
+    pub fn add(&mut self, runs: Vec<(Trajectory, Outcome)>) {
+        if runs.is_empty() {
+            return;
+        }
+        // Per time, the runs' observations in order (each time by itself on the pool).
+        let initial = &self.initial;
+        let per_time: Vec<Vec<Observation>> = self
+            .times
+            .par_iter()
+            .map(|&t| runs.iter().map(|run| if t == 0.0 { at_start(initial, &run.0) } else { observation_at(run, t) }).collect())
+            .collect();
+        for (k, observations) in per_time.into_iter().enumerate() {
+            for o in &observations {
+                self.sums[k].add(o);
+            }
+            let t = self.times[k];
+            for run in &runs {
+                let outcome = &run.1;
+                match reading_at(outcome, t) {
+                    Some(r) => {
+                        let d = &mut self.deviation[k];
+                        d.0 = (d.0 .0 + r.deviation.0, d.0 .1 + r.deviation.1);
+                        d.1 += 1;
+                        let l = &mut self.lifted[k];
+                        l.0 += r.lifted;
+                        l.1 += 1;
+                    }
+                    None => self.lifted[k].1 += matches!(outcome.fate, Fate::Lost { t: lost } if lost <= t) as usize,
+                }
+            }
+        }
+        for (i, &t) in self.listed.iter().enumerate() {
+            for (trajectory, outcome) in &runs {
+                let held = if t == 0.0 { Some((trajectory.start.r, trajectory.start.kappa)) } else { reading_at(outcome, t).map(|r| (r.r, r.kappa)) };
+                self.samples[i].extend(held);
+            }
+        }
+        for (trajectory, mut outcome) in runs {
+            debug_assert!(self.runs.last().is_none_or(|l| l.0.start.trajectory < trajectory.start.trajectory), "the runs in their numbers' order");
+            outcome.readings = Vec::new();
+            self.runs.push((trajectory, outcome));
+        }
+    }
+
+    /// The groups read: the last run's group plus one (the groups from 0 without a gap).
+    pub fn groups(&self) -> usize {
+        self.runs.last().map_or(0, |(t, _)| group_of(t.start.trajectory) + 1)
+    }
+
+    /// The index of a reading time.
+    fn at(&self, t: f64) -> usize {
+        self.times.binary_search_by(|x| x.total_cmp(&t)).unwrap_or_else(|_| panic!("{t} µs is a reading time of the tally"))
+    }
+
+    /// Every output at the reading time t (`motion_stats::GroupSums::estimate`). Work: the estimator's.
+    pub fn estimate(&self, t: f64, context: &motion_stats::Context) -> (Outputs, Work) {
+        self.sums[self.at(t)].estimate(t, self.groups(), context)
+    }
+
+    /// `estimate` with each group left out (`GroupSums::estimate_leaves`).
+    pub fn leaves(&self, t: f64, context: &motion_stats::Context) -> (Outputs, Vec<Outputs>, Work) {
+        self.sums[self.at(t)].estimate_leaves(t, self.groups(), context)
+    }
+
+    /// Every output time's outputs, in the schedule's order (each time by itself on the pool, their work summed in
+    /// order). Work: the estimators'.
+    pub fn outputs(&self, schedule: &Schedule) -> (Vec<Outputs>, Work) {
+        let per: Vec<(Outputs, Work)> = schedule.times.par_iter().map(|&t| self.estimate(t, &schedule.context)).collect();
+        let mut work = Work::default();
+        let mut all = Vec::with_capacity(per.len());
+        for (o, w) in per {
+            work += w;
+            all.push(o);
+        }
+        (all, work)
+    }
+
+    /// X̄(t) (`13_node.md` §4; the old engine's `deviation_at`): the mean ∫x dt to t over the atoms held at t; zero
+    /// where none is.
+    pub fn held_deviation(&self, t: f64) -> (f64, f64) {
+        let ((sum_pop, sum_t), held) = self.deviation[self.at(t)];
+        if held == 0 {
+            (0.0, 0.0)
+        } else {
+            (sum_pop / held as f64, sum_t / held as f64)
+        }
+    }
+
+    /// The lift's tail on the shown rows at t (`Strict::lifted`): the held readings' `Reading::lifted` summed over the
+    /// counted trajectories -- those read at t, and those lost before it --, as the rows' estimator sums and counts
+    /// them; zero where none is counted.
+    pub fn held_lift(&self, t: f64) -> f64 {
+        let (sum, counted) = self.lifted[self.at(t)];
+        if counted == 0 {
+            0.0
+        } else {
+            sum / counted as f64
+        }
+    }
+
+    /// The held atoms' (r, κ) at a listed output time, in the runs' order.
+    pub fn samples(&self, t: f64) -> &[(Vec3, Vec3)] {
+        let i = self.listed.iter().position(|&x| x == t).unwrap_or_else(|| panic!("{t} µs is a listed output"));
+        &self.samples[i]
+    }
+}
+
+/// t = 0: the request's diagonal and the instant window of the start's κ (`observe::at_start`).
+fn at_start(initial: &[f64], trajectory: &Trajectory) -> Observation {
+    crate::observe::at_start(initial, trajectory, group_of(trajectory.start.trajectory))
+}
+
+#[cfg(test)]
+mod tests;

@@ -15,6 +15,6 @@ pub use decide::{order_check, richardson, Order, Read, Verdict};
 pub use ensemble::{draw_group, Component, Envelope, EnvelopeBeam, Start, Well};
 pub use estimate::{
     chi_square_quantile, estimate, estimate_leaves, jackknife, normal_tail, shape_degree, sidak, student_t_quantile, u_statistic, unseen, AxisWindow, Context,
-    Distributions, Estimate, Observation, Outputs, Spread, Status,
+    Distributions, Estimate, GroupSums, Observation, Outputs, Spread, Status,
 };
 pub use ledger::{Account, Item, Ledger, Look, Quantity, Total, Totals};

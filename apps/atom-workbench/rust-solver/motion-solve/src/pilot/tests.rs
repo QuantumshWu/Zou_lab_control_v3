@@ -1,6 +1,6 @@
 use super::*;
 use crate::looks::need_of;
-use crate::testkit::{outcome, reading, trajectory};
+use crate::testkit::{outcome, reading, tally, trajectory};
 use motion_atom::Trap;
 use motion_step::Fate;
 
@@ -18,7 +18,7 @@ fn runs(row0: f64, end: f64) -> Vec<(Trajectory, Outcome)> {
             rows[0] = row0;
             rows[1] = 1.0 - row0;
             let kappa = [0.1 * (n / 2) as f64, 0.2, 0.3];
-            let readings = [0.5, 1.0].iter().map(|&t| reading(t, true, rows.clone(), kappa)).collect();
+            let readings = [0.5, 1.0].iter().map(|&t| reading(t, rows.clone(), kappa)).collect();
             (trajectory(4 * n, end), outcome(Fate::Held, readings, 10.0, 0, 0.0))
         })
         .collect()
@@ -31,9 +31,9 @@ fn runs(row0: f64, end: f64) -> Vec<(Trajectory, Outcome)> {
 fn pair_reads_the_mean_square_of_the_level_error_on_its_windows() {
     let s = schedule();
     let candidates = [0.5, 1.0];
-    let (same, observed) = pair(1e-3, &s, &candidates, &runs(0.5, s.end), &runs(0.5, s.end), None);
+    let level = |row0: f64| tally(runs(row0, s.end), &candidates);
+    let same = pair(1e-3, &s, &candidates, &level(0.5), &level(0.5), None);
     assert_eq!(same.times, vec![0.5, 1.0]);
-    assert_eq!(observed.len(), 2);
     assert!(!same.reads.is_empty());
     for (l, r) in same.looks.iter().zip(&same.reads) {
         assert_eq!(l.window, [0.5, 1.0]);
@@ -41,7 +41,7 @@ fn pair_reads_the_mean_square_of_the_level_error_on_its_windows() {
     }
     assert_eq!(same.verdict(), Verdict::Within);
     for (delta, verdict) in [(0.03, Verdict::Within), (0.3, Verdict::Beyond)] {
-        let (read, _) = pair(1e-3, &s, &candidates, &runs(0.5 + delta, s.end), &runs(0.5, s.end), None);
+        let read = pair(1e-3, &s, &candidates, &level(0.5 + delta), &level(0.5), None);
         let i = read.looks.iter().position(|l| l.quantity == Quantity::Row(0)).unwrap();
         let expected = (delta / 3.0 / POPULATION_TARGET).powi(2) / (STEP_SHARE * STEP_SHARE);
         assert!((read.reads[i].x - expected).abs() < 1e-9 * expected, "{} vs {expected}", read.reads[i].x);
@@ -59,12 +59,13 @@ fn pair_reads_the_mean_square_of_the_level_error_on_its_windows() {
 fn the_third_level_refutes_only_where_the_order_bears() {
     let s = schedule();
     let candidates = [0.5, 1.0];
-    let (fine, coarse) = (runs(0.501, s.end), runs(0.5, s.end));
-    let (small, _) = pair(1e-3, &s, &candidates, &fine, &coarse, Some(&runs(0.501, s.end)));
+    let level = |row0: f64| tally(runs(row0, s.end), &candidates);
+    let (fine, coarse) = (level(0.501), level(0.5));
+    let small = pair(1e-3, &s, &candidates, &fine, &coarse, Some(&level(0.501)));
     assert!(small.not_asymptotic.iter().all(|&b| !b));
     assert_eq!(small.verdict(), Verdict::Within);
-    let (fine, third) = (runs(0.53, s.end), runs(0.7, s.end));
-    let (large, _) = pair(1e-3, &s, &candidates, &fine, &coarse, Some(&third));
+    let (fine, third) = (level(0.53), level(0.7));
+    let large = pair(1e-3, &s, &candidates, &fine, &coarse, Some(&third));
     let i = large.looks.iter().position(|l| l.quantity == Quantity::Row(0)).unwrap();
     assert!(large.not_asymptotic[i]);
     assert_eq!(large.verdict(), Verdict::Unclear);

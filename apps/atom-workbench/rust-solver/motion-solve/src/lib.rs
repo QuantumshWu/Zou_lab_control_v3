@@ -5,7 +5,8 @@
 //! The pipeline (FINAL §2): validation, the scene and the atom (`setup.rs`); G, the 8 ground states with every excited
 //! state folded at second order (`motion_model::Model::build`); the reported trap and the run's schedule
 //! (`observe.rs`); the ladder and the scout (`scout.rs`); the tables bought on the scout's walked nodes
-//! (`Model::buy`); the pilot (`pilot.rs`); the product (`product.rs`); the result (`result.rs`).
+//! (`Model::buy`); the pilot (`pilot.rs`); the product (`product.rs`); the result (`result.rs`). Every stage reads its
+//! trajectories through one reading path (`tally.rs`, FINAL §2.5).
 //!
 //! The public surface is what is re-exported here (`03_engineering.md` §1).
 
@@ -19,6 +20,7 @@ mod result;
 mod runs;
 mod scout;
 mod setup;
+mod tally;
 #[cfg(test)]
 mod testkit;
 
@@ -148,14 +150,14 @@ fn pipeline(request: &Request, seed: u64, mut outbox: Outbox) -> Result<Solution
 
     let t3 = Instant::now();
     let (run, w) = product::product(&runner, &model, &settled, &errors, &assembly, &mut outbox)?;
-    refuse_if_all_failed(&run.runs, &schedule)?;
-    if let Some(event) = failures(&run.runs) {
+    refuse_if_all_failed(&run.tally.runs, &schedule)?;
+    if let Some(event) = failures(&run.tally.runs) {
         assembly.record.events.push(event);
     }
     assembly.record.stage_times_ms.push(("正式运行".into(), ms(t3)));
     assembly.record.stage_work.push(("正式运行".into(), w.0));
     assembly.notes = notes(&assembly.record);
-    let mut solution = assemble(&setup, &schedule, &assembly, &run.runs, &run.outputs, &run.ledger, settled.tau);
+    let mut solution = assemble(&setup, &schedule, &assembly, &run.tally, &run.outputs, &run.ledger, settled.tau);
     solution.method = format!("{}；{} 条轨迹", solution.method, solution.trajectories);
     Ok(solution)
 }

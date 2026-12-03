@@ -10,9 +10,11 @@
 //!   §2.1): the trajectory keeps running sums from t = 0 (`windows.rs`), and a window of the window table (`Reads`) is
 //!   the difference of the sums between its two ends -- one pass for every window, however many the table holds.
 //! - **The loss** is a first passage: at every step's end and after every jump, by `Scene::loss_energy`. Lost, that
-//!   moment is the last state; the readings after it are not held. A window the loss falls in keeps the part the atom
-//!   was held in (its upper end cut at the loss, `one` its actual length); a window after the loss is empty
-//!   (`one` = 0). Unresolved and failed trajectories, which are not counted, leave their open windows none.
+//!   moment is the last state, and nothing is read after it (FINAL_8state_pipeline §2.5): the fate `Lost { t }` says
+//!   it (the readers count the trajectory lost at every later time). A window of a reading before the loss that the
+//!   loss falls in keeps the part the atom was held in (its upper end cut at the loss, `one` its actual length).
+//!   Unresolved and failed trajectories, which are not counted, leave their open windows none.
+//! - **Each window to its reading** by its time (a binary search on the readings' times), not by comparing pairs.
 
 use crate::brownian::{split, Brownian};
 use crate::step::{Context, Path, Step, StepError, Stepped};
@@ -60,27 +62,25 @@ pub struct Reads {
     pub windows: Vec<Window>,
 }
 
-/// One reading (spec §9).
+/// One reading (spec §9): made only while the atom is held.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Reading {
     /// The reading time (µs).
     pub t: f64,
-    /// Whether the atom is held there (false once lost).
-    pub held: bool,
-    /// ρ_s/tr ρ lifted to the 32 shown rows (the last held state's once lost).
+    /// ρ_s/tr ρ lifted to the 32 shown rows.
     pub rows: Vec<f64>,
     /// Position (µm) and wave number (1/µm), the step's path's value there.
     pub r: Vec3,
     pub kappa: Vec3,
     /// The trajectory's ∫x dt (x_pop, x_T) to the reading (µs, `13_node.md` §4): through the step the reading lies in
-    /// (the last held step's once lost) -- the ledger's X̄(t).
+    /// -- the ledger's X̄(t).
     pub deviation: (f64, f64),
     /// The bound the lift's tail puts on each shown row here (absolute; `Ctx::rows`, `Node::lift_tail`): the ledger's
-    /// strict part of the rows (`motion-solve` looks.rs `Strict::lifted`). Zero once lost (the rows are then not counted).
+    /// strict part of the rows (`motion-solve` looks.rs `Strict::lifted`).
     pub lifted: f64,
     /// Per lab axis the values of this reading's window (`Reads`), summed over the window's own span; filled when the
-    /// trajectory passes the upper end, so a window may reach past `t`. Lost within or before the window: the part the
-    /// atom was held in (upper cut at the loss, `one` its length; empty, `one` = 0, when lost before it). None where
+    /// trajectory passes the upper end, so a window may reach past `t`. Lost within the window: the part the atom was
+    /// held in (upper cut at the loss, `one` its length). None where
     /// the table gives this reading no window on the axis, or the trajectory ended unresolved or failed before the
     /// window's upper end (not counted).
     pub windows: [Option<AxisWindow>; 3],
@@ -182,8 +182,6 @@ struct Run<'m> {
     work: f64,
     photons: (u64, f64),
     steps: u64,
-    /// The last shown rows (for the readings after a loss).
-    rows: Vec<f64>,
     /// The constant step (µs).
     tau: f64,
     /// The index of the next stop to read.
@@ -208,8 +206,7 @@ impl<'m> Run<'m> {
                 }
             }
             self.work += w.0 + 600.0;
-            self.rows = seen.rows.clone();
-            self.readings.push(Reading { t: *t, held: true, rows: seen.rows.clone(), r, kappa, deviation: self.deviation, lifted: seen.lifted, windows: [None, None, None] });
+            self.readings.push(Reading { t: *t, rows: seen.rows.clone(), r, kappa, deviation: self.deviation, lifted: seen.lifted, windows: [None, None, None] });
         }
     }
 
@@ -289,7 +286,7 @@ impl Trajectory {
             psi[p] = C64::ONE;
         }
         let state = State { t: 0.0, r: self.start.r, kappa: self.start.kappa, psi, jumps: 0, log_norm: 0.0 };
-        Run { ctx, state, brownian, windows: Windows::new(reads), readings: Vec::new(), deviation: (0.0, 0.0), walked: Walked::default(), work: 0.0, photons: (0, 0.0), steps: 0, rows: Vec::new(), tau, next_stop: 0 }
+        Run { ctx, state, brownian, windows: Windows::new(reads), readings: Vec::new(), deviation: (0.0, 0.0), walked: Walked::default(), work: 0.0, photons: (0, 0.0), steps: 0, tau, next_stop: 0 }
     }
 
     /// The run to the end at the constant step τ, reading at `stops` (spec §9). Precondition: τ inside the stability
@@ -306,19 +303,13 @@ impl Trajectory {
                 break;
             }
         }
-        // The readings after the end: not held once lost; none for unresolved or failed trajectories.
-        if let Fate::Lost { .. } = fate {
-            for &s in &stops[run.next_stop.min(stops.len())..] {
-                run.readings.push(Reading { t: s, held: false, rows: run.rows.clone(), r: run.state.r, kappa: run.state.kappa, deviation: run.deviation, lifted: 0.0, windows: [None, None, None] });
-            }
-        }
+        // No reading after the end: the fate says where the trajectory ended (FINAL §2.5).
         let held_or_lost = matches!(fate, Fate::Held | Fate::Lost { .. });
         let values = std::mem::replace(&mut run.windows, Windows::new(&Reads::default())).close(reads, held_or_lost);
-        for reading in &mut run.readings {
-            for (window, value) in reads.windows.iter().zip(&values) {
-                if window.at == reading.t {
-                    reading.windows[window.axis] = value.clone();
-                }
+        // Each window to its reading by its time (the readings ascending in t).
+        for (window, value) in reads.windows.iter().zip(values) {
+            if let Ok(i) = run.readings.binary_search_by(|r| r.t.total_cmp(&window.at)) {
+                run.readings[i].windows[window.axis] = value;
             }
         }
         Outcome {

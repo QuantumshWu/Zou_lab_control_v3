@@ -104,24 +104,16 @@ impl<'a> Runner<'a> {
         (runs, work)
     }
 
-    /// `run` in chunks of whole groups, `between` called after each chunk with every run so far (for the interim
-    /// results, `18_solve.md` §6). The chunks change nothing of the result. Work: `run`'s.
-    pub fn run_chunked(
-        &self,
-        model: &Model,
-        numbers: &[u64],
-        tau: f64,
-        points: &[f64],
-        done: &mut Vec<(Trajectory, Outcome)>,
-        between: &mut dyn FnMut(&[(Trajectory, Outcome)]),
-    ) -> Work {
+    /// `run` in chunks of a group per thread, each chunk's runs handed to `fold` in their numbers' order as it ends
+    /// (the caller reduces them, `Tally::add`, and may send an interim result, `18_solve.md` §6): a chunk's readings
+    /// are let go before the next runs. The chunks change nothing of the result. Work: `run`'s.
+    pub fn run_chunked(&self, model: &Model, numbers: &[u64], tau: f64, points: &[f64], fold: &mut dyn FnMut(Vec<(Trajectory, Outcome)>)) -> Work {
         let chunk = GROUP * rayon::current_num_threads().max(1);
         let mut work = Work::default();
         for part in numbers.chunks(chunk) {
             let (runs, w) = self.run(model, part, tau, points);
             work += w;
-            done.extend(runs);
-            between(done);
+            fold(runs);
         }
         work
     }

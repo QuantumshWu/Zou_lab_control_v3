@@ -15,13 +15,10 @@
 //! - **Counting** (`15_stats.md` §2.3): a trajectory counts at an output where it has a result there, held or lost; a
 //!   lost one before the output is lost there; unresolved and failed ones are uncounted after they ended.
 
-use rayon::prelude::*;
 use std::borrow::Borrow;
-use crate::setup::Setup;
 use motion_atom::Trap;
 use motion_core::units::GROUP;
-use motion_core::Work;
-use motion_stats::{estimate, shape_degree, AxisWindow, Context, Observation, Outputs, Status};
+use motion_stats::{shape_degree, AxisWindow, Context, Observation, Status};
 use motion_step::{Fate, Outcome, Reads, Reading, Trajectory, Window};
 use std::f64::consts::PI;
 
@@ -106,21 +103,9 @@ impl Schedule {
     }
 }
 
-/// The group of a trajectory number./// The group of a trajectory number.
+/// The group of a trajectory number.
 pub(crate) fn group_of(trajectory: u64) -> usize {
     (trajectory / GROUP as u64) as usize
-}
-
-/// The observation of one trajectory at the output k (spec intro, # Counting).
-/// `initial` the request's diagonal (32), the rows at t = 0.
-pub(crate) fn observation(initial: &[f64], schedule: &Schedule, run: &(Trajectory, Outcome), k: usize) -> Observation {
-    let (trajectory, _) = run;
-    let group = group_of(trajectory.start.trajectory);
-    let t = schedule.times[k];
-    if t == 0.0 {
-        return at_start(initial, trajectory, group);
-    }
-    observation_at(run, t)
 }
 
 /// The observation of a run at a reading time t > 0 it was run with (spec intro, # Counting).
@@ -139,10 +124,9 @@ pub(crate) fn observation_at(run: &(Trajectory, Outcome), t: f64) -> Observation
     }
 }
 
-/// The observation of a reading (replayed ones too).
+/// The observation of a reading: a reading is made only while the atom is held.
 pub(crate) fn from_reading(r: &Reading, group: usize) -> Observation {
-    let status = if r.held { Status::Held } else { Status::Lost };
-    Observation { group, status, rows: r.rows.clone(), r: r.r, kappa: r.kappa, windows: r.windows.clone() }
+    Observation { group, status: Status::Held, rows: r.rows.clone(), r: r.r, kappa: r.kappa, windows: r.windows.clone() }
 }
 
 /// The reading of an outcome at the time t, where the trajectory reached it.
@@ -151,51 +135,11 @@ pub(crate) fn reading_at(outcome: &Outcome, t: f64) -> Option<&Reading> {
 }
 
 /// t = 0: the request's diagonal and the instant window of the initial κ (spec intro).
-fn at_start(initial: &[f64], trajectory: &Trajectory, group: usize) -> Observation {
+pub(crate) fn at_start(initial: &[f64], trajectory: &Trajectory, group: usize) -> Observation {
     let rows = initial.to_vec();
     let kappa = trajectory.start.kappa;
     let instant = |k: f64| Some(AxisWindow { lower: 0.0, origin: 0.0, scale: 1.0, one: 1.0, kappa: k, kappa2: k * k, moments: vec![k] });
     Observation { group, status: Status::Held, rows, r: trajectory.start.r, kappa, windows: [instant(kappa[0]), instant(kappa[1]), instant(kappa[2])] }
-}
-
-/// The groups the runs read: the distinct groups of their trajectories.
-pub(crate) fn groups_of(runs: &[(Trajectory, Outcome)]) -> usize {
-    let mut groups: Vec<usize> = runs.iter().map(|(t, _)| group_of(t.start.trajectory)).collect();
-    groups.sort_unstable();
-    groups.dedup();
-    groups.len()
-}
-
-/// Every output from the runs (spec intro): one `motion_stats::estimate` per output time. Work: the estimators'.
-pub(crate) fn outputs(setup: &Setup, schedule: &Schedule, runs: &[(Trajectory, Outcome)]) -> (Vec<Outputs>, Work) {
-    outputs_of(&setup.initial(), schedule, runs)
-}
-
-/// `outputs` on the request's diagonal `initial`. The runs' groups are numbered 0..g in their order for the
-/// estimators -- whatever groups they are (a batch of new groups, a checkpoint's runs so far): `estimate` takes the
-/// groups 0..g. Work: the estimators'.
-pub(crate) fn outputs_of<R: Borrow<(Trajectory, Outcome)> + Sync>(initial: &[f64], schedule: &Schedule, runs: &[R]) -> (Vec<Outputs>, Work) {
-    let mut labels: Vec<usize> = runs.iter().map(|run| group_of(run.borrow().0.start.trajectory)).collect();
-    labels.sort_unstable();
-    labels.dedup();
-    let rank = |o: Observation| Observation { group: labels.binary_search(&o.group).expect("a run's group"), ..o };
-    // Each output time by itself on the pool, gathered in the times' order and its work summed in it.
-    let per: Vec<(Outputs, Work)> = schedule
-        .times
-        .par_iter()
-        .enumerate()
-        .map(|(k, &t)| {
-            let observations: Vec<Observation> = runs.iter().map(|run| rank(observation(initial, schedule, run.borrow(), k))).collect();
-            estimate(t, &observations, labels.len(), &schedule.context)
-        })
-        .collect();
-    let mut work = Work::default();
-    let mut all = Vec::with_capacity(per.len());
-    for (o, w) in per {
-        work += w;
-        all.push(o);
-    }
-    (all, work)
 }
 
 /// The mean emitted photon k² over the runs' jumps (rad²/µm²), none without a jump (`01_principles.md` §2, T_sc).

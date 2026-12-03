@@ -19,12 +19,11 @@
 //!   estimate reads them. A listed output with no held atom carries the one before.
 
 use crate::looks::{relative_target, Scales, UNMEASURED};
-use crate::observe::{photon_k2, reading_at, Schedule};
+use crate::observe::{photon_k2, Schedule};
 use crate::setup::Setup;
+use crate::tally::Tally;
 use motion_core::units::{CLASSICAL, KT_PER_UK, MOST_TRAJECTORIES, POPULATION_TARGET, TEMPERATURE_TARGET};
-use motion_core::Vec3;
 use motion_stats::{Distributions, Ledger, Outputs, Quantity, Total};
-use motion_step::{Outcome, Trajectory};
 use std::f64::consts::TAU;
 
 /// The outputs the distributions are given at, at most (contract §3.4: 21, t = 0 and the last among them).
@@ -187,11 +186,12 @@ pub(crate) fn assemble(
     setup: &Setup,
     schedule: &Schedule,
     assembly: &Assembly,
-    runs: &[(Trajectory, Outcome)],
+    tally: &Tally,
     outputs: &[Outputs],
     ledger: &Ledger,
     tau: f64,
 ) -> Solution {
+    let runs = &tally.runs;
     let n = outputs.len();
     let omega = schedule.context.trap_frequencies;
     let scales = Scales::of(photon_k2(runs), omega, setup.hbar_over_mass);
@@ -278,17 +278,7 @@ pub(crate) fn assemble(
     let mut velocity: [Vec<Vec<f64>>; 3] = Default::default();
     let mut position: [Vec<Vec<f64>>; 3] = Default::default();
     for &k in &list {
-        let t = schedule.times[k];
-        let held: Vec<(Vec3, Vec3)> = runs
-            .iter()
-            .filter_map(|(tr, o)| {
-                if t == 0.0 {
-                    Some((tr.start.r, tr.start.kappa))
-                } else {
-                    reading_at(o, t).filter(|r| r.held).map(|r| (r.r, r.kappa))
-                }
-            })
-            .collect();
+        let held = tally.samples(schedule.times[k]);
         for a in 0..3 {
             velocity[a].push(held.iter().map(|(_, kappa)| setup.hbar_over_mass * kappa[a]).collect());
             position[a].push(held.iter().map(|(r, _)| r[a]).collect());

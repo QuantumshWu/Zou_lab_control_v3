@@ -15,6 +15,13 @@ pub(crate) fn outcome(fate: Fate, readings: Vec<Reading>, work: f64, jumps: u64,
 }
 
 /// A reading at t with the given rows and κ, no windows.
-pub(crate) fn reading(t: f64, held: bool, rows: Vec<f64>, kappa: [f64; 3]) -> Reading {
-    Reading { t, held, rows, r: [0.0; 3], kappa, deviation: (0.0, 0.0), lifted: 0.0, windows: [None, None, None] }
+pub(crate) fn reading(t: f64, rows: Vec<f64>, kappa: [f64; 3]) -> Reading {
+    Reading { t, rows, r: [0.0; 3], kappa, deviation: (0.0, 0.0), lifted: 0.0, windows: [None, None, None] }
+}
+
+/// The tally of runs read at `times` (no t = 0, no distributions).
+pub(crate) fn tally(runs: Vec<(Trajectory, Outcome)>, times: &[f64]) -> crate::tally::Tally {
+    let mut t = crate::tally::Tally::new(times.to_vec(), Vec::new(), Vec::new());
+    t.add(runs);
+    t
 }

@@ -12,22 +12,23 @@
 
 use crate::looks::{analysis_quantities, evidence, kind, need_of, own_interval, quantities, ModelAccount, Scales, Strict, UNMEASURED};
 use crate::messages::{Outbox, Stage};
-use crate::observe::{observation_at, outputs, photon_k2, reading_at, Schedule};
+use crate::observe::{photon_k2, Schedule};
 use crate::pilot::{unseen_count, Settled};
 use crate::result::{assemble, Assembly};
 use crate::runs::{numbers_of_groups, Runner};
 use crate::checkpoint::Progress;
+use crate::tally::Tally;
 use motion_core::units::{GROUP, MOST_TRAJECTORIES};
 use motion_core::Work;
 use motion_model::Model;
-use motion_stats::{estimate, Account, Item, Ledger, Look, Observation, Outputs, Quantity, Verdict};
-use motion_step::{Fate, Outcome, Trajectory};
+use motion_stats::{Account, Item, Ledger, Look, Outputs, Quantity, Verdict};
 use std::time::Instant;
 
 /// The product's trajectories and its ledger (skeleton-added).
 #[derive(Clone, Debug)]
 pub(crate) struct Run {
-    pub runs: Vec<(Trajectory, Outcome)>,
+    /// The run level's tally: every trajectory, read at the outputs and the analysis times.
+    pub tally: Tally,
     pub ledger: Ledger,
     /// The outputs on every trajectory.
     pub outputs: Vec<Outputs>,
@@ -186,14 +187,15 @@ fn step_of(list: Option<&Vec<(Quantity, f64)>>, q: Quantity) -> f64 {
 pub(crate) fn ledger(
     schedule: &Schedule,
     accounting: &Accounting,
-    runs: &[(Trajectory, Outcome)],
+    tally: &Tally,
     outputs: &[Outputs],
     analysis: &[Outputs],
     hbar_over_mass: f64,
 ) -> (Ledger, Vec<f64>, Verdict, Option<String>) {
+    let runs = &tally.runs;
     let scales = Scales::of(photon_k2(runs), schedule.context.trap_frequencies, hbar_over_mass);
     let n = runs.len().max(1);
-    // The rates x̄ = X̄/end of the whole run (T and the push, `13_node.md` §4); X̄(t) per time below (`held_deviation`).
+    // The rates x̄ = X̄/end of the whole run (T and the push, `13_node.md` §4); X̄(t) per time below (`Tally::held_deviation`).
     let whole = runs.iter().fold((0.0, 0.0), |a, (_, o)| (a.0 + o.deviation.0, a.1 + o.deviation.1));
     let rate = (whole.0 / n as f64 / schedule.end, whole.1 / n as f64 / schedule.end);
     let kinetic = 0.5 * hbar_over_mass * accounting.model.reach().kappa_escape.powi(2);
@@ -217,7 +219,7 @@ pub(crate) fn ledger(
         }
         let push = o.push.map(|p| p.map_or(0.0, |e| e.value.abs()));
         let path = o.path.map(|p| p.unwrap_or(0.0));
-        let strict = Strict { uncounted: o.uncounted, dropped: dropped.distance(o.t), deviation: held_deviation(runs, o.t), rate, lifted: held_lift(runs, o.t), kinetic };
+        let strict = Strict { uncounted: o.uncounted, dropped: dropped.distance(o.t), deviation: tally.held_deviation(o.t), rate, lifted: tally.held_lift(o.t), kinetic };
         for (q, e, target) in quantities(o, schedule.halves[k], &scales) {
             let slope = slope(outputs, k, q);
             let step = step_of(accounting.settled.and_then(|s| s.step_errors.get(k)), q);
@@ -227,7 +229,7 @@ pub(crate) fn ledger(
     }
     for (i, o) in analysis.iter().enumerate() {
         let k = schedule.times.partition_point(|&t| t < o.t).min(schedule.times.len() - 1);
-        let strict = Strict { uncounted: o.uncounted, dropped: dropped.distance(o.t), deviation: held_deviation(runs, o.t), rate, lifted: held_lift(runs, o.t), kinetic };
+        let strict = Strict { uncounted: o.uncounted, dropped: dropped.distance(o.t), deviation: tally.held_deviation(o.t), rate, lifted: tally.held_lift(o.t), kinetic };
         let path = o.path.map(|p| p.unwrap_or(0.0));
         for (q, e, target) in analysis_quantities(o, &scales) {
             let step = step_of(accounting.settled.and_then(|s| s.analysis_errors.get(i)), q);
@@ -313,43 +315,6 @@ pub(crate) fn ledger(
     (ledger, needs, stop, tight)
 }
 
-/// X̄(t) (`13_node.md` §4: the shown quantities move by X̄_pop(t)·|dO/dt|, the velocity by (X̄_pop + X̄_T)·|ā|; the
-/// old engine's `deviation_at`, "X̄ the held atoms' mean ∫x dt to the time"): the mean of the runs' ∫x dt to t
-/// (`Reading::deviation`) over the atoms held at t; zero where none is.
-pub(crate) fn held_deviation(runs: &[(Trajectory, Outcome)], t: f64) -> (f64, f64) {
-    let (mut sum, mut held) = ((0.0, 0.0), 0usize);
-    for (_, o) in runs {
-        if let Some(r) = reading_at(o, t).filter(|r| r.held) {
-            sum = (sum.0 + r.deviation.0, sum.1 + r.deviation.1);
-            held += 1;
-        }
-    }
-    if held == 0 {
-        (0.0, 0.0)
-    } else {
-        (sum.0 / held as f64, sum.1 / held as f64)
-    }
-}
-
-/// The lift's tail on the shown rows at t (`Strict::lifted`): the held readings' `Reading::lifted` summed over the
-/// counted trajectories -- those read at t, and those lost before it --, as the rows' estimator sums and counts them
-/// (`observe::observation_at`); zero where none is counted.
-pub(crate) fn held_lift(runs: &[(Trajectory, Outcome)], t: f64) -> f64 {
-    let (mut sum, mut counted) = (0.0, 0usize);
-    for (_, o) in runs {
-        match reading_at(o, t) {
-            Some(r) => {
-                counted += 1;
-                if r.held {
-                    sum += r.lifted;
-                }
-            }
-            None => counted += matches!(o.fate, Fate::Lost { t: lost } if lost <= t) as usize,
-        }
-    }
-    if counted == 0 { 0.0 } else { sum / counted as f64 }
-}
-
 /// The ledger's items (the contract's `items`, shown as a table: 近似 | 估计误差 | 处理): each part of the accounts at
 /// its largest share of its target over the looks.
 pub(crate) fn items(looks: &[Look]) -> Vec<Item> {
@@ -389,18 +354,18 @@ pub(crate) fn interim(
     runner: &Runner,
     accounting: &Accounting,
     assembly: &Assembly,
-    runs: &[(Trajectory, Outcome)],
+    tally: &Tally,
     tau: f64,
     progress: &mut Progress,
     outbox: &mut Outbox,
 ) {
-    if !outbox.due() || runs.is_empty() {
+    if !outbox.due() || tally.runs.is_empty() {
         return;
     }
-    let (outs, _) = outputs(runner.setup, runner.schedule, runs);
-    let (ledger, _, _, _) = ledger(runner.schedule, accounting, runs, &outs, &[], runner.setup.hbar_over_mass);
-    let solution = assemble(runner.setup, runner.schedule, assembly, runs, &outs, &ledger, tau);
-    if let Some(s) = progress.next(solution, crate::observe::groups_of(runs)) {
+    let (outs, _) = tally.outputs(runner.schedule);
+    let (ledger, _, _, _) = ledger(runner.schedule, accounting, tally, &outs, &[], runner.setup.hbar_over_mass);
+    let solution = assemble(runner.setup, runner.schedule, assembly, tally, &outs, &ledger, tau);
+    if let Some(s) = progress.next(solution, tally.groups()) {
         outbox.checkpoint(s, None);
     }
 }
@@ -422,52 +387,49 @@ pub(crate) fn product(
     let tau = settled.tau;
     let accounting = Accounting { model, errors: Some(errors), settled: Some(settled) };
     let mut work = Work::default();
-    let mut runs = settled.runs.clone();
-    // `[time][run]`: the pilot's from its analysis, each new run's read at the analysis times as it runs.
-    let mut at_analysis: Vec<Vec<Observation>> = settled.analysis_observations.clone();
+    // The pilot's run level, each new batch added as it runs, read at the outputs and the analysis times.
+    let mut tally = settled.tally.clone();
     let mut next_group = settled.groups;
     let mut progress = Progress::default();
     let started = Instant::now();
-    let pilot_n = runs.len();
+    let pilot_n = tally.runs.len();
     loop {
-        let groups = crate::observe::groups_of(&runs);
-        let (outs, w) = outputs(setup, schedule, &runs);
+        let groups = tally.groups();
+        let (outs, w) = tally.outputs(schedule);
         work += w;
         let mut analysis = Vec::with_capacity(settled.analysis.len());
-        for (i, &t) in settled.analysis.iter().enumerate() {
-            let (o, w) = estimate(t, &at_analysis[i], groups, &schedule.context);
+        for &t in &settled.analysis {
+            let (o, w) = tally.estimate(t, &schedule.context);
             work += w;
             analysis.push(o);
         }
-        let (ledger, needs, stop, tight) = ledger(schedule, &accounting, &runs, &outs, &analysis, setup.hbar_over_mass);
-        let stopped = stop == Verdict::Within || runs.len() as u64 >= MOST_TRAJECTORIES;
-        let size = if stopped { 0 } else { batch_size(runs.len(), &needs) };
+        let n = tally.runs.len();
+        let (ledger, needs, stop, tight) = ledger(schedule, &accounting, &tally, &outs, &analysis, setup.hbar_over_mass);
+        let stopped = stop == Verdict::Within || n as u64 >= MOST_TRAJECTORIES;
+        let size = if stopped { 0 } else { batch_size(n, &needs) };
         motion_core::trace::line("product", || {
             let next = if size == 0 { "stopped".to_string() } else { format!("{size} more") };
-            format!("{} trajectories ({} new): {next}; {}", runs.len(), runs.len() - pilot_n, tight.unwrap_or_default())
+            format!("{n} trajectories ({} new): {next}; {}", n - pilot_n, tight.unwrap_or_default())
         });
         if size == 0 {
-            return Ok((Run { runs, ledger, outputs: outs }, work));
+            return Ok((Run { tally, ledger, outputs: outs }, work));
         }
         // The checkpoint between two batches (spec §6), with the remaining time at the product's pace so far.
-        let done = runs.len() - pilot_n;
+        let done = n - pilot_n;
         // The trajectories still to run: the largest need, no more than the cap.
         let need = needs.iter().copied().fold(0.0_f64, f64::max).min(MOST_TRAJECTORIES as f64);
-        let remaining = (done > 0).then(|| started.elapsed().as_secs_f64() * 1e3 / done as f64 * (need - runs.len() as f64).max(size as f64));
-        let solution = assemble(setup, schedule, assembly, &runs, &outs, &ledger, tau);
+        let remaining = (done > 0).then(|| started.elapsed().as_secs_f64() * 1e3 / done as f64 * (need - n as f64).max(size as f64));
+        let solution = assemble(setup, schedule, assembly, &tally, &outs, &ledger, tau);
         if let Some(s) = progress.next(solution, groups) {
             outbox.checkpoint(s, remaining);
         }
         let numbers = numbers_of_groups(next_group, next_group + size / GROUP);
         next_group += size / GROUP;
-        let start = runs.len();
-        // Read at the analysis times; no state of a product trajectory is read later.
-        work += runner.run_chunked(model, &numbers, tau, &settled.analysis, &mut runs, &mut |done| {
-            interim(runner, &accounting, assembly, done, tau, &mut progress, outbox)
+        // Read at the outputs and the analysis times as they run (`Tally::add`).
+        work += runner.run_chunked(model, &numbers, tau, &settled.analysis, &mut |chunk| {
+            tally.add(chunk);
+            interim(runner, &accounting, assembly, &tally, tau, &mut progress, outbox)
         });
-        for (i, &t) in settled.analysis.iter().enumerate() {
-            at_analysis[i].extend(runs[start..].iter().map(|run| observation_at(run, t)));
-        }
     }
 }
 

@@ -339,8 +339,7 @@ fn jackknifed(all: &Sums, leaves: &[Sums], reading: usize, f: impl Fn(&Sums) -> 
 /// input. Work: per observation its rows, per window its Legendre recurrence (about (p + 1)(p + 2)/2 multiply-adds
 /// and a few per degree), per group left out its sums' difference and the quantities' evaluations.
 pub fn estimate(t: f64, observations: &[Observation], groups: usize, context: &Context) -> (Outputs, Work) {
-    let (outputs, _, work) = estimated(t, observations, groups, context, false);
-    (outputs, work)
+    GroupSums::of(observations).estimate(t, groups, context)
 }
 
 /// `estimate`, and the outputs with each group left out in turn (the jackknife's leave-one-group-out values, spec §3):
@@ -348,7 +347,7 @@ pub fn estimate(t: f64, observations: &[Observation], groups: usize, context: &C
 /// none of the jackknife's). For the readers of a quantity's leave-outs (the pilot's level errors and their
 /// jackknife). Precondition, guarantee: as `estimate`'s. Work: `estimate`'s and the leave-outs' evaluations.
 pub fn estimate_leaves(t: f64, observations: &[Observation], groups: usize, context: &Context) -> (Outputs, Vec<Outputs>, Work) {
-    estimated(t, observations, groups, context, true)
+    GroupSums::of(observations).estimate_leaves(t, groups, context)
 }
 
 /// The outputs of some sums without their statistics (a leave-out's values): each quantity on the sums alone.
@@ -370,16 +369,62 @@ fn values_of(t: f64, s: &Sums, context: &Context) -> Outputs {
     }
 }
 
+/// Every group's sums at one time (FINAL_8state_pipeline §2.5: the readings reduced per group as the trajectories
+/// finish, the trajectories' readings let go): an observation added at a time, in the runs' order within each group.
+/// `estimate` and `estimate_leaves` are these sums' -- the one way the estimators read observations.
+#[derive(Clone, Debug, Default)]
+pub struct GroupSums {
+    per_group: Vec<Sums>,
+    /// The additions' work.
+    work: f64,
+}
 
-fn estimated(t: f64, observations: &[Observation], groups: usize, context: &Context, with_leaves: bool) -> (Outputs, Vec<Outputs>, Work) {
-    let rows = observations.iter().find(|o| o.status == Status::Held).map_or(0, |o| o.rows.len());
-    let mut per_group = vec![Sums::zero(rows); groups];
-    let mut work = 0.0;
-    for o in observations {
-        assert!(o.group < groups, "an observation's group is among the groups read");
-        work += per_group[o.group].add(o);
+impl GroupSums {
+    /// The sums of the observations, in their order.
+    pub fn of(observations: &[Observation]) -> GroupSums {
+        let mut sums = GroupSums::default();
+        for o in observations {
+            sums.add(o);
+        }
+        sums
     }
-    finish(t, per_group, rows, work, context, with_leaves)
+    /// One observation added to its group's sums (the groups up to it made, empty).
+    pub fn add(&mut self, o: &Observation) {
+        while self.per_group.len() <= o.group {
+            self.per_group.push(Sums::zero(0));
+        }
+        let s = &mut self.per_group[o.group];
+        if o.status == Status::Held && s.rows.len() < o.rows.len() {
+            s.rows.resize(o.rows.len(), 0.0);
+        }
+        self.work += s.add(o);
+    }
+    /// The groups with sums made (the last observed group's number plus one).
+    pub fn groups(&self) -> usize {
+        self.per_group.len()
+    }
+    /// Every output at the time t on the first `groups` groups (spec §2.1–§2.2; a group with no observation is empty).
+    /// Precondition: every observation added in a group below `groups`. Work: the additions' and the evaluations'.
+    pub fn estimate(&self, t: f64, groups: usize, context: &Context) -> (Outputs, Work) {
+        let (outputs, _, work) = self.finished(t, groups, context, false);
+        (outputs, work)
+    }
+    /// `estimate` and the outputs with each group left out (`estimate_leaves`).
+    pub fn estimate_leaves(&self, t: f64, groups: usize, context: &Context) -> (Outputs, Vec<Outputs>, Work) {
+        self.finished(t, groups, context, true)
+    }
+    fn finished(&self, t: f64, groups: usize, context: &Context, with_leaves: bool) -> (Outputs, Vec<Outputs>, Work) {
+        assert!(self.per_group.len() <= groups, "an observation's group is among the groups read");
+        let rows = self.per_group.iter().map(|g| g.rows.len()).max().unwrap_or(0);
+        let per_group: Vec<Sums> = (0..groups)
+            .map(|i| {
+                let mut g = self.per_group.get(i).cloned().unwrap_or_else(|| Sums::zero(rows));
+                g.rows.resize(rows, 0.0);
+                g
+            })
+            .collect();
+        finish(t, per_group, rows, self.work, context, with_leaves)
+    }
 }
 
 fn finish(t: f64, per_group: Vec<Sums>, rows: usize, mut work: f64, context: &Context, with_leaves: bool) -> (Outputs, Vec<Outputs>, Work) {

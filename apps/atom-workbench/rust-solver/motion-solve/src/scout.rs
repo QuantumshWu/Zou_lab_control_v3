@@ -22,6 +22,7 @@ use crate::result::Assembly;
 use crate::observe::{time_run, Schedule};
 use crate::pilot::{first_rung, pair};
 use crate::runs::Runner;
+use crate::tally::Tally;
 use crate::setup::Setup;
 use motion_core::units::{GROUP, MOST_STEPS};
 use motion_core::Work;
@@ -142,14 +143,18 @@ pub(crate) fn scout(runner: &Runner, model: &Model, ladder: &Ladder, outbox: &mu
     let mut progress = Progress::default();
     let mut runs = Vec::new();
     let candidates = runner.candidates();
-    let mut work = runner.run_chunked(model, &numbers, tau, &candidates, &mut runs, &mut |done| {
-        interim(runner, &accounting, &assembly, done, tau, &mut progress, outbox)
+    let mut fine = Tally::of_schedule(runner.schedule, &candidates, runner.setup.initial());
+    let mut work = runner.run_chunked(model, &numbers, tau, &candidates, &mut |chunk| {
+        runs.extend(chunk.iter().cloned());
+        fine.add(chunk);
+        interim(runner, &accounting, &assembly, &fine, tau, &mut progress, outbox)
     });
-    let (companions, w) = runner.run(model, &numbers, 2.0 * tau, &candidates);
+    let (paired, w) = runner.run(model, &numbers, 2.0 * tau, &candidates);
     work += w;
-    let companions: Vec<Outcome> = companions.into_iter().map(|(_, o)| o).collect();
-    let paired: Vec<(Trajectory, Outcome)> = runs.iter().map(|(t, _)| t.clone()).zip(companions.iter().cloned()).collect();
-    let (read, _) = pair(runner.setup.hbar_over_mass, runner.schedule, &candidates, &runs, &paired, None);
+    let mut coarse = Tally::of_schedule(runner.schedule, &candidates, runner.setup.initial());
+    coarse.add(paired.clone());
+    let companions: Vec<Outcome> = paired.iter().map(|(_, o)| o.clone()).collect();
+    let read = pair(runner.setup.hbar_over_mass, runner.schedule, &candidates, &fine, &coarse, None);
     work += read.work;
     motion_core::trace::line("scout", || {
         let tau_star = ladder.rungs[first_rung(ladder, tau, &read.reads)];
