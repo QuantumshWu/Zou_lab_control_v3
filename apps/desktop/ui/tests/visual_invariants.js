@@ -1,7 +1,7 @@
 // Visual invariants every fluent page keeps, checked headless (a classic script: a test page loads it with
 // <script src>, a CDP test evaluates its text; both then call window.visualInvariants).
 //
-//   check(root?, options?) -> string[]   every failure of rules (i), (ii), (iv)-(vii) under `root` (default document)
+//   check(root?, options?) -> string[]   every failure of rules (i), (ii), (iv)-(viii) under `root` (default document)
 //   textPlace(node)          -> place    where a text box's or a field's text stands: {capCentre, left, right, align}
 //   samePlace(a, b, name)    -> string[] rule (iii): one text shown, then typed into, stands in one place
 //
@@ -28,6 +28,7 @@
 //        that shows a scroll bar for it (overflow auto or scroll) fails unless it is a declared sideways scroll area
 //        (SCROLL_X), and one taller than its box unless a declared scroll area (SCROLL_Y).  A box that cuts its
 //        content (overflow hidden, an ellipsis) is not a scroll bar.
+//  (viii) a splitter's handle stands clear of its two panes, and each pane is at least its least size.
 //
 // A page opens each of its popups and dialogs and checks again: they are their own layer for (i), and (vi), (vii)
 // look inside them as anywhere.
@@ -315,9 +316,27 @@
     return failures;
   }
 
-  /** Rules (i), (ii), (iv), (v), (vi) and (vii) under `root`; `ignore` drops failures whose words match it (each a reason given). */
+  /** Rule (viii): a splitter's handle clear of its panes, each pane its least size or more. */
+  function splits(root) {
+    const failures = [];
+    for (const handle of root.querySelectorAll?.(".split-handle") ?? []) {
+      if (!shown(handle)) continue;
+      const vertical = handle.parentElement.classList.contains("vertical"), grip = handle.getBoundingClientRect();
+      for (const pane of [handle.previousElementSibling, handle.nextElementSibling]) {
+        if (!pane || !shown(pane)) continue;
+        const box = pane.getBoundingClientRect();
+        const overlap = vertical ? Math.min(box.bottom, grip.bottom) - Math.max(box.top, grip.top) : Math.min(box.right, grip.right) - Math.max(box.left, grip.left);
+        if (overlap > TOLERANCE) failures.push(`(viii) the splitter's handle overlaps ${describe(pane)} by ${overlap.toFixed(1)} px`);
+        const least = parseFloat(getComputedStyle(pane)[vertical ? "minHeight" : "minWidth"]) || 0, size = vertical ? box.height : box.width;
+        if (size < least - TOLERANCE) failures.push(`(viii) ${describe(pane)} is ${size.toFixed(1)} px, less than its least ${least.toFixed(1)}`);
+      }
+    }
+    return failures;
+  }
+
+  /** Rules (i), (ii), (iv)-(viii) under `root`; `ignore` drops failures whose words match it (each a reason given). */
   function check(root = document, options = {}) {
-    const failures = [...overlaps(root), ...centred(root), ...seated(root), ...baselines(root), ...contained(root), ...scrolls(root)];
+    const failures = [...overlaps(root), ...centred(root), ...seated(root), ...baselines(root), ...contained(root), ...scrolls(root), ...splits(root)];
     return options.ignore ? failures.filter(failure => !options.ignore.some(pattern => pattern.test(failure))) : failures;
   }
 

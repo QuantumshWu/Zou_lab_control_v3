@@ -208,6 +208,8 @@
   --tab-underline: calc(max(2px, round(calc(2px * var(--fluent)), 1px)) * var(--qt));        /* _tab_underline */
   --tab-close: calc(round(up, max(14px, round(calc(18px * var(--fluent)), 1px)), 2px) * var(--qt)); /* close disk, scaled_even_px(18) */
   --lane-h: var(--table-row-h);                                                              /* LaneView: one waveform lane, a table row high */
+  --splitter-size: var(--row-gap);                                                            /* FluentSplitter: its handle as wide as the gap it stands in */
+  --splitter-grip: calc(2 * var(--control));                                                  /* its grip's length, the divider's ink on the handle's middle */
   --tab-floor: calc(max(28px, round(calc(34px * var(--fluent)), 1px)) * var(--qt));          /* overflow cap floor */
   --tab-overflow: calc(max(20px, round(calc(26px * var(--fluent)), 1px)) * var(--qt));       /* the corner ⋯ */
   --tab-overflow-margin: calc(max(4px, round(calc(6px * var(--fluent)), 1px)) * var(--qt));

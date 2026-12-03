@@ -753,6 +753,22 @@ dialog.dialog::backdrop { background: transparent; }
 .disclosure.open::after { -webkit-mask-image: var(--chevron-disclosure-up); mask-image: var(--chevron-disclosure-up); }
 button.quiet.disclosure { color: var(--text); }
 
+/* ---------- FluentSplitter (fluent/splitter.ts) ------------------------- */
+/* Two panes and the handle between them: each pane a column that fills its share and never less than its least
+ * size; the handle a gap wide, its grip the divider's ink on its middle (the accent pointed at, held or focused). */
+.splitter { flex: 1; min-width: 0; min-height: 0; display: flex; }
+.splitter.vertical { flex-direction: column; }
+.split-pane { min-width: 0; min-height: 0; display: flex; flex-direction: column; gap: var(--row-gap); }
+.splitter.vertical > .split-pane { min-height: var(--split-least, 0px); }
+.splitter.horizontal > .split-pane { min-width: var(--split-least, 0px); }
+.split-handle { flex: none; position: relative; outline: none; touch-action: none; }
+.splitter.vertical > .split-handle { height: var(--splitter-size); cursor: row-resize; }
+.splitter.horizontal > .split-handle { width: var(--splitter-size); cursor: col-resize; }
+.split-handle::after { content: ""; position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); border-radius: var(--radius); background: var(--divider); }
+.splitter.vertical > .split-handle::after { width: var(--splitter-grip); height: var(--segment-rim); }
+.splitter.horizontal > .split-handle::after { width: var(--segment-rim); height: var(--splitter-grip); }
+.split-handle:hover::after, .split-handle:focus-visible::after, .split-handle.dragging::after { background: var(--accent); }
+
 /* ---------- FluentTableView over owner-held rows (fluent/table.ts) ------- */
 /* The header row stays at the top, a hairline under each row, text at the item padding, numbers set right in
  * tabular digits; a cell holding controls has an edge of air above and below them. */
