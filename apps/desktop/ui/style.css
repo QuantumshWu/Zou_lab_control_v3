@@ -751,11 +751,10 @@ body.carrying, body.carrying * { cursor: grabbing !important; }
 /* The summary's last value takes the row's rest, its words cut at its end. */
 .addr-summary > .addr-rest { flex: 1 1 0; }
 .addr-issue { margin: 0; line-height: var(--font-line); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-/* The program: a block's row semibold, its gates indented under it; a gate that starts with the one before reads its gap muted. */
-.addr-program .table-row.block > .table-cell:first-child { font-weight: var(--heading-weight); }
-.addr-program .table-row.child > .table-cell:first-child { padding-left: calc(var(--table-cell-pad) + var(--section-gap)); justify-content: flex-start; }
-.addr-program .table-row.previous > [data-column="gap"] { color: var(--muted-ink); }
-.addr-repeat.spin { flex: none; width: var(--spin-hint-w); }
+/* The program (a TableView tree): a block's and a period's words semibold, their rows under them indented; a length
+ * the device derives (a period's, a gate's, a block's) muted, a wait's -- typed -- in the text ink. */
+.addr-program .table-row:is(.block, .period) > [data-column="step"] { font-weight: var(--heading-weight); }
+.addr-program .table-row:not(.wait) > [data-column="duration"] { color: var(--muted-ink); }
 .addressing-editor .table-row.noted > [data-column="note"] { color: var(--orange-dark); }
 /* The lanes: every tone of the program on one time axis. */
 .addr-lanes-card { flex: 1 1 0; min-height: calc(var(--table-header-h) + 4 * var(--lane-h)); display: flex; overflow: hidden; }
