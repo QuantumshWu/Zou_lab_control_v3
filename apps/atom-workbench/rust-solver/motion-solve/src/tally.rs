@@ -2,6 +2,7 @@
 //! reading times as they finish, their readings let go. The scout, the pilot, the product and the result read a level
 //! through its tally alone.
 //!
+//! - **The reading times** are the outputs (t = 0 among them), nothing else (FINAL §2.5).
 //! - **Per reading time**: every group's sums (`motion_stats::GroupSums`, the estimators' one input), the held
 //!   readings' ∫x dt summed with their count (X̄(t), `13_node.md` §4) and the lift's tail summed over the counted
 //!   trajectories (`Strict::lifted`). t = 0 reads the trajectory's start (`observe::observation`).
@@ -45,29 +46,10 @@ impl Tally {
         Tally { times, sums: vec![GroupSums::default(); n], deviation: vec![((0.0, 0.0), 0); n], lifted: vec![(0.0, 0); n], listed, samples, initial, runs: Vec::new() }
     }
 
-    /// The tally of the schedule's outputs and the analysis times `points` (ascending, after t = 0), the
-    /// distributions' samples at the listed outputs.
-    pub fn of_schedule(schedule: &Schedule, points: &[f64], initial: Vec<f64>) -> Tally {
-        let mut times: Vec<f64> = schedule.times.iter().chain(points).copied().collect();
-        times.sort_by(f64::total_cmp);
-        times.dedup();
+    /// The tally of the schedule's outputs (t = 0 among them), the distributions' samples at the listed outputs.
+    pub fn of_schedule(schedule: &Schedule, initial: Vec<f64>) -> Tally {
         let listed = crate::result::listed(schedule.times.len()).into_iter().map(|k| schedule.times[k]).collect();
-        Tally::new(times, listed, initial)
-    }
-
-    /// The same runs read at fewer times (`keep` among this tally's): their sums as they stand.
-    pub fn keeping(&self, keep: &[f64]) -> Tally {
-        let index: Vec<usize> = self.times.iter().enumerate().filter(|(_, t)| keep.contains(t)).map(|(i, _)| i).collect();
-        Tally {
-            times: index.iter().map(|&i| self.times[i]).collect(),
-            sums: index.iter().map(|&i| self.sums[i].clone()).collect(),
-            deviation: index.iter().map(|&i| self.deviation[i]).collect(),
-            lifted: index.iter().map(|&i| self.lifted[i]).collect(),
-            listed: self.listed.clone(),
-            samples: self.samples.clone(),
-            initial: self.initial.clone(),
-            runs: self.runs.clone(),
-        }
+        Tally::new(schedule.times.clone(), listed, initial)
     }
 
     /// Runs added in their numbers' order, each read at every reading time and its readings let go. Precondition: the

@@ -6,10 +6,10 @@ use motion_step::Fate;
 
 fn schedule() -> Schedule {
     let trap = Trap { centre: [0.0; 3], hessian: [[0.0; 3]; 3], frequencies: [1.0, 1.0, 1.0] };
-    Schedule::new(&[0.0, 1.0], &trap, 1e-3)
+    Schedule::new(&[0.0, 0.5, 1.0], &trap, 1e-3)
 }
 
-/// Four groups of two trajectories, held and read at t = 0.5 and 1 (the outputs' 1 and the candidate 0.5) with row 0
+/// Four groups of two trajectories, held and read at the outputs t = 0.5 and 1 with row 0
 /// at `row0` and κ by the group.
 fn runs(row0: f64, end: f64) -> Vec<(Trajectory, Outcome)> {
     (0..8u64)
@@ -32,7 +32,7 @@ fn pair_reads_the_mean_square_of_the_level_error_on_its_windows() {
     let s = schedule();
     let candidates = [0.5, 1.0];
     let level = |row0: f64| tally(runs(row0, s.end), &candidates);
-    let same = pair(1e-3, &s, &candidates, &level(0.5), &level(0.5), None);
+    let same = pair(1e-3, &s, &level(0.5), &level(0.5), None);
     assert_eq!(same.times, vec![0.5, 1.0]);
     assert!(!same.reads.is_empty());
     for (l, r) in same.looks.iter().zip(&same.reads) {
@@ -41,7 +41,7 @@ fn pair_reads_the_mean_square_of_the_level_error_on_its_windows() {
     }
     assert_eq!(same.verdict(), Verdict::Within);
     for (delta, verdict) in [(0.03, Verdict::Within), (0.3, Verdict::Beyond)] {
-        let read = pair(1e-3, &s, &candidates, &level(0.5 + delta), &level(0.5), None);
+        let read = pair(1e-3, &s, &level(0.5 + delta), &level(0.5), None);
         let i = read.looks.iter().position(|l| l.quantity == Quantity::Row(0)).unwrap();
         let expected = (delta / 3.0 / POPULATION_TARGET).powi(2) / (STEP_SHARE * STEP_SHARE);
         assert!((read.reads[i].x - expected).abs() < 1e-9 * expected, "{} vs {expected}", read.reads[i].x);
@@ -61,11 +61,11 @@ fn the_third_level_refutes_only_where_the_order_bears() {
     let candidates = [0.5, 1.0];
     let level = |row0: f64| tally(runs(row0, s.end), &candidates);
     let (fine, coarse) = (level(0.501), level(0.5));
-    let small = pair(1e-3, &s, &candidates, &fine, &coarse, Some(&level(0.501)));
+    let small = pair(1e-3, &s, &fine, &coarse, Some(&level(0.501)));
     assert!(small.not_asymptotic.iter().all(|&b| !b));
     assert_eq!(small.verdict(), Verdict::Within);
     let (fine, third) = (level(0.53), level(0.7));
-    let large = pair(1e-3, &s, &candidates, &fine, &coarse, Some(&third));
+    let large = pair(1e-3, &s, &fine, &coarse, Some(&third));
     let i = large.looks.iter().position(|l| l.quantity == Quantity::Row(0)).unwrap();
     assert!(large.not_asymptotic[i]);
     assert_eq!(large.verdict(), Verdict::Unclear);
@@ -139,7 +139,7 @@ fn the_read_variance_is_the_u_statistic_one() {
         state ^= state << 17;
         ((state >> 11) as f64 + 0.5) / (1u64 << 53) as f64
     };
-    let mut normal = move || (-2.0 * uniform().ln()).sqrt() * (2.0 * PI * uniform()).cos();
+    let mut normal = move || (-2.0 * uniform().ln()).sqrt() * (2.0 * std::f64::consts::PI * uniform()).cos();
     for (g, m, v) in [(11usize, 0.0_f64, 1.0_f64), (11, 0.6, 1.0), (22, 2.0, 0.5), (4, 1.0, 1.0)] {
         let reps = 200_000;
         let (mut s1, mut s2) = (0.0, 0.0);

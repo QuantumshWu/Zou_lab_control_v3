@@ -58,9 +58,6 @@ fn quantities_list_rows_loss_and_motion_with_their_targets() {
     assert_eq!(push.2, (TEMPERATURE_TARGET * 3.0_f64).max(0.05 / 2.0));
     let velocity = q.iter().find(|x| x.0 == Quantity::Velocity(0)).unwrap();
     assert_eq!(velocity.2, 0.05);
-    let a = analysis_quantities(&o, &scales);
-    assert_eq!(a.len(), 4);
-    assert_eq!(a[3].0, Quantity::Temperature);
 }
 
 #[test]

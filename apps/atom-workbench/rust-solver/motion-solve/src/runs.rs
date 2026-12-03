@@ -66,27 +66,11 @@ impl<'a> Runner<'a> {
         Trajectory { start, seed: self.seed, lattice: self.lattice, end: self.schedule.end }
     }
 
-    /// The analysis times' candidates (`15_stats.md` §5; the old engine's `grid`, solve.rs l.2221): the step ends
-    /// m·2τ₀ of the first rung's companion, a step end of every level the ladder runs -- the lattice --, the last the
-    /// run's end.
-    pub fn candidates(&self) -> Vec<f64> {
-        let end = self.schedule.end;
-        let last = (end / self.lattice).round().max(1.0) as usize;
-        (1..=last).map(|m| if m == last { end } else { m as f64 * self.lattice }).collect()
-    }
-
-    /// The trajectories of the numbers run on the model at τ, in the numbers' order, read at the outputs and at the
-    /// analysis times `points` (their windows added, `Schedule::with_points`): the same trajectories bit for bit whatever
-    /// is read (the readings are bystanders), the readings at the points besides. Guarantee: bit-for-bit the same whatever the threads. Work: the draws' and the trajectories',
-    /// summed in order.
-    pub fn run(&self, model: &Model, numbers: &[u64], tau: f64, points: &[f64]) -> (Vec<(Trajectory, Outcome)>, Work) {
-        let extended;
-        let (stops, reads) = if points.is_empty() {
-            (&self.schedule.stops, &self.schedule.reads)
-        } else {
-            extended = self.schedule.with_points(points);
-            (&extended.0, &extended.1)
-        };
+    /// The trajectories of the numbers run on the model at τ, in the numbers' order, read at the outputs alone
+    /// (FINAL_8state_pipeline §2.5) with their windows. Guarantee: bit-for-bit the same whatever the threads. Work: the
+    /// draws' and the trajectories', summed in order.
+    pub fn run(&self, model: &Model, numbers: &[u64], tau: f64) -> (Vec<(Trajectory, Outcome)>, Work) {
+        let (stops, reads) = (&self.schedule.stops, &self.schedule.reads);
         let mut groups: Vec<u64> = numbers.iter().map(|&n| n / GROUP as u64).collect();
         groups.dedup();
         let mut work = self.draw(&groups);
@@ -107,11 +91,11 @@ impl<'a> Runner<'a> {
     /// `run` in chunks of a group per thread, each chunk's runs handed to `fold` in their numbers' order as it ends
     /// (the caller reduces them, `Tally::add`, and may send an interim result, `18_solve.md` §6): a chunk's readings
     /// are let go before the next runs. The chunks change nothing of the result. Work: `run`'s.
-    pub fn run_chunked(&self, model: &Model, numbers: &[u64], tau: f64, points: &[f64], fold: &mut dyn FnMut(Vec<(Trajectory, Outcome)>)) -> Work {
+    pub fn run_chunked(&self, model: &Model, numbers: &[u64], tau: f64, fold: &mut dyn FnMut(Vec<(Trajectory, Outcome)>)) -> Work {
         let chunk = GROUP * rayon::current_num_threads().max(1);
         let mut work = Work::default();
         for part in numbers.chunks(chunk) {
-            let (runs, w) = self.run(model, part, tau, points);
+            let (runs, w) = self.run(model, part, tau);
             work += w;
             fold(runs);
         }

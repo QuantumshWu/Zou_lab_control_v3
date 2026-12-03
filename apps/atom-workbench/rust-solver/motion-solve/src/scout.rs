@@ -3,16 +3,15 @@
 //! - **The model**: G, before its tables are bought.
 //! - **The step ladder**: rungs the run's length over even numbers, below a rung its half: the rungs L/2, L/4, L/8, …,
 //!   each the half of the one above, so the companion level's step (twice the run level's) is a rung too and the run's
-//!   length a whole multiple of it, and every companion step end is a dyadic point of the run (the analysis times'
-//!   candidates, `15_stats.md` §5). The first level: the largest rung within the physical prior's step with itself and
+//!   length a whole multiple of it, and every companion step end is a dyadic point of the run. The first level: the largest rung within the physical prior's step with itself and
 //!   its double inside the stability edge (`motion_step::stable`); the prior -- T's step error goes as (k·v_T·τ)², v_T
 //!   the initial ensemble's thermal speed, k the light pattern's largest wave number left in the trajectory model's
 //!   Doppler frame -- takes `STEP_SHARE` of T's allowance (`setup.rs`). The ladder's bottom the last rung of at most
 //!   `MOST_STEPS` steps; still unstable there, the request is refused with its message.
 //! - **What runs**: the first trajectory of each of the first `SCOUT_GROUPS` = 11 groups, in pairs at τ₀ and 2τ₀ -- the
 //!   same trajectory, the same jumps' draws, the same Brownian path; 11 groups match the pilot's 88 trajectories
-//!   【R2 §2.3】. Both read at every analysis candidate (`Runner::candidates`). The pair reads the step error per look (the pilot's same function, `pilot::pair`), from which
-//!   the pilot takes its first level (`pilot::first_rung`).
+//!   【R2 §2.3】. Both read at the outputs (FINAL §2.5). The pair reads the step error per look (the pilot's same
+//!   function, `pilot::pair`), from which the pilot takes its first level (`pilot::first_rung`).
 //! - **`Scouted`**: the trajectories, the companions, the τ/2τ readings and the walked nodes the tables are bought on.
 
 use crate::checkpoint::Progress;
@@ -142,19 +141,18 @@ pub(crate) fn scout(runner: &Runner, model: &Model, ladder: &Ladder, outbox: &mu
     let accounting = Accounting { model, errors: None, settled: None };
     let mut progress = Progress::default();
     let mut runs = Vec::new();
-    let candidates = runner.candidates();
-    let mut fine = Tally::of_schedule(runner.schedule, &candidates, runner.setup.initial());
-    let mut work = runner.run_chunked(model, &numbers, tau, &candidates, &mut |chunk| {
+    let mut fine = Tally::of_schedule(runner.schedule, runner.setup.initial());
+    let mut work = runner.run_chunked(model, &numbers, tau, &mut |chunk| {
         runs.extend(chunk.iter().cloned());
         fine.add(chunk);
         interim(runner, &accounting, &assembly, &fine, tau, &mut progress, outbox)
     });
-    let (paired, w) = runner.run(model, &numbers, 2.0 * tau, &candidates);
+    let (paired, w) = runner.run(model, &numbers, 2.0 * tau);
     work += w;
-    let mut coarse = Tally::of_schedule(runner.schedule, &candidates, runner.setup.initial());
+    let mut coarse = Tally::of_schedule(runner.schedule, runner.setup.initial());
     coarse.add(paired.clone());
     let companions: Vec<Outcome> = paired.iter().map(|(_, o)| o.clone()).collect();
-    let read = pair(runner.setup.hbar_over_mass, runner.schedule, &candidates, &fine, &coarse, None);
+    let read = pair(runner.setup.hbar_over_mass, runner.schedule, &fine, &coarse, None);
     work += read.work;
     motion_core::trace::line("scout", || {
         let tau_star = ladder.rungs[first_rung(ladder, tau, &read.reads)];

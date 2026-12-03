@@ -178,7 +178,7 @@ fn a_window_is_the_same_whatever_grid_its_sums_are_kept_on() {
 }
 
 /// PGC3D's all-ground model on the tables, one thread: the same 446-step trajectory as `time_pgc3d_step` with no
-/// reading, and read at every step end (each step's middle node then made with the lift), the least of five runs a
+/// reading, and read at every step end (each step then makes its lift node apart), the least of five runs a
 /// step -- the lift's cost on a reading step (a measurement, ignored; run by name pinned to one core).
 #[test]
 #[ignore = "timing: run by name"]

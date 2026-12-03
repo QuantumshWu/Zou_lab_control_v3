@@ -7,8 +7,6 @@
 //!   time powers the output itself; the degree `motion_stats::shape_degree(ω_a·h)`.
 //! - **The run's end**: the last output plus its longest half window, so that every window closes inside the run:
 //!   end = t_last + min(max_a π/ω_a, t_last).
-//! - **The analysis times' windows** (`analysis_windows`): T is read at an analysis time too, its windows cut at
-//!   both ends of the run; a run reads them when its reading times and window table hold them (`with_points`).
 //! - **t = 0** shows the initial ensemble (`15_stats.md` §1): its rows the request's diagonal, its windows the instant
 //!   at the start -- the integrals of the constant initial κ over a unit span, degree 0 -- so T there is the
 //!   ensemble's kinetic temperature and no push is read.
@@ -70,36 +68,6 @@ impl Schedule {
             reads: Reads { windows },
             context: Context { hbar_over_mass, trap_frequencies: omega },
         }
-    }
-}
-
-/// The temperature windows of an analysis time t (`15_stats.md` §5: each axis's T is read there too): per lab axis
-/// half a period on either side, cut at t = 0 and at the run's end so that it stays centred,
-/// h = min(π/ω_a, t, end − t), its origin t, its degree `shape_degree(ω_a·h)`, belonging to the reading at t (the run
-/// fills it once it passes the upper end). Work: none counted.
-pub(crate) fn analysis_windows(schedule: &Schedule, t: f64) -> Vec<Window> {
-    let omega = schedule.context.trap_frequencies;
-    let halves = omega.map(|w| (PI / w).min(t).min(schedule.end - t));
-    (0..3)
-        .filter(|&a| halves[a] > 0.0)
-        .map(|a| Window { at: t, axis: a, lower: t - halves[a], upper: t + halves[a], degree: shape_degree(omega[a] * halves[a]) })
-        .collect()
-}
-
-impl Schedule {
-    /// The reading times and the window table with the analysis times `points` added (`analysis_windows`; an output
-    /// time among them keeps its own windows). Work: none counted.
-    pub fn with_points(&self, points: &[f64]) -> (Vec<f64>, Reads) {
-        let mut stops: Vec<f64> = self.stops.iter().chain(points).copied().filter(|&t| t > 0.0).collect();
-        stops.sort_by(f64::total_cmp);
-        stops.dedup();
-        let mut reads = self.reads.clone();
-        for &p in points {
-            if p > 0.0 && !self.stops.contains(&p) {
-                reads.windows.extend(analysis_windows(self, p));
-            }
-        }
-        (stops, reads)
     }
 }
 

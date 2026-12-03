@@ -229,7 +229,8 @@ impl<'m> Context<'m> {
 
     /// The shown rows of x (spec 14 §9; 13 §1 `lift`): P's states their own |x_p|², the folded states Q (the fold
     /// plan's `q`, the lift's rows in their order) the lift's |(Lx)_q|², the reading step's middle node's, all normalized to Σ = 1.
-    /// Precondition: the node made with `Making { lift: true }` (a reading step's middle); without a lift Q's rows are
+    /// Precondition: the node made with `Making { lift: true }` (a reading step's lift node, made apart from the step's
+    /// own lean node at the same point); without a lift Q's rows are
     /// zero. With them the bound the lift's tail ε (`Node::lift_tail`, per element) puts on every shown row: |δ(Lx)_q| ≤
     /// d = ε·Σ_p|x_p|, so the unnormalized Q row moves by δr_q ≤ (2|(Lx)_q| + d)·d, the total by δT = Σ_q δr_q, and a
     /// normalized row s_i by at most (δr_i + s_i·δT)/(T − δT) (P's rows δr = 0); one where δT ≥ T. Zero without the lift.
@@ -322,9 +323,19 @@ impl Step {
         // ∫ (relative) ds over the step's pieces, booked as the node deviation is (`deviation`).
         let mut work = w_ref.0;
         let mut kernel_err = 0.0f64;
-        // The step's node is the lean one (`Making::lean`); every other node of the process is the full one.
-        let mid = model.node(rh, kh, tm, Making { lift: !stops.is_empty(), probes: motion_model::Probing::NONE, lean: true, kind_terms: false }).map_err(StepError::Failed)?;
+        // The step's node is the lean one (`Making::lean`), the same whether the step reads or not (FINAL §2.5: the
+        // readings are bystanders); every other node of the process is the full one. A reading step makes the lift
+        // apart, at the same point (a full node with the lift, read for the shown rows alone).
+        let mid = model.node(rh, kh, tm, Making { lean: true, ..Making::default() }).map_err(StepError::Failed)?;
         work += mid.work().0;
+        let lifted = if stops.is_empty() {
+            None
+        } else {
+            let l = model.node(rh, kh, tm, Making { lift: true, ..Making::default() }).map_err(StepError::Failed)?;
+            work += l.work().0;
+            Some(l)
+        };
+        let shown = lifted.as_ref().unwrap_or(&mid);
         let (n, slots) = (mid.dimension(), mid.beats().len());
         let beats: Vec<f64> = mid.beats().iter().map(|b| b.value).collect();
         let at_middle: Vec<C64> = beats.iter().map(|b| C64::cis(-b * tm)).collect();
@@ -519,7 +530,7 @@ impl Step {
                 x_mid = xm;
             }
             for (_, u, x, ln) in reads {
-                let (rows, lifted, _) = ctx.rows(&mid, &x);
+                let (rows, lifted, _) = ctx.rows(shown, &x);
                 let norm: f64 = x.iter().map(|c| c.norm_sqr()).sum();
                 let psi: Vec<C64> = to_psi(&x, u).iter().map(|c| c.scale(1.0 / norm.sqrt())).collect();
                 readings.push(Bystander { t: stops[readings.len()], rows, lifted, psi, jumps: state.jumps, log_norm: law_a + ln });
@@ -566,9 +577,11 @@ impl Step {
             if x_mid.is_none() && s_a >= half {
                 x_mid = Some(x_a.clone());
             }
-            // the piece after the jump from the walk's own gaps (`Kernel::remainder`), no second kernel
-            if next_stop >= stops.len() && intact {
+            // the piece after the jump from the walk's own gaps (`Kernel::remainder`), no second kernel -- whether the
+            // step reads or not (the readings are bystanders: the readings after the jump are taken apart, below)
+            if intact {
                 let half_rel = half - (s_a - sj);
+                let after_jump = x_a.clone();
                 let done = KERNELS.with(|kk| {
                     let whole = &mut kk.borrow_mut().0;
                     let xk: Vec<C64> = x_a.iter().enumerate().map(|(p, c)| *c * C64::cis(whole.centre[p] * sj)).collect();
@@ -581,6 +594,36 @@ impl Step {
                     Some((whole.kick, whole.law, xe, xm, whole.rem_err))
                 });
                 if let Some((kr, lr, xe, xm, rem_err)) = done {
+                    // The readings after the jump (no further jump in the step): the kernel on the rest of the step from
+                    // the state after the jump, on the step's other kernel, read alone -- nothing of it enters the step.
+                    if next_stop < stops.len() {
+                        let u0 = s_a / tau - 0.5;
+                        let gk: Vec<(&[C64], f64, C64)> = active.iter().map(|&k| (mid.generator(k), nu[k], phase(k, u0))).collect();
+                        let inp = StepIn { n, blocks: &ctx.blocks, g0: &g0, gk, grads: grads.clone(), tau: tau - s_a, x0: &after_jump, tol };
+                        let reads: Vec<(f64, Vec<C64>, f64)> = KERNELS.with(|kk| {
+                            let part = &mut kk.borrow_mut().1;
+                            part.reuse = false;
+                            part.run(&inp);
+                            let centre = part.centre[..n].to_vec();
+                            stops[next_stop..]
+                                .iter()
+                                .map(|&t| {
+                                    let u = fraction(t);
+                                    let s = ((u + 0.5) * tau - s_a).max(0.0);
+                                    let ln = part.x_at(&inp, s, &mut buf);
+                                    let x: Vec<C64> = buf.iter().enumerate().map(|(p, c)| *c * C64::cis(-centre[p] * s)).collect();
+                                    (u, x, ln)
+                                })
+                                .collect()
+                        });
+                        for (u, x, ln) in reads {
+                            let (rows, lifted, _) = ctx.rows(shown, &x);
+                            let norm: f64 = x.iter().map(|c| c.norm_sqr()).sum();
+                            let psi: Vec<C64> = to_psi(&x, u).iter().map(|c| c.scale(1.0 / norm.sqrt())).collect();
+                            readings.push(Bystander { t: stops[readings.len()], rows, lifted, psi, jumps: state.jumps, log_norm: ln });
+                        }
+                        next_stop = stops.len();
+                    }
                     // the remainder's walk rests over [s*, len]
                     kernel_err += rem_err * (len - sj);
                     for a in 0..3 {
@@ -598,7 +641,7 @@ impl Step {
             }
         }
         if next_stop < stops.len() {
-            let (rows, lifted, _) = ctx.rows(&mid, &x_a);
+            let (rows, lifted, _) = ctx.rows(shown, &x_a);
             let norm: f64 = x_a.iter().map(|c| c.norm_sqr()).sum();
             let psi: Vec<C64> = to_psi(&x_a, 0.5).iter().map(|c| c.scale(1.0 / norm.sqrt())).collect();
             for &t in &stops[next_stop..] {
