@@ -7,8 +7,9 @@
 //!   lies in [o_q, o_q + G) takes origin q; its half width is at most G, so it ends before o_q + 3G, and with
 //!   y = (t − c_q)/S, c_q = o_q + S, S = 3G/2, every y it covers lies in [−1, 1]. An origin is met where the trajectory
 //!   enters its cell and dropped at o_q + 3G: three at a time, whatever the windows' overlap.
-//! - **A stretch** of the trajectory's path (a step, or a step to its loss) is integrated once on its Gauss–Legendre
-//!   points (enough for the path's oscillation, twice the flow's largest rate, κ² doubling it, times the powers):
+//! - **A stretch** of the trajectory's path (a step, or a step to its loss) is integrated once, exactly to the
+//!   round-off, from the path's momentum series (the in-step path is the reference's driven harmonic flow, so its
+//!   Taylor coefficients follow by a two-term recursion; pieces with ω·h ≤ 1, one flow each, `momentum_series`):
 //!   z_k = ∫κ·((t − c)/S)^k dt about its centre c, then added to every origin met by the binomial theorem in
 //!   y = (t − c)/S + b, b = (c − c_q)/S (`shift`). A window end inside a stretch reads the stretch from its start to
 //!   the end alike.
@@ -18,7 +19,6 @@
 //!   `one` = 0, where both ends are past the loss).
 
 use motion_core::larger;
-use crate::quadrature::{fewest, rule};
 use crate::step::Path;
 use crate::trajectory::{Reads, Window};
 use motion_stats::AxisWindow;
@@ -179,34 +179,57 @@ impl Windows {
         End { running, moments }
     }
 
-    /// The path's integrals over [from, to] about its centre: Gauss–Legendre points enough for the path's oscillation
-    /// (twice the flow's largest rate, κ² doubling it) times the powers to the largest degree. `work` takes a flow per
-    /// point and the sums.
+    /// The path's integrals over [from, to] about its centre c, exact to round-off from the path's momentum series
+    /// (`momentum_series`): the stretch cut into pieces of half width h with ω·h ≤ 1 (ω the reference's largest rate
+    /// √((ħ/m)|λ|)); on a piece about c_p, κ_a(c_p + σ) = Σ_n K_n σ^n gives ∫κ, ∫κ² and w_j = ∫κ(σ/S)^j dσ by
+    /// ∫_{−h}^{h} σ^n dσ = 2h^{n+1}/(n + 1) (n even, else 0), then z_k = Σ_{j ≤ k} C(k, j) b^{k−j} w_j, b = (c_p − c)/S.
+    /// `work` takes a flow and the sums per piece.
     fn stretch(&self, from: f64, to: f64, path: &Path, work: &mut f64) -> Stretch {
-        let degree = self.binomial.len() - 1;
         let hm = path.hbar_over_mass;
         let rate = path.reference.curvatures.iter().map(|l| (hm * l.abs()).sqrt()).fold(0.0, larger);
         let (c, h) = (0.5 * (from + to), 0.5 * (to - from));
         let mut axes: [([f64; 2], Vec<f64>); 3] = std::array::from_fn(|a| ([0.0; 2], vec![0.0; self.axes[a].degree + 1]));
         if h > 0.0 {
-            let m = fewest(4.0 * rate, to - from, 1, degree + 2);
-            let r = rule(m);
-            for (x, w) in r.nodes.iter().zip(&r.weights) {
-                let (t, w) = (c + h * x, h * w);
-                let (_, kappa, flow) = path.at(t);
-                *work += flow.0;
-                for (a, (sums, z)) in axes.iter_mut().enumerate() {
-                    let k = kappa[a];
-                    sums[0] += w * k;
-                    sums[1] += w * k * k;
-                    let y = (t - c) / self.axes[a].scale();
-                    let mut power = w * k;
-                    for zk in z.iter_mut() {
-                        *zk += power;
-                        power *= y;
-                    }
+            let degree = self.binomial.len() - 1;
+            let pieces = (rate * h).ceil().max(1.0) as usize;
+            let hp = h / pieces as f64;
+            let mut series = [[0.0f64; SERIES]; 3];
+            // ∫_{−h}^{h} σ^n dσ, n < 2·SERIES + degree
+            let mut powers = vec![0.0f64; 2 * SERIES + degree];
+            let mut moments = vec![0.0f64; degree + 1];
+            for p in 0..pieces {
+                let cp = from + (2 * p + 1) as f64 * hp;
+                let terms = momentum_series(path, cp, hp, &mut series, work);
+                let top = 2 * terms + degree;
+                let mut x = hp;
+                for (n, v) in powers.iter_mut().enumerate().take(top) {
+                    *v = if n % 2 == 0 { 2.0 * x / (n + 1) as f64 } else { 0.0 };
+                    x *= hp;
                 }
-                *work += 6.0 + 2.0 * (degree + 1) as f64 * 3.0;
+                for (a, (sums, z)) in axes.iter_mut().enumerate() {
+                    let k = &series[a][..terms];
+                    let scale = self.axes[a].scale();
+                    sums[0] += (0..terms).map(|n| k[n] * powers[n]).sum::<f64>();
+                    sums[1] += (0..terms).map(|n| k[n] * (0..terms).map(|m| k[m] * powers[n + m]).sum::<f64>()).sum::<f64>();
+                    // w_j about c_p in units of S, then to c
+                    let w = &mut moments[..z.len()];
+                    let mut unit = 1.0;
+                    for (j, wj) in w.iter_mut().enumerate() {
+                        *wj = unit * (0..terms).map(|n| k[n] * powers[n + j]).sum::<f64>();
+                        unit /= scale;
+                    }
+                    let b = (cp - c) / scale;
+                    for (kk, zk) in z.iter_mut().enumerate() {
+                        let mut bp = 1.0;
+                        let mut acc = 0.0;
+                        for j in (0..=kk).rev() {
+                            acc += self.binomial[kk][j] * bp * w[j];
+                            bp *= b;
+                        }
+                        *zk += acc;
+                    }
+                    *work += (terms * terms + terms * (z.len() + 1) + z.len() * z.len()) as f64;
+                }
             }
         }
         Stretch { centre: c, length: to - from, axes }
@@ -217,12 +240,13 @@ impl Windows {
     fn shift(&self, a: usize, q: i64, c: f64, z: &[f64], moments: &mut [f64]) {
         let axis = &self.axes[a];
         let b = (c - axis.centre(q)) / axis.scale();
-        let mut powers = vec![1.0; z.len()];
-        for k in 1..z.len() {
-            powers[k] = powers[k - 1] * b;
-        }
         for (j, m) in moments.iter_mut().enumerate() {
-            *m += (0..=j).map(|k| self.binomial[j][k] * powers[j - k] * z[k]).sum::<f64>();
+            let (mut bp, mut sum) = (1.0, 0.0);
+            for k in (0..=j).rev() {
+                sum += self.binomial[j][k] * bp * z[k];
+                bp *= b;
+            }
+            *m += sum;
         }
     }
 
@@ -281,3 +305,58 @@ impl Windows {
             .collect()
     }
 }
+
+/// The most terms of a momentum series (`momentum_series`): with ω·h ≤ 1 the terms fall as 1/n!, below the round-off
+/// by n = 20.
+const SERIES: usize = 32;
+
+/// The lab momentum's Taylor coefficients about t, κ_a(t + σ) = Σ_n K[a][n]·σ^n, to the round-off over |σ| ≤ h with
+/// ω·h ≤ 1: the path's state at t by one flow, then per principal axis the driven harmonic flow's recursion
+/// (y' = (ħ/m)κ, κ' = −λy − g, g = the axis's gradient less the drive's component, as `Reference::driven`)
+/// y_{n+1} = (ħ/m)κ_n/(n + 1), κ_{n+1} = −(λy_n + g·[n = 0])/(n + 1). Every second term of κ is the one two before
+/// times −(ħ/m)λσ²/((n + 1)(n + 2)), at most ½ in size past n = 0, so the tail past two terms within u of the terms'
+/// sum is within 2u of it: the series stops there. Returns the terms; `work` takes the flow and the recursion.
+fn momentum_series(path: &Path, t: f64, h: f64, out: &mut [[f64; SERIES]; 3], work: &mut f64) -> usize {
+    let (r, kappa, flow) = path.at(t);
+    *work += flow.0;
+    let reference = &path.reference;
+    let hm = path.hbar_over_mass;
+    let mut principal = [[0.0f64; SERIES]; 3];
+    let mut terms = 2;
+    for i in 0..3 {
+        let e = &reference.axes[i];
+        let d = [r[0] - reference.p[0], r[1] - reference.p[1], r[2] - reference.p[2]];
+        let (mut y, lambda) = (e[0] * d[0] + e[1] * d[1] + e[2] * d[2], reference.curvatures[i]);
+        let g = reference.gradients[i] - (e[0] * path.drive[0] + e[1] * path.drive[1] + e[2] * path.drive[2]);
+        let k = &mut principal[i];
+        k[0] = e[0] * kappa[0] + e[1] * kappa[1] + e[2] * kappa[2];
+        let (mut size, mut hn) = (k[0].abs(), 1.0);
+        let mut n = 0;
+        loop {
+            let next = -(lambda * y + if n == 0 { g } else { 0.0 }) / (n + 1) as f64;
+            y = hm * k[n] / (n + 1) as f64;
+            n += 1;
+            hn *= h;
+            if n == SERIES {
+                break;
+            }
+            k[n] = next;
+            size += (next * hn).abs();
+            if n >= 2 && (k[n].abs() * hn + k[n - 1].abs() * hn / h) <= motion_core::units::UNIT_ROUNDOFF * size {
+                break;
+            }
+        }
+        terms = terms.max(n + 1).min(SERIES);
+        *work += 6.0 * n as f64;
+    }
+    for a in 0..3 {
+        for n in 0..terms {
+            out[a][n] = (0..3).map(|i| reference.axes[i][a] * principal[i][n]).sum();
+        }
+    }
+    *work += (9 * terms) as f64;
+    terms
+}
+
+#[cfg(test)]
+mod tests;

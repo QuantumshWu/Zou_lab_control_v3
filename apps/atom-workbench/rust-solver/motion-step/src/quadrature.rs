@@ -1,5 +1,5 @@
 //! The Gauss–Legendre rules and their Bessel-tail bound (spec `14_step.md` §3): the kernel's quadratures
-//! (`kernel.rs`, `closed.rs`) and the windows' (`windows.rs`) read them.
+//! (`kernel.rs`, `closed.rs`) read them.
 //!
 //! - **The rule**: on [−1, 1] a component of the integrand is e^{iκx}p(x), κ = ν·w/2, whose Legendre series has the
 //!   coefficients (2l + 1)i^l j_l(κ), moved by the polynomial p at most `degree` places; the m-point rule is exact up
