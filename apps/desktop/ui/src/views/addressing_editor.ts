@@ -62,7 +62,7 @@ type EditorState = {
 /** A file the editor reads or writes: its dialog's caption, its filter, its name. */
 type FileSpec = { name: string; filter: string; title: string };
 /** What the editor offers besides its state (its first notice carries it): one segment tick in ns, its files. */
-type Catalog = { tick_ns: number; files: Record<"import_csv" | "export_csv" | "import_shape", FileSpec> };
+type Catalog = { tick_ns: number; files: Record<"import_csv" | "export_csv" | "import_shape" | "save_config" | "open_config", FileSpec> };
 /** The `addressing_editor` notice as its page is given it (windows.rs): its device and the notice's value. */
 type Notice = { device: string; notice: { state: EditorState; catalog?: Catalog } };
 
@@ -146,6 +146,14 @@ class AddressingEditorWindow implements View {
   private headline = summary();
   private boardButton: Button = command("Card", () => this.boardPopup.toggle(), { reserve: ["Card 0x000000 · -000.0 °C"], title: "The card: its bus, clock, tone mode, temperature and what is to confirm on hardware" });
   private boardPopup: Popup;
+  /** The whole configuration -- both outputs and the shape library -- to a file and back (SPEC §4.2 save_config,
+   * open_config): the window's file commands, as the SLM Editor's Load / Save target stand on its page. */
+  private openConfig: Button = command("Open configuration…", () => void this.configFile(false),
+    { title: "Make a configuration file the draft (both outputs and the shape library); nothing is written to the card until Write to card" });
+  private saveConfig: Button = command("Save configuration…", () => void this.configFile(true),
+    { title: "Save the draft (both outputs and the shape library) as a configuration file" });
+  /** The configuration file last opened or saved here: where the next dialog opens. */
+  private configPath = "";
   private boardValues = new Map<string, Readout>();
   /** The card's location in full (it names the card): wrapping, a line break offered after each `#` of the path. */
   private locationText = readoutText();
@@ -216,7 +224,7 @@ class AddressingEditorWindow implements View {
     const header = element("header", "card header");
     const identity = element("div", "identity");
     identity.append(this.dot, element("span", "name", "Output"));
-    header.append(identity, this.outputs.root, this.headline, this.boardButton.root);
+    header.append(identity, this.outputs.root, this.headline, this.openConfig.root, this.saveConfig.root, this.boardButton.root);
     this.boardPopup = new Popup(this.boardButton, this.boardForm(), ["--addr-board-min-w", "--addr-board-min-h"]);
     // Program
     this.program = new TableView<Entry>([
@@ -623,6 +631,16 @@ class AddressingEditorWindow implements View {
     popup.toggle();
   }
 
+  /** Open configuration… / Save configuration…: the window's file dialog (its caption and filter the catalogue's),
+   * opening at the last file here, else at the catalogue's name in the workspace. */
+  private async configFile(save: boolean): Promise<void> {
+    const spec = this.catalog!.files[save ? "save_config" : "open_config"];
+    const path = await this.ctx.transport.choosePath({ title: spec.title, filter: spec.filter, start: this.configPath || spec.name, ...(save ? { save: true } : {}) });
+    if (!path) return;
+    this.configPath = path;
+    this.send(save ? "save_config" : "open_config", { path }, save ? "Saving the configuration…" : "Opening the configuration…");
+  }
+
   private fileMenu(): void {
     new Menu([
       { label: "Import vendor CSV…", title: "Read a vendor CSV table into this output: its tones, a shape for each sequence, a gate for each", action: () => this.openAtSegment(this.csvPopup, this.csvSegment) },
@@ -694,6 +712,7 @@ class AddressingEditorWindow implements View {
     this.group.disabled = !live || !entry || entry.kind === "gate" || entry.path.length !== 1;
     for (const button of [this.up, this.down, this.duplicate, this.remove]) button.disabled = !live || !entry;
     this.fileButton.disabled = !live || !output;
+    this.openConfig.disabled = this.saveConfig.disabled = !live;
     const fact = (key: string, text: string): void => { const readout = this.facts.get(key); if (readout) readout.text = text; };
     if (compiled && output) {
       fact("duration", timeText(compiled.duration_ns * 1e-9));
