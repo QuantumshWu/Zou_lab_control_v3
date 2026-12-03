@@ -61,10 +61,6 @@ input[aria-invalid=true], input.invalid { border-color: var(--red-dark); }
 /* Its box's padding stands where the heading's ink did. */
 .header .identity > .inline-name, .inspector-heading > .inline-name { margin-left: calc(var(--edge) - var(--field-text-inset)); }
 
-/* ---------- a reading in a fixed slot ------------------------------------ */
-/* Each number is right-aligned in a slot as wide as its longest value (tabular digits), so a value
- * of another length never moves what stands after it. */
-.slot { display: inline-block; text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; font-weight: 400; color: var(--text); }
 .slot.percent { min-width: 7ch; }
 .slot.angle { min-width: 6.5ch; }
 .slot.field { min-width: 7ch; }
@@ -107,7 +103,8 @@ input[aria-invalid=true], input.invalid { border-color: var(--red-dark); }
 /* A row's name, and the tweezer's badge after it (tweezer.ts): the name gives way, the badge stays. */
 .object-heading-row { display: flex; align-items: baseline; gap: var(--row-gap); min-width: 0; }
 .object-heading-row > .object-name { flex: 0 1 auto; }
-.tweezer-badge { flex: none; display: inline-block; margin-left: var(--row-gap); padding: 0 var(--chip-pad-x); border-radius: var(--radius); background: var(--bg); color: var(--text); font-size: .85em; line-height: var(--font-line); white-space: nowrap; }
+/* The tweezer's badge is a fluent .chip; here only where it stands. */
+.tweezer-badge { flex: none; margin-left: var(--row-gap); }
 .object-heading-row > .tweezer-badge { margin-left: 0; }
 .scene-object.disabled .tweezer-badge { color: var(--disabled-ink); }
 /* 运动 · 设为光镊: why the tweezer cannot hold the atom (off, dark or a plane wave). */
@@ -159,7 +156,8 @@ input[aria-invalid=true], input.invalid { border-color: var(--red-dark); }
 .page-title .heading { flex: 0 1 auto; min-width: 0; }
 .page-title > .summary { flex: 1; min-width: 0; color: var(--muted-ink); padding-bottom: var(--cap-lift); font-variant-numeric: tabular-nums; }
 /* The levels chart's one tag: what its shift includes (B + 光镊); a warning only when it is undefined. */
-.shift-tag { flex: 0 1 auto; min-width: 0; height: var(--control); align-content: center; padding: 0 var(--chip-pad-x) var(--cap-lift); border-radius: var(--radius); background: var(--bg); color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* A fluent .chip, a control high on the title row; its words cut where the row is short. */
+.shift-tag { flex: 0 1 auto; min-width: 0; height: var(--control); display: block; align-content: center; overflow: hidden; text-overflow: ellipsis; }
 /* The band under the status line (app.ts statusBand): always there, two lines high -- a solve's course (its nodes
  * and the line under them), else the model-scope notes cut to two lines (whole in its tooltip and in 详情). */
 .status-band { flex: none; height: calc(2 * var(--font-line)); display: flex; align-items: center; overflow: hidden; }
@@ -213,10 +211,6 @@ input[aria-invalid=true], input.invalid { border-color: var(--red-dark); }
 /* The F totals keep together: with the horizon beside the mode they move to their own row when narrow. */
 .population-data { flex: 1 0 auto; min-width: 0; display: flex; align-items: center; flex-wrap: wrap; gap: var(--row-gap) var(--section-gap); }
 .population-total { white-space: nowrap; color: var(--muted-ink); padding-bottom: var(--cap-lift); }
-input[type=range] { flex: 1 1 calc(3 * var(--control)); max-width: calc(5 * var(--control)); min-width: var(--control); height: var(--control); padding: 0; border: 0; background: transparent; cursor: pointer; appearance: none; }
-input[type=range]::-webkit-slider-runnable-track { height: var(--segment-rim); border-radius: var(--radius); background: var(--neutral-fill); }
-input[type=range]::-webkit-slider-thumb { appearance: none; width: var(--check-size); height: var(--check-size); margin-top: calc((var(--segment-rim) - var(--check-size)) / 2); border-radius: 50%; background: var(--accent); }
-input[type=range]:hover::-webkit-slider-thumb { background: var(--accent-hover); }
 
 /* ---------- the two-state readout (selection) -------------------------- */
 .state-selection-panel { flex: none; display: flex; flex-direction: column; gap: var(--row-gap); padding-top: var(--row-gap); border-top: var(--edge) solid var(--divider); }
@@ -244,12 +238,6 @@ input[type=range]:hover::-webkit-slider-thumb { background: var(--accent-hover);
 .details-card > details { padding: 0 var(--card-inset); }
 .details-card > details[open] { padding-bottom: var(--card-inset); }
 .details-card > details + details { border-top: var(--edge) solid var(--divider); }
-/* InfoTree's disclosure: its chevron, a control high. */
-details > summary { display: flex; align-items: center; gap: var(--row-gap); min-height: var(--control); padding-bottom: var(--cap-lift); list-style: none; cursor: pointer; font-weight: var(--heading-weight); }
-details > summary::-webkit-details-marker { display: none; }
-details > summary::before { content: ''; flex: none; width: var(--info-chevron-box); height: var(--info-chevron-box); background: var(--grey); -webkit-mask: var(--info-chevron-mask) center / 100% 100% no-repeat; mask: var(--info-chevron-mask) center / 100% 100% no-repeat; rotate: -90deg; }
-details[open] > summary::before { rotate: none; }
-details > summary > span { font-weight: 400; color: var(--muted-ink); }
 /* 跃迁矩元 (a fluent TableView, app.ts transitionTable$): nine rows high, then it scrolls; a row reads as a link to its pair. */
 .table-view.transition-table { max-height: calc(var(--table-header-h) + 9 * var(--table-row-h)); }
 .transition-table .table-row:not(.head) { cursor: pointer; }
@@ -276,13 +264,7 @@ details > summary > span { font-weight: 400; color: var(--muted-ink); }
 .monitor-controls > summary > button { font-weight: 400; }
 .monitor-tree { display: grid; gap: var(--row-gap); padding-bottom: var(--row-gap); }
 .monitor-f-row { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: var(--row-gap); align-items: start; padding: var(--row-gap) 0 var(--row-gap) calc(var(--info-chevron-box) + var(--row-gap)); }
-.monitor-list { display: flex; flex-wrap: wrap; gap: var(--row-gap); }
-/* The shared check button is borderless; its selection outline is a shadow. */
-.monitor-option.check { display: flex; align-items: center; gap: var(--check-gap); background: var(--bg); border: 0; padding: var(--pad-v) var(--field-text-inset); border-radius: var(--radius); cursor: pointer; }
-.monitor-option.check:is(:hover, :active) { background: var(--accent-tint); }
-.monitor-option.check[aria-checked="true"] { background: var(--selected); box-shadow: inset 0 0 0 var(--edge) var(--selection-edge); }
-.monitor-option.check[aria-checked="true"]:is(:hover, :active) { background: var(--selected-hover); }
-.monitor-option.check:disabled { background: var(--bg); box-shadow: none; }
+.monitor-list { row-gap: var(--row-gap); }
 .chart-caption { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: var(--row-gap) var(--section-gap); color: var(--muted-ink); }
 .chart-caption:empty { display: none; }
 .population-legend { display: inline-flex; align-items: center; gap: var(--row-gap); color: var(--text); }
@@ -318,7 +300,6 @@ details > summary > span { font-weight: 400; color: var(--muted-ink); }
 .space-legend { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: var(--edge) var(--row-gap); }
 .legend-item { display: inline-flex; align-items: center; gap: var(--row-gap); color: var(--text); white-space: nowrap; padding-bottom: var(--cap-lift); }
 button.legend-item { padding: 0 var(--field-text-inset) var(--cap-lift); color: var(--text); }
-button.legend-item.selected { background: var(--selected); border-color: var(--selected); }
 .legend-swatch { flex: none; width: calc(1.2 * var(--chip-pad-x)); height: var(--segment-rim); border-radius: var(--radius); }
 .legend-swatch.thick { height: calc(2 * var(--segment-rim)); }
 

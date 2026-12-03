@@ -25,18 +25,19 @@ test('linear-polarization arrows shrink through zero without a fixed-size head o
   }
 });
 
-test('monitor selection and hover change paint without changing shared-checkbox box metrics',async()=>{
-  const css=(await readFile(new URL('../style.css',import.meta.url),'utf8')).replace(/\/\*[\s\S]*?\*\//g,'');
-  const rules=[...css.matchAll(/([^{}]+)\{([^{}]+)\}/g)].filter(m=>m[1].includes('.monitor-option'));
-  const base=rules.find(m=>m[1].trim()==='.monitor-option.check');
-  assert.ok(base);assert.match(base[2],/border:\s*0\s*;/);
+test('monitor selection and hover change paint without changing the shared check box metrics',async()=>{
+  // The curves are fluent check boxes (no style of the workbench's own): their states repaint, never resize.
+  const strip=text=>text.replace(/\/\*[\s\S]*?\*\//g,'');
+  const own=strip(await readFile(new URL('../style.css',import.meta.url),'utf8'));
+  assert.ok(!own.includes('.monitor-option'),'the workbench styles its own check boxes again');
+  const css=strip(await readFile(new URL('../../desktop/ui/fluent.css',import.meta.url),'utf8'));
+  const rules=[...css.matchAll(/([^{}]+)\{([^{}]+)\}/g)].filter(m=>/(^|[\s,])\.check[:\[]/.test(m[1]));
+  assert.ok(rules.length>0);
   const geometry=/^(?:border(?:-(?:width|style|top|bottom|left|right))?|padding(?:-.+)?|margin(?:-.+)?|(?:min-|max-)?(?:width|height)|font(?:-.+)?|gap|transform|scale)$/;
-  for(const rule of rules.filter(m=>m[1].includes(':'))){
+  for(const rule of rules){
     for(const declaration of rule[2].split(';')){
       const property=declaration.split(':')[0].trim();
       assert.ok(!geometry.test(property),`${rule[1].trim()} changes ${property}`);
     }
   }
-  assert.ok(rules.some(m=>m[1].includes('[aria-checked="true"]')&&m[2].includes('box-shadow: inset')));
-  assert.ok(rules.every(m=>!m[1].includes('input:checked')),'uses the actual shared checkbox state');
 });

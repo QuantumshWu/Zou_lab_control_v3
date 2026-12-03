@@ -164,7 +164,7 @@ workbench.prepend(header,strip.root,statusBand);
 // row. The analysis pages hold data only; what it means is on 详情.
 const tabs=new TabWidget();tabs.root.classList.add('main-tabs');
 const page=(key:View,markup:string)=>{const node=element('div',`atom-page ${key}-page`);node.innerHTML=markup;return node;};
-const levelsPage=page('levels',`<div class="title-row page-title"><span class="shift-tag" id="shift-tag"></span><span class="shift-warning" id="shift-warning"></span><span class="spacer"></span><span id="levels-commands"></span></div>
+const levelsPage=page('levels',`<div class="title-row page-title"><span class="chip shift-tag" id="shift-tag"></span><span class="shift-warning" id="shift-warning"></span><span class="spacer"></span><span id="levels-commands"></span></div>
 <div class="population-toolbar" id="population-toolbar"></div><div class="chart-surface" id="levels-chart"></div>
 <div id="selection-readout" class="state-selection-panel"></div><section class="details-card" id="levels-details"></section>`);
 const dynamicsPage=page('dynamics',`<div class="title-row page-title"><span class="summary" id="dynamics-beams"></span><span id="dynamics-commands"></span></div>
@@ -412,7 +412,7 @@ function item(kind:ObjectKind,id:string,index:number,name:string,sub:string,enab
   div.append(button,...(toggle?[toggle]:[element('span','object-toggle-gap')]),remove);return div;
 }
 /** The tweezer's badge (tweezer.ts), in the scene list and the 3D legend. */
-function tweezerBadge():HTMLElement{const badge=element('span','tweezer-badge','光镊');badge.title='设为光镊：运动中原子所在的势阱';return badge;}
+function tweezerBadge():HTMLElement{const badge=element('span','chip tweezer-badge','光镊');badge.title='设为光镊：运动中原子所在的势阱';return badge;}
 async function removeObject(kind:ObjectKind,id:string):Promise<void>{
   if(kind==='reference'||kind==='level'){await removeReference(kind,id);return;}
   const object=(kind==='field'?scene.fields:scene.lasers).find(o=>o.id===id);if(!object)return;
@@ -1343,13 +1343,13 @@ function renderDynamicsControls(a:Analysis):void{
   monitors.append(summary);const list=element('div','monitor-tree');monitors.append(list);parent.append(monitors);
   monitorAll.disabled=d.monitoredStateIds.length===states.length;monitorNone.disabled=populationDisplayIds(d).length===0;
   // A derived curve: an F group's sum, or with motion 丢失.
-  const curveBox=(id:string,label:string)=>{const box=checkBox(label,on=>{d.monitorMode='manual';d.monitoredGroupIds=on?[...d.monitoredGroupIds!,id]:d.monitoredGroupIds!.filter(g=>g!==id);update();});box.dataset.monitorGroup=id;box.classList.add('monitor-option');setChecked(box,d.monitoredGroupIds!.includes(id));return box;};
+  const curveBox=(id:string,label:string)=>{const box=checkBox(label,on=>{d.monitorMode='manual';d.monitoredGroupIds=on?[...d.monitoredGroupIds!,id]:d.monitoredGroupIds!.filter(g=>g!==id);update();});box.dataset.monitorGroup=id;setChecked(box,d.monitoredGroupIds!.includes(id));return box;};
   const groupBox=(group:typeof POPULATION_GROUPS[number],label=group.label)=>curveBox(group.id,label);
   list.append(groupBox(POPULATION_GROUPS.find(g=>g.id==='F:excited')!),...motionOn()?[curveBox(LOSS_CURVE.id,`${LOSS_CURVE.label}（原子离开光阱）`)]:[]);
   for(const branch of stateTree(states)){
     const section=element('details','monitor-manifold');section.open=branch.heading==='5S₁/₂';section.append(element('summary','',branch.heading));
-    for(const F of branch.children??[]){const rowNode=element('div','monitor-f-row');const ids=F.leaves.map(l=>l.key),group=POPULATION_GROUPS.find(g=>g.members.length===ids.length&&g.members.every(id=>ids.includes(id)))!;rowNode.append(groupBox(group,`${F.heading} 总布居`));const choices=element('div','monitor-list');
-      for(const leaf of F.leaves){const box=checkBox(leaf.label,on=>{d.monitorMode='manual';d.monitoredStateIds=on?[...d.monitoredStateIds,leaf.key]:d.monitoredStateIds.filter(id=>id!==leaf.key);update();});box.dataset.monitor=leaf.key;box.classList.add('monitor-option');box.setAttribute('aria-label','观察 '+leaf.text);setChecked(box,d.monitoredStateIds.includes(leaf.key));choices.append(box);}
+    for(const F of branch.children??[]){const rowNode=element('div','monitor-f-row');const ids=F.leaves.map(l=>l.key),group=POPULATION_GROUPS.find(g=>g.members.length===ids.length&&g.members.every(id=>ids.includes(id)))!;rowNode.append(groupBox(group,`${F.heading} 总布居`));const choices=element('div','checks monitor-list');
+      for(const leaf of F.leaves){const box=checkBox(leaf.label,on=>{d.monitorMode='manual';d.monitoredStateIds=on?[...d.monitoredStateIds,leaf.key]:d.monitoredStateIds.filter(id=>id!==leaf.key);update();});box.dataset.monitor=leaf.key;box.setAttribute('aria-label','观察 '+leaf.text);setChecked(box,d.monitoredStateIds.includes(leaf.key));choices.append(box);}
       rowNode.append(choices);section.append(rowNode);
     }list.append(section);
   }
@@ -1485,12 +1485,12 @@ function renderSpaceLegend(a:Analysis):void{
   const swatch=(colour:string,thick=false,dashed=false)=>`<span class="legend-swatch${thick?' thick':''}" style="background:${dashed?`repeating-linear-gradient(90deg, ${colour} 0 3px, transparent 3px 5px)`:colour}"></span>`;
   const isSelected=(kind:'field'|'laser',id:string)=>selection.kind===kind&&selection.id===id;
   const items=[`<span class="legend-item total">${swatch('var(--field-ink)',true)}<span>${fields.length>1?'合成 B':'B'} <b class="slot field">${zero?'0 G':withUnit(a.fieldMagnitudeG,'G',{digits:4})}</b></span></span>`];
-  if(fields.length>1)for(const f of fields)items.push(`<button class="quiet legend-item${isSelected('field',f.id)?' selected':''}" data-field-id="${esc(f.id)}">${swatch('var(--field-ink)')}<span>${esc(f.name)} <b class="slot field">${withUnit(f.magnitudeG,'G',{digits:4})}</b></span></button>`);
+  if(fields.length>1)for(const f of fields)items.push(`<button class="quiet legend-item${isSelected('field',f.id)?' active':''}" data-field-id="${esc(f.id)}">${swatch('var(--field-ink)')}<span>${esc(f.name)} <b class="slot field">${withUnit(f.magnitudeG,'G',{digits:4})}</b></span></button>`);
   for(const l of scene.lasers.filter(l=>l.enabled)){
     const p=a.polarizations[l.id],chosen=isSelected('laser',l.id),detail=chosen&&p?` · ∠(k, B) <b class="slot angle">${formatNumber(p.angleToBDeg,{places:1})}°</b> · σ⁻ <b class="slot percent">${populationPercent(p.minus)}</b> · π <b class="slot percent">${populationPercent(p.pi)}</b> · σ⁺ <b class="slot percent">${populationPercent(p.plus)}</b>`:'';
 
-    const badge=l.id===scene.tweezerId?'<span class="tweezer-badge">光镊</span>':'';
-    items.push(`<button class="quiet legend-item${chosen?' selected':''}" data-laser-id="${esc(l.id)}">${swatch(laserColour(scene,l.id),false,!!l.reflection)}<span>${esc(l.name)}${badge}${detail}</span></button>`);
+    const badge=l.id===scene.tweezerId?'<span class="chip tweezer-badge">光镊</span>':'';
+    items.push(`<button class="quiet legend-item${chosen?' active':''}" data-laser-id="${esc(l.id)}">${swatch(laserColour(scene,l.id),false,!!l.reflection)}<span>${esc(l.name)}${badge}${detail}</span></button>`);
   }
   const markup=items.join('');if($('space-legend').innerHTML!==markup)$('space-legend').innerHTML=markup;
 }
