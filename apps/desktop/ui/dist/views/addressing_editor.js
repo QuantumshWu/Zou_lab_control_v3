@@ -70,8 +70,6 @@ const pathWords = (path) => path.map(at => at + 1).join(".");
 const isWait = (period) => !period.gates.length;
 /** A gate with nothing chosen yet (Add period, Add entry): the library's first shape. */
 const newGate = (shape) => ({ tones: [], shape, scale: 0, phase: 0 });
-/** A new wait's length: one microsecond (the operator types its own). */
-const NEW_WAIT_NS = 1000;
 // ------------------------------------------------------------------ the window
 class AddressingEditorWindow {
     ctx;
@@ -108,7 +106,7 @@ class AddressingEditorWindow {
     // Program
     program;
     addPeriod = command("Add period", () => this.addPeriodAfter(false), { title: "A period after the picked one: gates that start together (one to begin with)" });
-    addWait = command("Add wait", () => this.addPeriodAfter(true), { title: "A period with no gates after the picked one: every tone at its idle for its length" });
+    addWait = command("Add wait", () => this.addPeriodAfter(true), { title: "A period with no gates after the picked one: every tone at its idle for the length typed in its Duration" });
     addEntry = command("Add entry", () => this.addGateTo(), { title: "A gate in the picked period: a shape on some tones, from the period's start" });
     group = command("Repeat", () => this.groupOrUngroup(), { words: ["Repeat", "Ungroup"] });
     up = command("Move up", () => this.move(-1));
@@ -181,9 +179,10 @@ class AddressingEditorWindow {
                 commit: (entry, text) => this.editGate(entry, gate => { gate.scale = this.number(text, true) ?? gate.scale; }) },
             { key: "phase", fit: CODE_SAMPLE, editable: entry => entry.kind === "gate", title: "Phase (code)", text: entry => entry.kind === "gate" ? code(entry.item.phase) : "",
                 commit: (entry, text) => this.editGate(entry, gate => { gate.phase = this.number(text, true) ?? gate.phase; }) },
-            // A wait's length is typed; a period's is its longest shape's, a gate's its shape's, a block's all its periods'.
+            // A wait's length is typed; every row shows its length as the compiler gives it ("—" where the draft leaves it open).
             { key: "duration", fit: TIME_SAMPLE, title: "Duration (µs)", editable: entry => entry.kind === "period" && isWait(entry.item),
-                text: entry => { const ns = this.lengthOf(entry); return ns === null ? "" : inUnit(ns, this.timeScale()); },
+                text: entry => { const ns = this.lengthOf(entry); return ns === null ? "—" : inUnit(ns, this.timeScale()); },
+                draft: entry => entry.kind === "period" && entry.item.duration_ns ? inUnit(entry.item.duration_ns, this.timeScale()) : "",
                 commit: (entry, text) => { const value = this.number(text, false); if (value !== null && entry.kind === "period")
                     this.editPeriod(entry.path, period => { period.duration_ns = Math.round(value * this.timeScale()); }); } },
         ], entry => entry.key, entry => ({ block: entry.kind === "block", period: entry.kind === "period", gate: entry.kind === "gate", wait: entry.kind === "period" && isWait(entry.item) }), { column: "step", deepest: 2, depth: entry => entry.kind === "gate" ? entry.path.length : entry.path.length - 1,
@@ -381,16 +380,14 @@ class AddressingEditorWindow {
             return `${pathWords(entry.path)} · Repeat`;
         return `${pathWords(entry.path)} · ${isWait(entry.item) ? "Wait" : "Period"}`;
     }
-    /** How long a row plays, as the device places it: a gate its shape, a period its longest gate (a wait its own
-     * length), a block its periods times its count; null where a shape is not in the library yet. */
+    /** How long a row plays, as the compiler says (awgs[].durations): null where the draft does not settle it. */
     lengthOf(entry) {
-        const shapes = new Map(this.shapes().map(shape => [shape.name, shape.duration_ns]));
-        const period = (item) => isWait(item) ? item.duration_ns ?? 0 : Math.max(0, ...item.gates.map(gate => shapes.get(gate.shape) ?? 0));
-        if (entry.kind === "gate")
-            return shapes.get(entry.item.shape) ?? null;
-        if (entry.kind === "period")
-            return period(entry.item);
-        return entry.item.repeat * entry.item.items.reduce((sum, item) => sum + period(item), 0);
+        const lengths = this.output()?.durations ?? [];
+        const top = lengths[entry.path[0]];
+        if (entry.kind === "block")
+            return top?.duration_ns ?? null;
+        const period = (entry.path.length === 2 ? top?.items?.[entry.path[1]] : top);
+        return entry.kind === "gate" ? period?.gates?.[entry.gate] ?? null : period?.duration_ns ?? null;
     }
     /** A gate's tones by their names, in a check combo; a block's and a period's cell empty. */
     tonesCell(entry, cell, fresh) {
@@ -469,7 +466,8 @@ class AddressingEditorWindow {
     /** A period (or a wait) after the picked row's period -- in its block when it is a block's -- or after the picked
      * block, else at the end. */
     addPeriodAfter(wait) {
-        const period = wait ? { gates: [], duration_ns: NEW_WAIT_NS } : { gates: [newGate(this.shapes()[0]?.name ?? "")] };
+        // A new wait has no length: a draft (the device lists it) until the operator types one in its Duration cell.
+        const period = wait ? { gates: [] } : { gates: [newGate(this.shapes()[0]?.name ?? "")] };
         const entry = this.picked();
         this.setProgram(items => {
             if (entry && entry.kind !== "block" && entry.path.length === 2) {

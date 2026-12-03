@@ -52,10 +52,19 @@ function compile(items){
   items.forEach((item,at)=>{if('repeat' in item)for(let n=0;n<item.repeat;n++)item.items.forEach((inner,number)=>place(inner,[at,number]));else place(item,[at])});
   return {lanes:[...lanes].sort((a,b)=>a[0]-b[0]).map(([tone,spans])=>({tone,spans})),duration_ns:cursor};
 }
+/** The compiler's lengths row for row (test data only): a gate its shape, a period its longest gate, a wait its own
+ * (a positive multiple of 4 ns, else null), a block its periods' sum times its count; null where one is open. */
+function durations(items){
+  const length=name=>{const shape=shapes.find(s=>s.name===name);return shape?shape.samples_amplitude.length*shape.sample_ns:null};
+  const period=p=>{const gates=p.gates.map(g=>length(g.shape));
+    const own=p.gates.length?(gates.includes(null)?null:Math.max(...gates)):(p.duration_ns>0&&p.duration_ns%4===0?p.duration_ns:null);return {duration_ns:own,gates}};
+  return items.map(item=>{if(!('repeat' in item))return period(item);const inner=item.items.map(period);
+    return {duration_ns:inner.length&&item.repeat>=1&&!inner.some(p=>p.duration_ns===null)?item.repeat*inner.reduce((sum,p)=>sum+p.duration_ns,0):null,items:inner}});
+}
 const tone=index=>({index,frequency_hz:85_000_000+index*250_000,idle:0,phase:index*300,label:index%7===0?`row ${index/7}`:'',note:index===48?'重排使能=0 with segments: its sequence was not loaded':null});
 function output(awg,items,more={}){
   const {lanes,duration_ns}=compile(items);
-  return {awg,label:`AWG${awg} (DAC${awg+1})`,trigger_input:awg?'DIO8':'DIO7',tones:range(0,awg?14:49).map(tone),program:items,lanes,
+  return {awg,label:`AWG${awg} (DAC${awg+1})`,trigger_input:awg?'DIO8':'DIO7',tones:range(0,awg?14:49).map(tone),program:items,durations:durations(items),lanes,
     compiled:{ok:true,issues:[],duration_ns,segments_used:Math.ceil(duration_ns/SEGMENT_NS),segments_limit:4096,peak_sum:28_000,peak_segment:1234},
     amplitude_limit:32767,armed:true,started:false,safe:false,...more};
 }
@@ -135,8 +144,8 @@ try {
    const fresh={tones:[],shape:'gauss',scale:0,phase:0};
    t.pick(t.rows()[1]);t.button('Add period').click();
    equal(lastProgram().items[1],{gates:[fresh]},'a period after the picked gate\'s');
-   t.pick(t.rows()[0]);t.button('Add wait').click();equal(lastProgram().items[1],{gates:[],duration_ns:1000},'a wait after the picked period');
-   t.pick(t.rows()[6]);t.button('Add wait').click();equal(lastProgram().items[3].items[1],{gates:[],duration_ns:1000},'a wait in the block, after its period');
+   t.pick(t.rows()[0]);t.button('Add wait').click();equal(lastProgram().items[1],{gates:[]},'a wait after the picked period');
+   t.pick(t.rows()[6]);t.button('Add wait').click();equal(lastProgram().items[3].items[1],{gates:[]},'a wait in the block, after its period');
    t.pick(t.rows()[7]);t.button('Add entry').click();equal(lastProgram().items[3].items[0].gates,[program[3].items[0].gates[0],fresh,program[3].items[0].gates[1]],'an entry after the picked gate');
    t.pick(t.rows()[4]);t.button('Add entry').click();equal(lastProgram().items[2],{gates:[fresh]},'an entry in a wait: a period, its length its gates\'');
    t.pick(t.rows()[5]);assert(t.button('Add entry').disabled,'Add entry on a block');
@@ -155,9 +164,12 @@ try {
  });
  await check('an empty entry (Add entry) is a draft: the compiler\'s issue is listed and Write is held, the row kept',async()=>{
    const empty={tones:[],shape:'gauss',scale:0,phase:0};
-   const awg0=output(0,[...program,period(empty)],{compiled:{...output(0,program).compiled,ok:false,issues:['AWG0 (DAC1) row 9, gate 1 has no tones']}});
+   const awg0=output(0,[...program,period(empty),{gates:[]},period(gate(range(0,7),'gone',100))],{compiled:{...output(0,program).compiled,ok:false,issues:['AWG0 (DAC1) row 9, gate 1 has no tones']}});
    t.notify(state({awgs:[awg0,output(1,program.slice(0,2))]}));await frame();
-   equal(t.rows().length,ROWS.length+2,'the empty period\'s rows');equal(t.rows().at(-1).querySelector('.check-combo-text').textContent,'no tones','its tones');
+   equal(t.rows().length,ROWS.length+5,'the drafts\' rows');equal(t.rows()[ROWS.length+1].querySelector('.check-combo-text').textContent,'no tones','its tones');
+   // A length the draft leaves open is the compiler's null, shown "—": a new wait without one, a shape not in the library.
+   equal(t.rows().slice(ROWS.length+2).map(r=>r.querySelector('[data-column="duration"]').textContent),['—','—','—'],'open lengths');
+   equal(t.rows()[ROWS.length].querySelector('[data-column="duration"]').textContent,'7.936','an empty entry\'s period: its shape\'s length');
    equal([...t.page().querySelectorAll('.addr-issue')].map(n=>n.textContent),['AWG0 (DAC1) row 9, gate 1 has no tones'],'the issue');
    assert(t.button('Write to card').disabled&&t.button('Write to card').title.startsWith('AWG0 (DAC1): AWG0 (DAC1) row 9, gate 1 has no tones'),'Write not held');
    t.notify(state());await frame();
