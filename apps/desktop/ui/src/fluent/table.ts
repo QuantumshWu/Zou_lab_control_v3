@@ -2,13 +2,15 @@ import { element, setText, setTitle, token } from "./dom.js";
 import { fontOf, measurer } from "./elide.js";
 
 /** A column: its words, its text (a typed one: what its editor starts from, and what it does with the text typed),
- * or a control the owner keeps in the cell (`control`, told the cell is new the first time).  Its width is declared,
+ * its marked-up words (`markup`: words with sub- and superscripts or a formula, laid out as a text cell's words --
+ * the same padding, its capitals on the row's middle --, set again only when they change), or a control the owner
+ * keeps in the cell (`control`, told the cell is new the first time; a cell an edge of air above and below it).  Its width is declared,
  * never taken from what it holds now: as wide as its header and `fit` (the widest text it shows, e.g. "-32768") or
  * `width` (a CSS length, for a control), and `grow` its share of the table's room beyond that.  So a value with more
  * digits, a cell being typed into or a control's words never move a column; a text wider than its column ends in
  * an ellipsis, whole in its tooltip. */
 export type TableColumn<R> = {
-  key: string; title: string; left?: boolean; text?(row: R): string; draft?(row: R): string; commit?(row: R, text: string): void; editable?(row: R): boolean;
+  key: string; title: string; left?: boolean; text?(row: R): string; markup?(row: R): string; draft?(row: R): string; commit?(row: R, text: string): void; editable?(row: R): boolean;
   control?(row: R, cell: HTMLElement, fresh: boolean): void; tip?(row: R): string;
   fit?: string; width?: string; grow?: number;
 };
@@ -144,6 +146,7 @@ export class TableView<R> {
       const cell = entry.cells.get(column.key)!;
       if (column.tip) setTitle(cell, column.tip(entry.row));
       if (column.control) { column.control(entry.row, cell, fresh); continue; }
+      if (column.markup) { const markup = column.markup(entry.row); if (cell.dataset.markup !== markup) { cell.dataset.markup = markup; cell.innerHTML = markup; } continue; }
       if (this.editing?.key === this.keyOf(entry.row) && this.editing.column === column.key) continue;
       setText(cell, column.text?.(entry.row) ?? "");
     }

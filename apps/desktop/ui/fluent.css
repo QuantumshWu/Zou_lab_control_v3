@@ -563,6 +563,9 @@ dialog.dialog::backdrop { background: transparent; }
   padding: 0 var(--chip-pad-x) var(--cap-lift); border-radius: var(--radius); background: var(--bg); white-space: nowrap;
 }
 .chip-shape { color: var(--muted-ink); }
+/* A chip among words (a name's badge in a line): its box overhangs the line instead of making it taller -- a taller
+ * line box moved the words beside it off the middle --, its words on the line's baseline. */
+.chip.inline { margin-top: calc((var(--font-line) + var(--cap-lift) - var(--chip-h)) / 2); margin-bottom: calc((var(--font-line) - var(--cap-lift) - var(--chip-h)) / 2); }
 .legend-empty { display: flex; align-items: center; height: var(--chip-h); padding: 0 var(--chip-pad-x) var(--cap-lift); color: var(--muted-ink); }
 
 /* ---------- FluentSelectionGrid ---------------------------------------- */

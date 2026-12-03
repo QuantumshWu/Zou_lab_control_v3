@@ -157,6 +157,14 @@ export class TableView {
                 column.control(entry.row, cell, fresh);
                 continue;
             }
+            if (column.markup) {
+                const markup = column.markup(entry.row);
+                if (cell.dataset.markup !== markup) {
+                    cell.dataset.markup = markup;
+                    cell.innerHTML = markup;
+                }
+                continue;
+            }
             if (this.editing?.key === this.keyOf(entry.row) && this.editing.column === column.key)
                 continue;
             setText(cell, column.text?.(entry.row) ?? "");
