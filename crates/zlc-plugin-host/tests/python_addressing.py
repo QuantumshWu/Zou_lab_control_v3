@@ -940,6 +940,82 @@ class RealCard(unittest.TestCase):
         self.assertEqual(lines[-2:], ['WinDriver6 service: Running', 'WDAPI1020.dll in System32: present'])
 
 
+class ConfigFile(unittest.TestCase):
+    """Save configuration / Open configuration: the draft as a file the operator names, through the same reader and
+    writer as a card's saved configuration (ConfigStore).  The file is written here by Python, not the native helper."""
+
+    def setUp(self):
+        from unittest import mock
+        from zlc_durable.readable import readable_json_bytes
+
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        writer = mock.patch('zlc_atom.devices.addressing.store.write_readable_json',
+                            lambda path, tree: pathlib.Path(path).write_bytes(readable_json_bytes(tree)))
+        writer.start()
+        self.addCleanup(writer.stop)
+        self.card, self.backend = card()
+        self.card.editor.open(None)
+        command('import_shape', self.card, path=self.path('g.txt', b'0.5\n1\n0.5\n'), sample_ns=8, name='gauss')
+        command('set_tones', self.card, awg=1, tones=[{'index': 2, 'frequency_hz': 80_000_000, 'idle': 40, 'phase': 3, 'label': 'atom B'}])
+        command('set_program', self.card, awg=1, items=json.dumps(
+            [{'gates': [], 'duration_ns': 16}, {'repeat': 2, 'items': [{'gates': [{'tones': [2], 'shape': 'gauss', 'scale': 900}]}]}]))
+        self.config = self.card.editor.draft
+
+    def path(self, name, data=None):
+        path = pathlib.Path(self.folder.name) / name
+        if data is not None:
+            path.write_bytes(data)
+        return str(path)
+
+    def test_save_then_open_gives_the_same_draft_and_writes_nothing_to_the_card(self):
+        target = self.path('lab.json')
+        state = command('save_config', self.card, path=target)
+        self.assertIn('Configuration saved to lab.json', state['status'])
+        document = json.loads(pathlib.Path(target).read_text(encoding='utf-8'))
+        self.assertEqual((document['format'], document['version']), ('zlc.addressing.configuration', 5))
+        command('set_program', self.card, awg=1, items='[]')
+        command('remove_shape', self.card, name='gauss')
+        before = len(self.backend.calls)
+        state = command('open_config', self.card, path=target)
+        self.assertEqual(self.card.editor.draft, self.config)
+        self.assertEqual(len(self.backend.calls), before, 'opening a file writes nothing to the card')
+        self.assertTrue(state['dirty'])
+        self.assertIn('Draft is the configuration in lab.json; card unchanged: Write to card writes it', state['status'])
+        self.assertEqual(state['awgs'][1]['durations'][1]['duration_ns'], 48)
+        files = self.card.editor.catalog()['files']
+        self.assertEqual((files['save_config']['save'], files['save_config']['filter'], files['open_config']['save']),
+                         (True, 'Addressing configuration (*.json)', False))
+
+    def test_a_file_that_cannot_be_read_is_refused_and_the_draft_stays(self):
+        good = json.loads(json.dumps(config_json(self.config)))
+        for name, data, said in (('old.json', json.dumps(dict(good, version=4)).encode(), 'version 5'),
+                                 ('broken.json', b'{"format": ', 'cannot be read'),
+                                 ('gap.json', json.dumps(dict(good, awgs=[good['awgs'][0], dict(good['awgs'][1], program=[
+                                     {'gates': [{'tones': [2], 'shape': 'gauss', 'scale': 1, 'gap_ns': 8}]}])])).encode(), 'gap_ns')):
+            with self.assertRaisesRegex(ValueError, said):
+                command('open_config', self.card, path=self.path(name, data))
+            self.assertEqual(self.card.editor.draft, self.config, name)
+        with self.assertRaisesRegex(ValueError, 'no configuration file at'):
+            command('open_config', self.card, path=self.path('missing.json'))
+        self.assertEqual(self.card.editor.draft, self.config)
+
+    def test_a_saved_file_is_what_a_card_restores_one_reader_one_writer(self):
+        from unittest import mock
+        from zlc_atom.devices.addressing.store import ConfigStore
+
+        target = self.path('lab.json')
+        reads = []
+        original = ConfigStore.load
+        with mock.patch.object(ConfigStore, 'load', lambda store: reads.append(store.path.name) or original(store)):
+            command('save_config', self.card, path=target)
+            command('open_config', self.card, path=target)
+            restored, backend = card(InMemoryPxie(TEST_CARDS), store=ConfigStore(target))
+        self.assertEqual(reads, ['lab.json', 'lab.json'], 'the editor and the open read through ConfigStore.load')
+        self.assertEqual(restored.saved, self.config)
+        self.assertIn(('awg_sequency_num_set', 0x170000, 1, 8), backend.calls, 'the file written back to the card at its open')
+
+
 class Saved(unittest.TestCase):
     """The saved configuration between opens (its file in a temporary folder; the native helper writes it)."""
 

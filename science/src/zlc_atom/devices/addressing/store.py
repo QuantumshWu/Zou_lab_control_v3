@@ -7,6 +7,9 @@ state, so it lives where the running program keeps such state, the checkout's
 choices and the simulation its startup phase), one readable JSON document per card:
 ``.local/addressing/<name>.json``, the name the card's location gives (``location.row_name``),
 never its bus number, which can change.
+
+The same two functions read and write a configuration file the operator names (the editor's Save configuration /
+Open configuration): one format, ``zlc.addressing.configuration`` at its current version, one implementation.
 """
 
 from __future__ import annotations
@@ -24,7 +27,7 @@ def _file_name(key: str) -> str:
 
 
 class ConfigStore:
-    """One device row's saved configuration file."""
+    """One configuration file: a device row's saved one, or one the operator saves or opens."""
 
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
@@ -41,7 +44,7 @@ class ConfigStore:
         try:
             return config_from_json(strict_json_loads(self.path.read_text(encoding="utf-8"), str(self.path)))
         except (OSError, ValueError, TypeError, KeyError) as error:
-            raise ValueError(f"the saved configuration {self.path} cannot be read: {error}") from error
+            raise ValueError(f"the configuration file {self.path} cannot be read: {error}") from error
 
     def save(self, config: CardConfig) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)

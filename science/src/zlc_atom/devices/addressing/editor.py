@@ -29,6 +29,7 @@ from .config import (AMPLITUDE_LIMIT, AWGS, INT32_MAX, INT32_MIN, SEGMENT_LIMIT,
                      AwgConfig, CardConfig, Period, Repeat, Shape, Tone, awg_index, integer, periods, program_from_json,
                      program_json, with_gates,
                      shape_from_samples, trigger_words)
+from .store import ConfigStore
 from .vendor_csv import IDLE_NOT_LOADED, export_table, import_table
 
 if TYPE_CHECKING:
@@ -43,6 +44,8 @@ _FILES = {
     "import_csv": (False, "hardware_config.csv", "Vendor table (*.csv)", "Import vendor table"),
     "export_csv": (True, "hardware_config.csv", "Vendor table (*.csv)", "Export vendor table"),
     "import_shape": (False, "", "Shape points (*.csv *.txt)", "Import shape"),
+    "save_config": (True, "addressing_configuration.json", "Addressing configuration (*.json)", "Save configuration"),
+    "open_config": (False, "", "Addressing configuration (*.json)", "Open configuration"),
 }
 _TONE_NAMES = ("index", "frequency_hz", "idle", "phase", "label", "remove")
 _NUMBER = re.compile(r"[-+]?(\d+(\.\d*)?|\.\d+)([eE][-+]?\d+)?")
@@ -423,6 +426,29 @@ class AddressingEditor:
         target.write_bytes(data)
         self._say(f"{AWGS[awg]['label']}: {len(config.tones)} tones written to {target.name}")
 
+    def save_config(self, path: str) -> None:
+        """The whole draft -- both outputs' tone tables and programs and the shape library -- as a configuration file,
+        in the format a card keeps its saved configuration in (the same writer)."""
+
+        target = ConfigStore(path)
+        target.save(self.draft)
+        self._say(f"Configuration saved to {target.path.name}: both outputs and {len(self.draft.shapes)} shapes; card unchanged")
+
+    def open_config(self, path: str) -> None:
+        """A configuration file as the draft, in place of the one being edited (the same reader as the card's restore).
+        Nothing is written to the card: Write to card does that.  A file that cannot be read is refused, saying why,
+        and the draft stays as it was."""
+
+        source = ConfigStore(path)
+        config = source.load()
+        if config is None:
+            raise ValueError(f"there is no configuration file at {source.path}")
+        self.draft = config
+        self._notes = ({}, {})
+        issues = sum(len(compiled.issues) for compiled in self.compiled())
+        self._say(f"Draft is the configuration in {source.path.name}; card unchanged: Write to card writes it"
+                  + (f" ({issues} issues to settle first)" if issues else ""), "warning" if issues else "idle")
+
     # --------------------------------------------------------------- device
     def write(self) -> None:
         self.card.write(self.draft)
@@ -563,6 +589,12 @@ EDITOR_COMMANDS = (
             "card's shape library, sample_ns ns per point; name defaults to the file's name.", _card_command("import_shape"),
             (_PATH, _int("sample_ns", "Length per point (ns)", required=True), AuthoringField("name", "str", "Name")),
             file=FileParam("path", "read")),
+    Command("editor_save_config", "Save the whole draft (both outputs' tone tables and programs, the shape library) as a "
+            "configuration file (zlc.addressing.configuration, the format a card's saved configuration is kept in).",
+            _card_command("save_config"), (_PATH,), file=FileParam("path", "write")),
+    Command("editor_open_config", "Open a configuration file as the draft, replacing the one being edited; the card is not "
+            "written (Write to card does). A file that cannot be read is refused and the draft stays.",
+            _card_command("open_config"), (_PATH,), file=FileParam("path", "read")),
     Command("editor_set_shape", "Change a shape: its name (and every gate that plays it) and/or its length per point "
             "(sample_ns, a positive multiple of 4 ns); a value left out stays.", _card_command("set_shape"),
             (AuthoringField("name", "str", "Shape", required=True), AuthoringField("new_name", "str", "New name"),

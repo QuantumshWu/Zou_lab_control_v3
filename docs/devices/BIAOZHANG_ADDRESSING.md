@@ -150,6 +150,7 @@ period 时长 = 其中最长形状的时长，短的形状播完后该分量回�
 - 「Write to card」成功后，配置（含形状样点）保存为 `.local/addressing/<由位置推出的行名>.json`（`zlc.addressing.configuration` 版本 1，
   可读 JSON，原子写入）。文件名由卡的位置推出（与行名相同），不用总线号。先保存、保存成功才记为保存配置；保存失败时报“已写入板卡但未保存”，草稿保持 dirty，下次打开写回的仍是之前保存的配置。
 - 打开时写回保存的配置并进入等触发；文件读不了或当前分量模式装不下时，卡保持全部关断，原因显示在编辑器状态里（文件保留）。
+- 整份配置存成文件、以后再载入（像 pulse 文件、SLM 的 science context）：编辑器的 Save configuration（`editor_save_config {path}`）把当前草稿——两路分量表、period 程序和形状库——写成 `zlc.addressing.configuration` 文件（与每块卡的保存配置同一格式、同一写入函数）；Open configuration（`editor_open_config {path}`）读文件替换草稿，不写卡（确认后再「Write to card」），读不了（版本不符、格式错误、文件不存在）就拒绝并说明，草稿不变。
 - Stop all（物理输出 `addressing`）= 全部关断，可并发于正在执行的命令；两路的每一步都会尝试，全部成功才算已关断（`safe`），否则报告每个失败的步骤；窗口显示已关断，再「Write to card」恢复。关闭设备不改变输出。
 - 运行记录：设备的 `snapshot()` 每次运行由工作台采集一次，写入运行的 apparatus：配置摘要（digest、每路分量数、程序行数、段数、推出的格子 grid_ns、
   峰值和、来源表名、形状名）与卡状态（`armed` / `started (plays once)` / `off` / 非保存配置）。不记录逐段数组，不逐发记录。
