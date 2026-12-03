@@ -48,7 +48,7 @@ pub(crate) fn batch_size(current: usize, needs: &[f64]) -> usize {
 }
 
 /// The trajectories the product stops at (`LIMIT_P_pilot_spread.md` §4.2 item 2) on these
-/// accounts, its own stop (`Ledger::stop`) and its own batches (`batch_size` on `need_of`, the unseen share's count
+/// accounts, its own stop (`Ledger::stop`) and its own batches (`batch_size` on `need_on`, the unseen share's count
 /// beside), each look's statistics carried from the `read_on` trajectories it was read on as N^{−1/2}, its groups
 /// as N/`GROUP`; from `start` trajectories. None where some look the model leaves room in (A < ε) has none left
 /// (A² + c² ≥ ε²: not standable, spec item 3), or the stop is not reached by `MOST_TRAJECTORIES`. A look with A ≥ ε

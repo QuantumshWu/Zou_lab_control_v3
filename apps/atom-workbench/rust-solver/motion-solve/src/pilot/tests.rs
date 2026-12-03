@@ -1,6 +1,6 @@
 use motion_core::larger;
 use super::*;
-use crate::looks::need_of;
+use crate::looks::{need_on, own_interval};
 use crate::testkit::{outcome, reading, tally, trajectory};
 use motion_atom::Trap;
 use motion_step::Fate;
@@ -222,7 +222,7 @@ fn the_prices_pick_stand_double_and_finer() {
 }
 
 /// The decision (spec 4.3 (c)): a look with model room (A < ε) and none left with the step (A² + c² ≥ ε²) makes the level
-/// not standable -- the count none --, not dropped from the count as `need_of` drops it; a look with A ≥ ε is not
+/// not standable -- the count none --, not dropped from the count as `need_on` drops it; a look with A ≥ ε is not
 /// chased at any τ and leaves the count alone.
 #[test]
 fn no_room_is_not_standable() {
@@ -233,7 +233,7 @@ fn no_room_is_not_standable() {
         account: Account { model, step, statistics: 0.02, target: 1.0 },
         read: Read { x: model.hypot(step), se: 0.01, nu: 10.0 },
     };
-    assert!(need_of(88, &Estimate { value: 0.0, se: Some(0.01), groups: 11 }, 1.0 - 0.25 - 0.81).is_none(), "need_of drops it");
+    assert!(need_on(88, own_interval(&Estimate { value: 0.0, se: Some(0.01), groups: 11 }), 1.0 - 0.25 - 0.81).is_none(), "need_on drops it");
     assert_eq!(crate::product::stop_count(&[look(0.5, 0.9), look(0.1, 0.1)], 88, 88), None, "no room: not standable");
     assert_eq!(crate::product::stop_count(&[look(0.5, 0.5), look(0.1, 0.1)], 88, 88), Some(88));
     assert_eq!(crate::product::stop_count(&[look(1.2, 0.5), look(0.1, 0.1)], 88, 88), Some(88), "A ≥ ε: not chased");

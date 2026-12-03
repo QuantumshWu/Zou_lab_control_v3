@@ -127,14 +127,9 @@ pub(crate) fn own_interval(estimate: &Estimate) -> f64 {
 }
 
 /// The trajectories a look needs (`18_solve.md` §4; the old engine's `Look::need`, solve.rs l.5358–5367): its interval
-/// at one look -- falling as N^{−1/2} -- within its room ε² − A² − c², from the n trajectories it is read on:
-/// n·S₁²/room. None where no room is left (the look is not chased); unbounded where the interval is unread.
+/// S at one look (`interval`) -- falling as N^{−1/2} -- within its room ε² − A² − c², from the n trajectories it is
+/// read on: n·S²/room. None where no room is left (the look is not chased); unbounded where the interval is unread.
 /// (The family's Šidák tail is the evidence's, `Look::read`, not the need's: AUDIT2_FINAL D9.)
-pub(crate) fn need_of(n: usize, estimate: &Estimate, room: f64) -> Option<f64> {
-    need_on(n, own_interval(estimate), room)
-}
-
-/// `need_of` on the interval S given: n·S²/room; none without room.
 pub(crate) fn need_on(n: usize, s: f64, room: f64) -> Option<f64> {
     (room > 0.0).then(|| n as f64 * s * s / room)
 }

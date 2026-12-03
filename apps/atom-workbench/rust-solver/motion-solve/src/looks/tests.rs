@@ -86,14 +86,14 @@ fn evidence_reads_the_estimates_se() {
 /// A look's need is n·S₁²/room at one look's interval (AUDIT2_FINAL D9; the old engine's `Look::need`), the same
 /// however many looks the ledger holds; none without room, unbounded while unread.
 #[test]
-fn need_of_takes_one_looks_interval() {
+fn the_need_takes_one_looks_interval() {
     let e = Estimate { value: 0.4, se: Some(0.01), groups: 11 };
     let s1 = e.interval(two_sided_tail(), 1).unwrap();
-    let need = need_of(88, &e, 0.0025 - 0.0009).unwrap();
+    let need = need_on(88, own_interval(&e), 0.0025 - 0.0009).unwrap();
     assert_eq!(need, 88.0 * s1 * s1 / (0.0025 - 0.0009));
     assert!(s1 < e.interval(two_sided_tail(), 4000).unwrap());
-    assert_eq!(need_of(88, &e, 0.0), None);
-    assert_eq!(need_of(88, &Estimate { se: None, ..e }, 1.0), Some(f64::INFINITY));
+    assert_eq!(need_on(88, own_interval(&e), 0.0), None);
+    assert_eq!(need_on(88, own_interval(&Estimate { se: None, ..e }), 1.0), Some(f64::INFINITY));
 }
 
 /// The account's S is the look's own interval, at one look (the old engine's `shown_statistics`, `interval`), whatever
