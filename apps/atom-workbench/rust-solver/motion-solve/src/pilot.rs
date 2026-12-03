@@ -162,6 +162,27 @@ pub(crate) fn step_verdict(reads: &[Read]) -> Verdict {
     }
 }
 
+/// CHECK8 §7 (the stage log's only): a level's runs by their fate -- held, lost, unresolved, failed -- with the median
+/// and the latest end time of each that ended early.
+fn fates(runs: &[&(Trajectory, Outcome)]) -> String {
+    use motion_step::Fate;
+    let (mut held, mut ends) = (0usize, [Vec::new(), Vec::new(), Vec::new()]);
+    for (_, o) in runs {
+        match &o.fate {
+            Fate::Held => held += 1,
+            Fate::Lost { t } => ends[0].push(*t),
+            Fate::Unresolved { t } => ends[1].push(*t),
+            Fate::Failed { t, .. } => ends[2].push(*t),
+        }
+    }
+    let of = |v: &mut Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        if v.is_empty() { "0".to_string() } else { format!("{} (median {:.2}, latest {:.2} µs)", v.len(), v[v.len() / 2], v[v.len() - 1]) }
+    };
+    let [l, u, f] = &mut ends;
+    format!("fates: held {held}, lost {}, unresolved {}, failed {}", of(l), of(u), of(f))
+}
+
 /// The stage log's account of a pair's read (`motion_core::trace`): the looks, those whose estimate is above the bound
 /// and those whose near end at one look is, the refuted orders, and the worst three looks -- quantity, window,
 /// estimate, SE, ν, and the near ends at the family's tail and at one look.
@@ -654,13 +675,14 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, is_g: bool, ladder: &Ladder,
             let since = |x: Option<f64>| clock.map_or(0.0, |c| c.elapsed().as_secs_f64()) - x.unwrap_or(0.0);
             let steps = |runs: &[&(Trajectory, Outcome)]| runs.iter().map(|(_, o)| o.steps).sum::<u64>();
             format!(
-                "rung {rung} τ {tau} µs, {} pairs ({} groups), steps τ {} + 2τ {}{}: {:?}; {}; {:.2} s (the runs {:.2} s, the read {:.2} s)",
+                "rung {rung} τ {tau} µs, {} pairs ({} groups), steps τ {} + 2τ {}{}: {:?}; {}; {}; {:.2} s (the runs {:.2} s, the read {:.2} s)",
                 fine.len(),
                 groups,
                 steps(&fine),
                 steps(&coarse),
                 if coarsest.is_some() { ", 4τ held" } else { "" },
                 read.verdict(),
+                fates(&fine),
                 worst_looks(&read),
                 clock.map_or(0.0, |c| c.elapsed().as_secs_f64()),
                 ran.unwrap_or(0.0),

@@ -26,16 +26,30 @@ pub(crate) fn fastest_decay(emission: &[Mat; 3], ground: usize) -> f64 {
 /// Work: 5 + the boxes' comparisons.
 pub(crate) fn resolved(limit: f64, split: Option<(&Reach, &[f64])>, hazard: f64, intensity: f64, kappa: &Vec3) -> bool {
     if hazard > limit {
+        said("the hazard", hazard, limit, intensity);
         return false;
     }
     if let Some((reach, kappa_split)) = split {
         let size = (kappa[0] * kappa[0] + kappa[1] * kappa[1] + kappa[2] * kappa[2]).sqrt();
         let boxed = reach.boxes.iter().position(|b| intensity >= b.s_lo && intensity <= b.s_hi).unwrap_or(reach.boxes.len().saturating_sub(1));
         if let Some(&limit) = kappa_split.get(boxed) {
+            if size > limit {
+                said("|κ| against κ_split", size, limit, intensity);
+            }
             return size <= limit;
         }
     }
     true
+}
+
+/// CHECK8 §7 research (`ZLC_K8_UNRES`, stderr only): which comparison made a state unresolved, with its two numbers
+/// (the first 40 of the process).
+fn said(which: &str, value: f64, limit: f64, intensity: f64) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static SAID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    if *ON.get_or_init(|| std::env::var("ZLC_K8_UNRES").is_ok()) && SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40 {
+        eprintln!("K8UNRES {which}: {value:.6e} > {limit:.6e} (s {intensity:.4})");
+    }
 }
 
 #[cfg(test)]

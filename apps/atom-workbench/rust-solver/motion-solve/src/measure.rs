@@ -561,6 +561,12 @@ fn measure() {
         let kind: u8 = std::env::var("ZLC_K8_SPKIND").ok().and_then(|x| x.parse().ok()).unwrap_or(0);
         sparse_config();
         *motion_step::check8::SP_AT.write().unwrap() = schedule.times[1..].to_vec();
+        // CHECK8 §7 (`ZLC_K8_SPSTART`): the trajectories' start points alone (no output read), each read as 甲 there.
+        let start_only = std::env::var("ZLC_K8_SPSTART").is_ok();
+        if start_only {
+            motion_step::check8::SP_START.store(true, std::sync::atomic::Ordering::Relaxed);
+            *motion_step::check8::SP_AT.write().unwrap() = vec![-1.0];
+        }
         let tau0 = ladder.rungs[pilot::first_rung(&ladder, scouted.tau, &scouted.step_reads)];
         let numbers = crate::runs::numbers_of_groups(0, crate::scout::SCOUT_GROUPS);
         let candidates = runner.candidates();
@@ -574,6 +580,18 @@ fn measure() {
         let mut recs = std::mem::take(&mut *motion_step::check8::SP_RECS.lock().unwrap());
         // the threads' order is not the runs': the sums taken in the trajectories' order
         recs.sort_by(|a, b| (a.traj, a.kind).cmp(&(b.traj, b.kind)).then(a.t.total_cmp(&b.t)));
+        if start_only {
+            for r in recs.iter().filter(|r| r.kind == 0) {
+                let dn: Vec<String> = r.dn.iter().map(|x| format!("{x:.6e}")).collect();
+                eprintln!("K8START {} {} {}", r.traj, r.t, dn.join(" "));
+            }
+            eprintln!("K8START points jia {pj} yi {py}; points' thread time {thread_s:.3} s; the runs' wall {runs_s:.3} s");
+            if std::env::var("ZLC_K8_SPSTART").as_deref() == Ok("stop") {
+                finish(summary, outbox);
+                drain.join().unwrap();
+                return;
+            }
+        }
         let (mut worst, mut worst_at, mut over_cap, mut looks_n) = (0.0f64, String::new(), 0usize, 0usize);
         for k in 1..schedule.times.len() {
             let t = schedule.times[k];

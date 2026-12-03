@@ -922,6 +922,8 @@ pub static SP_POINTS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 /// S_m applications (GMRES), and the steady states solved.
 pub static SP_OPS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 pub static SP_FAILS: AtomicU64 = AtomicU64::new(0);
+/// CHECK8 §7: each trajectory's first point (乙's start, `SP_H` < 0) also read as 甲 (a record of kind 0 at its time).
+pub static SP_START: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub(crate) fn sparse_on() -> bool {
     SP_ON.load(Ordering::Relaxed) && CTX.get().is_some()
@@ -1478,6 +1480,14 @@ pub(crate) fn sparse(mid: &Node, model: &Model, traj: u64, t0: f64, tau: f64, st
             match lattice {
                 Some(j) => {
                     let pt = pt_here.clone().unwrap();
+                    // CHECK8 §7 (`SP_START`): the trajectory's first point read as 甲 there (frozen difference).
+                    if SP_START.load(Ordering::Relaxed) && h < 0.0 && levels[0].pt.is_none() {
+                        let mut dn = [0.0f64; 32];
+                        for i in 0..32 {
+                            dn[i] = pt.n4[i] - pt.ng[i];
+                        }
+                        recs.push(SpRec { traj, t: s, kind: 0, dn });
+                    }
                     for (l, lev) in levels.iter_mut().enumerate() {
                         if j % (1u64 << l) != 0 {
                             continue;
