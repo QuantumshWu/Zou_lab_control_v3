@@ -8,8 +8,13 @@ sum of gaps and shape durations and every sample lasts its shape's ``sample_ns``
 program is exactly representable on segments of ``g`` ns if and only if ``g`` divides every
 ``sample_ns`` of a shape the program plays and every non-zero ``gap_ns``.  The coarsest
 such ``g`` is their greatest common divisor: a coarser grid cannot hold the program, a finer
-one plays the same waveform with more segments of the card's 4096.  The card's own limit is
-its 4 ns tick: every ``sample_ns`` and gap must be a whole number of ticks.
+one plays the same waveform with more segments of the card's 4096.  The card's own limits are
+its 4 ns tick (every ``sample_ns`` and gap a whole number of ticks) and its longest segment,
+1023 ticks (4092 ns: a 10-bit field in the firmware, ``config.SEGMENT_TICK_LIMIT``).  When the
+gcd is longer, the grid is its largest divisor of at most 1023 ticks: every sample and gap is
+still a whole number of segments (a sample spans several), so the program stays exact, with no
+interpolation, on the coarsest grid the card can play.  A sequence is therefore at most 4096 x
+1023 x 4 ns (~16.76 ms) long.
 
 Rules:
 
@@ -35,7 +40,8 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
-from .config import (AMPLITUDE_LIMIT, AWGS, INT32_MAX, INT32_MIN, SEGMENT_LIMIT, TICK_NS, AwgConfig, Gate, Repeat, Shape,
+from .config import (AMPLITUDE_LIMIT, AWGS, INT32_MAX, INT32_MIN, LONGEST_SEQUENCE_NS, SEGMENT_LIMIT, SEGMENT_TICK_LIMIT,
+                     TICK_NS, AwgConfig, Gate, Repeat, Shape,
                      Tone, digest)
 
 
@@ -148,20 +154,34 @@ def _row(path: tuple[int, ...], iteration: int | None) -> str:
     return f"row {path[0] + 1}, gate {path[1] + 1}" + ("" if iteration is None else f" (repeat {iteration + 1})")
 
 
+def longest_segment_ticks(ticks: int) -> int:
+    """The largest divisor of ``ticks`` the card can play as one segment (at most 1023 ticks)."""
+
+    return next(d for d in range(min(ticks, SEGMENT_TICK_LIMIT), 0, -1) if ticks % d == 0)
+
+
 def program_grid(inputs: list[tuple[int, str]]) -> tuple[int, str]:
-    """The coarsest grid that holds every ``(ns, what)`` input exactly -- their greatest common divisor -- and what
-    set it: the inputs equal to it, or, when none is, all of them (their common divisor).  (0, "") without inputs."""
+    """The coarsest grid that holds every ``(ns, what)`` input exactly and the card can play, and what set it.
+
+    The inputs' greatest common divisor; when it is longer than the card's longest segment (1023 ticks), its largest
+    divisor that is not.  What set it: the inputs equal to the gcd, or, when none is, all of them (their common divisor),
+    and the division when there was one.  (0, "") without inputs."""
 
     values = sorted({value for value, _what in inputs if value > 0})
     if not values:
         return 0, ""
-    grid = math.gcd(*values)
+    gcd = math.gcd(*values)
     named: list[str] = []
     for value, what in inputs:
-        if (value == grid or grid not in values) and what not in named:
+        if (value == gcd or gcd not in values) and what not in named:
             named.append(what)
     words = ", ".join(named[:3]) + (f" and {len(named) - 3} more" if len(named) > 3 else "")
-    return grid, f"set by {words}" if grid in values else f"set by the common divisor of {words}"
+    said = f"set by {words}" if gcd in values else f"set by the common divisor of {words}"
+    grid = longest_segment_ticks(gcd // TICK_NS) * TICK_NS
+    if grid != gcd:
+        said += (f": the gcd {gcd} ns divided down to {grid} ns, its largest divisor within the card's longest segment "
+                 f"({SEGMENT_TICK_LIMIT * TICK_NS} ns)")
+    return grid, said
 
 
 # ------------------------------------------------------------------ compile
@@ -266,7 +286,8 @@ def compile_awg(config: AwgConfig, shapes: Mapping[str, Shape] | Sequence[Shape]
     peak, peak_segment = initial, None
     if count > SEGMENT_LIMIT:
         issues.append(f"{label}: grid {grid} ns is {set_by}; {count} segments ({end_ns} ns and the all-zero one that ends "
-                      f"the program) > {SEGMENT_LIMIT}")
+                      f"the program) > {SEGMENT_LIMIT}; a sequence on this card is at most {SEGMENT_LIMIT} segments of at "
+                      f"most {SEGMENT_TICK_LIMIT * TICK_NS} ns, {LONGEST_SEQUENCE_NS / 1e6:.2f} ms")
     elif aligned and count:
         steady = sum(tone.idle for tone in config.tones if tone.index not in by_tone)
         played: dict[int, tuple[np.ndarray, np.ndarray]] = {}
@@ -304,4 +325,4 @@ def compile_awg(config: AwgConfig, shapes: Mapping[str, Shape] | Sequence[Shape]
     return CompiledAwg(config.awg, config.tones, grid, set_by, count, sequences, tuple(spans), tuple(issues), peak, peak_segment)
 
 
-__all__ = ["CompiledAwg", "Span", "card_phase_changes", "compile_awg", "phases_from_card", "program_grid"]
+__all__ = ["CompiledAwg", "Span", "card_phase_changes", "compile_awg", "longest_segment_ticks", "phases_from_card", "program_grid"]

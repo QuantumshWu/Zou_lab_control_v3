@@ -28,7 +28,7 @@ import threading
 from pathlib import Path
 from typing import Sequence
 
-from ..config import SEGMENT_LIMIT
+from ..config import SEGMENT_LIMIT, SEGMENT_TICK_LIMIT
 
 #: The ids ``Card_Find`` is given room for (the vendor program's 32).
 FIND_SLOTS = 32
@@ -196,9 +196,17 @@ class PxieLibrary:
         return int(self._dll.awg_rst(card_id, awg_id))
 
     def awg_sequency_num_set(self, card_id: int, awg_id: int, sequency_num: int) -> int:
+        # The firmware's field is 12 bits (segments played minus one): the compiler never asks more; a value past it is
+        # refused here rather than cut by the hardware.
+        if not 0 <= sequency_num < SEGMENT_LIMIT:
+            raise ValueError(f"awg_sequency_num_set takes 0..{SEGMENT_LIMIT - 1} (segments played minus one), not {sequency_num}")
         return int(self._dll.awg_sequency_num_set(card_id, awg_id, sequency_num))
 
     def awg_sequency_time_set(self, card_id: int, awg_id: int, sequency_time: int) -> int:
+        # The firmware's segment length is 10 bits: a larger value is cut and the sequence plays shorter than written.
+        if not 1 <= sequency_time <= SEGMENT_TICK_LIMIT:
+            raise ValueError(f"awg_sequency_time_set takes 1..{SEGMENT_TICK_LIMIT} ticks of 4 ns (the card's longest "
+                             f"segment), not {sequency_time}")
         return int(self._dll.awg_sequency_time_set(card_id, awg_id, sequency_time))
 
 
