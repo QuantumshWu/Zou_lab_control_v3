@@ -6,22 +6,18 @@ use motion_core::units::{POPULATION_TARGET, TEMPERATURE_TARGET};
 #[test]
 fn scales_keep_the_zero_point_without_photons_and_the_larger_floor_with() {
     let s = Scales::of(None, [1.0; 3], 1e-3);
-    assert!((s.t_sc - 1.0 / (2.0 * KT_PER_UK)).abs() <= 1e-15 * s.t_sc && s.v_sc > 0.0);
-    assert!(relative_target(0.0, s.v_sc) > 0.0);
+    assert!((s.t_sc - 1.0 / (2.0 * KT_PER_UK)).abs() <= 1e-15 * s.t_sc && s.t_sc > 0.0);
     let (h, k2, w) = (1e-3, 64.0, [0.1, 0.2, 0.3]);
     let s = Scales::of(Some(k2), w, h);
     let recoil = SUB_DOPPLER_RECOILS * h * k2 / KT_PER_UK;
     let zero_point = (0.1 + 0.2 + 0.3) / 3.0 / (2.0 * KT_PER_UK);
     assert!((s.t_sc - recoil.max(zero_point)).abs() <= 1e-15 * s.t_sc);
-    assert!((s.v_sc - (KT_PER_UK * s.t_sc * h).sqrt()).abs() <= 1e-15 * s.v_sc);
 }
 
 #[test]
 fn targets() {
     assert_eq!(temperature_target(30.0, 0.0), TEMPERATURE_TARGET * 30.0);
     assert!((temperature_target(30.0, 4.0) - 5.0).abs() < 1e-12);
-    assert_eq!(relative_target(-2.0, 0.1), 0.2);
-    assert_eq!(relative_target(0.0, 0.1), 0.1);
 }
 
 #[test]
@@ -40,10 +36,10 @@ fn the_model_error_is_read_at_its_output_alone_and_none_where_unread() {
     assert_eq!(ModelAccount::default().error(2.0, Quantity::Loss), None);
 }
 
-/// The rows and the loss at the population target; T, the velocity and the push over the held share 1 − L (FINAL
-/// §2.6, §2.9).
+/// The rows and the loss at the population target; the total T over the held share 1 − L (FINAL §2.6, §2.9); nothing
+/// else (per-axis T is shown, not judged).
 #[test]
-fn quantities_list_rows_loss_and_motion_with_their_targets() {
+fn quantities_list_rows_loss_and_temperature_with_their_targets() {
     let e = |value| Estimate { value, se: Some(0.01), groups: 4 };
     let o = Outputs {
         t: 1.0,
@@ -51,41 +47,37 @@ fn quantities_list_rows_loss_and_motion_with_their_targets() {
         rows: vec![e(0.5), e(0.4)],
         temperature: [Some(e(10.0)), Some(e(10.0)), Some(e(10.0))],
         temperature_total: Some(e(10.0)),
-        velocity: [Some(e(0.2)), None, None],
-        push: [None, Some(e(-3.0)), None],
         occupation: [None; 3],
         path: [None; 3],
         uncounted: 0.0,
     };
-    let scales = Scales { t_sc: 0.0, v_sc: 0.05 };
-    let q = quantities(&o, [1.0, 2.0, 3.0], &scales);
-    // Every quantity, those without an estimate too (two velocities and two pushes here): unread, no target.
-    assert_eq!(q.len(), 2 + 1 + 1 + 3 + 3);
-    assert_eq!(q.iter().filter(|x| x.2.is_nan() && x.1.value.is_nan()).count(), 4);
+    let scales = Scales { t_sc: 0.0 };
+    let q = quantities(&o, &scales);
+    assert_eq!(q.iter().map(|x| x.0).collect::<Vec<_>>(), [Quantity::Row(0), Quantity::Row(1), Quantity::Loss, Quantity::Temperature]);
     assert!(q.iter().filter(|x| matches!(x.0, Quantity::Row(_) | Quantity::Loss)).all(|x| x.2 == POPULATION_TARGET));
-    let push = q.iter().find(|x| x.0 == Quantity::Push(1)).unwrap();
-    assert_eq!(push.2, (TEMPERATURE_TARGET * 3.0_f64).max(0.05 / 2.0) / 0.9);
-    let velocity = q.iter().find(|x| x.0 == Quantity::Velocity(0)).unwrap();
-    assert_eq!(velocity.2, 0.05 / 0.9);
     let t = q.iter().find(|x| x.0 == Quantity::Temperature).unwrap();
     assert_eq!(t.2, temperature_target(10.0, 0.0) / 0.9);
     // Nothing held: no target for the held atoms' quantities.
     let gone = Outputs { loss: e(1.0), ..o.clone() };
-    assert_eq!(target(&gone, Quantity::Temperature, [1.0; 3], &scales), None);
-    assert_eq!(target(&gone, Quantity::Loss, [1.0; 3], &scales), Some(POPULATION_TARGET));
+    assert_eq!(target(&gone, Quantity::Temperature, &scales), None);
+    assert_eq!(target(&gone, Quantity::Loss, &scales), Some(POPULATION_TARGET));
+    // Fewer than two atoms held: the total T is there all the same, unread, no target.
+    let few = Outputs { temperature_total: None, ..o.clone() };
+    let t = quantities(&few, &scales).into_iter().find(|x| x.0 == Quantity::Temperature).unwrap();
+    assert!(t.1.value.is_nan() && t.2.is_nan());
 }
 
 #[test]
 fn strict_bounds_on_probabilities() {
-    let s = Strict { uncounted: 0.01, dropped: 0.002, deviation: (0.5, 0.0), rate: (0.0, 0.3), lifted: 0.0, kinetic: 1.0 };
-    assert!((s.bound(Quantity::Temperature, 10.0, 0.0, [0.0; 3], [0.0; 3]) - (Estimate::moved(0.01 + 0.002 / 0.998, 1.0, 0.0) + 3.0)).abs() < 1e-12);
-    assert!((s.bound(Quantity::Loss, 0.1, 0.004, [0.0; 3], [0.0; 3]) - 0.014).abs() < 1e-15);
+    let s = Strict { uncounted: 0.01, dropped: 0.002, deviation: 0.5, rate: 0.3, lifted: 0.0, kinetic: 1.0 };
+    assert!((s.bound(Quantity::Temperature, 10.0, 0.0, [0.0; 3]) - (Estimate::moved(0.01 + 0.002 / 0.998, 1.0, 0.0) + 3.0)).abs() < 1e-12);
+    assert!((s.bound(Quantity::Loss, 0.1, 0.004, [0.0; 3]) - 0.014).abs() < 1e-15);
     // The rows P = E[held·ρ]: the uncounted share u whole, as the loss.
-    assert!((s.bound(Quantity::Row(0), 0.3, 0.004, [0.0; 3], [0.0; 3]) - (0.01 + 0.002 + 0.002)).abs() < 1e-15);
+    assert!((s.bound(Quantity::Row(0), 0.3, 0.004, [0.0; 3]) - (0.01 + 0.002 + 0.002)).abs() < 1e-15);
     // No atom held: the rows (0, a number) are read against the population target, as the loss; T has no estimate.
     let zero = Estimate { value: 0.0, se: Some(0.0), groups: 3 };
-    let none = Outputs { t: 1.0, loss: Estimate { value: 1.0, se: Some(0.0), groups: 3 }, rows: vec![zero; 2], temperature: [None; 3], temperature_total: None, velocity: [None; 3], push: [None; 3], occupation: [None; 3], path: [None; 3], uncounted: 0.0 };
-    let q = quantities(&none, [1.0; 3], &Scales { t_sc: 1.0, v_sc: 1.0 });
+    let none = Outputs { t: 1.0, loss: Estimate { value: 1.0, se: Some(0.0), groups: 3 }, rows: vec![zero; 2], temperature: [None; 3], temperature_total: None, occupation: [None; 3], path: [None; 3], uncounted: 0.0 };
+    let q = quantities(&none, &Scales { t_sc: 1.0 });
     assert!(q.iter().filter(|x| matches!(x.0, Quantity::Row(_))).all(|x| x.1.value == 0.0 && x.2 == POPULATION_TARGET));
     assert!(q.iter().filter(|x| x.0 == Quantity::Temperature).all(|x| x.2.is_nan()));
 }

@@ -4,7 +4,7 @@
 //!
 //! - **The reading times** are the outputs (t = 0 among them), nothing else (FINAL §2.5).
 //! - **Per reading time**: every group's sums (`motion_stats::GroupSums`, the estimators' one input), the held
-//!   readings' ∫x dt summed with their count (X̄(t), `13_node.md` §4) and the lift's tail summed over the counted
+//!   readings' ∫x_pop dt summed with their count (X̄_pop(t), `13_node.md` §4) and the lift's tail summed over the counted
 //!   trajectories (`Strict::lifted`). t = 0 reads the trajectory's start (`observe::observation`).
 //! - **Per listed output** (`result::listed`): the held atoms' (r, κ), for the distributions alone.
 //! - **The runs** stay, their readings emptied: the fate, the steps, the jumps, the photons, ∫x dt and the work.
@@ -17,7 +17,7 @@
 //! - **Memory** does not grow with the readings (they are let go) but does with the groups: per reading time and group
 //!   one sum (`motion_stats::GroupSums`): the counts, the 32 rows and per axis the window's mean square, its Legendre
 //!   coefficients and their squares (at most 14 each: the degree p ≤ 13 at a window of one period, `shape_degree`)
-//!   and the push -- 128 numbers, about 1.3 kB with the vectors' headers. A level of g groups read at m outputs holds
+//!   -- 122 numbers, about 1.3 kB with the vectors' headers. A level of g groups read at m outputs holds
 //!   about 1.3 kB·g·m: the reference scenes (≤ 201 outputs, ≤ 103 groups) under 30 MB; the contract's worst (2000
 //!   outputs, 2048 groups at `MOST_TRAJECTORIES`) about 5 GB. The pilot keeps each level it ran and a copy of each
 //!   level that may stand (`Settled::tally`), so its peak is a few such levels at its own, smaller, counts. Besides:
@@ -37,8 +37,8 @@ pub(crate) struct Tally {
     times: Vec<f64>,
     /// Per reading time every group's sums.
     sums: Vec<GroupSums>,
-    /// Per reading time Σ of the held readings' ∫x dt (x_pop, x_T) and their count.
-    deviation: Vec<((f64, f64), usize)>,
+    /// Per reading time Σ of the held readings' ∫x_pop dt and their count.
+    deviation: Vec<(f64, usize)>,
     /// Per reading time Σ of the held readings' lift tails and the counted trajectories.
     lifted: Vec<(f64, usize)>,
     /// The listed outputs' times and per listed time the held atoms' (r, κ).
@@ -57,7 +57,7 @@ impl Tally {
     pub fn new(times: Vec<f64>, listed: Vec<f64>, initial: Vec<f64>) -> Tally {
         let n = times.len();
         let samples = vec![Vec::new(); listed.len()];
-        Tally { times, sums: vec![GroupSums::new(initial.len()); n], deviation: vec![((0.0, 0.0), 0); n], lifted: vec![(0.0, 0); n], listed, samples, initial, runs: Vec::new(), paths: None }
+        Tally { times, sums: vec![GroupSums::new(initial.len()); n], deviation: vec![(0.0, 0); n], lifted: vec![(0.0, 0); n], listed, samples, initial, runs: Vec::new(), paths: None }
     }
 
     /// Every run keeps its path (module documentation). Precondition: no run added yet, or the paths kept already.
@@ -97,7 +97,7 @@ impl Tally {
                 let outcome = &run.1;
                 match reading_at(outcome, t) {
                     Some(r) => {
-                        d.0 = (d.0 .0 + r.deviation.0, d.0 .1 + r.deviation.1);
+                        d.0 += r.deviation.0;
                         d.1 += 1;
                         l.0 += r.lifted;
                         l.1 += 1;
@@ -162,14 +162,14 @@ impl Tally {
         (all, work)
     }
 
-    /// X̄(t) (`13_node.md` §4; the old engine's `deviation_at`): the mean ∫x dt to t over the atoms held at t; zero
-    /// where none is.
-    pub fn held_deviation(&self, t: f64) -> (f64, f64) {
-        let ((sum_pop, sum_t), held) = self.deviation[self.at(t)];
+    /// X̄_pop(t) (`13_node.md` §4; the old engine's `deviation_at`): the mean ∫x_pop dt to t over the atoms held at
+    /// t (the rows' and the loss's strict part, `looks::Strict`); zero where none is.
+    pub fn held_deviation(&self, t: f64) -> f64 {
+        let (sum_pop, held) = self.deviation[self.at(t)];
         if held == 0 {
-            (0.0, 0.0)
+            0.0
         } else {
-            (sum_pop / held as f64, sum_t / held as f64)
+            sum_pop / held as f64
         }
     }
 

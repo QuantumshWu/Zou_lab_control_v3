@@ -22,7 +22,7 @@ import {alignLevelReadouts} from './readout-alignment.js';
 import {expressionBase,followers,frequencyValue,frequencyValueLabel,naturalDetuningUnit,objectAnchor,objectKey,objectOf,releaseFollowers,setFrequencyBase,setFrequencyValue,type DefinedFrequency} from './laser-frequency.js';
 import {FREQUENCY_UNITS,WAVELENGTH_UNITS,anchorValue,baseKey,difference,gap,inUnit,isDetuningUnit,laserValue,parseBase,photon,readingHeading,readoutText,stateValue,zeroFieldStateValue,type FrequencyValue} from './frequency-value.js';
 import {FrequencyReadout,ReadoutPreferences,type ReadoutPreference} from './frequency-controls.js';
-import {analyze,dipoleBetweenStates,drivingLasers,resolveSceneFrequencies,setPolarizationPreset,type PolarizationPreset} from './physics.js';
+import {analyze,dipoleBetweenStates,drivingLasers,resolveSceneFrequencies,setPolarizationPreset,POLARIZATION_PRESETS,type PolarizationPreset} from './physics.js';
 import {AXIS_NAMES,axisWords,directionAxis,linkableFields,linkedTo,referenceAxis,releaseLinks,sameDirection,shortcutDirection,shortcutField,type DirectionShortcut} from './direction.js';
 import {DEFAULT_NUMERICAL_APERTURE,INTENSITY_UNITS,POWER_UNITS,WAIST_UNITS,intensityReading,normalizeLaserIntensity,powerReading,setLaserIntensityMode,setLaserNumericalAperture,waistReading,writeLaserIntensity,writeLaserPower,writeLaserWaist} from './laser-intensity.js';
 import {meanInputsKey,trajectoryInputsKey} from './dynamics-cache-key.js';
@@ -33,11 +33,11 @@ import {STATIC_MIXING_LIMIT,displayMixing,modelScope,spectroscopyAnalysis,spectr
 import type {ScopeNote} from './spectroscopy.js';
 import {newLaser,MAXIMUM_LASERS,MAXIMUM_SAMPLES,POPULATION_TOLERANCE} from './types.js';
 import {addReflection,detachReflection,reflectionOf,sourceOf} from './reflection.js';
-import type {Analysis,AxisName,Direction,DynamicsSettings,DetuningUnit,FrequencyDisplayUnit,InitialStateSpec,IntensityMode,IntensityUnit,MagneticField,MotionDevice,PowerUnit,ReferenceAxis,ReferenceFrequency,ReferenceLevel,Laser,Level,Scene,SpectralLine,TemperatureUnit,Transition,WaistUnit} from './types.js';
+import type {Analysis,AxisName,Direction,DynamicsSettings,DetuningUnit,FrequencyDisplayUnit,InitialStateSpec,IntensityMode,IntensityUnit,MagneticField,PowerUnit,ReferenceAxis,ReferenceFrequency,ReferenceLevel,Laser,Level,Scene,SpectralLine,TemperatureUnit,Transition,WaistUnit} from './types.js';
 import type {ApproximationLedger,Distributions,DynamicsResult,SolveStage} from './solver-types.js';
 import {SEMICLASSICAL_REGIME} from './solver-types.js';
 import {MOTION_AXES,motionRefusal,motionRequest,motionTemperatureReading,setMotionTemperature} from './motion.js';
-import {AXIS_INKS,MOTION_INKS,TOTAL_INK,TOTAL_WIDTH,bindDistribution,bindSeries,distributionChart,distributions,lengthText,motionSeries,rootMeanSquare,seriesChart,velocitySeries} from './motion-chart.js';
+import {AXIS_INKS,MOTION_INKS,TOTAL_INK,TOTAL_WIDTH,bindDistribution,bindSeries,distributionChart,distributions,lengthText,motionSeries,rootMeanSquare,seriesChart} from './motion-chart.js';
 import {keepTweezer,setTweezer,tweezerOf,tweezerRefusal} from './tweezer.js';
 import {DynamicsClient,type SolverFailureRecord} from './solver-client.js';
 import {startupScene,validateScene} from './scene-file.js';
@@ -47,7 +47,7 @@ import {REFERENCE_WORDS} from './population-chart.js';
 import {math} from './math.js';
 import {renderSpace3D,type SpaceSelection,type SpaceViewName} from './space3d.js';
 import {laserColour} from './identity.js';
-import {LOSS_CURVE,POPULATION_GROUPS,recommendedCurves,populationDisplayIds,withPopulationGroups} from './population-selection.js';
+import {LOSS_CURVE,POPULATION_GROUPS,populationDisplayIds,withPopulationGroups} from './population-selection.js';
 import {durationReading,setDuration,durationText,timeDisplayUnit,DURATION_UNITS} from './duration.js';
 import type {DurationUnit} from './types.js';
 import {patchLevelPopulations} from './level-population-dom.js';
@@ -75,7 +75,7 @@ let scene=startupScene((()=>{try{return localStorage;}catch{return undefined;}})
 let populationMode:'mean'|'time'='mean',populationTimeIndex=-1,populationScale:'linear'|'log'='linear';let unbindPopulation:(()=>void)|undefined;
 /** 布居演化 with motion: what its chart shows, and the listed time (an index into the shown
  * distribution's samples) a distribution is compared at, if any. */
-type MotionView='populations'|'temperature'|'velocity'|'momentum'|'position';
+type MotionView='populations'|'temperature'|'momentum'|'position';
 let motionView:MotionView='populations',motionCompare:number|undefined;
 let spaceRenderer:ReturnType<typeof renderSpace3D>|undefined;const spaceMount=document.createElement('div');spaceMount.className='retained-space-view';
 let stateLabels:StateLabels={},dirty=false,renderCount=0;
@@ -191,7 +191,7 @@ populationScaleControl.setChoices([['linear','线性'],['log','对数']]);popula
 // With motion the chart shows the populations (with 丢失), the temperature and n̄, or the momentum or
 // position distribution.
 const motionViewControl=new Segmented(value=>{motionView=value as MotionView;update();});
-motionViewControl.setChoices([['populations','布居'],['temperature','温度与 n̄'],['velocity','速度与推力'],['momentum','动量分布'],['position','位置分布']]);motionViewControl.root.id='motion-view';motionViewControl.root.setAttribute('aria-label','运动结果');
+motionViewControl.setChoices([['populations','布居'],['temperature','温度与 n̄'],['momentum','动量分布'],['position','位置分布']]);motionViewControl.root.id='motion-view';motionViewControl.root.setAttribute('aria-label','运动结果');
 $('dynamics-commands').replaceWith(motionViewControl.root,populationScaleControl.root);
 // 方向与偏振: where the camera looks, the field animation, the reference plane and the zoom.
 let spaceView:SpaceViewName='free';
@@ -252,13 +252,13 @@ function moving():boolean{return motionOn()&&showsTrajectory();}
 /** Resolves the scene's frequencies and intensities (a scene built in code: the default and examples). */
 function normalizeScene(next:Scene):void{try{resolveSceneFrequencies(next);}catch{/* The status reports an invalid frequency. */}for(const laser of next.lasers){try{normalizeLaserIntensity(laser);}catch{/* The inspector reports an invalid laser. */}}}
 
-// Edits since the scene was loaded or exported: derived anchors and automatic curve choices are not edits.
+// Edits since the scene was loaded or exported: derived anchors are not edits.
 let baseline='';
 function editKey(value:Scene=scene):string{
-  // Readout preferences, derived anchors and the automatic curve choice are not edits; a unit
+  // Readout preferences and derived anchors are not edits; a unit
   // picked for the duration or the temperature is one through the quantity it changes.
   const d=value.dynamics,settings=d?{initialStateId:d.initialStateId,initialState:d.initialState,durationUs:d.durationUs,samples:d.samples,
-    curves:d.monitorMode==='manual'?[d.monitoredStateIds,d.monitoredGroupIds??[]]:'auto',motion:d.motion}:null;
+    curves:[d.monitoredStateIds,d.monitoredGroupIds??[]],motion:d.motion}:null;
   return JSON.stringify({...value,display:undefined,dynamics:settings},(key,item)=>key.endsWith('Anchor')?undefined:item);
 }
 function markBaseline():void{baseline=editKey();}
@@ -303,11 +303,10 @@ function solverStatus():[string,StatusWord,string?,string?]{
     return [`${head}${words?`：${words}`:trajectory?`（各时刻 ≤ ${tolerance}）`:''}`,'warning',undefined,words!==full?`${head}：${full}`:undefined];
   }
   // A motion result says where it misses its target, where its error is unread, where it lies outside its validated
-  // regime, what its ledger flags above a target, how many hints it carries (their words on 详情, apart from the flag),
-  // and the device it fell back to.
+  // regime, what its ledger flags above a target, how many hints it carries (their words on 详情, apart from the flag).
   if(motion){
     const m=result.motion,hints=m?.approximations.hints?.length??0;
-    const marks=[partial,unreadWords(result),referenceSentence(result),m?.approximations.flagged??'',hints?`另有 ${hints} 条提示（见详情）`:''].filter(Boolean),words=['运动已计算',...marks,m?.deviceNote??''].filter(Boolean).join(' · ');
+    const marks=[partial,unreadWords(result),referenceSentence(result),m?.approximations.flagged??'',hints?`另有 ${hints} 条提示（见详情）`:''].filter(Boolean),words=['运动已计算',...marks].join(' · ');
     return [words,marks.length?'warning':'idle',elapsed,words];
   }
   if(resultPage()==='dynamics'){
@@ -588,12 +587,13 @@ function selectControl(parent:HTMLElement,label:string,value:string,options:[str
   const el=box.root;el.setAttribute('aria-label',label);const r=fieldRow(label,el);r.classList.add('choice-field');parent.append(r);return el;
 }
 function disposeTrees(host:HTMLElement):void{host.querySelectorAll<HTMLSelectElement>('select.tree-combo').forEach(node=>treeOwners.get(node)?.dispose());}
-/** Presets are commands, not modes. Rendering never selects or re-applies one. */
-function polarizationButtons(laser:Laser,choices:readonly (readonly [PolarizationPreset,string])[],label:string):HTMLElement{
+/** Presets are commands, not modes. Rendering never selects or re-applies one. A preset is the
+ * light's own polarization about its own k: it never moves the light (physics.ts setPolarizationPreset). */
+function polarizationButtons(laser:Laser,choices:readonly (readonly [PolarizationPreset,string,string])[],label:string):HTMLElement{
   const actions=element('div','preset-actions');actions.role='group';actions.setAttribute('aria-label',label);
-  for(const [preset,text] of choices){
-    const action=command(text,()=>{setPolarizationPreset(laser,scene.fields,preset);refreshFields(inspectorFields);renderObjects();renderInspector();update();});
-    action.root.dataset.polarizationAction=preset;actions.append(action.root);
+  for(const [preset,text,convention] of choices){
+    const action=command(text,()=>{setPolarizationPreset(laser,preset);refreshFields(inspectorFields);renderObjects();renderInspector();update();});
+    action.root.dataset.polarizationAction=preset;action.root.title=convention;actions.append(action.root);
   }
   return actions;
 }
@@ -688,10 +688,9 @@ function renderInspector():void{
       ()=>attempt(()=>intensityReading(l),()=>l.intensityUnit),unitChoices(INTENSITY_UNITS,'强度'),u=>{l.intensityUnit=u as IntensityUnit;});
     const direction=group('传播方向');directionSection(direction,l,'laser');reflectionAction(direction,l);
     const p=group('光束偏振');
-    bindField(fields,p,'inspector',()=>numberSpec('polarization','主轴 ψ',l.polarizationAngleDeg,'°',{minimum:-90,maximum:90,step:1}),v=>{l.polarizationAngleDeg=Number(v);});
-    bindField(fields,p,'inspector',()=>numberSpec('ellipticity','椭圆率 χ',l.ellipticityDeg,'°',{minimum:-45,maximum:45,step:1}),v=>{l.ellipticityDeg=Number(v);});
-    const shape=polarizationButtons(l,[['circular-minus','圆−'],['linear','线偏振'],['circular-plus','圆+']],'一次性设置光束偏振形状');shape.classList.add('full-form-row');p.append(shape);
-    const atomic=polarizationButtons(l,[['sigma-minus','σ−'],['pi','π'],['sigma-plus','σ+']],'链接到磁场参考轴并设置纯偏振');atomic.title='链接到磁场的参考轴：σ 令 k 沿 B，π 令 k 垂直 B、E 沿 B';p.append(fieldRow('纯偏振',atomic));
+    bindField(fields,p,'inspector',()=>numberSpec('polarization','主轴 ψ',l.polarizationAngleDeg,'°',{minimum:-90,maximum:90,step:1,description:'偏振椭圆的主轴在这束光横截面内的角度，相对这束光自己的传播方向 k'}),v=>{l.polarizationAngleDeg=Number(v);});
+    bindField(fields,p,'inspector',()=>numberSpec('ellipticity','椭圆率 χ',l.ellipticityDeg,'°',{minimum:-45,maximum:45,step:1,description:'相对这束光自己的传播方向 k：0 为线偏振，+45° 为左旋圆偏振（自旋沿传播方向，迎着光看电场逆时针转），−45° 为右旋圆偏振（自旋逆传播方向）。投影到量子化轴上的 σ⁻、π、σ⁺ 由偏振与方向算出，见下方'}),v=>{l.ellipticityDeg=Number(v);});
+    const shape=polarizationButtons(l,POLARIZATION_PRESETS,'一次性设置光束偏振形状');shape.classList.add('full-form-row');p.append(shape);
     const pol=element('div','polarization-bars full-form-row');pol.id='polarization-bars';p.append(pol);
     const more=element('details','advanced-controls');more.innerHTML='<summary>相位</summary>';host.append(more);const phase=form();more.append(phase);
     bindField(fields,phase,'inspector',()=>numberSpec('laser-phase','初相位 φ₀',l.phaseDeg??0,'°',{minimum:-180,maximum:180,step:1}),v=>{l.phaseDeg=Number(v);});
@@ -963,7 +962,7 @@ function bindSelection():void{
   if($('clear-selection'))$('clear-selection').onclick=()=>applyLabels({});
   if($('use-as-initial'))$('use-as-initial').onclick=()=>{const l=getLevel(labelTarget()??'');if(l)setInitialState(l.id);};
   if($('save-mark'))$('save-mark').onclick=()=>{const id=labelTarget();if(id&&getLevel(id)){const v=$<HTMLInputElement>('mark-text').value.trim();if(v)scene.marks[id]=v;else delete scene.marks[id];update();}};
-  if($('monitor-selected'))$('monitor-selected').onclick=()=>{const ids=labelled(stateLabels).map(l=>l.id).filter(id=>getLevel(id));dynamics().monitoredStateIds=[...new Set([...dynamics().monitoredStateIds,...ids])];dynamics().monitorMode='manual';controlsKey='';showView('dynamics');};
+  if($('monitor-selected'))$('monitor-selected').onclick=()=>{const ids=labelled(stateLabels).map(l=>l.id).filter(id=>getLevel(id));dynamics().monitoredStateIds=[...new Set([...dynamics().monitoredStateIds,...ids])];controlsKey='';showView('dynamics');};
 }
 /** The table reads the two-state readout's base and unit (ui-design.md §1.8): the chosen base for
  * every row, or under the zero-field default each row against its own two states at zero field. Only components with Ω ≠ 0 are listed. */
@@ -1189,9 +1188,8 @@ function solverDetails():string{
   const accuracy=result?.populationAccuracy,motion=result?.motion;
   const rows=result?[
     readout('求解耗时',formatElapsed(result.metrics.totalMs)),readout('含通信',formatElapsed(currentRecord()?.wallMs??solverWallMs)),
-    // A motion result: the device it ran on (and why, when it fell back), its trajectories and time step.
-    ...(motion?[readout('计算设备',motion.device.toUpperCase()),...(motion.deviceNote?[`<p class="horizon-note">${esc(motion.deviceNote)}</p>`]:[]),
-      readout('轨迹',`${motion.trajectories} 条 · 时间步长 ${withUnit(motion.timeStepUs,'μs',{digits:3})}`)]:[]),
+    // A motion result: its trajectories and time step.
+    ...(motion?[readout('轨迹',`${motion.trajectories} 条 · 时间步长 ${withUnit(motion.timeStepUs,'μs',{digits:3})}`)]:[]),
     // The largest error read, above the target at some samples or not, and how many samples' errors are unread.
     ...(accuracy?[readout('布居误差估计',[accuracy.beyond?`最大 ${small(accuracy.estimatedMaximumError)}，部分时刻超过目标 ${small(accuracy.requestedTolerance)}`:`≤ ${small(accuracy.estimatedMaximumError)}（目标 ${small(accuracy.requestedTolerance)}）`,
       ...(accuracy.unread?[`${accuracy.unread.length} 个时刻${UNREAD}`]:[])].join('；'))]:[]),
@@ -1321,19 +1319,18 @@ function renderDynamicsControls(a:Analysis):void{
     refreshFields(dynamicsFields);fitDynamicsForms(parent);
     parent.querySelectorAll<HTMLButtonElement>('[data-monitor-group]').forEach(input=>setChecked(input,d.monitoredGroupIds!.includes(input.dataset.monitorGroup!)));
     parent.querySelectorAll<HTMLButtonElement>('[data-monitor]').forEach(input=>setChecked(input,d.monitoredStateIds.includes(input.dataset.monitor!)));
-    const count=parent.querySelector('.monitor-count');if(count)count.textContent=`${populationDisplayIds(d).length} 条`;
-    monitorAll.disabled=d.monitoredStateIds.length===states.length;monitorNone.disabled=populationDisplayIds(d).length===0;
+    const count=parent.querySelector('.monitor-count');if(count)count.textContent=`${populationDisplayIds(d,motionOn()).length} 条`;
+    monitorAll.disabled=d.monitoredStateIds.length===states.length;monitorNone.disabled=populationDisplayIds(d,motionOn()).length===0;
     return;
   }
   controlsKey=key;const monitorsWereOpen=parent.querySelector<HTMLDetailsElement>('.monitor-controls')?.open??false;disposeTrees(parent);parent.replaceChildren();dynamicsFields.clear();
-  const time=form('dynamics-config'),curves=form('dynamics-config'),motion=form('dynamics-config');parent.append(time,curves,motion);
+  const time=form('dynamics-config'),motion=form('dynamics-config');parent.append(time,motion);
   const after=()=>update();
   bindQuantity(dynamicsFields,time,'dynamics','dynamics',()=>({name:'duration',label:'时长',spin:true,inexact:true}),
     {read:()=>durationReading(d),write:(v,u)=>setDuration(d,v,u as DurationUnit),units:()=>unitChoices(DURATION_UNITS,'时间')},after);
   bindField(dynamicsFields,time,'dynamics',()=>({name:'samples',label:'采样点数',kind:'integer',value:d.samples,minimum:2,maximum:MAXIMUM_SAMPLES,step:1}),v=>{const n=Number(v);if(!Number.isInteger(n))throw new Error('采样点数必须为整数');if(n<2||n>MAXIMUM_SAMPLES)throw new Error(`采样点数应为 2 至 ${MAXIMUM_SAMPLES}`);d.samples=n;},{after});
-  bindField(dynamicsFields,curves,'dynamics',()=>({name:'monitor-mode',label:'显示曲线',kind:'choice',segmented:true,choices:[['auto','初末各 3 态'],['manual','手动选择']],value:d.monitorMode??'auto'}),v=>{d.monitorMode=v as 'auto'|'manual';if(v==='auto')d.monitoredGroupIds=[];else parent.querySelector<HTMLDetailsElement>('.monitor-controls')!.open=true;},{after});
-  // 运动 (on by default): the atom in the tweezer moving in 3D, its initial temperature and the device
-  // it is solved on, kept while off.
+  // 运动 (on by default): the atom in the tweezer moving in 3D and its initial temperature, kept while
+  // off; it is solved on the CPU, the one device there is: shown, not chosen.
   bindField(dynamicsFields,motion,'motion',()=>({name:'motion',label:'运动',kind:'boolean',value:motionOn(),
     description:'光镊中单个原子的三维运动与内态一起演化（半经典）：给出各态与丢失的概率、温度、n̄ 以及动量与位置分布。关闭时只计算内态，原子静止于焦点。'}),
     v=>{dynamics().motion.enabled=v===true;},{after});
@@ -1341,21 +1338,20 @@ function renderDynamicsControls(a:Analysis):void{
     const settings=()=>dynamics().motion;
     bindQuantity(dynamicsFields,motion,'motion','motion',()=>({name:'temperature',label:'初始温度',spin:true,inexact:true,description:'初态的运动温度 T（各轴相同）：初态势阱中束缚原子的降低的等温分布 f ∝ e^(−E/k_BT) − 1；阱深比 k_BT 大得多时即动量为 Maxwell 分布、位置为 Boltzmann 分布，浅阱里动能温度低于 T；各轴再按谐振子的热 Wigner 分布放大。内态为场景的初态'}),
       {read:()=>motionTemperatureReading(settings()),write:(v,u)=>setMotionTemperature(settings(),v,u as TemperatureUnit),units:()=>unitChoices(TEMPERATURE_UNITS,'温度')},after);
-    bindField(dynamicsFields,motion,'motion',()=>({name:'device',label:'计算设备',kind:'choice',segmented:true,choices:[['gpu','GPU'],['cpu','CPU']],value:settings().device,
-      description:'运动在哪里计算。本版本只在处理器（CPU）上计算：选 GPU 时同样在 CPU 上计算，状态栏写明。'}),v=>{settings().device=v as MotionDevice;},{after});
+    motion.append(fieldRow('计算设备',element('span','derived-reading','CPU')));
   }
   const monitors=element('details','monitor-controls');monitors.open=monitorsWereOpen;
-  const summary=element('summary');summary.append(element('span','monitor-title','观察曲线'),element('span','monitor-count',`${populationDisplayIds(d).length} 条`),element('span','spacer'),monitorAll.root,monitorNone.root);
+  const summary=element('summary');summary.append(element('span','monitor-title','观察曲线'),element('span','monitor-count',`${populationDisplayIds(d,motionOn()).length} 条`),element('span','spacer'),monitorAll.root,monitorNone.root);
   monitors.append(summary);const list=element('div','monitor-tree');monitors.append(list);parent.append(monitors);
-  monitorAll.disabled=d.monitoredStateIds.length===states.length;monitorNone.disabled=populationDisplayIds(d).length===0;
+  monitorAll.disabled=d.monitoredStateIds.length===states.length;monitorNone.disabled=populationDisplayIds(d,motionOn()).length===0;
   // A derived curve: an F group's sum, or with motion 丢失.
-  const curveBox=(id:string,label:string)=>{const box=checkBox(label,on=>{d.monitorMode='manual';d.monitoredGroupIds=on?[...d.monitoredGroupIds!,id]:d.monitoredGroupIds!.filter(g=>g!==id);update();});box.dataset.monitorGroup=id;setChecked(box,d.monitoredGroupIds!.includes(id));return box;};
+  const curveBox=(id:string,label:string)=>{const box=checkBox(label,on=>{d.monitoredGroupIds=on?[...d.monitoredGroupIds!,id]:d.monitoredGroupIds!.filter(g=>g!==id);update();});box.dataset.monitorGroup=id;setChecked(box,d.monitoredGroupIds!.includes(id));return box;};
   const groupBox=(group:typeof POPULATION_GROUPS[number],label=group.label)=>curveBox(group.id,label);
   list.append(groupBox(POPULATION_GROUPS.find(g=>g.id==='F:excited')!),...motionOn()?[curveBox(LOSS_CURVE.id,`${LOSS_CURVE.label}（原子离开光阱）`)]:[]);
   for(const branch of stateTree(states)){
     const section=element('details','monitor-manifold');section.open=branch.heading==='5S₁/₂';section.append(element('summary','',branch.heading));
     for(const F of branch.children??[]){const rowNode=element('div','monitor-f-row');const ids=F.leaves.map(l=>l.key),group=POPULATION_GROUPS.find(g=>g.members.length===ids.length&&g.members.every(id=>ids.includes(id)))!;rowNode.append(groupBox(group,`${F.heading} 总布居`));const choices=element('div','checks monitor-list');
-      for(const leaf of F.leaves){const box=checkBox(leaf.label,on=>{d.monitorMode='manual';d.monitoredStateIds=on?[...d.monitoredStateIds,leaf.key]:d.monitoredStateIds.filter(id=>id!==leaf.key);update();});box.dataset.monitor=leaf.key;box.setAttribute('aria-label','观察 '+leaf.text);setChecked(box,d.monitoredStateIds.includes(leaf.key));choices.append(box);}
+      for(const leaf of F.leaves){const box=checkBox(leaf.label,on=>{d.monitoredStateIds=on?[...d.monitoredStateIds,leaf.key]:d.monitoredStateIds.filter(id=>id!==leaf.key);update();});box.dataset.monitor=leaf.key;box.setAttribute('aria-label','观察 '+leaf.text);setChecked(box,d.monitoredStateIds.includes(leaf.key));choices.append(box);}
       rowNode.append(choices);section.append(rowNode);
     }list.append(section);
   }
@@ -1366,8 +1362,8 @@ function renderDynamicsControls(a:Analysis):void{
 function fitDynamicsForms(parent:HTMLElement):void{
   requestAnimationFrame(()=>{for(const settings of parent.querySelectorAll<HTMLElement>('.dynamics-config')){shareLabelColumn(settings);alignUnitPickers(settings);}});
 }
-const monitorAll=command('全部磁子能级',()=>{const d=dynamics();d.monitorMode='manual';d.monitoredStateIds=allLevels().map(state=>state.id);update();},{role:'quiet'});monitorAll.root.id='monitor-all';
-const monitorNone=command('清空',()=>{const d=dynamics();d.monitorMode='manual';d.monitoredStateIds=[];d.monitoredGroupIds=[];update();},{role:'quiet'});monitorNone.root.id='monitor-none';
+const monitorAll=command('全部磁子能级',()=>{const d=dynamics();d.monitoredStateIds=allLevels().map(state=>state.id);update();},{role:'quiet'});monitorAll.root.id='monitor-all';
+const monitorNone=command('清空',()=>{const d=dynamics();d.monitoredStateIds=[];d.monitoredGroupIds=[];update();},{role:'quiet'});monitorNone.root.id='monitor-none';
 /** 动量分布 and 位置分布: the last time is always drawn; 对比时刻 adds one of the listed times before it. */
 const distributionCompare=checkBox('对比时刻',on=>{motionCompare=on?0:undefined;update();});distributionCompare.id='distribution-compare';
 const distributionTime=element('input');distributionTime.type='range';distributionTime.id='distribution-time';distributionTime.setAttribute('aria-label','对比的时刻');
@@ -1397,9 +1393,8 @@ function legendEntry(colour:string,words:string,dashed=false,width=2):string{
 }
 function renderDynamics(a:Analysis):void{
   const d=dynamics(),raw=currentResult();
-  // 初末各 3 态: the curves follow the result -- states, and with motion 丢失 among them.
-  if((d.monitorMode??'auto')==='auto'){const recommended=recommendedCurves(raw,d.initialStateId);d.monitoredStateIds=recommended.filter(id=>id!==LOSS_CURVE.id);d.monitoredGroupIds=recommended.filter(id=>id===LOSS_CURVE.id);}
-  renderDynamicsControls(a);const ids=populationDisplayIds(d),result=raw?withPopulationGroups(raw,d.monitoredGroupIds??[]):undefined;
+  // The curves the operator chose in 观察曲线 (by default 丢失, F=1 and F=2: types.ts DEFAULT_MONITORED_GROUP_IDS).
+  renderDynamicsControls(a);const ids=populationDisplayIds(d,motionOn()),result=raw?withPopulationGroups(raw,d.monitoredGroupIds??[]):undefined;
   const labels=Object.fromEntries([...allLevels(a).map(l=>[l.id,stateText(l)]),...POPULATION_GROUPS.map(g=>[g.id,g.label]),[LOSS_CURVE.id,LOSS_CURVE.label]]);
   // A redraw of the same result (a resize, another scale or curve) keeps an open readout at its sample.
   const host=$('population-chart'),open=host.querySelector<HTMLElement>('.population-readout:not([hidden])')?.dataset.sampleIndex;
@@ -1424,12 +1419,6 @@ function renderDynamics(a:Analysis):void{
     host.innerHTML=series?seriesChart(raw!.timesUs,series,d.durationUnit,marks):waiting;if(series)unbindPopulation=bindSeries(host,raw!.timesUs,series,d.durationUnit,marks);
     caption(!motion?'':MOTION_AXES.map(axis=>legendEntry(AXIS_INKS[axis],`${axis} 轴`)).join('')+legendEntry(TOTAL_INK,'总温度（三轴的平均）',false,TOTAL_WIDTH)+
       '<span class="population-legend">上：温度 T = m·Var(v)/k_B，悬停读数：总温度 ± 总误差，各轴 T ± 统计区间；下：n̄</span>'+referenceLegend+flaggedLegend);return;
-  }
-  if(shown==='velocity'){
-    const series=motion&&velocitySeries(motion);
-    host.innerHTML=series?seriesChart(raw!.timesUs,series,d.durationUnit,marks):waiting;if(series)unbindPopulation=bindSeries(host,raw!.timesUs,series,d.durationUnit,marks);
-    caption(!motion?'':MOTION_AXES.map(axis=>legendEntry(AXIS_INKS[axis],`${axis} 轴`)).join('')+
-      '<span class="population-legend">上：仍在光阱中的原子的平均速度 ⟨v⟩；下：推力 a = d⟨v⟩/dt（平均加速度）；悬停读数为值 ± 总误差</span>'+referenceLegend+flaggedLegend);return;
   }
   if(distribution){
     // A listed time outside the validated regime is a reference only: said in its legend.
@@ -1482,8 +1471,8 @@ function renderScope(a:Analysis):void{
   keepPlace(scopeMark.root,scopeNotes.length>0);
   scopeMark.title=scopeNotes.length?`超出模型范围（结果照常给出）：\n${scopeNotes.map(note=>note.text).join('\n')}\n点击查看详情`:'';
 }
-/** 方向与偏振's legend: |B| and each field, every beam in its colour; the selected beam's ∠(k, B)
- * and σ⁻/π/σ⁺ (as in the inspector), each number in a slot as wide as its longest value. */
+/** 方向与偏振's legend: |B| and each field, every beam in its colour, the selected one marked; no
+ * beam's parameters (its σ⁻/π/σ⁺ are the inspector's). Each number in a slot as wide as its longest value. */
 function renderSpaceLegend(a:Analysis):void{
   const fields=scene.fields.filter(f=>f.enabled&&f.magnitudeG>0),zero=a.fieldMagnitudeG===0;
   // A reflection's swatch is dashed, as its beam is drawn.
@@ -1492,10 +1481,8 @@ function renderSpaceLegend(a:Analysis):void{
   const items=[`<span class="legend-item total">${swatch('var(--field-ink)',true)}<span>${fields.length>1?'合成 B':'B'} <b class="slot field">${zero?'0 G':withUnit(a.fieldMagnitudeG,'G',{digits:4})}</b></span></span>`];
   if(fields.length>1)for(const f of fields)items.push(`<button class="quiet legend-item${isSelected('field',f.id)?' active':''}" data-field-id="${esc(f.id)}">${swatch('var(--field-ink)')}<span>${esc(f.name)} <b class="slot field">${withUnit(f.magnitudeG,'G',{digits:4})}</b></span></button>`);
   for(const l of scene.lasers.filter(l=>l.enabled)){
-    const p=a.polarizations[l.id],chosen=isSelected('laser',l.id),detail=chosen&&p?` · ∠(k, B) <b class="slot angle">${formatNumber(p.angleToBDeg,{places:1})}°</b> · σ⁻ <b class="slot percent">${populationPercent(p.minus)}</b> · π <b class="slot percent">${populationPercent(p.pi)}</b> · σ⁺ <b class="slot percent">${populationPercent(p.plus)}</b>`:'';
-
-    const badge=l.id===scene.tweezerId?'<span class="chip inline tweezer-badge">光镊</span>':'';
-    items.push(`<button class="quiet legend-item${chosen?' active':''}" data-laser-id="${esc(l.id)}">${swatch(laserColour(scene,l.id),false,!!l.reflection)}<span>${esc(l.name)}${badge}${detail}</span></button>`);
+    const chosen=isSelected('laser',l.id),badge=l.id===scene.tweezerId?'<span class="chip inline tweezer-badge">光镊</span>':'';
+    items.push(`<button class="quiet legend-item${chosen?' active':''}" data-laser-id="${esc(l.id)}">${swatch(laserColour(scene,l.id),false,!!l.reflection)}<span>${esc(l.name)}${badge}</span></button>`);
   }
   const markup=items.join('');if($('space-legend').innerHTML!==markup)$('space-legend').innerHTML=markup;
 }

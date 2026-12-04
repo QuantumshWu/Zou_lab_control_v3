@@ -93,17 +93,6 @@ struct Options {
     /// absent.
     #[serde(default = "default_mean_horizon")]
     mean_horizon_us: f64,
-    /// The device a motion solve is asked to run on.
-    #[serde(default)]
-    device: Device,
-}
-/// A motion solve's device (`options.device`): "gpu" or "cpu", the GPU when absent.
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
-#[serde(rename_all = "lowercase")]
-enum Device {
-    #[default]
-    Gpu,
-    Cpu,
 }
 fn default_duration() -> f64 {
     5.
@@ -129,7 +118,6 @@ impl Default for Options {
             include_mean: true,
             mean_only: false,
             mean_horizon_us: default_mean_horizon(),
-            device: Device::Gpu,
         }
     }
 }
@@ -224,7 +212,7 @@ fn respond(request: Request, line: &Value) -> Value {
     };
     let result = match (request.model_schema.as_deref(), request.model.as_ref()) {
         (Some(FULL_MODEL_SCHEMA), Some(model)) => match &model.motion {
-            Some(_) => motion_adapter::solve(model, line, &request.options, &mut publish, &mut staged),
+            Some(_) => motion_adapter::solve(model, line, &mut publish, &mut staged),
             None => lattice_core_adapter::solve(model, &request.options, &mut publish),
         },
         (Some(FULL_MODEL_SCHEMA), None) => Err("A solve request requires a model".into()),
@@ -331,7 +319,7 @@ mod tests {
         line
     }
     /// A motion request is a trajectory alone of 3D motion, its trap one of its beams, read by the solver's own mapping
-    /// (motion_atom::Request::from_native); the device is the GPU (by default) or the CPU, computed on the CPU.
+    /// (motion_atom::Request::from_native), computed on the CPU (a request names no device).
     #[test]
     fn a_motion_request_is_3d_motion_in_the_trap_it_names() {
         let error = |line: Value| request(line)["error"].as_str().unwrap_or("").to_owned();
@@ -345,14 +333,11 @@ mod tests {
         let mut unnamed = scene("R1_TWEEZER", 10., 5);
         unnamed["model"]["motion"]["trapBeamId"] = json!("lattice");
         assert!(error(unnamed).contains("trapBeamId lattice names none of its beams"));
-        let device = |name: &str| serde_json::from_value::<Options>(json!({"device":name})).map(|o| o.device);
-        assert_eq!((device("gpu").unwrap(), device("cpu").unwrap()), (Device::Gpu, Device::Cpu));
-        assert!(device("tpu").is_err());
-        assert_eq!(serde_json::from_value::<Options>(json!({})).unwrap().device, Device::Gpu);
     }
     /// A motion result in the one contract (contract §2.2), checkpoints first: the rows before the projection sum to one
     /// (the adapter's trace gate), every published population lies in [0, 1], the sample errors' largest is the estimated
-    /// maximum, the device is the CPU with the note a GPU request carries, and no checkpoint mark on the final result.
+    /// maximum, no device named (a request from before 2026-12-04 that names one is solved on the CPU as any other),
+    /// and no checkpoint mark on the final result.
     #[test]
     fn a_motion_result_keeps_the_contract() {
         let mut line = scene("R1_TWEEZER", 20., 21);
@@ -377,13 +362,13 @@ mod tests {
         assert_eq!(accuracy["status"] == json!("estimated-partial"), !beyond.is_empty(), "{accuracy}");
         assert_eq!(accuracy["reason"].is_string(), !beyond.is_empty(), "{accuracy}");
         assert!(beyond.iter().all(|&k| errors[k] > motion_core::units::POPULATION_TARGET), "{accuracy}");
-        assert_eq!((result["diagnostics"]["device"].clone(), result["diagnostics"]["deviceNote"].clone()), (json!("cpu"), json!(motion_adapter::GPU_ABSENT)));
+        assert!(result["diagnostics"].get("device").is_none() && result["diagnostics"].get("deviceNote").is_none(), "{}", result["diagnostics"]);
         let ledger = &result["diagnostics"]["approximations"];
         assert!(ledger["totals"]["population"]["target"].is_number() && ledger["items"].is_array());
     }
     /// Every atom lost (R9_PUSH: radiation pressure far beyond the trap's force pushes the atoms out within the scene's own 200 us): the loss
     /// one from the output every atom has left by and never decreasing, the rows P (held and in a state) 0 there, T and
-    /// the mean velocity null -- no estimate, never zero or the value before --, outside the validated regime, and the
+    /// n̄ null -- no estimate, never zero or the value before --, outside the validated regime, and the
     /// hint from when.
     #[test]
     fn a_motion_whose_every_atom_is_lost_reports_the_loss() {
@@ -403,7 +388,7 @@ mod tests {
         assert!(classical[gone..].iter().all(|c| c == false), "{classical:?}");
         let motion = &result["motion"];
         assert!(motion["temperatureTotalUK"].as_array().unwrap()[gone..].iter().all(Value::is_null), "{}", motion["temperatureTotalUK"]);
-        for key in ["temperatureUK", "meanVelocityMps", "meanOccupation"] {
+        for key in ["temperatureUK", "meanOccupation"] {
             assert!(["x", "y", "z"].iter().all(|a| motion[key][a].as_array().unwrap()[gone..].iter().all(Value::is_null)), "{key}: {}", motion[key]);
         }
         // No atom held is no output beyond its target: a hint, apart from the flag (the ledger's `hints`).

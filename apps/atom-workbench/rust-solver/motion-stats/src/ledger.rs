@@ -26,10 +26,6 @@ pub enum Quantity {
     Loss,
     /// The total temperature.
     Temperature,
-    /// The push along a lab axis.
-    Push(usize),
-    /// The mean velocity along a lab axis.
-    Velocity(usize),
 }
 
 /// One account E² = A² + c² + S² (spec §6).
@@ -103,7 +99,7 @@ impl Look {
     pub fn unread(&self) -> bool {
         !self.account.total().is_finite()
     }
-    /// The quantity has an estimate at the output. A held atoms' quantity (T, the velocity, the push) with fewer than
+    /// The quantity has an estimate at the output. A held atoms' quantity (T) with fewer than
     /// two atoms held has none; its look is in the family all the same, its target no number (the target follows the
     /// estimate: δT, the relative targets), and so unread.
     pub fn estimated(&self) -> bool {
@@ -114,8 +110,7 @@ impl Look {
 impl Ledger {
     /// The ledger of the looks (spec §6). Precondition: the looks are the family -- every output after t = 0 and
     /// every quantity under a target there, a held atoms' quantity with no estimate among them (`Look::estimated`) --,
-    /// each account and target in its quantity's unit (the rows and the loss absolute, the total T in µK, the push and
-    /// the velocity in theirs). Guarantee: no flags (`flag` writes them); `items` empty and `note` none, for the
+    /// each account and target in its quantity's unit (the rows and the loss absolute, the total T in µK). Guarantee: no flags (`flag` writes them); `items` empty and `note` none, for the
     /// caller's approximations and setup. Work: none counted.
     pub fn new(looks: Vec<Look>) -> Ledger {
         Ledger { items: vec![], flagged: None, hints: vec![], note: None, looks }

@@ -10,8 +10,6 @@
 //!   period of the axis wide, cut at t = 0; the cloud's motion taken out by the window's Legendre polynomials
 //!   (Parseval), ⟨κ̄²⟩ = Σ_ℓ (2ℓ + 1)·c̄_ℓ², the degree p fixed by the external contract (`21_open.md` item 3);
 //! - total T, the three axes' mean;
-//! - v̄ = (ħ/m)·E[A⟨κ⟩]/E[A]; the push ā = (ħ/m)·E[A⟨dκ/dt⟩]/E[A], ⟨dκ/dt⟩ read from the window's two ends on the
-//!   Legendre coefficients, 2Σ_{ℓ odd}(2ℓ + 1)c_ℓ/2h; no push at t = 0;
 //! - n̄_a = E_a/ħω_a − ½; the velocity and position distributions on the contract's bins.
 //!
 //! **Estimators** (§2.2): rows and loss the counted trajectories' sample mean (a lost trajectory's row a zero); T's
@@ -153,10 +151,6 @@ pub struct Outputs {
     /// T_a (µK) per lab axis, none with fewer than two held atoms.
     pub temperature: [Option<Estimate>; 3],
     pub temperature_total: Option<Estimate>,
-    /// v̄_a (µm/µs = m/s), none with fewer than two held atoms.
-    pub velocity: [Option<Estimate>; 3],
-    /// ā_a (µm/µs²), none at t = 0 (no window) and with fewer than two held atoms.
-    pub push: [Option<Estimate>; 3],
     /// n̄_a, none without a held atom.
     pub occupation: [Option<f64>; 3],
     /// The cloud's path on each axis's window, √((ħ/m)·Σ_ℓ (2ℓ + 1)·c̄_ℓ²) (√(rad/µs)), c̄_ℓ the held atoms' mean
@@ -166,15 +160,12 @@ pub struct Outputs {
     pub uncounted: f64,
 }
 
-/// One axis's sums over held atoms: Σ⟨κ²⟩, per degree ℓ Σc_ℓ and Σc_ℓ², Σ of the pushes and the atoms with a
-/// window (the push's count).
+/// One axis's sums over held atoms: Σ⟨κ²⟩, per degree ℓ Σc_ℓ and Σc_ℓ².
 #[derive(Clone, Debug, PartialEq, Default)]
 struct AxisSum {
     mean_square: f64,
     c: Vec<f64>,
     c_squared: Vec<f64>,
-    push: f64,
-    pushed: f64,
 }
 
 /// One group's (or the whole run's, or the run less a group's) sums at one output.
@@ -235,15 +226,13 @@ impl Sums {
         }
         let mut work = 2.0 + self.rows.len() as f64;
         for (a, sum) in self.axes.iter_mut().enumerate() {
-            let (mean_square, c, push) = match &o.windows[a] {
+            let (mean_square, c) = match &o.windows[a] {
                 Some(w) => {
                     let (c, w_work) = legendre(w);
-                    // κ(1) − κ(−1) = 2Σ_{ℓ odd}(2ℓ + 1)c_ℓ, over the window's length 2h.
-                    let ends: f64 = c.iter().enumerate().filter(|(l, _)| l % 2 == 1).map(|(l, &x)| (2 * l + 1) as f64 * x).sum();
-                    work += w_work + c.len() as f64 + 2.0 * DIVISION;
-                    (w.kappa2 / w.one, c, Some(2.0 * ends / w.one))
+                    work += w_work + DIVISION;
+                    (w.kappa2 / w.one, c)
                 }
-                None => (o.kappa[a] * o.kappa[a], vec![o.kappa[a]], None),
+                None => (o.kappa[a] * o.kappa[a], vec![o.kappa[a]]),
             };
             if sum.c.len() < c.len() {
                 sum.c.resize(c.len(), 0.0);
@@ -254,11 +243,7 @@ impl Sums {
                 sum.c[l] += x;
                 sum.c_squared[l] += x * x;
             }
-            if let Some(push) = push {
-                sum.push += push;
-                sum.pushed += 1.0;
-            }
-            work += 2.0 * c.len() as f64 + 4.0;
+            work += 2.0 * c.len() as f64 + 2.0;
         }
         work
     }
@@ -277,13 +262,11 @@ impl Sums {
                 x.c_squared.resize(y.c.len(), 0.0);
             }
             x.mean_square += sign * y.mean_square;
-            x.push += sign * y.push;
-            x.pushed += sign * y.pushed;
             for (l, (c, c2)) in y.c.iter().zip(&y.c_squared).enumerate() {
                 x.c[l] += sign * c;
                 x.c_squared[l] += sign * c2;
             }
-            work += 3.0 + 2.0 * y.c.len() as f64;
+            work += 1.0 + 2.0 * y.c.len() as f64;
         }
         work
     }
@@ -307,13 +290,6 @@ impl Sums {
     fn temperature_total(&self, hbar_over_mass: f64) -> Option<f64> {
         let t: Option<Vec<f64>> = (0..3).map(|a| self.temperature(a, hbar_over_mass)).collect();
         t.map(|t| t.iter().sum::<f64>() / 3.0)
-    }
-    fn velocity(&self, a: usize, hbar_over_mass: f64) -> Option<f64> {
-        (self.held >= 2.0).then(|| hbar_over_mass * self.axes[a].c.first().copied().unwrap_or(0.0) / self.held)
-    }
-    fn push(&self, a: usize, hbar_over_mass: f64) -> Option<f64> {
-        let x = &self.axes[a];
-        (self.held >= 2.0 && x.pushed >= 2.0).then(|| hbar_over_mass * x.push / x.pushed)
     }
 }
 
@@ -358,8 +334,6 @@ fn values_of(t: f64, s: &Sums, context: &Context) -> Outputs {
         rows: (0..s.rows.len()).map(|r| value(s.row(r)).unwrap_or(none)).collect(),
         temperature: std::array::from_fn(|a| value(s.temperature(a, hm))),
         temperature_total: value(s.temperature_total(hm)),
-        velocity: std::array::from_fn(|a| value(s.velocity(a, hm))),
-        push: std::array::from_fn(|a| value(s.push(a, hm))),
         occupation: [None; 3],
         path: [None; 3],
         uncounted: 0.0,
@@ -442,16 +416,14 @@ fn finish(t: f64, per_group: Vec<Sums>, rows: usize, mut work: f64, context: &Co
     let none = Estimate { value: 0.0, se: None, groups: 0 };
     // Each quantity evaluated on all and on each group left out, and its jackknife.
     let degrees: f64 = all.axes.iter().map(|x| x.c.len() as f64).sum();
-    let per_evaluation = 2.0 * (1.0 + rows as f64) + 6.0 * degrees + 40.0;
-    work += (leaves.len() as f64 + 1.0) * per_evaluation + 3.0 * leaves.len() as f64 * (rows as f64 + 14.0);
+    let per_evaluation = 2.0 * (1.0 + rows as f64) + 6.0 * degrees + 4.0;
+    work += (leaves.len() as f64 + 1.0) * per_evaluation + 3.0 * leaves.len() as f64 * (rows as f64 + 8.0);
     let outputs = Outputs {
         t,
         loss: jackknifed(&all, &leaves, counting, Sums::loss).unwrap_or(none),
         rows: (0..rows).map(|s| jackknifed(&all, &leaves, counting, |x| x.row(s)).unwrap_or(none)).collect(),
         temperature: std::array::from_fn(|a| jackknifed(&all, &leaves, holding, |x| x.temperature(a, hm))),
         temperature_total: jackknifed(&all, &leaves, holding, |x| x.temperature_total(hm)),
-        velocity: std::array::from_fn(|a| jackknifed(&all, &leaves, holding, |x| x.velocity(a, hm))),
-        push: std::array::from_fn(|a| jackknifed(&all, &leaves, holding, |x| x.push(a, hm))),
         occupation: std::array::from_fn(|a| {
             let w = context.trap_frequencies[a];
             (all.held > 0.0 && w > 0.0).then(|| hm * all.axes[a].mean_square / all.held / w - 0.5)

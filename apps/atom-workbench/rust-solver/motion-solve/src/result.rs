@@ -5,7 +5,7 @@
 //!   chased and judged; Σ_s P_s + L = 1, the rows 0 where every atom is lost). The loss is the estimate, carried
 //!   non-decreasing (the true L never decreases, so the running maximum is no further from it).
 //! - **What has no number is none, never zero, never the value before** (FINAL §2.8, B3): the held atoms' quantities
-//!   -- T, the mean velocity, the push (fewer than two atoms held) and n̄ (none held) -- are none at an
+//!   -- T (fewer than two atoms held) and n̄ (none held) -- are none at an
 //!   output where they have no estimate, their errors none with them; the ledger says those outputs in a hint of its
 //!   own (`Ledger::flag`) and `classical` reads false there. The ledger's totals are none for a kind no look of which
 //!   has a number.
@@ -24,8 +24,8 @@
 //!   estimate reads them. A listed output with no held atom has no distribution and is left out of `samples`.
 
 use motion_core::larger;
-use crate::looks::{own_interval, target, Scales};
-use crate::observe::{photon_k2, Schedule};
+use crate::looks::own_interval;
+use crate::observe::Schedule;
 use crate::setup::Setup;
 use crate::tally::Tally;
 use motion_core::units::{CLASSICAL, KT_PER_UK};
@@ -54,15 +54,6 @@ pub struct Solution {
     pub temperature_errors_uk: Vec<[Option<f64>; 3]>,
     pub temperature_total_uk: Vec<Option<f64>>,
     pub temperature_total_errors_uk: Vec<Option<f64>>,
-    /// The mean velocity (m/s), none as T, its total error (its look's whole account, as the total T's) and target,
-    /// per lab axis.
-    pub mean_velocity_mps: Vec<[Option<f64>; 3]>,
-    pub mean_velocity_errors_mps: Vec<[Option<f64>; 3]>,
-    pub mean_velocity_targets_mps: Vec<[Option<f64>; 3]>,
-    /// The push (µm/µs²), its total error (as the velocity's) and target, none at t = 0 and as T.
-    pub push: Vec<[Option<f64>; 3]>,
-    pub push_errors: Vec<[Option<f64>; 3]>,
-    pub push_targets: Vec<[Option<f64>; 3]>,
     /// n̄ per lab axis, none where no atom is held.
     pub mean_occupation: Vec<[Option<f64>; 3]>,
     /// The reported trap's ω/2π (kHz) per lab axis.
@@ -116,15 +107,13 @@ pub struct RunRecord {
 
 /// The ledger's totals in the contract's meaning (contract §2.2 `approximations.totals`, the old engine's units, which
 /// the app reads): per kind the look whose a-priori part √(A² + c²) takes the most of its target, with that target --
-/// the population absolute; the total T relative to T at that output (√(A² + c²)/T against δT/T); the mean velocity
-/// in m/s and the push in µm/µs² (the adapter writes m/s²), absolute. None for a kind no look of which has a number
+/// the population absolute; the total T relative to T at that output (√(A² + c²)/T against δT/T). None for a kind no
+/// look of which has a number
 /// (none looked at, or every one without an estimate): no stand-in error or target.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Totals {
     pub population: Option<Total>,
     pub temperature: Option<Total>,
-    pub velocity: Option<Total>,
-    pub push: Option<Total>,
 }
 
 /// The totals of the looks (`Totals`); `temperature_uk` the total T per output, by which T's is made relative.
@@ -146,8 +135,6 @@ pub(crate) fn totals(looks: &[motion_stats::Look], temperature_uk: &[Option<f64>
     Totals {
         population: absolute(worst(&|l| matches!(l.quantity, Quantity::Row(_) | Quantity::Loss))),
         temperature,
-        velocity: absolute(worst(&|l| matches!(l.quantity, Quantity::Velocity(_)))),
-        push: absolute(worst(&|l| matches!(l.quantity, Quantity::Push(_)))),
     }
 }
 
@@ -208,7 +195,6 @@ pub(crate) fn assemble(
     let runs = &tally.runs;
     let n = outputs.len();
     let omega = schedule.context.trap_frequencies;
-    let scales = Scales::of(photon_k2(runs), omega, setup.hbar_over_mass);
     let initial = setup.initial();
     let mut s = Solution {
         populations: Vec::with_capacity(n),
@@ -217,12 +203,6 @@ pub(crate) fn assemble(
         temperature_errors_uk: Vec::with_capacity(n),
         temperature_total_uk: Vec::with_capacity(n),
         temperature_total_errors_uk: Vec::with_capacity(n),
-        mean_velocity_mps: Vec::with_capacity(n),
-        mean_velocity_errors_mps: Vec::with_capacity(n),
-        mean_velocity_targets_mps: Vec::with_capacity(n),
-        push: Vec::with_capacity(n),
-        push_errors: Vec::with_capacity(n),
-        push_targets: Vec::with_capacity(n),
         mean_occupation: Vec::with_capacity(n),
         trap_frequency_khz: omega.map(|w| w * 1e3 / TAU),
         loss_probability: Vec::with_capacity(n),
@@ -249,13 +229,6 @@ pub(crate) fn assemble(
         s.temperature_errors_uk.push(o.temperature.map(|e| e.map(|e| own_interval(&e)).filter(|x| x.is_finite())));
         s.temperature_total_uk.push(o.temperature_total.map(|e| e.value));
         s.temperature_total_errors_uk.push(total_of(k, Quantity::Temperature));
-        s.mean_velocity_mps.push(o.velocity.map(|e| e.map(|e| e.value)));
-        s.mean_velocity_errors_mps.push([0, 1, 2].map(|a| total_of(k, Quantity::Velocity(a))));
-        s.mean_velocity_targets_mps.push([0, 1, 2].map(|a| target(o, Quantity::Velocity(a), schedule.halves[k], &scales)));
-        s.push.push(o.push.map(|e| e.map(|e| e.value)));
-        s.push_errors.push([0, 1, 2].map(|a| total_of(k, Quantity::Push(a))));
-        let h = schedule.halves[k];
-        s.push_targets.push([0, 1, 2].map(|a| target(o, Quantity::Push(a), h, &scales)));
         s.mean_occupation.push(o.occupation);
         loss = loss.max(o.loss.value);
         s.loss_probability.push(loss);
@@ -293,7 +266,7 @@ pub(crate) fn assemble(
 pub(crate) fn notes(record: &RunRecord) -> Vec<String> {
     let mut notes = vec![
         "点粒子模型：在冷却方向上温度会偏低（量级见文档的适用范围表）。t = 0 显示的是初始系综的动能温度。".to_string(),
-        "总温度、丢失、平均速度、推力的估计误差只含严格界、步长与统计：不估 8 态模型对更大模型的差。总温度、速度、推力的误差按仍被抱住的份额计（目标除以 1 − 丢失）。各轴的温度只给数值，不带误差，也不受控。".to_string(),
+        "总温度与丢失的估计误差只含严格界、步长与统计：不估 8 态模型对更大模型的差。总温度的误差按仍被抱住的份额计（目标除以 1 − 丢失）。各轴的温度只给数值，不带误差，也不受控。".to_string(),
         "布居的模型误差在结果所用的那批轨迹（先导站住那一级的，正式运行复用它们）上读 8 态对多一阶（32 态展开）的差；这个读法不带条件，读不到内态与运动的关联，在快原子上少读约 8–9 %。".to_string(),
         "丢失的账里，步进内核容差的那一项不是界：容差对丢失的影响只在四个参考场景上实测为看不出，其他场景上它未记账。".to_string(),
     ];

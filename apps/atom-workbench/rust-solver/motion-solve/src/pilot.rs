@@ -6,8 +6,8 @@
 //!   of c², so τ* = τ_top·ρ^{−1/4}, ρ the worst look's estimate --; where they do not, the ladder's first (`first_rung`).
 //! - **Pairs**: τ and 2τ, the same trajectory, the same Brownian path, both read at the outputs alone (FINAL §2.5: a
 //!   reading is a bystander on the step's path, so an output inside a step reads the same trajectory; the pair reads
-//!   the step error of what is shown). Per output after t = 0 and per quantity (the loss, each shown row, the total T,
-//!   each axis's velocity and push) one look (FINAL §2.6: "每个量、每个输出时刻"): the read of the step error's square
+//!   the step error of what is shown). Per output after t = 0 and per quantity (the loss, each shown row, the total T)
+//!   one look (FINAL §2.6: "每个量、每个输出时刻"): the read of the step error's square
 //!   at that output (`pair`), e = `richardson`(θ_τ − θ_2τ, 2, `ORDER`) over its target, relative to `STEP_SHARE`². A
 //!   look the pair cannot read (a level without the quantity there, a value no number) has no c: the ledger shows it
 //!   unread, never as zero. Where a level 4τ is held, its pair (2τ, 4τ) is read beside, for the prediction alone.
@@ -16,7 +16,7 @@
 //!   (`PairRead::far`). Among the levels that may stand, the least price stands.
 //! - **No refusal** (FINAL §2.6): where no level read may stand -- the ladder's bottom or the trajectory cap reached
 //!   first --, the level read whose largest step error is the least is taken, flagged (`Settled::short`).
-//! - **The held share**: T's, the velocity's and the push's step errors are read against their targets over the held
+//! - **The held share**: T's step errors are read against its target over the held
 //!   share 1 − L of the run level (`looks::target`), as the ledger books them.
 //! - **The model error** (FINAL §2.6–§2.7; `model_error.rs`): booked only as read on trajectories of the result. F
 //!   and the early signal are made before the first level, on the first group's starts; each level read gives the
@@ -208,13 +208,11 @@ fn value_of(o: &Outputs, q: Quantity) -> Option<f64> {
 }
 
 /// The quantities a pair reads the step error of, in one order (the old engine's `STEPPED`): the loss, every shown
-/// row, the total T, and per lab axis the mean velocity and the push.
+/// row and the total T -- the quantities under a target (`looks::quantities`).
 fn stepped(rows: usize) -> Vec<Quantity> {
     let mut q = vec![Quantity::Loss];
     q.extend((0..rows).map(Quantity::Row));
     q.push(Quantity::Temperature);
-    q.extend((0..3).map(Quantity::Velocity));
-    q.extend((0..3).map(Quantity::Push));
     q
 }
 
@@ -281,9 +279,9 @@ pub(crate) fn pair_core(
     let mut read = PairRead::default();
     for (k, &t) in stops.iter().enumerate() {
         let l = &levels[k];
-        let k_all = schedule.times.iter().position(|&x| x == t).expect("a stop is an output");
+        debug_assert!(schedule.times.contains(&t), "a stop is an output");
         for q in stepped(rows) {
-            let Some(unit) = target(&l.fine.0, q, schedule.halves[k_all], scales).filter(|u| *u > 0.0) else { continue };
+            let Some(unit) = target(&l.fine.0, q, scales).filter(|u| *u > 0.0) else { continue };
             let level = |x: &Outputs, y: &Outputs| -> Option<f64> { Some(richardson(value_of(x, q)? - value_of(y, q)?, 2.0, ORDER as f64) / unit) };
             // The look exists where the run level reads the quantity there; a pair that cannot read its error is a
             // read of no number, never zero.
@@ -363,15 +361,14 @@ pub(crate) fn first_rung(ladder: &Ladder, tau: f64, reads: &[Read]) -> usize {
 
 /// The step errors c of the outputs (the quantity's unit; the far end of the reading), per output: each output's
 /// quantities under a target at their share there (`PairRead::share_at`) times their target; empty at t = 0.
-pub(crate) fn step_errors_at(read: &PairRead, schedule: &Schedule, outputs: &[Outputs], scales: &Scales) -> Vec<Vec<(Quantity, f64)>> {
+pub(crate) fn step_errors_at(read: &PairRead, outputs: &[Outputs], scales: &Scales) -> Vec<Vec<(Quantity, f64)>> {
     outputs
         .iter()
-        .enumerate()
-        .map(|(k, o)| {
+        .map(|o| {
             if o.t == 0.0 {
                 return Vec::new();
             }
-            quantities(o, schedule.halves[k], scales).into_iter().filter_map(|(q, _, target)| read.share_at(o.t, q).map(|c| (q, c * target))).collect()
+            quantities(o, scales).into_iter().filter_map(|(q, _, target)| read.share_at(o.t, q).map(|c| (q, c * target))).collect()
         })
         .collect()
 }
@@ -531,12 +528,11 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         let held_on = |far: &[f64]| -> Settled {
             let step_errors = outputs
                 .iter()
-                .enumerate()
-                .map(|(k, o)| {
+                .map(|o| {
                     if o.t == 0.0 {
                         return Vec::new();
                     }
-                    quantities(o, schedule.halves[k], &scales).into_iter().filter_map(|(q, _, target)| read.share_with(o.t, q, far).map(|c| (q, c * target))).collect()
+                    quantities(o, &scales).into_iter().filter_map(|(q, _, target)| read.share_with(o.t, q, far).map(|c| (q, c * target))).collect()
                 })
                 .collect();
             Settled { tau, rung, step_errors, tally: Tally::default(), groups, short: false }
@@ -551,18 +547,16 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         // follows it, in the ledger's order (the outputs after t = 0).
         let drifts: Vec<crate::product::Drift> = {
             use crate::product::{Aim, Drift};
-            let aim = |q: Quantity, k: Option<usize>| match q {
+            let aim = |q: Quantity| match q {
                 Quantity::Temperature => Aim::Temperature(scales.t_sc),
-                Quantity::Velocity(_) => Aim::Relative(scales.v_sc),
-                Quantity::Push(a) => Aim::Relative(scales.v_sc / k.map_or(1.0, |k| schedule.halves[k][a])),
                 _ => Aim::Fixed,
             };
             let mut all = Vec::new();
-            for (k, o) in outputs.iter().enumerate() {
+            for o in &outputs {
                 if o.t == 0.0 {
                     continue;
                 }
-                all.extend(quantities(o, schedule.halves[k], &scales).into_iter().map(|(q, e, _)| Drift { value: e.value, aim: aim(q, Some(k)), held: 1.0 - o.loss.value }));
+                all.extend(quantities(o, &scales).into_iter().map(|(q, e, _)| Drift { value: e.value, aim: aim(q), held: 1.0 - o.loss.value }));
             }
             all
         };
@@ -656,11 +650,11 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         let largest = (0..read.reads.len()).map(|i| read.step_share(i)).filter(|x| !x.is_nan()).fold(0.0, larger);
         if let Some(c) = priced.counts[0] {
             let here = (c - n as f64).max(0.0) * w_t;
-            let step_errors = step_errors_at(&read, schedule, &outputs, &scales);
+            let step_errors = step_errors_at(&read, &outputs, &scales);
             counted.push((here, c, point.get().unwrap_or(0), rung, n));
             settled.push((here, Settled { tau, rung, step_errors, tally: fine.clone(), groups, short: false }));
         } else if settled.is_empty() && least_step.as_ref().is_none_or(|(l, _): &(f64, Settled)| largest.total_cmp(l).is_lt()) {
-            let step_errors = step_errors_at(&read, schedule, &outputs, &scales);
+            let step_errors = step_errors_at(&read, &outputs, &scales);
             least_step = Some((largest, Settled { tau, rung, step_errors, tally: fine.clone(), groups, short: true }));
         }
         match priced.way {

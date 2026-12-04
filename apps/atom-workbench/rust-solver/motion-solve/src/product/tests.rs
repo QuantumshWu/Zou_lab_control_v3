@@ -47,8 +47,6 @@ fn the_slope_is_the_neighbours_difference_over_their_span() {
         rows: vec![],
         temperature: [None; 3],
         temperature_total: None,
-        velocity: [None; 3],
-        push: [None; 3],
         occupation: [None; 3],
         path: [None; 3],
         uncounted: 0.0,
@@ -65,15 +63,14 @@ fn the_slope_is_the_neighbours_difference_over_their_span() {
     assert!(slope(&outputs[..1], 0, loss).is_nan());
 }
 
-/// The lift's tail is a strict part of the shown rows' A, and of nothing else (the loss, T and the motion read no
+/// The lift's tail is a strict part of the shown rows' A, and of nothing else (the loss and T read no
 /// lift); its value at a time is the tally's (`tally::tests`).
 #[test]
 fn the_lifts_tail_is_in_the_readings_account() {
-    let s = Strict { uncounted: 0.0, dropped: 0.0, deviation: (0.0, 0.0), rate: (0.0, 0.0), lifted: 0.003, kinetic: 0.0 };
-    assert_eq!(s.bound(Quantity::Row(3), 0.4, 0.0, [0.0; 3], [0.0; 3]), 0.003);
-    assert_eq!(s.bound(Quantity::Loss, 0.1, 0.0, [0.0; 3], [0.0; 3]), 0.0);
-    assert_eq!(s.bound(Quantity::Temperature, 10.0, 0.0, [0.0; 3], [0.0; 3]), 0.0);
-    assert_eq!(s.bound(Quantity::Velocity(0), 0.1, 0.0, [1.0; 3], [0.0; 3]), 0.0);
+    let s = Strict { uncounted: 0.0, dropped: 0.0, deviation: 0.0, rate: 0.0, lifted: 0.003, kinetic: 0.0 };
+    assert_eq!(s.bound(Quantity::Row(3), 0.4, 0.0, [0.0; 3]), 0.003);
+    assert_eq!(s.bound(Quantity::Loss, 0.1, 0.0, [0.0; 3]), 0.0);
+    assert_eq!(s.bound(Quantity::Temperature, 10.0, 0.0, [0.0; 3]), 0.0);
 }
 
 /// A ledger's booked looks on another model account (`Rebook::with`): a row look's A is the account's booked A plus

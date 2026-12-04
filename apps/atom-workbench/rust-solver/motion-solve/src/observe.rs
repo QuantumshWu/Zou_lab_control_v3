@@ -9,7 +9,7 @@
 //!   end = t_last + min(max_a π/ω_a, t_last).
 //! - **t = 0** shows the initial ensemble (`15_stats.md` §1): its rows the request's diagonal, its windows the instant
 //!   at the start -- the integrals of the constant initial κ over a unit span, degree 0 -- so T there is the
-//!   ensemble's kinetic temperature and no push is read.
+//!   ensemble's kinetic temperature.
 //! - **Counting** (`15_stats.md` §2.3): a trajectory counts at an output where it has a result there, held or lost; a
 //!   lost one before the output is lost there; unresolved and failed ones are uncounted after they ended.
 
@@ -26,8 +26,6 @@ use std::f64::consts::PI;
 pub(crate) struct Schedule {
     /// The request's output times (µs), t₀ = 0.
     pub times: Vec<f64>,
-    /// Per output and lab axis the window's half width h (µs).
-    pub halves: Vec<[f64; 3]>,
     /// The run's end (µs).
     pub end: f64,
     /// The reading times: every output after t = 0.
@@ -59,7 +57,6 @@ impl Schedule {
         }
         Schedule {
             times: times.to_vec(),
-            halves,
             end,
             stops,
             reads: Reads { windows },

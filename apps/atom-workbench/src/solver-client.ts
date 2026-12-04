@@ -48,7 +48,7 @@ export class DynamicsClient {
       const response=await this.transport(this.base+'/api/solve',{method:'POST',signal:job.controller.signal,headers:{'Content-Type':'application/json'},body:JSON.stringify({modelSchema:FULL_MODEL_SCHEMA,stream:!!job.onProgress,request:{clientId:this.clientId,sequence:job.id},scene:job.scene,options:{
         initialStateId:job.settings.initialStateId,initialState:canonicalInitialState(resolveInitialState(job.settings)),durationUs:job.settings.durationUs,samples:job.settings.samples,
         populationTolerance:POPULATION_TOLERANCE,meanHorizonUs:job.settings.meanHorizonUs,
-        includeMean:job.includeMean,meanOnly:job.meanOnly,...(motion?{motion,device:job.settings.motion.device}:{}),
+        includeMean:job.includeMean,meanOnly:job.meanOnly,...(motion?{motion}:{}),
       }})}).catch(error=>{if(error instanceof TypeError)throw new RequestFailure('本机 Rust 求解服务连接暂时失败。',0,'network-error',true);throw error;});
       if(!response.ok){const detail=await response.json().catch(()=>({error:''}));evidence=detail;throw new RequestFailure(detail.error||`Local solver: ${response.status}`,response.status,detail.code??'',(response.status===502||response.status===503)&&!/invalid|incompatible|numerical/.test(detail.code??''));}
       const data=await this.readResponse(response,job);if(!data||typeof data!=='object'||Array.isArray(data))throw new Error('求解结果不完整或无效：响应对象。');
@@ -207,8 +207,8 @@ export function normalizeDynamicsResult(data:any,scene:Scene,initial:string|Init
   // The requested T's mean, or none requested.
   const mean:MeanResult=horizonMeans?horizonMeans.find(s=>s.horizonUs===horizon)??invalid('长期布居时刻 T')
     :{converged:false,status:'not-requested',populations:null,estimatedError:null,withinTolerance:false};
-  // A motion solve's result carries its motion, and its diagnostics the device and the approximation
-  // ledger; any other result no motion.
+  // A motion solve's result carries its motion, and its diagnostics the approximation ledger; any
+  // other result no motion.
   let motionResult:MotionResult|undefined;
   if(motion)try{motionResult=readMotionResult(data.motion,d,timesUs);}catch{invalid('运动结果');}
   // A motion result's rows are P, the probability that the atom is held and in each state: with the loss L (丢失) they

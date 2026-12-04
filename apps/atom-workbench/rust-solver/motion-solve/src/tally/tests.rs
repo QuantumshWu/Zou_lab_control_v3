@@ -46,10 +46,10 @@ fn held_deviation_is_the_held_atoms_mean_to_the_time() {
         (trajectory(2, 3.0), outcome(Fate::Lost { t: 1.5 }, vec![at(1.0, 0.6)], 0.0, 0, 0.0)),
     ];
     let t = tally(runs, &[1.0, 2.0, 2.5]);
-    let close = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-15 && (a.1 - b.1).abs() < 1e-15;
-    assert!(close(t.held_deviation(1.0), (0.3, 0.6)));
-    assert!(close(t.held_deviation(2.0), (0.4, 0.8)));
-    assert_eq!(t.held_deviation(2.5), (0.0, 0.0));
+    let close = |a: f64, b: f64| (a - b).abs() < 1e-15;
+    assert!(close(t.held_deviation(1.0), 0.3));
+    assert!(close(t.held_deviation(2.0), 0.4));
+    assert_eq!(t.held_deviation(2.5), 0.0);
 }
 
 /// The lift's tail at a time (AUDIT2_FINAL; `13_node.md` §3.2): the held readings' bounds (`Reading::lifted`) over the

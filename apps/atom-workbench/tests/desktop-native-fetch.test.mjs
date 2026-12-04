@@ -76,7 +76,7 @@ test('timeout cancels only its channel and ignores the late terminal response',a
 
 test('the checkpoints and stages of a motion solve stream on and restart its deadline; a stream may not end on one',async()=>{
  const f=fixture({timeoutMs:60});try{
-  const body={...input(1,true),options:{...input().options,motion:{axis:'3d',temperatureUK:30},device:'cpu'}};
+  const body={...input(1,true),options:{...input().options,motion:{axis:'3d',temperatureUK:30}}};
   const pending=solve(f.adapter,body),message=await posted(f.worker);
   const beat=(type='checkpoint')=>f.worker.emit({kind:'stream',channel:message.channel,event:{type,data:type==='stage'?{request:input().request,stage:{step:'pilot',stepUs:.5}}:{request:input().request,progress:true,populations:[[1,0]]}}});
   beat();const response=await pending,reader=response.body.getReader();assert.equal(line((await reader.read()).value).type,'checkpoint');

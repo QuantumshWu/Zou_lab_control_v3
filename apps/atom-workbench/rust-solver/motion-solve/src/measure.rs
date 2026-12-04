@@ -107,8 +107,6 @@ fn digest(s: &Solution) -> String {
     s.loss_probability.iter().for_each(|&x| f(x));
     s.temperature_uk.iter().flatten().for_each(|x| f(x.unwrap_or(f64::NAN)));
     s.temperature_total_uk.iter().for_each(|x| f(x.unwrap_or(f64::NAN)));
-    s.mean_velocity_mps.iter().flatten().for_each(|x| f(x.unwrap_or(f64::NAN)));
-    s.push.iter().flatten().for_each(|x| f(x.unwrap_or(f64::NAN)));
     s.temperature_errors_uk.iter().flatten().for_each(|x| f(x.unwrap_or(f64::NAN)));
     f(s.time_step_us);
     f(s.trajectories as f64);
@@ -128,7 +126,7 @@ fn tightest(ledger: &motion_stats::Ledger, summary: &mut Summary) {
     }
 }
 
-/// Per kind of quantity (the rows, the loss, T, the velocity, the push) its look farthest from its target: the whole
+/// Per kind of quantity (the rows, the loss, T) its look farthest from its target: the whole
 /// account √(A² + c² + S²) over the target, as the stop reads it, with its parts A, c, S over the target and the SE and ν
 /// read; then the ledger's flags and the result's notes -- what an acceptance reads beside the digest.
 fn by_kind(s: &Solution, summary: &mut Summary) {
@@ -137,10 +135,8 @@ fn by_kind(s: &Solution, summary: &mut Summary) {
         Quantity::Row(_) => "rows",
         Quantity::Loss => "loss",
         Quantity::Temperature => "temperature",
-        Quantity::Velocity(_) => "velocity",
-        Quantity::Push(_) => "push",
     };
-    for name in ["rows", "loss", "temperature", "velocity", "push"] {
+    for name in ["rows", "loss", "temperature"] {
         let of = |i: &usize| kind(ledger.looks()[*i].quantity) == name;
         // A look with no number (unread, or no estimate) is the hints' (below), not the farthest.
         let whole = (0..ledger.looks().len())
@@ -170,8 +166,7 @@ fn by_kind(s: &Solution, summary: &mut Summary) {
 
 /// The result's shown numbers and their accounts as JSON (`ZLC_DUMP`): per output the time, the rows P (held and in
 /// each state), the loss, the shown error, the rows' largest A (the ledger's, model error and strict part; null where no
-/// row is booked), T per axis and total with their errors, the mean velocity and the push with their errors -- what a
-/// comparison of two engines reads.
+/// row is booked), T per axis and total with their errors -- what a comparison of two engines reads.
 fn dump(s: &Solution, times: &[f64], file: &str) {
     let opt = |x: Option<f64>| x.map_or("null".to_string(), |v| format!("{v:e}"));
     let list = |v: &[f64]| v.iter().map(|x| format!("{x:e}")).collect::<Vec<_>>().join(",");
@@ -187,7 +182,7 @@ fn dump(s: &Solution, times: &[f64], file: &str) {
             out.push(',');
         }
         out += &format!(
-            "{{\"t\":{:e},\"P\":[{}],\"loss\":{:e},\"error\":{},\"rows_A\":{},\"T\":[{}],\"T_err\":[{}],\"T_total\":{},\"T_total_err\":{},\"v\":[{}],\"v_err\":[{}],\"push\":[{}],\"push_err\":[{}]}}",
+            "{{\"t\":{:e},\"P\":[{}],\"loss\":{:e},\"error\":{},\"rows_A\":{},\"T\":[{}],\"T_err\":[{}],\"T_total\":{},\"T_total_err\":{}}}",
             times.get(k).copied().unwrap_or(f64::NAN),
             list(&s.populations[k]),
             s.loss_probability[k],
@@ -196,11 +191,7 @@ fn dump(s: &Solution, times: &[f64], file: &str) {
             s.temperature_uk[k].iter().map(|x| opt(*x)).collect::<Vec<_>>().join(","),
             s.temperature_errors_uk[k].iter().map(|x| opt(*x)).collect::<Vec<_>>().join(","),
             opt(s.temperature_total_uk[k]),
-            opt(s.temperature_total_errors_uk[k]),
-            s.mean_velocity_mps[k].iter().map(|x| opt(*x)).collect::<Vec<_>>().join(","),
-            s.mean_velocity_errors_mps[k].iter().map(|x| opt(*x)).collect::<Vec<_>>().join(","),
-            s.push[k].iter().map(|x| opt(*x)).collect::<Vec<_>>().join(","),
-            s.push_errors[k].iter().map(|x| opt(*x)).collect::<Vec<_>>().join(",")
+            opt(s.temperature_total_errors_uk[k])
         );
     }
     out += &format!("],\"tau\":{:e},\"trajectories\":{}}}", s.time_step_us, s.trajectories);

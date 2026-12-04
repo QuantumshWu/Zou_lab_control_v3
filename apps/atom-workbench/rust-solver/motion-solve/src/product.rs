@@ -13,7 +13,7 @@
 //!   quantity where almost none is held); the ledger flags both.
 
 use motion_core::larger;
-use crate::looks::{held_target, read_of, interval, kind, need_on, own_interval, quantities, relative_target, temperature_target, ModelAccount, Scales, Strict, MODEL_INVALID, UNMEASURED};
+use crate::looks::{held_target, read_of, interval, kind, need_on, own_interval, quantities, temperature_target, ModelAccount, Scales, Strict, MODEL_INVALID, UNMEASURED};
 use crate::messages::{Outbox, Stage};
 use crate::observe::{photon_k2, Schedule};
 use crate::pilot::{unseen_count, Settled};
@@ -67,13 +67,11 @@ pub(crate) fn room_of(l: &Look) -> f64 {
 }
 
 /// How a look's target moves (`LIMIT_P_pilot_spread.md` §11) with its estimate -- the rows and the
-/// loss not; the total T by `temperature_target`; the velocity and the push by `relative_target` on their floors;
-/// each of these over its held share (`looks::held_target`).
+/// loss not; the total T by `temperature_target` over its held share (`looks::held_target`).
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Aim {
     Fixed,
     Temperature(f64),
-    Relative(f64),
 }
 
 /// A look's estimate and how its target follows it (§11), in the ledger's order of looks.
@@ -109,7 +107,6 @@ fn drawn_count(looks: &[Look], draw: Option<(&[Drift], f64, f64)>, read_on: usiz
                     let target = match d.aim {
                         Aim::Fixed => l.account.target,
                         Aim::Temperature(t_sc) => held(temperature_target(d.value + shift, t_sc)),
-                        Aim::Relative(floor) => held(relative_target(d.value + shift, floor)),
                     };
                     ((f * (f + (1.0 - f) / w)).sqrt(), target)
                 }
@@ -233,9 +230,9 @@ fn pending(schedule: &Schedule, accounting: &Accounting, tally: &Tally, outputs:
     let runs = &tally.runs;
     let scales = Scales::of(photon_k2(runs), schedule.context.trap_frequencies, hbar_over_mass);
     let n = runs.len().max(1);
-    // The rates x̄ = X̄/end of the whole run (T and the push, `13_node.md` §4); X̄(t) per time below (`Tally::held_deviation`).
-    let whole = runs.iter().fold((0.0, 0.0), |a, (_, o)| (a.0 + o.deviation.0, a.1 + o.deviation.1));
-    let rate = (whole.0 / n as f64 / schedule.end, whole.1 / n as f64 / schedule.end);
+    // T's rate x̄_T = X̄_T/end of the whole run (`13_node.md` §4); the rows' X̄_pop(t) per time below
+    // (`Tally::held_deviation`).
+    let rate = runs.iter().map(|(_, o)| o.deviation.1).sum::<f64>() / n as f64 / schedule.end;
     let kinetic = 0.5 * hbar_over_mass * accounting.model.reach().kappa_escape.powi(2);
     let dropped = &accounting.model.structure().dropped_bound;
     let mut pending = Vec::new();
@@ -245,10 +242,9 @@ fn pending(schedule: &Schedule, accounting: &Accounting, tally: &Tally, outputs:
         }
         // No number where the outputs have none (fewer than two atoms held; no atom held): the bounds that read them
         // are then no number either, never zero.
-        let push = o.push.map(|p| p.map_or(f64::NAN, |e| e.value.abs()));
         let path = o.path.map(|p| p.unwrap_or(f64::NAN));
         let strict = Strict { uncounted: o.uncounted, dropped: dropped.distance(o.t), deviation: tally.held_deviation(o.t), rate, lifted: tally.held_lift(o.t), kinetic };
-        for (q, e, target) in quantities(o, schedule.halves[k], &scales) {
+        for (q, e, target) in quantities(o, &scales) {
             // |dO/dt| enters the rows' and the loss's strict part alone (`Strict::parts`): read for them alone.
             let slope = match q {
                 Quantity::Row(s) => slope(outputs, k, |o| o.rows[s].value),
@@ -256,8 +252,8 @@ fn pending(schedule: &Schedule, accounting: &Accounting, tally: &Tally, outputs:
                 _ => f64::NAN,
             };
             let step = step_of(accounting.settled, k, q);
-            let parts = strict.parts(q, e.value, slope, push, path);
-            pending.push(Pending { output: k, t: o.t, quantity: q, estimate: e, target, strict: strict.bound(q, e.value, slope, push, path), parts, step });
+            let parts = strict.parts(q, e.value, slope, path);
+            pending.push(Pending { output: k, t: o.t, quantity: q, estimate: e, target, strict: strict.bound(q, e.value, slope, path), parts, step });
         }
     }
     pending
@@ -309,7 +305,7 @@ impl Rebook {
 /// over the looks a trajectory count can bring within (room > 0), and the looks as booked -- the rows' model error at
 /// its cap, as the chase reads them: the counts the pilot and the model error's reading price (`stop_count`).
 /// The ledger shows the true A (FINAL §2.7) and flags what is beyond its target (`Ledger::flag`). Hints: a population
-/// whose model error is not measured (`UNMEASURED`, never booked as zero; T, the loss, the velocity and the push book
+/// whose model error is not measured (`UNMEASURED`, never booked as zero; T and the loss book
 /// the strict bounds alone, FINAL §2.9), the model error's reading's own, a pilot that took its level short of the
 /// targets (`Settled::short`), the step error not yet read, the looks unread, the share of the trajectories judged
 /// unresolved (FINAL §2.2: the 8-state model not holding where every one is), and the first output every atom is lost
@@ -333,7 +329,7 @@ pub(crate) fn ledger(
     // The stage log's parts of the chased looks (only while it is on): (t, the model error measured, the strict terms, the need).
     let mut detail: Vec<(f64, Option<f64>, [(&'static str, f64); 4], Option<f64>)> = Vec::new();
     for p in pending {
-        // The model error A: read on the rows alone (T, the loss, the velocity and the push book the strict bounds
+        // The model error A: read on the rows alone (T and the loss book the strict bounds
         // alone, FINAL §2.9). A row whose A is not read is unread -- no number, never zero, never within (B9) --; before
         // any reading exists (the scout) the chase prices it at zero, the shown look still unread.
         let row = matches!(p.quantity, Quantity::Row(_));
@@ -407,7 +403,7 @@ pub(crate) fn ledger(
     // Every atom lost from some output on: said once, from the first such output. The rows P = E[held·ρ] are 0 there,
     // a number; the held atoms' quantities have no estimate (their looks unread, `Ledger::flag`).
     if let Some(o) = outputs.iter().find(|o| o.t > 0.0 && o.loss.value >= 1.0) {
-        flag(format!("t = {} µs 起已无原子留在光阱中（丢失概率 1）：此后各态布居为 0；温度、平均速度、推力与分布没有原子可读", o.t));
+        flag(format!("t = {} µs 起已无原子留在光阱中（丢失概率 1）：此后各态布居为 0；温度与分布没有原子可读", o.t));
     }
     (ledger, needs, stop, tight, booked)
 }
@@ -422,7 +418,7 @@ pub(crate) fn items(looks: &[Look]) -> Vec<Item> {
     // no number, and the app refused the whole result).
     let most = |part: &dyn Fn(&Account) -> f64| looks.iter().map(|l| part(&l.account) / l.account.target).filter(|x| x.is_finite()).fold(0.0_f64, larger);
     vec![
-        Item { label: "模型误差（布居实测，含严格界）".into(), estimate: most(&|a| a.model), action: "布居：沿轨迹读 8 态对多一阶的差，与严格界相加记账；温度、丢失、速度、推力：只记严格界".into() },
+        Item { label: "模型误差（布居实测，含严格界）".into(), estimate: most(&|a| a.model), action: "布居：沿轨迹读 8 态对多一阶的差，与严格界相加记账；温度、丢失：只记严格界".into() },
         Item { label: "时间步长误差".into(), estimate: most(&|a| a.step), action: "先导以 τ 与 2τ 成对运行，两级差分读出，取远端".into() },
         Item { label: "统计误差".into(), estimate: most(&|a| a.statistics), action: "删一组刀切，加轨迹直到每个量的总误差（模型、步长、统计合在一起）在目标内或到上限".into() },
     ]

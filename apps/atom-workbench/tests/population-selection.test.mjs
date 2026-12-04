@@ -1,17 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {recommendedCurves,withPopulationGroups,populationDisplayIds} from '../dist/js/atom-workbench/src/population-selection.js';
+import {withPopulationGroups,populationDisplayIds} from '../dist/js/atom-workbench/src/population-selection.js';
 import {defaultScene} from '../dist/js/atom-workbench/src/types.js';
 import {validateScene} from '../dist/js/atom-workbench/src/scene-file.js';
 import {trajectoryInputsKey} from '../dist/js/atom-workbench/src/dynamics-cache-key.js';
 import {populationChart} from '../dist/js/atom-workbench/src/population-chart.js';
 
-test('automatic curves use occupied initial/final top three, not intermediate peaks or mean ranking',()=>{
- const populations={a:[.6,0,.1],b:[.3,0,.2],c:[.1,0,.3],d:[0,0,.4],peak:[0,1,0],noise:[1e-12,0,1e-12]};
- const result={states:Object.keys(populations).map(id=>({id})),timesUs:[0,1,2],populations,mean:{populations:{peak:1}}};
- assert.deepEqual(recommendedCurves(result,'a'),['a','b','c','d']);
- assert.deepEqual(recommendedCurves(undefined,'a'),['a']);
- result.populations={a:[1,1,1]};assert.deepEqual(recommendedCurves(result,'a'),['a']);
+test('the chart starts with 丢失, F=1 and F=2 and no single state, with no switch; 丢失 is drawn with motion alone',()=>{
+ const d=defaultScene().dynamics;
+ assert.equal(Object.hasOwn(d,'monitorMode'),false);
+ assert.deepEqual([d.monitoredStateIds,d.monitoredGroupIds],[[],['loss','F:ground:1','F:ground:2']]);
+ assert.deepEqual(populationDisplayIds(d),['loss','F:ground:1','F:ground:2']);
+ assert.deepEqual(populationDisplayIds(d,false),['F:ground:1','F:ground:2'],'without motion no loss, its choice kept');
+ assert.deepEqual(d.monitoredGroupIds,['loss','F:ground:1','F:ground:2']);
 });
 
 test('F curves sum all constituent states, including hidden ones, without modifying solver data',()=>{
@@ -24,11 +25,17 @@ test('F curves sum all constituent states, including hidden ones, without modify
  assert.match(svg,/data-series-id="F:ground:1"/);assert.equal((svg.match(/<polyline/g)||[]).length,1);assert.ok(!svg.includes('stroke-dasharray'));
 });
 
-test('manual F and individual choices persist and do not trigger a different physical calculation',()=>{
+test('chosen F and individual curves persist and do not trigger a different physical calculation; a file from before keeps them unless the app chose them',()=>{
  const scene=defaultScene(),d=scene.dynamics,key=trajectoryInputsKey(scene,d);
- d.monitorMode='manual';d.monitoredStateIds=['ground-2-0'];d.monitoredGroupIds=['F:ground:1','F:D2:3'];
+ d.monitoredStateIds=['ground-2-0'];d.monitoredGroupIds=['F:ground:1','F:D2:3'];
  const loaded=validateScene(JSON.parse(JSON.stringify(scene)));
- assert.equal(loaded.dynamics.monitorMode,'manual');assert.deepEqual(populationDisplayIds(loaded.dynamics),['ground-2-0','F:ground:1','F:D2:3']);
+ assert.equal(Object.hasOwn(loaded.dynamics,'monitorMode'),false);assert.deepEqual(populationDisplayIds(loaded.dynamics),['ground-2-0','F:ground:1','F:D2:3']);
+ // A file saved before 2026-12-04 names its curve mode: "manual" keeps the operator's lists, "auto" (the app's last
+ // choice) opens with the curves the app starts with now.
+ const old=mode=>{const f=JSON.parse(JSON.stringify(scene));f.dynamics.monitorMode=mode;return validateScene(f).dynamics;};
+ assert.deepEqual(populationDisplayIds(old('manual')),['ground-2-0','F:ground:1','F:D2:3']);
+ assert.deepEqual([old('auto').monitoredStateIds,old('auto').monitoredGroupIds],[[],['loss','F:ground:1','F:ground:2']]);
+ assert.throws(()=>old('sometimes'),/dynamics\.monitorMode/);
  assert.equal(trajectoryInputsKey(loaded,loaded.dynamics),key);
  for(const groups of [['unknown'],['F:ground:1','F:ground:1']]){d.monitoredGroupIds=groups;assert.throws(()=>validateScene(JSON.parse(JSON.stringify(scene))));}
 });

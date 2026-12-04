@@ -152,7 +152,7 @@ export interface DynamicsSettings {
   initialState?: InitialStateSpec;
   /** The time T of the long-time population p̄(T), in us: 1e5 (100 ms) or 1e6 (1 s). */
   meanHorizonUs: number;
-  monitorMode:'auto'|'manual';
+  /** The derived curves shown besides the states (population-selection.ts DERIVED_CURVE_IDS): F groups and 丢失. */
   monitoredGroupIds:string[];
   durationUs: number; samples: number;
   /** The unit the operator writes the duration in: its digits stay when it changes, so a
@@ -167,21 +167,17 @@ export interface DynamicsSettings {
 }
 /** A lab coordinate axis: motion's results come per axis, x, y and z. */
 export type MotionAxis='x'|'y'|'z';
-/** Where a motion solve is asked to run: the GPU, or the CPU. The engine computes on the CPU either
- * way; asked for the GPU, its result says so (`deviceNote`). */
-export type MotionDevice='gpu'|'cpu';
 /** A single atom in the tweezer (Scene.tweezerId) moving in 3D (semiclassical). It starts in the
  * internal initial state, its motion thermal at temperatureUK along each axis. The trajectory is the
- * joint evolution of the internal state and this motion, solved on `device`. */
+ * joint evolution of the internal state and this motion, solved on the CPU (the one device there is). */
 export interface MotionSettings {
   enabled:boolean;
   /** The initial temperature (μK, canonical) and the unit the operator writes it in (as durationUnit). */
   temperatureUK:number; temperatureUnit:TemperatureUnit;
-  device:MotionDevice;
 }
 export const DEFAULT_MOTION_TEMPERATURE_UK=30;
 /** The motion settings 运动 starts with. */
-export function defaultMotion():MotionSettings{return {enabled:true,temperatureUK:DEFAULT_MOTION_TEMPERATURE_UK,temperatureUnit:'μK',device:'gpu'};}
+export function defaultMotion():MotionSettings{return {enabled:true,temperatureUK:DEFAULT_MOTION_TEMPERATURE_UK,temperatureUnit:'μK'};}
 export type DurationUnit='ns'|'μs'|'ms'|'s';
 export type TemperatureUnit='K'|'mK'|'μK';
 export type IntensityMode='intensity'|'power'|'na';
@@ -213,9 +209,12 @@ export const POPULATION_TOLERANCE=.01;
 /** The default trajectory: motion on, 100 μs -- the probe's optical pumping and several radial
  * periods of the default tweezer (about 13 μs each); its motion solves in about 0.4 s on the CPU. */
 export const DEFAULT_DURATION_US=100;
+/** The curves the population chart starts with (the user, 2026-12-04): 丢失 and the F=1 and F=2 ground
+ * populations, no single state; the operator adds or removes curves in 观察曲线. */
+export const DEFAULT_MONITORED_GROUP_IDS:readonly string[]=['loss','F:ground:1','F:ground:2'];
 export function defaultDynamics(): DynamicsSettings {
-  return {initialStateId:'ground-2-0',monitoredStateIds:['ground-2-0','ground-1--1','ground-1-0','ground-1-1'],
-    durationUs:DEFAULT_DURATION_US,durationUnit:'μs',samples:DEFAULT_DYNAMICS_SAMPLES,meanHorizonUs:DEFAULT_MEAN_HORIZON_US,monitorMode:'auto',monitoredGroupIds:[],motion:defaultMotion()};
+  return {initialStateId:'ground-2-0',monitoredStateIds:[],
+    durationUs:DEFAULT_DURATION_US,durationUnit:'μs',samples:DEFAULT_DYNAMICS_SAMPLES,meanHorizonUs:DEFAULT_MEAN_HORIZON_US,monitoredGroupIds:[...DEFAULT_MONITORED_GROUP_IDS],motion:defaultMotion()};
 }
 export interface Level {
   id: string; manifold: 'ground' | 'D1' | 'D2'; F: number; m: number;
