@@ -39,7 +39,8 @@ fn a_stretch_is_its_paths_integrals() {
     let rule = gauss_legendre(40);
     for (from, to) in [(2.0, 5.0), (2.7, 4.1)] {
         let mut work = 0.0;
-        let s = windows.stretch(from, to, &path, &mut work);
+        let mut s = Stretch::default();
+        windows.stretch(from, to, &path, &mut work, &mut s, &mut Vec::new(), &mut Vec::new());
         assert!(work > 0.0);
         let panels = 10;
         let width = (to - from) / panels as f64;

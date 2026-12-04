@@ -82,6 +82,9 @@ pub enum Part {
     Attempt,
     AdvanceRest,
     WindowsAdd,
+    WindowsEnds,
+    WindowsStretch,
+    WindowsShift,
     RunRead,
     LossEnergy,
     GridRest,
@@ -97,7 +100,7 @@ pub enum Part {
 
 impl Part {
     /// Every part, in its rows' order (a part's row is its place here: `Part::row`).
-    pub const ALL: [Part; 36] = [
+    pub const ALL: [Part; 39] = [
     Part::ReferenceFlow,
     Part::Node,
     Part::Lift,
@@ -124,6 +127,9 @@ impl Part {
     Part::Attempt,
     Part::AdvanceRest,
     Part::WindowsAdd,
+    Part::WindowsEnds,
+    Part::WindowsStretch,
+    Part::WindowsShift,
     Part::RunRead,
     Part::LossEnergy,
     Part::GridRest,
@@ -165,6 +171,9 @@ impl Part {
             Part::Attempt => "loop: the step's attempt (whole)",
             Part::AdvanceRest => "loop: advance's rest (copies)",
             Part::WindowsAdd => "windows: stretch added",
+            Part::WindowsEnds => "windows: ends read inside the stretch",
+            Part::WindowsStretch => "windows: the stretch's integrals",
+            Part::WindowsShift => "windows: the sums and origins moved on",
             Part::RunRead => "output: Run::read",
             Part::LossEnergy => "loop: loss energy",
             Part::GridRest => "loop: grid step's rest",
