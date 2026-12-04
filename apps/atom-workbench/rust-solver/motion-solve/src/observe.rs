@@ -15,6 +15,7 @@
 
 use std::borrow::Borrow;
 use motion_atom::Trap;
+use motion_core::larger;
 use motion_core::units::GROUP;
 use motion_stats::{shape_degree, AxisWindow, Context, Observation, Status};
 use motion_step::{Fate, Outcome, Reads, Reading, Trajectory, Window};
@@ -44,7 +45,7 @@ impl Schedule {
         let omega = reported.frequencies;
         let last = *times.last().expect("at least two output times");
         let halves: Vec<[f64; 3]> = times.iter().map(|&t| omega.map(|w| (PI / w).min(t))).collect();
-        let longest = omega.iter().fold(0.0_f64, |m, &w| m.max(PI / w));
+        let longest = omega.iter().fold(0.0_f64, |m, &w| larger(m, PI / w));
         let end = last + longest.min(last);
         let stops: Vec<f64> = times.iter().copied().filter(|&t| t > 0.0).collect();
         let mut windows = Vec::new();

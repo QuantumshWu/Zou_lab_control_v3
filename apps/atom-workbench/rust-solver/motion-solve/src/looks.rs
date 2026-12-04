@@ -164,28 +164,19 @@ pub(crate) struct ModelAccount {
 }
 
 impl ModelAccount {
-    /// A quantity's A as booked at time t, linear between the output times, held beyond the first and the last; none
-    /// where it is not read. Work: none counted.
+    /// A quantity's A as booked at output time t (the schedule's own number); none where it is not read there -- an
+    /// output where fewer than two trajectories were counted borrows no neighbour's value (`UNMEASURED`). Work: none
+    /// counted.
     pub fn error(&self, t: f64, quantity: Quantity) -> Option<f64> {
         self.at(t, quantity, |(_, booked, _)| booked)
     }
-    /// A quantity's A as read (uncapped) at time t, as `error` interpolates it. Work: none counted.
+    /// A quantity's A as read (uncapped) at output time t, as `error` reads it. Work: none counted.
     pub fn reported(&self, t: f64, quantity: Quantity) -> Option<f64> {
         self.at(t, quantity, |(_, _, read)| read)
     }
     fn at(&self, t: f64, quantity: Quantity, pick: fn((Quantity, f64, f64)) -> f64) -> Option<f64> {
-        let a = &self.times;
-        if a.is_empty() {
-            return None;
-        }
-        let (lo, hi, s) = match a.iter().position(|e| e.0 >= t) {
-            None => (a.len() - 1, a.len() - 1, 0.0),
-            Some(0) => (0, 0, 0.0),
-            Some(i) => (i - 1, i, (t - a[i - 1].0) / (a[i].0 - a[i - 1].0)),
-        };
-        let of = |k: usize| a[k].1.iter().find(|e| e.0 == quantity).map(|e| pick(*e));
-        let (x, y) = (of(lo)?, of(hi)?);
-        Some(x + s * (y - x))
+        let (_, entries) = self.times.iter().find(|e| e.0 == t)?;
+        entries.iter().find(|e| e.0 == quantity).map(|e| pick(*e))
     }
 }
 

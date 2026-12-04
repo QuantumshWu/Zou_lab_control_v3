@@ -38,7 +38,7 @@ use crate::looks::{ModelAccount, MODEL_CAPPED, MODEL_INVALID, MODEL_READ_FAILED}
 use crate::setup::Setup;
 use motion_atom::STATES;
 use motion_core::units::{CONFIDENCE, GROUP, MOST_TRAJECTORIES, POPULATION_TARGET, UNIT_ROUNDOFF};
-use motion_core::{eig_no_kappa, gmres, Eig, Lu, Mat, Vec3, Work, C64, COMPLEX, ELEMENTARY, MOVED};
+use motion_core::{eig_no_kappa, gmres, larger, Eig, Lu, Mat, Vec3, Work, C64, COMPLEX, ELEMENTARY, MOVED};
 use motion_model::{memory_at, Making, Model, Node, Retained};
 use motion_stats::Quantity;
 use rayon::prelude::*;
@@ -390,7 +390,7 @@ fn account_of(summary: &Summary) -> ModelAccount {
 /// The early signal on the first group's starts (module documentation): the flag where some start's next order
 /// changes the frozen reading by more than the reading itself.
 fn early_signal(read: &[Readings]) -> Option<String> {
-    let most = |z: &[f64; STATES]| z.iter().map(|x| x.abs()).fold(0.0_f64, f64::max);
+    let most = |z: &[f64; STATES]| z.iter().map(|x| x.abs()).fold(0.0_f64, larger);
     let ratios: Vec<f64> = read
         .iter()
         .map(|r| {
@@ -518,7 +518,7 @@ impl Reading {
     /// What the reading did.
     pub fn done(&self) -> Done {
         let summary = summarize(&self.read, &self.times, 0);
-        let largest = summary.iter().filter_map(|(_, r)| r.as_ref()).flatten().map(|&x| error_of(x) / POPULATION_TARGET).fold(0.0, f64::max);
+        let largest = summary.iter().filter_map(|(_, r)| r.as_ref()).flatten().map(|&x| error_of(x) / POPULATION_TARGET).fold(0.0, larger);
         Done { groups: self.groups, trajectories: self.read.len(), failed: self.failed, largest, points: self.points, build_s: self.build_s }
     }
 }

@@ -157,9 +157,9 @@ impl Setup {
         }
         let (_, curvatures) = principal(&hessian)?;
         work += Work(54.0);
-        let norm = curvatures.iter().fold(0.0_f64, |m, c| m.max(c.abs()));
+        let norm = curvatures.iter().fold(0.0_f64, |m, c| larger(m, c.abs()));
         let reference = self.shifts[self.chief];
-        let spread = self.shifts.iter().fold(0.0_f64, |m, c| m.max((c - reference).abs()));
+        let spread = self.shifts.iter().fold(0.0_f64, |m, c| larger(m, (c - reference).abs()));
         Ok((Stability { omega, kick_curvature: self.hbar_over_mass * spread * norm }, work))
     }
 
