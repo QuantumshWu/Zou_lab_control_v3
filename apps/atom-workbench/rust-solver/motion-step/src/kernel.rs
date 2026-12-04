@@ -896,11 +896,13 @@ pub(crate) struct Kernel {
     weights: Vec<f64>,
     /// Per stored node (0 the start) its Gauss node's number, `usize::MAX` for the others.
     gauss_of: Vec<usize>,
-    /// The rule's nodes and weights on [−1, 1]; per rule size m its Legendre table L[l·m + i] = w_i·(2l + 1)/2·P_l(t_i)
-    /// (`legendre_table`: made at a size's first partial sums on this thread, a function of m alone).
+    /// The rule's nodes and weights on [−1, 1]; the Legendre table L[l·m + i] = w_i·(2l + 1)/2·P_l(t_i) of the rule
+    /// size `leg_m` (`legendre_table`: remade when the step's m differs from the last one on this thread, a function
+    /// of m alone; one table, m² numbers, whatever sizes the thread has met).
     g_t: Vec<f64>,
     g_w: Vec<f64>,
-    leg: Vec<Vec<f64>>,
+    leg: Vec<f64>,
+    leg_m: usize,
     ph_re: Vec<f64>,
     ph_im: Vec<f64>,
     out_re: Vec<f64>,
@@ -1655,7 +1657,7 @@ impl Kernel {
             self.il_e[l] -= self.il_a[l];
         }
         self.legendre_table(m);
-        let lt = &self.leg[m];
+        let lt = &self.leg[..m * m];
         // W_i = (τ/2)·Σ_l L[l][i]·I_l, the sum over l in its order for every i at once
         fit(&mut self.wpart, m);
         for l in 0..m {
@@ -1705,7 +1707,7 @@ impl Kernel {
                     }
                 } else {
                     filon_moments(-delta * tau * 0.5, ua, ue, m, inp.tol, &mut self.q, &mut self.pl);
-                    let lt = &self.leg[m];
+                    let lt = &self.leg[..m * m];
                     let pw = &mut self.pw[fi * m..(fi + 1) * m];
                     for l in 0..m {
                         let (row, ql) = (&lt[l * m..(l + 1) * m], self.q[l]);
@@ -1727,23 +1729,42 @@ impl Kernel {
         self.kick_from_sums(inp, slots);
     }
 
-    /// The Legendre table of the m-point rule (`leg`), made once per size on this thread.
+    /// The Legendre table of the step's m-point rule (`g_t`, `g_w`) into `leg`, remade only when m differs from the
+    /// table's. Degree by degree over all the nodes at once: each node's P_l(t_i) by the three-term recurrence, the
+    /// same operations as `legendre` (the same numbers), the nodes' chains side by side rather than one after another.
     fn legendre_table(&mut self, m: usize) {
-        if self.leg.len() <= m {
-            self.leg.resize(m + 1, Vec::new());
-        }
-        if !self.leg[m].is_empty() {
+        if self.leg_m == m && self.leg.len() == m * m {
             return;
         }
-        let rule = crate::quadrature::rule(m);
-        let mut lt = vec![0.0; m * m];
-        for i in 0..m {
-            legendre(rule.nodes[i], m, &mut self.pl);
-            for l in 0..m {
-                lt[l * m + i] = rule.weights[i] * (0.5 * (2 * l + 1) as f64) * self.pl[l];
+        let (t, w) = (&self.g_t[..m], &self.g_w[..m]);
+        size(&mut self.leg, m * m);
+        size(&mut self.pl, 2 * m);
+        let (p0, p1) = self.pl.split_at_mut(m);
+        let p1 = &mut p1[..m];
+        for l in 0..m {
+            let c = 0.5 * (2 * l + 1) as f64;
+            let row = &mut self.leg[l * m..(l + 1) * m];
+            if l == 0 {
+                for i in 0..m {
+                    p0[i] = 1.0;
+                    row[i] = w[i] * c * 1.0;
+                }
+            } else if l == 1 {
+                for i in 0..m {
+                    p1[i] = t[i];
+                    row[i] = w[i] * c * t[i];
+                }
+            } else {
+                let (a, b, d) = ((2 * l - 1) as f64, (l - 1) as f64, l as f64);
+                for i in 0..m {
+                    let p2 = (a * t[i] * p1[i] - b * p0[i]) / d;
+                    p0[i] = p1[i];
+                    p1[i] = p2;
+                    row[i] = w[i] * c * p2;
+                }
             }
         }
-        self.leg[m] = lt;
+        self.leg_m = m;
     }
 
     /// The kick on the sums as they stand: S_lab = V Ŝ V† per slot (S_lab[q][p] = Σ x_q x_p*), −Σ Re Σ_pq
