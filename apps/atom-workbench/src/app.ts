@@ -1173,7 +1173,7 @@ function solverDetails():string{
     // The largest item on a line of its own: its label is a sentence of the engine's, longer than a readout's row.
     ...(motion?[readout('近似误差',approximationTotal(motion.approximations)),...largestApproximation(motion.approximations),
       ...(motion.approximations.flagged?[`<p class="horizon-note">${esc(motion.approximations.flagged)}</p>`]:[]),
-      ...(motion.approximations.hints??[]).map(hint=>`<p class="ledger-note ledger-hint">提示：${esc(hint)}</p>`),
+      ...(motion.approximations.hints??[]).map(hint=>`<p class="ledger-note ledger-hint">提示：${esc(solverText(hint))}</p>`),
       // What the setup's initial ensemble leaves out: true of the setup, no error of the solve's, so no warning; beside the ledger.
       ...(motion.approximations.note?[`<p class="ledger-note">${esc(motion.approximations.note)}</p>`]:[])]:[]),
   ].join(''):'';
