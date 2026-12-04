@@ -12,6 +12,7 @@ import inspect
 from typing import Any
 
 CAPABILITIES: dict[str, str] = {
+    "addressing.tone": "zlc_atom.devices.addressing.contract:AddressingTone",
     "camera.adapter": "zlc_atom.devices.camera.contract:CameraAdapter",
     "motion.axis": "zlc_atom.devices.motion.contract:MotionAxis",
     "rf.source": "zlc_atom.devices.rf.contract:RfSource",

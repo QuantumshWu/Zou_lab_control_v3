@@ -54,7 +54,30 @@ export class Segmented {
   readonly root = element("div", "segmented");
   private buttons = new Map<string, HTMLButtonElement>();
   private signature = "";
-  constructor(private activated: (value: Value) => void) { this.root.role = "radiogroup"; }
+  constructor(private activated: (value: Value) => void, private keyboardLabel?: string) {
+    this.root.role = "radiogroup";
+    if (keyboardLabel) {
+      this.root.setAttribute("aria-label", keyboardLabel);
+      this.root.addEventListener("keydown", event => this.navigate(event));
+    }
+  }
+  private navigate(event: KeyboardEvent): void {
+    const choices = [...this.buttons.values()].filter(button => !button.disabled);
+    const at = choices.indexOf(event.target as HTMLButtonElement);
+    if (at < 0) return;
+    let next: number;
+    switch (event.key) {
+      case "ArrowRight": case "ArrowDown": next = (at + 1) % choices.length; break;
+      case "ArrowLeft": case "ArrowUp": next = (at + choices.length - 1) % choices.length; break;
+      case "Home": next = 0; break;
+      case "End": next = choices.length - 1; break;
+      default: return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    choices[next]!.focus();
+    choices[next]!.click();
+  }
   setChoices(choices: readonly (readonly [Value, string])[]): void {
     const signature = encode(choices as unknown as Value);
     if (signature === this.signature) return;
@@ -71,7 +94,10 @@ export class Segmented {
   }
   setCurrent(value: Value): void {
     const key = encode(value);
-    for (const [choice, node] of this.buttons) setChecked(node, choice === key);
+    for (const [choice, node] of this.buttons) {
+      setChecked(node, choice === key);
+      if (this.keyboardLabel) node.tabIndex = choice === key ? 0 : -1;
+    }
   }
   /** A choice the owner withholds keeps its place in DISABLED_INK. */
   setWithheld(value: Value, withheld: boolean): void {

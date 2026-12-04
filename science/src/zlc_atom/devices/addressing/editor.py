@@ -26,7 +26,7 @@ from zlc_plugin import Command, FileParam, notifier
 
 from .compile import CompiledAwg
 from .config import (AMPLITUDE_LIMIT, AWGS, INT32_MAX, INT32_MIN, SEGMENT_LIMIT, TICK_NS,
-                     AwgConfig, CardConfig, Period, Repeat, Shape, Tone, awg_index, integer, periods, program_from_json,
+                     AwgConfig, CardConfig, Period, Repeat, Shape, Tone, amplitude_code, awg_index, integer, periods, program_from_json,
                      program_json, with_gates,
                      shape_from_samples, trigger_words)
 from .store import ConfigStore
@@ -47,7 +47,7 @@ _FILES = {
     "save_config": (True, "addressing_configuration.json", "Addressing configuration (*.json)", "Save configuration"),
     "open_config": (False, "", "Addressing configuration (*.json)", "Open configuration"),
 }
-_TONE_NAMES = ("index", "frequency_hz", "idle", "phase", "label", "remove")
+_TONE_NAMES = ("index", "frequency_hz", "idle", "idle_mode", "idle_custom", "phase", "label", "remove")
 _NUMBER = re.compile(r"[-+]?(\d+(\.\d*)?|\.\d+)([eE][-+]?\d+)?")
 
 
@@ -147,7 +147,9 @@ class AddressingEditor:
         notes = self._notes[awg.awg]
         return {
             "awg": awg.awg, "label": meta["label"], "trigger_input": trigger_words([awg.awg]),
-            "tones": [{"index": tone.index, "frequency_hz": tone.frequency_hz, "idle": tone.idle, "phase": tone.phase,
+            "idle_on": awg.idle_on,
+            "tones": [{"index": tone.index, "frequency_hz": tone.frequency_hz, "idle": tone.idle,
+                       "idle_mode": tone.idle_mode, "idle_custom": tone.idle_custom, "phase": tone.phase,
                        "label": tone.label, "note": notes.get(tone.index)} for tone in awg.tones],
             "program": program_json(awg.program),
             "durations": list(compiled.durations), "compiled": compiled.summary(), "lanes": compiled.lanes(),
@@ -171,7 +173,8 @@ class AddressingEditor:
             "editor_kind": "addressing", "open": self.is_open, "device": card.identity, "status": status, "status_word": word,
             "error": self._error,
             "dirty": saved is None or draft.digest() != saved.digest() or not card.holds_saved(),
-            "safe": card.safe, "write_enabled": card.opened and all(awg.ok for awg in compiled),
+            "safe": card.safe, "scan_awg": card.scan_awg,
+            "write_enabled": card.opened and card.scan_awg is None and all(awg.ok for awg in compiled),
             "saved_digest": None if saved is None else saved.digest(),
             # One segment length for the card, both outputs (the card has one register for it).
             "grid_ns": compiled[0].grid_ns or compiled[1].grid_ns,
@@ -239,12 +242,15 @@ class AddressingEditor:
             raise ValueError(f"tone number must be 0..{self.card.channels - 1}, not {index}")
         return index
 
-    def set_tones(self, awg: int, tones: list[dict[str, Any]] | None) -> None:
+    def set_tones(self, awg: int, tones: list[dict[str, Any]] | None = None, idle_on: int | None = None) -> None:
         """Put these whole tone rows in the table (a row replaces the tone of its index, or adds it); ``remove``
         takes one out.  A row is whole: the core fills a text column left out with "", so a field left out cannot
         mean "unchanged" on this path (SPEC §7.1)."""
 
-        table = {tone.index: tone for tone in self.draft.awg(awg).tones}
+        config = self.draft.awg(awg)
+        if idle_on is not None:
+            config = replace(config, idle_on=amplitude_code(idle_on, "idle_on"))
+        table = {tone.index: tone for tone in config.tones}
         for row in tones or ():
             unknown = set(row) - set(_TONE_NAMES)
             if unknown:
@@ -254,26 +260,40 @@ class AddressingEditor:
                 table.pop(index, None)
                 continue
             self._check_index(index)
+            mode = row.get("idle_mode") or ""
+            custom = row.get("idle_custom")
+            if custom is not None:
+                custom = amplitude_code(custom, "idle_custom")
+            idle = row.get("idle")
+            if mode:
+                if mode not in ("off", "on", "custom"):
+                    raise ValueError(f"tone {index}: idle_mode must be off, on or custom")
+                if custom is None:
+                    old = table.get(index)
+                    custom = old.idle_custom if old else 0
+                    if mode == "custom" and idle is not None:
+                        custom = amplitude_code(idle, "idle")
+                idle = {"off": 0, "on": config.idle_on, "custom": custom}[mode]
             values = []
             for name, low, high in (("frequency_hz", 0, INT32_MAX), ("idle", 0, AMPLITUDE_LIMIT), ("phase", INT32_MIN, INT32_MAX)):
-                if row.get(name) is None:
+                raw = idle if name == "idle" else row.get(name)
+                if raw is None:
                     raise ValueError(f"tone {index}: a tone row is whole (index, frequency_hz, idle, phase, label): "
                                      f"{name} is missing")
-                value = integer(row[name], name)
+                value = integer(raw, name)
                 if not low <= value <= high:
                     raise ValueError(f"tone {index}: {name} must be {low}..{high}, not {value}")
                 values.append(value)
             label = row.get("label") or ""
             if not isinstance(label, str):
                 raise ValueError(f"tone {index}: label must be text")
-            table[index] = Tone(index, *values, label.strip())
-        self._set_table(awg, table)
+            table[index] = Tone(index, *values, label.strip(), mode, custom)
+        self._set_table(config, table)
         self._say("Draft edited; card unchanged")
 
-    def _set_table(self, awg: int, table: dict[int, Tone]) -> None:
+    def _set_table(self, config: AwgConfig, table: dict[int, Tone]) -> None:
         """The tone table: its existing tones in their order, new ones after them by number."""
 
-        config = self.draft.awg(awg)
         order = [tone.index for tone in config.tones if tone.index in table]
         order += sorted(index for index in table if index not in order)
         self._set(replace(config, tones=tuple(table[index] for index in order)))
@@ -293,7 +313,7 @@ class AddressingEditor:
         table = {tone.index: tone for tone in self.draft.awg(awg).tones}
         for k, value in enumerate(values):
             table[first + k] = replace(table.get(first + k) or Tone(first + k), frequency_hz=value)
-        self._set_table(awg, table)
+        self._set_table(self.draft.awg(awg), table)
         self._say(f"{AWGS[awg]['label']}: tones {first}..{first + count - 1} at {start} Hz + k x {spacing} Hz; card unchanged")
 
     def set_program(self, awg: int, items: str) -> None:
@@ -402,7 +422,7 @@ class AddressingEditor:
                 renamed.append(f"{shape.name} -> {named[shape.name]}")
         program = tuple(with_gates(item, lambda gate: replace(gate, shape=named.get(gate.shape, gate.shape)))
                         for item in config.program)
-        self._set(replace(config, program=program))
+        self._set(replace(config, program=program, idle_on=self.draft.awg(awg).idle_on))
         self._notes[awg].clear()
         self._notes[awg].update(notes)
         compiled = self.compiled()[awg]
@@ -551,8 +571,10 @@ _TONE = (_int("index", "Tone", required=True, description="the tone number (vend
          _int("frequency_hz", "Frequency (Hz)", description="required unless remove"),
          _int("idle", "Idle (outside gates)", description="the amplitude the tone holds outside its gates: before the "
               "trigger, between gates, after the last one (and all the time when no gate plays it); code, 1/32767 of 1 Vpp; "
-              "0 keeps the tone dark outside its gates, non-zero keeps it on; required unless remove"),
+              "legacy numeric code when idle_mode is omitted"),
          _int("phase", "Initial phase code", description="raw code; full scale not documented; required unless remove"),
+         AuthoringField("idle_mode", "str", "Idle mode", description="off, on (the output's On level), or custom"),
+         _int("idle_custom", "Custom idle amplitude"),
          AuthoringField("label", "str", "Label", description="what the operator calls this tone (an atom, a site)"),
          AuthoringField("remove", "bool", "Remove", description="take this tone out of the table"))
 _PROGRAM = AuthoringField(
@@ -575,9 +597,10 @@ EDITOR_COMMANDS = (
     Command("editor_export_csv", "Write one output's compiled program as a vendor CSV table the vendor program reads (a table "
             "imported and not changed is written back byte for byte).", _awg_command("export_csv"), (_AWG, _PATH),
             file=FileParam("path", "write")),
-    Command("editor_set_tones", "Put these whole tone rows {index, frequency_hz, idle, phase, label} in one output's "
-            "table (a row replaces its tone or adds it; remove: true takes one out).", _awg_command("set_tones"),
-            (_AWG, AuthoringField("tones", "rows", "Tones", columns=_TONE))),
+    Command("editor_set_tones", "Set this output's idle_on amplitude and/or replace or add whole tone rows "
+            "{index, frequency_hz, idle_mode, idle_custom, phase, label}. Legacy numeric idle is accepted; remove: true "
+            "deletes the tone.", _awg_command("set_tones"),
+            (_AWG, AuthoringField("tones", "rows", "Tones", columns=_TONE), _int("idle_on", "On amplitude for this output"))),
     Command("editor_fill_frequencies", "Set tones first..first+count-1 to start_hz + k x spacing_hz (missing tones are added).",
             _awg_command("fill_frequencies"), (_AWG, _int("start_hz", "Start (Hz)", required=True),
                                                _int("spacing_hz", "Spacing (Hz)", required=True),
