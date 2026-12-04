@@ -69,6 +69,8 @@ export type FieldSpec = {
   units?: { value: string; label: string; group?: string; decade?: number | null }[];
   /** The unit family the owner shows this number in by default (`defaultUnit` picks the prefix in it). */
   display_unit?: string;
+  /** An integer quantity displayed in decimal-prefix units. Its authored value is whole in this unit. */
+  integer_unit?: { symbol: string; decade: number };
   /** A device's number (Device Manager, Device Control): a spin box even when it
    * may stand blank, its first step from `firstStep`. */
   spin?: boolean;
@@ -527,6 +529,13 @@ export class Field {
   }
 
   private submit(value: Value): void {
+    const whole = this.spec.integer_unit;
+    if (whole && typeof value === "number" && !Number.isSafeInteger(shifted(value, whole.decade)) && this.input instanceof HTMLInputElement) {
+      this.input.classList.add("invalid");
+      this.input.setCustomValidity(`Enter a whole number of ${whole.symbol}.`);
+      this.input.reportValidity();
+      return;
+    }
     if (Object.is(value, this.spec.value) && !this.pending) { this.dirty = false; this.showValue(); this.handlers.edited?.(value, this.spec); return; }
     this.dirty = true;
     this.authoredValue = value;
