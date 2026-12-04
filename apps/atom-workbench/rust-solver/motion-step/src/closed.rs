@@ -13,27 +13,34 @@
 //! tol·|kick|. One routine for any piece: the whole step, the piece before a jump, the piece after it.
 use motion_core::C64;
 
-const MAXN: usize = 16;
-const MAXM: usize = 40;
-const MAXP: usize = 64;
+/// The most nodes a piece's kick takes: an accounting rule, not a capacity. The order loop (`kick_on`) raises m by 2
+/// while its estimate exceeds b·|kick| and stops below this many nodes; the step books max(est/|kick|, b)·length
+/// whatever m it stopped at, so a piece that stops here carries its own estimate in the account, booked as it is. Every
+/// buffer is sized by the m the piece takes, not by this number.
+const MOST_NODES: usize = 40;
+
+/// A power of two past which the downward Bessel recurrence is scaled back by `SHRINK` (exactly, as a power of two:
+/// the normalized values are the same bits): far below overflow for any step of the recurrence between two checks.
+const BIG: f64 = 4.149515568880993e180; // 2^600
+const SHRINK: f64 = 2.409919865102884e-181; // 2^-600
 
 #[derive(Clone)]
 pub(crate) struct Closed {
     pub n: usize,
-    pub lam: [C64; MAXN],
-    pub v: [C64; MAXN * MAXN],
-    pub w: [C64; MAXN * MAXN],
+    pub lam: Vec<C64>,
+    pub v: Vec<C64>,
+    pub w: Vec<C64>,
     /// the upper pairs a ≤ b within a block, as index arrays, and whether diagonal
-    pub pa: [usize; MAXP],
-    pub pb: [usize; MAXP],
-    pub diag: [bool; MAXP],
+    pub pa: Vec<usize>,
+    pub pb: Vec<usize>,
+    pub diag: Vec<bool>,
     pub nup: usize,
     /// per upper pair: the metric M_ab = (V†V)_ab, the kick's weights F_i[b][a], F_i[a][b]
-    pub mab: [C64; MAXP],
-    pub fba: [[C64; MAXP]; 3],
-    pub fab: [[C64; MAXP]; 3],
-    pub fw: [f64; MAXP],
-    pub y: [C64; MAXN],
+    pub mab: Vec<C64>,
+    pub fba: [Vec<C64>; 3],
+    pub fab: [Vec<C64>; 3],
+    pub fw: Vec<f64>,
+    pub y: Vec<C64>,
     pub n0: f64,
     /// Legendre tables per m: L[m][l*m + i] = w_i (2l+1) P_l(t_i), and the nodes
     pub leg: Vec<Vec<f64>>,
@@ -46,9 +53,9 @@ pub(crate) struct Closed {
     pub scale_now: f64,
     pub m_req: usize,
     pub m_floor: usize,
-    pub kap: [f64; MAXP],
-    pub epsc: [f64; MAXP],
-    pub lres: [usize; MAXP],
+    pub kap: Vec<f64>,
+    pub epsc: Vec<f64>,
+    pub lres: Vec<usize>,
     pub b_jt: Vec<f64>,
     pub b_er: Vec<f64>,
     pub b_ei: Vec<f64>,
@@ -56,25 +63,79 @@ pub(crate) struct Closed {
     pub b_oi: Vec<f64>,
     pub b_env: Vec<f64>,
     pub b_bl: Vec<f64>,
-    pub b_terms: Vec<(f64, u16, u16, bool)>,
+    pub b_terms: Vec<(f64, u32, u32, bool)>,
+    /// The working vectors, sized by the step (states, upper pairs, nodes) and reused step after step.
+    sc: Scratch,
+}
+
+/// `Closed`'s working vectors (module documentation): per state, per upper pair, per node.
+#[derive(Clone, Default)]
+struct Scratch {
+    u: Vec<C64>,
+    er: Vec<f64>,
+    ei: Vec<f64>,
+    or_: Vec<f64>,
+    oi: Vec<f64>,
+    a0: Vec<f64>,
+    a1: Vec<f64>,
+    vb: Vec<C64>,
+    mm: Vec<C64>,
+    ff: [Vec<C64>; 3],
+    gb: Vec<C64>,
+    t: Vec<C64>,
+    fast: Vec<usize>,
+    isfast: Vec<bool>,
+    wgtp: Vec<f64>,
+    ur: Vec<[f64; 4]>,
+    ui: Vec<[f64; 4]>,
+    g4: Vec<[f64; 4]>,
+    zero: Vec<f64>,
+    ki: Vec<f64>,
+    pim: Vec<f64>,
+    cr: Vec<f64>,
+    ci: Vec<f64>,
+    sr: Vec<f64>,
+    si: Vec<f64>,
+    shat: Vec<C64>,
+    od: Vec<usize>,
+    dn: Vec<usize>,
+    ug: Vec<usize>,
+    inv: Vec<f64>,
+    a: Vec<f64>,
+    b: Vec<f64>,
+    sg: Vec<f64>,
+    base: Vec<f64>,
+    dabh: Vec<f64>,
+    j: Vec<f64>,
+    w: Vec<f64>,
+    bq: Vec<f64>,
+    order: Vec<u32>,
+    cnt: Vec<u32>,
+    start: Vec<u32>,
+}
+
+/// `v` cleared and refilled with `len` copies of `x`.
+fn fill<T: Clone>(v: &mut Vec<T>, len: usize, x: T) {
+    v.clear();
+    v.resize(len, x);
 }
 
 impl Default for Closed {
     fn default() -> Closed {
         Closed {
             n: 0,
-            lam: [C64::ZERO; MAXN],
-            v: [C64::ZERO; MAXN * MAXN],
-            w: [C64::ZERO; MAXN * MAXN],
-            pa: [0; MAXP],
-            pb: [0; MAXP],
-            diag: [false; MAXP],
+            lam: Vec::new(),
+            v: Vec::new(),
+            w: Vec::new(),
+            pa: Vec::new(),
+            pb: Vec::new(),
+            diag: Vec::new(),
             nup: 0,
-            mab: [C64::ZERO; MAXP],
-            fba: [[C64::ZERO; MAXP]; 3],
-            fab: [[C64::ZERO; MAXP]; 3],
-            fw: [0.0; MAXP],
-            y: [C64::ZERO; MAXN],
+            mab: Vec::new(),
+            fba: [Vec::new(), Vec::new(), Vec::new()],
+            fab: [Vec::new(), Vec::new(), Vec::new()],
+            fw: Vec::new(),
+            y: Vec::new(),
             n0: 0.0,
             leg: Vec::new(),
             nodes: Vec::new(),
@@ -85,25 +146,27 @@ impl Default for Closed {
             scale_now: 0.0,
             m_req: 0,
             m_floor: 4,
-            kap: [0.0; MAXP],
-            epsc: [0.0; MAXP],
-            lres: [0; MAXP],
-            b_jt: vec![0.0; MAXM * MAXP],
-            b_er: vec![0.0; MAXN * MAXM],
-            b_ei: vec![0.0; MAXN * MAXM],
-            b_or: vec![0.0; MAXN * MAXM],
-            b_oi: vec![0.0; MAXN * MAXM],
-            b_env: vec![0.0; MAXP * MAXM],
-            b_bl: vec![0.0; MAXP * MAXM],
-            b_terms: Vec::with_capacity(4096),
+            kap: Vec::new(),
+            epsc: Vec::new(),
+            lres: Vec::new(),
+            b_jt: Vec::new(),
+            b_er: Vec::new(),
+            b_ei: Vec::new(),
+            b_or: Vec::new(),
+            b_oi: Vec::new(),
+            b_env: Vec::new(),
+            b_bl: Vec::new(),
+            b_terms: Vec::new(),
+            sc: Scratch::default(),
         }
     }
 }
 
-/// j_0 … j_{m-1}(x) (spherical Bessel functions of the first kind) given sin x, cos x; Miller's downward
-/// recurrence below |x| = m, upward above, the series for |x| < 1e-3.
+/// j_0 … j_{m-1}(x) (spherical Bessel functions of the first kind) into out[..m], given sin x, cos x; Miller's
+/// downward recurrence below |x| = m, upward above, the series for |x| < 1e-3. Any m: the downward recurrence is
+/// scaled back by an exact power of two past `BIG`.
 #[inline]
-fn sbessel(x: f64, sn: f64, cs: f64, m: usize, out: &mut [f64; MAXM]) {
+pub(crate) fn sbessel(x: f64, sn: f64, cs: f64, m: usize, out: &mut [f64]) {
     let ax = x.abs();
     let (s, c) = (sn * x.signum(), cs);
     if ax < 1e-3 {
@@ -128,15 +191,18 @@ fn sbessel(x: f64, sn: f64, cs: f64, m: usize, out: &mut [f64; MAXM]) {
                 out[l + 1] = (2 * l + 1) as f64 * inv * out[l] - out[l - 1];
             }
         } else {
-            // no rescaling needed: from 1e-300 at top ≤ m + 16 + |x| the minimal solution grows by at most
-            // Π(2l+1)/|x| ≤ 1e260 for |x| ≥ 1e-3, m ≤ 40
-            let top = (m + 16 + ax as usize).min(127);
+            // from 1e-300 at top = m + 16 + |x|; past `BIG` the recurrence and what it stored are scaled back exactly
+            let top = m + 16 + ax as usize;
             let (mut f1, mut f0) = (0.0f64, 1e-300f64);
             let mut l = top;
             while l > m {
                 let fm = (2 * l + 1) as f64 * inv * f0 - f1;
                 f1 = f0;
                 f0 = fm;
+                if f0.abs() > BIG {
+                    f0 *= SHRINK;
+                    f1 *= SHRINK;
+                }
                 l -= 1;
             }
             // now f0 = j_m (unnormalized), f1 = j_{m+1}
@@ -145,6 +211,13 @@ fn sbessel(x: f64, sn: f64, cs: f64, m: usize, out: &mut [f64; MAXM]) {
                 f1 = f0;
                 f0 = fm;
                 out[l - 1] = f0;
+                if f0.abs() > BIG {
+                    f0 *= SHRINK;
+                    f1 *= SHRINK;
+                    for v in out[l - 1..m].iter_mut() {
+                        *v *= SHRINK;
+                    }
+                }
                 l -= 1;
             }
             let norm = if j0.abs() > j1.abs() { j0 / out[0] } else { j1 / out[1] };
@@ -162,7 +235,7 @@ fn sbessel(x: f64, sn: f64, cs: f64, m: usize, out: &mut [f64; MAXM]) {
 
 /// Σ_l (−i)^l j_l B_l.
 #[inline(always)]
-fn contract(j: &[f64; MAXM], b: &[f64; MAXM], m: usize) -> C64 {
+fn contract(j: &[f64], b: &[f64], m: usize) -> C64 {
     let (mut r0, mut r2, mut i1, mut i3) = (0.0, 0.0, 0.0, 0.0);
     let mut l = 0;
     while l + 3 < m {
@@ -193,76 +266,90 @@ impl Closed {
         self.m_floor = 0;
         let n = inp.n;
         self.n = n;
-        self.lam[..n].copy_from_slice(&k.lam[..n]);
-        self.v[..n * n].copy_from_slice(&k.v[..n * n]);
-        self.w[..n * n].copy_from_slice(&k.w[..n * n]);
+        self.lam.clone_from(&k.lam);
+        self.v.clone_from(&k.v);
+        self.w.clone_from(&k.w);
+        fill(&mut self.y, n, C64::ZERO);
         self.nup = 0;
+        self.pa.clear();
+        self.pb.clear();
+        self.diag.clear();
+        self.mab.clear();
+        self.fw.clear();
+        for i in 0..3 {
+            self.fba[i].clear();
+            self.fab[i].clear();
+        }
         let gm = &inp.grads[0];
+        let sc = &mut self.sc;
         for blk in inp.blocks {
             // the block in local indices: V_b, ∂_iG_b; M = V_b†V_b, F_i = V_b†(∂_iG_b V_b), all bs × bs
             let bs = blk.len();
-            let mut vb = [C64::ZERO; 64];
+            fill(&mut sc.vb, bs * bs, C64::ZERO);
             for (r, &pr) in blk.iter().enumerate() {
                 for (c, &pc) in blk.iter().enumerate() {
-                    vb[r * 8 + c] = self.v[pr * n + pc];
+                    sc.vb[r * bs + c] = self.v[pr * n + pc];
                 }
             }
-            let mut mm = [C64::ZERO; 64];
+            fill(&mut sc.mm, bs * bs, C64::ZERO);
             for a in 0..bs {
                 for b in a..bs {
                     let mut s = C64::ZERO;
                     for r in 0..bs {
-                        s = s.mul_add(vb[r * 8 + a].conj(), vb[r * 8 + b]);
+                        s = s.mul_add(sc.vb[r * bs + a].conj(), sc.vb[r * bs + b]);
                     }
-                    mm[a * 8 + b] = s;
+                    sc.mm[a * bs + b] = s;
                 }
             }
-            let mut ff = [[C64::ZERO; 64]; 3];
             for i in 0..3 {
                 let g = gm[i];
-                let mut gb = [C64::ZERO; 64];
+                fill(&mut sc.gb, bs * bs, C64::ZERO);
                 for (r, &pr) in blk.iter().enumerate() {
                     for (c, &pc) in blk.iter().enumerate() {
-                        gb[r * 8 + c] = g[pr * n + pc];
+                        sc.gb[r * bs + c] = g[pr * n + pc];
                     }
                 }
-                let mut t = [C64::ZERO; 64];
+                fill(&mut sc.t, bs * bs, C64::ZERO);
                 for r in 0..bs {
                     for q in 0..bs {
-                        let gq = gb[r * 8 + q];
+                        let gq = sc.gb[r * bs + q];
                         for a in 0..bs {
-                            t[r * 8 + a] = t[r * 8 + a].mul_add(gq, vb[q * 8 + a]);
+                            sc.t[r * bs + a] = sc.t[r * bs + a].mul_add(gq, sc.vb[q * bs + a]);
                         }
                     }
                 }
+                fill(&mut sc.ff[i], bs * bs, C64::ZERO);
                 for b in 0..bs {
                     for r in 0..bs {
-                        let vc = vb[r * 8 + b].conj();
+                        let vc = sc.vb[r * bs + b].conj();
                         for a in 0..bs {
-                            ff[i][b * 8 + a] = ff[i][b * 8 + a].mul_add(vc, t[r * 8 + a]);
+                            sc.ff[i][b * bs + a] = sc.ff[i][b * bs + a].mul_add(vc, sc.t[r * bs + a]);
                         }
                     }
                 }
             }
             for a in 0..bs {
                 for b in a..bs {
-                    let p = self.nup;
-                    self.pa[p] = blk[a];
-                    self.pb[p] = blk[b];
-                    self.diag[p] = a == b;
-                    self.mab[p] = mm[a * 8 + b];
+                    self.pa.push(blk[a]);
+                    self.pb.push(blk[b]);
+                    self.diag.push(a == b);
+                    self.mab.push(sc.mm[a * bs + b]);
                     let mut fw = 0.0f64;
                     for i in 0..3 {
-                        let (fba, fab) = (ff[i][b * 8 + a], ff[i][a * 8 + b]);
-                        self.fba[i][p] = fba;
-                        self.fab[i][p] = fab;
+                        let (fba, fab) = (sc.ff[i][b * bs + a], sc.ff[i][a * bs + b]);
+                        self.fba[i].push(fba);
+                        self.fab[i].push(fab);
                         fw = fw.max(fba.abs() + if a == b { 0.0 } else { fab.abs() });
                     }
-                    self.fw[p] = fw;
+                    self.fw.push(fw);
                     self.nup += 1;
                 }
             }
         }
+        let nup = self.nup;
+        fill(&mut self.kap, nup, 0.0);
+        fill(&mut self.epsc, nup, 0.0);
+        fill(&mut self.lres, nup, 0);
         self.tol = inp.tol;
     }
 
@@ -279,25 +366,31 @@ impl Closed {
         self.n0 = x0.iter().map(|c| c.norm_sqr()).sum();
     }
 
+    /// u = E(s)∘y into the scratch's `u`.
     #[inline]
-    fn u_at(&self, s: f64, u: &mut [C64; MAXN]) {
+    fn u_at(&mut self, s: f64) {
         let n = self.n;
-        let (mut er, mut ei, mut or_, mut oi) = ([0.0f64; MAXN], [0.0f64; MAXN], [0.0f64; MAXN], [0.0f64; MAXN]);
+        let sc = &mut self.sc;
+        fill(&mut sc.er, n, 0.0);
+        fill(&mut sc.ei, n, 0.0);
+        fill(&mut sc.or_, n, 0.0);
+        fill(&mut sc.oi, n, 0.0);
         for a in 0..n {
-            er[a] = self.lam[a].im * s;
-            ei[a] = -self.lam[a].re * s;
+            sc.er[a] = self.lam[a].im * s;
+            sc.ei[a] = -self.lam[a].re * s;
         }
-        crate::kernel::cexp_batch(&er[..n], &ei[..n], &mut or_[..n], &mut oi[..n]);
+        crate::kernel::cexp_batch(&sc.er, &sc.ei, &mut sc.or_, &mut sc.oi);
+        fill(&mut sc.u, n, C64::ZERO);
         for a in 0..n {
-            u[a] = self.y[a] * C64::new(or_[a], oi[a]);
+            sc.u[a] = self.y[a] * C64::new(sc.or_[a], sc.oi[a]);
         }
     }
 
     /// N(s) and dN/ds.
     #[inline]
-    pub fn norm_d(&self, s: f64) -> (f64, f64) {
-        let mut u = [C64::ZERO; MAXN];
-        self.u_at(s, &mut u);
+    pub fn norm_d(&mut self, s: f64) -> (f64, f64) {
+        self.u_at(s);
+        let u = &self.sc.u;
         let (mut nn, mut dn) = (0.0, 0.0);
         for p in 0..self.nup {
             let (a, b) = (self.pa[p], self.pb[p]);
@@ -312,10 +405,10 @@ impl Closed {
         (nn, dn)
     }
 
-    pub fn x_at(&self, s: f64, out: &mut Vec<C64>) -> f64 {
+    pub fn x_at(&mut self, s: f64, out: &mut Vec<C64>) -> f64 {
         let n = self.n;
-        let mut u = [C64::ZERO; MAXN];
-        self.u_at(s, &mut u);
+        self.u_at(s);
+        let u = &self.sc.u;
         out.clear();
         out.resize(n, C64::ZERO);
         for r in 0..n {
@@ -330,7 +423,7 @@ impl Closed {
     }
 
     /// The first s in (0, len] with ln N(s)/N(0) = target (N falls monotonically), to tol_s.
-    pub fn jump(&self, target: f64, len: f64, tol_s: f64) -> Option<f64> {
+    pub fn jump(&mut self, target: f64, len: f64, tol_s: f64) -> Option<f64> {
         let ln0 = self.n0.ln();
         let (ne, _) = self.norm_d(len);
         let res = if ne.ln() - ln0 > target {
@@ -389,9 +482,9 @@ impl Closed {
     /// The kick on [s0, s1] of the piece (s from the piece's start), m from the account (module comment).
     ///
     /// The order adaptivity below moves only the work, never the account: the loop raises m by 2 until the estimate
-    /// est ≤ b·|kick| or m reaches `MAXM`, and the step books max(est/|kick|, b)·length whatever m it took (`self.est`,
+    /// est ≤ b·|kick| or m reaches `MOST_NODES`, and the step books max(est/|kick|, b)·length whatever m it took (`self.est`,
     /// `step.rs`). So the start m and the constants that set it decide how many `kick_m` evaluations a piece costs; the
-    /// number booked is b wherever the loop converges, and the last estimate, booked as it is, where it stops at `MAXM`
+    /// number booked is b wherever the loop converges, and the last estimate, booked as it is, where it stops at `MOST_NODES`
     /// (there the start's parity decides whether the last m is 38 or 39). That holds as far as est is an estimate of
     /// the m-node result's error, which these constants do not touch.
     pub fn kick_on(&mut self, s0: f64, s1: f64, scale: f64) -> [f64; 3] {
@@ -407,7 +500,7 @@ impl Closed {
             let (k, est) = self.kick_m(s0, s1, m);
             let sc = scale.max(k.iter().fold(0.0f64, |a, b| a.max(b.abs())));
             self.est = est / sc.max(1e-300);
-            if est <= self.tol * sc || m + 2 > MAXM - 1 {
+            if est <= self.tol * sc || m + 2 > MOST_NODES - 1 {
                 // The floor for the step's next piece (the piece after a jump; speed only, as above): after a retry,
                 // one below the m that fitted; after a first try that fitted with a margin of 100, one lower than
                 // before. 1e-2: one node fewer costs the envelope's Legendre tail about one factor κ/(2m + 1) ≤ 1 of
@@ -433,19 +526,24 @@ impl Closed {
     fn ends(&mut self, s0: f64, s1: f64) {
         let n = self.n;
         let h = 0.5 * (s1 - s0);
-        let (mut a0, mut a1) = ([0.0f64; MAXN], [0.0f64; MAXN]);
+        let mut sc = std::mem::take(&mut self.sc);
+        fill(&mut sc.a0, n, 0.0);
+        fill(&mut sc.a1, n, 0.0);
+        let (a0, a1) = (&mut sc.a0, &mut sc.a1);
         {
-            let (mut er, mut ei, mut or_, mut oi) = ([0.0f64; 2 * MAXN], [0.0f64; 2 * MAXN], [0.0f64; 2 * MAXN], [0.0f64; 2 * MAXN]);
+            fill(&mut sc.er, 2 * n, 0.0);
+            fill(&mut sc.ei, 2 * n, 0.0);
+            fill(&mut sc.or_, 2 * n, 0.0);
+            fill(&mut sc.oi, 2 * n, 0.0);
             for a in 0..n {
-                er[a] = self.lam[a].im * s0;
-                er[n + a] = self.lam[a].im * s1;
+                sc.er[a] = self.lam[a].im * s0;
+                sc.er[n + a] = self.lam[a].im * s1;
             }
-            let _ = &mut ei;
-            crate::kernel::cexp_batch(&er[..2 * n], &ei[..2 * n], &mut or_[..2 * n], &mut oi[..2 * n]);
+            crate::kernel::cexp_batch(&sc.er, &sc.ei, &mut sc.or_, &mut sc.oi);
             for a in 0..n {
                 let ya = self.y[a].abs();
-                a0[a] = ya * or_[a];
-                a1[a] = ya * or_[n + a];
+                a0[a] = ya * sc.or_[a];
+                a1[a] = ya * sc.or_[n + a];
             }
         }
         let (mut d0, mut d1) = (0.0f64, 0.0f64);
@@ -474,7 +572,7 @@ impl Closed {
             // is within t_l/(1 − κ/(2l+3)), t_l = (2l+1)κ^l/(2l+1)!!, t_{l+1} = t_l·κ/(2l+1) (no transcendental)
             let mut l = 0usize;
             let mut t = 1.0f64;
-            while l < MAXM {
+            while l < MOST_NODES {
                 let q = kap / (2 * l + 1) as f64;
                 if q < 1.0 && e * t / (1.0 - q) <= tol {
                     break;
@@ -487,11 +585,12 @@ impl Closed {
                 mreq = mreq.max(l + 1);
             }
         }
-        self.m_req = mreq.min(MAXM - 2);
+        self.m_req = mreq.min(MOST_NODES - 2);
+        self.sc = sc;
     }
 
     #[inline(always)]
-    fn contract_kick(&self, shat: &[C64; MAXP]) -> [f64; 3] {
+    fn contract_kick(&self, shat: &[C64]) -> [f64; 3] {
         let mut kick = [0.0f64; 3];
         for p in 0..self.nup {
             for i in 0..3 {
@@ -519,9 +618,22 @@ impl Closed {
         let mut env = std::mem::take(&mut self.b_env);
         let mut bl = std::mem::take(&mut self.b_bl);
         let mut terms = std::mem::take(&mut self.b_terms);
+        let mut sc = std::mem::take(&mut self.sc);
+        let np4 = (nup + 3) & !3;
+        // the per-node buffers: states × nodes, nodes × upper pairs (rows of `np4`, whole 4-wide lanes)
+        for v in [&mut er, &mut ei, &mut or_, &mut oi] {
+            fill(v, m * n, 0.0);
+        }
+        for v in [&mut env, &mut bl] {
+            if v.len() < m * np4 {
+                v.resize(m * np4, 0.0);
+            }
+        }
+        fill(&mut sc.j, m, 0.0);
         // the fast components and the unresolved ones that stay
-        let mut fast = [0usize; MAXP];
-        let mut isfast = [false; MAXP];
+        fill(&mut sc.fast, nup, 0);
+        fill(&mut sc.isfast, nup, false);
+        let (fast, isfast) = (&mut sc.fast, &mut sc.isfast);
         let mut nf = 0usize;
         let (mut eps2, mut stay) = (0.0f64, 0.0f64);
         for p in 0..nup {
@@ -534,9 +646,8 @@ impl Closed {
             let kap = self.kap[p];
             let unresolved = self.lres[p] > m - 1 && (kap + 2.0 >= m as f64 || {
                 let (sn, cs) = kap.sin_cos();
-                let mut j = [0.0f64; MAXM];
-                sbessel(kap, sn, cs, m, &mut j);
-                e * (2 * m - 1) as f64 * j[m - 1].abs() / (1.0 - kap / (2 * m + 1) as f64) > tol
+                sbessel(kap, sn, cs, m, &mut sc.j);
+                e * (2 * m - 1) as f64 * sc.j[m - 1].abs() / (1.0 - kap / (2 * m + 1) as f64) > tol
             });
             if unresolved {
                 if e * e <= tol {
@@ -560,13 +671,17 @@ impl Closed {
             }
         }
         crate::kernel::cexp_batch(&er[..m * n], &ei[..m * n], &mut or_[..m * n], &mut oi[..m * n]);
-        let mut wgtp = [0.0f64; MAXP];
+        fill(&mut sc.wgtp, nup, 0.0);
+        let wgtp = &mut sc.wgtp;
         for p in 0..nup {
             wgtp[p] = if isfast[p] { 0.0 } else if self.diag[p] { 1.0 } else { 2.0 };
         }
+        fill(&mut sc.ur, n, [0.0; 4]);
+        fill(&mut sc.ui, n, [0.0; 4]);
+        fill(&mut sc.g4, n, [0.0; 4]);
+        let (ur, ui, g4) = (&mut sc.ur, &mut sc.ui, &mut sc.g4);
         let mut i0 = 0;
         while i0 < m {
-            let (mut ur, mut ui, mut g4) = ([[0.0f64; 4]; MAXN], [[0.0f64; 4]; MAXN], [[0.0f64; 4]; MAXN]);
             for a in 0..n {
                 let y = self.y[a];
                 for t in 0..4 {
@@ -593,7 +708,7 @@ impl Closed {
                 inv[t] = 1.0 / nn[t];
             }
             for t in 0..(m - i0).min(4) {
-                let row = &mut env[(i0 + t) * MAXP..(i0 + t) * MAXP + nup];
+                let row = &mut env[(i0 + t) * np4..(i0 + t) * np4 + nup];
                 for p in 0..nup {
                     row[p] = g4[self.pa[p]][t] * g4[self.pb[p]][t] * inv[t];
                 }
@@ -602,7 +717,6 @@ impl Closed {
         }
         // B[l][p] = Σ_i L[l][i] env[i][p]
         let lt = &self.leg[m];
-        let np4 = (nup + 3) & !3;
         for l in 0..m {
             let lrow = &lt[l * m..(l + 1) * m];
             let mut p = 0;
@@ -612,56 +726,64 @@ impl Closed {
                 let mut acc = [c0 * e0[0], c0 * e0[1], c0 * e0[2], c0 * e0[3]];
                 for i in 1..m {
                     let c = lrow[i];
-                    let e = &env[i * MAXP + p..i * MAXP + p + 4];
+                    let e = &env[i * np4 + p..i * np4 + p + 4];
                     for t in 0..4 {
                         acc[t] += c * e[t];
                     }
                 }
-                bl[l * MAXP + p..l * MAXP + p + 4].copy_from_slice(&acc);
+                bl[l * np4 + p..l * np4 + p + 4].copy_from_slice(&acc);
                 p += 4;
             }
         }
-        let zero = [0.0f64; MAXP];
-        let mut ki = [0.0f64; MAXP];
-        let mut pim = [0.0f64; MAXP];
+        for v in [&mut sc.zero, &mut sc.ki, &mut sc.pim, &mut sc.cr, &mut sc.ci, &mut sc.sr, &mut sc.si] {
+            fill(v, nup, 0.0);
+        }
+        let (zero, ki, pim) = (&sc.zero, &mut sc.ki, &mut sc.pim);
         for p in 0..nup {
             let d = (self.lam[self.pa[p]] - self.lam[self.pb[p]]).re;
             ki[p] = d * h;
             pim[p] = -d * (s0 + h);
         }
-        let (mut cr, mut ci) = ([0.0f64; MAXP], [0.0f64; MAXP]);
-        crate::kernel::cexp_batch(&zero[..nup], &ki[..nup], &mut cr[..nup], &mut ci[..nup]);
-        let (mut sr, mut si) = ([0.0f64; MAXP], [0.0f64; MAXP]);
-        crate::kernel::cexp_batch(&zero[..nup], &pim[..nup], &mut sr[..nup], &mut si[..nup]);
-        let mut shat = [C64::ZERO; MAXP];
+        let (cr, ci) = (&mut sc.cr, &mut sc.ci);
+        crate::kernel::cexp_batch(zero, ki, cr, ci);
+        let (sr, si) = (&mut sc.sr, &mut sc.si);
+        crate::kernel::cexp_batch(zero, pim, sr, si);
+        fill(&mut sc.shat, nup, C64::ZERO);
+        let shat = &mut sc.shat;
         let mut est = 0.0f64;
         let mut ssum = 0.0f64;
-        // the Bessel functions of every off-diagonal pair at once, lanes over the pairs (jt[l·MAXP + k], k over od):
-        // the upward recurrence for |κ| ≥ m, Miller's downward from one common start for 1e-3 ≤ |κ| < m (no rescale
-        // up to a start of 70), the series below
+        // the Bessel functions of every off-diagonal pair at once, lanes over the pairs (jt[l·nod + k], k over od):
+        // the upward recurrence for |κ| ≥ m, Miller's downward from one common start for 1e-3 ≤ |κ| < m (each lane
+        // scaled back exactly past `BIG`), the series below
         let mut jt = std::mem::take(&mut self.b_jt);
-        if jt.len() < MAXM * MAXP {
-            jt.resize(MAXM * MAXP, 0.0);
-        }
-        let mut od = [0usize; MAXP];
-        let mut nod = 0usize;
+        sc.od.clear();
         for p in 0..nup {
             if !self.diag[p] {
-                od[nod] = p;
-                nod += 1;
+                sc.od.push(p);
             }
         }
+        let (od, nod) = (&sc.od, sc.od.len());
+        let js = nod.max(1);
+        if jt.len() < m * js {
+            jt.resize(m * js, 0.0);
+        }
         {
-            let (mut dn, mut ndn, mut ug, mut nug) = ([0usize; MAXP], 0usize, [0usize; MAXP], 0usize);
+            for v in [&mut sc.dn, &mut sc.ug] {
+                fill(v, nod, 0);
+            }
+            for v in [&mut sc.inv, &mut sc.a, &mut sc.b, &mut sc.sg] {
+                fill(v, nod, 0.0);
+            }
+            let (dn, ug) = (&mut sc.dn, &mut sc.ug);
+            let (mut ndn, mut nug) = (0usize, 0usize);
             let mut top = 0usize;
             for k in 0..nod {
                 let p = od[k];
                 let ax = ki[p].abs();
                 if ax < 1e-3 {
-                    let mut j = [0.0f64; MAXM];
-                    sbessel(ki[p], ci[p], cr[p], m, &mut j);
+                    sbessel(ki[p], ci[p], cr[p], m, &mut sc.j);
                     for l in 0..m {
-                        jt[l * MAXP + k] = j[l];
+                        jt[l * js + k] = sc.j[l];
                     }
                 } else if ax >= m as f64 {
                     ug[nug] = k;
@@ -672,7 +794,7 @@ impl Closed {
                     top = top.max(m + 16 + ax as usize);
                 }
             }
-            let (mut inv, mut a, mut b, mut sg) = ([0.0f64; MAXP], [0.0f64; MAXP], [0.0f64; MAXP], [0.0f64; MAXP]);
+            let (inv, a, b, sg) = (&mut sc.inv, &mut sc.a, &mut sc.b, &mut sc.sg);
             if nug > 0 {
                 for g in 0..nug {
                     let p = od[ug[g]];
@@ -685,7 +807,7 @@ impl Closed {
                 }
                 for g in 0..nug {
                     jt[ug[g]] = a[g];
-                    jt[MAXP + ug[g]] = b[g] * sg[g];
+                    jt[js + ug[g]] = b[g] * sg[g];
                 }
                 for l in 1..m.saturating_sub(1) {
                     let c = (2 * l + 1) as f64;
@@ -696,55 +818,54 @@ impl Closed {
                         b[g] = nv;
                     }
                     for g in 0..nug {
-                        jt[(l + 1) * MAXP + ug[g]] = if odd { b[g] * sg[g] } else { b[g] };
+                        jt[(l + 1) * js + ug[g]] = if odd { b[g] * sg[g] } else { b[g] };
                     }
                 }
             }
             if ndn > 0 {
-                if top <= 70 {
+                for g in 0..ndn {
+                    let p = od[dn[g]];
+                    inv[g] = 1.0 / ki[p].abs();
+                    a[g] = 1e-300;
+                    b[g] = 0.0;
+                }
+                // the contiguous-lane version measured slower (out\i7_*: Bessels 458-541 against 390-400 ns), off.
+                // Every 16 steps a lane past `BIG` is scaled back by 2^-600 with what it stored: 16 steps grow it by at
+                // most ((2·top + 1)/10⁻³)^16 < 10^120 below overflow's 10^308/BIG for any top below 10⁴.
+                for l in (1..=top).rev() {
+                    let c = (2 * l + 1) as f64;
                     for g in 0..ndn {
-                        let p = od[dn[g]];
-                        inv[g] = 1.0 / ki[p].abs();
-                        a[g] = 1e-300;
-                        b[g] = 0.0;
+                        let fm = c * inv[g] * a[g] - b[g];
+                        b[g] = a[g];
+                        a[g] = fm;
                     }
-                    // the contiguous-lane version measured slower (out\i7_*: Bessels 458-541 against 390-400 ns), off
-                    for l in (1..=top).rev() {
-                        let c = (2 * l + 1) as f64;
+                    if l - 1 < m {
                         for g in 0..ndn {
-                            let fm = c * inv[g] * a[g] - b[g];
-                            b[g] = a[g];
-                            a[g] = fm;
+                            jt[(l - 1) * js + dn[g]] = a[g];
                         }
-                        if l - 1 < m {
-                            for g in 0..ndn {
-                                jt[(l - 1) * MAXP + dn[g]] = a[g];
+                    }
+                    if l % 16 == 0 {
+                        for g in 0..ndn {
+                            if a[g].abs() > BIG {
+                                a[g] *= SHRINK;
+                                b[g] *= SHRINK;
+                                for r in (l - 1).min(m)..m {
+                                    jt[r * js + dn[g]] *= SHRINK;
+                                }
                             }
                         }
                     }
-                    for g in 0..ndn {
-                        let k = dn[g];
-                        let p = od[k];
-                        let ax = ki[p].abs();
-                        let s = ci[p] * ki[p].signum();
-                        let j0 = s * inv[g];
-                        let j1 = (s * inv[g] - cr[p]) * inv[g];
-                        let norm = if j0.abs() > j1.abs() { j0 / jt[k] } else { j1 / jt[MAXP + k] };
-                        let sgn = ki[p].signum();
-                        let _ = ax;
-                        for l in 0..m {
-                            jt[l * MAXP + k] *= if l % 2 == 1 { norm * sgn } else { norm };
-                        }
-                    }
-                } else {
-                    for g in 0..ndn {
-                        let k = dn[g];
-                        let p = od[k];
-                        let mut j = [0.0f64; MAXM];
-                        sbessel(ki[p], ci[p], cr[p], m, &mut j);
-                        for l in 0..m {
-                            jt[l * MAXP + k] = j[l];
-                        }
+                }
+                for g in 0..ndn {
+                    let k = dn[g];
+                    let p = od[k];
+                    let s = ci[p] * ki[p].signum();
+                    let j0 = s * inv[g];
+                    let j1 = (s * inv[g] - cr[p]) * inv[g];
+                    let norm = if j0.abs() > j1.abs() { j0 / jt[k] } else { j1 / jt[js + k] };
+                    let sgn = ki[p].signum();
+                    for l in 0..m {
+                        jt[l * js + k] *= if l % 2 == 1 { norm * sgn } else { norm };
                     }
                 }
             }
@@ -763,14 +884,14 @@ impl Closed {
             let (mut r0, mut r2, mut i1, mut i3) = (0.0, 0.0, 0.0, 0.0);
             let mut l = 0;
             while l + 3 < m {
-                r0 += jt[l * MAXP + k] * bl[l * MAXP + p];
-                i1 += jt[(l + 1) * MAXP + k] * bl[(l + 1) * MAXP + p];
-                r2 += jt[(l + 2) * MAXP + k] * bl[(l + 2) * MAXP + p];
-                i3 += jt[(l + 3) * MAXP + k] * bl[(l + 3) * MAXP + p];
+                r0 += jt[l * js + k] * bl[l * np4 + p];
+                i1 += jt[(l + 1) * js + k] * bl[(l + 1) * np4 + p];
+                r2 += jt[(l + 2) * js + k] * bl[(l + 2) * np4 + p];
+                i3 += jt[(l + 3) * js + k] * bl[(l + 3) * np4 + p];
                 l += 4;
             }
             while l < m {
-                let v = jt[l * MAXP + k] * bl[l * MAXP + p];
+                let v = jt[l * js + k] * bl[l * np4 + p];
                 match l & 3 {
                     0 => r0 += v,
                     1 => i1 += v,
@@ -781,11 +902,11 @@ impl Closed {
             }
             let integral = C64::new(r0 - r2, i3 - i1);
             let kap = ki[p].abs();
-            let jm = jt[(m - 1) * MAXP + k].abs().max(jt[(m - 2) * MAXP + k].abs());
+            let jm = jt[(m - 1) * js + k].abs().max(jt[(m - 2) * js + k].abs());
             let jw = if kap >= (m - 2) as f64 { jm.max(1.0 / kap) } else { jm };
             shat[p] = yy * C64::new(sr[p], si[p]) * integral.scale(h);
             ssum += shat[p].norm_sqr().sqrt() * self.fw[p];
-            est += (yy.norm_sqr().sqrt() * h) * (bl[(m - 1) * MAXP + p].abs() + bl[(m - 2) * MAXP + p].abs()) * jw * self.fw[p];
+            est += (yy.norm_sqr().sqrt() * h) * (bl[(m - 1) * np4 + p].abs() + bl[(m - 2) * np4 + p].abs()) * jw * self.fw[p];
         }
         self.b_jt = jt;
         est += stay * ssum;
@@ -793,7 +914,7 @@ impl Closed {
         // |y_a y_b|·ε_q·h·max env_p·min(2, 2/|κ'|)·fw_p (×2 off the diagonal). Per component the sum of its bounds
         // with min(…) ≤ 2 first; the components whose total fits are booked whole, the others term by term, the
         // largest carried until the rest fits half the room.
-        let mut kick = self.contract_kick(&shat);
+        let mut kick = self.contract_kick(shat);
         if nf > 0 {
             // first order in the fast components: the resonant term of each (pair p = its own component q, Δ_ab − Δ_cd
             // = 0) always carried -- a plain Gauss sum, no Bessel; every other term bounded by
@@ -801,9 +922,10 @@ impl Closed {
             // the rest does not fit half the room
             let scale = kick.iter().fold(self.scale_now, |a, b| a.max(b.abs()));
             let room = 0.5 * tol * scale.max(1e-300);
-            let mut base = [0.0f64; MAXP];
+            fill(&mut sc.base, nup, 0.0);
+            let base = &mut sc.base;
             for p in 0..nup {
-                let emax = (0..m).fold(0.0f64, |x, i| x.max(env[i * MAXP + p]));
+                let emax = (0..m).fold(0.0f64, |x, i| x.max(env[i * np4 + p]));
                 base[p] = self.y[self.pa[p]].abs() * self.y[self.pb[p]].abs() * h * emax * self.fw[p] * if self.diag[p] { 1.0 } else { 2.0 };
             }
             let wts = &lt[..m];
@@ -812,13 +934,14 @@ impl Closed {
                 let (a, b) = (self.pa[q], self.pb[q]);
                 let mut b0 = 0.0;
                 for i in 0..m {
-                    let e = env[i * MAXP + q];
+                    let e = env[i * np4 + q];
                     b0 += wts[i] * e * e;
                 }
                 let coef = self.mab[q].scale(self.y[a].norm_sqr() * self.y[b].norm_sqr());
                 shat[q] -= coef.scale(b0 * h);
             }
-            let mut dabh = [0.0f64; MAXP];
+            fill(&mut sc.dabh, nup, 0.0);
+            let dabh = &mut sc.dabh;
             for p in 0..nup {
                 dabh[p] = (self.lam[self.pa[p]] - self.lam[self.pb[p]]).re * h;
             }
@@ -860,27 +983,27 @@ impl Closed {
                                 continue;
                             }
                             let kp = ((if plus { dab + dcd } else { dab - dcd }) * h).abs();
-                            terms.push((base[p] * self.epsc[q] * (2.0f64).min(2.0 / kp.max(1e-300)), p as u16, q as u16, plus));
+                            terms.push((base[p] * self.epsc[q] * (2.0f64).min(2.0 / kp.max(1e-300)), p as u32, q as u32, plus));
                         }
                     }
                 }
                 // the order by binary exponent buckets (one pass): whole buckets from the largest
                 // down, each term carried once, until the rest fits (within a factor 2 of the greedy order)
-                let mut order: Vec<u16> = Vec::new();
-                let mut cnt = [0u16; 2048];
+                fill(&mut sc.cnt, 2048, 0);
+                fill(&mut sc.start, 2049, 0);
+                let (cnt, start, order) = (&mut sc.cnt, &mut sc.start, &mut sc.order);
                 for t in terms.iter() {
                     cnt[(t.0.to_bits() >> 52) as usize & 2047] += 1;
                 }
-                let mut start = [0u16; 2049];
-                let mut acc = 0u16;
+                let mut acc = 0u32;
                 for e in (0..2048).rev() {
                     start[e] = acc;
                     acc += cnt[e];
                 }
-                order.resize(terms.len(), 0);
+                fill(order, terms.len(), 0);
                 for (ti, t) in terms.iter().enumerate() {
                     let e = (t.0.to_bits() >> 52) as usize & 2047;
-                    order[start[e] as usize] = ti as u16;
+                    order[start[e] as usize] = ti as u32;
                     start[e] += 1;
                 }
                 let mut oi = 0usize;
@@ -911,11 +1034,12 @@ impl Closed {
                     let dab = (self.lam[a] - self.lam[b]).re;
                     let dcd = (self.lam[c] - self.lam[d]).re;
                     let dd = if plus { dab + dcd } else { dab - dcd };
-                    let mut w = [0.0f64; MAXM];
+                    fill(&mut sc.w, m, 0.0);
+                    fill(&mut sc.bq, m, 0.0);
+                    let (w, bq) = (&mut sc.w, &mut sc.bq);
                     for i in 0..m {
-                        w[i] = env[i * MAXP + p] * env[i * MAXP + q];
+                        w[i] = env[i * np4 + p] * env[i * np4 + q];
                     }
-                    let mut bq = [0.0f64; MAXM];
                     for l in 0..m {
                         let lrow = &lt[l * m..(l + 1) * m];
                         let mut acc = 0.0;
@@ -926,15 +1050,14 @@ impl Closed {
                     }
                     let kap = dd * h;
                     let (sn, cs) = kap.sin_cos();
-                    let mut j = [0.0f64; MAXM];
-                    sbessel(kap, sn, cs, m, &mut j);
-                    let integral = contract(&j, &bq, m);
+                    sbessel(kap, sn, cs, m, &mut sc.j);
+                    let integral = contract(&sc.j, bq, m);
                     let coef = if plus { self.y[a] * self.y[b].conj() * self.y[c] * self.y[d].conj() * self.mab[q].conj() } else { self.y[a] * self.y[b].conj() * self.y[c].conj() * self.y[d] * self.mab[q] };
                     shat[p] -= coef * C64::cis(-dd * (s0 + h)) * integral.scale(h);
                 }
             }
             est += rest.max(0.0) + eps2 * ssum;
-            kick = self.contract_kick(&shat);
+            kick = self.contract_kick(shat);
         }
         self.b_er = er;
         self.b_ei = ei;
@@ -943,6 +1066,7 @@ impl Closed {
         self.b_env = env;
         self.b_bl = bl;
         self.b_terms = terms;
+        self.sc = sc;
         (kick, est)
     }
 }
