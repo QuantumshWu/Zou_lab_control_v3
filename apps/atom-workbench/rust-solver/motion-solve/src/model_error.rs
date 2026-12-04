@@ -36,8 +36,9 @@
 //!   the level's trajectories (m = 0 through those left), the work = the product's count -- `price` on the account of
 //!   rung L with its standard errors carried m groups on as N^{−1/2} -- times the work of a product trajectory, plus
 //!   the m groups' reading on rung L: their points and their outputs' readings counted on their paths, at the work a
-//!   point and a reading have taken so far. One more group is read, on its rung, while some m > 0 costs less than
-//!   stopping on any rung; else the rung of the least is booked. One formula whether A is above the cap or below it.
+//!   point and a reading have taken so far. Where some m > 0 costs less than stopping on any rung, the m groups of the
+//!   least are read on its rung and the price is taken again (one price a decision: at 1001 outputs a price is a
+//!   ledger of 40000 looks); else the rung of the least is booked. One formula whether A is above the cap or below it.
 //!   A ledger with no count at any reading (no room at that level: tilt0's first level, its loss's step error 4.4
 //!   targets) prices every candidate alike, and the reading waits for the next (FINAL §2.7).
 //! - **The booking**: min(A, ε/√2) in the account (FINAL §2.6: the step error and the statistics keep the room
@@ -809,8 +810,9 @@ impl Reading {
     /// groups more (m = 0 through those left), the work is the product's count -- `price` on the rung's account with
     /// the standard errors carried m groups on, A(n) = |reading| + t(ν)·se·√(n_now/n) + the next order's change booked
     /// at min(A(n), ε/√2); none (no room, or no stop by `MOST_TRAJECTORIES`) counted at `MOST_TRAJECTORIES` -- times
-    /// `per_trajectory`, plus the m groups' reading on the rung (`cost`). One more group is read on the rung of the least
-    /// while some m > 0 costs less than stopping on any rung; else the rung of the least stopping is booked. Before the
+    /// `per_trajectory`, plus the m groups' reading on the rung (`cost`). The m groups of the least are read on its rung
+    /// and the price taken again while some m > 0 costs less than stopping on any rung; else the rung of the least
+    /// stopping is booked. Before the
     /// price, groups are read on the finest rung while one not yet read counts at an output whose A is still unread
     /// (fewer than two readings count there): an unread A leaves its rows unread (never booked as zero), which no count
     /// prices. `beat` called after each group. Work: the groups'.
@@ -829,17 +831,17 @@ impl Reading {
             self.priced_s += clock.elapsed().as_secs_f64();
             beat();
             self.booked = rung;
-            if !more {
+            if more == 0 {
                 return work;
             }
-            work += self.group(g_model, rung, GROUP);
+            work += self.group(g_model, rung, more * GROUP);
             beat();
         }
     }
 
-    /// The least total work (`more`): the rung, and whether a group more is read on it. Precondition: `price` never
+    /// The least total work (`more`): the rung, and the groups more read on it (none: stop). Precondition: `price` never
     /// counts more on a smaller A (a ledger's count falls, or stays, as its model error does).
-    fn plan(&self, price: &dyn Fn(&ModelAccount) -> Option<usize>, per_trajectory: f64) -> (usize, bool) {
+    fn plan(&self, price: &dyn Fn(&ModelAccount) -> Option<usize>, per_trajectory: f64) -> (usize, usize) {
         let left = self.paths.len().saturating_sub(self.read);
         let most = left.div_ceil(GROUP);
         let count = |rung: usize, more: usize| price(&account_of(&self.summary(rung, more))).map_or(MOST_TRAJECTORIES as f64, |c| c as f64) * per_trajectory;
@@ -852,7 +854,7 @@ impl Reading {
                 (stop_rung, best) = (rung, c);
             }
         }
-        let mut choice = (stop_rung, false);
+        let mut choice = (stop_rung, 0);
         if most == 0 {
             return choice;
         }
@@ -868,7 +870,7 @@ impl Reading {
                 }
                 let total = count(rung, (m * GROUP).min(left)) + reading;
                 if total < best {
-                    (best, choice) = (total, (rung, true));
+                    (best, choice) = (total, (rung, m));
                 }
             }
         }

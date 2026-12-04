@@ -294,10 +294,10 @@ fn the_reading_goes_on_where_reading_on_brings_the_error_under_the_cap() {
         quantile((n - 1) as f64, 1) * x * (8.0 / 7.0 / n as f64).sqrt()
     };
     assert!(a(1) > cap && a(2) < cap, "{} {}", a(1) / cap, a(2) / cap);
-    assert_eq!(one_group(0.0, x, 4, 10.0).plan(&price, 1.0), (0, true), "the excess is the statistics': reading on brings it under");
-    assert_eq!(one_group(0.0, x, 4, 1000.0).plan(&price, 1.0), (0, false), "a group costs more than it saves");
-    assert_eq!(one_group(1.1 * cap, 1e-6, 4, 10.0).plan(&price, 1.0), (0, false), "the reading itself past the cap: reading on books nothing less");
-    assert_eq!(one_group(0.0, x, 0, 10.0).plan(&price, 1.0), (0, false), "no group left");
+    assert_eq!(one_group(0.0, x, 4, 10.0).plan(&price, 1.0), (0, 1), "the excess is the statistics': the one group that brings it under is the least");
+    assert_eq!(go(one_group(0.0, x, 4, 1000.0).plan(&price, 1.0)), (0, false), "a group costs more than it saves");
+    assert_eq!(go(one_group(1.1 * cap, 1e-6, 4, 10.0).plan(&price, 1.0)), (0, false), "the reading itself past the cap: reading on books nothing less");
+    assert_eq!(go(one_group(0.0, x, 0, 10.0).plan(&price, 1.0)), (0, false), "no group left");
 }
 
 /// A ledger with no count at any reading (no room at its level: tilt0's first level) prices every candidate alike: the
@@ -306,8 +306,8 @@ fn the_reading_goes_on_where_reading_on_brings_the_error_under_the_cap() {
 fn a_ledger_with_no_count_reads_no_more() {
     let cap = POPULATION_TARGET / std::f64::consts::SQRT_2;
     let none = |_: &ModelAccount| None;
-    assert_eq!(one_group(0.0, cap * 7.0f64.sqrt(), 10, 1e-9).plan(&none, 1.0), (0, false));
-    assert_eq!(one_group(0.0, 0.1 * cap, 10, 1e-9).plan(&none, 1.0), (0, false));
+    assert_eq!(go(one_group(0.0, cap * 7.0f64.sqrt(), 10, 1e-9).plan(&none, 1.0)), (0, false));
+    assert_eq!(go(one_group(0.0, 0.1 * cap, 10, 1e-9).plan(&none, 1.0)), (0, false));
 }
 
 /// Below the cap, with the saving diminishing group by group (here the count proportional to A), the least total work
@@ -326,7 +326,7 @@ fn below_the_cap_the_reading_goes_on_as_by_one_group() {
     let saving = (1e6 * a(0) / cap).round() - (1e6 * a(1) / cap).round();
     for group_work in [0.1, 0.5, 0.9, 1.1, 2.0, 10.0].map(|f| f * saving) {
         let one_group_rule = saving > group_work;
-        assert_eq!(one_group(0.0, x, 6, group_work).plan(&price, 1.0).1, one_group_rule, "a group's work {group_work:.1} against a saving {saving:.1}");
+        assert_eq!(one_group(0.0, x, 6, group_work).plan(&price, 1.0).1 > 0, one_group_rule, "a group's work {group_work:.1} against a saving {saving:.1}");
     }
 }
 
@@ -344,9 +344,9 @@ fn the_rung_and_the_groups_are_the_least_total_work() {
     let point = saving / 32.0;
     let mut r = alike;
     r.point_work = Work(point);
-    assert_eq!(r.plan(&price, 1.0), (1, true), "read on, on the coarser rung");
+    assert_eq!(go(r.plan(&price, 1.0)), (1, true), "read on, on the coarser rung");
     let biased = reading_of(vec![group_sums(0.0, x), group_sums(0.5 * cap, x)], vec![1.0], GROUP, 4 * GROUP, 4, 1e6);
-    assert_eq!(biased.plan(&price, 1.0), (0, false), "stop, on the finer rung of the smaller A");
+    assert_eq!(go(biased.plan(&price, 1.0)), (0, false), "stop, on the finer rung of the smaller A");
 }
 
 /// Groups are read ahead of the price while one not yet read counts at an output whose A is unread (fewer than two
@@ -385,4 +385,9 @@ fn the_readings_kept_are_of_the_trajectories_given() {
     assert!(r.keeps(1.0, &paths(GROUP as u64)), "the same level cut to the group read");
     assert!(!r.keeps(0.5, &paths(3 * GROUP as u64)), "another level: its readings let go");
     assert!(!r.keeps(1.0, &paths(GROUP as u64 - 1)), "a trajectory read not among them");
+}
+
+/// A plan as whether it reads on: its rung and whether any group more is read.
+fn go(plan: (usize, usize)) -> (usize, bool) {
+    (plan.0, plan.1 > 0)
 }
