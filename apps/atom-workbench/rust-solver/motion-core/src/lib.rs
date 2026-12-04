@@ -4,6 +4,7 @@
 //!
 //! The public surface is what is re-exported here (`03_engineering.md` §1).
 
+pub mod parts;
 pub mod trace;
 pub mod units;
 

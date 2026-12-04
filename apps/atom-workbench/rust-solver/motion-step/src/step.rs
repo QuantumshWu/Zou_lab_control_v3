@@ -10,13 +10,14 @@
 //! state across steps (`01_principles.md` §3.8).
 
 use motion_core::larger;
+use motion_core::parts::{self, Part};
 use crate::brownian::Brownian;
 use crate::domain::{fastest_decay, resolved};
 use crate::kernel::{Kernel, StepIn};
 use crate::closed::Closed;
 use crate::noise::{diffusion, factor, spreading, through};
 use crate::pattern::Pattern;
-use crate::photon::{channels_at, emit, ChannelLayout};
+use crate::photon::{emit, ChannelLayout};
 use crate::reference::Reference;
 use motion_atom::{Depths, Quadratic, GROUND};
 use motion_core::{Purpose, Stream, Vec3, Work, C64, COMPLEX, ELEMENTARY};
@@ -245,7 +246,7 @@ impl<'m> Context<'m> {
     /// The shown rows of x (spec 14 §9; 13 §1 `lift`): P's states their own |x_p|², the folded states Q (the fold
     /// plan's `q`, the lift's rows in their order) the lift's |(Lx)_q|², the reading step's middle node's, all normalized to Σ = 1.
     /// Precondition: the node made with `Making { lift: true }` (a reading step's lift node, made apart from the step's
-    /// own lean node at the same point); without a lift Q's rows are
+    /// own lean node at the same point, the lift alone: `lift_only`); without a lift Q's rows are
     /// zero. With them the bound the lift's tail ε (`Node::lift_tail`, per element) puts on every shown row: |δ(Lx)_q| ≤
     /// d = ε·Σ_p|x_p|, so the unnormalized Q row moves by δr_q ≤ (2|(Lx)_q| + d)·d, the total by δT = Σ_q δr_q, and a
     /// normalized row s_i by at most (δr_i + s_i·δT)/(T − δT) (P's rows δr = 0); one where δT ≥ T. Zero without the lift.
@@ -309,7 +310,9 @@ impl Step {
     pub(crate) fn attempt(&self, ctx: &Context, state: &mut State, brownian: &mut Brownian, stops: &[f64]) -> Result<Stepped, StepError> {
         let saved = state.clone();
         crate::kernel::take_kernel_failure();
+        let t0 = parts::now();
         let r = self.attempt_kernel(ctx, state, brownian, stops);
+        parts::mark(Part::Attempt, t0);
         if let Some(why) = crate::kernel::take_kernel_failure() {
             *state = saved;
             return Err(StepError::Failed(why));
@@ -321,7 +324,7 @@ impl Step {
     /// path momentum and its Doppler frame; the propagation on [0, τ] in pieces split at the jumps -- the closed form
     /// where no coupling slot is active (`closed.rs`), else the kernel, the piece before a jump by its own nodes' partial
     /// weights, the piece after it by the walk's own gaps (`Kernel::remainder`) whether the step reads or not; the
-    /// photons; the diffusion in one pass over the channels at the middle state; the Brownian increment and the second
+    /// photons; the diffusion in one pass over the middle node's jump elements on the middle state; the Brownian increment and the second
     /// half flow.
     fn attempt_kernel(&self, ctx: &Context, state: &mut State, brownian: &mut Brownian, stops: &[f64]) -> Result<Stepped, StepError> {
         let (tau, model, hm) = (self.tau, ctx.model, ctx.hbar_over_mass);
@@ -329,22 +332,26 @@ impl Step {
         let tm = t0 + half;
         let refuse = |reason: String| StepError::Refused(Refused { t: t0, reason }, Work(0.0));
         let tol = self.tol;
+        let mut tp = parts::now();
         // A: the reference, the middle node, the prediction, the frame.
         let (reference, (rh, kh), w_ref) = Reference::at(&|p| ctx.potential(p), &state.r, &state.kappa, half, hm).map_err(|(e, _)| refuse(e))?;
+        tp = parts::mark(Part::ReferenceFlow, tp);
         // The counted work (the product's units: `COMPLEX` a complex multiply-add) and the kernel's own error
         // ∫ (relative) ds over the step's pieces, booked as the node deviation is (`deviation`).
         let mut work = w_ref.0;
         let mut kernel_err = 0.0f64;
         // The step's node is the lean one (`Making::lean`), the same whether the step reads or not (FINAL §2.5: the
         // readings are bystanders); every other node of the process is the full one. A reading step makes the lift
-        // apart, at the same point (a full node with the lift, read for the shown rows alone).
+        // apart, at the same point: the lift alone (`Making::lift_only`, LIMIT_A §4.3), what the shown rows read.
         let mid = model.node(rh, kh, tm, Making { lean: true, ..Making::default() }).map_err(StepError::Failed)?;
         work += mid.work().0;
+        tp = parts::mark(Part::Node, tp);
         let lifted = if stops.is_empty() {
             None
         } else {
-            let l = model.node(rh, kh, tm, Making { lift: true, ..Making::default() }).map_err(StepError::Failed)?;
+            let l = model.node(rh, kh, tm, Making { lift: true, lift_only: true, ..Making::default() }).map_err(StepError::Failed)?;
             work += l.work().0;
+            tp = parts::mark(Part::Lift, tp);
             Some(l)
         };
         let shown = lifted.as_ref().unwrap_or(&mid);
@@ -412,6 +419,7 @@ impl Step {
         let mut next_stop = 0usize;
         let mut buf: Vec<C64> = Vec::with_capacity(n);
         let mut pieces = 0usize;
+        tp = parts::mark(Part::SetUp, tp);
         loop {
             pieces += 1;
             if pieces > MOST_PIECES {
@@ -424,7 +432,9 @@ impl Step {
             let inp = StepIn { n, blocks: &ctx.blocks, g0: &g0, gk, grads: grads.clone(), tau: len, x0: &x_seg, tol };
             // Whether the whole piece's kernel still holds its own node store after a jump (the remainder reads it).
             let mut intact = false;
+            parts::mark(Part::SetUp, tp);
             let outcome = KERNELS.with(|kk| {
+                let mut q = parts::now();
                 let mut kk = kk.borrow_mut();
                 let (whole, part, closed) = &mut *kk;
                 // the centres' phase back: x (the step's frame) = x̃·e^{−ics}
@@ -435,18 +445,24 @@ impl Step {
                 };
                 if inp.gk.is_empty() {
                     // No coupling in the step: the kernel's closed-form limit.
+                    parts::count(Part::ClosedBranch);
                     if s_a == 0.0 {
                         whole.reuse = false;
                         whole.decomp_only = true;
                         whole.run(&inp);
                         whole.decomp_only = false;
+                        q = parts::mark(Part::Decomposition, q);
                         closed.prepare(whole, &inp);
+                        q = parts::mark(Part::ClosedPrepare, q);
                     }
                     closed.start(&x_seg);
+                    q = parts::mark(Part::ClosedStart, q);
                     let target = log_threshold - law_a;
                     let jump = closed.jump(target, len, JUMP_TIME * tau);
+                    q = parts::mark(Part::JumpSearch, q);
                     let end = jump.unwrap_or(len);
                     let kick = closed.kick_on(0.0, end, 0.0);
+                    q = parts::mark(Part::Kick, q);
                     kernel_err += closed.est.max(tol) * end;
                     work += if s_a == 0.0 { 8.0 * (n * n * n) as f64 * COMPLEX } else { 0.0 } + 3.0 * (closed.m * n * n) as f64 * COMPLEX;
                     let centre = whole.centre[..n].to_vec();
@@ -474,12 +490,16 @@ impl Step {
                     let law = closed.x_at(end, &mut buf);
                     let mut x = buf.clone();
                     back(&centre, &mut x, end);
+                    parts::mark(Part::StatesAt, q);
                     return (jump, kick, law, x, reads, xm);
                 }
+                parts::count(Part::CoupledBranch);
                 whole.reuse = s_a > 0.0;
                 whole.run(&inp);
+                q = parts::mark(Part::CoupledKernel, q);
                 let target = log_threshold - law_a;
                 let jump = whole.jump_time(&inp, target, JUMP_TIME * tau);
+                q = parts::mark(Part::JumpSearch, q);
                 let centre = whole.centre[..n].to_vec();
                 let end = jump.unwrap_or(len);
                 kernel_err += whole.booked.max(tol) * end;
@@ -507,7 +527,8 @@ impl Step {
                     back(&centre, &mut x, s);
                     xm = Some(x);
                 }
-                match jump {
+                let q = parts::mark(Part::StatesAt, q);
+                let res = match jump {
                     None => {
                         let mut x = whole.x_end.clone();
                         back(&centre, &mut x, len);
@@ -536,8 +557,11 @@ impl Step {
                         back(&centre, &mut x, sj);
                         (Some(sj), part.kick, part.law, x, reads, xm)
                     }
-                }
+                };
+                parts::mark(Part::CoupledRest, q);
+                res
             });
+            tp = parts::now();
             let (jump, k_part, law_part, x_end, reads, xm) = outcome;
             if xm.is_some() {
                 x_mid = xm;
@@ -548,6 +572,7 @@ impl Step {
                 let psi: Vec<C64> = to_psi(&x, u).iter().map(|c| c.scale(1.0 / norm.sqrt())).collect();
                 readings.push(Bystander { t: stops[readings.len()], rows, lifted, psi, jumps: state.jumps, log_norm: law_a + ln });
             }
+            tp = parts::mark(Part::Readings, tp);
             for a in 0..3 {
                 kick_sum[a] += k_part[a];
             }
@@ -562,8 +587,7 @@ impl Step {
             let u = (s_a + sj) / tau - 0.5;
             let ph: Vec<C64> = (0..slots).map(|k| phase(k, u)).collect();
             // The photon from the channels at the jump, on the jump's own stream (renewed after the jump).
-            let (channels, _) = channels_at(&ctx.channels, &[&mid], &[1.0], &ph);
-            let (photon, _) = emit(&channels, model.classes(), model.atom().lab_map(), &x_end, &mut stream).map_err(StepError::Failed)?;
+            let (photon, _) = emit(&ctx.channels, mid.jumps(), &ph, model.classes(), model.atom().lab_map(), &x_end, &mut stream).map_err(StepError::Failed)?;
             for a in 0..3 {
                 jump_kick[a] += photon.recoil[a] + photon.absorbed[a];
             }
@@ -602,8 +626,7 @@ impl Step {
                 // ~ loss rate × τ of the held atoms at that reading), never the rows (they read the internal state),
                 // and it vanishes with τ like every in-step error, read by the same difference.
                 let t = t0 + s_a;
-                let channels = channels_at(&ctx.channels, &[&mid], &[1.0], &at_middle).0;
-                let (rate, drift, scale) = diffusion(&channels, model.classes(), x_mid.as_ref().unwrap_or(&x_a));
+                let (rate, drift, scale) = diffusion(&ctx.channels, mid.jumps(), &at_middle, model.classes(), x_mid.as_ref().unwrap_or(&x_a));
                 let (lambda, _) = factor(&rate, scale, 4 * n + 13);
                 let (dw, dz, _) = brownian.increment(t0, t0 + tau);
                 let (push, _) = spreading(&reference, hm, tau, &through(&lambda, &dw), &through(&lambda, &dz));
@@ -613,6 +636,7 @@ impl Step {
                 work += 6.0 * ELEMENTARY + 60.0;
                 return Ok(Stepped { deviation: deviation(&mid, tau, kernel_err), unresolved: false, lost: Some(t), readings, photons, walked, path: Some(path), work: Work(work) });
             }
+            tp = parts::mark(Part::Jump, tp);
             if s_a >= tau * (1.0 - JUMP_TIME) {
                 x_mid.get_or_insert_with(|| x_a.clone());
                 break;
@@ -679,8 +703,10 @@ impl Step {
                             x_mid = Some(xm);
                         }
                     }
+                    tp = parts::mark(Part::Remainder, tp);
                     break;
                 }
+                tp = parts::mark(Part::Remainder, tp);
             }
         }
         if next_stop < stops.len() {
@@ -691,12 +717,15 @@ impl Step {
                 readings.push(Bystander { t, rows: rows.clone(), lifted, psi: psi.clone(), jumps: state.jumps, log_norm: law_a });
             }
         }
+        tp = parts::mark(Part::Readings, tp);
         let dk: Vec3 = std::array::from_fn(|i| kick_sum[i] + tau * reference_gradient[i]);
         let x_m = x_mid.expect("the middle is passed");
-        let channels = channels_at(&ctx.channels, &[&mid], &[1.0], &at_middle).0;
-        let (rate, drift, scale) = diffusion(&channels, model.classes(), &x_m);
+        let (rate, drift, scale) = diffusion(&ctx.channels, mid.jumps(), &at_middle, model.classes(), &x_m);
+        tp = parts::mark(Part::DiffusionPass, tp);
         let (lambda, _) = factor(&rate, scale, 4 * n + 13);
+        tp = parts::mark(Part::Factor, tp);
         let (dw, dz, _) = brownian.increment(t0, t0 + tau);
+        tp = parts::mark(Part::Brownian, tp);
         let (push, shift) = spreading(&reference, hm, tau, &through(&lambda, &dw), &through(&lambda, &dz));
         let change: Vec3 = std::array::from_fn(|a| dk[a] + jump_kick[a] + tau * drift[a] + push[a]);
         let k_mid: Vec3 = std::array::from_fn(|a| kh[a] + change[a]);
@@ -711,7 +740,9 @@ impl Step {
         let path = Path { reference, t0, tau, r0: state.r, kappa0: state.kappa, drive: change.map(|c| c / tau), factor: lambda, increment: dw, moment: dz, hbar_over_mass: hm };
         *state = State { t: t0 + tau, r: r1, kappa: k1, psi: psi.iter().map(|c| c.scale(sc)).collect(), jumps: state.jumps, log_norm: law_a };
         work += 6.0 * COMPLEX * elements as f64 + 6.0 * ELEMENTARY + 60.0 + n as f64 * (ELEMENTARY + 2.0 * COMPLEX);
-        Ok(Stepped { deviation: deviation(&mid, tau, kernel_err), unresolved: false, lost: None, readings, photons, walked, path: Some(path), work: Work(work) })
+        let out = Ok(Stepped { deviation: deviation(&mid, tau, kernel_err), unresolved: false, lost: None, readings, photons, walked, path: Some(path), work: Work(work) });
+        parts::mark(Part::StepEnd, tp);
+        out
     }
 }
 

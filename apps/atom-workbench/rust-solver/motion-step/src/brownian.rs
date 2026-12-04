@@ -119,10 +119,20 @@ impl Brownian {
     /// (ΔW, ΔZ) of [t0, t1] inside the node `id` of [lo, hi] with values `v`: the node itself where it lies inside,
     /// its halves otherwise, and at the deepest level a bridge at the cut from `Bridge(time)`.
     fn within(&mut self, id: u64, lo: f64, hi: f64, v: [Vec3; 2], t0: f64, t1: f64, work: &mut f64) -> [Vec3; 2] {
+        // An end within the time's rounding of the node's ends or middle is that boundary (LIMIT_A §13, F-15; the
+        // prototype's `LIMF_SNAP`, on in its kernel runs): a step's end k·τ and a node's boundary differ by an ulp or
+        // two, and without this every step went down to the deepest level.
+        let eps = 64.0 * f64::EPSILON * hi.abs().max(lo.abs());
+        let snap = |t: f64| if (t - lo).abs() <= eps { lo } else if (t - hi).abs() <= eps { hi } else if (t - mid_of(lo, hi)).abs() <= eps { mid_of(lo, hi) } else { t };
+        let (t0, t1) = (snap(t0), snap(t1));
+        if t1 <= t0 {
+            // a stretch of the time's rounding (an end an ulp past a cell's boundary): nothing to add
+            return [[0.0; 3]; 2];
+        }
         if t0 <= lo && t1 >= hi {
             return v;
         }
-        let mid = 0.5 * (lo + hi);
+        let mid = mid_of(lo, hi);
         let heap = id & ((1 << CELL_SHIFT) - 1);
         let level = 63 - heap.leading_zeros();
         let resolved = (hi - lo) <= 4.0 * UNIT_ROUNDOFF * hi.abs().max(lo.abs());
@@ -188,6 +198,12 @@ impl Brownian {
         let [dw, dz] = join(&pieces[..np]);
         (dw, dz, Work(work))
     }
+}
+
+/// A node's middle, the one expression of its halves' boundary.
+#[inline(always)]
+fn mid_of(lo: f64, hi: f64) -> f64 {
+    0.5 * (lo + hi)
 }
 
 /// Joins adjacent pieces (values, start, end) into the whole stretch's (ΔW, ΔZ about its middle).

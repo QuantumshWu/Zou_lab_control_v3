@@ -6,6 +6,16 @@
 //! - `ZLC_DUMP` a file the result's shown numbers and accounts are written to (JSON, `dump`).
 //! - `ZLC_TRACE=0` the stage log off (the summary's `digest` shows it changes no result).
 //!
+//! **The step's parts** (`motion_core::parts`, always on in the product, no switch): after the solve, `[parts]` lines
+//! on standard error -- the main thread's core clock at the start and the end, then per class of step (reading or
+//! not × the efficiency class of the core it ended on; the head line names each class's logical processors) its
+//! steps and per part `calls  calls/step  µs/step  ticks/step` (the time-stamp counter's ticks), a part's rows its
+//! table's names; "outside" the rows of a trajectory outside its steps, per trajectory. Totals: "loop: advance
+//! (whole)" is the step with its trajectory-loop rows, "loop: the step's attempt (whole)" the step itself; the node's
+//! stages ("lean node D…", "lifted node D…") lie inside "node: table lookup". Cycles are µs × the core's clock: read
+//! them on one pinned core (`fates` below); with many threads the clock moves with the load (TIME_app_pgc3d.md §5).
+//! The probes cost about 1.3 % of a step, about 2600 cycles (TIME_app_pgc3d.md §8).
+//!
 //! The summary, one `summary <key> <value>` a line: the counts first (the stage log's levels and steps, the stages'
 //! counted work, the tightest looks) -- regression numbers that do not move with the machine's load --, then the
 //! times (wall and process CPU seconds per stage, the peak memory); `digest` a hash of the result's numbers.
@@ -254,6 +264,9 @@ fn measure() {
     summary.count("length_us", request.times_us.last().unwrap());
     summary.count("seed", seed);
 
+    // The step's parts (`motion_core::parts`): the table emptied, the counter's rate and the main thread's clock.
+    let _ = motion_core::parts::take();
+    let (rate, clock) = (motion_core::parts::ticks_per_us(), motion_core::parts::core_ghz());
     let cpu = cpu_seconds();
     // Each stage's wall and process CPU, summed over its stretches.
     let mut stages: Vec<(String, f64, f64)> = Vec::new();
@@ -280,6 +293,8 @@ fn measure() {
         }
     });
     close(&mut last, &mut stages);
+    eprintln!("[parts] solve: main thread's core clock {clock:.3} GHz at the start, {:.3} GHz at the end", motion_core::parts::core_ghz());
+    eprint!("{}", motion_core::parts::take().report("solve", rate));
     match result {
         Ok(s) => {
             summary.count("pilot.tau_us", s.time_step_us);
@@ -316,7 +331,11 @@ fn measure() {
 /// rung `ZLC_RUNG` to `ZLC_END` µs (default the run's end), their fates written to `ZLC_FATES` as
 /// `i fate t steps refused jumps` lines. The same number and seed is the same trajectory with common random numbers at
 /// any rung or in any binary -- what a paired comparison of one change reads. `ZLC_STOPS=1` reads at the request's
-/// outputs up to the end (no windows); by default nothing is read, which changes no fate (readings are bystanders).
+/// outputs up to the end, `ZLC_WINDOWS=1` with the request's windows as the pilot's runs keep them; by default nothing
+/// is read, which changes no fate (readings are bystanders). `ZLC_FATES_THREADS` the trajectories' threads (default
+/// the solve's pool). On standard error the trajectories' parts (the module documentation's `[parts]` table):
+/// `ZLC_FATES_THREADS=1` with the process pinned to one fast core (affinity mask 2) gives a step's parts on one core,
+/// its cycles µs × the clock printed beside them.
 #[test]
 #[ignore = "a measurement, run by REL8_work r8_run.ps1"]
 fn fates() {
@@ -358,21 +377,37 @@ fn fates() {
         let groups: Vec<u64> = (from / GROUP as u64..to.div_ceil(GROUP as u64)).collect();
         let starts: Vec<(u64, Vec<motion_stats::Start>)> = groups.par_iter().map(|&g| (g, draw_group(seed, g, &components, setup.request.temperature_uk, setup.hbar_over_mass).0)).collect();
         let start = |n: u64| starts.iter().find(|(g, _)| *g == n / GROUP as u64).unwrap().1[(n % GROUP as u64) as usize];
-        let reads = Reads::default();
-        let lines: Vec<String> = (from..to)
-            .into_par_iter()
-            .map(|n| {
-                let t = Trajectory { start: start(n), seed, lattice: runner.lattice, end };
-                let o = t.run(&model, tau, &stops, &reads);
-                let (fate, at) = match &o.fate {
-                    Fate::Held => ("held", end),
-                    Fate::Lost { t } => ("lost", *t),
-                    Fate::Unresolved { t } => ("unresolved", *t),
-                    Fate::Failed { t, .. } => ("failed", *t),
-                };
-                format!("{n}\t{fate}\t{at:.6}\t{}\t{}\t{}", o.steps, o.refused, o.jumps)
-            })
-            .collect();
+        // The solve's own window table where `ZLC_WINDOWS=1` (the runs' as the pilot's), else none.
+        let reads = if std::env::var("ZLC_WINDOWS").as_deref() == Ok("1") { schedule.reads.clone() } else { Reads::default() };
+        // The parts of these trajectories alone (the scout's emptied).
+        let _ = motion_core::parts::take();
+        let (rate, clock) = (motion_core::parts::ticks_per_us(), motion_core::parts::core_ghz());
+        let (w0, c0) = (Instant::now(), cpu_seconds());
+        let threads = std::env::var("ZLC_FATES_THREADS").ok().map(|x| x.parse::<usize>().expect("ZLC_FATES_THREADS a count"));
+        let run_all = || -> Vec<String> {
+            (from..to)
+                .into_par_iter()
+                .map(|n| {
+                    let t = Trajectory { start: start(n), seed, lattice: runner.lattice, end };
+                    let o = t.run(&model, tau, &stops, &reads);
+                    let (fate, at) = match &o.fate {
+                        Fate::Held => ("held", end),
+                        Fate::Lost { t } => ("lost", *t),
+                        Fate::Unresolved { t } => ("unresolved", *t),
+                        Fate::Failed { t, .. } => ("failed", *t),
+                    };
+                    format!("{n}\t{fate}\t{at:.6}\t{}\t{}\t{}", o.steps, o.refused, o.jumps)
+                })
+                .collect()
+        };
+        let lines = match threads {
+            Some(k) => rayon::ThreadPoolBuilder::new().num_threads(k).build().expect("the fates' pool").install(run_all),
+            None => run_all(),
+        };
+        let (w1, c1) = (w0.elapsed().as_secs_f64(), cpu_seconds() - c0);
+        let taken = motion_core::parts::take();
+        eprintln!("[parts] fates: wall {w1:.3} s, process CPU {c1:.3} s; main thread's core clock {clock:.3} GHz before, {:.3} GHz after; stops {}; windows {}", motion_core::parts::core_ghz(), stops.len(), reads.windows.len());
+        eprint!("{}", taken.report("fates", rate));
         std::fs::write(&out, format!("i\tfate\tt\tsteps\trefused\tjumps\n{}\n", lines.join("\n"))).unwrap();
         eprintln!("{} trajectories written to {out} at {:.1} s", lines.len(), begun.elapsed().as_secs_f64());
     });

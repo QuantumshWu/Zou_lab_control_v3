@@ -3,9 +3,27 @@ use super::*;
 /// The lab map of channels written on the lab axes themselves.
 const IDENTITY: [[C64; 3]; 3] = [[C64::ONE, C64::ZERO, C64::ZERO], [C64::ZERO, C64::ONE, C64::ZERO], [C64::ZERO, C64::ZERO, C64::ONE]];
 
-/// A z-dipole channel of class 0 on one state with an absorbed wave vector along x.
-fn dipole(k_abs: f64) -> ChannelAt<'static> {
-    ChannelAt { class: 0, axis: 2, part: None, n: 1, at: &[(0, 0)], v: vec![C64::real(2.0), C64::new(0.0, 2.0 * k_abs), C64::ZERO, C64::ZERO] }
+/// A dipole channel of class 0 on axis `axis` and one state, amplitude `l`, with an absorbed wave vector k_abs along x:
+/// its layout and its jump element and gradient.
+struct Dipole {
+    layout: ChannelLayout,
+    values: Vec<C64>,
+    gradients: Vec<[C64; 3]>,
+}
+
+fn dipole_on(axis: usize, l: f64, k_abs: f64) -> Dipole {
+    Dipole { layout: ChannelLayout::single(0, axis, None, vec![(0, 0, 0, 0)]), values: vec![C64::real(l)], gradients: vec![[C64::new(0.0, l * k_abs), C64::ZERO, C64::ZERO]] }
+}
+
+/// A z dipole (lab axis 2) of amplitude 2.
+fn dipole(k_abs: f64) -> Dipole {
+    dipole_on(2, 2.0, k_abs)
+}
+
+impl Dipole {
+    fn emit(&self, classes: &[Class], lab: &[[C64; 3]; 3], x: f64, stream: &mut Stream) -> Result<(Photon, Work), String> {
+        emit(&self.layout, (&self.values, &self.gradients), &[C64::ONE], classes, lab, &[C64::real(x)], stream)
+    }
 }
 
 #[test]
@@ -14,7 +32,7 @@ fn a_dipole_s_photon_recoils_by_k_off_its_axis_and_lands_normalized() {
     let (mut along, draws) = (0.0, 2000);
     for j in 0..draws {
         let mut stream = Stream::new(5, motion_core::Purpose::Jump(j), 1);
-        let (photon, _) = emit(&[dipole(3.0)], &classes, &IDENTITY, &[C64::real(0.3)], &mut stream).unwrap();
+        let (photon, _) = dipole(3.0).emit(&classes, &IDENTITY, 0.3, &mut stream).unwrap();
         let k2: f64 = photon.recoil.iter().map(|x| x * x).sum();
         assert!((k2.sqrt() - 8.0).abs() < 1e-12);
         assert!((photon.state[0].abs() - 1.0).abs() < 1e-15);
@@ -30,11 +48,11 @@ fn a_dipole_s_photon_recoils_by_k_off_its_axis_and_lands_normalized() {
 fn the_absorbed_momentum_is_bounded_by_one_photon_s() {
     let classes = [Class { wave_number: 8.0, spread: 0.0, absorbed: 1.0 }];
     let mut stream = Stream::new(5, motion_core::Purpose::Jump(0), 1);
-    let (photon, _) = emit(&[dipole(3.0)], &classes, &IDENTITY, &[C64::real(1.0)], &mut stream).unwrap();
+    let (photon, _) = dipole(3.0).emit(&classes, &IDENTITY, 1.0, &mut stream).unwrap();
     assert!((photon.absorbed[0] - 1.0).abs() < 1e-15);
     let mut stream = Stream::new(5, motion_core::Purpose::Jump(0), 1);
-    let none = ChannelAt { v: vec![C64::ZERO; 4], ..dipole(0.0) };
-    assert!(emit(&[none], &classes, &IDENTITY, &[C64::ONE], &mut stream).is_err());
+    let none = dipole_on(2, 0.0, 0.0);
+    assert!(none.emit(&classes, &IDENTITY, 1.0, &mut stream).is_err());
 }
 
 /// W = Q·E (`Atom::lab_map`'s form): E's columns e_{−1} = (x̂ − iŷ)/√2, e_0 = ẑ, e_{+1} = −(x̂ + iŷ)/√2, Q a turn about
@@ -52,12 +70,12 @@ fn a_channel_in_spherical_components_emits_as_on_the_lab_axes() {
     // A z dipole on the lab axes and the same as the spherical q = 0 through the untilted map: the same photon, bit
     // for bit, from the same stream.
     let classes = [Class { wave_number: 8.0, spread: 0.0, absorbed: 8.0 }];
-    let q0 = ChannelAt { axis: 1, ..dipole(3.0) };
+    let q0 = dipole_on(1, 2.0, 3.0);
     for j in 0..50 {
         let mut a = Stream::new(9, motion_core::Purpose::Jump(j), 2);
         let mut b = Stream::new(9, motion_core::Purpose::Jump(j), 2);
-        let (lab, _) = emit(&[dipole(3.0)], &classes, &IDENTITY, &[C64::real(0.3)], &mut a).unwrap();
-        let (sph, _) = emit(&[q0.clone()], &classes, &spherical(0.0), &[C64::real(0.3)], &mut b).unwrap();
+        let (lab, _) = dipole(3.0).emit(&classes, &IDENTITY, 0.3, &mut a).unwrap();
+        let (sph, _) = q0.emit(&classes, &spherical(0.0), 0.3, &mut b).unwrap();
         assert_eq!(lab.recoil, sph.recoil);
     }
     // Tilted by 40°: the q = 0 dipole lies along Q ẑ, its pattern sin² about that axis (⟨cos²⟩ = 1/5).
@@ -67,7 +85,7 @@ fn a_channel_in_spherical_components_emits_as_on_the_lab_axes() {
     let mut along = 0.0;
     for j in 0..draws {
         let mut stream = Stream::new(9, motion_core::Purpose::Jump(j), 3);
-        let (photon, _) = emit(&[q0.clone()], &classes, &spherical(theta), &[C64::real(0.3)], &mut stream).unwrap();
+        let (photon, _) = q0.emit(&classes, &spherical(theta), 0.3, &mut stream).unwrap();
         let c = (photon.recoil[0] * axis[0] + photon.recoil[2] * axis[2]) / -8.0;
         along += c * c;
     }

@@ -11,6 +11,7 @@
 //! gives, table or point fold, is split in place where the model splits (`split_into`).
 
 use motion_core::larger;
+use motion_core::parts::{self, Part};
 use crate::fold::{point_into, SpectralTables, Atoms, Blocks, FoldPlan, FoldPoint, FoldScratch, Rs, Tweezer};
 use crate::node::flat::{take_node, with_buffers, Making, ModelId, NodeLayout, NodeRef};
 use crate::structure::{factor, layout_of_plan, sup_norms_plan, Account, LayoutSplit};
@@ -377,14 +378,24 @@ impl Model {
     /// refuse (counted) or were not bought. Guarantee: the split applied when the model splits. Work: `Node::work()`.
     pub fn node(&self, r: Vec3, kappa: Vec3, t: f64, making: Making) -> Result<NodeRef, String> {
         let _step = crate::lean::StepNode::enter(making.lean);
+        // The parts (`motion_core::parts`): per beam, the table's lookup, the point fold where it refused.
+        let t0 = parts::now();
         if let Some(tables) = &self.plan {
             let (point, w) = FoldPoint::of(&self.fold, &self.scene, r, kappa, t);
-            if let Ok(mut node) = self.with_side(|side| table_node(&self.id, side, tables, &point, making)) {
+            let t1 = parts::mark(Part::Beams, t0);
+            let looked = self.with_side(|side| table_node(&self.id, side, tables, &point, making));
+            let t2 = parts::mark(Part::TableNode, t1);
+            if let Ok(mut node) = looked {
                 node.work += w;
                 return Ok(node);
             }
+            let made = self.point_node(r, kappa, t, making);
+            parts::mark(Part::PointFold, t2);
+            return made;
         }
-        self.point_node(r, kappa, t, making)
+        let made = self.point_node(r, kappa, t, making);
+        parts::mark(Part::PointFold, t0);
+        made
     }
     /// The point fold's node at (r, κ, t) on the new path (spec 12 §7): a node from the model's pool,
     /// filled by `fold::point_into` with this thread's `FoldScratch`; split in place where the model splits (B13,

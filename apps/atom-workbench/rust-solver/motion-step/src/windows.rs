@@ -86,6 +86,7 @@ struct End {
 }
 
 /// A stretch's integrals about its centre (`Windows::stretch`): its length, per axis ∫κ, ∫κ² and z_k.
+#[derive(Clone, Debug, Default)]
 struct Stretch {
     centre: f64,
     length: f64,
@@ -102,6 +103,18 @@ pub(crate) struct Windows {
     /// Per axis and side the table's windows by that end's time, and the next one to come.
     order: [[Vec<usize>; 2]; 3],
     next: [[usize; 2]; 3],
+    /// The work area, kept from step to step (no allocation a step, LIMIT_A §4.3): the whole stretch's integrals, the
+    /// window ends' stretches, the power and moment buffers. No number carries from one stretch to the next.
+    area: Area,
+}
+
+/// `Windows`' work area.
+#[derive(Clone, Debug, Default)]
+struct Area {
+    whole: Stretch,
+    made: Vec<(f64, Stretch)>,
+    powers: Vec<f64>,
+    moments: Vec<f64>,
 }
 
 impl Windows {
@@ -121,7 +134,7 @@ impl Windows {
                 v
             })
         });
-        let mut w = Windows { axes, binomial: binomial(largest), ends: vec![[None, None]; reads.windows.len()], order, next: [[0; 2]; 3] };
+        let mut w = Windows { axes, binomial: binomial(largest), ends: vec![[None, None]; reads.windows.len()], order, next: [[0; 2]; 3], area: Area::default() };
         // The ends at t = 0 (a window cut there): all zero.
         w.read_ends(reads, 0.0, None);
         w
@@ -131,7 +144,8 @@ impl Windows {
     /// start and the path to integrate on; none: t = 0, where every sum is zero).
     fn read_ends(&mut self, reads: &Reads, to: f64, from_start: Option<(f64, &Path, &mut f64)>) {
         let mut from_start = from_start;
-        let mut made: Vec<(f64, Stretch)> = Vec::new();
+        let mut area = std::mem::take(&mut self.area);
+        let mut used = 0;
         for a in 0..3 {
             for side in 0..2 {
                 while let Some(&i) = self.order[a][side].get(self.next[a][side]) {
@@ -144,15 +158,20 @@ impl Windows {
                         None => End { running: [0.0; 3], moments: vec![0.0; window.degree + 1] },
                         Some((from, path, work)) => {
                             let at = at.max(*from);
-                            let k = match made.iter().position(|(x, _)| *x == at) {
+                            let k = match area.made[..used].iter().position(|(x, _)| *x == at) {
                                 Some(k) => k,
                                 None => {
-                                    let s = self.stretch(*from, at, path, work);
-                                    made.push((at, s));
-                                    made.len() - 1
+                                    if used == area.made.len() {
+                                        area.made.push((at, Stretch::default()));
+                                    }
+                                    let Area { made, powers, moments, .. } = &mut area;
+                                    made[used].0 = at;
+                                    self.stretch(*from, at, path, work, &mut made[used].1, powers, moments);
+                                    used += 1;
+                                    used - 1
                                 }
                             };
-                            self.end_with(window, Some(&made[k].1))
+                            self.end_with(window, Some(&area.made[k].1))
                         }
                     };
                     self.ends[i][side] = Some(end);
@@ -160,6 +179,7 @@ impl Windows {
                 }
             }
         }
+        self.area = area;
     }
 
     /// A window end's values: the running sums with the stretch to the end added (none: as they stand).
@@ -183,20 +203,29 @@ impl Windows {
     /// (`momentum_series`): the stretch cut into pieces of half width h with ω·h ≤ 1 (ω the reference's largest rate
     /// √((ħ/m)|λ|)); on a piece about c_p, κ_a(c_p + σ) = Σ_n K_n σ^n gives ∫κ, ∫κ² and w_j = ∫κ(σ/S)^j dσ by
     /// ∫_{−h}^{h} σ^n dσ = 2h^{n+1}/(n + 1) (n even, else 0), then z_k = Σ_{j ≤ k} C(k, j) b^{k−j} w_j, b = (c_p − c)/S.
-    /// `work` takes a flow and the sums per piece.
-    fn stretch(&self, from: f64, to: f64, path: &Path, work: &mut f64) -> Stretch {
+    /// Written into `out` (its buffers reused); `powers` and `moments` the work area's. `work` takes a flow and the sums
+    /// per piece.
+    #[allow(clippy::too_many_arguments)]
+    fn stretch(&self, from: f64, to: f64, path: &Path, work: &mut f64, out: &mut Stretch, powers: &mut Vec<f64>, moments: &mut Vec<f64>) {
         let hm = path.hbar_over_mass;
         let rate = path.reference.curvatures.iter().map(|l| (hm * l.abs()).sqrt()).fold(0.0, larger);
         let (c, h) = (0.5 * (from + to), 0.5 * (to - from));
-        let mut axes: [([f64; 2], Vec<f64>); 3] = std::array::from_fn(|a| ([0.0; 2], vec![0.0; self.axes[a].degree + 1]));
+        let axes = &mut out.axes;
+        for (a, (sums, z)) in axes.iter_mut().enumerate() {
+            *sums = [0.0; 2];
+            z.clear();
+            z.resize(self.axes[a].degree + 1, 0.0);
+        }
         if h > 0.0 {
             let degree = self.binomial.len() - 1;
             let pieces = (rate * h).ceil().max(1.0) as usize;
             let hp = h / pieces as f64;
             let mut series = [[0.0f64; SERIES]; 3];
             // ∫_{−h}^{h} σ^n dσ, n < 2·SERIES + degree
-            let mut powers = vec![0.0f64; 2 * SERIES + degree];
-            let mut moments = vec![0.0f64; degree + 1];
+            powers.clear();
+            powers.resize(2 * SERIES + degree, 0.0);
+            moments.clear();
+            moments.resize(degree + 1, 0.0);
             for p in 0..pieces {
                 let cp = from + (2 * p + 1) as f64 * hp;
                 let terms = momentum_series(path, cp, hp, &mut series, work);
@@ -232,7 +261,8 @@ impl Windows {
                 }
             }
         }
-        Stretch { centre: c, length: to - from, axes }
+        out.centre = c;
+        out.length = to - from;
     }
 
     /// A stretch's moments z about its centre c added to origin q's of axis a: with y = (t − c)/S + b,
@@ -256,11 +286,19 @@ impl Windows {
         if !(to > from) || reads.windows.is_empty() {
             return;
         }
+        let t0 = motion_core::parts::now();
         for axis in self.axes.iter_mut() {
             axis.reach(from, to);
         }
         self.read_ends(reads, to, Some((from, path, work)));
-        let whole = self.stretch(from, to, path, work);
+        let t1 = motion_core::parts::mark(motion_core::parts::Part::WindowsEnds, t0);
+        let mut area = std::mem::take(&mut self.area);
+        {
+            let Area { whole, powers, moments, .. } = &mut area;
+            self.stretch(from, to, path, work, whole, powers, moments);
+        }
+        let whole = &area.whole;
+        let t2 = motion_core::parts::mark(motion_core::parts::Part::WindowsStretch, t1);
         for a in 0..3 {
             let ([one, two], z) = &whole.axes[a];
             let r = self.axes[a].running;
@@ -272,6 +310,8 @@ impl Windows {
             }
             *work += (self.axes[a].origins.len() * (z.len() * z.len())) as f64;
         }
+        self.area = area;
+        motion_core::parts::mark(motion_core::parts::Part::WindowsShift, t2);
     }
 
     /// The trajectory ended at its last state: per window of the table its values (`AxisWindow`), the ends it did not
