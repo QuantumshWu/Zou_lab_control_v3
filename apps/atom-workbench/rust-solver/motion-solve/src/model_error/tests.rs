@@ -136,3 +136,32 @@ fn the_early_signal_flags_a_start_whose_next_order_outgrows_the_reading() {
     let flag = early_signal(&[start(0.01, 0.0105), start(0.01, 0.025)]).unwrap();
     assert!(flag.starts_with(MODEL_INVALID) && flag.contains("2 个起点里 1 个"), "{flag}");
 }
+
+/// Groups are read ahead of the price while one not yet read holds atoms at an output whose A is unread (fewer than
+/// two held readings): one held at t = 2 so far, the next group holds one there; with two held at every output, or no
+/// group left holding any where A is unread, they are not.
+#[test]
+fn a_group_holding_atoms_where_the_error_is_unread_is_read() {
+    let zero = Vec3::default();
+    let path = |number: u64, times: &[f64]| Path { number, points: times.iter().map(|&t| (t, zero, zero)).collect(), lost: None };
+    let reading = |read: Vec<Readings>, paths: Vec<Path>| Reading {
+        f_model: None,
+        hbar_over_mass: 1.0,
+        paths,
+        times: vec![0.0, 1.0, 2.0],
+        read,
+        groups: 1,
+        failed: 0,
+        first_failure: None,
+        flags: Vec::new(),
+        last: Work::default(),
+        points: 0,
+        build_s: 0.0,
+    };
+    let first = || vec![readings(vec![(1.0, 0.0, 0.0), (2.0, 0.0, 0.0)]), readings(vec![(1.0, 0.0, 0.0)])];
+    let paths = |next: &[f64]| (0..GROUP as u64).map(|k| path(k, &[0.0, 1.0, 2.0])).chain((0..GROUP as u64).map(|k| path(GROUP as u64 + k, if k == 0 { next } else { &[0.0] }))).collect::<Vec<_>>();
+    assert!(reading(first(), paths(&[0.0, 1.0, 2.0])).fills_unread());
+    assert!(!reading(first(), paths(&[0.0, 1.0])).fills_unread(), "no group left holds one at t = 2");
+    let both = vec![readings(vec![(1.0, 0.0, 0.0), (2.0, 0.0, 0.0)]), readings(vec![(1.0, 0.0, 0.0), (2.0, 0.0, 0.0)])];
+    assert!(!reading(both, paths(&[0.0, 1.0, 2.0])).fills_unread(), "every A read");
+}

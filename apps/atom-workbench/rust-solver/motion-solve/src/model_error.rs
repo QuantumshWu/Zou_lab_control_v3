@@ -479,9 +479,16 @@ impl Reading {
     /// Groups read while the next is worth its work (module documentation): the product's trajectories it saves --
     /// `price` the count on an account (none: no room or beyond the cap, counted at `MOST_TRAJECTORIES`), the standard
     /// errors carried a group on -- times `per_trajectory` beyond the last group's work. Where `price` has no count
-    /// either way, this ledger cannot tell: the reading stops for now. `beat` called after each group. Work: the groups'.
+    /// either way, this ledger cannot tell: the reading stops for now. Before the price, groups are read while one not
+    /// yet read holds atoms at an output whose A is still unread (fewer than two held readings): an unread A leaves its
+    /// rows unread (never booked as zero), which no count prices, and one group costs its points alone (S2 5 ms: 0.09 s
+    /// a group, against outputs 32–81 unread on the first group). `beat` called after each group. Work: the groups'.
     pub fn more(&mut self, g_model: &Model, price: &dyn Fn(&ModelAccount) -> Option<usize>, per_trajectory: f64, beat: &mut dyn FnMut()) -> Work {
         let mut work = Work::default();
+        while self.f_model.is_some() && self.groups * GROUP < self.paths.len() && self.fills_unread() {
+            work += self.group(g_model);
+            beat();
+        }
         while self.f_model.is_some() && self.groups * GROUP < self.paths.len() && self.read.len() >= 2 {
             let (now, next) = (price(&account_of(&summarize(&self.read, &self.times, 0))), price(&account_of(&summarize(&self.read, &self.times, GROUP))));
             if now.is_none() && next.is_none() {
@@ -495,6 +502,16 @@ impl Reading {
             beat();
         }
         work
+    }
+
+    /// Whether a group not yet read holds an atom at an output where fewer than two readings are held so far (its A
+    /// unread): the groups are read in order, so the next is read while any later one may fill such an output.
+    fn fills_unread(&self) -> bool {
+        let next = &self.paths[(self.groups * GROUP).min(self.paths.len())..];
+        let at = |points: &[(f64, Vec3, Vec3)], t: f64| points.binary_search_by(|x| x.0.total_cmp(&t)).is_ok();
+        self.times.iter().filter(|&&t| t > 0.0).any(|&t| {
+            self.read.iter().filter(|r| r.at.binary_search_by(|x| x.0.total_cmp(&t)).is_ok()).count() < 2 && next.iter().any(|p| at(&p.points, t))
+        })
     }
 
     /// The account of what is read (module documentation), with every flag. Work: none counted.
