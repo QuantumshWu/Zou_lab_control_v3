@@ -77,8 +77,9 @@ because it is small or labelled forbidden.
 
 Motion (运动, on by default; docs/ui-design.md §6.20–§6.21): a single atom moving in 3D
 in the optical tweezer the operator designates (设为光镊; the motion block's
-`trapBeamId`), semiclassically, served by `rust-solver/motion` (crate
-`atom-motion`, specified in `motion/SPEC.md`) through `src/motion_adapter.rs`.
+`trapBeamId`), semiclassically, served by the `rust-solver` workspace crates
+`motion-core`, `motion-atom`, `motion-model`, `motion-step`, `motion-stats` and
+`motion-solve` (the entry; one 8-state path) through `src/motion_adapter.rs`.
 A request whose model carries the `motion` block is a trajectory alone; only 3D
 motion is served. Each trajectory is a quantum-jump trajectory of the internal
 state, carried by a classical centre of mass: between jumps the atom moves under

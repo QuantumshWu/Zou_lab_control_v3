@@ -6,7 +6,7 @@ import {normalizeDynamicsResult} from '../dist/js/atom-workbench/src/solver-clie
 import {POPULATION_TOLERANCE as E,defaultScene} from '../dist/js/atom-workbench/src/types.js';
 import {buildFullMasterModel} from '../dist/js/atom-workbench/src/full-master-model.js';
 import {populationChart} from '../dist/js/atom-workbench/src/population-chart.js';
-import {errorPercent,outsideRuns,partialSentence,partialShort} from '../dist/js/atom-workbench/src/accuracy.js';
+import {errorPercent,outsideRuns,partialSentence,partialShort,unreadSentence} from '../dist/js/atom-workbench/src/accuracy.js';
 import {remainingWords} from '../dist/js/atom-workbench/src/format.js';
 import {HORIZONS,entryAt,nativeResult} from './native-result.mjs';
 
@@ -82,8 +82,11 @@ test('the status sentence says where the trajectory misses ε',()=>{
   assert.equal(said([0,0,0,1.2*E,1.4*E,1.6*E]),`t ≥ 0.03 μs 估计误差最大 ${P(1.6*E)}（超过 ${P(E)}），其余时刻 ≤ ${P(E)}`);
   assert.equal(said([0,1.2*E,0,0,1.8*E,0]),`2 段时刻（最早 t = 0.01 μs） 估计误差最大 ${P(1.8*E)}（超过 ${P(E)}），其余时刻 ≤ ${P(E)}`);
   assert.equal(said([0,.2*E,.2*E,.2*E,.2*E,.2*E]),'');assert.equal(errorPercent(.0061),'0.61%');
-  // An estimate above ε the solver judged within (the statistics' evidence): not marked, and the rest said so.
-  assert.equal(partialSentence(t,[0,1.22*E,0,1.1*E,0,0],[false,true,false,false,false,false],'μs'),`t ≤ 0.01 μs 估计误差最大 ${P(1.22*E)}（超过 ${P(E)}），其余时刻按全部输出一起的统计证据在目标内`);
+  // A sample whose error is unread (null): no number in the largest, the rest said to be the samples read, and the
+  // unread ones their own sentence.
+  const unread=[false,false,true,false,false,false];
+  assert.equal(partialSentence(t,[0,1.22*E,null,0,0,0],[false,true,false,false,false,false],'μs',E,unread),`t ≤ 0.01 μs 估计误差最大 ${P(1.22*E)}（超过 ${P(E)}），其余读出的时刻 ≤ ${P(E)}`);
+  assert.equal(unreadSentence(t,unread,'μs'),'t = 0.021 μs 布居误差读不出（不当作零）');assert.equal(unreadSentence(t,t.map(()=>false),'μs'),'');
   // Beside p̄(T)'s error the status line says it short; the full sentence stays in its tooltip.
   assert.equal(said([0,1.22*E,1.04*E,.8*E,.2*E,0],true),`t ≤ 0.021 μs 误差最大 ${P(1.22*E)}`);
   assert.equal(said([0,1.2*E,0,0,1.8*E,0],true),`2 段时刻误差最大 ${P(1.8*E)}`,'several runs by their number; the band shows where');

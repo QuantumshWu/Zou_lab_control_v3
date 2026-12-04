@@ -3,7 +3,7 @@
 // distribution along one axis -- of the velocity or of the position, as a density -- at the last
 // time and, when asked, at another listed time. Each reads actual samples only. The samples outside
 // the method's validated regime (or its approximation ledger) lie on a light grey band: a reference
-// only. A standard error is read in the cursor's readout, never drawn.
+// only. An error (see `lineReading`) is read in the cursor's readout, never drawn.
 import type {DurationUnit,MotionAxis} from './types.js';
 import type {Distributions,MotionResult} from './solver-types.js';
 import {MOTION_AXES} from './motion.js';
@@ -46,7 +46,7 @@ function ticksWithin(low:number,high:number,intervals:number):number[]{
 }
 const digits=(n:number)=>formatNumber(n,{digits:4});
 
-/** A line of a panel: its name, its values (base units), its ink and width; with its standard error
+/** A line of a panel: its name, its values (base units), its ink and width; with its error
  * per sample (`error`, base units; null where it has none), read in the cursor's readout as value ± error. */
 export interface Line {name:string;values:readonly (number|null)[];ink:string;width?:number;error?:readonly (number|null)[]}
 /** A line's runs of samples it has a value at, as [first, last] sample indices: drawn apart, a sample it has none at
@@ -73,7 +73,7 @@ export function motionSeries(motion:MotionResult):[Series,Series]{
       lines:MOTION_AXES.map((axis,k)=>({name:`n̄${along(axis)}`,values:motion.meanOccupation[k]!,ink:AXIS_INKS[axis]})),unit:{name:'',factor:1}}];
 }
 /** The two panels of a motion result's velocity chart: the held atoms' mean velocity ⟨v⟩ on each axis above their push
- * -- the mean acceleration d⟨v⟩/dt, the light's net force over the mass -- on each axis, each with its standard error
+ * -- the mean acceleration d⟨v⟩/dt, the light's net force over the mass -- on each axis, each with its total error
  * per sample (the engine's, read as value ± error); each in the unit that fits its largest size. */
 export function velocitySeries(motion:MotionResult):[Series,Series]{
   // All zero (no push): the base unit.
@@ -178,9 +178,10 @@ function bindCursor(host:HTMLElement,svg:SVGSVGElement,count:number,at:(i:number
 }
 const mark=(name:string,attrs:Record<string,string>)=>{const node=document.createElementNS(SVG,name);for(const [key,value] of Object.entries(attrs))node.setAttribute(key,value);return node;};
 
-/** A readout row's value: the line's value at the sample, with its standard error when it has one
- * (T ± 误差), in the panel's unit; a line of errors with none at the sample says so (a T carried over a
- * sample with fewer than two atoms held). */
+/** A readout row's value: the line's value at the sample, with its error when it has one (T ± 误差: the
+ * total T's, the mean velocity's and the push's total error, a lab axis's T its statistical interval), in the
+ * panel's unit; a line of errors with none at the sample says so (no look at t = 0, too few atoms held, or
+ * unread -- never zero). */
 export function lineReading(l:Line,i:number,unit:Unit):string{
   const v=l.values[i];if(v==null)return '无读数';
   const value=formatNumber(v*unit.factor,{digits:4}),error=l.error?.[i],name=unit.name?` ${unit.name}`:'';

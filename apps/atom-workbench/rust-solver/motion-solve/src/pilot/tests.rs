@@ -1,0 +1,276 @@
+use motion_core::larger;
+use super::*;
+use crate::looks::{need_on, own_interval};
+use motion_stats::Estimate;
+use crate::testkit::{outcome, reading, tally, trajectory};
+use motion_atom::Trap;
+use motion_step::Fate;
+
+fn schedule() -> Schedule {
+    let trap = Trap { centre: [0.0; 3], hessian: [[0.0; 3]; 3], frequencies: [1.0, 1.0, 1.0] };
+    Schedule::new(&[0.0, 0.5, 1.0], &trap, 1e-3)
+}
+
+/// Four groups of two trajectories, held and read at the outputs t = 0.5 and 1 with row 0
+/// at `row0` and κ by the group.
+fn runs(row0: f64, end: f64) -> Vec<(Trajectory, Outcome)> {
+    (0..8u64)
+        .map(|n| {
+            let mut rows = vec![0.0; 32];
+            rows[0] = row0;
+            rows[1] = 1.0 - row0;
+            let kappa = [0.1 * (n / 2) as f64, 0.2, 0.3];
+            let readings = [0.5, 1.0].iter().map(|&t| reading(t, rows.clone(), kappa)).collect();
+            (trajectory(4 * n, end), outcome(Fate::Held, readings, 10.0, 0, 0.0))
+        })
+        .collect()
+}
+
+/// The pair's read at each output (FINAL §2.6; the old engine's `between` at one time): equal levels read zero, every
+/// look within; a shift δ in row 0 at every time and in every group reads (δ/3)²/ε² over STEP_SHARE² at each output
+/// with no spread, within or clearly beyond by its size; the ledger's c is the output's own far end, and an output the
+/// pair has no look at has none.
+#[test]
+fn pair_reads_the_square_of_the_level_error_at_each_output() {
+    let s = schedule();
+    let candidates = [0.5, 1.0];
+    let level = |row0: f64| tally(runs(row0, s.end), &candidates);
+    let same = pair(1e-3, &s, &level(0.5), &level(0.5), None);
+    assert!(!same.reads.is_empty());
+    for (l, r) in same.looks.iter().zip(&same.reads) {
+        assert!(l.at == 0.5 || l.at == 1.0);
+        assert!(r.x == 0.0 && r.se == 0.0, "{:?} {r:?}", l.quantity);
+    }
+    assert_eq!(same.verdict(), Verdict::Within);
+    for (delta, verdict) in [(0.03, Verdict::Within), (0.3, Verdict::Beyond)] {
+        let read = pair(1e-3, &s, &level(0.5 + delta), &level(0.5), None);
+        let expected = (delta / 3.0 / POPULATION_TARGET).powi(2) / (STEP_SHARE * STEP_SHARE);
+        for t in candidates {
+            let i = read.looks.iter().position(|l| l.quantity == Quantity::Row(0) && l.at == t).unwrap();
+            assert!((read.reads[i].x - expected).abs() < 1e-9 * expected, "{} vs {expected}", read.reads[i].x);
+            assert!((read.share_at(t, Quantity::Row(0)).unwrap() * POPULATION_TARGET - delta / 3.0).abs() < 1e-9);
+        }
+        assert_eq!(read.verdict(), verdict);
+        assert_eq!(read.share_at(0.2, Quantity::Row(0)), None, "no output there: no look");
+    }
+}
+
+/// Only two output times (B5): the one after t = 0 reads its own step error, not zero.
+#[test]
+fn two_output_times_read_the_step_error() {
+    let trap = Trap { centre: [0.0; 3], hessian: [[0.0; 3]; 3], frequencies: [1.0, 1.0, 1.0] };
+    let s = Schedule::new(&[0.0, 1.0], &trap, 1e-3);
+    let level = |row0: f64| tally(runs(row0, s.end).into_iter().map(|(t, mut o)| { o.readings.retain(|r| r.t == 1.0); (t, o) }).collect(), &[1.0]);
+    let read = pair(1e-3, &s, &level(0.6), &level(0.5), None);
+    let c = read.share_at(1.0, Quantity::Row(0)).expect("the last output is read");
+    assert!((c * POPULATION_TARGET - 0.1 / 3.0).abs() < 1e-9, "{c}");
+}
+
+/// A read of no number (a value the pair cannot read) has no far end and books no c: never zero.
+#[test]
+fn an_unread_look_books_no_number() {
+    let read = PairRead {
+        looks: vec![PairLook { at: 1.0, quantity: Quantity::Loss }],
+        reads: vec![Read { x: f64::NAN, se: f64::NAN, nu: 10.0 }],
+        upper: vec![None],
+        ..PairRead::default()
+    };
+    assert!(read.far(0).is_nan() && read.step_share(0).is_nan());
+    assert!(read.share_at(1.0, Quantity::Loss).unwrap().is_nan());
+    let ahead = decide::ahead(&read, &[None]);
+    assert!(ahead.now[0].is_nan() && ahead.double[0].is_nan() && ahead.finer[0].is_nan());
+}
+
+/// The verdict (the old engine's `screen` and `within`): within by every estimate, however wide its spread; beyond by
+/// one near end above its bound at the family's tail; else unclear; nothing read is unclear.
+#[test]
+fn the_step_verdict_is_within_by_the_estimates_and_beyond_by_the_family() {
+    let r = |x: f64, se: f64| Read { x, se, nu: 10.0 };
+    assert_eq!(step_verdict(&[r(0.9, 5.0), r(0.1, 0.1)]), Verdict::Within);
+    assert_eq!(step_verdict(&[r(1.2, 5.0), r(0.1, 0.1)]), Verdict::Unclear);
+    assert_eq!(step_verdict(&[r(30.0, 1.0), r(0.1, 0.1)]), Verdict::Beyond);
+    assert_eq!(step_verdict(&[]), Verdict::Unclear);
+}
+
+/// The first rung (AUDIT2_FINAL D8): predicted where the scout reads clearly, the ladder's first where it does not.
+#[test]
+fn the_first_rung_is_predicted_only_from_a_clear_read() {
+    let ladder = Ladder { length: 8.0, rungs: vec![1.0, 0.5, 0.25, 0.125], stable: vec![true; 4], first: 0 };
+    let r = |x: f64, se: f64| Read { x, se, nu: 10.0 };
+    assert_eq!(first_rung(&ladder, 1.0, &[r(16.0, 0.1)]), 1, "beyond: τ* = 0.5");
+    assert_eq!(first_rung(&ladder, 1.0, &[r(0.5, 0.1)]), 0, "within: the first");
+    assert_eq!(first_rung(&ladder, 1.0, &[r(256.0, 1000.0)]), 0, "unclear: the first, not the prediction 0.25");
+}
+
+#[test]
+fn predicted_step_scales_as_the_inverse_fourth_root() {
+    let r = Read { x: 16.0, se: 0.0, nu: 10.0 };
+    assert!((predicted(1.0, &[r]) - 0.5).abs() < 1e-15);
+    assert_eq!(predicted(1.0, &[Read { x: -1.0, se: 0.0, nu: 10.0 }]), f64::INFINITY);
+}
+
+#[test]
+fn unseen_count_is_the_least_n_within_the_target() {
+    let n = unseen_count();
+    assert!(unseen(0, n as u64, CONFIDENCE) <= POPULATION_TARGET);
+    assert!(unseen(0, n as u64 - 1, CONFIDENCE) > POPULATION_TARGET);
+}
+
+/// The decision (`decide`, spec 4.3 (a)): a read's own variance, Var(x) = 4μv/g + 2v²/(g(g − 1)) for the mean of the g
+/// group means' products two by two, against a Monte Carlo of synthetic group means; and v back from se.
+#[test]
+fn the_read_variance_is_the_u_statistic_one() {
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut uniform = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        ((state >> 11) as f64 + 0.5) / (1u64 << 53) as f64
+    };
+    let mut normal = move || (-2.0 * uniform().ln()).sqrt() * (2.0 * std::f64::consts::PI * uniform()).cos();
+    for (g, m, v) in [(11usize, 0.0_f64, 1.0_f64), (11, 0.6, 1.0), (22, 2.0, 0.5), (4, 1.0, 1.0)] {
+        let reps = 200_000;
+        let (mut s1, mut s2) = (0.0, 0.0);
+        for _ in 0..reps {
+            let (mut sum, mut squares) = (0.0, 0.0);
+            for _ in 0..g {
+                let y = m + v.sqrt() * normal();
+                sum += y;
+                squares += y * y;
+            }
+            let x = (sum * sum - squares) / (g * (g - 1)) as f64;
+            s1 += x;
+            s2 += x * x;
+        }
+        let mean = s1 / reps as f64;
+        let var = s2 / reps as f64 - mean * mean;
+        let gf = g as f64;
+        let said = decide::spread(m * m, v, gf).powi(2);
+        assert!((mean - m * m).abs() < 5.0 * (said / reps as f64).sqrt() + 1e-12, "unbiased: {mean} against {}", m * m);
+        assert!((var / said - 1.0).abs() < 0.03, "g {g} m {m} v {v}: Monte Carlo {var}, the formula {said}");
+        let back = decide::noise(m * m, said.sqrt(), gf);
+        assert!((back / v - 1.0).abs() < 1e-9, "v back {back} against {v}");
+    }
+}
+
+/// The decision (spec 4.3 (b)): the prices on three made-up reads pick each way -- standable and cheapest: stand; a far end
+/// near the pole on noise: double; a signal far above the room: the next level. w = [1, 0.56, 1.8] as PGC3D's.
+#[test]
+fn the_prices_pick_stand_double_and_finer() {
+    // The product's count made up: the least start·2^k with F/5 + s²·n/N ≤ 1, s² = 1/2 on the n pairs read.
+    let count = |far: &[f64], start: usize| -> Option<usize> {
+        let f = far.iter().copied().fold(0.0_f64, larger);
+        let mut n = start;
+        while n <= 16384 {
+            if f / 5.0 + 0.5 * 88.0 / n as f64 <= 1.0 {
+                return Some(n);
+            }
+            n *= 2;
+        }
+        None
+    };
+    let stand = |far: &[f64], start: usize| count(far, start).map(|c| c as f64);
+    let level = |x: f64, se: f64| PairRead {
+        looks: vec![PairLook { at: 1.0, quantity: Quantity::Loss }],
+        reads: vec![Read { x, se, nu: 10.0 }],
+        upper: vec![None],
+        ..PairRead::default()
+    };
+    let way = |x: f64, se: f64| {
+        let read = level(x, se);
+        let ahead = decide::ahead(&read, &[None]);
+        decide::price(&ahead, 88, [1.0, 0.56, 1.8], f64::INFINITY, true, true, &count, &stand)
+    };
+    let s = way(0.2, 0.1);
+    assert_eq!(s.way, Some(decide::Way::Stand), "{:?}", s.prices);
+    let d = way(1.0, 1.5);
+    assert_eq!(d.way, Some(decide::Way::Double), "{:?} {:?}", d.prices, d.counts);
+    assert!(d.prices[0].is_finite() && d.prices[0] > d.prices[1], "standable, but at the pole: {:?}", d.prices);
+    let f = way(30.0, 2.0);
+    assert_eq!(f.way, Some(decide::Way::Finer), "{:?} {:?}", f.prices, f.counts);
+    assert!(f.prices[0].is_infinite() && f.prices[1].is_infinite(), "no room here, nor on more pairs: {:?}", f.prices);
+    // Nothing priced, the read held by noise (S2 5 ms rung 2's loss: the level above reads no signal): doubling lowers
+    // the far end, the next level does not -- double.
+    let read = level(7.418, 5.36);
+    let above = Read { x: -0.442, se: 1.884, nu: 10.0 };
+    let ahead = decide::ahead(&read, &[Some(above)]);
+    let p = decide::price(&ahead, 88, [1.0, 0.56, 1.8], f64::INFINITY, true, true, &count, &stand);
+    assert!(p.prices.iter().all(|x| x.is_infinite()), "{:?}", p.prices);
+    assert!(ahead.double[0] < ahead.finer[0], "{:?}", ahead);
+    assert_eq!(p.way, Some(decide::Way::Double));
+    // Nothing priced and no way below: more pairs where room is left; else the end.
+    let read = level(1e4, 1.0);
+    let ahead = decide::ahead(&read, &[None]);
+    assert_eq!(decide::price(&ahead, 88, [1.0, 0.56, 1.8], f64::INFINITY, true, false, &count, &stand).way, Some(decide::Way::Double));
+    assert_eq!(decide::price(&ahead, 88, [1.0, 0.56, 1.8], f64::INFINITY, false, false, &count, &stand).way, None);
+    // The level above, in the signal: μ̂ follows it, so a noisy high read is priced on the signal.
+    let up = Read { x: 16.0, se: 0.5, nu: 10.0 };
+    assert!((decide::signal(&Read { x: 3.0, se: 2.0, nu: 10.0 }, Some(&up)) - 1.0).abs() < 0.01);
+}
+
+/// The decision (spec 4.3 (c)): a look with model room (A < ε) and none left with the step (A² + c² ≥ ε²) makes the level
+/// not standable -- the count none --, not dropped from the count as `need_on` drops it; a look with A ≥ ε is not
+/// chased at any τ and leaves the count alone.
+#[test]
+fn no_room_is_not_standable() {
+    use motion_stats::{Account, Look};
+    let look = |model: f64, step: f64| Look {
+        output: 1,
+        quantity: Quantity::Loss,
+        account: Account { model, step, statistics: 0.02, target: 1.0 },
+        read: Read { x: model.hypot(step), se: 0.01, nu: 10.0 },
+    };
+    assert!(need_on(88, own_interval(&Estimate { value: 0.0, se: Some(0.01), groups: 11 }), 1.0 - 0.25 - 0.81).is_none(), "need_on drops it");
+    assert_eq!(crate::product::stop_count(&[look(0.5, 0.9), look(0.1, 0.1)], 88, 88), None, "no room: not standable");
+    assert_eq!(crate::product::stop_count(&[look(0.5, 0.5), look(0.1, 0.1)], 88, 88), Some(88));
+    assert_eq!(crate::product::stop_count(&[look(1.2, 0.5), look(0.1, 0.1)], 88, 88), Some(88), "A ≥ ε: not chased");
+}
+
+/// The decision (§11): standing's count in expectation over the reads' own distribution. A total T whose target
+/// follows its estimate: far from the pole (c well under the floor T_sc) the expectation stays near the count on the
+/// read; near it (c/ε = 0.95, c above T_sc) it is well above that count -- the target falls with T̂ on part of the
+/// draws -- and above the far look's own ratio, and bounded by the cap; a look with no room on the read is not
+/// standable. (The stop takes S itself within the room, FINAL §2.8: the count on the read near the pole is already
+/// the larger, so the expectation's excess over it is the smaller share of it.)
+#[test]
+fn standing_counts_in_expectation() {
+    use crate::product::{expected_count, stop_count, Aim, Drift};
+    use motion_stats::{Account, Look};
+    let (t, t_sc, se) = (100.0, 10.86, 5.0);
+    let eps = crate::looks::temperature_target(t, t_sc);
+    let look = |step: f64| Look {
+        output: 1,
+        quantity: Quantity::Temperature,
+        account: Account { model: 0.0, step, statistics: 2.2 * se, target: eps },
+        read: Read { x: step, se, nu: 10.0 },
+    };
+    let drift = [Drift { value: t, aim: Aim::Temperature(t_sc), held: 1.0 }];
+    let far = look(0.3 * eps);
+    let (e, p) = expected_count(&[far], &drift, 88, 88).expect("standable");
+    assert_eq!(Some(p), stop_count(&[far], 88, 88));
+    assert!(e >= 0.8 * p as f64 && e <= 2.0 * p as f64, "far from the pole: {e} against {p}");
+    let far_ratio = e / p as f64;
+    let near = look(0.95 * eps);
+    let (e, p) = expected_count(&[near], &drift, 88, 88).expect("standable on the read");
+    assert!(e > 1.5 * p as f64 && e / p as f64 > far_ratio + 0.5 && e <= motion_core::units::MOST_TRAJECTORIES as f64, "near the pole: {e} against {p}, far ratio {far_ratio}");
+    assert!(expected_count(&[look(1.01 * eps)], &drift, 88, 88).is_none(), "no room on the read");
+}
+
+/// The decision (§12): with the level above's read, the part of the group means' variance that moves as τ^{2p} is
+/// split off: made-up reads from v = v₀ + v₁ at τ and v₀ + 2^{2p}v₁ at 2τ give the next level's far end on
+/// v₀ + v₁/2^{2p}; without the level above, all of v stays.
+#[test]
+fn the_split_moves_with_tau() {
+    let (g, mu, v0, v1) = (11.0, 0.5, 1.0, 3.0);
+    let carry = 2_f64.powi(2 * motion_core::units::ORDER);
+    let own = Read { x: mu, se: decide::spread(mu, v0 + v1, g), nu: g - 1.0 };
+    let up = Read { x: mu * carry, se: decide::spread(mu * carry, v0 + carry * v1, g), nu: g - 1.0 };
+    let tail = quantile(g - 1.0, 1);
+    let want = |v: f64| mu / carry + tail * decide::spread(mu / carry, v, g);
+    let split = decide::far_after(&own, Some(&up), g, 1.0 / carry);
+    assert!((split / want(v0 + v1 / carry) - 1.0).abs() < 1e-9, "split: {split} against {}", want(v0 + v1 / carry));
+    let whole = decide::far_after(&own, None, g, 1.0 / carry);
+    assert!((whole / want(v0 + v1) - 1.0).abs() < 1e-9, "no level above: {whole}");
+    let doubled = decide::far_after(&own, Some(&up), 2.0 * g, 1.0);
+    assert!((doubled / (mu + quantile(2.0 * g - 1.0, 1) * decide::spread(mu, v0 + v1, 2.0 * g)) - 1.0).abs() < 1e-9, "doubling keeps v");
+}

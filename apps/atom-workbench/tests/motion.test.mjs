@@ -17,7 +17,7 @@ import {meanInputsKey,trajectoryInputsKey} from '../dist/js/atom-workbench/src/d
 import {plannedSolve} from '../dist/js/atom-workbench/src/solve-plan.js';
 import {DynamicsClient,normalizeDynamicsResult} from '../dist/js/atom-workbench/src/solver-client.js';
 import {solverText} from '../dist/js/atom-workbench/src/solver-words.js';
-import {approximationTotal,exceedsNote,ledgerRows,outsideRuns,partialSentence,resultTolerance,sampleBeyond,withinSentence} from '../dist/js/atom-workbench/src/accuracy.js';
+import {approximationTotal,exceedsNote,ledgerRows,outsideRuns,partialSentence,resultTolerance,sampleBeyond,sampleErrors,sampleUnread,unreadSentence} from '../dist/js/atom-workbench/src/accuracy.js';
 import {definitionNotes,modelNotes} from '../dist/js/atom-workbench/src/model-notes.js';
 import {POPULATION_TOLERANCE} from '../dist/js/atom-workbench/src/types.js';
 import {SEMICLASSICAL_POPULATION_TARGET} from '../dist/js/atom-workbench/src/solver-types.js';
@@ -27,7 +27,7 @@ import {prepareNativeSolve} from '../scripts/native-protocol.mjs';
 import {populationChart,populationColor} from '../dist/js/atom-workbench/src/population-chart.js';
 import {LOSS_CURVE,recommendedCurves,withPopulationGroups} from '../dist/js/atom-workbench/src/population-selection.js';
 import {TEMPERATURE_WINDOW,TOTAL_INK,TOTAL_WIDTH,lineReading,motionSeries,seriesChart,velocitySeries} from '../dist/js/atom-workbench/src/motion-chart.js';
-import {MOTION_DIAGNOSTICS,motionBlock,motionResult} from './native-result.mjs';
+import {MOTION_DIAGNOSTICS,motionBlock,motionResult,v4Result} from './native-result.mjs';
 import {spherical} from './directions.mjs';
 import {existsSync,readFileSync} from 'node:fs';
 import {chinese,english,filled,rustLiterals,rustModules} from './rust-sentences.mjs';
@@ -235,14 +235,14 @@ test('the native payload carries the motion block with its trap beam, and the de
 
 test('the client sends the motion and its device with a trajectory alone; neither with a mean (the atom at rest) or without motion',async t=>{
   const calls=[],client=new DynamicsClient({fetch:async(url,init)=>new Promise(resolve=>calls.push({resolve,body:JSON.parse(init.body)})),debounceMs:0,clientId:'motion'});t.after(()=>client.dispose());
-  const scene=pgc();scene.dynamics.samples=3;scene.dynamics.motion.device='cpu';
+  // The request of the real v4 sample (native-result.mjs `V4_SAMPLES.tilt0`): 11 samples over 1 ms.
+  const scene=pgc();Object.assign(scene.dynamics,{samples:11,durationUs:1000});scene.dynamics.motion.device='cpu';
   const pending=client.solve(scene,scene.dynamics,{includeMean:false});
   for(let i=0;i<100&&!calls.length;i++)await pause(2);
   const call=calls[0];assert.deepEqual([call.body.options.motion,call.body.options.device,call.body.options.includeMean],[{axis:'3d',temperatureUK:EXAMPLE_TEMPERATURE_UK},'cpu',false]);
-  const states=buildFullMasterModel(scene,scene.dynamics).states,timesUs=[0,scene.dynamics.durationUs/2,scene.dynamics.durationUs];
-  const data=motionResult({states,initialIndex:states.findIndex(s=>s.id===scene.dynamics.initialStateId),timesUs});
+  const data=v4Result('tilt0',buildFullMasterModel(scene,scene.dynamics).states);
   call.resolve(new Response(JSON.stringify({...data,request:call.body.request,service:{protocol:HTTP_PROTOCOL,nativeProtocol:NATIVE_PROTOCOL,capabilities:[FULL_MODEL_SCHEMA]}}),{status:200,headers:{'Content-Type':'application/json'}}));
-  const result=await pending;assert.deepEqual([result.motion.temperatureTotalUK,result.motion.device],[[31,31,31],'cpu']);
+  const result=await pending;assert.deepEqual([result.motion.temperatureTotalUK,result.motion.device],[data.motion.temperatureTotalUK,'cpu']);
   // The levels' p̄(T) with motion on: the internal state's mean, no motion asked for.
   const mean=client.solve(scene,scene.dynamics,{meanOnly:true}).catch(e=>e);for(let i=0;i<100&&calls.length<2;i++)await pause(2);
   assert.deepEqual([calls[1].body.options.meanOnly,calls[1].body.options.motion,calls[1].body.options.device],[true,undefined,undefined]);client.cancel();await mean;
@@ -250,13 +250,15 @@ test('the client sends the motion and its device with a trajectory alone; neithe
   assert.deepEqual([calls[2].body.options.motion,calls[2].body.options.device],[undefined,undefined]);client.cancel();await plain;
 });
 
-/** The 3D example's motion result on three samples (0, 5 and 10 ms), changed by `change`, read as the client reads it. */
+/** The 3D example's motion result on three samples (0, 5 and 10 ms), changed by `change`, read as the client reads it: a
+ * made-up block of round numbers (native-result.mjs `motionBlock`) for the charts' drawing; the reader's own tests take
+ * v4's output (`readSample`). */
 function readMotion(change=()=>{}){
   const scene=pgc();scene.dynamics.samples=3;const states=buildFullMasterModel(scene,scene.dynamics).states;
   const data=motionResult({states,initialIndex:states.findIndex(s=>s.id===scene.dynamics.initialStateId),timesUs:[0,5000,10000]});change(data);
   return normalizeDynamicsResult(data,scene,undefined,undefined,request(scene));
 }
-test('the ledger\'s table lists its items, the largest first, at the largest one\'s precision, and those that read zero there together',()=>{
+test('the ledger\'s table lists its items in the engine\'s order, at the largest one\'s precision, and those that read zero there together',()=>{
   const item=estimate=>({label:`${estimate}`,estimate}),rows=estimates=>{const {places,listed,rest}=ledgerRows(estimates.map(item));return [places,listed.map(i=>i.estimate),rest.map(i=>i.estimate)];};
   // 0.59 % is written to its second digit, the second decimal: 0.005 % and above reads above zero there.
   assert.deepEqual(rows([5.9e-3,2e-4,5.1e-5,4.9e-5,1.3e-17,0]),[2,[5.9e-3,2e-4,5.1e-5],[4.9e-5,1.3e-17,0]]);
@@ -268,29 +270,55 @@ test('the ledger\'s table lists its items, the largest first, at the largest one
   assert.deepEqual(rows([9.96e-4,6e-6]),[2,[9.96e-4],[6e-6]]);
   // Nothing above zero: nothing listed; no item: nothing at all; an item below every decimal the language writes is not listed.
   assert.deepEqual(rows([0,0]),[1,[],[0,0]]);assert.deepEqual(rows([]),[1,[],[]]);assert.deepEqual(rows([1e-200]),[100,[],[1e-200]]);
+  // In the engine's order (the model, the time step, the statistics): the largest anywhere sets the place, the order stays.
+  assert.deepEqual(rows([2e-4,0,5.9e-3]),[2,[2e-4,5.9e-3],[0]]);
   // The fixture's ledger: both items read above zero at 0.12 %'s place.
   assert.equal(ledgerRows(MOTION_DIAGNOSTICS.approximations.items).rest.length,0);
 });
-test('a motion result is read strictly: the 3D block with the total temperature, the device, a fallback\'s note and the approximation ledger',()=>{
-  const result=readMotion(),m=result.motion,block=motionBlock(3);
-  assert.deepEqual([m.temperatureUK,m.temperatureErrorUK],[[block.temperatureUK.x,block.temperatureUK.y,block.temperatureUK.z],[[1.5,1.5,1.5],[1.5,1.5,1.5],[1.5,1.5,1.5]]]);
-  assert.deepEqual([m.temperatureTotalUK,m.temperatureTotalErrorUK,m.trapFrequencyKHz,m.classical],[[31,31,31],[.9,.9,.9],[100.5,100.5,19.3],[true,true,false]]);
-  // The held atoms' mean velocity and push per axis, each with its standard error and its target.
-  assert.deepEqual([m.meanVelocityMps,m.meanVelocityErrorMps[2],m.meanVelocityTargetMps[0]],[[block.meanVelocityMps.x,block.meanVelocityMps.y,block.meanVelocityMps.z],[.0004,.0004,.0004],[.032,.032,.032]]);
-  // The push and its target have none at t = 0 (no window there).
-  assert.deepEqual([m.pushMps2,m.pushErrorMps2[2],m.pushTargetMps2[1]],[[[null,0,0],[null,0,0],[null,30,30]],[null,2,2],[null,6.4,6.4]]);
-  // The details' 近似误差 line: the four totals against their targets; the velocity's and the push's {0, 0} are no account.
-  assert.equal(approximationTotal(m.approximations),'布居 0.21%（目标 5%），温度 0.3%（目标 10%），平均速度 0.0011 m/s（目标 0.032 m/s），推力 0.4 m/s²（目标 6.4 m/s²）；未超出');
-  const unbooked=readMotion(d=>{d.diagnostics.approximations.totals.velocity={error:0,target:0};d.diagnostics.approximations.totals.push={error:0,target:0};}).motion;
-  assert.equal(approximationTotal(unbooked.approximations),'布居 0.21%（目标 5%），温度 0.3%（目标 10%），平均速度无账，推力无账；未超出');
-  assert.deepEqual([m.device,m.deviceNote,m.approximations],[MOTION_DIAGNOSTICS.device,MOTION_DIAGNOSTICS.deviceNote,MOTION_DIAGNOSTICS.approximations]);
-  assert.equal(result.populationAccuracy.requestedTolerance,.05);assert.equal(result.mean.status,'not-requested');
-  const few=readMotion(d=>{d.motion.temperatureErrorUK.x[1]=null;d.motion.temperatureTotalErrorUK[1]=null;}).motion;
-  assert.deepEqual([few.temperatureErrorUK[0],few.temperatureTotalErrorUK],[[1.5,null,1.5],[.9,null,.9]],'a sample with fewer than two atoms held has no T of its own and no error');
-  const flagged=readMotion(d=>{d.diagnostics.approximations.flagged='t ≥ 8 ms 的输出超出近似误差预算';delete d.diagnostics.deviceNote;}).motion;
-  assert.equal(flagged.approximations.flagged,'t ≥ 8 ms 的输出超出近似误差预算');assert.equal(Object.hasOwn(flagged,'deviceNote'),false);
-  const noted=readMotion(d=>{d.diagnostics.approximations.note='初始热分布中 84% 原子不计入';}).motion;
-  assert.equal(noted.approximations.note,'初始热分布中 84% 原子不计入');assert.equal(Object.hasOwn(noted.approximations,'flagged'),false,'the setup\'s note is no flag');
+/** A real v4 result (native-result.mjs `V4_SAMPLES`) for the 3D example's states, changed by `change`, read as the client reads it. */
+function readSample(name='tilt0',change=()=>{}){
+  const scene=pgc(),states=buildFullMasterModel(scene,scene.dynamics).states,data=v4Result(name,states);change(data);
+  return normalizeDynamicsResult(data,scene,undefined,undefined,request(scene));
+}
+test('a motion result is read strictly: v4\'s own output -- the 3D block with its error bars, the device, a fallback\'s note, the ledger with its flag and hints',()=>{
+  const scene=pgc(),states=buildFullMasterModel(scene,scene.dynamics).states,raw=v4Result('tilt0',states),b=raw.motion,axes=v=>[v.x,v.y,v.z];
+  const result=readSample(),m=result.motion;
+  assert.deepEqual([m.temperatureUK,m.temperatureErrorUK,m.temperatureTotalUK,m.temperatureTotalErrorUK],[axes(b.temperatureUK),axes(b.temperatureErrorUK),b.temperatureTotalUK,b.temperatureTotalErrorUK]);
+  // The total T, the mean velocity and the push carry their total error, none at t = 0 (no look there) -- never a zero.
+  for(const errors of [m.temperatureTotalErrorUK,...m.meanVelocityErrorMps,...m.pushErrorMps2])assert.ok(errors[0]===null&&errors.slice(1).every(e=>e>0),`${errors}`);
+  assert.deepEqual([m.meanVelocityMps,m.meanVelocityErrorMps,m.meanVelocityTargetMps],[axes(b.meanVelocityMps),axes(b.meanVelocityErrorMps),axes(b.meanVelocityTargetMps)]);
+  assert.deepEqual([m.pushMps2,m.pushErrorMps2,m.pushTargetMps2],[axes(b.pushMps2),axes(b.pushErrorMps2),axes(b.pushTargetMps2)]);
+  assert.deepEqual([m.meanOccupation,m.trapFrequencyKHz,m.lossProbability,m.classical,m.trajectories,m.timeStepUs],[axes(b.meanOccupation),axes(b.trapFrequencyKHz),b.lossProbability,b.classical,b.trajectories,b.timeStepUs]);
+  // The ledger in the engine's order -- the model, the time step, the statistics --, within its targets: no flag, no hints.
+  assert.deepEqual(m.approximations.items,raw.diagnostics.approximations.items);assert.deepEqual(m.approximations.totals,raw.diagnostics.approximations.totals);
+  assert.deepEqual(m.approximations.items.map(i=>i.label),['模型误差（布居实测，含严格界）','时间步长误差','统计误差']);
+  assert.equal(m.approximations.note,raw.diagnostics.approximations.note);
+  assert.equal(Object.hasOwn(m.approximations,'flagged')||Object.hasOwn(m.approximations,'hints'),false);
+  assert.match(approximationTotal(m.approximations),/^布居 3\.9%（目标 5%），温度 4\.5%（目标 17%），平均速度 [^，]+ m\/s（目标 [^）]+ m\/s），推力 [^，]+ m\/s²（目标 [^）]+ m\/s²）；未超出$/);
+  // A kind with no total (null: no output of it has a number) is said to have none, never written as a zero.
+  const unbooked=readSample('tilt0',d=>{Object.assign(d.diagnostics.approximations.totals,{temperature:null,velocity:null,push:null});}).motion;
+  assert.deepEqual([unbooked.approximations.totals.temperature,unbooked.approximations.totals.velocity,unbooked.approximations.totals.push],[null,null,null]);
+  assert.match(approximationTotal(unbooked.approximations),/^布居 3\.9%（目标 5%），温度无账，平均速度无账，推力无账；未超出$/);
+  assert.deepEqual([m.device,m.deviceNote],['cpu',MOTION_DIAGNOSTICS.deviceNote]);
+  assert.deepEqual([result.populationAccuracy.status,result.populationAccuracy.requestedTolerance,result.mean.status],['estimated-converged',.05,'not-requested']);
+  // S3: the 8-state model does not hold. Every sample after t = 0 beyond its target (the loss), the ledger's flag on
+  // it; no atom held at any of them, so the rows P are 0 there, read (T, the velocity and the push have no estimate);
+  // the hints apart from the flag (the model not holding among them); the totals' line says both apart.
+  const s3=readSample('s3'),a=s3.motion.approximations;
+  assert.deepEqual([s3.populationAccuracy.status,s3.populationAccuracy.beyond,s3.populationAccuracy.unread],['estimated-partial',Array.from({length:20},(_,k)=>k+1),undefined]);
+  assert.ok(s3.states.every(s=>s3.populations[s.id].slice(1).every(p=>p===0)),'no atom held: every P 0');
+  assert.match(a.flagged,/^输出 1–20：误差超出目标/);assert.equal(a.hints.length,4);assert.ok(a.hints.some(h=>/^8 态模型在这里不成立/.test(h)),`${a.hints}`);
+  assert.match(approximationTotal(a),/；超出目标（见下）$/);assert.match(approximationTotal({...m.approximations,hints:['提示']}),/；未超出（另有提示，见下）$/);
+  // An error bar the engine has none for is null, as read.
+  const few=readSample('tilt0',d=>{d.motion.temperatureErrorUK.x[1]=null;d.motion.temperatureTotalErrorUK[1]=null;}).motion;
+  assert.deepEqual([few.temperatureErrorUK[0][1],few.temperatureTotalErrorUK[1]],[null,null]);
+  // A held atoms' value with no estimate (fewer than two atoms held) is null, as read -- never zero, never the one before
+  // --; a sample with no atom held has no distribution.
+  const one=readSample('tilt0',d=>{for(const a of ['x','y','z']){d.motion.temperatureUK[a][2]=null;d.motion.meanVelocityMps[a][2]=null;d.motion.meanOccupation[a][2]=null;}d.motion.temperatureTotalUK[2]=null;
+    for(const k of ['momentum','position'])for(const a of ['x','y','z']){const x=d.motion[k][a];x.samples.pop();x.probabilities.pop();}}).motion;
+  assert.deepEqual([one.temperatureUK.map(v=>v[2]),one.meanVelocityMps.map(v=>v[2]),one.meanOccupation.map(v=>v[2]),one.temperatureTotalUK[2]],[[null,null,null],[null,null,null],[null,null,null],null]);
+  assert.ok(one.momentum[0].samples.at(-1)<10,`${one.momentum[0].samples}`);
+  const plain=readSample('tilt0',d=>{delete d.diagnostics.deviceNote;}).motion;assert.equal(Object.hasOwn(plain,'deviceNote'),false);
   for(const [label,change] of [
     ['no block',d=>{delete d.motion;}],['an axis',d=>{d.motion.axis='x';}],['no total temperature',d=>{delete d.motion.temperatureTotalUK;}],
     ['a total short of a sample',d=>{d.motion.temperatureTotalUK.pop();}],['a negative total error',d=>{d.motion.temperatureTotalErrorUK[1]=-.1;}],
@@ -298,49 +326,58 @@ test('a motion result is read strictly: the 3D block with the total temperature,
     ['a loss that decreases',d=>{d.motion.lossProbability[2]=0;}],['an unknown key',d=>{d.motion.axes=['x','y','z'];}],
     ['no push',d=>{delete d.motion.pushMps2;}],['no velocity error',d=>{delete d.motion.meanVelocityErrorMps;}],['a push error below zero',d=>{d.motion.pushErrorMps2.z[1]=-1;}],
     ['a velocity target of zero',d=>{d.motion.meanVelocityTargetMps.x[0]=0;}],['a push target of zero',d=>{d.motion.pushTargetMps2.z[1]=0;}],['a push target short of a sample',d=>{d.motion.pushTargetMps2.y.pop();}],
-    ['a push that is no number',d=>{d.motion.pushMps2.x[2]='0';}],['a mean velocity that is none',d=>{d.motion.meanVelocityMps.y[1]=null;}],
+    ['a push that is no number',d=>{d.motion.pushMps2.x[2]='0';}],['a mean velocity that is no number',d=>{d.motion.meanVelocityMps.y[1]='0';}],
+    ['a negative temperature',d=>{d.motion.temperatureUK.x[1]=-1;}],['a total that is a number',d=>{d.diagnostics.approximations.totals.push=0;}],
     ['no push total',d=>{delete d.diagnostics.approximations.totals.push;}],['no velocity total',d=>{delete d.diagnostics.approximations.totals.velocity;}],
     ['no device',d=>{delete d.diagnostics.device;}],['another device',d=>{d.diagnostics.device='tpu';}],['an empty note',d=>{d.diagnostics.deviceNote=' ';}],
-    ['no ledger',d=>{delete d.diagnostics.approximations;}],['a ledger key',d=>{d.diagnostics.approximations.total=1;}],['no totals',d=>{delete d.diagnostics.approximations.totals;}],['a negative total',d=>{d.diagnostics.approximations.totals.temperature.error=-1;}],['a negative estimate',d=>{d.diagnostics.approximations.items[0].estimate=-1;}],['items not from the largest down',d=>{d.diagnostics.approximations.items.reverse();}],
+    ['no ledger',d=>{delete d.diagnostics.approximations;}],['a ledger key',d=>{d.diagnostics.approximations.total=1;}],['no totals',d=>{delete d.diagnostics.approximations.totals;}],['a negative total',d=>{d.diagnostics.approximations.totals.temperature.error=-1;}],['a negative estimate',d=>{d.diagnostics.approximations.items[0].estimate=-1;}],
     ['an item without its action',d=>{delete d.diagnostics.approximations.items[1].action;}],['an empty flag',d=>{d.diagnostics.approximations.flagged='';}],['an empty ledger note',d=>{d.diagnostics.approximations.note='';}],
-  ])assert.throws(()=>readMotion(change),/运动结果/,label);
-  assert.throws(()=>readMotion(d=>{d.populationAccuracy.requestedTolerance=.01;}),/布居精度/);
-  // A block nobody asked for is refused.
-  const scene=pgc(),states=buildFullMasterModel(scene,scene.dynamics).states;
-  const unasked=motionResult({states,initialIndex:states.findIndex(s=>s.id===scene.dynamics.initialStateId),timesUs:[0,1,2]});unasked.populationAccuracy.requestedTolerance=.01;
+    ['no hints, listed',d=>{d.diagnostics.approximations.hints=[];}],['an empty hint',d=>{d.diagnostics.approximations.hints=[''];}],['hints as one sentence',d=>{d.diagnostics.approximations.hints='提示';}],
+  ])assert.throws(()=>readSample('tilt0',change),/运动结果/,label);
+  assert.throws(()=>readSample('tilt0',d=>{d.populationAccuracy.requestedTolerance=.01;}),/布居精度/);
+  // A block nobody asked for is refused (its accuracy made one at ε, so the block is what is refused).
+  const unasked=v4Result('tilt0',states);Object.assign(unasked.populationAccuracy,{requestedTolerance:.01,sampleErrors:unasked.timesUs.map(()=>0),estimatedMaximumError:0});
   assert.throws(()=>normalizeDynamicsResult(unasked,scene),/运动结果/);
 });
 
-test('a motion trajectory is tested against its own target, 5 %, and every sentence about its samples names that target',()=>{
-  // A result's sample errors with the engine's verdict the adapter writes for them (motion_adapter.rs): the samples the
-  // statistics' evidence puts beyond (`beyond`, every one above 5 % unless said), the state partial exactly where some are.
-  const errors=(values,beyond=values.flatMap((e,i)=>e>.05?[i]:[]))=>d=>{const a=d.populationAccuracy,worst=Math.max(...values),partial=beyond.length>0;
-    Object.assign(a,{sampleErrors:values,estimatedMaximumError:worst,status:partial?'estimated-partial':'estimated-converged'});if(partial)Object.assign(a,{beyond,reason:'test budget'});else{delete a.reason;delete a.beyond;}
-    // The ledger flags exactly what the state says (ledger.rs `Ledger::close`).
-    if(partial)d.diagnostics.approximations.flagged='1 ms：布居与丢失的误差超出目标（统计按全部输出一起的证据），估计最大 6.2%';else delete d.diagnostics.approximations.flagged;};
+test('a motion trajectory is tested against its own target, 5 %: above it marked, unread said so, both from the structured fields alone',()=>{
+  // A result's sample errors with the lists the adapter writes for them (motion_adapter.rs `result`): `beyond` every one
+  // above 5 %, `unread` every one null, the state partial exactly where either has any.
+  const errors=values=>d=>{const a=d.populationAccuracy,beyond=values.flatMap((e,i)=>e!==null&&e>.05?[i]:[]),unread=values.flatMap((e,i)=>e===null?[i]:[]),partial=beyond.length+unread.length>0;
+    Object.assign(a,{sampleErrors:values,estimatedMaximumError:Math.max(0,...values.filter(e=>e!==null)),status:partial?'estimated-partial':'estimated-converged'});
+    for(const [key,list] of [['beyond',beyond],['unread',unread]])if(list.length)a[key]=list;else delete a[key];
+    if(partial)a.reason='test reason';else delete a.reason;};
+  const base=[0,.03,.03,.03,.03,.03,.03,.03,.03,.03,.01],at=(...pairs)=>{const v=base.slice();for(let i=0;i<pairs.length;i+=2)v[pairs[i]]=pairs[i+1];return v;};
   const initial=pgc().dynamics.initialStateId,chart=r=>populationChart(r,[initial],{[initial]:'初态'},{showTotalExcited:false});
-  // 3 %: beyond the population core's ε, within the motion's own target -- nothing marked, nothing said.
-  const within=readMotion(errors([0,.03,.01])),tolerance=resultTolerance(within);
+  const said=r=>[partialSentence(r.timesUs,sampleErrors(r),sampleBeyond(r),'μs',resultTolerance(r),sampleUnread(r)),unreadSentence(r.timesUs,sampleUnread(r),'μs')];
+  // The real result: at most 4.96 %, within 5 % (the population core's ε is 1 %) -- nothing marked, nothing said.
+  const within=readSample(),tolerance=resultTolerance(within);
   assert.equal(tolerance,SEMICLASSICAL_POPULATION_TARGET);assert.notEqual(tolerance,POPULATION_TOLERANCE);
-  assert.deepEqual(outsideRuns(sampleBeyond(within)),[]);
-  assert.equal(partialSentence(within.timesUs,within.populationAccuracy.sampleErrors,sampleBeyond(within),'ms',tolerance),'');
-  assert.doesNotMatch(chart(within),/accuracy-band|超过/);
-  // 6.2 %: marked, and the words name the 5 % it was tested against, never ε.
-  const over=readMotion(errors([0,.062,.01])),limit=resultTolerance(over);
-  assert.equal(partialSentence(over.timesUs,over.populationAccuracy.sampleErrors,sampleBeyond(over),'ms',limit),'t ≤ 5 ms 估计误差最大 6.2%（超过 5%），其余时刻 ≤ 5%');
-  // 6.1 % judged within by the evidence: converged, read, not marked, and the estimate shown with why it stands.
-  const evident=readMotion(errors([0,.061,.01],[]));
-  assert.equal(evident.populationAccuracy.status,'estimated-converged');assert.deepEqual(outsideRuns(sampleBeyond(evident)),[]);
-  assert.equal(withinSentence(evident.populationAccuracy.sampleErrors,sampleBeyond(evident),limit),'估计误差最大 6.1%（高于 5%），按全部输出一起的统计证据在目标内');
-  assert.doesNotMatch(chart(evident),/accuracy-band|超过/);
-  // A verdict the numbers cannot carry is refused: a sample beyond whose estimate is within, or partial with none beyond.
-  assert.throws(()=>readMotion(errors([0,.03,.01],[1])),/布居精度/);
-  assert.throws(()=>readMotion(d=>{errors([0,.062,.01])(d);delete d.populationAccuracy.beyond;}),/布居精度/);
-  // ... and a state the ledger does not say: partial with no flag on what is shown, or converged with one.
-  assert.throws(()=>readMotion(d=>{errors([0,.062,.01])(d);delete d.diagnostics.approximations.flagged;}),/布居精度/);
-  assert.throws(()=>readMotion(d=>{errors([0,.03,.01])(d);d.diagnostics.approximations.flagged='1 ms：布居与丢失的误差超出目标';}),/布居精度/);
-  assert.equal(exceedsNote(.062,limit),'（估计误差 6.2%，超过 5%）');assert.equal(exceedsNote(null,limit),'（估计误差 未知，超过 5%）');
+  assert.ok(within.populationAccuracy.estimatedMaximumError>.049&&within.populationAccuracy.estimatedMaximumError<=.05);
+  assert.deepEqual([outsideRuns(sampleBeyond(within)),said(within)],[[],['','']]);assert.doesNotMatch(chart(within),/accuracy-band|超过/);
+  // 6.2 % at 300 μs: marked, and the words name the 5 % it was tested against, never ε.
+  const over=readSample('tilt0',errors(at(3,.062))),limit=resultTolerance(over);
+  assert.deepEqual(said(over),['t = 300 μs 估计误差最大 6.2%（超过 5%），其余时刻 ≤ 5%','']);
   assert.match(chart(over),/超过 5%/);assert.doesNotMatch(chart(over),/超过 1%/);
+  // Unread at 300 μs: partial, no number, said to be unread -- never within, never zero.
+  const unread=readSample('tilt0',errors(at(3,null)));
+  assert.deepEqual([unread.populationAccuracy.status,unread.populationAccuracy.unread,unread.populationAccuracy.beyond,unread.populationAccuracy.sampleErrors[3]],['estimated-partial',[3],undefined,null]);
+  assert.deepEqual(said(unread),['','t = 300 μs 布居误差读不出（不当作零）']);assert.doesNotMatch(chart(unread),/accuracy-band/);
+  // Both: the rest are the samples read.
+  assert.deepEqual(said(readSample('tilt0',errors(at(3,null,5,.062,6,.07)))),['t = 500 μs–600 μs 估计误差最大 7%（超过 5%），其余读出的时刻 ≤ 5%','t = 300 μs 布居误差读不出（不当作零）']);
+  // A state the numbers do not carry is refused: a number above 5 % not listed, one listed within, a null not listed,
+  // one listed with a number, partial with neither, converged with either, a largest number not the largest.
+  for(const [label,change] of [
+    ['above, not listed',d=>{errors(at(3,.062))(d);delete d.populationAccuracy.beyond;}],['listed, within',d=>{errors(at(3,.062))(d);d.populationAccuracy.sampleErrors[3]=.04;d.populationAccuracy.estimatedMaximumError=.04;}],
+    ['null, not listed',d=>{errors(at(3,null))(d);delete d.populationAccuracy.unread;}],['listed unread, a number',d=>{errors(at(3,null))(d);d.populationAccuracy.sampleErrors[3]=.01;}],
+    ['partial with neither',d=>{d.populationAccuracy.status='estimated-partial';d.populationAccuracy.reason='test reason';}],
+    ['converged, unread',d=>{errors(at(3,null))(d);d.populationAccuracy.status='estimated-converged';delete d.populationAccuracy.reason;}],
+    ['an empty list',d=>{d.populationAccuracy.beyond=[];}],['a largest number not the largest',d=>{errors(at(3,null))(d);d.populationAccuracy.estimatedMaximumError=.05;}],
+  ])assert.throws(()=>readSample('tilt0',change),/布居精度/,label);
+  // No marker text: the ledger's flag is a sentence to show, read apart from the state -- the state follows the numbers.
+  assert.equal(readSample('tilt0',d=>{errors(at(3,.062))(d);delete d.diagnostics.approximations.flagged;}).populationAccuracy.status,'estimated-partial');
+  assert.equal(readSample('tilt0',d=>{d.diagnostics.approximations.flagged='输出 3：误差超出目标（温度）';}).populationAccuracy.status,'estimated-converged');
+  assert.equal(exceedsNote(.062,limit),'（估计误差 6.2%，超过 5%）');assert.equal(exceedsNote(null,limit),'（估计误差 未知，超过 5%）');
   // A trajectory of the population core is tested against ε.
   assert.equal(resultTolerance({populationAccuracy:{requestedTolerance:POPULATION_TOLERANCE}}),POPULATION_TOLERANCE);
   // The app's own sentences (app.ts: the status line, a checkpoint's words, the levels chart's notes) take a trajectory's
@@ -348,40 +385,46 @@ test('a motion trajectory is tested against its own target, 5 %, and every sente
   const app=readFileSync(new URL('../src/app.ts',import.meta.url),'utf8');
   const naming=app.split('\n').filter(line=>/(errorPercent|small)\(POPULATION_TOLERANCE\)/.test(line));
   assert.ok(naming.length>0&&naming.every(line=>/mean/.test(line)),naming.join('\n'));
+  // No sentence of the app says an estimate above its target is within it.
+  assert.doesNotMatch(app,/统计证据|WITHIN_BY_EVIDENCE/);
 });
 
 test('the notes and the chart titles say what the engine computes: the loss, the trap light, T\'s window, n̄, the initial ensemble, the statistics, the target on T',()=>{
-  const notes=definitionNotes()+modelNotes(),solver=new URL('../rust-solver/motion/src/',import.meta.url),source=path=>readFileSync(new URL(path,solver),'utf8');
-  // The loss (model/selected.rs `lost`, SPEC §1.7): the loss energy first above the far value, the escape value E_cap = 0,
-  // wherever the atom is -- the trap's region is no part of it (2026-11-21; before, the atom had also to be outside it).
-  assert.match(source('model/selected.rs'),/fn lost\([^)]*\) -> bool \{\s*self\.energy\([^)]*\)\s*>\s*0\.0\s*\}/);
+  const notes=definitionNotes()+modelNotes(),solver=new URL('../rust-solver/',import.meta.url),source=path=>readFileSync(new URL(path,solver),'utf8');
+  // The loss (motion-atom scene.rs `loss`, motion-step trajectory.rs): the loss energy first above the escape value
+  // E_cap = 0, the far value, wherever the atom is -- the trap's region is no part of it.
+  assert.match(source('motion-atom/src/scene.rs'),/Loss \{ energy: kinetic \+ potential, escape: 0\.0 \}/);
+  assert.match(source('motion-step/src/trajectory.rs'),/if loss\.energy > loss\.escape \{/);
   assert.match(notes,/能量[^。]*第一次高于远处的值[^。]*就算丢失，不论它此时在哪里/);
   assert.doesNotMatch(notes,/区域之外仍被束缚的原子不算丢失/);
-  // The trap light is the whole field of the tweezer's frequency (field.rs `Light::outside`, SPEC §1.3).
-  assert.match(source('field.rs'),/self\.frequencies\[self\.trap\]\.beams\.iter\(\)\.all/);
-  assert.match(notes,/“设为光镊”的那一束光，连同与它同频的各束光/);
-  // T and n̄ over one trap period about t, cut at t = 0 and kept centred (estimate.rs `half_window`): from 0 to 2t at first.
-  // The smaller of half a period and t, NaN where either is (linalg.rs `smaller`, d440c45b: the same rule, NaN kept).
-  assert.match(source('estimate.rs'),/pub fn half_window\(frequency: f64, t: f64\) -> f64 \{\s*crate::linalg::smaller\(0\.5 \* TAU \/ frequency, t\)/);
+  // The trap light is the tweezer alone: a beam of its frequency beside it is refused (request.rs `validate`).
+  assert.match(source('motion-atom/src/request.rs'),/l != self\.trap_beam && b\.frequency_index == tweezer\.frequency_index/);
+  assert.match(notes,/“设为光镊”的那一束光，只有这一束/);
+  assert.doesNotMatch(notes,/连同与它同频的各束光/);
+  // T and n̄ over one trap period about t, cut at t = 0 and kept centred (observe.rs `Schedule::new`): the half width
+  // the smaller of half a period π/ω and t -- from 0 to 2t at first.
+  assert.match(source('motion-solve/src/observe.rs'),/omega\.map\(\|w\| \(PI \/ w\)\.min\(t\)\)/);
   const [temperature,occupation]=motionSeries(readMotion().motion);
   assert.ok(temperature.title.includes(TEMPERATURE_WINDOW)&&TEMPERATURE_WINDOW.includes('一个阱周期')&&TEMPERATURE_WINDOW.includes('0 到 2t'),temperature.title);
   assert.match(notes,/一个阱周期内的平均（t 不到半个周期时窗口截到 t = 0、仍以 t 为中心，即 0 到 2t/);
-  // n̄ of the held atoms' mean κ², the mean velocity in it (estimate.rs `summarize`): k_BT/ħω − ½ only for atoms at rest as a whole.
-  // Over the held atoms' number, `all.held` (the local `n` it was until 0ce72e75).
-  assert.match(source('estimate.rs'),/occupation: std::array::from_fn\(\|a\| occupation\(hm \* all\.kappa2\[a\], all\.held, scales\.frequencies\[a\]\)\)/);
+  // n̄ of the held atoms' mean κ², the mean velocity in it (motion-stats estimate.rs): k_BT/ħω − ½ only for atoms at
+  // rest as a whole. Over the held atoms' number, `all.held`.
+  assert.match(source('motion-stats/src/estimate.rs'),/hm \* all\.axes\[a\]\.mean_square \/ all\.held \/ w - 0\.5/);
   assert.match(occupation.title,/n̄ = m⟨v²⟩\/ħω − ½/);assert.match(notes,/⟨v²⟩ 含原子整体的平均速度：没有平均速度时它就是 k<sub>B<\/sub>T\/ħω − ½/);
-  // The initial ensemble: the lowered isothermal of the bound atoms (ensemble.rs), not a Boltzmann factor cut at the escape.
-  assert.match(source('ensemble.rs'),/f\(r, κ\) ∝ e\^\{−E\/k_BT\} − 1 for E < 0/);
+  // The initial ensemble: the lowered isothermal of the bound atoms (motion-stats ensemble.rs), not a Boltzmann factor
+  // cut at the escape.
+  assert.match(source('motion-stats/src/ensemble.rs'),/f\(r, κ\) ∝ \(e\^\{−E\/k_BT\} − 1\)₊/);
   assert.ok(notes.includes('降低的等温分布')&&notes.includes('e<sup>−E/k<sub>B</sub>T</sup> − 1'));
-  // The statistics: Student's t at the normal's tail beyond z (estimate.rs `Spread::interval_over`), wider than two standard
-  // errors over few groups.
-  assert.match(source('estimate.rs'),/quantile\(tail_among\(looks\), freedom\) \* self\.error/);
+  // The statistics: Student's t at the normal's tail beyond z (motion-stats estimate.rs `Estimate::interval`), wider
+  // than two standard errors over few groups.
+  assert.match(source('motion-stats/src/estimate.rs'),/student_t_quantile\(\(self\.groups - 1\) as f64, 0\.5 \* sidak\(tail, looks\)\) \* se/);
   assert.match(notes,/区间按组数取 Student t，组少时比两倍标准误差宽/);
-  // The total T's target: its three parts weighed by the held share (solve.rs `temperature_account`, moved out of
-  // `accounts` in b2dac752; SPEC §0): the model's and the statistics' here, the step's read so already (estimate.rs `between`).
-  assert.match(source('solve.rs'),/let h = 1\. - e\.loss;\s*Account \{ model: weighed\(h, model\), step: step \* e\.temperature_target, statistics: weighed\(h, interval\) \}/);
-  assert.match(source('estimate.rs'),/T relative to the finer level's and weighed by the\s*\/\/! finer level's held share 1 − L/);
-  assert.match(notes,/按仍在光阱中的份额 1 − L 计权后与 10% 比较/);
+  // The held atoms' targets (motion-solve looks.rs `target`): T's √((0.1T)² + T_sc²), the velocity's and the push's
+  // 10 % with their floors, each over the held share 1 − L.
+  assert.match(source('motion-solve/src/looks.rs'),/let held = \|x: f64\| held_target\(x, 1\.0 - o\.loss\.value\);/);
+  assert.match(source('motion-solve/src/looks.rs'),/fn temperature_target\(t: f64, t_sc: f64\) -> f64 \{\s*\(TEMPERATURE_TARGET \* t\)\.hypot\(t_sc\)/);
+  assert.match(notes,/总温度 √\(\(10%·T\)² \+ T<sub>sc<\/sub>²\)/);
+  assert.match(notes,/与目标除以仍在光阱中的份额 1 − L 比较/);
   // A motion trajectory's sample errors are its total estimates against its own target.
   assert.match(notes,/按运动自己的目标 5% 判断与标出/);
   // The mirror's λ/4 plate: the field mirrored about the fast axis (reflection.ts).
@@ -393,8 +436,10 @@ test('the notes and the chart titles say what the engine computes: the loss, the
   assert.ok(moving.some(t=>t.includes('反向旋转项按裸能级二阶绝热消去'))&&moving.some(t=>t.includes('不含光频微运动')));
 });
 
-test('the populations of a motion result are the held atom\'s times 1 − L: with 丢失 they add up to one',()=>{
-  const result=readMotion(),loss=result.motion.lossProbability,initial=pgc().dynamics.initialStateId;
+test('the populations of a motion result are P, held and in each state, shown as the engine gives them: with 丢失 they add up to one; rows that do not are refused',()=>{
+  let raw;const result=readMotion(d=>{raw=d.populations;}),loss=result.motion.lossProbability,initial=pgc().dynamics.initialStateId;
+  // As given: no rescaling in the app (one number for what is shown and what the engine books).
+  result.states.forEach((s,i)=>assert.deepEqual(result.populations[s.id],raw.map(row=>row[i]),s.id));
   assert.deepEqual(loss,[0,.1,.2]);
   result.timesUs.forEach((_,k)=>{
     const states=result.states.reduce((sum,s)=>sum+result.populations[s.id][k],0);
@@ -408,6 +453,10 @@ test('the populations of a motion result are the held atom\'s times 1 − L: wit
   assert.match(svg,/<polyline data-series-id="loss"[^>]* stroke="#6a6866"/);assert.equal(populationColor('loss'),'#6a6866');
   // Without motion there is no loss to show.
   const plain={...result};delete plain.motion;assert.equal(withPopulationGroups(plain,[LOSS_CURVE.id]).populations.loss,undefined);
+  // Rows summing to one where atoms are lost (the held atom's p), or short of 1 − L, are refused.
+  const index=d=>d.states.findIndex(s=>(s.id??s)===initial);
+  assert.throws(()=>readMotion(d=>{d.populations=d.populations.map(row=>row.map((_,i)=>+(i===index(d))));}),/布居矩阵/);
+  assert.throws(()=>readMotion(d=>{d.populations[2][index(d)]=.7;}),/布居矩阵/);
 });
 
 test('温度与 n̄: a line per axis and the total temperature apart from them; no standard-error band, the readout says T ± 误差',()=>{
@@ -504,18 +553,27 @@ test('the motion engine\'s sentences are shown in Chinese',()=>{
   // Shown: written in Chinese, or an English sentence solver-words.ts translates -- with 10 in each placeholder, the
   // longest duration in seconds as its translation has it.
   const shown=text=>chinese(text)||solverText(filled(text,'10'))!==filled(text,'10');
-  // The engine (rust-solver/motion/src) and its adapter: every sentence of the shipped code -- a refusal, the method,
-  // the ledger's items, a flag, a note -- is shown. What an assertion says goes with a fault in the program, to no user.
-  // No user meets either of these, so neither is read:
-  // - the tests' own code: the engine's files are those its root (lib.rs) reaches by the modules its shipped code
+  // The engine (the v4 crates rust-solver/motion-*/src) and its adapter: every sentence of the shipped code -- a
+  // refusal, the method, the ledger's items, a flag, a hint, a note -- is shown. What an assertion says goes with a
+  // fault in the program, to no user. No user meets these, so none is read:
+  // - the tests' own code: each crate's files are those its root (lib.rs) reaches by the modules its shipped code
   //   declares (rust-sentences.mjs `rustModules`) -- a module declared under #[cfg(test)], and every file declared from
-  //   one (tests.rs, step/tests/, model/selected/tests.rs's #[path] modules, model/testing.rs, ...), is compiled in the
-  //   tests alone, as the items under #[cfg(test)] within a file are (`rustLiterals`);
-  // - the profiling feature's (prof.rs, off in every released build): its items under #[cfg(feature = "prof")]
-  //   (the regions' names, `rustLiterals`) and the text of `prof::note`, which only that feature prints.
-  const ASSERTED=['assert!','assert_eq!','assert_ne!','debug_assert!','debug_assert_eq!','debug_assert_ne!','expect','unreachable!','panic!','compile_error!'];
-  const PROFILED=['note'];
-  const reached=[],open=['motion/src/lib.rs'];
+  //   one (tests.rs, motion-solve's measure.rs, testing.rs, ...), is compiled in the tests alone, as the items under
+  //   #[cfg(test)] within a file are (`rustLiterals`);
+  // - the profiling feature's (off in every released build): its items under #[cfg(feature = "prof")];
+  // - what goes to standard error alone, the lane's log (`eprintln!`: the adapter's run record), and the stage log
+  //   (motion-core trace.rs, `trace::line`: off unless the measurement entry turns it on).
+  //   The stage log's own text is built in `line`'s closure or in a function only it calls: those functions, by name.
+  const ASSERTED=['assert!','assert_eq!','assert_ne!','debug_assert!','debug_assert_eq!','debug_assert_ne!','expect','unreachable!','panic!','compile_error!','eprintln!'];
+  const PROFILED=['line','trace_reading'];
+  const STAGE_LOG={'motion-solve/src/pilot.rs':['worst_looks'],'motion-solve/src/product.rs':['trace_family'],'motion-solve/src/looks.rs':['parts'],'motion-model/src/tables/read.rs':['describe']};
+  // A file's text without the named functions (each from `fn name` through its body's closing brace).
+  const without=(file,text)=>(STAGE_LOG[file]??[]).reduce((rest,name)=>{
+    const at=rest.search(new RegExp(`fn ${name}\\b`));assert.ok(at>=0,`${file}: fn ${name}`);
+    let i=rest.indexOf('{',at),depth=0;for(;i<rest.length;i++){if(rest[i]==='{')depth++;else if(rest[i]==='}'&&--depth===0)break;}
+    return rest.slice(0,at)+rest.slice(i+1);
+  },text);
+  const reached=[],open=['motion-core','motion-atom','motion-stats','motion-model','motion-step','motion-solve'].map(crate=>`${crate}/src/lib.rs`);
   while(open.length){
     const file=open.pop();reached.push(file);
     // A module's file: its #[path] beside the declaring file; else name.rs or name/mod.rs in the declaring file's own
@@ -528,25 +586,27 @@ test('the motion engine\'s sentences are shown in Chinese',()=>{
       open.push(hit);
     }
   }
-  const files=['src/motion_adapter.rs',...reached.filter(path=>path!=='motion/src/request.rs')];
-  assert.ok(!files.some(path=>/\/tests(\.rs|\/)/.test(path)),`a test module shipped: ${files}`);
-  assert.ok(files.length>20&&files.includes('motion/src/model/rs/fold_table.rs'),`${files.length} files`);
+  const files=['src/motion_adapter.rs',...reached.filter(path=>path!=='motion-atom/src/request.rs')];
+  assert.ok(!files.some(path=>/\/tests(\.rs|\/)|measure\.rs$/.test(path)),`a test module shipped: ${files}`);
+  assert.ok(files.length>20&&files.includes('motion-model/src/fold/point.rs')&&files.includes('motion-solve/src/product.rs'),`${files.length} files`);
   let sentences=0;
-  for(const file of files)for(const {text,within} of rustLiterals(source(file))){
+  for(const file of files)for(const {text,within} of rustLiterals(without(file,source(file)))){
     if(within.some(name=>PROFILED.includes(name)))continue;
     if(!chinese(text)&&!(english(text)&&!within.some(name=>ASSERTED.includes(name))))continue;
     sentences++;assert.ok(shown(text),`${file}: ${text}`);
   }
   assert.ok(sentences>60,`${sentences} sentences`);
-  // The request (motion/src/request.rs). What a scene or a setting can meet is shown: motion along an axis or in a
+  // The request (motion-atom/src/request.rs). What a scene or a setting can meet is shown: motion along an axis or in a
   // plane, a tweezer that is a plane wave and an initial state on an excited state in Chinese; the mean, the duration
   // and the samples in the words the population core's adapter refuses them with, translated. Its other refusals are of
   // requests off the contract, which the app's own model (full-master-model.ts) does not send: in English, as written.
-  const request=source('motion/src/request.rs'),constant=name=>new RegExp(`const ${name}: &str = "([^"]+)";`).exec(request)?.[1]??'';
+  const request=source('motion-atom/src/request.rs'),constant=name=>new RegExp(`const ${name}: &str = "([^"]+)";`).exec(request)?.[1]??'';
   for(const name of ['ONLY_3D','NO_WAIST','ON_GROUND'])assert.ok(chinese(constant(name)),name);
   const translated=rustLiterals(request).map(l=>l.text).filter(text=>english(text)&&shown(text));
   assert.deepEqual(translated,[constant('TRAJECTORY_ALONE'),'The trajectory duration must be a positive finite time',
-    'The trajectory duration is limited to {} s (requested {} s)','A trajectory has 2 to {MOST_SAMPLES} samples (requested {samples})']);
+    'The trajectory duration is limited to {} s (requested {} s)','A trajectory has 2 to {MOST_SAMPLES} samples (requested {samples})',
+    // The same two refusals on the output times themselves (`Request::check_times`).
+    'A trajectory has 2 to {MOST_SAMPLES} samples (requested {})','The trajectory duration is limited to {} s (requested {} s)']);
   assert.equal(solverText(constant('TRAJECTORY_ALONE')),'运动只计算时间演化，不计算长期布居。');
   // The rows' check the adapter shares with the population core's.
   assert.ok(shown(/fn row_errors[^]*?Err\("([^"]+)"/.exec(source('src/lattice_core_adapter.rs'))?.[1]??''));

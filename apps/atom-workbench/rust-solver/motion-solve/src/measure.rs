@@ -1,0 +1,379 @@
+//! The measurement entry (a tool, tests only; run by `tools/motion_measure.ps1`): one request solved by `solve`, the
+//! stage log (`motion_core::trace`) on standard error and a fixed summary on standard output.
+//!
+//! - `ZLC_REQUEST` a contract request's JSON file (`Request::from_native`, e.g. motion-solve/refs/requests/PGC3D_1ms.json).
+//! - `ZLC_SEED` the runs' seed (another draw of the same request; default the solve's `SEED`).
+//! - `ZLC_DUMP` a file the result's shown numbers and accounts are written to (JSON, `dump`).
+//! - `ZLC_TRACE=0` the stage log off (the summary's `digest` shows it changes no result).
+//!
+//! The summary, one `summary <key> <value>` a line: the counts first (the stage log's levels and steps, the stages'
+//! counted work, the tightest looks) -- regression numbers that do not move with the machine's load --, then the
+//! times (wall and process CPU seconds per stage, the peak memory); `digest` a hash of the result's numbers.
+
+use super::*;
+use motion_stats::Quantity;
+
+/// The process's CPU seconds so far (kernel + user, all threads): `GetProcessTimes`.
+#[cfg(windows)]
+fn cpu_seconds() -> f64 {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn GetProcessTimes(h: isize, created: *mut u64, exited: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
+    }
+    let (mut c, mut e, mut k, mut u) = (0u64, 0u64, 0u64, 0u64);
+    // SAFETY: the current process's pseudo-handle and four FILETIMEs (two u32 each, read as u64).
+    unsafe { GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) };
+    (k + u) as f64 * 1e-7
+}
+#[cfg(not(windows))]
+fn cpu_seconds() -> f64 {
+    f64::NAN
+}
+
+/// The process's committed memory and its peak (GB): `K32GetProcessMemoryInfo`.
+#[cfg(windows)]
+fn memory_gb() -> (f64, f64) {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Counters {
+        cb: u32,
+        faults: u32,
+        peak: usize,
+        working: usize,
+        rest: [usize; 6],
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn K32GetProcessMemoryInfo(h: isize, c: *mut Counters, cb: u32) -> i32;
+    }
+    let mut c = Counters { cb: std::mem::size_of::<Counters>() as u32, ..Default::default() };
+    // SAFETY: the current process's pseudo-handle and a PROCESS_MEMORY_COUNTERS of its stated size.
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+    let _ = (c.faults, c.peak, c.working);
+    (c.rest[4] as f64 / 1e9, c.rest[5] as f64 / 1e9)
+}
+#[cfg(not(windows))]
+fn memory_gb() -> (f64, f64) {
+    (f64::NAN, f64::NAN)
+}
+
+/// The summary's lines, in order: counts, then times.
+#[derive(Default)]
+struct Summary {
+    counts: Vec<(String, String)>,
+    times: Vec<(String, String)>,
+}
+
+impl Summary {
+    fn count(&mut self, key: &str, value: impl ToString) {
+        self.counts.push((key.into(), value.to_string()));
+    }
+    fn time(&mut self, key: &str, value: f64) {
+        self.times.push((key.into(), format!("{value:.2}")));
+    }
+    fn print(&self) {
+        // On its own line: the test harness leaves "test measure::measure ... " open before it.
+        println!();
+        for (k, v) in self.counts.iter().chain(&self.times) {
+            println!("summary {k} {v}");
+        }
+    }
+}
+
+/// FNV-1a over the result's numbers (every shown and motion number, the trajectories, τ, the beyond outputs): equal
+/// digests, the same result bit for bit.
+fn digest(s: &Solution) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut eat = |x: u64| {
+        for b in x.to_le_bytes() {
+            h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    let mut f = |x: f64| eat(x.to_bits());
+    s.populations.iter().flatten().for_each(|&x| f(x));
+    s.estimated_errors.iter().for_each(|x| f(x.unwrap_or(f64::NAN)));
+    s.loss_probability.iter().for_each(|&x| f(x));
+    s.temperature_uk.iter().flatten().for_each(|x| f(x.unwrap_or(f64::NAN)));
+    s.temperature_total_uk.iter().for_each(|x| f(x.unwrap_or(f64::NAN)));
+    s.mean_velocity_mps.iter().flatten().for_each(|x| f(x.unwrap_or(f64::NAN)));
+    s.push.iter().flatten().for_each(|x| f(x.unwrap_or(f64::NAN)));
+    s.temperature_errors_uk.iter().flatten().for_each(|x| f(x.unwrap_or(f64::NAN)));
+    f(s.time_step_us);
+    f(s.trajectories as f64);
+    s.beyond.iter().for_each(|&k| f(k as f64));
+    format!("{h:016x}")
+}
+
+/// The ledger's tightest looks, as the summary shows them.
+fn tightest(ledger: &motion_stats::Ledger, summary: &mut Summary) {
+    for (rank, (i, ratio)) in ledger.tightest(3).into_iter().enumerate() {
+        let l = &ledger.looks()[i];
+        let name = match l.quantity {
+            Quantity::Row(s) => format!("row{s}"),
+            q => format!("{q:?}").to_lowercase(),
+        };
+        summary.count(&format!("product.tight{}", rank + 1), format!("{name}@{}:{ratio:.3}", l.output));
+    }
+}
+
+/// Per kind of quantity (the rows, the loss, T, the velocity, the push) its look farthest from its target: the whole
+/// account √(A² + c² + S²) over the target, as the stop reads it, with its parts A, c, S over the target and the SE and ν
+/// read; then the ledger's flags and the result's notes -- what an acceptance reads beside the digest.
+fn by_kind(s: &Solution, summary: &mut Summary) {
+    let ledger = &s.approximations;
+    let kind = |q: Quantity| match q {
+        Quantity::Row(_) => "rows",
+        Quantity::Loss => "loss",
+        Quantity::Temperature => "temperature",
+        Quantity::Velocity(_) => "velocity",
+        Quantity::Push(_) => "push",
+    };
+    for name in ["rows", "loss", "temperature", "velocity", "push"] {
+        let of = |i: &usize| kind(ledger.looks()[*i].quantity) == name;
+        // A look with no number (unread, or no estimate) is the hints' (below), not the farthest.
+        let whole = (0..ledger.looks().len())
+            .filter(of)
+            .map(|i| (i, ledger.looks()[i].account.total() / ledger.looks()[i].account.target))
+            .filter(|(_, w)| w.is_finite())
+            .max_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((i, w)) = whole {
+            let l = &ledger.looks()[i];
+            let a = l.account;
+            summary.count(
+                &format!("kind.{name}"),
+                format!("{w:.3}@out{}_A_{:.3}_c_{:.3}_S_{:.3}_se_{:.3e}_nu_{}", l.output, a.model / a.target, a.step / a.target, a.statistics / a.target, l.read.se, l.read.nu),
+            );
+        }
+    }
+    if let Some(f) = &ledger.flagged {
+        summary.count("flagged", f.replace(' ', "_"));
+    }
+    for (k, hint) in ledger.hints.iter().enumerate() {
+        summary.count(&format!("hint{k}"), hint.replace(' ', "_"));
+    }
+    for (k, note) in s.notes.iter().enumerate() {
+        summary.count(&format!("note{k}"), note.replace(' ', "_"));
+    }
+}
+
+/// The result's shown numbers and their accounts as JSON (`ZLC_DUMP`): per output the time, the rows P (held and in
+/// each state), the loss, the shown error, the rows' largest A (the ledger's, model error and strict part; null where no
+/// row is booked), T per axis and total with their errors, the mean velocity and the push with their errors -- what a
+/// comparison of two engines reads.
+fn dump(s: &Solution, times: &[f64], file: &str) {
+    let opt = |x: Option<f64>| x.map_or("null".to_string(), |v| format!("{v:e}"));
+    let list = |v: &[f64]| v.iter().map(|x| format!("{x:e}")).collect::<Vec<_>>().join(",");
+    let mut rows_a: Vec<Option<f64>> = vec![None; s.populations.len()];
+    for l in s.approximations.looks().iter().filter(|l| matches!(l.quantity, Quantity::Row(_))) {
+        if let Some(a) = rows_a.get_mut(l.output) {
+            *a = Some(a.map_or(l.account.model, |x: f64| x.max(l.account.model)));
+        }
+    }
+    let mut out = String::from("{\"outputs\":[");
+    for k in 0..s.populations.len() {
+        if k > 0 {
+            out.push(',');
+        }
+        out += &format!(
+            "{{\"t\":{:e},\"P\":[{}],\"loss\":{:e},\"error\":{},\"rows_A\":{},\"T\":[{}],\"T_err\":[{}],\"T_total\":{},\"T_total_err\":{},\"v\":[{}],\"v_err\":[{}],\"push\":[{}],\"push_err\":[{}]}}",
+            times.get(k).copied().unwrap_or(f64::NAN),
+            list(&s.populations[k]),
+            s.loss_probability[k],
+            opt(s.estimated_errors[k]),
+            opt(rows_a[k]),
+            s.temperature_uk[k].iter().map(|x| opt(*x)).collect::<Vec<_>>().join(","),
+            s.temperature_errors_uk[k].iter().map(|x| opt(*x)).collect::<Vec<_>>().join(","),
+            opt(s.temperature_total_uk[k]),
+            opt(s.temperature_total_errors_uk[k]),
+            s.mean_velocity_mps[k].iter().map(|x| opt(*x)).collect::<Vec<_>>().join(","),
+            s.mean_velocity_errors_mps[k].iter().map(|x| opt(*x)).collect::<Vec<_>>().join(","),
+            s.push[k].iter().map(|x| opt(*x)).collect::<Vec<_>>().join(","),
+            s.push_errors[k].iter().map(|x| opt(*x)).collect::<Vec<_>>().join(",")
+        );
+    }
+    out += &format!("],\"tau\":{:e},\"trajectories\":{}}}", s.time_step_us, s.trajectories);
+    std::fs::write(file, out).unwrap_or_else(|e| panic!("{file}: {e}"));
+}
+
+/// The counts the stage log's lines say (the log's own words: tests only): per pilot level read rung/pairs:verdict and
+/// the steps run at its τ and 2τ (a level's reused runs counted again), the scout's steps, and the product's last
+/// line's trajectories, all and new.
+fn from_the_log(lines: &[String], summary: &mut Summary) {
+    let word = |line: &str, after: &str| line.split(after).nth(1).and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next()).unwrap_or("").to_string();
+    let (mut read, mut steps, mut scout) = (Vec::new(), 0u64, 0u64);
+    let mut product = None;
+    for line in lines {
+        if line.starts_with("[pilot] rung ") {
+            let verdict = line.split(": ").nth(1).and_then(|r| r.split(';').next()).unwrap_or("?");
+            read.push(format!("r{}/{}:{verdict}", word(line, "rung "), line.split("µs, ").nth(1).and_then(|r| r.split(' ').next()).unwrap_or("?")));
+            steps += word(line, "steps τ ").parse::<u64>().unwrap_or(0) + word(line, "+ 2τ ").parse::<u64>().unwrap_or(0);
+        } else if line.starts_with("[scout] τ ") {
+            scout += word(line, "steps τ ").parse::<u64>().unwrap_or(0) + word(line, "+ 2τ ").parse::<u64>().unwrap_or(0);
+        } else if line.starts_with("[product] ") {
+            product = Some((word(line, "[product] "), word(line, "trajectories (")));
+        }
+    }
+    if !read.is_empty() {
+        summary.count("pilot.levels", read.join(","));
+        summary.count("pilot.level_steps", steps);
+    }
+    summary.count("scout.steps_tau_and_2tau", scout);
+    if let Some((all, new)) = product {
+        summary.count("product.all", all);
+        summary.count("product.new", new);
+    }
+}
+
+#[test]
+#[ignore = "a measurement, run by tools/motion_measure.ps1"]
+fn measure() {
+    let path = std::env::var("ZLC_REQUEST").expect("ZLC_REQUEST");
+    let seed = std::env::var("ZLC_SEED").ok().map(|x| x.parse::<u64>().expect("ZLC_SEED: an integer")).unwrap_or(SEED);
+    let begun = Instant::now();
+    // The pilot's level lines, the scout's and the product's, kept for the summary's counts.
+    let levels: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    if std::env::var("ZLC_TRACE").as_deref() != Ok("0") {
+        // Each line with the seconds since the start.
+        let kept = levels.clone();
+        motion_core::trace::set_sink(Some(Box::new(move |line| {
+            if (line.starts_with("[pilot] rung ") && line.contains(" pairs (")) || line.starts_with("[scout] τ ") || line.starts_with("[product] ") {
+                kept.lock().unwrap().push(line.to_string());
+            }
+            eprintln!("{:7.1} s  {line}", begun.elapsed().as_secs_f64())
+        })));
+    }
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let line: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let request = Request::from_native(&line).unwrap_or_else(|e| panic!("refused: {e}"));
+    let threads = crate::threads::workers();
+    let mut summary = Summary::default();
+    summary.count("threads", threads);
+    summary.count("outputs", request.times_us.len());
+    summary.count("length_us", request.times_us.last().unwrap());
+    summary.count("seed", seed);
+
+    let cpu = cpu_seconds();
+    // Each stage's wall and process CPU, summed over its stretches.
+    let mut stages: Vec<(String, f64, f64)> = Vec::new();
+    let mut last: Option<(String, Instant, f64)> = None;
+    let close = |last: &mut Option<(String, Instant, f64)>, stages: &mut Vec<(String, f64, f64)>| {
+        if let Some((name, at, cpu)) = last.take() {
+            let (w, c) = (at.elapsed().as_secs_f64(), cpu_seconds() - cpu);
+            match stages.iter_mut().find(|x| x.0 == name) {
+                Some(x) => {
+                    x.1 += w;
+                    x.2 += c;
+                }
+                None => stages.push((name, w, c)),
+            }
+        }
+    };
+    let result = solve_seeded(&request, seed, &mut |message| {
+        if let Message::Stage(stage) = message {
+            let name = format!("{stage:?}").split([' ', '{']).next().unwrap_or("").to_lowercase();
+            if last.as_ref().is_none_or(|l| l.0 != name) {
+                close(&mut last, &mut stages);
+                last = Some((name, Instant::now(), cpu_seconds()));
+            }
+        }
+    });
+    close(&mut last, &mut stages);
+    match result {
+        Ok(s) => {
+            summary.count("pilot.tau_us", s.time_step_us);
+            summary.count("product.trajectories", s.trajectories);
+            summary.count("product.beyond", s.beyond.len());
+            for (stage, work) in &s.record.stage_work {
+                summary.count(&format!("work.{stage}"), format!("{work:.4e}"));
+            }
+            tightest(&s.approximations, &mut summary);
+            by_kind(&s, &mut summary);
+            from_the_log(&levels.lock().unwrap(), &mut summary);
+            summary.count("digest", digest(&s));
+            if let Ok(file) = std::env::var("ZLC_DUMP") {
+                dump(&s, &request.times_us, &file);
+            }
+            for (stage, ms) in &s.record.stage_times_ms {
+                summary.time(&format!("{stage}.wall_s"), ms / 1e3);
+            }
+        }
+        Err(e) => summary.count("refused", e.replace(' ', "_")),
+    }
+    for (name, w, c) in &stages {
+        summary.time(&format!("stage.{name}.wall_s"), *w);
+        summary.time(&format!("stage.{name}.cpu_s"), *c);
+    }
+    summary.time("all.wall_s", begun.elapsed().as_secs_f64());
+    summary.time("all.cpu_s", cpu_seconds() - cpu);
+    summary.time("peak_gb", memory_gb().1);
+    summary.print();
+}
+
+/// The fates of numbered trajectories (a tool, tests only): the solve's own setup, G, schedule, ladder, scout and
+/// bought tables for the request, then the trajectories of the numbers `ZLC_NUMBERS` ("a..b") run on the ladder's
+/// rung `ZLC_RUNG` to `ZLC_END` µs (default the run's end), their fates written to `ZLC_FATES` as
+/// `i fate t steps refused jumps` lines. The same number and seed is the same trajectory with common random numbers at
+/// any rung or in any binary -- what a paired comparison of one change reads. `ZLC_STOPS=1` reads at the request's
+/// outputs up to the end (no windows); by default nothing is read, which changes no fate (readings are bystanders).
+#[test]
+#[ignore = "a measurement, run by REL8_work r8_run.ps1"]
+fn fates() {
+    use motion_core::units::GROUP;
+    use motion_stats::draw_group;
+    use motion_step::Reads;
+    use rayon::prelude::*;
+    let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k}"));
+    let path = var("ZLC_REQUEST");
+    let seed = std::env::var("ZLC_SEED").ok().map(|x| x.parse::<u64>().unwrap()).unwrap_or(SEED);
+    let rung: usize = var("ZLC_RUNG").parse().unwrap();
+    let (from, to) = {
+        let s = var("ZLC_NUMBERS");
+        let (a, b) = s.split_once("..").expect("ZLC_NUMBERS a..b");
+        (a.parse::<u64>().unwrap(), b.parse::<u64>().unwrap())
+    };
+    let out = var("ZLC_FATES");
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let request = Request::from_native(&serde_json::from_str(&text).unwrap()).unwrap_or_else(|e| panic!("refused: {e}"));
+    let begun = Instant::now();
+    threads::pool().install(|| {
+        let (setup, _) = Setup::of(&request).unwrap();
+        let duration = *request.times_us.last().unwrap();
+        let g = build_g(&setup, duration).unwrap();
+        let (reported, _) = setup.reported(&g).unwrap();
+        let schedule = Schedule::new(&request.times_us, &reported, setup.hbar_over_mass);
+        let (ladder, _) = scout::ladder_of(&setup, &schedule).unwrap();
+        let runner = Runner::new(&setup, &schedule, seed, 2.0 * ladder.rungs[ladder.first]);
+        let (tx, _rx) = channel();
+        let mut outbox = Outbox::new(tx);
+        let (scouted, _) = scout::scout(&runner, &g, &ladder, &mut outbox).unwrap();
+        let mut model = g;
+        model.buy(&scouted.walked).unwrap();
+        let end = std::env::var("ZLC_END").ok().map(|x| x.parse::<f64>().unwrap()).unwrap_or(schedule.end);
+        let stops: Vec<f64> = if std::env::var("ZLC_STOPS").as_deref() == Ok("1") { schedule.stops.iter().copied().filter(|&s| s > 0.0 && s <= end).collect() } else { Vec::new() };
+        let tau = ladder.rungs[rung];
+        eprintln!("rungs {:?} first {}; rung {rung} τ {tau} µs; lattice {} µs; end {end} µs; numbers {from}..{to}; tolerance {:e}; ready at {:.1} s", ladder.rungs.iter().take(6).collect::<Vec<_>>(), ladder.first, runner.lattice, motion_core::units::KERNEL_TOLERANCE, begun.elapsed().as_secs_f64());
+        let components = setup.components();
+        let groups: Vec<u64> = (from / GROUP as u64..to.div_ceil(GROUP as u64)).collect();
+        let starts: Vec<(u64, Vec<motion_stats::Start>)> = groups.par_iter().map(|&g| (g, draw_group(seed, g, &components, setup.request.temperature_uk, setup.hbar_over_mass).0)).collect();
+        let start = |n: u64| starts.iter().find(|(g, _)| *g == n / GROUP as u64).unwrap().1[(n % GROUP as u64) as usize];
+        let reads = Reads::default();
+        let lines: Vec<String> = (from..to)
+            .into_par_iter()
+            .map(|n| {
+                let t = Trajectory { start: start(n), seed, lattice: runner.lattice, end };
+                let o = t.run(&model, tau, &stops, &reads);
+                let (fate, at) = match &o.fate {
+                    Fate::Held => ("held", end),
+                    Fate::Lost { t } => ("lost", *t),
+                    Fate::Unresolved { t } => ("unresolved", *t),
+                    Fate::Failed { t, .. } => ("failed", *t),
+                };
+                format!("{n}\t{fate}\t{at:.6}\t{}\t{}\t{}", o.steps, o.refused, o.jumps)
+            })
+            .collect();
+        std::fs::write(&out, format!("i\tfate\tt\tsteps\trefused\tjumps\n{}\n", lines.join("\n"))).unwrap();
+        eprintln!("{} trajectories written to {out} at {:.1} s", lines.len(), begun.elapsed().as_secs_f64());
+    });
+}

@@ -1,0 +1,204 @@
+//! motion-solve: the run of the 8-state model from request to result (`FINAL_8state_pipeline.md` §2; spec
+//! `18_solve.md`). The adapter `src/motion_adapter.rs` maps `solve`'s messages and result to the protocol
+//! (`docs/PLUGIN_PROTOCOL.md`, `..\contract.md` §2).
+//!
+//! The pipeline (FINAL §2): validation, the scene and the atom (`setup.rs`); G, the 8 ground states with every excited
+//! state folded at second order (`motion_model::Model::build`); the reported trap and the run's schedule
+//! (`observe.rs`); the ladder and the scout (`scout.rs`); the tables bought on the scout's walked nodes
+//! (`Model::buy`); the pilot (`pilot.rs`), the rows' model error read against the 32-state model on the
+//! trajectories of the level it stands on
+//! (`model_error.rs`, FINAL §2.7); the product (`product.rs`); the result (`result.rs`). Every stage reads its
+//! trajectories through one reading path (`tally.rs`, FINAL §2.5).
+//!
+//! The public surface is what is re-exported here (`03_engineering.md` §1).
+
+use motion_core::smaller;
+mod checkpoint;
+mod looks;
+mod messages;
+mod model_error;
+mod observe;
+mod pilot;
+mod product;
+mod result;
+mod runs;
+mod scout;
+mod setup;
+mod tally;
+mod threads;
+#[cfg(test)]
+mod testkit;
+
+pub use messages::{Message, Stage};
+pub use pilot::Settled;
+pub use result::{RunRecord, Solution, Totals};
+pub use scout::{Ladder, Scouted};
+
+use messages::{Clock, Outbox};
+use motion_atom::{Request, GROUND};
+use motion_core::units::SEED;
+use motion_model::{memory_at, nodes_made, Model, Node, Retained};
+use motion_step::{Fate, Outcome, Trajectory};
+use observe::Schedule;
+use result::{assemble, notes, Assembly};
+use runs::Runner;
+use setup::Setup;
+use std::sync::mpsc::{channel, RecvTimeoutError};
+use std::time::Instant;
+
+/// The solve of a request (spec §1): the pipeline of the module documentation at the run's seed `SEED`. The pipeline
+/// runs on a worker thread in the solve's pool (`threads`, FINAL §2.11) and its messages reach the caller's thread
+/// through a channel, which sends them (§6); a panic of the pipeline is raised again on the caller's thread. Refusals
+/// before any trajectory runs carry their reason (§5). Guarantee: bit-for-bit the same result for the same request,
+/// whatever the threads; partial results are never withheld. Work: the stages' counted work.
+pub fn solve(request: &Request, send: &mut dyn FnMut(Message)) -> Result<Solution, String> {
+    solve_seeded(request, SEED, send)
+}
+
+/// `solve` at the seed `seed` (the measurement entry draws the same request again with another seed).
+pub(crate) fn solve_seeded(request: &Request, seed: u64, send: &mut dyn FnMut(Message)) -> Result<Solution, String> {
+    let (tx, rx) = channel();
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(move || threads::pool().install(|| pipeline(request, seed, Outbox::new(tx))));
+        let mut clock = Clock::new(nodes_made());
+        loop {
+            match rx.recv_timeout(clock.left()) {
+                Ok(message) => {
+                    clock.sent(&message);
+                    send(message);
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if !clock.due() {
+                        continue;
+                    }
+                    if let Some(stage) = clock.resend(nodes_made()) {
+                        let message = Message::Stage(stage);
+                        clock.sent(&message);
+                        send(message);
+                    } else {
+                        // Nothing to resend: wait another interval; the UI's own timeout catches a stuck worker.
+                        clock.last = Instant::now();
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        match worker.join() {
+            Ok(result) => result,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    })
+}
+
+/// G's retained states: the 8 ground states, every excited state folded (FINAL §2.1).
+fn ground_model() -> Retained {
+    Retained { states: (0..GROUND).collect() }
+}
+
+/// G built for the request (FINAL §2.1): τ_mem for the split's prior by `motion_model::memory_at`. Work: the build's,
+/// not returned.
+fn build_g(setup: &Setup, duration: f64) -> Result<Model, String> {
+    let memory = |node: &Node, blocks: &[Vec<usize>]| memory_at(node, blocks);
+    Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), ground_model(), duration, &memory).map(|(m, _)| m)
+}
+
+/// The milliseconds since an instant (the run record's stage times; decides nothing).
+fn ms(since: Instant) -> f64 {
+    since.elapsed().as_secs_f64() * 1e3
+}
+
+/// The pipeline on the worker thread (module documentation).
+fn pipeline(request: &Request, seed: u64, mut outbox: Outbox) -> Result<Solution, String> {
+    let mut record = RunRecord::default();
+    let started = Instant::now();
+    outbox.stage(Stage::Model);
+    let (setup, w) = Setup::of(request)?;
+    record.stage_work.push(("场景".into(), w.0));
+    record.dipole_residual = setup.atom.dipole_residual;
+    record.clusters = setup.atom.clusters.iter().map(|c| c.states.clone()).collect();
+    let duration = *request.times_us.last().unwrap();
+    let g = build_g(&setup, duration)?;
+    let (reported, _) = setup.reported(&g)?;
+    let schedule = Schedule::new(&request.times_us, &reported, setup.hbar_over_mass);
+    let (ladder, _) = scout::ladder_of(&setup, &schedule)?;
+    let runner = Runner::new(&setup, &schedule, seed, 2.0 * ladder.rungs[ladder.first]);
+    record.stage_times_ms.push(("建模".into(), ms(started)));
+
+    let t0 = Instant::now();
+    let (scouted, w) = scout::scout(&runner, &g, &ladder, &mut outbox)?;
+    refuse_if_all_failed(&scouted.runs, &schedule)?;
+    record.stage_times_ms.push(("侦察".into(), ms(t0)));
+    record.stage_work.push(("侦察".into(), w.0));
+
+    // The tables are bought on the scout's walked nodes (`Scouted::walked`, reduced in trajectory order; 13 §2.3,
+    // §2.4); where they cannot be bought -- a fold failing at one of the purchase's points included -- the model keeps
+    // the point fold, the same expression at each step's point (FINAL §2.3), and the run says so (a journal event: the
+    // result's notes).
+    let t1 = Instant::now();
+    let mut model = g;
+    let w = model.buy(&scouted.walked).unwrap_or_else(|why| {
+        record.events.push(format!("节点表买不成（{why}）：每一步在点上直接折叠（同一个式子，不查表）"));
+        motion_core::Work(0.0)
+    });
+    record.stage_times_ms.push(("买表".into(), ms(t1)));
+    record.stage_work.push(("买表".into(), w.0));
+
+    let t2 = Instant::now();
+    let (settled, errors, w) = pilot::pilot(&runner, &model, &ladder, &scouted, &mut outbox)?;
+    record.stage_times_ms.push(("先导".into(), ms(t2)));
+    record.stage_work.push(("先导".into(), w.0));
+
+    record.dropped = Some((model.structure().dropped_bound.prefix.clone(), model.structure().dropped_bound.y, model.structure().dropped_bound.distance(schedule.end)));
+    record.split = Some(model.split().record.clone());
+    record.tables = model.tables().map(|plan| plan.record());
+    record.class_spreads = model.classes().iter().map(|c| c.spread).collect();
+    let method = format!("半经典 3D：经典质点加条件内态；{GROUND} 个基态，激发态二阶折叠；步长 {} µs", settled.tau);
+    let mut assembly = Assembly { method, notes: Vec::new(), record: record.clone() };
+    assembly.notes = notes(&record);
+
+    let t3 = Instant::now();
+    let (run, w) = product::product(&runner, &model, &settled, &errors, &assembly, &mut outbox)?;
+    refuse_if_all_failed(&run.tally.runs, &schedule)?;
+    if let Some(event) = failures(&run.tally.runs) {
+        assembly.record.events.push(event);
+    }
+    assembly.record.stage_times_ms.push(("正式运行".into(), ms(t3)));
+    assembly.record.stage_work.push(("正式运行".into(), w.0));
+    assembly.notes = notes(&assembly.record);
+    let mut solution = assemble(&setup, &schedule, &assembly, &run.tally, &run.outputs, &run.ledger, settled.tau);
+    solution.method = format!("{}；{} 条轨迹", solution.method, solution.trajectories);
+    Ok(solution)
+}
+
+/// The refusal where every trajectory failed before the first output after t = 0 (`18_solve.md` §5), with the
+/// reasons they ended.
+fn refuse_if_all_failed(runs: &[(Trajectory, Outcome)], schedule: &Schedule) -> Result<(), String> {
+    let first = schedule.times.iter().copied().find(|&t| t > 0.0).unwrap_or(schedule.end);
+    let mut reasons: Vec<&str> = Vec::new();
+    for (_, o) in runs {
+        match &o.fate {
+            Fate::Failed { t, reason } if *t < first => {
+                if !reasons.contains(&reason.as_str()) {
+                    reasons.push(reason);
+                }
+            }
+            _ => return Ok(()),
+        }
+    }
+    if runs.is_empty() {
+        return Ok(());
+    }
+    Err(format!("全部轨迹在第一个输出（t = {first} µs）之前失败：{}", reasons.join("；")))
+}
+
+/// The journal event of the failed trajectories: their count and earliest end (`20_ownership.md` §3), none without.
+fn failures(runs: &[(Trajectory, Outcome)]) -> Option<String> {
+    let failed: Vec<f64> = runs.iter().filter_map(|(_, o)| if let Fate::Failed { t, .. } = o.fate { Some(t) } else { None }).collect();
+    let earliest = failed.iter().copied().fold(f64::INFINITY, smaller);
+    (!failed.is_empty()).then(|| format!("{} 条轨迹失败，最早在 t = {earliest} µs", failed.len()))
+}
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod measure;

@@ -1,0 +1,126 @@
+//! The run's schedule and the readings as the estimators take them (`18_solve.md` §2–§4 read
+//! the outputs on every level; the window table and the conversion of `motion_step::Reading` to
+//! `motion_stats::Observation` live here, the estimators themselves in `motion_stats::estimate`).
+//!
+//! - **The windows** (`15_stats.md` §2.1): per output t_k and lab axis a, half a trap period of the reported trap's
+//!   axis frequency ω_a on either side, cut at t = 0 so that it stays centred: h = min(π/ω_a, t_k); the origin of the
+//!   time powers the output itself; the degree `motion_stats::shape_degree(ω_a·h)`.
+//! - **The run's end**: the last output plus its longest half window, so that every window closes inside the run:
+//!   end = t_last + min(max_a π/ω_a, t_last).
+//! - **t = 0** shows the initial ensemble (`15_stats.md` §1): its rows the request's diagonal, its windows the instant
+//!   at the start -- the integrals of the constant initial κ over a unit span, degree 0 -- so T there is the
+//!   ensemble's kinetic temperature and no push is read.
+//! - **Counting** (`15_stats.md` §2.3): a trajectory counts at an output where it has a result there, held or lost; a
+//!   lost one before the output is lost there; unresolved and failed ones are uncounted after they ended.
+
+use std::borrow::Borrow;
+use motion_atom::Trap;
+use motion_core::larger;
+use motion_core::units::GROUP;
+use motion_stats::{shape_degree, AxisWindow, Context, Observation, Status};
+use motion_step::{Fate, Outcome, Reads, Reading, Trajectory, Window};
+use std::f64::consts::PI;
+
+/// The output times, their windows and the run's end (spec intro).
+#[derive(Clone, Debug)]
+pub(crate) struct Schedule {
+    /// The request's output times (µs), t₀ = 0.
+    pub times: Vec<f64>,
+    /// Per output and lab axis the window's half width h (µs).
+    pub halves: Vec<[f64; 3]>,
+    /// The run's end (µs).
+    pub end: f64,
+    /// The reading times: every output after t = 0.
+    pub stops: Vec<f64>,
+    /// The window table.
+    pub reads: Reads,
+    /// The estimators' context: ħ/m and the reported trap's lab-axis frequencies.
+    pub context: Context,
+}
+
+impl Schedule {
+    /// The schedule of the output times on the reported trap (spec intro). Precondition: times from 0, ascending,
+    /// at least two; the trap's frequencies positive. Work: none counted (set-up).
+    pub fn new(times: &[f64], reported: &Trap, hbar_over_mass: f64) -> Schedule {
+        let omega = reported.frequencies;
+        let last = *times.last().expect("at least two output times");
+        let halves: Vec<[f64; 3]> = times.iter().map(|&t| omega.map(|w| (PI / w).min(t))).collect();
+        let longest = omega.iter().fold(0.0_f64, |m, &w| larger(m, PI / w));
+        let end = last + longest.min(last);
+        let stops: Vec<f64> = times.iter().copied().filter(|&t| t > 0.0).collect();
+        let mut windows = Vec::new();
+        for (k, &t) in times.iter().enumerate() {
+            if t > 0.0 {
+                for axis in 0..3 {
+                    let h = halves[k][axis];
+                    windows.push(Window { at: t, axis, lower: t - h, upper: t + h, degree: shape_degree(omega[axis] * h) });
+                }
+            }
+        }
+        Schedule {
+            times: times.to_vec(),
+            halves,
+            end,
+            stops,
+            reads: Reads { windows },
+            context: Context { hbar_over_mass, trap_frequencies: omega },
+        }
+    }
+}
+
+/// The group of a trajectory number.
+pub(crate) fn group_of(trajectory: u64) -> usize {
+    (trajectory / GROUP as u64) as usize
+}
+
+/// The observation of a run at a reading time t > 0 it was run with (spec intro, # Counting).
+pub(crate) fn observation_at(run: &(Trajectory, Outcome), t: f64) -> Observation {
+    let (trajectory, outcome) = run;
+    let group = group_of(trajectory.start.trajectory);
+    match reading_at(outcome, t) {
+        Some(r) => from_reading(r, group),
+        None => {
+            let status = match outcome.fate {
+                Fate::Lost { t: lost } if lost <= t => Status::Lost,
+                _ => Status::Uncounted,
+            };
+            Observation { group, status, rows: vec![], r: [0.0; 3], kappa: [0.0; 3], windows: [None, None, None] }
+        }
+    }
+}
+
+/// The observation of a reading: a reading is made only while the atom is held.
+pub(crate) fn from_reading(r: &Reading, group: usize) -> Observation {
+    Observation { group, status: Status::Held, rows: r.rows.clone(), r: r.r, kappa: r.kappa, windows: r.windows.clone() }
+}
+
+/// The reading of an outcome at the time t, where the trajectory reached it.
+pub(crate) fn reading_at(outcome: &Outcome, t: f64) -> Option<&Reading> {
+    outcome.readings.binary_search_by(|r| r.t.total_cmp(&t)).ok().map(|i| &outcome.readings[i])
+}
+
+/// t = 0: the request's diagonal and the instant window of the initial κ (spec intro).
+pub(crate) fn at_start(initial: &[f64], trajectory: &Trajectory, group: usize) -> Observation {
+    let rows = initial.to_vec();
+    let kappa = trajectory.start.kappa;
+    let instant = |k: f64| Some(AxisWindow { lower: 0.0, origin: 0.0, scale: 1.0, one: 1.0, kappa: k, kappa2: k * k, moments: vec![k] });
+    Observation { group, status: Status::Held, rows, r: trajectory.start.r, kappa, windows: [instant(kappa[0]), instant(kappa[1]), instant(kappa[2])] }
+}
+
+/// The mean emitted photon k² over the runs' jumps (rad²/µm²), none without a jump (`01_principles.md` §2, T_sc).
+pub(crate) fn photon_k2<R: Borrow<(Trajectory, Outcome)>>(runs: &[R]) -> Option<f64> {
+    let jumps: u64 = runs.iter().map(|run| run.borrow().1.jumps).sum();
+    let sum: f64 = runs.iter().map(|run| run.borrow().1.photon_k2).sum();
+    (jumps > 0).then(|| sum / jumps as f64)
+}
+
+/// The time a trajectory ran (µs): to its end, or to where it ended.
+pub(crate) fn time_run(trajectory: &Trajectory, outcome: &Outcome) -> f64 {
+    match outcome.fate {
+        Fate::Held => trajectory.end,
+        Fate::Lost { t } | Fate::Unresolved { t } | Fate::Failed { t, .. } => t,
+    }
+}
+
+#[cfg(test)]
+mod tests;

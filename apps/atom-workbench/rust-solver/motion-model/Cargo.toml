@@ -1,0 +1,21 @@
+[package]
+name = "motion-model"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+motion-core = { path = "../motion-core" }
+motion-atom = { path = "../motion-atom" }
+
+[dev-dependencies]
+motion-atom = { path = "../motion-atom", features = ["testing"] }
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
+
+[features]
+# A public constructor of hand-made nodes for other crates' unit tests (03_engineering.md §3); off in every product build.
+testing = []
+

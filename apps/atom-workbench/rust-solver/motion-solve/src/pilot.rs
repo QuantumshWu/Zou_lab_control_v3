@@ -1,0 +1,692 @@
+//! The pilot and the step (FINAL_8state_pipeline §2.4; spec `18_solve.md` §3; owner of "步长 τ、c" and of the
+//! judgement "步长", `20_ownership.md` §1–§2).
+//!
+//! - **The first level** (plan l.418, K:230–233, K:264; AUDIT2_FINAL D8): where the scout's 11 pairs read clearly
+//!   (beyond or within, `step_verdict`), predicted τ* = τ_top·(c_allowed/ĉ_top)^{1/2} taken onto the ladder -- a read is
+//!   of c², so τ* = τ_top·ρ^{−1/4}, ρ the worst look's estimate --; where they do not, the ladder's first (`first_rung`).
+//! - **Pairs**: τ and 2τ, the same trajectory, the same Brownian path, both read at the outputs alone (FINAL §2.5: a
+//!   reading is a bystander on the step's path, so an output inside a step reads the same trajectory; the pair reads
+//!   the step error of what is shown). Per output after t = 0 and per quantity (the loss, each shown row, the total T,
+//!   each axis's velocity and push) one look (FINAL §2.6: "每个量、每个输出时刻"): the read of the step error's square
+//!   at that output (`pair`), e = `richardson`(θ_τ − θ_2τ, 2, `ORDER`) over its target, relative to `STEP_SHARE`². A
+//!   look the pair cannot read (a level without the quantity there, a value no number) has no c: the ledger shows it
+//!   unread, never as zero. Where a level 4τ is held, its pair (2τ, 4τ) is read beside, for the prediction alone.
+//! - **One decision a read** (`decide`): stand, double this level's pairs, or read the next level, each priced as the
+//!   work from now on plus the product's after it; the booking's far end F = max(x, 0) + t·se at one look's tail
+//!   (`PairRead::far`). Among the levels that may stand, the least price stands.
+//! - **No refusal** (FINAL §2.6): where no level read may stand -- the ladder's bottom or the trajectory cap reached
+//!   first --, the level read whose largest step error is the least is taken, flagged (`Settled::short`).
+//! - **The held share**: T's, the velocity's and the push's step errors are read against their targets over the held
+//!   share 1 − L of the run level (`looks::target`), as the ledger books them.
+//! - **The model error** (FINAL §2.6–§2.7; `model_error.rs`): booked only as read on trajectories of the result. Each
+//!   level read gives the reading its own trajectories (their paths kept by its tally; another level's readings let
+//!   go), its first group before the level's decision, which books the rows' A; more groups where that level's
+//!   ledger prices them worth their work. Once the pilot stands, the reading is on the stood level's trajectories (the
+//!   product reuses them), and more groups where its ledger prices them.
+//! - **`Settled`**: τ, c per output and quantity (the window's far end at the output's time), the run level's tally;
+//!   the pilot's run-level trajectories stay in the result.
+
+use motion_core::larger;
+use motion_core::smaller;
+use crate::looks::{estimate_of, quantile, quantities, target, two_sided_tail, ModelAccount, Scales};
+use crate::checkpoint::Progress;
+use crate::messages::{Outbox, Stage};
+use crate::model_error::Reading;
+use crate::product::{interim, Accounting};
+use crate::result::Assembly;
+use crate::observe::{photon_k2, Schedule};
+use crate::runs::{numbers_of_groups, Runner};
+use crate::tally::Tally;
+use crate::scout::{work_per_us, Ladder, Scouted, SCOUT_GROUPS};
+use motion_core::units::{CONFIDENCE, MOST_TRAJECTORIES, ORDER, POPULATION_TARGET, STEP_SHARE};
+use motion_core::units::rounding;
+use motion_core::{trace, Work};
+use motion_model::Model;
+use motion_stats::{jackknife, richardson, sidak, student_t_quantile, unseen, Outputs, Quantity, Read, Verdict};
+use motion_step::{Outcome, Trajectory};
+use rayon::prelude::*;
+use std::collections::HashMap;
+
+/// The settled step (spec §3).
+#[derive(Clone, Debug)]
+pub struct Settled {
+    /// τ (µs) and its rung.
+    pub tau: f64,
+    pub rung: usize,
+    /// Per output its looks' step errors c (the quantity's unit; the far end of the reading), empty at t = 0.
+    pub step_errors: Vec<Vec<(Quantity, f64)>>,
+    /// The run level's tally (its trajectories kept in the result).
+    pub(crate) tally: Tally,
+    /// The groups the pilot ran.
+    pub groups: usize,
+    /// No level read may stand: this one has the least step error, not within its targets (flagged in the ledger).
+    pub short: bool,
+}
+
+/// One look of a pair (spec intro): a quantity at an output.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PairLook {
+    /// The output's time (µs).
+    pub at: f64,
+    pub quantity: Quantity,
+}
+
+/// What a pair read (spec intro).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PairRead {
+    pub looks: Vec<PairLook>,
+    /// Per look its read of the step error's square at its output, relative to its share's square
+    /// (`STEP_SHARE`·target)².
+    pub reads: Vec<Read>,
+    pub work: Work,
+    /// Per look the pair above's read (2τ against 4τ, uncarried) where a third level was held.
+    pub upper: Vec<Option<Read>>,
+}
+
+impl PairRead {
+    /// The family's verdict (`step_verdict`). Work: per look a `judge`.
+    pub fn verdict(&self) -> Verdict {
+        step_verdict(&self.reads)
+    }
+    /// The far end of a look's step error as a share of its target: √F·STEP_SHARE (what the ledger books as c); no
+    /// number where the read is none.
+    pub fn step_share(&self, i: usize) -> f64 {
+        self.far(i).sqrt() * STEP_SHARE
+    }
+    /// A look's booked far end F = max(x, 0) + t(ν)·se at one look's two-sided tail, relative to the share's square; no
+    /// number where x or se is none (never zero for it).
+    pub fn far(&self, i: usize) -> f64 {
+        let r = &self.reads[i];
+        if r.x.is_nan() || r.se.is_nan() {
+            return f64::NAN;
+        }
+        r.x.max(0.0) + quantile(r.nu, 1) * r.se
+    }
+    /// `share_at` with each look's far end given (`far`, relative to the share's square): what a level would book on
+    /// other reads of the same looks.
+    pub fn share_with(&self, t: f64, q: Quantity, far: &[f64]) -> Option<f64> {
+        self.looks.iter().position(|l| l.quantity == q && l.at == t).map(|i| far[i].sqrt() * STEP_SHARE)
+    }
+    /// A quantity's step error at the output t as a share of its target there; none where the pair has no look of it
+    /// there (the ledger shows such a look unread).
+    pub fn share_at(&self, t: f64, q: Quantity) -> Option<f64> {
+        self.looks.iter().position(|l| l.quantity == q && l.at == t).map(|i| self.step_share(i))
+    }
+}
+
+/// The step's verdict on a family of reads (the old engine's, solve.rs l.1474–1476 `within`, l.1394–1397 `screen`,
+/// l.1530–1546 `verdict`; AUDIT2_FINAL D7): beyond where some read is clearly beyond its bound among the family's
+/// looks (its near end at the Šidák tail of the m reads above it); within where every read's estimate is within its
+/// bound, as an adaptive integrator's local control takes its error estimate; else unclear. No read at all is
+/// unclear: nothing seen.
+pub(crate) fn step_verdict(reads: &[Read]) -> Verdict {
+    if reads.is_empty() {
+        return Verdict::Unclear;
+    }
+    let among = sidak(two_sided_tail(), reads.len());
+    if reads.iter().any(|r| r.judge(1.0, student_t_quantile(r.nu, 0.5 * among)) == Verdict::Beyond) {
+        Verdict::Beyond
+    } else if reads.iter().all(|r| r.x <= 1.0) {
+        Verdict::Within
+    } else {
+        Verdict::Unclear
+    }
+}
+
+/// A level's step attempts its scheme refused (`Outcome::refused`; each such step halved and taken again). Counted and
+/// reported, never judged: no rule free of a constant ties them to the τ/2τ reading (the coordinator's ruling of
+/// 2026-12-03), and the 8-state kernel refused none on the five scenes.
+pub(crate) fn refused_steps(runs: &[(Trajectory, Outcome)]) -> u64 {
+    runs.iter().map(|(_, o)| o.refused).sum()
+}
+
+/// The stage log's account of a level's runs by their fate -- held, lost, unresolved, failed -- with the median
+/// and the latest end time of each that ended early.
+fn fates(runs: &[(Trajectory, Outcome)]) -> String {
+    use motion_step::Fate;
+    let (mut held, mut ends) = (0usize, [Vec::new(), Vec::new(), Vec::new()]);
+    for (_, o) in runs {
+        match &o.fate {
+            Fate::Held => held += 1,
+            Fate::Lost { t } => ends[0].push(*t),
+            Fate::Unresolved { t } => ends[1].push(*t),
+            Fate::Failed { t, .. } => ends[2].push(*t),
+        }
+    }
+    let of = |v: &mut Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        if v.is_empty() { "0".to_string() } else { format!("{} (median {:.2}, latest {:.2} µs)", v.len(), v[v.len() / 2], v[v.len() - 1]) }
+    };
+    let [l, u, f] = &mut ends;
+    format!("fates: held {held}, lost {}, unresolved {}, failed {}", of(l), of(u), of(f))
+}
+
+/// The stage log's account of a pair's read (`motion_core::trace`): the looks, those whose estimate is above the bound
+/// and those whose near end at one look is, and the worst three looks -- quantity, output time, estimate, SE, ν, and
+/// the near ends at the family's tail and at one look.
+pub(crate) fn worst_looks(read: &PairRead) -> String {
+    let m = read.reads.len();
+    let mut order: Vec<usize> = (0..m).collect();
+    order.sort_by(|&a, &b| read.reads[b].x.total_cmp(&read.reads[a].x));
+    let above = read.reads.iter().filter(|r| !(r.x <= 1.0)).count();
+    let one = read.reads.iter().filter(|r| r.x - quantile(r.nu, 1) * r.se >= 1.0).count();
+    let worst: Vec<String> = order
+        .iter()
+        .take(3)
+        .map(|&i| {
+            let (l, r) = (&read.looks[i], &read.reads[i]);
+            format!(
+                "{:?} at {:.1} x {:.3} se {:.3} ν {} near {:.3} (family) {:.3} (one look)",
+                l.quantity, l.at, r.x, r.se, r.nu, r.x - quantile(r.nu, m) * r.se, r.x - quantile(r.nu, 1) * r.se
+            )
+        })
+        .collect();
+    format!("{m} looks, {above} above the bound, {one} beyond at one look; worst {}", worst.join("; "))
+}
+
+/// The estimate of a quantity in the outputs.
+fn value_of(o: &Outputs, q: Quantity) -> Option<f64> {
+    estimate_of(o, q).map(|e| e.value)
+}
+
+/// The quantities a pair reads the step error of, in one order (the old engine's `STEPPED`): the loss, every shown
+/// row, the total T, and per lab axis the mean velocity and the push.
+fn stepped(rows: usize) -> Vec<Quantity> {
+    let mut q = vec![Quantity::Loss];
+    q.extend((0..rows).map(Quantity::Row));
+    q.push(Quantity::Temperature);
+    q.extend((0..3).map(Quantity::Velocity));
+    q.extend((0..3).map(Quantity::Push));
+    q
+}
+
+/// The pair's read (spec intro; the old engine's `read_step`, solve.rs l.2239–2253, and estimate.rs `between` at one
+/// time): both levels read at every output after t = 0; per output and per quantity (`stepped`) the square of the
+/// step error e = `richardson`(Q(τ) − Q(2τ), 2, `ORDER`) over its target there: the groups' own values
+/// x_g = g·e − (g − 1)·e_(−g), the mean of their products two by two (unbiased: no noise floor), its spread the
+/// jackknife of the same without each group; zero where within its own rounding. A read x of that relative to
+/// STEP_SHARE², ν the groups less one. `coarsest` the same trajectories at 4τ where run: the pair above's read of the
+/// same look, for the prediction (`decide::ahead`). The levels read through their tallies (`Tally`, the same groups).
+/// Work: the estimators'.
+pub(crate) fn pair(hbar_over_mass: f64, schedule: &Schedule, fine: &Tally, coarse: &Tally, coarsest: Option<&Tally>) -> PairRead {
+    let g = fine.groups();
+    let scales = Scales::of(photon_k2(&fine.runs), schedule.context.trap_frequencies, hbar_over_mass);
+    let context = &schedule.context;
+    let fl = |t: f64| fine.leaves(t, context);
+    let cl = |t: f64| coarse.leaves(t, context);
+    let ccl = |t: f64| coarsest.expect("held").leaves(t, context);
+    pair_core(schedule, g, &scales, &fl, &cl, coarsest.map(|_| &ccl as &(dyn Fn(f64) -> (Outputs, Vec<Outputs>, Work) + Sync)))
+}
+
+/// One output's levels and their leave-one-group-out values: the run level's, the companion's, the third's where held.
+struct Levels {
+    fine: (Outputs, Vec<Outputs>),
+    coarse: (Outputs, Vec<Outputs>),
+    coarsest: Option<(Outputs, Vec<Outputs>)>,
+}
+
+/// `pair` with each level read through `leaves(t)` at every output after t = 0 (`Schedule::stops`).
+pub(crate) fn pair_core(
+    schedule: &Schedule,
+    g: usize,
+    scales: &Scales,
+    fine_leaves: &(dyn Fn(f64) -> (Outputs, Vec<Outputs>, Work) + Sync),
+    coarse_leaves: &(dyn Fn(f64) -> (Outputs, Vec<Outputs>, Work) + Sync),
+    coarsest: Option<&(dyn Fn(f64) -> (Outputs, Vec<Outputs>, Work) + Sync)>,
+) -> PairRead {
+    let stops = &schedule.stops;
+    // Each output by itself (its runs' observations, its levels' estimates and leave-outs), on the pool; gathered in
+    // the outputs' order and their work summed in it, as one thread would.
+    let per: Vec<(Levels, Work)> = stops
+        .par_iter()
+        .map(|&t| {
+            let (f, fl, w1) = fine_leaves(t);
+            let (c, cl, w2) = coarse_leaves(t);
+            let (cc, w3) = match coarsest {
+                Some(leaves) => {
+                    let (o, l, w) = leaves(t);
+                    (Some((o, l)), w)
+                }
+                None => (None, Work::default()),
+            };
+            (Levels { fine: (f, fl), coarse: (c, cl), coarsest: cc }, w1 + w2 + w3)
+        })
+        .collect();
+    let mut work = Work::default();
+    let mut levels: Vec<Levels> = Vec::with_capacity(stops.len());
+    for (l, w) in per {
+        work += w;
+        levels.push(l);
+    }
+    let rows = levels.first().map_or(0, |l| l.fine.0.rows.len());
+    let bound = STEP_SHARE * STEP_SHARE;
+    let mut read = PairRead::default();
+    for (k, &t) in stops.iter().enumerate() {
+        let l = &levels[k];
+        let k_all = schedule.times.iter().position(|&x| x == t).expect("a stop is an output");
+        for q in stepped(rows) {
+            let Some(unit) = target(&l.fine.0, q, schedule.halves[k_all], scales).filter(|u| *u > 0.0) else { continue };
+            let level = |x: &Outputs, y: &Outputs| -> Option<f64> { Some(richardson(value_of(x, q)? - value_of(y, q)?, 2.0, ORDER as f64) / unit) };
+            // The look exists where the run level reads the quantity there; a pair that cannot read its error is a
+            // read of no number, never zero.
+            let own = time_read(g, &mut work, &|leave: Option<usize>| match leave {
+                None => level(&l.fine.0, &l.coarse.0),
+                Some(i) => level(&l.fine.1[i], &l.coarse.1[i]),
+            })
+            .unwrap_or(Read { x: f64::NAN, se: f64::NAN, nu: (g.max(1) - 1) as f64 });
+            let upper = l.coarsest.as_ref().and_then(|third| {
+                time_read(g, &mut work, &|leave: Option<usize>| match leave {
+                    None => level(&l.coarse.0, &third.0),
+                    Some(i) => level(&l.coarse.1[i], &third.1[i]),
+                })
+            });
+            read.looks.push(PairLook { at: t, quantity: q });
+            read.reads.push(Read { x: own.x / bound, se: own.se / bound, nu: own.nu });
+            read.upper.push(upper.map(|u| Read { x: u.x / bound, se: u.se / bound, nu: u.nu }));
+        }
+    }
+    read.work = work;
+    read
+}
+
+/// A read of the square of a per-group value at one output (the old engine's `mean_squares`, estimate.rs
+/// l.1500–1545, at one time): `value(leave)` the value on all the groups (`leave` none) or without group i; the groups'
+/// own values x_g = g·v − (g − 1)·v_(−g), the mean of their products two by two (unbiased), its spread the jackknife of
+/// the same without each group; zero where within its own rounding. None where some leave-out does not read it, or on
+/// fewer than two groups. Work: counted into `work`.
+fn time_read(g: usize, work: &mut Work, value: &dyn Fn(Option<usize>) -> Option<f64>) -> Option<Read> {
+    *work += Work((4 * g + 20) as f64);
+    if g < 2 {
+        return None;
+    }
+    let gf = g as f64;
+    let full = value(None)?;
+    let leave: Vec<f64> = (0..g).map(|i| value(Some(i))).collect::<Option<_>>()?;
+    let own: Vec<f64> = leave.iter().map(|x| gf * full - (gf - 1.0) * x).collect();
+    let magnitude: f64 = leave.iter().map(|x| gf * full.abs() + (gf - 1.0) * x.abs()).sum();
+    let (sum, squares) = own.iter().fold((0.0, 0.0), |(s, q2), x| (s + x, q2 + x * x));
+    // An estimate within its own rounding is none: zero, as one whose values are all zero reads. The rounding of the
+    // products' sums (`units::rounding`, γ_k = ku/(1 − ku), γ_a + γ_b ≤ γ_{a+b}), M = Σ m_i ≥ Σ|own_i|: each own_i
+    // two products and a subtraction, γ_3·m_i; `sum` g − 1 additions more, γ_{g+2}·M, so sum² within
+    // (2γ_{g+2} + γ_1)·M²; `squares` each own_i² within (2γ_3 + γ_1)·m_i², summed γ_{g+6}·M²; their difference γ_1 of
+    // 2M². In all γ_{3g+13}·M² ≤ 3γ_{g+7}·M², the floor.
+    let floor = 3.0 * rounding(g + 7) * magnitude * magnitude;
+    let rounded = |x: f64| if x.abs() <= floor { 0.0 } else { x };
+    let x = rounded(sum * sum - squares) / (gf * (gf - 1.0));
+    let se = if g >= 3 {
+        let left: Vec<f64> = own.iter().map(|o| rounded((sum - o).powi(2) - (squares - o * o)) / ((gf - 1.0) * (gf - 2.0))).collect();
+        jackknife(&left)
+    } else {
+        f64::INFINITY
+    };
+    Some(Read { x, se, nu: (g - 1) as f64 })
+}
+
+/// τ* from a pair's reads (plan l.418, K:230–233): τ·ρ^{−1/4}, ρ the worst look's estimate of c²/c_allowed² (a read
+/// is of c², c ∝ τ²); infinite where no look reads a step error.
+pub(crate) fn predicted(tau: f64, reads: &[Read]) -> f64 {
+    let worst = reads.iter().map(|r| r.x).fold(0.0_f64, larger);
+    if worst > 0.0 {
+        tau * worst.powf(-0.25)
+    } else {
+        f64::INFINITY
+    }
+}
+
+/// The pilot's first rung from the scout's reads at τ (plan l.418 with K:232, K:264, AUDIT2_FINAL D8): where they
+/// read clearly -- beyond or within (`step_verdict`) -- the rung τ* lands on (`predicted`); where they do not, the
+/// ladder's first, from which the pilot reads its way down as the old engine does (solve.rs l.1299–1309).
+pub(crate) fn first_rung(ladder: &Ladder, tau: f64, reads: &[Read]) -> usize {
+    match step_verdict(reads) {
+        Verdict::Unclear => ladder.first,
+        _ => ladder.onto(predicted(tau, reads)).unwrap_or(ladder.first),
+    }
+}
+
+/// The step errors c of the outputs (the quantity's unit; the far end of the reading), per output: each output's
+/// quantities under a target at their share there (`PairRead::share_at`) times their target; empty at t = 0.
+pub(crate) fn step_errors_at(read: &PairRead, schedule: &Schedule, outputs: &[Outputs], scales: &Scales) -> Vec<Vec<(Quantity, f64)>> {
+    outputs
+        .iter()
+        .enumerate()
+        .map(|(k, o)| {
+            if o.t == 0.0 {
+                return Vec::new();
+            }
+            quantities(o, schedule.halves[k], scales).into_iter().filter_map(|(q, _, target)| read.share_at(o.t, q).map(|c| (q, c * target))).collect()
+        })
+        .collect()
+}
+
+/// The trajectories no fewer than which the unseen share of a shown quantity is within its target: the least N with
+/// z²/(N + z²) ≤ ε (`motion_stats::unseen` at n = 0).
+pub(crate) fn unseen_count() -> f64 {
+    let z2 = CONFIDENCE * CONFIDENCE;
+    let mut n = (z2 * (1.0 - POPULATION_TARGET) / POPULATION_TARGET).ceil();
+    while unseen(0, n as u64, CONFIDENCE) > POPULATION_TARGET {
+        n += 1.0;
+    }
+    n
+}
+
+/// The pilot on G (spec §3). Owner: "步长 τ、c"; judgement "步长". Precondition: `model` the bought G; `scouted` the
+/// scout's readings and trajectories (they ran on G before the purchase: reused where no tables were bought).
+/// Guarantee: the stood level the least price among those read (`decide`); c per look; the rows' model error read on
+/// the stood level's trajectories (`model_error::Reading::on`), each level's decision priced with that level's.
+/// Work: the pairs' trajectories and the model error's reading, counted.
+pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &Scouted, outbox: &mut Outbox) -> Result<(Settled, ModelAccount, Work), String> {
+    let setup = runner.setup;
+    let schedule = runner.schedule;
+    let mut work = Work::default();
+    // The rows' model error, read on each level after its runs (FINAL §2.6, §2.7; `model_error::Reading`); unmeasured
+    // before the first.
+    let errors = std::cell::RefCell::new(ModelAccount::default());
+    // The scout's runs, reused where they are this model's own: they ran on G before the purchase, on the point fold,
+    // so only where no tables were bought. (τ bits, number) -> run.
+    let mut reusable: HashMap<(u64, u64), (Trajectory, Outcome)> = HashMap::new();
+    if model.tables().is_none() {
+        for run in &scouted.runs {
+            reusable.insert((scouted.tau.to_bits(), run.0.start.trajectory), run.clone());
+        }
+        for (run, o) in scouted.runs.iter().zip(&scouted.companions) {
+            reusable.insert(((2.0 * scouted.tau).to_bits(), run.0.start.trajectory), (run.0.clone(), o.clone()));
+        }
+    }
+    let assembly = Assembly { method: "先导中".into(), ..Assembly::default() };
+    let mut progress = Progress::default();
+    // Each level's tally, by τ: its runs from the first group on, read as they end (`Tally::add`).
+    let mut levels: HashMap<u64, Tally> = HashMap::new();
+    let mut level_runs = |tau: f64, groups: usize, work: &mut Work, levels: &mut HashMap<u64, Tally>, outbox: &mut Outbox| {
+        let tally = levels.entry(tau.to_bits()).or_insert_with(|| Tally::of_schedule(schedule, setup.initial()));
+        let numbers: Vec<u64> = numbers_of_groups(0, groups).into_iter().skip(tally.runs.len()).collect();
+        let (mut reused, mut missing) = (Vec::new(), Vec::new());
+        for n in numbers {
+            match reusable.remove(&(tau.to_bits(), n)) {
+                Some(run) => reused.push(run),
+                None => missing.push(n),
+            }
+        }
+        // Each chunk with the reused runs before its last, in the numbers' order.
+        let mut reused = reused.into_iter().peekable();
+        *work += runner.run_chunked(model, &missing, tau, &mut |chunk| {
+            let last = chunk.last().map_or(u64::MAX, |r| r.0.start.trajectory);
+            let mut runs: Vec<(Trajectory, Outcome)> = std::iter::from_fn(|| reused.next_if(|r| r.0.start.trajectory < last)).collect();
+            runs.extend(chunk);
+            runs.sort_by_key(|r| r.0.start.trajectory);
+            tally.add(runs);
+            let account = errors.borrow();
+            interim(runner, &Accounting { model, errors: Some(&account), settled: None }, &assembly, tally, tau, &mut progress, outbox)
+        });
+        tally.add(reused.collect());
+    };
+
+    let mut rung = first_rung(ladder, scouted.tau, &scouted.step_reads);
+    let mut groups = SCOUT_GROUPS;
+    let mut reading: Option<Reading> = None;
+    // The levels that may stand, each with its price (N − n)⁺·w.
+    let mut settled: Vec<(f64, Settled)> = Vec::new();
+    let mut read_at: HashMap<u64, PairRead> = HashMap::new();
+    let mut expect: Option<(decide::Way, Vec<(PairLook, f64)>)> = None;
+    let mut counted: Vec<(f64, f64, usize, usize, usize)> = Vec::new();
+    // Before any level may stand, the level read with the least largest step error (the fallback, FINAL §2.6).
+    let mut least_step: Option<(f64, Settled)> = None;
+    loop {
+        outbox.stage(Stage::Pilot { rung, tau: ladder.rungs[rung] });
+        let tau = ladder.rungs[rung];
+        let clock = trace::on().then(std::time::Instant::now);
+        // The level's paths, for the model error's reading on its trajectories (FINAL §2.7, step 13).
+        levels.entry(tau.to_bits()).or_insert_with(|| Tally::of_schedule(schedule, setup.initial())).keep_paths();
+        level_runs(tau, groups, &mut work, &mut levels, outbox);
+        level_runs(2.0 * tau, groups, &mut work, &mut levels, outbox);
+        let ran = clock.map(|c| c.elapsed().as_secs_f64());
+        let n = groups * motion_core::units::GROUP;
+        let (fine, coarse) = (&levels[&tau.to_bits()], &levels[&(2.0 * tau).to_bits()]);
+        // The third level where it holds the same trajectories (a level above read on as many groups): the prediction's.
+        let coarsest = levels.get(&(4.0 * tau).to_bits()).filter(|t| t.runs.len() == n);
+        let read_from = clock.map(|c| c.elapsed().as_secs_f64());
+        let read = pair(setup.hbar_over_mass, schedule, fine, coarse, coarsest);
+        trace::line("pilot", || {
+            let since = |x: Option<f64>| clock.map_or(0.0, |c| c.elapsed().as_secs_f64()) - x.unwrap_or(0.0);
+            let steps = |runs: &[(Trajectory, Outcome)]| runs.iter().map(|(_, o)| o.steps).sum::<u64>();
+            format!(
+                "rung {rung} τ {tau} µs, {} pairs ({} groups), steps τ {} + 2τ {}{}: {:?}; {}; {}; {:.2} s (the runs {:.2} s, the read {:.2} s)",
+                fine.runs.len(),
+                groups,
+                steps(&fine.runs),
+                steps(&coarse.runs),
+                if coarsest.is_some() { ", 4τ held" } else { "" },
+                read.verdict(),
+                fates(&fine.runs),
+                worst_looks(&read),
+                clock.map_or(0.0, |c| c.elapsed().as_secs_f64()),
+                ran.unwrap_or(0.0),
+                since(read_from)
+            )
+        });
+        work += read.work;
+        let per_us = work_per_us(&fine.runs);
+        let scales = Scales::of(photon_k2(&fine.runs), schedule.context.trap_frequencies, setup.hbar_over_mass);
+        let (outputs, w) = fine.outputs(schedule);
+        work += w;
+        // What the way taken last said this read would be, against what it is (the prediction's reader).
+        if let Some((way, said)) = expect.take() {
+            trace::line("pilot", || {
+                let mut pairs: Vec<(f64, f64, &PairLook)> = said.iter().filter_map(|(l, p)| read.looks.iter().position(|x| x == l).map(|i| (*p, read.far(i), l))).collect();
+                pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
+                let said_most = pairs.iter().map(|p| p.0).fold(0.0_f64, larger);
+                let read_most = pairs.iter().map(|p| p.1).fold(0.0_f64, larger);
+                let mut ratios: Vec<f64> = pairs.iter().filter(|p| p.0 >= 1.0).map(|p| p.1 / p.0).collect();
+                ratios.sort_by(f64::total_cmp);
+                let median = ratios.get(ratios.len() / 2).copied().unwrap_or(f64::NAN);
+                let top: Vec<String> = pairs.iter().take(3).map(|(p, r, l)| format!("{:?} at {:.1} {p:.3} -> {r:.3}", l.quantity, l.at)).collect();
+                format!(
+                    "rung {rung}: after {way:?}, the far end said against read: the largest {said_most:.3} -> {read_most:.3}; median read/said {median:.3} over {} looks said >= 1; {}",
+                    ratios.len(),
+                    top.join("; ")
+                )
+            });
+        }
+        // The ledger this level would book with each look's far end and the model's account given
+        // (`PairRead::share_with`).
+        let ledger_on = |far: &[f64], errors: &ModelAccount| -> Vec<motion_stats::Look> {
+            let step_errors = outputs
+                .iter()
+                .enumerate()
+                .map(|(k, o)| {
+                    if o.t == 0.0 {
+                        return Vec::new();
+                    }
+                    quantities(o, schedule.halves[k], &scales).into_iter().filter_map(|(q, _, target)| read.share_with(o.t, q, far).map(|c| (q, c * target))).collect()
+                })
+                .collect();
+            let held = Settled { tau, rung, step_errors, tally: Tally::default(), groups, short: false };
+            let accounting = Accounting { model, errors: Some(errors), settled: Some(&held) };
+            crate::product::ledger(schedule, &accounting, fine, &outputs, setup.hbar_over_mass).4
+        };
+        let count = |far: &[f64], start: usize| -> Option<usize> { outbox.beat(); crate::product::stop_count(&ledger_on(far, &errors.borrow()), n, start) };
+        // Standing's count in expectation over the reads' own distribution: each look's estimate and how its target
+        // follows it, in the ledger's order (the outputs after t = 0).
+        let drifts: Vec<crate::product::Drift> = {
+            use crate::product::{Aim, Drift};
+            let aim = |q: Quantity, k: Option<usize>| match q {
+                Quantity::Temperature => Aim::Temperature(scales.t_sc),
+                Quantity::Velocity(_) => Aim::Relative(scales.v_sc),
+                Quantity::Push(a) => Aim::Relative(scales.v_sc / k.map_or(1.0, |k| schedule.halves[k][a])),
+                _ => Aim::Fixed,
+            };
+            let mut all = Vec::new();
+            for (k, o) in outputs.iter().enumerate() {
+                if o.t == 0.0 {
+                    continue;
+                }
+                all.extend(quantities(o, schedule.halves[k], &scales).into_iter().map(|(q, e, _)| Drift { value: e.value, aim: aim(q, Some(k)), held: 1.0 - o.loss.value }));
+            }
+            all
+        };
+        let point = std::cell::Cell::new(None);
+        let stand = |far: &[f64], start: usize| -> Option<f64> {
+            // The pricing (41 drawn counts each) beats as it goes (`Outbox::beat`): no long silence (S10).
+            outbox.beat();
+            let e = crate::product::expected_count(&ledger_on(far, &errors.borrow()), &drifts, n, start);
+            point.set(e.map(|x| x.1));
+            e.map(|x| x.0)
+        };
+        let above: Vec<Option<Read>> = (0..read.reads.len())
+            .map(|i| read.upper.get(i).copied().flatten().or_else(|| read_at.get(&(2.0 * tau).to_bits()).and_then(|r| r.looks.iter().position(|l| *l == read.looks[i]).map(|j| r.reads[j]))))
+            .collect();
+        let ahead = decide::ahead(&read, &above);
+        let w_t = per_us * schedule.end;
+        let w_2t = work_per_us(&coarse.runs) * schedule.end;
+        let w_h = if w_2t > 0.0 { w_t * w_t / w_2t } else { 2.0 * w_t };
+        // The rows' model error (FINAL §2.6, §2.7) on this level's trajectories, its groups priced on this level's
+        // ledger; what this level's decision books.
+        {
+            let clock = std::time::Instant::now();
+            let paths = fine.paths().expect("each level keeps its paths");
+            let at = match &mut reading {
+                Some(r) => r.on(model, tau, paths, &mut || outbox.beat()),
+                None => {
+                    let duration = *setup.request.times_us.last().expect("a request's outputs");
+                    let (started, w) = Reading::start(setup, duration, model, tau, paths, &schedule.times, &mut || outbox.beat());
+                    reading = Some(started);
+                    w
+                }
+            };
+            work += at;
+            let r = reading.as_mut().expect("the reading started");
+            let price = |account: &ModelAccount| crate::product::stop_count(&ledger_on(&ahead.now, account), n, n);
+            work += r.more(model, &price, w_t, &mut || outbox.beat());
+            let account = r.account();
+            trace_reading(&format!("rung {rung} on {n} pairs"), r, &account, clock);
+            *errors.borrow_mut() = account;
+        }
+        let next = ladder.below(rung);
+        let doubled =(2 * groups * motion_core::units::GROUP) as u64 <= MOST_TRAJECTORIES;
+        let stood = settled.iter().map(|s| s.0).fold(f64::INFINITY, smaller);
+        let refusals = refused_steps(&fine.runs);
+        let priced = decide::price(&ahead, n, [w_t, w_2t, w_h], stood, doubled, next.is_some(), &count, &stand);
+        trace::line("pilot", || {
+            let worst = (0..ahead.now.len()).max_by(|&a, &b| ahead.now[a].total_cmp(&ahead.now[b]));
+            let look = worst.map_or("none".to_string(), |i| {
+                let (l, r) = (&read.looks[i], &read.reads[i]);
+                let up = above[i].map_or("none".to_string(), |u| format!("{:.3} se {:.3}", u.x, u.se));
+                format!(
+                    "{:?} at {:.1} x {:.3} se {:.3} nu {} above {up} mu {:.3}: F {:.3}, F_D {:.3}, F_F {:.3}",
+                    l.quantity,
+                    l.at,
+                    r.x,
+                    r.se,
+                    r.nu,
+                    decide::signal(r, above[i].as_ref()),
+                    ahead.now[i],
+                    ahead.double[i],
+                    ahead.finer[i]
+                )
+            });
+            let most = |v: &[f64]| v.iter().copied().fold(0.0_f64, larger);
+            let c = |x: Option<f64>| x.map_or("none".to_string(), |x| format!("{x:.0}"));
+            // Where standing has no count: the look whose room is gone (A < ε, A² + c² ≥ ε²), else the cap.
+            let blocked = if priced.counts[0].is_none() {
+                let ledger = ledger_on(&ahead.now, &errors.borrow());
+                let gone = ledger.iter().filter(|l| l.account.model < l.account.target && !(crate::product::room_of(l) > 0.0)).max_by(|a, b| (a.account.step / a.account.target).total_cmp(&(b.account.step / b.account.target)));
+                gone.map_or("; standing: no room-less look, the stop beyond the cap".to_string(), |l| {
+                    format!("; standing: no room at {:?} output {} (A {:.3e}, c {:.3e}, ε {:.3e})", l.quantity, l.output, l.account.model, l.account.step, l.account.target)
+                })
+            } else {
+                String::new()
+            };
+            format!(
+                "rung {rung}: {n} pairs{}: R_S {:.3e} (here N {}, on the read {}), R_D {:.3e} (N {}), R_F {:.3e} (N {}); w tau {w_t:.3e} 2tau {w_2t:.3e} tau/2 {w_h:.3e}; the largest F {:.3} F_D {:.3} F_F {:.3}; the worst look {look}: {}",
+                if refusals > 0 { format!(", {refusals} steps refused and halved") } else { String::new() },
+                priced.prices[0],
+                c(priced.counts[0]),
+                point.get().map_or("none".to_string(), |x: usize| x.to_string()),
+                priced.prices[1],
+                c(priced.counts[1]),
+                priced.prices[2],
+                c(priced.counts[2]),
+                most(&ahead.now),
+                most(&ahead.double),
+                most(&ahead.finer),
+                priced.way.map_or("the end".to_string(), |w| format!("{w:?}"))
+            ) + &blocked
+        });
+        // The level's largest step error read as a share of its target: what the fallback takes the least of.
+        let largest = (0..read.reads.len()).map(|i| read.step_share(i)).filter(|x| !x.is_nan()).fold(0.0, larger);
+        if let Some(c) = priced.counts[0] {
+            let here = (c - n as f64).max(0.0) * w_t;
+            let step_errors = step_errors_at(&read, schedule, &outputs, &scales);
+            counted.push((here, c, point.get().unwrap_or(0), rung, n));
+            settled.push((here, Settled { tau, rung, step_errors, tally: fine.clone(), groups, short: false }));
+        } else if settled.is_empty() && least_step.as_ref().is_none_or(|(l, _): &(f64, Settled)| largest.total_cmp(l).is_lt()) {
+            let step_errors = step_errors_at(&read, schedule, &outputs, &scales);
+            least_step = Some((largest, Settled { tau, rung, step_errors, tally: fine.clone(), groups, short: true }));
+        }
+        match priced.way {
+            Some(decide::Way::Double) => {
+                expect = Some((decide::Way::Double, read.looks.iter().cloned().zip(ahead.double.iter().copied()).collect()));
+                read_at.insert(tau.to_bits(), read);
+                groups *= 2;
+            }
+            Some(decide::Way::Finer) => {
+                expect = Some((decide::Way::Finer, read.looks.iter().cloned().zip(ahead.finer.iter().copied()).collect()));
+                read_at.insert(tau.to_bits(), read);
+                rung = next.expect("a rung below");
+            }
+            Some(decide::Way::Stand) | None => break,
+        }
+    }
+    let least = counted.iter().min_by(|a, b| a.0.total_cmp(&b.0)).copied();
+    let best = settled.into_iter().min_by(|a, b| a.0.total_cmp(&b.0)).map(|s| s.1);
+    let (chosen, largest) = match (best, least_step) {
+        (Some(s), _) => (s, None),
+        (None, Some((largest, s))) => (s, Some(largest)),
+        (None, None) => unreachable!("the pilot reads one level at least"),
+    };
+    // Stood: the model error is read on the stood level's trajectories, the result's (`Reading::on`: it keeps what is
+    // read among them, else reads them anew), and goes on where the stood level's ledger prices another group
+    // (`Reading::more`).
+    if let Some(mut more) = reading {
+        let clock = std::time::Instant::now();
+        work += more.on(model, chosen.tau, chosen.tally.paths().expect("each level keeps its paths"), &mut || outbox.beat());
+        let (outputs, w) = chosen.tally.outputs(schedule);
+        work += w;
+        let stood = chosen.tally.runs.len();
+        let price = |account: &ModelAccount| {
+            let accounting = Accounting { model, errors: Some(account), settled: Some(&chosen) };
+            crate::product::stop_count(&crate::product::ledger(schedule, &accounting, &chosen.tally, &outputs, setup.hbar_over_mass).4, stood, stood)
+        };
+        work += more.more(model, &price, work_per_us(&chosen.tally.runs) * schedule.end, &mut || outbox.beat());
+        let account = more.account();
+        trace_reading("the stood level", &more, &account, clock);
+        *errors.borrow_mut() = account;
+    }
+    trace::line("pilot", || match (least, largest) {
+        (Some((r, c, p, at, n)), _) => format!("stood at rung {at} on {n} pairs: R {r:.3e}, the product's count {c:.0} in expectation ({p} on the read)"),
+        (None, largest) => format!("no level read may stand: rung {} on {} groups taken, its largest step error {:.3} of its target", chosen.rung, chosen.groups, largest.unwrap_or(f64::NAN)),
+    });
+    Ok((chosen, errors.into_inner(), work))
+}
+
+/// The model error's reading in the run's trace: where it stands after `at`.
+fn trace_reading(at: &str, reading: &Reading, account: &ModelAccount, clock: std::time::Instant) {
+    trace::line("model error", || {
+        let done = reading.done();
+        format!(
+            "after {at}: {} groups, {} trajectories read ({} failed), {} points, the largest A {:.3} of its target; {:.2} s (F built in {:.2} s); flags: {}",
+            done.groups,
+            done.trajectories,
+            done.failed,
+            done.points,
+            done.largest,
+            clock.elapsed().as_secs_f64(),
+            done.build_s,
+            if account.flags.is_empty() { "none".to_string() } else { account.flags.join(" | ") }
+        )
+    });
+}
+
+mod decide;
+
+#[cfg(test)]
+mod tests;

@@ -40,6 +40,11 @@ test('every state is spelled one way, in trees, groups and labels',()=>{
 });
 test('known solver sentences are shown in Chinese; unknown text is kept',()=>{
   assert.equal(solverText('an unforeseen native message'),'an unforeseen native message');
+  // The hint of lost checkpoints (motion_adapter.rs `lost_checkpoints`) carries its first reason in these words.
+  const check='Returned population probabilities failed fixed trace/initial checks';
+  const hint=`2 个中间结果没有生成（首个原因：${check}），计算中途的显示因此少了这些更新；最终结果不受影响`;
+  assert.equal(solverText(hint),`2 个中间结果没有生成（首个原因：${solverText(check).replace(/。$/,'')}），计算中途的显示因此少了这些更新；最终结果不受影响`);
+  assert.match(solverText(check),/运动结果里加上丢失/);
 });
 // The reasons the solver formats, read from its source: every format
 // string with sample values for its placeholders, in order.

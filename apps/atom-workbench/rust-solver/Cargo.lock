@@ -6,18 +6,13 @@ version = 4
 name = "atom-lindblad"
 version = "0.1.0"
 dependencies = [
- "atom-motion",
  "atom-population-core",
+ "motion-atom",
+ "motion-core",
+ "motion-solve",
+ "motion-stats",
  "rayon",
  "serde",
- "serde_json",
-]
-
-[[package]]
-name = "atom-motion"
-version = "0.1.0"
-dependencies = [
- "rayon",
  "serde_json",
 ]
 
@@ -70,6 +65,61 @@ name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+
+[[package]]
+name = "motion-atom"
+version = "0.1.0"
+dependencies = [
+ "motion-core",
+ "serde_json",
+]
+
+[[package]]
+name = "motion-core"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
+name = "motion-model"
+version = "0.1.0"
+dependencies = [
+ "motion-atom",
+ "motion-core",
+ "serde_json",
+]
+
+[[package]]
+name = "motion-solve"
+version = "0.1.0"
+dependencies = [
+ "motion-atom",
+ "motion-core",
+ "motion-model",
+ "motion-stats",
+ "motion-step",
+ "rayon",
+ "serde_json",
+]
+
+[[package]]
+name = "motion-stats"
+version = "0.1.0"
+dependencies = [
+ "motion-core",
+]
+
+[[package]]
+name = "motion-step"
+version = "0.1.0"
+dependencies = [
+ "motion-atom",
+ "motion-core",
+ "motion-model",
+ "motion-stats",
+ "serde_json",
+]
 
 [[package]]
 name = "proc-macro2"

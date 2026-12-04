@@ -55,7 +55,7 @@ import {idMappingError} from './population-basis.js';
 import {installWindowChrome} from './window-chrome.js';
 import {formatElapsed,formatNumber,hyperfineLabel,idLabel,labelStateIds,remainingWords,signedInteger,stateLabel,subscript,withUnit} from './format.js';
 import {solverText} from './solver-words.js';
-import {WITHIN_BY_EVIDENCE,approximationTotal,errorPercent,exceedsNote,ledgerRows,outsideRuns,partialSentence,partialShort,resultTolerance,sampleBeyond,sampleErrors,withinSentence} from './accuracy.js';
+import {UNREAD,approximationTotal,errorPercent,exceedsNote,ledgerRows,outsideRuns,partialSentence,partialShort,resultTolerance,sampleBeyond,sampleErrors,sampleUnread,unreadSentence} from './accuracy.js';
 import {definitionNotes,modelNotes} from './model-notes.js';
 import {InlineName} from './inline-name.js';
 import {EXAMPLES,exampleScene} from './examples.js';
@@ -302,10 +302,12 @@ function solverStatus():[string,StatusWord,string?,string?]{
     const miss=trajectoryMiss(result),words=trajectory?both||(miss?`${miss}（超过 ${tolerance}）`:mean):mean,full=trajectory?[partial,mean].filter(Boolean).join(' · '):mean;
     return [`${head}${words?`：${words}`:trajectory?`（各时刻 ≤ ${tolerance}）`:''}`,'warning',undefined,words!==full?`${head}：${full}`:undefined];
   }
-  // A motion result says where it misses its target, where it lies outside its validated regime or
-  // its approximation ledger, and the device it fell back to.
+  // A motion result says where it misses its target, where its error is unread, where it lies outside its validated
+  // regime, what its ledger flags above a target, how many hints it carries (their words on 详情, apart from the flag),
+  // and the device it fell back to.
   if(motion){
-    const m=result.motion,marks=[partial,referenceSentence(result),m?.approximations.flagged??''].filter(Boolean),words=['运动已计算',...marks,partial?'':evidenceSentence(result),m?.deviceNote??''].filter(Boolean).join(' · ');
+    const m=result.motion,hints=m?.approximations.hints?.length??0;
+    const marks=[partial,unreadWords(result),referenceSentence(result),m?.approximations.flagged??'',hints?`另有 ${hints} 条提示（见详情）`:''].filter(Boolean),words=['运动已计算',...marks,m?.deviceNote??''].filter(Boolean).join(' · ');
     return [words,marks.length?'warning':'idle',elapsed,words];
   }
   if(resultPage()==='dynamics'){
@@ -321,12 +323,11 @@ function solverStatus():[string,StatusWord,string?,string?]{
 /** Where the trajectory misses its tolerance (ε, or a 3D motion's own target), in one sentence
  * (empty: nowhere, or no trajectory). */
 function trajectorySentence(result:DynamicsResult):string{
-  const errors=sampleErrors(result);return result.timesUs.length>1&&errors?partialSentence(result.timesUs,errors,sampleBeyond(result),dynamics().durationUnit,resultTolerance(result)):'';
+  const errors=sampleErrors(result);return result.timesUs.length>1&&errors?partialSentence(result.timesUs,errors,sampleBeyond(result),dynamics().durationUnit,resultTolerance(result),sampleUnread(result)):'';
 }
-/** A trajectory judged within its tolerance whose estimate reads above it somewhere: its largest such estimate and why it
- * stands (empty: none, or a partial one -- its sentence says it). */
-function evidenceSentence(result:DynamicsResult):string{
-  const errors=sampleErrors(result);return result.timesUs.length>1&&errors?withinSentence(errors,sampleBeyond(result),resultTolerance(result)):'';
+/** Where the trajectory's error is unread, in one sentence (empty: nowhere, or no trajectory). */
+function unreadWords(result:DynamicsResult):string{
+  return result.timesUs.length>1?unreadSentence(result.timesUs,sampleUnread(result),dynamics().durationUnit):'';
 }
 /** Where a motion result lies outside the semiclassical method's validated regime (k_B T ≥
  * SEMICLASSICAL_REGIME ħω on every axis): a reference only there (empty: nowhere). */
@@ -1053,7 +1054,7 @@ function invalidateObsoletePopulation():void{
 function paintLevelPopulations(snapshot:ReturnType<typeof populationSnapshot>):void{
   const result=currentResult();
   patchLevelPopulations($('levels-chart'),{populations:snapshot.populations,mean:meanPopulationsInView(),label:snapshot.label,meanLabel:meanSymbol(),initialId:singleInitialId(),
-    note:snapshot.outside&&snapshot.tolerance!==undefined?exceedsNote(snapshot.error,snapshot.tolerance):snapshot.within&&snapshot.error!=null&&snapshot.tolerance!==undefined?`（估计误差 ${errorPercent(snapshot.error)}，高于 ${errorPercent(snapshot.tolerance)}，${WITHIN_BY_EVIDENCE}）`:'',
+    note:snapshot.outside&&snapshot.tolerance!==undefined?exceedsNote(snapshot.error,snapshot.tolerance):snapshot.unread?`（估计误差${UNREAD}）`:'',
     meanNote:result?.mean.converged&&!result.mean.withinTolerance?exceedsNote(result.mean.estimatedError,POPULATION_TOLERANCE):''});
 }
 function refreshPopulationOnly():void{
@@ -1159,14 +1160,14 @@ function meanPopulationsInView(a=latestAnalysis):Record<string,number>|undefined
 }
 /** The populations the levels chart is coloured by, what they are, and their estimated error with the tolerance it
  * is tested against: p̄(T)'s (ε), or the chosen sample's (the trajectory's own, `resultTolerance`). */
-function populationSnapshot():{populations?:Record<string,number>;label:string;timeUs?:number;error?:number|null;outside?:boolean;within?:boolean;tolerance?:number;loss?:number}{
+function populationSnapshot():{populations?:Record<string,number>;label:string;timeUs?:number;error?:number|null;outside?:boolean;unread?:boolean;tolerance?:number;loss?:number}{
   const result=currentResult();
   if(!result)return {label:currentSolverBusy()?'计算中':'待计算'};
   if(populationMode==='mean'){const populations=meanPopulationsInView(),s=result.mean;return s?.converged&&s.populations?{populations,label:populations?meanSymbol(result):'当前背景布居未定义',error:s.estimatedError,outside:!s.withinTolerance,tolerance:POPULATION_TOLERANCE}:{label:`${meanName()}未解析`};}
   const index=populationTimeIndex<0?result.timesUs.length-1:Math.min(populationTimeIndex,result.timesUs.length-1),timeUs=result.timesUs[index]??0;
   const tolerance=resultTolerance(result),error=sampleErrors(result)?.[index],beyond=sampleBeyond(result)[index]===true;
-  const accuracy=error===undefined?{}:{error,outside:beyond,within:!beyond&&error>tolerance,tolerance};
-  // A motion result's populations are those of the atom still held; 丢失 is the rest.
+  const accuracy=error===undefined?{}:{error,outside:beyond,unread:error===null,tolerance};
+  // A motion result's populations are the probabilities of being held and in each state; with 丢失 they add up to one.
   const loss=result.motion?{loss:result.motion.lossProbability[index]!}:{};
   // p(t) is in the model basis; on the chart's states it reads by id only while the bases'
   // difference stays within the population accuracy (population-basis.ts).
@@ -1191,35 +1192,40 @@ function solverDetails():string{
     // A motion result: the device it ran on (and why, when it fell back), its trajectories and time step.
     ...(motion?[readout('计算设备',motion.device.toUpperCase()),...(motion.deviceNote?[`<p class="horizon-note">${esc(motion.deviceNote)}</p>`]:[]),
       readout('轨迹',`${motion.trajectories} 条 · 时间步长 ${withUnit(motion.timeStepUs,'μs',{digits:3})}`)]:[]),
-    ...(accuracy?[readout('布居误差估计',accuracy.status==='estimated-partial'?`最大 ${small(accuracy.estimatedMaximumError)}，部分时刻超过目标 ${small(accuracy.requestedTolerance)}`:accuracy.estimatedMaximumError>accuracy.requestedTolerance?`最大 ${small(accuracy.estimatedMaximumError)}（高于目标 ${small(accuracy.requestedTolerance)}），${WITHIN_BY_EVIDENCE}`:`≤ ${small(accuracy.estimatedMaximumError)}（目标 ${small(accuracy.requestedTolerance)}）`)]:[]),
-    ...(accuracy?.status==='estimated-partial'?[`<p class="horizon-note">${esc([trajectorySentence(result),accuracy.reason?solverText(accuracy.reason):''].filter(Boolean).join('。'))}</p>`]:[]),
+    // The largest error read, above the target at some samples or not, and how many samples' errors are unread.
+    ...(accuracy?[readout('布居误差估计',[accuracy.beyond?`最大 ${small(accuracy.estimatedMaximumError)}，部分时刻超过目标 ${small(accuracy.requestedTolerance)}`:`≤ ${small(accuracy.estimatedMaximumError)}（目标 ${small(accuracy.requestedTolerance)}）`,
+      ...(accuracy.unread?[`${accuracy.unread.length} 个时刻${UNREAD}`]:[])].join('；'))]:[]),
+    ...(accuracy?.status==='estimated-partial'?[`<p class="horizon-note">${esc([trajectorySentence(result),unreadWords(result),accuracy.reason?solverText(accuracy.reason):''].filter(Boolean).join('。'))}</p>`]:[]),
     ...(result.mean.converged&&result.mean.estimatedError!==null?[readout('长期布居误差估计',result.mean.withinTolerance?`≤ ${small(result.mean.estimatedError)}（目标 ${small(POPULATION_TOLERANCE)}）`:`${small(result.mean.estimatedError)}，超过目标 ${small(POPULATION_TOLERANCE)}`)]:[]),
     readout('概率守恒误差',small(result.validation.maxTraceError)),readout('最小布居',small(result.validation.minPopulation)),
     // p̄(T) at a T shorter than this is still relaxing.
     ...(result.mean?.slowestRelaxationUs!=null?[readout('最慢弛豫时间',(()=>{const unit=timeDisplayUnit(result.mean.slowestRelaxationUs!);return withUnit(result.mean.slowestRelaxationUs!*unit.factor,unit.name,{digits:3});})())]:[]),
-    // Its approximation ledger: the approximations' totals against their targets, and whether
-    // an output's total error exceeds a target (`flagged`).
+    // Its approximation ledger: the approximations' totals against their targets, whether an output's total error
+    // exceeds a target (`flagged`), and apart from it each hint (`hints`: no error above a target, so said as 提示).
     // The largest item on a line of its own: its label is a sentence of the engine's, longer than a readout's row.
     ...(motion?[readout('近似误差',approximationTotal(motion.approximations)),...largestApproximation(motion.approximations),
       ...(motion.approximations.flagged?[`<p class="horizon-note">${esc(motion.approximations.flagged)}</p>`]:[]),
+      ...(motion.approximations.hints??[]).map(hint=>`<p class="ledger-note ledger-hint">提示：${esc(solverText(hint))}</p>`),
       // What the setup's initial ensemble leaves out: true of the setup, no error of the solve's, so no warning; beside the ledger.
       ...(motion.approximations.note?[`<p class="ledger-note">${esc(motion.approximations.note)}</p>`]:[])]:[]),
   ].join(''):'';
   const notes=result?[...(result.method?[`时间演化：${solverText(result.method)}`]:[]),...(result.mean.method?[`长期布居：${solverText(result.mean.method)}`]:[]),...(result.mean.reason?[solverText(result.mean.reason)]:[]),...result.assumptions.map(labelStateIds)]:[];
   return `<section class="solver-details"><h4>计算详情</h4>${error?`<p class="solver-error">${esc(solverText(error))}</p>`:''}${result?`<div class="form solver-readouts">${rows}</div>${motion?approximationLedger(motion.approximations):''}${notes.map(text=>`<p>${esc(text)}</p>`).join('')}`:'<p>没有当前参数的求解结果。</p>'}${failureRecords.length?'<button data-export-solver-failures>导出失败记录</button>':''}</section>`;
 }
-/** A ledger's largest item -- its first --, named by its `label`, on a line of its own (none in an empty ledger). */
+/** The largest of a ledger's items (the first of equals; none in an empty ledger). */
+function largestItem<T extends {estimate:number}>(items:readonly T[]):T|undefined{return items.reduce<T|undefined>((a,b)=>!a||b.estimate>a.estimate?b:a,undefined);}
+/** A ledger's largest item, named by its `label`, on a line of its own (none in an empty ledger). */
 function largestApproximation(ledger:ApproximationLedger):string[]{
-  const [largest]=ledger.items;
+  const largest=largestItem(ledger.items);
   return largest?[`<p class="ledger-note">最大一项：${esc(largest.label)} ${errorPercent(largest.estimate)}</p>`]:[];
 }
 /** A motion result's approximation ledger (solver-types.ts ApproximationLedger): each approximation, its estimated
- * error and what the engine did about it, from the largest down as the engine lists them, at the column's one
- * precision (accuracy.ts `ledgerRows`).
+ * error and what the engine did about it, in the engine's order, at the column's one precision (accuracy.ts
+ * `ledgerRows`).
  * The items that read zero there close the table in one line: their number, the half unit of the last place they
  * all lie under, and the largest of them. The totals above are the engine's; nothing is summed here. */
 function approximationLedger(ledger:ApproximationLedger):string{
-  const {places,listed,rest}=ledgerRows(ledger.items),[largest]=rest;
+  const {places,listed,rest}=ledgerRows(ledger.items),largest=largestItem(rest);
   ledgerShown=listed.map((item,at)=>({key:String(at),label:item.label,error:`${formatNumber(item.estimate*100,{places})}%`,action:item.action}));
   const closing=largest?`<p class="note wrap ledger-rest">${rest.length} 项各不到 ${formatNumber(.5*10**-places,{digits:1})}%，不逐项列出；其中最大的一项：${esc(largest.label)}，${errorPercent(largest.estimate)}</p>`:'';
   return ledger.items.length?`<div class="ledger-slot"></div>${closing}`:'';
@@ -1296,12 +1302,11 @@ function populationToolbar():void{
     (p&&snap.loss!==undefined?`<span class="population-total">${LOSS_CURVE.label} <b class="slot percent">${populationPercent(snap.loss)}</b></span>`:'');
   if(populationTotals.innerHTML!==markup)populationTotals.innerHTML=markup;
   const uncoloured=!!result&&!p&&populationMode==='time';populationNote.textContent=uncoloured?snap.label:'';populationNote.hidden=!uncoloured;
-  // Marked where the solver judged the sample beyond its tolerance; an estimate above it judged within shown as it reads,
-  // and why it stands (the semiclassical motion's statistics' evidence over all its samples together).
-  const tolerance=p&&(snap.outside===true||snap.within===true)?snap.tolerance:undefined,marked=tolerance!==undefined&&snap.outside===true,shown=tolerance!==undefined;
-  const words=!shown?'':`${marked?'⚠ ':''}估计误差 ${snap.error==null?'未知':errorPercent(snap.error)}`;
+  // Marked where the sample's error is above its tolerance, or unread (no number, never taken as within).
+  const tolerance=p&&(snap.outside===true||snap.unread===true)?snap.tolerance:undefined,marked=tolerance!==undefined&&snap.outside===true,shown=tolerance!==undefined;
+  const words=!shown?'':marked?`⚠ 估计误差 ${snap.error==null?'未知':errorPercent(snap.error)}`:`估计误差${UNREAD}`;
   if(populationAccuracy.textContent!==words)populationAccuracy.textContent=words;populationAccuracy.hidden=!shown;
-  populationAccuracy.title=!shown?'':marked?`${snap.label} 的估计误差超过 ${errorPercent(tolerance)}；能级仍按算出的布居着色`:`${snap.label} 的估计误差高于 ${errorPercent(tolerance)}，${WITHIN_BY_EVIDENCE}`;
+  populationAccuracy.title=!shown?'':marked?`${snap.label} 的估计误差超过 ${errorPercent(tolerance)}；能级仍按算出的布居着色`:`${snap.label} 的估计误差${UNREAD}（不当作零）；能级仍按算出的布居着色`;
 }
 
 // ---------------------------------------------------------------- 布居演化
@@ -1418,19 +1423,21 @@ function renderDynamics(a:Analysis):void{
     const series=motion&&motionSeries(motion);
     host.innerHTML=series?seriesChart(raw!.timesUs,series,d.durationUnit,marks):waiting;if(series)unbindPopulation=bindSeries(host,raw!.timesUs,series,d.durationUnit,marks);
     caption(!motion?'':MOTION_AXES.map(axis=>legendEntry(AXIS_INKS[axis],`${axis} 轴`)).join('')+legendEntry(TOTAL_INK,'总温度（三轴的平均）',false,TOTAL_WIDTH)+
-      '<span class="population-legend">上：温度 T = m·Var(v)/k_B，悬停读数为 T ± 标准误差；下：n̄</span>'+referenceLegend+flaggedLegend);return;
+      '<span class="population-legend">上：温度 T = m·Var(v)/k_B，悬停读数：总温度 ± 总误差，各轴 T ± 统计区间；下：n̄</span>'+referenceLegend+flaggedLegend);return;
   }
   if(shown==='velocity'){
     const series=motion&&velocitySeries(motion);
     host.innerHTML=series?seriesChart(raw!.timesUs,series,d.durationUnit,marks):waiting;if(series)unbindPopulation=bindSeries(host,raw!.timesUs,series,d.durationUnit,marks);
     caption(!motion?'':MOTION_AXES.map(axis=>legendEntry(AXIS_INKS[axis],`${axis} 轴`)).join('')+
-      '<span class="population-legend">上：仍在光阱中的原子的平均速度 ⟨v⟩；下：推力 a = d⟨v⟩/dt（平均加速度）；悬停读数为值 ± 标准误差</span>'+referenceLegend+flaggedLegend);return;
+      '<span class="population-legend">上：仍在光阱中的原子的平均速度 ⟨v⟩；下：推力 a = d⟨v⟩/dt（平均加速度）；悬停读数为值 ± 总误差</span>'+referenceLegend+flaggedLegend);return;
   }
   if(distribution){
     // A listed time outside the validated regime is a reference only: said in its legend.
     const listing=motion&&distributions(motion,distribution,distributionAxis),last=listing?listing.samples.length-1:0,listed=listing?[last,...(motionCompare===undefined?[]:[motionCompare])]:[];
     const names=listing?listed.map(i=>{const sample=listing.samples[i]!,time=`t = ${durationText(raw!.timesUs[sample]!,d.durationUnit)}${reference?.[sample]?'（仅供参考）':''}`;
-      return distribution==='momentum'?`${time} · T = ${formatNumber(motion!.temperatureUK[distributionAxis]![sample]!,{digits:4})} μK`:`${time} · 均方根位置 ${lengthText(rootMeanSquare(listing,i))}`;}):[];
+      // T has no estimate with fewer than two atoms held: said, never a number.
+      const t=motion!.temperatureUK[distributionAxis]![sample]??null;
+      return distribution==='momentum'?`${time} · ${t===null?`T ${UNREAD}`:`T = ${formatNumber(t,{digits:4})} μK`}`:`${time} · 均方根位置 ${lengthText(rootMeanSquare(listing,i))}`;}):[];
     host.innerHTML=motion?distributionChart(motion,distribution,listed,distributionAxis):waiting;if(motion)unbindPopulation=bindDistribution(host,motion,distribution,listed,names,distributionAxis);
     caption(names.map((words,k)=>legendEntry(MOTION_INKS[k]!,words,k>0)).join('')+flaggedLegend);return;
   }

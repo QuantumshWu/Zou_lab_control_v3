@@ -32,3 +32,5 @@ __pycache__/
 /bin/ai.old/
 # Atom Workbench is a standalone release artifact; its sources live in apps/.
 /atom_workbench.exe
+# The motion research scripts' machine settings (tools/motion_local.example.ps1).
+/tools/motion_local.ps1

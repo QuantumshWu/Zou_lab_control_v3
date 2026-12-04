@@ -12,9 +12,10 @@ const sha=file=>createHash('sha256').update(fs.readFileSync(file)).digest('hex')
 const git=(cwd,args)=>{const result=spawnSync('git',['-C',cwd,...args],{encoding:'utf8',windowsHide:true});return result.status===0?result.stdout.trim():null;};
 export const within=(root,file)=>{const relative=path.relative(root,file);return relative===''||(!relative.startsWith('..'+path.sep)&&relative!=='..'&&!path.isAbsolute(relative));};
 export function resolveUiSource(){
-  const common=git(workbenchRoot,['rev-parse','--path-format=absolute','--git-common-dir']);
-  if(!process.env.ZLC_V3_UI_ROOT&&!common)throw Error('Cannot locate primary v3 UI; set ZLC_V3_UI_ROOT');
-  const uiRoot=fs.realpathSync(path.resolve(process.env.ZLC_V3_UI_ROOT??path.join(path.dirname(common),'apps/desktop/ui')));
+  // This checkout's own apps/desktop/ui (the same commit as the workbench); another checkout's only when
+  // ZLC_V3_UI_ROOT names it. (In the primary checkout this is the same directory as before.)
+  if(!process.env.ZLC_V3_UI_ROOT&&!fs.existsSync(worktreeUiRoot))throw Error('Cannot locate v3 UI; set ZLC_V3_UI_ROOT');
+  const uiRoot=fs.realpathSync(path.resolve(process.env.ZLC_V3_UI_ROOT??worktreeUiRoot));
   for(const name of ['src/fluent/spin.ts','src/fluent/tree_combo.ts','src/scale.ts','src/title_bar.ts','tokens.css','fluent.css','title_bar.css'])if(!fs.existsSync(path.join(uiRoot,name)))throw Error(`v3 UI source missing ${name}; set ZLC_V3_UI_ROOT to its complete apps/desktop/ui directory`);
   const repositoryRoot=git(uiRoot,['rev-parse','--show-toplevel']);
   const iconPath=path.join(repositoryRoot??path.resolve(workbenchRoot,'../..'),'crates/zlc-desktop/assets/zlc.ico');

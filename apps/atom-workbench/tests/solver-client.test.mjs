@@ -7,7 +7,7 @@ import {DynamicsClient,normalizeDynamicsResult} from '../dist/js/atom-workbench/
 import {POPULATION_TOLERANCE,defaultScene} from '../dist/js/atom-workbench/src/types.js';
 import {buildFullMasterModel} from '../dist/js/atom-workbench/src/full-master-model.js';
 import {FULL_MODEL_SCHEMA,HTTP_PROTOCOL,NATIVE_PROTOCOL} from '../dist/js/atom-workbench/src/solver-protocol.js';
-import {HORIZONS,entryAt,motionResult,nativeResult} from './native-result.mjs';
+import {HORIZONS,entryAt,nativeResult,v4Result} from './native-result.mjs';
 import {CurrentResults} from '../dist/js/atom-workbench/src/current-results.js';
 import {horizonRecords,keptCheckpoint} from '../dist/js/atom-workbench/src/solve-plan.js';
 import {exampleScene} from '../dist/js/atom-workbench/src/examples.js';
@@ -87,7 +87,8 @@ test('a motion solve\'s stages are read strictly and handed on in order beside i
  const mock=transport(),client=new DynamicsClient({fetch:mock.fetch,debounceMs:0,clientId:'stages'});t.after(()=>client.dispose());
  const pending=client.solve(scene,scene.dynamics,{onProgress:()=>{},onStage:stage=>stages.push(stage)});await waitCalls(mock,1);
  const stream=streamReply(mock.calls[0]),request=mock.calls[0].body.request;
- const sent=[{step:'select'},{step:'model'},{step:'scout',stepUs:3.3},{step:'pilot',stepUs:1.65},{step:'product',stepUs:1.65,batch:1,trajectories:88,want:176,worst:1.85},{step:'product',stepUs:1.65,batch:2,trajectories:176,want:192}];
+ // The 8-state engine's product sends its step alone (motion_adapter.rs `stage`); a batch, where sent, is read whole.
+ const sent=[{step:'model'},{step:'scout',stepUs:3.3},{step:'pilot',stepUs:1.65},{step:'product',stepUs:1.65},{step:'product',stepUs:1.65,batch:1,trajectories:88,want:176,worst:1.85},{step:'product',stepUs:1.65,batch:2,trajectories:176,want:192}];
  for(const stage of sent)stream.send({type:'stage',data:{request,stage}});
  stream.send({type:'checkpoint',data:checkpoint(scene,request,[0,.007,.001])});
  const final=checkpoint(scene,request,[0,.002,.001]);delete final.progress;stream.send({type:'result',data:final});stream.close();
@@ -95,12 +96,15 @@ test('a motion solve\'s stages are read strictly and handed on in order beside i
  const read=sent.map(({batch,trajectories,want,worst,...rest})=>batch?{...rest,batch:{number:batch,trajectories,want,...(worst===undefined?{}:{worst})}}:rest);
  await pending;assert.deepEqual(stages,read);
  for(const [label,stage,other] of [
-   ['a stage of another request',{step:'select'},true],
+   ['a stage of another request',{step:'model'},true],
+   ['the selection, a step no more',{step:'select'}],
    ['an unknown step',{step:'warmup'}],
    ['a rung before the scout',{step:'model',stepUs:1}],
    ['a pilot without its rung',{step:'pilot'}],
    ['a batch that brings no trajectory',{step:'product',stepUs:1,batch:1,trajectories:88,want:88}],
    ['a batch numbered from 0',{step:'product',stepUs:1,batch:0,trajectories:88,want:176}],
+   ['a batch without its numbers',{step:'product',stepUs:1,batch:1}],['numbers without their batch',{step:'product',stepUs:1,trajectories:88,want:176}],
+   ['a worst without its batch',{step:'product',stepUs:1,worst:1.2}],['a product without its rung',{step:'product'}],
    ['a worst that is no number',{step:'product',stepUs:1,batch:1,trajectories:88,want:176,worst:null}],
    ['a field no step has',{step:'scout',stepUs:1,trajectories:8}],
  ]){
@@ -127,9 +131,9 @@ test('the stream speaks checkpoints and one final result only',async t=>{
 test('a checkpoint may carry its run\'s estimate of the time left; a final result, or anything but a finite number ≥ 0, is refused',()=>{
  // One reader for both: a population checkpoint and a motion checkpoint.
  const scene=scenario(),request={clientId:'eta',sequence:1},population=()=>checkpoint(scene,request,[0,.02,.01]);
- const pgc=exampleScene('pgc3d');pgc.dynamics.samples=3;const motion=motionRequest(pgc.dynamics);
- const moving=()=>{const states=buildFullMasterModel(pgc,pgc.dynamics).states,timesUs=[0,pgc.dynamics.durationUs/2,pgc.dynamics.durationUs];
-   return {...motionResult({states,initialIndex:states.findIndex(s=>s.id===pgc.dynamics.initialStateId),timesUs}),progress:true};};
+ // The motion checkpoint: the real v4 sample (native-result.mjs `V4_SAMPLES.tilt0`) marked as progress.
+ const pgc=exampleScene('pgc3d');Object.assign(pgc.dynamics,{samples:11,durationUs:1000});const motion=motionRequest(pgc.dynamics);
+ const moving=()=>({...v4Result('tilt0',buildFullMasterModel(pgc,pgc.dynamics).states),progress:true});
  const left=(data,ms)=>{data.diagnostics.estimatedRemainingMs=ms;return data;};
  for(const [what,make,read] of [['population',population,data=>normalizeDynamicsResult(data,scene)],['motion',moving,data=>normalizeDynamicsResult(data,pgc,undefined,undefined,motion)]]){
    assert.equal(read(make()).metrics.estimatedRemainingMs,undefined,`${what}: none before the run's history supports one`);

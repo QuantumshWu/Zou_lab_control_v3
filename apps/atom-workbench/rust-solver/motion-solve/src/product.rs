@@ -1,0 +1,496 @@
+//! The product run (spec `18_solve.md` §4; owner of "批次与停", `20_ownership.md` §1).
+//!
+//! - Whole groups in batches at the settled τ, one level, every trajectory to the run's end; the pilot's run-level
+//!   trajectories are the first groups.
+//! - After each batch: read at the outputs (the runs reduced as they end, `Tally::add`); the stop by `15_stats.md` §6
+//!   (`Ledger::stop`).
+//! - **A batch's size**: the trajectories each look needs, n·(S/√(ε² − A² − c²))², at most doubling the total a batch;
+//!   on the shown quantities no fewer than the unseen share gives (`pilot::unseen_count`). Where the needs are met and
+//!   the stop not yet reached (a need read at N, the look read again at more), one group.
+//! - **Stop** (FINAL §2.8): every chased look's whole account √(A² + c² + S²) within its target -- the error the
+//!   result shows; or `MOST_TRAJECTORIES`. A look with A² + c² ≥ ε², which no
+//!   trajectory count lowers, is not chased; nor is an unread one (fewer than two groups read it: a held atoms'
+//!   quantity where almost none is held); the ledger flags both.
+
+use motion_core::larger;
+use crate::looks::{held_target, read_of, interval, kind, need_on, own_interval, quantities, relative_target, temperature_target, ModelAccount, Scales, Strict, MODEL_INVALID, UNMEASURED};
+use crate::messages::{Outbox, Stage};
+use crate::observe::{photon_k2, Schedule};
+use crate::pilot::{unseen_count, Settled};
+use crate::result::{assemble, Assembly};
+use crate::runs::{numbers_of_groups, Runner};
+use crate::checkpoint::Progress;
+use crate::tally::Tally;
+use motion_core::units::{GROUP, MOST_TRAJECTORIES};
+use motion_core::Work;
+use motion_model::Model;
+use motion_stats::{Account, Item, Ledger, Look, Outputs, Quantity, Verdict};
+use std::time::Instant;
+
+/// The product's trajectories and its ledger.
+#[derive(Clone, Debug)]
+pub(crate) struct Run {
+    /// The run level's tally: every trajectory, read at the outputs.
+    pub tally: Tally,
+    pub ledger: Ledger,
+    /// The outputs on every trajectory.
+    pub outputs: Vec<Outputs>,
+}
+
+/// The next batch's size from the looks' needs (spec §4). Guarantee: at most the current total; whole groups; within
+/// `MOST_TRAJECTORIES`; one group at least while below the cap. Work: a few per look.
+pub(crate) fn batch_size(current: usize, needs: &[f64]) -> usize {
+    let room = (MOST_TRAJECTORIES as usize).saturating_sub(current);
+    let need = needs.iter().copied().fold(0.0_f64, larger).ceil();
+    let want = if need > current as f64 { (need - current as f64).min(current as f64) as usize } else { GROUP };
+    let whole = want.div_ceil(GROUP) * GROUP;
+    let capped = whole.min(current.max(GROUP)).min(room);
+    capped / GROUP * GROUP
+}
+
+/// The trajectories the product stops at (`LIMIT_P_pilot_spread.md` §4.2 item 2) on these
+/// accounts, its own stop (`Ledger::stop`) and its own batches (`batch_size` on `need_on`, the unseen share's count
+/// beside), each look's statistics carried from the `read_on` trajectories it was read on as N^{−1/2}, its groups
+/// as N/`GROUP`; from `start` trajectories. None where some look the model leaves room in (A < ε) has none left
+/// (A² + c² ≥ ε²: not standable, spec item 3), or the stop is not reached by `MOST_TRAJECTORIES`. A look with A ≥ ε
+/// is not chased, as the product's. Work: a few per look per batch, none counted.
+pub(crate) fn stop_count(looks: &[Look], read_on: usize, start: usize) -> Option<usize> {
+    if looks.iter().any(|l| l.account.model < l.account.target && room_of(l) <= 0.0) {
+        return None;
+    }
+    drawn_count(looks, None, read_on, start)
+}
+
+/// A look's room ε² − A² − c².
+pub(crate) fn room_of(l: &Look) -> f64 {
+    l.account.target * l.account.target - l.account.model * l.account.model - l.account.step * l.account.step
+}
+
+/// How a look's target moves (`LIMIT_P_pilot_spread.md` §11) with its estimate -- the rows and the
+/// loss not; the total T by `temperature_target`; the velocity and the push by `relative_target` on their floors;
+/// each of these over its held share (`looks::held_target`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Aim {
+    Fixed,
+    Temperature(f64),
+    Relative(f64),
+}
+
+/// A look's estimate and how its target follows it (§11), in the ledger's order of looks.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Drift {
+    pub value: f64,
+    pub aim: Aim,
+    /// The held share 1 − L at the look's output.
+    pub held: f64,
+}
+
+/// The count on one draw (z, w) of the reads' own distribution (§11.1 item 3), or on the read itself (none): at N,
+/// with f = n/N, the estimate x̂ + z·(se/√w)·√(1 − f), the target by its aim there, the SE se·√(f·(f + (1 − f)/w)).
+/// None where a chased look's room is gone at some N read, or the stop is not reached by `MOST_TRAJECTORIES`.
+fn drawn_count(looks: &[Look], draw: Option<(&[Drift], f64, f64)>, read_on: usize, start: usize) -> Option<usize> {
+    // The looks a count can bring within (`ledger`'s chased looks).
+    let chased: Vec<(usize, &Look)> = looks.iter().enumerate().filter(|(_, l)| room_of(l) > 0.0 && l.read.se.is_finite()).collect();
+    let at = |n: usize| -> Option<(Verdict, Vec<f64>)> {
+        let f = read_on as f64 / n as f64;
+        let mut needs = vec![unseen_count()];
+        let mut scaled = Vec::with_capacity(chased.len());
+        for &(i, l) in &chased {
+            let (spread, target) = match draw {
+                None => (f.sqrt(), l.account.target),
+                Some((drifts, z, w)) => {
+                    let d = drifts[i];
+                    let shift = if l.read.se.is_finite() { z * l.read.se / w.sqrt() * (1.0 - f).max(0.0).sqrt() } else { 0.0 };
+                    let held = |x: f64| held_target(x, d.held).unwrap_or(l.account.target);
+                    let target = match d.aim {
+                        Aim::Fixed => l.account.target,
+                        Aim::Temperature(t_sc) => held(temperature_target(d.value + shift, t_sc)),
+                        Aim::Relative(floor) => held(relative_target(d.value + shift, floor)),
+                    };
+                    ((f * (f + (1.0 - f) / w)).sqrt(), target)
+                }
+            };
+            let account = Account { target, ..l.account };
+            let room = target * target - account.model * account.model - account.step * account.step;
+            if !(room > 0.0) {
+                return None;
+            }
+            let se = if l.read.se.is_finite() && l.read.nu.is_finite() { Some(l.read.se * spread) } else { None };
+            let e = motion_stats::Estimate { value: 0.0, se, groups: n / GROUP };
+            // The loss's interval on its events carried as the SE is (it falls no slower than N^{−1/2}).
+            let s = if l.quantity == Quantity::Loss { own_interval(&e).max(l.account.statistics * spread) } else { own_interval(&e) };
+            if let Some(need) = need_on(n, s, room).filter(|x| x.is_finite()) {
+                needs.push(need);
+            }
+            scaled.push(Look { account: Account { statistics: s, ..account }, read: read_of(account.model, account.step, &e), ..*l });
+        }
+        Some((Ledger::new(scaled).stop(), needs))
+    };
+    let mut n = start;
+    loop {
+        let (stop, needs) = at(n)?;
+        if stop == Verdict::Within {
+            return Some(n);
+        }
+        if n as u64 >= MOST_TRAJECTORIES {
+            return None;
+        }
+        let size = batch_size(n, &needs);
+        if size == 0 {
+            return None;
+        }
+        if size == GROUP && needs.iter().copied().fold(0.0_f64, larger) <= n as f64 {
+            // From here one group a batch: the stop is monotone in N, so the least within by halving.
+            let top = MOST_TRAJECTORIES as usize;
+            if at(top).map(|x| x.0) != Some(Verdict::Within) {
+                return None;
+            }
+            let (mut lo, mut hi) = (n / GROUP, top / GROUP);
+            while hi - lo > 1 {
+                let mid = (lo + hi) / 2;
+                if at(mid * GROUP).map(|x| x.0) == Some(Verdict::Within) { hi = mid } else { lo = mid }
+            }
+            return Some(hi * GROUP);
+        }
+        n += size;
+    }
+}
+
+/// The count standing here costs in expectation (`LIMIT_P_pilot_spread.md` §11.4): E[min(N, cap)] over the
+/// estimates' drift, one z ~ N(0, 1) for every look on a grid of step 1/4 over |z| ≤ 5, moving each estimate and so
+/// its target; the SE carried as read (each look's se² is unbiased for σ²/n and the count linear in it; a draw of σ
+/// shared by the looks overpriced the measured counts by 44 %, the binding look's se being the family's extreme
+/// already). A draw whose room is gone or whose stop is beyond the cap counts the cap. None where the read itself is
+/// not standable (`stop_count`'s none). Also the count on the read itself. The grid's basis: the mean is a price (it
+/// prices the pilot's levels against each other), never a booked error, so its error moves speed alone; the trapezoid
+/// on the normal weight is exact to e^{−2π²/h²} (h = 1/4: below round-off) for a smooth count, the tail |z| > 5
+/// weighs 5.7·10⁻⁷, and a count's integer steps cost at most h/2 of the change across one step of the grid. Work: 41
+/// counts, in parallel; none counted.
+pub(crate) fn expected_count(looks: &[Look], drifts: &[Drift], read_on: usize, start: usize) -> Option<(f64, usize)> {
+    use rayon::prelude::*;
+    assert_eq!(looks.len(), drifts.len(), "one drift per look");
+    let point = stop_count(looks, read_on, start)?;
+    let zs: Vec<(f64, f64)> = (-20..=20)
+        .map(|k| {
+            let z = k as f64 / 4.0;
+            (z, (-0.5 * z * z).exp())
+        })
+        .collect();
+    let norm: f64 = zs.iter().map(|x| x.1).sum::<f64>();
+    let cap = MOST_TRAJECTORIES as f64;
+    let counts: Vec<f64> = zs.par_iter().map(|&(z, _)| drawn_count(looks, Some((drifts, z, 1.0)), read_on, start).map_or(cap, |c| (c as f64).min(cap))).collect();
+    let mean = zs.iter().zip(&counts).map(|(x, c)| x.1 * c).sum::<f64>() / norm;
+    Some((mean, point))
+}
+
+/// What the accounts read besides the outputs: the model for its strict bounds, the model error A, the pilot's c.
+pub(crate) struct Accounting<'a> {
+    pub model: &'a Model,
+    pub errors: Option<&'a ModelAccount>,
+    pub settled: Option<&'a Settled>,
+}
+
+/// The c of a look at the output k in the pilot's reading: no number where the pilot has no read of it (the ledger
+/// shows the look unread, never as zero); before the pilot has settled (the scout, an interim checkpoint) zero for the
+/// chase's price alone -- the shown look is unread then (`ledger`), hinted `STEP_UNREAD`.
+fn step_of(settled: Option<&Settled>, k: usize, q: Quantity) -> f64 {
+    match settled {
+        None => 0.0,
+        Some(s) => s.step_errors.get(k).and_then(|l| l.iter().find(|(x, _)| *x == q)).map_or(f64::NAN, |(_, c)| *c),
+    }
+}
+
+/// The hint of an interim checkpoint before the pilot has settled: the step error not yet read.
+pub(crate) const STEP_UNREAD: &str = "步长误差尚未读出（先导进行中）：此时各量的误差读不出";
+
+/// The ledger of the outputs and every look's need of trajectories (spec §4, `15_stats.md` §6), the stop's verdict
+/// over the looks a trajectory count can bring within (room > 0), and the looks as booked -- the rows' model error at
+/// its cap, as the chase reads them: the counts the pilot and the model error's reading price (`stop_count`).
+/// The ledger shows the true A (FINAL §2.7) and flags what is beyond its target (`Ledger::flag`). Hints: a population
+/// whose model error is not measured (`UNMEASURED`, never booked as zero; T, the loss, the velocity and the push book
+/// the strict bounds alone, FINAL §2.9), the model error's reading's own, a pilot that took its level short of the
+/// targets (`Settled::short`), the step error not yet read, the looks unread, the share of the trajectories judged
+/// unresolved (FINAL §2.2: the 8-state model not holding where every one is), and the first output every atom is lost
+/// by.
+/// Work: none counted beyond the estimates already paid for.
+pub(crate) fn ledger(
+    schedule: &Schedule,
+    accounting: &Accounting,
+    tally: &Tally,
+    outputs: &[Outputs],
+    hbar_over_mass: f64,
+) -> (Ledger, Vec<f64>, Verdict, Option<String>, Vec<Look>) {
+    let runs = &tally.runs;
+    let scales = Scales::of(photon_k2(runs), schedule.context.trap_frequencies, hbar_over_mass);
+    let n = runs.len().max(1);
+    // The rates x̄ = X̄/end of the whole run (T and the push, `13_node.md` §4); X̄(t) per time below (`Tally::held_deviation`).
+    let whole = runs.iter().fold((0.0, 0.0), |a, (_, o)| (a.0 + o.deviation.0, a.1 + o.deviation.1));
+    let rate = (whole.0 / n as f64 / schedule.end, whole.1 / n as f64 / schedule.end);
+    let kinetic = 0.5 * hbar_over_mass * accounting.model.reach().kappa_escape.powi(2);
+    let dropped = &accounting.model.structure().dropped_bound;
+
+    // Every (time, output?, quantity, estimate, target, slope, push, speed, uncounted) first.
+    struct Pending {
+        output: usize,
+        t: f64,
+        quantity: Quantity,
+        estimate: motion_stats::Estimate,
+        target: f64,
+        strict: f64,
+        parts: [(&'static str, f64); 4],
+        step: f64,
+    }
+    let mut pending = Vec::new();
+    for (k, o) in outputs.iter().enumerate() {
+        if o.t == 0.0 {
+            continue;
+        }
+        // No number where the outputs have none (fewer than two atoms held; no atom held): the bounds that read them
+        // are then no number either, never zero.
+        let push = o.push.map(|p| p.map_or(f64::NAN, |e| e.value.abs()));
+        let path = o.path.map(|p| p.unwrap_or(f64::NAN));
+        let strict = Strict { uncounted: o.uncounted, dropped: dropped.distance(o.t), deviation: tally.held_deviation(o.t), rate, lifted: tally.held_lift(o.t), kinetic };
+        for (q, e, target) in quantities(o, schedule.halves[k], &scales) {
+            // |dO/dt| enters the rows' and the loss's strict part alone (`Strict::parts`): read for them alone.
+            let slope = match q {
+                Quantity::Row(s) => slope(outputs, k, |o| o.rows[s].value),
+                Quantity::Loss => slope(outputs, k, |o| o.loss.value),
+                _ => f64::NAN,
+            };
+            let step = step_of(accounting.settled, k, q);
+            let parts = strict.parts(q, e.value, slope, push, path);
+            pending.push(Pending { output: k, t: o.t, quantity: q, estimate: e, target, strict: strict.bound(q, e.value, slope, push, path), parts, step });
+        }
+    }
+    let mut looks = Vec::with_capacity(pending.len());
+    let mut booked = Vec::with_capacity(pending.len());
+    let mut chased = Vec::with_capacity(pending.len());
+    let mut needs = vec![unseen_count()];
+    let mut unmeasured: Vec<&'static str> = Vec::new();
+    // The stage log's parts of the chased looks (only while it is on): (t, the model error measured, the strict terms, the need).
+    let mut detail: Vec<(f64, Option<f64>, [(&'static str, f64); 4], Option<f64>)> = Vec::new();
+    for p in pending {
+        // The model error A: read on the rows alone (T, the loss, the velocity and the push book the strict bounds
+        // alone, FINAL §2.9). A row whose A is not read is unread -- no number, never zero, never within (B9) --; before
+        // any reading exists (the scout) the chase prices it at zero, the shown look still unread.
+        let row = matches!(p.quantity, Quantity::Row(_));
+        let measured = accounting.errors.and_then(|e| e.error(p.t, p.quantity));
+        if row && measured.is_none() && !unmeasured.contains(&kind(p.quantity)) {
+            unmeasured.push(kind(p.quantity));
+        }
+        let unread = if accounting.errors.is_none() { 0.0 } else { f64::NAN };
+        let a = if row { measured.unwrap_or(unread) } else { 0.0 } + p.strict;
+        // The shown account takes the true A (FINAL §2.7), the chase the booked one: a row past the cap is not chased
+        // past the room it leaves, and shows -- and is flagged by -- its whole error.
+        let shown = if row { accounting.errors.and_then(|e| e.reported(p.t, p.quantity)).or(measured).unwrap_or(f64::NAN) } else { 0.0 } + p.strict;
+        // The step error before the pilot has settled (an interim checkpoint): priced at zero, shown unread.
+        let shown_step = if accounting.settled.is_none() { f64::NAN } else { p.step };
+        let s = interval(p.quantity, &p.estimate, n);
+        let room = p.target * p.target - a * a - p.step * p.step;
+        if let Some(need) = need_on(n, s, room).filter(|x| x.is_finite()) {
+            needs.push(need);
+        }
+        let look = Look {
+            output: p.output,
+            quantity: p.quantity,
+            account: Account { model: a, step: p.step, statistics: s, target: p.target },
+            read: read_of(a, p.step, &p.estimate),
+        };
+        // Chased: room left, and read (two groups at least: an SE to carry). An unread look -- a held atoms' quantity
+        // where fewer than two groups still hold one -- is not brought within by a count anyone can price; it stays in
+        // the full ledger, flagged as no number.
+        if room > 0.0 && look.read.se.is_finite() {
+            chased.push(look);
+            if motion_core::trace::on() {
+                detail.push((p.t, measured, p.parts, need_on(n, s, room)));
+            }
+        }
+        booked.push(look);
+        looks.push(Look { account: Account { model: shown, step: shown_step, ..look.account }, ..look });
+    }
+    // The stop's family: the looks trajectories can bring within (spec §4); one with A² + c² ≥ ε² is not chased, the
+    // full ledger flags it.
+    let family = Ledger::new(chased);
+    let stop = family.stop();
+    let tight = motion_core::trace::on().then(|| trace_family(&family, &detail, looks.len(), stop));
+    let mut ledger = Ledger::new(looks);
+    ledger.items = items(ledger.looks());
+    ledger.flag(&kind);
+    let mut flag = |words: String| ledger.hints.push(words);
+    if accounting.settled.is_none() {
+        flag(STEP_UNREAD.to_string());
+    }
+    if !unmeasured.is_empty() {
+        // The populations whose model error is not measured: their looks unread (above), said here why (`18_solve.md`
+        // §7; the old engine's # The model).
+        flag(format!("{UNMEASURED}：{}（这些读数的误差读不出，不当作零）", unmeasured.join("、")));
+    }
+    // What the model error's reading said besides its numbers (`ModelAccount::flags`).
+    for words in accounting.errors.map_or(&[][..], |e| &e.flags[..]) {
+        flag(words.clone());
+    }
+    // The trajectories judged unresolved (the 8-state scattering rate above the physical limit, FINAL §2.2): uncounted
+    // after they ended, their share booked whole in the strict bounds (`Strict::uncounted`); every one unresolved, the
+    // 8-state model does not hold here -- the result is delivered all the same, flagged.
+    let unresolved = runs.iter().filter(|(_, o)| matches!(o.fate, motion_step::Fate::Unresolved { .. })).count();
+    if unresolved == runs.len() && unresolved > 0 {
+        flag(format!("{MODEL_INVALID}：全部 {unresolved} 条轨迹被判未分辨（8 态算出的散射率超过物理上限），之后的输出没有计数的原子"));
+    } else if unresolved > 0 {
+        flag(format!("{unresolved} 条轨迹（{:.1} %）被判未分辨（8 态算出的散射率超过物理上限）：此后不计数，其份额按未计数记进严格界", 100.0 * unresolved as f64 / runs.len() as f64));
+    }
+    if let Some(s) = accounting.settled.filter(|s| s.short) {
+        flag(format!("{STEP_SHORT}：先导到步长梯底或条数上限仍读不出在目标内的步长误差，取了步长误差最小的一级（τ = {} µs）", s.tau));
+    }
+    // Every atom lost from some output on: said once, from the first such output. The rows P = E[held·ρ] are 0 there,
+    // a number; the held atoms' quantities have no estimate (their looks unread, `Ledger::flag`).
+    if let Some(o) = outputs.iter().find(|o| o.t > 0.0 && o.loss.value >= 1.0) {
+        flag(format!("t = {} µs 起已无原子留在光阱中（丢失概率 1）：此后各态布居为 0；温度、平均速度、推力与分布没有原子可读", o.t));
+    }
+    (ledger, needs, stop, tight, booked)
+}
+
+/// The words of the flag of a pilot that took its level short of the targets (`Settled::short`).
+pub(crate) const STEP_SHORT: &str = "步长误差未达到目标";
+
+/// The ledger's items (the contract's `items`, shown as a table: 近似 | 估计误差 | 处理): each part of the accounts at
+/// its largest share of its target over the looks.
+pub(crate) fn items(looks: &[Look]) -> Vec<Item> {
+    // Over the parts read: a part no number (unread) is in the hints, not in a largest share (a NaN here made the item
+    // no number, and the app refused the whole result).
+    let most = |part: &dyn Fn(&Account) -> f64| looks.iter().map(|l| part(&l.account) / l.account.target).filter(|x| x.is_finite()).fold(0.0_f64, larger);
+    vec![
+        Item { label: "模型误差（布居实测，含严格界）".into(), estimate: most(&|a| a.model), action: "布居：沿轨迹读 8 态对多一阶的差，与严格界相加记账；温度、丢失、速度、推力：只记严格界".into() },
+        Item { label: "时间步长误差".into(), estimate: most(&|a| a.step), action: "先导以 τ 与 2τ 成对运行，两级差分读出，取远端".into() },
+        Item { label: "统计误差".into(), estimate: most(&|a| a.statistics), action: "删一组刀切，加轨迹直到每个量的总误差（模型、步长、统计合在一起）在目标内或到上限".into() },
+    ]
+}
+
+/// |dO/dt| at the output k of the quantity `value` reads (a row or the loss, `13_node.md` §4; the old engine's
+/// `deviation_at`, solve.rs l.5502–5511): the difference of its neighbours' estimates over their span, one-sided at the
+/// last output; none (NaN) with no neighbour (a single output). Not the larger of the
+/// two one-sided differences: each takes the whole noise of two estimates over one interval, and the larger of two
+/// such reads the noise, not the slope -- PGC3D's rows at 176 trajectories booked X̄_pop·|dO/dt| up to 0.036 of a
+/// 0.05 target on it, and the product doubled to 352 where the old engine stopped at 176 (AUDIT2_FINAL).
+fn slope(outputs: &[Outputs], k: usize, value: impl Fn(&Outputs) -> f64) -> f64 {
+    let (a, b) = (k.saturating_sub(1), (k + 1).min(outputs.len().saturating_sub(1)));
+    match (outputs.get(a), outputs.get(b)) {
+        (Some(x), Some(y)) if y.t > x.t => ((value(y) - value(x)) / (y.t - x.t)).abs(),
+        _ => f64::NAN,
+    }
+}
+
+/// A checkpoint in a stage that runs trajectories (spec §6, `checkpoint.rs`): where one falls due, the result of the
+/// runs so far -- the model's A and the pilot's c where known -- through `Progress`. Work: the estimators', not
+/// counted into any decision.
+pub(crate) fn interim(
+    runner: &Runner,
+    accounting: &Accounting,
+    assembly: &Assembly,
+    tally: &Tally,
+    tau: f64,
+    progress: &mut Progress,
+    outbox: &mut Outbox,
+) {
+    if !outbox.due() || tally.runs.is_empty() {
+        return;
+    }
+    let (outs, _) = tally.outputs(runner.schedule);
+    let (ledger, _, _, _, _) = ledger(runner.schedule, accounting, tally, &outs, runner.setup.hbar_over_mass);
+    let solution = assemble(runner.setup, runner.schedule, assembly, tally, &outs, &ledger, tau);
+    if let Some(s) = progress.next(solution, tally.groups()) {
+        outbox.checkpoint(s, None);
+    }
+}
+
+/// The product run to the stop (spec §4). Owner: "批次与停". Precondition: `settled` the pilot's, its run-level
+/// trajectories counted first. Guarantee: stopped with every chased look within its target, or at `MOST_TRAJECTORIES`; a checkpoint between
+/// batches. Work: the trajectories', counted.
+pub(crate) fn product(
+    runner: &Runner,
+    model: &Model,
+    settled: &Settled,
+    errors: &ModelAccount,
+    assembly: &Assembly,
+    outbox: &mut Outbox,
+) -> Result<(Run, Work), String> {
+    let setup = runner.setup;
+    let schedule = runner.schedule;
+    outbox.stage(Stage::Product { rung: settled.rung, tau: settled.tau });
+    let tau = settled.tau;
+    let accounting = Accounting { model, errors: Some(errors), settled: Some(settled) };
+    let mut work = Work::default();
+    // The pilot's run level, each new batch added as it runs.
+    let mut tally = settled.tally.clone();
+    let mut next_group = settled.groups;
+    let mut progress = Progress::default();
+    let started = Instant::now();
+    let pilot_n = tally.runs.len();
+    loop {
+        let groups = tally.groups();
+        let (outs, w) = tally.outputs(schedule);
+        work += w;
+        let n = tally.runs.len();
+        let (ledger, needs, stop, tight, _) = ledger(schedule, &accounting, &tally, &outs, setup.hbar_over_mass);
+        let stopped = stop == Verdict::Within || n as u64 >= MOST_TRAJECTORIES;
+        let size = if stopped { 0 } else { batch_size(n, &needs) };
+        motion_core::trace::line("product", || {
+            let next = if size == 0 { "stopped".to_string() } else { format!("{size} more") };
+            format!("{n} trajectories ({} new): {next}; {}", n - pilot_n, tight.unwrap_or_default())
+        });
+        if size == 0 {
+            return Ok((Run { tally, ledger, outputs: outs }, work));
+        }
+        // The checkpoint between two batches (spec §6), with the remaining time at the product's pace so far.
+        let done = n - pilot_n;
+        // The trajectories still to run: the largest need, no more than the cap.
+        let need = needs.iter().copied().fold(0.0_f64, larger).min(MOST_TRAJECTORIES as f64);
+        let remaining = (done > 0).then(|| started.elapsed().as_secs_f64() * 1e3 / done as f64 * (need - n as f64).max(size as f64));
+        let solution = assemble(setup, schedule, assembly, &tally, &outs, &ledger, tau);
+        if let Some(s) = progress.next(solution, groups) {
+            outbox.checkpoint(s, remaining);
+        }
+        let numbers = numbers_of_groups(next_group, next_group + size / GROUP);
+        next_group += size / GROUP;
+        // Read at the outputs as they run (`Tally::add`).
+        work += runner.run_chunked(model, &numbers, tau, &mut |chunk| {
+            tally.add(chunk);
+            interim(runner, &accounting, assembly, &tally, tau, &mut progress, outbox)
+        });
+    }
+}
+
+
+/// The stage log's account of the stop's family (`motion_core::trace`, read only while it is on): the looks, the chased,
+/// the verdict, the three tightest with their accounts, and the largest need.
+fn trace_family(family: &Ledger, detail: &[(f64, Option<f64>, [(&'static str, f64); 4], Option<f64>)], looks: usize, stop: Verdict) -> String {
+    let say = |i: usize, ratio: f64| {
+        let (l, (t, measured, parts, need)) = (&family.looks()[i], &detail[i]);
+        let strict: Vec<String> = parts.iter().filter(|(name, _)| !name.is_empty()).map(|(name, x)| format!("{name} {x:.2e}")).collect();
+        format!(
+            "{:?} at {t} µs: {ratio:.3} of its target {:.2e} (A {:.2e} = model {} + {}; c {:.2e}; S {:.2e}; needs {})",
+            l.quantity,
+            l.account.target,
+            l.account.model,
+            measured.map_or("unmeasured".to_string(), |m| format!("{m:.2e}")),
+            strict.join(" + "),
+            l.account.step,
+            l.account.statistics,
+            need.map_or("none".to_string(), |x| format!("{x:.0}"))
+        )
+    };
+    let worst_need = (0..detail.len()).filter(|&i| detail[i].3.is_some_and(f64::is_finite)).max_by(|&a, &b| detail[a].3.unwrap().total_cmp(&detail[b].3.unwrap()));
+    let tight: Vec<String> = family.tightest(3).into_iter().map(|(i, r)| say(i, r)).collect();
+    format!(
+        "{} looks, {} chased: {:?}; tightest {}; the largest need {}",
+        looks,
+        family.looks().len(),
+        stop,
+        tight.join("; "),
+        worst_need.map_or("none".to_string(), |i| {
+            format!("{:.0} trajectories, {:?} at {} µs", detail[i].3.unwrap(), family.looks()[i].quantity, detail[i].0)
+        })
+    )
+}
+
+#[cfg(test)]
+mod tests;

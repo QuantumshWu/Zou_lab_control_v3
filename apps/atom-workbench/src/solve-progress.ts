@@ -2,11 +2,9 @@
 // check point条一样"): a row under the status strip, while the solve runs. It shows progress only: nothing of a
 // checkpoint is drawn but its numbers, and the result is drawn once, at the end (or on 停止, the last checkpoint).
 //
-// What the course knows is what the engine sends (rust-solver/motion/src/solve.rs, # Checkpoints, # Steps):
-// - a stage as each step of its pipeline begins -- the model, the scout, the pilot, the selection, every batch of the
-//   product -- and as the step's check moves to another rung (solver-types.ts `SolveStage`), in the order it runs
-//   them: a new selection after the pilot, and on a chosen model other than the all-ground one the model, the scout
-//   and the pilot again before the product; a selection kept for the scene first, at once;
+// What the course knows is what the engine sends (rust-solver/motion-solve, `motion_solve::Message`):
+// - a stage as each step of its pipeline begins -- the model, the scout, the pilot, every batch of the product -- and
+//   as the step's check moves to another rung (solver-types.ts `SolveStage`), in that order;
 // - a checkpoint, a complete result so far, every 60 s while trajectories run and at every batch.
 // So the course is the steps as they came, each done or in progress -- a done step with the time it took, the step in
 // progress with the time it has taken so far --, the steps still to come and the result; beside them what the step in
@@ -47,11 +45,10 @@ export interface CourseView {nodes:CourseNode[];gauge?:{fraction:number;words:st
 
 /** Each step's name and what it does. */
 const STEPS:Record<SolveStep,{label:string;does:string}>={
-  model:{label:'建模型',does:'按选定的能级折叠其余能级（还没有选定时先用全基态模型），再建初态的准备阱与初始系综'},
+  model:{label:'建模型',does:'建 8 个基态的模型（激发态按二阶折叠进来），再建初态的准备阱与初始系综'},
   scout:{label:'侦察',does:'先导各组的第一条轨迹，在第一级时间步长和它的两倍（或一半）上跑，检查步长，按代价选先导用的一级'},
-  pilot:{label:'先导',does:'先导各组的全部轨迹，在两层步长上跑，检查时间步长，并为选态提供原子走过的路径'},
-  select:{label:'选态',does:'沿先导原子走过的路径，把各候选模型与 32 态参照比较，在误差达标的候选里选总代价最小的；同一场景只改时长或采样点时沿用之前的选择'},
-  product:{label:'正式批次',does:'每批至多把轨迹数翻倍，直到布居与总温度在各分析时刻都到目标'},
+  pilot:{label:'先导',does:'先导各组的全部轨迹，在两层步长上跑，检查时间步长；在每一级的轨迹上读出 8 态模型对 32 态的布居误差，最后按站住那一级的轨迹记账'},
+  product:{label:'正式批次',does:'每批至多把轨迹数翻倍，直到每个量在各输出时刻的总误差（模型、步长与统计）都到目标'},
 };
 
 /** A wall time as the course counts it: "42 s", "3 min 5 s", "1 h 12 min" (whole seconds, down). */
@@ -73,8 +70,8 @@ function rungWords(stages:readonly SolveStage[]):string{
 }
 
 /** A step of the course as it came: a run of stages of one step, from its first stage's arrival -- the first step's
- * from the request -- to the next step's; the step again after another (a second round's model, scout and pilot) is
- * another. Keyed by its step, the second time and on with its count. */
+ * from the request -- to the next step's; a step again after another (the engine sends each step
+ * once; a stream read in any order still draws) is another. Keyed by its step, the second time and on with its count. */
 interface Reached {key:string;step:SolveStep;fromMs:number;stages:SolveStage[]}
 function reached(course:Course):Reached[]{
   const steps:Reached[]=[];
@@ -116,12 +113,14 @@ export function courseView(course:Course,nowMs:number):CourseView{
   // What the step in progress is at, and the checkpoints so far.
   const stages=current.stages,batch=now==='product'?stages.at(-1)?.batch:undefined,marks=course.marks,last=marks.at(-1);
   const doing=batch?`第 ${batch.number} 批：${batch.trajectories} → ${batch.want} 条轨迹 · 时间步长 ${stepWords(stages.at(-1)!.stepUs!)}`
-    :now==='scout'||now==='pilot'?`${STEPS[now].label} · 时间步长 ${rungWords(stages)}`:'';
+    :now==='scout'||now==='pilot'?`${STEPS[now].label} · 时间步长 ${rungWords(stages)}`
+    // The 8-state engine's product sends its step alone: the trajectories in hand are the last checkpoint's.
+    :now==='product'&&stages.at(-1)?.stepUs!==undefined?`${STEPS.product.label} · 时间步长 ${stepWords(stages.at(-1)!.stepUs!)}${last?` · ${last.trajectories} 条轨迹`:''}`:'';
   const words=[doing,marks.length?`检查点 ${marks.length}`:'尚无检查点'].filter(Boolean).join(' · ');
   // How far the run stands from its targets: a batch's looks, else the last checkpoint's populations.
   const target=SEMICLASSICAL_POPULATION_TARGET;
   const gauge=batch?.worst!==undefined?{fraction:Math.min(1,1/batch.worst),words:`误差最大的一项是目标的 ${formatNumber(batch.worst,{digits:2})} 倍`,
-      title:'这一批开始时，各分析时刻的布居与总温度里，总误差（模型、步长与统计）除以目标的最大值；各项都不超过 1 时引擎停下'}
+      title:'这一批开始时，各输出时刻每个量的总误差（模型、步长与统计）除以目标的最大值；各项都不超过 1 时引擎停下'}
     :last?{fraction:Math.min(1,target/last.error),words:`布居误差 ${errorPercent(last.error)}，目标 ${errorPercent(target)}`,
       title:`检查点 ${marks.length}（开始后 ${clockWords(last.atMs)}）：${last.trajectories} 条轨迹，时间步长 ${stepWords(last.stepUs)}；各输出时刻布居的估计误差最大 ${errorPercent(last.error)}，目标 ${errorPercent(target)}`}
     :undefined;

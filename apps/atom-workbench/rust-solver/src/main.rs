@@ -317,13 +317,13 @@ mod tests {
         assert!(solve(json!({"durationUs":0})).contains("must be a positive finite time"));
         assert!(solve(json!({"durationUs":1.5e7})).contains("The trajectory duration is limited to 10 s (requested 15 s)"));
     }
-    /// A reference scene's native line as the app builds it (motion/refs/scenes): R1_TWEEZER, the default tweezer alone;
+    /// A reference scene's native line as the app builds it (motion-solve/refs/scenes): R1_TWEEZER, the default tweezer alone;
     /// R9_PUSH, a sigma+ beam whose radiation pressure pushes every atom out of the trap. Shortened to `duration` us and
     /// `samples` outputs.
     fn scene(name: &str, duration: f64, samples: usize) -> Value {
         let text = match name {
-            "R1_TWEEZER" => include_str!("../motion/refs/scenes/R1_TWEEZER.json"),
-            _ => include_str!("../motion/refs/scenes/R9_PUSH.json"),
+            "R1_TWEEZER" => include_str!("../motion-solve/refs/scenes/R1_TWEEZER.json"),
+            _ => include_str!("../motion-solve/refs/scenes/R9_PUSH.json"),
         };
         let mut line: Value = serde_json::from_str(text).unwrap();
         line["options"]["durationUs"] = json!(duration);
@@ -331,7 +331,7 @@ mod tests {
         line
     }
     /// A motion request is a trajectory alone of 3D motion, its trap one of its beams, read by the solver's own mapping
-    /// (atom_motion::request); the device is the GPU (by default) or the CPU, computed on the CPU.
+    /// (motion_atom::Request::from_native); the device is the GPU (by default) or the CPU, computed on the CPU.
     #[test]
     fn a_motion_request_is_3d_motion_in_the_trap_it_names() {
         let error = |line: Value| request(line)["error"].as_str().unwrap_or("").to_owned();
@@ -340,7 +340,8 @@ mod tests {
         assert!(error(mean).contains("a trajectory alone"));
         let mut along = scene("R1_TWEEZER", 10., 5);
         along["model"]["motion"]["axis"] = json!("z");
-        assert_eq!(error(along), atom_motion::request::ONLY_3D);
+        let refused = error(along);
+        assert!(refused.contains("三维"), "{refused}");
         let mut unnamed = scene("R1_TWEEZER", 10., 5);
         unnamed["model"]["motion"]["trapBeamId"] = json!("lattice");
         assert!(error(unnamed).contains("trapBeamId lattice names none of its beams"));
@@ -369,20 +370,21 @@ mod tests {
         let accuracy = &result["populationAccuracy"];
         let errors: Vec<f64> = accuracy["sampleErrors"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
         assert_eq!(accuracy["estimatedMaximumError"].as_f64().unwrap(), errors.iter().fold(0., |a: f64, &b| a.max(b)));
-        assert_eq!(accuracy["requestedTolerance"], json!(atom_motion::solve::POPULATION_TARGET));
+        assert_eq!(accuracy["requestedTolerance"], json!(motion_core::units::POPULATION_TARGET));
         // The state is the engine's verdict, with the samples it puts beyond (each one's estimate above the target) and
         // why; none where it is converged, whatever the largest estimate reads.
         let beyond: Vec<usize> = accuracy["beyond"].as_array().map_or(vec![], |b| b.iter().map(|x| x.as_u64().unwrap() as usize).collect());
         assert_eq!(accuracy["status"] == json!("estimated-partial"), !beyond.is_empty(), "{accuracy}");
         assert_eq!(accuracy["reason"].is_string(), !beyond.is_empty(), "{accuracy}");
-        assert!(beyond.iter().all(|&k| errors[k] > atom_motion::solve::POPULATION_TARGET), "{accuracy}");
+        assert!(beyond.iter().all(|&k| errors[k] > motion_core::units::POPULATION_TARGET), "{accuracy}");
         assert_eq!((result["diagnostics"]["device"].clone(), result["diagnostics"]["deviceNote"].clone()), (json!("cpu"), json!(motion_adapter::GPU_ABSENT)));
         let ledger = &result["diagnostics"]["approximations"];
         assert!(ledger["totals"]["population"]["target"].is_number() && ledger["items"].is_array());
     }
     /// Every atom lost (R9_PUSH: radiation pressure far beyond the trap's force pushes the atoms out within the scene's own 200 us): the loss
-    /// one from the output every atom has left by and never decreasing, the rows there the last held ones, outside the
-    /// validated regime, and the flag from when.
+    /// one from the output every atom has left by and never decreasing, the rows P (held and in a state) 0 there, T and
+    /// the mean velocity null -- no estimate, never zero or the value before --, outside the validated regime, and the
+    /// hint from when.
     #[test]
     fn a_motion_whose_every_atom_is_lost_reports_the_loss() {
         let mut line = scene("R9_PUSH", 200., 41);
@@ -394,11 +396,18 @@ mod tests {
         assert_eq!(loss[0], 0.);
         assert!(loss.windows(2).all(|w| w[1] >= w[0]), "{loss:?}");
         let gone = loss.iter().position(|&l| l == 1.).unwrap_or_else(|| panic!("every atom leaves within the run: {loss:?}"));
-        let rows: Vec<Vec<f64>> = result["populations"].as_array().unwrap().iter().map(|row| row.as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect()).collect();
-        assert!(rows[gone..].iter().all(|row| row == &rows[gone - 1]), "the rows after the loss carry the last held one's");
+        let rows = result["populations"].as_array().unwrap();
+        assert!(rows[gone..].iter().all(|r| r.as_array().is_some_and(|r| r.iter().all(|x| x.as_f64() == Some(0.)))), "no atom held: every P is 0");
+        assert!(rows[0].is_array());
         let classical = result["motion"]["classical"].as_array().unwrap();
         assert!(classical[gone..].iter().all(|c| c == false), "{classical:?}");
-        let flagged = result["diagnostics"]["approximations"]["flagged"].as_str().unwrap_or("");
-        assert!(flagged.contains("无原子留在光阱中"), "{flagged}");
+        let motion = &result["motion"];
+        assert!(motion["temperatureTotalUK"].as_array().unwrap()[gone..].iter().all(Value::is_null), "{}", motion["temperatureTotalUK"]);
+        for key in ["temperatureUK", "meanVelocityMps", "meanOccupation"] {
+            assert!(["x", "y", "z"].iter().all(|a| motion[key][a].as_array().unwrap()[gone..].iter().all(Value::is_null)), "{key}: {}", motion[key]);
+        }
+        // No atom held is no output beyond its target: a hint, apart from the flag (the ledger's `hints`).
+        let hints = &result["diagnostics"]["approximations"]["hints"];
+        assert!(hints.as_array().is_some_and(|h| h.iter().any(|x| x.as_str().is_some_and(|s| s.contains("无原子留在光阱中")))), "{hints}");
     }
 }
