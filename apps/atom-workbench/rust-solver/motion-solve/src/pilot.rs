@@ -502,7 +502,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
             let accounting = Accounting { model, errors: Some(errors), settled: Some(&held) };
             crate::product::ledger(schedule, &accounting, fine, &outputs, setup.hbar_over_mass).4
         };
-        let count = |far: &[f64], start: usize| -> Option<usize> { crate::product::stop_count(&ledger_on(far, &errors.borrow()), n, start) };
+        let count = |far: &[f64], start: usize| -> Option<usize> { outbox.beat(); crate::product::stop_count(&ledger_on(far, &errors.borrow()), n, start) };
         // Standing's count in expectation over the reads' own distribution: each look's estimate and how its target
         // follows it, in the ledger's order (the outputs after t = 0).
         let drifts: Vec<crate::product::Drift> = {
@@ -524,6 +524,8 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         };
         let point = std::cell::Cell::new(None);
         let stand = |far: &[f64], start: usize| -> Option<f64> {
+            // The pricing (41 drawn counts each) beats as it goes (`Outbox::beat`): no long silence (S10).
+            outbox.beat();
             let e = crate::product::expected_count(&ledger_on(far, &errors.borrow()), &drifts, n, start);
             point.set(e.map(|x| x.1));
             e.map(|x| x.0)

@@ -94,38 +94,39 @@ impl Clock {
 pub(crate) struct Outbox {
     tx: Sender<Message>,
     stage: Option<Stage>,
-    /// The last checkpoint sent (or the stage's start).
-    last: Instant,
+    /// The last checkpoint sent (or the stage's start); a cell so a beat needs no exclusive borrow (the pilot's
+    /// pricing beats from inside its pricing closures).
+    last: std::cell::Cell<Instant>,
 }
 
 impl Outbox {
     pub fn new(tx: Sender<Message>) -> Outbox {
-        Outbox { tx, stage: None, last: Instant::now() }
+        Outbox { tx, stage: None, last: std::cell::Cell::new(Instant::now()) }
     }
     /// Sends the stage when it differs from the last one sent (spec §6).
     pub fn stage(&mut self, stage: Stage) {
         if self.stage != Some(stage) {
             motion_core::trace::line("stage", || format!("{stage:?}"));
             self.stage = Some(stage);
-            self.last = Instant::now();
+            self.last.set(Instant::now());
             let _ = self.tx.send(Message::Stage(stage));
         }
     }
     /// The current stage sent again where a `CHECKPOINT` passed with no message (module documentation). Decides no
     /// computation.
-    pub fn beat(&mut self) {
+    pub fn beat(&self) {
         if let (true, Some(stage)) = (self.due(), self.stage) {
-            self.last = Instant::now();
+            self.last.set(Instant::now());
             let _ = self.tx.send(Message::Stage(stage));
         }
     }
     /// Whether a checkpoint falls due (spec §6). Decides no computation.
     pub fn due(&self) -> bool {
-        self.last.elapsed() >= CHECKPOINT
+        self.last.get().elapsed() >= CHECKPOINT
     }
     /// Sends a checkpoint.
     pub fn checkpoint(&mut self, solution: Solution, remaining_ms: Option<f64>) {
-        self.last = Instant::now();
+        self.last.set(Instant::now());
         let _ = self.tx.send(Message::Checkpoint(solution, remaining_ms));
     }
 }
