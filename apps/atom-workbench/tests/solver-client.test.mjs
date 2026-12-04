@@ -7,7 +7,7 @@ import {DynamicsClient,normalizeDynamicsResult} from '../dist/js/atom-workbench/
 import {POPULATION_TOLERANCE,defaultScene} from '../dist/js/atom-workbench/src/types.js';
 import {buildFullMasterModel} from '../dist/js/atom-workbench/src/full-master-model.js';
 import {FULL_MODEL_SCHEMA,HTTP_PROTOCOL,NATIVE_PROTOCOL} from '../dist/js/atom-workbench/src/solver-protocol.js';
-import {HORIZONS,entryAt,motionResult,nativeResult} from './native-result.mjs';
+import {HORIZONS,entryAt,nativeResult,v4Result} from './native-result.mjs';
 import {CurrentResults} from '../dist/js/atom-workbench/src/current-results.js';
 import {horizonRecords,keptCheckpoint} from '../dist/js/atom-workbench/src/solve-plan.js';
 import {exampleScene} from '../dist/js/atom-workbench/src/examples.js';
@@ -128,9 +128,9 @@ test('the stream speaks checkpoints and one final result only',async t=>{
 test('a checkpoint may carry its run\'s estimate of the time left; a final result, or anything but a finite number ≥ 0, is refused',()=>{
  // One reader for both: a population checkpoint and a motion checkpoint.
  const scene=scenario(),request={clientId:'eta',sequence:1},population=()=>checkpoint(scene,request,[0,.02,.01]);
- const pgc=exampleScene('pgc3d');pgc.dynamics.samples=3;const motion=motionRequest(pgc.dynamics);
- const moving=()=>{const states=buildFullMasterModel(pgc,pgc.dynamics).states,timesUs=[0,pgc.dynamics.durationUs/2,pgc.dynamics.durationUs];
-   return {...motionResult({states,initialIndex:states.findIndex(s=>s.id===pgc.dynamics.initialStateId),timesUs}),progress:true};};
+ // The motion checkpoint: the real v4 sample (native-result.mjs `V4_SAMPLES.tilt0`) marked as progress.
+ const pgc=exampleScene('pgc3d');Object.assign(pgc.dynamics,{samples:11,durationUs:1000});const motion=motionRequest(pgc.dynamics);
+ const moving=()=>({...v4Result('tilt0',buildFullMasterModel(pgc,pgc.dynamics).states),progress:true});
  const left=(data,ms)=>{data.diagnostics.estimatedRemainingMs=ms;return data;};
  for(const [what,make,read] of [['population',population,data=>normalizeDynamicsResult(data,scene)],['motion',moving,data=>normalizeDynamicsResult(data,pgc,undefined,undefined,motion)]]){
    assert.equal(read(make()).metrics.estimatedRemainingMs,undefined,`${what}: none before the run's history supports one`);

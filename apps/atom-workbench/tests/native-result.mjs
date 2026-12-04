@@ -1,5 +1,6 @@
 // One contract-valid native result (rust-solver/src/lattice_core_adapter.rs, and with motion
 // motion_adapter.rs) for the transport and reader tests: populations stay in the initial state.
+import {readFileSync} from 'node:fs';
 import {POPULATION_GROUPS} from '../dist/js/atom-workbench/src/population-selection.js';
 import {FULL_MODEL_SCHEMA,NATIVE_PROTOCOL} from '../dist/js/atom-workbench/src/solver-protocol.js';
 import {POPULATION_TOLERANCE} from '../dist/js/atom-workbench/src/types.js';
@@ -49,6 +50,17 @@ export function motionBlock(samples,loss=.1){
  * approximation ledger. */
 export const MOTION_DIAGNOSTICS={device:'cpu',deviceNote:'GPU 计算尚未提供：本次在 CPU 上计算',
   approximations:{totals:{population:{error:.0021,target:.05},temperature:{error:.003,target:.1},velocity:{error:.0011,target:.032},push:{error:.4,target:6.4}},items:[{label:'谐振近似',estimate:.0012,action:'计入预算'},{label:'一阶多普勒',estimate:.0009,action:'计入预算'}]}};
+/** The real v4 results (tests/fixtures/motion-v4-*.json, each saying where it came from): the native worker's final
+ * result on a reference request -- `tilt0`, PGC1D_TILT_0 on 11 samples, within its target everywhere; `s3`, S3 on 21
+ * samples, the 8-state model not holding: every sample after t = 0 beyond its target, flagged, with hints. */
+export const V4_SAMPLES={tilt0:'motion-v4-pgc1d-tilt0.json',s3:'motion-v4-s3.json'};
+/** A real v4 result as the service passes it on (scripts/native-protocol.mjs `respond`): its states the model's levels
+ * `states` (the scene's, in the native order: the result's own names them), and the model's assumptions. */
+export function v4Result(name,states){
+  const {result}=JSON.parse(readFileSync(new URL(`./fixtures/${V4_SAMPLES[name]}`,import.meta.url),'utf8'));
+  if(JSON.stringify(result.states)!==JSON.stringify(states.map(s=>s.id)))throw Error(`${name}: the scene's states are not the result's`);
+  return {...result,states,assumptions:['test assumption']};
+}
 /** A motion result over timesUs: the held atom in its initial state, at the method's own target. */
 export function motionResult({states,initialIndex,timesUs,block=motionBlock(timesUs.length),diagnostics=MOTION_DIAGNOSTICS}){
   const data=nativeResult({states,initialIndex,timesUs,mean:false,tolerance:SEMICLASSICAL_POPULATION_TARGET});
