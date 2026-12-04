@@ -1,7 +1,8 @@
 //! Dense matrices (spec `10_core.md` §2): `Mat`, the n × m complex matrix stored row-major; `RMat`, the real one;
 //! `Vec3` = [f64; 3] and `Mat3` = [[f64; 3]; 3] for the lab axes. Products, adjoint products and multiply-adds by one
-//! register-blocked kernel on 256-bit vectors with fused multiply-add (`dense/gemm.rs`; n up to about 1100: the
-//! selection's whole-sector lattice);
+//! register-blocked kernel on 256-bit vectors with fused multiply-add (`dense/gemm.rs`; sized for n up to about 1100,
+//! the removed selection's whole-sector lattice; the largest the 8-state path can reach is a Liouville sector of the
+//! 32 states, at most 32² = 1024: τ_mem's, motion-model `memory_at`, on the 32-state model of the model-error reading);
 //! the LU factorization with partial pivoting and its solve; the 2-norm's bound √(‖A‖₁‖A‖∞) and its exact value from
 //! the largest eigenvalue of A†A. Every function counts its work (§5) and returns it.
 

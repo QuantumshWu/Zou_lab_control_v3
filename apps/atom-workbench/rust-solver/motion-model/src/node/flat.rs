@@ -22,8 +22,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// What a node is made with (spec §1): the lift only on a reading step; the probes (`Probes`) only where a reader
-/// wants them, part by part (`Probing`: the step's explicit nodes the force, the selection's reading nodes the force
-/// and the diffusion).
+/// wants them, part by part (`Probing`). No stage of the 8-state path asks for probes -- every node of the solve is
+/// made with `Probing::NONE`; only this crate's tests make them. (Their readers were the removed explicit model's step
+/// nodes, the force, and the removed selection's reading nodes, the force and the diffusion.)
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Making {
     pub lift: bool,
@@ -53,7 +54,7 @@ impl Probing {
     pub const NONE: Probing = Probing { force: false, gradient: false, emission: false };
     /// Every part (D_loc = emission + gradient, `Probes::diffusion`, with the force).
     pub const ALL: Probing = Probing { force: true, gradient: true, emission: true };
-    /// The force alone (the step's explicit nodes, K_f).
+    /// The force alone (once the removed explicit model's step nodes, K_f; now the tests').
     pub const FORCE: Probing = Probing { force: true, gradient: false, emission: false };
     /// Whether any part is made.
     pub fn any(self) -> bool {
@@ -61,8 +62,9 @@ impl Probing {
     }
 }
 
-/// The node's probes per lab axis a and beat slot (spec `17_select.md` §2.3), n × n row-major each, slots one after
-/// another ([S·n²] per axis), made once per node where `Making::probes`:
+/// The node's probes per lab axis a and beat slot (spec `17_select.md` §2.3, the removed selection's; no stage of the
+/// solve asks for them now: `Making`), n × n row-major each, slots one after another ([S·n²] per axis), made once per
+/// node where `Making::probes`:
 /// - `force[a]` = F_tot,a = −∂_aH_eff − (i/2)Σ_c (L_c†∂_aL_c − ∂_aL_c†L_c), the force probe with the channels' gradients
 ///   (the Lindbladian's adjoint on p = −i∂: F = −∂H the force, the channels' part the absorbed momentum; 17 §2.3);
 /// - `emission[ab]` = ½Σ_c k_c²·⟨n_a n_b⟩_c·L_c†L_c (1/µm²/µs): the emitted recoil by the class's wave number and its
@@ -73,8 +75,8 @@ impl Probing {
 /// Both are diffusion coefficients D, half the momentum's second-moment rate (that rate is 2D): one photon emitted at
 /// rate Γ adds Γk² to the second moment, Γk²/2 to emission's trace. Both are symmetric 3 × 3 tensors on the lab axes,
 /// six parts each in the order xx, yy, zz, xy, xz, yz (`tensor_index`). D_loc,ab = emission[ab] + gradient[ab]
-/// (`diffusion`); the step reads `gradient` alone (its jumps carry the emitted
-/// recoil), the selection the diagonal of the sum. The explicit model's K_f is the step's. Each product of two
+/// (`diffusion`). The step's momentum diffusion does not read these probes: motion-step `noise.rs` makes it on the
+/// middle state from the channels and their gradients (its jumps carry the emitted recoil). Each product of two
 /// components lands on the slot of their decay pair.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Probes {
@@ -703,8 +705,9 @@ pub(crate) fn next_model() -> u64 {
 
 /// A model's number and its node pool (spec §9), one for every thread: a node is taken from it and given back to it
 /// wherever its handle drops, so the pool holds at most the nodes in use at once at their peak (each thread's own
-/// pool kept the nodes handed back on it, which the threads that took them never took again: PGC3D's selection, the
-/// points made on the Site tasks' threads and dropped on the paths' jobs', left 2.59 GB in 160 000 nodes). One lock
+/// pool kept the nodes handed back on it, which the threads that took them never took again: in the removed selection
+/// on PGC3D, nodes made on one set of threads and dropped on another left 2.59 GB in 160 000 nodes; any node made on
+/// one thread and dropped on another, as a pool's jobs may, does the same under per-thread pools). One lock
 /// a take and one a give-back. The model's last clone's drop forgets the dropping thread's buffers of it.
 #[derive(Debug)]
 pub(crate) struct ModelId {

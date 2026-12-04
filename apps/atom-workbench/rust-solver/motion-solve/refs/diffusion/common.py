@@ -1,6 +1,13 @@
 """What the diffusion references share (motion3d_status/rewrite/diffusion.status.md): the example binary's modes as
-functions, and R4_TW2's constants. Run the scripts from a scratch directory (they write their dumps and results there):
-  cargo build -p atom-motion --example diffusion --release --target x86_64-pc-windows-msvc
+functions, and R4_TW2's constants.
+NOT RUNNABLE IN THIS TREE where they call EX (dump, engine; every script below that steps the engine): the example
+binary was the old engine's (crate `atom-motion`, motion/examples/diffusion.rs), deleted in b175ece40; the old crate is
+gone (80737e451) and no v4 crate (motion-core ... motion-solve, root package `atom-lindblad`) builds an example with these
+modes. The scripts and their recorded outputs stay as the record of what was measured. To run them again, build the
+example on a checkout of b175ece40^ (in apps/atom-workbench/rust-solver:
+  cargo build -p atom-motion --example diffusion --release --target x86_64-pc-windows-msvc)
+and point EX at it: that measures the old engine, not v4 (the exact tools, too, read the model through `dump`). Run the
+scripts from a scratch directory (they write their dumps and results there):
   python <this dir>/uniform_ref.py closed 0.1,0.05,0.02          exact F(v), 2D(v), uniform configuration
   python <this dir>/uniform_engine.py 0.1,0.05,0.02 8192 400 0.3125   the engine against them
   python <this dir>/osc.py 0.068,0.159,0.256 4096 60 0.3125      the trap's oscillation: drift and the two quadratures

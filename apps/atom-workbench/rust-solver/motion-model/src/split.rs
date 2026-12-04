@@ -29,10 +29,12 @@
 //!
 //! **Second order by beats** (§6.4, `second_order`): candidates the rest beat's S term and each beat's S(k) with the
 //! beat it lands on; not folding one costs 2ε_k/μ_k + (ε_k²/μ_k)·min(T, τ_mem), ε_k = ‖V_k‖₂ and μ_k = `parts_gap`
-//! of this term alone at the structure point, τ_mem from the selection's `memory` (`16_refold_paths.md` §6) at the
-//! structure point; the third-order remainder after folding η = ‖V‖²/(μ_eff·ω_in); the work counted in full; the
-//! prefix by §3's W rule. The choice and each term's estimate go into the run record; the split's actual error rides
-//! on the selection's A (its paths walk the split model). 【REVIEW_LOG 1852 on】
+//! of this term alone at the structure point, τ_mem from the build's `memory` (motion-solve passes `memory_at`,
+//! `16_refold_paths.md` §6) at the structure point; the third-order remainder after folding η = ‖V‖²/(μ_eff·ω_in); the
+//! work counted in full; the prefix by §3's W rule. The choice and each term's estimate go into the run record. The
+//! split's actual error is measured only through the rows' model error A (motion-solve `model_error.rs`), which reads
+//! G's nodes -- split as G splits -- against the 32-state model F's; F is built by the same `Model::build` and splits
+//! by its own certificate, so A holds G's split error only for the terms F does not split alike. 【REVIEW_LOG 1852 on】
 
 //!
 //! **Parts and channels**: a state's part is its fast part n_s (the frame's, `fold/plan.rs`): the ground F = 1 and

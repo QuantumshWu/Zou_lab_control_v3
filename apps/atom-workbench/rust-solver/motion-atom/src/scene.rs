@@ -22,8 +22,9 @@
 //!
 //! **The loss** (§4.3): E = (ħ/m)κ²/2 + V_loss(r) above the escape value, V_loss the population-weighted trap-light
 //! potential (the tweezer's conservative potential alone), the escape value its value far away; independent of the
-//! trap region. `Scene::loss_energy` is the loss energy's one implementation; the selection's loss conversion bins
-//! energies with it (`17_select.md` §2.2).
+//! trap region. `Scene::loss_energy` is the loss energy's one implementation; its readers are the trajectory's loss
+//! (motion-step `trajectory.rs`, at every step's end and after every jump; `step.rs`, the jump inside a step) and the
+//! fold's escape momentum κ_esc (motion-model `fold.rs` `Draft::of`).
 
 mod frame;
 mod trap;

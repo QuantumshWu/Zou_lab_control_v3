@@ -3,11 +3,12 @@
 //! file of its own.
 //!
 //! The build, in order: the frame on the tweezer reference's static energies (`Floquet::choose`); the structure
-//! (`Structure::of`); the fold (`Rs::of`); the reach (`Reach::of`); with the selection's errors, the drop tier
-//! (`DropBound::sup_norms`, `choose`) and the fold again on the dropped structure; the split's certificate and, where
-//! it splits, its second-order prior at the structure point (trap centre, atom at rest) with the selection's τ_mem
-//! there (`12_structure_fold.md` §6.4); the tables (`Plan::buy`). Every node the model gives, table or point fold, is
-//! split in place where the model splits (`split_into`).
+//! (`Structure::of`); the fold (`Rs::of`); the reach (`Reach::of`); the drop tier at the targets with no model error
+//! (A_l = 0: the rows' model error is read after the build, motion-solve `model_error.rs`) (`DropBound::sup_norms`,
+//! `choose`) and the fold again on the dropped structure; the split's certificate and, where it splits, its
+//! second-order prior at the structure point (trap centre, atom at rest) with τ_mem there from the caller's `memory`
+//! (motion-solve passes `memory_at`) (`12_structure_fold.md` §6.4); the tables (`Plan::buy`). Every node the model
+//! gives, table or point fold, is split in place where the model splits (`split_into`).
 
 use motion_core::larger;
 use crate::fold::{point_into, SpectralTables, Atoms, Blocks, FoldPlan, FoldPoint, FoldScratch, Rs, Tweezer};

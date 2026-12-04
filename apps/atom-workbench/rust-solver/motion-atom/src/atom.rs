@@ -38,17 +38,20 @@
 //! reference requests); at B ∥ n it is the rounding. 【N §10.2】
 //!
 //! # The level clusters
-//! The nomination's units (`17_select.md` §1): within a cluster the light mixes the excited states, between clusters the
-//! gap is far above the light's coupling. The groups of a line start as H0's degenerate subspaces, and two groups are
-//! joined while their cross share is above the population target, the two of the largest share first. The share of B a
-//! state of A's span takes at second order, the light coupling the two through a common ground state on one carrier, at
-//! every beam's largest amplitude (one, its focus), with the beams' relative phases at their worst:
+//! Within a cluster the light mixes the excited states, between clusters the gap is far above the light's coupling.
+//! (They were the units of the removed nomination, `17_select.md` §1, which chose per cluster whether a drive was
+//! folded or tracked; the one 8-state path folds every excited state. Their readers now: the run record's count, a
+//! note of the result -- `motion-solve` `record.clusters` --, and the model's copy on P, `Model::clusters`, which
+//! nothing reads.) The groups of a line start as H0's degenerate subspaces, and two groups are joined while their
+//! cross share is above the population target, the two of the largest share first. The share of B a state of A's
+//! span takes at second order, the light coupling the two through a common ground state on one carrier, at every
+//! beam's largest amplitude (one, its focus), with the beams' relative phases at their worst:
 //!   M^{ll′}_ts = Σ_g X_l[t, g] X_l′[s, g]* / max(Ω_f, |E_s − E_g − f + iΓ_s/2|) / (E_s − E_t),   t ∈ B, s ∈ A,
 //!   share(A → B) = (Σ_f Σ_{l,l′∈f} σ_max(M^{ll′}))²,   Ω_f = Σ_{l∈f} σ_max(X_l on (A ∪ B) × the ground states),
 //! the tweezer's counter-rotating coupling a carrier of its own; two groups' cross share the larger of A → B and B → A.
 //! σ_max² is the largest population of B any state of A's span takes, unchanged by a unitary within a degenerate
 //! subspace of the excited or the ground states: the clusters do not depend on the basis the request picked there. The
-//! shares decide the nomination's units alone; they enter no error account and are persisted nowhere.
+//! shares decide the clusters alone; they enter no error account and are persisted nowhere.
 //! 【PLAN §3.1; REVIEW_LOG item 2】
 //!
 //! **W(ω)** (§2.2) 【R5】: the jump operator's Bohr components carry √J(ω), J ∝ ω³|d|² in the dipole gauge and zero
@@ -93,8 +96,8 @@ pub struct Atom {
     pub kappa_c: f64,
     /// The symmetry basis X, its eigenbasis and every column's m.
     pub symmetry: Symmetry,
-    /// The clusters of levels, the nomination's units (`17_select.md` §1), per line in the order of their lowest
-    /// energy, D1's first.
+    /// The clusters of levels (the module's # The level clusters, with their readers), per line in the order of
+    /// their lowest energy, D1's first.
     pub clusters: Vec<Cluster>,
     /// W, the request's spherical components' map to the lab axes, `[a][q]` (`Atom::lab_map`, its reader; public so
     /// that the tests of the crates above can make a small atom by hand).

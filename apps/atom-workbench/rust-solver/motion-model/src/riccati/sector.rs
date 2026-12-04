@@ -1,5 +1,5 @@
 //! The sector, its dressed basis and its change of coordinates (spec `16_refold_paths.md` §2), the one place they are
-//! made (the coordinator, 2026-11-24): the selection and the step's fast part read them from here.
+//! made (the coordinator, 2026-11-24); their one reader now is τ_mem (`memory_at`, for the split's prior).
 //!
 //! **Beats** (the crate's convention): a node's generator and channels at time t compose their beat slots as
 //! Ĝ(t) = Σ_k Ĝ_k·e^{−iΩ_k t}, L_c(t) = Σ_k L_c⁽ᵏ⁾·e^{−iΩ_k t} (the fold's sign, H⁽ᶜ⁾e^{−if_c t}); ∂ₜ gives −iΩ_k.

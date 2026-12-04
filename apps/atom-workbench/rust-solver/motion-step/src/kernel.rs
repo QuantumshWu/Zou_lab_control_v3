@@ -19,7 +19,22 @@
 use motion_core::larger;
 use motion_core::C64;
 
-/// The Taylor terms of e^{Ω₁} on a gap.
+/// The Taylor terms of e^{Ω₁} on a gap: y ← Σ_{k≤3} Ω^k y/k!, in the walk (`run`), the remainder after a jump
+/// (`remainder`) and the dense output (`ln_norm_at`: the readings, the middle state, the jump-time search).
+/// - The rest: ‖(e^Ω − Σ_{k≤3} Ω^k/k!)y‖ ≤ Σ_{k≥4} ‖Ω‖^k/k!·‖y‖ = ‖Ω‖⁴·Σ_{j≥0} ‖Ω‖^j/(j+4)!·‖y‖
+///   ≤ (‖Ω‖⁴/4!)·e^{‖Ω‖}·‖y‖, with ‖Ω‖₂ ≤ ‖Ω‖_F, the norm the code takes (`on`).
+/// - Why three: the walk is second order per gap -- Ω₁ + Ω₂, its own error the embedded pair's ‖Ω₂y‖ = O(h³) on a gap
+///   h --, and three terms leave O(‖Ω‖⁴) = O(h⁴), one order above it, so the truncation never sets the walk's error
+///   order; two would leave ‖Ω‖³/6 = O(h³), the Magnus rest's own order. Each further term costs a block mat-vec a gap.
+/// - Booked: the walk adds (on⁴/24)·e^{on} a gap to `walk_err`, the remainder to `rem_err` (each scaled by the decay
+///   spread e^{(max Im λ − min Im λ)τ}); the step books walk_err·length (after a jump (rem_err + b)·length) into its
+///   ∫ε ds, added linearly to max(`booked`, b)·length, not inside the max (`step.rs`): the truncation is in the
+///   account explicitly, not covered by b. On a gap ‖Ω₁‖ is a coupling times a fraction of τ, so the rest is far
+///   below b = 4.1e-4 there (at ‖Ω‖ = 0.3 it would be 4.6e-4).
+/// - Not booked separately: the dense output's partial gap [s_i, s] (first Magnus term, three Taylor terms, no Ω₂).
+///   Its rest is that of a sub-gap of a booked gap -- smaller where the rule resolves the gap (its points set by the
+///   turn κ) --, but not bounded by the booked rest in general; the readings it serves are bystanders, while the
+///   middle state (the diffusion) and the jump time take it as it is.
 const TAYLOR: usize = 3;
 
 /// The turn |ω|τ over the step below which a coupling entry is integrated by its own series rather than as Ĝ ⊘ iω

@@ -781,7 +781,7 @@ def main():
     if a.summary or a.selftest: return
     p['s1'] *= a.s_scale
     models = [m for m in a.models.split(',') if m]
-    result = dict(generator='motion/refs/sanity/model.py', lightShifts={k: v for k, v in shifts.items() if not isinstance(v, dict)},
+    result = dict(generator='motion-solve/refs/sanity/model.py', lightShifts={k: v for k, v in shifts.items() if not isinstance(v, dict)},
                   chart=CHART, parameters={k: v for k, v in p.items()}, analytic=an,
                   selftest=[{k: float(v) for k, v in t.items()} for t in tests],
                   multilevel=dict(branchingToF1=toF1, excitedShiftsMHz={f'D2-{Fp}-{m}': float(v) for (Fp, m), v in zip(EXCITED, mt['LSe'])},

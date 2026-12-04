@@ -4,7 +4,8 @@ use motion_atom::{testing, Atom, Scene};
 use motion_model::{Retained, Tweezer};
 use std::sync::Arc;
 
-/// The all-ground model of a named test scene (G: every ground state), with no selection yet.
+/// The all-ground model of a named test scene (G: every ground state), built as the solve builds G but with τ_mem
+/// given as 0 and no tables bought.
 fn model(name: &str) -> Model {
     let request = testing::scene(name);
     let atom = Arc::new(Atom::of(&request).unwrap().0);

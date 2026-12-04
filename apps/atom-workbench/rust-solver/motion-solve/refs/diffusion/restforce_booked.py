@@ -5,7 +5,11 @@ them) against what its folds actually change -- the closed model's exact steady 
 model's, every near-resonant drive explicit (`diffusion dump closed|explicit`, ref.py `at_rest`) --: the largest
 |p_closed − p_explicit| over the ground states and over the hyperfine levels' totals, which the booking must bound.
   python restforce_booked.py <exe> <request> <points> <seed> [count burn span tau]
-Exits with 1 where some point's booking is below what the folds change."""
+Exits with 1 where some point's booking is below what the folds change.
+NOT RUNNABLE IN THIS TREE: <exe> is the old engine's `diffusion` example (common.py's header: deleted in b175ece40,
+no v4 crate builds it), and G below is a run guard from a past session's scratchpad, not in the repository. Kept as
+the record of what was measured.
+"""
 import sys, json, os, subprocess, numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ref

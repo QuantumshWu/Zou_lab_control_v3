@@ -4,7 +4,11 @@ values of a reference file when one is given (refaxis.py / ref.py `at_rest` rows
   python restforce_rest_force.py <exe> <request> <s,s,...> <count> <burn> <span> <tau> <tag> [rest.json]
 (env AXIS, ORIGIN, TABLES passed through). The columns: the whole step, its jumps' part, the reference flow's part; the
 kick's part is the whole less the two. The mean force is the whole's: the kick and the jumps alone leave out the trap's
-pull, which the reference's flow carries."""
+pull, which the reference's flow carries.
+NOT RUNNABLE IN THIS TREE: <exe> is the old engine's `diffusion` example (common.py's header: deleted in b175ece40,
+no v4 crate builds it), and G below is a run guard from a past session's scratchpad, not in the repository. Kept as
+the record of what was measured.
+"""
 import sys, json, os, subprocess, numpy as np
 exe, req, ss, count, burn, span, tau, tag = sys.argv[1], sys.argv[2], [float(x) for x in sys.argv[3].split(',')], int(sys.argv[4]), float(sys.argv[5]), float(sys.argv[6]), float(sys.argv[7]), sys.argv[8]
 exact = {round(r['s'], 9): r for r in json.load(open(sys.argv[9]))['rows']} if len(sys.argv) > 9 else {}

@@ -1,8 +1,13 @@
 // node r4d.mjs force | tz -- the two references that the app's worker cannot run (kind "tool": expect/R4D_FORCE.json,
 // expect/R4D_TW2.json, written by expect.mjs; their derivations are there): they step the engine through the example
-// binary (motion/examples/diffusion.rs: the model and the step as the solve calls them, nothing changed) beside the
-// exact tools of refs/diffusion. Build it first:
-//   cargo build -p atom-motion --example diffusion --release --target x86_64-pc-windows-msvc
+// binary `diffusion` beside the exact tools of refs/diffusion.
+// NOT RUNNABLE IN THIS TREE: that binary was the old engine's example (crate `atom-motion`, motion/examples/diffusion.rs:
+// the old model and step as the old solve called them), deleted in b175ece40 with its premise; the old crate itself is
+// gone (80737e451) and no v4 crate (motion-core ... motion-solve, the root package `atom-lindblad`) has an example or a
+// binary with its `free`, `engine`, `dump` modes. The script, expect/R4D_*.json and data/R4D_TW2.json stay as the record of
+// what was measured; to run it again, build the example on a checkout of b175ece40^ (cargo build -p atom-motion --example
+// diffusion --release --target x86_64-pc-windows-msvc, in apps/atom-workbench/rust-solver) and point EX below at it --
+// that measures the old engine, not v4.
 // force (judged): the engine's mean force at constant velocities against the master equation of its own model,
 //   python diffusion/uniform_engine.py <velocity> <trajectories> <span> <τ> 1 rows.json  (R4D_PYTHON, else `python`:
 //   one with numpy and scipy) once a velocity, then check.mjs's rule 0 on F_engine − F_exact: the count beyond 2σ and the mean deviation,
@@ -64,7 +69,7 @@ function tz(){
 }
 
 const which=process.argv[2];
-if(!fs.existsSync(EX)){console.error(`no ${EX}: build the example first (this file's header)`);process.exitCode=2;}
+if(!fs.existsSync(EX)){console.error(`no ${EX}: the old engine's diffusion example, which no crate of this tree builds (this file's header)`);process.exitCode=2;}
 else if(which==='force')process.exitCode=force()==='FAIL'?1:0;
 else if(which==='tz')tz();
 else{console.error('node r4d.mjs force | tz');process.exitCode=2;}

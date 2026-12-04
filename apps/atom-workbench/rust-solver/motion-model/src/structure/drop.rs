@@ -9,8 +9,10 @@
 //! - **On the readings**: the shown rows and the loss move by at most D; T: the held atom moves at most the share
 //!   D/(n − D) within the bound set (`15_stats.md` §2.3 `Estimate::moved`).
 //! - **The choice**: the candidates sorted by Y ascending, a prefix dropped, or none; the one of least
-//!   W = w·max_l (E_l² − A_l²)^{−(1 + 1/2p)}, E the user's target, A the selection's measured error plus this drop's
-//!   bound (added linearly, both biases), w the work per step the beats change.
+//!   W = w·max_l (E_l² − A_l²)^{−(1 + 1/2p)}, E the user's target, A the model error given plus this drop's bound
+//!   (added linearly, both biases), w the work per step the beats change. The model's build gives A = 0
+//!   (`Model::build`: the rows' model error is read after the build, motion-solve `model_error.rs`, and does not
+//!   enter this choice).
 //! - The prefix chosen, its Y and D go into the run record (readers: the error ledger, the result's notes).
 
 //!
@@ -218,12 +220,13 @@ impl DropBound {
     /// The prefix of least W (spec §3; judgement "删哪些拍"). Inputs: per candidate (sorted by Y ascending,
     /// `sup_norms`' order) its sup‖G_k‖; `work[k]` the work per step of the model with the first k candidates dropped,
     /// k = 0..=n (n + 1 entries: w of the W rule is the work per step the dropped beats change); per reading l
-    /// (target E_l, the selection's A_l without the drop in the target's units -- T's in shares --, whether it is the
-    /// temperature); the run's length T (µs); the order p; `held` the held share n (the model's build passes 1: the
-    /// ensemble at t = 0 held whole; it decides the choice alone, the ledger books T's bound with the run's own n).
-    /// The drop's D(T) is added linearly to A_l (both biases), as D/(held − D) to the temperature's. Guarantee: Y of the
-    /// chosen prefix (D by `distance`); none dropped where no prefix has a lower W than dropping none, nor where no
-    /// prefix is feasible (E_l > A_l + its bound for every l). Work: 4 per candidate and reading.
+    /// (target E_l, the model error A_l without the drop in the target's units -- T's in shares; the model's build
+    /// passes 0 --, whether it is the temperature); the run's length T (µs); the order p; `held` the held share n
+    /// (the model's build passes 1: the ensemble at t = 0 held whole; it decides the choice alone, the ledger books
+    /// T's bound with the run's own n). The drop's D(T) is added linearly to A_l (both biases), as D/(held − D) to the
+    /// temperature's. Guarantee: Y of the chosen prefix (D by `distance`); none dropped where no prefix has a lower W
+    /// than dropping none, nor where no prefix is feasible (E_l > A_l + its bound for every l). Work: 4 per candidate
+    /// and reading.
     pub fn choose(sup_norms: &[f64], work: &[f64], readings: &[(f64, f64, bool)], t: f64, order: i32, held: f64) -> DropBound {
         assert_eq!(work.len(), sup_norms.len() + 1, "work per prefix, none dropped first");
         let targets: Vec<f64> = readings.iter().map(|r| r.0).collect();
@@ -260,7 +263,8 @@ impl DropBound {
 }
 
 /// The model-error account the W factor reads (spec 12 §3.1): the populations' and losses' A (absolute) and the
-/// temperature's A_T (a share of T). Before the selection both are 0.
+/// temperature's A_T (a share of T). Both are 0: the model's build gives the drop tier no model error (`Model::build`;
+/// the rows' model error is read after it, motion-solve `model_error.rs`).
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct Account {
     pub population: f64,

@@ -1,7 +1,7 @@
-// What a native motion request must carry for the new crate's `request::Request` (motion/src/request.rs; contract §1.3,
+// What a native motion request must carry for `motion_atom::Request` (motion-atom/src/request.rs; contract §1.3,
 // §1.4): every field the native adapter maps into it, with the shapes and the invariants `Request::validate` relies on.
-// Until the adapter's JSON parsing exists this is the check that a scene file is complete; the Rust test
-// tests/refs_scenes.rs then parses every scene with the crate itself.
+// The engine itself parses a request with `Request::from_native` (rust-solver/src/motion_adapter.rs); this is the
+// references' own check, before a run, that a scene file is complete. (No Rust test parses every scene file.)
 //
 // Request field          <- native JSON
 // states                 <- model.states (32 labels manifold-F-m)

@@ -3,7 +3,7 @@
 #   python compare.py <S3 request JSON> <dir holding coherent.py>
 import sys, os, json, math
 import numpy as np
-sys.path.insert(0, sys.argv[2]); sys.path.insert(1, 'C:/Users/eadri/WorkCode/zlc_v3_rw_gates/apps/atom-workbench/rust-solver/motion/refs/sanity')
+sys.path.insert(0, sys.argv[2]); sys.path.insert(1, os.path.dirname(os.path.abspath(__file__)))  # obe_rate.py beside this file
 import coherent as Cm
 M = Cm.M
 

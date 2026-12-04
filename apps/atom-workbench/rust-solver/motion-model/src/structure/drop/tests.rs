@@ -30,7 +30,7 @@ fn drop_choose_takes_the_prefix_of_least_w() {
     let b = DropBound::choose(&[1e-9], &[1.0, 1.0], &rows, t, 2, 1.0);
     assert!(b.prefix.is_empty());
     assert_eq!(b.y, 0.0);
-    // The selection's error alone beyond the target: nothing feasible, nothing dropped.
+    // The model error given alone beyond the target: nothing feasible, nothing dropped.
     let b = DropBound::choose(&[1e-9], &[2.0, 1.0], &[(0.05, 0.06, false)], t, 2, 1.0);
     assert!(b.prefix.is_empty());
     // The temperature with a small held share: D/(held − D) breaks it where D alone would not.

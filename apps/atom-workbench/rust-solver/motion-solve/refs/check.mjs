@@ -125,7 +125,8 @@
 // failed. A series marked `reported` (another engine's old numeric result, an axis whose share a symmetry leaves open)
 // is compared and printed like any other, marked *, and never judged: its outputs enter no total and fail nothing.
 // Kind "tool" (R4D_FORCE, R4D_TW2: the engine stepped through the example binary beside an exact tool, r4d.mjs) is run
-// and judged by its own command; here its last verdict is listed.
+// and judged by its own command; here its last verdict is listed. That binary was the old engine's and no crate of this
+// tree builds it (r4d.mjs's header): a verdict listed here is the old engine's.
 import fs from 'node:fs';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';

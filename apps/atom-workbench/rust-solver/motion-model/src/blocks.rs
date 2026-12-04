@@ -1,13 +1,14 @@
-//! The block eigen-decomposition (spec `13_node.md` §6; owner of "块本征分解", `20_ownership.md` §1), shared by
-//! the step's interaction picture, the selection reference's dressed basis and the landing's closed form.
+//! The block eigen-decomposition (spec `13_node.md` §6; owner of "块本征分解", `20_ownership.md` §1). Its one
+//! reader now is τ_mem (`memory_at`, for the split's second-order prior in the model's build): the dressed basis of
+//! the Liouville sector (`riccati::Sector::of`). The other readers the spec names -- the step's interaction picture,
+//! the removed selection's reference, the landing's closed form -- are not in the 8-state path.
 //!
 //! - Input: a node's rest generator Ĝ₀ and the blocks: the structure's exact blocks, cut further into the parts when
 //!   the model splits.
 //! - Output: the block-diagonal Λ, V, W and every block's κ₂.
 //! - Algorithm: `motion_core::eig` block by block (`eig_blocks`).
-//! - The selection's reference also refines it once on the ground-like invariant subspace: one Newton step on the
-//!   excited-like side, then Rayleigh–Ritz within the subspace (`refine_ground`). For the reference alone, called by
-//!   `16_refold_paths.md` §2; the step does not.
+//! - τ_mem's sector also refines it once on the ground-like invariant subspace: one Newton step on the excited-like
+//!   side, then Rayleigh–Ritz within the subspace (`refine_ground`; `16_refold_paths.md` §2), called by `memory_at`.
 //! - Work: by the blocks' actual dimensions.
 //!
 //! The node's ground states are its first `GROUND` states (the model basis holds its ground states first, README

@@ -1,7 +1,9 @@
 //! κ₂ = ‖V‖₂‖V⁻¹‖₂ as a strict upper bound (spec `10_core.md` §3.3a, "κ₂'s bound"; 【判定 第十四轮】 scheme A).
 //!
-//! The readers (the fold's plan and reference, the selection's cells) use κ₂ as a bound, so it is one: every rounding
-//! of the computation is counted and the result rounded up by the count.
+//! κ₂ is made by `eig` and `kappa2_up` (in the 8-state path: motion-model's `Spectrum::of`, for the fold's plan and
+//! the tweezer reference, and the tables' fit); no code of the solve reads the value now (its readers were the fold's
+//! plan and reference and the removed selection's cells). It is made as a bound, so a reader may use it as one:
+//! every rounding of the computation is counted and the result rounded up by the count.
 //!
 //! 1. **‖M‖₂ for M = V and M = Ŵ** (`norm2_up`): ‖M‖₂² = λ_max(G), G = M†M Hermitian positive semi-definite.
 //!    - Ĝ = fl(M†M) (`Mat::adjoint_mul`, each element's r terms summed in order): |G − Ĝ| ≤ γ_{r+1}·CᵀC elementwise,

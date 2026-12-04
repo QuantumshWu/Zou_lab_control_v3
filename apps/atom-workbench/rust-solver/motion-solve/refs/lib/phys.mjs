@@ -1,4 +1,4 @@
-// Physics and numerics shared by the references: constants (SI 2019, as motion/src/units.rs), special functions,
+// Physics and numerics shared by the references: constants (SI 2019, as motion-core/src/units.rs), special functions,
 // quadrature, the request's own atomic data (decay rates, couplings, detunings, read from the native request so that a
 // reference describes exactly the model the solver receives), the paraxial Gaussian beam, and the initial ensemble's
 // exact moments (the lowered isothermal times each axis' Wigner factor, SPEC §2.5).

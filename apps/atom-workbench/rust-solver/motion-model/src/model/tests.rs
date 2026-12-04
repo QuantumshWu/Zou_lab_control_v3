@@ -13,7 +13,8 @@ fn walked(k: f64, low: f64) -> Walked {
 
 /// `Model::build`'s guarantees on the tweezer and a beam, all-ground P: the tables bought; the node from the tables
 /// within its own deviation of the point fold's; the frame's vectors per state of P; the classes the fold's; nothing
-/// dropped without the selection's errors; a dropped prefix only where it pays.
+/// dropped on this scene (the drop tier chosen at the targets with model error A_l = 0, `Model::build`: a prefix is
+/// dropped only where it pays).
 #[test]
 fn model_build_and_nodes() {
     let (scene, atom, tweezer, _) = setup("tweezer-beam");

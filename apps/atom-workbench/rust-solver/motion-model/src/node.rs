@@ -42,7 +42,8 @@
 //! x̄_T·T, the push by (x̄_pop + x̄_T)·|ā|, the mean velocity by (X̄_pop + X̄_T)·|ā|, beside the model error A
 //! (`15_stats.md` §5).
 //!
-//! **The point fold** (§5): off the tables and on the selection's paths the node is the fold at that point
+//! **The point fold** (§5): off the tables, and wherever a caller asks for it (`Model::point_node`: the model-error
+//! reading's nodes, motion-solve `model_error.rs`), the node is the fold at that point
 //! (`Rs::point`), the same `Node` type.
 
 use motion_core::{Herm, Mat, Work, C64};

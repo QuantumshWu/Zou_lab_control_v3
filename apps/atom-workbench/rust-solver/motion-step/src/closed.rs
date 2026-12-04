@@ -391,8 +391,19 @@ impl Closed {
     }
 
     /// The kick on [s0, s1] of the piece (s from the piece's start), m from the account (module comment).
+    ///
+    /// The order adaptivity below moves only the work, never the account: the loop raises m by 2 until the estimate
+    /// est ≤ b·|kick| or m reaches `MAXM`, and the step books max(est/|kick|, b)·length whatever m it took (`self.est`,
+    /// `step.rs`). So the start m and the constants that set it decide how many `kick_m` evaluations a piece costs; the
+    /// number booked is b wherever the loop converges, and the last estimate, booked as it is, where it stops at `MAXM`
+    /// (there the start's parity decides whether the last m is 38 or 39). That holds as far as est is an estimate of
+    /// the m-node result's error, which these constants do not touch.
     pub fn kick_on(&mut self, s0: f64, s1: f64, scale: f64) -> [f64; 3] {
         self.ends(s0, s1);
+        // The start: the fewest nodes resolving every component whose square does not fit (`m_req`, `ends`), at least
+        // the floor the step's earlier pieces left (`m_floor`, reset each step by `prepare`), and at least 4: the
+        // estimate reads the last two Legendre coefficients of the envelope (l = m − 2, m − 1), and below 4 they would
+        // be its mean and slope (l ≤ 1), which every smooth envelope fills and which say nothing of the truncation.
         let mut m = self.m_req.max(self.m_floor).max(4);
         let mut retries = 0;
         self.aggr = false;
@@ -402,6 +413,11 @@ impl Closed {
             let sc = scale.max(k.iter().fold(0.0f64, |a, b| a.max(b.abs())));
             self.est = est / sc.max(1e-300);
             if est <= self.tol * sc || m + 2 > MAXM - 1 {
+                // The floor for the step's next piece (the piece after a jump; speed only, as above): after a retry,
+                // one below the m that fitted; after a first try that fitted with a margin of 100, one lower than
+                // before. 1e-2: one node fewer costs the envelope's Legendre tail about one factor κ/(2m + 1) ≤ 1 of
+                // geometric decay, so a hundredfold margin makes the next piece likely to fit at m − 1 without a retry,
+                // and a smaller margin would lower the floor into retries; a wrong guess costs one evaluation.
                 if retries > 0 {
                     self.m_floor = (m - 1).max(4);
                 } else if est < 1e-2 * self.tol * sc && self.m_floor > 4 {
@@ -409,7 +425,11 @@ impl Closed {
                 }
                 break k;
             }
-            // the booked unresolved components dominate: carry them (first order) at the same m first
+            // Meant: where the booked unresolved components (`stay_est`) are the larger part of the estimate (0.5),
+            // carry them to first order at the same m before raising m. As written it does nothing: `kick_m` does not
+            // read `aggr`, and the branch cannot be reached -- `stay_est` > 0 needs a component with ε² > b and
+            // `lres` > m − 1, but m ≥ `m_req` ≥ `lres` + 1 for every such component unless `m_req` is clipped at
+            // MAXM − 2, where the test above has already stopped the loop. Neither 0.5 nor `aggr` changes any result.
             if !self.aggr && self.stay_est > 0.5 * est {
                 self.aggr = true;
             } else {

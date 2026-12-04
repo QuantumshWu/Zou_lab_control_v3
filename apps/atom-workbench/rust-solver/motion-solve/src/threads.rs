@@ -4,8 +4,11 @@
 //! - **Which cores**: those under a cache of the deepest level the machine has (its last-level cache). On a hybrid
 //!   processor the performance and efficiency cores share it and the low-power cores sit outside it: measured here
 //!   (Core Ultra 7 265H, 6 + 8 + 2 cores, one L3 over logical processors 0–13), 14 workers are 1.3–1.8 times faster
-//!   than the 6 performance cores alone, and 16 are slower, the two low-power cores never scheduled (GAP §4). Where
-//!   every core is under such a cache (a processor of one kind, or several dies each with its own) every core counts.
+//!   than the 6 performance cores alone; 14 and 16 cannot be told apart (GAP §10's interleaved rounds, 12–16; the
+//!   release tree, PGC3D three pairs and tilt2 two, 14 against 16 -- FINAL §2.11's correction of GAP §4's first pass,
+//!   which had 16 slower): leaving the low-power cores out neither gains nor loses measurably; the rule is the
+//!   last-level cache's. Where every core is under such a cache (a processor of one kind, or several dies each with
+//!   its own) every core counts.
 //! - **Where the system cannot say** (the call fails, or names no core), every logical processor counts
 //!   (`std::thread::available_parallelism`).
 //!

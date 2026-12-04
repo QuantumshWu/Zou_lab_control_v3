@@ -23,8 +23,8 @@ impl Structure {
     /// The structure of the model P on the scene (spec §1–§4). Owner: "四档、块、拍、候选音". Precondition: P holds
     /// every ground state; `tweezer` the scene's full reference, `frame` its floquet frame (`Floquet::choose` on the
     /// reference's energies). Guarantee: the tiers by the one zero judgement; nothing dropped yet (the drop tier is
-    /// chosen by `DropBound::choose` once the reach and the selection's A are known). Work: the fixed matrices' zero
-    /// judgements and the connected components, counted.
+    /// chosen by `DropBound::choose` in `Model::build` once the reach is known, with model error A = 0). Work: the
+    /// fixed matrices' zero judgements and the connected components, counted.
     pub fn of(tweezer: &Tweezer, frame: &Floquet, p: &Retained) -> Result<(Structure, Work), String> {
         if !(0..GROUND).all(|g| p.states.binary_search(&g).is_ok()) || p.states.windows(2).any(|w| w[0] >= w[1]) {
             return Err("模型的态集 P 须含全部基态并按升序排列".into());

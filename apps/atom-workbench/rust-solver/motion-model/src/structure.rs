@@ -4,8 +4,9 @@
 //!
 //! **The four tiers** (§1): zero (the computation cannot tell it from zero, §2); dropped (a whole beat pair ±Ω taken
 //! out of the model -- its H_eff part with its share of the decay --, its effect on every reading strictly bounded and
-//! booked, §3); folded (carried to second order by the fold, its error measured by the selection, §5,
-//! `17_select.md`); kept (the rest). Three things follow from the tiers and are judged nowhere else:
+//! booked, §3); folded (carried to second order by the fold, §5; for G, the 8-state model, its error is the rows'
+//! model error A, read against the 32-state model, motion-solve `model_error.rs`); kept (the rest). Three things
+//! follow from the tiers and are judged nowhere else:
 //! - the beats a node carries: the rest beat and every beat neither zero nor dropped;
 //! - the exact blocks: the connected components of P under the kept beats' nonzero elements (values and gradients
 //!   along each lab axis, off the diagonal);

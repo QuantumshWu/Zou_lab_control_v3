@@ -881,8 +881,8 @@ async function r4linear(){
 // ---------------------------------------------------------------------------------------------------------------------
 // R4D: the point particle's friction and its temperature against the exact theory of the same model (tool references).
 
-/** R4D, two references the worker cannot run (kind "tool": refs/r4d.mjs runs them through motion/examples/diffusion.rs
- * and the exact tools of refs/diffusion; motion3d_status/rewrite/diffusion.status.md §2, §4, §5 holds the measurements).
+/** R4D, two references the worker cannot run (kind "tool": refs/r4d.mjs runs them through the old engine's
+ * motion/examples/diffusion.rs -- deleted in b175ece40, not runnable in this tree: r4d.mjs's header -- and the exact tools of refs/diffusion; motion3d_status/rewrite/diffusion.status.md §2, §4, §5 holds the measurements).
  * With 𝓕 the first-order (force) superoperator of the Wigner expansion and F̂ψ = ⟨F̂⟩ψ + χ, χ ⊥ ψ,
  *   𝓕[|ψ⟩⟨ψ|] = ⟨F̂⟩|ψ⟩⟨ψ| + ½(|χ⟩⟨ψ| + |ψ⟩⟨χ|):
  * a trajectory (r, p, ψ) that moves by the Ehrenfest force ⟨F̂⟩ takes the first part and has nothing for the second.

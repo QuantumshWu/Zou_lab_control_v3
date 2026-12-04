@@ -579,10 +579,28 @@ impl Step {
             let (loss, _) = model.scene().loss_energy(&ctx.depths, &rh, &at_jump, &ctx.ground_populations(&x_a));
             if loss.energy > loss.escape {
                 // Lost at the jump. The readings and windows before it take the path every step takes (FINAL §2.5, one
-                // path): from the step's start, the momentum change up to the jump spread as a constant force over the
-                // span s* it took -- the kicks, the reference's force, the diffusion's drift and its push --, and the
-                // Brownian bridge on the step's ΔW, ΔZ (the diffusion at the middle state, or at the jump's where the
-                // jump comes first).
+                // path; `Path::at`): the reference flow from the step's start plus a constant extra force `drive`. Its
+                // parts, as apportioned here (s* = s_a, the time from the step's start to the losing jump):
+                // - the kernel's kicks to s* (`kick_sum`) and every jump's recoil and absorbed momentum in the step,
+                //   the losing jump's included (`jump_kick`): their sum over s*, so the path reaches the momentum the
+                //   atom has just after the losing jump at s*, as a finished step's path reaches its end's change at τ;
+                // - the reference's force and the diffusion's drift: rates, as in a finished step;
+                // - the diffusion's push: the whole step's ΔW, ΔZ over the whole τ (and `Path::tau` the whole τ),
+                //   because the Brownian path is drawn on [t0, t0 + τ] whatever happens in it: a reading at t < t0 + s*
+                //   takes the linear share σΔW, σ = (t − t0)/τ, plus the bridge at σ conditioned on ΔW and ΔZ
+                //   (`Run::read`), which together are that Brownian path's value at t; dividing by s* would break the
+                //   bridge's σ. The factor Λ is the middle state's, or the post-jump state's where the jump came first.
+                // Justification and its cost: a finished step spreads every jump's recoil linearly over τ too, so a
+                // reading inside a step sees σ of a jump that may come after it. Over trajectories the jump time is
+                // uniform in the step, so the mean momentum is right to first order in Γτ (Γ the jump rate) and ⟨κ²⟩
+                // is low by σ(1 − σ)·Γτ·⟨|Δκ_jump|²⟩ per reading: a step error, vanishing with τ, that the τ/2τ
+                // difference reads. Here the losing jump always sits at the end of the span, so a reading at
+                // t < t0 + s* takes the share (t − t0)/s* of a recoil that has not happened -- a recoil conditioned on
+                // taking the atom past escape.
+                // That bias is the price of the one path; it touches only the κ (T, velocity, push) of the readings
+                // and windows between the step's start and the loss, of a trajectory lost in that step (a share
+                // ~ loss rate × τ of the held atoms at that reading), never the rows (they read the internal state),
+                // and it vanishes with τ like every in-step error, read by the same difference.
                 let t = t0 + s_a;
                 let channels = channels_at(&ctx.channels, &[&mid], &[1.0], &at_middle).0;
                 let (rate, drift, scale) = diffusion(&channels, model.classes(), x_mid.as_ref().unwrap_or(&x_a));

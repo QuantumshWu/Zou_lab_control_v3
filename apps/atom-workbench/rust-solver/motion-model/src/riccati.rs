@@ -37,8 +37,8 @@ use std::sync::Arc;
 /// A Liouville sector in the dressed basis: L̂ = diag(μ) + B·C (spec §2), borrowed from a node and its block
 /// decomposition, owning what it hands out.
 ///
-/// **The basis and the change of coordinates are owned here alone**, shared by the selection and the step's fast
-/// part. The sector is the closure of the ground blocks' diagonal pairs under the jumps: a place (a, b) is a pair of
+/// **The basis and the change of coordinates are owned here alone**; their one reader now is τ_mem (`memory_at`).
+/// The sector is the closure of the ground blocks' diagonal pairs under the jumps: a place (a, b) is a pair of
 /// dressed-state indices, the dressed states numbered block after block in `BlockEig`'s block order (within a block in
 /// its `Eig`'s order); the places are the member block pairs (X, Y) in order, each row-major (`pairs()`). The dressed
 /// coordinate of a lab density ρ is ρ̂ = WρW† (W = V⁻¹, block-diagonal), ρ = Vρ̂V†. Beats compose as
@@ -59,7 +59,7 @@ pub struct Sector {
 }
 
 /// A sector's μ part (`Sector::spectrum`, spec §2): its places, μ and the ground-like places on the dressed basis,
-/// without C -- what the cut reads (the selection's pre-scan, spec §9.2 P0), as the prototype's dressed basis
+/// without C -- what the cut reads (`memory.rs` `cut`; spec §9.2 P0's pre-scan), as the prototype's dressed basis
 /// (s:refold.rs l.267–343). `Sector::of` makes this first and C on it; μ is made nowhere else.
 #[derive(Clone, Debug)]
 pub struct Spectrum {
