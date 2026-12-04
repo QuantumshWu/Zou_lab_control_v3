@@ -47,7 +47,7 @@ import {REFERENCE_WORDS} from './population-chart.js';
 import {math} from './math.js';
 import {renderSpace3D,type SpaceSelection,type SpaceViewName} from './space3d.js';
 import {laserColour} from './identity.js';
-import {LOSS_CURVE,POPULATION_GROUPS,recommendedCurves,populationDisplayIds,withPopulationGroups} from './population-selection.js';
+import {LOSS_CURVE,POPULATION_GROUPS,populationDisplayIds,withPopulationGroups} from './population-selection.js';
 import {durationReading,setDuration,durationText,timeDisplayUnit,DURATION_UNITS} from './duration.js';
 import type {DurationUnit} from './types.js';
 import {patchLevelPopulations} from './level-population-dom.js';
@@ -252,13 +252,13 @@ function moving():boolean{return motionOn()&&showsTrajectory();}
 /** Resolves the scene's frequencies and intensities (a scene built in code: the default and examples). */
 function normalizeScene(next:Scene):void{try{resolveSceneFrequencies(next);}catch{/* The status reports an invalid frequency. */}for(const laser of next.lasers){try{normalizeLaserIntensity(laser);}catch{/* The inspector reports an invalid laser. */}}}
 
-// Edits since the scene was loaded or exported: derived anchors and automatic curve choices are not edits.
+// Edits since the scene was loaded or exported: derived anchors are not edits.
 let baseline='';
 function editKey(value:Scene=scene):string{
-  // Readout preferences, derived anchors and the automatic curve choice are not edits; a unit
+  // Readout preferences and derived anchors are not edits; a unit
   // picked for the duration or the temperature is one through the quantity it changes.
   const d=value.dynamics,settings=d?{initialStateId:d.initialStateId,initialState:d.initialState,durationUs:d.durationUs,samples:d.samples,
-    curves:d.monitorMode==='manual'?[d.monitoredStateIds,d.monitoredGroupIds??[]]:'auto',motion:d.motion}:null;
+    curves:[d.monitoredStateIds,d.monitoredGroupIds??[]],motion:d.motion}:null;
   return JSON.stringify({...value,display:undefined,dynamics:settings},(key,item)=>key.endsWith('Anchor')?undefined:item);
 }
 function markBaseline():void{baseline=editKey();}
@@ -962,7 +962,7 @@ function bindSelection():void{
   if($('clear-selection'))$('clear-selection').onclick=()=>applyLabels({});
   if($('use-as-initial'))$('use-as-initial').onclick=()=>{const l=getLevel(labelTarget()??'');if(l)setInitialState(l.id);};
   if($('save-mark'))$('save-mark').onclick=()=>{const id=labelTarget();if(id&&getLevel(id)){const v=$<HTMLInputElement>('mark-text').value.trim();if(v)scene.marks[id]=v;else delete scene.marks[id];update();}};
-  if($('monitor-selected'))$('monitor-selected').onclick=()=>{const ids=labelled(stateLabels).map(l=>l.id).filter(id=>getLevel(id));dynamics().monitoredStateIds=[...new Set([...dynamics().monitoredStateIds,...ids])];dynamics().monitorMode='manual';controlsKey='';showView('dynamics');};
+  if($('monitor-selected'))$('monitor-selected').onclick=()=>{const ids=labelled(stateLabels).map(l=>l.id).filter(id=>getLevel(id));dynamics().monitoredStateIds=[...new Set([...dynamics().monitoredStateIds,...ids])];controlsKey='';showView('dynamics');};
 }
 /** The table reads the two-state readout's base and unit (ui-design.md §1.8): the chosen base for
  * every row, or under the zero-field default each row against its own two states at zero field. Only components with Ω ≠ 0 are listed. */
@@ -1319,17 +1319,16 @@ function renderDynamicsControls(a:Analysis):void{
     refreshFields(dynamicsFields);fitDynamicsForms(parent);
     parent.querySelectorAll<HTMLButtonElement>('[data-monitor-group]').forEach(input=>setChecked(input,d.monitoredGroupIds!.includes(input.dataset.monitorGroup!)));
     parent.querySelectorAll<HTMLButtonElement>('[data-monitor]').forEach(input=>setChecked(input,d.monitoredStateIds.includes(input.dataset.monitor!)));
-    const count=parent.querySelector('.monitor-count');if(count)count.textContent=`${populationDisplayIds(d).length} 条`;
-    monitorAll.disabled=d.monitoredStateIds.length===states.length;monitorNone.disabled=populationDisplayIds(d).length===0;
+    const count=parent.querySelector('.monitor-count');if(count)count.textContent=`${populationDisplayIds(d,motionOn()).length} 条`;
+    monitorAll.disabled=d.monitoredStateIds.length===states.length;monitorNone.disabled=populationDisplayIds(d,motionOn()).length===0;
     return;
   }
   controlsKey=key;const monitorsWereOpen=parent.querySelector<HTMLDetailsElement>('.monitor-controls')?.open??false;disposeTrees(parent);parent.replaceChildren();dynamicsFields.clear();
-  const time=form('dynamics-config'),curves=form('dynamics-config'),motion=form('dynamics-config');parent.append(time,curves,motion);
+  const time=form('dynamics-config'),motion=form('dynamics-config');parent.append(time,motion);
   const after=()=>update();
   bindQuantity(dynamicsFields,time,'dynamics','dynamics',()=>({name:'duration',label:'时长',spin:true,inexact:true}),
     {read:()=>durationReading(d),write:(v,u)=>setDuration(d,v,u as DurationUnit),units:()=>unitChoices(DURATION_UNITS,'时间')},after);
   bindField(dynamicsFields,time,'dynamics',()=>({name:'samples',label:'采样点数',kind:'integer',value:d.samples,minimum:2,maximum:MAXIMUM_SAMPLES,step:1}),v=>{const n=Number(v);if(!Number.isInteger(n))throw new Error('采样点数必须为整数');if(n<2||n>MAXIMUM_SAMPLES)throw new Error(`采样点数应为 2 至 ${MAXIMUM_SAMPLES}`);d.samples=n;},{after});
-  bindField(dynamicsFields,curves,'dynamics',()=>({name:'monitor-mode',label:'显示曲线',kind:'choice',segmented:true,choices:[['auto','初末各 3 态'],['manual','手动选择']],value:d.monitorMode??'auto'}),v=>{d.monitorMode=v as 'auto'|'manual';if(v==='auto')d.monitoredGroupIds=[];else parent.querySelector<HTMLDetailsElement>('.monitor-controls')!.open=true;},{after});
   // 运动 (on by default): the atom in the tweezer moving in 3D and its initial temperature, kept while
   // off; it is solved on the CPU, the one device there is: shown, not chosen.
   bindField(dynamicsFields,motion,'motion',()=>({name:'motion',label:'运动',kind:'boolean',value:motionOn(),
@@ -1342,17 +1341,17 @@ function renderDynamicsControls(a:Analysis):void{
     motion.append(fieldRow('计算设备',element('span','derived-reading','CPU')));
   }
   const monitors=element('details','monitor-controls');monitors.open=monitorsWereOpen;
-  const summary=element('summary');summary.append(element('span','monitor-title','观察曲线'),element('span','monitor-count',`${populationDisplayIds(d).length} 条`),element('span','spacer'),monitorAll.root,monitorNone.root);
+  const summary=element('summary');summary.append(element('span','monitor-title','观察曲线'),element('span','monitor-count',`${populationDisplayIds(d,motionOn()).length} 条`),element('span','spacer'),monitorAll.root,monitorNone.root);
   monitors.append(summary);const list=element('div','monitor-tree');monitors.append(list);parent.append(monitors);
-  monitorAll.disabled=d.monitoredStateIds.length===states.length;monitorNone.disabled=populationDisplayIds(d).length===0;
+  monitorAll.disabled=d.monitoredStateIds.length===states.length;monitorNone.disabled=populationDisplayIds(d,motionOn()).length===0;
   // A derived curve: an F group's sum, or with motion 丢失.
-  const curveBox=(id:string,label:string)=>{const box=checkBox(label,on=>{d.monitorMode='manual';d.monitoredGroupIds=on?[...d.monitoredGroupIds!,id]:d.monitoredGroupIds!.filter(g=>g!==id);update();});box.dataset.monitorGroup=id;setChecked(box,d.monitoredGroupIds!.includes(id));return box;};
+  const curveBox=(id:string,label:string)=>{const box=checkBox(label,on=>{d.monitoredGroupIds=on?[...d.monitoredGroupIds!,id]:d.monitoredGroupIds!.filter(g=>g!==id);update();});box.dataset.monitorGroup=id;setChecked(box,d.monitoredGroupIds!.includes(id));return box;};
   const groupBox=(group:typeof POPULATION_GROUPS[number],label=group.label)=>curveBox(group.id,label);
   list.append(groupBox(POPULATION_GROUPS.find(g=>g.id==='F:excited')!),...motionOn()?[curveBox(LOSS_CURVE.id,`${LOSS_CURVE.label}（原子离开光阱）`)]:[]);
   for(const branch of stateTree(states)){
     const section=element('details','monitor-manifold');section.open=branch.heading==='5S₁/₂';section.append(element('summary','',branch.heading));
     for(const F of branch.children??[]){const rowNode=element('div','monitor-f-row');const ids=F.leaves.map(l=>l.key),group=POPULATION_GROUPS.find(g=>g.members.length===ids.length&&g.members.every(id=>ids.includes(id)))!;rowNode.append(groupBox(group,`${F.heading} 总布居`));const choices=element('div','checks monitor-list');
-      for(const leaf of F.leaves){const box=checkBox(leaf.label,on=>{d.monitorMode='manual';d.monitoredStateIds=on?[...d.monitoredStateIds,leaf.key]:d.monitoredStateIds.filter(id=>id!==leaf.key);update();});box.dataset.monitor=leaf.key;box.setAttribute('aria-label','观察 '+leaf.text);setChecked(box,d.monitoredStateIds.includes(leaf.key));choices.append(box);}
+      for(const leaf of F.leaves){const box=checkBox(leaf.label,on=>{d.monitoredStateIds=on?[...d.monitoredStateIds,leaf.key]:d.monitoredStateIds.filter(id=>id!==leaf.key);update();});box.dataset.monitor=leaf.key;box.setAttribute('aria-label','观察 '+leaf.text);setChecked(box,d.monitoredStateIds.includes(leaf.key));choices.append(box);}
       rowNode.append(choices);section.append(rowNode);
     }list.append(section);
   }
@@ -1363,8 +1362,8 @@ function renderDynamicsControls(a:Analysis):void{
 function fitDynamicsForms(parent:HTMLElement):void{
   requestAnimationFrame(()=>{for(const settings of parent.querySelectorAll<HTMLElement>('.dynamics-config')){shareLabelColumn(settings);alignUnitPickers(settings);}});
 }
-const monitorAll=command('全部磁子能级',()=>{const d=dynamics();d.monitorMode='manual';d.monitoredStateIds=allLevels().map(state=>state.id);update();},{role:'quiet'});monitorAll.root.id='monitor-all';
-const monitorNone=command('清空',()=>{const d=dynamics();d.monitorMode='manual';d.monitoredStateIds=[];d.monitoredGroupIds=[];update();},{role:'quiet'});monitorNone.root.id='monitor-none';
+const monitorAll=command('全部磁子能级',()=>{const d=dynamics();d.monitoredStateIds=allLevels().map(state=>state.id);update();},{role:'quiet'});monitorAll.root.id='monitor-all';
+const monitorNone=command('清空',()=>{const d=dynamics();d.monitoredStateIds=[];d.monitoredGroupIds=[];update();},{role:'quiet'});monitorNone.root.id='monitor-none';
 /** 动量分布 and 位置分布: the last time is always drawn; 对比时刻 adds one of the listed times before it. */
 const distributionCompare=checkBox('对比时刻',on=>{motionCompare=on?0:undefined;update();});distributionCompare.id='distribution-compare';
 const distributionTime=element('input');distributionTime.type='range';distributionTime.id='distribution-time';distributionTime.setAttribute('aria-label','对比的时刻');
@@ -1394,9 +1393,8 @@ function legendEntry(colour:string,words:string,dashed=false,width=2):string{
 }
 function renderDynamics(a:Analysis):void{
   const d=dynamics(),raw=currentResult();
-  // 初末各 3 态: the curves follow the result -- states, and with motion 丢失 among them.
-  if((d.monitorMode??'auto')==='auto'){const recommended=recommendedCurves(raw,d.initialStateId);d.monitoredStateIds=recommended.filter(id=>id!==LOSS_CURVE.id);d.monitoredGroupIds=recommended.filter(id=>id===LOSS_CURVE.id);}
-  renderDynamicsControls(a);const ids=populationDisplayIds(d),result=raw?withPopulationGroups(raw,d.monitoredGroupIds??[]):undefined;
+  // The curves the operator chose in 观察曲线 (by default 丢失, F=1 and F=2: types.ts DEFAULT_MONITORED_GROUP_IDS).
+  renderDynamicsControls(a);const ids=populationDisplayIds(d,motionOn()),result=raw?withPopulationGroups(raw,d.monitoredGroupIds??[]):undefined;
   const labels=Object.fromEntries([...allLevels(a).map(l=>[l.id,stateText(l)]),...POPULATION_GROUPS.map(g=>[g.id,g.label]),[LOSS_CURVE.id,LOSS_CURVE.label]]);
   // A redraw of the same result (a resize, another scale or curve) keeps an open readout at its sample.
   const host=$('population-chart'),open=host.querySelector<HTMLElement>('.population-readout:not([hidden])')?.dataset.sampleIndex;

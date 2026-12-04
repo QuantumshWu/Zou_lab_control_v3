@@ -13,17 +13,11 @@ export const POPULATION_GROUPS=[
 export const LOSS_CURVE={id:'loss',label:'丢失'} as const;
 /** The curves a scene may show besides single states: the F groups, and with motion 丢失. */
 export const DERIVED_CURVE_IDS:readonly string[]=[...POPULATION_GROUPS.map(g=>g.id),LOSS_CURVE.id];
-/** 初末各 3 态: the three most populated curves at the first and at the last sample -- states, and
- * for a motion result 丢失 among them. Display selection only. Do not fill top-three slots with
- * zero readouts or eigensystem roundoff; the screen displays probabilities to 0.01%. */
-export function recommendedCurves(result:DynamicsResult|undefined,initialId:string):string[]{
- if(!result||result.timesUs.length<2)return [initialId];
- const loss=result.motion?.lossProbability;
- const rank=(index:number)=>[...result.states.map((s,order)=>({id:s.id,order,p:result.populations[s.id]?.[index]??0})),...(loss?[{id:LOSS_CURVE.id,order:result.states.length,p:loss[index]!}]:[])]
-  .filter(s=>Number.isFinite(s.p)&&Math.round(s.p*10000)>0).sort((a,b)=>b.p-a.p||a.order-b.order).slice(0,3).map(s=>s.id);
- return [...new Set([...rank(0),...rank(result.timesUs.length-1)])];
+/** The curves shown: the chosen states, then the chosen derived curves; 丢失 only with motion (`motion`
+ * false: the internal state alone has no loss, its choice kept for when motion is on again). */
+export function populationDisplayIds(settings:DynamicsSettings,motion=true):string[]{
+ return [...new Set([...settings.monitoredStateIds,...(settings.monitoredGroupIds??[]).filter(id=>motion||id!==LOSS_CURVE.id)])];
 }
-export function populationDisplayIds(settings:DynamicsSettings):string[]{return [...new Set([...settings.monitoredStateIds,...(settings.monitoredGroupIds??[])])];}
 /** The result with the derived curves asked for: each F group the sum of its states, and 丢失 a
  * motion result's loss. The solver's data stay as they are. */
 export function withPopulationGroups(result:DynamicsResult,groups:readonly string[]):DynamicsResult{

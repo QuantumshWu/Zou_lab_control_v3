@@ -152,7 +152,7 @@ export interface DynamicsSettings {
   initialState?: InitialStateSpec;
   /** The time T of the long-time population p̄(T), in us: 1e5 (100 ms) or 1e6 (1 s). */
   meanHorizonUs: number;
-  monitorMode:'auto'|'manual';
+  /** The derived curves shown besides the states (population-selection.ts DERIVED_CURVE_IDS): F groups and 丢失. */
   monitoredGroupIds:string[];
   durationUs: number; samples: number;
   /** The unit the operator writes the duration in: its digits stay when it changes, so a
@@ -209,9 +209,12 @@ export const POPULATION_TOLERANCE=.01;
 /** The default trajectory: motion on, 100 μs -- the probe's optical pumping and several radial
  * periods of the default tweezer (about 13 μs each); its motion solves in about 0.4 s on the CPU. */
 export const DEFAULT_DURATION_US=100;
+/** The curves the population chart starts with (the user, 2026-12-04): 丢失 and the F=1 and F=2 ground
+ * populations, no single state; the operator adds or removes curves in 观察曲线. */
+export const DEFAULT_MONITORED_GROUP_IDS:readonly string[]=['loss','F:ground:1','F:ground:2'];
 export function defaultDynamics(): DynamicsSettings {
-  return {initialStateId:'ground-2-0',monitoredStateIds:['ground-2-0','ground-1--1','ground-1-0','ground-1-1'],
-    durationUs:DEFAULT_DURATION_US,durationUnit:'μs',samples:DEFAULT_DYNAMICS_SAMPLES,meanHorizonUs:DEFAULT_MEAN_HORIZON_US,monitorMode:'auto',monitoredGroupIds:[],motion:defaultMotion()};
+  return {initialStateId:'ground-2-0',monitoredStateIds:[],
+    durationUs:DEFAULT_DURATION_US,durationUnit:'μs',samples:DEFAULT_DYNAMICS_SAMPLES,meanHorizonUs:DEFAULT_MEAN_HORIZON_US,monitoredGroupIds:[...DEFAULT_MONITORED_GROUP_IDS],motion:defaultMotion()};
 }
 export interface Level {
   id: string; manifold: 'ground' | 'D1' | 'D2'; F: number; m: number;

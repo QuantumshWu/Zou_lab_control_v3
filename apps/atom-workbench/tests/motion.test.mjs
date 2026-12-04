@@ -25,7 +25,7 @@ import {typedDigits} from '../dist/js/atom-workbench/src/unit-input.js';
 import {FULL_MODEL_SCHEMA,HTTP_PROTOCOL,NATIVE_PROTOCOL} from '../dist/js/atom-workbench/src/solver-protocol.js';
 import {prepareNativeSolve} from '../scripts/native-protocol.mjs';
 import {populationChart,populationColor} from '../dist/js/atom-workbench/src/population-chart.js';
-import {LOSS_CURVE,recommendedCurves,withPopulationGroups} from '../dist/js/atom-workbench/src/population-selection.js';
+import {LOSS_CURVE,withPopulationGroups} from '../dist/js/atom-workbench/src/population-selection.js';
 import {TEMPERATURE_WINDOW,TOTAL_INK,TOTAL_WIDTH,lineReading,motionSeries,seriesChart,velocitySeries} from '../dist/js/atom-workbench/src/motion-chart.js';
 import {MOTION_DIAGNOSTICS,motionBlock,motionResult,v4Result} from './native-result.mjs';
 import {spherical} from './directions.mjs';
@@ -89,7 +89,7 @@ test('the scene file keeps the tweezer and the motion, no device; a file from be
     ['a version-2 file',f=>{f.version=2;},/^Error: 场景文件不符合当前格式（version 3）：version 为 2，应为 3$/],
   ]){const f=file();change(f);assert.throws(()=>validateScene(f),reason,label);}
   // 丢失 is a curve a scene may show.
-  const curves=defaultScene();curves.dynamics.monitorMode='manual';curves.dynamics.monitoredGroupIds=[LOSS_CURVE.id,'F:ground:1'];
+  const curves=defaultScene();curves.dynamics.monitoredGroupIds=[LOSS_CURVE.id,'F:ground:1'];
   assert.deepEqual(roundtrip(curves).dynamics.monitoredGroupIds,['loss','F:ground:1']);
 });
 
@@ -453,9 +453,8 @@ test('the populations of a motion result are P, held and in each state, shown as
     assert.ok(Math.abs(states+loss[k]-1)<1e-12,`sample ${k}: ${states} + ${loss[k]}`);
   });
   assert.deepEqual(result.populations[initial],[1,.9,.8]);assert.deepEqual(result.totalExcited,[0,0,0]);
-  // 丢失 is a curve: shown when asked for, ranked among the states for 初末各 3 态, drawn in the neutral ink.
+  // 丢失 is a curve: shown when asked for, drawn in the neutral ink.
   const shown=withPopulationGroups(result,[LOSS_CURVE.id]);assert.deepEqual(shown.populations.loss,loss);assert.equal(result.populations.loss,undefined,'the solver\'s data stay');
-  assert.deepEqual(recommendedCurves(result,initial),[initial,'loss']);
   const svg=populationChart(shown,[initial,'loss'],{[initial]:'初态',loss:'丢失'},{showTotalExcited:false});
   assert.match(svg,/<polyline data-series-id="loss"[^>]* stroke="#6a6866"/);assert.equal(populationColor('loss'),'#6a6866');
   // Without motion there is no loss to show.

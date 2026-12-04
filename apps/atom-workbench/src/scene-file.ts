@@ -3,7 +3,7 @@
 // earlier version is refused with the reason -- nothing is migrated.
 import type {AxisName,Direction,DynamicsSettings,FrequencyDisplayUnit,FrequencyExpr,InitialStateSpec,Laser,LaserFrequencyAnchor,LaserIntensityAnchor,
   LaserReflection,MagneticField,MotionSettings,ReferenceAxis,ReferenceFrequency,ReferenceLevel,Scene} from './types.js';
-import {DEFAULT_PLATE_ANGLE_DEG,MAXIMUM_DURATION_US,MAXIMUM_LASERS,MAXIMUM_SAMPLES,MEAN_HORIZONS_US,SCENE_VERSION} from './types.js';
+import {DEFAULT_MONITORED_GROUP_IDS,DEFAULT_PLATE_ANGLE_DEG,MAXIMUM_DURATION_US,MAXIMUM_LASERS,MAXIMUM_SAMPLES,MEAN_HORIZONS_US,SCENE_VERSION} from './types.js';
 import {STARTUP_EXAMPLE,exampleScene} from './examples.js';
 import {DERIVED_CURVE_IDS} from './population-selection.js';
 import {DURATION_UNITS} from './duration.js';
@@ -136,7 +136,7 @@ function motion(value:unknown):MotionSettings{
   if(m.o.device!==undefined)m.choice('device',['gpu','cpu'] as const);
   return {enabled:m.boolean('enabled'),temperatureUK:m.number('temperatureUK',Number.MIN_VALUE),temperatureUnit:m.choice('temperatureUnit',TEMPERATURE_UNITS)};
 }
-const DYNAMICS_REQUIRED=['initialStateId','monitoredStateIds','monitorMode','monitoredGroupIds','durationUs','durationUnit','samples','meanHorizonUs','motion'];
+const DYNAMICS_REQUIRED=['initialStateId','monitoredStateIds','monitoredGroupIds','durationUs','durationUnit','samples','meanHorizonUs','motion'];
 
 /** A scene file, validated strictly against the current schema; throws why it is not one. */
 export function validateScene(input:unknown):Scene {
@@ -167,13 +167,14 @@ function readScene(input:unknown):Scene {
   referenceFrequencies.forEach((r,i)=>{if(followsReflection(r.frequency))fail(`referenceFrequencies[${i}].frequency.base`,'不能跟随反射光：请跟随它的源');});
   // Every linked field exists and no link forms a cycle.
   for(const object of [...fields,...lasers])try{referenceAxis(fields,object.direction.reference);}catch(error){throw new Error(`「${object.name}」的参考轴无效：${(error as Error).message}`);}
-  const d=Reader.of(s.o.dynamics,'dynamics',DYNAMICS_REQUIRED,['initialState','temperatureUnit']),marks=s.o.marks;
+  // monitorMode: a file from before 2026-12-04 names how its curves were chosen (see below).
+  const d=Reader.of(s.o.dynamics,'dynamics',DYNAMICS_REQUIRED,['initialState','temperatureUnit','monitorMode']),marks=s.o.marks;
   if(!marks||typeof marks!=='object'||Array.isArray(marks))fail('marks','应为对象');
   // The tweezer (设为光镊) is one of the scene's lasers.
   const tweezerId=s.has('tweezerId')?s.text('tweezerId'):undefined;
   if(tweezerId!==undefined&&!lasers.some(l=>l.id===tweezerId))fail('tweezerId','应为场景中一束激光的 ID');
   const scene:Scene={version:SCENE_VERSION,name:s.text('name',100),fields,lasers,...(tweezerId===undefined?{}:{tweezerId}),referenceFrequencies,references,marks:{},
-    dynamics:{initialStateId:d.text('initialStateId'),monitoredStateIds:[],monitorMode:d.choice('monitorMode',['auto','manual'] as const),monitoredGroupIds:[],
+    dynamics:{initialStateId:d.text('initialStateId'),monitoredStateIds:[],monitoredGroupIds:[],
       durationUs:d.number('durationUs',Number.MIN_VALUE,MAXIMUM_DURATION_US),durationUnit:d.choice('durationUnit',DURATION_UNITS),samples:d.integer('samples',2,MAXIMUM_SAMPLES),
       meanHorizonUs:d.choice('meanHorizonUs',MEAN_HORIZONS_US),motion:motion(d.o.motion)}};
   if(s.has('display')){
@@ -202,6 +203,9 @@ function readScene(input:unknown):Scene {
   const groups=d.list('monitoredGroupIds',DERIVED_CURVE_IDS.length);
   if(new Set(groups).size!==groups.length||groups.some(v=>!DERIVED_CURVE_IDS.includes(v as string)))fail('dynamics.monitoredGroupIds','应为不重复的 F 布居分组或“丢失”');
   dynamics.monitoredGroupIds=[...groups] as string[];
+  // A file from before 2026-12-04 whose curves the app chose ("auto": its lists are the app's last choice, not
+  // the operator's) opens with the curves the app starts with now; "manual" keeps the operator's lists.
+  if(d.has('monitorMode')&&d.choice('monitorMode',['auto','manual'] as const)==='auto'){dynamics.monitoredStateIds=[];dynamics.monitoredGroupIds=[...DEFAULT_MONITORED_GROUP_IDS];}
   if(d.has('initialState')){
     const spec=initialState(d.o.initialState,'dynamics.initialState',physical);
     try{initialPopulations(spec,levels);}catch(error){fail('dynamics.initialState',(error as Error).message);}

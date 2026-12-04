@@ -30,7 +30,7 @@ test('mean cache hit: another T, another duration or other samples find the mean
   scene.dynamics.durationUs*=3;scene.dynamics.samples=51;cache.activate(key());
   assert.notEqual(trajectoryInputsKey(scene,scene.dynamics),trajectory,'the trajectory is solved again');
   assert.strictEqual(cache.get(key(),scene.dynamics.meanHorizonUs),means[String(scene.dynamics.meanHorizonUs)],'its mean is not');
-  scene.name='Renamed';scene.lasers[1].showLightShift=!scene.lasers[1].showLightShift;scene.dynamics.monitorMode='manual';cache.activate(key());
+  scene.name='Renamed';scene.lasers[1].showLightShift=!scene.lasers[1].showLightShift;scene.dynamics.monitoredGroupIds=['F:ground:1'];cache.activate(key());
   assert.strictEqual(cache.get(key(),1e6),means['1000000'],'display settings leave the mean');
 });
 
