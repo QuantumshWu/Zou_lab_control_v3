@@ -202,30 +202,59 @@ pub fn solve(model: &Model, line: &Value, options: &Options, publish: &mut dyn F
 fn solve_request(model: &Model, request: &Request, gpu: bool, started: Instant, publish: &mut dyn FnMut(&Value), staged: &mut dyn FnMut(&Value)) -> Result<Value, String> {
     let (_, groups) = lattice_core_adapter::groups(model)?;
     let initial: Vec<f64> = (0..STATES).map(|i| request.initial_density[(i, i)].re).collect();
-    // A checkpoint that does not make a result (a defect) is that checkpoint lost alone, said once on stderr (reader:
-    // the server keeps the worker's last stderr as the lane's `error`, scripts/serve.mjs): the final result is
-    // delivered by itself, whatever the checkpoints did.
-    let mut said = false;
+    // A checkpoint that does not make a result (a defect) is that checkpoint lost alone: the final result is delivered by
+    // itself, whatever the checkpoints did, and says so in its ledger's hints (`lost_checkpoints`).
+    let mut lost: (usize, Option<String>) = (0, None);
     let mut observe = |message: Message| match message {
         Message::Checkpoint(checkpoint, remaining) => match result(request, &initial, &checkpoint, &groups, Some(remaining), gpu, started) {
             Ok(value) => publish(&value),
-            Err(e) if !said => {
-                said = true;
-                eprintln!("motion checkpoint not sent: {e}");
+            Err(e) => {
+                lost.0 += 1;
+                lost.1.get_or_insert(e);
             }
-            Err(_) => {}
         },
         Message::Stage(s) => staged(&stage(&s)),
     };
     let solution = engine::solve(request, &mut observe)?;
     // The run record, once per solve, to the lane's log (stderr; `20_ownership.md` §3).
     eprintln!("motion run record: {:?}", solution.record);
-    result(request, &initial, &solution, &groups, None, gpu, started)
+    let mut value = result(request, &initial, &solution, &groups, None, gpu, started)?;
+    lost_checkpoints(&mut value, lost);
+    Ok(value)
+}
+
+/// The final result's hint that `lost.0` checkpoints made no result, with the first reason (`lost.1`), among the
+/// ledger's hints (reader: the app's details and status line, as every hint, src/app.ts); nothing where none was lost.
+fn lost_checkpoints(value: &mut Value, lost: (usize, Option<String>)) {
+    let (count, Some(reason)) = lost else { return };
+    let hint = format!("{count} 个中间结果没有生成（首个原因：{reason}），计算中途的显示因此少了这些更新；最终结果不受影响");
+    let approximations = &mut value["diagnostics"]["approximations"];
+    match approximations["hints"].as_array_mut() {
+        Some(hints) => hints.push(json!(hint)),
+        None => approximations["hints"] = json!([hint]),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lost checkpoints are one hint of the final result, after the ledger's own, with their count and first reason;
+    /// none lost, no hint.
+    #[test]
+    fn lost_checkpoints_are_a_hint_of_the_final_result() {
+        let mut none = json!({"diagnostics": {"approximations": {"totals": {}}}});
+        lost_checkpoints(&mut none, (0, None));
+        assert!(none["diagnostics"]["approximations"].get("hints").is_none());
+        let mut first = none.clone();
+        lost_checkpoints(&mut first, (2, Some("原因".into())));
+        let hints = first["diagnostics"]["approximations"]["hints"].as_array().unwrap();
+        assert!(hints.len() == 1 && hints[0].as_str().unwrap().starts_with("2 个中间结果没有生成（首个原因：原因）"), "{hints:?}");
+        let mut after = json!({"diagnostics": {"approximations": {"hints": ["账的提示"]}}});
+        lost_checkpoints(&mut after, (1, Some("原因".into())));
+        assert_eq!(after["diagnostics"]["approximations"]["hints"].as_array().unwrap().len(), 2);
+        assert_eq!(after["diagnostics"]["approximations"]["hints"][0], json!("账的提示"));
+    }
 
     /// The protocol end to end on the testing scene two-level-rest (2 µs, 3 outputs): the stages in order with their
     /// steps, the checkpoints marked, the final result in the one contract -- the rows before the projection summing
