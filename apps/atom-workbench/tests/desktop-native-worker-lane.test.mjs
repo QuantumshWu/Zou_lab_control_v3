@@ -31,7 +31,7 @@ test('IPC lane preserves handshake, cancellation and stale-generation isolation'
 /** A turn of the event loop that does not depend on setTimeout (a test may mock it). */
 const turn=()=>new Promise(resolve=>setImmediate(resolve));
 
-test('An idle worker stays for the next job, whatever device its jobs name: its prepared model is kept',async t=>{
+test('An idle worker stays for the next job, an hour apart: its prepared model is kept',async t=>{
   t.mock.timers.enable({apis:['setTimeout']});
   const commands=[],owner={binarySha256:'binary',build:{sha256:'build'},startupTimeoutMs:1000,sendNative:c=>commands.push(c),finish:job=>{job.settled=true;}};
   const lane=new IpcNativeLane(owner,'trajectory'),HOUR=3600000;
@@ -39,9 +39,9 @@ test('An idle worker stays for the next job, whatever device its jobs name: its 
   lane.enqueue({nativeId:20,payload:{},settled:false});await turn();
   lane.receive({kind:'opened',generation:1,binarySha256:'binary',pid:123});lane.receive({kind:'message',generation:1,message:capabilities});lane.receive({kind:'message',generation:1,message:warm});await turn();
   assert.equal(commands.at(-1).message.id,20);answer(20);await turn();
-  for(const [nativeId,device] of [[21,'cpu'],[22,'gpu']]){
+  for(const nativeId of [21,22]){
     t.mock.timers.tick(HOUR);
-    lane.enqueue({nativeId,payload:{options:{device}},settled:false});await turn();assert.equal(commands.at(-1).message.id,nativeId);answer(nativeId);await turn();
+    lane.enqueue({nativeId,payload:{options:{}},settled:false});await turn();assert.equal(commands.at(-1).message.id,nativeId);answer(nativeId);await turn();
   }
   t.mock.timers.tick(HOUR);
   assert.deepEqual(commands.map(c=>c.op),['open','write','write','write','write','write'],'one worker: its capabilities, its warmup, the three jobs');

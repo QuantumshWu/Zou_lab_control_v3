@@ -119,10 +119,10 @@ heating and a closed transition in a standing wave have no such bias. A point
 has no zero-point motion either: k_B T >= 4 hbar omega on every axis is the
 validated regime, and outputs below it are marked reference-only.
 
-This version computes on the CPU only. `options.device` (计算设备) is accepted:
-a request for the GPU is computed on the CPU, `diagnostics.device` is "cpu" and
-`diagnostics.deviceNote` says so. Nothing is started, awaited or shown for a GPU
-when the app starts. A GPU engine is to follow as separate code.
+This version computes on the CPU only: there is no device choice, and a request
+and its result name no device (an older request's `options.device`, "gpu" or
+"cpu", is accepted and computed on the CPU). Nothing is started, awaited or shown
+for a GPU when the app starts. A GPU engine is to follow as separate code.
 
 Every request asks for the same absolute population error,
 `populationTolerance: 0.01` on the probability scale (1%); it is not a user

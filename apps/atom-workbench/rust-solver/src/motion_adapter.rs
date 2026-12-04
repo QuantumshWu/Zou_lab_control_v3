@@ -4,8 +4,7 @@
 //! streamed first, and beside them every stage of the solve's pipeline (`stage`).
 //!
 //! # Device
-//! Only the CPU solver exists (SPEC §0, §9). `options.device` is read ("gpu" when absent); every solve runs on the CPU,
-//! the result says device "cpu", and a request for the GPU carries `deviceNote` (`GPU_ABSENT`).
+//! Only the CPU solver exists (SPEC §0, §9): every solve runs on the CPU; a request names no device and a result none.
 //!
 //! # Result contract
 //! `states`, `timesUs`, `populations` (the rows P_s = E[held·ρ_s], the probability of being held and in each state --
@@ -17,7 +16,7 @@
 //! `unread`, either making the state partial, with `reason`; the state is the whole run's (FINAL §2.5, §2.8), so an
 //! output where the total T, the mean velocity or the push is beyond its target or unread makes it partial as well,
 //! its `reason` saying so -- `motion_short`), `diagnostics` (`engine`, `traceError` -- |ΣP + L − 1| -- and
-//! `initialStateError` of the rows before the projection, `elapsedMs`, `method`, `device`, `deviceNote`,
+//! `initialStateError` of the rows before the projection, `elapsedMs`, `method`,
 //! `approximations`: the ledger -- `totals`, `items`, `flagged` (what is beyond its target, any quantity), `hints` (what
 //! the result cannot judge or holds otherwise), `note` --, and on a checkpoint `estimatedRemainingMs`), and `motion`,
 //! read by `readMotionResult` in src/solver-types.ts: per lab axis T and its statistical interval (null where fewer
@@ -35,7 +34,7 @@
 //! (`Solution::notes`: the model's range of validity and the run record's items for the user) follow the ledger's
 //! `note`; the run record itself (`Solution::record`) goes to stderr, the lane's log, once per solve -- it is no part
 //! of the result. Every output but the loss and the rows describes the atom still held.
-use crate::{lattice_core_adapter, Device, Model, Options};
+use crate::{lattice_core_adapter, Model};
 use motion_atom::{Request, STATES};
 use motion_core::units::{MOST_TRAJECTORIES, POPULATION_TARGET};
 use motion_solve::{self as engine, Message, Solution, Stage, Totals};
@@ -47,8 +46,6 @@ use std::time::Instant;
 
 const ENGINE: &str = "rust-motion-8state";
 const AXES: [&str; 3] = ["x", "y", "z"];
-/// Why a request for the GPU runs on the CPU (SPEC §9).
-pub const GPU_ABSENT: &str = "GPU 计算尚未提供：本次在 CPU 上计算";
 
 /// m/s² of 1 µm/µs², the solve's unit of the push.
 const PUSH_MPS2: f64 = 1e6;
@@ -86,8 +83,8 @@ fn approximations(ledger: &Ledger, totals: &Totals, notes: &[String]) -> Value {
 }
 
 /// The result in the one contract; `remaining` marks a streamed checkpoint, with the solve's estimate of the wall time left
-/// (ms) where it has one; `gpu` that the GPU was asked for.
-fn result(request: &Request, initial: &[f64], solution: &Solution, groups: &[lattice_core_adapter::Group], remaining: Option<Option<f64>>, gpu: bool, started: Instant) -> Result<Value, String> {
+/// (ms) where it has one.
+fn result(request: &Request, initial: &[f64], solution: &Solution, groups: &[lattice_core_adapter::Group], remaining: Option<Option<f64>>, started: Instant) -> Result<Value, String> {
     let times = &request.times_us;
     let rows = &solution.populations;
     let loss = &solution.loss_probability;
@@ -132,7 +129,7 @@ fn result(request: &Request, initial: &[f64], solution: &Solution, groups: &[lat
             "sampleErrors": errors, "estimatedMaximumError": estimated,
             "scope": {"states": STATES, "samples": times.len(), "groups": groups.iter().map(|g| &g.name).collect::<Vec<_>>()}},
         "diagnostics": {"engine": ENGINE, "traceError": trace, "initialStateError": initial_error, "elapsedMs": started.elapsed().as_secs_f64() * 1000.,
-            "method": solution.method, "device": "cpu", "approximations": approximations(&solution.approximations, &solution.totals, &solution.notes)},
+            "method": solution.method, "approximations": approximations(&solution.approximations, &solution.totals, &solution.notes)},
         "motion": {"axis": "3d", "temperatureUK": per_axis(&solution.temperature_uk), "temperatureErrorUK": per_axis(&solution.temperature_errors_uk),
             "temperatureTotalUK": solution.temperature_total_uk, "temperatureTotalErrorUK": solution.temperature_total_errors_uk,
             "meanVelocityMps": per_axis(&solution.mean_velocity_mps), "meanOccupation": per_axis(&solution.mean_occupation),
@@ -142,9 +139,6 @@ fn result(request: &Request, initial: &[f64], solution: &Solution, groups: &[lat
             "lossProbability": solution.loss_probability, "classical": solution.classical.iter().map(|axes| axes.iter().all(|&inside| inside)).collect::<Vec<bool>>(),
             "momentum": distributions(&solution.velocity, "velocitiesMps"), "position": distributions(&solution.position, "positionsUm"),
             "trajectories": solution.trajectories, "timeStepUs": solution.time_step_us}});
-    if gpu {
-        result["diagnostics"]["deviceNote"] = json!(GPU_ABSENT);
-    }
     if !beyond.is_empty() {
         result["populationAccuracy"]["beyond"] = json!(beyond);
     }
@@ -218,22 +212,22 @@ fn stage(stage: &Stage) -> Value {
 /// A motion request -- its whole native line mapped and checked by `motion_atom::Request::from_native` (a trajectory
 /// alone of the complete 32-state model on a finite grid) -- through the solver: every checkpoint published as it is made,
 /// every stage of its pipeline handed to `staged` as it comes (`stage`), the final solution returned.
-pub fn solve(model: &Model, line: &Value, options: &Options, publish: &mut dyn FnMut(&Value), staged: &mut dyn FnMut(&Value)) -> Result<Value, String> {
+pub fn solve(model: &Model, line: &Value, publish: &mut dyn FnMut(&Value), staged: &mut dyn FnMut(&Value)) -> Result<Value, String> {
     let started = Instant::now();
     let request = Request::from_native(line)?;
-    solve_request(model, &request, options.device == Device::Gpu, started, publish, staged)
+    solve_request(model, &request, started, publish, staged)
 }
 
 /// The solve of a mapped request in the protocol (`solve`): the checkpoints published, the stages handed on, the final
 /// result returned.
-fn solve_request(model: &Model, request: &Request, gpu: bool, started: Instant, publish: &mut dyn FnMut(&Value), staged: &mut dyn FnMut(&Value)) -> Result<Value, String> {
+fn solve_request(model: &Model, request: &Request, started: Instant, publish: &mut dyn FnMut(&Value), staged: &mut dyn FnMut(&Value)) -> Result<Value, String> {
     let (_, groups) = lattice_core_adapter::groups(model)?;
     let initial: Vec<f64> = (0..STATES).map(|i| request.initial_density[(i, i)].re).collect();
     // A checkpoint that does not make a result (a defect) is that checkpoint lost alone: the final result is delivered by
     // itself, whatever the checkpoints did, and says so in its ledger's hints (`lost_checkpoints`).
     let mut lost: (usize, Option<String>) = (0, None);
     let mut observe = |message: Message| match message {
-        Message::Checkpoint(checkpoint, remaining) => match result(request, &initial, &checkpoint, &groups, Some(remaining), gpu, started) {
+        Message::Checkpoint(checkpoint, remaining) => match result(request, &initial, &checkpoint, &groups, Some(remaining), started) {
             Ok(value) => publish(&value),
             Err(e) => {
                 lost.0 += 1;
@@ -245,7 +239,7 @@ fn solve_request(model: &Model, request: &Request, gpu: bool, started: Instant, 
     let solution = engine::solve(request, &mut observe)?;
     // The run record, once per solve, to the lane's log (stderr; `20_ownership.md` §3).
     eprintln!("motion run record: {:?}", solution.record);
-    let mut value = result(request, &initial, &solution, &groups, None, gpu, started)?;
+    let mut value = result(request, &initial, &solution, &groups, None, started)?;
     lost_checkpoints(&mut value, lost);
     Ok(value)
 }
@@ -297,14 +291,14 @@ mod tests {
     /// The protocol end to end on the testing scene two-level-rest (2 µs, 3 outputs): the stages in order with their
     /// steps, the checkpoints marked, the final result in the one contract -- the rows P with the loss summing to one,
     /// row 0 the initial diagonal, the sample errors' largest the estimated maximum, the state the engine's
-    /// verdict, the ledger's four totals, the motion block's keys.
+    /// verdict, the ledger's four totals, the motion block's keys, no device named.
     #[test]
     fn a_testing_scene_goes_through_the_protocol() {
         let mut request = motion_atom::testing::scene("two-level-rest");
         request.times_us = vec![0.0, 1.0, 2.0];
         let model: Model = serde_json::from_value(json!({"dimension": 32, "states": request.states, "hReal": [], "hImag": [], "collapse": []})).unwrap();
         let (mut checkpoints, mut stages) = (Vec::new(), Vec::new());
-        let out = solve_request(&model, &request, true, Instant::now(), &mut |v| checkpoints.push(v.clone()), &mut |v| stages.push(v.clone())).unwrap();
+        let out = solve_request(&model, &request, Instant::now(), &mut |v| checkpoints.push(v.clone()), &mut |v| stages.push(v.clone())).unwrap();
         let steps: Vec<&str> = stages.iter().map(|s| s["step"].as_str().unwrap()).collect();
         assert_eq!(steps.first(), Some(&"model"));
         assert_eq!(steps.last(), Some(&"product"));
@@ -326,7 +320,7 @@ mod tests {
         for key in ["temperature", "velocity", "push"] {
             assert!(totals[key].is_null() || totals[key]["error"].is_number() && totals[key]["target"].is_number(), "{key}: {totals}");
         }
-        assert_eq!(out["diagnostics"]["deviceNote"], json!(GPU_ABSENT));
+        assert!(out["diagnostics"].get("device").is_none() && out["diagnostics"].get("deviceNote").is_none());
         let motion = out["motion"].as_object().unwrap();
         for key in ["temperatureUK", "temperatureTotalUK", "lossProbability", "classical", "momentum", "position", "trajectories", "timeStepUs", "trapFrequencyKHz"] {
             assert!(motion.contains_key(key), "{key}");
@@ -345,7 +339,7 @@ mod tests {
         let initial: Vec<f64> = (0..STATES).map(|i| request.initial_density[(i, i)].re).collect();
         let mut solution = engine::solve(&request, &mut |_| {}).unwrap();
         solution.estimated_errors[1] = None;
-        let out = result(&request, &initial, &solution, &groups, None, false, Instant::now()).unwrap();
+        let out = result(&request, &initial, &solution, &groups, None, Instant::now()).unwrap();
         let accuracy = &out["populationAccuracy"];
         assert!(accuracy["sampleErrors"][1].is_null() && accuracy["sampleErrors"][2].is_number());
         assert_eq!(accuracy["unread"], json!([1]));
@@ -365,13 +359,13 @@ mod tests {
         let (_, groups) = lattice_core_adapter::groups(&model).unwrap();
         let initial: Vec<f64> = (0..STATES).map(|i| request.initial_density[(i, i)].re).collect();
         let mut solution = engine::solve(&request, &mut |_| {}).unwrap();
-        let within = result(&request, &initial, &solution, &groups, None, false, Instant::now()).unwrap();
+        let within = result(&request, &initial, &solution, &groups, None, Instant::now()).unwrap();
         assert_eq!(within["populationAccuracy"]["status"], json!("estimated-converged"), "{}", within["populationAccuracy"]);
         let mut looks: Vec<Look> = solution.approximations.looks().to_vec();
         let k = looks.iter().position(|l| l.quantity == Quantity::Temperature && l.output == 2).expect("a total T look at output 2");
         looks[k].account.step = f64::NAN;
         solution.approximations = Ledger::new(looks);
-        let out = result(&request, &initial, &solution, &groups, None, false, Instant::now()).unwrap();
+        let out = result(&request, &initial, &solution, &groups, None, Instant::now()).unwrap();
         let accuracy = &out["populationAccuracy"];
         assert_eq!(accuracy["status"], json!("estimated-partial"));
         assert!(accuracy.get("beyond").is_none() && accuracy.get("unread").is_none(), "{accuracy}");
@@ -396,7 +390,7 @@ mod tests {
         solution.mean_velocity_mps[2] = [None; 3];
         solution.mean_occupation[2] = [None; 3];
         solution.totals.temperature = None;
-        let out = result(&request, &initial, &solution, &groups, None, false, Instant::now()).unwrap();
+        let out = result(&request, &initial, &solution, &groups, None, Instant::now()).unwrap();
         assert!(out["populations"][2].is_array() && out["populations"][1].is_array());
         let motion = &out["motion"];
         for key in ["temperatureUK", "meanVelocityMps", "meanOccupation", "temperatureErrorUK"] {

@@ -1,5 +1,5 @@
 // Motion (ui-design.md §6.20–§6.21): the tweezer the operator designates, the scene file, the model's
-// motion block, the request with its device, the strict reader of a motion result (populations of the
+// motion block, the request (no device: the CPU, the one there is), the strict reader of a motion result (populations of the
 // held atom with 丢失 beside them), the temperature chart and the examples.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -8,7 +8,7 @@ import {DEFAULT_MOTION_TEMPERATURE_UK,NEW_LASER_POWER_MW,NEW_LASER_WAIST_UM,defa
 import {RB87,analyze,composeMagneticField,laserFrequencyMHz,laserIntensityMWcm2,polarization,resolveSceneFrequencies} from '../dist/js/atom-workbench/src/physics.js';
 import {laserWaistUm,normalizeLaserIntensity,setLaserIntensityMode,writeLaserPower} from '../dist/js/atom-workbench/src/laser-intensity.js';
 import {directionVector,invert,rotate} from '../dist/js/atom-workbench/src/direction.js';
-import {MOTION_FRAME,motionRefusal,motionRequest,motionTemperatureReading,readMotionDevice,readMotionRequest,setMotionTemperature} from '../dist/js/atom-workbench/src/motion.js';
+import {MOTION_FRAME,motionRefusal,motionRequest,motionTemperatureReading,readMotionRequest,setMotionTemperature} from '../dist/js/atom-workbench/src/motion.js';
 import {keepTweezer,setTweezer,tweezerOf,tweezerRefusal} from '../dist/js/atom-workbench/src/tweezer.js';
 import {buildFullMasterModel} from '../dist/js/atom-workbench/src/full-master-model.js';
 import {validateScene} from '../dist/js/atom-workbench/src/scene-file.js';
@@ -43,7 +43,7 @@ const request=scene=>motionRequest(scene.dynamics);
 
 test('motion is on by default: the default scene\'s 852 nm tweezer is designated and on, new lasers are given by power and waist',()=>{
   const scene=defaultScene();
-  assert.deepEqual(scene.dynamics.motion,{enabled:true,temperatureUK:DEFAULT_MOTION_TEMPERATURE_UK,temperatureUnit:'μK',device:'gpu'});
+  assert.deepEqual(scene.dynamics.motion,{enabled:true,temperatureUK:DEFAULT_MOTION_TEMPERATURE_UK,temperatureUnit:'μK'});
   assert.equal(tweezerOf(scene)?.id,'tweezer');assert.equal(tweezerOf(scene).enabled,true);assert.equal(motionRefusal(scene),'');
   // A new laser: a cooling or probe beam, 50 μW in a 1 mm waist -- about 3.2 mW/cm² at the atom.
   const laser=normalizeLaserIntensity(newLaser('new','激光 1','D2'));
@@ -73,16 +73,18 @@ test('the tweezer is the one laser designated: designating another moves it, rem
   kept.lasers=[];keepTweezer(kept);assert.equal(kept.tweezerId,undefined);
 });
 
-test('the scene file keeps the tweezer and the motion with its device; another file is refused with the field named',()=>{
+test('the scene file keeps the tweezer and the motion, no device; a file from before that names one opens; another file is refused with the field named',()=>{
   const scene=defaultScene(),loaded=roundtrip(scene);
   assert.equal(loaded.tweezerId,'tweezer');assert.deepEqual(loaded.dynamics.motion,scene.dynamics.motion);
-  scene.dynamics.motion={enabled:false,temperatureUK:1500,temperatureUnit:'mK',device:'cpu'};assert.deepEqual(roundtrip(scene).dynamics.motion,scene.dynamics.motion);
+  scene.dynamics.motion={enabled:false,temperatureUK:1500,temperatureUnit:'mK'};assert.deepEqual(roundtrip(scene).dynamics.motion,scene.dynamics.motion);
+  // A file saved before 2026-12-04 names the device ("gpu" or "cpu"): it opens, the device dropped.
+  for(const device of ['gpu','cpu']){const old=JSON.parse(JSON.stringify(defaultScene()));old.dynamics.motion.device=device;assert.deepEqual(validateScene(old).dynamics.motion,defaultScene().dynamics.motion,device);}
   const none=defaultScene();delete none.tweezerId;assert.equal(Object.hasOwn(roundtrip(none),'tweezerId'),false,'no tweezer: none');
   const file=()=>JSON.parse(JSON.stringify(defaultScene()));
   for(const [label,change,reason] of [
     ['a tweezer that is no laser',f=>{f.tweezerId='nowhere';},/tweezerId 应为场景中一束激光的 ID/],['a tweezer that is no text',f=>{f.tweezerId=7;},/tweezerId 应为 1 至 64 个字符的文本/],
     ['no motion',f=>{delete f.dynamics.motion;},/dynamics 缺少 motion/],['a motion axis',f=>{f.dynamics.motion.axis='x';},/dynamics\.motion 含有未知字段 axis/],
-    ['no device',f=>{delete f.dynamics.motion.device;},/dynamics\.motion 缺少 device/],['another device',f=>{f.dynamics.motion.device='tpu';},/dynamics\.motion\.device/],
+    ['another device',f=>{f.dynamics.motion.device='tpu';},/dynamics\.motion\.device/],
     ['no temperature',f=>{f.dynamics.motion.temperatureUK=0;},/dynamics\.motion\.temperatureUK/],['a temperature unit',f=>{f.dynamics.motion.temperatureUnit='nK';},/dynamics\.motion\.temperatureUnit/],
     ['a version-2 file',f=>{f.version=2;},/^Error: 场景文件不符合当前格式（version 3）：version 为 2，应为 3$/],
   ]){const f=file();change(f);assert.throws(()=>validateScene(f),reason,label);}
@@ -188,18 +190,18 @@ test('the Cartesian emission operators on the lab axes are the model\'s spontane
   assert.deepEqual(MOTION_FRAME,[[1,0,0],[0,1,0],[0,0,1]]);
 });
 
-test('a motion trajectory is its own request: its key holds the motion, the device, the tweezer and the waists; the mean\'s key does not',()=>{
+test('a motion trajectory is its own request: its key holds the motion, the tweezer and the waists; the mean\'s key does not',()=>{
   const scene=pgc(),off=structuredClone(scene);off.dynamics.motion.enabled=false;
   const key=s=>trajectoryInputsKey(s,s.dynamics),changed=change=>{const s=structuredClone(scene);change(s);return key(s);};
   assert.notEqual(key(scene),key(off));
-  for(const [label,change] of [['the temperature',s=>{s.dynamics.motion.temperatureUK=40;}],['the device',s=>{s.dynamics.motion.device='cpu';}],
+  for(const [label,change] of [['the temperature',s=>{s.dynamics.motion.temperatureUK=40;}],
     ['the tweezer',s=>{s.tweezerId='cool-x';}],['a waist',s=>{s.lasers[0].waistUm=1.5;s.lasers[0].intensityAnchor=undefined;}]])assert.notEqual(changed(change),key(scene),label);
   // The same intensity at the atom as a plane wave: the internal model is the same, the motion's is not.
   const plane=structuredClone(scene),offPlane=structuredClone(off);for(const s of [plane,offPlane])setLaserIntensityMode(s.lasers[0],'intensity');
   assert.equal(laserIntensityMWcm2(plane.lasers[0]),laserIntensityMWcm2(scene.lasers[0]));
   assert.notEqual(key(plane),key(scene));assert.equal(key(offPlane),key(off));
-  // Off, the device and the tweezer are no part of it; the mean is the internal state's either way.
-  assert.equal(changed(s=>{s.dynamics.motion.enabled=false;s.dynamics.motion.device='cpu';delete s.tweezerId;}),key(off));
+  // Off, the tweezer is no part of it; the mean is the internal state's either way.
+  assert.equal(changed(s=>{s.dynamics.motion.enabled=false;delete s.tweezerId;}),key(off));
   assert.equal(meanInputsKey(scene,scene.dynamics),meanInputsKey(off,off.dynamics));
   assert.deepEqual(request(scene),{axis:'3d',temperatureUK:EXAMPLE_TEMPERATURE_UK});assert.equal(request(off),undefined);
   assert.equal(plannedSolve(true,{trajectory:false,mean:false},true),'trajectory');
@@ -207,11 +209,11 @@ test('a motion trajectory is its own request: its key holds the motion, the devi
   assert.equal(plannedSolve(false,{trajectory:false,mean:false},true),'mean','the levels\' p̄: the atom at rest, the internal state');
 });
 
-test('the native payload carries the motion block with its trap beam, and the device; a malformed motion or device is refused',()=>{
-  const scene=pgc(),{motion:_,...dynamics}=scene.dynamics,options={...dynamics,samples:3,includeMean:false,meanOnly:false,motion:request(scene),device:'gpu'};
+test('the native payload carries the motion block with its trap beam, no device; a malformed motion is refused',()=>{
+  const scene=pgc(),{motion:_,...dynamics}=scene.dynamics,options={...dynamics,samples:3,includeMean:false,meanOnly:false,motion:request(scene)};
   const {payload}=prepareNativeSolve({scene,options});
   assert.deepEqual(Object.keys(payload.model.motion).sort(),['axis','beams','emission','fieldVectorG','frameFrequenciesMHz','hamiltonian','massKg','outsideForms','temperatureUK','trapBeamId']);
-  assert.deepEqual([payload.model.motion.axis,payload.model.motion.trapBeamId,payload.options.device],['3d','tweezer','gpu']);
+  assert.deepEqual([payload.model.motion.axis,payload.model.motion.trapBeamId,Object.hasOwn(payload.options,'device')],['3d','tweezer',false]);
   assert.deepEqual(Object.keys(payload.model.motion.beams.find(b=>b.id==='tweezer')).sort(),
     ['counterCoupling','coupling','direction','electricField','frequencyIndex','id','intensityMWcm2','name','outsideShift','waistUm','waveNumberPerUm']);
   // Each beam's static shift through the states outside the model: Hermitian; the tweezer's on |2,+2⟩ about −0.11 MHz at its focus.
@@ -219,35 +221,34 @@ test('the native payload carries the motion block with its trap beam, and the de
   const size=Math.max(...shift.real.map(Math.abs)),transposed=k=>(k%N)*N+Math.floor(k/N);
   assert.ok(shift.real.every((x,k)=>Math.abs(x-shift.real[transposed(k)])<=1e-12*size)&&shift.imag.every((x,k)=>Math.abs(x+shift.imag[transposed(k)])<=1e-12*size));
   assert.ok(Math.abs(shift.real[two*N+two]/(2*Math.PI)+.113)<.01,`${shift.real[two*N+two]/(2*Math.PI)} MHz`);
-  assert.equal(prepareNativeSolve({scene,options:{...options,device:'cpu'}}).payload.options.device,'cpu');
-  // No motion: no block and no device.
-  const plain=prepareNativeSolve({scene,options:{...options,motion:undefined,device:undefined}}).payload;
-  assert.equal(plain.model.motion,undefined);assert.equal(Object.hasOwn(plain.options,'device'),false);
+  // No motion: no block.
+  const plain=prepareNativeSolve({scene,options:{...options,motion:undefined}}).payload;
+  assert.equal(plain.model.motion,undefined);
   for(const [label,change] of [['an axis',o=>{o.motion={axis:'x',temperatureUK:30};}],['a plane',o=>{o.motion={axis:'xy',temperatureUK:30};}],['no temperature',o=>{o.motion={axis:'3d',temperatureUK:-1};}],
-    ['an unknown motion key',o=>{o.motion={axis:'3d',temperatureUK:30,trajectories:64};}],['no motion object',o=>{o.motion=null;}],['no device',o=>{delete o.device;}],['another device',o=>{o.device='tpu';}],
-    ['a device without motion',o=>{delete o.motion;}],['a mean',o=>{o.includeMean=true;}]]){
+    ['an unknown motion key',o=>{o.motion={axis:'3d',temperatureUK:30,trajectories:64};}],['no motion object',o=>{o.motion=null;}],
+    ['a mean',o=>{o.includeMean=true;}]]){
     const o=structuredClone(options);change(o);assert.throws(()=>prepareNativeSolve({scene,options:o}),error=>error.code==='invalid-options',label);
   }
-  assert.deepEqual(readMotionRequest({axis:'3d',temperatureUK:12.5}),{axis:'3d',temperatureUK:12.5});assert.equal(readMotionDevice('cpu'),'cpu');
+  assert.deepEqual(readMotionRequest({axis:'3d',temperatureUK:12.5}),{axis:'3d',temperatureUK:12.5});
   // Without a tweezer the model is refused, saying why.
   const loose=pgc();delete loose.tweezerId;assert.throws(()=>prepareNativeSolve({scene:loose,options}),/运动需要光镊/);
 });
 
-test('the client sends the motion and its device with a trajectory alone; neither with a mean (the atom at rest) or without motion',async t=>{
+test('the client sends the motion with a trajectory alone, no device; no motion with a mean (the atom at rest) or without motion',async t=>{
   const calls=[],client=new DynamicsClient({fetch:async(url,init)=>new Promise(resolve=>calls.push({resolve,body:JSON.parse(init.body)})),debounceMs:0,clientId:'motion'});t.after(()=>client.dispose());
   // The request of the real v4 sample (native-result.mjs `V4_SAMPLES.tilt0`): 11 samples over 1 ms.
-  const scene=pgc();Object.assign(scene.dynamics,{samples:11,durationUs:1000});scene.dynamics.motion.device='cpu';
+  const scene=pgc();Object.assign(scene.dynamics,{samples:11,durationUs:1000});
   const pending=client.solve(scene,scene.dynamics,{includeMean:false});
   for(let i=0;i<100&&!calls.length;i++)await pause(2);
-  const call=calls[0];assert.deepEqual([call.body.options.motion,call.body.options.device,call.body.options.includeMean],[{axis:'3d',temperatureUK:EXAMPLE_TEMPERATURE_UK},'cpu',false]);
+  const call=calls[0];assert.deepEqual([call.body.options.motion,Object.hasOwn(call.body.options,'device'),call.body.options.includeMean],[{axis:'3d',temperatureUK:EXAMPLE_TEMPERATURE_UK},false,false]);
   const data=v4Result('tilt0',buildFullMasterModel(scene,scene.dynamics).states);
   call.resolve(new Response(JSON.stringify({...data,request:call.body.request,service:{protocol:HTTP_PROTOCOL,nativeProtocol:NATIVE_PROTOCOL,capabilities:[FULL_MODEL_SCHEMA]}}),{status:200,headers:{'Content-Type':'application/json'}}));
-  const result=await pending;assert.deepEqual([result.motion.temperatureTotalUK,result.motion.device],[data.motion.temperatureTotalUK,'cpu']);
+  const result=await pending;assert.deepEqual([result.motion.temperatureTotalUK,Object.hasOwn(result.motion,'device')],[data.motion.temperatureTotalUK,false]);
   // The levels' p̄(T) with motion on: the internal state's mean, no motion asked for.
   const mean=client.solve(scene,scene.dynamics,{meanOnly:true}).catch(e=>e);for(let i=0;i<100&&calls.length<2;i++)await pause(2);
-  assert.deepEqual([calls[1].body.options.meanOnly,calls[1].body.options.motion,calls[1].body.options.device],[true,undefined,undefined]);client.cancel();await mean;
+  assert.deepEqual([calls[1].body.options.meanOnly,calls[1].body.options.motion],[true,undefined]);client.cancel();await mean;
   scene.dynamics.motion.enabled=false;const plain=client.solve(scene,scene.dynamics).catch(e=>e);for(let i=0;i<100&&calls.length<3;i++)await pause(2);
-  assert.deepEqual([calls[2].body.options.motion,calls[2].body.options.device],[undefined,undefined]);client.cancel();await plain;
+  assert.equal(calls[2].body.options.motion,undefined);client.cancel();await plain;
 });
 
 /** The 3D example's motion result on three samples (0, 5 and 10 ms), changed by `change`, read as the client reads it: a
@@ -280,7 +281,7 @@ function readSample(name='tilt0',change=()=>{}){
   const scene=pgc(),states=buildFullMasterModel(scene,scene.dynamics).states,data=v4Result(name,states);change(data);
   return normalizeDynamicsResult(data,scene,undefined,undefined,request(scene));
 }
-test('a motion result is read strictly: v4\'s own output -- the 3D block with its error bars, the device, a fallback\'s note, the ledger with its flag and hints',()=>{
+test('a motion result is read strictly: v4\'s own output -- the 3D block with its error bars, the ledger with its flag and hints; no device',()=>{
   const scene=pgc(),states=buildFullMasterModel(scene,scene.dynamics).states,raw=v4Result('tilt0',states),b=raw.motion,axes=v=>[v.x,v.y,v.z];
   const result=readSample(),m=result.motion;
   assert.deepEqual([m.temperatureUK,m.temperatureTotalUK,m.temperatureTotalErrorUK],[axes(b.temperatureUK),b.temperatureTotalUK,b.temperatureTotalErrorUK]);
@@ -301,7 +302,7 @@ test('a motion result is read strictly: v4\'s own output -- the 3D block with it
   const unbooked=readSample('tilt0',d=>{Object.assign(d.diagnostics.approximations.totals,{temperature:null,velocity:null,push:null});}).motion;
   assert.deepEqual([unbooked.approximations.totals.temperature,unbooked.approximations.totals.velocity,unbooked.approximations.totals.push],[null,null,null]);
   assert.match(approximationTotal(unbooked.approximations),/^布居 3\.9%（目标 5%），温度无账，平均速度无账，推力无账；未超出$/);
-  assert.deepEqual([m.device,m.deviceNote],['cpu',MOTION_DIAGNOSTICS.deviceNote]);
+  assert.equal(Object.hasOwn(m,'device')||Object.hasOwn(m,'deviceNote'),false);
   assert.deepEqual([result.populationAccuracy.status,result.populationAccuracy.requestedTolerance,result.mean.status],['estimated-converged',.05,'not-requested']);
   // S3: the 8-state model does not hold. Every sample after t = 0 beyond its target (the loss), the ledger's flag on
   // it; no atom held at any of them, so the rows P are 0 there, read (T, the velocity and the push have no estimate);
@@ -320,7 +321,6 @@ test('a motion result is read strictly: v4\'s own output -- the 3D block with it
     for(const k of ['momentum','position'])for(const a of ['x','y','z']){const x=d.motion[k][a];x.samples.pop();x.probabilities.pop();}}).motion;
   assert.deepEqual([one.temperatureUK.map(v=>v[2]),one.meanVelocityMps.map(v=>v[2]),one.meanOccupation.map(v=>v[2]),one.temperatureTotalUK[2]],[[null,null,null],[null,null,null],[null,null,null],null]);
   assert.ok(one.momentum[0].samples.at(-1)<10,`${one.momentum[0].samples}`);
-  const plain=readSample('tilt0',d=>{delete d.diagnostics.deviceNote;}).motion;assert.equal(Object.hasOwn(plain,'deviceNote'),false);
   for(const [label,change] of [
     ['no block',d=>{delete d.motion;}],['an axis',d=>{d.motion.axis='x';}],['no total temperature',d=>{delete d.motion.temperatureTotalUK;}],
     ['a total short of a sample',d=>{d.motion.temperatureTotalUK.pop();}],['a negative total error',d=>{d.motion.temperatureTotalErrorUK[1]=-.1;}],
@@ -331,7 +331,6 @@ test('a motion result is read strictly: v4\'s own output -- the 3D block with it
     ['a push that is no number',d=>{d.motion.pushMps2.x[2]='0';}],['a mean velocity that is no number',d=>{d.motion.meanVelocityMps.y[1]='0';}],
     ['a negative temperature',d=>{d.motion.temperatureUK.x[1]=-1;}],['a total that is a number',d=>{d.diagnostics.approximations.totals.push=0;}],
     ['no push total',d=>{delete d.diagnostics.approximations.totals.push;}],['no velocity total',d=>{delete d.diagnostics.approximations.totals.velocity;}],
-    ['no device',d=>{delete d.diagnostics.device;}],['another device',d=>{d.diagnostics.device='tpu';}],['an empty note',d=>{d.diagnostics.deviceNote=' ';}],
     ['no ledger',d=>{delete d.diagnostics.approximations;}],['a ledger key',d=>{d.diagnostics.approximations.total=1;}],['no totals',d=>{delete d.diagnostics.approximations.totals;}],['a negative total',d=>{d.diagnostics.approximations.totals.temperature.error=-1;}],['a negative estimate',d=>{d.diagnostics.approximations.items[0].estimate=-1;}],
     ['an item without its action',d=>{delete d.diagnostics.approximations.items[1].action;}],['an empty flag',d=>{d.diagnostics.approximations.flagged='';}],['an empty ledger note',d=>{d.diagnostics.approximations.note='';}],
     ['no hints, listed',d=>{d.diagnostics.approximations.hints=[];}],['an empty hint',d=>{d.diagnostics.approximations.hints=[''];}],['hints as one sentence',d=>{d.diagnostics.approximations.hints='提示';}],
@@ -620,6 +619,4 @@ test('the motion engine\'s sentences are shown in Chinese',()=>{
   assert.equal(solverText(constant('TRAJECTORY_ALONE')),'运动只计算时间演化，不计算长期布居。');
   // The rows' check the adapter shares with the population core's.
   assert.ok(shown(/fn row_errors[^]*?Err\("([^"]+)"/.exec(source('src/lattice_core_adapter.rs'))?.[1]??''));
-  // A request for the GPU is computed on the CPU, and the result says so in the adapter's words.
-  assert.equal(/pub const GPU_ABSENT: &str = "([^"]+)";/.exec(source('src/motion_adapter.rs'))?.[1],MOTION_DIAGNOSTICS.deviceNote);
 });

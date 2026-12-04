@@ -11,7 +11,6 @@ import {analyze,resolveSceneFrequencies} from './physics.js';
 import {DETUNING_UNITS} from './laser-frequency.js';
 import {INTENSITY_MODES,INTENSITY_UNITS,POWER_UNITS,WAIST_UNITS,checkNumericalAperture,normalizeLaserIntensity} from './laser-intensity.js';
 import {TEMPERATURE_UNITS} from './temperature.js';
-import {MOTION_DEVICES} from './motion.js';
 import {AXIS_NAMES,referenceAxis} from './direction.js';
 import {initialPopulations} from './full-master-model.js';
 
@@ -130,10 +129,12 @@ function initialState(value:unknown,path:string,physical:Set<string>):InitialSta
   if(!Object.keys(weights).length||!(Object.values(weights).reduce((a,b)=>a+b,0)>0))fail(w.path,'至少一个态的权重应为正');
   return {kind,weights};
 }
-/** Motion, on or off: its initial temperature with the unit it is written in, and the device it runs on. */
+/** Motion, on or off: its initial temperature with the unit it is written in. A file from before
+ * 2026-12-04 also names the device ("gpu" or "cpu"): read and dropped -- the solve runs on the CPU. */
 function motion(value:unknown):MotionSettings{
-  const m=Reader.of(value,'dynamics.motion',['enabled','temperatureUK','temperatureUnit','device']);
-  return {enabled:m.boolean('enabled'),temperatureUK:m.number('temperatureUK',Number.MIN_VALUE),temperatureUnit:m.choice('temperatureUnit',TEMPERATURE_UNITS),device:m.choice('device',MOTION_DEVICES)};
+  const m=Reader.of(value,'dynamics.motion',['enabled','temperatureUK','temperatureUnit'],['device']);
+  if(m.o.device!==undefined)m.choice('device',['gpu','cpu'] as const);
+  return {enabled:m.boolean('enabled'),temperatureUK:m.number('temperatureUK',Number.MIN_VALUE),temperatureUnit:m.choice('temperatureUnit',TEMPERATURE_UNITS)};
 }
 const DYNAMICS_REQUIRED=['initialStateId','monitoredStateIds','monitorMode','monitoredGroupIds','durationUs','durationUnit','samples','meanHorizonUs','motion'];
 

@@ -17,9 +17,9 @@ for(const {key} of EXAMPLES){
   if(!motion)throw Error(`示例 ${key} 没有运动`);
   // The options of the app's motion solve (solver-client.ts SolverClient.run).
   const options={initialStateId:settings.initialStateId,initialState:canonicalInitialState(resolveInitialState(settings)),durationUs:settings.durationUs,
-    samples:settings.samples,populationTolerance:POPULATION_TOLERANCE,meanHorizonUs:settings.meanHorizonUs,includeMean:false,meanOnly:false,motion,device:settings.motion.device};
+    samples:settings.samples,populationTolerance:POPULATION_TOLERANCE,meanHorizonUs:settings.meanHorizonUs,includeMean:false,meanOnly:false,motion};
   const {payload}=prepareNativeSolve({modelSchema:FULL_MODEL_SCHEMA,scene,options});
   const file=`${folder}APP_${key}.json`;
   await writeFile(file,JSON.stringify({id:`APP_${key}`,...payload})+'\n');
-  console.log(file,payload.options.durationUs,'us',payload.options.samples,'samples',payload.options.device);
+  console.log(file,payload.options.durationUs,'us',payload.options.samples,'samples');
 }

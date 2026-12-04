@@ -1,4 +1,4 @@
-import type {Level,MotionDevice} from './types.js';
+import type {Level} from './types.js';
 import {POPULATION_TOLERANCE} from './types.js';
 import {POPULATION_GROUPS} from './population-selection.js';
 import {MOTION_AXES} from './motion.js';
@@ -115,15 +115,14 @@ export interface ApproximationLedger {totals:{population:LedgerTotal|null;temper
  * (`classical`: k_B T ≥ SEMICLASSICAL_REGIME ħω on every axis; outside it the result is a reference
  * only); per axis the momentum distributions (grid: velocities, m/s) and the position distributions
  * (grid: positions from the focus, μm). Everything but the loss describes the atom still held. Its
- * trajectories and time step; the device it ran on, why that is not the one asked for (a
- * fallback's `deviceNote`), and its approximation ledger. */
+ * trajectories and time step, and its approximation ledger. It ran on the CPU, the one device there is. */
 export interface MotionResult {
   temperatureUK:(number|null)[][];temperatureTotalUK:(number|null)[];temperatureTotalErrorUK:(number|null)[];
   meanVelocityMps:(number|null)[][];meanVelocityErrorMps:(number|null)[][];meanVelocityTargetMps:(number|null)[][];
   pushMps2:(number|null)[][];pushErrorMps2:(number|null)[][];pushTargetMps2:(number|null)[][];
   meanOccupation:(number|null)[][];trapFrequencyKHz:number[];lossProbability:number[];classical:boolean[];
   momentum:Distributions[];position:Distributions[];trajectories:number;timeStepUs:number;
-  device:MotionDevice;deviceNote?:string;approximations:ApproximationLedger;
+  approximations:ApproximationLedger;
 }
 /** The motion block of a result on the grid `timesUs` and the motion entries of its diagnostics,
  * read strictly (rust-solver/src/motion_adapter.rs). */
@@ -160,9 +159,7 @@ export function readMotionResult(value:unknown,diagnostics:Record<string,unknown
   if(!Number.isSafeInteger(m.trajectories)||!((m.trajectories as number)>0)||typeof m.timeStepUs!=='number'||!(m.timeStepUs>0))invalid();
   // The loss: from 0 to 1, never decreasing.
   const loss=series(m.lossProbability,samples,x=>x>=0&&x<=1);if(loss.some((p,i)=>i>0&&p<loss[i-1]!))invalid();
-  // The device it ran on, a fallback's note, and the approximation ledger.
-  const device:MotionDevice=diagnostics.device==='gpu'||diagnostics.device==='cpu'?diagnostics.device:invalid();
-  const note=diagnostics.deviceNote===undefined?undefined:text(diagnostics.deviceNote);
+  // The approximation ledger.
   const ledger=object(diagnostics.approximations,['totals','items'],['flagged','hints','note']);
   const totals=object(ledger.totals,['population','temperature','velocity','push']);
   const total=(v:unknown):LedgerTotal|null=>{if(v===null)return null;const t=object(v,['error','target']);return {error:size(t.error),target:size(t.target)};};
@@ -177,7 +174,7 @@ export function readMotionResult(value:unknown,diagnostics:Record<string,unknown
     meanOccupation:perAxis(m.meanOccupation,v=>readings(v,()=>true)),trapFrequencyKHz:perAxis(m.trapFrequencyKHz,v=>typeof v==='number'&&Number.isFinite(v)&&v>0?v:invalid()),
     lossProbability:loss,classical:[...(m.classical as boolean[])],
     momentum:perAxis(m.momentum,v=>distributions(v,'velocitiesMps')),position:perAxis(m.position,v=>distributions(v,'positionsUm')),
-    trajectories:m.trajectories as number,timeStepUs:m.timeStepUs as number,device,...(note===undefined?{}:{deviceNote:note}),
+    trajectories:m.trajectories as number,timeStepUs:m.timeStepUs as number,
     approximations:{totals:{population:total(totals.population),temperature:total(totals.temperature),velocity:total(totals.velocity),push:total(totals.push)},items,...(ledger.flagged===undefined?{}:{flagged:text(ledger.flagged)}),...(hints?{hints}:{}),...(ledger.note===undefined?{}:{note:text(ledger.note)})}};
 }
 /** The steps of a motion solve's pipeline (rust-solver/motion-solve, `motion_solve::Stage`), in their order: the

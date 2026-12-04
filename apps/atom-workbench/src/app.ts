@@ -33,7 +33,7 @@ import {STATIC_MIXING_LIMIT,displayMixing,modelScope,spectroscopyAnalysis,spectr
 import type {ScopeNote} from './spectroscopy.js';
 import {newLaser,MAXIMUM_LASERS,MAXIMUM_SAMPLES,POPULATION_TOLERANCE} from './types.js';
 import {addReflection,detachReflection,reflectionOf,sourceOf} from './reflection.js';
-import type {Analysis,AxisName,Direction,DynamicsSettings,DetuningUnit,FrequencyDisplayUnit,InitialStateSpec,IntensityMode,IntensityUnit,MagneticField,MotionDevice,PowerUnit,ReferenceAxis,ReferenceFrequency,ReferenceLevel,Laser,Level,Scene,SpectralLine,TemperatureUnit,Transition,WaistUnit} from './types.js';
+import type {Analysis,AxisName,Direction,DynamicsSettings,DetuningUnit,FrequencyDisplayUnit,InitialStateSpec,IntensityMode,IntensityUnit,MagneticField,PowerUnit,ReferenceAxis,ReferenceFrequency,ReferenceLevel,Laser,Level,Scene,SpectralLine,TemperatureUnit,Transition,WaistUnit} from './types.js';
 import type {ApproximationLedger,Distributions,DynamicsResult,SolveStage} from './solver-types.js';
 import {SEMICLASSICAL_REGIME} from './solver-types.js';
 import {MOTION_AXES,motionRefusal,motionRequest,motionTemperatureReading,setMotionTemperature} from './motion.js';
@@ -303,11 +303,10 @@ function solverStatus():[string,StatusWord,string?,string?]{
     return [`${head}${words?`：${words}`:trajectory?`（各时刻 ≤ ${tolerance}）`:''}`,'warning',undefined,words!==full?`${head}：${full}`:undefined];
   }
   // A motion result says where it misses its target, where its error is unread, where it lies outside its validated
-  // regime, what its ledger flags above a target, how many hints it carries (their words on 详情, apart from the flag),
-  // and the device it fell back to.
+  // regime, what its ledger flags above a target, how many hints it carries (their words on 详情, apart from the flag).
   if(motion){
     const m=result.motion,hints=m?.approximations.hints?.length??0;
-    const marks=[partial,unreadWords(result),referenceSentence(result),m?.approximations.flagged??'',hints?`另有 ${hints} 条提示（见详情）`:''].filter(Boolean),words=['运动已计算',...marks,m?.deviceNote??''].filter(Boolean).join(' · ');
+    const marks=[partial,unreadWords(result),referenceSentence(result),m?.approximations.flagged??'',hints?`另有 ${hints} 条提示（见详情）`:''].filter(Boolean),words=['运动已计算',...marks].join(' · ');
     return [words,marks.length?'warning':'idle',elapsed,words];
   }
   if(resultPage()==='dynamics'){
@@ -1189,9 +1188,8 @@ function solverDetails():string{
   const accuracy=result?.populationAccuracy,motion=result?.motion;
   const rows=result?[
     readout('求解耗时',formatElapsed(result.metrics.totalMs)),readout('含通信',formatElapsed(currentRecord()?.wallMs??solverWallMs)),
-    // A motion result: the device it ran on (and why, when it fell back), its trajectories and time step.
-    ...(motion?[readout('计算设备',motion.device.toUpperCase()),...(motion.deviceNote?[`<p class="horizon-note">${esc(motion.deviceNote)}</p>`]:[]),
-      readout('轨迹',`${motion.trajectories} 条 · 时间步长 ${withUnit(motion.timeStepUs,'μs',{digits:3})}`)]:[]),
+    // A motion result: its trajectories and time step.
+    ...(motion?[readout('轨迹',`${motion.trajectories} 条 · 时间步长 ${withUnit(motion.timeStepUs,'μs',{digits:3})}`)]:[]),
     // The largest error read, above the target at some samples or not, and how many samples' errors are unread.
     ...(accuracy?[readout('布居误差估计',[accuracy.beyond?`最大 ${small(accuracy.estimatedMaximumError)}，部分时刻超过目标 ${small(accuracy.requestedTolerance)}`:`≤ ${small(accuracy.estimatedMaximumError)}（目标 ${small(accuracy.requestedTolerance)}）`,
       ...(accuracy.unread?[`${accuracy.unread.length} 个时刻${UNREAD}`]:[])].join('；'))]:[]),
@@ -1332,8 +1330,8 @@ function renderDynamicsControls(a:Analysis):void{
     {read:()=>durationReading(d),write:(v,u)=>setDuration(d,v,u as DurationUnit),units:()=>unitChoices(DURATION_UNITS,'时间')},after);
   bindField(dynamicsFields,time,'dynamics',()=>({name:'samples',label:'采样点数',kind:'integer',value:d.samples,minimum:2,maximum:MAXIMUM_SAMPLES,step:1}),v=>{const n=Number(v);if(!Number.isInteger(n))throw new Error('采样点数必须为整数');if(n<2||n>MAXIMUM_SAMPLES)throw new Error(`采样点数应为 2 至 ${MAXIMUM_SAMPLES}`);d.samples=n;},{after});
   bindField(dynamicsFields,curves,'dynamics',()=>({name:'monitor-mode',label:'显示曲线',kind:'choice',segmented:true,choices:[['auto','初末各 3 态'],['manual','手动选择']],value:d.monitorMode??'auto'}),v=>{d.monitorMode=v as 'auto'|'manual';if(v==='auto')d.monitoredGroupIds=[];else parent.querySelector<HTMLDetailsElement>('.monitor-controls')!.open=true;},{after});
-  // 运动 (on by default): the atom in the tweezer moving in 3D, its initial temperature and the device
-  // it is solved on, kept while off.
+  // 运动 (on by default): the atom in the tweezer moving in 3D and its initial temperature, kept while
+  // off; it is solved on the CPU, the one device there is: shown, not chosen.
   bindField(dynamicsFields,motion,'motion',()=>({name:'motion',label:'运动',kind:'boolean',value:motionOn(),
     description:'光镊中单个原子的三维运动与内态一起演化（半经典）：给出各态与丢失的概率、温度、n̄ 以及动量与位置分布。关闭时只计算内态，原子静止于焦点。'}),
     v=>{dynamics().motion.enabled=v===true;},{after});
@@ -1341,8 +1339,7 @@ function renderDynamicsControls(a:Analysis):void{
     const settings=()=>dynamics().motion;
     bindQuantity(dynamicsFields,motion,'motion','motion',()=>({name:'temperature',label:'初始温度',spin:true,inexact:true,description:'初态的运动温度 T（各轴相同）：初态势阱中束缚原子的降低的等温分布 f ∝ e^(−E/k_BT) − 1；阱深比 k_BT 大得多时即动量为 Maxwell 分布、位置为 Boltzmann 分布，浅阱里动能温度低于 T；各轴再按谐振子的热 Wigner 分布放大。内态为场景的初态'}),
       {read:()=>motionTemperatureReading(settings()),write:(v,u)=>setMotionTemperature(settings(),v,u as TemperatureUnit),units:()=>unitChoices(TEMPERATURE_UNITS,'温度')},after);
-    bindField(dynamicsFields,motion,'motion',()=>({name:'device',label:'计算设备',kind:'choice',segmented:true,choices:[['gpu','GPU'],['cpu','CPU']],value:settings().device,
-      description:'运动在哪里计算。本版本只在处理器（CPU）上计算：选 GPU 时同样在 CPU 上计算，状态栏写明。'}),v=>{settings().device=v as MotionDevice;},{after});
+    motion.append(fieldRow('计算设备',element('span','derived-reading','CPU')));
   }
   const monitors=element('details','monitor-controls');monitors.open=monitorsWereOpen;
   const summary=element('summary');summary.append(element('span','monitor-title','观察曲线'),element('span','monitor-count',`${populationDisplayIds(d).length} 条`),element('span','spacer'),monitorAll.root,monitorNone.root);

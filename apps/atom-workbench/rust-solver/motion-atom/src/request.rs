@@ -230,8 +230,8 @@ impl Request {
     /// The native JSONL request mapped to the types (spec §1): the one mapping. Owner: "请求". The line is
     /// `{options, model: {dimension, states, initialReal, initialImag, frequencyCoordinates, motion, …}, …}` (contract
     /// §1.1–§1.4). The options: a trajectory alone (`includeMean` and `meanOnly` false; `includeMean` absent is true, as
-    /// the native protocol reads it), `durationUs` in (0, `LONGEST_TIME_US`], `samples` in [2, `MOST_SAMPLES`], `device`
-    /// "gpu" or "cpu" if given (either is computed on the CPU). The times are linspace(0, durationUs, samples),
+    /// the native protocol reads it), `durationUs` in (0, `LONGEST_TIME_US`], `samples` in [2, `MOST_SAMPLES`]; a request
+    /// from before 2026-12-04 may name a `device`, "gpu" or "cpu", read and dropped (every solve runs on the CPU). The times are linspace(0, durationUs, samples),
     /// t_i = durationUs·i/(samples − 1). Every field of the motion block is required, those the solver does not read
     /// (the magnetic field, a beam's intensity and its own outside shift: H0, the couplings and the outside forms hold
     /// them) for their presence alone. Precondition: none. Guarantee: every layer of the motion block refuses unknown

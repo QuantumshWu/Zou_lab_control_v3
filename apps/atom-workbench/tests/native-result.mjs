@@ -46,9 +46,8 @@ export function motionBlock(samples,loss=.1){
     classical:Array.from({length:samples},(_,i)=>i<samples-1),momentum:axes(()=>({velocitiesMps:velocities,samples:[0,samples-1],probabilities:[p,p]})),
     position:axes(()=>({positionsUm:positions,samples:[0,samples-1],probabilities:[p,p]})),trajectories:512,timeStepUs:.25};
 }
-/** The motion entries of a motion result's diagnostics: the device used, a fallback's note and the
- * approximation ledger. */
-export const MOTION_DIAGNOSTICS={device:'cpu',deviceNote:'GPU 计算尚未提供：本次在 CPU 上计算',
+/** The motion entries of a motion result's diagnostics: the approximation ledger. */
+export const MOTION_DIAGNOSTICS={
   approximations:{totals:{population:{error:.0021,target:.05},temperature:{error:.003,target:.1},velocity:{error:.0011,target:.032},push:{error:.4,target:6.4}},items:[{label:'谐振近似',estimate:.0012,action:'计入预算'},{label:'一阶多普勒',estimate:.0009,action:'计入预算'}]}};
 /** The real v4 results (tests/fixtures/motion-v4-*.json, each saying where it came from): the native worker's final
  * result on a reference request -- `tilt0`, PGC1D_TILT_0 on 11 samples, within its target everywhere; `s3`, S3 on 21

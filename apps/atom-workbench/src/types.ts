@@ -167,21 +167,17 @@ export interface DynamicsSettings {
 }
 /** A lab coordinate axis: motion's results come per axis, x, y and z. */
 export type MotionAxis='x'|'y'|'z';
-/** Where a motion solve is asked to run: the GPU, or the CPU. The engine computes on the CPU either
- * way; asked for the GPU, its result says so (`deviceNote`). */
-export type MotionDevice='gpu'|'cpu';
 /** A single atom in the tweezer (Scene.tweezerId) moving in 3D (semiclassical). It starts in the
  * internal initial state, its motion thermal at temperatureUK along each axis. The trajectory is the
- * joint evolution of the internal state and this motion, solved on `device`. */
+ * joint evolution of the internal state and this motion, solved on the CPU (the one device there is). */
 export interface MotionSettings {
   enabled:boolean;
   /** The initial temperature (μK, canonical) and the unit the operator writes it in (as durationUnit). */
   temperatureUK:number; temperatureUnit:TemperatureUnit;
-  device:MotionDevice;
 }
 export const DEFAULT_MOTION_TEMPERATURE_UK=30;
 /** The motion settings 运动 starts with. */
-export function defaultMotion():MotionSettings{return {enabled:true,temperatureUK:DEFAULT_MOTION_TEMPERATURE_UK,temperatureUnit:'μK',device:'gpu'};}
+export function defaultMotion():MotionSettings{return {enabled:true,temperatureUK:DEFAULT_MOTION_TEMPERATURE_UK,temperatureUnit:'μK'};}
 export type DurationUnit='ns'|'μs'|'ms'|'s';
 export type TemperatureUnit='K'|'mK'|'μK';
 export type IntensityMode='intensity'|'power'|'na';
