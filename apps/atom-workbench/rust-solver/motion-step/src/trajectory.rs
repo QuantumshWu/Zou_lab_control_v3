@@ -17,9 +17,6 @@
 //!   loss falls in keeps the part the atom was held in (its upper end cut at the loss, `one` its actual length).
 //!   Unresolved and failed trajectories, which are not counted, leave their open windows none.
 //! - **Each window to its reading** by its time (a binary search on the readings' times), not by comparing pairs.
-//! - **Places** (`run_placed`), where asked: the atom's (r, κ) at given times while it is held, taken as a reading
-//!   there would take them (the step's path and the bridge) -- nothing else, and bystanders like the readings. Reader:
-//!   motion-solve `model_error`, whose points lie on a grid in time of their own, not on the outputs.
 
 use crate::brownian::{split, Brownian};
 use crate::step::{Context, Path, Step, StepError, Stepped};
@@ -114,10 +111,6 @@ pub struct Outcome {
     /// s; `14_step.md` §9, `13_node.md` §2.3). Reader: motion-solve, reducing the scout's trajectories in their number's
     /// order (`Walked::reduce`) into the tables' walked range (`Model::buy`; `least_s` the low end of their cover).
     pub walked: Walked,
-    /// The places asked of `run_placed` that the atom was held at, (t, r, κ) ascending, and their work (apart from
-    /// `work`: the run's own is the same with or without them). Empty from `run`.
-    pub places: Vec<(f64, Vec3, Vec3)>,
-    pub place_work: Work,
 }
 
 /// One trajectory: its start, its streams and its Brownian lattice (spec §9).
@@ -199,11 +192,6 @@ struct Run<'m> {
     tau: f64,
     /// The index of the next stop to read.
     next_stop: usize,
-    /// The place times (`run_placed`), the places taken, the next to take and their work.
-    place_times: Vec<f64>,
-    places: Vec<(f64, Vec3, Vec3)>,
-    next_place: usize,
-    place_work: f64,
 }
 
 impl<'m> Run<'m> {
@@ -212,36 +200,19 @@ impl<'m> Run<'m> {
     /// less the share σΔW the path spreads linearly, through Λ.
     fn read(&mut self, stepped: &Stepped, path: &Path) {
         for seen in &stepped.readings {
-            let (r, kappa, w) = self.at(path, seen.t);
-            self.work += w.0 + 600.0;
-            self.readings.push(Reading { t: seen.t, rows: seen.rows.clone(), r, kappa, deviation: self.deviation, lifted: seen.lifted, windows: [None, None, None] });
-        }
-    }
-
-    /// The atom's (r, κ) at t on a step's path (`read`): the path's value and the bridge's share of the momentum's
-    /// Brownian part. Work: the path's.
-    fn at(&self, path: &Path, t: f64) -> (Vec3, Vec3, Work) {
-        let (r, mut kappa, w) = path.at(t);
-        let sigma = (t - path.t0) / path.tau;
-        if sigma > 0.0 && sigma < 1.0 {
-            let mut stream = Stream::new(self.ctx.seed, Purpose::Place(t), self.ctx.trajectory);
-            let (first, _) = split(path.tau, sigma * path.tau, &[path.increment, path.moment], &mut stream);
-            let b: Vec3 = std::array::from_fn(|a| first[0][a] - sigma * path.increment[a]);
-            for (a, k) in kappa.iter_mut().enumerate() {
-                *k += path.factor[a][0] * b[0] + path.factor[a][1] * b[1] + path.factor[a][2] * b[2];
+            let t = &seen.t;
+            let (r, mut kappa, w) = path.at(*t);
+            let sigma = (t - path.t0) / path.tau;
+            if sigma > 0.0 && sigma < 1.0 {
+                let mut stream = Stream::new(self.ctx.seed, Purpose::Place(*t), self.ctx.trajectory);
+                let (first, _) = split(path.tau, sigma * path.tau, &[path.increment, path.moment], &mut stream);
+                let b: Vec3 = std::array::from_fn(|a| first[0][a] - sigma * path.increment[a]);
+                for (a, k) in kappa.iter_mut().enumerate() {
+                    *k += path.factor[a][0] * b[0] + path.factor[a][1] * b[1] + path.factor[a][2] * b[2];
+                }
             }
-        }
-        (r, kappa, w)
-    }
-
-    /// The places up to `upto` on a step's path (`run_placed`), taken as a reading there would be (`at`).
-    fn place(&mut self, path: &Path, upto: f64) {
-        while self.next_place < self.place_times.len() && self.place_times[self.next_place] <= upto {
-            let t = self.place_times[self.next_place];
-            let (r, kappa, w) = self.at(path, t);
-            self.place_work += w.0;
-            self.places.push((t, r, kappa));
-            self.next_place += 1;
+            self.work += w.0 + 600.0;
+            self.readings.push(Reading { t: *t, rows: seen.rows.clone(), r, kappa, deviation: self.deviation, lifted: seen.lifted, windows: [None, None, None] });
         }
     }
 
@@ -299,15 +270,12 @@ impl<'m> Run<'m> {
                     self.windows.add(reads, t0, t, &path, &mut self.work);
                     self.read(&stepped, &path);
                     self.next_stop += stepped.readings.len();
-                    self.place(&path, t);
                     return Some(Fate::Lost { t });
                 }
                 let path = stepped.path.clone().expect("a finished step has its path");
                 self.windows.add(reads, t0, t0 + h, &path, &mut self.work);
                 self.next_stop += stepped.readings.len();
                 self.read(&stepped, &path);
-                // To the step's end and its time's rounding (a place at k·τ lies on the step ending there).
-                self.place(&path, t0 + h + rounding(4) * (t0 + h).abs().max(h));
                 let (loss, w) = self.ctx.model.scene().loss_energy(&self.ctx.depths, &self.state.r, &self.state.kappa, &self.populations());
                 self.work += w.0;
                 if loss.energy > loss.escape {
@@ -330,25 +298,7 @@ impl Trajectory {
             psi[p] = C64::ONE;
         }
         let state = State { t: 0.0, r: self.start.r, kappa: self.start.kappa, psi, jumps: 0, log_norm: 0.0 };
-        Run {
-            ctx,
-            state,
-            brownian,
-            windows: Windows::new(reads),
-            readings: Vec::new(),
-            deviation: (0.0, 0.0),
-            walked: Walked::default(),
-            work: 0.0,
-            photons: (0, 0.0),
-            steps: 0,
-            refused: 0,
-            tau,
-            next_stop: 0,
-            place_times: Vec::new(),
-            places: Vec::new(),
-            next_place: 0,
-            place_work: 0.0,
-        }
+        Run { ctx, state, brownian, windows: Windows::new(reads), readings: Vec::new(), deviation: (0.0, 0.0), walked: Walked::default(), work: 0.0, photons: (0, 0.0), steps: 0, refused: 0, tau, next_stop: 0 }
     }
 
     /// The run to the end at the constant step τ, reading at `stops` (spec §9). Precondition: τ inside the stability
@@ -356,16 +306,7 @@ impl Trajectory {
     /// inputs, whatever the threads; the loss a first passage by `Scene::loss_energy`; the fate one of held, lost,
     /// unresolved, failed; each window the running sums' difference between its ends. Work: the steps' counted work.
     pub fn run(&self, model: &Model, tau: f64, stops: &[f64], reads: &Reads) -> Outcome {
-        self.run_placed(model, tau, stops, reads, &[])
-    }
-
-    /// `run`, and the atom's (r, κ) at each of `places` it is held at (module documentation), in `Outcome::places`.
-    /// Precondition: `places` ascending in (0, end]. Guarantee: the outcome otherwise `run`'s bit for bit (the places
-    /// are bystanders); a place at a reading's time that reading's (r, κ). Work: `run`'s; the places' apart
-    /// (`Outcome::place_work`).
-    pub fn run_placed(&self, model: &Model, tau: f64, stops: &[f64], reads: &Reads, places: &[f64]) -> Outcome {
         let mut run = self.begin(model, tau, reads);
-        run.place_times = places.to_vec();
         let mut fate = Fate::Held;
         let total = steps_to(self.end, tau);
         while run.steps < total {
@@ -393,8 +334,6 @@ impl Trajectory {
             jumps: run.photons.0,
             photon_k2: run.photons.1,
             walked: run.walked,
-            places: run.places,
-            place_work: Work(run.place_work),
         }
     }
 }
