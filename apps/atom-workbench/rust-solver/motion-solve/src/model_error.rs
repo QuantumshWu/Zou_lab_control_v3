@@ -511,15 +511,23 @@ impl Reading {
         work
     }
 
-    /// Whether some m > 0 groups more cost less in all than stopping now (`more`).
+    /// Whether some m > 0 groups more cost less in all than stopping now (`more`). Precondition: `price` never counts
+    /// more on a smaller A (a ledger's count falls, or stays, as its model error does).
     fn reads_on(&self, price: &dyn Fn(&ModelAccount) -> Option<usize>, per_trajectory: f64) -> bool {
         let left = self.paths.len().saturating_sub(self.groups * GROUP);
         let total = |m: usize| {
             let count = price(&account_of(&summarize(&self.read, &self.times, (m * GROUP).min(left))));
             count.map_or(MOST_TRAJECTORIES as f64, |c| c as f64) * per_trajectory + m as f64 * self.last.0
         };
-        let stop = total(0);
-        (1..=left.div_ceil(GROUP)).any(|m| total(m) < stop)
+        let (stop, most) = (total(0), left.div_ceil(GROUP));
+        if most == 0 {
+            return false;
+        }
+        // The count never grows as more is read (A(n) falls with n), so it is at least the count with every group read:
+        // m groups can cost less than stopping only where that count's work and m groups' reading do. Exact: no m that
+        // costs less is passed over, and none past the first that cannot is priced.
+        let least = total(most) - most as f64 * self.last.0;
+        (1..=most).take_while(|&m| least + m as f64 * self.last.0 < stop).any(|m| total(m) < stop)
     }
 
     /// Whether a group not yet read counts at an output where fewer than two readings count so far (its A unread; one

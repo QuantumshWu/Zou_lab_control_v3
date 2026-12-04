@@ -177,8 +177,21 @@ fn a_group_counting_where_the_error_is_unread_is_read() {
 #[test]
 fn the_reading_goes_on_where_reading_on_brings_the_error_under_the_cap() {
     let cap = POPULATION_TARGET / std::f64::consts::SQRT_2;
+    let reading = one_group;
+    let price = |account: &ModelAccount| Some(if account.flags.is_empty() { 100 } else { 1000 });
+    // x = cap·√7: A now 2·cap, under the cap from four groups more on (A = 2·cap/√5); one group more alone saves nothing.
+    let x = cap * 7.0f64.sqrt();
+    assert!(reading(0.0, x, 4, 10.0).reads_on(&price, 1.0), "the excess is the statistics': reading on brings it under");
+    assert!(!reading(0.0, x, 2, 10.0).reads_on(&price, 1.0), "two groups left cannot bring it under: stop, the excess reported");
+    assert!(!reading(0.0, x, 4, 1000.0).reads_on(&price, 1.0), "four groups cost more than they save");
+    assert!(!reading(1.1 * cap, 1e-6, 4, 10.0).reads_on(&price, 1.0), "the reading itself past the cap: reading on books nothing less");
+}
+
+/// A reading of one group of eight readings at t = 1, ±x about `mean`, no next-order change, `left` groups left, a group
+/// costing `group_work`: A(n) = |mean| + 2·x·√(8/7/n).
+fn one_group(mean: f64, x: f64, left: usize, group_work: f64) -> Reading {
     let zero = Vec3::default();
-    let reading = |mean: f64, x: f64, left: usize, group_work: f64| Reading {
+    Reading {
         f_model: None,
         hbar_over_mass: 1.0,
         paths: (0..((1 + left) * GROUP) as u64).map(|k| Path { number: k, points: vec![(0.0, zero, zero)], lost: None }).collect(),
@@ -191,12 +204,33 @@ fn the_reading_goes_on_where_reading_on_brings_the_error_under_the_cap() {
         last: Work(group_work),
         points: 0,
         build_s: 0.0,
-    };
-    let price = |account: &ModelAccount| Some(if account.flags.is_empty() { 100 } else { 1000 });
-    // x = cap·√7: A now 2·cap, under the cap from four groups more on (A = 2·cap/√5); one group more alone saves nothing.
-    let x = cap * 7.0f64.sqrt();
-    assert!(reading(0.0, x, 4, 10.0).reads_on(&price, 1.0), "the excess is the statistics': reading on brings it under");
-    assert!(!reading(0.0, x, 2, 10.0).reads_on(&price, 1.0), "two groups left cannot bring it under: stop, the excess reported");
-    assert!(!reading(0.0, x, 4, 1000.0).reads_on(&price, 1.0), "four groups cost more than they save");
-    assert!(!reading(1.1 * cap, 1e-6, 4, 10.0).reads_on(&price, 1.0), "the reading itself past the cap: reading on books nothing less");
+    }
+}
+
+/// A ledger with no count at any reading (no room at its level: tilt0's first level) prices no group: the reading reads
+/// no more, however far the statistics put A past the cap and however many groups are left.
+#[test]
+fn a_ledger_with_no_count_reads_no_more() {
+    let cap = POPULATION_TARGET / std::f64::consts::SQRT_2;
+    let none = |_: &ModelAccount| None;
+    assert!(!one_group(0.0, cap * 7.0f64.sqrt(), 10, 1e-9).reads_on(&none, 1.0));
+    assert!(!one_group(0.0, 0.1 * cap, 10, 1e-9).reads_on(&none, 1.0));
+}
+
+/// Below the cap, with the saving diminishing group by group (here the count proportional to A, A ∝ n^{−1/2}), the least
+/// total work over every count ahead reads on exactly where the one-group rule did: one more group's saving times the
+/// work per trajectory beyond a group's work.
+#[test]
+fn below_the_cap_the_reading_goes_on_as_by_one_group() {
+    let cap = POPULATION_TARGET / std::f64::consts::SQRT_2;
+    let price = |account: &ModelAccount| account.reported(1.0, Quantity::Row(0)).map(|a| (1e6 * a / cap).round() as usize);
+    let x = 0.3 * cap;
+    let a = |m: f64| 2.0 * x * (8.0 / 7.0 / (8.0 * (1.0 + m))).sqrt();
+    assert!(a(0.0) < cap);
+    // The one group's saving, 1e6·(A(0) − A(1))/cap trajectories at one unit each: the group's work below it and above.
+    let saving = 1e6 * (a(0.0) - a(1.0)) / cap;
+    for group_work in [0.1, 0.5, 0.9, 1.1, 2.0, 10.0].map(|f| f * saving) {
+        let one_group_rule = saving > group_work;
+        assert_eq!(one_group(0.0, x, 6, group_work).reads_on(&price, 1.0), one_group_rule, "a group's work {group_work:.1} against a saving {saving:.1}");
+    }
 }
