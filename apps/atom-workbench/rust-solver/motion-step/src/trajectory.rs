@@ -1,8 +1,10 @@
 //! One trajectory (spec `14_step.md` §9–§10). Owner (`20_ownership.md` §1–§2) of "丢失（首次通过）" through
 //! `Scene::loss_energy`, and of the judgement "轨迹丢失".
 //!
-//! - One constant step τ. A step the scheme refuses (`Refused`) is halved; refused down to the time's round-off, the
-//!   trajectory ends failed (`Fate::Failed`), counted.
+//! - One constant step τ. A step that gives no result -- the scheme refuses it (`Refused`) or a number fails in it (a
+//!   node, the kernel's block decomposition, a photon's draw: `StepError::Failed`) -- is halved and taken again
+//!   (FINAL §2.4); halved down to the time's round-off and still none, the trajectory ends failed (`Fate::Failed`), with
+//!   the last reason, counted.
 //! - **Readings are bystanders**: a reading time inside a step takes the state as the step's propagation passes it,
 //!   the position the step's path's value at that moment: the smooth in-step path (`step::Path`) and the Brownian
 //!   bridge at that time conditioned on the step's ΔW and ΔZ, drawn from the `Place(time)` stream. A reading changes nothing of the
@@ -35,7 +37,7 @@ pub enum Fate {
     Lost { t: f64 },
     /// Unresolved at t (`14_step.md` §8).
     Unresolved { t: f64 },
-    /// Failed at t: refused to round-off, or the model gave no number (`18_solve.md` §5).
+    /// Failed at t: a step halved to the time's round-off still gave no result (FINAL §2.4), with its reason.
     Failed { t: f64, reason: String },
 }
 
@@ -97,8 +99,8 @@ pub struct Outcome {
     pub fate: Fate,
     /// The constant steps taken.
     pub steps: u64,
-    /// The step attempts the scheme refused (each halved). Readers: motion-solve's pilot (its stage log) and result
-    /// (a note where any; `pilot::refused_steps`).
+    /// The step attempts that gave no result, refused or failed (each halved). Readers: motion-solve's pilot (its stage
+    /// log) and result (a note where any; `pilot::refused_steps`).
     pub refused: u64,
     /// The jumps made (the photons emitted).
     pub jumps: u64,
@@ -219,20 +221,25 @@ impl<'m> Run<'m> {
         self.ctx.ground_populations(&self.state.psi)
     }
 
-    /// A stretch of length h from the state, halved where the scheme refuses (spec §9). Returns the fate when the
-    /// trajectory ends in it.
+    /// A stretch of length h from the state, halved where the step gives no result, refused or failed (FINAL §2.4,
+    /// spec §9). Returns the fate when the trajectory ends in it.
     fn advance(&mut self, reads: &Reads, inside: &[f64], h: f64) -> Option<Fate> {
         let t0 = self.state.t;
         let inside = inside.to_vec();
         let before = (self.state.clone(), self.brownian.branch.clone());
         match (Step { tau: h, tol: KERNEL_TOLERANCE }).attempt(&self.ctx, &mut self.state, &mut self.brownian, &inside) {
-            Err(StepError::Failed(reason)) => Some(Fate::Failed { t: t0, reason }),
-            Err(StepError::Refused(refused, spent)) => {
-                self.work += spent.0;
+            Err(error) => {
+                let reason = match error {
+                    StepError::Refused(refused, spent) => {
+                        self.work += spent.0;
+                        refused.reason
+                    }
+                    StepError::Failed(reason) => reason,
+                };
                 self.refused += 1;
                 (self.state, self.brownian.branch) = before;
                 if 0.5 * h <= rounding(4) * t0.abs().max(h) {
-                    return Some(Fate::Failed { t: t0, reason: format!("refused to the time's round-off: {}", refused.reason) });
+                    return Some(Fate::Failed { t: t0, reason: format!("这一步对半分到时间的舍入量级仍没有结果：{reason}") });
                 }
                 // The halves take the stops of their own spans (the first up to its end and a rounding past it).
                 let middle = t0 + 0.5 * h;

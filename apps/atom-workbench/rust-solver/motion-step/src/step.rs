@@ -32,13 +32,13 @@ pub struct Refused {
     pub reason: String,
 }
 
-/// Why a step gave no result: refused by the scheme (halve it), or the model gave no number (the trajectory fails,
-/// `18_solve.md` §5).
+/// Why a step gave no result: refused by the scheme, or a number failed in it (a node, the kernel's block
+/// decomposition, a photon's draw). Either way the caller halves the step (FINAL §2.4, `trajectory.rs`).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum StepError {
     /// Refused, with the work the attempt spent before the refusal.
     Refused(Refused, Work),
-    /// The model or the kernel's block decomposition gave no number: the trajectory fails.
+    /// A node, the kernel's block decomposition or a photon's draw gave no number.
     Failed(String),
 }
 
