@@ -10,7 +10,7 @@
 //! - **Stop**: every quantity under a target within it; or `MOST_TRAJECTORIES`. A look with A² + c² ≥ ε², which no
 //!   trajectory count lowers, is not chased; the ledger flags it.
 
-use crate::looks::{analysis_quantities, evidence, kind, model_error, need_of, own_interval, quantities, Scales, Strict, UNMEASURED};
+use crate::looks::{analysis_quantities, evidence, kind, need_of, own_interval, quantities, ModelAccount, Scales, Strict, UNMEASURED};
 use crate::messages::{Outbox, Stage};
 use crate::observe::{observation_at, outputs, photon_k2, reading_at, Schedule};
 use crate::pilot::{unseen_count, Settled};
@@ -20,7 +20,6 @@ use crate::checkpoint::Progress;
 use motion_core::units::{GROUP, MOST_TRAJECTORIES};
 use motion_core::Work;
 use motion_model::Model;
-use motion_select::Choice;
 use motion_stats::{estimate, Account, Item, Ledger, Look, Observation, Outputs, Quantity, Verdict};
 use motion_step::{Fate, Outcome, Trajectory};
 use std::time::Instant;
@@ -45,7 +44,7 @@ pub(crate) fn batch_size(current: usize, needs: &[f64]) -> usize {
     capped / GROUP * GROUP
 }
 
-/// LIMIT-P (`ZLC_PILOT`; `LIMIT_P_pilot_spread.md` §4.2 item 2): the trajectories the product stops at on these
+/// The trajectories the product stops at (`LIMIT_P_pilot_spread.md` §4.2 item 2) on these
 /// accounts, its own stop (`Ledger::stop`) and its own batches (`batch_size` on `need_of`, the unseen share's count
 /// beside), each look's statistics carried from the `read_on` trajectories it was read on as N^{−1/2}, its groups
 /// as N/`GROUP`; from `start` trajectories. None where some look the model leaves room in (A < ε) has none left
@@ -63,7 +62,7 @@ fn room_of(l: &Look) -> f64 {
     l.account.target * l.account.target - l.account.model * l.account.model - l.account.step * l.account.step
 }
 
-/// LIMIT-P part 3 (`LIMIT_P_pilot_spread.md` §11): how a look's target moves with its estimate -- the rows and the
+/// How a look's target moves (`LIMIT_P_pilot_spread.md` §11) with its estimate -- the rows and the
 /// loss not; the total T by `temperature_target`; the velocity and the push by `relative_target` on their floors.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Aim {
@@ -146,46 +145,33 @@ fn drawn_count(looks: &[Look], draw: Option<(&[Drift], f64, f64)>, read_on: usiz
     }
 }
 
-/// LIMIT-P part 3 (`LIMIT_P_pilot_spread.md` §11.4): the count standing here costs in expectation -- E[min(N, cap)]
-/// over the estimates' drift, one z ~ N(0, 1) for every look on a grid of step 1/4 over |z| ≤ 5, moving each estimate
-/// and so its target; the SE carried as read (w = 1: each look's se² is unbiased for σ²/n and the count linear in it,
-/// while a draw of σ shared by the looks overpriced the measured counts by 44 %, the binding look's se being the
-/// family's extreme already). A draw whose room is gone or whose stop is beyond the cap counts the cap. None where the
-/// read itself is not standable (`stop_count`'s none). Also the count on the read itself. Research: `ZLC_PILOT_SE=draw`
-/// adds the shared w ~ χ²_ν/ν draw (8 equal-probability bins), as first written. Work: 41 counts (·8 with the draw), in
-/// parallel; none counted.
+/// The count standing here costs in expectation (`LIMIT_P_pilot_spread.md` §11.4): E[min(N, cap)] over the
+/// estimates' drift, one z ~ N(0, 1) for every look on a grid of step 1/4 over |z| ≤ 5, moving each estimate and so
+/// its target; the SE carried as read (each look's se² is unbiased for σ²/n and the count linear in it; a draw of σ
+/// shared by the looks overpriced the measured counts by 44 %, the binding look's se being the family's extreme
+/// already). A draw whose room is gone or whose stop is beyond the cap counts the cap. None where the read itself is
+/// not standable (`stop_count`'s none). Also the count on the read itself. Work: 41 counts, in parallel; none counted.
 pub(crate) fn expected_count(looks: &[Look], drifts: &[Drift], read_on: usize, start: usize) -> Option<(f64, usize)> {
-    let draw = std::env::var("ZLC_PILOT_SE").is_ok_and(|v| v == "draw");
-    expected_count_of(looks, drifts, read_on, start, true, draw)
-}
-
-/// `expected_count` with either part of the draw held at its middle (research, §11.3: which part carries the
-/// expectation): `shift` false holds z = 0 (no target drift), `spread` false holds w = 1 (the SE as read).
-pub(crate) fn expected_count_of(looks: &[Look], drifts: &[Drift], read_on: usize, start: usize, shift: bool, spread: bool) -> Option<(f64, usize)> {
     use rayon::prelude::*;
     assert_eq!(looks.len(), drifts.len(), "one drift per look");
     let point = stop_count(looks, read_on, start)?;
-    let nu = (read_on / GROUP).saturating_sub(1).max(1) as f64;
-    const BINS: usize = 8;
-    let bins = if spread { BINS } else { 1 };
-    let ws: Vec<f64> = if !spread { vec![1.0] } else { (0..BINS).map(|k| motion_stats::chi_square_quantile(nu, 1.0 - (k as f64 + 0.5) / BINS as f64) / nu).collect() };
-    let zs: Vec<(f64, f64)> = (if shift { -20..=20 } else { 0..=0 }).map(|k| {
-        let z = k as f64 / 4.0;
-        (z, (-0.5 * z * z).exp())
-    }).collect();
-    let norm: f64 = zs.iter().map(|x| x.1).sum::<f64>() * bins as f64;
+    let zs: Vec<(f64, f64)> = (-20..=20)
+        .map(|k| {
+            let z = k as f64 / 4.0;
+            (z, (-0.5 * z * z).exp())
+        })
+        .collect();
+    let norm: f64 = zs.iter().map(|x| x.1).sum::<f64>();
     let cap = MOST_TRAJECTORIES as f64;
-    let nodes: Vec<(f64, f64, f64)> = ws.iter().flat_map(|&w| zs.iter().map(move |&(z, p)| (z, w, p))).collect();
-    let counts: Vec<f64> = nodes.par_iter().map(|&(z, w, _)| drawn_count(looks, Some((drifts, z, w)), read_on, start).map_or(cap, |c| (c as f64).min(cap))).collect();
-    let mean = nodes.iter().zip(&counts).map(|(x, c)| x.2 * c).sum::<f64>() / norm;
+    let counts: Vec<f64> = zs.par_iter().map(|&(z, _)| drawn_count(looks, Some((drifts, z, 1.0)), read_on, start).map_or(cap, |c| (c as f64).min(cap))).collect();
+    let mean = zs.iter().zip(&counts).map(|(x, c)| x.1 * c).sum::<f64>() / norm;
     Some((mean, point))
 }
 
-/// What the accounts read besides the outputs (skeleton-added): the model for its strict bounds, the selection's
-/// A, the pilot's c.
+/// What the accounts read besides the outputs: the model for its strict bounds, the model error A, the pilot's c.
 pub(crate) struct Accounting<'a> {
     pub model: &'a Model,
-    pub choice: Option<&'a Choice>,
+    pub errors: Option<&'a ModelAccount>,
     pub settled: Option<&'a Settled>,
 }
 
@@ -195,7 +181,7 @@ fn step_of(list: Option<&Vec<(Quantity, f64)>>, q: Quantity) -> f64 {
 }
 
 /// The ledger of the outputs (and the analysis times' outputs) and every look's need of trajectories (spec §4,
-/// `15_stats.md` §6), and the stop's verdict over the looks a trajectory count can bring within (room > 0). A quantity whose model error the selection did not measure is flagged `UNMEASURED`, never
+/// `15_stats.md` §6), and the stop's verdict over the looks a trajectory count can bring within (room > 0). A quantity whose model error is not measured is flagged `UNMEASURED`, never
 /// booked as zero. Work: none counted beyond the estimates already paid for.
 pub(crate) fn ledger(
     schedule: &Schedule,
@@ -259,7 +245,7 @@ pub(crate) fn ledger(
     // The stage log's parts of the chased looks (only while it is on): (t, the model error measured, the strict terms, the need).
     let mut detail: Vec<(f64, Option<f64>, [(&'static str, f64); 4], Option<f64>)> = Vec::new();
     for p in pending {
-        let measured = accounting.choice.and_then(|c| model_error(&c.at(p.t), p.quantity));
+        let measured = accounting.errors.and_then(|e| e.error(p.t, p.quantity));
         if measured.is_none() && !unmeasured.contains(&kind(p.quantity)) {
             unmeasured.push(kind(p.quantity));
         }
@@ -320,7 +306,7 @@ pub(crate) fn ledger(
     ledger.items = items(ledger.looks());
     ledger.items.extend(fast_items(fast_parts));
     if !unmeasured.is_empty() {
-        // The quantities whose model error the selection did not measure (before the selection, every one): flagged,
+        // The quantities whose model error is not measured: flagged,
         // their accounts without it (`18_solve.md` §7; the old engine's # The model).
         let flag = format!("{UNMEASURED}：{}（账里不含它们的模型误差）", unmeasured.join("、"));
         ledger.flagged = Some(match ledger.flagged.take() {
@@ -443,7 +429,7 @@ pub(crate) fn product(
     runner: &Runner,
     model: &Model,
     settled: &Settled,
-    choice: &Choice,
+    errors: &ModelAccount,
     assembly: &Assembly,
     outbox: &mut Outbox,
 ) -> Result<(Run, Work), String> {
@@ -451,7 +437,7 @@ pub(crate) fn product(
     let schedule = runner.schedule;
     outbox.stage(Stage::Product { rung: settled.rung, tau: settled.tau });
     let tau = settled.tau;
-    let accounting = Accounting { model, choice: Some(choice), settled: Some(settled) };
+    let accounting = Accounting { model, errors: Some(errors), settled: Some(settled) };
     let mut work = Work::default();
     let mut runs = settled.runs.clone();
     // `[time][run]`: the pilot's from its analysis, each new run's read at the analysis times as it runs.

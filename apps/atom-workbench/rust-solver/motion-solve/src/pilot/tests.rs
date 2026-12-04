@@ -1,4 +1,5 @@
 use super::*;
+use crate::looks::need_of;
 use crate::testkit::{outcome, reading, trajectory};
 use motion_atom::Trap;
 use motion_step::Fate;
@@ -126,32 +127,10 @@ fn an_analysis_time_reads_the_loss_the_rows_and_each_axis_t() {
     assert!(a[4].is_none());
 }
 
-/// An unclear level some look of which lies above its bound by its own interval -- its near end at one look past the
-/// bound -- while the family's Šidák tail does not put it beyond is left for the next level, not doubled (the old
-/// engine's `Unseeing` remedy, solve.rs l.1568–1594): no pairs bring that look within. Without such a look, the
-/// doubling as before.
-#[test]
-fn an_unclear_level_with_a_look_beyond_at_one_look_goes_down_without_doubling() {
-    // The PGC3D 0.948 µs level's worst look at 88 pairs: x 7.239, se 2.607, ν 10, among 1800.
-    let worst = Read { x: 7.239, se: 2.607, nu: 10.0 };
-    let mut reads = vec![Read { x: 0.2, se: 0.1, nu: 10.0 }; 1799];
-    reads.push(worst);
-    assert_eq!(step_verdict(&reads), Verdict::Unclear, "not beyond at the family's tail");
-    assert!(unseeing(&reads), "beyond at one look: near end {}", worst.x - quantile(10.0, 1) * worst.se);
-    assert_eq!(unclear_course(&reads, true, 1.0, 2.0, true), Course::Below, "cheaper pairs, still the next level");
-    assert_eq!(unclear_course(&reads, true, 1.0, 2.0, false), Course::Double, "the ladder's foot: pairs");
-    // A look above its bound whose near end is not: the doubling by the work.
-    let unclear = vec![Read { x: 1.5, se: 1.0, nu: 10.0 }, Read { x: 0.2, se: 0.1, nu: 10.0 }];
-    assert!(!unseeing(&unclear));
-    assert_eq!(unclear_course(&unclear, true, 1.0, 2.0, true), Course::Double);
-    assert_eq!(unclear_course(&unclear, true, 3.0, 2.0, true), Course::Below);
-    assert_eq!(unclear_course(&unclear, false, 1.0, 2.0, false), Course::End);
-}
-
-/// LIMIT-P (`decide`, spec 4.3 (a)): a read's own variance, Var(x) = 4μv/g + 2v²/(g(g − 1)) for the mean of the g
+/// The decision (`decide`, spec 4.3 (a)): a read's own variance, Var(x) = 4μv/g + 2v²/(g(g − 1)) for the mean of the g
 /// group means' products two by two, against a Monte Carlo of synthetic group means; and v back from se.
 #[test]
-fn limit_p_the_read_variance_is_the_u_statistic_one() {
+fn the_read_variance_is_the_u_statistic_one() {
     let mut state = 0x9E37_79B9_7F4A_7C15_u64;
     let mut uniform = move || {
         state ^= state << 13;
@@ -185,10 +164,10 @@ fn limit_p_the_read_variance_is_the_u_statistic_one() {
     }
 }
 
-/// LIMIT-P (spec 4.3 (b)): the prices on three made-up reads pick each way -- standable and cheapest: stand; a far end
+/// The decision (spec 4.3 (b)): the prices on three made-up reads pick each way -- standable and cheapest: stand; a far end
 /// near the pole on noise: double; a signal far above the room: the next level. w = [1, 0.56, 1.8] as PGC3D's.
 #[test]
-fn limit_p_the_prices_pick_stand_double_and_finer() {
+fn the_prices_pick_stand_double_and_finer() {
     // The product's count made up: the least start·2^k with F/5 + s²·n/N ≤ 1, s² = 1/2 on the n pairs read.
     let count = |far: &[f64], start: usize| -> Option<usize> {
         let f = far.iter().copied().fold(0.0_f64, f64::max);
@@ -206,7 +185,6 @@ fn limit_p_the_prices_pick_stand_double_and_finer() {
         looks: vec![PairLook { window: [0.0, 1.0], quantity: Quantity::Loss }],
         reads: vec![Read { x, se, nu: 10.0 }],
         not_asymptotic: vec![false],
-        booking: Some(Booking::Family),
         ..PairRead::default()
     };
     let way = |x: f64, se: f64| {
@@ -232,11 +210,11 @@ fn limit_p_the_prices_pick_stand_double_and_finer() {
     assert!((decide::signal(&Read { x: 3.0, se: 2.0, nu: 10.0 }, Some(&up)) - 1.0).abs() < 0.01);
 }
 
-/// LIMIT-P (spec 4.3 (c)): a look with model room (A < ε) and none left with the step (A² + c² ≥ ε²) makes the level
+/// The decision (spec 4.3 (c)): a look with model room (A < ε) and none left with the step (A² + c² ≥ ε²) makes the level
 /// not standable -- the count none --, not dropped from the count as `need_of` drops it; a look with A ≥ ε is not
 /// chased at any τ and leaves the count alone.
 #[test]
-fn limit_p_no_room_is_not_standable() {
+fn no_room_is_not_standable() {
     use motion_stats::{Account, Look};
     let look = |model: f64, step: f64| Look {
         output: 1,
@@ -250,12 +228,12 @@ fn limit_p_no_room_is_not_standable() {
     assert_eq!(crate::product::stop_count(&[look(1.2, 0.5), look(0.1, 0.1)], 88, 88), Some(88), "A ≥ ε: not chased");
 }
 
-/// LIMIT-P part 3 (§11): standing's count in expectation over the reads' own distribution. A total T whose target
+/// The decision (§11): standing's count in expectation over the reads' own distribution. A total T whose target
 /// follows its estimate: far from the pole (c well under the floor T_sc) the expectation stays near the count on the
 /// read; near it (c/ε = 0.95, c above T_sc) it is many times that count -- the target falls with T̂ on part of the
 /// draws --, and bounded by the cap; a look with no room on the read is not standable.
 #[test]
-fn limit_p_standing_counts_in_expectation() {
+fn standing_counts_in_expectation() {
     use crate::product::{expected_count, stop_count, Aim, Drift};
     use motion_stats::{Account, Look};
     let (t, t_sc, se) = (100.0, 10.86, 5.0);
@@ -277,21 +255,21 @@ fn limit_p_standing_counts_in_expectation() {
     assert!(expected_count(&[look(1.01 * eps)], &drift, 88, 88).is_none(), "no room on the read");
 }
 
-/// LIMIT-P part 3 (§12): with the level above's read, the part of the group means' variance that moves as τ^{2p} is
+/// The decision (§12): with the level above's read, the part of the group means' variance that moves as τ^{2p} is
 /// split off: made-up reads from v = v₀ + v₁ at τ and v₀ + 2^{2p}v₁ at 2τ give the next level's far end on
 /// v₀ + v₁/2^{2p}; without the level above, all of v stays.
 #[test]
-fn limit_p_the_split_moves_with_tau() {
+fn the_split_moves_with_tau() {
     let (g, mu, v0, v1) = (11.0, 0.5, 1.0, 3.0);
     let carry = 2_f64.powi(2 * motion_core::units::ORDER);
     let own = Read { x: mu, se: decide::spread(mu, v0 + v1, g), nu: g - 1.0 };
     let up = Read { x: mu * carry, se: decide::spread(mu * carry, v0 + carry * v1, g), nu: g - 1.0 };
-    let tail = Booking::One.tail(g - 1.0, 1);
+    let tail = quantile(g - 1.0, 1);
     let want = |v: f64| mu / carry + tail * decide::spread(mu / carry, v, g);
-    let split = decide::far_after(&own, Some(&up), g, 1.0 / carry, Booking::One, 1);
+    let split = decide::far_after(&own, Some(&up), g, 1.0 / carry);
     assert!((split / want(v0 + v1 / carry) - 1.0).abs() < 1e-9, "split: {split} against {}", want(v0 + v1 / carry));
-    let whole = decide::far_after(&own, None, g, 1.0 / carry, Booking::One, 1);
+    let whole = decide::far_after(&own, None, g, 1.0 / carry);
     assert!((whole / want(v0 + v1) - 1.0).abs() < 1e-9, "no level above: {whole}");
-    let doubled = decide::far_after(&own, Some(&up), 2.0 * g, 1.0, Booking::One, 1);
-    assert!((doubled / (mu + Booking::One.tail(2.0 * g - 1.0, 1) * decide::spread(mu, v0 + v1, 2.0 * g)) - 1.0).abs() < 1e-9, "doubling keeps v");
+    let doubled = decide::far_after(&own, Some(&up), 2.0 * g, 1.0);
+    assert!((doubled / (mu + quantile(2.0 * g - 1.0, 1) * decide::spread(mu, v0 + v1, 2.0 * g)) - 1.0).abs() < 1e-9, "doubling keeps v");
 }

@@ -17,15 +17,6 @@ fn all_failed_before_the_first_output_is_refused_with_the_reasons() {
 
 #[test]
 #[ignore = "waits for motion_atom::testing::scene"]
-fn the_cache_key_drops_the_times() {
-    let a = testing::scene("two-level-rest");
-    let mut b = a.clone();
-    b.times_us = vec![0.0, 7.0];
-    assert_eq!(key(&a), key(&b));
-}
-
-#[test]
-#[ignore = "waits for motion_atom, motion_model, motion_step and motion_select"]
 fn the_same_request_solves_bit_for_bit_the_same() {
     let r = testing::scene("two-level-rest");
     let (mut a, mut b) = (Vec::new(), Vec::new());

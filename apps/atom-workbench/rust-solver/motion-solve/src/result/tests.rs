@@ -60,12 +60,3 @@ fn notes_carry_the_tables_beyond_count_and_the_split_remainder() {
     assert!(n.contains("照实记账 7 次"));
     assert!(n.contains("3.00e-4"));
 }
-
-#[test]
-fn notes_say_why_a_candidate_could_not_be_built() {
-    let mut r = RunRecord::default();
-    r.candidates = vec![(vec![], "Complete".into(), 1.0), (vec![2], "Incomplete（模型建不成：tables）".into(), 0.0)];
-    let n = notes(&r);
-    assert_eq!(n.iter().filter(|x| x.contains("模型建不成")).count(), 1);
-    assert!(n.iter().any(|x| x.contains("[2]") && x.contains("tables")));
-}

@@ -8,10 +8,9 @@
 //!   record's items for the user (`20_ownership.md` §3). The range of validity, PLAN §4.2's table, belongs to the
 //!   notes' documentation and is not read, computed or reported at run time: the notes say it in one sentence.
 //! - **The run record** (`20_ownership.md` §3), one per run: the dipole fit's residual; the drop tier's prefix, Y, D;
-//!   the split; the scout's top-ups; the recheck; the tables' shares, (J_r*, J_f*) and refusals; the photon classes'
-//!   wave-number spread; the slow set and the clusters; the selection's candidates with their accounts, work and
-//!   outcome, and every stage's time. Journal events (written when they happen, `events`): the model choice changed
-//!   (the recheck); the failed trajectories' count and start times. ("A node fell back to the whole sector" is the
+//!   the split; the tables' shares, (J_r*, J_f*) and refusals; the photon classes' wave-number spread; the clusters;
+//!   every stage's time and work. Journal events (written when they happen, `events`): the failed trajectories' count
+//!   and start times. ("A node fell back to the whole sector" is the
 //!   node's own event and reaches the run as the model's.) The adapter maps the record and the events to the
 //!   protocol's homes (`src/motion_adapter.rs`, registered in `record_fields.json` there).
 //! - **The distributions** (contract §2.2): at most `DISTRIBUTION_TIMES` outputs, t = 0 and the last among them, evenly
@@ -89,20 +88,12 @@ pub struct RunRecord {
     pub dropped: Option<(Vec<usize>, f64, f64)>,
     /// The split (reader: the result's notes).
     pub split: Option<motion_model::SplitRecord>,
-    /// The scout's top-ups (reader: the result's notes).
-    pub top_ups: usize,
-    /// Whether the recheck ran, and the A before and after (reader: the result's notes).
-    pub recheck: Option<(Vec<motion_select::ModelErrors>, Vec<motion_select::ModelErrors>)>,
     /// The tables (reader: the result's notes).
     pub tables: Option<motion_model::TableRecord>,
     /// The photon classes' wave-number spreads (rad/µm) (reader: the result's notes).
     pub class_spreads: Vec<f64>,
-    /// The slow set P (model states) and the clusters (reader: the result's notes).
-    pub slow_set: Vec<usize>,
+    /// The atom's clusters (reader: the result's notes).
     pub clusters: Vec<Vec<usize>>,
-    /// The selection's candidates: their explicit clusters, verdict and work; a candidate whose model could not be
-    /// built carries why in its verdict (reader: the result's notes).
-    pub candidates: Vec<(Vec<usize>, String, f64)>,
     /// Every stage's time (ms) (reader: the result's notes).
     pub stage_times_ms: Vec<(String, f64)>,
     /// Every stage's counted work (`10_core.md` §5; the model builds' own not included) (reader: the result's notes).
@@ -341,24 +332,13 @@ pub(crate) fn notes(record: &RunRecord) -> Vec<String> {
     if let Some(split) = &record.split {
         notes.push(format!("拆块：最小 κ_split/κ_max = {:.3}，折叠后结构点的三阶余项 η = {:.2e}", split.least_ratio, split.remainder));
     }
-    if record.top_ups > 0 {
-        notes.push(format!("侦察补跑 {} 条轨迹", record.top_ups));
-    }
-    if record.recheck.is_some() {
-        notes.push("做了复判：在先导的轨迹上重算了模型误差".to_string());
-    }
     if let Some(t) = &record.tables {
         notes.push(format!(
             "节点表：份额 ({:.2e}, {:.2e})，项数 ({}, {})，表拒 {} 次，超份额或项数不够照实记账 {} 次",
             t.shares.0, t.shares.1, t.terms.0, t.terms.1, t.refused, t.beyond
         ));
     }
-    notes.push(format!("慢集 {} 个态，{} 个能级簇", record.slow_set.len(), record.clusters.len()));
-    for (clusters, verdict, _) in &record.candidates {
-        if verdict.contains("模型建不成") {
-            notes.push(format!("候选（显式簇 {clusters:?}）判为不完整：{verdict}"));
-        }
-    }
+    notes.push(format!("{} 个能级簇", record.clusters.len()));
     for e in &record.events {
         notes.push(e.clone());
     }

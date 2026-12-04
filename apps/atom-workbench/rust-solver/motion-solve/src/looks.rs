@@ -8,7 +8,7 @@
 //! - **T_sc** = max(`SUB_DOPPLER_RECOILS`·T_rec, ħω̄/2k_B), k_B·T_rec = (ħk)²/m at the mean k² of the photons the
 //!   trajectories' jumps emitted (`Outcome::photon_k2`/`Outcome::jumps`), ω̄ the reported trap's lab-axis mean; zero in a
 //!   scene whose trajectories emit no photon.
-//! - **An account** E² = A² + c² + S² (`15_stats.md` §6): A the selection's model error (with its e_path) plus the strict
+//! - **An account** E² = A² + c² + S² (`15_stats.md` §6): A the model error (`ModelAccount`) plus the strict
 //!   bounds -- the uncounted share u on the probabilities, booked whole (`15_stats.md` §2.3); the dropped tier's
 //!   distance D (`DropBound::distance`); T's share move (`Estimate::moved`, w = u + D/(1 − D)); the table nodes'
 //!   deviation (`13_node.md` §4: the rows by X̄_pop·|dO/dt|, T by x̄_T·T, the push by (x̄_pop + x̄_T)·|ā|, the velocity by
@@ -25,7 +25,6 @@ use motion_core::units::{
     CONFIDENCE, KT_PER_UK, POPULATION_TARGET, SUB_DOPPLER_RECOILS, TEMPERATURE_TARGET,
 };
 use motion_core::{gamma_upper, Vec3};
-use motion_select::ModelErrors;
 use motion_stats::{sidak, student_t_quantile, Estimate, Outputs, Quantity, Read};
 
 /// T's and the velocity's floors of a run (spec intro).
@@ -123,11 +122,32 @@ pub(crate) fn need_of(n: usize, estimate: &Estimate, room: f64) -> Option<f64> {
     })
 }
 
-/// The selection's model error of a quantity at a time: A plus its e_path (`17_select.md` §2.5); none where the
-/// selection reads none for it -- that quantity's model error is not measured: the ledger flags it (`UNMEASURED`)
-/// and the notes say so; it is never booked as zero.
-pub(crate) fn model_error(errors: &ModelErrors, quantity: Quantity) -> Option<f64> {
-    errors.entries.iter().find(|(q, _, _)| *q == quantity).map(|(_, a, e)| a + e)
+/// The model error A of the quantities at the output times (FINAL §2.7, the reading of one more order); none read: every
+/// quantity's model error unmeasured -- the ledger flags it (`UNMEASURED`) and the notes say so; it is never booked as
+/// zero.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ModelAccount {
+    /// Per output time (µs, ascending) each quantity's A, in one order at every time.
+    pub times: Vec<(f64, Vec<(Quantity, f64)>)>,
+}
+
+impl ModelAccount {
+    /// A quantity's A at time t, linear between the output times, held beyond the first and the last; none where it
+    /// is not read. Work: none counted.
+    pub fn error(&self, t: f64, quantity: Quantity) -> Option<f64> {
+        let a = &self.times;
+        if a.is_empty() {
+            return None;
+        }
+        let (lo, hi, s) = match a.iter().position(|e| e.0 >= t) {
+            None => (a.len() - 1, a.len() - 1, 0.0),
+            Some(0) => (0, 0, 0.0),
+            Some(i) => (i - 1, i, (t - a[i - 1].0) / (a[i].0 - a[i - 1].0)),
+        };
+        let of = |k: usize| a[k].1.iter().find(|(q, _)| *q == quantity).map(|(_, x)| *x);
+        let (x, y) = (of(lo)?, of(hi)?);
+        Some(x + s * (y - x))
+    }
 }
 
 /// The words of the flag and the notes for the quantities whose model error is not measured (the old engine's

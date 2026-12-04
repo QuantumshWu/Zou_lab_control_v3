@@ -12,6 +12,7 @@
 mod blocks;
 pub mod limit_a_counters;
 mod fold;
+mod memory;
 mod model;
 mod node;
 pub mod riccati;
@@ -24,6 +25,7 @@ pub use fold::{
     AmplitudeSum, AtomKind, AtomTerm, Atoms, Blocks, Direct, Factor, Family, FamilyKind, FoldBlock, FoldPlan, FoldPoint, JumpElement,
     LegSum, Rs, SegmentShape, Table, TableTarget, Tweezer,
 };
+pub use memory::memory_at;
 pub use model::Model;
 /// LIMIT-G round 9 research: the point fold's stages (time s, work, calls) taken.
 pub fn point_stages_take() -> [(f64, f64, u64); 24] {

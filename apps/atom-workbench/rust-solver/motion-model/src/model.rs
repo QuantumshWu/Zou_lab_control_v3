@@ -243,10 +243,9 @@ impl Model {
     /// momenta and intensities, which only a walk gives). Precondition: `tweezer` the scene's full reference;
     /// `model_errors` the selection's readings for the drop tier, per reading (target E_l, A_l, whether it is the
     /// temperature) as `DropBound::choose` reads them (none before the selection: nothing dropped); `duration` the
-    /// run's length T (µs, the last output time); `memory` the selection's `paths::memory_at` on a node with the
-    /// structure's exact blocks (its exact fold's τ_mem), which the split's second-order prior
-    /// reads at the structure point (`12_structure_fold.md` §6.4; passed in, motion-model cannot depend on
-    /// motion-select). Guarantee: the drop tier and the split chosen by their own rules (the drop with held share 1).
+    /// run's length T (µs, the last output time); `memory` τ_mem on a node with the structure's exact blocks
+    /// (`memory_at`), which the split's second-order prior reads at the structure point (`12_structure_fold.md`
+    /// §6.4). Guarantee: the drop tier and the split chosen by their own rules (the drop with held share 1).
     /// Work: the parts' work summed.
     #[allow(clippy::too_many_arguments)]
     pub fn build(

@@ -1,11 +1,9 @@
 //! The messages (spec `18_solve.md` §6; owner of "消息、阶段", `20_ownership.md` §1).
 //!
 //! - **The clock** times the messages alone and enters no decision.
-//! - **Stages**: one `Stage` at each step's start and at each change of rung, only when it changed: a new choice
-//!   Model → Scout → Select → (P not G) Model → Pilot → Product; a cached choice Select → Model → Scout → Pilot →
-//!   Product. Select and Model carry no rung. The recheck sends Select too. How the UI takes this order:
-//!   `21_open.md` item 1.
-//! - **Stages without trajectories** (model building, selection): when a `CHECKPOINT` falls due with no message, the
+//! - **Stages**: one `Stage` at each step's start and at each change of rung, only when it changed: Model → Scout →
+//!   Pilot → Product. Model carries no rung.
+//! - **Stages without trajectories** (model building): when a `CHECKPOINT` falls due with no message, the
 //!   caller's thread sends the current stage again, provided the node count (`motion_model::nodes_made`) has grown
 //!   since the last; otherwise not, so that a stuck worker is caught by the UI's wait timeout.
 //!
@@ -23,7 +21,6 @@ use std::time::{Duration, Instant};
 pub enum Stage {
     Model,
     Scout { rung: usize, tau: f64 },
-    Select,
     Pilot { rung: usize, tau: f64 },
     Product { rung: usize, tau: f64 },
 }
@@ -109,11 +106,6 @@ impl Outbox {
             self.last = Instant::now();
             let _ = self.tx.send(Message::Stage(stage));
         }
-    }
-    /// Sends the stage even when it is the current one (the recheck's Select is a step of its own, spec §6).
-    pub fn restage(&mut self, stage: Stage) {
-        self.stage = None;
-        self.stage(stage);
     }
     /// Whether a checkpoint falls due (spec §6). Decides no computation.
     pub fn due(&self) -> bool {

@@ -100,26 +100,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "motion-select"
-version = "0.1.0"
-dependencies = [
- "motion-atom",
- "motion-core",
- "motion-model",
- "motion-stats",
- "motion-step",
- "rayon",
- "serde_json",
-]
-
-[[package]]
 name = "motion-solve"
 version = "0.1.0"
 dependencies = [
  "motion-atom",
  "motion-core",
  "motion-model",
- "motion-select",
  "motion-stats",
  "motion-step",
  "rayon",

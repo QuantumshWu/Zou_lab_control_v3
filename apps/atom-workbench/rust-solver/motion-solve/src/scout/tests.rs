@@ -39,31 +39,17 @@ fn the_first_rung_is_never_past_the_edge_nor_above_half_the_run() {
 }
 
 #[test]
-fn scout_and_top_up_numbers_complete_the_scout_groups_first() {
+fn the_scout_takes_each_groups_first_trajectory() {
     let scout = scout_numbers();
     assert_eq!(scout.len(), SCOUT_GROUPS);
-    assert!(scout.iter().all(|n| n % GROUP as u64 == 0));
-    let all = top_up_numbers(0, SCOUT_GROUPS * (GROUP - 1) + 10);
-    assert_eq!(&all[..GROUP - 1], &(1..GROUP as u64).collect::<Vec<_>>()[..]);
-    let mut every: Vec<u64> = scout.iter().chain(&all).copied().collect();
-    every.sort_unstable();
-    let expected: Vec<u64> = (0..(SCOUT_GROUPS * GROUP + 10) as u64).collect();
-    assert_eq!(every, expected);
-    let mut split = top_up_numbers(0, 5);
-    split.extend(top_up_numbers(5, all.len() - 5));
-    assert_eq!(split, all);
+    assert!(scout.iter().enumerate().all(|(g, &n)| n == (g * GROUP) as u64));
 }
 
 #[test]
-fn work_per_us_runaway_and_loss_times() {
+fn work_per_us_over_the_time_run() {
     let runs = vec![
         (trajectory(0, 10.0), outcome(Fate::Held, vec![], 100.0, 0, 0.0)),
         (trajectory(8, 10.0), outcome(Fate::Lost { t: 5.0 }, vec![], 50.0, 0, 0.0)),
     ];
     assert_eq!(work_per_us(&runs), 150.0 / 15.0);
-    assert_eq!(loss_time(&runs[1].1), Some(5.0));
-    assert_eq!(loss_time(&runs[0].1), None);
-    assert!(!ran_away(&runs));
-    let away = vec![(trajectory(0, 10.0), outcome(Fate::Unresolved { t: 0.1 }, vec![], 1.0, 0, 0.0))];
-    assert!(ran_away(&away));
 }

@@ -1,12 +1,11 @@
-# The motion solver's measurement entry: one scene run to a stage, its stage log shown as it runs, a fixed summary
-# at the end -- under the timing lock, a time guard and a memory cap.
-#   powershell -File tools\motion_measure.ps1 [-Scene PGC3D | -Request <file>] [-Upto scout|tables|pilot|product|full]
+# The motion solver's measurement entry: one scene solved, its stage log shown as it runs, a fixed summary at the end
+# -- under the timing lock, a time guard and a memory cap.
+#   powershell -File tools\motion_measure.ps1 [-Scene PGC3D | -Request <file>] [-Seed <n>]
 #       [-Worktree <path>] [-TargetDir <path>] [-MaxSeconds 300] [-MaxGB 8] [-NoTrace] [-NoBuild] [-Record]
 #       [-Affinity <hex mask>]  (the run's cores, e.g. 3C03 for this machine's six performance cores; with
 #       RAYON_NUM_THREADS set to their number)
 # - Scene: a request in apps\atom-workbench\rust-solver\motion\refs\requests, <Scene>.json or <Scene>_1ms.json.
-# - Upto: the last stage. scout..product run on the model given outright (the chain's first, G: no selection);
-#   full runs the whole solve, the selection included (motion-solve measure::measure).
+# - Seed: the runs' seed (default the solve's own); another seed is another draw of the same request.
 # - The guard: over MaxSeconds (default 300) the run is killed, and the last stage-log lines and the stage it was
 #   in are printed; over MaxGB its allocations fail. Either way nothing is left running.
 # - The summary: counts first (trajectories, steps, jumps, nodes walked, counted work, decisions, the tightest
@@ -19,7 +18,7 @@
 param(
     [string]$Scene = 'PGC3D',
     [string]$Request,
-    [ValidateSet('scout', 'tables', 'pilot', 'product', 'full')][string]$Upto = 'product',
+    [string]$Seed,
     [string]$Worktree,
     [string]$TargetDir,
     [int]$MaxSeconds = 300,
@@ -76,22 +75,22 @@ New-Item -ItemType Directory -Force -Path $runDir | Out-Null
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $exe = Join-Path $runDir "zlcmeasure_$PID.exe"
 Copy-Item -LiteralPath $source -Destination $exe -Force
-$outFile = Join-Path $runDir "$Scene-$Upto-$stamp.out.txt"
-$logFile = Join-Path $runDir "$Scene-$Upto-$stamp.log.txt"
+$outFile = Join-Path $runDir "$Scene-$stamp.out.txt"
+$logFile = Join-Path $runDir "$Scene-$stamp.log.txt"
 if ($Commit) { $commit = $Commit } else {
     $commit = (& git -C $Worktree rev-parse --short=8 HEAD).Trim()
     if (& git -C $Worktree status --porcelain --untracked-files=no -- apps/atom-workbench/rust-solver ':!apps/atom-workbench/rust-solver/measure') { $commit += '+dirty' }
 }
-Write-Host "== measure: $Scene ($Request), up to $Upto, commit $commit, guard $MaxSeconds s / $MaxGB GB"
+Write-Host "== measure: $Scene ($Request), commit $commit, guard $MaxSeconds s / $MaxGB GB"
 Write-Host "   stage log: $logFile"
 
 $env:ZLC_REQUEST = $Request
-$env:ZLC_UPTO = $Upto
+if ($Seed) { $env:ZLC_SEED = $Seed } else { Remove-Item Env:ZLC_SEED -ErrorAction SilentlyContinue }
 $env:ZLC_TRACE = if ($NoTrace) { '0' } else { '1' }
 $base = (Get-CimInstance Win32_Processor | Select-Object -First 1).MaxClockSpeed
 $clock = @(); $others = @()
 $killed = $false
-Enter-ZlcTimingLock "measure $Scene $Upto"
+Enter-ZlcTimingLock "measure $Scene"
 try {
     Initialize-ZlcJob
     $info = New-Object System.Diagnostics.ProcessStartInfo
@@ -170,7 +169,7 @@ $summary += "time.others_cores $(& $median $others)"
 $summary += "time.script_wall_s $('{0:N1}' -f $wall)"
 $summary += "exit $code"
 Write-Host ''
-Write-Host "== summary: $Scene up to $Upto, commit $commit"
+Write-Host "== summary: $Scene, commit $commit"
 foreach ($l in $summary) { Write-Host "  $l" }
 if ($code -ne 0 -and -not $killed) {
     Write-Host '   the run failed; its output:'

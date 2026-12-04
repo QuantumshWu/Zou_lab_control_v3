@@ -133,12 +133,11 @@ fn result(request: &Request, initial: &[f64], solution: &Solution, groups: &[lat
 }
 
 /// A stage of the solve's pipeline (`motion_solve::Stage`, `18_solve.md` §6) in the contract's shape: `step` --
-/// "select", "model", "scout", "pilot", "product" -- and `stepUs` the rung τ the scout, the pilot or the product runs
+/// "model", "scout", "pilot", "product" -- and `stepUs` the rung τ the scout, the pilot or the product runs
 /// at. Read by `readStage` in src/solver-client.ts for the app's course of a running solve (src/solve-progress.ts)
 /// alone: no part of the result, kept nowhere.
 fn stage(stage: &Stage) -> Value {
     let (step, tau) = match *stage {
-        Stage::Select => ("select", None),
         Stage::Model => ("model", None),
         Stage::Scout { tau, .. } => ("scout", Some(tau)),
         Stage::Pilot { tau, .. } => ("pilot", Some(tau)),
