@@ -16,11 +16,11 @@
 //!   a shown row is E[held·ρ]): the reading = the mean at m = 4; its own error = `CONFIDENCE` × its standard error
 //!   + |mean at m = 6 − mean at m = 4| (the series' next order); A = |reading| + its own error.
 //! - **Group by group** (`GROUP` trajectories) by the least total work (`Reading::more`): the first group after the
-//!   pilot's first level (its starts give the early signal, its A the pilot's prices); another only where the
-//!   product's trajectories it saves -- its standard errors carried as N^{−1/2} -- cost more than a group's reading,
-//!   priced on the latest ledger the pilot has: its first level's, then, after it stands, the stood level's. A ledger
-//!   with no count either way (no room at that level: tilt0's first level, its loss's step error 4.4 targets) cannot
-//!   price a group, and the reading waits for the next (FINAL §2.7, corrected in the implementation).
+//!   pilot's first level (its starts give the early signal, its A the pilot's prices); another only where reading on
+//!   to some later count -- its standard errors carried as N^{−1/2} -- saves the product more trajectories than those
+//!   groups' reading costs, priced on the latest ledger the pilot has: its first level's, then, after it stands, the
+//!   stood level's. A ledger with no count at any reading (no room at that level: tilt0's first level, its loss's step
+//!   error 4.4 targets) cannot price a group, and the reading waits for the next (FINAL §2.7).
 //! - **The booking**: min(A, ε/√2) in the account (FINAL §2.6: the step error and the statistics keep the room
 //!   √(ε² − ε²/2)); the true A is reported, each row beyond the cap flagged `MODEL_CAPPED`.
 //! - **The early signal** (CHECK8 §7.4): on the first group's starts, where the next order's change of the frozen
@@ -487,10 +487,14 @@ impl Reading {
         w
     }
 
-    /// Groups read while the next is worth its work (module documentation): the product's trajectories it saves --
-    /// `price` the count on an account (none: no room or beyond the cap, counted at `MOST_TRAJECTORIES`), the standard
-    /// errors carried a group on -- times `per_trajectory` beyond the last group's work. Where `price` has no count
-    /// either way, this ledger cannot tell: the reading stops for now. Before the price, groups are read while one not
+    /// Groups read while reading on is the least total work (module documentation): per m groups more (m = 0 through
+    /// those left), the work is the product's count -- `price` on the account with the standard errors carried m groups
+    /// on as N^{−1/2}, A(n) = |reading| + `CONFIDENCE`·se·√(n_now/n) + the next order's change booked at min(A(n), ε/√2);
+    /// none (no room, or no stop by `MOST_TRAJECTORIES`) counted at `MOST_TRAJECTORIES` -- times `per_trajectory`,
+    /// plus m times the last group's work. One more group is read while some m > 0 costs less than stopping; one
+    /// formula whether A is above the cap or below it: where |reading| + the next order's change is past the cap,
+    /// reading on books nothing less and the reading stops (the excess reported); where only the statistics put it past,
+    /// reading on brings it under and the reading goes on. Before the price, groups are read while one not
     /// yet read counts at an output whose A is still unread (fewer than two readings count there, `summarize`): an
     /// unread A leaves its rows unread (never booked as zero), which no count prices. With the lost counted as zeros
     /// that is an output whose readings failed. `beat` called after each group. Work: the groups'.
@@ -500,19 +504,22 @@ impl Reading {
             work += self.group(g_model);
             beat();
         }
-        while self.f_model.is_some() && self.groups * GROUP < self.paths.len() && self.read.len() >= 2 {
-            let (now, next) = (price(&account_of(&summarize(&self.read, &self.times, 0))), price(&account_of(&summarize(&self.read, &self.times, GROUP))));
-            if now.is_none() && next.is_none() {
-                break;
-            }
-            let count = |c: Option<usize>| c.map_or(MOST_TRAJECTORIES as f64, |c| c as f64);
-            if !((count(now) - count(next)) * per_trajectory > self.last.0) {
-                break;
-            }
+        while self.f_model.is_some() && self.groups * GROUP < self.paths.len() && self.read.len() >= 2 && self.reads_on(price, per_trajectory) {
             work += self.group(g_model);
             beat();
         }
         work
+    }
+
+    /// Whether some m > 0 groups more cost less in all than stopping now (`more`).
+    fn reads_on(&self, price: &dyn Fn(&ModelAccount) -> Option<usize>, per_trajectory: f64) -> bool {
+        let left = self.paths.len().saturating_sub(self.groups * GROUP);
+        let total = |m: usize| {
+            let count = price(&account_of(&summarize(&self.read, &self.times, (m * GROUP).min(left))));
+            count.map_or(MOST_TRAJECTORIES as f64, |c| c as f64) * per_trajectory + m as f64 * self.last.0
+        };
+        let stop = total(0);
+        (1..=left.div_ceil(GROUP)).any(|m| total(m) < stop)
     }
 
     /// Whether a group not yet read counts at an output where fewer than two readings count so far (its A unread; one

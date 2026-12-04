@@ -169,3 +169,34 @@ fn a_group_counting_where_the_error_is_unread_is_read() {
     let both = vec![readings(vec![(1.0, 0.0, 0.0), (2.0, 0.0, 0.0)], None), readings(vec![(1.0, 0.0, 0.0)], Some(1.5))];
     assert!(!reading(both, paths(&[0.0, 1.0, 2.0], None)).fills_unread(), "every A read");
 }
+
+/// The reading goes on by one formula above the cap and below it (`Reading::reads_on`): per m groups more, the price
+/// on A(n) with its standard error carried to n, plus the groups' work, against stopping now. One group of eight
+/// readings, ±x about `mean`, no next-order change: A(n) = |mean| + 2·x·√(8/7/n). Priced here at 100 trajectories where
+/// no A is past the cap, 1000 where one is.
+#[test]
+fn the_reading_goes_on_where_reading_on_brings_the_error_under_the_cap() {
+    let cap = POPULATION_TARGET / std::f64::consts::SQRT_2;
+    let zero = Vec3::default();
+    let reading = |mean: f64, x: f64, left: usize, group_work: f64| Reading {
+        f_model: None,
+        hbar_over_mass: 1.0,
+        paths: (0..((1 + left) * GROUP) as u64).map(|k| Path { number: k, points: vec![(0.0, zero, zero)], lost: None }).collect(),
+        times: vec![0.0, 1.0],
+        read: (0..GROUP).map(|k| { let r = mean + if k % 2 == 0 { x } else { -x }; readings(vec![(1.0, r, r)], None) }).collect(),
+        groups: 1,
+        failed: 0,
+        first_failure: None,
+        flags: Vec::new(),
+        last: Work(group_work),
+        points: 0,
+        build_s: 0.0,
+    };
+    let price = |account: &ModelAccount| Some(if account.flags.is_empty() { 100 } else { 1000 });
+    // x = cap·√7: A now 2·cap, under the cap from four groups more on (A = 2·cap/√5); one group more alone saves nothing.
+    let x = cap * 7.0f64.sqrt();
+    assert!(reading(0.0, x, 4, 10.0).reads_on(&price, 1.0), "the excess is the statistics': reading on brings it under");
+    assert!(!reading(0.0, x, 2, 10.0).reads_on(&price, 1.0), "two groups left cannot bring it under: stop, the excess reported");
+    assert!(!reading(0.0, x, 4, 1000.0).reads_on(&price, 1.0), "four groups cost more than they save");
+    assert!(!reading(1.1 * cap, 1e-6, 4, 10.0).reads_on(&price, 1.0), "the reading itself past the cap: reading on books nothing less");
+}
