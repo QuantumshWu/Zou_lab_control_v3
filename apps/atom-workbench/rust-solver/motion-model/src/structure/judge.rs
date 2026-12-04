@@ -27,7 +27,7 @@ impl Structure {
     /// judgements and the connected components, counted.
     pub fn of(tweezer: &Tweezer, frame: &Floquet, p: &Retained) -> Result<(Structure, Work), String> {
         if !(0..GROUND).all(|g| p.states.binary_search(&g).is_ok()) || p.states.windows(2).any(|w| w[0] >= w[1]) {
-            return Err("a model's P holds every ground state, ascending".into());
+            return Err("模型的态集 P 须含全部基态并按升序排列".into());
         }
         let (mut draft, mut work) = Draft::of(tweezer, frame, p)?;
         let (zeros, w) = judge_zeros(&mut draft)?;

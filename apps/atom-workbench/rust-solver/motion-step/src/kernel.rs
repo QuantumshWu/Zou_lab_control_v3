@@ -405,7 +405,7 @@ impl Kernel {
                 if let Err(err) = motion_core::eig_in(&self.block, motion_core::EigOptions { kappa: false, centre: true }, &mut self.eig_scratch, e) {
                     // the step's failure, reported (`kernel_failed`); the identity, values 0 about centre 0, in its
                     // place for the rest of this step, whose numbers no one reads
-                    kernel_failed(format!("the kernel's block decomposition (block {block:?}): {err:?}"));
+                    kernel_failed(format!("内核的分块本征分解失败（块 {block:?}）：{err:?}"));
                     e.values.clear();
                     e.values.resize(m, C64::ZERO);
                     e.centre = 0.0;

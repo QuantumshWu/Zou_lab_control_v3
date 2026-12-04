@@ -151,7 +151,7 @@ impl Atom {
                     }
                     let w = photon_weight(transition_frequencies[(g, e)]);
                     if w == 0.0 {
-                        return Err(format!("The emission {} ← {} has a photon frequency that is not positive", request.states[g], request.states[e]));
+                        return Err(format!("发射 {} ← {} 的光子频率不为正", request.states[g], request.states[e]));
                     }
                     reduced_emission[a][(g, e)] = z * (1.0 / w);
                     work += Work(DIVISION + ELEMENTARY + 2.0);
@@ -278,7 +278,7 @@ pub(crate) fn largest_singular(a: &Mat) -> Result<(f64, Work), String> {
         return Ok((0.0, Work(0.0)));
     }
     let (gram, w) = Mat::adjoint_mul(a, a);
-    let (eigen, w2) = eigh(&gram).map_err(|e| format!("A Hermitian decomposition did not converge ({e:?})"))?;
+    let (eigen, w2) = eigh(&gram).map_err(|e| format!("厄米分解没有收敛（{e:?}）"))?;
     Ok((eigen.values.last().copied().unwrap_or(0.0).max(0.0).sqrt(), w + w2 + Work(DIVISION)))
 }
 

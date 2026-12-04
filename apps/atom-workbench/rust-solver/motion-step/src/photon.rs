@@ -199,7 +199,7 @@ pub(crate) fn emit(channels: &[ChannelAt], classes: &[Class], lab: &[[C64; 3]; 3
     }
     let total: f64 = options.iter().map(|o| o.3).sum();
     if !(total > 0.0 && total.is_finite()) {
-        return Err("a jump with no photon to emit".into());
+        return Err("一次跳变没有可发射的光子".into());
     }
     let mut pick = stream.uniform() * total;
     let mut chosen = options.len() - 1;

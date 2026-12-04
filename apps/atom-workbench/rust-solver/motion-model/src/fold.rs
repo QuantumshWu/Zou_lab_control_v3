@@ -241,7 +241,7 @@ impl Tweezer {
     pub fn powers(&self, delta_max: f64) -> Result<usize, String> {
         let r = self.unit.radius;
         if !(delta_max * r < 1.0) {
-            return Err(format!("the tweezer's Doppler series does not converge: δ_max·r_tw = {}", delta_max * r));
+            return Err(format!("光镊的多普勒级数不收敛：δ_max·r_tw = {}", delta_max * r));
         }
         let (t, l) = self.sizes();
         for j in 1..t.len() {
@@ -250,7 +250,7 @@ impl Tweezer {
                 return Ok(j);
             }
         }
-        Err(format!("the tweezer's Doppler series needs more than {} powers at δ_max = {delta_max} rad/µs", t.len()))
+        Err(format!("光镊的多普勒级数在 δ_max = {delta_max} rad/µs 处需要超过 {} 阶", t.len()))
     }
     /// The point's terms j_pt = min(J_tw, the least j with |δ|^j·size_j < u·size_0) and the truncation [Δ_T, Δ_Λ]
     /// after them (spec §5.2, N8; the table node reads the same): absolute, the bound on the pair's remainder per unit
@@ -310,14 +310,14 @@ impl Rs {
     pub fn of(tweezer: Arc<Tweezer>, structure: &Structure, p: &Retained) -> Result<(Rs, Work), String> {
         let draft = structure.draft();
         if draft.plan.kept != p.states {
-            return Err("the structure is not this P's".into());
+            return Err("结构不属于这个态集 P".into());
         }
         let plan = draft.plan.clone();
         let node_beats: Vec<f64> = structure.beats.iter().map(|b| b.value).collect();
         let mut node_slot = vec![None; plan.slots.keys.len()];
         let mut registry_of = Vec::with_capacity(structure.beats.len());
         for (k, beat) in structure.beats.iter().enumerate() {
-            let id = plan.slots.find(&beat.coordinates).ok_or("a structure beat the plan does not hold")?;
+            let id = plan.slots.find(&beat.coordinates).ok_or("结构里有一个拍不在折叠计划中")?;
             node_slot[id] = Some(k);
             registry_of.push(id);
         }
@@ -452,7 +452,7 @@ impl Rs {
             }
             inner.push((hats, (0..STATES).map(|x| d[(x, x)].re).collect()));
         }
-        let inner: [(Vec<Mat>, Vec<f64>); 3] = inner.try_into().map_err(|_| "three axes")?;
+        let inner: [(Vec<Mat>, Vec<f64>); 3] = inner.try_into().map_err(|_| "需要三个轴")?;
         // Values, slopes and the inner terms in one pass over the columns.
         let (exact, w) = self.plan.fixed_general(&self.legs, &spectra, s, Some(&shift), Some(&inner), count, Some(&offsets));
         work += w;

@@ -242,7 +242,7 @@ fn principal(h: &Mat3) -> Result<(Mat3, Vec3), String> {
             m[(i, j)] = C64::real(h[i][j]);
         }
     }
-    let (e, _) = eigh(&m).map_err(|e| format!("3 × 3 eigen-decomposition did not converge ({} iterations)", e.iterations))?;
+    let (e, _) = eigh(&m).map_err(|e| format!("3 × 3 本征分解没有收敛（{} 次迭代）", e.iterations))?;
     let mut axes = [[0.0; 3]; 3];
     for k in 0..3 {
         for i in 0..3 {
@@ -255,7 +255,7 @@ fn principal(h: &Mat3) -> Result<(Mat3, Vec3), String> {
 /// The tweezer's frame and sizes for the envelope (`motion_stats::EnvelopeBeam`): rows two unit vectors across the
 /// beam, then its direction; focus at the origin; z_R = k·w₀²/2.
 fn envelope_beam(beam: &motion_atom::Beam) -> Result<EnvelopeBeam, String> {
-    let waist = beam.waist.ok_or_else(|| "The tweezer needs a waist".to_string())?;
+    let waist = beam.waist.ok_or_else(|| "光镊需要束腰".to_string())?;
     let n = unit(beam.direction);
     let least = (0..3).min_by(|&a, &b| n[a].abs().total_cmp(&n[b].abs())).unwrap();
     let mut axis = [0.0; 3];

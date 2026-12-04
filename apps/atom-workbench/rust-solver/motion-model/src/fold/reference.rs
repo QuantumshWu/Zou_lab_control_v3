@@ -109,8 +109,8 @@ impl Unit {
     pub(crate) fn of(scene: &Scene, atom: &Atom) -> Result<(Unit, Work), String> {
         let mut work = Work::default();
         let tw = scene.light().trap_beam;
-        let co = scene.couplings().iter().find(|c| c.beam == tw && !c.counter).ok_or("the scene has no tweezer coupling")?;
-        let counter = scene.couplings().iter().find(|c| c.beam == tw && c.counter).ok_or("the scene has no tweezer counter coupling")?;
+        let co = scene.couplings().iter().find(|c| c.beam == tw && !c.counter).ok_or("场景里没有光镊耦合")?;
+        let counter = scene.couplings().iter().find(|c| c.beam == tw && c.counter).ok_or("场景里没有光镊的反旋耦合")?;
         let emission = judged_emission(&atom.emission);
         let (decay, w) = decay_of(&emission);
         work += w;
@@ -121,7 +121,7 @@ impl Unit {
             let e = if i == j { C64::real(energy[i]) } else { C64::ZERO };
             e - C64::new(0.0, 0.5) * decay[(i, j)]
         });
-        let (spectrum, w) = Spectrum::of(&g0).map_err(|e| format!("the tweezer fold's spectrum did not converge ({e:?})"))?;
+        let (spectrum, w) = Spectrum::of(&g0).map_err(|e| format!("光镊折叠的谱没有收敛（{e:?}）"))?;
         work += w;
         let f_co = scene.frequency(&co.frequency);
         let f_counter = scene.frequency(&counter.frequency);

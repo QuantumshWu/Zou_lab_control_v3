@@ -438,7 +438,7 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
             }
             let g = from_fn(d, d, |i, j| blk.b[i * d + j] + blk.s[i * d + j] * point.s + dg[i * d + j].0);
             stage(7, &mut clock, work, &mut last);
-            let (sp, w) = Spectrum::of_no_kappa(&g).map_err(|e| format!("a folded block's spectrum did not converge ({e:?})"))?;
+            let (sp, w) = Spectrum::of_no_kappa(&g).map_err(|e| format!("折叠块的谱没有收敛（{e:?}）"))?;
             work += w;
             stage(6, &mut clock, work, &mut last);
             lam = sp.eig.values;

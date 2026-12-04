@@ -448,7 +448,7 @@ impl Plan {
                 let extra = delta.map_or(C64::ZERO, |d| d[(blk.states[i], blk.states[j])]);
                 a.b[(i, j)] + a.s[(i, j)] * s + extra
             });
-            let (sp, w) = Spectrum::of(&g).map_err(|e| format!("a folded block's spectrum did not converge ({e:?})"))?;
+            let (sp, w) = Spectrum::of(&g).map_err(|e| format!("折叠块的谱没有收敛（{e:?}）"))?;
             work += w;
             let (ws, w1) = Mat::mul(&sp.eig.left, &a.s);
             let (hat, w2) = Mat::mul(&ws, &sp.eig.right);

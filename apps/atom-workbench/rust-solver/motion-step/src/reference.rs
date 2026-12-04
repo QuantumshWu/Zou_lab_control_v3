@@ -151,7 +151,7 @@ impl Reference {
             let ((rh, kh), sizes) = reference.reach(r, kappa, half, hm, &[0.0; 3]);
             let moved = apart(&rh, &p);
             if !moved.is_finite() || !kh.iter().all(|k| k.is_finite()) {
-                return Err(("the reference's reach is not a number".into(), Work(work)));
+                return Err(("参考态的范围不是数".into(), Work(work)));
             }
             if last.is_finite() {
                 contraction = contraction.max(moved / last);
@@ -162,11 +162,11 @@ impl Reference {
                 return Ok((reference, (rh, kh), Work(work)));
             }
             if moved >= last {
-                return Err(("the reference's fixed point is no contraction at this step".into(), Work(work)));
+                return Err(("参考态的不动点迭代在这个步长上不收缩".into(), Work(work)));
             }
             (last, before, p) = (moved, kh, rh);
         }
-        Err(("the reference's fixed point did not converge".into(), Work(work)))
+        Err(("参考态的不动点迭代没有收敛".into(), Work(work)))
     }
 
     /// The exact flow on V_ref for a time t (either sign): (r, κ) ↦ (r(t), κ(t)) by the Stumpff functions. Guarantee:

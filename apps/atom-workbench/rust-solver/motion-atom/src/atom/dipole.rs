@@ -28,7 +28,7 @@ pub(crate) fn rows_of(field: &[C64; 3]) -> [[C64; 3]; 2] {
 
 /// The decomposition's failure as the request's refusal (a model defect).
 fn diverged(what: &str) -> String {
-    format!("The {what} decomposition did not converge (a defect of the model)")
+    format!("{what}分解没有收敛（模型的缺陷）")
 }
 
 /// D fitted to the beams `beams` (indices into the request's), entry by entry, by least squares on the beams' fields:
@@ -51,7 +51,7 @@ pub(crate) fn fit(request: &Request, beams: &[usize]) -> Result<(Fit, Work), Str
     }
     let rows = design.len();
     let gram = from_fn(3, 3, |p, q| design.iter().fold(C64::ZERO, |s, (a, ..)| s + a[p].conj() * a[q]));
-    let (eigen, mut work) = eigh(&gram).map_err(|_| diverged("dipole fit's"))?;
+    let (eigen, mut work) = eigh(&gram).map_err(|_| diverged("偶极拟合的"))?;
     work += Work(9.0 * rows as f64 * COMPLEX);
     let directions: Vec<([C64; 3], Vec<C64>, f64)> = (0..3)
         .map(|k| {
@@ -154,7 +154,7 @@ pub(crate) fn frame(fit: &Fit, reduced: &[Mat; 3]) -> Result<(Frame, Work), Stri
     let gram = from_fn(3, 3, |a, b| inner(&raised[a], &raised[b]));
     let rhs = from_fn(3, fit.spanned.len(), |a, k| inner(&raised[a], &fit.spanned[k].1));
     work += Work((9 + 3 * fit.spanned.len()) as f64 * elements.len() as f64 * COMPLEX);
-    let (lu, w) = Lu::factor(&gram).map_err(|_| "The emission spans fewer than three directions".to_string())?;
+    let (lu, w) = Lu::factor(&gram).map_err(|_| "发射张成的方向少于三个".to_string())?;
     let (beta, w2) = lu.solve(&rhs);
     work += w + w2;
     let e = spherical();
@@ -162,7 +162,7 @@ pub(crate) fn frame(fit: &Fit, reduced: &[Mat; 3]) -> Result<(Frame, Work), Stri
     let beta_of = |k: usize| -> [C64; 3] { std::array::from_fn(|a| beta[(a, k)]) };
     // The frame directions the b_k span: the real span of their real and imaginary parts.
     let span = from_fn(3, 3, |i, j| C64::real(b.iter().map(|x| x[i].re * x[j].re + x[i].im * x[j].im).sum()));
-    let (spanned, w) = eigh(&span).map_err(|_| diverged("frame's"))?;
+    let (spanned, w) = eigh(&span).map_err(|_| diverged("坐标架的"))?;
     work += w;
     let top = spanned.values[2];
     let rank = spanned.values.iter().filter(|&&l| l > rounding(9) * top).count();
@@ -171,7 +171,7 @@ pub(crate) fn frame(fit: &Fit, reduced: &[Mat; 3]) -> Result<(Frame, Work), Stri
     let raw: [[f64; 3]; 3] = std::array::from_fn(|i| std::array::from_fn(|j| (0..b.len()).map(|k| (beta_of(k)[i] * b[k][j].conj()).re).sum()));
     let m: [[f64; 3]; 3] = std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|c| raw[i][c] * projector[c][j]).sum()));
     let mtm = from_fn(3, 3, |i, j| C64::real((0..3).map(|c| m[c][i] * m[c][j]).sum()));
-    let (polar, w) = eigh(&mtm).map_err(|_| diverged("frame's"))?;
+    let (polar, w) = eigh(&mtm).map_err(|_| diverged("坐标架的"))?;
     work += w;
     // The frame directions v (descending) and their images u = M v/σ on the lab axes.
     let v: Vec<[f64; 3]> = (0..3).rev().map(|k| std::array::from_fn(|i| polar.vectors[(i, k)].re)).collect();
@@ -192,7 +192,7 @@ pub(crate) fn frame(fit: &Fit, reduced: &[Mat; 3]) -> Result<(Frame, Work), Stri
                 std::array::from_fn(|i| std::array::from_fn(|j| 2.0 * across[i] * across[j] - (i == j) as i32 as f64))
             }
         }
-        _ => return Err("No beam spans a direction of the dipole".into()),
+        _ => return Err("没有光束张成偶极的某个方向".into()),
     };
     // κ: the least-squares scale of Q b_k = κ β_k.
     let along: f64 = (0..3).map(|i| (0..3).map(|j| rotation[i][j] * raw[i][j]).sum::<f64>()).sum();

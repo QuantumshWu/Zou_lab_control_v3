@@ -7,7 +7,7 @@ use motion_core::{eigh, Mat, Work, C64};
 
 /// A matrix's decomposition, as the construction's refusal where it does not converge (a defect of the model).
 fn decompose(m: &Mat) -> Result<(motion_core::Eigh, Work), String> {
-    eigh(m).map_err(|_| "The symmetry basis' decomposition did not converge (a defect of the model)".to_string())
+    eigh(m).map_err(|_| "对称基的分解没有收敛（模型的缺陷）".to_string())
 }
 
 /// The product A·B (`Mat::mul`).
@@ -86,7 +86,7 @@ pub(crate) fn symmetric(states: &[Level], energies: &[f64], d: &[Mat; 3]) -> Res
         let aa = product(&a, &a.adjoint(), &mut work);
         let (inverse, rank) = pseudo_inverse(&aa, rounding(3 * ng), &mut work)?;
         if rank < line.len() {
-            return Err("The dipole does not reach every excited state: no symmetry basis (a defect of the model)".into());
+            return Err("偶极没有连到每个激发态：没有对称基（模型的缺陷）".into());
         }
         let plus = product(&a.adjoint(), &inverse, &mut work);
         let projector = product(&plus, &a, &mut work);

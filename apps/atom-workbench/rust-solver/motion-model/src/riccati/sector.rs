@@ -104,7 +104,7 @@ fn spectrum_with(node: &Node, g: &Mat, eig: &BlockEig) -> Result<(Spectrum, Work
     for (c, ch) in views.iter().enumerate() {
         for p in &ch.parts {
             if let Some((i, _)) = p.nonzero(None).find(|&(i, _)| i >= GROUND.min(n)) {
-                return Err(format!("channel {c} lands on state {i}, not a ground state"));
+                return Err(format!("通道 {c} 落在态 {i} 上，不是基态"));
             }
             maps.push(p.nonzero(None).collect());
             for i in 0..3 {
@@ -123,7 +123,7 @@ fn spectrum_of(g: &Mat, eig: &BlockEig, maps: &[Vec<(usize, usize)>]) -> Result<
     // The dressed states, block after block, and V, W on the node's states.
     let total: usize = eig.eig.blocks.iter().map(|b| b.len()).sum();
     if total != n {
-        return Err(format!("the blocks number {total} dressed states, the node {n}"));
+        return Err(format!("分块共 {total} 个缀饰态，节点有 {n} 个"));
     }
     let nb = eig.eig.blocks.len();
     let mut v = Mat::zeros(n, n);
@@ -138,7 +138,7 @@ fn spectrum_of(g: &Mat, eig: &BlockEig, maps: &[Vec<(usize, usize)>]) -> Result<
         base.push(at);
         for (li, &i) in block.iter().enumerate() {
             if i >= n {
-                return Err(format!("block {k} holds state {i} of a node of {n}"));
+                return Err(format!("块 {k} 含态 {i}，而节点只有 {n} 个态"));
             }
             block_of[i] = k;
             for la in 0..block.len() {

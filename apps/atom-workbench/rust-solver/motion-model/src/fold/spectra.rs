@@ -198,14 +198,14 @@ pub(super) fn sample(plan: &FoldPlan, x: usize, clusters: &[TableCluster], s: f6
             }
         }
     }
-    let (sp, w) = Spectrum::of_no_kappa(&e).map_err(|e| format!("s = {s}: no spectrum ({e:?})"))?;
+    let (sp, w) = Spectrum::of_no_kappa(&e).map_err(|e| format!("s = {s}：求不出谱（{e:?}）"))?;
     work += w;
     let (v, vi) = (&sp.eig.right, &sp.eig.left);
     // Each eigenpair to the cluster its projector's diagonal weighs most.
     let weight = |k: usize, c: &TableCluster| -> f64 { c.states.iter().map(|&i| (v[(i, k)] * vi[(k, i)]).re).sum() };
     let of: Vec<usize> = (0..d).map(|k| (0..clusters.len()).max_by(|&a, &b| weight(k, &clusters[a]).total_cmp(&weight(k, &clusters[b]))).unwrap()).collect();
     if clusters.iter().enumerate().any(|(c, cl)| of.iter().filter(|&&o| o == c).count() != cl.states.len()) {
-        return Err(format!("s = {s}: the eigenpairs do not match the clusters' states (a level crosses another)"));
+        return Err(format!("s = {s}：本征对与能级簇的态对不上（有能级相交）"));
     }
     let mut w_mat = zeros(d, d);
     let mut wt = zeros(d, d);
@@ -412,7 +412,7 @@ fn piece(plan: &FoldPlan, x: usize, clusters: &[TableCluster], sums: &[usize], c
             break (coefficients, points, cuts.into_iter().max().unwrap_or(1));
         }
         if n >= MAX_DEGREE {
-            return Err(format!("no plateau in the Chebyshev coefficients by degree {MAX_DEGREE}"));
+            return Err(format!("切比雪夫系数到 {MAX_DEGREE} 阶仍没有平台"));
         }
         n *= 2;
     };
@@ -587,7 +587,7 @@ impl BlockTable {
         let d = blk.states.len();
         let sums: Vec<usize> = (0..plan.amplitudes.len()).filter(|&z| plan.amplitudes[z].block as usize == x).collect();
         if sums.is_empty() {
-            return Err("no amplitude sum folds through it".into());
+            return Err("没有振幅和经过它折叠".into());
         }
         // The clusters: the atom's hyperfine levels (manifold, F) of the block's states.
         let mut keys: Vec<(String, u8)> = Vec::new();
@@ -690,7 +690,7 @@ impl BlockTable {
                 scratch.block.cols = k;
                 scratch.block.data.clear();
                 scratch.block.data.extend(part.iter().flat_map(|&i| part.iter().map(move |&j| (i, j))).map(|(i, j)| b[(i, j)]));
-                let w = motion_core::eig_in(&scratch.block, motion_core::EigOptions { kappa: false, centre: false }, &mut scratch.eig, &mut scratch.out).map_err(|e| format!("a cluster block's spectrum ({e:?})"))?;
+                let w = motion_core::eig_in(&scratch.block, motion_core::EigOptions { kappa: false, centre: false }, &mut scratch.eig, &mut scratch.out).map_err(|e| format!("能级簇块的谱求不出（{e:?}）"))?;
                 work += w;
                 for (kk, &sk) in part.iter().enumerate() {
                     values[cl.at + sk] = scratch.out.values[kk] + C64::real(cl.centre);

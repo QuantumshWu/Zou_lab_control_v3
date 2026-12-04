@@ -235,5 +235,5 @@ fn an_emission_at_no_photon_frequency_is_refused() {
     let mut r = scene("tweezer");
     r.frame_frequencies_mhz = vec![0.0; STATES];
     let e = Atom::of(&r).unwrap_err();
-    assert!(e.contains("photon frequency"), "{e}");
+    assert!(e.contains("光子频率不为正"), "{e}");
 }

@@ -415,7 +415,7 @@ impl Step {
         loop {
             pieces += 1;
             if pieces > MOST_PIECES {
-                return Err(refuse("the kernel's step does not end".into()));
+                return Err(refuse("内核的这一步走不到头（超过一万段）".into()));
             }
             let len = tau - s_a;
             let u0 = s_a / tau - 0.5;
@@ -552,7 +552,7 @@ impl Step {
                 kick_sum[a] += k_part[a];
             }
             if !x_end.iter().all(|c| c.re.is_finite() && c.im.is_finite()) {
-                return Err(refuse("the propagated state is not a number".into()));
+                return Err(refuse("传播后的内态不是数".into()));
             }
             let Some(sj) = jump else {
                 law_a += law_part;
@@ -687,7 +687,7 @@ impl Step {
         let psi = to_psi(&x_a, 0.5);
         let norm: f64 = psi.iter().map(|c| c.norm_sqr()).sum();
         if !(norm > 0.0 && norm.is_finite()) || !r1.iter().chain(&k1).all(|x| x.is_finite()) {
-            return Err(refuse("the step's end is not a number".into()));
+            return Err(refuse("这一步的末态不是数".into()));
         }
         let sc = 1.0 / norm.sqrt();
         let path = Path { reference, t0, tau, r0: state.r, kappa0: state.kappa, drive: change.map(|c| c / tau), factor: lambda, increment: dw, moment: dz, hbar_over_mass: hm };

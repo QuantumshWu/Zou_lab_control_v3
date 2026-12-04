@@ -159,7 +159,7 @@ impl<'a> Samples<'a> {
             }
             let d = blk.states.len();
             let g = Mat { rows: d, cols: d, data: blk.b.iter().zip(&blk.s).map(|(b, sv)| *b + *sv * s).collect() };
-            let (e, w) = eig(&g).map_err(|e| format!("tables: a folded block's spectrum did not converge ({e:?})"))?;
+            let (e, w) = eig(&g).map_err(|e| format!("节点表：折叠块的谱没有收敛（{e:?}）"))?;
             work += w;
             let (ws, w1) = Mat::mul(&e.left, &mat(d, d, &blk.s));
             let (hat, w2) = Mat::mul(&ws, &e.right);
@@ -277,7 +277,7 @@ pub(crate) fn block_drifts(plan: &FoldPlan) -> Result<(Vec<f64>, Work), String> 
     let mut out = Vec::with_capacity(plan.blocks.len());
     for b in &plan.blocks {
         let d = b.states.len();
-        let (n, w) = mat(d, d, &b.s).norm2().map_err(|e| format!("tables: ‖S‖₂ did not converge ({e:?})"))?;
+        let (n, w) = mat(d, d, &b.s).norm2().map_err(|e| format!("节点表：‖S‖₂ 没有收敛（{e:?}）"))?;
         work += w;
         out.push(n);
     }

@@ -312,7 +312,7 @@ impl Point {
     /// The point's coefficients (`Tabled::point`). Work: every beam's amplitude, every other form's field, counted.
     pub(crate) fn of(scene: &Scene, legs: &Legs, r: &Vec3, kappa: &Vec3, t: f64) -> Result<(Point, Work), String> {
         if !(r.iter().chain(kappa.iter()).all(|x| x.is_finite()) && t.is_finite()) {
-            return Err("a node at a point that is not finite".into());
+            return Err("节点所在的点不是有限数".into());
         }
         let mut work = Work::default();
         let beams = scene.light().field.beams();
