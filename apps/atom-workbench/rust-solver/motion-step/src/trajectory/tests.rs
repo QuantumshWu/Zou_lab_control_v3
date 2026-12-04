@@ -71,6 +71,36 @@ fn the_readings_change_no_trajectory() {
     }
 }
 
+/// Places are bystanders (`Trajectory::run_placed`; taken from `9e6c0ca7e`): the run with places is `run`'s bit for
+/// bit, and a place at a reading's time is that reading's (r, κ); every place asked up to the end is taken, in order.
+#[test]
+fn the_places_change_no_trajectory_and_are_the_readings_positions() {
+    let request = native("PGC3D_1ms.json");
+    let atom = Arc::new(Atom::of(&request).unwrap().0);
+    let scene = Arc::new(Scene::of(&request, &atom).unwrap().0);
+    let tweezer = Arc::new(Tweezer::of(scene.clone(), atom.clone()).unwrap().0);
+    let (model, _) = Model::build(scene, atom, tweezer, Retained { states: (0..GROUND).collect() }, 30.0, &|_, _| 0.0).unwrap();
+    let tau = 0.4741346189956611;
+    let end = 40.0 * tau;
+    let trajectory = Trajectory { start: Start { trajectory: 3, state: 4, r: [0.05, 0.0, 0.0], kappa: [1.0, -1.0, 0.5] }, seed: 1, lattice: 2.0 * tau, end };
+    let stops = [5.0, 10.0, end];
+    let mut places: Vec<f64> = (1..).map(|m| m as f64 * 0.3).take_while(|&t| t < end).chain(stops).collect();
+    places.sort_by(f64::total_cmp);
+    places.dedup();
+    let plain = trajectory.run(&model, tau, &stops, &Reads::default());
+    let mut placed = trajectory.run_placed(&model, tau, &stops, &Reads::default(), &places);
+    let at = std::mem::take(&mut placed.places);
+    placed.place_work = plain.place_work;
+    assert!(plain.jumps > 0, "jumps to place through");
+    assert_eq!(plain, placed, "the places change nothing");
+    assert_eq!(plain.fate, Fate::Held);
+    assert_eq!(at.iter().map(|p| p.0).collect::<Vec<_>>(), places, "every place taken, in order");
+    for r in &plain.readings {
+        let p = at.iter().find(|p| p.0 == r.t).expect("a place at each reading");
+        assert_eq!((p.1, p.2), (r.r, r.kappa), "the place at {} is the reading's", r.t);
+    }
+}
+
 /// A native request of the old engine's reference folder (`motion-solve/refs/requests`), read as the old stepcost reads it.
 fn native(file: &str) -> motion_atom::Request {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../motion-solve/refs/requests").join(file);

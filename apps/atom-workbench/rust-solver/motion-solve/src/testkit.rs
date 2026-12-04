@@ -11,7 +11,7 @@ pub(crate) fn trajectory(number: u64, end: f64) -> Trajectory {
 
 /// An outcome of a fate with its readings, work and photons.
 pub(crate) fn outcome(fate: Fate, readings: Vec<Reading>, work: f64, jumps: u64, photon_k2: f64) -> Outcome {
-    Outcome { readings, deviation: (0.0, 0.0), work: Work(work), fate, steps: 0, refused: 0, jumps, photon_k2, walked: motion_model::Walked::default() }
+    Outcome { readings, deviation: (0.0, 0.0), work: Work(work), fate, steps: 0, refused: 0, jumps, photon_k2, walked: motion_model::Walked::default(), places: Vec::new(), place_work: Work::default() }
 }
 
 /// A reading at t with the given rows and κ, no windows.
