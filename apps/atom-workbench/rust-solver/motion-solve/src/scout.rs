@@ -144,12 +144,12 @@ pub(crate) fn scout(runner: &Runner, model: &Model, ladder: &Ladder, outbox: &mu
     let mut progress = Progress::default();
     let mut runs = Vec::new();
     let mut fine = Tally::of_schedule(runner.schedule, runner.setup.initial());
-    let mut work = runner.run_chunked(model, &numbers, tau, &[], &mut |chunk| {
+    let mut work = runner.run_chunked(model, &numbers, tau, &mut |chunk| {
         runs.extend(chunk.iter().cloned());
         fine.add(chunk);
         interim(runner, &accounting, &assembly, &fine, tau, &mut progress, outbox)
     });
-    let (paired, w) = runner.run(model, &numbers, 2.0 * tau, &[]);
+    let (paired, w) = runner.run(model, &numbers, 2.0 * tau);
     work += w;
     let mut coarse = Tally::of_schedule(runner.schedule, runner.setup.initial());
     coarse.add(paired.clone());

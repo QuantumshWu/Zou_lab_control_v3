@@ -18,12 +18,12 @@
 //!   first --, the level read whose largest step error is the least is taken, flagged (`Settled::short`).
 //! - **The held share**: T's, the velocity's and the push's step errors are read against their targets over the held
 //!   share 1 − L of the run level (`looks::target`), as the ledger books them.
-//! - **The model error** (FINAL §2.6–§2.7; `model_error.rs`): booked only as read on trajectories of the result. Its
-//!   grid is set before the first level, on the first group's starts; each level read gives the reading its own
-//!   trajectories (their paths -- the grid's places, taken by their runs -- kept by its tally; another level's
-//!   readings let go), all of them on the grid before the level's decision, which books the rows' A; more groups, and the
-//!   rung, as that level's ledger prices them worth their work. Once the pilot stands, the reading is on the stood
-//!   level's trajectories (the product reuses them), and more groups where its ledger prices them.
+//! - **The model error** (FINAL §2.6–§2.7; `model_error.rs`): booked only as read on trajectories of the result. F
+//!   and the early signal are made before the first level, on the first group's starts; each level read gives the
+//!   reading its own trajectories (their paths kept by its tally; another level's readings let go), its first group
+//!   before the level's decision, which books the rows' A; more groups as that level's ledger prices them worth their
+//!   work. Once the pilot stands, the reading is on the stood level's trajectories (the product reuses them), and more
+//!   groups where its ledger prices them.
 //! - **`Settled`**: τ, c per output and quantity (the window's far end at the output's time), the run level's tally;
 //!   the pilot's run-level trajectories stay in the result.
 
@@ -397,8 +397,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
     let schedule = runner.schedule;
     let mut work = Work::default();
     // The rows' model error, read on each level after its runs (FINAL §2.6, §2.7; `model_error::Reading`); unmeasured
-    // before the first. Its grid and the early signal on the first group's starts, before any level runs: the levels
-    // whose paths are kept take the grid's places as they run.
+    // before the first. F and the early signal on the first group's starts, before any level runs.
     let errors = std::cell::RefCell::new(ModelAccount::default());
     let mut reading = {
         let clock = trace::on().then(std::time::Instant::now);
@@ -406,16 +405,13 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         work += w;
         let starts: Vec<_> = first.iter().map(|t| (t.start.r, t.start.kappa)).collect();
         let duration = *setup.request.times_us.last().expect("a request's outputs");
-        let (reading, w) = Reading::start(setup, duration, model, &starts, &schedule.times, schedule.end);
+        let (reading, w) = Reading::start(setup, duration, model, &starts, &schedule.times);
         work += w;
         outbox.beat();
         trace::line("model error", || {
             let done = reading.done();
             format!(
-                "the grid {:.4} µs (G's slowest relaxation at the first group's starts), {} places, {} rungs; {} starts made; {:.2} s (F built in {:.2} s); flags: {}",
-                done.grid,
-                reading.places().len(),
-                done.rungs,
+                "{} starts made; {:.2} s (F built in {:.2} s); flags: {}",
                 done.points,
                 clock.map_or(0.0, |c| c.elapsed().as_secs_f64()),
                 done.build_s,
@@ -425,7 +421,6 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         *errors.borrow_mut() = ModelAccount { flags: reading.account().flags, ..ModelAccount::default() };
         reading
     };
-    let places = reading.places().to_vec();
     // The scout's runs, reused where they are this model's own: they ran on G before the purchase, on the point fold,
     // so only where no tables were bought. (τ bits, number) -> run.
     let mut reusable: HashMap<(u64, u64), (Trajectory, Outcome)> = HashMap::new();
@@ -444,19 +439,16 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
     let mut level_runs = |tau: f64, groups: usize, work: &mut Work, levels: &mut HashMap<u64, Tally>, outbox: &mut Outbox| {
         let tally = levels.entry(tau.to_bits()).or_insert_with(|| Tally::of_schedule(schedule, setup.initial()));
         let numbers: Vec<u64> = numbers_of_groups(0, groups).into_iter().skip(tally.runs.len()).collect();
-        // A level whose paths are kept takes the model error's places as it runs: the scout's runs, which have none,
-        // are run again there (the same trajectories, bit for bit).
-        let placed: &[f64] = if tally.paths().is_some() { &places } else { &[] };
         let (mut reused, mut missing) = (Vec::new(), Vec::new());
         for n in numbers {
-            match reusable.remove(&(tau.to_bits(), n)).filter(|_| placed.is_empty()) {
+            match reusable.remove(&(tau.to_bits(), n)) {
                 Some(run) => reused.push(run),
                 None => missing.push(n),
             }
         }
         // Each chunk with the reused runs before its last, in the numbers' order.
         let mut reused = reused.into_iter().peekable();
-        *work += runner.run_chunked(model, &missing, tau, placed, &mut |chunk| {
+        *work += runner.run_chunked(model, &missing, tau, &mut |chunk| {
             let last = chunk.last().map_or(u64::MAX, |r| r.0.start.trajectory);
             let mut runs: Vec<(Trajectory, Outcome)> = std::iter::from_fn(|| reused.next_if(|r| r.0.start.trajectory < last)).collect();
             runs.extend(chunk);
@@ -712,17 +704,12 @@ fn trace_reading(at: &str, reading: &Reading, account: &ModelAccount, clock: std
     trace::line("model error", || {
         let done = reading.done();
         format!(
-            "after {at}: {} groups, {} trajectories read ({} failed), {} points made ({:.1} a trajectory read), {} output readings; the grid {:.4} µs, rung {} of {} booked ({:.4} µs); the largest A {:.3} and half width {:.3} of its target; {:.2} s (the pricing {:.2} s in all); flags: {}",
+            "after {at}: {} groups, {} trajectories read ({} failed), {} points made ({:.1} a trajectory read); the largest A {:.3} and half width {:.3} of its target; {:.2} s (the pricing {:.2} s in all); flags: {}",
             done.groups,
             done.trajectories,
             done.failed,
             done.points,
             done.points as f64 / (done.trajectories + done.failed).max(1) as f64,
-            done.reads,
-            done.grid,
-            done.booked,
-            done.rungs,
-            done.spacing,
             done.largest,
             done.half,
             clock.elapsed().as_secs_f64(),

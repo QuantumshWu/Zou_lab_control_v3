@@ -452,7 +452,7 @@ pub(crate) fn product(
         let numbers = numbers_of_groups(next_group, next_group + size / GROUP);
         next_group += size / GROUP;
         // Read at the outputs as they run (`Tally::add`).
-        work += runner.run_chunked(model, &numbers, tau, &[], &mut |chunk| {
+        work += runner.run_chunked(model, &numbers, tau, &mut |chunk| {
             tally.add(chunk);
             interim(runner, &accounting, assembly, &tally, tau, &mut progress, outbox)
         });

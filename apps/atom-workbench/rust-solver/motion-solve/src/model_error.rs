@@ -1,46 +1,41 @@
 //! The model error of the populations (FINAL_8state_pipeline §2.7; CHECK_8state_model_error.md §5 the reading, §7.4
-//! the early signal; the research prototype `check8.rs` `sparse`, ported without its switches). Owner of the rows' A.
+//! the early signal; the frozen reading 甲 of the research scan, step 16). Owner of the rows' A.
 //!
 //! - **Input**: the trajectories of a pilot level, read through the one reading path (`Tally::keep_paths`, FINAL
-//!   §2.5): each one's start (t = 0), its (r, κ) at the places of the grid while it is held (`Reading::places`, taken
-//!   by the level's runs, `Trajectory::run_placed`), its last output read and its loss. **The invariant** (FINAL §2.7,
+//!   §2.5): each one's (r, κ) at the outputs after t = 0 it is held at, and its loss. **The invariant** (FINAL §2.7,
 //!   corrected in step 13): the readings booked are of trajectories of the result -- those of the level the pilot
 //!   stands on, which the product reuses -- so a shown row's model error E[held·Δρ] carries their held share. Each
 //!   level the pilot reads, then the level it stands on, gives the reading its trajectories (`Reading::on`); readings
 //!   of other trajectories are let go (a level left read only for its own prices).
-//! - **The points lie on a grid in time of their own** (CHECK8 §5.3: the reading's error is almost all between the
-//!   trajectories; many trajectories at few points each, not few at many; step 15): the places k·Δ while held, Δ G's
-//!   own slowest relaxation time 1/|Re λ| (λ the eigenvalue of Λ_G next to the steady state's zero) at the first
-//!   group's starts, the shortest of them -- a start, not a constant: no point count and no grid follows the outputs.
-//!   **The rungs**: every 2^L-th place, L = 0, 1, … while 2^L·Δ is within the run (rung 0 alone where Δ is not): the
-//!   same points, so a coarser rung costs no point more and its readings and their standard errors are measured on
-//!   the same trajectories.
+//! - **The reading is frozen** (甲; the user's choice after step 16, "最开始的偏大无所谓"): at each output a trajectory
+//!   is held at, the steady state one order more than G at its (r, κ, t), against G's own there -- no memory of the
+//!   path. Measured on the three app examples against the carried reading at a 1 µs grid (乙, step 16): never lower
+//!   in the window means, larger by up to 0.13 ε on the probe; and per point no eigen-decomposition (7.5–10 ms a point
+//!   on the 3D PGC example against 14.5 ms).
 //! - **Each point** (`point`), at its (r, κ, t): G's node (the point fold, with its lift) and its Liouvillian Λ_G
 //!   (Ĝ the rest slot with the Doppler frame, `series::rest`; its jumps, every element pair within a component); G's
 //!   steady state g (Λ_G·g = 0, tr g = 1: the LU of Λ_G with its first row the trace's); the 32-state model F's node
 //!   and its zero-frequency series (`series`); per order m of `ORDERS` the steady state p_m of S_m, p_m = g + d_m,
-//!   S_m·d_m = −S_m·g with tr d_m = 0, by GMRES preconditioned by that LU; Λ_G's eigen-decomposition.
-//! - **Each trajectory, on each rung**, carries its deviation from point to point by G's own slow relaxation, exactly
-//!   between two points: δ ← d + e^{Λ_G Δ}(δ − d), d and Λ_G the earlier point's, δ = 0 at the start; at an output,
-//!   δ is carried by the same formula from the rung's last point at or before it (its decomposition reused, no steady
-//!   state solved there) and read N_m(g + δ_m) − N_G(g) on that point's series, per state -- N_m the populations of the
-//!   series at order m (`Series::populations`), N_G G's own (its ground diagonal and the lift's excited diagonal,
-//!   `ground_populations`).
-//! - **At each output, rung and state**, over the trajectories counted there (those held, read; those lost before it,
+//!   S_m·d_m = −S_m·g with tr d_m = 0, by GMRES preconditioned by that LU; read N_m(p_m) − N_G(g) per state -- N_m the
+//!   populations of the series at order m (`Series::populations`), N_G G's own (its ground diagonal and the lift's
+//!   excited diagonal, `ground_populations`).
+//! - **Every output is read** on each trajectory read. Reading only every 2^k-th output and interpolating the rest
+//!   was measured (step 18) and not taken: the difference of two thinnings, k against k + 1, covers k against every
+//!   output at only 34–86 % of the outputs on the three app examples, so it cannot book the thinning's error.
+//! - **At each output and state**, over the trajectories counted there (those held, read; those lost before it,
 //!   zero: a shown row is E[held·ρ]), summed as each group is read, in the trajectories' order (`Sums`: the memory is
-//!   the outputs' times the rungs', whatever the trajectories): the reading = the mean at m = 4; its own error = its
-//!   interval's half width -- Student t at ν = n − 1 at one look times its standard error, the ledger's own interval
-//!   (`looks::quantile`) -- + |mean at m = 6 − mean at m = 4| (the series' next order); A = |reading| + its own error.
-//! - **How many trajectories and which rung** (`Reading::more`), by the least total work: every trajectory of the
-//!   level first read on rung 0 (a sparse point on each beats dense points on a few: CHECK8 §5), then per rung L from the finest every group has (`finest`) up and per m groups more of
-//!   the level's trajectories (m = 0 through those left), the work = the product's count -- `price` on the account of
-//!   rung L with its standard errors carried m groups on as N^{−1/2} -- times the work of a product trajectory, plus
-//!   the m groups' reading on rung L: their points and their outputs' readings counted on their paths, at the work a
-//!   point and a reading have taken so far. Where some m > 0 costs less than stopping on any rung, the m groups of the
-//!   least are read on its rung and the price is taken again (one price a decision: at 1001 outputs a price is a
-//!   ledger of 40000 looks); else the rung of the least is booked. One formula whether A is above the cap or below it.
-//!   A ledger with no count at any reading (no room at that level: tilt0's first level, its loss's step error 4.4
-//!   targets) prices every candidate alike, and the reading waits for the next (FINAL §2.7).
+//!   the outputs', whatever the trajectories): the reading = the equal-weight mean at m = 4, signed; its own error =
+//!   its interval's half width -- Student t at ν = n − 1 at one look times its standard error (the between-trajectory
+//!   standard deviation over √n), the ledger's own interval (`looks::quantile`, 2 at large n) -- + |mean at m = 6 −
+//!   mean at m = 4| (the series' next order); A = |reading| + its own error.
+//! - **How many trajectories** (`Reading::more`), by the least total work: a level's first group read, then per m
+//!   groups more of the level's trajectories (m = 0 through those left), the work = the product's count -- `price` on
+//!   the account with its standard errors carried m groups on as N^{−1/2} -- times the work of a product trajectory,
+//!   plus the m groups' reading: their points at the work a point has taken so far. Where some m > 0 costs less than
+//!   stopping, the m groups of the least are read and the price is taken again (one price a decision: at 1001 outputs
+//!   a price is a ledger of 40000 looks). One formula whether A is above the cap or below it. A ledger with no count
+//!   at any reading (no room at that level: tilt0's first level, its loss's step error 4.4 targets) prices every
+//!   candidate alike, and the reading waits for the next (FINAL §2.7).
 //! - **The booking**: min(A, ε/√2) in the account (FINAL §2.6: the step error and the statistics keep the room
 //!   √(ε² − ε²/2)); the true A is reported. The cap is the chase's own booking, not a verdict: no words are said for
 //!   it (FINAL §2.7, step 13). Where the whole account of a look is beyond its target, the ledger's flag says so with
@@ -48,12 +43,11 @@
 //! - **The early signal** (CHECK8 §7.4): on the first group's starts, where the next order's change of the frozen
 //!   reading, max_s |Z₆ − Z₄|, exceeds the reading itself, max_s |Z₄ − G| (Z_m = N_m(p_m)), the series does not converge
 //!   there: flagged `MODEL_INVALID` at once (the interim checkpoints carry it).
-//! - **Failures** are reported, never hidden: F not built or a point not made (an eigen-decomposition, G's steady
-//!   state, or a GMRES that does not reach its tolerance) leaves the trajectory out, flagged `MODEL_READ_FAILED` with
-//!   its count and first reason; no trajectory read leaves the rows unmeasured (`looks::UNMEASURED`).
+//! - **Failures** are reported, never hidden: F not built or a point not made (G's steady state, or a GMRES that does
+//!   not reach its tolerance) leaves the trajectory out, flagged `MODEL_READ_FAILED` with its count and first reason;
+//!   no trajectory read leaves the rows unmeasured (`looks::UNMEASURED`).
 //! - Known limits (FINAL §2.7, in the result's notes): the reading does not condition on the internal state's
-//!   correlation with the motion; on fast atoms it reads about 8–9 % short (no path-dependent order). A rung's
-//!   readings differ from a finer one's by the grid itself; that difference is not booked (measured, step 15).
+//!   correlation with the motion; on fast atoms it reads about 8–9 % short (no path-dependent order).
 
 mod series;
 
@@ -61,12 +55,11 @@ use crate::looks::{quantile, ModelAccount, MODEL_INVALID, MODEL_READ_FAILED};
 use crate::setup::Setup;
 use motion_atom::STATES;
 use motion_core::units::{GROUP, MOST_TRAJECTORIES, POPULATION_TARGET, UNIT_ROUNDOFF};
-use motion_core::{eig_no_kappa, gmres, larger, Eig, Lu, Mat, Vec3, Work, C64, COMPLEX, ELEMENTARY, MOVED};
+use motion_core::{gmres, larger, Lu, Mat, Vec3, Work, C64, COMPLEX, MOVED};
 use motion_model::{memory_at, Making, Model, Node, Retained};
 use motion_stats::Quantity;
 use rayon::prelude::*;
 use series::{components, normalize, rest, Series};
-use std::sync::Arc;
 
 /// The series' orders read (module documentation): m = 4 the reading (one order more than G's second-order fold),
 /// m = 6 the next, for the reading's own error.
@@ -83,19 +76,10 @@ fn tolerance() -> f64 {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Path {
     pub number: u64,
-    /// (t, r, κ): the start at t = 0, then its places k·Δ while held, k = 1, 2, … in order.
+    /// (t, r, κ) at each output after t = 0 it is held at: the first so many, ascending.
     pub points: Vec<(f64, Vec3, Vec3)>,
-    /// The last output it was read at (0 where none): it is held at every output up to it.
-    pub reached: f64,
     /// Where it was lost: it counts zero at the outputs from then on.
     pub lost: Option<f64>,
-}
-
-impl Path {
-    /// Its points on rung L: every 2^L-th.
-    fn on_rung(&self, rung: usize) -> usize {
-        self.points.len().div_ceil(1 << rung)
-    }
 }
 
 /// One point's parts (module documentation).
@@ -106,12 +90,6 @@ struct Point {
     /// N_G(g).
     ground: [f64; STATES],
     series: Series,
-    /// Λ_G's decomposition, for the carry.
-    eig: Eig,
-    /// Per order the populations' rows before normalization (`Series::population_rows`) on Λ_G's right eigenvectors,
-    /// and on g + d_m: a reading at any time after the point is a product of these (`Point::reading`).
-    modal: [Mat; 2],
-    settled: [Vec<C64>; 2],
 }
 
 /// F, the 32-state model (every state retained), built for the request as G is (`build_g`). Work: the build's, not
@@ -181,9 +159,8 @@ fn ground_populations(node: &Node, model: &Model, rho: &[C64]) -> ([f64; STATES]
     (p, work)
 }
 
-/// The point at (t, r, κ) (module documentation); with `frozen`, also N_m(p_m) − N_G(g). Err where a part fails.
-/// Work: the nodes' and every part's.
-fn point(g_model: &Model, f_model: &Model, hbar_over_mass: f64, (t, r, kappa): (f64, Vec3, Vec3), frozen: bool) -> Result<(Point, Option<[[f64; STATES]; 2]>, Work), String> {
+/// The point at (t, r, κ) (module documentation). Err where a part fails. Work: the nodes' and every part's.
+fn point(g_model: &Model, f_model: &Model, hbar_over_mass: f64, (t, r, kappa): (f64, Vec3, Vec3)) -> Result<(Point, Work), String> {
     let making = Making { lift: true, ..Making::default() };
     let node = g_model.point_node(r, kappa, t, making)?;
     let mut work = node.work();
@@ -192,7 +169,7 @@ fn point(g_model: &Model, f_model: &Model, hbar_over_mass: f64, (t, r, kappa): (
     let (lambda, w) = liouvillian(&rest(&node, g_model, kappa, hbar_over_mass), &components(&node));
     work += w;
     // Λ_G with its first row the trace's: its LU solves the steady state and preconditions the series' solves.
-    let mut traced = lambda.clone();
+    let mut traced = lambda;
     for j in 0..n2 {
         traced.data[j] = C64::ZERO;
     }
@@ -237,262 +214,74 @@ fn point(g_model: &Model, f_model: &Model, hbar_over_mass: f64, (t, r, kappa): (
         }
         d[k] = solved.x;
     }
-    let (eig, w) = eig_no_kappa(&lambda).map_err(|e| format!("G 的刘维尔算子分解失败：{e:?}"))?;
-    work += w;
-    let mut modal: [Mat; 2] = Default::default();
-    let mut settled: [Vec<C64>; 2] = Default::default();
-    for (k, &m) in ORDERS.iter().enumerate() {
-        let (rows, w) = series.population_rows(m);
-        work += w;
-        let (x, w) = Mat::mul(&rows, &eig.right);
-        work += w;
-        modal[k] = x;
-        let p: Vec<C64> = g.iter().zip(&d[k]).map(|(a, b)| *a + *b).collect();
-        let (x, w) = rows.apply(&p);
-        work += w;
-        settled[k] = x;
-    }
-    let point = Point { g, d, ground, series, eig, modal, settled };
-    let frozen = if frozen {
-        let mut z = [[0.0; STATES]; 2];
-        for (k, &m) in ORDERS.iter().enumerate() {
-            let p: Vec<C64> = point.g.iter().zip(&point.d[k]).map(|(a, b)| *a + *b).collect();
-            let (np, w) = point.series.populations(&as_mat(&p), m);
-            work += w;
-            for s in 0..STATES {
-                z[k][s] = np[s] - point.ground[s];
-            }
-        }
-        Some(z)
-    } else {
-        None
-    };
-    Ok((point, frozen, work))
+    Ok((Point { g, d, ground, series }, work))
 }
 
 impl Point {
-    /// δ carried over Δ on this point's generator: d + e^{Λ_G Δ}(δ − d) (order k's d). Work: the two products and the
-    /// exponentials.
-    fn carry(&self, delta: &[C64], k: usize, dt: f64) -> (Vec<C64>, Work) {
-        let x: Vec<C64> = delta.iter().zip(&self.d[k]).map(|(a, b)| *a - *b).collect();
-        let (mut y, w1) = self.eig.left.apply(&x);
-        for (yk, l) in y.iter_mut().zip(&self.eig.values) {
-            *yk = *yk * (*l * C64::real(dt)).exp();
-        }
-        let (z, w2) = self.eig.right.apply(&y);
-        let n = z.len() as f64;
-        (z.iter().zip(&self.d[k]).map(|(a, b)| *a + *b).collect(), w1 + w2 + Work(n * (ELEMENTARY + 2.0 * COMPLEX)))
-    }
-
-    /// δ's modes y = W(δ − d) on Λ_G's left eigenvectors (order k's d): δ carried over s is d + V·(e^{λs} ⊙ y).
-    /// Work: the product.
-    fn modes(&self, delta: &[C64], k: usize) -> (Vec<C64>, Work) {
-        let x: Vec<C64> = delta.iter().zip(&self.d[k]).map(|(a, b)| *a - *b).collect();
-        self.eig.left.apply(&x)
-    }
-
-    /// N_m(g + δ(s)) − N_G(g), order k, δ carried s from this point with the modes y (`modes`): the populations' rows
-    /// on g + d_m plus their modes' (`modal`) times e^{λs} ⊙ y, normalized -- `carry` then `read`, to rounding, at the
-    /// work of one small product whatever the series. Work: the exponentials and the product.
-    fn reading(&self, y: &[C64], k: usize, s: f64) -> ([f64; STATES], Work) {
-        let e: Vec<C64> = y.iter().zip(&self.eig.values).map(|(y, l)| *y * (*l * C64::real(s)).exp()).collect();
-        let (u, w) = self.modal[k].apply(&e);
-        let mut out = [0.0; STATES];
-        for (o, (a, b)) in out.iter_mut().zip(self.settled[k].iter().zip(&u)) {
-            *o = a.re + b.re;
-        }
-        normalize(&mut out);
-        for s in 0..STATES {
-            out[s] -= self.ground[s];
-        }
-        (out, w + Work(e.len() as f64 * (ELEMENTARY + COMPLEX)))
-    }
-
-    /// N_m(g + δ) − N_G(g), order k, through the series (`reading`'s check). Work: the series'.
-    #[cfg(test)]
-    fn read(&self, delta: &[C64], k: usize) -> ([f64; STATES], Work) {
+    /// Its reading (module documentation): per order N_m(p_m) − N_G(g). Work: the series'.
+    fn frozen(&self) -> (Value, Work) {
         let n = (self.g.len() as f64).sqrt() as usize;
-        let x: Vec<C64> = self.g.iter().zip(delta).map(|(a, b)| *a + *b).collect();
-        let (np, w) = self.series.populations(&Mat { rows: n, cols: n, data: x }, ORDERS[k]);
-        let mut out = [0.0; STATES];
-        for s in 0..STATES {
-            out[s] = np[s] - self.ground[s];
+        let mut z = [[0.0; STATES]; 2];
+        let mut work = Work::default();
+        for (k, &m) in ORDERS.iter().enumerate() {
+            let p: Vec<C64> = self.g.iter().zip(&self.d[k]).map(|(a, b)| *a + *b).collect();
+            let (np, w) = self.series.populations(&Mat { rows: n, cols: n, data: p }, m);
+            work += w;
+            for s in 0..STATES {
+                z[k][s] = np[s] - self.ground[s];
+            }
         }
-        (out, w)
-    }
-
-    /// G's slowest relaxation time (µs): 1/|Re λ| of the eigenvalue of Λ_G next to the steady state's zero; infinite
-    /// where that one does not relax (a second steady state: no light).
-    fn slowest_relaxation(&self) -> f64 {
-        let mut re: Vec<f64> = self.eig.values.iter().map(|l| l.re).collect();
-        re.sort_by(|a, b| b.total_cmp(a));
-        match re.get(1) {
-            Some(&x) if x < 0.0 => 1.0 / -x,
-            _ => f64::INFINITY,
-        }
+        (z, work)
     }
 }
 
-/// One output's reading: per order N_m(g + δ_m) − N_G(g).
+/// One point's reading: per order N_m(p_m) − N_G(g).
 type Value = [[f64; STATES]; 2];
 
-/// One trajectory's carry on one rung in progress (`read_in_stretches`): its last point (its time; its
-/// decomposition carries δ on), δ per order there, the next output to read, the readings so far, and the carries' and
-/// readings' work.
-struct Stride {
-    /// Every so many of the points made (2^(L − the rung read)).
-    every: usize,
-    last: Option<(f64, Arc<Point>)>,
-    delta: [Vec<C64>; 2],
-    /// δ's modes at the last point, per order (`Point::modes`).
-    modes: [Vec<C64>; 2],
-    next: usize,
-    at: Vec<Value>,
-    carried: Work,
-    reads: usize,
-}
-
-impl Stride {
-    fn new(every: usize) -> Stride {
-        Stride { every, last: None, delta: Default::default(), modes: Default::default(), next: 0, at: Vec::new(), carried: Work::default(), reads: 0 }
-    }
-
-    /// The readings at the outputs before `to` (`outputs` those the path is held at): δ carried from the last point to
-    /// the output on its generator and read on its series (module documentation).
-    fn read_to(&mut self, outputs: &[f64], to: f64) {
-        let Some((from, last)) = &self.last else { return };
-        while self.next < outputs.len() && outputs[self.next] < to {
-            let t = outputs[self.next];
-            let mut reading = [[0.0; STATES]; 2];
-            for (o, r) in reading.iter_mut().enumerate() {
-                let (x, w) = last.reading(&self.modes[o], o, t - from);
-                self.carried += w;
-                *r = x;
-            }
-            self.at.push(reading);
-            self.reads += 1;
-            self.next += 1;
-        }
-    }
-
-    /// The point at t taken: the outputs before it read from the last point, δ carried to it (δ = 0 at the start).
-    fn take(&mut self, t: f64, point: &Arc<Point>, outputs: &[f64]) {
-        self.read_to(outputs, t);
-        for o in 0..ORDERS.len() {
-            match &self.last {
-                None => self.delta[o] = vec![C64::ZERO; point.g.len()],
-                Some((from, last)) => {
-                    let (next, w) = last.carry(&self.delta[o], o, t - from);
-                    self.carried += w;
-                    self.delta[o] = next;
-                }
-            }
-            let (y, w) = point.modes(&self.delta[o], o);
-            self.carried += w;
-            self.modes[o] = y;
-        }
-        self.last = Some((t, point.clone()));
-    }
-}
-
-/// What a group's reading made: per path, per rung from the one read, its readings at the outputs it is held at, or
-/// the reason a point failed; the points made and their work; the output readings made (one per order pair) and
-/// their work.
+/// What a reading of paths made: per path its readings at the outputs it is held at, or the reason a point failed;
+/// the points made and their work.
 struct Made {
-    read: Vec<Result<Vec<Vec<Value>>, String>>,
+    read: Vec<Result<Vec<Value>, String>>,
     points: usize,
     point_work: Work,
-    reads: usize,
-    read_work: Work,
 }
 
-/// Paths read, a group (`GROUP`) at a time, on rung `rung` and every coarser one up to `rungs` (module documentation):
-/// the points of rung `rung` made, each rung carried on its own points and read at the outputs (times after 0,
-/// ascending) each path is held at. Within a group the points are made in parallel a stretch of each path at a time (as many points of each path as there
-/// are threads, so every round keeps every thread busy) and each path carried through its stretch at once, so only
-/// the last point each rung took outlives a round: the memory held is the threads' count of points per path and a
-/// point per rung (each about 1 MB on the 3D PGC example), whatever the number of points. Work: summed in the paths'
-/// order -- the points', then the carries and readings.
-fn read_group(g_model: &Model, f_model: &Model, hbar_over_mass: f64, paths: &[Path], outputs: &[f64], rung: usize, rungs: usize) -> Made {
-    let threads = rayon::current_num_threads().max(1);
-    let mut made = Made { read: Vec::with_capacity(paths.len()), points: 0, point_work: Work::default(), reads: 0, read_work: Work::default() };
-    // A group at a time: the points alive stay a group's stretch whatever the paths' count (88 paths at once held
-    // 2.6 GB and made each point several times slower).
-    for group in paths.chunks(GROUP) {
-        let m = read_in_stretches(g_model, f_model, hbar_over_mass, group, outputs, rung, rungs, threads);
-        made.read.extend(m.read);
-        made.points += m.points;
-        made.point_work += m.point_work;
-        made.reads += m.reads;
-        made.read_work += m.read_work;
-    }
-    made
-}
-
-
-/// `read_group` with `stretch` points of each path a round.
-#[allow(clippy::too_many_arguments)]
-fn read_in_stretches(g_model: &Model, f_model: &Model, hbar_over_mass: f64, paths: &[Path], outputs: &[f64], rung: usize, rungs: usize, stretch: usize) -> Made {
-    let step = 1usize << rung;
-    // Per path the outputs it is held at (a prefix: read in order up to its last).
-    let held: Vec<&[f64]> = paths.iter().map(|p| &outputs[..outputs.partition_point(|&t| t <= p.reached)]).collect();
-    let mut carrying: Vec<Result<Vec<Stride>, String>> = paths.iter().map(|_| Ok((rung..rungs.max(rung + 1)).map(|l| Stride::new(1 << (l - rung))).collect())).collect();
-    // Each path's points' work in its order, those before a failure included (summed below in the paths' order).
-    let mut made_work: Vec<Vec<Work>> = paths.iter().map(|_| Vec::new()).collect();
-    let longest = paths.iter().map(|p| p.on_rung(rung)).max().unwrap_or(0);
-    for from in (0..longest).step_by(stretch) {
-        let jobs: Vec<(usize, usize)> = paths
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| carrying[*i].is_ok())
-            .flat_map(|(i, p)| (from..(from + stretch).min(p.on_rung(rung))).map(move |j| (i, j)))
-            .collect();
-        let made: Vec<Result<(Point, Option<Value>, Work), String>> = jobs.par_iter().map(|&(i, j)| point(g_model, f_model, hbar_over_mass, paths[i].points[j * step], false)).collect();
-        let mut per_path: Vec<Vec<(usize, Result<(Point, Option<Value>, Work), String>)>> = paths.iter().map(|_| Vec::new()).collect();
-        for (&(i, j), m) in jobs.iter().zip(made) {
-            per_path[i].push((j, m));
-        }
-        carrying.par_iter_mut().zip(made_work.par_iter_mut()).zip(per_path).zip(paths.par_iter().zip(held.par_iter())).for_each(|(((slot, works), made), (path, held))| {
-            for (j, m) in made {
-                let Ok(strides) = slot else { return };
-                match m {
-                    Ok((point, _, w)) => {
-                        works.push(w);
-                        let point = Arc::new(point);
-                        let t = path.points[j * step].0;
-                        for stride in strides.iter_mut().filter(|s| j % s.every == 0) {
-                            stride.take(t, &point, held);
-                        }
-                    }
-                    Err(e) => *slot = Err(e),
+/// Paths read (module documentation): every point of every path made at once on the pool, each kept only as its
+/// reading (a point, about 1 MB on the 3D PGC example, is let go as it is read: the memory is the readings', 512 B a
+/// point). Work: the points made, summed in the paths' order.
+fn read_paths(g_model: &Model, f_model: &Model, hbar_over_mass: f64, paths: &[Path]) -> Made {
+    let jobs: Vec<(usize, usize)> = paths.iter().enumerate().flat_map(|(i, p)| (0..p.points.len()).map(move |j| (i, j))).collect();
+    let made: Vec<Result<(Value, Work), String>> = jobs
+        .par_iter()
+        .map(|&(i, j)| {
+            point(g_model, f_model, hbar_over_mass, paths[i].points[j]).map(|(p, w)| {
+                let (z, w2) = p.frozen();
+                (z, w + w2)
+            })
+        })
+        .collect();
+    let mut out = Made { read: paths.iter().map(|p| Ok(Vec::with_capacity(p.points.len()))).collect(), points: 0, point_work: Work::default() };
+    for (&(i, _), m) in jobs.iter().zip(made) {
+        match m {
+            Ok((z, w)) => {
+                out.points += 1;
+                out.point_work += w;
+                if let Ok(at) = &mut out.read[i] {
+                    at.push(z);
                 }
             }
-        });
+            Err(e) => {
+                if out.read[i].is_ok() {
+                    out.read[i] = Err(e);
+                }
+            }
+        }
     }
-    let mut made = Made { read: Vec::with_capacity(paths.len()), points: 0, point_work: Work::default(), reads: 0, read_work: Work::default() };
-    for w in made_work.iter().flatten() {
-        made.point_work += *w;
-        made.points += 1;
-    }
-    for (c, held) in carrying.into_iter().zip(&held) {
-        made.read.push(c.map(|strides| {
-            strides
-                .into_iter()
-                .map(|mut s| {
-                    // The outputs after the last point, read from it.
-                    s.read_to(held, f64::INFINITY);
-                    made.read_work += s.carried;
-                    made.reads += s.reads;
-                    s.at
-                })
-                .collect()
-        }));
-    }
-    made
+    out
 }
 
-/// Per rung, output (after t = 0) and state the trajectories counted there, summed in their order (module
-/// documentation): the count, the mean at m = 4 and its sum of squared deviations (Welford's), the mean at m = 6.
+/// Per output (after t = 0) and state the trajectories counted there, summed in their order (module documentation):
+/// the count, the mean at m = 4 and its sum of squared deviations (Welford's), the mean at m = 6.
 #[derive(Clone, Debug, Default)]
 struct Sums {
     /// Per output: the count, and per state (mean at m = 4, Σ(x − mean)², mean at m = 6).
@@ -536,7 +325,7 @@ impl Sums {
 /// output fewer than two trajectories count at.
 type Summary = Vec<(f64, Option<Vec<(f64, f64, f64)>>)>;
 
-/// The summary of the sums on one rung (`Summary`).
+/// The summary of the sums (`Summary`).
 fn summarize(sums: &Sums, outputs: &[f64], more: usize) -> Summary {
     outputs
         .iter()
@@ -555,7 +344,7 @@ fn summarize(sums: &Sums, outputs: &[f64], more: usize) -> Summary {
 
 /// The quantile a standard error of n trajectories carried to n + `more` is taken at: Student t at ν = n + more − 1,
 /// one look -- the ledger's own interval (`looks::quantile`), one rule wherever an interval is read from a few
-/// trajectories (written as in the uncommitted step-14 work, `REL8_work\fix1_uncommitted.patch`). Precondition: n ≥ 2.
+/// trajectories. Precondition: n ≥ 2.
 fn half_quantile(n: usize, more: usize) -> f64 {
     quantile((n + more - 1) as f64, 1)
 }
@@ -609,75 +398,51 @@ fn early_signal(frozen: &[Value]) -> Option<String> {
     })
 }
 
-/// The rungs of a grid Δ on a run to `end` (module documentation): L = 0, 1, … while 2^L·Δ ≤ end, at least rung 0.
-fn rungs_of(grid: f64, end: f64) -> usize {
-    let mut r = 1;
-    while ((1usize << r) as f64) * grid <= end {
-        r += 1;
-    }
-    r
-}
-
 /// What the reading did, for the run's trace.
 pub(crate) struct Done {
     pub groups: usize,
     pub trajectories: usize,
     pub failed: usize,
-    /// The largest true A over its target, and the largest half width over its target, on the rung booked.
+    /// The largest true A over its target, and the largest half width over its target.
     pub largest: f64,
     pub half: f64,
-    /// The grid Δ (µs), the rungs, the rung booked and its spacing (µs).
-    pub grid: f64,
-    pub rungs: usize,
-    pub booked: usize,
-    pub spacing: f64,
-    /// The points made, the output readings made (order pairs), F's build (s), the pricing's own time (s).
+    /// The points made, F's build (s), the pricing's own time (s).
     pub points: usize,
-    pub reads: usize,
     pub build_s: f64,
     pub priced_s: f64,
 }
 
-/// The reading in progress (module documentation): F, the grid, the level read on and its paths, the sums so far.
+/// The reading in progress (module documentation): F, the level read on and its paths, the sums so far.
 pub(crate) struct Reading {
     /// None where F could not be built (flagged).
     f_model: Option<Model>,
     hbar_over_mass: f64,
-    /// The grid Δ (µs), its places on the run and its rungs.
-    grid: f64,
-    places: Vec<f64>,
-    rungs: usize,
     /// The level's τ (µs) and its paths in their numbers' order.
     tau: f64,
     paths: Vec<Path>,
     /// The outputs after t = 0.
     outputs: Vec<f64>,
-    /// Per rung the sums of the trajectories read on it or a finer one.
-    sums: Vec<Sums>,
-    /// The trajectories read (the paths' first so many), the finest rung every one of them is read on, the rung booked.
+    /// The sums of the trajectories read.
+    sums: Sums,
+    /// The trajectories read (the paths' first so many).
     read: usize,
-    finest: usize,
-    booked: usize,
     groups: usize,
     failed: usize,
     first_failure: Option<String>,
     /// The early signal and F's failure.
     flags: Vec<String>,
-    /// The points made and their work, the output readings made and their work: what a point and a reading cost.
+    /// The points made and their work: what a point costs.
     points: usize,
     point_work: Work,
-    reads: usize,
-    read_work: Work,
     /// For the trace (`Done`).
     build_s: f64,
     priced_s: f64,
 }
 
 impl Reading {
-    /// F built; the points at the first group's `starts` made (t = 0): the early signal on them and the grid, G's
-    /// slowest relaxation there, the shortest (module documentation). `times` the outputs, t = 0 among them; `end` the
-    /// run's. Work: the points'.
-    pub fn start(setup: &Setup, duration: f64, g_model: &Model, starts: &[(Vec3, Vec3)], times: &[f64], end: f64) -> (Reading, Work) {
+    /// F built; the points at the first group's `starts` made (t = 0) and the early signal on them (module
+    /// documentation). `times` the outputs, t = 0 among them. Work: the points'.
+    pub fn start(setup: &Setup, duration: f64, g_model: &Model, starts: &[(Vec3, Vec3)], times: &[f64]) -> (Reading, Work) {
         let clock = std::time::Instant::now();
         let (f_model, mut flags) = match build_f(setup, duration) {
             Ok(f) => (Some(f), Vec::new()),
@@ -685,68 +450,50 @@ impl Reading {
         };
         let build_s = clock.elapsed().as_secs_f64();
         let mut work = Work::default();
-        let mut grid = f64::INFINITY;
         let mut frozen = Vec::new();
         if let Some(f) = &f_model {
-            let made: Vec<Result<(Point, Option<Value>, Work), String>> = starts.par_iter().map(|&(r, kappa)| point(g_model, f, setup.hbar_over_mass, (0.0, r, kappa), true)).collect();
-            for (p, z, w) in made.into_iter().flatten() {
-                work += w;
-                grid = grid.min(p.slowest_relaxation());
-                frozen.extend(z);
-            }
+            let paths: Vec<Path> = starts.iter().map(|&(r, kappa)| Path { number: 0, points: vec![(0.0, r, kappa)], lost: None }).collect();
+            let made = read_paths(g_model, f, setup.hbar_over_mass, &paths);
+            work += made.point_work;
+            frozen.extend(made.read.into_iter().flatten().flatten());
         }
         flags.extend(early_signal(&frozen));
-        let places: Vec<f64> = if grid.is_finite() { (1..).map(|k| k as f64 * grid).take_while(|&t| t <= end).collect() } else { Vec::new() };
         let outputs: Vec<f64> = times.iter().copied().filter(|&t| t > 0.0).collect();
-        let rungs = if grid.is_finite() { rungs_of(grid, end) } else { 1 };
         let reading = Reading {
             f_model,
             hbar_over_mass: setup.hbar_over_mass,
-            grid,
-            places,
-            rungs,
             tau: f64::NAN,
             paths: Vec::new(),
-            sums: vec![Sums::new(outputs.len()); rungs],
+            sums: Sums::new(outputs.len()),
             outputs,
             read: 0,
-            finest: 0,
-            booked: 0,
             groups: 0,
             failed: 0,
             first_failure: None,
             flags,
             points: starts.len(),
             point_work: work,
-            reads: 0,
-            read_work: Work::default(),
             build_s,
             priced_s: 0.0,
         };
         (reading, work)
     }
 
-    /// The grid's places on the run (module documentation): what the levels whose paths are kept are placed at.
-    pub fn places(&self) -> &[f64] {
-        &self.places
-    }
-
     /// The reading on the trajectories `paths` of the level at τ `tau` (module documentation's invariant: what is booked
     /// is read on trajectories of the result). The sums kept are those of trajectories among `paths`: a level's
     /// paths are its runs in their numbers' order and its groups are read in order, so on the same level they are all
     /// of those read where `paths` holds the trajectories read, and on another level none. Where none is kept, the
-    /// whole of `paths` is read on rung 0 (`beat` after it). Work: theirs.
+    /// first group of `paths` is read (`beat` after it); pricing reads on from there (`more`). Work: its.
     pub fn on(&mut self, g_model: &Model, tau: f64, paths: &[Path], beat: &mut dyn FnMut()) -> Work {
         if !self.keeps(tau, paths) {
-            (self.tau, self.read, self.finest, self.booked, self.groups, self.failed, self.first_failure) = (tau, 0, 0, 0, 0, 0, None);
-            self.sums = vec![Sums::new(self.outputs.len()); self.rungs];
+            (self.tau, self.read, self.groups, self.failed, self.first_failure) = (tau, 0, 0, 0, None);
+            self.sums = Sums::new(self.outputs.len());
         }
         self.paths = paths.to_vec();
         if self.groups > 0 {
             return Work::default();
         }
-        // A level's first reading: every trajectory it has, on the grid (rung 0); pricing reads on from there (`more`).
-        let work = self.group(g_model, 0, self.paths.len());
+        let work = self.group(g_model, GROUP);
         beat();
         work
     }
@@ -756,23 +503,19 @@ impl Reading {
         self.tau == tau && self.read <= paths.len() && self.paths[..self.read].iter().zip(paths).all(|(a, b)| a.number == b.number)
     }
 
-    /// The next `count` trajectories (as many as are left) read on rung `rung` (and every coarser), where F is built;
-    /// their readings summed in the paths' order on every rung from `rung` up. Work: theirs.
-    fn group(&mut self, g_model: &Model, rung: usize, count: usize) -> Work {
+    /// The next `count` trajectories (as many as are left) read, where F is built; their readings summed in the paths'
+    /// order. Work: theirs.
+    fn group(&mut self, g_model: &Model, count: usize) -> Work {
         let Some(f_model) = &self.f_model else { return Work::default() };
         let from = self.read;
         if from >= self.paths.len() {
             return Work::default();
         }
         let these = &self.paths[from..(from + count).min(self.paths.len())];
-        let made = read_group(g_model, f_model, self.hbar_over_mass, these, &self.outputs, rung, self.rungs);
+        let made = read_paths(g_model, f_model, self.hbar_over_mass, these);
         for (r, path) in made.read.iter().zip(these) {
             match r {
-                Ok(per_rung) => {
-                    for (l, values) in (rung..self.rungs).zip(per_rung) {
-                        self.sums[l].add_path(&self.outputs, values, path.lost);
-                    }
-                }
+                Ok(values) => self.sums.add_path(&self.outputs, values, path.lost),
                 Err(e) => {
                     self.failed += 1;
                     self.first_failure.get_or_insert(e.clone());
@@ -781,45 +524,31 @@ impl Reading {
         }
         self.read += these.len();
         self.groups += these.len().div_ceil(GROUP);
-        self.finest = self.finest.max(rung);
-        self.booked = self.booked.max(self.finest);
         self.points += made.points;
         self.point_work += made.point_work;
-        self.reads += made.reads;
-        self.read_work += made.read_work;
-        made.point_work + made.read_work
+        made.point_work
     }
 
-    /// The work of reading the next `groups` groups on rung `rung` (module documentation): their points on it and the
-    /// readings of their held outputs on it and every coarser rung, at the work a point and a reading took so far.
-    fn cost(&self, rung: usize, groups: usize) -> f64 {
+    /// The work of reading the next `groups` groups (module documentation): their points, at the work a point took so
+    /// far.
+    fn cost(&self, groups: usize) -> f64 {
         let per_point = self.point_work.0 / self.points.max(1) as f64;
-        let per_read = if self.reads > 0 { self.read_work.0 / self.reads as f64 } else { 0.0 };
         let next = &self.paths[self.read..(self.read + groups * GROUP).min(self.paths.len())];
-        next.iter()
-            .map(|p| p.on_rung(rung) as f64 * per_point + self.outputs.partition_point(|&t| t <= p.reached) as f64 * (self.rungs - rung) as f64 * per_read)
-            .sum()
+        next.iter().map(|p| p.points.len() as f64 * per_point).sum()
     }
 
-    /// The trajectories read on rung `rung`: every one read (on it or a finer one).
-    fn summary(&self, rung: usize, more: usize) -> Summary {
-        summarize(&self.sums[rung], &self.outputs, more)
-    }
-
-    /// Groups read while reading on is the least total work (module documentation): per rung from `finest` up and per m
-    /// groups more (m = 0 through those left), the work is the product's count -- `price` on the rung's account with
-    /// the standard errors carried m groups on, A(n) = |reading| + t(ν)·se·√(n_now/n) + the next order's change booked
-    /// at min(A(n), ε/√2); none (no room, or no stop by `MOST_TRAJECTORIES`) counted at `MOST_TRAJECTORIES` -- times
-    /// `per_trajectory`, plus the m groups' reading on the rung (`cost`). The m groups of the least are read on its rung
-    /// and the price taken again while some m > 0 costs less than stopping on any rung; else the rung of the least
-    /// stopping is booked. Before the
-    /// price, groups are read on the finest rung while one not yet read counts at an output whose A is still unread
-    /// (fewer than two readings count there): an unread A leaves its rows unread (never booked as zero), which no count
-    /// prices. `beat` called after each group. Work: the groups'.
+    /// Groups read while reading on is the least total work (module documentation): per m groups more (m = 0 through
+    /// those left), the work is the product's count -- `price` on the account with the standard errors carried m
+    /// groups on, A(n) = |reading| + t(ν)·se·√(n_now/n) + the next order's change booked at min(A(n), ε/√2); none (no
+    /// room, or no stop by `MOST_TRAJECTORIES`) counted at `MOST_TRAJECTORIES` -- times `per_trajectory`, plus the m
+    /// groups' reading (`cost`). The m groups of the least are read and the price taken again while some m > 0 costs
+    /// less than stopping. Before the price, groups are read while one not yet read counts at an output whose A is
+    /// still unread (fewer than two readings count there): an unread A leaves its rows unread (never booked as zero),
+    /// which no count prices. `beat` called after each group. Work: the groups'.
     pub fn more(&mut self, g_model: &Model, price: &dyn Fn(&ModelAccount) -> Option<usize>, per_trajectory: f64, beat: &mut dyn FnMut()) -> Work {
         let mut work = Work::default();
         while self.f_model.is_some() && self.read < self.paths.len() && self.fills_unread() {
-            work += self.group(g_model, self.finest, GROUP);
+            work += self.group(g_model, GROUP);
             beat();
         }
         if self.f_model.is_none() || self.read < 2 {
@@ -827,51 +556,39 @@ impl Reading {
         }
         loop {
             let clock = std::time::Instant::now();
-            let (rung, more) = self.plan(price, per_trajectory);
+            let more = self.plan(price, per_trajectory);
             self.priced_s += clock.elapsed().as_secs_f64();
             beat();
-            self.booked = rung;
             if more == 0 {
                 return work;
             }
-            work += self.group(g_model, rung, more * GROUP);
+            work += self.group(g_model, more * GROUP);
             beat();
         }
     }
 
-    /// The least total work (`more`): the rung, and the groups more read on it (none: stop). Precondition: `price` never
-    /// counts more on a smaller A (a ledger's count falls, or stays, as its model error does).
-    fn plan(&self, price: &dyn Fn(&ModelAccount) -> Option<usize>, per_trajectory: f64) -> (usize, usize) {
+    /// The least total work (`more`): the groups more read (none: stop). Precondition: `price` never counts more on a
+    /// smaller A (a ledger's count falls, or stays, as its model error does).
+    fn plan(&self, price: &dyn Fn(&ModelAccount) -> Option<usize>, per_trajectory: f64) -> usize {
         let left = self.paths.len().saturating_sub(self.read);
         let most = left.div_ceil(GROUP);
-        let count = |rung: usize, more: usize| price(&account_of(&self.summary(rung, more))).map_or(MOST_TRAJECTORIES as f64, |c| c as f64) * per_trajectory;
-        let rungs = self.finest..self.rungs;
-        // Stopping: the rung of the least count, the finer where two tie.
-        let (mut stop_rung, mut best) = (self.finest, f64::INFINITY);
-        for rung in rungs.clone() {
-            let c = count(rung, 0);
-            if c < best {
-                (stop_rung, best) = (rung, c);
-            }
-        }
-        let mut choice = (stop_rung, 0);
+        let count = |more: usize| price(&account_of(&summarize(&self.sums, &self.outputs, more))).map_or(MOST_TRAJECTORIES as f64, |c| c as f64) * per_trajectory;
+        let (mut best, mut choice) = (count(0), 0);
         if most == 0 {
             return choice;
         }
-        for rung in rungs {
-            // The count never grows as more is read (A(n) falls with n), so it is at least the count with every group
-            // read: m groups on this rung can cost less than the best so far only where that count's work and their
-            // reading do. Exact: no m that costs less is passed over, and none past the first that cannot is priced.
-            let least = count(rung, left);
-            for m in 1..=most {
-                let reading = self.cost(rung, m);
-                if least + reading >= best {
-                    break;
-                }
-                let total = count(rung, (m * GROUP).min(left)) + reading;
-                if total < best {
-                    (best, choice) = (total, (rung, m));
-                }
+        // The count never grows as more is read (A(n) falls with n), so it is at least the count with every group read:
+        // m groups can cost less than the best so far only where that count's work and their reading do. Exact: no m
+        // that costs less is passed over, and none past the first that cannot is priced.
+        let least = count(left);
+        for m in 1..=most {
+            let reading = self.cost(m);
+            if least + reading >= best {
+                break;
+            }
+            let total = count((m * GROUP).min(left)) + reading;
+            if total < best {
+                (best, choice) = (total, m);
             }
         }
         choice
@@ -882,13 +599,12 @@ impl Reading {
     /// such an output.
     fn fills_unread(&self) -> bool {
         let next = &self.paths[self.read.min(self.paths.len())..];
-        let sums = &self.sums[self.finest];
-        self.outputs.iter().zip(&sums.at).any(|(&t, (n, _))| *n < 2 && next.iter().any(|p| counts(t <= p.reached, p.lost, t)))
+        self.outputs.iter().enumerate().zip(&self.sums.at).any(|((i, &t), (n, _))| *n < 2 && next.iter().any(|p| counts(i < p.points.len(), p.lost, t)))
     }
 
-    /// The account of what is read on the rung booked (module documentation), with every flag. Work: none counted.
+    /// The account of what is read (module documentation), with every flag. Work: none counted.
     pub fn account(&self) -> ModelAccount {
-        let mut account = account_of(&self.summary(self.booked, 0));
+        let mut account = account_of(&summarize(&self.sums, &self.outputs, 0));
         let mut flags = self.flags.clone();
         if let Some(e) = &self.first_failure {
             flags.push(format!("{MODEL_READ_FAILED}：{} 条轨迹的点算不出（首个原因：{e}），读数不含它们", self.failed));
@@ -900,25 +616,11 @@ impl Reading {
 
     /// What the reading did.
     pub fn done(&self) -> Done {
-        let summary = self.summary(self.booked, 0);
+        let summary = summarize(&self.sums, &self.outputs, 0);
         let rows = || summary.iter().filter_map(|(_, r)| r.as_ref()).flatten();
         let largest = rows().map(|&x| error_of(x) / POPULATION_TARGET).fold(0.0, larger);
         let half = rows().map(|x| x.1 / POPULATION_TARGET).fold(0.0, larger);
-        Done {
-            groups: self.groups,
-            trajectories: self.read - self.failed,
-            failed: self.failed,
-            largest,
-            half,
-            grid: self.grid,
-            rungs: self.rungs,
-            booked: self.booked,
-            spacing: self.grid * (1usize << self.booked) as f64,
-            points: self.points,
-            reads: self.reads,
-            build_s: self.build_s,
-            priced_s: self.priced_s,
-        }
+        Done { groups: self.groups, trajectories: self.read - self.failed, failed: self.failed, largest, half, points: self.points, build_s: self.build_s, priced_s: self.priced_s }
     }
 }
 
