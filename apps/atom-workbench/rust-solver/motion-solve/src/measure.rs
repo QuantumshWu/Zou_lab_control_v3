@@ -326,6 +326,75 @@ fn measure() {
     summary.print();
 }
 
+/// The temperatures of the same trajectories at three steps (a tool, tests only; STEPERR_criteria §9): the solve's own
+/// setup, G, schedule, ladder, scout and bought tables for the request, then the numbers of `ZLC_GROUPS` whole groups
+/// run at the ladder's rungs 1 and 0 and at twice rung 0 (τ/2, τ, 2τ of the first rung), the same paths and starts
+/// (common random numbers), read at the outputs with their windows as the solve's runs. Per output and per T_x, T_y,
+/// T_z, T: the three values and the paired differences T(τ) − T(τ/2), T(2τ) − T(τ) with their jackknife SE over the
+/// groups, written to `ZLC_AXES` as a table.
+#[test]
+#[ignore = "a measurement, run by TIME_work steperr s23_axes.ps1"]
+fn axes() {
+    let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k}"));
+    let path = var("ZLC_REQUEST");
+    let seed = std::env::var("ZLC_SEED").ok().map(|x| x.parse::<u64>().unwrap()).unwrap_or(SEED);
+    let groups: usize = var("ZLC_GROUPS").parse().unwrap();
+    let out = var("ZLC_AXES");
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let request = Request::from_native(&serde_json::from_str(&text).unwrap()).unwrap_or_else(|e| panic!("refused: {e}"));
+    let begun = Instant::now();
+    threads::pool().install(|| {
+        let (setup, _) = Setup::of(&request).unwrap();
+        let duration = *request.times_us.last().unwrap();
+        let g = build_g(&setup, duration).unwrap();
+        let (reported, _) = setup.reported(&g).unwrap();
+        let schedule = Schedule::new(&request.times_us, &reported, setup.hbar_over_mass);
+        let (ladder, _) = scout::ladder_of(&setup, &schedule).unwrap();
+        let runner = Runner::new(&setup, &schedule, seed, 2.0 * ladder.rungs[ladder.first]);
+        let (tx, _rx) = channel();
+        let mut outbox = Outbox::new(tx);
+        let (scouted, _) = scout::scout(&runner, &g, &ladder, &mut outbox).unwrap();
+        let mut model = g;
+        model.buy(&scouted.walked).unwrap();
+        let numbers = crate::runs::numbers_of_groups(0, groups);
+        let taus = [ladder.rungs[1], ladder.rungs[0], 2.0 * ladder.rungs[0]];
+        eprintln!("rungs {:?} first {}; taus {taus:?}; {} trajectories; ready at {:.1} s", ladder.rungs.iter().take(4).collect::<Vec<_>>(), ladder.first, numbers.len(), begun.elapsed().as_secs_f64());
+        let tallies: Vec<crate::tally::Tally> = taus
+            .iter()
+            .map(|&tau| {
+                let mut tally = crate::tally::Tally::of_schedule(&schedule, setup.initial());
+                let (runs, _) = runner.run(&model, &numbers, tau);
+                tally.add(runs);
+                eprintln!("τ {tau} run at {:.1} s", begun.elapsed().as_secs_f64());
+                tally
+            })
+            .collect();
+        use motion_stats::Outputs;
+        let pick = |o: &Outputs, q: usize| if q < 3 { o.temperature[q].map(|e| e.value) } else { o.temperature_total.map(|e| e.value) };
+        let mut lines = vec!["t\tq\tT_half\tT_tau\tT_2tau\td_lo\tse_lo\td_hi\tse_hi".to_string()];
+        for &t in schedule.stops.iter().filter(|&&t| t > 0.0) {
+            let read: Vec<(Outputs, Vec<Outputs>)> = tallies.iter().map(|y| { let (o, l, _) = y.leaves(t, &schedule.context); (o, l) }).collect();
+            for q in 0..4 {
+                let v: Vec<Option<f64>> = read.iter().map(|(o, _)| pick(o, q)).collect();
+                let diff = |a: usize, b: usize| -> (f64, f64) {
+                    let (Some(x), Some(y)) = (v[a], v[b]) else { return (f64::NAN, f64::NAN) };
+                    let parts: Vec<f64> = read[a].1.iter().zip(&read[b].1).filter_map(|(la, lb)| Some(pick(la, q)? - pick(lb, q)?)).collect();
+                    let k = parts.len() as f64;
+                    let mean = parts.iter().sum::<f64>() / k;
+                    let se = ((k - 1.0) / k * parts.iter().map(|p| (p - mean) * (p - mean)).sum::<f64>()).sqrt();
+                    (x - y, se)
+                };
+                let (lo, slo) = diff(1, 0);
+                let (hi, shi) = diff(2, 1);
+                let f = |x: Option<f64>| x.map_or("NaN".to_string(), |x| format!("{x:.4}"));
+                lines.push(format!("{t}\t{}\t{}\t{}\t{}\t{lo:.4}\t{slo:.4}\t{hi:.4}\t{shi:.4}", ["Tx", "Ty", "Tz", "T"][q], f(v[0]), f(v[1]), f(v[2])));
+            }
+        }
+        std::fs::write(&out, lines.join("\n") + "\n").unwrap();
+        eprintln!("written to {out} at {:.1} s", begun.elapsed().as_secs_f64());
+    });
+}
+
 /// The fates of numbered trajectories (a tool, tests only): the solve's own setup, G, schedule, ladder, scout and
 /// bought tables for the request, then the trajectories of the numbers `ZLC_NUMBERS` ("a..b") run on the ladder's
 /// rung `ZLC_RUNG` to `ZLC_END` µs (default the run's end), their fates written to `ZLC_FATES` as
