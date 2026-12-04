@@ -159,22 +159,30 @@ fn by_kind(s: &Solution, summary: &mut Summary) {
 }
 
 /// The result's shown numbers and their accounts as JSON (`ZLC_DUMP`): per output the time, the rows P (held and in
-/// each state), the loss, the shown error, T per axis and total with their errors, the mean velocity and the push with
-/// their errors -- what a comparison of two engines reads.
+/// each state), the loss, the shown error, the rows' largest A (the ledger's, model error and strict part; null where no
+/// row is booked), T per axis and total with their errors, the mean velocity and the push with their errors -- what a
+/// comparison of two engines reads.
 fn dump(s: &Solution, times: &[f64], file: &str) {
     let opt = |x: Option<f64>| x.map_or("null".to_string(), |v| format!("{v:e}"));
     let list = |v: &[f64]| v.iter().map(|x| format!("{x:e}")).collect::<Vec<_>>().join(",");
+    let mut rows_a: Vec<Option<f64>> = vec![None; s.populations.len()];
+    for l in s.approximations.looks().iter().filter(|l| matches!(l.quantity, Quantity::Row(_))) {
+        if let Some(a) = rows_a.get_mut(l.output) {
+            *a = Some(a.map_or(l.account.model, |x: f64| x.max(l.account.model)));
+        }
+    }
     let mut out = String::from("{\"outputs\":[");
     for k in 0..s.populations.len() {
         if k > 0 {
             out.push(',');
         }
         out += &format!(
-            "{{\"t\":{:e},\"P\":[{}],\"loss\":{:e},\"error\":{},\"T\":[{}],\"T_err\":[{}],\"T_total\":{},\"T_total_err\":{},\"v\":[{}],\"v_err\":[{}],\"push\":[{}],\"push_err\":[{}]}}",
+            "{{\"t\":{:e},\"P\":[{}],\"loss\":{:e},\"error\":{},\"rows_A\":{},\"T\":[{}],\"T_err\":[{}],\"T_total\":{},\"T_total_err\":{},\"v\":[{}],\"v_err\":[{}],\"push\":[{}],\"push_err\":[{}]}}",
             times.get(k).copied().unwrap_or(f64::NAN),
             list(&s.populations[k]),
             s.loss_probability[k],
             opt(s.estimated_errors[k]),
+            opt(rows_a[k]),
             s.temperature_uk[k].iter().map(|x| opt(*x)).collect::<Vec<_>>().join(","),
             s.temperature_errors_uk[k].iter().map(|x| opt(*x)).collect::<Vec<_>>().join(","),
             opt(s.temperature_total_uk[k]),
