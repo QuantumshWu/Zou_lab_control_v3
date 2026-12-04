@@ -13,6 +13,14 @@
 //! - **Order**: a level's runs are added in their numbers' order, so every sum is the same bit for bit whatever the
 //!   threads and however the runs were chunked. The groups are numbered from 0 without a gap (trajectory number /
 //!   `GROUP`): every level runs whole groups from the first.
+//! - **Memory** does not grow with the readings (they are let go) but does with the groups: per reading time and group
+//!   one sum (`motion_stats::GroupSums`): the counts, the 32 rows and per axis the window's mean square, its Legendre
+//!   coefficients and their squares (at most 14 each: the degree p ≤ 13 at a window of one period, `shape_degree`)
+//!   and the push -- 128 numbers, about 1.3 kB with the vectors' headers. A level of g groups read at m outputs holds
+//!   about 1.3 kB·g·m: the reference scenes (≤ 201 outputs, ≤ 103 groups) under 30 MB; the contract's worst (2000
+//!   outputs, 2048 groups at `MOST_TRAJECTORIES`) about 5 GB. The pilot keeps each level it ran and a copy of each
+//!   level that may stand (`Settled::tally`), so its peak is a few such levels at its own, smaller, counts. Besides:
+//!   per run its outcome without readings (a few hundred bytes), and per listed output the held atoms' (r, κ).
 
 use crate::model_error::Path;
 use crate::observe::{group_of, observation_at, reading_at, Schedule};
