@@ -88,6 +88,35 @@ fn a_point_reads_the_steady_states_and_carries_to_d() {
     assert!(off <= bound, "a carry over many relaxation times reaches d: {off:e} against {bound:e}");
 }
 
+/// The points made a stretch at a time and carried as they come give the readings and the work of every point made
+/// first and carried after (the stretch past the longest path), bit for bit: paths of unequal length, one lost.
+#[test]
+fn the_reading_in_stretches_is_the_reading_made_whole() {
+    let request = testing::scene("standing-1d");
+    let (setup, _) = Setup::of(&request).unwrap();
+    let duration = *request.times_us.last().unwrap();
+    let memory = |node: &Node, blocks: &[Vec<usize>]| memory_at(node, blocks);
+    let ground = Retained { states: (0..motion_atom::GROUND).collect() };
+    let (g_model, _) = Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), ground, duration, &memory).unwrap();
+    let f_model = build_f(&setup, duration).unwrap();
+    let path = |number: u64, points: usize, lost: Option<f64>| Path {
+        number,
+        points: (0..points).map(|k| (k as f64, [0.0, 0.0, 0.01 * (number as f64 + k as f64)], [0.0, 0.0, 0.5 + 0.1 * k as f64])).collect(),
+        lost,
+    };
+    let paths = vec![path(0, 7, None), path(1, 3, Some(2.5)), path(2, 5, None)];
+    let (whole, w_whole) = read_in_stretches(&g_model, &f_model, setup.hbar_over_mass, &paths, 7);
+    for stretch in [1, 2, 3] {
+        let (streamed, w) = read_in_stretches(&g_model, &f_model, setup.hbar_over_mass, &paths, stretch);
+        assert_eq!(w.0.to_bits(), w_whole.0.to_bits(), "the work, stretch {stretch}");
+        for (a, b) in streamed.iter().zip(&whole) {
+            let (a, b) = (a.as_ref().unwrap(), b.as_ref().unwrap());
+            assert_eq!((&a.at, a.frozen, a.lost), (&b.at, b.frozen, b.lost), "stretch {stretch}");
+        }
+    }
+    assert_eq!(whole[1].as_ref().unwrap().at.len(), 2, "a reading at every point after the start");
+}
+
 fn readings(at: Vec<(f64, f64, f64)>, lost: Option<f64>) -> Readings {
     let row = |x: f64| std::array::from_fn(|s| if s == 0 { x } else { 0.0 });
     Readings { at: at.into_iter().map(|(t, r4, r6)| (t, [row(r4), row(r6)])).collect(), frozen: [[0.0; STATES]; 2], lost }

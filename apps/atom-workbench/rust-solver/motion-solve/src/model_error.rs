@@ -261,63 +261,99 @@ impl Point {
     }
 }
 
-/// One trajectory's readings from its points (module documentation). Work: the carries' and the readings'.
-fn carried(path: &Path, points: Vec<Point>, frozen: [[f64; STATES]; 2]) -> (Readings, Work) {
-    let mut work = Work::default();
-    let n2 = points[0].g.len();
-    let mut delta = [vec![C64::ZERO; n2], vec![C64::ZERO; n2]];
-    let mut at = Vec::with_capacity(points.len() - 1);
-    for i in 1..points.len() {
-        let dt = path.points[i].0 - path.points[i - 1].0;
-        let mut reading = [[0.0; STATES]; 2];
-        for k in 0..ORDERS.len() {
-            let (next, w) = points[i - 1].carry(&delta[k], k, dt);
-            work += w;
-            delta[k] = next;
-            let (r, w) = points[i].read(&delta[k], k);
-            work += w;
-            reading[k] = r;
-        }
-        at.push((path.points[i].0, reading));
-    }
-    (Readings { at, frozen, lost: path.lost }, work)
+/// One trajectory's reading in progress (`read_group`): the last point made (its decomposition carries δ to the next),
+/// δ per order, the readings so far, the start's frozen readings, and the carries' and readings' work.
+struct Carrying {
+    last: Option<Point>,
+    delta: [Vec<C64>; 2],
+    at: Vec<(f64, [[f64; STATES]; 2])>,
+    frozen: [[f64; STATES]; 2],
+    /// The carries' and the readings' work, in the path's order.
+    carried: Work,
 }
 
-/// One group's paths read, their points made in parallel (module documentation). Per path its readings or the reason
-/// a point failed. Work: summed in the paths' order.
-fn read_group(g_model: &Model, f_model: &Model, hbar_over_mass: f64, paths: &[Path]) -> (Vec<Result<Readings, String>>, Work) {
-    let jobs: Vec<(usize, usize)> = paths.iter().enumerate().flat_map(|(i, p)| (0..p.points.len()).map(move |k| (i, k))).collect();
-    let made: Vec<Result<(Point, Option<[[f64; STATES]; 2]>, Work), String>> = jobs.par_iter().map(|&(i, k)| point(g_model, f_model, hbar_over_mass, paths[i].points[k], k == 0)).collect();
-    let mut per_path: Vec<Result<(Vec<Point>, [[f64; STATES]; 2]), String>> = paths.iter().map(|p| Ok((Vec::with_capacity(p.points.len()), [[0.0; STATES]; 2]))).collect();
-    let mut work = Work::default();
-    for (&(i, _), m) in jobs.iter().zip(made) {
-        match (m, &mut per_path[i]) {
-            (Ok((point, frozen, w)), Ok((points, f))) => {
-                work += w;
-                if let Some(z) = frozen {
-                    *f = z;
-                }
-                points.push(point);
-            }
-            (Err(e), slot @ Ok(_)) => *slot = Err(e),
-            (_, Err(_)) => {}
+impl Carrying {
+    /// The point k of `path` taken in turn (module documentation): at the start δ = 0 and the frozen readings kept;
+    /// after it δ carried over the step from the last point and read here.
+    fn take(&mut self, path: &Path, k: usize, point: Point, frozen: Option<[[f64; STATES]; 2]>) {
+        if let Some(z) = frozen {
+            self.frozen = z;
         }
-    }
-    let read: Vec<(Result<Readings, String>, Work)> = per_path
-        .into_par_iter()
-        .zip(paths.par_iter())
-        .map(|(made, path)| match made {
-            Ok((points, frozen)) => {
-                let (r, w) = carried(path, points, frozen);
-                (Ok(r), w)
+        match &self.last {
+            None => self.delta = [vec![C64::ZERO; point.g.len()], vec![C64::ZERO; point.g.len()]],
+            Some(last) => {
+                let dt = path.points[k].0 - path.points[k - 1].0;
+                let mut reading = [[0.0; STATES]; 2];
+                for o in 0..ORDERS.len() {
+                    let (next, w) = last.carry(&self.delta[o], o, dt);
+                    self.carried += w;
+                    self.delta[o] = next;
+                    let (r, w) = point.read(&self.delta[o], o);
+                    self.carried += w;
+                    reading[o] = r;
+                }
+                self.at.push((path.points[k].0, reading));
             }
-            Err(e) => (Err(e), Work::default()),
-        })
+        }
+        self.last = Some(point);
+    }
+}
+
+/// One group's paths read (module documentation), per path its readings or the reason a point failed. The points are
+/// made in parallel a stretch of each path at a time -- as many points of each path as there are threads, so every
+/// round keeps every thread busy -- and each path carried through its stretch at once, so only the last point of
+/// each path outlives its round: the memory held is the threads' count of points per path, whatever the number of
+/// outputs (each point holds its decompositions and F's series, about 1 MB on the 3D PGC example: 1001 outputs held
+/// whole took 9 GB). The readings and the work are those of making every point first and carrying after, bit for bit.
+/// Work: summed in the paths' order, each path's points first, then the carries and readings.
+fn read_group(g_model: &Model, f_model: &Model, hbar_over_mass: f64, paths: &[Path]) -> (Vec<Result<Readings, String>>, Work) {
+    read_in_stretches(g_model, f_model, hbar_over_mass, paths, rayon::current_num_threads().max(1))
+}
+
+/// `read_group` with `stretch` points of each path a round.
+fn read_in_stretches(g_model: &Model, f_model: &Model, hbar_over_mass: f64, paths: &[Path], stretch: usize) -> (Vec<Result<Readings, String>>, Work) {
+    let mut carrying: Vec<Result<Carrying, String>> = paths
+        .iter()
+        .map(|_| Ok(Carrying { last: None, delta: Default::default(), at: Vec::new(), frozen: [[0.0; STATES]; 2], carried: Work::default() }))
         .collect();
-    let mut out = Vec::with_capacity(read.len());
-    for (r, w) in read {
+    // Each path's points' work in its order, those before a failure included (summed below in the paths' order).
+    let mut made_work: Vec<Vec<Work>> = paths.iter().map(|_| Vec::new()).collect();
+    let longest = paths.iter().map(|p| p.points.len()).max().unwrap_or(0);
+    for from in (0..longest).step_by(stretch) {
+        let jobs: Vec<(usize, usize)> = paths
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| carrying[*i].is_ok())
+            .flat_map(|(i, p)| (from..(from + stretch).min(p.points.len())).map(move |k| (i, k)))
+            .collect();
+        let made: Vec<Result<(Point, Option<[[f64; STATES]; 2]>, Work), String>> = jobs.par_iter().map(|&(i, k)| point(g_model, f_model, hbar_over_mass, paths[i].points[k], k == 0)).collect();
+        let mut per_path: Vec<Vec<(usize, Result<(Point, Option<[[f64; STATES]; 2]>, Work), String>)>> = paths.iter().map(|_| Vec::new()).collect();
+        for (&(i, k), m) in jobs.iter().zip(made) {
+            per_path[i].push((k, m));
+        }
+        carrying.par_iter_mut().zip(made_work.par_iter_mut()).zip(per_path).zip(paths.par_iter()).for_each(|(((slot, works), made), path)| {
+            for (k, m) in made {
+                let Ok(c) = slot else { return };
+                match m {
+                    Ok((point, frozen, w)) => {
+                        works.push(w);
+                        c.take(path, k, point, frozen);
+                    }
+                    Err(e) => *slot = Err(e),
+                }
+            }
+        });
+    }
+    let mut work = Work::default();
+    for &w in made_work.iter().flatten() {
         work += w;
-        out.push(r);
+    }
+    let mut out = Vec::with_capacity(paths.len());
+    for (c, path) in carrying.into_iter().zip(paths) {
+        out.push(c.map(|c| {
+            work += c.carried;
+            Readings { at: c.at, frozen: c.frozen, lost: path.lost }
+        }));
     }
     (out, work)
 }
