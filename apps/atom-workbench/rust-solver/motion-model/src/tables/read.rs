@@ -1900,7 +1900,8 @@ fn lean_key(j0: usize, j: usize) -> usize {
 /// The lean node's error beside the full node's [values, gradients], relative to each kind's largest
 /// value (the tails' unit): per term (`LeanSeg::err`) the Chebyshev degrees m'..m cut and the single-precision table's
 /// rounding, times the term's coefficient |φψ| (values) and |∇(φψ)| plus |φψ|·|∇s| (gradients, the slope's degree
-/// weight d² with the piece's 2/(b − a)). Σ over terms of the largest element's bound ≥ the largest element's sum.
+/// weight d² with the piece's 2/(b − a)), on the jump kind times the segment's largest W_g (the node's jump
+/// elements carry W_e). Σ over terms of the largest element's bound ≥ the largest element's sum.
 fn lean_err(fold: &FoldPlan, tables: &Tables, piece: usize, sc: &TableScratch, ranges: &[([usize; 2], [usize; 2])], grad_s: &[f64; 3], most: &[[f64; 2]; KINDS]) -> [f64; 2] {
     let gs = (grad_s[0] * grad_s[0] + grad_s[1] * grad_s[1] + grad_s[2] * grad_s[2]).sqrt();
     let mut acc = [[0.0f64; 2]; 2];
@@ -1910,6 +1911,13 @@ fn lean_err(fold: &FoldPlan, tables: &Tables, piece: usize, sc: &TableScratch, r
             TableTarget::Jump => 1,
             TableTarget::Lift => continue,
         };
+        // A jump element is written times its W_e (`lean_write`) and the jump kind's largest is taken after it: the
+        // segment's bound carries the largest W_g of its tables' groups (≥ every W_e it writes), as the tails do.
+        let w = match kind {
+            0 => 1.0,
+            _ => seg.tables.iter().map(|&t| sc.weights[fold.tables[t as usize].group as usize]).fold(0.0, larger),
+        };
+        let mut seg_acc = [0.0f64; 2];
         for &(jfrom, jto) in ranges {
         let (j0, j) = (jfrom[kind], jto[kind]);
         if j0 >= j {
@@ -1930,12 +1938,13 @@ fn lean_err(fold: &FoldPlan, tables: &Tables, piece: usize, sc: &TableScratch, r
                     let c = (phi * psi).abs();
                     let gc = (0..3).map(|i| (dphi[i] * psi + phi * dpsi[i]).norm_sqr()).sum::<f64>().sqrt();
                     let [e0, e2] = ls.err[(kp * rz + kz) * nj + jj - j0];
-                    acc[kind][0] += c * e0;
-                    acc[kind][1] += gc * e0 + c * gs * e2;
+                    seg_acc[0] += c * e0;
+                    seg_acc[1] += gc * e0 + c * gs * e2;
                 }
             }
         }
         }
+        acc[kind] = [acc[kind][0] + w * seg_acc[0], acc[kind][1] + w * seg_acc[1]];
     }
     let _ = tables;
     let mut out = [0.0f64; 2];
