@@ -179,7 +179,7 @@ pub(crate) struct ModelAccount {
     /// order at every time: the booked one prices the pilot and the product's chase (the room the step error and the
     /// statistics keep), the read one is the shown error's and the flags' (FINAL §2.7: the true A is reported).
     pub times: Vec<(f64, Vec<(Quantity, f64, f64)>)>,
-    /// What the reading says besides its numbers (`MODEL_INVALID`, `MODEL_CAPPED`, `MODEL_READ_FAILED`): the ledger
+    /// What the reading says besides its numbers (`MODEL_INVALID`, `MODEL_READ_FAILED`): the ledger
     /// flags each (reader: `product::ledger`, then the result's notes).
     pub flags: Vec<String>,
 }
@@ -207,10 +207,6 @@ pub(crate) const UNMEASURED: &str = "模型误差尚未测得";
 
 /// The flag of the early signal (FINAL §2.7): the 8-state expansion does not converge on the first group's starts.
 pub(crate) const MODEL_INVALID: &str = "8 态模型在这里不成立";
-
-/// The flag of the rows whose model error passes the cap ε/√2 (FINAL §2.7): booked at the cap, the target not reached
-/// for the model's reason.
-pub(crate) const MODEL_CAPPED: &str = "目标未达到，原因是模型误差";
 
 /// The flag of a model error reading that failed in part or whole (F not built, a point not made).
 pub(crate) const MODEL_READ_FAILED: &str = "模型误差读法失败";

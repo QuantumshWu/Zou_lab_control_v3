@@ -26,7 +26,9 @@
 //!   stood level's. A ledger with no count at any reading (no room at that level: tilt0's first level, its loss's step
 //!   error 4.4 targets) cannot price a group, and the reading waits for the next (FINAL §2.7).
 //! - **The booking**: min(A, ε/√2) in the account (FINAL §2.6: the step error and the statistics keep the room
-//!   √(ε² − ε²/2)); the true A is reported, each row beyond the cap flagged `MODEL_CAPPED`.
+//!   √(ε² − ε²/2)); the true A is reported. The cap is the chase's own booking, not a verdict: no words are said for
+//!   it (FINAL §2.7, step 13). Where the whole account of a look is beyond its target, the ledger's flag says so with
+//!   its parts; a model error past the cap within the target is a number in the ledger's items alone.
 //! - **The early signal** (CHECK8 §7.4): on the first group's starts, where the next order's change of the frozen
 //!   reading, max_s |Z₆ − Z₄|, exceeds the reading itself, max_s |Z₄ − G| (Z_m = N_m(p_m)), the series does not converge
 //!   there: flagged `MODEL_INVALID` at once (the interim checkpoints carry it).
@@ -38,7 +40,7 @@
 
 mod series;
 
-use crate::looks::{ModelAccount, MODEL_CAPPED, MODEL_INVALID, MODEL_READ_FAILED};
+use crate::looks::{ModelAccount, MODEL_INVALID, MODEL_READ_FAILED};
 use crate::setup::Setup;
 use motion_atom::STATES;
 use motion_core::units::{CONFIDENCE, GROUP, MOST_TRAJECTORIES, POPULATION_TARGET, UNIT_ROUNDOFF};
@@ -366,12 +368,11 @@ fn error_of((reading, se, next): (f64, f64, f64)) -> f64 {
     reading.abs() + CONFIDENCE * se + next
 }
 
-/// The account of a summary: per output each row's A booked at min(A, ε/√2); the rows beyond the cap flagged with
-/// their true A.
+/// The account of a summary: per output each row's A booked at min(A, ε/√2) and its true A (module documentation:
+/// the cap is said nowhere).
 fn account_of(summary: &Summary) -> ModelAccount {
     let cap = POPULATION_TARGET / std::f64::consts::SQRT_2;
     let mut account = ModelAccount::default();
-    let mut beyond: Vec<(f64, usize, f64)> = Vec::new();
     for (t, rows) in summary {
         let Some(rows) = rows else { continue };
         let entries = rows
@@ -379,19 +380,10 @@ fn account_of(summary: &Summary) -> ModelAccount {
             .enumerate()
             .map(|(s, &x)| {
                 let a = error_of(x);
-                if a > cap {
-                    beyond.push((a, s, *t));
-                }
                 (Quantity::Row(s), a.min(cap), a)
             })
             .collect();
         account.times.push((*t, entries));
-    }
-    if let Some(&(a, s, t)) = beyond.iter().max_by(|x, y| x.0.total_cmp(&y.0)) {
-        account.flags.push(format!(
-            "{MODEL_CAPPED}：{} 个布居读数的模型误差超过目标/√2 = {cap:.3e}，最大 A = {a:.3e}（第 {s} 态，t = {t} µs），记账按封顶",
-            beyond.len()
-        ));
     }
     account
 }

@@ -93,8 +93,9 @@ fn readings(at: Vec<(f64, f64, f64)>, lost: Option<f64>) -> Readings {
     Readings { at: at.into_iter().map(|(t, r4, r6)| (t, [row(r4), row(r6)])).collect(), frozen: [[0.0; STATES]; 2], lost }
 }
 
-/// The account: those lost count zero, those failed not at all; A = |mean| + z·se + |next − mean|; booked at ε/√2
-/// with the true A flagged beyond it.
+/// The account: those lost count zero, those failed not at all; A = |mean| + z·se + |next − mean|; booked at ε/√2,
+/// the true A reported, and no words for the cap (the chase's own booking; only the whole account against the target
+/// is said, by the ledger's flag).
 #[test]
 fn the_account_counts_the_lost_as_zero_and_caps_at_the_target_over_root_two() {
     let read = vec![readings(vec![(1.0, 0.02, 0.021), (2.0, 0.02, 0.02)], None), readings(vec![(1.0, 0.04, 0.04)], Some(1.5)), readings(vec![(1.0, 0.0, 0.0)], None)];
@@ -115,8 +116,7 @@ fn the_account_counts_the_lost_as_zero_and_caps_at_the_target_over_root_two() {
     assert_eq!(account.error(1.0, Quantity::Row(0)), Some(cap));
     assert_eq!(account.reported(1.0, Quantity::Row(0)), Some(a1), "the true A reported");
     assert_eq!(account.error(1.0, Quantity::Row(1)), Some(0.0));
-    assert_eq!(account.flags.len(), 1);
-    assert!(account.flags[0].starts_with(MODEL_CAPPED) && !account.flags[0].contains('；'));
+    assert!(account.flags.is_empty(), "A past the cap is a number in the ledger, not words: {:?}", account.flags);
     // One more group carries the standard errors as N^{−1/2}.
     let more = summarize(&read, &[0.0, 1.0, 2.0], GROUP);
     assert!((more[0].1.as_ref().unwrap()[0].1 - se * (3.0f64 / 11.0).sqrt()).abs() < 1e-15);
@@ -179,7 +179,7 @@ fn a_group_counting_where_the_error_is_unread_is_read() {
 fn the_reading_goes_on_where_reading_on_brings_the_error_under_the_cap() {
     let cap = POPULATION_TARGET / std::f64::consts::SQRT_2;
     let reading = one_group;
-    let price = |account: &ModelAccount| Some(if account.flags.is_empty() { 100 } else { 1000 });
+    let price = |account: &ModelAccount| Some(if account.reported(1.0, Quantity::Row(0)).is_some_and(|a| a > cap) { 1000 } else { 100 });
     // x = cap·√7: A now 2·cap, under the cap from four groups more on (A = 2·cap/√5); one group more alone saves nothing.
     let x = cap * 7.0f64.sqrt();
     assert!(reading(0.0, x, 4, 10.0).reads_on(&price, 1.0), "the excess is the statistics': reading on brings it under");
