@@ -22,6 +22,17 @@ use motion_atom::{Depths, Quadratic, GROUND};
 use motion_core::{Purpose, Stream, Vec3, Work, C64, COMPLEX, ELEMENTARY};
 use motion_model::{Making, Model, Node, Walked};
 
+/// The pieces (stretches between jumps) one step may take before it is refused and halved. Basis: a guard against a
+/// step that never ends, not an accuracy setting -- pieces ≈ 1 + R·τ for a jump rate R, and a step the pilot's τ/2τ
+/// read lets stand has R·τ ≪ 1; a step past 10⁴ jumps is halved (`trajectory::advance`) until it fits, the same
+/// trajectory at a shorter step.
+const MOST_PIECES: usize = 10_000;
+
+/// A jump's time is found to this share of the step, and a piece that ends this close to the step's end ends it
+/// (dimensionless). Basis: 4500 u, above the root finder's round-off on a log-norm of order one, and eight orders below
+/// the kernel's tolerance (`units::KERNEL_TOLERANCE`), so the time it moves (≤ 10⁻¹²·τ per jump) books nothing.
+const JUMP_TIME: f64 = 1e-12;
+
 /// The scheme's own refusal of a step (spec §9): the step is halved; refused down to the time's round-off, the
 /// trajectory fails.
 #[derive(Clone, Debug, PartialEq)]
@@ -403,7 +414,7 @@ impl Step {
         let mut pieces = 0usize;
         loop {
             pieces += 1;
-            if pieces > 10_000 {
+            if pieces > MOST_PIECES {
                 return Err(refuse("the kernel's step does not end".into()));
             }
             let len = tau - s_a;
@@ -433,7 +444,7 @@ impl Step {
                     }
                     closed.start(&x_seg);
                     let target = log_threshold - law_a;
-                    let jump = closed.jump(target, len, 1e-12 * tau);
+                    let jump = closed.jump(target, len, JUMP_TIME * tau);
                     let end = jump.unwrap_or(len);
                     let kick = closed.kick_on(0.0, end, 0.0);
                     kernel_err += closed.est.max(tol) * end;
@@ -468,7 +479,7 @@ impl Step {
                 whole.reuse = s_a > 0.0;
                 whole.run(&inp);
                 let target = log_threshold - law_a;
-                let jump = whole.jump_time(&inp, target, 1e-12 * tau);
+                let jump = whole.jump_time(&inp, target, JUMP_TIME * tau);
                 let centre = whole.centre[..n].to_vec();
                 let end = jump.unwrap_or(len);
                 kernel_err += whole.booked.max(tol) * end;
@@ -584,7 +595,7 @@ impl Step {
                 work += 6.0 * ELEMENTARY + 60.0;
                 return Ok(Stepped { deviation: deviation(&mid, tau, kernel_err), unresolved: false, lost: Some(t), readings, photons, walked, path: Some(path), work: Work(work) });
             }
-            if s_a >= tau * (1.0 - 1e-12) {
+            if s_a >= tau * (1.0 - JUMP_TIME) {
                 x_mid.get_or_insert_with(|| x_a.clone());
                 break;
             }

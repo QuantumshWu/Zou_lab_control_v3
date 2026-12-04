@@ -161,7 +161,11 @@ fn drawn_count(looks: &[Look], draw: Option<(&[Drift], f64, f64)>, read_on: usiz
 /// its target; the SE carried as read (each look's se² is unbiased for σ²/n and the count linear in it; a draw of σ
 /// shared by the looks overpriced the measured counts by 44 %, the binding look's se being the family's extreme
 /// already). A draw whose room is gone or whose stop is beyond the cap counts the cap. None where the read itself is
-/// not standable (`stop_count`'s none). Also the count on the read itself. Work: 41 counts, in parallel; none counted.
+/// not standable (`stop_count`'s none). Also the count on the read itself. The grid's basis: the mean is a price (it
+/// prices the pilot's levels against each other), never a booked error, so its error moves speed alone; the trapezoid
+/// on the normal weight is exact to e^{−2π²/h²} (h = 1/4: below round-off) for a smooth count, the tail |z| > 5
+/// weighs 5.7·10⁻⁷, and a count's integer steps cost at most h/2 of the change across one step of the grid. Work: 41
+/// counts, in parallel; none counted.
 pub(crate) fn expected_count(looks: &[Look], drifts: &[Drift], read_on: usize, start: usize) -> Option<(f64, usize)> {
     use rayon::prelude::*;
     assert_eq!(looks.len(), drifts.len(), "one drift per look");

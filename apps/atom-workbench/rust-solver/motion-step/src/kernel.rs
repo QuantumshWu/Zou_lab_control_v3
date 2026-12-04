@@ -22,6 +22,12 @@ use motion_core::C64;
 /// The Taylor terms of e^{Ω₁} on a gap.
 const TAYLOR: usize = 3;
 
+/// The turn |ω|τ over the step below which a coupling entry is integrated by its own series rather than as Ĝ ⊘ iω
+/// (dimensionless). Basis: the series φ(x) = Σ_{k<8} x^k/(k+1)!, x = iω·dt with dt ≤ τ, is cut at |x|⁸/9! ≤ 1.1·10⁻¹⁶
+/// below it; above it the regular form's difference M(s_b) − M(s_a) loses u/(|ω|·dt) ≤ u·τ/(0.05·dt) to cancellation,
+/// far below the kernel's tolerance for any node gap the rule lays. The switch moves no error past round-off.
+const SMALL_TURN: f64 = 0.05;
+
 /// e^{a + ib} for every (a, b), branch-free: exp by 2^k·e^r (|r| ≤ ln2/2, degree 13), sin/cos by Cody–Waite reduction
 /// to |r| ≤ π/4 (degrees 15/16) and the quadrant's signs as arithmetic; four values a step on 256-bit registers, the
 /// rest one by one, the same operations.
@@ -482,7 +488,7 @@ impl Kernel {
                 self.has_coupling = true;
                 let omega = self.lam[a] - self.lam[b] - C64::real(nu);
                 let g = C64::new(0.0, -1.0) * s * ph;
-                if omega.abs() * tau.max(0.25) < 0.05 {
+                if omega.abs() * tau < SMALL_TURN {
                     self.small.push((a as u8, b as u8, ki as u8, g, omega));
                 } else {
                     let iw = C64::new(-omega.im, omega.re);

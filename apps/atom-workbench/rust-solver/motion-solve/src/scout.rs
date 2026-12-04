@@ -30,7 +30,8 @@ use motion_model::{Model, Walked};
 use motion_stats::Read;
 use motion_step::{stable, Outcome, Stability, Trajectory};
 
-/// The scout's groups: 11, the pilot's 88 trajectories 【R2 §2.3】 (a constant derived from the pilot's size).
+/// The scout's groups: 11 of `GROUP`, the pilot's first 88 trajectories. Source: the spec (FINAL_8state_pipeline §2.2, §2.6;
+/// 【R2 §2.3】); its pairs read only the first level's choice, which the pilot's own reads then correct.
 pub(crate) const SCOUT_GROUPS: usize = 11;
 
 /// The scout's result (spec §2).

@@ -75,7 +75,9 @@ pub const MAP_AGAIN: f64 = 0.4;
 pub const ANDERSON: usize = 5;
 /// The whole Anderson windows without a new least change past which an iteration has stopped converging
 /// (`16_refold_paths.md` §3): 4·(`ANDERSON` + 1) steps (Walker–Ni's window restarts). Source: the prototype
-/// [s:refold.rs l.859–879]; its derivation open (`21_open.md`).
+/// [s:refold.rs l.859–879]. It moves speed alone, never an error: a map called stalled leaves τ_mem infinite
+/// (`memory_at`), and the split's prior then takes the whole run as its horizon (`split::choose_terms`, min(T, τ_mem)),
+/// the bound that folds the fewest terms; too small a count costs a slower model, too large the stalled iterations.
 pub const STALLED_WINDOWS: usize = 4;
 
 // ---------------------------------------------------------------------------------------------------------------------

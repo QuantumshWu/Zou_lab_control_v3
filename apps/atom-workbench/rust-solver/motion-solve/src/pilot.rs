@@ -304,7 +304,10 @@ fn time_read(g: usize, work: &mut Work, value: &dyn Fn(Option<usize>) -> Option<
     let magnitude: f64 = leave.iter().map(|x| gf * full.abs() + (gf - 1.0) * x.abs()).sum();
     let (sum, squares) = own.iter().fold((0.0, 0.0), |(s, q2), x| (s + x, q2 + x * x));
     // An estimate within its own rounding is none: zero, as one whose values are all zero reads. The rounding of the
-    // products' sums: γ over the g terms of each sum, the products and the subtraction (`units::rounding`).
+    // products' sums (`units::rounding`, γ_k = ku/(1 − ku), γ_a + γ_b ≤ γ_{a+b}), M = Σ m_i ≥ Σ|own_i|: each own_i
+    // two products and a subtraction, γ_3·m_i; `sum` g − 1 additions more, γ_{g+2}·M, so sum² within
+    // (2γ_{g+2} + γ_1)·M²; `squares` each own_i² within (2γ_3 + γ_1)·m_i², summed γ_{g+6}·M²; their difference γ_1 of
+    // 2M². In all γ_{3g+13}·M² ≤ 3γ_{g+7}·M², the floor.
     let floor = 3.0 * rounding(g + 7) * magnitude * magnitude;
     let rounded = |x: f64| if x.abs() <= floor { 0.0 } else { x };
     let x = rounded(sum * sum - squares) / (gf * (gf - 1.0));
