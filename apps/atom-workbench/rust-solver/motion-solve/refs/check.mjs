@@ -23,7 +23,9 @@
 //   loss         √(L(1 − L)/N), N = motion.trajectories (a Bernoulli mean);
 //   population   √(p(1 − p)/N_held), N_held = N(1 − L): the variance of a [0, 1]-valued mean is at most p(1 − p), so
 //   and group    this bounds SE from above -- it can only make the first rule more lenient, by at most 1/√N_held;
-//   meanVelocity √(k_B T_a/m)/√N_held; meanPosition(Average) the distribution's own spread over √N_held;
+//   meanVelocity and meanPosition(Average) the distribution's own spread over √N_held (the result gives no mean
+//                velocity since 2026-12-04: it is read, as the mean position, off the momentum distribution at the
+//                outputs that have one);
 //   trapFrequency 0 (deterministic).
 // Every constant below is z = 2, the confidence of the solver's own statistics (SPEC §0), or follows from it: the
 // share of outputs a Gaussian error leaves beyond zσ, 2Φ(−z) = 4.55 %; the level a test rejects at, Φ(−z) = 2.28 %;
@@ -206,7 +208,7 @@ export function consistency(outputs,looks=1){
 /** One expectation against one result: rows per series, totals, the verdict. */
 export function check(e,result,request){
   const r=result,m=r.motion??{},N=m.trajectories??NaN,loss=m.lossProbability??[],errors=r.populationAccuracy?.sampleErrors??[];
-  const tLedger=r.diagnostics?.approximations?.totals?.temperature?.error??0,mass=request?.model?.motion?.massKg;
+  const tLedger=r.diagnostics?.approximations?.totals?.temperature?.error??0;
   const k=s=>r.states.indexOf(s),held=i=>N*(1-(loss[i]??0));
   // The expectations' populations are the held atom's p; a motion result's rows are P = p·(1 − L) (FINAL §2.6), its
   // sample error E bounding P's and L's errors there: p = P/(1 − L), |δp| ≤ E·(1 + p)/(1 − L) (δp = (δP + p·δL)/(1 − L)).
@@ -236,7 +238,8 @@ export function check(e,result,request){
           if(s.regime==='classical'&&!m.classical[i])o.judge=false;break;}
         case 'Tincrease':{({x,se}=temperature(s,i));x-=temperature(s,0).x;nu=freedom(i);break;}
         case 'trapFrequency':x=m.trapFrequencyKHz[s.axis];se=0;break;
-        case 'meanVelocity':x=m.meanVelocityMps[s.axis][i];se=Math.sqrt(KB*m.temperatureUK[s.axis][i]*1e-6/mass)/Math.sqrt(held(i));break;
+        case 'meanVelocity':{const p=m.momentum?.[s.axis],j=p?.samples.indexOf(i);if(!p||j<0){x=undefined;break;}
+          const w=p.probabilities[j],mean=w.reduce((t,q,c)=>t+q*p.velocitiesMps[c],0),v=w.reduce((t,q,c)=>t+q*(p.velocitiesMps[c]-mean)**2,0);x=mean;se=Math.sqrt(v/held(i));break;}
         case 'meanPosition':{const p=m.position?.[s.axis],j=p?.samples.indexOf(i);if(!p||j<0){x=undefined;break;}
           const w=p.probabilities[j],mean=w.reduce((t,q,c)=>t+q*p.positionsUm[c],0),v=w.reduce((t,q,c)=>t+q*(p.positionsUm[c]-mean)**2,0);x=mean;se=Math.sqrt(v/held(i));break;}
         case 'meanPositionAverage':{const p=m.position?.[s.axis];if(!p){x=undefined;break;}

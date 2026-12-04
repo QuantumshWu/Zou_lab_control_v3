@@ -93,8 +93,7 @@ fn linear(group: usize, alpha: f64, beta: f64) -> Observation {
 
 /// The estimators on hand-made atoms: the loss and the rows over the counted trajectories, the uncounted share; T the
 /// held atoms' variance about the cloud's own path (a common drift β taken out by the Legendre series), so the
-/// sample variance of α; the velocity the mean α and the push β, each times ħ/m; every SE the jackknife of its own
-/// leave-one-group-out values.
+/// sample variance of α; every SE the jackknife of its own leave-one-group-out values.
 #[test]
 fn the_estimators_read_hand_made_atoms() {
     let (hm, beta) = (0.5, 0.3);
@@ -122,8 +121,6 @@ fn the_estimators_read_hand_made_atoms() {
     for a in 0..3 {
         let t = out.temperature[a].unwrap();
         assert!(close(t.value, variance * hm / KT_PER_UK, 1e-12), "{} {}", t.value, variance * hm / KT_PER_UK);
-        assert!(close(out.velocity[a].unwrap().value, hm * mean, 1e-13));
-        assert!(close(out.push[a].unwrap().value, hm * beta, 1e-12));
     }
     // T's SE: the jackknife of the sample variance with each group's atoms left out.
     let leave: Vec<f64> = (0..3)
@@ -141,8 +138,8 @@ fn the_estimators_read_hand_made_atoms() {
     assert_eq!(out.occupation[2], None);
 }
 
-/// T ≥ 0 by the U statistic whatever the atoms; with one held atom no T, no velocity, no push; at t = 0 (no window)
-/// no push but T from the instantaneous κ.
+/// T ≥ 0 by the U statistic whatever the atoms; with one held atom no T; at t = 0 (no window) T from the
+/// instantaneous κ.
 #[test]
 fn temperature_is_never_negative_and_needs_two_atoms() {
     let mut observations = vec![];
@@ -156,10 +153,9 @@ fn temperature_is_never_negative_and_needs_two_atoms() {
     let (out, _) = estimate(1.0, &observations, 4, &context);
     assert!(out.temperature.iter().all(|t| t.unwrap().value >= 0.0));
     let (one, _) = estimate(1.0, &observations[..1], 1, &context);
-    assert!(one.temperature[0].is_none() && one.velocity[0].is_none() && one.push[0].is_none());
+    assert!(one.temperature[0].is_none() && one.temperature_total.is_none());
     let instant: Vec<Observation> = observations.iter().map(|o| Observation { windows: [None, None, None], ..o.clone() }).collect();
     let (zero, _) = estimate(0.0, &instant, 4, &context);
-    assert!(zero.push.iter().all(|p| p.is_none()));
     let k: Vec<f64> = instant.iter().map(|o| o.kappa[0]).collect();
     let m = k.iter().sum::<f64>() / k.len() as f64;
     let v = k.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / (k.len() as f64 - 1.0);
@@ -167,7 +163,7 @@ fn temperature_is_never_negative_and_needs_two_atoms() {
 }
 
 /// No atom held, every trajectory counted (all lost): the loss is 1 and the rows P = E[A·ρ] are 0, numbers with their
-/// SE, their count the sums'; T, the velocity, the push, n̄ and the path -- the held atoms' -- have no estimate. One
+/// SE, their count the sums'; T, n̄ and the path -- the held atoms' -- have no estimate. One
 /// atom held: the rows read (P over every counted trajectory), still no T (one atom's ρ is no mean); two: T reads.
 #[test]
 fn a_level_with_fewer_than_two_atoms_held_reads_its_rows_not_its_temperature() {
@@ -181,7 +177,7 @@ fn a_level_with_fewer_than_two_atoms_held_reads_its_rows_not_its_temperature() {
     assert!(all.rows.len() == 4 && all.rows.iter().all(|r| r.value == 0.0 && r.se == Some(0.0) && r.groups == 3), "{:?}", all.rows);
     assert!(all.loss.value == 1.0 && all.loss.se == Some(0.0));
     assert!(leaves.iter().all(|l| l.rows.iter().all(|r| r.value == 0.0) && l.loss.value == 1.0));
-    assert!(all.temperature.iter().chain(&all.velocity).chain(&all.push).all(Option::is_none) && all.temperature_total.is_none());
+    assert!(all.temperature.iter().all(Option::is_none) && all.temperature_total.is_none());
     assert!(all.occupation.iter().chain(&all.path).all(Option::is_none));
     let with = |held: usize| {
         let mut s = GroupSums::new(4);
@@ -213,7 +209,7 @@ fn tails_through_the_incomplete_gamma() {
 }
 
 /// A leave-out of `estimate_leaves` is the outputs of the observations without that group (renumbered), to the
-/// round-off of the sums' order: the loss, the rows, T per axis and in total, the velocity and the push.
+/// round-off of the sums' order: the loss, the rows, T per axis and in total.
 #[test]
 fn the_leave_outs_are_the_outputs_without_the_group() {
     let beta = 0.3;
@@ -239,7 +235,7 @@ fn the_leave_outs_are_the_outputs_without_the_group() {
         };
         assert!(near(Some(leave.loss), Some(want.loss)));
         assert!(leave.rows.iter().zip(&want.rows).all(|(a, b)| near(Some(*a), Some(*b))));
-        assert!((0..3).all(|a| near(leave.temperature[a], want.temperature[a]) && near(leave.velocity[a], want.velocity[a]) && near(leave.push[a], want.push[a])));
+        assert!((0..3).all(|a| near(leave.temperature[a], want.temperature[a])));
         assert!(near(leave.temperature_total, want.temperature_total));
     }
 }

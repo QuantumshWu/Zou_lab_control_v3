@@ -14,23 +14,20 @@
 //! error, the solve's `estimated_errors` -- the whole account the stop takes, FINAL §2.8 --, grown by its row's
 //! projection, null where it is unread; the samples whose error so grown exceeds the target `beyond`, those unread
 //! `unread`, either making the state partial, with `reason`; the state is the whole run's (FINAL §2.5, §2.8), so an
-//! output where the total T, the mean velocity or the push is beyond its target or unread makes it partial as well,
+//! output where the total T is beyond its target or unread makes it partial as well,
 //! its `reason` saying so -- `motion_short`), `diagnostics` (`engine`, `traceError` -- |ΣP + L − 1| -- and
 //! `initialStateError` of the rows before the projection, `elapsedMs`, `method`,
 //! `approximations`: the ledger -- `totals`, `items`, `flagged` (what is beyond its target, any quantity), `hints` (what
 //! the result cannot judge or holds otherwise), `note` --, and on a checkpoint `estimatedRemainingMs`), and `motion`,
 //! read by `readMotionResult` in src/solver-types.ts: per lab axis T and its statistical interval (null where fewer
 //! than two groups read it; the interval for the reference scripts alone, motion-solve/refs/check.mjs -- the app
-//! shows a lab axis's T with no error, under no target), the mean velocity and n̄; T_total and its total error; the mean velocity's total error and
-//! target and the push (the held atoms' mean acceleration over T's window, motion_stats::estimate, the push) with its
-//! total error and target, per lab axis (m/s, m/s²; a total error null where it has no look or the look is unread,
-//! and no push at t = 0); the trap's frequencies; the loss; `classical`; the momentum and position distributions (an
-//! output with no atom held left out of their `samples`); the trajectories and the run's step. A held atoms' value
-//! with no estimate -- T, T_total, the mean velocity and the push with fewer than two atoms held, n̄ with none -- is
-//! null with its error, never zero or the value before (the ledger's hints name those outputs). The ledger's totals
-//! (`motion_solve::Totals`) hold the populations' (absolute), T's (relative to T), the mean velocity's (m/s) and the
-//! push's (m/s², the solve's µm/µs² times `PUSH_MPS2`), as before the new solver, each null where no look of its kind
-//! has a number. The result's notes
+//! shows a lab axis's T with no error, under no target), and n̄; T_total and its total error (null where it has no
+//! look or the look is unread); the trap's frequencies; the loss; `classical`; the momentum and position distributions
+//! (an output with no atom held left out of their `samples`); the trajectories and the run's step. A held atoms' value
+//! with no estimate -- T and T_total with fewer than two atoms held, n̄ with none -- is null with its error, never zero
+//! or the value before (the ledger's hints name those outputs). The ledger's totals (`motion_solve::Totals`) hold the
+//! populations' (absolute) and T's (relative to T), each null where no look of its kind has a number. No mean velocity
+//! or push is given (the user, 2026-12-04: neither is a controlled output). The result's notes
 //! (`Solution::notes`: the model's range of validity and the run record's items for the user) follow the ledger's
 //! `note`; the run record itself (`Solution::record`) goes to stderr, the lane's log, once per solve -- it is no part
 //! of the result. Every output but the loss and the rows describes the atom still held.
@@ -47,12 +44,6 @@ use std::time::Instant;
 const ENGINE: &str = "rust-motion-8state";
 const AXES: [&str; 3] = ["x", "y", "z"];
 
-/// m/s² of 1 µm/µs², the solve's unit of the push.
-const PUSH_MPS2: f64 = 1e6;
-/// A push per output and axis (µm/µs²) in m/s², none where none.
-fn in_mps2(values: &[[Option<f64>; 3]]) -> Vec<[Option<f64>; 3]> {
-    values.iter().map(|v| v.map(|x| x.map(|x| PUSH_MPS2 * x))).collect()
-}
 fn per_axis<T: serde::Serialize + Copy>(values: &[[T; 3]]) -> Value {
     json!(AXES.iter().enumerate().map(|(a, name)| (name.to_string(), json!(values.iter().map(|v| v[a]).collect::<Vec<T>>()))).collect::<serde_json::Map<String, Value>>())
 }
@@ -64,9 +55,7 @@ fn distributions(d: &[Distributions; 3], grid: &str) -> Value {
 fn approximations(ledger: &Ledger, totals: &Totals, notes: &[String]) -> Value {
     // A kind with no total (no look of it has a number) is null, never a stand-in.
     let total = |t: Option<Total>| t.map_or(Value::Null, |t| json!({"error": t.error, "target": t.target}));
-    // The push in m/s² (the solve's µm/µs², 10⁶ m/s²).
-    let push = totals.push.map(|p| Total { error: PUSH_MPS2 * p.error, target: PUSH_MPS2 * p.target });
-    let mut out = json!({"totals": {"population": total(totals.population), "temperature": total(totals.temperature), "velocity": total(totals.velocity), "push": total(push)},
+    let mut out = json!({"totals": {"population": total(totals.population), "temperature": total(totals.temperature)},
         "items": ledger.items.iter().map(|i| json!({"label": i.label, "estimate": i.estimate, "action": i.action})).collect::<Vec<_>>()});
     if let Some(reason) = &ledger.flagged {
         out["flagged"] = json!(reason);
@@ -119,8 +108,8 @@ fn result(request: &Request, initial: &[f64], solution: &Solution, groups: &[lat
     // the target; beyond those above it, unread those without one (FINAL §2.8).
     let beyond: Vec<usize> = (0..errors.len()).filter(|&k| errors[k].is_some_and(|e| e > POPULATION_TARGET)).collect();
     let unread: Vec<usize> = (0..errors.len()).filter(|&k| errors[k].is_none()).collect();
-    // The whole run's state (FINAL §2.5, §2.8): partial too where a held atoms' quantity under a target -- the total T,
-    // the mean velocity, the push -- has a look beyond its target or with no number (unread, or no estimate at all);
+    // The whole run's state (FINAL §2.5, §2.8): partial too where the held atoms' quantity under a target -- the total
+    // T -- has a look beyond its target or with no number (unread, or no estimate at all);
     // those outputs, their words in the ledger's flag and hints. The rows and the loss are the samples' above.
     let short = motion_short(&solution.approximations);
     let converged = beyond.is_empty() && unread.is_empty() && short.is_empty();
@@ -132,9 +121,7 @@ fn result(request: &Request, initial: &[f64], solution: &Solution, groups: &[lat
             "method": solution.method, "approximations": approximations(&solution.approximations, &solution.totals, &solution.notes)},
         "motion": {"axis": "3d", "temperatureUK": per_axis(&solution.temperature_uk), "temperatureErrorUK": per_axis(&solution.temperature_errors_uk),
             "temperatureTotalUK": solution.temperature_total_uk, "temperatureTotalErrorUK": solution.temperature_total_errors_uk,
-            "meanVelocityMps": per_axis(&solution.mean_velocity_mps), "meanOccupation": per_axis(&solution.mean_occupation),
-            "meanVelocityErrorMps": per_axis(&solution.mean_velocity_errors_mps), "meanVelocityTargetMps": per_axis(&solution.mean_velocity_targets_mps),
-            "pushMps2": per_axis(&in_mps2(&solution.push)), "pushErrorMps2": per_axis(&in_mps2(&solution.push_errors)), "pushTargetMps2": per_axis(&in_mps2(&solution.push_targets)),
+            "meanOccupation": per_axis(&solution.mean_occupation),
             "trapFrequencyKHz": json!({"x": solution.trap_frequency_khz[0], "y": solution.trap_frequency_khz[1], "z": solution.trap_frequency_khz[2]}),
             "lossProbability": solution.loss_probability, "classical": solution.classical.iter().map(|axes| axes.iter().all(|&inside| inside)).collect::<Vec<bool>>(),
             "momentum": distributions(&solution.velocity, "velocitiesMps"), "position": distributions(&solution.position, "positionsUm"),
@@ -157,7 +144,7 @@ fn result(request: &Request, initial: &[f64], solution: &Solution, groups: &[lat
     Ok(result)
 }
 
-/// The outputs, increasing, where a held atoms' quantity under a target (the total T, the mean velocity, the push) has
+/// The outputs, increasing, where the held atoms' quantity under a target (the total T) has
 /// a look whose whole account is not a number within its target: beyond it, unread, or with no estimate (FINAL §2.5
 /// line 92, §2.8: none of them is within, none taken as zero).
 fn motion_short(ledger: &Ledger) -> Vec<usize> {
@@ -165,7 +152,7 @@ fn motion_short(ledger: &Ledger) -> Vec<usize> {
     let mut at: Vec<usize> = ledger
         .looks()
         .iter()
-        .filter(|l| matches!(l.quantity, Quantity::Temperature | Quantity::Velocity(_) | Quantity::Push(_)))
+        .filter(|l| l.quantity == Quantity::Temperature)
         .filter(|l| !(l.account.total() <= l.account.target))
         .map(|l| l.output)
         .collect();
@@ -176,7 +163,7 @@ fn motion_short(ledger: &Ledger) -> Vec<usize> {
 
 /// Why the result is partial (contract §2.3): the worst sample beyond the target, by how much and, at the trajectory
 /// cap, that no more trajectories were run; else the samples whose error is unread; then the outputs where the
-/// temperature, the mean velocity or the push is beyond its target or unread (`motion_short`; the ledger's flag and
+/// total temperature is beyond its target or unread (`motion_short`; the ledger's flag and
 /// hints say which and why).
 fn reason(times: &[f64], errors: &[Option<f64>], beyond: &[usize], unread: &[usize], short: &[usize], trajectories: u64) -> String {
     let rows = match beyond.iter().copied().max_by(|&a, &b| errors[a].unwrap_or(0.0).total_cmp(&errors[b].unwrap_or(0.0))) {
@@ -187,7 +174,7 @@ fn reason(times: &[f64], errors: &[Option<f64>], beyond: &[usize], unread: &[usi
         }
         None => unread.first().map(|&k| format!("{} 个时刻（最早 t = {} µs）的布居误差读不出（见提示）", unread.len(), times[k])),
     };
-    let motion = short.first().map(|&k| format!("{} 个时刻（最早 t = {} µs）的温度、平均速度或推力超出目标或误差读不出（见计算详情）", short.len(), times[k]));
+    let motion = short.first().map(|&k| format!("{} 个时刻（最早 t = {} µs）的温度超出目标或误差读不出（见计算详情）", short.len(), times[k]));
     rows.into_iter().chain(motion).collect::<Vec<_>>().join("；")
 }
 
@@ -291,7 +278,7 @@ mod tests {
     /// The protocol end to end on the testing scene two-level-rest (2 µs, 3 outputs): the stages in order with their
     /// steps, the checkpoints marked, the final result in the one contract -- the rows P with the loss summing to one,
     /// row 0 the initial diagonal, the sample errors' largest the estimated maximum, the state the engine's
-    /// verdict, the ledger's four totals, the motion block's keys, no device named.
+    /// verdict, the ledger's two totals, the motion block's keys -- no mean velocity, no push --, no device named.
     #[test]
     fn a_testing_scene_goes_through_the_protocol() {
         let mut request = motion_atom::testing::scene("two-level-rest");
@@ -317,13 +304,15 @@ mod tests {
         assert_eq!(accuracy["status"] == json!("estimated-partial"), accuracy["beyond"].is_array() || accuracy["unread"].is_array());
         let totals = &out["diagnostics"]["approximations"]["totals"];
         assert!(totals["population"]["error"].is_number() && totals["population"]["target"].is_number(), "{totals}");
-        for key in ["temperature", "velocity", "push"] {
-            assert!(totals[key].is_null() || totals[key]["error"].is_number() && totals[key]["target"].is_number(), "{key}: {totals}");
-        }
+        assert!(totals["temperature"].is_null() || totals["temperature"]["error"].is_number() && totals["temperature"]["target"].is_number(), "{totals}");
+        assert_eq!(totals.as_object().unwrap().len(), 2, "{totals}");
         assert!(out["diagnostics"].get("device").is_none() && out["diagnostics"].get("deviceNote").is_none());
         let motion = out["motion"].as_object().unwrap();
         for key in ["temperatureUK", "temperatureTotalUK", "lossProbability", "classical", "momentum", "position", "trajectories", "timeStepUs", "trapFrequencyKHz"] {
             assert!(motion.contains_key(key), "{key}");
+        }
+        for key in ["meanVelocityMps", "meanVelocityErrorMps", "meanVelocityTargetMps", "pushMps2", "pushErrorMps2", "pushTargetMps2"] {
+            assert!(!motion.contains_key(key), "{key}");
         }
         assert!(motion["trajectories"].as_u64().unwrap() > 0);
     }
@@ -347,8 +336,8 @@ mod tests {
         assert!(accuracy["reason"].as_str().unwrap().contains("读不出"));
     }
 
-    /// The state is the whole run's (FINAL §2.5, §2.8): every population sample within, but a look of the total T, the
-    /// mean velocity or the push unread (or beyond) -- the result partial, its reason naming those outputs, the
+    /// The state is the whole run's (FINAL §2.5, §2.8): every population sample within, but a look of the total T
+    /// unread (or beyond) -- the result partial, its reason naming those outputs, the
     /// population lists empty.
     #[test]
     fn an_unread_motion_look_makes_the_result_partial() {
@@ -369,11 +358,11 @@ mod tests {
         let accuracy = &out["populationAccuracy"];
         assert_eq!(accuracy["status"], json!("estimated-partial"));
         assert!(accuracy.get("beyond").is_none() && accuracy.get("unread").is_none(), "{accuracy}");
-        assert!(accuracy["reason"].as_str().unwrap().contains("1 个时刻（最早 t = 2 µs）的温度、平均速度或推力"), "{accuracy}");
+        assert!(accuracy["reason"].as_str().unwrap().contains("1 个时刻（最早 t = 2 µs）的温度超出目标或误差读不出"), "{accuracy}");
     }
 
     /// A held atoms' quantity with no estimate (fewer than two atoms held) is null in the result with its error --
-    /// never zero, never the value before: T, the velocity, n̄ -- and a kind without a total has a null total; the rest
+    /// never zero, never the value before: T, n̄ -- and a kind without a total has a null total; the rest
     /// is delivered, the rows P (always read) among it.
     #[test]
     fn a_value_without_an_estimate_is_null() {
@@ -387,16 +376,15 @@ mod tests {
         solution.temperature_errors_uk[2] = [None; 3];
         solution.temperature_total_uk[2] = None;
         solution.temperature_total_errors_uk[2] = None;
-        solution.mean_velocity_mps[2] = [None; 3];
         solution.mean_occupation[2] = [None; 3];
         solution.totals.temperature = None;
         let out = result(&request, &initial, &solution, &groups, None, Instant::now()).unwrap();
         assert!(out["populations"][2].is_array() && out["populations"][1].is_array());
         let motion = &out["motion"];
-        for key in ["temperatureUK", "meanVelocityMps", "meanOccupation", "temperatureErrorUK"] {
+        for key in ["temperatureUK", "meanOccupation", "temperatureErrorUK"] {
             assert!(AXES.iter().all(|a| motion[key][a][2].is_null()), "{key}: {}", motion[key]);
         }
-        for key in ["temperatureUK", "meanVelocityMps", "meanOccupation"] {
+        for key in ["temperatureUK", "meanOccupation"] {
             assert!(AXES.iter().all(|a| motion[key][a][1].is_number()), "{key}: {}", motion[key]);
         }
         assert!(motion["temperatureTotalUK"][2].is_null() && motion["temperatureTotalUK"][1].is_number());

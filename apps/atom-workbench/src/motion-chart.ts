@@ -26,9 +26,8 @@ const GRID='#e1dfdd',INK='#6a6866',LEFT=64,RIGHT=778;
 
 /** A display unit: its name and the factor from the base unit. */
 interface Unit {name:string;factor:number}
-/** Velocity units (in m/s), acceleration units (in m/s²) and length units (in μm), largest first. */
+/** Velocity units (in m/s) and length units (in μm), largest first. */
 const VELOCITY_UNITS:readonly (readonly [string,number])[]=[['m/s',1],['cm/s',1e-2],['mm/s',1e-3],['μm/s',1e-6]];
-const ACCELERATION_UNITS:readonly (readonly [string,number])[]=[['km/s²',1e3],['m/s²',1],['mm/s²',1e-3]];
 const LENGTH_UNITS:readonly (readonly [string,number])[]=[['μm',1],['nm',1e-3]];
 /** The largest of `units` in which `magnitude` (base units) reads at least 1. */
 function unitFor(units:readonly (readonly [string,number])[],magnitude:number):Unit{
@@ -50,12 +49,12 @@ const digits=(n:number)=>formatNumber(n,{digits:4});
  * per sample (`error`, base units; null where it has none), read in the cursor's readout as value ± error. */
 export interface Line {name:string;values:readonly (number|null)[];ink:string;width?:number;error?:readonly (number|null)[]}
 /** A line's runs of samples it has a value at, as [first, last] sample indices: drawn apart, a sample it has none at
- * (the push at t = 0, which has no window; a reading the engine could not make) a gap between them. */
+ * (a reading the engine could not make) a gap between them. */
 function runs(values:readonly (number|null)[]):[number,number][]{
   const out:[number,number][]=[];values.forEach((v,i)=>{if(v===null)return;const last=out.at(-1);if(last&&last[1]===i-1)last[1]=i;else out.push([i,i]);});return out;
 }
 /** One panel: its name, its axis title, its lines and display unit; its axis runs from 0 to the top
- * of its ticks, or, where a line goes below zero (a velocity, a push), from the tick below its least value to the tick
+ * of its ticks, or, where a line goes below zero, from the tick below its least value to the tick
  * above its largest, zero among them. */
 export interface Series {id:string;name:string;title:string;lines:Line[];unit:Unit}
 const along=(axis:MotionAxis)=>`（${axis} 轴）`;
@@ -72,18 +71,6 @@ export function motionSeries(motion:MotionResult):[Series,Series]{
   return [{id:'temperature',name:'温度 T',title:`温度 T / μK（${TEMPERATURE_WINDOW}）`,lines:temperature,unit:{name:'μK',factor:1}},
     {id:'occupation',name:'n̄',title:`平均振动量子数 n̄ = m⟨v²⟩/ħω − ½（各轴阱底处的阱频 ω/2π：${MOTION_AXES.map((axis,k)=>`${axis} ${digits(motion.trapFrequencyKHz[k]!)}`).join('、')} kHz）`,
       lines:MOTION_AXES.map((axis,k)=>({name:`n̄${along(axis)}`,values:motion.meanOccupation[k]!,ink:AXIS_INKS[axis]})),unit:{name:'',factor:1}}];
-}
-/** The two panels of a motion result's velocity chart: the held atoms' mean velocity ⟨v⟩ on each axis above their push
- * -- the mean acceleration d⟨v⟩/dt, the light's net force over the mass -- on each axis, each with its total error
- * per sample (the engine's, read as value ± error); each in the unit that fits its largest size. */
-export function velocitySeries(motion:MotionResult):[Series,Series]{
-  // All zero (no push): the base unit.
-  const fit=(units:readonly (readonly [string,number])[],rows:readonly (readonly (number|null)[])[])=>unitFor(units,Math.max(0,...rows.flat().filter((v):v is number=>v!==null).map(Math.abs))||1);
-  const velocity=fit(VELOCITY_UNITS,motion.meanVelocityMps),push=fit(ACCELERATION_UNITS,motion.pushMps2);
-  return [{id:'velocity',name:'平均速度 ⟨v⟩',title:`平均速度 ⟨v⟩ / ${velocity.name}`,unit:velocity,
-      lines:MOTION_AXES.map((axis,k)=>({name:`⟨v⟩${along(axis)}`,values:motion.meanVelocityMps[k]!,ink:AXIS_INKS[axis],error:motion.meanVelocityErrorMps[k]!}))},
-    {id:'push',name:'推力 a',title:`推力 a = d⟨v⟩/dt / ${push.name}`,unit:push,
-      lines:MOTION_AXES.map((axis,k)=>({name:`a${along(axis)}`,values:motion.pushMps2[k]!,ink:AXIS_INKS[axis],error:motion.pushErrorMps2[k]!}))}];
 }
 /** A panel: its series, its vertical span and ticks (display units), and where a value goes. */
 interface Panel {series:Series;top:number;bottom:number;ticks:number[];y:(value:number)=>number}

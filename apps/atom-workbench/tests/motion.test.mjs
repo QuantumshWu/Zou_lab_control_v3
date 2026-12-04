@@ -26,7 +26,7 @@ import {FULL_MODEL_SCHEMA,HTTP_PROTOCOL,NATIVE_PROTOCOL} from '../dist/js/atom-w
 import {prepareNativeSolve} from '../scripts/native-protocol.mjs';
 import {populationChart,populationColor} from '../dist/js/atom-workbench/src/population-chart.js';
 import {LOSS_CURVE,withPopulationGroups} from '../dist/js/atom-workbench/src/population-selection.js';
-import {TEMPERATURE_WINDOW,TOTAL_INK,TOTAL_WIDTH,lineReading,motionSeries,seriesChart,velocitySeries} from '../dist/js/atom-workbench/src/motion-chart.js';
+import {TEMPERATURE_WINDOW,TOTAL_INK,TOTAL_WIDTH,lineReading,motionSeries,seriesChart} from '../dist/js/atom-workbench/src/motion-chart.js';
 import {MOTION_DIAGNOSTICS,motionBlock,motionResult,v4Result} from './native-result.mjs';
 import {spherical} from './directions.mjs';
 import {existsSync,readFileSync} from 'node:fs';
@@ -287,25 +287,26 @@ test('a motion result is read strictly: v4\'s own output -- the 3D block with it
   assert.deepEqual([m.temperatureUK,m.temperatureTotalUK,m.temperatureTotalErrorUK],[axes(b.temperatureUK),b.temperatureTotalUK,b.temperatureTotalErrorUK]);
   // A lab axis's T is under no target: its statistical interval, carried for the reference scripts, is not kept.
   assert.equal(Object.hasOwn(m,'temperatureErrorUK'),false);
-  // The total T, the mean velocity and the push carry their total error, none at t = 0 (no look there) -- never a zero.
-  for(const errors of [m.temperatureTotalErrorUK,...m.meanVelocityErrorMps,...m.pushErrorMps2])assert.ok(errors[0]===null&&errors.slice(1).every(e=>e>0),`${errors}`);
-  assert.deepEqual([m.meanVelocityMps,m.meanVelocityErrorMps,m.meanVelocityTargetMps],[axes(b.meanVelocityMps),axes(b.meanVelocityErrorMps),axes(b.meanVelocityTargetMps)]);
-  assert.deepEqual([m.pushMps2,m.pushErrorMps2,m.pushTargetMps2],[axes(b.pushMps2),axes(b.pushErrorMps2),axes(b.pushTargetMps2)]);
+  // The total T carries its total error, none at t = 0 (no look there) -- never a zero.
+  assert.ok(m.temperatureTotalErrorUK[0]===null&&m.temperatureTotalErrorUK.slice(1).every(e=>e>0),`${m.temperatureTotalErrorUK}`);
+  // No mean velocity, no push (the user, 2026-12-04: neither is a controlled output).
+  assert.deepEqual(Object.keys(m).filter(k=>/velocity|push/i.test(k)),[]);
   assert.deepEqual([m.meanOccupation,m.trapFrequencyKHz,m.lossProbability,m.classical,m.trajectories,m.timeStepUs],[axes(b.meanOccupation),axes(b.trapFrequencyKHz),b.lossProbability,b.classical,b.trajectories,b.timeStepUs]);
   // The ledger in the engine's order -- the model, the time step, the statistics --, within its targets: no flag, no hints.
   assert.deepEqual(m.approximations.items,raw.diagnostics.approximations.items);assert.deepEqual(m.approximations.totals,raw.diagnostics.approximations.totals);
   assert.deepEqual(m.approximations.items.map(i=>i.label),['模型误差（布居实测，含严格界）','时间步长误差','统计误差']);
   assert.equal(m.approximations.note,raw.diagnostics.approximations.note);
   assert.equal(Object.hasOwn(m.approximations,'flagged')||Object.hasOwn(m.approximations,'hints'),false);
-  assert.match(approximationTotal(m.approximations),/^布居 3\.9%（目标 5%），温度 4\.5%（目标 17%），平均速度 [^，]+ m\/s（目标 [^）]+ m\/s），推力 [^，]+ m\/s²（目标 [^）]+ m\/s²）；未超出$/);
+  assert.deepEqual(Object.keys(m.approximations.totals),['population','temperature']);
+  assert.match(approximationTotal(m.approximations),/^布居 3\.9%（目标 5%），温度 4\.5%（目标 17%）；未超出$/);
   // A kind with no total (null: no output of it has a number) is said to have none, never written as a zero.
-  const unbooked=readSample('tilt0',d=>{Object.assign(d.diagnostics.approximations.totals,{temperature:null,velocity:null,push:null});}).motion;
-  assert.deepEqual([unbooked.approximations.totals.temperature,unbooked.approximations.totals.velocity,unbooked.approximations.totals.push],[null,null,null]);
-  assert.match(approximationTotal(unbooked.approximations),/^布居 3\.9%（目标 5%），温度无账，平均速度无账，推力无账；未超出$/);
+  const unbooked=readSample('tilt0',d=>{Object.assign(d.diagnostics.approximations.totals,{temperature:null});}).motion;
+  assert.equal(unbooked.approximations.totals.temperature,null);
+  assert.match(approximationTotal(unbooked.approximations),/^布居 3\.9%（目标 5%），温度无账；未超出$/);
   assert.equal(Object.hasOwn(m,'device')||Object.hasOwn(m,'deviceNote'),false);
   assert.deepEqual([result.populationAccuracy.status,result.populationAccuracy.requestedTolerance,result.mean.status],['estimated-converged',.05,'not-requested']);
   // S3: the 8-state model does not hold. Every sample after t = 0 beyond its target (the loss), the ledger's flag on
-  // it; no atom held at any of them, so the rows P are 0 there, read (T, the velocity and the push have no estimate);
+  // it; no atom held at any of them, so the rows P are 0 there, read (T has no estimate);
   // the hints apart from the flag (the model not holding among them); the totals' line says both apart.
   const s3=readSample('s3'),a=s3.motion.approximations;
   assert.deepEqual([s3.populationAccuracy.status,s3.populationAccuracy.beyond,s3.populationAccuracy.unread],['estimated-partial',Array.from({length:20},(_,k)=>k+1),undefined]);
@@ -317,20 +318,18 @@ test('a motion result is read strictly: v4\'s own output -- the 3D block with it
   assert.deepEqual([few.temperatureTotalErrorUK[1]],[null]);
   // A held atoms' value with no estimate (fewer than two atoms held) is null, as read -- never zero, never the one before
   // --; a sample with no atom held has no distribution.
-  const one=readSample('tilt0',d=>{for(const a of ['x','y','z']){d.motion.temperatureUK[a][2]=null;d.motion.meanVelocityMps[a][2]=null;d.motion.meanOccupation[a][2]=null;}d.motion.temperatureTotalUK[2]=null;
+  const one=readSample('tilt0',d=>{for(const a of ['x','y','z']){d.motion.temperatureUK[a][2]=null;d.motion.meanOccupation[a][2]=null;}d.motion.temperatureTotalUK[2]=null;
     for(const k of ['momentum','position'])for(const a of ['x','y','z']){const x=d.motion[k][a];x.samples.pop();x.probabilities.pop();}}).motion;
-  assert.deepEqual([one.temperatureUK.map(v=>v[2]),one.meanVelocityMps.map(v=>v[2]),one.meanOccupation.map(v=>v[2]),one.temperatureTotalUK[2]],[[null,null,null],[null,null,null],[null,null,null],null]);
+  assert.deepEqual([one.temperatureUK.map(v=>v[2]),one.meanOccupation.map(v=>v[2]),one.temperatureTotalUK[2]],[[null,null,null],[null,null,null],null]);
   assert.ok(one.momentum[0].samples.at(-1)<10,`${one.momentum[0].samples}`);
   for(const [label,change] of [
     ['no block',d=>{delete d.motion;}],['an axis',d=>{d.motion.axis='x';}],['no total temperature',d=>{delete d.motion.temperatureTotalUK;}],
     ['a total short of a sample',d=>{d.motion.temperatureTotalUK.pop();}],['a negative total error',d=>{d.motion.temperatureTotalErrorUK[1]=-.1;}],
     ['one axis missing',d=>{delete d.motion.temperatureUK.z;}],['no regime',d=>{delete d.motion.classical;}],['no trajectories',d=>{d.motion.trajectories=0;}],
     ['a loss that decreases',d=>{d.motion.lossProbability[2]=0;}],['an unknown key',d=>{d.motion.axes=['x','y','z'];}],
-    ['no push',d=>{delete d.motion.pushMps2;}],['no velocity error',d=>{delete d.motion.meanVelocityErrorMps;}],['a push error below zero',d=>{d.motion.pushErrorMps2.z[1]=-1;}],
-    ['a velocity target of zero',d=>{d.motion.meanVelocityTargetMps.x[0]=0;}],['a push target of zero',d=>{d.motion.pushTargetMps2.z[1]=0;}],['a push target short of a sample',d=>{d.motion.pushTargetMps2.y.pop();}],
-    ['a push that is no number',d=>{d.motion.pushMps2.x[2]='0';}],['a mean velocity that is no number',d=>{d.motion.meanVelocityMps.y[1]='0';}],
-    ['a negative temperature',d=>{d.motion.temperatureUK.x[1]=-1;}],['a total that is a number',d=>{d.diagnostics.approximations.totals.push=0;}],
-    ['no push total',d=>{delete d.diagnostics.approximations.totals.push;}],['no velocity total',d=>{delete d.diagnostics.approximations.totals.velocity;}],
+    ['a mean velocity, no longer given',d=>{d.motion.meanVelocityMps=d.motion.meanOccupation;}],['a push, no longer given',d=>{d.motion.pushMps2=d.motion.meanOccupation;}],
+    ['a negative temperature',d=>{d.motion.temperatureUK.x[1]=-1;}],['a total that is a number',d=>{d.diagnostics.approximations.totals.temperature=0;}],
+    ['no temperature total',d=>{delete d.diagnostics.approximations.totals.temperature;}],['a velocity total, no longer given',d=>{d.diagnostics.approximations.totals.velocity=null;}],
     ['no ledger',d=>{delete d.diagnostics.approximations;}],['a ledger key',d=>{d.diagnostics.approximations.total=1;}],['no totals',d=>{delete d.diagnostics.approximations.totals;}],['a negative total',d=>{d.diagnostics.approximations.totals.temperature.error=-1;}],['a negative estimate',d=>{d.diagnostics.approximations.items[0].estimate=-1;}],
     ['an item without its action',d=>{delete d.diagnostics.approximations.items[1].action;}],['an empty flag',d=>{d.diagnostics.approximations.flagged='';}],['an empty ledger note',d=>{d.diagnostics.approximations.note='';}],
     ['no hints, listed',d=>{d.diagnostics.approximations.hints=[];}],['an empty hint',d=>{d.diagnostics.approximations.hints=[''];}],['hints as one sentence',d=>{d.diagnostics.approximations.hints='提示';}],
@@ -381,7 +380,7 @@ test('a motion trajectory is tested against its own target, 5 %: above it marked
   // The state is the whole run's (FINAL §2.5, §2.8): every population sample within, a temperature unread at some
   // outputs -- partial, no sample listed, the reason naming them, the ledger's hint saying which and why. Partial with
   // neither a listed sample nor a word of the ledger stays refused (above).
-  const motionShort=readSample('tilt0',d=>{Object.assign(d.populationAccuracy,{status:'estimated-partial',reason:'1 个时刻（最早 t = 300 µs）的温度、平均速度或推力超出目标或误差读不出（见计算详情）'});
+  const motionShort=readSample('tilt0',d=>{Object.assign(d.populationAccuracy,{status:'estimated-partial',reason:'1 个时刻（最早 t = 300 µs）的温度超出目标或误差读不出（见计算详情）'});
     d.diagnostics.approximations.hints=['输出 3：温度的误差读不出（时间步长一项读不出，不当作零），这些输出不判是否在目标内'];});
   assert.deepEqual([motionShort.populationAccuracy.status,motionShort.populationAccuracy.beyond,motionShort.populationAccuracy.unread],['estimated-partial',undefined,undefined]);
   assert.equal(exceedsNote(.062,limit),'（估计误差 6.2%，超过 5%）');assert.equal(exceedsNote(null,limit),'（估计误差 未知，超过 5%）');
@@ -482,33 +481,12 @@ test('温度与 n̄: a line per axis and the total temperature apart from them; 
   assert.deepEqual(bands(chart),[]);
 });
 
-test('速度与推力: ⟨v⟩ and the push a line per axis on an axis through zero, each in the unit that fits it; the readout says value ± 误差',()=>{
-  const result=readMotion(),[velocity,push]=velocitySeries(result.motion),chart=seriesChart(result.timesUs,[velocity,push],'ms');
-  assert.deepEqual(velocity.lines.map(l=>[l.name,l.ink,l.width]),[['⟨v⟩（x 轴）','#517FA6',undefined],['⟨v⟩（y 轴）','#B17D4B',undefined],['⟨v⟩（z 轴）','#568C79',undefined]]);
-  assert.deepEqual(push.lines.map(l=>l.name),['a（x 轴）','a（y 轴）','a（z 轴）']);
-  // ⟨v⟩ at most 1.5 cm/s: in cm/s; the push 30 m/s²: in m/s².
-  assert.deepEqual([velocity.unit.name,velocity.title,push.unit.name,push.title],['cm/s','平均速度 ⟨v⟩ / cm/s','m/s²','推力 a = d⟨v⟩/dt / m/s²']);
-  assert.equal(lineReading(velocity.lines[2],2,velocity.unit),'1.5 ± 0.04 cm/s');assert.equal(lineReading(velocity.lines[1],1,velocity.unit),'−0.2 ± 0.04 cm/s');
-  assert.equal(lineReading(push.lines[2],1,push.unit),'30 ± 2 m/s²');assert.equal(lineReading(push.lines[2],0,push.unit),'无读数','t = 0 has no window');
-  // The push's lines start at the first sample that has one: the polyline over samples 1 and 2 alone.
-  assert.equal([...chart.matchAll(/<polyline points="([^"]+)"[^>]*data-series-id="push-2"/g)].map(m=>m[1].split(' ').length).join(),'2');
-  // A reading missing inside the series breaks its line in two, and the axis reads the values it has.
-  const broken=velocitySeries(readMotion(d=>{d.motion.pushMps2.z=[30,null,30];}).motion)[1],three=readMotion().timesUs;
-  assert.equal([...seriesChart(three,[velocity,broken],'ms').matchAll(/data-series-id="push-2"/g)].length,2);
-  // The velocity's axis runs through zero, from a tick below y's −0.2 cm/s to one above z's 1.5 cm/s; zero is a grid line, and
-  // a value lies at its place on it (the panel 32 to 176): 0 at 176 − 0.5/2·144 for ticks −0.5 … 1.5.
-  const ticks=[...chart.matchAll(/<text x="52" y="([\d.]+)" [^>]*>([^<]+)<\/text>/g)].map(m=>[Number(m[1]),m[2]]);
-  assert.deepEqual(ticks.slice(0,5).map(t=>t[1]),['−0.5','0','0.5','1','1.5']);
-  const zero=ticks.find(t=>t[1]==='0')[0]-4;assert.ok(Math.abs(zero-(176-.5/2*144))<1e-9,`${zero}`);
-  // The push's axis is the temperature's kind, from 0: no line below zero.
-  assert.deepEqual(ticks.slice(5).map(t=>t[1]),['0','10','20','30']);
-  // No velocity on the temperature's chart, no temperature here.
-  assert.doesNotMatch(chart,/温度|n̄/);
-  const few=velocitySeries(readMotion(d=>{d.motion.meanVelocityErrorMps.y[1]=null;}).motion)[0];
-  assert.equal(lineReading(few.lines[1],1,few.unit),'−0.2 cm/s（误差未知）');
-  // An atom cloud at rest with no push: both in their base units, both axes from 0.
-  const still=velocitySeries(readMotion(d=>{for(const a of ['x','y','z']){d.motion.meanVelocityMps[a].fill(0);d.motion.pushMps2[a].fill(0);}}).motion);
-  assert.deepEqual(still.map(s=>s.unit.name),['m/s','m/s²']);
+test('a panel with a line below zero (n̄ under ½ quantum: the readings admit it) runs its axis through zero, zero a grid line',()=>{
+  const result=readMotion(d=>{for(const a of ['x','y','z'])d.motion.meanOccupation[a]=[-.2,.5,1.5];}),chart=seriesChart(result.timesUs,motionSeries(result.motion),'ms');
+  // The lower panel (212 to 300): ticks from one below −0.2 to one above 1.5; 0 at 300 − 0.5/2·88.
+  const ticks=[...chart.matchAll(/<text x="52" y="([\d.]+)" [^>]*>([^<]+)<\/text>/g)].map(m=>[Number(m[1]),m[2]]).filter(t=>t[0]>200);
+  assert.deepEqual(ticks.map(t=>t[1]),['−0.5','0','0.5','1','1.5']);
+  const zero=ticks.find(t=>t[1]==='0')[0]-4;assert.ok(Math.abs(zero-(300-.5/2*88))<1e-9,`${zero}`);
 });
 
 test('the examples: three scenes of the atom moving in its designated tweezer from |2,+2⟩ at 100 μK on D2; a retro-reflection is the app\'s mirror',()=>{

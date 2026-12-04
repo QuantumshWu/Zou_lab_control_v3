@@ -11,8 +11,13 @@ fn schedule_windows_and_end() {
     let times: Vec<f64> = (0..11).map(|i| i as f64).collect();
     let s = Schedule::new(&times, &trap(omega), 1e-3);
     // Half a period on either side, cut at t.
-    assert_eq!(s.halves[1], [(PI / 2.0).min(1.0), 1.0, 1.0]);
-    assert_eq!(s.halves[10], [PI / 2.0, PI, 2.0 * PI]);
+    let half = |t: f64, axis: usize| {
+        let w = s.reads.windows.iter().find(|w| w.at == t && w.axis == axis).unwrap();
+        (w.upper - w.lower) / 2.0
+    };
+    let near = |a: [f64; 3], b: [f64; 3]| a.iter().zip(&b).all(|(x, y)| (x - y).abs() <= 1e-14 * y);
+    assert!(near([0, 1, 2].map(|a| half(1.0, a)), [(PI / 2.0).min(1.0), 1.0, 1.0]));
+    assert!(near([0, 1, 2].map(|a| half(10.0, a)), [PI / 2.0, PI, 2.0 * PI]));
     assert_eq!(s.end, 10.0 + 2.0 * PI);
     assert_eq!(s.stops, times[1..].to_vec());
     assert_eq!(s.reads.windows.len(), 30);

@@ -368,7 +368,7 @@ mod tests {
     }
     /// Every atom lost (R9_PUSH: radiation pressure far beyond the trap's force pushes the atoms out within the scene's own 200 us): the loss
     /// one from the output every atom has left by and never decreasing, the rows P (held and in a state) 0 there, T and
-    /// the mean velocity null -- no estimate, never zero or the value before --, outside the validated regime, and the
+    /// n̄ null -- no estimate, never zero or the value before --, outside the validated regime, and the
     /// hint from when.
     #[test]
     fn a_motion_whose_every_atom_is_lost_reports_the_loss() {
@@ -388,7 +388,7 @@ mod tests {
         assert!(classical[gone..].iter().all(|c| c == false), "{classical:?}");
         let motion = &result["motion"];
         assert!(motion["temperatureTotalUK"].as_array().unwrap()[gone..].iter().all(Value::is_null), "{}", motion["temperatureTotalUK"]);
-        for key in ["temperatureUK", "meanVelocityMps", "meanOccupation"] {
+        for key in ["temperatureUK", "meanOccupation"] {
             assert!(["x", "y", "z"].iter().all(|a| motion[key][a].as_array().unwrap()[gone..].iter().all(Value::is_null)), "{key}: {}", motion[key]);
         }
         // No atom held is no output beyond its target: a hint, apart from the flag (the ledger's `hints`).

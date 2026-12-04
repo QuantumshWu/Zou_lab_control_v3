@@ -33,16 +33,11 @@ fn totals_take_the_worst_look_in_the_contracts_units() {
         look(1, Quantity::Loss, 0.01, 0.05),
         look(1, Quantity::Row(3), 0.02, 0.05),
         look(2, Quantity::Temperature, 1.0, 2.0),
-        look(1, Quantity::Velocity(0), 0.003, 0.01),
-        look(2, Quantity::Velocity(1), 0.001, 0.01),
-        look(2, Quantity::Push(2), 0.5, 4.0),
     ];
     let t = totals(&looks, &[Some(0.0), Some(5.0), Some(10.0)]);
     assert_eq!(t.population, Some(Total { error: 0.02, target: 0.05 }));
     assert_eq!(t.temperature, Some(Total { error: 0.1, target: 0.2 }), "relative to T at its output");
-    assert_eq!(t.velocity, Some(Total { error: 0.003, target: 0.01 }), "absolute, m/s");
-    assert_eq!(t.push, Some(Total { error: 0.5, target: 4.0 }), "absolute, µm/µs²");
-    assert_eq!(totals(&[], &[]), Totals { population: None, temperature: None, velocity: None, push: None }, "none looked at: no stand-in");
+    assert_eq!(totals(&[], &[]), Totals { population: None, temperature: None }, "none looked at: no stand-in");
 }
 
 /// A look without an estimate (no target, no a-priori part: fewer than two atoms held) takes no part in the totals;
@@ -55,14 +50,10 @@ fn a_look_without_an_estimate_leaves_its_kind_without_a_total() {
     let looks = [
         Look { output: 1, quantity: Quantity::Loss, account: Account { model: 0.01, step: 0.0, statistics: 0.0, target: 0.05 }, read },
         none(2, Quantity::Temperature),
-        none(2, Quantity::Velocity(0)),
-        Look { output: 1, quantity: Quantity::Velocity(0), account: Account { model: 0.002, step: 0.0, statistics: 0.0, target: 0.01 }, read },
     ];
     let t = totals(&looks, &[Some(5.0), Some(5.0), None]);
     assert_eq!(t.population, Some(Total { error: 0.01, target: 0.05 }));
     assert_eq!(t.temperature, None);
-    assert_eq!(t.velocity, Some(Total { error: 0.002, target: 0.01 }));
-    assert_eq!(t.push, None);
 }
 
 #[test]
