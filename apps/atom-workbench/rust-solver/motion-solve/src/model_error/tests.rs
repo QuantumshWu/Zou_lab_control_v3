@@ -227,6 +227,7 @@ fn reading_of(sums: Vec<Sums>, outputs: Vec<f64>, read: usize, total: usize, hel
         outputs,
         rungs: sums.len(),
         sums,
+        kept: Vec::new(),
         read,
         finest: 0,
         booked: 0,
@@ -271,7 +272,7 @@ fn the_reading_goes_on_where_reading_on_brings_the_error_under_the_cap() {
         quantile((n - 1) as f64, 1) * x * (8.0 / 7.0 / n as f64).sqrt()
     };
     assert!(a(1) > cap && a(2) < cap, "{} {}", a(1) / cap, a(2) / cap);
-    assert_eq!(one_group(0.0, x, 4, 10.0).plan(&price, 1.0), (0, 1), "the excess is the statistics': the one group that brings it under is the least");
+    assert_eq!(one_group(0.0, x, 4, 10.0).plan(&price, 1.0), (0, 1, false), "the excess is the statistics': the one group that brings it under is the least");
     assert_eq!(go(one_group(0.0, x, 4, 1000.0).plan(&price, 1.0)), (0, false), "a group costs more than it saves");
     assert_eq!(go(one_group(1.1 * cap, 1e-6, 4, 10.0).plan(&price, 1.0)), (0, false), "the reading itself past the cap: reading on books nothing less");
     assert_eq!(go(one_group(0.0, x, 0, 10.0).plan(&price, 1.0)), (0, false), "no group left");
@@ -343,8 +344,9 @@ fn the_readings_kept_are_of_the_trajectories_given() {
     assert!(!r.keeps(1.0, &paths(GROUP as u64 - 1)), "a trajectory read not among them");
 }
 
-/// A plan as whether it reads on: its rung and whether any group more is read.
-fn go(plan: (usize, usize)) -> (usize, bool) {
+/// A plan as whether it reads on: its rung and whether any group more is read (none made finer).
+fn go(plan: (usize, usize, bool)) -> (usize, bool) {
+    assert!(!plan.2, "no refinement asked");
     (plan.0, plan.1 > 0)
 }
 
@@ -374,4 +376,75 @@ fn the_rung_and_the_groups_are_the_least_total_work() {
     assert_eq!(go(alike.plan(&price, 1.0)), (2, true), "read on, on the coarsest rung booked");
     let thinned = reading_of(vec![sums_at(0.0, x), sums_at(0.0, x), sums_at(0.0, x), sums_at(0.5 * cap, x)], outputs.clone(), GROUP, 4 * GROUP, 17, 1e6);
     assert_eq!(go(thinned.plan(&price, 1.0)), (0, false), "rung 2 differs from rung 3: stop, on a finer rung");
+}
+
+/// The trajectories read are made finer (`Reading::plan`'s third part) where the least lies on the finest rung read
+/// and it is the coarsest booked, or costs strictly less than the next coarser rung; not where the next coarser costs
+/// the same (no count anywhere: every candidate alike) nor where the least lies on a coarser rung. Four rungs on 17
+/// outputs: rung 2 the coarsest booked.
+#[test]
+fn the_trajectories_read_are_made_finer_while_the_work_falls_towards_the_finer() {
+    let cap = POPULATION_TARGET / std::f64::consts::SQRT_2;
+    let outputs: Vec<f64> = (1..=17).map(|k| k as f64).collect();
+    let sums_at = |mean: f64| {
+        let mut sums = Sums::new(17);
+        for k in 0..GROUP {
+            let r = mean + if k % 2 == 0 { 0.01 * cap } else { -0.01 * cap };
+            sums.add_path(&outputs, &vec![[std::array::from_fn(|s| if s == 0 { r } else { 0.0 }); 2]; 17], None);
+        }
+        sums
+    };
+    let price = |account: &ModelAccount| account.reported(1.0, Quantity::Row(0)).map(|a| (1e6 * a / cap).round() as usize);
+    let none = |_: &ModelAccount| None;
+    let reading = |means: [f64; 4], finest: usize| {
+        let mut r = reading_of(means.map(sums_at).to_vec(), outputs.clone(), GROUP, 2 * GROUP, 17, 1e9);
+        r.finest = finest;
+        r
+    };
+    assert!(reading([0.0; 4], 2).plan(&price, 1.0).2, "read on the coarsest booked alone: finer first");
+    assert!(reading([0.0, 0.0, 0.0, 0.0], 2).plan(&none, 1.0).2, "the coarsest alone, even with no count");
+    // Rung 1 against rung 2: rung 2's thinning's error |0.2 cap| makes rung 1 cost less -- finer still.
+    assert!(reading([0.0, 0.0, 0.0, 0.2 * cap], 1).plan(&price, 1.0).2);
+    assert!(!reading([0.0; 4], 1).plan(&none, 1.0).2, "every candidate alike: no finer");
+    assert!(!reading([0.0, 0.0, 0.0, 0.0], 1).plan(&price, 1.0).2, "rungs 1 and 2 alike: no finer");
+    // The least on rung 2 (A 0.05 cap against rung 1's 0.1 + 0.15 cap): no finer.
+    let coarser_least = reading([0.0, -0.1 * cap, 0.05 * cap, 0.05 * cap], 1).plan(&price, 1.0);
+    assert_eq!((coarser_least.0, coarser_least.2), (2, false));
+    assert!(!reading([0.0; 4], 0).plan(&price, 1.0).2, "rung 0: nothing finer");
+}
+
+/// Made finer: a reading first read on the coarsest rung booked, then made finer rung by rung to rung 0, sums on
+/// every rung what a reading made on rung 0 at once sums, bit for bit, at the same points in all (none made twice):
+/// eight paths, one lost and one ended early.
+#[test]
+fn a_reading_made_finer_is_the_reading_made_fine_at_once() {
+    let (setup, g_model, f_model) = models();
+    let times: Vec<f64> = (0..=9).map(|k| k as f64).collect();
+    let mut paths: Vec<Path> = (0..GROUP as u64).map(|k| path(k, 9, None)).collect();
+    paths[3] = path(3, 5, Some(5.5));
+    paths[6] = path(6, 7, None);
+    let start = |paths: &[Path]| {
+        let (mut r, _) = Reading::start(&setup, 9.0, &g_model, &[([0.0, 0.0, 0.05], [0.0, 0.0, 1.0])], &times);
+        r.on(&g_model, 1.0, paths, &mut || {});
+        r
+    };
+    let _ = &f_model;
+    let mut coarse = start(&paths);
+    assert_eq!((coarse.rungs, coarse.finest), (3, 1), "9 outputs: rungs 0, 1 booked, 2 compares; read first on 1");
+    let points_coarse = coarse.points;
+    coarse.refine(&g_model, 0);
+    assert_eq!(coarse.finest, 0);
+    let mut fine = start(&[]);
+    fine.paths = paths.clone();
+    fine.group(&g_model, 0, GROUP);
+    for l in 0..3 {
+        for (a, b) in coarse.sums[l].at.iter().zip(&fine.sums[l].at) {
+            assert_eq!(a.0, b.0, "rung {l}: the counts");
+            for (x, y) in a.1.iter().zip(&b.1) {
+                assert_eq!(x.map(f64::to_bits), y.map(f64::to_bits), "rung {l}");
+            }
+        }
+    }
+    assert!(coarse.points > points_coarse);
+    assert_eq!(coarse.points, fine.points, "every point made once");
 }

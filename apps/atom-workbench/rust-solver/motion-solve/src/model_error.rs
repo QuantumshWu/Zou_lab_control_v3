@@ -37,13 +37,18 @@
 //!   standard deviation over √n), the ledger's own interval (`looks::quantile`, 2 at large n) -- + |mean at m = 6 −
 //!   mean at m = 4| (the series' next order) + the thinning's error; A = |reading| + its own error.
 //! - **How many trajectories and which rung** (`Reading::more`), by the least total work: a level's first group read
-//!   on rung 0, then per rung k from the finest every trajectory read has (`finest`) and per m groups more of the
-//!   level's trajectories (m = 0 through those left), the work = the product's count -- `price` on rung k's account
-//!   with its standard errors carried m groups on as N^{−1/2} -- times the work of a product trajectory, plus the m
-//!   groups' reading on rung k: their points on it at the work a point has taken so far. Where some m > 0 costs less
-//!   than stopping on any rung, the m groups of the least are read on its rung and the price is taken again (one
-//!   price a decision: at 1001 outputs a price is a ledger of 40000 looks); else the rung of the least is booked. One
-//!   formula whether A is above the cap or below it. A ledger with no count
+//!   on the coarsest rung booked, then per rung k from the finest every trajectory read has (`finest`) and per m
+//!   groups more of the level's trajectories (m = 0 through those left), the work = the product's count -- `price` on
+//!   rung k's account with its standard errors carried m groups on as N^{−1/2} -- times the work of a product
+//!   trajectory, plus the m groups' reading on rung k: their points on it at the work a point has taken so far. Where
+//!   some m > 0 costs less than stopping on any rung, the m groups of the least are read on its rung and the price is
+//!   taken again (one price a decision); else the rung of the least is booked. One formula whether A is above the cap
+//!   or below it.
+//!   **Finer as asked** (`Reading::refine`): a rung finer than those read has no reading to price, so where the least
+//!   lies on the finest rung read -- and that is the coarsest booked (nothing coarser to compare with), or it costs
+//!   strictly less than the next coarser rung (the work still falling towards the finer) -- every trajectory read is
+//!   first made one rung finer (its points there not yet read; none made twice) and the price taken again. A ledger
+//!   that prices every candidate alike (no count anywhere) makes it finer once and no further. A ledger with no count
 //!   at any reading (no room at that level: tilt0's first level, its loss's step error 4.4 targets) prices every
 //!   candidate alike, and the reading waits for the next (FINAL §2.7).
 //! - **The booking**: min(A, ε/√2) in the account (FINAL §2.6: the step error and the statistics keep the room
@@ -269,11 +274,17 @@ struct Made {
     point_work: Work,
 }
 
-/// Paths read on rung `rung` (module documentation): every point of every path on it made at once on the pool, each
-/// kept only as its reading (a point, about 1 MB on the 3D PGC example, is let go as it is read: the memory is the
-/// readings', 512 B a point). Work: the points made, summed in the paths' order.
+/// Paths read on rung `rung` (`read_points` at their points on it).
 fn read_paths(g_model: &Model, f_model: &Model, hbar_over_mass: f64, paths: &[Path], rung: usize) -> Made {
-    let jobs: Vec<(usize, usize)> = paths.iter().enumerate().flat_map(|(i, p)| p.on_rung(rung).into_iter().map(move |j| (i, j))).collect();
+    let at: Vec<Vec<usize>> = paths.iter().map(|p| p.on_rung(rung)).collect();
+    read_points(g_model, f_model, hbar_over_mass, paths, &at)
+}
+
+/// Paths read at the outputs `at` (per path, indices ascending; module documentation): every point made at once on
+/// the pool, each kept only as its reading (a point, about 1 MB on the 3D PGC example, is let go as it is read: the
+/// memory is the readings', 512 B a point). Work: the points made, summed in the paths' order.
+fn read_points(g_model: &Model, f_model: &Model, hbar_over_mass: f64, paths: &[Path], at: &[Vec<usize>]) -> Made {
+    let jobs: Vec<(usize, usize)> = at.iter().enumerate().flat_map(|(i, js)| js.iter().map(move |&j| (i, j))).collect();
     let made: Vec<Result<(Value, Work), String>> = jobs
         .par_iter()
         .map(|&(i, j)| {
@@ -320,6 +331,21 @@ fn interpolate(read: &[(usize, Value)], times: &[f64]) -> (Vec<Value>, Work) {
     out.push(read[read.len() - 1].1);
     let made = (out.len() - read.len()) as f64;
     (out, Work(made * (2 * STATES) as f64 * (COMPLEX + MOVED)))
+}
+
+/// One trajectory's readings `at` (read on rung `from` or finer, ascending) summed on rung `from` and each next one,
+/// as many as `sums` holds (module documentation): rung l's points among them -- every 2^l-th output from the first,
+/// and the last -- and the outputs between interpolated. `lost` where it was lost. Work: the interpolations'.
+fn add_rungs(sums: &mut [Sums], from: usize, at: &[(usize, Value)], outputs: &[f64], lost: Option<f64>) -> Work {
+    let mut work = Work::default();
+    for (l, sums) in (from..).zip(sums.iter_mut()) {
+        let every = 1usize << l;
+        let on: Vec<(usize, Value)> = at.iter().enumerate().filter(|&(k, &(j, _))| j % every == 0 || k + 1 == at.len()).map(|(_, x)| *x).collect();
+        let (values, w) = interpolate(&on, outputs);
+        work += w;
+        sums.add_path(outputs, &values, lost);
+    }
+    work
 }
 
 /// Per output (after t = 0) and state the trajectories counted there, summed in their order (module documentation):
@@ -497,6 +523,9 @@ pub(crate) struct Reading {
     rungs: usize,
     /// Per rung the sums of the trajectories read on it or a finer one.
     sums: Vec<Sums>,
+    /// Per trajectory read, in order: the finest rung it is read on and its readings there (index of the output,
+    /// reading), ascending -- what a finer rung adds its points to (`refine`); none where a point failed.
+    kept: Vec<Option<(usize, Vec<(usize, Value)>)>>,
     /// The trajectories read (the paths' first so many), the finest rung every one of them is read on, the rung booked.
     read: usize,
     finest: usize,
@@ -541,6 +570,7 @@ impl Reading {
             tau: f64::NAN,
             paths: Vec::new(),
             sums: vec![Sums::new(outputs.len()); rungs],
+            kept: Vec::new(),
             outputs,
             rungs,
             read: 0,
@@ -562,17 +592,19 @@ impl Reading {
     /// is read on trajectories of the result). The sums kept are those of trajectories among `paths`: a level's
     /// paths are its runs in their numbers' order and its groups are read in order, so on the same level they are all
     /// of those read where `paths` holds the trajectories read, and on another level none. Where none is kept, the
-    /// first group of `paths` is read on rung 0 (`beat` after it); pricing reads on from there (`more`). Work: its.
+    /// first group of `paths` is read on the coarsest rung booked (`beat` after it); pricing reads on, and finer, from
+    /// there (`more`). Work: its.
     pub fn on(&mut self, g_model: &Model, tau: f64, paths: &[Path], beat: &mut dyn FnMut()) -> Work {
         if !self.keeps(tau, paths) {
             (self.tau, self.read, self.finest, self.booked, self.groups, self.failed, self.first_failure) = (tau, 0, 0, 0, 0, 0, None);
             self.sums = vec![Sums::new(self.outputs.len()); self.rungs];
+            self.kept.clear();
         }
         self.paths = paths.to_vec();
         if self.groups > 0 {
             return Work::default();
         }
-        let work = self.group(g_model, 0, GROUP);
+        let work = self.group(g_model, coarsest(self.rungs), GROUP);
         beat();
         work
     }
@@ -593,21 +625,17 @@ impl Reading {
         let these = &self.paths[from..(from + count).min(self.paths.len())];
         let made = read_paths(g_model, f_model, self.hbar_over_mass, these, rung);
         let mut work = made.point_work;
-        for (r, path) in made.read.iter().zip(these) {
+        let lost: Vec<Option<f64>> = these.iter().map(|p| p.lost).collect();
+        for (r, lost) in made.read.into_iter().zip(lost) {
             match r {
                 Ok(at) => {
-                    for l in rung..self.rungs {
-                        // Rung l's points among those read: every 2^(l − rung)-th from the first, and the last.
-                        let every = 1usize << l;
-                        let on: Vec<(usize, Value)> = at.iter().enumerate().filter(|&(k, &(j, _))| j % every == 0 || k + 1 == at.len()).map(|(_, x)| *x).collect();
-                        let (values, w) = interpolate(&on, &self.outputs);
-                        work += w;
-                        self.sums[l].add_path(&self.outputs, &values, path.lost);
-                    }
+                    work += add_rungs(&mut self.sums[rung..], rung, &at, &self.outputs, lost);
+                    self.kept.push(Some((rung, at)));
                 }
                 Err(e) => {
                     self.failed += 1;
-                    self.first_failure.get_or_insert(e.clone());
+                    self.first_failure.get_or_insert(e);
+                    self.kept.push(None);
                 }
             }
         }
@@ -615,6 +643,48 @@ impl Reading {
         self.groups += these.len().div_ceil(GROUP);
         self.finest = self.finest.max(rung);
         self.booked = self.booked.max(self.finest);
+        self.points += made.points;
+        self.point_work += made.point_work;
+        work
+    }
+
+    /// Every trajectory read made finer to rung `rung` (module documentation: a coarser rung's points are among a finer
+    /// one's): its points on `rung` not yet read made, and its readings on the rungs from `rung` to the one it was read
+    /// on summed, in the trajectories' order. One whose new point fails is left out of those rungs (counted failed).
+    /// Precondition: `rung` < `finest`. Work: the points made and the readings.
+    fn refine(&mut self, g_model: &Model, rung: usize) -> Work {
+        let Some(f_model) = &self.f_model else { return Work::default() };
+        let read = &self.paths[..self.read];
+        let at: Vec<Vec<usize>> = read
+            .iter()
+            .zip(&self.kept)
+            .map(|(p, k)| match k {
+                Some((q, have)) if *q > rung => p.on_rung(rung).into_iter().filter(|j| have.binary_search_by_key(j, |x| x.0).is_err()).collect(),
+                _ => Vec::new(),
+            })
+            .collect();
+        let made = read_points(g_model, f_model, self.hbar_over_mass, read, &at);
+        let mut work = made.point_work;
+        for (i, r) in made.read.into_iter().enumerate() {
+            let Some((q, have)) = &mut self.kept[i] else { continue };
+            if *q <= rung {
+                continue;
+            }
+            match r {
+                Ok(new) => {
+                    have.extend(new);
+                    have.sort_by_key(|x| x.0);
+                    work += add_rungs(&mut self.sums[rung..*q], rung, have, &self.outputs, self.paths[i].lost);
+                    *q = rung;
+                }
+                Err(e) => {
+                    self.failed += 1;
+                    self.first_failure.get_or_insert(e);
+                    self.kept[i] = None;
+                }
+            }
+        }
+        self.finest = rung;
         self.points += made.points;
         self.point_work += made.point_work;
         work
@@ -655,9 +725,14 @@ impl Reading {
         }
         loop {
             let clock = std::time::Instant::now();
-            let (rung, more) = self.plan(price, per_trajectory);
+            let (rung, more, finer) = self.plan(price, per_trajectory);
             self.priced_s += clock.elapsed().as_secs_f64();
             beat();
+            if finer {
+                work += self.refine(g_model, self.finest - 1);
+                beat();
+                continue;
+            }
             self.booked = rung;
             if more == 0 {
                 return work;
@@ -667,24 +742,32 @@ impl Reading {
         }
     }
 
-    /// The least total work (`more`): the rung, and the groups more read on it (none: stop). Precondition: `price` never
-    /// counts more on a smaller A (a ledger's count falls, or stays, as its model error does).
-    fn plan(&self, price: &dyn Fn(&ModelAccount) -> Option<usize>, per_trajectory: f64) -> (usize, usize) {
+    /// The least total work (`more`): the rung, and the groups more read on it (none: stop); and whether to make the
+    /// trajectories read finer first (`refine`): where the least lies on the finest rung read, and that rung is the
+    /// coarsest booked (nothing coarser to compare) or costs strictly less than the next coarser one -- the work still
+    /// falling towards the finer rungs, which no reading prices before their points are read. Precondition: `price`
+    /// never counts more on a smaller A (a ledger's count falls, or stays, as its model error does).
+    fn plan(&self, price: &dyn Fn(&ModelAccount) -> Option<usize>, per_trajectory: f64) -> (usize, usize, bool) {
         let left = self.paths.len().saturating_sub(self.read);
         let most = left.div_ceil(GROUP);
         let count = |rung: usize, more: usize| price(&account_of(&self.summary(rung, more))).map_or(MOST_TRAJECTORIES as f64, |c| c as f64) * per_trajectory;
-        let rungs = self.finest..=coarsest(self.rungs).max(self.finest);
+        let top = coarsest(self.rungs).max(self.finest);
+        let rungs = self.finest..=top;
+        // The least total priced per rung (`lowest`, from finest up), for the refinement's test.
+        let mut lowest = vec![f64::INFINITY; top + 1 - self.finest];
         // Stopping: the rung of the least count, the finer where two tie.
         let (mut stop_rung, mut best) = (self.finest, f64::INFINITY);
         for rung in rungs.clone() {
             let c = count(rung, 0);
+            lowest[rung - self.finest] = c;
             if c < best {
                 (stop_rung, best) = (rung, c);
             }
         }
         let mut choice = (stop_rung, 0);
+        let finer = |choice: (usize, usize), lowest: &[f64]| self.finest > 0 && choice.0 == self.finest && (self.finest == top || lowest[0] < lowest[1]);
         if most == 0 {
-            return choice;
+            return (choice.0, choice.1, finer(choice, &lowest));
         }
         for rung in rungs {
             // The count never grows as more is read (A(n) falls with n), so it is at least the count with every group
@@ -697,12 +780,14 @@ impl Reading {
                     break;
                 }
                 let total = count(rung, (m * GROUP).min(left)) + reading;
+                let at = &mut lowest[rung - self.finest];
+                *at = at.min(total);
                 if total < best {
                     (best, choice) = (total, (rung, m));
                 }
             }
         }
-        choice
+        (choice.0, choice.1, finer(choice, &lowest))
     }
 
     /// Whether a group not yet read counts at an output where fewer than two readings count so far (its A unread; one
