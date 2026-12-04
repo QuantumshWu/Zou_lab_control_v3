@@ -512,8 +512,9 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
             trace::line("pilot", || {
                 let mut pairs: Vec<(f64, f64, &PairLook)> = said.iter().filter_map(|(l, p)| read.position(l.at, l.quantity).map(|i| (*p, read.far(i), l))).collect();
                 pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
-                let said_most = pairs.iter().map(|p| p.0).fold(0.0_f64, larger);
-                let read_most = pairs.iter().map(|p| p.1).fold(0.0_f64, larger);
+                // Over the looks read (an unread look's no number would make the largest none).
+                let said_most = pairs.iter().map(|p| p.0).filter(|x| !x.is_nan()).fold(0.0_f64, larger);
+                let read_most = pairs.iter().map(|p| p.1).filter(|x| !x.is_nan()).fold(0.0_f64, larger);
                 let mut ratios: Vec<f64> = pairs.iter().filter(|p| p.0 >= 1.0).map(|p| p.1 / p.0).collect();
                 ratios.sort_by(f64::total_cmp);
                 let median = ratios.get(ratios.len() / 2).copied().unwrap_or(f64::NAN);
@@ -602,7 +603,9 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         let refusals = refused_steps(&fine.runs);
         let priced = decide::price(&ahead, n, [w_t, w_2t, w_h], stood, doubled, next.is_some(), &count, &stand);
         trace::line("pilot", || {
-            let worst = (0..ahead.now.len()).max_by(|&a, &b| ahead.now[a].total_cmp(&ahead.now[b]));
+            // Over the looks read: an unread look (no number) is never the worst, the largest or the room-less one --
+            // standing, the count and the fallback skip it alike (`product::stop_count`, `decide::price`).
+            let worst = (0..ahead.now.len()).filter(|&i| !ahead.now[i].is_nan()).max_by(|&a, &b| ahead.now[a].total_cmp(&ahead.now[b]));
             let look = worst.map_or("none".to_string(), |i| {
                 let (l, r) = (&read.looks[i], &read.reads[i]);
                 let up = above[i].map_or("none".to_string(), |u| format!("{:.3} se {:.3}", u.x, u.se));
@@ -619,12 +622,14 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
                     ahead.finer[i]
                 )
             });
-            let most = |v: &[f64]| v.iter().copied().fold(0.0_f64, larger);
+            let most = |v: &[f64]| v.iter().copied().filter(|x| !x.is_nan()).fold(0.0_f64, larger);
+            let unread = ahead.now.iter().filter(|x| x.is_nan()).count();
             let c = |x: Option<f64>| x.map_or("none".to_string(), |x| format!("{x:.0}"));
-            // Where standing has no count: the look whose room is gone (A < ε, A² + c² ≥ ε²), else the cap.
+            // Where standing has no count: the look whose room is gone (A < ε, A² + c² ≥ ε²; as `product::stop_count`
+            // reads it, an unread look's no-number room never), else the cap.
             let blocked = if priced.counts[0].is_none() {
                 let ledger = ledger_on(&ahead.now, &errors.borrow());
-                let gone = ledger.iter().filter(|l| l.account.model < l.account.target && !(crate::product::room_of(l) > 0.0)).max_by(|a, b| (a.account.step / a.account.target).total_cmp(&(b.account.step / b.account.target)));
+                let gone = ledger.iter().filter(|l| l.account.model < l.account.target && crate::product::room_of(l) <= 0.0).max_by(|a, b| (a.account.step / a.account.target).total_cmp(&(b.account.step / b.account.target)));
                 gone.map_or("; standing: no room-less look, the stop beyond the cap".to_string(), |l| {
                     format!("; standing: no room at {:?} output {} (A {:.3e}, c {:.3e}, ε {:.3e})", l.quantity, l.output, l.account.model, l.account.step, l.account.target)
                 })
@@ -632,7 +637,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
                 String::new()
             };
             format!(
-                "rung {rung}: {n} pairs{}: R_S {:.3e} (here N {}, on the read {}), R_D {:.3e} (N {}), R_F {:.3e} (N {}); w tau {w_t:.3e} 2tau {w_2t:.3e} tau/2 {w_h:.3e}; the largest F {:.3} F_D {:.3} F_F {:.3}; the worst look {look}: {}",
+                "rung {rung}: {n} pairs{}: R_S {:.3e} (here N {}, on the read {}), R_D {:.3e} (N {}), R_F {:.3e} (N {}); w tau {w_t:.3e} 2tau {w_2t:.3e} tau/2 {w_h:.3e}; the largest F {:.3} F_D {:.3} F_F {:.3} over the looks read ({unread} unread); the worst look {look}: {}",
                 if refusals > 0 { format!(", {refusals} steps refused and halved") } else { String::new() },
                 priced.prices[0],
                 c(priced.counts[0]),
