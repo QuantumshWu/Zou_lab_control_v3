@@ -8,8 +8,8 @@
 //! - **The count** (item 2): the product's own stop on the accounts the level would book (`product::stop_count`).
 //! - **Standable** (item 3): every look with A² < ε² has A² + c² < ε² (a look whose c the pair cannot read is not
 //!   chased: the ledger shows it unread).
-//! - **After a way** (item 4): per look μ̂ the inverse-variance mean of this read and the level above's carried by
-//!   2^{−2p} (where held; else max(x, 0)), z = (x − μ̂)/se, v from se² = 4μ̂v/g + 2v²/(g(g − 1)) (the
+//! - **After a way** (item 4): per look μ̂ the near end, on its own SE, of the inverse-variance mean of this read and
+//!   the level above's carried by 2^{−2p} (where held; else of x), never below zero (`signal`), z = (x − μ̂)/se, v from se² = 4μ̂v/g + 2v²/(g(g − 1)) (the
 //!   read's own U-statistic variance), split by the level above into the share moving as τ^{2p} and the rest (§12),
 //!   and on the way's (g_o, μ_o, v_o) F_o = max(μ_o + z·se_o, 0) + t(g_o − 1)·se_o.
 //! - **The prices** (item 5): R_S the least over the standable levels read of (N − n)⁺·w, N there the expected count
@@ -27,25 +27,31 @@ use motion_core::larger;
 use motion_core::units::ORDER;
 use motion_stats::Read;
 
-/// The signal's estimate μ̂ of a look (spec item 4): the inverse-variance mean of its own read and the level above's
-/// carried by 2^{−2p}; its own max(x, 0) without one; never below zero.
+/// The signal's estimate μ̂ of a look (spec item 4; STEPERR_criteria §2, §6): the near end m − t(ν)·s of the mean m
+/// on its own standard error s, never below zero -- m the inverse-variance mean of its own read and the level above's
+/// carried by 2^{−2p}, s = 1/√(1/se² + 1/se_above²) its SE; without the level above m = x, s = se. Only what is
+/// clearly signal is taken to move with τ: the mean itself (max(m, 0)) took a noise excursion for signal where no
+/// level above is held, so the next level's far end was said low and doubling's high (APP_pgc3d rung 0: said 5.57
+/// and 6.91, read 12.54 and 4.39); and the own read's SE in place of the mean's took a clear signal of the level
+/// above for noise (S2 5 ms rung 1: doubled to 2816 pairs where the release went to the next level).
 pub(crate) fn signal(own: &Read, above: Option<&Read>) -> f64 {
     let carry = 2_f64.powi(2 * ORDER);
-    let mu = match above {
+    let (mean, se) = match above {
         Some(a) if a.se.is_finite() && own.se.is_finite() && a.x.is_finite() => {
             let (x2, s2) = (a.x / carry, a.se / carry);
             match (own.se > 0.0, s2 > 0.0) {
                 (true, true) => {
                     let (w1, w2) = (1.0 / (own.se * own.se), 1.0 / (s2 * s2));
-                    (w1 * own.x + w2 * x2) / (w1 + w2)
+                    ((w1 * own.x + w2 * x2) / (w1 + w2), 1.0 / (w1 + w2).sqrt())
                 }
-                (false, _) => own.x,
-                (true, false) => x2,
+                (false, _) => (own.x, own.se),
+                (true, false) => (x2, 0.0),
             }
         }
-        _ => own.x,
+        _ => (own.x, own.se),
     };
-    mu.max(0.0)
+    let near = if se.is_finite() { mean - quantile(own.nu, 1) * se } else { mean };
+    near.max(0.0)
 }
 
 /// The group means' variance v from a read's se on g groups at the signal μ (spec item 4): the positive root of

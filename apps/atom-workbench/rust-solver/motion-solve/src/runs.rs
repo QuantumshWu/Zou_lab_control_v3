@@ -59,6 +59,14 @@ impl<'a> Runner<'a> {
         work
     }
 
+    /// The trajectories of the numbers, their groups drawn where not yet (`draw`). Work: the draws'.
+    pub fn trajectories(&self, numbers: &[u64]) -> (Vec<Trajectory>, Work) {
+        let mut groups: Vec<u64> = numbers.iter().map(|&n| n / GROUP as u64).collect();
+        groups.dedup();
+        let work = self.draw(&groups);
+        (numbers.iter().map(|&n| self.trajectory(n)).collect(), work)
+    }
+
     /// The trajectory of a number. Precondition: its group drawn.
     fn trajectory(&self, number: u64) -> Trajectory {
         let group = number / GROUP as u64;
@@ -71,10 +79,7 @@ impl<'a> Runner<'a> {
     /// draws' and the trajectories', summed in order.
     pub fn run(&self, model: &Model, numbers: &[u64], tau: f64) -> (Vec<(Trajectory, Outcome)>, Work) {
         let (stops, reads) = (&self.schedule.stops, &self.schedule.reads);
-        let mut groups: Vec<u64> = numbers.iter().map(|&n| n / GROUP as u64).collect();
-        groups.dedup();
-        let mut work = self.draw(&groups);
-        let trajectories: Vec<Trajectory> = numbers.iter().map(|&n| self.trajectory(n)).collect();
+        let (trajectories, mut work) = self.trajectories(numbers);
         let runs: Vec<(Trajectory, Outcome)> = trajectories
             .into_par_iter()
             .map(|t| {

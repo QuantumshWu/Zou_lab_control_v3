@@ -9,8 +9,8 @@
 //! - **Per listed output** (`result::listed`): the held atoms' (r, κ), for the distributions alone.
 //! - **The runs** stay, their readings emptied: the fate, the steps, the jumps, the photons, ∫x dt and the work.
 //! - **The paths**, only where asked (`keep_paths`: each level the pilot runs at its τ, for the model error's reading
-//!   on the trajectories of the result, FINAL §2.7): per run its start and its (r, κ) at each reading time it is held
-//!   at (`paths`), about 56 B per reading time and run (S2 5 ms, 704 runs at 101 outputs: 4 MB).
+//!   on the trajectories of the result, FINAL §2.7): per run its (r, κ) at each output after t = 0 it is held at and
+//!   its loss (`paths`), about 56 B per output and run (the 3D PGC example, 704 runs at 1000 outputs: 39 MB).
 //! - **Order**: a level's runs are added in their numbers' order, so every sum is the same bit for bit whatever the
 //!   threads and however the runs were chunked. The groups are numbered from 0 without a gap (trajectory number /
 //!   `GROUP`): every level runs whole groups from the first.
@@ -114,8 +114,7 @@ impl Tally {
         }
         if let Some(paths) = &mut self.paths {
             for (trajectory, outcome) in &runs {
-                let mut points = vec![(0.0, trajectory.start.r, trajectory.start.kappa)];
-                points.extend(self.times.iter().filter(|&&t| t > 0.0).filter_map(|&t| reading_at(outcome, t).map(|r| (t, r.r, r.kappa))));
+                let points = self.times.iter().filter(|&&t| t > 0.0).map_while(|&t| reading_at(outcome, t).map(|r| (t, r.r, r.kappa))).collect();
                 let lost = match outcome.fate {
                     Fate::Lost { t } => Some(t),
                     _ => None,

@@ -14,12 +14,15 @@
 //! `populationAccuracy` against the method's own target (`POPULATION_TARGET`: each sample's total estimated
 //! error, the solve's `estimated_errors` -- the whole account the stop takes, FINAL §2.8 --, grown by its row's
 //! projection, null where it is unread; the samples whose error so grown exceeds the target `beyond`, those unread
-//! `unread`, either making the state partial, with `reason`), `diagnostics` (`engine`, `traceError` -- |ΣP + L − 1| -- and
+//! `unread`, either making the state partial, with `reason`; the state is the whole run's (FINAL §2.5, §2.8), so an
+//! output where the total T, the mean velocity or the push is beyond its target or unread makes it partial as well,
+//! its `reason` saying so -- `motion_short`), `diagnostics` (`engine`, `traceError` -- |ΣP + L − 1| -- and
 //! `initialStateError` of the rows before the projection, `elapsedMs`, `method`, `device`, `deviceNote`,
 //! `approximations`: the ledger -- `totals`, `items`, `flagged` (what is beyond its target, any quantity), `hints` (what
 //! the result cannot judge or holds otherwise), `note` --, and on a checkpoint `estimatedRemainingMs`), and `motion`,
 //! read by `readMotionResult` in src/solver-types.ts: per lab axis T and its statistical interval (null where fewer
-//! than two groups read it), the mean velocity and n̄; T_total and its total error; the mean velocity's total error and
+//! than two groups read it; the interval for the reference scripts alone, motion-solve/refs/check.mjs -- the app
+//! shows a lab axis's T with no error, under no target), the mean velocity and n̄; T_total and its total error; the mean velocity's total error and
 //! target and the push (the held atoms' mean acceleration over T's window, motion_stats::estimate, the push) with its
 //! total error and target, per lab axis (m/s, m/s²; a total error null where it has no look or the look is unread,
 //! and no push at t = 0); the trap's frequencies; the loss; `classical`; the momentum and position distributions (an
@@ -119,7 +122,11 @@ fn result(request: &Request, initial: &[f64], solution: &Solution, groups: &[lat
     // the target; beyond those above it, unread those without one (FINAL §2.8).
     let beyond: Vec<usize> = (0..errors.len()).filter(|&k| errors[k].is_some_and(|e| e > POPULATION_TARGET)).collect();
     let unread: Vec<usize> = (0..errors.len()).filter(|&k| errors[k].is_none()).collect();
-    let converged = beyond.is_empty() && unread.is_empty();
+    // The whole run's state (FINAL §2.5, §2.8): partial too where a held atoms' quantity under a target -- the total T,
+    // the mean velocity, the push -- has a look beyond its target or with no number (unread, or no estimate at all);
+    // those outputs, their words in the ledger's flag and hints. The rows and the loss are the samples' above.
+    let short = motion_short(&solution.approximations);
+    let converged = beyond.is_empty() && unread.is_empty() && short.is_empty();
     let mut result = json!({"states": request.states, "timesUs": times, "populations": populations,
         "populationAccuracy": {"status": if converged {"estimated-converged"} else {"estimated-partial"}, "requestedTolerance": POPULATION_TARGET,
             "sampleErrors": errors, "estimatedMaximumError": estimated,
@@ -145,7 +152,7 @@ fn result(request: &Request, initial: &[f64], solution: &Solution, groups: &[lat
         result["populationAccuracy"]["unread"] = json!(unread);
     }
     if !converged {
-        result["populationAccuracy"]["reason"] = json!(reason(times, &errors, &beyond, &unread, solution.trajectories));
+        result["populationAccuracy"]["reason"] = json!(reason(times, &errors, &beyond, &unread, &short, solution.trajectories));
     }
     if let Some(remaining) = remaining {
         result["progress"] = json!(true);
@@ -156,17 +163,38 @@ fn result(request: &Request, initial: &[f64], solution: &Solution, groups: &[lat
     Ok(result)
 }
 
-/// Why the populations are partial (contract §2.3): the worst sample beyond the target, by how much and, at the
-/// trajectory cap, that no more trajectories were run; else the samples whose error is unread.
-fn reason(times: &[f64], errors: &[Option<f64>], beyond: &[usize], unread: &[usize], trajectories: u64) -> String {
-    match beyond.iter().copied().max_by(|&a, &b| errors[a].unwrap_or(0.0).total_cmp(&errors[b].unwrap_or(0.0))) {
+/// The outputs, increasing, where a held atoms' quantity under a target (the total T, the mean velocity, the push) has
+/// a look whose whole account is not a number within its target: beyond it, unread, or with no estimate (FINAL §2.5
+/// line 92, §2.8: none of them is within, none taken as zero).
+fn motion_short(ledger: &Ledger) -> Vec<usize> {
+    use motion_stats::Quantity;
+    let mut at: Vec<usize> = ledger
+        .looks()
+        .iter()
+        .filter(|l| matches!(l.quantity, Quantity::Temperature | Quantity::Velocity(_) | Quantity::Push(_)))
+        .filter(|l| !(l.account.total() <= l.account.target))
+        .map(|l| l.output)
+        .collect();
+    at.sort_unstable();
+    at.dedup();
+    at
+}
+
+/// Why the result is partial (contract §2.3): the worst sample beyond the target, by how much and, at the trajectory
+/// cap, that no more trajectories were run; else the samples whose error is unread; then the outputs where the
+/// temperature, the mean velocity or the push is beyond its target or unread (`motion_short`; the ledger's flag and
+/// hints say which and why).
+fn reason(times: &[f64], errors: &[Option<f64>], beyond: &[usize], unread: &[usize], short: &[usize], trajectories: u64) -> String {
+    let rows = match beyond.iter().copied().max_by(|&a, &b| errors[a].unwrap_or(0.0).total_cmp(&errors[b].unwrap_or(0.0))) {
         Some(k) => {
             let ratio = errors[k].unwrap_or(f64::NAN) / POPULATION_TARGET;
             let capped = if trajectories >= MOST_TRAJECTORIES { format!("；轨迹数已达上限 {MOST_TRAJECTORIES}") } else { String::new() };
-            format!("t = {} µs 布居误差为目标（{POPULATION_TARGET}）的 {ratio:.2} 倍{capped}", times[k])
+            Some(format!("t = {} µs 布居误差为目标（{POPULATION_TARGET}）的 {ratio:.2} 倍{capped}", times[k]))
         }
-        None => format!("{} 个时刻（最早 t = {} µs）的布居误差读不出（见提示）", unread.len(), unread.first().map_or(f64::NAN, |&k| times[k])),
-    }
+        None => unread.first().map(|&k| format!("{} 个时刻（最早 t = {} µs）的布居误差读不出（见提示）", unread.len(), times[k])),
+    };
+    let motion = short.first().map(|&k| format!("{} 个时刻（最早 t = {} µs）的温度、平均速度或推力超出目标或误差读不出（见计算详情）", short.len(), times[k]));
+    rows.into_iter().chain(motion).collect::<Vec<_>>().join("；")
 }
 
 /// A stage of the solve's pipeline (`motion_solve::Stage`, `18_solve.md` §6) in the contract's shape: `step` --
@@ -323,6 +351,31 @@ mod tests {
         assert_eq!(accuracy["unread"], json!([1]));
         assert_eq!(accuracy["status"], json!("estimated-partial"));
         assert!(accuracy["reason"].as_str().unwrap().contains("读不出"));
+    }
+
+    /// The state is the whole run's (FINAL §2.5, §2.8): every population sample within, but a look of the total T, the
+    /// mean velocity or the push unread (or beyond) -- the result partial, its reason naming those outputs, the
+    /// population lists empty.
+    #[test]
+    fn an_unread_motion_look_makes_the_result_partial() {
+        use motion_stats::{Look, Quantity};
+        let mut request = motion_atom::testing::scene("two-level-rest");
+        request.times_us = vec![0.0, 1.0, 2.0];
+        let model: Model = serde_json::from_value(json!({"dimension": 32, "states": request.states, "hReal": [], "hImag": [], "collapse": []})).unwrap();
+        let (_, groups) = lattice_core_adapter::groups(&model).unwrap();
+        let initial: Vec<f64> = (0..STATES).map(|i| request.initial_density[(i, i)].re).collect();
+        let mut solution = engine::solve(&request, &mut |_| {}).unwrap();
+        let within = result(&request, &initial, &solution, &groups, None, false, Instant::now()).unwrap();
+        assert_eq!(within["populationAccuracy"]["status"], json!("estimated-converged"), "{}", within["populationAccuracy"]);
+        let mut looks: Vec<Look> = solution.approximations.looks().to_vec();
+        let k = looks.iter().position(|l| l.quantity == Quantity::Temperature && l.output == 2).expect("a total T look at output 2");
+        looks[k].account.step = f64::NAN;
+        solution.approximations = Ledger::new(looks);
+        let out = result(&request, &initial, &solution, &groups, None, false, Instant::now()).unwrap();
+        let accuracy = &out["populationAccuracy"];
+        assert_eq!(accuracy["status"], json!("estimated-partial"));
+        assert!(accuracy.get("beyond").is_none() && accuracy.get("unread").is_none(), "{accuracy}");
+        assert!(accuracy["reason"].as_str().unwrap().contains("1 个时刻（最早 t = 2 µs）的温度、平均速度或推力"), "{accuracy}");
     }
 
     /// A held atoms' quantity with no estimate (fewer than two atoms held) is null in the result with its error --

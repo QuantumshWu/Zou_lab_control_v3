@@ -66,7 +66,8 @@ export const TEMPERATURE_WINDOW='各轴一个阱周期内的平均；t 不到半
 /** The two panels of a motion result's time chart: T on each axis with the total temperature, above
  * n̄ on each axis (relative to the trap frequency the engine used along that axis). */
 export function motionSeries(motion:MotionResult):[Series,Series]{
-  const temperature:Line[]=[...MOTION_AXES.map((axis,k)=>({name:`T${along(axis)}`,values:motion.temperatureUK[k]!,ink:AXIS_INKS[axis],error:motion.temperatureErrorUK[k]!})),
+  // A lab axis's T is shown alone, with no error: it is under no target; the total T is, its total error read beside it.
+  const temperature:Line[]=[...MOTION_AXES.map((axis,k)=>({name:`T${along(axis)}`,values:motion.temperatureUK[k]!,ink:AXIS_INKS[axis]})),
     {name:'总温度',values:motion.temperatureTotalUK,ink:TOTAL_INK,width:TOTAL_WIDTH,error:motion.temperatureTotalErrorUK}];
   return [{id:'temperature',name:'温度 T',title:`温度 T / μK（${TEMPERATURE_WINDOW}）`,lines:temperature,unit:{name:'μK',factor:1}},
     {id:'occupation',name:'n̄',title:`平均振动量子数 n̄ = m⟨v²⟩/ħω − ½（各轴阱底处的阱频 ω/2π：${MOTION_AXES.map((axis,k)=>`${axis} ${digits(motion.trapFrequencyKHz[k]!)}`).join('、')} kHz）`,
@@ -179,7 +180,7 @@ function bindCursor(host:HTMLElement,svg:SVGSVGElement,count:number,at:(i:number
 const mark=(name:string,attrs:Record<string,string>)=>{const node=document.createElementNS(SVG,name);for(const [key,value] of Object.entries(attrs))node.setAttribute(key,value);return node;};
 
 /** A readout row's value: the line's value at the sample, with its error when it has one (T ± 误差: the
- * total T's, the mean velocity's and the push's total error, a lab axis's T its statistical interval), in the
+ * total T's, the mean velocity's and the push's total error; a lab axis's T has none, its value alone), in the
  * panel's unit; a line of errors with none at the sample says so (no look at t = 0, too few atoms held, or
  * unread -- never zero). */
 export function lineReading(l:Line,i:number,unit:Unit):string{

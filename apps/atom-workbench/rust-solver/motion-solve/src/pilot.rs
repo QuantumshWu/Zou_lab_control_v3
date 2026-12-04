@@ -18,11 +18,12 @@
 //!   first --, the level read whose largest step error is the least is taken, flagged (`Settled::short`).
 //! - **The held share**: T's, the velocity's and the push's step errors are read against their targets over the held
 //!   share 1 − L of the run level (`looks::target`), as the ledger books them.
-//! - **The model error** (FINAL §2.6–§2.7; `model_error.rs`): booked only as read on trajectories of the result. Each
-//!   level read gives the reading its own trajectories (their paths kept by its tally; another level's readings let
-//!   go), its first group before the level's decision, which books the rows' A; more groups where that level's
-//!   ledger prices them worth their work. Once the pilot stands, the reading is on the stood level's trajectories (the
-//!   product reuses them), and more groups where its ledger prices them.
+//! - **The model error** (FINAL §2.6–§2.7; `model_error.rs`): booked only as read on trajectories of the result. F
+//!   and the early signal are made before the first level, on the first group's starts; each level read gives the
+//!   reading its own trajectories (their paths kept by its tally; another level's readings let go), its first group
+//!   before the level's decision, which books the rows' A; more groups, and the rung of outputs read, as that level's
+//!   ledger prices them worth their work. Once the pilot stands, the reading is on the stood level's trajectories (the product reuses them), and more
+//!   groups where its ledger prices them.
 //! - **`Settled`**: τ, c per output and quantity (the window's far end at the output's time), the run level's tally;
 //!   the pilot's run-level trajectories stay in the result.
 
@@ -396,8 +397,30 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
     let schedule = runner.schedule;
     let mut work = Work::default();
     // The rows' model error, read on each level after its runs (FINAL §2.6, §2.7; `model_error::Reading`); unmeasured
-    // before the first.
+    // before the first. F and the early signal on the first group's starts, before any level runs.
     let errors = std::cell::RefCell::new(ModelAccount::default());
+    let mut reading = {
+        let clock = trace::on().then(std::time::Instant::now);
+        let (first, w) = runner.trajectories(&numbers_of_groups(0, 1));
+        work += w;
+        let starts: Vec<_> = first.iter().map(|t| (t.start.r, t.start.kappa)).collect();
+        let duration = *setup.request.times_us.last().expect("a request's outputs");
+        let (reading, w) = Reading::start(setup, duration, model, &starts, &schedule.times);
+        work += w;
+        outbox.beat();
+        trace::line("model error", || {
+            let done = reading.done();
+            format!(
+                "{} starts made; {:.2} s (F built in {:.2} s); flags: {}",
+                done.points,
+                clock.map_or(0.0, |c| c.elapsed().as_secs_f64()),
+                done.build_s,
+                if reading.account().flags.is_empty() { "none".to_string() } else { reading.account().flags.join(" | ") }
+            )
+        });
+        *errors.borrow_mut() = ModelAccount { flags: reading.account().flags, ..ModelAccount::default() };
+        reading
+    };
     // The scout's runs, reused where they are this model's own: they ran on G before the purchase, on the point fold,
     // so only where no tables were bought. (τ bits, number) -> run.
     let mut reusable: HashMap<(u64, u64), (Trajectory, Outcome)> = HashMap::new();
@@ -439,7 +462,6 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
 
     let mut rung = first_rung(ladder, scouted.tau, &scouted.step_reads);
     let mut groups = SCOUT_GROUPS;
-    let mut reading: Option<Reading> = None;
     // The levels that may stand, each with its price (N − n)⁺·w.
     let mut settled: Vec<(f64, Settled)> = Vec::new();
     let mut read_at: HashMap<u64, PairRead> = HashMap::new();
@@ -490,8 +512,9 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
             trace::line("pilot", || {
                 let mut pairs: Vec<(f64, f64, &PairLook)> = said.iter().filter_map(|(l, p)| read.position(l.at, l.quantity).map(|i| (*p, read.far(i), l))).collect();
                 pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
-                let said_most = pairs.iter().map(|p| p.0).fold(0.0_f64, larger);
-                let read_most = pairs.iter().map(|p| p.1).fold(0.0_f64, larger);
+                // Over the looks read (an unread look's no number would make the largest none).
+                let said_most = pairs.iter().map(|p| p.0).filter(|x| !x.is_nan()).fold(0.0_f64, larger);
+                let read_most = pairs.iter().map(|p| p.1).filter(|x| !x.is_nan()).fold(0.0_f64, larger);
                 let mut ratios: Vec<f64> = pairs.iter().filter(|p| p.0 >= 1.0).map(|p| p.1 / p.0).collect();
                 ratios.sort_by(f64::total_cmp);
                 let median = ratios.get(ratios.len() / 2).copied().unwrap_or(f64::NAN);
@@ -505,7 +528,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         }
         // The ledger this level would book with each look's far end and the model's account given
         // (`PairRead::share_with`).
-        let ledger_on = |far: &[f64], errors: &ModelAccount| -> Vec<motion_stats::Look> {
+        let held_on = |far: &[f64]| -> Settled {
             let step_errors = outputs
                 .iter()
                 .enumerate()
@@ -516,7 +539,10 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
                     quantities(o, schedule.halves[k], &scales).into_iter().filter_map(|(q, _, target)| read.share_with(o.t, q, far).map(|c| (q, c * target))).collect()
                 })
                 .collect();
-            let held = Settled { tau, rung, step_errors, tally: Tally::default(), groups, short: false };
+            Settled { tau, rung, step_errors, tally: Tally::default(), groups, short: false }
+        };
+        let ledger_on = |far: &[f64], errors: &ModelAccount| -> Vec<motion_stats::Look> {
+            let held = held_on(far);
             let accounting = Accounting { model, errors: Some(errors), settled: Some(&held) };
             crate::product::ledger(schedule, &accounting, fine, &outputs, setup.hbar_over_mass).4
         };
@@ -560,18 +586,12 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         {
             let clock = std::time::Instant::now();
             let paths = fine.paths().expect("each level keeps its paths");
-            let at = match &mut reading {
-                Some(r) => r.on(model, tau, paths, &mut || outbox.beat()),
-                None => {
-                    let duration = *setup.request.times_us.last().expect("a request's outputs");
-                    let (started, w) = Reading::start(setup, duration, model, tau, paths, &schedule.times, &mut || outbox.beat());
-                    reading = Some(started);
-                    w
-                }
-            };
-            work += at;
-            let r = reading.as_mut().expect("the reading started");
-            let price = |account: &ModelAccount| crate::product::stop_count(&ledger_on(&ahead.now, account), n, n);
+            work += reading.on(model, tau, paths, &mut || outbox.beat());
+            let r = &mut reading;
+            // One ledger for every account priced (`Rebook`): only the rows' A differs between them.
+            let held = held_on(&ahead.now);
+            let rebook = crate::product::Rebook::new(schedule, &Accounting { model, errors: None, settled: Some(&held) }, fine, &outputs, setup.hbar_over_mass);
+            let price = |account: &ModelAccount| crate::product::stop_count(&rebook.with(account), n, n);
             work += r.more(model, &price, w_t, &mut || outbox.beat());
             let account = r.account();
             trace_reading(&format!("rung {rung} on {n} pairs"), r, &account, clock);
@@ -583,7 +603,9 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         let refusals = refused_steps(&fine.runs);
         let priced = decide::price(&ahead, n, [w_t, w_2t, w_h], stood, doubled, next.is_some(), &count, &stand);
         trace::line("pilot", || {
-            let worst = (0..ahead.now.len()).max_by(|&a, &b| ahead.now[a].total_cmp(&ahead.now[b]));
+            // Over the looks read: an unread look (no number) is never the worst, the largest or the room-less one --
+            // standing, the count and the fallback skip it alike (`product::stop_count`, `decide::price`).
+            let worst = (0..ahead.now.len()).filter(|&i| !ahead.now[i].is_nan()).max_by(|&a, &b| ahead.now[a].total_cmp(&ahead.now[b]));
             let look = worst.map_or("none".to_string(), |i| {
                 let (l, r) = (&read.looks[i], &read.reads[i]);
                 let up = above[i].map_or("none".to_string(), |u| format!("{:.3} se {:.3}", u.x, u.se));
@@ -600,12 +622,14 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
                     ahead.finer[i]
                 )
             });
-            let most = |v: &[f64]| v.iter().copied().fold(0.0_f64, larger);
+            let most = |v: &[f64]| v.iter().copied().filter(|x| !x.is_nan()).fold(0.0_f64, larger);
+            let unread = ahead.now.iter().filter(|x| x.is_nan()).count();
             let c = |x: Option<f64>| x.map_or("none".to_string(), |x| format!("{x:.0}"));
-            // Where standing has no count: the look whose room is gone (A < ε, A² + c² ≥ ε²), else the cap.
+            // Where standing has no count: the look whose room is gone (A < ε, A² + c² ≥ ε²; as `product::stop_count`
+            // reads it, an unread look's no-number room never), else the cap.
             let blocked = if priced.counts[0].is_none() {
                 let ledger = ledger_on(&ahead.now, &errors.borrow());
-                let gone = ledger.iter().filter(|l| l.account.model < l.account.target && !(crate::product::room_of(l) > 0.0)).max_by(|a, b| (a.account.step / a.account.target).total_cmp(&(b.account.step / b.account.target)));
+                let gone = ledger.iter().filter(|l| l.account.model < l.account.target && crate::product::room_of(l) <= 0.0).max_by(|a, b| (a.account.step / a.account.target).total_cmp(&(b.account.step / b.account.target)));
                 gone.map_or("; standing: no room-less look, the stop beyond the cap".to_string(), |l| {
                     format!("; standing: no room at {:?} output {} (A {:.3e}, c {:.3e}, ε {:.3e})", l.quantity, l.output, l.account.model, l.account.step, l.account.target)
                 })
@@ -613,7 +637,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
                 String::new()
             };
             format!(
-                "rung {rung}: {n} pairs{}: R_S {:.3e} (here N {}, on the read {}), R_D {:.3e} (N {}), R_F {:.3e} (N {}); w tau {w_t:.3e} 2tau {w_2t:.3e} tau/2 {w_h:.3e}; the largest F {:.3} F_D {:.3} F_F {:.3}; the worst look {look}: {}",
+                "rung {rung}: {n} pairs{}: R_S {:.3e} (here N {}, on the read {}), R_D {:.3e} (N {}), R_F {:.3e} (N {}); w tau {w_t:.3e} 2tau {w_2t:.3e} tau/2 {w_h:.3e}; the largest F {:.3} F_D {:.3} F_F {:.3} over the looks read ({unread} unread); the worst look {look}: {}",
                 if refusals > 0 { format!(", {refusals} steps refused and halved") } else { String::new() },
                 priced.prices[0],
                 c(priced.counts[0]),
@@ -663,19 +687,18 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
     // Stood: the model error is read on the stood level's trajectories, the result's (`Reading::on`: it keeps what is
     // read among them, else reads them anew), and goes on where the stood level's ledger prices another group
     // (`Reading::more`).
-    if let Some(mut more) = reading {
+    {
+        let more = &mut reading;
         let clock = std::time::Instant::now();
         work += more.on(model, chosen.tau, chosen.tally.paths().expect("each level keeps its paths"), &mut || outbox.beat());
         let (outputs, w) = chosen.tally.outputs(schedule);
         work += w;
         let stood = chosen.tally.runs.len();
-        let price = |account: &ModelAccount| {
-            let accounting = Accounting { model, errors: Some(account), settled: Some(&chosen) };
-            crate::product::stop_count(&crate::product::ledger(schedule, &accounting, &chosen.tally, &outputs, setup.hbar_over_mass).4, stood, stood)
-        };
+        let rebook = crate::product::Rebook::new(schedule, &Accounting { model, errors: None, settled: Some(&chosen) }, &chosen.tally, &outputs, setup.hbar_over_mass);
+        let price = |account: &ModelAccount| crate::product::stop_count(&rebook.with(account), stood, stood);
         work += more.more(model, &price, work_per_us(&chosen.tally.runs) * schedule.end, &mut || outbox.beat());
         let account = more.account();
-        trace_reading("the stood level", &more, &account, clock);
+        trace_reading("the stood level", more, &account, clock);
         *errors.borrow_mut() = account;
     }
     trace::line("pilot", || match (least, largest) {
@@ -690,14 +713,19 @@ fn trace_reading(at: &str, reading: &Reading, account: &ModelAccount, clock: std
     trace::line("model error", || {
         let done = reading.done();
         format!(
-            "after {at}: {} groups, {} trajectories read ({} failed), {} points, the largest A {:.3} of its target; {:.2} s (F built in {:.2} s); flags: {}",
+            "after {at}: {} groups, {} trajectories read ({} failed), {} points made in all (every level); rung {} of {} booked (every {} outputs); the largest A {:.3}, half width {:.3} and thinning's error {:.3} of its target; {:.2} s (the pricing {:.2} s in all); flags: {}",
             done.groups,
             done.trajectories,
             done.failed,
             done.points,
+            done.booked,
+            done.rungs,
+            1usize << done.booked,
             done.largest,
+            done.half,
+            done.thin,
             clock.elapsed().as_secs_f64(),
-            done.build_s,
+            done.priced_s,
             if account.flags.is_empty() { "none".to_string() } else { account.flags.join(" | ") }
         )
     });

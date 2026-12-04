@@ -9,10 +9,13 @@ export const SEMICLASSICAL_POPULATION_TARGET=0.05;
  * (rust-solver/motion units.rs `CLASSICAL`); its result marks each sample (`classical`). */
 export const SEMICLASSICAL_REGIME=4;
 /** A trajectory's estimated population error (ui-design.md §6.16). Every computed trajectory is
- * shown: 'estimated-partial' exactly where some samples' errors are above the requested tolerance
+ * shown: 'estimated-partial' where some samples' errors are above the requested tolerance
  * (`beyond`, the samples marked) or unread (`unread`: the semiclassical motion's, where its account
- * has no number -- never taken as zero), 'estimated-converged' otherwise. One number per sample: the
- * error shown is the one the solver stopped on and judged by. */
+ * has no number -- never taken as zero), 'estimated-converged' otherwise. The status is the whole
+ * result's: a motion result is partial too where its total temperature, mean velocity or push is
+ * beyond its target or unread at some output (its ledger's `flagged` and `hints` say where; `reason`
+ * names those outputs), its population samples all within. One number per sample: the error shown is
+ * the one the solver stopped on and judged by. */
 export interface PopulationAccuracy {
   status:'estimated-converged'|'estimated-partial';requestedTolerance:number;estimatedMaximumError:number;
   /** One absolute population-error bound per sample, null where it is unread; the largest number is estimatedMaximumError. */
@@ -27,8 +30,10 @@ export interface PopulationAccuracy {
 }
 /** Explicit population-output qualification; never a density/PSD claim. `tolerance` is the
  * target the solve was run to: POPULATION_TOLERANCE, or the semiclassical 3D motion's own
- * (SEMICLASSICAL_POPULATION_TARGET), against which it reports its total estimated error per sample. */
-export function readPopulationAccuracy(value:unknown,samples:number,tolerance=POPULATION_TOLERANCE):PopulationAccuracy {
+ * (SEMICLASSICAL_POPULATION_TARGET), against which it reports its total estimated error per sample.
+ * `ledgerSays`: a motion result whose ledger flags or hints something -- the only way it may be
+ * partial with no population sample beyond or unread (motion_adapter.rs `motion_short`). */
+export function readPopulationAccuracy(value:unknown,samples:number,tolerance=POPULATION_TOLERANCE,ledgerSays=false):PopulationAccuracy {
   const invalid=():never=>{throw new Error('Invalid complete populationAccuracy contract');};
   if(!value||typeof value!=='object'||Array.isArray(value))invalid();
   const a=value as Record<string,unknown>,partial=a.status==='estimated-partial';
@@ -41,12 +46,13 @@ export function readPopulationAccuracy(value:unknown,samples:number,tolerance=PO
   const errors=a.sampleErrors;
   if(!Array.isArray(errors)||errors.length!==samples||!errors.every(e=>e===null||finite(e))||Math.max(0,...errors.filter(finite))!==error)invalid();
   // `beyond` lists exactly the samples whose number is above the tolerance and `unread` exactly those without one, each
-  // increasing and absent when empty; partial exactly where either has any (motion_adapter.rs `result`).
+  // increasing and absent when empty; partial wherever either has any, and else only where a motion result's ledger
+  // says what is beyond or unread (motion_adapter.rs `result`).
   const listed=(key:'beyond'|'unread',where:(e:number|null)=>boolean):number[]=>{
     const want=(errors as (number|null)[]).flatMap((e,k)=>where(e)?[k]:[]),got=a[key];
     if(want.length?!Array.isArray(got)||JSON.stringify(got)!==JSON.stringify(want):got!==undefined)invalid();return want;};
   const beyond=listed('beyond',e=>e!==null&&e>tolerance),unread=listed('unread',e=>e===null);
-  if(partial!==(beyond.length+unread.length>0))invalid();
+  if(beyond.length+unread.length>0?!partial:partial&&!ledgerSays)invalid();
   if(partial?typeof a.reason!=='string':a.reason!==undefined)invalid();
   if(!a.scope||typeof a.scope!=='object'||Array.isArray(a.scope))invalid();
   const scope=a.scope as Record<string,unknown>,groups=scope.groups;
@@ -94,7 +100,7 @@ export interface LedgerTotal {error:number;target:number}
 export interface ApproximationLedger {totals:{population:LedgerTotal|null;temperature:LedgerTotal|null;velocity:LedgerTotal|null;push:LedgerTotal|null};items:{label:string;estimate:number;action:string}[];flagged?:string;hints?:string[];note?:string}
 /** The motion of a motion result (ui-design.md §6.20): a single atom in the tweezer moving in 3D,
  * solved semiclassically, its series per lab axis x, y, z (motion.ts MOTION_AXES). At every sample
- * per axis the temperature T = m·Var(v)/k_B (μK) with its statistical interval (t·SE) and n̄ relative to that
+ * per axis the temperature T = m·Var(v)/k_B (μK) -- under no target, shown with no error -- and n̄ relative to that
  * axis's trap frequency at the trap's bottom (`trapFrequencyKHz`, ω/2π, the one the engine used), m⟨v²⟩/ħω − ½ (⟨v²⟩
  * with the mean velocity in it), both over one trap period of the axis about the sample (motion-chart.ts
  * `TEMPERATURE_WINDOW`); the total temperature (T_x + T_y + T_z)/3 with its total error (model, time step and
@@ -112,7 +118,7 @@ export interface ApproximationLedger {totals:{population:LedgerTotal|null;temper
  * trajectories and time step; the device it ran on, why that is not the one asked for (a
  * fallback's `deviceNote`), and its approximation ledger. */
 export interface MotionResult {
-  temperatureUK:(number|null)[][];temperatureErrorUK:(number|null)[][];temperatureTotalUK:(number|null)[];temperatureTotalErrorUK:(number|null)[];
+  temperatureUK:(number|null)[][];temperatureTotalUK:(number|null)[];temperatureTotalErrorUK:(number|null)[];
   meanVelocityMps:(number|null)[][];meanVelocityErrorMps:(number|null)[][];meanVelocityTargetMps:(number|null)[][];
   pushMps2:(number|null)[][];pushErrorMps2:(number|null)[][];pushTargetMps2:(number|null)[][];
   meanOccupation:(number|null)[][];trapFrequencyKHz:number[];lossProbability:number[];classical:boolean[];
@@ -145,6 +151,8 @@ export function readMotionResult(value:unknown,diagnostics:Record<string,unknown
     if(rows.some(row=>Math.abs(row.reduce((a,b)=>a+b,0)-1)>5e-6))invalid();
     return {grid,samples:at,probabilities:rows};
   };
+  // `temperatureErrorUK`, a lab axis's T's statistical interval, is the reference scripts' (motion-solve/refs/check.mjs):
+  // the app neither keeps nor shows it (a lab axis's T is under no target).
   const m=object(value,['axis','temperatureUK','temperatureErrorUK','temperatureTotalUK','temperatureTotalErrorUK','meanVelocityMps','meanVelocityErrorMps','meanVelocityTargetMps',
     'pushMps2','pushErrorMps2','pushTargetMps2','meanOccupation','trapFrequencyKHz','lossProbability','classical','momentum','position','trajectories','timeStepUs']);
   function perAxis<T>(v:unknown,read:(x:unknown)=>T):T[]{const o=object(v,MOTION_AXES);return MOTION_AXES.map(a=>read(o[a]));}
@@ -161,7 +169,7 @@ export function readMotionResult(value:unknown,diagnostics:Record<string,unknown
   const items=Array.isArray(ledger.items)?ledger.items.map(item=>{const i=object(item,['label','estimate','action']);return {label:text(i.label),estimate:size(i.estimate),action:text(i.action,true)};}):invalid();
   // Hints: a list of sentences, absent when there is none.
   const hints=ledger.hints===undefined?undefined:Array.isArray(ledger.hints)&&ledger.hints.length?ledger.hints.map(h=>text(h)):invalid();
-  return {temperatureUK:perAxis(m.temperatureUK,v=>readings(v,x=>x>=0)),temperatureErrorUK:perAxis(m.temperatureErrorUK,errors),
+  return {temperatureUK:perAxis(m.temperatureUK,v=>readings(v,x=>x>=0)),
     temperatureTotalUK:readings(m.temperatureTotalUK,x=>x>=0),temperatureTotalErrorUK:errors(m.temperatureTotalErrorUK),
     meanVelocityMps:perAxis(m.meanVelocityMps,v=>readings(v,()=>true)),meanVelocityErrorMps:perAxis(m.meanVelocityErrorMps,errors),
     meanVelocityTargetMps:perAxis(m.meanVelocityTargetMps,v=>readings(v,x=>x>0)),

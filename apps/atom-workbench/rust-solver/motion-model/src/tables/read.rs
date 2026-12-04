@@ -127,6 +127,9 @@ pub(crate) struct TableScratch {
     lean_acc: Vec<f64>,
     /// The tables `lean_segs` were read from (a model's clones share its scratch, each its own tables).
     lean_of: usize,
+    /// Per (piece, segment, j0, j) its place in `lean_segs` (u32::MAX: not made yet), (held + 1)² a segment
+    /// (`lean_slot`): the lay and its error bound take a segment by index, not by a search of `lean_segs`.
+    lean_index: Vec<u32>,
     /// D6's coefficients per basis vector of one direct output.
     direct: Vec<(C64, [C64; 3])>,
     /// D7's running sums per segment (the terms reached so far; the levels hold each J's) and the levels' term counts.
@@ -140,9 +143,12 @@ pub(crate) struct TableScratch {
     moduli_at: Vec<usize>,
     groups: [Vec<f64>; KINDS],
     /// The generator cells the tables (places and conjugate places) and the directs write, each once, ascending: the
-    /// cells `most` scans (`written_cells`); made once for the plan whose address `cells_of` holds.
+    /// cells `most` scans (`written_cells`); made once for the plan whose address `cells_of` holds, as are `pairs`.
     cells: Vec<u32>,
     cells_of: usize,
+    /// The jump elements' distinct weight pairs (`group_weights`) and each pair's W_e at the point.
+    pairs: WeightPairs,
+    pair_w: Vec<f64>,
     aside_jump: Vec<C64>,
 }
 
@@ -915,18 +921,60 @@ fn interpolation(fold: &FoldPlan, tables: &Tables, piece: usize, point: &Point, 
     (out, lifted)
 }
 
-/// The jump groups' W_g = max over the group's elements of W_e (spec §3.2), and X for x_W (spec 12 §5.10).
-fn group_weights(fold: &FoldPlan, point: &Point, sc: &mut TableScratch) {
-    sc.weights.clear();
-    sc.weights.resize(fold.jump_groups as usize, 0.0);
+/// The jump groups' W_g = max over the group's elements of W_e (spec §3.2), and X for x_W (spec 12 §5.10). W_e is a
+/// function of the element's (Doppler, rest frequency) pair and κ alone: each distinct pair is taken once
+/// (`FoldPlan::photon_weight_of`; far fewer pairs than elements) and handed to its elements, and a group's
+/// largest is over its distinct pairs (`WeightPairs`, made once per plan). Work: per distinct pair its w̄(κ) (4), the
+/// difference (1) and W (`ELEMENTARY` + 1); per element its move (1); per group and distinct pair a comparison (1).
+fn group_weights(point: &Point, sc: &mut TableScratch) -> Work {
+    let pairs = &sc.pairs;
+    sc.pair_w.clear();
+    sc.pair_w.extend(pairs.pairs.iter().map(|(d, rest)| FoldPlan::photon_weight_of(d, *rest, &point.kappa)));
+    let u = &sc.pair_w;
     sc.we.clear();
-    sc.we.extend((0..fold.jump_elements.len()).map(|e| fold.photon_weight_at(e, point)));
-    for t in fold.tables.iter().filter(|t| t.target == TableTarget::Jump) {
-        for &e in t.place.iter().filter(|&&e| e != u32::MAX) {
-            let w = sc.we[e as usize];
-            let g = &mut sc.weights[t.group as usize];
-            *g = g.max(w);
+    sc.we.extend(pairs.of_element.iter().map(|&i| u[i as usize]));
+    sc.weights.clear();
+    sc.weights.extend(pairs.of_group.iter().map(|g| g.iter().fold(0.0f64, |a, &i| a.max(u[i as usize]))));
+    let compared: usize = pairs.of_group.iter().map(Vec::len).sum();
+    Work((6.0 + ELEMENTARY) * pairs.pairs.len() as f64 + pairs.of_element.len() as f64 + compared as f64)
+}
+
+/// The jump elements' distinct (Doppler, rest frequency) pairs (bit for bit), per element its pair, and per jump group
+/// the distinct pairs of its placed elements.
+#[derive(Default)]
+struct WeightPairs {
+    pairs: Vec<([f64; 4], f64)>,
+    of_element: Vec<u32>,
+    of_group: Vec<Vec<u32>>,
+}
+
+impl WeightPairs {
+    fn of(fold: &FoldPlan) -> WeightPairs {
+        let mut seen: std::collections::HashMap<[u64; 5], u32> = Default::default();
+        let mut pairs = Vec::new();
+        let of_element = fold
+            .jump_elements
+            .iter()
+            .map(|e| {
+                let d = e.doppler;
+                let key = [d[0].to_bits(), d[1].to_bits(), d[2].to_bits(), d[3].to_bits(), e.rest_frequency.to_bits()];
+                *seen.entry(key).or_insert_with(|| {
+                    pairs.push((d, e.rest_frequency));
+                    (pairs.len() - 1) as u32
+                })
+            })
+            .collect::<Vec<u32>>();
+        let mut of_group = vec![Vec::new(); fold.jump_groups as usize];
+        for t in fold.tables.iter().filter(|t| t.target == TableTarget::Jump) {
+            for &e in t.place.iter().filter(|&&e| e != u32::MAX) {
+                of_group[t.group as usize].push(of_element[e as usize]);
+            }
         }
+        for g in &mut of_group {
+            g.sort_unstable();
+            g.dedup();
+        }
+        WeightPairs { pairs, of_element, of_group }
     }
 }
 
@@ -1002,6 +1050,7 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     let mut last = 0.0f64;
     if sc.cells_of != fold as *const FoldPlan as usize {
         sc.cells = written_cells(fold);
+        sc.pairs = WeightPairs::of(fold);
         sc.cells_of = fold as *const FoldPlan as usize;
     }
     // The counted work of the passes that only compare and add (most₀, most, D11's moduli and groups), by their sizes.
@@ -1024,6 +1073,8 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     if lean && sc.lean_of != tables as *const Tables as usize {
         sc.lean_segs.clear();
         sc.lean_of = tables as *const Tables as usize;
+        sc.lean_index.clear();
+        sc.lean_index.resize(tables.pieces.len() * fold.segments.len() * (tables.held + 1) * (tables.held + 1), u32::MAX);
     }
     work += read_norms(fold, tables, piece, point, sc)?;
     stage(0, &mut clock, work, &mut last);
@@ -1033,8 +1084,7 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     stage(12, &mut clock, work, &mut last);
     work += coords(fold, point, sc, 0, reach, tables.held);
     stage(13, &mut clock, work, &mut last);
-    group_weights(fold, point, sc);
-    work += Work(24.0 * node.jump.len() as f64);
+    work += group_weights(point, sc);
     stage(14, &mut clock, work, &mut last);
     // D4 needs ψ at J = 0 only (its powers are of the atoms' shifts).
     work += tail_prep(fold, tables, point, sc);
@@ -1564,12 +1614,14 @@ fn lean_lay(fold: &FoldPlan, tables: &Tables, piece: usize, jfrom: [usize; 2], j
             continue;
         }
         let nterm = j - j0;
-        let at = match sc.lean_segs.iter().position(|(key, _)| *key == (piece, k, lean_key(j0, j))) {
-            Some(i) => i,
-            None => {
+        let slot = lean_slot(fold, tables, piece, k, j0, j);
+        let at = match sc.lean_index[slot] {
+            u32::MAX => {
                 sc.lean_segs.push(((piece, k, lean_key(j0, j)), lean_build(fold, tables, piece, k, j0, j)));
+                sc.lean_index[slot] = (sc.lean_segs.len() - 1) as u32;
                 sc.lean_segs.len() - 1
             }
+            i => i as usize,
         };
         let (rw, rz) = ranks(fold, k);
         let zf = seg.amplitude_family as usize;
@@ -1835,6 +1887,13 @@ fn kinds_own_terms(sc: &TableScratch, row: usize, most0: &[[f64; 2]; KINDS], sha
     jk
 }
 
+/// The place of (piece, segment k, terms j0..j) in `TableScratch::lean_index`.
+#[inline(always)]
+fn lean_slot(fold: &FoldPlan, tables: &Tables, piece: usize, k: usize, j0: usize, j: usize) -> usize {
+    let h = tables.held + 1;
+    ((piece * fold.segments.len() + k) * h + j0) * h + j
+}
+
 /// A lean segment's key for the terms j0..j.
 fn lean_key(j0: usize, j: usize) -> usize {
     j0 * 1000 + j
@@ -1843,7 +1902,8 @@ fn lean_key(j0: usize, j: usize) -> usize {
 /// The lean node's error beside the full node's [values, gradients], relative to each kind's largest
 /// value (the tails' unit): per term (`LeanSeg::err`) the Chebyshev degrees m'..m cut and the single-precision table's
 /// rounding, times the term's coefficient |φψ| (values) and |∇(φψ)| plus |φψ|·|∇s| (gradients, the slope's degree
-/// weight d² with the piece's 2/(b − a)). Σ over terms of the largest element's bound ≥ the largest element's sum.
+/// weight d² with the piece's 2/(b − a)), on the jump kind times the segment's largest W_g (the node's jump
+/// elements carry W_e). Σ over terms of the largest element's bound ≥ the largest element's sum.
 fn lean_err(fold: &FoldPlan, tables: &Tables, piece: usize, sc: &TableScratch, ranges: &[([usize; 2], [usize; 2])], grad_s: &[f64; 3], most: &[[f64; 2]; KINDS]) -> [f64; 2] {
     let gs = (grad_s[0] * grad_s[0] + grad_s[1] * grad_s[1] + grad_s[2] * grad_s[2]).sqrt();
     let mut acc = [[0.0f64; 2]; 2];
@@ -1853,13 +1913,20 @@ fn lean_err(fold: &FoldPlan, tables: &Tables, piece: usize, sc: &TableScratch, r
             TableTarget::Jump => 1,
             TableTarget::Lift => continue,
         };
+        // A jump element is written times its W_e (`lean_write`) and the jump kind's largest is taken after it: the
+        // segment's bound carries the largest W_g of its tables' groups (≥ every W_e it writes), as the tails do.
+        let w = match kind {
+            0 => 1.0,
+            _ => seg.tables.iter().map(|&t| sc.weights[fold.tables[t as usize].group as usize]).fold(0.0, larger),
+        };
+        let mut seg_acc = [0.0f64; 2];
         for &(jfrom, jto) in ranges {
         let (j0, j) = (jfrom[kind], jto[kind]);
         if j0 >= j {
             continue;
         }
         let nj = j - j0;
-        let Some(ls) = sc.lean_segs.iter().find(|(key, _)| *key == (piece, k, lean_key(j0, j))).map(|x| &x.1) else { continue };
+        let Some(ls) = sc.lean_index.get(lean_slot(fold, tables, piece, k, j0, j)).filter(|&&i| i != u32::MAX).map(|&i| &sc.lean_segs[i as usize].1) else { continue };
         let (rw, rz) = ranks(fold, k);
         let zf = seg.amplitude_family as usize;
         for kp in 0..rw {
@@ -1873,12 +1940,13 @@ fn lean_err(fold: &FoldPlan, tables: &Tables, piece: usize, sc: &TableScratch, r
                     let c = (phi * psi).abs();
                     let gc = (0..3).map(|i| (dphi[i] * psi + phi * dpsi[i]).norm_sqr()).sum::<f64>().sqrt();
                     let [e0, e2] = ls.err[(kp * rz + kz) * nj + jj - j0];
-                    acc[kind][0] += c * e0;
-                    acc[kind][1] += gc * e0 + c * gs * e2;
+                    seg_acc[0] += c * e0;
+                    seg_acc[1] += gc * e0 + c * gs * e2;
                 }
             }
         }
         }
+        acc[kind] = [acc[kind][0] + w * seg_acc[0], acc[kind][1] + w * seg_acc[1]];
     }
     let _ = tables;
     let mut out = [0.0f64; 2];
