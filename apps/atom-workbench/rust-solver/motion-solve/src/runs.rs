@@ -59,6 +59,14 @@ impl<'a> Runner<'a> {
         work
     }
 
+    /// The trajectories of the numbers, their groups drawn where not yet (`draw`). Work: the draws'.
+    pub fn trajectories(&self, numbers: &[u64]) -> (Vec<Trajectory>, Work) {
+        let mut groups: Vec<u64> = numbers.iter().map(|&n| n / GROUP as u64).collect();
+        groups.dedup();
+        let work = self.draw(&groups);
+        (numbers.iter().map(|&n| self.trajectory(n)).collect(), work)
+    }
+
     /// The trajectory of a number. Precondition: its group drawn.
     fn trajectory(&self, number: u64) -> Trajectory {
         let group = number / GROUP as u64;
@@ -67,23 +75,21 @@ impl<'a> Runner<'a> {
     }
 
     /// The trajectories of the numbers run on the model at τ, in the numbers' order, read at the outputs alone
-    /// (FINAL_8state_pipeline §2.5) with their windows. Guarantee: bit-for-bit the same whatever the threads. Work: the
-    /// draws' and the trajectories', summed in order.
-    pub fn run(&self, model: &Model, numbers: &[u64], tau: f64) -> (Vec<(Trajectory, Outcome)>, Work) {
+    /// (FINAL_8state_pipeline §2.5) with their windows, and placed at `places` (`Trajectory::run_placed`: the model
+    /// error's grid on the levels whose paths are kept; none elsewhere). Guarantee: bit-for-bit the same whatever the
+    /// threads, and whatever the places. Work: the draws', the trajectories' and the places', summed in order.
+    pub fn run(&self, model: &Model, numbers: &[u64], tau: f64, places: &[f64]) -> (Vec<(Trajectory, Outcome)>, Work) {
         let (stops, reads) = (&self.schedule.stops, &self.schedule.reads);
-        let mut groups: Vec<u64> = numbers.iter().map(|&n| n / GROUP as u64).collect();
-        groups.dedup();
-        let mut work = self.draw(&groups);
-        let trajectories: Vec<Trajectory> = numbers.iter().map(|&n| self.trajectory(n)).collect();
+        let (trajectories, mut work) = self.trajectories(numbers);
         let runs: Vec<(Trajectory, Outcome)> = trajectories
             .into_par_iter()
             .map(|t| {
-                let o = t.run(model, tau, stops, reads);
+                let o = t.run_placed(model, tau, stops, reads, places);
                 (t, o)
             })
             .collect();
         for (_, o) in &runs {
-            work += o.work;
+            work += o.work + o.place_work;
         }
         (runs, work)
     }
@@ -91,11 +97,11 @@ impl<'a> Runner<'a> {
     /// `run` in chunks of a group per thread, each chunk's runs handed to `fold` in their numbers' order as it ends
     /// (the caller reduces them, `Tally::add`, and may send an interim result, `18_solve.md` §6): a chunk's readings
     /// are let go before the next runs. The chunks change nothing of the result. Work: `run`'s.
-    pub fn run_chunked(&self, model: &Model, numbers: &[u64], tau: f64, fold: &mut dyn FnMut(Vec<(Trajectory, Outcome)>)) -> Work {
+    pub fn run_chunked(&self, model: &Model, numbers: &[u64], tau: f64, places: &[f64], fold: &mut dyn FnMut(Vec<(Trajectory, Outcome)>)) -> Work {
         let chunk = GROUP * rayon::current_num_threads().max(1);
         let mut work = Work::default();
         for part in numbers.chunks(chunk) {
-            let (runs, w) = self.run(model, part, tau);
+            let (runs, w) = self.run(model, part, tau, places);
             work += w;
             fold(runs);
         }
