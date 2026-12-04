@@ -127,6 +127,9 @@ pub(crate) struct TableScratch {
     lean_acc: Vec<f64>,
     /// The tables `lean_segs` were read from (a model's clones share its scratch, each its own tables).
     lean_of: usize,
+    /// Per (piece, segment, j0, j) its place in `lean_segs` (u32::MAX: not made yet), (held + 1)² a segment
+    /// (`lean_slot`): the lay and its error bound take a segment by index, not by a search of `lean_segs`.
+    lean_index: Vec<u32>,
     /// D6's coefficients per basis vector of one direct output.
     direct: Vec<(C64, [C64; 3])>,
     /// D7's running sums per segment (the terms reached so far; the levels hold each J's) and the levels' term counts.
@@ -1024,6 +1027,8 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     if lean && sc.lean_of != tables as *const Tables as usize {
         sc.lean_segs.clear();
         sc.lean_of = tables as *const Tables as usize;
+        sc.lean_index.clear();
+        sc.lean_index.resize(tables.pieces.len() * fold.segments.len() * (tables.held + 1) * (tables.held + 1), u32::MAX);
     }
     work += read_norms(fold, tables, piece, point, sc)?;
     stage(0, &mut clock, work, &mut last);
@@ -1564,12 +1569,14 @@ fn lean_lay(fold: &FoldPlan, tables: &Tables, piece: usize, jfrom: [usize; 2], j
             continue;
         }
         let nterm = j - j0;
-        let at = match sc.lean_segs.iter().position(|(key, _)| *key == (piece, k, lean_key(j0, j))) {
-            Some(i) => i,
-            None => {
+        let slot = lean_slot(fold, tables, piece, k, j0, j);
+        let at = match sc.lean_index[slot] {
+            u32::MAX => {
                 sc.lean_segs.push(((piece, k, lean_key(j0, j)), lean_build(fold, tables, piece, k, j0, j)));
+                sc.lean_index[slot] = (sc.lean_segs.len() - 1) as u32;
                 sc.lean_segs.len() - 1
             }
+            i => i as usize,
         };
         let (rw, rz) = ranks(fold, k);
         let zf = seg.amplitude_family as usize;
@@ -1835,6 +1842,13 @@ fn kinds_own_terms(sc: &TableScratch, row: usize, most0: &[[f64; 2]; KINDS], sha
     jk
 }
 
+/// The place of (piece, segment k, terms j0..j) in `TableScratch::lean_index`.
+#[inline(always)]
+fn lean_slot(fold: &FoldPlan, tables: &Tables, piece: usize, k: usize, j0: usize, j: usize) -> usize {
+    let h = tables.held + 1;
+    ((piece * fold.segments.len() + k) * h + j0) * h + j
+}
+
 /// A lean segment's key for the terms j0..j.
 fn lean_key(j0: usize, j: usize) -> usize {
     j0 * 1000 + j
@@ -1859,7 +1873,7 @@ fn lean_err(fold: &FoldPlan, tables: &Tables, piece: usize, sc: &TableScratch, r
             continue;
         }
         let nj = j - j0;
-        let Some(ls) = sc.lean_segs.iter().find(|(key, _)| *key == (piece, k, lean_key(j0, j))).map(|x| &x.1) else { continue };
+        let Some(ls) = sc.lean_index.get(lean_slot(fold, tables, piece, k, j0, j)).filter(|&&i| i != u32::MAX).map(|&i| &sc.lean_segs[i as usize].1) else { continue };
         let (rw, rz) = ranks(fold, k);
         let zf = seg.amplitude_family as usize;
         for kp in 0..rw {
