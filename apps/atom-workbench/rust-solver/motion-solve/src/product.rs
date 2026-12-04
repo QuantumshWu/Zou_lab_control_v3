@@ -13,7 +13,7 @@
 //!   quantity where almost none is held); the ledger flags both.
 
 use motion_core::larger;
-use crate::looks::{held_target, read_of, interval, kind, need_on, own_interval, quantities, relative_target, temperature_target, ModelAccount, Scales, Strict, UNMEASURED};
+use crate::looks::{held_target, read_of, interval, kind, need_on, own_interval, quantities, relative_target, temperature_target, ModelAccount, Scales, Strict, MODEL_INVALID, UNMEASURED};
 use crate::messages::{Outbox, Stage};
 use crate::observe::{photon_k2, Schedule};
 use crate::pilot::{unseen_count, Settled};
@@ -205,7 +205,8 @@ pub(crate) const STEP_UNREAD: &str = "步长误差尚未读出（先导进行中
 /// The ledger shows the true A (FINAL §2.7) and flags what is beyond its target (`Ledger::flag`). Hints: a population
 /// whose model error is not measured (`UNMEASURED`, never booked as zero; T, the loss, the velocity and the push book
 /// the strict bounds alone, FINAL §2.9), the model error's reading's own, a pilot that took its level short of the
-/// targets (`Settled::short`), the step error not yet read, the looks unread, and the first output every atom is lost
+/// targets (`Settled::short`), the step error not yet read, the looks unread, the share of the trajectories judged
+/// unresolved (FINAL §2.2: the 8-state model not holding where every one is), and the first output every atom is lost
 /// by.
 /// Work: none counted beyond the estimates already paid for.
 pub(crate) fn ledger(
@@ -337,6 +338,15 @@ pub(crate) fn ledger(
     // What the model error's reading said besides its numbers (`ModelAccount::flags`).
     for words in accounting.errors.map_or(&[][..], |e| &e.flags[..]) {
         flag(words.clone());
+    }
+    // The trajectories judged unresolved (the 8-state scattering rate above the physical limit, FINAL §2.2): uncounted
+    // after they ended, their share booked whole in the strict bounds (`Strict::uncounted`); every one unresolved, the
+    // 8-state model does not hold here -- the result is delivered all the same, flagged.
+    let unresolved = runs.iter().filter(|(_, o)| matches!(o.fate, motion_step::Fate::Unresolved { .. })).count();
+    if unresolved == runs.len() && unresolved > 0 {
+        flag(format!("{MODEL_INVALID}：全部 {unresolved} 条轨迹被判未分辨（8 态算出的散射率超过物理上限），之后的输出没有计数的原子"));
+    } else if unresolved > 0 {
+        flag(format!("{unresolved} 条轨迹（{:.1} %）被判未分辨（8 态算出的散射率超过物理上限）：此后不计数，其份额按未计数记进严格界", 100.0 * unresolved as f64 / runs.len() as f64));
     }
     if let Some(s) = accounting.settled.filter(|s| s.short) {
         flag(format!("{STEP_SHORT}：先导到步长梯底或条数上限仍读不出在目标内的步长误差，取了步长误差最小的一级（τ = {} µs）", s.tau));
