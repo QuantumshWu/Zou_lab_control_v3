@@ -91,24 +91,76 @@ fn every_path_is_read_at_each_output_it_is_held_at() {
     let (setup, g_model, f_model) = models();
     let hm = setup.hbar_over_mass;
     let paths = vec![path(0, 4, None), path(1, 2, Some(2.5)), path(2, 3, None)];
-    let made = read_paths(&g_model, &f_model, hm, &paths);
+    let made = read_paths(&g_model, &f_model, hm, &paths, 0);
     assert_eq!(made.points, 4 + 2 + 3, "every point made once");
     let mut work = Work::default();
     for (path, read) in paths.iter().zip(&made.read) {
         let read = read.as_ref().unwrap();
         assert_eq!(read.len(), path.points.len());
-        for (&at, got) in path.points.iter().zip(read) {
+        for (j, (&at, got)) in path.points.iter().zip(read).enumerate() {
             let (p, w) = point(&g_model, &f_model, hm, at).unwrap();
             let (want, w2) = p.frozen();
             work += w + w2;
-            assert_eq!(got, &want, "at {at:?}");
+            assert_eq!(got, &(j, want), "at {at:?}");
         }
     }
     assert_eq!(made.point_work.0.to_bits(), work.0.to_bits(), "the work in the paths' order");
+    // Rung 1: every other output from the first, and the last; the same readings as rung 0's there, bit for bit.
+    let coarse = read_paths(&g_model, &f_model, hm, &paths, 1);
+    assert_eq!(coarse.points, 3 + 2 + 2, "outputs 1, 3, 4; 1, 2; 1, 3");
+    for (fine, coarse) in made.read.iter().zip(&coarse.read) {
+        let (fine, coarse) = (fine.as_ref().unwrap(), coarse.as_ref().unwrap());
+        assert!(coarse.iter().all(|c| fine[c.0] == *c), "a coarser rung's points are the finer one's");
+    }
+}
+
+/// A path's points on rung k: every 2^k-th output it is held at from the first, and its last; none where it is held
+/// at none.
+#[test]
+fn a_rung_reads_every_two_to_the_k_th_output_and_the_last() {
+    assert_eq!(path(0, 10, None).on_rung(0), (0..10).collect::<Vec<_>>());
+    assert_eq!(path(0, 10, None).on_rung(2), vec![0, 4, 8, 9]);
+    assert_eq!(path(0, 9, None).on_rung(2), vec![0, 4, 8]);
+    assert_eq!(path(0, 3, None).on_rung(3), vec![0, 2]);
+    assert_eq!(path(0, 1, None).on_rung(1), vec![0]);
+    assert!(path(0, 0, None).on_rung(1).is_empty());
+}
+
+/// The rungs kept: rung 0 and every k ≥ 1 whose next rung still holds a point between the first output and the last
+/// (2^(k+1) < outputs − 1), and that next one, which only compares.
+#[test]
+fn the_rungs_reach_while_the_next_holds_a_point_between_the_ends() {
+    assert_eq!(rungs_of(1000), 10, "booked 0..=8, rung 9 = outputs 0, 512, 999 compares");
+    assert_eq!(coarsest(rungs_of(1000)), 8);
+    assert_eq!(rungs_of(100), 7, "booked 0..=5, rung 6 = 0, 64, 99");
+    assert_eq!(rungs_of(6), 3, "rung 2 = 0, 4, 5");
+    assert_eq!((rungs_of(3), coarsest(rungs_of(3))), (1, 0), "rung 0 alone");
+    assert_eq!((rungs_of(0), coarsest(rungs_of(0))), (1, 0));
+}
+
+/// The outputs between two read ones are the line between them in t, per order and state; the read ones are kept bit
+/// for bit; a path read at one output is that output alone.
+#[test]
+fn the_outputs_between_are_the_line_between_the_read_ones() {
+    let v = |x: f64| -> Value { [std::array::from_fn(|s| x * (s + 1) as f64), std::array::from_fn(|s| -x * s as f64)] };
+    let times = [1.0, 2.0, 4.0, 5.0, 8.0];
+    let (out, _) = interpolate(&[(0, v(1.0)), (2, v(4.0)), (4, v(8.0))], &times);
+    assert_eq!(out.len(), 5);
+    assert_eq!((out[0], out[2], out[4]), (v(1.0), v(4.0), v(8.0)));
+    for (j, want) in [(1, 2.0), (3, 5.0)] {
+        for o in 0..2 {
+            for s in 0..STATES {
+                assert!((out[j][o][s] - v(want)[o][s]).abs() <= 1e-14, "output {j}");
+            }
+        }
+    }
+    assert_eq!(interpolate(&[(0, v(3.0))], &times).0, vec![v(3.0)]);
+    assert!(interpolate(&[], &times).0.is_empty());
 }
 
 /// The sums: those lost count zero, those ended without a loss not at all; the reading the mean, its half
-/// width Student t at ν = n − 1 times the standard error; the next order's change |mean₆ − mean₄|; A booked at ε/√2,
+/// width Student t at ν = n − 1 times the standard error; the next order's change |mean₆ − mean₄|; on rung 0 no
+/// thinning's error, on a coarser rung |its mean − the next rung's|; A booked at ε/√2,
 /// the true A reported, and no words for the cap (the chase's own booking; only the whole account against the target
 /// is said, by the ledger's flag). Carried m trajectories on, the standard error as N^{−1/2} and ν = n + m − 1.
 #[test]
@@ -119,11 +171,11 @@ fn the_account_counts_the_lost_as_zero_and_caps_at_the_target_over_root_two() {
     sums.add_path(&outputs, &[row(0.02, 0.021), row(0.02, 0.02)], None);
     sums.add_path(&outputs, &[row(0.04, 0.04)], Some(1.5));
     sums.add_path(&outputs, &[row(0.0, 0.0)], None);
-    let summary = summarize(&sums, &outputs, 0);
+    let summary = summarize(&sums, None, &outputs, 0);
     let (t1, rows1) = &summary[0];
     let r1 = rows1.as_ref().unwrap()[0];
     assert_eq!(*t1, 1.0);
-    assert!((r1.0 - 0.02).abs() < 1e-15 && (r1.2 - 0.001 / 3.0).abs() < 1e-15);
+    assert!((r1.0 - 0.02).abs() < 1e-15 && (r1.2 - 0.001 / 3.0).abs() < 1e-15 && r1.3 == 0.0);
     let se = ((0.0f64 + 0.0004 + 0.0004) / 2.0 / 3.0).sqrt();
     assert!((r1.1 - quantile(2.0, 1) * se).abs() < 1e-15, "half width {} against t(2)·{se}", r1.1);
     // t = 2: the first held, the second lost (zero), the third ended without a reading (not counted).
@@ -137,8 +189,16 @@ fn the_account_counts_the_lost_as_zero_and_caps_at_the_target_over_root_two() {
     assert_eq!(account.reported(1.0, Quantity::Row(0)), Some(a1), "the true A reported");
     assert_eq!(account.error(1.0, Quantity::Row(1)), Some(0.0));
     assert!(account.flags.is_empty(), "A past the cap is a number in the ledger, not words: {:?}", account.flags);
-    let more = summarize(&sums, &outputs, GROUP);
+    let more = summarize(&sums, None, &outputs, GROUP);
     assert!((more[0].1.as_ref().unwrap()[0].1 - quantile((2 + GROUP) as f64, 1) * se * (3.0f64 / 11.0).sqrt()).abs() < 1e-15);
+    // Against a next rung reading 0.025 at t = 1 (the same trajectories): the thinning's error 0.005, in A.
+    let mut coarser = Sums::new(2);
+    for x in [0.025, 0.025, 0.025] {
+        coarser.add_path(&outputs, &[row(x, x)], None);
+    }
+    let thinned = summarize(&sums, Some(&coarser), &outputs, 0);
+    let r = thinned[0].1.as_ref().unwrap()[0];
+    assert!((r.3 - 0.005).abs() < 1e-15 && (error_of(r) - (a1 + 0.005)).abs() < 1e-15);
 }
 
 /// The early signal: a start whose next order changes the frozen reading by more than the reading flags the model;
@@ -156,17 +216,20 @@ fn the_early_signal_flags_a_start_whose_next_order_outgrows_the_reading() {
     assert!(flag.starts_with(MODEL_INVALID) && flag.contains("2 个起点里 1 个"), "{flag}");
 }
 
-/// A reading of `read` trajectories with the given sums, its paths `total` held at `held` outputs each, a point
-/// costing `point_work`.
-fn reading_of(sums: Sums, outputs: Vec<f64>, read: usize, total: usize, held: usize, point_work: f64) -> Reading {
+/// A reading of `read` trajectories with the given sums per rung, its paths `total` held at `held` outputs each, a
+/// point costing `point_work`.
+fn reading_of(sums: Vec<Sums>, outputs: Vec<f64>, read: usize, total: usize, held: usize, point_work: f64) -> Reading {
     Reading {
         f_model: None,
         hbar_over_mass: 1.0,
         tau: 1.0,
         paths: (0..total as u64).map(|k| path(k, held, None)).collect(),
         outputs,
+        rungs: sums.len(),
         sums,
         read,
+        finest: 0,
+        booked: 0,
         groups: read.div_ceil(GROUP),
         failed: 0,
         first_failure: None,
@@ -191,7 +254,7 @@ fn group_sums(mean: f64, x: f64) -> Sums {
 /// One group read of eight ±x about `mean`, `left` groups left, a group costing `group_work` (its paths held at one
 /// output each): A(n) = |mean| + t(n − 1)·x·√(8/7/n).
 fn one_group(mean: f64, x: f64, left: usize, group_work: f64) -> Reading {
-    reading_of(group_sums(mean, x), vec![1.0], GROUP, (1 + left) * GROUP, 1, group_work / GROUP as f64)
+    reading_of(vec![group_sums(mean, x)], vec![1.0], GROUP, (1 + left) * GROUP, 1, group_work / GROUP as f64)
 }
 
 /// The reading goes on by one formula above the cap and below it (`Reading::plan`): per m groups more, the price on
@@ -208,10 +271,10 @@ fn the_reading_goes_on_where_reading_on_brings_the_error_under_the_cap() {
         quantile((n - 1) as f64, 1) * x * (8.0 / 7.0 / n as f64).sqrt()
     };
     assert!(a(1) > cap && a(2) < cap, "{} {}", a(1) / cap, a(2) / cap);
-    assert_eq!(one_group(0.0, x, 4, 10.0).plan(&price, 1.0), 1, "the excess is the statistics': the one group that brings it under is the least");
-    assert_eq!(go(one_group(0.0, x, 4, 1000.0).plan(&price, 1.0)), false, "a group costs more than it saves");
-    assert_eq!(go(one_group(1.1 * cap, 1e-6, 4, 10.0).plan(&price, 1.0)), false, "the reading itself past the cap: reading on books nothing less");
-    assert_eq!(go(one_group(0.0, x, 0, 10.0).plan(&price, 1.0)), false, "no group left");
+    assert_eq!(one_group(0.0, x, 4, 10.0).plan(&price, 1.0), (0, 1), "the excess is the statistics': the one group that brings it under is the least");
+    assert_eq!(go(one_group(0.0, x, 4, 1000.0).plan(&price, 1.0)), (0, false), "a group costs more than it saves");
+    assert_eq!(go(one_group(1.1 * cap, 1e-6, 4, 10.0).plan(&price, 1.0)), (0, false), "the reading itself past the cap: reading on books nothing less");
+    assert_eq!(go(one_group(0.0, x, 0, 10.0).plan(&price, 1.0)), (0, false), "no group left");
 }
 
 /// A ledger with no count at any reading (no room at its level: tilt0's first level) prices every candidate alike: the
@@ -220,8 +283,8 @@ fn the_reading_goes_on_where_reading_on_brings_the_error_under_the_cap() {
 fn a_ledger_with_no_count_reads_no_more() {
     let cap = POPULATION_TARGET / std::f64::consts::SQRT_2;
     let none = |_: &ModelAccount| None;
-    assert_eq!(go(one_group(0.0, cap * 7.0f64.sqrt(), 10, 1e-9).plan(&none, 1.0)), false);
-    assert_eq!(go(one_group(0.0, 0.1 * cap, 10, 1e-9).plan(&none, 1.0)), false);
+    assert_eq!(go(one_group(0.0, cap * 7.0f64.sqrt(), 10, 1e-9).plan(&none, 1.0)), (0, false));
+    assert_eq!(go(one_group(0.0, 0.1 * cap, 10, 1e-9).plan(&none, 1.0)), (0, false));
 }
 
 /// Below the cap, with the saving diminishing group by group (here the count proportional to A), the least total work
@@ -240,7 +303,7 @@ fn below_the_cap_the_reading_goes_on_as_by_one_group() {
     let saving = (1e6 * a(0) / cap).round() - (1e6 * a(1) / cap).round();
     for group_work in [0.1, 0.5, 0.9, 1.1, 2.0, 10.0].map(|f| f * saving) {
         let one_group_rule = saving > group_work;
-        assert_eq!(one_group(0.0, x, 6, group_work).plan(&price, 1.0) > 0, one_group_rule, "a group's work {group_work:.1} against a saving {saving:.1}");
+        assert_eq!(one_group(0.0, x, 6, group_work).plan(&price, 1.0).1 > 0, one_group_rule, "a group's work {group_work:.1} against a saving {saving:.1}");
     }
 }
 
@@ -258,7 +321,7 @@ fn a_group_counting_where_the_error_is_unread_is_read() {
         s
     };
     let with_next = |sums: Sums, held: usize, lost: Option<f64>| {
-        let mut r = reading_of(sums, vec![1.0, 2.0], GROUP, 2 * GROUP, 0, 1.0);
+        let mut r = reading_of(vec![sums], vec![1.0, 2.0], GROUP, 2 * GROUP, 0, 1.0);
         r.paths[GROUP] = path(GROUP as u64, held, lost);
         r
     };
@@ -280,7 +343,35 @@ fn the_readings_kept_are_of_the_trajectories_given() {
     assert!(!r.keeps(1.0, &paths(GROUP as u64 - 1)), "a trajectory read not among them");
 }
 
-/// A plan as whether it reads on: whether any group more is read.
-fn go(plan: usize) -> bool {
-    plan > 0
+/// A plan as whether it reads on: its rung and whether any group more is read.
+fn go(plan: (usize, usize)) -> (usize, bool) {
+    (plan.0, plan.1 > 0)
+}
+
+/// The rung is priced with the groups: on rungs that read alike (no thinning's error), reading on is cheaper on the
+/// coarser (fewer points), and taken there; where the coarser rung's reading differs from the next one's, its
+/// thinning's error makes stopping on the finer the least. Four rungs kept on 17 outputs: rung 0 reads 17 points a
+/// path, rung 1 nine, rung 2 five; rung 3 only compares.
+#[test]
+fn the_rung_and_the_groups_are_the_least_total_work() {
+    let cap = POPULATION_TARGET / std::f64::consts::SQRT_2;
+    let outputs: Vec<f64> = (1..=17).map(|k| k as f64).collect();
+    let sums_at = |mean: f64, x: f64| {
+        let mut sums = Sums::new(17);
+        for k in 0..GROUP {
+            let r = mean + if k % 2 == 0 { x } else { -x };
+            sums.add_path(&outputs, &vec![[std::array::from_fn(|s| if s == 0 { r } else { 0.0 }); 2]; 17], None);
+        }
+        sums
+    };
+    let price = |account: &ModelAccount| account.reported(1.0, Quantity::Row(0)).map(|a| (1e6 * a / cap).round() as usize);
+    let x = 0.1 * cap;
+    assert_eq!(rungs_of(17), 4);
+    let saving = (1e6 * quantile(7.0, 1) * x * (8.0 / 7.0 / 8.0f64).sqrt() / cap).round() - (1e6 * quantile(15.0, 1) * x * (8.0 / 7.0 / 16.0f64).sqrt() / cap).round();
+    // A point's work such that a group on rung 1 (72 points) costs more than it saves and one on rung 2 (40) less.
+    let point = saving / 56.0;
+    let alike = reading_of(vec![sums_at(0.0, x), sums_at(0.0, x), sums_at(0.0, x), sums_at(0.0, x)], outputs.clone(), GROUP, 4 * GROUP, 17, point);
+    assert_eq!(go(alike.plan(&price, 1.0)), (2, true), "read on, on the coarsest rung booked");
+    let thinned = reading_of(vec![sums_at(0.0, x), sums_at(0.0, x), sums_at(0.0, x), sums_at(0.5 * cap, x)], outputs.clone(), GROUP, 4 * GROUP, 17, 1e6);
+    assert_eq!(go(thinned.plan(&price, 1.0)), (0, false), "rung 2 differs from rung 3: stop, on a finer rung");
 }
