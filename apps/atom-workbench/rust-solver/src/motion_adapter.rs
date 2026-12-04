@@ -191,23 +191,22 @@ pub fn solve(model: &Model, line: &Value, options: &Options, publish: &mut dyn F
 fn solve_request(model: &Model, request: &Request, gpu: bool, started: Instant, publish: &mut dyn FnMut(&Value), staged: &mut dyn FnMut(&Value)) -> Result<Value, String> {
     let (_, groups) = lattice_core_adapter::groups(model)?;
     let initial: Vec<f64> = (0..STATES).map(|i| request.initial_density[(i, i)].re).collect();
-    let mut failure: Option<String> = None;
-    let mut observe = |message: Message| {
-        if failure.is_some() {
-            return;
-        }
-        match message {
-            Message::Checkpoint(checkpoint, remaining) => match result(request, &initial, &checkpoint, &groups, Some(remaining), gpu, started) {
-                Ok(value) => publish(&value),
-                Err(e) => failure = Some(e),
-            },
-            Message::Stage(s) => staged(&stage(&s)),
-        }
+    // A checkpoint that does not make a result (a defect) is that checkpoint lost alone, said once on stderr (reader:
+    // the server keeps the worker's last stderr as the lane's `error`, scripts/serve.mjs): the final result is
+    // delivered by itself, whatever the checkpoints did.
+    let mut said = false;
+    let mut observe = |message: Message| match message {
+        Message::Checkpoint(checkpoint, remaining) => match result(request, &initial, &checkpoint, &groups, Some(remaining), gpu, started) {
+            Ok(value) => publish(&value),
+            Err(e) if !said => {
+                said = true;
+                eprintln!("motion checkpoint not sent: {e}");
+            }
+            Err(_) => {}
+        },
+        Message::Stage(s) => staged(&stage(&s)),
     };
     let solution = engine::solve(request, &mut observe)?;
-    if let Some(e) = failure {
-        return Err(e);
-    }
     // The run record, once per solve, to the lane's log (stderr; `20_ownership.md` §3).
     eprintln!("motion run record: {:?}", solution.record);
     result(request, &initial, &solution, &groups, None, gpu, started)
