@@ -19,7 +19,7 @@
 use crate::decide::{Read, Verdict};
 
 /// A quantity under a target.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Quantity {
     /// The shown row of a model state.
     Row(usize),

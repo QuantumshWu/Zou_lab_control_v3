@@ -196,7 +196,8 @@ impl ModelAccount {
         self.at(t, quantity, |(_, _, read)| read)
     }
     fn at(&self, t: f64, quantity: Quantity, pick: fn((Quantity, f64, f64)) -> f64) -> Option<f64> {
-        let (_, entries) = self.times.iter().find(|e| e.0 == t)?;
+        // The times ascend: found by halving, not by a search over every output (each ledger asks once per row look).
+        let (_, entries) = &self.times[self.times.binary_search_by(|e| e.0.total_cmp(&t)).ok()?];
         entries.iter().find(|e| e.0 == quantity).map(|e| pick(*e))
     }
 }

@@ -81,6 +81,11 @@ pub(crate) struct PairRead {
     pub work: Work,
     /// Per look the pair above's read (2τ against 4τ, uncarried) where a third level was held.
     pub upper: Vec<Option<Read>>,
+    /// Each look's place by its (output time, quantity), made once on the first `position` (the looks are set when
+    /// the read is made and never change after): a look found in a constant time, not by a search over every look --
+    /// the ledgers the pilot prices find each of their looks here, and at 1001 outputs (40 000 looks) a search each
+    /// cost a second per ledger.
+    index: std::sync::OnceLock<HashMap<(u64, Quantity), usize>>,
 }
 
 impl PairRead {
@@ -105,12 +110,24 @@ impl PairRead {
     /// `share_at` with each look's far end given (`far`, relative to the share's square): what a level would book on
     /// other reads of the same looks.
     pub fn share_with(&self, t: f64, q: Quantity, far: &[f64]) -> Option<f64> {
-        self.looks.iter().position(|l| l.quantity == q && l.at == t).map(|i| far[i].sqrt() * STEP_SHARE)
+        self.position(t, q).map(|i| far[i].sqrt() * STEP_SHARE)
     }
     /// A quantity's step error at the output t as a share of its target there; none where the pair has no look of it
     /// there (the ledger shows such a look unread).
     pub fn share_at(&self, t: f64, q: Quantity) -> Option<f64> {
-        self.looks.iter().position(|l| l.quantity == q && l.at == t).map(|i| self.step_share(i))
+        self.position(t, q).map(|i| self.step_share(i))
+    }
+    /// The place of the look of `q` at the output time t among `looks`, the first where two are alike; none where the
+    /// pair has no such look.
+    pub fn position(&self, t: f64, q: Quantity) -> Option<usize> {
+        let index = self.index.get_or_init(|| {
+            let mut index = HashMap::with_capacity(self.looks.len());
+            for (i, l) in self.looks.iter().enumerate() {
+                index.entry((l.at.to_bits(), l.quantity)).or_insert(i);
+            }
+            index
+        });
+        index.get(&(t.to_bits(), q)).copied()
     }
 }
 
@@ -471,7 +488,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         // What the way taken last said this read would be, against what it is (the prediction's reader).
         if let Some((way, said)) = expect.take() {
             trace::line("pilot", || {
-                let mut pairs: Vec<(f64, f64, &PairLook)> = said.iter().filter_map(|(l, p)| read.looks.iter().position(|x| x == l).map(|i| (*p, read.far(i), l))).collect();
+                let mut pairs: Vec<(f64, f64, &PairLook)> = said.iter().filter_map(|(l, p)| read.position(l.at, l.quantity).map(|i| (*p, read.far(i), l))).collect();
                 pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
                 let said_most = pairs.iter().map(|p| p.0).fold(0.0_f64, larger);
                 let read_most = pairs.iter().map(|p| p.1).fold(0.0_f64, larger);
@@ -532,7 +549,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
             e.map(|x| x.0)
         };
         let above: Vec<Option<Read>> = (0..read.reads.len())
-            .map(|i| read.upper.get(i).copied().flatten().or_else(|| read_at.get(&(2.0 * tau).to_bits()).and_then(|r| r.looks.iter().position(|l| *l == read.looks[i]).map(|j| r.reads[j]))))
+            .map(|i| read.upper.get(i).copied().flatten().or_else(|| read_at.get(&(2.0 * tau).to_bits()).and_then(|r| r.position(read.looks[i].at, read.looks[i].quantity).map(|j| r.reads[j]))))
             .collect();
         let ahead = decide::ahead(&read, &above);
         let w_t = per_us * schedule.end;

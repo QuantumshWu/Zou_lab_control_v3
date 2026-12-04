@@ -274,3 +274,19 @@ fn the_split_moves_with_tau() {
     let doubled = decide::far_after(&own, Some(&up), 2.0 * g, 1.0);
     assert!((doubled / (mu + quantile(2.0 * g - 1.0, 1) * decide::spread(mu, v0 + v1, 2.0 * g)) - 1.0).abs() < 1e-9, "doubling keeps v");
 }
+
+/// A look is found by its output time and quantity where a search over every look finds it -- the first of two alike
+/// --, and none where the pair has no such look.
+#[test]
+fn a_look_is_found_where_a_search_finds_it() {
+    let q = [Quantity::Loss, Quantity::Row(0), Quantity::Row(3), Quantity::Temperature];
+    let mut looks: Vec<PairLook> = (1..=50).flat_map(|k| q.iter().map(move |&quantity| PairLook { at: 0.5 * k as f64, quantity })).collect();
+    looks.push(PairLook { at: 3.0, quantity: Quantity::Loss });
+    let read = PairRead { reads: vec![Read { x: 0.0, se: 0.0, nu: 1.0 }; looks.len()], upper: vec![None; looks.len()], looks, ..PairRead::default() };
+    for t in [0.25, 0.5, 3.0, 17.5, 25.0, 25.5] {
+        for quantity in [Quantity::Loss, Quantity::Row(0), Quantity::Row(1), Quantity::Row(3), Quantity::Temperature] {
+            let search = read.looks.iter().position(|l| l.quantity == quantity && l.at == t);
+            assert_eq!(read.position(t, quantity), search, "{quantity:?} at {t}");
+        }
+    }
+}
