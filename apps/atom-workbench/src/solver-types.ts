@@ -9,10 +9,13 @@ export const SEMICLASSICAL_POPULATION_TARGET=0.05;
  * (rust-solver/motion units.rs `CLASSICAL`); its result marks each sample (`classical`). */
 export const SEMICLASSICAL_REGIME=4;
 /** A trajectory's estimated population error (ui-design.md §6.16). Every computed trajectory is
- * shown: 'estimated-partial' exactly where some samples' errors are above the requested tolerance
+ * shown: 'estimated-partial' where some samples' errors are above the requested tolerance
  * (`beyond`, the samples marked) or unread (`unread`: the semiclassical motion's, where its account
- * has no number -- never taken as zero), 'estimated-converged' otherwise. One number per sample: the
- * error shown is the one the solver stopped on and judged by. */
+ * has no number -- never taken as zero), 'estimated-converged' otherwise. The status is the whole
+ * result's: a motion result is partial too where its total temperature, mean velocity or push is
+ * beyond its target or unread at some output (its ledger's `flagged` and `hints` say where; `reason`
+ * names those outputs), its population samples all within. One number per sample: the error shown is
+ * the one the solver stopped on and judged by. */
 export interface PopulationAccuracy {
   status:'estimated-converged'|'estimated-partial';requestedTolerance:number;estimatedMaximumError:number;
   /** One absolute population-error bound per sample, null where it is unread; the largest number is estimatedMaximumError. */
@@ -27,8 +30,10 @@ export interface PopulationAccuracy {
 }
 /** Explicit population-output qualification; never a density/PSD claim. `tolerance` is the
  * target the solve was run to: POPULATION_TOLERANCE, or the semiclassical 3D motion's own
- * (SEMICLASSICAL_POPULATION_TARGET), against which it reports its total estimated error per sample. */
-export function readPopulationAccuracy(value:unknown,samples:number,tolerance=POPULATION_TOLERANCE):PopulationAccuracy {
+ * (SEMICLASSICAL_POPULATION_TARGET), against which it reports its total estimated error per sample.
+ * `ledgerSays`: a motion result whose ledger flags or hints something -- the only way it may be
+ * partial with no population sample beyond or unread (motion_adapter.rs `motion_short`). */
+export function readPopulationAccuracy(value:unknown,samples:number,tolerance=POPULATION_TOLERANCE,ledgerSays=false):PopulationAccuracy {
   const invalid=():never=>{throw new Error('Invalid complete populationAccuracy contract');};
   if(!value||typeof value!=='object'||Array.isArray(value))invalid();
   const a=value as Record<string,unknown>,partial=a.status==='estimated-partial';
@@ -41,12 +46,13 @@ export function readPopulationAccuracy(value:unknown,samples:number,tolerance=PO
   const errors=a.sampleErrors;
   if(!Array.isArray(errors)||errors.length!==samples||!errors.every(e=>e===null||finite(e))||Math.max(0,...errors.filter(finite))!==error)invalid();
   // `beyond` lists exactly the samples whose number is above the tolerance and `unread` exactly those without one, each
-  // increasing and absent when empty; partial exactly where either has any (motion_adapter.rs `result`).
+  // increasing and absent when empty; partial wherever either has any, and else only where a motion result's ledger
+  // says what is beyond or unread (motion_adapter.rs `result`).
   const listed=(key:'beyond'|'unread',where:(e:number|null)=>boolean):number[]=>{
     const want=(errors as (number|null)[]).flatMap((e,k)=>where(e)?[k]:[]),got=a[key];
     if(want.length?!Array.isArray(got)||JSON.stringify(got)!==JSON.stringify(want):got!==undefined)invalid();return want;};
   const beyond=listed('beyond',e=>e!==null&&e>tolerance),unread=listed('unread',e=>e===null);
-  if(partial!==(beyond.length+unread.length>0))invalid();
+  if(beyond.length+unread.length>0?!partial:partial&&!ledgerSays)invalid();
   if(partial?typeof a.reason!=='string':a.reason!==undefined)invalid();
   if(!a.scope||typeof a.scope!=='object'||Array.isArray(a.scope))invalid();
   const scope=a.scope as Record<string,unknown>,groups=scope.groups;

@@ -377,6 +377,12 @@ test('a motion trajectory is tested against its own target, 5 %: above it marked
   // No marker text: the ledger's flag is a sentence to show, read apart from the state -- the state follows the numbers.
   assert.equal(readSample('tilt0',d=>{errors(at(3,.062))(d);delete d.diagnostics.approximations.flagged;}).populationAccuracy.status,'estimated-partial');
   assert.equal(readSample('tilt0',d=>{d.diagnostics.approximations.flagged='输出 3：误差超出目标（温度）';}).populationAccuracy.status,'estimated-converged');
+  // The state is the whole run's (FINAL §2.5, §2.8): every population sample within, a temperature unread at some
+  // outputs -- partial, no sample listed, the reason naming them, the ledger's hint saying which and why. Partial with
+  // neither a listed sample nor a word of the ledger stays refused (above).
+  const motionShort=readSample('tilt0',d=>{Object.assign(d.populationAccuracy,{status:'estimated-partial',reason:'1 个时刻（最早 t = 300 µs）的温度、平均速度或推力超出目标或误差读不出（见计算详情）'});
+    d.diagnostics.approximations.hints=['输出 3：温度的误差读不出（时间步长一项读不出，不当作零），这些输出不判是否在目标内'];});
+  assert.deepEqual([motionShort.populationAccuracy.status,motionShort.populationAccuracy.beyond,motionShort.populationAccuracy.unread],['estimated-partial',undefined,undefined]);
   assert.equal(exceedsNote(.062,limit),'（估计误差 6.2%，超过 5%）');assert.equal(exceedsNote(null,limit),'（估计误差 未知，超过 5%）');
   // A trajectory of the population core is tested against ε.
   assert.equal(resultTolerance({populationAccuracy:{requestedTolerance:POPULATION_TOLERANCE}}),POPULATION_TOLERANCE);

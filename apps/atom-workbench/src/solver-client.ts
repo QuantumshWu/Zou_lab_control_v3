@@ -165,7 +165,10 @@ export function normalizeDynamicsResult(data:any,scene:Scene,initial:string|Init
   if(timesUs.length>1&&typeof d.method!=='string')invalid('时间演化方法');
   // A motion result (semiclassical) states its own target; every other the population tolerance.
   const tolerance=motion?SEMICLASSICAL_POPULATION_TARGET:POPULATION_TOLERANCE;
-  if(timesUs.length>1||data.populationAccuracy!==undefined)try{populationAccuracy=readPopulationAccuracy(data.populationAccuracy,timesUs.length,tolerance);}catch{invalid('布居精度元数据');}
+  // A motion result's ledger that flags or hints something may make it partial with every population sample within
+  // (its temperature, velocity or push beyond or unread); the ledger itself is read strictly with the motion below.
+  const ledger=d.approximations,ledgerSays=!!motion&&!!ledger&&typeof ledger==='object'&&(typeof ledger.flagged==='string'||Array.isArray(ledger.hints)&&ledger.hints.length>0);
+  if(timesUs.length>1||data.populationAccuracy!==undefined)try{populationAccuracy=readPopulationAccuracy(data.populationAccuracy,timesUs.length,tolerance,ledgerSays);}catch{invalid('布居精度元数据');}
   if(data.progress!==undefined&&data.progress!==true)invalid('进度标记');
   // A checkpoint may carry its run's estimate of the wall time left (ms, finite, ≥ 0); a final
   // result never does.
