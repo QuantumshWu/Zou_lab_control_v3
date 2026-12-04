@@ -298,35 +298,7 @@ pub(crate) fn ledger(
     // full ledger flags it.
     let family = Ledger::new(chased);
     let stop = family.stop();
-    let tight = motion_core::trace::on().then(|| {
-        let say = |i: usize, ratio: f64| {
-            let (l, (t, measured, parts, need)) = (&family.looks()[i], &detail[i]);
-            let strict: Vec<String> = parts.iter().filter(|(name, _)| !name.is_empty()).map(|(name, x)| format!("{name} {x:.2e}")).collect();
-            format!(
-                "{:?} at {t} µs: {ratio:.3} of its target {:.2e} (A {:.2e} = model {} + {}; c {:.2e}; S {:.2e}; needs {})",
-                l.quantity,
-                l.account.target,
-                l.account.model,
-                measured.map_or("unmeasured".to_string(), |m| format!("{m:.2e}")),
-                strict.join(" + "),
-                l.account.step,
-                l.account.statistics,
-                need.map_or("none".to_string(), |x| format!("{x:.0}"))
-            )
-        };
-        let worst_need = (0..detail.len()).filter(|&i| detail[i].3.is_some_and(f64::is_finite)).max_by(|&a, &b| detail[a].3.unwrap().total_cmp(&detail[b].3.unwrap()));
-        let tight: Vec<String> = family.tightest(3).into_iter().map(|(i, r)| say(i, r)).collect();
-        format!(
-            "{} looks, {} chased: {:?}; tightest {}; the largest need {}",
-            looks.len(),
-            family.looks().len(),
-            stop,
-            tight.join("; "),
-            worst_need.map_or("none".to_string(), |i| {
-                format!("{:.0} trajectories, {:?} at {} µs", detail[i].3.unwrap(), family.looks()[i].quantity, detail[i].0)
-            })
-        )
-    });
+    let tight = motion_core::trace::on().then(|| trace_family(&family, &detail, looks.len(), stop));
     let mut ledger = Ledger::new(looks);
     ledger.items = items(ledger.looks());
     ledger.flag(&kind);
@@ -476,6 +448,39 @@ pub(crate) fn product(
             interim(runner, &accounting, assembly, &tally, tau, &mut progress, outbox)
         });
     }
+}
+
+
+/// The stage log's account of the stop's family (`motion_core::trace`, read only while it is on): the looks, the chased,
+/// the verdict, the three tightest with their accounts, and the largest need.
+fn trace_family(family: &Ledger, detail: &[(f64, Option<f64>, [(&'static str, f64); 4], Option<f64>)], looks: usize, stop: Verdict) -> String {
+    let say = |i: usize, ratio: f64| {
+        let (l, (t, measured, parts, need)) = (&family.looks()[i], &detail[i]);
+        let strict: Vec<String> = parts.iter().filter(|(name, _)| !name.is_empty()).map(|(name, x)| format!("{name} {x:.2e}")).collect();
+        format!(
+            "{:?} at {t} µs: {ratio:.3} of its target {:.2e} (A {:.2e} = model {} + {}; c {:.2e}; S {:.2e}; needs {})",
+            l.quantity,
+            l.account.target,
+            l.account.model,
+            measured.map_or("unmeasured".to_string(), |m| format!("{m:.2e}")),
+            strict.join(" + "),
+            l.account.step,
+            l.account.statistics,
+            need.map_or("none".to_string(), |x| format!("{x:.0}"))
+        )
+    };
+    let worst_need = (0..detail.len()).filter(|&i| detail[i].3.is_some_and(f64::is_finite)).max_by(|&a, &b| detail[a].3.unwrap().total_cmp(&detail[b].3.unwrap()));
+    let tight: Vec<String> = family.tightest(3).into_iter().map(|(i, r)| say(i, r)).collect();
+    format!(
+        "{} looks, {} chased: {:?}; tightest {}; the largest need {}",
+        looks,
+        family.looks().len(),
+        stop,
+        tight.join("; "),
+        worst_need.map_or("none".to_string(), |i| {
+            format!("{:.0} trajectories, {:?} at {} µs", detail[i].3.unwrap(), family.looks()[i].quantity, detail[i].0)
+        })
+    )
 }
 
 #[cfg(test)]
