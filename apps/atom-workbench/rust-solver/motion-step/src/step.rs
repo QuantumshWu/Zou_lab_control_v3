@@ -309,7 +309,7 @@ impl Step {
     /// The step by the known-frequency kernel (`kernel.rs`): the reference's half flow, the middle node, the predicted
     /// path momentum and its Doppler frame; the propagation on [0, τ] in pieces split at the jumps -- the closed form
     /// where no coupling slot is active (`closed.rs`), else the kernel, the piece before a jump by its own nodes' partial
-    /// weights, the piece after it by the walk's own gaps (`Kernel::remainder`) where no reading lies after it; the
+    /// weights, the piece after it by the walk's own gaps (`Kernel::remainder`) whether the step reads or not; the
     /// photons; the diffusion in one pass over the channels at the middle state; the Brownian increment and the second
     /// half flow.
     fn attempt_kernel(&self, ctx: &Context, state: &mut State, brownian: &mut Brownian, stops: &[f64]) -> Result<Stepped, StepError> {
@@ -567,9 +567,21 @@ impl Step {
             let at_jump: Vec3 = std::array::from_fn(|a| kh[a] + jump_kick[a]);
             let (loss, _) = model.scene().loss_energy(&ctx.depths, &rh, &at_jump, &ctx.ground_populations(&x_a));
             if loss.energy > loss.escape {
+                // Lost at the jump. The readings and windows before it take the path every step takes (FINAL §2.5, one
+                // path): from the step's start, the momentum change up to the jump spread as a constant force over the
+                // span s* it took -- the kicks, the reference's force, the diffusion's drift and its push --, and the
+                // Brownian bridge on the step's ΔW, ΔZ (the diffusion at the middle state, or at the jump's where the
+                // jump comes first).
                 let t = t0 + s_a;
+                let channels = channels_at(&ctx.channels, &[&mid], &[1.0], &at_middle).0;
+                let (rate, drift, scale) = diffusion(&channels, model.classes(), x_mid.as_ref().unwrap_or(&x_a));
+                let (lambda, _) = factor(&rate, scale, 4 * n + 13);
+                let (dw, dz, _) = brownian.increment(t0, t0 + tau);
+                let (push, _) = spreading(&reference, hm, tau, &through(&lambda, &dw), &through(&lambda, &dz));
+                let drive: Vec3 = std::array::from_fn(|a| (kick_sum[a] + jump_kick[a]) / s_a + reference_gradient[a] + drift[a] + push[a] / tau);
+                let path = Path { reference, t0, tau, r0: state.r, kappa0: state.kappa, drive, factor: lambda, increment: dw, moment: dz, hbar_over_mass: hm };
                 *state = State { t, r: rh, kappa: at_jump, psi: to_psi(&x_a, u), jumps: state.jumps, log_norm: 0.0 };
-                let path = Path { reference, t0, tau, r0: state.r, kappa0: state.kappa, drive: [0.0; 3], factor: [[0.0; 3]; 3], increment: [0.0; 3], moment: [0.0; 3], hbar_over_mass: hm };
+                work += 6.0 * ELEMENTARY + 60.0;
                 return Ok(Stepped { deviation: deviation(&mid, tau, kernel_err), unresolved: false, lost: Some(t), readings, photons, walked, path: Some(path), work: Work(work) });
             }
             if s_a >= tau * (1.0 - 1e-12) {
