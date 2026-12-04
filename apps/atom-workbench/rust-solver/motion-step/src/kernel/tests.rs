@@ -321,7 +321,7 @@ fn rel(a: &[C64], b: &[C64]) -> f64 {
     (d / r).sqrt()
 }
 
-/// One path for any layout: ten states in blocks of five, two and three taken out of order (padded to 8, 4, 4), ten
+/// One path for any layout: ten states in blocks of five, two and three taken out of order (dense, no padding), ten
 /// coupling slots (eleven summed slots: beyond the eight the walk once held), two jumps. Each piece's kick against
 /// RK4 within what the step books for the piece; the state and the law at its end (the dense output, a partial gap)
 /// within b.
