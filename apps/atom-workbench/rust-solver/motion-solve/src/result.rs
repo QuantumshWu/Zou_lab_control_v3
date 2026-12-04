@@ -46,7 +46,8 @@ pub struct Solution {
     /// looks there (FINAL §2.8); none where one of them is unread (`Look::unread`).
     pub estimated_errors: Vec<Option<f64>>,
     /// T per lab axis (µK), none with fewer than two atoms held, and its statistical interval t(ν)·SE at one look
-    /// (per-axis T has no target and so no account: its bar is its statistics alone), none with fewer than two groups;
+    /// (per-axis T has no target and so no account; the interval is read by the reference scripts alone,
+    /// motion-solve/refs/check.mjs -- the app shows a lab axis's T with no error), none with fewer than two groups;
     /// the total T, none as T, and its total error -- its look's whole account √(A² + c² + S²), none where it has no
     /// look or the look is unread.
     pub temperature_uk: Vec<[Option<f64>; 3]>,
@@ -292,7 +293,7 @@ pub(crate) fn assemble(
 pub(crate) fn notes(record: &RunRecord) -> Vec<String> {
     let mut notes = vec![
         "点粒子模型：在冷却方向上温度会偏低（量级见文档的适用范围表）。t = 0 显示的是初始系综的动能温度。".to_string(),
-        "温度、丢失、平均速度、推力的估计误差只含严格界、步长与统计：不估 8 态模型对更大模型的差。温度、速度、推力的误差按仍被抱住的份额计（目标除以 1 − 丢失）。".to_string(),
+        "总温度、丢失、平均速度、推力的估计误差只含严格界、步长与统计：不估 8 态模型对更大模型的差。总温度、速度、推力的误差按仍被抱住的份额计（目标除以 1 − 丢失）。各轴的温度只给数值，不带误差，也不受控。".to_string(),
         "布居的模型误差在结果所用的那批轨迹（先导站住那一级的，正式运行复用它们）上读 8 态对多一阶（32 态展开）的差；这个读法不带条件，读不到内态与运动的关联，在快原子上少读约 8–9 %。".to_string(),
         "丢失的账里，步进内核容差的那一项不是界：容差对丢失的影响只在四个参考场景上实测为看不出，其他场景上它未记账。".to_string(),
     ];

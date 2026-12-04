@@ -283,7 +283,9 @@ function readSample(name='tilt0',change=()=>{}){
 test('a motion result is read strictly: v4\'s own output -- the 3D block with its error bars, the device, a fallback\'s note, the ledger with its flag and hints',()=>{
   const scene=pgc(),states=buildFullMasterModel(scene,scene.dynamics).states,raw=v4Result('tilt0',states),b=raw.motion,axes=v=>[v.x,v.y,v.z];
   const result=readSample(),m=result.motion;
-  assert.deepEqual([m.temperatureUK,m.temperatureErrorUK,m.temperatureTotalUK,m.temperatureTotalErrorUK],[axes(b.temperatureUK),axes(b.temperatureErrorUK),b.temperatureTotalUK,b.temperatureTotalErrorUK]);
+  assert.deepEqual([m.temperatureUK,m.temperatureTotalUK,m.temperatureTotalErrorUK],[axes(b.temperatureUK),b.temperatureTotalUK,b.temperatureTotalErrorUK]);
+  // A lab axis's T is under no target: its statistical interval, carried for the reference scripts, is not kept.
+  assert.equal(Object.hasOwn(m,'temperatureErrorUK'),false);
   // The total T, the mean velocity and the push carry their total error, none at t = 0 (no look there) -- never a zero.
   for(const errors of [m.temperatureTotalErrorUK,...m.meanVelocityErrorMps,...m.pushErrorMps2])assert.ok(errors[0]===null&&errors.slice(1).every(e=>e>0),`${errors}`);
   assert.deepEqual([m.meanVelocityMps,m.meanVelocityErrorMps,m.meanVelocityTargetMps],[axes(b.meanVelocityMps),axes(b.meanVelocityErrorMps),axes(b.meanVelocityTargetMps)]);
@@ -310,8 +312,8 @@ test('a motion result is read strictly: v4\'s own output -- the 3D block with it
   assert.match(a.flagged,/^输出 1–20：误差超出目标/);assert.equal(a.hints.length,4);assert.ok(a.hints.some(h=>/^8 态模型在这里不成立/.test(h)),`${a.hints}`);
   assert.match(approximationTotal(a),/；超出目标（见下）$/);assert.match(approximationTotal({...m.approximations,hints:['提示']}),/；未超出（另有提示，见下）$/);
   // An error bar the engine has none for is null, as read.
-  const few=readSample('tilt0',d=>{d.motion.temperatureErrorUK.x[1]=null;d.motion.temperatureTotalErrorUK[1]=null;}).motion;
-  assert.deepEqual([few.temperatureErrorUK[0][1],few.temperatureTotalErrorUK[1]],[null,null]);
+  const few=readSample('tilt0',d=>{d.motion.temperatureTotalErrorUK[1]=null;}).motion;
+  assert.deepEqual([few.temperatureTotalErrorUK[1]],[null]);
   // A held atoms' value with no estimate (fewer than two atoms held) is null, as read -- never zero, never the one before
   // --; a sample with no atom held has no distribution.
   const one=readSample('tilt0',d=>{for(const a of ['x','y','z']){d.motion.temperatureUK[a][2]=null;d.motion.meanVelocityMps[a][2]=null;d.motion.meanOccupation[a][2]=null;}d.motion.temperatureTotalUK[2]=null;
@@ -465,16 +467,16 @@ test('the populations of a motion result are P, held and in each state, shown as
   assert.throws(()=>readMotion(d=>{d.populations[2][index(d)]=.7;}),/布居矩阵/);
 });
 
-test('温度与 n̄: a line per axis and the total temperature apart from them; no standard-error band, the readout says T ± 误差',()=>{
+test('温度与 n̄: a line per axis and the total temperature apart from them; no standard-error band, the readout says the total T ± 误差 and a lab axis T alone',()=>{
   const result=readMotion(),[temperature,occupation]=motionSeries(result.motion),chart=seriesChart(result.timesUs,[temperature,occupation],'ms');
   assert.deepEqual(temperature.lines.map(l=>[l.name,l.ink,l.width]),[['T（x 轴）','#517FA6',undefined],['T（y 轴）','#B17D4B',undefined],['T（z 轴）','#568C79',undefined],['总温度',TOTAL_INK,TOTAL_WIDTH]]);
   assert.deepEqual(occupation.lines.map(l=>l.name),['n̄（x 轴）','n̄（y 轴）','n̄（z 轴）']);assert.match(occupation.title,/x 100\.5、y 100\.5、z 19\.3 kHz/);
   assert.match(chart,new RegExp(`<polyline points="[^"]+" fill="none" stroke="${TOTAL_INK}" stroke-width="${TOTAL_WIDTH}" data-series-id="temperature-3"`));
   assert.doesNotMatch(chart,/<polygon/,'no band');assert.doesNotMatch(chart,/⟨v⟩|平均速度/,'no velocity');
-  assert.equal(lineReading(temperature.lines[3],1,temperature.unit),'31 ± 0.9 μK');assert.equal(lineReading(temperature.lines[0],1,temperature.unit),'30 ± 1.5 μK');
+  assert.equal(lineReading(temperature.lines[3],1,temperature.unit),'31 ± 0.9 μK');assert.equal(lineReading(temperature.lines[0],1,temperature.unit),'30 μK');
   assert.equal(lineReading(occupation.lines[2],1,occupation.unit),'4.5');
-  const few=motionSeries(readMotion(d=>{d.motion.temperatureErrorUK.x[1]=null;}).motion)[0];
-  assert.equal(lineReading(few.lines[0],1,few.unit),'30 μK（误差未知）');assert.equal(lineReading(few.lines[0],0,few.unit),'30 ± 1.5 μK');
+  const few=motionSeries(readMotion(d=>{d.motion.temperatureTotalErrorUK[1]=null;}).motion)[0];
+  assert.equal(lineReading(few.lines[3],1,few.unit),'31 μK（误差未知）');assert.equal(lineReading(few.lines[3],2,few.unit),'31 ± 0.9 μK');
   // A sample outside the validated regime lies on the grey band of both panels, from half-way to its neighbour.
   const bands=svg=>[...svg.matchAll(/<rect class="reference-band" x="([\d.]+)" y="(\d+)" width="([\d.]+)" height="(\d+)"/g)].map(m=>m.slice(1).map(Number));
   const reference=result.motion.classical.map(inside=>!inside);

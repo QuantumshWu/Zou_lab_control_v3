@@ -21,7 +21,8 @@
 //! `approximations`: the ledger -- `totals`, `items`, `flagged` (what is beyond its target, any quantity), `hints` (what
 //! the result cannot judge or holds otherwise), `note` --, and on a checkpoint `estimatedRemainingMs`), and `motion`,
 //! read by `readMotionResult` in src/solver-types.ts: per lab axis T and its statistical interval (null where fewer
-//! than two groups read it), the mean velocity and n̄; T_total and its total error; the mean velocity's total error and
+//! than two groups read it; the interval for the reference scripts alone, motion-solve/refs/check.mjs -- the app
+//! shows a lab axis's T with no error, under no target), the mean velocity and n̄; T_total and its total error; the mean velocity's total error and
 //! target and the push (the held atoms' mean acceleration over T's window, motion_stats::estimate, the push) with its
 //! total error and target, per lab axis (m/s, m/s²; a total error null where it has no look or the look is unread,
 //! and no push at t = 0); the trap's frequencies; the loss; `classical`; the momentum and position distributions (an

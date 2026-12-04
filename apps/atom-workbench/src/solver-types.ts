@@ -100,7 +100,7 @@ export interface LedgerTotal {error:number;target:number}
 export interface ApproximationLedger {totals:{population:LedgerTotal|null;temperature:LedgerTotal|null;velocity:LedgerTotal|null;push:LedgerTotal|null};items:{label:string;estimate:number;action:string}[];flagged?:string;hints?:string[];note?:string}
 /** The motion of a motion result (ui-design.md §6.20): a single atom in the tweezer moving in 3D,
  * solved semiclassically, its series per lab axis x, y, z (motion.ts MOTION_AXES). At every sample
- * per axis the temperature T = m·Var(v)/k_B (μK) with its statistical interval (t·SE) and n̄ relative to that
+ * per axis the temperature T = m·Var(v)/k_B (μK) -- under no target, shown with no error -- and n̄ relative to that
  * axis's trap frequency at the trap's bottom (`trapFrequencyKHz`, ω/2π, the one the engine used), m⟨v²⟩/ħω − ½ (⟨v²⟩
  * with the mean velocity in it), both over one trap period of the axis about the sample (motion-chart.ts
  * `TEMPERATURE_WINDOW`); the total temperature (T_x + T_y + T_z)/3 with its total error (model, time step and
@@ -118,7 +118,7 @@ export interface ApproximationLedger {totals:{population:LedgerTotal|null;temper
  * trajectories and time step; the device it ran on, why that is not the one asked for (a
  * fallback's `deviceNote`), and its approximation ledger. */
 export interface MotionResult {
-  temperatureUK:(number|null)[][];temperatureErrorUK:(number|null)[][];temperatureTotalUK:(number|null)[];temperatureTotalErrorUK:(number|null)[];
+  temperatureUK:(number|null)[][];temperatureTotalUK:(number|null)[];temperatureTotalErrorUK:(number|null)[];
   meanVelocityMps:(number|null)[][];meanVelocityErrorMps:(number|null)[][];meanVelocityTargetMps:(number|null)[][];
   pushMps2:(number|null)[][];pushErrorMps2:(number|null)[][];pushTargetMps2:(number|null)[][];
   meanOccupation:(number|null)[][];trapFrequencyKHz:number[];lossProbability:number[];classical:boolean[];
@@ -151,6 +151,8 @@ export function readMotionResult(value:unknown,diagnostics:Record<string,unknown
     if(rows.some(row=>Math.abs(row.reduce((a,b)=>a+b,0)-1)>5e-6))invalid();
     return {grid,samples:at,probabilities:rows};
   };
+  // `temperatureErrorUK`, a lab axis's T's statistical interval, is the reference scripts' (motion-solve/refs/check.mjs):
+  // the app neither keeps nor shows it (a lab axis's T is under no target).
   const m=object(value,['axis','temperatureUK','temperatureErrorUK','temperatureTotalUK','temperatureTotalErrorUK','meanVelocityMps','meanVelocityErrorMps','meanVelocityTargetMps',
     'pushMps2','pushErrorMps2','pushTargetMps2','meanOccupation','trapFrequencyKHz','lossProbability','classical','momentum','position','trajectories','timeStepUs']);
   function perAxis<T>(v:unknown,read:(x:unknown)=>T):T[]{const o=object(v,MOTION_AXES);return MOTION_AXES.map(a=>read(o[a]));}
@@ -167,7 +169,7 @@ export function readMotionResult(value:unknown,diagnostics:Record<string,unknown
   const items=Array.isArray(ledger.items)?ledger.items.map(item=>{const i=object(item,['label','estimate','action']);return {label:text(i.label),estimate:size(i.estimate),action:text(i.action,true)};}):invalid();
   // Hints: a list of sentences, absent when there is none.
   const hints=ledger.hints===undefined?undefined:Array.isArray(ledger.hints)&&ledger.hints.length?ledger.hints.map(h=>text(h)):invalid();
-  return {temperatureUK:perAxis(m.temperatureUK,v=>readings(v,x=>x>=0)),temperatureErrorUK:perAxis(m.temperatureErrorUK,errors),
+  return {temperatureUK:perAxis(m.temperatureUK,v=>readings(v,x=>x>=0)),
     temperatureTotalUK:readings(m.temperatureTotalUK,x=>x>=0),temperatureTotalErrorUK:errors(m.temperatureTotalErrorUK),
     meanVelocityMps:perAxis(m.meanVelocityMps,v=>readings(v,()=>true)),meanVelocityErrorMps:perAxis(m.meanVelocityErrorMps,errors),
     meanVelocityTargetMps:perAxis(m.meanVelocityTargetMps,v=>readings(v,x=>x>0)),
