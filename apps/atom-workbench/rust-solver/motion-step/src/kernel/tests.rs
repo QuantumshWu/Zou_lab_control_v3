@@ -340,7 +340,7 @@ fn any_blocks_and_slots_and_two_jumps_take_the_one_walk() {
     let mut kern = Kernel::default();
     kern.run(&inp);
     assert!(take_kernel_failure().is_none());
-    assert_eq!(kern.lay.ns, 16);
+    assert_eq!(kern.lay.ns, n);
     let size = |k: [f64; 3]| distance(k, [0.0; 3]);
     let steps = 20_000;
     // the first piece [0, s1]

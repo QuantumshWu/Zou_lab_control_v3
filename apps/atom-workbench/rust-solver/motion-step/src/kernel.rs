@@ -24,10 +24,12 @@
 //! same way. Every piece of every step goes this one way, whatever the number of jumps, states, blocks, pairs, slots
 //! or nodes: no piece is walked again by a second kernel, and no size is refused.
 //!
-//! **Layout.** The blocks in order, each padded to a multiple of `LANES` rows; a block's matrices column-major, its
-//! vectors contiguous (`Lay`). Every per-node operation is a loop over blocks and columns with the rows as whole
-//! 4-wide vectors, or a pass over the contiguous pair arrays: one code for any block structure. Every buffer is the
-//! thread's kernel's own, sized to the step at hand and reused step after step.
+//! **Layout.** The states block after block, a block's matrices column-major and the blocks' matrices one after
+//! another (`Lay`). Every per-node operation is a loop over blocks and columns with the rows four at a time (`F4`;
+//! a block's last group its remaining rows, its register's other lanes landing on places written after it or on the
+//! `LANES` spare places after every vector), or a pass four at a time over the contiguous pair arrays: one code for
+//! any block structure. Every buffer is the thread's kernel's own, sized to the step at hand and reused step after
+//! step; the walk writes each node's M, Ω₁, A and ρ̂ in its place in the store.
 //!
 //! A numerical failure (a non-finite value, a decomposition that cannot be made) is recorded (`kernel_failed`) and the
 //! step reports it.
@@ -58,9 +60,162 @@ const TAYLOR: usize = 3;
 /// far below the kernel's tolerance for any node gap the rule lays. The switch moves no error past round-off.
 const SMALL_TURN: f64 = 0.05;
 
-/// The f64 lanes of one 256-bit register: the layout pads each block's rows to a multiple of it, so a column and the
-/// pair arrays are whole registers (`Lay`). A width, not a capacity: any block size, any number of blocks.
+/// The f64 lanes of one 256-bit register: rows four at a time, the pair arrays rounded up to whole registers, and every
+/// state or pair vector with this many places after it (`Lay`, `Work`). A width, not a capacity: any block size, any
+/// number of blocks.
 const LANES: usize = 4;
+
+/// Four f64 lanes: one 256-bit register where the build has AVX2 and FMA (the solver's builds do,
+/// `apps/atom-workbench/.cargo/config.toml`), else four reals. The same operations either way, each fused
+/// multiply-add rounded once, so both give the same bits. Loads and stores check their bounds.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+mod lanes {
+    use core::arch::x86_64::*;
+    #[derive(Clone, Copy)]
+    pub(super) struct F4(__m256d);
+    impl F4 {
+        #[inline(always)]
+        pub fn zero() -> F4 {
+            unsafe { F4(_mm256_setzero_pd()) }
+        }
+        #[inline(always)]
+        pub fn splat(x: f64) -> F4 {
+            unsafe { F4(_mm256_set1_pd(x)) }
+        }
+        #[inline(always)]
+        pub fn load(s: &[f64], i: usize) -> F4 {
+            assert!(i + 4 <= s.len());
+            unsafe { F4(_mm256_loadu_pd(s.as_ptr().add(i))) }
+        }
+        #[inline(always)]
+        pub fn store(self, s: &mut [f64], i: usize) {
+            assert!(i + 4 <= s.len());
+            unsafe { _mm256_storeu_pd(s.as_mut_ptr().add(i), self.0) }
+        }
+        /// The first k lanes from s[i..i + k] (k ≤ 4); the others s's next values where s has them, else zero: a
+        /// caller keeps only the first k lanes of what it makes of them. Past s's end the values one by one (no
+        /// masked load: a later load of a masked store's values cannot be forwarded).
+        #[inline(always)]
+        pub fn load_n(s: &[f64], i: usize, k: usize) -> F4 {
+            if i + 4 <= s.len() {
+                return F4::load(s, i);
+            }
+            assert!(k <= 4 && i + k <= s.len());
+            let mut a = [0.0; 4];
+            for (t, v) in a.iter_mut().enumerate() {
+                if i + t < s.len() {
+                    *v = s[i + t];
+                }
+            }
+            unsafe { F4(_mm256_loadu_pd(a.as_ptr())) }
+        }
+        /// The first k lanes into s[i..i + k] (k ≤ 4); where s has room the other lanes land on s's next places, which
+        /// the caller writes later (`bmv`, `outer`: the next rows or columns of the same pass). At s's end the k lanes
+        /// one by one.
+        #[inline(always)]
+        pub fn store_n(self, s: &mut [f64], i: usize, k: usize) {
+            if i + 4 <= s.len() {
+                return self.store(s, i);
+            }
+            let mut a = [0.0; 4];
+            unsafe { _mm256_storeu_pd(a.as_mut_ptr(), self.0) }
+            for (t, v) in a.into_iter().enumerate() {
+                if t < k {
+                    s[i + t] = v;
+                }
+            }
+        }
+        /// self·b + c
+        #[inline(always)]
+        pub fn fma(self, b: F4, c: F4) -> F4 {
+            unsafe { F4(_mm256_fmadd_pd(self.0, b.0, c.0)) }
+        }
+        /// self·b − c
+        #[inline(always)]
+        pub fn fms(self, b: F4, c: F4) -> F4 {
+            unsafe { F4(_mm256_fmsub_pd(self.0, b.0, c.0)) }
+        }
+        /// c − self·b
+        #[inline(always)]
+        pub fn fnma(self, b: F4, c: F4) -> F4 {
+            unsafe { F4(_mm256_fnmadd_pd(self.0, b.0, c.0)) }
+        }
+        #[inline(always)]
+        pub fn mul(self, b: F4) -> F4 {
+            unsafe { F4(_mm256_mul_pd(self.0, b.0)) }
+        }
+        #[inline(always)]
+        pub fn sub(self, b: F4) -> F4 {
+            unsafe { F4(_mm256_sub_pd(self.0, b.0)) }
+        }
+    }
+}
+#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma")))]
+mod lanes {
+    #[derive(Clone, Copy)]
+    pub(super) struct F4([f64; 4]);
+    impl F4 {
+        #[inline(always)]
+        pub fn zero() -> F4 {
+            F4([0.0; 4])
+        }
+        #[inline(always)]
+        pub fn splat(x: f64) -> F4 {
+            F4([x; 4])
+        }
+        #[inline(always)]
+        pub fn load(s: &[f64], i: usize) -> F4 {
+            F4(s[i..i + 4].try_into().unwrap())
+        }
+        #[inline(always)]
+        pub fn store(self, s: &mut [f64], i: usize) {
+            s[i..i + 4].copy_from_slice(&self.0);
+        }
+        #[inline(always)]
+        pub fn load_n(s: &[f64], i: usize, k: usize) -> F4 {
+            assert!(k <= 4 && i + k <= s.len());
+            let mut a = [0.0; 4];
+            for (t, v) in a.iter_mut().enumerate() {
+                if i + t < s.len() {
+                    *v = s[i + t];
+                }
+            }
+            F4(a)
+        }
+        #[inline(always)]
+        pub fn store_n(self, s: &mut [f64], i: usize, k: usize) {
+            if i + 4 <= s.len() {
+                return self.store(s, i);
+            }
+            for (t, v) in self.0.into_iter().enumerate() {
+                if t < k {
+                    s[i + t] = v;
+                }
+            }
+        }
+        #[inline(always)]
+        pub fn fma(self, b: F4, c: F4) -> F4 {
+            F4(std::array::from_fn(|t| self.0[t].mul_add(b.0[t], c.0[t])))
+        }
+        #[inline(always)]
+        pub fn fms(self, b: F4, c: F4) -> F4 {
+            F4(std::array::from_fn(|t| self.0[t].mul_add(b.0[t], -c.0[t])))
+        }
+        #[inline(always)]
+        pub fn fnma(self, b: F4, c: F4) -> F4 {
+            F4(std::array::from_fn(|t| (-self.0[t]).mul_add(b.0[t], c.0[t])))
+        }
+        #[inline(always)]
+        pub fn mul(self, b: F4) -> F4 {
+            F4(std::array::from_fn(|t| self.0[t] * b.0[t]))
+        }
+        #[inline(always)]
+        pub fn sub(self, b: F4) -> F4 {
+            F4(std::array::from_fn(|t| self.0[t] - b.0[t]))
+        }
+    }
+}
+use lanes::F4;
 
 /// e^{a + ib} for every (a, b), branch-free: exp by 2^k·e^r (|r| ≤ ln2/2, degree 13), sin/cos by Cody–Waite reduction
 /// to |r| ≤ π/4 (degrees 15/16) and the quadrant's signs as arithmetic; four values a step on 256-bit registers, the
@@ -210,23 +365,22 @@ pub(crate) struct StepIn<'a> {
     pub tol: f64,
 }
 
-/// The walk's layout (module documentation): block b's m_b states at `soff[b]..soff[b] + m_b` of a padded vector
-/// (`pad[b]` = m_b rounded up to `LANES`), its matrix entry (r, c) at `poff[b] + c·pad[b] + r` (column-major, the
-/// padded rows zero). `ns`, `npp` the padded vector's and pair arrays' lengths, both multiples of `LANES`.
+/// The walk's layout (module documentation): the states block after block, block b's m_b states at
+/// `soff[b]..soff[b] + m_b`; its matrix entry (r, c) at `poff[b] + c·m_b + r` (column-major), the blocks' matrices one
+/// after another. `ns` = n; `npp` the pair arrays' length, Σ m_b² rounded up to `LANES` (the rest zero).
 #[derive(Clone, Default)]
 pub(crate) struct Lay {
     pub nb: usize,
     pub size: Vec<usize>,
-    pub pad: Vec<usize>,
     pub soff: Vec<usize>,
     pub poff: Vec<usize>,
     pub ns: usize,
     pub npp: usize,
-    /// The model's state at each padded place (`usize::MAX` on the padding).
+    /// The model's state at each place.
     pub perm: Vec<usize>,
-    /// Each model state's padded place.
+    /// Each model state's place.
     pub lpos: Vec<usize>,
-    /// Each pair of `Kernel::pairs`, in its order, at its padded place.
+    /// Each pair of `Kernel::pairs`, in its order, at its place.
     pub pidx: Vec<usize>,
 }
 
@@ -234,7 +388,7 @@ impl Lay {
     /// The layout of `blocks` (n states), in place: its vectors reused.
     fn set(&mut self, blocks: &[Vec<usize>], n: usize) {
         self.nb = blocks.len();
-        for v in [&mut self.size, &mut self.pad, &mut self.soff, &mut self.poff, &mut self.perm, &mut self.pidx] {
+        for v in [&mut self.size, &mut self.soff, &mut self.poff, &mut self.perm, &mut self.pidx] {
             v.clear();
         }
         self.lpos.clear();
@@ -242,31 +396,28 @@ impl Lay {
         let (mut so, mut po) = (0, 0);
         for blk in blocks {
             let m = blk.len();
-            let mp = m.div_ceil(LANES) * LANES;
             self.size.push(m);
-            self.pad.push(mp);
             self.soff.push(so);
             self.poff.push(po);
             for (r, &p) in blk.iter().enumerate() {
                 self.lpos[p] = so + r;
             }
             self.perm.extend(blk.iter().copied());
-            self.perm.extend(std::iter::repeat_n(usize::MAX, mp - m));
-            so += mp;
-            po += m * mp;
+            so += m;
+            po += m * m;
         }
         self.ns = so;
-        self.npp = po;
+        self.npp = po.div_ceil(LANES) * LANES;
     }
-    /// The padded place of the pair (a, b) of block `block`: row a, column b.
+    /// The place of the pair (a, b) of block `block`: row a, column b.
     fn pair(&self, block: usize, a: usize, b: usize) -> usize {
-        let (so, mp) = (self.soff[block], self.pad[block]);
-        self.poff[block] + (self.lpos[b] - so) * mp + (self.lpos[a] - so)
+        let (so, m) = (self.soff[block], self.size[block]);
+        self.poff[block] + (self.lpos[b] - so) * m + (self.lpos[a] - so)
     }
 }
 
-/// A coupling entry with |ω|τ below `SMALL_TURN`, integrated by its own series: its pair's padded place, its row's
-/// and column's padded places, its slot, g = −i·P_k·Ĝ_k[a][b], ω.
+/// A coupling entry with |ω|τ below `SMALL_TURN`, integrated by its own series: its pair's place, its row's
+/// and column's places, its slot, g = −i·P_k·Ĝ_k[a][b], ω.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Small {
     pub pi: usize,
@@ -277,7 +428,7 @@ pub(crate) struct Small {
     pub omega: C64,
 }
 
-/// `advance`'s own vectors (padded states).
+/// `advance`'s own vectors (per state, `LANES` places after them as `Work`'s).
 #[derive(Clone, Default)]
 struct AdvScratch {
     tr: Vec<f64>,
@@ -292,7 +443,9 @@ struct AdvScratch {
     v2i: Vec<f64>,
 }
 
-/// The walk's working vectors: per padded state, per slot, per padded pair, one time's phases.
+/// The walk's working vectors: per state, per slot, per pair place, one time's phases. A state or pair vector has
+/// `LANES` places after its ns or npp: a register read or written at a block's last rows stays in it (the extra
+/// places' values are of no use and never read as values).
 #[derive(Clone, Default)]
 struct Work {
     er: Vec<f64>,
@@ -313,12 +466,8 @@ struct Work {
     rot_i: Vec<f64>,
     mc_r: Vec<f64>,
     mc_i: Vec<f64>,
-    mp_r: Vec<f64>,
-    mp_i: Vec<f64>,
     om_r: Vec<f64>,
     om_i: Vec<f64>,
-    ac_r: Vec<f64>,
-    ac_i: Vec<f64>,
     ap_r: Vec<f64>,
     ap_i: Vec<f64>,
     ks_r: Vec<f64>,
@@ -336,8 +485,15 @@ fn fit(v: &mut Vec<f64>, len: usize) {
     v.resize(len, 0.0);
 }
 
+/// v to `len` places, the places it had kept as they are (no pass over them): for a store whose every place is
+/// written before it is read.
+fn size(v: &mut Vec<f64>, len: usize) {
+    v.resize(len, 0.0);
+}
+
 impl AdvScratch {
     fn fit(&mut self, ns: usize) {
+        let ns = ns + LANES;
         for v in [&mut self.tr, &mut self.ti, &mut self.ur, &mut self.ui, &mut self.w2r, &mut self.w2i, &mut self.v1r, &mut self.v1i, &mut self.v2r, &mut self.v2i] {
             fit(v, ns);
         }
@@ -347,16 +503,15 @@ impl AdvScratch {
 impl Work {
     fn fit(&mut self, ns: usize, npp: usize, kc: usize) {
         for v in [&mut self.er, &mut self.ei, &mut self.ir, &mut self.ii, &mut self.yr, &mut self.yi, &mut self.ya_r, &mut self.ya_i, &mut self.zr, &mut self.zi, &mut self.xr, &mut self.xi] {
-            fit(v, ns);
+            fit(v, ns + LANES);
         }
         for v in [&mut self.hr, &mut self.hi] {
             fit(v, kc);
         }
         for v in [
-            &mut self.rot_r, &mut self.rot_i, &mut self.mc_r, &mut self.mc_i, &mut self.mp_r, &mut self.mp_i, &mut self.om_r, &mut self.om_i, &mut self.ac_r, &mut self.ac_i, &mut self.ap_r, &mut self.ap_i, &mut self.ks_r, &mut self.ks_i, &mut self.rho_r,
-            &mut self.rho_i,
+            &mut self.rot_r, &mut self.rot_i, &mut self.mc_r, &mut self.mc_i, &mut self.om_r, &mut self.om_i, &mut self.ap_r, &mut self.ap_i, &mut self.ks_r, &mut self.ks_i, &mut self.rho_r, &mut self.rho_i,
         ] {
-            fit(v, npp);
+            fit(v, npp + LANES);
         }
         for v in [&mut self.pre, &mut self.pim, &mut self.ore, &mut self.oim] {
             fit(v, ns + kc);
@@ -364,95 +519,104 @@ impl Work {
     }
 }
 
-/// out = X·v, X block-diagonal in the layout, v and out padded vectors (X's padded rows zero, so out's padding is
-/// zero): per block and per four rows, the columns' contributions in two registers.
+/// out = X·v, X block-diagonal in the layout: per block and per four rows (the last group the block's remaining
+/// rows), the columns' contributions in two registers.
 #[inline]
 fn bmv(l: &Lay, xr: &[f64], xi: &[f64], vr: &[f64], vi: &[f64], or_: &mut [f64], oi: &mut [f64]) {
     for b in 0..l.nb {
-        let (m, mp, so, po) = (l.size[b], l.pad[b], l.soff[b], l.poff[b]);
-        let (bxr, bxi) = (&xr[po..po + m * mp], &xi[po..po + m * mp]);
+        let (m, so, po) = (l.size[b], l.soff[b], l.poff[b]);
         let (bvr, bvi) = (&vr[so..so + m], &vi[so..so + m]);
-        for r0 in (0..mp).step_by(LANES) {
-            let (mut ar, mut ai) = ([0.0f64; LANES], [0.0f64; LANES]);
+        for r0 in (0..m).step_by(LANES) {
+            let k = (m - r0).min(LANES);
+            let (mut ar, mut ai) = (F4::zero(), F4::zero());
             for c in 0..m {
-                let (br, bi) = (bvr[c], bvi[c]);
-                let cr: &[f64; LANES] = bxr[c * mp + r0..c * mp + r0 + LANES].try_into().unwrap();
-                let ci: &[f64; LANES] = bxi[c * mp + r0..c * mp + r0 + LANES].try_into().unwrap();
-                for t in 0..LANES {
-                    ar[t] = cr[t].mul_add(br, ar[t]);
-                    ar[t] = (-ci[t]).mul_add(bi, ar[t]);
-                    ai[t] = cr[t].mul_add(bi, ai[t]);
-                    ai[t] = ci[t].mul_add(br, ai[t]);
-                }
+                let (br, bi) = (F4::splat(bvr[c]), F4::splat(bvi[c]));
+                let (cr, ci) = (F4::load_n(xr, po + c * m + r0, k), F4::load_n(xi, po + c * m + r0, k));
+                ar = cr.fma(br, ar);
+                ar = ci.fnma(bi, ar);
+                ai = cr.fma(bi, ai);
+                ai = ci.fma(br, ai);
             }
-            or_[so + r0..so + r0 + LANES].copy_from_slice(&ar);
-            oi[so + r0..so + r0 + LANES].copy_from_slice(&ai);
+            ar.store_n(or_, so + r0, k);
+            ai.store_n(oi, so + r0, k);
         }
     }
 }
 
-/// out(r, c) = a_r·b_c per block (b_c conjugated when CONJ), the padded rows included (they read a's padding).
+/// out(r, c) = a_r·b_c per block (b_c conjugated when CONJ), four rows at a time, each four rows' a once for every
+/// column. The rows' groups from the last: a last group's extra lanes land on the next column's first rows, which the
+/// first group writes after it (`F4::store_n`).
 #[inline]
 fn outer<const CONJ: bool>(l: &Lay, ar: &[f64], ai: &[f64], br: &[f64], bi: &[f64], or_: &mut [f64], oi: &mut [f64]) {
     for b in 0..l.nb {
-        let (m, mp, so, po) = (l.size[b], l.pad[b], l.soff[b], l.poff[b]);
-        let (bar, bai) = (&ar[so..so + mp], &ai[so..so + mp]);
-        for c in 0..m {
-            let (b_r, b_i) = (br[so + c], if CONJ { -bi[so + c] } else { bi[so + c] });
-            let (cor, coi) = (&mut or_[po + c * mp..po + (c + 1) * mp], &mut oi[po + c * mp..po + (c + 1) * mp]);
-            for r in 0..mp {
-                cor[r] = bar[r].mul_add(b_r, -(bai[r] * b_i));
-                coi[r] = bar[r].mul_add(b_i, bai[r] * b_r);
+        let (m, so, po) = (l.size[b], l.soff[b], l.poff[b]);
+        for r in (0..m).step_by(LANES).rev() {
+            let k = (m - r).min(LANES);
+            let (a_r, a_i) = (F4::load_n(ar, so + r, k), F4::load_n(ai, so + r, k));
+            for c in 0..m {
+                let (b_r, b_i) = (F4::splat(br[so + c]), F4::splat(if CONJ { -bi[so + c] } else { bi[so + c] }));
+                a_r.fms(b_r, a_i.mul(b_i)).store_n(or_, po + c * m + r, k);
+                a_r.fma(b_i, a_i.mul(b_r)).store_n(oi, po + c * m + r, k);
             }
         }
     }
 }
 
 /// M = rot ∘ Σ_k H_k·gp_k and, given `ga`, A = rot ∘ Σ_k H_k·ga_k over the pair arrays: four pairs a register, the
-/// slots' sums in registers, one pass.
-#[allow(clippy::too_many_arguments)]
+/// slots' sums in registers, one pass; given the earlier M, Ω₁ = M − M_prev in the same pass.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 #[inline]
-fn pma(npp: usize, hr: &[f64], hi: &[f64], gp: (&[f64], &[f64]), ga: Option<(&[f64], &[f64])>, rot: (&[f64], &[f64]), m_out: (&mut [f64], &mut [f64]), a_out: (&mut [f64], &mut [f64])) {
+fn pma(npp: usize, hr: &[f64], hi: &[f64], gp: (&[f64], &[f64]), ga: Option<(&[f64], &[f64])>, rot: (&[f64], &[f64]), m_out: (&mut [f64], &mut [f64]), a_out: (&mut [f64], &mut [f64]), om: Option<((&[f64], &[f64]), (&mut [f64], &mut [f64]))>) {
+    let none: (&[f64], &[f64]) = (&[], &[]);
+    match (ga, om) {
+        (Some(ga), Some((prev, om))) => pma_pass::<true, true>(npp, hr, hi, gp, ga, rot, m_out, a_out, prev, om),
+        (Some(ga), None) => pma_pass::<true, false>(npp, hr, hi, gp, ga, rot, m_out, a_out, none, (&mut [], &mut [])),
+        (None, Some((prev, om))) => pma_pass::<false, true>(npp, hr, hi, gp, none, rot, m_out, a_out, prev, om),
+        (None, None) => pma_pass::<false, false>(npp, hr, hi, gp, none, rot, m_out, a_out, none, (&mut [], &mut [])),
+    }
+}
+
+/// `pma`'s pass, with A (WITH_A) and Ω₁ (WITH_OM) or without.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[inline(always)]
+fn pma_pass<const WITH_A: bool, const WITH_OM: bool>(npp: usize, hr: &[f64], hi: &[f64], gp: (&[f64], &[f64]), ga: (&[f64], &[f64]), rot: (&[f64], &[f64]), m_out: (&mut [f64], &mut [f64]), a_out: (&mut [f64], &mut [f64]), prev: (&[f64], &[f64]), om: (&mut [f64], &mut [f64])) {
     let kc = hr.len();
-    let (gpr, gpi) = gp;
-    let (rr, ri) = rot;
-    let (mr, mi) = m_out;
-    let (ar_, ai_) = a_out;
+    let hi = &hi[..kc];
+    let (gpr, gpi) = (&gp.0[..kc * npp], &gp.1[..kc * npp]);
+    let (gar, gai) = if WITH_A { (&ga.0[..kc * npp], &ga.1[..kc * npp]) } else { ga };
+    let (rr, ri) = (&rot.0[..npp], &rot.1[..npp]);
+    let (mr, mi) = (&mut m_out.0[..npp], &mut m_out.1[..npp]);
+    let (ar_, ai_) = if WITH_A { (&mut a_out.0[..npp], &mut a_out.1[..npp]) } else { a_out };
+    let (p_r, p_i, o_r, o_i) = if WITH_OM { (&prev.0[..npp], &prev.1[..npp], &mut om.0[..npp], &mut om.1[..npp]) } else { (prev.0, prev.1, om.0, om.1) };
     for q in (0..npp).step_by(LANES) {
-        let (mut pr, mut pi, mut qr, mut qi) = ([0.0f64; LANES], [0.0f64; LANES], [0.0f64; LANES], [0.0f64; LANES]);
+        let (mut pr, mut pi, mut qr, mut qi) = (F4::zero(), F4::zero(), F4::zero(), F4::zero());
         for k in 0..kc {
-            let (h_r, h_i) = (hr[k], hi[k]);
+            let (h_r, h_i) = (F4::splat(hr[k]), F4::splat(hi[k]));
             let o = k * npp + q;
-            let g_r: &[f64; LANES] = gpr[o..o + LANES].try_into().unwrap();
-            let g_i: &[f64; LANES] = gpi[o..o + LANES].try_into().unwrap();
-            for t in 0..LANES {
-                pr[t] = h_r.mul_add(g_r[t], pr[t]);
-                pr[t] = (-h_i).mul_add(g_i[t], pr[t]);
-                pi[t] = h_r.mul_add(g_i[t], pi[t]);
-                pi[t] = h_i.mul_add(g_r[t], pi[t]);
-            }
-            if let Some((gar, gai)) = ga {
-                let a_r: &[f64; LANES] = gar[o..o + LANES].try_into().unwrap();
-                let a_i: &[f64; LANES] = gai[o..o + LANES].try_into().unwrap();
-                for t in 0..LANES {
-                    qr[t] = h_r.mul_add(a_r[t], qr[t]);
-                    qr[t] = (-h_i).mul_add(a_i[t], qr[t]);
-                    qi[t] = h_r.mul_add(a_i[t], qi[t]);
-                    qi[t] = h_i.mul_add(a_r[t], qi[t]);
-                }
+            let (g_r, g_i) = (F4::load(gpr, o), F4::load(gpi, o));
+            pr = h_r.fma(g_r, pr);
+            pr = h_i.fnma(g_i, pr);
+            pi = h_r.fma(g_i, pi);
+            pi = h_i.fma(g_r, pi);
+            if WITH_A {
+                let (a_r, a_i) = (F4::load(gar, o), F4::load(gai, o));
+                qr = h_r.fma(a_r, qr);
+                qr = h_i.fnma(a_i, qr);
+                qi = h_r.fma(a_i, qi);
+                qi = h_i.fma(a_r, qi);
             }
         }
-        let u_r: &[f64; LANES] = rr[q..q + LANES].try_into().unwrap();
-        let u_i: &[f64; LANES] = ri[q..q + LANES].try_into().unwrap();
-        for t in 0..LANES {
-            mr[q + t] = pr[t].mul_add(u_r[t], -(pi[t] * u_i[t]));
-            mi[q + t] = pr[t].mul_add(u_i[t], pi[t] * u_r[t]);
+        let (u_r, u_i) = (F4::load(rr, q), F4::load(ri, q));
+        let (m_r, m_i) = (pr.fms(u_r, pi.mul(u_i)), pr.fma(u_i, pi.mul(u_r)));
+        m_r.store(mr, q);
+        m_i.store(mi, q);
+        if WITH_OM {
+            m_r.sub(F4::load(p_r, q)).store(o_r, q);
+            m_i.sub(F4::load(p_i, q)).store(o_i, q);
         }
-        if ga.is_some() {
-            for t in 0..LANES {
-                ar_[q + t] = qr[t].mul_add(u_r[t], -(qi[t] * u_i[t]));
-                ai_[q + t] = qr[t].mul_add(u_i[t], qi[t] * u_r[t]);
-            }
+        if WITH_A {
+            qr.fms(u_r, qi.mul(u_i)).store(ar_, q);
+            qr.fma(u_i, qi.mul(u_r)).store(ai_, q);
         }
     }
 }
@@ -476,67 +640,96 @@ fn small_series(omega: C64, dt: f64) -> C64 {
 #[allow(clippy::type_complexity)]
 fn advance(l: &Lay, yr: &mut [f64], yi: &mut [f64], om: (&[f64], &[f64]), sign: f64, a2: Option<(&[f64], &[f64], &[f64], &[f64], f64)>, sc: &mut AdvScratch) -> f64 {
     let ns = l.ns;
+    let (yr, yi) = (&mut yr[..ns], &mut yi[..ns]);
+    let AdvScratch { tr, ti, ur, ui, w2r, w2i, v1r, v1i, v2r, v2i } = sc;
+    let (tr, ti) = (&mut tr[..ns], &mut ti[..ns]);
     let y2 = yr.iter().zip(yi.iter()).map(|(a, b)| a * a + b * b).sum::<f64>().max(1e-300);
     let mut w2 = 0.0;
     if let Some((aar, aai, abr, abi, h)) = a2 {
         let f = sign * h * h / 12.0;
         // w2 = A_b(A_a y), v2 = A_a(A_b y), then w2 = f(w2 − v2)
-        bmv(l, aar, aai, yr, yi, &mut sc.v1r, &mut sc.v1i);
-        bmv(l, abr, abi, &sc.v1r, &sc.v1i, &mut sc.w2r, &mut sc.w2i);
-        bmv(l, abr, abi, yr, yi, &mut sc.v1r, &mut sc.v1i);
-        bmv(l, aar, aai, &sc.v1r, &sc.v1i, &mut sc.v2r, &mut sc.v2i);
+        bmv(l, aar, aai, yr, yi, v1r, v1i);
+        bmv(l, abr, abi, v1r, v1i, w2r, w2i);
+        bmv(l, abr, abi, yr, yi, v1r, v1i);
+        bmv(l, aar, aai, v1r, v1i, v2r, v2i);
         for j in 0..ns {
-            sc.w2r[j] = f * (sc.w2r[j] - sc.v2r[j]);
-            sc.w2i[j] = f * (sc.w2i[j] - sc.v2i[j]);
-            w2 += sc.w2r[j] * sc.w2r[j] + sc.w2i[j] * sc.w2i[j];
+            w2r[j] = f * (w2r[j] - v2r[j]);
+            w2i[j] = f * (w2i[j] - v2i[j]);
+            w2 += w2r[j] * w2r[j] + w2i[j] * w2i[j];
         }
     }
-    sc.tr.copy_from_slice(yr);
-    sc.ti.copy_from_slice(yi);
+    tr.copy_from_slice(yr);
+    ti.copy_from_slice(yi);
     for order in 1..=TAYLOR {
         let f = sign / order as f64;
-        bmv(l, om.0, om.1, &sc.tr, &sc.ti, &mut sc.ur, &mut sc.ui);
+        bmv(l, om.0, om.1, tr, ti, ur, ui);
         for j in 0..ns {
-            sc.tr[j] = sc.ur[j] * f;
-            sc.ti[j] = sc.ui[j] * f;
-            yr[j] += sc.tr[j];
-            yi[j] += sc.ti[j];
+            tr[j] = ur[j] * f;
+            ti[j] = ui[j] * f;
+            yr[j] += tr[j];
+            yi[j] += ti[j];
         }
     }
     if a2.is_some() {
         for j in 0..ns {
-            yr[j] += sc.w2r[j];
-            yi[j] += sc.w2i[j];
+            yr[j] += w2r[j];
+            yi[j] += w2i[j];
         }
     }
-    let on = om.0.iter().zip(om.1).map(|(a, b)| a * a + b * b).sum::<f64>().sqrt();
+    let on = om.0[..l.npp].iter().zip(&om.1[..l.npp]).map(|(a, b)| a * a + b * b).sum::<f64>().sqrt();
     (w2 / y2).sqrt() + on.powi(4) / 24.0 * on.exp()
 }
 
-/// E(s) = e^{−iλs} on the padded places (1 on the padding), its inverse, and H_k(s) = e^{−iν_k s}, into `wk`.
+/// out = a − b over the pair arrays.
+#[inline]
+fn difference(a: &[f64], b: &[f64], out: &mut [f64]) {
+    for ((o, x), y) in out.iter_mut().zip(a).zip(b) {
+        *o = x - y;
+    }
+}
+
+/// Node i's pair arrays in a pair store (2·npp a node, `LANES` places after the last): its real and imaginary parts,
+/// each with the `LANES` places after it.
+#[inline]
+fn pairs_at(v: &[f64], i: usize, npp: usize) -> (&[f64], &[f64]) {
+    let o = i * 2 * npp;
+    (&v[o..o + npp + LANES], &v[o + npp..o + 2 * npp + LANES])
+}
+
+/// z = E∘y and x = V z from `wk`'s E and y into its z and x; ‖x‖².
+#[inline]
+fn state_at(l: &Lay, v_r: &[f64], v_i: &[f64], wk: &mut Work) -> f64 {
+    let ns = l.ns;
+    let (er, ei, yr, yi) = (&wk.er[..ns], &wk.ei[..ns], &wk.yr[..ns], &wk.yi[..ns]);
+    let (zr, zi) = (&mut wk.zr[..ns], &mut wk.zi[..ns]);
+    for j in 0..ns {
+        zr[j] = er[j] * yr[j] - ei[j] * yi[j];
+        zi[j] = er[j] * yi[j] + ei[j] * yr[j];
+    }
+    bmv(l, v_r, v_i, zr, zi, &mut wk.xr, &mut wk.xi);
+    wk.xr[..ns].iter().zip(&wk.xi[..ns]).map(|(a, b)| a * a + b * b).sum()
+}
+
+/// E(s) = e^{−iλs} in the layout's order, its inverse, and H_k(s) = e^{−iν_k s}, into `wk`.
 fn phases_at(l: &Lay, lam: &[C64], inp: &StepIn, s: f64, wk: &mut Work) {
     let ns = l.ns;
     for (j, &p) in l.perm.iter().enumerate() {
-        if p == usize::MAX {
-            (wk.pre[j], wk.pim[j]) = (0.0, 0.0);
-        } else {
-            (wk.pre[j], wk.pim[j]) = (lam[p].im * s, -lam[p].re * s);
-        }
+        (wk.pre[j], wk.pim[j]) = (lam[p].im * s, -lam[p].re * s);
     }
     for (k, g) in inp.gk.iter().enumerate() {
         (wk.pre[ns + k], wk.pim[ns + k]) = (0.0, -g.1 * s);
     }
     cexp_batch(&wk.pre, &wk.pim, &mut wk.ore, &mut wk.oim);
-    wk.er.copy_from_slice(&wk.ore[..ns]);
-    wk.ei.copy_from_slice(&wk.oim[..ns]);
+    wk.er[..ns].copy_from_slice(&wk.ore[..ns]);
+    wk.ei[..ns].copy_from_slice(&wk.oim[..ns]);
     wk.hr.copy_from_slice(&wk.ore[ns..]);
     wk.hi.copy_from_slice(&wk.oim[ns..]);
-    inverse(wk);
+    inverse(ns, wk);
 }
 
-/// E⁻¹ = Ē/|E|² on the padded places.
-fn inverse(wk: &mut Work) {
-    for j in 0..wk.er.len() {
+/// E⁻¹ = Ē/|E|².
+fn inverse(ns: usize, wk: &mut Work) {
+    for j in 0..ns {
         let m2 = 1.0 / (wk.er[j] * wk.er[j] + wk.ei[j] * wk.ei[j]);
         wk.ir[j] = wk.er[j] * m2;
         wk.ii[j] = -wk.ei[j] * m2;
@@ -683,7 +876,7 @@ pub(crate) struct Kernel {
     /// V in the layout, real and imaginary parts apart.
     v_r: Vec<f64>,
     v_i: Vec<f64>,
-    /// Ĝ_k ⊘ iω (the regular entries) and Ĝ_k (for A), [slot][padded pair], real and imaginary parts apart.
+    /// Ĝ_k ⊘ iω (the regular entries) and Ĝ_k (for A), [slot][pair place], real and imaginary parts apart.
     gp_re: Vec<f64>,
     gp_im: Vec<f64>,
     ga_re: Vec<f64>,
@@ -703,15 +896,16 @@ pub(crate) struct Kernel {
     weights: Vec<f64>,
     /// Per stored node (0 the start) its Gauss node's number, `usize::MAX` for the others.
     gauss_of: Vec<usize>,
-    /// The rule's nodes and weights on [−1, 1], and its Legendre table L[i·m + l] = w_i·(2l + 1)/2·P_l(t_i).
+    /// The rule's nodes and weights on [−1, 1]; per rule size m its Legendre table L[l·m + i] = w_i·(2l + 1)/2·P_l(t_i)
+    /// (`legendre_table`: made at a size's first partial sums on this thread, a function of m alone).
     g_t: Vec<f64>,
     g_w: Vec<f64>,
-    leg: Vec<f64>,
+    leg: Vec<Vec<f64>>,
     ph_re: Vec<f64>,
     ph_im: Vec<f64>,
     out_re: Vec<f64>,
     out_im: Vec<f64>,
-    /// The pairs on the nodes (1) or not (0), per padded pair: the kept ones in the walk from x0; after a jump every
+    /// The pairs on the nodes (1) or not (0), per pair place: the kept ones in the walk from x0; after a jump every
     /// pair but the Filon ones (`restart`).
     keep: Vec<f64>,
     /// e^{(max Im λ − min Im λ)τ}
@@ -719,7 +913,7 @@ pub(crate) struct Kernel {
     /// The piece the node store's states belong to: its start, ‖x(s_from)‖².
     s_from: f64,
     norm0: f64,
-    // The node store (module documentation): per node its time, ln N/N(s_from), y (padded, real then imaginary
+    // The node store (module documentation): per node its time, ln N/N(s_from), y (real then imaginary
     // parts), M, the small entries' last phase factors, the gap's Ω₁ (the gap ending at the node), A, E; per Gauss
     // node ρ̂ (real then imaginary parts) and the slots' factors; per Filon pair and Gauss node the envelope.
     node_s: Vec<f64>,
@@ -733,7 +927,7 @@ pub(crate) struct Kernel {
     g_rho: Vec<f64>,
     g_hk: Vec<C64>,
     env: Vec<C64>,
-    /// Per Filon pair its row's and column's padded places.
+    /// Per Filon pair its row's and column's places.
     filon_loc: Vec<(usize, usize)>,
     small_prev: Vec<C64>,
     sums: Vec<C64>,
@@ -823,7 +1017,7 @@ impl Kernel {
         }
     }
 
-    /// The walk's layout of the decomposed blocks (`Lay`): the pairs' padded places, V in it.
+    /// The walk's layout of the decomposed blocks (`Lay`): the pairs' places, V in it.
     fn layout(&mut self, inp: &StepIn) {
         let n = inp.n;
         self.lay.set(inp.blocks, n);
@@ -831,8 +1025,8 @@ impl Kernel {
             let p = self.lay.pair(self.block_of[a], a, b);
             self.lay.pidx.push(p);
         }
-        fit(&mut self.v_r, self.lay.npp);
-        fit(&mut self.v_i, self.lay.npp);
+        fit(&mut self.v_r, self.lay.npp + LANES);
+        fit(&mut self.v_i, self.lay.npp + LANES);
         for (e, &(a, b)) in self.pairs.iter().enumerate() {
             let q = self.lay.pidx[e];
             (self.v_r[q], self.v_i[q]) = (self.v[a * n + b].re, self.v[a * n + b].im);
@@ -1019,13 +1213,6 @@ impl Kernel {
             self.g_w.clear();
             self.g_w.extend_from_slice(&rule.weights);
         }
-        self.leg.clear();
-        for i in 0..m {
-            legendre(self.g_t[i], m, &mut self.pl);
-            for l in 0..m {
-                self.leg.push(self.g_w[i] * (0.5 * (2 * l + 1) as f64) * self.pl[l]);
-            }
-        }
         self.times.clear();
         self.weights.clear();
         for (t, wt) in self.g_t.iter().zip(&self.g_w) {
@@ -1051,19 +1238,14 @@ impl Kernel {
         }
         let (lo, hi) = self.lam.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), c| (l.min(c.im), h.max(c.im)));
         self.spread = ((hi - lo) * tau).exp();
-        // 5. the phases at every node: E_p = e^{−iλ_p s} (1 on the padding), H_k = e^{−iν_k s}
+        // 5. the phases at every node: E_p = e^{−iλ_p s} in the layout's order, H_k = e^{−iν_k s}
         let rows = ns + kc;
         self.ph_re.clear();
         self.ph_im.clear();
         for &s in &self.times {
             for &p in &self.lay.perm {
-                if p == usize::MAX {
-                    self.ph_re.push(0.0);
-                    self.ph_im.push(0.0);
-                } else {
-                    self.ph_re.push(self.lam[p].im * s);
-                    self.ph_im.push(-self.lam[p].re * s);
-                }
+                self.ph_re.push(self.lam[p].im * s);
+                self.ph_im.push(-self.lam[p].re * s);
             }
             for g in &inp.gk {
                 self.ph_re.push(0.0);
@@ -1087,109 +1269,94 @@ impl Kernel {
         self.wk.fit(ns, npp, kc);
         self.ad.fit(ns);
         let (l, wk, ad) = (&self.lay, &mut self.wk, &mut self.ad);
-        for j in 0..ns {
-            let p = l.perm[j];
-            if p != usize::MAX {
-                (wk.yr[j], wk.yi[j]) = (self.y[p].re, self.y[p].im);
-            }
+        for (j, &p) in l.perm.iter().enumerate() {
+            (wk.yr[j], wk.yi[j]) = (self.y[p].re, self.y[p].im);
         }
         self.small_prev.clear();
         self.small_prev.resize(self.small.len(), C64::ONE);
-        // M and A at s = 0 (E = 1, H = 1)
-        if self.has_coupling {
-            wk.rot_r.fill(1.0);
-            wk.hr.fill(1.0);
-            pma(npp, &wk.hr, &wk.hi, (&self.gp_re, &self.gp_im), Some((&self.ga_re, &self.ga_im)), (&wk.rot_r, &wk.rot_i), (&mut wk.mp_r, &mut wk.mp_i), (&mut wk.ap_r, &mut wk.ap_i));
-            for sm in &self.small {
-                wk.ap_r[sm.pi] += sm.g.re;
-                wk.ap_i[sm.pi] += sm.g.im;
-            }
-        }
         let norm0: f64 = inp.x0.iter().map(|c| c.norm_sqr()).sum();
         self.norm0 = norm0;
         self.s_from = 0.0;
-        for v in [&mut self.node_s, &mut self.node_ln, &mut self.node_y, &mut self.node_m, &mut self.gap_om, &mut self.gap_a, &mut self.node_e, &mut self.g_rho] {
+        // the store, every node's place made once: node i's M, the gap (s_{i−1}, s_i]'s Ω₁, A at node i, y, E; the pair
+        // stores with `LANES` places after the last node's, so that every node's pairs read as `Work`'s (`pairs_at`)
+        let (w2, nodes) = (2 * npp, nt + 1);
+        for v in [&mut self.node_m, &mut self.gap_om, &mut self.gap_a] {
+            size(v, nodes * w2 + LANES);
+            v[nodes * w2..].fill(0.0);
+        }
+        size(&mut self.node_y, nodes * 2 * ns);
+        size(&mut self.node_e, nodes * 2 * ns);
+        size(&mut self.g_rho, m * w2);
+        for v in [&mut self.node_s, &mut self.node_ln] {
             v.clear();
         }
         self.node_small.clear();
         self.g_hk.clear();
         self.env.clear();
         self.env.resize(self.filon.len() * m, C64::ZERO);
-        // node 0
+        // node 0: M and A at s = 0 (E = 1, H = 1)
+        if self.has_coupling {
+            wk.rot_r.fill(1.0);
+            wk.hr.fill(1.0);
+            let (m0, a0) = (self.node_m[..w2].split_at_mut(npp), self.gap_a[..w2].split_at_mut(npp));
+            pma(npp, &wk.hr, &wk.hi, (&self.gp_re, &self.gp_im), Some((&self.ga_re, &self.ga_im)), (&wk.rot_r, &wk.rot_i), m0, a0, None);
+            for sm in &self.small {
+                self.gap_a[sm.pi] += sm.g.re;
+                self.gap_a[npp + sm.pi] += sm.g.im;
+            }
+        }
         self.node_s.push(0.0);
         self.node_ln.push(0.0);
-        self.node_y.extend_from_slice(&wk.yr);
-        self.node_y.extend_from_slice(&wk.yi);
-        self.node_m.extend_from_slice(&wk.mp_r);
-        self.node_m.extend_from_slice(&wk.mp_i);
+        self.node_y[..ns].copy_from_slice(&wk.yr[..ns]);
+        self.node_y[ns..2 * ns].copy_from_slice(&wk.yi[..ns]);
         self.node_small.extend_from_slice(&self.small_prev);
-        self.gap_om.extend(std::iter::repeat_n(0.0, 2 * npp));
-        self.gap_a.extend_from_slice(&wk.ap_r);
-        self.gap_a.extend_from_slice(&wk.ap_i);
-        self.node_e.extend(std::iter::repeat_n(1.0, ns));
-        self.node_e.extend(std::iter::repeat_n(0.0, ns));
+        self.node_e[..ns].fill(1.0);
+        self.node_e[ns..2 * ns].fill(0.0);
         let mut s_prev = 0.0;
         let mut gauss_i = 0usize;
         for ti in 0..nt {
             let s = self.times[ti];
             let dt = s - s_prev;
             let base = ti * rows;
-            wk.er.copy_from_slice(&self.out_re[base..base + ns]);
-            wk.ei.copy_from_slice(&self.out_im[base..base + ns]);
+            let i = ti + 1;
+            wk.er[..ns].copy_from_slice(&self.out_re[base..base + ns]);
+            wk.ei[..ns].copy_from_slice(&self.out_im[base..base + ns]);
             wk.hr.copy_from_slice(&self.out_re[base + ns..base + rows]);
             wk.hi.copy_from_slice(&self.out_im[base + ns..base + rows]);
-            inverse(wk);
+            inverse(ns, wk);
             if self.has_coupling {
-                // M = Einv_r·[Σ_k H_k·(Ĝ_k ⊘ iω)]·E_c and A = Einv_r·[Σ_k H_k·Ĝ_k]·E_c; Ω₁ = M − M_prev
+                // M = Einv_r·[Σ_k H_k·(Ĝ_k ⊘ iω)]·E_c and A = Einv_r·[Σ_k H_k·Ĝ_k]·E_c at node i, written in its place;
+                // Ω₁ = M − M_{i−1} into the gap's
                 outer::<false>(l, &wk.ir, &wk.ii, &wk.er, &wk.ei, &mut wk.rot_r, &mut wk.rot_i);
-                pma(npp, &wk.hr, &wk.hi, (&self.gp_re, &self.gp_im), Some((&self.ga_re, &self.ga_im)), (&wk.rot_r, &wk.rot_i), (&mut wk.mc_r, &mut wk.mc_i), (&mut wk.ac_r, &mut wk.ac_i));
-                for q in 0..npp {
-                    wk.om_r[q] = wk.mc_r[q] - wk.mp_r[q];
-                    wk.om_i[q] = wk.mc_i[q] - wk.mp_i[q];
-                }
-                std::mem::swap(&mut wk.mc_r, &mut wk.mp_r);
-                std::mem::swap(&mut wk.mc_i, &mut wk.mp_i);
+                let (m_before, m_here) = self.node_m.split_at_mut(i * w2);
+                let (mp, mc) = (m_before[(i - 1) * w2..].split_at(npp), m_here[..w2].split_at_mut(npp));
+                let ac = self.gap_a[i * w2..(i + 1) * w2].split_at_mut(npp);
+                let om = self.gap_om[i * w2..(i + 1) * w2].split_at_mut(npp);
+                pma(npp, &wk.hr, &wk.hi, (&self.gp_re, &self.gp_im), Some((&self.ga_re, &self.ga_im)), (&wk.rot_r, &wk.rot_i), mc, (&mut *ac.0, &mut *ac.1), Some((mp, (&mut *om.0, &mut *om.1))));
                 for (si, sm) in self.small.iter().enumerate() {
                     let now = C64::new(wk.ir[sm.la], wk.ii[sm.la]) * C64::new(wk.er[sm.lb], wk.ei[sm.lb]) * C64::new(wk.hr[sm.ki], wk.hi[sm.ki]);
                     let add = sm.g * self.small_prev[si] * small_series(sm.omega, dt);
-                    wk.om_r[sm.pi] += add.re;
-                    wk.om_i[sm.pi] += add.im;
+                    om.0[sm.pi] += add.re;
+                    om.1[sm.pi] += add.im;
                     self.small_prev[si] = now;
                     let a = sm.g * now;
-                    wk.ac_r[sm.pi] += a.re;
-                    wk.ac_i[sm.pi] += a.im;
+                    ac.0[sm.pi] += a.re;
+                    ac.1[sm.pi] += a.im;
                 }
-                let rest = advance(l, &mut wk.yr, &mut wk.yi, (&wk.om_r, &wk.om_i), 1.0, Some((&wk.ap_r, &wk.ap_i, &wk.ac_r, &wk.ac_i, dt)), ad);
+                let (ap, ac, om) = (pairs_at(&self.gap_a, i - 1, npp), pairs_at(&self.gap_a, i, npp), pairs_at(&self.gap_om, i, npp));
+                let rest = advance(l, &mut wk.yr, &mut wk.yi, om, 1.0, Some((ap.0, ap.1, ac.0, ac.1, dt)), ad);
                 self.walk_err += self.spread * rest;
-                // A at this node, the next gap's start
-                std::mem::swap(&mut wk.ac_r, &mut wk.ap_r);
-                std::mem::swap(&mut wk.ac_i, &mut wk.ap_i);
             }
             s_prev = s;
             // z = E∘y, x = V z, ‖x‖²
-            for j in 0..ns {
-                wk.zr[j] = wk.er[j] * wk.yr[j] - wk.ei[j] * wk.yi[j];
-                wk.zi[j] = wk.er[j] * wk.yi[j] + wk.ei[j] * wk.yr[j];
-            }
-            bmv(l, &self.v_r, &self.v_i, &wk.zr, &wk.zi, &mut wk.xr, &mut wk.xi);
-            let nrm: f64 = wk.xr.iter().zip(&wk.xi).map(|(a, b)| a * a + b * b).sum();
+            let nrm = state_at(l, &self.v_r, &self.v_i, wk);
             self.node_s.push(s);
             self.node_ln.push((nrm / norm0).ln());
-            self.node_y.extend_from_slice(&wk.yr);
-            self.node_y.extend_from_slice(&wk.yi);
-            self.node_m.extend_from_slice(&wk.mp_r);
-            self.node_m.extend_from_slice(&wk.mp_i);
+            self.node_y[i * 2 * ns..i * 2 * ns + ns].copy_from_slice(&wk.yr[..ns]);
+            self.node_y[i * 2 * ns + ns..(i + 1) * 2 * ns].copy_from_slice(&wk.yi[..ns]);
             self.node_small.extend_from_slice(&self.small_prev);
-            if self.has_coupling {
-                self.gap_om.extend_from_slice(&wk.om_r);
-                self.gap_om.extend_from_slice(&wk.om_i);
-            } else {
-                self.gap_om.extend(std::iter::repeat_n(0.0, 2 * npp));
-            }
-            self.gap_a.extend_from_slice(&wk.ap_r);
-            self.gap_a.extend_from_slice(&wk.ap_i);
-            self.node_e.extend_from_slice(&wk.er);
-            self.node_e.extend_from_slice(&wk.ei);
+            self.node_e[i * 2 * ns..i * 2 * ns + ns].copy_from_slice(&wk.er[..ns]);
+            self.node_e[i * 2 * ns + ns..(i + 1) * 2 * ns].copy_from_slice(&wk.ei[..ns]);
             if self.weights[ti] > 0.0 {
                 // ρ̂ = z z†/‖x‖² on the pairs on the nodes, the slots' factors H_k P_k, the Filon pairs' envelopes
                 gauss_node(l, wk, &self.keep, nrm, &self.filon_loc, m, gauss_i, &mut self.g_rho, &mut self.env);
@@ -1205,25 +1372,18 @@ impl Kernel {
 }
 
 /// A Gauss node's state-dependent part, at the node's z = E∘y (in `wk.zr`, `wk.zi`) and y: ρ̂ = mask·z z†/‖x‖² into
-/// the store at node `gi` (appended when the store is that short, else overwritten), the Filon pairs' envelopes
-/// e^{(Im λ_a + Im λ_b)s}y_a ȳ_b/‖x‖² = y_a ȳ_b|E_a||E_b|/‖x‖².
+/// the store's place of Gauss node `gi`, the Filon pairs' envelopes e^{(Im λ_a + Im λ_b)s}y_a ȳ_b/‖x‖² =
+/// y_a ȳ_b|E_a||E_b|/‖x‖².
 #[allow(clippy::too_many_arguments)]
-fn gauss_node(l: &Lay, wk: &mut Work, mask: &[f64], nrm: f64, filon_loc: &[(usize, usize)], m: usize, gi: usize, g_rho: &mut Vec<f64>, env: &mut [C64]) {
+fn gauss_node(l: &Lay, wk: &mut Work, mask: &[f64], nrm: f64, filon_loc: &[(usize, usize)], m: usize, gi: usize, g_rho: &mut [f64], env: &mut [C64]) {
     let npp = l.npp;
     let f = 1.0 / nrm;
     outer::<true>(l, &wk.zr, &wk.zi, &wk.zr, &wk.zi, &mut wk.rho_r, &mut wk.rho_i);
-    for q in 0..npp {
-        let k = mask[q] * f;
-        wk.rho_r[q] *= k;
-        wk.rho_i[q] *= k;
-    }
-    let at = gi * 2 * npp;
-    if g_rho.len() == at {
-        g_rho.extend_from_slice(&wk.rho_r);
-        g_rho.extend_from_slice(&wk.rho_i);
-    } else {
-        g_rho[at..at + npp].copy_from_slice(&wk.rho_r);
-        g_rho[at + npp..at + 2 * npp].copy_from_slice(&wk.rho_i);
+    let (rho_r, rho_i) = g_rho[gi * 2 * npp..(gi + 1) * 2 * npp].split_at_mut(npp);
+    for ((((r, i), z_r), z_i), m) in rho_r.iter_mut().zip(rho_i.iter_mut()).zip(&wk.rho_r[..npp]).zip(&wk.rho_i[..npp]).zip(&mask[..npp]) {
+        let k = m * f;
+        *r = z_r * k;
+        *i = z_i * k;
     }
     for (fi, &(la, lb)) in filon_loc.iter().enumerate() {
         let ea = (wk.er[la] * wk.er[la] + wk.ei[la] * wk.ei[la]).sqrt();
@@ -1251,24 +1411,20 @@ pub(crate) fn take_kernel_failure() -> Option<String> {
 
 impl Kernel {
     /// ln N(s) = ln(‖x(s)‖²/‖x(s_from)‖²) for s at or after the stored node `i`: the same Magnus step from node i to
-    /// s -- the phases at s (the padded states and the slots), M(s) − M(s_i) exactly, the small entries' series, three
+    /// s -- the phases at s (the states and the slots), M(s) − M(s_i) exactly, the small entries' series, three
     /// Taylor terms (`advance`, no Ω₂), x = V·E∘y -- the cost of one node. x(s) into `out` when given.
     pub fn ln_norm_at(&mut self, inp: &StepIn, i: usize, s: f64, out: Option<&mut Vec<C64>>) -> f64 {
         let (ns, npp) = (self.lay.ns, self.lay.npp);
         phases_at(&self.lay, &self.lam, inp, s, &mut self.wk);
         let (l, wk) = (&self.lay, &mut self.wk);
-        wk.yr.copy_from_slice(&self.node_y[i * 2 * ns..i * 2 * ns + ns]);
-        wk.yi.copy_from_slice(&self.node_y[i * 2 * ns + ns..(i + 1) * 2 * ns]);
+        wk.yr[..ns].copy_from_slice(&self.node_y[i * 2 * ns..i * 2 * ns + ns]);
+        wk.yi[..ns].copy_from_slice(&self.node_y[i * 2 * ns + ns..(i + 1) * 2 * ns]);
         let dt = s - self.node_s[i];
         // at a stored node (dt = 0) the gap's Ω is zero: no Magnus part
         if self.has_coupling && dt != 0.0 {
             let mprev = &self.node_m[i * 2 * npp..(i + 1) * 2 * npp];
             outer::<false>(l, &wk.ir, &wk.ii, &wk.er, &wk.ei, &mut wk.rot_r, &mut wk.rot_i);
-            pma(npp, &wk.hr, &wk.hi, (&self.gp_re, &self.gp_im), None, (&wk.rot_r, &wk.rot_i), (&mut wk.mc_r, &mut wk.mc_i), (&mut wk.ac_r, &mut wk.ac_i));
-            for q in 0..npp {
-                wk.om_r[q] = wk.mc_r[q] - mprev[q];
-                wk.om_i[q] = wk.mc_i[q] - mprev[npp + q];
-            }
+            pma(npp, &wk.hr, &wk.hi, (&self.gp_re, &self.gp_im), None, (&wk.rot_r, &wk.rot_i), (&mut wk.mc_r, &mut wk.mc_i), (&mut [], &mut []), Some((mprev.split_at(npp), (&mut wk.om_r, &mut wk.om_i))));
             let nsm = self.small.len();
             for (si, sm) in self.small.iter().enumerate() {
                 let add = sm.g * self.node_small[i * nsm + si] * small_series(sm.omega, dt);
@@ -1277,19 +1433,12 @@ impl Kernel {
             }
             advance(l, &mut wk.yr, &mut wk.yi, (&wk.om_r, &wk.om_i), 1.0, None, &mut self.ad);
         }
-        for j in 0..ns {
-            wk.zr[j] = wk.er[j] * wk.yr[j] - wk.ei[j] * wk.yi[j];
-            wk.zi[j] = wk.er[j] * wk.yi[j] + wk.ei[j] * wk.yr[j];
-        }
-        bmv(l, &self.v_r, &self.v_i, &wk.zr, &wk.zi, &mut wk.xr, &mut wk.xi);
-        let nrm: f64 = wk.xr.iter().zip(&wk.xi).map(|(a, b)| a * a + b * b).sum();
+        let nrm = state_at(l, &self.v_r, &self.v_i, wk);
         if let Some(o) = out {
             o.clear();
             o.resize(inp.n, C64::ZERO);
             for (j, &p) in l.perm.iter().enumerate() {
-                if p != usize::MAX {
-                    o[p] = C64::new(wk.xr[j], wk.xi[j]);
-                }
+                o[p] = C64::new(wk.xr[j], wk.xi[j]);
             }
         }
         (nrm / self.norm0).ln()
@@ -1387,16 +1536,12 @@ impl Kernel {
             wk.zi[j] = wk.er[j] * wk.ya_i[j] + wk.ei[j] * wk.ya_r[j];
         }
         bmv(l, &self.v_r, &self.v_i, &wk.zr, &wk.zi, &mut wk.xr, &mut wk.xi);
-        self.norm0 = wk.xr.iter().zip(&wk.xi).map(|(a, b)| a * a + b * b).sum();
+        self.norm0 = wk.xr[..ns].iter().zip(&wk.xi[..ns]).map(|(a, b)| a * a + b * b).sum();
         // the partial gap [s_k, s_a]: Ω₁ = M(s_a) − M(s_k) (with the small entries' series), A(s_a)
         if self.has_coupling {
             let mk = &self.node_m[k * 2 * npp..(k + 1) * 2 * npp];
             outer::<false>(l, &wk.ir, &wk.ii, &wk.er, &wk.ei, &mut wk.rot_r, &mut wk.rot_i);
-            pma(npp, &wk.hr, &wk.hi, (&self.gp_re, &self.gp_im), Some((&self.ga_re, &self.ga_im)), (&wk.rot_r, &wk.rot_i), (&mut wk.mc_r, &mut wk.mc_i), (&mut wk.ap_r, &mut wk.ap_i));
-            for q in 0..npp {
-                wk.ks_r[q] = wk.mc_r[q] - mk[q];
-                wk.ks_i[q] = wk.mc_i[q] - mk[npp + q];
-            }
+            pma(npp, &wk.hr, &wk.hi, (&self.gp_re, &self.gp_im), Some((&self.ga_re, &self.ga_im)), (&wk.rot_r, &wk.rot_i), (&mut wk.mc_r, &mut wk.mc_i), (&mut wk.ap_r, &mut wk.ap_i), Some((mk.split_at(npp), (&mut wk.ks_r, &mut wk.ks_i))));
             let dt = sa - self.node_s[k];
             let nsm = self.small.len();
             for (si, sm) in self.small.iter().enumerate() {
@@ -1417,8 +1562,8 @@ impl Kernel {
             self.keep[l.pair(self.block_of[a], a, b)] = 0.0;
         }
         let mut rest = 0.0;
-        let gom = |i: usize| (&self.gap_om[i * 2 * npp..i * 2 * npp + npp], &self.gap_om[i * 2 * npp + npp..(i + 1) * 2 * npp]);
-        let gaa = |i: usize| (&self.gap_a[i * 2 * npp..i * 2 * npp + npp], &self.gap_a[i * 2 * npp + npp..(i + 1) * 2 * npp]);
+        let gom = |i: usize| pairs_at(&self.gap_om, i, npp);
+        let gaa = |i: usize| pairs_at(&self.gap_a, i, npp);
         let store = StoreAt { l, keep: &self.keep, filon_loc: &self.filon_loc, m, ns, node_e: &self.node_e, v_r: &self.v_r, v_i: &self.v_i, gauss_of: &self.gauss_of, norm0: self.norm0 };
         // forward from s_a
         wk.yr.copy_from_slice(&wk.ya_r);
@@ -1426,10 +1571,8 @@ impl Kernel {
         if k + 1 < nodes {
             if self.has_coupling {
                 let (g_r, g_i) = gom(k + 1);
-                for q in 0..npp {
-                    wk.om_r[q] = g_r[q] - wk.ks_r[q];
-                    wk.om_i[q] = g_i[q] - wk.ks_i[q];
-                }
+                difference(&g_r[..npp], &wk.ks_r[..npp], &mut wk.om_r[..npp]);
+                difference(&g_i[..npp], &wk.ks_i[..npp], &mut wk.om_i[..npp]);
                 let (b_r, b_i) = gaa(k + 1);
                 rest += advance(l, &mut wk.yr, &mut wk.yi, (&wk.om_r, &wk.om_i), 1.0, Some((&wk.ap_r, &wk.ap_i, b_r, b_i, self.node_s[k + 1] - sa)), &mut self.ad);
             }
@@ -1477,18 +1620,13 @@ struct StoreAt<'a> {
 }
 
 impl StoreAt<'_> {
-    fn at(&self, i: usize, wk: &mut Work, node_y: &mut [f64], node_ln: &mut [f64], g_rho: &mut Vec<f64>, env: &mut [C64]) {
+    fn at(&self, i: usize, wk: &mut Work, node_y: &mut [f64], node_ln: &mut [f64], g_rho: &mut [f64], env: &mut [C64]) {
         let ns = self.ns;
-        wk.er.copy_from_slice(&self.node_e[i * 2 * ns..i * 2 * ns + ns]);
-        wk.ei.copy_from_slice(&self.node_e[i * 2 * ns + ns..(i + 1) * 2 * ns]);
-        for j in 0..ns {
-            wk.zr[j] = wk.er[j] * wk.yr[j] - wk.ei[j] * wk.yi[j];
-            wk.zi[j] = wk.er[j] * wk.yi[j] + wk.ei[j] * wk.yr[j];
-        }
-        bmv(self.l, self.v_r, self.v_i, &wk.zr, &wk.zi, &mut wk.xr, &mut wk.xi);
-        let nrm: f64 = wk.xr.iter().zip(&wk.xi).map(|(a, b)| a * a + b * b).sum();
-        node_y[i * 2 * ns..i * 2 * ns + ns].copy_from_slice(&wk.yr);
-        node_y[i * 2 * ns + ns..(i + 1) * 2 * ns].copy_from_slice(&wk.yi);
+        wk.er[..ns].copy_from_slice(&self.node_e[i * 2 * ns..i * 2 * ns + ns]);
+        wk.ei[..ns].copy_from_slice(&self.node_e[i * 2 * ns + ns..(i + 1) * 2 * ns]);
+        let nrm = state_at(self.l, self.v_r, self.v_i, wk);
+        node_y[i * 2 * ns..i * 2 * ns + ns].copy_from_slice(&wk.yr[..ns]);
+        node_y[i * 2 * ns + ns..(i + 1) * 2 * ns].copy_from_slice(&wk.yi[..ns]);
         node_ln[i] = (nrm / self.norm0).ln();
         let gi = self.gauss_of[i];
         if gi != usize::MAX {
@@ -1516,14 +1654,18 @@ impl Kernel {
         for l in 0..m {
             self.il_e[l] -= self.il_a[l];
         }
-        self.wpart.clear();
-        for i in 0..m {
-            let row = &self.leg[i * m..(i + 1) * m];
-            let mut w = 0.0;
-            for l in 0..m {
-                w += row[l] * self.il_e[l];
+        self.legendre_table(m);
+        let lt = &self.leg[m];
+        // W_i = (τ/2)·Σ_l L[l][i]·I_l, the sum over l in its order for every i at once
+        fit(&mut self.wpart, m);
+        for l in 0..m {
+            let (row, il) = (&lt[l * m..(l + 1) * m], self.il_e[l]);
+            for (w, r) in self.wpart.iter_mut().zip(row) {
+                *w += r * il;
             }
-            self.wpart.push(0.5 * tau * w);
+        }
+        for w in self.wpart.iter_mut() {
+            *w *= 0.5 * tau;
         }
         fit(&mut self.sp_r, slots * npp);
         fit(&mut self.sp_i, slots * npp);
@@ -1531,12 +1673,12 @@ impl Kernel {
             let (rr, ri) = (&self.g_rho[i * 2 * npp..i * 2 * npp + npp], &self.g_rho[i * 2 * npp + npp..(i + 1) * 2 * npp]);
             for si in 0..slots {
                 let c = self.g_hk[i * slots + si].scale(self.wpart[i]);
+                let (c_r, c_i) = (F4::splat(c.re), F4::splat(c.im));
                 let (acc_r, acc_i) = (&mut self.sp_r[si * npp..(si + 1) * npp], &mut self.sp_i[si * npp..(si + 1) * npp]);
-                for q in 0..npp {
-                    acc_r[q] = c.re.mul_add(rr[q], acc_r[q]);
-                    acc_r[q] = (-c.im).mul_add(ri[q], acc_r[q]);
-                    acc_i[q] = c.re.mul_add(ri[q], acc_i[q]);
-                    acc_i[q] = c.im.mul_add(rr[q], acc_i[q]);
+                for q in (0..npp).step_by(LANES) {
+                    let (r_r, r_i) = (F4::load(rr, q), F4::load(ri, q));
+                    c_i.fnma(r_i, c_r.fma(r_r, F4::load(acc_r, q))).store(acc_r, q);
+                    c_i.fma(r_r, c_r.fma(r_i, F4::load(acc_i, q))).store(acc_i, q);
                 }
             }
         }
@@ -1563,13 +1705,13 @@ impl Kernel {
                     }
                 } else {
                     filon_moments(-delta * tau * 0.5, ua, ue, m, inp.tol, &mut self.q, &mut self.pl);
-                    for i in 0..m {
-                        let row = &self.leg[i * m..(i + 1) * m];
-                        let mut acc = C64::ZERO;
-                        for l in 0..m {
-                            acc += self.q[l].scale(row[l]);
+                    let lt = &self.leg[m];
+                    let pw = &mut self.pw[fi * m..(fi + 1) * m];
+                    for l in 0..m {
+                        let (row, ql) = (&lt[l * m..(l + 1) * m], self.q[l]);
+                        for (p, r) in pw.iter_mut().zip(row) {
+                            *p += ql.scale(*r);
                         }
-                        self.pw[fi * m + i] = acc;
                     }
                 }
                 let shift = C64::cis(-delta * tau * 0.5).scale(0.5 * tau);
@@ -1583,6 +1725,25 @@ impl Kernel {
             }
         }
         self.kick_from_sums(inp, slots);
+    }
+
+    /// The Legendre table of the m-point rule (`leg`), made once per size on this thread.
+    fn legendre_table(&mut self, m: usize) {
+        if self.leg.len() <= m {
+            self.leg.resize(m + 1, Vec::new());
+        }
+        if !self.leg[m].is_empty() {
+            return;
+        }
+        let rule = crate::quadrature::rule(m);
+        let mut lt = vec![0.0; m * m];
+        for i in 0..m {
+            legendre(rule.nodes[i], m, &mut self.pl);
+            for l in 0..m {
+                lt[l * m + i] = rule.weights[i] * (0.5 * (2 * l + 1) as f64) * self.pl[l];
+            }
+        }
+        self.leg[m] = lt;
     }
 
     /// The kick on the sums as they stand: S_lab = V Ŝ V† per slot (S_lab[q][p] = Σ x_q x_p*), −Σ Re Σ_pq
