@@ -89,7 +89,8 @@ function probeAtZeroField():Scene{
 
 /** Scene 3, a 1D PGC in a field: the probe σ+ along the field B (+z, PGC1D.fieldG), and a PGC beam of the probe's
  * power and waist σ− along −z (circular of the probe's handedness about its own k). The tweezer, linear along z, is
- * π to B.
+ * π to B. The repump comes along +y, across both the tweezer (x) and the cooling pair (z), linear along z (π to B:
+ * ψ = 90° in its frame, as scene 2's probe).
  * Why this frequency: the σ+σ− pair's sum is linear light whose axis turns about B along z. In a frame turning
  * about B at the F=2 Larmor frequency ω_L = g_F μ_B B/ħ (0.70 MHz/G per Δm = 1, 2.10 MHz at 3 G) the ground Zeeman
  * term vanishes, and the σ± light read there shifts by ∓ω_L. With ω_probe − ω_PGC = 2ω_L both beams land on one
@@ -103,6 +104,7 @@ function probeAtZeroField():Scene{
 function pgc1dInField():Scene{
   const {scene,probe}=lab(PGC1D.fieldG);
   setPolarizationPreset(probe,scene.fields,'sigma-plus');
+  Object.assign(scene.lasers.find(laser=>laser.id==='repump')!,{direction:axis('+y'),polarizationAngleDeg:90});
   const raman=2*F2_LARMOR_MHZ_PER_G*PGC1D.fieldG;
   // The opposite direction's frame keeps the probe's x and reverses its y (direction.ts): χ = +45° there is σ− about B.
   const pgc:Laser={...structuredClone(probe),id:'pgc',name:'PGC 光',direction:oppositeDirection(probe.direction),ellipticityDeg:45,
