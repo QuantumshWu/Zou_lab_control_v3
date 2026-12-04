@@ -246,7 +246,7 @@ impl<'m> Context<'m> {
     /// The shown rows of x (spec 14 §9; 13 §1 `lift`): P's states their own |x_p|², the folded states Q (the fold
     /// plan's `q`, the lift's rows in their order) the lift's |(Lx)_q|², the reading step's middle node's, all normalized to Σ = 1.
     /// Precondition: the node made with `Making { lift: true }` (a reading step's lift node, made apart from the step's
-    /// own lean node at the same point); without a lift Q's rows are
+    /// own lean node at the same point, the lift alone: `lift_only`); without a lift Q's rows are
     /// zero. With them the bound the lift's tail ε (`Node::lift_tail`, per element) puts on every shown row: |δ(Lx)_q| ≤
     /// d = ε·Σ_p|x_p|, so the unnormalized Q row moves by δr_q ≤ (2|(Lx)_q| + d)·d, the total by δT = Σ_q δr_q, and a
     /// normalized row s_i by at most (δr_i + s_i·δT)/(T − δT) (P's rows δr = 0); one where δT ≥ T. Zero without the lift.
@@ -342,14 +342,14 @@ impl Step {
         let mut kernel_err = 0.0f64;
         // The step's node is the lean one (`Making::lean`), the same whether the step reads or not (FINAL §2.5: the
         // readings are bystanders); every other node of the process is the full one. A reading step makes the lift
-        // apart, at the same point (a full node with the lift, read for the shown rows alone).
+        // apart, at the same point: the lift alone (`Making::lift_only`, LIMIT_A §4.3), what the shown rows read.
         let mid = model.node(rh, kh, tm, Making { lean: true, ..Making::default() }).map_err(StepError::Failed)?;
         work += mid.work().0;
         tp = parts::mark(Part::Node, tp);
         let lifted = if stops.is_empty() {
             None
         } else {
-            let l = model.node(rh, kh, tm, Making { lift: true, ..Making::default() }).map_err(StepError::Failed)?;
+            let l = model.node(rh, kh, tm, Making { lift: true, lift_only: true, ..Making::default() }).map_err(StepError::Failed)?;
             work += l.work().0;
             tp = parts::mark(Part::Lift, tp);
             Some(l)

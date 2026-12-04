@@ -387,6 +387,9 @@ fn model_lift_leaves_the_node_unchanged() {
             let node = model.node(r, kappa, t, lifted).unwrap();
             same(&model.node(r, kappa, t, Making::default()).unwrap(), &node, "node");
             tails += (model.tables().is_some() && node.lift_tail > 0.0) as usize;
+            // The lift alone (`Making::lift_only`, a reading step's): its lift and tail the lifted node's, bit for bit.
+            let alone = model.node(r, kappa, t, Making { lift_only: true, ..lifted }).unwrap();
+            assert_eq!((&alone.lift, alone.lift_tail), (&node.lift, node.lift_tail), "{name} at {r:?}, {kappa:?}: the lift alone");
             let point = model.point_node(r, kappa, t, lifted).unwrap();
             same(&model.point_node(r, kappa, t, Making::default()).unwrap(), &point, "point fold");
             points += (point.lift_tail > 0.0) as usize;

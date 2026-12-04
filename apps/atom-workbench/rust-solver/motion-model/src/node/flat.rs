@@ -35,6 +35,10 @@ pub struct Making {
     /// The kinds' own least terms at the share reported (`Made::kind_terms`): the purchase's reading of
     /// `Tables::lean_j`.
     pub kind_terms: bool,
+    /// With `lift`: the lift alone (a reading step's, `Ctx::rows`; LIMIT_A §4.3 "提升只算值"): on the tables the lift,
+    /// its tail and interpolation bound -- the same numbers as the full lifted node's -- and nothing else (the
+    /// generator, the jumps, the deviation and the decay not made); off the tables the full lifted node.
+    pub lift_only: bool,
 }
 
 /// Which parts of the probes a node makes (【判定 第十二轮】): each part only where asked, the decay pass's sums cut

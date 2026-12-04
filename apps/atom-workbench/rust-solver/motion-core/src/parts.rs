@@ -141,7 +141,7 @@ impl Part {
         match self {
             Part::ReferenceFlow => "step: reference half flow",
             Part::Node => "step: node (lean, whole model.node)",
-            Part::Lift => "step: lifted node for the readings (full, whole model.node)",
+            Part::Lift => "step: lifted node for the readings (the lift alone, whole model.node)",
             Part::SetUp => "step: set-up (slots, prediction, frame, hazard)",
             Part::Decomposition => "kernel: decomposition",
             Part::ClosedPrepare => "kernel: closed form prepared",

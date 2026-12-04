@@ -353,7 +353,7 @@ fn sum_levels(fold: &FoldPlan, tables: &Tables, piece: usize, sc: &mut TableScra
     sc.sums.resize(fold.segments.len(), Vec::new());
     sc.whole.resize(fold.segments.len(), Vec::new());
     for (k, seg) in fold.segments.iter().enumerate() {
-        if seg.target == TableTarget::Lift && !making.lift {
+        if (seg.target == TableTarget::Lift && !making.lift) || (making.lift_only && seg.target != TableTarget::Lift) {
             continue;
         }
         let st = &tables.segments[k];
@@ -702,9 +702,8 @@ fn most_values(fold: &FoldPlan, cells: &[u32], (sums, at): (&[Vec<f64>], usize),
     aside.extend_from_slice(&node.elements[..values]);
     aside_jump.clear();
     aside_jump.extend_from_slice(&node.jump);
-    let mut lift = 0.0f64;
     for t in &fold.tables {
-        if t.target == TableTarget::Lift && !making.lift {
+        if t.target == TableTarget::Lift {
             continue;
         }
         let pd = padded[t.segment as usize];
@@ -722,7 +721,7 @@ fn most_values(fold: &FoldPlan, cells: &[u32], (sums, at): (&[Vec<f64>], usize),
                     aside[t.conjugate_place[e] as usize] += v.conj() * 0.5;
                 }
                 TableTarget::Jump => aside_jump[place] += v.scale(sc_we[place]),
-                TableTarget::Lift => lift = lift.max(v.norm_sqr()),
+                TableTarget::Lift => {}
             }
         }
     }
@@ -732,11 +731,57 @@ fn most_values(fold: &FoldPlan, cells: &[u32], (sums, at): (&[Vec<f64>], usize),
         most[0][0] = most[0][0].max(aside[p as usize].norm_sqr());
     }
     most[1][0] = aside_jump.iter().map(|v| v.norm_sqr()).fold(0.0, larger);
-    most[2][0] = lift;
-    for k in most.iter_mut() {
+    for k in most.iter_mut().take(2) {
         k[0] = k[0].sqrt();
     }
+    if making.lift {
+        most[2][0] = lift_level_most(fold, (sums, at), padded);
+    }
     most
+}
+
+/// The lift's largest value modulus at a level of the sums (`most_values`' lift part, D8's look-ahead on the lift's
+/// kind): the largest |v|² over the lift tables' written elements, its root once.
+fn lift_level_most(fold: &FoldPlan, (sums, at): (&[Vec<f64>], usize), padded: &[usize]) -> f64 {
+    let mut lift = 0.0f64;
+    for t in fold.tables.iter().filter(|t| t.target == TableTarget::Lift) {
+        let pd = padded[t.segment as usize];
+        let sum = level(sums, t.segment as usize, pd, at);
+        for e in 0..(t.rows * t.cols) as usize {
+            if t.place[e] == u32::MAX {
+                continue;
+            }
+            let at = t.offset as usize + e;
+            lift = lift.max(C64::new(sum[at], sum[pd + at]).norm_sqr());
+        }
+    }
+    lift.sqrt()
+}
+
+/// The lift at its own terms (a node made with the lift): the least J whose lift tails [at J, at J − 1] are within the
+/// share on the first term's largest lift value `most0` (D8's look-ahead on the lift's kind), `j` under `Exactly`; its
+/// sums continued as far, the lift laid there, its tail there (absolute: the largest group's, over no most -- the
+/// reading's account, not the node's deviation). The generator is not touched: a lifted node's generator is the
+/// unlifted one's. Returns the work and J_lift.
+#[allow(clippy::too_many_arguments)]
+fn lift_into(fold: &FoldPlan, tables: &Tables, piece: usize, point: &Point, sc: &mut TableScratch, making: Making, rule: TermsRule, j: usize, most0: f64, reached: &mut usize, padded: &[usize], node: &mut Node) -> (Work, usize) {
+    let (lift_kind, row) = (kind_of(TableTarget::Lift), tables.held + 2);
+    let mut work = Work(0.0);
+    let j_lift = match rule {
+        TermsRule::Exactly(_) => j,
+        TermsRule::Share(share) => (1..=tables.held)
+            .find(|&jl| 0.0f64.max(tail_of(sc, lift_kind, row, jl, most0)) <= share[0] && 0.0f64.max(tail_of(sc, lift_kind, row, jl - 1, most0)) <= share[1])
+            .unwrap_or(tables.held),
+    };
+    if j_lift > *reached {
+        work += coords(fold, point, sc, *reached, j_lift, tables.held);
+        work += sum_levels(fold, tables, piece, sc, making, *reached, j_lift);
+        *reached = j_lift;
+    }
+    work += lay(fold, (&sc.sums, j_lift - 1), padded, Part::Lift, &point.grad_s, &sc.we, node);
+    node.lift_tail = tail_of(sc, lift_kind, row, j_lift, 1.0);
+    work += Work(3.0 * node.lift.len() as f64);
+    (work, j_lift)
 }
 
 /// The lift's largest moduli [value, gradient] on the node as written (`kinds`' lift part), zero without the lift.
@@ -1001,10 +1046,36 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     (sc.t, sc.dt) = (t, dt);
     stage(2, &mut clock, work, &mut last);
     // D6.
-    let (mut cbuf, mut obuf) = (std::mem::take(&mut sc.direct), std::mem::take(&mut sc.direct_sums));
-    work += direct_into(fold, &sc.x, &sc.we, (&mut cbuf, &mut obuf), node);
-    (sc.direct, sc.direct_sums) = (cbuf, obuf);
+    if !making.lift_only {
+        let (mut cbuf, mut obuf) = (std::mem::take(&mut sc.direct), std::mem::take(&mut sc.direct_sums));
+        work += direct_into(fold, &sc.x, &sc.we, (&mut cbuf, &mut obuf), node);
+        (sc.direct, sc.direct_sums) = (cbuf, obuf);
+    }
     stage(3, &mut clock, work, &mut last);
+    // A reading's lift alone (`Making::lift_only`; LIMIT_A §4.1, §4.3 "提升只算值"): the lift's sums at its own terms,
+    // laid, its tail and its interpolation bound -- all the shown rows read (`Ctx::rows`), the same numbers in the same
+    // order as the lifted full node's lift; no direct terms, generator, jumps, D11 or D12.
+    if making.lift_only {
+        work += sum_levels(fold, tables, piece, sc, making, 0, reach);
+        stage(4, &mut clock, work, &mut last);
+        let padded: Vec<usize> = tables.segments.iter().map(|s| s.padded).collect();
+        let mut reached = reach;
+        let lift_kind = kind_of(TableTarget::Lift);
+        let most0 = lift_level_most(fold, (&sc.sums, 0), &padded);
+        let j_rule = match rule {
+            TermsRule::Exactly(j) => j.clamp(1, tables.held),
+            TermsRule::Share(_) => reach,
+        };
+        let (w, j_lift) = lift_into(fold, tables, piece, point, sc, making, rule, j_rule, most0, &mut reached, &padded, node);
+        work += w;
+        let mut most = [[0.0f64; 2]; KINDS];
+        most[lift_kind] = lift_most(node);
+        let (_, lift_interpolation) = interpolation(fold, tables, piece, point, sc, 0, Some(j_lift), &most);
+        node.lift_tail += lift_interpolation;
+        stage(8, &mut clock, work, &mut last);
+        node.work = work;
+        return Ok(Made { tail: [0.0; 2], shifted: 0.0, interpolation: [0.0; 4], terms: j_lift, beyond: false, piece, most, kind_terms: [j_lift; 2] });
+    }
     // D7 with D9 (【判定 第十三轮】): the kernel once over J < J*, the sums at each J kept (`sum_levels`); most₀ reads
     // the level J = 0 -- the same numbers as a pass of the first term alone, before any choice of J.
     if !lean_piece {
@@ -1166,26 +1237,10 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     let mut lift_terms = None;
     let mut kind_terms = [j; 2];
     if making.lift {
-        let j_lift = match rule {
-            TermsRule::Exactly(_) => j,
-            TermsRule::Share(share) => (1..=tables.held)
-                .find(|&jl| {
-                    let x = tails_of(sc, &most0, jl, true);
-                    x[0] <= share[0] && x[1] <= share[1]
-                })
-                .unwrap_or(tables.held),
-        };
-        if j_lift > reached {
-            work += coords(fold, point, sc, reached, j_lift, tables.held);
-            work += sum_levels(fold, tables, piece, sc, making, reached, j_lift);
-            reached = j_lift;
-        }
-        work += lay(fold, (&sc.sums, j_lift - 1), &padded, Part::Lift, &point.grad_s, &sc.we, node);
-        // Its tail there, absolute (the largest group's, over no most): the reading's account, not the node's deviation.
-        node.lift_tail = tail_of(sc, lift_kind, row, j_lift, 1.0);
+        let (w, j_lift) = lift_into(fold, tables, piece, point, sc, making, rule, j, most0[lift_kind][0], &mut reached, &padded, node);
+        work += w;
         lift_terms = Some(j_lift);
         most[lift_kind] = lift_most(node);
-        work += Work(3.0 * node.lift.len() as f64);
     }
     let _ = reached;
     // D11: the deviation (spec §4) of the dynamics -- the lift is read, it does not move the trajectory. The lean node
