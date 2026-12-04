@@ -6,7 +6,7 @@
 //! momentum as the wave number κ = p/ħ (1/µm), temperature µK, field V/m, wave number rad/µm. A velocity in µm/µs is
 //! the same number in m/s.
 
-use std::f64::consts::{FRAC_1_SQRT_2, TAU};
+use std::f64::consts::TAU;
 use std::time::Duration;
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -23,35 +23,15 @@ pub const CONFIDENCE: f64 = 2.0;
 /// The step error's share of a target, √(1/(1 + 2·ORDER)) = √(1/5) at p = 2. Source: derived -- with the total work
 /// W ∝ S⁻²τ⁻¹ and the bias b ∝ τ^p at a fixed E² = b² + S², W is least at b/E = √(1/(1 + 2p)).
 pub const STEP_SHARE: f64 = square_root(1.0 / (1.0 + 2.0 * ORDER as f64));
-/// The step kernel's work elasticity e_k = −d ln K/d ln b: the share of the kernel's work saved per e-fold of its
-/// tolerance b. Source: measured, LIMIT_S_stepmerge §144 (b from 1e-4 to 1e-2: S2 0.033, tilt0 0.032, PGC3D 0.029,
-/// tilt2 0.017; 1e-8 to 1e-4: 0.013–0.027). The work grows as ln(1/b), so one number holds near the optimum.
-pub const KERNEL_ELASTICITY: f64 = 0.03;
-/// The kernel's share a/ε of a target when the model error already takes `model`·ε of it (FINAL §2.10; LIMIT_S
-/// §142.2 with A added linearly). Source: derived -- the ledger E² = (A_m + a)² + c² + S², the work
-/// W ∝ S⁻²·c^(−1/p)·b^(−e_k); its least at fixed E gives c² = S²/(2p) and a·(A_m + a) = e_k·S²/2, so with
-/// x = A_m + a and κ = e_k·p/(2p + 1): (1 + κ)x² − A_m·x − κ = 0.
-pub const fn kernel_share(model: f64) -> f64 {
-    let kappa = KERNEL_ELASTICITY * ORDER as f64 / (1.0 + 2.0 * ORDER as f64);
-    let x = (model + square_root(model * model + 4.0 * kappa * (1.0 + kappa))) / (2.0 * (1.0 + kappa));
-    x - model
-}
-/// The step kernel's tolerance b (relative, per µs of the step: the kernel books max(est, b)·length into the
-/// trajectory's deviation, `motion-step` step.rs). Source: derived (FINAL §2.10) -- the tightest of the looks' kernel
-/// shares at their own scales: the rows with their model error at the booking cap ε/√2 (the most the ledger takes; b
-/// is fixed before the model error is read) and t·|dO/dt| ≈ 1, POPULATION_TARGET·`kernel_share`(1/√2) = 4.1e-4; the
-/// loss and the relative looks (T, push, velocity) carry no model error, 0.05·0.109 and 0.1·0.109.
-pub const KERNEL_TOLERANCE: f64 = {
-    let rows = POPULATION_TARGET * kernel_share(FRAC_1_SQRT_2);
-    let loss = POPULATION_TARGET * kernel_share(0.0);
-    let relative = TEMPERATURE_TARGET * kernel_share(0.0);
-    let least = if rows < loss { rows } else { loss };
-    if least < relative {
-        least
-    } else {
-        relative
-    }
-};
+/// The step kernel's tolerance b: the relative accuracy (dimensionless) the kernel holds each piece's integrals to; the
+/// step books max(est, b) times the piece's length (µs) into the trajectory's deviation X (`motion-step` step.rs), which
+/// the rows, T, the push and the velocity carry as strict bounds (`looks::Strict`). Source: measured (FINAL §2.10; the
+/// release tree's step 8, `RELEASE_8state_status.md`): the loss, a count of threshold events, has no clean reading of
+/// the kernel's error -- X̄·|dL/dt| bounds a stretch of time, not a moved count, and the τ/2τ pair does not read an error
+/// that is b per µs at every τ -- so b is the value whose effect on the loss is not visible on the same trajectories
+/// against b = 1e-8: tilt0 +0.0007 ± 0.0022 at 1000 µs (8448 pairs), tilt2 −0.0014 ± 0.0056 (1408), S2 and PGC3D every
+/// one of 1406 and 1408 fates the same; 4.1e-4 is 12 % faster a step than 1e-8 on tilt2, the same on PGC3D.
+pub const KERNEL_TOLERANCE: f64 = 4.1e-4;
 /// The semiclassical floor in recoil temperatures: 30 k_BT_rec (`01_principles.md` §2, T_sc). Source: the user's
 /// semiclassical lower bound.
 pub const SUB_DOPPLER_RECOILS: f64 = 30.0;

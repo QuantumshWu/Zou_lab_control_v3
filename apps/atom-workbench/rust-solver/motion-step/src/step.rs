@@ -85,8 +85,8 @@ pub(crate) struct Bystander {
 pub struct Step {
     /// τ (µs).
     pub tau: f64,
-    /// The kernel's tolerance b (`kernel::StepIn::tol`), relative per µs; the trajectory gives
-    /// `units::KERNEL_TOLERANCE` (FINAL §2.10).
+    /// The kernel's tolerance b (`kernel::StepIn::tol`), a relative accuracy (dimensionless), booked as b times each
+    /// piece's length into the deviation; the trajectory gives `units::KERNEL_TOLERANCE` (FINAL §2.10).
     pub tol: f64,
 }
 
