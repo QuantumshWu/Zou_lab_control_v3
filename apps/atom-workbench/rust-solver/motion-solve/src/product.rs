@@ -191,8 +191,8 @@ pub(crate) struct Accounting<'a> {
 }
 
 /// The c of a look at the output k in the pilot's reading: no number where the pilot has no read of it (the ledger
-/// shows the look unread, never as zero); zero before the pilot has settled (an interim checkpoint, hinted
-/// `STEP_UNREAD`).
+/// shows the look unread, never as zero); before the pilot has settled (the scout, an interim checkpoint) zero for the
+/// chase's price alone -- the shown look is unread then (`ledger`), hinted `STEP_UNREAD`.
 fn step_of(settled: Option<&Settled>, k: usize, q: Quantity) -> f64 {
     match settled {
         None => 0.0,
@@ -201,7 +201,7 @@ fn step_of(settled: Option<&Settled>, k: usize, q: Quantity) -> f64 {
 }
 
 /// The hint of an interim checkpoint before the pilot has settled: the step error not yet read.
-pub(crate) const STEP_UNREAD: &str = "步长误差尚未读出（先导进行中）：此时显示的误差不含它";
+pub(crate) const STEP_UNREAD: &str = "步长误差尚未读出（先导进行中）：此时各量的误差读不出";
 
 /// The ledger of the outputs and every look's need of trajectories (spec §4, `15_stats.md` §6), the stop's verdict
 /// over the looks a trajectory count can bring within (room > 0), and the looks as booked -- the rows' model error at
@@ -266,14 +266,21 @@ pub(crate) fn ledger(
     // The stage log's parts of the chased looks (only while it is on): (t, the model error measured, the strict terms, the need).
     let mut detail: Vec<(f64, Option<f64>, [(&'static str, f64); 4], Option<f64>)> = Vec::new();
     for p in pending {
+        // The model error A: read on the rows alone (T, the loss, the velocity and the push book the strict bounds
+        // alone, FINAL §2.9). A row whose A is not read is unread -- no number, never zero, never within (B9) --; before
+        // any reading exists (the scout) the chase prices it at zero, the shown look still unread.
+        let row = matches!(p.quantity, Quantity::Row(_));
         let measured = accounting.errors.and_then(|e| e.error(p.t, p.quantity));
-        if measured.is_none() && matches!(p.quantity, Quantity::Row(_)) && !unmeasured.contains(&kind(p.quantity)) {
+        if row && measured.is_none() && !unmeasured.contains(&kind(p.quantity)) {
             unmeasured.push(kind(p.quantity));
         }
-        let a = measured.unwrap_or(0.0) + p.strict;
+        let unread = if accounting.errors.is_none() { 0.0 } else { f64::NAN };
+        let a = if row { measured.unwrap_or(unread) } else { 0.0 } + p.strict;
         // The shown account takes the true A (FINAL §2.7), the chase the booked one: a row past the cap is not chased
         // past the room it leaves, and shows -- and is flagged by -- its whole error.
-        let shown = accounting.errors.and_then(|e| e.reported(p.t, p.quantity)).or(measured).unwrap_or(0.0) + p.strict;
+        let shown = if row { accounting.errors.and_then(|e| e.reported(p.t, p.quantity)).or(measured).unwrap_or(f64::NAN) } else { 0.0 } + p.strict;
+        // The step error before the pilot has settled (an interim checkpoint): priced at zero, shown unread.
+        let shown_step = if accounting.settled.is_none() { f64::NAN } else { p.step };
         let s = interval(p.quantity, &p.estimate, n);
         let room = p.target * p.target - a * a - p.step * p.step;
         if let Some(need) = need_on(n, s, room).filter(|x| x.is_finite()) {
@@ -295,7 +302,7 @@ pub(crate) fn ledger(
             }
         }
         booked.push(look);
-        looks.push(Look { account: Account { model: shown, ..look.account }, ..look });
+        looks.push(Look { account: Account { model: shown, step: shown_step, ..look.account }, ..look });
     }
     // The stop's family: the looks trajectories can bring within (spec §4); one with A² + c² ≥ ε² is not chased, the
     // full ledger flags it.
@@ -310,9 +317,9 @@ pub(crate) fn ledger(
         flag(STEP_UNREAD.to_string());
     }
     if !unmeasured.is_empty() {
-        // The populations whose model error is not measured: flagged, their accounts without it (`18_solve.md` §7;
-        // the old engine's # The model).
-        flag(format!("{UNMEASURED}：{}（账里不含它们的模型误差）", unmeasured.join("、")));
+        // The populations whose model error is not measured: their looks unread (above), said here why (`18_solve.md`
+        // §7; the old engine's # The model).
+        flag(format!("{UNMEASURED}：{}（这些读数的误差读不出，不当作零）", unmeasured.join("、")));
     }
     // What the model error's reading said besides its numbers (`ModelAccount::flags`).
     for words in accounting.errors.map_or(&[][..], |e| &e.flags[..]) {

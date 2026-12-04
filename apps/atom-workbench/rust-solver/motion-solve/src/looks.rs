@@ -170,7 +170,8 @@ pub(crate) fn interval(q: Quantity, estimate: &Estimate, n: usize) -> f64 {
 }
 
 /// The model error A of the populations at the output times (FINAL §2.7, the reading of one more order,
-/// `model_error.rs`). The rows' A unread is flagged (`UNMEASURED`) and the notes say so; it is never booked as zero.
+/// `model_error.rs`). The rows' A unread makes the look unread (`product::ledger`: no number, never booked as zero,
+/// never within) and is said in a hint (`UNMEASURED`).
 /// T, the loss, the velocity and the push have no model reading (FINAL §2.9): their A is the strict bounds alone,
 /// unflagged.
 #[derive(Clone, Debug, Default, PartialEq)]
