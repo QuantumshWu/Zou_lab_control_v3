@@ -55,12 +55,14 @@ fn the_slope_is_the_neighbours_difference_over_their_span() {
     };
     // A line 0.01/µs with ±0.05 alternating on it.
     let outputs: Vec<Outputs> = (0..5).map(|k| at(10.0 * k as f64, 0.01 * 10.0 * k as f64 + if k % 2 == 0 { 0.05 } else { -0.05 })).collect();
+    let loss = |o: &Outputs| o.loss.value;
     for k in 1..4 {
-        assert!((slope(&outputs, k, Quantity::Loss) - 0.01).abs() < 1e-12, "{k}: {}", slope(&outputs, k, Quantity::Loss));
+        assert!((slope(&outputs, k, loss) - 0.01).abs() < 1e-12, "{k}: {}", slope(&outputs, k, loss));
     }
     // The last: one-sided, (0.45 − 0.25)/10.
-    assert!((slope(&outputs, 4, Quantity::Loss) - 0.02).abs() < 1e-12);
-    assert_eq!(slope(&outputs, 1, Quantity::Temperature), 0.0);
+    assert!((slope(&outputs, 4, loss) - 0.02).abs() < 1e-12);
+    // A single output has no neighbour: no slope, not zero.
+    assert!(slope(&outputs[..1], 0, loss).is_nan());
 }
 
 /// The lift's tail is a strict part of the shown rows' A, and of nothing else (the loss, T and the motion read no

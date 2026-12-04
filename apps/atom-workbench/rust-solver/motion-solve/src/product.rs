@@ -251,7 +251,12 @@ pub(crate) fn ledger(
         let path = o.path.map(|p| p.unwrap_or(f64::NAN));
         let strict = Strict { uncounted: o.uncounted, dropped: dropped.distance(o.t), deviation: tally.held_deviation(o.t), rate, lifted: tally.held_lift(o.t), kinetic };
         for (q, e, target) in quantities(o, schedule.halves[k], &scales) {
-            let slope = slope(outputs, k, q);
+            // |dO/dt| enters the rows' and the loss's strict part alone (`Strict::parts`): read for them alone.
+            let slope = match q {
+                Quantity::Row(s) => slope(outputs, k, |o| o.rows[s].value),
+                Quantity::Loss => slope(outputs, k, |o| o.loss.value),
+                _ => f64::NAN,
+            };
             let step = step_of(accounting.settled, k, q);
             let parts = strict.parts(q, e.value, slope, push, path);
             pending.push(Pending { output: k, t: o.t, quantity: q, estimate: e, target, strict: strict.bound(q, e.value, slope, push, path), parts, step });
@@ -360,24 +365,17 @@ pub(crate) fn items(looks: &[Look]) -> Vec<Item> {
     ]
 }
 
-/// |dO/dt| of a quantity at the output k (`13_node.md` §4; the old engine's `deviation_at`, solve.rs l.5502–5511):
-/// the difference of its neighbours' estimates over their span, one-sided at the last output. Not the larger of the
+/// |dO/dt| at the output k of the quantity `value` reads (a row or the loss, `13_node.md` §4; the old engine's
+/// `deviation_at`, solve.rs l.5502–5511): the difference of its neighbours' estimates over their span, one-sided at the
+/// last output; none (NaN) with no neighbour (a single output). Not the larger of the
 /// two one-sided differences: each takes the whole noise of two estimates over one interval, and the larger of two
 /// such reads the noise, not the slope -- PGC3D's rows at 176 trajectories booked X̄_pop·|dO/dt| up to 0.036 of a
 /// 0.05 target on it, and the product doubled to 352 where the old engine stopped at 176 (AUDIT2_FINAL).
-fn slope(outputs: &[Outputs], k: usize, q: Quantity) -> f64 {
-    let value = |o: &Outputs| match q {
-        Quantity::Row(s) => o.rows.get(s).map(|e| e.value),
-        Quantity::Loss => Some(o.loss.value),
-        _ => None,
-    };
+fn slope(outputs: &[Outputs], k: usize, value: impl Fn(&Outputs) -> f64) -> f64 {
     let (a, b) = (k.saturating_sub(1), (k + 1).min(outputs.len().saturating_sub(1)));
     match (outputs.get(a), outputs.get(b)) {
-        (Some(x), Some(y)) if y.t > x.t => match (value(x), value(y)) {
-            (Some(u), Some(v)) => ((v - u) / (y.t - x.t)).abs(),
-            _ => 0.0,
-        },
-        _ => 0.0,
+        (Some(x), Some(y)) if y.t > x.t => ((value(y) - value(x)) / (y.t - x.t)).abs(),
+        _ => f64::NAN,
     }
 }
 
