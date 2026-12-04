@@ -84,33 +84,28 @@ impl Tally {
         if runs.is_empty() {
             return;
         }
-        // Per time, the runs' observations in order (each time by itself on the pool).
-        let initial = &self.initial;
-        let per_time: Vec<Vec<Observation>> = self
-            .times
-            .par_iter()
-            .map(|&t| runs.iter().map(|run| if t == 0.0 { at_start(initial, &run.0) } else { observation_at(run, t) }).collect())
-            .collect();
-        for (k, observations) in per_time.into_iter().enumerate() {
-            for o in &observations {
-                self.sums[k].add(o);
+        // Per time, the runs' observations added in order to its sums, deviation and lift (each time by itself on the
+        // pool: a time's sums are its own).
+        let (initial, times) = (&self.initial, &self.times);
+        self.sums.par_iter_mut().zip(self.deviation.par_iter_mut()).zip(self.lifted.par_iter_mut()).enumerate().for_each(|(k, ((sums, d), l))| {
+            let t = times[k];
+            for run in &runs {
+                let o: Observation = if t == 0.0 { at_start(initial, &run.0) } else { observation_at(run, t) };
+                sums.add(&o);
             }
-            let t = self.times[k];
             for run in &runs {
                 let outcome = &run.1;
                 match reading_at(outcome, t) {
                     Some(r) => {
-                        let d = &mut self.deviation[k];
                         d.0 = (d.0 .0 + r.deviation.0, d.0 .1 + r.deviation.1);
                         d.1 += 1;
-                        let l = &mut self.lifted[k];
                         l.0 += r.lifted;
                         l.1 += 1;
                     }
-                    None => self.lifted[k].1 += matches!(outcome.fate, Fate::Lost { t: lost } if lost <= t) as usize,
+                    None => l.1 += matches!(outcome.fate, Fate::Lost { t: lost } if lost <= t) as usize,
                 }
             }
-        }
+        });
         for (i, &t) in self.listed.iter().enumerate() {
             for (trajectory, outcome) in &runs {
                 let held = if t == 0.0 { Some((trajectory.start.r, trajectory.start.kappa)) } else { reading_at(outcome, t).map(|r| (r.r, r.kappa)) };
