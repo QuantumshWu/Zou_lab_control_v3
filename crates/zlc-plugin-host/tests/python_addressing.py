@@ -388,6 +388,78 @@ class Compile(unittest.TestCase):
 
 
 class Card(unittest.TestCase):
+    def test_tone_scan_restores_selected_output_without_touching_other_output_or_shared_grid(self):
+        opened, backend = card()
+        saved = CardConfig((AwgConfig(0, (Tone(1, 100, 17),), (P(Gate((1,), 'flat', 200)),)),
+                            AwgConfig(1, (Tone(1, 200, 31),), (P(Gate((1,), 'flat', 400)),))), (FLAT,))
+        opened.write(saved)
+        opened.trigger_once(1)
+        original_ssb, original_sequences = dict(backend.ssb), dict(backend.sequences)
+        backend.calls.clear()
+        session = opened.begin_tone_scan(0, 5, 77)
+        self.assertEqual(opened.editor.state()["scan_awg"], 0)
+        opened.set_scan_frequency(session, 81_000_000)
+        self.assertEqual(backend.ssb[opened.card_id, 0, 5], (81_000_000, 77, 0))
+        self.assertEqual(backend.ssb[opened.card_id, 0, 1][1], 0)
+        self.assertFalse(opened.holds_saved())
+        self.assertIs(opened.saved, saved)
+        with self.assertRaisesRegex(RuntimeError, 'active tone scan'):
+            opened.write(saved)
+        opened.end_tone_scan(session)
+        self.assertIsNone(opened.editor.state()["scan_awg"])
+        self.assertTrue(opened.holds_saved())
+        self.assertEqual(opened.armed, [True, True])
+        self.assertEqual(opened.started, [False, True])
+        self.assertEqual(backend.ssb, original_ssb)
+        self.assertEqual(backend.sequences, original_sequences)
+        self.assertTrue(all(call[2] == 0 and call[0] != 'awg_sequency_time_set' for call in backend.calls))
+        with self.assertRaisesRegex(RuntimeError, 'was started'):
+            opened.begin_tone_scan(1, 2, 22)
+
+    def test_tone_scan_restores_all_off_and_stale_cleanup_never_restores_after_stop_all(self):
+        opened, backend = card()
+        first = opened.begin_tone_scan(1, 3, 60)
+        opened.set_scan_frequency(first, 200)
+        opened.end_tone_scan(first)
+        self.assertTrue(opened.safe)
+        self.assertTrue(all(value[1] == 0 for value in backend.ssb.values()))
+        opened.write(CardConfig((AwgConfig(0), AwgConfig(1, (Tone(3, 100, 500),)))))
+        second = opened.begin_tone_scan(1, 3, 60)
+        opened.set_scan_frequency(second, 300)
+        opened.make_safe("addressing")
+        backend.calls.clear()
+        with self.assertRaisesRegex(RuntimeError, 'was stopped'):
+            opened.set_scan_frequency(second, 400)
+        opened.end_tone_scan(second)
+        self.assertEqual(backend.calls, [])
+        self.assertTrue(opened.safe)
+        self.assertFalse(opened.holds_saved())
+
+    def test_failed_scan_restore_clears_tone_and_keeps_latest_draft_and_saved_config(self):
+        opened, backend = card()
+        baseline = CardConfig((AwgConfig(0, (Tone(1, 100, 17),), (P(Gate((1,), 'flat', 200)),)),
+                               AwgConfig(1, (Tone(0, 200, 44),))), (FLAT,))
+        opened.write(baseline)
+        opened.editor.open(None)
+        session = opened.begin_tone_scan(0, 2, 70)
+        opened.set_scan_frequency(session, 300)
+        draft = command('set_tones', opened, awg=0, tones=[dict(index=2, frequency_hz=555, idle=25, phase=0)])
+        self.assertFalse(draft['write_enabled'])
+        backend.fail['awg_sequency_num_set'] = -3
+        with self.assertRaisesRegex(Exception, 'awg_sequency_num_set'):
+            opened.end_tone_scan(session)
+        self.assertEqual(backend.ssb[opened.card_id, 0, 2][1], 0)
+        self.assertEqual(backend.ssb[opened.card_id, 0, 1][1], 0)
+        self.assertEqual(backend.ssb[opened.card_id, 1, 0][1], 44)
+        self.assertIsNone(opened.scan_awg)
+        self.assertFalse(opened.armed[0] or opened.holds_saved() or opened.safe)
+        self.assertEqual(opened.editor.draft.awg(0).tone(2).frequency_hz, 555)
+        self.assertIs(opened.saved, baseline)
+        with self.assertRaisesRegex(RuntimeError, 'unknown'):
+            opened.begin_tone_scan(0, 2, 70)
+        del backend.fail['awg_sequency_num_set']
+        self.assertFalse(command('write', opened)['dirty'])
+
     def test_open_finds_opens_clocks_and_leaves_the_outputs_off(self):
         opened, backend = card(clock_mode='external', clock_mhz=10)
         # The vendor program's open and clock buttons, call for call: no PC_Reset, no setParams.
@@ -520,7 +592,8 @@ class Editor(unittest.TestCase):
         state = command('import_csv', self.card, awg=0, path=source, segment_ns=1000)
         awg = state['awgs'][0]
         self.assertEqual((len(awg['tones']), awg['compiled']['segments_used'], state['grid_ns']), (49, 501 + 1, 1000), "the table's 501 segments and the idle one")
-        self.assertEqual(awg['tones'][5], {'index': 5, 'frequency_hz': 100563990, 'idle': 0, 'phase': 5396, 'label': '', 'note': None})
+        self.assertEqual(awg['tones'][5], {'index': 5, 'frequency_hz': 100563990, 'idle': 0, 'idle_mode': 'off',
+                                           'idle_custom': 0, 'phase': 5396, 'label': '', 'note': None})
         self.assertIn("the file's 幅度 column (pre-trigger level) was not loaded: idle is 0 for every tone", state['status'])
         self.assertEqual(state['status_word'], 'warning')
         self.assertEqual(awg['lanes'][5]['spans'][0]['end_ns'], 501_000)
@@ -544,6 +617,35 @@ class Editor(unittest.TestCase):
         self.assertTrue(state['safe'] and state['dirty'] and not state['awgs'][0]['armed'])
         command('set_tones', self.card, awg=1, tones=[{'index': 0, 'frequency_hz': 1, 'idle': 9, 'phase': 0, 'label': ''}])
         self.assertEqual(command('revert', self.card)['awgs'][1]['tones'], [])
+
+    def test_batch_idle_modes_follow_output_level_preserve_custom_and_roundtrip(self):
+        def row(index, **idle):
+            return dict(index=index, frequency_hz=70_000_000 + index, phase=0, **idle)
+
+        tones = [row(0, idle_mode='on', idle_custom=49), row(1, idle_mode='custom', idle_custom=0),
+                 row(2, idle=18), row(3, idle=0)]
+        state = command('set_tones', self.card, awg=0, tones=tones)
+        self.assertEqual([t['idle'] for t in state['awgs'][0]['tones']], [30, 0, 18, 0])
+        state = command('set_tones', self.card, awg=0, idle_on=80)
+        self.assertEqual([t['idle'] for t in state['awgs'][0]['tones']], [80, 0, 18, 0])
+        self.assertEqual(state['awgs'][1]['idle_on'], 30)
+        config = self.card.editor.draft
+        self.assertEqual(config_from_json(config_json(config)), config)
+        # Legacy numerics keep both their serialized form and their explicit editor meaning.
+        old_rows = config_json(config)['awgs'][0]['tones'][2:]
+        self.assertEqual(old_rows, [row(2, idle=18), row(3, idle=0)])
+        self.assertEqual([t['idle_mode'] for t in state['awgs'][0]['tones']], ['on', 'custom', 'custom', 'off'])
+        digest = self.card.compile(config)[0].card_digest()
+        state = command('set_tones', self.card, awg=0, tones=[row(0, idle_mode='on', idle_custom=19)])
+        self.assertEqual(self.card.compile(self.card.editor.draft)[0].card_digest(), digest)
+        self.assertNotEqual(self.card.editor.draft.digest(), config.digest())
+        state = command('set_tones', self.card, awg=0, tones=[row(0, idle_mode='custom')])
+        self.assertEqual(state['awgs'][0]['tones'][0]['idle'], 19)
+        before_error = self.card.editor.draft
+        with self.assertRaisesRegex(ValueError, 'idle_custom'):
+            command('set_tones', self.card, awg=0, idle_on=2,
+                    tones=[row(0, idle_mode='off'), row(1, idle_mode='custom', idle_custom=-1)])
+        self.assertIs(before_error, self.card.editor.draft)
 
     def test_shapes_program_and_refusals(self):
         command('fill_frequencies', self.card, awg=1, start_hz=70_000_000, spacing_hz=500_000, first=0, count=3)
@@ -1167,11 +1269,22 @@ class ThroughTheCore(unittest.TestCase):
         tone = {'index': 3, 'frequency_hz': 80_000_000, 'idle': 100, 'phase': 7, 'label': 'atom C'}
         self.send('set_tones', awg=0, tones=[tone])
         state = self.send('set_tones', awg=0, tones=[{**tone, 'frequency_hz': 81_000_000}])
-        self.assertEqual(state['awgs'][0]['tones'], [{**tone, 'frequency_hz': 81_000_000, 'note': None}])
+        self.assertEqual(state['awgs'][0]['tones'], [{**tone, 'frequency_hz': 81_000_000, 'idle_mode': 'custom',
+                                                     'idle_custom': 100, 'note': None}])
         with self.assertRaisesRegex(ValueError, 'a tone row is whole'):
             self.send('set_tones', awg=0, tones=[{'index': 3, 'frequency_hz': 82_000_000}])
         state = self.send('set_tones', awg=0, tones=[{'index': 3, 'remove': True}])
         self.assertEqual(state['awgs'][0]['tones'], [])
+
+    def test_idle_mode_rows_and_output_level_alone_go_through_native_projection(self):
+        tones = [dict(index=3, frequency_hz=80, idle_mode='on', idle_custom=20, phase=0),
+                 dict(index=5, frequency_hz=90, idle_mode='off', idle_custom=90, phase=0)]
+        state = self.send('set_tones', awg=0, idle_on=45, tones=tones)
+        self.assertEqual([t['idle'] for t in state['awgs'][0]['tones']], [45, 0])
+        state = self.send('set_tones', awg=0, idle_on=70)
+        self.assertEqual([t['idle'] for t in state['awgs'][0]['tones']], [70, 0])
+        state = self.send('set_tones', awg=0, tones=[dict(t, idle_mode='custom') for t in tones])
+        self.assertEqual([t['idle'] for t in state['awgs'][0]['tones']], [20, 90])
 
     def test_a_gate_not_yet_filled_in_is_a_draft_the_compiler_lists(self):
         state = self.send('set_program', awg=1, items=json.dumps([{'gates': [{'tones': [], 'shape': '', 'scale': 0, 'phase': 0}]}]))

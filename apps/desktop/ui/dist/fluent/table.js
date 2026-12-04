@@ -20,6 +20,11 @@ export class TableView {
     rows = new Map();
     order = [];
     picked = null;
+    /** Set to a row-header column to allow Ctrl-click, Shift-click and dragging a range from that column. */
+    rowHeader = null;
+    selected = new Set();
+    anchor = null;
+    get selection() { return this.selected; }
     /** The cell typed into, and how it ends (called, not left to a blur: an editor that never had the focus -- a
      * window in the background -- fires none, and was left standing in its cell). */
     editing = null;
@@ -110,17 +115,85 @@ export class TableView {
             this.order = order;
             this.root.replaceChildren(this.head, ...order.map(key => this.rows.get(key).node));
         }
-        this.pick(picked && order.includes(picked) ? picked : null, false);
+        const current = picked !== null && this.rows.has(picked) ? picked : null;
+        if (this.rowHeader && current === this.picked) {
+            for (const key of this.selected)
+                if (!this.rows.has(key))
+                    this.selected.delete(key);
+            if (this.anchor !== null && !this.rows.has(this.anchor))
+                this.anchor = null;
+            this.paintSelection();
+        }
+        else
+            this.pick(current, false);
     }
     pick(key, reveal = true) {
         this.picked = key;
-        for (const [at, entry] of this.rows)
-            entry.node.classList.toggle("selected", at === key);
+        this.anchor = key;
+        this.selected = new Set(key === null ? [] : [key]);
+        this.paintSelection();
         if (reveal && key !== null)
             this.rows.get(key)?.node.scrollIntoView({ block: "nearest" });
     }
+    paintSelection() {
+        for (const [key, entry] of this.rows)
+            entry.node.classList.toggle("selected", this.selected.has(key));
+    }
+    selectRange(start, end, keep) {
+        const a = this.order.indexOf(start), b = this.order.indexOf(end);
+        this.selected = new Set([...keep, ...this.order.slice(Math.min(a, b), Math.max(a, b) + 1)]);
+        this.picked = end;
+        this.paintSelection();
+        this.chosen(end);
+    }
+    selectRows(event, key, column) {
+        if (!this.rowHeader)
+            return false;
+        const extend = event.ctrlKey || event.metaKey;
+        if (column !== this.rowHeader && !extend && !event.shiftKey &&
+            (this.picked !== key || (this.selected.size === 1 && this.selected.has(key))))
+            return false;
+        const start = event.shiftKey ? this.anchor ?? key : key;
+        const keep = extend ? new Set(this.selected) : new Set();
+        this.anchor = start;
+        if (extend && !event.shiftKey && keep.has(key)) {
+            this.selected.delete(key);
+            this.picked = key;
+            this.paintSelection();
+            this.chosen(key);
+        }
+        else
+            this.selectRange(start, key, keep);
+        if (column !== this.rowHeader)
+            return true;
+        event.preventDefault();
+        const move = (moved) => {
+            if (moved.pointerId !== event.pointerId || !(moved.buttons & 1))
+                return;
+            const hit = document.elementFromPoint(moved.clientX, moved.clientY)?.closest("[data-row-key]");
+            const end = hit?.dataset.rowKey;
+            if (hit && end && this.root.contains(hit) && end !== this.picked)
+                this.selectRange(start, end, keep);
+        };
+        const finish = (ended) => {
+            if (ended.pointerId !== event.pointerId)
+                return;
+            this.root.removeEventListener("pointermove", move);
+            this.root.removeEventListener("pointerup", finish);
+            this.root.removeEventListener("pointercancel", finish);
+            this.root.removeEventListener("lostpointercapture", finish);
+        };
+        if (event.isTrusted)
+            this.root.setPointerCapture(event.pointerId);
+        this.root.addEventListener("pointermove", move);
+        this.root.addEventListener("pointerup", finish);
+        this.root.addEventListener("pointercancel", finish);
+        this.root.addEventListener("lostpointercapture", finish);
+        return true;
+    }
     make(key, item) {
         const node = element("div", "table-row");
+        node.dataset.rowKey = key;
         const cells = new Map();
         for (const column of this.columns) {
             const grouped = column.key === this.tree?.column;
@@ -143,6 +216,8 @@ export class TableView {
             const column = event.target.closest("[data-column]")?.dataset.column;
             const again = this.picked === key;
             this.root.focus({ preventScroll: true });
+            if (this.selectRows(event, key, column))
+                return;
             if (!again) {
                 this.pick(key, false);
                 this.chosen(key);

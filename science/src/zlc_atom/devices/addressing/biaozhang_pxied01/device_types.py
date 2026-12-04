@@ -140,7 +140,7 @@ DEVICE_TYPES = (
         "addressing.biaozhang_pxied01",
         "addressing",
         BIAOZHANG_PXIED01_SCHEMA,
-        (),
+        ("addressing.tone",),
         factory=_factory,
         identity="biaozhang-pxied01:{location}",
         resources=("pxie:{location}",),

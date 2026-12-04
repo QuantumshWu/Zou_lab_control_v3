@@ -33,14 +33,16 @@ program's calls; the DLL description and manual where the program is silent
 from __future__ import annotations
 
 import ctypes
+from dataclasses import dataclass
 import logging
 import threading
 import time
 from typing import Any, Callable
+from uuid import uuid4
 
 from .backend import AddressingCardError, PxieBackend, card_bus, card_id_text, checked
 from .compile import CompiledAwg, compile_card
-from .config import AWGS, CHANNELS, CardConfig
+from .config import AWGS, CHANNELS, INT32_MAX, CardConfig, amplitude_code, awg_index, integer
 from .store import ConfigStore
 
 _LOG = logging.getLogger("zlc_atom.devices.addressing")
@@ -75,6 +77,16 @@ def _wait(seconds: float) -> None:
     time.sleep(seconds)
 
 
+@dataclass(frozen=True)
+class _ToneScan:
+    handle: str
+    awg: int
+    tone: int
+    amplitude: int
+    restore: CompiledAwg | None  # None when both outputs were off.
+    on_card: tuple[str, str] | None
+
+
 class AddressingCard:
     """One opened card: its facts, what it holds, and the actions on it."""
 
@@ -102,6 +114,7 @@ class AddressingCard:
         #: Why the saved configuration was not written back at open (empty: it was, or there was none).
         self.restore_note = ""
         self._lock = threading.RLock()
+        self._scan: _ToneScan | None = None
         self.opened = False
         #: Each output's compiled digest as last written in full (None: none, or All off since).
         self.on_card: tuple[str, str] | None = None
@@ -160,6 +173,8 @@ class AddressingCard:
         """Find, open and clock the card as the vendor program does, then write its saved configuration back (none: all off)."""
 
         with self._lock:
+            if self._scan is not None:
+                raise RuntimeError("the addressing card has an active tone scan")
             found = self.found_cards()
             if self.card_id not in found:
                 listed = ", ".join(f"{card_id_text(card)} (bus {card_bus(card)})" for card in found) or "none"
@@ -209,11 +224,15 @@ class AddressingCard:
         """Release the card; its outputs keep what they play (All off switches them off)."""
 
         with self._lock:
-            self.editor.close()
-            if self.opened:
-                self.opened = False
-                self.backend.Card_Close(self.card_id)
-                _LOG.info("CLOSED card=%s device=%s", self.card_text, self.identity)
+            try:
+                if self._scan:
+                    self.end_tone_scan(self._scan.handle)
+            finally:
+                self.editor.close()
+                if self.opened:
+                    self.opened = False
+                    self.backend.Card_Close(self.card_id)
+                    _LOG.info("CLOSED card=%s device=%s", self.card_text, self.identity)
 
     def _require_open(self) -> None:
         if not self.opened:
@@ -238,6 +257,8 @@ class AddressingCard:
             raise ValueError("not written: " + "; ".join(issues))
         with self._lock:
             self._require_open()
+            if self._scan is not None:
+                raise RuntimeError("the addressing card has an active tone scan")
             self.on_card, self.armed, self.started = None, [False, False], [False, False]
             self.safe = False
             for awg in compiled:
@@ -281,6 +302,93 @@ class AddressingCard:
             self._call("awg_sequency_num_set", number, awg.segment_count - 1)
 
     # -------------------------------------------------------------- actions
+    @property
+    def scan_awg(self) -> int | None:
+        return self._scan.awg if self._scan is not None else None
+
+    def begin_tone_scan(self, awg: int, tone_index: int, amplitude: int) -> str:
+        """Isolate one output for a task. Neither the other output nor the shared grid is touched."""
+
+        number = awg_index(awg)
+        tone = integer(tone_index, "tone_index")
+        if not 0 <= tone < self.channels:
+            raise ValueError(f"tone_index must be 0..{self.channels - 1}")
+        level = amplitude_code(amplitude, "scan amplitude")
+        with self._lock:
+            self._require_open()
+            if self._scan is not None:
+                raise RuntimeError("the addressing card has an active tone scan")
+            if self.started[number]:
+                raise RuntimeError(f"{AWGS[number]['label']} was started; Write to card or All off before scanning")
+            if not self.safe and not self.holds_saved():
+                raise RuntimeError("the card's configuration is unknown; Write to card or All off before scanning")
+            restore = None if self.safe else self.compile(self.saved)[number]
+            scan = _ToneScan(uuid4().hex, number, tone, level, restore, self.on_card)
+            self._scan = scan
+            self.on_card = None
+            self.armed[number] = False
+            self.safe = False
+            try:
+                self._silence_output(number)
+            except Exception:
+                self.end_tone_scan(scan.handle)
+                raise
+            self._told()
+            return scan.handle
+
+    def set_scan_frequency(self, session: str, frequency_hz: int) -> None:
+        frequency = integer(frequency_hz, "scan frequency")
+        if not 0 <= frequency <= INT32_MAX:
+            raise ValueError(f"scan frequency must be 0..{INT32_MAX} Hz")
+        with self._lock:
+            scan = self._scan
+            if scan is None or scan.handle != session:
+                raise RuntimeError("this tone scan has ended or was stopped")
+            self._call("ssb_param_set", scan.awg, scan.tone, frequency, scan.amplitude, 0)
+            self._call("ssb_param_init", scan.awg)
+            self._call("ssb_run", scan.awg)
+
+    def end_tone_scan(self, session: str) -> None:
+        with self._lock:
+            scan = self._scan
+            if scan is None or scan.handle != session:
+                return  # Stop all (or a completed session) already superseded it.
+            self._scan = None
+            try:
+                if scan.restore is None:
+                    self._silence_output(scan.awg)
+                    self.safe = True
+                else:
+                    self._program(scan.restore)
+                    self.armed[scan.awg] = bool(scan.restore.sequences)
+                self.on_card = scan.on_card
+            except Exception:
+                # Restoration failed; make a best effort to switch the scan tone off.
+                self._silence_output(scan.awg)
+                raise
+            finally:
+                self._told()
+
+    def _silence_output(self, number: int, failures: list[str] | None = None) -> None:
+        failed = [] if failures is None else failures
+
+        def attempt(function: str, *args: Any) -> None:
+            try:
+                self._call(function, *args)
+            except Exception as error:  # One unavailable step must not skip clearing the remaining tones.
+                failed.append(str(error) if isinstance(error, AddressingCardError) else f"{function}: {error}")
+
+        attempt("ra_stop", number)
+        attempt("awg_rst", number)
+        for channel in range(self.channels):
+            attempt("ra_param_set", number, channel, 0, 0, (), (), ())
+        for channel in range(self.channels):
+            attempt("ssb_param_set", number, channel, 0, 0, 0)
+        attempt("ssb_param_init", number)
+        attempt("ssb_run", number)
+        if failures is None and failed:
+            raise RuntimeError(f"could not silence {AWGS[number]['label']}: " + "; ".join(failed))
+
     def trigger_once(self, awg: int) -> None:
         """One software start of ``awg``'s loaded sequence (``ra_run``, a test without the trigger line).
 
@@ -300,6 +408,8 @@ class AddressingCard:
 
         with self._lock:
             self._require_open()
+            if self._scan is not None:
+                raise RuntimeError("the addressing card has an active tone scan")
             if not any(self.armed):
                 raise RuntimeError("no output has a sequence loaded: Write to card first")
             self._call("ra_runDouble")
@@ -316,24 +426,12 @@ class AddressingCard:
 
         with self._lock:
             self._require_open()
+            self._scan = None  # Invalidate the task's handle before switching off, even if a step fails.
             self.on_card, self.armed, self.started, self.safe = None, [False, False], [False, False], False
             failed: list[str] = []
 
-            def attempt(function: str, *args: Any) -> None:
-                try:
-                    self._call(function, *args)
-                except Exception as error:  # noqa: BLE001 -- collected: the remaining steps still run
-                    failed.append(str(error) if isinstance(error, AddressingCardError) else f"{function}: {error}")
-
             for number in (0, 1):
-                attempt("ra_stop", number)
-                attempt("awg_rst", number)
-                for channel in range(self.channels):
-                    attempt("ra_param_set", number, channel, 0, 0, (), (), ())
-                for channel in range(self.channels):
-                    attempt("ssb_param_set", number, channel, 0, 0, 0)
-                attempt("ssb_param_init", number)
-                attempt("ssb_run", number)
+                self._silence_output(number, failed)
             if failed:
                 _LOG.warning("ALL OFF FAILED card=%s steps=%d device=%s", self.card_text, len(failed), self.identity)
                 raise RuntimeError(f"All off did not complete on card {self.card_text}: {len(failed)} steps failed "
