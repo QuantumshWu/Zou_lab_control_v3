@@ -61,8 +61,10 @@ export function v4Result(name,states){
   if(JSON.stringify(result.states)!==JSON.stringify(states.map(s=>s.id)))throw Error(`${name}: the scene's states are not the result's`);
   return {...result,states,assumptions:['test assumption']};
 }
-/** A motion result over timesUs: the held atom in its initial state, at the method's own target. */
+/** A motion result over timesUs: the held atom in its initial state -- the rows P (held and in each state) 1 − L
+ * there, as the engine gives them (motion_adapter.rs) --, at the method's own target. */
 export function motionResult({states,initialIndex,timesUs,block=motionBlock(timesUs.length),diagnostics=MOTION_DIAGNOSTICS}){
   const data=nativeResult({states,initialIndex,timesUs,mean:false,tolerance:SEMICLASSICAL_POPULATION_TARGET});
-  return {...data,motion:block,diagnostics:{...data.diagnostics,...structuredClone(diagnostics)},assumptions:['test assumption']};
+  const populations=data.populations.map((row,k)=>row.map(p=>p*(1-block.lossProbability[k])));
+  return {...data,populations,motion:block,diagnostics:{...data.diagnostics,...structuredClone(diagnostics)},assumptions:['test assumption']};
 }

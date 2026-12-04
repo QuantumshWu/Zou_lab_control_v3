@@ -203,13 +203,11 @@ export function readStage(value:unknown):SolveStage {
   return {step,stepUs:tau as number,batch:{number,trajectories,want,...(worst===undefined?{}:{worst:worst as number})}};
 }
 export interface DynamicsResult {
-  states:Level[];timesUs:number[];populations:Record<string,(number|null)[]>;totalExcited:(number|null)[];
+  states:Level[];timesUs:number[];populations:Record<string,number[]>;totalExcited:number[];
   activeLaserIds:string[];mean:MeanResult;
-  /** A motion solve's motion; a motion result has no long-time mean. Its populations are the
-   * probabilities that the atom is in each state and still held, p·(1 − L): with the loss L
-   * (`motion.lossProbability`, 丢失) they add up to one. Where fewer than two atoms are held the
-   * engine has no estimate of p: every state and totalExcited are null at that sample (unread,
-   * never zero, never the sample before); a non-motion result has a number everywhere. */
+  /** A motion solve's motion; a motion result has no long-time mean. Its populations are P, the
+   * probabilities that the atom is held and in each state, as the engine gives them and books their
+   * error: with the loss L (`motion.lossProbability`, 丢失) they add up to one. */
   motion?:MotionResult;
   /** The mean at every standard time T (MEAN_HORIZONS_US order), all from the one mean run;
    * the requested T's is `mean` itself. Absent when no mean was requested. */

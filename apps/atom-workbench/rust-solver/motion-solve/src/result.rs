@@ -1,10 +1,11 @@
 //! The result (spec `18_solve.md` §7; owner of "`Solution`、运行记录", `20_ownership.md` §1).
 //!
 //! - `Solution`'s fields as the contract (`..\contract.md` §2.2). Row 0 is the request's initial diagonal exactly; the
-//!   rows are the held atom's populations p (FINAL §2.6: what is shown, booked, chased and judged). The loss is the
-//!   estimate, carried non-decreasing (the true L never decreases, so the running maximum is no further from it).
+//!   rows are P_s = E[held·ρ_s], the probability of being held and in state s (FINAL §2.6: what is shown, booked,
+//!   chased and judged; Σ_s P_s + L = 1, the rows 0 where every atom is lost). The loss is the estimate, carried
+//!   non-decreasing (the true L never decreases, so the running maximum is no further from it).
 //! - **What has no number is none, never zero, never the value before** (FINAL §2.8, B3): the held atoms' quantities
-//!   -- the rows, T, the mean velocity, the push (fewer than two atoms held) and n̄ (none held) -- are none at an
+//!   -- T, the mean velocity, the push (fewer than two atoms held) and n̄ (none held) -- are none at an
 //!   output where they have no estimate, their errors none with them; the ledger says those outputs in a hint of its
 //!   own (`Ledger::flag`) and `classical` reads false there. The ledger's totals are none for a kind no look of which
 //!   has a number.
@@ -34,13 +35,13 @@ use std::f64::consts::TAU;
 /// The outputs the distributions are given at, at most (contract §3.4: 21, t = 0 and the last among them).
 pub(crate) const DISTRIBUTION_TIMES: usize = 21;
 
-/// A solve's result at every output time, per lab axis x, y, z (contract §2.2). Everything but the loss describes the
-/// atom still held.
+/// A solve's result at every output time, per lab axis x, y, z (contract §2.2). Everything but the loss and the rows
+/// describes the atom still held.
 #[derive(Clone, Debug)]
 pub struct Solution {
-    /// The held atom's populations p per output (32 per row), before the simplex projection; none where fewer than two
-    /// atoms are held (no estimate).
-    pub populations: Vec<Option<Vec<f64>>>,
+    /// The rows P_s = E[held·ρ_s] per output (32 per row): the probability of being held and in state s, summing with
+    /// the loss to one; before the adapter's projection.
+    pub populations: Vec<Vec<f64>>,
     /// Per output the total estimated error of the populations and the loss shown: the largest whole account of their
     /// looks there (FINAL §2.8); none where one of them is unread (`Look::unread`).
     pub estimated_errors: Vec<Option<f64>>,
@@ -241,8 +242,7 @@ pub(crate) fn assemble(
     let total_of = |k: usize, q: Quantity| ledger.looks().iter().find(|l| l.output == k && l.quantity == q).map(|l| l.account.total()).filter(|e| e.is_finite());
     let mut loss = 0.0_f64;
     for (k, o) in outputs.iter().enumerate() {
-        let rows: Option<Vec<f64>> = if k == 0 { Some(initial.clone()) } else { o.rows.iter().map(|e| e.map(|e| e.value)).collect() };
-        s.populations.push(rows);
+        s.populations.push(if k == 0 { initial.clone() } else { o.rows.iter().map(|e| e.value).collect() });
         let t_axes = o.temperature.map(|e| e.map(|e| e.value));
         s.temperature_uk.push(t_axes);
         s.temperature_errors_uk.push(o.temperature.map(|e| e.map(|e| own_interval(&e)).filter(|x| x.is_finite())));

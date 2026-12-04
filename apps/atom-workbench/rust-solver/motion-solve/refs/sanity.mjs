@@ -285,7 +285,9 @@ function judge(sceneId,f,r){
     // off-resonant excitation of |3',2'⟩, |2',2'⟩ from 6.5–6.8 GHz away, 2.1/s to |2,1⟩ and 1.2/s to |1,1⟩ at the centre,
     // back within ~20 µs: ~4e-5; S1 has no path (0). Limit 1e-3: 25× the physical rate.
     const keepIdx=['ground-2-2','D2-3-3'].map(stateIndex),ks=r.rows.map((_,k)=>k).filter(k=>k>0&&r.loss[k]<=0.9);
-    const other=k=>1-keepIdx.reduce((s,i)=>s+r.rows[k][i],0),avg=ks.reduce((s,k)=>s+other(k),0)/Math.max(1,ks.length),kw=ks.reduce((a,k)=>other(k)>other(a)?k:a,ks[0]??0);
+    // The held atom's share outside the cycle: the rows are P (held and in each state, summing to 1 − L), read over
+    // their own sum (an engine giving the held atom's p sums to one: the same reading).
+    const other=k=>1-keepIdx.reduce((s,i)=>s+r.rows[k][i],0)/r.rows[k].reduce((s,p)=>s+p,0),avg=ks.reduce((s,k)=>s+other(k),0)/Math.max(1,ks.length),kw=ks.reduce((a,k)=>other(k)>other(a)?k:a,ks[0]??0);
     const top=r.rows[kw].map((p,i)=>({id:r.states[i].id??r.states[i],p})).filter((_,i)=>!keepIdx.includes(i)).sort((a,b)=>b.p-a.p).slice(0,2);
     add(avg<=1e-3,'closed cycle',`population outside |2,2⟩, |3',3'⟩ of the held atom, time average ${avg.toExponential(2)} (largest sample ${other(kw).toExponential(1)} at ${(r.times[kw]/1e3).toFixed(2)} ms: ${top.map(s=>`${s.id} ${s.p.toExponential(1)}`).join(', ')}); physics ${sceneId==='S2'?'~4e-5':'0'}, limit 1e-3`);}
   for(const t of [250,500,1000,2000]){const k=index(t),e=expectation(sceneId,Math.round(t/SAMPLE_US));

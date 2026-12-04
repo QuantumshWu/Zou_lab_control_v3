@@ -8,12 +8,13 @@
 //! the result says device "cpu", and a request for the GPU carries `deviceNote` (`GPU_ABSENT`).
 //!
 //! # Result contract
-//! `states`, `timesUs`, `populations` (the held atom's p, each row projected onto the probability simplex as the
-//! population core's are; null where fewer than two atoms are held -- no estimate --, that sample unread),
+//! `states`, `timesUs`, `populations` (the rows P_s = E[held·ρ_s], the probability of being held and in each state --
+//! FINAL §2.6, the solve's own rows, what its ledger books --, each row projected onto {P ≥ 0, ΣP = 1 − L} as the
+//! population core's are onto the simplex, so the states and the loss add up to one; the app shows them as they are),
 //! `populationAccuracy` against the method's own target (`POPULATION_TARGET`: each sample's total estimated
 //! error, the solve's `estimated_errors` -- the whole account the stop takes, FINAL §2.8 --, grown by its row's
 //! projection, null where it is unread; the samples whose error so grown exceeds the target `beyond`, those unread
-//! `unread`, either making the state partial, with `reason`), `diagnostics` (`engine`, `traceError` and
+//! `unread`, either making the state partial, with `reason`), `diagnostics` (`engine`, `traceError` -- |ΣP + L − 1| -- and
 //! `initialStateError` of the rows before the projection, `elapsedMs`, `method`, `device`, `deviceNote`,
 //! `approximations`: the ledger -- `totals`, `items`, `flagged` (what is beyond its target, any quantity), `hints` (what
 //! the result cannot judge or holds otherwise), `note` --, and on a checkpoint `estimatedRemainingMs`), and `motion`,
@@ -30,7 +31,7 @@
 //! has a number. The result's notes
 //! (`Solution::notes`: the model's range of validity and the run record's items for the user) follow the ledger's
 //! `note`; the run record itself (`Solution::record`) goes to stderr, the lane's log, once per solve -- it is no part
-//! of the result. Every output but the loss describes the atom still held.
+//! of the result. Every output but the loss and the rows describes the atom still held.
 use crate::{lattice_core_adapter, Device, Model, Options};
 use motion_atom::{Request, STATES};
 use motion_core::units::{MOST_TRAJECTORIES, POPULATION_TARGET};
@@ -86,33 +87,31 @@ fn approximations(ledger: &Ledger, totals: &Totals, notes: &[String]) -> Value {
 fn result(request: &Request, initial: &[f64], solution: &Solution, groups: &[lattice_core_adapter::Group], remaining: Option<Option<f64>>, gpu: bool, started: Instant) -> Result<Value, String> {
     let times = &request.times_us;
     let rows = &solution.populations;
-    if rows.len() != times.len() || rows.first().is_none_or(Option::is_none) || rows.iter().flatten().any(|row| row.iter().any(|x| !x.is_finite())) {
-        return Err("算出的布居不是有限数（每个时刻应有 32 个态的布居，t = 0 必有）".into());
+    let loss = &solution.loss_probability;
+    if rows.len() != times.len() || rows.iter().any(|row| row.iter().any(|x| !x.is_finite())) {
+        return Err("算出的布居不是有限数（每个时刻应有 32 个态的布居）".into());
     }
-    if solution.estimated_errors.len() != times.len() || solution.estimated_errors.iter().flatten().chain(&solution.loss_probability).any(|x| !x.is_finite()) {
+    if solution.estimated_errors.len() != times.len() || loss.len() != times.len() || solution.estimated_errors.iter().flatten().chain(loss).any(|x| !x.is_finite()) {
         return Err("算出的估计误差或丢失概率不是有限数".into());
     }
-    // The trace gate checks the engine's rows as they are (those with a number): a systematic trace error still fails.
-    let read: Vec<Vec<f64>> = rows.iter().flatten().cloned().collect();
-    let (trace, initial_error) = lattice_core_adapter::row_errors(&read, initial)?;
-    // Published: each row projected onto the probability simplex, the projection's change (over the states and the
-    // groups) added to that sample's error, as the population core's rows are; an unread sample's error stays unread.
-    // A row with no estimate (fewer than two atoms held) is null, its error null and the sample unread.
+    // The trace gate checks the engine's rows as they are, with the loss (ΣP + L = 1): a systematic trace error still
+    // fails. The initial state's check reads the 32 states alone.
+    let whole: Vec<Vec<f64>> = rows.iter().zip(loss).map(|(row, &l)| row.iter().copied().chain([l]).collect()).collect();
+    let (trace, initial_error) = lattice_core_adapter::row_errors(&whole, initial)?;
+    // Published: each row projected onto {P ≥ 0, ΣP = 1 − L}, the projection's change (over the states and the groups)
+    // added to that sample's error, as the population core's rows are; an unread sample's error stays unread.
     let indices: Vec<Vec<usize>> = groups.iter().map(|g| g.indices.clone()).collect();
     let mut errors = solution.estimated_errors.clone();
-    let populations: Vec<Option<Vec<f64>>> = rows
+    let populations: Vec<Vec<f64>> = rows
         .iter()
+        .zip(loss)
         .zip(&mut errors)
-        .map(|(row, error)| {
-            let Some(row) = row else {
-                *error = None;
-                return None;
-            };
-            let projected = pipeline::simplex(row);
+        .map(|((row, &l), error)| {
+            let projected = pipeline::simplex_of(row, 1.0 - l);
             if let Some(e) = error.as_mut() {
                 *e += accuracy::metric(row, &projected, &indices);
             }
-            Some(projected)
+            projected
         })
         .collect();
     let estimated = errors.iter().flatten().fold(0_f64, |a, &b| a.max(b));
@@ -256,9 +255,20 @@ mod tests {
         assert_eq!(after["diagnostics"]["approximations"]["hints"][0], json!("账的提示"));
     }
 
+    /// The rows P are projected onto {P ≥ 0, ΣP = 1 − L}: a round-off below zero lifted, the mass the held share; at
+    /// mass 1 the population core's simplex bit for bit; every atom lost, every P 0.
+    #[test]
+    fn the_rows_are_projected_onto_the_held_share() {
+        let row = [0.5, 0.31, -1e-9, 0.0];
+        let p = pipeline::simplex_of(&row, 0.8);
+        assert!((p.iter().sum::<f64>() - 0.8).abs() < 1e-15 && p.iter().all(|&x| x >= 0.0), "{p:?}");
+        assert_eq!(pipeline::simplex_of(&row, 1.0), pipeline::simplex(&row));
+        assert_eq!(pipeline::simplex_of(&[1e-17, 0.0], 0.0), vec![0.0, 0.0]);
+    }
+
     /// The protocol end to end on the testing scene two-level-rest (2 µs, 3 outputs): the stages in order with their
-    /// steps, the checkpoints marked, the final result in the one contract -- the rows before the projection summing
-    /// to one, row 0 the initial diagonal, the sample errors' largest the estimated maximum, the state the engine's
+    /// steps, the checkpoints marked, the final result in the one contract -- the rows P with the loss summing to one,
+    /// row 0 the initial diagonal, the sample errors' largest the estimated maximum, the state the engine's
     /// verdict, the ledger's four totals, the motion block's keys.
     #[test]
     fn a_testing_scene_goes_through_the_protocol() {
@@ -275,7 +285,8 @@ mod tests {
         assert!(out["progress"].is_null());
         let rows: Vec<Vec<f64>> = out["populations"].as_array().unwrap().iter().map(|r| r.as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect()).collect();
         assert_eq!(rows.len(), 3);
-        assert!(rows.iter().all(|r| (r.iter().sum::<f64>() - 1.0).abs() <= 5e-6 && r.iter().all(|p| (0.0..=1.0).contains(p))));
+        let loss: Vec<f64> = out["motion"]["lossProbability"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+        assert!(rows.iter().zip(&loss).all(|(r, l)| (r.iter().sum::<f64>() + l - 1.0).abs() <= 5e-6 && r.iter().all(|p| (0.0..=1.0).contains(p))));
         assert!(out["diagnostics"]["initialStateError"].as_f64().unwrap() <= 1e-10);
         let accuracy = &out["populationAccuracy"];
         let errors: Vec<f64> = accuracy["sampleErrors"].as_array().unwrap().iter().filter_map(|x| x.as_f64()).collect();
@@ -315,8 +326,8 @@ mod tests {
     }
 
     /// A held atoms' quantity with no estimate (fewer than two atoms held) is null in the result with its error --
-    /// never zero, never the value before: the rows (the sample unread), T, the velocity, n̄ -- and a kind without a
-    /// total has a null total; the rest is delivered.
+    /// never zero, never the value before: T, the velocity, n̄ -- and a kind without a total has a null total; the rest
+    /// is delivered, the rows P (always read) among it.
     #[test]
     fn a_value_without_an_estimate_is_null() {
         let mut request = motion_atom::testing::scene("two-level-rest");
@@ -332,11 +343,8 @@ mod tests {
         solution.mean_velocity_mps[2] = [None; 3];
         solution.mean_occupation[2] = [None; 3];
         solution.totals.temperature = None;
-        solution.populations[2] = None;
         let out = result(&request, &initial, &solution, &groups, None, false, Instant::now()).unwrap();
-        assert!(out["populations"][2].is_null() && out["populations"][1].is_array());
-        assert!(out["populationAccuracy"]["sampleErrors"][2].is_null());
-        assert_eq!(out["populationAccuracy"]["unread"], json!([2]));
+        assert!(out["populations"][2].is_array() && out["populations"][1].is_array());
         let motion = &out["motion"];
         for key in ["temperatureUK", "meanVelocityMps", "meanOccupation", "temperatureErrorUK"] {
             assert!(AXES.iter().all(|a| motion[key][a][2].is_null()), "{key}: {}", motion[key]);

@@ -92,12 +92,7 @@ fn digest(s: &Solution) -> String {
         }
     };
     let mut f = |x: f64| eat(x.to_bits());
-    for row in &s.populations {
-        match row {
-            Some(r) => r.iter().for_each(|&x| f(x)),
-            None => f(f64::NAN),
-        }
-    }
+    s.populations.iter().flatten().for_each(|&x| f(x));
     s.estimated_errors.iter().for_each(|x| f(x.unwrap_or(f64::NAN)));
     s.loss_probability.iter().for_each(|&x| f(x));
     s.temperature_uk.iter().flatten().for_each(|x| f(x.unwrap_or(f64::NAN)));
@@ -163,9 +158,9 @@ fn by_kind(s: &Solution, summary: &mut Summary) {
     }
 }
 
-/// The result's shown numbers and their accounts as JSON (`ZLC_DUMP`): per output the time, the held populations p,
-/// the loss, the shown error, T per axis and total with their errors, the mean velocity and the push with their errors
-/// -- what a comparison of two engines reads.
+/// The result's shown numbers and their accounts as JSON (`ZLC_DUMP`): per output the time, the rows P (held and in
+/// each state), the loss, the shown error, T per axis and total with their errors, the mean velocity and the push with
+/// their errors -- what a comparison of two engines reads.
 fn dump(s: &Solution, times: &[f64], file: &str) {
     let opt = |x: Option<f64>| x.map_or("null".to_string(), |v| format!("{v:e}"));
     let list = |v: &[f64]| v.iter().map(|x| format!("{x:e}")).collect::<Vec<_>>().join(",");
@@ -175,9 +170,9 @@ fn dump(s: &Solution, times: &[f64], file: &str) {
             out.push(',');
         }
         out += &format!(
-            "{{\"t\":{:e},\"p\":[{}],\"loss\":{:e},\"error\":{},\"T\":[{}],\"T_err\":[{}],\"T_total\":{},\"T_total_err\":{},\"v\":[{}],\"v_err\":[{}],\"push\":[{}],\"push_err\":[{}]}}",
+            "{{\"t\":{:e},\"P\":[{}],\"loss\":{:e},\"error\":{},\"T\":[{}],\"T_err\":[{}],\"T_total\":{},\"T_total_err\":{},\"v\":[{}],\"v_err\":[{}],\"push\":[{}],\"push_err\":[{}]}}",
             times.get(k).copied().unwrap_or(f64::NAN),
-            s.populations[k].as_ref().map_or(String::new(), |r| list(r)),
+            list(&s.populations[k]),
             s.loss_probability[k],
             opt(s.estimated_errors[k]),
             s.temperature_uk[k].iter().map(|x| opt(*x)).collect::<Vec<_>>().join(","),

@@ -2,28 +2,27 @@
 //! `15_stats.md` §6; the stop itself is `motion_stats::Ledger`'s, the looks are assembled here from their owners'
 //! numbers).
 //!
-//! - **Targets** (`01_principles.md` §2; `target`, the one place): the rows -- the held atom's populations p, what
-//!   is shown (FINAL §2.6) -- and the loss `POPULATION_TARGET` absolute; the total T δT = √((`TEMPERATURE_TARGET`·T)² +
+//! - **Targets** (`01_principles.md` §2; `target`, the one place): the rows -- P = E[held·ρ], what is shown
+//!   (FINAL §2.6) -- and the loss `POPULATION_TARGET` absolute; the total T δT = √((`TEMPERATURE_TARGET`·T)² +
 //!   T_sc²); per axis the push and the mean velocity `TEMPERATURE_TARGET` relative, with the floors v_sc = √(k_B·T_sc/m)
 //!   and v_sc/h, h the axis's window half width.
 //! - **The held share** (FINAL_8state_pipeline §2.6, §2.9; the old engine's `step_error` and `temperature_account`):
 //!   T, the velocity and the push describe the atoms still held, so their error counts at the held share 1 − L --
 //!   E·(1 − L) within ε, written once as the target ε/(1 − L). Every term of their accounts (A, c, S) and the pilot's
-//!   step reads are taken against it. The rows are judged as shown: p's own error against ε, unweighted (the app and
-//!   the population accuracy judge the shown p's error against ε).
-//! - **The held atoms' quantities** (`held_atoms`): the rows, T, the velocity and the push have no estimate with fewer
-//!   than two atoms held; their looks are there all the same, unread (`quantities`).
+//!   step reads are taken against it. The rows need no weight: a shown row is P = E[held·ρ], the held share already
+//!   in it.
+//! - **The held atoms' quantities** (`held_atoms`): T, the velocity and the push have no estimate with fewer than two
+//!   atoms held; their looks are there all the same, unread (`quantities`).
 //! - **T_sc** = max(`SUB_DOPPLER_RECOILS`·T_rec, ħω̄/2k_B), k_B·T_rec = (ħk)²/m at the mean k² of the photons the
 //!   trajectories' jumps emitted (`Outcome::photon_k2`/`Outcome::jumps`), ω̄ the reported trap's lab-axis mean; where
 //!   the trajectories emit no photon, T_rec has no reading and T_sc = ħω̄/2k_B, the floor that needs none (FINAL §2.9:
 //!   the floor does not hang on what a batch happened to emit).
 //! - **An account** E² = A² + c² + S² (`15_stats.md` §6): A the model error (`ModelAccount`) plus the strict
-//!   bounds -- the uncounted share u on the loss and u/(h + u) on the rows, h the held share, booked whole
-//!   (`15_stats.md` §2.3); the dropped tier's
+//!   bounds -- the uncounted share u on the probabilities, booked whole (`15_stats.md` §2.3); the dropped tier's
 //!   distance D (`DropBound::distance`); T's share move (`Estimate::moved`, w = u + D/(1 − D)); the table nodes'
 //!   deviation (`13_node.md` §4: the rows by X̄_pop·|dO/dt|, T by x̄_T·T, the push by (x̄_pop + x̄_T)·|ā|, the velocity by
 //!   (X̄_pop + X̄_T)·|ā|, X̄(t) the held atoms' mean ∫x dt to the time and x̄ = X̄/end of the whole run); the lift's tail on
-//!   the rows (`Reading::lifted`, the held readings' mean bound). c the step error the pilot read
+//!   the rows (`Reading::lifted`, the held readings' bounds over the counted trajectories). c the step error the pilot read
 //!   for the look, S the look's own interval, at one look (`own_interval`; the old engine's `shown_statistics` and
 //!   `interval`): the account is each look's own statement of its error, the error the result shows, and the stop
 //!   judges it against the target (FINAL §2.8).
@@ -95,16 +94,16 @@ pub(crate) fn quantities(o: &Outputs, halves: [f64; 3], scales: &Scales) -> Vec<
 /// The estimate of a held atoms' quantity where the outputs have none: no value, no SE, no group.
 pub(crate) const UNESTIMATED: Estimate = Estimate { value: f64::NAN, se: None, groups: 0 };
 
-/// A quantity of the held atoms alone (the rows, T, the velocity, the push: none with fewer than two atoms held), as
-/// against the loss (over every counted trajectory).
+/// A quantity of the held atoms alone (T, the velocity, the push: none with fewer than two atoms held), as against
+/// the rows and the loss (over every counted trajectory).
 pub(crate) fn held_atoms(q: Quantity) -> bool {
-    !matches!(q, Quantity::Loss)
+    !matches!(q, Quantity::Row(_) | Quantity::Loss)
 }
 
 /// A quantity's estimate in the outputs; none where they do not read it.
 pub(crate) fn estimate_of(o: &Outputs, q: Quantity) -> Option<Estimate> {
     match q {
-        Quantity::Row(s) => o.rows.get(s).copied().flatten(),
+        Quantity::Row(s) => o.rows.get(s).copied(),
         Quantity::Loss => Some(o.loss),
         Quantity::Temperature => o.temperature_total,
         Quantity::Velocity(a) => o.velocity[a],
@@ -119,7 +118,7 @@ pub(crate) fn estimate_of(o: &Outputs, q: Quantity) -> Option<Estimate> {
 pub(crate) fn target(o: &Outputs, q: Quantity, halves: [f64; 3], scales: &Scales) -> Option<f64> {
     let held = |x: f64| held_target(x, 1.0 - o.loss.value);
     match q {
-        Quantity::Row(s) => o.rows.get(s).copied().flatten().map(|_| POPULATION_TARGET),
+        Quantity::Row(s) => o.rows.get(s).map(|_| POPULATION_TARGET),
         Quantity::Loss => Some(POPULATION_TARGET),
         Quantity::Temperature => o.temperature_total.and_then(|t| held(temperature_target(t.value, scales.t_sc))),
         Quantity::Velocity(a) => o.velocity[a].and_then(|v| held(relative_target(v.value, scales.v_sc))),
@@ -232,16 +231,13 @@ pub(crate) fn kind(q: Quantity) -> &'static str {
 pub(crate) struct Strict {
     /// The uncounted share u.
     pub uncounted: f64,
-    /// The held share of all trajectories h = (1 − L)(1 − u): the rows' uncounted bound is u/(h + u) (they could all
-    /// be held, at any ρ: p moves by at most their share of the held).
-    pub held: f64,
     /// The dropped tier's distance D at the output.
     pub dropped: f64,
     /// X̄_pop(t), X̄_T(t) (µs) at the output, and x̄_pop, x̄_T.
     pub deviation: (f64, f64),
     pub rate: (f64, f64),
-    /// The lift's tail on the rows at the output: the held readings' mean `Reading::lifted` (the rows' estimator's own
-    /// sum and count, over the held atoms).
+    /// The lift's tail on the shown rows at the output: Σ over the held readings of `Reading::lifted` over the counted
+    /// trajectories (the rows' estimator's own sum and count).
     pub lifted: f64,
     /// K_max (rad/µs) of the share move.
     pub kinetic: f64,
@@ -257,10 +253,7 @@ impl Strict {
     pub fn parts(&self, quantity: Quantity, estimate: f64, slope: f64, push: [f64; 3], path: [f64; 3]) -> [(&'static str, f64); 4] {
         const NONE: (&str, f64) = ("", 0.0);
         match quantity {
-            Quantity::Row(_) => {
-                let uncounted = if self.uncounted > 0.0 { self.uncounted / (self.held + self.uncounted) } else { 0.0 };
-                [("uncounted", uncounted), ("dropped", self.dropped), ("X̄·|dO/dt|", self.deviation.0 * slope), ("lift", self.lifted)]
-            }
+            Quantity::Row(_) => [("uncounted", self.uncounted), ("dropped", self.dropped), ("X̄·|dO/dt|", self.deviation.0 * slope), ("lift", self.lifted)],
             Quantity::Loss => [("uncounted", self.uncounted), ("dropped", self.dropped), ("X̄·|dO/dt|", self.deviation.0 * slope), NONE],
             Quantity::Temperature => {
                 let w = self.uncounted + self.dropped / (1.0 - self.dropped).max(f64::MIN_POSITIVE);

@@ -88,17 +88,16 @@ fn a_point_reads_the_steady_states_and_carries_to_d() {
     assert!(off <= bound, "a carry over many relaxation times reaches d: {off:e} against {bound:e}");
 }
 
-fn readings(at: Vec<(f64, f64, f64)>) -> Readings {
+fn readings(at: Vec<(f64, f64, f64)>, lost: Option<f64>) -> Readings {
     let row = |x: f64| std::array::from_fn(|s| if s == 0 { x } else { 0.0 });
-    Readings { at: at.into_iter().map(|(t, r4, r6)| (t, [row(r4), row(r6)])).collect(), frozen: [[0.0; STATES]; 2] }
+    Readings { at: at.into_iter().map(|(t, r4, r6)| (t, [row(r4), row(r6)])).collect(), frozen: [[0.0; STATES]; 2], lost }
 }
 
-/// The account: over the trajectories held at each output (the rows are the held atom's p: one lost or ended reads
-/// nothing of them, not a zero), none with fewer than two held; A = |mean| + z·se + |next − mean|; booked at ε/√2 with
-/// the true A flagged beyond it.
+/// The account: those lost count zero, those failed not at all; A = |mean| + z·se + |next − mean|; booked at ε/√2
+/// with the true A flagged beyond it.
 #[test]
-fn the_account_reads_the_held_alone_and_caps_at_the_target_over_root_two() {
-    let read = vec![readings(vec![(1.0, 0.02, 0.021), (2.0, 0.02, 0.02)]), readings(vec![(1.0, 0.04, 0.04)]), readings(vec![(1.0, 0.0, 0.0)])];
+fn the_account_counts_the_lost_as_zero_and_caps_at_the_target_over_root_two() {
+    let read = vec![readings(vec![(1.0, 0.02, 0.021), (2.0, 0.02, 0.02)], None), readings(vec![(1.0, 0.04, 0.04)], Some(1.5)), readings(vec![(1.0, 0.0, 0.0)], None)];
     let summary = summarize(&read, &[0.0, 1.0, 2.0], 0);
     let (t1, rows1) = &summary[0];
     let r1 = rows1.as_ref().unwrap()[0];
@@ -106,8 +105,9 @@ fn the_account_reads_the_held_alone_and_caps_at_the_target_over_root_two() {
     assert!((r1.0 - 0.02).abs() < 1e-15 && (r1.2 - 0.001 / 3.0).abs() < 1e-15);
     let se = ((0.0f64 + 0.0004 + 0.0004) / 2.0 / 3.0).sqrt();
     assert!((r1.1 - se).abs() < 1e-15, "se {} against {se}", r1.1);
-    // t = 2: the first held alone (the second lost, the third ended): no reading, never a zero.
-    assert!(summary[1].1.is_none());
+    // t = 2: the first held, the second lost (zero), the third ended without a reading (not counted).
+    let r2 = summary[1].1.as_ref().unwrap()[0];
+    assert!((r2.0 - 0.01).abs() < 1e-15);
     let account = account_of(&summary);
     let a1 = r1.0 + CONFIDENCE * r1.1 + r1.2;
     let cap = POPULATION_TARGET / std::f64::consts::SQRT_2;
@@ -127,7 +127,7 @@ fn the_account_reads_the_held_alone_and_caps_at_the_target_over_root_two() {
 #[test]
 fn the_early_signal_flags_a_start_whose_next_order_outgrows_the_reading() {
     let start = |z4: f64, z6: f64| {
-        let mut r = readings(Vec::new());
+        let mut r = readings(Vec::new(), None);
         r.frozen[0][3] = z4;
         r.frozen[1][3] = z6;
         r
@@ -137,13 +137,14 @@ fn the_early_signal_flags_a_start_whose_next_order_outgrows_the_reading() {
     assert!(flag.starts_with(MODEL_INVALID) && flag.contains("2 个起点里 1 个"), "{flag}");
 }
 
-/// Groups are read ahead of the price while one not yet read holds atoms at an output whose A is unread (fewer than
-/// two held readings): one held at t = 2 so far, the next group holds one there; with two held at every output, or no
-/// group left holding any where A is unread, they are not.
+/// Groups are read ahead of the price while one not yet read counts at an output whose A is unread (fewer than two
+/// readings count there, a lost one counting as a zero): at t = 2 one reading counts so far (the other ended without
+/// one); a next group holding an atom there, or one lost before it, is read; one that ended before it without a loss is
+/// not, nor any where two readings count (one held, one lost) at every output.
 #[test]
-fn a_group_holding_atoms_where_the_error_is_unread_is_read() {
+fn a_group_counting_where_the_error_is_unread_is_read() {
     let zero = Vec3::default();
-    let path = |number: u64, times: &[f64]| Path { number, points: times.iter().map(|&t| (t, zero, zero)).collect(), lost: None };
+    let path = |number: u64, times: &[f64], lost: Option<f64>| Path { number, points: times.iter().map(|&t| (t, zero, zero)).collect(), lost };
     let reading = |read: Vec<Readings>, paths: Vec<Path>| Reading {
         f_model: None,
         hbar_over_mass: 1.0,
@@ -158,10 +159,13 @@ fn a_group_holding_atoms_where_the_error_is_unread_is_read() {
         points: 0,
         build_s: 0.0,
     };
-    let first = || vec![readings(vec![(1.0, 0.0, 0.0), (2.0, 0.0, 0.0)]), readings(vec![(1.0, 0.0, 0.0)])];
-    let paths = |next: &[f64]| (0..GROUP as u64).map(|k| path(k, &[0.0, 1.0, 2.0])).chain((0..GROUP as u64).map(|k| path(GROUP as u64 + k, if k == 0 { next } else { &[0.0] }))).collect::<Vec<_>>();
-    assert!(reading(first(), paths(&[0.0, 1.0, 2.0])).fills_unread());
-    assert!(!reading(first(), paths(&[0.0, 1.0])).fills_unread(), "no group left holds one at t = 2");
-    let both = vec![readings(vec![(1.0, 0.0, 0.0), (2.0, 0.0, 0.0)]), readings(vec![(1.0, 0.0, 0.0), (2.0, 0.0, 0.0)])];
-    assert!(!reading(both, paths(&[0.0, 1.0, 2.0])).fills_unread(), "every A read");
+    let first = || vec![readings(vec![(1.0, 0.0, 0.0), (2.0, 0.0, 0.0)], None), readings(vec![(1.0, 0.0, 0.0)], None)];
+    let paths = |next: &[f64], lost: Option<f64>| {
+        (0..GROUP as u64).map(|k| path(k, &[0.0, 1.0, 2.0], None)).chain((0..GROUP as u64).map(|k| if k == 0 { path(GROUP as u64, next, lost) } else { path(GROUP as u64 + k, &[0.0], None) })).collect::<Vec<_>>()
+    };
+    assert!(reading(first(), paths(&[0.0, 1.0, 2.0], None)).fills_unread());
+    assert!(reading(first(), paths(&[0.0, 1.0], Some(1.5))).fills_unread(), "one lost before t = 2 counts there, a zero");
+    assert!(!reading(first(), paths(&[0.0, 1.0], None)).fills_unread(), "no group left counts at t = 2");
+    let both = vec![readings(vec![(1.0, 0.0, 0.0), (2.0, 0.0, 0.0)], None), readings(vec![(1.0, 0.0, 0.0)], Some(1.5))];
+    assert!(!reading(both, paths(&[0.0, 1.0, 2.0], None)).fills_unread(), "every A read");
 }

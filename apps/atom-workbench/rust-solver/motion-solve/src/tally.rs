@@ -4,8 +4,8 @@
 //!
 //! - **The reading times** are the outputs (t = 0 among them), nothing else (FINAL §2.5).
 //! - **Per reading time**: every group's sums (`motion_stats::GroupSums`, the estimators' one input), the held
-//!   readings' ∫x dt summed with their count (X̄(t), `13_node.md` §4) and their lift tails summed (`Strict::lifted`,
-//!   a mean over the held atoms as the rows are). t = 0 reads the trajectory's start (`observe::observation`).
+//!   readings' ∫x dt summed with their count (X̄(t), `13_node.md` §4) and the lift's tail summed over the counted
+//!   trajectories (`Strict::lifted`). t = 0 reads the trajectory's start (`observe::observation`).
 //! - **Per listed output** (`result::listed`): the held atoms' (r, κ), for the distributions alone.
 //! - **The runs** stay, their readings emptied: the fate, the steps, the jumps, the photons, ∫x dt and the work.
 //! - **The paths**, only where asked (`keep_paths`: the pilot's first level, for the model error's reading, FINAL
@@ -38,8 +38,8 @@ pub(crate) struct Tally {
     sums: Vec<GroupSums>,
     /// Per reading time Σ of the held readings' ∫x dt (x_pop, x_T) and their count.
     deviation: Vec<((f64, f64), usize)>,
-    /// Per reading time Σ of the held readings' lift tails (their count: `deviation`'s).
-    lifted: Vec<f64>,
+    /// Per reading time Σ of the held readings' lift tails and the counted trajectories.
+    lifted: Vec<(f64, usize)>,
     /// The listed outputs' times and per listed time the held atoms' (r, κ).
     listed: Vec<f64>,
     samples: Vec<Vec<(Vec3, Vec3)>>,
@@ -56,7 +56,7 @@ impl Tally {
     pub fn new(times: Vec<f64>, listed: Vec<f64>, initial: Vec<f64>) -> Tally {
         let n = times.len();
         let samples = vec![Vec::new(); listed.len()];
-        Tally { times, sums: vec![GroupSums::new(initial.len()); n], deviation: vec![((0.0, 0.0), 0); n], lifted: vec![0.0; n], listed, samples, initial, runs: Vec::new(), paths: None }
+        Tally { times, sums: vec![GroupSums::new(initial.len()); n], deviation: vec![((0.0, 0.0), 0); n], lifted: vec![(0.0, 0); n], listed, samples, initial, runs: Vec::new(), paths: None }
     }
 
     /// The runs added from now on keep their paths (module documentation).
@@ -95,11 +95,17 @@ impl Tally {
             }
             let t = self.times[k];
             for run in &runs {
-                if let Some(r) = reading_at(&run.1, t) {
-                    let d = &mut self.deviation[k];
-                    d.0 = (d.0 .0 + r.deviation.0, d.0 .1 + r.deviation.1);
-                    d.1 += 1;
-                    self.lifted[k] += r.lifted;
+                let outcome = &run.1;
+                match reading_at(outcome, t) {
+                    Some(r) => {
+                        let d = &mut self.deviation[k];
+                        d.0 = (d.0 .0 + r.deviation.0, d.0 .1 + r.deviation.1);
+                        d.1 += 1;
+                        let l = &mut self.lifted[k];
+                        l.0 += r.lifted;
+                        l.1 += 1;
+                    }
+                    None => self.lifted[k].1 += matches!(outcome.fate, Fate::Lost { t: lost } if lost <= t) as usize,
                 }
             }
         }
@@ -171,15 +177,15 @@ impl Tally {
         }
     }
 
-    /// The lift's tail on the rows at t (`Strict::lifted`): the held readings' mean `Reading::lifted`, as the rows'
-    /// estimator (the held atom's populations) sums and counts them; zero where none is held (no rows read there).
+    /// The lift's tail on the shown rows at t (`Strict::lifted`): the held readings' `Reading::lifted` summed over the
+    /// counted trajectories -- those read at t, and those lost before it --, as the rows' estimator sums and counts
+    /// them; zero where none is counted.
     pub fn held_lift(&self, t: f64) -> f64 {
-        let k = self.at(t);
-        let held = self.deviation[k].1;
-        if held == 0 {
+        let (sum, counted) = self.lifted[self.at(t)];
+        if counted == 0 {
             0.0
         } else {
-            self.lifted[k] / held as f64
+            sum / counted as f64
         }
     }
 

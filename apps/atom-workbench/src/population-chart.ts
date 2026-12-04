@@ -5,9 +5,7 @@ import {POPULATION_TOLERANCE} from './types.js';
 import {UNREAD,errorPercent,outsideRuns,resultTolerance,sampleBeyond,sampleErrors} from './accuracy.js';
 import {LOSS_CURVE} from './population-selection.js';
 
-/** A curve's value is null at a sample it has no number for (a motion result's populations where fewer than two atoms
- * are held): a gap in its line, 读不出 in the readout -- never zero, never the sample before. */
-export interface PopulationPlot {timesUs:number[];populations:Record<string,(number|null)[]>;totalExcited:(number|null)[];mean?:MeanResult;
+export interface PopulationPlot {timesUs:number[];populations:Record<string,number[]>;totalExcited:number[];mean?:MeanResult;
   /** Per-sample error bounds (ui-design.md §6.16): samples above the solve's tolerance (ε, or the
    * semiclassical 3D motion's own target) are drawn, marked. */
   populationAccuracy?:{sampleErrors?:(number|null)[];requestedTolerance?:number;beyond?:number[]};}
@@ -70,10 +68,10 @@ export function populationLayout(result:PopulationPlot,ids:string[],options:Popu
   let error='';const times=result.timesUs;
   if(times.length<2)error='没有时间演化采样。';
   else if(times.some((t,i)=>!Number.isFinite(t)||t<0||(i>0&&t<=times[i-1]!)))error='时间采样无效，未绘制轨迹。';
-  else if([...ids.map(id=>result.populations[id]),result.totalExcited].some(values=>!values||values.length!==times.length||values.some(v=>v!==null&&!Number.isFinite(v))))error='求解结果缺少完整采样数据，未绘制轨迹。';
+  else if([...ids.map(id=>result.populations[id]),result.totalExcited].some(values=>!values||values.length!==times.length||values.some(v=>!Number.isFinite(v))))error='求解结果缺少完整采样数据，未绘制轨迹。';
   const minTime=times[0]??0,maxTime=times.at(-1)??1,span=maxTime-minTime;
   const unit=timeDisplayUnit(maxTime,options.timeUnit);
-  const peaks=ids.map(id=>Math.max(0,...(result.populations[id]??[]).filter((v):v is number=>v!==null&&Number.isFinite(v)))).filter(p=>p>0);
+  const peaks=ids.map(id=>Math.max(0,...(result.populations[id]??[]).filter(Number.isFinite))).filter(p=>p>0);
   const minPeak=peaks.length?Math.min(...peaks):1;
   const floorExponent=Math.max(-30,Math.min(-4,Math.floor(Math.log10(minPeak))-2)),floor=10**floorExponent;
   const x=(t:number)=>left+(t-minTime)/Math.max(1e-30,span)*(right-left);
@@ -92,15 +90,14 @@ export function populationChart(result:PopulationPlot,monitoredIds:string[],labe
   for(const tick of ticks)svg+=line(left,y(tick.p),right,y(tick.p),'stroke="#e1dfdd" stroke-width="1"')+text(left-12,y(tick.p)+4,tick.label,'text-anchor="end" font-size="12" fill="#6a6866"');
   for(let i=0;i<=4;i++){const t=g.minTime+(g.maxTime-g.minTime)*i/4;svg+=text(x(t),bottom+24,digits(t*g.unit.factor),'text-anchor="middle" font-size="12" fill="#6a6866"');}
   svg+=text(left,19,scale==='log'?'布居 p · 对数':'布居 p','font-size="12" fill="#6a6866"')+text(right,bottom+47,`t / ${g.unit.name}`,'text-anchor="end" font-size="12" fill="#6a6866"');
-  const series=(id:string,values:(number|null)[],color:string,aggregate=false)=>{
+  const series=(id:string,values:number[],color:string,aggregate=false)=>{
     const point=(i:number)=>`${x(result.timesUs[i]!).toFixed(4)},${y(values[i]!).toFixed(4)}`,initial=id===options.initialId;
     const title=`${aggregate?'所有激发态总布居':labels[id]??id}${initial?' · 初态':''}`,width=aggregate?1.4:initial?2.5:2;
-    // One polyline per stretch: a segment touching a sample above ε is dashed and faded; a sample with no number
-    // (null) is a gap, no segment touches it.
+    // One polyline per stretch: a segment touching a sample above ε is dashed and faded.
     const stretches:{from:number;to:number;outside:boolean}[]=[];
-    for(let i=0;i+1<values.length;i++){if(values[i]===null||values[i+1]===null)continue;const bad=outside(i)||outside(i+1),last=stretches.at(-1);if(last&&last.outside===bad&&last.to===i)last.to=i+1;else stretches.push({from:i,to:i+1,outside:bad});}
+    for(let i=0;i+1<values.length;i++){const bad=outside(i)||outside(i+1),last=stretches.at(-1);if(last&&last.outside===bad)last.to=i+1;else stretches.push({from:i,to:i+1,outside:bad});}
     let markup=stretches.map(s=>`<polyline data-series-id="${esc(id)}" points="${Array.from({length:s.to-s.from+1},(_,k)=>point(s.from+k)).join(' ')}" fill="none" stroke="${color}" stroke-width="${width}"${s.outside?' stroke-dasharray="4 3" stroke-opacity="0.55" class="outside-tolerance"':''}><title>${esc(s.outside?`${title}（估计误差超过 ${errorPercent(tolerance)}）`:title)}</title></polyline>`).join('');
-    if(scale==='log')for(const i of [0,values.length-1])if(values[i]!==null&&values[i]!<=g.floor)markup+=`<circle cx="${x(result.timesUs[i]!)}" cy="${bottom}" r="2.6" fill="white" stroke="${color}"><title>${esc(`${title}: ${populationValue(values[i]!)}（对数轴下界以下）`)}</title></circle>`;
+    if(scale==='log')for(const i of [0,values.length-1])if(values[i]!<=g.floor)markup+=`<circle cx="${x(result.timesUs[i]!)}" cy="${bottom}" r="2.6" fill="white" stroke="${color}"><title>${esc(`${title}: ${populationValue(values[i]!)}（对数轴下界以下）`)}</title></circle>`;
     return markup;
   };
   const tolerance=resultTolerance(result);
@@ -134,7 +131,7 @@ export function bindPopulationChart(host:HTMLElement,result:PopulationPlot,ids:s
   function show(next:number):void {
     index=clamp(next,0,result.timesUs.length-1);const t=result.timesUs[index]!,xx=g.x(t);
     cursor.replaceChildren(element('line',{x1:String(xx),x2:String(xx),y1:String(g.top),y2:String(g.bottom),stroke:'#a19f9d','stroke-width':'1'}));
-    for(const id of ids){const p=result.populations[id]![index]??null;if(p===null)continue;cursor.append(element('circle',{cx:String(xx),cy:String(g.y(p)),r:'3',fill:options.scale==='log'&&p<=g.floor?'white':populationColor(id),stroke:'white','stroke-width':'1.5'}));}
+    for(const id of ids){const p=result.populations[id]![index]!;cursor.append(element('circle',{cx:String(xx),cy:String(g.y(p)),r:'3',fill:options.scale==='log'&&p<=g.floor?'white':populationColor(id),stroke:'white','stroke-width':'1.5'}));}
     cursor.style.display='';
     const mean=result.mean?.converged&&result.mean.populations?result.mean:undefined;
     const meanLabel=options.meanLabel??'p̄(T)',error=sampleErrors(result)?.[index];
@@ -146,10 +143,9 @@ export function bindPopulationChart(host:HTMLElement,result:PopulationPlot,ids:s
     const head=mean?`<div class="readout-row readout-head"><span></span><span>p(t)</span><span>${esc(meanLabel)}</span></div>`:'';
     const meanOf=(id:string)=>{if(id!=='__excited__')return mean?.populations?.[id]??NaN;const excited=Object.entries(mean?.populations??{}).filter(([state])=>/^(D1|D2)-/.test(state));return excited.length?excited.reduce((sum,[,p])=>sum+p,0):NaN;};
     // A name too long for a narrow readout wraps after a " · ", never before one, and is never cut.
-    // A value with no number reads 读不出, never 0.
-    const row=(id:string,name:string,p:number|null,color:string)=>`<div class="readout-row${mean?'':' two'}" data-population-readout="${esc(id)}"><span class="readout-name" style="color:${color}">${esc(`${name}${id===options.initialId?' · 初态':''}`).replaceAll(' · ',' · ')}</span><span>${esc(p===null?UNREAD:populationValue(p))}</span>${mean?`<span class="readout-mean">${esc(populationValue(meanOf(id)))}</span>`:''}</div>`;
+    const row=(id:string,name:string,p:number,color:string)=>`<div class="readout-row${mean?'':' two'}" data-population-readout="${esc(id)}"><span class="readout-name" style="color:${color}">${esc(`${name}${id===options.initialId?' · 初态':''}`).replaceAll(' · ',' · ')}</span><span>${esc(populationValue(p))}</span>${mean?`<span class="readout-mean">${esc(populationValue(meanOf(id)))}</span>`:''}</div>`;
     const marked=sampleMark(!!options.reference?.[index]);
-    tooltip.innerHTML=`<div class="readout-time">t = ${digits(t*g.unit.factor)} ${g.unit.name}${marked}${accuracy}</div>${head}${ids.map(id=>row(id,labels[id]??id,result.populations[id]![index]??null,populationColor(id))).join('')}${options.showTotalExcited===false?'':row('__excited__','激发态合计',result.totalExcited[index]??null,'#808080')}${mean?`<p class="note wrap">${esc(meanLabel)} 一列是时刻 T 的相位平均布居（只平均掉拍频与光频微运动），不是瞬时布居。</p>`:''}${meanOutside}`;
+    tooltip.innerHTML=`<div class="readout-time">t = ${digits(t*g.unit.factor)} ${g.unit.name}${marked}${accuracy}</div>${head}${ids.map(id=>row(id,labels[id]??id,result.populations[id]![index]!,populationColor(id))).join('')}${options.showTotalExcited===false?'':row('__excited__','激发态合计',result.totalExcited[index]!,'#808080')}${mean?`<p class="note wrap">${esc(meanLabel)} 一列是时刻 T 的相位平均布居（只平均掉拍频与光频微运动），不是瞬时布居。</p>`:''}${meanOutside}`;
     tooltip.hidden=false;tooltip.dataset.sampleIndex=String(index);tooltip.style.maxHeight=`${Math.max(100,host.clientHeight-35)}px`;
     // Beside the cursor, on its wider side, never over it: in a narrow chart the readout wraps
     // to that side's width, so the pointer stays on the plot and keeps moving the cursor.

@@ -52,10 +52,10 @@ fn held_deviation_is_the_held_atoms_mean_to_the_time() {
     assert_eq!(t.held_deviation(2.5), (0.0, 0.0));
 }
 
-/// The lift's tail at a time (AUDIT2_FINAL; `13_node.md` §3.2): the held readings' mean bound (`Reading::lifted`), as
-/// the rows -- the held atom's p -- are read: one lost or failed before the time reads nothing.
+/// The lift's tail at a time (AUDIT2_FINAL; `13_node.md` §3.2): the held readings' bounds (`Reading::lifted`) over the
+/// counted trajectories -- one lost before the time counts, with no rows.
 #[test]
-fn held_lift_is_the_held_readings_mean() {
+fn held_lift_is_over_the_counted_trajectories() {
     let at = |t: f64, lifted: f64| Reading { lifted, ..reading(t, vec![1.0], [0.0; 3]) };
     let runs = vec![
         (trajectory(0, 3.0), outcome(Fate::Held, vec![at(1.0, 0.002), at(2.0, 0.004)], 0.0, 0, 0.0)),
@@ -65,7 +65,7 @@ fn held_lift_is_the_held_readings_mean() {
     ];
     let t = tally(runs, &[1.0, 2.0, 2.5]);
     assert!((t.held_lift(1.0) - 0.004).abs() < 1e-15);
-    assert!((t.held_lift(2.0) - 0.003).abs() < 1e-15, "the lost one and the failed one not read");
+    assert!((t.held_lift(2.0) - 0.002).abs() < 1e-15, "the lost one counted, its rows none; the failed one not");
     assert_eq!(t.held_lift(2.5), 0.0);
     assert_eq!(observation_at(&t.runs[3], 1.0).status, Status::Uncounted);
 }

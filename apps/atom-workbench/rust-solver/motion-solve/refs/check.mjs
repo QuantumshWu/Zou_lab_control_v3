@@ -208,6 +208,10 @@ export function check(e,result,request){
   const r=result,m=r.motion??{},N=m.trajectories??NaN,loss=m.lossProbability??[],errors=r.populationAccuracy?.sampleErrors??[];
   const tLedger=r.diagnostics?.approximations?.totals?.temperature?.error??0,mass=request?.model?.motion?.massKg;
   const k=s=>r.states.indexOf(s),held=i=>N*(1-(loss[i]??0));
+  // The expectations' populations are the held atom's p; a motion result's rows are P = p·(1 − L) (FINAL §2.6), its
+  // sample error E bounding P's and L's errors there: p = P/(1 − L), |δp| ≤ E·(1 + p)/(1 − L) (δp = (δP + p·δL)/(1 − L)).
+  // None where every atom is lost.
+  const kept=i=>r.motion?1-(loss[i]??0):1,heldShare=(P,i)=>kept(i)>0?P/kept(i):undefined,heldError=(E,x,i)=>r.motion?E*(1+x)/kept(i):E;
   // The degrees of freedom of T's jackknife at an output (the header): the most groups its held atoms lie in, less one.
   const G=Number(/每 (\d+) 条一组/.exec(r.diagnostics?.method??'')?.[1]),freedom=i=>G>0?Math.max(1,Math.min(N/G,held(i))-1):Infinity;
   const temperature=(s,i)=>{
@@ -225,8 +229,8 @@ export function check(e,result,request){
     for(const o of outputs){
       let x,se,claim=null,nu=Infinity;const i=o.i;
       switch(s.quantity){
-        case 'population':x=r.populations[i][k(s.state)];se=Math.sqrt(x*(1-x)/held(i));claim=split(errors[i],se);break;
-        case 'group':x=s.states.reduce((t,st)=>t+r.populations[i][k(st)],0);se=Math.sqrt(Math.max(0,x*(1-x))/held(i));claim=split(errors[i],se);break;
+        case 'population':x=heldShare(r.populations[i][k(s.state)],i);if(x===undefined)break;se=Math.sqrt(x*(1-x)/held(i));claim=split(heldError(errors[i],x,i),se);break;
+        case 'group':x=heldShare(s.states.reduce((t,st)=>t+r.populations[i][k(st)],0),i);if(x===undefined)break;se=Math.sqrt(Math.max(0,x*(1-x))/held(i));claim=split(heldError(errors[i],x,i),se);break;
         case 'loss':x=loss[i];se=Math.sqrt(x*(1-x)/N);claim=split(errors[i],se);break;
         case 'T':{({x,se}=temperature(s,i));nu=freedom(i);claim={fixed:tLedger*x,random:quantile(BEYOND,nu)*se,freedom:nu};
           if(s.regime==='classical'&&!m.classical[i])o.judge=false;break;}

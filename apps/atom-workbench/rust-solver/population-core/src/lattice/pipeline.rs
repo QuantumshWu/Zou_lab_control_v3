@@ -235,10 +235,15 @@ impl Progress{
 }
 
 /// Euclidean projection of real values onto the probability simplex.
-pub fn simplex(values:&[f64])->Vec<f64>{
+pub fn simplex(values:&[f64])->Vec<f64>{simplex_of(values,1.)}
+
+/// Euclidean projection of real values onto {x ≥ 0, Σx = `mass`} (`mass` ≥ 0; at 0 every value 0): the motion
+/// solver's rows P = E[held·ρ], whose mass is the held share 1 − L.
+pub fn simplex_of(values:&[f64],mass:f64)->Vec<f64>{
+    if mass<=0.{return vec![0.;values.len()];}
     let mut sorted=values.to_vec();sorted.sort_by(|a,b|b.total_cmp(a));
     let(mut sum,mut threshold)=(0.,0.);
-    for(index,&value)in sorted.iter().enumerate(){sum+=value;let candidate=(sum-1.)/(index+1)as f64;if value>candidate{threshold=candidate;}else{break;}}
+    for(index,&value)in sorted.iter().enumerate(){sum+=value;let candidate=(sum-mass)/(index+1)as f64;if value>candidate{threshold=candidate;}else{break;}}
     values.iter().map(|x|(x-threshold).max(0.)).collect()
 }
 

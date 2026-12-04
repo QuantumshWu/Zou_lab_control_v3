@@ -3,9 +3,9 @@
 //!
 //! **Outputs are expectations** (§2.1), A_k = 1{held at t_k}:
 //! - the loss L_k = E[1 − A_k], never decreasing;
-//! - the rows: the held atom's populations p_{s,k} = E[A_k·ρ_s(t_k)]/E[A_k] (FINAL §2.6, the conditional population:
-//!   what is shown, booked, chased and judged), a ratio of two means over the counted trajectories, read where at
-//!   least two atoms are held (as T);
+//! - the rows P_{s,k} = E[A_k·ρ_s(t_k)] (FINAL §2.6: the probability of being held and in state s, what is shown,
+//!   booked, chased and judged; Σ_s P_s + L = 1, 0 where every atom is lost); the held atom's populations
+//!   p = P/(1 − L) follow from both;
 //! - per axis T_a = (ħ²/m·k_B)·⟨Var κ_a⟩, the held atoms' variance about the cloud's own motion: the window one trap
 //!   period of the axis wide, cut at t = 0; the cloud's motion taken out by the window's Legendre polynomials
 //!   (Parseval), ⟨κ̄²⟩ = Σ_ℓ (2ℓ + 1)·c̄_ℓ², the degree p fixed by the external contract (`21_open.md` item 3);
@@ -14,13 +14,12 @@
 //!   Legendre coefficients, 2Σ_{ℓ odd}(2ℓ + 1)c_ℓ/2h; no push at t = 0;
 //! - n̄_a = E_a/ħω_a − ½; the velocity and position distributions on the contract's bins.
 //!
-//! **Estimators** (§2.2): the loss the counted trajectories' sample mean; the rows the held atoms' mean ΣAρ/ΣA (the
-//! ratio estimator, its delete-a-group jackknife the ratio's); T's mean-square term the U statistic
+//! **Estimators** (§2.2): rows and loss the counted trajectories' sample mean (a lost trajectory's row a zero); T's
+//! mean-square term the U statistic
 //! ((Σx)² − Σx²)/(n(n − 1)), unbiased, T ≥ 0.
 //!
 //! **Counting** (§2.3): a trajectory counts at an output when it has a result there (held or lost); a failed one does
-//! not after it ended. An uncounted share u moves the loss by at most u and the held atom's p by at most u/(h + u),
-//! h the held share of all (they could all be held, at any ρ), booked whole (`Strict`, motion-solve). T's bound ("份额移动"):
+//! not after it ended. An uncounted share u moves a probability by at most u, booked whole. T's bound ("份额移动"):
 //! k_B|T_Q − T_P| ≤ w·(a + max(‖x̄_P‖, min(a, ‖x̄_P‖ + 2aw)))², a = √(2K_max), w the unresolved, uncounted and dropped
 //! D/(n − D) shares summed; the total T the three axes' mean.
 //!
@@ -149,9 +148,8 @@ pub struct Outputs {
     pub t: f64,
     /// The loss L; where no trajectory is counted, 0 with no SE and no group (the uncounted share is then 1).
     pub loss: Estimate,
-    /// The rows p_s (32), the held atom's populations: each none with fewer than two held atoms (no estimate: never 0,
-    /// never the value before).
-    pub rows: Vec<Option<Estimate>>,
+    /// The shown rows P_s (32), as the loss where none is counted.
+    pub rows: Vec<Estimate>,
     /// T_a (µK) per lab axis, none with fewer than two held atoms.
     pub temperature: [Option<Estimate>; 3],
     pub temperature_total: Option<Estimate>,
@@ -292,9 +290,9 @@ impl Sums {
     fn loss(&self) -> Option<f64> {
         (self.counted > 0.0).then(|| 1.0 - self.held / self.counted)
     }
-    /// p_s = ΣAρ_s/ΣA over the held atoms, with at least two of them (as T: one atom's ρ is no estimate of a mean).
+    /// P_s = ΣAρ_s over the counted trajectories (a lost one adds zero): 0 where every one is lost.
     fn row(&self, s: usize) -> Option<f64> {
-        (self.held >= 2.0).then(|| self.rows[s] / self.held)
+        (self.counted > 0.0).then(|| self.rows[s] / self.counted)
     }
     /// T_a (µK): (ħ/m)/(k_B/ħ)·(mean⟨κ²⟩ − Σ_ℓ (2ℓ + 1)·U_ℓ), U_ℓ the U statistic of (E c_ℓ)². Exactly ≥ 0 (Bessel's
     /// inequality per atom, Σ_ℓ (2ℓ + 1)c_ℓ² ≤ ⟨κ²⟩, and (Σx)² ≤ nΣx²); a round-off below zero reads 0.
@@ -357,7 +355,7 @@ fn values_of(t: f64, s: &Sums, context: &Context) -> Outputs {
     Outputs {
         t,
         loss: value(s.loss()).unwrap_or(none),
-        rows: (0..s.rows.len()).map(|r| value(s.row(r))).collect(),
+        rows: (0..s.rows.len()).map(|r| value(s.row(r)).unwrap_or(none)).collect(),
         temperature: std::array::from_fn(|a| value(s.temperature(a, hm))),
         temperature_total: value(s.temperature_total(hm)),
         velocity: std::array::from_fn(|a| value(s.velocity(a, hm))),
@@ -371,8 +369,8 @@ fn values_of(t: f64, s: &Sums, context: &Context) -> Outputs {
 /// Every group's sums at one time (FINAL_8state_pipeline §2.5: the readings reduced per group as the trajectories
 /// finish, the trajectories' readings let go): an observation added at a time, in the runs' order within each group.
 /// `estimate` and `estimate_leaves` are these sums' -- the one way the estimators read observations. The rows' count
-/// is the request's, fixed when the sums are made, so a time at which no atom is held still has its rows (each none:
-/// no estimate) and its loss (1).
+/// is the request's, fixed when the sums are made, so a time at which no atom is held still has its rows (each 0) and
+/// its loss (1).
 #[derive(Clone, Debug)]
 pub struct GroupSums {
     per_group: Vec<Sums>,
@@ -449,7 +447,7 @@ fn finish(t: f64, per_group: Vec<Sums>, rows: usize, mut work: f64, context: &Co
     let outputs = Outputs {
         t,
         loss: jackknifed(&all, &leaves, counting, Sums::loss).unwrap_or(none),
-        rows: (0..rows).map(|s| jackknifed(&all, &leaves, holding, |x| x.row(s))).collect(),
+        rows: (0..rows).map(|s| jackknifed(&all, &leaves, counting, |x| x.row(s)).unwrap_or(none)).collect(),
         temperature: std::array::from_fn(|a| jackknifed(&all, &leaves, holding, |x| x.temperature(a, hm))),
         temperature_total: jackknifed(&all, &leaves, holding, |x| x.temperature_total(hm)),
         velocity: std::array::from_fn(|a| jackknifed(&all, &leaves, holding, |x| x.velocity(a, hm))),

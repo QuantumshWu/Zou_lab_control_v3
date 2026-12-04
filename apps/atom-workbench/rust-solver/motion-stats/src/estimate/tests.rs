@@ -113,8 +113,8 @@ fn the_estimators_read_hand_made_atoms() {
     // The loss: 3 lost of 9 counted; its leave-one-group-out values are all 1/3.
     assert!(close(out.loss.value, 1.0 / 3.0, 1e-15) && out.loss.se.unwrap() < 1e-15 && out.loss.groups == 3);
     assert!(close(out.uncounted, 0.1, 1e-15));
-    // The rows: the held atoms' mean (the conditional population), 0.25 whatever the loss.
-    assert!(close(out.rows[2].unwrap().value, 0.25, 1e-15) && out.rows[2].unwrap().se.unwrap() < 1e-15);
+    // The rows: P = E[A·ρ] over the counted trajectories, a lost one a zero (6 held of 9 at 0.25).
+    assert!(close(out.rows[2].value, 0.25 * 6.0 / 9.0, 1e-15));
     let flat: Vec<f64> = alphas.iter().flatten().copied().collect();
     let n = flat.len() as f64;
     let mean = flat.iter().sum::<f64>() / n;
@@ -166,11 +166,11 @@ fn temperature_is_never_negative_and_needs_two_atoms() {
     assert!(close(zero.temperature[0].unwrap().value, v / KT_PER_UK, 1e-12));
 }
 
-/// No atom held, every trajectory counted (all lost): the loss is 1, a number with its SE; the rows -- the held atom's
-/// populations -- have no estimate (none, never 0), as T, the velocity, the push, n̄ and the path; their count is the
-/// sums'. One atom held: still no rows, no T (one atom's ρ is no mean); two: the rows read.
+/// No atom held, every trajectory counted (all lost): the loss is 1 and the rows P = E[A·ρ] are 0, numbers with their
+/// SE, their count the sums'; T, the velocity, the push, n̄ and the path -- the held atoms' -- have no estimate. One
+/// atom held: the rows read (P over every counted trajectory), still no T (one atom's ρ is no mean); two: T reads.
 #[test]
-fn a_level_with_fewer_than_two_atoms_held_reads_no_rows() {
+fn a_level_with_fewer_than_two_atoms_held_reads_its_rows_not_its_temperature() {
     let lost: Vec<Observation> = (0..3).flat_map(|g| (0..2).map(move |_| Observation { group: g, status: Status::Lost, rows: vec![], r: [0.0; 3], kappa: [0.0; 3], windows: [None, None, None] })).collect();
     let mut sums = GroupSums::new(4);
     for o in &lost {
@@ -178,9 +178,9 @@ fn a_level_with_fewer_than_two_atoms_held_reads_no_rows() {
     }
     let context = Context { hbar_over_mass: 1.0, trap_frequencies: [1.0; 3] };
     let (all, leaves, _) = sums.estimate_leaves(5.0, 3, &context);
-    assert_eq!(all.rows, vec![None; 4]);
+    assert!(all.rows.len() == 4 && all.rows.iter().all(|r| r.value == 0.0 && r.se == Some(0.0) && r.groups == 3), "{:?}", all.rows);
     assert!(all.loss.value == 1.0 && all.loss.se == Some(0.0));
-    assert!(leaves.iter().all(|l| l.rows == vec![None; 4] && l.loss.value == 1.0));
+    assert!(leaves.iter().all(|l| l.rows.iter().all(|r| r.value == 0.0) && l.loss.value == 1.0));
     assert!(all.temperature.iter().chain(&all.velocity).chain(&all.push).all(Option::is_none) && all.temperature_total.is_none());
     assert!(all.occupation.iter().chain(&all.path).all(Option::is_none));
     let with = |held: usize| {
@@ -191,10 +191,10 @@ fn a_level_with_fewer_than_two_atoms_held_reads_no_rows() {
         s.estimate(5.0, 3, &context).0
     };
     let one = with(1);
-    assert!(one.rows.iter().all(Option::is_none) && one.temperature[0].is_none(), "one atom held: no rows, no T");
+    assert!(one.rows.iter().all(|r| close(r.value, 0.25 / 6.0, 1e-15)) && one.temperature[0].is_none(), "one atom held: rows, no T");
     assert!(one.loss.value > 0.8 && one.occupation[0].is_some());
     let two = with(2);
-    assert!(two.rows.iter().all(|r| r.is_some_and(|r| r.value == 0.25)), "{:?}", two.rows);
+    assert!(two.rows.iter().all(|r| close(r.value, 0.25 * 2.0 / 6.0, 1e-15)) && two.temperature[0].is_some(), "{:?}", two.rows);
 }
 
 /// Two runs on the same observations are bit-for-bit the same.
@@ -238,7 +238,7 @@ fn the_leave_outs_are_the_outputs_without_the_group() {
             _ => false,
         };
         assert!(near(Some(leave.loss), Some(want.loss)));
-        assert!(leave.rows.iter().zip(&want.rows).all(|(a, b)| near(*a, *b)));
+        assert!(leave.rows.iter().zip(&want.rows).all(|(a, b)| near(Some(*a), Some(*b))));
         assert!((0..3).all(|a| near(leave.temperature[a], want.temperature[a]) && near(leave.velocity[a], want.velocity[a]) && near(leave.push[a], want.push[a])));
         assert!(near(leave.temperature_total, want.temperature_total));
     }

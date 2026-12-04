@@ -382,8 +382,9 @@ mod tests {
         assert!(ledger["totals"]["population"]["target"].is_number() && ledger["items"].is_array());
     }
     /// Every atom lost (R9_PUSH: radiation pressure far beyond the trap's force pushes the atoms out within the scene's own 200 us): the loss
-    /// one from the output every atom has left by and never decreasing, the rows, T and the mean velocity null there --
-    /// no estimate, never zero or the value before --, outside the validated regime, and the hint from when.
+    /// one from the output every atom has left by and never decreasing, the rows P (held and in a state) 0 there, T and
+    /// the mean velocity null -- no estimate, never zero or the value before --, outside the validated regime, and the
+    /// hint from when.
     #[test]
     fn a_motion_whose_every_atom_is_lost_reports_the_loss() {
         let mut line = scene("R9_PUSH", 200., 41);
@@ -396,7 +397,7 @@ mod tests {
         assert!(loss.windows(2).all(|w| w[1] >= w[0]), "{loss:?}");
         let gone = loss.iter().position(|&l| l == 1.).unwrap_or_else(|| panic!("every atom leaves within the run: {loss:?}"));
         let rows = result["populations"].as_array().unwrap();
-        assert!(rows[gone..].iter().all(Value::is_null), "no atom held: the rows have no estimate, null");
+        assert!(rows[gone..].iter().all(|r| r.as_array().is_some_and(|r| r.iter().all(|x| x.as_f64() == Some(0.)))), "no atom held: every P is 0");
         assert!(rows[0].is_array());
         let classical = result["motion"]["classical"].as_array().unwrap();
         assert!(classical[gone..].iter().all(|c| c == false), "{classical:?}");

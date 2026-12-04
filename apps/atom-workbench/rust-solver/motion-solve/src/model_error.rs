@@ -12,9 +12,8 @@
 //!   points: δ ← d + e^{Λ_G Δ}(δ − d), d and Λ_G the earlier point's, δ = 0 at the start; at each output read
 //!   N_m(g + δ_m) − N_G(g) per state -- N_m the populations of the series at order m (`Series::populations`), N_G G's own
 //!   (its ground diagonal and the lift's excited diagonal, `ground_populations`).
-//! - **At each output and state**, over the trajectories held there (the rows are the held atom's populations p,
-//!   FINAL §2.6; a lost trajectory reads nothing of them, it is not a zero; fewer than two held: no reading, the look's
-//!   A unread): the reading = the mean at m = 4; its own error = `CONFIDENCE` × its standard error
+//! - **At each output and state**, over the trajectories counted there (those held, read; those lost before it, zero:
+//!   a shown row is E[held·ρ]): the reading = the mean at m = 4; its own error = `CONFIDENCE` × its standard error
 //!   + |mean at m = 6 − mean at m = 4| (the series' next order); A = |reading| + its own error.
 //! - **Group by group** (`GROUP` trajectories) by the least total work (`Reading::more`): the first group after the
 //!   pilot's first level (its starts give the early signal, its A the pilot's prices); another only where the
@@ -62,7 +61,7 @@ pub(crate) struct Path {
     pub number: u64,
     /// (t, r, κ): the start at t = 0, then each output it is held at, ascending.
     pub points: Vec<(f64, Vec3, Vec3)>,
-    /// Where it was lost: no reading from then on.
+    /// Where it was lost: it counts zero at the outputs from then on.
     pub lost: Option<f64>,
 }
 
@@ -71,6 +70,7 @@ pub(crate) struct Path {
 struct Readings {
     at: Vec<(f64, [[f64; STATES]; 2])>,
     frozen: [[f64; STATES]; 2],
+    lost: Option<f64>,
 }
 
 /// One point's parts (module documentation).
@@ -274,7 +274,7 @@ fn carried(path: &Path, points: Vec<Point>, frozen: [[f64; STATES]; 2]) -> (Read
         }
         at.push((path.points[i].0, reading));
     }
-    (Readings { at, frozen }, work)
+    (Readings { at, frozen, lost: path.lost }, work)
 }
 
 /// One group's paths read, their points made in parallel (module documentation). Per path its readings or the reason
@@ -316,10 +316,9 @@ fn read_group(g_model: &Model, f_model: &Model, hbar_over_mass: f64, paths: &[Pa
     (out, work)
 }
 
-/// Per output after t = 0 and state: (the reading, its standard error, the next order's change), the means over the
-/// trajectories held there -- the rows are the held atom's populations (FINAL §2.6), so a lost trajectory is no
-/// reading of them, not a zero --; the standard errors carried to `more` trajectories more as N^{−1/2}. None at an
-/// output fewer than two read trajectories are held at (no reading: the look's A is unread, never zero).
+/// Per output after t = 0 and state: (the reading, its standard error, the next order's change, the trajectories
+/// counted), from the trajectories read; the standard errors carried to `more` trajectories more as N^{−1/2}. None
+/// at an output fewer than two trajectories count at.
 type Summary = Vec<(f64, Option<Vec<(f64, f64, f64)>>)>;
 
 fn summarize(read: &[Readings], times: &[f64], more: usize) -> Summary {
@@ -327,16 +326,23 @@ fn summarize(read: &[Readings], times: &[f64], more: usize) -> Summary {
         .iter()
         .filter(|&&t| t > 0.0)
         .map(|&t| {
-            let held: Vec<&[[f64; STATES]; 2]> = read.iter().filter_map(|r| r.at.binary_search_by(|x| x.0.total_cmp(&t)).ok().map(|i| &r.at[i].1)).collect();
-            let n = held.len();
+            let counted: Vec<Option<&[[f64; STATES]; 2]>> = read
+                .iter()
+                .filter_map(|r| match r.at.binary_search_by(|x| x.0.total_cmp(&t)) {
+                    Ok(i) => Some(Some(&r.at[i].1)),
+                    Err(_) => counts(false, r.lost, t).then_some(None),
+                })
+                .collect();
+            let n = counted.len();
             if n < 2 {
                 return (t, None);
             }
+            let value = |c: &Option<&[[f64; STATES]; 2]>, k: usize, s: usize| c.map_or(0.0, |x| x[k][s]);
             let rows = (0..STATES)
                 .map(|s| {
-                    let mean4 = held.iter().map(|c| c[0][s]).sum::<f64>() / n as f64;
-                    let mean6 = held.iter().map(|c| c[1][s]).sum::<f64>() / n as f64;
-                    let var = held.iter().map(|c| (c[0][s] - mean4).powi(2)).sum::<f64>() / (n - 1) as f64;
+                    let mean4 = counted.iter().map(|c| value(c, 0, s)).sum::<f64>() / n as f64;
+                    let mean6 = counted.iter().map(|c| value(c, 1, s)).sum::<f64>() / n as f64;
+                    let var = counted.iter().map(|c| (value(c, 0, s) - mean4).powi(2)).sum::<f64>() / (n - 1) as f64;
                     let se = (var / (n + more) as f64).sqrt();
                     (mean4, se, (mean6 - mean4).abs())
                 })
@@ -344,6 +350,11 @@ fn summarize(read: &[Readings], times: &[f64], more: usize) -> Summary {
             (t, Some(rows))
         })
         .collect()
+}
+
+/// Whether a trajectory counts at output t: held there (`held`), or lost at or before it (a zero of P = E[held·ρ]).
+fn counts(held: bool, lost: Option<f64>, t: f64) -> bool {
+    held || lost.is_some_and(|lost| lost <= t)
 }
 
 /// A = |reading| + `CONFIDENCE`·se + the next order's change.
@@ -480,9 +491,9 @@ impl Reading {
     /// `price` the count on an account (none: no room or beyond the cap, counted at `MOST_TRAJECTORIES`), the standard
     /// errors carried a group on -- times `per_trajectory` beyond the last group's work. Where `price` has no count
     /// either way, this ledger cannot tell: the reading stops for now. Before the price, groups are read while one not
-    /// yet read holds atoms at an output whose A is still unread (fewer than two held readings): an unread A leaves its
-    /// rows unread (never booked as zero), which no count prices, and one group costs its points alone (S2 5 ms: 0.09 s
-    /// a group, against outputs 32–81 unread on the first group). `beat` called after each group. Work: the groups'.
+    /// yet read counts at an output whose A is still unread (fewer than two readings count there, `summarize`): an
+    /// unread A leaves its rows unread (never booked as zero), which no count prices. With the lost counted as zeros
+    /// that is an output whose readings failed. `beat` called after each group. Work: the groups'.
     pub fn more(&mut self, g_model: &Model, price: &dyn Fn(&ModelAccount) -> Option<usize>, per_trajectory: f64, beat: &mut dyn FnMut()) -> Work {
         let mut work = Work::default();
         while self.f_model.is_some() && self.groups * GROUP < self.paths.len() && self.fills_unread() {
@@ -504,13 +515,15 @@ impl Reading {
         work
     }
 
-    /// Whether a group not yet read holds an atom at an output where fewer than two readings are held so far (its A
-    /// unread): the groups are read in order, so the next is read while any later one may fill such an output.
+    /// Whether a group not yet read counts at an output where fewer than two readings count so far (its A unread; one
+    /// rule with `summarize`, `counts`): the groups are read in order, so the next is read while any later one may fill
+    /// such an output.
     fn fills_unread(&self) -> bool {
         let next = &self.paths[(self.groups * GROUP).min(self.paths.len())..];
-        let at = |points: &[(f64, Vec3, Vec3)], t: f64| points.binary_search_by(|x| x.0.total_cmp(&t)).is_ok();
+        let held = |at: &[(f64, Vec3, Vec3)], t: f64| at.binary_search_by(|x| x.0.total_cmp(&t)).is_ok();
         self.times.iter().filter(|&&t| t > 0.0).any(|&t| {
-            self.read.iter().filter(|r| r.at.binary_search_by(|x| x.0.total_cmp(&t)).is_ok()).count() < 2 && next.iter().any(|p| at(&p.points, t))
+            self.read.iter().filter(|r| counts(r.at.binary_search_by(|x| x.0.total_cmp(&t)).is_ok(), r.lost, t)).count() < 2
+                && next.iter().any(|p| counts(held(&p.points, t), p.lost, t))
         })
     }
 

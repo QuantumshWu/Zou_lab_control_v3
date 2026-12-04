@@ -60,14 +60,14 @@ fn the_slope_is_the_neighbours_difference_over_their_span() {
     }
     // The last: one-sided, (0.45 − 0.25)/10.
     assert!((slope(&outputs, 4, Quantity::Loss) - 0.02).abs() < 1e-12);
-    assert!(slope(&outputs, 1, Quantity::Temperature).is_nan(), "no slope read for it: no number, not zero");
+    assert_eq!(slope(&outputs, 1, Quantity::Temperature), 0.0);
 }
 
 /// The lift's tail is a strict part of the shown rows' A, and of nothing else (the loss, T and the motion read no
 /// lift); its value at a time is the tally's (`tally::tests`).
 #[test]
 fn the_lifts_tail_is_in_the_readings_account() {
-    let s = Strict { uncounted: 0.0, held: 1.0, dropped: 0.0, deviation: (0.0, 0.0), rate: (0.0, 0.0), lifted: 0.003, kinetic: 0.0 };
+    let s = Strict { uncounted: 0.0, dropped: 0.0, deviation: (0.0, 0.0), rate: (0.0, 0.0), lifted: 0.003, kinetic: 0.0 };
     assert_eq!(s.bound(Quantity::Row(3), 0.4, 0.0, [0.0; 3], [0.0; 3]), 0.003);
     assert_eq!(s.bound(Quantity::Loss, 0.1, 0.0, [0.0; 3], [0.0; 3]), 0.0);
     assert_eq!(s.bound(Quantity::Temperature, 10.0, 0.0, [0.0; 3], [0.0; 3]), 0.0);

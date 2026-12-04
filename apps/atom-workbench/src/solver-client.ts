@@ -135,16 +135,19 @@ function motionOf(job:Pick<Job,'settings'|'includeMean'>):MotionRequest|undefine
 export function normalizeDynamicsResult(data:any,scene:Scene,initial:string|InitialStateSpec=resolveInitialState(scene.dynamics),horizon:number=scene.dynamics.meanHorizonUs,motion?:MotionRequest):DynamicsResult{
   const invalid=(detail:string):never=>{throw new Error(`求解结果不完整或无效：${detail}；未绘制替代数据。`);};
   const bounded=(value:unknown,limit=Infinity)=>typeof value==='number'&&Number.isFinite(value)&&value>=0&&value<=limit;
-  const probabilities=(row:unknown,slack:number):row is number[]=>Array.isArray(row)&&row.length===32&&
-    row.every(p=>typeof p==='number'&&p>=-slack&&p<=1+slack)&&Math.abs(row.reduce((a:number,b:number)=>a+b,0)-1)<=5e-6;
+  // A probability vector of 32, summing to `mass` (null: its sum checked later).
+  const probabilities=(row:unknown,slack:number,mass:number|null=1):row is number[]=>Array.isArray(row)&&row.length===32&&
+    row.every(p=>typeof p==='number'&&p>=-slack&&p<=1+slack)&&(mass===null||Math.abs(row.reduce((a:number,b:number)=>a+b,0)-mass)<=5e-6);
   if(!data||typeof data!=='object'||Array.isArray(data))invalid('响应对象');
   if(data.modelSchema!==FULL_MODEL_SCHEMA||data.protocol!==NATIVE_PROTOCOL)invalid('模型版本不兼容，需要 rb87-full/2');
   const states=data.states as Level[],timesUs=data.timesUs as number[],rows=data.populations,d=data.diagnostics;
   if(!Array.isArray(states)||states.length!==32||new Set(states.map(s=>s?.id)).size!==32||states.some(s=>typeof s?.id!=='string'||!['ground','D1','D2'].includes(s.manifold)||!Number.isFinite(s.energyMHz)||!Number.isInteger(s.F)||!Number.isInteger(s.m)||s.m < -s.F||s.m>s.F||!(s.manifold==='D2'?[0,1,2,3]:[1,2]).includes(s.F)||s.id!==`${s.manifold}-${s.F}-${s.m}`))invalid('32 态元数据');
   if(!Array.isArray(timesUs)||timesUs[0]!==0||timesUs.some((t,i)=>!Number.isFinite(t)||(i>0&&t<=timesUs[i-1]!)))invalid('时间采样');
-  // Every row is a projected probability vector: no negative or >1 entries. A motion result's row is null where the
-  // held atom's populations have no estimate (fewer than two atoms held; never at t = 0, and listed unread below).
-  if(!Array.isArray(rows)||rows.length!==timesUs.length||!rows.every((row,k)=>probabilities(row,0)||(motion!==undefined&&k>0&&row===null)))invalid('布居矩阵');
+  // Every row is a projected probability vector: no negative or >1 entries.
+  // A motion block nobody asked for is refused first (its rows are P, not summing to one where atoms are lost); a
+  // motion result's rows sum to the held probability 1 − L, checked once its loss is read (below).
+  if(!motion&&data.motion!==undefined)invalid('运动结果');
+  if(!Array.isArray(rows)||rows.length!==timesUs.length||!rows.every(row=>probabilities(row,0,motion?null:1)))invalid('布居矩阵');
   if(!d||typeof d!=='object'||!bounded(d.traceError,5e-6)||!bounded(d.initialStateError,1e-10)||!bounded(d.elapsedMs))invalid('布居数值验证信息');
   // The first row is the requested initial state's diagonal in the returned basis: a mixture
   // as much as a single state. The model's own populations, when sent, must be the same.
@@ -163,8 +166,6 @@ export function normalizeDynamicsResult(data:any,scene:Scene,initial:string|Init
   // A motion result (semiclassical) states its own target; every other the population tolerance.
   const tolerance=motion?SEMICLASSICAL_POPULATION_TARGET:POPULATION_TOLERANCE;
   if(timesUs.length>1||data.populationAccuracy!==undefined)try{populationAccuracy=readPopulationAccuracy(data.populationAccuracy,timesUs.length,tolerance);}catch{invalid('布居精度元数据');}
-  // A row with no estimate has no error either: its sample is unread.
-  if(rows.some((row:unknown,k:number)=>row===null&&!populationAccuracy?.unread?.includes(k)))invalid('布居精度元数据');
   if(data.progress!==undefined&&data.progress!==true)invalid('进度标记');
   // A checkpoint may carry its run's estimate of the wall time left (ms, finite, ≥ 0); a final
   // result never does.
@@ -207,19 +208,19 @@ export function normalizeDynamicsResult(data:any,scene:Scene,initial:string|Init
   // ledger; any other result no motion.
   let motionResult:MotionResult|undefined;
   if(motion)try{motionResult=readMotionResult(data.motion,d,timesUs);}catch{invalid('运动结果');}
-  else if(data.motion!==undefined)invalid('运动结果');
+  // A motion result's rows are P, the probability that the atom is held and in each state: with the loss L (丢失) they
+  // add up to one.
+  const loss=motionResult?.lossProbability;
+  if(loss&&!rows.every((row:number[],k:number)=>probabilities(row,0,1-loss[k]!)))invalid('布居矩阵');
   // A motion result's state is read from its structured fields alone (`beyond`, `unread`); the ledger's `flagged` and
   // `hints` are sentences to show, never matched against it.
   const assumptions=data.assumptions;
   if(!Array.isArray(assumptions)||assumptions.some((text:unknown)=>typeof text!=='string'))invalid('模型假设');
-  // A motion result's rows are the held atom's internal populations: each becomes the probability
-  // that the atom is in that state and still held, p·(1 − L), so the 32 states and the loss L (丢失)
-  // add up to one. A row with no estimate stays null in every state and in the excited total.
-  const held=motionResult?.lossProbability.map(L=>1-L);
-  const populations:Record<string,(number|null)[]>=Object.fromEntries(states.map((state,i)=>[state.id,rows.map((row:number[]|null,k:number)=>row===null?null:row[i]!*(held?held[k]!:1))]));
-  const excited=states.filter(s=>s.manifold!=='ground'),active=drivingLasers(scene);
-  return {states,timesUs,populations,totalExcited:timesUs.map((_,i)=>rows[i]===null?null:excited.reduce((sum,s)=>sum+populations[s.id]![i]!,0)),
+  // Shown as the engine gives them, a motion result's P too (the engine's ledger books the same numbers).
+  const populations=Object.fromEntries(states.map((state,i)=>[state.id,rows.map((row:number[])=>row[i]!)]));
+  const active=drivingLasers(scene);
+  return {states,timesUs,populations,totalExcited:timesUs.map((_,i)=>states.filter(s=>s.manifold!=='ground').reduce((sum,s)=>sum+populations[s.id]![i]!,0)),
     activeLaserIds:active.map(l=>l.id),mean,...(horizonMeans?{horizonMeans}:{}),
-    metrics:{totalMs:d.elapsedMs,...(remaining!==undefined?{estimatedRemainingMs:remaining as number}:{})},validation:{maxTraceError:d.traceError,minPopulation:Math.min(...rows.filter((row:unknown)=>row!==null).flat())},
+    metrics:{totalMs:d.elapsedMs,...(remaining!==undefined?{estimatedRemainingMs:remaining as number}:{})},validation:{maxTraceError:d.traceError,minPopulation:Math.min(...rows.flat())},
     ...(populationAccuracy?{populationAccuracy,method:d.method}:{}),...(motionResult?{motion:motionResult}:{}),assumptions};
 }
