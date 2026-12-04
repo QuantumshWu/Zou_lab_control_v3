@@ -49,8 +49,6 @@ pub(crate) struct Closed {
     pub kap: [f64; MAXP],
     pub epsc: [f64; MAXP],
     pub lres: [usize; MAXP],
-    pub aggr: bool,
-    pub stay_est: f64,
     pub b_jt: Vec<f64>,
     pub b_er: Vec<f64>,
     pub b_ei: Vec<f64>,
@@ -90,8 +88,6 @@ impl Default for Closed {
             kap: [0.0; MAXP],
             epsc: [0.0; MAXP],
             lres: [0; MAXP],
-            aggr: false,
-            stay_est: 0.0,
             b_jt: vec![0.0; MAXM * MAXP],
             b_er: vec![0.0; MAXN * MAXM],
             b_ei: vec![0.0; MAXN * MAXM],
@@ -406,7 +402,6 @@ impl Closed {
         // be its mean and slope (l ≤ 1), which every smooth envelope fills and which say nothing of the truncation.
         let mut m = self.m_req.max(self.m_floor).max(4);
         let mut retries = 0;
-        self.aggr = false;
         let kick = loop {
             self.scale_now = scale;
             let (k, est) = self.kick_m(s0, s1, m);
@@ -425,16 +420,7 @@ impl Closed {
                 }
                 break k;
             }
-            // Meant: where the booked unresolved components (`stay_est`) are the larger part of the estimate (0.5),
-            // carry them to first order at the same m before raising m. As written it does nothing: `kick_m` does not
-            // read `aggr`, and the branch cannot be reached -- `stay_est` > 0 needs a component with ε² > b and
-            // `lres` > m − 1, but m ≥ `m_req` ≥ `lres` + 1 for every such component unless `m_req` is clipped at
-            // MAXM − 2, where the test above has already stopped the loop. Neither 0.5 nor `aggr` changes any result.
-            if !self.aggr && self.stay_est > 0.5 * est {
-                self.aggr = true;
-            } else {
-                m += 2;
-            }
+            m += 2;
             retries += 1;
         };
         self.m = m;
@@ -803,7 +789,6 @@ impl Closed {
         }
         self.b_jt = jt;
         est += stay * ssum;
-        self.stay_est = stay * ssum;
         // the fast components to first order. Bound per (pair p, component q, sign):
         // |y_a y_b|·ε_q·h·max env_p·min(2, 2/|κ'|)·fw_p (×2 off the diagonal). Per component the sum of its bounds
         // with min(…) ≤ 2 first; the components whose total fits are booked whole, the others term by term, the
