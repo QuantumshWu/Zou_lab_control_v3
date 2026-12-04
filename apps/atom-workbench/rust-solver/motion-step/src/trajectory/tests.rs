@@ -70,9 +70,9 @@ fn the_readings_change_no_trajectory() {
     }
 }
 
-/// A native request of the old engine's reference folder (`motion/refs/requests`), read as the old stepcost reads it.
+/// A native request of the old engine's reference folder (`motion-solve/refs/requests`), read as the old stepcost reads it.
 fn native(file: &str) -> motion_atom::Request {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../motion/refs/requests").join(file);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../motion-solve/refs/requests").join(file);
     let mut line: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     line["options"]["device"] = serde_json::json!("cpu");
     if let Some(forms) = line["model"]["motion"]["outsideForms"].as_array_mut() {

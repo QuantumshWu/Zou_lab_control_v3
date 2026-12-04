@@ -60,7 +60,7 @@ fn model_explicit_builds() {
 /// finite.
 #[test]
 fn model_builds_on_r1_tweezer() {
-    let line: serde_json::Value = serde_json::from_str(include_str!("../../../motion/refs/scenes/R1_TWEEZER.json")).unwrap();
+    let line: serde_json::Value = serde_json::from_str(include_str!("../../../motion-solve/refs/scenes/R1_TWEEZER.json")).unwrap();
     let request = motion_atom::Request::from_native(&line).expect("R1_TWEEZER");
     let (scene, atom, tweezer, _) = crate::fold::tests::setup_request(request);
     let (mut model, _) = Model::build(scene, atom, tweezer, ground(), 1000.0, &|_, _| 10.0).expect("the model");
@@ -255,7 +255,7 @@ fn model_time_pgc3d_nodes() {
 
 /// The old engine's PGC 3D request (`refs/requests/PGC3D_1ms.json`).
 pub(crate) fn pgc3d() -> (Arc<Scene>, Arc<Atom>, Arc<Tweezer>) {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../motion/refs/requests/PGC3D_1ms.json");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../motion-solve/refs/requests/PGC3D_1ms.json");
     let mut line: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     if let Some(forms) = line["model"]["motion"]["outsideForms"].as_array_mut() {
         for form in forms {

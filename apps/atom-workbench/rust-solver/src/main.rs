@@ -317,13 +317,13 @@ mod tests {
         assert!(solve(json!({"durationUs":0})).contains("must be a positive finite time"));
         assert!(solve(json!({"durationUs":1.5e7})).contains("The trajectory duration is limited to 10 s (requested 15 s)"));
     }
-    /// A reference scene's native line as the app builds it (motion/refs/scenes): R1_TWEEZER, the default tweezer alone;
+    /// A reference scene's native line as the app builds it (motion-solve/refs/scenes): R1_TWEEZER, the default tweezer alone;
     /// R9_PUSH, a sigma+ beam whose radiation pressure pushes every atom out of the trap. Shortened to `duration` us and
     /// `samples` outputs.
     fn scene(name: &str, duration: f64, samples: usize) -> Value {
         let text = match name {
-            "R1_TWEEZER" => include_str!("../motion/refs/scenes/R1_TWEEZER.json"),
-            _ => include_str!("../motion/refs/scenes/R9_PUSH.json"),
+            "R1_TWEEZER" => include_str!("../motion-solve/refs/scenes/R1_TWEEZER.json"),
+            _ => include_str!("../motion-solve/refs/scenes/R9_PUSH.json"),
         };
         let mut line: Value = serde_json::from_str(text).unwrap();
         line["options"]["durationUs"] = json!(duration);

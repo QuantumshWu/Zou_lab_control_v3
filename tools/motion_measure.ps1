@@ -4,7 +4,7 @@
 #       [-Worktree <path>] [-TargetDir <path>] [-MaxSeconds 300] [-MaxGB 8] [-NoTrace] [-NoBuild] [-Record]
 #       [-Affinity <hex mask>]  (the run's cores, e.g. 3C03 for this machine's six performance cores; with
 #       RAYON_NUM_THREADS set to their number)
-# - Scene: a request in apps\atom-workbench\rust-solver\motion\refs\requests, <Scene>.json or <Scene>_1ms.json.
+# - Scene: a request in apps\atom-workbench\rust-solver\motion-solve\refs\requests, <Scene>.json or <Scene>_1ms.json.
 # - Seed: the runs' seed (default the solve's own); another seed is another draw of the same request.
 # - The guard: over MaxSeconds (default 300) the run is killed, and the last stage-log lines and the stage it was
 #   in are printed; over MaxGB its allocations fail. Either way nothing is left running.
@@ -36,7 +36,7 @@ $ErrorActionPreference = 'Stop'
 if (-not $Worktree) { $Worktree = Get-ZlcCheckout }
 $workspace = Get-ZlcMotionWorkspace $Worktree
 if (-not $Request) {
-    $dir = Join-Path $workspace 'motion\refs\requests'
+    $dir = Join-Path $workspace 'motion-solve\refs\requests'
     $Request = @("$Scene.json", "$($Scene)_1ms.json") | ForEach-Object { Join-Path $dir $_ } | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
     if (-not $Request) { throw "No request for scene $Scene in $dir" }
 } else {

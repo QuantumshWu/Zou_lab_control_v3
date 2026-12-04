@@ -121,12 +121,12 @@ fn fold_point_doppler_series() {
 
 
 
-/// The app's own reference scene R1_TWEEZER (the default tweezer alone, `motion/refs/scenes`): `Tweezer::still` is
+/// The app's own reference scene R1_TWEEZER (the default tweezer alone, `motion-solve/refs/scenes`): `Tweezer::still` is
 /// finite, negative (a red tweezer lowers every ground state) and of the size of the two-level light shift
 /// |Ω|²/4Δ summed over the excited states, Σ_e |X_eg|²/(E_g + f − E_e) over the co- and counter-rotating terms.
 #[test]
 fn fold_tweezer_still_on_r1_tweezer() {
-    let line: serde_json::Value = serde_json::from_str(include_str!("../../../motion/refs/scenes/R1_TWEEZER.json")).unwrap();
+    let line: serde_json::Value = serde_json::from_str(include_str!("../../../motion-solve/refs/scenes/R1_TWEEZER.json")).unwrap();
     let request = motion_atom::Request::from_native(&line).expect("R1_TWEEZER");
     let (scene, atom, tweezer, _) = setup_request(request);
     let still = tweezer.still();
@@ -157,7 +157,7 @@ fn fold_tweezer_still_on_r1_tweezer() {
 #[test]
 #[ignore]
 fn fold_plan_pgc3d_counts() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../motion/refs/requests/PGC3D_1ms.json");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../motion-solve/refs/requests/PGC3D_1ms.json");
     let mut line: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     if let Some(forms) = line["model"]["motion"]["outsideForms"].as_array_mut() {
         for form in forms {
@@ -189,7 +189,7 @@ fn fold_plan_pgc3d_counts() {
 #[test]
 #[ignore]
 fn fold_point_pgc3d_time() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../motion/refs/requests/PGC3D_1ms.json");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../motion-solve/refs/requests/PGC3D_1ms.json");
     let mut line: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     if let Some(forms) = line["model"]["motion"]["outsideForms"].as_array_mut() {
         for form in forms {
@@ -474,7 +474,7 @@ fn fold_member_spread_bit_for_bit() {
 /// Hermitian part of every generator slot and every jump element, within 1e-7 of the class's largest gradient.
 #[test]
 fn fold_point_gradient_by_differences() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../motion/refs/requests/PGC3D_1ms.json");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../motion-solve/refs/requests/PGC3D_1ms.json");
     let mut line: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     if let Some(forms) = line["model"]["motion"]["outsideForms"].as_array_mut() {
         for form in forms {
@@ -553,7 +553,7 @@ fn fold_point_gradient_by_differences() {
 #[test]
 #[ignore]
 fn fold_point_table_road_pgc3d() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../motion/refs/requests/PGC3D_1ms.json");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../motion-solve/refs/requests/PGC3D_1ms.json");
     let mut line: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     if let Some(forms) = line["model"]["motion"]["outsideForms"].as_array_mut() {
         for form in forms {
@@ -727,7 +727,7 @@ fn fold_point_deviation_at_symmetry() {
 
 /// PGC 3D's request with its Q block alone folded: the scene, the atom and the plan (as `fold_point_table_road_pgc3d`).
 fn pgc3d_q_plan() -> (Arc<Scene>, Arc<Atom>, Arc<crate::fold::FoldPlan>) {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../motion/refs/requests/PGC3D_1ms.json");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../motion-solve/refs/requests/PGC3D_1ms.json");
     let mut line: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     if let Some(forms) = line["model"]["motion"]["outsideForms"].as_array_mut() {
         for form in forms {

@@ -1,7 +1,7 @@
 //! The measurement entry (a tool, tests only; run by `tools/motion_measure.ps1`): one request solved by `solve`, the
 //! stage log (`motion_core::trace`) on standard error and a fixed summary on standard output.
 //!
-//! - `ZLC_REQUEST` a contract request's JSON file (`Request::from_native`, e.g. motion/refs/requests/PGC3D_1ms.json).
+//! - `ZLC_REQUEST` a contract request's JSON file (`Request::from_native`, e.g. motion-solve/refs/requests/PGC3D_1ms.json).
 //! - `ZLC_SEED` the runs' seed (another draw of the same request; default the solve's `SEED`).
 //! - `ZLC_DUMP` a file the result's shown numbers and accounts are written to (JSON, `dump`).
 //! - `ZLC_TRACE=0` the stage log off (the summary's `digest` shows it changes no result).
