@@ -25,12 +25,16 @@ pub const CONFIDENCE: f64 = 2.0;
 pub const STEP_SHARE: f64 = square_root(1.0 / (1.0 + 2.0 * ORDER as f64));
 /// The step kernel's tolerance b: the relative accuracy (dimensionless) the kernel holds each piece's integrals to; the
 /// step books max(est, b) times the piece's length (µs) into the trajectory's deviation X (`motion-step` step.rs), which
-/// the rows, T, the push and the velocity carry as strict bounds (`looks::Strict`). Source: measured (FINAL §2.10; the
-/// release tree's step 8, `RELEASE_8state_status.md`): the loss, a count of threshold events, has no clean reading of
-/// the kernel's error -- X̄·|dL/dt| bounds a stretch of time, not a moved count, and the τ/2τ pair does not read an error
-/// that is b per µs at every τ -- so b is the value whose effect on the loss is not visible on the same trajectories
-/// against b = 1e-8: tilt0 +0.0007 ± 0.0022 at 1000 µs (8448 pairs), tilt2 −0.0014 ± 0.0056 (1408), S2 and PGC3D every
-/// one of 1406 and 1408 fates the same; 4.1e-4 is 12 % faster a step than 1e-8 on tilt2, the same on PGC3D.
+/// the rows, T, the push and the velocity carry as strict bounds (`looks::Strict`). Source, in two steps (FINAL §2.10):
+/// the number was derived first, from a·(A_m + a) = e_k·S²/2 at the share e_k = 0.03 of the statistics left to the
+/// kernel; it was then kept as a constant on a measurement, not on that formula: on the same trajectories against
+/// b = 1e-8 the loss shows no change -- tilt0 +0.0007 ± 0.0022 at 1000 µs (8448 pairs), tilt2 −0.0014 ± 0.0056 (1408),
+/// S2 5 ms and PGC3D 1 ms every one of 1406 and 1408 fates the same -- and 4.1e-4 is 12 % faster a step than 1e-8 on
+/// tilt2, the same on PGC3D. Any smaller value passes the same test; a larger one was not measured. Scope: those four
+/// scenes and durations. **The loss's booking of it is not a bound**: the loss, a count of threshold events, has no
+/// clean reading of the kernel's error -- its X̄·|dL/dt| term bounds a stretch of time, not a moved count, and the τ/2τ
+/// pair does not read an error that is b per µs at every τ --, so on another scene the loss's kernel error is
+/// unbooked; the result's notes say so (`motion-solve` result.rs `notes`).
 pub const KERNEL_TOLERANCE: f64 = 4.1e-4;
 /// The semiclassical floor in recoil temperatures: 30 k_BT_rec (`01_principles.md` §2, T_sc). Source: the user's
 /// semiclassical lower bound.
