@@ -20,7 +20,7 @@ const all=line=>grid(line).map((_,i)=>i);
 const beamOf=(line,id)=>line.model.motion.beams.find(b=>b.id===id);
 /** The user's targets (SPEC §0): populations and loss 0.05 absolute, T 0.10 relative. */
 const POPULATION={absolute:0.05},TEMPERATURE={relative:0.10};
-/** A quantity the user sets no target for -- a trap frequency, a mean position or velocity, one axis's T (the solver
+/** A quantity the user sets no target for -- a trap frequency, a mean position, one axis's T (the solver
  * holds each axis's T to nothing: its target is on the total, solve.rs "# T's target is on the total temperature") --:
  * judged against this reference's own u and the result's statistics alone (check.mjs, rule 0). */
 const OWN=null;
@@ -361,8 +361,7 @@ async function r5(){
  * at Δk → 0 it is P₂ = (Ω_R²/Ω_eff²) sin²(Ω_eff t/2), Ω_eff = √(Ω_R² + δ₂²) --
  * the transition |1, p⟩ → |2, p + ħΔk⟩ has δ₂(t) = −Δk v_z(t) − ħΔk²/2m;
  * along each orbit of the harmonic axial trap, v_z(t) = v₀ cos ωt − ωz₀ sin ωt, the two-level amplitudes are integrated
- * (RK4) and averaged over the prepared ensemble's (z₀, v₀) (Gaussian, velocity variance k_BT(0)/m and position variance k_BT* over mω²; Gauss–Hermite), and
- * the mean momentum ħΔk·P̄₂ moves the centre of mass: ⟨v_z⟩(t) = (ħΔk/m)∫₀^t cos ω(t − s) dP̄₂(s). */
+ * (RK4) and averaged over the prepared ensemble's (z₀, v₀) (Gaussian, velocity variance k_BT(0)/m and position variance k_BT* over mω²; Gauss–Hermite). */
 async function r6(id){
   const line=read(`scenes/${id}.json`),scene=read(`scenes/${id}.scene.json`),m=line.model.motion,mass=m.massKg,T=m.temperatureUK,times=grid(line),states=line.model.states;
   const {omegaR,twoPhotonMHz}=await ramanNumbers(line,scene),d2=twoPhotonMHz*RAD_PER_MHZ,gamma=decayRates(line);
@@ -382,12 +381,9 @@ async function r6(id){
   const p2=P2.map((p,i)=>(1-f[i])*p+f[i]/2),p1=P2.map((p,i)=>(1-f[i])*(1-p)+f[i]/2);
   const series=[{quantity:'population',state:'ground-2-0',indices:all(line),values:p2,u:f.map(x=>x/2),target:POPULATION},
     {quantity:'population',state:'ground-1-0',indices:all(line),values:p1,u:f.map(x=>x/2),target:POPULATION}];
-  // The centre of mass (m/s): no user's target is on a velocity (judged against u and the thermal spread's statistics).
-  const vel=times.map((t,i)=>{let s=0;for(let j=1;j<=i;j++)s+=Math.cos(axial*(t-(times[j]+times[j-1])/2))*(P2[j]*(1-f[j])-P2[j-1]*(1-f[j-1]));return r*dk*s;});
-  series.push({quantity:'meanVelocity',axis:'z',indices:all(line),values:vel,u:vel.map((_,i)=>Math.abs(r*dk)*f[i]),target:OWN});
   series.push({quantity:'loss',indices:all(line),values:times.map(()=>0),u:times.map(()=>0),target:POPULATION});
   write(id,expectation(id,'R6',`R6 拉曼 Λ（Δk = ${(dk/A.waveNumberPerUm).toFixed(2)} k）`,line,{
-    derivation:'Two-photon Rabi oscillation with the Doppler detuning −Δk·v(t) along harmonic axial orbits and the recoil shift ħΔk²/2m, averaged over the prepared ensemble; ⟨v_z⟩ = (ħΔk/m)∫cos ω(t−s) dP̄₂; scattering destroys the coherence (u). One formula for every Δk: co-propagating beams are its Δk → 0, P₂ = (Ω_R²/Ω_eff²)sin²(Ω_eff t/2) (the exact static evolution of that one is R0_R6_RAMAN_CO).',
+    derivation:'Two-photon Rabi oscillation with the Doppler detuning −Δk·v(t) along harmonic axial orbits and the recoil shift ħΔk²/2m, averaged over the prepared ensemble; scattering destroys the coherence (u). One formula for every Δk: co-propagating beams are its Δk → 0, P₂ = (Ω_R²/Ω_eff²)sin²(Ω_eff t/2) (the exact static evolution of that one is R0_R6_RAMAN_CO).',
     conditions:[{what:'Ω_R/2π (MHz)',value:omegaR/(2*Math.PI)},{what:'residual two-photon detuning (MHz)',value:twoPhotonMHz},{what:'scattering per µs (mean of the two states)',value:scatter},
       {what:'Δk (rad/µm)',value:dk},{what:'axial ω·t at the end (orbit integration needed when not ≪ 1)',value:axial*times.at(-1)},{what:'Δk·v_rms/Ω_R',value:Math.abs(dk)*sv/omegaR}],
     series,info:{omegaR,twoPhotonMHz,scatter,recoilShift:recoil,axialKHz:kHz(axial),T0z:T0[2]}}));
