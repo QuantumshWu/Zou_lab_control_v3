@@ -47,7 +47,7 @@ export interface CourseView {nodes:CourseNode[];gauge?:{fraction:number;words:st
 const STEPS:Record<SolveStep,{label:string;does:string}>={
   model:{label:'建模型',does:'建 8 个基态的模型（激发态按二阶折叠进来），再建初态的准备阱与初始系综'},
   scout:{label:'侦察',does:'先导各组的第一条轨迹，在第一级时间步长和它的两倍（或一半）上跑，检查步长，按代价选先导用的一级'},
-  pilot:{label:'先导',does:'先导各组的全部轨迹，在两层步长上跑，检查时间步长；在第一级上读出 8 态模型对 32 态的布居误差'},
+  pilot:{label:'先导',does:'先导各组的全部轨迹，在两层步长上跑，检查时间步长；在每一级的轨迹上读出 8 态模型对 32 态的布居误差，最后按站住那一级的轨迹记账'},
   product:{label:'正式批次',does:'每批至多把轨迹数翻倍，直到每个量在各输出时刻的总误差（模型、步长与统计）都到目标'},
 };
 

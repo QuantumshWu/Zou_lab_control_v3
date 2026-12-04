@@ -1,8 +1,12 @@
 //! The model error of the populations (FINAL_8state_pipeline §2.7; CHECK_8state_model_error.md §5 the reading, §7.4
 //! the early signal; the research prototype `check8.rs` `sparse`, ported without its switches). Owner of the rows' A.
 //!
-//! - **Input**: the pilot's first level's trajectories, read through the one reading path (`Tally::keep_paths`,
-//!   FINAL §2.5): each one's start (t = 0) and the outputs it is held at, with its (r, κ) there.
+//! - **Input**: the trajectories of a pilot level, read through the one reading path (`Tally::keep_paths`, FINAL
+//!   §2.5): each one's start (t = 0) and the outputs it is held at, with its (r, κ) there. **The invariant** (FINAL
+//!   §2.7, corrected in step 13): the readings booked are of trajectories of the result -- those of the level the
+//!   pilot stands on, which the product reuses -- so a shown row's model error E[held·Δρ] carries their held share.
+//!   Each level the pilot reads, then the level it stands on, gives the reading its trajectories (`Reading::on`);
+//!   readings of other trajectories are let go (a level left read only for the early signal and the prices).
 //! - **Each point** (`point`), at its (r, κ, t): G's node (the point fold, with its lift) and its Liouvillian Λ_G
 //!   (Ĝ the rest slot with the Doppler frame, `series::rest`; its jumps, every element pair within a component); G's
 //!   steady state g (Λ_G·g = 0, tr g = 1: the LU of Λ_G with its first row the trace's); the 32-state model F's node
@@ -15,10 +19,10 @@
 //! - **At each output and state**, over the trajectories counted there (those held, read; those lost before it, zero:
 //!   a shown row is E[held·ρ]): the reading = the mean at m = 4; its own error = `CONFIDENCE` × its standard error
 //!   + |mean at m = 6 − mean at m = 4| (the series' next order); A = |reading| + its own error.
-//! - **Group by group** (`GROUP` trajectories) by the least total work (`Reading::more`): the first group after the
-//!   pilot's first level (its starts give the early signal, its A the pilot's prices); another only where reading on
-//!   to some later count -- its standard errors carried as N^{−1/2} -- saves the product more trajectories than those
-//!   groups' reading costs, priced on the latest ledger the pilot has: its first level's, then, after it stands, the
+//! - **Group by group** (`GROUP` trajectories) by the least total work (`Reading::more`): the first group of each
+//!   level (the pilot's first level's starts give the early signal; each level's A that level's prices); another only
+//!   where reading on to some later count -- its standard errors carried as N^{−1/2} -- saves the product more
+//!   trajectories than those groups' reading costs, priced on that level's ledger, then, after the pilot stands, the
 //!   stood level's. A ledger with no count at any reading (no room at that level: tilt0's first level, its loss's step
 //!   error 4.4 targets) cannot price a group, and the reading waits for the next (FINAL §2.7).
 //! - **The booking**: min(A, ε/√2) in the account (FINAL §2.6: the step error and the statistics keep the room
@@ -55,7 +59,7 @@ fn tolerance() -> f64 {
     UNIT_ROUNDOFF.sqrt()
 }
 
-/// A trajectory's path on the pilot's first level (module documentation).
+/// A trajectory's path on a pilot level (module documentation).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Path {
     pub number: u64,
@@ -423,11 +427,13 @@ pub(crate) struct Done {
     pub build_s: f64,
 }
 
-/// The reading in progress (module documentation): F, the first level's paths, the trajectories read so far.
+/// The reading in progress (module documentation): F, the level read on and its paths, the trajectories read so far.
 pub(crate) struct Reading {
     /// None where F could not be built (flagged).
     f_model: Option<Model>,
     hbar_over_mass: f64,
+    /// The level's τ (µs) and its paths in their numbers' order.
+    tau: f64,
     paths: Vec<Path>,
     times: Vec<f64>,
     read: Vec<Readings>,
@@ -444,9 +450,10 @@ pub(crate) struct Reading {
 }
 
 impl Reading {
-    /// F built and the first group read, the early signal on its starts (module documentation); `beat` called after
-    /// each part (the stage's message where one is due, `Outbox::beat`). Work: the group's.
-    pub fn start(setup: &Setup, duration: f64, g_model: &Model, paths: Vec<Path>, times: &[f64], beat: &mut dyn FnMut()) -> (Reading, Work) {
+    /// F built and the first group of the pilot's first level (at τ `tau`, its `paths`) read, the early signal on its
+    /// starts (module documentation); `beat` called after each part (the stage's message where one is due,
+    /// `Outbox::beat`). Work: the group's.
+    pub fn start(setup: &Setup, duration: f64, g_model: &Model, tau: f64, paths: &[Path], times: &[f64], beat: &mut dyn FnMut()) -> (Reading, Work) {
         let clock = std::time::Instant::now();
         let (f_model, flags) = match build_f(setup, duration) {
             Ok(f) => (Some(f), Vec::new()),
@@ -454,13 +461,37 @@ impl Reading {
         };
         let build_s = clock.elapsed().as_secs_f64();
         beat();
-        let mut reading = Reading { f_model, hbar_over_mass: setup.hbar_over_mass, paths, times: times.to_vec(), read: Vec::new(), groups: 0, failed: 0, first_failure: None, flags, last: Work::default(), points: 0, build_s };
-        let work = reading.group(g_model);
-        beat();
+        let mut reading = Reading { f_model, hbar_over_mass: setup.hbar_over_mass, tau: f64::NAN, paths: Vec::new(), times: times.to_vec(), read: Vec::new(), groups: 0, failed: 0, first_failure: None, flags, last: Work::default(), points: 0, build_s };
+        let work = reading.on(g_model, tau, paths, beat);
         if let Some(signal) = early_signal(&reading.read) {
             reading.flags.push(signal);
         }
         (reading, work)
+    }
+
+    /// The reading on the trajectories `paths` of the level at τ `tau` (module documentation's invariant: what is booked
+    /// is read on trajectories of the result). The readings kept are those of trajectories among `paths`: a level's
+    /// paths are its runs in their numbers' order and its groups are read in order, so on the same level they are all
+    /// of those read where `paths` holds the groups read, and on another level none. Where none is kept, the first
+    /// group of `paths` is read (`beat` after it). Work: that group's.
+    pub fn on(&mut self, g_model: &Model, tau: f64, paths: &[Path], beat: &mut dyn FnMut()) -> Work {
+        if !self.keeps(tau, paths) {
+            (self.tau, self.groups, self.failed, self.first_failure, self.last, self.points) = (tau, 0, 0, None, Work::default(), 0);
+            self.read.clear();
+        }
+        self.paths = paths.to_vec();
+        if self.groups > 0 {
+            return Work::default();
+        }
+        let work = self.group(g_model);
+        beat();
+        work
+    }
+
+    /// Whether every trajectory read so far is among `paths` of the level at τ `tau` (`on`).
+    fn keeps(&self, tau: f64, paths: &[Path]) -> bool {
+        let read = (self.groups * GROUP).min(self.paths.len());
+        self.tau == tau && read <= paths.len() && self.paths[..read].iter().zip(paths).all(|(a, b)| a.number == b.number)
     }
 
     /// The next group read, where there is one and F is built. Work: the group's.

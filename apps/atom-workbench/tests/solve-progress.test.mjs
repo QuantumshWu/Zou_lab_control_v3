@@ -52,7 +52,7 @@ test('a run: the model, the scout, the pilot and the product, each once; the gau
   // The product: the batch's own gauge, its largest total over target.
   const product=courseView(course(RUN,[mark(30000,88,.072),mark(80000,176,.061)]),110500);
   assert.deepEqual(shown(product),['建模型|5 s|done','侦察|7 s|done','先导|40 s|done','正式批次|已用 58 s|current','结果||pending']);
-  assert.match(product.nodes[2].title,/^先导：.*8 态模型对 32 态的布居误差（开始后 12 s 开始，用时 40 s；时间步长 1.67 μs）$/);
+  assert.match(product.nodes[2].title,/^先导：.*8 态模型对 32 态的布居误差，最后按站住那一级的轨迹记账（开始后 12 s 开始，用时 40 s；时间步长 1.67 μs）$/);
   assert.equal(product.nodes.some(n=>/选态/.test(n.title)),false,'no step says the selection\'s words');
   assert.equal(product.gauge.fraction,1/1.2);assert.equal(product.gauge.words,'误差最大的一项是目标的 1.2 倍');
   assert.equal(product.words,'第 2 批：176 → 352 条轨迹 · 时间步长 1.67 μs · 检查点 2');

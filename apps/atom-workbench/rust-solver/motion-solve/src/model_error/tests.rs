@@ -148,6 +148,7 @@ fn a_group_counting_where_the_error_is_unread_is_read() {
     let reading = |read: Vec<Readings>, paths: Vec<Path>| Reading {
         f_model: None,
         hbar_over_mass: 1.0,
+        tau: 1.0,
         paths,
         times: vec![0.0, 1.0, 2.0],
         read,
@@ -194,6 +195,7 @@ fn one_group(mean: f64, x: f64, left: usize, group_work: f64) -> Reading {
     Reading {
         f_model: None,
         hbar_over_mass: 1.0,
+        tau: 1.0,
         paths: (0..((1 + left) * GROUP) as u64).map(|k| Path { number: k, points: vec![(0.0, zero, zero)], lost: None }).collect(),
         times: vec![0.0, 1.0],
         read: (0..GROUP).map(|k| { let r = mean + if k % 2 == 0 { x } else { -x }; readings(vec![(1.0, r, r)], None) }).collect(),
@@ -233,4 +235,17 @@ fn below_the_cap_the_reading_goes_on_as_by_one_group() {
         let one_group_rule = saving > group_work;
         assert_eq!(one_group(0.0, x, 6, group_work).reads_on(&price, 1.0), one_group_rule, "a group's work {group_work:.1} against a saving {saving:.1}");
     }
+}
+
+/// The readings booked are of trajectories of the level given (`Reading::on`): one group read at τ = 1 is kept on the
+/// same level holding it (more groups, or exactly that one), let go on another level or one without that group.
+#[test]
+fn the_readings_kept_are_of_the_trajectories_given() {
+    let r = one_group(0.0, 0.01, 2, 1.0);
+    let zero = Vec3::default();
+    let paths = |n: u64| (0..n).map(|k| Path { number: k, points: vec![(0.0, zero, zero)], lost: None }).collect::<Vec<_>>();
+    assert!(r.keeps(1.0, &paths(3 * GROUP as u64)), "the same level, its groups read among them");
+    assert!(r.keeps(1.0, &paths(GROUP as u64)), "the same level cut to the group read");
+    assert!(!r.keeps(0.5, &paths(3 * GROUP as u64)), "another level: its readings let go");
+    assert!(!r.keeps(1.0, &paths(GROUP as u64 - 1)), "a trajectory read not among them");
 }

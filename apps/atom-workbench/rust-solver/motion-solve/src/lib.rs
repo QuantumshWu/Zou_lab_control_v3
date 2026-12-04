@@ -5,7 +5,8 @@
 //! The pipeline (FINAL §2): validation, the scene and the atom (`setup.rs`); G, the 8 ground states with every excited
 //! state folded at second order (`motion_model::Model::build`); the reported trap and the run's schedule
 //! (`observe.rs`); the ladder and the scout (`scout.rs`); the tables bought on the scout's walked nodes
-//! (`Model::buy`); the pilot (`pilot.rs`), the rows' model error read on its first level against the 32-state model
+//! (`Model::buy`); the pilot (`pilot.rs`), the rows' model error read against the 32-state model on the
+//! trajectories of the level it stands on
 //! (`model_error.rs`, FINAL §2.7); the product (`product.rs`); the result (`result.rs`). Every stage reads its
 //! trajectories through one reading path (`tally.rs`, FINAL §2.5).
 //!

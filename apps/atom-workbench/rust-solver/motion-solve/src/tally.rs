@@ -8,8 +8,9 @@
 //!   trajectories (`Strict::lifted`). t = 0 reads the trajectory's start (`observe::observation`).
 //! - **Per listed output** (`result::listed`): the held atoms' (r, κ), for the distributions alone.
 //! - **The runs** stay, their readings emptied: the fate, the steps, the jumps, the photons, ∫x dt and the work.
-//! - **The paths**, only where asked (`keep_paths`: the pilot's first level, for the model error's reading, FINAL
-//!   §2.7): per run its start and its (r, κ) at each reading time it is held at, until taken (`take_paths`).
+//! - **The paths**, only where asked (`keep_paths`: each level the pilot runs at its τ, for the model error's reading
+//!   on the trajectories of the result, FINAL §2.7): per run its start and its (r, κ) at each reading time it is held
+//!   at (`paths`), about 56 B per reading time and run (S2 5 ms, 704 runs at 101 outputs: 4 MB).
 //! - **Order**: a level's runs are added in their numbers' order, so every sum is the same bit for bit whatever the
 //!   threads and however the runs were chunked. The groups are numbered from 0 without a gap (trajectory number /
 //!   `GROUP`): every level runs whole groups from the first.
@@ -59,14 +60,15 @@ impl Tally {
         Tally { times, sums: vec![GroupSums::new(initial.len()); n], deviation: vec![((0.0, 0.0), 0); n], lifted: vec![(0.0, 0); n], listed, samples, initial, runs: Vec::new(), paths: None }
     }
 
-    /// The runs added from now on keep their paths (module documentation).
+    /// Every run keeps its path (module documentation). Precondition: no run added yet, or the paths kept already.
     pub fn keep_paths(&mut self) {
+        debug_assert!(self.runs.is_empty() || self.paths.is_some(), "a path for every run");
         self.paths.get_or_insert_with(Vec::new);
     }
 
-    /// The paths kept, in the runs' order; none kept from now on.
-    pub fn take_paths(&mut self) -> Vec<Path> {
-        self.paths.take().unwrap_or_default()
+    /// The runs' paths in their order, one per run; none where not kept.
+    pub fn paths(&self) -> Option<&[Path]> {
+        self.paths.as_deref()
     }
 
     /// The tally of the schedule's outputs (t = 0 among them), the distributions' samples at the listed outputs.

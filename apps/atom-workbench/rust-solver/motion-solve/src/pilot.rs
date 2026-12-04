@@ -18,9 +18,11 @@
 //!   first --, the level read whose largest step error is the least is taken, flagged (`Settled::short`).
 //! - **The held share**: T's, the velocity's and the push's step errors are read against their targets over the held
 //!   share 1 − L of the run level (`looks::target`), as the ledger books them.
-//! - **The model error** (FINAL §2.6–§2.7; `model_error.rs`): read on the first level's own trajectories (their
-//!   paths kept by its tally), its first group before any decision; every price after it books the rows' A; more
-//!   groups where the first level's ledger, then the stood level's, prices them worth their work.
+//! - **The model error** (FINAL §2.6–§2.7; `model_error.rs`): booked only as read on trajectories of the result. Each
+//!   level read gives the reading its own trajectories (their paths kept by its tally; another level's readings let
+//!   go), its first group before the level's decision, which books the rows' A; more groups where that level's
+//!   ledger prices them worth their work. Once the pilot stands, the reading is on the stood level's trajectories (the
+//!   product reuses them), and more groups where its ledger prices them.
 //! - **`Settled`**: τ, c per output and quantity (the window's far end at the output's time), the run level's tally;
 //!   the pilot's run-level trajectories stay in the result.
 
@@ -370,13 +372,14 @@ pub(crate) fn unseen_count() -> f64 {
 /// The pilot on G (spec §3). Owner: "步长 τ、c"; judgement "步长". Precondition: `model` the bought G; `scouted` the
 /// scout's readings and trajectories (they ran on G before the purchase: reused where no tables were bought).
 /// Guarantee: the stood level the least price among those read (`decide`); c per look; the rows' model error read on
-/// the first level's trajectories (`model_error::read`), every later decision priced with it. Work: the pairs'
-/// trajectories and the model error's reading, counted.
+/// the stood level's trajectories (`model_error::Reading::on`), each level's decision priced with that level's.
+/// Work: the pairs' trajectories and the model error's reading, counted.
 pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &Scouted, outbox: &mut Outbox) -> Result<(Settled, ModelAccount, Work), String> {
     let setup = runner.setup;
     let schedule = runner.schedule;
     let mut work = Work::default();
-    // The rows' model error, read after the first level (FINAL §2.6, §2.7; `model_error::read`); unmeasured before.
+    // The rows' model error, read on each level after its runs (FINAL §2.6, §2.7; `model_error::Reading`); unmeasured
+    // before the first.
     let errors = std::cell::RefCell::new(ModelAccount::default());
     // The scout's runs, reused where they are this model's own: they ran on G before the purchase, on the point fold,
     // so only where no tables were bought. (τ bits, number) -> run.
@@ -419,9 +422,6 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
 
     let mut rung = first_rung(ladder, scouted.tau, &scouted.step_reads);
     let mut groups = SCOUT_GROUPS;
-    // The first level's paths, for the model error's reading (FINAL §2.7: the trajectories the pilot runs anyway).
-    levels.entry(ladder.rungs[rung].to_bits()).or_insert_with(|| Tally::of_schedule(schedule, setup.initial())).keep_paths();
-    let mut unread = true;
     let mut reading: Option<Reading> = None;
     // The levels that may stand, each with its price (N − n)⁺·w.
     let mut settled: Vec<(f64, Settled)> = Vec::new();
@@ -434,9 +434,10 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         outbox.stage(Stage::Pilot { rung, tau: ladder.rungs[rung] });
         let tau = ladder.rungs[rung];
         let clock = trace::on().then(std::time::Instant::now);
+        // The level's paths, for the model error's reading on its trajectories (FINAL §2.7, step 13).
+        levels.entry(tau.to_bits()).or_insert_with(|| Tally::of_schedule(schedule, setup.initial())).keep_paths();
         level_runs(tau, groups, &mut work, &mut levels, outbox);
         level_runs(2.0 * tau, groups, &mut work, &mut levels, outbox);
-        let paths = if unread { levels.get_mut(&tau.to_bits()).map(Tally::take_paths) } else { None };
         let ran = clock.map(|c| c.elapsed().as_secs_f64());
         let n = groups * motion_core::units::GROUP;
         let (fine, coarse) = (&levels[&tau.to_bits()], &levels[&(2.0 * tau).to_bits()]);
@@ -537,19 +538,27 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         let w_t = per_us * schedule.end;
         let w_2t = work_per_us(&coarse.runs) * schedule.end;
         let w_h = if w_2t > 0.0 { w_t * w_t / w_2t } else { 2.0 * w_t };
-        // After the first level: the rows' model error (FINAL §2.6), its groups priced on this level's ledger.
-        if let Some(paths) = paths {
-            unread = false;
+        // The rows' model error (FINAL §2.6, §2.7) on this level's trajectories, its groups priced on this level's
+        // ledger; what this level's decision books.
+        {
             let clock = std::time::Instant::now();
-            let duration = *setup.request.times_us.last().expect("a request's outputs");
-            let (mut started, w) = Reading::start(setup, duration, model, paths, &schedule.times, &mut || outbox.beat());
-            work += w;
+            let paths = fine.paths().expect("each level keeps its paths");
+            let at = match &mut reading {
+                Some(r) => r.on(model, tau, paths, &mut || outbox.beat()),
+                None => {
+                    let duration = *setup.request.times_us.last().expect("a request's outputs");
+                    let (started, w) = Reading::start(setup, duration, model, tau, paths, &schedule.times, &mut || outbox.beat());
+                    reading = Some(started);
+                    w
+                }
+            };
+            work += at;
+            let r = reading.as_mut().expect("the reading started");
             let price = |account: &ModelAccount| crate::product::stop_count(&ledger_on(&ahead.now, account), n, n);
-            work += started.more(model, &price, w_t, &mut || outbox.beat());
-            let account = started.account();
-            trace_reading("the first level", &started, &account, clock);
+            work += r.more(model, &price, w_t, &mut || outbox.beat());
+            let account = r.account();
+            trace_reading(&format!("rung {rung} on {n} pairs"), r, &account, clock);
             *errors.borrow_mut() = account;
-            reading = Some(started);
         }
         let next = ladder.below(rung);
         let doubled =(2 * groups * motion_core::units::GROUP) as u64 <= MOST_TRAJECTORIES;
@@ -634,9 +643,12 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         (None, Some((largest, s))) => (s, Some(largest)),
         (None, None) => unreachable!("the pilot reads one level at least"),
     };
-    // Stood: the model error's reading goes on where the stood level's ledger prices another group (`Reading::more`).
+    // Stood: the model error is read on the stood level's trajectories, the result's (`Reading::on`: it keeps what is
+    // read among them, else reads them anew), and goes on where the stood level's ledger prices another group
+    // (`Reading::more`).
     if let Some(mut more) = reading {
         let clock = std::time::Instant::now();
+        work += more.on(model, chosen.tau, chosen.tally.paths().expect("each level keeps its paths"), &mut || outbox.beat());
         let (outputs, w) = chosen.tally.outputs(schedule);
         work += w;
         let stood = chosen.tally.runs.len();
@@ -644,13 +656,10 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
             let accounting = Accounting { model, errors: Some(account), settled: Some(&chosen) };
             crate::product::stop_count(&crate::product::ledger(schedule, &accounting, &chosen.tally, &outputs, setup.hbar_over_mass).4, stood, stood)
         };
-        let groups = more.done().groups;
         work += more.more(model, &price, work_per_us(&chosen.tally.runs) * schedule.end, &mut || outbox.beat());
-        if more.done().groups > groups {
-            let account = more.account();
-            trace_reading("the stood level", &more, &account, clock);
-            *errors.borrow_mut() = account;
-        }
+        let account = more.account();
+        trace_reading("the stood level", &more, &account, clock);
+        *errors.borrow_mut() = account;
     }
     trace::line("pilot", || match (least, largest) {
         (Some((r, c, p, at, n)), _) => format!("stood at rung {at} on {n} pairs: R {r:.3e}, the product's count {c:.0} in expectation ({p} on the read)"),

@@ -294,11 +294,11 @@ test('a motion result is read strictly: v4\'s own output -- the 3D block with it
   assert.deepEqual(m.approximations.items.map(i=>i.label),['模型误差（布居实测，含严格界）','时间步长误差','统计误差']);
   assert.equal(m.approximations.note,raw.diagnostics.approximations.note);
   assert.equal(Object.hasOwn(m.approximations,'flagged')||Object.hasOwn(m.approximations,'hints'),false);
-  assert.match(approximationTotal(m.approximations),/^布居 3\.4%（目标 5%），温度 2\.9%（目标 17%），平均速度 [^，]+ m\/s（目标 [^）]+ m\/s），推力 [^，]+ m\/s²（目标 [^）]+ m\/s²）；未超出$/);
+  assert.match(approximationTotal(m.approximations),/^布居 3\.9%（目标 5%），温度 4\.5%（目标 17%），平均速度 [^，]+ m\/s（目标 [^）]+ m\/s），推力 [^，]+ m\/s²（目标 [^）]+ m\/s²）；未超出$/);
   // A kind with no total (null: no output of it has a number) is said to have none, never written as a zero.
   const unbooked=readSample('tilt0',d=>{Object.assign(d.diagnostics.approximations.totals,{temperature:null,velocity:null,push:null});}).motion;
   assert.deepEqual([unbooked.approximations.totals.temperature,unbooked.approximations.totals.velocity,unbooked.approximations.totals.push],[null,null,null]);
-  assert.match(approximationTotal(unbooked.approximations),/^布居 3\.4%（目标 5%），温度无账，平均速度无账，推力无账；未超出$/);
+  assert.match(approximationTotal(unbooked.approximations),/^布居 3\.9%（目标 5%），温度无账，平均速度无账，推力无账；未超出$/);
   assert.deepEqual([m.device,m.deviceNote],['cpu',MOTION_DIAGNOSTICS.deviceNote]);
   assert.deepEqual([result.populationAccuracy.status,result.populationAccuracy.requestedTolerance,result.mean.status],['estimated-converged',.05,'not-requested']);
   // S3: the 8-state model does not hold. Every sample after t = 0 beyond its target (the loss), the ledger's flag on
