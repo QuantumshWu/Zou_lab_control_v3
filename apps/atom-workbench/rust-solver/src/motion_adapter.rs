@@ -68,9 +68,10 @@ fn approximations(ledger: &Ledger, totals: &Totals, notes: &[String]) -> Value {
     if !ledger.hints.is_empty() {
         out["hints"] = json!(ledger.hints);
     }
-    let note: Vec<&str> = ledger.note.iter().map(String::as_str).chain(notes.iter().map(String::as_str)).collect();
+    // One sentence after another: each ends with its own full stop (a note written without one gets it).
+    let note: String = ledger.note.iter().chain(notes).map(|n| if n.ends_with('。') { n.clone() } else { format!("{n}。") }).collect();
     if !note.is_empty() {
-        out["note"] = json!(note.join("；"));
+        out["note"] = json!(note);
     }
     out
 }
