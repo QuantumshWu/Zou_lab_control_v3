@@ -130,3 +130,63 @@ fn the_pieces_kicks_are_within_the_booked_tolerance() {
         assert!(err <= 0.05 * tol * distance(kern.kick, [0.0; 3]), "remainder {sstar}: {err:e}");
     }
 }
+
+/// More small entries than the walk once held (a fixed 32; on 12-03 a tilt2 trajectory had 54 and its solve stopped
+/// on the assertion): eight states in one block on a nearly flat G₀, one coupling slot at ν = 0, so all 64 pairs are
+/// small entries. The step walks, and its kick on [0, s*] is RK4's within the booked tolerance.
+#[test]
+fn a_step_with_more_than_thirty_two_small_entries_walks() {
+    let n = 8;
+    let at = |e: usize| (e / n, e % n);
+    let g0: Vec<C64> = (0..n * n).map(|e| if at(e).0 == at(e).1 { c(1e-4 * at(e).0 as f64, -0.05) } else { C64::ZERO }).collect();
+    let g1: Vec<C64> = (0..n * n).map(|e| c(0.1 + 0.03 * ((at(e).0 + at(e).1) % 5) as f64, 0.0)).collect();
+    let d: Vec<C64> = (0..n * n).map(|e| c(0.02 * ((at(e).0 * at(e).1) % 3) as f64 + if at(e).0 == at(e).1 { 0.1 } else { 0.0 }, 0.0)).collect();
+    let zero = vec![C64::ZERO; n * n];
+    let blocks = vec![(0..n).collect::<Vec<usize>>()];
+    let x0: Vec<C64> = (0..n).map(|j| c(0.2 + 0.05 * j as f64, 0.03 * j as f64)).collect();
+    let tol = motion_core::units::KERNEL_TOLERANCE;
+    let inp = StepIn {
+        n,
+        blocks: &blocks,
+        g0: &g0,
+        gk: vec![(&g1[..], 0.0, C64::ONE)],
+        grads: vec![[&d[..], &zero[..], &zero[..]], [&d[..], &zero[..], &zero[..]]],
+        tau: 1.0,
+        x0: &x0,
+        tol,
+    };
+    let mut kern = Kernel::default();
+    kern.run(&inp);
+    assert!(take_kernel_failure().is_none());
+    assert!(kern.small.len() > 32, "{} small entries", kern.small.len());
+    // RK4 on x' = −i(G₀ + G₁)x and Simpson on −Re Σ_q x*·∂G_q·x/‖x‖² along x̂ (both slots' gradient d, h_q = 1).
+    let g: Vec<C64> = (0..n * n).map(|e| g0[e] + g1[e]).collect();
+    let rhs = |x: &[C64]| -> Vec<C64> { (0..n).map(|r| (0..n).fold(C64::ZERO, |a, q| a + g[r * n + q] * x[q]) * c(0.0, -1.0)).collect() };
+    let force = |x: &[C64]| -> f64 {
+        let norm: f64 = x.iter().map(|v| v.norm_sqr()).sum();
+        -2.0 * (0..n).map(|p| (0..n).map(|q| (d[p * n + q] * x[q] * x[p].conj()).re).sum::<f64>()).sum::<f64>() / norm
+    };
+    for sstar in [0.3, 0.8] {
+        assert!(kern.prefix_sums(&inp, sstar));
+        let steps = 20_000;
+        let h = sstar / steps as f64;
+        let (mut x, mut truth) = (x0.clone(), 0.0);
+        for i in 0..=steps {
+            truth += h / 3.0 * force(&x) * if i == 0 || i == steps { 1.0 } else if i % 2 == 1 { 4.0 } else { 2.0 };
+            if i == steps {
+                break;
+            }
+            let add = |x: &[C64], k: &[C64], f: f64| -> Vec<C64> { x.iter().zip(k).map(|(a, b)| *a + b.scale(f)).collect() };
+            let k1 = rhs(&x);
+            let k2 = rhs(&add(&x, &k1, h / 2.0));
+            let k3 = rhs(&add(&x, &k2, h / 2.0));
+            let k4 = rhs(&add(&x, &k3, h));
+            for j in 0..n {
+                x[j] += (k1[j] + k2[j].scale(2.0) + k3[j].scale(2.0) + k4[j]).scale(h / 6.0);
+            }
+        }
+        let err = (kern.kick[0] - truth).abs();
+        assert!(err <= tol * truth.abs(), "s* {sstar}: kick {} against {truth}, {err:e}", kern.kick[0]);
+        assert!(kern.kick[1] == 0.0 && kern.kick[2] == 0.0);
+    }
+}

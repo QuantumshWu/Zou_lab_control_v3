@@ -230,6 +230,9 @@ pub(crate) struct Kernel {
     pub leg_m: usize,
     pub bes: Vec<f64>,
     pub lay: Lay,
+    /// The small entries' layout, one per entry of `small`: (pair, a's and b's places in the walk's order, slot, g, ω).
+    /// As many as there are -- at most pairs × slots = 64 × 8 --, for the walk and the partial-gap evaluations.
+    pub small_lay: Vec<(usize, usize, usize, usize, C64, C64)>,
     pub norm0: f64,
     pub node_s: Vec<f64>,
     pub node_ln: Vec<f64>,
@@ -723,11 +726,11 @@ impl Kernel {
         for &(a, b) in &self.kept {
             keep[pair_of(a as usize, b as usize)] = 1.0;
         }
-        let mut small_loc = [(0usize, 0usize, 0usize, 0usize, C64::ZERO, C64::ZERO); 32];
+        // As many small entries as there are: a fixed 32 refused a tilt2 trajectory with 54 (12-03).
         let nsmall = self.small.len();
-        assert!(nsmall <= 32, "small entries {nsmall}");
-        for (e, &(a, b, ki, g, omega)) in self.small.iter().enumerate() {
-            small_loc[e] = (pair_of(a as usize, b as usize), lpos[a as usize], lpos[b as usize], ki as usize, g, omega);
+        self.small_lay.clear();
+        for &(a, b, ki, g, omega) in &self.small {
+            self.small_lay.push((pair_of(a as usize, b as usize), lpos[a as usize], lpos[b as usize], ki as usize, g, omega));
         }
         if self.has_coupling {
             for ki in 0..kc {
@@ -769,7 +772,7 @@ impl Kernel {
                 }
             }
             for e in 0..nsmall {
-                let (pi, _, _, _, g, _) = small_loc[e];
+                let (pi, _, _, _, g, _) = self.small_lay[e];
                 aar[pi] += g.re;
                 aai[pi] += g.im;
             }
@@ -821,9 +824,6 @@ impl Kernel {
         self.lay.vr = vr;
         self.lay.vi = vi;
         self.lay.nsmall = nsmall;
-        for e in 0..nsmall {
-            self.lay.small[e] = small_loc[e];
-        }
         self.norm0 = norm0;
         self.node_s.clear();
         self.node_ln.clear();
@@ -918,7 +918,7 @@ impl Kernel {
                 }
                 }
                 for si in 0..nsmall {
-                    let (pi, la, lb, ki, g, omega) = small_loc[si];
+                    let (pi, la, lb, ki, g, omega) = self.small_lay[si];
                     let now = C64::new(ir[la], ii[la]) * C64::new(er[lb], ei[lb]) * C64::new(hr[ki], hi[ki]);
                     let iwd = C64::new(-omega.im * dt, omega.re * dt);
                     let mut phi = C64::ONE;
@@ -975,7 +975,7 @@ impl Kernel {
                 }
                 if m2 {
                     for e in 0..nsmall {
-                        let (pi, la, lb, ki, g, _) = small_loc[e];
+                        let (pi, la, lb, ki, g, _) = self.small_lay[e];
                         let now = g * C64::new(ir[la], ii[la]) * C64::new(er[lb], ei[lb]) * C64::new(hr[ki], hi[ki]);
                         abr[pi] += now.re;
                         abi[pi] += now.im;
@@ -1259,13 +1259,12 @@ pub(crate) struct Lay {
     pub np: usize,
     pub vr: [f64; 64],
     pub vi: [f64; 64],
-    pub small: [(usize, usize, usize, usize, C64, C64); 32],
     pub nsmall: usize,
 }
 
 impl Default for Lay {
     fn default() -> Lay {
-        Lay { perm: [0; 8], boff: [0; 4], bsz: [0; 4], poff: [0; 4], nb: 0, np: 0, vr: [0.0; 64], vi: [0.0; 64], small: [(0, 0, 0, 0, C64::ZERO, C64::ZERO); 32], nsmall: 0 }
+        Lay { perm: [0; 8], boff: [0; 4], bsz: [0; 4], poff: [0; 4], nb: 0, np: 0, vr: [0.0; 64], vi: [0.0; 64], nsmall: 0 }
     }
 }
 
@@ -1331,7 +1330,7 @@ impl Kernel {
                 }
             }
             for si in 0..l.nsmall {
-                let (pi, _la, _lb, _ki, g, omega) = l.small[si];
+                let (pi, _la, _lb, _ki, g, omega) = self.small_lay[si];
                 let iwd = C64::new(-omega.im * dt, omega.re * dt);
                 let mut phi = C64::ONE;
                 let mut term = C64::ONE;
@@ -1639,7 +1638,7 @@ impl Kernel {
             }
             let dt = sstar - self.node_s[k];
             for si in 0..l.nsmall {
-                let (pi, la, lb, ki, g, omega) = l.small[si];
+                let (pi, la, lb, ki, g, omega) = self.small_lay[si];
                 let iwd = C64::new(-omega.im * dt, omega.re * dt);
                 let (mut phi, mut term) = (C64::ONE, C64::ONE);
                 for kk in 1..8 {
