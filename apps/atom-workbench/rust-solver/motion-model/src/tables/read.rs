@@ -143,9 +143,12 @@ pub(crate) struct TableScratch {
     moduli_at: Vec<usize>,
     groups: [Vec<f64>; KINDS],
     /// The generator cells the tables (places and conjugate places) and the directs write, each once, ascending: the
-    /// cells `most` scans (`written_cells`); made once for the plan whose address `cells_of` holds.
+    /// cells `most` scans (`written_cells`); made once for the plan whose address `cells_of` holds, as are `pairs`.
     cells: Vec<u32>,
     cells_of: usize,
+    /// The jump elements' distinct weight pairs (`group_weights`) and each pair's W_e at the point.
+    pairs: WeightPairs,
+    pair_w: Vec<f64>,
     aside_jump: Vec<C64>,
 }
 
@@ -918,18 +921,57 @@ fn interpolation(fold: &FoldPlan, tables: &Tables, piece: usize, point: &Point, 
     (out, lifted)
 }
 
-/// The jump groups' W_g = max over the group's elements of W_e (spec §3.2), and X for x_W (spec 12 §5.10).
-fn group_weights(fold: &FoldPlan, point: &Point, sc: &mut TableScratch) {
-    sc.weights.clear();
-    sc.weights.resize(fold.jump_groups as usize, 0.0);
+/// The jump groups' W_g = max over the group's elements of W_e (spec §3.2), and X for x_W (spec 12 §5.10). W_e is a
+/// function of the element's (Doppler, rest frequency) pair and κ alone: each distinct pair is taken once
+/// (`FoldPlan::photon_weight_of`; far fewer pairs than elements) and handed to its elements, and a group's
+/// largest is over its distinct pairs (`WeightPairs`, made once per plan).
+fn group_weights(point: &Point, sc: &mut TableScratch) {
+    let pairs = &sc.pairs;
+    sc.pair_w.clear();
+    sc.pair_w.extend(pairs.pairs.iter().map(|(d, rest)| FoldPlan::photon_weight_of(d, *rest, &point.kappa)));
+    let u = &sc.pair_w;
     sc.we.clear();
-    sc.we.extend((0..fold.jump_elements.len()).map(|e| fold.photon_weight_at(e, point)));
-    for t in fold.tables.iter().filter(|t| t.target == TableTarget::Jump) {
-        for &e in t.place.iter().filter(|&&e| e != u32::MAX) {
-            let w = sc.we[e as usize];
-            let g = &mut sc.weights[t.group as usize];
-            *g = g.max(w);
+    sc.we.extend(pairs.of_element.iter().map(|&i| u[i as usize]));
+    sc.weights.clear();
+    sc.weights.extend(pairs.of_group.iter().map(|g| g.iter().fold(0.0f64, |a, &i| a.max(u[i as usize]))));
+}
+
+/// The jump elements' distinct (Doppler, rest frequency) pairs (bit for bit), per element its pair, and per jump group
+/// the distinct pairs of its placed elements.
+#[derive(Default)]
+struct WeightPairs {
+    pairs: Vec<([f64; 4], f64)>,
+    of_element: Vec<u32>,
+    of_group: Vec<Vec<u32>>,
+}
+
+impl WeightPairs {
+    fn of(fold: &FoldPlan) -> WeightPairs {
+        let mut seen: std::collections::HashMap<[u64; 5], u32> = Default::default();
+        let mut pairs = Vec::new();
+        let of_element = fold
+            .jump_elements
+            .iter()
+            .map(|e| {
+                let d = e.doppler;
+                let key = [d[0].to_bits(), d[1].to_bits(), d[2].to_bits(), d[3].to_bits(), e.rest_frequency.to_bits()];
+                *seen.entry(key).or_insert_with(|| {
+                    pairs.push((d, e.rest_frequency));
+                    (pairs.len() - 1) as u32
+                })
+            })
+            .collect::<Vec<u32>>();
+        let mut of_group = vec![Vec::new(); fold.jump_groups as usize];
+        for t in fold.tables.iter().filter(|t| t.target == TableTarget::Jump) {
+            for &e in t.place.iter().filter(|&&e| e != u32::MAX) {
+                of_group[t.group as usize].push(of_element[e as usize]);
+            }
         }
+        for g in &mut of_group {
+            g.sort_unstable();
+            g.dedup();
+        }
+        WeightPairs { pairs, of_element, of_group }
     }
 }
 
@@ -1005,6 +1047,7 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     let mut last = 0.0f64;
     if sc.cells_of != fold as *const FoldPlan as usize {
         sc.cells = written_cells(fold);
+        sc.pairs = WeightPairs::of(fold);
         sc.cells_of = fold as *const FoldPlan as usize;
     }
     // The counted work of the passes that only compare and add (most₀, most, D11's moduli and groups), by their sizes.
@@ -1038,7 +1081,7 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     stage(12, &mut clock, work, &mut last);
     work += coords(fold, point, sc, 0, reach, tables.held);
     stage(13, &mut clock, work, &mut last);
-    group_weights(fold, point, sc);
+    group_weights(point, sc);
     work += Work(24.0 * node.jump.len() as f64);
     stage(14, &mut clock, work, &mut last);
     // D4 needs ψ at J = 0 only (its powers are of the atoms' shifts).

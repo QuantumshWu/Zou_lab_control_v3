@@ -721,11 +721,19 @@ impl FoldPlan {
     }
 
     /// W_e = W(ω_e) of jump element `element` at `point` (§5.10): ω_e = rest − w̄, w̄ the family's mean member
-    /// Doppler; 0 when ω_e ≤ 0. The table node (`13_node.md` §8 D10) and the point fold (§7.2 N7) both call it.
+    /// Doppler; 0 when ω_e ≤ 0. The point fold (§7.2 N7) calls it; the table node (`13_node.md` §8 D10) calls
+    /// `photon_weight_of` once per distinct (Doppler, rest frequency) pair.
     pub fn photon_weight_at(&self, element: usize, point: &Point) -> f64 {
         let e = &self.jump_elements[element];
-        let w = e.doppler[0] * point.kappa[0] + e.doppler[1] * point.kappa[1] + e.doppler[2] * point.kappa[2] + e.doppler[3];
-        motion_atom::photon_weight(e.rest_frequency - w)
+        Self::photon_weight_of(&e.doppler, e.rest_frequency, &point.kappa)
+    }
+
+    /// W(rest − w̄(κ)) of one (Doppler, rest frequency) pair at κ: the whole of `photon_weight_at`, so the elements
+    /// sharing a pair share its value bit for bit.
+    #[inline]
+    pub fn photon_weight_of(doppler: &[f64; 4], rest_frequency: f64, kappa: &Vec3) -> f64 {
+        let w = doppler[0] * kappa[0] + doppler[1] * kappa[1] + doppler[2] * kappa[2] + doppler[3];
+        motion_atom::photon_weight(rest_frequency - w)
     }
 }
 
