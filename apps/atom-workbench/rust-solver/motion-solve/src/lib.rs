@@ -130,10 +130,15 @@ fn pipeline(request: &Request, seed: u64, mut outbox: Outbox) -> Result<Solution
     record.stage_work.push(("侦察".into(), w.0));
 
     // The tables are bought on the scout's walked nodes (`Scouted::walked`, reduced in trajectory order; 13 §2.3,
-    // §2.4); where they cannot be bought the model keeps the point fold (`Model::buy`).
+    // §2.4); where they cannot be bought -- a fold failing at one of the purchase's points included -- the model keeps
+    // the point fold, the same expression at each step's point (FINAL §2.3), and the run says so (a journal event: the
+    // result's notes).
     let t1 = Instant::now();
     let mut model = g;
-    let w = model.buy(&scouted.walked)?;
+    let w = model.buy(&scouted.walked).unwrap_or_else(|why| {
+        record.events.push(format!("节点表买不成（{why}）：每一步在点上直接折叠（同一个式子，不查表）"));
+        motion_core::Work(0.0)
+    });
     record.stage_times_ms.push(("买表".into(), ms(t1)));
     record.stage_work.push(("买表".into(), w.0));
 

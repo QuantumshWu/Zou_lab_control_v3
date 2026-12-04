@@ -364,7 +364,8 @@ impl Model {
     }
     /// Buys the tables (`13_node.md` §2.4, C1–C12) on the scout's walk: its nodes' rms momentum and least tweezer
     /// intensity share (`Walked`). Until then (and where they cannot be bought within the targets) the model's nodes
-    /// are the point fold's, exact. A fold that fails while buying is the model's failure. Work: the purchase's.
+    /// are the point fold's, exact. A fold that fails while buying is `Err` with its reason, the model left on the point
+    /// fold (the solve goes on with it, FINAL §2.3). Work: the purchase's.
     pub fn buy(&mut self, walked: &Walked) -> Result<Work, String> {
         let clock = motion_core::trace::on().then(std::time::Instant::now);
         let (plan, work) = self.with_side(|side| buy_tables(side, walked))?;
