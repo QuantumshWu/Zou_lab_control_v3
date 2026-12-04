@@ -48,7 +48,7 @@ const STEPS:Record<SolveStep,{label:string;does:string}>={
   model:{label:'建模型',does:'建 8 个基态的模型（激发态按二阶折叠进来），再建初态的准备阱与初始系综'},
   scout:{label:'侦察',does:'先导各组的第一条轨迹，在第一级时间步长和它的两倍（或一半）上跑，检查步长，按代价选先导用的一级'},
   pilot:{label:'先导',does:'先导各组的全部轨迹，在两层步长上跑，检查时间步长；在第一级上读出 8 态模型对 32 态的布居误差'},
-  product:{label:'正式批次',does:'每批至多把轨迹数翻倍，直到布居与总温度在各分析时刻都到目标'},
+  product:{label:'正式批次',does:'每批至多把轨迹数翻倍，直到每个量在各输出时刻的总误差（模型、步长与统计）都到目标'},
 };
 
 /** A wall time as the course counts it: "42 s", "3 min 5 s", "1 h 12 min" (whole seconds, down). */
@@ -113,12 +113,14 @@ export function courseView(course:Course,nowMs:number):CourseView{
   // What the step in progress is at, and the checkpoints so far.
   const stages=current.stages,batch=now==='product'?stages.at(-1)?.batch:undefined,marks=course.marks,last=marks.at(-1);
   const doing=batch?`第 ${batch.number} 批：${batch.trajectories} → ${batch.want} 条轨迹 · 时间步长 ${stepWords(stages.at(-1)!.stepUs!)}`
-    :now==='scout'||now==='pilot'?`${STEPS[now].label} · 时间步长 ${rungWords(stages)}`:'';
+    :now==='scout'||now==='pilot'?`${STEPS[now].label} · 时间步长 ${rungWords(stages)}`
+    // The 8-state engine's product sends its step alone: the trajectories in hand are the last checkpoint's.
+    :now==='product'&&stages.at(-1)?.stepUs!==undefined?`${STEPS.product.label} · 时间步长 ${stepWords(stages.at(-1)!.stepUs!)}${last?` · ${last.trajectories} 条轨迹`:''}`:'';
   const words=[doing,marks.length?`检查点 ${marks.length}`:'尚无检查点'].filter(Boolean).join(' · ');
   // How far the run stands from its targets: a batch's looks, else the last checkpoint's populations.
   const target=SEMICLASSICAL_POPULATION_TARGET;
   const gauge=batch?.worst!==undefined?{fraction:Math.min(1,1/batch.worst),words:`误差最大的一项是目标的 ${formatNumber(batch.worst,{digits:2})} 倍`,
-      title:'这一批开始时，各分析时刻的布居与总温度里，总误差（模型、步长与统计）除以目标的最大值；各项都不超过 1 时引擎停下'}
+      title:'这一批开始时，各输出时刻每个量的总误差（模型、步长与统计）除以目标的最大值；各项都不超过 1 时引擎停下'}
     :last?{fraction:Math.min(1,target/last.error),words:`布居误差 ${errorPercent(last.error)}，目标 ${errorPercent(target)}`,
       title:`检查点 ${marks.length}（开始后 ${clockWords(last.atMs)}）：${last.trajectories} 条轨迹，时间步长 ${stepWords(last.stepUs)}；各输出时刻布居的估计误差最大 ${errorPercent(last.error)}，目标 ${errorPercent(target)}`}
     :undefined;

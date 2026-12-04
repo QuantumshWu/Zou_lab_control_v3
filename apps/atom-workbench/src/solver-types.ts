@@ -175,23 +175,24 @@ export function readMotionResult(value:unknown,diagnostics:Record<string,unknown
 export const SOLVE_STEPS=['model','scout','pilot','product'] as const;
 export type SolveStep=typeof SOLVE_STEPS[number];
 /** Where a running motion solve's pipeline stands (rust-solver/src/motion_adapter.rs `stage`), sent as a step begins
- * and as its numbers change: its step; the rung τ (μs) the scout, the pilot or the product runs at (`stepUs`); and a
- * product batch's number from 1, the trajectories in hand, the number it brings the run to and its looks' largest
- * total over its target (`worst`: 1 or below at every look stops the run; absent where it is no number). Read for the
- * course of a running solve alone (solve-progress.ts); no part of a result. */
+ * and as its numbers change: its step; the rung τ (μs) the scout, the pilot or the product runs at (`stepUs`); and,
+ * where the engine sends one, a product batch's number from 1, the trajectories in hand, the number it brings the run
+ * to and its looks' largest total over its target (`worst`: 1 or below at every look stops the run; absent where it is
+ * no number) -- the 8-state engine sends the product's step alone, its batches' numbers coming with its checkpoints.
+ * Read for the course of a running solve alone (solve-progress.ts); no part of a result. */
 export interface SolveStage {step:SolveStep;stepUs?:number;batch?:{number:number;trajectories:number;want:number;worst?:number}}
-/** A stage read strictly: the fields its step has, and no other. */
+/** A stage read strictly: the fields its step has, and no other; a product's batch whole or not at all. */
 export function readStage(value:unknown):SolveStage {
   const invalid=():never=>{throw new Error('Invalid solve stage');};
   if(!value||typeof value!=='object'||Array.isArray(value))invalid();
   const s=value as Record<string,unknown>,step=s.step as SolveStep;
   if(!SOLVE_STEPS.includes(step))invalid();
-  const ruled=step!=='model',product=step==='product';
-  const keys=['step',...(ruled?['stepUs']:[]),...(product?['batch','trajectories','want']:[])];
-  if(!keys.every(key=>Object.hasOwn(s,key))||!Object.keys(s).every(key=>keys.includes(key)||(product&&key==='worst')))invalid();
+  const ruled=step!=='model',batched=step==='product'&&Object.hasOwn(s,'batch');
+  const keys=['step',...(ruled?['stepUs']:[]),...(batched?['batch','trajectories','want']:[])];
+  if(!keys.every(key=>Object.hasOwn(s,key))||!Object.keys(s).every(key=>keys.includes(key)||(batched&&key==='worst')))invalid();
   if(!ruled)return {step};
   const tau=s.stepUs;if(typeof tau!=='number'||!Number.isFinite(tau)||!(tau>0))invalid();
-  if(!product)return {step,stepUs:tau as number};
+  if(!batched)return {step,stepUs:tau as number};
   const count=(v:unknown,least:number):number=>Number.isSafeInteger(v)&&(v as number)>=least?v as number:invalid();
   const number=count(s.batch,1),trajectories=count(s.trajectories,1),want=count(s.want,trajectories+1),worst=s.worst;
   if(worst!==undefined&&(typeof worst!=='number'||!Number.isFinite(worst)||worst<0))invalid();

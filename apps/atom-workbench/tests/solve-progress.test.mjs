@@ -62,6 +62,9 @@ test('a run: the model, the scout, the pilot and the product, each once; the gau
   const unworst=courseView(course([...RUN.slice(0,4),[52000,{step:'product',stepUs:1.6667,batch:batch(1,88,176)}]],[mark(52000,88,.061)]),57000);
   assert.equal(unworst.gauge.words,'布居误差 6.1%，目标 5%');
   assert.equal(unworst.words,'第 1 批：88 → 176 条轨迹 · 时间步长 1.67 μs · 检查点 1');
+  // The 8-state engine's product: its step alone, the trajectories in hand the last checkpoint's.
+  const stepOnly=courseView(course([...RUN.slice(0,4),[52000,{step:'product',stepUs:1.6667}]],[mark(52000,176,.061)]),57000);
+  assert.equal(stepOnly.words,'正式批次 · 时间步长 1.67 μs · 176 条轨迹 · 检查点 1');assert.equal(stepOnly.gauge.words,'布居误差 6.1%，目标 5%');
 });
 
 test('the course\'s clock: whole seconds, then minutes and seconds, then hours and minutes; it changes at the next whole second of the step in progress',()=>{
