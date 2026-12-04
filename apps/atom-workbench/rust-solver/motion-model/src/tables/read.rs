@@ -941,7 +941,10 @@ fn stage(k: usize, clock: &mut std::time::Instant, work: Work, last: &mut f64) {
 }
 #[cfg(not(test))]
 #[inline(always)]
-fn stage(_k: usize, _clock: &mut std::time::Instant, _work: Work, _last: &mut f64) {}
+fn stage(k: usize, _clock: &mut std::time::Instant, _work: Work, _last: &mut f64) {
+    // The always-on parts (`motion_core::parts::STAGE_NAMES` names these numbers).
+    motion_core::parts::node_stage(k);
+}
 
 /// D2–D12 (spec §8): the table node at the point into `node` (taken from the pool and started by the caller). Refused
 /// where the tables do not read the point. `split` the model's split where it splits: D12 then hands the node, at −θ
@@ -949,6 +952,7 @@ fn stage(_k: usize, _clock: &mut std::time::Instant, _work: Work, _last: &mut f6
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making: Making, rule: TermsRule, inputs: &NodeInputs, split: Option<&crate::split::Split>, sc: &mut TableScratch, node: &mut Node) -> Result<Made, Refused> {
     let mut work = Work(0.0);
+    motion_core::parts::node_begin(making.lift);
     let mut clock = std::time::Instant::now();
     let mut last = 0.0f64;
     if sc.cells_of != fold as *const FoldPlan as usize {
@@ -1100,6 +1104,7 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
             if more > 0 || need[0] == 0 || need[1] == 0 {
                 // no lean terms bring it within the share: the full node (its D11 goes on to the held terms, beyond)
                 let again = node.start(point.r, point.kappa, point.t, making);
+                motion_core::parts::count(motion_core::parts::Part::LeanFellBack);
                 let made = crate::lean::full(|| node_into(fold, tables, point, making, rule, inputs, split, sc, node));
                 // the lean try's work and the restart's are spent too
                 node.work += work + again;

@@ -23,6 +23,7 @@ use crate::step::{Context, Path, Step, StepError, Stepped};
 pub use crate::step::State;
 use crate::windows::Windows;
 use motion_atom::GROUND;
+use motion_core::parts::{self, Part};
 use motion_core::units::{rounding, KERNEL_TOLERANCE};
 use motion_core::{Purpose, Stream, Vec3, Work, C64};
 use motion_model::{Model, Walked};
@@ -163,9 +164,14 @@ impl<'m> Run<'m> {
     /// The next top-level step (index `steps`) with the stops it reads; after it the state's time is the grid's.
     fn step_on_grid(&mut self, reads: &Reads, stops: &[f64]) -> Option<Fate> {
         let (j, tau) = (self.steps, self.tau);
+        let t0 = parts::now();
         let here: Vec<f64> = stops[self.next_stop.min(stops.len())..].iter().copied().take_while(|&s| owner(s, tau) <= j).collect();
+        parts::step_begin(!here.is_empty());
+        let t1 = parts::mark(Part::GridRest, t0);
         self.state.t = grid(j, tau);
         let fate = self.advance(reads, &here, tau);
+        parts::mark(Part::Advance, t1);
+        parts::step_end();
         if fate.is_none() {
             self.steps += 1;
             self.state.t = grid(self.steps, tau);
@@ -225,9 +231,13 @@ impl<'m> Run<'m> {
     /// spec §9). Returns the fate when the trajectory ends in it.
     fn advance(&mut self, reads: &Reads, inside: &[f64], h: f64) -> Option<Fate> {
         let t0 = self.state.t;
+        let q0 = parts::now();
         let inside = inside.to_vec();
         let before = (self.state.clone(), self.brownian.branch.clone());
-        match (Step { tau: h, tol: KERNEL_TOLERANCE }).attempt(&self.ctx, &mut self.state, &mut self.brownian, &inside) {
+        parts::mark(Part::AdvanceRest, q0);
+        let attempt = (Step { tau: h, tol: KERNEL_TOLERANCE }).attempt(&self.ctx, &mut self.state, &mut self.brownian, &inside);
+        let q = parts::now();
+        match attempt {
             Err(error) => {
                 let reason = match error {
                     StepError::Refused(refused, spent) => {
@@ -273,10 +283,14 @@ impl<'m> Run<'m> {
                     return Some(Fate::Lost { t });
                 }
                 let path = stepped.path.clone().expect("a finished step has its path");
+                let q = parts::mark(Part::AdvanceRest, q);
                 self.windows.add(reads, t0, t0 + h, &path, &mut self.work);
+                let q = parts::mark(Part::WindowsAdd, q);
                 self.next_stop += stepped.readings.len();
                 self.read(&stepped, &path);
+                let q = parts::mark(Part::RunRead, q);
                 let (loss, w) = self.ctx.model.scene().loss_energy(&self.ctx.depths, &self.state.r, &self.state.kappa, &self.populations());
+                parts::mark(Part::LossEnergy, q);
                 self.work += w.0;
                 if loss.energy > loss.escape {
                     return Some(Fate::Lost { t: self.state.t });
@@ -305,8 +319,12 @@ impl Trajectory {
     /// edge; `stops` ascending in (0, end], holding every window's `at`. Guarantee: bit-for-bit the same for the same
     /// inputs, whatever the threads; the loss a first passage by `Scene::loss_energy`; the fate one of held, lost,
     /// unresolved, failed; each window the running sums' difference between its ends. Work: the steps' counted work.
+    /// Its parts are timed (`motion_core::parts`): the marks count from its begin to its end.
     pub fn run(&self, model: &Model, tau: f64, stops: &[f64], reads: &Reads) -> Outcome {
+        let r0 = parts::now();
+        parts::trajectory_begin();
         let mut run = self.begin(model, tau, reads);
+        parts::mark(Part::Begin, r0);
         let mut fate = Fate::Held;
         let total = steps_to(self.end, tau);
         while run.steps < total {
@@ -317,6 +335,7 @@ impl Trajectory {
         }
         // No reading after the end: the fate says where the trajectory ended (FINAL §2.5).
         let held_or_lost = matches!(fate, Fate::Held | Fate::Lost { .. });
+        let c0 = parts::now();
         let values = std::mem::replace(&mut run.windows, Windows::new(&Reads::default())).close(reads, held_or_lost);
         // Each window to its reading by its time (the readings ascending in t).
         for (window, value) in reads.windows.iter().zip(values) {
@@ -324,7 +343,8 @@ impl Trajectory {
                 run.readings[i].windows[window.axis] = value;
             }
         }
-        Outcome {
+        parts::mark(Part::WindowsClose, c0);
+        let outcome = Outcome {
             readings: run.readings,
             deviation: run.deviation,
             work: Work(run.work),
@@ -334,7 +354,10 @@ impl Trajectory {
             jumps: run.photons.0,
             photon_k2: run.photons.1,
             walked: run.walked,
-        }
+        };
+        parts::mark(Part::Trajectory, r0);
+        parts::trajectory_end();
+        outcome
     }
 }
 
