@@ -527,7 +527,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         }
         // The ledger this level would book with each look's far end and the model's account given
         // (`PairRead::share_with`).
-        let ledger_on = |far: &[f64], errors: &ModelAccount| -> Vec<motion_stats::Look> {
+        let held_on = |far: &[f64]| -> Settled {
             let step_errors = outputs
                 .iter()
                 .enumerate()
@@ -538,7 +538,10 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
                     quantities(o, schedule.halves[k], &scales).into_iter().filter_map(|(q, _, target)| read.share_with(o.t, q, far).map(|c| (q, c * target))).collect()
                 })
                 .collect();
-            let held = Settled { tau, rung, step_errors, tally: Tally::default(), groups, short: false };
+            Settled { tau, rung, step_errors, tally: Tally::default(), groups, short: false }
+        };
+        let ledger_on = |far: &[f64], errors: &ModelAccount| -> Vec<motion_stats::Look> {
+            let held = held_on(far);
             let accounting = Accounting { model, errors: Some(errors), settled: Some(&held) };
             crate::product::ledger(schedule, &accounting, fine, &outputs, setup.hbar_over_mass).4
         };
@@ -584,7 +587,10 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
             let paths = fine.paths().expect("each level keeps its paths");
             work += reading.on(model, tau, paths, &mut || outbox.beat());
             let r = &mut reading;
-            let price = |account: &ModelAccount| crate::product::stop_count(&ledger_on(&ahead.now, account), n, n);
+            // One ledger for every account priced (`Rebook`): only the rows' A differs between them.
+            let held = held_on(&ahead.now);
+            let rebook = crate::product::Rebook::new(schedule, &Accounting { model, errors: None, settled: Some(&held) }, fine, &outputs, setup.hbar_over_mass);
+            let price = |account: &ModelAccount| crate::product::stop_count(&rebook.with(account), n, n);
             work += r.more(model, &price, w_t, &mut || outbox.beat());
             let account = r.account();
             trace_reading(&format!("rung {rung} on {n} pairs"), r, &account, clock);
@@ -683,10 +689,8 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         let (outputs, w) = chosen.tally.outputs(schedule);
         work += w;
         let stood = chosen.tally.runs.len();
-        let price = |account: &ModelAccount| {
-            let accounting = Accounting { model, errors: Some(account), settled: Some(&chosen) };
-            crate::product::stop_count(&crate::product::ledger(schedule, &accounting, &chosen.tally, &outputs, setup.hbar_over_mass).4, stood, stood)
-        };
+        let rebook = crate::product::Rebook::new(schedule, &Accounting { model, errors: None, settled: Some(&chosen) }, &chosen.tally, &outputs, setup.hbar_over_mass);
+        let price = |account: &ModelAccount| crate::product::stop_count(&rebook.with(account), stood, stood);
         work += more.more(model, &price, work_per_us(&chosen.tally.runs) * schedule.end, &mut || outbox.beat());
         let account = more.account();
         trace_reading("the stood level", more, &account, clock);

@@ -75,3 +75,20 @@ fn the_lifts_tail_is_in_the_readings_account() {
     assert_eq!(s.bound(Quantity::Temperature, 10.0, 0.0, [0.0; 3], [0.0; 3]), 0.0);
     assert_eq!(s.bound(Quantity::Velocity(0), 0.1, 0.0, [1.0; 3], [0.0; 3]), 0.0);
 }
+
+/// A ledger's booked looks on another model account (`Rebook::with`): a row look's A is the account's booked A plus
+/// its strict bound, its read the whole of A and c; a row the account does not read is no number; the other looks as
+/// built.
+#[test]
+fn a_rebooked_ledger_sets_the_rows_a_alone() {
+    use motion_stats::Read;
+    let look = |quantity, model: f64, step: f64| Look { output: 1, quantity, account: Account { model, step, statistics: 0.01, target: 0.05 }, read: Read { x: model.hypot(step), se: 0.002, nu: 7.0 } };
+    let rebook = Rebook { looks: vec![look(Quantity::Row(0), 0.001, 0.003), look(Quantity::Loss, 0.002, 0.004), look(Quantity::Row(1), 0.001, 0.003)], rows: vec![(0, 2.0, 0.001), (2, 2.0, 0.001)] };
+    let errors = ModelAccount { times: vec![(2.0, vec![(Quantity::Row(0), 0.02, 0.03)])], flags: Vec::new() };
+    let got = rebook.with(&errors);
+    assert_eq!(got[0].account.model, 0.02 + 0.001);
+    assert_eq!(got[0].read.x, (0.02f64 + 0.001).hypot(0.003));
+    assert_eq!((got[0].read.se, got[0].read.nu, got[0].account.statistics), (0.002, 7.0, 0.01));
+    assert_eq!(got[1], rebook.looks[1], "not a row: as built");
+    assert!(got[2].account.model.is_nan() && got[2].read.x.is_nan(), "a row not read: no number");
+}
