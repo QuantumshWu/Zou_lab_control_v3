@@ -1,6 +1,7 @@
 use motion_core::larger;
 use super::*;
 use crate::looks::{need_on, own_interval};
+use motion_stats::Estimate;
 use crate::testkit::{outcome, reading, tally, trajectory};
 use motion_atom::Trap;
 use motion_step::Fate;
@@ -25,51 +26,59 @@ fn runs(row0: f64, end: f64) -> Vec<(Trajectory, Outcome)> {
         .collect()
 }
 
-/// The pair's read on a window (AUDIT2_FINAL D7, the old engine's `between`): equal levels read zero, every look
-/// within; a shift δ in row 0 at every time and in every group reads its mean square (δ/3)²/ε² over STEP_SHARE² with
-/// no spread, within or clearly beyond by its size; the ledger's c is the window's far end at the output.
+/// The pair's read at each output (FINAL §2.6; the old engine's `between` at one time): equal levels read zero, every
+/// look within; a shift δ in row 0 at every time and in every group reads (δ/3)²/ε² over STEP_SHARE² at each output
+/// with no spread, within or clearly beyond by its size; the ledger's c is the output's own far end, and an output the
+/// pair has no look at has none.
 #[test]
-fn pair_reads_the_mean_square_of_the_level_error_on_its_windows() {
+fn pair_reads_the_square_of_the_level_error_at_each_output() {
     let s = schedule();
     let candidates = [0.5, 1.0];
     let level = |row0: f64| tally(runs(row0, s.end), &candidates);
     let same = pair(1e-3, &s, &level(0.5), &level(0.5), None);
-    assert_eq!(same.times, vec![0.5, 1.0]);
     assert!(!same.reads.is_empty());
     for (l, r) in same.looks.iter().zip(&same.reads) {
-        assert_eq!(l.window, [0.5, 1.0]);
+        assert!(l.at == 0.5 || l.at == 1.0);
         assert!(r.x == 0.0 && r.se == 0.0, "{:?} {r:?}", l.quantity);
     }
     assert_eq!(same.verdict(), Verdict::Within);
     for (delta, verdict) in [(0.03, Verdict::Within), (0.3, Verdict::Beyond)] {
         let read = pair(1e-3, &s, &level(0.5 + delta), &level(0.5), None);
-        let i = read.looks.iter().position(|l| l.quantity == Quantity::Row(0)).unwrap();
         let expected = (delta / 3.0 / POPULATION_TARGET).powi(2) / (STEP_SHARE * STEP_SHARE);
-        assert!((read.reads[i].x - expected).abs() < 1e-9 * expected, "{} vs {expected}", read.reads[i].x);
+        for t in candidates {
+            let i = read.looks.iter().position(|l| l.quantity == Quantity::Row(0) && l.at == t).unwrap();
+            assert!((read.reads[i].x - expected).abs() < 1e-9 * expected, "{} vs {expected}", read.reads[i].x);
+            assert!((read.share_at(t, Quantity::Row(0)).unwrap() * POPULATION_TARGET - delta / 3.0).abs() < 1e-9);
+        }
         assert_eq!(read.verdict(), verdict);
-        assert!((read.share_at(1.0, Quantity::Row(0)).unwrap() * POPULATION_TARGET - delta / 3.0).abs() < 1e-9);
-        assert_eq!(read.share_at(0.2, Quantity::Row(0)), read.share_at(0.5, Quantity::Row(0)), "before the first time: the first window");
+        assert_eq!(read.share_at(0.2, Quantity::Row(0)), None, "no output there: no look");
     }
 }
 
-/// The third level counts only where the order is refuted statistically on a look it bears on (the old engine's
-/// `ordered` and `bears`): changes all within the step's share are no reason to read on, whatever their signs (the
-/// three levels here change sign, which a per-time order check reads not asymptotic); a change beyond the share with
-/// the two estimates clearly apart is.
+/// Only two output times (B5): the one after t = 0 reads its own step error, not zero.
 #[test]
-fn the_third_level_refutes_only_where_the_order_bears() {
-    let s = schedule();
-    let candidates = [0.5, 1.0];
-    let level = |row0: f64| tally(runs(row0, s.end), &candidates);
-    let (fine, coarse) = (level(0.501), level(0.5));
-    let small = pair(1e-3, &s, &fine, &coarse, Some(&level(0.501)));
-    assert!(small.not_asymptotic.iter().all(|&b| !b));
-    assert_eq!(small.verdict(), Verdict::Within);
-    let (fine, third) = (level(0.53), level(0.7));
-    let large = pair(1e-3, &s, &fine, &coarse, Some(&third));
-    let i = large.looks.iter().position(|l| l.quantity == Quantity::Row(0)).unwrap();
-    assert!(large.not_asymptotic[i]);
-    assert_eq!(large.verdict(), Verdict::Unclear);
+fn two_output_times_read_the_step_error() {
+    let trap = Trap { centre: [0.0; 3], hessian: [[0.0; 3]; 3], frequencies: [1.0, 1.0, 1.0] };
+    let s = Schedule::new(&[0.0, 1.0], &trap, 1e-3);
+    let level = |row0: f64| tally(runs(row0, s.end).into_iter().map(|(t, mut o)| { o.readings.retain(|r| r.t == 1.0); (t, o) }).collect(), &[1.0]);
+    let read = pair(1e-3, &s, &level(0.6), &level(0.5), None);
+    let c = read.share_at(1.0, Quantity::Row(0)).expect("the last output is read");
+    assert!((c * POPULATION_TARGET - 0.1 / 3.0).abs() < 1e-9, "{c}");
+}
+
+/// A read of no number (a value the pair cannot read) has no far end and books no c: never zero.
+#[test]
+fn an_unread_look_books_no_number() {
+    let read = PairRead {
+        looks: vec![PairLook { at: 1.0, quantity: Quantity::Loss }],
+        reads: vec![Read { x: f64::NAN, se: f64::NAN, nu: 10.0 }],
+        upper: vec![None],
+        ..PairRead::default()
+    };
+    assert!(read.far(0).is_nan() && read.step_share(0).is_nan());
+    assert!(read.share_at(1.0, Quantity::Loss).unwrap().is_nan());
+    let ahead = decide::ahead(&read, &[None]);
+    assert!(ahead.now[0].is_nan() && ahead.double[0].is_nan() && ahead.finer[0].is_nan());
 }
 
 /// The verdict (the old engine's `screen` and `within`): within by every estimate, however wide its spread; beyond by
@@ -105,28 +114,6 @@ fn unseen_count_is_the_least_n_within_the_target() {
     let n = unseen_count();
     assert!(unseen(0, n as u64, CONFIDENCE) <= POPULATION_TARGET);
     assert!(unseen(0, n as u64 - 1, CONFIDENCE) > POPULATION_TARGET);
-}
-
-#[test]
-fn an_analysis_time_reads_the_loss_the_rows_and_each_axis_t() {
-    let e = |value| Estimate { value, se: Some(0.01), groups: 4 };
-    let o = Outputs {
-        t: 1.0,
-        loss: e(0.1),
-        rows: vec![e(0.5), e(0.4)],
-        temperature: [Some(e(10.0)), None, Some(e(12.0))],
-        temperature_total: None,
-        velocity: [None; 3],
-        push: [None; 3],
-        occupation: [None; 3],
-        path: [None; 3],
-        uncounted: 0.0,
-    };
-    let a = analysed(&o);
-    assert_eq!(a.len(), 1 + 2 + 3);
-    assert_eq!(a[0].unwrap().value, 0.1);
-    assert_eq!(a[3].unwrap().value, 10.0);
-    assert!(a[4].is_none());
 }
 
 /// The decision (`decide`, spec 4.3 (a)): a read's own variance, Var(x) = 4μv/g + 2v²/(g(g − 1)) for the mean of the g
@@ -184,15 +171,15 @@ fn the_prices_pick_stand_double_and_finer() {
     };
     let stand = |far: &[f64], start: usize| count(far, start).map(|c| c as f64);
     let level = |x: f64, se: f64| PairRead {
-        looks: vec![PairLook { window: [0.0, 1.0], quantity: Quantity::Loss }],
+        looks: vec![PairLook { at: 1.0, quantity: Quantity::Loss }],
         reads: vec![Read { x, se, nu: 10.0 }],
-        not_asymptotic: vec![false],
+        upper: vec![None],
         ..PairRead::default()
     };
     let way = |x: f64, se: f64| {
         let read = level(x, se);
         let ahead = decide::ahead(&read, &[None]);
-        decide::price(&ahead, 88, [1.0, 0.56, 1.8], f64::INFINITY, true, true, true, &count, &stand)
+        decide::price(&ahead, 88, [1.0, 0.56, 1.8], f64::INFINITY, true, true, &count, &stand)
     };
     let s = way(0.2, 0.1);
     assert_eq!(s.way, Some(decide::Way::Stand), "{:?}", s.prices);
@@ -207,15 +194,15 @@ fn the_prices_pick_stand_double_and_finer() {
     let read = level(7.418, 5.36);
     let above = Read { x: -0.442, se: 1.884, nu: 10.0 };
     let ahead = decide::ahead(&read, &[Some(above)]);
-    let p = decide::price(&ahead, 88, [1.0, 0.56, 1.8], f64::INFINITY, true, true, true, &count, &stand);
+    let p = decide::price(&ahead, 88, [1.0, 0.56, 1.8], f64::INFINITY, true, true, &count, &stand);
     assert!(p.prices.iter().all(|x| x.is_infinite()), "{:?}", p.prices);
     assert!(ahead.double[0] < ahead.finer[0], "{:?}", ahead);
     assert_eq!(p.way, Some(decide::Way::Double));
     // Nothing priced and no way below: more pairs where room is left; else the end.
     let read = level(1e4, 1.0);
     let ahead = decide::ahead(&read, &[None]);
-    assert_eq!(decide::price(&ahead, 88, [1.0, 0.56, 1.8], f64::INFINITY, true, true, false, &count, &stand).way, Some(decide::Way::Double));
-    assert_eq!(decide::price(&ahead, 88, [1.0, 0.56, 1.8], f64::INFINITY, true, false, false, &count, &stand).way, None);
+    assert_eq!(decide::price(&ahead, 88, [1.0, 0.56, 1.8], f64::INFINITY, true, false, &count, &stand).way, Some(decide::Way::Double));
+    assert_eq!(decide::price(&ahead, 88, [1.0, 0.56, 1.8], f64::INFINITY, false, false, &count, &stand).way, None);
     // The level above, in the signal: μ̂ follows it, so a noisy high read is priced on the signal.
     let up = Read { x: 16.0, se: 0.5, nu: 10.0 };
     assert!((decide::signal(&Read { x: 3.0, se: 2.0, nu: 10.0 }, Some(&up)) - 1.0).abs() < 0.01);

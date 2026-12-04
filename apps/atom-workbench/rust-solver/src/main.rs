@@ -383,7 +383,7 @@ mod tests {
     }
     /// Every atom lost (R9_PUSH: radiation pressure far beyond the trap's force pushes the atoms out within the scene's own 200 us): the loss
     /// one from the output every atom has left by and never decreasing, the rows there the last held ones, outside the
-    /// validated regime, and the flag from when.
+    /// validated regime, and the hint from when.
     #[test]
     fn a_motion_whose_every_atom_is_lost_reports_the_loss() {
         let mut line = scene("R9_PUSH", 200., 41);
@@ -399,7 +399,8 @@ mod tests {
         assert!(rows[gone..].iter().all(|row| row == &rows[gone - 1]), "the rows after the loss carry the last held one's");
         let classical = result["motion"]["classical"].as_array().unwrap();
         assert!(classical[gone..].iter().all(|c| c == false), "{classical:?}");
-        let flagged = result["diagnostics"]["approximations"]["flagged"].as_str().unwrap_or("");
-        assert!(flagged.contains("无原子留在光阱中"), "{flagged}");
+        // No atom held is no output beyond its target: a hint, apart from the flag (the ledger's `hints`).
+        let hints = &result["diagnostics"]["approximations"]["hints"];
+        assert!(hints.as_array().is_some_and(|h| h.iter().any(|x| x.as_str().is_some_and(|s| s.contains("无原子留在光阱中")))), "{hints}");
     }
 }

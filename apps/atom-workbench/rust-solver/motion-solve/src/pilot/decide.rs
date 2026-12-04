@@ -6,9 +6,10 @@
 //! - **The booking's far end** (item 1): F = max(x, 0) + t·se, t one look's two-sided tail (`LIMIT_H` §20.3 item 4).
 //!   Standing, pricing and booking read it alike (`PairRead::far`).
 //! - **The count** (item 2): the product's own stop on the accounts the level would book (`product::stop_count`).
-//! - **Standable** (item 3): every look with A² < ε² has A² + c² < ε², and the order is not refuted.
+//! - **Standable** (item 3): every look with A² < ε² has A² + c² < ε² (a look whose c the pair cannot read is not
+//!   chased: the ledger shows it unread).
 //! - **After a way** (item 4): per look μ̂ the inverse-variance mean of this read and the level above's carried by
-//!   2^{−2p} (where held and not refuted; else max(x, 0)), z = (x − μ̂)/se, v from se² = 4μ̂v/g + 2v²/(g(g − 1)) (the
+//!   2^{−2p} (where held; else max(x, 0)), z = (x − μ̂)/se, v from se² = 4μ̂v/g + 2v²/(g(g − 1)) (the
 //!   read's own U-statistic variance), split by the level above into the share moving as τ^{2p} and the rest (§12),
 //!   and on the way's (g_o, μ_o, v_o) F_o = max(μ_o + z·se_o, 0) + t(g_o − 1)·se_o.
 //! - **The prices** (item 5): R_S the least over the standable levels read of (N − n)⁺·w, N there the expected count
@@ -70,7 +71,10 @@ pub(crate) fn spread(mu: f64, v: f64, g: f64) -> f64 {
 /// [0, v], and the rest v₀ = v − v₁, which does not move with τ: after the way v_o = v₀ + v₁·`lower`. Without the
 /// level above, all of v is taken as not moving (one read cannot split it).
 pub(crate) fn far_after(own: &Read, above: Option<&Read>, groups: f64, lower: f64) -> f64 {
-    if !own.se.is_finite() || own.x.is_nan() {
+    if own.x.is_nan() || own.se.is_nan() {
+        return f64::NAN;
+    }
+    if !own.se.is_finite() {
         return f64::INFINITY;
     }
     let g = own.nu + 1.0;
@@ -100,7 +104,7 @@ pub(crate) enum Way {
 }
 
 /// The far ends per look: this read's, and after doubling and after the next level (spec item 4). `above` per look the
-/// level above's read where held and the order not refuted.
+/// level above's read where held. An unread look's are no number.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Ahead {
     pub now: Vec<f64>,
@@ -112,7 +116,7 @@ pub(crate) fn ahead(read: &PairRead, above: &[Option<Read>]) -> Ahead {
     let lower = 2_f64.powi(-2 * ORDER);
     let mut a = Ahead::default();
     for (i, r) in read.reads.iter().enumerate() {
-        let up = above.get(i).copied().flatten().filter(|_| !read.not_asymptotic.get(i).copied().unwrap_or(false));
+        let up = above.get(i).copied().flatten();
         let g = r.nu + 1.0;
         a.now.push(read.far(i));
         a.double.push(far_after(r, up.as_ref(), 2.0 * g, 1.0));
@@ -125,8 +129,7 @@ pub(crate) fn ahead(read: &PairRead, above: &[Option<Read>]) -> Ahead {
 /// `stood` the least (N − n)⁺·w over the standable levels read before; `count(far, start)` the product's count on the
 /// far ends per look from `start` trajectories (none: not standable or over the cap); `stand(far, n)` the count
 /// standing here costs in expectation (§11: E[min(N, cap)] over the reads' own distribution -- after
-/// standing no decision is left, so not the count on the read itself); `standable` whether this read may stand (the
-/// order not refuted); `double`, `finer` whether the ways exist.
+/// standing no decision is left, so not the count on the read itself); `double`, `finer` whether the ways exist.
 pub(crate) struct Priced {
     pub prices: [f64; 3],
     pub counts: [Option<f64>; 3],
@@ -139,14 +142,13 @@ pub(crate) fn price(
     n: usize,
     w: [f64; 3],
     stood: f64,
-    standable: bool,
     double: bool,
     finer: bool,
     count: &dyn Fn(&[f64], usize) -> Option<usize>,
     stand: &dyn Fn(&[f64], usize) -> Option<f64>,
 ) -> Priced {
     let nf = n as f64;
-    let n_s = if standable { stand(&ahead.now, n) } else { None };
+    let n_s = stand(&ahead.now, n);
     let n_d = if double { count(&ahead.double, 2 * n).map(|c| c as f64) } else { None };
     let n_f = if finer { count(&ahead.finer, n).map(|c| c as f64) } else { None };
     let here = n_s.map_or(f64::INFINITY, |c| (c - nf).max(0.0) * w[0]);
@@ -161,7 +163,8 @@ pub(crate) fn price(
     } else if r_f.is_finite() {
         Some(Way::Finer)
     } else {
-        let largest = |far: &[f64]| far.iter().copied().fold(0.0, larger);
+        // The largest far end of the looks read (an unread look moves no way).
+        let largest = |far: &[f64]| far.iter().copied().filter(|x| !x.is_nan()).fold(0.0, larger);
         match (double, finer) {
             (true, true) if largest(&ahead.double) < largest(&ahead.finer) => Some(Way::Double),
             (_, true) => Some(Way::Finer),

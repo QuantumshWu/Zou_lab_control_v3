@@ -14,7 +14,6 @@ fn schedule_windows_and_end() {
     assert_eq!(s.halves[1], [(PI / 2.0).min(1.0), 1.0, 1.0]);
     assert_eq!(s.halves[10], [PI / 2.0, PI, 2.0 * PI]);
     assert_eq!(s.end, 10.0 + 2.0 * PI);
-    assert_eq!(s.window, PI);
     assert_eq!(s.stops, times[1..].to_vec());
     assert_eq!(s.reads.windows.len(), 30);
     let full = s.reads.windows.iter().find(|w| w.at == 10.0 && w.axis == 0).unwrap();

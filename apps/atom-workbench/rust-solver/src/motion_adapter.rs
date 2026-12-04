@@ -10,14 +10,16 @@
 //! # Result contract
 //! `states`, `timesUs`, `populations` (the held atom's, each row projected onto the probability simplex as the population
 //! core's are), `populationAccuracy` against the method's own target (`POPULATION_TARGET`: each sample's total estimated
-//! error, the solve's `estimated_errors`, grown by its row's projection; its state the engine's verdict, `beyond` the
-//! samples with a look whose whole account exceeds its target, with `reason`, where there is one),
-//! `diagnostics` (`engine`, `traceError` and `initialStateError` of the rows before the projection, `elapsedMs`, `method`,
-//! `device`, `deviceNote`, `approximations`: the ledger -- `totals`, `items`, `flagged`, `note` --, and on a checkpoint
-//! `estimatedRemainingMs`), and `motion`, read by `readMotionResult` in src/solver-types.ts: per lab axis T, its standard
-//! error (null where fewer than two atoms or groups read it), the mean velocity and n̄; T_total and its standard error; the
-//! mean velocity's standard error and target and the push (the held atoms' mean acceleration over T's window,
-//! motion_stats::estimate, the push) with its standard error and target, per lab axis (m/s, m/s²; null where unread,
+//! error, the solve's `estimated_errors` -- the whole account the stop takes, FINAL §2.8 --, grown by its row's
+//! projection, null where it is unread; the samples whose error so grown exceeds the target `beyond`, those unread
+//! `unread`, either making the state partial, with `reason`), `diagnostics` (`engine`, `traceError` and
+//! `initialStateError` of the rows before the projection, `elapsedMs`, `method`, `device`, `deviceNote`,
+//! `approximations`: the ledger -- `totals`, `items`, `flagged` (what is beyond its target, any quantity), `hints` (what
+//! the result cannot judge or holds otherwise), `note` --, and on a checkpoint `estimatedRemainingMs`), and `motion`,
+//! read by `readMotionResult` in src/solver-types.ts: per lab axis T and its statistical interval (null where fewer
+//! than two groups read it), the mean velocity and n̄; T_total and its total error; the mean velocity's total error and
+//! target and the push (the held atoms' mean acceleration over T's window, motion_stats::estimate, the push) with its
+//! total error and target, per lab axis (m/s, m/s²; a total error null where it has no look or the look is unread,
 //! and no push at t = 0); the trap's frequencies; the loss; `classical`; the momentum and position distributions; the
 //! trajectories and the run's step. The ledger's totals (`motion_solve::Totals`) hold the populations' (absolute), T's
 //! (relative to T), the mean velocity's (m/s) and the push's (m/s², the solve's µm/µs² times `PUSH_MPS2`), as before
@@ -27,7 +29,7 @@
 //! of the result. Every output but the loss describes the atom still held.
 use crate::{lattice_core_adapter, Device, Model, Options};
 use motion_atom::{Request, STATES};
-use motion_core::units::POPULATION_TARGET;
+use motion_core::units::{MOST_TRAJECTORIES, POPULATION_TARGET};
 use motion_solve::{self as engine, Message, Solution, Stage, Totals};
 use motion_stats::{Distributions, Ledger, Total};
 use atom_population_core::lattice::accuracy;
@@ -35,7 +37,7 @@ use atom_population_core::lattice::pipeline;
 use serde_json::{json, Value};
 use std::time::Instant;
 
-const ENGINE: &str = "rust-atom-motion";
+const ENGINE: &str = "rust-motion-8state";
 const AXES: [&str; 3] = ["x", "y", "z"];
 /// Why a request for the GPU runs on the CPU (SPEC §9).
 pub const GPU_ABSENT: &str = "GPU 计算尚未提供：本次在 CPU 上计算";
@@ -52,7 +54,8 @@ fn per_axis<T: serde::Serialize + Copy>(values: &[[T; 3]]) -> Value {
 fn distributions(d: &[Distributions; 3], grid: &str) -> Value {
     json!(AXES.iter().zip(d).map(|(name, x)| (name.to_string(), json!({grid: x.grid, "samples": x.samples, "probabilities": x.probabilities}))).collect::<serde_json::Map<String, Value>>())
 }
-/// The ledger in the contract's shape, its totals the solution's (`Totals`) and its note followed by the result's notes.
+/// The ledger in the contract's shape, its totals the solution's (`Totals`), its flag and its hints, and its note
+/// followed by the result's notes.
 fn approximations(ledger: &Ledger, totals: &Totals, notes: &[String]) -> Value {
     let total = |t: &Total| json!({"error": t.error, "target": t.target});
     // The push in m/s² (the solve's µm/µs², 10⁶ m/s²).
@@ -61,6 +64,9 @@ fn approximations(ledger: &Ledger, totals: &Totals, notes: &[String]) -> Value {
         "items": ledger.items.iter().map(|i| json!({"label": i.label, "estimate": i.estimate, "action": i.action})).collect::<Vec<_>>()});
     if let Some(reason) = &ledger.flagged {
         out["flagged"] = json!(reason);
+    }
+    if !ledger.hints.is_empty() {
+        out["hints"] = json!(ledger.hints);
     }
     let note: Vec<&str> = ledger.note.iter().map(String::as_str).chain(notes.iter().map(String::as_str)).collect();
     if !note.is_empty() {
@@ -77,13 +83,13 @@ fn result(request: &Request, initial: &[f64], solution: &Solution, groups: &[lat
     if rows.len() != times.len() || rows.iter().any(|row| row.iter().any(|x| !x.is_finite())) {
         return Err("算出的布居不是有限数（每个时刻应有 32 个态的布居）".into());
     }
-    if solution.estimated_errors.len() != times.len() || solution.estimated_errors.iter().chain(&solution.loss_probability).any(|x| !x.is_finite()) {
+    if solution.estimated_errors.len() != times.len() || solution.estimated_errors.iter().flatten().chain(&solution.loss_probability).any(|x| !x.is_finite()) {
         return Err("算出的估计误差或丢失概率不是有限数".into());
     }
     // The trace gate checks the engine's rows as they are: a systematic trace error still fails.
     let (trace, initial_error) = lattice_core_adapter::row_errors(&rows, initial)?;
     // Published: each row projected onto the probability simplex, the projection's change (over the states and the
-    // groups) added to that sample's error, as the population core's rows are.
+    // groups) added to that sample's error, as the population core's rows are; an unread sample's error stays unread.
     let indices: Vec<Vec<usize>> = groups.iter().map(|g| g.indices.clone()).collect();
     let mut errors = solution.estimated_errors.clone();
     let populations: Vec<Vec<f64>> = rows
@@ -91,14 +97,18 @@ fn result(request: &Request, initial: &[f64], solution: &Solution, groups: &[lat
         .zip(&mut errors)
         .map(|(row, error)| {
             let projected = pipeline::simplex(row);
-            *error += accuracy::metric(row, &projected, &indices);
+            if let Some(e) = error.as_mut() {
+                *e += accuracy::metric(row, &projected, &indices);
+            }
             projected
         })
         .collect();
-    let estimated = errors.iter().fold(0_f64, |a, &b| a.max(b));
-    // The state is the engine's verdict (`Solution::beyond`, the stop's and the ledger's one test: every look's whole
-    // account within its target, FINAL §2.8); one beyond it is flagged in the ledger.
-    let converged = solution.beyond.is_empty();
+    let estimated = errors.iter().flatten().fold(0_f64, |a, &b| a.max(b));
+    // The state: within where every sample's error -- the whole account, the stop's one number -- is a number within
+    // the target; beyond those above it, unread those without one (FINAL §2.8).
+    let beyond: Vec<usize> = (0..errors.len()).filter(|&k| errors[k].is_some_and(|e| e > POPULATION_TARGET)).collect();
+    let unread: Vec<usize> = (0..errors.len()).filter(|&k| errors[k].is_none()).collect();
+    let converged = beyond.is_empty() && unread.is_empty();
     let mut result = json!({"states": request.states, "timesUs": times, "populations": populations,
         "populationAccuracy": {"status": if converged {"estimated-converged"} else {"estimated-partial"}, "requestedTolerance": POPULATION_TARGET,
             "sampleErrors": errors, "estimatedMaximumError": estimated,
@@ -117,9 +127,14 @@ fn result(request: &Request, initial: &[f64], solution: &Solution, groups: &[lat
     if gpu {
         result["diagnostics"]["deviceNote"] = json!(GPU_ABSENT);
     }
+    if !beyond.is_empty() {
+        result["populationAccuracy"]["beyond"] = json!(beyond);
+    }
+    if !unread.is_empty() {
+        result["populationAccuracy"]["unread"] = json!(unread);
+    }
     if !converged {
-        result["populationAccuracy"]["beyond"] = json!(solution.beyond);
-        result["populationAccuracy"]["reason"] = json!(solution.reason.clone().ok_or("引擎判出有输出超出目标，却没有说明原因（引擎的缺陷）")?);
+        result["populationAccuracy"]["reason"] = json!(reason(times, &errors, &beyond, &unread, solution.trajectories));
     }
     if let Some(remaining) = remaining {
         result["progress"] = json!(true);
@@ -128,6 +143,19 @@ fn result(request: &Request, initial: &[f64], solution: &Solution, groups: &[lat
         }
     }
     Ok(result)
+}
+
+/// Why the populations are partial (contract §2.3): the worst sample beyond the target, by how much and, at the
+/// trajectory cap, that no more trajectories were run; else the samples whose error is unread.
+fn reason(times: &[f64], errors: &[Option<f64>], beyond: &[usize], unread: &[usize], trajectories: u64) -> String {
+    match beyond.iter().copied().max_by(|&a, &b| errors[a].unwrap_or(0.0).total_cmp(&errors[b].unwrap_or(0.0))) {
+        Some(k) => {
+            let ratio = errors[k].unwrap_or(f64::NAN) / POPULATION_TARGET;
+            let capped = if trajectories >= MOST_TRAJECTORIES { format!("；轨迹数已达上限 {MOST_TRAJECTORIES}") } else { String::new() };
+            format!("t = {} µs 布居误差为目标（{POPULATION_TARGET}）的 {ratio:.2} 倍{capped}", times[k])
+        }
+        None => format!("{} 个时刻（最早 t = {} µs）的布居误差读不出（见提示）", unread.len(), unread.first().map_or(f64::NAN, |&k| times[k])),
+    }
 }
 
 /// A stage of the solve's pipeline (`motion_solve::Stage`, `18_solve.md` §6) in the contract's shape: `step` --
@@ -210,10 +238,10 @@ mod tests {
         assert!(rows.iter().all(|r| (r.iter().sum::<f64>() - 1.0).abs() <= 5e-6 && r.iter().all(|p| (0.0..=1.0).contains(p))));
         assert!(out["diagnostics"]["initialStateError"].as_f64().unwrap() <= 1e-10);
         let accuracy = &out["populationAccuracy"];
-        let errors: Vec<f64> = accuracy["sampleErrors"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+        let errors: Vec<f64> = accuracy["sampleErrors"].as_array().unwrap().iter().filter_map(|x| x.as_f64()).collect();
         assert_eq!(accuracy["estimatedMaximumError"].as_f64().unwrap(), errors.iter().fold(0.0_f64, |a, &b| a.max(b)));
         assert_eq!(accuracy["requestedTolerance"], json!(POPULATION_TARGET));
-        assert_eq!(accuracy["status"] == json!("estimated-partial"), accuracy["beyond"].is_array());
+        assert_eq!(accuracy["status"] == json!("estimated-partial"), accuracy["beyond"].is_array() || accuracy["unread"].is_array());
         let totals = &out["diagnostics"]["approximations"]["totals"];
         for key in ["population", "temperature", "velocity", "push"] {
             assert!(totals[key]["error"].is_number() && totals[key]["target"].is_number(), "{key}: {totals}");
@@ -224,5 +252,24 @@ mod tests {
             assert!(motion.contains_key(key), "{key}");
         }
         assert!(motion["trajectories"].as_u64().unwrap() > 0);
+    }
+
+    /// A sample whose error the solve could not read (B3) is delivered unread -- its error null, listed in `unread`, the
+    /// state partial with a reason -- and the rest as they are; never a refusal of the whole result.
+    #[test]
+    fn an_unread_sample_is_delivered_unread() {
+        let mut request = motion_atom::testing::scene("two-level-rest");
+        request.times_us = vec![0.0, 1.0, 2.0];
+        let model: Model = serde_json::from_value(json!({"dimension": 32, "states": request.states, "hReal": [], "hImag": [], "collapse": []})).unwrap();
+        let (_, groups) = lattice_core_adapter::groups(&model).unwrap();
+        let initial: Vec<f64> = (0..STATES).map(|i| request.initial_density[(i, i)].re).collect();
+        let mut solution = engine::solve(&request, &mut |_| {}).unwrap();
+        solution.estimated_errors[1] = None;
+        let out = result(&request, &initial, &solution, &groups, None, false, Instant::now()).unwrap();
+        let accuracy = &out["populationAccuracy"];
+        assert!(accuracy["sampleErrors"][1].is_null() && accuracy["sampleErrors"][2].is_number());
+        assert_eq!(accuracy["unread"], json!([1]));
+        assert_eq!(accuracy["status"], json!("estimated-partial"));
+        assert!(accuracy["reason"].as_str().unwrap().contains("读不出"));
     }
 }

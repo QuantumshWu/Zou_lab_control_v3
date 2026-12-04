@@ -93,7 +93,7 @@ fn digest(s: &Solution) -> String {
     };
     let mut f = |x: f64| eat(x.to_bits());
     s.populations.iter().flatten().for_each(|&x| f(x));
-    s.estimated_errors.iter().for_each(|&x| f(x));
+    s.estimated_errors.iter().for_each(|x| f(x.unwrap_or(f64::NAN)));
     s.loss_probability.iter().for_each(|&x| f(x));
     s.temperature_uk.iter().flatten().for_each(|&x| f(x));
     s.temperature_total_uk.iter().for_each(|&x| f(x));
@@ -145,6 +145,9 @@ fn by_kind(s: &Solution, summary: &mut Summary) {
     if let Some(f) = &ledger.flagged {
         summary.count("flagged", f.replace(' ', "_"));
     }
+    for (k, hint) in ledger.hints.iter().enumerate() {
+        summary.count(&format!("hint{k}"), hint.replace(' ', "_"));
+    }
     for (k, note) in s.notes.iter().enumerate() {
         summary.count(&format!("note{k}"), note.replace(' ', "_"));
     }
@@ -162,11 +165,11 @@ fn dump(s: &Solution, times: &[f64], file: &str) {
             out.push(',');
         }
         out += &format!(
-            "{{\"t\":{:e},\"p\":[{}],\"loss\":{:e},\"error\":{:e},\"T\":[{}],\"T_err\":[{}],\"T_total\":{:e},\"T_total_err\":{},\"v\":[{}],\"v_err\":[{}],\"push\":[{}],\"push_err\":[{}]}}",
+            "{{\"t\":{:e},\"p\":[{}],\"loss\":{:e},\"error\":{},\"T\":[{}],\"T_err\":[{}],\"T_total\":{:e},\"T_total_err\":{},\"v\":[{}],\"v_err\":[{}],\"push\":[{}],\"push_err\":[{}]}}",
             times.get(k).copied().unwrap_or(f64::NAN),
             list(&s.populations[k]),
             s.loss_probability[k],
-            s.estimated_errors[k],
+            opt(s.estimated_errors[k]),
             list(&s.temperature_uk[k]),
             s.temperature_errors_uk[k].iter().map(|x| opt(*x)).collect::<Vec<_>>().join(","),
             s.temperature_total_uk[k],

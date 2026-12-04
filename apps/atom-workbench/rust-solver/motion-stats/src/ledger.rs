@@ -2,17 +2,19 @@
 //! `20_ownership.md` §1–§2).
 //!
 //! - Per output and per quantity under a target: E² = A² + c² + S².
-//!   - A: the selection's model error (`17_select.md`) plus the strict bounds of the unresolved, the uncounted, the
-//!     dropped and the table deviation;
-//!   - c: the step error the pilot read in the window holding the output;
+//!   - A: the populations' model error (FINAL §2.7) plus the strict bounds of the uncounted, the dropped and the
+//!     table deviation;
+//!   - c: the step error the pilot read at the output;
 //!   - S: the output's own statistical interval.
 //! - **Stop** (FINAL_8state_pipeline §2.8): every look -- every quantity under a target at every output after t = 0 --
 //!   has its whole account within its target, √(A² + c² + S²) ≤ ε, S the look's own interval: the error the result
 //!   shows. No look passes on a lower end of its SE.
-//! - **Flagging**: the outputs with a look beyond its target go into `Solution::beyond`; the result's state is this
-//!   verdict.
+//! - **Two kinds of flag** (`flag`): `flagged` says what is beyond its target -- a look whose whole account is a number
+//!   above it (`Look::beyond`); `hints` say what the result cannot judge or holds otherwise -- a look whose account is no
+//!   number (`Look::unread`: a part the run could not read, never booked as zero), and the caller's own hints. A look is
+//!   one or the other, never both.
 //! - **The ledger's shape**: as the contract's `..\contract.md` §2.2 `approximations`: `{totals: {population:
-//!   {error, target}, temperature: {error, target}}, items: [{label, estimate, action}], flagged?, note?}`.
+//!   {error, target}, temperature: {error, target}}, items: [{label, estimate, action}], flagged?, hints?, note?}`.
 
 use crate::decide::{Read, Verdict};
 use motion_core::units::{POPULATION_TARGET, TEMPERATURE_TARGET};
@@ -83,7 +85,10 @@ pub struct Totals {
 pub struct Ledger {
     pub items: Vec<Item>,
     pub totals: Totals,
+    /// What is beyond its target (`flag`): the outputs and the worst look's parts.
     pub flagged: Option<String>,
+    /// What the result cannot judge or holds otherwise (`flag` and the caller's), each once.
+    pub hints: Vec<String>,
     pub note: Option<String>,
     /// Every look the stop and the flags are taken on.
     looks: Vec<Look>,
@@ -101,9 +106,15 @@ impl Account {
 }
 
 impl Look {
-    /// Beyond its target: the whole account √(A² + c² + S²) exceeds the target, or is no number (an unread look).
-    fn beyond(&self) -> bool {
-        !(self.account.total() <= self.account.target)
+    /// Beyond its target: the whole account √(A² + c² + S²) is a number above the target.
+    pub fn beyond(&self) -> bool {
+        let e = self.account.total();
+        e.is_finite() && e > self.account.target
+    }
+    /// Unread: the whole account is no finite number -- a part the run could not read (an interval on fewer than two
+    /// groups, a step error the pilot could not read).
+    pub fn unread(&self) -> bool {
+        !self.account.total().is_finite()
     }
 }
 
@@ -112,9 +123,8 @@ impl Ledger {
     /// every quantity under a target there --, each account and target in its quantity's unit (the rows and the loss
     /// absolute, the total T in µK, the push and the velocity in theirs). Guarantee: `totals` the a-priori part
     /// √(A² + c²) where it takes the most of its target, with that target, over the rows and the loss and over the
-    /// total T (none: zero error at `POPULATION_TARGET`, `TEMPERATURE_TARGET`); `flagged` the outputs `beyond` puts
-    /// beyond, the worst with its parts as shares of its target; `items` empty and `note` none, for the caller's
-    /// approximations and setup. Work: none counted.
+    /// total T (none: zero error at `POPULATION_TARGET`, `TEMPERATURE_TARGET`); no flags (`flag` writes them); `items`
+    /// empty and `note` none, for the caller's approximations and setup. Work: none counted.
     pub fn new(looks: Vec<Look>) -> Ledger {
         let largest = |of: &dyn Fn(Quantity) -> bool, none: f64| {
             looks
@@ -127,26 +137,53 @@ impl Ledger {
             population: largest(&|q| matches!(q, Quantity::Row(_) | Quantity::Loss), POPULATION_TARGET),
             temperature: largest(&|q| q == Quantity::Temperature, TEMPERATURE_TARGET),
         };
-        let mut ledger = Ledger { items: vec![], totals, flagged: None, note: None, looks };
-        let beyond: Vec<&Look> = ledger.looks.iter().filter(|l| l.beyond()).collect();
+        Ledger { items: vec![], totals, flagged: None, hints: vec![], note: None, looks }
+    }
+    /// Writes the flags (spec intro): `flagged` the outputs `beyond` puts beyond with the worst look's parts as shares
+    /// of its target; a hint naming the outputs with an unread look and which part it lacks. `name` a quantity in
+    /// words. Work: a few per look.
+    pub fn flag(&mut self, name: &dyn Fn(Quantity) -> &'static str) {
+        let beyond: Vec<&Look> = self.looks.iter().filter(|l| l.beyond()).collect();
         if let Some(worst) = beyond.iter().max_by(|x, y| (x.account.total() / x.account.target).total_cmp(&(y.account.total() / y.account.target))) {
             let a = worst.account;
             let share = |x: f64| format!("{:.2}", x / a.target);
-            ledger.flagged = Some(format!(
-                "输出 {}：误差超出目标，最大为目标的 {} 倍（模型近似 {}、时间步长 {}、统计 {} 倍）",
+            self.flagged = Some(format!(
+                "输出 {}：误差超出目标，最大为目标的 {} 倍（{}，模型近似 {}、时间步长 {}、统计 {} 倍）",
                 outputs_of(&beyond).iter().map(|k| k.to_string()).collect::<Vec<_>>().join("、"),
                 share(a.total()),
+                name(worst.quantity),
                 share(a.model),
                 share(a.step),
                 share(a.statistics)
             ));
         }
-        ledger
+        let unread: Vec<&Look> = self.looks.iter().filter(|l| l.unread()).collect();
+        if !unread.is_empty() {
+            let mut kinds: Vec<&str> = Vec::new();
+            let mut parts: Vec<&str> = Vec::new();
+            for l in &unread {
+                if !kinds.contains(&name(l.quantity)) {
+                    kinds.push(name(l.quantity));
+                }
+                for (what, x) in [("模型近似", l.account.model), ("时间步长", l.account.step), ("统计", l.account.statistics)] {
+                    if !x.is_finite() && !parts.contains(&what) {
+                        parts.push(what);
+                    }
+                }
+            }
+            self.hints.push(format!(
+                "输出 {}：{}的误差读不出（{}一项读不出，不当作零），这些输出不判是否在目标内",
+                outputs_of(&unread).iter().map(|k| k.to_string()).collect::<Vec<_>>().join("、"),
+                kinds.join("、"),
+                parts.join("、")
+            ));
+        }
     }
     /// The stop's verdict over every look after t = 0 (FINAL §2.8). Owner: judgement "停". Guarantee: Within when
-    /// every look's whole account is within its target; Beyond when some look's is not. Work: a few per look.
+    /// every look's whole account is within its target; Beyond when some look's is above it or no number (the caller
+    /// chases only the looks a count can bring within). Work: a few per look.
     pub fn stop(&self) -> Verdict {
-        if self.looks.iter().any(|l| l.beyond()) {
+        if self.looks.iter().any(|l| !(l.account.total() <= l.account.target)) {
             Verdict::Beyond
         } else {
             Verdict::Within
@@ -164,6 +201,11 @@ impl Ledger {
     pub fn beyond(&self) -> Vec<usize> {
         let beyond: Vec<&Look> = self.looks.iter().filter(|l| l.beyond()).collect();
         outputs_of(&beyond)
+    }
+    /// The outputs with an unread look, ascending, each once. Work: a few per look.
+    pub fn unread(&self) -> Vec<usize> {
+        let unread: Vec<&Look> = self.looks.iter().filter(|l| l.unread()).collect();
+        outputs_of(&unread)
     }
     /// The looks.
     pub fn looks(&self) -> &[Look] {

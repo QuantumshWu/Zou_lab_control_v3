@@ -19,11 +19,11 @@
 //!   estimate reads them. A listed output with no held atom carries the one before.
 
 use motion_core::larger;
-use crate::looks::{target, Scales, MODEL_CAPPED, MODEL_INVALID, MODEL_READ_FAILED, UNMEASURED};
+use crate::looks::{own_interval, target, Scales};
 use crate::observe::{photon_k2, Schedule};
 use crate::setup::Setup;
 use crate::tally::Tally;
-use motion_core::units::{CLASSICAL, KT_PER_UK, MOST_TRAJECTORIES, POPULATION_TARGET, TEMPERATURE_TARGET};
+use motion_core::units::{CLASSICAL, KT_PER_UK, POPULATION_TARGET, TEMPERATURE_TARGET};
 use motion_stats::{Distributions, Ledger, Outputs, Quantity, Total};
 use std::f64::consts::TAU;
 
@@ -36,18 +36,21 @@ pub(crate) const DISTRIBUTION_TIMES: usize = 21;
 pub struct Solution {
     /// The held atom's populations p = P/(1 − L) per output (32 per row), before the simplex projection.
     pub populations: Vec<Vec<f64>>,
-    /// Per output the total estimated error of what is shown.
-    pub estimated_errors: Vec<f64>,
-    /// T per lab axis (µK) and its error, none with fewer than two held atoms; the total T and its error.
+    /// Per output the total estimated error of the populations and the loss shown: the largest whole account of their
+    /// looks there (FINAL §2.8); none where one of them is unread (`Look::unread`).
+    pub estimated_errors: Vec<Option<f64>>,
+    /// T per lab axis (µK) and its statistical interval t(ν)·SE at one look (per-axis T has no target and so no
+    /// account: its bar is its statistics alone), none with fewer than two groups; the total T and its total error --
+    /// its look's whole account √(A² + c² + S²), none where it has no look or the look is unread.
     pub temperature_uk: Vec<[f64; 3]>,
     pub temperature_errors_uk: Vec<[Option<f64>; 3]>,
     pub temperature_total_uk: Vec<f64>,
     pub temperature_total_errors_uk: Vec<Option<f64>>,
-    /// The mean velocity (m/s), its error and target, per lab axis.
+    /// The mean velocity (m/s), its total error (its look's whole account, as the total T's) and target, per lab axis.
     pub mean_velocity_mps: Vec<[f64; 3]>,
     pub mean_velocity_errors_mps: Vec<[Option<f64>; 3]>,
     pub mean_velocity_targets_mps: Vec<[Option<f64>; 3]>,
-    /// The push (µm/µs²), its error and target, none at t = 0.
+    /// The push (µm/µs²), its total error (as the velocity's) and target, none at t = 0.
     pub push: Vec<[Option<f64>; 3]>,
     pub push_errors: Vec<[Option<f64>; 3]>,
     pub push_targets: Vec<[Option<f64>; 3]>,
@@ -66,9 +69,7 @@ pub struct Solution {
     /// τ (µs).
     pub time_step_us: f64,
     pub method: String,
-    /// The worst output's reason (Chinese) where it is beyond the target.
-    pub reason: Option<String>,
-    /// The outputs with a look beyond its target (`Ledger::beyond`).
+    /// The outputs with a look beyond its target (`Ledger::beyond`), every quantity's.
     pub beyond: Vec<usize>,
     pub approximations: Ledger,
     /// The ledger's totals in the contract's meaning (`Totals`).
@@ -199,7 +200,7 @@ pub(crate) fn assemble(
     let initial = setup.initial();
     let mut s = Solution {
         populations: Vec::with_capacity(n),
-        estimated_errors: vec![0.0; n],
+        estimated_errors: vec![Some(0.0); n],
         temperature_uk: Vec::with_capacity(n),
         temperature_errors_uk: Vec::with_capacity(n),
         temperature_total_uk: Vec::with_capacity(n),
@@ -219,13 +220,15 @@ pub(crate) fn assemble(
         trajectories: runs.len() as u64,
         time_step_us: tau,
         method: assembly.method.clone(),
-        reason: None,
         beyond: ledger.beyond(),
         approximations: ledger.clone(),
         totals: Totals { population: Total { error: 0.0, target: POPULATION_TARGET }, temperature: Total { error: 0.0, target: TEMPERATURE_TARGET }, velocity: Total { error: 0.0, target: 0.0 }, push: Total { error: 0.0, target: 0.0 } },
         notes: assembly.notes.clone(),
         record: assembly.record.clone(),
     };
+    // A look's whole account at an output, none where it has no look or the look is unread (the result's error bars:
+    // the one number the stop and the flags take, FINAL §2.8).
+    let total_of = |k: usize, q: Quantity| ledger.looks().iter().find(|l| l.output == k && l.quantity == q).map(|l| l.account.total()).filter(|e| e.is_finite());
     let (mut rows, mut t_axes, mut t_total, mut occupation, mut loss) = (initial.clone(), [0.0; 3], 0.0, [0.0; 3], 0.0_f64);
     for (k, o) in outputs.iter().enumerate() {
         let held = 1.0 - o.loss.value;
@@ -248,14 +251,14 @@ pub(crate) fn assemble(
             t_total = e.value;
         }
         s.temperature_uk.push(t_axes);
-        s.temperature_errors_uk.push(o.temperature.map(|e| e.and_then(|e| e.se)));
+        s.temperature_errors_uk.push(o.temperature.map(|e| e.map(|e| own_interval(&e)).filter(|x| x.is_finite())));
         s.temperature_total_uk.push(t_total);
-        s.temperature_total_errors_uk.push(o.temperature_total.and_then(|e| e.se));
+        s.temperature_total_errors_uk.push(total_of(k, Quantity::Temperature));
         s.mean_velocity_mps.push(o.velocity.map(|e| e.map_or(0.0, |e| e.value)));
-        s.mean_velocity_errors_mps.push(o.velocity.map(|e| e.and_then(|e| e.se)));
+        s.mean_velocity_errors_mps.push([0, 1, 2].map(|a| total_of(k, Quantity::Velocity(a))));
         s.mean_velocity_targets_mps.push([0, 1, 2].map(|a| target(o, Quantity::Velocity(a), schedule.halves[k], &scales)));
         s.push.push(o.push.map(|e| e.map(|e| e.value)));
-        s.push_errors.push(o.push.map(|e| e.and_then(|e| e.se)));
+        s.push_errors.push([0, 1, 2].map(|a| total_of(k, Quantity::Push(a))));
         let h = schedule.halves[k];
         s.push_targets.push([0, 1, 2].map(|a| target(o, Quantity::Push(a), h, &scales)));
         s.mean_occupation.push(occupation);
@@ -265,23 +268,11 @@ pub(crate) fn assemble(
     }
     for look in ledger.looks() {
         if matches!(look.quantity, Quantity::Row(_) | Quantity::Loss) && look.output < n {
-            s.estimated_errors[look.output] = s.estimated_errors[look.output].max(look.account.total());
+            let e = &mut s.estimated_errors[look.output];
+            *e = if look.unread() { None } else { e.map(|x| x.max(look.account.total())) };
         }
     }
     s.totals = totals(ledger.looks(), &s.temperature_total_uk);
-    s.reason = reason(ledger, &s.beyond, schedule, runs.len() as u64);
-    if let Some(flag) = ledger.flagged.as_deref().and_then(|f| f.split('；').find(|x| x.starts_with(UNMEASURED))) {
-        s.notes.push(format!("{flag}：这些量的估计误差只含严格界、步长与统计三项。"));
-    }
-    if let Some(flag) = ledger.flagged.as_deref().and_then(|f| f.split('；').find(|x| x.starts_with(crate::product::STEP_SHORT))) {
-        s.notes.push(format!("{flag}。超出目标的量照实标出。"));
-    }
-    // The model error's reading's own flags (`ModelAccount::flags`), each a note.
-    for flag in ledger.flagged.as_deref().into_iter().flat_map(|f| f.split('；')) {
-        if [MODEL_INVALID, MODEL_CAPPED, MODEL_READ_FAILED].iter().any(|p| flag.starts_with(p)) {
-            s.notes.push(format!("{flag}。"));
-        }
-    }
     let refused = crate::pilot::refused_steps(runs);
     if refused > 0 {
         s.notes.push(format!("步长 τ = {tau:.4} µs 这一级有 {refused} 步因数值失效（参考流的不动点不收敛或状态不是数）被对半分重走；它们不参与收敛判定。"));
@@ -301,29 +292,6 @@ pub(crate) fn assemble(
     s.velocity = [0, 1, 2].map(|a| histograms(&velocity[a], &list));
     s.position = [0, 1, 2].map(|a| histograms(&position[a], &list));
     s
-}
-
-/// The worst output's reason (Chinese) where an output has a look beyond its target (contract §2.3).
-fn reason(ledger: &Ledger, beyond: &[usize], schedule: &Schedule, trajectories: u64) -> Option<String> {
-    if beyond.is_empty() {
-        return None;
-    }
-    let worst = ledger.looks().iter().filter(|l| beyond.contains(&l.output)).max_by(|a, b| {
-        (a.account.total() / a.account.target).total_cmp(&(b.account.total() / b.account.target))
-    })?;
-    let ratio = worst.account.total() / worst.account.target;
-    let t = schedule.times[worst.output];
-    if trajectories >= MOST_TRAJECTORIES {
-        Some(format!("统计误差为目标的 {ratio:.2} 倍：轨迹数已达上限 {MOST_TRAJECTORIES}（最坏在 t = {t} µs）"))
-    } else {
-        let what = match worst.quantity {
-            Quantity::Row(_) | Quantity::Loss => format!("布居误差为目标（{POPULATION_TARGET}）的 {ratio:.2} 倍"),
-            Quantity::Temperature => format!("温度误差为目标的 {ratio:.2} 倍"),
-            Quantity::Push(_) => format!("推力误差为目标的 {ratio:.2} 倍"),
-            Quantity::Velocity(_) => format!("平均速度误差为目标的 {ratio:.2} 倍"),
-        };
-        Some(format!("t = {t} µs 估计误差超出目标：{what}"))
-    }
 }
 
 /// The result's notes (spec intro): the range of validity, then the run record's items for the user.

@@ -55,7 +55,7 @@ pub(crate) fn batch_size(current: usize, needs: &[f64]) -> usize {
 /// (A² + c² ≥ ε²: not standable, spec item 3), or the stop is not reached by `MOST_TRAJECTORIES`. A look with A ≥ ε
 /// is not chased, as the product's. Work: a few per look per batch, none counted.
 pub(crate) fn stop_count(looks: &[Look], read_on: usize, start: usize) -> Option<usize> {
-    if looks.iter().any(|l| l.account.model < l.account.target && !(room_of(l) > 0.0)) {
+    if looks.iter().any(|l| l.account.model < l.account.target && room_of(l) <= 0.0) {
         return None;
     }
     drawn_count(looks, None, read_on, start)
@@ -186,18 +186,27 @@ pub(crate) struct Accounting<'a> {
     pub settled: Option<&'a Settled>,
 }
 
-/// The c of a look in the pilot's reading (zero before the pilot).
-fn step_of(list: Option<&Vec<(Quantity, f64)>>, q: Quantity) -> f64 {
-    list.and_then(|l| l.iter().find(|(x, _)| *x == q)).map_or(0.0, |(_, c)| *c)
+/// The c of a look at the output k in the pilot's reading: no number where the pilot has no read of it (the ledger
+/// shows the look unread, never as zero); zero before the pilot has settled (an interim checkpoint, hinted
+/// `STEP_UNREAD`).
+fn step_of(settled: Option<&Settled>, k: usize, q: Quantity) -> f64 {
+    match settled {
+        None => 0.0,
+        Some(s) => s.step_errors.get(k).and_then(|l| l.iter().find(|(x, _)| *x == q)).map_or(f64::NAN, |(_, c)| *c),
+    }
 }
+
+/// The hint of an interim checkpoint before the pilot has settled: the step error not yet read.
+pub(crate) const STEP_UNREAD: &str = "步长误差尚未读出（先导进行中）：此时显示的误差不含它";
 
 /// The ledger of the outputs and every look's need of trajectories (spec §4, `15_stats.md` §6), the stop's verdict
 /// over the looks a trajectory count can bring within (room > 0), and the looks as booked -- the rows' model error at
 /// its cap, as the chase reads them: the counts the pilot and the model error's reading price (`stop_count`).
-/// The ledger shows the true A (FINAL §2.7). A population whose model error is not
-/// measured is flagged `UNMEASURED`, never booked as zero; T, the loss, the velocity and the push book the strict
-/// bounds alone (FINAL §2.9). A pilot that took its level short of the targets (`Settled::short`) is flagged, and so
-/// is the first output every atom is lost by.
+/// The ledger shows the true A (FINAL §2.7) and flags what is beyond its target (`Ledger::flag`). Hints: a population
+/// whose model error is not measured (`UNMEASURED`, never booked as zero; T, the loss, the velocity and the push book
+/// the strict bounds alone, FINAL §2.9), the model error's reading's own, a pilot that took its level short of the
+/// targets (`Settled::short`), the step error not yet read, the looks unread, and the first output every atom is lost
+/// by.
 /// Work: none counted beyond the estimates already paid for.
 pub(crate) fn ledger(
     schedule: &Schedule,
@@ -236,7 +245,7 @@ pub(crate) fn ledger(
         let strict = Strict { uncounted: o.uncounted, dropped: dropped.distance(o.t), deviation: tally.held_deviation(o.t), rate, lifted: tally.held_lift(o.t), kinetic };
         for (q, e, target) in quantities(o, schedule.halves[k], &scales) {
             let slope = slope(outputs, k, q);
-            let step = step_of(accounting.settled.and_then(|s| s.step_errors.get(k)), q);
+            let step = step_of(accounting.settled, k, q);
             let parts = strict.parts(q, e.value, slope, push, path);
             pending.push(Pending { output: k, t: o.t, quantity: q, estimate: e, target, strict: strict.bound(q, e.value, slope, push, path), parts, step });
         }
@@ -315,12 +324,11 @@ pub(crate) fn ledger(
     });
     let mut ledger = Ledger::new(looks);
     ledger.items = items(ledger.looks());
-    let mut flag = |words: String| {
-        ledger.flagged = Some(match ledger.flagged.take() {
-            Some(f) => format!("{f}；{words}"),
-            None => words,
-        })
-    };
+    ledger.flag(&kind);
+    let mut flag = |words: String| ledger.hints.push(words);
+    if accounting.settled.is_none() {
+        flag(STEP_UNREAD.to_string());
+    }
     if !unmeasured.is_empty() {
         // The populations whose model error is not measured: flagged, their accounts without it (`18_solve.md` §7;
         // the old engine's # The model).

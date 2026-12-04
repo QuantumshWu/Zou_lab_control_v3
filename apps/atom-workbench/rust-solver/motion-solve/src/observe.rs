@@ -13,7 +13,6 @@
 //! - **Counting** (`15_stats.md` §2.3): a trajectory counts at an output where it has a result there, held or lost; a
 //!   lost one before the output is lost there; unresolved and failed ones are uncounted after they ended.
 
-use motion_core::larger;
 use std::borrow::Borrow;
 use motion_atom::Trap;
 use motion_core::units::GROUP;
@@ -30,8 +29,6 @@ pub(crate) struct Schedule {
     pub halves: Vec<[f64; 3]>,
     /// The run's end (µs).
     pub end: f64,
-    /// The shortest window (µs): one period of the fastest lab axis.
-    pub window: f64,
     /// The reading times: every output after t = 0.
     pub stops: Vec<f64>,
     /// The window table.
@@ -49,7 +46,6 @@ impl Schedule {
         let halves: Vec<[f64; 3]> = times.iter().map(|&t| omega.map(|w| (PI / w).min(t))).collect();
         let longest = omega.iter().fold(0.0_f64, |m, &w| m.max(PI / w));
         let end = last + longest.min(last);
-        let window = 2.0 * PI / omega.iter().fold(0.0_f64, |m, &w| larger(m, w));
         let stops: Vec<f64> = times.iter().copied().filter(|&t| t > 0.0).collect();
         let mut windows = Vec::new();
         for (k, &t) in times.iter().enumerate() {
@@ -64,7 +60,6 @@ impl Schedule {
             times: times.to_vec(),
             halves,
             end,
-            window,
             stops,
             reads: Reads { windows },
             context: Context { hbar_over_mass, trap_frequencies: omega },

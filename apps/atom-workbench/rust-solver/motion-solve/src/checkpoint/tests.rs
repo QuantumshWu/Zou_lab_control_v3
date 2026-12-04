@@ -27,7 +27,6 @@ fn solution(trajectories: u64) -> Solution {
         trajectories,
         time_step_us: 1.0,
         method: String::new(),
-        reason: None,
         beyond: vec![],
         approximations: Ledger::new(vec![]),
         totals: Totals { population: t, temperature: t, velocity: t, push: t },
