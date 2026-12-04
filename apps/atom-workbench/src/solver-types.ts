@@ -164,12 +164,11 @@ export function readMotionResult(value:unknown,diagnostics:Record<string,unknown
     trajectories:m.trajectories as number,timeStepUs:m.timeStepUs as number,device,...(note===undefined?{}:{deviceNote:note}),
     approximations:{totals:{population:total(totals.population),temperature:total(totals.temperature),velocity:total(totals.velocity),push:total(totals.push)},items,...(ledger.flagged===undefined?{}:{flagged:text(ledger.flagged)}),...(ledger.note===undefined?{}:{note:text(ledger.note)})}};
 }
-/** The steps of a motion solve's pipeline (rust-solver/motion/src/solve.rs # Steps), in their order of a new selection:
- * the model, the scout, the pilot, the selection of the model on the pilot's paths and the product. The engine sends
- * them as it runs them: on a chosen model other than the all-ground one, the model, the scout and the pilot again after
- * the selection; with the selection kept for the scene, the selection first. The course draws them as they came and
- * those to come in this order (solve-progress.ts); `readStage` takes a step in any order. */
-export const SOLVE_STEPS=['model','scout','pilot','select','product'] as const;
+/** The steps of a motion solve's pipeline (rust-solver/motion-solve, `motion_solve::Stage`), in their order: the
+ * model (the 8 ground states, every excited state folded in), the scout, the pilot and the product, each once. The
+ * course draws them as they came and those to come in this order (solve-progress.ts); `readStage` takes a step in any
+ * order. */
+export const SOLVE_STEPS=['model','scout','pilot','product'] as const;
 export type SolveStep=typeof SOLVE_STEPS[number];
 /** Where a running motion solve's pipeline stands (rust-solver/src/motion_adapter.rs `stage`), sent as a step begins
  * and as its numbers change: its step; the rung τ (μs) the scout, the pilot or the product runs at (`stepUs`); and a
@@ -183,7 +182,7 @@ export function readStage(value:unknown):SolveStage {
   if(!value||typeof value!=='object'||Array.isArray(value))invalid();
   const s=value as Record<string,unknown>,step=s.step as SolveStep;
   if(!SOLVE_STEPS.includes(step))invalid();
-  const ruled=step!=='select'&&step!=='model',product=step==='product';
+  const ruled=step!=='model',product=step==='product';
   const keys=['step',...(ruled?['stepUs']:[]),...(product?['batch','trajectories','want']:[])];
   if(!keys.every(key=>Object.hasOwn(s,key))||!Object.keys(s).every(key=>keys.includes(key)||(product&&key==='worst')))invalid();
   if(!ruled)return {step};

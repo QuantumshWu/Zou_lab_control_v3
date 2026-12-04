@@ -87,7 +87,7 @@ test('a motion solve\'s stages are read strictly and handed on in order beside i
  const mock=transport(),client=new DynamicsClient({fetch:mock.fetch,debounceMs:0,clientId:'stages'});t.after(()=>client.dispose());
  const pending=client.solve(scene,scene.dynamics,{onProgress:()=>{},onStage:stage=>stages.push(stage)});await waitCalls(mock,1);
  const stream=streamReply(mock.calls[0]),request=mock.calls[0].body.request;
- const sent=[{step:'select'},{step:'model'},{step:'scout',stepUs:3.3},{step:'pilot',stepUs:1.65},{step:'product',stepUs:1.65,batch:1,trajectories:88,want:176,worst:1.85},{step:'product',stepUs:1.65,batch:2,trajectories:176,want:192}];
+ const sent=[{step:'model'},{step:'scout',stepUs:3.3},{step:'pilot',stepUs:1.65},{step:'product',stepUs:1.65,batch:1,trajectories:88,want:176,worst:1.85},{step:'product',stepUs:1.65,batch:2,trajectories:176,want:192}];
  for(const stage of sent)stream.send({type:'stage',data:{request,stage}});
  stream.send({type:'checkpoint',data:checkpoint(scene,request,[0,.007,.001])});
  const final=checkpoint(scene,request,[0,.002,.001]);delete final.progress;stream.send({type:'result',data:final});stream.close();
@@ -95,7 +95,8 @@ test('a motion solve\'s stages are read strictly and handed on in order beside i
  const read=sent.map(({batch,trajectories,want,worst,...rest})=>batch?{...rest,batch:{number:batch,trajectories,want,...(worst===undefined?{}:{worst})}}:rest);
  await pending;assert.deepEqual(stages,read);
  for(const [label,stage,other] of [
-   ['a stage of another request',{step:'select'},true],
+   ['a stage of another request',{step:'model'},true],
+   ['the selection, a step no more',{step:'select'}],
    ['an unknown step',{step:'warmup'}],
    ['a rung before the scout',{step:'model',stepUs:1}],
    ['a pilot without its rung',{step:'pilot'}],
