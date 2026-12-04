@@ -203,9 +203,23 @@ fn the_prices_pick_stand_double_and_finer() {
     let ahead = decide::ahead(&read, &[None]);
     assert_eq!(decide::price(&ahead, 88, [1.0, 0.56, 1.8], f64::INFINITY, true, false, &count, &stand).way, Some(decide::Way::Double));
     assert_eq!(decide::price(&ahead, 88, [1.0, 0.56, 1.8], f64::INFINITY, false, false, &count, &stand).way, None);
-    // The level above, in the signal: μ̂ follows it, so a noisy high read is priced on the signal.
+    // The level above, in the signal: μ̂ follows it, so a noisy high read is priced on the signal -- the near end of
+    // the mean on the mean's own SE, not the read's (S2 5 ms rung 1 took its loss for noise so and doubled to 2816).
     let up = Read { x: 16.0, se: 0.5, nu: 10.0 };
-    assert!((decide::signal(&Read { x: 3.0, se: 2.0, nu: 10.0 }, Some(&up)) - 1.0).abs() < 0.01);
+    let own = Read { x: 3.0, se: 2.0, nu: 10.0 };
+    let (w1, w2) = (1.0 / 4.0, 1.0 / (0.5_f64 / 16.0).powi(2));
+    let mean = (w1 * 3.0 + w2 * 1.0) / (w1 + w2);
+    let near = mean - quantile(10.0, 1) / (w1 + w2).sqrt();
+    assert!(near > 0.9 && (decide::signal(&own, Some(&up)) - near).abs() < 1e-12, "{near}");
+    // No level above: a noise excursion is no signal (APP_pgc3d rung 0's worst look), a clear one is its near end
+    // (PGC3D 1 ms rung 0).
+    assert_eq!(decide::signal(&Read { x: 3.115, se: 2.576, nu: 10.0 }, None), 0.0);
+    let clear = Read { x: 11.346, se: 4.086, nu: 10.0 };
+    assert!((decide::signal(&clear, None) - (11.346 - quantile(10.0, 1) * 4.086)).abs() < 1e-12 && decide::signal(&clear, None) > 1.0);
+    // So at rung 0 on noise the next level is said to gain nothing and doubling to lower the far end.
+    let noisy = level(3.115, 2.576);
+    let ahead = decide::ahead(&noisy, &[None]);
+    assert!(ahead.double[0] < ahead.now[0] && (ahead.finer[0] - ahead.now[0]).abs() < 1e-9 * ahead.now[0], "{ahead:?}");
 }
 
 /// The decision (spec 4.3 (c)): a look with model room (A < ε) and none left with the step (A² + c² ≥ ε²) makes the level
@@ -258,10 +272,11 @@ fn standing_counts_in_expectation() {
 
 /// The decision (§12): with the level above's read, the part of the group means' variance that moves as τ^{2p} is
 /// split off: made-up reads from v = v₀ + v₁ at τ and v₀ + 2^{2p}v₁ at 2τ give the next level's far end on
-/// v₀ + v₁/2^{2p}; without the level above, all of v stays.
+/// v₀ + v₁/2^{2p}; without the level above, all of v stays. On no signal (μ = 0, where μ̂ -- the near end -- is μ
+/// exactly), so that the split alone is what is checked.
 #[test]
 fn the_split_moves_with_tau() {
-    let (g, mu, v0, v1) = (11.0, 0.5, 1.0, 3.0);
+    let (g, mu, v0, v1) = (11.0, 0.0, 1.0, 3.0);
     let carry = 2_f64.powi(2 * motion_core::units::ORDER);
     let own = Read { x: mu, se: decide::spread(mu, v0 + v1, g), nu: g - 1.0 };
     let up = Read { x: mu * carry, se: decide::spread(mu * carry, v0 + carry * v1, g), nu: g - 1.0 };
