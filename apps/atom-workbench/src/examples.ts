@@ -5,7 +5,7 @@
 // A retro-reflected beam is the app's reflection of its source (reflection.ts), never a laser of its own.
 import {defaultScene,defaultTweezer,newLaser} from './types.js';
 import type {AxisName,Direction,FrequencyExpr,Laser,Scene} from './types.js';
-import {RB87,resolveSceneFrequencies,setPolarizationPreset} from './physics.js';
+import {RB87,resolveSceneFrequencies} from './physics.js';
 import {normalizeLaserIntensity} from './laser-intensity.js';
 import {addReflection} from './reflection.js';
 import {oppositeDirection} from './direction.js';
@@ -103,7 +103,10 @@ function probeAtZeroField():Scene{
  * The tweezer's light, π, is unchanged by the turning frame. */
 function pgc1dInField():Scene{
   const {scene,probe}=lab(PGC1D.fieldG);
-  setPolarizationPreset(probe,scene.fields,'sigma-plus');
+  // Along B (the 沿 +B shortcut: linked to the field's reference axis, +z) and circular of positive handedness
+  // about its own k (χ = +45°, ψ = 0): σ+ on B follows from these.
+  const field=scene.fields[0]!;
+  Object.assign(probe,{direction:{reference:{kind:'field',id:field.id},thetaDeg:field.direction.thetaDeg,phiDeg:field.direction.phiDeg},ellipticityDeg:45,polarizationAngleDeg:0});
   Object.assign(scene.lasers.find(laser=>laser.id==='repump')!,{direction:axis('+y'),polarizationAngleDeg:90});
   const raman=2*F2_LARMOR_MHZ_PER_G*PGC1D.fieldG;
   // The opposite direction's frame keeps the probe's x and reverses its y (direction.ts): χ = +45° there is σ− about B.

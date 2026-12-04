@@ -588,11 +588,12 @@ function selectControl(parent:HTMLElement,label:string,value:string,options:[str
   const el=box.root;el.setAttribute('aria-label',label);const r=fieldRow(label,el);r.classList.add('choice-field');parent.append(r);return el;
 }
 function disposeTrees(host:HTMLElement):void{host.querySelectorAll<HTMLSelectElement>('select.tree-combo').forEach(node=>treeOwners.get(node)?.dispose());}
-/** Presets are commands, not modes. Rendering never selects or re-applies one. */
+/** Presets are commands, not modes. Rendering never selects or re-applies one. A preset is the
+ * light's own polarization about its own k: it never moves the light (physics.ts setPolarizationPreset). */
 function polarizationButtons(laser:Laser,choices:readonly (readonly [PolarizationPreset,string])[],label:string):HTMLElement{
   const actions=element('div','preset-actions');actions.role='group';actions.setAttribute('aria-label',label);
   for(const [preset,text] of choices){
-    const action=command(text,()=>{setPolarizationPreset(laser,scene.fields,preset);refreshFields(inspectorFields);renderObjects();renderInspector();update();});
+    const action=command(text,()=>{setPolarizationPreset(laser,preset);refreshFields(inspectorFields);renderObjects();renderInspector();update();});
     action.root.dataset.polarizationAction=preset;actions.append(action.root);
   }
   return actions;
@@ -688,10 +689,9 @@ function renderInspector():void{
       ()=>attempt(()=>intensityReading(l),()=>l.intensityUnit),unitChoices(INTENSITY_UNITS,'强度'),u=>{l.intensityUnit=u as IntensityUnit;});
     const direction=group('传播方向');directionSection(direction,l,'laser');reflectionAction(direction,l);
     const p=group('光束偏振');
-    bindField(fields,p,'inspector',()=>numberSpec('polarization','主轴 ψ',l.polarizationAngleDeg,'°',{minimum:-90,maximum:90,step:1}),v=>{l.polarizationAngleDeg=Number(v);});
-    bindField(fields,p,'inspector',()=>numberSpec('ellipticity','椭圆率 χ',l.ellipticityDeg,'°',{minimum:-45,maximum:45,step:1}),v=>{l.ellipticityDeg=Number(v);});
+    bindField(fields,p,'inspector',()=>numberSpec('polarization','主轴 ψ',l.polarizationAngleDeg,'°',{minimum:-90,maximum:90,step:1,description:'偏振椭圆的主轴在这束光横截面内的角度，相对这束光自己的传播方向 k'}),v=>{l.polarizationAngleDeg=Number(v);});
+    bindField(fields,p,'inspector',()=>numberSpec('ellipticity','椭圆率 χ',l.ellipticityDeg,'°',{minimum:-45,maximum:45,step:1,description:'相对这束光自己的传播方向 k：0 为线偏振，+45° 为圆+，−45° 为圆−。投影到量子化轴上的 σ⁻、π、σ⁺ 由偏振与方向算出，见下方'}),v=>{l.ellipticityDeg=Number(v);});
     const shape=polarizationButtons(l,[['circular-minus','圆−'],['linear','线偏振'],['circular-plus','圆+']],'一次性设置光束偏振形状');shape.classList.add('full-form-row');p.append(shape);
-    const atomic=polarizationButtons(l,[['sigma-minus','σ−'],['pi','π'],['sigma-plus','σ+']],'链接到磁场参考轴并设置纯偏振');atomic.title='链接到磁场的参考轴：σ 令 k 沿 B，π 令 k 垂直 B、E 沿 B';p.append(fieldRow('纯偏振',atomic));
     const pol=element('div','polarization-bars full-form-row');pol.id='polarization-bars';p.append(pol);
     const more=element('details','advanced-controls');more.innerHTML='<summary>相位</summary>';host.append(more);const phase=form();more.append(phase);
     bindField(fields,phase,'inspector',()=>numberSpec('laser-phase','初相位 φ₀',l.phaseDeg??0,'°',{minimum:-180,maximum:180,step:1}),v=>{l.phaseDeg=Number(v);});

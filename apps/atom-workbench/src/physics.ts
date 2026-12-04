@@ -1,7 +1,7 @@
 import type { Analysis, AxisAngles, ComplexAmplitude, FrequencyExpr, MagneticField, Laser, LaserFrequencyAnchor, Level, Polarization, Scene, SpectralLine, Vec3 } from './types.js';
 import {laserIntensityMWcm2} from './laser-intensity.js';
 import {accurateSum,sinCosDegrees,sinCosSum,vectorAxis} from './angles.js';
-import {directionFrame,frameAxis,invert,referenceFrame,rotate,shortcutDirection,shortcutField,simplify,sphericalFrame,withoutTrailingZ,type Frame} from './direction.js';
+import {directionFrame,frameAxis,invert,referenceFrame,rotate,simplify,sphericalFrame,withoutTrailingZ,type Frame} from './direction.js';
 import {resolveReflections} from './reflection.js';
 export {laserIntensityMWcm2} from './laser-intensity.js';
 export {accurateSum,direction,sinCosDegrees} from './angles.js';
@@ -71,17 +71,13 @@ export function composeMagneticField(fields:readonly MagneticField[]):{fieldVect
   const {axis,frame}=quantization(fields,groups,fieldVector);
   return {fieldVector,fieldAxis:axis,fieldMagnitudeG:Math.hypot(...fieldVector),frame};
 }
-export type PolarizationPreset='linear'|'circular-minus'|'circular-plus'|'pi'|'sigma-minus'|'sigma-plus';
-/** Shape presets keep the direction. Atomic presets link the light to a field's reference axis
- * (the 沿 B shortcuts, direction.ts): σ± along it with χ = ±45°, π perpendicular to it with E
- * along it. Being links, they follow that field's reference axis, not its own offset. */
-export function setPolarizationPreset(laser:Laser,fields:readonly MagneticField[],preset:PolarizationPreset):void {
-  if(preset==='linear'||preset==='circular-minus'||preset==='circular-plus'){
-    laser.ellipticityDeg=preset==='linear'?0:preset==='circular-minus'?-45:45;return;
-  }
-  laser.direction=shortcutDirection(shortcutField(fields,laser.direction),preset==='pi'?'perpendicular':'parallel');
-  laser.ellipticityDeg=preset==='pi'?0:preset==='sigma-plus'?45:-45;
-  laser.polarizationAngleDeg=0;
+/** A polarization is the light's own, about its own k: linear (χ = 0, its axis ψ), or circular of
+ * either handedness (χ = ±45°). Its σ⁻/π/σ⁺ parts on the quantization axis are computed from it and
+ * the light's direction (`polarization`), never asked for. */
+export type PolarizationPreset='linear'|'circular-minus'|'circular-plus';
+/** A shape preset sets the ellipticity χ alone: the direction and the axis ψ stay as they are. */
+export function setPolarizationPreset(laser:Laser,preset:PolarizationPreset):void {
+  laser.ellipticityDeg=preset==='linear'?0:preset==='circular-minus'?-45:45;
 }
 
 type Quaternion={w:number;x:number;y:number;z:number};

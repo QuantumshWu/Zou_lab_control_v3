@@ -1,6 +1,7 @@
 // Scenes for the static background checks: far-detuned lasers shown in the levels chart, by name.
 import {defaultScene} from '../dist/js/atom-workbench/src/types.js';
-import {laserIntensityMWcm2,setPolarizationPreset} from '../dist/js/atom-workbench/src/physics.js';
+import {laserIntensityMWcm2} from '../dist/js/atom-workbench/src/physics.js';
+import {placeForPure} from './directions.mjs';
 import {displayMixing} from '../dist/js/atom-workbench/src/spectroscopy.js';
 
 /** A far beam at a vacuum wavelength, local intensity in mW/cm². */
@@ -16,7 +17,7 @@ function atMixing(scene,id,ratio){
 }
 function tweezer({polarization='pi',fieldG=3,mixing}={}){
  const s=defaultScene();s.fields[0].magnitudeG=fieldG;s.lasers=s.lasers.filter(l=>l.id==='tweezer');
- setPolarizationPreset(s.lasers[0],s.fields,polarization==='pi'?'pi':'sigma-plus');
+ placeForPure(s.lasers[0],s.fields,polarization==='pi'?'pi':'sigma-plus');
  return mixing===undefined?s:atMixing(s,'tweezer',mixing);
 }
 /** 5P3/2 -> 4D5/2 lies at 196.0239 THz, 5S -> 6P3/2 at 713.2839 THz (spectroscopy-data.ts). */
