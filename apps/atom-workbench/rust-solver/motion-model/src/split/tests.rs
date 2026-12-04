@@ -27,6 +27,7 @@ fn flat_two_level(g: f64, delta: f64, gamma: f64) -> (crate::node::flat::Node, s
     let class = crate::node::Class::of(&[1.0], 8.0).unwrap();
     let comp = |start: u32, entry: (u16, u16)| ComponentLayout { axis: 2, slot: 0, reference: 0, start, end: start + 1, entries: vec![entry] };
     let layout = std::sync::Arc::new(NodeLayout {
+        uid: Default::default(),
         n: 2,
         beats: vec![Beat { coordinates: vec![0], value: 0.0 }],
         classes: vec![ClassLayout { class, components: vec![comp(0, (0, 0)), comp(1, (0, 1))] }],
@@ -48,6 +49,7 @@ fn flat_two_level(g: f64, delta: f64, gamma: f64) -> (crate::node::flat::Node, s
     node.jump[1] = C64::real(gamma.sqrt());
     let mut split = split_of_two();
     split.layout = SplitLayout {
+        uid: Default::default(),
         folded: vec![(0, vec![(0, 1), (1, 0)])],
         products: vec![(0, 0, 0)],
         dressings: vec![(0, 0, 0)],

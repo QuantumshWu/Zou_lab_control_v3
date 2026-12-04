@@ -152,6 +152,8 @@ pub struct DecayPair {
 /// pre-laid targets are the split's own (`split.rs`); the lift's targets lie per element in the fold plan's tables.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct NodeLayout {
+    /// The identity the per-thread caches key on (`crate::uid`).
+    pub uid: crate::uid::Uid,
     /// n = |P|.
     pub n: usize,
     /// The node's beats, the rest beat first: S slots.
@@ -505,7 +507,7 @@ impl Node {
         if grouped {
             GROUPED.with(|g| {
                 let mut g = g.borrow_mut();
-                let key = Arc::as_ptr(&layout) as usize;
+                let key = layout.uid.get() as usize;
                 if g.0 != key {
                     let mut products: Vec<(u32, u32, u32)> = Vec::new();
                     for pair in &layout.decay_pairs {
@@ -818,7 +820,7 @@ impl Node {
             }
         }
         let n_q = if old.lift.data.is_empty() { 0 } else { old.lift.rows };
-        let layout = Arc::new(NodeLayout { n, beats, classes, jump_len: jump.len(), decay_pairs: Vec::new(), n_q, patterns: Vec::new(), clears: Vec::new() });
+        let layout = Arc::new(NodeLayout { n, beats, classes, jump_len: jump.len(), decay_pairs: Vec::new(), n_q, patterns: Vec::new(), clears: Vec::new(), uid: Default::default() });
         let mut node = Node::template(&layout);
         node.elements.copy_from_slice(&old.elements);
         for (k, d) in old.decay.iter().enumerate() {
@@ -851,7 +853,7 @@ mod tests {
             DecayPair { left: (0, 0), right: (0, 1), slot: Some(1) },
             DecayPair { left: (0, 1), right: (0, 0), slot: None },
         ];
-        Arc::new(NodeLayout { n: 2, beats: vec![rest, up], classes, jump_len: 3, decay_pairs: pairs, n_q: 1, patterns: vec![[[0.4, 0.0, 0.0], [0.0, 0.4, 0.0], [0.0, 0.0, 0.2]]], clears: (0..32).collect() })
+        Arc::new(NodeLayout { n: 2, beats: vec![rest, up], classes, jump_len: 3, decay_pairs: pairs, n_q: 1, patterns: vec![[[0.4, 0.0, 0.0], [0.0, 0.4, 0.0], [0.0, 0.0, 0.2]]], clears: (0..32).collect(), uid: Default::default() })
     }
 
     /// The flat layout's accessors read their ranges; the lift only with `Making { lift: true, probes: crate::node::Probing::NONE, ..Default::default() }`.
@@ -936,6 +938,7 @@ mod probe_tests {
         let classes = vec![ClassLayout { class, components: vec![comp(0, vec![(0, 0), (0, 1), (1, 1)])] }];
         let pattern = [[0.4, 0.05, 0.0], [0.05, 0.4, -0.02], [0.0, -0.02, 0.2]];
         let layout = Arc::new(NodeLayout {
+            uid: Default::default(),
             n: 2,
             beats: vec![rest],
             classes,
@@ -1003,6 +1006,7 @@ mod probe_tests {
         let component = ComponentLayout { axis: 0, slot: 0, reference: 0, start: 0, end: 1, entries: vec![(0, 1)] };
         let classes = vec![ClassLayout { class: Class { wave_number: k, spread: 0.0, absorbed: 0.0 }, components: vec![component] }];
         let layout = Arc::new(NodeLayout {
+            uid: Default::default(),
             n: 2,
             beats: vec![rest],
             classes,
@@ -1026,6 +1030,6 @@ mod probe_tests {
 }
 
 thread_local! {
-    /// The step's node: the grouped decay table of the last layout (its address, the runs (target, start), the pairs).
+    /// The step's node: the grouped decay table of the last layout (its identity, the runs (target, start), the pairs).
     static GROUPED: std::cell::RefCell<(usize, Vec<(u32, u32)>, Vec<(u32, u32)>)> = std::cell::RefCell::new((0, Vec::new(), Vec::new()));
 }

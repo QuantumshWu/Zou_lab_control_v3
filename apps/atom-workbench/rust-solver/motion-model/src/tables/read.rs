@@ -42,6 +42,8 @@ pub(crate) struct SegmentTable {
 /// The bought tables (spec §2.5).
 #[derive(Debug)]
 pub struct Tables {
+    /// The identity the per-thread caches key on (`crate::uid`).
+    pub(crate) uid: crate::uid::Uid,
     /// O, the terms held (J = 0..O).
     pub(crate) held: usize,
     pub(crate) low: f64,
@@ -1048,10 +1050,10 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     motion_core::parts::node_begin(making.lift);
     let mut clock = std::time::Instant::now();
     let mut last = 0.0f64;
-    if sc.cells_of != fold as *const FoldPlan as usize {
+    if sc.cells_of != fold.uid.get() as usize {
         sc.cells = written_cells(fold);
         sc.pairs = WeightPairs::of(fold);
-        sc.cells_of = fold as *const FoldPlan as usize;
+        sc.cells_of = fold.uid.get() as usize;
     }
     // The counted work of the passes that only compare and add (most₀, most, D11's moduli and groups), by their sizes.
     let non_lift: usize = fold.tables.iter().filter(|t| making.lift || t.target != TableTarget::Lift).map(|t| (t.rows * t.cols) as usize).sum();
@@ -1070,9 +1072,9 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     let lean = crate::lean::lean_node() && tables.lean_j[0] > 0;
     let lean_piece = lean && !making.lift;
     let lean_j = tables.lean_j;
-    if lean && sc.lean_of != tables as *const Tables as usize {
+    if lean && sc.lean_of != tables.uid.get() as usize {
         sc.lean_segs.clear();
-        sc.lean_of = tables as *const Tables as usize;
+        sc.lean_of = tables.uid.get() as usize;
         sc.lean_index.clear();
         sc.lean_index.resize(tables.pieces.len() * fold.segments.len() * (tables.held + 1) * (tables.held + 1), u32::MAX);
     }
@@ -1395,7 +1397,7 @@ mod tests {
             .map(|(k, c)| SegmentTable { padded: p.segments[k].padded as usize, offset: vec![0, c.len()], coef: c })
             .collect();
         let tp = TablePiece { range: piece.range, void: false, m: piece.m, samples: piece.samples, sample_norms: piece.sample_norms, drift: piece.drift, moved: piece.moved, worst: piece.worst, bounds: piece.bounds };
-        let tables = Tables { held: orders, low: 0.5, pieces: vec![tp], segments, dropped: 0.0, share: [1e-6, 1e-4], pair: [2, 2], refused: AtomicU64::new(0), beyond: AtomicU64::new(0), lean_j: [0; 2] };
+        let tables = Tables { held: orders, low: 0.5, pieces: vec![tp], segments, dropped: 0.0, share: [1e-6, 1e-4], pair: [2, 2], refused: AtomicU64::new(0), beyond: AtomicU64::new(0), lean_j: [0; 2], uid: Default::default() };
         (p, tables)
     }
 
@@ -1772,7 +1774,7 @@ unsafe fn direct_flat(fold: &FoldPlan, x: &[(C64, [C64; 3])], we: &[f64], block:
     FLAT_DIRECT.with(|f| {
         let mut f = f.borrow_mut();
         let (prog, xs) = &mut *f;
-        let key = fold as *const FoldPlan as usize;
+        let key = fold.uid.get() as usize;
         if prog.key != key {
             let mut by: std::collections::BTreeMap<(bool, u32), Vec<(u32, C64)>> = Default::default();
             let mut factored = Vec::new();

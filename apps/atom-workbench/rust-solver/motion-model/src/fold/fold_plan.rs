@@ -374,6 +374,8 @@ pub struct ReachColumn {
 /// The fold's plan of one P (§5.4–§5.10, §9).
 #[derive(Clone, Debug, PartialEq)]
 pub struct FoldPlan {
+    /// The identity the per-thread caches key on (`crate::uid`).
+    pub uid: crate::uid::Uid,
     pub atoms: Arc<Atoms>,
     pub blocks: Vec<FoldBlock>,
     /// K = P (model states, ascending).

@@ -68,6 +68,7 @@ impl Node {
         let w = [[C64::new(h, 0.0), C64::ZERO, C64::new(-h, 0.0)], [C64::new(0.0, -h), C64::ZERO, C64::new(0.0, -h)], [C64::ZERO, C64::ONE, C64::ZERO]];
         let n_q = if lift.data.is_empty() { 0 } else { lift.rows };
         let layout = Arc::new(NodeLayout {
+            uid: Default::default(),
             n,
             beats: beats.into_iter().map(|value| Beat { coordinates: Vec::new(), value }).collect(),
             classes: layout_classes,

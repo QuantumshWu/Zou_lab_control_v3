@@ -60,7 +60,7 @@ fn assemble(fold: &FoldPlan, cache: &mut Samples, pieces: &[Bounded], orders: us
         }
         out.push(TablePiece { range: p.range, void, m: p.m, samples: p.samples.clone(), sample_norms: p.sample_norms.clone(), drift: p.drift.clone(), moved: p.moved, worst: p.worst, bounds: p.bounds.clone() });
     }
-    let tables = Tables { held: orders, low, pieces: out, segments: segs, dropped: fold.dropped, share: [0.0; 2], pair: [0; 2], refused: AtomicU64::new(0), beyond: AtomicU64::new(0), lean_j: [0; 2] };
+    let tables = Tables { held: orders, low, pieces: out, segments: segs, dropped: fold.dropped, share: [0.0; 2], pair: [0; 2], refused: AtomicU64::new(0), beyond: AtomicU64::new(0), lean_j: [0; 2], uid: Default::default() };
     Ok((tables, work))
 }
 

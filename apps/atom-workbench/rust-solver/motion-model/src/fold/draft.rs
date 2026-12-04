@@ -608,6 +608,7 @@ pub(crate) fn draft_of(scene: &Scene, atoms: Arc<Atoms>, frame: &Frame, blocks: 
     parts.sort_unstable();
     parts.dedup();
     let plan = FoldPlan {
+        uid: Default::default(),
         atoms,
         blocks: blocks.blocks,
         k,

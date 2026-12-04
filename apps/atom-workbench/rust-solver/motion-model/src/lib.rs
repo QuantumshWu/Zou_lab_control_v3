@@ -16,6 +16,7 @@ mod riccati;
 mod split;
 mod structure;
 mod tables;
+mod uid;
 
 pub use blocks::{decompose, refine_ground, BlockEig};
 pub use fold::{

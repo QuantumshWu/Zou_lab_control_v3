@@ -154,7 +154,7 @@ pub fn lay_split(split: &mut Split, plan: &mut FoldPlan, folded: &[usize], gone:
 }
 
 thread_local! {
-    /// The step's node (`crate::lean`): per split layout (its address) the dressing's distinct sources and its terms on
+    /// The step's node (`crate::lean`): per split layout (its identity) the dressing's distinct sources and its terms on
     /// them.
     static COMPACT: RefCell<(usize, Vec<u32>, Vec<(u32, u32, u32)>)> = const { RefCell::new((0, Vec::new(), Vec::new())) };
 }
@@ -218,7 +218,7 @@ pub fn split_into_flat(split: &Split, layout: &NodeLayout, node: &mut Node) -> W
             // only the dressing's distinct sources copied (once per layout: the sources and the terms renumbered)
             COMPACT.with(|c| {
                 let mut c = c.borrow_mut();
-                let key = lay as *const SplitLayout as usize;
+                let key = lay.uid.get() as usize;
                 if c.0 != key {
                     let mut srcs: Vec<u32> = lay.dressing_terms.iter().map(|t| t.1).collect();
                     srcs.sort_unstable();

@@ -480,6 +480,7 @@ pub(crate) mod testing {
         let table = Table { target: TableTarget::Generator, leg: Some(0), amplitude: 0, rows: 1, cols: 1, segment: 0, offset: 0, group: 0, place: vec![0], conjugate_place: vec![0] };
         let seg = SegmentShape { leg_family: Some(1), amplitude_family: 0, target: TableTarget::Generator, tables: vec![0], elements: 1, padded: 4, hermitian_half: false };
         FoldPlan {
+            uid: Default::default(),
             atoms: Arc::new(Atoms::empty()),
             blocks: vec![block],
             k: vec![0],

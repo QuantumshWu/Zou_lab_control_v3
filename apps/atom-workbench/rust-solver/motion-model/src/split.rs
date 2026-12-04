@@ -412,6 +412,8 @@ fn zeros(n: usize) -> Mat {
 /// cells slot·n² + row·n + column, jump elements into the node's flat jumps.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct SplitLayout {
+    /// The identity the per-thread caches key on (`crate::uid`).
+    pub uid: crate::uid::Uid,
     /// Per folded beat k: its slot and P_k, the between-parts cells (row, column) on it, in S's order (S_k's entries lie
     /// one after another, the folded beats in turn).
     pub folded: Vec<(u32, Vec<(u16, u16)>)>,
