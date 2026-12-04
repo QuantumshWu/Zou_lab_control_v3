@@ -924,8 +924,9 @@ fn interpolation(fold: &FoldPlan, tables: &Tables, piece: usize, point: &Point, 
 /// The jump groups' W_g = max over the group's elements of W_e (spec §3.2), and X for x_W (spec 12 §5.10). W_e is a
 /// function of the element's (Doppler, rest frequency) pair and κ alone: each distinct pair is taken once
 /// (`FoldPlan::photon_weight_of`; far fewer pairs than elements) and handed to its elements, and a group's
-/// largest is over its distinct pairs (`WeightPairs`, made once per plan).
-fn group_weights(point: &Point, sc: &mut TableScratch) {
+/// largest is over its distinct pairs (`WeightPairs`, made once per plan). Work: per distinct pair its w̄(κ) (4), the
+/// difference (1) and W (`ELEMENTARY` + 1); per element its move (1); per group and distinct pair a comparison (1).
+fn group_weights(point: &Point, sc: &mut TableScratch) -> Work {
     let pairs = &sc.pairs;
     sc.pair_w.clear();
     sc.pair_w.extend(pairs.pairs.iter().map(|(d, rest)| FoldPlan::photon_weight_of(d, *rest, &point.kappa)));
@@ -934,6 +935,8 @@ fn group_weights(point: &Point, sc: &mut TableScratch) {
     sc.we.extend(pairs.of_element.iter().map(|&i| u[i as usize]));
     sc.weights.clear();
     sc.weights.extend(pairs.of_group.iter().map(|g| g.iter().fold(0.0f64, |a, &i| a.max(u[i as usize]))));
+    let compared: usize = pairs.of_group.iter().map(Vec::len).sum();
+    Work((6.0 + ELEMENTARY) * pairs.pairs.len() as f64 + pairs.of_element.len() as f64 + compared as f64)
 }
 
 /// The jump elements' distinct (Doppler, rest frequency) pairs (bit for bit), per element its pair, and per jump group
@@ -1081,8 +1084,7 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     stage(12, &mut clock, work, &mut last);
     work += coords(fold, point, sc, 0, reach, tables.held);
     stage(13, &mut clock, work, &mut last);
-    group_weights(point, sc);
-    work += Work(24.0 * node.jump.len() as f64);
+    work += group_weights(point, sc);
     stage(14, &mut clock, work, &mut last);
     // D4 needs ψ at J = 0 only (its powers are of the atoms' shifts).
     work += tail_prep(fold, tables, point, sc);
