@@ -98,7 +98,7 @@ fn ground_model() -> Retained {
 /// not returned.
 fn build_g(setup: &Setup, duration: f64) -> Result<Model, String> {
     let memory = |node: &Node, blocks: &[Vec<usize>]| memory_at(node, blocks);
-    Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), ground_model(), None, duration, &memory).map(|(m, _)| m)
+    Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), ground_model(), duration, &memory).map(|(m, _)| m)
 }
 
 /// The milliseconds since an instant (the run record's stage times; decides nothing).

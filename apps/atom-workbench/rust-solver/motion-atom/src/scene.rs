@@ -39,7 +39,7 @@ use motion_core::{Mat, Mat3, Vec3, Work, COMPLEX, C64};
 use std::f64::consts::TAU;
 
 /// The tweezer fold's light shift of every ground state at unit intensity (rad/µs), `Tweezer::still`
-/// (`12_structure_fold.md` §5.3). Skeleton-added: the scene's potentials need it, and motion-atom cannot depend on
+/// (`12_structure_fold.md` §5.3). The scene's potentials need it, and motion-atom cannot depend on
 /// motion-model, so the caller passes it in.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Depths(pub [f64; GROUND]);

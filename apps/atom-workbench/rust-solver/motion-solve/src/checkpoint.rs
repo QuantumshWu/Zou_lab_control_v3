@@ -9,7 +9,7 @@
 
 use crate::result::Solution;
 
-/// The last intermediate result sent (skeleton-added).
+/// The last intermediate result sent.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Progress {
     pub last: Option<Solution>,

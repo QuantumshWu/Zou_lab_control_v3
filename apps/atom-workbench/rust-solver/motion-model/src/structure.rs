@@ -44,7 +44,7 @@ use motion_core::units::rounding;
 use motion_core::C64;
 
 /// P as a model: the explicit states kept (every ground state and the explicit excited clusters' states), indices into
-/// the model basis, ascending (skeleton-added type; the spec writes "某个 P").
+/// the model basis, ascending (the spec writes "某个 P").
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Retained {
     pub states: Vec<usize>,
@@ -75,7 +75,7 @@ pub struct Frame {
     pub states: Vec<Vec<i32>>,
 }
 
-/// One term of H as the tiers see it: an element b ← a on a beat (skeleton-added).
+/// One term of H as the tiers see it: an element b ← a on a beat.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Term {
     /// Row b and column a in the model basis.

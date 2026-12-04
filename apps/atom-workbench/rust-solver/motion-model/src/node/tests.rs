@@ -1,5 +1,5 @@
 use super::*;
-use super::LegacyNode as Node;
+use super::PointNode as Node;
 
 
 

@@ -782,12 +782,12 @@ impl Drop for NodeRef {
     }
 }
 
-/// A hand-made legacy node as a flat node (tests only: the tests that build their nodes by hand or compare the two
+/// A dense point node (`PointNode`) as a flat node (tests only: the tests that build their nodes by hand or compare the two
 /// paths): its own layout with every channel component dense (n² entries), the decay copied per slot, the lift's
-/// values with zero gradients; classes by the legacy channels' class index, each `class` given.
+/// values with zero gradients; classes by the point node's channels' class index, each `class` given.
 #[cfg(test)]
 impl Node {
-    pub(crate) fn from_legacy(old: &crate::node::LegacyNode, class: Class) -> Node {
+    pub(crate) fn from_point(old: &crate::node::PointNode, class: Class) -> Node {
         let n = old.dimension;
         let beats: Vec<Beat> = old.beats.iter().map(|&value| Beat { coordinates: Vec::new(), value }).collect();
         let mut classes: Vec<ClassLayout> = Vec::new();

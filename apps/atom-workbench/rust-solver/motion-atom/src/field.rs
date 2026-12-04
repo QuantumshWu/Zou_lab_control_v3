@@ -46,7 +46,7 @@ pub struct Field {
     frequencies: Vec<(Vec<i32>, Vec<usize>)>,
 }
 
-/// The light as the node tables see it: the fields and the tweezer (skeleton-added type; the spec names
+/// The light as the node tables see it: the fields and the tweezer (the spec names
 /// `Light::intensity_share`, `11_atom_scene.md` §3).
 #[derive(Clone, Debug)]
 pub struct Light {

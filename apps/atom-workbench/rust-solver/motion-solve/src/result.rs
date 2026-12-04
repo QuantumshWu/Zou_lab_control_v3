@@ -80,26 +80,28 @@ pub struct Solution {
     pub record: RunRecord,
 }
 
-/// The run record (`20_ownership.md` §3), one per run (skeleton-added: its items' types are the owners').
+/// The run record (`20_ownership.md` §3), one per run (its items' types are the owners').
 #[derive(Clone, Debug, Default)]
 pub struct RunRecord {
     /// The dipole fit's residual (reader: the result's notes).
     pub dipole_residual: f64,
-    /// The drop tier: prefix, Y and D (readers: the ledger, the result's notes).
+    /// The drop tier: prefix, Y and D (reader: the result's notes).
     pub dropped: Option<(Vec<usize>, f64, f64)>,
     /// The split (reader: the result's notes).
     pub split: Option<motion_model::SplitRecord>,
     /// The tables (reader: the result's notes).
     pub tables: Option<motion_model::TableRecord>,
-    /// The photon classes' wave-number spreads (rad/µm) (reader: the result's notes).
+    /// The photon classes' wave-number spreads (rad/µm) (readers: the run record in the lane's log, the measurement
+    /// entry's table).
     pub class_spreads: Vec<f64>,
     /// The atom's clusters (reader: the result's notes).
     pub clusters: Vec<Vec<usize>>,
-    /// Every stage's time (ms) (reader: the result's notes).
+    /// Every stage's time (ms) (readers: the run record in the lane's log, the measurement entry's table).
     pub stage_times_ms: Vec<(String, f64)>,
-    /// Every stage's counted work (`10_core.md` §5; the model builds' own not included) (reader: the result's notes).
+    /// Every stage's counted work (`10_core.md` §5; the model builds' own not included) (readers: the run record in the
+    /// lane's log, the measurement entry's table).
     pub stage_work: Vec<(String, f64)>,
-    /// The journal events, written when they happened (readers: the result's notes, the progress display).
+    /// The journal events, written when they happened (reader: the result's notes).
     pub events: Vec<String>,
 }
 
@@ -138,7 +140,7 @@ pub(crate) fn totals(looks: &[motion_stats::Look], temperature_uk: &[f64]) -> To
     }
 }
 
-/// What the assembly takes beside the estimates (skeleton-added).
+/// What the assembly takes beside the estimates.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Assembly {
     /// The method's description (Chinese).

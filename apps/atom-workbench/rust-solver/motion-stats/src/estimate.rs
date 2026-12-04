@@ -95,7 +95,7 @@ pub fn shape_degree(phase: f64) -> usize {
     degree
 }
 
-/// One trajectory's reading at one output time, as the estimators take it (skeleton-added: motion-step's `Reading`
+/// One trajectory's reading at one output time, as the estimators take it (motion-step's `Reading`
 /// carries one; this crate cannot depend on motion-step).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Observation {
@@ -111,7 +111,7 @@ pub struct Observation {
     pub windows: [Option<AxisWindow>; 3],
 }
 
-/// What the estimators need beside the observations (skeleton-added).
+/// What the estimators need beside the observations.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Context {
     /// ħ/m (µm²/µs).

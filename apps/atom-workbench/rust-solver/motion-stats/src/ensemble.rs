@@ -41,7 +41,7 @@ pub struct Envelope {
     pub bound: f64,
 }
 
-/// A prepared well as the draw sees it (skeleton-added: the wells come from motion-atom, which this crate does not
+/// A prepared well as the draw sees it (the wells come from motion-atom, which this crate does not
 /// depend on; motion-solve implements it from the trap light's beams and `Scene::trap`).
 pub trait Well: Sync {
     /// V(r) relative to its far value (rad/µs), negative inside the well, and its gradient ∇V (rad/µs/µm), at r (µm).

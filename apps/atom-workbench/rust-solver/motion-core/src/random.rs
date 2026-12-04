@@ -3,7 +3,7 @@
 //! these four alone, not on the run's order or its threads (`01_principles.md` §3.8).
 //!
 //! The purpose carries the event number: `Jump(j)` the j-th jump, `Brownian(node)` the Brownian tree's node,
-//! `Bridge(t)` / `Place(t)` a time (its bits), `Landing(window)` the window. Common random numbers: one trajectory's
+//! `Bridge(t)` / `Place(t)` a time (its bits). Common random numbers: one trajectory's
 //! j-th jump draws from the same stream at every step size and in every model.
 //!
 //! The layout: the key is (seed's low word ⊕ the trajectory's high word, seed's high word ⊕ the purpose's tag·W₀); the
@@ -24,10 +24,6 @@ pub enum Purpose {
     Bridge(f64),
     /// A reading's place on the step's path (µs) (`14_step.md` §9).
     Place(f64),
-    /// The selection's landing time in a window (`16_refold_paths.md` §12).
-    Landing(u64),
-    /// The paths' resampling.
-    Resample,
 }
 
 impl Purpose {
@@ -39,8 +35,6 @@ impl Purpose {
             Purpose::Brownian(node) => (3, node),
             Purpose::Bridge(t) => (4, t.to_bits()),
             Purpose::Place(t) => (5, t.to_bits()),
-            Purpose::Landing(window) => (6, window),
-            Purpose::Resample => (7, 0),
         }
     }
 }

@@ -11,7 +11,7 @@ fn model(name: &str) -> Model {
     let scene = Arc::new(Scene::of(&request, &atom).unwrap().0);
     let tweezer = Arc::new(Tweezer::of(scene.clone(), atom.clone()).unwrap().0);
     let p = Retained { states: (0..GROUND).collect() };
-    Model::build(scene, atom, tweezer, p, None, 2.0, &|_, _| 0.0).unwrap().0
+    Model::build(scene, atom, tweezer, p, 2.0, &|_, _| 0.0).unwrap().0
 }
 
 fn trajectory() -> Trajectory {
@@ -45,7 +45,7 @@ fn the_readings_change_no_trajectory() {
     let atom = Arc::new(Atom::of(&request).unwrap().0);
     let scene = Arc::new(Scene::of(&request, &atom).unwrap().0);
     let tweezer = Arc::new(Tweezer::of(scene.clone(), atom.clone()).unwrap().0);
-    let (mut model, _) = Model::build(scene, atom, tweezer, Retained { states: (0..GROUND).collect() }, None, 30.0, &|_, _| 0.0).unwrap();
+    let (mut model, _) = Model::build(scene, atom, tweezer, Retained { states: (0..GROUND).collect() }, 30.0, &|_, _| 0.0).unwrap();
     let tau = 0.4741346189956611;
     let end = 40.0 * tau;
     let trajectory = Trajectory { start: Start { trajectory: 3, state: 4, r: [0.05, 0.0, 0.0], kappa: [1.0, -1.0, 0.5] }, seed: 1, lattice: 2.0 * tau, end };
@@ -127,7 +127,7 @@ fn time_pgc3d_step() {
     let scene = Arc::new(Scene::of(&request, &atom).unwrap().0);
     let tweezer = Arc::new(Tweezer::of(scene.clone(), atom.clone()).unwrap().0);
     let g = (0..GROUND).max_by(|&a, &b| request.initial_density[(a, a)].re.total_cmp(&request.initial_density[(b, b)].re)).unwrap();
-    let (mut model, _) = Model::build(scene, atom, tweezer, Retained { states: (0..GROUND).collect() }, None, 210.0, &|_, _| 0.0).unwrap();
+    let (mut model, _) = Model::build(scene, atom, tweezer, Retained { states: (0..GROUND).collect() }, 210.0, &|_, _| 0.0).unwrap();
     let tau = 0.4741346189956611;
     let end = 446.0 * tau;
     let trajectory = Trajectory { start: Start { trajectory: 3, state: g, r: [0.05, 0.0, 0.0], kappa: [1.0, -1.0, 0.5] }, seed: 1, lattice: 2.0 * tau, end };
@@ -189,7 +189,7 @@ fn time_reading_steps() {
     let scene = Arc::new(Scene::of(&request, &atom).unwrap().0);
     let tweezer = Arc::new(Tweezer::of(scene.clone(), atom.clone()).unwrap().0);
     let g = (0..GROUND).max_by(|&a, &b| request.initial_density[(a, a)].re.total_cmp(&request.initial_density[(b, b)].re)).unwrap();
-    let (mut model, _) = Model::build(scene, atom, tweezer, Retained { states: (0..GROUND).collect() }, None, 210.0, &|_, _| 0.0).unwrap();
+    let (mut model, _) = Model::build(scene, atom, tweezer, Retained { states: (0..GROUND).collect() }, 210.0, &|_, _| 0.0).unwrap();
     let tau = 0.4741346189956611;
     let end = 446.0 * tau;
     let trajectory = Trajectory { start: Start { trajectory: 3, state: g, r: [0.05, 0.0, 0.0], kappa: [1.0, -1.0, 0.5] }, seed: 1, lattice: 2.0 * tau, end };

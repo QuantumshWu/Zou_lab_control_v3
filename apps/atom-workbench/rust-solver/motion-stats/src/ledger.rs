@@ -19,7 +19,7 @@
 use crate::decide::{Read, Verdict};
 use motion_core::units::{POPULATION_TARGET, TEMPERATURE_TARGET};
 
-/// A quantity under a target (skeleton-added).
+/// A quantity under a target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Quantity {
     /// The shown row of a model state.

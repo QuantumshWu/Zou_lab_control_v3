@@ -4,7 +4,7 @@ use crate::units::UNIT_ROUNDOFF;
 
 /// A matrix of standard complex normal elements, the stream's `index`.
 pub(crate) fn random(rows: usize, cols: usize, index: u64) -> Mat {
-    let mut s = Stream::new(7, Purpose::Resample, index);
+    let mut s = Stream::new(7, Purpose::Initial, index);
     Mat { rows, cols, data: (0..rows * cols).map(|_| C64::new(s.normal(), s.normal())).collect() }
 }
 

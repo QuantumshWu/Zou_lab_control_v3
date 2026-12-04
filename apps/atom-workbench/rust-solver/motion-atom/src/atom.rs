@@ -123,12 +123,6 @@ pub struct Cluster {
 }
 
 impl Atom {
-    /// LIMIT-Y4 research: the clusters and every pair's cross share (the nomination's units, `clusters::clusters`).
-    pub fn cluster_shares(request: &Request) -> Result<(Vec<Cluster>, Vec<(usize, usize, f64)>), String> {
-        let atom = Atom::of(request)?.0;
-        let (c, s, _) = clusters::clusters(request, &atom.states, &atom.energies)?;
-        Ok((c, s))
-    }
     /// The atom model of a validated request (spec §2.1). Owner: "偶极基 D_q、对称基、能级簇", "约化发射 Λ、外层
     /// 极化率 α^O". Precondition: `request.validate()` holds. Guarantee: the fit's residual reported; X's
     /// eigenvalues integers to 1e-14 (on a request of the real atom); the clusters partition the excited states.

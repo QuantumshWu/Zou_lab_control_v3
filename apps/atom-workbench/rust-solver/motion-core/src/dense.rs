@@ -33,7 +33,7 @@ pub struct RMat {
     pub data: Vec<f64>,
 }
 
-/// A Hermitian n × n matrix (A = A† to round-off), stored in full, row-major. Skeleton-added: `[Herm; 3]` is the
+/// A Hermitian n × n matrix (A = A† to round-off), stored in full, row-major. `[Herm; 3]` is the
 /// return type of `riccati::fast_noise` (`16_refold_paths.md` §8).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Herm(pub Mat);

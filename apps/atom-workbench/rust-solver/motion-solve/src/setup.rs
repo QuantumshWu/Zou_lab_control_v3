@@ -1,6 +1,6 @@
 //! The solve's set-up before any trajectory (spec `18_solve.md` §2, `02_pipeline.md` steps 2–3): the atom, the scene,
 //! the tweezer's full reference, the prepared wells of the initial components, the reported trap, the stability edge's
-//! inputs and the physical prior of the step. Skeleton-added file: these are the inputs the scout's ladder and the
+//! inputs and the physical prior of the step. These are the inputs the scout's ladder and the
 //! initial ensemble read; each quantity is computed by its owner (`20_ownership.md` §1) and only assembled here.
 //!
 //! - **The prepared wells** (`15_stats.md` §1, `11_atom_scene.md` §4.3): per initial component g the trap light's

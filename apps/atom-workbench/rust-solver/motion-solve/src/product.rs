@@ -27,7 +27,7 @@ use motion_model::Model;
 use motion_stats::{Account, Item, Ledger, Look, Outputs, Quantity, Verdict};
 use std::time::Instant;
 
-/// The product's trajectories and its ledger (skeleton-added).
+/// The product's trajectories and its ledger.
 #[derive(Clone, Debug)]
 pub(crate) struct Run {
     /// The run level's tally: every trajectory, read at the outputs.

@@ -44,7 +44,7 @@ pub enum Message {
     Stage(Stage),
 }
 
-/// The caller thread's clock for the messages (skeleton-added).
+/// The caller thread's clock for the messages.
 #[derive(Clone, Debug)]
 pub(crate) struct Clock {
     pub last: Instant,
@@ -90,7 +90,7 @@ impl Clock {
 }
 
 /// The worker's side of the messages: the channel to the caller's thread, the last stage sent and the worker's own
-/// clock for the checkpoints of the stages that run trajectories (skeleton-added).
+/// clock for the checkpoints of the stages that run trajectories.
 pub(crate) struct Outbox {
     tx: Sender<Message>,
     stage: Option<Stage>,

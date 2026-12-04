@@ -1,4 +1,4 @@
-//! The run's schedule and the readings as the estimators take them (skeleton-added file: `18_solve.md` §2–§4 read
+//! The run's schedule and the readings as the estimators take them (`18_solve.md` §2–§4 read
 //! the outputs on every level; the window table and the conversion of `motion_step::Reading` to
 //! `motion_stats::Observation` live here, the estimators themselves in `motion_stats::estimate`).
 //!

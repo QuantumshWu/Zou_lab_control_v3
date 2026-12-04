@@ -11,7 +11,7 @@
 //!   cos ωτ − (ω_k²τ²/2)·sin(ωτ)/(ωτ) > −1, ω the prepared well's largest frequency, ω_k² the kick's largest
 //!   curvature in the run's range. `stable` is the one test; the pilot uses it (`18_solve.md` §3).
 //!
-//! The fixed reference state is the trajectory's own initial ground state (the skeleton's `Trajectory` carries no
+//! The fixed reference state is the trajectory's own initial ground state (`Trajectory` carries no
 //! other; any fixed state is exact, since the kick takes the reference force off again, §4).
 
 use motion_core::larger;
@@ -19,7 +19,7 @@ use motion_atom::Quadratic;
 use motion_core::units::{rounding, UNIT_ROUNDOFF};
 use motion_core::{Mat3, Vec3, Work, DIVISION, ELEMENTARY};
 
-/// What the stability edge reads (skeleton-added: `stable(τ)` needs ω and ω_k²).
+/// What the stability edge reads (`stable(τ)` needs ω and ω_k²).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Stability {
     /// ω, the prepared well's largest frequency (rad/µs).

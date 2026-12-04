@@ -24,11 +24,9 @@ fn random_streams_are_pure_and_distinct() {
         draw(3, Purpose::Jump(5), 11 + (1 << 32)),
         draw(4, Purpose::Jump(5), 11),
         draw(3, Purpose::Brownian(5), 11),
-        draw(3, Purpose::Landing(5), 11),
         draw(3, Purpose::Bridge(5.0), 11),
         draw(3, Purpose::Place(5.0), 11),
         draw(3, Purpose::Initial, 11),
-        draw(3, Purpose::Resample, 11),
     ] {
         assert_ne!(base, other);
     }

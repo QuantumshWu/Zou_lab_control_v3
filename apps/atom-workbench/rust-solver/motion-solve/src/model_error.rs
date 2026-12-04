@@ -90,7 +90,7 @@ struct Point {
 fn build_f(setup: &Setup, duration: f64) -> Result<Model, String> {
     let memory = |node: &Node, blocks: &[Vec<usize>]| memory_at(node, blocks);
     let all = Retained { states: (0..STATES).collect() };
-    Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), all, None, duration, &memory).map(|(m, _)| m)
+    Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), all, duration, &memory).map(|(m, _)| m)
 }
 
 /// The Liouvillian (n² × n², ρ row-major) of Ĝ and the jumps: −i(Ĝρ − ρĜ†) + Σ_c L_c ρ L_c†, every element pair

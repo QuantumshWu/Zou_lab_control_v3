@@ -59,8 +59,6 @@ pub const MOST_SAMPLES: usize = 2000;
 pub const D_LINES_UM: (f64, f64) = (0.765, 0.810);
 /// The trajectories of one Latin-hypercube group (`15_stats.md` §1). Source: the contract's definition.
 pub const GROUP: usize = 8;
-/// The paths the selection starts with (`17_select.md` §5). Source: the contract's definition.
-pub const WALKS: usize = 4;
 /// The interval of the intermediate results. Source: the contract (the app's wait for a message times out at 120 s).
 pub const CHECKPOINT: Duration = Duration::from_secs(60);
 /// The random streams' seed (`random::Stream`). Source: the contract -- one request is reproduced bit for bit, so the

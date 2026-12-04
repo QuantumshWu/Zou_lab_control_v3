@@ -1,4 +1,4 @@
-//! The stage log (a research tool; `03_engineering.md` §1): one line when a stage, a level or a decision is done -- what
+//! The stage log (a measurement tool; `03_engineering.md` §1): one line when a stage, a level or a decision is done -- what
 //! was run, what was decided and on what -- so that a run that takes long shows at once where and why. Readers: the
 //! person who reads a run's output (the measurement entry `tools/motion_measure.ps1` writes it to standard error);
 //! no code reads it, and nothing of it is stored -- no run record, no saved result, no journal.

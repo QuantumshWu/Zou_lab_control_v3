@@ -74,7 +74,7 @@ pub use fold_plan::{
 };
 pub(crate) use slots::Slots;
 
-use crate::node::{Class, LegacyNode as Node};
+use crate::node::{Class, PointNode as Node};
 use crate::structure::{Retained, Structure};
 use crate::tables::{Affine, ReachColumn, Tabled, Terms};
 use motion_atom::{Atom, Depths, Floquet, Scene, GROUND, STATES};

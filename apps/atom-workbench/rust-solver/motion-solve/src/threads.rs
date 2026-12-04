@@ -7,7 +7,7 @@
 //!   than the 6 performance cores alone, and 16 are slower, the two low-power cores never scheduled (GAP §4). Where
 //!   every core is under such a cache (a processor of one kind, or several dies each with its own) every core counts.
 //! - **Where the system cannot say** (the call fails, or names no core), every logical processor counts
-//!   (`std::thread::available_parallelism`), as before this rule.
+//!   (`std::thread::available_parallelism`).
 //!
 //! The count changes no result: the runs are bit for bit the same whatever the threads (`solve`'s guarantee).
 

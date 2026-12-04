@@ -1,4 +1,4 @@
-//! The quantities under a target, their targets and their accounts (skeleton-added file: `01_principles.md` §2,
+//! The quantities under a target, their targets and their accounts (`01_principles.md` §2,
 //! `15_stats.md` §6; the stop itself is `motion_stats::Ledger`'s, the looks are assembled here from their owners'
 //! numbers).
 //!

@@ -1,4 +1,4 @@
-//! Running trajectories (skeleton-added file: the scout, its top-up, the pilot and the product run trajectories by
+//! Running trajectories (the scout, its top-up, the pilot and the product run trajectories by
 //! this one function, `18_solve.md` §2 "用同一个函数").
 //!
 //! - A trajectory's number fixes its start (group = number / `GROUP`, its place in the group the rest; the group's

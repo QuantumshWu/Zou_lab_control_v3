@@ -137,9 +137,10 @@ pub struct Deviation {
     pub x_t: f64,
 }
 
-/// A node (spec §1): the model at (r, κ, t), stored flat.
+/// The exact point fold's node (`Rs::point`): the model at (r, κ, t), its elements dense per slot. Readers:
+/// `Model::running_potential` (the reported trap) and the tests that compare it with the flat `Node` the step reads.
 #[derive(Clone, Debug)]
-pub(crate) struct LegacyNode {
+pub(crate) struct PointNode {
     /// n, P's states.
     pub(crate) dimension: usize,
     /// The beat slots' values (rad/µs), the rest beat first.
@@ -154,16 +155,16 @@ pub(crate) struct LegacyNode {
     pub(crate) work: Work,
 }
 
-impl LegacyNode {
+impl PointNode {
     /// A node with every element zero (and counted in `nodes_made`): n states, the beat slots `beats` (the rest beat first), a lift of `lift_rows`
     /// × n, no channel, zero work (crate-internal; the fold, the split and the tables fill it in place, `13_node.md` §1,
     /// §5). Precondition: `beats` non-empty. Work: none counted (the filler counts its own).
-    pub(crate) fn empty(dimension: usize, beats: Vec<f64>, lift_rows: usize) -> LegacyNode {
+    pub(crate) fn empty(dimension: usize, beats: Vec<f64>, lift_rows: usize) -> PointNode {
         debug_assert!(!beats.is_empty(), "a node carries the rest beat at least");
         NODES_MADE.fetch_add(1, Ordering::Relaxed);
         let n2 = dimension * dimension;
         let slots = beats.len();
-        LegacyNode {
+        PointNode {
             dimension,
             elements: vec![C64::ZERO; 4 * slots * n2],
             beats,
@@ -226,7 +227,7 @@ impl LegacyNode {
     /// returned.
     pub(crate) fn set_decay(&mut self, pair: &dyn Fn(usize, usize) -> Option<usize>) -> Work {
         let n = self.dimension;
-        let (gamma, mut work) = LegacyNode::decay_of(&self.channels, n, self.slots(), pair);
+        let (gamma, mut work) = PointNode::decay_of(&self.channels, n, self.slots(), pair);
         let half_i = C64::new(0.0, 0.5);
         for (slot, g) in gamma.iter().enumerate() {
             let range = self.elements_of(slot);

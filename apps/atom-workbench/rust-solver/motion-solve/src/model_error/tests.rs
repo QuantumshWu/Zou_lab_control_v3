@@ -42,7 +42,7 @@ fn a_point_reads_the_steady_states_and_carries_to_d() {
     let duration = *request.times_us.last().unwrap();
     let memory = |node: &Node, blocks: &[Vec<usize>]| memory_at(node, blocks);
     let ground = Retained { states: (0..motion_atom::GROUND).collect() };
-    let (g_model, _) = Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), ground, None, duration, &memory).unwrap();
+    let (g_model, _) = Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), ground, duration, &memory).unwrap();
     let f_model = build_f(&setup, duration).unwrap();
     let hm = setup.hbar_over_mass;
     let at = (0.0, [0.0, 0.0, 0.05], [0.0, 0.0, 1.0]);

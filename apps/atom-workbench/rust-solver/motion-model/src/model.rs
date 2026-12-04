@@ -1,5 +1,5 @@
 //! The run model of one P (spec `13_node.md` §7; `02_pipeline.md` step 5): the structure, the fold, the split and
-//! the tables, built once and read-only. Skeleton-added file: the spec names `Model` and its methods in §7 without a
+//! the tables, built once and read-only. The spec names `Model` and its methods in §7 without a
 //! file of its own.
 //!
 //! The build, in order: the frame on the tweezer reference's static energies (`Floquet::choose`); the structure
@@ -242,9 +242,7 @@ impl Model {
     /// The model of P: structure, fold, reach, drop tier and split (`02_pipeline.md` step 5); no tables yet -- every
     /// node the point fold until `buy_tables` (`13_node.md` §2.3: the tables are bought on the run's own walked
     /// momenta and intensities, which only a walk gives). Precondition: `tweezer` the scene's full reference;
-    /// `model_errors` the selection's readings for the drop tier, per reading (target E_l, A_l, whether it is the
-    /// temperature) as `DropBound::choose` reads them (none before the selection: nothing dropped); `duration` the
-    /// run's length T (µs, the last output time); `memory` τ_mem on a node with the structure's exact blocks
+    /// `duration` the run's length T (µs, the last output time); `memory` τ_mem on a node with the structure's exact blocks
     /// (`memory_at`), which the split's second-order prior reads at the structure point (`12_structure_fold.md`
     /// §6.4). Guarantee: the drop tier and the split chosen by their own rules (the drop with held share 1).
     /// Work: the parts' work summed.
@@ -254,7 +252,6 @@ impl Model {
         atom: Arc<Atom>,
         tweezer: Arc<Tweezer>,
         p: Retained,
-        model_errors: Option<&[(f64, f64, bool)]>,
         duration: f64,
         memory: &dyn Fn(&Node, &[Vec<usize>]) -> f64,
     ) -> Result<(Model, Work), String> {
@@ -264,10 +261,9 @@ impl Model {
         work += w;
         let (mut reach, w) = Reach::of(&rs, structure.draft().kappa_escape)?;
         work += w;
-        // The drop tier, beats and K's sideband parts alike (spec 12 §3), at the selection's readings, or before the
-        // selection at the targets with no model error yet.
-        let before = [(POPULATION_TARGET, 0.0, false), (TEMPERATURE_TARGET, 0.0, true)];
-        let readings: &[(f64, f64, bool)] = model_errors.unwrap_or(&before);
+        // The drop tier, beats and K's sideband parts alike (spec 12 §3), at the targets (target E_l, model error A_l
+        // none, whether it is the temperature: `DropBound::choose`).
+        let readings = [(POPULATION_TARGET, 0.0, false), (TEMPERATURE_TARGET, 0.0, true)];
         {
             let (candidates, w) = DropBound::sup_norms(&structure, &reach);
             work += w;
@@ -295,7 +291,7 @@ impl Model {
                 per_prefix.push(current.max(0.0));
             }
             let sups: Vec<f64> = candidates.iter().map(|c| c.1).collect();
-            let bound = DropBound::choose(&sups, &per_prefix, readings, duration, ORDER, 1.0);
+            let bound = DropBound::choose(&sups, &per_prefix, &readings, duration, ORDER, 1.0);
             if !bound.prefix.is_empty() {
                 structure = structure.dropping(&candidates, bound);
                 let (r, w) = Rs::of(tweezer.clone(), &structure, &p)?;
@@ -409,10 +405,6 @@ impl Model {
     pub fn spectra(&self) -> &SpectralTables {
         &self.spectra
     }
-    /// The blocks the s table refused on this thread's point folds of the model so far (x ≥ 1 or a failed read).
-    pub fn point_refusals(&self) -> u64 {
-        with_buffers(self.id.id, |b| b.fold.as_mut().and_then(|f| f.downcast_mut::<FoldScratch>()).map_or(0, |f| f.refusals))
-    }
     /// The node layout (B10).
     pub fn layout(&self) -> &Arc<NodeLayout> {
         &self.layout
@@ -477,8 +469,8 @@ impl Model {
     pub fn state_waves(&self) -> &[Vec3] {
         &self.state_waves
     }
-    /// The other light's smooth light shift of the populations at r, its second-order expansion (skeleton-added:
-    /// `running_potential`, which the reported trap adds to the trap light's potential, `11_atom_scene.md` §4.2). The
+    /// The other light's smooth light shift of the populations at r, its second-order expansion (read by
+    /// the reported trap, which adds it to the trap light's potential, `11_atom_scene.md` §4.2). The
     /// shift of ground state g is the point fold's rest diagonal Re Ĝ₀_gg at rest less the bare level, the frame and
     /// the trap light's s·Re S_gg (and their gradients); the value and gradient are the node's, the Hessian the
     /// central difference of the gradient at h = u^{1/3}/max k_l (relative error O(u^{2/3}); for the reported trap
