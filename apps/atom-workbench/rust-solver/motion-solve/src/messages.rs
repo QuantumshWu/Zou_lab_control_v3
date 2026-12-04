@@ -7,6 +7,10 @@
 //!   caller's thread sends the current stage again, provided the node count (`motion_model::nodes_made`) has grown
 //!   since the last; otherwise not, so that a stuck worker is caught by the UI's wait timeout.
 //!
+//! - **Work without trajectories inside a stage that runs them** (the model error's reading by groups after the pilot's
+//!   first level and after it stood): the worker sends its stage again where a `CHECKPOINT` passed with no message
+//!   (`Outbox::beat`, between groups), so the UI, which waits `CHECKPOINT` twice for a message, sees it alive.
+//!
 //! The worker sends through `Outbox` (a channel to the caller's thread), which drops a stage equal to the last one
 //! sent; the caller's thread sends what arrives and keeps the `Clock`.
 
@@ -103,6 +107,14 @@ impl Outbox {
         if self.stage != Some(stage) {
             motion_core::trace::line("stage", || format!("{stage:?}"));
             self.stage = Some(stage);
+            self.last = Instant::now();
+            let _ = self.tx.send(Message::Stage(stage));
+        }
+    }
+    /// The current stage sent again where a `CHECKPOINT` passed with no message (module documentation). Decides no
+    /// computation.
+    pub fn beat(&mut self) {
+        if let (true, Some(stage)) = (self.due(), self.stage) {
             self.last = Instant::now();
             let _ = self.tx.send(Message::Stage(stage));
         }

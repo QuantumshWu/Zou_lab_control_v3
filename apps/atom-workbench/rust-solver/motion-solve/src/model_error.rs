@@ -439,16 +439,19 @@ pub(crate) struct Reading {
 }
 
 impl Reading {
-    /// F built and the first group read, the early signal on its starts (module documentation). Work: the group's.
-    pub fn start(setup: &Setup, duration: f64, g_model: &Model, paths: Vec<Path>, times: &[f64]) -> (Reading, Work) {
+    /// F built and the first group read, the early signal on its starts (module documentation); `beat` called after
+    /// each part (the stage's message where one is due, `Outbox::beat`). Work: the group's.
+    pub fn start(setup: &Setup, duration: f64, g_model: &Model, paths: Vec<Path>, times: &[f64], beat: &mut dyn FnMut()) -> (Reading, Work) {
         let clock = std::time::Instant::now();
         let (f_model, flags) = match build_f(setup, duration) {
             Ok(f) => (Some(f), Vec::new()),
             Err(e) => (None, vec![format!("{MODEL_READ_FAILED}：32 态模型建不起来（{e}）")]),
         };
         let build_s = clock.elapsed().as_secs_f64();
+        beat();
         let mut reading = Reading { f_model, hbar_over_mass: setup.hbar_over_mass, paths, times: times.to_vec(), read: Vec::new(), groups: 0, failed: 0, first_failure: None, flags, last: Work::default(), points: 0, build_s };
         let work = reading.group(g_model);
+        beat();
         if let Some(signal) = early_signal(&reading.read) {
             reading.flags.push(signal);
         }
@@ -482,8 +485,8 @@ impl Reading {
     /// Groups read while the next is worth its work (module documentation): the product's trajectories it saves --
     /// `price` the count on an account (none: no room or beyond the cap, counted at `MOST_TRAJECTORIES`), the standard
     /// errors carried a group on -- times `per_trajectory` beyond the last group's work. Where `price` has no count
-    /// either way, this ledger cannot tell: the reading stops for now. Work: the groups'.
-    pub fn more(&mut self, g_model: &Model, price: &dyn Fn(&ModelAccount) -> Option<usize>, per_trajectory: f64) -> Work {
+    /// either way, this ledger cannot tell: the reading stops for now. `beat` called after each group. Work: the groups'.
+    pub fn more(&mut self, g_model: &Model, price: &dyn Fn(&ModelAccount) -> Option<usize>, per_trajectory: f64, beat: &mut dyn FnMut()) -> Work {
         let mut work = Work::default();
         while self.f_model.is_some() && self.groups * GROUP < self.paths.len() && self.read.len() >= 2 {
             let (now, next) = (price(&account_of(&summarize(&self.read, &self.times, 0))), price(&account_of(&summarize(&self.read, &self.times, GROUP))));
@@ -495,6 +498,7 @@ impl Reading {
                 break;
             }
             work += self.group(g_model);
+            beat();
         }
         work
     }

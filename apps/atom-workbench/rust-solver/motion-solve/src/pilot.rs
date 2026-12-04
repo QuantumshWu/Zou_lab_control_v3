@@ -537,10 +537,10 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
             unread = false;
             let clock = std::time::Instant::now();
             let duration = *setup.request.times_us.last().expect("a request's outputs");
-            let (mut started, w) = Reading::start(setup, duration, model, paths, &schedule.times);
+            let (mut started, w) = Reading::start(setup, duration, model, paths, &schedule.times, &mut || outbox.beat());
             work += w;
             let price = |account: &ModelAccount| crate::product::stop_count(&ledger_on(&ahead.now, account), n, n);
-            work += started.more(model, &price, w_t);
+            work += started.more(model, &price, w_t, &mut || outbox.beat());
             let account = started.account();
             trace_reading("the first level", &started, &account, clock);
             *errors.borrow_mut() = account;
@@ -640,7 +640,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
             crate::product::stop_count(&crate::product::ledger(schedule, &accounting, &chosen.tally, &outputs, setup.hbar_over_mass).4, stood, stood)
         };
         let groups = more.done().groups;
-        work += more.more(model, &price, work_per_us(&chosen.tally.runs) * schedule.end);
+        work += more.more(model, &price, work_per_us(&chosen.tally.runs) * schedule.end, &mut || outbox.beat());
         if more.done().groups > groups {
             let account = more.account();
             trace_reading("the stood level", &more, &account, clock);
