@@ -1482,8 +1482,8 @@ function renderScope(a:Analysis):void{
   keepPlace(scopeMark.root,scopeNotes.length>0);
   scopeMark.title=scopeNotes.length?`超出模型范围（结果照常给出）：\n${scopeNotes.map(note=>note.text).join('\n')}\n点击查看详情`:'';
 }
-/** 方向与偏振's legend: |B| and each field, every beam in its colour; the selected beam's ∠(k, B)
- * and σ⁻/π/σ⁺ (as in the inspector), each number in a slot as wide as its longest value. */
+/** 方向与偏振's legend: |B| and each field, every beam in its colour, the selected one marked; no
+ * beam's parameters (its σ⁻/π/σ⁺ are the inspector's). Each number in a slot as wide as its longest value. */
 function renderSpaceLegend(a:Analysis):void{
   const fields=scene.fields.filter(f=>f.enabled&&f.magnitudeG>0),zero=a.fieldMagnitudeG===0;
   // A reflection's swatch is dashed, as its beam is drawn.
@@ -1492,10 +1492,8 @@ function renderSpaceLegend(a:Analysis):void{
   const items=[`<span class="legend-item total">${swatch('var(--field-ink)',true)}<span>${fields.length>1?'合成 B':'B'} <b class="slot field">${zero?'0 G':withUnit(a.fieldMagnitudeG,'G',{digits:4})}</b></span></span>`];
   if(fields.length>1)for(const f of fields)items.push(`<button class="quiet legend-item${isSelected('field',f.id)?' active':''}" data-field-id="${esc(f.id)}">${swatch('var(--field-ink)')}<span>${esc(f.name)} <b class="slot field">${withUnit(f.magnitudeG,'G',{digits:4})}</b></span></button>`);
   for(const l of scene.lasers.filter(l=>l.enabled)){
-    const p=a.polarizations[l.id],chosen=isSelected('laser',l.id),detail=chosen&&p?` · ∠(k, B) <b class="slot angle">${formatNumber(p.angleToBDeg,{places:1})}°</b> · σ⁻ <b class="slot percent">${populationPercent(p.minus)}</b> · π <b class="slot percent">${populationPercent(p.pi)}</b> · σ⁺ <b class="slot percent">${populationPercent(p.plus)}</b>`:'';
-
-    const badge=l.id===scene.tweezerId?'<span class="chip inline tweezer-badge">光镊</span>':'';
-    items.push(`<button class="quiet legend-item${chosen?' active':''}" data-laser-id="${esc(l.id)}">${swatch(laserColour(scene,l.id),false,!!l.reflection)}<span>${esc(l.name)}${badge}${detail}</span></button>`);
+    const chosen=isSelected('laser',l.id),badge=l.id===scene.tweezerId?'<span class="chip inline tweezer-badge">光镊</span>':'';
+    items.push(`<button class="quiet legend-item${chosen?' active':''}" data-laser-id="${esc(l.id)}">${swatch(laserColour(scene,l.id),false,!!l.reflection)}<span>${esc(l.name)}${badge}</span></button>`);
   }
   const markup=items.join('');if($('space-legend').innerHTML!==markup)$('space-legend').innerHTML=markup;
 }
