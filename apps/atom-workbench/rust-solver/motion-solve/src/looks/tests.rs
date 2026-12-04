@@ -1,10 +1,13 @@
 use super::*;
 use motion_core::units::{POPULATION_TARGET, TEMPERATURE_TARGET};
 
+/// T_sc: the larger of the recoil floor and the trap's zero point; without a photon the zero point alone -- the floor
+/// does not fall to zero because a batch emitted nothing (R3-4), so no target is ever zero.
 #[test]
-fn scales_zero_without_photons_and_the_larger_floor_with() {
+fn scales_keep_the_zero_point_without_photons_and_the_larger_floor_with() {
     let s = Scales::of(None, [1.0; 3], 1e-3);
-    assert_eq!(s, Scales { t_sc: 0.0, v_sc: 0.0 });
+    assert!((s.t_sc - 1.0 / (2.0 * KT_PER_UK)).abs() <= 1e-15 * s.t_sc && s.v_sc > 0.0);
+    assert!(relative_target(0.0, s.v_sc) > 0.0);
     let (h, k2, w) = (1e-3, 64.0, [0.1, 0.2, 0.3]);
     let s = Scales::of(Some(k2), w, h);
     let recoil = SUB_DOPPLER_RECOILS * h * k2 / KT_PER_UK;
