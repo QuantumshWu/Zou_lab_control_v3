@@ -294,10 +294,10 @@ pub(crate) fn ground_populations(rows: &[f64]) -> [f64; GROUND] {
 }
 
 thread_local! {
-    /// The step's kernels on this thread: the whole step's and the piece before a jump's (`kernel::Kernel`), and the
-    /// closed form for a step without couplings (`closed::Closed`). Their buffers are reused step after step; no
-    /// number carries from one step to the next.
-    static KERNELS: std::cell::RefCell<(Kernel, Kernel, Closed)> = std::cell::RefCell::new((Kernel::default(), Kernel::default(), Closed::default()));
+    /// The step's kernel on this thread (`kernel::Kernel`) and its closed form for a step without couplings
+    /// (`closed::Closed`). Their buffers are reused step after step, sized by the step at hand; no number carries from
+    /// one step to the next.
+    static KERNELS: std::cell::RefCell<(Kernel, Closed)> = std::cell::RefCell::new((Kernel::default(), Closed::default()));
 }
 
 impl Step {
@@ -322,9 +322,9 @@ impl Step {
 
     /// The step by the known-frequency kernel (`kernel.rs`): the reference's half flow, the middle node, the predicted
     /// path momentum and its Doppler frame; the propagation on [0, τ] in pieces split at the jumps -- the closed form
-    /// where no coupling slot is active (`closed.rs`), else the kernel, the piece before a jump by its own nodes' partial
-    /// weights, the piece after it by the walk's own gaps (`Kernel::remainder`) whether the step reads or not; the
-    /// photons; the diffusion in one pass over the middle node's jump elements on the middle state; the Brownian increment and the second
+    /// where no coupling slot is active (`closed.rs`), else the kernel's one walk over the step, every piece read from
+    /// it by its nodes' partial weights and after a jump the same walk carried from the new state (`Kernel::restart`),
+    /// whatever the sizes and whether the step reads or not; the photons; the diffusion in one pass over the middle node's jump elements on the middle state; the Brownian increment and the second
     /// half flow.
     fn attempt_kernel(&self, ctx: &Context, state: &mut State, brownian: &mut Brownian, stops: &[f64]) -> Result<Stepped, StepError> {
         let (tau, model, hm) = (self.tau, ctx.model, ctx.hbar_over_mass);
@@ -419,40 +419,48 @@ impl Step {
         let mut next_stop = 0usize;
         let mut buf: Vec<C64> = Vec::with_capacity(n);
         let mut pieces = 0usize;
+        // The coupled branch's one input for the whole step: [0, τ] from the step's start state, the slots' phases at
+        // s = 0. Its pieces are read from the one walk in absolute time (`Kernel::run`, then `Kernel::restart` after
+        // each jump).
+        let x_start = x_a.clone();
+        let whole_in = StepIn {
+            n,
+            blocks: &ctx.blocks,
+            g0: &g0,
+            gk: active.iter().map(|&k| (mid.generator(k), nu[k], phase(k, -0.5))).collect(),
+            grads: grads.clone(),
+            tau,
+            x0: &x_start,
+            tol,
+        };
+        let coupled = !whole_in.gk.is_empty();
         tp = parts::mark(Part::SetUp, tp);
         loop {
             pieces += 1;
             if pieces > MOST_PIECES {
                 return Err(refuse("内核的这一步走不到头（超过一万段）".into()));
             }
-            let len = tau - s_a;
-            let u0 = s_a / tau - 0.5;
-            let gk: Vec<(&[C64], f64, C64)> = active.iter().map(|&k| (mid.generator(k), nu[k], phase(k, u0))).collect();
-            let x_seg = x_a.clone();
-            let inp = StepIn { n, blocks: &ctx.blocks, g0: &g0, gk, grads: grads.clone(), tau: len, x0: &x_seg, tol };
-            // Whether the whole piece's kernel still holds its own node store after a jump (the remainder reads it).
-            let mut intact = false;
             parts::mark(Part::SetUp, tp);
             let outcome = KERNELS.with(|kk| {
                 let mut q = parts::now();
                 let mut kk = kk.borrow_mut();
-                let (whole, part, closed) = &mut *kk;
+                let (kern, closed) = &mut *kk;
                 // the centres' phase back: x (the step's frame) = x̃·e^{−ics}
                 let back = |centre: &[f64], x: &mut Vec<C64>, s: f64| {
                     for (p, c) in x.iter_mut().enumerate() {
                         *c = *c * C64::cis(-centre[p] * s);
                     }
                 };
-                if inp.gk.is_empty() {
-                    // No coupling in the step: the kernel's closed-form limit.
+                if !coupled {
+                    // No coupling in the step: the kernel's closed-form limit, on the piece [s_a, τ] in its own time.
                     parts::count(Part::ClosedBranch);
+                    let len = tau - s_a;
+                    let x_seg = x_a.clone();
+                    let inp = StepIn { n, blocks: &ctx.blocks, g0: &g0, gk: Vec::new(), grads: grads.clone(), tau: len, x0: &x_seg, tol };
                     if s_a == 0.0 {
-                        whole.reuse = false;
-                        whole.decomp_only = true;
-                        whole.run(&inp);
-                        whole.decomp_only = false;
+                        kern.decompose(&inp);
                         q = parts::mark(Part::Decomposition, q);
-                        closed.prepare(whole, &inp);
+                        closed.prepare(kern, &inp);
                         q = parts::mark(Part::ClosedPrepare, q);
                     }
                     closed.start(&x_seg);
@@ -465,7 +473,7 @@ impl Step {
                     q = parts::mark(Part::Kick, q);
                     kernel_err += closed.est.max(tol) * end;
                     work += if s_a == 0.0 { 8.0 * (n * n * n) as f64 * COMPLEX } else { 0.0 } + 3.0 * (closed.m * n * n) as f64 * COMPLEX;
-                    let centre = whole.centre[..n].to_vec();
+                    let centre = kern.centre[..n].to_vec();
                     let mut reads: Vec<(usize, f64, Vec<C64>, f64)> = Vec::new();
                     while next_stop < stops.len() {
                         let u = fraction(stops[next_stop]);
@@ -493,73 +501,57 @@ impl Step {
                     parts::mark(Part::StatesAt, q);
                     return (jump, kick, law, x, reads, xm);
                 }
+                // The coupled branch: the walk from the step's start, or after a jump the same walk carried from the
+                // new state (`restart`); then the piece [s_a, end] read from it, all in the step's absolute time.
                 parts::count(Part::CoupledBranch);
-                whole.reuse = s_a > 0.0;
-                whole.run(&inp);
-                q = parts::mark(Part::CoupledKernel, q);
+                if s_a == 0.0 {
+                    kern.run(&whole_in);
+                    q = parts::mark(Part::CoupledKernel, q);
+                    work += 8.0 * (n * n * n) as f64 * COMPLEX + (kern.points.max(1) * (whole_in.gk.len() + 4) * n * n) as f64 * COMPLEX;
+                } else {
+                    let xk: Vec<C64> = x_a.iter().enumerate().map(|(p, c)| *c * C64::cis(kern.centre[p] * s_a)).collect();
+                    kern.restart(&whole_in, s_a, &xk);
+                    q = parts::mark(Part::Remainder, q);
+                    // per stored node (the rule's points, the middle and the end) a gap's advance with its Ω₂ -- seven
+                    // block mat-vecs -- and the node's state and ρ̂: nine n² complex multiply-adds
+                    work += ((kern.points + 2) * 9 * n * n) as f64 * COMPLEX;
+                }
                 let target = log_threshold - law_a;
-                let jump = whole.jump_time(&inp, target, JUMP_TIME * tau);
+                let jump = kern.jump_time(&whole_in, target, JUMP_TIME * tau);
                 q = parts::mark(Part::JumpSearch, q);
-                let centre = whole.centre[..n].to_vec();
-                let end = jump.unwrap_or(len);
-                kernel_err += whole.booked.max(tol) * end;
-                kernel_err += whole.walk_err * end;
-                work += if s_a == 0.0 { 8.0 * (n * n * n) as f64 * COMPLEX } else { 0.0 } + (whole.points.max(1) * (inp.gk.len() + 4) * n * n) as f64 * COMPLEX;
-                // the readings and the middle inside [s_a, s_a + end]
+                let end = jump.unwrap_or(tau);
+                kern.sums_on(&whole_in, s_a, end);
+                q = parts::mark(Part::Kick, q);
+                // the first piece: the pairs off the nodes booked (`booked`, at least b) and the walk's own rests; after
+                // a jump every pair but the Filon ones is on the nodes, its sums at b, the walk again's rests
+                kernel_err += (if s_a == 0.0 { kern.booked.max(tol) + kern.walk_err } else { kern.rem_err + tol }) * (end - s_a);
+                let centre = kern.centre[..n].to_vec();
+                // the readings and the middle inside [s_a, end]
                 let mut reads: Vec<(usize, f64, Vec<C64>, f64)> = Vec::new();
                 while next_stop < stops.len() {
                     let u = fraction(stops[next_stop]);
-                    let s = ((u + 0.5) * tau - s_a).max(0.0);
+                    let s = ((u + 0.5) * tau).max(s_a);
                     if s > end {
                         break;
                     }
-                    let ln = whole.x_at(&inp, s, &mut buf);
+                    let ln = kern.x_at(&whole_in, s, &mut buf);
                     let mut x = buf.clone();
                     back(&centre, &mut x, s);
                     reads.push((next_stop, u, x, ln));
                     next_stop += 1;
                 }
                 let mut xm = None;
-                if x_mid.is_none() && half - s_a <= end {
-                    let s = half - s_a;
-                    whole.x_at(&inp, s, &mut buf);
+                if x_mid.is_none() && half <= end {
+                    kern.x_at(&whole_in, half, &mut buf);
                     let mut x = buf.clone();
-                    back(&centre, &mut x, s);
+                    back(&centre, &mut x, half);
                     xm = Some(x);
                 }
-                let q = parts::mark(Part::StatesAt, q);
-                let res = match jump {
-                    None => {
-                        let mut x = whole.x_end.clone();
-                        back(&centre, &mut x, len);
-                        (None, whole.kick, whole.law, x, reads, xm)
-                    }
-                    Some(sj) => {
-                        // the sums before the jump: the step's own nodes' partial weights where they hold, else the
-                        // kernel again on [0, s*] on the same decomposition
-                        let inp2 = StepIn { tau: sj, gk: inp.gk.clone(), grads: inp.grads.clone(), ..inp };
-                        let partial = whole.prefix_sums(&inp, sj);
-                        intact = partial;
-                        if partial {
-                            let ln = whole.x_at(&inp, sj, &mut buf);
-                            part.kick = whole.kick;
-                            part.law = ln;
-                            part.x_end.clone_from(&buf);
-                        } else {
-                            whole.reuse = true;
-                            whole.run(&inp2);
-                            work += (whole.points.max(1) * (inp2.gk.len() + 4) * n * n) as f64 * COMPLEX;
-                            part.kick = whole.kick;
-                            part.law = whole.law;
-                            part.x_end.clone_from(&whole.x_end);
-                        }
-                        let mut x = part.x_end.clone();
-                        back(&centre, &mut x, sj);
-                        (Some(sj), part.kick, part.law, x, reads, xm)
-                    }
-                };
-                parts::mark(Part::CoupledRest, q);
-                res
+                let law = kern.x_at(&whole_in, end, &mut buf);
+                let mut x = buf.clone();
+                back(&centre, &mut x, end);
+                parts::mark(Part::StatesAt, q);
+                (jump.map(|e| e - s_a), kern.kick, law, x, reads, xm)
             });
             tp = parts::now();
             let (jump, k_part, law_part, x_end, reads, xm) = outcome;
@@ -643,70 +635,6 @@ impl Step {
             }
             if x_mid.is_none() && s_a >= half {
                 x_mid = Some(x_a.clone());
-            }
-            // the piece after the jump from the walk's own gaps (`Kernel::remainder`), no second kernel -- whether the
-            // step reads or not (the readings are bystanders: the readings after the jump are taken apart, below)
-            if intact {
-                let half_rel = half - (s_a - sj);
-                let after_jump = x_a.clone();
-                let done = KERNELS.with(|kk| {
-                    let whole = &mut kk.borrow_mut().0;
-                    let xk: Vec<C64> = x_a.iter().enumerate().map(|(p, c)| *c * C64::cis(whole.centre[p] * sj)).collect();
-                    whole.remainder(&inp, sj, &xk)?;
-                    if whole.law <= log_threshold {
-                        return None;
-                    }
-                    let xe: Vec<C64> = whole.x_end.iter().enumerate().map(|(p, c)| *c * C64::cis(-whole.centre[p] * len)).collect();
-                    let xm: Option<Vec<C64>> = (half_rel > sj).then(|| whole.x_mid.iter().enumerate().map(|(p, c)| *c * C64::cis(-whole.centre[p] * half_rel)).collect());
-                    Some((whole.kick, whole.law, xe, xm, whole.rem_err))
-                });
-                if let Some((kr, lr, xe, xm, rem_err)) = done {
-                    // The readings after the jump (no further jump in the step): the kernel on the rest of the step from
-                    // the state after the jump, on the step's other kernel, read alone -- nothing of it enters the step.
-                    if next_stop < stops.len() {
-                        let u0 = s_a / tau - 0.5;
-                        let gk: Vec<(&[C64], f64, C64)> = active.iter().map(|&k| (mid.generator(k), nu[k], phase(k, u0))).collect();
-                        let inp = StepIn { n, blocks: &ctx.blocks, g0: &g0, gk, grads: grads.clone(), tau: tau - s_a, x0: &after_jump, tol };
-                        let reads: Vec<(f64, Vec<C64>, f64)> = KERNELS.with(|kk| {
-                            let part = &mut kk.borrow_mut().1;
-                            part.reuse = false;
-                            part.run(&inp);
-                            let centre = part.centre[..n].to_vec();
-                            stops[next_stop..]
-                                .iter()
-                                .map(|&t| {
-                                    let u = fraction(t);
-                                    let s = ((u + 0.5) * tau - s_a).max(0.0);
-                                    let ln = part.x_at(&inp, s, &mut buf);
-                                    let x: Vec<C64> = buf.iter().enumerate().map(|(p, c)| *c * C64::cis(-centre[p] * s)).collect();
-                                    (u, x, ln)
-                                })
-                                .collect()
-                        });
-                        for (u, x, ln) in reads {
-                            let (rows, lifted, _) = ctx.rows(shown, &x);
-                            let norm: f64 = x.iter().map(|c| c.norm_sqr()).sum();
-                            let psi: Vec<C64> = to_psi(&x, u).iter().map(|c| c.scale(1.0 / norm.sqrt())).collect();
-                            readings.push(Bystander { t: stops[readings.len()], rows, lifted, psi, jumps: state.jumps, log_norm: ln });
-                        }
-                        next_stop = stops.len();
-                    }
-                    // the remainder's walk rests over [s*, len], and its sums at the kernel's tolerance as every piece's
-                    kernel_err += (rem_err + tol) * (len - sj);
-                    for a in 0..3 {
-                        kick_sum[a] += kr[a];
-                    }
-                    law_a = lr;
-                    x_a = xe;
-                    if x_mid.is_none() {
-                        if let Some(xm) = xm {
-                            x_mid = Some(xm);
-                        }
-                    }
-                    tp = parts::mark(Part::Remainder, tp);
-                    break;
-                }
-                tp = parts::mark(Part::Remainder, tp);
             }
         }
         if next_stop < stops.len() {

@@ -104,10 +104,10 @@ fn distance(a: [f64; 3], b: [f64; 3]) -> f64 {
     (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f64>().sqrt()
 }
 
-/// The pieces before and after a jump summed from the step's nodes by partial weights (`prefix_sums`, `remainder`):
-/// their kicks against RK4's at least 20 times within the tolerance the step books for them (FINAL §2.10, b
-/// relative): here 10⁻¹⁰–10⁻⁷ against b·|kick| ≥ 8·10⁻⁶ -- the measured ground for booking them at b (a proven
-/// bound, FINAL §5 item 9, is 10⁴–10⁶ times the truth; branch release/v4-8state-ib21-trial).
+/// The pieces before and after a jump read from the one walk (`sums_on` on [0, s*]; `restart` from a new state at s*,
+/// then `sums_on` on [s*, τ]): their kicks against RK4's at least 20 times within the tolerance the step books for
+/// them (FINAL §2.10, b relative): here 10⁻¹⁰–10⁻⁷ against b·|kick| ≥ 8·10⁻⁶ -- the measured ground for booking them
+/// at b (a proven bound, FINAL §5 item 9, is 10⁴–10⁶ times the truth; branch release/v4-8state-ib21-trial).
 #[test]
 fn the_pieces_kicks_are_within_the_booked_tolerance() {
     let k = case();
@@ -115,19 +115,20 @@ fn the_pieces_kicks_are_within_the_booked_tolerance() {
     let tol = motion_core::units::KERNEL_TOLERANCE;
     let inp = input(&k, &k.x0, k.tau, k.p, tol);
     let mut kern = Kernel::default();
-    kern.run(&inp);
-    assert!(take_kernel_failure().is_none());
-    assert!(kern.filon.is_empty());
     for sstar in [0.13, 0.43, 0.87] {
-        assert!(kern.prefix_sums(&inp, sstar));
+        kern.run(&inp);
+        assert!(take_kernel_failure().is_none());
+        assert!(kern.filon.is_empty());
+        kern.sums_on(&inp, 0.0, sstar);
         let truth = reference(&k, &k.x0, 0.0, sstar);
         let err = distance(kern.kick, truth);
-        assert!(err <= 0.05 * tol * distance(kern.kick, [0.0; 3]), "prefix {sstar}: {err:e}");
+        assert!(err <= 0.05 * tol * distance(kern.kick, [0.0; 3]), "before {sstar}: {err:e}");
         let xk: Vec<C64> = x_new.iter().enumerate().map(|(p, v)| *v * C64::cis(kern.centre[p] * sstar)).collect();
-        assert!(kern.remainder(&inp, sstar, &xk).is_some());
+        kern.restart(&inp, sstar, &xk);
+        kern.sums_on(&inp, sstar, k.tau);
         let truth = reference(&k, &x_new, sstar, k.tau);
         let err = distance(kern.kick, truth);
-        assert!(err <= 0.05 * tol * distance(kern.kick, [0.0; 3]), "remainder {sstar}: {err:e}");
+        assert!(err <= 0.05 * tol * distance(kern.kick, [0.0; 3]), "after {sstar}: {err:e}");
     }
 }
 
@@ -167,7 +168,7 @@ fn a_step_with_more_than_thirty_two_small_entries_walks() {
         -2.0 * (0..n).map(|p| (0..n).map(|q| (d[p * n + q] * x[q] * x[p].conj()).re).sum::<f64>()).sum::<f64>() / norm
     };
     for sstar in [0.3, 0.8] {
-        assert!(kern.prefix_sums(&inp, sstar));
+        kern.sums_on(&inp, 0.0, sstar);
         let steps = 20_000;
         let h = sstar / steps as f64;
         let (mut x, mut truth) = (x0.clone(), 0.0);
@@ -188,5 +189,244 @@ fn a_step_with_more_than_thirty_two_small_entries_walks() {
         let err = (kern.kick[0] - truth).abs();
         assert!(err <= tol * truth.abs(), "s* {sstar}: kick {} against {truth}, {err:e}", kern.kick[0]);
         assert!(kern.kick[1] == 0.0 && kern.kick[2] == 0.0);
+    }
+}
+
+/// A generic step for the tests below: n states in `blocks` (any order of the model's states), G₀ and the slots'
+/// G_k inside the blocks, their gradients; x' = −i(G₀ + Σ_k P_k e^{−iν_k s}G_k)x.
+struct Gen {
+    n: usize,
+    blocks: Vec<Vec<usize>>,
+    g0: Vec<C64>,
+    gk: Vec<(Vec<C64>, f64, C64)>,
+    grads: Vec<[Vec<C64>; 3]>,
+    tau: f64,
+}
+
+impl Gen {
+    fn input<'a>(&'a self, x0: &'a [C64], tol: f64) -> StepIn<'a> {
+        StepIn {
+            n: self.n,
+            blocks: &self.blocks,
+            g0: &self.g0,
+            gk: self.gk.iter().map(|(g, nu, p)| (&g[..], *nu, *p)).collect(),
+            grads: self.grads.iter().map(|g| [&g[0][..], &g[1][..], &g[2][..]]).collect(),
+            tau: self.tau,
+            x0,
+            tol,
+        }
+    }
+
+    /// From x(a) to b by RK4 on `steps` steps (even) and Simpson's rule on its grid: the kick, x(b), ln N(b)/N(a), and
+    /// the force's own size over the piece ∫‖f‖ ds (no cancellation: the scale of the account's ∫ε ds for the kick).
+    fn rk4(&self, xa: &[C64], a: f64, b: f64, steps: usize) -> ([f64; 3], Vec<C64>, f64, f64) {
+        let n = self.n;
+        let h = (b - a) / steps as f64;
+        let slot = |q: usize, s: f64| if q == 0 { C64::ONE } else { self.gk[q - 1].2 * C64::cis(-self.gk[q - 1].1 * s) };
+        let gen = |s: f64| -> Vec<C64> {
+            let mut g = self.g0.clone();
+            for (q, (gq, _, _)) in self.gk.iter().enumerate() {
+                let f = slot(q + 1, s);
+                for e in 0..n * n {
+                    g[e] += f * gq[e];
+                }
+            }
+            g
+        };
+        let rhs = |g: &[C64], x: &[C64]| -> Vec<C64> { (0..n).map(|r| (0..n).fold(C64::ZERO, |acc, q| acc + g[r * n + q] * x[q]) * c(0.0, -1.0)).collect() };
+        let integrand = |s: f64, x: &[C64]| -> [f64; 3] {
+            let norm: f64 = x.iter().map(|v| v.norm_sqr()).sum();
+            std::array::from_fn(|ax| {
+                let mut f = 0.0;
+                for (q, gr) in self.grads.iter().enumerate() {
+                    let hq = slot(q, s);
+                    for p in 0..n {
+                        for pp in 0..n {
+                            f -= (gr[ax][p * n + pp] * hq * x[pp] * x[p].conj()).re / norm;
+                        }
+                    }
+                }
+                f
+            })
+        };
+        let n_a: f64 = xa.iter().map(|v| v.norm_sqr()).sum();
+        let mut x = xa.to_vec();
+        let mut kick = [0.0; 3];
+        let mut size = 0.0;
+        let add = |x: &[C64], d: &[C64], f: f64| -> Vec<C64> { x.iter().zip(d).map(|(a, b)| *a + b.scale(f)).collect() };
+        for i in 0..=steps {
+            let s = a + i as f64 * h;
+            let w = if i == 0 || i == steps { 1.0 } else if i % 2 == 1 { 4.0 } else { 2.0 };
+            let f = integrand(s, &x);
+            for ax in 0..3 {
+                kick[ax] += w * h / 3.0 * f[ax];
+            }
+            size += w * h / 3.0 * distance(f, [0.0; 3]);
+            if i == steps {
+                break;
+            }
+            let (g0, g1, g2) = (gen(s), gen(s + h / 2.0), gen(s + h));
+            let k1 = rhs(&g0, &x);
+            let k2 = rhs(&g1, &add(&x, &k1, h / 2.0));
+            let k3 = rhs(&g1, &add(&x, &k2, h / 2.0));
+            let k4 = rhs(&g2, &add(&x, &k3, h));
+            for j in 0..n {
+                x[j] += (k1[j] + k2[j].scale(2.0) + k3[j].scale(2.0) + k4[j]).scale(h / 6.0);
+            }
+        }
+        let n_b: f64 = x.iter().map(|v| v.norm_sqr()).sum();
+        (kick, x, (n_b / n_a).ln(), size)
+    }
+}
+
+/// A deterministic stream of numbers in [−1/2, 1/2).
+struct Lcg(u64);
+impl Lcg {
+    fn next(&mut self) -> f64 {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (self.0 >> 11) as f64 / (1u64 << 53) as f64 - 0.5
+    }
+    fn c(&mut self, scale: f64) -> C64 {
+        c(scale * self.next(), scale * self.next())
+    }
+}
+
+/// A matrix with random entries inside the blocks (zero across them); Hermitian when asked, plus −iγ on the diagonal.
+fn blocked(n: usize, blocks: &[Vec<usize>], rnd: &mut Lcg, scale: f64, hermitian: bool, decay: f64) -> Vec<C64> {
+    let mut g = vec![C64::ZERO; n * n];
+    for b in blocks {
+        for (i, &p) in b.iter().enumerate() {
+            for &q in &b[i..] {
+                let z = rnd.c(scale);
+                if p == q {
+                    g[p * n + p] = if hermitian { c(z.re, -decay * (0.5 + rnd.next().abs())) } else { z };
+                } else {
+                    g[p * n + q] = z;
+                    g[q * n + p] = if hermitian { z.conj() } else { rnd.c(scale) };
+                }
+            }
+        }
+    }
+    g
+}
+
+/// The kernel's state x̃ (block centres out) in the step's frame, x = x̃·e^{−ics}.
+fn to_step(kern: &Kernel, x: &[C64], s: f64) -> Vec<C64> {
+    x.iter().enumerate().map(|(p, v)| *v * C64::cis(-kern.centre[p] * s)).collect()
+}
+
+fn rel(a: &[C64], b: &[C64]) -> f64 {
+    let d: f64 = a.iter().zip(b).map(|(x, y)| (*x - *y).norm_sqr()).sum();
+    let r: f64 = b.iter().map(|y| y.norm_sqr()).sum();
+    (d / r).sqrt()
+}
+
+/// One path for any layout: ten states in blocks of five, two and three taken out of order (padded to 8, 4, 4), ten
+/// coupling slots (eleven summed slots: beyond the eight the walk once held), two jumps. Each piece's kick against
+/// RK4 within what the step books for the piece; the state and the law at its end (the dense output, a partial gap)
+/// within b.
+#[test]
+fn any_blocks_and_slots_and_two_jumps_take_the_one_walk() {
+    let n = 10;
+    let blocks = vec![vec![0, 3, 5, 7, 9], vec![1, 2], vec![4, 6, 8]];
+    let mut rnd = Lcg(7);
+    let g0 = blocked(n, &blocks, &mut rnd, 1.5, true, 0.2);
+    let gk: Vec<(Vec<C64>, f64, C64)> = (0..10).map(|k| (blocked(n, &blocks, &mut rnd, 0.12, false, 0.0), 0.4 + 0.7 * k as f64, C64::cis(0.37 * k as f64))).collect();
+    let grads: Vec<[Vec<C64>; 3]> = (0..11).map(|_| std::array::from_fn(|_| blocked(n, &blocks, &mut rnd, 0.3, false, 0.0))).collect();
+    let g = Gen { n, blocks, g0, gk, grads, tau: 1.0 };
+    let x0: Vec<C64> = (0..n).map(|_| rnd.c(1.0)).collect();
+    let tol = motion_core::units::KERNEL_TOLERANCE;
+    let inp = g.input(&x0, tol);
+    let mut kern = Kernel::default();
+    kern.run(&inp);
+    assert!(take_kernel_failure().is_none());
+    assert_eq!(kern.lay.ns, 16);
+    let size = |k: [f64; 3]| distance(k, [0.0; 3]);
+    let steps = 20_000;
+    // the first piece [0, s1]
+    let (s1, s2) = (0.31, 0.74);
+    kern.sums_on(&inp, 0.0, s1);
+    let (truth, x_s1, law1, _) = g.rk4(&x0, 0.0, s1, steps);
+    let err = distance(kern.kick, truth);
+    let booked = kern.booked.max(tol) + kern.walk_err;
+    eprintln!("piece 1: kick error {:.2e} of {:.2e}, booked {booked:.2e}", err, size(truth));
+    assert!(err <= booked * size(truth), "piece 1: {err:e}");
+    let mut x = Vec::new();
+    let ln = kern.x_at(&inp, s1, &mut x);
+    eprintln!("state at s1 {:.2e}, law {:.2e}", rel(&to_step(&kern, &x, s1), &x_s1), (ln - law1).abs());
+    assert!(rel(&to_step(&kern, &x, s1), &x_s1) < tol && (ln - law1).abs() < tol, "state at s1 {:e}, law {ln} against {law1}", rel(&to_step(&kern, &x, s1), &x_s1));
+    // a jump at s1 to a new state; the piece [s1, s2]
+    let x1: Vec<C64> = (0..n).map(|_| rnd.c(1.0)).collect();
+    let xk: Vec<C64> = x1.iter().enumerate().map(|(p, v)| *v * C64::cis(kern.centre[p] * s1)).collect();
+    kern.restart(&inp, s1, &xk);
+    kern.sums_on(&inp, s1, s2);
+    let (truth, x_s2, law2, _) = g.rk4(&x1, s1, s2, steps);
+    let err = distance(kern.kick, truth);
+    eprintln!("piece 2: kick error {:.2e} of {:.2e}, booked {:.2e}", err, size(truth), kern.rem_err + tol);
+    assert!(err <= (kern.rem_err + tol) * size(truth), "piece 2: {err:e}");
+    let ln = kern.x_at(&inp, s2, &mut x);
+    eprintln!("state at s2 {:.2e}, law {:.2e}", rel(&to_step(&kern, &x, s2), &x_s2), (ln - law2).abs());
+    assert!(rel(&to_step(&kern, &x, s2), &x_s2) < tol && (ln - law2).abs() < tol, "state at s2 {:e}, law {ln} against {law2}", rel(&to_step(&kern, &x, s2), &x_s2));
+    // a second jump at s2; the piece [s2, τ]
+    let x2: Vec<C64> = (0..n).map(|_| rnd.c(1.0)).collect();
+    let xk: Vec<C64> = x2.iter().enumerate().map(|(p, v)| *v * C64::cis(kern.centre[p] * s2)).collect();
+    kern.restart(&inp, s2, &xk);
+    kern.sums_on(&inp, s2, g.tau);
+    let (truth, x_end, law3, _) = g.rk4(&x2, s2, g.tau, steps);
+    let err = distance(kern.kick, truth);
+    eprintln!("piece 3: kick error {:.2e} of {:.2e}, booked {:.2e}", err, size(truth), kern.rem_err + tol);
+    assert!(err <= (kern.rem_err + tol) * size(truth), "piece 3: {err:e}");
+    let ln = kern.x_at(&inp, g.tau, &mut x);
+    eprintln!("state at τ {:.2e}, law {:.2e}", rel(&to_step(&kern, &x, g.tau), &x_end), (ln - law3).abs());
+    assert!(rel(&to_step(&kern, &x, g.tau), &x_end) < tol && (ln - law3).abs() < tol && (kern.law - law3).abs() < tol, "state at τ {:e}, law {ln} against {law3}", rel(&to_step(&kern, &x, g.tau), &x_end));
+}
+
+/// Fast-turning pairs on Filon weights over partial pieces: a level 250/τ above two slow ones, coupled to them by a
+/// slot; the walk puts the fast pairs on Filon weights. The whole step, the piece before a jump and, after `restart`
+/// from a new state, the piece after it -- each by the partial moments on its own interval -- against RK4, within
+/// what the step books for the piece (relative, ∫ε ds) times the force's own size over it (∫‖f‖ ds: a piece's kick
+/// may cancel, the account does not). Measured 12-04 (b = 4.1e-4): every piece's error 2–7·10⁻⁵ absolute, ≤ 1.4e-3
+/// of |kick| on the whole step -- the Filon walk's own level before any piece was cut (`KERNEL_one_path.md`).
+#[test]
+fn filon_pairs_hold_on_the_pieces_before_and_after_a_jump() {
+    let n = 3;
+    let blocks = vec![vec![0, 1, 2]];
+    let g0 = vec![c(0.0, -0.1), c(0.02, 0.0), c(0.0, 0.0), c(0.02, 0.0), c(0.4, -0.15), c(0.02, 0.0), c(0.0, 0.0), c(0.02, 0.0), c(250.0, -0.2)];
+    let g1 = vec![c(0.0, 0.0), c(0.2, 0.0), c(0.15, 0.0), c(0.2, 0.0), c(0.0, 0.0), c(0.1, 0.0), c(0.15, 0.0), c(0.1, 0.0), c(0.0, 0.0)];
+    let d0 = vec![c(0.3, 0.0), c(0.1, 0.0), c(0.4, 0.0), c(0.1, 0.0), c(-0.2, 0.0), c(0.2, 0.0), c(0.4, 0.0), c(0.2, 0.0), c(0.1, 0.0)];
+    let d1 = vec![c(0.0, 0.0), c(0.2, 0.0), c(0.3, 0.0), c(0.2, 0.0), c(0.0, 0.0), c(0.1, 0.0), c(0.3, 0.0), c(0.1, 0.0), c(0.0, 0.0)];
+    let zero = vec![C64::ZERO; 9];
+    let g = Gen { n, blocks, g0, gk: vec![(g1, 1.3, C64::cis(0.2))], grads: vec![[d0, zero.clone(), zero.clone()], [d1, zero.clone(), zero]], tau: 1.0 };
+    let tol = motion_core::units::KERNEL_TOLERANCE;
+    let steps = 200_000;
+    let mut kern = Kernel::default();
+    for (x0, x_new) in [
+        (vec![c(0.6, 0.1), c(0.4, -0.2), c(0.5, 0.3)], vec![c(0.1, 0.5), c(0.7, 0.0), c(0.3, -0.4)]),
+        (vec![c(0.1, 0.5), c(0.7, 0.0), c(0.3, -0.4)], vec![c(0.6, 0.1), c(0.4, -0.2), c(0.5, 0.3)]),
+    ] {
+        let inp = g.input(&x0, tol);
+        for sstar in [0.27, 0.61] {
+            kern.run(&inp);
+            assert!(take_kernel_failure().is_none());
+            assert!(!kern.filon.is_empty(), "no Filon pair ({} points)", kern.points);
+            let first = kern.booked.max(tol) + kern.walk_err;
+            kern.sums_on(&inp, 0.0, g.tau);
+            let (truth, _, _, size) = g.rk4(&x0, 0.0, g.tau, steps);
+            let err = distance(kern.kick, truth);
+            eprintln!("whole: {:.2e} of |kick| {:.2e}, ∫‖f‖ {:.2e}, booked {first:.2e} ({} points, {} Filon pairs)", err, distance(truth, [0.0; 3]), size, kern.points, kern.filon.len());
+            assert!(err <= first * size, "whole: {err:e}");
+            kern.sums_on(&inp, 0.0, sstar);
+            let (truth, _, _, size) = g.rk4(&x0, 0.0, sstar, steps);
+            let err = distance(kern.kick, truth);
+            eprintln!("s* {sstar}: before {:.2e} of |kick| {:.2e}, ∫‖f‖ {:.2e}", err, distance(truth, [0.0; 3]), size);
+            assert!(err <= first * size, "before {sstar}: {err:e}");
+            let xk: Vec<C64> = x_new.iter().enumerate().map(|(p, v)| *v * C64::cis(kern.centre[p] * sstar)).collect();
+            kern.restart(&inp, sstar, &xk);
+            kern.sums_on(&inp, sstar, g.tau);
+            let (truth, _, _, size) = g.rk4(&x_new, sstar, g.tau, steps);
+            let err = distance(kern.kick, truth);
+            eprintln!("s* {sstar}: after {:.2e} of |kick| {:.2e}, ∫‖f‖ {:.2e}, booked {:.2e}", err, distance(truth, [0.0; 3]), size, kern.rem_err + tol);
+            assert!(err <= (kern.rem_err + tol) * size, "after {sstar}: {err:e}");
+        }
     }
 }
