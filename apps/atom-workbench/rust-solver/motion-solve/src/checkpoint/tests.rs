@@ -29,7 +29,7 @@ fn solution(trajectories: u64) -> Solution {
         method: String::new(),
         beyond: vec![],
         approximations: Ledger::new(vec![]),
-        totals: Totals { population: t, temperature: t, velocity: t, push: t },
+        totals: Totals { population: Some(t), temperature: Some(t), velocity: Some(t), push: Some(t) },
         notes: vec![],
         record: Assembly::default().record,
     }

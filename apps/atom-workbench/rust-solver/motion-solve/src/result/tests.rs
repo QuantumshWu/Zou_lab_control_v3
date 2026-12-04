@@ -11,17 +11,17 @@ fn listed_outputs_hold_the_ends_and_at_most_21() {
 }
 
 #[test]
-fn histograms_are_odd_symmetric_normalized_and_carry_an_empty_output() {
-    let samples = vec![vec![-1.0, 0.0, 0.5, 1.0, 0.2, -0.3, 0.9, 0.1, 0.0], vec![]];
-    let d = histograms(&samples, &[0, 5]);
+fn histograms_are_odd_symmetric_normalized_and_leave_out_an_empty_output() {
+    let samples = vec![vec![-1.0, 0.0, 0.5, 1.0, 0.2, -0.3, 0.9, 0.1, 0.0], vec![], vec![0.4]];
+    let d = histograms(&samples, &[0, 5, 9]);
     assert!(d.grid.len() % 2 == 1 && d.grid.len() >= 3);
     assert!(d.grid.windows(2).all(|w| w[0] < w[1]));
     assert_eq!(d.grid[d.grid.len() / 2], 0.0);
     for row in &d.probabilities {
         assert!((row.iter().sum::<f64>() - 1.0).abs() < 1e-12);
     }
-    assert_eq!(d.probabilities[0], d.probabilities[1], "an output with no atom carries the one before");
-    assert_eq!(d.samples, vec![0, 5]);
+    assert_eq!(d.samples, vec![0, 9], "an output with no atom held has no distribution");
+    assert_eq!(d.probabilities.len(), 2);
 }
 
 #[test]
@@ -37,12 +37,32 @@ fn totals_take_the_worst_look_in_the_contracts_units() {
         look(2, Quantity::Velocity(1), 0.001, 0.01),
         look(2, Quantity::Push(2), 0.5, 4.0),
     ];
-    let t = totals(&looks, &[0.0, 5.0, 10.0]);
-    assert_eq!(t.population, Total { error: 0.02, target: 0.05 });
-    assert_eq!(t.temperature, Total { error: 0.1, target: 0.2 }, "relative to T at its output");
-    assert_eq!(t.velocity, Total { error: 0.003, target: 0.01 }, "absolute, m/s");
-    assert_eq!(t.push, Total { error: 0.5, target: 4.0 }, "absolute, µm/µs²");
-    assert_eq!(totals(&[], &[]).velocity, Total { error: 0.0, target: 0.0 });
+    let t = totals(&looks, &[Some(0.0), Some(5.0), Some(10.0)]);
+    assert_eq!(t.population, Some(Total { error: 0.02, target: 0.05 }));
+    assert_eq!(t.temperature, Some(Total { error: 0.1, target: 0.2 }), "relative to T at its output");
+    assert_eq!(t.velocity, Some(Total { error: 0.003, target: 0.01 }), "absolute, m/s");
+    assert_eq!(t.push, Some(Total { error: 0.5, target: 4.0 }), "absolute, µm/µs²");
+    assert_eq!(totals(&[], &[]), Totals { population: None, temperature: None, velocity: None, push: None }, "none looked at: no stand-in");
+}
+
+/// A look without an estimate (no target, no a-priori part: fewer than two atoms held) takes no part in the totals;
+/// a kind with no other look has none, never a NaN or a zero.
+#[test]
+fn a_look_without_an_estimate_leaves_its_kind_without_a_total() {
+    use motion_stats::{Account, Look, Read};
+    let none = |output, q| Look { output, quantity: q, account: Account { model: f64::NAN, step: f64::NAN, statistics: f64::INFINITY, target: f64::NAN }, read: Read { x: f64::NAN, se: f64::INFINITY, nu: f64::INFINITY } };
+    let read = Read { x: 0.0, se: 0.0, nu: 1.0 };
+    let looks = [
+        Look { output: 1, quantity: Quantity::Loss, account: Account { model: 0.01, step: 0.0, statistics: 0.0, target: 0.05 }, read },
+        none(2, Quantity::Temperature),
+        none(2, Quantity::Velocity(0)),
+        Look { output: 1, quantity: Quantity::Velocity(0), account: Account { model: 0.002, step: 0.0, statistics: 0.0, target: 0.01 }, read },
+    ];
+    let t = totals(&looks, &[Some(5.0), Some(5.0), None]);
+    assert_eq!(t.population, Some(Total { error: 0.01, target: 0.05 }));
+    assert_eq!(t.temperature, None);
+    assert_eq!(t.velocity, Some(Total { error: 0.002, target: 0.01 }));
+    assert_eq!(t.push, None);
 }
 
 #[test]

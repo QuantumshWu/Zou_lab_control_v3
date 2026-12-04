@@ -79,12 +79,13 @@ export function partialShort(timesUs:readonly number[],errors:readonly (number|n
 }
 
 /** A motion ledger's totals (ui-design.md §6.20) as the details' 近似误差 line writes them: the populations' and
- * T's (fractions, as percentages), the mean velocity's (m/s) and the push's (m/s²; no account where the engine gives
- * {0, 0}), each against its target, and whether an output's total estimated error exceeds a target (`flagged`, its
- * reason on a line below) or, where none does, whether the result carries hints (`hints`, each on a line below). */
+ * T's (fractions, as percentages), the mean velocity's (m/s) and the push's (m/s²), each against its target -- "无账"
+ * where the engine has none (null: no output of that kind has a number) --, and whether an output's total estimated
+ * error exceeds a target (`flagged`, its reason on a line below) or, where none does, whether the result carries hints
+ * (`hints`, each on a line below). */
 export function approximationTotal(ledger:ApproximationLedger):string{
-  const total=(name:string,t:LedgerTotal)=>`${name} ${errorPercent(t.error)}（目标 ${errorPercent(t.target)}）`;
-  // No account (the engine's {0, 0}: the model's part not yet estimated, or too few atoms): said, not written as a zero.
-  const absolute=(name:string,t:LedgerTotal,unit:string)=>t.error===0&&t.target===0?`${name}无账`:`${name} ${withUnit(t.error,unit,{digits:2})}（目标 ${withUnit(t.target,unit,{digits:2})}）`;
+  // No account (null: none looked at, or too few atoms held everywhere): said, not written as a zero.
+  const total=(name:string,t:LedgerTotal|null)=>t===null?`${name}无账`:`${name} ${errorPercent(t.error)}（目标 ${errorPercent(t.target)}）`;
+  const absolute=(name:string,t:LedgerTotal|null,unit:string)=>t===null?`${name}无账`:`${name} ${withUnit(t.error,unit,{digits:2})}（目标 ${withUnit(t.target,unit,{digits:2})}）`;
   return `${total('布居',ledger.totals.population)}，${total('温度',ledger.totals.temperature)}，${absolute('平均速度',ledger.totals.velocity,'m/s')}，${absolute('推力',ledger.totals.push,'m/s²')}；${ledger.flagged?'超出目标（见下）':ledger.hints?'未超出（另有提示，见下）':'未超出'}`;
 }

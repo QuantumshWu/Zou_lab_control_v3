@@ -8,8 +8,9 @@
 //! the result says device "cpu", and a request for the GPU carries `deviceNote` (`GPU_ABSENT`).
 //!
 //! # Result contract
-//! `states`, `timesUs`, `populations` (the held atom's, each row projected onto the probability simplex as the population
-//! core's are), `populationAccuracy` against the method's own target (`POPULATION_TARGET`: each sample's total estimated
+//! `states`, `timesUs`, `populations` (the held atom's p, each row projected onto the probability simplex as the
+//! population core's are; null where fewer than two atoms are held -- no estimate --, that sample unread),
+//! `populationAccuracy` against the method's own target (`POPULATION_TARGET`: each sample's total estimated
 //! error, the solve's `estimated_errors` -- the whole account the stop takes, FINAL §2.8 --, grown by its row's
 //! projection, null where it is unread; the samples whose error so grown exceeds the target `beyond`, those unread
 //! `unread`, either making the state partial, with `reason`), `diagnostics` (`engine`, `traceError` and
@@ -20,10 +21,13 @@
 //! than two groups read it), the mean velocity and n̄; T_total and its total error; the mean velocity's total error and
 //! target and the push (the held atoms' mean acceleration over T's window, motion_stats::estimate, the push) with its
 //! total error and target, per lab axis (m/s, m/s²; a total error null where it has no look or the look is unread,
-//! and no push at t = 0); the trap's frequencies; the loss; `classical`; the momentum and position distributions; the
-//! trajectories and the run's step. The ledger's totals (`motion_solve::Totals`) hold the populations' (absolute), T's
-//! (relative to T), the mean velocity's (m/s) and the push's (m/s², the solve's µm/µs² times `PUSH_MPS2`), as before
-//! the new solver. The result's notes
+//! and no push at t = 0); the trap's frequencies; the loss; `classical`; the momentum and position distributions (an
+//! output with no atom held left out of their `samples`); the trajectories and the run's step. A held atoms' value
+//! with no estimate -- T, T_total, the mean velocity and the push with fewer than two atoms held, n̄ with none -- is
+//! null with its error, never zero or the value before (the ledger's hints name those outputs). The ledger's totals
+//! (`motion_solve::Totals`) hold the populations' (absolute), T's (relative to T), the mean velocity's (m/s) and the
+//! push's (m/s², the solve's µm/µs² times `PUSH_MPS2`), as before the new solver, each null where no look of its kind
+//! has a number. The result's notes
 //! (`Solution::notes`: the model's range of validity and the run record's items for the user) follow the ledger's
 //! `note`; the run record itself (`Solution::record`) goes to stderr, the lane's log, once per solve -- it is no part
 //! of the result. Every output but the loss describes the atom still held.
@@ -57,10 +61,11 @@ fn distributions(d: &[Distributions; 3], grid: &str) -> Value {
 /// The ledger in the contract's shape, its totals the solution's (`Totals`), its flag and its hints, and its note
 /// followed by the result's notes.
 fn approximations(ledger: &Ledger, totals: &Totals, notes: &[String]) -> Value {
-    let total = |t: &Total| json!({"error": t.error, "target": t.target});
+    // A kind with no total (no look of it has a number) is null, never a stand-in.
+    let total = |t: Option<Total>| t.map_or(Value::Null, |t| json!({"error": t.error, "target": t.target}));
     // The push in m/s² (the solve's µm/µs², 10⁶ m/s²).
-    let push = Total { error: PUSH_MPS2 * totals.push.error, target: PUSH_MPS2 * totals.push.target };
-    let mut out = json!({"totals": {"population": total(&totals.population), "temperature": total(&totals.temperature), "velocity": total(&totals.velocity), "push": total(&push)},
+    let push = totals.push.map(|p| Total { error: PUSH_MPS2 * p.error, target: PUSH_MPS2 * p.target });
+    let mut out = json!({"totals": {"population": total(totals.population), "temperature": total(totals.temperature), "velocity": total(totals.velocity), "push": total(push)},
         "items": ledger.items.iter().map(|i| json!({"label": i.label, "estimate": i.estimate, "action": i.action})).collect::<Vec<_>>()});
     if let Some(reason) = &ledger.flagged {
         out["flagged"] = json!(reason);
@@ -80,28 +85,34 @@ fn approximations(ledger: &Ledger, totals: &Totals, notes: &[String]) -> Value {
 /// (ms) where it has one; `gpu` that the GPU was asked for.
 fn result(request: &Request, initial: &[f64], solution: &Solution, groups: &[lattice_core_adapter::Group], remaining: Option<Option<f64>>, gpu: bool, started: Instant) -> Result<Value, String> {
     let times = &request.times_us;
-    let rows: Vec<Vec<f64>> = solution.populations.iter().map(|row| row.to_vec()).collect();
-    if rows.len() != times.len() || rows.iter().any(|row| row.iter().any(|x| !x.is_finite())) {
-        return Err("算出的布居不是有限数（每个时刻应有 32 个态的布居）".into());
+    let rows = &solution.populations;
+    if rows.len() != times.len() || rows.first().is_none_or(Option::is_none) || rows.iter().flatten().any(|row| row.iter().any(|x| !x.is_finite())) {
+        return Err("算出的布居不是有限数（每个时刻应有 32 个态的布居，t = 0 必有）".into());
     }
     if solution.estimated_errors.len() != times.len() || solution.estimated_errors.iter().flatten().chain(&solution.loss_probability).any(|x| !x.is_finite()) {
         return Err("算出的估计误差或丢失概率不是有限数".into());
     }
-    // The trace gate checks the engine's rows as they are: a systematic trace error still fails.
-    let (trace, initial_error) = lattice_core_adapter::row_errors(&rows, initial)?;
+    // The trace gate checks the engine's rows as they are (those with a number): a systematic trace error still fails.
+    let read: Vec<Vec<f64>> = rows.iter().flatten().cloned().collect();
+    let (trace, initial_error) = lattice_core_adapter::row_errors(&read, initial)?;
     // Published: each row projected onto the probability simplex, the projection's change (over the states and the
     // groups) added to that sample's error, as the population core's rows are; an unread sample's error stays unread.
+    // A row with no estimate (fewer than two atoms held) is null, its error null and the sample unread.
     let indices: Vec<Vec<usize>> = groups.iter().map(|g| g.indices.clone()).collect();
     let mut errors = solution.estimated_errors.clone();
-    let populations: Vec<Vec<f64>> = rows
+    let populations: Vec<Option<Vec<f64>>> = rows
         .iter()
         .zip(&mut errors)
         .map(|(row, error)| {
+            let Some(row) = row else {
+                *error = None;
+                return None;
+            };
             let projected = pipeline::simplex(row);
             if let Some(e) = error.as_mut() {
                 *e += accuracy::metric(row, &projected, &indices);
             }
-            projected
+            Some(projected)
         })
         .collect();
     let estimated = errors.iter().flatten().fold(0_f64, |a, &b| a.max(b));
@@ -243,8 +254,9 @@ mod tests {
         assert_eq!(accuracy["requestedTolerance"], json!(POPULATION_TARGET));
         assert_eq!(accuracy["status"] == json!("estimated-partial"), accuracy["beyond"].is_array() || accuracy["unread"].is_array());
         let totals = &out["diagnostics"]["approximations"]["totals"];
-        for key in ["population", "temperature", "velocity", "push"] {
-            assert!(totals[key]["error"].is_number() && totals[key]["target"].is_number(), "{key}: {totals}");
+        assert!(totals["population"]["error"].is_number() && totals["population"]["target"].is_number(), "{totals}");
+        for key in ["temperature", "velocity", "push"] {
+            assert!(totals[key].is_null() || totals[key]["error"].is_number() && totals[key]["target"].is_number(), "{key}: {totals}");
         }
         assert_eq!(out["diagnostics"]["deviceNote"], json!(GPU_ABSENT));
         let motion = out["motion"].as_object().unwrap();
@@ -271,5 +283,41 @@ mod tests {
         assert_eq!(accuracy["unread"], json!([1]));
         assert_eq!(accuracy["status"], json!("estimated-partial"));
         assert!(accuracy["reason"].as_str().unwrap().contains("读不出"));
+    }
+
+    /// A held atoms' quantity with no estimate (fewer than two atoms held) is null in the result with its error --
+    /// never zero, never the value before: the rows (the sample unread), T, the velocity, n̄ -- and a kind without a
+    /// total has a null total; the rest is delivered.
+    #[test]
+    fn a_value_without_an_estimate_is_null() {
+        let mut request = motion_atom::testing::scene("two-level-rest");
+        request.times_us = vec![0.0, 1.0, 2.0];
+        let model: Model = serde_json::from_value(json!({"dimension": 32, "states": request.states, "hReal": [], "hImag": [], "collapse": []})).unwrap();
+        let (_, groups) = lattice_core_adapter::groups(&model).unwrap();
+        let initial: Vec<f64> = (0..STATES).map(|i| request.initial_density[(i, i)].re).collect();
+        let mut solution = engine::solve(&request, &mut |_| {}).unwrap();
+        solution.temperature_uk[2] = [None; 3];
+        solution.temperature_errors_uk[2] = [None; 3];
+        solution.temperature_total_uk[2] = None;
+        solution.temperature_total_errors_uk[2] = None;
+        solution.mean_velocity_mps[2] = [None; 3];
+        solution.mean_occupation[2] = [None; 3];
+        solution.totals.temperature = None;
+        solution.populations[2] = None;
+        let out = result(&request, &initial, &solution, &groups, None, false, Instant::now()).unwrap();
+        assert!(out["populations"][2].is_null() && out["populations"][1].is_array());
+        assert!(out["populationAccuracy"]["sampleErrors"][2].is_null());
+        assert_eq!(out["populationAccuracy"]["unread"], json!([2]));
+        let motion = &out["motion"];
+        for key in ["temperatureUK", "meanVelocityMps", "meanOccupation", "temperatureErrorUK"] {
+            assert!(AXES.iter().all(|a| motion[key][a][2].is_null()), "{key}: {}", motion[key]);
+        }
+        for key in ["temperatureUK", "meanVelocityMps", "meanOccupation"] {
+            assert!(AXES.iter().all(|a| motion[key][a][1].is_number()), "{key}: {}", motion[key]);
+        }
+        assert!(motion["temperatureTotalUK"][2].is_null() && motion["temperatureTotalUK"][1].is_number());
+        assert!(motion["temperatureTotalErrorUK"][2].is_null());
+        assert!(out["diagnostics"]["approximations"]["totals"]["temperature"].is_null());
+        assert!(out["diagnostics"]["approximations"]["totals"]["population"]["error"].is_number());
     }
 }

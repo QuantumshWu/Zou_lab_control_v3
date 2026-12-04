@@ -15,4 +15,4 @@ pub use estimate::{
     estimate, estimate_leaves, jackknife, normal_tail, shape_degree, sidak, student_t_quantile, u_statistic, unseen, wilson, AxisWindow, Context,
     Distributions, Estimate, GroupSums, Observation, Outputs, Status,
 };
-pub use ledger::{Account, Item, Ledger, Look, Quantity, Total, Totals};
+pub use ledger::{Account, Item, Ledger, Look, Quantity, Total};

@@ -925,8 +925,8 @@ function selectionReadout(a:Analysis,l:Laser|undefined):string{
   if(first&&second){const referenceLaser=selectedBeam(l)?l:scene.lasers[0],transition=defined&&referenceLaser?spectroscopyCoupling(a,referenceLaser,first.id,second.id):undefined;coupling=!defined?'<span>背景矩元未定义</span>':transition?(transition.allowed?slot('|d|',`${measuredNumber(Math.abs(transition.amplitudeCM)/1e-29,4)} × 10⁻²⁹ C·m`,'dipole','与所示背景能级使用同一基底的电偶极矩元')+(l&&selectedBeam(l)?slot(l.enabled?'Ω/2π':'Ω/2π（停用预览）',`${measuredNumber(transition.rabiMHz,4)} MHz`,'rabi'):''):'<span>E1 禁戒</span>'):'';}
   else coupling='<span>参考能级</span>';
   if(first&&second&&defined&&!scene.lasers.length){const bare=dipoleBetweenStates(first.id,second.id,a.fieldMagnitudeG);coupling=bare.allowed?slot('|d|',`${measuredNumber(Math.abs(bare.amplitudeCM)/1e-29,4)} × 10⁻²⁹ C·m`,'dipole','无光背景的磁场本征态偶极矩元'):'<span>E1 禁戒</span>';}
-  const pop=populationSnapshot().populations?.[to];
-  return `${pickers}<div id="pair-frequency-slot"></div><div class="compact-readout">${coupling}<span data-current-population ${pop===undefined?'hidden':''}>p₂ <b class="slot percent">${pop===undefined?'—':populationValue(pop)}</b></span></div>${actions}`;
+  const snap=populationSnapshot(),pop=snap.populations?.[to],shown=pop!==undefined||(!!snap.noEstimate&&!!to&&!!currentResult()?.populations[to]);
+  return `${pickers}<div id="pair-frequency-slot"></div><div class="compact-readout">${coupling}<span data-current-population ${shown?'':'hidden'}>p₂ <b class="slot percent">${pop===undefined?shown?UNREAD:'—':populationValue(pop)}</b></span></div>${actions}`;
 }
 /** Solver responses update scientific readouts without unmounting an operator's editor. */
 function renderSelection(a:Analysis,l:Laser|undefined):void{
@@ -1032,7 +1032,9 @@ function refreshPopulationOnly():void{
     alignLevelReadouts($('levels-chart'));
     // The readout editor and its focusable state chips remain mounted.
     const p=$('selection-readout').querySelector<HTMLElement>('[data-current-population]'),value=stateLabels.second?snapshot.populations?.[stateLabels.second]:undefined;
-    if(p){p.hidden=value===undefined;const b=p.querySelector('b');if(b)b.textContent=value===undefined?'—':populationValue(value);}
+    // A sample with no estimate of p reads 读不出 (motion, fewer than two atoms held).
+    const unread=value===undefined&&!!snapshot.noEstimate&&!!stateLabels.second&&!!currentResult()?.populations[stateLabels.second];
+    if(p){p.hidden=value===undefined&&!unread;const b=p.querySelector('b');if(b)b.textContent=unread?UNREAD:value===undefined?'—':populationValue(value);}
   }else if(view==='dynamics')renderDynamics(latestAnalysis);
   else if(view==='details')renderDetailsPage();
   renderedPopulationKey=shownKey();root.dataset.populationFresh=String(!!currentResult());root.dataset.populationPaintCount=String(++populationPaintCount);refreshStatus();
@@ -1128,7 +1130,7 @@ function meanPopulationsInView(a=latestAnalysis):Record<string,number>|undefined
 }
 /** The populations the levels chart is coloured by, what they are, and their estimated error with the tolerance it
  * is tested against: p̄(T)'s (ε), or the chosen sample's (the trajectory's own, `resultTolerance`). */
-function populationSnapshot():{populations?:Record<string,number>;label:string;timeUs?:number;error?:number|null;outside?:boolean;unread?:boolean;tolerance?:number;loss?:number}{
+function populationSnapshot():{populations?:Record<string,number>;label:string;timeUs?:number;error?:number|null;outside?:boolean;unread?:boolean;tolerance?:number;loss?:number;noEstimate?:boolean}{
   const result=currentResult();
   if(!result)return {label:currentSolverBusy()?'计算中':'待计算'};
   if(populationMode==='mean'){const populations=meanPopulationsInView(),s=result.mean;return s?.converged&&s.populations?{populations,label:populations?meanSymbol(result):'当前背景布居未定义',error:s.estimatedError,outside:!s.withinTolerance,tolerance:POPULATION_TOLERANCE}:{label:`${meanName()}未解析`};}
@@ -1141,6 +1143,8 @@ function populationSnapshot():{populations?:Record<string,number>;label:string;t
   // difference stays within the population accuracy (population-basis.ts).
   const basisError=resultPage()==='levels'?timeBasisError(result):0;
   if(!(basisError<=POPULATION_TOLERANCE))return {label:'p(t) 未着色：模型基与能级图的基相差过大',timeUs};
+  // A motion sample with fewer than two atoms held has no estimate of p (null): no colour, no number, said so.
+  if(result.totalExcited[index]===null)return {label:`p(${formatNumber(timeUs,{digits:4})} μs) ${UNREAD}：仍在光阱中的原子不足两个`,timeUs,...accuracy,...loss,noEstimate:true};
   return {populations:Object.fromEntries(Object.entries(result.populations).map(([id,values])=>[id,values[index]??0])),label:`p(${formatNumber(timeUs,{digits:4})} μs)${basisError>1e-6?` · 基差 ≤ ${formatNumber(basisError,{digits:2})}`:''}`,timeUs,...accuracy,...loss};
 }
 /** How much carrying the result's p(t) over to the chart's states by id can change them. */
@@ -1251,10 +1255,12 @@ function populationToolbar():void{
   const timed=populationMode==='time'&&!!result;populationTime.hidden=!timed;populationTimeValue.hidden=!timed;
   if(timed){const max=String(result.timesUs.length-1),value=String(populationTimeIndex<0?result.timesUs.length-1:Math.min(populationTimeIndex,result.timesUs.length-1));if(populationTime.max!==max)populationTime.max=max;if(populationTime.value!==value)populationTime.value=value;populationTimeValue.textContent=durationText(snap.timeUs??0,dynamics().durationUnit);}
   const sum=(filter:(id:string)=>boolean)=>p?Object.entries(p).reduce((total,[id,value])=>total+(filter(id)?value:0),0):undefined;
+  // A sample with no estimate of p writes 读不出 for each total, never 0; 丢失 is read there still.
+  const total=(value:number|undefined)=>snap.noEstimate?UNREAD:populationPercent(value);
   const f1=sum(id=>/^ground-1-/.test(id)),f2=sum(id=>/^ground-2-/.test(id)),pe=sum(id=>!id.startsWith('ground-'));
   // Each total in a slot as wide as 100.00%, so a total of another length moves nothing.
-  const markup=`<span class="population-total">F=1 <b class="slot percent">${populationPercent(f1)}</b></span><span class="population-total">F=2 <b class="slot percent">${populationPercent(f2)}</b></span><span class="population-total">激发态 <b class="slot percent">${populationPercent(pe)}</b></span>`+
-    (p&&snap.loss!==undefined?`<span class="population-total">${LOSS_CURVE.label} <b class="slot percent">${populationPercent(snap.loss)}</b></span>`:'');
+  const markup=`<span class="population-total">F=1 <b class="slot percent">${total(f1)}</b></span><span class="population-total">F=2 <b class="slot percent">${total(f2)}</b></span><span class="population-total">激发态 <b class="slot percent">${total(pe)}</b></span>`+
+    ((p||snap.noEstimate)&&snap.loss!==undefined?`<span class="population-total">${LOSS_CURVE.label} <b class="slot percent">${populationPercent(snap.loss)}</b></span>`:'');
   if(populationTotals.innerHTML!==markup)populationTotals.innerHTML=markup;
   const uncoloured=!!result&&!p&&populationMode==='time';populationNote.textContent=uncoloured?snap.label:'';populationNote.hidden=!uncoloured;
   // Marked where the sample's error is above its tolerance, or unread (no number, never taken as within).
@@ -1390,7 +1396,9 @@ function renderDynamics(a:Analysis):void{
     // A listed time outside the validated regime is a reference only: said in its legend.
     const listing=motion&&distributions(motion,distribution,distributionAxis),last=listing?listing.samples.length-1:0,listed=listing?[last,...(motionCompare===undefined?[]:[motionCompare])]:[];
     const names=listing?listed.map(i=>{const sample=listing.samples[i]!,time=`t = ${durationText(raw!.timesUs[sample]!,d.durationUnit)}${reference?.[sample]?'（仅供参考）':''}`;
-      return distribution==='momentum'?`${time} · T = ${formatNumber(motion!.temperatureUK[distributionAxis]![sample]!,{digits:4})} μK`:`${time} · 均方根位置 ${lengthText(rootMeanSquare(listing,i))}`;}):[];
+      // T has no estimate with fewer than two atoms held: said, never a number.
+      const t=motion!.temperatureUK[distributionAxis]![sample]??null;
+      return distribution==='momentum'?`${time} · ${t===null?`T ${UNREAD}`:`T = ${formatNumber(t,{digits:4})} μK`}`:`${time} · 均方根位置 ${lengthText(rootMeanSquare(listing,i))}`;}):[];
     host.innerHTML=motion?distributionChart(motion,distribution,listed,distributionAxis):waiting;if(motion)unbindPopulation=bindDistribution(host,motion,distribution,listed,names,distributionAxis);
     caption(names.map((words,k)=>legendEntry(MOTION_INKS[k]!,words,k>0)).join('')+flaggedLegend);return;
   }

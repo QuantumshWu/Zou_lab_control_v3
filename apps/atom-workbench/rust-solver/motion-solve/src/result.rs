@@ -1,9 +1,13 @@
 //! The result (spec `18_solve.md` §7; owner of "`Solution`、运行记录", `20_ownership.md` §1).
 //!
 //! - `Solution`'s fields as the contract (`..\contract.md` §2.2). Row 0 is the request's initial diagonal exactly; the
-//!   rows are the held atom's p = P/(1 − L); where every atom is lost from some output on, the rows, T and the
-//!   distributions keep the last held values and `classical` reads false (contract §2.2). The loss is the estimate,
-//!   carried non-decreasing (the true L never decreases, so the running maximum is no further from it).
+//!   rows are the held atom's populations p (FINAL §2.6: what is shown, booked, chased and judged). The loss is the
+//!   estimate, carried non-decreasing (the true L never decreases, so the running maximum is no further from it).
+//! - **What has no number is none, never zero, never the value before** (FINAL §2.8, B3): the held atoms' quantities
+//!   -- the rows, T, the mean velocity, the push (fewer than two atoms held) and n̄ (none held) -- are none at an
+//!   output where they have no estimate, their errors none with them; the ledger says those outputs in a hint of its
+//!   own (`Ledger::flag`) and `classical` reads false there. The ledger's totals are none for a kind no look of which
+//!   has a number.
 //! - **The result's notes** (`notes`): the model's range of validity (`01_principles.md` §1 item 4) and the run
 //!   record's items for the user (`20_ownership.md` §3). The range of validity, PLAN §4.2's table, belongs to the
 //!   notes' documentation and is not read, computed or reported at run time: the notes say it in one sentence.
@@ -16,14 +20,14 @@
 //! - **The distributions** (contract §2.2): at most `DISTRIBUTION_TIMES` outputs, t = 0 and the last among them, evenly
 //!   spread; per lab axis one grid symmetric about 0 holding every held atom of those outputs, its bins' centres,
 //!   ⌊√n⌋ bins made odd and three at least (n the fullest listed output's held atoms) -- for the display alone, no
-//!   estimate reads them. A listed output with no held atom carries the one before.
+//!   estimate reads them. A listed output with no held atom has no distribution and is left out of `samples`.
 
 use motion_core::larger;
 use crate::looks::{own_interval, target, Scales};
 use crate::observe::{photon_k2, Schedule};
 use crate::setup::Setup;
 use crate::tally::Tally;
-use motion_core::units::{CLASSICAL, KT_PER_UK, POPULATION_TARGET, TEMPERATURE_TARGET};
+use motion_core::units::{CLASSICAL, KT_PER_UK};
 use motion_stats::{Distributions, Ledger, Outputs, Quantity, Total};
 use std::f64::consts::TAU;
 
@@ -34,28 +38,31 @@ pub(crate) const DISTRIBUTION_TIMES: usize = 21;
 /// atom still held.
 #[derive(Clone, Debug)]
 pub struct Solution {
-    /// The held atom's populations p = P/(1 − L) per output (32 per row), before the simplex projection.
-    pub populations: Vec<Vec<f64>>,
+    /// The held atom's populations p per output (32 per row), before the simplex projection; none where fewer than two
+    /// atoms are held (no estimate).
+    pub populations: Vec<Option<Vec<f64>>>,
     /// Per output the total estimated error of the populations and the loss shown: the largest whole account of their
     /// looks there (FINAL §2.8); none where one of them is unread (`Look::unread`).
     pub estimated_errors: Vec<Option<f64>>,
-    /// T per lab axis (µK) and its statistical interval t(ν)·SE at one look (per-axis T has no target and so no
-    /// account: its bar is its statistics alone), none with fewer than two groups; the total T and its total error --
-    /// its look's whole account √(A² + c² + S²), none where it has no look or the look is unread.
-    pub temperature_uk: Vec<[f64; 3]>,
+    /// T per lab axis (µK), none with fewer than two atoms held, and its statistical interval t(ν)·SE at one look
+    /// (per-axis T has no target and so no account: its bar is its statistics alone), none with fewer than two groups;
+    /// the total T, none as T, and its total error -- its look's whole account √(A² + c² + S²), none where it has no
+    /// look or the look is unread.
+    pub temperature_uk: Vec<[Option<f64>; 3]>,
     pub temperature_errors_uk: Vec<[Option<f64>; 3]>,
-    pub temperature_total_uk: Vec<f64>,
+    pub temperature_total_uk: Vec<Option<f64>>,
     pub temperature_total_errors_uk: Vec<Option<f64>>,
-    /// The mean velocity (m/s), its total error (its look's whole account, as the total T's) and target, per lab axis.
-    pub mean_velocity_mps: Vec<[f64; 3]>,
+    /// The mean velocity (m/s), none as T, its total error (its look's whole account, as the total T's) and target,
+    /// per lab axis.
+    pub mean_velocity_mps: Vec<[Option<f64>; 3]>,
     pub mean_velocity_errors_mps: Vec<[Option<f64>; 3]>,
     pub mean_velocity_targets_mps: Vec<[Option<f64>; 3]>,
-    /// The push (µm/µs²), its total error (as the velocity's) and target, none at t = 0.
+    /// The push (µm/µs²), its total error (as the velocity's) and target, none at t = 0 and as T.
     pub push: Vec<[Option<f64>; 3]>,
     pub push_errors: Vec<[Option<f64>; 3]>,
     pub push_targets: Vec<[Option<f64>; 3]>,
-    /// n̄ per lab axis.
-    pub mean_occupation: Vec<[f64; 3]>,
+    /// n̄ per lab axis, none where no atom is held.
+    pub mean_occupation: Vec<[Option<f64>; 3]>,
     /// The reported trap's ω/2π (kHz) per lab axis.
     pub trap_frequency_khz: [f64; 3],
     /// The loss probability per output, never decreasing.
@@ -63,7 +70,7 @@ pub struct Solution {
     /// Velocities (m/s) and positions (µm) per lab axis on the contract's bins.
     pub velocity: [Distributions; 3],
     pub position: [Distributions; 3],
-    /// Per output and axis k_BT ≥ `CLASSICAL`·ħω; reported only.
+    /// Per output and axis k_BT ≥ `CLASSICAL`·ħω, false where T is none; reported only.
     pub classical: Vec<[bool; 3]>,
     pub trajectories: u64,
     /// τ (µs).
@@ -108,35 +115,37 @@ pub struct RunRecord {
 /// The ledger's totals in the contract's meaning (contract §2.2 `approximations.totals`, the old engine's units, which
 /// the app reads): per kind the look whose a-priori part √(A² + c²) takes the most of its target, with that target --
 /// the population absolute; the total T relative to T at that output (√(A² + c²)/T against δT/T); the mean velocity
-/// in m/s and the push in µm/µs² (the adapter writes m/s²), absolute. None looked at: zero error, the population at
-/// `POPULATION_TARGET`, T at `TEMPERATURE_TARGET`, the velocity and the push at zero.
+/// in m/s and the push in µm/µs² (the adapter writes m/s²), absolute. None for a kind no look of which has a number
+/// (none looked at, or every one without an estimate): no stand-in error or target.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Totals {
-    pub population: Total,
-    pub temperature: Total,
-    pub velocity: Total,
-    pub push: Total,
+    pub population: Option<Total>,
+    pub temperature: Option<Total>,
+    pub velocity: Option<Total>,
+    pub push: Option<Total>,
 }
 
 /// The totals of the looks (`Totals`); `temperature_uk` the total T per output, by which T's is made relative.
-pub(crate) fn totals(looks: &[motion_stats::Look], temperature_uk: &[f64]) -> Totals {
-    let worst = |of: &dyn Fn(Quantity) -> bool| {
+pub(crate) fn totals(looks: &[motion_stats::Look], temperature_uk: &[Option<f64>]) -> Totals {
+    let worst = |of: &dyn Fn(&motion_stats::Look) -> bool| {
         looks
             .iter()
-            .filter(|l| of(l.quantity))
+            .filter(|l| of(l))
             .map(|l| (l.output, l.account.model.hypot(l.account.step), l.account.target))
+            .filter(|(_, e, t)| (e / t).is_finite())
             .max_by(|a, b| (a.1 / a.2).total_cmp(&(b.1 / b.2)))
     };
-    let absolute = |w: Option<(usize, f64, f64)>, none: f64| w.map_or(Total { error: 0.0, target: none }, |(_, e, t)| Total { error: e, target: t });
-    let temperature = match worst(&|q| q == Quantity::Temperature) {
-        Some((k, e, t)) if temperature_uk.get(k).is_some_and(|&x| x > 0.0) => Total { error: e / temperature_uk[k], target: t / temperature_uk[k] },
-        _ => Total { error: 0.0, target: TEMPERATURE_TARGET },
-    };
+    let absolute = |w: Option<(usize, f64, f64)>| w.map(|(_, e, t)| Total { error: e, target: t });
+    let held_t = |k: usize| temperature_uk.get(k).copied().flatten().filter(|&x| x > 0.0);
+    let temperature = worst(&|l| l.quantity == Quantity::Temperature && held_t(l.output).is_some()).map(|(k, e, t)| {
+        let x = held_t(k).expect("the look's T, filtered");
+        Total { error: e / x, target: t / x }
+    });
     Totals {
-        population: absolute(worst(&|q| matches!(q, Quantity::Row(_) | Quantity::Loss)), POPULATION_TARGET),
+        population: absolute(worst(&|l| matches!(l.quantity, Quantity::Row(_) | Quantity::Loss))),
         temperature,
-        velocity: absolute(worst(&|q| matches!(q, Quantity::Velocity(_))), 0.0),
-        push: absolute(worst(&|q| matches!(q, Quantity::Push(_))), 0.0),
+        velocity: absolute(worst(&|l| matches!(l.quantity, Quantity::Velocity(_)))),
+        push: absolute(worst(&|l| matches!(l.quantity, Quantity::Push(_)))),
     }
 }
 
@@ -158,7 +167,8 @@ pub(crate) fn listed(outputs: usize) -> Vec<usize> {
     l
 }
 
-/// The histograms of one coordinate (spec intro). `samples` per listed output the held atoms' values.
+/// The histograms of one coordinate (spec intro). `samples` per listed output the held atoms' values; an output with
+/// none is left out.
 pub(crate) fn histograms(samples: &[Vec<f64>], outputs: &[usize]) -> Distributions {
     let reach = samples.iter().flatten().map(|x| x.abs()).fold(f64::MIN_POSITIVE, larger);
     let most = samples.iter().map(Vec::len).max().unwrap_or(0);
@@ -166,21 +176,19 @@ pub(crate) fn histograms(samples: &[Vec<f64>], outputs: &[usize]) -> Distributio
     let width = 2.0 * reach / bins as f64;
     let middle = (bins / 2) as isize;
     let grid: Vec<f64> = (0..bins).map(|i| (i as isize - middle) as f64 * width).collect();
-    let mut last: Vec<f64> = (0..bins).map(|i| if i as isize == middle { 1.0 } else { 0.0 }).collect();
-    let probabilities = samples
+    let (kept, probabilities) = samples
         .iter()
-        .map(|s| {
-            if !s.is_empty() {
-                let mut counts = vec![0usize; bins];
-                for x in s {
-                    counts[((x / width).round() as isize + middle).clamp(0, bins as isize - 1) as usize] += 1;
-                }
-                last = counts.iter().map(|&c| c as f64 / s.len() as f64).collect();
+        .zip(outputs)
+        .filter(|(s, _)| !s.is_empty())
+        .map(|(s, &k)| {
+            let mut counts = vec![0usize; bins];
+            for x in s {
+                counts[((x / width).round() as isize + middle).clamp(0, bins as isize - 1) as usize] += 1;
             }
-            last.clone()
+            (k, counts.iter().map(|&c| c as f64 / s.len() as f64).collect::<Vec<f64>>())
         })
-        .collect();
-    Distributions { grid, samples: outputs.to_vec(), probabilities }
+        .unzip();
+    Distributions { grid, samples: kept, probabilities }
 }
 
 /// The result of the runs (spec §7). Precondition: `outputs` the runs' at every output time; `ledger` their accounts.
@@ -224,49 +232,33 @@ pub(crate) fn assemble(
         method: assembly.method.clone(),
         beyond: ledger.beyond(),
         approximations: ledger.clone(),
-        totals: Totals { population: Total { error: 0.0, target: POPULATION_TARGET }, temperature: Total { error: 0.0, target: TEMPERATURE_TARGET }, velocity: Total { error: 0.0, target: 0.0 }, push: Total { error: 0.0, target: 0.0 } },
+        totals: totals(&[], &[]),
         notes: assembly.notes.clone(),
         record: assembly.record.clone(),
     };
     // A look's whole account at an output, none where it has no look or the look is unread (the result's error bars:
     // the one number the stop and the flags take, FINAL §2.8).
     let total_of = |k: usize, q: Quantity| ledger.looks().iter().find(|l| l.output == k && l.quantity == q).map(|l| l.account.total()).filter(|e| e.is_finite());
-    let (mut rows, mut t_axes, mut t_total, mut occupation, mut loss) = (initial.clone(), [0.0; 3], 0.0, [0.0; 3], 0.0_f64);
+    let mut loss = 0.0_f64;
     for (k, o) in outputs.iter().enumerate() {
-        let held = 1.0 - o.loss.value;
-        let any_held = held > 0.0 && o.temperature_total.is_some() || k == 0;
-        if k == 0 {
-            rows = initial.clone();
-        } else if held > 0.0 {
-            rows = o.rows.iter().map(|e| e.value / held).collect();
-        }
-        s.populations.push(rows.clone());
-        for a in 0..3 {
-            if let Some(e) = o.temperature[a] {
-                t_axes[a] = e.value;
-            }
-            if let Some(x) = o.occupation[a] {
-                occupation[a] = x;
-            }
-        }
-        if let Some(e) = o.temperature_total {
-            t_total = e.value;
-        }
+        let rows: Option<Vec<f64>> = if k == 0 { Some(initial.clone()) } else { o.rows.iter().map(|e| e.map(|e| e.value)).collect() };
+        s.populations.push(rows);
+        let t_axes = o.temperature.map(|e| e.map(|e| e.value));
         s.temperature_uk.push(t_axes);
         s.temperature_errors_uk.push(o.temperature.map(|e| e.map(|e| own_interval(&e)).filter(|x| x.is_finite())));
-        s.temperature_total_uk.push(t_total);
+        s.temperature_total_uk.push(o.temperature_total.map(|e| e.value));
         s.temperature_total_errors_uk.push(total_of(k, Quantity::Temperature));
-        s.mean_velocity_mps.push(o.velocity.map(|e| e.map_or(0.0, |e| e.value)));
+        s.mean_velocity_mps.push(o.velocity.map(|e| e.map(|e| e.value)));
         s.mean_velocity_errors_mps.push([0, 1, 2].map(|a| total_of(k, Quantity::Velocity(a))));
         s.mean_velocity_targets_mps.push([0, 1, 2].map(|a| target(o, Quantity::Velocity(a), schedule.halves[k], &scales)));
         s.push.push(o.push.map(|e| e.map(|e| e.value)));
         s.push_errors.push([0, 1, 2].map(|a| total_of(k, Quantity::Push(a))));
         let h = schedule.halves[k];
         s.push_targets.push([0, 1, 2].map(|a| target(o, Quantity::Push(a), h, &scales)));
-        s.mean_occupation.push(occupation);
+        s.mean_occupation.push(o.occupation);
         loss = loss.max(o.loss.value);
         s.loss_probability.push(loss);
-        s.classical.push([0, 1, 2].map(|a| any_held && t_axes[a] * KT_PER_UK >= CLASSICAL * omega[a]));
+        s.classical.push([0, 1, 2].map(|a| t_axes[a].is_some_and(|t| t * KT_PER_UK >= CLASSICAL * omega[a])));
     }
     for look in ledger.looks() {
         if matches!(look.quantity, Quantity::Row(_) | Quantity::Loss) && look.output < n {

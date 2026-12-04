@@ -44,7 +44,25 @@ fn the_stop_and_the_flags_go_by_the_whole_account() {
     assert_eq!(ledger.stop(), Verdict::Beyond);
     assert_eq!(ledger.beyond(), vec![1, 3]);
     assert!(ledger.flagged.as_ref().unwrap().contains("2.00"));
-    assert_eq!(ledger.totals.population, Total { error: 0.07, target: 0.05 });
-    assert_eq!(ledger.totals.temperature, Total { error: 2.0, target: 1.0 });
     assert_eq!(ledger.looks().len(), 4);
+}
+
+/// A held atoms' quantity with no estimate (fewer than two atoms held): its look is unread, apart from the looks that
+/// lack one part -- its own hint, the outputs in runs --, never beyond, never within.
+#[test]
+fn a_quantity_without_an_estimate_is_unread_and_said_apart() {
+    let name = |q: Quantity| if q == Quantity::Temperature { "温度" } else { "量" };
+    let none = |output: usize| Look { output, quantity: Quantity::Temperature, account: Account { model: f64::NAN, step: f64::NAN, statistics: f64::INFINITY, target: f64::NAN }, read: Read { x: f64::NAN, se: f64::INFINITY, nu: f64::INFINITY } };
+    let mut looks: Vec<Look> = (80..=83).map(none).collect();
+    looks.push(none(90));
+    looks.push(look(99, Quantity::Row(0), 0.01, f64::INFINITY, 0.05, f64::INFINITY));
+    let mut ledger = Ledger::new(looks);
+    ledger.flag(&name);
+    assert!(ledger.looks().iter().all(|l| l.unread() && !l.beyond()));
+    assert!(!ledger.looks()[0].estimated() && ledger.looks()[5].estimated());
+    assert!(ledger.flagged.is_none());
+    assert_eq!(ledger.hints.len(), 2, "{:?}", ledger.hints);
+    assert!(ledger.hints[0].starts_with("输出 99：量的误差读不出（统计一项读不出"), "{:?}", ledger.hints);
+    assert!(ledger.hints[1].starts_with("输出 80–83、90：仍在光阱中的原子少于两个，温度没有估计"), "{:?}", ledger.hints);
+    assert!(ledger.tightest(3).is_empty(), "no look here has a whole account to rank");
 }

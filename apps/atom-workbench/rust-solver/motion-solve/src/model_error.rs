@@ -12,8 +12,9 @@
 //!   points: δ ← d + e^{Λ_G Δ}(δ − d), d and Λ_G the earlier point's, δ = 0 at the start; at each output read
 //!   N_m(g + δ_m) − N_G(g) per state -- N_m the populations of the series at order m (`Series::populations`), N_G G's own
 //!   (its ground diagonal and the lift's excited diagonal, `ground_populations`).
-//! - **At each output and state**, over the trajectories counted there (those held, read; those lost before it, zero:
-//!   a shown row is E[held·ρ]): the reading = the mean at m = 4; its own error = `CONFIDENCE` × its standard error
+//! - **At each output and state**, over the trajectories held there (the rows are the held atom's populations p,
+//!   FINAL §2.6; a lost trajectory reads nothing of them, it is not a zero; fewer than two held: no reading, the look's
+//!   A unread): the reading = the mean at m = 4; its own error = `CONFIDENCE` × its standard error
 //!   + |mean at m = 6 − mean at m = 4| (the series' next order); A = |reading| + its own error.
 //! - **Group by group** (`GROUP` trajectories) by the least total work (`Reading::more`): the first group after the
 //!   pilot's first level (its starts give the early signal, its A the pilot's prices); another only where the
@@ -61,7 +62,7 @@ pub(crate) struct Path {
     pub number: u64,
     /// (t, r, κ): the start at t = 0, then each output it is held at, ascending.
     pub points: Vec<(f64, Vec3, Vec3)>,
-    /// Where it was lost: it counts zero at the outputs from then on.
+    /// Where it was lost: no reading from then on.
     pub lost: Option<f64>,
 }
 
@@ -70,7 +71,6 @@ pub(crate) struct Path {
 struct Readings {
     at: Vec<(f64, [[f64; STATES]; 2])>,
     frozen: [[f64; STATES]; 2],
-    lost: Option<f64>,
 }
 
 /// One point's parts (module documentation).
@@ -274,7 +274,7 @@ fn carried(path: &Path, points: Vec<Point>, frozen: [[f64; STATES]; 2]) -> (Read
         }
         at.push((path.points[i].0, reading));
     }
-    (Readings { at, frozen, lost: path.lost }, work)
+    (Readings { at, frozen }, work)
 }
 
 /// One group's paths read, their points made in parallel (module documentation). Per path its readings or the reason
@@ -316,9 +316,10 @@ fn read_group(g_model: &Model, f_model: &Model, hbar_over_mass: f64, paths: &[Pa
     (out, work)
 }
 
-/// Per output after t = 0 and state: (the reading, its standard error, the next order's change, the trajectories
-/// counted), from the trajectories read; the standard errors carried to `more` trajectories more as N^{−1/2}. None
-/// at an output fewer than two trajectories count at.
+/// Per output after t = 0 and state: (the reading, its standard error, the next order's change), the means over the
+/// trajectories held there -- the rows are the held atom's populations (FINAL §2.6), so a lost trajectory is no
+/// reading of them, not a zero --; the standard errors carried to `more` trajectories more as N^{−1/2}. None at an
+/// output fewer than two read trajectories are held at (no reading: the look's A is unread, never zero).
 type Summary = Vec<(f64, Option<Vec<(f64, f64, f64)>>)>;
 
 fn summarize(read: &[Readings], times: &[f64], more: usize) -> Summary {
@@ -326,23 +327,16 @@ fn summarize(read: &[Readings], times: &[f64], more: usize) -> Summary {
         .iter()
         .filter(|&&t| t > 0.0)
         .map(|&t| {
-            let counted: Vec<Option<&[[f64; STATES]; 2]>> = read
-                .iter()
-                .filter_map(|r| match r.at.binary_search_by(|x| x.0.total_cmp(&t)) {
-                    Ok(i) => Some(Some(&r.at[i].1)),
-                    Err(_) => r.lost.filter(|&lost| lost <= t).map(|_| None),
-                })
-                .collect();
-            let n = counted.len();
+            let held: Vec<&[[f64; STATES]; 2]> = read.iter().filter_map(|r| r.at.binary_search_by(|x| x.0.total_cmp(&t)).ok().map(|i| &r.at[i].1)).collect();
+            let n = held.len();
             if n < 2 {
                 return (t, None);
             }
-            let value = |c: &Option<&[[f64; STATES]; 2]>, k: usize, s: usize| c.map_or(0.0, |x| x[k][s]);
             let rows = (0..STATES)
                 .map(|s| {
-                    let mean4 = counted.iter().map(|c| value(c, 0, s)).sum::<f64>() / n as f64;
-                    let mean6 = counted.iter().map(|c| value(c, 1, s)).sum::<f64>() / n as f64;
-                    let var = counted.iter().map(|c| (value(c, 0, s) - mean4).powi(2)).sum::<f64>() / (n - 1) as f64;
+                    let mean4 = held.iter().map(|c| c[0][s]).sum::<f64>() / n as f64;
+                    let mean6 = held.iter().map(|c| c[1][s]).sum::<f64>() / n as f64;
+                    let var = held.iter().map(|c| (c[0][s] - mean4).powi(2)).sum::<f64>() / (n - 1) as f64;
                     let se = (var / (n + more) as f64).sqrt();
                     (mean4, se, (mean6 - mean4).abs())
                 })

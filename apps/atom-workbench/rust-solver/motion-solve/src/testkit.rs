@@ -21,7 +21,9 @@ pub(crate) fn reading(t: f64, rows: Vec<f64>, kappa: [f64; 3]) -> Reading {
 
 /// The tally of runs read at `times` (no t = 0, no distributions).
 pub(crate) fn tally(runs: Vec<(Trajectory, Outcome)>, times: &[f64]) -> crate::tally::Tally {
-    let mut t = crate::tally::Tally::new(times.to_vec(), Vec::new(), Vec::new());
+    // The rows as many as the runs' readings carry (the request's diagonal's length; zero at t = 0, unread here).
+    let rows = runs.iter().find_map(|r| r.1.readings.first()).map_or(0, |r| r.rows.len());
+    let mut t = crate::tally::Tally::new(times.to_vec(), Vec::new(), vec![0.0; rows]);
     t.add(runs);
     t
 }

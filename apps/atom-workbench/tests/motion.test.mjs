@@ -27,7 +27,7 @@ import {prepareNativeSolve} from '../scripts/native-protocol.mjs';
 import {populationChart,populationColor} from '../dist/js/atom-workbench/src/population-chart.js';
 import {LOSS_CURVE,recommendedCurves,withPopulationGroups} from '../dist/js/atom-workbench/src/population-selection.js';
 import {TEMPERATURE_WINDOW,TOTAL_INK,TOTAL_WIDTH,lineReading,motionSeries,seriesChart,velocitySeries} from '../dist/js/atom-workbench/src/motion-chart.js';
-import {MOTION_DIAGNOSTICS,motionBlock,motionResult,v4Result} from './native-result.mjs';
+import {MOTION_DIAGNOSTICS,motionBlock,motionResult,nativeResult,v4Result} from './native-result.mjs';
 import {spherical} from './directions.mjs';
 import {existsSync,readFileSync} from 'node:fs';
 import {chinese,english,filled,rustLiterals,rustModules} from './rust-sentences.mjs';
@@ -295,8 +295,10 @@ test('a motion result is read strictly: v4\'s own output -- the 3D block with it
   assert.equal(m.approximations.note,raw.diagnostics.approximations.note);
   assert.equal(Object.hasOwn(m.approximations,'flagged')||Object.hasOwn(m.approximations,'hints'),false);
   assert.match(approximationTotal(m.approximations),/^布居 3\.4%（目标 5%），温度 2\.9%（目标 17%），平均速度 [^，]+ m\/s（目标 [^）]+ m\/s），推力 [^，]+ m\/s²（目标 [^）]+ m\/s²）；未超出$/);
-  const unbooked=readSample('tilt0',d=>{d.diagnostics.approximations.totals.velocity={error:0,target:0};d.diagnostics.approximations.totals.push={error:0,target:0};}).motion;
-  assert.match(approximationTotal(unbooked.approximations),/，平均速度无账，推力无账；未超出$/);
+  // A kind with no total (null: no output of it has a number) is said to have none, never written as a zero.
+  const unbooked=readSample('tilt0',d=>{Object.assign(d.diagnostics.approximations.totals,{temperature:null,velocity:null,push:null});}).motion;
+  assert.deepEqual([unbooked.approximations.totals.temperature,unbooked.approximations.totals.velocity,unbooked.approximations.totals.push],[null,null,null]);
+  assert.match(approximationTotal(unbooked.approximations),/^布居 3\.4%（目标 5%），温度无账，平均速度无账，推力无账；未超出$/);
   assert.deepEqual([m.device,m.deviceNote],['cpu',MOTION_DIAGNOSTICS.deviceNote]);
   assert.deepEqual([result.populationAccuracy.status,result.populationAccuracy.requestedTolerance,result.mean.status],['estimated-converged',.05,'not-requested']);
   // S3: the 8-state model does not hold. Every sample after t = 0 beyond its target, the ledger's flag on it, and two
@@ -308,6 +310,12 @@ test('a motion result is read strictly: v4\'s own output -- the 3D block with it
   // An error bar the engine has none for is null, as read.
   const few=readSample('tilt0',d=>{d.motion.temperatureErrorUK.x[1]=null;d.motion.temperatureTotalErrorUK[1]=null;}).motion;
   assert.deepEqual([few.temperatureErrorUK[0][1],few.temperatureTotalErrorUK[1]],[null,null]);
+  // A held atoms' value with no estimate (fewer than two atoms held) is null, as read -- never zero, never the one before
+  // --; a sample with no atom held has no distribution.
+  const one=readSample('tilt0',d=>{for(const a of ['x','y','z']){d.motion.temperatureUK[a][2]=null;d.motion.meanVelocityMps[a][2]=null;d.motion.meanOccupation[a][2]=null;}d.motion.temperatureTotalUK[2]=null;
+    for(const k of ['momentum','position'])for(const a of ['x','y','z']){const x=d.motion[k][a];x.samples.pop();x.probabilities.pop();}}).motion;
+  assert.deepEqual([one.temperatureUK.map(v=>v[2]),one.meanVelocityMps.map(v=>v[2]),one.meanOccupation.map(v=>v[2]),one.temperatureTotalUK[2]],[[null,null,null],[null,null,null],[null,null,null],null]);
+  assert.ok(one.momentum[0].samples.at(-1)<10,`${one.momentum[0].samples}`);
   const plain=readSample('tilt0',d=>{delete d.diagnostics.deviceNote;}).motion;assert.equal(Object.hasOwn(plain,'deviceNote'),false);
   for(const [label,change] of [
     ['no block',d=>{delete d.motion;}],['an axis',d=>{d.motion.axis='x';}],['no total temperature',d=>{delete d.motion.temperatureTotalUK;}],
@@ -316,7 +324,8 @@ test('a motion result is read strictly: v4\'s own output -- the 3D block with it
     ['a loss that decreases',d=>{d.motion.lossProbability[2]=0;}],['an unknown key',d=>{d.motion.axes=['x','y','z'];}],
     ['no push',d=>{delete d.motion.pushMps2;}],['no velocity error',d=>{delete d.motion.meanVelocityErrorMps;}],['a push error below zero',d=>{d.motion.pushErrorMps2.z[1]=-1;}],
     ['a velocity target of zero',d=>{d.motion.meanVelocityTargetMps.x[0]=0;}],['a push target of zero',d=>{d.motion.pushTargetMps2.z[1]=0;}],['a push target short of a sample',d=>{d.motion.pushTargetMps2.y.pop();}],
-    ['a push that is no number',d=>{d.motion.pushMps2.x[2]='0';}],['a mean velocity that is none',d=>{d.motion.meanVelocityMps.y[1]=null;}],
+    ['a push that is no number',d=>{d.motion.pushMps2.x[2]='0';}],['a mean velocity that is no number',d=>{d.motion.meanVelocityMps.y[1]='0';}],
+    ['a negative temperature',d=>{d.motion.temperatureUK.x[1]=-1;}],['a total that is a number',d=>{d.diagnostics.approximations.totals.push=0;}],
     ['no push total',d=>{delete d.diagnostics.approximations.totals.push;}],['no velocity total',d=>{delete d.diagnostics.approximations.totals.velocity;}],
     ['no device',d=>{delete d.diagnostics.device;}],['another device',d=>{d.diagnostics.device='tpu';}],['an empty note',d=>{d.diagnostics.deviceNote=' ';}],
     ['no ledger',d=>{delete d.diagnostics.approximations;}],['a ledger key',d=>{d.diagnostics.approximations.total=1;}],['no totals',d=>{delete d.diagnostics.approximations.totals;}],['a negative total',d=>{d.diagnostics.approximations.totals.temperature.error=-1;}],['a negative estimate',d=>{d.diagnostics.approximations.items[0].estimate=-1;}],
@@ -327,6 +336,36 @@ test('a motion result is read strictly: v4\'s own output -- the 3D block with it
   // A block nobody asked for is refused (its accuracy made one at ε, so the block is what is refused).
   const unasked=v4Result('tilt0',states);Object.assign(unasked.populationAccuracy,{requestedTolerance:.01,sampleErrors:unasked.timesUs.map(()=>0),estimatedMaximumError:0});
   assert.throws(()=>normalizeDynamicsResult(unasked,scene),/运动结果/);
+});
+
+test('a motion sample with no estimate of p (fewer than two atoms held) is read as none: its row null, every state and the excited total null there, the curves broken, 初末各 3 态 by the last sample read; a non-motion null row is refused',()=>{
+  // The adapter's null row: no estimate of p, so none of its error either -- the sample listed unread.
+  const none=(...samples)=>d=>{const a=d.populationAccuracy;for(const k of samples){d.populations[k]=null;a.sampleErrors[k]=null;}
+    a.estimatedMaximumError=Math.max(0,...a.sampleErrors.filter(e=>e!==null));a.unread=a.sampleErrors.flatMap((e,k)=>e===null?[k]:[]);a.status='estimated-partial';a.reason??='test reason';};
+  const scene=pgc(),states=buildFullMasterModel(scene,scene.dynamics).states,raw=v4Result('tilt0',states),ids=states.map(s=>s.id);
+  const read=readSample('tilt0',none(5)),L=raw.motion.lossProbability;
+  assert.ok(ids.every(id=>read.populations[id][5]===null),'every state unread at 5');assert.equal(read.totalExcited[5],null);
+  // Elsewhere p·(1 − L), as before; the smallest population over the rows that have numbers.
+  for(const k of [0,4,6,10])ids.forEach((id,i)=>assert.equal(read.populations[id][k],raw.populations[k][i]*(1-L[k]),`${id} at ${k}`));
+  assert.ok(read.totalExcited.every((p,k)=>k===5||typeof p==='number'));
+  assert.equal(read.validation.minPopulation,Math.min(...raw.populations.filter((_,k)=>k!==5).flat()));
+  // The curve: a gap at 5, one line on each side (five samples each), no point at 5's time.
+  const initial=scene.dynamics.initialStateId,svg=populationChart(read,[initial],{[initial]:'初态'},{showTotalExcited:true});
+  const lines=id=>[...svg.matchAll(new RegExp(`data-series-id="${id}" points="([^"]+)"`,'g'))].map(m=>m[1].split(' ').length);
+  assert.deepEqual([lines(initial),lines('__excited__')],[[5,5],[5,5]]);
+  // 初末各 3 态 by the last sample with numbers: the atom unread at the last two samples ranks by sample 8, never by zeros.
+  const tail=readSample('tilt0',none(9,10)),whole=readSample();
+  const first9=v=>v.slice(0,9);
+  assert.deepEqual(recommendedCurves(tail,initial),recommendedCurves({...whole,timesUs:first9(whole.timesUs),totalExcited:first9(whole.totalExcited),populations:Object.fromEntries(Object.entries(whole.populations).map(([id,v])=>[id,first9(v)])),motion:{...whole.motion,lossProbability:first9(whole.motion.lossProbability)}},initial));
+  assert.ok(recommendedCurves(tail,initial).length>1);
+  // An F group is unread where its states are, never a sum of zeros.
+  assert.deepEqual(withPopulationGroups(tail,['F:ground:2']).populations['F:ground:2'].slice(8).map(p=>p===null),[false,true,true]);
+  // Refused: a null row at t = 0, one not listed unread, and any null row in a non-motion result.
+  assert.throws(()=>readSample('tilt0',none(0)),/布居/);
+  assert.throws(()=>readSample('tilt0',d=>{d.populations[5]=null;}),/布居精度元数据/);
+  const lattice=nativeResult({states,initialIndex:ids.indexOf(initial),timesUs:[0,1,2]});lattice.populations[1]=null;
+  Object.assign(lattice.populationAccuracy,{sampleErrors:[0,null,0],unread:[1],status:'estimated-partial',reason:'test reason'});
+  assert.throws(()=>normalizeDynamicsResult(lattice,scene),/布居矩阵/);
 });
 
 test('a motion trajectory is tested against its own target, 5 %: above it marked, unread said so, both from the structured fields alone',()=>{

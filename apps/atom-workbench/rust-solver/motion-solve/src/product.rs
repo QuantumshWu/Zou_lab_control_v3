@@ -245,9 +245,12 @@ pub(crate) fn ledger(
         if o.t == 0.0 {
             continue;
         }
-        let push = o.push.map(|p| p.map_or(0.0, |e| e.value.abs()));
-        let path = o.path.map(|p| p.unwrap_or(0.0));
-        let strict = Strict { uncounted: o.uncounted, dropped: dropped.distance(o.t), deviation: tally.held_deviation(o.t), rate, lifted: tally.held_lift(o.t), kinetic };
+        // No number where the outputs have none (fewer than two atoms held; no atom held): the bounds that read them
+        // are then no number either, never zero.
+        let push = o.push.map(|p| p.map_or(f64::NAN, |e| e.value.abs()));
+        let path = o.path.map(|p| p.unwrap_or(f64::NAN));
+        let held = (1.0 - o.loss.value) * (1.0 - o.uncounted);
+        let strict = Strict { uncounted: o.uncounted, held, dropped: dropped.distance(o.t), deviation: tally.held_deviation(o.t), rate, lifted: tally.held_lift(o.t), kinetic };
         for (q, e, target) in quantities(o, schedule.halves[k], &scales) {
             let slope = slope(outputs, k, q);
             let step = step_of(accounting.settled, k, q);
@@ -327,10 +330,10 @@ pub(crate) fn ledger(
     if let Some(s) = accounting.settled.filter(|s| s.short) {
         flag(format!("{STEP_SHORT}：先导到步长梯底或条数上限仍读不出在目标内的步长误差，取了步长误差最小的一级（τ = {} µs）", s.tau));
     }
-    // Every atom lost from some output on (contract §2.2): the held atom's rows, T and distributions there carry the
-    // last held values (`result.rs`), said once, from the first such output.
+    // Every atom lost from some output on: said once, from the first such output. The held atoms' quantities -- the
+    // rows among them -- have no estimate there (their looks unread, `Ledger::flag`).
     if let Some(o) = outputs.iter().find(|o| o.t > 0.0 && o.loss.value >= 1.0) {
-        flag(format!("t = {} µs 起已无原子留在光阱中（丢失概率 1）：此后的布居、温度与分布沿用此前的值，仅供参考", o.t));
+        flag(format!("t = {} µs 起已无原子留在光阱中（丢失概率 1）：此后布居、温度、平均速度、推力与分布没有原子可读，只有丢失", o.t));
     }
     (ledger, needs, stop, tight, booked)
 }
@@ -341,7 +344,9 @@ pub(crate) const STEP_SHORT: &str = "步长误差未达到目标";
 /// The ledger's items (the contract's `items`, shown as a table: 近似 | 估计误差 | 处理): each part of the accounts at
 /// its largest share of its target over the looks.
 pub(crate) fn items(looks: &[Look]) -> Vec<Item> {
-    let most = |part: &dyn Fn(&Account) -> f64| looks.iter().map(|l| part(&l.account) / l.account.target).fold(0.0_f64, larger);
+    // Over the parts read: a part no number (unread) is in the hints, not in a largest share (a NaN here made the item
+    // no number, and the app refused the whole result).
+    let most = |part: &dyn Fn(&Account) -> f64| looks.iter().map(|l| part(&l.account) / l.account.target).filter(|x| x.is_finite()).fold(0.0_f64, larger);
     vec![
         Item { label: "模型误差（布居实测，含严格界）".into(), estimate: most(&|a| a.model), action: "布居：沿轨迹读 8 态对多一阶的差，与严格界相加记账；温度、丢失、速度、推力：只记严格界".into() },
         Item { label: "时间步长误差".into(), estimate: most(&|a| a.step), action: "先导以 τ 与 2τ 成对运行，两级差分读出，取远端".into() },
@@ -353,21 +358,28 @@ pub(crate) fn items(looks: &[Look]) -> Vec<Item> {
 /// the difference of its neighbours' estimates over their span, one-sided at the last output. Not the larger of the
 /// two one-sided differences: each takes the whole noise of two estimates over one interval, and the larger of two
 /// such reads the noise, not the slope -- PGC3D's rows at 176 trajectories booked X̄_pop·|dO/dt| up to 0.036 of a
-/// 0.05 target on it, and the product doubled to 352 where the old engine stopped at 176 (AUDIT2_FINAL).
+/// 0.05 target on it, and the product doubled to 352 where the old engine stopped at 176 (AUDIT2_FINAL). Read of the
+/// rows and the loss alone (the bounds that take it, `Strict::parts`); no number for another quantity or where the
+/// outputs give no two times to read it on.
 fn slope(outputs: &[Outputs], k: usize, q: Quantity) -> f64 {
     let value = |o: &Outputs| match q {
-        Quantity::Row(s) => o.rows.get(s).map(|e| e.value),
+        Quantity::Row(s) => o.rows.get(s).copied().flatten().map(|e| e.value),
         Quantity::Loss => Some(o.loss.value),
         _ => None,
     };
     let (a, b) = (k.saturating_sub(1), (k + 1).min(outputs.len().saturating_sub(1)));
-    match (outputs.get(a), outputs.get(b)) {
-        (Some(x), Some(y)) if y.t > x.t => match (value(x), value(y)) {
-            (Some(u), Some(v)) => ((v - u) / (y.t - x.t)).abs(),
-            _ => 0.0,
-        },
-        _ => 0.0,
-    }
+    // The neighbours' span; where a neighbour has no row (fewer than two atoms held there), the one-sided difference to
+    // the other.
+    [(a, b), (a, k), (k, b)]
+        .into_iter()
+        .find_map(|(i, j)| match (outputs.get(i), outputs.get(j)) {
+            (Some(x), Some(y)) if y.t > x.t => match (value(x), value(y)) {
+                (Some(u), Some(v)) => Some(((v - u) / (y.t - x.t)).abs()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap_or(f64::NAN)
 }
 
 /// A checkpoint in a stage that runs trajectories (spec §6, `checkpoint.rs`): where one falls due, the result of the

@@ -142,8 +142,9 @@ export function normalizeDynamicsResult(data:any,scene:Scene,initial:string|Init
   const states=data.states as Level[],timesUs=data.timesUs as number[],rows=data.populations,d=data.diagnostics;
   if(!Array.isArray(states)||states.length!==32||new Set(states.map(s=>s?.id)).size!==32||states.some(s=>typeof s?.id!=='string'||!['ground','D1','D2'].includes(s.manifold)||!Number.isFinite(s.energyMHz)||!Number.isInteger(s.F)||!Number.isInteger(s.m)||s.m < -s.F||s.m>s.F||!(s.manifold==='D2'?[0,1,2,3]:[1,2]).includes(s.F)||s.id!==`${s.manifold}-${s.F}-${s.m}`))invalid('32 态元数据');
   if(!Array.isArray(timesUs)||timesUs[0]!==0||timesUs.some((t,i)=>!Number.isFinite(t)||(i>0&&t<=timesUs[i-1]!)))invalid('时间采样');
-  // Every row is a projected probability vector: no negative or >1 entries.
-  if(!Array.isArray(rows)||rows.length!==timesUs.length||!rows.every(row=>probabilities(row,0)))invalid('布居矩阵');
+  // Every row is a projected probability vector: no negative or >1 entries. A motion result's row is null where the
+  // held atom's populations have no estimate (fewer than two atoms held; never at t = 0, and listed unread below).
+  if(!Array.isArray(rows)||rows.length!==timesUs.length||!rows.every((row,k)=>probabilities(row,0)||(motion!==undefined&&k>0&&row===null)))invalid('布居矩阵');
   if(!d||typeof d!=='object'||!bounded(d.traceError,5e-6)||!bounded(d.initialStateError,1e-10)||!bounded(d.elapsedMs))invalid('布居数值验证信息');
   // The first row is the requested initial state's diagonal in the returned basis: a mixture
   // as much as a single state. The model's own populations, when sent, must be the same.
@@ -162,6 +163,8 @@ export function normalizeDynamicsResult(data:any,scene:Scene,initial:string|Init
   // A motion result (semiclassical) states its own target; every other the population tolerance.
   const tolerance=motion?SEMICLASSICAL_POPULATION_TARGET:POPULATION_TOLERANCE;
   if(timesUs.length>1||data.populationAccuracy!==undefined)try{populationAccuracy=readPopulationAccuracy(data.populationAccuracy,timesUs.length,tolerance);}catch{invalid('布居精度元数据');}
+  // A row with no estimate has no error either: its sample is unread.
+  if(rows.some((row:unknown,k:number)=>row===null&&!populationAccuracy?.unread?.includes(k)))invalid('布居精度元数据');
   if(data.progress!==undefined&&data.progress!==true)invalid('进度标记');
   // A checkpoint may carry its run's estimate of the wall time left (ms, finite, ≥ 0); a final
   // result never does.
@@ -211,12 +214,12 @@ export function normalizeDynamicsResult(data:any,scene:Scene,initial:string|Init
   if(!Array.isArray(assumptions)||assumptions.some((text:unknown)=>typeof text!=='string'))invalid('模型假设');
   // A motion result's rows are the held atom's internal populations: each becomes the probability
   // that the atom is in that state and still held, p·(1 − L), so the 32 states and the loss L (丢失)
-  // add up to one.
+  // add up to one. A row with no estimate stays null in every state and in the excited total.
   const held=motionResult?.lossProbability.map(L=>1-L);
-  const populations=Object.fromEntries(states.map((state,i)=>[state.id,rows.map((row:number[],k:number)=>row[i]!*(held?held[k]!:1))]));
-  const active=drivingLasers(scene);
-  return {states,timesUs,populations,totalExcited:timesUs.map((_,i)=>states.filter(s=>s.manifold!=='ground').reduce((sum,s)=>sum+populations[s.id]![i]!,0)),
+  const populations:Record<string,(number|null)[]>=Object.fromEntries(states.map((state,i)=>[state.id,rows.map((row:number[]|null,k:number)=>row===null?null:row[i]!*(held?held[k]!:1))]));
+  const excited=states.filter(s=>s.manifold!=='ground'),active=drivingLasers(scene);
+  return {states,timesUs,populations,totalExcited:timesUs.map((_,i)=>rows[i]===null?null:excited.reduce((sum,s)=>sum+populations[s.id]![i]!,0)),
     activeLaserIds:active.map(l=>l.id),mean,...(horizonMeans?{horizonMeans}:{}),
-    metrics:{totalMs:d.elapsedMs,...(remaining!==undefined?{estimatedRemainingMs:remaining as number}:{})},validation:{maxTraceError:d.traceError,minPopulation:Math.min(...rows.flat())},
+    metrics:{totalMs:d.elapsedMs,...(remaining!==undefined?{estimatedRemainingMs:remaining as number}:{})},validation:{maxTraceError:d.traceError,minPopulation:Math.min(...rows.filter((row:unknown)=>row!==null).flat())},
     ...(populationAccuracy?{populationAccuracy,method:d.method}:{}),...(motionResult?{motion:motionResult}:{}),assumptions};
 }

@@ -382,8 +382,8 @@ mod tests {
         assert!(ledger["totals"]["population"]["target"].is_number() && ledger["items"].is_array());
     }
     /// Every atom lost (R9_PUSH: radiation pressure far beyond the trap's force pushes the atoms out within the scene's own 200 us): the loss
-    /// one from the output every atom has left by and never decreasing, the rows there the last held ones, outside the
-    /// validated regime, and the hint from when.
+    /// one from the output every atom has left by and never decreasing, the rows, T and the mean velocity null there --
+    /// no estimate, never zero or the value before --, outside the validated regime, and the hint from when.
     #[test]
     fn a_motion_whose_every_atom_is_lost_reports_the_loss() {
         let mut line = scene("R9_PUSH", 200., 41);
@@ -395,10 +395,16 @@ mod tests {
         assert_eq!(loss[0], 0.);
         assert!(loss.windows(2).all(|w| w[1] >= w[0]), "{loss:?}");
         let gone = loss.iter().position(|&l| l == 1.).unwrap_or_else(|| panic!("every atom leaves within the run: {loss:?}"));
-        let rows: Vec<Vec<f64>> = result["populations"].as_array().unwrap().iter().map(|row| row.as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect()).collect();
-        assert!(rows[gone..].iter().all(|row| row == &rows[gone - 1]), "the rows after the loss carry the last held one's");
+        let rows = result["populations"].as_array().unwrap();
+        assert!(rows[gone..].iter().all(Value::is_null), "no atom held: the rows have no estimate, null");
+        assert!(rows[0].is_array());
         let classical = result["motion"]["classical"].as_array().unwrap();
         assert!(classical[gone..].iter().all(|c| c == false), "{classical:?}");
+        let motion = &result["motion"];
+        assert!(motion["temperatureTotalUK"].as_array().unwrap()[gone..].iter().all(Value::is_null), "{}", motion["temperatureTotalUK"]);
+        for key in ["temperatureUK", "meanVelocityMps", "meanOccupation"] {
+            assert!(["x", "y", "z"].iter().all(|a| motion[key][a].as_array().unwrap()[gone..].iter().all(Value::is_null)), "{key}: {}", motion[key]);
+        }
         // No atom held is no output beyond its target: a hint, apart from the flag (the ledger's `hints`).
         let hints = &result["diagnostics"]["approximations"]["hints"];
         assert!(hints.as_array().is_some_and(|h| h.iter().any(|x| x.as_str().is_some_and(|s| s.contains("无原子留在光阱中")))), "{hints}");

@@ -79,10 +79,11 @@ export interface MeanResult {
   horizonUs?:number;
 }
 /** A motion result's distributions along one axis: on one grid (strictly increasing), at some of
- * the sample times -- `samples`, increasing indices into timesUs, the last sample among them --
- * each the probability at every grid point, summing to one. */
+ * the sample times -- `samples`, increasing indices into timesUs; a sample with no atom held has no
+ * distribution and is not among them -- each the probability at every grid point, summing to one. */
 export interface Distributions {grid:number[];samples:number[];probabilities:number[][]}
-/** A target's a-priori total in a motion solve's ledger, at the output where it takes most of the target, and the target there. */
+/** A target's a-priori total in a motion solve's ledger, at the output where it takes most of the target, and the target
+ * there; null where no output of its kind has a number (none looked at, or no estimate anywhere: never a stand-in). */
 export interface LedgerTotal {error:number;target:number}
 /** A motion solve's approximation ledger (`diagnostics.approximations`, motion_adapter.rs `approximations`): the
  * totals of the populations, of T, of the mean velocity and of the push, and each part of the account in the engine's
@@ -90,7 +91,7 @@ export interface LedgerTotal {error:number;target:number}
  * and what the engine did about it; `flagged`, when present, says where an output's total error is above a target;
  * `hints`, when present, what the result cannot judge or holds otherwise (an unread error, the 8-state model not
  * holding, a step short of its target, ...): no error above a target, shown apart from `flagged`. */
-export interface ApproximationLedger {totals:{population:LedgerTotal;temperature:LedgerTotal;velocity:LedgerTotal;push:LedgerTotal};items:{label:string;estimate:number;action:string}[];flagged?:string;hints?:string[];note?:string}
+export interface ApproximationLedger {totals:{population:LedgerTotal|null;temperature:LedgerTotal|null;velocity:LedgerTotal|null;push:LedgerTotal|null};items:{label:string;estimate:number;action:string}[];flagged?:string;hints?:string[];note?:string}
 /** The motion of a motion result (ui-design.md §6.20): a single atom in the tweezer moving in 3D,
  * solved semiclassically, its series per lab axis x, y, z (motion.ts MOTION_AXES). At every sample
  * per axis the temperature T = m·Var(v)/k_B (μK) with its statistical interval (t·SE) and n̄ relative to that
@@ -100,7 +101,9 @@ export interface ApproximationLedger {totals:{population:LedgerTotal;temperature
  * statistics together: the one number the engine stops on), both the engine's; per axis the held atoms' mean velocity
  * ⟨v⟩ (m/s) and their push -- the mean acceleration d⟨v⟩/dt over T's window (m/s²) -- each with its total error and
  * its target (the engine's, per sample: what its total error is held to); an error null where the engine has none
- * (no look at t = 0, too few atoms held, or unread -- never zero), and no push or push target at t = 0 (no window); the
+ * (no look at t = 0, too few atoms held, or unread -- never zero), and no push or push target at t = 0 (no window); T,
+ * the total T, the mean velocity and the push null with their errors where fewer than two atoms are held, n̄ where
+ * none is (no estimate: never zero, never the sample before; the ledger's hints name those samples); the
  * probability that the atom has left the trap by then -- its energy above the value far away, unbound, wherever it
  * is (model-notes.ts); whether the sample lies in the method's validated regime
  * (`classical`: k_B T ≥ SEMICLASSICAL_REGIME ħω on every axis; outside it the result is a reference
@@ -109,10 +112,10 @@ export interface ApproximationLedger {totals:{population:LedgerTotal;temperature
  * trajectories and time step; the device it ran on, why that is not the one asked for (a
  * fallback's `deviceNote`), and its approximation ledger. */
 export interface MotionResult {
-  temperatureUK:number[][];temperatureErrorUK:(number|null)[][];temperatureTotalUK:number[];temperatureTotalErrorUK:(number|null)[];
-  meanVelocityMps:number[][];meanVelocityErrorMps:(number|null)[][];meanVelocityTargetMps:(number|null)[][];
+  temperatureUK:(number|null)[][];temperatureErrorUK:(number|null)[][];temperatureTotalUK:(number|null)[];temperatureTotalErrorUK:(number|null)[];
+  meanVelocityMps:(number|null)[][];meanVelocityErrorMps:(number|null)[][];meanVelocityTargetMps:(number|null)[][];
   pushMps2:(number|null)[][];pushErrorMps2:(number|null)[][];pushTargetMps2:(number|null)[][];
-  meanOccupation:number[][];trapFrequencyKHz:number[];lossProbability:number[];classical:boolean[];
+  meanOccupation:(number|null)[][];trapFrequencyKHz:number[];lossProbability:number[];classical:boolean[];
   momentum:Distributions[];position:Distributions[];trajectories:number;timeStepUs:number;
   device:MotionDevice;deviceNote?:string;approximations:ApproximationLedger;
 }
@@ -126,17 +129,18 @@ export function readMotionResult(value:unknown,diagnostics:Record<string,unknown
   const series=(v:unknown,length:number,admits:(x:number)=>boolean):number[]=>{if(!Array.isArray(v)||v.length!==length||!v.every(x=>typeof x==='number'&&Number.isFinite(x)&&admits(x)))invalid();return [...(v as number[])];};
   // An error bar: null where the engine has none (t = 0, too few atoms held, or unread: motion_adapter.rs).
   const errors=(v:unknown):(number|null)[]=>{if(!Array.isArray(v)||v.length!==samples||!v.every(x=>x===null||(typeof x==='number'&&Number.isFinite(x)&&x>=0)))invalid();return [...(v as (number|null)[])];};
-  // A reading or a target the engine may not have (null): the push and its target at t = 0; a target is positive.
+  // A reading or a target the engine may not have (null): the push and its target at t = 0; a held atoms' value where
+  // too few atoms are held; a target is positive.
   const readings=(v:unknown,admits:(x:number)=>boolean):(number|null)[]=>{if(!Array.isArray(v)||v.length!==samples||!v.every(x=>x===null||(typeof x==='number'&&Number.isFinite(x)&&admits(x))))invalid();return [...(v as (number|null)[])];};
   const text=(v:unknown,empty=false):string=>typeof v==='string'&&(empty||v.trim()!=='')?v:invalid();
   const size=(v:unknown):number=>typeof v==='number'&&Number.isFinite(v)&&v>=0?v:invalid();
-  // Distributions: on a strictly increasing grid, at increasing samples ending with the last, each a
+  // Distributions: on a strictly increasing grid, at increasing samples (those with an atom held), each a
   // probability vector, its sum one as the population rows' are.
   const distributions=(v:unknown,gridKey:string):Distributions=>{
     const p=object(v,[gridKey,'samples','probabilities']),values=p[gridKey];
     const grid=Array.isArray(values)?series(values,values.length,()=>true):invalid();
     const at=Array.isArray(p.samples)?series(p.samples,p.samples.length,i=>Number.isInteger(i)&&i>=0&&i<samples):invalid();
-    if(grid.length<2||grid.some((x,i)=>i>0&&x<=grid[i-1]!)||!at.length||at.some((i,k)=>k>0&&i<=at[k-1]!)||at.at(-1)!==samples-1)invalid();
+    if(grid.length<2||grid.some((x,i)=>i>0&&x<=grid[i-1]!)||!at.length||at.some((i,k)=>k>0&&i<=at[k-1]!))invalid();
     const rows=Array.isArray(p.probabilities)&&p.probabilities.length===at.length?p.probabilities.map(row=>series(row,grid.length,x=>x>=0&&x<=1)):invalid();
     if(rows.some(row=>Math.abs(row.reduce((a,b)=>a+b,0)-1)>5e-6))invalid();
     return {grid,samples:at,probabilities:rows};
@@ -153,16 +157,16 @@ export function readMotionResult(value:unknown,diagnostics:Record<string,unknown
   const note=diagnostics.deviceNote===undefined?undefined:text(diagnostics.deviceNote);
   const ledger=object(diagnostics.approximations,['totals','items'],['flagged','hints','note']);
   const totals=object(ledger.totals,['population','temperature','velocity','push']);
-  const total=(v:unknown):LedgerTotal=>{const t=object(v,['error','target']);return {error:size(t.error),target:size(t.target)};};
+  const total=(v:unknown):LedgerTotal|null=>{if(v===null)return null;const t=object(v,['error','target']);return {error:size(t.error),target:size(t.target)};};
   const items=Array.isArray(ledger.items)?ledger.items.map(item=>{const i=object(item,['label','estimate','action']);return {label:text(i.label),estimate:size(i.estimate),action:text(i.action,true)};}):invalid();
   // Hints: a list of sentences, absent when there is none.
   const hints=ledger.hints===undefined?undefined:Array.isArray(ledger.hints)&&ledger.hints.length?ledger.hints.map(h=>text(h)):invalid();
-  return {temperatureUK:perAxis(m.temperatureUK,v=>series(v,samples,x=>x>=0)),temperatureErrorUK:perAxis(m.temperatureErrorUK,errors),
-    temperatureTotalUK:series(m.temperatureTotalUK,samples,x=>x>=0),temperatureTotalErrorUK:errors(m.temperatureTotalErrorUK),
-    meanVelocityMps:perAxis(m.meanVelocityMps,v=>series(v,samples,()=>true)),meanVelocityErrorMps:perAxis(m.meanVelocityErrorMps,errors),
+  return {temperatureUK:perAxis(m.temperatureUK,v=>readings(v,x=>x>=0)),temperatureErrorUK:perAxis(m.temperatureErrorUK,errors),
+    temperatureTotalUK:readings(m.temperatureTotalUK,x=>x>=0),temperatureTotalErrorUK:errors(m.temperatureTotalErrorUK),
+    meanVelocityMps:perAxis(m.meanVelocityMps,v=>readings(v,()=>true)),meanVelocityErrorMps:perAxis(m.meanVelocityErrorMps,errors),
     meanVelocityTargetMps:perAxis(m.meanVelocityTargetMps,v=>readings(v,x=>x>0)),
     pushMps2:perAxis(m.pushMps2,v=>readings(v,()=>true)),pushErrorMps2:perAxis(m.pushErrorMps2,errors),pushTargetMps2:perAxis(m.pushTargetMps2,v=>readings(v,x=>x>0)),
-    meanOccupation:perAxis(m.meanOccupation,v=>series(v,samples,()=>true)),trapFrequencyKHz:perAxis(m.trapFrequencyKHz,v=>typeof v==='number'&&Number.isFinite(v)&&v>0?v:invalid()),
+    meanOccupation:perAxis(m.meanOccupation,v=>readings(v,()=>true)),trapFrequencyKHz:perAxis(m.trapFrequencyKHz,v=>typeof v==='number'&&Number.isFinite(v)&&v>0?v:invalid()),
     lossProbability:loss,classical:[...(m.classical as boolean[])],
     momentum:perAxis(m.momentum,v=>distributions(v,'velocitiesMps')),position:perAxis(m.position,v=>distributions(v,'positionsUm')),
     trajectories:m.trajectories as number,timeStepUs:m.timeStepUs as number,device,...(note===undefined?{}:{deviceNote:note}),
@@ -199,11 +203,13 @@ export function readStage(value:unknown):SolveStage {
   return {step,stepUs:tau as number,batch:{number,trajectories,want,...(worst===undefined?{}:{worst:worst as number})}};
 }
 export interface DynamicsResult {
-  states:Level[];timesUs:number[];populations:Record<string,number[]>;totalExcited:number[];
+  states:Level[];timesUs:number[];populations:Record<string,(number|null)[]>;totalExcited:(number|null)[];
   activeLaserIds:string[];mean:MeanResult;
   /** A motion solve's motion; a motion result has no long-time mean. Its populations are the
    * probabilities that the atom is in each state and still held, p·(1 − L): with the loss L
-   * (`motion.lossProbability`, 丢失) they add up to one. */
+   * (`motion.lossProbability`, 丢失) they add up to one. Where fewer than two atoms are held the
+   * engine has no estimate of p: every state and totalExcited are null at that sample (unread,
+   * never zero, never the sample before); a non-motion result has a number everywhere. */
   motion?:MotionResult;
   /** The mean at every standard time T (MEAN_HORIZONS_US order), all from the one mean run;
    * the requested T's is `mean` itself. Absent when no mean was requested. */

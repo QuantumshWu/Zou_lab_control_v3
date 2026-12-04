@@ -48,7 +48,7 @@ fn quantities_list_rows_loss_and_motion_with_their_targets() {
     let o = Outputs {
         t: 1.0,
         loss: e(0.1),
-        rows: vec![e(0.5), e(0.4)],
+        rows: vec![Some(e(0.5)), Some(e(0.4))],
         temperature: [Some(e(10.0)), Some(e(10.0)), Some(e(10.0))],
         temperature_total: Some(e(10.0)),
         velocity: [Some(e(0.2)), None, None],
@@ -59,7 +59,9 @@ fn quantities_list_rows_loss_and_motion_with_their_targets() {
     };
     let scales = Scales { t_sc: 0.0, v_sc: 0.05 };
     let q = quantities(&o, [1.0, 2.0, 3.0], &scales);
-    assert_eq!(q.len(), 2 + 1 + 1 + 1 + 1);
+    // Every quantity, those without an estimate too (two velocities and two pushes here): unread, no target.
+    assert_eq!(q.len(), 2 + 1 + 1 + 3 + 3);
+    assert_eq!(q.iter().filter(|x| x.2.is_nan() && x.1.value.is_nan()).count(), 4);
     assert!(q.iter().filter(|x| matches!(x.0, Quantity::Row(_) | Quantity::Loss)).all(|x| x.2 == POPULATION_TARGET));
     let push = q.iter().find(|x| x.0 == Quantity::Push(1)).unwrap();
     assert_eq!(push.2, (TEMPERATURE_TARGET * 3.0_f64).max(0.05 / 2.0) / 0.9);
@@ -75,9 +77,16 @@ fn quantities_list_rows_loss_and_motion_with_their_targets() {
 
 #[test]
 fn strict_bounds_on_probabilities() {
-    let s = Strict { uncounted: 0.01, dropped: 0.002, deviation: (0.5, 0.0), rate: (0.0, 0.3), lifted: 0.0, kinetic: 1.0 };
+    let s = Strict { uncounted: 0.01, held: 0.49, dropped: 0.002, deviation: (0.5, 0.0), rate: (0.0, 0.3), lifted: 0.0, kinetic: 1.0 };
     assert!((s.bound(Quantity::Temperature, 10.0, 0.0, [0.0; 3], [0.0; 3]) - (Estimate::moved(0.01 + 0.002 / 0.998, 1.0, 0.0) + 3.0)).abs() < 1e-12);
     assert!((s.bound(Quantity::Loss, 0.1, 0.004, [0.0; 3], [0.0; 3]) - 0.014).abs() < 1e-15);
+    // The held atom's p: the uncounted share over the held and the uncounted (u/(h + u) = 0.02), not u.
+    assert!((s.bound(Quantity::Row(0), 0.3, 0.004, [0.0; 3], [0.0; 3]) - (0.02 + 0.002 + 0.002)).abs() < 1e-15);
+    // A row without a row (none held) has its rows none, the loss its target.
+    let mut none = Outputs { t: 1.0, loss: Estimate { value: 1.0, se: Some(0.0), groups: 3 }, rows: vec![None; 2], temperature: [None; 3], temperature_total: None, velocity: [None; 3], push: [None; 3], occupation: [None; 3], path: [None; 3], uncounted: 0.0 };
+    assert!(quantities(&none, [1.0; 3], &Scales { t_sc: 1.0, v_sc: 1.0 }).iter().filter(|x| matches!(x.0, Quantity::Row(_))).all(|x| x.2.is_nan()));
+    none.loss.value = 0.9;
+    assert_eq!(target(&none, Quantity::Row(1), [1.0; 3], &Scales { t_sc: 1.0, v_sc: 1.0 }), None);
 }
 
 #[test]

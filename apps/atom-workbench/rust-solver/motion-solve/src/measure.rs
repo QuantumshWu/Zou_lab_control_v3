@@ -92,12 +92,17 @@ fn digest(s: &Solution) -> String {
         }
     };
     let mut f = |x: f64| eat(x.to_bits());
-    s.populations.iter().flatten().for_each(|&x| f(x));
+    for row in &s.populations {
+        match row {
+            Some(r) => r.iter().for_each(|&x| f(x)),
+            None => f(f64::NAN),
+        }
+    }
     s.estimated_errors.iter().for_each(|x| f(x.unwrap_or(f64::NAN)));
     s.loss_probability.iter().for_each(|&x| f(x));
-    s.temperature_uk.iter().flatten().for_each(|&x| f(x));
-    s.temperature_total_uk.iter().for_each(|&x| f(x));
-    s.mean_velocity_mps.iter().flatten().for_each(|&x| f(x));
+    s.temperature_uk.iter().flatten().for_each(|x| f(x.unwrap_or(f64::NAN)));
+    s.temperature_total_uk.iter().for_each(|x| f(x.unwrap_or(f64::NAN)));
+    s.mean_velocity_mps.iter().flatten().for_each(|x| f(x.unwrap_or(f64::NAN)));
     s.push.iter().flatten().for_each(|x| f(x.unwrap_or(f64::NAN)));
     s.temperature_errors_uk.iter().flatten().for_each(|x| f(x.unwrap_or(f64::NAN)));
     f(s.time_step_us);
@@ -132,7 +137,12 @@ fn by_kind(s: &Solution, summary: &mut Summary) {
     };
     for name in ["rows", "loss", "temperature", "velocity", "push"] {
         let of = |i: &usize| kind(ledger.looks()[*i].quantity) == name;
-        let whole = (0..ledger.looks().len()).filter(of).map(|i| (i, ledger.looks()[i].account.total() / ledger.looks()[i].account.target)).max_by(|a, b| a.1.total_cmp(&b.1));
+        // A look with no number (unread, or no estimate) is the hints' (below), not the farthest.
+        let whole = (0..ledger.looks().len())
+            .filter(of)
+            .map(|i| (i, ledger.looks()[i].account.total() / ledger.looks()[i].account.target))
+            .filter(|(_, w)| w.is_finite())
+            .max_by(|a, b| a.1.total_cmp(&b.1));
         if let Some((i, w)) = whole {
             let l = &ledger.looks()[i];
             let a = l.account;
@@ -165,16 +175,16 @@ fn dump(s: &Solution, times: &[f64], file: &str) {
             out.push(',');
         }
         out += &format!(
-            "{{\"t\":{:e},\"p\":[{}],\"loss\":{:e},\"error\":{},\"T\":[{}],\"T_err\":[{}],\"T_total\":{:e},\"T_total_err\":{},\"v\":[{}],\"v_err\":[{}],\"push\":[{}],\"push_err\":[{}]}}",
+            "{{\"t\":{:e},\"p\":[{}],\"loss\":{:e},\"error\":{},\"T\":[{}],\"T_err\":[{}],\"T_total\":{},\"T_total_err\":{},\"v\":[{}],\"v_err\":[{}],\"push\":[{}],\"push_err\":[{}]}}",
             times.get(k).copied().unwrap_or(f64::NAN),
-            list(&s.populations[k]),
+            s.populations[k].as_ref().map_or(String::new(), |r| list(r)),
             s.loss_probability[k],
             opt(s.estimated_errors[k]),
-            list(&s.temperature_uk[k]),
+            s.temperature_uk[k].iter().map(|x| opt(*x)).collect::<Vec<_>>().join(","),
             s.temperature_errors_uk[k].iter().map(|x| opt(*x)).collect::<Vec<_>>().join(","),
-            s.temperature_total_uk[k],
+            opt(s.temperature_total_uk[k]),
             opt(s.temperature_total_errors_uk[k]),
-            list(&s.mean_velocity_mps[k]),
+            s.mean_velocity_mps[k].iter().map(|x| opt(*x)).collect::<Vec<_>>().join(","),
             s.mean_velocity_errors_mps[k].iter().map(|x| opt(*x)).collect::<Vec<_>>().join(","),
             s.push[k].iter().map(|x| opt(*x)).collect::<Vec<_>>().join(","),
             s.push_errors[k].iter().map(|x| opt(*x)).collect::<Vec<_>>().join(",")
