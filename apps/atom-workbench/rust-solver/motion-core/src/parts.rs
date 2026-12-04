@@ -69,7 +69,6 @@ pub enum Part {
     Readings,
     Jump,
     Remainder,
-    Channels,
     DiffusionPass,
     Factor,
     Brownian,
@@ -100,7 +99,7 @@ pub enum Part {
 
 impl Part {
     /// Every part, in its rows' order (a part's row is its place here: `Part::row`).
-    pub const ALL: [Part; 39] = [
+    pub const ALL: [Part; 38] = [
     Part::ReferenceFlow,
     Part::Node,
     Part::Lift,
@@ -116,7 +115,6 @@ impl Part {
     Part::Readings,
     Part::Jump,
     Part::Remainder,
-    Part::Channels,
     Part::DiffusionPass,
     Part::Factor,
     Part::Brownian,
@@ -160,8 +158,7 @@ impl Part {
             Part::Readings => "output: readings' rows",
             Part::Jump => "jump: channels, emission, loss",
             Part::Remainder => "jump: the piece after a jump",
-            Part::Channels => "diffusion: channels at the middle",
-            Part::DiffusionPass => "diffusion: the pass (rate, drift, scale)",
+            Part::DiffusionPass => "diffusion: the one pass on the jump elements (rate, drift, scale)",
             Part::Factor => "diffusion: factor",
             Part::Brownian => "brownian increment",
             Part::StepEnd => "step: end (spreading, flow, state)",

@@ -118,6 +118,53 @@ fn the_walked_range_sums_every_node_s_momentum() {
     assert!(k2.iter().all(|k| k.is_finite() && *k >= 0.0) && k2.iter().sum::<f64>() > 0.0);
 }
 
+/// The diffusion's one pass on the jump elements (`noise::diffusion`) is the gathered channels' (`channels_at`, u = Lx
+/// and ∂_iu applied per channel): on PGC3D's all-ground model at two points and phases, with the jumps carrying none of
+/// the absorption (absorbed 0, so the rate is the whole second moment and the drift the whole mean), the second moment
+/// and the drift within 1e-13 of the largest entry (the summing order only).
+#[test]
+fn the_diffusion_s_one_pass_is_the_gathered_channels() {
+    use crate::noise::diffusion;
+    use crate::photon::channels_at;
+    use crate::step::Context;
+    let request = native("PGC3D_1ms.json");
+    let atom = Arc::new(Atom::of(&request).unwrap().0);
+    let scene = Arc::new(Scene::of(&request, &atom).unwrap().0);
+    let tweezer = Arc::new(Tweezer::of(scene.clone(), atom.clone()).unwrap().0);
+    let (model, _) = Model::build(scene, atom, tweezer, Retained { states: (0..GROUND).collect() }, 2.0, &|_, _| 0.0).unwrap();
+    let ctx = Context::of(&model, 1, 3, 4);
+    let classes: Vec<motion_model::Class> = model.classes().iter().map(|c| motion_model::Class { absorbed: 0.0, ..c.clone() }).collect();
+    for (r, kappa, t) in [([0.05, -0.02, 0.1], [1.0, -2.0, 0.5], 0.3), ([-0.3, 0.2, 0.15], [40.0, 12.0, -25.0], 1.1)] {
+        let node = model.node(r, kappa, t, motion_model::Making::default()).unwrap();
+        let n = node.dimension();
+        let phases: Vec<C64> = node.beats().iter().map(|b| C64::cis(-b.value * 0.37 * t)).collect();
+        let x: Vec<C64> = (0..n).map(|a| C64::new(0.3 + 0.1 * a as f64, -0.05 * a as f64)).collect();
+        let norm: f64 = x.iter().map(|c| c.norm_sqr()).sum();
+        let (rate, drift, _) = diffusion(&ctx.channels, node.jumps(), &phases, &classes, &x);
+        let (channels, _) = channels_at(&ctx.channels, &[&*node], &[1.0], &phases);
+        let (mut c2, mut m) = ([[0.0f64; 3]; 3], [0.0f64; 3]);
+        for c in &channels {
+            let u: Vec<Vec<C64>> = (0..4).map(|w| c.apply(w, &x).0).collect();
+            for p in 0..n {
+                for i in 0..3 {
+                    m[i] += (u[0][p].conj() * u[1 + i][p]).im / norm;
+                    for j in 0..3 {
+                        c2[i][j] += (u[1 + i][p].conj() * u[1 + j][p]).re / norm;
+                    }
+                }
+            }
+        }
+        let size = c2.iter().flatten().chain(&m).map(|v| v.abs()).fold(0.0, larger);
+        assert!(size > 0.0);
+        for i in 0..3 {
+            assert!((drift[i] - m[i]).abs() <= 1e-13 * size, "drift {i}: {} against {}", drift[i], m[i]);
+            for j in 0..3 {
+                assert!((rate[i][j] - c2[i][j]).abs() <= 1e-13 * size, "rate {i}{j}: {} against {}", rate[i][j], c2[i][j]);
+            }
+        }
+    }
+}
+
 /// PGC3D's all-ground model per step on the tables: a 446-step trajectory at τ = 0.474 µs, the tables bought on its
 /// walked range, run fifteen times, the least time a step (a measurement, ignored; run by name pinned to one core).
 #[test]

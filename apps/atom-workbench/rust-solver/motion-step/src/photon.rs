@@ -70,6 +70,11 @@ pub(crate) struct ChannelLayout {
     channels: Vec<(usize, usize, Option<usize>, Vec<(u16, u16)>)>,
     /// Per class and component: its channel and its entries' places in the channel's entries.
     places: Vec<Vec<(usize, Vec<u32>)>>,
+    /// Per channel its elements in the node's flat jump elements (`Node::jumps`), for the diffusion's one pass
+    /// (`noise::diffusion`, LIMIT_F §37.2): (element, slot, b, a), channel by channel, within one the components' order
+    /// and each component's elements' order; channel o's are `list[ranges[o]..ranges[o + 1]]`.
+    list: Vec<(u32, u32, u16, u16)>,
+    ranges: Vec<u32>,
 }
 
 impl ChannelLayout {
@@ -114,7 +119,39 @@ impl ChannelLayout {
                 place[b as usize * n + a as usize] = u32::MAX;
             }
         }
-        ChannelLayout { n, channels, places }
+        let mut ranges = vec![0u32; channels.len() + 1];
+        let mut list = Vec::new();
+        for (o, range) in ranges[1..].iter_mut().enumerate() {
+            for (class, cl) in layout.classes.iter().enumerate() {
+                for (k, c) in cl.components.iter().enumerate() {
+                    if of[class][k] == o {
+                        list.extend(c.entries.iter().enumerate().map(|(e, &(b, a))| (c.start + e as u32, c.slot, b, a)));
+                    }
+                }
+            }
+            *range = list.len() as u32;
+        }
+        ChannelLayout { n, channels, places, list, ranges }
+    }
+
+    /// One channel (class, axis, part) on n states with its elements `list` (tests).
+    #[cfg(test)]
+    pub fn single(n: usize, class: usize, axis: usize, part: Option<usize>, list: Vec<(u32, u32, u16, u16)>) -> ChannelLayout {
+        let entries = list.iter().map(|e| (e.2, e.3)).collect();
+        let ranges = vec![0, list.len() as u32];
+        ChannelLayout { n, channels: vec![(class, axis, part, entries)], places: Vec::new(), list, ranges }
+    }
+
+    /// The channels' number.
+    pub fn count(&self) -> usize {
+        self.channels.len()
+    }
+
+    /// Channel o's source (class, part), its spherical axis q and its elements in the node's flat jump elements
+    /// (`list`).
+    pub fn elements(&self, o: usize) -> (usize, Option<usize>, usize, &[(u32, u32, u16, u16)]) {
+        let c = &self.channels[o];
+        (c.0, c.2, c.1, &self.list[self.ranges[o] as usize..self.ranges[o + 1] as usize])
     }
 }
 

@@ -324,7 +324,7 @@ impl Step {
     /// path momentum and its Doppler frame; the propagation on [0, τ] in pieces split at the jumps -- the closed form
     /// where no coupling slot is active (`closed.rs`), else the kernel, the piece before a jump by its own nodes' partial
     /// weights, the piece after it by the walk's own gaps (`Kernel::remainder`) whether the step reads or not; the
-    /// photons; the diffusion in one pass over the channels at the middle state; the Brownian increment and the second
+    /// photons; the diffusion in one pass over the middle node's jump elements on the middle state; the Brownian increment and the second
     /// half flow.
     fn attempt_kernel(&self, ctx: &Context, state: &mut State, brownian: &mut Brownian, stops: &[f64]) -> Result<Stepped, StepError> {
         let (tau, model, hm) = (self.tau, ctx.model, ctx.hbar_over_mass);
@@ -627,8 +627,7 @@ impl Step {
                 // ~ loss rate × τ of the held atoms at that reading), never the rows (they read the internal state),
                 // and it vanishes with τ like every in-step error, read by the same difference.
                 let t = t0 + s_a;
-                let channels = channels_at(&ctx.channels, &[&mid], &[1.0], &at_middle).0;
-                let (rate, drift, scale) = diffusion(&channels, model.classes(), x_mid.as_ref().unwrap_or(&x_a));
+                let (rate, drift, scale) = diffusion(&ctx.channels, mid.jumps(), &at_middle, model.classes(), x_mid.as_ref().unwrap_or(&x_a));
                 let (lambda, _) = factor(&rate, scale, 4 * n + 13);
                 let (dw, dz, _) = brownian.increment(t0, t0 + tau);
                 let (push, _) = spreading(&reference, hm, tau, &through(&lambda, &dw), &through(&lambda, &dz));
@@ -722,9 +721,7 @@ impl Step {
         tp = parts::mark(Part::Readings, tp);
         let dk: Vec3 = std::array::from_fn(|i| kick_sum[i] + tau * reference_gradient[i]);
         let x_m = x_mid.expect("the middle is passed");
-        let channels = channels_at(&ctx.channels, &[&mid], &[1.0], &at_middle).0;
-        tp = parts::mark(Part::Channels, tp);
-        let (rate, drift, scale) = diffusion(&channels, model.classes(), &x_m);
+        let (rate, drift, scale) = diffusion(&ctx.channels, mid.jumps(), &at_middle, model.classes(), &x_m);
         tp = parts::mark(Part::DiffusionPass, tp);
         let (lambda, _) = factor(&rate, scale, 4 * n + 13);
         tp = parts::mark(Part::Factor, tp);
