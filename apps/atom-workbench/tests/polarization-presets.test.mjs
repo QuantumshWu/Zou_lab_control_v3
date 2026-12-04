@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {defaultScene} from '../dist/js/atom-workbench/src/types.js';
-import {composeMagneticField,polarization,setPolarizationPreset,direction,analyze} from '../dist/js/atom-workbench/src/physics.js';
+import {composeMagneticField,polarization,setPolarizationPreset,POLARIZATION_PRESETS,direction,analyze} from '../dist/js/atom-workbench/src/physics.js';
 import {shortcutDirection} from '../dist/js/atom-workbench/src/direction.js';
 import {buildFullMasterModel} from '../dist/js/atom-workbench/src/full-master-model.js';
 import {spectroscopyAnalysis} from '../dist/js/atom-workbench/src/spectroscopy.js';
@@ -42,6 +42,19 @@ test('a polarization preset is the light\'s own about its k: it sets χ alone, n
  }
  s.fields[0].direction=along(0,0);l.direction=spherical(90,0);setPolarizationPreset(l,'linear');
  for(const [psi,pi] of [[0,1],[45,.5],[90,0]]){l.polarizationAngleDeg=psi;const p=polarization(l,s.fields);near(p.pi,pi);near(p.minus,(1-pi)/2);near(p.plus,(1-pi)/2);}
+});
+
+test('左旋 and 右旋 by helicity, the one convention the buttons state: along +B 左旋 is pure σ+ and 右旋 pure σ−, against B the reverse',()=>{
+ assert.deepEqual(POLARIZATION_PRESETS.map(([preset,label])=>[preset,label]),[['circular-plus','左旋圆偏振'],['linear','线偏振'],['circular-minus','右旋圆偏振']]);
+ const [left,,right]=POLARIZATION_PRESETS;
+ assert.equal(left[2],'左旋：自旋沿传播方向（迎着光看电场逆时针转），χ = +45°');assert.equal(right[2],'右旋：自旋逆传播方向，χ = −45°');
+ for(const theta of [0,37,127])for(const [mode,leftIs] of [['parallel','plus'],['anti','minus']]){
+  const s=defaultScene();s.fields[0].direction=along(theta,23);s.fields[0].magnitudeG=3;const l=s.lasers[0];l.direction=shortcutDirection(s.fields[0],mode);l.polarizationAngleDeg=11;
+  for(const [preset,label] of [left,right]){
+   setPolarizationPreset(l,preset);const p=polarization(l,s.fields),pure=label==='左旋圆偏振'?leftIs:leftIs==='plus'?'minus':'plus';
+   near(p[pure],1);near(p.pi,0);
+  }
+ }
 });
 
 test('a linked light keeps its place when the field moves by its own offset, and its own edits stay independent',()=>{

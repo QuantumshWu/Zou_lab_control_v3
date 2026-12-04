@@ -22,7 +22,7 @@ import {alignLevelReadouts} from './readout-alignment.js';
 import {expressionBase,followers,frequencyValue,frequencyValueLabel,naturalDetuningUnit,objectAnchor,objectKey,objectOf,releaseFollowers,setFrequencyBase,setFrequencyValue,type DefinedFrequency} from './laser-frequency.js';
 import {FREQUENCY_UNITS,WAVELENGTH_UNITS,anchorValue,baseKey,difference,gap,inUnit,isDetuningUnit,laserValue,parseBase,photon,readingHeading,readoutText,stateValue,zeroFieldStateValue,type FrequencyValue} from './frequency-value.js';
 import {FrequencyReadout,ReadoutPreferences,type ReadoutPreference} from './frequency-controls.js';
-import {analyze,dipoleBetweenStates,drivingLasers,resolveSceneFrequencies,setPolarizationPreset,type PolarizationPreset} from './physics.js';
+import {analyze,dipoleBetweenStates,drivingLasers,resolveSceneFrequencies,setPolarizationPreset,POLARIZATION_PRESETS,type PolarizationPreset} from './physics.js';
 import {AXIS_NAMES,axisWords,directionAxis,linkableFields,linkedTo,referenceAxis,releaseLinks,sameDirection,shortcutDirection,shortcutField,type DirectionShortcut} from './direction.js';
 import {DEFAULT_NUMERICAL_APERTURE,INTENSITY_UNITS,POWER_UNITS,WAIST_UNITS,intensityReading,normalizeLaserIntensity,powerReading,setLaserIntensityMode,setLaserNumericalAperture,waistReading,writeLaserIntensity,writeLaserPower,writeLaserWaist} from './laser-intensity.js';
 import {meanInputsKey,trajectoryInputsKey} from './dynamics-cache-key.js';
@@ -589,11 +589,11 @@ function selectControl(parent:HTMLElement,label:string,value:string,options:[str
 function disposeTrees(host:HTMLElement):void{host.querySelectorAll<HTMLSelectElement>('select.tree-combo').forEach(node=>treeOwners.get(node)?.dispose());}
 /** Presets are commands, not modes. Rendering never selects or re-applies one. A preset is the
  * light's own polarization about its own k: it never moves the light (physics.ts setPolarizationPreset). */
-function polarizationButtons(laser:Laser,choices:readonly (readonly [PolarizationPreset,string])[],label:string):HTMLElement{
+function polarizationButtons(laser:Laser,choices:readonly (readonly [PolarizationPreset,string,string])[],label:string):HTMLElement{
   const actions=element('div','preset-actions');actions.role='group';actions.setAttribute('aria-label',label);
-  for(const [preset,text] of choices){
+  for(const [preset,text,convention] of choices){
     const action=command(text,()=>{setPolarizationPreset(laser,preset);refreshFields(inspectorFields);renderObjects();renderInspector();update();});
-    action.root.dataset.polarizationAction=preset;actions.append(action.root);
+    action.root.dataset.polarizationAction=preset;action.root.title=convention;actions.append(action.root);
   }
   return actions;
 }
@@ -689,8 +689,8 @@ function renderInspector():void{
     const direction=group('传播方向');directionSection(direction,l,'laser');reflectionAction(direction,l);
     const p=group('光束偏振');
     bindField(fields,p,'inspector',()=>numberSpec('polarization','主轴 ψ',l.polarizationAngleDeg,'°',{minimum:-90,maximum:90,step:1,description:'偏振椭圆的主轴在这束光横截面内的角度，相对这束光自己的传播方向 k'}),v=>{l.polarizationAngleDeg=Number(v);});
-    bindField(fields,p,'inspector',()=>numberSpec('ellipticity','椭圆率 χ',l.ellipticityDeg,'°',{minimum:-45,maximum:45,step:1,description:'相对这束光自己的传播方向 k：0 为线偏振，+45° 为圆+，−45° 为圆−。投影到量子化轴上的 σ⁻、π、σ⁺ 由偏振与方向算出，见下方'}),v=>{l.ellipticityDeg=Number(v);});
-    const shape=polarizationButtons(l,[['circular-minus','圆−'],['linear','线偏振'],['circular-plus','圆+']],'一次性设置光束偏振形状');shape.classList.add('full-form-row');p.append(shape);
+    bindField(fields,p,'inspector',()=>numberSpec('ellipticity','椭圆率 χ',l.ellipticityDeg,'°',{minimum:-45,maximum:45,step:1,description:'相对这束光自己的传播方向 k：0 为线偏振，+45° 为左旋圆偏振（自旋沿传播方向，迎着光看电场逆时针转），−45° 为右旋圆偏振（自旋逆传播方向）。投影到量子化轴上的 σ⁻、π、σ⁺ 由偏振与方向算出，见下方'}),v=>{l.ellipticityDeg=Number(v);});
+    const shape=polarizationButtons(l,POLARIZATION_PRESETS,'一次性设置光束偏振形状');shape.classList.add('full-form-row');p.append(shape);
     const pol=element('div','polarization-bars full-form-row');pol.id='polarization-bars';p.append(pol);
     const more=element('details','advanced-controls');more.innerHTML='<summary>相位</summary>';host.append(more);const phase=form();more.append(phase);
     bindField(fields,phase,'inspector',()=>numberSpec('laser-phase','初相位 φ₀',l.phaseDeg??0,'°',{minimum:-180,maximum:180,step:1}),v=>{l.phaseDeg=Number(v);});

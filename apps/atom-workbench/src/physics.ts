@@ -75,6 +75,15 @@ export function composeMagneticField(fields:readonly MagneticField[]):{fieldVect
  * either handedness (χ = ±45°). Its σ⁻/π/σ⁺ parts on the quantization axis are computed from it and
  * the light's direction (`polarization`), never asked for. */
 export type PolarizationPreset='linear'|'circular-minus'|'circular-plus';
+/** The shape presets as the inspector names them, with the one handedness convention it states (the user,
+ * 2026-12-04): by helicity -- 左旋 the photon's spin +ħ along its own k (the optics textbooks' convention: looking
+ * into the oncoming light, the field turns counter-clockwise), χ = +45° (`circular-plus`: along +B it is pure σ⁺,
+ * against B pure σ⁻); 右旋 the spin −ħ along k, χ = −45°. */
+export const POLARIZATION_PRESETS:readonly (readonly [PolarizationPreset,string,string])[]=[
+  ['circular-plus','左旋圆偏振','左旋：自旋沿传播方向（迎着光看电场逆时针转），χ = +45°'],
+  ['linear','线偏振','线偏振：χ = 0，主轴为 ψ'],
+  ['circular-minus','右旋圆偏振','右旋：自旋逆传播方向，χ = −45°'],
+];
 /** A shape preset sets the ellipticity χ alone: the direction and the axis ψ stay as they are. */
 export function setPolarizationPreset(laser:Laser,preset:PolarizationPreset):void {
   laser.ellipticityDeg=preset==='linear'?0:preset==='circular-minus'?-45:45;
