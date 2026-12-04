@@ -4,7 +4,7 @@ use motion_atom::Quadratic;
 /// One plane-wave channel √Γ·e^{ikx} on one state: its layout, its jump element and gradient.
 fn plane(gamma: f64, k: f64) -> (ChannelLayout, Vec<C64>, Vec<[C64; 3]>) {
     let l = C64::real(gamma.sqrt());
-    (ChannelLayout::single(1, 0, 2, None, vec![(0, 0, 0, 0)]), vec![l], vec![[C64::new(0.0, k) * l, C64::ZERO, C64::ZERO]])
+    (ChannelLayout::single(0, 2, None, vec![(0, 0, 0, 0)]), vec![l], vec![[C64::new(0.0, k) * l, C64::ZERO, C64::ZERO]])
 }
 
 /// The diffusion of `plane` at phase 1.

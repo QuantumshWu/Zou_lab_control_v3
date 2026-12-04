@@ -17,7 +17,7 @@ use crate::kernel::{Kernel, StepIn};
 use crate::closed::Closed;
 use crate::noise::{diffusion, factor, spreading, through};
 use crate::pattern::Pattern;
-use crate::photon::{channels_at, emit, ChannelLayout};
+use crate::photon::{emit, ChannelLayout};
 use crate::reference::Reference;
 use motion_atom::{Depths, Quadratic, GROUND};
 use motion_core::{Purpose, Stream, Vec3, Work, C64, COMPLEX, ELEMENTARY};
@@ -587,8 +587,7 @@ impl Step {
             let u = (s_a + sj) / tau - 0.5;
             let ph: Vec<C64> = (0..slots).map(|k| phase(k, u)).collect();
             // The photon from the channels at the jump, on the jump's own stream (renewed after the jump).
-            let (channels, _) = channels_at(&ctx.channels, &[&mid], &[1.0], &ph);
-            let (photon, _) = emit(&channels, model.classes(), model.atom().lab_map(), &x_end, &mut stream).map_err(StepError::Failed)?;
+            let (photon, _) = emit(&ctx.channels, mid.jumps(), &ph, model.classes(), model.atom().lab_map(), &x_end, &mut stream).map_err(StepError::Failed)?;
             for a in 0..3 {
                 jump_kick[a] += photon.recoil[a] + photon.absorbed[a];
             }

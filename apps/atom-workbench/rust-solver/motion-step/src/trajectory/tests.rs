@@ -118,14 +118,14 @@ fn the_walked_range_sums_every_node_s_momentum() {
     assert!(k2.iter().all(|k| k.is_finite() && *k >= 0.0) && k2.iter().sum::<f64>() > 0.0);
 }
 
-/// The diffusion's one pass on the jump elements (`noise::diffusion`) is the gathered channels' (`channels_at`, u = Lx
-/// and ∂_iu applied per channel): on PGC3D's all-ground model at two points and phases, with the jumps carrying none of
+/// The diffusion's one pass on the jump elements (`noise::diffusion`) is the gathered channels' (each channel's L and
+/// ∂_iL summed dense from the components on their phases, a channel per class, axis and part, then applied): on PGC3D's
+/// all-ground model (split) at two points and phases, with the jumps carrying none of
 /// the absorption (absorbed 0, so the rate is the whole second moment and the drift the whole mean), the second moment
 /// and the drift within 1e-13 of the largest entry (the summing order only).
 #[test]
 fn the_diffusion_s_one_pass_is_the_gathered_channels() {
     use crate::noise::diffusion;
-    use crate::photon::channels_at;
     use crate::step::Context;
     let request = native("PGC3D_1ms.json");
     let atom = Arc::new(Atom::of(&request).unwrap().0);
@@ -133,6 +133,8 @@ fn the_diffusion_s_one_pass_is_the_gathered_channels() {
     let tweezer = Arc::new(Tweezer::of(scene.clone(), atom.clone()).unwrap().0);
     let (model, _) = Model::build(scene, atom, tweezer, Retained { states: (0..GROUND).collect() }, 2.0, &|_, _| 0.0).unwrap();
     let ctx = Context::of(&model, 1, 3, 4);
+    let split = model.split();
+    assert!(split.split, "the split model's parts too");
     let classes: Vec<motion_model::Class> = model.classes().iter().map(|c| motion_model::Class { absorbed: 0.0, ..c.clone() }).collect();
     for (r, kappa, t) in [([0.05, -0.02, 0.1], [1.0, -2.0, 0.5], 0.3), ([-0.3, 0.2, 0.15], [40.0, 12.0, -25.0], 1.1)] {
         let node = model.node(r, kappa, t, motion_model::Making::default()).unwrap();
@@ -141,10 +143,33 @@ fn the_diffusion_s_one_pass_is_the_gathered_channels() {
         let x: Vec<C64> = (0..n).map(|a| C64::new(0.3 + 0.1 * a as f64, -0.05 * a as f64)).collect();
         let norm: f64 = x.iter().map(|c| c.norm_sqr()).sum();
         let (rate, drift, _) = diffusion(&ctx.channels, node.jumps(), &phases, &classes, &x);
-        let (channels, _) = channels_at(&ctx.channels, &[&*node], &[1.0], &phases);
+        // the reference: per channel (class, axis) its matrices L and ∂_iL gathered dense from the components on their
+        // slots' phases, then u = Lx and ∂_iu = ∂_iL x
+        let mut channels: Vec<((usize, u8, Option<u32>), Vec<[C64; 4]>)> = Vec::new();
+        for (class, cl) in model.layout().classes.iter().enumerate() {
+            for k in 0..cl.components.len() {
+                let (c, values, gradients) = node.component(class, k);
+                let f = phases[c.slot as usize];
+                let key = (class, c.axis, c.entries.first().and_then(|&(_, a)| split.part_of(a as usize)).map(|p| p as u32));
+                let at = match channels.iter().position(|o| o.0 == key) {
+                    Some(i) => i,
+                    None => {
+                        channels.push((key, vec![[C64::ZERO; 4]; n * n]));
+                        channels.len() - 1
+                    }
+                };
+                for (e, &(b, a)) in c.entries.iter().enumerate() {
+                    let v = &mut channels[at].1[b as usize * n + a as usize];
+                    v[0] += f * values[e];
+                    for i in 0..3 {
+                        v[1 + i] += f * gradients[e][i];
+                    }
+                }
+            }
+        }
         let (mut c2, mut m) = ([[0.0f64; 3]; 3], [0.0f64; 3]);
-        for c in &channels {
-            let u: Vec<Vec<C64>> = (0..4).map(|w| c.apply(w, &x).0).collect();
+        for (_, l) in &channels {
+            let u: Vec<Vec<C64>> = (0..4).map(|w| (0..n).map(|b| (0..n).fold(C64::ZERO, |s, a| s + l[b * n + a][w] * x[a])).collect()).collect();
             for p in 0..n {
                 for i in 0..3 {
                     m[i] += (u[0][p].conj() * u[1 + i][p]).im / norm;
