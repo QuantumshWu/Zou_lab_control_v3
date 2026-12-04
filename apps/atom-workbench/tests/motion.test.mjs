@@ -379,37 +379,41 @@ test('a motion trajectory is tested against its own target, 5 %: above it marked
 });
 
 test('the notes and the chart titles say what the engine computes: the loss, the trap light, T\'s window, n̄, the initial ensemble, the statistics, the target on T',()=>{
-  const notes=definitionNotes()+modelNotes(),solver=new URL('../rust-solver/motion/src/',import.meta.url),source=path=>readFileSync(new URL(path,solver),'utf8');
-  // The loss (model/selected.rs `lost`, SPEC §1.7): the loss energy first above the far value, the escape value E_cap = 0,
-  // wherever the atom is -- the trap's region is no part of it (2026-11-21; before, the atom had also to be outside it).
-  assert.match(source('model/selected.rs'),/fn lost\([^)]*\) -> bool \{\s*self\.energy\([^)]*\)\s*>\s*0\.0\s*\}/);
+  const notes=definitionNotes()+modelNotes(),solver=new URL('../rust-solver/',import.meta.url),source=path=>readFileSync(new URL(path,solver),'utf8');
+  // The loss (motion-atom scene.rs `loss`, motion-step trajectory.rs): the loss energy first above the escape value
+  // E_cap = 0, the far value, wherever the atom is -- the trap's region is no part of it.
+  assert.match(source('motion-atom/src/scene.rs'),/Loss \{ energy: kinetic \+ potential, escape: 0\.0 \}/);
+  assert.match(source('motion-step/src/trajectory.rs'),/if loss\.energy > loss\.escape \{/);
   assert.match(notes,/能量[^。]*第一次高于远处的值[^。]*就算丢失，不论它此时在哪里/);
   assert.doesNotMatch(notes,/区域之外仍被束缚的原子不算丢失/);
-  // The trap light is the whole field of the tweezer's frequency (field.rs `Light::outside`, SPEC §1.3).
-  assert.match(source('field.rs'),/self\.frequencies\[self\.trap\]\.beams\.iter\(\)\.all/);
-  assert.match(notes,/“设为光镊”的那一束光，连同与它同频的各束光/);
-  // T and n̄ over one trap period about t, cut at t = 0 and kept centred (estimate.rs `half_window`): from 0 to 2t at first.
-  // The smaller of half a period and t, NaN where either is (linalg.rs `smaller`, d440c45b: the same rule, NaN kept).
-  assert.match(source('estimate.rs'),/pub fn half_window\(frequency: f64, t: f64\) -> f64 \{\s*crate::linalg::smaller\(0\.5 \* TAU \/ frequency, t\)/);
+  // The trap light is the tweezer alone: a beam of its frequency beside it is refused (request.rs `validate`).
+  assert.match(source('motion-atom/src/request.rs'),/l != self\.trap_beam && b\.frequency_index == tweezer\.frequency_index/);
+  assert.match(notes,/“设为光镊”的那一束光，只有这一束/);
+  assert.doesNotMatch(notes,/连同与它同频的各束光/);
+  // T and n̄ over one trap period about t, cut at t = 0 and kept centred (observe.rs `Schedule::new`): the half width
+  // the smaller of half a period π/ω and t -- from 0 to 2t at first.
+  assert.match(source('motion-solve/src/observe.rs'),/omega\.map\(\|w\| \(PI \/ w\)\.min\(t\)\)/);
   const [temperature,occupation]=motionSeries(readMotion().motion);
   assert.ok(temperature.title.includes(TEMPERATURE_WINDOW)&&TEMPERATURE_WINDOW.includes('一个阱周期')&&TEMPERATURE_WINDOW.includes('0 到 2t'),temperature.title);
   assert.match(notes,/一个阱周期内的平均（t 不到半个周期时窗口截到 t = 0、仍以 t 为中心，即 0 到 2t/);
-  // n̄ of the held atoms' mean κ², the mean velocity in it (estimate.rs `summarize`): k_BT/ħω − ½ only for atoms at rest as a whole.
-  // Over the held atoms' number, `all.held` (the local `n` it was until 0ce72e75).
-  assert.match(source('estimate.rs'),/occupation: std::array::from_fn\(\|a\| occupation\(hm \* all\.kappa2\[a\], all\.held, scales\.frequencies\[a\]\)\)/);
+  // n̄ of the held atoms' mean κ², the mean velocity in it (motion-stats estimate.rs): k_BT/ħω − ½ only for atoms at
+  // rest as a whole. Over the held atoms' number, `all.held`.
+  assert.match(source('motion-stats/src/estimate.rs'),/hm \* all\.axes\[a\]\.mean_square \/ all\.held \/ w - 0\.5/);
   assert.match(occupation.title,/n̄ = m⟨v²⟩\/ħω − ½/);assert.match(notes,/⟨v²⟩ 含原子整体的平均速度：没有平均速度时它就是 k<sub>B<\/sub>T\/ħω − ½/);
-  // The initial ensemble: the lowered isothermal of the bound atoms (ensemble.rs), not a Boltzmann factor cut at the escape.
-  assert.match(source('ensemble.rs'),/f\(r, κ\) ∝ e\^\{−E\/k_BT\} − 1 for E < 0/);
+  // The initial ensemble: the lowered isothermal of the bound atoms (motion-stats ensemble.rs), not a Boltzmann factor
+  // cut at the escape.
+  assert.match(source('motion-stats/src/ensemble.rs'),/f\(r, κ\) ∝ \(e\^\{−E\/k_BT\} − 1\)₊/);
   assert.ok(notes.includes('降低的等温分布')&&notes.includes('e<sup>−E/k<sub>B</sub>T</sup> − 1'));
-  // The statistics: Student's t at the normal's tail beyond z (estimate.rs `Spread::interval_over`), wider than two standard
-  // errors over few groups.
-  assert.match(source('estimate.rs'),/quantile\(tail_among\(looks\), freedom\) \* self\.error/);
+  // The statistics: Student's t at the normal's tail beyond z (motion-stats estimate.rs `Estimate::interval`), wider
+  // than two standard errors over few groups.
+  assert.match(source('motion-stats/src/estimate.rs'),/student_t_quantile\(\(self\.groups - 1\) as f64, 0\.5 \* sidak\(tail, looks\)\) \* se/);
   assert.match(notes,/区间按组数取 Student t，组少时比两倍标准误差宽/);
-  // The total T's target: its three parts weighed by the held share (solve.rs `temperature_account`, moved out of
-  // `accounts` in b2dac752; SPEC §0): the model's and the statistics' here, the step's read so already (estimate.rs `between`).
-  assert.match(source('solve.rs'),/let h = 1\. - e\.loss;\s*Account \{ model: weighed\(h, model\), step: step \* e\.temperature_target, statistics: weighed\(h, interval\) \}/);
-  assert.match(source('estimate.rs'),/T relative to the finer level's and weighed by the\s*\/\/! finer level's held share 1 − L/);
-  assert.match(notes,/按仍在光阱中的份额 1 − L 计权后与 10% 比较/);
+  // The held atoms' targets (motion-solve looks.rs `target`): T's √((0.1T)² + T_sc²), the velocity's and the push's
+  // 10 % with their floors, each over the held share 1 − L.
+  assert.match(source('motion-solve/src/looks.rs'),/let held = \|x: f64\| held_target\(x, 1\.0 - o\.loss\.value\);/);
+  assert.match(source('motion-solve/src/looks.rs'),/fn temperature_target\(t: f64, t_sc: f64\) -> f64 \{\s*\(TEMPERATURE_TARGET \* t\)\.hypot\(t_sc\)/);
+  assert.match(notes,/总温度 √\(\(10%·T\)² \+ T<sub>sc<\/sub>²\)/);
+  assert.match(notes,/与目标除以仍在光阱中的份额 1 − L 比较/);
   // A motion trajectory's sample errors are its total estimates against its own target.
   assert.match(notes,/按运动自己的目标 5% 判断与标出/);
   // The mirror's λ/4 plate: the field mirrored about the fast axis (reflection.ts).
@@ -532,18 +536,27 @@ test('the motion engine\'s sentences are shown in Chinese',()=>{
   // Shown: written in Chinese, or an English sentence solver-words.ts translates -- with 10 in each placeholder, the
   // longest duration in seconds as its translation has it.
   const shown=text=>chinese(text)||solverText(filled(text,'10'))!==filled(text,'10');
-  // The engine (rust-solver/motion/src) and its adapter: every sentence of the shipped code -- a refusal, the method,
-  // the ledger's items, a flag, a note -- is shown. What an assertion says goes with a fault in the program, to no user.
-  // No user meets either of these, so neither is read:
-  // - the tests' own code: the engine's files are those its root (lib.rs) reaches by the modules its shipped code
+  // The engine (the v4 crates rust-solver/motion-*/src) and its adapter: every sentence of the shipped code -- a
+  // refusal, the method, the ledger's items, a flag, a hint, a note -- is shown. What an assertion says goes with a
+  // fault in the program, to no user. No user meets these, so none is read:
+  // - the tests' own code: each crate's files are those its root (lib.rs) reaches by the modules its shipped code
   //   declares (rust-sentences.mjs `rustModules`) -- a module declared under #[cfg(test)], and every file declared from
-  //   one (tests.rs, step/tests/, model/selected/tests.rs's #[path] modules, model/testing.rs, ...), is compiled in the
-  //   tests alone, as the items under #[cfg(test)] within a file are (`rustLiterals`);
-  // - the profiling feature's (prof.rs, off in every released build): its items under #[cfg(feature = "prof")]
-  //   (the regions' names, `rustLiterals`) and the text of `prof::note`, which only that feature prints.
-  const ASSERTED=['assert!','assert_eq!','assert_ne!','debug_assert!','debug_assert_eq!','debug_assert_ne!','expect','unreachable!','panic!','compile_error!'];
-  const PROFILED=['note'];
-  const reached=[],open=['motion/src/lib.rs'];
+  //   one (tests.rs, motion-solve's measure.rs, testing.rs, ...), is compiled in the tests alone, as the items under
+  //   #[cfg(test)] within a file are (`rustLiterals`);
+  // - the profiling feature's (off in every released build): its items under #[cfg(feature = "prof")];
+  // - what goes to standard error alone, the lane's log (`eprintln!`: the adapter's run record), and the stage log
+  //   (motion-core trace.rs, `trace::line`: off unless the measurement entry turns it on).
+  //   The stage log's own text is built in `line`'s closure or in a function only it calls: those functions, by name.
+  const ASSERTED=['assert!','assert_eq!','assert_ne!','debug_assert!','debug_assert_eq!','debug_assert_ne!','expect','unreachable!','panic!','compile_error!','eprintln!'];
+  const PROFILED=['line','trace_reading'];
+  const STAGE_LOG={'motion-solve/src/pilot.rs':['worst_looks'],'motion-solve/src/product.rs':['trace_family'],'motion-solve/src/looks.rs':['parts'],'motion-model/src/tables/read.rs':['describe']};
+  // A file's text without the named functions (each from `fn name` through its body's closing brace).
+  const without=(file,text)=>(STAGE_LOG[file]??[]).reduce((rest,name)=>{
+    const at=rest.search(new RegExp(`fn ${name}\\b`));assert.ok(at>=0,`${file}: fn ${name}`);
+    let i=rest.indexOf('{',at),depth=0;for(;i<rest.length;i++){if(rest[i]==='{')depth++;else if(rest[i]==='}'&&--depth===0)break;}
+    return rest.slice(0,at)+rest.slice(i+1);
+  },text);
+  const reached=[],open=['motion-core','motion-atom','motion-stats','motion-model','motion-step','motion-solve'].map(crate=>`${crate}/src/lib.rs`);
   while(open.length){
     const file=open.pop();reached.push(file);
     // A module's file: its #[path] beside the declaring file; else name.rs or name/mod.rs in the declaring file's own
@@ -556,25 +569,27 @@ test('the motion engine\'s sentences are shown in Chinese',()=>{
       open.push(hit);
     }
   }
-  const files=['src/motion_adapter.rs',...reached.filter(path=>path!=='motion/src/request.rs')];
-  assert.ok(!files.some(path=>/\/tests(\.rs|\/)/.test(path)),`a test module shipped: ${files}`);
-  assert.ok(files.length>20&&files.includes('motion/src/model/rs/fold_table.rs'),`${files.length} files`);
+  const files=['src/motion_adapter.rs',...reached.filter(path=>path!=='motion-atom/src/request.rs')];
+  assert.ok(!files.some(path=>/\/tests(\.rs|\/)|measure\.rs$/.test(path)),`a test module shipped: ${files}`);
+  assert.ok(files.length>20&&files.includes('motion-model/src/fold/point.rs')&&files.includes('motion-solve/src/product.rs'),`${files.length} files`);
   let sentences=0;
-  for(const file of files)for(const {text,within} of rustLiterals(source(file))){
+  for(const file of files)for(const {text,within} of rustLiterals(without(file,source(file)))){
     if(within.some(name=>PROFILED.includes(name)))continue;
     if(!chinese(text)&&!(english(text)&&!within.some(name=>ASSERTED.includes(name))))continue;
     sentences++;assert.ok(shown(text),`${file}: ${text}`);
   }
   assert.ok(sentences>60,`${sentences} sentences`);
-  // The request (motion/src/request.rs). What a scene or a setting can meet is shown: motion along an axis or in a
+  // The request (motion-atom/src/request.rs). What a scene or a setting can meet is shown: motion along an axis or in a
   // plane, a tweezer that is a plane wave and an initial state on an excited state in Chinese; the mean, the duration
   // and the samples in the words the population core's adapter refuses them with, translated. Its other refusals are of
   // requests off the contract, which the app's own model (full-master-model.ts) does not send: in English, as written.
-  const request=source('motion/src/request.rs'),constant=name=>new RegExp(`const ${name}: &str = "([^"]+)";`).exec(request)?.[1]??'';
+  const request=source('motion-atom/src/request.rs'),constant=name=>new RegExp(`const ${name}: &str = "([^"]+)";`).exec(request)?.[1]??'';
   for(const name of ['ONLY_3D','NO_WAIST','ON_GROUND'])assert.ok(chinese(constant(name)),name);
   const translated=rustLiterals(request).map(l=>l.text).filter(text=>english(text)&&shown(text));
   assert.deepEqual(translated,[constant('TRAJECTORY_ALONE'),'The trajectory duration must be a positive finite time',
-    'The trajectory duration is limited to {} s (requested {} s)','A trajectory has 2 to {MOST_SAMPLES} samples (requested {samples})']);
+    'The trajectory duration is limited to {} s (requested {} s)','A trajectory has 2 to {MOST_SAMPLES} samples (requested {samples})',
+    // The same two refusals on the output times themselves (`Request::check_times`).
+    'A trajectory has 2 to {MOST_SAMPLES} samples (requested {})','The trajectory duration is limited to {} s (requested {} s)']);
   assert.equal(solverText(constant('TRAJECTORY_ALONE')),'运动只计算时间演化，不计算长期布居。');
   // The rows' check the adapter shares with the population core's.
   assert.ok(shown(/fn row_errors[^]*?Err\("([^"]+)"/.exec(source('src/lattice_core_adapter.rs'))?.[1]??''));
