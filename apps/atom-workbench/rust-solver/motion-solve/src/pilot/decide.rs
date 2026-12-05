@@ -160,13 +160,20 @@ pub(crate) fn price(
     stood: f64,
     double: bool,
     finer: bool,
-    count: &dyn Fn(&[f64], usize) -> Option<usize>,
-    stand: &dyn Fn(&[f64], usize) -> Option<f64>,
+    count: &(dyn Fn(&[f64], usize) -> Option<usize> + Sync),
+    stand: &(dyn Fn(&[f64], usize) -> Option<f64> + Sync),
 ) -> Priced {
     let nf = n as f64;
-    let n_s = stand(&ahead.now, n);
-    let n_d = if double { count(&ahead.double, 2 * n).map(|c| c as f64) } else { None };
-    let n_f = if finer { count(&ahead.finer, n).map(|c| c as f64) } else { None };
+    // The three counts, each a pure function of its far ends, on the pool at once.
+    let (n_s, (n_d, n_f)) = rayon::join(
+        || stand(&ahead.now, n),
+        || {
+            rayon::join(
+                || if double { count(&ahead.double, 2 * n).map(|c| c as f64) } else { None },
+                || if finer { count(&ahead.finer, n).map(|c| c as f64) } else { None },
+            )
+        },
+    );
     let here = n_s.map_or(f64::INFINITY, |c| (c - nf).max(0.0) * w[0]);
     let r_s = stood.min(here);
     let r_d = n_d.map_or(f64::INFINITY, |c| nf * (w[0] + w[1]) + (c - 2.0 * nf).max(0.0) * w[0]);

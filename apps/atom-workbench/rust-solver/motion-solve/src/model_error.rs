@@ -772,6 +772,19 @@ impl Reading {
         if most == 0 {
             return (choice.0, choice.1, finer(choice, &lowest));
         }
+        // The (rung, m) the walk below can price: the best only falls as it goes, so every m it prices passes the bound
+        // with the best stopping (`least + reading < best` with this best) -- those counted on the pool beforehand (each
+        // a pure function of (rung, m)), read below in the walk's order; one the walk stops before is counted and
+        // dropped (CPU only, no result changes).
+        let candidates: Vec<(usize, usize)> = rungs
+            .clone()
+            .flat_map(|rung| {
+                let least = ends[rung - self.finest].1;
+                (1..=most).take_while(move |&m| least + self.cost(rung, m) < best).map(move |m| (rung, m))
+            })
+            .collect();
+        let counted: Vec<f64> = candidates.par_iter().map(|&(rung, m)| count(rung, (m * GROUP).min(left))).collect();
+        let counted_at = |rung: usize, m: usize| counted[candidates.binary_search(&(rung, m)).expect("every (rung, m) the walk prices is a candidate")];
         for rung in rungs {
             // The count never grows as more is read (A(n) falls with n), so it is at least the count with every group
             // read: m groups on this rung can cost less than the best so far only where that count's work and their
@@ -782,7 +795,7 @@ impl Reading {
                 if least + reading >= best {
                     break;
                 }
-                let total = count(rung, (m * GROUP).min(left)) + reading;
+                let total = counted_at(rung, m) + reading;
                 let at = &mut lowest[rung - self.finest];
                 *at = at.min(total);
                 if total < best {

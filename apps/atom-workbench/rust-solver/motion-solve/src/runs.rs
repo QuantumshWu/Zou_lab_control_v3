@@ -126,6 +126,9 @@ impl<'a> Runner<'a> {
         }
         let mut works = vec![Work::default(); levels.len()];
         let batches = parts.iter().map(|p| p.len()).max().unwrap_or(0);
+        // The batch before's chunks, folded on this thread while the pool runs the next batch: `fold` sees the same
+        // chunks in the same order, each batch's before the next's, only sooner.
+        let mut ended: Vec<(usize, Vec<(Trajectory, Outcome)>)> = Vec::new();
         for k in 0..batches {
             // The batch's jobs (level, place in its chunk), the longest predicted first.
             let mut jobs: Vec<(usize, usize, f64)> = Vec::new();
@@ -139,7 +142,8 @@ impl<'a> Runner<'a> {
             let slots: Vec<Vec<std::sync::OnceLock<Outcome>>> =
                 parts.iter().map(|p| p.get(k).map_or(Vec::new(), |(t, _)| (0..t.len()).map(|_| std::sync::OnceLock::new()).collect())).collect();
             let next = AtomicUsize::new(0);
-            rayon::scope(|s| {
+            let before = std::mem::take(&mut ended);
+            rayon::in_place_scope(|s| {
                 for _ in 0..threads.min(jobs.len()) {
                     s.spawn(|_| loop {
                         let j = next.fetch_add(1, Ordering::Relaxed);
@@ -147,6 +151,10 @@ impl<'a> Runner<'a> {
                         let t = &parts[l][k].0[i];
                         let _ = slots[l][i].set(t.run(model, levels[l].1, stops, reads));
                     });
+                }
+                // This thread then joins the batch's queue (the scope's end).
+                for (l, runs) in before {
+                    fold(l, runs);
                 }
             });
             for (l, level) in slots.into_iter().enumerate() {
@@ -162,8 +170,11 @@ impl<'a> Runner<'a> {
                     })
                     .collect();
                 works[l] += w;
-                fold(l, runs);
+                ended.push((l, runs));
             }
+        }
+        for (l, runs) in ended {
+            fold(l, runs);
         }
         works
     }
