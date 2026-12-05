@@ -3,16 +3,19 @@
 //! (FINAL_8state_pipeline §2.4; the derivation LIMIT_F_stepkernel.md §2, §53.14):
 //! 1. the rest generator's eigen-decomposition per block, its centre out (a common phase per block cancels in every
 //!    within-block form), by the one implementation (`motion_core::eig_in`);
-//! 2. the beat slots kept only where they hold a number; in the eigen-basis each coupling entry turns at its own known
-//!    frequency ω = λ_p − λ_q − ν_k;
+//! 2. in the eigen-basis each coupling entry turns at its own known frequency ω = λ_p − λ_q − ν_k;
 //! 3. the interaction picture y (x = V e^{−i(Λ−C)s} y) carried node to node by the first Magnus term integrated
 //!    exactly at those frequencies, M(s) = E⁻¹(s)·[Σ_k H_k(s)·(Ĝ_k ⊘ iω)]·E(s), Ω₁ = M(s_b) − M(s_a); an entry with
 //!    |ω|τ small by its own series; e^{Ω₁} by three Taylor terms;
-//! 4. one Gauss–Legendre rule over the step; the pairs (a, b) off the nodes while their bounds on the kick (true for
-//!    any state) fit the room b, booked by those bounds, the rest kept, the same after a jump; among the kept, those
-//!    turning faster than the cap integrated against their own phase exactly (Filon weights on the same nodes: the
-//!    envelope e^{(Im λ_a + Im λ_b)s}y_a y_b*H_k/‖x‖² is slow), the rest on the nodes; the cap chosen by the cheapest
-//!    total;
+//! 4. one Gauss–Legendre rule over the step and one table of terms (`terms`): every coupling entry (a, b, k) at its
+//!    frequency, every pair's kick form and its ring in ‖x‖². One cap c: entries turning faster than it leave the walk,
+//!    pairs turning faster leave the nodes (Filon weights on the same nodes, exact moments, for those that stay in the
+//!    kick: the envelope e^{(Im λ_a + Im λ_b)s}y_a y_b*H_k/‖x‖² is slow), and pairs leave the kick smallest first. Each
+//!    by one bound (`term_bound`, integration by parts on the state's own amplitudes and their variation, no a priori
+//!    norm), all in one room b; the cap the cheapest open one. The bounds are assumed from x0 (`predict`) and checked on
+//!    what the walk saw, from the step's start and after every jump from the new state (`account`); where they do
+//!    not fit the same walk goes again with the cap raised or fewer drops (`settle`). The closed branch is the table
+//!    with every entry off (`closed_account`);
 //! 5. the kick contracted with V†∂G_kV once; the survival law the norm's log (an identity of the no-jump evolution);
 //!    the states at any time from the node store.
 //!
@@ -61,6 +64,14 @@ const TAYLOR: usize = 3;
 /// below it; above it the regular form's difference M(s_b) − M(s_a) loses u/(|ω|·dt) ≤ u·τ/(0.05·dt) to cancellation,
 /// far below the kernel's tolerance for any node gap the rule lays. The switch moves no error past round-off.
 const SMALL_TURN: f64 = 0.05;
+
+/// The cap's cost model (`Kernel::walk`), in cycles, measured on one pinned core (100 G 2°, the rung-1 run): the walk
+/// takes 12.1 cycles a unit of m·(40 + pairs on the nodes·slots), a piece's weights about one cycle per m², and a Filon
+/// pair FILON_M2 cycles per m² a piece for its moments and weights (`filon_moments`, `lagrange_sums`; 1.15 + 1.18 per
+/// m² a pair and its conjugate, m = 675, cap 100 turns forced). Constants of the machine's arithmetic, not of a scene:
+/// they only rank the caps the bounds leave open, never open one.
+const WALK_CYCLES: f64 = 12.1;
+const FILON_M2: f64 = 1.2;
 
 /// The f64 lanes of one 256-bit register: rows four at a time, the pair arrays rounded up to whole registers, and every
 /// state or pair vector with this many places after it (`Lay`, `Work`). A width, not a capacity: any block size, any
@@ -1050,6 +1061,73 @@ impl RuleTable {
     }
 }
 
+/// One entry of the term table (`Kernel::terms`): the walk's coupling entry (a, b, k), g = −i·P_k·Ĝ_k[a][b]
+/// (Ĝ_k = W G_k V), its frequency ω = λ_a − λ_b − ν_k, its pair's number.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Term {
+    pub e: usize,
+    pub a: usize,
+    pub b: usize,
+    pub ki: usize,
+    pub g: C64,
+    pub omega: C64,
+}
+
+/// What the account reads of the state over a piece, per state in the model's order (`seen_node`): Z the largest
+/// |z_b| over ‖x(s_from)‖; D the variation Σ|Δζ_b| of ζ_b = z_b·e^{i Re λ_b s} over ‖x(s_from)‖ from node to node;
+/// ẑ the largest |z_b|/‖x‖; c the largest ‖(Σ_a ẑ_a·k_ai)_i‖ (`Kernel::colk`).
+#[derive(Clone, Default)]
+struct Seen {
+    z: Vec<f64>,
+    d: Vec<f64>,
+    zh: Vec<f64>,
+    c: f64,
+}
+
+impl Seen {
+    fn reset(&mut self, n: usize) {
+        for v in [&mut self.z, &mut self.d, &mut self.zh] {
+            fit(v, n);
+        }
+        self.c = 0.0;
+    }
+}
+
+/// The one bound (`Kernel::account`, module documentation step 4): over a span L from s_from, the change of z_a when
+/// the entry (a, b, k) leaves the walk, over ‖x(s_from)‖. The entry adds to z_a(s) the integral
+/// ∫₀ˢ e^{−iλ_a(s−t)}·g·e^{−iν_k t}·z_b(t) dt = e^{−i Re λ_a s}·g·∫₀ˢ e^{i Re ω t}·u(t) dt with
+/// u(t) = e^{Im λ_a (s−t)}·ζ_b(t), |u| ≤ |ζ_b| = |z_b|; directly it is at most |g|·L·Z_b, and by parts at most
+/// |g|·(|u(0)| + |u(s)| + ∫|u'|)/|Re ω| ≤ |g|·(2Z_b + D_b + L·|Im λ_a|·Z_b)/|Re ω|, D_b ≥ ∫|ζ_b'|. No a priori
+/// norm: Z and D are the state's own, read on the walk (`seen_node`) or bounded before it (`Kernel::allocate`).
+#[inline]
+fn term_bound(g: f64, re_omega: f64, im_la: f64, zb: f64, db: f64, span: f64) -> f64 {
+    g * (span * zb).min((2.0 * zb + db + span * im_la * zb) / re_omega)
+}
+
+/// One node's reading for the account into `seen`: ζ = y·|E| over ‖x(s_from)‖ (`inv0` = 1/‖x(s_from)‖), its modulus
+/// and its change from the previous node (none at the piece's first, `first`), |z|/‖x‖ and c.
+#[allow(clippy::too_many_arguments)]
+fn seen_node(seen: &mut Seen, prev: &mut [C64], l: &Lay, y: (&[f64], &[f64]), e: (&[f64], &[f64]), nrm: f64, inv0: f64, colsum: &[f64], first: bool) {
+    let to_hat = 1.0 / (inv0 * nrm.sqrt());
+    let mut c = [0.0f64; 3];
+    for (j, &p) in l.perm.iter().enumerate() {
+        let m = (e.0[j] * e.0[j] + e.1[j] * e.1[j]).sqrt() * inv0;
+        let zeta = C64::new(y.0[j] * m, y.1[j] * m);
+        let a = zeta.abs();
+        if !first {
+            seen.d[p] += (zeta - prev[j]).abs();
+        }
+        prev[j] = zeta;
+        seen.z[p] = seen.z[p].max(a);
+        let h = a * to_hat;
+        seen.zh[p] = seen.zh[p].max(h);
+        for (i, ci) in c.iter_mut().enumerate() {
+            *ci += h * colsum[j * 3 + i];
+        }
+    }
+    seen.c = seen.c.max((c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt());
+}
+
 #[derive(Default, Clone)]
 pub(crate) struct Kernel {
     /// The walk's own error on ρ̂, the largest over its nodes of 2‖δx‖/‖x‖, δx the gaps' rests summed from the start
@@ -1077,15 +1155,35 @@ pub(crate) struct Kernel {
     pub has_coupling: bool,
     pub kept: Vec<(usize, usize)>,
     pub filon: Vec<(usize, usize)>,
-    /// The pairs off the nodes' bound on the kick, a rate in the kick's unit (`force_scale`): Σ over them of the
-    /// pair's bound per unit time over the step's force scale; the step books max(booked, b) times a piece's length.
+    /// The account of the piece the store holds (`account`), the part read in ‖x‖ at each time: the pairs off the
+    /// kick and the norm's turns off the nodes, a rate in the kick's unit (`force_scale`); the step books
+    /// max(booked + off_booked·e^{−ln N/2}, b) times a piece's length.
     pub booked: f64,
     /// The step's force scale (`force_scale`), the kick's unit per unit time.
     pub force: f64,
-    /// The beat slots left out of the step (`slots_off`): their bounds' sum in the kick's unit, a rate like `booked`,
-    /// relative to the norm at the piece's start (the step books it times e^{−ln N/2} over the piece); the pairs take
-    /// the room b less it. Zero after `decompose` until `slots_off` sets it.
-    pub slot_booked: f64,
+    /// The account's part read in ‖x(s_from)‖: the entries off the walk, a rate like `booked` (the step books it
+    /// times e^{−ln N/2} at the piece's end).
+    pub off_booked: f64,
+    /// The term table (`terms`): every coupling entry of the walk, and per entry whether it is off the nodes.
+    pub terms: Vec<Term>,
+    off: Vec<bool>,
+    /// The cap: entries and pairs turning faster than it are off the nodes (`allocate`).
+    pub cap: f64,
+    /// What the account reads of the walk (`seen_node`), and what the allocation assumes (`predict`).
+    seen: Seen,
+    seen_a: Seen,
+    prev: Vec<C64>,
+    /// Per state a, slot k and axis i: (‖∂_iG_k v_a‖ + ‖∂_iG_k† v_a‖)/2; in the layout's order summed over the slots.
+    colk: Vec<f64>,
+    colsum: Vec<f64>,
+    /// Per pair |(V†V)_ab|, its ring in ‖x‖².
+    metric: Vec<f64>,
+    dvar: Vec<f64>,
+    tw: Vec<f64>,
+    rw: Vec<f64>,
+    /// The terms by |Re ω| and the pairs by their rate, fastest first.
+    tord: Vec<usize>,
+    pord: Vec<usize>,
     pub points: usize,
     pub kick: [f64; 3],
     /// ln N(τ)/N(s_from) of the node store as it stands.
@@ -1133,22 +1231,34 @@ pub(crate) struct Kernel {
     slab: Vec<C64>,
     tmp: Vec<C64>,
     y: Vec<C64>,
-    /// Per pair its bound on the kick per unit time over the force scale (∞: on the nodes for the norm's ringing;
-    /// −1 once off the nodes), and the finite ones in ascending order.
+    /// Per pair its bound off the kick per unit time over the force scale (`allocate`), and the pairs' order, smallest
+    /// first.
     sig: Vec<f64>,
     order: Vec<usize>,
+    /// Per pair its rate |Re(λ_a − λ_b)|. Per kick entry (pair e, slot k) -- the kick's terms of the table, at
+    /// e·slots + k --: its form |(V†∂G_kV)_ba| (over the axes), its frequency Re(λ_a − λ_b) + ν_k (ν_0 = 0), and the
+    /// entries by |frequency|, fastest first. The kick entries off the nodes (`koff`: Filon pair, slot, entry) and
+    /// whether each left the kick (`kdrop`, `account`).
+    rate: Vec<f64>,
+    kf: Vec<f64>,
+    kfreq: Vec<f64>,
+    kord: Vec<usize>,
+    koff: Vec<(usize, usize, usize)>,
+    kdrop: Vec<bool>,
+    /// The allocation's Fenwick sums over the kick entries ranked by their bound (`allocate`).
+    krank: Vec<usize>,
+    fen_n: Vec<f64>,
+    fen_s: Vec<f64>,
+    /// ‖v_a‖, column a of V in its block (`decompose`).
     colnorm: Vec<f64>,
     /// ‖w_a‖, row a of W = V⁻¹ in its block: |z_a| = |(W x)_a| ≤ ‖w_a‖·‖x‖ at every s.
     wnorm: Vec<f64>,
-    /// Per pair its form F_ab = max over the axes of Σ_k |(V†∂_iG_kV)_ba|; `form_t`, `form_s` a block's ∂G·V and
-    /// its sums over the slots.
-    form: Vec<f64>,
+    /// A block's ∂G·V (`terms`).
     form_t: Vec<C64>,
-    form_s: Vec<f64>,
-    rates: Vec<f64>,
     cands: Vec<f64>,
-    sorted: Vec<f64>,
     pw: Vec<C64>,
+    /// The Filon moments' frequencies computed on the piece and their place in `pw`.
+    fcache: Vec<(f64, usize)>,
     q: Vec<C64>,
     /// The Filon pieces' `shifted_legendre` table, Bessel values and the moments' factors.
     shift: Vec<f64>,
@@ -1183,7 +1293,7 @@ impl Kernel {
         self.w.clear();
         self.w.resize(nn, C64::ZERO);
         self.pairs.clear();
-        self.slot_booked = 0.0;
+        self.off_booked = 0.0;
         self.block_of.clear();
         self.block_of.resize(n, 0);
         for (bi, b) in inp.blocks.iter().enumerate() {
@@ -1226,6 +1336,14 @@ impl Kernel {
                 }
             }
         }
+        // ‖v_a‖ (column a of V) and ‖w_a‖ (row a of W = V⁻¹) in their block
+        self.colnorm.clear();
+        self.wnorm.clear();
+        for a in 0..n {
+            let b = &inp.blocks[self.block_of[a]];
+            self.colnorm.push(b.iter().map(|&r| self.v[r * n + a].norm_sqr()).sum::<f64>().sqrt());
+            self.wnorm.push(b.iter().map(|&p| self.w[a * n + p].norm_sqr()).sum::<f64>().sqrt());
+        }
     }
 
     /// The walk's layout of the decomposed blocks (`Lay`): the pairs' places, V in it.
@@ -1244,286 +1362,485 @@ impl Kernel {
         }
     }
 
-    /// The beat slots the step leaves out (LIMIT_F §52.1.1, LIMIT_H §8 item 5), on a decomposed step (`decompose`):
-    /// `off[k]` for `inp.gk[k]`, the sum of their bounds into `slot_booked`.
-    ///
-    /// Leaving slot k out of the generator and the kick changes the kick per unit time by at most
-    /// - its own share, |Re tr(h_k ∂_iG_k ρ̂)| ≤ ‖|∂_iG_k|‖₂ ≤ √(‖∂_iG_k‖₁‖∂_iG_k‖∞) (ρ̂ = x x†/‖x‖² a projector);
-    /// - its forced part through the state: to first order in the slot, with the driver's slow part c_b = z_b(s_a)
-    ///   (s from the piece's start), δz_a(s) = −iĜ_ab c_b e^{−iλ_a s}∫_0^s e^{iω_ab s'}ds' (ω_ab = λ_a − λ_b − ν_k,
-    ///   Ĝ = W G_k V, |P_k| = 1), |δz_a(s)| = |Ĝ_ab c_b|·|e^{−i(λ_b+ν_k)s} − e^{−iλ_a s}|/|ω_ab| ≤ |Ĝ_ab c_b|·
-    ///   min(s, 2/|ω_ab|) (Im λ ≤ 0), and |c_b| ≤ ‖w_b‖‖x(s_a)‖: r_k = Σ_a ‖v_a‖·Σ_b |Ĝ_ab|‖w_b‖·min(τ, 2/|ω_ab|)
-    ///   bounds ‖δx(s)‖/‖x(s_a)‖ for any state; over ‖x(s)‖ it takes ‖x(s_a)‖/‖x(s)‖ = e^{−ln N/2}, which the step
-    ///   reads on each piece. ρ̂'s error is then ≤ 2r_k, and the kick's through every slot's form ≤ 2r_k·Σ_q max_i
-    ///   √(‖∂_iG_q‖₁‖∂_iG_q‖∞); the state's and the law's own errors, 2r_k, are below it (each form's bound is at
-    ///   least the force scale).
-    /// Over the force scale `force`, slot k's bound is a rate in the kick's unit, as a pair's (`booked`). The slots
-    /// leave the step, smallest first, while their sum fits the room b the step books for the kernel anyway; the pairs
-    /// then take what room is left (`walk`). A step whose every slot leaves takes the time-independent branch.
-    pub fn slots_off(&mut self, inp: &StepIn, force: f64, off: &mut Vec<bool>) {
-        let n = inp.n;
-        let tau = inp.tau;
-        let kc = inp.gk.len();
-        let (blocks, block_of) = (inp.blocks, &self.block_of);
-        off.clear();
-        off.resize(kc, false);
-        // each form's operator bound, per slot the largest over the axes
-        let opn = |g: &[C64]| -> f64 {
-            blocks
-                .iter()
-                .map(|b| {
-                    let one = b.iter().map(|&j| b.iter().map(|&i| g[i * n + j].norm_sqr().sqrt()).sum::<f64>()).fold(0.0, larger);
-                    let inf = b.iter().map(|&i| b.iter().map(|&j| g[i * n + j].norm_sqr().sqrt()).sum::<f64>()).fold(0.0, larger);
-                    (one * inf).sqrt()
-                })
-                .fold(0.0, larger)
-        };
-        let forms: Vec<f64> = inp.grads.iter().map(|gr| gr.iter().map(|g| opn(g)).fold(0.0, larger)).collect();
-        let all: f64 = forms.iter().sum();
-        self.colnorm.clear();
-        self.wnorm.clear();
-        for a in 0..n {
-            let b = &blocks[block_of[a]];
-            self.colnorm.push(b.iter().map(|&r| self.v[r * n + a].norm_sqr()).sum::<f64>().sqrt());
-            self.wnorm.push(b.iter().map(|&p| self.w[a * n + p].norm_sqr()).sum::<f64>().sqrt());
-        }
-        let unit = 1.0 / force.max(f64::MIN_POSITIVE);
-        let mut tmp = std::mem::take(&mut self.tmp);
-        tmp.clear();
-        tmp.resize(n * n, C64::ZERO);
-        self.sig.clear();
-        for (ki, &(gk, nu, _)) in inp.gk.iter().enumerate() {
-            for &(p, b) in &self.pairs {
-                let mut s = C64::ZERO;
-                for &q in &blocks[block_of[p]] {
-                    s = s.mul_add(gk[p * n + q], self.v[q * n + b]);
-                }
-                tmp[p * n + b] = s;
-            }
-            let mut r = 0.0;
-            for &(a, b) in &self.pairs {
-                let mut s = C64::ZERO;
-                for &p in &blocks[block_of[a]] {
-                    s = s.mul_add(self.w[a * n + p], tmp[p * n + b]);
-                }
-                if s == C64::ZERO {
-                    continue;
-                }
-                let omega = self.lam[a] - self.lam[b] - C64::real(nu);
-                r += self.colnorm[a] * s.norm_sqr().sqrt() * self.wnorm[b] * tau.min(2.0 / omega.norm_sqr().sqrt());
-            }
-            self.sig.push((forms[ki + 1] + 2.0 * r * all) * unit);
-        }
-        self.tmp = tmp;
-        self.order.clear();
-        self.order.extend(0..kc);
-        let sig = &self.sig;
-        self.order.sort_by(|&e, &f| sig[e].total_cmp(&sig[f]));
-        self.slot_booked = 0.0;
-        for &k in &self.order {
-            if self.slot_booked + self.sig[k] > inp.tol {
-                break;
-            }
-            self.slot_booked += self.sig[k];
-            off[k] = true;
-        }
-    }
-
-    /// The step's walk from x0 over [0, τ] (module documentation): the decomposition, the couplings, the pairs and
-    /// the rule, the phases, the walk and its node store; the pieces are then read from it (`jump_time`, `sums_on`,
-    /// `x_at`). A numerical failure is recorded (`kernel_failed`, the step then fails) and the run goes on to its end
-    /// on the identity in its place, its numbers read by no one.
-    pub fn run(&mut self, inp: &StepIn) {
-        self.decompose(inp);
-        self.walk(inp);
-    }
-
-    /// `run` on a step already decomposed (`decompose`, then `slots_off` where the step has beat slots).
-    pub fn walk(&mut self, inp: &StepIn) {
-        self.walk_err = 0.0;
-        self.rem_err = 0.0;
+    /// The term table of a decomposed step (`decompose`; module documentation step 4): the walk's layout; every
+    /// coupling entry (a, b, k) with its g and ω (`Term`), the terms by |Re ω| and the pairs by their rate, fastest
+    /// first; per pair its form F_ab = max_i Σ_k |(V†∂_iG_kV)_ba| (off the kick) and its ring |(V†V)_ab| (in ‖x‖²);
+    /// per state and slot the columns (‖∂_iG_k v_a‖ + ‖∂_iG_k† v_a‖)/2 (the kick's reading of a state's error,
+    /// `account`); the force scale. What depends on the step's generator alone: the walk and the closed branch's
+    /// account (`closed_account`) read it, before and after any jump.
+    pub fn terms(&mut self, inp: &StepIn) {
         self.layout(inp);
         let n = inp.n;
         let nn = n * n;
-        let tau = inp.tau;
-        let kc = inp.gk.len();
+        let blocks = inp.blocks;
         let slots = inp.grads.len();
-        let (ns, npp) = (self.lay.ns, self.lay.npp);
-        // 2. couplings Ĝ_k = W G_k V on the blocks' pairs, as Ĝ ⊘ iω (regular) or the small list
         let mut tmp = std::mem::take(&mut self.tmp);
         tmp.clear();
         tmp.resize(nn, C64::ZERO);
-        for v in [&mut self.gp_re, &mut self.gp_im, &mut self.ga_re, &mut self.ga_im] {
-            fit(v, kc * npp);
-        }
-        self.small.clear();
-        self.has_coupling = false;
+        self.terms.clear();
         for (ki, &(gk, nu, ph)) in inp.gk.iter().enumerate() {
             for &(p, b) in &self.pairs {
                 let mut s = C64::ZERO;
-                for &q in &inp.blocks[self.block_of[p]] {
+                for &q in &blocks[self.block_of[p]] {
                     s = s.mul_add(gk[p * n + q], self.v[q * n + b]);
                 }
                 tmp[p * n + b] = s;
             }
             for (e, &(a, b)) in self.pairs.iter().enumerate() {
                 let mut s = C64::ZERO;
-                for &p in &inp.blocks[self.block_of[a]] {
+                for &p in &blocks[self.block_of[a]] {
                     s = s.mul_add(self.w[a * n + p], tmp[p * n + b]);
                 }
                 if s == C64::ZERO {
                     continue;
                 }
-                self.has_coupling = true;
                 let omega = self.lam[a] - self.lam[b] - C64::real(nu);
-                let g = C64::new(0.0, -1.0) * s * ph;
-                let pi = self.lay.pidx[e];
-                if omega.abs() * tau < SMALL_TURN {
-                    self.small.push(Small { pi, la: self.lay.lpos[a], lb: self.lay.lpos[b], ki, g, omega });
-                } else {
-                    let iw = C64::new(-omega.im, omega.re);
-                    let gq = g / iw;
-                    (self.gp_re[ki * npp + pi], self.gp_im[ki * npp + pi]) = (gq.re, gq.im);
-                    (self.ga_re[ki * npp + pi], self.ga_im[ki * npp + pi]) = (g.re, g.im);
-                }
+                self.terms.push(Term { e, a, b, ki, g: C64::new(0.0, -1.0) * s * ph, omega });
             }
         }
         self.tmp = tmp;
-        // 4. y(0) = W x0; the pairs that matter; the cap; the rule
-        let ab = |z: C64| z.norm_sqr().sqrt();
-        self.y.clear();
-        self.y.resize(n, C64::ZERO);
-        for &(a, p) in &self.pairs {
-            self.y[a] = self.y[a].mul_add(self.w[a * n + p], inp.x0[p]);
-        }
-        let mut rates = std::mem::take(&mut self.rates);
-        let blocks = inp.blocks;
+        let terms = &self.terms;
+        self.tord.clear();
+        self.tord.extend(0..terms.len());
+        self.tord.sort_by(|&i, &j| terms[j].omega.re.abs().total_cmp(&terms[i].omega.re.abs()));
+        self.rate.clear();
+        self.metric.clear();
         let block_of = &self.block_of;
-        let metric = |v: &[C64], a: usize, b: usize| -> f64 { blocks[block_of[a]].iter().fold(C64::ZERO, |s, &r| s.mul_add(v[r * n + a].conj(), v[r * n + b])).norm_sqr().sqrt() };
-        self.wnorm.clear();
-        for a in 0..n {
-            self.wnorm.push(blocks[block_of[a]].iter().map(|&p| self.w[a * n + p].norm_sqr()).sum::<f64>().sqrt());
+        for &(a, b) in &self.pairs {
+            self.rate.push((self.lam[a] - self.lam[b]).re.abs());
+            self.metric.push(if a == b { 0.0 } else { blocks[block_of[a]].iter().fold(C64::ZERO, |s, &r| s.mul_add(self.v[r * n + a].conj(), self.v[r * n + b])).abs() });
         }
-        // F_ab = max_i Σ_k |(V†∂_iG_kV)_ba| block by block (the pairs: per block, a then b over the block), T = ∂G·V
-        // then V†T, 2·m_b³ per slot and axis
-        self.form.clear();
-        self.form.resize(self.pairs.len(), 0.0);
+        let rate = &self.rate;
+        self.pord.clear();
+        self.pord.extend(0..self.pairs.len());
+        self.pord.sort_by(|&i, &j| rate[j].total_cmp(&rate[i]));
+        // the kick entries' forms block by block (the pairs: per block, a then b over the block), T = ∂G·V then V†T,
+        // and the columns ‖∂G v_a‖ (T's) and ‖∂G† v_a‖: 3·m_b³ per slot and axis
+        fit(&mut self.kf, self.pairs.len() * slots);
+        fit(&mut self.colk, slots * n * 3);
         let mut at = 0;
         for block in blocks {
             let mb = block.len();
             self.form_t.clear();
             self.form_t.resize(mb * mb, C64::ZERO);
             for ax in 0..3 {
-                fit(&mut self.form_s, mb * mb);
-                for gr in &inp.grads {
+                for (si, gr) in inp.grads.iter().enumerate() {
                     let g = &gr[ax];
                     for (pi, &p) in block.iter().enumerate() {
                         for (ai, &a) in block.iter().enumerate() {
                             self.form_t[pi * mb + ai] = block.iter().fold(C64::ZERO, |t, &q| t.mul_add(g[p * n + q], self.v[q * n + a]));
                         }
                     }
-                    for (ai, _) in block.iter().enumerate() {
+                    for (ai, &a) in block.iter().enumerate() {
+                        let mut gv = 0.0;
+                        let mut gdv = 0.0;
+                        for (pi, &p) in block.iter().enumerate() {
+                            gv += self.form_t[pi * mb + ai].norm_sqr();
+                            gdv += block.iter().fold(C64::ZERO, |t, &q| t.mul_add(g[q * n + p].conj(), self.v[q * n + a])).norm_sqr();
+                        }
+                        self.colk[(si * n + a) * 3 + ax] = 0.5 * (gv.sqrt() + gdv.sqrt());
                         for (bi, &b) in block.iter().enumerate() {
                             let mba = block.iter().enumerate().fold(C64::ZERO, |t, (pi, &p)| t.mul_add(self.v[p * n + b].conj(), self.form_t[pi * mb + ai]));
-                            self.form_s[ai * mb + bi] += ab(mba);
+                            self.kf[(at + ai * mb + bi) * slots + si] += mba.norm_sqr();
                         }
                     }
-                }
-                for (f, s) in self.form[at..at + mb * mb].iter_mut().zip(&self.form_s) {
-                    *f = f.max(*s);
                 }
             }
             at += mb * mb;
         }
-        // The pairs off the nodes (LIMIT_F §12.3, LIMIT_S §27.5): a pair's share of the kick per unit time is
-        // Σ_k Re (V†∂_iG_kV)_ba·z_a z̄_b/‖x‖², with Σ_k |(V†∂_iG_kV)_ba| ≤ F_ab and |z_a| = |(W x)_a| ≤ ‖w_a‖·‖x‖ at
-        // every s, whatever the coupling does in the step and whatever state a jump leaves: the bound
-        // β_ab = F_ab·‖w_a‖‖w_b‖, in the kick's unit over the force scale. The smallest
-        // pairs leave the nodes while their bounds' sum fits the room the step books for the kernel anyway (b times the
-        // force scale: the step books max(booked, b)), and are booked by that sum. A pair whose share of ‖x‖² rings
-        // above b (metric_ab·‖w_a‖‖w_b‖, the same bound) stays on the nodes: its rate is the norm's, which every pair's
-        // integrand carries. Both bounds hold for any state, so the pairs off the nodes stay off after a jump.
+        for f in self.kf.iter_mut() {
+            *f = f.sqrt();
+        }
+        self.kfreq.clear();
+        for &(a, b) in &self.pairs {
+            let d = (self.lam[a] - self.lam[b]).re;
+            self.kfreq.push(d);
+            self.kfreq.extend(inp.gk.iter().map(|g| d + g.1));
+        }
+        let kfreq = &self.kfreq;
+        self.kord.clear();
+        self.kord.extend(0..kfreq.len());
+        self.kord.sort_by(|&i, &j| kfreq[j].abs().total_cmp(&kfreq[i].abs()));
+        fit(&mut self.colsum, self.lay.ns * 3);
+        for (j, &p) in self.lay.perm.iter().enumerate() {
+            for si in 0..slots {
+                for i in 0..3 {
+                    self.colsum[j * 3 + i] += self.colk[(si * n + p) * 3 + i];
+                }
+            }
+        }
         self.force = force_scale(&inp.grads);
-        let unit = 1.0 / self.force.max(f64::MIN_POSITIVE);
-        self.sig.clear();
-        for (e, &(a, b)) in self.pairs.iter().enumerate() {
-            let ring = if a != b { metric(&self.v, a, b) * self.wnorm[a] * self.wnorm[b] } else { 0.0 };
-            let beta = self.form[e] * self.wnorm[a] * self.wnorm[b] * unit;
-            self.sig.push(if ring > inp.tol { f64::INFINITY } else { beta });
-        }
-        self.order.clear();
-        self.order.extend((0..self.pairs.len()).filter(|&e| self.sig[e].is_finite()));
-        let sig = &self.sig;
-        self.order.sort_by(|&e, &f| sig[e].total_cmp(&sig[f]));
-        self.booked = 0.0;
-        for &e in &self.order {
-            if self.slot_booked + self.booked + self.sig[e] > inp.tol {
-                break;
-            }
-            self.booked += self.sig[e];
-            self.sig[e] = -1.0;
-        }
-        self.kept.clear();
-        rates.clear();
-        for (e, &(a, b)) in self.pairs.iter().enumerate() {
-            if self.sig[e] >= 0.0 {
-                self.kept.push((a, b));
-                rates.push((self.lam[a] - self.lam[b]).re.abs());
-            }
-        }
-        let tone = inp.gk.iter().map(|g| g.1.abs()).fold(0.0, larger);
-        let decay = 2.0 * (0..n).map(|p| self.lam[p].im.abs()).fold(0.0, larger);
         if self.table.as_ref().map_or(true, |t| t.tol != inp.tol) {
             self.table = Some(RuleTable::shared(inp.tol));
         }
-        let table = self.table.as_ref().unwrap();
-        // the cap: the cheapest of "every pair on the nodes below it, the faster ones by Filon"
+    }
+
+    /// The step's walk from x0 over [0, τ] (module documentation): the decomposition, the term table, the walk and
+    /// its node store, its account; the pieces are then read from it (`jump_time`, `sums_on`, `x_at`). A numerical
+    /// failure is recorded (`kernel_failed`, the step then fails) and the run goes on to its end on the identity in
+    /// its place, its numbers read by no one.
+    #[cfg(test)]
+    pub fn run(&mut self, inp: &StepIn) {
+        self.decompose(inp);
+        self.terms(inp);
+        self.walk(inp);
+    }
+
+    /// `run` on a step already decomposed and tabled (`decompose`, `terms`): the account's assumptions from x0
+    /// (`predict`), the allocation (`allocate`), the walk (`walk_nodes`), the account on what it saw (`settle`) --
+    /// again with the allocation widened until the account fits the room b.
+    pub fn walk(&mut self, inp: &StepIn) {
+        self.predict(inp);
+        let mut floor = f64::NEG_INFINITY;
+        loop {
+            self.allocate(inp, floor);
+            self.walk_nodes(inp);
+            if self.settle(inp, inp.tau, &mut floor) {
+                break;
+            }
+        }
+    }
+
+    /// What the allocation assumes before the walk, from x0 alone: Z_b = min(‖w_b‖, |z_b(0)| + Σ_{(b, c)} |g|·
+    /// min(τ, 2/|Re ω|)·|z_c(0)|) over ‖x0‖ (the first-order reach of b's row), ẑ = Z, c on ẑ. An estimate: the
+    /// account is checked on the walk itself (`settle`), never on it.
+    fn predict(&mut self, inp: &StepIn) {
+        let n = inp.n;
+        let tau = inp.tau;
+        self.y.clear();
+        self.y.resize(n, C64::ZERO);
+        for &(a, p) in &self.pairs {
+            self.y[a] = self.y[a].mul_add(self.w[a * n + p], inp.x0[p]);
+        }
+        let inv0 = 1.0 / inp.x0.iter().map(|c| c.norm_sqr()).sum::<f64>().sqrt();
+        let sa = &mut self.seen_a;
+        sa.reset(n);
+        for t in &self.terms {
+            sa.d[t.a] += t.g.abs() * tau.min(2.0 / t.omega.re.abs()) * self.y[t.b].abs() * inv0;
+        }
+        let mut c = [0.0f64; 3];
+        for p in 0..n {
+            sa.z[p] = self.wnorm[p].min(self.y[p].abs() * inv0 + sa.d[p]);
+            sa.zh[p] = sa.z[p];
+            let j = self.lay.lpos[p];
+            for (i, ci) in c.iter_mut().enumerate() {
+                *ci += sa.zh[p] * self.colsum[j * 3 + i];
+            }
+        }
+        sa.c = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt();
+    }
+
+    /// The allocation (module documentation step 4) on the assumed readings (`seen_a`), with the cap above `floor`.
+    /// The table's three kinds of terms, each by its bound, a rate in the kick's unit (`force_scale`), all in the
+    /// one room b:
+    /// - a walk entry (a, b, k) off the walk: ‖v_a‖·`term_bound` with D_b = τ(|Im λ_b|·Z_b + Σ_{(b, c)} |g|·Z_c) (the
+    ///   variation of ζ_b, any cap), read by the kick as 2·max(c, force)/force (the state's and the law's own errors
+    ///   2ε inside);
+    /// - a norm entry (a, b), a ≠ b, off the nodes: the rule then integrates 1/‖x‖² unresolved, 2c·|(V†V)_ab|·ẑ_aẑ_b;
+    /// - a kick entry (a, b, k) off the nodes and off the kick: |(V†∂G_kV)_ba|·ẑ_aẑ_b.
+    /// The cap c puts every term whose frequency exceeds it off the nodes: the walk entries out of the walk, the norm
+    /// entries booked, the kick entries by Filon (exact moments at their own frequency on the slow envelope) unless
+    /// they leave the kick, smallest first in what is left. A cap is open where the walk's and the norm's terms fit
+    /// b. The rule's points: the integrand's turn 0.5τ·(c_k + 2W + decay) -- c_k the fastest kick entry on the nodes,
+    /// W the fastest walk entry (y's own turn, twice in ρ̂), the decay spread --, and for the Filon entries their
+    /// envelopes' interpolation, 0.5τ·(2W + decay). Among the open caps the cheapest by the measured costs
+    /// (`WALK_CYCLES`, `FILON_M2`): the bounds open the caps, the costs only choose. The drops are chosen again on what
+    /// the walk saw (`account`); here they only price the cap (a Fenwick sum over the entries ranked by bound).
+    fn allocate(&mut self, inp: &StepIn, floor: f64) {
+        let n = inp.n;
+        let tau = inp.tau;
+        let kc = inp.gk.len();
+        let slots = inp.grads.len();
+        let npp = self.lay.npp;
+        let np = self.pairs.len();
+        let nt = self.terms.len();
+        let nk = self.kfreq.len();
+        let unit = 1.0 / self.force.max(f64::MIN_POSITIVE);
+        let sa = &self.seen_a;
+        fit(&mut self.dvar, n);
+        for t in &self.terms {
+            self.dvar[t.a] += t.g.abs() * sa.z[t.b];
+        }
+        for p in 0..n {
+            self.dvar[p] = tau * (self.lam[p].im.abs() * sa.z[p] + self.dvar[p]);
+        }
+        let conv = 2.0 * sa.c.max(self.force) * unit;
+        self.tw.clear();
+        for t in &self.terms {
+            self.tw.push(conv * self.colnorm[t.a] * term_bound(t.g.abs(), t.omega.re.abs(), self.lam[t.a].im.abs(), sa.z[t.b], self.dvar[t.b], tau));
+        }
+        let ringc = 2.0 * sa.c * unit;
+        self.rw.clear();
+        self.sig.clear();
+        for (e, &(a, b)) in self.pairs.iter().enumerate() {
+            let zz = sa.zh[a] * sa.zh[b];
+            self.rw.push(ringc * self.metric[e] * zz);
+            for k in 0..slots {
+                self.sig.push(self.kf[e * slots + k] * zz * unit);
+            }
+        }
+        // the kick entries ranked by their bound, for the Fenwick sums
+        self.order.clear();
+        self.order.extend(0..nk);
+        {
+            let sig = &self.sig;
+            self.order.sort_by(|&i, &j| sig[i].total_cmp(&sig[j]));
+        }
+        self.krank.clear();
+        self.krank.resize(nk, 0);
+        for (r, &i) in self.order.iter().enumerate() {
+            self.krank[i] = r + 1;
+        }
+        fit(&mut self.fen_n, nk + 1);
+        fit(&mut self.fen_s, nk + 1);
+        let terms = &self.terms;
         self.cands.clear();
-        self.cands.extend_from_slice(&rates);
-        self.cands.push(f64::INFINITY);
-        self.cands.sort_by(f64::total_cmp);
+        self.cands.extend(terms.iter().map(|t| t.omega.re.abs()));
+        self.cands.extend_from_slice(&self.rate);
+        self.cands.extend(self.kfreq.iter().map(|f| f.abs()));
+        self.cands.push(0.0);
+        self.cands.sort_by(|a, b| b.total_cmp(a));
         self.cands.dedup();
-        let (mut best_cost, mut cap, mut m_best) = (f64::INFINITY, f64::INFINITY, 3usize);
-        let kept_len = self.kept.len();
-        let nr = self.cands.len() - 1;
-        let mut try_cap = |c: f64, spread: f64, nf: usize| {
-            let kappa = 0.5 * (2.0 * (spread + tone) + tone + decay) * tau;
-            let m = if nf > 0 { table.interp_points(kappa) } else { table.gauss_points(kappa) };
-            let cost = m as f64 * (40.0 + (kept_len - nf) as f64 * slots as f64) + nf as f64 * (4.0 * (m * m) as f64 + (m * slots) as f64);
+        let top = self.cands[0];
+        self.cands.retain(|&c| c > floor);
+        if self.cands.is_empty() {
+            self.cands.push(top);
+        }
+        let decay = 2.0 * (0..n).map(|p| self.lam[p].im.abs()).fold(0.0, larger);
+        let table = self.table.as_ref().unwrap();
+        let room = inp.tol;
+        let (mut ti, mut pi, mut ki, mut wsum, mut rsum) = (0usize, 0usize, 0usize, 0.0f64, 0.0f64);
+        let (mut best_cost, mut cap, mut m_best) = (f64::INFINITY, self.cands[0], 3usize);
+        for &c in &self.cands {
+            while ti < nt && terms[self.tord[ti]].omega.re.abs() > c {
+                wsum += self.tw[self.tord[ti]];
+                ti += 1;
+            }
+            while pi < np && self.rate[self.pord[pi]] > c {
+                rsum += self.rw[self.pord[pi]];
+                pi += 1;
+            }
+            while ki < nk && self.kfreq[self.kord[ki]].abs() > c {
+                let (r, v) = (self.krank[self.kord[ki]], self.sig[self.kord[ki]]);
+                let mut j = r;
+                while j <= nk {
+                    self.fen_n[j] += 1.0;
+                    self.fen_s[j] += v;
+                    j += j & j.wrapping_neg();
+                }
+                ki += 1;
+            }
+            if !(wsum + rsum <= room) {
+                break;
+            }
+            // the kick entries off the nodes that leave the kick: the most, smallest first, whose sum fits what is
+            // left (binary lifting on the Fenwick sums)
+            let (mut left, mut pos, mut k) = (room - wsum - rsum, 0usize, 0.0f64);
+            let mut step = (nk + 1).next_power_of_two();
+            while step > 0 {
+                let nx = pos + step;
+                if nx <= nk && self.fen_s[nx] <= left {
+                    pos = nx;
+                    left -= self.fen_s[nx];
+                    k += self.fen_n[nx];
+                }
+                step >>= 1;
+            }
+            let nf = ki as f64 - k;
+            let w = if ti < nt { terms[self.tord[ti]].omega.re.abs() } else { 0.0 };
+            let ck = if ki < nk { self.kfreq[self.kord[ki]].abs() } else { 0.0 };
+            let mut m = table.gauss_points(0.5 * tau * (ck + 2.0 * w + decay));
+            if nf > 0.0 {
+                m = m.max(table.interp_points(0.5 * tau * (2.0 * w + decay)));
+            }
+            let mf = m as f64;
+            let cost = WALK_CYCLES * mf * (40.0 + (nk - ki) as f64) + mf * mf + nf * (2.0 * FILON_M2 * mf * mf + mf);
             if cost < best_cost {
-                best_cost = cost;
-                cap = c;
-                m_best = m;
+                (best_cost, cap, m_best) = (cost, c, m);
             }
-        };
-        // self.cands: the distinct rates ascending, then ∞; rates above cands[i]: those of the sorted list after it
-        self.sorted.clear();
-        self.sorted.extend_from_slice(&rates);
-        self.sorted.sort_by(f64::total_cmp);
-        let nk = rates.len();
-        let mut j = 0;
-        for (i, &c) in self.cands.iter().enumerate() {
-            while j < nk && self.sorted[j] <= c {
-                j += 1;
-            }
-            let spread = if i < nr { c } else if nk > 0 { self.sorted[nk - 1] } else { 0.0 };
-            try_cap(c, spread, nk - j);
         }
+        self.cap = cap;
+        self.points = m_best;
+        // every pair's ρ̂ on the nodes; the pairs with a kick entry off them, their envelopes stored (`koff`)
+        self.kept.clear();
+        self.kept.extend_from_slice(&self.pairs);
         self.filon.clear();
-        let mut on_nodes = 0;
-        for i in 0..self.kept.len() {
-            let (a, b) = self.kept[i];
-            if rates[i] > cap {
+        self.koff.clear();
+        for (e, &(a, b)) in self.pairs.iter().enumerate() {
+            let fi = self.filon.len();
+            for k in 0..slots {
+                if self.kfreq[e * slots + k].abs() > cap {
+                    self.koff.push((fi, k, e * slots + k));
+                }
+            }
+            if self.koff.last().is_some_and(|o| o.0 == fi) {
                 self.filon.push((a, b));
-            } else {
-                self.kept[on_nodes] = (a, b);
-                on_nodes += 1;
             }
         }
-        self.kept.truncate(on_nodes);
-        self.rates = rates;
-        let m = m_best;
-        self.points = m;
+        // the entries on the walk: Ĝ ⊘ iω (regular) and Ĝ (for A), or the small list (|ω|τ < SMALL_TURN)
+        for v in [&mut self.gp_re, &mut self.gp_im, &mut self.ga_re, &mut self.ga_im] {
+            fit(v, kc * npp);
+        }
+        self.small.clear();
+        self.off.clear();
+        self.has_coupling = false;
+        for t in terms {
+            let off = t.omega.re.abs() > cap;
+            self.off.push(off);
+            if off {
+                continue;
+            }
+            self.has_coupling = true;
+            let pi = self.lay.pidx[t.e];
+            if t.omega.abs() * tau < SMALL_TURN {
+                self.small.push(Small { pi, la: self.lay.lpos[t.a], lb: self.lay.lpos[t.b], ki: t.ki, g: t.g, omega: t.omega });
+            } else {
+                let gq = t.g / C64::new(-t.omega.im, t.omega.re);
+                (self.gp_re[t.ki * npp + pi], self.gp_im[t.ki * npp + pi]) = (gq.re, gq.im);
+                (self.ga_re[t.ki * npp + pi], self.ga_im[t.ki * npp + pi]) = (t.g.re, t.g.im);
+            }
+        }
+    }
+
+    /// The account of the store as it stands, on what the walk saw (`seen`) over the span L from s_from: the entries
+    /// off the walk by `term_bound` with D_b = Σ|Δζ_b| on the nodes + L·Σ_{(b, c) off} |g|·Z_c (the nodes resolve every
+    /// entry on the walk; the entries off it move ζ_b by at most that), read by the kick as 2·max(c, force)/force;
+    /// the norm entries off the nodes, 2c·|(V†V)_ab|·ẑ_aẑ_b; over the force scale. In what is left of b the kick
+    /// entries off the nodes leave the kick smallest first, each by |(V†∂G_kV)_ba|·ẑ_aẑ_b over the force scale
+    /// (`kdrop`; the rest by Filon). The entries' part into `off_booked` (over ‖x(s_from)‖), the rest into `booked`. Returns the entries'
+    /// and the ring's part.
+    fn account(&mut self, span: f64, tol: f64) -> f64 {
+        let n = self.lam.len();
+        let unit = 1.0 / self.force.max(f64::MIN_POSITIVE);
+        let s = &self.seen;
+        fit(&mut self.dvar, n);
+        for (t, &off) in self.terms.iter().zip(&self.off) {
+            if off {
+                self.dvar[t.a] += t.g.abs() * s.z[t.b];
+            }
+        }
+        let mut walk = 0.0;
+        for (t, &off) in self.terms.iter().zip(&self.off) {
+            if off {
+                walk += self.colnorm[t.a] * term_bound(t.g.abs(), t.omega.re.abs(), self.lam[t.a].im.abs(), s.z[t.b], s.d[t.b] + span * self.dvar[t.b], span);
+            }
+        }
+        let walk = 2.0 * s.c.max(self.force) * unit * walk;
+        let mut ring = 0.0;
+        for (e, &(a, b)) in self.pairs.iter().enumerate() {
+            if self.rate[e] > self.cap {
+                ring += self.metric[e] * s.zh[a] * s.zh[b];
+            }
+        }
+        let ring = 2.0 * s.c * unit * ring;
+        // the drops among the kick entries off the nodes
+        let slots = self.kf.len() / self.pairs.len().max(1);
+        self.sig.clear();
+        for &(_, _, ke) in &self.koff {
+            let (a, b) = self.pairs[ke / slots];
+            self.sig.push(self.kf[ke] * s.zh[a] * s.zh[b] * unit);
+        }
+        let nf = self.koff.len();
+        self.order.clear();
+        self.order.extend(0..nf);
+        {
+            let sig = &self.sig;
+            self.order.sort_by(|&i, &j| sig[i].total_cmp(&sig[j]));
+        }
+        self.kdrop.clear();
+        self.kdrop.resize(nf, false);
+        let mut drops = 0.0;
+        for &f in &self.order {
+            if !(walk + ring + drops + self.sig[f] <= tol) {
+                break;
+            }
+            drops += self.sig[f];
+            self.kdrop[f] = true;
+        }
+        self.off_booked = walk;
+        self.booked = ring + drops;
+        walk + ring
+    }
+
+    /// The account checked (`account`): where the entries' and the ring's part fit b it stands (true; the drops then
+    /// take what is left). Else the allocation assumes the larger of what it assumed and what the walk saw, the cap
+    /// moves above the present one, and the walk goes again: the loop ends, at the top cap the part is zero.
+    fn settle(&mut self, inp: &StepIn, span: f64, floor: &mut f64) -> bool {
+        if self.account(span, inp.tol) <= inp.tol {
+            return true;
+        }
+        *floor = self.cap;
+        let (sa, s) = (&mut self.seen_a, &self.seen);
+        for (a, b) in sa.z.iter_mut().zip(&s.z) {
+            *a = a.max(*b);
+        }
+        for (a, b) in sa.zh.iter_mut().zip(&s.zh) {
+            *a = a.max(*b);
+        }
+        sa.c = sa.c.max(s.c);
+        false
+    }
+
+    /// The closed branch's account (`closed.rs`: every entry off the walk and every beat slot off the kick) on a piece
+    /// of span L from the state x (any frame: per-block phases leave |z| as it is), a rate in the kick's unit at the
+    /// piece's start. The free evolution gives the readings in closed form, |z_b(s)| = |z_b(0)|·e^{Im λ_b s}: Z_b =
+    /// |z_b(0)|/‖x‖ and D_b = Z_b·(1 − e^{Im λ_b L}) + L·Σ_{(b, c)} |g|·Z_c, by `term_bound`, read by the kick as
+    /// 2·max(c, force); the slots' own shares Σ_{k ≥ 1} ‖(Σ_a ẑ_a·k^k_ai)_i‖. Over the force scale. The step books it
+    /// times e^{−ln N} at the piece's end (the state's error and ẑ each grow as e^{−ln N/2}).
+    pub fn closed_account(&mut self, x: &[C64], span: f64) -> f64 {
+        let n = self.lam.len();
+        let slots = self.colk.len() / (3 * n);
+        let inv0 = 1.0 / x.iter().map(|c| c.norm_sqr()).sum::<f64>().sqrt();
+        self.y.clear();
+        self.y.resize(n, C64::ZERO);
+        for &(a, p) in &self.pairs {
+            self.y[a] = self.y[a].mul_add(self.w[a * n + p], x[p]);
+        }
+        let s = &mut self.seen;
+        s.reset(n);
+        for p in 0..n {
+            s.z[p] = self.y[p].abs() * inv0;
+        }
+        fit(&mut self.dvar, n);
+        for t in &self.terms {
+            self.dvar[t.a] += t.g.abs() * s.z[t.b];
+        }
+        for p in 0..n {
+            s.d[p] = s.z[p] * (1.0 - (self.lam[p].im * span).exp()) + span * self.dvar[p];
+        }
+        let mut eps = 0.0;
+        for t in &self.terms {
+            eps += self.colnorm[t.a] * term_bound(t.g.abs(), t.omega.re.abs(), self.lam[t.a].im.abs(), s.z[t.b], s.d[t.b], span);
+        }
+        let (mut c, mut shares) = ([0.0f64; 3], 0.0);
+        for si in 0..slots {
+            let mut ck = [0.0f64; 3];
+            for p in 0..n {
+                for (i, v) in ck.iter_mut().enumerate() {
+                    *v += s.z[p] * self.colk[(si * n + p) * 3 + i];
+                }
+            }
+            for i in 0..3 {
+                c[i] += ck[i];
+            }
+            if si > 0 {
+                shares += (ck[0] * ck[0] + ck[1] * ck[1] + ck[2] * ck[2]).sqrt();
+            }
+        }
+        let c = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt();
+        (2.0 * eps * c.max(self.force) + shares) / self.force.max(f64::MIN_POSITIVE)
+    }
+
+    /// The walk over the step's nodes from x0 on the allocation as it stands (`allocate`): the rule, the phases, the
+    /// node store, the walk's rests and what the account reads (`seen_node`).
+    fn walk_nodes(&mut self, inp: &StepIn) {
+        self.walk_err = 0.0;
+        self.rem_err = 0.0;
+        let tau = inp.tau;
+        let kc = inp.gk.len();
+        let slots = inp.grads.len();
+        let (ns, npp) = (self.lay.ns, self.lay.npp);
+        let m = self.points;
         {
             let rule = crate::quadrature::rule(m);
             self.g_t.clear();
@@ -1628,6 +1945,11 @@ impl Kernel {
         self.node_small.extend_from_slice(&self.small_prev);
         self.node_e[..ns].fill(1.0);
         self.node_e[ns..2 * ns].fill(0.0);
+        let inv0 = 1.0 / norm0.sqrt();
+        self.seen.reset(inp.n);
+        self.prev.clear();
+        self.prev.resize(ns, C64::ZERO);
+        seen_node(&mut self.seen, &mut self.prev, l, (&wk.yr, &wk.yi), (&self.node_e[..ns], &self.node_e[ns..2 * ns]), norm0, inv0, &self.colsum, true);
         let mut s_prev = 0.0;
         let mut gauss_i = 0usize;
         for ti in 0..nt {
@@ -1668,6 +1990,7 @@ impl Kernel {
             if self.has_coupling {
                 self.walk_err = self.walk_err.max(node_rest(l, &self.v_r, &self.v_i, wk, nrm, ad));
             }
+            seen_node(&mut self.seen, &mut self.prev, l, (&wk.yr, &wk.yi), (&wk.er, &wk.ei), nrm, inv0, &self.colsum, false);
             self.node_s.push(s);
             self.node_ln.push((nrm / norm0).ln());
             self.node_y[i * 2 * ns..i * 2 * ns + ns].copy_from_slice(&wk.yr[..ns]);
@@ -1825,7 +2148,22 @@ impl Kernel {
     /// back to every earlier one (the partial gaps at s_a with their own Ω₂ from A(s_a)), Ω₂ from the gap's start state
     /// as the walk does; the nodes' y, ln N/N(s_a), and on the Gauss nodes ρ̂ (the pairs on the nodes) and the
     /// Filon envelopes are the new state's. Its rests into `rem_err`. The next piece is then read as the first was.
+    /// The account is the new state's, on what the carry saw from s_a on (`settle`); where it does not fit b the
+    /// allocation is widened and the same walk goes again (`allocate`, `walk_nodes`), then the carry.
     pub fn restart(&mut self, inp: &StepIn, sa: f64, x: &[C64]) {
+        let mut floor = f64::NEG_INFINITY;
+        loop {
+            self.carry(inp, sa, x);
+            if self.settle(inp, inp.tau - sa, &mut floor) {
+                break;
+            }
+            self.allocate(inp, floor);
+            self.walk_nodes(inp);
+        }
+    }
+
+    /// `restart`'s carry of the new state over the store.
+    fn carry(&mut self, inp: &StepIn, sa: f64, x: &[C64]) {
         let n = inp.n;
         let (ns, npp) = (self.lay.ns, self.lay.npp);
         let m = self.points;
@@ -1855,6 +2193,11 @@ impl Kernel {
         }
         bmv(l, &self.v_r, &self.v_i, &wk.zr, &wk.zi, &mut wk.xr, &mut wk.xi);
         self.norm0 = wk.xr[..ns].iter().zip(&wk.xi[..ns]).map(|(a, b)| a * a + b * b).sum();
+        let inv0 = 1.0 / self.norm0.sqrt();
+        self.seen.reset(n);
+        self.prev.clear();
+        self.prev.resize(ns, C64::ZERO);
+        seen_node(&mut self.seen, &mut self.prev, l, (&wk.ya_r, &wk.ya_i), (&wk.er, &wk.ei), self.norm0, inv0, &self.colsum, true);
         // the partial gap [s_k, s_a]: Ω₁ = M(s_a) − M(s_k) (with the small entries' series), A(s_a)
         if self.has_coupling {
             let mk = &self.node_m[k * 2 * npp..(k + 1) * 2 * npp];
@@ -1871,7 +2214,7 @@ impl Kernel {
                 wk.ap_i[sm.pi] += now.im;
             }
         }
-        // the pairs on the nodes: the walk's (`keep`), their bounds hold for the new state too (`run`, step 4)
+        // the pairs on the nodes: the walk's (`keep`); the account is the new state's (`restart`)
         let mut rest = 0.0f64;
         let gom = |i: usize| pairs_at(&self.gap_om, i, npp);
         let gaa = |i: usize| pairs_at(&self.gap_a, i, npp);
@@ -1894,6 +2237,7 @@ impl Kernel {
             if self.has_coupling {
                 rest = rest.max(node_rest(l, &self.v_r, &self.v_i, wk, nrm, ad));
             }
+            seen_node(&mut self.seen, &mut self.prev, l, (&wk.yr, &wk.yi), (&wk.er, &wk.ei), nrm, inv0, &self.colsum, false);
             for i in k + 2..nodes {
                 if self.has_coupling {
                     let ((a_r, a_i), (b_r, b_i)) = (gaa(i - 1), gaa(i));
@@ -1903,6 +2247,7 @@ impl Kernel {
                 if self.has_coupling {
                     rest = rest.max(node_rest(l, &self.v_r, &self.v_i, wk, nrm, ad));
                 }
+                seen_node(&mut self.seen, &mut self.prev, l, (&wk.yr, &wk.yi), (&wk.er, &wk.ei), nrm, inv0, &self.colsum, false);
             }
         }
         // back from s_a, its own sum
@@ -2020,40 +2365,45 @@ impl Kernel {
                 self.sums[si * nn + a * n + b] = C64::new(self.sp_r[q], self.sp_i[q]);
             }
         }
-        // the Filon pairs
-        let nfp = self.filon.len();
-        if nfp > 0 {
+        // the kick entries off the nodes: their node sums out; those in the kick by Filon at their own frequency
+        // ϖ = Re(λ_a − λ_b) + ν_k on the pair's envelope, the slot's phase P_k a constant (moments shared between
+        // entries of one frequency, conjugate between opposite ones)
+        let nfo = self.koff.len();
+        if nfo > 0 {
             let (c, h) = (0.5 * (ue + ua), 0.5 * (ue - ua));
             shifted_legendre(c, h, m, &mut self.shift);
             self.pw.clear();
-            self.pw.resize(nfp * m, C64::ZERO);
-            for fi in 0..nfp {
+            self.fcache.clear();
+            for f in 0..nfo {
+                let (fi, k, ke) = self.koff[f];
                 let (a, b) = self.filon[fi];
-                let delta = (self.lam[a] - self.lam[b]).re;
-                if let Some(rj) = self.filon[..fi].iter().position(|&(c, d)| c == b && d == a) {
-                    // the opposite pair turns the other way: its weights conjugate
-                    for i in 0..m {
-                        self.pw[fi * m + i] = self.pw[rj * m + i].conj();
-                    }
-                } else {
-                    filon_moments(-delta * tau * 0.5, c, h, m, &self.shift, &mut self.bes, &mut self.bc, &mut self.q);
-                    self.il_a.clear();
-                    self.il_a.extend(self.q.iter().map(|c| c.re));
-                    self.il_e.clear();
-                    self.il_e.extend(self.q.iter().map(|c| c.im));
-                    lagrange_sums(&self.g_t[..m], &self.g_w[..m], &self.il_a, Some(&self.il_e), &mut self.lrow, &mut self.wpart_f, &mut self.lim);
-                    for i in 0..m {
-                        self.pw[fi * m + i] = C64::new(self.wpart_f[i], self.lim[i]);
-                    }
+                self.sums[k * nn + a * n + b] = C64::ZERO;
+                if self.kdrop[f] {
+                    continue;
                 }
-                let shift = C64::cis(-delta * tau * 0.5).scale(0.5 * tau);
-                for si in 0..slots {
-                    let mut acc = C64::ZERO;
-                    for i in 0..m {
-                        acc = acc.mul_add(self.pw[fi * m + i], self.env[fi * m + i] * self.g_hk[i * slots + si]);
+                let om = self.kfreq[ke];
+                let (at, conj) = match self.fcache.iter().find(|q| q.0 == om || q.0 == -om) {
+                    Some(&(w, at)) => (at, w != om),
+                    None => {
+                        let at = self.pw.len();
+                        filon_moments(-om * tau * 0.5, c, h, m, &self.shift, &mut self.bes, &mut self.bc, &mut self.q);
+                        self.il_a.clear();
+                        self.il_a.extend(self.q.iter().map(|c| c.re));
+                        self.il_e.clear();
+                        self.il_e.extend(self.q.iter().map(|c| c.im));
+                        lagrange_sums(&self.g_t[..m], &self.g_w[..m], &self.il_a, Some(&self.il_e), &mut self.lrow, &mut self.wpart_f, &mut self.lim);
+                        self.pw.extend((0..m).map(|i| C64::new(self.wpart_f[i], self.lim[i])));
+                        self.fcache.push((om, at));
+                        (at, false)
                     }
-                    self.sums[si * nn + a * n + b] += shift * acc;
+                };
+                let mut acc = C64::ZERO;
+                for i in 0..m {
+                    let w = if conj { self.pw[at + i].conj() } else { self.pw[at + i] };
+                    acc = acc.mul_add(w, self.env[fi * m + i]);
                 }
+                let ph = if k == 0 { C64::ONE } else { inp.gk[k - 1].2 };
+                self.sums[k * nn + a * n + b] += C64::cis(-om * tau * 0.5).scale(0.5 * tau) * acc * ph;
             }
         }
         self.kick_from_sums(inp, slots);

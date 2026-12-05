@@ -322,8 +322,8 @@ impl Step {
 
     /// The step by the known-frequency kernel (`kernel.rs`): the reference's half flow, the middle node, the predicted
     /// path momentum and its Doppler frame; the propagation on [0, τ] in pieces split at the jumps -- the closed form
-    /// where no coupling slot is active or every active one fits the room b (`Kernel::slots_off`; `closed.rs`), else
-    /// the kernel's one walk over the step, every piece read from
+    /// where no coupling slot is active or the account with every entry off fits the room b on the piece's state
+    /// (`Kernel::closed_account`; `closed.rs`), else the kernel's one walk over the step, every piece read from
     /// it by its nodes' partial weights and after a jump the same walk carried from the new state (`Kernel::restart`),
     /// whatever the sizes and whether the step reads or not; the photons; the diffusion in one pass over the middle node's jump elements on the middle state; the Brownian increment and the second
     /// half flow.
@@ -413,26 +413,29 @@ impl Step {
         // The kick's unit per unit time (`kernel::force_scale`): the closed form's and the kernel's kick errors are
         // booked in it times the piece's length.
         let force = crate::kernel::force_scale(&grads);
-        // The beat slots whose bounds fit the room b leave the step (`Kernel::slots_off`), booked by those bounds on
-        // every piece; the decomposition they are read in is the step's (both branches take it from here). A step
-        // whose every slot leaves is time-independent: the closed branch.
+        // The coupled branch's one input for the whole step: [0, τ] from the step's start state, the slots' phases at
+        // s = 0. Its pieces are read from the one walk in absolute time (`Kernel::walk`, then `Kernel::restart` after
+        // each jump).
+        let x_start = x0.clone();
+        let whole_in = StepIn { n, blocks: &ctx.blocks, g0: &g0, gk: active.iter().map(|&k| (mid.generator(k), nu[k], phase(k, -0.5))).collect(), grads: grads.clone(), tau, x0: &x_start, tol };
+        // The step's decomposition and term table (`Kernel::terms`), both branches read in it. The closed branch is
+        // the walk with every entry off and the slots off the kick: taken while its account on the piece's state fits
+        // the room b (`Kernel::closed_account`, at every piece), else the walk.
         let decomposed = !active.is_empty();
-        let mut off = Vec::new();
+        let mut coupled = false;
         if decomposed {
-            let probe = StepIn { n, blocks: &ctx.blocks, g0: &g0, gk: active.iter().map(|&k| (mid.generator(k), nu[k], phase(k, -0.5))).collect(), grads: grads.clone(), tau, x0: &x0, tol };
             KERNELS.with(|kk| {
                 let kern = &mut kk.borrow_mut().0;
-                kern.decompose(&probe);
-                kern.slots_off(&probe, force, &mut off);
+                kern.decompose(&whole_in);
+                kern.terms(&whole_in);
+                coupled = kern.closed_account(&x0, tau) > tol;
             });
             let cubes: usize = ctx.blocks.iter().map(|b| b.len().pow(3)).sum();
-            work += 8.0 * (n * n * n) as f64 * COMPLEX + (2 * active.len() * cubes) as f64 * COMPLEX;
+            // the decomposition, the couplings W·G_k·V (2·m_b³ per slot) and the forms and columns (9·m_b³ per slot)
+            work += 8.0 * (n * n * n) as f64 * COMPLEX + ((2 * active.len() + 9 * grads.len()) * cubes) as f64 * COMPLEX;
         }
-        let active: Vec<usize> = active.iter().zip(&off).filter(|(_, &o)| !o).map(|(&k, _)| k).collect();
-        grads.truncate(1);
-        for &k in &active {
-            grads.push([mid.gradient(0, k), mid.gradient(1, k), mid.gradient(2, k)]);
-        }
+        let grads0 = vec![grads[0]];
+        let mut stored = false;
         let mut stream = Stream::new(ctx.seed, Purpose::Jump(state.jumps), ctx.trajectory);
         let mut log_threshold = stream.uniform().ln();
         let (mut s_a, mut x_a, mut law_a) = (0.0f64, x0, state.log_norm);
@@ -443,21 +446,6 @@ impl Step {
         let mut next_stop = 0usize;
         let mut buf: Vec<C64> = Vec::with_capacity(n);
         let mut pieces = 0usize;
-        // The coupled branch's one input for the whole step: [0, τ] from the step's start state, the slots' phases at
-        // s = 0. Its pieces are read from the one walk in absolute time (`Kernel::run`, then `Kernel::restart` after
-        // each jump).
-        let x_start = x_a.clone();
-        let whole_in = StepIn {
-            n,
-            blocks: &ctx.blocks,
-            g0: &g0,
-            gk: active.iter().map(|&k| (mid.generator(k), nu[k], phase(k, -0.5))).collect(),
-            grads: grads.clone(),
-            tau,
-            x0: &x_start,
-            tol,
-        };
-        let coupled = !whole_in.gk.is_empty();
         tp = parts::mark(Part::SetUp, tp);
         loop {
             pieces += 1;
@@ -475,12 +463,18 @@ impl Step {
                         *c = *c * C64::cis(-centre[p] * s);
                     }
                 };
+                // the closed branch's account on this piece's state (`Kernel::closed_account`); past b the walk
+                let len = tau - s_a;
+                let acc = if decomposed && !coupled { kern.closed_account(&x_a, len) } else { 0.0 };
+                if acc > tol {
+                    coupled = true;
+                }
                 if !coupled {
-                    // No coupling in the step: the kernel's closed-form limit, on the piece [s_a, τ] in its own time.
+                    // No coupling in the step, or every entry off: the kernel's closed-form limit, on the piece [s_a, τ]
+                    // in its own time.
                     parts::count(Part::ClosedBranch);
-                    let len = tau - s_a;
                     let x_seg = x_a.clone();
-                    let inp = StepIn { n, blocks: &ctx.blocks, g0: &g0, gk: Vec::new(), grads: grads.clone(), tau: len, x0: &x_seg, tol };
+                    let inp = StepIn { n, blocks: &ctx.blocks, g0: &g0, gk: Vec::new(), grads: grads0.clone(), tau: len, x0: &x_seg, tol };
                     if s_a == 0.0 {
                         if !decomposed {
                             kern.decompose(&inp);
@@ -521,9 +515,9 @@ impl Step {
                         xm = Some(x);
                     }
                     let law = closed.x_at(end, &mut buf);
-                    // the piece's own account: the closed form's estimate and the slots left out, their bound over the
-                    // norm at the piece's start taken to its end (e^{−ln N/2}), at least b
-                    kernel_err += (closed.est + kern.slot_booked * (-0.5 * law).exp()).max(tol) * end;
+                    // the piece's own account: the closed form's estimate and the entries and slots left out, their
+                    // bound at the piece's start taken to its end (e^{−ln N}), at least b
+                    kernel_err += (closed.est + acc * (-law).exp()).max(tol) * end;
                     let mut x = buf.clone();
                     back(&centre, &mut x, end);
                     parts::mark(Part::StatesAt, q);
@@ -532,13 +526,14 @@ impl Step {
                 // The coupled branch: the walk from the step's start, or after a jump the same walk carried from the
                 // new state (`restart`); then the piece [s_a, end] read from it, all in the step's absolute time.
                 parts::count(Part::CoupledBranch);
-                if s_a == 0.0 {
+                if !stored {
                     kern.walk(&whole_in);
+                    stored = true;
                     q = parts::mark(Part::CoupledKernel, q);
-                    // the walk's nodes, and the pairs' forms V†∂_iG_kV block by block (2·m_b³ per slot and axis)
-                    let cubes: usize = ctx.blocks.iter().map(|b| b.len().pow(3)).sum();
-                    work += (kern.points.max(1) * (whole_in.gk.len() + 4) * n * n + 6 * whole_in.grads.len() * cubes) as f64 * COMPLEX;
-                } else {
+                    // the walk's nodes
+                    work += (kern.points.max(1) * (whole_in.gk.len() + 4) * n * n) as f64 * COMPLEX;
+                }
+                if s_a > 0.0 {
                     let xk: Vec<C64> = x_a.iter().enumerate().map(|(p, c)| *c * C64::cis(kern.centre[p] * s_a)).collect();
                     kern.restart(&whole_in, s_a, &xk);
                     q = parts::mark(Part::Remainder, q);
@@ -580,7 +575,7 @@ impl Step {
                 // the norm at the piece's start, taken to its end by e^{−ln N/2}), at least b, the sums' own; and the
                 // rests of the walk it reads (the walk from the step's start, or the walk again after the jump)
                 let rest = if s_a == 0.0 { kern.walk_err } else { kern.rem_err };
-                kernel_err += ((kern.booked + kern.slot_booked * (-0.5 * law).exp()).max(tol) + rest) * (end - s_a);
+                kernel_err += ((kern.booked + kern.off_booked * (-0.5 * law).exp()).max(tol) + rest) * (end - s_a);
                 let mut x = buf.clone();
                 back(&centre, &mut x, end);
                 parts::mark(Part::StatesAt, q);
