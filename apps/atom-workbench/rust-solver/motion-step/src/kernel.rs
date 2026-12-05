@@ -789,15 +789,31 @@ pub(crate) fn force_scale(grads: &[[&[C64]; 3]]) -> f64 {
 }
 
 /// The smallest Legendre degree L with Σ_{l ≥ L}(2l + 1)|j_l(κ)| ≤ tol (`quadrature::tail`): how far e^{iκt} on
-/// [−1, 1] reaches in Legendre degree at that accuracy.
+/// [−1, 1] reaches in Legendre degree at that accuracy. The bound falls with L past κ (its first term and its ratio
+/// both do), so the first L within tol is found by doubling the step from κ − ½ and halving back: O(log) bounds
+/// rather than one per degree (a fast turn needs ~κ^{1/3} degrees past κ).
 pub(crate) fn tail_degree(kappa: f64, tol: f64) -> usize {
-    let mut l = (kappa - 0.5).ceil().max(0.0) as usize;
-    if kappa > 0.0 {
-        while crate::quadrature::tail(kappa, l) > tol {
-            l += 1;
+    let lo0 = (kappa - 0.5).ceil().max(0.0) as usize;
+    if !(kappa > 0.0) || crate::quadrature::tail(kappa, lo0) <= tol {
+        return lo0;
+    }
+    // tail(lo) > tol ≥ tail(hi)
+    let (mut lo, mut step) = (lo0, 1usize);
+    let mut hi = lo0 + step;
+    while crate::quadrature::tail(kappa, hi) > tol {
+        lo = hi;
+        step *= 2;
+        hi = lo0 + step;
+    }
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if crate::quadrature::tail(kappa, mid) > tol {
+            lo = mid;
+        } else {
+            hi = mid;
         }
     }
-    l
+    hi
 }
 
 /// P_0 … P_{m−1}(x) into `out` (the three-term recurrence).
@@ -922,11 +938,26 @@ fn shifted_legendre(c: f64, h: f64, m: usize, a: &mut Vec<f64>) {
 
 /// j_0 … j_{m−1}(x), x > 0, into `out`: Miller's backward recurrence j_{n−1} = (2n + 1)/x·j_n − j_{n+1} from a degree
 /// past which Σ(2n + 1)|j_n| is below 1e-20 (`tail_degree`), normalised by Σ(2n + 1)j_n² = 1 and signed by j_0 or j_1
-/// (the larger). Neutral where n < x, decaying beyond: accurate to rounding for every x; O(max(m, x)).
-fn spherical_bessel(x: f64, m: usize, out: &mut Vec<f64>) {
-    let top = m.max(tail_degree(x, 1e-20)) + 8;
+/// (the larger). Neutral where n < x, decaying beyond: accurate to rounding for every x; O(max(m, x)). Where every
+/// degree asked is below x − 1 (a fast turn on a short piece), the upward recurrence j_{n+1} = (2n + 1)/x·j_n − j_{n−1}
+/// from j_0 = sin x/x, j_1 = sin x/x² − cos x/x instead: neutral in that range too, and O(m) rather than O(x).
+pub(crate) fn spherical_bessel(x: f64, m: usize, out: &mut Vec<f64>) {
     out.clear();
     out.resize(m, 0.0);
+    if x > m as f64 + 1.0 {
+        let (sn, cs) = x.sin_cos();
+        if m > 0 {
+            out[0] = sn / x;
+        }
+        if m > 1 {
+            out[1] = sn / (x * x) - cs / x;
+        }
+        for n in 1..m.saturating_sub(1) {
+            out[n + 1] = (2 * n + 1) as f64 / x * out[n] - out[n - 1];
+        }
+        return;
+    }
+    let top = m.max(tail_degree(x, 1e-20)) + 8;
     let (mut next, mut cur, mut sum) = (0.0f64, 1.0f64, 0.0f64);
     let mut f1 = 0.0;
     for n in (0..=top).rev() {
@@ -1061,6 +1092,16 @@ impl RuleTable {
     }
 }
 
+/// The indices of `keys` into `order`, largest key first, equal keys by index (the stable order), sorted on the
+/// keys copied beside them (`keyed`, contiguous) rather than through the index.
+fn fastest_first(keys: impl Iterator<Item = f64>, keyed: &mut Vec<(f64, usize)>, order: &mut Vec<usize>) {
+    keyed.clear();
+    keyed.extend(keys.enumerate().map(|(i, k)| (k, i)));
+    keyed.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    order.clear();
+    order.extend(keyed.iter().map(|k| k.1));
+}
+
 /// One entry of the term table (`Kernel::terms`): the walk's coupling entry (a, b, k), g = −i·P_k·Ĝ_k[a][b]
 /// (Ĝ_k = W G_k V), its frequency ω = λ_a − λ_b − ν_k, its pair's number.
 #[derive(Clone, Copy, Debug)]
@@ -1113,9 +1154,10 @@ fn seen_node(seen: &mut Seen, prev: &mut [C64], l: &Lay, y: (&[f64], &[f64]), e:
     for (j, &p) in l.perm.iter().enumerate() {
         let m = (e.0[j] * e.0[j] + e.1[j] * e.1[j]).sqrt() * inv0;
         let zeta = C64::new(y.0[j] * m, y.1[j] * m);
-        let a = zeta.abs();
+        // magnitudes of order one over ‖x(s_from)‖: the plain square roots, no hypot
+        let a = zeta.norm_sqr().sqrt();
         if !first {
-            seen.d[p] += (zeta - prev[j]).abs();
+            seen.d[p] += (zeta - prev[j]).norm_sqr().sqrt();
         }
         prev[j] = zeta;
         seen.z[p] = seen.z[p].max(a);
@@ -1228,6 +1270,9 @@ pub(crate) struct Kernel {
     sums: Vec<C64>,
     sp_r: Vec<f64>,
     sp_i: Vec<f64>,
+    /// A slot's factors at the Gauss nodes, w_i·H_k P_k (`node_sums`).
+    cw_r: Vec<f64>,
+    cw_i: Vec<f64>,
     slab: Vec<C64>,
     tmp: Vec<C64>,
     y: Vec<C64>,
@@ -1253,9 +1298,11 @@ pub(crate) struct Kernel {
     colnorm: Vec<f64>,
     /// ‖w_a‖, row a of W = V⁻¹ in its block: |z_a| = |(W x)_a| ≤ ‖w_a‖·‖x‖ at every s.
     wnorm: Vec<f64>,
-    /// A block's ∂G·V (`terms`).
+    /// A block's ∂G·V and ∂G†·V, and V in the block (`terms`).
     form_t: Vec<C64>,
+    form_v: Vec<C64>,
     cands: Vec<f64>,
+    keyed: Vec<(f64, usize)>,
     pw: Vec<C64>,
     /// The Filon moments' frequencies computed on the piece and their place in `pw`.
     fcache: Vec<(f64, usize)>,
@@ -1400,9 +1447,7 @@ impl Kernel {
         }
         self.tmp = tmp;
         let terms = &self.terms;
-        self.tord.clear();
-        self.tord.extend(0..terms.len());
-        self.tord.sort_by(|&i, &j| terms[j].omega.re.abs().total_cmp(&terms[i].omega.re.abs()));
+        fastest_first(terms.iter().map(|t| t.omega.re.abs()), &mut self.keyed, &mut self.tord);
         self.rate.clear();
         self.metric.clear();
         let block_of = &self.block_of;
@@ -1410,37 +1455,54 @@ impl Kernel {
             self.rate.push((self.lam[a] - self.lam[b]).re.abs());
             self.metric.push(if a == b { 0.0 } else { blocks[block_of[a]].iter().fold(C64::ZERO, |s, &r| s.mul_add(self.v[r * n + a].conj(), self.v[r * n + b])).abs() });
         }
-        let rate = &self.rate;
-        self.pord.clear();
-        self.pord.extend(0..self.pairs.len());
-        self.pord.sort_by(|&i, &j| rate[j].total_cmp(&rate[i]));
+        fastest_first(self.rate.iter().copied(), &mut self.keyed, &mut self.pord);
         // the kick entries' forms block by block (the pairs: per block, a then b over the block), T = ∂G·V then V†T,
         // and the columns ‖∂G v_a‖ (T's) and ‖∂G† v_a‖: 3·m_b³ per slot and axis
         fit(&mut self.kf, self.pairs.len() * slots);
         fit(&mut self.colk, slots * n * 3);
+        // over ∂G's nonzero entries only (a block, slot or axis without one adds nothing)
         let mut at = 0;
         for block in blocks {
             let mb = block.len();
-            self.form_t.clear();
-            self.form_t.resize(mb * mb, C64::ZERO);
+            // V in the block, [q][a]
+            self.form_v.clear();
+            for &q in block {
+                self.form_v.extend(block.iter().map(|&a| self.v[q * n + a]));
+            }
             for ax in 0..3 {
                 for (si, gr) in inp.grads.iter().enumerate() {
                     let g = &gr[ax];
+                    self.form_t.clear();
+                    self.form_t.resize(2 * mb * mb, C64::ZERO);
+                    let (t, td) = self.form_t.split_at_mut(mb * mb);
+                    let mut any = false;
                     for (pi, &p) in block.iter().enumerate() {
-                        for (ai, &a) in block.iter().enumerate() {
-                            self.form_t[pi * mb + ai] = block.iter().fold(C64::ZERO, |t, &q| t.mul_add(g[p * n + q], self.v[q * n + a]));
+                        for (qi, &q) in block.iter().enumerate() {
+                            let x = g[p * n + q];
+                            if x == C64::ZERO {
+                                continue;
+                            }
+                            any = true;
+                            // (∂G V)_pa += G_pq V_qa; (∂G† V)_qa += conj(G_pq) V_pa
+                            let (vq, vp) = (&self.form_v[qi * mb..(qi + 1) * mb], &self.form_v[pi * mb..(pi + 1) * mb]);
+                            for ((tp, tq), (a, b)) in t[pi * mb..(pi + 1) * mb].iter_mut().zip(td[qi * mb..(qi + 1) * mb].iter_mut()).zip(vq.iter().zip(vp)) {
+                                *tp = tp.mul_add(x, *a);
+                                *tq = tq.mul_add(x.conj(), *b);
+                            }
                         }
                     }
+                    if !any {
+                        continue;
+                    }
                     for (ai, &a) in block.iter().enumerate() {
-                        let mut gv = 0.0;
-                        let mut gdv = 0.0;
-                        for (pi, &p) in block.iter().enumerate() {
-                            gv += self.form_t[pi * mb + ai].norm_sqr();
-                            gdv += block.iter().fold(C64::ZERO, |t, &q| t.mul_add(g[q * n + p].conj(), self.v[q * n + a])).norm_sqr();
+                        let (mut gv, mut gdv) = (0.0, 0.0);
+                        for pi in 0..mb {
+                            gv += t[pi * mb + ai].norm_sqr();
+                            gdv += td[pi * mb + ai].norm_sqr();
                         }
                         self.colk[(si * n + a) * 3 + ax] = 0.5 * (gv.sqrt() + gdv.sqrt());
-                        for (bi, &b) in block.iter().enumerate() {
-                            let mba = block.iter().enumerate().fold(C64::ZERO, |t, (pi, &p)| t.mul_add(self.v[p * n + b].conj(), self.form_t[pi * mb + ai]));
+                        for bi in 0..mb {
+                            let mba = (0..mb).fold(C64::ZERO, |s, pi| s.mul_add(self.form_v[pi * mb + bi].conj(), t[pi * mb + ai]));
                             self.kf[(at + ai * mb + bi) * slots + si] += mba.norm_sqr();
                         }
                     }
@@ -1457,10 +1519,7 @@ impl Kernel {
             self.kfreq.push(d);
             self.kfreq.extend(inp.gk.iter().map(|g| d + g.1));
         }
-        let kfreq = &self.kfreq;
-        self.kord.clear();
-        self.kord.extend(0..kfreq.len());
-        self.kord.sort_by(|&i, &j| kfreq[j].abs().total_cmp(&kfreq[i].abs()));
+        fastest_first(self.kfreq.iter().map(|f| f.abs()), &mut self.keyed, &mut self.kord);
         fit(&mut self.colsum, self.lay.ns * 3);
         for (j, &p) in self.lay.perm.iter().enumerate() {
             for si in 0..slots {
@@ -2278,6 +2337,39 @@ impl Kernel {
     }
 }
 
+/// Σ_i c_i·ρ̂_i on every pair place (ρ̂_i the Gauss node i's pairs in `rho`, real parts then imaginary, 2·npp
+/// apiece) into `out`: four registers of places at a time held over all the nodes (`node_sums_k`), the nodes in
+/// their order for each place.
+fn node_sums(rho: &[f64], npp: usize, c_r: &[f64], c_i: &[f64], out_r: &mut [f64], out_i: &mut [f64]) {
+    let mut q = 0;
+    while q + 4 * LANES <= npp {
+        node_sums_k::<4>(rho, npp, q, c_r, c_i, out_r, out_i);
+        q += 4 * LANES;
+    }
+    while q < npp {
+        node_sums_k::<1>(rho, npp, q, c_r, c_i, out_r, out_i);
+        q += LANES;
+    }
+}
+
+#[inline(always)]
+fn node_sums_k<const K: usize>(rho: &[f64], npp: usize, q0: usize, c_r: &[f64], c_i: &[f64], out_r: &mut [f64], out_i: &mut [f64]) {
+    let (mut ar, mut ai) = ([F4::zero(); K], [F4::zero(); K]);
+    for (i, (&cr, &ci)) in c_r.iter().zip(c_i).enumerate() {
+        let (cr, ci) = (F4::splat(cr), F4::splat(ci));
+        let base = i * 2 * npp + q0;
+        for k in 0..K {
+            let (r_r, r_i) = (F4::load(rho, base + k * LANES), F4::load(rho, base + npp + k * LANES));
+            ar[k] = ci.fnma(r_i, cr.fma(r_r, ar[k]));
+            ai[k] = ci.fma(r_r, cr.fma(r_i, ai[k]));
+        }
+    }
+    for k in 0..K {
+        ar[k].store(out_r, q0 + k * LANES);
+        ai[k].store(out_i, q0 + k * LANES);
+    }
+}
+
 /// What `restart` writes at a node: y, ln N/N(s_a), and on a Gauss node ρ̂ and the Filon envelopes (`gauss_node`);
 /// it returns ‖x‖² there.
 struct StoreAt<'a> {
@@ -2344,18 +2436,16 @@ impl Kernel {
         }
         fit(&mut self.sp_r, slots * npp);
         fit(&mut self.sp_i, slots * npp);
-        for i in 0..m {
-            let (rr, ri) = (&self.g_rho[i * 2 * npp..i * 2 * npp + npp], &self.g_rho[i * 2 * npp + npp..(i + 1) * 2 * npp]);
-            for si in 0..slots {
+        for si in 0..slots {
+            self.cw_r.clear();
+            self.cw_i.clear();
+            for i in 0..m {
                 let c = self.g_hk[i * slots + si].scale(self.wpart[i]);
-                let (c_r, c_i) = (F4::splat(c.re), F4::splat(c.im));
-                let (acc_r, acc_i) = (&mut self.sp_r[si * npp..(si + 1) * npp], &mut self.sp_i[si * npp..(si + 1) * npp]);
-                for q in (0..npp).step_by(LANES) {
-                    let (r_r, r_i) = (F4::load(rr, q), F4::load(ri, q));
-                    c_i.fnma(r_i, c_r.fma(r_r, F4::load(acc_r, q))).store(acc_r, q);
-                    c_i.fma(r_r, c_r.fma(r_i, F4::load(acc_i, q))).store(acc_i, q);
-                }
+                self.cw_r.push(c.re);
+                self.cw_i.push(c.im);
             }
+            let (out_r, out_i) = (&mut self.sp_r[si * npp..(si + 1) * npp], &mut self.sp_i[si * npp..(si + 1) * npp]);
+            node_sums(&self.g_rho, npp, &self.cw_r, &self.cw_i, out_r, out_i);
         }
         self.sums.clear();
         self.sums.resize(slots * nn, C64::ZERO);

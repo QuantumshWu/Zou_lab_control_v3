@@ -559,3 +559,36 @@ fn filon_moments_match_a_fine_rule_on_any_piece_and_turn() {
         }
     }
 }
+
+#[test]
+fn the_tail_degree_is_the_first_degree_within_tol() {
+    // the doubling search against the degree-by-degree scan
+    for &tol in &[1e-3, 4.1e-4, 1e-8, 1e-14] {
+        for i in 0..400 {
+            let kappa = 1e-3 * 1.05f64.powi(i);
+            let mut l = (kappa - 0.5).ceil().max(0.0) as usize;
+            while crate::quadrature::tail(kappa, l) > tol {
+                l += 1;
+            }
+            assert_eq!(tail_degree(kappa, tol), l, "κ {kappa} tol {tol}");
+        }
+    }
+}
+
+#[test]
+fn the_upward_bessel_values_match_millers() {
+    // past x > m + 1 the upward recurrence, against Miller's from far past x (asked for more degrees than x)
+    let (mut up, mut miller) = (Vec::new(), Vec::new());
+    for &x in &[3.5, 12.0, 40.0, 151.0, 2500.0, 1.0e5] {
+        for &m in &[1usize, 2, 3, 10, 75, 150] {
+            if !(x > m as f64 + 1.0) {
+                continue;
+            }
+            spherical_bessel(x, m, &mut up);
+            spherical_bessel(x, x as usize + 2, &mut miller);
+            for n in 0..m {
+                assert!((up[n] - miller[n]).abs() < 1e-12 * (1.0 / x).max(1e-300) + 1e-15, "x {x} m {m} n {n}: {} {}", up[n], miller[n]);
+            }
+        }
+    }
+}
