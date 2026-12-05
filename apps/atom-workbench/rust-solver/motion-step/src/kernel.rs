@@ -2399,12 +2399,16 @@ impl Kernel {
         }
         let (mut sb, mut fb) = (self.node_s[ib], self.node_ln[ib] - target);
         let mut side = 0i32;
-        let mut s = sa;
-        for _ in 0..40 {
-            s = (sa * fb - sb * fa) / (fb - fa);
+        // the bracket shrinks every round (Illinois); the search ends within the tolerances, or where the round-off
+        // leaves the bracket no point inside
+        let s = loop {
+            let s = (sa * fb - sb * fa) / (fb - fa);
+            if !(s > sa && s < sb) {
+                break s;
+            }
             let f = self.ln_norm_at(inp, ia, s, None) - target;
             if f.abs() < 1e-13 || (sb - sa) < tol_s {
-                break;
+                break s;
             }
             if f > 0.0 {
                 sa = s;
@@ -2421,7 +2425,7 @@ impl Kernel {
                 }
                 side = -1;
             }
-        }
+        };
         Some(s)
     }
 

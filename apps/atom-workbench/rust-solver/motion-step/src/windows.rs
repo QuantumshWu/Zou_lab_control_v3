@@ -96,12 +96,12 @@ struct Stretch {
 
 /// One piece of a stretch (`Windows::stretch`): its centre c_p, half width h_p and per lab axis the momentum series
 /// about c_p (`momentum_series`), its first `terms`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct Piece {
     centre: f64,
     half: f64,
     terms: usize,
-    series: [[f64; SERIES]; 3],
+    series: [Vec<f64>; 3],
 }
 
 /// A trajectory's windows while it runs (module documentation).
@@ -220,16 +220,14 @@ impl Windows {
         let hm = path.hbar_over_mass;
         let rate = path.reference.curvatures.iter().map(|l| (hm * l.abs()).sqrt()).fold(0.0, larger);
         let h = 0.5 * (to - from);
-        pieces.clear();
-        if h > 0.0 {
-            let count = (rate * h).ceil().max(1.0) as usize;
-            let hp = h / count as f64;
-            for p in 0..count {
-                let cp = from + (2 * p + 1) as f64 * hp;
-                let mut piece = Piece { centre: cp, half: hp, terms: 0, series: [[0.0; SERIES]; 3] };
-                piece.terms = momentum_series(path, cp, hp, &mut piece.series, work);
-                pieces.push(piece);
-            }
+        let count = if h > 0.0 { (rate * h).ceil().max(1.0) as usize } else { 0 };
+        // the pieces' places kept from stretch to stretch, their series' too
+        pieces.resize_with(count, Piece::default);
+        let hp = h / count.max(1) as f64;
+        for (p, piece) in pieces.iter_mut().enumerate() {
+            let cp = from + (2 * p + 1) as f64 * hp;
+            (piece.centre, piece.half) = (cp, hp);
+            piece.terms = momentum_series(path, cp, hp, &mut piece.series, work);
         }
         self.integrate(pieces, (from, to), 0.5 * (from + to), true, out, powers, moments, work);
     }
@@ -256,8 +254,9 @@ impl Windows {
         };
         if upto > from {
             let degree = self.binomial.len() - 1;
+            let most = pieces.iter().take(last + 1).map(|p| p.terms).max().unwrap_or(0);
             powers.clear();
-            powers.resize(2 * SERIES + degree, 0.0);
+            powers.resize(2 * most + degree, 0.0);
             moments.clear();
             moments.resize(degree + 1, 0.0);
             for (p, piece) in pieces.iter().enumerate().take(last + 1) {
@@ -392,30 +391,29 @@ impl Windows {
     }
 }
 
-/// The most terms of a momentum series (`momentum_series`): with ω·h ≤ 1 the terms fall as 1/n!, below the round-off
-/// by n = 20.
-const SERIES: usize = 32;
-
 /// The lab momentum's Taylor coefficients about t, κ_a(t + σ) = Σ_n K[a][n]·σ^n, to the round-off over |σ| ≤ h with
 /// ω·h ≤ 1: the path's state at t by one flow, then per principal axis the driven harmonic flow's recursion
 /// (y' = (ħ/m)κ, κ' = −λy − g, g = the axis's gradient less the drive's component, as `Reference::driven`)
 /// y_{n+1} = (ħ/m)κ_n/(n + 1), κ_{n+1} = −(λy_n + g·[n = 0])/(n + 1). Every second term of κ is the one two before
 /// times −(ħ/m)λσ²/((n + 1)(n + 2)), at most ½ in size past n = 0, so the tail past two terms within u of the terms'
-/// sum is within 2u of it: the series stops there. Returns the terms; `work` takes the flow and the recursion.
-fn momentum_series(path: &Path, t: f64, h: f64, out: &mut [[f64; SERIES]; 3], work: &mut f64) -> usize {
+/// sum is within 2u of it: the series stops there (with ω·h ≤ 1 the terms fall as 1/n!, below the round-off by
+/// n ≈ 20), or where its sum is no number. Returns the terms, `out` grown to them; `work` takes the flow and the
+/// recursion.
+fn momentum_series(path: &Path, t: f64, h: f64, out: &mut [Vec<f64>; 3], work: &mut f64) -> usize {
     let (r, kappa, flow) = path.at(t);
     *work += flow.0;
     let reference = &path.reference;
     let hm = path.hbar_over_mass;
-    let mut principal = [[0.0f64; SERIES]; 3];
     let mut terms = 2;
     for i in 0..3 {
         let e = &reference.axes[i];
         let d = [r[0] - reference.p[0], r[1] - reference.p[1], r[2] - reference.p[2]];
         let (mut y, lambda) = (e[0] * d[0] + e[1] * d[1] + e[2] * d[2], reference.curvatures[i]);
         let g = reference.gradients[i] - (e[0] * path.drive[0] + e[1] * path.drive[1] + e[2] * path.drive[2]);
-        let k = &mut principal[i];
-        k[0] = e[0] * kappa[0] + e[1] * kappa[1] + e[2] * kappa[2];
+        // the principal axis's series in out[i], turned to the lab axes below
+        let k = &mut out[i];
+        k.clear();
+        k.push(e[0] * kappa[0] + e[1] * kappa[1] + e[2] * kappa[2]);
         let (mut size, mut hn) = (k[0].abs(), 1.0);
         let mut n = 0;
         loop {
@@ -423,21 +421,22 @@ fn momentum_series(path: &Path, t: f64, h: f64, out: &mut [[f64; SERIES]; 3], wo
             y = hm * k[n] / (n + 1) as f64;
             n += 1;
             hn *= h;
-            if n == SERIES {
-                break;
-            }
-            k[n] = next;
+            k.push(next);
             size += (next * hn).abs();
-            if n >= 2 && (k[n].abs() * hn + k[n - 1].abs() * hn / h) <= motion_core::units::UNIT_ROUNDOFF * size {
+            if n >= 2 && (k[n].abs() * hn + k[n - 1].abs() * hn / h) <= motion_core::units::UNIT_ROUNDOFF * size || !size.is_finite() {
                 break;
             }
         }
-        terms = terms.max(n + 1).min(SERIES);
+        terms = terms.max(n + 1);
         *work += 6.0 * n as f64;
     }
-    for a in 0..3 {
-        for n in 0..terms {
-            out[a][n] = (0..3).map(|i| reference.axes[i][a] * principal[i][n]).sum();
+    for k in out.iter_mut() {
+        k.resize(terms, 0.0);
+    }
+    for n in 0..terms {
+        let principal = [out[0][n], out[1][n], out[2][n]];
+        for a in 0..3 {
+            out[a][n] = (0..3).map(|i| reference.axes[i][a] * principal[i]).sum();
         }
     }
     *work += (9 * terms) as f64;
