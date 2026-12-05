@@ -148,6 +148,8 @@ pub(crate) struct TableScratch {
     /// cells `most` scans (`written_cells`); made once for the plan whose address `cells_of` holds, as are `pairs`.
     cells: Vec<u32>,
     cells_of: usize,
+    /// Per amplitude sum whether a lift table reads it (`tail_prep` on a reading's lift alone), made with `cells`.
+    lift_amplitudes: Vec<bool>,
     /// The jump elements' distinct weight pairs (`group_weights`) and each pair's W_e at the point.
     pairs: WeightPairs,
     pair_w: Vec<f64>,
@@ -264,14 +266,19 @@ fn read_norms(fold: &FoldPlan, tables: &Tables, piece: usize, point: &Point, sc:
 }
 
 /// D4 (spec §3.2): powers[z][J], scale[t], grouped[kind][g][J] for J = 0..O, and the column O + 1 the scale alone.
-/// Work: Σ_z Σ_a (O + 2) + 4·tables + Σ_t 2(O + 2).
-fn tail_prep(fold: &FoldPlan, tables: &Tables, point: &Point, sc: &mut TableScratch) -> Work {
+/// `lift_only` (a reading's lift alone, whose only reader of these is the lift's tail): the lift's amplitude sums'
+/// powers and the lift's groups alone; the rest left zero. Work: Σ_z Σ_a (O + 2) + 4·tables + Σ_t 2(O + 2), over what
+/// is made.
+fn tail_prep(fold: &FoldPlan, tables: &Tables, point: &Point, sc: &mut TableScratch, lift_only: bool) -> Work {
     let row = tables.held + 2;
     let nz = fold.amplitudes.len();
     sc.powers.clear();
     sc.powers.resize(nz * row, 0.0);
     let mut work = 0usize;
     for (z, sum) in fold.amplitudes.iter().enumerate() {
+        if lift_only && !sc.lift_amplitudes[z] {
+            continue;
+        }
         let f = sum.family as usize;
         let fam = &fold.families[f];
         for (i, &a) in fam.atoms.iter().enumerate() {
@@ -300,6 +307,10 @@ fn tail_prep(fold: &FoldPlan, tables: &Tables, point: &Point, sc: &mut TableScra
     }
     sc.scale.clear();
     for t in &fold.tables {
+        if lift_only && t.target != TableTarget::Lift {
+            sc.scale.push(f64::NAN);
+            continue;
+        }
         let z = t.amplitude as usize;
         let legs = match t.leg {
             Some(w) => {
@@ -1078,6 +1089,10 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     if sc.cells_of != fold.uid.get() as usize {
         sc.cells = written_cells(fold);
         sc.pairs = WeightPairs::of(fold);
+        sc.lift_amplitudes = vec![false; fold.amplitudes.len()];
+        for t in fold.tables.iter().filter(|t| t.target == TableTarget::Lift) {
+            sc.lift_amplitudes[t.amplitude as usize] = true;
+        }
         sc.cells_of = fold.uid.get() as usize;
     }
     // The counted work of the passes that only compare and add (most₀, most, D11's moduli and groups), by their sizes.
@@ -1111,10 +1126,13 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     stage(12, &mut clock, work, &mut last);
     work += coords(fold, point, sc, 0, reach, tables.held);
     stage(13, &mut clock, work, &mut last);
-    work += group_weights(point, sc);
+    // The jumps' weights: none on a reading's lift alone (its tails, bound and values read the lift's kind only).
+    if !making.lift_only {
+        work += group_weights(point, sc);
+    }
     stage(14, &mut clock, work, &mut last);
     // D4 needs ψ at J = 0 only (its powers are of the atoms' shifts).
-    work += tail_prep(fold, tables, point, sc);
+    work += tail_prep(fold, tables, point, sc, making.lift_only);
     stage(1, &mut clock, work, &mut last);
     // D5.
     let p = &tables.pieces[piece];
