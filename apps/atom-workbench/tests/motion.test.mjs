@@ -549,7 +549,9 @@ test('the motion engine\'s sentences are shown in Chinese',()=>{
   // - the profiling feature's (off in every released build): its items under #[cfg(feature = "prof")];
   // - what goes to standard error alone, the lane's log (`eprintln!`: the adapter's run record), and the stage log
   //   (motion-core trace.rs, `trace::line`: off unless the measurement entry turns it on).
-  //   The stage log's own text is built in `line`'s closure or in a function only it calls: those functions, by name.
+  //   The stage log's own text is built in `line`'s closure or in a function only it calls: those functions, by name;
+  // - the step's timed parts (motion-core parts.rs): their names and table go to the measurement entry alone
+  //   (`measure::measure` prints them; nothing reaches a result, a record or a log), the whole file.
   const ASSERTED=['assert!','assert_eq!','assert_ne!','debug_assert!','debug_assert_eq!','debug_assert_ne!','expect','unreachable!','panic!','compile_error!','eprintln!'];
   const PROFILED=['line','trace_reading'];
   const STAGE_LOG={'motion-solve/src/pilot.rs':['worst_looks'],'motion-solve/src/product.rs':['trace_family'],'motion-solve/src/looks.rs':['parts'],'motion-model/src/tables/read.rs':['describe']};
@@ -572,7 +574,7 @@ test('the motion engine\'s sentences are shown in Chinese',()=>{
       open.push(hit);
     }
   }
-  const files=['src/motion_adapter.rs',...reached.filter(path=>path!=='motion-atom/src/request.rs')];
+  const files=['src/motion_adapter.rs',...reached.filter(path=>path!=='motion-atom/src/request.rs'&&path!=='motion-core/src/parts.rs')];
   assert.ok(!files.some(path=>/\/tests(\.rs|\/)|measure\.rs$/.test(path)),`a test module shipped: ${files}`);
   assert.ok(files.length>20&&files.includes('motion-model/src/fold/point.rs')&&files.includes('motion-solve/src/product.rs'),`${files.length} files`);
   let sentences=0;
