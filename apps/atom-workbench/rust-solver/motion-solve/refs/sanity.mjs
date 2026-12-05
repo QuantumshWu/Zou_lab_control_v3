@@ -217,12 +217,12 @@ function oldFormat(payload){
 /** A result's motion series, from the app's reader (new) or raw (--old). */
 function series(result,raw,states){
   if(result){const m=result.motion;
-    return {times:result.timesUs,T:m.temperatureUK,TSE:m.temperatureErrorUK,Ttotal:m.temperatureTotalUK,TtotalSE:m.temperatureTotalErrorUK,loss:m.lossProbability,
+    return {times:result.timesUs,T:m.temperatureUK,Ttotal:m.temperatureTotalUK,TtotalSE:m.temperatureTotalErrorUK,loss:m.lossProbability,
       trajectories:m.trajectories,stepUs:m.timeStepUs,trapKHz:m.trapFrequencyKHz,flagged:m.approximations?.flagged??'',note:m.approximations?.note??'',rows:raw.populations,states};}
   const m=raw.motion,axes=['x','y','z'],ax=v=>v&&!Array.isArray(v)?axes.map(a=>v[a]):v;
-  const T=ax(m.temperatureUK),TSE=ax(m.temperatureErrorUK)??T.map(a=>a.map(()=>null));
+  const T=ax(m.temperatureUK);
   const Ttotal=m.temperatureTotalUK??T[0].map((_,k)=>(T[0][k]+T[1][k]+T[2][k])/3);
-  return {times:raw.timesUs,T,TSE,Ttotal,TtotalSE:m.temperatureTotalErrorUK??Ttotal.map(()=>null),loss:m.lossProbability??Ttotal.map(()=>0),
+  return {times:raw.timesUs,T,Ttotal,TtotalSE:m.temperatureTotalErrorUK??Ttotal.map(()=>null),loss:m.lossProbability??Ttotal.map(()=>0),
     trajectories:m.trajectories,stepUs:m.timeStepUs,trapKHz:ax(m.trapFrequencyKHz),flagged:'',note:'',rows:raw.populations,states};
 }
 async function solve(scene,name){

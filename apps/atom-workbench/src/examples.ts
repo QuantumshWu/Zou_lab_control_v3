@@ -65,12 +65,15 @@ function pgc3d():Scene{
 
 /** Scenes 2 and 3's lab, as the operator makes it: the probe (a laser added with ＋, types.ts newLaser) at LAB's
  * power, waist and offset; the default tweezer (along +x, linear along z) at LAB.tweezerMW; a repump added with ＋
- * (50 μW in a 1 mm waist, along +x, linear along z) on F=1 → F′=2; the default bias field (+z) at `fieldG`. */
+ * (50 μW in a 1 mm waist) on F=1 → F′=2, turned to come along +y -- across the tweezer (x) and the field (z) --,
+ * linear along z (ψ = 90° in its frame; a laser added with ＋ comes along +x); the default bias field (+z) at
+ * `fieldG`. */
 function lab(fieldG:number):{scene:Scene;probe:Laser}{
   const scene=defaultScene(),probe=newLaser('probe','探测光','D2'),repump=newLaser('repump','回泵光','D2');
   scene.fields[0]!.magnitudeG=fieldG;
   Object.assign(probe,{frequency:detuned(LAB.probeOffsetMHz,2,3),powerMW:LAB.probeMW,waistUm:LAB.probeWaistUm,powerUnit:'mW'});
   repump.frequency=detuned(0,1,2);
+  Object.assign(repump,{direction:axis('+y'),polarizationAngleDeg:90});
   scene.lasers=[probe,{...defaultTweezer(),powerMW:LAB.tweezerMW},repump];
   return {scene,probe};
 }
@@ -89,8 +92,7 @@ function probeAtZeroField():Scene{
 
 /** Scene 3, a 1D PGC in a field: the probe σ+ along the field B (+z, PGC1D.fieldG), and a PGC beam of the probe's
  * power and waist σ− along −z (circular of the probe's handedness about its own k). The tweezer, linear along z, is
- * π to B. The repump comes along +y, across both the tweezer (x) and the cooling pair (z), linear along z (π to B:
- * ψ = 90° in its frame, as scene 2's probe).
+ * π to B. The repump (the lab's, along +y) is across both the tweezer (x) and the cooling pair (z) and π to B.
  * Why this frequency: the σ+σ− pair's sum is linear light whose axis turns about B along z. In a frame turning
  * about B at the F=2 Larmor frequency ω_L = g_F μ_B B/ħ (0.70 MHz/G per Δm = 1, 2.10 MHz at 3 G) the ground Zeeman
  * term vanishes, and the σ± light read there shifts by ∓ω_L. With ω_probe − ω_PGC = 2ω_L both beams land on one
@@ -107,7 +109,6 @@ function pgc1dInField():Scene{
   // about its own k (χ = +45°, ψ = 0): σ+ on B follows from these.
   const field=scene.fields[0]!;
   Object.assign(probe,{direction:{reference:{kind:'field',id:field.id},thetaDeg:field.direction.thetaDeg,phiDeg:field.direction.phiDeg},ellipticityDeg:45,polarizationAngleDeg:0});
-  Object.assign(scene.lasers.find(laser=>laser.id==='repump')!,{direction:axis('+y'),polarizationAngleDeg:90});
   const raman=2*F2_LARMOR_MHZ_PER_G*PGC1D.fieldG;
   // The opposite direction's frame keeps the probe's x and reverses its y (direction.ts): χ = +45° there is σ− about B.
   const pgc:Laser={...structuredClone(probe),id:'pgc',name:'PGC 光',direction:oppositeDirection(probe.direction),ellipticityDeg:45,

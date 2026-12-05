@@ -8,9 +8,13 @@
 // the solver's statistical standard error, and the band at the confidence z the two intervals combined,
 // √((q·SE)² + (zu)²), q the quantile of SE's own law at the two-sided tail 2Φ(−z) -- z itself for a standard error of
 // known variance, Student's t at the jackknife's degrees of freedom for T's (`quantile`):
-//   T            one axis: temperatureErrorUK; `total`: temperatureTotalUK with temperatureTotalErrorUK, the result's
-//                own total (T_x + T_y + T_z)/3 and its jackknife; `axes`: their mean, its SE bounded by the mean of
-//                theirs (fully correlated); null: no estimate, the output is not judged. Each is the delete-one-group
+//   T            `total` only: temperatureTotalUK with temperatureTotalErrorUK, the result's own total
+//                (T_x + T_y + T_z)/3; null: no estimate, the output is not judged. A lab axis's T (`axis`, `axes`, and
+//                `Tincrease` on them) is not judged: the result carries no error for it (the user: only the total T
+//                is under a target; temperatureErrorUK was removed) -- such series are left out.
+//                The references whose T is thereby not judged at all: R4_TW1, R4_TW2 (T_z characterizations) and the
+//                relation R4_LINEAR (on T_z: NOT JUDGED, no error estimate); every other reference judging T has its
+//                total series. The total's error is the delete-one-group
 //                jackknife over the groups that hold an atom (estimate.rs, # Errors), whose interval at the confidence
 //                z the result states as Student's t at one degree of freedom fewer than those groups times SE (Tukey's
 //                jackknife t; estimate.rs `Spread::interval`; the app's text: "区间按组数取 Student t，组少时比两倍
@@ -214,15 +218,15 @@ export function check(e,result,request){
   const kept=i=>r.motion?1-(loss[i]??0):1,heldShare=(P,i)=>kept(i)>0?P/kept(i):undefined,heldError=(E,x,i)=>r.motion?E*(1+x)/kept(i):E;
   // The degrees of freedom of T's jackknife at an output (the header): the most groups its held atoms lie in, less one.
   const G=Number(/每 (\d+) 条一组/.exec(r.diagnostics?.method??'')?.[1]),freedom=i=>G>0?Math.max(1,Math.min(N/G,held(i))-1):Infinity;
-  const temperature=(s,i)=>{
-    if(s.total){const se=m.temperatureTotalErrorUK?.[i];return {x:m.temperatureTotalUK?.[i],se:se==null?Infinity:se};}
-    const axes=s.axes??[s.axis],se=axes.map(a=>m.temperatureErrorUK[a][i]);
-    return {x:axes.reduce((t,a)=>t+m.temperatureUK[a][i],0)/axes.length,se:se.some(e=>e==null)?Infinity:se.reduce((t,e)=>t+e,0)/axes.length};};
+  // The total T (a lab axis's is not judged: the header).
+  const temperature=(s,i)=>{const se=m.temperatureTotalErrorUK?.[i];return {x:m.temperatureTotalUK?.[i],se:se==null?Infinity:se};};
   // The result's total E (populations, groups, loss) in its statistical part, z·SE and no more than E, and the rest.
   const split=(E,se)=>{const random=Math.min(E,Z*se);return {fixed:Math.sqrt(Math.max(0,E*E-random*random)),random};};
   const rows=[];let judged=0,failed=0,unresolved=0,skipped=0,rejected=0,shown=0;
   if(r.timesUs?.length!==e.samples||Math.abs(r.timesUs.at(-1)-e.durationUs)>1e-9*e.durationUs)return {error:`grid: ${r.timesUs?.length} times to ${r.timesUs?.at(-1)} µs, expected ${e.samples} to ${e.durationUs}`};
-  for(const s of e.series){
+  // A lab axis's T: no error in the result, not judged (the header).
+  const axisT=s=>(s.quantity==='T'||s.quantity==='Tincrease')&&!s.total;
+  for(const s of e.series.filter(s=>!axisT(s))){
     const name=(s.reported?'* ':'')+s.quantity+(s.total?' total':'')+(s.axis?` ${s.axis}`:'')+(s.axes?` ${s.axes.join('+')}`:'')+(s.state?` ${s.state}`:'')+(s.label?` ${s.label}`:''),count=!s.reported;
     const outputs=s.indices?s.indices.map((i,j)=>({i,ref:s.values[j],u:s.u[j],judge:s.judged?s.judged[j]:true})):[{i:null,ref:s.value,u:s.u,judge:true}];
     const row={name,own:!s.target,counted:count,n:0,maxD:0,worst:-Infinity,worstAt:null,fail:0,unresolved:0,skipped:0,claims:[],test:null};
@@ -292,7 +296,8 @@ export function relation(e,results){
     const r=results[k],m=r?.motion;if(!m)return {id:mb.id,error:'no result'};
     if(r.timesUs?.length!==mb.samples||Math.abs(r.timesUs.at(-1)-mb.durationUs)>1e-9*mb.durationUs)return {id:mb.id,error:`grid: ${r.timesUs?.length} times to ${r.timesUs?.at(-1)} µs, expected ${mb.samples} to ${mb.durationUs}`};
     const [lo,hi]=mb.window,idx=Array.from({length:hi-lo+1},(_,j)=>lo+j),mid=idx.length>>1;
-    const part=ix=>{const se=ix.map(i=>m.temperatureErrorUK[e.axis][i]);return {x:mean(ix.map(i=>m.temperatureUK[e.axis][i])),se:se.some(s=>s==null)?Infinity:mean(se)};};
+    // A lab axis's T carries no error in the result (the header): its SE is none, the relation NOT JUDGED.
+    const part=ix=>({x:mean(ix.map(i=>m.temperatureUK[e.axis][i])),se:Infinity});
     const whole=part(idx),early=part(idx.slice(0,mid)),late=part(idx.slice(mid));
     return {id:mb.id,...whole,early,late,from:r.timesUs[lo],start:m.temperatureUK[e.axis][0],classical:idx.every(i=>m.classical[i]),steady:Math.abs(late.x-early.x)<=Z*Math.hypot(early.se,late.se),
       ledger:r.diagnostics?.approximations?.totals?.temperature?.error??0,trajectories:m.trajectories,step:m.timeStepUs};

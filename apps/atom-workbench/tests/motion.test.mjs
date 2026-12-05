@@ -285,8 +285,6 @@ test('a motion result is read strictly: v4\'s own output -- the 3D block with it
   const scene=pgc(),states=buildFullMasterModel(scene,scene.dynamics).states,raw=v4Result('tilt0',states),b=raw.motion,axes=v=>[v.x,v.y,v.z];
   const result=readSample(),m=result.motion;
   assert.deepEqual([m.temperatureUK,m.temperatureTotalUK,m.temperatureTotalErrorUK],[axes(b.temperatureUK),b.temperatureTotalUK,b.temperatureTotalErrorUK]);
-  // A lab axis's T is under no target: its statistical interval, carried for the reference scripts, is not kept.
-  assert.equal(Object.hasOwn(m,'temperatureErrorUK'),false);
   // The total T carries its total error, none at t = 0 (no look there) -- never a zero.
   assert.ok(m.temperatureTotalErrorUK[0]===null&&m.temperatureTotalErrorUK.slice(1).every(e=>e>0),`${m.temperatureTotalErrorUK}`);
   // No mean velocity, no push (the user, 2026-12-04: neither is a controlled output).
@@ -520,6 +518,8 @@ test('the examples: three scenes of the atom moving in its designated tweezer fr
   assert.deepEqual([p.frequency,p.intensityMode,p.powerMW,p.waistUm],[D2(2,3,LAB.probeOffsetMHz),'power',LAB.probeMW,LAB.probeWaistUm]);
   assert.deepEqual([weights(probe,'probe'),weights(probe,'probe-reflection'),weights(probe,'tweezer'),laser(probe,'tweezer').powerMW],[[0,1,0],[.5,0,.5],[0,1,0],LAB.tweezerMW]);
   assert.deepEqual(laser(probe,'repump').frequency,D2(1,2,0));
+  // Its repump across the tweezer (x) and the field's axis (z): along +y, π -- the lab's, as in the 1D PGC scene.
+  assert.deepEqual([vector(probe,'repump'),weights(probe,'repump')],[[0,1,0],[0,1,0]]);
   // 1D PGC in the field: B along +z; the probe σ+ along it and the PGC beam σ− against it, of the probe's power and waist,
   // red of it by the |2,m⟩ → |2,m+2⟩ splitting -- the Raman resonance of the pair for the atom at rest.
   const field=scenes.pgc1d,[f,g]=['probe','pgc'].map(id=>laser(field,id));
@@ -549,7 +549,9 @@ test('the motion engine\'s sentences are shown in Chinese',()=>{
   // - the profiling feature's (off in every released build): its items under #[cfg(feature = "prof")];
   // - what goes to standard error alone, the lane's log (`eprintln!`: the adapter's run record), and the stage log
   //   (motion-core trace.rs, `trace::line`: off unless the measurement entry turns it on).
-  //   The stage log's own text is built in `line`'s closure or in a function only it calls: those functions, by name.
+  //   The stage log's own text is built in `line`'s closure or in a function only it calls: those functions, by name;
+  // - the step's timed parts (motion-core parts.rs): their names and table go to the measurement entry alone
+  //   (`measure::measure` prints them; nothing reaches a result, a record or a log), the whole file.
   const ASSERTED=['assert!','assert_eq!','assert_ne!','debug_assert!','debug_assert_eq!','debug_assert_ne!','expect','unreachable!','panic!','compile_error!','eprintln!'];
   const PROFILED=['line','trace_reading'];
   const STAGE_LOG={'motion-solve/src/pilot.rs':['worst_looks'],'motion-solve/src/product.rs':['trace_family'],'motion-solve/src/looks.rs':['parts'],'motion-model/src/tables/read.rs':['describe']};
@@ -572,7 +574,7 @@ test('the motion engine\'s sentences are shown in Chinese',()=>{
       open.push(hit);
     }
   }
-  const files=['src/motion_adapter.rs',...reached.filter(path=>path!=='motion-atom/src/request.rs')];
+  const files=['src/motion_adapter.rs',...reached.filter(path=>path!=='motion-atom/src/request.rs'&&path!=='motion-core/src/parts.rs')];
   assert.ok(!files.some(path=>/\/tests(\.rs|\/)|measure\.rs$/.test(path)),`a test module shipped: ${files}`);
   assert.ok(files.length>20&&files.includes('motion-model/src/fold/point.rs')&&files.includes('motion-solve/src/product.rs'),`${files.length} files`);
   let sentences=0;

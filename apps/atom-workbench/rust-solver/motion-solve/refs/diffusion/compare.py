@@ -25,7 +25,7 @@ for name in sys.argv[2].split(','):
 for pair in sys.argv[3:]:
     name, file = pair.split('=')
     m = json.load(open(file))['final']['result']['motion']
-    cols[name] = (tq, np.array(m['temperatureUK']['z']), np.array(m['temperatureErrorUK']['z']) if 'temperatureErrorUK' in m else None)
+    cols[name] = (tq, np.array(m['temperatureUK']['z']), None)
 names = list(cols)
 print('t µs  ' + '  '.join('%-18s' % n for n in names) + '   (T_z µK, and its deviation from the quantum result)')
 for x in [50, 100, 200, 300, 400, 500, 600, 700, 800, 900, 1000]:

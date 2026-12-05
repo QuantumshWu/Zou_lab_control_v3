@@ -9,7 +9,6 @@ fn solution(trajectories: u64) -> Solution {
         populations: vec![],
         estimated_errors: vec![],
         temperature_uk: vec![],
-        temperature_errors_uk: vec![],
         temperature_total_uk: vec![],
         temperature_total_errors_uk: vec![],
         mean_occupation: vec![],
