@@ -16,48 +16,69 @@ use motion_core::units::rounding;
 use motion_core::{Mat3, Vec3, Work, C64, DIVISION};
 use motion_model::Class;
 
+thread_local! {
+    /// The diffusion pass's work area on this thread (`diffusion`): one channel's u = Lx and its three gradients ∂_iu
+    /// (4·n numbers, [u | ∂_x u | ∂_y u | ∂_z u]) and the sources met, (class, part, Σ‖u‖², Σ Im⟨u|∂_iu⟩), sized by
+    /// the step at hand and kept from step to step (no fixed capacity, no allocation once grown). No number carries
+    /// from one call to the next.
+    static AREA: std::cell::RefCell<(Vec<C64>, Vec<(usize, Option<usize>, f64, [f64; 3])>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+}
+
 /// The step's momentum diffusion on the middle state x (spec §7), in one pass over the jump elements of the middle
 /// node (`jumps`, `Node::jumps`): per channel u = Lx and ∂_iu summed straight from the elements, each by its slot's
 /// phase times x_a (`ChannelLayout::elements`; no channels gathered first -- LIMIT_F §37.2, the research's
-/// `diffusion_gathered` on its fused pass), r, m and C_ij = Σ Re⟨∂_iu|∂_ju⟩/‖x‖² from the same numbers. Owner:
-/// "动量扩散的二次型". Precondition: `layout` the model's, `jumps` a node of it, `phases[k]` slot k's phase at the
-/// middle, at most 16 states and 16 sources. Returns the second moment's rate C = 2D (1/µm²/µs, symmetric positive
-/// semidefinite to round-off), the force F_s the jumps do not carry (1/µm/µs), and the size its entries are summed from
-/// (for `factor`'s rounding). Work: counted by the step (its end's).
+/// `diffusion_gathered` on its fused pass), r, m and C_ij = Σ Re⟨∂_iu|∂_ju⟩/‖x‖² from the same numbers, on this thread's
+/// work area (`AREA`), sized by n and the sources met. Owner: "动量扩散的二次型". Precondition: `layout` the model's,
+/// `jumps` a node of it, `phases[k]` slot k's phase at the middle, x on P (every element's b and a below n). Returns
+/// the second moment's rate C = 2D (1/µm²/µs, symmetric positive semidefinite to round-off), the force F_s the jumps
+/// do not carry (1/µm/µs), and the size its entries are summed from (for `factor`'s rounding). Work: counted by the
+/// step (its end's).
 pub(crate) fn diffusion(layout: &ChannelLayout, jumps: (&[C64], &[[C64; 3]]), phases: &[C64], classes: &[Class], x: &[C64]) -> (Mat3, Vec3, f64) {
+    AREA.with(|area| {
+        let (u, srcs) = &mut *area.borrow_mut();
+        diffusion_in(layout, jumps, phases, classes, x, u, srcs)
+    })
+}
+
+/// `diffusion` on the work area `u`, `srcs`.
+fn diffusion_in(layout: &ChannelLayout, jumps: (&[C64], &[[C64; 3]]), phases: &[C64], classes: &[Class], x: &[C64], u: &mut Vec<C64>, srcs: &mut Vec<(usize, Option<usize>, f64, [f64; 3])>) -> (Mat3, Vec3, f64) {
     let n = x.len();
     let (values, gradients) = jumps;
     let norm: f64 = x.iter().map(|c| c.norm_sqr()).sum();
     let mut c2 = [[0.0f64; 3]; 3];
     let mut drift = [0.0; 3];
-    let mut srcs: [(usize, Option<usize>, f64, [f64; 3]); 16] = [(usize::MAX, None, 0.0, [0.0; 3]); 16];
-    let mut ns = 0usize;
+    srcs.clear();
+    u.clear();
+    u.resize(4 * n, C64::ZERO);
     for o in 0..layout.count() {
         let (class, part, _, list) = layout.elements(o);
-        let mut u = [[C64::ZERO; 16]; 4];
+        u.fill(C64::ZERO);
+        let (u0, du) = u.split_at_mut(n);
+        let (ux, du) = du.split_at_mut(n);
+        let (uy, uz) = du.split_at_mut(n);
         for &(j, slot, b, a) in list {
             let t = phases[slot as usize] * x[a as usize];
             let (j, b) = (j as usize, b as usize);
-            u[0][b] = u[0][b].mul_add(t, values[j]);
+            u0[b] = u0[b].mul_add(t, values[j]);
             let g = &gradients[j];
-            for w in 0..3 {
-                u[1 + w][b] = u[1 + w][b].mul_add(t, g[w]);
-            }
+            ux[b] = ux[b].mul_add(t, g[0]);
+            uy[b] = uy[b].mul_add(t, g[1]);
+            uz[b] = uz[b].mul_add(t, g[2]);
         }
         let (mut r, mut m) = (0.0, [0.0; 3]);
         for p in 0..n {
-            r += u[0][p].norm_sqr();
+            let d = [ux[p], uy[p], uz[p]];
+            r += u0[p].norm_sqr();
             for i in 0..3 {
-                m[i] += (u[0][p].conj() * u[1 + i][p]).im;
+                m[i] += (u0[p].conj() * d[i]).im;
                 for j in i..3 {
-                    c2[i][j] += (u[1 + i][p].conj() * u[1 + j][p]).re / norm;
+                    c2[i][j] += (d[i].conj() * d[j]).re / norm;
                 }
             }
         }
-        let k = (0..ns).position(|q| srcs[q].0 == class && srcs[q].1 == part).unwrap_or_else(|| {
-            srcs[ns] = (class, part, 0.0, [0.0; 3]);
-            ns += 1;
-            ns - 1
+        let k = srcs.iter().position(|q| q.0 == class && q.1 == part).unwrap_or_else(|| {
+            srcs.push((class, part, 0.0, [0.0; 3]));
+            srcs.len() - 1
         });
         srcs[k].2 += r;
         for i in 0..3 {
@@ -70,7 +91,7 @@ pub(crate) fn diffusion(layout: &ChannelLayout, jumps: (&[C64], &[[C64; 3]]), ph
         }
     }
     let mut scale = (0..3).map(|a| c2[a][a].abs()).fold(0.0_f64, larger);
-    for &(class, _, r, m) in &srcs[..ns] {
+    for &(class, _, r, m) in srcs.iter() {
         if r == 0.0 {
             continue;
         }
