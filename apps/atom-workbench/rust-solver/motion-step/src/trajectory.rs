@@ -19,7 +19,7 @@
 //! - **Each window to its reading** by its time (a binary search on the readings' times), not by comparing pairs.
 
 use crate::brownian::{split, Brownian};
-use crate::step::{Context, Path, Step, StepError, Stepped};
+use crate::step::{Bystander, Context, Path, Step, StepError};
 pub use crate::step::State;
 use crate::windows::Windows;
 use motion_atom::GROUND;
@@ -204,8 +204,8 @@ impl<'m> Run<'m> {
     /// The readings of a step on its path: (r, κ) from the path, and the momentum's Brownian part at t exactly: the
     /// step's (ΔW, ΔZ) split at t by the bridge (`brownian::split`, from `Place(t)`), conditioned on both, its ΔW₁
     /// less the share σΔW the path spreads linearly, through Λ.
-    fn read(&mut self, stepped: &Stepped, path: &Path) {
-        for seen in &stepped.readings {
+    fn read(&mut self, readings: Vec<Bystander>, path: &Path) {
+        for seen in readings {
             let t = &seen.t;
             let (r, mut kappa, w) = path.at(*t);
             let sigma = (t - path.t0) / path.tau;
@@ -218,7 +218,7 @@ impl<'m> Run<'m> {
                 }
             }
             self.work += w.0 + 600.0;
-            self.readings.push(Reading { t: *t, rows: seen.rows.clone(), r, kappa, deviation: self.deviation, lifted: seen.lifted, windows: [None, None, None] });
+            self.readings.push(Reading { t: *t, rows: seen.rows, r, kappa, deviation: self.deviation, lifted: seen.lifted, windows: [None, None, None] });
         }
     }
 
@@ -278,8 +278,8 @@ impl<'m> Run<'m> {
                     // The stretch before the jump on its path: the windows to the loss, the readings before it.
                     let path = stepped.path.clone().expect("a lost step has its path to the jump");
                     self.windows.add(reads, t0, t, &path, &mut self.work);
-                    self.read(&stepped, &path);
                     self.next_stop += stepped.readings.len();
+                    self.read(stepped.readings, &path);
                     return Some(Fate::Lost { t });
                 }
                 let path = stepped.path.clone().expect("a finished step has its path");
@@ -287,7 +287,7 @@ impl<'m> Run<'m> {
                 self.windows.add(reads, t0, t0 + h, &path, &mut self.work);
                 let q = parts::mark(Part::WindowsAdd, q);
                 self.next_stop += stepped.readings.len();
-                self.read(&stepped, &path);
+                self.read(stepped.readings, &path);
                 let q = parts::mark(Part::RunRead, q);
                 let (loss, w) = self.ctx.model.scene().loss_energy(&self.ctx.depths, &self.state.r, &self.state.kappa, &self.populations());
                 parts::mark(Part::LossEnergy, q);
