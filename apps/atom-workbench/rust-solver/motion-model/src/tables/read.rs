@@ -841,27 +841,100 @@ fn lift_most(node: &Node) -> [f64; 2] {
 /// the largest |z|² taken and its root once (the prototype's `largest`, impl-n fold_tabled.rs l.455–476). Work: three
 /// per number scanned (counted by the caller, `node_into`).
 pub(crate) fn kinds(cells: &[u32], node: &Node) -> [[f64; 2]; KINDS] {
-    let (n2, slots) = (node.dimension() * node.dimension(), node.slots());
-    let sn2 = slots * n2;
-    let mut sq = [[0.0f64; 2]; KINDS];
-    let (values, grads) = node.elements.split_at(sn2);
-    let cell = |i: usize| cells[i] as usize;
-    sq[0][0] = widest(cells.len(), |i| values[cell(i)].norm_sqr(), f64::max);
-    sq[0][1] = widest(
-        cells.len(),
-        |i| {
-            let p = cell(i);
-            grads[p].norm_sqr().max(grads[sn2 + p].norm_sqr()).max(grads[2 * sn2 + p].norm_sqr())
-        },
-        f64::max,
-    );
-    let (jump, jump_grad) = (&node.jump, &node.jump_grad);
-    let jumps = jump.len().min(jump_grad.len());
-    sq[1][0] = widest(jumps, |i| jump[i].norm_sqr(), f64::max);
-    sq[1][1] = widest(jumps, |i| jump_grad[i][0].norm_sqr().max(jump_grad[i][1].norm_sqr()).max(jump_grad[i][2].norm_sqr()), f64::max);
-    // The lift: its values (it has no gradient).
-    sq[2][0] = widest(node.lift.len(), |i| node.lift[i].norm_sqr(), larger);
-    sq.map(|k| k.map(f64::sqrt))
+    [kind_most(cells, node, 0), kind_most(cells, node, 1), kind_most(cells, node, 2)]
+}
+
+/// `kinds` of one kind (0 the generator, 1 the jumps, 2 the lift): its largest moduli [value, gradient] on the node as
+/// written. The generator's and the jumps' by `largest_sq` (four moduli a step), the gradients' as the largest over
+/// their three components together (the largest of the three per element, then over the elements, is the same
+/// number); the lift's by `widest` with `larger` (a NaN carried).
+fn kind_most(cells: &[u32], node: &Node, kind: usize) -> [f64; 2] {
+    let sn2 = node.slots() * node.dimension() * node.dimension();
+    let sq = match kind {
+        0 => {
+            let (values, grads) = node.elements.split_at(sn2);
+            let at = |base: usize| largest_sq_at(&grads[base..], cells);
+            [largest_sq_at(values, cells), at(0).max(at(sn2)).max(at(2 * sn2))]
+        }
+        1 => {
+            let jumps = node.jump.len().min(node.jump_grad.len());
+            [largest_sq(&node.jump[..jumps]), largest_sq(node.jump_grad[..jumps].as_flattened())]
+        }
+        // The lift: its values (it has no gradient).
+        _ => [widest(node.lift.len(), |i| node.lift[i].norm_sqr(), larger), 0.0],
+    };
+    sq.map(f64::sqrt)
+}
+
+/// The largest |z|² over `z`, from zero, a NaN skipped: the number `widest(z.len(), |i| z[i].norm_sqr(), f64::max)`
+/// gives. Eight moduli a step on two vectors of four: the real and imaginary parts apart (`unpack`), each squared and
+/// the two added (re·re + im·im, rounded as `norm_sqr` rounds them, no fused multiply-add), the largest kept by
+/// `max_pd(x, acc)`, which keeps acc where x is NaN as `f64::max` does; the rest one by one. A largest value does not
+/// depend on the order it is taken in, so the number is `widest`'s (same bits).
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+fn largest_sq(z: &[C64]) -> f64 {
+    let whole = z.len() - z.len() % 8;
+    let p = z.as_ptr() as *const f64;
+    // SAFETY: C64 is two f64 side by side, re first (`repr(C)`); every load lies within z (i + 8 ≤ whole); AVX2 in the
+    // build.
+    let mut m = unsafe {
+        let mut acc = [std::arch::x86_64::_mm256_setzero_pd(); 2];
+        for i in (0..whole).step_by(8) {
+            for (h, acc) in acc.iter_mut().enumerate() {
+                let q = p.add(2 * (i + 4 * h));
+                *acc = four_sq_onto(std::arch::x86_64::_mm256_loadu_pd(q), std::arch::x86_64::_mm256_loadu_pd(q.add(4)), *acc);
+            }
+        }
+        lanes_largest(acc)
+    };
+    for x in &z[whole..] {
+        m = m.max(x.norm_sqr());
+    }
+    m
+}
+
+/// `largest_sq` over z at the given places (`cells`, each < z.len()): the places four at a time, two complex numbers
+/// gathered into each vector.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+fn largest_sq_at(z: &[C64], cells: &[u32]) -> f64 {
+    use std::arch::x86_64::{_mm256_loadu2_m128d, _mm256_setzero_pd};
+    assert!(cells.iter().all(|&c| (c as usize) < z.len()));
+    let whole = cells.len() - cells.len() % 4;
+    let p = z.as_ptr() as *const f64;
+    // SAFETY: every place within z (asserted above); C64 is two f64, re first; AVX2 in the build.
+    let mut m = unsafe {
+        let at = |i: usize| p.add(2 * *cells.get_unchecked(i) as usize);
+        let mut acc = [_mm256_setzero_pd()];
+        for i in (0..whole).step_by(4) {
+            acc[0] = four_sq_onto(_mm256_loadu2_m128d(at(i + 1), at(i)), _mm256_loadu2_m128d(at(i + 3), at(i + 2)), acc[0]);
+        }
+        lanes_largest(acc)
+    };
+    for &c in &cells[whole..] {
+        m = m.max(z[c as usize].norm_sqr());
+    }
+    m
+}
+
+/// The four |z|² of the complex numbers in `a` and `b` (two each, re first) kept into `acc` (`largest_sq`).
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+#[inline(always)]
+unsafe fn four_sq_onto(a: std::arch::x86_64::__m256d, b: std::arch::x86_64::__m256d, acc: std::arch::x86_64::__m256d) -> std::arch::x86_64::__m256d {
+    use std::arch::x86_64::{_mm256_add_pd, _mm256_max_pd, _mm256_mul_pd, _mm256_unpackhi_pd, _mm256_unpacklo_pd};
+    let (re, im) = (_mm256_unpacklo_pd(a, b), _mm256_unpackhi_pd(a, b));
+    _mm256_max_pd(_mm256_add_pd(_mm256_mul_pd(re, re), _mm256_mul_pd(im, im)), acc)
+}
+
+/// The largest of the lanes of the vectors (`largest_sq`'s close; no lane holds a NaN).
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+unsafe fn lanes_largest<const V: usize>(acc: [std::arch::x86_64::__m256d; V]) -> f64 {
+    let mut m = 0.0f64;
+    for v in acc {
+        let mut l = [0.0f64; 4];
+        std::arch::x86_64::_mm256_storeu_pd(l.as_mut_ptr(), v);
+        m = l.iter().fold(m, |m, &x| m.max(x));
+    }
+    m
 }
 
 /// The generator cells the tables (places and conjugate places) and the directs write, each once, ascending (the
@@ -1547,6 +1620,25 @@ mod direct_tests {
                     assert!((out[e].1[i] - g[i]).abs() <= 1e-14 * scale, "r {r} count {count} gradient {i} {e}");
                 }
             }
+        }
+    }
+
+    /// `largest_sq` and `largest_sq_at` give `widest`'s number with `f64::max` to the bit, at every length about the
+    /// vector widths, a NaN skipped and zeros of either sign among the numbers.
+    #[test]
+    fn read_largest_sq_is_widest() {
+        let z = |k: usize| match k % 13 {
+            5 => C64::new(f64::NAN, 1.0),
+            9 => C64::new(-0.0, 0.0),
+            _ => C64::new(((k * 7919) % 101) as f64 / 50.0 - 1.0, ((k * 104729) % 97) as f64 / 48.0 - 1.0),
+        };
+        for n in 0..40 {
+            let v: Vec<C64> = (0..n).map(z).collect();
+            let want = widest(n, |i| v[i].norm_sqr(), f64::max);
+            assert_eq!(largest_sq(&v).to_bits(), want.to_bits(), "n {n}");
+            let cells: Vec<u32> = (0..n as u32).filter(|c| c % 3 != 1).collect();
+            let want_at = widest(cells.len(), |i| v[cells[i] as usize].norm_sqr(), f64::max);
+            assert_eq!(largest_sq_at(&v, &cells).to_bits(), want_at.to_bits(), "n {n} at");
         }
     }
 }
