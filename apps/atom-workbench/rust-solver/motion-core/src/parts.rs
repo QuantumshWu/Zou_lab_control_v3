@@ -65,7 +65,6 @@ pub enum Part {
     Kick,
     StatesAt,
     CoupledKernel,
-    CoupledRest,
     Readings,
     Jump,
     Remainder,
@@ -99,7 +98,7 @@ pub enum Part {
 
 impl Part {
     /// Every part, in its rows' order (a part's row is its place here: `Part::row`).
-    pub const ALL: [Part; 38] = [
+    pub const ALL: [Part; 37] = [
     Part::ReferenceFlow,
     Part::Node,
     Part::Lift,
@@ -111,7 +110,6 @@ impl Part {
     Part::Kick,
     Part::StatesAt,
     Part::CoupledKernel,
-    Part::CoupledRest,
     Part::Readings,
     Part::Jump,
     Part::Remainder,
@@ -153,11 +151,10 @@ impl Part {
             Part::JumpSearch => "kernel: jump search",
             Part::Kick => "kernel: kick",
             Part::StatesAt => "kernel: states at the stops, middle and end",
-            Part::CoupledKernel => "kernel: coupled walk (whole.run)",
-            Part::CoupledRest => "kernel: coupled pieces' rest",
+            Part::CoupledKernel => "kernel: coupled walk (run)",
             Part::Readings => "output: readings' rows",
             Part::Jump => "jump: channels, emission, loss",
-            Part::Remainder => "jump: the piece after a jump",
+            Part::Remainder => "kernel: the walk again after a jump (restart)",
             Part::DiffusionPass => "diffusion: the one pass on the jump elements (rate, drift, scale)",
             Part::Factor => "diffusion: factor",
             Part::Brownian => "brownian increment",
