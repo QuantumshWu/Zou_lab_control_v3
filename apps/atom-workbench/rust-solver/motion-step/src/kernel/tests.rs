@@ -561,6 +561,43 @@ fn filon_moments_match_a_fine_rule_on_any_piece_and_turn() {
 }
 
 #[test]
+fn a_pairs_sum_in_the_pieces_basis_matches_the_moments() {
+    // Σ_l c_l q_l (moments per frequency) = h e^{iκc} Σ_j d_j ∫P_j e^{iκhx} (coefficients per pair, `to_piece`),
+    // c the coefficients of an envelope sampled on the step's rule (`envelope_coefficients`)
+    let (mut a, mut bes, mut bc, mut q, mut rows, mut coef) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for &m in &[3usize, 20, 75] {
+        let rule = crate::quadrature::rule(m);
+        let env: Vec<C64> = rule.nodes.iter().map(|&t| C64::cis(3.0 * t).scale(1.0 + 0.3 * t * t)).collect();
+        let fac: Vec<f64> = rule.nodes.iter().map(|&t| 1.0 + 0.01 * t).collect();
+        envelope_coefficients(&rule.nodes, &rule.weights, &fac, &env, &[true], &mut rows, &mut coef);
+        for &(c0, h) in &[(0.0, 1.0), (-0.6, 0.3), (0.45, 0.55)] {
+            shifted_legendre(c0, h, m, &mut a);
+            let mut d = vec![C64::ZERO; m];
+            to_piece(&a, &coef, &mut d);
+            for &kappa in &[0.0, 0.7, -3.0, 40.0] {
+                filon_moments(kappa, c0, h, m, &a, &mut bes, &mut bc, &mut q);
+                let by_moments = q.iter().zip(&coef).fold(C64::ZERO, |s, (x, y)| s.mul_add(*x, *y));
+                bessel_factors(kappa, h, m, &mut bes, &mut bc);
+                let by_pair = bc.iter().zip(&d).fold(C64::ZERO, |s, (x, y)| s.mul_add(*x, *y)) * C64::cis(kappa * c0).scale(h);
+                // and the interpolant's own integral against a fine rule
+                let fine = crate::quadrature::rule(200);
+                let mut truth = C64::ZERO;
+                for (x, w) in fine.nodes.iter().zip(&fine.weights) {
+                    let t = c0 + h * x;
+                    let mut lp = Vec::new();
+                    legendre(t, m, &mut lp);
+                    let g = coef.iter().zip(&lp).fold(C64::ZERO, |s, (cl, p)| s + cl.scale(*p));
+                    truth += (g * C64::cis(kappa * t)).scale(h * w);
+                }
+                let scale = 1.0 + truth.norm_sqr().sqrt();
+                assert!((by_moments - truth).norm_sqr().sqrt() < 1e-11 * scale, "m {m} c {c0} κ {kappa}");
+                assert!((by_pair - truth).norm_sqr().sqrt() < 1e-11 * scale, "m {m} c {c0} κ {kappa}");
+            }
+        }
+    }
+}
+
+#[test]
 fn the_tail_degree_is_the_first_degree_within_tol() {
     // the doubling search against the degree-by-degree scan
     for &tol in &[1e-3, 4.1e-4, 1e-8, 1e-14] {

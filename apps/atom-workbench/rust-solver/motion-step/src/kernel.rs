@@ -10,12 +10,16 @@
 //! 4. one Gauss–Legendre rule over the step and one table of terms (`terms`): every coupling entry (a, b, k) at its
 //!    frequency, every pair's kick form and its ring in ‖x‖². One cap c: entries turning faster than it leave the walk,
 //!    pairs turning faster leave the nodes (Filon weights on the same nodes, exact moments, for those that stay in the
-//!    kick: the envelope e^{(Im λ_a + Im λ_b)s}y_a y_b*H_k/‖x‖² is slow), and pairs leave the kick smallest first. Each
-//!    by one bound (`term_bound`, integration by parts on the state's own amplitudes and their variation, no a priori
-//!    norm), all in one room b; the cap the cheapest open one. The bounds are assumed from x0 (`predict`) and checked on
-//!    what the walk saw, from the step's start and after every jump from the new state (`account`); where they do
-//!    not fit the same walk goes again with the cap raised or fewer drops (`settle`). The closed branch is the table
-//!    with every entry off (`closed_account`);
+//!    kick: the envelope e^{(Im λ_a + Im λ_b)s}y_a y_b*H_k/‖x‖² is slow), and pairs leave the kick smallest first. The
+//!    norm's entries off the nodes (the components of 1/‖x‖² the rule does not resolve) are booked, or, where their
+//!    first order does not fit, carried to first order (1/N = 1/N_s − N_f/N_s² + O(ε²), LIMIT_F §52.1.3): each one's
+//!    resonant term with its own pair exactly on the nodes, its cross terms and ε² by their bounds. Each by one bound
+//!    (`term_bound`, integration by parts on the state's own amplitudes and their variation, no a priori norm), all in
+//!    one room b; the cap the cheapest open one. The bounds are assumed from x0 (`predict`) and checked on what the
+//!    walk saw, from the step's start and after every jump from the new state (`account`); where they do not fit the
+//!    same walk goes again with the cap raised or fewer drops (`settle`): the rule's order is set by the account.
+//!    Where no term stays on the nodes (no coupling slot, or every entry off) the walk is the closed form (LIMIT_F
+//!    §52.1.1): y constant, the states and the law exact, every pair by exact moments or on the nodes;
 //! 5. the kick contracted with V†∂G_kV once; the survival law the norm's log (an identity of the no-jump evolution);
 //!    the states at any time from the node store.
 //!
@@ -67,8 +71,9 @@ const SMALL_TURN: f64 = 0.05;
 
 /// The cap's cost model (`Kernel::walk`), in cycles, measured on one pinned core (100 G 2°, the rung-1 run): the walk
 /// takes 12.1 cycles a unit of m·(40 + pairs on the nodes·slots), a piece's weights about one cycle per m², and a Filon
-/// pair FILON_M2 cycles per m² a piece for its moments and weights (`filon_moments`, `lagrange_sums`; 1.15 + 1.18 per
-/// m² a pair and its conjugate, m = 675, cap 100 turns forced). Constants of the machine's arithmetic, not of a scene:
+/// pair FILON_M2 cycles per m² a piece (measured as 1.15 + 1.18 per m² a pair and its conjugate, m = 675, cap 100 turns
+/// forced, when every frequency made its own moments and weights; now a pair's envelope coefficients and their move to
+/// the piece, `envelope_coefficients`, `to_piece`, at most that). Constants of the machine's arithmetic, not of a scene:
 /// they only rank the caps the bounds leave open, never open one.
 const WALK_CYCLES: f64 = 12.1;
 const FILON_M2: f64 = 1.2;
@@ -780,7 +785,7 @@ fn inverse(ns: usize, wk: &mut Work) {
 
 /// The step's force scale: the largest entry of its kick's forms ∂_iG_k over the summed slots and the axes (1/µm per
 /// µs). The kick's errors are booked in its unit times the piece's length -- the kernel's pairs off the nodes
-/// (`Kernel::booked`), the closed form's estimate (`closed::Closed::kick_on`) --, the unit the node's own x_T takes
+/// (`Kernel::booked`, `Kernel::off_booked`) --, the unit the node's own x_T takes
 /// (its gradients' bounds over the largest gradient, `13_node.md` §4): both go into the same deviation, so a kick error
 /// of ε·force·length weighs what a node whose forms are off by ε of their largest entry for that length weighs. A
 /// kick near zero (forces that cancel) changes nothing in it: the unit is the forms', not the kick's.
@@ -843,66 +848,79 @@ fn legendre_integrals(u: f64, m: usize, pl: &mut Vec<f64>, out: &mut Vec<f64>) {
     }
 }
 
-/// Σ_{l<m} w_i·((2l + 1)/2)·P_l(t_i)·c_l at every node t_i of a rule into `re` (and with `ci` the imaginary parts'
-/// into `im`): the Lagrange basis of the m nodes against the coefficients c_l, P_l(t_i) by the three-term recurrence
-/// degree by degree, all nodes side by side in two rows -- m² multiply-adds and O(m) memory, no table of P_l(t_i).
-fn lagrange_sums(t: &[f64], w: &[f64], cr: &[f64], ci: Option<&[f64]>, rows: &mut Vec<f64>, re: &mut Vec<f64>, im: &mut Vec<f64>) {
+/// Σ_{l<m} w_i·((2l + 1)/2)·P_l(t_i)·c_l at every node t_i of a rule into `re`: the Lagrange basis of the m nodes
+/// against the coefficients c_l, P_l(t_i) by the three-term recurrence degree by degree, all nodes side by side in two
+/// rows -- m² multiply-adds and O(m) memory, no table of P_l(t_i).
+fn lagrange_sums(t: &[f64], w: &[f64], cr: &[f64], rows: &mut Vec<f64>, re: &mut Vec<f64>) {
     let m = t.len();
     size(rows, 2 * m);
     re.clear();
-    re.resize(m, 0.0);
-    im.clear();
-    im.resize(m, 0.0);
+    re.resize(m, 0.5 * cr[0]);
     let (p0, p1) = rows.split_at_mut(m);
     let p1 = &mut p1[..m];
     p0.fill(1.0);
     p1.copy_from_slice(t);
-    let coef = |c: &[f64], l: usize| 0.5 * (2 * l + 1) as f64 * c[l];
-    let f = coef(cr, 0);
-    re.iter_mut().for_each(|r| *r = f);
-    if let Some(ci) = ci {
-        let g = coef(ci, 0);
-        im.iter_mut().for_each(|r| *r = g);
-    }
     if m > 1 {
-        let f = coef(cr, 1);
+        let f = 1.5 * cr[1];
         for (r, x) in re.iter_mut().zip(t.iter()) {
             *r += f * x;
-        }
-        if let Some(ci) = ci {
-            let g = coef(ci, 1);
-            for (r, x) in im.iter_mut().zip(t.iter()) {
-                *r += g * x;
-            }
         }
     }
     for l in 2..m {
         let (a, b, inv) = ((2 * l - 1) as f64, (l - 1) as f64, 1.0 / l as f64);
-        let f = coef(cr, l);
-        match ci {
-            None => {
-                for i in 0..m {
-                    let p2 = (a * t[i] * p1[i] - b * p0[i]) * inv;
-                    p0[i] = p1[i];
-                    p1[i] = p2;
-                    re[i] += f * p2;
-                }
-            }
-            Some(ci) => {
-                let g = coef(ci, l);
-                for i in 0..m {
-                    let p2 = (a * t[i] * p1[i] - b * p0[i]) * inv;
-                    p0[i] = p1[i];
-                    p1[i] = p2;
-                    re[i] += f * p2;
-                    im[i] += g * p2;
-                }
-            }
+        let f = 0.5 * (2 * l + 1) as f64 * cr[l];
+        for i in 0..m {
+            let p2 = (a * t[i] * p1[i] - b * p0[i]) * inv;
+            p0[i] = p1[i];
+            p1[i] = p2;
+            re[i] += f * p2;
         }
     }
     for i in 0..m {
         re[i] *= w[i];
-        im[i] *= w[i];
+    }
+}
+
+/// c_l = Σ_i w_i·((2l + 1)/2)·P_l(t_i)·f_i·g_i for l < m into row `fi` of `out` (m apiece), g row `fi` of `env`, for
+/// every `fi` with `own[fi]`: the Legendre coefficients of the interpolant through f·g at the m nodes of the rule.
+/// P_l(t_i) by the three-term recurrence over all nodes once (m² for all rows), then 2m² multiply-adds a row.
+fn envelope_coefficients(t: &[f64], w: &[f64], f: &[f64], env: &[C64], own: &[bool], rows: &mut Vec<f64>, out: &mut Vec<C64>) {
+    let m = t.len();
+    out.clear();
+    out.resize(own.len() * m, C64::ZERO);
+    size(rows, 3 * m);
+    let (p0, rest) = rows.split_at_mut(m);
+    let (p1, r) = rest.split_at_mut(m);
+    let r = &mut r[..m];
+    for l in 0..m {
+        match l {
+            0 => p1.fill(1.0),
+            1 => {
+                p0.copy_from_slice(p1);
+                p1.copy_from_slice(t);
+            }
+            _ => {
+                let (a, b, inv) = ((2 * l - 1) as f64, (l - 1) as f64, 1.0 / l as f64);
+                for i in 0..m {
+                    let p2 = (a * t[i] * p1[i] - b * p0[i]) * inv;
+                    p0[i] = p1[i];
+                    p1[i] = p2;
+                }
+            }
+        }
+        let s = 0.5 * (2 * l + 1) as f64;
+        for i in 0..m {
+            r[i] = s * p1[i] * w[i] * f[i];
+        }
+        for (fi, _) in own.iter().enumerate().filter(|o| *o.1) {
+            let g = &env[fi * m..(fi + 1) * m];
+            let (mut re, mut im) = (0.0, 0.0);
+            for (x, c) in r.iter().zip(g) {
+                re += x * c.re;
+                im += x * c.im;
+            }
+            out[fi * m + l] = C64::new(re, im);
+        }
     }
 }
 
@@ -994,21 +1012,13 @@ pub(crate) fn spherical_bessel(x: f64, m: usize, out: &mut Vec<f64>) {
     }
 }
 
-/// q_l = ∫_{c−h}^{c+h} P_l(t)·e^{iκt} dt for l < m into `q`, exactly to rounding: t = c + h·x turns it into
-/// h·e^{iκc}·Σ_j A_lj·∫_{−1}^{1} P_j(x)e^{iκhx}dx, A the piece's `shifted_legendre` and ∫P_j e^{iκ'x} = 2i^j j_j(κ')
-/// (`spherical_bessel`; at κ' = 0, 2δ_j0). O(max(m, |κ|h)) for the Bessel values and m²/2 for the sums, whatever κ.
-#[allow(clippy::too_many_arguments)]
-fn filon_moments(kappa: f64, c: f64, h: f64, m: usize, a: &[f64], bes: &mut Vec<f64>, bc: &mut Vec<C64>, q: &mut Vec<C64>) {
-    q.clear();
-    q.resize(m, C64::ZERO);
-    if h <= 0.0 {
-        return;
-    }
+/// 2(i·sgn κ)^j·j_j(|κ|h) for j < m into `bc` (at κ = 0, 2δ_j0): ∫_{−1}^{1} P_j(x)e^{iκhx}dx, the moments of a piece
+/// of half-width h in the piece's own Legendre basis (`spherical_bessel`, O(max(m, |κ|h))).
+fn bessel_factors(kappa: f64, h: f64, m: usize, bes: &mut Vec<f64>, bc: &mut Vec<C64>) {
     let x = kappa.abs() * h;
     bc.clear();
     if x > 0.0 {
         spherical_bessel(x, m, bes);
-        // 2(i·sgn κ)^j j_j(|κ|h)
         let s = kappa.signum();
         let mut ph = C64::real(2.0);
         for &b in bes.iter() {
@@ -1021,6 +1031,19 @@ fn filon_moments(kappa: f64, c: f64, h: f64, m: usize, a: &[f64], bes: &mut Vec<
             bc[0] = C64::real(2.0);
         }
     }
+}
+
+/// q_l = ∫_{c−h}^{c+h} P_l(t)·e^{iκt} dt for l < m into `q`, exactly to rounding: t = c + h·x turns it into
+/// h·e^{iκc}·Σ_j A_lj·∫_{−1}^{1} P_j(x)e^{iκhx}dx, A the piece's `shifted_legendre` and the integrals
+/// `bessel_factors`. O(max(m, |κ|h)) for the Bessel values and m²/2 for the sums, whatever κ.
+#[allow(clippy::too_many_arguments)]
+fn filon_moments(kappa: f64, c: f64, h: f64, m: usize, a: &[f64], bes: &mut Vec<f64>, bc: &mut Vec<C64>, q: &mut Vec<C64>) {
+    q.clear();
+    q.resize(m, C64::ZERO);
+    if h <= 0.0 {
+        return;
+    }
+    bessel_factors(kappa, h, m, bes, bc);
     let unit = C64::cis(kappa * c).scale(h);
     for l in 0..m {
         let row = &a[l * (l + 1) / 2..l * (l + 1) / 2 + l + 1];
@@ -1029,6 +1052,18 @@ fn filon_moments(kappa: f64, c: f64, h: f64, m: usize, a: &[f64], bes: &mut Vec<
             acc += b.scale(*r);
         }
         q[l] = unit * acc;
+    }
+}
+
+/// d_j = Σ_{l≥j} A_lj·c_l for j < m into `d`: coefficients c in the step's Legendre basis taken to the piece's
+/// (A the piece's `shifted_legendre`), m²/2 multiply-adds.
+fn to_piece(a: &[f64], c: &[C64], d: &mut [C64]) {
+    d.fill(C64::ZERO);
+    for (l, cl) in c.iter().enumerate() {
+        let row = &a[l * (l + 1) / 2..l * (l + 1) / 2 + l + 1];
+        for (dj, r) in d.iter_mut().zip(row) {
+            *dj += cl.scale(*r);
+        }
     }
 }
 
@@ -1092,16 +1127,6 @@ impl RuleTable {
     }
 }
 
-/// The indices of `keys` into `order`, largest key first, equal keys by index (the stable order), sorted on the
-/// keys copied beside them (`keyed`, contiguous) rather than through the index.
-fn fastest_first(keys: impl Iterator<Item = f64>, keyed: &mut Vec<(f64, usize)>, order: &mut Vec<usize>) {
-    keyed.clear();
-    keyed.extend(keys.enumerate().map(|(i, k)| (k, i)));
-    keyed.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-    order.clear();
-    order.extend(keyed.iter().map(|k| k.1));
-}
-
 /// One entry of the term table (`Kernel::terms`): the walk's coupling entry (a, b, k), g = −i·P_k·Ĝ_k[a][b]
 /// (Ĝ_k = W G_k V), its frequency ω = λ_a − λ_b − ν_k, its pair's number.
 #[derive(Clone, Copy, Debug)]
@@ -1143,6 +1168,67 @@ impl Seen {
 #[inline]
 fn term_bound(g: f64, re_omega: f64, im_la: f64, zb: f64, db: f64, span: f64) -> f64 {
     g * (span * zb).min((2.0 * zb + db + span * im_la * zb) / re_omega)
+}
+
+/// The indices of `keys` into `order`, largest key first, equal keys by index (the stable order), sorted on the
+/// keys copied beside them (`keyed`, contiguous) rather than through the index.
+fn fastest_first(keys: impl Iterator<Item = f64>, keyed: &mut Vec<(f64, usize)>, order: &mut Vec<usize>) {
+    keyed.clear();
+    keyed.extend(keys.enumerate().map(|(i, k)| (k, i)));
+    keyed.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    order.clear();
+    order.extend(keyed.iter().map(|k| k.1));
+}
+
+/// The most entries of `order`, smallest `sig` first, whose sum fits `left`: moved to the front of `order`, their
+/// count and sum returned. The greedy smallest-first prefix, found by selection on halves (expected linear) rather
+/// than a sort.
+fn smallest_within(order: &mut [usize], sig: &[f64], mut left: f64) -> (usize, f64) {
+    let (mut lo, mut hi, mut sum) = (0usize, order.len(), 0.0f64);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        order[lo..hi].select_nth_unstable_by(mid - lo, |&i, &j| sig[i].total_cmp(&sig[j]));
+        let s: f64 = order[lo..=mid].iter().map(|&i| sig[i]).sum();
+        if s <= left {
+            left -= s;
+            sum += s;
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    (lo, sum)
+}
+
+/// Per pair (a, b), a ≠ b, the bound its norm entry leaves when carried to first order (`Kernel::account`, LIMIT_F
+/// §52.1.3), over the force scale per unit time: 1/N = 1/N_s − N_f/N_s² + N_f²/(N_s²N), N_f the carried entries
+/// Σ (z̄_a M_ab z_b), each at most ε = Σ |M_ab|·ẑ_aẑ_b of N. Its resonant term with its own pair (the frequencies
+/// cancel) is carried on the nodes (`sums_on`); left are its cross terms with every kick entry (p, k), each turning at
+/// ϖ_pk − Re(λ_a − λ_b) and so taken over the span L at most min(1, 2/(|ϖ'|·L)) of its size `sig`·|M_ab|ẑ_aẑ_b, and
+/// its share of the second order, 2c·|M_ab|ẑ_aẑ_b·ε (the ring's own reading c); both over (1 − ε)². Infinite where ε ≥
+/// 1/2 (no expansion), on the diagonal and on the pairs not `off` the nodes (not computed).
+#[allow(clippy::too_many_arguments)]
+fn carried_residuals(out: &mut Vec<f64>, pairs: &[(usize, usize)], off: impl Fn(usize) -> bool, lam: &[C64], metric: &[f64], kfreq: &[f64], sig: &[f64], zh: &[f64], ringc: f64, eps: f64, span: f64) {
+    out.clear();
+    let slots = kfreq.len() / pairs.len().max(1);
+    let open = eps < 0.5;
+    let g = 1.0 / ((1.0 - eps) * (1.0 - eps));
+    for (e, &(a, b)) in pairs.iter().enumerate() {
+        if a == b || !open || !off(e) {
+            out.push(f64::INFINITY);
+            continue;
+        }
+        let d = (lam[a] - lam[b]).re;
+        let mut cross = 0.0;
+        for (ke, (&w, &sg)) in kfreq.iter().zip(sig).enumerate() {
+            if ke == e * slots {
+                continue;
+            }
+            let x = (w - d).abs() * span;
+            cross += sg * if x > 2.0 { 2.0 / x } else { 1.0 };
+        }
+        out.push(metric[e] * zh[a] * zh[b] * (cross + ringc * eps) * g);
+    }
 }
 
 /// One node's reading for the account into `seen`: ζ = y·|E| over ‖x(s_from)‖ (`inv0` = 1/‖x(s_from)‖), its modulus
@@ -1218,8 +1304,19 @@ pub(crate) struct Kernel {
     /// Per state a, slot k and axis i: (‖∂_iG_k v_a‖ + ‖∂_iG_k† v_a‖)/2; in the layout's order summed over the slots.
     colk: Vec<f64>,
     colsum: Vec<f64>,
-    /// Per pair |(V†V)_ab|, its ring in ‖x‖².
+    /// Per pair (V†V)_ab and its size, its ring in ‖x‖².
+    mab: Vec<C64>,
     metric: Vec<f64>,
+    /// The norm entries off the nodes carried to first order (`account`): their pairs, and per pair the residual's
+    /// bound where carried (`allocate`, `account`).
+    pub(crate) carried: Vec<usize>,
+    rw2: Vec<f64>,
+    fac: Vec<f64>,
+    /// Per slot: an entry on the nodes (its node sums made), an entry in the kick at all (`sums_on`).
+    slot_on: Vec<bool>,
+    slot_live: Vec<bool>,
+    /// Per slot k, axis i and pair (a, b): (V†∂_iG_kV)_ba (`terms`), the kick's forms.
+    fk: Vec<C64>,
     dvar: Vec<f64>,
     tw: Vec<f64>,
     rw: Vec<f64>,
@@ -1238,9 +1335,8 @@ pub(crate) struct Kernel {
     /// The rule's nodes and weights on [−1, 1].
     g_t: Vec<f64>,
     g_w: Vec<f64>,
-    /// `lagrange_sums`' two rows of P_l(t_i) and its imaginary accumulator.
+    /// The rows of P_l(t_i) (`lagrange_sums`, `envelope_coefficients`).
     lrow: Vec<f64>,
-    lim: Vec<f64>,
     ph_re: Vec<f64>,
     ph_im: Vec<f64>,
     out_re: Vec<f64>,
@@ -1263,6 +1359,10 @@ pub(crate) struct Kernel {
     node_e: Vec<f64>,
     g_rho: Vec<f64>,
     g_hk: Vec<C64>,
+    /// ‖x‖² on the Gauss nodes and each Gauss node's place among the nodes.
+    g_nrm: Vec<f64>,
+    gnode: Vec<usize>,
+    /// The Filon pairs' envelopes on the Gauss nodes, made where a pair is in the kick (`sums_on`).
     env: Vec<C64>,
     /// Per Filon pair its row's and column's places.
     filon_loc: Vec<(usize, usize)>,
@@ -1270,10 +1370,9 @@ pub(crate) struct Kernel {
     sums: Vec<C64>,
     sp_r: Vec<f64>,
     sp_i: Vec<f64>,
-    /// A slot's factors at the Gauss nodes, w_i·H_k P_k (`node_sums`).
+    /// A slot's factors at the Gauss nodes, w_i·1/N_s·H_k P_k (`node_sums`).
     cw_r: Vec<f64>,
     cw_i: Vec<f64>,
-    slab: Vec<C64>,
     tmp: Vec<C64>,
     y: Vec<C64>,
     /// Per pair its bound off the kick per unit time over the force scale (`allocate`), and the pairs' order, smallest
@@ -1288,6 +1387,9 @@ pub(crate) struct Kernel {
     kf: Vec<f64>,
     kfreq: Vec<f64>,
     kord: Vec<usize>,
+    /// Per pair its fastest kick entry |ϖ|, and the pairs by it, fastest first (the Filon pairs' price).
+    pkey: Vec<f64>,
+    pkord: Vec<usize>,
     koff: Vec<(usize, usize, usize)>,
     kdrop: Vec<bool>,
     /// The allocation's Fenwick sums over the kick entries ranked by their bound (`allocate`).
@@ -1303,8 +1405,18 @@ pub(crate) struct Kernel {
     form_v: Vec<C64>,
     cands: Vec<f64>,
     keyed: Vec<(f64, usize)>,
+    /// Per Filon pair the earlier pair turning the other way (its envelope the conjugate), else usize::MAX; `fpos` a
+    /// pair place's Filon pair while it is made (`allocate`).
+    filon_opp: Vec<usize>,
+    fpos: Vec<usize>,
+    /// Per Filon pair: in the kick on this piece, and its envelope's coefficients made here rather than conjugated.
+    fneed: Vec<bool>,
+    fown: Vec<bool>,
+    /// The Filon pairs' envelope coefficients on the step (`envelope_coefficients`), then on the piece (`fd`).
+    fc: Vec<C64>,
+    fd: Vec<C64>,
+    /// Per frequency of the piece (`fcache`: frequency, place) its Bessel factors or its moments.
     pw: Vec<C64>,
-    /// The Filon moments' frequencies computed on the piece and their place in `pw`.
     fcache: Vec<(f64, usize)>,
     q: Vec<C64>,
     /// The Filon pieces' `shifted_legendre` table, Bessel values and the moments' factors.
@@ -1315,7 +1427,6 @@ pub(crate) struct Kernel {
     il_a: Vec<f64>,
     il_e: Vec<f64>,
     wpart: Vec<f64>,
-    wpart_f: Vec<f64>,
     wk: Work,
     ad: AdvScratch,
     pub table: Option<std::sync::Arc<RuleTable>>,
@@ -1326,8 +1437,7 @@ pub(crate) struct Kernel {
 }
 
 impl Kernel {
-    /// The blocks' eigen-decomposition (centres out) and the pairs: what the closed form takes too
-    /// (`closed::Closed::prepare`). A failed block is recorded (`kernel_failed`) and the identity stands in its place.
+    /// The blocks' eigen-decomposition (centres out) and the pairs. A failed block is recorded (`kernel_failed`) and the identity stands in its place.
     pub fn decompose(&mut self, inp: &StepIn) {
         let n = inp.n;
         let nn = n * n;
@@ -1413,8 +1523,8 @@ impl Kernel {
     /// coupling entry (a, b, k) with its g and ω (`Term`), the terms by |Re ω| and the pairs by their rate, fastest
     /// first; per pair its form F_ab = max_i Σ_k |(V†∂_iG_kV)_ba| (off the kick) and its ring |(V†V)_ab| (in ‖x‖²);
     /// per state and slot the columns (‖∂_iG_k v_a‖ + ‖∂_iG_k† v_a‖)/2 (the kick's reading of a state's error,
-    /// `account`); the force scale. What depends on the step's generator alone: the walk and the closed branch's
-    /// account (`closed_account`) read it, before and after any jump.
+    /// `account`); the force scale. What depends on the step's generator alone: the walk reads it, before and after
+    /// any jump.
     pub fn terms(&mut self, inp: &StepIn) {
         self.layout(inp);
         let n = inp.n;
@@ -1449,17 +1559,23 @@ impl Kernel {
         let terms = &self.terms;
         fastest_first(terms.iter().map(|t| t.omega.re.abs()), &mut self.keyed, &mut self.tord);
         self.rate.clear();
+        self.mab.clear();
         self.metric.clear();
         let block_of = &self.block_of;
         for &(a, b) in &self.pairs {
             self.rate.push((self.lam[a] - self.lam[b]).re.abs());
-            self.metric.push(if a == b { 0.0 } else { blocks[block_of[a]].iter().fold(C64::ZERO, |s, &r| s.mul_add(self.v[r * n + a].conj(), self.v[r * n + b])).abs() });
+            let m = if a == b { C64::ZERO } else { blocks[block_of[a]].iter().fold(C64::ZERO, |s, &r| s.mul_add(self.v[r * n + a].conj(), self.v[r * n + b])) };
+            self.mab.push(m);
+            self.metric.push(m.abs());
         }
         fastest_first(self.rate.iter().copied(), &mut self.keyed, &mut self.pord);
         // the kick entries' forms block by block (the pairs: per block, a then b over the block), T = ∂G·V then V†T,
         // and the columns ‖∂G v_a‖ (T's) and ‖∂G† v_a‖: 3·m_b³ per slot and axis
-        fit(&mut self.kf, self.pairs.len() * slots);
+        let np = self.pairs.len();
+        fit(&mut self.kf, np * slots);
         fit(&mut self.colk, slots * n * 3);
+        self.fk.clear();
+        self.fk.resize(slots * 3 * np, C64::ZERO);
         // over ∂G's nonzero entries only (a block, slot or axis without one adds nothing)
         let mut at = 0;
         for block in blocks {
@@ -1504,6 +1620,7 @@ impl Kernel {
                         for bi in 0..mb {
                             let mba = (0..mb).fold(C64::ZERO, |s, pi| s.mul_add(self.form_v[pi * mb + bi].conj(), t[pi * mb + ai]));
                             self.kf[(at + ai * mb + bi) * slots + si] += mba.norm_sqr();
+                            self.fk[(si * 3 + ax) * np + at + ai * mb + bi] = mba;
                         }
                     }
                 }
@@ -1520,6 +1637,9 @@ impl Kernel {
             self.kfreq.extend(inp.gk.iter().map(|g| d + g.1));
         }
         fastest_first(self.kfreq.iter().map(|f| f.abs()), &mut self.keyed, &mut self.kord);
+        self.pkey.clear();
+        self.pkey.extend(self.kfreq.chunks_exact(slots).map(|fr| fr.iter().fold(0.0f64, |a, f| a.max(f.abs()))));
+        fastest_first(self.pkey.iter().copied(), &mut self.keyed, &mut self.pkord);
         fit(&mut self.colsum, self.lay.ns * 3);
         for (j, &p) in self.lay.perm.iter().enumerate() {
             for si in 0..slots {
@@ -1601,9 +1721,12 @@ impl Kernel {
     /// entries booked, the kick entries by Filon (exact moments at their own frequency on the slow envelope) unless
     /// they leave the kick, smallest first in what is left. A cap is open where the walk's and the norm's terms fit
     /// b. The rule's points: the integrand's turn 0.5τ·(c_k + 2W + decay) -- c_k the fastest kick entry on the nodes,
-    /// W the fastest walk entry (y's own turn, twice in ρ̂), the decay spread --, and for the Filon entries their
-    /// envelopes' interpolation, 0.5τ·(2W + decay). Among the open caps the cheapest by the measured costs
-    /// (`WALK_CYCLES`, `FILON_M2`): the bounds open the caps, the costs only choose. The drops are chosen again on what
+    /// W the fastest walk entry (y's own turn, twice in ρ̂), the decay spread --; the interpolation of the kick
+    /// entries' own phases, 0.5τ·(c_k + decay) (a piece after a jump integrates the interpolant over part of the
+    /// step, where the Gauss rule's exactness does not hold, and those phases come at full size); and for the Filon
+    /// entries their envelopes' interpolation, 0.5τ·(2W + decay). Among the open caps the cheapest by the measured
+    /// costs (`WALK_CYCLES`, `FILON_M2` a Filon pair, 2m an entry in the kick): the bounds open the caps, the costs
+    /// only choose. The drops are chosen again on what
     /// the walk saw (`account`); here they only price the cap (a Fenwick sum over the entries ranked by bound).
     fn allocate(&mut self, inp: &StepIn, floor: f64) {
         let n = inp.n;
@@ -1653,13 +1776,34 @@ impl Kernel {
         fit(&mut self.fen_n, nk + 1);
         fit(&mut self.fen_s, nk + 1);
         let terms = &self.terms;
+        // the caps: every term's frequency, fastest first -- the three lists already in that order (`terms`), merged
         self.cands.clear();
-        self.cands.extend(terms.iter().map(|t| t.omega.re.abs()));
-        self.cands.extend_from_slice(&self.rate);
-        self.cands.extend(self.kfreq.iter().map(|f| f.abs()));
-        self.cands.push(0.0);
-        self.cands.sort_by(|a, b| b.total_cmp(a));
-        self.cands.dedup();
+        {
+            let (tf, rf, kf) = (|i: usize| terms[self.tord[i]].omega.re.abs(), |i: usize| self.rate[self.pord[i]], |i: usize| self.kfreq[self.kord[i]].abs());
+            let (mut i, mut j, mut k) = (0usize, 0usize, 0usize);
+            loop {
+                let a = if i < nt { tf(i) } else { f64::NEG_INFINITY };
+                let b = if j < np { rf(j) } else { f64::NEG_INFINITY };
+                let c = if k < nk { kf(k) } else { f64::NEG_INFINITY };
+                let v = a.max(b).max(c);
+                if v == f64::NEG_INFINITY {
+                    break;
+                }
+                if a == v {
+                    i += 1;
+                } else if b == v {
+                    j += 1;
+                } else {
+                    k += 1;
+                }
+                if self.cands.last() != Some(&v) {
+                    self.cands.push(v);
+                }
+            }
+        }
+        if self.cands.last() != Some(&0.0) {
+            self.cands.push(0.0);
+        }
         let top = self.cands[0];
         self.cands.retain(|&c| c > floor);
         if self.cands.is_empty() {
@@ -1668,7 +1812,7 @@ impl Kernel {
         let decay = 2.0 * (0..n).map(|p| self.lam[p].im.abs()).fold(0.0, larger);
         let table = self.table.as_ref().unwrap();
         let room = inp.tol;
-        let (mut ti, mut pi, mut ki, mut wsum, mut rsum) = (0usize, 0usize, 0usize, 0.0f64, 0.0f64);
+        let (mut ti, mut pi, mut ki, mut pk, mut wsum, mut rsum) = (0usize, 0usize, 0usize, 0usize, 0.0f64, 0.0f64);
         let (mut best_cost, mut cap, mut m_best) = (f64::INFINITY, self.cands[0], 3usize);
         for &c in &self.cands {
             while ti < nt && terms[self.tord[ti]].omega.re.abs() > c {
@@ -1708,12 +1852,17 @@ impl Kernel {
             let nf = ki as f64 - k;
             let w = if ti < nt { terms[self.tord[ti]].omega.re.abs() } else { 0.0 };
             let ck = if ki < nk { self.kfreq[self.kord[ki]].abs() } else { 0.0 };
-            let mut m = table.gauss_points(0.5 * tau * (ck + 2.0 * w + decay));
+            while pk < np && self.pkey[self.pkord[pk]] > c {
+                pk += 1;
+            }
+            let mut m = table.gauss_points(0.5 * tau * (ck + 2.0 * w + decay)).max(table.interp_points(0.5 * tau * (ck + decay)));
             if nf > 0.0 {
                 m = m.max(table.interp_points(0.5 * tau * (2.0 * w + decay)));
             }
             let mf = m as f64;
-            let cost = WALK_CYCLES * mf * (40.0 + (nk - ki) as f64) + mf * mf + nf * (2.0 * FILON_M2 * mf * mf + mf);
+            // the Filon pairs at most those with an entry off the nodes, and no more than the entries left in the kick
+            let npf = (pk as f64).min(nf);
+            let cost = WALK_CYCLES * mf * (40.0 + (nk - ki) as f64) + mf * mf + npf * 2.0 * FILON_M2 * mf * mf + nf * 2.0 * mf;
             if cost < best_cost {
                 (best_cost, cap, m_best) = (cost, c, m);
             }
@@ -1735,6 +1884,14 @@ impl Kernel {
             if self.koff.last().is_some_and(|o| o.0 == fi) {
                 self.filon.push((a, b));
             }
+        }
+        self.fpos.clear();
+        self.fpos.resize(npp, usize::MAX);
+        self.filon_opp.clear();
+        for (fi, &(a, b)) in self.filon.iter().enumerate() {
+            let bl = self.block_of[a];
+            self.filon_opp.push(self.fpos[self.lay.pair(bl, b, a)]);
+            self.fpos[self.lay.pair(bl, a, b)] = fi;
         }
         // the entries on the walk: Ĝ ⊘ iω (regular) and Ĝ (for A), or the small list (|ω|τ < SMALL_TURN)
         for v in [&mut self.gp_re, &mut self.gp_im, &mut self.ga_re, &mut self.ga_im] {
@@ -1785,13 +1942,45 @@ impl Kernel {
             }
         }
         let walk = 2.0 * s.c.max(self.force) * unit * walk;
-        let mut ring = 0.0;
+        let ringc = 2.0 * s.c * unit;
+        let (mut ring, mut eps) = (0.0, 0.0);
         for (e, &(a, b)) in self.pairs.iter().enumerate() {
             if self.rate[e] > self.cap {
-                ring += self.metric[e] * s.zh[a] * s.zh[b];
+                eps += self.metric[e] * s.zh[a] * s.zh[b];
             }
         }
-        let ring = 2.0 * s.c * unit * ring;
+        ring += ringc * eps;
+        // where the norm entries off the nodes do not fit at first order, those that gain most carried to first order
+        // (`carried_residuals`, their resonant terms in `sums_on`) until the rest fits
+        self.carried.clear();
+        if !(walk + ring <= tol) {
+            let slots = self.kf.len() / self.pairs.len().max(1);
+            self.sig.clear();
+            for (e, &(a, b)) in self.pairs.iter().enumerate() {
+                for k in 0..slots {
+                    self.sig.push(self.kf[e * slots + k] * s.zh[a] * s.zh[b] * unit);
+                }
+            }
+            let (rate, cap) = (&self.rate, self.cap);
+            carried_residuals(&mut self.rw2, &self.pairs, |e| rate[e] > cap, &self.lam, &self.metric, &self.kfreq, &self.sig, &s.zh, ringc, eps, span);
+            self.rw.clear();
+            for (e, &(a, b)) in self.pairs.iter().enumerate() {
+                self.rw.push(if self.rate[e] > self.cap { ringc * self.metric[e] * s.zh[a] * s.zh[b] - self.rw2[e] } else { f64::NEG_INFINITY });
+            }
+            self.order.clear();
+            self.order.extend((0..self.pairs.len()).filter(|&e| self.rw[e] > 0.0));
+            {
+                let gain = &self.rw;
+                self.order.sort_by(|&i, &j| gain[j].total_cmp(&gain[i]));
+            }
+            for &e in &self.order {
+                if walk + ring <= tol {
+                    break;
+                }
+                ring -= self.rw[e];
+                self.carried.push(e);
+            }
+        }
         // the drops among the kick entries off the nodes
         let slots = self.kf.len() / self.pairs.len().max(1);
         self.sig.clear();
@@ -1802,18 +1991,11 @@ impl Kernel {
         let nf = self.koff.len();
         self.order.clear();
         self.order.extend(0..nf);
-        {
-            let sig = &self.sig;
-            self.order.sort_by(|&i, &j| sig[i].total_cmp(&sig[j]));
-        }
+        let left = tol - walk - ring;
+        let (taken, drops) = smallest_within(&mut self.order, &self.sig, left);
         self.kdrop.clear();
         self.kdrop.resize(nf, false);
-        let mut drops = 0.0;
-        for &f in &self.order {
-            if !(walk + ring + drops + self.sig[f] <= tol) {
-                break;
-            }
-            drops += self.sig[f];
+        for &f in &self.order[..taken] {
             self.kdrop[f] = true;
         }
         self.off_booked = walk;
@@ -1838,56 +2020,6 @@ impl Kernel {
         }
         sa.c = sa.c.max(s.c);
         false
-    }
-
-    /// The closed branch's account (`closed.rs`: every entry off the walk and every beat slot off the kick) on a piece
-    /// of span L from the state x (any frame: per-block phases leave |z| as it is), a rate in the kick's unit at the
-    /// piece's start. The free evolution gives the readings in closed form, |z_b(s)| = |z_b(0)|·e^{Im λ_b s}: Z_b =
-    /// |z_b(0)|/‖x‖ and D_b = Z_b·(1 − e^{Im λ_b L}) + L·Σ_{(b, c)} |g|·Z_c, by `term_bound`, read by the kick as
-    /// 2·max(c, force); the slots' own shares Σ_{k ≥ 1} ‖(Σ_a ẑ_a·k^k_ai)_i‖. Over the force scale. The step books it
-    /// times e^{−ln N} at the piece's end (the state's error and ẑ each grow as e^{−ln N/2}).
-    pub fn closed_account(&mut self, x: &[C64], span: f64) -> f64 {
-        let n = self.lam.len();
-        let slots = self.colk.len() / (3 * n);
-        let inv0 = 1.0 / x.iter().map(|c| c.norm_sqr()).sum::<f64>().sqrt();
-        self.y.clear();
-        self.y.resize(n, C64::ZERO);
-        for &(a, p) in &self.pairs {
-            self.y[a] = self.y[a].mul_add(self.w[a * n + p], x[p]);
-        }
-        let s = &mut self.seen;
-        s.reset(n);
-        for p in 0..n {
-            s.z[p] = self.y[p].abs() * inv0;
-        }
-        fit(&mut self.dvar, n);
-        for t in &self.terms {
-            self.dvar[t.a] += t.g.abs() * s.z[t.b];
-        }
-        for p in 0..n {
-            s.d[p] = s.z[p] * (1.0 - (self.lam[p].im * span).exp()) + span * self.dvar[p];
-        }
-        let mut eps = 0.0;
-        for t in &self.terms {
-            eps += self.colnorm[t.a] * term_bound(t.g.abs(), t.omega.re.abs(), self.lam[t.a].im.abs(), s.z[t.b], s.d[t.b], span);
-        }
-        let (mut c, mut shares) = ([0.0f64; 3], 0.0);
-        for si in 0..slots {
-            let mut ck = [0.0f64; 3];
-            for p in 0..n {
-                for (i, v) in ck.iter_mut().enumerate() {
-                    *v += s.z[p] * self.colk[(si * n + p) * 3 + i];
-                }
-            }
-            for i in 0..3 {
-                c[i] += ck[i];
-            }
-            if si > 0 {
-                shares += (ck[0] * ck[0] + ck[1] * ck[1] + ck[2] * ck[2]).sqrt();
-            }
-        }
-        let c = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt();
-        (2.0 * eps * c.max(self.force) + shares) / self.force.max(f64::MIN_POSITIVE)
     }
 
     /// The walk over the step's nodes from x0 on the allocation as it stands (`allocate`): the rule, the phases, the
@@ -1921,9 +2053,11 @@ impl Kernel {
         let nt = self.times.len();
         self.gauss_of.clear();
         self.gauss_of.push(usize::MAX);
+        self.gnode.clear();
         let mut gi = 0;
         for &wt in &self.weights {
             if wt > 0.0 {
+                self.gnode.push(self.gauss_of.len());
                 self.gauss_of.push(gi);
                 gi += 1;
             } else {
@@ -1984,8 +2118,7 @@ impl Kernel {
         }
         self.node_small.clear();
         self.g_hk.clear();
-        self.env.clear();
-        self.env.resize(self.filon.len() * m, C64::ZERO);
+        size(&mut self.g_nrm, m);
         // node 0: M and A at s = 0 (E = 1, H = 1)
         if self.has_coupling {
             wk.rot_r.fill(1.0);
@@ -2059,7 +2192,7 @@ impl Kernel {
             self.node_e[i * 2 * ns + ns..(i + 1) * 2 * ns].copy_from_slice(&wk.ei[..ns]);
             if self.weights[ti] > 0.0 {
                 // ρ̂ = z z†/‖x‖² on the pairs on the nodes, the slots' factors H_k P_k, the Filon pairs' envelopes
-                gauss_node(l, wk, &self.keep, nrm, &self.filon_loc, m, gauss_i, &mut self.g_rho, &mut self.env);
+                gauss_node(l, wk, &self.keep, nrm, gauss_i, &mut self.g_rho, &mut self.g_nrm);
                 self.g_hk.push(C64::ONE);
                 for k in 1..slots {
                     self.g_hk.push(C64::new(wk.hr[k - 1], wk.hi[k - 1]) * inp.gk[k - 1].2);
@@ -2075,7 +2208,7 @@ impl Kernel {
 /// the store's place of Gauss node `gi`, the Filon pairs' envelopes e^{(Im λ_a + Im λ_b)s}y_a ȳ_b/‖x‖² =
 /// y_a ȳ_b|E_a||E_b|/‖x‖².
 #[allow(clippy::too_many_arguments)]
-fn gauss_node(l: &Lay, wk: &mut Work, mask: &[f64], nrm: f64, filon_loc: &[(usize, usize)], m: usize, gi: usize, g_rho: &mut [f64], env: &mut [C64]) {
+fn gauss_node(l: &Lay, wk: &mut Work, mask: &[f64], nrm: f64, gi: usize, g_rho: &mut [f64], g_nrm: &mut [f64]) {
     let npp = l.npp;
     let f = 1.0 / nrm;
     outer::<true>(l, &wk.zr, &wk.zi, &wk.zr, &wk.zi, &mut wk.rho_r, &mut wk.rho_i);
@@ -2085,11 +2218,7 @@ fn gauss_node(l: &Lay, wk: &mut Work, mask: &[f64], nrm: f64, filon_loc: &[(usiz
         *r = z_r * k;
         *i = z_i * k;
     }
-    for (fi, &(la, lb)) in filon_loc.iter().enumerate() {
-        let ea = (wk.er[la] * wk.er[la] + wk.ei[la] * wk.ei[la]).sqrt();
-        let eb = (wk.er[lb] * wk.er[lb] + wk.ei[lb] * wk.ei[lb]).sqrt();
-        env[fi * m + gi] = C64::new(wk.yr[la], wk.yi[la]) * C64::new(wk.yr[lb], -wk.yi[lb]) * (ea * eb / nrm);
-    }
+    g_nrm[gi] = nrm;
 }
 
 thread_local! {
@@ -2225,7 +2354,6 @@ impl Kernel {
     fn carry(&mut self, inp: &StepIn, sa: f64, x: &[C64]) {
         let n = inp.n;
         let (ns, npp) = (self.lay.ns, self.lay.npp);
-        let m = self.points;
         let nodes = self.node_s.len();
         let k = self.node_s.partition_point(|&t| t <= sa).max(1) - 1;
         self.s_from = sa;
@@ -2277,7 +2405,7 @@ impl Kernel {
         let mut rest = 0.0f64;
         let gom = |i: usize| pairs_at(&self.gap_om, i, npp);
         let gaa = |i: usize| pairs_at(&self.gap_a, i, npp);
-        let store = StoreAt { l, keep: &self.keep, filon_loc: &self.filon_loc, m, ns, node_e: &self.node_e, v_r: &self.v_r, v_i: &self.v_i, gauss_of: &self.gauss_of, norm0: self.norm0 };
+        let store = StoreAt { l, keep: &self.keep, ns, node_e: &self.node_e, v_r: &self.v_r, v_i: &self.v_i, gauss_of: &self.gauss_of, norm0: self.norm0 };
         let ad = &mut self.ad;
         // forward from s_a, the rests summed from s_a
         wk.yr.copy_from_slice(&wk.ya_r);
@@ -2292,7 +2420,7 @@ impl Kernel {
                 let (b_r, b_i) = gaa(k + 1);
                 advance(l, &mut wk.yr, &mut wk.yi, (&wk.om_r, &wk.om_i), 1.0, Some((&wk.ap_r, &wk.ap_i, b_r, b_i, self.node_s[k + 1] - sa)), true, ad);
             }
-            let nrm = store.at(k + 1, wk, &mut self.node_y, &mut self.node_ln, &mut self.g_rho, &mut self.env);
+            let nrm = store.at(k + 1, wk, &mut self.node_y, &mut self.node_ln, &mut self.g_rho, &mut self.g_nrm);
             if self.has_coupling {
                 rest = rest.max(node_rest(l, &self.v_r, &self.v_i, wk, nrm, ad));
             }
@@ -2302,7 +2430,7 @@ impl Kernel {
                     let ((a_r, a_i), (b_r, b_i)) = (gaa(i - 1), gaa(i));
                     advance(l, &mut wk.yr, &mut wk.yi, gom(i), 1.0, Some((a_r, a_i, b_r, b_i, self.node_s[i] - self.node_s[i - 1])), true, ad);
                 }
-                let nrm = store.at(i, wk, &mut self.node_y, &mut self.node_ln, &mut self.g_rho, &mut self.env);
+                let nrm = store.at(i, wk, &mut self.node_y, &mut self.node_ln, &mut self.g_rho, &mut self.g_nrm);
                 if self.has_coupling {
                     rest = rest.max(node_rest(l, &self.v_r, &self.v_i, wk, nrm, ad));
                 }
@@ -2318,7 +2446,7 @@ impl Kernel {
             let (a_r, a_i) = gaa(k);
             advance(l, &mut wk.yr, &mut wk.yi, (&wk.ks_r, &wk.ks_i), -1.0, Some((a_r, a_i, &wk.ap_r, &wk.ap_i, sa - self.node_s[k])), true, ad);
         }
-        let nrm = store.at(k, wk, &mut self.node_y, &mut self.node_ln, &mut self.g_rho, &mut self.env);
+        let nrm = store.at(k, wk, &mut self.node_y, &mut self.node_ln, &mut self.g_rho, &mut self.g_nrm);
         if self.has_coupling {
             rest = rest.max(node_rest(l, &self.v_r, &self.v_i, wk, nrm, ad));
         }
@@ -2327,7 +2455,7 @@ impl Kernel {
                 let ((a_r, a_i), (b_r, b_i)) = (gaa(i - 1), gaa(i));
                 advance(l, &mut wk.yr, &mut wk.yi, gom(i), -1.0, Some((a_r, a_i, b_r, b_i, self.node_s[i] - self.node_s[i - 1])), true, ad);
             }
-            let nrm = store.at(i - 1, wk, &mut self.node_y, &mut self.node_ln, &mut self.g_rho, &mut self.env);
+            let nrm = store.at(i - 1, wk, &mut self.node_y, &mut self.node_ln, &mut self.g_rho, &mut self.g_nrm);
             if self.has_coupling {
                 rest = rest.max(node_rest(l, &self.v_r, &self.v_i, wk, nrm, ad));
             }
@@ -2370,13 +2498,11 @@ fn node_sums_k<const K: usize>(rho: &[f64], npp: usize, q0: usize, c_r: &[f64], 
     }
 }
 
-/// What `restart` writes at a node: y, ln N/N(s_a), and on a Gauss node ρ̂ and the Filon envelopes (`gauss_node`);
-/// it returns ‖x‖² there.
+/// What `restart` writes at a node: y, ln N/N(s_a), and on a Gauss node ρ̂ and ‖x‖² (`gauss_node`); it returns
+/// ‖x‖² there.
 struct StoreAt<'a> {
     l: &'a Lay,
     keep: &'a [f64],
-    filon_loc: &'a [(usize, usize)],
-    m: usize,
     ns: usize,
     node_e: &'a [f64],
     v_r: &'a [f64],
@@ -2386,7 +2512,7 @@ struct StoreAt<'a> {
 }
 
 impl StoreAt<'_> {
-    fn at(&self, i: usize, wk: &mut Work, node_y: &mut [f64], node_ln: &mut [f64], g_rho: &mut [f64], env: &mut [C64]) -> f64 {
+    fn at(&self, i: usize, wk: &mut Work, node_y: &mut [f64], node_ln: &mut [f64], g_rho: &mut [f64], g_nrm: &mut [f64]) -> f64 {
         let ns = self.ns;
         wk.er[..ns].copy_from_slice(&self.node_e[i * 2 * ns..i * 2 * ns + ns]);
         wk.ei[..ns].copy_from_slice(&self.node_e[i * 2 * ns + ns..(i + 1) * 2 * ns]);
@@ -2396,7 +2522,7 @@ impl StoreAt<'_> {
         node_ln[i] = (nrm / self.norm0).ln();
         let gi = self.gauss_of[i];
         if gi != usize::MAX {
-            gauss_node(self.l, wk, self.keep, nrm, self.filon_loc, self.m, gi, g_rho, env);
+            gauss_node(self.l, wk, self.keep, nrm, gi, g_rho, g_nrm);
         }
         nrm
     }
@@ -2405,9 +2531,11 @@ impl StoreAt<'_> {
 impl Kernel {
     /// The sums over the piece [s_a, s_e] from the store's Gauss nodes and its kick (`kick`): the pairs on the nodes
     /// by the Lagrange weights' integrals W_i(u_e) − W_i(u_a), W_i(u) = (τ/2)·w_i Σ_{l<m} ((2l + 1)/2)·P_l(t_i)·
-    /// ∫_{−1}^{u} P_l, u = 2s/τ − 1 (the whole step: the Gauss weights); the Filon pairs by the same interpolation
-    /// against their own phase, Ŝ_ab = (τ/2)e^{−iΔτ/2} Σ_i pw_i·g_i, pw_i = Σ_l w_i((2l + 1)/2)P_l(t_i)·q_l,
-    /// q_l = ∫_{u_a}^{u_e} P_l e^{iκt} (`filon_moments`), κ = −Δτ/2, Δ = Re(λ_a − λ_b).
+    /// ∫_{−1}^{u} P_l, u = 2s/τ − 1 (the whole step: the Gauss weights); a kick entry off them by the same
+    /// interpolation of its pair's envelope g against its own phase, Ŝ = (τ/2)e^{−iϖτ/2}·P_k·Σ_l c_l·q_l, c the
+    /// envelope's Legendre coefficients (`envelope_coefficients`), q_l = ∫_{u_a}^{u_e} P_l e^{iκt} (`filon_moments`),
+    /// κ = −ϖτ/2 -- or, with fewer pairs than frequencies on the piece, the same sum in the piece's own basis,
+    /// h·e^{iκc}·Σ_j d_j·∫_{−1}^{1} P_j e^{iκhx}, d the coefficients taken to the piece (`to_piece`, `bessel_factors`).
     pub fn sums_on(&mut self, inp: &StepIn, sa: f64, se: f64) {
         let n = inp.n;
         let nn = n * n;
@@ -2429,18 +2557,51 @@ impl Kernel {
             for l in 0..m {
                 self.il_e[l] -= self.il_a[l];
             }
-            lagrange_sums(&self.g_t[..m], &self.g_w[..m], &self.il_e, None, &mut self.lrow, &mut self.wpart, &mut self.lim);
+            lagrange_sums(&self.g_t[..m], &self.g_w[..m], &self.il_e, &mut self.lrow, &mut self.wpart);
             for w in self.wpart.iter_mut() {
                 *w *= 0.5 * tau;
             }
         }
+        // the norm entries carried to first order (`account`): at each node 1/N_s = 1/(N − N_f), N_f/N = Σ Re(M_ab·ρ̂_ab*)
+        // over them, the sums on 1/N_s (`fac`)
+        self.fac.clear();
+        for i in 0..m {
+            let (rr, ri) = (&self.g_rho[i * 2 * npp..i * 2 * npp + npp], &self.g_rho[i * 2 * npp + npp..(i + 1) * 2 * npp]);
+            let mut phi = 0.0;
+            for &e in &self.carried {
+                let q = self.lay.pidx[e];
+                phi += self.mab[e].re * rr[q] + self.mab[e].im * ri[q];
+            }
+            self.fac.push(1.0 / (1.0 - phi));
+        }
+        // the slots with an entry on the nodes (their node sums), and those with one in the kick at all
+        self.slot_on.clear();
+        self.slot_on.resize(slots, false);
+        for fr in self.kfreq.chunks_exact(slots) {
+            for (on, w) in self.slot_on.iter_mut().zip(fr) {
+                *on |= w.abs() <= self.cap;
+            }
+        }
+        self.slot_live.clear();
+        self.slot_live.extend_from_slice(&self.slot_on);
+        for (o, &d) in self.koff.iter().zip(&self.kdrop) {
+            if !d {
+                self.slot_live[o.1] = true;
+            }
+        }
+        if !self.carried.is_empty() {
+            self.slot_live[0] = true;
+        }
         fit(&mut self.sp_r, slots * npp);
         fit(&mut self.sp_i, slots * npp);
         for si in 0..slots {
+            if !self.slot_on[si] {
+                continue;
+            }
             self.cw_r.clear();
             self.cw_i.clear();
             for i in 0..m {
-                let c = self.g_hk[i * slots + si].scale(self.wpart[i]);
+                let c = self.g_hk[i * slots + si].scale(self.wpart[i] * self.fac[i]);
                 self.cw_r.push(c.re);
                 self.cw_i.push(c.im);
             }
@@ -2450,92 +2611,152 @@ impl Kernel {
         self.sums.clear();
         self.sums.resize(slots * nn, C64::ZERO);
         for si in 0..slots {
+            if !self.slot_on[si] {
+                continue;
+            }
             for (e, &(a, b)) in self.pairs.iter().enumerate() {
                 let q = si * npp + self.lay.pidx[e];
                 self.sums[si * nn + a * n + b] = C64::new(self.sp_r[q], self.sp_i[q]);
             }
         }
         // the kick entries off the nodes: their node sums out; those in the kick by Filon at their own frequency
-        // ϖ = Re(λ_a − λ_b) + ν_k on the pair's envelope, the slot's phase P_k a constant (moments shared between
-        // entries of one frequency, conjugate between opposite ones)
-        let nfo = self.koff.len();
-        if nfo > 0 {
-            let (c, h) = (0.5 * (ue + ua), 0.5 * (ue - ua));
-            shifted_legendre(c, h, m, &mut self.shift);
-            self.pw.clear();
+        // ϖ = Re(λ_a − λ_b) + ν_k on the pair's envelope, the slot's phase P_k a constant (nothing more where every
+        // such entry left the kick)
+        let nfp = self.filon.len();
+        self.fneed.clear();
+        self.fneed.resize(nfp, false);
+        for (&(fi, k, _), &d) in self.koff.iter().zip(&self.kdrop) {
+            let (a, b) = self.filon[fi];
+            self.sums[k * nn + a * n + b] = C64::ZERO;
+            if !d {
+                self.fneed[fi] = true;
+            }
+        }
+        if self.fneed.iter().any(|&x| x) {
+            // the envelopes' coefficients, an opposite pair's conjugated
+            self.fown.clear();
+            self.fown.extend((0..nfp).map(|fi| self.fneed[fi] && (self.filon_opp[fi] == usize::MAX || !self.fneed[self.filon_opp[fi]])));
+            // the envelopes g_i = z_a z_b*/‖x‖² = y_a y_b*·|E_a||E_b|/‖x‖² on the Gauss nodes, of the pairs made here
+            let ns = self.lay.ns;
+            self.env.clear();
+            self.env.resize(nfp * m, C64::ZERO);
+            for gi in 0..m {
+                let i = self.gnode[gi];
+                let (y, e) = (&self.node_y[i * 2 * ns..(i + 1) * 2 * ns], &self.node_e[i * 2 * ns..(i + 1) * 2 * ns]);
+                let inv = 1.0 / self.g_nrm[gi];
+                for (fi, &(la, lb)) in self.filon_loc.iter().enumerate() {
+                    if self.fown[fi] {
+                        let ea = (e[la] * e[la] + e[ns + la] * e[ns + la]).sqrt();
+                        let eb = (e[lb] * e[lb] + e[ns + lb] * e[ns + lb]).sqrt();
+                        self.env[fi * m + gi] = C64::new(y[la], y[ns + la]) * C64::new(y[lb], -y[ns + lb]) * (ea * eb * inv);
+                    }
+                }
+            }
+            envelope_coefficients(&self.g_t[..m], &self.g_w[..m], &self.fac, &self.env, &self.fown, &mut self.lrow, &mut self.fc);
+            let own = self.fown.iter().filter(|&&o| o).count();
+            // the frequencies on the piece, a frequency and its opposite one (conjugate moments)
             self.fcache.clear();
-            for f in 0..nfo {
-                let (fi, k, ke) = self.koff[f];
-                let (a, b) = self.filon[fi];
-                self.sums[k * nn + a * n + b] = C64::ZERO;
-                if self.kdrop[f] {
+            for (&(_, _, ke), &d) in self.koff.iter().zip(&self.kdrop) {
+                let om = self.kfreq[ke];
+                if !d && !self.fcache.iter().any(|q| q.0 == om || q.0 == -om) {
+                    self.fcache.push((om, 0));
+                }
+            }
+            let (c, h) = (0.5 * (ue + ua), 0.5 * (ue - ua));
+            let whole = sa == 0.0 && se == tau;
+            // moments per frequency (m²/2 each), or the coefficients per pair taken to the piece (m²/2 each)
+            let per_pair = whole || own < self.fcache.len();
+            if !whole {
+                shifted_legendre(c, h, m, &mut self.shift);
+            }
+            if per_pair && !whole {
+                self.fd.clear();
+                self.fd.resize(nfp * m, C64::ZERO);
+                for fi in 0..nfp {
+                    if self.fown[fi] {
+                        to_piece(&self.shift, &self.fc[fi * m..(fi + 1) * m], &mut self.fd[fi * m..(fi + 1) * m]);
+                    }
+                }
+                std::mem::swap(&mut self.fc, &mut self.fd);
+            }
+            for fi in 0..nfp {
+                let o = self.filon_opp[fi];
+                if self.fneed[fi] && !self.fown[fi] {
+                    for l in 0..m {
+                        self.fc[fi * m + l] = self.fc[o * m + l].conj();
+                    }
+                }
+            }
+            self.pw.clear();
+            for f in 0..self.fcache.len() {
+                let kappa = -self.fcache[f].0 * tau * 0.5;
+                self.fcache[f].1 = self.pw.len();
+                if per_pair {
+                    bessel_factors(kappa, h, m, &mut self.bes, &mut self.bc);
+                    self.pw.extend_from_slice(&self.bc);
+                } else {
+                    filon_moments(kappa, c, h, m, &self.shift, &mut self.bes, &mut self.bc, &mut self.q);
+                    self.pw.extend_from_slice(&self.q);
+                }
+            }
+            for (&(fi, k, ke), &d) in self.koff.iter().zip(&self.kdrop) {
+                if d {
                     continue;
                 }
+                let (a, b) = self.filon[fi];
                 let om = self.kfreq[ke];
-                let (at, conj) = match self.fcache.iter().find(|q| q.0 == om || q.0 == -om) {
-                    Some(&(w, at)) => (at, w != om),
-                    None => {
-                        let at = self.pw.len();
-                        filon_moments(-om * tau * 0.5, c, h, m, &self.shift, &mut self.bes, &mut self.bc, &mut self.q);
-                        self.il_a.clear();
-                        self.il_a.extend(self.q.iter().map(|c| c.re));
-                        self.il_e.clear();
-                        self.il_e.extend(self.q.iter().map(|c| c.im));
-                        lagrange_sums(&self.g_t[..m], &self.g_w[..m], &self.il_a, Some(&self.il_e), &mut self.lrow, &mut self.wpart_f, &mut self.lim);
-                        self.pw.extend((0..m).map(|i| C64::new(self.wpart_f[i], self.lim[i])));
-                        self.fcache.push((om, at));
-                        (at, false)
-                    }
-                };
+                let &(w, at) = self.fcache.iter().find(|q| q.0 == om || q.0 == -om).unwrap();
+                let conj = w != om;
                 let mut acc = C64::ZERO;
-                for i in 0..m {
-                    let w = if conj { self.pw[at + i].conj() } else { self.pw[at + i] };
-                    acc = acc.mul_add(w, self.env[fi * m + i]);
+                for (v, cl) in self.pw[at..at + m].iter().zip(&self.fc[fi * m..(fi + 1) * m]) {
+                    acc = acc.mul_add(if conj { v.conj() } else { *v }, *cl);
+                }
+                if per_pair {
+                    acc = acc * C64::cis(-om * tau * 0.5 * c).scale(h);
                 }
                 let ph = if k == 0 { C64::ONE } else { inp.gk[k - 1].2 };
                 self.sums[k * nn + a * n + b] += C64::cis(-om * tau * 0.5).scale(0.5 * tau) * acc * ph;
             }
         }
+        // each carried norm entry's resonant term with its own pair (slot 0, unless that kick entry left the kick):
+        // Ŝ_ab −= M_ab ∫ |z_a|²|z_b|²/N_s², on the nodes (the frequencies cancel)
+        for &e in &self.carried {
+            let (a, b) = self.pairs[e];
+            if self.koff.iter().zip(&self.kdrop).any(|(o, &d)| d && o.2 == e * slots) {
+                continue;
+            }
+            let (qa, qb) = (self.lay.pair(self.block_of[a], a, a), self.lay.pair(self.block_of[b], b, b));
+            let mut r = 0.0;
+            for i in 0..m {
+                let rr = &self.g_rho[i * 2 * npp..i * 2 * npp + npp];
+                r += self.wpart[i] * self.fac[i] * self.fac[i] * rr[qa] * rr[qb];
+            }
+            self.sums[a * n + b] -= self.mab[e].scale(r);
+        }
         self.kick_from_sums(inp, slots);
     }
 
-    /// The kick on the sums as they stand: S_lab = V Ŝ V† per slot (S_lab[q][p] = Σ x_q x_p*), −Σ Re Σ_pq
-    /// ∂G[p][q]·S_lab[q][p].
+    /// The kick on the sums as they stand: −Re tr(∂G_k V Ŝ_k V†) = −Re Σ_ab (V†∂G_kV)_ba·Ŝ_k,ab per slot and axis, the
+    /// forms stored by `terms` (`fk`); the slots with no entry in the kick skipped.
     fn kick_from_sums(&mut self, inp: &StepIn, slots: usize) {
         let n = inp.n;
         let nn = n * n;
-        self.slab.clear();
-        self.slab.resize(nn, C64::ZERO);
+        let np = self.pairs.len();
         self.kick = [0.0; 3];
-        let mut t2 = std::mem::take(&mut self.tmp);
-        t2.clear();
-        t2.resize(nn, C64::ZERO);
         for si in 0..slots {
+            if !self.slot_live[si] {
+                continue;
+            }
             let sm = &self.sums[si * nn..(si + 1) * nn];
-            for &(q, b) in &self.pairs {
-                let mut acc = C64::ZERO;
-                for &a in &inp.blocks[self.block_of[q]] {
-                    acc = acc.mul_add(self.v[q * n + a], sm[a * n + b]);
-                }
-                t2[q * n + b] = acc;
-            }
-            for &(q, p) in &self.pairs {
-                let mut acc = C64::ZERO;
-                for &b in &inp.blocks[self.block_of[p]] {
-                    acc = acc.mul_add(t2[q * n + b], self.v[p * n + b].conj());
-                }
-                self.slab[q * n + p] = acc;
-            }
             for i in 0..3 {
-                let gm = inp.grads[si][i];
-                let mut f = 0.0;
-                for &(p, q) in &self.pairs {
-                    f += (gm[p * n + q] * self.slab[q * n + p]).re;
+                let f = &self.fk[(si * 3 + i) * np..(si * 3 + i + 1) * np];
+                let mut acc = 0.0;
+                for (fe, &(a, b)) in f.iter().zip(&self.pairs) {
+                    acc += (*fe * sm[a * n + b]).re;
                 }
-                self.kick[i] -= f;
+                self.kick[i] -= acc;
             }
         }
-        self.tmp = t2;
     }
 }
 

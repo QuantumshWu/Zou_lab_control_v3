@@ -3,13 +3,12 @@
 //!
 //! A trajectory (r, κ, ψ) is advanced at one constant step τ. A step is A(τ/2)·B(τ)·A(τ/2): the reference flow A
 //! (`reference.rs`) around the internal state's propagation B by the known-frequency kernel (`kernel.rs`, its closed
-//! form `closed.rs`) with its kick, the jumps and photons (`photon.rs`) and the momentum diffusion (`noise.rs`,
+//! form where no term stays on its nodes) with its kick, the jumps and photons (`photon.rs`) and the momentum diffusion (`noise.rs`,
 //! `brownian.rs`); symplectic in its conservative part, self-reversible, second order. 【propagation.md §2.1】
 //!
 //! The public surface is what is re-exported here (`03_engineering.md` §1; `14_step.md` §11).
 
 mod brownian;
-mod closed;
 mod domain;
 mod kernel;
 mod noise;
