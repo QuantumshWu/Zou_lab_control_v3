@@ -24,6 +24,13 @@ use motion_core::units::{ORDER, POPULATION_TARGET, TEMPERATURE_TARGET, UNIT_ROUN
 use motion_core::{Vec3, Work, COMPLEX};
 use std::sync::Arc;
 
+thread_local! {
+    /// The table road's point on this thread (`Model::node`, `FoldPoint::of_into`) and its beams' amplitudes' work area,
+    /// kept from node to node (no allocation once grown). No number carries from one node to the next.
+    #[allow(clippy::type_complexity)]
+    static TABLE_POINT: std::cell::RefCell<(FoldPoint, Vec<Option<(motion_core::C64, [motion_core::C64; 3])>>)> = std::cell::RefCell::new((FoldPoint::default(), Vec::new()));
+}
+
 /// One P's run model (spec §7).
 #[derive(Clone, Debug)]
 pub struct Model {
@@ -381,10 +388,13 @@ impl Model {
         // The parts (`motion_core::parts`): per beam, the table's lookup, the point fold where it refused.
         let t0 = parts::now();
         if let Some(tables) = &self.plan {
-            let (point, w) = FoldPoint::of(&self.fold, &self.scene, r, kappa, t);
-            let t1 = parts::mark(Part::Beams, t0);
-            let looked = self.with_side(|side| table_node(&self.id, side, tables, &point, making));
-            let t2 = parts::mark(Part::TableNode, t1);
+            let (looked, w, t2) = TABLE_POINT.with(|kept| {
+                let (point, amps) = &mut *kept.borrow_mut();
+                let w = FoldPoint::of_into(&self.fold, &self.scene, r, kappa, t, point, amps);
+                let t1 = parts::mark(Part::Beams, t0);
+                let looked = self.with_side(|side| table_node(&self.id, side, tables, point, making));
+                (looked, w, parts::mark(Part::TableNode, t1))
+            });
             if let Ok(mut node) = looked {
                 node.work += w;
                 return Ok(node);

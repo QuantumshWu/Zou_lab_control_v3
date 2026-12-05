@@ -163,6 +163,11 @@ thread_local! {
     #[allow(clippy::type_complexity)]
     static SCRATCH: RefCell<(Vec<C64>, Vec<[C64; 3]>, Vec<C64>, Vec<[C64; 3]>)> = const { RefCell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new())) };
 }
+thread_local! {
+    /// The split's diagonal per node: d_a and its three gradients ∂_id_a (4n numbers, [d | ∂_xd | ∂_yd | ∂_zd]), sized by
+    /// the node and kept from node to node.
+    static DIAGONAL: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
+}
 
 /// The split applied to a node in place (spec §6.2; owner "拆块的二阶项与缀饰"), only filling numbers on the targets
 /// `lay_split` laid. Precondition: `split.split`; `node` of this model's split layout, written up to −θ and without
@@ -176,12 +181,15 @@ pub fn split_into_flat(split: &Split, layout: &NodeLayout, node: &mut Node) -> W
     let n = layout.n;
     let n2 = n * n;
     let sn2 = layout.beats.len() * n2;
-    let d: Vec<f64> = (0..n).map(|a| node.elements[a * n + a].re).collect();
-    let dd: [Vec<f64>; 3] = std::array::from_fn(|i| (0..n).map(|a| node.elements[(1 + i) * sn2 + a * n + a].re).collect());
     let mut count = 0usize;
     // the step's node (`crate::lean`) copies only the dressing's distinct sources
     let compact = crate::lean::step_node();
-    SCRATCH.with(|scratch| {
+    SCRATCH.with(|scratch| DIAGONAL.with(|diagonal| {
+        let mut diagonal = diagonal.borrow_mut();
+        diagonal.clear();
+        diagonal.extend((0..4).flat_map(|i| (0..n).map(move |a| (i, a))).map(|(i, a)| node.elements[i * sn2 + a * n + a].re));
+        let (d, dd) = diagonal.split_at(n);
+        let dd: [&[f64]; 3] = std::array::from_fn(|i| &dd[i * n..(i + 1) * n]);
         let mut scratch = scratch.borrow_mut();
         let (s, ds, jumps, jump_grads) = &mut *scratch;
         s.clear();
@@ -255,7 +263,7 @@ pub fn split_into_flat(split: &Split, layout: &NodeLayout, node: &mut Node) -> W
         }
         }
         count += lay.dressing_terms.len() * 7;
-    });
+    }));
     let w = Work(COMPLEX * count as f64 + DIVISION * lay.folded.iter().map(|f| f.1.len()).sum::<usize>() as f64 + MOVED * (4 * lay.between.len() + 2 * node.jump.len()) as f64);
     node.work += w;
     w + node.finish_decay()
