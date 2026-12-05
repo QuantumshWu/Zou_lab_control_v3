@@ -49,8 +49,16 @@ def _serialized(method):
 
     @wraps(method)
     def call(self, *args, **kwargs):
-        with self._command_lock:
-            return method(self, *args, **kwargs)
+        with self._command_turn:
+            self._command_count += 1
+        try:
+            with self._command_lock:
+                return method(self, *args, **kwargs)
+        finally:
+            with self._command_turn:
+                self._command_count -= 1
+                if not self._command_count:
+                    self._command_turn.notify_all()
 
     return call
 
@@ -125,6 +133,8 @@ class PylonCameraAdapter:
         self.config = config
         self._camera = camera
         self._command_lock = threading.RLock()
+        self._command_turn = threading.Condition()
+        self._command_count = 0
         self._records = RecordQueue("pylon", join_timeout_seconds=config.timeout_seconds)
         self._worker: threading.Thread | None = None
         self._worker_stop = threading.Event()
@@ -649,7 +659,7 @@ class PylonCameraAdapter:
         self._require_open()
         return self._working_point or self._record_readback()
 
-    def _read_working_point(self) -> CameraWorkingPoint:
+    def _read_working_point(self, *, free_running: bool | None = None) -> CameraWorkingPoint:
         self._require_open()
         camera = self._camera
         width = int(camera.Width.GetValue())
@@ -659,7 +669,8 @@ class PylonCameraAdapter:
         pixel_format = str(camera.PixelFormat.GetValue())
         if pixel_format != "Mono8":
             raise RuntimeError(f"pylon pixel format is {pixel_format!r}, expected 'Mono8'")
-        free_running = self._armed and self._monitor_mode
+        if free_running is None:
+            free_running = self._armed and self._monitor_mode
         expected_trigger_mode = "Off" if free_running else "On"
         if str(camera.TriggerMode.GetValue()) != expected_trigger_mode:
             raise RuntimeError("pylon trigger mode changed outside the adapter")
@@ -763,6 +774,9 @@ class PylonCameraAdapter:
                 if extended is None or not bool(extended.GetValue()):
                     self._block_id_wrap = 65535
             self._last_block_id = None
+            # Verify the actual free-running working point after configuring the SDK and before
+            # it starts producing. The run can report that same state without delaying intake.
+            point = self._read_working_point(free_running=True) if monitor else None
             if expected is None:
                 camera.StartGrabbing(pylon.GrabStrategy_OneByOne)
             else:
@@ -777,7 +791,7 @@ class PylonCameraAdapter:
             raise
         self._armed = True
         self._monitor_mode = monitor
-        self._working_point = None
+        self._working_point = point
         self._records.arm(expected, buffer_record_count=buffer_frame_count)
         self._terminal = None
         self._worker_stop.clear()
@@ -853,10 +867,12 @@ class PylonCameraAdapter:
     def _receive(self) -> None:
         try:
             while not self._worker_stop.is_set():
-                # Every tune, readback and provenance call shares this lock,
-                # so it is held for one short wait at a time: a result that
-                # is ready returns at once, and a Device Control apply during
-                # live view waits one short poll per call instead of 50 ms.
+                # RLock has no fairness guarantee: a polling worker can reclaim it for
+                # hundreds of SDK waits while a queued gain or readback command is blocked.
+                with self._command_turn:
+                    self._command_turn.wait_for(lambda: not self._command_count or self._worker_stop.is_set())
+                if self._worker_stop.is_set():
+                    break
                 with self._command_lock:
                     if self._worker_stop.is_set():
                         break
@@ -877,6 +893,8 @@ class PylonCameraAdapter:
     def finish_record_capture(self) -> CameraCaptureTerminalRecord:
         """End this arm and restore the finite external-trigger working point."""
         self._worker_stop.set()
+        with self._command_turn:
+            self._command_turn.notify_all()
         worker = self._worker
         if worker is not None:
             worker.join(timeout=self.timeout)

@@ -1175,7 +1175,12 @@ class CameraMeasurementNode:
         if self.aligned:
             return self._execute_aligned(context)
         if self.repeat == 0:
-            capture = self.monitor(commit_live=context.commit_live, after_arm=context.record_devices)
+            if self.frames_per_cycle == 1:
+                # A source-less preview starts producing as soon as arm returns. Finish the
+                # apparatus snapshot before it can fill the FIFO waiting for its first read.
+                capture = self.monitor(commit_live=context.commit_live, before_arm=context.record_devices)
+            else:
+                capture = self.monitor(commit_live=context.commit_live, after_arm=context.record_devices)
             try:
                 self._run_record = context.set_run_record(self.run_record)
                 context.report_ready()
@@ -1251,18 +1256,19 @@ class CameraMeasurementNode:
         capture.close()
         return {"cycles": capture.published, "incomplete_cycles": capture.incomplete, "frames_dropped": capture.dropped}
 
-    def monitor(self, *, commit_live: Callable[..., object], after_arm: Callable[[], object] | None = None) -> MonitorCapture:
+    def monitor(self, *, commit_live: Callable[..., object], before_arm: Callable[[], object] | None = None,
+                after_arm: Callable[[], object] | None = None) -> MonitorCapture:
         """Arm a repeat-zero capture that publishes every complete cycle."""
 
         cycle_size = self.frames_per_cycle
         if self.request.repeat != 0:
             raise ValueError("monitor requires request.repeat equal to zero")
+        point = self._configure_for_run()
+        buffer_frames = self._buffer_frame_count(point)
+        timeout = float(self.camera.timeout)
+        if before_arm is not None:
+            before_arm()
         try:
-            point = self._configure_for_run()
-            buffer_frames = self._buffer_frame_count(point)
-            # The camera's own timeout still governs ARMING -- how long the
-            # device may take to become ready is the device's fact.
-            timeout = float(self.camera.timeout)
             self.camera.arm(
                 None,
                 source_group_sizes=None if cycle_size == 1 else (cycle_size,),
