@@ -736,6 +736,16 @@ fn inverse(ns: usize, wk: &mut Work) {
     }
 }
 
+/// The step's force scale: the largest entry of its kick's forms ∂_iG_k over the summed slots and the axes (1/µm per
+/// µs). The kick's errors are booked in its unit times the piece's length -- the kernel's pairs off the nodes
+/// (`Kernel::booked`), the closed form's estimate (`closed::Closed::kick_on`) --, the unit the node's own x_T takes
+/// (its gradients' bounds over the largest gradient, `13_node.md` §4): both go into the same deviation, so a kick error
+/// of ε·force·length weighs what a node whose forms are off by ε of their largest entry for that length weighs. A
+/// kick near zero (forces that cancel) changes nothing in it: the unit is the forms', not the kick's.
+pub(crate) fn force_scale(grads: &[[&[C64]; 3]]) -> f64 {
+    grads.iter().flat_map(|g| g.iter()).flat_map(|m| m.iter()).map(|z| z.norm_sqr()).fold(0.0, larger).sqrt()
+}
+
 /// The smallest Legendre degree L with Σ_{l ≥ L}(2l + 1)|j_l(κ)| ≤ tol (`quadrature::tail`): how far e^{iκt} on
 /// [−1, 1] reaches in Legendre degree at that accuracy.
 pub(crate) fn tail_degree(kappa: f64, tol: f64) -> usize {
@@ -886,7 +896,11 @@ pub(crate) struct Kernel {
     pub has_coupling: bool,
     pub kept: Vec<(usize, usize)>,
     pub filon: Vec<(usize, usize)>,
+    /// The pairs off the nodes' bound on the kick, a rate in the kick's unit (`force_scale`): Σ over them of the
+    /// pair's bound per unit time over the step's force scale; the step books max(booked, b) times a piece's length.
     pub booked: f64,
+    /// The step's force scale (`force_scale`), the kick's unit per unit time.
+    pub force: f64,
     pub points: usize,
     pub kick: [f64; 3],
     /// ln N(τ)/N(s_from) of the node store as it stands.
@@ -941,6 +955,8 @@ pub(crate) struct Kernel {
     amp: Vec<f64>,
     sig: Vec<f64>,
     colnorm: Vec<f64>,
+    /// ‖w_a‖, row a of W = V⁻¹ in its block: |z_a| = |(W x)_a| ≤ ‖w_a‖·‖x‖ at every s.
+    wnorm: Vec<f64>,
     gmax: Vec<f64>,
     rates: Vec<f64>,
     cands: Vec<f64>,
@@ -1141,6 +1157,15 @@ impl Kernel {
             scale = scale.max(s);
             self.sig.push(s);
         }
+        // A pair's bound on the kick per unit time, in x: its slot sum Σ_k |(V†∂_iG_kV)_ba|·|z_a z̄_b|/‖x‖² with
+        // |(V†∂GV)_ba| ≤ gmax·colnorm_a·colnorm_b and |z_a| ≤ ‖w_a‖·‖x‖ (`wnorm`), whatever the coupling does in the
+        // step; over the force scale, the kick's unit.
+        self.force = force_scale(&inp.grads);
+        self.wnorm.clear();
+        for a in 0..n {
+            self.wnorm.push(blocks[block_of[a]].iter().map(|&p| self.w[a * n + p].norm_sqr()).sum::<f64>().sqrt());
+        }
+        let per = |a: usize, b: usize| slots as f64 * self.gmax[block_of[a]] * self.colnorm[a] * self.colnorm[b] * self.wnorm[a] * self.wnorm[b];
         let nscale: f64 = (0..n).map(|a| self.amp[a] * self.amp[a] * metric(&self.v, a, a)).sum();
         self.kept.clear();
         self.booked = 0.0;
@@ -1151,8 +1176,8 @@ impl Kernel {
             if big || ring > inp.tol {
                 self.kept.push((a, b));
                 rates.push((self.lam[a] - self.lam[b]).re.abs());
-            } else {
-                self.booked += self.sig[e] / scale.max(1e-300);
+            } else if self.force > 0.0 {
+                self.booked += per(a, b) / self.force;
             }
         }
         let tone = inp.gk.iter().map(|g| g.1.abs()).fold(0.0, larger);

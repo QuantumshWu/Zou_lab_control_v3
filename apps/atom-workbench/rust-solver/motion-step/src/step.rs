@@ -409,6 +409,9 @@ impl Step {
         for &k in &active {
             grads.push([mid.gradient(0, k), mid.gradient(1, k), mid.gradient(2, k)]);
         }
+        // The kick's unit per unit time (`kernel::force_scale`): the closed form's and the kernel's kick errors are
+        // booked in it times the piece's length.
+        let force = crate::kernel::force_scale(&grads);
         let mut stream = Stream::new(ctx.seed, Purpose::Jump(state.jumps), ctx.trajectory);
         let mut log_threshold = stream.uniform().ln();
         let (mut s_a, mut x_a, mut law_a) = (0.0f64, x0, state.log_norm);
@@ -469,7 +472,7 @@ impl Step {
                     let jump = closed.jump(target, len, JUMP_TIME * tau);
                     q = parts::mark(Part::JumpSearch, q);
                     let end = jump.unwrap_or(len);
-                    let kick = closed.kick_on(0.0, end, 0.0);
+                    let kick = closed.kick_on(0.0, end, force * end);
                     q = parts::mark(Part::Kick, q);
                     kernel_err += closed.est.max(tol) * end;
                     work += if s_a == 0.0 { 8.0 * (n * n * n) as f64 * COMPLEX } else { 0.0 } + 3.0 * (closed.m * n * n) as f64 * COMPLEX;

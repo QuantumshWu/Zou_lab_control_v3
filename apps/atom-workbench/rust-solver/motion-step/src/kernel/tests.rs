@@ -323,7 +323,7 @@ fn rel(a: &[C64], b: &[C64]) -> f64 {
 
 /// One path for any layout: ten states in blocks of five, two and three taken out of order (dense, no padding), ten
 /// coupling slots (eleven summed slots: beyond the eight the walk once held), two jumps. Each piece's kick against
-/// RK4 within what the step books for the piece; the state and the law at its end (the dense output, a partial gap)
+/// RK4 within what the step books for the piece times the kick's unit on it (`force_scale` times its length); the state and the law at its end (the dense output, a partial gap)
 /// within b.
 #[test]
 fn any_blocks_and_slots_and_two_jumps_take_the_one_walk() {
@@ -349,8 +349,8 @@ fn any_blocks_and_slots_and_two_jumps_take_the_one_walk() {
     let (truth, x_s1, law1, _) = g.rk4(&x0, 0.0, s1, steps);
     let err = distance(kern.kick, truth);
     let booked = kern.booked.max(tol) + kern.walk_err;
-    eprintln!("piece 1: kick error {:.2e} of {:.2e}, booked {booked:.2e}", err, size(truth));
-    assert!(err <= booked * size(truth), "piece 1: {err:e}");
+    eprintln!("piece 1: kick error {:.2e} of {:.2e}, booked {booked:.2e} of {:.2e}", err, size(truth), kern.force * s1);
+    assert!(err <= booked * kern.force * s1, "piece 1: {err:e}");
     let mut x = Vec::new();
     let ln = kern.x_at(&inp, s1, &mut x);
     eprintln!("state at s1 {:.2e}, law {:.2e}", rel(&to_step(&kern, &x, s1), &x_s1), (ln - law1).abs());
@@ -362,8 +362,8 @@ fn any_blocks_and_slots_and_two_jumps_take_the_one_walk() {
     kern.sums_on(&inp, s1, s2);
     let (truth, x_s2, law2, _) = g.rk4(&x1, s1, s2, steps);
     let err = distance(kern.kick, truth);
-    eprintln!("piece 2: kick error {:.2e} of {:.2e}, booked {:.2e}", err, size(truth), kern.rem_err + tol);
-    assert!(err <= (kern.rem_err + tol) * size(truth), "piece 2: {err:e}");
+    eprintln!("piece 2: kick error {:.2e} of {:.2e}, booked {:.2e} of {:.2e}", err, size(truth), kern.rem_err + tol, kern.force * (s2 - s1));
+    assert!(err <= (kern.rem_err + tol) * kern.force * (s2 - s1), "piece 2: {err:e}");
     let ln = kern.x_at(&inp, s2, &mut x);
     eprintln!("state at s2 {:.2e}, law {:.2e}", rel(&to_step(&kern, &x, s2), &x_s2), (ln - law2).abs());
     assert!(rel(&to_step(&kern, &x, s2), &x_s2) < tol && (ln - law2).abs() < tol, "state at s2 {:e}, law {ln} against {law2}", rel(&to_step(&kern, &x, s2), &x_s2));
@@ -374,8 +374,8 @@ fn any_blocks_and_slots_and_two_jumps_take_the_one_walk() {
     kern.sums_on(&inp, s2, g.tau);
     let (truth, x_end, law3, _) = g.rk4(&x2, s2, g.tau, steps);
     let err = distance(kern.kick, truth);
-    eprintln!("piece 3: kick error {:.2e} of {:.2e}, booked {:.2e}", err, size(truth), kern.rem_err + tol);
-    assert!(err <= (kern.rem_err + tol) * size(truth), "piece 3: {err:e}");
+    eprintln!("piece 3: kick error {:.2e} of {:.2e}, booked {:.2e} of {:.2e}", err, size(truth), kern.rem_err + tol, kern.force * (g.tau - s2));
+    assert!(err <= (kern.rem_err + tol) * kern.force * (g.tau - s2), "piece 3: {err:e}");
     let ln = kern.x_at(&inp, g.tau, &mut x);
     eprintln!("state at τ {:.2e}, law {:.2e}", rel(&to_step(&kern, &x, g.tau), &x_end), (ln - law3).abs());
     assert!(rel(&to_step(&kern, &x, g.tau), &x_end) < tol && (ln - law3).abs() < tol && (kern.law - law3).abs() < tol, "state at τ {:e}, law {ln} against {law3}", rel(&to_step(&kern, &x, g.tau), &x_end));
@@ -384,8 +384,8 @@ fn any_blocks_and_slots_and_two_jumps_take_the_one_walk() {
 /// Fast-turning pairs on Filon weights over partial pieces: a level 250/τ above two slow ones, coupled to them by a
 /// slot; the walk puts the fast pairs on Filon weights. The whole step, the piece before a jump and, after `restart`
 /// from a new state, the piece after it -- each by the partial moments on its own interval -- against RK4, within
-/// what the step books for the piece (relative, ∫ε ds) times the force's own size over it (∫‖f‖ ds: a piece's kick
-/// may cancel, the account does not). Measured 12-04 (b = 4.1e-4): every piece's error 2–7·10⁻⁵ absolute, ≤ 1.4e-3
+/// what the step books for the piece times the kick's unit on it (`force_scale` times its length: a piece's kick may
+/// cancel, the unit does not; ∫‖f‖ ds printed beside it). Measured 12-04 (b = 4.1e-4): every piece's error 2–7·10⁻⁵ absolute, ≤ 1.4e-3
 /// of |kick| on the whole step -- the Filon walk's own level before any piece was cut (`KERNEL_one_path.md`).
 #[test]
 fn filon_pairs_hold_on_the_pieces_before_and_after_a_jump() {
@@ -414,19 +414,19 @@ fn filon_pairs_hold_on_the_pieces_before_and_after_a_jump() {
             let (truth, _, _, size) = g.rk4(&x0, 0.0, g.tau, steps);
             let err = distance(kern.kick, truth);
             eprintln!("whole: {:.2e} of |kick| {:.2e}, ∫‖f‖ {:.2e}, booked {first:.2e} ({} points, {} Filon pairs)", err, distance(truth, [0.0; 3]), size, kern.points, kern.filon.len());
-            assert!(err <= first * size, "whole: {err:e}");
+            assert!(err <= first * kern.force * g.tau, "whole: {err:e}");
             kern.sums_on(&inp, 0.0, sstar);
             let (truth, _, _, size) = g.rk4(&x0, 0.0, sstar, steps);
             let err = distance(kern.kick, truth);
             eprintln!("s* {sstar}: before {:.2e} of |kick| {:.2e}, ∫‖f‖ {:.2e}", err, distance(truth, [0.0; 3]), size);
-            assert!(err <= first * size, "before {sstar}: {err:e}");
+            assert!(err <= first * kern.force * sstar, "before {sstar}: {err:e}");
             let xk: Vec<C64> = x_new.iter().enumerate().map(|(p, v)| *v * C64::cis(kern.centre[p] * sstar)).collect();
             kern.restart(&inp, sstar, &xk);
             kern.sums_on(&inp, sstar, g.tau);
             let (truth, _, _, size) = g.rk4(&x_new, sstar, g.tau, steps);
             let err = distance(kern.kick, truth);
             eprintln!("s* {sstar}: after {:.2e} of |kick| {:.2e}, ∫‖f‖ {:.2e}, booked {:.2e}", err, distance(truth, [0.0; 3]), size, kern.rem_err + tol);
-            assert!(err <= (kern.rem_err + tol) * size, "after {sstar}: {err:e}");
+            assert!(err <= (kern.rem_err + tol) * kern.force * (g.tau - sstar), "after {sstar}: {err:e}");
         }
     }
 }
