@@ -714,7 +714,7 @@ impl Reading {
     /// on the finest rung while one not yet read counts at an output whose A is still unread (fewer than two readings
     /// count there): an unread A leaves its rows unread (never booked as zero), which no count prices. `beat` called
     /// after each group. Work: the groups'.
-    pub fn more(&mut self, g_model: &Model, price: &dyn Fn(&ModelAccount) -> Option<usize>, per_trajectory: f64, beat: &mut dyn FnMut()) -> Work {
+    pub fn more(&mut self, g_model: &Model, price: &(dyn Fn(&ModelAccount) -> Option<usize> + Sync), per_trajectory: f64, beat: &mut dyn FnMut()) -> Work {
         let mut work = Work::default();
         while self.f_model.is_some() && self.read < self.paths.len() && self.fills_unread() {
             work += self.group(g_model, self.finest, GROUP);
@@ -747,18 +747,21 @@ impl Reading {
     /// coarsest booked (nothing coarser to compare) or costs strictly less than the next coarser one -- the work still
     /// falling towards the finer rungs, which no reading prices before their points are read. Precondition: `price`
     /// never counts more on a smaller A (a ledger's count falls, or stays, as its model error does).
-    fn plan(&self, price: &dyn Fn(&ModelAccount) -> Option<usize>, per_trajectory: f64) -> (usize, usize, bool) {
+    fn plan(&self, price: &(dyn Fn(&ModelAccount) -> Option<usize> + Sync), per_trajectory: f64) -> (usize, usize, bool) {
         let left = self.paths.len().saturating_sub(self.read);
         let most = left.div_ceil(GROUP);
         let count = |rung: usize, more: usize| price(&account_of(&self.summary(rung, more))).map_or(MOST_TRAJECTORIES as f64, |c| c as f64) * per_trajectory;
         let top = coarsest(self.rungs).max(self.finest);
         let rungs = self.finest..=top;
+        // Per rung its count stopping now and with every group left read (each a pure function of the rung): priced
+        // on the pool, read below in the rungs' order.
+        let ends: Vec<(f64, f64)> = rungs.clone().into_par_iter().map(|rung| (count(rung, 0), if most > 0 { count(rung, left) } else { f64::NAN })).collect();
         // The least total priced per rung (`lowest`, from finest up), for the refinement's test.
         let mut lowest = vec![f64::INFINITY; top + 1 - self.finest];
         // Stopping: the rung of the least count, the finer where two tie.
         let (mut stop_rung, mut best) = (self.finest, f64::INFINITY);
         for rung in rungs.clone() {
-            let c = count(rung, 0);
+            let c = ends[rung - self.finest].0;
             lowest[rung - self.finest] = c;
             if c < best {
                 (stop_rung, best) = (rung, c);
@@ -773,7 +776,7 @@ impl Reading {
             // The count never grows as more is read (A(n) falls with n), so it is at least the count with every group
             // read: m groups on this rung can cost less than the best so far only where that count's work and their
             // reading do. Exact: no m that costs less is passed over, and none past the first that cannot is priced.
-            let least = count(rung, left);
+            let least = ends[rung - self.finest].1;
             for m in 1..=most {
                 let reading = self.cost(rung, m);
                 if least + reading >= best {

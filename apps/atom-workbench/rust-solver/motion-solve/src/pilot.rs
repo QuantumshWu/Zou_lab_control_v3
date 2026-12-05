@@ -578,7 +578,9 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
             point.set(e.map(|x| x.1));
             e.map(|x| x.0)
         };
+        // Per look the level above's read (each found by itself, on the pool, gathered in the looks' order).
         let above: Vec<Option<Read>> = (0..read.reads.len())
+            .into_par_iter()
             .map(|i| read.upper.get(i).copied().flatten().or_else(|| read_at.get(&(2.0 * tau).to_bits()).and_then(|r| r.position(read.looks[i].at, read.looks[i].quantity).map(|j| r.reads[j]))))
             .collect();
         let ahead = decide::ahead(&read, &above);
