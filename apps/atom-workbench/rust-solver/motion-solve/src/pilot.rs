@@ -431,6 +431,8 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
     }
     let assembly = Assembly { method: "先导中".into(), ..Assembly::default() };
     let mut progress = Progress::default();
+    // The stage log's time in the chunks' folds (`tally.add` and the interim result), read only while it is on.
+    let folded = std::cell::Cell::new(0.0_f64);
     // Each level's tally, by τ: its runs from the first group on, read as they end (`Tally::add`).
     let mut levels: HashMap<u64, Tally> = HashMap::new();
     // The levels' runs to `groups` groups, run together (`Runner::run_levels`), each run's predicted work its number's
@@ -453,6 +455,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         let specs: Vec<(&[u64], f64, &[f64])> = (0..taus.len()).map(|l| (&missing[l][..], taus[l], &costs[l][..])).collect();
         // Each chunk with the reused runs before its last, in the numbers' order.
         let works = runner.run_levels(model, &specs, &mut |l, chunk| {
+            let clock = trace::on().then(std::time::Instant::now);
             let tally = levels.get_mut(&taus[l].to_bits()).expect("made above");
             let last = chunk.last().map_or(u64::MAX, |r| r.0.start.trajectory);
             let mut runs: Vec<(Trajectory, Outcome)> = std::iter::from_fn(|| reused[l].next_if(|r| r.0.start.trajectory < last)).collect();
@@ -460,7 +463,10 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
             runs.sort_by_key(|r| r.0.start.trajectory);
             tally.add(runs);
             let account = errors.borrow();
-            interim(runner, &Accounting { model, errors: Some(&account), settled: None }, &assembly, tally, taus[l], &mut progress, outbox)
+            interim(runner, &Accounting { model, errors: Some(&account), settled: None }, &assembly, tally, taus[l], &mut progress, outbox);
+            if let Some(c) = clock {
+                folded.set(folded.get() + c.elapsed().as_secs_f64());
+            }
         });
         for (l, w) in works.into_iter().enumerate() {
             *work += w;
@@ -483,8 +489,10 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         let clock = trace::on().then(std::time::Instant::now);
         // The level's paths, for the model error's reading on its trajectories (FINAL §2.7, step 13).
         levels.entry(tau.to_bits()).or_insert_with(|| Tally::of_schedule(schedule, setup.initial())).keep_paths();
+        let folded_before = folded.get();
         level_runs(&[tau, 2.0 * tau], groups, &mut work, &mut levels, outbox);
         let ran = clock.map(|c| c.elapsed().as_secs_f64());
+        let fold_s = folded.get() - folded_before;
         let n = groups * motion_core::units::GROUP;
         let (fine, coarse) = (&levels[&tau.to_bits()], &levels[&(2.0 * tau).to_bits()]);
         // The third level where it holds the same trajectories (a level above read on as many groups): the prediction's.
@@ -495,7 +503,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
             let since = |x: Option<f64>| clock.map_or(0.0, |c| c.elapsed().as_secs_f64()) - x.unwrap_or(0.0);
             let steps = |runs: &[(Trajectory, Outcome)]| runs.iter().map(|(_, o)| o.steps).sum::<u64>();
             format!(
-                "rung {rung} τ {tau} µs, {} pairs ({} groups), steps τ {} + 2τ {}{}: {:?}; {}; {}; {:.2} s (the runs {:.2} s, the read {:.2} s)",
+                "rung {rung} τ {tau} µs, {} pairs ({} groups), steps τ {} + 2τ {}{}: {:?}; {}; {}; {:.2} s (the runs {:.2} s, of them the chunks' folds {fold_s:.2} s; the read {:.2} s)",
                 fine.runs.len(),
                 groups,
                 steps(&fine.runs),
@@ -607,7 +615,9 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         let doubled =(2 * groups * motion_core::units::GROUP) as u64 <= MOST_TRAJECTORIES;
         let stood = settled.iter().map(|s| s.0).fold(f64::INFINITY, smaller);
         let refusals = refused_steps(&fine.runs);
+        let pricing = trace::on().then(std::time::Instant::now);
         let priced = decide::price(&ahead, n, [w_t, w_2t, w_h], stood, doubled, next.is_some(), &count, &stand);
+        let priced_s = pricing.map_or(0.0, |c| c.elapsed().as_secs_f64());
         trace::line("pilot", || {
             // Over the looks read: an unread look (no number) is never the worst, the largest or the room-less one --
             // standing, the count and the fallback skip it alike (`product::stop_count`, `decide::price`).
@@ -643,7 +653,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
                 String::new()
             };
             format!(
-                "rung {rung}: {n} pairs{}: R_S {:.3e} (here N {}, on the read {}), R_D {:.3e} (N {}), R_F {:.3e} (N {}); w tau {w_t:.3e} 2tau {w_2t:.3e} tau/2 {w_h:.3e}; the largest F {:.3} F_D {:.3} F_F {:.3} over the looks read ({unread} unread); the worst look {look}: {}",
+                "rung {rung}: {n} pairs{}: priced in {priced_s:.2} s: R_S {:.3e} (here N {}, on the read {}), R_D {:.3e} (N {}), R_F {:.3e} (N {}); w tau {w_t:.3e} 2tau {w_2t:.3e} tau/2 {w_h:.3e}; the largest F {:.3} F_D {:.3} F_F {:.3} over the looks read ({unread} unread); the worst look {look}: {}",
                 if refusals > 0 { format!(", {refusals} steps refused and halved") } else { String::new() },
                 priced.prices[0],
                 c(priced.counts[0]),
