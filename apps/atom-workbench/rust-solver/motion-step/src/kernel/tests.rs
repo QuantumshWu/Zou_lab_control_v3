@@ -132,6 +132,41 @@ fn the_pieces_kicks_are_within_the_booked_tolerance() {
     }
 }
 
+/// No term in the table (no coupling slot): y is constant, the walk lays no nodes and each piece's own rule is laid on
+/// it when it is read (`on_piece`). The pieces before and after a jump against RK4's kick within the same share of the
+/// booked tolerance, and the law at s* from the store against RK4's state.
+#[test]
+fn a_step_with_no_term_reads_each_piece_on_its_own_rule() {
+    let mut k = case();
+    k.p = C64::ZERO;
+    let x_new = vec![c(0.2, 0.0), c(0.9, 0.1), c(0.0, -0.1)];
+    let tol = motion_core::units::KERNEL_TOLERANCE;
+    let mut inp = input(&k, &k.x0, k.tau, k.p, tol);
+    inp.gk.clear();
+    inp.grads.truncate(1);
+    let mut kern = Kernel::default();
+    for sstar in [0.13, 0.43, 0.87] {
+        kern.run(&inp);
+        assert!(take_kernel_failure().is_none());
+        assert!(kern.terms.is_empty() && kern.node_s.len() == 2);
+        let mut x = Vec::new();
+        let ln = kern.x_at(&inp, sstar, &mut x);
+        let norm0: f64 = k.x0.iter().map(|v| v.norm_sqr()).sum();
+        let norm: f64 = x.iter().map(|v| v.norm_sqr()).sum();
+        assert!((ln - (norm / norm0).ln()).abs() < 1e-13);
+        kern.sums_on(&inp, 0.0, sstar);
+        let truth = reference(&k, &k.x0, 0.0, sstar);
+        let err = distance(kern.kick, truth);
+        assert!(err <= 0.05 * tol * distance(kern.kick, [0.0; 3]), "before {sstar}: {err:e}");
+        let xk: Vec<C64> = x_new.iter().enumerate().map(|(p, v)| *v * C64::cis(kern.centre[p] * sstar)).collect();
+        kern.restart(&inp, sstar, &xk);
+        kern.sums_on(&inp, sstar, k.tau);
+        let truth = reference(&k, &x_new, sstar, k.tau);
+        let err = distance(kern.kick, truth);
+        assert!(err <= 0.05 * tol * distance(kern.kick, [0.0; 3]), "after {sstar}: {err:e}");
+    }
+}
+
 /// More small entries than the walk once held (a fixed 32; on 12-03 a tilt2 trajectory had 54 and its solve stopped
 /// on the assertion): eight states in one block on a nearly flat G₀, one coupling slot at ν = 0, so all 64 pairs are
 /// small entries. The step walks, and its kick on [0, s*] is RK4's within the booked tolerance.
