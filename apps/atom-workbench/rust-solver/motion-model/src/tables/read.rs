@@ -113,6 +113,8 @@ pub(crate) struct TableScratch {
     scale: Vec<f64>,
     /// Per kind (0 generator, 1 jump, 2 lift) and group: [J·(O + 2)] grouped tails.
     grouped: [Vec<f64>; 3],
+    /// Per kind and J the largest over its groups of grouped[J] (`tail_of`), none where the kind has no group.
+    grouped_top: [Vec<f64>; 3],
     t: Vec<f64>,
     dt: Vec<f64>,
     terms: Vec<Term>,
@@ -330,16 +332,24 @@ fn tail_prep(fold: &FoldPlan, tables: &Tables, point: &Point, sc: &mut TableScra
         }
         work += 4 + 2 * row;
     }
+    for (top, g) in sc.grouped_top.iter_mut().zip(&sc.grouped) {
+        top.clear();
+        if !g.is_empty() {
+            top.extend((0..row).map(|j| (0..g.len() / row).map(|i| g[i * row + j]).fold(0.0, larger)));
+        }
+    }
     Work(work as f64)
 }
 
-/// The largest over a kind's groups of grouped[J]/most.
-fn tail_of(sc: &TableScratch, kind: usize, row: usize, j: usize, most: f64) -> f64 {
+/// The largest over a kind's groups of grouped[J]/most: the largest grouped[J] (`TableScratch::grouped_top`) over
+/// most. A division by most > 0 keeps the order of its numbers (a correctly rounded quotient is monotone), and a NaN
+/// stays a NaN, so the largest quotient is the quotient of the largest, to the bit.
+fn tail_of(sc: &TableScratch, kind: usize, j: usize, most: f64) -> f64 {
     if most == 0.0 {
         return 0.0;
     }
-    let g = &sc.grouped[kind];
-    (0..g.len() / row).map(|i| g[i * row + j] / most).fold(0.0, larger)
+    let top = &sc.grouped_top[kind];
+    if top.is_empty() { 0.0 } else { top[j] / most }
 }
 
 /// D5: T_d(x) and T_d′(x)·2/(b − a) on a piece. Work: 6 per point.
@@ -810,12 +820,12 @@ fn lift_level_most(fold: &FoldPlan, (sums, at): (&[Vec<f64>], usize), padded: &[
 /// unlifted one's. Returns the work and J_lift.
 #[allow(clippy::too_many_arguments)]
 fn lift_into(fold: &FoldPlan, tables: &Tables, piece: usize, point: &Point, sc: &mut TableScratch, making: Making, rule: TermsRule, j: usize, most0: f64, reached: &mut usize, padded: &[usize], node: &mut Node) -> (Work, usize) {
-    let (lift_kind, row) = (kind_of(TableTarget::Lift), tables.held + 2);
+    let lift_kind = kind_of(TableTarget::Lift);
     let mut work = Work(0.0);
     let j_lift = match rule {
         TermsRule::Exactly(_) => j,
         TermsRule::Share(share) => (1..=tables.held)
-            .find(|&jl| 0.0f64.max(tail_of(sc, lift_kind, row, jl, most0)) <= share[0] && 0.0f64.max(tail_of(sc, lift_kind, row, jl - 1, most0)) <= share[1])
+            .find(|&jl| 0.0f64.max(tail_of(sc, lift_kind, jl, most0)) <= share[0] && 0.0f64.max(tail_of(sc, lift_kind, jl - 1, most0)) <= share[1])
             .unwrap_or(tables.held),
     };
     if j_lift > *reached {
@@ -824,7 +834,7 @@ fn lift_into(fold: &FoldPlan, tables: &Tables, piece: usize, point: &Point, sc: 
         *reached = j_lift;
     }
     work += lay(fold, (&sc.sums, j_lift - 1), padded, Part::Lift, &point.grad_s, &sc.we, node);
-    node.lift_tail = tail_of(sc, lift_kind, row, j_lift, 1.0);
+    node.lift_tail = tail_of(sc, lift_kind, j_lift, 1.0);
     work += Work(3.0 * node.lift.len() as f64);
     (work, j_lift)
 }
@@ -1268,8 +1278,8 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     let tails_of = |sc: &TableScratch, most: &[[f64; 2]; KINDS], j: usize, lift: bool| -> [f64; 2] {
         let mut x = [0.0f64; 2];
         for k in (0..KINDS).filter(|&k| (k == lift_kind) == lift) {
-            x[0] = x[0].max(tail_of(sc, k, row, j, most[k][0]));
-            x[1] = x[1].max(tail_of(sc, k, row, j.saturating_sub(1), most[k][0]));
+            x[0] = x[0].max(tail_of(sc, k, j, most[k][0]));
+            x[1] = x[1].max(tail_of(sc, k, j.saturating_sub(1), most[k][0]));
         }
         x
     };
@@ -1330,7 +1340,7 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
         loop {
             let (mut over, mut need) = (false, laid);
             for kind in 0..2 {
-                let at = |jj: usize| [tail_of(sc, kind, row, jj, most[kind][0]), tail_of(sc, kind, row, jj.saturating_sub(1), most[kind][0])];
+                let at = |jj: usize| [tail_of(sc, kind, jj, most[kind][0]), tail_of(sc, kind, jj.saturating_sub(1), most[kind][0])];
                 lean_tails[kind] = at(laid[kind]);
                 if !within(lean_tails[kind]) {
                     over = true;
@@ -1435,13 +1445,13 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     let mut shifted = 0.0f64;
     for k in (0..KINDS).filter(|&k| k != lift_kind) {
         if most[k][0] > 0.0 {
-            shifted = shifted.max(eps / (1.0 - rho) * tail_of(sc, k, row, row - 1, most[k][0]));
+            shifted = shifted.max(eps / (1.0 - rho) * tail_of(sc, k, row - 1, most[k][0]));
         }
     }
     let w_most = sc.weights.iter().copied().fold(0.0, larger);
     let x_w = if most[1][0] > 0.0 && inputs.member_spread < 1.0 {
         let eps_w = 1.5 * inputs.member_spread * (1.0 + inputs.member_spread).sqrt();
-        eps_w * tail_of(sc, 1, row, 0, most[1][0])
+        eps_w * tail_of(sc, 1, 0, most[1][0])
     } else if most[1][0] > 0.0 {
         f64::INFINITY
     } else {
@@ -1461,7 +1471,7 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     }
     if making.kind_terms {
         if let TermsRule::Share(share) = rule {
-            kind_terms = kinds_own_terms(sc, row, &most0, share, tables.held, j);
+            kind_terms = kinds_own_terms(sc, &most0, share, tables.held, j);
         }
     }
     stage(8, &mut clock, work, &mut last);
@@ -2008,10 +2018,10 @@ unsafe fn direct_flat(fold: &FoldPlan, x: &[(C64, [C64; 3])], we: &[f64], block:
 
 /// Per kind [generator, jump] the least terms whose own tails are within the share, as D8 takes them
 /// for all kinds together (over the first term's largest values, the tail at J = 1 grown), at most the node's J.
-fn kinds_own_terms(sc: &TableScratch, row: usize, most0: &[[f64; 2]; KINDS], share: [f64; 2], held: usize, j: usize) -> [usize; 2] {
+fn kinds_own_terms(sc: &TableScratch, most0: &[[f64; 2]; KINDS], share: [f64; 2], held: usize, j: usize) -> [usize; 2] {
     let mut jk = [j; 2];
     for kind in 0..2 {
-        let t_at = |jj: usize| [tail_of(sc, kind, row, jj, most0[kind][0]), tail_of(sc, kind, row, jj.saturating_sub(1), most0[kind][0])];
+        let t_at = |jj: usize| [tail_of(sc, kind, jj, most0[kind][0]), tail_of(sc, kind, jj.saturating_sub(1), most0[kind][0])];
         let t1 = t_at(1);
         let grown = 1.0 + t1[0];
         let jj = if t1[0] <= share[0] && t1[1] <= share[1] {
