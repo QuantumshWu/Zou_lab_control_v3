@@ -88,12 +88,54 @@ pub(crate) fn sum_terms_levels(src: &KernelSource, terms: &[Term], after: &[usiz
     Work(per * COMPLEX * (padded * terms.len()) as f64 + 4.0 * terms.len() as f64)
 }
 
-/// The kernel's lanes: four elements at a time, their sums held in registers over every term and written once;
-/// vectors of four reals with fused multiply-adds (the prototype's `kernel`, impl-n fold_tabled.rs l.1418–1461). `K`
-/// the complex sums taken, in the rows' order: 5 every row, 1 the value alone (`Taken`); the slope's Chebyshev sum
-/// only where its row is taken. Safety: the caller's bounds (`sum_terms`).
+/// The kernel's lanes: vectors of four reals with fused multiply-adds (the prototype's `kernel`, impl-n fold_tabled.rs
+/// l.1418–1461). `K` the complex sums taken, in the rows' order: 5 every row, 1 the value alone (`Taken`); the slope's
+/// Chebyshev sum only where its row is taken. The terms outermost: a term's numbers are read once, in the order they
+/// lie, eight elements at a time (`lanes_of`, the last four alone where `padded` is not a multiple of eight), the sums
+/// read and written in memory around each; every element sees the same operations in the same order as with its sums
+/// held in registers over all terms (same bits). Measured (pinned, padded 192, m = 5): the value rows alone of six
+/// terms 1850 → 1110 ns, all ten rows 2650 → 2420 ns -- the table read as one stream instead of 2·m·terms streams
+/// interleaved. Safety: the caller's bounds (`sum_terms`).
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
 unsafe fn lanes<const K: usize>(src: &KernelSource, terms: &[Term], after: &[usize], levels: &mut [f64], sums: &mut [f64]) {
+    let (m, padded) = (src.m, src.padded);
+    let term_span = m * 2 * padded;
+    let (tp, ap, lp) = (src.table.as_ptr(), sums.as_mut_ptr(), levels.as_mut_ptr());
+    // A level: the taken rows of the sums as they stand.
+    let snap = |mark: usize| {
+        for row in 0..2 * K {
+            std::ptr::copy_nonoverlapping(ap.add(row * padded), lp.add((mark * ROWS + row) * padded), padded);
+        }
+    };
+    let mut mark = 0;
+    // The levels taken after no term: the sums as they came in.
+    while mark < after.len() && after[mark] == 0 {
+        snap(mark);
+        mark += 1;
+    }
+    let pairs = padded - padded % 8;
+    for (ti, term) in terms.iter().enumerate() {
+        let tb = tp.add(term.index * term_span);
+        let mut e0 = 0;
+        while e0 < pairs {
+            lanes_of::<K, 2>(src, tb, ap, term, e0);
+            e0 += 8;
+        }
+        if e0 < padded {
+            lanes_of::<K, 1>(src, tb, ap, term, e0);
+        }
+        while mark < after.len() && after[mark] == ti + 1 {
+            snap(mark);
+            mark += 1;
+        }
+    }
+}
+
+/// One term on the W·4 elements from `e0`: x = Σ_d T_d·tab[d] (and y with T′_d), then the sums at those elements
+/// ← sums + c·x (+ c·y, ∇c·x). `tb` the term's numbers, `ap` the sums. Safety: the caller's (`lanes`).
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+#[inline(always)]
+unsafe fn lanes_of<const K: usize, const W: usize>(src: &KernelSource, tb: *const f64, ap: *mut f64, term: &Term, e0: usize) {
     use std::arch::x86_64::{__m256d, _mm256_fmadd_pd, _mm256_loadu_pd, _mm256_set1_pd, _mm256_setzero_pd, _mm256_storeu_pd};
     // y ← y + c·x on split reals: re += c.re·x.re − c.im·x.im, im += c.re·x.im + c.im·x.re.
     #[inline(always)]
@@ -103,56 +145,36 @@ unsafe fn lanes<const K: usize>(src: &KernelSource, terms: &[Term], after: &[usi
         y.1 = _mm256_fmadd_pd(cr, x.1, _mm256_fmadd_pd(ci, x.0, y.1));
     }
     let (m, padded) = (src.m, src.padded);
-    let term_span = m * 2 * padded;
-    let (tp, ap) = (src.table.as_ptr(), sums.as_mut_ptr());
     let (t, dt) = (src.t.as_ptr(), src.dt.as_ptr());
-    let mut e0 = 0;
-    while e0 < padded {
-        let at = |k: usize| ap.add(k * padded + e0);
-        let mut acc: [(__m256d, __m256d); K] = std::array::from_fn(|k| (_mm256_loadu_pd(at(2 * k)), _mm256_loadu_pd(at(2 * k + 1))));
-        let lp = levels.as_mut_ptr();
-        let mut mark = 0;
-        // The levels taken after no term: the sums as they came in.
-        while mark < after.len() && after[mark] == 0 {
-            for (k, (re, im)) in acc.iter().enumerate() {
-                _mm256_storeu_pd(lp.add((mark * ROWS + 2 * k) * padded + e0), *re);
-                _mm256_storeu_pd(lp.add((mark * ROWS + 2 * k + 1) * padded + e0), *im);
-            }
-            mark += 1;
-        }
-        for (ti, term) in terms.iter().enumerate() {
-            let base = tp.add(term.index * term_span + e0);
-            let (mut xr, mut xi, mut yr, mut yi) = (_mm256_setzero_pd(), _mm256_setzero_pd(), _mm256_setzero_pd(), _mm256_setzero_pd());
-            for d in 0..m {
-                let (re, im) = (_mm256_loadu_pd(base.add(d * 2 * padded)), _mm256_loadu_pd(base.add(d * 2 * padded + padded)));
-                let (td, tdd) = (_mm256_set1_pd(*t.add(d)), _mm256_set1_pd(*dt.add(d)));
-                xr = _mm256_fmadd_pd(td, re, xr);
-                xi = _mm256_fmadd_pd(td, im, xi);
-                if K > 1 {
-                    yr = _mm256_fmadd_pd(tdd, re, yr);
-                    yi = _mm256_fmadd_pd(tdd, im, yi);
-                }
-            }
-            onto(&mut acc[0], term.c, (xr, xi));
+    let z = _mm256_setzero_pd();
+    let (mut x, mut y): ([(__m256d, __m256d); W], [(__m256d, __m256d); W]) = ([(z, z); W], [(z, z); W]);
+    for d in 0..m {
+        let (td, tdd) = (_mm256_set1_pd(*t.add(d)), _mm256_set1_pd(*dt.add(d)));
+        let row = tb.add(d * 2 * padded + e0);
+        for w in 0..W {
+            let (re, im) = (_mm256_loadu_pd(row.add(4 * w)), _mm256_loadu_pd(row.add(padded + 4 * w)));
+            x[w].0 = _mm256_fmadd_pd(td, re, x[w].0);
+            x[w].1 = _mm256_fmadd_pd(td, im, x[w].1);
             if K > 1 {
-                onto(&mut acc[1], term.c, (yr, yi));
-                for i in 0..3 {
-                    onto(&mut acc[2 + i], term.grad[i], (xr, xi));
-                }
+                y[w].0 = _mm256_fmadd_pd(tdd, re, y[w].0);
+                y[w].1 = _mm256_fmadd_pd(tdd, im, y[w].1);
             }
-            while mark < after.len() && after[mark] == ti + 1 {
-                for (k, (re, im)) in acc.iter().enumerate() {
-                    _mm256_storeu_pd(lp.add((mark * ROWS + 2 * k) * padded + e0), *re);
-                    _mm256_storeu_pd(lp.add((mark * ROWS + 2 * k + 1) * padded + e0), *im);
-                }
-                mark += 1;
+        }
+    }
+    for w in 0..W {
+        let at = |k: usize| ap.add(k * padded + e0 + 4 * w);
+        let mut acc: [(__m256d, __m256d); K] = std::array::from_fn(|k| (_mm256_loadu_pd(at(2 * k)), _mm256_loadu_pd(at(2 * k + 1))));
+        onto(&mut acc[0], term.c, x[w]);
+        if K > 1 {
+            onto(&mut acc[1], term.c, y[w]);
+            for i in 0..3 {
+                onto(&mut acc[2 + i], term.grad[i], x[w]);
             }
         }
         for (k, (re, im)) in acc.into_iter().enumerate() {
             _mm256_storeu_pd(at(2 * k), re);
             _mm256_storeu_pd(at(2 * k + 1), im);
         }
-        e0 += 4;
     }
 }
 
