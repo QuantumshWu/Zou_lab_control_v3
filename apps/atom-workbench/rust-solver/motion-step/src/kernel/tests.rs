@@ -484,3 +484,42 @@ fn pairs_off_the_nodes_hold_their_bound_after_a_jump() {
     eprintln!("after: kick error {:.2e} of {:.2e}, booked {after:.2e} of {:.2e}", err, distance(truth, [0.0; 3]), kern.force * (g.tau - s1));
     assert!(err <= after * kern.force * (g.tau - s1), "after: {err:e}");
 }
+
+/// A beat slot left out by its bound (`slots_off`, LIMIT_F §52.1.1): two slots on one block of four, the second 10⁻⁷
+/// of the first in its generator and its gradients. It leaves the step, the walk runs on the first alone, and the
+/// kick over the step is RK4's with both slots within (pairs + slots·e^{−ln N/2}, at least b) plus the walk's rest,
+/// times the kick's unit.
+#[test]
+fn a_slot_within_the_room_leaves_the_step_by_its_bound() {
+    let n = 4;
+    let blocks = vec![vec![0, 1, 2, 3]];
+    let mut rnd = Lcg(5);
+    let g0 = blocked(n, &blocks, &mut rnd, 1.5, true, 0.2);
+    let big = blocked(n, &blocks, &mut rnd, 0.15, false, 0.0);
+    let tiny: Vec<C64> = blocked(n, &blocks, &mut rnd, 0.15, false, 0.0).iter().map(|c| c.scale(1e-7)).collect();
+    let grads: Vec<[Vec<C64>; 3]> = (0..3).map(|q| std::array::from_fn(|_| blocked(n, &blocks, &mut rnd, if q == 2 { 3e-8 } else { 0.3 }, false, 0.0))).collect();
+    let all = Gen { n, blocks: blocks.clone(), g0: g0.clone(), gk: vec![(big.clone(), 0.9, C64::cis(0.2)), (tiny, 2.3, C64::cis(0.5))], grads: grads.clone(), tau: 1.0 };
+    let kept = Gen { n, blocks, g0, gk: vec![(big, 0.9, C64::cis(0.2))], grads: grads[..2].to_vec(), tau: 1.0 };
+    let x0: Vec<C64> = (0..n).map(|_| rnd.c(1.0)).collect();
+    let tol = motion_core::units::KERNEL_TOLERANCE;
+    let inp = all.input(&x0, tol);
+    let force = force_scale(&inp.grads);
+    let mut kern = Kernel::default();
+    let mut off = Vec::new();
+    kern.decompose(&inp);
+    kern.slots_off(&inp, force, &mut off);
+    eprintln!("off {off:?}, slots booked {:.2e}", kern.slot_booked);
+    assert_eq!(off, vec![false, true]);
+    assert!(kern.slot_booked > 0.0 && kern.slot_booked <= tol);
+    let inp_kept = kept.input(&x0, tol);
+    kern.walk(&inp_kept);
+    assert!(take_kernel_failure().is_none());
+    kern.sums_on(&inp_kept, 0.0, 1.0);
+    let mut x = Vec::new();
+    let law = kern.x_at(&inp_kept, 1.0, &mut x);
+    let (truth, _, _, _) = all.rk4(&x0, 0.0, 1.0, 20_000);
+    let err = distance(kern.kick, truth);
+    let claim = (kern.booked + kern.slot_booked * (-0.5 * law).exp()).max(tol) + kern.walk_err;
+    eprintln!("kick error {:.2e} of {:.2e}, booked {claim:.2e} of {:.2e}", err, distance(truth, [0.0; 3]), force);
+    assert!(err <= claim * force, "{err:e}");
+}

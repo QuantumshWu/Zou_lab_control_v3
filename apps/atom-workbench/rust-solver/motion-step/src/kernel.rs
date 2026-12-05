@@ -931,6 +931,10 @@ pub(crate) struct Kernel {
     pub booked: f64,
     /// The step's force scale (`force_scale`), the kick's unit per unit time.
     pub force: f64,
+    /// The beat slots left out of the step (`slots_off`): their bounds' sum in the kick's unit, a rate like `booked`,
+    /// relative to the norm at the piece's start (the step books it times e^{−ln N/2} over the piece); the pairs take
+    /// the room b less it. Zero after `decompose` until `slots_off` sets it.
+    pub slot_booked: f64,
     pub points: usize,
     pub kick: [f64; 3],
     /// ln N(τ)/N(s_from) of the node store as it stands.
@@ -1020,6 +1024,7 @@ impl Kernel {
         self.w.clear();
         self.w.resize(nn, C64::ZERO);
         self.pairs.clear();
+        self.slot_booked = 0.0;
         self.block_of.clear();
         self.block_of.resize(n, 0);
         for (bi, b) in inp.blocks.iter().enumerate() {
@@ -1080,14 +1085,104 @@ impl Kernel {
         }
     }
 
+    /// The beat slots the step leaves out (LIMIT_F §52.1.1, LIMIT_H §8 item 5), on a decomposed step (`decompose`):
+    /// `off[k]` for `inp.gk[k]`, the sum of their bounds into `slot_booked`.
+    ///
+    /// Leaving slot k out of the generator and the kick changes the kick per unit time by at most
+    /// - its own share, |Re tr(h_k ∂_iG_k ρ̂)| ≤ ‖|∂_iG_k|‖₂ ≤ √(‖∂_iG_k‖₁‖∂_iG_k‖∞) (ρ̂ = x x†/‖x‖² a projector);
+    /// - its forced part through the state: to first order in the slot, with the driver's slow part c_b = z_b(s_a)
+    ///   (s from the piece's start), δz_a(s) = −iĜ_ab c_b e^{−iλ_a s}∫_0^s e^{iω_ab s'}ds' (ω_ab = λ_a − λ_b − ν_k,
+    ///   Ĝ = W G_k V, |P_k| = 1), |δz_a(s)| = |Ĝ_ab c_b|·|e^{−i(λ_b+ν_k)s} − e^{−iλ_a s}|/|ω_ab| ≤ |Ĝ_ab c_b|·
+    ///   min(s, 2/|ω_ab|) (Im λ ≤ 0), and |c_b| ≤ ‖w_b‖‖x(s_a)‖: r_k = Σ_a ‖v_a‖·Σ_b |Ĝ_ab|‖w_b‖·min(τ, 2/|ω_ab|)
+    ///   bounds ‖δx(s)‖/‖x(s_a)‖ for any state; over ‖x(s)‖ it takes ‖x(s_a)‖/‖x(s)‖ = e^{−ln N/2}, which the step
+    ///   reads on each piece. ρ̂'s error is then ≤ 2r_k, and the kick's through every slot's form ≤ 2r_k·Σ_q max_i
+    ///   √(‖∂_iG_q‖₁‖∂_iG_q‖∞); the state's and the law's own errors, 2r_k, are below it (each form's bound is at
+    ///   least the force scale).
+    /// Over the force scale `force`, slot k's bound is a rate in the kick's unit, as a pair's (`booked`). The slots
+    /// leave the step, smallest first, while their sum fits the room b the step books for the kernel anyway; the pairs
+    /// then take what room is left (`walk`). A step whose every slot leaves takes the time-independent branch.
+    pub fn slots_off(&mut self, inp: &StepIn, force: f64, off: &mut Vec<bool>) {
+        let n = inp.n;
+        let tau = inp.tau;
+        let kc = inp.gk.len();
+        let (blocks, block_of) = (inp.blocks, &self.block_of);
+        off.clear();
+        off.resize(kc, false);
+        // each form's operator bound, per slot the largest over the axes
+        let opn = |g: &[C64]| -> f64 {
+            blocks
+                .iter()
+                .map(|b| {
+                    let one = b.iter().map(|&j| b.iter().map(|&i| g[i * n + j].norm_sqr().sqrt()).sum::<f64>()).fold(0.0, larger);
+                    let inf = b.iter().map(|&i| b.iter().map(|&j| g[i * n + j].norm_sqr().sqrt()).sum::<f64>()).fold(0.0, larger);
+                    (one * inf).sqrt()
+                })
+                .fold(0.0, larger)
+        };
+        let forms: Vec<f64> = inp.grads.iter().map(|gr| gr.iter().map(|g| opn(g)).fold(0.0, larger)).collect();
+        let all: f64 = forms.iter().sum();
+        self.colnorm.clear();
+        self.wnorm.clear();
+        for a in 0..n {
+            let b = &blocks[block_of[a]];
+            self.colnorm.push(b.iter().map(|&r| self.v[r * n + a].norm_sqr()).sum::<f64>().sqrt());
+            self.wnorm.push(b.iter().map(|&p| self.w[a * n + p].norm_sqr()).sum::<f64>().sqrt());
+        }
+        let unit = 1.0 / force.max(f64::MIN_POSITIVE);
+        let mut tmp = std::mem::take(&mut self.tmp);
+        tmp.clear();
+        tmp.resize(n * n, C64::ZERO);
+        self.sig.clear();
+        for (ki, &(gk, nu, _)) in inp.gk.iter().enumerate() {
+            for &(p, b) in &self.pairs {
+                let mut s = C64::ZERO;
+                for &q in &blocks[block_of[p]] {
+                    s = s.mul_add(gk[p * n + q], self.v[q * n + b]);
+                }
+                tmp[p * n + b] = s;
+            }
+            let mut r = 0.0;
+            for &(a, b) in &self.pairs {
+                let mut s = C64::ZERO;
+                for &p in &blocks[block_of[a]] {
+                    s = s.mul_add(self.w[a * n + p], tmp[p * n + b]);
+                }
+                if s == C64::ZERO {
+                    continue;
+                }
+                let omega = self.lam[a] - self.lam[b] - C64::real(nu);
+                r += self.colnorm[a] * s.norm_sqr().sqrt() * self.wnorm[b] * tau.min(2.0 / omega.norm_sqr().sqrt());
+            }
+            self.sig.push((forms[ki + 1] + 2.0 * r * all) * unit);
+        }
+        self.tmp = tmp;
+        self.order.clear();
+        self.order.extend(0..kc);
+        let sig = &self.sig;
+        self.order.sort_by(|&e, &f| sig[e].total_cmp(&sig[f]));
+        self.slot_booked = 0.0;
+        for &k in &self.order {
+            if self.slot_booked + self.sig[k] > inp.tol {
+                break;
+            }
+            self.slot_booked += self.sig[k];
+            off[k] = true;
+        }
+    }
+
     /// The step's walk from x0 over [0, τ] (module documentation): the decomposition, the couplings, the pairs and
     /// the rule, the phases, the walk and its node store; the pieces are then read from it (`jump_time`, `sums_on`,
     /// `x_at`). A numerical failure is recorded (`kernel_failed`, the step then fails) and the run goes on to its end
     /// on the identity in its place, its numbers read by no one.
     pub fn run(&mut self, inp: &StepIn) {
+        self.decompose(inp);
+        self.walk(inp);
+    }
+
+    /// `run` on a step already decomposed (`decompose`, then `slots_off` where the step has beat slots).
+    pub fn walk(&mut self, inp: &StepIn) {
         self.walk_err = 0.0;
         self.rem_err = 0.0;
-        self.decompose(inp);
         self.layout(inp);
         let n = inp.n;
         let nn = n * n;
@@ -1186,7 +1281,7 @@ impl Kernel {
         self.order.sort_by(|&e, &f| sig[e].total_cmp(&sig[f]));
         self.booked = 0.0;
         for &e in &self.order {
-            if self.booked + self.sig[e] > inp.tol {
+            if self.slot_booked + self.booked + self.sig[e] > inp.tol {
                 break;
             }
             self.booked += self.sig[e];
