@@ -89,6 +89,18 @@ impl ChannelLayout {
         ChannelLayout { channels: vec![(class, axis, part)], list, ranges }
     }
 
+    /// Channels (class, axis, part) with their elements (tests).
+    #[cfg(test)]
+    pub fn of_channels(channels: Vec<((usize, usize, Option<usize>), Vec<(u32, u32, u16, u16)>)>) -> ChannelLayout {
+        let mut layout = ChannelLayout { channels: Vec::new(), list: Vec::new(), ranges: vec![0] };
+        for (key, list) in channels {
+            layout.channels.push(key);
+            layout.list.extend(list);
+            layout.ranges.push(layout.list.len() as u32);
+        }
+        layout
+    }
+
     /// The channels' number.
     pub fn count(&self) -> usize {
         self.channels.len()
