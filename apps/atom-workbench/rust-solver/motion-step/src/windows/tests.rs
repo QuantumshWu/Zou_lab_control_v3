@@ -107,7 +107,7 @@ fn an_end_is_its_stretch_to_the_end() {
     let (from, to) = (2.0, 5.0);
     let (mut work, mut area) = (0.0, Area::default());
     windows.stretch(from, to, &path, &mut work, &mut area);
-    let Area { pieces, mut powers, mut w, .. } = area.clone();
+    let Area { pieces, mut buffers, .. } = area.clone();
     assert!(pieces.len() > 2, "several pieces: {}", pieces.len());
     let edge = pieces[1].centre + pieces[1].half;
     for at in [2.37, edge, 3.9, 4.999, to] {
@@ -117,7 +117,7 @@ fn an_end_is_its_stretch_to_the_end() {
             let axis = &windows.axes[a];
             let cq = axis.centre(axis.origin(from));
             let (mut end_work, mut sums, mut z) = (0.0, [0.0; 2], vec![0.0; 7]);
-            integrate(&windows.binomial, axis.scale(), &pieces, a, (from, at), false, cq, &mut sums, &mut z, &mut powers, &mut w, &mut end_work);
+            integrate(&windows.binomial, axis.scale(), &pieces, a, (from, at), false, cq, &mut sums, &mut z, &mut buffers, &mut end_work);
             assert!(end_work > 0.0 && fresh_work > 0.0);
             let (want, fz) = (&fresh.whole[a].0, moved(&windows, a, &fresh.whole[a].1, fresh.centre, cq));
             let size = want[0].abs().max(want[1].abs()).max(1.0);
@@ -131,7 +131,7 @@ fn an_end_is_its_stretch_to_the_end() {
     }
     for a in 0..3 {
         let (mut again, mut z, mut w2) = ([0.0; 2], vec![0.0; 7], 0.0);
-        integrate(&windows.binomial, windows.axes[a].scale(), &pieces, a, (from, to), true, area.centre, &mut again, &mut z, &mut powers, &mut w, &mut w2);
+        integrate(&windows.binomial, windows.axes[a].scale(), &pieces, a, (from, to), true, area.centre, &mut again, &mut z, &mut buffers, &mut w2);
         assert_eq!(again, area.whole[a].0);
         assert_eq!(z, area.whole[a].1);
     }

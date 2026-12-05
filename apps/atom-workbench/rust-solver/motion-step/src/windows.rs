@@ -127,14 +127,13 @@ pub(crate) struct Windows {
 }
 
 /// `Windows`' work area: the stretch's pieces (`Windows::stretch`), its integrals about its centre (per axis ∫κ, ∫κ²
-/// and z_k), the power and moment buffers.
+/// and z_k), `integrate`'s buffers.
 #[derive(Clone, Debug, Default)]
 struct Area {
     pieces: Vec<Piece>,
     centre: f64,
     whole: [([f64; 2], Vec<f64>); 3],
-    powers: Vec<f64>,
-    w: Vec<f64>,
+    buffers: Buffers,
 }
 
 impl Windows {
@@ -203,9 +202,9 @@ impl Windows {
                             let q = axis.origin(window.lower);
                             let met = axis.moments(q, out);
                             let mut sums = [0.0; 2];
-                            let Area { pieces, powers, w, .. } = &mut **area;
+                            let Area { pieces, buffers, .. } = &mut **area;
                             let z = if met { out } else { &mut [][..] };
-                            integrate(&self.binomial, axis.scale(), pieces, a, (*from, at), false, axis.centre(q), &mut sums, z, powers, w, work);
+                            integrate(&self.binomial, axis.scale(), pieces, a, (*from, at), false, axis.centre(q), &mut sums, z, buffers, work);
                             let r = axis.running;
                             [r[0] + (at - *from), r[1] + sums[0], r[2] + sums[1]]
                         }
@@ -226,7 +225,7 @@ impl Windows {
         let rate = path.reference.curvatures.iter().map(|l| (hm * l.abs()).sqrt()).fold(0.0, larger);
         let h = 0.5 * (to - from);
         let count = if h > 0.0 { (rate * h).ceil().max(1.0) as usize } else { 0 };
-        let Area { pieces, centre, whole, powers, w } = area;
+        let Area { pieces, centre, whole, buffers } = area;
         // the pieces' places kept from stretch to stretch, their series' too
         pieces.resize_with(count, Piece::default);
         let hp = h / count.max(1) as f64;
@@ -254,7 +253,7 @@ impl Windows {
             *sums = [0.0; 2];
             z.clear();
             z.resize(self.axes[a].degree + 1, 0.0);
-            integrate(&self.binomial, self.axes[a].scale(), pieces, a, (from, to), true, *centre, sums, z, powers, w, work);
+            integrate(&self.binomial, self.axes[a].scale(), pieces, a, (from, to), true, *centre, sums, z, buffers, work);
         }
     }
 
@@ -339,16 +338,26 @@ impl Windows {
     }
 }
 
+/// `integrate`'s buffers, kept from stretch to stretch: the powers' integrals P_n, the moments w_j, the powers of b
+/// and the reciprocals 1/(n + 1), the last grown to the most terms met.
+#[derive(Clone, Debug, Default)]
+struct Buffers {
+    powers: Vec<f64>,
+    w: Vec<f64>,
+    b: Vec<f64>,
+    reciprocals: Vec<f64>,
+}
+
 /// The integrals over [from, upto] on lab axis a of the stretch whose pieces are `pieces` (`Windows::stretch`, begun
 /// at `from`), added into `sums` (∫κ, ∫κ²) and `z` (z_k = ∫κ((t − c)/S)^k dt about the centre c, k < z.len(); none
 /// where empty): on a piece about c_p, κ_a(c_p + σ) = Σ_n K_n σ^n and κ_a² = Σ_s Q_s σ^s give ∫κ, ∫κ² and
 /// w_j = ∫κ(σ/S)^j dσ by the powers' integrals P_n = ∫σ^n dσ over the piece's part in [from, upto], then
 /// z_k += Σ_{j ≤ k} C(k, j) b^{k−j} w_j, b = (c_p − c)/S. `whole`: every piece whole, P_n = 2h^{n+1}/(n + 1) (n even,
-/// else 0); otherwise the pieces before the one `upto` lies in whole and that one from its start to upto,
-/// P_n = (σ^{n+1} − (−h)^{n+1})/(n + 1), σ = upto − c_p -- the same series, exact to round-off on |σ| ≤ h. `work`
-/// takes the sums per piece.
+/// else 0, its terms not taken); otherwise the pieces before the one `upto` lies in whole and that one from its start
+/// to upto, P_n = (σ^{n+1} − (−h)^{n+1})/(n + 1), σ = upto − c_p -- the same series, exact to round-off on |σ| ≤ h.
+/// `work` takes the sums per piece.
 #[allow(clippy::too_many_arguments)]
-fn integrate(binomial: &[Vec<f64>], scale: f64, pieces: &[Piece], a: usize, (from, upto): (f64, f64), whole: bool, c: f64, sums: &mut [f64; 2], z: &mut [f64], powers: &mut Vec<f64>, w: &mut Vec<f64>, work: &mut f64) {
+fn integrate(binomial: &[Vec<f64>], scale: f64, pieces: &[Piece], a: usize, (from, upto): (f64, f64), whole: bool, c: f64, sums: &mut [f64; 2], z: &mut [f64], buffers: &mut Buffers, work: &mut f64) {
     let Some(first) = pieces.first() else { return };
     if !(upto > from) {
         return;
@@ -356,48 +365,62 @@ fn integrate(binomial: &[Vec<f64>], scale: f64, pieces: &[Piece], a: usize, (fro
     // The piece `upto` lies in (the last where past them all); every piece before it whole.
     let last = if whole { pieces.len() - 1 } else { ((((upto - from) / (2.0 * first.half)).floor().max(0.0)) as usize).min(pieces.len() - 1) };
     let m = z.len();
-    w.clear();
-    w.resize(m, 0.0);
+    let Buffers { powers, w, b: bp, reciprocals } = buffers;
+    let unit = 1.0 / scale;
     for (p, piece) in pieces.iter().enumerate().take(last + 1) {
         let (cp, hp, terms) = (piece.centre, piece.half, piece.terms);
         let top = (2 * terms - 1).max(terms + m);
+        while reciprocals.len() < top {
+            reciprocals.push(1.0 / (reciprocals.len() + 1) as f64);
+        }
         powers.clear();
         powers.resize(top, 0.0);
-        if whole || p < last {
-            let mut x = hp;
-            for (n, v) in powers.iter_mut().enumerate() {
-                *v = if n % 2 == 0 { 2.0 * x / (n + 1) as f64 } else { 0.0 };
-                x *= hp;
-            }
-        } else {
+        // a whole piece's odd powers integrate to zero: only even n taken (step 2), the odd P_n left zero
+        let full = !(whole || p < last);
+        let step = if full { 1 } else { 2 };
+        if full {
             let sigma = upto - cp;
             let (mut x, mut y) = (sigma, -hp);
-            for (n, v) in powers.iter_mut().enumerate() {
-                *v = (x - y) / (n + 1) as f64;
+            for (v, r) in powers.iter_mut().zip(reciprocals.iter()) {
+                *v = (x - y) * r;
                 x *= sigma;
                 y *= -hp;
             }
+        } else {
+            let (mut x, h2) = (2.0 * hp, hp * hp);
+            for n in (0..top).step_by(2) {
+                powers[n] = x * reciprocals[n];
+                x *= h2;
+            }
         }
         let (k, q) = (&piece.series[a][..terms], &piece.squares[a]);
-        sums[0] += (0..terms).map(|n| k[n] * powers[n]).sum::<f64>();
-        sums[1] += q.iter().zip(powers.iter()).map(|(x, y)| x * y).sum::<f64>();
-        // w_j about c_p in units of S, then to c
-        let mut unit = 1.0;
-        for (j, wj) in w.iter_mut().enumerate() {
-            *wj = unit * (0..terms).map(|n| k[n] * powers[n + j]).sum::<f64>();
-            unit /= scale;
-        }
-        let b = (cp - c) / scale;
-        for (kk, zk) in z.iter_mut().enumerate() {
-            let mut bp = 1.0;
-            let mut acc = 0.0;
-            for j in (0..=kk).rev() {
-                acc += binomial[kk][j] * bp * w[j];
-                bp *= b;
+        sums[0] += (0..terms).step_by(step).map(|n| k[n] * powers[n]).sum::<f64>();
+        sums[1] += (0..q.len()).step_by(step).map(|s| q[s] * powers[s]).sum::<f64>();
+        // w_j about c_p in units of S: n outside, one accumulator per j (a whole piece's n + j even only)
+        w.clear();
+        w.resize(m, 0.0);
+        for (n, &kn) in k.iter().enumerate() {
+            let first = if full { 0 } else { n % 2 };
+            for j in (first..m).step_by(step) {
+                w[j] += kn * powers[n + j];
             }
-            *zk += acc;
         }
-        *work += (top + terms + q.len() + terms * m + m * (m + 1) / 2) as f64;
+        let mut u = 1.0;
+        for wj in w.iter_mut() {
+            *wj *= u;
+            u *= unit;
+        }
+        // then to c: b's powers once
+        let b = (cp - c) * unit;
+        bp.clear();
+        bp.resize(m, 1.0);
+        for i in 1..m {
+            bp[i] = bp[i - 1] * b;
+        }
+        for (kk, zk) in z.iter_mut().enumerate() {
+            *zk += (0..=kk).map(|j| binomial[kk][j] * bp[kk - j] * w[j]).sum::<f64>();
+        }
+        *work += ((top + terms + q.len() + terms * m).div_ceil(step) + m * (m + 1) / 2 + 2 * m) as f64;
     }
 }
 
