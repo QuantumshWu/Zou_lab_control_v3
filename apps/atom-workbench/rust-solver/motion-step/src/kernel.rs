@@ -59,10 +59,13 @@ use motion_core::C64;
 ///   spread enter: Ω's entries are graded by e^{(Im λ_p − Im λ_q)s}, so ‖Ω‖_F and e^{(max − min Im λ)τ} measure the
 ///   interaction picture, not the state (they gave rests to 10¹²⁸ at 100 G where the state's own were 10⁻⁴).
 ///   The step books (max(`booked`, b) + rest)·length (`step.rs`).
-/// - Not booked separately: the dense output's partial gap [s_i, s] (first Magnus term, three Taylor terms, no Ω₂).
-///   Its rest is that of a sub-gap of a booked gap -- smaller where the rule resolves the gap (its points set by the
-///   turn κ) --, but not bounded by the booked rest in general; the readings it serves are bystanders, while the
-///   middle state (the diffusion) and the jump time take it as it is.
+/// - The dense output's partial gap [s_i, s] (first Magnus term, three Taylor terms) leaves out its second Magnus
+///   term. Booked by the whole gap's: with A resolved over the gap -- the assumption of the walk's own two-ended Ω₂,
+///   (h²/12)[A_b, A_a] = (h³/12)[A', A_a] --, the partial gap's term is (h'/h)³ of the whole gap's. So a dense reading
+///   inside a gap carries its start node's rest plus the whole gap's 2‖V(E∘Ω₂y)‖/‖x‖ (`second_term`, `node_rest`),
+///   and `walk_err` is the largest of these and of the nodes' rests; after a jump `rem_err` the same from the node
+///   at or before s_a on, that gap's term on the new state. The readings, the middle state (the diffusion) and the
+///   jump time are what they were; only the account takes the partial gaps in.
 const TAYLOR: usize = 3;
 
 /// The turn |ω|τ over the step below which a coupling entry is integrated by its own series rather than as Ĝ ⊘ iω
@@ -665,20 +668,11 @@ fn small_series(omega: C64, dt: f64) -> C64 {
 fn advance(l: &Lay, yr: &mut [f64], yi: &mut [f64], om: (&[f64], &[f64]), sign: f64, a2: Option<(&[f64], &[f64], &[f64], &[f64], f64)>, book: bool, sc: &mut AdvScratch) {
     let ns = l.ns;
     let (yr, yi) = (&mut yr[..ns], &mut yi[..ns]);
-    let AdvScratch { tr, ti, ur, ui, w2r, w2i, v1r, v1i, v2r, v2i, acc_r, acc_i } = sc;
-    let (tr, ti) = (&mut tr[..ns], &mut ti[..ns]);
     if let Some((aar, aai, abr, abi, h)) = a2 {
-        let f = sign * h * h / 12.0;
-        // w2 = A_b(A_a y), v2 = A_a(A_b y), then w2 = f(w2 − v2)
-        bmv(l, aar, aai, yr, yi, v1r, v1i);
-        bmv(l, abr, abi, v1r, v1i, w2r, w2i);
-        bmv(l, abr, abi, yr, yi, v1r, v1i);
-        bmv(l, aar, aai, v1r, v1i, v2r, v2i);
-        for j in 0..ns {
-            w2r[j] = f * (w2r[j] - v2r[j]);
-            w2i[j] = f * (w2i[j] - v2i[j]);
-        }
+        second_term(l, (aar, aai), (abr, abi), sign * h * h / 12.0, yr, yi, sc);
     }
+    let AdvScratch { tr, ti, ur, ui, w2r, w2i, acc_r, acc_i, .. } = sc;
+    let (tr, ti) = (&mut tr[..ns], &mut ti[..ns]);
     tr.copy_from_slice(yr);
     ti.copy_from_slice(yi);
     for order in 1..=TAYLOR {
@@ -713,13 +707,31 @@ fn advance(l: &Lay, yr: &mut [f64], yi: &mut [f64], om: (&[f64], &[f64]), sign: 
     }
 }
 
+/// A gap's second Magnus term on y into the scratch's w2: w2 = f·(A_b(A_a y) − A_a(A_b y)), f = s·h²/12 (`advance`;
+/// the dense output's booking of its partial gaps, `TAYLOR`).
+fn second_term(l: &Lay, a: (&[f64], &[f64]), b: (&[f64], &[f64]), f: f64, yr: &[f64], yi: &[f64], sc: &mut AdvScratch) {
+    let ns = l.ns;
+    let AdvScratch { w2r, w2i, v1r, v1i, v2r, v2i, .. } = sc;
+    // w2 = A_b(A_a y), v2 = A_a(A_b y), then w2 = f(w2 − v2)
+    bmv(l, a.0, a.1, yr, yi, v1r, v1i);
+    bmv(l, b.0, b.1, v1r, v1i, w2r, w2i);
+    bmv(l, b.0, b.1, yr, yi, v1r, v1i);
+    bmv(l, a.0, a.1, v1r, v1i, v2r, v2i);
+    for j in 0..ns {
+        w2r[j] = f * (w2r[j] - v2r[j]);
+        w2i[j] = f * (w2i[j] - v2i[j]);
+    }
+}
+
 /// The walk's rest at a node, in the state's own norm: 2‖V(E∘acc)‖/‖x‖ (E the node's phases in `wk`, acc the rests
 /// summed from the walk's start, ‖x‖² = `nrm`); twice the relative state error bounds the error of ρ̂ = x x†/‖x‖²,
 /// the kick's and the law's form. The rests move from their gap to the node with the walk, which in y is the identity
-/// to the walk's own first order (the interaction picture's slow part).
-fn node_rest(l: &Lay, v_r: &[f64], v_i: &[f64], wk: &Work, nrm: f64, sc: &mut AdvScratch) -> f64 {
+/// to the walk's own first order (the interaction picture's slow part). With `gap` the same norm of the latest gap's
+/// second Magnus term w2 instead (the partial gaps, `TAYLOR`).
+fn node_rest(l: &Lay, v_r: &[f64], v_i: &[f64], wk: &Work, nrm: f64, sc: &mut AdvScratch, gap: bool) -> f64 {
     let ns = l.ns;
-    let AdvScratch { ur, ui, v1r, v1i, acc_r, acc_i, .. } = sc;
+    let AdvScratch { ur, ui, v1r, v1i, acc_r, acc_i, w2r, w2i, .. } = sc;
+    let (acc_r, acc_i) = if gap { (&*w2r, &*w2i) } else { (&*acc_r, &*acc_i) };
     for j in 0..ns {
         ur[j] = wk.er[j] * acc_r[j] - wk.ei[j] * acc_i[j];
         ui[j] = wk.er[j] * acc_i[j] + wk.ei[j] * acc_r[j];
@@ -2238,6 +2250,7 @@ impl Kernel {
         seen_node(&mut self.seen, &mut self.prev, l, (&wk.yr, &wk.yi), (&self.node_e[..ns], &self.node_e[ns..2 * ns]), norm0, inv0, &self.colsum, true);
         let mut s_prev = s0;
         let mut gauss_i = 0usize;
+        let mut prev_rest = 0.0f64;
         for ti in 0..nt {
             let s = self.times[ti];
             let dt = s - s_prev;
@@ -2274,7 +2287,12 @@ impl Kernel {
             // z = E∘y, x = V z, ‖x‖²; the walk's rest at the node
             let nrm = state_at(l, &self.v_r, &self.v_i, wk);
             if self.has_coupling {
-                self.walk_err = self.walk_err.max(node_rest(l, &self.v_r, &self.v_i, wk, nrm, ad));
+                // the node's rest, and that of a dense reading inside the gap before it: the gap's start node's rest
+                // and the gap's second Magnus term, which a partial gap leaves out (`TAYLOR`)
+                let r = node_rest(l, &self.v_r, &self.v_i, wk, nrm, ad, false);
+                let o2 = node_rest(l, &self.v_r, &self.v_i, wk, nrm, ad, true);
+                self.walk_err = self.walk_err.max(r).max(prev_rest + o2);
+                prev_rest = r;
             }
             seen_node(&mut self.seen, &mut self.prev, l, (&wk.yr, &wk.yi), (&wk.er, &wk.ei), nrm, inv0, &self.colsum, false);
             self.node_s.push(s);
@@ -2335,7 +2353,8 @@ pub(crate) fn take_kernel_failure() -> Option<String> {
 impl Kernel {
     /// ln N(s) = ln(‖x(s)‖²/‖x(s_from)‖²) for s at or after the stored node `i`: the same Magnus step from node i to
     /// s -- the phases at s (the states and the slots), M(s) − M(s_i) exactly, the small entries' series, three
-    /// Taylor terms (`advance`, no Ω₂), x = V·E∘y -- the cost of one node. x(s) into `out` when given.
+    /// Taylor terms (`advance`, no Ω₂: booked by the whole gap's, `TAYLOR`), x = V·E∘y -- the cost of one node. x(s)
+    /// into `out` when given.
     pub fn ln_norm_at(&mut self, inp: &StepIn, i: usize, s: f64, out: Option<&mut Vec<C64>>) -> f64 {
         let (ns, npp) = (self.lay.ns, self.lay.npp);
         phases_at(&self.lay, &self.lam, inp, s, &mut self.wk);
@@ -2525,7 +2544,7 @@ impl Kernel {
             }
         }
         // the pairs on the nodes: the walk's (`keep`); the account is the new state's (`restart`)
-        let mut rest = 0.0f64;
+        let (mut rest, mut prev) = (0.0f64, 0.0f64);
         let gom = |i: usize| pairs_at(&self.gap_om, i, npp);
         let gaa = |i: usize| pairs_at(&self.gap_a, i, npp);
         let store = StoreAt { l, keep: &self.keep, ns, node_e: &self.node_e, v_r: &self.v_r, v_i: &self.v_i, gauss_of: &self.gauss_of, norm0: self.norm0 };
@@ -2545,7 +2564,8 @@ impl Kernel {
             }
             let nrm = store.at(k + 1, wk, &mut self.node_y, &mut self.node_ln, &mut self.g_rho, &mut self.g_nrm);
             if self.has_coupling {
-                rest = rest.max(node_rest(l, &self.v_r, &self.v_i, wk, nrm, ad));
+                prev = node_rest(l, &self.v_r, &self.v_i, wk, nrm, ad, false);
+                rest = rest.max(prev);
             }
             seen_node(&mut self.seen, &mut self.prev, l, (&wk.yr, &wk.yi), (&wk.er, &wk.ei), nrm, inv0, &self.colsum, false);
             for i in k + 2..nodes {
@@ -2555,7 +2575,11 @@ impl Kernel {
                 }
                 let nrm = store.at(i, wk, &mut self.node_y, &mut self.node_ln, &mut self.g_rho, &mut self.g_nrm);
                 if self.has_coupling {
-                    rest = rest.max(node_rest(l, &self.v_r, &self.v_i, wk, nrm, ad));
+                    // the node's rest, and a dense reading's inside the gap before it (`TAYLOR`)
+                    let r = node_rest(l, &self.v_r, &self.v_i, wk, nrm, ad, false);
+                    let o2 = node_rest(l, &self.v_r, &self.v_i, wk, nrm, ad, true);
+                    rest = rest.max(r).max(prev + o2);
+                    prev = r;
                 }
                 seen_node(&mut self.seen, &mut self.prev, l, (&wk.yr, &wk.yi), (&wk.er, &wk.ei), nrm, inv0, &self.colsum, false);
             }
@@ -2571,7 +2595,15 @@ impl Kernel {
         }
         let nrm = store.at(k, wk, &mut self.node_y, &mut self.node_ln, &mut self.g_rho, &mut self.g_nrm);
         if self.has_coupling {
-            rest = rest.max(node_rest(l, &self.v_r, &self.v_i, wk, nrm, ad));
+            let r = node_rest(l, &self.v_r, &self.v_i, wk, nrm, ad, false);
+            rest = rest.max(r);
+            // a dense reading after s_a starts at node k: its rest and the whole gap's second Magnus term on the new
+            // state there (`TAYLOR`)
+            if k + 1 < nodes {
+                let h = self.node_s[k + 1] - self.node_s[k];
+                second_term(l, gaa(k), gaa(k + 1), h * h / 12.0, &wk.yr, &wk.yi, ad);
+                rest = rest.max(r + node_rest(l, &self.v_r, &self.v_i, wk, nrm, ad, true));
+            }
         }
         for i in (1..=k).rev() {
             if self.has_coupling {
@@ -2580,7 +2612,7 @@ impl Kernel {
             }
             let nrm = store.at(i - 1, wk, &mut self.node_y, &mut self.node_ln, &mut self.g_rho, &mut self.g_nrm);
             if self.has_coupling {
-                rest = rest.max(node_rest(l, &self.v_r, &self.v_i, wk, nrm, ad));
+                rest = rest.max(node_rest(l, &self.v_r, &self.v_i, wk, nrm, ad, false));
             }
         }
         self.rem_err = rest;
