@@ -173,7 +173,7 @@ fn ground_populations(node: &Node, model: &Model, rho: &[C64]) -> ([f64; STATES]
         p[i] = rho[i * n + i].re;
     }
     let mut work = Work::default();
-    if let Some((lift, _)) = node.lift() {
+    if let Some(lift) = node.lift() {
         let q = lift.len() / n;
         let m = Mat { rows: q, cols: n, data: lift.to_vec() };
         let (mr, w1) = Mat::mul(&m, &Mat { rows: n, cols: n, data: rho.to_vec() });

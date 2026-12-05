@@ -422,12 +422,12 @@ impl Node {
         }
         (f.map(|z| z.re / norm), Work(COMPLEX * (3 * sn2 + 4 * entries + 6 * n * pairs) as f64))
     }
-    /// The lift (n_Q × n row-major, values only) and n_Q, none unless the node was made with the lift.
-    pub fn lift(&self) -> Option<(&[C64], usize)> {
+    /// The lift (n_Q × n row-major, values only), none unless the node was made with the lift.
+    pub fn lift(&self) -> Option<&[C64]> {
         if self.lift.is_empty() {
             return None;
         }
-        Some((&self.lift, self.layout.n_q))
+        Some(&self.lift)
     }
     /// The channels as dense matrices (a view made on call): per (class, emission axis) one `Channel`, its components
     /// by slot with their values and gradients n × n. For readers that need whole matrices (the exact fold's sector);
@@ -871,7 +871,7 @@ mod tests {
         assert_eq!(node.component(0, 1).1.len(), 1);
         node.start([1.0; 3], [0.0; 3], 0.5, Making { lift: true, probes: crate::node::Probing::NONE, ..Default::default() });
         assert!(node.elements.iter().all(|z| *z == C64::ZERO));
-        assert_eq!(node.lift().unwrap().0.len(), 2);
+        assert_eq!(node.lift().unwrap().len(), 2);
         node.start([1.0; 3], [0.0; 3], 0.5, Making::default());
         assert!(node.lift().is_none());
     }

@@ -4,7 +4,7 @@
 //! The step on G (one node a step): the reference's half flow to (r_h, κ_h) (`reference.rs`); the middle node at
 //! (r_h, κ_h, t_m); the path's momentum κ_p = κ_h + Δκ/2 predicted from the force on the start state at the middle node,
 //! its velocity v = (ħ/m)κ_p for the Doppler frame; the propagation B on [0, τ] by the known-frequency kernel
-//! (`kernel.rs`; its closed form where no coupling slot is active, `closed.rs`) in pieces split at the jumps,
+//! (`kernel.rs`; its closed form where no term stays on its nodes) in pieces split at the jumps,
 //! with the photons (`photon.rs`) and the loss after each jump; the diffusion on the middle state (`noise.rs`) through
 //! the trajectory's Brownian increment (`brownian.rs`); the second half flow. A step depends on its own inputs alone, no
 //! state across steps (`01_principles.md` §3.8).
@@ -14,7 +14,6 @@ use motion_core::parts::{self, Part};
 use crate::brownian::Brownian;
 use crate::domain::{fastest_decay, resolved};
 use crate::kernel::{Kernel, StepIn};
-use crate::closed::Closed;
 use crate::noise::{diffusion, factor, spreading, through};
 use crate::pattern::Pattern;
 use crate::photon::{emit, ChannelLayout};
@@ -259,7 +258,7 @@ impl<'m> Context<'m> {
         }
         let mut work = 4.0 * motion_atom::STATES as f64;
         let mut moved: Vec<(usize, f64)> = Vec::new();
-        if let Some((lift, _)) = node.lift() {
+        if let Some(lift) = node.lift() {
             let n = x.len();
             let d = node.lift_tail() * x.iter().map(|c| c.norm_sqr().sqrt()).sum::<f64>();
             // The lift's rows are the fold plan's Q states, in its order (`FoldPlan::q`).
@@ -294,10 +293,9 @@ pub(crate) fn ground_populations(rows: &[f64]) -> [f64; GROUND] {
 }
 
 thread_local! {
-    /// The step's kernel on this thread (`kernel::Kernel`) and its closed form for a step without couplings
-    /// (`closed::Closed`). Their buffers are reused step after step, sized by the step at hand; no number carries from
-    /// one step to the next.
-    static KERNELS: std::cell::RefCell<(Kernel, Closed)> = std::cell::RefCell::new((Kernel::default(), Closed::default()));
+    /// The step's kernel on this thread (`kernel::Kernel`). Its buffers are reused step after step, sized by the step
+    /// at hand; no number carries from one step to the next.
+    static KERNELS: std::cell::RefCell<Kernel> = std::cell::RefCell::new(Kernel::default());
 }
 
 impl Step {
@@ -321,11 +319,10 @@ impl Step {
     }
 
     /// The step by the known-frequency kernel (`kernel.rs`): the reference's half flow, the middle node, the predicted
-    /// path momentum and its Doppler frame; the propagation on [0, τ] in pieces split at the jumps -- the closed form
-    /// where no coupling slot is active or the account with every entry off fits the room b on the piece's state
-    /// (`Kernel::closed_account`; `closed.rs`), else the kernel's one walk over the step, every piece read from
-    /// it by its nodes' partial weights and after a jump the same walk carried from the new state (`Kernel::restart`),
-    /// whatever the sizes and whether the step reads or not; the photons; the diffusion in one pass over the middle node's jump elements on the middle state; the Brownian increment and the second
+    /// path momentum and its Doppler frame; the propagation on [0, τ] in pieces split at the jumps -- the kernel's one
+    /// walk over the step (its closed form where no term stays on the nodes), every piece read from it by its nodes'
+    /// partial weights and after a jump the same walk carried from the new state (`Kernel::restart`), whatever the
+    /// sizes and whether the step reads or not; the photons; the diffusion in one pass over the middle node's jump elements on the middle state; the Brownian increment and the second
     /// half flow.
     fn attempt_kernel(&self, ctx: &Context, state: &mut State, brownian: &mut Brownian, stops: &[f64]) -> Result<Stepped, StepError> {
         let (tau, model, hm) = (self.tau, ctx.model, ctx.hbar_over_mass);
@@ -410,32 +407,27 @@ impl Step {
         for &k in &active {
             grads.push([mid.gradient(0, k), mid.gradient(1, k), mid.gradient(2, k)]);
         }
-        // The kick's unit per unit time (`kernel::force_scale`): the closed form's and the kernel's kick errors are
-        // booked in it times the piece's length.
-        let force = crate::kernel::force_scale(&grads);
-        // The coupled branch's one input for the whole step: [0, τ] from the step's start state, the slots' phases at
-        // s = 0. Its pieces are read from the one walk in absolute time (`Kernel::walk`, then `Kernel::restart` after
-        // each jump).
+        // The kernel's one input for the whole step: [0, τ] from the step's start state, the slots' phases at s = 0.
+        // Its decomposition, term table and walk (`Kernel::walk`); its pieces are read from the one walk in absolute
+        // time, after each jump the walk carried from the new state (`Kernel::restart`). Where no term stays on the
+        // nodes (no active slot, or every entry off) the walk is the closed form: y constant, every state and norm exact.
         let x_start = x0.clone();
         let whole_in = StepIn { n, blocks: &ctx.blocks, g0: &g0, gk: active.iter().map(|&k| (mid.generator(k), nu[k], phase(k, -0.5))).collect(), grads: grads.clone(), tau, x0: &x_start, tol };
-        // The step's decomposition and term table (`Kernel::terms`), both branches read in it. The closed branch is
-        // the walk with every entry off and the slots off the kick: taken while its account on the piece's state fits
-        // the room b (`Kernel::closed_account`, at every piece), else the walk.
-        let decomposed = !active.is_empty();
-        let mut coupled = false;
-        if decomposed {
-            KERNELS.with(|kk| {
-                let kern = &mut kk.borrow_mut().0;
-                kern.decompose(&whole_in);
-                kern.terms(&whole_in);
-                coupled = kern.closed_account(&x0, tau) > tol;
-            });
-            let cubes: usize = ctx.blocks.iter().map(|b| b.len().pow(3)).sum();
-            // the decomposition, the couplings W·G_k·V (2·m_b³ per slot) and the forms and columns (9·m_b³ per slot)
-            work += 8.0 * (n * n * n) as f64 * COMPLEX + ((2 * active.len() + 9 * grads.len()) * cubes) as f64 * COMPLEX;
-        }
-        let grads0 = vec![grads[0]];
-        let mut stored = false;
+        let points = KERNELS.with(|kk| {
+            let kern = &mut *kk.borrow_mut();
+            let q = parts::now();
+            kern.decompose(&whole_in);
+            kern.terms(&whole_in);
+            let q = parts::mark(Part::Decomposition, q);
+            kern.walk(&whole_in);
+            parts::mark(Part::CoupledKernel, q);
+            kern.points
+        });
+        let cubes: usize = ctx.blocks.iter().map(|b| b.len().pow(3)).sum();
+        // the decomposition, the couplings W·G_k·V (2·m_b³ per slot) and the forms and columns (9·m_b³ per slot); the
+        // walk's nodes
+        work += 8.0 * (n * n * n) as f64 * COMPLEX + ((2 * active.len() + 9 * grads.len()) * cubes) as f64 * COMPLEX;
+        work += (points.max(1) * (whole_in.gk.len() + 4) * n * n) as f64 * COMPLEX;
         let mut stream = Stream::new(ctx.seed, Purpose::Jump(state.jumps), ctx.trajectory);
         let mut log_threshold = stream.uniform().ln();
         let (mut s_a, mut x_a, mut law_a) = (0.0f64, x0, state.log_norm);
@@ -456,83 +448,13 @@ impl Step {
             let outcome = KERNELS.with(|kk| {
                 let mut q = parts::now();
                 let mut kk = kk.borrow_mut();
-                let (kern, closed) = &mut *kk;
+                let kern = &mut *kk;
                 // the centres' phase back: x (the step's frame) = x̃·e^{−ics}
                 let back = |centre: &[f64], x: &mut Vec<C64>, s: f64| {
                     for (p, c) in x.iter_mut().enumerate() {
                         *c = *c * C64::cis(-centre[p] * s);
                     }
                 };
-                // the closed branch's account on this piece's state (`Kernel::closed_account`); past b the walk
-                let len = tau - s_a;
-                let acc = if decomposed && !coupled { kern.closed_account(&x_a, len) } else { 0.0 };
-                if acc > tol {
-                    coupled = true;
-                }
-                if !coupled {
-                    // No coupling in the step, or every entry off: the kernel's closed-form limit, on the piece [s_a, τ]
-                    // in its own time.
-                    parts::count(Part::ClosedBranch);
-                    let x_seg = x_a.clone();
-                    let inp = StepIn { n, blocks: &ctx.blocks, g0: &g0, gk: Vec::new(), grads: grads0.clone(), tau: len, x0: &x_seg, tol };
-                    if s_a == 0.0 {
-                        if !decomposed {
-                            kern.decompose(&inp);
-                        }
-                        q = parts::mark(Part::Decomposition, q);
-                        closed.prepare(kern, &inp);
-                        q = parts::mark(Part::ClosedPrepare, q);
-                    }
-                    closed.start(&x_seg);
-                    q = parts::mark(Part::ClosedStart, q);
-                    let target = log_threshold - law_a;
-                    let jump = closed.jump(target, len, JUMP_TIME * tau);
-                    q = parts::mark(Part::JumpSearch, q);
-                    let end = jump.unwrap_or(len);
-                    let kick = closed.kick_on(0.0, end, force * end);
-                    q = parts::mark(Part::Kick, q);
-                    work += if s_a == 0.0 && !decomposed { 8.0 * (n * n * n) as f64 * COMPLEX } else { 0.0 } + 3.0 * (closed.m * n * n) as f64 * COMPLEX;
-                    let centre = kern.centre[..n].to_vec();
-                    let mut reads: Vec<(usize, f64, Vec<C64>, f64)> = Vec::new();
-                    while next_stop < stops.len() {
-                        let u = fraction(stops[next_stop]);
-                        let s = ((u + 0.5) * tau - s_a).max(0.0);
-                        if s > end {
-                            break;
-                        }
-                        let ln = closed.x_at(s, &mut buf);
-                        let mut x = buf.clone();
-                        back(&centre, &mut x, s);
-                        reads.push((next_stop, u, x, ln));
-                        next_stop += 1;
-                    }
-                    let mut xm = None;
-                    if x_mid.is_none() && half - s_a <= end {
-                        let s = half - s_a;
-                        closed.x_at(s, &mut buf);
-                        let mut x = buf.clone();
-                        back(&centre, &mut x, s);
-                        xm = Some(x);
-                    }
-                    let law = closed.x_at(end, &mut buf);
-                    // the piece's own account: the closed form's estimate and the entries and slots left out, their
-                    // bound at the piece's start taken to its end (e^{−ln N}), at least b
-                    kernel_err += (closed.est + acc * (-law).exp()).max(tol) * end;
-                    let mut x = buf.clone();
-                    back(&centre, &mut x, end);
-                    parts::mark(Part::StatesAt, q);
-                    return (jump, kick, law, x, reads, xm);
-                }
-                // The coupled branch: the walk from the step's start, or after a jump the same walk carried from the
-                // new state (`restart`); then the piece [s_a, end] read from it, all in the step's absolute time.
-                parts::count(Part::CoupledBranch);
-                if !stored {
-                    kern.walk(&whole_in);
-                    stored = true;
-                    q = parts::mark(Part::CoupledKernel, q);
-                    // the walk's nodes
-                    work += (kern.points.max(1) * (whole_in.gk.len() + 4) * n * n) as f64 * COMPLEX;
-                }
                 if s_a > 0.0 {
                     let xk: Vec<C64> = x_a.iter().enumerate().map(|(p, c)| *c * C64::cis(kern.centre[p] * s_a)).collect();
                     kern.restart(&whole_in, s_a, &xk);
@@ -570,7 +492,7 @@ impl Step {
                     xm = Some(x);
                 }
                 let law = kern.x_at(&whole_in, end, &mut buf);
-                // every piece its own account, a rate times its own length: the pairs off the nodes by their bounds
+                // every piece its own account, a rate times its own length: the terms off the nodes by their bounds
                 // (`booked`, true for any state, so the same before and after a jump) and the slots left out (over
                 // the norm at the piece's start, taken to its end by e^{−ln N/2}), at least b, the sums' own; and the
                 // rests of the walk it reads (the walk from the step's start, or the walk again after the jump)
