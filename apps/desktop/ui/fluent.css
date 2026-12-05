@@ -778,6 +778,9 @@ button.quiet.disclosure { color: var(--text); }
 .table-row.head { position: sticky; top: 0; z-index: 1; height: var(--table-header-h); background: var(--surface); font-weight: var(--heading-weight); color: var(--muted-ink); }
 .table-row:not(.head):hover { background: var(--accent-tint); }
 .table-row.selected { background: var(--selected); }
+.range-selection .table-row.selected:hover { background: var(--selected-hover); }
+.table-selection-band { position: fixed; z-index: 2; pointer-events: none; border: var(--edge) solid var(--accent);
+  background: color-mix(in srgb, var(--accent-tint) 35%, transparent); }
 .table-cell { min-width: 0; height: 100%; display: flex; align-items: center; justify-content: flex-end; gap: var(--row-gap); box-sizing: border-box;
   padding: 0 var(--table-cell-pad) var(--cap-lift); white-space: nowrap; font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; }
 .table-cell.left { justify-content: flex-start; }

@@ -292,6 +292,41 @@ class Lifecycle(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'run cancelled'): prepare(after_arm=refused)
                 self.assertEqual(events, ['configure', 'arm', 'accepted', 'snapshot', 'close'])
 
+    def test_single_frame_monitor_snapshots_configured_devices_before_starting_the_fifo(self):
+        from zlc_atom.nodes.camera.measurement import CameraMeasurementNode
+
+        node = object.__new__(CameraMeasurementNode)
+        node._request = types.SimpleNamespace(repeat=0, frames_per_cycle=1, trigger_channel=None)
+        events = []
+        node._configure_for_run = lambda: events.append('configure')
+        node._buffer_frame_count = lambda point: 28
+        node.camera = types.SimpleNamespace(timeout=1, arm=lambda *a, **kw: events.append('armed'),
+                                            working_point=lambda: 'free-running',
+                                            finish_record_capture=lambda: events.append('disarm'))
+        def freeze(point):
+            events.append(point)
+            node._run_record = {'mode': point}
+        node._freeze_working_point = freeze
+        def snapshot(*, wait=False):
+            self.assertFalse(wait, 'the monitor must capture the apparatus, not just request an existing record')
+            self.assertEqual(events, ['configure'])
+            events.append('snapshot')
+        polls = iter([False, True])
+        ctx = types.SimpleNamespace(instance_id='cam', generation='test', record_devices=snapshot, commit_live=None,
+                                    set_run_record=lambda record: record, report_ready=lambda: events.append('ready'),
+                                    cancel_requested=lambda: next(polls))
+        capture = types.SimpleNamespace(_revision=1, poll=lambda: events.append('read'), close=lambda: events.append('disarm'))
+        with patch('zlc_atom.nodes.camera.measurement.MonitorCapture', return_value=capture):
+            self.assertEqual(node.execute(ctx), {'cycles': 1})
+        self.assertEqual(events, ['configure', 'snapshot', 'armed', 'free-running', 'ready', 'read', 'disarm'])
+        events.clear()
+        def refused():
+            raise RuntimeError('snapshot refused')
+        ctx.record_devices = refused
+        with self.assertRaisesRegex(RuntimeError, 'snapshot refused'):
+            node.execute(ctx)
+        self.assertEqual(events, ['configure'])
+
     def test_close_waits_for_concurrent_sdk_calls_and_rejects_new_ones(self):
         owner = Owner(); instance = host.Instance(owner, 'camera'); owner.instances['camera'] = instance
         entered = threading.Event(); release = threading.Event(); closed = threading.Event()

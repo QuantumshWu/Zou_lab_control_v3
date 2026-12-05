@@ -34,7 +34,7 @@ DEVICE_TYPES = (
         "addressing.virtual",
         "addressing",
         VIRTUAL_ADDRESSING_SCHEMA,
-        (),
+        ("addressing.tone",),
         factory=_factory,
         label="Virtual addressing card",
         description=(

@@ -14,7 +14,7 @@
 // sends what the operator does -- it compiles and checks nothing.
 import {
   CheckCombo, ComboBox, GroupBox, LaneView, Menu, PathEdit, Splitter, TableView, Popup, Readout, readoutText, Segmented, StatusStrip, TabWidget, command, element, form, frame,
-  prompt, row, ruledList, setElided, setState, setText, setTitle, spinBox, statusDot, summary, timeText,
+  confirm, prompt, row, ruledList, setElided, setState, setText, setTitle, spinBox, statusDot, summary, timeText,
   type Lane, type SpinBox, type StatusWord, type Value, type Command as Button,
 } from "../fluent/index.js";
 import type { State } from "../protocol.js";
@@ -25,7 +25,8 @@ import type { DeviceRow } from "../workbench.js";
 /** One tone: its frequency (whole Hz), its idle (the amplitude code it holds outside its gates: before the trigger,
  * between gates, after the last; 0 keeps it dark, non-zero keeps it on), its initial phase code, its label ("" for none), and what an import could not
  * take of it (`note`). */
-type Tone = { index: number; frequency_hz: number; idle: number; phase: number; label: string; note: string | null };
+type IdleMode = "off" | "on" | "custom";
+type Tone = { index: number; frequency_hz: number; idle: number; idle_mode: IdleMode; idle_custom: number; phase: number; label: string; note: string | null };
 /** A shape of the card's library (both outputs share it): its normalized amplitude points, its phase codes or none,
  * each point's length (`sample_ns`, shown as "Length per point"), its whole length, and the gates that use it (as the
  * device names them). */
@@ -45,7 +46,7 @@ type PeriodLength = { duration_ns: number | null; gates: (number | null)[] };
 type BlockLength = { duration_ns: number | null; items: PeriodLength[] };
 type Compiled = { ok: boolean; issues: string[]; duration_ns: number; segments_used: number; segments_limit: number; peak_sum: number; peak_segment: number | null };
 type Output = {
-  awg: number; label: string; trigger_input: string; tones: Tone[]; program: Item[]; durations: (PeriodLength | BlockLength)[]; compiled: Compiled;
+  awg: number; label: string; trigger_input: string; idle_on: number; tones: Tone[]; program: Item[]; durations: (PeriodLength | BlockLength)[]; compiled: Compiled;
   lanes: { tone: number; spans: Span[] }[]; amplitude_limit: number; armed: boolean;
   /** Started here (Trigger once / Trigger both): it plays its gates once (the card has no looping). */
   started: boolean; safe: boolean;
@@ -55,6 +56,7 @@ type Output = {
 type Board = { location: string; card_id: string; bus: number; opened: boolean; clock_mode: string; clock_mhz: number; temperature_c: number | null };
 type EditorState = {
   open: boolean; status: string; status_word: StatusWord; error: string | null; dirty: boolean; safe: boolean; write_enabled: boolean;
+  scan_awg?: number | null;
   board: Board; awgs: Output[]; shapes: Shape[]; limits: { channels: number }; hardware_checks: string[];
   /** The card's one segment length, both outputs' (0: no sequence), and what set it. */
   grid_ns: number; grid_set_by: string;
@@ -186,7 +188,11 @@ class AddressingEditorWindow implements View {
   private toneTable: TableView<Tone>;
   private frequencyUnits = new ComboBox(value => { this.frequencyUnit = String(value); this.show(); });
   private addTone: Button = command("Add tone", () => this.newTone());
-  private removeTone: Button = command("Remove tone", () => { if (this.tone !== null) this.send("set_tones", { awg: this.awg, tones: [{ index: Number(this.tone), remove: true }] }); }, { role: "destructive" });
+  private removeTone: Button = command("Remove selected", () => void this.removeTones(), { role: "destructive" });
+  private tonesOn: Button = command("Set On", () => this.switchTones("on"), { title: "Use this output's On amplitude for the selected tones outside gates" });
+  private tonesOff: Button = command("Set Off", () => this.switchTones("off"), { title: "Set the selected tones' amplitude outside gates to zero" });
+  private idleOn = new NumberBox("On amplitude", true, () => [0, this.output()?.amplitude_limit ?? null], () => 1,
+    idle_on => { if (idle_on !== this.output()?.idle_on) this.send("set_tones", { awg: this.awg, idle_on, tones: [] }); });
   private fillButton: Button = command("Fill frequencies…", () => this.fillPopup.toggle(), { title: "Give a run of tones frequencies a spacing apart" });
   private fillPopup: Popup;
   private fillLabels: HTMLElement[] = [];
@@ -288,23 +294,31 @@ class AddressingEditorWindow implements View {
     programPage.append(edits, this.programSplit.root);
     // Tones
     this.toneTable = new TableView<Tone>([
-      { key: "index", title: "Tone", text: tone => String(tone.index), fit: "000" },
-      { key: "label", title: "Label", left: true, fit: "a tone's label of some length", grow: 1, text: tone => tone.label, commit: (tone, text) => this.setTone(tone, { label: text }) },
+      { key: "index", title: "Tone", text: tone => String(tone.index), fit: "000",
+        tip: tone => [tone.note, "Drag across rows to select tones, Shift-click to extend, Ctrl-click to toggle."].filter(Boolean).join("\n") },
+      { key: "label", title: "Label", left: true, width: "calc(18ch + 2 * var(--table-cell-pad))", text: tone => tone.label,
+        tip: tone => tone.label, commit: (tone, text) => this.setTone(tone, { label: text }) },
       { key: "frequency", title: "Frequency (MHz)", fit: FREQUENCY_SAMPLE, text: tone => inUnit(tone.frequency_hz, this.frequencyScale()), commit: (tone, text) => {
         const value = this.number(text, false);
         if (value !== null) this.setTone(tone, { frequency_hz: Math.round(value * this.frequencyScale()) });
       } },
-      { key: "idle", title: "Idle (outside gates)", fit: CODE_SAMPLE, text: tone => code(tone.idle), commit: (tone, text) => this.toneNumber(tone, "idle", text) },
-      { key: "phase", title: "Initial phase (code)", fit: CODE_SAMPLE, text: tone => code(tone.phase), commit: (tone, text) => this.toneNumber(tone, "phase", text) },
-      { key: "note", title: "Note", left: true, text: tone => tone.note ?? "", tip: tone => tone.note ?? "", grow: 2 },
+      { key: "mode", title: "Outside gates", control: (tone, cell, fresh) => this.idleModeCell(tone, cell, fresh),
+        width: "calc(12ch + 6 * (var(--segment-pad) + var(--q)) + 2 * (var(--segment-rim) + var(--table-cell-pad)))" },
+      { key: "idle", title: "Amplitude (code)", fit: CODE_SAMPLE, text: tone => code(tone.idle), editable: tone => tone.idle_mode === "custom",
+        commit: (tone, text) => { const value = this.number(text, true); if (value !== null) this.setTone(tone, { idle_custom: value }); } },
+      { key: "phase", title: "Initial phase (code)", fit: CODE_SAMPLE, text: tone => code(tone.phase),
+        commit: (tone, text) => { const value = this.number(text, true); if (value !== null) this.setTone(tone, { phase: value }); } },
     ], tone => String(tone.index), tone => ({ noted: Boolean(tone.note) }));
-    this.toneTable.chosen = key => { this.tone = key; this.show(); };
+    this.toneTable.enableRangeSelection();
+    this.toneTable.chosen = key => { this.tone = key; this.showToneActions(); };
     const tonesPage = element("div", "addr-page");
     const toneBar = element("div", "addr-toolbar");
     this.frequencyUnits.root.classList.add("unit-picker");
     this.frequencyUnits.setChoices(FREQUENCY_UNITS.map(([unit]) => [unit, unit] as [Value, string]));
     this.frequencyUnits.value = this.frequencyUnit;
-    toneBar.append(this.addTone.root, this.removeTone.root, this.fillButton.root, element("span", "spacer"), element("span", "row-label", "Frequency in"), this.frequencyUnits.root);
+    toneBar.classList.add("addr-tone-toolbar");
+    toneBar.append(this.addTone.root, this.removeTone.root, this.tonesOn.root, this.tonesOff.root, element("span", "row-label", "On amplitude"),
+      this.idleOn.spin.root, element("span", "spacer"), this.fillButton.root, element("span", "row-label", "Frequency in"), this.frequencyUnits.root);
     tonesPage.append(toneBar, this.toneTable.root);
     this.fillStart = new NumberBox("Start", false, () => [0, null], () => 1);
     this.fillSpacing = new NumberBox("Spacing", false, () => [null, null], () => 0.1);
@@ -472,7 +486,7 @@ class AddressingEditorWindow implements View {
   private entryOf(cell: HTMLElement): Entry | undefined { return this.entries(this.output()).find(entry => entry.key === cell.dataset.path); }
 
   // ------------------------------------------------------------- intents
-  private chooseOutput(awg: number): void { this.awg = awg; this.gate = this.tone = null; this.show(); }
+  private chooseOutput(awg: number): void { this.awg = awg; this.gate = this.tone = null; this.toneTable.pick(null); this.show(); }
 
   /** The whole program sent again with one change (the device takes the program whole). */
   private setProgram(change: (items: Item[]) => void): void {
@@ -597,18 +611,61 @@ class AddressingEditorWindow implements View {
     const index = tones.length ? Math.max(...tones.map(tone => tone.index)) + 1 : 0;
     this.tone = String(index);
     // A new tone is silent: no frequency, idle 0 (dark), no phase, no label.
-    this.setTone({ index, frequency_hz: 0, idle: 0, phase: 0, label: "", note: null }, {});
+    this.setTone({ index, frequency_hz: 0, idle: 0, idle_mode: "off", idle_custom: 0, phase: 0, label: "", note: null }, {});
   }
 
-  private toneNumber(tone: Tone, field: "idle" | "phase", text: string): void {
-    const value = this.number(text, true);
-    if (value !== null) this.setTone(tone, { [field]: value });
+  private idleModeCell(tone: Tone, cell: HTMLElement, fresh: boolean): void {
+    const host = cell as HTMLElement & { modes: Segmented };
+    if (fresh) {
+      host.modes = new Segmented(value => {
+        const current = this.output()?.tones.find(item => item.index === tone.index);
+        if (current && value !== current.idle_mode && (value === "off" || value === "on" || value === "custom")) this.setTone(current, { idle_mode: value });
+      }, `Tone ${tone.index} outside gates`);
+      host.modes.setChoices([["off", "Off"], ["on", "On"], ["custom", "Custom"]]);
+      cell.append(host.modes.root);
+    }
+    host.modes.setCurrent(tone.idle_mode);
+    host.modes.disabled = !this.state?.open;
   }
 
-  /** A tone is sent whole (SPEC §7.1): its row as the state holds it, one column changed. */
-  private setTone(tone: Tone, change: Partial<Pick<Tone, "frequency_hz" | "idle" | "phase" | "label">>): void {
-    const { index, frequency_hz, idle, phase, label } = { ...tone, ...change };
-    this.send("set_tones", { awg: this.awg, tones: [{ index, frequency_hz, idle, phase, label }] });
+  private toneRow(tone: Tone, change: Partial<Tone>): Omit<Tone, "note"> {
+    const { index, frequency_hz, idle_mode, idle_custom, phase, label } = { ...tone, ...change };
+    const idle = idle_mode === "off" ? 0 : idle_mode === "on" ? this.output()!.idle_on : idle_custom;
+    return { index, frequency_hz, idle, idle_mode, idle_custom, phase, label };
+  }
+
+  private setTone(tone: Tone, change: Partial<Tone>): void {
+    this.send("set_tones", { awg: this.awg, tones: [this.toneRow(tone, change)] });
+  }
+
+  private selectedTones(): Tone[] {
+    return this.tonesOf(this.output()).filter(tone => this.toneTable.selection.has(String(tone.index)));
+  }
+
+  private switchTones(mode: IdleMode): void {
+    const tones = this.selectedTones().map(tone => this.toneRow(tone, { idle_mode: mode }));
+    if (tones.length) this.send("set_tones", { awg: this.awg, tones });
+  }
+
+  private async removeTones(): Promise<void> {
+    const output = this.output(), selected = this.selectedTones().map(tone => tone.index);
+    if (!output || !selected.length) return;
+    const uses: string[] = [];
+    output.program.forEach((item, row) => {
+      const periods = isBlock(item) ? item.items : [item];
+      periods.forEach((period, at) => period.gates.forEach((gate, number) => {
+        const used = gate.tones.filter(tone => selected.includes(tone));
+        if (used.length) uses.push(`Row ${row + 1}${isBlock(item) ? `, period ${at + 1}` : ""}, gate ${number + 1}: ${used.join(", ")}`);
+      }));
+    });
+    if (uses.length && !await confirm(`Remove ${selected.length === 1 ? "tone" : "tones"} from ${output.label}?`,
+      `These gates reference the selected tones. Update their tone assignments before writing to the card.\n\n${uses.join("\n")}`, { confirmText: "Remove" })) return;
+    this.send("set_tones", { awg: output.awg, tones: selected.map(index => ({ index, remove: true })) });
+  }
+
+  private showToneActions(): void {
+    const disabled = !this.state?.open || !this.toneTable.selection.size;
+    this.removeTone.disabled = this.tonesOn.disabled = this.tonesOff.disabled = disabled;
   }
 
   private async rename(): Promise<void> {
@@ -684,16 +741,19 @@ class AddressingEditorWindow implements View {
     this.outputs.setCurrent(this.awg);
     this.outputs.disabled = !outputs.length;
     const output = this.output(), live = state.open, compiled = output?.compiled ?? null;
+    const scanning = state.scan_awg != null;
+    const scanningOutput = scanning && output?.awg === state.scan_awg;
+    const scanLabel = scanning ? `Temporary tone scan on AWG${state.scan_awg}` : "";
     const over = (item: Output): boolean => item.compiled.peak_sum > item.amplitude_limit;
     // Header: where the output stands, and the card.
     if (output) {
       // Each start plays the gates once; outside them every tone holds its idle level (the card has no looping).
-      const stands = !live ? "card not open" : output.safe || state.safe ? "all off"
+      const stands = !live ? "card not open" : scanningOutput ? "temporary tone scan" : output.safe || state.safe ? "all off"
         : output.started ? "started (plays once)"
         : output.armed ? `armed, waiting for ${output.trigger_input}; plays its gates once per start` : "not armed";
       const periods = output.program.reduce((sum, item) => sum + (isBlock(item) ? item.items.length : 1), 0);
       setElided(this.headline, `${this.tonesOf(output).length} tones · ${periods} period${periods === 1 ? "" : "s"} · ${stands}${state.dirty ? " · the draft differs from the card" : ""}`);
-      setState(this.dot, !live || state.error ? "error" : output.safe || state.safe ? "warning" : output.started || output.armed ? "running" : "idle");
+      setState(this.dot, !live || state.error ? "error" : scanningOutput ? "running" : output.safe || state.safe ? "warning" : output.started || output.armed ? "running" : "idle");
       this.dot.title = stands;
     }
     this.showBoard(state);
@@ -741,7 +801,9 @@ class AddressingEditorWindow implements View {
     this.toneTable.setRows(tones, this.tone);
     this.toneTable.disabled = !live;
     this.addTone.disabled = this.fillButton.disabled = !live || !output;
-    this.removeTone.disabled = !live || this.tone === null;
+    this.showToneActions();
+    if (output) this.idleOn.show(output.idle_on);
+    this.idleOn.disabled = !live || !output;
     this.fillLabels.forEach((label, index) => setText(label, `${index ? "Spacing" : "Start"} (${this.frequencyUnit})`));
     // Shapes
     const shapes = this.shapes();
@@ -759,22 +821,22 @@ class AddressingEditorWindow implements View {
     this.showShape(chosen);
     // The strip's commands: Write is held while an output does not compile, or its peak sum is over the limit.
     const held = outputs.filter(item => !item.compiled.ok || over(item));
-    const writable = state.write_enabled;
+    const writable = state.write_enabled && !scanning;
     this.write.disabled = !writable;
     this.write.setDirty(writable && state.dirty);
-    this.write.title = !live ? "The card is not open" : held.length
+    this.write.title = !live ? "The card is not open" : scanning ? `${scanLabel}. Wait for it to finish before writing to the card.` : held.length
       ? held.map(item => `${item.label}: ${item.compiled.issues[0] ?? `peak amplitude sum ${item.compiled.peak_sum} is over ${item.amplitude_limit}`}`).join("\n")
       : "Write both outputs' programs to the card and wait for the trigger; this becomes the device's saved configuration";
     this.revert.disabled = !live || !state.dirty;
     this.safe.disabled = !live;
     // Trigger once plays what the output holds armed (SPEC §7.10); an output not armed has nothing to play.
-    this.trigger.disabled = !live || !output?.armed;
-    this.trigger.title = output && !output.armed ? `${output.label} is not armed: Write to card arms it`
+    this.trigger.disabled = !live || scanningOutput || !output?.armed;
+    this.trigger.title = scanningOutput ? scanLabel : output && !output.armed ? `${output.label} is not armed: Write to card arms it`
       : `Start ${output?.label ?? "the output"}'s sequence from the computer (a test; the experiment triggers it by hardware); it plays its gates once`;
     // Trigger both starts both outputs at once, as the both-outputs trigger input does; something must be armed.
     const armed = outputs.filter(item => item.armed);
-    this.triggerBoth.disabled = !live || !armed.length;
-    this.triggerBoth.title = !armed.length ? "No output is armed: Write to card arms them"
+    this.triggerBoth.disabled = !live || scanning || !armed.length;
+    this.triggerBoth.title = scanning ? `${scanLabel}. Wait for it to finish before triggering both outputs.` : !armed.length ? "No output is armed: Write to card arms them"
       : "Start both outputs' sequences at once from the computer, as DIO6 does (a test); each plays its gates once";
   }
 

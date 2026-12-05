@@ -755,7 +755,12 @@ body.carrying, body.carrying * { cursor: grabbing !important; }
  * the device derives (a period's, a gate's, a block's) muted, a wait's -- typed -- in the text ink. */
 .addr-program .table-row:is(.block, .period) > [data-column="step"] { font-weight: var(--heading-weight); }
 .addr-program .table-row:not(.wait) > [data-column="duration"] { color: var(--muted-ink); }
-.addressing-editor .table-row.noted > [data-column="note"] { color: var(--orange-dark); }
+.addressing-editor .table-row.noted > [data-column="index"] { color: var(--orange-dark); }
+.addr-tone-toolbar { flex-wrap: wrap; }
+.addressing-editor .table-cell[data-column="index"] { cursor: cell; }
+.addressing-editor .table-cell.control > select { min-height: 0; max-height: 100%; }
+.addressing-editor [data-column="mode"] > .segmented { height: 100%; }
+.addressing-editor [data-column="mode"] > .segmented button { height: 100%; }
 /* The lanes: every tone of the program on one time axis. */
 .addr-lanes-card { flex: 1 1 0; min-height: 0; display: flex; overflow: hidden; }
 /* In a splitter's pane a table, the lanes and the picked shape fill what the pane is given (its least size the

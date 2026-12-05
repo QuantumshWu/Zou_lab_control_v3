@@ -61,10 +61,10 @@ function durations(items){
   return items.map(item=>{if(!('repeat' in item))return period(item);const inner=item.items.map(period);
     return {duration_ns:inner.length&&item.repeat>=1&&!inner.some(p=>p.duration_ns===null)?item.repeat*inner.reduce((sum,p)=>sum+p.duration_ns,0):null,items:inner}});
 }
-const tone=index=>({index,frequency_hz:85_000_000+index*250_000,idle:0,phase:index*300,label:index%7===0?`row ${index/7}`:'',note:index===48?'重排使能=0 with segments: its sequence was not loaded':null});
+const tone=index=>({index,frequency_hz:85_000_000+index*250_000,idle:0,idle_mode:[1,7].includes(index)?'custom':'off',idle_custom:0,phase:index*300,label:index%7===0?`row ${index/7}`:'',note:index===48?'重排使能=0 with segments: its sequence was not loaded':null});
 function output(awg,items,more={}){
   const {lanes,duration_ns}=compile(items);
-  return {awg,label:`AWG${awg} (DAC${awg+1})`,trigger_input:awg?'DIO8':'DIO7',tones:range(0,awg?14:49).map(tone),program:items,durations:durations(items),lanes,
+  return {awg,label:`AWG${awg} (DAC${awg+1})`,trigger_input:awg?'DIO8':'DIO7',idle_on:awg?50:30,tones:range(0,awg?14:49).map(tone),program:items,durations:durations(items),lanes,
     compiled:{ok:true,issues:[],duration_ns,segments_used:Math.ceil(duration_ns/SEGMENT_NS),segments_limit:4096,peak_sum:28_000,peak_segment:1234},
     amplitude_limit:32767,armed:true,started:false,safe:false,...more};
 }
@@ -229,22 +229,96 @@ try {
  await check('Tones: the table, a typed label and frequency sent as whole rows, Add and Remove tone, Fill frequencies…',async()=>{
    t.show('Tones');await frame();
    equal(t.rows().length,49,'rows');
-   equal([...t.rows()[7].children].map(c=>c.textContent),['7','row 1','86.75','0','2100',''],'a row');
-   assert([...t.page().querySelectorAll('.table-row.head *')].some(n=>n.textContent.trim()==='Idle (outside gates)'),'the Idle (outside gates) column');
-   assert(![...t.page().querySelectorAll('.table-row.head *')].some(n=>/Initial amplitude/.test(n.textContent)),'an Initial amplitude column');
-   assert(t.rows()[48].classList.contains('noted'),'a note not marked');
+   equal([...t.page().querySelectorAll('.table-row.head > *')].map(c=>c.textContent),['Tone','Label','Frequency (MHz)','Outside gates','Amplitude (code)','Initial phase (code)'],'columns');
+   assert(t.rows()[48].firstElementChild.title.includes('重排使能')&&t.rows()[48].classList.contains('noted'),'an import note missing');
    t.type(t.rows()[3].querySelector('[data-column="label"]'),'probe');
-   equal(t.sent('set_tones').at(-1),{action:'addr__editor_set_tones',awg:0,tones:[{index:3,frequency_hz:85_750_000,idle:0,phase:900,label:'probe'}]},'a label sent with its whole row');
+   equal(t.sent('set_tones').at(-1),{action:'addr__editor_set_tones',awg:0,tones:[{index:3,frequency_hz:85_750_000,idle:0,idle_mode:'off',idle_custom:0,phase:900,label:'probe'}]},'a label sent with its whole row');
    t.type(t.rows()[3].querySelector('[data-column="frequency"]'),'85.7501');
-   equal(t.sent('set_tones').at(-1).tones,[{index:3,frequency_hz:85_750_100,idle:0,phase:900,label:''}],'a frequency sent with its whole row, its label kept');
+   equal(t.sent('set_tones').at(-1).tones,[{index:3,frequency_hz:85_750_100,idle:0,idle_mode:'off',idle_custom:0,phase:900,label:''}],'a frequency sent with its whole row, its label kept');
    t.type(t.rows()[7].querySelector('[data-column="frequency"]'),'86.8');
-   equal(t.sent('set_tones').at(-1).tones,[{index:7,frequency_hz:86_800_000,idle:0,phase:2100,label:'row 1'}],'the label stays with a frequency change');
-   t.button('Add tone').click();equal(t.sent('set_tones').at(-1).tones,[{index:49,frequency_hz:0,idle:0,phase:0,label:''}],'add a whole silent row');
-   t.pick(t.rows()[5]);t.button('Remove tone').click();equal(t.sent('set_tones').at(-1).tones,[{index:5,remove:true}],'remove');
+   equal(t.sent('set_tones').at(-1).tones,[{index:7,frequency_hz:86_800_000,idle:0,idle_mode:'custom',idle_custom:0,phase:2100,label:'row 1'}],'the label stays with a frequency change');
+   t.button('Add tone').click();equal(t.sent('set_tones').at(-1).tones,[{index:49,frequency_hz:0,idle:0,idle_mode:'off',idle_custom:0,phase:0,label:''}],'add a whole silent row');
    t.button('Fill frequencies…').click();await frame();
    const boxes=[...document.querySelectorAll('.popup:popover-open .spin input')];['80','0.5','0','49'].forEach((v,i)=>{boxes[i].value=v});
    t.button('Fill',document.querySelector('.popup:popover-open')).click();
    equal(t.sent('fill_frequencies').at(-1),{action:'addr__editor_fill_frequencies',awg:0,start_hz:80_000_000,spacing_hz:500_000,first:0,count:49},'fill');
+ });
+ await check('tone row ranges, bulk edits, output-specific On level, Custom and referenced deletion',async()=>{
+   const press=(i,mods={})=>t.rows()[i].firstElementChild.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,button:0,buttons:1,pointerId:9,...mods}));
+   const up=()=>t.page().querySelector('.table-view').dispatchEvent(new PointerEvent('pointerup',{bubbles:true,pointerId:9}));
+   const click=(i,mods)=>{press(i,mods);up()};
+   const selected=()=>t.rows().filter(row=>row.classList.contains('selected')).map(row=>Number(row.dataset.rowKey));
+   click(3);click(5,{shiftKey:true});click(15,{ctrlKey:true});click(4,{ctrlKey:true});
+   equal(selected(),[3,5,15],'range and toggles');
+   t.button('Set On').click();equal(t.sent('set_tones').at(-1).tones.map(v=>[v.index,v.idle_mode,v.idle]),[[3,'on',30],[5,'on',30],[15,'on',30]],'batch On');
+   t.button('Set Off').click();equal(t.sent('set_tones').at(-1).tones.map(v=>v.idle_mode),['off','off','off'],'batch Off');
+   const count=t.sent('set_tones').length;
+   t.button('Remove selected').click();await frame();
+   const dialog=()=>document.querySelector('dialog[open]');
+   assert(dialog().textContent.includes('Row 1, gate 1: 3, 5')&&dialog().textContent.includes('Row 4, period 1, gate 1: 15'),'missing gate references');
+   t.button('Cancel',dialog()).click();await frame();equal(t.sent('set_tones').length,count,'cancel did not remove');
+   t.button('Remove selected').click();await frame();t.button('Remove',dialog()).click();await frame();
+   equal(t.sent('set_tones').at(-1).tones,[3,5,15].map(index=>({index,remove:true})),'confirmed batch removal');
+   press(3);
+   const rect=t.rows()[6].firstElementChild.getBoundingClientRect();
+   t.page().querySelector('.table-view').dispatchEvent(new PointerEvent('pointermove',{bubbles:true,pointerId:9,buttons:1,clientX:rect.x+4,clientY:rect.y+rect.height/2}));
+   up();equal(selected(),[3,4,5,6],'drag tone numbers');
+   const cell=(i,key)=>t.rows()[i].querySelector(`[data-column="${key}"]`);
+   cell(2,'idle').dispatchEvent(new MouseEvent('dblclick',{bubbles:true}));assert(!cell(2,'idle').querySelector('input'),'Off amplitude editable');
+   t.type(cell(7,'idle'),'64');equal(t.sent('set_tones').at(-1).tones.map(v=>[v.idle_mode,v.idle,v.idle_custom]),[['custom',64,64]],'custom code');
+   t.button('On',cell(2,'mode')).click();
+   equal(t.sent('set_tones').at(-1).tones.map(v=>[v.index,v.idle_mode,v.idle]),[[2,'on',30]],'single tone mode');
+   t.$$('.header .segmented button')[1].click();await frame();
+   equal(selected(),[],'AWG switch clears the selection');
+   const input=t.page().querySelector('input[aria-label="On amplitude"]');equal(input.value,'50','AWG1 level');
+   input.value='65';input.dispatchEvent(new Event('change'));equal(t.sent('set_tones').at(-1),{action:'addr__editor_set_tones',awg:1,idle_on:65,tones:[]},'shared On amplitude');
+   t.$$('.header .segmented button')[0].click();await frame();
+ });
+ await check('drag ranges from a Label, a read-only cell, and empty space below the tones',async()=>{
+   const small=output(0,program,{tones:range(0,8).map(tone)});t.notify(state({awgs:[small,bad()]}));t.show('Tones');await frame();
+   const table=t.page().querySelector('.table-view'), cell=(i,k)=>t.rows()[i].querySelector(`[data-column="${k}"]`);
+   const middle=node=>{const r=node.getBoundingClientRect();return {clientX:r.x+r.width/2,clientY:r.y+r.height/2}};
+   const end=(target,start,finish)=>{
+     const pointer=(type,point,buttons)=>new PointerEvent(type,{bubbles:true,button:0,pointerId:33,buttons,...point});
+     target.dispatchEvent(pointer('pointerdown',start,1));table.dispatchEvent(pointer('pointermove',finish,1));
+     assert(document.querySelector('.table-selection-band'),'selection rectangle missing');
+     table.dispatchEvent(pointer('pointerup',finish,0));assert(!document.querySelector('.table-selection-band'),'selection rectangle left behind');
+     return t.rows().filter(row=>row.classList.contains('selected')).map(row=>Number(row.dataset.rowKey));
+   };
+   const label=cell(1,'label'), amplitude=cell(6,'idle');
+   assert(label.getBoundingClientRect().width < table.clientWidth/3,'label consumes the spare table width');
+   equal(end(label,middle(label),middle(cell(5,'frequency'))),[1,2,3,4,5],'Label drag across columns');
+   equal(end(amplitude,middle(amplitude),middle(cell(3,'label'))),[3,4,5,6],'reverse amplitude drag');
+   const blank={clientX:middle(label).clientX,clientY:table.getBoundingClientRect().bottom-8};
+   assert(blank.clientY>t.rows().at(-1).getBoundingClientRect().bottom,'fixture needs blank space');
+   equal(end(table,blank,middle(cell(4,'label'))),[4,5,6,7],'drag up from the blank part of the body');
+   await frame();assert(!table.querySelector('.editing'),'a drag entered a cell editor');
+   t.notify(state());await frame();
+ });
+ await check('each tone shows three mode buttons; a selection or keyboard edit affects only that tone',async()=>{
+   t.show('Tones');await frame();
+   const row=t.rows()[2],cell=row.querySelector('[data-column="mode"]'),group=cell.querySelector('[role="radiogroup"]');
+   const radios=[...group.querySelectorAll('[role="radio"]')];
+   equal(radios.map(r=>r.textContent),['Off','On','Custom'],'visible choices');
+   assert(group.getAttribute('aria-label').includes('Tone 2'),'group name');
+   const fits=(inner,outer)=>{const a=inner.getBoundingClientRect(),b=outer.getBoundingClientRect();return a.width>0&&a.height>0&&a.left>=b.left-0.5&&a.right<=b.right+0.5&&a.top>=b.top-0.5&&a.bottom<=b.bottom+0.5};
+   assert(fits(group,cell)&&radios.every(r=>fits(r,group)&&r.scrollWidth<=r.clientWidth+1),'segmented buttons fit the cell');
+   equal(radios.map(r=>r.tabIndex),[0,-1,-1],'one tab stop for this tone');
+   t.pick(t.rows()[0]);t.rows()[1].firstElementChild.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,button:0,shiftKey:true,pointerId:5}));
+   const selected=()=>t.rows().filter(r=>r.classList.contains('selected')).map(r=>r.dataset.rowKey);
+   equal(selected(),['0','1'],'selection before mode edit');
+   radios[0].focus();radios[0].dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true}));
+   equal(t.sent('set_tones').at(-1).tones.map(v=>[v.index,v.idle_mode,v.idle]),[[2,'on',30]],'Right changes this row to On');
+   assert(document.activeElement===radios[1],'keyboard focus follows On');
+   const awg=output(0,program);awg.tones[2]={...tone(2),idle_mode:'on',idle:30};
+   t.notify(state({awgs:[awg,bad()]}));await frame();
+   equal(radios.map(r=>r.getAttribute('aria-checked')),['false','true','false'],'owner state marks On');
+   equal(radios.map(r=>r.tabIndex),[-1,0,-1],'On becomes tab stop');
+   equal(selected(),['0','1'],'row selection survives changing another tone');
+   const count=t.sent('set_tones').length;radios[1].click();equal(t.sent('set_tones').length,count,'current choice unchanged');
+   radios[2].click();equal(t.sent('set_tones').at(-1).tones.map(v=>[v.index,v.idle_mode]),[[2,'custom']],'click Custom');
+   t.notify(state({open:false}));await frame();assert(radios.every(r=>r.disabled),'closed editor disables all choices');
+   t.notify(state());await frame();
  });
  await check('Shapes: the library, who uses each, Remove (a used one too), Rename, a typed length per point and Import',async()=>{
    t.show('Shapes');await frame();
@@ -318,6 +392,22 @@ try {
    assert(t.$('.header').textContent.includes('started (plays once)'),'a started output says it plays once');
    assert(!/repeat|Playback/.test(t.$('.header').textContent+t.page().querySelector('.addr-summary')?.textContent),'no looping words');
    assert(!t.button('Trigger once').disabled,'Trigger once held once started');
+   t.$$('.header .segmented button')[0].click();await frame();
+ });
+ await check('a temporary tone scan holds card-wide commands while the other armed output can still trigger',async()=>{
+   const awgs=[output(0,program,{armed:false}),output(1,program.slice(0,2))];
+   t.notify(state({scan_awg:0,write_enabled:false,awgs}));await frame();
+   assert(t.$('.header').textContent.includes('temporary tone scan'),'scanned output status');
+   assert(t.button('Trigger once').disabled,'scanned output trigger');
+   t.$$('.header .segmented button')[1].click();await frame();
+   assert(!t.$('.header').textContent.includes('temporary tone scan'),'wrong output has scan status');
+   for(const words of ['Write to card','Trigger both']){
+     assert(t.button(words).disabled&&t.button(words).title.includes('tone scan on AWG0'),`${words} during scan`);
+   }
+   assert(!t.button('Trigger once').disabled,'other armed output held');t.button('Trigger once').click();
+   equal(t.sent('trigger_once').at(-1).awg,1,'other output triggered');
+   t.notify(state({scan_awg:null,write_enabled:true,awgs}));await frame();
+   assert(!t.button('Write to card').disabled&&!t.button('Trigger both').disabled,'scan ended');
    t.$$('.header .segmented button')[0].click();await frame();
  });
  await check('nothing moves: editing a cell, longer values, the summary numbers, issues, a dirty Write, the card\'s temperature',async()=>{

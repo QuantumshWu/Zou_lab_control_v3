@@ -33,6 +33,7 @@ from typing import Any, Iterable, Mapping
 TICK_NS = 4
 #: The sum of one output's amplitudes at any time may not exceed this (vendor manual).
 AMPLITUDE_LIMIT = 32767
+DEFAULT_IDLE_ON = 30
 #: Segments one tone's sequence holds (vendor manual: "最大可设置 4096 段").
 SEGMENT_LIMIT = 4096
 #: Ticks one segment lasts at most.  The firmware keeps a segment's length in a 10-bit field and the played count
@@ -89,6 +90,13 @@ def fraction(value: object, what: str) -> float:
     return float(value)
 
 
+def amplitude_code(value: object, what: str) -> int:
+    code = integer(value, what)
+    if not 0 <= code <= AMPLITUDE_LIMIT:
+        raise ValueError(f"{what} must be 0..{AMPLITUDE_LIMIT}, not {code}")
+    return code
+
+
 @dataclass(frozen=True)
 class Tone:
     """One tone of an output: the vendor's 子波, its index the channel (通道号)."""
@@ -103,6 +111,17 @@ class Tone:
     phase: int = 0
     #: What the operator calls it (an atom, a site): v3's own, never sent to the card.
     label: str = ""
+    #: An empty mode on construction is a legacy numeric idle. Keep that representation readable.
+    idle_mode: str = ""
+    idle_custom: int | None = None
+
+    def __post_init__(self) -> None:
+        mode = self.idle_mode or ("custom" if self.idle else "off")
+        if mode not in ("off", "on", "custom"):
+            raise ValueError(f"idle_mode must be off, on or custom, not {mode!r}")
+        custom = (self.idle if mode == "custom" else 0) if self.idle_custom is None else self.idle_custom
+        object.__setattr__(self, "idle_mode", mode)
+        object.__setattr__(self, "idle_custom", integer(custom, "idle_custom"))
 
 
 @dataclass(frozen=True)
@@ -175,6 +194,15 @@ class AwgConfig:
     #: The vendor CSV the table came from (its file name), for the operator; empty when built here.
     source: str = ""
     layout: CsvLayout = DEFAULT_LAYOUT
+    idle_on: int = DEFAULT_IDLE_ON
+
+    def __post_init__(self) -> None:
+        amplitude_code(self.idle_on, "idle_on")
+        tones = []
+        for tone in self.tones:
+            idle = {"off": 0, "on": self.idle_on, "custom": tone.idle_custom}[tone.idle_mode]
+            tones.append(tone if tone.idle == idle else replace(tone, idle=idle))
+        object.__setattr__(self, "tones", tuple(tones))
 
     def tone(self, index: int) -> Tone | None:
         return next((tone for tone in self.tones if tone.index == index), None)
@@ -335,6 +363,11 @@ def shape_from_samples(name: object, amplitude: Iterable[object], sample_ns: obj
 # --------------------------------------------------------------- persistence
 def _tone_json(tone: Tone) -> dict[str, Any]:
     item: dict[str, Any] = {"index": tone.index, "frequency_hz": tone.frequency_hz, "idle": tone.idle, "phase": tone.phase}
+    # A legacy numeric idle already represents Off (0) or Custom (>0). Keep its saved digest.
+    if tone.idle_mode != ("custom" if tone.idle else "off"):
+        item["idle_mode"] = tone.idle_mode
+    if tone.idle_mode != "custom" and tone.idle_custom:
+        item["idle_custom"] = tone.idle_custom
     if tone.label:
         item["label"] = tone.label
     return item
@@ -363,6 +396,8 @@ def config_json(config: CardConfig) -> dict[str, Any]:
                                 "tones": [_tone_json(tone) for tone in awg.tones], "program": program_json(awg.program)}
         if awg.source:
             item["source"] = awg.source
+        if awg.idle_on != DEFAULT_IDLE_ON:
+            item["idle_on"] = awg.idle_on
         layout = _layout_json(awg.layout)
         if layout:
             item["csv_layout"] = layout
@@ -390,20 +425,21 @@ def config_from_json(document: object) -> CardConfig:
     for number, item in enumerate(items):
         if not isinstance(item, dict) or item.get("awg") != number:
             raise ValueError(f"output {number} is missing or out of order")
-        _known(item, ("awg", "tones", "program", "source", "csv_layout"), f"AWG{number}")
+        _known(item, ("awg", "tones", "program", "source", "csv_layout", "idle_on"), f"AWG{number}")
         tones = []
         for row in item.get("tones", []):
             if not isinstance(row, dict):
                 raise ValueError(f"AWG{number} has a tone that is not an object")
-            _known(row, ("index", "frequency_hz", "idle", "phase", "label"), f"AWG{number} tone")
+            _known(row, ("index", "frequency_hz", "idle", "phase", "label", "idle_mode", "idle_custom"), f"AWG{number} tone")
             tones.append(Tone(integer(row["index"], "index"), integer(row["frequency_hz"], "frequency_hz"),
-                              integer(row["idle"], "idle"), integer(row["phase"], "phase"), str(row.get("label", ""))))
+                              integer(row["idle"], "idle"), integer(row["phase"], "phase"), str(row.get("label", "")),
+                              row.get("idle_mode", ""), amplitude_code(row["idle_custom"], "idle_custom") if "idle_custom" in row else None))
         layout_items = item.get("csv_layout", {})
         if not isinstance(layout_items, dict):
             raise ValueError("csv_layout must be an object")
         _known(layout_items, ("bom", "newline", "final_newline", "header", "pad_to"), "csv_layout")
         awgs.append(AwgConfig(number, tuple(tones), program_from_json(item.get("program", [])), str(item.get("source", "")),
-                              replace(DEFAULT_LAYOUT, **layout_items)))
+                              replace(DEFAULT_LAYOUT, **layout_items), amplitude_code(item.get("idle_on", DEFAULT_IDLE_ON), "idle_on")))
     return CardConfig((awgs[0], awgs[1]), tuple(shapes))
 
 

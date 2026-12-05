@@ -39,6 +39,87 @@ class Camera:
 class PylonLifecycle(unittest.TestCase):
     def adapter(self, camera): return PylonCameraAdapter(PylonCameraConfig('123'), camera=camera)
 
+    def test_monitor_reads_actual_free_run_mode_before_grabbing_and_reuses_it_after_arm(self):
+        camera = Camera()
+        adapter = self.adapter(camera)
+        camera.MaxNumBuffer = Node()
+        camera.MaxNumBuffer.GetMax = lambda: 28
+        camera.GetDeviceInfo = lambda: types.SimpleNamespace(GetDeviceClass=lambda: 'BaslerUsb')
+        camera.StartGrabbing = lambda strategy: setattr(camera, 'grabbing', True)
+        adapter._require_open = lambda: None
+        adapter._receive = lambda: None
+        point = object()
+        def read(*, free_running):
+            self.assertTrue(free_running)
+            self.assertEqual(camera.TriggerMode.GetValue(), 'Off')
+            self.assertFalse(camera.IsGrabbing())
+            return point
+        adapter._read_working_point = read
+        with patch.dict(sys.modules, {'pypylon': types.SimpleNamespace(pylon=types.SimpleNamespace(GrabStrategy_OneByOne=1))}):
+            adapter.arm(None, source_group_sizes=None, buffer_frame_count=28, timeout=1)
+            adapter._worker.join(1)
+            self.assertTrue(camera.IsGrabbing())
+            self.assertIs(adapter.working_point(), point)
+
+    def test_receiver_admits_queued_sdk_readback_before_polling_again(self):
+        adapter = self.adapter(Camera())
+        first_poll, queued, release = threading.Event(), threading.Event(), threading.Event()
+        order = []
+        lock = threading.RLock()
+        class ObservedLock:
+            def __enter__(self):
+                if threading.current_thread() is client:
+                    queued.set()
+                lock.acquire()
+            def __exit__(self, *_):
+                lock.release()
+        adapter._command_lock = ObservedLock()
+        adapter._require_open = lambda: None
+        adapter._record_readback = lambda: order.append('readback')
+        adapter._records.arm(None, buffer_record_count=28)
+        def poll(timeout_ms):
+            order.append('poll')
+            if first_poll.is_set():
+                adapter._worker_stop.set()
+            else:
+                first_poll.set()
+                release.wait(2)
+        adapter._receive_one = poll
+        worker = threading.Thread(target=adapter._receive)
+        client = threading.Thread(target=adapter.working_point)
+        worker.start()
+        try:
+            self.assertTrue(first_poll.wait(1))
+            client.start()
+            self.assertTrue(queued.wait(1))
+        finally:
+            release.set()
+            worker.join(2)
+            if client.ident is not None:
+                client.join(2)
+        self.assertEqual(order, ['poll', 'readback', 'poll'])
+
+    def test_external_arms_still_start_immediately_with_ordered_strategy(self):
+        for frames, groups in [(2, (2,)), (None, (2,))]:
+            with self.subTest(frames=frames):
+                camera = Camera()
+                adapter = self.adapter(camera)
+                camera.MaxNumBuffer = Node()
+                camera.MaxNumBuffer.GetMax = lambda: 28
+                camera.GetDeviceInfo = lambda: types.SimpleNamespace(GetDeviceClass=lambda: 'BaslerUsb')
+                camera.StartGrabbing = lambda strategy: camera.calls.append(('continuous', strategy))
+                camera.StartGrabbingMax = lambda count, strategy: camera.calls.append(('finite', count, strategy))
+                adapter._receive = lambda: None
+                adapter._require_open = lambda: None
+                adapter._read_working_point = lambda **kw: self.fail('unexpected free-run readback')
+                sdk = types.SimpleNamespace(GrabStrategy_OneByOne='ordered')
+                with patch.dict(sys.modules, {'pypylon': types.SimpleNamespace(pylon=sdk)}):
+                    adapter.arm(frames, source_group_sizes=groups, buffer_frame_count=28, timeout=1)
+                    adapter._worker.join(1)
+                self.assertEqual(camera.TriggerMode.GetValue(), 'On')
+                self.assertEqual(camera.TriggerSource.GetValue(), adapter.config.trigger_source)
+                self.assertEqual(camera.calls, [('continuous', 'ordered') if frames is None else ('finite', 2, 'ordered')])
+
     def test_close_destroys_handle_even_while_wrapper_is_retained_and_is_idempotent(self):
         camera = Camera(); camera.grabbing = True; adapter = self.adapter(camera)
         adapter.close(); adapter.close()

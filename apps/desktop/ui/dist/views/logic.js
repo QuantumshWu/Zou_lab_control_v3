@@ -1,7 +1,8 @@
 // The Task Console's Logic rows and Edit pages (v2 LogicRowView,
 // LogicEditorView).  Both draw one node's projection and send its intents;
 // admission, follow intent, restarts and claims are the workbench's.
-import { Field, Legend, Readout, StatusLine, assign, command, element, fieldKind, form, heldNote, row as formRow, sectionTitle, setChecked, setState, setTitle, shareLabelColumn, showHeld, switchButton, } from "../fluent/index.js";
+import { Field, Legend, Readout, StatusLine, assign, command, element, fieldKind, form, heldNote, row as formRow, sectionTitle, setChecked, setState, setTitle, shareLabelColumn, shifted, showHeld, switchButton, } from "../fluent/index.js";
+import { Menu } from "../fluent/menu.js";
 import { KEPT_LOCK, NodeEditors, editorModels, editorProblem, nodeModel } from "./node_editors/index.js";
 /** The held note's lines: the Task gate, then each reason several rows share. */
 const NEWLINE = "\n";
@@ -202,6 +203,8 @@ export class LogicEditorView {
     footer = element("div", "logic-editor-actions");
     form = form();
     fields = new Map();
+    unitChoices = {};
+    shownUnits = new Map();
     plot;
     start;
     stop;
@@ -210,6 +213,19 @@ export class LogicEditorView {
     row = null;
     projection = null;
     groupTitles = new Map();
+    roiChoices = [];
+    copyArea = command("Use image area…", () => {
+        const copy = (area) => this.intents.editDraft(this.id, { values: area.values }, "analysis ROI");
+        if (this.roiChoices.length === 1)
+            copy(this.roiChoices[0]);
+        else
+            new Menu(this.roiChoices.map(area => ({ label: area.panel, action: () => copy(area) }))).openBelow(this.copyArea.root);
+    });
+    clearArea = command("Full frame", () => this.intents.editDraft(this.id, {
+        values: { roi_x: null, roi_y: null, roi_width: null, roi_height: null },
+    }, "analysis ROI"));
+    roiActions = element("div", "form-actions");
+    roiRow = formRow("Image area", this.roiActions);
     /** The node's own editors. */
     editors;
     /** Why the node's editor model could not be had for this draft (`editor_facts_error`). */
@@ -219,6 +235,7 @@ export class LogicEditorView {
     constructor(id, intents) {
         this.id = id;
         this.intents = intents;
+        this.roiActions.append(this.copyArea.root, this.clearArea.root);
         const header = element("div", "logic-editor-header");
         const titleRow = element("div", "logic-editor-title");
         this.title.root.classList.add("heading");
@@ -246,7 +263,7 @@ export class LogicEditorView {
         // The page's one label column (v2 LogicEditorView._label_width), shared by
         // its form and its node editor; measured again when the page is laid out
         // anew (shown, resized) -- in that frame, before it is painted.
-        new ResizeObserver(() => { if (this.editors.length)
+        new ResizeObserver(() => { if (this.editors.length || this.row?.editor_facts?.analysis_roi)
             this.fitLabels(); }).observe(this.body);
     }
     /** The label column, measured in the frame this update is drawn in (the browser lays the
@@ -313,6 +330,9 @@ export class LogicEditorView {
         // and files their models say they manage: the draft's model, else the node's
         // last one of this same draft, locked (nodeModel).
         const model = nodeModel(row);
+        // These ladders are properties of the node's units; keep them while a draft edit is awaiting its facts.
+        if (model.facts?.unit_choices)
+            this.unitChoices = model.facts.unit_choices;
         const order = this.editors.reconcile(editorModels(model.facts));
         // The editors stand after the form and its error, in their models' order.
         const placed = [...this.body.children].slice(2);
@@ -324,7 +344,7 @@ export class LogicEditorView {
         for (const control of row.controls) {
             if (managed.has(control.name) || control.hidden)
                 continue;
-            specs.push({ key: `value:${control.name}`, group: control.group, spec: { ...control, held: locked },
+            specs.push({ key: `value:${control.name}`, group: control.group, spec: this.numericUnits({ ...control, held: locked }),
                 commit: value => this.intents.editDraft(row.node_id, { values: { [control.name]: value } }, control.label) });
             for (const device of underField.get(control.name) ?? [])
                 specs.push({ ...device, group: control.group });
@@ -354,6 +374,8 @@ export class LogicEditorView {
                 field.root.remove();
                 this.fields.delete(key);
             }
+        if (!model.facts?.analysis_roi || model.kept)
+            this.roiRow.remove();
         let cursor = this.form.firstElementChild;
         const place = (node) => { if (node !== cursor)
             this.form.insertBefore(node, cursor);
@@ -380,6 +402,14 @@ export class LogicEditorView {
                 place(title);
             }
             group = item.group ?? group;
+            if (item.key === "value:roi_x" && model.facts?.analysis_roi && !model.kept) {
+                this.roiChoices = this.intents.cameraAreas?.(row.device_keys.camera ?? "", model.facts.analysis_roi) ?? [];
+                this.copyArea.disabled = Boolean(locked) || this.roiChoices.length === 0;
+                this.copyArea.title = this.roiChoices.length ? "Use the selected rectangle on a sensor image from this camera"
+                    : "Draw an Area on an image panel showing this camera's frames, then use it here";
+                this.clearArea.disabled = Boolean(locked) || ["roi_x", "roi_y", "roi_width", "roi_height"].every(name => row.values[name] == null);
+                place(this.roiRow);
+            }
             let field = this.fields.get(item.key);
             if (field && field.kind !== fieldKind(item.spec)) {
                 // A row rebuilt as another kind (a text that became a choice of its pulse's names) may be where the next row goes.
@@ -391,7 +421,10 @@ export class LogicEditorView {
             }
             if (!field) {
                 const commit = item.commit;
-                field = new Field(`${row.node_id}-edit`, item.spec, { commit: value => commit(value), browse: ask => this.intents.choose(ask),
+                field = new Field(`${row.node_id}-edit`, item.spec, { commit: (value, spec) => {
+                        const decade = spec.units?.find(choice => choice.value === spec.unit)?.decade;
+                        return commit(typeof value === "number" && typeof decade === "number" ? shifted(value, decade) : value);
+                    }, unit: (symbol, spec) => this.pickUnit(item.key, symbol, spec), browse: ask => this.intents.choose(ask),
                     refresh: () => this.intents.check(row.node_id) });
                 this.fields.set(item.key, field);
             }
@@ -420,6 +453,10 @@ export class LogicEditorView {
             if (this.editors.update(row, locked || (model.kept ? KEPT_LOCK : ""), model.kept))
                 this.shareLabels();
         }
+        else if (model.facts?.analysis_roi) {
+            if (!this.body.style.getPropertyValue("--label-width"))
+                this.shareLabels();
+        }
         else
             this.body.style.removeProperty("--label-width");
         const free = !takeover.active;
@@ -435,6 +472,31 @@ export class LogicEditorView {
     }
     complete(request, failed = false) { for (const field of [...this.fields.values(), ...this.artifactFields.values()])
         field.complete(request, failed); }
+    /** The node authors a number in one unit; its preferred display unit and registry choices opt it into the picker. */
+    numericUnits(control) {
+        if (!control.unit || !control.display_unit || (control.kind !== "integer" && control.kind !== "number"))
+            return control;
+        const units = this.unitChoices[control.unit];
+        const choice = units?.find(item => item.value === (this.shownUnits.get(control.name) ?? control.display_unit));
+        if (!choice || typeof choice.decade !== "number")
+            return control;
+        const decade = choice.decade;
+        const shown = (value) => typeof value === "number" ? shifted(value, -decade) : value;
+        return { ...control, kind: "number", unit: choice.value, units, value: typeof control.value === "number" ? shifted(control.value, -decade) : control.value,
+            minimum: shown(control.minimum), maximum: shown(control.maximum), step: shown(control.step ?? (control.kind === "integer" ? 1 : null)),
+            integer_unit: control.kind === "integer" ? { symbol: control.unit, decade } : undefined };
+    }
+    pickUnit(key, symbol, spec) {
+        const control = this.row?.controls.find(item => item.name === spec.name), field = this.fields.get(key);
+        const previous = spec.units?.find(item => item.value === spec.unit)?.decade;
+        const next = spec.units?.find(item => item.value === symbol)?.decade;
+        if (!control || !field || typeof previous !== "number" || typeof next !== "number")
+            return;
+        const displayed = field.value;
+        this.shownUnits.set(spec.name, symbol);
+        field.update(this.numericUnits({ ...control, held: spec.held, unavailable_reason: spec.unavailable_reason }));
+        field.respell(typeof displayed === "number" ? shifted(displayed, previous - next) : displayed);
+    }
     /** The files a node reads (v2 artifact_form): each declared input under its
      * own label, a path with Browse... (the window's file dialog) -- or, for one
      * that claims frames and no editor draws, what it claims -- then Refresh

@@ -8,6 +8,7 @@ import { queueStatus, saveImage } from "../shell.js";
 import { DiagnosticsPopup } from "./diagnostics.js";
 import { forgetModels } from "./node_editors/index.js";
 import { LogicEditorView, LogicRowView, NodeStarts, PublisherEditorView, projectRow } from "./logic.js";
+import { cameraAreas } from "./camera_area.js";
 import { PanelEditView } from "./panel_edit.js";
 const ADD_WORDS = { plot: "Add panel", logic: "Add node" };
 /** A node type in the chooser: its layer, then its name (v2 "Processor: occupancy"). */
@@ -337,6 +338,7 @@ export class TaskConsoleView {
     // ---------------------------------------------------------------- rows
     starts;
     intents = {
+        cameraAreas: (camera, geometry) => cameraAreas(this.ctx.latest.panels ?? [], this.nodeRows(), camera, geometry),
         // A Start that waits for this window's edits says so at once; a Stop or a Remove cancels it.
         start: id => { if (this.starts.start(id))
             this.drawStart(id); },

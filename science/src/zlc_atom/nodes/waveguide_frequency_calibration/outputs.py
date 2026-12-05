@@ -1,0 +1,93 @@
+"""The discovery image, frequency-response Figures, and their measured site map."""
+import numpy as np
+
+from zlc_atom.data import snapshot_from_array
+from zlc_atom.nodes.camera.measurement import _pixel_axes
+from zlc_data import AxisId, AxisSpec, SCAN_POINT, SITE
+from zlc_plugin import DatasetOutputDeclaration, LiveDatasetOutput
+from zlc_plugin.figures import AxisRef, CurvePlot, ImageFrame, ImagePlot, ImagePointOverlay, PlotLabels
+
+NODE_NAME = "waveguide_frequency_calibration"
+MAP_CONTRACT = "zlc.waveguide-frequency-map"
+DISCOVERY_MAP = DatasetOutputDeclaration("response_image", "waveguide.modulation-image")
+COARSE_CURVES = DatasetOutputDeclaration("coarse_curves", "waveguide.frequency-response")
+FREQUENCY_AXIS = "waveguide.frequency"
+SITE_AXIS = "waveguide.site"
+
+
+def _curve(context, frequencies, values, unit, signal, cell_axes=(), validity=None):
+    axis = AxisSpec(AxisId(FREQUENCY_AXIS), "Frequency", SCAN_POINT, len(frequencies), tuple(frequencies), unit="Hz")
+    return snapshot_from_array(values, producer=NODE_NAME, signal=signal, validity=validity,
+                               point_axes=(axis,), cell_axes=cell_axes, value_unit=unit,
+                               generation=context.generation, revision=1)
+
+
+def coarse_outputs(context, point, response, frequencies, signals):
+    axes = _pixel_axes(point, response.shape, producer=NODE_NAME)
+    image = snapshot_from_array(response[None], producer=NODE_NAME, signal=DISCOVERY_MAP.name, cell_axes=axes,
+                                generation=context.generation, revision=1, value_unit=point.count_unit)
+    outputs = {DISCOVERY_MAP.name: LiveDatasetOutput(DISCOVERY_MAP, image)}
+    count = signals.shape[1]
+    if count:
+        sites = AxisSpec(AxisId(SITE_AXIS), "Site", SITE, count, tuple(range(1, count + 1)))
+        curves = _curve(context, frequencies, signals[None], point.count_unit, COARSE_CURVES.name, (sites,))
+        outputs[COARSE_CURVES.name] = LiveDatasetOutput(COARSE_CURVES, curves)
+    context.commit_live(outputs)
+    return outputs
+
+
+def save_results(context, point, previews, results, rows, spatial_review):
+    # Keep the measured frequencies even if a later Figure cannot be rendered.
+    document = {"format": MAP_CONTRACT, "version": 1, "sites": rows}
+    notes = list(spatial_review)
+    if not rows:
+        notes.append("No resolved waveguide positions in the coarse sweep. Inspect the discovery Figure.")
+    if notes:
+        document["review"] = notes
+    path = context.artifacts.write_json(context.run_directory / "waveguide_map.json", document,
+                                        name="artifact_path", role="final", contract_id=MAP_CONTRACT)
+    directory = context.run_directory / "figures"
+    directory.mkdir(parents=True, exist_ok=True)
+
+    def figure(name, data, spec):
+        png, archive = context.save_figure(directory / f"{name}.png", plot_input=data, spec=spec,
+                                           source={"task": context.instance_id, "report": name})
+        context.register_artifact(name + "_figure", archive, role="figure", contract_id="zlc.figure")
+        if png is not None:
+            context.register_artifact(name + "_preview", png, role="preview")
+
+    image = previews[DISCOVERY_MAP.name].snapshot
+    y, x = image.block.schema.cell_domain.axes
+    image_plot = ImagePlot(x=AxisRef.cell_data(str(x.axis_id)), y=AxisRef.cell_data(str(y.axis_id)),
+                           labels=PlotLabels(title="Waveguide response across the coarse sweep (max − min)"))
+    if rows:
+        labels = tuple(str(row["site"]) for row in rows)
+        overlay = ImagePointOverlay(1, [(row["sensor_x_px"], row["sensor_y_px"]) for row in rows],
+                                    point_ids=labels, labels=labels)
+        image = ImageFrame(image, overlay)
+    figure("discovery", image, image_plot)
+    frequency = AxisRef.point(FREQUENCY_AXIS)
+    if rows:
+        figure("coarse", previews[COARSE_CURVES.name].snapshot,
+               CurvePlot(x=frequency, group=AxisRef.cell_data(SITE_AXIS), labels=PlotLabels(title="Coarse frequency sweep")))
+    for row, result in zip(rows, results, strict=True):
+        grid, samples = result["frequencies_hz"], result["samples"]
+        if not grid:
+            continue
+        site = row["site"]
+        peak = row["measured_peak_hz"]
+        title = f"Site {site} · " + ("no resolved response" if peak is None else f"selected setting {peak} Hz")
+        if not row["converged"]:
+            title += " · tolerance unconfirmed"
+        # Each repeat is an observed signal in the Figure. Ragged repeat counts
+        # come from the adaptive acquisition; unused cells must not average in as zeros.
+        values = np.zeros((max(map(len, samples)), len(grid)), dtype=float)
+        valid = np.zeros_like(values, dtype=bool)
+        for column, group in enumerate(samples):
+            values[:len(group), column] = group
+            valid[:len(group), column] = True
+        curve = _curve(context, grid, values, point.count_unit, "fine_response", validity=valid)
+        figure(f"site_{site}_fine", curve,
+               CurvePlot(x=frequency, labels=PlotLabels(title=title)))
+
+    return {"artifact_path": str(path), "sites_detected": len(rows)}

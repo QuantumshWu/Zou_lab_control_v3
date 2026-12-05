@@ -9,6 +9,7 @@
 // once, above its rows; each row is disabled and says nothing under itself, unless it has a
 // reason of its own. When the task ends the note goes and the rows open again.
 import {LogicEditorView, projectRow} from '../dist/views/logic.js';
+import {cameraAreas} from '../dist/views/camera_area.js';
 const assert = (condition, message) => { if (!condition) throw Error(message); };
 const results = [];
 const check = async (name, test) => { await test(); results.push(name); };
@@ -26,7 +27,11 @@ const row = {
   artifact_inputs: {}, artifact_specs: [], auto_preview: false, outputs: [], issues: [], can_start: true, can_stop: false,
   preview_offered: false, edited: false, state: 'idle', status: '', phase: 'idle', run: null, editor_facts: null,
 };
-const intents = new Proxy({}, {get: () => () => 0});
+const edits = [];
+const intents = new Proxy({}, {get: (_, name) => (...args) => {
+  if (name === 'editDraft') edits.push(args[1]);
+  return edits.length;
+}});
 const view = new LogicEditorView('cal', intents);
 document.body.append(view.root);
 const notes = () => [...view.root.querySelectorAll('.field-note')].filter(shown).map(node => node.textContent);
@@ -49,6 +54,44 @@ try {
     assert(JSON.stringify(notes()) === JSON.stringify(['Derived from the lattice']), JSON.stringify(notes()));
     const closed = inputs().filter(node => node.disabled).map(node => node.closest('.field').querySelector('.field-label')?.textContent.replace(/ \*$/, ''));
     assert(JSON.stringify(closed) === JSON.stringify(['Spacing']), `only the derived row stays closed: ${JSON.stringify(closed)}`);
+  });
+  await check('task frequencies keep integer Hz while authored and reread in MHz, kHz or Hz', () => {
+    const freq=(name,value,display_unit)=>({name,label:name,value,display_unit,unit:'Hz',kind:'integer',allow_none:true,minimum:0,maximum:2147483647});
+    const choices=[['MHz',6],['kHz',3],['Hz',0]].map(([value,decade])=>({value,label:value,group:'Hz',decade}));
+    const data={...row,controls:[...row.controls,freq('start_hz',80450000,'MHz'),freq('frequency_tolerance_hz',2500,'kHz')],
+      editor_facts:{editor:'stack',editors:[],unit_choices:{Hz:choices}}};
+    const update=(id)=>view.update(data,projectRow(data),{active:false,owns:false},id);
+    update();
+    const start=document.querySelector('#cal-edit-start_hz'),tol=document.querySelector('#cal-edit-frequency_tolerance_hz');
+    assert(start.value==='80.45'&&tol.value==='2.5','descriptor default units and values');
+    const picker=start.closest('.field').querySelector('.unit-picker');
+    assert(!document.querySelector('#cal-edit-exposure').closest('.field').querySelector('.unit-picker'),'unchanged legacy field');
+    const pick=symbol=>{
+      picker.dispatchEvent(new MouseEvent('mousedown',{bubbles:true,button:0}));
+      const option=[...document.querySelectorAll(':popover-open .tree-row:not(.heading)')].find(el=>el.textContent===symbol);
+      assert(option,'missing '+symbol);option.dispatchEvent(new PointerEvent('pointerup',{bubbles:true,button:0}));
+    };
+    const type=text=>{start.focus();start.value=text;start.dispatchEvent(new Event('input',{bubbles:true}));start.dispatchEvent(new Event('change'));};
+    const before=edits.length;
+    pick('kHz');assert(start.value==='80450'&&edits.length===before,'unit selection mutated frequency');
+    type('80450.123');assert(edits.at(-1).values.start_hz===80450123,'kHz edit did not send canonical integer Hz');
+    pick('MHz');assert(start.value==='80.450123'&&edits.length===before+1,'unit change lost pending digits');
+    data.controls[3].value=80450123;update(edits.length);
+    type('80.4501234');assert(!start.validity.valid&&edits.length===before+1,'sub-Hz edit accepted');
+    type('80.450124');assert(edits.at(-1).values.start_hz===80450124,'MHz edit did not send integer Hz');
+    pick('Hz');assert(start.value==='80450124','Hz respelling');
+  });
+  await check('ROI selection follows sensor axes even on a transposed plot and excludes a different camera', () => {
+    const producer = {...row, outputs: [{signal: 'cam-frame', contract: 'camera.frames'}]};
+    const geometry = {sensor_shape_yx: [50, 80], binning_yx: [2, 1]};
+    const panel = {id: 'image1', kind: 'image', frame: true, source_signal: 'cam-frame',
+      controls: [{section: 'semantic', name: 'fate:cell_data:frame.spatial-x', value: 'y'},
+                 {section: 'semantic', name: 'fate:cell_data:frame.spatial-y', value: 'x'}],
+      target: {selectors: [{kind: 'area', value: {x: [12, 5], y: [30, 20]}}]}};
+    const [area] = cameraAreas([panel], [producer], 'cam0', geometry);
+    assert(JSON.stringify(area.values) === JSON.stringify({roi_x:20, roi_y:5, roi_width:11, roi_height:9}), 'flipped sensor axes and binning');
+    assert(!cameraAreas([panel], [producer], 'cam1', geometry).length, 'area on wrong camera');
+    assert(!cameraAreas([{...panel, kind:'curve'}], [producer], 'cam0', geometry).length, 'curve is not a sensor image');
   });
   document.getElementById('result').textContent = JSON.stringify({passed: true, count: results.length, results});
 } catch (error) {

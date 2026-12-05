@@ -509,6 +509,13 @@ export class Field {
         this.submit(value);
     }
     submit(value) {
+        const whole = this.spec.integer_unit;
+        if (whole && typeof value === "number" && !Number.isSafeInteger(shifted(value, whole.decade)) && this.input instanceof HTMLInputElement) {
+            this.input.classList.add("invalid");
+            this.input.setCustomValidity(`Enter a whole number of ${whole.symbol}.`);
+            this.input.reportValidity();
+            return;
+        }
         if (Object.is(value, this.spec.value) && !this.pending) {
             this.dirty = false;
             this.showValue();
