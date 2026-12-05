@@ -748,10 +748,8 @@ fn most_values(fold: &FoldPlan, cells: &[u32], (sums, at): (&[Vec<f64>], usize),
     }
     // The largest |z|², its root once (as `kinds`).
     let mut most = [[0.0f64; 2]; KINDS];
-    for &p in cells {
-        most[0][0] = most[0][0].max(aside[p as usize].norm_sqr());
-    }
-    most[1][0] = aside_jump.iter().map(|v| v.norm_sqr()).fold(0.0, larger);
+    most[0][0] = widest(cells.len(), |i| aside[cells[i] as usize].norm_sqr(), f64::max);
+    most[1][0] = widest(aside_jump.len(), |i| aside_jump[i].norm_sqr(), larger);
     for k in most.iter_mut().take(2) {
         k[0] = k[0].sqrt();
     }
@@ -836,18 +834,22 @@ pub(crate) fn kinds(cells: &[u32], node: &Node) -> [[f64; 2]; KINDS] {
     let sn2 = slots * n2;
     let mut sq = [[0.0f64; 2]; KINDS];
     let (values, grads) = node.elements.split_at(sn2);
-    for &p in cells {
-        let p = p as usize;
-        sq[0][0] = sq[0][0].max(values[p].norm_sqr());
-        let g = grads[p].norm_sqr().max(grads[sn2 + p].norm_sqr()).max(grads[2 * sn2 + p].norm_sqr());
-        sq[0][1] = sq[0][1].max(g);
-    }
-    for (v, g) in node.jump.iter().zip(&node.jump_grad) {
-        sq[1][0] = sq[1][0].max(v.norm_sqr());
-        sq[1][1] = sq[1][1].max(g[0].norm_sqr().max(g[1].norm_sqr()).max(g[2].norm_sqr()));
-    }
+    let cell = |i: usize| cells[i] as usize;
+    sq[0][0] = widest(cells.len(), |i| values[cell(i)].norm_sqr(), f64::max);
+    sq[0][1] = widest(
+        cells.len(),
+        |i| {
+            let p = cell(i);
+            grads[p].norm_sqr().max(grads[sn2 + p].norm_sqr()).max(grads[2 * sn2 + p].norm_sqr())
+        },
+        f64::max,
+    );
+    let (jump, jump_grad) = (&node.jump, &node.jump_grad);
+    let jumps = jump.len().min(jump_grad.len());
+    sq[1][0] = widest(jumps, |i| jump[i].norm_sqr(), f64::max);
+    sq[1][1] = widest(jumps, |i| jump_grad[i][0].norm_sqr().max(jump_grad[i][1].norm_sqr()).max(jump_grad[i][2].norm_sqr()), f64::max);
     // The lift: its values (it has no gradient).
-    sq[2][0] = node.lift.iter().map(|x| x.norm_sqr()).fold(0.0, larger);
+    sq[2][0] = widest(node.lift.len(), |i| node.lift[i].norm_sqr(), larger);
     sq.map(|k| k.map(f64::sqrt))
 }
 
