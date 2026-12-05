@@ -106,6 +106,67 @@ impl<'a> Runner<'a> {
         }
         work
     }
+
+    /// `run_chunked` on several levels at once (the pilot's τ and 2τ, the scout's): the k-th chunk of every level run
+    /// as one batch, each chunk then handed to `fold` with its level's index, the levels in their order. Within a batch
+    /// the trajectories are taken from one queue by the pool's threads, the longest first by `cost` (per level per
+    /// number its predicted work; any order of them, a tie by level and number): a level's last runs then end beside
+    /// another's, not each level's tail alone before a barrier. The queue's order and the threads change no result:
+    /// each run lands by its place, the groups are drawn and the work summed per level, per chunk, as `run_chunked`
+    /// does level after level. Work: per level `run_chunked`'s.
+    pub fn run_levels(&self, model: &Model, levels: &[(&[u64], f64, &[f64])], fold: &mut dyn FnMut(usize, Vec<(Trajectory, Outcome)>)) -> Vec<Work> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (stops, reads) = (&self.schedule.stops, &self.schedule.reads);
+        let threads = rayon::current_num_threads().max(1);
+        let chunk = GROUP * threads;
+        // The groups drawn in `run_chunked`'s order (level after level, chunk after chunk): each chunk's draws its own.
+        let mut parts: Vec<Vec<(Vec<Trajectory>, Work)>> = Vec::with_capacity(levels.len());
+        for (numbers, _, _) in levels {
+            parts.push(numbers.chunks(chunk).map(|part| self.trajectories(part)).collect());
+        }
+        let mut works = vec![Work::default(); levels.len()];
+        let batches = parts.iter().map(|p| p.len()).max().unwrap_or(0);
+        for k in 0..batches {
+            // The batch's jobs (level, place in its chunk), the longest predicted first.
+            let mut jobs: Vec<(usize, usize, f64)> = Vec::new();
+            for (l, p) in parts.iter().enumerate() {
+                if let Some((trajectories, _)) = p.get(k) {
+                    let costs = levels[l].2;
+                    jobs.extend((0..trajectories.len()).map(|i| (l, i, costs.get(k * chunk + i).copied().unwrap_or(0.0))));
+                }
+            }
+            jobs.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.0.cmp(&b.0)).then(a.1.cmp(&b.1)));
+            let slots: Vec<Vec<std::sync::OnceLock<Outcome>>> =
+                parts.iter().map(|p| p.get(k).map_or(Vec::new(), |(t, _)| (0..t.len()).map(|_| std::sync::OnceLock::new()).collect())).collect();
+            let next = AtomicUsize::new(0);
+            rayon::scope(|s| {
+                for _ in 0..threads.min(jobs.len()) {
+                    s.spawn(|_| loop {
+                        let j = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(&(l, i, _)) = jobs.get(j) else { break };
+                        let t = &parts[l][k].0[i];
+                        let _ = slots[l][i].set(t.run(model, levels[l].1, stops, reads));
+                    });
+                }
+            });
+            for (l, level) in slots.into_iter().enumerate() {
+                let Some((trajectories, drawn)) = parts[l].get_mut(k).map(std::mem::take) else { continue };
+                let mut w = drawn;
+                let runs: Vec<(Trajectory, Outcome)> = trajectories
+                    .into_iter()
+                    .zip(level)
+                    .map(|(t, o)| {
+                        let o = o.into_inner().expect("every job ran");
+                        w += o.work;
+                        (t, o)
+                    })
+                    .collect();
+                works[l] += w;
+                fold(l, runs);
+            }
+        }
+        works
+    }
 }
 
 /// The numbers of whole groups `from..to`.
