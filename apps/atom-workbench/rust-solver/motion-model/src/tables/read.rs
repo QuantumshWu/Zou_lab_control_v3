@@ -111,6 +111,10 @@ pub(crate) struct TableScratch {
     powers: Vec<f64>,
     /// Per table its tail scale.
     scale: Vec<f64>,
+    /// Per leg its Σ_k |φ_k|·n_k at the node (`tail_prep`), taken at its first table.
+    leg_scale: Vec<Option<f64>>,
+    /// Per atom its |x| at the node (`tail_prep`), taken at its first amplitude sum.
+    x_abs: Vec<Option<f64>>,
     /// Per kind (0 generator, 1 jump, 2 lift) and group: [J·(O + 2)] grouped tails.
     grouped: [Vec<f64>; 3],
     /// Per kind and J the largest over its groups of grouped[J] (`tail_of`), none where the kind has no group.
@@ -277,6 +281,9 @@ fn tail_prep(fold: &FoldPlan, tables: &Tables, point: &Point, sc: &mut TableScra
     sc.powers.clear();
     sc.powers.resize(nz * row, 0.0);
     let mut work = 0usize;
+    // An atom's |x_a| is the same in every amplitude sum on its family: taken once per atom, at its first sum.
+    sc.x_abs.clear();
+    sc.x_abs.resize(sc.x.len(), None);
     for (z, sum) in fold.amplitudes.iter().enumerate() {
         if lift_only && !sc.lift_amplitudes[z] {
             continue;
@@ -284,7 +291,7 @@ fn tail_prep(fold: &FoldPlan, tables: &Tables, point: &Point, sc: &mut TableScra
         let f = sum.family as usize;
         let fam = &fold.families[f];
         for (i, &a) in fam.atoms.iter().enumerate() {
-            let x = sc.x[a as usize].0.abs() * sum.column_norms.get(i).copied().unwrap_or(0.0);
+            let x = *sc.x_abs[a as usize].get_or_insert_with(|| sc.x[a as usize].0.abs()) * sum.column_norms.get(i).copied().unwrap_or(0.0);
             let shift = shift_at(fold, point, f, i).abs();
             let ra = shift * sc.norms[z];
             if !(ra < 1.0) {
@@ -308,6 +315,9 @@ fn tail_prep(fold: &FoldPlan, tables: &Tables, point: &Point, sc: &mut TableScra
         g.resize(counts[k] * row, 0.0);
     }
     sc.scale.clear();
+    // A leg's Σ_k |φ_k|·n_k depends on the leg alone: taken once per leg, at its first table (many tables share a leg).
+    sc.leg_scale.clear();
+    sc.leg_scale.resize(fold.legs.len(), None);
     for t in &fold.tables {
         if lift_only && t.target != TableTarget::Lift {
             sc.scale.push(f64::NAN);
@@ -315,11 +325,11 @@ fn tail_prep(fold: &FoldPlan, tables: &Tables, point: &Point, sc: &mut TableScra
         }
         let z = t.amplitude as usize;
         let legs = match t.leg {
-            Some(w) => {
+            Some(w) => *sc.leg_scale[w as usize].get_or_insert_with(|| {
                 let leg = &fold.legs[w as usize];
                 let f = leg.family as usize;
                 (0..fold.families[f].rank as usize).map(|k| sc.phi[f][k].0.abs() * leg.row_norms.get(k).copied().unwrap_or(0.0)).sum()
-            }
+            }),
             None => 1.0,
         };
         let scale = sc.norms[z] * legs;
