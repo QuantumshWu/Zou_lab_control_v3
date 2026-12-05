@@ -1052,7 +1052,11 @@ pub(crate) struct Kernel {
     colnorm: Vec<f64>,
     /// ‖w_a‖, row a of W = V⁻¹ in its block: |z_a| = |(W x)_a| ≤ ‖w_a‖·‖x‖ at every s.
     wnorm: Vec<f64>,
-    gmax: Vec<f64>,
+    /// Per pair its form F_ab = max over the axes of Σ_k |(V†∂_iG_kV)_ba|; `form_t`, `form_s` a block's ∂G·V and
+    /// its sums over the slots.
+    form: Vec<f64>,
+    form_t: Vec<C64>,
+    form_s: Vec<f64>,
     rates: Vec<f64>,
     cands: Vec<f64>,
     sorted: Vec<f64>,
@@ -1304,28 +1308,45 @@ impl Kernel {
         let blocks = inp.blocks;
         let block_of = &self.block_of;
         let metric = |v: &[C64], a: usize, b: usize| -> f64 { blocks[block_of[a]].iter().fold(C64::ZERO, |s, &r| s.mul_add(v[r * n + a].conj(), v[r * n + b])).norm_sqr().sqrt() };
-        self.colnorm.clear();
-        for a in 0..n {
-            self.colnorm.push(blocks[block_of[a]].iter().map(|&r| ab(self.v[r * n + a])).sum::<f64>());
-        }
         self.wnorm.clear();
         for a in 0..n {
             self.wnorm.push(blocks[block_of[a]].iter().map(|&p| self.w[a * n + p].norm_sqr()).sum::<f64>().sqrt());
         }
-        self.gmax.clear();
-        self.gmax.resize(blocks.len(), 0.0);
-        for gr in &inp.grads {
-            for gi in gr {
-                for &(p, q) in &self.pairs {
-                    let b = block_of[p];
-                    self.gmax[b] = self.gmax[b].max(ab(gi[p * n + q]));
+        // F_ab = max_i Σ_k |(V†∂_iG_kV)_ba| block by block (the pairs: per block, a then b over the block), T = ∂G·V
+        // then V†T, 2·m_b³ per slot and axis
+        self.form.clear();
+        self.form.resize(self.pairs.len(), 0.0);
+        let mut at = 0;
+        for block in blocks {
+            let mb = block.len();
+            self.form_t.clear();
+            self.form_t.resize(mb * mb, C64::ZERO);
+            for ax in 0..3 {
+                fit(&mut self.form_s, mb * mb);
+                for gr in &inp.grads {
+                    let g = &gr[ax];
+                    for (pi, &p) in block.iter().enumerate() {
+                        for (ai, &a) in block.iter().enumerate() {
+                            self.form_t[pi * mb + ai] = block.iter().fold(C64::ZERO, |t, &q| t.mul_add(g[p * n + q], self.v[q * n + a]));
+                        }
+                    }
+                    for (ai, _) in block.iter().enumerate() {
+                        for (bi, &b) in block.iter().enumerate() {
+                            let mba = block.iter().enumerate().fold(C64::ZERO, |t, (pi, &p)| t.mul_add(self.v[p * n + b].conj(), self.form_t[pi * mb + ai]));
+                            self.form_s[ai * mb + bi] += ab(mba);
+                        }
+                    }
+                }
+                for (f, s) in self.form[at..at + mb * mb].iter_mut().zip(&self.form_s) {
+                    *f = f.max(*s);
                 }
             }
+            at += mb * mb;
         }
         // The pairs off the nodes (LIMIT_F §12.3, LIMIT_S §27.5): a pair's share of the kick per unit time is
-        // Σ_k Re (V†∂_iG_kV)_ba·z_a z̄_b/‖x‖², with |(V†∂GV)_ba| ≤ gmax·colnorm_a·colnorm_b and |z_a| = |(W x)_a| ≤
-        // ‖w_a‖·‖x‖ at every s, whatever the coupling does in the step and whatever state a jump leaves: the bound
-        // β_ab = slots·gmax·colnorm_a·colnorm_b·‖w_a‖‖w_b‖, in the kick's unit over the force scale. The smallest
+        // Σ_k Re (V†∂_iG_kV)_ba·z_a z̄_b/‖x‖², with Σ_k |(V†∂_iG_kV)_ba| ≤ F_ab and |z_a| = |(W x)_a| ≤ ‖w_a‖·‖x‖ at
+        // every s, whatever the coupling does in the step and whatever state a jump leaves: the bound
+        // β_ab = F_ab·‖w_a‖‖w_b‖, in the kick's unit over the force scale. The smallest
         // pairs leave the nodes while their bounds' sum fits the room the step books for the kernel anyway (b times the
         // force scale: the step books max(booked, b)), and are booked by that sum. A pair whose share of ‖x‖² rings
         // above b (metric_ab·‖w_a‖‖w_b‖, the same bound) stays on the nodes: its rate is the norm's, which every pair's
@@ -1333,9 +1354,9 @@ impl Kernel {
         self.force = force_scale(&inp.grads);
         let unit = 1.0 / self.force.max(f64::MIN_POSITIVE);
         self.sig.clear();
-        for &(a, b) in &self.pairs {
+        for (e, &(a, b)) in self.pairs.iter().enumerate() {
             let ring = if a != b { metric(&self.v, a, b) * self.wnorm[a] * self.wnorm[b] } else { 0.0 };
-            let beta = slots as f64 * self.gmax[block_of[a]] * self.colnorm[a] * self.colnorm[b] * self.wnorm[a] * self.wnorm[b] * unit;
+            let beta = self.form[e] * self.wnorm[a] * self.wnorm[b] * unit;
             self.sig.push(if ring > inp.tol { f64::INFINITY } else { beta });
         }
         self.order.clear();

@@ -535,7 +535,9 @@ impl Step {
                 if s_a == 0.0 {
                     kern.walk(&whole_in);
                     q = parts::mark(Part::CoupledKernel, q);
-                    work += (kern.points.max(1) * (whole_in.gk.len() + 4) * n * n) as f64 * COMPLEX;
+                    // the walk's nodes, and the pairs' forms V†∂_iG_kV block by block (2·m_b³ per slot and axis)
+                    let cubes: usize = ctx.blocks.iter().map(|b| b.len().pow(3)).sum();
+                    work += (kern.points.max(1) * (whole_in.gk.len() + 4) * n * n + 6 * whole_in.grads.len() * cubes) as f64 * COMPLEX;
                 } else {
                     let xk: Vec<C64> = x_a.iter().enumerate().map(|(p, c)| *c * C64::cis(kern.centre[p] * s_a)).collect();
                     kern.restart(&whole_in, s_a, &xk);
