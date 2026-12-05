@@ -14,6 +14,7 @@
 mod general;
 mod hermitian;
 mod kappa;
+mod three;
 #[cfg(test)]
 mod reference;
 

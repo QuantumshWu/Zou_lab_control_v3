@@ -119,6 +119,27 @@ pub fn eig_in(a: &Mat, options: EigOptions, scratch: &mut EigScratch, out: &mut 
         out.kappa2 = 1.0;
         return Ok(Work(0.0));
     }
+    // The 8-state model's 3 × 3 block (its F = 1 manifold) in closed form where the form's own check passes (`three`);
+    // otherwise, and every other size, by the general algorithm below.
+    if n == 3 {
+        if let Some(mut work) = super::three::eig3(a, options.centre, out) {
+            out.kappa2 = f64::NAN;
+            if options.kappa {
+                let (kappa, w, _) = super::kappa::kappa2_steps(&out.right, &out.left);
+                work += w;
+                out.kappa2 = kappa;
+            }
+            return Ok(work);
+        }
+        out.values.clear();
+        out.centre = 0.0;
+    }
+    general_in(a, options, scratch, out)
+}
+
+/// The general algorithm (module documentation, steps 1–4) into `out`, shaped n × n by `eig_in`. Precondition: n ≥ 1.
+pub(super) fn general_in(a: &Mat, options: EigOptions, scratch: &mut EigScratch, out: &mut Eig) -> Result<Work, EigError> {
+    let n = a.rows;
     scratch.size(n);
     let EigScratch { h, q, x, y, v, s, .. } = scratch;
     h.copy_from_slice(&a.data);
