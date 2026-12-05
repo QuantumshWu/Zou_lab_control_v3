@@ -29,18 +29,37 @@ fn path() -> Path {
     }
 }
 
+/// Three windows, one an axis, of degree 6.
+fn reads() -> Reads {
+    Reads { windows: (0..3).map(|a| Window { at: 4.0, axis: a, lower: 2.0 + 0.3 * a as f64, upper: 5.0, degree: 6 }).collect() }
+}
+
+/// z moved from the centre `from` to the centre `to` on axis a (`shift`'s binomial).
+fn moved(windows: &Windows, a: usize, z: &[f64], from: f64, to: f64) -> Vec<f64> {
+    let b = (from - to) / windows.axes[a].scale();
+    (0..z.len())
+        .map(|j| {
+            let (mut bp, mut sum) = (1.0, 0.0);
+            for k in (0..=j).rev() {
+                sum += windows.binomial[j][k] * bp * z[k];
+                bp *= b;
+            }
+            sum
+        })
+        .collect()
+}
+
 /// The stretch's ∫κ, ∫κ² and z_k = ∫κ((t − c)/S)^k against a 400-point composite Gauss–Legendre sum of the path's own
 /// flow, on the whole step and on a part of it: within 1e-13 of the integrals' sizes (the round-off's).
 #[test]
 fn a_stretch_is_its_paths_integrals() {
     let path = path();
-    let reads = Reads { windows: (0..3).map(|a| Window { at: 4.0, axis: a, lower: 2.0 + 0.3 * a as f64, upper: 5.0, degree: 6 }).collect() };
-    let windows = Windows::new(&reads);
+    let windows = Windows::new(&reads());
     let rule = gauss_legendre(40);
     for (from, to) in [(2.0, 5.0), (2.7, 4.1)] {
         let mut work = 0.0;
-        let mut s = Stretch::default();
-        windows.stretch(from, to, &path, &mut work, &mut s, &mut Vec::new(), &mut Vec::new(), &mut Vec::new());
+        let mut s = Area::default();
+        windows.stretch(from, to, &path, &mut work, &mut s);
         assert!(work > 0.0);
         let panels = 10;
         let width = (to - from) / panels as f64;
@@ -66,7 +85,7 @@ fn a_stretch_is_its_paths_integrals() {
                     }
                 }
             }
-            let (got, gz) = (&s.axes[a].0, &s.axes[a].1);
+            let (got, gz) = (&s.whole[a].0, &s.whole[a].1);
             for i in 0..2 {
                 assert!((got[i] - sums[i]).abs() <= 1e-13 * sizes[i], "axis {a} sum {i}: {} against {}", got[i], sums[i]);
             }
@@ -77,51 +96,43 @@ fn a_stretch_is_its_paths_integrals() {
     }
 }
 
-/// A window end inside a stretch read on the stretch's own pieces (`integrate` to the end, no flow) is the stretch
-/// from its start to the end integrated afresh, within the round-off (1e-13 of the integrals' sizes), at ends inside a
-/// piece, on a piece's edge and at the stretch's end; the whole stretch read so is the stretch itself.
+/// A window end inside a stretch read on the stretch's own pieces, on its own axis alone (`integrate` to the end, no
+/// flow), its moments moved straight to an origin's centre, is the stretch from its start to the end integrated
+/// afresh and moved there, within the round-off (1e-13 of the integrals' sizes), at ends inside a piece, on a piece's
+/// edge and at the stretch's end; the whole stretch read so is the stretch itself.
 #[test]
 fn an_end_is_its_stretch_to_the_end() {
     let path = path();
-    let reads = Reads { windows: (0..3).map(|a| Window { at: 4.0, axis: a, lower: 2.0 + 0.3 * a as f64, upper: 5.0, degree: 6 }).collect() };
-    let windows = Windows::new(&reads);
+    let windows = Windows::new(&reads());
     let (from, to) = (2.0, 5.0);
-    let (mut pieces, mut powers, mut moments) = (Vec::new(), Vec::new(), Vec::new());
-    let (mut work, mut whole) = (0.0, Stretch::default());
-    windows.stretch(from, to, &path, &mut work, &mut whole, &mut pieces, &mut powers, &mut moments);
+    let (mut work, mut area) = (0.0, Area::default());
+    windows.stretch(from, to, &path, &mut work, &mut area);
+    let Area { pieces, mut buffers, .. } = area.clone();
     assert!(pieces.len() > 2, "several pieces: {}", pieces.len());
     let edge = pieces[1].centre + pieces[1].half;
     for at in [2.37, edge, 3.9, 4.999, to] {
-        let (mut end_work, mut end) = (0.0, Stretch::default());
-        windows.integrate(&pieces, (from, at), whole.centre, false, &mut end, &mut powers, &mut moments, &mut end_work);
-        let (mut fresh_work, mut fresh) = (0.0, Stretch::default());
-        windows.stretch(from, at, &path, &mut fresh_work, &mut fresh, &mut Vec::new(), &mut Vec::new(), &mut Vec::new());
-        assert!(end_work > 0.0 && fresh_work > 0.0);
-        assert_eq!(end.length, fresh.length);
+        let (mut fresh_work, mut fresh) = (0.0, Area::default());
+        windows.stretch(from, at, &path, &mut fresh_work, &mut fresh);
         for a in 0..3 {
-            // the fresh stretch's z about its own centre, moved to the whole's (`shift`'s binomial)
-            let scale = windows.axes[a].scale();
-            let b = (fresh.centre - end.centre) / scale;
-            let (got, gz) = (&end.axes[a].0, &end.axes[a].1);
-            let (want, fz) = (&fresh.axes[a].0, &fresh.axes[a].1);
+            let axis = &windows.axes[a];
+            let cq = axis.centre(axis.origin(from));
+            let (mut end_work, mut sums, mut z) = (0.0, [0.0; 2], vec![0.0; 7]);
+            integrate(&windows.binomial, axis.scale(), &pieces, a, (from, at), false, cq, &mut sums, &mut z, &mut buffers, &mut end_work);
+            assert!(end_work > 0.0 && fresh_work > 0.0);
+            let (want, fz) = (&fresh.whole[a].0, moved(&windows, a, &fresh.whole[a].1, fresh.centre, cq));
             let size = want[0].abs().max(want[1].abs()).max(1.0);
             for i in 0..2 {
-                assert!((got[i] - want[i]).abs() <= 1e-13 * size, "end {at} axis {a} sum {i}: {} against {}", got[i], want[i]);
+                assert!((sums[i] - want[i]).abs() <= 1e-13 * size, "end {at} axis {a} sum {i}: {} against {}", sums[i], want[i]);
             }
             for j in 0..fz.len() {
-                let (mut bp, mut moved) = (1.0, 0.0);
-                for k in (0..=j).rev() {
-                    moved += windows.binomial[j][k] * bp * fz[k];
-                    bp *= b;
-                }
-                assert!((gz[j] - moved).abs() <= 1e-13 * size.max(moved.abs()), "end {at} axis {a} z{j}: {} against {moved}", gz[j]);
+                assert!((z[j] - fz[j]).abs() <= 1e-13 * size.max(fz[j].abs()), "end {at} axis {a} z{j}: {} against {}", z[j], fz[j]);
             }
         }
     }
-    let (mut again, mut w2) = (Stretch::default(), 0.0);
-    windows.integrate(&pieces, (from, to), whole.centre, true, &mut again, &mut powers, &mut moments, &mut w2);
     for a in 0..3 {
-        assert_eq!(again.axes[a].0, whole.axes[a].0);
-        assert_eq!(again.axes[a].1, whole.axes[a].1);
+        let (mut again, mut z, mut w2) = ([0.0; 2], vec![0.0; 7], 0.0);
+        integrate(&windows.binomial, windows.axes[a].scale(), &pieces, a, (from, to), true, area.centre, &mut again, &mut z, &mut buffers, &mut w2);
+        assert_eq!(again, area.whole[a].0);
+        assert_eq!(z, area.whole[a].1);
     }
 }
