@@ -520,6 +520,8 @@ test('the examples: three scenes of the atom moving in its designated tweezer fr
   assert.deepEqual([p.frequency,p.intensityMode,p.powerMW,p.waistUm],[D2(2,3,LAB.probeOffsetMHz),'power',LAB.probeMW,LAB.probeWaistUm]);
   assert.deepEqual([weights(probe,'probe'),weights(probe,'probe-reflection'),weights(probe,'tweezer'),laser(probe,'tweezer').powerMW],[[0,1,0],[.5,0,.5],[0,1,0],LAB.tweezerMW]);
   assert.deepEqual(laser(probe,'repump').frequency,D2(1,2,0));
+  // Its repump across the tweezer (x) and the field's axis (z): along +y, π -- the lab's, as in the 1D PGC scene.
+  assert.deepEqual([vector(probe,'repump'),weights(probe,'repump')],[[0,1,0],[0,1,0]]);
   // 1D PGC in the field: B along +z; the probe σ+ along it and the PGC beam σ− against it, of the probe's power and waist,
   // red of it by the |2,m⟩ → |2,m+2⟩ splitting -- the Raman resonance of the pair for the atom at rest.
   const field=scenes.pgc1d,[f,g]=['probe','pgc'].map(id=>laser(field,id));
