@@ -1358,8 +1358,12 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
             }
             work += lean_lay(fold, tables, piece, laid, need, &point.grad_s, sc, node);
             lean_ranges.push((laid, need));
+            // a kind laid on top is read again; one with no term laid (its own elements untouched: a segment writes its
+            // own kind only, `lean_write`) and the lift keep theirs
+            for kind in (0..2).filter(|&k| need[k] != laid[k]) {
+                most[kind] = kind_most(&sc.cells, node, kind);
+            }
             laid = need;
-            most = kinds(&sc.cells, node);
             work += most_work;
         }
         j = laid[0].max(laid[1]);
