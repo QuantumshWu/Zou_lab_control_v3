@@ -100,17 +100,7 @@ impl Structure {
         for slots in channel_slots.values() {
             for &k1 in slots {
                 for &k2 in slots {
-                    let lab: Vec<i32> = plan.slots.keys[k2].iter().zip(&plan.slots.keys[k1]).map(|(x, y)| x - y).collect();
-                    let id = match plan.slots.find(&lab) {
-                        Some(id) => id,
-                        None => {
-                            plan.slots.keys.push(lab);
-                            let v = plan.slots.values_of[k2] - plan.slots.values_of[k1];
-                            plan.slots.values_of.push(v);
-                            plan.slots.keys.len() - 1
-                        }
-                    };
-                    used.insert(id);
+                    used.insert(plan.slots.slot_of_difference(k1, k2));
                 }
             }
         }
@@ -125,7 +115,7 @@ impl Structure {
                 }
             }
         }
-        let beats: Vec<Beat> = used.iter().map(|&k| Beat { coordinates: plan.slots.keys[k].clone(), value: plan.slots.values_of[k] }).collect();
+        let beats: Vec<Beat> = used.iter().map(|&k| Beat { coordinates: plan.slots.keys[k].clone(), value: plan.slots.values_of[k], wave: plan.slots.waves[k] }).collect();
         // The tiers' beats as indices into the beats (the registry's ids so far).
         let order: Vec<usize> = used.iter().copied().collect();
         for (term, _) in tiers.iter_mut() {
@@ -135,7 +125,7 @@ impl Structure {
         }
         let mut tones: Vec<Beat> = Vec::new();
         for b in beats.iter().skip(1) {
-            for c in [b.clone(), Beat { coordinates: b.coordinates.iter().map(|x| -x).collect(), value: -b.value }] {
+            for c in [b.clone(), Beat { coordinates: b.coordinates.iter().map(|x| -x).collect(), value: -b.value, wave: b.wave.map(|x| -x) }] {
                 if !tones.iter().any(|t| t.coordinates == c.coordinates) {
                     tones.push(c);
                 }

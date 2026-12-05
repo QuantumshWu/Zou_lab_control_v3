@@ -29,7 +29,7 @@ fn flat_two_level(g: f64, delta: f64, gamma: f64) -> (crate::node::flat::Node, s
     let layout = std::sync::Arc::new(NodeLayout {
         uid: Default::default(),
         n: 2,
-        beats: vec![Beat { coordinates: vec![0], value: 0.0 }],
+        beats: vec![Beat { coordinates: vec![0], value: 0.0, wave: [0.0; 3] }],
         classes: vec![ClassLayout { class, components: vec![comp(0, (0, 0)), comp(1, (0, 1))] }],
         jump_len: 2,
         decay_pairs: vec![DecayPair { left: (0, 0), right: (0, 0), slot: Some(0) }, DecayPair { left: (0, 1), right: (0, 1), slot: Some(0) }],

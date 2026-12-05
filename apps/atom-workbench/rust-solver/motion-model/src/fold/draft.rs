@@ -603,7 +603,7 @@ pub(crate) fn draft_of(scene: &Scene, atoms: Arc<Atoms>, frame: &Frame, blocks: 
         s.padded = s.elements.div_ceil(4) * 4;
     }
     let frame_diagonal: Vec<f64> = k.iter().map(|&x| -slots.value_of(&frame.states[x])).collect();
-    let beats: Vec<Beat> = slots.keys.iter().zip(&slots.values_of).map(|(c, &v)| Beat { coordinates: c.clone(), value: v }).collect();
+    let beats: Vec<Beat> = (0..slots.keys.len()).map(|k| Beat { coordinates: slots.keys[k].clone(), value: slots.values_of[k], wave: slots.waves[k] }).collect();
     let mut parts: Vec<[i64; 2]> = blocks.blocks.iter().filter(|b| !b.of_q).map(|b| b.part).collect();
     parts.sort_unstable();
     parts.dedup();

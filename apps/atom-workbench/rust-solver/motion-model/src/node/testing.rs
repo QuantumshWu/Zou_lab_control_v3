@@ -70,7 +70,7 @@ impl Node {
         let layout = Arc::new(NodeLayout {
             uid: Default::default(),
             n,
-            beats: beats.into_iter().map(|value| Beat { coordinates: Vec::new(), value }).collect(),
+            beats: beats.into_iter().map(|value| Beat { coordinates: Vec::new(), value, wave: [0.0; 3] }).collect(),
             classes: layout_classes,
             jump_len: jump.len(),
             decay_pairs,

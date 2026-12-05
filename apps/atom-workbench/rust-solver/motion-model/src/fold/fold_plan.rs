@@ -610,12 +610,13 @@ impl FoldPlan {
         out
     }
 
-    /// The slot of the lab vector `lab`, registered with value `value` where new (spec §4: slots by lab vector).
-    pub(crate) fn slot_of_lab(&mut self, lab: Vec<i32>, value: f64) -> u32 {
+    /// The slot of the lab vector `lab`, registered with value `value` and wave vector `wave` where new (spec §4: slots
+    /// by lab vector; a registered slot keeps its own wave, `Beat::wave`).
+    pub(crate) fn slot_of_lab(&mut self, lab: Vec<i32>, value: f64, wave: Vec3) -> u32 {
         match self.beats.iter().position(|b| b.coordinates == lab) {
             Some(s) => s as u32,
             None => {
-                self.beats.push(Beat { coordinates: lab, value });
+                self.beats.push(Beat { coordinates: lab, value, wave });
                 (self.beats.len() - 1) as u32
             }
         }
@@ -646,8 +647,10 @@ impl FoldPlan {
                     if gone.contains(&lab) {
                         continue;
                     }
-                    let value = self.beats[r as usize].value - self.beats[l as usize].value;
-                    self.slot_of_lab(lab, value);
+                    let (br, bl) = (&self.beats[r as usize], &self.beats[l as usize]);
+                    let value = br.value - bl.value;
+                    let wave = std::array::from_fn(|i| br.wave[i] - bl.wave[i]);
+                    self.slot_of_lab(lab, value, wave);
                 }
             }
         }

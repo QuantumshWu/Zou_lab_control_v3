@@ -412,7 +412,7 @@ mod tests {
     fn purchase_buys_and_reads() {
         let fold = toy();
         let residuals = Residuals { delta_g: vec![[1e-9, 0.0]], gradient: vec![0.0], delta_e: vec![[0.0, 0.0]] };
-        let layout = Arc::new(NodeLayout { n: 1, beats: vec![Beat { coordinates: vec![0], value: 0.0 }], clears: (0..4).collect(), ..Default::default() });
+        let layout = Arc::new(NodeLayout { n: 1, beats: vec![Beat { coordinates: vec![0], value: 0.0, wave: [0.0; 3] }], clears: (0..4).collect(), ..Default::default() });
         let x = C64::new(0.7, 0.2);
         // δ_m = −0.02·κ_z: the Doppler offset of the one member.
         let point = |r: Vec3, k: Vec3| Point {

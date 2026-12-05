@@ -128,7 +128,7 @@ impl Structure {
 fn tones_of(beats: &[Beat]) -> Vec<Beat> {
     let mut tones: Vec<Beat> = Vec::new();
     for b in beats.iter().skip(1) {
-        for c in [b.clone(), Beat { coordinates: b.coordinates.iter().map(|x| -x).collect(), value: -b.value }] {
+        for c in [b.clone(), Beat { coordinates: b.coordinates.iter().map(|x| -x).collect(), value: -b.value, wave: b.wave.map(|x| -x) }] {
             if !tones.iter().any(|t| t.coordinates == c.coordinates) {
                 tones.push(c);
             }

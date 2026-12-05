@@ -7,6 +7,47 @@
 //! independent by the request's construction: two beats are one exactly when their lab vectors are equal.
 
 use motion_atom::{Floquet, Scene};
+use motion_core::Vec3;
+
+/// Per generator its wave vector k_g (µm⁻¹): a beam's `wave_number` along its unit direction, the carrier's zero.
+pub(crate) fn generator_waves(scene: &Scene) -> Vec<Vec3> {
+    let beams = scene.light().field.beams();
+    let mut out: Vec<Vec3> = beams
+        .iter()
+        .map(|b| {
+            let norm = (b.direction[0].powi(2) + b.direction[1].powi(2) + b.direction[2].powi(2)).sqrt();
+            std::array::from_fn(|i| b.wave_number * b.direction[i] / norm)
+        })
+        .collect();
+    out.push([0.0; 3]);
+    out
+}
+
+/// The wave vector Σ_g v_g·k_g (µm⁻¹) of a vector over the frame's coordinates (the generators, then α): α's own is
+/// Σ_h p_h·k_h / d (`Floquet::alpha`). The one implementation of a frame vector's wave: a state's (`Model::state_waves`)
+/// and a slot's (`Slots::waves`). Guarantee: exactly zero for the zero vector. Work: none counted (once per model).
+pub(crate) fn frame_wave(waves: &[Vec3], alpha: Option<&(Vec<i64>, i64)>, v: &[i64]) -> Vec3 {
+    let mut k = [0.0; 3];
+    for (g, &c) in v.iter().enumerate() {
+        if c == 0 {
+            continue;
+        }
+        if g < waves.len() {
+            let w = waves[g];
+            for i in 0..3 {
+                k[i] += c as f64 * w[i];
+            }
+        } else if let Some((p, d)) = alpha {
+            for (h, &ph) in p.iter().enumerate() {
+                let w = waves[h];
+                for i in 0..3 {
+                    k[i] += c as f64 * ph as f64 * w[i] / *d as f64;
+                }
+            }
+        }
+    }
+    k
+}
 
 /// The slots of one model: per slot its lab vector and value, the rest beat first.
 #[derive(Clone, Debug)]
@@ -19,6 +60,11 @@ pub(crate) struct Slots {
     pub keys: Vec<Vec<i32>>,
     /// Per slot its value (rad/µs); slot 0 exactly zero.
     pub values_of: Vec<f64>,
+    /// Per generator its wave vector (`generator_waves`) and the frame's α (`Floquet::alpha`): a vector's wave.
+    generator_waves: Vec<Vec3>,
+    alpha: Option<(Vec<i64>, i64)>,
+    /// Per slot the wave vector (`frame_wave`) of the vector that registered it (`Beat::wave`).
+    pub waves: Vec<Vec3>,
 }
 
 impl Slots {
@@ -61,7 +107,15 @@ impl Slots {
             };
             lab.push(v.into_iter().map(|x| i32::try_from(x).expect("a lab coordinate beyond i32")).collect());
         }
-        Slots { lab, values: frame.values.clone(), keys: vec![vec![0; width]], values_of: vec![0.0] }
+        Slots {
+            lab,
+            values: frame.values.clone(),
+            keys: vec![vec![0; width]],
+            values_of: vec![0.0],
+            generator_waves: generator_waves(scene),
+            alpha: frame.alpha.clone(),
+            waves: vec![[0.0; 3]],
+        }
     }
 
     /// The lab vector of a vector over the frame's coordinates.
@@ -102,6 +156,7 @@ impl Slots {
                 let value = self.value_of(v);
                 self.keys.push(lab);
                 self.values_of.push(value);
+                self.waves.push(frame_wave(&self.generator_waves, self.alpha.as_ref(), v));
                 self.keys.len() - 1
             }
         }
@@ -110,6 +165,23 @@ impl Slots {
     /// The slot of a lab vector, if registered.
     pub(crate) fn find(&self, lab: &[i32]) -> Option<usize> {
         self.keys.iter().position(|k| k == lab)
+    }
+
+    /// The slot of the beat Ω_right − Ω_left (a channel's decay product), registered where new with the difference of
+    /// the two slots' values and waves.
+    pub(crate) fn slot_of_difference(&mut self, left: usize, right: usize) -> usize {
+        let lab: Vec<i32> = self.keys[right].iter().zip(&self.keys[left]).map(|(r, l)| r - l).collect();
+        match self.find(&lab) {
+            Some(s) => s,
+            None => {
+                let value = self.values_of[right] - self.values_of[left];
+                let wave = std::array::from_fn(|i| self.waves[right][i] - self.waves[left][i]);
+                self.keys.push(lab);
+                self.values_of.push(value);
+                self.waves.push(wave);
+                self.keys.len() - 1
+            }
+        }
     }
 
     /// The slot of the beat Ω_k − Ω_k′ (a decay product's, `Node::set_decay`), if registered.

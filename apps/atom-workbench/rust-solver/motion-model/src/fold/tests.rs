@@ -862,3 +862,74 @@ fn fold_table_sample_noise_pgc3d() {
     }
     eprintln!("NOISE samples: max|G| {gmax:.3e}, max ||V|| ||V^-1|| {kmax:.3e}, max ||P_c|| {pmax:.3e}, least gap between clusters {gap:.3e}, max|G|/gap {:.3e}", gmax / gap);
 }
+
+/// A slot's wave vector (`Beat::wave`) is how its elements turn in space, on the tilted 1D request (its Zeeman beats
+/// off the light's axes, its probe 2° off z) with its light as plane waves (their focus's phase, the Gouy turn, is
+/// no slot's): at the trap's centre, where the tweezer's intensity is stationary, the phase gradient of every element of every slot with numbers, less its two
+/// states' frame waves (K_a − K_b, the step's Doppler frame), is the slot's wave vector -- every component, every
+/// sign. The gradient is a central difference at h and h/2; their difference bounds its truncation, the phase's
+/// rounding across the width its rounding.
+#[test]
+fn fold_slot_wave_is_the_turn_in_space() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../motion-solve/refs/requests/PGC1D_TILT_2.json");
+    let mut line: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let trap = line["model"]["motion"]["trapBeamId"].clone();
+    for beam in line["model"]["motion"]["beams"].as_array_mut().unwrap() {
+        if beam["id"] != trap {
+            beam["waistUm"] = serde_json::Value::Null;
+        }
+    }
+    let (scene, atom, tweezer, frame) = setup_request(motion_atom::Request::from_native(&line).unwrap());
+    let atoms = crate::fold::Atoms::of(&scene, &atom, &tweezer, &frame, 1);
+    let blocks = crate::fold::FoldPlan::blocks(&atoms, &frame, &ground());
+    let reach = crate::tables::Reach { kappa_escape: 0.0, boxes: Vec::new() };
+    let (plan, _) = crate::fold::FoldPlan::draft(&scene, atoms, &frame, blocks, &reach);
+    let layout = Arc::new(crate::structure::layout_of_plan(&plan, 8.0, &[], None));
+    let mut buf = crate::fold::FoldScratch::default();
+    let making = crate::node::flat::Making::default();
+    let n = layout.n;
+    let waves = super::slots::generator_waves(&scene);
+    let k_state: Vec<Vec3> = plan.k.iter().map(|&s| super::slots::frame_wave(&waves, frame.alpha.as_ref(), &frame.states[s])).collect();
+    let mut node_at = |r: Vec3| {
+        let mut node = crate::node::flat::Node::template(&layout);
+        crate::fold::point_into(&plan, None, &scene, r, [1.0, -1.0, 0.5], 0.0, making, None, &mut buf, &mut node).unwrap();
+        node
+    };
+    let centre = [0.0; 3];
+    let mid = node_at(centre);
+    let h = 1e-4;
+    // per axis and width: the nodes at ±width
+    let ends: Vec<[(crate::node::flat::Node, crate::node::flat::Node); 2]> = (0..3)
+        .map(|i| {
+            std::array::from_fn(|w| {
+                let width = h / (1 + w) as f64;
+                let (mut p, mut m) = (centre, centre);
+                p[i] += width;
+                m[i] -= width;
+                (node_at(p), node_at(m))
+            })
+        })
+        .collect();
+    let mut seen = 0;
+    let mut off_axis = false;
+    for (k, beat) in layout.beats.iter().enumerate().skip(1) {
+        let g = mid.generator(k);
+        for e in (0..n * n).filter(|&e| g[e].abs() > 0.0) {
+            let (a, b) = (e / n, e % n);
+            for i in 0..3 {
+                let turn = |w: usize| {
+                    let q = ends[i][w].0.generator(k)[e] / ends[i][w].1.generator(k)[e];
+                    q.im.atan2(q.re) * (1 + w) as f64 / (2.0 * h) - (k_state[a][i] - k_state[b][i])
+                };
+                let (wide, narrow) = (turn(0), turn(1));
+                let rounding = 64.0 * UNIT_ROUNDOFF * g.iter().fold(0.0_f64, |m, z| m.max(z.abs())) / g[e].abs() / h;
+                let tol = (wide - narrow).abs() + rounding;
+                assert!((narrow - beat.wave[i]).abs() <= tol, "slot {k} ({:?}) element ({a}, {b}) axis {i}: turn {narrow} against the wave {:?} (tolerance {tol:e})", beat.coordinates, beat.wave);
+            }
+            off_axis |= beat.wave[0] != 0.0;
+            seen += 1;
+        }
+    }
+    assert!(seen > 0, "no beat slot with numbers");
+    assert!(off_axis, "no slot's wave has an x component: the tilt is not exercised");
+}
