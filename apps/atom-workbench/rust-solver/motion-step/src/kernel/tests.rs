@@ -279,6 +279,16 @@ impl Gen {
     }
 }
 
+/// What the step books for a piece [s_from, se] of the store as it stands, as a rate in the kick's unit: the pairs off
+/// the kick, what left the generator times e^{−ln N/2} at the piece's end (N falls, so its largest), at least b, and the
+/// walk's rest, the first piece's or after a jump's (`step.rs`).
+fn booked_on(kern: &mut Kernel, inp: &StepIn, se: f64, first: bool, tol: f64) -> f64 {
+    let rest = if first { kern.walk_err } else { kern.rem_err };
+    let mut x = Vec::new();
+    let ln = kern.x_at(inp, se, &mut x);
+    (kern.booked + kern.off_booked * (-0.5 * ln).exp()).max(tol) + rest
+}
+
 /// A deterministic stream of numbers in [−1/2, 1/2).
 struct Lcg(u64);
 impl Lcg {
@@ -348,7 +358,7 @@ fn any_blocks_and_slots_and_two_jumps_take_the_one_walk() {
     kern.sums_on(&inp, 0.0, s1);
     let (truth, x_s1, law1, _) = g.rk4(&x0, 0.0, s1, steps);
     let err = distance(kern.kick, truth);
-    let booked = kern.booked.max(tol) + kern.walk_err;
+    let booked = booked_on(&mut kern, &inp, s1, true, tol);
     eprintln!("pairs {} on the nodes {} booked {:.2e}", kern.pairs.len(), kern.kept.len(), kern.booked);
     eprintln!("piece 1: kick error {:.2e} of {:.2e}, booked {booked:.2e} of {:.2e}", err, size(truth), kern.force * s1);
     assert!(err <= booked * kern.force * s1, "piece 1: {err:e}");
@@ -363,8 +373,9 @@ fn any_blocks_and_slots_and_two_jumps_take_the_one_walk() {
     kern.sums_on(&inp, s1, s2);
     let (truth, x_s2, law2, _) = g.rk4(&x1, s1, s2, steps);
     let err = distance(kern.kick, truth);
-    eprintln!("piece 2: kick error {:.2e} of {:.2e}, booked {:.2e} of {:.2e}", err, size(truth), kern.booked.max(tol) + kern.rem_err, kern.force * (s2 - s1));
-    assert!(err <= (kern.booked.max(tol) + kern.rem_err) * kern.force * (s2 - s1), "piece 2: {err:e}");
+    let booked = booked_on(&mut kern, &inp, s2, false, tol);
+    eprintln!("piece 2: kick error {:.2e} of {:.2e}, booked {booked:.2e} of {:.2e}", err, size(truth), kern.force * (s2 - s1));
+    assert!(err <= booked * kern.force * (s2 - s1), "piece 2: {err:e}");
     let ln = kern.x_at(&inp, s2, &mut x);
     eprintln!("state at s2 {:.2e}, law {:.2e}, walk's rest {:.2e}", rel(&to_step(&kern, &x, s2), &x_s2), (ln - law2).abs(), kern.rem_err);
     assert!(rel(&to_step(&kern, &x, s2), &x_s2) < tol && (ln - law2).abs() < tol, "state at s2 {:e}, law {ln} against {law2}", rel(&to_step(&kern, &x, s2), &x_s2));
@@ -375,15 +386,17 @@ fn any_blocks_and_slots_and_two_jumps_take_the_one_walk() {
     kern.sums_on(&inp, s2, g.tau);
     let (truth, x_end, law3, _) = g.rk4(&x2, s2, g.tau, steps);
     let err = distance(kern.kick, truth);
-    eprintln!("piece 3: kick error {:.2e} of {:.2e}, booked {:.2e} of {:.2e}", err, size(truth), kern.booked.max(tol) + kern.rem_err, kern.force * (g.tau - s2));
-    assert!(err <= (kern.booked.max(tol) + kern.rem_err) * kern.force * (g.tau - s2), "piece 3: {err:e}");
+    let booked = booked_on(&mut kern, &inp, g.tau, false, tol);
+    eprintln!("piece 3: kick error {:.2e} of {:.2e}, booked {booked:.2e} of {:.2e}", err, size(truth), kern.force * (g.tau - s2));
+    assert!(err <= booked * kern.force * (g.tau - s2), "piece 3: {err:e}");
     let ln = kern.x_at(&inp, g.tau, &mut x);
     eprintln!("state at τ {:.2e}, law {:.2e}", rel(&to_step(&kern, &x, g.tau), &x_end), (ln - law3).abs());
     assert!(rel(&to_step(&kern, &x, g.tau), &x_end) < tol && (ln - law3).abs() < tol && (kern.law - law3).abs() < tol, "state at τ {:e}, law {ln} against {law3}", rel(&to_step(&kern, &x, g.tau), &x_end));
 }
 
 /// Fast-turning pairs on Filon weights over partial pieces: a level 250/τ above two slow ones, coupled to them by a
-/// slot; the walk puts the fast pairs on Filon weights. The whole step, the piece before a jump and, after `restart`
+/// slot weakly enough that the bounds of its turns fit the room b (`walk`, step 4); the walk frees those turns and puts
+/// the fast pairs on Filon weights. The whole step, the piece before a jump and, after `restart`
 /// from a new state, the piece after it -- each by the partial moments on its own interval -- against RK4, within
 /// what the step books for the piece times the kick's unit on it (`force_scale` times its length: a piece's kick may
 /// cancel, the unit does not; ∫‖f‖ ds printed beside it). Measured 12-04 (b = 4.1e-4): every piece's error 2–7·10⁻⁵ absolute, ≤ 1.4e-3
@@ -393,7 +406,7 @@ fn filon_pairs_hold_on_the_pieces_before_and_after_a_jump() {
     let n = 3;
     let blocks = vec![vec![0, 1, 2]];
     let g0 = vec![c(0.0, -0.1), c(0.02, 0.0), c(0.0, 0.0), c(0.02, 0.0), c(0.4, -0.15), c(0.02, 0.0), c(0.0, 0.0), c(0.02, 0.0), c(250.0, -0.2)];
-    let g1 = vec![c(0.0, 0.0), c(0.2, 0.0), c(0.15, 0.0), c(0.2, 0.0), c(0.0, 0.0), c(0.1, 0.0), c(0.15, 0.0), c(0.1, 0.0), c(0.0, 0.0)];
+    let g1 = vec![c(0.0, 0.0), c(0.2, 0.0), c(1e-4, 0.0), c(0.2, 0.0), c(0.0, 0.0), c(1e-4, 0.0), c(1e-4, 0.0), c(1e-4, 0.0), c(0.0, 0.0)];
     let d0 = vec![c(0.3, 0.0), c(0.1, 0.0), c(0.4, 0.0), c(0.1, 0.0), c(-0.2, 0.0), c(0.2, 0.0), c(0.4, 0.0), c(0.2, 0.0), c(0.1, 0.0)];
     let d1 = vec![c(0.0, 0.0), c(0.2, 0.0), c(0.3, 0.0), c(0.2, 0.0), c(0.0, 0.0), c(0.1, 0.0), c(0.3, 0.0), c(0.1, 0.0), c(0.0, 0.0)];
     let zero = vec![C64::ZERO; 9];
@@ -410,7 +423,7 @@ fn filon_pairs_hold_on_the_pieces_before_and_after_a_jump() {
             kern.run(&inp);
             assert!(take_kernel_failure().is_none());
             assert!(!kern.filon.is_empty(), "no Filon pair ({} points)", kern.points);
-            let first = kern.booked.max(tol) + kern.walk_err;
+            let first = booked_on(&mut kern, &inp, g.tau, true, tol);
             kern.sums_on(&inp, 0.0, g.tau);
             let (truth, _, _, size) = g.rk4(&x0, 0.0, g.tau, steps);
             let err = distance(kern.kick, truth);
@@ -426,19 +439,19 @@ fn filon_pairs_hold_on_the_pieces_before_and_after_a_jump() {
             kern.sums_on(&inp, sstar, g.tau);
             let (truth, _, _, size) = g.rk4(&x_new, sstar, g.tau, steps);
             let err = distance(kern.kick, truth);
-            eprintln!("s* {sstar}: after {:.2e} of |kick| {:.2e}, ∫‖f‖ {:.2e}, booked {:.2e}", err, distance(truth, [0.0; 3]), size, kern.booked.max(tol) + kern.rem_err);
-            assert!(err <= (kern.booked.max(tol) + kern.rem_err) * kern.force * (g.tau - sstar), "after {sstar}: {err:e}");
+            let after = booked_on(&mut kern, &inp, g.tau, false, tol);
+            eprintln!("s* {sstar}: after {:.2e} of |kick| {:.2e}, ∫‖f‖ {:.2e}, booked {after:.2e}", err, distance(truth, [0.0; 3]), size);
+            assert!(err <= after * kern.force * (g.tau - sstar), "after {sstar}: {err:e}");
         }
     }
 }
 
-/// Pairs off the nodes by their bound (LIMIT_F §12.3, LIMIT_S §27.5): two blocks of three, the second's gradients
-/// 10⁻⁷ of the first's, so its pairs' bounds fit the room b and leave the nodes (its diagonal ones: the decay makes
-/// the eigenvectors overlap, and the off-diagonal pairs ring in ‖x‖² above b, so they stay on the nodes). A jump puts the state almost wholly
-/// into the second block: the pairs stay off (their bound holds for any state), and each piece's kick is RK4's
+/// The account after a jump (LIMIT_F §12.3, LIMIT_S §27.5): two blocks of three, the second's gradients 10⁻⁷ of the
+/// first's. A jump puts the state almost wholly into the second block: the account is the new state's (`restart`,
+/// `settle`: the entries off the walk, the rings and the drops on what the carry saw), and each piece's kick is RK4's
 /// within max(booked, b) plus the walk's rests, times the kick's unit on it.
 #[test]
-fn pairs_off_the_nodes_hold_their_bound_after_a_jump() {
+fn the_account_is_the_new_states_after_a_jump() {
     let n = 6;
     let blocks = vec![vec![0, 1, 2], vec![3, 4, 5]];
     let mut rnd = Lcg(11);
@@ -465,13 +478,13 @@ fn pairs_off_the_nodes_hold_their_bound_after_a_jump() {
     kern.run(&inp);
     assert!(take_kernel_failure().is_none());
     eprintln!("pairs {} on the nodes {} booked {:.2e}", kern.pairs.len(), kern.kept.len(), kern.booked);
-    assert!(kern.kept.len() + 3 <= kern.pairs.len() && kern.booked > 0.0 && kern.booked <= tol);
+    assert!(kern.booked + kern.off_booked <= tol);
     let steps = 20_000;
     let s1 = 0.4;
     kern.sums_on(&inp, 0.0, s1);
     let (truth, _, _, _) = g.rk4(&x0, 0.0, s1, steps);
     let err = distance(kern.kick, truth);
-    let first = kern.booked.max(tol) + kern.walk_err;
+    let first = booked_on(&mut kern, &inp, s1, true, tol);
     eprintln!("before: kick error {:.2e} of {:.2e}, booked {first:.2e} of {:.2e}", err, distance(truth, [0.0; 3]), kern.force * s1);
     assert!(err <= first * kern.force * s1, "before: {err:e}");
     let x1: Vec<C64> = (0..n).map(|p| if p < 3 { rnd.c(1e-3) } else { rnd.c(1.0) }).collect();
@@ -480,17 +493,18 @@ fn pairs_off_the_nodes_hold_their_bound_after_a_jump() {
     kern.sums_on(&inp, s1, g.tau);
     let (truth, _, _, _) = g.rk4(&x1, s1, g.tau, steps);
     let err = distance(kern.kick, truth);
-    let after = kern.booked.max(tol) + kern.rem_err;
+    let after = booked_on(&mut kern, &inp, g.tau, false, tol);
     eprintln!("after: kick error {:.2e} of {:.2e}, booked {after:.2e} of {:.2e}", err, distance(truth, [0.0; 3]), kern.force * (g.tau - s1));
     assert!(err <= after * kern.force * (g.tau - s1), "after: {err:e}");
 }
 
-/// A beat slot left out by its bound (`slots_off`, LIMIT_F §52.1.1): two slots on one block of four, the second 10⁻⁷
-/// of the first in its generator and its gradients. It leaves the step, the walk runs on the first alone, and the
-/// kick over the step is RK4's with both slots within (pairs + slots·e^{−ln N/2}, at least b) plus the walk's rest,
+/// A beat slot whose entries leave the walk by the one bound (`Kernel::account`, LIMIT_F §52.1.1): two slots on one
+/// block of four, the second 10⁻⁷ of the first in its generator and its gradients. The entries off the walk (those
+/// faster than the cheapest open cap) are the second slot's alone -- the first's do not fit the room --, and the kick
+/// over the step is RK4's with both slots within (booked + off_booked·e^{−ln N/2}, at least b) plus the walk's rest,
 /// times the kick's unit.
 #[test]
-fn a_slot_within_the_room_leaves_the_step_by_its_bound() {
+fn a_slot_within_the_room_leaves_the_walk_by_its_entries_bounds() {
     let n = 4;
     let blocks = vec![vec![0, 1, 2, 3]];
     let mut rnd = Lcg(5);
@@ -498,28 +512,50 @@ fn a_slot_within_the_room_leaves_the_step_by_its_bound() {
     let big = blocked(n, &blocks, &mut rnd, 0.15, false, 0.0);
     let tiny: Vec<C64> = blocked(n, &blocks, &mut rnd, 0.15, false, 0.0).iter().map(|c| c.scale(1e-7)).collect();
     let grads: Vec<[Vec<C64>; 3]> = (0..3).map(|q| std::array::from_fn(|_| blocked(n, &blocks, &mut rnd, if q == 2 { 3e-8 } else { 0.3 }, false, 0.0))).collect();
-    let all = Gen { n, blocks: blocks.clone(), g0: g0.clone(), gk: vec![(big.clone(), 0.9, C64::cis(0.2)), (tiny, 2.3, C64::cis(0.5))], grads: grads.clone(), tau: 1.0 };
-    let kept = Gen { n, blocks, g0, gk: vec![(big, 0.9, C64::cis(0.2))], grads: grads[..2].to_vec(), tau: 1.0 };
+    let all = Gen { n, blocks, g0, gk: vec![(big, 0.9, C64::cis(0.2)), (tiny, 2.3, C64::cis(0.5))], grads, tau: 1.0 };
     let x0: Vec<C64> = (0..n).map(|_| rnd.c(1.0)).collect();
     let tol = motion_core::units::KERNEL_TOLERANCE;
     let inp = all.input(&x0, tol);
-    let force = force_scale(&inp.grads);
     let mut kern = Kernel::default();
-    let mut off = Vec::new();
-    kern.decompose(&inp);
-    kern.slots_off(&inp, force, &mut off);
-    eprintln!("off {off:?}, slots booked {:.2e}", kern.slot_booked);
-    assert_eq!(off, vec![false, true]);
-    assert!(kern.slot_booked > 0.0 && kern.slot_booked <= tol);
-    let inp_kept = kept.input(&x0, tol);
-    kern.walk(&inp_kept);
+    kern.run(&inp);
     assert!(take_kernel_failure().is_none());
-    kern.sums_on(&inp_kept, 0.0, 1.0);
+    let off: Vec<usize> = kern.terms.iter().filter(|t| t.omega.re.abs() > kern.cap).map(|t| t.ki).collect();
+    eprintln!("cap {:.3}, entries off {} (slot 2: {}), walk booked {:.2e}", kern.cap, off.len(), off.iter().filter(|&&k| k == 1).count(), kern.off_booked);
+    assert!(!off.is_empty() && off.iter().all(|&k| k == 1), "entries off by slot: {off:?}");
+    assert!(kern.booked + kern.off_booked <= tol);
+    kern.sums_on(&inp, 0.0, 1.0);
     let mut x = Vec::new();
-    let law = kern.x_at(&inp_kept, 1.0, &mut x);
+    let law = kern.x_at(&inp, 1.0, &mut x);
     let (truth, _, _, _) = all.rk4(&x0, 0.0, 1.0, 20_000);
     let err = distance(kern.kick, truth);
-    let claim = (kern.booked + kern.slot_booked * (-0.5 * law).exp()).max(tol) + kern.walk_err;
-    eprintln!("kick error {:.2e} of {:.2e}, booked {claim:.2e} of {:.2e}", err, distance(truth, [0.0; 3]), force);
-    assert!(err <= claim * force, "{err:e}");
+    let claim = (kern.booked + kern.off_booked * (-0.5 * law).exp()).max(tol) + kern.walk_err;
+    eprintln!("kick error {:.2e} of {:.2e}, booked {claim:.2e} of {:.2e}", err, distance(truth, [0.0; 3]), kern.force);
+    assert!(err <= claim * kern.force, "{err:e}");
+}
+
+#[test]
+fn filon_moments_match_a_fine_rule_on_any_piece_and_turn() {
+    // q_l = ∫_{c−h}^{c+h} P_l e^{iκt} against a Gauss rule far past the integrand's degree and turn
+    let (mut a, mut bes, mut bc, mut q, mut pl) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for &(c0, h) in &[(0.0, 1.0), (-0.6, 0.3), (0.45, 0.55), (0.9, 1e-3), (-0.2, 1e-9)] {
+        for &kappa in &[1e-6, 0.7, -3.0, 40.0, -900.0, 2500.0] {
+            for &m in &[1usize, 2, 7, 60, 150] {
+                shifted_legendre(c0, h, m, &mut a);
+                filon_moments(kappa, c0, h, m, &a, &mut bes, &mut bc, &mut q);
+                let k = (m + (kappa as f64).abs() as usize * 2 + 80) / 2 + 40;
+                let rule = crate::quadrature::rule(k);
+                let mut worst: f64 = 0.0;
+                for (l, ql) in q.iter().enumerate() {
+                    let mut r = C64::ZERO;
+                    for (x, w) in rule.nodes.iter().zip(&rule.weights) {
+                        let t = c0 + h * x;
+                        legendre(t, l + 1, &mut pl);
+                        r += C64::cis(kappa * t).scale(h * w * pl[l]);
+                    }
+                    worst = worst.max((*ql - r).norm_sqr().sqrt());
+                }
+                assert!(worst < 1e-11 * h.max(1e-300).min(1.0).max(1e-12) + 1e-13, "c {c0} h {h} κ {kappa} m {m}: {worst:e}");
+            }
+        }
+    }
 }
