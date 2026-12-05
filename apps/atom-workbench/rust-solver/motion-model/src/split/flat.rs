@@ -239,32 +239,96 @@ pub fn split_into_flat(split: &Split, layout: &NodeLayout, node: &mut Node) -> W
                 jumps.extend(srcs.iter().map(|&i| node.jump[i as usize]));
                 jump_grads.clear();
                 jump_grads.extend(srcs.iter().map(|&i| node.jump_grad[i as usize]));
-                for &(t, src, si) in terms {
-                    let (t, src, si) = (t as usize, src as usize, si as usize);
-                    let (l, sv) = (jumps[src], s[si]);
-                    node.jump[t] -= l * sv;
-                    for i in 0..3 {
-                        node.jump_grad[t][i] -= jump_grads[src][i] * sv + l * ds[si][i];
-                    }
-                }
+                dress(terms, (jumps, jump_grads), (s, ds), (&mut node.jump, &mut node.jump_grad));
             });
         } else {
-        jumps.clear();
-        jumps.extend_from_slice(&node.jump);
-        jump_grads.clear();
-        jump_grads.extend_from_slice(&node.jump_grad);
-        for &(t, src, si) in &lay.dressing_terms {
-            let (t, src, si) = (t as usize, src as usize, si as usize);
-            let (l, sv) = (jumps[src], s[si]);
-            node.jump[t] -= l * sv;
-            for i in 0..3 {
-                node.jump_grad[t][i] -= jump_grads[src][i] * sv + l * ds[si][i];
-            }
-        }
+            jumps.clear();
+            jumps.extend_from_slice(&node.jump);
+            jump_grads.clear();
+            jump_grads.extend_from_slice(&node.jump_grad);
+            dress(&lay.dressing_terms, (jumps, jump_grads), (s, ds), (&mut node.jump, &mut node.jump_grad));
         }
         count += lay.dressing_terms.len() * 7;
     }));
     let w = Work(COMPLEX * count as f64 + DIVISION * lay.folded.iter().map(|f| f.1.len()).sum::<usize>() as f64 + MOVED * (4 * lay.between.len() + 2 * node.jump.len()) as f64);
     node.work += w;
     w + node.finish_decay()
+}
+
+/// The dressing L′ = L(1 − S), ∇L′ = ∇L(1 − S) − L∇S on the node's jumps (`jump`, `jump_grad`), term by term in the given order: per term
+/// (target, source, S entry) jump[t] −= L·S and jump_grad[t][i] −= ∇_iL·S + L·∇_iS, the sources' L and ∇L read from
+/// `src` (the jumps before the dressing). The four complex numbers of a term two to a vector: a product
+/// (a.re·b.re − a.im·b.im, a.im·b.re + a.re·b.im) by multiplications and one `addsub`, no fused multiply-add -- the
+/// same roundings as `C64`'s product (a sum's two numbers commute exactly); each target's sums and differences in the
+/// same order as the scalar loop: same bits.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+fn dress(terms: &[(u32, u32, u32)], (jumps, jump_grads): (&[C64], &[[C64; 3]]), (s, ds): (&[C64], &[[C64; 3]]), (jump, jump_grad): (&mut [C64], &mut [[C64; 3]])) {
+    use std::arch::x86_64::*;
+    let nj = jump.len();
+    assert!(jump_grad.len() == nj && jump_grads.len() == jumps.len() && ds.len() == s.len());
+    assert!(terms.iter().all(|&(t, src, si)| (t as usize) < nj && (src as usize) < jumps.len() && (si as usize) < s.len()));
+    // a·b on two complex numbers a vector (re, im, re, im), b's parts spread over both lanes of each
+    #[inline(always)]
+    unsafe fn product(a: __m256d, b: __m256d) -> __m256d {
+        let (br, bi) = (_mm256_movedup_pd(b), _mm256_permute_pd(b, 0b1111));
+        _mm256_addsub_pd(_mm256_mul_pd(a, br), _mm256_mul_pd(_mm256_permute_pd(a, 0b0101), bi))
+    }
+    let (jv, jg) = (jump.as_mut_ptr() as *mut f64, jump_grad.as_mut_ptr() as *mut f64);
+    let (lp, gp, sp, dp) = (jumps.as_ptr() as *const f64, jump_grads.as_ptr() as *const f64, s.as_ptr() as *const f64, ds.as_ptr() as *const f64);
+    // SAFETY: every index within its slice (asserted above); C64 is two f64, re first (`repr(C)`), [C64; 3] six; AVX2
+    // in the build.
+    unsafe {
+        for &(t, src, si) in terms {
+            let (t, src, si) = (t as usize, src as usize, si as usize);
+            let both = |x: *const f64| {
+                let h = _mm_loadu_pd(x);
+                _mm256_set_m128d(h, h)
+            };
+            let (l, sv) = (both(lp.add(2 * src)), both(sp.add(2 * si)));
+            let (g, d) = (gp.add(6 * src), dp.add(6 * si));
+            // ∇_0, ∇_1: ∇L·S + L·∇S
+            let g01 = _mm256_add_pd(product(_mm256_loadu_pd(g), sv), product(l, _mm256_loadu_pd(d)));
+            // ∇_2 and the value: (∇_2L·S, L·S), then ∇_2's + L·∇_2S
+            let p = product(_mm256_set_m128d(_mm256_castpd256_pd128(l), _mm_loadu_pd(g.add(4))), sv);
+            let q = product(l, _mm256_castpd128_pd256(_mm_loadu_pd(d.add(4))));
+            let g2 = _mm_add_pd(_mm256_castpd256_pd128(p), _mm256_castpd256_pd128(q));
+            let tg = jg.add(6 * t);
+            _mm256_storeu_pd(tg, _mm256_sub_pd(_mm256_loadu_pd(tg), g01));
+            _mm_storeu_pd(tg.add(4), _mm_sub_pd(_mm_loadu_pd(tg.add(4)), g2));
+            let tv = jv.add(2 * t);
+            _mm_storeu_pd(tv, _mm_sub_pd(_mm_loadu_pd(tv), _mm256_extractf128_pd(p, 1)));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `dress` gives the scalar loop's numbers to the bit: targets hit by several terms, in and out of order.
+    #[test]
+    fn split_dress_is_the_scalar_loop() {
+        let z = |k: usize| C64::new(((k * 7919) % 101) as f64 / 50.0 - 1.0, ((k * 104729) % 97) as f64 / 48.0 - 1.0);
+        let three = |k: usize| [z(k), z(k + 1), z(k + 2)];
+        let (nj, ns) = (11usize, 7usize);
+        let jumps: Vec<C64> = (0..nj).map(|i| z(3 * i)).collect();
+        let jump_grads: Vec<[C64; 3]> = (0..nj).map(|i| three(200 + 5 * i)).collect();
+        let s: Vec<C64> = (0..ns).map(|i| z(500 + 7 * i)).collect();
+        let ds: Vec<[C64; 3]> = (0..ns).map(|i| three(700 + 3 * i)).collect();
+        let terms: Vec<(u32, u32, u32)> = (0..40u32).map(|k| ((k * 5) % nj as u32, (k * 3 + 1) % nj as u32, (k * 2) % ns as u32)).collect();
+        let (mut jump, mut jump_grad) = (jumps.iter().map(|x| x.scale(0.5)).collect::<Vec<_>>(), jump_grads.iter().map(|g| g.map(|x| x.scale(0.25))).collect::<Vec<_>>());
+        let (mut want, mut want_grad) = (jump.clone(), jump_grad.clone());
+        for &(t, src, si) in &terms {
+            let (t, src, si) = (t as usize, src as usize, si as usize);
+            let (l, sv) = (jumps[src], s[si]);
+            want[t] -= l * sv;
+            for i in 0..3 {
+                want_grad[t][i] -= jump_grads[src][i] * sv + l * ds[si][i];
+            }
+        }
+        dress(&terms, (&jumps, &jump_grads), (&s, &ds), (&mut jump, &mut jump_grad));
+        let bits = |x: &C64| (x.re.to_bits(), x.im.to_bits());
+        assert!(jump.iter().zip(&want).all(|(a, b)| bits(a) == bits(b)));
+        assert!(jump_grad.iter().zip(&want_grad).all(|(a, b)| a.iter().zip(b).all(|(a, b)| bits(a) == bits(b))));
+    }
 }

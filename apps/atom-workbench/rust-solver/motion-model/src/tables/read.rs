@@ -111,8 +111,14 @@ pub(crate) struct TableScratch {
     powers: Vec<f64>,
     /// Per table its tail scale.
     scale: Vec<f64>,
+    /// Per leg its Σ_k |φ_k|·n_k at the node (`tail_prep`), taken at its first table.
+    leg_scale: Vec<Option<f64>>,
+    /// Per atom its |x| at the node (`tail_prep`), taken at its first amplitude sum.
+    x_abs: Vec<Option<f64>>,
     /// Per kind (0 generator, 1 jump, 2 lift) and group: [J·(O + 2)] grouped tails.
     grouped: [Vec<f64>; 3],
+    /// Per kind and J the largest over its groups of grouped[J] (`tail_of`), none where the kind has no group.
+    grouped_top: [Vec<f64>; 3],
     t: Vec<f64>,
     dt: Vec<f64>,
     terms: Vec<Term>,
@@ -275,6 +281,9 @@ fn tail_prep(fold: &FoldPlan, tables: &Tables, point: &Point, sc: &mut TableScra
     sc.powers.clear();
     sc.powers.resize(nz * row, 0.0);
     let mut work = 0usize;
+    // An atom's |x_a| is the same in every amplitude sum on its family: taken once per atom, at its first sum.
+    sc.x_abs.clear();
+    sc.x_abs.resize(sc.x.len(), None);
     for (z, sum) in fold.amplitudes.iter().enumerate() {
         if lift_only && !sc.lift_amplitudes[z] {
             continue;
@@ -282,7 +291,7 @@ fn tail_prep(fold: &FoldPlan, tables: &Tables, point: &Point, sc: &mut TableScra
         let f = sum.family as usize;
         let fam = &fold.families[f];
         for (i, &a) in fam.atoms.iter().enumerate() {
-            let x = sc.x[a as usize].0.abs() * sum.column_norms.get(i).copied().unwrap_or(0.0);
+            let x = *sc.x_abs[a as usize].get_or_insert_with(|| sc.x[a as usize].0.abs()) * sum.column_norms.get(i).copied().unwrap_or(0.0);
             let shift = shift_at(fold, point, f, i).abs();
             let ra = shift * sc.norms[z];
             if !(ra < 1.0) {
@@ -306,6 +315,9 @@ fn tail_prep(fold: &FoldPlan, tables: &Tables, point: &Point, sc: &mut TableScra
         g.resize(counts[k] * row, 0.0);
     }
     sc.scale.clear();
+    // A leg's Σ_k |φ_k|·n_k depends on the leg alone: taken once per leg, at its first table (many tables share a leg).
+    sc.leg_scale.clear();
+    sc.leg_scale.resize(fold.legs.len(), None);
     for t in &fold.tables {
         if lift_only && t.target != TableTarget::Lift {
             sc.scale.push(f64::NAN);
@@ -313,11 +325,11 @@ fn tail_prep(fold: &FoldPlan, tables: &Tables, point: &Point, sc: &mut TableScra
         }
         let z = t.amplitude as usize;
         let legs = match t.leg {
-            Some(w) => {
+            Some(w) => *sc.leg_scale[w as usize].get_or_insert_with(|| {
                 let leg = &fold.legs[w as usize];
                 let f = leg.family as usize;
                 (0..fold.families[f].rank as usize).map(|k| sc.phi[f][k].0.abs() * leg.row_norms.get(k).copied().unwrap_or(0.0)).sum()
-            }
+            }),
             None => 1.0,
         };
         let scale = sc.norms[z] * legs;
@@ -330,16 +342,24 @@ fn tail_prep(fold: &FoldPlan, tables: &Tables, point: &Point, sc: &mut TableScra
         }
         work += 4 + 2 * row;
     }
+    for (top, g) in sc.grouped_top.iter_mut().zip(&sc.grouped) {
+        top.clear();
+        if !g.is_empty() {
+            top.extend((0..row).map(|j| (0..g.len() / row).map(|i| g[i * row + j]).fold(0.0, larger)));
+        }
+    }
     Work(work as f64)
 }
 
-/// The largest over a kind's groups of grouped[J]/most.
-fn tail_of(sc: &TableScratch, kind: usize, row: usize, j: usize, most: f64) -> f64 {
+/// The largest over a kind's groups of grouped[J]/most: the largest grouped[J] (`TableScratch::grouped_top`) over
+/// most. A division by most > 0 keeps the order of its numbers (a correctly rounded quotient is monotone), and a NaN
+/// stays a NaN, so the largest quotient is the quotient of the largest, to the bit.
+fn tail_of(sc: &TableScratch, kind: usize, j: usize, most: f64) -> f64 {
     if most == 0.0 {
         return 0.0;
     }
-    let g = &sc.grouped[kind];
-    (0..g.len() / row).map(|i| g[i * row + j] / most).fold(0.0, larger)
+    let top = &sc.grouped_top[kind];
+    if top.is_empty() { 0.0 } else { top[j] / most }
 }
 
 /// D5: T_d(x) and T_d′(x)·2/(b − a) on a piece. Work: 6 per point.
@@ -810,12 +830,12 @@ fn lift_level_most(fold: &FoldPlan, (sums, at): (&[Vec<f64>], usize), padded: &[
 /// unlifted one's. Returns the work and J_lift.
 #[allow(clippy::too_many_arguments)]
 fn lift_into(fold: &FoldPlan, tables: &Tables, piece: usize, point: &Point, sc: &mut TableScratch, making: Making, rule: TermsRule, j: usize, most0: f64, reached: &mut usize, padded: &[usize], node: &mut Node) -> (Work, usize) {
-    let (lift_kind, row) = (kind_of(TableTarget::Lift), tables.held + 2);
+    let lift_kind = kind_of(TableTarget::Lift);
     let mut work = Work(0.0);
     let j_lift = match rule {
         TermsRule::Exactly(_) => j,
         TermsRule::Share(share) => (1..=tables.held)
-            .find(|&jl| 0.0f64.max(tail_of(sc, lift_kind, row, jl, most0)) <= share[0] && 0.0f64.max(tail_of(sc, lift_kind, row, jl - 1, most0)) <= share[1])
+            .find(|&jl| 0.0f64.max(tail_of(sc, lift_kind, jl, most0)) <= share[0] && 0.0f64.max(tail_of(sc, lift_kind, jl - 1, most0)) <= share[1])
             .unwrap_or(tables.held),
     };
     if j_lift > *reached {
@@ -824,7 +844,7 @@ fn lift_into(fold: &FoldPlan, tables: &Tables, piece: usize, point: &Point, sc: 
         *reached = j_lift;
     }
     work += lay(fold, (&sc.sums, j_lift - 1), padded, Part::Lift, &point.grad_s, &sc.we, node);
-    node.lift_tail = tail_of(sc, lift_kind, row, j_lift, 1.0);
+    node.lift_tail = tail_of(sc, lift_kind, j_lift, 1.0);
     work += Work(3.0 * node.lift.len() as f64);
     (work, j_lift)
 }
@@ -841,27 +861,100 @@ fn lift_most(node: &Node) -> [f64; 2] {
 /// the largest |z|² taken and its root once (the prototype's `largest`, impl-n fold_tabled.rs l.455–476). Work: three
 /// per number scanned (counted by the caller, `node_into`).
 pub(crate) fn kinds(cells: &[u32], node: &Node) -> [[f64; 2]; KINDS] {
-    let (n2, slots) = (node.dimension() * node.dimension(), node.slots());
-    let sn2 = slots * n2;
-    let mut sq = [[0.0f64; 2]; KINDS];
-    let (values, grads) = node.elements.split_at(sn2);
-    let cell = |i: usize| cells[i] as usize;
-    sq[0][0] = widest(cells.len(), |i| values[cell(i)].norm_sqr(), f64::max);
-    sq[0][1] = widest(
-        cells.len(),
-        |i| {
-            let p = cell(i);
-            grads[p].norm_sqr().max(grads[sn2 + p].norm_sqr()).max(grads[2 * sn2 + p].norm_sqr())
-        },
-        f64::max,
-    );
-    let (jump, jump_grad) = (&node.jump, &node.jump_grad);
-    let jumps = jump.len().min(jump_grad.len());
-    sq[1][0] = widest(jumps, |i| jump[i].norm_sqr(), f64::max);
-    sq[1][1] = widest(jumps, |i| jump_grad[i][0].norm_sqr().max(jump_grad[i][1].norm_sqr()).max(jump_grad[i][2].norm_sqr()), f64::max);
-    // The lift: its values (it has no gradient).
-    sq[2][0] = widest(node.lift.len(), |i| node.lift[i].norm_sqr(), larger);
-    sq.map(|k| k.map(f64::sqrt))
+    [kind_most(cells, node, 0), kind_most(cells, node, 1), kind_most(cells, node, 2)]
+}
+
+/// `kinds` of one kind (0 the generator, 1 the jumps, 2 the lift): its largest moduli [value, gradient] on the node as
+/// written. The generator's and the jumps' by `largest_sq` (four moduli a step), the gradients' as the largest over
+/// their three components together (the largest of the three per element, then over the elements, is the same
+/// number); the lift's by `widest` with `larger` (a NaN carried).
+fn kind_most(cells: &[u32], node: &Node, kind: usize) -> [f64; 2] {
+    let sn2 = node.slots() * node.dimension() * node.dimension();
+    let sq = match kind {
+        0 => {
+            let (values, grads) = node.elements.split_at(sn2);
+            let at = |base: usize| largest_sq_at(&grads[base..], cells);
+            [largest_sq_at(values, cells), at(0).max(at(sn2)).max(at(2 * sn2))]
+        }
+        1 => {
+            let jumps = node.jump.len().min(node.jump_grad.len());
+            [largest_sq(&node.jump[..jumps]), largest_sq(node.jump_grad[..jumps].as_flattened())]
+        }
+        // The lift: its values (it has no gradient).
+        _ => [widest(node.lift.len(), |i| node.lift[i].norm_sqr(), larger), 0.0],
+    };
+    sq.map(f64::sqrt)
+}
+
+/// The largest |z|² over `z`, from zero, a NaN skipped: the number `widest(z.len(), |i| z[i].norm_sqr(), f64::max)`
+/// gives. Eight moduli a step on two vectors of four: the real and imaginary parts apart (`unpack`), each squared and
+/// the two added (re·re + im·im, rounded as `norm_sqr` rounds them, no fused multiply-add), the largest kept by
+/// `max_pd(x, acc)`, which keeps acc where x is NaN as `f64::max` does; the rest one by one. A largest value does not
+/// depend on the order it is taken in, so the number is `widest`'s (same bits).
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+fn largest_sq(z: &[C64]) -> f64 {
+    let whole = z.len() - z.len() % 8;
+    let p = z.as_ptr() as *const f64;
+    // SAFETY: C64 is two f64 side by side, re first (`repr(C)`); every load lies within z (i + 8 ≤ whole); AVX2 in the
+    // build.
+    let mut m = unsafe {
+        let mut acc = [std::arch::x86_64::_mm256_setzero_pd(); 2];
+        for i in (0..whole).step_by(8) {
+            for (h, acc) in acc.iter_mut().enumerate() {
+                let q = p.add(2 * (i + 4 * h));
+                *acc = four_sq_onto(std::arch::x86_64::_mm256_loadu_pd(q), std::arch::x86_64::_mm256_loadu_pd(q.add(4)), *acc);
+            }
+        }
+        lanes_largest(acc)
+    };
+    for x in &z[whole..] {
+        m = m.max(x.norm_sqr());
+    }
+    m
+}
+
+/// `largest_sq` over z at the given places (`cells`, each < z.len()): the places four at a time, two complex numbers
+/// gathered into each vector.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+fn largest_sq_at(z: &[C64], cells: &[u32]) -> f64 {
+    use std::arch::x86_64::{_mm256_loadu2_m128d, _mm256_setzero_pd};
+    assert!(cells.iter().all(|&c| (c as usize) < z.len()));
+    let whole = cells.len() - cells.len() % 4;
+    let p = z.as_ptr() as *const f64;
+    // SAFETY: every place within z (asserted above); C64 is two f64, re first; AVX2 in the build.
+    let mut m = unsafe {
+        let at = |i: usize| p.add(2 * *cells.get_unchecked(i) as usize);
+        let mut acc = [_mm256_setzero_pd()];
+        for i in (0..whole).step_by(4) {
+            acc[0] = four_sq_onto(_mm256_loadu2_m128d(at(i + 1), at(i)), _mm256_loadu2_m128d(at(i + 3), at(i + 2)), acc[0]);
+        }
+        lanes_largest(acc)
+    };
+    for &c in &cells[whole..] {
+        m = m.max(z[c as usize].norm_sqr());
+    }
+    m
+}
+
+/// The four |z|² of the complex numbers in `a` and `b` (two each, re first) kept into `acc` (`largest_sq`).
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+#[inline(always)]
+unsafe fn four_sq_onto(a: std::arch::x86_64::__m256d, b: std::arch::x86_64::__m256d, acc: std::arch::x86_64::__m256d) -> std::arch::x86_64::__m256d {
+    use std::arch::x86_64::{_mm256_add_pd, _mm256_max_pd, _mm256_mul_pd, _mm256_unpackhi_pd, _mm256_unpacklo_pd};
+    let (re, im) = (_mm256_unpacklo_pd(a, b), _mm256_unpackhi_pd(a, b));
+    _mm256_max_pd(_mm256_add_pd(_mm256_mul_pd(re, re), _mm256_mul_pd(im, im)), acc)
+}
+
+/// The largest of the lanes of the vectors (`largest_sq`'s close; no lane holds a NaN).
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+unsafe fn lanes_largest<const V: usize>(acc: [std::arch::x86_64::__m256d; V]) -> f64 {
+    let mut m = 0.0f64;
+    for v in acc {
+        let mut l = [0.0f64; 4];
+        std::arch::x86_64::_mm256_storeu_pd(l.as_mut_ptr(), v);
+        m = l.iter().fold(m, |m, &x| m.max(x));
+    }
+    m
 }
 
 /// The generator cells the tables (places and conjugate places) and the directs write, each once, ascending (the
@@ -1195,8 +1288,8 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     let tails_of = |sc: &TableScratch, most: &[[f64; 2]; KINDS], j: usize, lift: bool| -> [f64; 2] {
         let mut x = [0.0f64; 2];
         for k in (0..KINDS).filter(|&k| (k == lift_kind) == lift) {
-            x[0] = x[0].max(tail_of(sc, k, row, j, most[k][0]));
-            x[1] = x[1].max(tail_of(sc, k, row, j.saturating_sub(1), most[k][0]));
+            x[0] = x[0].max(tail_of(sc, k, j, most[k][0]));
+            x[1] = x[1].max(tail_of(sc, k, j.saturating_sub(1), most[k][0]));
         }
         x
     };
@@ -1257,7 +1350,7 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
         loop {
             let (mut over, mut need) = (false, laid);
             for kind in 0..2 {
-                let at = |jj: usize| [tail_of(sc, kind, row, jj, most[kind][0]), tail_of(sc, kind, row, jj.saturating_sub(1), most[kind][0])];
+                let at = |jj: usize| [tail_of(sc, kind, jj, most[kind][0]), tail_of(sc, kind, jj.saturating_sub(1), most[kind][0])];
                 lean_tails[kind] = at(laid[kind]);
                 if !within(lean_tails[kind]) {
                     over = true;
@@ -1285,8 +1378,12 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
             }
             work += lean_lay(fold, tables, piece, laid, need, &point.grad_s, sc, node);
             lean_ranges.push((laid, need));
+            // a kind laid on top is read again; one with no term laid (its own elements untouched: a segment writes its
+            // own kind only, `lean_write`) and the lift keep theirs
+            for kind in (0..2).filter(|&k| need[k] != laid[k]) {
+                most[kind] = kind_most(&sc.cells, node, kind);
+            }
             laid = need;
-            most = kinds(&sc.cells, node);
             work += most_work;
         }
         j = laid[0].max(laid[1]);
@@ -1358,13 +1455,13 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     let mut shifted = 0.0f64;
     for k in (0..KINDS).filter(|&k| k != lift_kind) {
         if most[k][0] > 0.0 {
-            shifted = shifted.max(eps / (1.0 - rho) * tail_of(sc, k, row, row - 1, most[k][0]));
+            shifted = shifted.max(eps / (1.0 - rho) * tail_of(sc, k, row - 1, most[k][0]));
         }
     }
     let w_most = sc.weights.iter().copied().fold(0.0, larger);
     let x_w = if most[1][0] > 0.0 && inputs.member_spread < 1.0 {
         let eps_w = 1.5 * inputs.member_spread * (1.0 + inputs.member_spread).sqrt();
-        eps_w * tail_of(sc, 1, row, 0, most[1][0])
+        eps_w * tail_of(sc, 1, 0, most[1][0])
     } else if most[1][0] > 0.0 {
         f64::INFINITY
     } else {
@@ -1384,7 +1481,7 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     }
     if making.kind_terms {
         if let TermsRule::Share(share) = rule {
-            kind_terms = kinds_own_terms(sc, row, &most0, share, tables.held, j);
+            kind_terms = kinds_own_terms(sc, &most0, share, tables.held, j);
         }
     }
     stage(8, &mut clock, work, &mut last);
@@ -1547,6 +1644,25 @@ mod direct_tests {
                     assert!((out[e].1[i] - g[i]).abs() <= 1e-14 * scale, "r {r} count {count} gradient {i} {e}");
                 }
             }
+        }
+    }
+
+    /// `largest_sq` and `largest_sq_at` give `widest`'s number with `f64::max` to the bit, at every length about the
+    /// vector widths, a NaN skipped and zeros of either sign among the numbers.
+    #[test]
+    fn read_largest_sq_is_widest() {
+        let z = |k: usize| match k % 13 {
+            5 => C64::new(f64::NAN, 1.0),
+            9 => C64::new(-0.0, 0.0),
+            _ => C64::new(((k * 7919) % 101) as f64 / 50.0 - 1.0, ((k * 104729) % 97) as f64 / 48.0 - 1.0),
+        };
+        for n in 0..40 {
+            let v: Vec<C64> = (0..n).map(z).collect();
+            let want = widest(n, |i| v[i].norm_sqr(), f64::max);
+            assert_eq!(largest_sq(&v).to_bits(), want.to_bits(), "n {n}");
+            let cells: Vec<u32> = (0..n as u32).filter(|c| c % 3 != 1).collect();
+            let want_at = widest(cells.len(), |i| v[cells[i] as usize].norm_sqr(), f64::max);
+            assert_eq!(largest_sq_at(&v, &cells).to_bits(), want_at.to_bits(), "n {n} at");
         }
     }
 }
@@ -1912,10 +2028,10 @@ unsafe fn direct_flat(fold: &FoldPlan, x: &[(C64, [C64; 3])], we: &[f64], block:
 
 /// Per kind [generator, jump] the least terms whose own tails are within the share, as D8 takes them
 /// for all kinds together (over the first term's largest values, the tail at J = 1 grown), at most the node's J.
-fn kinds_own_terms(sc: &TableScratch, row: usize, most0: &[[f64; 2]; KINDS], share: [f64; 2], held: usize, j: usize) -> [usize; 2] {
+fn kinds_own_terms(sc: &TableScratch, most0: &[[f64; 2]; KINDS], share: [f64; 2], held: usize, j: usize) -> [usize; 2] {
     let mut jk = [j; 2];
     for kind in 0..2 {
-        let t_at = |jj: usize| [tail_of(sc, kind, row, jj, most0[kind][0]), tail_of(sc, kind, row, jj.saturating_sub(1), most0[kind][0])];
+        let t_at = |jj: usize| [tail_of(sc, kind, jj, most0[kind][0]), tail_of(sc, kind, jj.saturating_sub(1), most0[kind][0])];
         let t1 = t_at(1);
         let grown = 1.0 + t1[0];
         let jj = if t1[0] <= share[0] && t1[1] <= share[1] {
