@@ -9,11 +9,13 @@
 //!   enters its cell and dropped at o_q + 3G: three at a time, whatever the windows' overlap.
 //! - **A stretch** of the trajectory's path (a step, or a step to its loss) is integrated once, exactly to the
 //!   round-off, from the path's momentum series (the in-step path is the reference's driven harmonic flow, so its
-//!   Taylor coefficients follow by a two-term recursion; pieces with ω·h ≤ 1, one flow each, `momentum_series`):
-//!   z_k = ∫κ·((t − c)/S)^k dt about its centre c, then added to every origin met by the binomial theorem in
-//!   y = (t − c)/S + b, b = (c − c_q)/S (`shift`). A window end inside a stretch reads the same pieces' series from the
-//!   stretch's start to the end: the pieces before the end's whole, the end's own from its start to the end by the
-//!   powers' antiderivative there (`Windows::integrate`) -- no flow and no series again (LIMIT_A §4.3).
+//!   Taylor coefficients follow by a two-term recursion; pieces with ω·h ≤ 1, one flow each, `momentum_series`; κ²'s
+//!   series is the series' self-convolution, once a piece and axis): z_k = ∫κ·((t − c)/S)^k dt about its centre c,
+//!   then added to every origin met by the binomial theorem in y = (t − c)/S + b, b = (c − c_q)/S (`shift`).
+//! - **A window end** inside a stretch reads the same pieces' series from the stretch's start to the end, on its own
+//!   axis alone: the pieces before the end's whole, the end's own from its start to the end by the powers'
+//!   antiderivative there, each piece's moments moved straight to the end's origin c_q (`integrate`) -- no flow and no
+//!   series again (LIMIT_A §4.3). Its values go into the table's end store, laid out once from the table.
 //! - **A window's values** (`motion_stats::AxisWindow`): ∫1, ∫κ, ∫κ² and its origin's R_j, j ≤ its degree, the
 //!   differences between its ends; its `origin` c_q and `scale` S. A window the trajectory did not reach the end of --
 //!   lost in or before it -- takes the running sums where the trajectory ended for that end (its held part; empty,
@@ -21,7 +23,7 @@
 
 use motion_core::larger;
 use crate::step::Path;
-use crate::trajectory::{Reads, Window};
+use crate::trajectory::Reads;
 use motion_stats::AxisWindow;
 use std::collections::VecDeque;
 
@@ -76,32 +78,32 @@ impl Axis {
             self.origins.push_back((q, vec![0.0; self.degree + 1]));
         }
     }
-}
-
-/// The values at a window end: the running integrals and its origin's moments there (none where the origin was never
-/// met: an end the trajectory reached before entering that cell is t = 0's, all zero).
-#[derive(Clone, Debug, Default, PartialEq)]
-struct End {
-    running: [f64; 3],
-    moments: Vec<f64>,
-}
-
-/// A stretch's integrals about its centre (`Windows::stretch`): its length, per axis ∫κ, ∫κ² and z_k.
-#[derive(Clone, Debug, Default)]
-struct Stretch {
-    centre: f64,
-    length: f64,
-    axes: [([f64; 2], Vec<f64>); 3],
+    /// Origin q's moments R_j, j < `out.len()`, into `out` (zero where it was never met: an end the trajectory reached
+    /// before entering that cell is t = 0's); whether it was met.
+    fn moments(&self, q: i64, out: &mut [f64]) -> bool {
+        match self.origins.iter().find(|o| o.0 == q) {
+            Some(o) => {
+                out.copy_from_slice(&o.1[..out.len()]);
+                true
+            }
+            None => {
+                out.fill(0.0);
+                false
+            }
+        }
+    }
 }
 
 /// One piece of a stretch (`Windows::stretch`): its centre c_p, half width h_p and per lab axis the momentum series
-/// about c_p (`momentum_series`), its first `terms`.
+/// about c_p (`momentum_series`), its first `terms`, and that series' square's coefficients
+/// Q_s = Σ_{n+m=s} K_n K_m, s < 2·terms − 1.
 #[derive(Clone, Debug, Default)]
 struct Piece {
     centre: f64,
     half: f64,
     terms: usize,
     series: [Vec<f64>; 3],
+    squares: [Vec<f64>; 3],
 }
 
 /// A trajectory's windows while it runs (module documentation).
@@ -109,28 +111,35 @@ struct Piece {
 pub(crate) struct Windows {
     axes: [Axis; 3],
     binomial: Vec<Vec<f64>>,
-    /// Per window of the table its two ends as read (lower, upper).
-    ends: Vec<[Option<End>; 2]>,
+    /// Per window of the table, per end (lower, upper): the running integrals there, and whether it was read.
+    running: Vec<[[f64; 3]; 2]>,
+    read: Vec<[bool; 2]>,
+    /// The ends' moments, laid out from the table: window i's lower end's R_j, j ≤ its degree, from `offsets[i]`, its
+    /// upper end's right after.
+    offsets: Vec<usize>,
+    moments: Vec<f64>,
     /// Per axis and side the table's windows by that end's time, and the next one to come.
     order: [[Vec<usize>; 2]; 3],
     next: [[usize; 2]; 3],
-    /// The work area, kept from step to step (no allocation a step, LIMIT_A §4.3): the whole stretch's integrals and
-    /// pieces, the window ends' stretches, the power and moment buffers. No number carries from one stretch to the next.
+    /// The work area, kept from step to step (no allocation a step, LIMIT_A §4.3). No number carries from one
+    /// stretch to the next.
     area: Area,
 }
 
-/// `Windows`' work area.
+/// `Windows`' work area: the stretch's pieces (`Windows::stretch`), its integrals about its centre (per axis ∫κ, ∫κ²
+/// and z_k), the power and moment buffers.
 #[derive(Clone, Debug, Default)]
 struct Area {
-    whole: Stretch,
     pieces: Vec<Piece>,
-    made: Vec<(f64, Stretch)>,
+    centre: f64,
+    whole: [([f64; 2], Vec<f64>); 3],
     powers: Vec<f64>,
-    moments: Vec<f64>,
+    w: Vec<f64>,
 }
 
 impl Windows {
-    /// The running sums of the table `reads`: per axis the grid of its longest half window, the degree its largest.
+    /// The running sums of the table `reads`: per axis the grid of its longest half window, the degree its largest;
+    /// the end store laid out for the table's windows.
     pub(crate) fn new(reads: &Reads) -> Windows {
         let axes: [Axis; 3] = std::array::from_fn(|a| {
             let own = reads.windows.iter().filter(|w| w.axis == a);
@@ -146,18 +155,32 @@ impl Windows {
                 v
             })
         });
-        let mut w = Windows { axes, binomial: binomial(largest), ends: vec![[None, None]; reads.windows.len()], order, next: [[0; 2]; 3], area: Area::default() };
+        let mut offsets = Vec::with_capacity(reads.windows.len());
+        let mut size = 0;
+        for w in &reads.windows {
+            offsets.push(size);
+            size += 2 * (w.degree + 1);
+        }
+        let n = reads.windows.len();
+        let mut w = Windows {
+            axes,
+            binomial: binomial(largest),
+            running: vec![[[0.0; 3]; 2]; n],
+            read: vec![[false; 2]; n],
+            offsets,
+            moments: vec![0.0; size],
+            order,
+            next: [[0; 2]; 3],
+            area: Area::default(),
+        };
         // The ends at t = 0 (a window cut there): all zero.
         w.read_ends(reads, 0.0, None);
         w
     }
 
     /// The ends at or before `to` not yet read, from their stretch's start (`from_start`: the stretch begun there,
-    /// its pieces in the work area (`stretch`), and the work; none: t = 0, where every sum is zero).
-    fn read_ends(&mut self, reads: &Reads, to: f64, from_start: Option<(f64, &mut f64)>) {
-        let mut from_start = from_start;
-        let mut area = std::mem::take(&mut self.area);
-        let mut used = 0;
+    /// its pieces in `area` (`stretch`), and the work; none: t = 0, where every sum is zero).
+    fn read_ends(&mut self, reads: &Reads, to: f64, mut from_start: Option<(f64, &mut Area, &mut f64)>) {
         for a in 0..3 {
             for side in 0..2 {
                 while let Some(&i) = self.order[a][side].get(self.next[a][side]) {
@@ -166,145 +189,73 @@ impl Windows {
                     if at > to {
                         break;
                     }
-                    let end = match &mut from_start {
-                        None => End { running: [0.0; 3], moments: vec![0.0; window.degree + 1] },
-                        Some((from, work)) => {
+                    let m = window.degree + 1;
+                    let off = self.offsets[i] + side * m;
+                    let out = &mut self.moments[off..off + m];
+                    let axis = &self.axes[a];
+                    self.running[i][side] = match &mut from_start {
+                        None => {
+                            out.fill(0.0);
+                            [0.0; 3]
+                        }
+                        Some((from, area, work)) => {
                             let at = at.max(*from);
-                            let k = match area.made[..used].iter().position(|(x, _)| *x == at) {
-                                Some(k) => k,
-                                None => {
-                                    if used == area.made.len() {
-                                        area.made.push((at, Stretch::default()));
-                                    }
-                                    let Area { whole, pieces, made, powers, moments } = &mut area;
-                                    made[used].0 = at;
-                                    self.integrate(pieces, (*from, at), whole.centre, false, &mut made[used].1, powers, moments, work);
-                                    used += 1;
-                                    used - 1
-                                }
-                            };
-                            self.end_with(window, Some(&area.made[k].1))
+                            let q = axis.origin(window.lower);
+                            let met = axis.moments(q, out);
+                            let mut sums = [0.0; 2];
+                            let Area { pieces, powers, w, .. } = &mut **area;
+                            let z = if met { out } else { &mut [][..] };
+                            integrate(&self.binomial, axis.scale(), pieces, a, (*from, at), false, axis.centre(q), &mut sums, z, powers, w, work);
+                            let r = axis.running;
+                            [r[0] + (at - *from), r[1] + sums[0], r[2] + sums[1]]
                         }
                     };
-                    self.ends[i][side] = Some(end);
+                    self.read[i][side] = true;
                     self.next[a][side] += 1;
                 }
             }
         }
-        self.area = area;
-    }
-
-    /// A window end's values: the running sums with the stretch to the end added (none: as they stand).
-    fn end_with(&self, window: &Window, stretch: Option<&Stretch>) -> End {
-        let axis = &self.axes[window.axis];
-        let mut running = axis.running;
-        let q = axis.origin(window.lower);
-        let mut moments = axis.origins.iter().find(|o| o.0 == q).map_or_else(|| vec![0.0; axis.degree + 1], |o| o.1.clone());
-        if let Some(s) = stretch {
-            let ([one, two], z) = &s.axes[window.axis];
-            running = [running[0] + s.length, running[1] + one, running[2] + two];
-            if axis.origins.iter().any(|o| o.0 == q) {
-                self.shift(window.axis, q, s.centre, z, &mut moments);
-            }
-        }
-        moments.truncate(window.degree + 1);
-        End { running, moments }
     }
 
     /// The path's stretch [from, to]: cut into pieces of half width h with ω·h ≤ 1 (ω the reference's largest rate
-    /// √((ħ/m)|λ|)), each piece's momentum series about its centre c_p (`momentum_series`, one flow) kept in `pieces`,
-    /// and its integrals about its centre c = (from + to)/2 into `out` (`integrate`, every piece whole). `work` takes a
-    /// flow and the recursion per piece, and the sums.
-    #[allow(clippy::too_many_arguments)]
-    fn stretch(&self, from: f64, to: f64, path: &Path, work: &mut f64, out: &mut Stretch, pieces: &mut Vec<Piece>, powers: &mut Vec<f64>, moments: &mut Vec<f64>) {
+    /// √((ħ/m)|λ|)), each piece's momentum series about its centre c_p (`momentum_series`, one flow) and its square
+    /// kept in `area.pieces`, and the stretch's integrals about its centre c = (from + to)/2 into `area` (`integrate`,
+    /// every piece whole). `work` takes a flow and the recursion per piece, the squares and the sums.
+    fn stretch(&self, from: f64, to: f64, path: &Path, work: &mut f64, area: &mut Area) {
         let hm = path.hbar_over_mass;
         let rate = path.reference.curvatures.iter().map(|l| (hm * l.abs()).sqrt()).fold(0.0, larger);
         let h = 0.5 * (to - from);
         let count = if h > 0.0 { (rate * h).ceil().max(1.0) as usize } else { 0 };
+        let Area { pieces, centre, whole, powers, w } = area;
         // the pieces' places kept from stretch to stretch, their series' too
         pieces.resize_with(count, Piece::default);
         let hp = h / count.max(1) as f64;
         for (p, piece) in pieces.iter_mut().enumerate() {
             let cp = from + (2 * p + 1) as f64 * hp;
             (piece.centre, piece.half) = (cp, hp);
-            piece.terms = momentum_series(path, cp, hp, &mut piece.series, work);
+            let terms = momentum_series(path, cp, hp, &mut piece.series, work);
+            piece.terms = terms;
+            // the self-convolution Q_s = Σ_{n+m=s} K_n K_m, its symmetry used
+            for (k, q) in piece.series.iter().zip(piece.squares.iter_mut()) {
+                q.clear();
+                q.resize(2 * terms - 1, 0.0);
+                for n in 0..terms {
+                    q[2 * n] += k[n] * k[n];
+                    let twice = 2.0 * k[n];
+                    for m in n + 1..terms {
+                        q[n + m] += twice * k[m];
+                    }
+                }
+            }
+            *work += (3 * terms * (terms + 1) / 2) as f64;
         }
-        self.integrate(pieces, (from, to), 0.5 * (from + to), true, out, powers, moments, work);
-    }
-
-    /// The integrals over [from, upto] of the stretch whose pieces are `pieces` (`stretch`, begun at `from`), about the
-    /// centre c, into `out` (its buffers reused): on a piece about c_p, κ_a(c_p + σ) = Σ_n K_n σ^n gives ∫κ, ∫κ² and
-    /// w_j = ∫κ(σ/S)^j dσ by the powers' integrals P_n = ∫σ^n dσ over the piece's part in [from, upto], then
-    /// z_k = Σ_{j ≤ k} C(k, j) b^{k−j} w_j, b = (c_p − c)/S. `whole`: every piece whole, P_n = 2h^{n+1}/(n + 1) (n even,
-    /// else 0); otherwise the pieces before the one `upto` lies in whole and that one from its start to upto,
-    /// P_n = (σ^{n+1} − (−h)^{n+1})/(n + 1), σ = upto − c_p -- the same series, exact to round-off on |σ| ≤ h. `work`
-    /// takes the sums per piece.
-    #[allow(clippy::too_many_arguments)]
-    fn integrate(&self, pieces: &[Piece], (from, upto): (f64, f64), c: f64, whole: bool, out: &mut Stretch, powers: &mut Vec<f64>, moments: &mut Vec<f64>, work: &mut f64) {
-        let axes = &mut out.axes;
-        for (a, (sums, z)) in axes.iter_mut().enumerate() {
+        *centre = 0.5 * (from + to);
+        for (a, (sums, z)) in whole.iter_mut().enumerate() {
             *sums = [0.0; 2];
             z.clear();
             z.resize(self.axes[a].degree + 1, 0.0);
+            integrate(&self.binomial, self.axes[a].scale(), pieces, a, (from, to), true, *centre, sums, z, powers, w, work);
         }
-        // The piece `upto` lies in (the last where past them all); every piece before it whole.
-        let last = match pieces.first() {
-            Some(first) if !whole => ((((upto - from) / (2.0 * first.half)).floor().max(0.0)) as usize).min(pieces.len() - 1),
-            _ => pieces.len().saturating_sub(1),
-        };
-        if upto > from {
-            let degree = self.binomial.len() - 1;
-            let most = pieces.iter().take(last + 1).map(|p| p.terms).max().unwrap_or(0);
-            powers.clear();
-            powers.resize(2 * most + degree, 0.0);
-            moments.clear();
-            moments.resize(degree + 1, 0.0);
-            for (p, piece) in pieces.iter().enumerate().take(last + 1) {
-                let (cp, hp, terms) = (piece.centre, piece.half, piece.terms);
-                let top = 2 * terms + degree;
-                if whole || p < last {
-                    let mut x = hp;
-                    for (n, v) in powers.iter_mut().enumerate().take(top) {
-                        *v = if n % 2 == 0 { 2.0 * x / (n + 1) as f64 } else { 0.0 };
-                        x *= hp;
-                    }
-                } else {
-                    let sigma = upto - cp;
-                    let (mut x, mut y) = (sigma, -hp);
-                    for (n, v) in powers.iter_mut().enumerate().take(top) {
-                        *v = (x - y) / (n + 1) as f64;
-                        x *= sigma;
-                        y *= -hp;
-                    }
-                }
-                for (a, (sums, z)) in axes.iter_mut().enumerate() {
-                    let k = &piece.series[a][..terms];
-                    let scale = self.axes[a].scale();
-                    sums[0] += (0..terms).map(|n| k[n] * powers[n]).sum::<f64>();
-                    sums[1] += (0..terms).map(|n| k[n] * (0..terms).map(|m| k[m] * powers[n + m]).sum::<f64>()).sum::<f64>();
-                    // w_j about c_p in units of S, then to c
-                    let w = &mut moments[..z.len()];
-                    let mut unit = 1.0;
-                    for (j, wj) in w.iter_mut().enumerate() {
-                        *wj = unit * (0..terms).map(|n| k[n] * powers[n + j]).sum::<f64>();
-                        unit /= scale;
-                    }
-                    let b = (cp - c) / scale;
-                    for (kk, zk) in z.iter_mut().enumerate() {
-                        let mut bp = 1.0;
-                        let mut acc = 0.0;
-                        for j in (0..=kk).rev() {
-                            acc += self.binomial[kk][j] * bp * w[j];
-                            bp *= b;
-                        }
-                        *zk += acc;
-                    }
-                    *work += (terms * terms + terms * (z.len() + 1) + z.len() * z.len()) as f64;
-                }
-            }
-        }
-        out.centre = c;
-        out.length = upto - from;
     }
 
     /// A stretch's moments z about its centre c added to origin q's of axis a: with y = (t − c)/S + b,
@@ -334,26 +285,20 @@ impl Windows {
         }
         // The whole stretch first (its pieces kept), then the ends inside it on the same pieces.
         let mut area = std::mem::take(&mut self.area);
-        {
-            let Area { whole, pieces, powers, moments, .. } = &mut area;
-            self.stretch(from, to, path, work, whole, pieces, powers, moments);
-        }
-        self.area = area;
+        self.stretch(from, to, path, work, &mut area);
         let t1 = motion_core::parts::mark(motion_core::parts::Part::WindowsStretch, t0);
-        self.read_ends(reads, to, Some((from, work)));
-        let area = std::mem::take(&mut self.area);
-        let whole = &area.whole;
+        self.read_ends(reads, to, Some((from, &mut area, &mut *work)));
         let t2 = motion_core::parts::mark(motion_core::parts::Part::WindowsEnds, t1);
         for a in 0..3 {
-            let ([one, two], z) = &whole.axes[a];
+            let ([one, two], z) = &area.whole[a];
             let r = self.axes[a].running;
-            self.axes[a].running = [r[0] + whole.length, r[1] + one, r[2] + two];
+            self.axes[a].running = [r[0] + (to - from), r[1] + one, r[2] + two];
             for o in 0..self.axes[a].origins.len() {
                 let (q, mut m) = std::mem::take(&mut self.axes[a].origins[o]);
-                self.shift(a, q, whole.centre, z, &mut m);
+                self.shift(a, q, area.centre, z, &mut m);
                 self.axes[a].origins[o] = (q, m);
             }
-            *work += (self.axes[a].origins.len() * (z.len() * z.len())) as f64;
+            *work += (self.axes[a].origins.len() * (z.len() * (z.len() + 1) / 2)) as f64;
         }
         self.area = area;
         motion_core::parts::mark(motion_core::parts::Part::WindowsShift, t2);
@@ -363,31 +308,96 @@ impl Windows {
     /// reach taking the running sums as they stand where `ended` (held to the end or lost: the held part), none
     /// where it ended unresolved or failed before an end.
     pub(crate) fn close(mut self, reads: &Reads, ended: bool) -> Vec<Option<AxisWindow>> {
-        (0..reads.windows.len())
-            .map(|i| {
-                let window = &reads.windows[i];
-                for side in 0..2 {
-                    if self.ends[i][side].is_none() {
-                        if !ended {
-                            return None;
-                        }
-                        self.ends[i][side] = Some(self.end_with(window, None));
-                    }
+        let mut values = Vec::with_capacity(reads.windows.len());
+        for (i, window) in reads.windows.iter().enumerate() {
+            let axis = &self.axes[window.axis];
+            let q = axis.origin(window.lower);
+            let (m, off) = (window.degree + 1, self.offsets[i]);
+            if !ended && !(self.read[i][0] && self.read[i][1]) {
+                values.push(None);
+                continue;
+            }
+            for side in 0..2 {
+                if !self.read[i][side] {
+                    self.running[i][side] = axis.running;
+                    axis.moments(q, &mut self.moments[off + side * m..off + (side + 1) * m]);
                 }
-                let [Some(lo), Some(hi)] = &self.ends[i] else { return None };
-                let axis = &self.axes[window.axis];
-                let q = axis.origin(window.lower);
-                Some(AxisWindow {
-                    lower: window.lower,
-                    origin: axis.centre(q),
-                    scale: if axis.grid.is_finite() { axis.scale() } else { 1.0 },
-                    one: hi.running[0] - lo.running[0],
-                    kappa: hi.running[1] - lo.running[1],
-                    kappa2: hi.running[2] - lo.running[2],
-                    moments: hi.moments.iter().zip(&lo.moments).map(|(h, l)| h - l).collect(),
-                })
-            })
-            .collect()
+            }
+            let [lo, hi] = &self.running[i];
+            let (lower, upper) = self.moments[off..off + 2 * m].split_at(m);
+            values.push(Some(AxisWindow {
+                lower: window.lower,
+                origin: axis.centre(q),
+                scale: if axis.grid.is_finite() { axis.scale() } else { 1.0 },
+                one: hi[0] - lo[0],
+                kappa: hi[1] - lo[1],
+                kappa2: hi[2] - lo[2],
+                moments: upper.iter().zip(lower).map(|(h, l)| h - l).collect(),
+            }));
+        }
+        values
+    }
+}
+
+/// The integrals over [from, upto] on lab axis a of the stretch whose pieces are `pieces` (`Windows::stretch`, begun
+/// at `from`), added into `sums` (∫κ, ∫κ²) and `z` (z_k = ∫κ((t − c)/S)^k dt about the centre c, k < z.len(); none
+/// where empty): on a piece about c_p, κ_a(c_p + σ) = Σ_n K_n σ^n and κ_a² = Σ_s Q_s σ^s give ∫κ, ∫κ² and
+/// w_j = ∫κ(σ/S)^j dσ by the powers' integrals P_n = ∫σ^n dσ over the piece's part in [from, upto], then
+/// z_k += Σ_{j ≤ k} C(k, j) b^{k−j} w_j, b = (c_p − c)/S. `whole`: every piece whole, P_n = 2h^{n+1}/(n + 1) (n even,
+/// else 0); otherwise the pieces before the one `upto` lies in whole and that one from its start to upto,
+/// P_n = (σ^{n+1} − (−h)^{n+1})/(n + 1), σ = upto − c_p -- the same series, exact to round-off on |σ| ≤ h. `work`
+/// takes the sums per piece.
+#[allow(clippy::too_many_arguments)]
+fn integrate(binomial: &[Vec<f64>], scale: f64, pieces: &[Piece], a: usize, (from, upto): (f64, f64), whole: bool, c: f64, sums: &mut [f64; 2], z: &mut [f64], powers: &mut Vec<f64>, w: &mut Vec<f64>, work: &mut f64) {
+    let Some(first) = pieces.first() else { return };
+    if !(upto > from) {
+        return;
+    }
+    // The piece `upto` lies in (the last where past them all); every piece before it whole.
+    let last = if whole { pieces.len() - 1 } else { ((((upto - from) / (2.0 * first.half)).floor().max(0.0)) as usize).min(pieces.len() - 1) };
+    let m = z.len();
+    w.clear();
+    w.resize(m, 0.0);
+    for (p, piece) in pieces.iter().enumerate().take(last + 1) {
+        let (cp, hp, terms) = (piece.centre, piece.half, piece.terms);
+        let top = (2 * terms - 1).max(terms + m);
+        powers.clear();
+        powers.resize(top, 0.0);
+        if whole || p < last {
+            let mut x = hp;
+            for (n, v) in powers.iter_mut().enumerate() {
+                *v = if n % 2 == 0 { 2.0 * x / (n + 1) as f64 } else { 0.0 };
+                x *= hp;
+            }
+        } else {
+            let sigma = upto - cp;
+            let (mut x, mut y) = (sigma, -hp);
+            for (n, v) in powers.iter_mut().enumerate() {
+                *v = (x - y) / (n + 1) as f64;
+                x *= sigma;
+                y *= -hp;
+            }
+        }
+        let (k, q) = (&piece.series[a][..terms], &piece.squares[a]);
+        sums[0] += (0..terms).map(|n| k[n] * powers[n]).sum::<f64>();
+        sums[1] += q.iter().zip(powers.iter()).map(|(x, y)| x * y).sum::<f64>();
+        // w_j about c_p in units of S, then to c
+        let mut unit = 1.0;
+        for (j, wj) in w.iter_mut().enumerate() {
+            *wj = unit * (0..terms).map(|n| k[n] * powers[n + j]).sum::<f64>();
+            unit /= scale;
+        }
+        let b = (cp - c) / scale;
+        for (kk, zk) in z.iter_mut().enumerate() {
+            let mut bp = 1.0;
+            let mut acc = 0.0;
+            for j in (0..=kk).rev() {
+                acc += binomial[kk][j] * bp * w[j];
+                bp *= b;
+            }
+            *zk += acc;
+        }
+        *work += (top + terms + q.len() + terms * m + m * (m + 1) / 2) as f64;
     }
 }
 
