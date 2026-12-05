@@ -28,15 +28,15 @@ export function nativeResult({states,initialIndex,timesUs,tolerance=POPULATION_T
 }
 /** A result's mean at T (the scene's default, 1 s, unless said). */
 export function entryAt(data,T=1e6){return data.meanHorizons.find(e=>e.horizonUs===T);}
-/** A contract-valid motion block on `samples` samples: per lab axis T (x, y, z: 30, 28 and 35 μK)
- * with its standard error, n̄, the trap
+/** A contract-valid motion block on `samples` samples: per lab axis T (x, y, z: 30, 28 and 35 μK),
+ * n̄, the trap
  * frequency and the distributions at the first and the last sample; the total temperature (31 μK)
  * with its standard error; the loss, rising by `loss` per sample from 0; the regime per sample, the
  * last outside it. */
 export function motionBlock(samples,loss=.1){
   const velocities=[-.1,-.05,0,.05,.1],positions=[-.4,-.2,0,.2,.4],p=[.1,.2,.4,.2,.1],series=value=>Array(samples).fill(value);
   const axes=make=>({x:make(),y:make(),z:make()});
-  return {axis:'3d',temperatureUK:{x:series(30),y:series(28),z:series(35)},temperatureErrorUK:axes(()=>series(1.5)),temperatureTotalUK:series(31),temperatureTotalErrorUK:series(.9),
+  return {axis:'3d',temperatureUK:{x:series(30),y:series(28),z:series(35)},temperatureTotalUK:series(31),temperatureTotalErrorUK:series(.9),
     meanOccupation:axes(()=>series(4.5)),trapFrequencyKHz:{x:100.5,y:100.5,z:19.3},lossProbability:Array.from({length:samples},(_,i)=>i*loss),
     classical:Array.from({length:samples},(_,i)=>i<samples-1),momentum:axes(()=>({velocitiesMps:velocities,samples:[0,samples-1],probabilities:[p,p]})),
     position:axes(()=>({positionsUm:positions,samples:[0,samples-1],probabilities:[p,p]})),trajectories:512,timeStepUs:.25};

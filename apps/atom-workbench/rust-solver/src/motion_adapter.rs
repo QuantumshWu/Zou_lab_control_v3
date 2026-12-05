@@ -119,7 +119,7 @@ fn result(request: &Request, initial: &[f64], solution: &Solution, groups: &[lat
             "scope": {"states": STATES, "samples": times.len(), "groups": groups.iter().map(|g| &g.name).collect::<Vec<_>>()}},
         "diagnostics": {"engine": ENGINE, "traceError": trace, "initialStateError": initial_error, "elapsedMs": started.elapsed().as_secs_f64() * 1000.,
             "method": solution.method, "approximations": approximations(&solution.approximations, &solution.totals, &solution.notes)},
-        "motion": {"axis": "3d", "temperatureUK": per_axis(&solution.temperature_uk), "temperatureErrorUK": per_axis(&solution.temperature_errors_uk),
+        "motion": {"axis": "3d", "temperatureUK": per_axis(&solution.temperature_uk),
             "temperatureTotalUK": solution.temperature_total_uk, "temperatureTotalErrorUK": solution.temperature_total_errors_uk,
             "meanOccupation": per_axis(&solution.mean_occupation),
             "trapFrequencyKHz": json!({"x": solution.trap_frequency_khz[0], "y": solution.trap_frequency_khz[1], "z": solution.trap_frequency_khz[2]}),
@@ -373,7 +373,6 @@ mod tests {
         let initial: Vec<f64> = (0..STATES).map(|i| request.initial_density[(i, i)].re).collect();
         let mut solution = engine::solve(&request, &mut |_| {}).unwrap();
         solution.temperature_uk[2] = [None; 3];
-        solution.temperature_errors_uk[2] = [None; 3];
         solution.temperature_total_uk[2] = None;
         solution.temperature_total_errors_uk[2] = None;
         solution.mean_occupation[2] = [None; 3];
@@ -381,7 +380,7 @@ mod tests {
         let out = result(&request, &initial, &solution, &groups, None, Instant::now()).unwrap();
         assert!(out["populations"][2].is_array() && out["populations"][1].is_array());
         let motion = &out["motion"];
-        for key in ["temperatureUK", "meanOccupation", "temperatureErrorUK"] {
+        for key in ["temperatureUK", "meanOccupation"] {
             assert!(AXES.iter().all(|a| motion[key][a][2].is_null()), "{key}: {}", motion[key]);
         }
         for key in ["temperatureUK", "meanOccupation"] {

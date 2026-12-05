@@ -107,7 +107,6 @@ fn digest(s: &Solution) -> String {
     s.loss_probability.iter().for_each(|&x| f(x));
     s.temperature_uk.iter().flatten().for_each(|x| f(x.unwrap_or(f64::NAN)));
     s.temperature_total_uk.iter().for_each(|x| f(x.unwrap_or(f64::NAN)));
-    s.temperature_errors_uk.iter().flatten().for_each(|x| f(x.unwrap_or(f64::NAN)));
     f(s.time_step_us);
     f(s.trajectories as f64);
     s.beyond.iter().for_each(|&k| f(k as f64));
@@ -182,14 +181,13 @@ fn dump(s: &Solution, times: &[f64], file: &str) {
             out.push(',');
         }
         out += &format!(
-            "{{\"t\":{:e},\"P\":[{}],\"loss\":{:e},\"error\":{},\"rows_A\":{},\"T\":[{}],\"T_err\":[{}],\"T_total\":{},\"T_total_err\":{}}}",
+            "{{\"t\":{:e},\"P\":[{}],\"loss\":{:e},\"error\":{},\"rows_A\":{},\"T\":[{}],\"T_total\":{},\"T_total_err\":{}}}",
             times.get(k).copied().unwrap_or(f64::NAN),
             list(&s.populations[k]),
             s.loss_probability[k],
             opt(s.estimated_errors[k]),
             opt(rows_a[k]),
             s.temperature_uk[k].iter().map(|x| opt(*x)).collect::<Vec<_>>().join(","),
-            s.temperature_errors_uk[k].iter().map(|x| opt(*x)).collect::<Vec<_>>().join(","),
             opt(s.temperature_total_uk[k]),
             opt(s.temperature_total_errors_uk[k])
         );
