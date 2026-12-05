@@ -523,3 +523,30 @@ fn a_slot_within_the_room_leaves_the_step_by_its_bound() {
     eprintln!("kick error {:.2e} of {:.2e}, booked {claim:.2e} of {:.2e}", err, distance(truth, [0.0; 3]), force);
     assert!(err <= claim * force, "{err:e}");
 }
+
+#[test]
+fn filon_moments_match_a_fine_rule_on_any_piece_and_turn() {
+    // q_l = ∫_{c−h}^{c+h} P_l e^{iκt} against a Gauss rule far past the integrand's degree and turn
+    let (mut a, mut bes, mut bc, mut q, mut pl) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for &(c0, h) in &[(0.0, 1.0), (-0.6, 0.3), (0.45, 0.55), (0.9, 1e-3), (-0.2, 1e-9)] {
+        for &kappa in &[1e-6, 0.7, -3.0, 40.0, -900.0, 2500.0] {
+            for &m in &[1usize, 2, 7, 60, 150] {
+                shifted_legendre(c0, h, m, &mut a);
+                filon_moments(kappa, c0, h, m, &a, &mut bes, &mut bc, &mut q);
+                let k = (m + (kappa as f64).abs() as usize * 2 + 80) / 2 + 40;
+                let rule = crate::quadrature::rule(k);
+                let mut worst: f64 = 0.0;
+                for (l, ql) in q.iter().enumerate() {
+                    let mut r = C64::ZERO;
+                    for (x, w) in rule.nodes.iter().zip(&rule.weights) {
+                        let t = c0 + h * x;
+                        legendre(t, l + 1, &mut pl);
+                        r += C64::cis(kappa * t).scale(h * w * pl[l]);
+                    }
+                    worst = worst.max((*ql - r).norm_sqr().sqrt());
+                }
+                assert!(worst < 1e-11 * h.max(1e-300).min(1.0).max(1e-12) + 1e-13, "c {c0} h {h} κ {kappa} m {m}: {worst:e}");
+            }
+        }
+    }
+}

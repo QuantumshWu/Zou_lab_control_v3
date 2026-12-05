@@ -879,26 +879,114 @@ fn lagrange_sums(t: &[f64], w: &[f64], cr: &[f64], ci: Option<&[f64]>, rows: &mu
     }
 }
 
-/// q_l = ∫_{ua}^{ue} P_l(t)·e^{iκt} dt for l < m into `q`, by the K-point Gauss rule on [ua, ue]: the integrand is a
-/// polynomial of degree ≤ m − 1 times e^{iκ'x}, κ' = |κ|(ue − ua)/2 on the rule's [−1, 1], whose Legendre series past
-/// degree L = `tail_degree`(κ', tol) is within tol; K = ⌈(m + L)/2⌉ + 1 points integrate the rest exactly (2K − 1 ≥
-/// m − 1 + L). The whole interval's q_l is 2i^l j_l(κ) to that accuracy.
-fn filon_moments(kappa: f64, ua: f64, ue: f64, m: usize, tol: f64, q: &mut Vec<C64>, pl: &mut Vec<f64>) {
-    q.clear();
-    q.resize(m, C64::ZERO);
-    let (hw, c) = (0.5 * (ue - ua), 0.5 * (ue + ua));
-    if hw <= 0.0 {
+/// P_l(c + h·x) for l < m in the Legendre basis of x into `a`, row l (its l + 1 coefficients) at l(l + 1)/2: the
+/// three-term recurrence on coefficient vectors, y = c + h·x, x·P_k = ((k + 1)P_{k+1} + k·P_{k−1})/(2k + 1). A piece
+/// [c − h, c + h] of [−1, 1] keeps |P_l(y)| ≤ 1, so the coefficients stay within 2j + 1. ~3m² multiply-adds, once per
+/// piece for all its Filon pairs.
+fn shifted_legendre(c: f64, h: f64, m: usize, a: &mut Vec<f64>) {
+    let at = |l: usize| l * (l + 1) / 2;
+    a.clear();
+    a.resize(at(m), 0.0);
+    if m == 0 {
         return;
     }
-    let k = (m + tail_degree(kappa.abs() * hw, tol)).div_ceil(2) + 1;
-    let rule = crate::quadrature::rule(k);
-    for (x, w) in rule.nodes.iter().zip(&rule.weights) {
-        let t = c + hw * x;
-        let e = C64::cis(kappa * t).scale(hw * w);
-        legendre(t, m, pl);
-        for l in 0..m {
-            q[l] += e.scale(pl[l]);
+    a[0] = 1.0;
+    if m == 1 {
+        return;
+    }
+    a[1] = c;
+    a[2] = h;
+    for l in 1..m - 1 {
+        let (p, q, r) = (at(l - 1), at(l), at(l + 1));
+        let (f, g, d) = ((2 * l + 1) as f64, l as f64, 1.0 / (l + 1) as f64);
+        let (lo, hi) = a.split_at_mut(r);
+        let cur = |k: usize| if k <= l { lo[q + k] } else { 0.0 };
+        for j in 0..=l + 1 {
+            let xa = if j >= 1 { cur(j - 1) * j as f64 / (2 * j - 1) as f64 } else { 0.0 } + cur(j + 1) * (j + 1) as f64 / (2 * j + 3) as f64;
+            let prev = if j < l { lo[p + j] } else { 0.0 };
+            hi[j] = (f * (c * cur(j) + h * xa) - g * prev) * d;
         }
+    }
+}
+
+/// j_0 … j_{m−1}(x), x > 0, into `out`: Miller's backward recurrence j_{n−1} = (2n + 1)/x·j_n − j_{n+1} from a degree
+/// past which Σ(2n + 1)|j_n| is below 1e-20 (`tail_degree`), normalised by Σ(2n + 1)j_n² = 1 and signed by j_0 or j_1
+/// (the larger). Neutral where n < x, decaying beyond: accurate to rounding for every x; O(max(m, x)).
+fn spherical_bessel(x: f64, m: usize, out: &mut Vec<f64>) {
+    let top = m.max(tail_degree(x, 1e-20)) + 8;
+    out.clear();
+    out.resize(m, 0.0);
+    let (mut next, mut cur, mut sum) = (0.0f64, 1.0f64, 0.0f64);
+    let mut f1 = 0.0;
+    for n in (0..=top).rev() {
+        sum += (2 * n + 1) as f64 * cur * cur;
+        if n < m {
+            out[n] = cur;
+        }
+        if n == 1 {
+            f1 = cur;
+        }
+        if n == 0 {
+            break;
+        }
+        let prev = (2 * n + 1) as f64 / x * cur - next;
+        next = cur;
+        cur = prev;
+        if cur.abs() > 1e100 {
+            let s = 1e-100;
+            cur *= s;
+            next *= s;
+            f1 *= s;
+            sum *= s * s;
+            for o in out[n.min(m)..].iter_mut() {
+                *o *= s;
+            }
+        }
+    }
+    let f0 = cur;
+    let (j0, j1) = (x.sin() / x, x.sin() / (x * x) - x.cos() / x);
+    let sign = if j0.abs() >= j1.abs() { j0 * f0 } else { j1 * f1 };
+    let norm = sum.sqrt().recip().copysign(sign);
+    for o in out.iter_mut() {
+        *o *= norm;
+    }
+}
+
+/// q_l = ∫_{c−h}^{c+h} P_l(t)·e^{iκt} dt for l < m into `q`, exactly to rounding: t = c + h·x turns it into
+/// h·e^{iκc}·Σ_j A_lj·∫_{−1}^{1} P_j(x)e^{iκhx}dx, A the piece's `shifted_legendre` and ∫P_j e^{iκ'x} = 2i^j j_j(κ')
+/// (`spherical_bessel`; at κ' = 0, 2δ_j0). O(max(m, |κ|h)) for the Bessel values and m²/2 for the sums, whatever κ.
+#[allow(clippy::too_many_arguments)]
+fn filon_moments(kappa: f64, c: f64, h: f64, m: usize, a: &[f64], bes: &mut Vec<f64>, bc: &mut Vec<C64>, q: &mut Vec<C64>) {
+    q.clear();
+    q.resize(m, C64::ZERO);
+    if h <= 0.0 {
+        return;
+    }
+    let x = kappa.abs() * h;
+    bc.clear();
+    if x > 0.0 {
+        spherical_bessel(x, m, bes);
+        // 2(i·sgn κ)^j j_j(|κ|h)
+        let s = kappa.signum();
+        let mut ph = C64::real(2.0);
+        for &b in bes.iter() {
+            bc.push(ph.scale(b));
+            ph = C64::new(-s * ph.im, s * ph.re);
+        }
+    } else {
+        bc.resize(m, C64::ZERO);
+        if m > 0 {
+            bc[0] = C64::real(2.0);
+        }
+    }
+    let unit = C64::cis(kappa * c).scale(h);
+    for l in 0..m {
+        let row = &a[l * (l + 1) / 2..l * (l + 1) / 2 + l + 1];
+        let mut acc = C64::ZERO;
+        for (r, b) in row.iter().zip(bc.iter()) {
+            acc += b.scale(*r);
+        }
+        q[l] = unit * acc;
     }
 }
 
@@ -1062,6 +1150,10 @@ pub(crate) struct Kernel {
     sorted: Vec<f64>,
     pw: Vec<C64>,
     q: Vec<C64>,
+    /// The Filon pieces' `shifted_legendre` table, Bessel values and the moments' factors.
+    shift: Vec<f64>,
+    bes: Vec<f64>,
+    bc: Vec<C64>,
     pl: Vec<f64>,
     il_a: Vec<f64>,
     il_e: Vec<f64>,
@@ -1931,6 +2023,8 @@ impl Kernel {
         // the Filon pairs
         let nfp = self.filon.len();
         if nfp > 0 {
+            let (c, h) = (0.5 * (ue + ua), 0.5 * (ue - ua));
+            shifted_legendre(c, h, m, &mut self.shift);
             self.pw.clear();
             self.pw.resize(nfp * m, C64::ZERO);
             for fi in 0..nfp {
@@ -1942,7 +2036,7 @@ impl Kernel {
                         self.pw[fi * m + i] = self.pw[rj * m + i].conj();
                     }
                 } else {
-                    filon_moments(-delta * tau * 0.5, ua, ue, m, inp.tol, &mut self.q, &mut self.pl);
+                    filon_moments(-delta * tau * 0.5, c, h, m, &self.shift, &mut self.bes, &mut self.bc, &mut self.q);
                     self.il_a.clear();
                     self.il_a.extend(self.q.iter().map(|c| c.re));
                     self.il_e.clear();
