@@ -18,8 +18,9 @@
 //!    one room b; the cap the cheapest open one. The bounds are assumed from x0 (`predict`) and checked on what the
 //!    walk saw, from the step's start and after every jump from the new state (`account`); where they do not fit the
 //!    same walk goes again with the cap raised or fewer drops (`settle`): the rule's order is set by the account.
-//!    Where no term stays on the nodes (no coupling slot, or every entry off) the walk is the closed form (LIMIT_F
-//!    §52.1.1): y constant, the states and the law exact, every pair by exact moments or on the nodes;
+//!    Where no term stays on the walk (no coupling slot, or every entry off) y is constant: the states and the law
+//!    exact (LIMIT_F §52.1.1). With no term in the table at all the walk lays no nodes, and each piece's own rule is
+//!    laid on the piece when it is read (`walk`, `sums_on`);
 //! 5. the kick contracted with V†∂G_kV once; the survival law the norm's log (an identity of the no-jump evolution);
 //!    the states at any time from the node store.
 //!
@@ -29,8 +30,9 @@
 //! sums by the partial integration weights W_i(u_e) − W_i(u_a) of the same nodes (`sums_on`; the whole step,
 //! u_a = −1 and u_e = 1, gives the plain Gauss weights bit for bit), the states and the law (`x_at`). After a jump at
 //! s_a the same gaps carry the new state forward and back over every node (`restart`) and the next piece is read the
-//! same way. Every piece of every step goes this one way, whatever the number of jumps, states, blocks, pairs, slots
-//! or nodes: no piece is walked again by a second kernel, and no size is refused.
+//! same way; where y is constant the store is laid on the piece itself, the same walk on [s_a, s_e]. Every piece of
+//! every step goes this one way, whatever the number of jumps, states, blocks, pairs, slots or nodes: no piece is
+//! walked again by a second kernel, and no size is refused.
 //!
 //! **Layout.** The states block after block, a block's matrices column-major and the blocks' matrices one after
 //! another (`Lay`). Every per-node operation is a loop over blocks and columns with the rows four at a time (`F4`;
@@ -1299,8 +1301,15 @@ pub(crate) struct Kernel {
     /// The term table (`terms`): every coupling entry of the walk, and per entry whether it is off the nodes.
     pub terms: Vec<Term>,
     off: Vec<bool>,
-    /// The cap: entries and pairs turning faster than it are off the nodes (`allocate`).
+    /// The cap: entries and pairs turning faster than it are off the nodes (`allocate`); at it the fastest kick entry
+    /// on the nodes and the decay spread (a piece's own rule, `piece_points`).
     pub cap: f64,
+    ck: f64,
+    decay: f64,
+    /// No term in the table: each piece's nodes laid on the piece (`walk`).
+    on_piece: bool,
+    /// The span [s0, s1] the store's rule is laid on (`walk_nodes`).
+    span: (f64, f64),
     /// What the account reads of the walk (`seen_node`), and what the allocation assumes (`predict`).
     seen: Seen,
     seen_a: Seen,
@@ -1672,15 +1681,68 @@ impl Kernel {
     /// `run` on a step already decomposed and tabled (`decompose`, `terms`): the account's assumptions from x0
     /// (`predict`), the allocation (`allocate`), the walk (`walk_nodes`), the account on what it saw (`settle`) --
     /// again with the allocation widened until the account fits the room b.
+    /// With no term in the table y is constant and x(s) = V·E(s)·y is closed form at any s: the walk has nothing to
+    /// carry, so it lays no nodes (`open`), and each piece's nodes are laid on the piece itself when it is read
+    /// (`sums_on`), its rule the Gauss rule of its own length.
     pub fn walk(&mut self, inp: &StepIn) {
         self.predict(inp);
+        self.on_piece = self.terms.is_empty();
         let mut floor = f64::NEG_INFINITY;
         loop {
             self.allocate(inp, floor);
-            self.walk_nodes(inp);
+            self.from_start(inp);
+            if self.on_piece {
+                self.wk.fit(self.lay.ns, self.lay.npp, inp.gk.len());
+                self.open(inp);
+                return;
+            }
+            self.walk_nodes(inp, 0.0, inp.tau);
             if self.settle(inp, inp.tau, &mut floor) {
                 break;
             }
+        }
+    }
+
+    /// The walk's start: the state x0 at s = 0 (y from `predict`), its ‖x0‖².
+    fn from_start(&mut self, inp: &StepIn) {
+        self.s_from = 0.0;
+        self.norm0 = inp.x0.iter().map(|c| c.norm_sqr()).sum();
+    }
+
+    /// The store of a step whose y is constant (`walk`), from s_from on: the start and the end, ln N(τ)/N(s_from)
+    /// closed form (the jump time's bracket, `jump_time`); no rests.
+    fn open(&mut self, inp: &StepIn) {
+        let ns = self.lay.ns;
+        self.walk_err = 0.0;
+        self.rem_err = 0.0;
+        for (j, &p) in self.lay.perm.iter().enumerate() {
+            (self.wk.yr[j], self.wk.yi[j]) = (self.y[p].re, self.y[p].im);
+        }
+        size(&mut self.node_y, 4 * ns);
+        for i in 0..2 {
+            self.node_y[i * 2 * ns..i * 2 * ns + ns].copy_from_slice(&self.wk.yr[..ns]);
+            self.node_y[i * 2 * ns + ns..(i + 1) * 2 * ns].copy_from_slice(&self.wk.yi[..ns]);
+        }
+        self.node_s.clear();
+        self.node_s.extend([self.s_from, inp.tau]);
+        self.node_ln.clear();
+        self.node_ln.push(0.0);
+        self.node_small.clear();
+        let law = self.ln_norm_at(inp, 0, inp.tau, None);
+        self.node_ln.push(law);
+        self.law = law;
+    }
+
+    /// The rule of a piece of half-length `half` laid on the piece itself (`on_piece`): the Gauss rule of the kick
+    /// entries on the nodes and the decay, 0.5L·(c_k + decay), and for the Filon entries their envelopes'
+    /// interpolation, 0.5L·decay (`allocate`, its cap).
+    fn piece_points(&self, half: f64) -> usize {
+        let table = self.table.as_ref().unwrap();
+        let m = table.gauss_points(half * (self.ck + self.decay));
+        if self.koff.is_empty() {
+            m
+        } else {
+            m.max(table.interp_points(half * self.decay))
         }
     }
 
@@ -1828,7 +1890,7 @@ impl Kernel {
         let table = self.table.as_ref().unwrap();
         let room = inp.tol;
         let (mut ti, mut pi, mut ki, mut pk, mut wsum, mut rsum) = (0usize, 0usize, 0usize, 0usize, 0.0f64, 0.0f64);
-        let (mut best_cost, mut cap, mut m_best) = (f64::INFINITY, self.cands[0], 3usize);
+        let (mut best_cost, mut cap, mut m_best, mut ck_best) = (f64::INFINITY, self.cands[0], 3usize, 0.0f64);
         for &c in &self.cands {
             while ti < nt && terms[self.tord[ti]].omega.re.abs() > c {
                 wsum += self.tw[self.tord[ti]];
@@ -1870,7 +1932,12 @@ impl Kernel {
             while pk < np && self.pkey[self.pkord[pk]] > c {
                 pk += 1;
             }
-            let mut m = table.gauss_points(0.5 * tau * (ck + 2.0 * w + decay)).max(table.interp_points(0.5 * tau * (ck + decay)));
+            // a piece read from the walk by partial weights needs the kick entries' phases interpolated; a piece with
+            // its own rule (`on_piece`) the Gauss rule alone
+            let mut m = table.gauss_points(0.5 * tau * (ck + 2.0 * w + decay));
+            if !self.on_piece {
+                m = m.max(table.interp_points(0.5 * tau * (ck + decay)));
+            }
             if nf > 0.0 {
                 m = m.max(table.interp_points(0.5 * tau * (2.0 * w + decay)));
             }
@@ -1879,11 +1946,12 @@ impl Kernel {
             let npf = (pk as f64).min(nf);
             let cost = WALK_CYCLES * mf * (40.0 + (nk - ki) as f64) + mf * mf + npf * 2.0 * FILON_M2 * mf * mf + nf * 2.0 * mf;
             if cost < best_cost {
-                (best_cost, cap, m_best) = (cost, c, m);
+                (best_cost, cap, m_best, ck_best) = (cost, c, m, ck);
             }
         }
         self.cap = cap;
         self.points = m_best;
+        (self.ck, self.decay) = (ck_best, decay);
         // every pair's ρ̂ on the nodes; the pairs with a kick entry off them, their envelopes stored (`koff`)
         self.kept.clear();
         self.kept.extend_from_slice(&self.pairs);
@@ -2037,12 +2105,15 @@ impl Kernel {
         false
     }
 
-    /// The walk over the step's nodes from x0 on the allocation as it stands (`allocate`): the rule, the phases, the
-    /// node store, the walk's rests and what the account reads (`seen_node`).
-    fn walk_nodes(&mut self, inp: &StepIn) {
+    /// The walk over the nodes of [s0, s1] from y at s0 (`y`, ‖x(s0)‖² = `norm0`, s_from = s0) on the allocation as it
+    /// stands (`allocate`): the rule laid on [s0, s1], the phases, the node store, the walk's rests and what the account
+    /// reads (`seen_node`).
+    fn walk_nodes(&mut self, inp: &StepIn, s0: f64, s1: f64) {
         self.walk_err = 0.0;
         self.rem_err = 0.0;
         let tau = inp.tau;
+        let half = 0.5 * (s1 - s0);
+        self.span = (s0, s1);
         let kc = inp.gk.len();
         let slots = inp.grads.len();
         let (ns, npp) = (self.lay.ns, self.lay.npp);
@@ -2057,13 +2128,15 @@ impl Kernel {
         self.times.clear();
         self.weights.clear();
         for (t, wt) in self.g_t.iter().zip(&self.g_w) {
-            self.times.push(0.5 * tau * (t + 1.0));
-            self.weights.push(0.5 * tau * wt);
+            self.times.push(s0 + half * (t + 1.0));
+            self.weights.push(half * wt);
         }
-        let mid_at = self.times.partition_point(|&t| t < 0.5 * tau);
-        self.times.insert(mid_at, 0.5 * tau);
-        self.weights.insert(mid_at, -1.0);
-        self.times.push(tau);
+        if s0 < 0.5 * tau && 0.5 * tau < s1 {
+            let mid_at = self.times.partition_point(|&t| t < 0.5 * tau);
+            self.times.insert(mid_at, 0.5 * tau);
+            self.weights.insert(mid_at, -1.0);
+        }
+        self.times.push(s1);
         self.weights.push(-2.0);
         let nt = self.times.len();
         self.gauss_of.clear();
@@ -2115,9 +2188,8 @@ impl Kernel {
         }
         self.small_prev.clear();
         self.small_prev.resize(self.small.len(), C64::ONE);
-        let norm0: f64 = inp.x0.iter().map(|c| c.norm_sqr()).sum();
-        self.norm0 = norm0;
-        self.s_from = 0.0;
+        let norm0 = self.norm0;
+        self.s_from = s0;
         // the store, every node's place made once: node i's M, the gap (s_{i−1}, s_i]'s Ω₁, A at node i, y, E; the pair
         // stores with `LANES` places after the last node's, so that every node's pairs read as `Work`'s (`pairs_at`)
         let (w2, nodes) = (2 * npp, nt + 1);
@@ -2145,19 +2217,26 @@ impl Kernel {
                 self.gap_a[npp + sm.pi] += sm.g.im;
             }
         }
-        self.node_s.push(0.0);
+        self.node_s.push(s0);
         self.node_ln.push(0.0);
         self.node_y[..ns].copy_from_slice(&wk.yr[..ns]);
         self.node_y[ns..2 * ns].copy_from_slice(&wk.yi[..ns]);
         self.node_small.extend_from_slice(&self.small_prev);
-        self.node_e[..ns].fill(1.0);
-        self.node_e[ns..2 * ns].fill(0.0);
+        if s0 == 0.0 {
+            self.node_e[..ns].fill(1.0);
+            self.node_e[ns..2 * ns].fill(0.0);
+        } else {
+            // a store laid on a piece (`on_piece`, no coupling: nothing above reads the phases at s0)
+            phases_at(l, &self.lam, inp, s0, wk);
+            self.node_e[..ns].copy_from_slice(&wk.er[..ns]);
+            self.node_e[ns..2 * ns].copy_from_slice(&wk.ei[..ns]);
+        }
         let inv0 = 1.0 / norm0.sqrt();
         self.seen.reset(inp.n);
         self.prev.clear();
         self.prev.resize(ns, C64::ZERO);
         seen_node(&mut self.seen, &mut self.prev, l, (&wk.yr, &wk.yi), (&self.node_e[..ns], &self.node_e[ns..2 * ns]), norm0, inv0, &self.colsum, true);
-        let mut s_prev = 0.0;
+        let mut s_prev = s0;
         let mut gauss_i = 0usize;
         for ti in 0..nt {
             let s = self.times[ti];
@@ -2320,12 +2399,16 @@ impl Kernel {
         }
         let (mut sb, mut fb) = (self.node_s[ib], self.node_ln[ib] - target);
         let mut side = 0i32;
-        let mut s = sa;
-        for _ in 0..40 {
-            s = (sa * fb - sb * fa) / (fb - fa);
+        // the bracket shrinks every round (Illinois); the search ends within the tolerances, or where the round-off
+        // leaves the bracket no point inside
+        let s = loop {
+            let s = (sa * fb - sb * fa) / (fb - fa);
+            if !(s > sa && s < sb) {
+                break s;
+            }
             let f = self.ln_norm_at(inp, ia, s, None) - target;
             if f.abs() < 1e-13 || (sb - sa) < tol_s {
-                break;
+                break s;
             }
             if f > 0.0 {
                 sa = s;
@@ -2342,7 +2425,7 @@ impl Kernel {
                 }
                 side = -1;
             }
-        }
+        };
         Some(s)
     }
 
@@ -2353,7 +2436,13 @@ impl Kernel {
     /// Filon envelopes are the new state's. Its rests into `rem_err`. The next piece is then read as the first was.
     /// The account is the new state's, on what the carry saw from s_a on (`settle`); where it does not fit b the
     /// allocation is widened and the same walk goes again (`allocate`, `walk_nodes`), then the carry.
+    /// With y constant (`on_piece`) there is nothing to carry: the new state's y and ‖x(s_a)‖², the store from s_a
+    /// on (`open`); its piece's nodes and account come when it is read (`sums_on`).
     pub fn restart(&mut self, inp: &StepIn, sa: f64, x: &[C64]) {
+        if self.on_piece {
+            self.restart_constant(inp, sa, x);
+            return;
+        }
         let mut floor = f64::NEG_INFINITY;
         loop {
             self.carry(inp, sa, x);
@@ -2361,8 +2450,27 @@ impl Kernel {
                 break;
             }
             self.allocate(inp, floor);
-            self.walk_nodes(inp);
+            self.from_start(inp);
+            self.walk_nodes(inp, 0.0, inp.tau);
         }
+    }
+
+    /// `restart` with y constant: y = E(s_a)⁻¹∘W x, ‖x(s_a)‖² = ‖V·E(s_a)∘y‖², s_from = s_a, the store from s_a on.
+    fn restart_constant(&mut self, inp: &StepIn, sa: f64, x: &[C64]) {
+        let n = inp.n;
+        self.s_from = sa;
+        let (ns, npp, kc) = (self.lay.ns, self.lay.npp, inp.gk.len());
+        self.wk.fit(ns, npp, kc);
+        phases_at(&self.lay, &self.lam, inp, sa, &mut self.wk);
+        let (l, wk) = (&self.lay, &mut self.wk);
+        for (j, &a) in l.perm.iter().enumerate() {
+            let b = &inp.blocks[self.block_of[a]];
+            let acc = b.iter().fold(C64::ZERO, |s, &p| s.mul_add(self.w[a * n + p], x[p]));
+            self.y[a] = acc * C64::new(wk.ir[j], wk.ii[j]);
+            (wk.yr[j], wk.yi[j]) = (self.y[a].re, self.y[a].im);
+        }
+        self.norm0 = state_at(l, &self.v_r, &self.v_i, wk);
+        self.open(inp);
     }
 
     /// `restart`'s carry of the new state over the store.
@@ -2551,19 +2659,34 @@ impl Kernel {
     /// envelope's Legendre coefficients (`envelope_coefficients`), q_l = ∫_{u_a}^{u_e} P_l e^{iκt} (`filon_moments`),
     /// κ = −ϖτ/2 -- or, with fewer pairs than frequencies on the piece, the same sum in the piece's own basis,
     /// h·e^{iκc}·Σ_j d_j·∫_{−1}^{1} P_j e^{iκhx}, d the coefficients taken to the piece (`to_piece`, `bessel_factors`).
+    /// With y constant (`on_piece`) the piece's own rule is laid on it first, the state closed form at its nodes, and the
+    /// account is the piece's (`settle`, the allocation widened where it does not fit b).
     pub fn sums_on(&mut self, inp: &StepIn, sa: f64, se: f64) {
+        if self.on_piece {
+            let mut floor = f64::NEG_INFINITY;
+            loop {
+                self.points = self.piece_points(0.5 * (se - sa));
+                self.walk_nodes(inp, sa, se);
+                if self.settle(inp, se - sa, &mut floor) {
+                    break;
+                }
+                self.allocate(inp, floor);
+            }
+        }
         let n = inp.n;
         let nn = n * n;
         let npp = self.lay.npp;
         let slots = inp.grads.len();
         let m = self.points;
-        let tau = inp.tau;
-        let (ua, ue) = (2.0 * sa / tau - 1.0, 2.0 * se / tau - 1.0);
+        let (s0, s1) = self.span;
+        let (len, half) = (s1 - s0, 0.5 * (s1 - s0));
+        let (ua, ue) = (2.0 * (sa - s0) / len - 1.0, 2.0 * (se - s0) / len - 1.0);
+        let whole = sa == s0 && se == s1;
         fit(&mut self.wpart, m);
-        if sa == 0.0 && se == tau {
-            // the whole step: ∫_{−1}^{1} P_l = 2δ_l0, the Gauss weights themselves
+        if whole {
+            // the whole span: ∫_{−1}^{1} P_l = 2δ_l0, the Gauss weights themselves
             for (w, gw) in self.wpart.iter_mut().zip(&self.g_w[..m]) {
-                *w = 0.5 * tau * gw;
+                *w = half * gw;
             }
         } else {
             // W_i = (τ/2)·w_i Σ_l ((2l + 1)/2)·P_l(t_i)·(I_l(u_e) − I_l(u_a)), degree by degree over the nodes
@@ -2574,7 +2697,7 @@ impl Kernel {
             }
             lagrange_sums(&self.g_t[..m], &self.g_w[..m], &self.il_e, &mut self.lrow, &mut self.wpart);
             for w in self.wpart.iter_mut() {
-                *w *= 0.5 * tau;
+                *w *= half;
             }
         }
         // the norm entries carried to first order (`account`): at each node 1/N_s = 1/(N − N_f), N_f/N = Σ Re(M_ab·ρ̂_ab*)
@@ -2678,7 +2801,6 @@ impl Kernel {
                 }
             }
             let (c, h) = (0.5 * (ue + ua), 0.5 * (ue - ua));
-            let whole = sa == 0.0 && se == tau;
             // moments per frequency (m²/2 each), or the coefficients per pair taken to the piece (m²/2 each)
             let per_pair = whole || own < self.fcache.len();
             if !whole {
@@ -2704,7 +2826,7 @@ impl Kernel {
             }
             self.pw.clear();
             for f in 0..self.fcache.len() {
-                let kappa = -self.fcache[f].0 * tau * 0.5;
+                let kappa = -self.fcache[f].0 * half;
                 self.fcache[f].1 = self.pw.len();
                 if per_pair {
                     bessel_factors(kappa, h, m, &mut self.bes, &mut self.bc);
@@ -2727,10 +2849,10 @@ impl Kernel {
                     acc = acc.mul_add(if conj { v.conj() } else { *v }, *cl);
                 }
                 if per_pair {
-                    acc = acc * C64::cis(-om * tau * 0.5 * c).scale(h);
+                    acc = acc * C64::cis(-om * half * c).scale(h);
                 }
                 let ph = if k == 0 { C64::ONE } else { inp.gk[k - 1].2 };
-                self.sums[k * nn + a * n + b] += C64::cis(-om * tau * 0.5).scale(0.5 * tau) * acc * ph;
+                self.sums[k * nn + a * n + b] += C64::cis(-om * (s0 + half)).scale(half) * acc * ph;
             }
         }
         // each carried norm entry's resonant term with its own pair (slot 0, unless that kick entry left the kick):

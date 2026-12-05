@@ -22,12 +22,6 @@ use motion_atom::{Depths, Quadratic, GROUND};
 use motion_core::{Purpose, Stream, Vec3, Work, C64, COMPLEX, ELEMENTARY};
 use motion_model::{Making, Model, Node, Walked};
 
-/// The pieces (stretches between jumps) one step may take before it is refused and halved. Basis: a guard against a
-/// step that never ends, not an accuracy setting -- pieces ≈ 1 + R·τ for a jump rate R, and a step the pilot's τ/2τ
-/// read lets stand has R·τ ≪ 1; a step past 10⁴ jumps is halved (`trajectory::advance`) until it fits, the same
-/// trajectory at a shorter step.
-const MOST_PIECES: usize = 10_000;
-
 /// A jump's time is found to this share of the step, and a piece that ends this close to the step's end ends it
 /// (dimensionless). Basis: 4500 u, above the root finder's round-off on a log-norm of order one, and eight orders below
 /// the kernel's tolerance (`units::KERNEL_TOLERANCE`), so the time it moves (≤ 10⁻¹²·τ per jump) books nothing.
@@ -437,13 +431,10 @@ impl Step {
         let fraction = |t: f64| (t - tm) / tau;
         let mut next_stop = 0usize;
         let mut buf: Vec<C64> = Vec::with_capacity(n);
-        let mut pieces = 0usize;
         tp = parts::mark(Part::SetUp, tp);
+        // as many pieces as the step has jumps (≈ 1 + R·τ for a jump rate R): each jump moves the time on, or the step
+        // is refused (below)
         loop {
-            pieces += 1;
-            if pieces > MOST_PIECES {
-                return Err(refuse("内核的这一步走不到头（超过一万段）".into()));
-            }
             parts::mark(Part::SetUp, tp);
             let outcome = KERNELS.with(|kk| {
                 let mut q = parts::now();
@@ -540,6 +531,9 @@ impl Step {
             log_threshold = stream.uniform().ln();
             x_a = photon.state;
             law_a = 0.0;
+            if !(s_a + sj > s_a) {
+                return Err(refuse("跳的时刻没有向前".into()));
+            }
             s_a += sj;
             let at_jump: Vec3 = std::array::from_fn(|a| kh[a] + jump_kick[a]);
             let (loss, _) = model.scene().loss_energy(&ctx.depths, &rh, &at_jump, &ctx.ground_populations(&x_a));
