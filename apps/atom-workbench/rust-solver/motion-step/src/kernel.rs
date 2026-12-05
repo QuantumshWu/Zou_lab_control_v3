@@ -1219,14 +1219,18 @@ fn carried_residuals(out: &mut Vec<f64>, pairs: &[(usize, usize)], off: impl Fn(
             continue;
         }
         let d = (lam[a] - lam[b]).re;
-        let mut cross = 0.0;
-        for (ke, (&w, &sg)) in kfreq.iter().zip(sig).enumerate() {
-            if ke == e * slots {
-                continue;
+        // min(1, 2/x) = 2/max(x, 2), four lanes apart; the pair's own entry (e, 0) out after
+        let share = |w: f64, sg: f64| sg * 2.0 / ((w - d).abs() * span).max(2.0);
+        let mut acc = [0.0f64; 4];
+        let (wc, sc) = (kfreq.chunks_exact(4), sig.chunks_exact(4));
+        let (wr, sr) = (wc.remainder(), sc.remainder());
+        for (w4, s4) in wc.zip(sc) {
+            for j in 0..4 {
+                acc[j] += share(w4[j], s4[j]);
             }
-            let x = (w - d).abs() * span;
-            cross += sg * if x > 2.0 { 2.0 / x } else { 1.0 };
         }
+        let rest: f64 = wr.iter().zip(sr).map(|(&w, &sg)| share(w, sg)).sum();
+        let cross = (acc[0] + acc[1] + acc[2] + acc[3] + rest - share(kfreq[e * slots], sig[e * slots])).max(0.0);
         out.push(metric[e] * zh[a] * zh[b] * (cross + ringc * eps) * g);
     }
 }
@@ -1759,6 +1763,17 @@ impl Kernel {
             self.rw.push(ringc * self.metric[e] * zz);
             for k in 0..slots {
                 self.sig.push(self.kf[e * slots + k] * zz * unit);
+            }
+        }
+        // where the ring of every norm entry does not fit, each may be carried to first order (`account`): it books the
+        // smaller of its ring and its carried residual, the residual with every cross term in and ε of every norm entry
+        // (a bound at any cap)
+        let ring_all: f64 = self.rw.iter().sum();
+        if !(ring_all <= inp.tol) {
+            let eps_all: f64 = self.pairs.iter().enumerate().map(|(e, &(a, b))| self.metric[e] * sa.zh[a] * sa.zh[b]).sum();
+            carried_residuals(&mut self.rw2, &self.pairs, |_| true, &self.lam, &self.metric, &self.kfreq, &self.sig, &sa.zh, ringc, eps_all, tau);
+            for (r, c) in self.rw.iter_mut().zip(&self.rw2) {
+                *r = r.min(*c);
             }
         }
         // the kick entries ranked by their bound, for the Fenwick sums
