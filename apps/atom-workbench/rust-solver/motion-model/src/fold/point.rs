@@ -144,10 +144,18 @@ impl Cache {
 impl Point {
     /// N1 (§7.2). Work: per beam its amplitude, per factor a few `COMPLEX`.
     pub fn of(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64) -> (Point, Work) {
+        let mut point = Point::default();
+        let work = Point::of_into(plan, scene, r, kappa, t, &mut point, &mut Vec::new());
+        (point, work)
+    }
+
+    /// N1 into `point`, its buffers reused (`of`'s numbers); `amps` the beams' amplitudes' work area. Work: `of`'s.
+    pub fn of_into(plan: &FoldPlan, scene: &Scene, r: Vec3, kappa: Vec3, t: f64, point: &mut Point, amps: &mut Vec<Option<(C64, [C64; 3])>>) -> Work {
         let beams = scene.light().field.beams();
         let tw = scene.light().trap_beam;
         let mut work = Work::default();
-        let mut amps: Vec<Option<(C64, [C64; 3])>> = vec![None; beams.len()];
+        amps.clear();
+        amps.resize(beams.len(), None);
         let mut amp = |l: usize, work: &mut Work| -> (C64, [C64; 3]) {
             if let Some(v) = amps[l] {
                 return v;
@@ -158,7 +166,8 @@ impl Point {
             (a.a, a.gradient)
         };
         let atoms = &plan.atoms;
-        let mut factors = Vec::with_capacity(atoms.factor_kinds.len());
+        let factors = &mut point.factors;
+        factors.clear();
         for k in &atoms.factor_kinds {
             let v = match *k {
                 Factor::One => (C64::ONE, [C64::ZERO; 3]),
@@ -184,13 +193,19 @@ impl Point {
         let (a, g) = amp(tw, &mut work);
         let s = a.norm_sqr();
         let grad_s = std::array::from_fn(|i| 2.0 * (a.conj() * g[i]).re);
-        let members = plan.families.iter().map(|f| f.member_keys.iter().map(|k| -scene.doppler(k, &kappa)).collect()).collect();
+        point.members.resize_with(plan.families.len(), Vec::new);
+        for (m, f) in point.members.iter_mut().zip(&plan.families) {
+            m.clear();
+            m.extend(f.member_keys.iter().map(|k| -scene.doppler(k, &kappa)));
+        }
         // The tweezer's Doppler powers δ_tw^j, j < j_pt (spec §5.2); zero beyond.
         let delta = if atoms.tweezer_key.is_empty() { 0.0 } else { scene.doppler(&atoms.tweezer_key, &kappa) };
         let (j_pt, _) = super::truncation_of(&atoms.power_sizes, &atoms.power_coefficients, atoms.radius, atoms.recoil, atoms.terms, delta);
-        let coefficients: Vec<f64> = (0..atoms.coefficients.max(1)).map(|j| if j < j_pt { delta.powi(j as i32) } else { 0.0 }).collect();
-        let point = Point { r, kappa, t, s, grad_s, factors, coefficients, members, tweezer_delta: delta, tweezer_terms: j_pt as u32 };
-        (point, work)
+        point.coefficients.clear();
+        point.coefficients.extend((0..atoms.coefficients.max(1)).map(|j| if j < j_pt { delta.powi(j as i32) } else { 0.0 }));
+        (point.r, point.kappa, point.t, point.s, point.grad_s) = (r, kappa, t, s, grad_s);
+        (point.tweezer_delta, point.tweezer_terms) = (delta, j_pt as u32);
+        work
     }
 
     /// c_atom = scale·factor·coefficient and its gradient (N2).
@@ -300,7 +315,6 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
     let weights: Vec<f64> = (0..plan.jump_elements.len()).map(|e| plan.photon_weight_at(e, &point)).collect();
     let mut w_most = 0.0_f64;
     let half = 0.5;
-    let nq = node.layout.n_q * n;
     // ---- N3–N5 per block
     // With the lift (a reading's node): r = max over the blocks of ‖V‖·‖W‖·max|D| (‖·‖ as √(‖·‖₁‖·‖∞)), the fold's
     // resolvent size for the tweezer truncation's share in the lift (its tail, `lift_tail`: the reading's account).
@@ -733,12 +747,7 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
                                     node.jump_grad[p][i] += g[i].scale(we);
                                 }
                             }
-                            TableTarget::Lift => {
-                                node.lift[p] += v;
-                                for i in 0..3 {
-                                    node.lift[(1 + i) * nq + p] += g[i];
-                                }
-                            }
+                            TableTarget::Lift => node.lift[p] += v,
                         }
                     }
                 }
@@ -827,8 +836,7 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
     if making.lift {
         let x_tw = r_fold * point.s * tail[0];
         let eps_tw = if x_tw < 1.0 { x_tw / (1.0 - x_tw) } else { f64::INFINITY };
-        let q = node.lift.len() / 4;
-        let most_lift = node.lift[..q].iter().map(|z| z.norm_sqr()).fold(0.0, larger).sqrt();
+        let most_lift = node.lift.iter().map(|z| z.norm_sqr()).fold(0.0, larger).sqrt();
         node.lift_tail = (eps_tw + plan.dropped) * most_lift;
     }
     work += Work((2 * (sn2 + node.jump.len())) as f64);

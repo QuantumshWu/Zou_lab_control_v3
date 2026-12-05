@@ -12,7 +12,7 @@ impl Node {
     /// A node at (r, κ, t) with n = `generator_slots[0].rows` states, its beat slots `beats` (the rest beat first),
     /// H_eff per slot (`generator_slots`, n × n), ∂_i H_eff per axis and slot (`gradients[i][slot]`), the channels
     /// (`Channel::class` indexes `classes`; `Channel::axis` the spherical emission axis q, its dipole pattern about z)
-    /// and the lift (n_Q × n values; its gradients zero; empty for none). The jump elements are each component's
+    /// and the lift (n_Q × n values; empty for none). The jump elements are each component's
     /// nonzero cells. Γ = Σ L†L: the product of a channel's components at slots k′ and k lands on the slot whose beat
     /// equals beats[k] − beats[k′] exactly, none where there is no such slot; Ĝ = H_eff − (i/2)Γ; the probes where
     /// `making.probes`, by `finish_decay`. Its deviation and work zero.
@@ -94,10 +94,8 @@ impl Node {
         node.jump = jump;
         node.jump_grad = jump_grad;
         if n_q > 0 {
-            if !making.lift {
-                node.lift.resize(4 * n_q * n, C64::ZERO);
-            }
-            node.lift[..n_q * n].copy_from_slice(&lift.data);
+            node.lift.resize(n_q * n, C64::ZERO);
+            node.lift.copy_from_slice(&lift.data);
         }
         node.finish_decay();
         node.work = motion_core::Work(0.0);

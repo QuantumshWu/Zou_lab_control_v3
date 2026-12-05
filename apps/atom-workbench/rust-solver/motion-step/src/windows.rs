@@ -11,8 +11,9 @@
 //!   round-off, from the path's momentum series (the in-step path is the reference's driven harmonic flow, so its
 //!   Taylor coefficients follow by a two-term recursion; pieces with ω·h ≤ 1, one flow each, `momentum_series`):
 //!   z_k = ∫κ·((t − c)/S)^k dt about its centre c, then added to every origin met by the binomial theorem in
-//!   y = (t − c)/S + b, b = (c − c_q)/S (`shift`). A window end inside a stretch reads the stretch from its start to
-//!   the end alike.
+//!   y = (t − c)/S + b, b = (c − c_q)/S (`shift`). A window end inside a stretch reads the same pieces' series from the
+//!   stretch's start to the end: the pieces before the end's whole, the end's own from its start to the end by the
+//!   powers' antiderivative there (`Windows::integrate`) -- no flow and no series again (LIMIT_A §4.3).
 //! - **A window's values** (`motion_stats::AxisWindow`): ∫1, ∫κ, ∫κ² and its origin's R_j, j ≤ its degree, the
 //!   differences between its ends; its `origin` c_q and `scale` S. A window the trajectory did not reach the end of --
 //!   lost in or before it -- takes the running sums where the trajectory ended for that end (its held part; empty,
@@ -93,6 +94,16 @@ struct Stretch {
     axes: [([f64; 2], Vec<f64>); 3],
 }
 
+/// One piece of a stretch (`Windows::stretch`): its centre c_p, half width h_p and per lab axis the momentum series
+/// about c_p (`momentum_series`), its first `terms`.
+#[derive(Clone, Debug)]
+struct Piece {
+    centre: f64,
+    half: f64,
+    terms: usize,
+    series: [[f64; SERIES]; 3],
+}
+
 /// A trajectory's windows while it runs (module documentation).
 #[derive(Clone, Debug)]
 pub(crate) struct Windows {
@@ -103,8 +114,8 @@ pub(crate) struct Windows {
     /// Per axis and side the table's windows by that end's time, and the next one to come.
     order: [[Vec<usize>; 2]; 3],
     next: [[usize; 2]; 3],
-    /// The work area, kept from step to step (no allocation a step, LIMIT_A §4.3): the whole stretch's integrals, the
-    /// window ends' stretches, the power and moment buffers. No number carries from one stretch to the next.
+    /// The work area, kept from step to step (no allocation a step, LIMIT_A §4.3): the whole stretch's integrals and
+    /// pieces, the window ends' stretches, the power and moment buffers. No number carries from one stretch to the next.
     area: Area,
 }
 
@@ -112,6 +123,7 @@ pub(crate) struct Windows {
 #[derive(Clone, Debug, Default)]
 struct Area {
     whole: Stretch,
+    pieces: Vec<Piece>,
     made: Vec<(f64, Stretch)>,
     powers: Vec<f64>,
     moments: Vec<f64>,
@@ -140,9 +152,9 @@ impl Windows {
         w
     }
 
-    /// The ends at or before `to` not yet read, from their stretch's start (`from_start`: the stretch begun at its
-    /// start and the path to integrate on; none: t = 0, where every sum is zero).
-    fn read_ends(&mut self, reads: &Reads, to: f64, from_start: Option<(f64, &Path, &mut f64)>) {
+    /// The ends at or before `to` not yet read, from their stretch's start (`from_start`: the stretch begun there,
+    /// its pieces in the work area (`stretch`), and the work; none: t = 0, where every sum is zero).
+    fn read_ends(&mut self, reads: &Reads, to: f64, from_start: Option<(f64, &mut f64)>) {
         let mut from_start = from_start;
         let mut area = std::mem::take(&mut self.area);
         let mut used = 0;
@@ -156,7 +168,7 @@ impl Windows {
                     }
                     let end = match &mut from_start {
                         None => End { running: [0.0; 3], moments: vec![0.0; window.degree + 1] },
-                        Some((from, path, work)) => {
+                        Some((from, work)) => {
                             let at = at.max(*from);
                             let k = match area.made[..used].iter().position(|(x, _)| *x == at) {
                                 Some(k) => k,
@@ -164,9 +176,9 @@ impl Windows {
                                     if used == area.made.len() {
                                         area.made.push((at, Stretch::default()));
                                     }
-                                    let Area { made, powers, moments, .. } = &mut area;
+                                    let Area { whole, pieces, made, powers, moments } = &mut area;
                                     made[used].0 = at;
-                                    self.stretch(*from, at, path, work, &mut made[used].1, powers, moments);
+                                    self.integrate(pieces, (*from, at), whole.centre, false, &mut made[used].1, powers, moments, work);
                                     used += 1;
                                     used - 1
                                 }
@@ -199,44 +211,75 @@ impl Windows {
         End { running, moments }
     }
 
-    /// The path's integrals over [from, to] about its centre c, exact to round-off from the path's momentum series
-    /// (`momentum_series`): the stretch cut into pieces of half width h with ω·h ≤ 1 (ω the reference's largest rate
-    /// √((ħ/m)|λ|)); on a piece about c_p, κ_a(c_p + σ) = Σ_n K_n σ^n gives ∫κ, ∫κ² and w_j = ∫κ(σ/S)^j dσ by
-    /// ∫_{−h}^{h} σ^n dσ = 2h^{n+1}/(n + 1) (n even, else 0), then z_k = Σ_{j ≤ k} C(k, j) b^{k−j} w_j, b = (c_p − c)/S.
-    /// Written into `out` (its buffers reused); `powers` and `moments` the work area's. `work` takes a flow and the sums
-    /// per piece.
+    /// The path's stretch [from, to]: cut into pieces of half width h with ω·h ≤ 1 (ω the reference's largest rate
+    /// √((ħ/m)|λ|)), each piece's momentum series about its centre c_p (`momentum_series`, one flow) kept in `pieces`,
+    /// and its integrals about its centre c = (from + to)/2 into `out` (`integrate`, every piece whole). `work` takes a
+    /// flow and the recursion per piece, and the sums.
     #[allow(clippy::too_many_arguments)]
-    fn stretch(&self, from: f64, to: f64, path: &Path, work: &mut f64, out: &mut Stretch, powers: &mut Vec<f64>, moments: &mut Vec<f64>) {
+    fn stretch(&self, from: f64, to: f64, path: &Path, work: &mut f64, out: &mut Stretch, pieces: &mut Vec<Piece>, powers: &mut Vec<f64>, moments: &mut Vec<f64>) {
         let hm = path.hbar_over_mass;
         let rate = path.reference.curvatures.iter().map(|l| (hm * l.abs()).sqrt()).fold(0.0, larger);
-        let (c, h) = (0.5 * (from + to), 0.5 * (to - from));
+        let h = 0.5 * (to - from);
+        pieces.clear();
+        if h > 0.0 {
+            let count = (rate * h).ceil().max(1.0) as usize;
+            let hp = h / count as f64;
+            for p in 0..count {
+                let cp = from + (2 * p + 1) as f64 * hp;
+                let mut piece = Piece { centre: cp, half: hp, terms: 0, series: [[0.0; SERIES]; 3] };
+                piece.terms = momentum_series(path, cp, hp, &mut piece.series, work);
+                pieces.push(piece);
+            }
+        }
+        self.integrate(pieces, (from, to), 0.5 * (from + to), true, out, powers, moments, work);
+    }
+
+    /// The integrals over [from, upto] of the stretch whose pieces are `pieces` (`stretch`, begun at `from`), about the
+    /// centre c, into `out` (its buffers reused): on a piece about c_p, κ_a(c_p + σ) = Σ_n K_n σ^n gives ∫κ, ∫κ² and
+    /// w_j = ∫κ(σ/S)^j dσ by the powers' integrals P_n = ∫σ^n dσ over the piece's part in [from, upto], then
+    /// z_k = Σ_{j ≤ k} C(k, j) b^{k−j} w_j, b = (c_p − c)/S. `whole`: every piece whole, P_n = 2h^{n+1}/(n + 1) (n even,
+    /// else 0); otherwise the pieces before the one `upto` lies in whole and that one from its start to upto,
+    /// P_n = (σ^{n+1} − (−h)^{n+1})/(n + 1), σ = upto − c_p -- the same series, exact to round-off on |σ| ≤ h. `work`
+    /// takes the sums per piece.
+    #[allow(clippy::too_many_arguments)]
+    fn integrate(&self, pieces: &[Piece], (from, upto): (f64, f64), c: f64, whole: bool, out: &mut Stretch, powers: &mut Vec<f64>, moments: &mut Vec<f64>, work: &mut f64) {
         let axes = &mut out.axes;
         for (a, (sums, z)) in axes.iter_mut().enumerate() {
             *sums = [0.0; 2];
             z.clear();
             z.resize(self.axes[a].degree + 1, 0.0);
         }
-        if h > 0.0 {
+        // The piece `upto` lies in (the last where past them all); every piece before it whole.
+        let last = match pieces.first() {
+            Some(first) if !whole => ((((upto - from) / (2.0 * first.half)).floor().max(0.0)) as usize).min(pieces.len() - 1),
+            _ => pieces.len().saturating_sub(1),
+        };
+        if upto > from {
             let degree = self.binomial.len() - 1;
-            let pieces = (rate * h).ceil().max(1.0) as usize;
-            let hp = h / pieces as f64;
-            let mut series = [[0.0f64; SERIES]; 3];
-            // ∫_{−h}^{h} σ^n dσ, n < 2·SERIES + degree
             powers.clear();
             powers.resize(2 * SERIES + degree, 0.0);
             moments.clear();
             moments.resize(degree + 1, 0.0);
-            for p in 0..pieces {
-                let cp = from + (2 * p + 1) as f64 * hp;
-                let terms = momentum_series(path, cp, hp, &mut series, work);
+            for (p, piece) in pieces.iter().enumerate().take(last + 1) {
+                let (cp, hp, terms) = (piece.centre, piece.half, piece.terms);
                 let top = 2 * terms + degree;
-                let mut x = hp;
-                for (n, v) in powers.iter_mut().enumerate().take(top) {
-                    *v = if n % 2 == 0 { 2.0 * x / (n + 1) as f64 } else { 0.0 };
-                    x *= hp;
+                if whole || p < last {
+                    let mut x = hp;
+                    for (n, v) in powers.iter_mut().enumerate().take(top) {
+                        *v = if n % 2 == 0 { 2.0 * x / (n + 1) as f64 } else { 0.0 };
+                        x *= hp;
+                    }
+                } else {
+                    let sigma = upto - cp;
+                    let (mut x, mut y) = (sigma, -hp);
+                    for (n, v) in powers.iter_mut().enumerate().take(top) {
+                        *v = (x - y) / (n + 1) as f64;
+                        x *= sigma;
+                        y *= -hp;
+                    }
                 }
                 for (a, (sums, z)) in axes.iter_mut().enumerate() {
-                    let k = &series[a][..terms];
+                    let k = &piece.series[a][..terms];
                     let scale = self.axes[a].scale();
                     sums[0] += (0..terms).map(|n| k[n] * powers[n]).sum::<f64>();
                     sums[1] += (0..terms).map(|n| k[n] * (0..terms).map(|m| k[m] * powers[n + m]).sum::<f64>()).sum::<f64>();
@@ -262,7 +305,7 @@ impl Windows {
             }
         }
         out.centre = c;
-        out.length = to - from;
+        out.length = upto - from;
     }
 
     /// A stretch's moments z about its centre c added to origin q's of axis a: with y = (t − c)/S + b,
@@ -290,15 +333,18 @@ impl Windows {
         for axis in self.axes.iter_mut() {
             axis.reach(from, to);
         }
-        self.read_ends(reads, to, Some((from, path, work)));
-        let t1 = motion_core::parts::mark(motion_core::parts::Part::WindowsEnds, t0);
+        // The whole stretch first (its pieces kept), then the ends inside it on the same pieces.
         let mut area = std::mem::take(&mut self.area);
         {
-            let Area { whole, powers, moments, .. } = &mut area;
-            self.stretch(from, to, path, work, whole, powers, moments);
+            let Area { whole, pieces, powers, moments, .. } = &mut area;
+            self.stretch(from, to, path, work, whole, pieces, powers, moments);
         }
+        self.area = area;
+        let t1 = motion_core::parts::mark(motion_core::parts::Part::WindowsStretch, t0);
+        self.read_ends(reads, to, Some((from, work)));
+        let area = std::mem::take(&mut self.area);
         let whole = &area.whole;
-        let t2 = motion_core::parts::mark(motion_core::parts::Part::WindowsStretch, t1);
+        let t2 = motion_core::parts::mark(motion_core::parts::Part::WindowsEnds, t1);
         for a in 0..3 {
             let ([one, two], z) = &whole.axes[a];
             let r = self.axes[a].running;

@@ -744,7 +744,7 @@ impl FoldPlan {
 // ---------------------------------------------------------------------------------------------------------------
 
 /// A point's coefficients (§7.2 N1; `13_node.md` §8 D1).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Point {
     pub r: Vec3,
     pub kappa: Vec3,

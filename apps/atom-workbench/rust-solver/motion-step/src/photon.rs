@@ -89,6 +89,18 @@ impl ChannelLayout {
         ChannelLayout { channels: vec![(class, axis, part)], list, ranges }
     }
 
+    /// Channels (class, axis, part) with their elements (tests).
+    #[cfg(test)]
+    pub fn of_channels(channels: Vec<((usize, usize, Option<usize>), Vec<(u32, u32, u16, u16)>)>) -> ChannelLayout {
+        let mut layout = ChannelLayout { channels: Vec::new(), list: Vec::new(), ranges: vec![0] };
+        for (key, list) in channels {
+            layout.channels.push(key);
+            layout.list.extend(list);
+            layout.ranges.push(layout.list.len() as u32);
+        }
+        layout
+    }
+
     /// The channels' number.
     pub fn count(&self) -> usize {
         self.channels.len()
@@ -107,61 +119,94 @@ pub(crate) fn inner(a: &[C64], b: &[C64]) -> C64 {
     a.iter().zip(b).fold(C64::ZERO, |s, (x, y)| s.mul_add(x.conj(), *y))
 }
 
+/// The work area of `emit` on this thread: per source met (class, part, weight) and its amplitudes u_q (3n numbers a
+/// source, `amps` from 3n·k), the amplitudes on the lab axes (3n), the two polarizations' fields (2n) and the chosen
+/// source's gradients ∂_iu (3n) -- sized by the jump at hand and kept from jump to jump (no fixed capacity, no
+/// allocation once grown). No number carries from one call to the next.
+#[derive(Default)]
+struct EmitArea {
+    sources: Vec<(usize, Option<usize>, f64)>,
+    amps: Vec<C64>,
+    lab: Vec<C64>,
+    fields: Vec<C64>,
+    du: Vec<C64>,
+}
+
+thread_local! {
+    static AREA: std::cell::RefCell<EmitArea> = std::cell::RefCell::new(EmitArea::default());
+}
+
 /// The photon of a jump from the channels at the jump's time (spec §6). Owner: "光子、反冲". Precondition: `stream`
 /// the jump's `Jump(j)` stream after its threshold; x the state at u*; some source with a positive weight.
 /// Guarantee: the source (class, part) by its weight, the direction by its dipole pattern, the polarization by its
-/// weight; Err where no source has a positive finite weight (the model's decay and its photons contradict). Work: per
-/// channel its entries' `COMPLEX`, the draws' `ELEMENTARY`s.
+/// weight; Err where no source has a positive finite weight (the model's decay and its photons contradict). On this
+/// thread's work area (`EmitArea`). Work: per channel its entries' `COMPLEX`, the draws' `ELEMENTARY`s.
 pub(crate) fn emit(layout: &ChannelLayout, jumps: (&[C64], &[[C64; 3]]), phases: &[C64], classes: &[Class], lab: &[[C64; 3]; 3], x: &[C64], stream: &mut Stream) -> Result<(Photon, Work), String> {
+    AREA.with(|area| emit_in(layout, jumps, phases, classes, lab, x, stream, &mut area.borrow_mut()))
+}
+
+/// `emit` on the work area `area`.
+#[allow(clippy::too_many_arguments)]
+fn emit_in(layout: &ChannelLayout, jumps: (&[C64], &[[C64; 3]]), phases: &[C64], classes: &[Class], lab: &[[C64; 3]; 3], x: &[C64], stream: &mut Stream, area: &mut EmitArea) -> Result<(Photon, Work), String> {
     let n = x.len();
     let (values, gradients) = jumps;
     let norm: f64 = x.iter().map(|c| c.norm_sqr()).sum();
     let mut work = 0.0;
+    let EmitArea { sources, amps, lab: ul, fields, du } = area;
     // Per source (class, part), in the channels' order, the amplitudes u_q per spherical axis and their weight: each
     // channel's u = Lx summed straight from the node's jump elements by its slot's phase times x_a
     // (`ChannelLayout::elements`; no channels gathered first -- LIMIT_F §53.3, the research's `emit_fused`).
-    let mut options: Vec<(usize, Option<usize>, [Vec<C64>; 3], f64)> = Vec::new();
+    sources.clear();
+    amps.clear();
     for o in 0..layout.count() {
         let (class, part, axis, list) = layout.elements(o);
-        let k = match options.iter().position(|s| s.0 == class && s.1 == part) {
+        let k = match sources.iter().position(|s| s.0 == class && s.1 == part) {
             Some(k) => k,
             None => {
-                options.push((class, part, [vec![C64::ZERO; n], vec![C64::ZERO; n], vec![C64::ZERO; n]], 0.0));
-                options.len() - 1
+                sources.push((class, part, 0.0));
+                amps.resize(amps.len() + 3 * n, C64::ZERO);
+                sources.len() - 1
             }
         };
-        let u = &mut options[k].2[axis];
+        let u = &mut amps[(3 * k + axis) * n..(3 * k + axis + 1) * n];
         for &(j, slot, b, a) in list {
             u[b as usize] = u[b as usize].mul_add(phases[slot as usize] * x[a as usize], values[j as usize]);
         }
         work += 2.0 * COMPLEX * list.len() as f64;
     }
-    for o in options.iter_mut() {
-        o.3 = o.2.iter().map(|ua| ua.iter().map(|c| c.norm_sqr()).sum::<f64>()).sum::<f64>() / norm;
+    // Source k's amplitude on axis q.
+    let amp = |k: usize, q: usize| (3 * k + q) * n..(3 * k + q + 1) * n;
+    for (k, o) in sources.iter_mut().enumerate() {
+        o.2 = (0..3).map(|q| amps[amp(k, q)].iter().map(|c| c.norm_sqr()).sum::<f64>()).sum::<f64>() / norm;
     }
-    let total: f64 = options.iter().map(|o| o.3).sum();
+    let total: f64 = sources.iter().map(|o| o.2).sum();
     if !(total > 0.0 && total.is_finite()) {
         return Err("一次跳变没有可发射的光子".into());
     }
     let mut pick = stream.uniform() * total;
-    let mut chosen = options.len() - 1;
-    for (i, o) in options.iter().enumerate() {
-        if pick < o.3 {
+    let mut chosen = sources.len() - 1;
+    for (i, o) in sources.iter().enumerate() {
+        if pick < o.2 {
             chosen = i;
             break;
         }
-        pick -= o.3;
+        pick -= o.2;
     }
-    let (class, part, u, _) = options.swap_remove(chosen);
+    let (class, part, _) = sources[chosen];
+    let u: [&[C64]; 3] = std::array::from_fn(|q| &amps[amp(chosen, q)]);
     // The amplitudes on the lab axes: u_a = Σ_q W_aq·u_q (`Atom::lab_map`, the one map; the channels' axes are the
     // spherical components q = −1, 0, +1, 12 §5.5).
-    let ul: [Vec<C64>; 3] = std::array::from_fn(|a| (0..n).map(|s| (0..3).fold(C64::ZERO, |acc, q| acc.mul_add(lab[a][q], u[q][s]))).collect());
+    ul.clear();
+    for row in lab.iter() {
+        ul.extend((0..n).map(|s| (0..3).fold(C64::ZERO, |acc, q| acc.mul_add(row[q], u[q][s]))));
+    }
+    let ul: [&[C64]; 3] = std::array::from_fn(|a| &ul[a * n..(a + 1) * n]);
     work += 9.0 * COMPLEX * n as f64;
     // The pattern: G_ab = ⟨u_a|u_b⟩ on the lab axes.
     let mut g = [[C64::ZERO; 3]; 3];
     for a in 0..3 {
         for b in 0..3 {
-            g[a][b] = inner(&ul[a], &ul[b]);
+            g[a][b] = inner(ul[a], ul[b]);
         }
     }
     work += 9.0 * COMPLEX * n as f64;
@@ -188,8 +233,11 @@ pub(crate) fn emit(layout: &ChannelLayout, jumps: (&[C64], &[[C64; 3]]), phases:
     let l1 = (e1[0] * e1[0] + e1[1] * e1[1] + e1[2] * e1[2]).sqrt();
     e1 = [e1[0] / l1, e1[1] / l1, e1[2] / l1];
     let e2 = cross(&direction, &e1);
-    let field = |e: &Vec3| -> Vec<C64> { (0..n).map(|s| ul[0][s].scale(e[0]) + ul[1][s].scale(e[1]) + ul[2][s].scale(e[2])).collect() };
-    let (f1, f2) = (field(&e1), field(&e2));
+    fields.clear();
+    for e in [&e1, &e2] {
+        fields.extend((0..n).map(|s| ul[0][s].scale(e[0]) + ul[1][s].scale(e[1]) + ul[2][s].scale(e[2])));
+    }
+    let (f1, f2) = fields.split_at(n);
     let (w1, w2) = (f1.iter().map(|c| c.norm_sqr()).sum::<f64>(), f2.iter().map(|c| c.norm_sqr()).sum::<f64>());
     let f = if stream.uniform() * (w1 + w2) < w1 { (f1, w1) } else { (f2, w2) };
     work += 12.0 * n as f64 + 2.0 * ELEMENTARY + 3.0 * DIVISION;
@@ -199,24 +247,23 @@ pub(crate) fn emit(layout: &ChannelLayout, jumps: (&[C64], &[[C64; 3]]), phases:
     // channels only.
     let mut absorbed = [0.0; 3];
     let rate: f64 = u.iter().map(|ua| ua.iter().map(|c| c.norm_sqr()).sum::<f64>()).sum();
-    let mut du = [vec![C64::ZERO; n], vec![C64::ZERO; n], vec![C64::ZERO; n]];
+    du.clear();
+    du.resize(3 * n, C64::ZERO);
     for o in 0..layout.count() {
         let (c, p, axis, list) = layout.elements(o);
         if c != class || p != part {
             continue;
         }
-        for d in du.iter_mut() {
-            d.fill(C64::ZERO);
-        }
+        du.fill(C64::ZERO);
         for &(j, slot, b, a) in list {
             let t = phases[slot as usize] * x[a as usize];
             let g = &gradients[j as usize];
             for i in 0..3 {
-                du[i][b as usize] = du[i][b as usize].mul_add(t, g[i]);
+                du[i * n + b as usize] = du[i * n + b as usize].mul_add(t, g[i]);
             }
         }
         for i in 0..3 {
-            absorbed[i] += inner(&u[axis], &du[i]).im;
+            absorbed[i] += inner(u[axis], &du[i * n..(i + 1) * n]).im;
         }
         work += 3.0 * COMPLEX * (list.len() + n) as f64;
     }
