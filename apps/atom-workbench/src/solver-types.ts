@@ -145,9 +145,7 @@ export function readMotionResult(value:unknown,diagnostics:Record<string,unknown
     if(rows.some(row=>Math.abs(row.reduce((a,b)=>a+b,0)-1)>5e-6))invalid();
     return {grid,samples:at,probabilities:rows};
   };
-  // `temperatureErrorUK`, a lab axis's T's statistical interval, is the reference scripts' (motion-solve/refs/check.mjs):
-  // the app neither keeps nor shows it (a lab axis's T is under no target).
-  const m=object(value,['axis','temperatureUK','temperatureErrorUK','temperatureTotalUK','temperatureTotalErrorUK','meanOccupation','trapFrequencyKHz','lossProbability','classical','momentum','position','trajectories','timeStepUs']);
+  const m=object(value,['axis','temperatureUK','temperatureTotalUK','temperatureTotalErrorUK','meanOccupation','trapFrequencyKHz','lossProbability','classical','momentum','position','trajectories','timeStepUs']);
   function perAxis<T>(v:unknown,read:(x:unknown)=>T):T[]{const o=object(v,MOTION_AXES);return MOTION_AXES.map(a=>read(o[a]));}
   if(m.axis!=='3d'||!Array.isArray(m.classical)||m.classical.length!==samples||!m.classical.every(x=>typeof x==='boolean'))invalid();
   if(!Number.isSafeInteger(m.trajectories)||!((m.trajectories as number)>0)||typeof m.timeStepUs!=='number'||!(m.timeStepUs>0))invalid();

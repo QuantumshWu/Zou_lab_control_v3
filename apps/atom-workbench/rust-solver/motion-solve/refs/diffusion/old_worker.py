@@ -30,6 +30,6 @@ p.stdin.close(); p.wait(timeout=30)
 if final is None or 'error' in final:
     print('no result', final, p.stderr.read()[:500]); sys.exit(1)
 m = final['result']['motion']
-tz, ez = m['temperatureUK']['z'], m['temperatureErrorUK']['z']
-json.dump({'trajectories': m['trajectories'], 'timeStepUs': m['timeStepUs'], 'T': m['temperatureUK'], 'se': m['temperatureErrorUK'], 'options': s['options']}, open(OUT, 'w'))
-print('%.1f s; %d trajectories, step %.4f; T_z at 300, 610, 890 µs: %s' % (time.time() - clock, m['trajectories'], m['timeStepUs'], ', '.join('%.2f ± %.2f' % (tz[i], ez[i]) for i in (30, 61, 89))))
+tz = m['temperatureUK']['z']
+json.dump({'trajectories': m['trajectories'], 'timeStepUs': m['timeStepUs'], 'T': m['temperatureUK'], 'options': s['options']}, open(OUT, 'w'))
+print('%.1f s; %d trajectories, step %.4f; T_z at 300, 610, 890 µs: %s' % (time.time() - clock, m['trajectories'], m['timeStepUs'], ', '.join('%.2f' % tz[i] for i in (30, 61, 89))))

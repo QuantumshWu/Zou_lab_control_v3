@@ -285,8 +285,6 @@ test('a motion result is read strictly: v4\'s own output -- the 3D block with it
   const scene=pgc(),states=buildFullMasterModel(scene,scene.dynamics).states,raw=v4Result('tilt0',states),b=raw.motion,axes=v=>[v.x,v.y,v.z];
   const result=readSample(),m=result.motion;
   assert.deepEqual([m.temperatureUK,m.temperatureTotalUK,m.temperatureTotalErrorUK],[axes(b.temperatureUK),b.temperatureTotalUK,b.temperatureTotalErrorUK]);
-  // A lab axis's T is under no target: its statistical interval, carried for the reference scripts, is not kept.
-  assert.equal(Object.hasOwn(m,'temperatureErrorUK'),false);
   // The total T carries its total error, none at t = 0 (no look there) -- never a zero.
   assert.ok(m.temperatureTotalErrorUK[0]===null&&m.temperatureTotalErrorUK.slice(1).every(e=>e>0),`${m.temperatureTotalErrorUK}`);
   // No mean velocity, no push (the user, 2026-12-04: neither is a controlled output).

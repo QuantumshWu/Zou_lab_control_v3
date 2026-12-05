@@ -80,13 +80,14 @@ for(const [m,g,group,random,label] of [[15,11,normal,15,'R1 at the pilot: 15 ser
 //    honest: rejected, by the mean test of that series.
 {const m=15,g=11,shift=2*quantile(1-(1-BEYOND)**(1/m),g-1)/Math.sqrt(g),[now]=scene(m,g,49,normal,m,shift)(2000);
   must('one series of fifteen off by twice the family\'s bound, 11 groups',now>0.9,`rejected ${percent(now)} (power; must: most)`);}
-// 8. A result's claim read through `check` (rule 0, one axis's T, a family of one): R1_CROSSED's T_y at 717cb386 -- one
-//    draw 2.12 standard errors low for the whole run, 88 trajectories in groups of 8 -- lies inside the result's own
-//    interval t₁₀ = 2.28 and passes; the same result stating no grouping is read at z and rejected.
+// 8. A result's claim read through `check` (rule 0, the total T, a family of one): one draw 2.12 standard errors low
+//    for the whole run (R1_CROSSED's T_y at 717cb386, read here as a total T), 88 trajectories in groups of 8, lies
+//    inside the result's own interval t₁₀ = 2.28 and passes; the same result stating no grouping is read at z and
+//    rejected.
 {const n=21,times=Array.from({length:n},(_,i)=>50*i),se=2.27,dev=-2.12*se;
-  const e={samples:n,durationUs:1000,kind:'pass-fail',series:[{quantity:'T',axis:'y',target:null,indices:times.map((_,i)=>i).slice(1),values:Array(n-1).fill(30),u:Array(n-1).fill(0)}]};
+  const e={samples:n,durationUs:1000,kind:'pass-fail',series:[{quantity:'T',total:true,target:null,indices:times.map((_,i)=>i).slice(1),values:Array(n-1).fill(30),u:Array(n-1).fill(0)}]};
   const result=method=>({timesUs:times,states:[],populations:[],populationAccuracy:{sampleErrors:[]},diagnostics:{method,approximations:{totals:{temperature:{error:0}}}},
-    motion:{trajectories:88,lossProbability:Array(n).fill(0),temperatureUK:{y:times.map((_,i)=>i?30+dev+0.1*se*(-1)**i:30)},temperatureErrorUK:{y:times.map((_,i)=>i?se:0)}}});
+    motion:{trajectories:88,lossProbability:Array(n).fill(0),temperatureTotalUK:times.map((_,i)=>i?30+dev+0.1*se*(-1)**i:30),temperatureTotalErrorUK:times.map((_,i)=>i?se:0)}});
   const grouped=check(e,result('88 条轨迹（每 8 条一组，组内按拉丁超立方抽取初始原子）'),{}).verdict,plain=check(e,result('88 条轨迹'),{}).verdict;
   must('a one-draw T 2.12 standard errors off on eleven groups, through check',grouped==='PASS'&&plain==='FAIL',`${grouped} at the result's t₁₀ (must: PASS); ${plain} with no grouping stated, at z (must: FAIL)`);}
 process.exitCode=bad?1:0;

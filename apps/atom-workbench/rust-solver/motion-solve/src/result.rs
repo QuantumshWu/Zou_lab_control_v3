@@ -24,7 +24,6 @@
 //!   estimate reads them. A listed output with no held atom has no distribution and is left out of `samples`.
 
 use motion_core::larger;
-use crate::looks::own_interval;
 use crate::observe::Schedule;
 use crate::setup::Setup;
 use crate::tally::Tally;
@@ -45,13 +44,10 @@ pub struct Solution {
     /// Per output the total estimated error of the populations and the loss shown: the largest whole account of their
     /// looks there (FINAL §2.8); none where one of them is unread (`Look::unread`).
     pub estimated_errors: Vec<Option<f64>>,
-    /// T per lab axis (µK), none with fewer than two atoms held, and its statistical interval t(ν)·SE at one look
-    /// (per-axis T has no target and so no account; the interval is read by the reference scripts alone,
-    /// motion-solve/refs/check.mjs -- the app shows a lab axis's T with no error), none with fewer than two groups;
+    /// T per lab axis (µK), none with fewer than two atoms held -- under no target, so with no account and no error;
     /// the total T, none as T, and its total error -- its look's whole account √(A² + c² + S²), none where it has no
     /// look or the look is unread.
     pub temperature_uk: Vec<[Option<f64>; 3]>,
-    pub temperature_errors_uk: Vec<[Option<f64>; 3]>,
     pub temperature_total_uk: Vec<Option<f64>>,
     pub temperature_total_errors_uk: Vec<Option<f64>>,
     /// n̄ per lab axis, none where no atom is held.
@@ -200,7 +196,6 @@ pub(crate) fn assemble(
         populations: Vec::with_capacity(n),
         estimated_errors: vec![Some(0.0); n],
         temperature_uk: Vec::with_capacity(n),
-        temperature_errors_uk: Vec::with_capacity(n),
         temperature_total_uk: Vec::with_capacity(n),
         temperature_total_errors_uk: Vec::with_capacity(n),
         mean_occupation: Vec::with_capacity(n),
@@ -226,7 +221,6 @@ pub(crate) fn assemble(
         s.populations.push(if k == 0 { initial.clone() } else { o.rows.iter().map(|e| e.value).collect() });
         let t_axes = o.temperature.map(|e| e.map(|e| e.value));
         s.temperature_uk.push(t_axes);
-        s.temperature_errors_uk.push(o.temperature.map(|e| e.map(|e| own_interval(&e)).filter(|x| x.is_finite())));
         s.temperature_total_uk.push(o.temperature_total.map(|e| e.value));
         s.temperature_total_errors_uk.push(total_of(k, Quantity::Temperature));
         s.mean_occupation.push(o.occupation);
