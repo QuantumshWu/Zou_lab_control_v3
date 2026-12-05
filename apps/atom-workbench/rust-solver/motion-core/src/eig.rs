@@ -11,9 +11,11 @@
 //!
 //! None returns a half-made decomposition: past 30n iterations it returns `EigError`.
 
+mod fixed;
 mod general;
 mod hermitian;
 mod kappa;
+mod three;
 #[cfg(test)]
 mod reference;
 
