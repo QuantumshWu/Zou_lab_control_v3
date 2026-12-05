@@ -259,7 +259,7 @@ impl<'m> Context<'m> {
         }
         let mut work = 4.0 * motion_atom::STATES as f64;
         let mut moved: Vec<(usize, f64)> = Vec::new();
-        if let Some((lift, _)) = node.lift() {
+        if let Some(lift) = node.lift() {
             let n = x.len();
             let d = node.lift_tail() * x.iter().map(|c| c.norm_sqr().sqrt()).sum::<f64>();
             // The lift's rows are the fold plan's Q states, in its order (`FoldPlan::q`).
