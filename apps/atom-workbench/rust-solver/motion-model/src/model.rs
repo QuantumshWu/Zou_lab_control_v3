@@ -12,7 +12,7 @@
 
 use motion_core::larger;
 use motion_core::parts::{self, Part};
-use crate::fold::{point_into, SpectralTables, Atoms, Blocks, FoldPlan, FoldPoint, FoldScratch, Rs, Tweezer};
+use crate::fold::{frame_wave, generator_waves, point_into, SpectralTables, Atoms, Blocks, FoldPlan, FoldPoint, FoldScratch, Rs, Tweezer};
 use crate::node::flat::{take_node, with_buffers, Making, ModelId, NodeLayout, NodeRef};
 use crate::structure::{factor, layout_of_plan, sup_norms_plan, Account, LayoutSplit};
 use crate::node::{Class, Node};
@@ -212,41 +212,6 @@ fn split_path(path: &mut FoldPath, split: &mut Split, scene: &Scene, memory: &dy
     Ok(work)
 }
 
-/// K = Σ_g θ_g·k_g over the generators (a beam's wave vector, the carrier's zero), α's coordinate by its exact
-/// rational combination of the generators, α = Σ_g p_g·ω_g/d (`Floquet::alpha`): k_α = Σ_g p_g·k_g/d.
-fn frame_wave(scene: &Scene, frame: &Floquet, theta: &[i64]) -> Vec3 {
-    let beams = scene.light().field.beams();
-    let wave = |g: usize| -> Vec3 {
-        if g >= beams.len() {
-            return [0.0; 3];
-        }
-        let b = &beams[g];
-        let norm = (b.direction[0].powi(2) + b.direction[1].powi(2) + b.direction[2].powi(2)).sqrt();
-        std::array::from_fn(|i| b.wave_number * b.direction[i] / norm)
-    };
-    let generators = beams.len() + 1;
-    let mut k = [0.0; 3];
-    for (g, &c) in theta.iter().enumerate() {
-        if c == 0 {
-            continue;
-        }
-        if g < generators {
-            let w = wave(g);
-            for i in 0..3 {
-                k[i] += c as f64 * w[i];
-            }
-        } else if let Some((p, d)) = &frame.alpha {
-            for (h, &ph) in p.iter().enumerate() {
-                let w = wave(h);
-                for i in 0..3 {
-                    k[i] += c as f64 * ph as f64 * w[i] / *d as f64;
-                }
-            }
-        }
-    }
-    k
-}
-
 impl Model {
     /// The model of P: structure, fold, reach, drop tier and split (`02_pipeline.md` step 5); no tables yet -- every
     /// node the point fold until `buy_tables` (`13_node.md` §2.3: the tables are bought on the run's own walked
@@ -341,7 +306,8 @@ impl Model {
         }).collect();
         let clusters: Vec<Cluster> = atom.clusters.iter().filter(|c| c.states.iter().all(|s| p.states.binary_search(s).is_ok())).cloned().collect();
         let state_frames: Vec<Vec<i64>> = p.states.iter().map(|&s| frame.states[s].clone()).collect();
-        let state_waves: Vec<Vec3> = state_frames.iter().map(|theta| frame_wave(&scene, &frame, theta)).collect();
+        let waves = generator_waves(&scene);
+        let state_waves: Vec<Vec3> = state_frames.iter().map(|theta| frame_wave(&waves, frame.alpha.as_ref(), theta)).collect();
         let id = Arc::new(ModelId::new());
         let member_spread = fold.member_spread_bound(kinematics.kappa_escape);
         Ok((Model { scene, atom, tweezer, p, structure, rs, split, plan, kinematics, member_spread, account, duration, classes, directions, reach, clusters, frame, state_frames, state_waves, fold, layout, spectra, id }, work))

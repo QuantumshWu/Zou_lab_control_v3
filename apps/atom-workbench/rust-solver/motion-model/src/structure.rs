@@ -42,7 +42,7 @@ pub(crate) use drop::least_work_measure;
 use crate::fold::{Draft, FoldPlan};
 use std::sync::Arc;
 use motion_core::units::rounding;
-use motion_core::C64;
+use motion_core::{Vec3, C64};
 
 /// P as a model: the explicit states kept (every ground state and the explicit excited clusters' states), indices into
 /// the model basis, ascending (the spec writes "某个 P").
@@ -63,10 +63,16 @@ pub enum Tier {
 /// A beat: an exact integer frequency vector and its value (spec §4).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Beat {
-    /// One component per generator (`Scene::generators`).
+    /// Its lab vector (`fold::slots`): one component per frequency axis of the request, the beams of one frequency
+    /// on one vector. Two beats are one exactly when these are equal.
     pub coordinates: Vec<i32>,
     /// Its rest-frame value (rad/µs); exactly 0 for the zero vector.
     pub value: f64,
+    /// Its wave vector K (rad/µm): Σ_g v_g·k_g of the frame vector v that registered the slot (`fold::frame_wave`,
+    /// the same sum as a state's K_s), so that in the step's Doppler frame its elements turn at K·v along the path.
+    /// A slot's other vectors differ from v by beams of one frequency only: their K − K(v) is the same-frequency
+    /// lattice, which the node takes at the step's middle like the rest slot's (the step error the pilot reads).
+    pub wave: Vec3,
 }
 
 /// The frames: per model state its frame frequency vector (spec §4).

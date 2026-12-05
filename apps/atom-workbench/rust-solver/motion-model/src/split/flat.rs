@@ -70,7 +70,8 @@ pub fn lay_split(split: &mut Split, plan: &mut FoldPlan, folded: &[usize], gone:
         let (bx, by) = (&plan.beats[x], &plan.beats[y]);
         let lab: Vec<i32> = bx.coordinates.iter().zip(&by.coordinates).map(|(a, b)| a + b).collect();
         let value = bx.value + by.value;
-        plan.slot_of_lab(lab, value)
+        let wave = std::array::from_fn(|i| bx.wave[i] + by.wave[i]);
+        plan.slot_of_lab(lab, value, wave)
     };
     // The products ½(S_k V_k′ − V_k′ S_k) on κ(k, k′).
     let mut cells: Vec<u32> = Vec::new();

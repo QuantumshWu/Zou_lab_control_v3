@@ -63,6 +63,7 @@ pub(crate) mod spectra;
 #[cfg(any(test, feature = "testing"))]
 pub(crate) use atoms::dipole_patterns;
 pub(crate) use dense::from_fn;
+pub(crate) use slots::{frame_wave, generator_waves};
 pub(crate) use legs::{Coef, Legs, Point};
 pub(crate) use plan::{components as components_of, Output, Plan as DraftPlan};
 pub use atoms::Factor;

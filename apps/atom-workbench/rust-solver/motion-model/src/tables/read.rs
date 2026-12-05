@@ -1550,7 +1550,7 @@ mod tests {
     #[test]
     fn read_table_node_within_its_deviation() {
         let (fold, tables) = bought(4);
-        let layout = Arc::new(NodeLayout { n: 1, beats: vec![Beat { coordinates: vec![0], value: 0.0 }], clears: (0..4).collect(), ..Default::default() });
+        let layout = Arc::new(NodeLayout { n: 1, beats: vec![Beat { coordinates: vec![0], value: 0.0, wave: [0.0; 3] }], clears: (0..4).collect(), ..Default::default() });
         let x = C64::new(0.7, 0.2);
         let inputs = NodeInputs { truncation: [0.0, 0.0], member_spread: 0.0 };
         for s in [0.55, 0.8, 1.0] {

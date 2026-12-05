@@ -798,7 +798,7 @@ impl Drop for NodeRef {
 impl Node {
     pub(crate) fn from_point(old: &crate::node::PointNode, class: Class) -> Node {
         let n = old.dimension;
-        let beats: Vec<Beat> = old.beats.iter().map(|&value| Beat { coordinates: Vec::new(), value }).collect();
+        let beats: Vec<Beat> = old.beats.iter().map(|&value| Beat { coordinates: Vec::new(), value, wave: [0.0; 3] }).collect();
         let mut classes: Vec<ClassLayout> = Vec::new();
         let mut jump = Vec::new();
         let mut jump_grad = Vec::new();
@@ -841,8 +841,8 @@ mod tests {
     use super::*;
 
     fn layout() -> Arc<NodeLayout> {
-        let rest = Beat { coordinates: vec![0], value: 0.0 };
-        let up = Beat { coordinates: vec![1], value: 2.0 };
+        let rest = Beat { coordinates: vec![0], value: 0.0, wave: [0.0; 3] };
+        let up = Beat { coordinates: vec![1], value: 2.0, wave: [0.0; 3] };
         let comp = |slot: u32, start: u32, entries: Vec<(u16, u16)>| ComponentLayout { axis: 0, slot, reference: 0, start, end: start + entries.len() as u32, entries };
         let class = Class { wave_number: 1.0, spread: 0.0, absorbed: 0.0 };
         let classes = vec![ClassLayout { class, components: vec![comp(0, 0, vec![(0, 0), (0, 1)]), comp(1, 2, vec![(0, 1)])] }];
@@ -931,7 +931,7 @@ mod probe_tests {
     /// D_loc = ½Σ k²⟨n_a n_b⟩L†L + ½Σ sym(∂L†∂L) on the pairs' slots; none without `Making::probes`.
     #[test]
     fn flat_node_probes_by_definition() {
-        let rest = Beat { coordinates: vec![0], value: 0.0 };
+        let rest = Beat { coordinates: vec![0], value: 0.0, wave: [0.0; 3] };
         let comp = |start: u32, entries: Vec<(u16, u16)>| ComponentLayout { axis: 0, slot: 0, reference: 0, start, end: start + entries.len() as u32, entries };
         let class = Class { wave_number: 8.0, spread: 0.0, absorbed: 0.0 };
         let classes = vec![ClassLayout { class, components: vec![comp(0, vec![(0, 0), (0, 1), (1, 1)])] }];
@@ -1001,7 +1001,7 @@ mod probe_tests {
     #[test]
     fn flat_node_emission_is_half_the_recoil_rate() {
         let (gamma, k) = (2.0 * std::f64::consts::PI * 6.07, 8.05);
-        let rest = Beat { coordinates: vec![0], value: 0.0 };
+        let rest = Beat { coordinates: vec![0], value: 0.0, wave: [0.0; 3] };
         let component = ComponentLayout { axis: 0, slot: 0, reference: 0, start: 0, end: 1, entries: vec![(0, 1)] };
         let classes = vec![ClassLayout { class: Class { wave_number: k, spread: 0.0, absorbed: 0.0 }, components: vec![component] }];
         let layout = Arc::new(NodeLayout {

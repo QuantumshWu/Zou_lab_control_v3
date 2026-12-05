@@ -145,8 +145,6 @@ pub(crate) struct Context<'m> {
     pub reference: [f64; GROUND],
     /// Per P state its frame wave vector K_s (rad/µm, `Model::state_waves`), the Doppler frame's K_s·v.
     pub waves: Vec<Vec3>,
-    /// Per beat slot its integer vector and its partner, the slot of the opposite beat.
-    pub beats: Vec<(Vec<i32>, Option<usize>)>,
     /// The decomposition's blocks (the split's parts when split, else the structure's exact blocks).
     pub blocks: Vec<Vec<usize>>,
     /// The domain's fastest decay (1/µs).
@@ -165,14 +163,6 @@ impl<'m> Context<'m> {
         let scene = model.scene();
         let structure = model.structure();
         let waves = model.state_waves().to_vec();
-        let coordinates: Vec<Vec<i32>> = structure.beats.iter().map(|b| b.coordinates.clone()).collect();
-        let beats = coordinates
-            .iter()
-            .map(|c| {
-                let opposite: Vec<i32> = c.iter().map(|x| -x).collect();
-                (c.clone(), coordinates.iter().position(|d| *d == opposite))
-            })
-            .collect();
         let split = model.split();
         let parts: Option<Vec<Vec<usize>>> = split.split.then(|| split.parts.iter().flatten().cloned().collect());
         let blocks = parts.clone().unwrap_or_else(|| structure.blocks.clone());
@@ -185,7 +175,6 @@ impl<'m> Context<'m> {
             depths: model.depths(),
             reference,
             waves,
-            beats,
             blocks,
             limit: fastest_decay(&model.atom().emission, GROUND),
             channels: ChannelLayout::of(model.layout(), model.split()),
@@ -224,12 +213,6 @@ impl<'m> Context<'m> {
             }
         }
         (q, Work(work.0 + 13.0 * GROUND as f64))
-    }
-
-    /// K·v of an integer frequency vector at the path's momentum (rad/µs): the Doppler shift's linear part.
-    fn doppler(&self, coordinates: &[i32], kappa: &Vec3) -> f64 {
-        let scene = self.model.scene();
-        scene.doppler(coordinates, kappa) - scene.doppler(coordinates, &[0.0; 3])
     }
 
     /// The shown rows of x (spec 14 §9; 13 §1 `lift`): P's states their own |x_p|², the folded states Q (the fold
@@ -379,7 +362,8 @@ impl Step {
         let kp: Vec3 = std::array::from_fn(|a| kh[a] + 0.5 * predicted[a]);
         let v: Vec3 = kp.map(|k| hm * k);
         let state_doppler: Vec<f64> = ctx.waves.iter().map(|k| k[0] * v[0] + k[1] * v[1] + k[2] * v[2]).collect();
-        let nu: Vec<f64> = (0..slots).map(|k| beats[k] - ctx.beats.get(k).map_or(0.0, |(c, _)| ctx.doppler(c, &kp))).collect();
+        // ν_k = Ω_k − K_k·v: in the Doppler frame a slot's elements turn at its wave vector along the path (`Beat::wave`)
+        let nu: Vec<f64> = mid.beats().iter().map(|b| b.value - (b.wave[0] * v[0] + b.wave[1] * v[1] + b.wave[2] * v[2])).collect();
         let to_x = |psi: &[C64], s: f64| -> Vec<C64> { psi.iter().zip(&state_doppler).map(|(c, d)| *c * C64::cis(-d * tau * s)).collect() };
         let to_psi = |x: &[C64], s: f64| -> Vec<C64> { x.iter().zip(&state_doppler).map(|(c, d)| *c * C64::cis(d * tau * s)).collect() };
         let x0 = to_x(&state.psi, -0.5);
