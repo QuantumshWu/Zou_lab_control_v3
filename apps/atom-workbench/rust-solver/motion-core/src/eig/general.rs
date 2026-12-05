@@ -119,21 +119,9 @@ pub fn eig_in(a: &Mat, options: EigOptions, scratch: &mut EigScratch, out: &mut 
         out.kappa2 = 1.0;
         return Ok(Work(0.0));
     }
-    // The 8-state model's two blocks (its F = 1 and F = 2 manifolds): the 3 × 3 in closed form where the form's own
-    // check passes (`three`), else, and the 5 × 5, by the general algorithm compiled at their fixed sizes (`fixed`, its
-    // numbers bit for bit); every other size by the general algorithm below.
+    // The 8-state model's two blocks (its F = 1 and F = 2 manifolds), 3 × 3 and 5 × 5, by the general algorithm compiled
+    // at their fixed sizes (`fixed`, its numbers bit for bit); every other size by the general algorithm below.
     if n == 3 {
-        if let Some(mut work) = super::three::eig3(a, options.centre, out) {
-            out.kappa2 = f64::NAN;
-            if options.kappa {
-                let (kappa, w, _) = super::kappa::kappa2_steps(&out.right, &out.left);
-                work += w;
-                out.kappa2 = kappa;
-            }
-            return Ok(work);
-        }
-        out.values.clear();
-        out.centre = 0.0;
         return super::fixed::eig_fixed::<3>(a, options, out);
     }
     if n == 5 {

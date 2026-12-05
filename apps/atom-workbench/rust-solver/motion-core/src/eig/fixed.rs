@@ -319,8 +319,22 @@ pub(super) fn eig_fixed<const N: usize>(a: &Mat, options: EigOptions, out: &mut 
 #[cfg(test)]
 mod measure {
     use super::super::general::{general_in, EigScratch};
-    use super::super::three;
     use super::*;
+
+    /// The blocks a run's kernel decomposed (a measurement build's dump: n as u64, then 2n² f64, row by row).
+    fn blocks(path: &str) -> Vec<Mat> {
+        let b = std::fs::read(path).expect("the blocks' file");
+        let (mut i, mut out) = (0, Vec::new());
+        let f = |i: usize| f64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+        while i < b.len() {
+            let n = u64::from_le_bytes(b[i..i + 8].try_into().unwrap()) as usize;
+            i += 8;
+            let data = (0..n * n).map(|k| C64::new(f(i + 16 * k), f(i + 16 * k + 8))).collect();
+            i += 16 * n * n;
+            out.push(Mat { rows: n, cols: n, data });
+        }
+        out
+    }
 
     fn fresh(n: usize) -> Eig {
         let mut e = Eig::default();
@@ -336,7 +350,7 @@ mod measure {
     #[ignore = "a measurement, run by name"]
     fn fixed_on_the_runs_blocks() {
         let path = std::env::var("ZLC_BLOCKS").expect("ZLC_BLOCKS");
-        let all = three::measure::blocks(&path);
+        let all = blocks(&path);
         let opts = EigOptions { kappa: false, centre: true };
         let mut sc = EigScratch::new();
         for n in [3usize, 5] {
