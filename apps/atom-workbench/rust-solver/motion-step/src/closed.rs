@@ -10,14 +10,22 @@
 //! are taken out of it and carried exactly to first order (-N_f/N_s², each term its own exact moments), each term
 //! carried or booked by its bound. m from the account: the fewest that resolve every component whose square does not
 //! fit, then +2 while the estimate (envelope truncation against the pair's own j_l, the booked terms, ε²) exceeds
-//! tol·|kick|. One routine for any piece: the whole step, the piece before a jump, the piece after it.
+//! tol times the kick's unit (the step's force scale times the piece's length, `kernel::force_scale`). One routine for
+//! any piece: the whole step, the piece before a jump, the piece after it.
 use motion_core::C64;
 
 /// The most nodes a piece's kick takes: an accounting rule, not a capacity. The order loop (`kick_on`) raises m by 2
-/// while its estimate exceeds b·|kick| and stops below this many nodes; the step books max(est/|kick|, b)·length
+/// while its estimate exceeds b times the kick's unit and stops below this many nodes; the step books max(est/unit, b)·length
 /// whatever m it stopped at, so a piece that stops here carries its own estimate in the account, booked as it is. Every
 /// buffer is sized by the m the piece takes, not by this number.
 const MOST_NODES: usize = 40;
+
+/// The kick's unit on a piece: `unit_kick` (the force scale times the length) where given, else the kick's size; never
+/// zero (a piece whose forms are all zero has no kick and no error, its estimate 0 over the least positive number).
+fn unit(unit_kick: f64, kick: &[f64; 3]) -> f64 {
+    let u = if unit_kick > 0.0 { unit_kick } else { kick.iter().fold(0.0f64, |a, b| a.max(b.abs())) };
+    u.max(f64::MIN_POSITIVE)
+}
 
 /// A power of two past which the downward Bessel recurrence is scaled back by `SHRINK` (exactly, as a power of two:
 /// the normalized values are the same bits): far below overflow for any step of the recurrence between two checks.
@@ -46,7 +54,7 @@ pub(crate) struct Closed {
     pub leg: Vec<Vec<f64>>,
     pub nodes: Vec<Vec<f64>>,
     pub tol: f64,
-    /// the last kick's estimate (relative to the kick) and m
+    /// the last kick's estimate (over the kick's unit) and m
     pub est: f64,
     pub m: usize,
     pub kick: [f64; 3],
@@ -550,15 +558,18 @@ impl Closed {
         self.nodes[m] = r.nodes.to_vec();
     }
 
-    /// The kick on [s0, s1] of the piece (s from the piece's start), m from the account (module comment).
+    /// The kick on [s0, s1] of the piece (s from the piece's start), m from the account (module comment). `unit_kick`
+    /// is the kick's unit on the piece, the step's force scale times the piece's length (`kernel::force_scale`); est
+    /// is booked over it, the kernel's unit (zero: over |kick|).
     ///
     /// The order adaptivity below moves only the work, never the account: the loop raises m by 2 until the estimate
-    /// est ≤ b·|kick| or m reaches `MOST_NODES`, and the step books max(est/|kick|, b)·length whatever m it took (`self.est`,
+    /// est ≤ b·unit or m reaches `MOST_NODES`, and the step books max(est/unit, b)·length whatever m it took (`self.est`,
     /// `step.rs`). So the start m and the constants that set it decide how many `kick_m` evaluations a piece costs; the
     /// number booked is b wherever the loop converges, and the last estimate, booked as it is, where it stops at `MOST_NODES`
     /// (there the start's parity decides whether the last m is 38 or 39). That holds as far as est is an estimate of
     /// the m-node result's error, which these constants do not touch.
-    pub fn kick_on(&mut self, s0: f64, s1: f64, scale: f64) -> [f64; 3] {
+    pub fn kick_on(&mut self, s0: f64, s1: f64, unit_kick: f64) -> [f64; 3] {
+        let scale = unit_kick;
         self.ends(s0, s1);
         // The start: the fewest nodes resolving every component whose square does not fit (`m_req`, `ends`), at least
         // the floor the step's earlier pieces left (`m_floor`, reset each step by `prepare`), and at least 4: the
@@ -569,8 +580,8 @@ impl Closed {
         let kick = loop {
             self.scale_now = scale;
             let (k, est) = self.kick_m(s0, s1, m);
-            let sc = scale.max(k.iter().fold(0.0f64, |a, b| a.max(b.abs())));
-            self.est = est / sc.max(1e-300);
+            let sc = unit(scale, &k);
+            self.est = est / sc;
             if est <= self.tol * sc || m + 2 > MOST_NODES - 1 {
                 // The floor for the step's next piece (the piece after a jump; speed only, as above): after a retry,
                 // one below the m that fitted; after a first try that fitted with a margin of 100, one lower than
@@ -965,8 +976,7 @@ impl Closed {
             // = 0) always carried -- a plain Gauss sum, no Bessel; every other term bounded by
             // |y_a y_b|·ε_q·h·max env_p·min(2, 2/|κ'|)·fw_p (×2 off the diagonal) and booked, the largest carried while
             // the rest does not fit half the room
-            let scale = kick.iter().fold(self.scale_now, |a, b| a.max(b.abs()));
-            let room = 0.5 * tol * scale.max(1e-300);
+            let room = 0.5 * tol * unit(self.scale_now, &kick);
             let base = &mut sc.base[..nup];
             for p in 0..nup {
                 let emax = (0..m).fold(0.0f64, |x, i| x.max(env[i * np4 + p]));
