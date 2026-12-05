@@ -354,7 +354,7 @@ fn any_blocks_and_slots_and_two_jumps_take_the_one_walk() {
     assert!(err <= booked * kern.force * s1, "piece 1: {err:e}");
     let mut x = Vec::new();
     let ln = kern.x_at(&inp, s1, &mut x);
-    eprintln!("state at s1 {:.2e}, law {:.2e}", rel(&to_step(&kern, &x, s1), &x_s1), (ln - law1).abs());
+    eprintln!("state at s1 {:.2e}, law {:.2e}, walk's rest {:.2e}", rel(&to_step(&kern, &x, s1), &x_s1), (ln - law1).abs(), kern.walk_err);
     assert!(rel(&to_step(&kern, &x, s1), &x_s1) < tol && (ln - law1).abs() < tol, "state at s1 {:e}, law {ln} against {law1}", rel(&to_step(&kern, &x, s1), &x_s1));
     // a jump at s1 to a new state; the piece [s1, s2]
     let x1: Vec<C64> = (0..n).map(|_| rnd.c(1.0)).collect();
@@ -366,7 +366,7 @@ fn any_blocks_and_slots_and_two_jumps_take_the_one_walk() {
     eprintln!("piece 2: kick error {:.2e} of {:.2e}, booked {:.2e} of {:.2e}", err, size(truth), kern.booked.max(tol) + kern.rem_err, kern.force * (s2 - s1));
     assert!(err <= (kern.booked.max(tol) + kern.rem_err) * kern.force * (s2 - s1), "piece 2: {err:e}");
     let ln = kern.x_at(&inp, s2, &mut x);
-    eprintln!("state at s2 {:.2e}, law {:.2e}", rel(&to_step(&kern, &x, s2), &x_s2), (ln - law2).abs());
+    eprintln!("state at s2 {:.2e}, law {:.2e}, walk's rest {:.2e}", rel(&to_step(&kern, &x, s2), &x_s2), (ln - law2).abs(), kern.rem_err);
     assert!(rel(&to_step(&kern, &x, s2), &x_s2) < tol && (ln - law2).abs() < tol, "state at s2 {:e}, law {ln} against {law2}", rel(&to_step(&kern, &x, s2), &x_s2));
     // a second jump at s2; the piece [s2, τ]
     let x2: Vec<C64> = (0..n).map(|_| rnd.c(1.0)).collect();

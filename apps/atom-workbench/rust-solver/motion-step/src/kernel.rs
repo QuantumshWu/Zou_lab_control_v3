@@ -9,9 +9,10 @@
 //!    exactly at those frequencies, M(s) = E⁻¹(s)·[Σ_k H_k(s)·(Ĝ_k ⊘ iω)]·E(s), Ω₁ = M(s_b) − M(s_a); an entry with
 //!    |ω|τ small by its own series; e^{Ω₁} by three Taylor terms;
 //! 4. one Gauss–Legendre rule over the step; the pairs (a, b) off the nodes while their bounds on the kick (true for
-//!    any state) fit the room b, booked by those bounds, the rest kept, the same after a jump; among the kept, those turning faster than the cap integrated against their own phase exactly
-//!    (Filon weights on the same nodes: the envelope e^{(Im λ_a + Im λ_b)s}y_a y_b*H_k/‖x‖² is slow), the rest on the
-//!    nodes; the cap chosen by the cheapest total;
+//!    any state) fit the room b, booked by those bounds, the rest kept, the same after a jump; among the kept, those
+//!    turning faster than the cap integrated against their own phase exactly (Filon weights on the same nodes: the
+//!    envelope e^{(Im λ_a + Im λ_b)s}y_a y_b*H_k/‖x‖² is slow), the rest on the nodes; the cap chosen by the cheapest
+//!    total;
 //! 5. the kick contracted with V†∂G_kV once; the survival law the norm's log (an identity of the no-jump evolution);
 //!    the states at any time from the node store.
 //!
@@ -38,16 +39,17 @@ use motion_core::C64;
 
 /// The Taylor terms of e^{Ω₁} on a gap: y ← Σ_{k≤3} Ω^k y/k!, in the walk (`run`), the walk after a jump (`restart`)
 /// and the dense output (`ln_norm_at`: the readings, the middle state, the jump-time search), all by `advance`.
-/// - The rest: ‖(e^Ω − Σ_{k≤3} Ω^k/k!)y‖ ≤ Σ_{k≥4} ‖Ω‖^k/k!·‖y‖ = ‖Ω‖⁴·Σ_{j≥0} ‖Ω‖^j/(j+4)!·‖y‖
-///   ≤ (‖Ω‖⁴/4!)·e^{‖Ω‖}·‖y‖, with ‖Ω‖₂ ≤ ‖Ω‖_F, the norm the code takes (`on`).
-/// - Why three: the walk is second order per gap -- Ω₁ + Ω₂, its own error the embedded pair's ‖Ω₂y‖ = O(h³) on a gap
-///   h --, and three terms leave O(‖Ω‖⁴) = O(h⁴), one order above it, so the truncation never sets the walk's error
-///   order; two would leave ‖Ω‖³/6 = O(h³), the Magnus rest's own order. Each further term costs a block mat-vec a gap.
-/// - Booked: the walk adds (on⁴/24)·e^{on} a gap to `walk_err`, the walk after a jump to `rem_err` (each scaled by the
-///   decay spread e^{(max Im λ − min Im λ)τ}); the step books walk_err·length (after a jump rem_err·length) into
-///   its ∫ε ds, added linearly to max(`booked`, b)·length, not inside the max (`step.rs`): the truncation is in the
-///   account explicitly, not covered by b. On a gap ‖Ω₁‖ is a coupling times a fraction of τ, so the rest is far
-///   below b = 4.1e-4 there (at ‖Ω‖ = 0.3 it would be 4.6e-4).
+/// - Why three: the walk is second order per gap -- Ω₁ + Ω₂ --, and three terms leave O(‖Ω‖⁴) = O(h⁴), one order
+///   above the Magnus layer's O(h³), so the truncation never sets the walk's error order; two would leave ‖Ω‖³/6 =
+///   O(h³). Each further term costs a block mat-vec a gap.
+/// - Booked by the two-layer estimate (LIMIT_F §16.1, LIMIT_H), on the state itself: per gap the next layer of each
+///   truncation as a vector -- the Taylor layer Ω⁴y/24 (one more mat-vec on the third term) and the Magnus layer
+///   Ω₂y (the second term against the first) --, summed with their signs from the walk's start, and at every node
+///   taken to the state's own norm x = V·E∘y (`node_rest`: 2‖δx‖/‖x‖, ρ̂'s error); the walk books the largest over
+///   its nodes (`walk_err`), the walk after a jump its own, forward and back (`rem_err`). No norm of Ω and no decay
+///   spread enter: Ω's entries are graded by e^{(Im λ_p − Im λ_q)s}, so ‖Ω‖_F and e^{(max − min Im λ)τ} measure the
+///   interaction picture, not the state (they gave rests to 10¹²⁸ at 100 G where the state's own were 10⁻⁴).
+///   The step books (max(`booked`, b) + rest)·length (`step.rs`).
 /// - Not booked separately: the dense output's partial gap [s_i, s] (first Magnus term, three Taylor terms, no Ω₂).
 ///   Its rest is that of a sub-gap of a booked gap -- smaller where the rule resolves the gap (its points set by the
 ///   turn κ) --, but not bounded by the booked rest in general; the readings it serves are bystanders, while the
@@ -441,6 +443,9 @@ struct AdvScratch {
     v1i: Vec<f64>,
     v2r: Vec<f64>,
     v2i: Vec<f64>,
+    /// The walk's rests summed with their signs, in y, from the walk's start (`advance` with `book`).
+    acc_r: Vec<f64>,
+    acc_i: Vec<f64>,
 }
 
 /// The walk's working vectors: per state, per slot, per pair place, one time's phases. A state or pair vector has
@@ -494,7 +499,7 @@ fn size(v: &mut Vec<f64>, len: usize) {
 impl AdvScratch {
     fn fit(&mut self, ns: usize) {
         let ns = ns + LANES;
-        for v in [&mut self.tr, &mut self.ti, &mut self.ur, &mut self.ui, &mut self.w2r, &mut self.w2i, &mut self.v1r, &mut self.v1i, &mut self.v2r, &mut self.v2i] {
+        for v in [&mut self.tr, &mut self.ti, &mut self.ur, &mut self.ui, &mut self.w2r, &mut self.w2i, &mut self.v1r, &mut self.v1i, &mut self.v2r, &mut self.v2i, &mut self.acc_r, &mut self.acc_i] {
             fit(v, ns);
         }
     }
@@ -635,16 +640,15 @@ fn small_series(omega: C64, dt: f64) -> C64 {
 }
 
 /// One gap from y: y ← (1 + sΩ + Ω²/2 + sΩ³/6)y [+ Ω₂y, Ω₂y = s·(h²/12)(A_b(A_a y) − A_a(A_b y)) from the start y],
-/// s = `sign` (+1 forward, −1 backward). Returns the gap's rest relative to ‖y‖, unscaled: the embedded pair's
-/// ‖Ω₂y‖/‖y‖ and the Taylor rest (on⁴/24)·e^{on} (`TAYLOR`).
+/// s = `sign` (+1 forward, −1 backward). With `book`, the gap's rests by the two-layer estimate (`TAYLOR`) added with
+/// their signs to the scratch's sum: the Magnus layer Ω₂y (the second term against the first) and the Taylor layer
+/// sΩ⁴y/24 (the fourth term against the first three), one more block mat-vec.
 #[allow(clippy::type_complexity)]
-fn advance(l: &Lay, yr: &mut [f64], yi: &mut [f64], om: (&[f64], &[f64]), sign: f64, a2: Option<(&[f64], &[f64], &[f64], &[f64], f64)>, sc: &mut AdvScratch) -> f64 {
+fn advance(l: &Lay, yr: &mut [f64], yi: &mut [f64], om: (&[f64], &[f64]), sign: f64, a2: Option<(&[f64], &[f64], &[f64], &[f64], f64)>, book: bool, sc: &mut AdvScratch) {
     let ns = l.ns;
     let (yr, yi) = (&mut yr[..ns], &mut yi[..ns]);
-    let AdvScratch { tr, ti, ur, ui, w2r, w2i, v1r, v1i, v2r, v2i } = sc;
+    let AdvScratch { tr, ti, ur, ui, w2r, w2i, v1r, v1i, v2r, v2i, acc_r, acc_i } = sc;
     let (tr, ti) = (&mut tr[..ns], &mut ti[..ns]);
-    let y2 = yr.iter().zip(yi.iter()).map(|(a, b)| a * a + b * b).sum::<f64>().max(1e-300);
-    let mut w2 = 0.0;
     if let Some((aar, aai, abr, abi, h)) = a2 {
         let f = sign * h * h / 12.0;
         // w2 = A_b(A_a y), v2 = A_a(A_b y), then w2 = f(w2 − v2)
@@ -655,7 +659,6 @@ fn advance(l: &Lay, yr: &mut [f64], yi: &mut [f64], om: (&[f64], &[f64]), sign: 
         for j in 0..ns {
             w2r[j] = f * (w2r[j] - v2r[j]);
             w2i[j] = f * (w2i[j] - v2i[j]);
-            w2 += w2r[j] * w2r[j] + w2i[j] * w2i[j];
         }
     }
     tr.copy_from_slice(yr);
@@ -676,8 +679,36 @@ fn advance(l: &Lay, yr: &mut [f64], yi: &mut [f64], om: (&[f64], &[f64]), sign: 
             yi[j] += w2i[j];
         }
     }
-    let on = om.0[..l.npp].iter().zip(&om.1[..l.npp]).map(|(a, b)| a * a + b * b).sum::<f64>().sqrt();
-    (w2 / y2).sqrt() + on.powi(4) / 24.0 * on.exp()
+    if book {
+        let f = sign / (TAYLOR + 1) as f64;
+        bmv(l, om.0, om.1, tr, ti, ur, ui);
+        for j in 0..ns {
+            acc_r[j] += ur[j] * f;
+            acc_i[j] += ui[j] * f;
+        }
+        if a2.is_some() {
+            for j in 0..ns {
+                acc_r[j] += w2r[j];
+                acc_i[j] += w2i[j];
+            }
+        }
+    }
+}
+
+/// The walk's rest at a node, in the state's own norm: 2‖V(E∘acc)‖/‖x‖ (E the node's phases in `wk`, acc the rests
+/// summed from the walk's start, ‖x‖² = `nrm`); twice the relative state error bounds the error of ρ̂ = x x†/‖x‖²,
+/// the kick's and the law's form. The rests move from their gap to the node with the walk, which in y is the identity
+/// to the walk's own first order (the interaction picture's slow part).
+fn node_rest(l: &Lay, v_r: &[f64], v_i: &[f64], wk: &Work, nrm: f64, sc: &mut AdvScratch) -> f64 {
+    let ns = l.ns;
+    let AdvScratch { ur, ui, v1r, v1i, acc_r, acc_i, .. } = sc;
+    for j in 0..ns {
+        ur[j] = wk.er[j] * acc_r[j] - wk.ei[j] * acc_i[j];
+        ui[j] = wk.er[j] * acc_i[j] + wk.ei[j] * acc_r[j];
+    }
+    bmv(l, v_r, v_i, ur, ui, v1r, v1i);
+    let d: f64 = v1r[..ns].iter().zip(&v1i[..ns]).map(|(a, b)| a * a + b * b).sum();
+    2.0 * (d / nrm.max(f64::MIN_POSITIVE)).sqrt()
 }
 
 /// out = a − b over the pair arrays.
@@ -870,11 +901,10 @@ impl RuleTable {
 
 #[derive(Default, Clone)]
 pub(crate) struct Kernel {
-    /// The walk's own error relative to ‖y‖, summed over the gaps: the Magnus rest by the embedded pair ‖Ω₂y‖ and the
-    /// Taylor rest of e^Ω, each scaled by the decay spread e^{(max Im λ − min Im λ)τ}.
+    /// The walk's own error on ρ̂, the largest over its nodes of 2‖δx‖/‖x‖, δx the gaps' rests summed from the start
+    /// (`TAYLOR`, `node_rest`).
     pub walk_err: f64,
-    /// The latest walk after a jump's rests (relative, summed over the gaps it advances, scaled the same way), booked
-    /// as the walk's.
+    /// The walk after the latest jump's own, the same way from s_a forward and back.
     pub rem_err: f64,
     pub lam: Vec<C64>,
     pub centre: Vec<f64>,
@@ -923,8 +953,6 @@ pub(crate) struct Kernel {
     out_im: Vec<f64>,
     /// The pairs on the nodes (1) or not (0), per pair place: the kept ones, the same after a jump (`restart`).
     keep: Vec<f64>,
-    /// e^{(max Im λ − min Im λ)τ}
-    spread: f64,
     /// The piece the node store's states belong to: its start, ‖x(s_from)‖².
     s_from: f64,
     norm0: f64,
@@ -1255,8 +1283,6 @@ impl Kernel {
                 self.gauss_of.push(usize::MAX);
             }
         }
-        let (lo, hi) = self.lam.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), c| (l.min(c.im), h.max(c.im)));
-        self.spread = ((hi - lo) * tau).exp();
         // 5. the phases at every node: E_p = e^{−iλ_p s} in the layout's order, H_k = e^{−iν_k s}
         let rows = ns + kc;
         self.ph_re.clear();
@@ -1363,12 +1389,14 @@ impl Kernel {
                     ac.1[sm.pi] += a.im;
                 }
                 let (ap, ac, om) = (pairs_at(&self.gap_a, i - 1, npp), pairs_at(&self.gap_a, i, npp), pairs_at(&self.gap_om, i, npp));
-                let rest = advance(l, &mut wk.yr, &mut wk.yi, om, 1.0, Some((ap.0, ap.1, ac.0, ac.1, dt)), ad);
-                self.walk_err += self.spread * rest;
+                advance(l, &mut wk.yr, &mut wk.yi, om, 1.0, Some((ap.0, ap.1, ac.0, ac.1, dt)), true, ad);
             }
             s_prev = s;
-            // z = E∘y, x = V z, ‖x‖²
+            // z = E∘y, x = V z, ‖x‖²; the walk's rest at the node
             let nrm = state_at(l, &self.v_r, &self.v_i, wk);
+            if self.has_coupling {
+                self.walk_err = self.walk_err.max(node_rest(l, &self.v_r, &self.v_i, wk, nrm, ad));
+            }
             self.node_s.push(s);
             self.node_ln.push((nrm / norm0).ln());
             self.node_y[i * 2 * ns..i * 2 * ns + ns].copy_from_slice(&wk.yr[..ns]);
@@ -1450,7 +1478,7 @@ impl Kernel {
                 wk.om_r[sm.pi] += add.re;
                 wk.om_i[sm.pi] += add.im;
             }
-            advance(l, &mut wk.yr, &mut wk.yi, (&wk.om_r, &wk.om_i), 1.0, None, &mut self.ad);
+            advance(l, &mut wk.yr, &mut wk.yi, (&wk.om_r, &wk.om_i), 1.0, None, false, &mut self.ad);
         }
         let nrm = state_at(l, &self.v_r, &self.v_i, wk);
         if let Some(o) = out {
@@ -1573,51 +1601,69 @@ impl Kernel {
             }
         }
         // the pairs on the nodes: the walk's (`keep`), their bounds hold for the new state too (`run`, step 4)
-        let mut rest = 0.0;
+        let mut rest = 0.0f64;
         let gom = |i: usize| pairs_at(&self.gap_om, i, npp);
         let gaa = |i: usize| pairs_at(&self.gap_a, i, npp);
         let store = StoreAt { l, keep: &self.keep, filon_loc: &self.filon_loc, m, ns, node_e: &self.node_e, v_r: &self.v_r, v_i: &self.v_i, gauss_of: &self.gauss_of, norm0: self.norm0 };
-        // forward from s_a
+        let ad = &mut self.ad;
+        // forward from s_a, the rests summed from s_a
         wk.yr.copy_from_slice(&wk.ya_r);
         wk.yi.copy_from_slice(&wk.ya_i);
+        ad.acc_r.fill(0.0);
+        ad.acc_i.fill(0.0);
         if k + 1 < nodes {
             if self.has_coupling {
                 let (g_r, g_i) = gom(k + 1);
                 difference(&g_r[..npp], &wk.ks_r[..npp], &mut wk.om_r[..npp]);
                 difference(&g_i[..npp], &wk.ks_i[..npp], &mut wk.om_i[..npp]);
                 let (b_r, b_i) = gaa(k + 1);
-                rest += advance(l, &mut wk.yr, &mut wk.yi, (&wk.om_r, &wk.om_i), 1.0, Some((&wk.ap_r, &wk.ap_i, b_r, b_i, self.node_s[k + 1] - sa)), &mut self.ad);
+                advance(l, &mut wk.yr, &mut wk.yi, (&wk.om_r, &wk.om_i), 1.0, Some((&wk.ap_r, &wk.ap_i, b_r, b_i, self.node_s[k + 1] - sa)), true, ad);
             }
-            store.at(k + 1, wk, &mut self.node_y, &mut self.node_ln, &mut self.g_rho, &mut self.env);
+            let nrm = store.at(k + 1, wk, &mut self.node_y, &mut self.node_ln, &mut self.g_rho, &mut self.env);
+            if self.has_coupling {
+                rest = rest.max(node_rest(l, &self.v_r, &self.v_i, wk, nrm, ad));
+            }
             for i in k + 2..nodes {
                 if self.has_coupling {
                     let ((a_r, a_i), (b_r, b_i)) = (gaa(i - 1), gaa(i));
-                    rest += advance(l, &mut wk.yr, &mut wk.yi, gom(i), 1.0, Some((a_r, a_i, b_r, b_i, self.node_s[i] - self.node_s[i - 1])), &mut self.ad);
+                    advance(l, &mut wk.yr, &mut wk.yi, gom(i), 1.0, Some((a_r, a_i, b_r, b_i, self.node_s[i] - self.node_s[i - 1])), true, ad);
                 }
-                store.at(i, wk, &mut self.node_y, &mut self.node_ln, &mut self.g_rho, &mut self.env);
+                let nrm = store.at(i, wk, &mut self.node_y, &mut self.node_ln, &mut self.g_rho, &mut self.env);
+                if self.has_coupling {
+                    rest = rest.max(node_rest(l, &self.v_r, &self.v_i, wk, nrm, ad));
+                }
             }
         }
-        // back from s_a
+        // back from s_a, its own sum
         wk.yr.copy_from_slice(&wk.ya_r);
         wk.yi.copy_from_slice(&wk.ya_i);
+        ad.acc_r.fill(0.0);
+        ad.acc_i.fill(0.0);
         if self.has_coupling {
             let (a_r, a_i) = gaa(k);
-            rest += advance(l, &mut wk.yr, &mut wk.yi, (&wk.ks_r, &wk.ks_i), -1.0, Some((a_r, a_i, &wk.ap_r, &wk.ap_i, sa - self.node_s[k])), &mut self.ad);
+            advance(l, &mut wk.yr, &mut wk.yi, (&wk.ks_r, &wk.ks_i), -1.0, Some((a_r, a_i, &wk.ap_r, &wk.ap_i, sa - self.node_s[k])), true, ad);
         }
-        store.at(k, wk, &mut self.node_y, &mut self.node_ln, &mut self.g_rho, &mut self.env);
+        let nrm = store.at(k, wk, &mut self.node_y, &mut self.node_ln, &mut self.g_rho, &mut self.env);
+        if self.has_coupling {
+            rest = rest.max(node_rest(l, &self.v_r, &self.v_i, wk, nrm, ad));
+        }
         for i in (1..=k).rev() {
             if self.has_coupling {
                 let ((a_r, a_i), (b_r, b_i)) = (gaa(i - 1), gaa(i));
-                rest += advance(l, &mut wk.yr, &mut wk.yi, gom(i), -1.0, Some((a_r, a_i, b_r, b_i, self.node_s[i] - self.node_s[i - 1])), &mut self.ad);
+                advance(l, &mut wk.yr, &mut wk.yi, gom(i), -1.0, Some((a_r, a_i, b_r, b_i, self.node_s[i] - self.node_s[i - 1])), true, ad);
             }
-            store.at(i - 1, wk, &mut self.node_y, &mut self.node_ln, &mut self.g_rho, &mut self.env);
+            let nrm = store.at(i - 1, wk, &mut self.node_y, &mut self.node_ln, &mut self.g_rho, &mut self.env);
+            if self.has_coupling {
+                rest = rest.max(node_rest(l, &self.v_r, &self.v_i, wk, nrm, ad));
+            }
         }
-        self.rem_err = self.spread * rest;
+        self.rem_err = rest;
         self.law = *self.node_ln.last().unwrap();
     }
 }
 
-/// What `restart` writes at a node: y, ln N/N(s_a), and on a Gauss node ρ̂ and the Filon envelopes (`gauss_node`).
+/// What `restart` writes at a node: y, ln N/N(s_a), and on a Gauss node ρ̂ and the Filon envelopes (`gauss_node`);
+/// it returns ‖x‖² there.
 struct StoreAt<'a> {
     l: &'a Lay,
     keep: &'a [f64],
@@ -1632,7 +1678,7 @@ struct StoreAt<'a> {
 }
 
 impl StoreAt<'_> {
-    fn at(&self, i: usize, wk: &mut Work, node_y: &mut [f64], node_ln: &mut [f64], g_rho: &mut [f64], env: &mut [C64]) {
+    fn at(&self, i: usize, wk: &mut Work, node_y: &mut [f64], node_ln: &mut [f64], g_rho: &mut [f64], env: &mut [C64]) -> f64 {
         let ns = self.ns;
         wk.er[..ns].copy_from_slice(&self.node_e[i * 2 * ns..i * 2 * ns + ns]);
         wk.ei[..ns].copy_from_slice(&self.node_e[i * 2 * ns + ns..(i + 1) * 2 * ns]);
@@ -1644,6 +1690,7 @@ impl StoreAt<'_> {
         if gi != usize::MAX {
             gauss_node(self.l, wk, self.keep, nrm, self.filon_loc, self.m, gi, g_rho, env);
         }
+        nrm
     }
 }
 
