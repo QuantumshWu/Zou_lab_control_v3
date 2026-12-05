@@ -366,13 +366,20 @@ fn sum_levels(fold: &FoldPlan, tables: &Tables, piece: usize, sc: &mut TableScra
         }
         let st = &tables.segments[k];
         let padded = st.padded;
+        // The lift's reader takes its values alone (`Ctx::rows`): its segments' sums are the value rows.
+        let taken = if seg.target == TableTarget::Lift { Taken::Values } else { Taken::All };
         if j0 == 0 {
             // The levels are written whole by the pass before they are read: sized, not cleared.
             if sc.sums[k].len() != held * ROWS * padded {
                 sc.sums[k].resize(held * ROWS * padded, 0.0);
             }
-            sc.whole[k].clear();
+            // The running sums start at zero in the rows the pass takes; the others it neither reads nor writes.
+            let rows = match taken {
+                Taken::All => ROWS,
+                Taken::Values => 2,
+            };
             sc.whole[k].resize(ROWS * padded, 0.0);
+            sc.whole[k][..rows * padded].fill(0.0);
         }
         let (rw, rz) = ranks(fold, k);
         let zf = seg.amplitude_family as usize;
@@ -397,8 +404,6 @@ fn sum_levels(fold: &FoldPlan, tables: &Tables, piece: usize, sc: &mut TableScra
         let src = KernelSource { table, m: p.m, padded, t: &sc.t, dt: &sc.dt };
         let terms = std::mem::take(&mut sc.terms);
         let block = ROWS * padded;
-        // The lift's reader takes its values alone (`Ctx::rows`): its segments' sums are the value rows.
-        let taken = if seg.target == TableTarget::Lift { Taken::Values } else { Taken::All };
         work += sum_terms_levels(&src, &terms, &sc.after, &mut sc.sums[k][j0 * block..j1 * block], &mut sc.whole[k], taken);
         sc.terms = terms;
     }
@@ -443,21 +448,22 @@ pub(crate) fn lay(fold: &FoldPlan, (sums, at): (&[Vec<f64>], usize), segments_pa
         let padded = segments_padded[t.segment as usize];
         let sum = level(sums, t.segment as usize, padded, at);
         let size = (t.rows * t.cols) as usize;
-        for e in 0..size {
-            if t.place[e] == u32::MAX {
-                continue;
+        let offset = t.offset as usize;
+        // One loop per target, the target's own operations on each placed element in the elements' order.
+        match t.target {
+            TableTarget::Lift => {
+                let (re, im) = (&sum[offset..offset + size], &sum[padded + offset..padded + offset + size]);
+                for ((&place, &re), &im) in t.place[..size].iter().zip(re).zip(im) {
+                    if place != u32::MAX {
+                        node.lift[place as usize] += C64::new(re, im);
+                        values += 1;
+                    }
+                }
             }
-            let place = t.place[e] as usize;
-            if t.target == TableTarget::Lift {
-                let at = t.offset as usize + e;
-                node.lift[place] += C64::new(sum[at], sum[padded + at]);
-                values += 1;
-                continue;
-            }
-            let (v, g) = element(sum, padded, t.offset as usize + e, grad_s);
-            match t.target {
-                TableTarget::Generator => {
-                    let conj = t.conjugate_place[e] as usize;
+            TableTarget::Generator => {
+                for e in (0..size).filter(|&e| t.place[e] != u32::MAX) {
+                    let (place, conj) = (t.place[e] as usize, t.conjugate_place[e] as usize);
+                    let (v, g) = element(sum, padded, offset + e, grad_s);
                     node.elements[place] += v * 0.5;
                     node.elements[conj] += v.conj() * 0.5;
                     for i in 0..3 {
@@ -465,17 +471,21 @@ pub(crate) fn lay(fold: &FoldPlan, (sums, at): (&[Vec<f64>], usize), segments_pa
                         node.elements[off + place] += g[i] * 0.5;
                         node.elements[off + conj] += g[i].conj() * 0.5;
                     }
+                    count += 1;
                 }
-                TableTarget::Jump => {
+            }
+            TableTarget::Jump => {
+                for e in (0..size).filter(|&e| t.place[e] != u32::MAX) {
+                    let place = t.place[e] as usize;
+                    let (v, g) = element(sum, padded, offset + e, grad_s);
                     let w = we[place];
                     node.jump[place] += v.scale(w);
                     for i in 0..3 {
                         node.jump_grad[place][i] += g[i].scale(w);
                     }
+                    count += 1;
                 }
-                TableTarget::Lift => unreachable!("the lift's values are laid above"),
             }
-            count += 1;
         }
     }
     Work((3.0 + 8.0 * MOVED) * count as f64 + (3.0 + 2.0 * MOVED) * values as f64)
@@ -751,6 +761,24 @@ fn most_values(fold: &FoldPlan, cells: &[u32], (sums, at): (&[Vec<f64>], usize),
     most
 }
 
+/// The largest of x(i), i < n, as `join` folds it from zero (`f64::max` or `larger`, the caller's own fold): four
+/// running folds side by side, joined at the end. One running fold is one chain of dependent comparisons, about seven
+/// cycles a number; a largest value does not depend on the order it is taken in, so the four give its number.
+#[inline(always)]
+fn widest(n: usize, x: impl Fn(usize) -> f64, join: impl Fn(f64, f64) -> f64) -> f64 {
+    let mut m = [0.0f64; 4];
+    let whole = n - n % 4;
+    for i in (0..whole).step_by(4) {
+        for (k, m) in m.iter_mut().enumerate() {
+            *m = join(*m, x(i + k));
+        }
+    }
+    for i in whole..n {
+        m[i - whole] = join(m[i - whole], x(i));
+    }
+    join(join(m[0], m[1]), join(m[2], m[3]))
+}
+
 /// The lift's largest value modulus at a level of the sums (`most_values`' lift part, D8's look-ahead on the lift's
 /// kind): the largest |v|² over the lift tables' written elements, its root once.
 fn lift_level_most(fold: &FoldPlan, (sums, at): (&[Vec<f64>], usize), padded: &[usize]) -> f64 {
@@ -758,13 +786,10 @@ fn lift_level_most(fold: &FoldPlan, (sums, at): (&[Vec<f64>], usize), padded: &[
     for t in fold.tables.iter().filter(|t| t.target == TableTarget::Lift) {
         let pd = padded[t.segment as usize];
         let sum = level(sums, t.segment as usize, pd, at);
-        for e in 0..(t.rows * t.cols) as usize {
-            if t.place[e] == u32::MAX {
-                continue;
-            }
-            let at = t.offset as usize + e;
-            lift = lift.max(C64::new(sum[at], sum[pd + at]).norm_sqr());
-        }
+        let (size, offset) = ((t.rows * t.cols) as usize, t.offset as usize);
+        let (re, im, place) = (&sum[offset..offset + size], &sum[pd + offset..pd + offset + size], &t.place[..size]);
+        // a masked element as zero: below every modulus, it moves no maximum
+        lift = lift.max(widest(size, |e| if place[e] == u32::MAX { 0.0 } else { C64::new(re[e], im[e]).norm_sqr() }, f64::max));
     }
     lift.sqrt()
 }
@@ -798,7 +823,7 @@ fn lift_into(fold: &FoldPlan, tables: &Tables, piece: usize, point: &Point, sc: 
 /// The lift's largest moduli [value, gradient] on the node as written (`kinds`' lift part): the value's; the lift has
 /// no gradient (its reader takes none), so zero; both zero without the lift.
 fn lift_most(node: &Node) -> [f64; 2] {
-    [node.lift.iter().map(|x| x.norm_sqr()).fold(0.0, larger).sqrt(), 0.0]
+    [widest(node.lift.len(), |i| node.lift[i].norm_sqr(), larger).sqrt(), 0.0]
 }
 
 /// most (spec §3.2, the s₂′ denominator; PLAN l.265): the largest moduli per kind [value, gradient] on the node as
@@ -880,7 +905,8 @@ fn interpolation(fold: &FoldPlan, tables: &Tables, piece: usize, point: &Point, 
     let ds = point.grad_s.iter().map(|x| x.abs()).fold(0.0, larger);
     for (ti, t) in fold.tables.iter().enumerate() {
         let kind = kind_of(t.target);
-        if kind == 2 && lift.is_none() {
+        // a kind without terms (the lift where the node has none, the dynamics on a reading's lift alone) adds nothing
+        if terms_of(kind) == 0 {
             continue;
         }
         let (phi, dphi) = match t.leg {
