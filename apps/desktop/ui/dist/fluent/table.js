@@ -20,8 +20,8 @@ export class TableView {
     rows = new Map();
     order = [];
     picked = null;
-    /** Set to a row-header column to allow Ctrl-click, Shift-click and dragging a range from that column. */
-    rowHeader = null;
+    multiple = false;
+    endGesture = null;
     selected = new Set();
     anchor = null;
     get selection() { return this.selected; }
@@ -78,12 +78,16 @@ export class TableView {
         const chrome = `2 * var(--table-cell-pad)`;
         // The tree's column also holds the deepest indent and a disclosure before its words.
         const tree = this.tree ? `${this.tree.deepest} * var(--tree-indent) + var(--control) + var(--row-gap)` : "0px";
-        this.root.style.gridTemplateColumns = this.columns.map(column => {
+        const tracks = this.columns.map(column => {
             const words = Math.ceil(Math.max(heading(column.title), column.fit ? body(column.fit) : 0));
             const room = column.key === this.tree?.column ? `${chrome} + ${tree}` : chrome;
             const least = column.width ? `max(${column.width}, calc(${words}px + ${room}))` : `calc(${words}px + ${room})`;
             return column.grow ? `minmax(${least}, ${column.grow}fr)` : least;
-        }).join(" ");
+        });
+        // A table with fixed data columns leaves the rest of each row blank and selectable.
+        if (!this.columns.some(column => column.grow))
+            tracks.push("minmax(0, 1fr)");
+        this.root.style.gridTemplateColumns = tracks.join(" ");
     }
     set disabled(disabled) {
         this.live = !disabled;
@@ -116,7 +120,7 @@ export class TableView {
             this.root.replaceChildren(this.head, ...order.map(key => this.rows.get(key).node));
         }
         const current = picked !== null && this.rows.has(picked) ? picked : null;
-        if (this.rowHeader && current === this.picked) {
+        if (this.multiple && current === this.picked) {
             for (const key of this.selected)
                 if (!this.rows.has(key))
                     this.selected.delete(key);
@@ -146,50 +150,102 @@ export class TableView {
         this.paintSelection();
         this.chosen(end);
     }
+    enableRangeSelection() {
+        this.multiple = true;
+        this.root.classList.add("range-selection");
+        this.root.addEventListener("pointerdown", event => {
+            if (event.target === this.root && event.pointerType !== "touch" && event.button === 0 && event.offsetX < this.root.clientWidth && event.offsetY < this.root.clientHeight) {
+                this.root.focus({ preventScroll: true });
+                this.selectRows(event, null);
+            }
+        });
+    }
+    /** Press selects a row. Release without movement can edit it. A drag anywhere in the body selects the rows it crosses. */
     selectRows(event, key, column) {
-        if (!this.rowHeader)
-            return false;
+        this.endGesture?.();
+        const last = this.order.at(-1);
+        if (last === undefined || !this.live)
+            return;
         const extend = event.ctrlKey || event.metaKey;
-        if (column !== this.rowHeader && !extend && !event.shiftKey &&
-            (this.picked !== key || (this.selected.size === 1 && this.selected.has(key))))
-            return false;
-        const start = event.shiftKey ? this.anchor ?? key : key;
+        const editOnRelease = key !== null && key === this.picked && this.selected.size === 1 && this.selected.has(key) && !extend && !event.shiftKey;
+        const start = (event.shiftKey && this.anchor !== null ? this.anchor : key) ?? last;
         const keep = extend ? new Set(this.selected) : new Set();
         this.anchor = start;
-        if (extend && !event.shiftKey && keep.has(key)) {
+        if (key !== null && extend && !event.shiftKey && keep.has(key)) {
             this.selected.delete(key);
             this.picked = key;
             this.paintSelection();
             this.chosen(key);
         }
-        else
+        else if (key !== null)
             this.selectRange(start, key, keep);
-        if (column !== this.rowHeader)
-            return true;
         event.preventDefault();
+        const band = element("div", "table-selection-band");
+        const originY = event.clientY + this.root.scrollTop;
+        let x = event.clientX, y = event.clientY, dragging = false, animation = 0;
+        const refresh = () => {
+            animation = 0;
+            const bounds = this.root.getBoundingClientRect();
+            const top = this.head.getBoundingClientRect().bottom, bottom = bounds.top + this.root.clientTop + this.root.clientHeight;
+            const first = this.rows.get(this.order[0])?.node;
+            if (!first || !this.root.isConnected || !this.rows.has(start)) {
+                finish();
+                return;
+            }
+            const height = first.getBoundingClientRect().height;
+            if (!height) {
+                finish();
+                return;
+            }
+            const edge = Math.min(height, (bottom - top) / 4);
+            const scroll = y < top + edge ? -1 : y > bottom - edge ? 1 : 0;
+            const before = this.root.scrollTop;
+            if (scroll)
+                this.root.scrollTop += scroll * Math.ceil(height / 3);
+            const clampY = (point) => Math.max(top, Math.min(bottom - 1, point));
+            const x2 = Math.max(bounds.left, Math.min(bounds.right, x)), y1 = clampY(originY - this.root.scrollTop), y2 = clampY(y);
+            Object.assign(band.style, { left: `${Math.min(event.clientX, x2)}px`, top: `${Math.min(y1, y2)}px`,
+                width: `${Math.abs(x2 - event.clientX)}px`, height: `${Math.abs(y2 - y1)}px` });
+            const row = Math.floor((y2 - first.getBoundingClientRect().top) / height);
+            if (key !== null || row < this.order.length) {
+                const end = this.order[Math.max(0, Math.min(this.order.length - 1, row))];
+                this.selectRange(start, end, keep);
+            }
+            if (before !== this.root.scrollTop)
+                animation = requestAnimationFrame(refresh);
+        };
         const move = (moved) => {
             if (moved.pointerId !== event.pointerId || !(moved.buttons & 1))
                 return;
-            const hit = document.elementFromPoint(moved.clientX, moved.clientY)?.closest("[data-row-key]");
-            const end = hit?.dataset.rowKey;
-            if (hit && end && this.root.contains(hit) && end !== this.picked)
-                this.selectRange(start, end, keep);
-        };
-        const finish = (ended) => {
-            if (ended.pointerId !== event.pointerId)
+            x = moved.clientX;
+            y = moved.clientY;
+            if (!dragging && Math.hypot(x - event.clientX, y - event.clientY) < 4)
                 return;
-            this.root.removeEventListener("pointermove", move);
-            this.root.removeEventListener("pointerup", finish);
-            this.root.removeEventListener("pointercancel", finish);
-            this.root.removeEventListener("lostpointercapture", finish);
+            dragging = true;
+            if (!band.isConnected)
+                document.body.append(band);
+            cancelAnimationFrame(animation);
+            refresh();
         };
+        const listeners = new AbortController();
+        const finish = (ended) => {
+            if (ended && ended.pointerId !== event.pointerId)
+                return;
+            listeners.abort();
+            cancelAnimationFrame(animation);
+            band.remove();
+            this.endGesture = null;
+            if (ended?.type === "pointerup" && !dragging && editOnRelease && key !== null && column)
+                setTimeout(() => this.edit(key, column, null));
+        };
+        this.endGesture = finish;
         if (event.isTrusted)
-            this.root.setPointerCapture(event.pointerId);
-        this.root.addEventListener("pointermove", move);
-        this.root.addEventListener("pointerup", finish);
-        this.root.addEventListener("pointercancel", finish);
-        this.root.addEventListener("lostpointercapture", finish);
-        return true;
+            event.target.setPointerCapture(event.pointerId);
+        const options = { signal: listeners.signal };
+        this.root.addEventListener("pointermove", move, options);
+        this.root.addEventListener("pointerup", finish, options);
+        this.root.addEventListener("pointercancel", finish, options);
+        this.root.addEventListener("lostpointercapture", finish, options);
     }
     make(key, item) {
         const node = element("div", "table-row");
@@ -216,8 +272,10 @@ export class TableView {
             const column = event.target.closest("[data-column]")?.dataset.column;
             const again = this.picked === key;
             this.root.focus({ preventScroll: true });
-            if (this.selectRows(event, key, column))
+            if (this.multiple && event.pointerType !== "touch") {
+                this.selectRows(event, key, column);
                 return;
+            }
             if (!again) {
                 this.pick(key, false);
                 this.chosen(key);
@@ -283,6 +341,8 @@ export class TableView {
     /** One cell typed into: fluent's LineEdit (the plain `input`, its height, padding and cap-lift untouched) in the
      * cell, the cell's padding (`.editing`) giving way so the typed text stands where the shown text stood. */
     edit(key, name, typed) {
+        if (this.editing?.key === key && this.editing.column === name)
+            return;
         const entry = this.rows.get(key), column = this.columns.find(item => item.key === name), cell = entry?.cells.get(name);
         if (!entry || !column || !cell || !this.live || !this.typed(column, entry.row))
             return;

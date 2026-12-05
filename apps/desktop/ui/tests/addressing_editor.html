@@ -274,6 +274,27 @@ try {
    input.value='65';input.dispatchEvent(new Event('change'));equal(t.sent('set_tones').at(-1),{action:'addr__editor_set_tones',awg:1,idle_on:65,tones:[]},'shared On amplitude');
    t.$$('.header .segmented button')[0].click();await frame();
  });
+ await check('drag ranges from a Label, a read-only cell, and empty space below the tones',async()=>{
+   const small=output(0,program,{tones:range(0,8).map(tone)});t.notify(state({awgs:[small,bad()]}));t.show('Tones');await frame();
+   const table=t.page().querySelector('.table-view'), cell=(i,k)=>t.rows()[i].querySelector(`[data-column="${k}"]`);
+   const middle=node=>{const r=node.getBoundingClientRect();return {clientX:r.x+r.width/2,clientY:r.y+r.height/2}};
+   const end=(target,start,finish)=>{
+     const pointer=(type,point,buttons)=>new PointerEvent(type,{bubbles:true,button:0,pointerId:33,buttons,...point});
+     target.dispatchEvent(pointer('pointerdown',start,1));table.dispatchEvent(pointer('pointermove',finish,1));
+     assert(document.querySelector('.table-selection-band'),'selection rectangle missing');
+     table.dispatchEvent(pointer('pointerup',finish,0));assert(!document.querySelector('.table-selection-band'),'selection rectangle left behind');
+     return t.rows().filter(row=>row.classList.contains('selected')).map(row=>Number(row.dataset.rowKey));
+   };
+   const label=cell(1,'label'), amplitude=cell(6,'idle');
+   assert(label.getBoundingClientRect().width < table.clientWidth/3,'label consumes the spare table width');
+   equal(end(label,middle(label),middle(cell(5,'frequency'))),[1,2,3,4,5],'Label drag across columns');
+   equal(end(amplitude,middle(amplitude),middle(cell(3,'label'))),[3,4,5,6],'reverse amplitude drag');
+   const blank={clientX:middle(label).clientX,clientY:table.getBoundingClientRect().bottom-8};
+   assert(blank.clientY>t.rows().at(-1).getBoundingClientRect().bottom,'fixture needs blank space');
+   equal(end(table,blank,middle(cell(4,'label'))),[4,5,6,7],'drag up from the blank part of the body');
+   await frame();assert(!table.querySelector('.editing'),'a drag entered a cell editor');
+   t.notify(state());await frame();
+ });
  await check('each tone shows three mode buttons; a selection or keyboard edit affects only that tone',async()=>{
    t.show('Tones');await frame();
    const row=t.rows()[2],cell=row.querySelector('[data-column="mode"]'),group=cell.querySelector('[role="radiogroup"]');

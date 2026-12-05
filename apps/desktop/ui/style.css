@@ -757,7 +757,7 @@ body.carrying, body.carrying * { cursor: grabbing !important; }
 .addr-program .table-row:not(.wait) > [data-column="duration"] { color: var(--muted-ink); }
 .addressing-editor .table-row.noted > [data-column="index"] { color: var(--orange-dark); }
 .addr-tone-toolbar { flex-wrap: wrap; }
-.addressing-editor .table-cell[data-column="index"] { cursor: cell; touch-action: none; }
+.addressing-editor .table-cell[data-column="index"] { cursor: cell; }
 .addressing-editor .table-cell.control > select { min-height: 0; max-height: 100%; }
 .addressing-editor [data-column="mode"] > .segmented { height: 100%; }
 .addressing-editor [data-column="mode"] > .segmented button { height: 100%; }

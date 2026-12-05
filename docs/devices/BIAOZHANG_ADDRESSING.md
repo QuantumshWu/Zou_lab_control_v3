@@ -122,7 +122,7 @@ AWG0 = DIO7，AWG1 = DIO8，两路同时 = DIO6；DO0/DO1 为序列开始标志�
 
 ## 6. 配置模型、编译、厂家 CSV
 
-在 Tones 页用 Shift 连选、Ctrl 加选或沿行号拖选，再用 Set On、Set Off 或 Remove selected 批量操作。如果选择中有 gate 正在使用的分量，删除前会列出引用位置。
+在 Tones 页可以从 Label、频率等单元格或行号按住鼠标左键拖选多行，也可以用 Shift 连选、Ctrl 加选。选好后用 Set On、Set Off 或 Remove selected 批量操作。双击可编辑的单元格即可改值。如果选择中有 gate 正在使用的分量，删除前会列出引用位置。
 
 | 模式 | 写卡时采用的门外幅度 |
 |---|---|

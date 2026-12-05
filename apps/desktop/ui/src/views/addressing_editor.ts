@@ -295,8 +295,9 @@ class AddressingEditorWindow implements View {
     // Tones
     this.toneTable = new TableView<Tone>([
       { key: "index", title: "Tone", text: tone => String(tone.index), fit: "000",
-        tip: tone => [tone.note, "Drag tone numbers for a range, Shift-click to extend, Ctrl-click to toggle."].filter(Boolean).join("\n") },
-      { key: "label", title: "Label", left: true, fit: "a tone's label of some length", grow: 1, text: tone => tone.label, commit: (tone, text) => this.setTone(tone, { label: text }) },
+        tip: tone => [tone.note, "Drag across rows to select tones, Shift-click to extend, Ctrl-click to toggle."].filter(Boolean).join("\n") },
+      { key: "label", title: "Label", left: true, width: "calc(18ch + 2 * var(--table-cell-pad))", text: tone => tone.label,
+        tip: tone => tone.label, commit: (tone, text) => this.setTone(tone, { label: text }) },
       { key: "frequency", title: "Frequency (MHz)", fit: FREQUENCY_SAMPLE, text: tone => inUnit(tone.frequency_hz, this.frequencyScale()), commit: (tone, text) => {
         const value = this.number(text, false);
         if (value !== null) this.setTone(tone, { frequency_hz: Math.round(value * this.frequencyScale()) });
@@ -308,7 +309,7 @@ class AddressingEditorWindow implements View {
       { key: "phase", title: "Initial phase (code)", fit: CODE_SAMPLE, text: tone => code(tone.phase),
         commit: (tone, text) => { const value = this.number(text, true); if (value !== null) this.setTone(tone, { phase: value }); } },
     ], tone => String(tone.index), tone => ({ noted: Boolean(tone.note) }));
-    this.toneTable.rowHeader = "index";
+    this.toneTable.enableRangeSelection();
     this.toneTable.chosen = key => { this.tone = key; this.showToneActions(); };
     const tonesPage = element("div", "addr-page");
     const toneBar = element("div", "addr-toolbar");
