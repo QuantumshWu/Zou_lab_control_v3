@@ -18,8 +18,9 @@
 //!    one room b; the cap the cheapest open one. The bounds are assumed from x0 (`predict`) and checked on what the
 //!    walk saw, from the step's start and after every jump from the new state (`account`); where they do not fit the
 //!    same walk goes again with the cap raised or fewer drops (`settle`): the rule's order is set by the account.
-//!    Where no term stays on the nodes (no coupling slot, or every entry off) the walk is the closed form (LIMIT_F
-//!    §52.1.1): y constant, the states and the law exact, every pair by exact moments or on the nodes;
+//!    Where no term stays on the walk (no coupling slot, or every entry off) y is constant: the states and the law
+//!    exact (LIMIT_F §52.1.1). With no term in the table at all the walk lays no nodes, and each piece's own rule is
+//!    laid on the piece when it is read (`walk`, `sums_on`);
 //! 5. the kick contracted with V†∂G_kV once; the survival law the norm's log (an identity of the no-jump evolution);
 //!    the states at any time from the node store.
 //!
@@ -29,8 +30,9 @@
 //! sums by the partial integration weights W_i(u_e) − W_i(u_a) of the same nodes (`sums_on`; the whole step,
 //! u_a = −1 and u_e = 1, gives the plain Gauss weights bit for bit), the states and the law (`x_at`). After a jump at
 //! s_a the same gaps carry the new state forward and back over every node (`restart`) and the next piece is read the
-//! same way. Every piece of every step goes this one way, whatever the number of jumps, states, blocks, pairs, slots
-//! or nodes: no piece is walked again by a second kernel, and no size is refused.
+//! same way; where y is constant the store is laid on the piece itself, the same walk on [s_a, s_e]. Every piece of
+//! every step goes this one way, whatever the number of jumps, states, blocks, pairs, slots or nodes: no piece is
+//! walked again by a second kernel, and no size is refused.
 //!
 //! **Layout.** The states block after block, a block's matrices column-major and the blocks' matrices one after
 //! another (`Lay`). Every per-node operation is a loop over blocks and columns with the rows four at a time (`F4`;
