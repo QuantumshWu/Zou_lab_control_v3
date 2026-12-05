@@ -238,11 +238,13 @@ impl Windows {
             for (k, q) in piece.series.iter().zip(piece.squares.iter_mut()) {
                 q.clear();
                 q.resize(2 * terms - 1, 0.0);
+                // over slices (one contiguous multiply-add run per n, no per-place bounds check): the same sums in the
+                // same order
                 for n in 0..terms {
                     q[2 * n] += k[n] * k[n];
                     let twice = 2.0 * k[n];
-                    for m in n + 1..terms {
-                        q[n + m] += twice * k[m];
+                    for (qs, km) in q[2 * n + 1..n + terms].iter_mut().zip(&k[n + 1..terms]) {
+                        *qs += twice * km;
                     }
                 }
             }

@@ -72,17 +72,13 @@ impl State {
     }
 }
 
-/// A bystander's reading inside a step: the time, the shown rows, and the state there in the node's frame (ψ
-/// normalized, the jumps and the law at that time).
+/// A bystander's reading inside a step: the time and the shown rows there, what the trajectory reads (`Run::read`).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Bystander {
     pub t: f64,
     pub rows: Vec<f64>,
     /// The bound on each shown row by the lift's tail (`Ctx::rows`).
     pub lifted: f64,
-    pub psi: Vec<C64>,
-    pub jumps: u64,
-    pub log_norm: f64,
 }
 
 /// One step of length τ on a model (spec §1–§8).
@@ -251,33 +247,46 @@ impl<'m> Context<'m> {
             rows[s] = x[p].norm_sqr();
         }
         let mut work = 4.0 * motion_atom::STATES as f64;
-        let mut moved: Vec<(usize, f64)> = Vec::new();
-        if let Some(lift) = node.lift() {
-            let n = x.len();
-            let d = node.lift_tail() * x.iter().map(|c| c.norm_sqr().sqrt()).sum::<f64>();
-            // The lift's rows are the fold plan's Q states, in its order (`FoldPlan::q`).
-            let folded = &self.model.fold_plan().q;
-            for (q, &s) in folded.iter().enumerate().take(lift.len() / n.max(1)) {
-                let a = (0..n).fold(C64::ZERO, |acc, p| acc.mul_add(lift[q * n + p], x[p]));
-                rows[s] = a.norm_sqr();
-                moved.push((s, (2.0 * a.norm_sqr().sqrt() + d) * d));
+        MOVED.with(|m| {
+            let mut moved = m.borrow_mut();
+            moved.clear();
+            if let Some(lift) = node.lift() {
+                let n = x.len();
+                let d = node.lift_tail() * x.iter().map(|c| c.norm_sqr().sqrt()).sum::<f64>();
+                // The lift's rows are the fold plan's Q states, in its order (`FoldPlan::q`).
+                let folded = &self.model.fold_plan().q;
+                for (q, &s) in folded.iter().enumerate().take(lift.len() / n.max(1)) {
+                    let a = (0..n).fold(C64::ZERO, |acc, p| acc.mul_add(lift[q * n + p], x[p]));
+                    rows[s] = a.norm_sqr();
+                    moved.push((s, (2.0 * a.norm_sqr().sqrt() + d) * d));
+                }
+                work += COMPLEX * lift.len() as f64 + (n + 8 * moved.len()) as f64;
             }
-            work += COMPLEX * lift.len() as f64 + (n + 8 * moved.len()) as f64;
-        }
-        let total: f64 = rows.iter().sum();
-        let shown: Vec<f64> = rows.iter().map(|r| r / total).collect();
-        let whole: f64 = moved.iter().map(|m| m.1).sum();
-        let lifted = if whole == 0.0 {
-            0.0
-        } else if whole < total {
-            let most_shown = shown.iter().copied().fold(0.0, larger);
-            let most_q = moved.iter().map(|&(s, m)| m + shown[s] * whole).fold(0.0, larger);
-            (most_q.max(most_shown * whole) / (total - whole)).min(1.0)
-        } else {
-            1.0
-        };
-        (shown, lifted, Work(work))
+            // normalized in place: the rows themselves are what the reading takes
+            let total: f64 = rows.iter().sum();
+            for r in rows.iter_mut() {
+                *r /= total;
+            }
+            let shown = rows;
+            let whole: f64 = moved.iter().map(|m| m.1).sum();
+            let lifted = if whole == 0.0 {
+                0.0
+            } else if whole < total {
+                let most_shown = shown.iter().copied().fold(0.0, larger);
+                let most_q = moved.iter().map(|&(s, m)| m + shown[s] * whole).fold(0.0, larger);
+                (most_q.max(most_shown * whole) / (total - whole)).min(1.0)
+            } else {
+                1.0
+            };
+            (shown, lifted, Work(work))
+        })
     }
+}
+
+thread_local! {
+    /// The folded rows' tail shares of a reading on this thread (`Context::rows`), reused reading after reading and
+    /// grown to the lift's rows at hand.
+    static MOVED: std::cell::RefCell<Vec<(usize, f64)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The ground populations of shown rows, normalized to Σ = 1 (the loss energy's weights).
@@ -461,18 +470,20 @@ impl Step {
                 kern.sums_on(&whole_in, s_a, end);
                 q = parts::mark(Part::Kick, q);
                 let centre = kern.centre[..n].to_vec();
-                // the readings and the middle inside [s_a, end]
-                let mut reads: Vec<(usize, f64, Vec<C64>, f64)> = Vec::new();
+                // the readings (their shown rows) and the middle inside [s_a, end]
+                let mut reads: Vec<(Vec<f64>, f64)> = Vec::new();
                 while next_stop < stops.len() {
                     let u = fraction(stops[next_stop]);
                     let s = ((u + 0.5) * tau).max(s_a);
                     if s > end {
                         break;
                     }
-                    let ln = kern.x_at(&whole_in, s, &mut buf);
-                    let mut x = buf.clone();
-                    back(&centre, &mut x, s);
-                    reads.push((next_stop, u, x, ln));
+                    kern.x_at(&whole_in, s, &mut buf);
+                    back(&centre, &mut buf, s);
+                    q = parts::mark(Part::StatesAt, q);
+                    let (rows, lifted, _) = ctx.rows(shown, &buf);
+                    reads.push((rows, lifted));
+                    q = parts::mark(Part::Readings, q);
                     next_stop += 1;
                 }
                 let mut xm = None;
@@ -499,11 +510,8 @@ impl Step {
             if xm.is_some() {
                 x_mid = xm;
             }
-            for (_, u, x, ln) in reads {
-                let (rows, lifted, _) = ctx.rows(shown, &x);
-                let norm: f64 = x.iter().map(|c| c.norm_sqr()).sum();
-                let psi: Vec<C64> = to_psi(&x, u).iter().map(|c| c.scale(1.0 / norm.sqrt())).collect();
-                readings.push(Bystander { t: stops[readings.len()], rows, lifted, psi, jumps: state.jumps, log_norm: law_a + ln });
+            for (rows, lifted) in reads {
+                readings.push(Bystander { t: stops[readings.len()], rows, lifted });
             }
             tp = parts::mark(Part::Readings, tp);
             for a in 0..3 {
@@ -583,10 +591,8 @@ impl Step {
         }
         if next_stop < stops.len() {
             let (rows, lifted, _) = ctx.rows(shown, &x_a);
-            let norm: f64 = x_a.iter().map(|c| c.norm_sqr()).sum();
-            let psi: Vec<C64> = to_psi(&x_a, 0.5).iter().map(|c| c.scale(1.0 / norm.sqrt())).collect();
             for &t in &stops[next_stop..] {
-                readings.push(Bystander { t, rows: rows.clone(), lifted, psi: psi.clone(), jumps: state.jumps, log_norm: law_a });
+                readings.push(Bystander { t, rows: rows.clone(), lifted });
             }
         }
         tp = parts::mark(Part::Readings, tp);
