@@ -1,11 +1,11 @@
 {
-  "version": "2026.12.4.3",
-  "tag": "v2026.12.4.3",
-  "source": "b3ba46a409ac995db5d2fe02bf4cc57053e8cc653129f08666fa6e588d361a89",
-  "commit": "b7cc939938c1e312478715ef1623bb4ecffa70f9",
-  "asset": {
-    "name": "zlc-engine-2026.12.4.3.tar.xz",
-    "size": 11709448,
-    "sha256": "204e833f79ad806537517eb5be5f8bf969e3cf6d4f4e110e327b71f6b18514d0"
-  }
+    "version":  "2026.12.5.1",
+    "tag":  "v2026.12.5.1",
+    "source":  "b3ba46a409ac995db5d2fe02bf4cc57053e8cc653129f08666fa6e588d361a89",
+    "commit":  "dfa43bf0b5ab2a1c96173db28fd697b9a1907edf",
+    "asset":  {
+                  "name":  "zlc-engine-2026.12.5.1.tar.xz",
+                  "size":  11729420,
+                  "sha256":  "297ceee3d739e3c6df539606addc1c36e85a27b4fc7285b2aaafeca01589ce99"
+              }
 }
