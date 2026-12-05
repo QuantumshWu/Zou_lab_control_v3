@@ -816,6 +816,69 @@ fn legendre_integrals(u: f64, m: usize, pl: &mut Vec<f64>, out: &mut Vec<f64>) {
     }
 }
 
+/// Σ_{l<m} w_i·((2l + 1)/2)·P_l(t_i)·c_l at every node t_i of a rule into `re` (and with `ci` the imaginary parts'
+/// into `im`): the Lagrange basis of the m nodes against the coefficients c_l, P_l(t_i) by the three-term recurrence
+/// degree by degree, all nodes side by side in two rows -- m² multiply-adds and O(m) memory, no table of P_l(t_i).
+fn lagrange_sums(t: &[f64], w: &[f64], cr: &[f64], ci: Option<&[f64]>, rows: &mut Vec<f64>, re: &mut Vec<f64>, im: &mut Vec<f64>) {
+    let m = t.len();
+    size(rows, 2 * m);
+    re.clear();
+    re.resize(m, 0.0);
+    im.clear();
+    im.resize(m, 0.0);
+    let (p0, p1) = rows.split_at_mut(m);
+    let p1 = &mut p1[..m];
+    p0.fill(1.0);
+    p1.copy_from_slice(t);
+    let coef = |c: &[f64], l: usize| 0.5 * (2 * l + 1) as f64 * c[l];
+    let f = coef(cr, 0);
+    re.iter_mut().for_each(|r| *r = f);
+    if let Some(ci) = ci {
+        let g = coef(ci, 0);
+        im.iter_mut().for_each(|r| *r = g);
+    }
+    if m > 1 {
+        let f = coef(cr, 1);
+        for (r, x) in re.iter_mut().zip(t.iter()) {
+            *r += f * x;
+        }
+        if let Some(ci) = ci {
+            let g = coef(ci, 1);
+            for (r, x) in im.iter_mut().zip(t.iter()) {
+                *r += g * x;
+            }
+        }
+    }
+    for l in 2..m {
+        let (a, b, inv) = ((2 * l - 1) as f64, (l - 1) as f64, 1.0 / l as f64);
+        let f = coef(cr, l);
+        match ci {
+            None => {
+                for i in 0..m {
+                    let p2 = (a * t[i] * p1[i] - b * p0[i]) * inv;
+                    p0[i] = p1[i];
+                    p1[i] = p2;
+                    re[i] += f * p2;
+                }
+            }
+            Some(ci) => {
+                let g = coef(ci, l);
+                for i in 0..m {
+                    let p2 = (a * t[i] * p1[i] - b * p0[i]) * inv;
+                    p0[i] = p1[i];
+                    p1[i] = p2;
+                    re[i] += f * p2;
+                    im[i] += g * p2;
+                }
+            }
+        }
+    }
+    for i in 0..m {
+        re[i] *= w[i];
+        im[i] *= w[i];
+    }
+}
+
 /// q_l = ∫_{ua}^{ue} P_l(t)·e^{iκt} dt for l < m into `q`, by the K-point Gauss rule on [ua, ue]: the integrand is a
 /// polynomial of degree ≤ m − 1 times e^{iκ'x}, κ' = |κ|(ue − ua)/2 on the rule's [−1, 1], whose Legendre series past
 /// degree L = `tail_degree`(κ', tol) is within tol; K = ⌈(m + L)/2⌉ + 1 points integrate the rest exactly (2K − 1 ≥
@@ -944,13 +1007,12 @@ pub(crate) struct Kernel {
     weights: Vec<f64>,
     /// Per stored node (0 the start) its Gauss node's number, `usize::MAX` for the others.
     gauss_of: Vec<usize>,
-    /// The rule's nodes and weights on [−1, 1]; the Legendre table L[l·m + i] = w_i·(2l + 1)/2·P_l(t_i) of the rule
-    /// size `leg_m` (`legendre_table`: remade when the step's m differs from the last one on this thread, a function
-    /// of m alone; one table, m² numbers, whatever sizes the thread has met).
+    /// The rule's nodes and weights on [−1, 1].
     g_t: Vec<f64>,
     g_w: Vec<f64>,
-    leg: Vec<f64>,
-    leg_m: usize,
+    /// `lagrange_sums`' two rows of P_l(t_i) and its imaginary accumulator.
+    lrow: Vec<f64>,
+    lim: Vec<f64>,
     ph_re: Vec<f64>,
     ph_im: Vec<f64>,
     out_re: Vec<f64>,
@@ -1000,6 +1062,7 @@ pub(crate) struct Kernel {
     il_a: Vec<f64>,
     il_e: Vec<f64>,
     wpart: Vec<f64>,
+    wpart_f: Vec<f64>,
     wk: Work,
     ad: AdvScratch,
     pub table: Option<std::sync::Arc<RuleTable>>,
@@ -1803,23 +1866,23 @@ impl Kernel {
         let m = self.points;
         let tau = inp.tau;
         let (ua, ue) = (2.0 * sa / tau - 1.0, 2.0 * se / tau - 1.0);
-        legendre_integrals(ua, m, &mut self.pl, &mut self.il_a);
-        legendre_integrals(ue, m, &mut self.pl, &mut self.il_e);
-        for l in 0..m {
-            self.il_e[l] -= self.il_a[l];
-        }
-        self.legendre_table(m);
-        let lt = &self.leg[..m * m];
-        // W_i = (τ/2)·Σ_l L[l][i]·I_l, the sum over l in its order for every i at once
         fit(&mut self.wpart, m);
-        for l in 0..m {
-            let (row, il) = (&lt[l * m..(l + 1) * m], self.il_e[l]);
-            for (w, r) in self.wpart.iter_mut().zip(row) {
-                *w += r * il;
+        if sa == 0.0 && se == tau {
+            // the whole step: ∫_{−1}^{1} P_l = 2δ_l0, the Gauss weights themselves
+            for (w, gw) in self.wpart.iter_mut().zip(&self.g_w[..m]) {
+                *w = 0.5 * tau * gw;
             }
-        }
-        for w in self.wpart.iter_mut() {
-            *w *= 0.5 * tau;
+        } else {
+            // W_i = (τ/2)·w_i Σ_l ((2l + 1)/2)·P_l(t_i)·(I_l(u_e) − I_l(u_a)), degree by degree over the nodes
+            legendre_integrals(ua, m, &mut self.pl, &mut self.il_a);
+            legendre_integrals(ue, m, &mut self.pl, &mut self.il_e);
+            for l in 0..m {
+                self.il_e[l] -= self.il_a[l];
+            }
+            lagrange_sums(&self.g_t[..m], &self.g_w[..m], &self.il_e, None, &mut self.lrow, &mut self.wpart, &mut self.lim);
+            for w in self.wpart.iter_mut() {
+                *w *= 0.5 * tau;
+            }
         }
         fit(&mut self.sp_r, slots * npp);
         fit(&mut self.sp_i, slots * npp);
@@ -1859,13 +1922,13 @@ impl Kernel {
                     }
                 } else {
                     filon_moments(-delta * tau * 0.5, ua, ue, m, inp.tol, &mut self.q, &mut self.pl);
-                    let lt = &self.leg[..m * m];
-                    let pw = &mut self.pw[fi * m..(fi + 1) * m];
-                    for l in 0..m {
-                        let (row, ql) = (&lt[l * m..(l + 1) * m], self.q[l]);
-                        for (p, r) in pw.iter_mut().zip(row) {
-                            *p += ql.scale(*r);
-                        }
+                    self.il_a.clear();
+                    self.il_a.extend(self.q.iter().map(|c| c.re));
+                    self.il_e.clear();
+                    self.il_e.extend(self.q.iter().map(|c| c.im));
+                    lagrange_sums(&self.g_t[..m], &self.g_w[..m], &self.il_a, Some(&self.il_e), &mut self.lrow, &mut self.wpart_f, &mut self.lim);
+                    for i in 0..m {
+                        self.pw[fi * m + i] = C64::new(self.wpart_f[i], self.lim[i]);
                     }
                 }
                 let shift = C64::cis(-delta * tau * 0.5).scale(0.5 * tau);
@@ -1879,44 +1942,6 @@ impl Kernel {
             }
         }
         self.kick_from_sums(inp, slots);
-    }
-
-    /// The Legendre table of the step's m-point rule (`g_t`, `g_w`) into `leg`, remade only when m differs from the
-    /// table's. Degree by degree over all the nodes at once: each node's P_l(t_i) by the three-term recurrence, the
-    /// same operations as `legendre` (the same numbers), the nodes' chains side by side rather than one after another.
-    fn legendre_table(&mut self, m: usize) {
-        if self.leg_m == m && self.leg.len() == m * m {
-            return;
-        }
-        let (t, w) = (&self.g_t[..m], &self.g_w[..m]);
-        size(&mut self.leg, m * m);
-        size(&mut self.pl, 2 * m);
-        let (p0, p1) = self.pl.split_at_mut(m);
-        let p1 = &mut p1[..m];
-        for l in 0..m {
-            let c = 0.5 * (2 * l + 1) as f64;
-            let row = &mut self.leg[l * m..(l + 1) * m];
-            if l == 0 {
-                for i in 0..m {
-                    p0[i] = 1.0;
-                    row[i] = w[i] * c * 1.0;
-                }
-            } else if l == 1 {
-                for i in 0..m {
-                    p1[i] = t[i];
-                    row[i] = w[i] * c * t[i];
-                }
-            } else {
-                let (a, b, d) = ((2 * l - 1) as f64, (l - 1) as f64, l as f64);
-                for i in 0..m {
-                    let p2 = (a * t[i] * p1[i] - b * p0[i]) / d;
-                    p0[i] = p1[i];
-                    p1[i] = p2;
-                    row[i] = w[i] * c * p2;
-                }
-            }
-        }
-        self.leg_m = m;
     }
 
     /// The kick on the sums as they stand: S_lab = V Ŝ V† per slot (S_lab[q][p] = Σ x_q x_p*), −Σ Re Σ_pq
