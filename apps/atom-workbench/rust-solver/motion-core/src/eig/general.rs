@@ -44,7 +44,7 @@ use crate::dense::Mat;
 use crate::work::{Work, COMPLEX, DIVISION};
 
 /// The relative precision LAPACK's tests read ('P' = ε·base): f64::EPSILON.
-const ULP: f64 = f64::EPSILON;
+pub(super) const ULP: f64 = f64::EPSILON;
 
 /// What an `eig_in` computes beside λ, V and W (spec §3.2).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -119,8 +119,9 @@ pub fn eig_in(a: &Mat, options: EigOptions, scratch: &mut EigScratch, out: &mut 
         out.kappa2 = 1.0;
         return Ok(Work(0.0));
     }
-    // The 8-state model's 3 × 3 block (its F = 1 manifold) in closed form where the form's own check passes (`three`);
-    // otherwise, and every other size, by the general algorithm below.
+    // The 8-state model's two blocks (its F = 1 and F = 2 manifolds): the 3 × 3 in closed form where the form's own
+    // check passes (`three`), else, and the 5 × 5, by the general algorithm compiled at their fixed sizes (`fixed`, its
+    // numbers bit for bit); every other size by the general algorithm below.
     if n == 3 {
         if let Some(mut work) = super::three::eig3(a, options.centre, out) {
             out.kappa2 = f64::NAN;
@@ -133,6 +134,10 @@ pub fn eig_in(a: &Mat, options: EigOptions, scratch: &mut EigScratch, out: &mut 
         }
         out.values.clear();
         out.centre = 0.0;
+        return super::fixed::eig_fixed::<3>(a, options, out);
+    }
+    if n == 5 {
+        return super::fixed::eig_fixed::<5>(a, options, out);
     }
     general_in(a, options, scratch, out)
 }
@@ -311,7 +316,7 @@ fn modulus(z: C64) -> f64 {
 }
 
 /// The principal square root as `C64::sqrt` takes it, its modulus by `modulus`.
-fn root(z: C64) -> C64 {
+pub(super) fn root(z: C64) -> C64 {
     if z.re == 0.0 && z.im == 0.0 {
         return C64::ZERO;
     }
@@ -329,7 +334,7 @@ const FOURTH_POWERS: (f64, f64) = (1e-70, 1e70);
 
 /// Whether a number's larger part lies within `FOURTH_POWERS` (or the number is exactly zero, whose powers are exact).
 #[inline]
-fn tame(z: C64) -> bool {
+pub(super) fn tame(z: C64) -> bool {
     let m = z.re.abs().max(z.im.abs());
     m == 0.0 || (m > FOURTH_POWERS.0 && m < FOURTH_POWERS.1)
 }
@@ -337,7 +342,7 @@ fn tame(z: C64) -> bool {
 /// The Givens rotation G = [[c, s], [−s̄, c]] (c real) with G·[x, y]ᵀ = [r, 0]ᵀ. Within `FOURTH_POWERS` one root and
 /// one division: t = 1/√(|x|²(|x|² + |y|²)), c = |x|²·t, s = x·ȳ·t (LIMIT_F §48.1); outside it the moduli by
 /// `modulus` (a rotation is unitary to the moduli's rounding, the same order as `hypot`'s). Work: 2·`DIVISION` + ~12.
-fn givens(x: C64, y: C64) -> (f64, C64) {
+pub(super) fn givens(x: C64, y: C64) -> (f64, C64) {
     if y.re == 0.0 && y.im == 0.0 {
         return (1.0, C64::ZERO);
     }
@@ -527,7 +532,7 @@ fn turn(h: &mut [C64], n: usize, k: usize, rows: usize, c: f64, s: C64) {
 /// The rotations on 256-bit vectors (two complex numbers a vector), each lane the scalar operators' products and
 /// sums: a product (re + i·im)·y is (re·y₀ − im·y₁, re·y₁ + im·y₀), `C64`'s, its two products and one sum each.
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-mod simd {
+pub(super) mod simd {
     use crate::complex::C64;
     use std::arch::x86_64::*;
 
@@ -542,7 +547,7 @@ mod simd {
 
     /// (u, w) ← (u·c + t·w, w·c − t̄·u) on m numbers.
     #[inline]
-    pub(super) unsafe fn rotate(up: *mut f64, wp: *mut f64, m: usize, c: f64, t: C64) {
+    pub(in crate::eig) unsafe fn rotate(up: *mut f64, wp: *mut f64, m: usize, c: f64, t: C64) {
         let (c4, re, im, conj) = (_mm256_set1_pd(c), _mm256_set1_pd(t.re), _mm256_set1_pd(t.im), _mm256_set1_pd(-t.im));
         let mut j = 0;
         while j + 2 <= m {
@@ -562,7 +567,7 @@ mod simd {
     /// Columns k, k + 1 of `rows` rows of an n × n row-major complex matrix by G† (`super::turn`): a row's pair
     /// (a, b) and its swap (b, a); lanes 0–1 a·c + b·s̄, lanes 2–3 b·c − a·s.
     #[inline]
-    pub(super) unsafe fn turn(h: *mut f64, n: usize, k: usize, rows: usize, c: f64, s: C64) {
+    pub(in crate::eig) unsafe fn turn(h: *mut f64, n: usize, k: usize, rows: usize, c: f64, s: C64) {
         let (c4, re, im) = (_mm256_set1_pd(c), _mm256_set1_pd(s.re), _mm256_setr_pd(-s.im, -s.im, s.im, s.im));
         for row in 0..rows {
             let at = h.add(2 * (row * n + k));
