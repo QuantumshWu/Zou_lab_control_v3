@@ -560,7 +560,6 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
             let accounting = Accounting { model, errors: Some(errors), settled: Some(&held) };
             crate::product::ledger(schedule, &accounting, fine, &outputs, setup.hbar_over_mass).4
         };
-        let count = |far: &[f64], start: usize| -> Option<usize> { outbox.beat(); crate::product::stop_count(&ledger_on(far, &errors.borrow()), n, start) };
         // Standing's count in expectation over the reads' own distribution: each look's estimate and how its target
         // follows it, in the ledger's order (the outputs after t = 0).
         let drifts: Vec<crate::product::Drift> = {
@@ -577,14 +576,6 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
                 all.extend(quantities(o, &scales).into_iter().map(|(q, e, _)| Drift { value: e.value, aim: aim(q), held: 1.0 - o.loss.value }));
             }
             all
-        };
-        let point = std::cell::Cell::new(None);
-        let stand = |far: &[f64], start: usize| -> Option<f64> {
-            // The pricing (41 drawn counts each) beats as it goes (`Outbox::beat`): no long silence (S10).
-            outbox.beat();
-            let e = crate::product::expected_count(&ledger_on(far, &errors.borrow()), &drifts, n, start);
-            point.set(e.map(|x| x.1));
-            e.map(|x| x.0)
         };
         // Per look the level above's read (each found by itself, on the pool, gathered in the looks' order).
         let above: Vec<Option<Read>> = (0..read.reads.len())
@@ -616,7 +607,21 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         let stood = settled.iter().map(|s| s.0).fold(f64::INFINITY, smaller);
         let refusals = refused_steps(&fine.runs);
         let pricing = trace::on().then(std::time::Instant::now);
+        // The three ways' counts on the pool at once (`decide::price`), on the model account this level booked; the
+        // pricing beats before and after (`Outbox::beat`): no long silence (S10).
+        let booked = errors.borrow();
+        let booked: &ModelAccount = &booked;
+        let count = |far: &[f64], start: usize| -> Option<usize> { crate::product::stop_count(&ledger_on(far, booked), n, start) };
+        let point = std::sync::Mutex::new(None);
+        let stand = |far: &[f64], start: usize| -> Option<f64> {
+            let e = crate::product::expected_count(&ledger_on(far, booked), &drifts, n, start);
+            *point.lock().expect("the point's lock") = e.map(|x| x.1);
+            e.map(|x| x.0)
+        };
+        outbox.beat();
         let priced = decide::price(&ahead, n, [w_t, w_2t, w_h], stood, doubled, next.is_some(), &count, &stand);
+        outbox.beat();
+        let point = point.into_inner().expect("the point's lock");
         let priced_s = pricing.map_or(0.0, |c| c.elapsed().as_secs_f64());
         trace::line("pilot", || {
             // Over the looks read: an unread look (no number) is never the worst, the largest or the room-less one --
@@ -644,7 +649,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
             // Where standing has no count: the look whose room is gone (A < ε, A² + c² ≥ ε²; as `product::stop_count`
             // reads it, an unread look's no-number room never), else the cap.
             let blocked = if priced.counts[0].is_none() {
-                let ledger = ledger_on(&ahead.now, &errors.borrow());
+                let ledger = ledger_on(&ahead.now, booked);
                 let gone = ledger.iter().filter(|l| l.account.model < l.account.target && crate::product::room_of(l) <= 0.0).max_by(|a, b| (a.account.step / a.account.target).total_cmp(&(b.account.step / b.account.target)));
                 gone.map_or("; standing: no room-less look, the stop beyond the cap".to_string(), |l| {
                     format!("; standing: no room at {:?} output {} (A {:.3e}, c {:.3e}, ε {:.3e})", l.quantity, l.output, l.account.model, l.account.step, l.account.target)
@@ -657,7 +662,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
                 if refusals > 0 { format!(", {refusals} steps refused and halved") } else { String::new() },
                 priced.prices[0],
                 c(priced.counts[0]),
-                point.get().map_or("none".to_string(), |x: usize| x.to_string()),
+                point.map_or("none".to_string(), |x: usize| x.to_string()),
                 priced.prices[1],
                 c(priced.counts[1]),
                 priced.prices[2],
@@ -673,7 +678,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         if let Some(c) = priced.counts[0] {
             let here = (c - n as f64).max(0.0) * w_t;
             let step_errors = step_errors_at(&read, &outputs, &scales);
-            counted.push((here, c, point.get().unwrap_or(0), rung, n));
+            counted.push((here, c, point.unwrap_or(0), rung, n));
             settled.push((here, Settled { tau, rung, step_errors, tally: fine.clone(), groups, short: false }));
         } else if settled.is_empty() && least_step.as_ref().is_none_or(|(l, _): &(f64, Settled)| largest.total_cmp(l).is_lt()) {
             let step_errors = step_errors_at(&read, &outputs, &scales);
