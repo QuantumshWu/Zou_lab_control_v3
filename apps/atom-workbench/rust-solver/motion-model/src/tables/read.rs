@@ -5,7 +5,7 @@
 use motion_core::larger;
 use motion_core::smaller;
 use super::fit::ranks;
-use super::kernel::{sum_terms_levels, KernelSource, Term, ROWS};
+use super::kernel::{sum_terms_levels, KernelSource, Taken, Term, ROWS};
 use crate::fold::{FoldPlan, FoldPoint as Point, TableTarget};
 use crate::node::flat::{Making, Node};
 use motion_core::{Work, C64, COMPLEX, ELEMENTARY, MOVED};
@@ -397,7 +397,9 @@ fn sum_levels(fold: &FoldPlan, tables: &Tables, piece: usize, sc: &mut TableScra
         let src = KernelSource { table, m: p.m, padded, t: &sc.t, dt: &sc.dt };
         let terms = std::mem::take(&mut sc.terms);
         let block = ROWS * padded;
-        work += sum_terms_levels(&src, &terms, &sc.after, &mut sc.sums[k][j0 * block..j1 * block], &mut sc.whole[k]);
+        // The lift's reader takes its values alone (`Ctx::rows`): its segments' sums are the value rows.
+        let taken = if seg.target == TableTarget::Lift { Taken::Values } else { Taken::All };
+        work += sum_terms_levels(&src, &terms, &sc.after, &mut sc.sums[k][j0 * block..j1 * block], &mut sc.whole[k], taken);
         sc.terms = terms;
     }
     work
@@ -427,11 +429,12 @@ pub(crate) enum Part {
 
 /// D10 (spec §8): the segments' sums of one part into the node, added to what it holds -- H: ½v at its place, ½v̄ at
 /// its conjugate place, the gradients alike; Jump: the jump element times its W_e (`we`, as the point fold writes it);
-/// Lift at row·n + col. Additive: sums of further terms alone lay their increment. Work: per element 3 + 8·`MOVED`.
+/// Lift its value alone at row·n + col (its sums are the value rows, `Taken::Values`). Additive: sums of further terms
+/// alone lay their increment. Work: per element 3 + 8·`MOVED`, a lift element 3 + 2·`MOVED`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn lay(fold: &FoldPlan, (sums, at): (&[Vec<f64>], usize), segments_padded: &[usize], part: Part, grad_s: &[f64; 3], we: &[f64], node: &mut Node) -> Work {
     let (n2, slots) = (node.dimension() * node.dimension(), node.slots());
-    let mut count = 0usize;
+    let (mut count, mut values) = (0usize, 0usize);
     for t in &fold.tables {
         let seg = &fold.segments[t.segment as usize];
         if (seg.target == TableTarget::Lift) != (part == Part::Lift) {
@@ -444,8 +447,14 @@ pub(crate) fn lay(fold: &FoldPlan, (sums, at): (&[Vec<f64>], usize), segments_pa
             if t.place[e] == u32::MAX {
                 continue;
             }
-            let (v, g) = element(sum, padded, t.offset as usize + e, grad_s);
             let place = t.place[e] as usize;
+            if t.target == TableTarget::Lift {
+                let at = t.offset as usize + e;
+                node.lift[place] += C64::new(sum[at], sum[padded + at]);
+                values += 1;
+                continue;
+            }
+            let (v, g) = element(sum, padded, t.offset as usize + e, grad_s);
             match t.target {
                 TableTarget::Generator => {
                     let conj = t.conjugate_place[e] as usize;
@@ -464,18 +473,12 @@ pub(crate) fn lay(fold: &FoldPlan, (sums, at): (&[Vec<f64>], usize), segments_pa
                         node.jump_grad[place][i] += g[i].scale(w);
                     }
                 }
-                TableTarget::Lift => {
-                    let q = node.lift.len() / 4;
-                    node.lift[place] += v;
-                    for i in 0..3 {
-                        node.lift[(1 + i) * q + place] += g[i];
-                    }
-                }
+                TableTarget::Lift => unreachable!("the lift's values are laid above"),
             }
             count += 1;
         }
     }
-    Work((3.0 + 8.0 * MOVED) * count as f64)
+    Work((3.0 + 8.0 * MOVED) * count as f64 + (3.0 + 2.0 * MOVED) * values as f64)
 }
 
 /// D6's direct terms (spec 12 §5.9): each direct output's value Σ_k (Σ_atoms coords·x)·basis_k at its places (every
@@ -792,13 +795,10 @@ fn lift_into(fold: &FoldPlan, tables: &Tables, piece: usize, point: &Point, sc: 
     (work, j_lift)
 }
 
-/// The lift's largest moduli [value, gradient] on the node as written (`kinds`' lift part), zero without the lift.
+/// The lift's largest moduli [value, gradient] on the node as written (`kinds`' lift part): the value's; the lift has
+/// no gradient (its reader takes none), so zero; both zero without the lift.
 fn lift_most(node: &Node) -> [f64; 2] {
-    if node.lift.is_empty() {
-        return [0.0; 2];
-    }
-    let q = node.lift.len() / 4;
-    [node.lift[..q].iter().map(|x| x.norm_sqr()).fold(0.0, larger).sqrt(), node.lift[q..].iter().map(|x| x.norm_sqr()).fold(0.0, larger).sqrt()]
+    [node.lift.iter().map(|x| x.norm_sqr()).fold(0.0, larger).sqrt(), 0.0]
 }
 
 /// most (spec §3.2, the s₂′ denominator; PLAN l.265): the largest moduli per kind [value, gradient] on the node as
@@ -821,11 +821,8 @@ pub(crate) fn kinds(cells: &[u32], node: &Node) -> [[f64; 2]; KINDS] {
         sq[1][0] = sq[1][0].max(v.norm_sqr());
         sq[1][1] = sq[1][1].max(g[0].norm_sqr().max(g[1].norm_sqr()).max(g[2].norm_sqr()));
     }
-    if !node.lift.is_empty() {
-        let q = node.lift.len() / 4;
-        sq[2][0] = node.lift[..q].iter().map(|x| x.norm_sqr()).fold(0.0, larger);
-        sq[2][1] = node.lift[q..].iter().map(|x| x.norm_sqr()).fold(0.0, larger);
-    }
+    // The lift: its values (it has no gradient).
+    sq[2][0] = node.lift.iter().map(|x| x.norm_sqr()).fold(0.0, larger);
     sq.map(|k| k.map(f64::sqrt))
 }
 

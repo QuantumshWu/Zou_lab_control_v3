@@ -445,10 +445,9 @@ fn model_table_most_by_definition() {
                         want[1][1] = want[1][1].max(x.norm_sqr());
                     }
                 }
-                let q = node.lift.len() / 4;
-                for (k, x) in node.lift.iter().enumerate() {
-                    let i = usize::from(k >= q);
-                    want[2][i] = want[2][i].max(x.norm_sqr());
+                // the lift's values (it has no gradient)
+                for x in node.lift.iter() {
+                    want[2][0] = want[2][0].max(x.norm_sqr());
                 }
                 let want = want.map(|k| k.map(f64::sqrt));
                 assert_eq!(most, want, "{name} at {r:?}, {kappa:?}, {making:?}");
@@ -695,8 +694,7 @@ fn model_purchase_pgc3d_scout() {
             let r = [0.25 * (f * 7.0).sin(), 0.25 * (f * 5.0).cos(), 0.6 * (f * 3.0).sin()];
             let kappa = [rms[0] * (f * 11.0).cos(), rms[1] * (f * 13.0).sin(), rms[2] * (f * 17.0).cos()];
             for (acc, node) in [(&mut on, model.node(r, kappa, 0.0, lifted).unwrap()), (&mut off, model.point_node(r, kappa, 0.0, lifted).unwrap())] {
-                let q = node.lift.len() / 4;
-                let most = node.lift[..q].iter().map(|z| z.abs()).fold(0.0, larger);
+                let most = node.lift.iter().map(|z| z.abs()).fold(0.0, larger);
                 acc[0] = acc[0].max(node.lift_tail());
                 acc[1] = acc[1].max(node.lift_tail() / most);
             }

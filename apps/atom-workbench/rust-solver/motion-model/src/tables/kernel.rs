@@ -9,6 +9,10 @@
 //! **The sums**: `sums` is `[10][padded]` f64 -- value re, im; slope re, im; gradient x re, im; y re, im; z re, im --
 //! added to, so that the terms reached in two calls are the same operations in the same order as in one call (the
 //! caller orders its terms J-major).
+//!
+//! **What is taken** (`Taken`): every row, or the values alone (rows 0 and 1; the others are not written) for a
+//! reader of the values only -- the lift (`13_node.md` §9, LIMIT_A §4.3 "提升只算值"). The value rows are the same
+//! operations in the same order either way, so they are the same bits.
 
 use motion_core::{Work, C64, COMPLEX};
 
@@ -23,6 +27,15 @@ pub(crate) struct KernelSource<'a> {
     pub t: &'a [f64],
     /// The slopes T′_d·2/(b − a) at the node's s (length m).
     pub dt: &'a [f64],
+}
+
+/// Which of the sums' rows a pass takes (module documentation).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Taken {
+    /// All ten rows: value, slope and the three gradients.
+    All,
+    /// The value's two rows alone (the lift's reader takes no gradient).
+    Values,
 }
 
 /// One term of a segment: its index into the table, its coefficient c = φ_k′ψ_k^{(J)} and c's gradient.
@@ -43,14 +56,16 @@ pub(crate) const ROWS: usize = 10;
 /// `sum_terms_levels`.)
 #[cfg(test)]
 pub(crate) fn sum_terms(src: &KernelSource, terms: &[Term], sums: &mut [f64]) -> Work {
-    sum_terms_levels(src, terms, &[], &mut [], sums)
+    sum_terms_levels(src, terms, &[], &mut [], sums, Taken::All)
 }
 
 /// `sum_terms` with the sums also taken after the first `after[i]` terms into `levels`' i-th `[10][padded]` block
 /// (the table node's one pass over J = 0…O, its sums at each J). Precondition: `after` ascending, each within the
 /// terms, `levels.len() ≥ after.len()·ROWS·padded`. Guarantee: each level the bits `sum_terms` gives on those first
-/// terms. Work: `sum_terms`'.
-pub(crate) fn sum_terms_levels(src: &KernelSource, terms: &[Term], after: &[usize], levels: &mut [f64], sums: &mut [f64]) -> Work {
+/// terms; with `Taken::Values` the value rows alone, the same bits, the other rows neither read nor written. Work:
+/// `sum_terms`'; the values alone (m/2 + 1) `COMPLEX` per element and term (one Chebyshev sum, one product), plus 4
+/// per term.
+pub(crate) fn sum_terms_levels(src: &KernelSource, terms: &[Term], after: &[usize], levels: &mut [f64], sums: &mut [f64], taken: Taken) -> Work {
     let (m, padded) = (src.m, src.padded);
     assert!(after.windows(2).all(|w| w[0] <= w[1]) && after.last().is_none_or(|&a| a <= terms.len()));
     assert!(levels.len() >= after.len() * ROWS * padded);
@@ -60,15 +75,25 @@ pub(crate) fn sum_terms_levels(src: &KernelSource, terms: &[Term], after: &[usiz
     // SAFETY: every load and store lies within the slices (the assertions above: a term's numbers within the table, T
     // and T′ of length m, the ten sums within `sums`, e0 + 4 ≤ padded); the build has AVX2 and FMA
     // (apps/atom-workbench/.cargo/config.toml).
-    unsafe { lanes(src, terms, after, levels, sums) };
-    Work((m as f64 + 5.0) * COMPLEX * (padded * terms.len()) as f64 + 4.0 * terms.len() as f64)
+    unsafe {
+        match taken {
+            Taken::All => lanes::<5>(src, terms, after, levels, sums),
+            Taken::Values => lanes::<1>(src, terms, after, levels, sums),
+        }
+    };
+    let per = match taken {
+        Taken::All => m as f64 + 5.0,
+        Taken::Values => 0.5 * m as f64 + 1.0,
+    };
+    Work(per * COMPLEX * (padded * terms.len()) as f64 + 4.0 * terms.len() as f64)
 }
 
-/// The kernel's lanes: four elements at a time, their ten sums held in registers over every term and written once;
-/// vectors of four reals with fused multiply-adds (the prototype's `kernel`, impl-n fold_tabled.rs l.1418–1461).
-/// Safety: the caller's bounds (`sum_terms`).
+/// The kernel's lanes: four elements at a time, their sums held in registers over every term and written once;
+/// vectors of four reals with fused multiply-adds (the prototype's `kernel`, impl-n fold_tabled.rs l.1418–1461). `K`
+/// the complex sums taken, in the rows' order: 5 every row, 1 the value alone (`Taken`); the slope's Chebyshev sum
+/// only where its row is taken. Safety: the caller's bounds (`sum_terms`).
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
-unsafe fn lanes(src: &KernelSource, terms: &[Term], after: &[usize], levels: &mut [f64], sums: &mut [f64]) {
+unsafe fn lanes<const K: usize>(src: &KernelSource, terms: &[Term], after: &[usize], levels: &mut [f64], sums: &mut [f64]) {
     use std::arch::x86_64::{__m256d, _mm256_fmadd_pd, _mm256_loadu_pd, _mm256_set1_pd, _mm256_setzero_pd, _mm256_storeu_pd};
     // y ← y + c·x on split reals: re += c.re·x.re − c.im·x.im, im += c.re·x.im + c.im·x.re.
     #[inline(always)]
@@ -84,7 +109,7 @@ unsafe fn lanes(src: &KernelSource, terms: &[Term], after: &[usize], levels: &mu
     let mut e0 = 0;
     while e0 < padded {
         let at = |k: usize| ap.add(k * padded + e0);
-        let mut acc: [(__m256d, __m256d); 5] = std::array::from_fn(|k| (_mm256_loadu_pd(at(2 * k)), _mm256_loadu_pd(at(2 * k + 1))));
+        let mut acc: [(__m256d, __m256d); K] = std::array::from_fn(|k| (_mm256_loadu_pd(at(2 * k)), _mm256_loadu_pd(at(2 * k + 1))));
         let lp = levels.as_mut_ptr();
         let mut mark = 0;
         // The levels taken after no term: the sums as they came in.
@@ -103,13 +128,17 @@ unsafe fn lanes(src: &KernelSource, terms: &[Term], after: &[usize], levels: &mu
                 let (td, tdd) = (_mm256_set1_pd(*t.add(d)), _mm256_set1_pd(*dt.add(d)));
                 xr = _mm256_fmadd_pd(td, re, xr);
                 xi = _mm256_fmadd_pd(td, im, xi);
-                yr = _mm256_fmadd_pd(tdd, re, yr);
-                yi = _mm256_fmadd_pd(tdd, im, yi);
+                if K > 1 {
+                    yr = _mm256_fmadd_pd(tdd, re, yr);
+                    yi = _mm256_fmadd_pd(tdd, im, yi);
+                }
             }
             onto(&mut acc[0], term.c, (xr, xi));
-            onto(&mut acc[1], term.c, (yr, yi));
-            for i in 0..3 {
-                onto(&mut acc[2 + i], term.grad[i], (xr, xi));
+            if K > 1 {
+                onto(&mut acc[1], term.c, (yr, yi));
+                for i in 0..3 {
+                    onto(&mut acc[2 + i], term.grad[i], (xr, xi));
+                }
             }
             while mark < after.len() && after[mark] == ti + 1 {
                 for (k, (re, im)) in acc.iter().enumerate() {
@@ -128,9 +157,9 @@ unsafe fn lanes(src: &KernelSource, terms: &[Term], after: &[usize], levels: &mu
 }
 
 /// The kernel's lanes without AVX2 and FMA: the same sums, element by element (the order of the operations per
-/// element the same, unfused). Safety: the caller's bounds (`sum_terms`).
+/// element the same, unfused); `K` as the vector lanes'. Safety: the caller's bounds (`sum_terms`).
 #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma")))]
-unsafe fn lanes(src: &KernelSource, terms: &[Term], after: &[usize], levels: &mut [f64], sums: &mut [f64]) {
+unsafe fn lanes<const K: usize>(src: &KernelSource, terms: &[Term], after: &[usize], levels: &mut [f64], sums: &mut [f64]) {
     let (m, padded) = (src.m, src.padded);
     let term_span = m * 2 * padded;
     let onto = |sums: &mut [f64], row: usize, e: usize, c: C64, x: (f64, f64)| {
@@ -140,7 +169,7 @@ unsafe fn lanes(src: &KernelSource, terms: &[Term], after: &[usize], levels: &mu
     for e in 0..padded {
         let mut mark = 0;
         let snap = |sums: &[f64], levels: &mut [f64], mark: usize| {
-            for row in 0..ROWS {
+            for row in 0..2 * K {
                 levels[(mark * ROWS + row) * padded + e] = sums[row * padded + e];
             }
         };
@@ -157,9 +186,11 @@ unsafe fn lanes(src: &KernelSource, terms: &[Term], after: &[usize], levels: &mu
                 y = (y.0 + src.dt[d] * re, y.1 + src.dt[d] * im);
             }
             onto(sums, 0, e, term.c, x);
-            onto(sums, 2, e, term.c, y);
-            for i in 0..3 {
-                onto(sums, 4 + 2 * i, e, term.grad[i], x);
+            if K > 1 {
+                onto(sums, 2, e, term.c, y);
+                for i in 0..3 {
+                    onto(sums, 4 + 2 * i, e, term.grad[i], x);
+                }
             }
             while mark < after.len() && after[mark] == ti + 1 {
                 snap(sums, levels, mark);
@@ -233,7 +264,7 @@ mod tests {
         let after = [0usize, 2, 2, 5];
         let mut levels = vec![0.0; after.len() * ROWS * padded];
         let mut all = vec![0.0; ROWS * padded];
-        sum_terms_levels(&src, &terms, &after, &mut levels, &mut all);
+        sum_terms_levels(&src, &terms, &after, &mut levels, &mut all, Taken::All);
         for (i, &a) in after.iter().enumerate() {
             let mut first = vec![0.0; ROWS * padded];
             sum_terms(&src, &terms[..a], &mut first);
@@ -242,5 +273,29 @@ mod tests {
         let mut whole = vec![0.0; ROWS * padded];
         sum_terms(&src, &terms, &mut whole);
         assert_eq!(all, whole);
+    }
+
+    /// The values alone (`Taken::Values`) are the value rows of every row's pass, bit for bit, in the levels and the
+    /// whole; the other rows are left as they were.
+    #[test]
+    fn kernel_values_alone_are_the_value_rows() {
+        let (m, padded, nt) = (5usize, 8usize, 6usize);
+        let tab = table(nt, m, padded);
+        let t: Vec<f64> = (0..m).map(|d| 0.25 + 0.1 * d as f64).collect();
+        let dt: Vec<f64> = (0..m).map(|d| 0.06 * d as f64).collect();
+        let terms: Vec<Term> = (0..nt).map(|k| Term { index: k, c: C64::new(0.3 + 0.1 * k as f64, -0.2), grad: [C64::new(0.1, 0.2), C64::new(0.0, 0.3), C64::new(-0.2, 0.1)] }).collect();
+        let src = KernelSource { table: &tab, m, padded, t: &t, dt: &dt };
+        let after = [0usize, 1, 3, 6];
+        let (mut levels, mut all) = (vec![0.0; after.len() * ROWS * padded], vec![0.5; ROWS * padded]);
+        sum_terms_levels(&src, &terms, &after, &mut levels, &mut all, Taken::All);
+        let (mut alone_levels, mut alone) = (vec![7.0; after.len() * ROWS * padded], vec![0.5; ROWS * padded]);
+        sum_terms_levels(&src, &terms, &after, &mut alone_levels, &mut alone, Taken::Values);
+        assert_eq!(&alone[..2 * padded], &all[..2 * padded], "the whole's values");
+        assert!(alone[2 * padded..].iter().all(|&x| x == 0.5), "the other rows untouched");
+        for i in 0..after.len() {
+            let b = i * ROWS * padded;
+            assert_eq!(&alone_levels[b..b + 2 * padded], &levels[b..b + 2 * padded], "level {i}'s values");
+            assert!(alone_levels[b + 2 * padded..b + ROWS * padded].iter().all(|&x| x == 7.0), "level {i}'s other rows untouched");
+        }
     }
 }

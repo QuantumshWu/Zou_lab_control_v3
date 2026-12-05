@@ -6,8 +6,8 @@
 //!   each its structural elements (b, a) and their flat start), the decay pairs, the lift's shape, the cells a node
 //!   clears. A node holds an `Arc` of it; nothing of the layout is copied per node.
 //! - `Node`: elements `[values of slots 0..S][gradient x slots][y][z]`, n × n row-major each; `decay` `[S·n²]`,
-//!   written once by Σ L†L; `jump`, `jump_grad` flat over the components' elements; `lift` `[n_Q·n·(1 + 3)]`, only
-//!   on a reading step.
+//!   written once by Σ L†L; `jump`, `jump_grad` flat over the components' elements; `lift` `[n_Q·n]`, its values
+//!   only (its one reader, the shown rows, takes no gradient), only on a reading step.
 //! - The pool (`NodeRef`): per thread and model a `Vec<Box<Node>>`; a node is taken (or cloned from the template when
 //!   the pool is empty) and given back when its `NodeRef` drops. In steady state making a node allocates nothing.
 
@@ -186,7 +186,8 @@ pub struct Node {
     pub(crate) decay: Vec<C64>,
     pub(crate) jump: Vec<C64>,
     pub(crate) jump_grad: Vec<[C64; 3]>,
-    /// The lift: [n_Q·n values][3 axes of n_Q·n gradients]; empty unless made with the lift.
+    /// The lift: n_Q·n values (row-major; no gradient: its reader, the shown rows, takes none); empty unless made with
+    /// the lift.
     pub(crate) lift: Vec<C64>,
     /// (x_pop, x_T).
     pub(crate) deviation: [f64; 2],
@@ -238,7 +239,7 @@ impl Node {
         self.decay.iter_mut().for_each(|z| *z = C64::ZERO);
         self.jump.iter_mut().for_each(|z| *z = C64::ZERO);
         self.jump_grad.iter_mut().for_each(|g| *g = [C64::ZERO; 3]);
-        let lift_len = if making.lift { 4 * self.layout.n_q * self.layout.n } else { 0 };
+        let lift_len = if making.lift { self.layout.n_q * self.layout.n } else { 0 };
         self.lift.clear();
         self.lift.resize(lift_len, C64::ZERO);
         self.deviation = [0.0; 2];
@@ -421,13 +422,12 @@ impl Node {
         }
         (f.map(|z| z.re / norm), Work(COMPLEX * (3 * sn2 + 4 * entries + 6 * n * pairs) as f64))
     }
-    /// The lift (n_Q × n row-major) and its three gradients, none unless the node was made with the lift.
-    pub fn lift(&self) -> Option<(&[C64], [&[C64]; 3])> {
+    /// The lift (n_Q × n row-major, values only) and n_Q, none unless the node was made with the lift.
+    pub fn lift(&self) -> Option<(&[C64], usize)> {
         if self.lift.is_empty() {
             return None;
         }
-        let q = self.layout.n_q * self.layout.n;
-        Some((&self.lift[..q], [&self.lift[q..2 * q], &self.lift[2 * q..3 * q], &self.lift[3 * q..4 * q]]))
+        Some((&self.lift, self.layout.n_q))
     }
     /// The channels as dense matrices (a view made on call): per (class, emission axis) one `Channel`, its components
     /// by slot with their values and gradients n × n. For readers that need whole matrices (the exact fold's sector);
@@ -830,7 +830,6 @@ impl Node {
         node.jump_grad = jump_grad;
         if n_q > 0 {
             node.lift = old.lift.data.clone();
-            node.lift.resize(4 * n_q * n, C64::ZERO);
         }
         node.work = old.work;
         node

@@ -300,7 +300,6 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
     let weights: Vec<f64> = (0..plan.jump_elements.len()).map(|e| plan.photon_weight_at(e, &point)).collect();
     let mut w_most = 0.0_f64;
     let half = 0.5;
-    let nq = node.layout.n_q * n;
     // ---- N3–N5 per block
     // With the lift (a reading's node): r = max over the blocks of ‖V‖·‖W‖·max|D| (‖·‖ as √(‖·‖₁‖·‖∞)), the fold's
     // resolvent size for the tweezer truncation's share in the lift (its tail, `lift_tail`: the reading's account).
@@ -733,12 +732,7 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
                                     node.jump_grad[p][i] += g[i].scale(we);
                                 }
                             }
-                            TableTarget::Lift => {
-                                node.lift[p] += v;
-                                for i in 0..3 {
-                                    node.lift[(1 + i) * nq + p] += g[i];
-                                }
-                            }
+                            TableTarget::Lift => node.lift[p] += v,
                         }
                     }
                 }
@@ -827,8 +821,7 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
     if making.lift {
         let x_tw = r_fold * point.s * tail[0];
         let eps_tw = if x_tw < 1.0 { x_tw / (1.0 - x_tw) } else { f64::INFINITY };
-        let q = node.lift.len() / 4;
-        let most_lift = node.lift[..q].iter().map(|z| z.norm_sqr()).fold(0.0, larger).sqrt();
+        let most_lift = node.lift.iter().map(|z| z.norm_sqr()).fold(0.0, larger).sqrt();
         node.lift_tail = (eps_tw + plan.dropped) * most_lift;
     }
     work += Work((2 * (sn2 + node.jump.len())) as f64);
