@@ -433,28 +433,39 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
     let mut progress = Progress::default();
     // Each level's tally, by τ: its runs from the first group on, read as they end (`Tally::add`).
     let mut levels: HashMap<u64, Tally> = HashMap::new();
-    let mut level_runs = |tau: f64, groups: usize, work: &mut Work, levels: &mut HashMap<u64, Tally>, outbox: &mut Outbox| {
-        let tally = levels.entry(tau.to_bits()).or_insert_with(|| Tally::of_schedule(schedule, setup.initial()));
-        let numbers: Vec<u64> = numbers_of_groups(0, groups).into_iter().skip(tally.runs.len()).collect();
+    // The levels' runs to `groups` groups, run together (`Runner::run_levels`), each run's predicted work its number's
+    // at the nearest level held (`predicted_work`).
+    let mut level_runs = |taus: &[f64], groups: usize, work: &mut Work, levels: &mut HashMap<u64, Tally>, outbox: &mut Outbox| {
         let (mut reused, mut missing) = (Vec::new(), Vec::new());
-        for n in numbers {
-            match reusable.remove(&(tau.to_bits(), n)) {
-                Some(run) => reused.push(run),
-                None => missing.push(n),
+        for &tau in taus {
+            let tally = levels.entry(tau.to_bits()).or_insert_with(|| Tally::of_schedule(schedule, setup.initial()));
+            let (mut r, mut m) = (Vec::new(), Vec::new());
+            for n in numbers_of_groups(0, groups).into_iter().skip(tally.runs.len()) {
+                match reusable.remove(&(tau.to_bits(), n)) {
+                    Some(run) => r.push(run),
+                    None => m.push(n),
+                }
             }
+            reused.push(r.into_iter().peekable());
+            missing.push(m);
         }
+        let costs: Vec<Vec<f64>> = taus.iter().zip(&missing).map(|(&tau, numbers)| predicted_work(levels, tau, numbers)).collect();
+        let specs: Vec<(&[u64], f64, &[f64])> = (0..taus.len()).map(|l| (&missing[l][..], taus[l], &costs[l][..])).collect();
         // Each chunk with the reused runs before its last, in the numbers' order.
-        let mut reused = reused.into_iter().peekable();
-        *work += runner.run_chunked(model, &missing, tau, &mut |chunk| {
+        let works = runner.run_levels(model, &specs, &mut |l, chunk| {
+            let tally = levels.get_mut(&taus[l].to_bits()).expect("made above");
             let last = chunk.last().map_or(u64::MAX, |r| r.0.start.trajectory);
-            let mut runs: Vec<(Trajectory, Outcome)> = std::iter::from_fn(|| reused.next_if(|r| r.0.start.trajectory < last)).collect();
+            let mut runs: Vec<(Trajectory, Outcome)> = std::iter::from_fn(|| reused[l].next_if(|r| r.0.start.trajectory < last)).collect();
             runs.extend(chunk);
             runs.sort_by_key(|r| r.0.start.trajectory);
             tally.add(runs);
             let account = errors.borrow();
-            interim(runner, &Accounting { model, errors: Some(&account), settled: None }, &assembly, tally, tau, &mut progress, outbox)
+            interim(runner, &Accounting { model, errors: Some(&account), settled: None }, &assembly, tally, taus[l], &mut progress, outbox)
         });
-        tally.add(reused.collect());
+        for (l, w) in works.into_iter().enumerate() {
+            *work += w;
+            levels.get_mut(&taus[l].to_bits()).expect("made above").add(reused[l].by_ref().collect());
+        }
     };
 
     let mut rung = first_rung(ladder, scouted.tau, &scouted.step_reads);
@@ -472,8 +483,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         let clock = trace::on().then(std::time::Instant::now);
         // The level's paths, for the model error's reading on its trajectories (FINAL §2.7, step 13).
         levels.entry(tau.to_bits()).or_insert_with(|| Tally::of_schedule(schedule, setup.initial())).keep_paths();
-        level_runs(tau, groups, &mut work, &mut levels, outbox);
-        level_runs(2.0 * tau, groups, &mut work, &mut levels, outbox);
+        level_runs(&[tau, 2.0 * tau], groups, &mut work, &mut levels, outbox);
         let ran = clock.map(|c| c.elapsed().as_secs_f64());
         let n = groups * motion_core::units::GROUP;
         let (fine, coarse) = (&levels[&tau.to_bits()], &levels[&(2.0 * tau).to_bits()]);
@@ -568,7 +578,9 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
             point.set(e.map(|x| x.1));
             e.map(|x| x.0)
         };
+        // Per look the level above's read (each found by itself, on the pool, gathered in the looks' order).
         let above: Vec<Option<Read>> = (0..read.reads.len())
+            .into_par_iter()
             .map(|i| read.upper.get(i).copied().flatten().or_else(|| read_at.get(&(2.0 * tau).to_bits()).and_then(|r| r.position(read.looks[i].at, read.looks[i].quantity).map(|j| r.reads[j]))))
             .collect();
         let ahead = decide::ahead(&read, &above);
@@ -700,6 +712,23 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         (None, largest) => format!("no level read may stand: rung {} on {} groups taken, its largest step error {:.3} of its target", chosen.rung, chosen.groups, largest.unwrap_or(f64::NAN)),
     });
     Ok((chosen, errors.into_inner(), work))
+}
+
+/// Each number's predicted work at τ, only the order the runs are taken in (`Runner::run_levels`; no result reads
+/// it): its counted work at the nearest level held that ran it, times that level's τ' over τ (a run's steps go as
+/// 1/τ); where none ran it, the held runs' mean of the same; where none is held, 1/τ.
+fn predicted_work(levels: &HashMap<u64, Tally>, tau: f64, numbers: &[u64]) -> Vec<f64> {
+    let mut held: Vec<(f64, &Tally)> = levels.iter().map(|(bits, t)| (f64::from_bits(*bits), t)).filter(|(_, t)| !t.runs.is_empty()).collect();
+    held.sort_by(|a, b| (a.0 / tau).ln().abs().total_cmp(&(b.0 / tau).ln().abs()).then(a.0.total_cmp(&b.0)));
+    let (sum, count) = held.iter().flat_map(|(t, tally)| tally.runs.iter().map(move |(_, o)| o.work.0 * t)).fold((0.0, 0usize), |(s, c), x| (s + x, c + 1));
+    let mean = if count > 0 { sum / count as f64 } else { 1.0 };
+    numbers
+        .iter()
+        .map(|&n| {
+            let at = |(t, tally): &(f64, &Tally)| tally.runs.get(n as usize).filter(|r| r.0.start.trajectory == n).map(|r| r.1.work.0 * t);
+            held.iter().find_map(at).unwrap_or(mean) / tau
+        })
+        .collect()
 }
 
 /// The model error's reading in the run's trace: where it stands after `at`.

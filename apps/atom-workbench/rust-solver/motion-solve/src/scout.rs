@@ -144,13 +144,20 @@ pub(crate) fn scout(runner: &Runner, model: &Model, ladder: &Ladder, outbox: &mu
     let mut progress = Progress::default();
     let mut runs = Vec::new();
     let mut fine = Tally::of_schedule(runner.schedule, runner.setup.initial());
-    let mut work = runner.run_chunked(model, &numbers, tau, &mut |chunk| {
+    // τ₀ and 2τ₀ run together (`Runner::run_levels`), the τ₀ runs first (twice the steps).
+    let mut paired = Vec::new();
+    let costs = [vec![2.0; numbers.len()], vec![1.0; numbers.len()]];
+    let works = runner.run_levels(model, &[(&numbers, tau, &costs[0]), (&numbers, 2.0 * tau, &costs[1])], &mut |level, chunk| {
+        if level == 1 {
+            paired.extend(chunk);
+            return;
+        }
         runs.extend(chunk.iter().cloned());
         fine.add(chunk);
         interim(runner, &accounting, &assembly, &fine, tau, &mut progress, outbox)
     });
-    let (paired, w) = runner.run(model, &numbers, 2.0 * tau);
-    work += w;
+    let mut work = works[0];
+    work += works[1];
     let mut coarse = Tally::of_schedule(runner.schedule, runner.setup.initial());
     coarse.add(paired.clone());
     let companions: Vec<Outcome> = paired.iter().map(|(_, o)| o.clone()).collect();

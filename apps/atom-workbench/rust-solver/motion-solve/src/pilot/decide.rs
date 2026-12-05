@@ -119,14 +119,24 @@ pub(crate) struct Ahead {
 }
 
 pub(crate) fn ahead(read: &PairRead, above: &[Option<Read>]) -> Ahead {
+    use rayon::prelude::*;
     let lower = 2_f64.powi(-2 * ORDER);
+    // Each look by itself on the pool, gathered in the looks' order.
+    let per: Vec<(f64, f64, f64)> = read
+        .reads
+        .par_iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let up = above.get(i).copied().flatten();
+            let g = r.nu + 1.0;
+            (read.far(i), far_after(r, up.as_ref(), 2.0 * g, 1.0), far_after(r, up.as_ref(), g, lower))
+        })
+        .collect();
     let mut a = Ahead::default();
-    for (i, r) in read.reads.iter().enumerate() {
-        let up = above.get(i).copied().flatten();
-        let g = r.nu + 1.0;
-        a.now.push(read.far(i));
-        a.double.push(far_after(r, up.as_ref(), 2.0 * g, 1.0));
-        a.finer.push(far_after(r, up.as_ref(), g, lower));
+    for (now, double, finer) in per {
+        a.now.push(now);
+        a.double.push(double);
+        a.finer.push(finer);
     }
     a
 }
