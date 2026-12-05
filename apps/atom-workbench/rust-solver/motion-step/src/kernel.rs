@@ -8,8 +8,8 @@
 //! 3. the interaction picture y (x = V e^{−i(Λ−C)s} y) carried node to node by the first Magnus term integrated
 //!    exactly at those frequencies, M(s) = E⁻¹(s)·[Σ_k H_k(s)·(Ĝ_k ⊘ iω)]·E(s), Ω₁ = M(s_b) − M(s_a); an entry with
 //!    |ω|τ small by its own series; e^{Ω₁} by three Taylor terms;
-//! 4. one Gauss–Legendre rule over the step; the pairs (a, b) whose kick form or ringing matters to the target kept,
-//!    the others booked; among the kept, those turning faster than the cap integrated against their own phase exactly
+//! 4. one Gauss–Legendre rule over the step; the pairs (a, b) off the nodes while their bounds on the kick (true for
+//!    any state) fit the room b, booked by those bounds, the rest kept, the same after a jump; among the kept, those turning faster than the cap integrated against their own phase exactly
 //!    (Filon weights on the same nodes: the envelope e^{(Im λ_a + Im λ_b)s}y_a y_b*H_k/‖x‖² is slow), the rest on the
 //!    nodes; the cap chosen by the cheapest total;
 //! 5. the kick contracted with V†∂G_kV once; the survival law the norm's log (an identity of the no-jump evolution);
@@ -44,7 +44,7 @@ use motion_core::C64;
 ///   h --, and three terms leave O(‖Ω‖⁴) = O(h⁴), one order above it, so the truncation never sets the walk's error
 ///   order; two would leave ‖Ω‖³/6 = O(h³), the Magnus rest's own order. Each further term costs a block mat-vec a gap.
 /// - Booked: the walk adds (on⁴/24)·e^{on} a gap to `walk_err`, the walk after a jump to `rem_err` (each scaled by the
-///   decay spread e^{(max Im λ − min Im λ)τ}); the step books walk_err·length (after a jump (rem_err + b)·length) into
+///   decay spread e^{(max Im λ − min Im λ)τ}); the step books walk_err·length (after a jump rem_err·length) into
 ///   its ∫ε ds, added linearly to max(`booked`, b)·length, not inside the max (`step.rs`): the truncation is in the
 ///   account explicitly, not covered by b. On a gap ‖Ω₁‖ is a coupling times a fraction of τ, so the rest is far
 ///   below b = 4.1e-4 there (at ‖Ω‖ = 0.3 it would be 4.6e-4).
@@ -921,8 +921,7 @@ pub(crate) struct Kernel {
     ph_im: Vec<f64>,
     out_re: Vec<f64>,
     out_im: Vec<f64>,
-    /// The pairs on the nodes (1) or not (0), per pair place: the kept ones in the walk from x0; after a jump every
-    /// pair but the Filon ones (`restart`).
+    /// The pairs on the nodes (1) or not (0), per pair place: the kept ones, the same after a jump (`restart`).
     keep: Vec<f64>,
     /// e^{(max Im λ − min Im λ)τ}
     spread: f64,
@@ -952,8 +951,10 @@ pub(crate) struct Kernel {
     slab: Vec<C64>,
     tmp: Vec<C64>,
     y: Vec<C64>,
-    amp: Vec<f64>,
+    /// Per pair its bound on the kick per unit time over the force scale (∞: on the nodes for the norm's ringing;
+    /// −1 once off the nodes), and the finite ones in ascending order.
     sig: Vec<f64>,
+    order: Vec<usize>,
     colnorm: Vec<f64>,
     /// ‖w_a‖, row a of W = V⁻¹ in its block: |z_a| = |(W x)_a| ≤ ‖w_a‖·‖x‖ at every s.
     wnorm: Vec<f64>,
@@ -1106,7 +1107,7 @@ impl Kernel {
             }
         }
         self.tmp = tmp;
-        // 4. y(0) = W x0; amplitudes; the pairs that matter; the cap; the rule
+        // 4. y(0) = W x0; the pairs that matter; the cap; the rule
         let ab = |z: C64| z.norm_sqr().sqrt();
         self.y.clear();
         self.y.resize(n, C64::ZERO);
@@ -1114,34 +1115,17 @@ impl Kernel {
             self.y[a] = self.y[a].mul_add(self.w[a * n + p], inp.x0[p]);
         }
         let mut rates = std::mem::take(&mut self.rates);
-        self.amp.clear();
-        self.amp.extend(self.y.iter().map(|c| ab(*c)));
-        for ki in 0..kc {
-            for (e, &(a, b)) in self.pairs.iter().enumerate() {
-                let pi = ki * npp + self.lay.pidx[e];
-                let g = C64::new(self.gp_re[pi], self.gp_im[pi]);
-                if g != C64::ZERO {
-                    // |∫ĝe^{iωs}| ≤ 2|ĝ/ω|
-                    self.amp[a] += 2.0 * ab(g) * ab(self.y[b]);
-                }
-            }
-        }
-        for sm in &self.small {
-            let (a, b) = (self.lay.perm[sm.la], self.lay.perm[sm.lb]);
-            self.amp[a] += ab(sm.g) * tau * ab(self.y[b]);
-        }
-        for p in 0..n {
-            self.amp[p] *= (self.lam[p].im.abs() * tau).exp().max(1.0);
-        }
         let blocks = inp.blocks;
         let block_of = &self.block_of;
         let metric = |v: &[C64], a: usize, b: usize| -> f64 { blocks[block_of[a]].iter().fold(C64::ZERO, |s, &r| s.mul_add(v[r * n + a].conj(), v[r * n + b])).norm_sqr().sqrt() };
-        let mut scale = 0.0f64;
         self.colnorm.clear();
         for a in 0..n {
             self.colnorm.push(blocks[block_of[a]].iter().map(|&r| ab(self.v[r * n + a])).sum::<f64>());
         }
-        self.sig.clear();
+        self.wnorm.clear();
+        for a in 0..n {
+            self.wnorm.push(blocks[block_of[a]].iter().map(|&p| self.w[a * n + p].norm_sqr()).sum::<f64>().sqrt());
+        }
         self.gmax.clear();
         self.gmax.resize(blocks.len(), 0.0);
         for gr in &inp.grads {
@@ -1152,32 +1136,40 @@ impl Kernel {
                 }
             }
         }
-        for &(a, b) in &self.pairs {
-            let s = self.gmax[block_of[a]] * self.colnorm[a] * self.colnorm[b] * self.amp[a] * self.amp[b];
-            scale = scale.max(s);
-            self.sig.push(s);
-        }
-        // A pair's bound on the kick per unit time, in x: its slot sum Σ_k |(V†∂_iG_kV)_ba|·|z_a z̄_b|/‖x‖² with
-        // |(V†∂GV)_ba| ≤ gmax·colnorm_a·colnorm_b and |z_a| ≤ ‖w_a‖·‖x‖ (`wnorm`), whatever the coupling does in the
-        // step; over the force scale, the kick's unit.
+        // The pairs off the nodes (LIMIT_F §12.3, LIMIT_S §27.5): a pair's share of the kick per unit time is
+        // Σ_k Re (V†∂_iG_kV)_ba·z_a z̄_b/‖x‖², with |(V†∂GV)_ba| ≤ gmax·colnorm_a·colnorm_b and |z_a| = |(W x)_a| ≤
+        // ‖w_a‖·‖x‖ at every s, whatever the coupling does in the step and whatever state a jump leaves: the bound
+        // β_ab = slots·gmax·colnorm_a·colnorm_b·‖w_a‖‖w_b‖, in the kick's unit over the force scale. The smallest
+        // pairs leave the nodes while their bounds' sum fits the room the step books for the kernel anyway (b times the
+        // force scale: the step books max(booked, b)), and are booked by that sum. A pair whose share of ‖x‖² rings
+        // above b (metric_ab·‖w_a‖‖w_b‖, the same bound) stays on the nodes: its rate is the norm's, which every pair's
+        // integrand carries. Both bounds hold for any state, so the pairs off the nodes stay off after a jump.
         self.force = force_scale(&inp.grads);
-        self.wnorm.clear();
-        for a in 0..n {
-            self.wnorm.push(blocks[block_of[a]].iter().map(|&p| self.w[a * n + p].norm_sqr()).sum::<f64>().sqrt());
+        let unit = 1.0 / self.force.max(f64::MIN_POSITIVE);
+        self.sig.clear();
+        for &(a, b) in &self.pairs {
+            let ring = if a != b { metric(&self.v, a, b) * self.wnorm[a] * self.wnorm[b] } else { 0.0 };
+            let beta = slots as f64 * self.gmax[block_of[a]] * self.colnorm[a] * self.colnorm[b] * self.wnorm[a] * self.wnorm[b] * unit;
+            self.sig.push(if ring > inp.tol { f64::INFINITY } else { beta });
         }
-        let per = |a: usize, b: usize| slots as f64 * self.gmax[block_of[a]] * self.colnorm[a] * self.colnorm[b] * self.wnorm[a] * self.wnorm[b];
-        let nscale: f64 = (0..n).map(|a| self.amp[a] * self.amp[a] * metric(&self.v, a, a)).sum();
-        self.kept.clear();
+        self.order.clear();
+        self.order.extend((0..self.pairs.len()).filter(|&e| self.sig[e].is_finite()));
+        let sig = &self.sig;
+        self.order.sort_by(|&e, &f| sig[e].total_cmp(&sig[f]));
         self.booked = 0.0;
+        for &e in &self.order {
+            if self.booked + self.sig[e] > inp.tol {
+                break;
+            }
+            self.booked += self.sig[e];
+            self.sig[e] = -1.0;
+        }
+        self.kept.clear();
         rates.clear();
         for (e, &(a, b)) in self.pairs.iter().enumerate() {
-            let ring = if a != b { metric(&self.v, a, b) * self.amp[a] * self.amp[b] / nscale.max(1e-300) } else { 0.0 };
-            let big = self.sig[e] > inp.tol * scale;
-            if big || ring > inp.tol {
+            if self.sig[e] >= 0.0 {
                 self.kept.push((a, b));
                 rates.push((self.lam[a] - self.lam[b]).re.abs());
-            } else if self.force > 0.0 {
-                self.booked += per(a, b) / self.force;
             }
         }
         let tone = inp.gk.iter().map(|g| g.1.abs()).fold(0.0, larger);
@@ -1532,7 +1524,7 @@ impl Kernel {
     /// The walk again from a new state at s_a (after a jump; `x` in the kernel's frame at s_a): the state-independent
     /// store -- the gaps' Ω₁ and A, M and the phases at the nodes -- carries y_new from s_a to every later node and
     /// back to every earlier one (the partial gaps at s_a with their own Ω₂ from A(s_a)), Ω₂ from the gap's start state
-    /// as the walk does; the nodes' y, ln N/N(s_a), and on the Gauss nodes ρ̂ (every pair but the Filon ones) and the
+    /// as the walk does; the nodes' y, ln N/N(s_a), and on the Gauss nodes ρ̂ (the pairs on the nodes) and the
     /// Filon envelopes are the new state's. Its rests into `rem_err`. The next piece is then read as the first was.
     pub fn restart(&mut self, inp: &StepIn, sa: f64, x: &[C64]) {
         let n = inp.n;
@@ -1580,14 +1572,7 @@ impl Kernel {
                 wk.ap_i[sm.pi] += now.im;
             }
         }
-        // the pairs on the nodes from here on: every pair but the Filon ones
-        fit(&mut self.keep, npp);
-        for &q in &l.pidx {
-            self.keep[q] = 1.0;
-        }
-        for &(a, b) in &self.filon {
-            self.keep[l.pair(self.block_of[a], a, b)] = 0.0;
-        }
+        // the pairs on the nodes: the walk's (`keep`), their bounds hold for the new state too (`run`, step 4)
         let mut rest = 0.0;
         let gom = |i: usize| pairs_at(&self.gap_om, i, npp);
         let gaa = |i: usize| pairs_at(&self.gap_a, i, npp);

@@ -349,6 +349,7 @@ fn any_blocks_and_slots_and_two_jumps_take_the_one_walk() {
     let (truth, x_s1, law1, _) = g.rk4(&x0, 0.0, s1, steps);
     let err = distance(kern.kick, truth);
     let booked = kern.booked.max(tol) + kern.walk_err;
+    eprintln!("pairs {} on the nodes {} booked {:.2e}", kern.pairs.len(), kern.kept.len(), kern.booked);
     eprintln!("piece 1: kick error {:.2e} of {:.2e}, booked {booked:.2e} of {:.2e}", err, size(truth), kern.force * s1);
     assert!(err <= booked * kern.force * s1, "piece 1: {err:e}");
     let mut x = Vec::new();
@@ -362,8 +363,8 @@ fn any_blocks_and_slots_and_two_jumps_take_the_one_walk() {
     kern.sums_on(&inp, s1, s2);
     let (truth, x_s2, law2, _) = g.rk4(&x1, s1, s2, steps);
     let err = distance(kern.kick, truth);
-    eprintln!("piece 2: kick error {:.2e} of {:.2e}, booked {:.2e} of {:.2e}", err, size(truth), kern.rem_err + tol, kern.force * (s2 - s1));
-    assert!(err <= (kern.rem_err + tol) * kern.force * (s2 - s1), "piece 2: {err:e}");
+    eprintln!("piece 2: kick error {:.2e} of {:.2e}, booked {:.2e} of {:.2e}", err, size(truth), kern.booked.max(tol) + kern.rem_err, kern.force * (s2 - s1));
+    assert!(err <= (kern.booked.max(tol) + kern.rem_err) * kern.force * (s2 - s1), "piece 2: {err:e}");
     let ln = kern.x_at(&inp, s2, &mut x);
     eprintln!("state at s2 {:.2e}, law {:.2e}", rel(&to_step(&kern, &x, s2), &x_s2), (ln - law2).abs());
     assert!(rel(&to_step(&kern, &x, s2), &x_s2) < tol && (ln - law2).abs() < tol, "state at s2 {:e}, law {ln} against {law2}", rel(&to_step(&kern, &x, s2), &x_s2));
@@ -374,8 +375,8 @@ fn any_blocks_and_slots_and_two_jumps_take_the_one_walk() {
     kern.sums_on(&inp, s2, g.tau);
     let (truth, x_end, law3, _) = g.rk4(&x2, s2, g.tau, steps);
     let err = distance(kern.kick, truth);
-    eprintln!("piece 3: kick error {:.2e} of {:.2e}, booked {:.2e} of {:.2e}", err, size(truth), kern.rem_err + tol, kern.force * (g.tau - s2));
-    assert!(err <= (kern.rem_err + tol) * kern.force * (g.tau - s2), "piece 3: {err:e}");
+    eprintln!("piece 3: kick error {:.2e} of {:.2e}, booked {:.2e} of {:.2e}", err, size(truth), kern.booked.max(tol) + kern.rem_err, kern.force * (g.tau - s2));
+    assert!(err <= (kern.booked.max(tol) + kern.rem_err) * kern.force * (g.tau - s2), "piece 3: {err:e}");
     let ln = kern.x_at(&inp, g.tau, &mut x);
     eprintln!("state at τ {:.2e}, law {:.2e}", rel(&to_step(&kern, &x, g.tau), &x_end), (ln - law3).abs());
     assert!(rel(&to_step(&kern, &x, g.tau), &x_end) < tol && (ln - law3).abs() < tol && (kern.law - law3).abs() < tol, "state at τ {:e}, law {ln} against {law3}", rel(&to_step(&kern, &x, g.tau), &x_end));
@@ -425,8 +426,61 @@ fn filon_pairs_hold_on_the_pieces_before_and_after_a_jump() {
             kern.sums_on(&inp, sstar, g.tau);
             let (truth, _, _, size) = g.rk4(&x_new, sstar, g.tau, steps);
             let err = distance(kern.kick, truth);
-            eprintln!("s* {sstar}: after {:.2e} of |kick| {:.2e}, ∫‖f‖ {:.2e}, booked {:.2e}", err, distance(truth, [0.0; 3]), size, kern.rem_err + tol);
-            assert!(err <= (kern.rem_err + tol) * kern.force * (g.tau - sstar), "after {sstar}: {err:e}");
+            eprintln!("s* {sstar}: after {:.2e} of |kick| {:.2e}, ∫‖f‖ {:.2e}, booked {:.2e}", err, distance(truth, [0.0; 3]), size, kern.booked.max(tol) + kern.rem_err);
+            assert!(err <= (kern.booked.max(tol) + kern.rem_err) * kern.force * (g.tau - sstar), "after {sstar}: {err:e}");
         }
     }
+}
+
+/// Pairs off the nodes by their bound (LIMIT_F §12.3, LIMIT_S §27.5): two blocks of three, the second's gradients
+/// 10⁻⁷ of the first's, so its pairs' bounds fit the room b and leave the nodes (its diagonal ones: the decay makes
+/// the eigenvectors overlap, and the off-diagonal pairs ring in ‖x‖² above b, so they stay on the nodes). A jump puts the state almost wholly
+/// into the second block: the pairs stay off (their bound holds for any state), and each piece's kick is RK4's
+/// within max(booked, b) plus the walk's rests, times the kick's unit on it.
+#[test]
+fn pairs_off_the_nodes_hold_their_bound_after_a_jump() {
+    let n = 6;
+    let blocks = vec![vec![0, 1, 2], vec![3, 4, 5]];
+    let mut rnd = Lcg(11);
+    let g0 = blocked(n, &blocks, &mut rnd, 1.5, true, 0.2);
+    let gk: Vec<(Vec<C64>, f64, C64)> = (0..2).map(|k| (blocked(n, &blocks, &mut rnd, 0.15, false, 0.0), 0.6 + 0.9 * k as f64, C64::cis(0.4 * k as f64))).collect();
+    let grads: Vec<[Vec<C64>; 3]> = (0..3)
+        .map(|_| {
+            std::array::from_fn(|_| {
+                let mut d = blocked(n, &blocks, &mut rnd, 0.3, false, 0.0);
+                for &p in &blocks[1] {
+                    for &q in &blocks[1] {
+                        d[p * n + q] = d[p * n + q].scale(1e-7);
+                    }
+                }
+                d
+            })
+        })
+        .collect();
+    let g = Gen { n, blocks, g0, gk, grads, tau: 1.0 };
+    let x0: Vec<C64> = (0..n).map(|_| rnd.c(1.0)).collect();
+    let tol = motion_core::units::KERNEL_TOLERANCE;
+    let inp = g.input(&x0, tol);
+    let mut kern = Kernel::default();
+    kern.run(&inp);
+    assert!(take_kernel_failure().is_none());
+    eprintln!("pairs {} on the nodes {} booked {:.2e}", kern.pairs.len(), kern.kept.len(), kern.booked);
+    assert!(kern.kept.len() + 3 <= kern.pairs.len() && kern.booked > 0.0 && kern.booked <= tol);
+    let steps = 20_000;
+    let s1 = 0.4;
+    kern.sums_on(&inp, 0.0, s1);
+    let (truth, _, _, _) = g.rk4(&x0, 0.0, s1, steps);
+    let err = distance(kern.kick, truth);
+    let first = kern.booked.max(tol) + kern.walk_err;
+    eprintln!("before: kick error {:.2e} of {:.2e}, booked {first:.2e} of {:.2e}", err, distance(truth, [0.0; 3]), kern.force * s1);
+    assert!(err <= first * kern.force * s1, "before: {err:e}");
+    let x1: Vec<C64> = (0..n).map(|p| if p < 3 { rnd.c(1e-3) } else { rnd.c(1.0) }).collect();
+    let xk: Vec<C64> = x1.iter().enumerate().map(|(p, v)| *v * C64::cis(kern.centre[p] * s1)).collect();
+    kern.restart(&inp, s1, &xk);
+    kern.sums_on(&inp, s1, g.tau);
+    let (truth, _, _, _) = g.rk4(&x1, s1, g.tau, steps);
+    let err = distance(kern.kick, truth);
+    let after = kern.booked.max(tol) + kern.rem_err;
+    eprintln!("after: kick error {:.2e} of {:.2e}, booked {after:.2e} of {:.2e}", err, distance(truth, [0.0; 3]), kern.force * (g.tau - s1));
+    assert!(err <= after * kern.force * (g.tau - s1), "after: {err:e}");
 }

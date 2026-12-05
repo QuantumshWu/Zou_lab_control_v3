@@ -525,9 +525,10 @@ impl Step {
                 let end = jump.unwrap_or(tau);
                 kern.sums_on(&whole_in, s_a, end);
                 q = parts::mark(Part::Kick, q);
-                // the first piece: the pairs off the nodes booked (`booked`, at least b) and the walk's own rests; after
-                // a jump every pair but the Filon ones is on the nodes, its sums at b, the walk again's rests
-                kernel_err += (if s_a == 0.0 { kern.booked.max(tol) + kern.walk_err } else { kern.rem_err + tol }) * (end - s_a);
+                // every piece its own account, a rate times its own length: the pairs off the nodes by their bounds
+                // (`booked`, true for any state, so the same before and after a jump; at least b, the sums' own) and
+                // the rests of the walk it reads (the walk from the step's start, or the walk again after the jump)
+                kernel_err += (kern.booked.max(tol) + if s_a == 0.0 { kern.walk_err } else { kern.rem_err }) * (end - s_a);
                 let centre = kern.centre[..n].to_vec();
                 // the readings and the middle inside [s_a, end]
                 let mut reads: Vec<(usize, f64, Vec<C64>, f64)> = Vec::new();
