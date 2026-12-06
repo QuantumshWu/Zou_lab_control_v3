@@ -280,12 +280,7 @@ pub(crate) struct Rebook {
 
 impl Rebook {
     /// The looks of `ledger(schedule, accounting, tally, outputs, hbar_over_mass)` but the rows' A (`accounting.errors`
-    /// not read). Work: none counted.
-    pub(crate) fn new(schedule: &Schedule, accounting: &Accounting, tally: &Tally, outputs: &[Outputs], hbar_over_mass: f64) -> Rebook {
-        Rebook::of(pending(schedule, accounting, tally, outputs, hbar_over_mass), tally)
-    }
-
-    /// `new` on its looks made (`pending`).
+    /// not read), on its looks made (`pending`, `Pendings::rebook`). Work: none counted.
     fn of(pending: Vec<Pending>, tally: &Tally) -> Rebook {
         let n = tally.runs.len().max(1);
         let mut looks = Vec::new();
@@ -341,6 +336,13 @@ pub(crate) fn ledger(
 /// same numbers; a look's step error is all the settled level changes in `pending`).
 pub(crate) struct Pendings(Vec<Pending>);
 
+/// The stood level's outputs and its looks (`Pendings`) as the pilot made them (their work counted there): the
+/// product's first ledger is booked on them, not made again (its tally the same runs, taken). Reader: `product`.
+pub(crate) struct Looked {
+    pub(crate) outputs: Vec<Outputs>,
+    pub(crate) pendings: Pendings,
+}
+
 impl Pendings {
     /// The level's looks (`pending` on `tally` and `outputs`; the step errors and the model account not read).
     pub(crate) fn new(schedule: &Schedule, model: &Model, tally: &Tally, outputs: &[Outputs], hbar_over_mass: f64) -> Pendings {
@@ -353,7 +355,8 @@ impl Pendings {
         ledger_of(accounting, tally, outputs, self.stepped(accounting.settled))
     }
 
-    /// `Rebook::new(schedule, accounting, tally, …)` on these looks, each its step error from `accounting.settled`.
+    /// The rebook (`Rebook`) of `ledger(schedule, accounting, tally, …)` on these looks, each its step error from
+    /// `accounting.settled`.
     /// Precondition: as `ledger`'s.
     pub(crate) fn rebook(&self, accounting: &Accounting, tally: &Tally) -> Rebook {
         Rebook::of(self.stepped(accounting.settled), tally)
@@ -506,6 +509,7 @@ pub(crate) fn product(
     runner: &Runner,
     model: &Model,
     settled: &mut Settled,
+    looked: Looked,
     errors: &ModelAccount,
     assembly: &Assembly,
     outbox: &mut Outbox,
@@ -523,12 +527,24 @@ pub(crate) fn product(
     let mut progress = Progress::default();
     let started = Instant::now();
     let pilot_n = tally.runs.len();
+    // The first ledger on the stood level's outputs and looks as the pilot made them (the same runs): its outputs' work
+    // counted once, in the pilot.
+    let mut first = Some(looked);
     loop {
         let groups = tally.groups();
-        let (outs, w) = tally.outputs(schedule);
-        work += w;
         let n = tally.runs.len();
-        let (ledger, needs, stop, tight, _) = ledger(schedule, &accounting, &tally, &outs, setup.hbar_over_mass);
+        let (outs, (ledger, needs, stop, tight, _)) = match first.take() {
+            Some(Looked { outputs, pendings }) => {
+                let booked = pendings.ledger(&accounting, &tally, &outputs);
+                (outputs, booked)
+            }
+            None => {
+                let (outs, w) = tally.outputs(schedule);
+                work += w;
+                let booked = ledger(schedule, &accounting, &tally, &outs, setup.hbar_over_mass);
+                (outs, booked)
+            }
+        };
         let stopped = stop == Verdict::Within || n as u64 >= MOST_TRAJECTORIES;
         let size = if stopped { 0 } else { batch_size(n, &needs) };
         motion_core::trace::line("product", || {

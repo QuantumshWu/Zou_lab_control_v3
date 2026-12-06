@@ -387,9 +387,10 @@ pub(crate) fn unseen_count() -> f64 {
 /// The pilot on G (spec §3). Owner: "步长 τ、c"; judgement "步长". Precondition: `model` the bought G; `scouted` the
 /// scout's readings and trajectories (they ran on G before the purchase: reused where no tables were bought).
 /// Guarantee: the stood level the least price among those read (`decide`); c per look; the rows' model error read on
-/// the stood level's trajectories (`model_error::Reading::on`), each level's decision priced with that level's.
+/// the stood level's trajectories (`model_error::Reading::on`), each level's decision priced with that level's; the
+/// stood level's outputs and looks as made (`Looked`, the product's first ledger).
 /// Work: the pairs' trajectories and the model error's reading, counted.
-pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &Scouted, outbox: &mut Outbox) -> Result<(Settled, ModelAccount, Work), String> {
+pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &Scouted, outbox: &mut Outbox) -> Result<(Settled, ModelAccount, crate::product::Looked, Work), String> {
     let setup = runner.setup;
     let schedule = runner.schedule;
     let mut work = Work::default();
@@ -485,8 +486,8 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
     let mut counted: Vec<(f64, f64, usize, usize, usize)> = Vec::new();
     // Before any level may stand, the level read with the least largest step error (the fallback, FINAL §2.6).
     let mut least_step: Option<(f64, Settled)> = None;
-    // The last level read, (τ, groups), with its looks: the stood level's own where it is that one.
-    let mut last: Option<((f64, usize), crate::product::Pendings)>;
+    // The last level read, (τ, groups), with its outputs and its looks: the stood level's own where it is that one.
+    let mut last: Option<((f64, usize), Vec<Outputs>, crate::product::Pendings)>;
     // A kept level's tally copied before its level runs on to more groups (`levels` then no longer holds it as read).
     let snapshot = |kept: &mut Option<(f64, Settled)>, levels: &HashMap<u64, Tally>, taus: &[f64], groups: usize| {
         if let Some((_, s)) = kept.as_mut() {
@@ -702,7 +703,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
             let step_errors = step_errors_at(&read, &outputs, &scales);
             least_step = Some((largest, Settled { tau, rung, step_errors, tally: Tally::default(), groups, short: true }));
         }
-        last = Some(((tau, groups), pendings));
+        last = Some(((tau, groups), outputs, pendings));
         match priced.way {
             Some(decide::Way::Double) => {
                 expect = Some((decide::Way::Double, read.looks.iter().cloned().zip(ahead.double.iter().copied()).collect()));
@@ -730,27 +731,31 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
     // Stood: the model error is read on the stood level's trajectories, the result's (`Reading::on`: it keeps what is
     // read among them, else reads them anew), and goes on where the stood level's ledger prices another group
     // (`Reading::more`).
-    {
+    let looked = {
         let more = &mut reading;
         let clock = std::time::Instant::now();
         work += more.on(model, chosen.tau, chosen.tally.paths().expect("each level keeps its paths"), &mut || outbox.beat());
         let stood = chosen.tally.runs.len();
         let accounting = Accounting { model, errors: None, settled: Some(&chosen) };
-        // The stood level's looks: the last level's made already where it is that one (its tally the same runs).
-        let rebook = match last.take() {
-            Some((at, pendings)) if at == (chosen.tau, chosen.groups) => pendings.rebook(&accounting, &chosen.tally),
+        // The stood level's outputs and looks: the last level's made already where it is that one (its tally the same
+        // runs); handed to the product's first ledger.
+        let looked = match last.take() {
+            Some((at, outputs, pendings)) if at == (chosen.tau, chosen.groups) => crate::product::Looked { outputs, pendings },
             _ => {
                 let (outputs, w) = chosen.tally.outputs(schedule);
                 work += w;
-                crate::product::Rebook::new(schedule, &accounting, &chosen.tally, &outputs, setup.hbar_over_mass)
+                let pendings = crate::product::Pendings::new(schedule, model, &chosen.tally, &outputs, setup.hbar_over_mass);
+                crate::product::Looked { outputs, pendings }
             }
         };
+        let rebook = looked.pendings.rebook(&accounting, &chosen.tally);
         let price = |account: &ModelAccount| crate::product::stop_count(&rebook.with(account), stood, stood);
         work += more.more(model, &price, work_per_us(&chosen.tally.runs) * schedule.end, &mut || outbox.beat());
         let account = more.account();
         trace_reading("the stood level", more, &account, clock);
         *errors.borrow_mut() = account;
-    }
+        looked
+    };
     trace::line("pilot", || match (least, largest) {
         (Some((r, c, p, at, n)), _) => format!("stood at rung {at} on {n} pairs: R {r:.3e}, the product's count {c:.0} in expectation ({p} on the read)"),
         (None, largest) => format!("no level read may stand: rung {} on {} groups taken, its largest step error {:.3} of its target", chosen.rung, chosen.groups, largest.unwrap_or(f64::NAN)),
@@ -759,7 +764,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
     // reads, the reading -- let go on a thread of its own: its memory freed beside the product's first batch, not
     // before it. Nothing reads it again.
     std::thread::spawn(move || drop((levels, settled, read_at, reading, reusable)));
-    Ok((chosen, errors.into_inner(), work))
+    Ok((chosen, errors.into_inner(), looked, work))
 }
 
 /// Each number's predicted work at τ, only the order the runs are taken in (`Runner::run_levels`; no result reads
