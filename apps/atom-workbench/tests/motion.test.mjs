@@ -26,7 +26,7 @@ import {FULL_MODEL_SCHEMA,HTTP_PROTOCOL,NATIVE_PROTOCOL} from '../dist/js/atom-w
 import {prepareNativeSolve} from '../scripts/native-protocol.mjs';
 import {populationChart,populationColor} from '../dist/js/atom-workbench/src/population-chart.js';
 import {LOSS_CURVE,withPopulationGroups} from '../dist/js/atom-workbench/src/population-selection.js';
-import {PHOTON_INKS,TEMPERATURE_WINDOW,TOTAL_INK,TOTAL_WIDTH,lineReading,motionSeries,photonSeries,seriesChart} from '../dist/js/atom-workbench/src/motion-chart.js';
+import {PHOTON_INKS,PHOTON_TOTAL_WIDTH,TEMPERATURE_WINDOW,TOTAL_INK,TOTAL_WIDTH,lineReading,motionSeries,photonSeries,seriesChart} from '../dist/js/atom-workbench/src/motion-chart.js';
 import {MOTION_DIAGNOSTICS,motionBlock,motionResult,v4Result} from './native-result.mjs';
 import {spherical} from './directions.mjs';
 import {existsSync,readFileSync} from 'node:fs';
@@ -492,8 +492,9 @@ test('the photons: a panel between T and n̄ where the result carries them, 780 
   assert.deepEqual(result.motion.photonsPerAtom,photons);
   // Per interval (the default): a sample's count less the one before; none at the first sample, which has none before it.
   const interval=photonSeries(result.motion,'interval',result.timesUs,'ms');
-  assert.deepEqual(interval.lines.map(l=>[l.name,l.ink,l.width,l.values]),[['780 nm 光子（D2）',PHOTON_INKS.D2,undefined,[null,12,18]],['795 nm 光子（D1）',PHOTON_INKS.D1,undefined,[null,1,.5]],['总光子数',TOTAL_INK,TOTAL_WIDTH,[null,13,18.5]]]);
-  assert.match(interval.title,/^每个时间段发射的光子数（相邻两个采样之间，Δt = 5 ms；每个原子平均，含已丢失的）$/);
+  assert.deepEqual(interval.lines.map(l=>[l.name,l.ink,l.width,l.values]),[['780 nm 光子（D2）',PHOTON_INKS.D2,undefined,[null,12,18]],['795 nm 光子（D1）',PHOTON_INKS.D1,undefined,[null,1,.5]],['总光子数',TOTAL_INK,PHOTON_TOTAL_WIDTH,[null,13,18.5]]]);
+  assert.deepEqual(interval.lines.map(l=>!!l.under),[false,false,true]);assert.ok(PHOTON_TOTAL_WIDTH>2);
+  assert.match(interval.title,/^每个时间段发射的光子数（Δt = 5 ms；每个原子平均，含已丢失的）$/);
   const cumulative=photonSeries(result.motion,'cumulative',result.timesUs,'ms');
   assert.deepEqual(cumulative.lines.map(l=>l.values),[[0,12,30],[0,1,1.5],[0,13,31.5]]);assert.match(cumulative.title,/^自 t = 0 起累计发射的光子数（每个原子平均，含已丢失的）$/);
   assert.equal(lineReading(interval.lines[2],1,interval.unit),'13');assert.equal(lineReading(interval.lines[0],0,interval.unit),'无读数');
@@ -503,6 +504,12 @@ test('the photons: a panel between T and n̄ where the result carries them, 780 
   const titles=[...chart.matchAll(/<text x="64" y="(\d+)" [^>]*>([^<]+)<\/text>/g)].filter(m=>m[2].length>6).map(m=>[Number(m[1]),m[2].slice(0,6)]);
   assert.deepEqual(titles,[[19,'温度 T /'],[204,'每个时间段发'],[328,'平均振动量子']]);
   assert.match(chart,new RegExp(`stroke="${PHOTON_INKS.D2}" stroke-width="2" data-series-id="photons-0"`));
+  // The sum wider and beneath its two (drawn first), so a part equal to it is seen along its middle; the panel's title
+  // named for the switch on its row.
+  const drawn=[...chart.matchAll(/data-series-id="(photons-\d)"/g)].map(m=>m[1]);
+  assert.deepEqual([...new Set(drawn)],['photons-2','photons-0','photons-1']);
+  assert.match(chart,new RegExp(`stroke="${TOTAL_INK}" stroke-width="${PHOTON_TOTAL_WIDTH}" data-series-id="photons-2"`));
+  assert.match(chart,/<text x="64" y="204" [^>]*data-panel-title="photons"/);
   // An older result (no photonsPerAtom): no panel, the two of before; a count below zero or not 0 at t = 0 is refused.
   const older=readMotion();assert.equal(older.motion.photonsPerAtom,undefined);assert.equal(photonSeries(older.motion,'interval',older.timesUs),undefined);
   assert.deepEqual(motionSeries(older.motion,undefined).map(s=>s.id),['temperature','occupation']);assert.match(seriesChart(older.timesUs,motionSeries(older.motion),'ms'),/viewBox="0 0 800 355"/);

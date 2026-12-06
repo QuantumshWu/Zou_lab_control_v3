@@ -25,8 +25,9 @@ export const AXIS_INKS:Readonly<Record<MotionAxis,string>>={x:'#517FA6',y:'#B17D
  * from the three. */
 export const TOTAL_INK='#323130',TOTAL_WIDTH=3;
 /** The photons' lines: 780 nm (D2) and 795 nm (D1) in the palette's fourth and fifth (apart from the axes' three);
- * their sum in the total's ink and width. */
-export const PHOTON_INKS={D2:'#99719B',D1:'#B36F72'} as const;
+ * their sum in the total's ink, wider and beneath them: where it equals one of its two (no light on the other line)
+ * that one runs along its middle and both are seen. */
+export const PHOTON_INKS={D2:'#99719B',D1:'#B36F72'} as const,PHOTON_TOTAL_WIDTH=5;
 /** How the photon panel reads: the photons emitted between each sample and the one before it (the default), or all
  * emitted since t = 0. */
 export type PhotonMode='interval'|'cumulative';
@@ -54,8 +55,9 @@ function ticksWithin(low:number,high:number,intervals:number):number[]{
 const digits=(n:number)=>formatNumber(n,{digits:4});
 
 /** A line of a panel: its name, its values (base units), its ink and width; with its error
- * per sample (`error`, base units; null where it has none), read in the cursor's readout as value ± error. */
-export interface Line {name:string;values:readonly (number|null)[];ink:string;width?:number;error?:readonly (number|null)[]}
+ * per sample (`error`, base units; null where it has none), read in the cursor's readout as value ± error. `under`:
+ * drawn beneath the panel's other lines (a sum that may equal one of its parts, seen around it). */
+export interface Line {name:string;values:readonly (number|null)[];ink:string;width?:number;error?:readonly (number|null)[];under?:boolean}
 /** A line's runs of samples it has a value at, as [first, last] sample indices: drawn apart, a sample it has none at
  * (a reading the engine could not make) a gap between them. */
 function runs(values:readonly (number|null)[]):[number,number][]{
@@ -81,9 +83,9 @@ export function photonSeries(motion:MotionResult,mode:PhotonMode,timesUs:readonl
   const sum=photons.D2.map((x,i)=>x===null||photons.D1[i]===null?null:x+photons.D1[i]!);
   const per=(values:readonly (number|null)[])=>mode==='cumulative'?[...values]:values.map((x,i)=>i===0||x===null||values[i-1]===null?null:x-values[i-1]!);
   const lines:Line[]=[{name:'780 nm 光子（D2）',values:per(photons.D2),ink:PHOTON_INKS.D2},{name:'795 nm 光子（D1）',values:per(photons.D1),ink:PHOTON_INKS.D1},
-    {name:'总光子数',values:per(sum),ink:TOTAL_INK,width:TOTAL_WIDTH}];
+    {name:'总光子数',values:per(sum),ink:TOTAL_INK,width:PHOTON_TOTAL_WIDTH,under:true}];
   const step=timesUs.length>1?durationText(timesUs[1]!-timesUs[0]!,timeUnit):'';
-  const title=mode==='cumulative'?`自 t = 0 起累计发射的光子数（${PHOTON_AVERAGE}）`:`每个时间段发射的光子数（相邻两个采样之间，Δt = ${step}；${PHOTON_AVERAGE}）`;
+  const title=mode==='cumulative'?`自 t = 0 起累计发射的光子数（${PHOTON_AVERAGE}）`:`每个时间段发射的光子数（Δt = ${step}；${PHOTON_AVERAGE}）`;
   return {id:'photons',name:'光子数',title,lines,unit:{name:'',factor:1}};
 }
 /** The panels of a motion result's time chart: T on each axis with the total temperature; the photons where the
@@ -128,9 +130,24 @@ export function seriesChart(timesUs:readonly number[],series:readonly Series[],t
   let body=referenceBands(xs,marks.reference,g.panels.map(p=>[p.top,p.bottom] as const));
   for(const p of g.panels)for(const v of p.ticks){const y=p.y(v/p.series.unit.factor);body+=line(LEFT,y,RIGHT,y,`stroke="${GRID}"`)+text(LEFT-12,y+4,digits(v),'text-anchor="end"');}
   for(let i=0;i<=4;i++){const t=timesUs[0]!+(timesUs.at(-1)!-timesUs[0]!)*i/4;body+=text(g.x(t),last.bottom+24,digits(t*g.unit.factor),'text-anchor="middle"');}
-  body+=g.panels.map((p,k)=>text(LEFT,k===0?19:p.top-8,p.series.title)).join('')+text(RIGHT,last.bottom+47,`t / ${g.unit.name}`,'text-anchor="end"');
-  g.panels.forEach(p=>p.series.lines.forEach((l,k)=>{for(const [a,b] of runs(l.values))body+=polyline(xs.slice(a,b+1),l.values.slice(a,b+1).map(v=>p.y(v!)),l.ink,`data-series-id="${p.series.id}-${k}"`,l.width);}));
+  body+=g.panels.map((p,k)=>text(LEFT,k===0?19:p.top-8,p.series.title,`data-panel-title="${esc(p.series.id)}"`)).join('')+text(RIGHT,last.bottom+47,`t / ${g.unit.name}`,'text-anchor="end"');
+  // A line beneath the others (`under`) first; each keeps its index in its panel in its id.
+  g.panels.forEach(p=>[...p.series.lines.entries()].sort(([,a],[,b])=>Number(!!b.under)-Number(!!a.under)).forEach(([k,l])=>{for(const [a,b] of runs(l.values))body+=polyline(xs.slice(a,b+1),l.values.slice(a,b+1).map(v=>p.y(v!)),l.ink,`data-series-id="${p.series.id}-${k}"`,l.width);}));
   return svg('motion-series-svg',`${series.map(s=>s.name).join('、')}随时间的变化。移动指针读取采样值，方向键逐点查看。`,body+'<g class="motion-cursor" pointer-events="none" style="display:none"></g>',g.height);
+}
+
+/** A control of one panel of the series chart in `host` (how it reads, e.g. the photons per interval or cumulative) on
+ * that panel's title row: placed in the host, its right edge at the plot's right, centred on the title and never below
+ * the panel's top. Placed anew on every draw of the chart (a resize draws it anew); taken out with no such panel. */
+export function placeOnTitleRow(host:HTMLElement,id:string,control:HTMLElement):void{
+  const svg=host.querySelector<SVGSVGElement>('svg.motion-series-svg'),title=svg?.querySelector(`[data-panel-title="${CSS.escape(id)}"]`);
+  if(!svg||!title){control.remove();return;}
+  if(control.parentElement!==host)host.append(control);
+  const outer=host.getBoundingClientRect(),bounds=svg.getBoundingClientRect(),words=title.getBoundingClientRect(),scale=bounds.width/800;
+  const dy=host.scrollTop-outer.top,dx=host.scrollLeft-outer.left,height=control.offsetHeight,panelTop=words.bottom+8*scale+dy;
+  control.style.position='absolute';control.style.zIndex='1';
+  control.style.top=`${Math.min((words.top+words.bottom)/2+dy-height/2,panelTop-height-1)}px`;
+  control.style.left=`${bounds.left+dx+RIGHT*scale-control.offsetWidth}px`;
 }
 
 /** The distribution kinds: the velocity (grid in m/s) and the position from the focus (grid in μm). */

@@ -37,7 +37,7 @@ import type {Analysis,AxisName,Direction,DynamicsSettings,DetuningUnit,Frequency
 import type {ApproximationLedger,Distributions,DynamicsResult,SolveStage} from './solver-types.js';
 import {SEMICLASSICAL_REGIME} from './solver-types.js';
 import {MOTION_AXES,motionRefusal,motionRequest,motionTemperatureReading,setMotionTemperature} from './motion.js';
-import {AXIS_INKS,MOTION_INKS,PHOTON_INKS,TOTAL_INK,TOTAL_WIDTH,bindDistribution,bindSeries,distributionChart,distributions,lengthText,motionSeries,photonSeries,rootMeanSquare,seriesChart} from './motion-chart.js';
+import {AXIS_INKS,MOTION_INKS,PHOTON_INKS,PHOTON_TOTAL_WIDTH,TOTAL_INK,TOTAL_WIDTH,bindDistribution,bindSeries,distributionChart,distributions,lengthText,motionSeries,photonSeries,placeOnTitleRow,rootMeanSquare,seriesChart} from './motion-chart.js';
 import type {PhotonMode} from './motion-chart.js';
 import {keepTweezer,setTweezer,tweezerOf,tweezerRefusal} from './tweezer.js';
 import {DynamicsClient,type SolverFailureRecord} from './solver-client.js';
@@ -1375,18 +1375,16 @@ let distributionAxis=0;
 const distributionAxisControl=new Segmented(value=>{distributionAxis=Number(value);update();});
 distributionAxisControl.setChoices(MOTION_AXES.map((axis,k)=>[String(k),axis]));
 distributionAxisControl.root.id='distribution-axis';distributionAxisControl.root.setAttribute('aria-label','分布的坐标轴');
-/** 温度与 n̄ with a result's photons: their panel per time interval (the default) or cumulative; a display only, no
- * new solve. */
+$('motion-toolbar').append(distributionAxisControl.root,distributionCompare,distributionTime,distributionTimeValue);
+/** 温度与 n̄ with a result's photons: their panel per time interval (the default) or cumulative, switched on the panel's
+ * own title row (motion-chart.ts `placeOnTitleRow`); a display only, no new solve. */
 const photonModeControl=new Segmented(value=>{photonMode=value as PhotonMode;update();});
-photonModeControl.setChoices([['interval','每个时间段的光子数'],['cumulative','累计光子数']]);
-photonModeControl.root.id='photon-mode';photonModeControl.root.setAttribute('aria-label','光子数的读法');
-$('motion-toolbar').append(distributionAxisControl.root,distributionCompare,distributionTime,distributionTimeValue,photonModeControl.root);
+photonModeControl.setChoices([['interval','每个时间段'],['cumulative','累计']]);
+photonModeControl.root.id='photon-mode';photonModeControl.root.setAttribute('aria-label','光子数：每个时间段或累计');
 /** The toolbar of the distributions drawn, listed at `listed`'s samples: the axis they are along,
  * and 对比时刻 when a time before the last is listed. */
-function distributionToolbar(listed:Pick<Distributions,'samples'>|undefined,timesUs:readonly number[],photons=false):void{
-  const earlier=listed?listed.samples.length-1:0;$('motion-toolbar').hidden=!listed&&!photons;
-  photonModeControl.root.hidden=!photons;photonModeControl.setCurrent(photonMode);
-  distributionAxisControl.root.hidden=!listed;if(!listed){distributionCompare.hidden=true;distributionTime.hidden=true;distributionTimeValue.hidden=true;return;}
+function distributionToolbar(listed:Pick<Distributions,'samples'>|undefined,timesUs:readonly number[]):void{
+  const earlier=listed?listed.samples.length-1:0;$('motion-toolbar').hidden=!listed;
   distributionAxisControl.setCurrent(String(distributionAxis));
   distributionCompare.hidden=earlier<1;if(earlier<1){distributionTime.hidden=true;distributionTimeValue.hidden=true;return;}
   if(motionCompare!==undefined)motionCompare=Math.min(motionCompare,earlier-1);
@@ -1417,7 +1415,7 @@ function renderDynamics(a:Analysis):void{
   motionViewControl.root.hidden=!motionOn();motionViewControl.setCurrent(shown);keepPlace(populationScaleControl.root,shown==='populations');
   const distribution=shown==='momentum'||shown==='position'?shown:undefined;
   const photons=!refusal&&shown==='temperature'&&motion?photonSeries(motion,photonMode,raw!.timesUs,d.durationUnit):undefined;
-  distributionToolbar(!refusal&&motion&&distribution?distributions(motion,distribution,distributionAxis):undefined,raw?.timesUs??[],!!photons);
+  distributionToolbar(!refusal&&motion&&distribution?distributions(motion,distribution,distributionAxis):undefined,raw?.timesUs??[]);
   const reference=motion?.classical.map(inside=>!inside),referenceLegend=reference?.some(Boolean)?`<span class="population-legend accuracy-legend" title="${esc(REFERENCE_WORDS)}"><span class="accuracy-swatch reference-swatch" aria-hidden="true"></span>验证范围之外（k_BT &lt; ${SEMICLASSICAL_REGIME}ħω），仅供参考</span>`:'';
   const flagged=motion?.approximations.flagged,flaggedLegend=flagged?`<span class="population-legend flagged-legend">${esc(flagged)}</span>`:'';
   const marks=reference?{reference}:{};
@@ -1426,8 +1424,10 @@ function renderDynamics(a:Analysis):void{
   if(shown==='temperature'){
     const series=motion&&motionSeries(motion,photons);
     host.innerHTML=series?seriesChart(raw!.timesUs,series,d.durationUnit,marks):waiting;if(series)unbindPopulation=bindSeries(host,raw!.timesUs,series,d.durationUnit,marks);
-    // With photons: their legend after the temperature's, the middle panel named in the guide.
-    const photonLegend=photons?legendEntry(PHOTON_INKS.D2,'780 nm 光子（D2）')+legendEntry(PHOTON_INKS.D1,'795 nm 光子（D1）')+legendEntry(TOTAL_INK,'总光子数（780 + 795）',false,TOTAL_WIDTH):'';
+    // With photons: their switch on their panel's title row, their legend after the temperature's, the middle panel
+    // named in the guide.
+    if(photons){photonModeControl.setCurrent(photonMode);placeOnTitleRow(host,photons.id,photonModeControl.root);}
+    const photonLegend=photons?legendEntry(PHOTON_INKS.D2,'780 nm 光子（D2）')+legendEntry(PHOTON_INKS.D1,'795 nm 光子（D1）')+legendEntry(TOTAL_INK,'总光子数（780 + 795）',false,PHOTON_TOTAL_WIDTH):'';
     caption(!motion?'':MOTION_AXES.map(axis=>legendEntry(AXIS_INKS[axis],`${axis} 轴`)).join('')+legendEntry(TOTAL_INK,'总温度（三轴的平均）',false,TOTAL_WIDTH)+photonLegend+
       `<span class="population-legend">上：温度 T = m·Var(v)/k_B，悬停读数：总温度 ± 总误差，各轴 T ± 统计区间；${photons?'中：发射的光子数，每个原子平均（含已丢失的）；':''}下：n̄</span>`+referenceLegend+flaggedLegend);return;
   }
