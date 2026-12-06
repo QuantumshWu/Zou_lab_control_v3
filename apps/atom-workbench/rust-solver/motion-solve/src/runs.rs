@@ -126,8 +126,9 @@ impl<'a> Runner<'a> {
         }
         let mut works = vec![Work::default(); levels.len()];
         let batches = parts.iter().map(|p| p.len()).max().unwrap_or(0);
-        // The batch before's chunks, folded on this thread while the pool runs the next batch: `fold` sees the same
-        // chunks in the same order, each batch's before the next's, only sooner.
+        // The batch before's chunks, folded before the next batch starts: `fold` sees the same chunks in the same order,
+        // each batch's before the next's, only sooner than after the last; its own parallel work (`Tally::add`) has
+        // the whole pool, never a batch's queue ahead of it.
         let mut ended: Vec<(usize, Vec<(Trajectory, Outcome)>)> = Vec::new();
         for k in 0..batches {
             // The batch's jobs (level, place in its chunk), the longest predicted first.
@@ -143,6 +144,9 @@ impl<'a> Runner<'a> {
                 parts.iter().map(|p| p.get(k).map_or(Vec::new(), |(t, _)| (0..t.len()).map(|_| std::sync::OnceLock::new()).collect())).collect();
             let next = AtomicUsize::new(0);
             let before = std::mem::take(&mut ended);
+            for (l, runs) in before {
+                fold(l, runs);
+            }
             rayon::in_place_scope(|s| {
                 for _ in 0..threads.min(jobs.len()) {
                     s.spawn(|_| loop {
@@ -153,9 +157,6 @@ impl<'a> Runner<'a> {
                     });
                 }
                 // This thread then joins the batch's queue (the scope's end).
-                for (l, runs) in before {
-                    fold(l, runs);
-                }
             });
             for (l, level) in slots.into_iter().enumerate() {
                 let Some((trajectories, drawn)) = parts[l].get_mut(k).map(std::mem::take) else { continue };
