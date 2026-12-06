@@ -78,10 +78,16 @@ const SMALL_TURN: f64 = 0.05;
 /// takes 12.1 cycles a unit of m·(40 + pairs on the nodes·slots), a piece's weights about one cycle per m², and a Filon
 /// pair FILON_M2 cycles per m² a piece (measured as 1.15 + 1.18 per m² a pair and its conjugate, m = 675, cap 100 turns
 /// forced, when every frequency made its own moments and weights; now a pair's envelope coefficients and their move to
-/// the piece, `envelope_coefficients`, `to_piece`, at most that). Constants of the machine's arithmetic, not of a scene:
-/// they only rank the caps the bounds leave open, never open one.
+/// the piece, `envelope_coefficients`, `to_piece`, at most that), plus FILON_PAIR cycles a pair whatever m: the part
+/// of a pair's Filon sum that does not grow as m² -- its envelope on the nodes, its frequency's Bessel factors or
+/// moments, its entry's phases --, which at m = 675 hid under the m² term and at the few points of a small step is all
+/// of it (PGC3D, m ≈ 5: 0.43 µs a pair in the Filon block, about 1570 cycles, against 2·FILON_M2·m² ≈ 67;
+/// IMPL_kernel_tolerance §10.9). Without it the caps that put entries off the nodes looked 20 times cheaper than they
+/// are. Constants of the machine's arithmetic, not of a scene: they only rank the caps the bounds leave open, never
+/// open one.
 const WALK_CYCLES: f64 = 12.1;
 const FILON_M2: f64 = 1.2;
+const FILON_PAIR: f64 = 1500.0;
 
 /// The f64 lanes of one 256-bit register: rows four at a time, the pair arrays rounded up to whole registers, and every
 /// state or pair vector with this many places after it (`Lay`, `Work`). A width, not a capacity: any block size, any
@@ -1970,7 +1976,7 @@ impl Kernel {
             let mf = m as f64;
             // the Filon pairs at most those with an entry off the nodes, and no more than the entries left in the kick
             let npf = (pk as f64).min(nf);
-            let cost = WALK_CYCLES * mf * (40.0 + (nk - ki) as f64) + mf * mf + npf * 2.0 * FILON_M2 * mf * mf + nf * 2.0 * mf;
+            let cost = WALK_CYCLES * mf * (40.0 + (nk - ki) as f64) + mf * mf + npf * (2.0 * FILON_M2 * mf * mf + FILON_PAIR) + nf * 2.0 * mf;
             if cost < best_cost {
                 (best_cost, cap, m_best, ck_best, turns_best) = (cost, c, m, ck, turns);
             }
