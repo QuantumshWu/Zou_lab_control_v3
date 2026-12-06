@@ -504,9 +504,9 @@ impl Step {
                     let xk: Vec<C64> = x_a.iter().enumerate().map(|(p, c)| *c * C64::cis(kern.centre[p] * s_a)).collect();
                     kern.restart(&whole_in, s_a, &xk);
                     q = parts::mark(Part::Remainder, q);
-                    // per stored node (the rule's points, the middle and the end) a gap's advance with its Ω₂ -- seven
-                    // block mat-vecs -- and the node's state and ρ̂: nine n² complex multiply-adds
-                    work += ((kern.points + 2) * 9 * n * n) as f64 * COMPLEX;
+                    // per stored node a gap's advance with its Ω₂ -- seven block mat-vecs -- and the node's state and ρ̂:
+                    // nine n² complex multiply-adds; or the walk laid again on [s_a, τ] (`Kernel::restart`)
+                    work += (kern.restart_units * n * n) as f64 * COMPLEX;
                 }
                 let target = log_threshold - law_a;
                 let jump = kern.jump_time(&whole_in, target, JUMP_TIME * tau);

@@ -1352,6 +1352,16 @@ pub(crate) struct Kernel {
     pub cap: f64,
     ck: f64,
     decay: f64,
+    /// The turns the allocation chose its points for over τ (`allocate`): the Gauss rule's, the kick entries'
+    /// interpolation, the Filon envelopes' (zero where not asked); a piece's rule takes them times its length over τ
+    /// (`piece_rule`).
+    turns: [f64; 3],
+    /// The new state's y at s_a, while the walk is laid on [s_a, τ] (`relay`).
+    y_at: Vec<C64>,
+    /// The counted work of the last `restart` in units of n² complex multiply-adds, as `step.rs` counts the walk's: the
+    /// carry's 9 per stored node (the rule's points, the middle and the end), or the walk laid again on [s_a, τ], k + 4
+    /// per point of its rule (k the slots).
+    pub restart_units: usize,
     /// The rule's own bound at the points it took (`rule_bound`): the largest Legendre tail of the turns the points
     /// were chosen for, at the degree those points reach -- what the floor b stood for, read at its value.
     pub rule: f64,
@@ -2008,7 +2018,7 @@ impl Kernel {
         self.cap = cap;
         self.points = m_best;
         self.rule = rule_bound(m_best, turns_best[0], &turns_best[1..]);
-        (self.ck, self.decay) = (ck_best, decay);
+        (self.ck, self.decay, self.turns) = (ck_best, decay, turns_best);
         // every pair's ρ̂ on the nodes; the pairs with a kick entry off them, their envelopes stored (`koff`)
         self.kept.clear();
         self.kept.extend_from_slice(&self.pairs);
@@ -2263,8 +2273,8 @@ impl Kernel {
         self.node_small.clear();
         self.g_hk.clear();
         size(&mut self.g_nrm, m);
-        // node 0: M and A at s = 0 (E = 1, H = 1)
-        if self.has_coupling {
+        // node 0: M and A at s = 0 (E = 1, H = 1), or at s0 from the phases there (a walk laid on [s_a, τ], `relay`)
+        if self.has_coupling && s0 == 0.0 {
             wk.rot_r.fill(1.0);
             wk.hr.fill(1.0);
             let (m0, a0) = (self.node_m[..w2].split_at_mut(npp), self.gap_a[..w2].split_at_mut(npp));
@@ -2272,6 +2282,21 @@ impl Kernel {
             for sm in &self.small {
                 self.gap_a[sm.pi] += sm.g.re;
                 self.gap_a[npp + sm.pi] += sm.g.im;
+            }
+        }
+        if s0 != 0.0 {
+            phases_at(l, &self.lam, inp, s0, wk);
+        }
+        if self.has_coupling && s0 != 0.0 {
+            outer::<false>(l, &wk.ir, &wk.ii, &wk.er, &wk.ei, &mut wk.rot_r, &mut wk.rot_i);
+            let (m0, a0) = (self.node_m[..w2].split_at_mut(npp), self.gap_a[..w2].split_at_mut(npp));
+            pma(npp, &wk.hr, &wk.hi, (&self.gp_re, &self.gp_im), Some((&self.ga_re, &self.ga_im)), (&wk.rot_r, &wk.rot_i), m0, a0, None);
+            for (si, sm) in self.small.iter().enumerate() {
+                let now = C64::new(wk.ir[sm.la], wk.ii[sm.la]) * C64::new(wk.er[sm.lb], wk.ei[sm.lb]) * C64::new(wk.hr[sm.ki], wk.hi[sm.ki]);
+                self.small_prev[si] = now;
+                let a = sm.g * now;
+                self.gap_a[sm.pi] += a.re;
+                self.gap_a[npp + sm.pi] += a.im;
             }
         }
         self.node_s.push(s0);
@@ -2283,8 +2308,7 @@ impl Kernel {
             self.node_e[..ns].fill(1.0);
             self.node_e[ns..2 * ns].fill(0.0);
         } else {
-            // a store laid on a piece (`on_piece`, no coupling: nothing above reads the phases at s0)
-            phases_at(l, &self.lam, inp, s0, wk);
+            // a store laid on a piece (`on_piece`, or the walk again after a jump, `relay`): the phases at s0 (above)
             self.node_e[..ns].copy_from_slice(&wk.er[..ns]);
             self.node_e[ns..2 * ns].copy_from_slice(&wk.ei[..ns]);
         }
@@ -2507,16 +2531,71 @@ impl Kernel {
             self.restart_constant(inp, sa, x);
             return;
         }
+        // Of the two ways, the one with less counted work (`restart_units`): the carry over the store, 9 per stored
+        // node (and, after the allocation was widened, the walk of [0, τ] it carries over first, k + 4 per point), or
+        // the walk laid again on [s_a, τ] on its own rule, k + 4 per point of it (`relay`).
+        let per = inp.gk.len() + 4;
         let mut floor = f64::NEG_INFINITY;
+        let mut stored = true;
         loop {
-            self.carry(inp, sa, x);
+            let (m, rule) = self.piece_rule(inp.tau - sa, inp.tau);
+            let carry = 9 * (self.points + 2) + if stored { 0 } else { self.points * per };
+            let relay = m * per;
+            if relay < carry {
+                self.relay(inp, sa, x, m, rule);
+                self.restart_units = relay;
+            } else {
+                if !stored {
+                    self.from_start(inp);
+                    self.walk_nodes(inp, 0.0, inp.tau);
+                }
+                self.carry(inp, sa, x);
+                self.restart_units = carry;
+            }
             if self.settle(inp, inp.tau - sa, &mut floor) {
                 break;
             }
             self.allocate(inp, floor);
-            self.from_start(inp);
-            self.walk_nodes(inp, 0.0, inp.tau);
+            stored = false;
         }
+    }
+
+    /// The rule of the allocation as it stands laid on a piece of length `len` of the step τ: its turns times len/τ,
+    /// the points the same table gives them (`allocate`), and its bound.
+    fn piece_rule(&self, len: f64, tau: f64) -> (usize, f64) {
+        let table = self.table.as_ref().unwrap();
+        let t = self.turns.map(|v| v * len / tau);
+        let mut m = table.gauss_points(t[0]).max(table.interp_points(t[1]));
+        if self.turns[2] > 0.0 {
+            m = m.max(table.interp_points(t[2]));
+        }
+        (m, rule_bound(m, t[0], &t[1..]))
+    }
+
+    /// The walk laid again on [s_a, τ] from the new state (after a jump; `x` in the kernel's frame at s_a): y(s_a) =
+    /// E(s_a)⁻¹∘W x, ‖x(s_a)‖², the allocation as it stands on the piece's own rule (`piece_rule`), the walk over its
+    /// nodes (`walk_nodes`), its rests the piece's (`rem_err`). The store is then the piece's: the readings, the jump
+    /// time and a later jump's restart take it as they take the step's.
+    fn relay(&mut self, inp: &StepIn, sa: f64, x: &[C64], m: usize, rule: f64) {
+        let n = inp.n;
+        let (ns, npp, kc) = (self.lay.ns, self.lay.npp, inp.gk.len());
+        self.wk.fit(ns, npp, kc);
+        phases_at(&self.lay, &self.lam, inp, sa, &mut self.wk);
+        self.y_at.clear();
+        self.y_at.resize(n, C64::ZERO);
+        let (l, wk) = (&self.lay, &mut self.wk);
+        for (j, &a) in l.perm.iter().enumerate() {
+            let b = &inp.blocks[self.block_of[a]];
+            let acc = b.iter().fold(C64::ZERO, |s, &p| s.mul_add(self.w[a * n + p], x[p]));
+            self.y_at[a] = acc * C64::new(wk.ir[j], wk.ii[j]);
+            (wk.yr[j], wk.yi[j]) = (self.y_at[a].re, self.y_at[a].im);
+        }
+        self.norm0 = state_at(l, &self.v_r, &self.v_i, wk);
+        (self.points, self.rule) = (m, rule);
+        std::mem::swap(&mut self.y, &mut self.y_at);
+        self.walk_nodes(inp, sa, inp.tau);
+        std::mem::swap(&mut self.y, &mut self.y_at);
+        self.rem_err = self.walk_err;
     }
 
     /// `restart` with y constant: y = E(s_a)⁻¹∘W x, ‖x(s_a)‖² = ‖V·E(s_a)∘y‖², s_from = s_a, the store from s_a on.

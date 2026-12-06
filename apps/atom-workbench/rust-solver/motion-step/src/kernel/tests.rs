@@ -509,6 +509,71 @@ fn an_empty_block_left_off_the_walk_changes_nothing() {
     assert!(booked_on(&mut kw, &whole, g.tau, false) == booked_on(&mut kp, &whole, g.tau, false));
 }
 
+/// The walk again after a jump, both ways (`restart`): the carry of the new state over the step's store, and the walk
+/// laid again on [s_a, τ] on the allocation's rule taken to the piece (`relay`, `piece_rule`). Early, middle and late
+/// jumps on the ten-state step of `any_blocks_and_slots_and_two_jumps_take_the_one_walk`: each way's kick on [s_a, τ]
+/// against RK4 within its own account times the kick's unit on the piece, the two within the sum of their accounts;
+/// the state and the law at τ within b. The choice `restart` makes is printed beside the two counted works.
+#[test]
+fn the_walk_after_a_jump_carried_or_laid_again_holds_its_account() {
+    let n = 10;
+    let blocks = vec![vec![0, 3, 5, 7, 9], vec![1, 2], vec![4, 6, 8]];
+    let mut rnd = Lcg(7);
+    let g0 = blocked(n, &blocks, &mut rnd, 1.5, true, 0.2);
+    let gk: Vec<(Vec<C64>, f64, C64)> = (0..10).map(|k| (blocked(n, &blocks, &mut rnd, 0.12, false, 0.0), 0.4 + 0.7 * k as f64, C64::cis(0.37 * k as f64))).collect();
+    let grads: Vec<[Vec<C64>; 3]> = (0..11).map(|_| std::array::from_fn(|_| blocked(n, &blocks, &mut rnd, 0.3, false, 0.0))).collect();
+    let g = Gen { n, blocks, g0, gk, grads, tau: 1.0 };
+    let x0: Vec<C64> = (0..n).map(|_| rnd.c(1.0)).collect();
+    let tol = motion_core::units::KERNEL_TOLERANCE;
+    let inp = g.input(&x0, tol);
+    let mut kern = Kernel::default();
+    for sa in [0.12, 0.5, 0.88] {
+        let x1: Vec<C64> = (0..n).map(|_| rnd.c(1.0)).collect();
+        let len = g.tau - sa;
+        let (truth, x_end, law, _) = g.rk4(&x1, sa, g.tau, 20_000);
+        let mut out = Vec::new();
+        for relay in [false, true] {
+            kern.run(&inp);
+            assert!(take_kernel_failure().is_none());
+            let m_step = kern.points;
+            let xk: Vec<C64> = x1.iter().enumerate().map(|(p, v)| *v * C64::cis(kern.centre[p] * sa)).collect();
+            let mut floor = f64::NEG_INFINITY;
+            loop {
+                if relay {
+                    let (m, rule) = kern.piece_rule(len, g.tau);
+                    kern.relay(&inp, sa, &xk, m, rule);
+                } else {
+                    kern.carry(&inp, sa, &xk);
+                }
+                if kern.settle(&inp, len, &mut floor) {
+                    break;
+                }
+                kern.allocate(&inp, floor);
+                if !relay {
+                    kern.from_start(&inp);
+                    kern.walk_nodes(&inp, 0.0, g.tau);
+                }
+            }
+            kern.sums_on(&inp, sa, g.tau);
+            let err = distance(kern.kick, truth);
+            let booked = booked_on(&mut kern, &inp, g.tau, false);
+            let mut x = Vec::new();
+            let ln = kern.x_at(&inp, g.tau, &mut x);
+            let (dx, dl) = (rel(&to_step(&kern, &x, g.tau), &x_end), (ln - law).abs());
+            eprintln!("s_a {sa} {}: points {} (step {m_step}), kick error {err:.2e}, booked {:.2e}, state {dx:.2e}, law {dl:.2e}", if relay { "laid again" } else { "carried" }, kern.points, booked * kern.force * len);
+            assert!(err <= booked * kern.force * len, "s_a {sa} relay {relay}: kick {err:e}");
+            assert!(dx < tol && dl < tol, "s_a {sa} relay {relay}: state {dx:e}, law {dl:e}");
+            out.push((kern.kick, booked * kern.force * len));
+        }
+        let d = distance(out[0].0, out[1].0);
+        assert!(d <= out[0].1 + out[1].1, "s_a {sa}: the two ways differ by {d:e}");
+        kern.run(&inp);
+        let xk: Vec<C64> = x1.iter().enumerate().map(|(p, v)| *v * C64::cis(kern.centre[p] * sa)).collect();
+        kern.restart(&inp, sa, &xk);
+        eprintln!("s_a {sa}: the two ways differ by {d:.2e}; restart took {} units ({} points)", kern.restart_units, kern.points);
+    }
+}
+
 /// Fast-turning pairs on Filon weights over partial pieces: a level 250/τ above two slow ones, coupled to them by a
 /// slot weakly enough that the bounds of its turns fit the room b (`walk`, step 4); the walk frees those turns and puts
 /// the fast pairs on Filon weights. The whole step, the piece before a jump and, after `restart`
