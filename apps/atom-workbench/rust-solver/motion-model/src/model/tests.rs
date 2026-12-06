@@ -400,6 +400,37 @@ fn model_lift_leaves_the_node_unchanged() {
     assert!(points > 0, "the point fold's lifted nodes carry their lift's tail");
 }
 
+/// The lift beside the step's lean node (`Making::lift_beside`, a reading step's): the node's generator, decay, jump
+/// elements and deviation are the lean node's without it, bit for bit, and its lift and the lift's tail are the lift
+/// alone's (`Making::lift_only`) at the same point, bit for bit -- on the table road, at points of different terms, on
+/// a scene that splits and one that does not, and on the point fold.
+#[test]
+fn model_lift_beside_is_the_lift_alone() {
+    let mut tabled = 0;
+    for name in ["tweezer-beam", "PGC3D"] {
+        let (scene, atom, tweezer) = if name == "PGC3D" { pgc3d() } else { let (s, a, t, _) = setup(name); (s, a, t) };
+        let (mut model, _) = Model::build(scene, atom, tweezer, ground(), 100.0, &|_, _| 10.0).expect("the model");
+        model.buy(&walked(2.0, 0.0)).expect("the purchase");
+        tabled += model.tables().is_some() as usize;
+        let lean = Making { lean: true, ..Default::default() };
+        let beside = Making { lift_beside: true, ..lean };
+        let alone = Making { lift: true, lift_only: true, ..Default::default() };
+        for (r, kappa, t) in [([0.0; 3], [0.0; 3], 0.0), ([0.05, 0.01, -0.02], [1.0, -1.0, 0.5], 0.3), ([0.3, -0.2, 0.4], [6.0, 3.0, -4.0], 1.7)] {
+            for road in ["node", "point fold"] {
+                let make = |m: Making| if road == "node" { model.node(r, kappa, t, m).unwrap() } else { model.point_node_beside(r, kappa, t, m).unwrap() };
+                let (a, b, l) = (make(lean), make(beside), make(alone));
+                assert!(a.lift.is_empty() && !b.lift.is_empty(), "{name} {road}: the lift only beside");
+                assert_eq!(a.elements, b.elements, "{name} {road} at {r:?}, {kappa:?}: the generator");
+                assert_eq!(a.decay, b.decay, "{name} {road}: the decay");
+                assert_eq!((&a.jump, &a.jump_grad), (&b.jump, &b.jump_grad), "{name} {road}: the jump elements");
+                assert_eq!(a.deviation, b.deviation, "{name} {road}: the deviation");
+                assert_eq!((&b.lift, b.lift_tail), (&l.lift, l.lift_tail), "{name} {road} at {r:?}, {kappa:?}: the lift alone's");
+            }
+        }
+    }
+    assert!(tabled > 0, "a scene with tables");
+}
+
 /// most (spec 13 §3.2, PLAN l.265), read in the pass that writes the node: on the written node before D12 it equals
 /// its definition bit for bit -- per kind the root of the largest |z|² of the values and of the gradients over the generator
 /// cells the tables (their places and conjugate places) and the directs write, over every jump element, over the lift

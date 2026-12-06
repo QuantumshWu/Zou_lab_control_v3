@@ -1502,9 +1502,42 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
         _ => node.finish_decay(),
     };
     stage(9, &mut clock, work, &mut last);
+    // A reading step's lift beside the node (`Making::lift_beside`): the lift alone's, on this point's D2–D5.
+    if making.lift_beside {
+        motion_core::parts::node_begin(true);
+        work += lift_beside(fold, tables, piece, point, sc, rule, reach, &mut clock, &mut last, node);
+    }
     // The node's work is this sum (D12's decay, which also counts itself on the node, once).
     node.work = work;
     Ok(Made { tail, shifted, interpolation, terms: j, beyond, piece, most, kind_terms })
+}
+
+/// The lift beside a node (`Making::lift_beside`): what a node made with the lift alone (`Making::lift_only`) makes at
+/// the same point -- the lift's sums over the terms J < J*, its terms by its own tails, its lay, tail and interpolation
+/// bound --, the same operations in the same order, on the point's numbers the node made already: the norms (D2), the
+/// atoms and coordinates (D3; the lift's further terms continued here as the lift alone continues them), the tails'
+/// preparation (D4: the full node's holds the lift's groups, each the same sum in the same order) and the Chebyshev
+/// values (D5). The node's dynamics are not touched. Work: the lift's own.
+#[allow(clippy::too_many_arguments)]
+fn lift_beside(fold: &FoldPlan, tables: &Tables, piece: usize, point: &Point, sc: &mut TableScratch, rule: TermsRule, reach: usize, clock: &mut std::time::Instant, last: &mut f64, node: &mut Node) -> Work {
+    let making = Making { lift: true, lift_only: true, ..Making::default() };
+    let mut work = sum_levels(fold, tables, piece, sc, making, 0, reach);
+    stage(4, clock, work, last);
+    let padded: Vec<usize> = tables.segments.iter().map(|s| s.padded).collect();
+    let mut reached = reach;
+    let most0 = lift_level_most(fold, (&sc.sums, 0), &padded);
+    let j_rule = match rule {
+        TermsRule::Exactly(j) => j.clamp(1, tables.held),
+        TermsRule::Share(_) => reach,
+    };
+    let (w, j_lift) = lift_into(fold, tables, piece, point, sc, making, rule, j_rule, most0, &mut reached, &padded, node);
+    work += w;
+    let mut most = [[0.0f64; 2]; KINDS];
+    most[kind_of(TableTarget::Lift)] = lift_most(node);
+    let (_, lift_interpolation) = interpolation(fold, tables, piece, point, sc, 0, Some(j_lift), &most);
+    node.lift_tail += lift_interpolation;
+    stage(8, clock, work, last);
+    work
 }
 
 #[cfg(test)]
