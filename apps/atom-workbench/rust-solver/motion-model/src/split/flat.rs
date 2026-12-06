@@ -6,7 +6,7 @@
 //! Why a product's target never is a cell it reads: P_k holds between-parts cells only, and every exact block has two
 //! parts (the ground F = 1 and F = 2), so S_k V_k′ and V_k′ S_k land within a part, where no V is read.
 
-use super::{choose_terms, part_of, Split, SplitLayout};
+use super::{choose_terms, part_of, Dressing, Split, SplitLayout};
 use crate::fold::{FoldPlan, JumpElement};
 use crate::node::flat::{Node, NodeLayout};
 use motion_core::{Work, C64, COMPLEX, DIVISION, MOVED};
@@ -145,7 +145,7 @@ pub fn lay_split(split: &mut Split, plan: &mut FoldPlan, folded: &[usize], gone:
         }
         list.push(e.clone());
     }
-    lay.dressing_terms = dressing.iter().map(|(key, src, si)| (new_index[key], map[*src], *si)).collect();
+    lay.dressing = Dressing::new(dressing.iter().map(|(key, src, si)| (new_index[key], map[*src], *si)).collect());
     plan.relay_jumps(list, &map);
     plan.register_decay_slots(gone);
     cells.sort_unstable();
@@ -155,14 +155,10 @@ pub fn lay_split(split: &mut Split, plan: &mut FoldPlan, folded: &[usize], gone:
 }
 
 thread_local! {
-    /// The step's node (`crate::lean`): per split layout (its identity) the dressing's distinct sources and its terms on
-    /// them.
-    static COMPACT: RefCell<(usize, Vec<u32>, Vec<(u32, u32, u32)>)> = const { RefCell::new((0, Vec::new(), Vec::new())) };
-}
-thread_local! {
-    /// The split's per-node scratch: S and ∇S per entry, the jumps and their gradients before the dressing.
+    /// The split's per-node scratch: S and ∇S per entry, S and ∇S spread for the dressing's products (`spread_s`), the
+    /// dressing's sources that are also its targets before the dressing (their L and ∇L, `Dressing::copied`).
     #[allow(clippy::type_complexity)]
-    static SCRATCH: RefCell<(Vec<C64>, Vec<[C64; 3]>, Vec<C64>, Vec<[C64; 3]>)> = const { RefCell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new())) };
+    static SCRATCH: RefCell<(Vec<C64>, Vec<[C64; 3]>, Vec<[f64; 20]>, Vec<[C64; 4]>)> = const { RefCell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new())) };
 }
 thread_local! {
     /// The split's diagonal per node: d_a and its three gradients ∂_id_a (4n numbers, [d | ∂_xd | ∂_yd | ∂_zd]), sized by
@@ -183,8 +179,6 @@ pub fn split_into_flat(split: &Split, layout: &NodeLayout, node: &mut Node) -> W
     let n2 = n * n;
     let sn2 = layout.beats.len() * n2;
     let mut count = 0usize;
-    // the step's node (`crate::lean`) copies only the dressing's distinct sources
-    let compact = crate::lean::step_node();
     SCRATCH.with(|scratch| DIAGONAL.with(|diagonal| {
         let mut diagonal = diagonal.borrow_mut();
         diagonal.clear();
@@ -192,7 +186,7 @@ pub fn split_into_flat(split: &Split, layout: &NodeLayout, node: &mut Node) -> W
         let (d, dd) = diagonal.split_at(n);
         let dd: [&[f64]; 3] = std::array::from_fn(|i| &dd[i * n..(i + 1) * n]);
         let mut scratch = scratch.borrow_mut();
-        let (s, ds, jumps, jump_grads) = &mut *scratch;
+        let (s, ds, spread, copies) = &mut *scratch;
         s.clear();
         ds.clear();
         for (k, cells) in &lay.folded {
@@ -223,81 +217,87 @@ pub fn split_into_flat(split: &Split, layout: &NodeLayout, node: &mut Node) -> W
                 node.elements[i * sn2 + c as usize] = C64::ZERO;
             }
         }
-        if compact {
-            // only the dressing's distinct sources copied (once per layout: the sources and the terms renumbered)
-            COMPACT.with(|c| {
-                let mut c = c.borrow_mut();
-                let key = lay.uid.get() as usize;
-                if c.0 != key {
-                    let mut srcs: Vec<u32> = lay.dressing_terms.iter().map(|t| t.1).collect();
-                    srcs.sort_unstable();
-                    srcs.dedup();
-                    let terms = lay.dressing_terms.iter().map(|&(t, src, si)| (t, srcs.binary_search(&src).unwrap() as u32, si)).collect();
-                    *c = (key, srcs, terms);
-                }
-                let (_, srcs, terms) = &*c;
-                jumps.clear();
-                jumps.extend(srcs.iter().map(|&i| node.jump[i as usize]));
-                jump_grads.clear();
-                jump_grads.extend(srcs.iter().map(|&i| node.jump_grad[i as usize]));
-                dress(terms, (jumps, jump_grads), (s, ds), (&mut node.jump, &mut node.jump_grad));
-            });
-        } else {
-            jumps.clear();
-            jumps.extend_from_slice(&node.jump);
-            jump_grads.clear();
-            jump_grads.extend_from_slice(&node.jump_grad);
-            dress(&lay.dressing_terms, (jumps, jump_grads), (s, ds), (&mut node.jump, &mut node.jump_grad));
-        }
-        count += lay.dressing_terms.len() * 7;
+        spread_s((s, ds), spread);
+        dress(&lay.dressing, spread, copies, (&mut node.jump, &mut node.jump_grad));
+        count += lay.dressing.len() * 7;
     }));
     let w = Work(COMPLEX * count as f64 + DIVISION * lay.folded.iter().map(|f| f.1.len()).sum::<usize>() as f64 + MOVED * (4 * lay.between.len() + 2 * node.jump.len()) as f64);
     node.work += w;
     w + node.finish_decay()
 }
 
-/// The dressing L′ = L(1 − S), ∇L′ = ∇L(1 − S) − L∇S on the node's jumps (`jump`, `jump_grad`), term by term in the given order: per term
-/// (target, source, S entry) jump[t] −= L·S and jump_grad[t][i] −= ∇_iL·S + L·∇_iS, the sources' L and ∇L read from
-/// `src` (the jumps before the dressing). The four complex numbers of a term two to a vector: a product
-/// (a.re·b.re − a.im·b.im, a.im·b.re + a.re·b.im) by multiplications and one `addsub`, no fused multiply-add -- the
-/// same roundings as `C64`'s product (a sum's two numbers commute exactly); each target's sums and differences in the
-/// same order as the scalar loop: same bits.
+/// Per S entry its numbers as the dressing's products take them as their second factor (`dress`), the real and
+/// imaginary parts each spread over the lanes they multiply: S's (four lanes each), (∇₀S, ∇₁S)'s, ∇₂S's (two lanes
+/// each).
+fn spread_s((s, ds): (&[C64], &[[C64; 3]]), out: &mut Vec<[f64; 20]>) {
+    out.clear();
+    out.extend(s.iter().zip(ds).map(|(&v, d)| {
+        let mut x = [0.0; 20];
+        let spread = [[v.re; 4], [v.im; 4], [d[0].re, d[0].re, d[1].re, d[1].re], [d[0].im, d[0].im, d[1].im, d[1].im], [d[2].re, d[2].re, d[2].im, d[2].im]];
+        for (k, w) in spread.into_iter().enumerate() {
+            x[4 * k..4 * k + 4].copy_from_slice(&w);
+        }
+        x
+    }));
+}
+
+/// The dressing L′ = L(1 − S), ∇L′ = ∇L(1 − S) − L∇S on the node's jumps (`jump`, `jump_grad`), term by term in the
+/// layout's order: per term (target, source, S entry) jump[t] −= L·S and jump_grad[t][i] −= ∇_iL·S + L·∇_iS, every
+/// source's L and ∇L as before the dressing -- read in place where no term writes it, from a copy (`copies`) where one
+/// does (`Dressing::copied`). Per run of terms on one source its numbers loaded and arranged once; S from `spread`
+/// (`spread_s`). The four complex numbers of a term two to a vector: a product (a.re·b.re − a.im·b.im, a.im·b.re +
+/// a.re·b.im) by two multiplications and one `addsub`, no fused multiply-add -- the same roundings as `C64`'s product (a
+/// sum's two numbers commute exactly), L·∇₂S alone on half a vector; each target's sums and differences in the same
+/// order as the scalar loop: same bits. Precondition: `spread` S's entries spread; `jump`, `jump_grad` of the layout
+/// the dressing was laid on (its indices checked once at `Dressing::new`, the lengths here).
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
-fn dress(terms: &[(u32, u32, u32)], (jumps, jump_grads): (&[C64], &[[C64; 3]]), (s, ds): (&[C64], &[[C64; 3]]), (jump, jump_grad): (&mut [C64], &mut [[C64; 3]])) {
+fn dress(d: &Dressing, spread: &[[f64; 20]], copies: &mut Vec<[C64; 4]>, (jump, jump_grad): (&mut [C64], &mut [[C64; 3]])) {
     use std::arch::x86_64::*;
-    let nj = jump.len();
-    assert!(jump_grad.len() == nj && jump_grads.len() == jumps.len() && ds.len() == s.len());
-    assert!(terms.iter().all(|&(t, src, si)| (t as usize) < nj && (src as usize) < jumps.len() && (si as usize) < s.len()));
-    // a·b on two complex numbers a vector (re, im, re, im), b's parts spread over both lanes of each
+    assert!(jump_grad.len() == jump.len() && d.jumps <= jump.len() && d.entries <= spread.len());
+    copies.clear();
+    copies.extend(d.copied.iter().map(|&i| {
+        let (l, g) = (jump[i as usize], jump_grad[i as usize]);
+        [l, g[0], g[1], g[2]]
+    }));
     #[inline(always)]
-    unsafe fn product(a: __m256d, b: __m256d) -> __m256d {
-        let (br, bi) = (_mm256_movedup_pd(b), _mm256_permute_pd(b, 0b1111));
-        _mm256_addsub_pd(_mm256_mul_pd(a, br), _mm256_mul_pd(_mm256_permute_pd(a, 0b0101), bi))
+    unsafe fn product(a: __m256d, ax: __m256d, br: *const f64, bi: *const f64) -> __m256d {
+        _mm256_addsub_pd(_mm256_mul_pd(a, _mm256_loadu_pd(br)), _mm256_mul_pd(ax, _mm256_loadu_pd(bi)))
     }
     let (jv, jg) = (jump.as_mut_ptr() as *mut f64, jump_grad.as_mut_ptr() as *mut f64);
-    let (lp, gp, sp, dp) = (jumps.as_ptr() as *const f64, jump_grads.as_ptr() as *const f64, s.as_ptr() as *const f64, ds.as_ptr() as *const f64);
-    // SAFETY: every index within its slice (asserted above); C64 is two f64, re first (`repr(C)`), [C64; 3] six; AVX2
-    // in the build.
+    let (cp, sp) = (copies.as_ptr() as *const f64, spread.as_ptr() as *const f64);
+    let mut start = 0usize;
+    // SAFETY: every index within its slice (checked at `Dressing::new` against `d.jumps`, `d.entries`, `copied`'s
+    // length; the lengths asserted above); a source read in place is no term's target, so no write here aliases it;
+    // C64 is two f64, re first (`repr(C)`), [C64; 3] six; AVX2 in the build.
     unsafe {
-        for &(t, src, si) in terms {
-            let (t, src, si) = (t as usize, src as usize, si as usize);
-            let both = |x: *const f64| {
-                let h = _mm_loadu_pd(x);
-                _mm256_set_m128d(h, h)
+        for &(src, copy, end) in &d.runs {
+            let (l, g) = if copy == u32::MAX {
+                (jv.add(2 * src as usize) as *const f64, jg.add(6 * src as usize) as *const f64)
+            } else {
+                let c = cp.add(8 * copy as usize);
+                (c, c.add(2))
             };
-            let (l, sv) = (both(lp.add(2 * src)), both(sp.add(2 * si)));
-            let (g, d) = (gp.add(6 * src), dp.add(6 * si));
-            // ∇_0, ∇_1: ∇L·S + L·∇S
-            let g01 = _mm256_add_pd(product(_mm256_loadu_pd(g), sv), product(l, _mm256_loadu_pd(d)));
-            // ∇_2 and the value: (∇_2L·S, L·S), then ∇_2's + L·∇_2S
-            let p = product(_mm256_set_m128d(_mm256_castpd256_pd128(l), _mm_loadu_pd(g.add(4))), sv);
-            let q = product(l, _mm256_castpd128_pd256(_mm_loadu_pd(d.add(4))));
-            let g2 = _mm_add_pd(_mm256_castpd256_pd128(p), _mm256_castpd256_pd128(q));
-            let tg = jg.add(6 * t);
-            _mm256_storeu_pd(tg, _mm256_sub_pd(_mm256_loadu_pd(tg), g01));
-            _mm_storeu_pd(tg.add(4), _mm_sub_pd(_mm_loadu_pd(tg.add(4)), g2));
-            let tv = jv.add(2 * t);
-            _mm_storeu_pd(tv, _mm_sub_pd(_mm_loadu_pd(tv), _mm256_extractf128_pd(p, 1)));
+            let ll = _mm256_broadcast_pd(&*(l as *const __m128d));
+            let llx = _mm256_permute_pd(ll, 0b0101);
+            let g01 = _mm256_loadu_pd(g);
+            let g01x = _mm256_permute_pd(g01, 0b0101);
+            let lg2 = _mm256_set_m128d(_mm_loadu_pd(l), _mm_loadu_pd(g.add(4)));
+            let lg2x = _mm256_permute_pd(lg2, 0b0101);
+            for &(t, si) in &d.terms_of_runs[start..end as usize] {
+                let b = sp.add(20 * si as usize);
+                // ∇_0, ∇_1: ∇L·S + L·∇S
+                let d01 = _mm256_add_pd(product(g01, g01x, b, b.add(4)), product(ll, llx, b.add(8), b.add(12)));
+                // ∇_2 and the value: (∇_2L·S, L·S), then ∇_2's + L·∇_2S
+                let p = product(lg2, lg2x, b, b.add(4));
+                let q = _mm_addsub_pd(_mm_mul_pd(_mm256_castpd256_pd128(ll), _mm_loadu_pd(b.add(16))), _mm_mul_pd(_mm256_castpd256_pd128(llx), _mm_loadu_pd(b.add(18))));
+                let d2 = _mm_add_pd(_mm256_castpd256_pd128(p), q);
+                let tg = jg.add(6 * t as usize);
+                _mm256_storeu_pd(tg, _mm256_sub_pd(_mm256_loadu_pd(tg), d01));
+                _mm_storeu_pd(tg.add(4), _mm_sub_pd(_mm_loadu_pd(tg.add(4)), d2));
+                let tv = jv.add(2 * t as usize);
+                _mm_storeu_pd(tv, _mm_sub_pd(_mm_loadu_pd(tv), _mm256_extractf128_pd(p, 1)));
+            }
+            start = end as usize;
         }
     }
 }
@@ -306,28 +306,33 @@ fn dress(terms: &[(u32, u32, u32)], (jumps, jump_grads): (&[C64], &[[C64; 3]]), 
 mod tests {
     use super::*;
 
-    /// `dress` gives the scalar loop's numbers to the bit: targets hit by several terms, in and out of order.
+    /// `dress` gives the scalar loop's numbers to the bit, every source as before the dressing: targets hit by several
+    /// terms, in and out of order; sources that are targets too and sources that are not; runs on one source.
     #[test]
     fn split_dress_is_the_scalar_loop() {
         let z = |k: usize| C64::new(((k * 7919) % 101) as f64 / 50.0 - 1.0, ((k * 104729) % 97) as f64 / 48.0 - 1.0);
         let three = |k: usize| [z(k), z(k + 1), z(k + 2)];
-        let (nj, ns) = (11usize, 7usize);
-        let jumps: Vec<C64> = (0..nj).map(|i| z(3 * i)).collect();
-        let jump_grads: Vec<[C64; 3]> = (0..nj).map(|i| three(200 + 5 * i)).collect();
+        let (nj, ns) = (16usize, 7usize);
+        let start: Vec<C64> = (0..nj).map(|i| z(3 * i)).collect();
+        let start_grad: Vec<[C64; 3]> = (0..nj).map(|i| three(200 + 5 * i)).collect();
         let s: Vec<C64> = (0..ns).map(|i| z(500 + 7 * i)).collect();
         let ds: Vec<[C64; 3]> = (0..ns).map(|i| three(700 + 3 * i)).collect();
-        let terms: Vec<(u32, u32, u32)> = (0..40u32).map(|k| ((k * 5) % nj as u32, (k * 3 + 1) % nj as u32, (k * 2) % ns as u32)).collect();
-        let (mut jump, mut jump_grad) = (jumps.iter().map(|x| x.scale(0.5)).collect::<Vec<_>>(), jump_grads.iter().map(|g| g.map(|x| x.scale(0.25))).collect::<Vec<_>>());
-        let (mut want, mut want_grad) = (jump.clone(), jump_grad.clone());
+        let terms: Vec<(u32, u32, u32)> = (0..40u32).map(|k| ((k * 5) % 11, ((k / 3) * 7 + 1) % nj as u32, (k * 2) % ns as u32)).collect();
+        let (mut want, mut want_grad) = (start.clone(), start_grad.clone());
         for &(t, src, si) in &terms {
             let (t, src, si) = (t as usize, src as usize, si as usize);
-            let (l, sv) = (jumps[src], s[si]);
+            let (l, sv) = (start[src], s[si]);
             want[t] -= l * sv;
             for i in 0..3 {
-                want_grad[t][i] -= jump_grads[src][i] * sv + l * ds[si][i];
+                want_grad[t][i] -= start_grad[src][i] * sv + l * ds[si][i];
             }
         }
-        dress(&terms, (&jumps, &jump_grads), (&s, &ds), (&mut jump, &mut jump_grad));
+        let d = Dressing::new(terms);
+        assert!(!d.copied.is_empty() && d.copied.len() < d.runs.len());
+        let mut spread = Vec::new();
+        spread_s((&s, &ds), &mut spread);
+        let (mut jump, mut jump_grad) = (start.clone(), start_grad.clone());
+        dress(&d, &spread, &mut Vec::new(), (&mut jump, &mut jump_grad));
         let bits = |x: &C64| (x.re.to_bits(), x.im.to_bits());
         assert!(jump.iter().zip(&want).all(|(a, b)| bits(a) == bits(b)));
         assert!(jump_grad.iter().zip(&want_grad).all(|(a, b)| a.iter().zip(b).all(|(a, b)| bits(a) == bits(b))));

@@ -483,6 +483,8 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
     let mut counted: Vec<(f64, f64, usize, usize, usize)> = Vec::new();
     // Before any level may stand, the level read with the least largest step error (the fallback, FINAL §2.6).
     let mut least_step: Option<(f64, Settled)> = None;
+    // The last level read, (τ, groups), with its looks: the stood level's own where it is that one.
+    let mut last: Option<((f64, usize), crate::product::Pendings)>;
     loop {
         outbox.stage(Stage::Pilot { rung, tau: ladder.rungs[rung] });
         let tau = ladder.rungs[rung];
@@ -686,6 +688,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
             let step_errors = step_errors_at(&read, &outputs, &scales);
             least_step = Some((largest, Settled { tau, rung, step_errors, tally: fine.clone(), groups, short: true }));
         }
+        last = Some(((tau, groups), pendings));
         match priced.way {
             Some(decide::Way::Double) => {
                 expect = Some((decide::Way::Double, read.looks.iter().cloned().zip(ahead.double.iter().copied()).collect()));
@@ -701,8 +704,8 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         }
     }
     let least = counted.iter().min_by(|a, b| a.0.total_cmp(&b.0)).copied();
-    let best = settled.into_iter().min_by(|a, b| a.0.total_cmp(&b.0)).map(|s| s.1);
-    let (chosen, largest) = match (best, least_step) {
+    let best = (0..settled.len()).min_by(|&a, &b| settled[a].0.total_cmp(&settled[b].0)).map(|i| settled.swap_remove(i).1);
+    let (chosen, largest) = match (best, least_step.take()) {
         (Some(s), _) => (s, None),
         (None, Some((largest, s))) => (s, Some(largest)),
         (None, None) => unreachable!("the pilot reads one level at least"),
@@ -714,10 +717,17 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         let more = &mut reading;
         let clock = std::time::Instant::now();
         work += more.on(model, chosen.tau, chosen.tally.paths().expect("each level keeps its paths"), &mut || outbox.beat());
-        let (outputs, w) = chosen.tally.outputs(schedule);
-        work += w;
         let stood = chosen.tally.runs.len();
-        let rebook = crate::product::Rebook::new(schedule, &Accounting { model, errors: None, settled: Some(&chosen) }, &chosen.tally, &outputs, setup.hbar_over_mass);
+        let accounting = Accounting { model, errors: None, settled: Some(&chosen) };
+        // The stood level's looks: the last level's made already where it is that one (its tally the same runs).
+        let rebook = match last.take() {
+            Some((at, pendings)) if at == (chosen.tau, chosen.groups) => pendings.rebook(&accounting, &chosen.tally),
+            _ => {
+                let (outputs, w) = chosen.tally.outputs(schedule);
+                work += w;
+                crate::product::Rebook::new(schedule, &accounting, &chosen.tally, &outputs, setup.hbar_over_mass)
+            }
+        };
         let price = |account: &ModelAccount| crate::product::stop_count(&rebook.with(account), stood, stood);
         work += more.more(model, &price, work_per_us(&chosen.tally.runs) * schedule.end, &mut || outbox.beat());
         let account = more.account();
@@ -728,6 +738,10 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         (Some((r, c, p, at, n)), _) => format!("stood at rung {at} on {n} pairs: R {r:.3e}, the product's count {c:.0} in expectation ({p} on the read)"),
         (None, largest) => format!("no level read may stand: rung {} on {} groups taken, its largest step error {:.3} of its target", chosen.rung, chosen.groups, largest.unwrap_or(f64::NAN)),
     });
+    // What the pilot read and does not hand on -- the levels' tallies and paths, the levels that did not stand, the
+    // reads, the reading -- let go on a thread of its own: its memory freed beside the product's first batch, not
+    // before it. Nothing reads it again.
+    std::thread::spawn(move || drop((levels, settled, read_at, reading, reusable)));
     Ok((chosen, errors.into_inner(), work))
 }
 

@@ -500,24 +500,25 @@ pub(crate) fn interim(
 }
 
 /// The product run to the stop (spec §4). Owner: "批次与停". Precondition: `settled` the pilot's, its run-level
-/// trajectories counted first. Guarantee: stopped with every chased look within its target, or at `MOST_TRAJECTORIES`; a checkpoint between
+/// trajectories counted first (its tally taken into the run's, left empty). Guarantee: stopped with every chased look within its target, or at `MOST_TRAJECTORIES`; a checkpoint between
 /// batches. Work: the trajectories', counted.
 pub(crate) fn product(
     runner: &Runner,
     model: &Model,
-    settled: &Settled,
+    settled: &mut Settled,
     errors: &ModelAccount,
     assembly: &Assembly,
     outbox: &mut Outbox,
 ) -> Result<(Run, Work), String> {
     let setup = runner.setup;
     let schedule = runner.schedule;
+    // The pilot's run level, each new batch added as it runs: its tally taken, not copied.
+    let mut tally = std::mem::take(&mut settled.tally);
+    let settled: &Settled = settled;
     outbox.stage(Stage::Product { rung: settled.rung, tau: settled.tau });
     let tau = settled.tau;
     let accounting = Accounting { model, errors: Some(errors), settled: Some(settled) };
     let mut work = Work::default();
-    // The pilot's run level, each new batch added as it runs.
-    let mut tally = settled.tally.clone();
     let mut next_group = settled.groups;
     let mut progress = Progress::default();
     let started = Instant::now();

@@ -423,12 +423,58 @@ pub struct SplitLayout {
     pub dressings: Vec<(u32, u32, u32)>,
     /// The products' terms, ½(S_k V_k′ − V_k′ S_k) element by element: (target value cell, S entry, V value cell, ±½).
     pub product_terms: Vec<(u32, u32, u32, f64)>,
-    /// The dressings' terms, L′ = L − L·S element by element: (target jump element, source jump element, S entry).
-    pub dressing_terms: Vec<(u32, u32, u32)>,
+    /// The dressings' terms, L′ = L − L·S element by element (`Dressing`).
+    pub dressing: Dressing,
     /// Every between-parts generator value cell on every slot, zeroed (values and gradients) after the products.
     pub between: Vec<u32>,
     /// Per state of P its part (numbered over every exact block's parts).
     pub parts: Vec<u32>,
+}
+
+/// The dressings' terms, L′ = L − L·S element by element: (target jump element, source jump element, S entry) in the
+/// order applied, laid once (`Dressing::new`) as the per-node work (`flat::dress`) reads them -- per run of consecutive
+/// terms on one source, the source and the run's (target, S entry); the sources a term also writes, which the work
+/// reads from a copy made before the dressing; the bounds of the indices, checked here once.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Dressing {
+    /// Per run of consecutive terms on one source: (source jump element, its place in `copied` or `u32::MAX` when no
+    /// term writes it, the run's end in `terms_of_runs`).
+    runs: Vec<(u32, u32, u32)>,
+    /// Every term's (target jump element, S entry), run after run.
+    terms_of_runs: Vec<(u32, u32)>,
+    /// The sources that are some term's target, ascending.
+    copied: Vec<u32>,
+    /// One past the largest jump element (target or source) and S entry a term names.
+    jumps: usize,
+    entries: usize,
+}
+
+impl Dressing {
+    /// The terms (target jump element, source jump element, S entry) in the order applied, laid for the work.
+    pub fn new(terms: Vec<(u32, u32, u32)>) -> Self {
+        let targets: std::collections::BTreeSet<u32> = terms.iter().map(|t| t.0).collect();
+        let copied: Vec<u32> = terms.iter().map(|t| t.1).filter(|s| targets.contains(s)).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+        let mut runs: Vec<(u32, u32, u32)> = Vec::new();
+        for (k, &(_, src, _)) in terms.iter().enumerate() {
+            match runs.last_mut() {
+                Some(r) if r.0 == src => r.2 = k as u32 + 1,
+                _ => runs.push((src, copied.binary_search(&src).map_or(u32::MAX, |c| c as u32), k as u32 + 1)),
+            }
+        }
+        let jumps = terms.iter().map(|t| t.0.max(t.1) as usize + 1).max().unwrap_or(0);
+        let entries = terms.iter().map(|t| t.2 as usize + 1).max().unwrap_or(0);
+        Dressing { runs, terms_of_runs: terms.iter().map(|t| (t.0, t.2)).collect(), copied, jumps, entries }
+    }
+
+    /// The number of terms.
+    pub fn len(&self) -> usize {
+        self.terms_of_runs.len()
+    }
+
+    /// Whether there are no terms.
+    pub fn is_empty(&self) -> bool {
+        self.terms_of_runs.is_empty()
+    }
 }
 
 mod flat;
