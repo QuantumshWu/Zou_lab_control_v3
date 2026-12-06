@@ -577,6 +577,43 @@ fn a_slot_within_the_room_leaves_the_walk_by_its_entries_bounds() {
     assert!(err <= claim * kern.force, "{err:e}");
 }
 
+/// A step whose slots couple but whose gradients are all zero (force scale 0, read kick c 0): the entries off the
+/// walk are still booked at the state's own error, 2·max(c/force, 1) = 2 times their bound -- no NaN, no refusal, no
+/// kick --, so the walk keeps the slot that does not fit the room and the state at τ is RK4's within the walk's
+/// rest plus the entries' part (2‖δx‖/‖x‖, the account's reading of a state error). Without the floor 1 the factor
+/// was 0: every entry left the walk unbooked.
+#[test]
+fn a_step_without_gradients_books_the_entries_off_the_walk_at_the_states_own_error() {
+    let n = 4;
+    let blocks = vec![vec![0, 1, 2, 3]];
+    let mut rnd = Lcg(5);
+    let g0 = blocked(n, &blocks, &mut rnd, 1.5, true, 0.2);
+    let big = blocked(n, &blocks, &mut rnd, 0.15, false, 0.0);
+    let tiny: Vec<C64> = blocked(n, &blocks, &mut rnd, 0.15, false, 0.0).iter().map(|c| c.scale(1e-7)).collect();
+    let zero = vec![C64::ZERO; n * n];
+    let grads: Vec<[Vec<C64>; 3]> = (0..3).map(|_| std::array::from_fn(|_| zero.clone())).collect();
+    let all = Gen { n, blocks, g0, gk: vec![(big, 0.9, C64::cis(0.2)), (tiny, 2.3, C64::cis(0.5))], grads, tau: 1.0 };
+    let x0: Vec<C64> = (0..n).map(|_| rnd.c(1.0)).collect();
+    let tol = motion_core::units::KERNEL_TOLERANCE;
+    let inp = all.input(&x0, tol);
+    let mut kern = Kernel::default();
+    kern.run(&inp);
+    assert!(take_kernel_failure().is_none());
+    assert_eq!(kern.force, 0.0);
+    let off: Vec<usize> = kern.terms.iter().filter(|t| t.omega.re.abs() > kern.cap).map(|t| t.ki).collect();
+    kern.sums_on(&inp, 0.0, 1.0);
+    let mut x = Vec::new();
+    let law = kern.x_at(&inp, 1.0, &mut x);
+    let (_, x_end, _, _) = all.rk4(&x0, 0.0, 1.0, 20_000);
+    let err = rel(&to_step(&kern, &x, 1.0), &x_end);
+    let claim = kern.off_booked * (-0.5 * law).exp() + kern.walk_err;
+    eprintln!("cap {:.3}, entries off {} (slot 2: {}), off_booked {:.2e}, walk's rest {:.2e}; state error {err:.2e}", kern.cap, off.len(), off.iter().filter(|&&k| k == 1).count(), kern.off_booked, kern.walk_err);
+    assert!(2.0 * err <= claim, "state error {err:e}, booked {claim:e}");
+    assert!(!off.is_empty() && off.iter().all(|&k| k == 1), "entries off by slot: {off:?}");
+    assert!(kern.off_booked > 0.0 && kern.off_booked.is_finite() && kern.booked.is_finite() && kern.walk_err.is_finite());
+    assert!(kern.kick == [0.0; 3]);
+}
+
 #[test]
 fn filon_moments_match_a_fine_rule_on_any_piece_and_turn() {
     // q_l = ∫_{c−h}^{c+h} P_l e^{iκt} against a Gauss rule far past the integrand's degree and turn
