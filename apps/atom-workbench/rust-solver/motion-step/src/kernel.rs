@@ -43,7 +43,7 @@
 //!
 //! A numerical failure (a non-finite value, a decomposition that cannot be made) is recorded (`kernel_failed`) and the
 //! step reports it.
-use motion_core::larger;
+use motion_core::{larger, smaller};
 use motion_core::C64;
 
 /// The Taylor terms of e^{Ω₁} on a gap: y ← Σ_{k≤3} Ω^k y/k!, in the walk (`run`), the walk after a jump (`restart`)
@@ -1935,7 +1935,11 @@ impl Kernel {
         if self.cands.is_empty() {
             self.cands.push(top);
         }
-        let decay = 2.0 * (0..n).map(|p| self.lam[p].im.abs()).fold(0.0, larger);
+        // The decay spread: the rule integrates quotients over ‖x‖² (ρ̂ = z z†/‖x‖² on the nodes, the Filon pairs'
+        // envelopes), where a decay common to every state cancels exactly; shifted by the decays' midpoint γ, every
+        // Im λ_a + Im λ_b − 2γ (the pairs' and the norm's own rates) lies in [−spread, spread]. The law and the states
+        // are not the rule's: they take the full eigenvalues on the walk (`advance`, `ln_norm_at`).
+        let decay = (0..n).map(|p| self.lam[p].im).fold(f64::NEG_INFINITY, larger) - (0..n).map(|p| self.lam[p].im).fold(f64::INFINITY, smaller);
         let table = self.table.as_ref().unwrap();
         let room = inp.tol;
         let (mut ti, mut pi, mut ki, mut pk, mut wsum, mut rsum) = (0usize, 0usize, 0usize, 0usize, 0.0f64, 0.0f64);
