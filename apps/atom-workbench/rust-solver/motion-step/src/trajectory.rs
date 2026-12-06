@@ -70,7 +70,9 @@ pub struct Reads {
 pub struct Reading {
     /// The reading time (µs).
     pub t: f64,
-    /// ρ_s/tr ρ lifted to the 32 shown rows.
+    /// The 32 shown rows over the state's own norm (`Context::rows`): the diagonal of M·yy†·M†, y = x/‖x‖, M = [1; L]
+    /// -- P's rows sum to 1, all to the reading's weight T/‖x‖² ≥ 1. The estimators take their ratio of means
+    /// (`motion_stats::estimate`, FINAL §2.6).
     pub rows: Vec<f64>,
     /// Position (µm) and wave number (1/µm), the step's path's value there.
     pub r: Vec3,
@@ -78,8 +80,9 @@ pub struct Reading {
     /// The trajectory's ∫x dt (x_pop, x_T) to the reading (µs, `13_node.md` §4): through the step the reading lies in
     /// -- the ledger's X̄(t).
     pub deviation: (f64, f64),
-    /// The bound the lift's tail puts on each shown row here (absolute; `Ctx::rows`, `Node::lift_tail`): the ledger's
-    /// strict part of the rows (`motion-solve` looks.rs `Strict::lifted`).
+    /// The bound the lift's tail puts on this reading's share of the shown rows (`Context::rows`, `Node::lift_tail`):
+    /// summed over the held readings over the counted trajectories, the ledger's strict part of the rows
+    /// (`motion-solve` looks.rs `Strict::lifted`).
     pub lifted: f64,
     /// Per lab axis the values of this reading's window (`Reads`), summed over the window's own span; filled when the
     /// trajectory passes the upper end, so a window may reach past `t`. Lost within the window: the part the atom was

@@ -400,7 +400,7 @@ pub(crate) fn ledger(
     if let Some(s) = accounting.settled.filter(|s| s.short) {
         flag(format!("{STEP_SHORT}：先导到步长梯底或条数上限仍读不出在目标内的步长误差，取了步长误差最小的一级（τ = {} µs）", s.tau));
     }
-    // Every atom lost from some output on: said once, from the first such output. The rows P = E[held·ρ] are 0 there,
+    // Every atom lost from some output on: said once, from the first such output. The rows (the held share times a row) are 0 there,
     // a number; the held atoms' quantities have no estimate (their looks unread, `Ledger::flag`).
     if let Some(o) = outputs.iter().find(|o| o.t > 0.0 && o.loss.value >= 1.0) {
         flag(format!("t = {} µs 起已无原子留在光阱中（丢失概率 1）：此后各态布居为 0；温度与分布没有原子可读", o.t));

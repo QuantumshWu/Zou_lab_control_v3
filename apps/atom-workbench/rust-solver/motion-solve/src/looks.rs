@@ -2,15 +2,15 @@
 //! `15_stats.md` §6; the stop itself is `motion_stats::Ledger`'s, the looks are assembled here from their owners'
 //! numbers).
 //!
-//! - **Targets** (`01_principles.md` §2; `target`, the one place): the rows -- P = E[held·ρ], what is shown
+//! - **Targets** (`01_principles.md` §2; `target`, the one place): the rows -- P = h·(the held ensemble's row), what is shown
 //!   (FINAL §2.6) -- and the loss `POPULATION_TARGET` absolute; the total T δT = √((`TEMPERATURE_TARGET`·T)² +
 //!   T_sc²). Nothing else is under a target (the user, 2026-12-04: the mean velocity and the push are no controlled
 //!   output); per-axis T is shown, not judged.
 //! - **The held share** (FINAL_8state_pipeline §2.6, §2.9; the old engine's `step_error` and `temperature_account`):
 //!   T describes the atoms still held, so its error counts at the held share 1 − L --
 //!   E·(1 − L) within ε, written once as the target ε/(1 − L). Every term of their accounts (A, c, S) and the pilot's
-//!   step reads are taken against it. The rows need no weight: a shown row is P = E[held·ρ], the held share already
-//!   in it.
+//!   step reads are taken against it. The rows need no weight: a shown row is the held share h times the held
+//!   ensemble's row (`motion_stats::estimate`), the held share already in it.
 //! - **The held atoms' quantity** (`held_atoms`): T has no estimate with fewer than two atoms held; its looks are
 //!   there all the same, unread (`quantities`).
 //! - **T_sc** = max(`SUB_DOPPLER_RECOILS`·T_rec, ħω̄/2k_B), k_B·T_rec = (ħk)²/m at the mean k² of the photons the

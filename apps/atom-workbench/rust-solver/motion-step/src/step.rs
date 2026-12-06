@@ -216,61 +216,47 @@ impl<'m> Context<'m> {
         (q, Work(work.0 + 13.0 * GROUND as f64))
     }
 
-    /// The shown rows of x (spec 14 §9; 13 §1 `lift`): P's states their own |x_p|², the folded states Q (the fold
-    /// plan's `q`, the lift's rows in their order) the lift's |(Lx)_q|², the reading step's middle node's, all normalized to Σ = 1.
+    /// The shown rows of x (spec 14 §9; 13 §1 `lift`) over x's own norm ‖x‖² = Σ_p|x_p|²: P's states |x_p|²/‖x‖², the
+    /// folded states Q (the fold plan's `q`, the lift's rows in their order) |(Lx)_q|²/‖x‖², the reading step's middle
+    /// node's. P's rows sum to 1, all to the reading's weight w = T/‖x‖² ≥ 1 (T = ‖x‖² + ‖Lx‖²): the reading is the
+    /// diagonal of M·yy†·M†, y = x/‖x‖, M = [1; L] -- linear in yy†, so the estimators' ratio of means is the
+    /// ensemble's own (`motion_stats::estimate`, FINAL §2.6), whatever the photons' polarization basis.
     /// Precondition: the node made with `Making { lift: true }` (a reading step's lift node, made apart from the step's
-    /// own lean node at the same point, the lift alone: `lift_only`); without a lift Q's rows are
-    /// zero. With them the bound the lift's tail ε (`Node::lift_tail`, per element) puts on every shown row: |δ(Lx)_q| ≤
-    /// d = ε·Σ_p|x_p|, so the unnormalized Q row moves by δr_q ≤ (2|(Lx)_q| + d)·d, the total by δT = Σ_q δr_q, and a
-    /// normalized row s_i by at most (δr_i + s_i·δT)/(T − δT) (P's rows δr = 0); one where δT ≥ T. Zero without the lift.
-    /// Work: n_Q·n `COMPLEX` + 4·32, with the lift n + 8·n_Q more.
+    /// own lean node at the same point, the lift alone: `lift_only`); without a lift Q's rows are zero and w = 1.
+    /// With them the bound the lift's tail ε (`Node::lift_tail`, per element) puts on the reading: |δ(Lx)_q| ≤
+    /// d = ε·Σ_p|x_p|, so a Q row moves by δr_q ≤ (2|(Lx)_q| + d)·d/‖x‖² and the weight by Σ_q δr_q; the bound taken is
+    /// max_q δr_q + Σ_q δr_q (P's rows δr = 0), what a ratio of means over weights ≥ 1 moves by per reading
+    /// (`Reading::lifted`). Zero without the lift. Work: n_Q·n `COMPLEX` + 4·32, with the lift n + 8·n_Q more.
     pub fn rows(&self, node: &Node, x: &[C64]) -> (Vec<f64>, f64, Work) {
         let retained = &self.model.retained().states;
         let mut rows = vec![0.0; motion_atom::STATES];
         for (p, &s) in retained.iter().enumerate() {
             rows[s] = x[p].norm_sqr();
         }
+        let norm: f64 = retained.iter().map(|&s| rows[s]).sum();
         let mut work = 4.0 * motion_atom::STATES as f64;
-        MOVED.with(|m| {
-            let mut moved = m.borrow_mut();
-            moved.clear();
-            if let Some(lift) = node.lift() {
-                let n = x.len();
-                let d = node.lift_tail() * x.iter().map(|c| c.norm_sqr().sqrt()).sum::<f64>();
-                // The lift's rows are the fold plan's Q states, in its order (`FoldPlan::q`).
-                let folded = &self.model.fold_plan().q;
-                for (q, &s) in folded.iter().enumerate().take(lift.len() / n.max(1)) {
-                    let a = (0..n).fold(C64::ZERO, |acc, p| acc.mul_add(lift[q * n + p], x[p]));
-                    rows[s] = a.norm_sqr();
-                    moved.push((s, (2.0 * a.norm_sqr().sqrt() + d) * d));
-                }
-                work += COMPLEX * lift.len() as f64 + (n + 8 * moved.len()) as f64;
+        // the largest and the summed Q row moves (unnormalized)
+        let (mut most, mut whole) = (0.0f64, 0.0f64);
+        if let Some(lift) = node.lift() {
+            let n = x.len();
+            let d = node.lift_tail() * x.iter().map(|c| c.norm_sqr().sqrt()).sum::<f64>();
+            // The lift's rows are the fold plan's Q states, in its order (`FoldPlan::q`).
+            let folded = &self.model.fold_plan().q;
+            let lifted = folded.len().min(lift.len() / n.max(1));
+            for (q, &s) in folded.iter().enumerate().take(lifted) {
+                let a = (0..n).fold(C64::ZERO, |acc, p| acc.mul_add(lift[q * n + p], x[p]));
+                rows[s] = a.norm_sqr();
+                let moved = (2.0 * a.norm_sqr().sqrt() + d) * d;
+                most = larger(most, moved);
+                whole += moved;
             }
-            // normalized in place: the rows themselves are what the reading takes
-            let total: f64 = rows.iter().sum();
-            for r in rows.iter_mut() {
-                *r /= total;
-            }
-            let shown = rows;
-            let whole: f64 = moved.iter().map(|m| m.1).sum();
-            let lifted = if whole == 0.0 {
-                0.0
-            } else if whole < total {
-                let most_shown = shown.iter().copied().fold(0.0, larger);
-                let most_q = moved.iter().map(|&(s, m)| m + shown[s] * whole).fold(0.0, larger);
-                (most_q.max(most_shown * whole) / (total - whole)).min(1.0)
-            } else {
-                1.0
-            };
-            (shown, lifted, Work(work))
-        })
+            work += COMPLEX * lift.len() as f64 + (n + 8 * lifted) as f64;
+        }
+        for r in rows.iter_mut() {
+            *r /= norm;
+        }
+        (rows, (most + whole) / norm, Work(work))
     }
-}
-
-thread_local! {
-    /// The folded rows' tail shares of a reading on this thread (`Context::rows`), reused reading after reading and
-    /// grown to the lift's rows at hand.
-    static MOVED: std::cell::RefCell<Vec<(usize, f64)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The ground populations of shown rows, normalized to Σ = 1 (the loss energy's weights).

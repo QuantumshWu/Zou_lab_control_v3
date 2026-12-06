@@ -16,9 +16,10 @@
 //!   (Ĝ the rest slot with the Doppler frame, `series::rest`; its jumps, every element pair within a component); G's
 //!   steady state g (Λ_G·g = 0, tr g = 1: the LU of Λ_G with its first row the trace's); the 32-state model F's node
 //!   and its zero-frequency series (`series`); per order m of `ORDERS` the steady state p_m of S_m, p_m = g + d_m,
-//!   S_m·d_m = −S_m·g with tr d_m = 0, by GMRES preconditioned by that LU; read N_m(p_m) − N_G(g) per state -- N_m the
-//!   populations of the series at order m (`Series::populations`), N_G G's own (its ground diagonal and the lift's
-//!   excited diagonal, `ground_populations`).
+//!   S_m·d_m = −S_m·g with tr d_m = 0, by GMRES preconditioned by that LU; read N_m(p_m) and N_G(g) per state --
+//!   N_m the populations of the series at order m (`Series::populations`), N_G G's own (its ground diagonal and the
+//!   lift's excited diagonal, `ground_populations`), each over its retained trace (tr p_m = tr g = 1), so its sum is
+//!   the point's weight, as a trajectory's reading is (`motion_step::Reading::rows`).
 //! - **The rungs** (step 19; CHECK8 §5.3: the error goes with the trajectories' count, neighbouring points of one
 //!   trajectory are highly correlated; §5.5, §3.6: a point at every output is far more than needed): rung k reads a
 //!   trajectory at every 2^k-th output it is held at, from the first, and at its last; each output between two read
@@ -30,12 +31,14 @@
 //!   the same trajectories (step 18: on the three app examples the part of k against every output it leaves uncovered
 //!   is at most 0.056 ε, mostly the readings' own spread; the window means of every rung were never below the carried
 //!   reading at 1 µs). Rung 0 has none.
-//! - **At each output and state**, over the trajectories counted there (those held, read; those lost before it,
-//!   zero: a shown row is E[held·ρ]), summed as each group is read, in the trajectories' order (`Sums`: the memory is
-//!   the outputs', whatever the trajectories): the reading = the equal-weight mean at m = 4, signed; its own error =
-//!   its interval's half width -- Student t at ν = n − 1 at one look times its standard error (the between-trajectory
-//!   standard deviation over √n), the ledger's own interval (`looks::quantile`, 2 at large n) -- + |mean at m = 6 −
-//!   mean at m = 4| (the series' next order) + the thinning's error; A = |reading| + its own error.
+//! - **At each output and state**, over the trajectories counted there (those held, read; those lost before it add
+//!   to the count alone), summed as each group is read, in the trajectories' order (`Sums`: the memory is the
+//!   outputs', whatever the trajectories): a shown row is the held share times the ratio of the held readings' means
+//!   (`motion_stats::estimate`, FINAL §2.6), so the reading at order m is D_m = h·(ΣN_m,s/ΣW_m − ΣN_G,s/ΣW_G), h the
+//!   held share, W a point's weight (its populations' sum), signed; its own error = its interval's half width --
+//!   Student t at ν = n − 1 at one look times its standard error, the delta method's (the between-trajectory
+//!   standard deviation of the reading's influence over √n), the ledger's own interval (`looks::quantile`, 2 at
+//!   large n) -- + |D_6 − D_4| (the series' next order) + the thinning's error; A = |reading| + its own error.
 //! - **How many trajectories and which rung** (`Reading::more`), by the least total work: a level's first group read
 //!   on the coarsest rung booked, then per rung k from the finest every trajectory read has (`finest`) and per m
 //!   groups more of the level's trajectories (m = 0 through those left), the work = the product's count -- `price` on
@@ -74,7 +77,7 @@ use motion_core::{gmres, larger, Lu, Mat, Vec3, Work, C64, COMPLEX, MOVED};
 use motion_model::{memory_at, Making, Model, Node, Retained};
 use motion_stats::Quantity;
 use rayon::prelude::*;
-use series::{components, normalize, rest, Series};
+use series::{components, rest, Series};
 
 /// The series' orders read (module documentation): m = 4 the reading (one order more than G's second-order fold),
 /// m = 6 the next, for the reading's own error.
@@ -115,7 +118,7 @@ struct Point {
     g: Vec<C64>,
     /// Per order d_m = p_m − g.
     d: [Vec<C64>; 2],
-    /// N_G(g).
+    /// N_G(g), over tr g = 1.
     ground: [f64; STATES],
     series: Series,
 }
@@ -164,8 +167,8 @@ fn liouvillian(g: &Mat, jumps: &[Vec<(usize, usize, C64)>]) -> (Mat, Work) {
 }
 
 /// G's physical populations of a ground density matrix ρ (n², row-major), indexed by the atom's states: its ground
-/// diagonal and, through the node's lift M, the diagonal of M ρ M† on the fold's Q states; normalized. Work: the
-/// products.
+/// diagonal and, through the node's lift M, the diagonal of M ρ M† on the fold's Q states; over ρ's own trace (their
+/// sum its weight, module documentation). Work: the products.
 fn ground_populations(node: &Node, model: &Model, rho: &[C64]) -> ([f64; STATES], Work) {
     let n = node.dimension();
     let mut p = [0.0; STATES];
@@ -183,7 +186,6 @@ fn ground_populations(node: &Node, model: &Model, rho: &[C64]) -> ([f64; STATES]
         }
         work += Work((q * n) as f64 * COMPLEX);
     }
-    normalize(&mut p);
     (p, work)
 }
 
@@ -246,25 +248,31 @@ fn point(g_model: &Model, f_model: &Model, hbar_over_mass: f64, (t, r, kappa): (
 }
 
 impl Point {
-    /// Its reading (module documentation): per order N_m(p_m) − N_G(g). Work: the series'.
+    /// Its reading (module documentation): per order N_m(p_m), and N_G(g). Work: the series'.
     fn frozen(&self) -> (Value, Work) {
         let n = (self.g.len() as f64).sqrt() as usize;
-        let mut z = [[0.0; STATES]; 2];
+        let mut z = [[0.0; STATES]; 3];
         let mut work = Work::default();
         for (k, &m) in ORDERS.iter().enumerate() {
             let p: Vec<C64> = self.g.iter().zip(&self.d[k]).map(|(a, b)| *a + *b).collect();
             let (np, w) = self.series.populations(&Mat { rows: n, cols: n, data: p }, m);
             work += w;
-            for s in 0..STATES {
-                z[k][s] = np[s] - self.ground[s];
-            }
+            z[k] = np;
         }
+        z[2] = self.ground;
         (z, work)
     }
 }
 
-/// One point's reading: per order N_m(p_m) − N_G(g).
-type Value = [[f64; STATES]; 2];
+/// One point's reading: N_4(p_4), N_6(p_6) and N_G(g), each over its retained trace (module documentation).
+type Value = [[f64; STATES]; 3];
+
+/// A point's own difference at order k (0: m = 4, 1: m = 6): N_m/W_m − N_G/W_G, each over its weight -- the early
+/// signal's, a point by itself.
+fn difference(z: &Value, k: usize) -> [f64; STATES] {
+    let (wm, wg) = (z[k].iter().sum::<f64>(), z[2].iter().sum::<f64>());
+    std::array::from_fn(|s| z[k][s] / wm - z[2][s] / wg)
+}
 
 /// What a reading of paths made: per path its readings at its points on the rung read (index of the output, reading),
 /// or the reason a point failed; the points made and their work.
@@ -330,7 +338,7 @@ fn interpolate(read: &[(usize, Value)], times: &[f64]) -> (Vec<Value>, Work) {
     }
     out.push(read[read.len() - 1].1);
     let made = (out.len() - read.len()) as f64;
-    (out, Work(made * (2 * STATES) as f64 * (COMPLEX + MOVED)))
+    (out, Work(made * (3 * STATES) as f64 * (COMPLEX + MOVED)))
 }
 
 /// One trajectory's readings `at` (read on rung `from` or finer, ascending) summed on rung `from` and each next one,
@@ -348,43 +356,86 @@ fn add_rungs(sums: &mut [Sums], from: usize, at: &[(usize, Value)], outputs: &[f
     work
 }
 
-/// Per output (after t = 0) and state the trajectories counted there, summed in their order (module documentation):
-/// the count, the mean at m = 4 and its sum of squared deviations (Welford's), the mean at m = 6.
+/// Per output (after t = 0) the trajectories counted there, summed in their order (module documentation): the
+/// count, the held, and the held readings' sums -- per state ΣN_4, ΣN_6, ΣN_G and the products the delta method
+/// reads (N_4², N_4·N_G, N_G², N_4·W_4, N_4·W_G, N_G·W_4, N_G·W_G), and over the states ΣW_4, ΣW_6, ΣW_G, ΣW_4²,
+/// ΣW_4·W_G, ΣW_G².
 #[derive(Clone, Debug, Default)]
 struct Sums {
-    /// Per output: the count, and per state (mean at m = 4, Σ(x − mean)², mean at m = 6).
-    at: Vec<(usize, Vec<[f64; 3]>)>,
+    at: Vec<At>,
+}
+
+/// One output's sums (`Sums`).
+#[derive(Clone, Debug)]
+struct At {
+    counted: usize,
+    held: usize,
+    states: Vec<[f64; 10]>,
+    weights: [f64; 6],
 }
 
 impl Sums {
     fn new(outputs: usize) -> Sums {
-        Sums { at: vec![(0, vec![[0.0; 3]; STATES]); outputs] }
+        Sums { at: vec![At { counted: 0, held: 0, states: vec![[0.0; 10]; STATES], weights: [0.0; 6] }; outputs] }
     }
 
-    /// One trajectory's value at output i counted (a zero where lost before it).
-    fn add(&mut self, i: usize, value: &Value) {
-        let (n, rows) = &mut self.at[i];
-        *n += 1;
-        let nf = *n as f64;
-        for (s, row) in rows.iter_mut().enumerate() {
-            let (x4, x6) = (value[0][s], value[1][s]);
-            let d = x4 - row[0];
-            row[0] += d / nf;
-            row[1] += d * (x4 - row[0]);
-            row[2] += (x6 - row[2]) / nf;
+    /// One trajectory counted at output i, held there with `value` (None: lost before it).
+    fn add(&mut self, i: usize, value: Option<&Value>) {
+        let at = &mut self.at[i];
+        at.counted += 1;
+        let Some(v) = value else { return };
+        at.held += 1;
+        let (w4, w6, wg) = (v[0].iter().sum::<f64>(), v[1].iter().sum::<f64>(), v[2].iter().sum::<f64>());
+        for (s, x) in at.states.iter_mut().enumerate() {
+            let (f, f6, g) = (v[0][s], v[1][s], v[2][s]);
+            for (o, y) in x.iter_mut().zip([f, f6, g, f * f, f * g, g * g, f * w4, f * wg, g * w4, g * wg]) {
+                *o += y;
+            }
+        }
+        for (o, y) in at.weights.iter_mut().zip([w4, w6, wg, w4 * w4, w4 * wg, wg * wg]) {
+            *o += y;
         }
     }
 
-    /// One trajectory's readings at the outputs it is held at (`values`, in order), then zeros at those it is lost at
-    /// or before (`counts`); an output after it ended otherwise (unresolved, failed) is not counted.
+    /// One trajectory's readings at the outputs it is held at (`values`, in order), then those it is lost at or
+    /// before counted alone (`counts`); an output after it ended otherwise (unresolved, failed) is not counted.
     fn add_path(&mut self, outputs: &[f64], values: &[Value], lost: Option<f64>) {
         for (i, &t) in outputs.iter().enumerate() {
             match values.get(i) {
-                Some(v) => self.add(i, v),
-                None if counts(false, lost, t) => self.add(i, &[[0.0; STATES]; 2]),
+                Some(v) => self.add(i, Some(v)),
+                None if counts(false, lost, t) => self.add(i, None),
                 None => {}
             }
         }
+    }
+}
+
+impl At {
+    /// Per state (D_4, D_6, the variance of one trajectory's influence on D_4) (module documentation), D_m =
+    /// h·(ΣN_m/ΣW_m − ΣN_G/ΣW_G); zero where none is held. The influence of trajectory i, held (A_i = 1) or lost (0):
+    /// z_i = A_i·[a·(N_4,i − r_4·W_4,i) − b·(N_G,i − r_G·W_G,i) + r_4 − r_G] − D_4, r the ratios, a = h/E[A·W_4],
+    /// b = h/E[A·W_G] -- its variance E[z²] = E[A·u²] − D_4², u the bracket, from the sums of products.
+    fn readings(&self) -> Vec<(f64, f64, f64)> {
+        let n = self.counted as f64;
+        let [w4, w6, wg, w44, w4g, wgg] = self.weights;
+        if self.held == 0 || !(w4 > 0.0 && w6 > 0.0 && wg > 0.0) {
+            return vec![(0.0, 0.0, 0.0); self.states.len()];
+        }
+        let h = self.held as f64 / n;
+        let (a, b) = (n * h / w4, n * h / wg);
+        self.states
+            .iter()
+            .map(|x| {
+                let [f, f6, g, ff, fg, gg, fw4, fwg, gw4, gwg] = *x;
+                let (r4, r6, rg) = (f / w4, f6 / w6, g / wg);
+                let (d4, d6) = (h * (r4 - rg), h * (r6 - rg));
+                // u = c·(N_4, W_4, N_G, W_G, 1), c = (a, −a·r_4, −b, b·r_G, r_4 − r_G); Σ_held u² from the products.
+                let c = [a, -a * r4, -b, b * rg, r4 - rg];
+                let m = [[ff, fw4, fg, fwg, f], [fw4, w44, gw4, w4g, w4], [fg, gw4, gg, gwg, g], [fwg, w4g, gwg, wgg, wg], [f, w4, g, wg, self.held as f64]];
+                let uu: f64 = (0..5).map(|i| (0..5).map(|j| c[i] * m[i][j] * c[j]).sum::<f64>()).sum();
+                (d4, d6, (uu / n - d4 * d4).max(0.0))
+            })
+            .collect()
     }
 }
 
@@ -400,18 +451,21 @@ fn summarize(sums: &Sums, coarser: Option<&Sums>, outputs: &[f64], more: usize) 
         .iter()
         .enumerate()
         .zip(&sums.at)
-        .map(|((i, &t), (n, rows))| {
-            let n = *n;
+        .map(|((i, &t), at)| {
+            let n = at.counted;
             if n < 2 {
                 return (t, None);
             }
             let q = half_quantile(n, more);
-            let rows = rows
-                .iter()
+            let thinner = coarser.map(|c| c.at[i].readings());
+            let rows = at
+                .readings()
+                .into_iter()
                 .enumerate()
-                .map(|(s, r)| {
-                    let thin = coarser.map_or(0.0, |c| (r[0] - c.at[i].1[s][0]).abs());
-                    (r[0], q * (r[1] / (n - 1) as f64 / (n + more) as f64).sqrt(), (r[2] - r[0]).abs(), thin)
+                .map(|(s, (d4, d6, var))| {
+                    let thin = thinner.as_ref().map_or(0.0, |c| (d4 - c[s].0).abs());
+                    // the sample variance of the influence, n/(n − 1)·E[z²], over n + more
+                    (d4, q * (var * n as f64 / (n - 1) as f64 / (n + more) as f64).sqrt(), (d6 - d4).abs(), thin)
                 })
                 .collect();
             (t, Some(rows))
@@ -426,7 +480,8 @@ fn half_quantile(n: usize, more: usize) -> f64 {
     quantile((n + more - 1) as f64, 1)
 }
 
-/// Whether a trajectory counts at output t: held there (`held`), or lost at or before it (a zero of P = E[held·ρ]).
+/// Whether a trajectory counts at output t: held there (`held`), or lost at or before it (it adds to the count
+/// alone: P = h·E[ρ̃ | held]/E[w | held], `motion_stats::estimate`).
 fn counts(held: bool, lost: Option<f64>, t: f64) -> bool {
     held || lost.is_some_and(|lost| lost <= t)
 }
@@ -479,9 +534,10 @@ fn early_signal(frozen: &[Value]) -> Option<String> {
     let ratios: Vec<f64> = frozen
         .iter()
         .map(|z| {
-            let change: [f64; STATES] = std::array::from_fn(|s| z[1][s] - z[0][s]);
+            let (d4, d6) = (difference(z, 0), difference(z, 1));
+            let change: [f64; STATES] = std::array::from_fn(|s| d6[s] - d4[s]);
             // No change at all (no light: F's series is G's own): the series converges, whatever the reading.
-            if most(&change) == 0.0 { 0.0 } else { most(&change) / most(&z[0]) }
+            if most(&change) == 0.0 { 0.0 } else { most(&change) / most(&d4) }
         })
         .collect();
     let over = ratios.iter().filter(|&&x| !(x <= 1.0)).count();
@@ -812,7 +868,7 @@ impl Reading {
     fn fills_unread(&self) -> bool {
         let next = &self.paths[self.read.min(self.paths.len())..];
         let sums = &self.sums[self.finest];
-        self.outputs.iter().enumerate().zip(&sums.at).any(|((i, &t), (n, _))| *n < 2 && next.iter().any(|p| counts(i < p.points.len(), p.lost, t)))
+        self.outputs.iter().enumerate().zip(&sums.at).any(|((i, &t), at)| at.counted < 2 && next.iter().any(|p| counts(i < p.points.len(), p.lost, t)))
     }
 
     /// The account of what is read on the rung booked (module documentation), with every flag. Work: none counted.
