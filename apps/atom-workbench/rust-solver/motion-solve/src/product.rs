@@ -20,6 +20,7 @@ use crate::pilot::{unseen_count, Settled};
 use crate::result::{assemble, Assembly};
 use crate::runs::{numbers_of_groups, Runner};
 use crate::checkpoint::Progress;
+use crate::slope::Slopes;
 use crate::tally::Tally;
 use motion_core::units::{GROUP, MOST_TRAJECTORIES};
 use motion_core::Work;
@@ -235,6 +236,7 @@ fn pending(schedule: &Schedule, accounting: &Accounting, tally: &Tally, outputs:
     let rate = runs.iter().map(|(_, o)| o.deviation.1).sum::<f64>() / n as f64 / schedule.end;
     let kinetic = 0.5 * hbar_over_mass * accounting.model.reach().kappa_escape.powi(2);
     let dropped = &accounting.model.structure().dropped_bound;
+    let slopes = Slopes::of(tally, schedule, outputs);
     let mut pending = Vec::new();
     for (k, o) in outputs.iter().enumerate() {
         if o.t == 0.0 {
@@ -245,11 +247,16 @@ fn pending(schedule: &Schedule, accounting: &Accounting, tally: &Tally, outputs:
         let path = o.path.map(|p| p.unwrap_or(f64::NAN));
         let strict = Strict { uncounted: o.uncounted, dropped: dropped.distance(o.t), deviation: tally.held_deviation(o.t), rate, lifted: tally.held_lift(o.t), kinetic };
         for (q, e, target) in quantities(o, &scales) {
-            // |dO/dt| enters the rows' and the loss's strict part alone (`Strict::parts`): read for them alone.
-            let slope = match q {
-                Quantity::Row(s) => slope(outputs, k, |o| o.rows[s].value),
-                Quantity::Loss => slope(outputs, k, |o| o.loss.value),
-                _ => f64::NAN,
+            // |dO/dt| enters the rows' and the loss's strict part alone (`Strict::parts`): read for them alone, its
+            // own error X̄·√MSE in the look's statistics with the estimate's SE (`slope::Slopes`).
+            let (slope, error) = match q {
+                Quantity::Row(s) => slopes.row(s, k),
+                Quantity::Loss => slopes.loss(k),
+                _ => (f64::NAN, 0.0),
+            };
+            let e = match q {
+                Quantity::Row(_) | Quantity::Loss if strict.deviation > 0.0 => motion_stats::Estimate { se: e.se.map(|se| se.hypot(strict.deviation * error)), ..e },
+                _ => e,
             };
             let step = step_of(accounting.settled, k, q);
             let parts = strict.parts(q, e.value, slope, path);
@@ -422,20 +429,6 @@ pub(crate) fn items(looks: &[Look]) -> Vec<Item> {
         Item { label: "时间步长误差".into(), estimate: most(&|a| a.step), action: "先导以 τ 与 2τ 成对运行，两级差分读出，取远端".into() },
         Item { label: "统计误差".into(), estimate: most(&|a| a.statistics), action: "删一组刀切，加轨迹直到每个量的总误差（模型、步长、统计合在一起）在目标内或到上限".into() },
     ]
-}
-
-/// |dO/dt| at the output k of the quantity `value` reads (a row or the loss, `13_node.md` §4; the old engine's
-/// `deviation_at`, solve.rs l.5502–5511): the difference of its neighbours' estimates over their span, one-sided at the
-/// last output; none (NaN) with no neighbour (a single output). Not the larger of the
-/// two one-sided differences: each takes the whole noise of two estimates over one interval, and the larger of two
-/// such reads the noise, not the slope -- PGC3D's rows at 176 trajectories booked X̄_pop·|dO/dt| up to 0.036 of a
-/// 0.05 target on it, and the product doubled to 352 where the old engine stopped at 176 (AUDIT2_FINAL).
-fn slope(outputs: &[Outputs], k: usize, value: impl Fn(&Outputs) -> f64) -> f64 {
-    let (a, b) = (k.saturating_sub(1), (k + 1).min(outputs.len().saturating_sub(1)));
-    match (outputs.get(a), outputs.get(b)) {
-        (Some(x), Some(y)) if y.t > x.t => ((value(y) - value(x)) / (y.t - x.t)).abs(),
-        _ => f64::NAN,
-    }
 }
 
 /// A checkpoint in a stage that runs trajectories (spec §6, `checkpoint.rs`): where one falls due, the result of the

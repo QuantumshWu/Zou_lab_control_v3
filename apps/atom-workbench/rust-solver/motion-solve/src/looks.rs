@@ -223,7 +223,7 @@ pub(crate) struct Strict {
 
 impl Strict {
     /// The strict part of a quantity's account. `estimate` its estimate; `slope` |dO/dt| of the quantity at the
-    /// output; `path` the cloud's path ‖x̄_P‖ per axis (`Outputs::path`, √(rad/µs)).
+    /// output (`slope::Slopes`: the local line at its window of least error); `path` the cloud's path ‖x̄_P‖ per axis (`Outputs::path`, √(rad/µs)).
     pub fn bound(&self, quantity: Quantity, estimate: f64, slope: f64, path: [f64; 3]) -> f64 {
         self.parts(quantity, estimate, slope, path).iter().fold(0.0, |sum, (_, x)| sum + x)
     }

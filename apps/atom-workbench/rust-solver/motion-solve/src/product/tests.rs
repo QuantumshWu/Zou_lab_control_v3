@@ -37,32 +37,6 @@ fn items_take_each_part_at_its_largest_share() {
     assert!((read[0].estimate - 0.2).abs() < 1e-15 && read[1].estimate == 0.0 && (read[2].estimate - 0.4).abs() < 1e-15);
 }
 
-/// |dO/dt| is the neighbours' difference over their span (the old engine's `deviation_at`), one-sided at the last
-/// output: a noise that alternates from output to output does not read as a slope.
-#[test]
-fn the_slope_is_the_neighbours_difference_over_their_span() {
-    let at = |t: f64, loss: f64| Outputs {
-        t,
-        loss: motion_stats::Estimate { value: loss, se: None, groups: 0 },
-        rows: vec![],
-        temperature: [None; 3],
-        temperature_total: None,
-        occupation: [None; 3],
-        path: [None; 3],
-        uncounted: 0.0,
-    };
-    // A line 0.01/µs with ±0.05 alternating on it.
-    let outputs: Vec<Outputs> = (0..5).map(|k| at(10.0 * k as f64, 0.01 * 10.0 * k as f64 + if k % 2 == 0 { 0.05 } else { -0.05 })).collect();
-    let loss = |o: &Outputs| o.loss.value;
-    for k in 1..4 {
-        assert!((slope(&outputs, k, loss) - 0.01).abs() < 1e-12, "{k}: {}", slope(&outputs, k, loss));
-    }
-    // The last: one-sided, (0.45 − 0.25)/10.
-    assert!((slope(&outputs, 4, loss) - 0.02).abs() < 1e-12);
-    // A single output has no neighbour: no slope, not zero.
-    assert!(slope(&outputs[..1], 0, loss).is_nan());
-}
-
 /// The lift's tail is a strict part of the shown rows' A, and of nothing else (the loss and T read no
 /// lift); its value at a time is the tally's (`tally::tests`).
 #[test]
