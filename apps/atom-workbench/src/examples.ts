@@ -18,8 +18,9 @@ export const PGC3D={tweezerMW:3.5,tweezerWaistUm:1,coolingDetuningGamma:-6,cooli
  * 1.2 μm -- makes 828 μK at 4 mW, the depth linear in the power); the probe's power (mW), waist (μm), offset from
  * the zero-field F=2 → F′=3 line (MHz, red) and, in scene 2, its tilt from +y toward the tweezer's axis (°). */
 export const LAB={tweezerMW:7.25,probeMW:1,probeWaistUm:1000,probeOffsetMHz:-20,probeTiltDeg:4};
-/** Scene 3: the field (G) along +z, the 1D PGC axis. */
-export const PGC1D={fieldG:3};
+/** Scene 3: the field (G) along +z; the probe's and the PGC beam's power (mW, the lab's 100 μW) and their common
+ * axis's tilt from +z toward the tweezer's axis +x (°). */
+export const PGC1D={fieldG:3,powerMW:.1,tiltDeg:5};
 /** The ground F=2 Larmor frequency per gauss, MHz/G per Δm = 1: g_F μ_B/h with g_F = (g_J + 3 g_I)/4 ≈ 1/2
  * (F=2, I=3/2, J=1/2), the slope of the app's own ground Zeeman Hamiltonian (physics.ts) at low field. */
 export const F2_LARMOR_MHZ_PER_G=RB87.muBOverH*(RB87.groundGJ+3*RB87.gI)/4;
@@ -90,9 +91,11 @@ function probeAtZeroField():Scene{
   return scene;
 }
 
-/** Scene 3, a 1D PGC in a field: the probe σ+ along the field B (+z, PGC1D.fieldG), and a PGC beam of the probe's
- * power and waist σ− along −z (circular of the probe's handedness about its own k). The tweezer, linear along z, is
- * π to B. The repump (the lab's, along +y) is across both the tweezer (x) and the cooling pair (z) and π to B.
+/** Scene 3, a 1D PGC in a field, as the lab runs it: the probe at PGC1D.powerMW (100 μW, LAB's waist) along the
+ * field B (+z, PGC1D.fieldG) tilted PGC1D.tiltDeg toward the tweezer's axis +x -- (sin 5°, 0, cos 5°) --, circular of
+ * positive handedness about its own k (σ+ on B but for the tilt's share), and a PGC beam of the probe's power and
+ * waist against it, circular of the probe's handedness about its own k (σ− on B but for the tilt's). The tweezer,
+ * linear along z, is π to B. The repump (the lab's, along +y) is across both the tweezer (x) and the cooling pair (z) and π to B.
  * Why this frequency: the σ+σ− pair's sum is linear light whose axis turns about B along z. In a frame turning
  * about B at the F=2 Larmor frequency ω_L = g_F μ_B B/ħ (0.70 MHz/G per Δm = 1, 2.10 MHz at 3 G) the ground Zeeman
  * term vanishes, and the σ± light read there shifts by ∓ω_L. With ω_probe − ω_PGC = 2ω_L both beams land on one
@@ -105,10 +108,10 @@ function probeAtZeroField():Scene{
  * The tweezer's light, π, is unchanged by the turning frame. */
 function pgc1dInField():Scene{
   const {scene,probe}=lab(PGC1D.fieldG);
-  // Along B (the 沿 +B shortcut: linked to the field's reference axis, +z) and circular of positive handedness
-  // about its own k (χ = +45°, ψ = 0): σ+ on B follows from these.
-  const field=scene.fields[0]!;
-  Object.assign(probe,{direction:{reference:{kind:'field',id:field.id},thetaDeg:field.direction.thetaDeg,phiDeg:field.direction.phiDeg},ellipticityDeg:45,polarizationAngleDeg:0});
+  // From the axis +z (B's) tilted toward +x (θ′ = 5°, φ′ = 0: the frame of +z is the lab's, so φ′ = 0 is +x), shown
+  // and edited as these angles; circular of positive handedness about its own k (χ = +45°, ψ = 0). Its power typed
+  // in μW, as the lab says it.
+  Object.assign(probe,{direction:{reference:{kind:'axis',axis:'+z'},thetaDeg:PGC1D.tiltDeg,phiDeg:0},ellipticityDeg:45,polarizationAngleDeg:0,powerMW:PGC1D.powerMW,powerUnit:'μW'});
   const raman=2*F2_LARMOR_MHZ_PER_G*PGC1D.fieldG;
   // The opposite direction's frame keeps the probe's x and reverses its y (direction.ts): χ = +45° there is σ− about B.
   const pgc:Laser={...structuredClone(probe),id:'pgc',name:'PGC 光',direction:oppositeDirection(probe.direction),ellipticityDeg:45,

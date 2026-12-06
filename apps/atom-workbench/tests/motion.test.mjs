@@ -544,13 +544,22 @@ test('the examples: three scenes of the atom moving in its designated tweezer fr
   assert.deepEqual(laser(probe,'repump').frequency,D2(1,2,0));
   // Its repump across the tweezer (x) and the field's axis (z): along +y, π -- the lab's, as in the 1D PGC scene.
   assert.deepEqual([vector(probe,'repump'),weights(probe,'repump')],[[0,1,0],[0,1,0]]);
-  // 1D PGC in the field: B along +z; the probe σ+ along it and the PGC beam σ− against it, of the probe's power and waist,
-  // red of it by the |2,m⟩ → |2,m+2⟩ splitting -- the Raman resonance of the pair for the atom at rest.
-  const field=scenes.pgc1d,[f,g]=['probe','pgc'].map(id=>laser(field,id));
+  // 1D PGC in the field, the lab's: B along +z; the probe at 100 μW (typed in μW), along +z tilted 5° toward the tweezer's
+  // axis +x -- shown and edited as θ′ = 5°, φ′ = 0 from +z --, circular about its own k (σ+ on B but for the tilt's
+  // share), and the PGC beam against it, circular of the probe's handedness about its own k (σ− on B but for the tilt's),
+  // of the probe's power and waist, red of it by the |2,m⟩ → |2,m+2⟩ splitting -- the Raman resonance of the pair for
+  // the atom at rest. A circular beam at θ from B: σ± (1 ± cos θ)²/4, π sin²θ/2.
+  const field=scenes.pgc1d,[f,g]=['probe','pgc'].map(id=>laser(field,id)),tilt=PGC1D.tiltDeg*Math.PI/180;
+  assert.deepEqual([PGC1D.powerMW,PGC1D.tiltDeg],[.1,5]);
   assert.deepEqual([field.fields[0].magnitudeG,directionVector(field.fields,field.fields[0].direction)],[PGC1D.fieldG,[0,0,1]]);
   assert.deepEqual(mirrors(field).map(([id,of])=>[id,of]),[['probe',null],['pgc',null],['tweezer',null],['repump',null]]);
-  assert.deepEqual([weights(field,'probe'),weights(field,'pgc'),weights(field,'tweezer'),vector(field,'probe'),vector(field,'pgc')],[[0,0,1],[1,0,0],[0,1,0],[0,0,1],[0,0,-1]]);
-  assert.deepEqual([f.frequency,g.frequency,g.powerMW,g.waistUm],[D2(2,3,LAB.probeOffsetMHz),D2(2,3,LAB.probeOffsetMHz-2*F2_LARMOR_MHZ_PER_G*PGC1D.fieldG),f.powerMW,f.waistUm]);
+  assert.deepEqual([f.direction,f.powerMW,f.powerUnit,f.waistUm],[{reference:{kind:'axis',axis:'+z'},thetaDeg:5,phiDeg:0},PGC1D.powerMW,'μW',LAB.probeWaistUm]);
+  assert.ok(Math.abs(laserIntensityMWcm2(f)-2*PGC1D.powerMW/(Math.PI*(LAB.probeWaistUm*1e-4)**2))<1e-9&&Math.abs(laserIntensityMWcm2(f)-6.366)<1e-3,`${laserIntensityMWcm2(f)} mW/cm²`);
+  assert.deepEqual([vector(field,'probe'),vector(field,'pgc')],[[Math.sin(tilt),0,Math.cos(tilt)],[-Math.sin(tilt),0,-Math.cos(tilt)]].map(v=>v.map(round)));
+  const circular=[(1-Math.cos(tilt))**2/4,Math.sin(tilt)**2/2,(1+Math.cos(tilt))**2/4];
+  for(const [id,expected] of [['probe',circular],['pgc',circular.slice().reverse()]])weights(field,id).forEach((w,q)=>assert.ok(Math.abs(w-expected[q])<1e-8,`${id}: ${weights(field,id)} against ${expected}`));
+  assert.deepEqual(weights(field,'tweezer'),[0,1,0]);
+  assert.deepEqual([f.frequency,g.frequency,g.powerMW,g.waistUm,laserIntensityMWcm2(g)],[D2(2,3,LAB.probeOffsetMHz),D2(2,3,LAB.probeOffsetMHz-2*F2_LARMOR_MHZ_PER_G*PGC1D.fieldG),f.powerMW,f.waistUm,laserIntensityMWcm2(f)]);
   // The repump across the tweezer (x) and the cooling pair (z): along +y, π.
   assert.deepEqual([vector(field,'tweezer'),vector(field,'repump'),weights(field,'repump'),laser(field,'repump').frequency],[[1,0,0],[0,1,0],[0,1,0],D2(1,2,0)]);
   const E=Object.fromEntries(analyze(field).ground.map(l=>[l.id,l.energyMHz])),raman=laserFrequencyMHz(f)-laserFrequencyMHz(g);
