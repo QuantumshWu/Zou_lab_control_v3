@@ -39,6 +39,10 @@ pub struct Making {
     /// its tail and interpolation bound -- the same numbers as the full lifted node's -- and nothing else (the
     /// generator, the jumps, the deviation and the decay not made); off the tables the full lifted node.
     pub lift_only: bool,
+    /// The lift beside the node (a reading step's lean node, `Model::node`): the node as made without it, and the lift,
+    /// its tail and interpolation bound as a node made with the lift alone (`lift_only`) makes them at the same point --
+    /// on the tables from the point's numbers this node made already (D2–D5), off them from the lift alone's own node.
+    pub lift_beside: bool,
 }
 
 /// Which parts of the probes a node makes (【判定 第十二轮】): each part only where asked, the decay pass's sums cut
@@ -239,7 +243,7 @@ impl Node {
         self.decay.iter_mut().for_each(|z| *z = C64::ZERO);
         self.jump.iter_mut().for_each(|z| *z = C64::ZERO);
         self.jump_grad.iter_mut().for_each(|g| *g = [C64::ZERO; 3]);
-        let lift_len = if making.lift { self.layout.n_q * self.layout.n } else { 0 };
+        let lift_len = if making.lift || making.lift_beside { self.layout.n_q * self.layout.n } else { 0 };
         self.lift.clear();
         self.lift.resize(lift_len, C64::ZERO);
         self.deviation = [0.0; 2];

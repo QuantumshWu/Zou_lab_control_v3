@@ -348,7 +348,10 @@ impl Model {
         Ok(work)
     }
     /// The node at (r, κ, t) from the model's pool (spec 13 §8, §9): off the tables, or the point fold where they
-    /// refuse (counted) or were not bought. Guarantee: the split applied when the model splits. Work: `Node::work()`.
+    /// refuse (counted) or were not bought. Guarantee: the split applied when the model splits; with
+    /// `Making::lift_beside` the lift, its tail and bound the lift alone's at this point (on the tables made in the
+    /// same pass, `tables::read::lift_beside`; on the point fold the lift alone's own node, its lift handed over).
+    /// Work: `Node::work()`.
     pub fn node(&self, r: Vec3, kappa: Vec3, t: f64, making: Making) -> Result<NodeRef, String> {
         let _step = crate::lean::StepNode::enter(making.lean);
         // The parts (`motion_core::parts`): per beam, the table's lookup, the point fold where it refused.
@@ -365,13 +368,26 @@ impl Model {
                 node.work += w;
                 return Ok(node);
             }
-            let made = self.point_node(r, kappa, t, making);
+            let made = self.point_node_beside(r, kappa, t, making);
             parts::mark(Part::PointFold, t2);
             return made;
         }
-        let made = self.point_node(r, kappa, t, making);
+        let made = self.point_node_beside(r, kappa, t, making);
         parts::mark(Part::PointFold, t0);
         made
+    }
+    /// The point fold's node with `Making::lift_beside` honoured: the node without it, and the lift, its tail and
+    /// work from the lift alone's own node at the point (`Making::lift_only`, off the tables the full lifted node).
+    fn point_node_beside(&self, r: Vec3, kappa: Vec3, t: f64, making: Making) -> Result<NodeRef, String> {
+        if !making.lift_beside {
+            return self.point_node(r, kappa, t, making);
+        }
+        let mut node = self.point_node(r, kappa, t, Making { lift_beside: false, ..making })?;
+        let alone = self.point_node(r, kappa, t, Making { lift: true, lift_only: true, ..Making::default() })?;
+        node.lift.clone_from(&alone.lift);
+        node.lift_tail = alone.lift_tail;
+        node.work += alone.work;
+        Ok(node)
     }
     /// The point fold's node at (r, κ, t) on the new path (spec 12 §7): a node from the model's pool,
     /// filled by `fold::point_into` with this thread's `FoldScratch`; split in place where the model splits (B13,

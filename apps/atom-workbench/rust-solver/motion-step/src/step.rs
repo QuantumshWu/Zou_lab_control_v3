@@ -221,8 +221,8 @@ impl<'m> Context<'m> {
     /// node's. P's rows sum to 1, all to the reading's weight w = T/‖x‖² ≥ 1 (T = ‖x‖² + ‖Lx‖²): the reading is the
     /// diagonal of M·yy†·M†, y = x/‖x‖, M = [1; L] -- linear in yy†, so the estimators' ratio of means is the
     /// ensemble's own (`motion_stats::estimate`, FINAL §2.6), whatever the photons' polarization basis.
-    /// Precondition: the node made with `Making { lift: true }` (a reading step's lift node, made apart from the step's
-    /// own lean node at the same point, the lift alone: `lift_only`); without a lift Q's rows are zero and w = 1.
+    /// Precondition: the node made with the lift (a reading step's lean node with the lift beside it,
+    /// `Making::lift_beside`: the lift alone's at the same point); without a lift Q's rows are zero and w = 1.
     /// With them the bound the lift's tail ε (`Node::lift_tail`, per element) puts on the reading: |δ(Lx)_q| ≤
     /// d = ε·Σ_p|x_p|, so a Q row moves by δr_q ≤ (2|(Lx)_q| + d)·d/‖x‖² and the weight by Σ_q δr_q; the bound taken is
     /// max_q δr_q + Σ_q δr_q (P's rows δr = 0), what a ratio of means over weights ≥ 1 moves by per reading
@@ -312,20 +312,12 @@ impl Step {
         let mut work = w_ref.0;
         let mut kernel_err = 0.0f64;
         // The step's node is the lean one (`Making::lean`), the same whether the step reads or not (FINAL §2.5: the
-        // readings are bystanders); every other node of the process is the full one. A reading step makes the lift
-        // apart, at the same point: the lift alone (`Making::lift_only`, LIMIT_A §4.3), what the shown rows read.
-        let mid = model.node(rh, kh, tm, Making { lean: true, ..Making::default() }).map_err(StepError::Failed)?;
+        // readings are bystanders); every other node of the process is the full one. A reading step takes the lift
+        // beside it, at the same point (`Making::lift_beside`): the lift alone's (LIMIT_A §4.3), what the shown rows
+        // read, made on the point's numbers the node made already.
+        let mid = model.node(rh, kh, tm, Making { lean: true, lift_beside: !stops.is_empty(), ..Making::default() }).map_err(StepError::Failed)?;
         work += mid.work().0;
         tp = parts::mark(Part::Node, tp);
-        let lifted = if stops.is_empty() {
-            None
-        } else {
-            let l = model.node(rh, kh, tm, Making { lift: true, lift_only: true, ..Making::default() }).map_err(StepError::Failed)?;
-            work += l.work().0;
-            tp = parts::mark(Part::Lift, tp);
-            Some(l)
-        };
-        let shown = lifted.as_ref().unwrap_or(&mid);
         let (n, slots) = (mid.dimension(), mid.beats().len());
         let beats: Vec<f64> = mid.beats().iter().map(|b| b.value).collect();
         let at_middle: Vec<C64> = beats.iter().map(|b| C64::cis(-b * tm)).collect();
@@ -387,14 +379,15 @@ impl Step {
         // nodes (no active slot, or every entry off) the walk is the closed form: y constant, every state and norm exact.
         let x_start = x0.clone();
         let whole_in = StepIn { n, blocks: &ctx.blocks, g0: &g0, gk: active.iter().map(|&k| (mid.generator(k), nu[k], phase(k, -0.5))).collect(), grads: grads.clone(), tau, x0: &x_start, tol };
+        // the set-up ends where the kernel begins: its decomposition and walk are their own parts, not the set-up's
+        tp = parts::mark(Part::SetUp, tp);
         let points = KERNELS.with(|kk| {
             let kern = &mut *kk.borrow_mut();
-            let q = parts::now();
             kern.decompose(&whole_in);
             kern.terms(&whole_in);
-            let q = parts::mark(Part::Decomposition, q);
+            tp = parts::mark(Part::Decomposition, tp);
             kern.walk(&whole_in);
-            parts::mark(Part::CoupledKernel, q);
+            tp = parts::mark(Part::CoupledKernel, tp);
             kern.points
         });
         let cubes: usize = ctx.blocks.iter().map(|b| b.len().pow(3)).sum();
@@ -452,7 +445,7 @@ impl Step {
                     kern.x_at(&whole_in, s, &mut buf);
                     back(&centre, &mut buf, s);
                     q = parts::mark(Part::StatesAt, q);
-                    let (rows, lifted, _) = ctx.rows(shown, &buf);
+                    let (rows, lifted, _) = ctx.rows(&mid, &buf);
                     reads.push((rows, lifted));
                     q = parts::mark(Part::Readings, q);
                     next_stop += 1;
@@ -563,7 +556,7 @@ impl Step {
             }
         }
         if next_stop < stops.len() {
-            let (rows, lifted, _) = ctx.rows(shown, &x_a);
+            let (rows, lifted, _) = ctx.rows(&mid, &x_a);
             for &t in &stops[next_stop..] {
                 readings.push(Bystander { t, rows: rows.clone(), lifted });
             }

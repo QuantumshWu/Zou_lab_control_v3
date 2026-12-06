@@ -56,7 +56,6 @@ pub enum Part {
     // The step (motion-step `step.rs`, `Step::attempt_kernel`).
     ReferenceFlow,
     Node,
-    Lift,
     SetUp,
     Decomposition,
     ClosedPrepare,
@@ -98,10 +97,9 @@ pub enum Part {
 
 impl Part {
     /// Every part, in its rows' order (a part's row is its place here: `Part::row`).
-    pub const ALL: [Part; 37] = [
+    pub const ALL: [Part; 36] = [
     Part::ReferenceFlow,
     Part::Node,
-    Part::Lift,
     Part::SetUp,
     Part::Decomposition,
     Part::ClosedPrepare,
@@ -142,8 +140,7 @@ impl Part {
     pub fn name(self) -> &'static str {
         match self {
             Part::ReferenceFlow => "step: reference half flow",
-            Part::Node => "step: node (lean, whole model.node)",
-            Part::Lift => "step: lifted node for the readings (the lift alone, whole model.node)",
+            Part::Node => "step: node (lean, the lift beside it on a reading step; whole model.node)",
             Part::SetUp => "step: set-up (slots, prediction, frame, hazard)",
             Part::Decomposition => "kernel: decomposition",
             Part::ClosedPrepare => "kernel: closed form prepared",
