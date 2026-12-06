@@ -236,7 +236,7 @@ fn pending(schedule: &Schedule, accounting: &Accounting, tally: &Tally, outputs:
     let rate = runs.iter().map(|(_, o)| o.deviation.1).sum::<f64>() / n as f64 / schedule.end;
     let kinetic = 0.5 * hbar_over_mass * accounting.model.reach().kappa_escape.powi(2);
     let dropped = &accounting.model.structure().dropped_bound;
-    let slopes = Slopes::of(tally, schedule, outputs);
+    let slopes = Slopes::of(tally, outputs);
     let mut pending = Vec::new();
     for (k, o) in outputs.iter().enumerate() {
         if o.t == 0.0 {

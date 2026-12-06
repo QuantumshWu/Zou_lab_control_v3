@@ -22,7 +22,6 @@
 //! - **Booked**: X̄·|ŝ_j*| in the strict part; X̄·√(Var_j* + b_j*²), the slope's own error, in the look's
 //!   statistics (`product::pending`): the estimate's SE and it in quadrature.
 
-use crate::observe::Schedule;
 use crate::tally::Tally;
 use motion_stats::Outputs;
 use rayon::prelude::*;
@@ -35,20 +34,14 @@ pub(crate) struct Slopes {
 }
 
 impl Slopes {
-    /// The slopes of the tally's rows and loss at the schedule's outputs (`outputs` the tally's own). Work: none
-    /// counted (the ledger's).
-    pub fn of(tally: &Tally, schedule: &Schedule, outputs: &[Outputs]) -> Slopes {
+    /// The slopes of the tally's rows and loss at its outputs (`outputs` the tally's own: their times and rows).
+    /// Work: none counted (the ledger's).
+    pub fn of(tally: &Tally, outputs: &[Outputs]) -> Slopes {
         let times: Vec<f64> = outputs.iter().map(|o| o.t).collect();
         let rows = outputs.first().map_or(0, |o| o.rows.len());
-        // per time, per series (all, then each group left out), the quantities' values
-        let per_time: Vec<Vec<Vec<f64>>> = times
-            .par_iter()
-            .map(|&t| {
-                let (all, leaves, _) = tally.leaves(t, &schedule.context);
-                let values = |o: &Outputs| o.rows.iter().map(|e| e.value).chain([o.loss.value]).collect::<Vec<f64>>();
-                std::iter::once(&all).chain(leaves.iter()).map(values).collect()
-            })
-            .collect();
+        // per time, per series (all, then each group left out), the quantities' values (`Tally::rows_and_loss_leaves`:
+        // the estimators' own values, without their axes or statistics)
+        let per_time: Vec<Vec<Vec<f64>>> = times.par_iter().map(|&t| tally.rows_and_loss_leaves(t)).collect();
         let series = per_time.first().map_or(0, |s| s.len());
         let of = (0..rows + 1)
             .into_par_iter()

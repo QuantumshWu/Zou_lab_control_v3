@@ -208,6 +208,22 @@ fn tails_through_the_incomplete_gamma() {
     assert!(close(student_t_quantile(f64::INFINITY, 0.025), 1.959_963_984_540_054_5, 1e-13));
 }
 
+/// The rows and the loss alone, all and each group left out, are bit for bit `estimate_leaves`'s values of them.
+#[test]
+fn the_rows_and_loss_leaves_are_the_leaves_values() {
+    let mut sums = GroupSums::new(4);
+    // four groups, a lost one among them, and a fifth read with no observation
+    for i in 0..12 {
+        sums.add(&if i % 5 == 4 { Observation { status: Status::Lost, ..linear(i % 4, 0.0, 0.0) } } else { linear(i % 4, (i as f64).sin(), 0.2) });
+    }
+    let context = Context { hbar_over_mass: 0.5, trap_frequencies: [1.0, 2.0, 0.5] };
+    let (all, leaves, _) = sums.estimate_leaves(5.0, 5, &context);
+    let light = sums.rows_and_loss_leaves(5);
+    let values = |o: &Outputs| o.rows.iter().map(|e| e.value).chain([o.loss.value]).collect::<Vec<f64>>();
+    let want: Vec<Vec<f64>> = std::iter::once(&all).chain(&leaves).map(values).collect();
+    assert_eq!(light, want);
+}
+
 /// A leave-out of `estimate_leaves` is the outputs of the observations without that group (renumbered), to the
 /// round-off of the sums' order: the loss, the rows, T per axis and in total.
 #[test]
