@@ -11,12 +11,12 @@ pub(crate) fn trajectory(number: u64, end: f64) -> Trajectory {
 
 /// An outcome of a fate with its readings, work and photons.
 pub(crate) fn outcome(fate: Fate, readings: Vec<Reading>, work: f64, jumps: u64, photon_k2: f64) -> Outcome {
-    Outcome { readings, deviation: (0.0, 0.0), work: Work(work), fate, steps: 0, refused: 0, jumps, photon_k2, walked: motion_model::Walked::default() }
+    Outcome { readings, deviation: (0.0, 0.0), work: Work(work), fate, steps: 0, refused: 0, jumps, photon_k2, photons: [0; motion_step::LINES], walked: motion_model::Walked::default() }
 }
 
 /// A reading at t with the given rows and κ, no windows.
 pub(crate) fn reading(t: f64, rows: Vec<f64>, kappa: [f64; 3]) -> Reading {
-    Reading { t, rows, r: [0.0; 3], kappa, deviation: (0.0, 0.0), lifted: 0.0, windows: [None, None, None] }
+    Reading { t, rows, r: [0.0; 3], kappa, deviation: (0.0, 0.0), lifted: 0.0, photons: [0; motion_step::LINES], windows: [None, None, None] }
 }
 
 /// The tally of runs read at `times` (no t = 0, no distributions).

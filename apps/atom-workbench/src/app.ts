@@ -37,7 +37,8 @@ import type {Analysis,AxisName,Direction,DynamicsSettings,DetuningUnit,Frequency
 import type {ApproximationLedger,Distributions,DynamicsResult,SolveStage} from './solver-types.js';
 import {SEMICLASSICAL_REGIME} from './solver-types.js';
 import {MOTION_AXES,motionRefusal,motionRequest,motionTemperatureReading,setMotionTemperature} from './motion.js';
-import {AXIS_INKS,MOTION_INKS,TOTAL_INK,TOTAL_WIDTH,bindDistribution,bindSeries,distributionChart,distributions,lengthText,motionSeries,rootMeanSquare,seriesChart} from './motion-chart.js';
+import {AXIS_INKS,MOTION_INKS,PHOTON_INKS,PHOTON_TOTAL_WIDTH,TOTAL_INK,TOTAL_WIDTH,bindDistribution,bindSeries,distributionChart,distributions,lengthText,motionSeries,photonSeries,placeOnTitleRow,rootMeanSquare,seriesChart} from './motion-chart.js';
+import type {PhotonMode} from './motion-chart.js';
 import {keepTweezer,setTweezer,tweezerOf,tweezerRefusal} from './tweezer.js';
 import {DynamicsClient,type SolverFailureRecord} from './solver-client.js';
 import {startupScene,validateScene} from './scene-file.js';
@@ -76,7 +77,7 @@ let populationMode:'mean'|'time'='mean',populationTimeIndex=-1,populationScale:'
 /** 布居演化 with motion: what its chart shows, and the listed time (an index into the shown
  * distribution's samples) a distribution is compared at, if any. */
 type MotionView='populations'|'temperature'|'momentum'|'position';
-let motionView:MotionView='populations',motionCompare:number|undefined;
+let motionView:MotionView='populations',motionCompare:number|undefined,photonMode:PhotonMode='interval';
 let spaceRenderer:ReturnType<typeof renderSpace3D>|undefined;const spaceMount=document.createElement('div');spaceMount.className='retained-space-view';
 let stateLabels:StateLabels={},dirty=false,renderCount=0;
 let latestAnalysis:Analysis,analysisError='',solverError='',solverBusy=false,solverQueued=false,solverRevision=0,requestedKey='',solverTimer=0,solverWallMs=0,controlsKey='',renderedPopulationKey='';
@@ -1375,6 +1376,11 @@ const distributionAxisControl=new Segmented(value=>{distributionAxis=Number(valu
 distributionAxisControl.setChoices(MOTION_AXES.map((axis,k)=>[String(k),axis]));
 distributionAxisControl.root.id='distribution-axis';distributionAxisControl.root.setAttribute('aria-label','分布的坐标轴');
 $('motion-toolbar').append(distributionAxisControl.root,distributionCompare,distributionTime,distributionTimeValue);
+/** 温度与 n̄ with a result's photons: their panel per time interval (the default) or cumulative, switched on the panel's
+ * own title row (motion-chart.ts `placeOnTitleRow`); a display only, no new solve. */
+const photonModeControl=new Segmented(value=>{photonMode=value as PhotonMode;update();});
+photonModeControl.setChoices([['interval','每个时间段'],['cumulative','累计']]);
+photonModeControl.root.id='photon-mode';photonModeControl.root.setAttribute('aria-label','光子数：每个时间段或累计');
 /** The toolbar of the distributions drawn, listed at `listed`'s samples: the axis they are along,
  * and 对比时刻 when a time before the last is listed. */
 function distributionToolbar(listed:Pick<Distributions,'samples'>|undefined,timesUs:readonly number[]):void{
@@ -1408,6 +1414,7 @@ function renderDynamics(a:Analysis):void{
   const stopped=stoppedHere(),waiting=`<div class="empty-state">${currentSolverError()?esc(solverText(currentSolverError())):stopped?'计算已停止':'正在求解当前场景…'}</div>`;
   motionViewControl.root.hidden=!motionOn();motionViewControl.setCurrent(shown);keepPlace(populationScaleControl.root,shown==='populations');
   const distribution=shown==='momentum'||shown==='position'?shown:undefined;
+  const photons=!refusal&&shown==='temperature'&&motion?photonSeries(motion,photonMode,raw!.timesUs,d.durationUnit):undefined;
   distributionToolbar(!refusal&&motion&&distribution?distributions(motion,distribution,distributionAxis):undefined,raw?.timesUs??[]);
   const reference=motion?.classical.map(inside=>!inside),referenceLegend=reference?.some(Boolean)?`<span class="population-legend accuracy-legend" title="${esc(REFERENCE_WORDS)}"><span class="accuracy-swatch reference-swatch" aria-hidden="true"></span>验证范围之外（k_BT &lt; ${SEMICLASSICAL_REGIME}ħω），仅供参考</span>`:'';
   const flagged=motion?.approximations.flagged,flaggedLegend=flagged?`<span class="population-legend flagged-legend">${esc(flagged)}</span>`:'';
@@ -1415,10 +1422,14 @@ function renderDynamics(a:Analysis):void{
   const caption=(markup:string)=>{if($('population-caption').innerHTML!==markup)$('population-caption').innerHTML=markup;};
   if(refusal){host.innerHTML=`<div class="empty-state error" role="alert">${esc(refusal)}</div>`;caption('');return;}
   if(shown==='temperature'){
-    const series=motion&&motionSeries(motion);
+    const series=motion&&motionSeries(motion,photons);
     host.innerHTML=series?seriesChart(raw!.timesUs,series,d.durationUnit,marks):waiting;if(series)unbindPopulation=bindSeries(host,raw!.timesUs,series,d.durationUnit,marks);
-    caption(!motion?'':MOTION_AXES.map(axis=>legendEntry(AXIS_INKS[axis],`${axis} 轴`)).join('')+legendEntry(TOTAL_INK,'总温度（三轴的平均）',false,TOTAL_WIDTH)+
-      '<span class="population-legend">上：温度 T = m·Var(v)/k_B，悬停读数：总温度 ± 总误差，各轴 T ± 统计区间；下：n̄</span>'+referenceLegend+flaggedLegend);return;
+    // With photons: their switch on their panel's title row, their legend after the temperature's, the middle panel
+    // named in the guide.
+    if(photons){photonModeControl.setCurrent(photonMode);placeOnTitleRow(host,photons.id,photonModeControl.root);}
+    const photonLegend=photons?legendEntry(PHOTON_INKS.D2,'780 nm 光子（D2）')+legendEntry(PHOTON_INKS.D1,'795 nm 光子（D1）')+legendEntry(TOTAL_INK,'总光子数（780 + 795）',false,PHOTON_TOTAL_WIDTH):'';
+    caption(!motion?'':MOTION_AXES.map(axis=>legendEntry(AXIS_INKS[axis],`${axis} 轴`)).join('')+legendEntry(TOTAL_INK,'总温度（三轴的平均）',false,TOTAL_WIDTH)+photonLegend+
+      `<span class="population-legend">上：温度 T = m·Var(v)/k_B，悬停读数：总温度 ± 总误差，各轴 T ± 统计区间；${photons?'中：发射的光子数，每个原子平均（含已丢失的）；':''}下：n̄</span>`+referenceLegend+flaggedLegend);return;
   }
   if(distribution){
     // A listed time outside the validated regime is a reference only: said in its legend.

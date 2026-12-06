@@ -26,7 +26,7 @@ import {FULL_MODEL_SCHEMA,HTTP_PROTOCOL,NATIVE_PROTOCOL} from '../dist/js/atom-w
 import {prepareNativeSolve} from '../scripts/native-protocol.mjs';
 import {populationChart,populationColor} from '../dist/js/atom-workbench/src/population-chart.js';
 import {LOSS_CURVE,withPopulationGroups} from '../dist/js/atom-workbench/src/population-selection.js';
-import {TEMPERATURE_WINDOW,TOTAL_INK,TOTAL_WIDTH,lineReading,motionSeries,seriesChart} from '../dist/js/atom-workbench/src/motion-chart.js';
+import {PHOTON_INKS,PHOTON_TOTAL_WIDTH,TEMPERATURE_WINDOW,TOTAL_INK,TOTAL_WIDTH,lineReading,motionSeries,photonSeries,seriesChart} from '../dist/js/atom-workbench/src/motion-chart.js';
 import {MOTION_DIAGNOSTICS,motionBlock,motionResult,v4Result} from './native-result.mjs';
 import {spherical} from './directions.mjs';
 import {existsSync,readFileSync} from 'node:fs';
@@ -487,6 +487,37 @@ test('a panel with a line below zero (n̄ under ½ quantum: the readings admit i
   const zero=ticks.find(t=>t[1]==='0')[0]-4;assert.ok(Math.abs(zero-(300-.5/2*88))<1e-9,`${zero}`);
 });
 
+test('the photons: a panel between T and n̄ where the result carries them, 780 nm, 795 nm and their sum per atom, per time interval or cumulative; an older result has none',()=>{
+  const photons={D2:[0,12,30],D1:[0,1,1.5]},result=readMotion(d=>{d.motion.photonsPerAtom=structuredClone(photons);});
+  assert.deepEqual(result.motion.photonsPerAtom,photons);
+  // Per interval (the default): a sample's count less the one before; none at the first sample, which has none before it.
+  const interval=photonSeries(result.motion,'interval',result.timesUs,'ms');
+  assert.deepEqual(interval.lines.map(l=>[l.name,l.ink,l.width,l.values]),[['780 nm 光子（D2）',PHOTON_INKS.D2,undefined,[null,12,18]],['795 nm 光子（D1）',PHOTON_INKS.D1,undefined,[null,1,.5]],['总光子数',TOTAL_INK,PHOTON_TOTAL_WIDTH,[null,13,18.5]]]);
+  assert.deepEqual(interval.lines.map(l=>!!l.under),[false,false,true]);assert.ok(PHOTON_TOTAL_WIDTH>2);
+  assert.match(interval.title,/^每个时间段发射的光子数（Δt = 5 ms；每个原子平均，含已丢失的）$/);
+  const cumulative=photonSeries(result.motion,'cumulative',result.timesUs,'ms');
+  assert.deepEqual(cumulative.lines.map(l=>l.values),[[0,12,30],[0,1,1.5],[0,13,31.5]]);assert.match(cumulative.title,/^自 t = 0 起累计发射的光子数（每个原子平均，含已丢失的）$/);
+  assert.equal(lineReading(interval.lines[2],1,interval.unit),'13');assert.equal(lineReading(interval.lines[0],0,interval.unit),'无读数');
+  // The panels: T, the photons, n̄ -- each next 88 high and 36 below the one before, the chart as tall as they need.
+  const series=motionSeries(result.motion,interval),chart=seriesChart(result.timesUs,series,'ms');
+  assert.deepEqual(series.map(s=>s.id),['temperature','photons','occupation']);assert.match(chart,/viewBox="0 0 800 479"/);
+  const titles=[...chart.matchAll(/<text x="64" y="(\d+)" [^>]*>([^<]+)<\/text>/g)].filter(m=>m[2].length>6).map(m=>[Number(m[1]),m[2].slice(0,6)]);
+  assert.deepEqual(titles,[[19,'温度 T /'],[204,'每个时间段发'],[328,'平均振动量子']]);
+  assert.match(chart,new RegExp(`stroke="${PHOTON_INKS.D2}" stroke-width="2" data-series-id="photons-0"`));
+  // The sum wider and beneath its two (drawn first), so a part equal to it is seen along its middle; the panel's title
+  // named for the switch on its row.
+  const drawn=[...chart.matchAll(/data-series-id="(photons-\d)"/g)].map(m=>m[1]);
+  assert.deepEqual([...new Set(drawn)],['photons-2','photons-0','photons-1']);
+  assert.match(chart,new RegExp(`stroke="${TOTAL_INK}" stroke-width="${PHOTON_TOTAL_WIDTH}" data-series-id="photons-2"`));
+  assert.match(chart,/<text x="64" y="204" [^>]*data-panel-title="photons"/);
+  // An older result (no photonsPerAtom): no panel, the two of before; a count below zero or not 0 at t = 0 is refused.
+  const older=readMotion();assert.equal(older.motion.photonsPerAtom,undefined);assert.equal(photonSeries(older.motion,'interval',older.timesUs),undefined);
+  assert.deepEqual(motionSeries(older.motion,undefined).map(s=>s.id),['temperature','occupation']);assert.match(seriesChart(older.timesUs,motionSeries(older.motion),'ms'),/viewBox="0 0 800 355"/);
+  assert.throws(()=>readMotion(d=>{d.motion.photonsPerAtom={D2:[0,-1,2],D1:[0,0,0]};}),/运动结果/);
+  assert.throws(()=>readMotion(d=>{d.motion.photonsPerAtom={D2:[1,2,3],D1:[0,0,0]};}),/运动结果/);
+  assert.throws(()=>readMotion(d=>{d.motion.photonsPerAtom={D2:[0,1,2]};}),/运动结果/);
+});
+
 test('the examples: three scenes of the atom moving in its designated tweezer from |2,+2⟩ at 100 μK on D2; a retro-reflection is the app\'s mirror',()=>{
   assert.deepEqual(EXAMPLES.map(e=>e.key),['pgc3d','probe','pgc1d']);assert.equal(STARTUP_EXAMPLE,'pgc3d');
   assert.throws(()=>exampleScene('three'),/没有示例/);
@@ -520,13 +551,22 @@ test('the examples: three scenes of the atom moving in its designated tweezer fr
   assert.deepEqual(laser(probe,'repump').frequency,D2(1,2,0));
   // Its repump across the tweezer (x) and the field's axis (z): along +y, π -- the lab's, as in the 1D PGC scene.
   assert.deepEqual([vector(probe,'repump'),weights(probe,'repump')],[[0,1,0],[0,1,0]]);
-  // 1D PGC in the field: B along +z; the probe σ+ along it and the PGC beam σ− against it, of the probe's power and waist,
-  // red of it by the |2,m⟩ → |2,m+2⟩ splitting -- the Raman resonance of the pair for the atom at rest.
-  const field=scenes.pgc1d,[f,g]=['probe','pgc'].map(id=>laser(field,id));
+  // 1D PGC in the field, the lab's: B along +z; the probe at 100 μW (typed in μW), along +z tilted 5° toward the tweezer's
+  // axis +x -- shown and edited as θ′ = 5°, φ′ = 0 from +z --, circular about its own k (σ+ on B but for the tilt's
+  // share), and the PGC beam against it, circular of the probe's handedness about its own k (σ− on B but for the tilt's),
+  // of the probe's power and waist, red of it by the |2,m⟩ → |2,m+2⟩ splitting -- the Raman resonance of the pair for
+  // the atom at rest. A circular beam at θ from B: σ± (1 ± cos θ)²/4, π sin²θ/2.
+  const field=scenes.pgc1d,[f,g]=['probe','pgc'].map(id=>laser(field,id)),tilt=PGC1D.tiltDeg*Math.PI/180;
+  assert.deepEqual([PGC1D.powerMW,PGC1D.tiltDeg],[.1,5]);
   assert.deepEqual([field.fields[0].magnitudeG,directionVector(field.fields,field.fields[0].direction)],[PGC1D.fieldG,[0,0,1]]);
   assert.deepEqual(mirrors(field).map(([id,of])=>[id,of]),[['probe',null],['pgc',null],['tweezer',null],['repump',null]]);
-  assert.deepEqual([weights(field,'probe'),weights(field,'pgc'),weights(field,'tweezer'),vector(field,'probe'),vector(field,'pgc')],[[0,0,1],[1,0,0],[0,1,0],[0,0,1],[0,0,-1]]);
-  assert.deepEqual([f.frequency,g.frequency,g.powerMW,g.waistUm],[D2(2,3,LAB.probeOffsetMHz),D2(2,3,LAB.probeOffsetMHz-2*F2_LARMOR_MHZ_PER_G*PGC1D.fieldG),f.powerMW,f.waistUm]);
+  assert.deepEqual([f.direction,f.powerMW,f.powerUnit,f.waistUm],[{reference:{kind:'axis',axis:'+z'},thetaDeg:5,phiDeg:0},PGC1D.powerMW,'μW',LAB.probeWaistUm]);
+  assert.ok(Math.abs(laserIntensityMWcm2(f)-2*PGC1D.powerMW/(Math.PI*(LAB.probeWaistUm*1e-4)**2))<1e-9&&Math.abs(laserIntensityMWcm2(f)-6.366)<1e-3,`${laserIntensityMWcm2(f)} mW/cm²`);
+  assert.deepEqual([vector(field,'probe'),vector(field,'pgc')],[[Math.sin(tilt),0,Math.cos(tilt)],[-Math.sin(tilt),0,-Math.cos(tilt)]].map(v=>v.map(round)));
+  const circular=[(1-Math.cos(tilt))**2/4,Math.sin(tilt)**2/2,(1+Math.cos(tilt))**2/4];
+  for(const [id,expected] of [['probe',circular],['pgc',circular.slice().reverse()]])weights(field,id).forEach((w,q)=>assert.ok(Math.abs(w-expected[q])<1e-8,`${id}: ${weights(field,id)} against ${expected}`));
+  assert.deepEqual(weights(field,'tweezer'),[0,1,0]);
+  assert.deepEqual([f.frequency,g.frequency,g.powerMW,g.waistUm,laserIntensityMWcm2(g)],[D2(2,3,LAB.probeOffsetMHz),D2(2,3,LAB.probeOffsetMHz-2*F2_LARMOR_MHZ_PER_G*PGC1D.fieldG),f.powerMW,f.waistUm,laserIntensityMWcm2(f)]);
   // The repump across the tweezer (x) and the cooling pair (z): along +y, π.
   assert.deepEqual([vector(field,'tweezer'),vector(field,'repump'),weights(field,'repump'),laser(field,'repump').frequency],[[1,0,0],[0,1,0],[0,1,0],D2(1,2,0)]);
   const E=Object.fromEntries(analyze(field).ground.map(l=>[l.id,l.energyMHz])),raman=laserFrequencyMHz(f)-laserFrequencyMHz(g);

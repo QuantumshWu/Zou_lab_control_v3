@@ -23,7 +23,10 @@
 //! than two groups read it; the interval for the reference scripts alone, motion-solve/refs/check.mjs -- the app
 //! shows a lab axis's T with no error, under no target), and n̄; T_total and its total error (null where it has no
 //! look or the look is unread); the trap's frequencies; the loss; `classical`; the momentum and position distributions
-//! (an output with no atom held left out of their `samples`); the trajectories and the run's step. A held atoms' value
+//! (an output with no atom held left out of their `samples`); `photonsPerAtom`, per output the photons emitted per atom
+//! since t = 0 on the D2 line (780 nm) and the D1 line (795 nm), over every atom counted there, a lost one with what it
+//! emitted until its loss (motion-solve tally.rs `Tally::photons`; null where no trajectory is counted; under no target,
+//! no error; read by the app's photon panel, motion-chart.ts `photonSeries`); the trajectories and the run's step. A held atoms' value
 //! with no estimate -- T and T_total with fewer than two atoms held, n̄ with none -- is null with its error, never zero
 //! or the value before (the ledger's hints name those outputs). The ledger's totals (`motion_solve::Totals`) hold the
 //! populations' (absolute) and T's (relative to T), each null where no look of its kind has a number. No mean velocity
@@ -125,6 +128,8 @@ fn result(request: &Request, initial: &[f64], solution: &Solution, groups: &[lat
             "trapFrequencyKHz": json!({"x": solution.trap_frequency_khz[0], "y": solution.trap_frequency_khz[1], "z": solution.trap_frequency_khz[2]}),
             "lossProbability": solution.loss_probability, "classical": solution.classical.iter().map(|axes| axes.iter().all(|&inside| inside)).collect::<Vec<bool>>(),
             "momentum": distributions(&solution.velocity, "velocitiesMps"), "position": distributions(&solution.position, "positionsUm"),
+            "photonsPerAtom": {"D2": solution.photons_per_atom.iter().map(|p| p.map(|p| p[0])).collect::<Vec<_>>(),
+                "D1": solution.photons_per_atom.iter().map(|p| p.map(|p| p[1])).collect::<Vec<_>>()},
             "trajectories": solution.trajectories, "timeStepUs": solution.time_step_us}});
     if !beyond.is_empty() {
         result["populationAccuracy"]["beyond"] = json!(beyond);
@@ -308,7 +313,7 @@ mod tests {
         assert_eq!(totals.as_object().unwrap().len(), 2, "{totals}");
         assert!(out["diagnostics"].get("device").is_none() && out["diagnostics"].get("deviceNote").is_none());
         let motion = out["motion"].as_object().unwrap();
-        for key in ["temperatureUK", "temperatureTotalUK", "lossProbability", "classical", "momentum", "position", "trajectories", "timeStepUs", "trapFrequencyKHz"] {
+        for key in ["temperatureUK", "temperatureTotalUK", "lossProbability", "classical", "momentum", "position", "photonsPerAtom", "trajectories", "timeStepUs", "trapFrequencyKHz"] {
             assert!(motion.contains_key(key), "{key}");
         }
         for key in ["meanVelocityMps", "meanVelocityErrorMps", "meanVelocityTargetMps", "pushMps2", "pushErrorMps2", "pushTargetMps2"] {

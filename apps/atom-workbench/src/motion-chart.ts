@@ -1,5 +1,7 @@
-// Motion's charts (ui-design.md §6.20): two panels against time sharing one time axis -- the
-// temperature above n̄, a line per lab axis and the total temperature beside them -- and a
+// Motion's charts (ui-design.md §6.20): panels against time sharing one time axis -- the
+// temperature, a line per lab axis and the total temperature beside them, then, where the result
+// carries them, the emitted photons (780 nm, 795 nm and their sum, per interval or cumulative), then
+// n̄ -- and a
 // distribution along one axis -- of the velocity or of the position, as a density -- at the last
 // time and, when asked, at another listed time. Each reads actual samples only. The samples outside
 // the method's validated regime (or its approximation ledger) lie on a light grey band: a reference
@@ -7,7 +9,7 @@
 import type {DurationUnit,MotionAxis} from './types.js';
 import type {Distributions,MotionResult} from './solver-types.js';
 import {MOTION_AXES} from './motion.js';
-import {timeDisplayUnit} from './duration.js';
+import {durationText,timeDisplayUnit} from './duration.js';
 import {formatNumber} from './format.js';
 import {referenceBands,sampleMark} from './population-chart.js';
 
@@ -22,6 +24,13 @@ export const AXIS_INKS:Readonly<Record<MotionAxis,string>>={x:'#517FA6',y:'#B17D
 /** The total temperature's line: the text's dark ink and wider than an axis's, so it reads apart
  * from the three. */
 export const TOTAL_INK='#323130',TOTAL_WIDTH=3;
+/** The photons' lines: 780 nm (D2) and 795 nm (D1) in the palette's fourth and fifth (apart from the axes' three);
+ * their sum in the total's ink, wider and beneath them: where it equals one of its two (no light on the other line)
+ * that one runs along its middle and both are seen. */
+export const PHOTON_INKS={D2:'#99719B',D1:'#B36F72'} as const,PHOTON_TOTAL_WIDTH=5;
+/** How the photon panel reads: the photons emitted between each sample and the one before it (the default), or all
+ * emitted since t = 0. */
+export type PhotonMode='interval'|'cumulative';
 const GRID='#e1dfdd',INK='#6a6866',LEFT=64,RIGHT=778;
 
 /** A display unit: its name and the factor from the base unit. */
@@ -46,8 +55,9 @@ function ticksWithin(low:number,high:number,intervals:number):number[]{
 const digits=(n:number)=>formatNumber(n,{digits:4});
 
 /** A line of a panel: its name, its values (base units), its ink and width; with its error
- * per sample (`error`, base units; null where it has none), read in the cursor's readout as value ± error. */
-export interface Line {name:string;values:readonly (number|null)[];ink:string;width?:number;error?:readonly (number|null)[]}
+ * per sample (`error`, base units; null where it has none), read in the cursor's readout as value ± error. `under`:
+ * drawn beneath the panel's other lines (a sum that may equal one of its parts, seen around it). */
+export interface Line {name:string;values:readonly (number|null)[];ink:string;width?:number;error?:readonly (number|null)[];under?:boolean}
 /** A line's runs of samples it has a value at, as [first, last] sample indices: drawn apart, a sample it has none at
  * (a reading the engine could not make) a gap between them. */
 function runs(values:readonly (number|null)[]):[number,number][]{
@@ -62,14 +72,31 @@ const along=(axis:MotionAxis)=>`（${axis} 轴）`;
  * time t, one trap period of the axis, cut at t = 0 and kept centred there -- from 0 to 2t while t is under half a
  * period; t = 0 itself is that instant. */
 export const TEMPERATURE_WINDOW='各轴一个阱周期内的平均；t 不到半个周期时取 0 到 2t';
-/** The two panels of a motion result's time chart: T on each axis with the total temperature, above
- * n̄ on each axis (relative to the trap frequency the engine used along that axis). */
-export function motionSeries(motion:MotionResult):[Series,Series]{
+/** Who the photon counts average over (rust-solver/motion-solve tally.rs `photons`): every atom counted at the
+ * sample, an atom lost before it with the photons it had emitted until it was lost. */
+export const PHOTON_AVERAGE='每个原子平均，含已丢失的';
+/** The photon panel of a result with photons (`photonsPerAtom`, cumulative from t = 0): per line 780 nm, 795 nm and
+ * their sum, cumulative or per interval -- a sample's count less the sample before's, none at the first sample (it has
+ * none before it) or where either has none. `timesUs` and `timeUnit` name the interval. */
+export function photonSeries(motion:MotionResult,mode:PhotonMode,timesUs:readonly number[],timeUnit?:DurationUnit):Series|undefined{
+  const photons=motion.photonsPerAtom;if(!photons)return undefined;
+  const sum=photons.D2.map((x,i)=>x===null||photons.D1[i]===null?null:x+photons.D1[i]!);
+  const per=(values:readonly (number|null)[])=>mode==='cumulative'?[...values]:values.map((x,i)=>i===0||x===null||values[i-1]===null?null:x-values[i-1]!);
+  const lines:Line[]=[{name:'780 nm 光子（D2）',values:per(photons.D2),ink:PHOTON_INKS.D2},{name:'795 nm 光子（D1）',values:per(photons.D1),ink:PHOTON_INKS.D1},
+    {name:'总光子数',values:per(sum),ink:TOTAL_INK,width:PHOTON_TOTAL_WIDTH,under:true}];
+  const step=timesUs.length>1?durationText(timesUs[1]!-timesUs[0]!,timeUnit):'';
+  const title=mode==='cumulative'?`自 t = 0 起累计发射的光子数（${PHOTON_AVERAGE}）`:`每个时间段发射的光子数（Δt = ${step}；${PHOTON_AVERAGE}）`;
+  return {id:'photons',name:'光子数',title,lines,unit:{name:'',factor:1}};
+}
+/** The panels of a motion result's time chart: T on each axis with the total temperature; the photons where the
+ * result carries them (`photonSeries`); n̄ on each axis (relative to the trap frequency the engine used along that
+ * axis) at the bottom. */
+export function motionSeries(motion:MotionResult,photons?:Series):Series[]{
   // A lab axis's T is shown alone, with no error: it is under no target; the total T is, its total error read beside it.
   const temperature:Line[]=[...MOTION_AXES.map((axis,k)=>({name:`T${along(axis)}`,values:motion.temperatureUK[k]!,ink:AXIS_INKS[axis]})),
     {name:'总温度',values:motion.temperatureTotalUK,ink:TOTAL_INK,width:TOTAL_WIDTH,error:motion.temperatureTotalErrorUK}];
   return [{id:'temperature',name:'温度 T',title:`温度 T / μK（${TEMPERATURE_WINDOW}）`,lines:temperature,unit:{name:'μK',factor:1}},
-    {id:'occupation',name:'n̄',title:`平均振动量子数 n̄ = m⟨v²⟩/ħω − ½（各轴阱底处的阱频 ω/2π：${MOTION_AXES.map((axis,k)=>`${axis} ${digits(motion.trapFrequencyKHz[k]!)}`).join('、')} kHz）`,
+    ...(photons?[photons]:[]),{id:'occupation',name:'n̄',title:`平均振动量子数 n̄ = m⟨v²⟩/ħω − ½（各轴阱底处的阱频 ω/2π：${MOTION_AXES.map((axis,k)=>`${axis} ${digits(motion.trapFrequencyKHz[k]!)}`).join('、')} kHz）`,
       lines:MOTION_AXES.map((axis,k)=>({name:`n̄${along(axis)}`,values:motion.meanOccupation[k]!,ink:AXIS_INKS[axis]})),unit:{name:'',factor:1}}];
 }
 /** A panel: its series, its vertical span and ticks (display units), and where a value goes. */
@@ -81,28 +108,46 @@ function panel(series:Series,top:number,bottom:number):Panel{
   const marks=Array.from({length:Math.round((high-low)/step)+1},(_,k)=>low+k*step);
   return {series,top,bottom,ticks:marks,y:v=>bottom-(v*factor-low)/(high-low)*(bottom-top)};
 }
-interface SeriesLayout {panels:[Panel,Panel];unit:{name:DurationUnit;factor:number};x:(t:number)=>number}
-function seriesLayout(timesUs:readonly number[],series:readonly [Series,Series],timeUnit?:DurationUnit):SeriesLayout{
-  const span=timesUs.at(-1)!-timesUs[0]!;
-  return {panels:[panel(series[0],32,176),panel(series[1],212,300)],unit:timeDisplayUnit(timesUs.at(-1)!,timeUnit),x:t=>LEFT+(t-timesUs[0]!)/span*(RIGHT-LEFT)};
+interface SeriesLayout {panels:Panel[];unit:{name:DurationUnit;factor:number};x:(t:number)=>number;height:number}
+/** The first panel 144 high from 32, each next 88 high, 36 below the one before (room for its title); the time axis's
+ * labels below the last, the chart as tall as they need (355 with two panels, the other charts' height). */
+function seriesLayout(timesUs:readonly number[],series:readonly Series[],timeUnit?:DurationUnit):SeriesLayout{
+  const span=timesUs.at(-1)!-timesUs[0]!,panels:Panel[]=[];
+  series.forEach((s,k)=>{const top=k===0?32:panels[k-1]!.bottom+36;panels.push(panel(s,top,top+(k===0?144:88)));});
+  return {panels,unit:timeDisplayUnit(timesUs.at(-1)!,timeUnit),x:t=>LEFT+(t-timesUs[0]!)/span*(RIGHT-LEFT),height:panels.at(-1)!.bottom+55};
 }
 const line=(x1:number,y1:number,x2:number,y2:number,attrs='')=>`<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" ${attrs}/>`;
 const text=(x:number,y:number,label:string,attrs='')=>`<text x="${x}" y="${y}" font-size="12" fill="${INK}" ${attrs}>${esc(label)}</text>`;
 const polyline=(xs:readonly number[],ys:readonly number[],ink:string,attrs='',width=2)=>`<polyline points="${xs.map((x,i)=>`${x.toFixed(4)},${ys[i]!.toFixed(4)}`).join(' ')}" fill="none" stroke="${ink}" stroke-width="${width}" ${attrs}/>`;
-const svg=(cls:string,label:string,body:string)=>`<svg class="chart-svg ${cls}" viewBox="0 0 800 355" xmlns="${SVG}" role="img" tabindex="0" aria-label="${esc(label)}" font-family="Segoe UI, Microsoft YaHei UI, sans-serif" style="fill:#323130;outline:none">${body}</svg>`;
+const svg=(cls:string,label:string,body:string,height=355)=>`<svg class="chart-svg ${cls}" viewBox="0 0 800 ${height}" xmlns="${SVG}" role="img" tabindex="0" aria-label="${esc(label)}" font-family="Segoe UI, Microsoft YaHei UI, sans-serif" style="fill:#323130;outline:none">${body}</svg>`;
 
 /** What a series chart marks on its samples: those outside the validated regime (a reference only). */
 export interface SeriesMarks {reference?:readonly boolean[]}
 /** The panels on the result's samples, a line per series line, the samples outside the validated
  * regime on their band behind each panel. */
-export function seriesChart(timesUs:readonly number[],series:readonly [Series,Series],timeUnit?:DurationUnit,marks:SeriesMarks={}):string{
-  const g=seriesLayout(timesUs,series,timeUnit),xs=timesUs.map(g.x);
+export function seriesChart(timesUs:readonly number[],series:readonly Series[],timeUnit?:DurationUnit,marks:SeriesMarks={}):string{
+  const g=seriesLayout(timesUs,series,timeUnit),xs=timesUs.map(g.x),last=g.panels.at(-1)!;
   let body=referenceBands(xs,marks.reference,g.panels.map(p=>[p.top,p.bottom] as const));
   for(const p of g.panels)for(const v of p.ticks){const y=p.y(v/p.series.unit.factor);body+=line(LEFT,y,RIGHT,y,`stroke="${GRID}"`)+text(LEFT-12,y+4,digits(v),'text-anchor="end"');}
-  for(let i=0;i<=4;i++){const t=timesUs[0]!+(timesUs.at(-1)!-timesUs[0]!)*i/4;body+=text(g.x(t),g.panels[1].bottom+24,digits(t*g.unit.factor),'text-anchor="middle"');}
-  body+=text(LEFT,19,g.panels[0].series.title)+text(LEFT,g.panels[1].top-8,g.panels[1].series.title)+text(RIGHT,g.panels[1].bottom+47,`t / ${g.unit.name}`,'text-anchor="end"');
-  g.panels.forEach(p=>p.series.lines.forEach((l,k)=>{for(const [a,b] of runs(l.values))body+=polyline(xs.slice(a,b+1),l.values.slice(a,b+1).map(v=>p.y(v!)),l.ink,`data-series-id="${p.series.id}-${k}"`,l.width);}));
-  return svg('motion-series-svg',`${series.map(s=>s.name).join('与')}随时间的变化。移动指针读取采样值，方向键逐点查看。`,body+'<g class="motion-cursor" pointer-events="none" style="display:none"></g>');
+  for(let i=0;i<=4;i++){const t=timesUs[0]!+(timesUs.at(-1)!-timesUs[0]!)*i/4;body+=text(g.x(t),last.bottom+24,digits(t*g.unit.factor),'text-anchor="middle"');}
+  body+=g.panels.map((p,k)=>text(LEFT,k===0?19:p.top-8,p.series.title,`data-panel-title="${esc(p.series.id)}"`)).join('')+text(RIGHT,last.bottom+47,`t / ${g.unit.name}`,'text-anchor="end"');
+  // A line beneath the others (`under`) first; each keeps its index in its panel in its id.
+  g.panels.forEach(p=>[...p.series.lines.entries()].sort(([,a],[,b])=>Number(!!b.under)-Number(!!a.under)).forEach(([k,l])=>{for(const [a,b] of runs(l.values))body+=polyline(xs.slice(a,b+1),l.values.slice(a,b+1).map(v=>p.y(v!)),l.ink,`data-series-id="${p.series.id}-${k}"`,l.width);}));
+  return svg('motion-series-svg',`${series.map(s=>s.name).join('、')}随时间的变化。移动指针读取采样值，方向键逐点查看。`,body+'<g class="motion-cursor" pointer-events="none" style="display:none"></g>',g.height);
+}
+
+/** A control of one panel of the series chart in `host` (how it reads, e.g. the photons per interval or cumulative) on
+ * that panel's title row: placed in the host, its right edge at the plot's right, centred on the title and never below
+ * the panel's top. Placed anew on every draw of the chart (a resize draws it anew); taken out with no such panel. */
+export function placeOnTitleRow(host:HTMLElement,id:string,control:HTMLElement):void{
+  const svg=host.querySelector<SVGSVGElement>('svg.motion-series-svg'),title=svg?.querySelector(`[data-panel-title="${CSS.escape(id)}"]`);
+  if(!svg||!title){control.remove();return;}
+  if(control.parentElement!==host)host.append(control);
+  const outer=host.getBoundingClientRect(),bounds=svg.getBoundingClientRect(),words=title.getBoundingClientRect(),scale=bounds.width/800;
+  const dy=host.scrollTop-outer.top,dx=host.scrollLeft-outer.left,height=control.offsetHeight,panelTop=words.bottom+8*scale+dy;
+  control.style.position='absolute';control.style.zIndex='1';
+  control.style.top=`${Math.min((words.top+words.bottom)/2+dy-height/2,panelTop-height-1)}px`;
+  control.style.left=`${bounds.left+dx+RIGHT*scale-control.offsetWidth}px`;
 }
 
 /** The distribution kinds: the velocity (grid in m/s) and the position from the focus (grid in μm). */
@@ -150,14 +195,15 @@ function placeCard(host:HTMLElement,svg:SVGSVGElement,card:HTMLElement,xx:number
   card.style.maxWidth=`${Math.max(0,right?host.clientWidth-px-26:px-26)}px`;
   const width=card.offsetWidth;card.style.left=`${clamp(right?px+18:px-width-18,8,Math.max(8,host.clientWidth-width-8))}px`;card.style.top='27px';
 }
-/** A cursor that follows the pointer (and the arrow keys) over `count` points at plot x `at(i)`. */
-function bindCursor(host:HTMLElement,svg:SVGSVGElement,count:number,at:(i:number)=>number,show:(i:number,cursor:SVGGElement)=>void,hide:()=>void):()=>void{
+/** A cursor that follows the pointer (and the arrow keys) over `count` points at plot x `at(i)`, within the plot's
+ * height `span` (its top and bottom). */
+function bindCursor(host:HTMLElement,svg:SVGSVGElement,count:number,at:(i:number)=>number,show:(i:number,cursor:SVGGElement)=>void,hide:()=>void,span:readonly [number,number]=[32,300]):()=>void{
   const cursor=svg.querySelector<SVGGElement>('.motion-cursor')!,abort=new AbortController();let index=count-1;
   const go=(next:number)=>{index=clamp(next,0,count-1);cursor.replaceChildren();cursor.style.display='';show(index,cursor);};
   const off=()=>{cursor.style.display='none';hide();};
   svg.addEventListener('pointermove',event=>{
     const transform=svg.getScreenCTM();if(!transform)return;const p=new DOMPoint(event.clientX,event.clientY).matrixTransform(transform.inverse());
-    if(p.x<LEFT||p.x>RIGHT||p.y<32||p.y>300){off();return;}
+    if(p.x<LEFT||p.x>RIGHT||p.y<span[0]||p.y>span[1]){off();return;}
     let best=0;for(let i=1;i<count;i++)if(Math.abs(at(i)-p.x)<Math.abs(at(best)-p.x))best=i;go(best);
   },{signal:abort.signal});
   svg.addEventListener('pointerleave',off,{signal:abort.signal});svg.addEventListener('blur',off,{signal:abort.signal});
@@ -175,19 +221,19 @@ export function lineReading(l:Line,i:number,unit:Unit):string{
   const value=formatNumber(v*unit.factor,{digits:4}),error=l.error?.[i],name=unit.name?` ${unit.name}`:'';
   return error==null?`${value}${name}${l.error?'（误差未知）':''}`:`${value} ± ${formatNumber(error*unit.factor,{digits:2})}${name}`;
 }
-/** The time cursor of a series chart: every line of both panels at the sample, one outside the
+/** The time cursor of a series chart: every line of every panel at the sample, one outside the
  * validated regime marked. */
-export function bindSeries(host:HTMLElement,timesUs:readonly number[],series:readonly [Series,Series],timeUnit?:DurationUnit,marks:SeriesMarks={}):()=>void{
+export function bindSeries(host:HTMLElement,timesUs:readonly number[],series:readonly Series[],timeUnit?:DurationUnit,marks:SeriesMarks={}):()=>void{
   const svg=host.querySelector<SVGSVGElement>('svg.motion-series-svg');if(!svg)return ()=>{};
-  const g=seriesLayout(timesUs,series,timeUnit),card=readoutCard(host,`所选时刻的${series.map(s=>s.name).join('与')}`);
+  const g=seriesLayout(timesUs,series,timeUnit),last=g.panels.at(-1)!,card=readoutCard(host,`所选时刻的${series.map(s=>s.name).join('、')}`);
   const unbind=bindCursor(host,svg,timesUs.length,i=>g.x(timesUs[i]!),(i,cursor)=>{
     const xx=g.x(timesUs[i]!);
-    cursor.append(mark('line',{x1:String(xx),x2:String(xx),y1:String(g.panels[0].top),y2:String(g.panels[1].bottom),stroke:'#a19f9d','stroke-width':'1'}),
+    cursor.append(mark('line',{x1:String(xx),x2:String(xx),y1:String(g.panels[0]!.top),y2:String(last.bottom),stroke:'#a19f9d','stroke-width':'1'}),
       ...g.panels.flatMap(p=>p.series.lines.filter(l=>l.values[i]!=null).map(l=>mark('circle',{cx:String(xx),cy:String(p.y(l.values[i]!)),r:'3',fill:l.ink,stroke:'white','stroke-width':'1.5'}))));
     card.innerHTML=`<div class="readout-time">t = ${esc(digits(timesUs[i]!*g.unit.factor))} ${esc(g.unit.name)}${sampleMark(!!marks.reference?.[i])}</div>`+g.panels.flatMap(p=>p.series.lines.map(l=>
       `<div class="readout-row two"><span class="readout-name" style="color:${l.ink}">${esc(l.name)}</span><span>${esc(lineReading(l,i,p.series.unit))}</span></div>`)).join('');
     placeCard(host,svg,card,xx);
-  },()=>{card.hidden=true;});
+  },()=>{card.hidden=true;},[g.panels[0]!.top,last.bottom]);
   return ()=>{unbind();card.remove();};
 }
 /** The grid cursor of a distribution chart: each drawn distribution's density there. */

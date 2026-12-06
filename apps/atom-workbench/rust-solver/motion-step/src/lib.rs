@@ -22,4 +22,5 @@ mod windows;
 
 pub use reference::{stable, Stability};
 pub use step::{Refused, Step};
+pub use photon::LINES;
 pub use trajectory::{Fate, Outcome, Reading, Reads, State, Trajectory, Window};

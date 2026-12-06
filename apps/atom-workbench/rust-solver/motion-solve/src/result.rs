@@ -56,6 +56,10 @@ pub struct Solution {
     pub trap_frequency_khz: [f64; 3],
     /// The loss probability per output, never decreasing.
     pub loss_probability: Vec<f64>,
+    /// Per output the photons emitted per atom since t = 0 on each line (`motion_step::LINES`: 780 nm, then 795 nm),
+    /// over every atom counted there, a lost one with what it emitted until its loss (`Tally::photons`); none where no
+    /// trajectory is counted. Reader: the adapter's `photonsPerAtom`, the app's photon panel.
+    pub photons_per_atom: Vec<Option<[f64; motion_step::LINES]>>,
     /// Velocities (m/s) and positions (µm) per lab axis on the contract's bins.
     pub velocity: [Distributions; 3],
     pub position: [Distributions; 3],
@@ -201,6 +205,7 @@ pub(crate) fn assemble(
         mean_occupation: Vec::with_capacity(n),
         trap_frequency_khz: omega.map(|w| w * 1e3 / TAU),
         loss_probability: Vec::with_capacity(n),
+        photons_per_atom: schedule.times.iter().map(|&t| tally.photons(t)).collect(),
         velocity: Default::default(),
         position: Default::default(),
         classical: Vec::with_capacity(n),

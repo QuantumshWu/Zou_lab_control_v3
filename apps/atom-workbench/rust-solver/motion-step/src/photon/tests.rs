@@ -92,3 +92,14 @@ fn a_channel_in_spherical_components_emits_as_on_the_lab_axes() {
     let mean = along / draws as f64;
     assert!((mean - 0.2).abs() < 5.0 * (0.0457_f64 / draws as f64).sqrt(), "{mean}");
 }
+
+/// The line a class's photons are counted on (`lines_of`): by its wavelength, 780 nm (D2) and the D2 side of the middle
+/// between the lines on the D2 line, 795 nm (D1) and the D1 side on the D1 line, the tweezer's 852 nm (outside the band
+/// of the light on D1/D2) on neither.
+#[test]
+fn a_class_is_counted_on_the_line_of_its_wavelength() {
+    let atom = motion_atom::Atom::of(&motion_atom::testing::scene("tweezer")).unwrap().0;
+    let at = |nm: f64| Class { wave_number: std::f64::consts::TAU / (nm * 1e-3), spread: 0.0, absorbed: 0.0 };
+    let classes = [at(780.241), at(794.979), at(852.0), at(787.0), at(788.0), at(770.0), at(808.0)];
+    assert_eq!(lines_of(&classes, &atom), vec![Some(0), Some(1), None, Some(0), Some(1), Some(0), Some(1)]);
+}
