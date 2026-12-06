@@ -269,6 +269,35 @@ thread_local! {
     /// The step's kernel on this thread (`kernel::Kernel`). Its buffers are reused step after step, sized by the step
     /// at hand; no number carries from one step to the next.
     static KERNELS: std::cell::RefCell<Kernel> = std::cell::RefCell::new(Kernel::default());
+    /// The lists the step makes for its kernel (`Prelude`), kept on this thread from step to step.
+    static PRELUDE: std::cell::RefCell<Prelude> = std::cell::RefCell::new(Prelude::default());
+}
+
+/// What the step makes for its kernel's input (`StepIn`), kept on the thread so that a step allocates none of it once
+/// the lists have grown to the model's size: the beats and their phases at the middle, the slots used and active, the
+/// states' Doppler shifts, the slots' rates, x(0), G₀ + diag(Doppler), and the kernel's two lists of borrowed slots
+/// (empty between steps, `retyped`). Each is cleared and written in full by the step: no number carries over. A step
+/// that ends early (refused, unresolved, failed) leaves it empty, and the next allocates again.
+#[derive(Default)]
+struct Prelude {
+    beats: Vec<f64>,
+    at_middle: Vec<C64>,
+    used: Vec<usize>,
+    doppler: Vec<f64>,
+    nu: Vec<f64>,
+    x0: Vec<C64>,
+    active: Vec<usize>,
+    g0: Vec<C64>,
+    gk: Vec<(&'static [C64], f64, C64)>,
+    grads: Vec<[&'static [C64]; 3]>,
+}
+
+/// An emptied list's allocation as a list of another element type of the same size and alignment: the slices it will
+/// borrow live only through one step, the allocation from step to step. The in-place collect keeps the allocation
+/// (where it could not, it allocates, and nothing else changes).
+fn retyped<T, U>(mut v: Vec<T>) -> Vec<U> {
+    v.clear();
+    v.into_iter().map(|_| -> U { unreachable!("an emptied list has no element") }).collect()
 }
 
 impl Step {
@@ -319,13 +348,17 @@ impl Step {
         work += mid.work().0;
         tp = parts::mark(Part::Node, tp);
         let (n, slots) = (mid.dimension(), mid.beats().len());
-        let beats: Vec<f64> = mid.beats().iter().map(|b| b.value).collect();
-        let at_middle: Vec<C64> = beats.iter().map(|b| C64::cis(-b * tm)).collect();
+        let Prelude { mut beats, mut at_middle, mut used, doppler: mut state_doppler, mut nu, x0: mut x_start, mut active, mut g0, gk: gk_list, grads: grads_list } = PRELUDE.with(|p| std::mem::take(&mut *p.borrow_mut()));
+        beats.clear();
+        beats.extend(mid.beats().iter().map(|b| b.value));
+        at_middle.clear();
+        at_middle.extend(beats.iter().map(|b| C64::cis(-b * tm)));
         let norm0: f64 = state.psi.iter().map(|c| c.norm_sqr()).sum();
         let reference_gradient = reference.force_at(&rh);
         // The slots with any number at this node (the rest are empty in the model's structure).
         let nonzero = |m: &[C64]| m.iter().any(|z| *z != C64::ZERO);
-        let used: Vec<usize> = (0..slots).filter(|&k| k == 0 || nonzero(mid.generator(k)) || nonzero(mid.decay(k)) || (0..3).any(|i| nonzero(mid.gradient(i, k)))).collect();
+        used.clear();
+        used.extend((0..slots).filter(|&k| k == 0 || nonzero(mid.generator(k)) || nonzero(mid.decay(k)) || (0..3).any(|i| nonzero(mid.gradient(i, k)))));
         let mut predicted = [0.0; 3];
         for (i, p) in predicted.iter_mut().enumerate() {
             let mut f = 0.0;
@@ -340,14 +373,17 @@ impl Step {
         let jump_work = 4.0 * COMPLEX * elements as f64 + COMPLEX * (n * n) as f64 * gathered_n as f64 * 4.0 + 9.0 * COMPLEX * n as f64 + 2.0 * (3.0 * ELEMENTARY + 30.0) + 12.0 * n as f64 + 2.0 * ELEMENTARY;
         let kp: Vec3 = std::array::from_fn(|a| kh[a] + 0.5 * predicted[a]);
         let v: Vec3 = kp.map(|k| hm * k);
-        let state_doppler: Vec<f64> = ctx.waves.iter().map(|k| k[0] * v[0] + k[1] * v[1] + k[2] * v[2]).collect();
+        state_doppler.clear();
+        state_doppler.extend(ctx.waves.iter().map(|k| k[0] * v[0] + k[1] * v[1] + k[2] * v[2]));
         // ν_k = Ω_k − K_k·v: in the Doppler frame a slot's elements turn at its wave vector along the path (`Beat::wave`)
-        let nu: Vec<f64> = mid.beats().iter().map(|b| b.value - (b.wave[0] * v[0] + b.wave[1] * v[1] + b.wave[2] * v[2])).collect();
+        nu.clear();
+        nu.extend(mid.beats().iter().map(|b| b.value - (b.wave[0] * v[0] + b.wave[1] * v[1] + b.wave[2] * v[2])));
         let to_x = |psi: &[C64], s: f64| -> Vec<C64> { psi.iter().zip(&state_doppler).map(|(c, d)| *c * C64::cis(-d * tau * s)).collect() };
         let to_psi = |x: &[C64], s: f64| -> Vec<C64> { x.iter().zip(&state_doppler).map(|(c, d)| *c * C64::cis(d * tau * s)).collect() };
         let x0 = to_x(&state.psi, -0.5);
         let phase = |k: usize, u: f64| at_middle[k] * C64::cis(-nu[k] * tau * u);
-        let active: Vec<usize> = used.iter().copied().filter(|&k| k > 0 && (nonzero(mid.generator(k)) || (0..3).any(|i| nonzero(mid.gradient(i, k))))).collect();
+        active.clear();
+        active.extend(used.iter().copied().filter(|&k| k > 0 && (nonzero(mid.generator(k)) || (0..3).any(|i| nonzero(mid.gradient(i, k))))));
         let (intensity, _) = model.scene().light().intensity_share(&rh);
         let mut walked = Walked::default();
         walked.note(&mid.kappa, intensity);
@@ -365,11 +401,13 @@ impl Step {
             return Ok(Stepped { deviation: (0.0, 0.0), unresolved: true, lost: None, readings: Vec::new(), photons: Vec::new(), walked, path: None, work: Work(work) });
         }
         // B: the kernel on [0, τ] in pieces split at the jumps.
-        let mut g0 = mid.generator(0).to_vec();
+        g0.clear();
+        g0.extend_from_slice(mid.generator(0));
         for (s, d) in state_doppler.iter().enumerate() {
             g0[s * n + s] += C64::real(*d);
         }
-        let mut grads: Vec<[&[C64]; 3]> = vec![[mid.gradient(0, 0), mid.gradient(1, 0), mid.gradient(2, 0)]];
+        let mut grads: Vec<[&[C64]; 3]> = retyped(grads_list);
+        grads.push([mid.gradient(0, 0), mid.gradient(1, 0), mid.gradient(2, 0)]);
         for &k in &active {
             grads.push([mid.gradient(0, k), mid.gradient(1, k), mid.gradient(2, k)]);
         }
@@ -377,8 +415,11 @@ impl Step {
         // Its decomposition, term table and walk (`Kernel::walk`); its pieces are read from the one walk in absolute
         // time, after each jump the walk carried from the new state (`Kernel::restart`). Where no term stays on the
         // nodes (no active slot, or every entry off) the walk is the closed form: y constant, every state and norm exact.
-        let x_start = x0.clone();
-        let whole_in = StepIn { n, blocks: &ctx.blocks, g0: &g0, gk: active.iter().map(|&k| (mid.generator(k), nu[k], phase(k, -0.5))).collect(), grads: grads.clone(), tau, x0: &x_start, tol };
+        x_start.clear();
+        x_start.extend_from_slice(&x0);
+        let mut gk: Vec<(&[C64], f64, C64)> = retyped(gk_list);
+        gk.extend(active.iter().map(|&k| (mid.generator(k), nu[k], phase(k, -0.5))));
+        let whole_in = StepIn { n, blocks: &ctx.blocks, g0: &g0, gk, grads, tau, x0: &x_start, tol };
         // the set-up ends where the kernel begins: its decomposition and walk are their own parts, not the set-up's
         tp = parts::mark(Part::SetUp, tp);
         let points = KERNELS.with(|kk| {
@@ -393,7 +434,7 @@ impl Step {
         let cubes: usize = ctx.blocks.iter().map(|b| b.len().pow(3)).sum();
         // the decomposition, the couplings W·G_k·V (2·m_b³ per slot) and the forms and columns (9·m_b³ per slot); the
         // walk's nodes
-        work += 8.0 * (n * n * n) as f64 * COMPLEX + ((2 * active.len() + 9 * grads.len()) * cubes) as f64 * COMPLEX;
+        work += 8.0 * (n * n * n) as f64 * COMPLEX + ((2 * active.len() + 9 * whole_in.grads.len()) * cubes) as f64 * COMPLEX;
         work += (points.max(1) * (whole_in.gk.len() + 4) * n * n) as f64 * COMPLEX;
         let mut stream = Stream::new(ctx.seed, Purpose::Jump(state.jumps), ctx.trajectory);
         let mut log_threshold = stream.uniform().ln();
@@ -544,6 +585,9 @@ impl Step {
                 let path = Path { reference, t0, tau, r0: state.r, kappa0: state.kappa, drive, factor: lambda, increment: dw, moment: dz, hbar_over_mass: hm };
                 *state = State { t, r: rh, kappa: at_jump, psi: to_psi(&x_a, u), jumps: state.jumps, log_norm: 0.0 };
                 work += 6.0 * ELEMENTARY + 60.0;
+                let StepIn { gk, grads, .. } = whole_in;
+                let (gk, grads) = (retyped(gk), retyped(grads));
+                PRELUDE.with(|p| *p.borrow_mut() = Prelude { beats, at_middle, used, doppler: state_doppler, nu, x0: x_start, active, g0, gk, grads });
                 return Ok(Stepped { deviation: deviation(&mid, tau, kernel_err), unresolved: false, lost: Some(t), readings, photons, walked, path: Some(path), work: Work(work) });
             }
             tp = parts::mark(Part::Jump, tp);
@@ -584,6 +628,9 @@ impl Step {
         let path = Path { reference, t0, tau, r0: state.r, kappa0: state.kappa, drive: change.map(|c| c / tau), factor: lambda, increment: dw, moment: dz, hbar_over_mass: hm };
         *state = State { t: t0 + tau, r: r1, kappa: k1, psi: psi.iter().map(|c| c.scale(sc)).collect(), jumps: state.jumps, log_norm: law_a };
         work += 6.0 * COMPLEX * elements as f64 + 6.0 * ELEMENTARY + 60.0 + n as f64 * (ELEMENTARY + 2.0 * COMPLEX);
+        let StepIn { gk, grads, .. } = whole_in;
+        let (gk, grads) = (retyped(gk), retyped(grads));
+        PRELUDE.with(|p| *p.borrow_mut() = Prelude { beats, at_middle, used, doppler: state_doppler, nu, x0: x_start, active, g0, gk, grads });
         let out = Ok(Stepped { deviation: deviation(&mid, tau, kernel_err), unresolved: false, lost: None, readings, photons, walked, path: Some(path), work: Work(work) });
         parts::mark(Part::StepEnd, tp);
         out
