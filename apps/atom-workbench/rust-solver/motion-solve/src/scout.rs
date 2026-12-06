@@ -1,6 +1,7 @@
 //! The scout (FINAL_8state_pipeline §2.2; spec `18_solve.md` §2; owner of "梯子、第一级、侦察", `20_ownership.md` §1).
 //!
-//! - **The model**: G, before its tables are bought.
+//! - **The model**: G on its wide tables (`Walked::bound`: κ_esc, s from 0; the point fold where none can be bought),
+//!   before the tables on the scout's walk are bought.
 //! - **The step ladder**: rungs the run's length over even numbers, below a rung its half: the rungs L/2, L/4, L/8, …,
 //!   each the half of the one above, so the companion level's step (twice the run level's) is a rung too and the run's
 //!   length a whole multiple of it, and every companion step end is a dyadic point of the run. The first level: the largest rung within the physical prior's step with itself and

@@ -90,17 +90,17 @@ pub(crate) fn halved_bounds(side: &ModelSide, walked: &Walked, a: f64, b: f64, o
 }
 
 /// `Model::node` off the tables (spec §8, §9): a node from the model's pool, D2–D12 at the run's share; refused
-/// (counted) where the tables do not read the point -- the caller then takes the point fold. The scratch lives in the
-/// thread's buffers of `model`.
-pub(crate) fn table_node(model: &Arc<ModelId>, side: &ModelSide, tables: &Tables, point: &Point, making: Making) -> Result<NodeRef, Refused> {
+/// (counted) where the tables do not read the point -- the caller then takes the next tables or the point fold. The
+/// scratch lives in the thread's buffers of `model`, one for each of its tables (`place`, the model's order): a node
+/// read off another table leaves this one's caches as they are.
+pub(crate) fn table_node(model: &Arc<ModelId>, side: &ModelSide, tables: &Tables, place: usize, point: &Point, making: Making) -> Result<NodeRef, Refused> {
     let mut node = take_node(model, side.layout);
     let started = node.start(point.r, point.kappa, point.t, making);
     let (truncation, member_spread) = inputs_at(side, point);
     let inputs = NodeInputs { truncation, member_spread };
     let rule = TermsRule::Share(tables.share);
     let made = with_buffers(model.id, |b| {
-        let sc = b.table.get_or_insert_with(|| Box::new(TableScratch::default()));
-        let sc = sc.downcast_mut::<TableScratch>().expect("the table scratch");
+        let sc = table_scratch(b, place);
         node_into(side.fold, tables, point, making, rule, &inputs, side.split, sc, &mut node)
     });
     match made {
@@ -118,9 +118,20 @@ pub(crate) fn table_node(model: &Arc<ModelId>, side: &ModelSide, tables: &Tables
     }
 }
 
-/// The tables' run record (spec 20 §3): the shares, the pair, the refusals and the nodes beyond.
+/// The thread's scratch of the model's tables at `place` (the model's order), made where it is not yet.
+pub(crate) fn table_scratch(b: &mut crate::node::flat::NodeBuffers, place: usize) -> &mut TableScratch {
+    let all = b.table.get_or_insert_with(|| Box::new(Vec::<TableScratch>::new()));
+    let all = all.downcast_mut::<Vec<TableScratch>>().expect("the tables' scratch");
+    if all.len() <= place {
+        all.resize_with(place + 1, TableScratch::default);
+    }
+    &mut all[place]
+}
+
+/// The tables' run record (spec 20 §3): the cover's least s, the shares, the pair, the refusals and the nodes beyond.
 pub(crate) fn record(tables: &Tables) -> super::TableRecord {
     super::TableRecord {
+        low: tables.low,
         shares: (tables.share[0], tables.share[1]),
         terms: (tables.pair[0], tables.pair[1]),
         refused: tables.refused.load(Ordering::Relaxed),
