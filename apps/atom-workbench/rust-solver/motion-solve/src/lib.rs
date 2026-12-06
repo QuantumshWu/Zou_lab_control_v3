@@ -145,7 +145,7 @@ fn pipeline(request: &Request, seed: u64, mut outbox: Outbox) -> Result<Solution
     record.stage_work.push(("买表".into(), w.0));
 
     let t2 = Instant::now();
-    let (settled, errors, w) = pilot::pilot(&runner, &model, &ladder, &scouted, &mut outbox)?;
+    let (mut settled, errors, w) = pilot::pilot(&runner, &model, &ladder, &scouted, &mut outbox)?;
     record.stage_times_ms.push(("先导".into(), ms(t2)));
     record.stage_work.push(("先导".into(), w.0));
 
@@ -158,7 +158,7 @@ fn pipeline(request: &Request, seed: u64, mut outbox: Outbox) -> Result<Solution
     assembly.notes = notes(&record);
 
     let t3 = Instant::now();
-    let (run, w) = product::product(&runner, &model, &settled, &errors, &assembly, &mut outbox)?;
+    let (run, w) = product::product(&runner, &model, &mut settled, &errors, &assembly, &mut outbox)?;
     refuse_if_all_failed(&run.tally.runs, &schedule)?;
     if let Some(event) = failures(&run.tally.runs) {
         assembly.record.events.push(event);
