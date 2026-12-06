@@ -385,12 +385,12 @@ pub(crate) fn unseen_count() -> f64 {
 }
 
 /// The pilot on G (spec §3). Owner: "步长 τ、c"; judgement "步长". Precondition: `model` the bought G; `scouted` the
-/// scout's readings and trajectories (they ran on G before the purchase: reused where no tables were bought).
+/// scout's readings and trajectories (they ran on G's wide tables before the purchase: reused at their τ and number).
 /// Guarantee: the stood level the least price among those read (`decide`); c per look; the rows' model error read on
 /// the stood level's trajectories (`model_error::Reading::on`), each level's decision priced with that level's; the
 /// stood level's outputs and looks as made (`Looked`, the product's first ledger).
 /// Work: the pairs' trajectories and the model error's reading, counted.
-pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &Scouted, outbox: &mut Outbox) -> Result<(Settled, ModelAccount, crate::product::Looked, usize, Work), String> {
+pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &Scouted, outbox: &mut Outbox) -> Result<(Settled, ModelAccount, crate::product::Looked, Work), String> {
     let setup = runner.setup;
     let schedule = runner.schedule;
     let mut work = Work::default();
@@ -420,8 +420,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         reading
     };
     // The scout's runs, reused at their τ and number: they ran on G's wide tables (or the point fold), the same
-    // trajectories on nodes within their own booked deviations, each run booking its own (the run record says how many,
-    // `RunRecord::reused`). (τ bits, number) -> run.
+    // trajectories on nodes within their own booked deviations, each run booking its own. (τ bits, number) -> run.
     let mut reusable: HashMap<(u64, u64), (Trajectory, Outcome)> = HashMap::new();
     for run in &scouted.runs {
         reusable.insert((scouted.tau.to_bits(), run.0.start.trajectory), run.clone());
@@ -429,7 +428,6 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
     for (run, o) in scouted.runs.iter().zip(&scouted.companions) {
         reusable.insert(((2.0 * scouted.tau).to_bits(), run.0.start.trajectory), (run.0.clone(), o.clone()));
     }
-    let offered = reusable.len();
     let assembly = Assembly { method: "先导中".into(), ..Assembly::default() };
     let mut progress = Progress::default();
     // The stage log's time in the chunks' folds (`tally.add` and the interim result), read only while it is on.
@@ -763,9 +761,8 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
     // What the pilot read and does not hand on -- the levels' tallies and paths, the levels that did not stand, the
     // reads, the reading -- let go on a thread of its own: its memory freed beside the product's first batch, not
     // before it. Nothing reads it again.
-    let reused = offered - reusable.len();
     std::thread::spawn(move || drop((levels, settled, read_at, reading, reusable)));
-    Ok((chosen, errors.into_inner(), looked, reused, work))
+    Ok((chosen, errors.into_inner(), looked, work))
 }
 
 /// Each number's predicted work at τ, only the order the runs are taken in (`Runner::run_levels`; no result reads

@@ -156,8 +156,7 @@ fn pipeline(request: &Request, seed: u64, mut outbox: Outbox) -> Result<Solution
     record.stage_work.push(("买表".into(), w.0 + wide.0));
 
     let t2 = Instant::now();
-    let (mut settled, errors, looked, reused, w) = pilot::pilot(&runner, &model, &ladder, &scouted, &mut outbox)?;
-    record.reused = reused;
+    let (mut settled, errors, looked, w) = pilot::pilot(&runner, &model, &ladder, &scouted, &mut outbox)?;
     record.stage_times_ms.push(("先导".into(), ms(t2)));
     record.stage_work.push(("先导".into(), w.0));
 

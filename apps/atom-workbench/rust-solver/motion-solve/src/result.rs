@@ -87,8 +87,6 @@ pub struct RunRecord {
     pub split: Option<motion_model::SplitRecord>,
     /// Every table bought, the order a node reads them in (reader: the result's notes).
     pub tables: Vec<motion_model::TableRecord>,
-    /// The scout's runs the pilot took as its own (reader: the result's notes).
-    pub reused: usize,
     /// The photon classes' wave-number spreads (rad/µm) (readers: the run record in the lane's log, the measurement
     /// entry's table).
     pub class_spreads: Vec<f64>,
@@ -280,9 +278,6 @@ pub(crate) fn notes(record: &RunRecord) -> Vec<String> {
             .map(|t| format!("s ≥ {:.3} 的一张份额 ({:.2e}, {:.2e})，项数 ({}, {})，表拒 {} 次，超份额或项数不够照实记账 {} 次", t.low, t.shares.0, t.shares.1, t.terms.0, t.terms.1, t.refused, t.beyond))
             .collect();
         notes.push(format!("节点表（按序读，一张拒了读下一张，都拒才在点上折叠）：{}", each.join("；")));
-    }
-    if record.reused > 0 {
-        notes.push(format!("先导沿用侦察跑过的 {} 条轨迹（侦察读的是宽表）", record.reused));
     }
     notes.push(format!("{} 个能级簇", record.clusters.len()));
     for e in &record.events {
