@@ -50,6 +50,8 @@ struct Axis {
     degree: usize,
     /// The origins met and not dropped: q and R_j, j ≤ `degree`.
     origins: VecDeque<(i64, Vec<f64>)>,
+    /// The dropped origins' vectors, kept for the next ones met (no allocation once grown; no number carries over).
+    spare: Vec<Vec<f64>>,
 }
 
 impl Axis {
@@ -71,11 +73,17 @@ impl Axis {
             return;
         }
         while self.origins.front().is_some_and(|o| (o.0 + 3) as f64 * self.grid <= from) {
-            self.origins.pop_front();
+            if let Some((_, v)) = self.origins.pop_front() {
+                self.spare.push(v);
+            }
         }
         let first = self.origins.back().map_or_else(|| self.origin(from), |o| o.0 + 1);
         for q in first..=self.origin(to) {
-            self.origins.push_back((q, vec![0.0; self.degree + 1]));
+            // a dropped origin's vector taken again where there is one
+            let mut moments = self.spare.pop().unwrap_or_default();
+            moments.clear();
+            moments.resize(self.degree + 1, 0.0);
+            self.origins.push_back((q, moments));
         }
     }
     /// Origin q's moments R_j, j < `out.len()`, into `out` (zero where it was never met: an end the trajectory reached
@@ -130,7 +138,10 @@ pub(crate) struct Windows {
 /// and z_k), `integrate`'s buffers.
 #[derive(Clone, Debug, Default)]
 struct Area {
+    /// The pieces' places, kept at the most a stretch has had (their series' vectors with them); the stretch at hand's
+    /// are the first `count`.
     pieces: Vec<Piece>,
+    count: usize,
     centre: f64,
     whole: [([f64; 2], Vec<f64>); 3],
     buffers: Buffers,
@@ -143,7 +154,7 @@ impl Windows {
         let axes: [Axis; 3] = std::array::from_fn(|a| {
             let own = reads.windows.iter().filter(|w| w.axis == a);
             let (half, degree) = own.fold((0.0_f64, 0usize), |(h, d), w| (h.max(0.5 * (w.upper - w.lower)), d.max(w.degree)));
-            Axis { running: [0.0; 3], grid: if half > 0.0 { half } else { f64::INFINITY }, degree, origins: VecDeque::new() }
+            Axis { running: [0.0; 3], grid: if half > 0.0 { half } else { f64::INFINITY }, degree, origins: VecDeque::new(), spare: Vec::new() }
         });
         let largest = axes.iter().map(|a| a.degree).max().unwrap_or(0);
         let order = std::array::from_fn(|a| {
@@ -202,9 +213,9 @@ impl Windows {
                             let q = axis.origin(window.lower);
                             let met = axis.moments(q, out);
                             let mut sums = [0.0; 2];
-                            let Area { pieces, buffers, .. } = &mut **area;
+                            let Area { pieces, count, buffers, .. } = &mut **area;
                             let z = if met { out } else { &mut [][..] };
-                            integrate(&self.binomial, axis.scale(), pieces, a, (*from, at), false, axis.centre(q), &mut sums, z, buffers, work);
+                            integrate(&self.binomial, axis.scale(), &pieces[..*count], a, (*from, at), false, axis.centre(q), &mut sums, z, buffers, work);
                             let r = axis.running;
                             [r[0] + (at - *from), r[1] + sums[0], r[2] + sums[1]]
                         }
@@ -225,9 +236,13 @@ impl Windows {
         let rate = path.reference.curvatures.iter().map(|l| (hm * l.abs()).sqrt()).fold(0.0, larger);
         let h = 0.5 * (to - from);
         let count = if h > 0.0 { (rate * h).ceil().max(1.0) as usize } else { 0 };
-        let Area { pieces, centre, whole, buffers } = area;
-        // the pieces' places kept from stretch to stretch, their series' too
-        pieces.resize_with(count, Piece::default);
+        let Area { pieces, count: used, centre, whole, buffers } = area;
+        // the pieces' places kept from stretch to stretch, their series' too: grown, never shrunk
+        if pieces.len() < count {
+            pieces.resize_with(count, Piece::default);
+        }
+        *used = count;
+        let pieces = &mut pieces[..count];
         let hp = h / count.max(1) as f64;
         for (p, piece) in pieces.iter_mut().enumerate() {
             let cp = from + (2 * p + 1) as f64 * hp;

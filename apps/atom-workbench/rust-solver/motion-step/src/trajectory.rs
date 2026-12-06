@@ -18,7 +18,7 @@
 //!   Unresolved and failed trajectories, which are not counted, leave their open windows none.
 //! - **Each window to its reading** by its time (a binary search on the readings' times), not by comparing pairs.
 
-use crate::brownian::{split, Brownian};
+use crate::brownian::{split, Branch, Brownian};
 use crate::step::{Bystander, Context, Path, Step, StepError};
 pub use crate::step::State;
 use crate::windows::Windows;
@@ -168,11 +168,12 @@ impl<'m> Run<'m> {
     fn step_on_grid(&mut self, reads: &Reads, stops: &[f64]) -> Option<Fate> {
         let (j, tau) = (self.steps, self.tau);
         let t0 = parts::now();
-        let here: Vec<f64> = stops[self.next_stop.min(stops.len())..].iter().copied().take_while(|&s| owner(s, tau) <= j).collect();
+        let from = self.next_stop.min(stops.len());
+        let here = &stops[from..from + stops[from..].iter().take_while(|&&s| owner(s, tau) <= j).count()];
         parts::step_begin(!here.is_empty());
         let t1 = parts::mark(Part::GridRest, t0);
         self.state.t = grid(j, tau);
-        let fate = self.advance(reads, &here, tau);
+        let fate = self.advance(reads, here, tau);
         parts::mark(Part::Advance, t1);
         parts::step_end();
         if fate.is_none() {
@@ -201,6 +202,20 @@ struct Run<'m> {
     tau: f64,
     /// The index of the next stop to read.
     next_stop: usize,
+    /// The state and the Brownian branch at the start of the stretch in hand, put back where the step gives no result
+    /// (`advance`): a workspace, overwritten at every stretch, its vectors kept from step to step.
+    saved: (State, Branch),
+}
+
+/// `saved` made the state and branch given, field by field into its own vectors (no allocation once grown); every
+/// field named, so a new one is a compile error here.
+fn keep(saved: &mut (State, Branch), state: &State, branch: &Branch) {
+    let State { t, r, kappa, psi, jumps, log_norm } = state;
+    let (s, b) = saved;
+    (s.t, s.r, s.kappa, s.jumps, s.log_norm) = (*t, *r, *kappa, *jumps, *log_norm);
+    s.psi.clone_from(psi);
+    let Branch { nodes } = branch;
+    b.nodes.clone_from(nodes);
 }
 
 impl<'m> Run<'m> {
@@ -235,10 +250,9 @@ impl<'m> Run<'m> {
     fn advance(&mut self, reads: &Reads, inside: &[f64], h: f64) -> Option<Fate> {
         let t0 = self.state.t;
         let q0 = parts::now();
-        let inside = inside.to_vec();
-        let before = (self.state.clone(), self.brownian.branch.clone());
+        keep(&mut self.saved, &self.state, &self.brownian.branch);
         parts::mark(Part::AdvanceRest, q0);
-        let attempt = (Step { tau: h, tol: KERNEL_TOLERANCE }).attempt(&self.ctx, &mut self.state, &mut self.brownian, &inside);
+        let attempt = (Step { tau: h, tol: KERNEL_TOLERANCE }).attempt(&self.ctx, &mut self.state, &mut self.brownian, inside);
         let q = parts::now();
         match attempt {
             Err(error) => {
@@ -250,7 +264,8 @@ impl<'m> Run<'m> {
                     StepError::Failed(reason) => reason,
                 };
                 self.refused += 1;
-                (self.state, self.brownian.branch) = before;
+                std::mem::swap(&mut self.state, &mut self.saved.0);
+                std::mem::swap(&mut self.brownian.branch, &mut self.saved.1);
                 if 0.5 * h <= rounding(4) * t0.abs().max(h) {
                     return Some(Fate::Failed { t: t0, reason: format!("这一步对半分到时间的舍入量级仍没有结果：{reason}") });
                 }
@@ -259,15 +274,14 @@ impl<'m> Run<'m> {
                 let edge = middle + rounding(4) * middle.abs().max(h);
                 let split = inside.iter().position(|&s| s > edge).unwrap_or(inside.len());
                 let (first, second) = inside.split_at(split);
-                let second = second.to_vec();
                 if let Some(f) = self.advance(reads, first, 0.5 * h) {
                     return Some(f);
                 }
                 // The second half starts at the step's start plus the half, one expression (14 §9), not the first half's end.
                 self.state.t = t0 + 0.5 * h;
-                self.advance(reads, &second, 0.5 * h)
+                self.advance(reads, second, 0.5 * h)
             }
-            Ok(stepped) => {
+            Ok(mut stepped) => {
                 self.work += stepped.work.0;
                 self.deviation = (self.deviation.0 + stepped.deviation.0, self.deviation.1 + stepped.deviation.1);
                 self.walked.add(&stepped.walked);
@@ -279,13 +293,13 @@ impl<'m> Run<'m> {
                 }
                 if let Some(t) = stepped.lost {
                     // The stretch before the jump on its path: the windows to the loss, the readings before it.
-                    let path = stepped.path.clone().expect("a lost step has its path to the jump");
+                    let path = stepped.path.take().expect("a lost step has its path to the jump");
                     self.windows.add(reads, t0, t, &path, &mut self.work);
                     self.next_stop += stepped.readings.len();
                     self.read(stepped.readings, &path);
                     return Some(Fate::Lost { t });
                 }
-                let path = stepped.path.clone().expect("a finished step has its path");
+                let path = stepped.path.take().expect("a finished step has its path");
                 let q = parts::mark(Part::AdvanceRest, q);
                 self.windows.add(reads, t0, t0 + h, &path, &mut self.work);
                 let q = parts::mark(Part::WindowsAdd, q);
@@ -315,7 +329,8 @@ impl Trajectory {
             psi[p] = C64::ONE;
         }
         let state = State { t: 0.0, r: self.start.r, kappa: self.start.kappa, psi, jumps: 0, log_norm: 0.0 };
-        Run { ctx, state, brownian, windows: Windows::new(reads), readings: Vec::new(), deviation: (0.0, 0.0), walked: Walked::default(), work: 0.0, photons: (0, 0.0), steps: 0, refused: 0, tau, next_stop: 0 }
+        let saved = (state.clone(), brownian.branch.clone());
+        Run { ctx, state, brownian, windows: Windows::new(reads), readings: Vec::new(), deviation: (0.0, 0.0), walked: Walked::default(), work: 0.0, photons: (0, 0.0), steps: 0, refused: 0, tau, next_stop: 0, saved }
     }
 
     /// The run to the end at the constant step τ, reading at `stops` (spec §9). Precondition: τ inside the stability

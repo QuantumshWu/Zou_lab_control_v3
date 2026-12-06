@@ -135,6 +135,8 @@ pub(crate) struct TableScratch {
     lean_acc: Vec<f64>,
     /// The tables `lean_segs` were read from (a model's clones share its scratch, each its own tables).
     lean_of: usize,
+    /// The lean node's term ranges laid ([from], [to] per kind), `node_into`'s list kept from node to node.
+    lean_ranges: Vec<([usize; 2], [usize; 2])>,
     /// Per (piece, segment, j0, j) its place in `lean_segs` (u32::MAX: not made yet), (held + 1)² a segment
     /// (`lean_slot`): the lay and its error bound take a segment by index, not by a search of `lean_segs`.
     lean_index: Vec<u32>,
@@ -468,7 +470,7 @@ pub(crate) enum Part {
 /// Lift its value alone at row·n + col (its sums are the value rows, `Taken::Values`). Additive: sums of further terms
 /// alone lay their increment. Work: per element 3 + 8·`MOVED`, a lift element 3 + 2·`MOVED`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn lay(fold: &FoldPlan, (sums, at): (&[Vec<f64>], usize), segments_padded: &[usize], part: Part, grad_s: &[f64; 3], we: &[f64], node: &mut Node) -> Work {
+pub(crate) fn lay(fold: &FoldPlan, (sums, at): (&[Vec<f64>], usize), part: Part, grad_s: &[f64; 3], we: &[f64], node: &mut Node) -> Work {
     let (n2, slots) = (node.dimension() * node.dimension(), node.slots());
     let (mut count, mut values) = (0usize, 0usize);
     for t in &fold.tables {
@@ -476,7 +478,7 @@ pub(crate) fn lay(fold: &FoldPlan, (sums, at): (&[Vec<f64>], usize), segments_pa
         if (seg.target == TableTarget::Lift) != (part == Part::Lift) {
             continue;
         }
-        let padded = segments_padded[t.segment as usize];
+        let padded = fold.segments[t.segment as usize].padded as usize;
         let sum = level(sums, t.segment as usize, padded, at);
         let size = (t.rows * t.cols) as usize;
         let offset = t.offset as usize;
@@ -748,7 +750,7 @@ unsafe fn direct_sums(c: &[(C64, [C64; 3])], basis: &[Vec<C64>], count: usize, o
 /// directs only), the jumps weighed; the generator's over the places the tables and directs write. Work: per element
 /// written `MOVED` + 3.
 #[allow(clippy::too_many_arguments)]
-fn most_values(fold: &FoldPlan, cells: &[u32], (sums, at): (&[Vec<f64>], usize), padded: &[usize], making: Making, node: &Node, sc_we: &[f64], aside: &mut Vec<C64>, aside_jump: &mut Vec<C64>) -> [[f64; 2]; KINDS] {
+fn most_values(fold: &FoldPlan, cells: &[u32], (sums, at): (&[Vec<f64>], usize), making: Making, node: &Node, sc_we: &[f64], aside: &mut Vec<C64>, aside_jump: &mut Vec<C64>) -> [[f64; 2]; KINDS] {
     let values = node.slots() * node.dimension() * node.dimension();
     aside.clear();
     aside.extend_from_slice(&node.elements[..values]);
@@ -758,7 +760,7 @@ fn most_values(fold: &FoldPlan, cells: &[u32], (sums, at): (&[Vec<f64>], usize),
         if t.target == TableTarget::Lift {
             continue;
         }
-        let pd = padded[t.segment as usize];
+        let pd = fold.segments[t.segment as usize].padded as usize;
         let sum = level(sums, t.segment as usize, pd, at);
         for e in 0..(t.rows * t.cols) as usize {
             if t.place[e] == u32::MAX {
@@ -785,7 +787,7 @@ fn most_values(fold: &FoldPlan, cells: &[u32], (sums, at): (&[Vec<f64>], usize),
         k[0] = k[0].sqrt();
     }
     if making.lift {
-        most[2][0] = lift_level_most(fold, (sums, at), padded);
+        most[2][0] = lift_level_most(fold, (sums, at));
     }
     most
 }
@@ -810,10 +812,10 @@ fn widest(n: usize, x: impl Fn(usize) -> f64, join: impl Fn(f64, f64) -> f64) ->
 
 /// The lift's largest value modulus at a level of the sums (`most_values`' lift part, D8's look-ahead on the lift's
 /// kind): the largest |v|² over the lift tables' written elements, its root once.
-fn lift_level_most(fold: &FoldPlan, (sums, at): (&[Vec<f64>], usize), padded: &[usize]) -> f64 {
+fn lift_level_most(fold: &FoldPlan, (sums, at): (&[Vec<f64>], usize)) -> f64 {
     let mut lift = 0.0f64;
     for t in fold.tables.iter().filter(|t| t.target == TableTarget::Lift) {
-        let pd = padded[t.segment as usize];
+        let pd = fold.segments[t.segment as usize].padded as usize;
         let sum = level(sums, t.segment as usize, pd, at);
         let (size, offset) = ((t.rows * t.cols) as usize, t.offset as usize);
         let (re, im, place) = (&sum[offset..offset + size], &sum[pd + offset..pd + offset + size], &t.place[..size]);
@@ -829,7 +831,7 @@ fn lift_level_most(fold: &FoldPlan, (sums, at): (&[Vec<f64>], usize), padded: &[
 /// reading's account, not the node's deviation). The generator is not touched: a lifted node's generator is the
 /// unlifted one's. Returns the work and J_lift.
 #[allow(clippy::too_many_arguments)]
-fn lift_into(fold: &FoldPlan, tables: &Tables, piece: usize, point: &Point, sc: &mut TableScratch, making: Making, rule: TermsRule, j: usize, most0: f64, reached: &mut usize, padded: &[usize], node: &mut Node) -> (Work, usize) {
+fn lift_into(fold: &FoldPlan, tables: &Tables, piece: usize, point: &Point, sc: &mut TableScratch, making: Making, rule: TermsRule, j: usize, most0: f64, reached: &mut usize, node: &mut Node) -> (Work, usize) {
     let lift_kind = kind_of(TableTarget::Lift);
     let mut work = Work(0.0);
     let j_lift = match rule {
@@ -843,7 +845,7 @@ fn lift_into(fold: &FoldPlan, tables: &Tables, piece: usize, point: &Point, sc: 
         work += sum_levels(fold, tables, piece, sc, making, *reached, j_lift);
         *reached = j_lift;
     }
-    work += lay(fold, (&sc.sums, j_lift - 1), padded, Part::Lift, &point.grad_s, &sc.we, node);
+    work += lay(fold, (&sc.sums, j_lift - 1), Part::Lift, &point.grad_s, &sc.we, node);
     node.lift_tail = tail_of(sc, lift_kind, j_lift, 1.0);
     work += Work(3.0 * node.lift.len() as f64);
     (work, j_lift)
@@ -1246,15 +1248,14 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     if making.lift_only {
         work += sum_levels(fold, tables, piece, sc, making, 0, reach);
         stage(4, &mut clock, work, &mut last);
-        let padded: Vec<usize> = tables.segments.iter().map(|s| s.padded).collect();
         let mut reached = reach;
         let lift_kind = kind_of(TableTarget::Lift);
-        let most0 = lift_level_most(fold, (&sc.sums, 0), &padded);
+        let most0 = lift_level_most(fold, (&sc.sums, 0));
         let j_rule = match rule {
             TermsRule::Exactly(j) => j.clamp(1, tables.held),
             TermsRule::Share(_) => reach,
         };
-        let (w, j_lift) = lift_into(fold, tables, piece, point, sc, making, rule, j_rule, most0, &mut reached, &padded, node);
+        let (w, j_lift) = lift_into(fold, tables, piece, point, sc, making, rule, j_rule, most0, &mut reached, node);
         work += w;
         let mut most = [[0.0f64; 2]; KINDS];
         most[lift_kind] = lift_most(node);
@@ -1271,12 +1272,11 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     }
     let mut reached = reach;
     stage(4, &mut clock, work, &mut last);
-    let padded: Vec<usize> = tables.segments.iter().map(|s| s.padded).collect();
     let row = tables.held + 2;
     // most₀: the values with the first term laid aside.
     let most_with = |sc: &mut TableScratch, node: &Node| -> [[f64; 2]; KINDS] {
         let (mut aside, mut aside_jump) = (std::mem::take(&mut sc.aside), std::mem::take(&mut sc.aside_jump));
-        let most = most_values(fold, &sc.cells, (&sc.sums, 0), &padded, making, node, &sc.we, &mut aside, &mut aside_jump);
+        let most = most_values(fold, &sc.cells, (&sc.sums, 0), making, node, &sc.we, &mut aside, &mut aside_jump);
         (sc.aside, sc.aside_jump) = (aside, aside_jump);
         most
     };
@@ -1329,7 +1329,7 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     // increment (the next level less this one) while short.
     stage(6, &mut clock, work, &mut last);
     if !lean_piece {
-        work += lay(fold, (&sc.sums, j - 1), &padded, Part::Dynamics, &point.grad_s, &sc.we, node);
+        work += lay(fold, (&sc.sums, j - 1), Part::Dynamics, &point.grad_s, &sc.we, node);
     }
     stage(10, &mut clock, work, &mut last);
     let mut beyond = false;
@@ -1338,7 +1338,9 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     // takes a term more there)
     let mut lean_tails = [[0.0f64; 2]; 2];
     let mut lean_most = [[0.0f64; 2]; KINDS];
-    let mut lean_ranges: Vec<([usize; 2], [usize; 2])> = Vec::new();
+    // the scratch's list, taken and given back (no allocation once grown; no number carries over)
+    let mut lean_ranges = std::mem::take(&mut sc.lean_ranges);
+    lean_ranges.clear();
     if lean_piece {
         lean_ranges.push(([0; 2], lean_j));
         let share = tables.share;
@@ -1364,6 +1366,7 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
                 // no lean terms bring it within the share: the full node (its D11 goes on to the held terms, beyond)
                 let again = node.start(point.r, point.kappa, point.t, making);
                 motion_core::parts::count(motion_core::parts::Part::LeanFellBack);
+                sc.lean_ranges = lean_ranges;
                 let made = crate::lean::full(|| node_into(fold, tables, point, making, rule, inputs, split, sc, node));
                 // the lean try's work and the restart's are spent too
                 node.work += work + again;
@@ -1410,9 +1413,9 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
                         .sums
                         .iter()
                         .enumerate()
-                        .map(|(k, v)| if v.is_empty() { Vec::new() } else { level(&sc.sums, k, padded[k], j).iter().zip(level(&sc.sums, k, padded[k], j - 1)).map(|(a, b)| a - b).collect() })
+                        .map(|(k, v)| if v.is_empty() { Vec::new() } else { level(&sc.sums, k, fold.segments[k].padded as usize, j).iter().zip(level(&sc.sums, k, fold.segments[k].padded as usize, j - 1)).map(|(a, b)| a - b).collect() })
                         .collect();
-                    work += lay(fold, (&increment, 0), &padded, Part::Dynamics, &point.grad_s, &sc.we, node);
+                    work += lay(fold, (&increment, 0), Part::Dynamics, &point.grad_s, &sc.we, node);
                     j += 1;
                 } else {
                     beyond = true;
@@ -1429,7 +1432,7 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     let mut lift_terms = None;
     let mut kind_terms = [j; 2];
     if making.lift {
-        let (w, j_lift) = lift_into(fold, tables, piece, point, sc, making, rule, j, most0[lift_kind][0], &mut reached, &padded, node);
+        let (w, j_lift) = lift_into(fold, tables, piece, point, sc, making, rule, j, most0[lift_kind][0], &mut reached, node);
         work += w;
         lift_terms = Some(j_lift);
         most[lift_kind] = lift_most(node);
@@ -1479,6 +1482,7 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
         let b = lean_err(fold, tables, piece, sc, &lean_ranges, &point.grad_s, &most);
         node.deviation = [node.deviation[0] + b[0], node.deviation[1] + b[1]];
     }
+    sc.lean_ranges = lean_ranges;
     if making.kind_terms {
         if let TermsRule::Share(share) = rule {
             kind_terms = kinds_own_terms(sc, &most0, share, tables.held, j);
@@ -1523,14 +1527,13 @@ fn lift_beside(fold: &FoldPlan, tables: &Tables, piece: usize, point: &Point, sc
     let making = Making { lift: true, lift_only: true, ..Making::default() };
     let mut work = sum_levels(fold, tables, piece, sc, making, 0, reach);
     stage(4, clock, work, last);
-    let padded: Vec<usize> = tables.segments.iter().map(|s| s.padded).collect();
     let mut reached = reach;
-    let most0 = lift_level_most(fold, (&sc.sums, 0), &padded);
+    let most0 = lift_level_most(fold, (&sc.sums, 0));
     let j_rule = match rule {
         TermsRule::Exactly(j) => j.clamp(1, tables.held),
         TermsRule::Share(_) => reach,
     };
-    let (w, j_lift) = lift_into(fold, tables, piece, point, sc, making, rule, j_rule, most0, &mut reached, &padded, node);
+    let (w, j_lift) = lift_into(fold, tables, piece, point, sc, making, rule, j_rule, most0, &mut reached, node);
     work += w;
     let mut most = [[0.0f64; 2]; KINDS];
     most[kind_of(TableTarget::Lift)] = lift_most(node);
