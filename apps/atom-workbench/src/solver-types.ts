@@ -112,12 +112,17 @@ export interface ApproximationLedger {totals:{population:LedgerTotal|null;temper
  * is (model-notes.ts); whether the sample lies in the method's validated regime
  * (`classical`: k_B T ≥ SEMICLASSICAL_REGIME ħω on every axis; outside it the result is a reference
  * only); per axis the momentum distributions (grid: velocities, m/s) and the position distributions
- * (grid: positions from the focus, μm). Everything but the loss describes the atom still held. Its
- * trajectories and time step, and its approximation ledger. It ran on the CPU, the one device there is. */
+ * (grid: positions from the focus, μm). Everything but the loss and the photons describes the atom still held. The
+ * photons (`photonsPerAtom`, absent in a result made before 2026-12-06): per sample the photons emitted per atom since
+ * t = 0 on the D2 line (780 nm) and the D1 line (795 nm), over every atom counted there -- a lost atom with what it
+ * emitted until it was lost --, null where no atom is counted; under no target, no error (motion-chart.ts
+ * `photonSeries`). Its trajectories and time step, and its approximation ledger. It ran on the CPU, the one device
+ * there is. */
 export interface MotionResult {
   temperatureUK:(number|null)[][];temperatureTotalUK:(number|null)[];temperatureTotalErrorUK:(number|null)[];
   meanOccupation:(number|null)[][];trapFrequencyKHz:number[];lossProbability:number[];classical:boolean[];
   momentum:Distributions[];position:Distributions[];trajectories:number;timeStepUs:number;
+  photonsPerAtom?:{D2:(number|null)[];D1:(number|null)[]};
   approximations:ApproximationLedger;
 }
 /** The motion block of a result on the grid `timesUs` and the motion entries of its diagnostics,
@@ -145,7 +150,10 @@ export function readMotionResult(value:unknown,diagnostics:Record<string,unknown
     if(rows.some(row=>Math.abs(row.reduce((a,b)=>a+b,0)-1)>5e-6))invalid();
     return {grid,samples:at,probabilities:rows};
   };
-  const m=object(value,['axis','temperatureUK','temperatureTotalUK','temperatureTotalErrorUK','meanOccupation','trapFrequencyKHz','lossProbability','classical','momentum','position','trajectories','timeStepUs']);
+  const m=object(value,['axis','temperatureUK','temperatureTotalUK','temperatureTotalErrorUK','meanOccupation','trapFrequencyKHz','lossProbability','classical','momentum','position','trajectories','timeStepUs'],['photonsPerAtom']);
+  // The photons per atom on each line, cumulative from 0: never negative; absent in an older result (no panel then).
+  const photons=m.photonsPerAtom===undefined?undefined:(p=>({D2:readings(p.D2,x=>x>=0),D1:readings(p.D1,x=>x>=0)}))(object(m.photonsPerAtom,['D2','D1']));
+  if(photons&&[photons.D2,photons.D1].some(line=>line[0]!==null&&line[0]!==0))invalid();
   function perAxis<T>(v:unknown,read:(x:unknown)=>T):T[]{const o=object(v,MOTION_AXES);return MOTION_AXES.map(a=>read(o[a]));}
   if(m.axis!=='3d'||!Array.isArray(m.classical)||m.classical.length!==samples||!m.classical.every(x=>typeof x==='boolean'))invalid();
   if(!Number.isSafeInteger(m.trajectories)||!((m.trajectories as number)>0)||typeof m.timeStepUs!=='number'||!(m.timeStepUs>0))invalid();
@@ -163,7 +171,7 @@ export function readMotionResult(value:unknown,diagnostics:Record<string,unknown
     meanOccupation:perAxis(m.meanOccupation,v=>readings(v,()=>true)),trapFrequencyKHz:perAxis(m.trapFrequencyKHz,v=>typeof v==='number'&&Number.isFinite(v)&&v>0?v:invalid()),
     lossProbability:loss,classical:[...(m.classical as boolean[])],
     momentum:perAxis(m.momentum,v=>distributions(v,'velocitiesMps')),position:perAxis(m.position,v=>distributions(v,'positionsUm')),
-    trajectories:m.trajectories as number,timeStepUs:m.timeStepUs as number,
+    trajectories:m.trajectories as number,timeStepUs:m.timeStepUs as number,...(photons?{photonsPerAtom:photons}:{}),
     approximations:{totals:{population:total(totals.population),temperature:total(totals.temperature)},items,...(ledger.flagged===undefined?{}:{flagged:text(ledger.flagged)}),...(hints?{hints}:{}),...(ledger.note===undefined?{}:{note:text(ledger.note)})}};
 }
 /** The steps of a motion solve's pipeline (rust-solver/motion-solve, `motion_solve::Stage`), in their order: the

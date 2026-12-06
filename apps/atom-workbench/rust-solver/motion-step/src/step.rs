@@ -16,7 +16,7 @@ use crate::domain::{fastest_decay, resolved};
 use crate::kernel::{Kernel, StepIn};
 use crate::noise::{diffusion, factor, spreading, through};
 use crate::pattern::Pattern;
-use crate::photon::{emit, ChannelLayout};
+use crate::photon::{emit, lines_of, ChannelLayout, LINES};
 use crate::reference::Reference;
 use motion_atom::{Depths, Quadratic, GROUND};
 use motion_core::{Purpose, Stream, Vec3, Work, C64, COMPLEX, ELEMENTARY};
@@ -79,6 +79,8 @@ pub(crate) struct Bystander {
     pub rows: Vec<f64>,
     /// The bound on each shown row by the lift's tail (`Ctx::rows`).
     pub lifted: f64,
+    /// The photons this step emitted before the reading, per line (`photon::LINES`).
+    pub photons: [u32; LINES],
 }
 
 /// One step of length τ on a model (spec §1–§8).
@@ -131,6 +133,8 @@ pub(crate) struct Stepped {
     pub readings: Vec<Bystander>,
     /// The emitted photons' wave numbers.
     pub photons: Vec<f64>,
+    /// The emitted photons per line (`photon::LINES`; a photon on neither line not among them).
+    pub lines: [u32; LINES],
     /// The step's node noted (`Walked::note`: its κ and tweezer intensity share s; `13_node.md` §2.3).
     pub walked: Walked,
     pub path: Option<Path>,
@@ -152,6 +156,8 @@ pub(crate) struct Context<'m> {
     pub limit: f64,
     /// The channels' layout (`photon::ChannelLayout`), made once a run.
     pub channels: ChannelLayout,
+    /// Per photon class the line its photons are counted on (`photon::lines_of`), made once a run.
+    pub lines: Vec<Option<usize>>,
     /// The blocks as the sums and forms read them (`kick::Pattern`).
     pub pattern: Pattern,
     pub seed: u64,
@@ -179,6 +185,7 @@ impl<'m> Context<'m> {
             blocks,
             limit: fastest_decay(&model.atom().emission, GROUND),
             channels: ChannelLayout::of(model.layout(), model.split()),
+            lines: lines_of(model.classes(), model.atom()),
             pattern,
             seed,
             trajectory,
@@ -398,7 +405,7 @@ impl Step {
             h / norm
         };
         if !resolved(ctx.limit, certificate, start_hazard, intensity, &kh) {
-            return Ok(Stepped { deviation: (0.0, 0.0), unresolved: true, lost: None, readings: Vec::new(), photons: Vec::new(), walked, path: None, work: Work(work) });
+            return Ok(Stepped { deviation: (0.0, 0.0), unresolved: true, lost: None, readings: Vec::new(), photons: Vec::new(), lines: [0; LINES], walked, path: None, work: Work(work) });
         }
         // B: the kernel on [0, τ] in pieces split at the jumps.
         g0.clear();
@@ -440,6 +447,8 @@ impl Step {
         let mut log_threshold = stream.uniform().ln();
         let (mut s_a, mut x_a, mut law_a) = (0.0f64, x0, state.log_norm);
         let (mut kick_sum, mut jump_kick, mut photons) = ([0.0f64; 3], [0.0f64; 3], Vec::new());
+        // the photons per line so far in the step: a reading takes the count before it (its piece's jump comes after)
+        let mut lines = [0u32; LINES];
         let mut x_mid: Option<Vec<C64>> = None;
         let mut readings = Vec::new();
         let fraction = |t: f64| (t - tm) / tau;
@@ -518,7 +527,7 @@ impl Step {
                 x_mid = xm;
             }
             for (rows, lifted) in reads {
-                readings.push(Bystander { t: stops[readings.len()], rows, lifted });
+                readings.push(Bystander { t: stops[readings.len()], rows, lifted, photons: lines });
             }
             tp = parts::mark(Part::Readings, tp);
             for a in 0..3 {
@@ -540,6 +549,9 @@ impl Step {
                 jump_kick[a] += photon.recoil[a] + photon.absorbed[a];
             }
             photons.push(photon.wave_number);
+            if let Some(line) = ctx.lines[photon.class] {
+                lines[line] += 1;
+            }
             work += jump_work;
             state.jumps += 1;
             stream = Stream::new(ctx.seed, Purpose::Jump(state.jumps), ctx.trajectory);
@@ -588,7 +600,7 @@ impl Step {
                 let StepIn { gk, grads, .. } = whole_in;
                 let (gk, grads) = (retyped(gk), retyped(grads));
                 PRELUDE.with(|p| *p.borrow_mut() = Prelude { beats, at_middle, used, doppler: state_doppler, nu, x0: x_start, active, g0, gk, grads });
-                return Ok(Stepped { deviation: deviation(&mid, tau, kernel_err), unresolved: false, lost: Some(t), readings, photons, walked, path: Some(path), work: Work(work) });
+                return Ok(Stepped { deviation: deviation(&mid, tau, kernel_err), unresolved: false, lost: Some(t), readings, photons, lines, walked, path: Some(path), work: Work(work) });
             }
             tp = parts::mark(Part::Jump, tp);
             if s_a >= tau * (1.0 - JUMP_TIME) {
@@ -602,7 +614,7 @@ impl Step {
         if next_stop < stops.len() {
             let (rows, lifted, _) = ctx.rows(&mid, &x_a);
             for &t in &stops[next_stop..] {
-                readings.push(Bystander { t, rows: rows.clone(), lifted });
+                readings.push(Bystander { t, rows: rows.clone(), lifted, photons: lines });
             }
         }
         tp = parts::mark(Part::Readings, tp);
@@ -631,7 +643,7 @@ impl Step {
         let StepIn { gk, grads, .. } = whole_in;
         let (gk, grads) = (retyped(gk), retyped(grads));
         PRELUDE.with(|p| *p.borrow_mut() = Prelude { beats, at_middle, used, doppler: state_doppler, nu, x0: x_start, active, g0, gk, grads });
-        let out = Ok(Stepped { deviation: deviation(&mid, tau, kernel_err), unresolved: false, lost: None, readings, photons, walked, path: Some(path), work: Work(work) });
+        let out = Ok(Stepped { deviation: deviation(&mid, tau, kernel_err), unresolved: false, lost: None, readings, photons, lines, walked, path: Some(path), work: Work(work) });
         parts::mark(Part::StepEnd, tp);
         out
     }

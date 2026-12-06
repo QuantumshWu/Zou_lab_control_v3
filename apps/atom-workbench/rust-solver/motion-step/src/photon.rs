@@ -14,8 +14,44 @@
 //!   absorption's mean and second moment the step carries (`noise.rs`).
 //! - The photon's form is computed on the nodes once; no separate exact photon node.
 
+use motion_atom::{Atom, Manifold, GROUND, STATES};
+use motion_core::units::{D_LINES_UM, SPEED_OF_LIGHT};
 use motion_core::{Stream, Vec3, Work, C64, COMPLEX, DIVISION, ELEMENTARY};
 use motion_model::{Class, NodeLayout, Split};
+
+/// The lines a photon is counted on (`Reading::photons`, `Outcome::photons`): 780 nm (D2, 5P₃/₂) first, then 795 nm
+/// (D1, 5P₁/₂).
+pub const LINES: usize = 2;
+
+/// Per photon class (`Model::classes`) the line its photons are counted on, an index into `LINES` -- 0 the D2 line
+/// (780 nm), 1 the D1 line (795 nm) -- or none (module documentation of `Reading::photons`). A class's photon frequency
+/// is ω = k_c·c (`Class::wave_number`, the lab frequency the photon carries by energy conservation: the absorbed light's
+/// plus the ground states' difference); it is on a line where its wavelength lies in the band the light on D1/D2 may
+/// have (`D_LINES_UM`, the contract's), and on the line whose transitions are nearer: D1 below the middle between the
+/// D1 transitions' highest and the D2 transitions' lowest frequency (the atom's own ω_eg, `Atom::transition_frequencies`),
+/// D2 above it. Outside the band -- the tweezer's light scattered, at the tweezer's wavelength -- none: neither a 780 nm
+/// nor a 795 nm photon. Work: none counted (set-up, once a run).
+pub(crate) fn lines_of(classes: &[Class], atom: &Atom) -> Vec<Option<usize>> {
+    let (mut d1, mut d2) = (f64::NEG_INFINITY, f64::INFINITY);
+    for e in GROUND..STATES {
+        for g in 0..GROUND {
+            let w = atom.transition_frequencies[(g, e)];
+            match atom.states[e].manifold {
+                Manifold::D1 => d1 = d1.max(w),
+                Manifold::D2 => d2 = d2.min(w),
+                Manifold::Ground => {}
+            }
+        }
+    }
+    let middle = 0.5 * (d1 + d2);
+    classes
+        .iter()
+        .map(|c| {
+            let wavelength = std::f64::consts::TAU / c.wave_number;
+            (D_LINES_UM.0..=D_LINES_UM.1).contains(&wavelength).then(|| if c.wave_number * SPEED_OF_LIGHT < middle { 1 } else { 0 })
+        })
+        .collect()
+}
 
 /// One jump's photon (spec §6).
 #[derive(Clone, Debug, PartialEq)]

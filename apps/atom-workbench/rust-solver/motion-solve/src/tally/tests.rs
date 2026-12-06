@@ -69,3 +69,23 @@ fn held_lift_is_over_the_counted_trajectories() {
     assert_eq!(t.held_lift(2.5), 0.0);
     assert_eq!(observation_at(&t.runs[3], 1.0).status, Status::Uncounted);
 }
+
+/// The photons per atom at a time (`Tally::photons`): the mean over the counted trajectories, a held one's reading, a
+/// lost one's count at its loss from then on, a failed one not counted after it ended; none yet for any at t = 0, and
+/// no mean where none is counted.
+#[test]
+fn photons_are_per_counted_atom_a_lost_one_with_its_count_at_the_loss() {
+    let at = |t: f64, d2: u64, d1: u64| Reading { photons: [d2, d1], ..reading(t, vec![1.0], [0.0; 3]) };
+    let lost = Outcome { photons: [7, 1], ..outcome(Fate::Lost { t: 1.5 }, vec![at(1.0, 4, 1)], 0.0, 0, 0.0) };
+    let runs = vec![
+        (trajectory(0, 3.0), outcome(Fate::Held, vec![at(1.0, 2, 0), at(2.0, 6, 2)], 0.0, 0, 0.0)),
+        (trajectory(1, 3.0), lost),
+        (trajectory(2, 3.0), outcome(Fate::Failed { t: 0.5, reason: "x".into() }, vec![], 0.0, 0, 0.0)),
+    ];
+    let t = tally(runs, &[0.0, 1.0, 2.0]);
+    assert_eq!(t.photons(0.0), Some([0.0, 0.0]), "every trajectory at its start");
+    assert_eq!(t.photons(1.0), Some([3.0, 0.5]), "the held and the not yet lost; the failed one not counted");
+    assert_eq!(t.photons(2.0), Some([6.5, 1.5]), "the lost one at its count at the loss");
+    let none = tally(vec![(trajectory(0, 3.0), outcome(Fate::Failed { t: 0.5, reason: "x".into() }, vec![], 0.0, 0, 0.0))], &[1.0]);
+    assert_eq!(none.photons(1.0), None);
+}

@@ -4,8 +4,9 @@
 //!
 //! - **The reading times** are the outputs (t = 0 among them), nothing else (FINAL §2.5).
 //! - **Per reading time**: every group's sums (`motion_stats::GroupSums`, the estimators' one input), the held
-//!   readings' ∫x_pop dt summed with their count (X̄_pop(t), `13_node.md` §4) and the lift's tail summed over the counted
-//!   trajectories (`Strict::lifted`). t = 0 reads the trajectory's start (`observe::observation`).
+//!   readings' ∫x_pop dt summed with their count (X̄_pop(t), `13_node.md` §4), the lift's tail summed over the counted
+//!   trajectories (`Strict::lifted`) and the photons emitted per line summed over the counted trajectories, a lost one
+//!   with its count at the loss (`photons`). t = 0 reads the trajectory's start (`observe::observation`).
 //! - **Per listed output** (`result::listed`): the held atoms' (r, κ), for the distributions alone.
 //! - **The runs** stay, their readings emptied: the fate, the steps, the jumps, the photons, ∫x dt and the work.
 //! - **The paths**, only where asked (`keep_paths`: each level the pilot runs at its τ, for the model error's reading
@@ -27,7 +28,7 @@ use crate::model_error::Path;
 use crate::observe::{group_of, observation_at, reading_at, Schedule};
 use motion_core::{Vec3, Work};
 use motion_stats::{GroupSums, Observation, Outputs};
-use motion_step::{Fate, Outcome, Trajectory};
+use motion_step::{Fate, Outcome, Trajectory, LINES};
 use rayon::prelude::*;
 
 /// A level's readings reduced (module documentation).
@@ -41,6 +42,9 @@ pub(crate) struct Tally {
     deviation: Vec<(f64, usize)>,
     /// Per reading time Σ of the held readings' lift tails and the counted trajectories.
     lifted: Vec<(f64, usize)>,
+    /// Per reading time Σ of the counted trajectories' photons per line (`motion_step::Reading::photons`) and their
+    /// count: integers, so the sum is exact in any order.
+    photons: Vec<([u64; LINES], usize)>,
     /// The listed outputs' times and per listed time the held atoms' (r, κ).
     listed: Vec<f64>,
     samples: Vec<Vec<(Vec3, Vec3)>>,
@@ -57,7 +61,7 @@ impl Tally {
     pub fn new(times: Vec<f64>, listed: Vec<f64>, initial: Vec<f64>) -> Tally {
         let n = times.len();
         let samples = vec![Vec::new(); listed.len()];
-        Tally { times, sums: vec![GroupSums::new(initial.len()); n], deviation: vec![(0.0, 0); n], lifted: vec![(0.0, 0); n], listed, samples, initial, runs: Vec::new(), paths: None }
+        Tally { times, sums: vec![GroupSums::new(initial.len()); n], deviation: vec![(0.0, 0); n], lifted: vec![(0.0, 0); n], photons: vec![([0; LINES], 0); n], listed, samples, initial, runs: Vec::new(), paths: None }
     }
 
     /// Every run keeps its path (module documentation). Precondition: no run added yet, or the paths kept already.
@@ -87,7 +91,7 @@ impl Tally {
         // Per time, the runs' observations added in order to its sums, deviation and lift (each time by itself on the
         // pool: a time's sums are its own).
         let (initial, times) = (&self.initial, &self.times);
-        self.sums.par_iter_mut().zip(self.deviation.par_iter_mut()).zip(self.lifted.par_iter_mut()).enumerate().for_each(|(k, ((sums, d), l))| {
+        self.sums.par_iter_mut().zip(self.deviation.par_iter_mut()).zip(self.lifted.par_iter_mut()).zip(self.photons.par_iter_mut()).enumerate().for_each(|(k, (((sums, d), l), p))| {
             let t = times[k];
             for run in &runs {
                 let o: Observation = if t == 0.0 { at_start(initial, &run.0) } else { observation_at(run, t) };
@@ -103,6 +107,18 @@ impl Tally {
                         l.1 += 1;
                     }
                     None => l.1 += matches!(outcome.fate, Fate::Lost { t: lost } if lost <= t) as usize,
+                }
+                // The photons: none yet at t = 0 for every trajectory; a held reading's count; a lost one's at its loss.
+                let counted = match reading_at(outcome, t) {
+                    _ if t == 0.0 => Some([0; LINES]),
+                    Some(r) => Some(r.photons),
+                    None => matches!(outcome.fate, Fate::Lost { t: lost } if lost <= t).then_some(outcome.photons),
+                };
+                if let Some(photons) = counted {
+                    for (sum, n) in p.0.iter_mut().zip(photons) {
+                        *sum += n;
+                    }
+                    p.1 += 1;
                 }
             }
         });
@@ -189,6 +205,15 @@ impl Tally {
         } else {
             sum / counted as f64
         }
+    }
+
+    /// The photons emitted per atom to t per line (`motion_step::LINES`: 780 nm, then 795 nm): the mean over the
+    /// trajectories counted at t (held, or lost before it with the photons they had emitted until their loss); none
+    /// where no trajectory is counted. Under no target: no error (as a lab axis's T). Reader: the result
+    /// (`Solution::photons_per_atom`).
+    pub fn photons(&self, t: f64) -> Option<[f64; LINES]> {
+        let (sum, counted) = self.photons[self.at(t)];
+        (counted > 0).then(|| sum.map(|n| n as f64 / counted as f64))
     }
 
     /// The held atoms' (r, κ) at a listed output time, in the runs' order.

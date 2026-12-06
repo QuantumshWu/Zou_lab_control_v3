@@ -14,6 +14,7 @@ fn solution(trajectories: u64) -> Solution {
         mean_occupation: vec![],
         trap_frequency_khz: [1.0; 3],
         loss_probability: vec![],
+        photons_per_atom: vec![],
         velocity: [d.clone(), d.clone(), d.clone()],
         position: [d.clone(), d.clone(), d],
         classical: vec![],

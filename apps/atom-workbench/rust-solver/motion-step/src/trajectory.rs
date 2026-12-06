@@ -19,6 +19,7 @@
 //! - **Each window to its reading** by its time (a binary search on the readings' times), not by comparing pairs.
 
 use crate::brownian::{split, Branch, Brownian};
+use crate::photon::LINES;
 use crate::step::{Bystander, Context, Path, Step, StepError};
 pub use crate::step::State;
 use crate::windows::Windows;
@@ -84,6 +85,10 @@ pub struct Reading {
     /// summed over the held readings over the counted trajectories, the ledger's strict part of the rows
     /// (`motion-solve` looks.rs `Strict::lifted`).
     pub lifted: f64,
+    /// The photons emitted from t = 0 to the reading, per line (`photon::LINES`: 780 nm, then 795 nm; a photon of
+    /// neither line, the tweezer's light scattered, in neither, `photon::lines_of`). Reader: motion-solve's tally
+    /// (`Tally::photons`, the result's photons per atom).
+    pub photons: [u64; LINES],
     /// Per lab axis the values of this reading's window (`Reads`), summed over the window's own span; filled when the
     /// trajectory passes the upper end, so a window may reach past `t`. Lost within the window: the part the atom was
     /// held in (upper cut at the loss, `one` its length). None where
@@ -111,6 +116,9 @@ pub struct Outcome {
     /// Σ k_c² over the emitted photons (rad²/µm²): with `jumps`, the mean k² of T_sc's recoil temperature
     /// (`01_principles.md` §2).
     pub photon_k2: f64,
+    /// The photons emitted per line to where the trajectory ended (`Reading::photons`): a lost atom's count from its
+    /// loss on. Reader: motion-solve's tally (`Tally::photons`).
+    pub photons: [u64; LINES],
     /// Every node the trajectory made, noted (`Walked`: per lab axis Σ κ_a², the nodes, the least tweezer intensity share
     /// s; `14_step.md` §9, `13_node.md` §2.3). Reader: motion-solve, reducing the scout's trajectories in their number's
     /// order (`Walked::reduce`) into the tables' walked range (`Model::buy`; `least_s` the low end of their cover).
@@ -196,6 +204,8 @@ struct Run<'m> {
     walked: Walked,
     work: f64,
     photons: (u64, f64),
+    /// The photons emitted so far per line (`Reading::photons`).
+    lines: [u64; LINES],
     steps: u64,
     refused: u64,
     /// The constant step (µs).
@@ -236,7 +246,15 @@ impl<'m> Run<'m> {
                 }
             }
             self.work += w.0 + 600.0;
-            self.readings.push(Reading { t: *t, rows: seen.rows, r, kappa, deviation: self.deviation, lifted: seen.lifted, windows: [None, None, None] });
+            let photons = std::array::from_fn(|l| self.lines[l] + seen.photons[l] as u64);
+            self.readings.push(Reading { t: *t, rows: seen.rows, r, kappa, deviation: self.deviation, lifted: seen.lifted, photons, windows: [None, None, None] });
+        }
+    }
+
+    /// A step's photons per line added to the run's, after its readings took theirs.
+    fn count(&mut self, lines: &[u32; LINES]) {
+        for (total, n) in self.lines.iter_mut().zip(lines) {
+            *total += *n as u64;
         }
     }
 
@@ -297,6 +315,7 @@ impl<'m> Run<'m> {
                     self.windows.add(reads, t0, t, &path, &mut self.work);
                     self.next_stop += stepped.readings.len();
                     self.read(stepped.readings, &path);
+                    self.count(&stepped.lines);
                     return Some(Fate::Lost { t });
                 }
                 let path = stepped.path.take().expect("a finished step has its path");
@@ -305,6 +324,7 @@ impl<'m> Run<'m> {
                 let q = parts::mark(Part::WindowsAdd, q);
                 self.next_stop += stepped.readings.len();
                 self.read(stepped.readings, &path);
+                self.count(&stepped.lines);
                 let q = parts::mark(Part::RunRead, q);
                 let (loss, w) = self.ctx.model.scene().loss_energy(&self.ctx.depths, &self.state.r, &self.state.kappa, &self.populations());
                 parts::mark(Part::LossEnergy, q);
@@ -330,7 +350,7 @@ impl Trajectory {
         }
         let state = State { t: 0.0, r: self.start.r, kappa: self.start.kappa, psi, jumps: 0, log_norm: 0.0 };
         let saved = (state.clone(), brownian.branch.clone());
-        Run { ctx, state, brownian, windows: Windows::new(reads), readings: Vec::new(), deviation: (0.0, 0.0), walked: Walked::default(), work: 0.0, photons: (0, 0.0), steps: 0, refused: 0, tau, next_stop: 0, saved }
+        Run { ctx, state, brownian, windows: Windows::new(reads), readings: Vec::new(), deviation: (0.0, 0.0), walked: Walked::default(), work: 0.0, photons: (0, 0.0), lines: [0; LINES], steps: 0, refused: 0, tau, next_stop: 0, saved }
     }
 
     /// The run to the end at the constant step τ, reading at `stops` (spec §9). Precondition: τ inside the stability
@@ -371,6 +391,7 @@ impl Trajectory {
             refused: run.refused,
             jumps: run.photons.0,
             photon_k2: run.photons.1,
+            photons: run.lines,
             walked: run.walked,
         };
         parts::mark(Part::Trajectory, r0);
