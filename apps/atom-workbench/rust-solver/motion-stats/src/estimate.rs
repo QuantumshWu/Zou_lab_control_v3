@@ -3,8 +3,14 @@
 //!
 //! **Outputs are expectations** (§2.1), A_k = 1{held at t_k}:
 //! - the loss L_k = E[1 − A_k], never decreasing;
-//! - the rows P_{s,k} = E[A_k·ρ_s(t_k)] (FINAL §2.6: the probability of being held and in state s, what is shown,
-//!   booked, chased and judged; Σ_s P_s + L = 1, 0 where every atom is lost); the held atom's populations
+//! - the rows P_{s,k} = E[A_k]·E[A_k·ρ̃_s(t_k)]/E[A_k·w(t_k)] (FINAL §2.6: the probability of being held and in
+//!   state s, what is shown, booked, chased and judged; Σ_s P_s + L = 1, 0 where every atom is lost): ρ̃_s a
+//!   trajectory's reading over its own norm, the diagonal of M·yy†·M† (y = x/‖x‖ on the retained states, M = [1; L]
+//!   the lift), w = Σ_s ρ̃_s = T/‖x‖² its weight. The held ensemble's density matrix is σ = E[yy† | held], the same
+//!   whatever unravelling drew the trajectories (the photons' polarization basis among them: Σ_e J_e σ J_e† does not
+//!   depend on the basis of e ⟂ n̂); its shown rows are those of MσM† over its trace -- linear in σ, so a ratio of
+//!   means, not the mean of each trajectory's ρ̃_s/w (that one depends on how the trajectories spread, by about
+//!   −Cov(ρ̃_s/w, w)). Without a lift (w = 1) both are the plain mean E[A·ρ_s]. The held atom's populations
 //!   p = P/(1 − L) follow from both;
 //! - per axis T_a = (ħ²/m·k_B)·⟨Var κ_a⟩, the held atoms' variance about the cloud's own motion: the window one trap
 //!   period of the axis wide, cut at t = 0; the cloud's motion taken out by the window's Legendre polynomials
@@ -12,7 +18,9 @@
 //! - total T, the three axes' mean;
 //! - n̄_a = E_a/ħω_a − ½; the velocity and position distributions on the contract's bins.
 //!
-//! **Estimators** (§2.2): rows and loss the counted trajectories' sample mean (a lost trajectory's row a zero); T's
+//! **Estimators** (§2.2): the loss the counted trajectories' sample mean; the rows the held share times the held
+//! readings' Σρ̃_s/Σw (a lost trajectory adds to neither sum), its error the group jackknife of that ratio (the
+//! delta method's, to first order); T's
 //! mean-square term the U statistic
 //! ((Σx)² − Σx²)/(n(n − 1)), unbiased, T ≥ 0.
 //!
@@ -103,7 +111,7 @@ pub struct Observation {
     /// The trajectory's group.
     pub group: usize,
     pub status: Status,
-    /// ρ_s/tr ρ (the lifted shown rows, 32), meaningful when held.
+    /// The 32 shown rows over the trajectory's own norm (ρ̃_s; their sum its weight w ≥ 1), meaningful when held.
     pub rows: Vec<f64>,
     /// Position (µm) and wave number (1/µm) at the reading.
     pub r: Vec3,
@@ -174,7 +182,9 @@ struct Sums {
     counted: f64,
     held: f64,
     uncounted: f64,
+    /// Σρ̃_s and Σw over the held.
     rows: Vec<f64>,
+    weight: f64,
     axes: [AxisSum; 3],
 }
 
@@ -204,7 +214,7 @@ fn legendre(w: &AxisWindow) -> (Vec<f64>, f64) {
 
 impl Sums {
     fn zero(rows: usize) -> Sums {
-        Sums { counted: 0.0, held: 0.0, uncounted: 0.0, rows: vec![0.0; rows], axes: Default::default() }
+        Sums { counted: 0.0, held: 0.0, uncounted: 0.0, rows: vec![0.0; rows], weight: 0.0, axes: Default::default() }
     }
     /// One observation added; its work.
     fn add(&mut self, o: &Observation) -> f64 {
@@ -224,7 +234,8 @@ impl Sums {
         for (s, r) in self.rows.iter_mut().zip(&o.rows) {
             *s += r;
         }
-        let mut work = 2.0 + self.rows.len() as f64;
+        self.weight += o.rows.iter().sum::<f64>();
+        let mut work = 3.0 + 2.0 * self.rows.len() as f64;
         for (a, sum) in self.axes.iter_mut().enumerate() {
             let (mean_square, c) = match &o.windows[a] {
                 Some(w) => {
@@ -255,7 +266,8 @@ impl Sums {
         for (x, y) in self.rows.iter_mut().zip(&o.rows) {
             *x += sign * y;
         }
-        let mut work = 3.0 + self.rows.len() as f64;
+        self.weight += sign * o.weight;
+        let mut work = 4.0 + self.rows.len() as f64;
         for (x, y) in self.axes.iter_mut().zip(&o.axes) {
             if x.c.len() < y.c.len() {
                 x.c.resize(y.c.len(), 0.0);
@@ -273,9 +285,9 @@ impl Sums {
     fn loss(&self) -> Option<f64> {
         (self.counted > 0.0).then(|| 1.0 - self.held / self.counted)
     }
-    /// P_s = ΣAρ_s over the counted trajectories (a lost one adds zero): 0 where every one is lost.
+    /// P_s = (held/counted)·Σρ̃_s/Σw over the held (spec, the rows): 0 where every one is lost.
     fn row(&self, s: usize) -> Option<f64> {
-        (self.counted > 0.0).then(|| self.rows[s] / self.counted)
+        (self.counted > 0.0).then(|| if self.weight > 0.0 { self.held / self.counted * self.rows[s] / self.weight } else { 0.0 })
     }
     /// T_a (µK): (ħ/m)/(k_B/ħ)·(mean⟨κ²⟩ − Σ_ℓ (2ℓ + 1)·U_ℓ), U_ℓ the U statistic of (E c_ℓ)². Exactly ≥ 0 (Bessel's
     /// inequality per atom, Σ_ℓ (2ℓ + 1)c_ℓ² ≤ ⟨κ²⟩, and (Σx)² ≤ nΣx²); a round-off below zero reads 0.
@@ -416,7 +428,7 @@ fn finish(t: f64, per_group: Vec<Sums>, rows: usize, mut work: f64, context: &Co
     let none = Estimate { value: 0.0, se: None, groups: 0 };
     // Each quantity evaluated on all and on each group left out, and its jackknife.
     let degrees: f64 = all.axes.iter().map(|x| x.c.len() as f64).sum();
-    let per_evaluation = 2.0 * (1.0 + rows as f64) + 6.0 * degrees + 4.0;
+    let per_evaluation = 2.0 + 3.0 * rows as f64 + 6.0 * degrees + 4.0;
     work += (leaves.len() as f64 + 1.0) * per_evaluation + 3.0 * leaves.len() as f64 * (rows as f64 + 8.0);
     let outputs = Outputs {
         t,

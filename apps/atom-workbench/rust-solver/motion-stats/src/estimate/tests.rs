@@ -239,3 +239,85 @@ fn the_leave_outs_are_the_outputs_without_the_group() {
         assert!(near(leave.temperature_total, want.temperature_total));
     }
 }
+
+/// The shown rows are the held ensemble's density matrix's (spec, the rows): two retained states and one lifted
+/// (M = [1; L], L = (0.3, 0.1)), the excited share tied to the state. Two unravellings of the same σ = 1/2 -- the
+/// basis states, and (|0⟩ ± |1⟩)/√2 -- read through the estimators give the rows of MσM† over its trace, times the
+/// held share, to rounding, and the same in both; the mean of each trajectory's own normalized rows (the old reading)
+/// gives neither and differs between them. The rows' SE (the group jackknife of the ratio) against the delta
+/// method's on a spread ensemble of 400.
+#[test]
+fn the_rows_are_the_ensemble_density_matrix_s_whatever_the_unravelling() {
+    let lift = [0.3, 0.1];
+    let reading = |y: [f64; 2]| {
+        let a = lift[0] * y[0] + lift[1] * y[1];
+        vec![y[0] * y[0], y[1] * y[1], a * a]
+    };
+    let ensemble = |ys: &[[f64; 2]]| {
+        let mut obs = Vec::new();
+        for g in 0..4 {
+            for &y in ys {
+                obs.push(Observation { group: g, status: Status::Held, rows: reading(y), r: [0.0; 3], kappa: [0.0; 3], windows: [None, None, None] });
+            }
+            obs.push(Observation { group: g, status: Status::Lost, rows: vec![], r: [0.0; 3], kappa: [0.0; 3], windows: [None, None, None] });
+        }
+        obs
+    };
+    let context = Context { hbar_over_mass: 1.0, trap_frequencies: [1.0; 3] };
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let (basis, turned) = (ensemble(&[[1.0, 0.0], [0.0, 1.0]]), ensemble(&[[h, h], [h, -h]]));
+    // σ = 1/2: MσM† = diag(1/2, 1/2, (0.09 + 0.01)/2), trace 1.05; held 2 of 3.
+    let want = [0.5 / 1.05, 0.5 / 1.05, 0.05 / 1.05].map(|x| x * 2.0 / 3.0);
+    let old = |obs: &[Observation]| -> Vec<f64> {
+        let mut p = vec![0.0; 3];
+        for o in obs.iter().filter(|o| o.status == Status::Held) {
+            let w: f64 = o.rows.iter().sum();
+            for (x, r) in p.iter_mut().zip(&o.rows) {
+                *x += r / w / obs.len() as f64;
+            }
+        }
+        p
+    };
+    for obs in [&basis, &turned] {
+        let (out, _) = estimate(1.0, obs, 4, &context);
+        for s in 0..3 {
+            assert!(close(out.rows[s].value, want[s], 1e-14), "row {s}: {} against {}", out.rows[s].value, want[s]);
+        }
+        assert!(close(out.rows.iter().map(|e| e.value).sum::<f64>() + out.loss.value, 1.0, 1e-14), "Σ P + L = 1");
+    }
+    let (ob, ot) = (old(&basis), old(&turned));
+    assert!((ob[0] - want[0]).abs() > 1e-2 && (ob[0] - ot[0]).abs() > 1e-2, "the old reading {ob:?} / {ot:?} against {want:?}");
+    // A spread ensemble: y = (cos θ, sin θ), θ uniform from a fixed pseudo-random stream (independent draws, as the
+    // trajectories are), 100 groups of 4 held and 1 lost.
+    let mut obs = Vec::new();
+    let mut state = 12345u64;
+    for i in 0..500usize {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let theta = (state >> 11) as f64 / (1u64 << 53) as f64 * std::f64::consts::PI;
+        let status = if i % 5 == 4 { Status::Lost } else { Status::Held };
+        let rows = if status == Status::Held { reading([theta.cos(), theta.sin()]) } else { vec![] };
+        obs.push(Observation { group: i / 5, status, rows, r: [0.0; 3], kappa: [0.0; 3], windows: [None, None, None] });
+    }
+    let (out, _) = estimate(1.0, &obs, 100, &context);
+    let n = obs.len() as f64;
+    let held: Vec<&Observation> = obs.iter().filter(|o| o.status == Status::Held).collect();
+    let hs = held.len() as f64 / n;
+    let beta: f64 = held.iter().map(|o| o.rows.iter().sum::<f64>()).sum::<f64>() / n;
+    for s in 0..3 {
+        let r = held.iter().map(|o| o.rows[s]).sum::<f64>() / held.iter().map(|o| o.rows.iter().sum::<f64>()).sum::<f64>();
+        let p = hs * r;
+        assert!(close(out.rows[s].value, p, 1e-13));
+        // the influence z_i = A_i·[(h/β)(ρ̃_s − r·w) + r] − P
+        let ss: f64 = obs
+            .iter()
+            .map(|o| {
+                let z = if o.status == Status::Held { hs / beta * (o.rows[s] - r * o.rows.iter().sum::<f64>()) + r } else { 0.0 } - p;
+                z * z
+            })
+            .sum();
+        let delta = (ss / (n - 1.0) / n).sqrt();
+        let jack = out.rows[s].se.unwrap();
+        eprintln!("row {s}: jackknife SE {jack:.4e}, delta method {delta:.4e}");
+        assert!(close(jack, delta, 0.2), "row {s}: jackknife {jack:e} against the delta method {delta:e}");
+    }
+}

@@ -14,7 +14,7 @@
 //!   U·x̃·U† (ee), p = Z·p̃·Z†, the drive Ṽ = U⁻¹·V·Z, W̃ = Z⁻¹·W·U. The jumps act in the plain basis.
 //! - The odd orders are (eg, ge) alone and the even ee alone; a block that is zero is carried as none.
 //! - The physical populations of p at order m (`populations`): the ground diagonal of p and the excited diagonal of
-//!   Σ_{k≤m} ee_k (U·ẽ·U†), normalized by their sum.
+//!   Σ_{k≤m} ee_k (U·ẽ·U†), over tr p (their sum the point's weight).
 
 use motion_atom::STATES;
 use motion_core::{eig_no_kappa, Mat, Vec3, Work, C64, COMPLEX, DIVISION, MOVED};
@@ -308,8 +308,9 @@ impl Series {
         (out, work)
     }
 
-    /// The physical populations of p at order m (module documentation), indexed by the atom's states. Work: the
-    /// series' products.
+    /// The physical populations of p at order m (module documentation), indexed by the atom's states, over p's own
+    /// trace (their sum the point's weight; the reading takes the ratio of means, `model_error` module documentation).
+    /// Work: the series' products.
     pub fn populations(&self, p: &Mat, m: usize) -> ([f64; STATES], Work) {
         let mut work = Work::default();
         let qs = self.orders(p, m, &mut work);
@@ -329,15 +330,6 @@ impl Series {
             }
             work += Work((self.nq * self.nq) as f64 * COMPLEX);
         }
-        normalize(&mut out);
         (out, work)
-    }
-}
-
-/// The populations divided by their sum.
-pub(super) fn normalize(p: &mut [f64; STATES]) {
-    let total: f64 = p.iter().sum();
-    for x in p.iter_mut() {
-        *x /= total;
     }
 }

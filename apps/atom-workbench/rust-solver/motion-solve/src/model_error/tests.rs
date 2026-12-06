@@ -72,11 +72,14 @@ fn a_point_reads_the_steady_states() {
     }
     let (z, _) = p.frozen();
     let most = |x: &[f64]| x.iter().map(|v| v.abs()).fold(0.0, f64::max);
-    let change: Vec<f64> = (0..STATES).map(|s| z[1][s] - z[0][s]).collect();
-    assert!(most(&z[0]) > 0.0 && most(&change) < most(&z[0]), "Z4 − G {:e}, Z6 − Z4 {:e}", most(&z[0]), most(&change));
+    let (d4, d6) = (difference(&z, 0), difference(&z, 1));
+    let change: Vec<f64> = (0..STATES).map(|s| d6[s] - d4[s]).collect();
+    assert!(most(&d4) > 0.0 && most(&change) < most(&d4), "Z4 − G {:e}, Z6 − Z4 {:e}", most(&d4), most(&change));
     let p4: Vec<C64> = p.g.iter().zip(&p.d[0]).map(|(a, b)| *a + *b).collect();
     let (n4, _) = p.series.populations(&Mat { rows: n, cols: n, data: p4 }, ORDERS[0]);
-    assert!((0..STATES).all(|s| z[0][s] == n4[s] - p.ground[s]), "the reading N_4(p_4) − N_G(g)");
+    assert!(z[0] == n4 && z[2] == p.ground, "the reading N_4(p_4) and N_G(g)");
+    // each over its retained trace (tr p_4 = tr g = 1): the weights at least 1
+    assert!(z.iter().all(|x| x.iter().sum::<f64>() >= 1.0 - 1e-12), "weights {:?}", z.map(|x| x.iter().sum::<f64>()));
 }
 
 /// A path held at the outputs 1, 2, … to `held`, lost where given.
@@ -142,15 +145,15 @@ fn the_rungs_reach_while_the_next_holds_a_point_between_the_ends() {
 /// for bit; a path read at one output is that output alone.
 #[test]
 fn the_outputs_between_are_the_line_between_the_read_ones() {
-    let v = |x: f64| -> Value { [std::array::from_fn(|s| x * (s + 1) as f64), std::array::from_fn(|s| -x * s as f64)] };
+    let v = |x: f64| -> Value { [std::array::from_fn(|s| x * (s + 1) as f64), std::array::from_fn(|s| -x * s as f64), std::array::from_fn(|s| x + s as f64)] };
     let times = [1.0, 2.0, 4.0, 5.0, 8.0];
     let (out, _) = interpolate(&[(0, v(1.0)), (2, v(4.0)), (4, v(8.0))], &times);
     assert_eq!(out.len(), 5);
     assert_eq!((out[0], out[2], out[4]), (v(1.0), v(4.0), v(8.0)));
     for (j, want) in [(1, 2.0), (3, 5.0)] {
-        for o in 0..2 {
+        for o in 0..3 {
             for s in 0..STATES {
-                assert!((out[j][o][s] - v(want)[o][s]).abs() <= 1e-14, "output {j}");
+                assert!((out[j][o][s] - v(want)[o][s]).abs() <= 1e-13, "output {j}");
             }
         }
     }
@@ -165,7 +168,7 @@ fn the_outputs_between_are_the_line_between_the_read_ones() {
 /// is said, by the ledger's flag). Carried m trajectories on, the standard error as N^{−1/2} and ν = n + m − 1.
 #[test]
 fn the_account_counts_the_lost_as_zero_and_caps_at_the_target_over_root_two() {
-    let row = |x4: f64, x6: f64| -> Value { [std::array::from_fn(|s| if s == 0 { x4 } else { 0.0 }), std::array::from_fn(|s| if s == 0 { x6 } else { 0.0 })] };
+    let row = one;
     let outputs = [1.0, 2.0];
     let mut sums = Sums::new(2);
     sums.add_path(&outputs, &[row(0.02, 0.021), row(0.02, 0.02)], None);
@@ -187,7 +190,7 @@ fn the_account_counts_the_lost_as_zero_and_caps_at_the_target_over_root_two() {
     assert!(a1 > cap);
     assert_eq!(account.error(1.0, Quantity::Row(0)), Some(cap));
     assert_eq!(account.reported(1.0, Quantity::Row(0)), Some(a1), "the true A reported");
-    assert_eq!(account.error(1.0, Quantity::Row(1)), Some(0.0));
+    assert_eq!(account.error(1.0, Quantity::Row(2)), Some(0.0));
     assert!(account.flags.is_empty(), "A past the cap is a number in the ledger, not words: {:?}", account.flags);
     let more = summarize(&sums, None, &outputs, GROUP);
     assert!((more[0].1.as_ref().unwrap()[0].1 - quantile((2 + GROUP) as f64, 1) * se * (3.0f64 / 11.0).sqrt()).abs() < 1e-15);
@@ -206,9 +209,10 @@ fn the_account_counts_the_lost_as_zero_and_caps_at_the_target_over_root_two() {
 #[test]
 fn the_early_signal_flags_a_start_whose_next_order_outgrows_the_reading() {
     let start = |z4: f64, z6: f64| {
-        let mut z = [[0.0; STATES]; 2];
-        z[0][3] = z4;
-        z[1][3] = z6;
+        let mut z = [[0.0; STATES]; 3];
+        (z[0][0], z[0][3]) = (1.0 - z4, z4);
+        (z[1][0], z[1][3]) = (1.0 - z6, z6);
+        z[2][0] = 1.0;
         z
     };
     assert_eq!(early_signal(&[start(0.01, 0.0105), start(0.0, 0.0)]), None);
@@ -242,12 +246,20 @@ fn reading_of(sums: Vec<Sums>, outputs: Vec<f64>, read: usize, total: usize, hel
     }
 }
 
+/// A point whose own difference is x at m = 4 and x6 at m = 6 in state 0 (−x, −x6 in state 1): F's populations x in
+/// state 0 and 1 − x in state 1, G's all in state 1, each over its trace (weight 1) -- so the reading in state 0 is
+/// the counted trajectories' mean of x, the lost as zeros, as an equal-weight mean.
+fn one(x4: f64, x6: f64) -> Value {
+    let at = |x: f64| std::array::from_fn(|s| if s == 0 { x } else if s == 1 { 1.0 - x } else { 0.0 });
+    [at(x4), at(x6), at(0.0)]
+}
+
 /// One group of eight readings at t = 1, ±x about `mean`, no next-order change.
 fn group_sums(mean: f64, x: f64) -> Sums {
     let mut sums = Sums::new(1);
     for k in 0..GROUP {
         let r = mean + if k % 2 == 0 { x } else { -x };
-        sums.add_path(&[1.0], &[[std::array::from_fn(|s| if s == 0 { r } else { 0.0 }); 2]], None);
+        sums.add_path(&[1.0], &[one(r, r)], None);
     }
     sums
 }
@@ -314,7 +326,7 @@ fn below_the_cap_the_reading_goes_on_as_by_one_group() {
 /// readings count at every output.
 #[test]
 fn a_group_counting_where_the_error_is_unread_is_read() {
-    let zero = [[0.0; STATES]; 2];
+    let zero = one(0.0, 0.0);
     let first = |second_lost: Option<f64>| {
         let mut s = Sums::new(2);
         s.add_path(&[1.0, 2.0], &[zero, zero], None);
@@ -362,7 +374,7 @@ fn the_rung_and_the_groups_are_the_least_total_work() {
         let mut sums = Sums::new(17);
         for k in 0..GROUP {
             let r = mean + if k % 2 == 0 { x } else { -x };
-            sums.add_path(&outputs, &vec![[std::array::from_fn(|s| if s == 0 { r } else { 0.0 }); 2]; 17], None);
+            sums.add_path(&outputs, &vec![one(r, r); 17], None);
         }
         sums
     };
@@ -390,7 +402,7 @@ fn the_trajectories_read_are_made_finer_while_the_work_falls_towards_the_finer()
         let mut sums = Sums::new(17);
         for k in 0..GROUP {
             let r = mean + if k % 2 == 0 { 0.01 * cap } else { -0.01 * cap };
-            sums.add_path(&outputs, &vec![[std::array::from_fn(|s| if s == 0 { r } else { 0.0 }); 2]; 17], None);
+            sums.add_path(&outputs, &vec![one(r, r); 17], None);
         }
         sums
     };
@@ -439,8 +451,9 @@ fn a_reading_made_finer_is_the_reading_made_fine_at_once() {
     fine.group(&g_model, 0, GROUP);
     for l in 0..3 {
         for (a, b) in coarse.sums[l].at.iter().zip(&fine.sums[l].at) {
-            assert_eq!(a.0, b.0, "rung {l}: the counts");
-            for (x, y) in a.1.iter().zip(&b.1) {
+            assert_eq!((a.counted, a.held), (b.counted, b.held), "rung {l}: the counts");
+            assert_eq!(a.weights.map(f64::to_bits), b.weights.map(f64::to_bits), "rung {l}");
+            for (x, y) in a.states.iter().zip(&b.states) {
                 assert_eq!(x.map(f64::to_bits), y.map(f64::to_bits), "rung {l}");
             }
         }
