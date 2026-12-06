@@ -809,8 +809,26 @@ fn inverse(ns: usize, wk: &mut Work) {
 /// (its gradients' bounds over the largest gradient, `13_node.md` §4): both go into the same deviation, so a kick error
 /// of ε·force·length weighs what a node whose forms are off by ε of their largest entry for that length weighs. A
 /// kick near zero (forces that cancel) changes nothing in it: the unit is the forms', not the kick's.
+///
+/// The largest |z|² is taken in `LANES` running maxima, not one: a single chain waits on every comparison in turn. A
+/// maximum is the same value in any order, and NaN where any entry is NaN, as `larger` gives.
 pub(crate) fn force_scale(grads: &[[&[C64]; 3]]) -> f64 {
-    grads.iter().flat_map(|g| g.iter()).flat_map(|m| m.iter()).map(|z| z.norm_sqr()).fold(0.0, larger).sqrt()
+    let mut top = [0.0f64; LANES];
+    let mut nan = false;
+    for m in grads.iter().flat_map(|g| g.iter()) {
+        for c in m.chunks(LANES) {
+            for (t, z) in top.iter_mut().zip(c) {
+                let q = z.norm_sqr();
+                nan |= q.is_nan();
+                *t = t.max(q);
+            }
+        }
+    }
+    if nan {
+        f64::NAN
+    } else {
+        top.into_iter().fold(0.0, larger).sqrt()
+    }
 }
 
 /// The smallest Legendre degree L with Σ_{l ≥ L}(2l + 1)|j_l(κ)| ≤ tol (`quadrature::tail`): how far e^{iκt} on
