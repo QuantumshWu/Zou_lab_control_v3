@@ -214,6 +214,7 @@ pub(crate) const STEP_UNREAD: &str = "步长误差尚未读出（先导进行中
 
 /// One look of a ledger before its model error (`ledger`): its output, time and quantity, its estimate and target,
 /// its strict bound and its parts, its step error.
+#[derive(Clone)]
 struct Pending {
     output: usize,
     t: f64,
@@ -281,10 +282,15 @@ impl Rebook {
     /// The looks of `ledger(schedule, accounting, tally, outputs, hbar_over_mass)` but the rows' A (`accounting.errors`
     /// not read). Work: none counted.
     pub(crate) fn new(schedule: &Schedule, accounting: &Accounting, tally: &Tally, outputs: &[Outputs], hbar_over_mass: f64) -> Rebook {
+        Rebook::of(pending(schedule, accounting, tally, outputs, hbar_over_mass), tally)
+    }
+
+    /// `new` on its looks made (`pending`).
+    fn of(pending: Vec<Pending>, tally: &Tally) -> Rebook {
         let n = tally.runs.len().max(1);
         let mut looks = Vec::new();
         let mut rows = Vec::new();
-        for p in pending(schedule, accounting, tally, outputs, hbar_over_mass) {
+        for p in pending {
             if matches!(p.quantity, Quantity::Row(_)) {
                 rows.push((looks.len(), p.t, p.strict));
             }
@@ -325,9 +331,48 @@ pub(crate) fn ledger(
     outputs: &[Outputs],
     hbar_over_mass: f64,
 ) -> (Ledger, Vec<f64>, Verdict, Option<String>, Vec<Look>) {
+    ledger_of(accounting, tally, outputs, pending(schedule, accounting, tally, outputs, hbar_over_mass))
+}
+
+/// A level's looks before their step error and model error (`pending`), made once: every ledger of the level on any
+/// step errors and model account (`Pendings::ledger`) sets the step errors alone. Reader: the pilot's pricing, which
+/// books one level's ledger on three ways' far ends and the model error's (`pilot`): the estimates, the slopes and
+/// the strict bounds read once, not once per ledger. Guarantee: `ledger(…)` bit for bit (the same operations on the
+/// same numbers; a look's step error is all the settled level changes in `pending`).
+pub(crate) struct Pendings(Vec<Pending>);
+
+impl Pendings {
+    /// The level's looks (`pending` on `tally` and `outputs`; the step errors and the model account not read).
+    pub(crate) fn new(schedule: &Schedule, model: &Model, tally: &Tally, outputs: &[Outputs], hbar_over_mass: f64) -> Pendings {
+        Pendings(pending(schedule, &Accounting { model, errors: None, settled: None }, tally, outputs, hbar_over_mass))
+    }
+
+    /// `ledger(…, accounting, tally, outputs, …)` on these looks, each its step error from `accounting.settled`.
+    /// Precondition: `tally`, `outputs` and `accounting.model` the ones the looks were made of.
+    pub(crate) fn ledger(&self, accounting: &Accounting, tally: &Tally, outputs: &[Outputs]) -> (Ledger, Vec<f64>, Verdict, Option<String>, Vec<Look>) {
+        ledger_of(accounting, tally, outputs, self.stepped(accounting.settled))
+    }
+
+    /// `Rebook::new(schedule, accounting, tally, …)` on these looks, each its step error from `accounting.settled`.
+    /// Precondition: as `ledger`'s.
+    pub(crate) fn rebook(&self, accounting: &Accounting, tally: &Tally) -> Rebook {
+        Rebook::of(self.stepped(accounting.settled), tally)
+    }
+
+    /// The looks, each its step error as `pending` sets it on `settled`.
+    fn stepped(&self, settled: Option<&Settled>) -> Vec<Pending> {
+        let mut pending = self.0.clone();
+        for p in pending.iter_mut() {
+            p.step = step_of(settled, p.output, p.quantity);
+        }
+        pending
+    }
+}
+
+/// `ledger` on its looks made (`pending`).
+fn ledger_of(accounting: &Accounting, tally: &Tally, outputs: &[Outputs], pending: Vec<Pending>) -> (Ledger, Vec<f64>, Verdict, Option<String>, Vec<Look>) {
     let runs = &tally.runs;
     let n = runs.len().max(1);
-    let pending = pending(schedule, accounting, tally, outputs, hbar_over_mass);
     let mut looks = Vec::with_capacity(pending.len());
     let mut booked = Vec::with_capacity(pending.len());
     let mut chased = Vec::with_capacity(pending.len());

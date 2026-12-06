@@ -234,13 +234,14 @@ fn measure() {
     // The pilot's level lines, the scout's and the product's, kept for the summary's counts.
     let levels: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
     if std::env::var("ZLC_TRACE").as_deref() != Ok("0") {
-        // Each line with the seconds since the start.
+        // Each line with the seconds since the start and the process's CPU seconds so far (all threads): the CPU
+        // between two lines is what the stretch between them spent, in the trajectories or outside them.
         let kept = levels.clone();
         motion_core::trace::set_sink(Some(Box::new(move |line| {
             if (line.starts_with("[pilot] rung ") && line.contains(" pairs (")) || line.starts_with("[scout] τ ") || line.starts_with("[product] ") {
                 kept.lock().unwrap().push(line.to_string());
             }
-            eprintln!("{:7.1} s  {line}", begun.elapsed().as_secs_f64())
+            eprintln!("{:7.1} s {:8.2} cpu  {line}", begun.elapsed().as_secs_f64(), cpu_seconds())
         })));
     }
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));

@@ -555,10 +555,12 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
                 .collect();
             Settled { tau, rung, step_errors, tally: Tally::default(), groups, short: false }
         };
+        // The level's looks made once (`Pendings`): each ledger below sets its step errors alone.
+        let pendings = crate::product::Pendings::new(schedule, model, fine, &outputs, setup.hbar_over_mass);
         let ledger_on = |far: &[f64], errors: &ModelAccount| -> Vec<motion_stats::Look> {
             let held = held_on(far);
             let accounting = Accounting { model, errors: Some(errors), settled: Some(&held) };
-            crate::product::ledger(schedule, &accounting, fine, &outputs, setup.hbar_over_mass).4
+            pendings.ledger(&accounting, fine, &outputs).4
         };
         // Standing's count in expectation over the reads' own distribution: each look's estimate and how its target
         // follows it, in the ledger's order (the outputs after t = 0).
@@ -595,7 +597,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
             let r = &mut reading;
             // One ledger for every account priced (`Rebook`): only the rows' A differs between them.
             let held = held_on(&ahead.now);
-            let rebook = crate::product::Rebook::new(schedule, &Accounting { model, errors: None, settled: Some(&held) }, fine, &outputs, setup.hbar_over_mass);
+            let rebook = pendings.rebook(&Accounting { model, errors: None, settled: Some(&held) }, fine);
             let price = |account: &ModelAccount| crate::product::stop_count(&rebook.with(account), n, n);
             work += r.more(model, &price, w_t, &mut || outbox.beat());
             let account = r.account();
