@@ -1827,8 +1827,9 @@ impl Kernel {
     /// The table's three kinds of terms, each by its bound, a rate in the kick's unit (`force_scale`), all in the
     /// one room b:
     /// - a walk entry (a, b, k) off the walk: ‖v_a‖·`term_bound` with D_b = τ(|Im λ_b|·Z_b + Σ_{(b, c)} |g|·Z_c) (the
-    ///   variation of ζ_b, any cap), read by the kick as 2·max(c, force)/force (the state's and the law's own errors
-    ///   2ε inside);
+    ///   variation of ζ_b, any cap), read by the kick as 2·max(c/force, 1) (the state's and the law's own errors
+    ///   2ε inside, whatever the kick: with every gradient zero, force = c = 0, it is 2, where 2·max(c, force)/force
+    ///   was 0 and the entries left the walk unbooked);
     /// - a norm entry (a, b), a ≠ b, off the nodes: the rule then integrates 1/‖x‖² unresolved, 2c·|(V†V)_ab|·ẑ_aẑ_b;
     /// - a kick entry (a, b, k) off the nodes and off the kick: |(V†∂G_kV)_ba|·ẑ_aẑ_b.
     /// The cap c puts every term whose frequency exceeds it off the nodes: the walk entries out of the walk, the norm
@@ -1860,7 +1861,7 @@ impl Kernel {
         for p in 0..n {
             self.dvar[p] = tau * (self.lam[p].im.abs() * sa.z[p] + self.dvar[p]);
         }
-        let conv = 2.0 * sa.c.max(self.force) * unit;
+        let conv = 2.0 * (sa.c * unit).max(1.0);
         self.tw.clear();
         for t in &self.terms {
             self.tw.push(conv * self.colnorm[t.a] * term_bound(t.g.abs(), t.omega.re.abs(), self.lam[t.a].im.abs(), sa.z[t.b], self.dvar[t.b], tau));
@@ -2054,7 +2055,7 @@ impl Kernel {
 
     /// The account of the store as it stands, on what the walk saw (`seen`) over the span L from s_from: the entries
     /// off the walk by `term_bound` with D_b = Σ|Δζ_b| on the nodes + L·Σ_{(b, c) off} |g|·Z_c (the nodes resolve every
-    /// entry on the walk; the entries off it move ζ_b by at most that), read by the kick as 2·max(c, force)/force;
+    /// entry on the walk; the entries off it move ζ_b by at most that), read by the kick as 2·max(c/force, 1) (`allocate`);
     /// the norm entries off the nodes, 2c·|(V†V)_ab|·ẑ_aẑ_b; over the force scale. In what is left of b the kick
     /// entries off the nodes leave the kick smallest first, each by |(V†∂G_kV)_ba|·ẑ_aẑ_b over the force scale
     /// (`kdrop`; the rest by Filon). The entries' part into `off_booked` (over ‖x(s_from)‖), the rest into `booked`. Returns the entries'
@@ -2075,7 +2076,7 @@ impl Kernel {
                 walk += self.colnorm[t.a] * term_bound(t.g.abs(), t.omega.re.abs(), self.lam[t.a].im.abs(), s.z[t.b], s.d[t.b] + span * self.dvar[t.b], span);
             }
         }
-        let walk = 2.0 * s.c.max(self.force) * unit * walk;
+        let walk = 2.0 * (s.c * unit).max(1.0) * walk;
         let ringc = 2.0 * s.c * unit;
         let (mut ring, mut eps) = (0.0, 0.0);
         for (e, &(a, b)) in self.pairs.iter().enumerate() {
