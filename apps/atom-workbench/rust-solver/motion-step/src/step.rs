@@ -86,8 +86,9 @@ pub(crate) struct Bystander {
 pub struct Step {
     /// τ (µs).
     pub tau: f64,
-    /// The kernel's tolerance b (`kernel::StepIn::tol`), a relative accuracy (dimensionless), booked as b times each
-    /// piece's length into the deviation; the trajectory gives `units::KERNEL_TOLERANCE` (FINAL §2.10).
+    /// The kernel's tolerance b (`kernel::StepIn::tol`), a relative accuracy (dimensionless): where the kernel stops
+    /// (its points and the room for the terms it drops); the deviation books what the kernel's bounds reach at the
+    /// points taken, not b; the trajectory gives `units::KERNEL_TOLERANCE` (FINAL §2.10).
     pub tol: f64,
 }
 
@@ -480,10 +481,12 @@ impl Step {
                 let law = kern.x_at(&whole_in, end, &mut buf);
                 // every piece its own account, a rate times its own length: the terms off the nodes by their bounds
                 // (`booked`, true for any state, so the same before and after a jump) and the slots left out (over
-                // the norm at the piece's start, taken to its end by e^{−ln N/2}), at least b, the sums' own; and the
-                // rests of the walk it reads (the walk from the step's start, or the walk again after the jump)
+                // the norm at the piece's start, taken to its end by e^{−ln N/2}); the rule's own bound at the points
+                // it took (`Kernel::rule`, ≤ b: b chose the points, the account takes what they reach); and the rests
+                // of the walk it reads (the walk from the step's start, or the walk again after the jump)
                 let rest = if s_a == 0.0 { kern.walk_err } else { kern.rem_err };
-                kernel_err += ((kern.booked + kern.off_booked * (-0.5 * law).exp()).max(tol) + rest) * (end - s_a);
+                let off = kern.booked + kern.off_booked * (-0.5 * law).exp();
+                kernel_err += (off + kern.rule + rest) * (end - s_a);
                 let mut x = buf.clone();
                 back(&centre, &mut x, end);
                 parts::mark(Part::StatesAt, q);

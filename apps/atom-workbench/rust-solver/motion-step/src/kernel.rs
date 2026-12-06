@@ -58,7 +58,7 @@ use motion_core::C64;
 ///   its nodes (`walk_err`), the walk after a jump its own, forward and back (`rem_err`). No norm of Ω and no decay
 ///   spread enter: Ω's entries are graded by e^{(Im λ_p − Im λ_q)s}, so ‖Ω‖_F and e^{(max − min Im λ)τ} measure the
 ///   interaction picture, not the state (they gave rests to 10¹²⁸ at 100 G where the state's own were 10⁻⁴).
-///   The step books (max(`booked`, b) + rest)·length (`step.rs`).
+///   The step books (`booked` + `rule` + rest)·length (`step.rs`).
 /// - The dense output's partial gap [s_i, s] (first Magnus term, three Taylor terms) leaves out its second Magnus
 ///   term. Booked by the whole gap's: with A resolved over the gap -- the assumption of the walk's own two-ended Ω₂,
 ///   (h²/12)[A_b, A_a] = (h³/12)[A', A_a] --, the partial gap's term is (h'/h)³ of the whole gap's. So a dense reading
@@ -1141,6 +1141,16 @@ impl RuleTable {
     }
 }
 
+/// The bound of a rule of m points chosen for the Gauss turn `gauss` and the interpolation turns `interp` (zero where
+/// none): per turn its Legendre tail (`quadrature::tail`) from the degree the m points reach -- the Gauss rule's
+/// tail degree 2m − 4 (`gauss_for`: m = ⌊(L + 5)/2⌋), the interpolation's m − 2 (`interp_for`) --, the largest.
+/// ≤ b wherever m came from the table at b (each turn's tail at its own degree is ≤ b, and the m taken is at least
+/// each turn's); zero for a turn of zero (a constant is integrated exactly).
+pub(crate) fn rule_bound(m: usize, gauss: f64, interp: &[f64]) -> f64 {
+    let tail = |kappa: f64, degree: usize| if kappa > 0.0 { crate::quadrature::tail(kappa, degree) } else { 0.0 };
+    interp.iter().map(|&k| tail(k, m.saturating_sub(2))).fold(tail(gauss, (2 * m).saturating_sub(4)), larger)
+}
+
 /// One entry of the term table (`Kernel::terms`): the walk's coupling entry (a, b, k), g = −i·P_k·Ĝ_k[a][b]
 /// (Ĝ_k = W G_k V), its frequency ω = λ_a − λ_b − ν_k, its pair's number.
 #[derive(Clone, Copy, Debug)]
@@ -1303,7 +1313,7 @@ pub(crate) struct Kernel {
     pub filon: Vec<(usize, usize)>,
     /// The account of the piece the store holds (`account`), the part read in ‖x‖ at each time: the pairs off the
     /// kick and the norm's turns off the nodes, a rate in the kick's unit (`force_scale`); the step books
-    /// max(booked + off_booked·e^{−ln N/2}, b) times a piece's length.
+    /// (booked + off_booked·e^{−ln N/2} + rule) times a piece's length.
     pub booked: f64,
     /// The step's force scale (`force_scale`), the kick's unit per unit time.
     pub force: f64,
@@ -1318,6 +1328,9 @@ pub(crate) struct Kernel {
     pub cap: f64,
     ck: f64,
     decay: f64,
+    /// The rule's own bound at the points it took (`rule_bound`): the largest Legendre tail of the turns the points
+    /// were chosen for, at the degree those points reach -- what the floor b stood for, read at its value.
+    pub rule: f64,
     /// No term in the table: each piece's nodes laid on the piece (`walk`).
     on_piece: bool,
     /// The span [s0, s1] the store's rule is laid on (`walk_nodes`).
@@ -1748,14 +1761,13 @@ impl Kernel {
     /// The rule of a piece of half-length `half` laid on the piece itself (`on_piece`): the Gauss rule of the kick
     /// entries on the nodes and the decay, 0.5L·(c_k + decay), and for the Filon entries their envelopes'
     /// interpolation, 0.5L·decay (`allocate`, its cap).
-    fn piece_points(&self, half: f64) -> usize {
+    fn piece_points(&mut self, half: f64) -> usize {
         let table = self.table.as_ref().unwrap();
-        let m = table.gauss_points(half * (self.ck + self.decay));
-        if self.koff.is_empty() {
-            m
-        } else {
-            m.max(table.interp_points(half * self.decay))
-        }
+        let turns = [half * (self.ck + self.decay), if self.koff.is_empty() { 0.0 } else { half * self.decay }];
+        let m = table.gauss_points(turns[0]);
+        let m = if self.koff.is_empty() { m } else { m.max(table.interp_points(turns[1])) };
+        self.rule = rule_bound(m, turns[0], &turns[1..]);
+        m
     }
 
     /// What the allocation assumes before the walk, from x0 alone: Z_b = min(‖w_b‖, |z_b(0)| + Σ_{(b, c)} |g|·
@@ -1903,6 +1915,7 @@ impl Kernel {
         let room = inp.tol;
         let (mut ti, mut pi, mut ki, mut pk, mut wsum, mut rsum) = (0usize, 0usize, 0usize, 0usize, 0.0f64, 0.0f64);
         let (mut best_cost, mut cap, mut m_best, mut ck_best) = (f64::INFINITY, self.cands[0], 3usize, 0.0f64);
+        let mut turns_best = [0.0f64; 3];
         for &c in &self.cands {
             while ti < nt && terms[self.tord[ti]].omega.re.abs() > c {
                 wsum += self.tw[self.tord[ti]];
@@ -1946,23 +1959,25 @@ impl Kernel {
             }
             // a piece read from the walk by partial weights needs the kick entries' phases interpolated; a piece with
             // its own rule (`on_piece`) the Gauss rule alone
-            let mut m = table.gauss_points(0.5 * tau * (ck + 2.0 * w + decay));
+            let turns = [0.5 * tau * (ck + 2.0 * w + decay), if !self.on_piece { 0.5 * tau * (ck + decay) } else { 0.0 }, if nf > 0.0 { 0.5 * tau * (2.0 * w + decay) } else { 0.0 }];
+            let mut m = table.gauss_points(turns[0]);
             if !self.on_piece {
-                m = m.max(table.interp_points(0.5 * tau * (ck + decay)));
+                m = m.max(table.interp_points(turns[1]));
             }
             if nf > 0.0 {
-                m = m.max(table.interp_points(0.5 * tau * (2.0 * w + decay)));
+                m = m.max(table.interp_points(turns[2]));
             }
             let mf = m as f64;
             // the Filon pairs at most those with an entry off the nodes, and no more than the entries left in the kick
             let npf = (pk as f64).min(nf);
             let cost = WALK_CYCLES * mf * (40.0 + (nk - ki) as f64) + mf * mf + npf * 2.0 * FILON_M2 * mf * mf + nf * 2.0 * mf;
             if cost < best_cost {
-                (best_cost, cap, m_best, ck_best) = (cost, c, m, ck);
+                (best_cost, cap, m_best, ck_best, turns_best) = (cost, c, m, ck, turns);
             }
         }
         self.cap = cap;
         self.points = m_best;
+        self.rule = rule_bound(m_best, turns_best[0], &turns_best[1..]);
         (self.ck, self.decay) = (ck_best, decay);
         // every pair's ρ̂ on the nodes; the pairs with a kick entry off them, their envelopes stored (`koff`)
         self.kept.clear();
