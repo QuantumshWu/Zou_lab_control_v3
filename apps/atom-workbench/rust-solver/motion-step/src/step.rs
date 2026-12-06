@@ -387,14 +387,15 @@ impl Step {
         // nodes (no active slot, or every entry off) the walk is the closed form: y constant, every state and norm exact.
         let x_start = x0.clone();
         let whole_in = StepIn { n, blocks: &ctx.blocks, g0: &g0, gk: active.iter().map(|&k| (mid.generator(k), nu[k], phase(k, -0.5))).collect(), grads: grads.clone(), tau, x0: &x_start, tol };
+        // the set-up ends where the kernel begins: its decomposition and walk are their own parts, not the set-up's
+        tp = parts::mark(Part::SetUp, tp);
         let points = KERNELS.with(|kk| {
             let kern = &mut *kk.borrow_mut();
-            let q = parts::now();
             kern.decompose(&whole_in);
             kern.terms(&whole_in);
-            let q = parts::mark(Part::Decomposition, q);
+            tp = parts::mark(Part::Decomposition, tp);
             kern.walk(&whole_in);
-            parts::mark(Part::CoupledKernel, q);
+            tp = parts::mark(Part::CoupledKernel, tp);
             kern.points
         });
         let cubes: usize = ctx.blocks.iter().map(|b| b.len().pow(3)).sum();
