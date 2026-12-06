@@ -106,8 +106,9 @@ fn distance(a: [f64; 3], b: [f64; 3]) -> f64 {
 
 /// The pieces before and after a jump read from the one walk (`sums_on` on [0, s*]; `restart` from a new state at s*,
 /// then `sums_on` on [s*, τ]): their kicks against RK4's at least 20 times within the tolerance the step books for
-/// them (FINAL §2.10, b relative): here 10⁻¹⁰–10⁻⁷ against b·|kick| ≥ 8·10⁻⁶ -- the measured ground for booking them
-/// at b (a proven bound, FINAL §5 item 9, is 10⁴–10⁶ times the truth; branch release/v4-8state-ib21-trial).
+/// them (FINAL §2.10, b relative): here 10⁻¹⁰–10⁻⁷ against b·|kick| ≥ 8·10⁻⁶ (a proven bound, FINAL §5 item 9, is
+/// 10⁴–10⁶ times the truth; branch release/v4-8state-ib21-trial); and within what the step books for each (the rule's
+/// own bound at its points, `booked_on`).
 #[test]
 fn the_pieces_kicks_are_within_the_booked_tolerance() {
     let k = case();
@@ -123,12 +124,16 @@ fn the_pieces_kicks_are_within_the_booked_tolerance() {
         let truth = reference(&k, &k.x0, 0.0, sstar);
         let err = distance(kern.kick, truth);
         assert!(err <= 0.05 * tol * distance(kern.kick, [0.0; 3]), "before {sstar}: {err:e}");
+        let booked = booked_on(&mut kern, &inp, sstar, true) * kern.force * sstar;
+        assert!(err <= booked, "before {sstar}: {err:e} over the account {booked:e}");
         let xk: Vec<C64> = x_new.iter().enumerate().map(|(p, v)| *v * C64::cis(kern.centre[p] * sstar)).collect();
         kern.restart(&inp, sstar, &xk);
         kern.sums_on(&inp, sstar, k.tau);
         let truth = reference(&k, &x_new, sstar, k.tau);
         let err = distance(kern.kick, truth);
         assert!(err <= 0.05 * tol * distance(kern.kick, [0.0; 3]), "after {sstar}: {err:e}");
+        let booked = booked_on(&mut kern, &inp, k.tau, false) * kern.force * (k.tau - sstar);
+        assert!(err <= booked, "after {sstar}: {err:e} over the account {booked:e}");
     }
 }
 
@@ -158,12 +163,16 @@ fn a_step_with_no_term_reads_each_piece_on_its_own_rule() {
         let truth = reference(&k, &k.x0, 0.0, sstar);
         let err = distance(kern.kick, truth);
         assert!(err <= 0.05 * tol * distance(kern.kick, [0.0; 3]), "before {sstar}: {err:e}");
+        let booked = booked_on(&mut kern, &inp, sstar, true) * kern.force * sstar;
+        assert!(err <= booked, "before {sstar}: {err:e} over the account {booked:e}");
         let xk: Vec<C64> = x_new.iter().enumerate().map(|(p, v)| *v * C64::cis(kern.centre[p] * sstar)).collect();
         kern.restart(&inp, sstar, &xk);
         kern.sums_on(&inp, sstar, k.tau);
         let truth = reference(&k, &x_new, sstar, k.tau);
         let err = distance(kern.kick, truth);
         assert!(err <= 0.05 * tol * distance(kern.kick, [0.0; 3]), "after {sstar}: {err:e}");
+        let booked = booked_on(&mut kern, &inp, k.tau, false) * kern.force * (k.tau - sstar);
+        assert!(err <= booked, "after {sstar}: {err:e} over the account {booked:e}");
     }
 }
 
@@ -315,13 +324,13 @@ impl Gen {
 }
 
 /// What the step books for a piece [s_from, se] of the store as it stands, as a rate in the kick's unit: the pairs off
-/// the kick, what left the generator times e^{−ln N/2} at the piece's end (N falls, so its largest), at least b, and the
-/// walk's rest, the first piece's or after a jump's (`step.rs`).
-fn booked_on(kern: &mut Kernel, inp: &StepIn, se: f64, first: bool, tol: f64) -> f64 {
+/// the kick, what left the generator times e^{−ln N/2} at the piece's end (N falls, so its largest), the rule's own
+/// bound at its points (`Kernel::rule`), and the walk's rest, the first piece's or after a jump's (`step.rs`).
+fn booked_on(kern: &mut Kernel, inp: &StepIn, se: f64, first: bool) -> f64 {
     let rest = if first { kern.walk_err } else { kern.rem_err };
     let mut x = Vec::new();
     let ln = kern.x_at(inp, se, &mut x);
-    (kern.booked + kern.off_booked * (-0.5 * ln).exp()).max(tol) + rest
+    kern.booked + kern.off_booked * (-0.5 * ln).exp() + kern.rule + rest
 }
 
 /// A deterministic stream of numbers in [−1/2, 1/2).
@@ -393,7 +402,7 @@ fn any_blocks_and_slots_and_two_jumps_take_the_one_walk() {
     kern.sums_on(&inp, 0.0, s1);
     let (truth, x_s1, law1, _) = g.rk4(&x0, 0.0, s1, steps);
     let err = distance(kern.kick, truth);
-    let booked = booked_on(&mut kern, &inp, s1, true, tol);
+    let booked = booked_on(&mut kern, &inp, s1, true);
     eprintln!("pairs {} on the nodes {} booked {:.2e}", kern.pairs.len(), kern.kept.len(), kern.booked);
     eprintln!("piece 1: kick error {:.2e} of {:.2e}, booked {booked:.2e} of {:.2e}", err, size(truth), kern.force * s1);
     assert!(err <= booked * kern.force * s1, "piece 1: {err:e}");
@@ -408,7 +417,7 @@ fn any_blocks_and_slots_and_two_jumps_take_the_one_walk() {
     kern.sums_on(&inp, s1, s2);
     let (truth, x_s2, law2, _) = g.rk4(&x1, s1, s2, steps);
     let err = distance(kern.kick, truth);
-    let booked = booked_on(&mut kern, &inp, s2, false, tol);
+    let booked = booked_on(&mut kern, &inp, s2, false);
     eprintln!("piece 2: kick error {:.2e} of {:.2e}, booked {booked:.2e} of {:.2e}", err, size(truth), kern.force * (s2 - s1));
     assert!(err <= booked * kern.force * (s2 - s1), "piece 2: {err:e}");
     let ln = kern.x_at(&inp, s2, &mut x);
@@ -421,7 +430,7 @@ fn any_blocks_and_slots_and_two_jumps_take_the_one_walk() {
     kern.sums_on(&inp, s2, g.tau);
     let (truth, x_end, law3, _) = g.rk4(&x2, s2, g.tau, steps);
     let err = distance(kern.kick, truth);
-    let booked = booked_on(&mut kern, &inp, g.tau, false, tol);
+    let booked = booked_on(&mut kern, &inp, g.tau, false);
     eprintln!("piece 3: kick error {:.2e} of {:.2e}, booked {booked:.2e} of {:.2e}", err, size(truth), kern.force * (g.tau - s2));
     assert!(err <= booked * kern.force * (g.tau - s2), "piece 3: {err:e}");
     let ln = kern.x_at(&inp, g.tau, &mut x);
@@ -458,7 +467,7 @@ fn filon_pairs_hold_on_the_pieces_before_and_after_a_jump() {
             kern.run(&inp);
             assert!(take_kernel_failure().is_none());
             assert!(!kern.filon.is_empty(), "no Filon pair ({} points)", kern.points);
-            let first = booked_on(&mut kern, &inp, g.tau, true, tol);
+            let first = booked_on(&mut kern, &inp, g.tau, true);
             kern.sums_on(&inp, 0.0, g.tau);
             let (truth, _, _, size) = g.rk4(&x0, 0.0, g.tau, steps);
             let err = distance(kern.kick, truth);
@@ -474,7 +483,7 @@ fn filon_pairs_hold_on_the_pieces_before_and_after_a_jump() {
             kern.sums_on(&inp, sstar, g.tau);
             let (truth, _, _, size) = g.rk4(&x_new, sstar, g.tau, steps);
             let err = distance(kern.kick, truth);
-            let after = booked_on(&mut kern, &inp, g.tau, false, tol);
+            let after = booked_on(&mut kern, &inp, g.tau, false);
             eprintln!("s* {sstar}: after {:.2e} of |kick| {:.2e}, ∫‖f‖ {:.2e}, booked {after:.2e}", err, distance(truth, [0.0; 3]), size);
             assert!(err <= after * kern.force * (g.tau - sstar), "after {sstar}: {err:e}");
         }
@@ -484,7 +493,7 @@ fn filon_pairs_hold_on_the_pieces_before_and_after_a_jump() {
 /// The account after a jump (LIMIT_F §12.3, LIMIT_S §27.5): two blocks of three, the second's gradients 10⁻⁷ of the
 /// first's. A jump puts the state almost wholly into the second block: the account is the new state's (`restart`,
 /// `settle`: the entries off the walk, the rings and the drops on what the carry saw), and each piece's kick is RK4's
-/// within max(booked, b) plus the walk's rests, times the kick's unit on it.
+/// within booked + rule plus the walk's rests, times the kick's unit on it.
 #[test]
 fn the_account_is_the_new_states_after_a_jump() {
     let n = 6;
@@ -519,7 +528,7 @@ fn the_account_is_the_new_states_after_a_jump() {
     kern.sums_on(&inp, 0.0, s1);
     let (truth, _, _, _) = g.rk4(&x0, 0.0, s1, steps);
     let err = distance(kern.kick, truth);
-    let first = booked_on(&mut kern, &inp, s1, true, tol);
+    let first = booked_on(&mut kern, &inp, s1, true);
     eprintln!("before: kick error {:.2e} of {:.2e}, booked {first:.2e} of {:.2e}", err, distance(truth, [0.0; 3]), kern.force * s1);
     assert!(err <= first * kern.force * s1, "before: {err:e}");
     let x1: Vec<C64> = (0..n).map(|p| if p < 3 { rnd.c(1e-3) } else { rnd.c(1.0) }).collect();
@@ -528,7 +537,7 @@ fn the_account_is_the_new_states_after_a_jump() {
     kern.sums_on(&inp, s1, g.tau);
     let (truth, _, _, _) = g.rk4(&x1, s1, g.tau, steps);
     let err = distance(kern.kick, truth);
-    let after = booked_on(&mut kern, &inp, g.tau, false, tol);
+    let after = booked_on(&mut kern, &inp, g.tau, false);
     eprintln!("after: kick error {:.2e} of {:.2e}, booked {after:.2e} of {:.2e}", err, distance(truth, [0.0; 3]), kern.force * (g.tau - s1));
     assert!(err <= after * kern.force * (g.tau - s1), "after: {err:e}");
 }
@@ -536,7 +545,7 @@ fn the_account_is_the_new_states_after_a_jump() {
 /// A beat slot whose entries leave the walk by the one bound (`Kernel::account`, LIMIT_F §52.1.1): two slots on one
 /// block of four, the second 10⁻⁷ of the first in its generator and its gradients. The entries off the walk (those
 /// faster than the cheapest open cap) are the second slot's alone -- the first's do not fit the room --, and the kick
-/// over the step is RK4's with both slots within (booked + off_booked·e^{−ln N/2}, at least b) plus the walk's rest,
+/// over the step is RK4's with both slots within booked + off_booked·e^{−ln N/2} + the rule's bound plus the walk's rest,
 /// times the kick's unit.
 #[test]
 fn a_slot_within_the_room_leaves_the_walk_by_its_entries_bounds() {
@@ -563,7 +572,7 @@ fn a_slot_within_the_room_leaves_the_walk_by_its_entries_bounds() {
     let law = kern.x_at(&inp, 1.0, &mut x);
     let (truth, _, _, _) = all.rk4(&x0, 0.0, 1.0, 20_000);
     let err = distance(kern.kick, truth);
-    let claim = (kern.booked + kern.off_booked * (-0.5 * law).exp()).max(tol) + kern.walk_err;
+    let claim = kern.booked + kern.off_booked * (-0.5 * law).exp() + kern.rule + kern.walk_err;
     eprintln!("kick error {:.2e} of {:.2e}, booked {claim:.2e} of {:.2e}", err, distance(truth, [0.0; 3]), kern.force);
     assert!(err <= claim * kern.force, "{err:e}");
 }
