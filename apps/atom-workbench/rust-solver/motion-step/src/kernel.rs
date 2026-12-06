@@ -1939,7 +1939,8 @@ impl Kernel {
         // envelopes), where a decay common to every state cancels exactly; shifted by the decays' midpoint γ, every
         // Im λ_a + Im λ_b − 2γ (the pairs' and the norm's own rates) lies in [−spread, spread]. The law and the states
         // are not the rule's: they take the full eigenvalues on the walk (`advance`, `ln_norm_at`).
-        let decay = (0..n).map(|p| self.lam[p].im).fold(f64::NEG_INFINITY, larger) - (0..n).map(|p| self.lam[p].im).fold(f64::INFINITY, smaller);
+        // Over the states the walk takes (`Lay::perm`: the blocks given, which may leave out a block with no amplitude).
+        let decay = self.lay.perm.iter().map(|&p| self.lam[p].im).fold(f64::NEG_INFINITY, larger) - self.lay.perm.iter().map(|&p| self.lam[p].im).fold(f64::INFINITY, smaller);
         let table = self.table.as_ref().unwrap();
         let room = inp.tol;
         let (mut ti, mut pi, mut ki, mut pk, mut wsum, mut rsum) = (0usize, 0usize, 0usize, 0usize, 0.0f64, 0.0f64);

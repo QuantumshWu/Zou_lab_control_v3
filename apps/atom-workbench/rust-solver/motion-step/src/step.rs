@@ -282,8 +282,8 @@ thread_local! {
 
 /// What the step makes for its kernel's input (`StepIn`), kept on the thread so that a step allocates none of it once
 /// the lists have grown to the model's size: the beats and their phases at the middle, the slots used and active, the
-/// states' Doppler shifts, the slots' rates, x(0), G₀ + diag(Doppler), and the kernel's two lists of borrowed slots
-/// (empty between steps, `retyped`). Each is cleared and written in full by the step: no number carries over. A step
+/// states' Doppler shifts, the slots' rates, x(0), G₀ + diag(Doppler), the kernel's two lists of borrowed slots
+/// (empty between steps, `retyped`), and the blocks x(0) occupies with each state's membership. Each is cleared and written in full by the step: no number carries over. A step
 /// that ends early (refused, unresolved, failed) leaves it empty, and the next allocates again.
 #[derive(Default)]
 struct Prelude {
@@ -297,6 +297,8 @@ struct Prelude {
     g0: Vec<C64>,
     gk: Vec<(&'static [C64], f64, C64)>,
     grads: Vec<[&'static [C64]; 3]>,
+    occupied: Vec<Vec<usize>>,
+    inside: Vec<bool>,
 }
 
 /// An emptied list's allocation as a list of another element type of the same size and alignment: the slices it will
@@ -355,7 +357,7 @@ impl Step {
         work += mid.work().0;
         tp = parts::mark(Part::Node, tp);
         let (n, slots) = (mid.dimension(), mid.beats().len());
-        let Prelude { mut beats, mut at_middle, mut used, doppler: mut state_doppler, mut nu, x0: mut x_start, mut active, mut g0, gk: gk_list, grads: grads_list } = PRELUDE.with(|p| std::mem::take(&mut *p.borrow_mut()));
+        let Prelude { mut beats, mut at_middle, mut used, doppler: mut state_doppler, mut nu, x0: mut x_start, mut active, mut g0, gk: gk_list, grads: grads_list, mut occupied, mut inside } = PRELUDE.with(|p| std::mem::take(&mut *p.borrow_mut()));
         beats.clear();
         beats.extend(mid.beats().iter().map(|b| b.value));
         at_middle.clear();
@@ -426,7 +428,29 @@ impl Step {
         x_start.extend_from_slice(&x0);
         let mut gk: Vec<(&[C64], f64, C64)> = retyped(gk_list);
         gk.extend(active.iter().map(|&k| (mid.generator(k), nu[k], phase(k, -0.5))));
-        let whole_in = StepIn { n, blocks: &ctx.blocks, g0: &g0, gk, grads, tau, x0: &x_start, tol };
+        // The blocks x(0) occupies. No generator, slot or form couples two blocks (the blocks are the generator's
+        // connected parts), so a block whose amplitudes are all exactly zero stays so until a jump, and adds nothing to
+        // the state, the law, the kick or the account: the walk goes on the occupied blocks alone. A jump into another
+        // block lays the walk on every block from x(0) again, as the step would have from its start, and goes on from
+        // there (below).
+        inside.clear();
+        inside.resize(n, false);
+        let mut taken = 0;
+        for b in &ctx.blocks {
+            if b.iter().any(|&p| x_start[p] != C64::ZERO) {
+                for &p in b {
+                    inside[p] = true;
+                }
+                if taken == occupied.len() {
+                    occupied.push(Vec::new());
+                }
+                occupied[taken].clear();
+                occupied[taken].extend_from_slice(b);
+                taken += 1;
+            }
+        }
+        let mut partial = taken < ctx.blocks.len();
+        let mut whole_in = StepIn { n, blocks: if partial { &occupied[..taken] } else { &ctx.blocks }, g0: &g0, gk, grads, tau, x0: &x_start, tol };
         // the set-up ends where the kernel begins: its decomposition and walk are their own parts, not the set-up's
         tp = parts::mark(Part::SetUp, tp);
         let points = KERNELS.with(|kk| {
@@ -470,6 +494,13 @@ impl Step {
                     }
                 };
                 if s_a > 0.0 {
+                    if partial && x_a.iter().zip(&inside).any(|(c, &i)| !i && *c != C64::ZERO) {
+                        whole_in.blocks = &ctx.blocks;
+                        partial = false;
+                        kern.decompose(&whole_in);
+                        kern.terms(&whole_in);
+                        kern.walk(&whole_in);
+                    }
                     let xk: Vec<C64> = x_a.iter().enumerate().map(|(p, c)| *c * C64::cis(kern.centre[p] * s_a)).collect();
                     kern.restart(&whole_in, s_a, &xk);
                     q = parts::mark(Part::Remainder, q);
@@ -599,7 +630,7 @@ impl Step {
                 work += 6.0 * ELEMENTARY + 60.0;
                 let StepIn { gk, grads, .. } = whole_in;
                 let (gk, grads) = (retyped(gk), retyped(grads));
-                PRELUDE.with(|p| *p.borrow_mut() = Prelude { beats, at_middle, used, doppler: state_doppler, nu, x0: x_start, active, g0, gk, grads });
+                PRELUDE.with(|p| *p.borrow_mut() = Prelude { beats, at_middle, used, doppler: state_doppler, nu, x0: x_start, active, g0, gk, grads, occupied, inside });
                 return Ok(Stepped { deviation: deviation(&mid, tau, kernel_err), unresolved: false, lost: Some(t), readings, photons, lines, walked, path: Some(path), work: Work(work) });
             }
             tp = parts::mark(Part::Jump, tp);
@@ -642,7 +673,7 @@ impl Step {
         work += 6.0 * COMPLEX * elements as f64 + 6.0 * ELEMENTARY + 60.0 + n as f64 * (ELEMENTARY + 2.0 * COMPLEX);
         let StepIn { gk, grads, .. } = whole_in;
         let (gk, grads) = (retyped(gk), retyped(grads));
-        PRELUDE.with(|p| *p.borrow_mut() = Prelude { beats, at_middle, used, doppler: state_doppler, nu, x0: x_start, active, g0, gk, grads });
+        PRELUDE.with(|p| *p.borrow_mut() = Prelude { beats, at_middle, used, doppler: state_doppler, nu, x0: x_start, active, g0, gk, grads, occupied, inside });
         let out = Ok(Stepped { deviation: deviation(&mid, tau, kernel_err), unresolved: false, lost: None, readings, photons, lines, walked, path: Some(path), work: Work(work) });
         parts::mark(Part::StepEnd, tp);
         out

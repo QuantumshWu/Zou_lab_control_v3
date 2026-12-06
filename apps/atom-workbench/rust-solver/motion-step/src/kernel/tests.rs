@@ -438,6 +438,77 @@ fn any_blocks_and_slots_and_two_jumps_take_the_one_walk() {
     assert!(rel(&to_step(&kern, &x, g.tau), &x_end) < tol && (ln - law3).abs() < tol && (kern.law - law3).abs() < tol, "state at τ {:e}, law {ln} against {law3}", rel(&to_step(&kern, &x, g.tau), &x_end));
 }
 
+/// A block with no amplitude left off the walk (`step.rs`): eight states in blocks of three and five (F = 1 and F = 2),
+/// x(0) wholly in the five. The walk on the five alone and the walk on both give the same kick, state and law on
+/// [0, s1] -- to rounding where the rule takes the same points (the empty block adds zero to every sum) -- and an account
+/// no larger (the full walk's bound on the empty block's pairs is gone); each kick within its own account against RK4
+/// (the empty block's frequencies may ask the full walk for more points). A jump at
+/// s1 into the three: the step lays the walk on both blocks from x(0) and restarts from there, the same calls as the
+/// full walk's, so the piece [s1, τ] is the full walk's bit for bit.
+#[test]
+fn an_empty_block_left_off_the_walk_changes_nothing() {
+    let n = 8;
+    let blocks = vec![vec![0, 2, 4], vec![1, 3, 5, 6, 7]];
+    let mut rnd = Lcg(11);
+    let g0 = blocked(n, &blocks, &mut rnd, 1.5, true, 0.2);
+    let gk: Vec<(Vec<C64>, f64, C64)> = (0..4).map(|k| (blocked(n, &blocks, &mut rnd, 0.12, false, 0.0), 0.4 + 0.7 * k as f64, C64::cis(0.37 * k as f64))).collect();
+    let grads: Vec<[Vec<C64>; 3]> = (0..5).map(|_| std::array::from_fn(|_| blocked(n, &blocks, &mut rnd, 0.3, false, 0.0))).collect();
+    let g = Gen { n, blocks, g0, gk, grads, tau: 1.0 };
+    let mut x0: Vec<C64> = (0..n).map(|_| rnd.c(1.0)).collect();
+    for &p in &g.blocks[0] {
+        x0[p] = C64::ZERO;
+    }
+    let tol = motion_core::units::KERNEL_TOLERANCE;
+    let whole = g.input(&x0, tol);
+    let occupied = vec![g.blocks[1].clone()];
+    let part = StepIn { blocks: &occupied, ..g.input(&x0, tol) };
+    let (mut kw, mut kp) = (Kernel::default(), Kernel::default());
+    kw.run(&whole);
+    kp.run(&part);
+    assert!(take_kernel_failure().is_none());
+    let s1 = 0.43;
+    kw.sums_on(&whole, 0.0, s1);
+    kp.sums_on(&part, 0.0, s1);
+    let (bw, bp) = (booked_on(&mut kw, &whole, s1, true), booked_on(&mut kp, &part, s1, true));
+    let (mut xw, mut xp) = (Vec::new(), Vec::new());
+    let (lw, lp) = (kw.x_at(&whole, s1, &mut xw), kp.x_at(&part, s1, &mut xp));
+    let (xw, xp) = (to_step(&kw, &xw, s1), to_step(&kp, &xp, s1));
+    let dk = distance(kw.kick, kp.kick) / distance(kw.kick, [0.0; 3]);
+    eprintln!("points {} / {}; kick {dk:.2e}, state {:.2e}, law {:.2e}, account {bw:.3e} / {bp:.3e}", kw.points, kp.points, rel(&xp, &xw), (lw - lp).abs());
+    for k in [&kw, &kp] {
+        eprintln!("  booked {:.3e} off {:.3e} rule {:.3e} walk {:.3e} pairs {} kept {}", k.booked, k.off_booked, k.rule, k.walk_err, k.pairs.len(), k.kept.len());
+    }
+    for &p in &g.blocks[0] {
+        assert!(xp[p] == C64::ZERO, "the empty block took amplitude at {p}");
+    }
+    // the account may be the smaller: the full walk books a bound on the empty block's pairs (they carry no state, so
+    // their share of the kick is exactly zero); left off the walk they are not booked. Either account holds against RK4.
+    if kw.points == kp.points {
+        let round = 1e-12;
+        assert!(dk < round && rel(&xp, &xw) < round && (lw - lp).abs() < round, "same points, not the same step");
+        assert!(bp <= bw * (1.0 + round), "the account grew: {bp:e} against {bw:e}");
+    }
+    let (truth, x_s1, law1, _) = g.rk4(&x0, 0.0, s1, 20_000);
+    for (name, kern, b, x, l) in [("whole", &kw, bw, &xw, lw), ("part", &kp, bp, &xp, lp)] {
+        let err = distance(kern.kick, truth);
+        eprintln!("{name}: kick error {err:.2e}, booked {:.2e}", b * kern.force * s1);
+        assert!(err <= b * kern.force * s1, "{name}: kick {err:e}");
+        assert!(rel(x, &x_s1) < tol && (l - law1).abs() < tol, "{name}: state {:e}", rel(x, &x_s1));
+    }
+    // a jump at s1 into the empty block: the walk laid on both blocks from x(0), as in `step.rs`, then the restart
+    let x1: Vec<C64> = (0..n).map(|_| rnd.c(1.0)).collect();
+    kp.run(&whole);
+    for kern in [&mut kw, &mut kp] {
+        let xk: Vec<C64> = x1.iter().enumerate().map(|(p, v)| *v * C64::cis(kern.centre[p] * s1)).collect();
+        kern.restart(&whole, s1, &xk);
+        kern.sums_on(&whole, s1, g.tau);
+    }
+    let (mut xw, mut xp) = (Vec::new(), Vec::new());
+    let (lw, lp) = (kw.x_at(&whole, g.tau, &mut xw), kp.x_at(&whole, g.tau, &mut xp));
+    assert!(kw.kick == kp.kick && xw == xp && lw == lp && kw.law == kp.law, "after the jump the step is not the full walk's");
+    assert!(booked_on(&mut kw, &whole, g.tau, false) == booked_on(&mut kp, &whole, g.tau, false));
+}
+
 /// Fast-turning pairs on Filon weights over partial pieces: a level 250/τ above two slow ones, coupled to them by a
 /// slot weakly enough that the bounds of its turns fit the room b (`walk`, step 4); the walk frees those turns and puts
 /// the fast pairs on Filon weights. The whole step, the piece before a jump and, after `restart`
