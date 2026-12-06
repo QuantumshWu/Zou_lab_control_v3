@@ -4,8 +4,8 @@
 //!
 //! The pipeline (FINAL §2): validation, the scene and the atom (`setup.rs`); G, the 8 ground states with every excited
 //! state folded at second order (`motion_model::Model::build`); the reported trap and the run's schedule
-//! (`observe.rs`); the ladder and the scout (`scout.rs`); the tables bought on the scout's walked nodes
-//! (`Model::buy`); the pilot (`pilot.rs`), the rows' model error read against the 32-state model on the
+//! (`observe.rs`); the ladder; the wide tables, bought on the reach's bound (`Walked::bound`); the scout on them
+//! (`scout.rs`); the tables bought on the scout's walked nodes, the wide ones behind them (`Model::buy`); the pilot (`pilot.rs`), the rows' model error read against the 32-state model on the
 //! trajectories of the level it stands on
 //! (`model_error.rs`, FINAL §2.7); the product (`product.rs`); the result (`result.rs`). Every stage reads its
 //! trajectories through one reading path (`tally.rs`, FINAL §2.5).
@@ -38,7 +38,7 @@ pub use scout::{Ladder, Scouted};
 use messages::{Clock, Outbox};
 use motion_atom::{Request, GROUND};
 use motion_core::units::SEED;
-use motion_model::{memory_at, nodes_made, Model, Node, Retained};
+use motion_model::{memory_at, nodes_made, Model, Node, Retained, Walked};
 use motion_step::{Fate, Outcome, Trajectory};
 use observe::Schedule;
 use result::{assemble, notes, Assembly};
@@ -118,12 +118,22 @@ fn pipeline(request: &Request, seed: u64, mut outbox: Outbox) -> Result<Solution
     record.dipole_residual = setup.atom.dipole_residual;
     record.clusters = setup.atom.clusters.iter().map(|c| c.states.clone()).collect();
     let duration = *request.times_us.last().unwrap();
-    let g = build_g(&setup, duration)?;
+    let mut g = build_g(&setup, duration)?;
     let (reported, _) = setup.reported(&g)?;
     let schedule = Schedule::new(&request.times_us, &reported, setup.hbar_over_mass);
     let (ladder, _) = scout::ladder_of(&setup, &schedule)?;
     let runner = Runner::new(&setup, &schedule, seed, 2.0 * ladder.rungs[ladder.first]);
     record.stage_times_ms.push(("建模".into(), ms(started)));
+
+    // The wide tables (13 §2.3): bought before any node is walked, on the reach's bound -- the escape momentum, s from
+    // 0 -- so the scout's nodes are read off tables, and later every node the scout's tables do not cover. Where they
+    // cannot be bought the scout runs on the point fold, and the run says so (a journal event: the result's notes).
+    let t1 = Instant::now();
+    let wide = g.buy(&Walked::bound(g.reach().kappa_escape)).unwrap_or_else(|why| {
+        record.events.push(format!("宽节点表买不成（{why}）：侦察每一步在点上直接折叠"));
+        motion_core::Work(0.0)
+    });
+    let bought = t1.elapsed();
 
     let t0 = Instant::now();
     let (scouted, w) = scout::scout(&runner, &g, &ladder, &mut outbox)?;
@@ -132,17 +142,18 @@ fn pipeline(request: &Request, seed: u64, mut outbox: Outbox) -> Result<Solution
     record.stage_work.push(("侦察".into(), w.0));
 
     // The tables are bought on the scout's walked nodes (`Scouted::walked`, reduced in trajectory order; 13 §2.3,
-    // §2.4); where they cannot be bought -- a fold failing at one of the purchase's points included -- the model keeps
-    // the point fold, the same expression at each step's point (FINAL §2.3), and the run says so (a journal event: the
-    // result's notes).
+    // §2.4), the wide ones behind them for the nodes below their least s; where they cannot be bought -- a fold
+    // failing at one of the purchase's points included -- the model keeps the wide tables (or the point fold, the same
+    // expression at each step's point, FINAL §2.3), and the run says so (a journal event: the result's notes). The
+    // stage's time and work are both purchases'.
     let t1 = Instant::now();
     let mut model = g;
     let w = model.buy(&scouted.walked).unwrap_or_else(|why| {
-        record.events.push(format!("节点表买不成（{why}）：每一步在点上直接折叠（同一个式子，不查表）"));
+        record.events.push(format!("节点表买不成（{why}）：表外的节点在点上直接折叠（同一个式子，不查表）"));
         motion_core::Work(0.0)
     });
-    record.stage_times_ms.push(("买表".into(), ms(t1)));
-    record.stage_work.push(("买表".into(), w.0));
+    record.stage_times_ms.push(("买表".into(), (t1.elapsed() + bought).as_secs_f64() * 1e3));
+    record.stage_work.push(("买表".into(), w.0 + wide.0));
 
     let t2 = Instant::now();
     let (mut settled, errors, looked, w) = pilot::pilot(&runner, &model, &ladder, &scouted, &mut outbox)?;
@@ -151,7 +162,7 @@ fn pipeline(request: &Request, seed: u64, mut outbox: Outbox) -> Result<Solution
 
     record.dropped = Some((model.structure().dropped_bound.prefix.clone(), model.structure().dropped_bound.y, model.structure().dropped_bound.distance(schedule.end)));
     record.split = Some(model.split().record.clone());
-    record.tables = model.tables().map(|plan| plan.record());
+    record.tables = model.all_tables().iter().map(|plan| plan.record()).collect();
     record.class_spreads = model.classes().iter().map(|c| c.spread).collect();
     let method = format!("半经典 3D：经典质点加条件内态；{GROUND} 个基态，激发态二阶折叠；步长 {} µs", settled.tau);
     let mut assembly = Assembly { method, notes: Vec::new(), record: record.clone() };
@@ -165,6 +176,7 @@ fn pipeline(request: &Request, seed: u64, mut outbox: Outbox) -> Result<Solution
     }
     assembly.record.stage_times_ms.push(("正式运行".into(), ms(t3)));
     assembly.record.stage_work.push(("正式运行".into(), w.0));
+    assembly.record.tables = model.all_tables().iter().map(|plan| plan.record()).collect();
     assembly.notes = notes(&assembly.record);
     let mut solution = assemble(&setup, &schedule, &assembly, &run.tally, &run.outputs, &run.ledger, settled.tau);
     solution.method = format!("{}；{} 条轨迹", solution.method, solution.trajectories);

@@ -385,7 +385,7 @@ pub(crate) fn unseen_count() -> f64 {
 }
 
 /// The pilot on G (spec §3). Owner: "步长 τ、c"; judgement "步长". Precondition: `model` the bought G; `scouted` the
-/// scout's readings and trajectories (they ran on G before the purchase: reused where no tables were bought).
+/// scout's readings and trajectories (they ran on G's wide tables before the purchase: reused at their τ and number).
 /// Guarantee: the stood level the least price among those read (`decide`); c per look; the rows' model error read on
 /// the stood level's trajectories (`model_error::Reading::on`), each level's decision priced with that level's; the
 /// stood level's outputs and looks as made (`Looked`, the product's first ledger).
@@ -419,16 +419,14 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         *errors.borrow_mut() = ModelAccount { flags: reading.account().flags, ..ModelAccount::default() };
         reading
     };
-    // The scout's runs, reused where they are this model's own: they ran on G before the purchase, on the point fold,
-    // so only where no tables were bought. (τ bits, number) -> run.
+    // The scout's runs, reused at their τ and number: they ran on G's wide tables (or the point fold), the same
+    // trajectories on nodes within their own booked deviations, each run booking its own. (τ bits, number) -> run.
     let mut reusable: HashMap<(u64, u64), (Trajectory, Outcome)> = HashMap::new();
-    if model.tables().is_none() {
-        for run in &scouted.runs {
-            reusable.insert((scouted.tau.to_bits(), run.0.start.trajectory), run.clone());
-        }
-        for (run, o) in scouted.runs.iter().zip(&scouted.companions) {
-            reusable.insert(((2.0 * scouted.tau).to_bits(), run.0.start.trajectory), (run.0.clone(), o.clone()));
-        }
+    for run in &scouted.runs {
+        reusable.insert((scouted.tau.to_bits(), run.0.start.trajectory), run.clone());
+    }
+    for (run, o) in scouted.runs.iter().zip(&scouted.companions) {
+        reusable.insert(((2.0 * scouted.tau).to_bits(), run.0.start.trajectory), (run.0.clone(), o.clone()));
     }
     let assembly = Assembly { method: "先导中".into(), ..Assembly::default() };
     let mut progress = Progress::default();

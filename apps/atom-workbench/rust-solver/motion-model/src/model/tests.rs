@@ -41,6 +41,34 @@ fn model_build_and_nodes() {
     }
 }
 
+/// Two purchases (`Model::buy`): the wide tables on the reach's bound first, then tables on a walk whose least s is
+/// above a node's: that node is refused by the later tables (counted there) and read off the wide ones, within its own
+/// deviation of the point fold's; a node above the later tables' least s is read off them.
+#[test]
+fn model_reads_a_node_below_the_later_tables_off_the_earlier() {
+    let (scene, atom, tweezer, _) = setup("tweezer-beam");
+    let (mut model, _) = Model::build(scene, atom, tweezer, ground(), 100.0, &|_, _| 10.0).expect("the model");
+    model.buy(&Walked::bound(model.reach().kappa_escape)).expect("the wide purchase");
+    let (r, kappa) = ([0.3, -0.2, 0.5], [0.5, 0.2, -0.1]);
+    let (s, _) = model.scene().light().intensity_share(&r);
+    assert!(s > 0.05 && s < 0.95, "the node's s {s} inside the reach");
+    model.buy(&walked(1.0, 0.5 * (1.0 + s))).expect("the later purchase");
+    assert_eq!(model.all_tables().len(), 2, "both tables held");
+    let node = model.node(r, kappa, 0.0, Making::default()).expect("the node");
+    let (later, wide) = (model.all_tables()[0].record(), model.all_tables()[1].record());
+    assert_eq!((later.refused, wide.refused), (1, 0), "refused by the later tables, read off the wide ones");
+    assert_eq!(wide.low, 0.0);
+    let point = model.point_node(r, kappa, 0.0, Making::default()).expect("the point node");
+    let scale = point.generator(0).iter().map(|z| z.abs()).fold(0.0, larger);
+    let x = node.deviation()[0].max(node.deviation()[1]);
+    assert!(x > 0.0, "a table node books its deviation");
+    for (k, (a, b)) in node.generator(0).iter().zip(point.generator(0)).enumerate() {
+        assert!((*a - *b).abs() <= (x + 1e-9) * scale, "element {k}");
+    }
+    model.node([0.05, -0.02, 0.01], kappa, 0.0, Making::default()).expect("the node near the centre");
+    assert_eq!(model.all_tables()[0].record().refused, 1, "the later tables read the node above their least s");
+}
+
 /// An explicit model (P with an excited cluster): built, its nodes carry the excited states and the decay is Σ L†L.
 #[test]
 fn model_explicit_builds() {
@@ -186,7 +214,7 @@ fn model_time_pgc3d_nodes() {
         {
             // The tables a node reads at J* (the kernel's numbers: per segment and term m·2·padded reals) and the
             // node cold: 8 MB written between two nodes.
-            let t = model.plan.as_ref().unwrap();
+            let t = &model.plans[0];
             let piece = t.piece_at(point.s).unwrap();
             let m = t.pieces[piece].m;
             let j = t.pair[0].max(t.pair[1]);
@@ -223,10 +251,10 @@ fn model_time_pgc3d_nodes() {
         time("node_into alone", &mut || {
             let mut node = crate::node::flat::take_node(&model.id, model.layout());
             node.start(r, kappa, 0.0, making);
-            model.with_side(|side| crate::tables::node_into_for_tests(side, model.plan.as_ref().unwrap(), &point, making, model.id.id, &mut node));
+            model.with_side(|side| crate::tables::node_into_for_tests(side, &model.plans[0], &point, making, model.id.id, &mut node));
         });
         time("table_node (D2-D12)", &mut || {
-            model.with_side(|side| drop(crate::tables::table_node(&model.id, side, model.plan.as_ref().unwrap(), &point, making).unwrap()));
+            model.with_side(|side| drop(crate::tables::table_node(&model.id, side, &model.plans[0], 0, &point, making).unwrap()));
         });
         // The stages: per batch the mean per node, the least per stage over the batches; the counted work per node.
         let mut least = [f64::INFINITY; 16];
@@ -234,7 +262,7 @@ fn model_time_pgc3d_nodes() {
         for _ in 0..batches {
             crate::tables::read_stages_reset();
             for _ in 0..reps {
-                model.with_side(|side| drop(crate::tables::table_node(&model.id, side, model.plan.as_ref().unwrap(), &point, making).unwrap()));
+                model.with_side(|side| drop(crate::tables::table_node(&model.id, side, &model.plans[0], 0, &point, making).unwrap()));
             }
             let st = crate::tables::read_stages_reset();
             for k in 0..16 {

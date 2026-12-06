@@ -42,8 +42,9 @@ pub struct Model {
     structure: Structure,
     rs: Rs,
     split: Split,
-    /// The tables, or none where they cannot be bought within the targets (every node then the point fold).
-    plan: Option<Arc<Plan>>,
+    /// The tables bought, the latest first (`Model::buy`): a node is read off the first that reads its point, the
+    /// point fold where none does (none bought within the targets: every node the point fold).
+    plans: Vec<Arc<Plan>>,
     /// The reach's kinematic part (the purchase's κ_esc and the beams' directions).
     kinematics: Kinematics,
     /// X's bound over the reach (`FoldPlan::member_spread_bound`), the table nodes' x_W input, once per model.
@@ -297,7 +298,7 @@ impl Model {
         let (spectra, w) = SpectralTables::of(&fold, &atom);
         work += w;
         let spectra = Arc::new(spectra);
-        let plan = None;
+        let plans = Vec::new();
         let classes = classes_of(&layout);
         let kinematics = Kinematics::of(&scene, reach.kappa_escape);
         let directions: Vec<Vec3> = scene.light().field.beams().iter().map(|b| {
@@ -310,7 +311,7 @@ impl Model {
         let state_waves: Vec<Vec3> = state_frames.iter().map(|theta| frame_wave(&waves, frame.alpha.as_ref(), theta)).collect();
         let id = Arc::new(ModelId::new());
         let member_spread = fold.member_spread_bound(kinematics.kappa_escape);
-        Ok((Model { scene, atom, tweezer, p, structure, rs, split, plan, kinematics, member_spread, account, duration, classes, directions, reach, clusters, frame, state_frames, state_waves, fold, layout, spectra, id }, work))
+        Ok((Model { scene, atom, tweezer, p, structure, rs, split, plans, kinematics, member_spread, account, duration, classes, directions, reach, clusters, frame, state_frames, state_waves, fold, layout, spectra, id }, work))
     }
     /// What the tables' purchase and read take of the model (`tables::ModelSide`), handed to `f`.
     fn with_side<R>(&self, f: impl FnOnce(&ModelSide) -> R) -> R {
@@ -333,22 +334,27 @@ impl Model {
         };
         f(&side)
     }
-    /// Buys the tables (`13_node.md` §2.4, C1–C12) on the scout's walk: its nodes' rms momentum and least tweezer
-    /// intensity share (`Walked`). Until then (and where they cannot be bought within the targets) the model's nodes
-    /// are the point fold's, exact. A fold that fails while buying is `Err` with its reason, the model left on the point
-    /// fold (the solve goes on with it, FINAL §2.3). Work: the purchase's.
+    /// Buys tables (`13_node.md` §2.4, C1–C12) on a walk: its nodes' rms momentum and least tweezer intensity share
+    /// (`Walked`; the scout's, or `Walked::bound` before any is walked). The tables bought before stay behind the new
+    /// ones: a node the new ones refuse -- below their least s, the walk's -- is read off the earlier ones (`node`).
+    /// Until any is bought (and where none can be within the targets) the model's nodes are the point fold's, exact. A
+    /// fold that fails while buying is `Err` with its reason, the model's tables left as they were (the solve goes on
+    /// with them, FINAL §2.3). Work: the purchase's.
     pub fn buy(&mut self, walked: &Walked) -> Result<Work, String> {
         let clock = motion_core::trace::on().then(std::time::Instant::now);
         let (plan, work) = self.with_side(|side| buy_tables(side, walked))?;
-        self.plan = plan;
+        let bought = plan.is_some();
+        if let Some(p) = plan {
+            self.plans.insert(0, p);
+        }
         motion_core::trace::line("tables", || {
-            let what = self.plan.as_ref().map_or_else(|| "none bought: the point fold".to_string(), |p| p.describe());
+            let what = if bought { self.plans[0].describe() } else { "none bought".to_string() };
             format!("{what}; work {:.3e}; {:.2} s", work.0, clock.map_or(0.0, |c| c.elapsed().as_secs_f64()))
         });
         Ok(work)
     }
-    /// The node at (r, κ, t) from the model's pool (spec 13 §8, §9): off the tables, or the point fold where they
-    /// refuse (counted) or were not bought. Guarantee: the split applied when the model splits; with
+    /// The node at (r, κ, t) from the model's pool (spec 13 §8, §9): off the first tables, the latest bought first,
+    /// that read its point (each refusal counted), or the point fold where all refuse or none were bought. Guarantee: the split applied when the model splits; with
     /// `Making::lift_beside` the lift, its tail and bound the lift alone's at this point (on the tables made in the
     /// same pass, `tables::read::lift_beside`; on the point fold the lift alone's own node, its lift handed over).
     /// Work: `Node::work()`.
@@ -356,15 +362,15 @@ impl Model {
         let _step = crate::lean::StepNode::enter(making.lean);
         // The parts (`motion_core::parts`): per beam, the table's lookup, the point fold where it refused.
         let t0 = parts::now();
-        if let Some(tables) = &self.plan {
+        if !self.plans.is_empty() {
             let (looked, w, t2) = TABLE_POINT.with(|kept| {
                 let (point, amps) = &mut *kept.borrow_mut();
                 let w = FoldPoint::of_into(&self.fold, &self.scene, r, kappa, t, point, amps);
                 let t1 = parts::mark(Part::Beams, t0);
-                let looked = self.with_side(|side| table_node(&self.id, side, tables, point, making));
+                let looked = self.with_side(|side| self.plans.iter().enumerate().find_map(|(i, tables)| table_node(&self.id, side, tables, i, point, making).ok()));
                 (looked, w, parts::mark(Part::TableNode, t1))
             });
-            if let Ok(mut node) = looked {
+            if let Some(mut node) = looked {
                 node.work += w;
                 return Ok(node);
             }
@@ -421,10 +427,14 @@ impl Model {
     pub fn reach(&self) -> &Reach {
         &self.reach
     }
-    /// The bought tables, whose `record()` the run record reads (shares, the term pair, the refusals, beyond); None
-    /// where they could not be bought within the targets (every node then the point fold).
+    /// The latest tables bought; None where none could be bought within the targets (every node then the point fold).
     pub fn tables(&self) -> Option<&Plan> {
-        self.plan.as_deref()
+        self.plans.first().map(|p| &**p)
+    }
+    /// Every table bought, the latest first, the order a node reads them in; each one's `record()` the run record
+    /// reads (its cover, shares, the term pair, the refusals, beyond).
+    pub fn all_tables(&self) -> &[Arc<Plan>] {
+        &self.plans
     }
     /// The photon classes (the layout's).
     pub fn classes(&self) -> &[Class] {

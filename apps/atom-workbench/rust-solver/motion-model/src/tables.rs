@@ -63,8 +63,7 @@ pub(crate) fn node_into_for_tests(side: &ModelSide, tables: &read::Tables, point
     let (truncation, member_spread) = glue::inputs_at(side, point);
     let inputs = read::NodeInputs { truncation, member_spread };
     crate::node::flat::with_buffers(model, |b| {
-        let sc = b.table.get_or_insert_with(|| Box::new(read::TableScratch::default()));
-        let sc = sc.downcast_mut::<read::TableScratch>().unwrap();
+        let sc = glue::table_scratch(b, 0);
         let _ = read::node_into(side.fold, tables, point, making, read::TermsRule::Share(tables.share), &inputs, side.split, sc, node);
     });
 }
@@ -245,6 +244,12 @@ pub struct Walked {
 }
 
 impl Walked {
+    /// The walk's bound before any is walked (the scout's tables, `13_node.md` §2.3): every node at the escape
+    /// momentum's per-axis share κ_esc/√3, the reach's whole intensity range from s = 0.
+    pub fn bound(kappa_escape: f64) -> Walked {
+        let k = kappa_escape / 3f64.sqrt();
+        Walked { sum_k2: [k * k; 3], nodes: 1, least_s: 0.0 }
+    }
     /// One node at s with momentum κ added. Work: 7.
     pub fn note(&mut self, kappa: &Vec3, s: f64) {
         for a in 0..3 {
@@ -290,6 +295,9 @@ impl Walked {
 /// The tables' run record (spec §2.2–§2.3; readers: the result's notes, `20_ownership.md` §3).
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct TableRecord {
+    /// The least s the tables cover (the walk's they were bought on; 0 on `Walked::bound`): a node below it is read
+    /// off the tables bought before, or the point fold.
+    pub low: f64,
     /// The two tail shares (rate, friction), node relative deviations (spec §2.3): weighed on the top piece, read
     /// again on the tables bought at (J_r*, J_f*) at the four samples.
     pub shares: (f64, f64),

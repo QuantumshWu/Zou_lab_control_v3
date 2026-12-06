@@ -336,11 +336,12 @@ fn axes() {
     threads::pool().install(|| {
         let (setup, _) = Setup::of(&request).unwrap();
         let duration = *request.times_us.last().unwrap();
-        let g = build_g(&setup, duration).unwrap();
+        let mut g = build_g(&setup, duration).unwrap();
         let (reported, _) = setup.reported(&g).unwrap();
         let schedule = Schedule::new(&request.times_us, &reported, setup.hbar_over_mass);
         let (ladder, _) = scout::ladder_of(&setup, &schedule).unwrap();
         let runner = Runner::new(&setup, &schedule, seed, 2.0 * ladder.rungs[ladder.first]);
+        let _ = g.buy(&motion_model::Walked::bound(g.reach().kappa_escape));
         let (tx, _rx) = channel();
         let mut outbox = Outbox::new(tx);
         let (scouted, _) = scout::scout(&runner, &g, &ladder, &mut outbox).unwrap();
@@ -418,11 +419,12 @@ fn fates() {
     threads::pool().install(|| {
         let (setup, _) = Setup::of(&request).unwrap();
         let duration = *request.times_us.last().unwrap();
-        let g = build_g(&setup, duration).unwrap();
+        let mut g = build_g(&setup, duration).unwrap();
         let (reported, _) = setup.reported(&g).unwrap();
         let schedule = Schedule::new(&request.times_us, &reported, setup.hbar_over_mass);
         let (ladder, _) = scout::ladder_of(&setup, &schedule).unwrap();
         let runner = Runner::new(&setup, &schedule, seed, 2.0 * ladder.rungs[ladder.first]);
+        let _ = g.buy(&motion_model::Walked::bound(g.reach().kappa_escape));
         let (tx, _rx) = channel();
         let mut outbox = Outbox::new(tx);
         let (scouted, _) = scout::scout(&runner, &g, &ladder, &mut outbox).unwrap();
