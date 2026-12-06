@@ -149,6 +149,12 @@ impl Tally {
         self.sums[self.at(t)].estimate_leaves(t, self.groups(), context)
     }
 
+    /// The rows and the loss at t on all the groups and on each left out, as `leaves` gives them, alone
+    /// (`GroupSums::rows_and_loss_leaves`). Work: none counted.
+    pub fn rows_and_loss_leaves(&self, t: f64) -> Vec<Vec<f64>> {
+        self.sums[self.at(t)].rows_and_loss_leaves(self.groups())
+    }
+
     /// Every output time's outputs, in the schedule's order (each time by itself on the pool, their work summed in
     /// order). Work: the estimators'.
     pub fn outputs(&self, schedule: &Schedule) -> (Vec<Outputs>, Work) {

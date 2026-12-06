@@ -398,6 +398,26 @@ impl GroupSums {
         let (outputs, _, work) = self.finished(t, groups, context, false);
         (outputs, work)
     }
+    /// The rows and the loss alone on the first `groups` groups and on each left out: the values `estimate_leaves`
+    /// gives them (the same sums, the same `Sums::row` and `Sums::loss`, a quantity with no number 0), without the
+    /// axes' sums or any statistic -- per series the rows in their order then the loss, all the groups first. Work:
+    /// none counted (the ledger's slopes, `motion-solve` slope.rs).
+    pub fn rows_and_loss_leaves(&self, groups: usize) -> Vec<Vec<f64>> {
+        let light = |g: &Sums| Sums { counted: g.counted, held: g.held, uncounted: g.uncounted, rows: g.rows.clone(), weight: g.weight, axes: Default::default() };
+        let per_group: Vec<Sums> = (0..groups).map(|i| self.per_group.get(i).map(light).unwrap_or_else(|| Sums::zero(self.rows))).collect();
+        let mut all = Sums::zero(self.rows);
+        for g in &per_group {
+            all.combine(g, 1.0);
+        }
+        let values = |s: &Sums| (0..self.rows).map(|r| s.row(r).unwrap_or(0.0)).chain([s.loss().unwrap_or(0.0)]).collect::<Vec<f64>>();
+        std::iter::once(values(&all))
+            .chain(per_group.iter().map(|g| {
+                let mut s = all.clone();
+                s.combine(g, -1.0);
+                values(&s)
+            }))
+            .collect()
+    }
     /// `estimate` and the outputs with each group left out (`estimate_leaves`).
     pub fn estimate_leaves(&self, t: f64, groups: usize, context: &Context) -> (Outputs, Vec<Outputs>, Work) {
         self.finished(t, groups, context, true)

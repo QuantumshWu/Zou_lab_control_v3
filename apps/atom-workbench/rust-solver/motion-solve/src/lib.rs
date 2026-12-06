@@ -24,6 +24,7 @@ mod result;
 mod runs;
 mod scout;
 mod setup;
+mod slope;
 mod tally;
 mod threads;
 #[cfg(test)]
