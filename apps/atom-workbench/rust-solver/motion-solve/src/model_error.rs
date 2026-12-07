@@ -74,7 +74,7 @@ use crate::setup::Setup;
 use motion_atom::STATES;
 use motion_core::units::{GROUP, MOST_TRAJECTORIES, POPULATION_TARGET, UNIT_ROUNDOFF};
 use motion_core::{gmres, larger, Lu, Mat, Vec3, Work, C64, COMPLEX, MOVED};
-use motion_model::{memory_at, Making, Model, Node, Retained};
+use motion_model::{Making, Model, Node, Retained};
 use motion_stats::Quantity;
 use rayon::prelude::*;
 use series::{components, rest, Series};
@@ -134,9 +134,8 @@ pub(crate) fn build_f_timed(setup: &Setup, duration: f64) -> (Result<Model, Stri
 /// F, the 32-state model (every state retained), built for the request as G is (`build_g`). Work: the build's, not
 /// returned.
 fn build_f(setup: &Setup, duration: f64) -> Result<Model, String> {
-    let memory = |node: &Node, blocks: &[Vec<usize>]| memory_at(node, blocks);
     let all = Retained { states: (0..STATES).collect() };
-    Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), all, duration, &memory).map(|(m, _)| m)
+    Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), all, duration).map(|(m, _)| m)
 }
 
 /// The Liouvillian (n² × n², ρ row-major) of Ĝ and the jumps: −i(Ĝρ − ρĜ†) + Σ_c L_c ρ L_c†, every element pair

@@ -37,9 +37,8 @@ fn models() -> (Setup, Model, Model) {
     let request = testing::scene("standing-1d");
     let (setup, _) = Setup::of(&request).unwrap();
     let duration = *request.times_us.last().unwrap();
-    let memory = |node: &Node, blocks: &[Vec<usize>]| memory_at(node, blocks);
     let ground = Retained { states: (0..motion_atom::GROUND).collect() };
-    let (g_model, _) = Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), ground, duration, &memory).unwrap();
+    let (g_model, _) = Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), ground, duration).unwrap();
     let f_model = build_f(&setup, duration).unwrap();
     (setup, g_model, f_model)
 }

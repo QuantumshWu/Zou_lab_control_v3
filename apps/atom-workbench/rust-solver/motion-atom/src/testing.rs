@@ -334,3 +334,20 @@ pub fn scene(name: &str) -> Request {
         times_us: (0..11).map(|i| i as f64).collect(),
     }
 }
+
+/// The request with every beam but the trap's dimmed by `factor` in field (its couplings and its field; its outside
+/// shift, a form in the field, by factor²): the same scene with light that couples the hyperfine levels weakly, for the
+/// tests that need a model the split's bound admits (`motion_model::Split`). Work: none counted.
+pub fn dimmed(mut request: Request, factor: f64) -> Request {
+    let trap = request.trap_beam;
+    for (i, b) in request.beams.iter_mut().enumerate() {
+        if i == trap {
+            continue;
+        }
+        for z in b.coupling.data.iter_mut().chain(b.counter_coupling.data.iter_mut()) {
+            *z = z.scale(factor);
+        }
+        b.field = b.field.map(|z| z.scale(factor));
+    }
+    request
+}

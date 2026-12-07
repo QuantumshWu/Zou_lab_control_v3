@@ -4,15 +4,15 @@ use motion_atom::{testing, Atom, Scene};
 use motion_model::{Retained, Tweezer};
 use std::sync::Arc;
 
-/// The all-ground model of a named test scene (G: every ground state), built as the solve builds G but with τ_mem
-/// given as 0 and no tables bought.
+/// The all-ground model of a named test scene (G: every ground state), built as the solve builds G, no tables
+/// bought.
 fn model(name: &str) -> Model {
     let request = testing::scene(name);
     let atom = Arc::new(Atom::of(&request).unwrap().0);
     let scene = Arc::new(Scene::of(&request, &atom).unwrap().0);
     let tweezer = Arc::new(Tweezer::of(scene.clone(), atom.clone()).unwrap().0);
     let p = Retained { states: (0..GROUND).collect() };
-    Model::build(scene, atom, tweezer, p, 2.0, &|_, _| 0.0).unwrap().0
+    Model::build(scene, atom, tweezer, p, 2.0).unwrap().0
 }
 
 fn trajectory() -> Trajectory {
@@ -46,7 +46,7 @@ fn the_readings_change_no_trajectory() {
     let atom = Arc::new(Atom::of(&request).unwrap().0);
     let scene = Arc::new(Scene::of(&request, &atom).unwrap().0);
     let tweezer = Arc::new(Tweezer::of(scene.clone(), atom.clone()).unwrap().0);
-    let (mut model, _) = Model::build(scene, atom, tweezer, Retained { states: (0..GROUND).collect() }, 30.0, &|_, _| 0.0).unwrap();
+    let (mut model, _) = Model::build(scene, atom, tweezer, Retained { states: (0..GROUND).collect() }, 30.0).unwrap();
     let tau = 0.4741346189956611;
     let end = 40.0 * tau;
     let trajectory = Trajectory { start: Start { trajectory: 3, state: 4, r: [0.05, 0.0, 0.0], kappa: [1.0, -1.0, 0.5] }, seed: 1, lattice: 2.0 * tau, end };
@@ -127,7 +127,7 @@ fn the_walked_range_sums_every_node_s_momentum() {
 }
 
 /// The diffusion's one pass on the jump elements (`noise::diffusion`) is the gathered channels' (each channel's L and
-/// ∂_iL summed dense from the components on their phases, a channel per class, axis and part, then applied): on PGC3D's
+/// ∂_iL summed dense from the components on their phases, a channel per class, axis and part, then applied): on dimmed PGC3D's
 /// all-ground model (split) at two points and phases, with the jumps carrying none of
 /// the absorption (absorbed 0, so the rate is the whole second moment and the drift the whole mean), the second moment
 /// and the drift within 1e-13 of the largest entry (the summing order only).
@@ -135,11 +135,12 @@ fn the_walked_range_sums_every_node_s_momentum() {
 fn the_diffusion_s_one_pass_is_the_gathered_channels() {
     use crate::noise::diffusion;
     use crate::step::Context;
-    let request = native("PGC3D_1ms.json");
+    // PGC3D dimmed (field × 0.02): a model the split's bound admits.
+    let request = motion_atom::testing::dimmed(native("PGC3D_1ms.json"), 0.02);
     let atom = Arc::new(Atom::of(&request).unwrap().0);
     let scene = Arc::new(Scene::of(&request, &atom).unwrap().0);
     let tweezer = Arc::new(Tweezer::of(scene.clone(), atom.clone()).unwrap().0);
-    let (model, _) = Model::build(scene, atom, tweezer, Retained { states: (0..GROUND).collect() }, 2.0, &|_, _| 0.0).unwrap();
+    let (model, _) = Model::build(scene, atom, tweezer, Retained { states: (0..GROUND).collect() }, 2.0).unwrap();
     let ctx = Context::of(&model, 1, 3, 4);
     let split = model.split();
     assert!(split.split, "the split model's parts too");
@@ -208,7 +209,7 @@ fn time_pgc3d_step() {
     let scene = Arc::new(Scene::of(&request, &atom).unwrap().0);
     let tweezer = Arc::new(Tweezer::of(scene.clone(), atom.clone()).unwrap().0);
     let g = (0..GROUND).max_by(|&a, &b| request.initial_density[(a, a)].re.total_cmp(&request.initial_density[(b, b)].re)).unwrap();
-    let (mut model, _) = Model::build(scene, atom, tweezer, Retained { states: (0..GROUND).collect() }, 210.0, &|_, _| 0.0).unwrap();
+    let (mut model, _) = Model::build(scene, atom, tweezer, Retained { states: (0..GROUND).collect() }, 210.0).unwrap();
     let tau = 0.4741346189956611;
     let end = 446.0 * tau;
     let trajectory = Trajectory { start: Start { trajectory: 3, state: g, r: [0.05, 0.0, 0.0], kappa: [1.0, -1.0, 0.5] }, seed: 1, lattice: 2.0 * tau, end };
@@ -270,7 +271,7 @@ fn time_reading_steps() {
     let scene = Arc::new(Scene::of(&request, &atom).unwrap().0);
     let tweezer = Arc::new(Tweezer::of(scene.clone(), atom.clone()).unwrap().0);
     let g = (0..GROUND).max_by(|&a, &b| request.initial_density[(a, a)].re.total_cmp(&request.initial_density[(b, b)].re)).unwrap();
-    let (mut model, _) = Model::build(scene, atom, tweezer, Retained { states: (0..GROUND).collect() }, 210.0, &|_, _| 0.0).unwrap();
+    let (mut model, _) = Model::build(scene, atom, tweezer, Retained { states: (0..GROUND).collect() }, 210.0).unwrap();
     let tau = 0.4741346189956611;
     let end = 446.0 * tau;
     let trajectory = Trajectory { start: Start { trajectory: 3, state: g, r: [0.05, 0.0, 0.0], kappa: [1.0, -1.0, 0.5] }, seed: 1, lattice: 2.0 * tau, end };

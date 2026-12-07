@@ -38,7 +38,7 @@ pub use scout::{Ladder, Scouted};
 use messages::{Clock, Outbox};
 use motion_atom::{Request, GROUND};
 use motion_core::units::SEED;
-use motion_model::{memory_at, nodes_made, Model, Node, Retained, Walked};
+use motion_model::{nodes_made, Model, Retained, Walked};
 use motion_step::{Fate, Outcome, Trajectory};
 use observe::Schedule;
 use result::{assemble, notes, Assembly};
@@ -96,11 +96,9 @@ fn ground_model() -> Retained {
     Retained { states: (0..GROUND).collect() }
 }
 
-/// G built for the request (FINAL §2.1): τ_mem for the split's prior by `motion_model::memory_at`. Work: the build's,
-/// not returned.
+/// G built for the request (FINAL §2.1). Work: the build's, not returned.
 fn build_g(setup: &Setup, duration: f64) -> Result<Model, String> {
-    let memory = |node: &Node, blocks: &[Vec<usize>]| memory_at(node, blocks);
-    Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), ground_model(), duration, &memory).map(|(m, _)| m)
+    Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), ground_model(), duration).map(|(m, _)| m)
 }
 
 /// The milliseconds since an instant (the run record's stage times; decides nothing).

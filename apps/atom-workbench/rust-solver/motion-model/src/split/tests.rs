@@ -1,10 +1,11 @@
 //! Tests of the split (spec `12_structure_fold.md` §6), on hand-made nodes.
 
 use super::*;
+use motion_core::C64;
 
 
 fn split_of_two() -> Split {
-    Split { split: true, parts: vec![vec![vec![0], vec![1]]], kappa_split: vec![f64::INFINITY], folded: vec![0], record: SplitRecord::default(), layout: SplitLayout::default() }
+    Split { split: true, parts: vec![vec![vec![0], vec![1]]], part: vec![0, 1], ..Split::default() }
 }
 
 /// `parts_gap`'s guarantee: min over the elements of (denominator − r_a − r_b); +∞ without one.
@@ -56,8 +57,9 @@ fn flat_two_level(g: f64, delta: f64, gamma: f64) -> (crate::node::flat::Node, s
         // S V: (0,1)(1,0) → (0,0), (1,0)(0,1) → (1,1); −V S: (0,1)(1,0) → (0,0), (1,0)(0,1) → (1,1).
         product_terms: vec![(0, 0, 2, 0.5), (3, 1, 1, 0.5), (0, 1, 1, -0.5), (3, 0, 2, -0.5)],
         dressing: super::Dressing::new(vec![(0, 1, 1)]),
+        product_targets: vec![0, 1, 0, 1],
+        targets: 2,
         between: vec![1, 2],
-        parts: vec![0, 1],
     };
     (node, layout, split)
 }
@@ -91,16 +93,34 @@ fn split_into_flat_folds_between_parts() {
     assert!((gen[0].im + 0.5 * gamma * g * g / (delta * delta)).abs() < 1e-17);
 }
 
-/// `second_order_flat` reads the flat node as `second_order` reads the old one: the same estimate and choice.
+/// `split_into_flat` carries the node's deviation x through S (`carry_deviation`): on the two-level node, with
+/// δ_H = x·Δ (most_H = Δ), δ_L = x·√γ and |δS| = (δ_H + 2(g/Δ)δ_H)/(Δ − 2δ_H), the dressing's move over √γ is the larger,
+/// x′ = x + x·g/Δ + |δS|(1 + x); a node without deviation keeps none.
 #[test]
-fn split_second_order_flat_matches() {
-    let (g, delta) = (0.1, 2.0);
-    let (mut node, _, _) = flat_two_level(g, delta, 0.0);
-    node.finish_decay();
-    let mut split = split_of_two();
-    let (memory, t) = (50.0, 1e4);
-    let (folded, _) = second_order_flat(&mut split, &node, memory, t);
-    let estimate = 2.0 * g / delta + g * g / delta * memory;
-    assert!((split.record.terms[0].1 - estimate).abs() < 1e-15);
-    assert_eq!(folded, vec![0]);
+fn split_into_flat_carries_the_deviation_through_s() {
+    let (g, delta, gamma, x) = (0.01, 2.0, 0.3, 1e-3);
+    let (mut node, layout, split) = flat_two_level(g, delta, gamma);
+    node.deviation = [x, x];
+    split_into_flat(&split, &layout, &mut node);
+    let dh = x * delta;
+    let ds = (dh + 2.0 * (g / delta) * dh) / (delta - 2.0 * dh);
+    let expected = x + x * g / delta + ds * (1.0 + x);
+    assert!((node.deviation[0] - expected).abs() < 1e-15 * expected, "{:?} vs {expected}", node.deviation);
+    assert_eq!(node.deviation[0], node.deviation[1]);
+    let (mut none, layout, split) = flat_two_level(g, delta, gamma);
+    split_into_flat(&split, &layout, &mut none);
+    assert_eq!(none.deviation, [0.0; 2]);
+}
+
+/// `series`' guarantee: Σ over n ≥ `from`, steps of 2, of xⁿ·n/(n+1)! -- the odd orders sinh x − (cosh x − 1)/x, the
+/// even ones from 2 (cosh x − 1) − (sinh x − x)/x.
+#[test]
+fn split_series_are_the_closed_forms() {
+    for x in [0.1_f64, 1.0, 3.0] {
+        let odd = x.sinh() - (x.cosh() - 1.0) / x;
+        let even = (x.cosh() - 1.0) - (x.sinh() - x) / x;
+        assert!((series(x, 1) - odd).abs() <= 1e-12 * odd, "{x}: {} vs {odd}", series(x, 1));
+        assert!((series(x, 2) - even).abs() <= 1e-12 * even, "{x}: {} vs {even}", series(x, 2));
+        assert!((series(x, 3) - (odd - x / 2.0)).abs() <= 1e-12 * odd, "{x}");
+    }
 }

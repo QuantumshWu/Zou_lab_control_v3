@@ -171,8 +171,7 @@ impl<'m> Context<'m> {
         let structure = model.structure();
         let waves = model.state_waves().to_vec();
         let split = model.split();
-        let parts: Option<Vec<Vec<usize>>> = split.split.then(|| split.parts.iter().flatten().cloned().collect());
-        let blocks = parts.clone().unwrap_or_else(|| structure.blocks.clone());
+        let blocks = split.blocks(structure);
         let pattern = Pattern::of(&blocks, model.retained().states.len());
         let mut reference = [0.0; GROUND];
         reference[state.min(GROUND - 1)] = 1.0;
@@ -406,7 +405,7 @@ impl Step {
         let mut walked = Walked::default();
         walked.note(&mid.kappa, intensity);
         let split = model.split();
-        let certificate = split.split.then(|| (model.reach(), split.kappa_split.as_slice()));
+        let certificate = split.split.then_some(split.certificate.as_slice());
         let start_hazard = {
             let norm: f64 = x0.iter().map(|c| c.norm_sqr()).sum();
             let mut h = 0.0;

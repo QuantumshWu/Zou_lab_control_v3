@@ -1,83 +1,63 @@
-//! The split on the new path's node (spec `12_structure_fold.md` §6.2, §6.4; B13): the choice of the second-order
-//! terms on the structure point's node (`second_order_flat`), the targets laid once at model build by integer beats
-//! (`lay_split`, the plan's jump elements regrouped by part and the new slots and elements registered), and the
-//! per-node work (`split_into_flat`) that only fills numbers.
+//! The split on the new path's node (spec `12_structure_fold.md` §6.2; B13): the targets laid once at model build by
+//! integer beats (`lay_split`, the plan's jump elements regrouped by part and the new slots and elements registered),
+//! and the per-node work (`split_into_flat`) that only fills numbers.
 //!
-//! Why a product's target never is a cell it reads: P_k holds between-parts cells only, and every exact block has two
-//! parts (the ground F = 1 and F = 2), so S_k V_k′ and V_k′ S_k land within a part, where no V is read.
+//! Why a product's target never is a cell it reads: P_k holds between-parts cells only, and there are two parts (the
+//! ground F = 1 and F = 2), so S_k V_k′ and V_k′ S_k land within a part, where no V is read.
 
-use super::{choose_terms, part_of, Dressing, Split, SplitLayout};
+use super::{between_cells, Dressing, Split, SplitLayout};
 use crate::fold::{FoldPlan, JumpElement};
 use crate::node::flat::{Node, NodeLayout};
-use motion_core::{Work, C64, COMPLEX, DIVISION, MOVED};
+use motion_core::{larger, Work, C64, COMPLEX, DIVISION, MOVED};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
-/// §6.4 on the new path's structure point node (spec §6.4): the same choice as `second_order` (`choose_terms`), its
-/// slots the node layout's. Precondition: `node` of the unsplit layout, its decay made (`Node::finish_decay`). Guarantee:
-/// the folded slots (indices into the node's beats) returned; the record's terms and remainder written. Work: as
-/// `second_order`.
-pub fn second_order_flat(split: &mut Split, node: &Node, memory: f64, t: f64) -> (Vec<usize>, Work) {
-    let n = node.dimension();
-    let slots = node.slots();
-    let half_i = C64::new(0.0, 0.5);
-    let h: Vec<Vec<C64>> = (0..slots).map(|k| node.generator(k).iter().zip(node.decay(k)).map(|(g, y)| *g + half_i * *y).collect()).collect();
-    let beats: Vec<f64> = node.beats().iter().map(|b| b.value).collect();
-    let channels: usize = node.classes().iter().map(|c| c.components.len()).sum();
-    choose_terms(split, &h, &beats, n, channels, node.work().0, memory, t)
-}
-
 /// B13's layout (spec §6.2): the split's targets by integer beats, the plan made ready for them. `folded` the slots
-/// `second_order_flat` chose; `gone` the dropped beats. Changes the plan: the product and dressing slots registered
-/// where new (`FoldPlan::slot_of_lab`), the dressings' new jump elements added, every jump element regrouped by
-/// (channel, axis, slot, column's part, row, column) (`FoldPlan::relay_jumps`) and the decay slots registered again.
-/// Precondition: `split.split`; `plan` settled (`compact_slots`). Guarantee: the value cells the products write (for
-/// the layout's clears), the rest in `split.layout`. Work: none counted (once per model).
+/// `choose` folded (each with elements between parts); `gone` the dropped beats: a product or a dressing that lands on
+/// one is not written, as nothing is on a dropped beat (`FoldPlan::register_decay_slots`, the layout's decay pairs;
+/// its norm is in the split's bound, `box_bound`). Changes the plan: the product and dressing slots registered where
+/// new (`FoldPlan::slot_of_lab`), the dressings' new jump elements added, every jump element regrouped by (channel,
+/// axis, slot, column's part, row, column) (`FoldPlan::relay_jumps`) and the decay slots registered again.
+/// Precondition: `split.split`; `plan` settled (`compact_slots`), the plan `certify` read. Guarantee: the value cells
+/// the products write (for the layout's clears), the rest in `split.layout`. Work: none counted (once per model).
 pub fn lay_split(split: &mut Split, plan: &mut FoldPlan, folded: &[usize], gone: &[Vec<i32>]) -> Vec<u32> {
     let n = plan.k.len();
     let n2 = n * n;
-    let part: Vec<u32> = part_of(split, n).into_iter().map(|p| p as u32).collect();
+    let part = split.part.clone();
     let mut place = vec![usize::MAX; 64];
     for (i, &x) in plan.k.iter().enumerate() {
         place[x] = i;
     }
-    // The between-parts generator cells per slot.
-    let mut by_slot: BTreeMap<usize, Vec<(u16, u16)>> = BTreeMap::new();
-    let mut every: Vec<u32> = plan.generator_places();
-    every.sort_unstable();
-    every.dedup();
-    let mut between_cells = Vec::new();
-    for &p in &every {
-        let (slot, cell) = (p as usize / n2, p as usize % n2);
-        let (r, c) = (cell / n, cell % n);
-        if part[r] != part[c] {
-            by_slot.entry(slot).or_default().push((r as u16, c as u16));
-            between_cells.push(p);
-        }
-    }
-    let mut lay = SplitLayout { between: between_cells, parts: part.clone(), ..SplitLayout::default() };
-    // P_k for the folded slots that hold a between-parts cell; S's entries in that order.
+    // The between-parts generator cells per slot (`between_cells`, the list `certify` read).
+    let by_slot = between_cells(plan, &part);
+    let between: Vec<u32> = by_slot.iter().flat_map(|(&slot, cells)| cells.iter().map(move |&(r, c)| (slot * n2 + r as usize * n + c as usize) as u32)).collect();
+    let mut lay = SplitLayout { between, ..SplitLayout::default() };
+    // P_k for the folded slots; S's entries in that order.
     let mut s_index: BTreeMap<(usize, u16, u16), u32> = BTreeMap::new();
     for &k in folded {
-        let Some(cells) = by_slot.get(&k) else { continue };
+        let cells = &by_slot[&k];
         for &(r, c) in cells {
             let next = s_index.len() as u32;
             s_index.insert((lay.folded.len(), r, c), next);
         }
         lay.folded.push((k as u32, cells.clone()));
     }
-    let add = |plan: &mut FoldPlan, x: usize, y: usize| -> u32 {
+    // The slot of Ω_x + Ω_y, registered where new; none on a dropped beat.
+    let add = |plan: &mut FoldPlan, x: usize, y: usize| -> Option<u32> {
         let (bx, by) = (&plan.beats[x], &plan.beats[y]);
         let lab: Vec<i32> = bx.coordinates.iter().zip(&by.coordinates).map(|(a, b)| a + b).collect();
+        if gone.contains(&lab) {
+            return None;
+        }
         let value = bx.value + by.value;
         let wave = std::array::from_fn(|i| bx.wave[i] + by.wave[i]);
-        plan.slot_of_lab(lab, value, wave)
+        Some(plan.slot_of_lab(lab, value, wave))
     };
     // The products ½(S_k V_k′ − V_k′ S_k) on κ(k, k′).
     let mut cells: Vec<u32> = Vec::new();
     for (fk, (k, pk)) in lay.folded.clone().iter().enumerate() {
         for (fk2, (k2, pk2)) in lay.folded.clone().iter().enumerate() {
-            let target = add(plan, *k as usize, *k2 as usize);
+            let Some(target) = add(plan, *k as usize, *k2 as usize) else { continue };
             lay.products.push((fk as u32, fk2 as u32, target));
             let base = target * n2 as u32;
             // S_k V_k′: (a, b) of P_k with (b, c) of P_k′ → (a, c).
@@ -110,7 +90,7 @@ pub fn lay_split(split: &mut Split, plan: &mut FoldPlan, folded: &[usize], gone:
     }
     let originals = plan.jump_elements.clone();
     let mut dressing: Vec<(Key, usize, u32)> = Vec::new();
-    let mut slots_done: BTreeMap<(u32, u32), u32> = BTreeMap::new();
+    let mut slots_done: BTreeMap<(u32, u32), Option<u32>> = BTreeMap::new();
     for (i, e) in originals.iter().enumerate() {
         for (fk, (k, pk)) in lay.folded.iter().enumerate() {
             let c = place[e.a as usize] as u16;
@@ -120,10 +100,13 @@ pub fn lay_split(split: &mut Split, plan: &mut FoldPlan, folded: &[usize], gone:
                     None => {
                         let s = add(plan, e.slot as usize, *k as usize);
                         slots_done.insert((e.slot, fk as u32), s);
-                        lay.dressings.push((e.slot, fk as u32, s));
+                        if let Some(s) = s {
+                            lay.dressings.push((e.slot, fk as u32, s));
+                        }
                         s
                     }
                 };
+                let Some(slot) = slot else { continue };
                 let a_state = plan.k[a as usize] as u32;
                 let key: Key = (e.channel, e.axis, slot, e.b, a_state);
                 elements.entry(key).or_insert_with(|| (None, JumpElement { a: a_state, slot, ..e.clone() }));
@@ -148,6 +131,14 @@ pub fn lay_split(split: &mut Split, plan: &mut FoldPlan, folded: &[usize], gone:
     lay.dressing = Dressing::new(dressing.iter().map(|(key, src, si)| (new_index[key], map[*src], *si)).collect());
     plan.relay_jumps(list, &map);
     plan.register_decay_slots(gone);
+    // The products' targets numbered once, for the deviation's per-target sums (`carry_deviation`).
+    let mut targets: BTreeMap<u32, u32> = BTreeMap::new();
+    for t in &lay.product_terms {
+        let next = targets.len() as u32;
+        targets.entry(t.0).or_insert(next);
+    }
+    lay.product_targets = lay.product_terms.iter().map(|t| targets[&t.0]).collect();
+    lay.targets = targets.len();
     cells.sort_unstable();
     cells.dedup();
     split.layout = lay;
@@ -166,12 +157,56 @@ thread_local! {
     static DIAGONAL: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
 }
 
+thread_local! {
+    /// The deviation's carry per node (`carry_deviation`): per S entry its denominator's modulus, the products' and the
+    /// dressings' per-target sums.
+    static CARRY: RefCell<(Vec<f64>, Vec<f64>, Vec<f64>)> = const { RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
+}
+
+/// The node's deviation x (a share of its largest generator value most_H and jump element most_L, every element
+/// within x·most of its kind) carried through S (module `split` documentation): with δ_H = x·most_H, δ_L = x·most_L,
+/// |δS| ≤ (δ_H + 2|S|δ_H)/(|den| − 2δ_H) per entry (its V and both diagonals moved), a product's target moves by
+/// Σ ½(|δS||V| + |S|δ_H + |δS|δ_H), a dressing's by Σ (δ_L|S| + |L||δS| + δ_L|δS|); x′ = x + the largest move over
+/// its kind's most. Read before the products and the dressing write (V, L as the node made them). Work: counted by
+/// the caller.
+#[allow(clippy::too_many_arguments)]
+fn carry_deviation(lay: &SplitLayout, s: &[C64], den: &[f64], elements: &[C64], jump: &[C64], most: (f64, f64), x: f64, sums: (&mut Vec<f64>, &mut Vec<f64>)) -> f64 {
+    if x == 0.0 {
+        return 0.0;
+    }
+    let (most_h, most_l) = most;
+    let (dh, dl) = (x * most_h, x * most_l);
+    let ds = |e: usize| -> f64 { if den[e] > 2.0 * dh { (dh + 2.0 * s[e].abs() * dh) / (den[e] - 2.0 * dh) } else { f64::INFINITY } };
+    let (products, dressings) = sums;
+    products.clear();
+    products.resize(lay.targets, 0.0);
+    for (&(_, si, v, _), &t) in lay.product_terms.iter().zip(&lay.product_targets) {
+        let (e, d) = (si as usize, ds(si as usize));
+        products[t as usize] += 0.5 * (d * elements[v as usize].abs() + s[e].abs() * dh + d * dh);
+    }
+    dressings.clear();
+    dressings.resize(jump.len(), 0.0);
+    let d = &lay.dressing;
+    let mut start = 0usize;
+    for &(src, _, end) in &d.runs {
+        let l = jump[src as usize].abs();
+        for &(t, si) in &d.terms_of_runs[start..end as usize] {
+            let (e, x) = (si as usize, ds(si as usize));
+            dressings[t as usize] += dl * s[e].abs() + l * x + dl * x;
+        }
+        start = end as usize;
+    }
+    let of = |sums: &[f64], most: f64| -> f64 { if most > 0.0 { sums.iter().copied().fold(0.0, larger) / most } else { 0.0 } };
+    x + larger(of(products, most_h), of(dressings, most_l))
+}
+
 /// The split applied to a node in place (spec §6.2; owner "拆块的二阶项与缀饰"), only filling numbers on the targets
-/// `lay_split` laid. Precondition: `split.split`; `node` of this model's split layout, written up to −θ and without
-/// its decay. Guarantee: S_k = V_k/(d_a − d_b − Ω_k) and ∇S_k by §6.2 on every folded beat; ½(S_k V_k′ − V_k′ S_k) on
-/// κ(k, k′) with the product rule's gradient; every between-parts element zero (all slots, all gradients); the channels
-/// dressed L′ = L(1 − S), ∇L′ = ∇L(1 − S) − L∇S, given per (class, part) by the layout; the decay Γ′ =
-/// Σ (L′_c P_b)†(L′_c P_b) made once (`Node::finish_decay` on the layout's per-part pairs). Work: counted.
+/// `lay_split` laid. Precondition: `split.split`; `node` of this model's split layout, written up to −θ, its deviation
+/// set, and without its decay. Guarantee: S_k = V_k/(d_a − d_b − Ω_k) and ∇S_k by §6.2 on every folded beat;
+/// ½(S_k V_k′ − V_k′ S_k) on κ(k, k′) with the product rule's gradient; every between-parts element zero (all slots, all
+/// gradients); the channels dressed L′ = L(1 − S), ∇L′ = ∇L(1 − S) − L∇S, given per (class, part) by the layout; the
+/// node's deviation carried through S (`carry_deviation`); the decay Γ′ = Σ (L′_c P_b)†(L′_c P_b) made once
+/// (`Node::finish_decay` on the layout's per-part pairs). Work: counted.
 pub fn split_into_flat(split: &Split, layout: &NodeLayout, node: &mut Node) -> Work {
     assert!(split.split, "split_into on a model that does not split");
     let lay = &split.layout;
@@ -179,7 +214,8 @@ pub fn split_into_flat(split: &Split, layout: &NodeLayout, node: &mut Node) -> W
     let n2 = n * n;
     let sn2 = layout.beats.len() * n2;
     let mut count = 0usize;
-    SCRATCH.with(|scratch| DIAGONAL.with(|diagonal| {
+    let carry = node.deviation != [0.0; 2];
+    SCRATCH.with(|scratch| DIAGONAL.with(|diagonal| CARRY.with(|kept| {
         let mut diagonal = diagonal.borrow_mut();
         diagonal.clear();
         diagonal.extend((0..4).flat_map(|i| (0..n).map(move |a| (i, a))).map(|(i, a)| node.elements[i * sn2 + a * n + a].re));
@@ -189,6 +225,9 @@ pub fn split_into_flat(split: &Split, layout: &NodeLayout, node: &mut Node) -> W
         let (s, ds, spread, copies) = &mut *scratch;
         s.clear();
         ds.clear();
+        let mut kept = kept.borrow_mut();
+        let (den, products, dressings) = &mut *kept;
+        den.clear();
         for (k, cells) in &lay.folded {
             let omega = layout.beats[*k as usize].value;
             let base = *k as usize * n2;
@@ -199,9 +238,21 @@ pub fn split_into_flat(split: &Split, layout: &NodeLayout, node: &mut Node) -> W
                 let sab = node.elements[cell].scale(inv);
                 s.push(sab);
                 ds.push(std::array::from_fn(|i| (node.elements[(1 + i) * sn2 + cell] - sab.scale(dd[i][a] - dd[i][b])).scale(inv)));
+                if carry {
+                    den.push((d[a] - d[b] - omega).abs());
+                }
             }
         }
         count += s.len() * 7;
+        if carry {
+            let most_h = node.elements[..sn2].iter().map(|z| z.norm_sqr()).fold(0.0, larger).sqrt();
+            let most_l = node.jump.iter().map(|z| z.norm_sqr()).fold(0.0, larger).sqrt();
+            let [x0, x1] = node.deviation;
+            let y0 = carry_deviation(lay, s, den, &node.elements, &node.jump, (most_h, most_l), x0, (&mut *products, &mut *dressings));
+            let y1 = if x1 == x0 { y0 } else { carry_deviation(lay, s, den, &node.elements, &node.jump, (most_h, most_l), x1, (&mut *products, &mut *dressings)) };
+            node.deviation = [y0, y1];
+            count += (sn2 + node.jump.len()) + 4 * (lay.product_terms.len() + lay.dressing.len()) * if x1 == x0 { 1 } else { 2 };
+        }
         for &(t, si, v, sign) in &lay.product_terms {
             let (t, si, v) = (t as usize, si as usize, v as usize);
             let (sv, vv) = (s[si], node.elements[v]);
@@ -220,7 +271,7 @@ pub fn split_into_flat(split: &Split, layout: &NodeLayout, node: &mut Node) -> W
         spread_s((s, ds), spread);
         dress(&lay.dressing, spread, copies, (&mut node.jump, &mut node.jump_grad));
         count += lay.dressing.len() * 7;
-    }));
+    })));
     let w = Work(COMPLEX * count as f64 + DIVISION * lay.folded.iter().map(|f| f.1.len()).sum::<usize>() as f64 + MOVED * (4 * lay.between.len() + 2 * node.jump.len()) as f64);
     node.work += w;
     w + node.finish_decay()
