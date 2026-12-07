@@ -533,6 +533,9 @@ fn builtin_units() -> Vec<Unit> {
         unit("G", "magnetic_flux_density", scaled(1e-4), &["m"], &[], None),
         unit("rad", "angle", scaled(1.0), &["m"], &[], None),
         unit("°", "angle", scaled(std::f64::consts::PI / 180.0), &[], &["deg"], None),
+        // A stage's velocity, in its axis's unit per second (zlc_atom.devices.motion).
+        unit("m/s", "velocity", scaled(1.0), &["m", "µ"], &[], None),
+        unit("°/s", "angular_velocity", scaled(std::f64::consts::PI / 180.0), &[], &["deg/s"], None),
         unit("dBm", "power", Conversion::Decibel { reference: 1.0e-3, factor: 10.0 }, &[], &[], None),
         unit("dB", "log_gain", scaled(1.0), &[], &[], None),
         unit("Vpp", "power", Conversion::VoltageIntoLoad { load_ohms: RF_LOAD_OHMS, divisor: 8.0 }, &["m", "µ"], &[], None),
@@ -748,6 +751,16 @@ mod tests {
             assert_eq!(read, inverse);
             assert_eq!(units.resolve(&read).unwrap().symbol, inverse, "it resolves");
         }
+    }
+
+    #[test]
+    fn a_stage_velocity_is_its_axis_unit_per_second() {
+        let units = &*DEFAULT_UNITS;
+        assert_eq!(units.resolve("mm/s").unwrap().symbol, "mm/s");
+        assert_eq!(units.convert(2.5, "mm/s", "µm/s").unwrap(), 2500.0);
+        assert_eq!(units.resolve("deg/s").unwrap().symbol, "°/s");
+        assert!(units.convert(1.0, "mm/s", "mm").is_err(), "a velocity is not a length");
+        assert_eq!(units.display_choices(&units.resolve("mm/s").unwrap()).unwrap(), ["m/s", "mm/s", "µm/s"]);
     }
 
     #[test]

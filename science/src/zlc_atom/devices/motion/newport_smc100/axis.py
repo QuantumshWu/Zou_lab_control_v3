@@ -262,7 +262,8 @@ class Smc100Axis:
                 ),
                 TunableField(
                     AuthoringField(
-                        VELOCITY_FIELD, "float", f"Velocity ({unit}/s)", None,
+                        VELOCITY_FIELD, "float", "Velocity", None,
+                        unit=f"{unit}/s",
                         description=(
                             "the velocity of the next moves (VA), up to the stage's configured maximum; "
                             "a working value the controller forgets at Reset or power-up"

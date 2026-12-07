@@ -62,8 +62,6 @@ KNOWN = {
                           "a triggered camera and an SLM)",
     ("c", "slm_feedback"): "no simulated run of this task exists (pulse board, triggered camera, SLM)",
     ("c", "slm_rearrangement"): "no simulated run of this task exists (pulse board, triggered camera, SLM)",
-    ("d3", "motion.virtual_smc100"): "Smc100Axis's velocity knob says its unit only in its label "
-                                     "('Velocity (mm/s)'), unit None; motion.newport_smc100 opens the same class",
 }
 
 
