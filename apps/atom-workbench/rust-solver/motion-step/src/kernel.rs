@@ -1184,6 +1184,8 @@ pub(crate) struct Term {
     pub b: usize,
     pub ki: usize,
     pub g: C64,
+    /// |g|, once per term (the bounds read it on every pass)
+    pub gabs: f64,
     pub omega: C64,
 }
 
@@ -1637,7 +1639,8 @@ impl Kernel {
                     continue;
                 }
                 let omega = self.lam[a] - self.lam[b] - C64::real(nu);
-                self.terms.push(Term { e, a, b, ki, g: C64::new(0.0, -1.0) * s * ph, omega });
+                let g = C64::new(0.0, -1.0) * s * ph;
+                self.terms.push(Term { e, a, b, ki, g, gabs: g.abs(), omega });
             }
         }
         self.tmp = tmp;
@@ -1831,12 +1834,16 @@ impl Kernel {
         let inv0 = 1.0 / inp.x0.iter().map(|c| c.norm_sqr()).sum::<f64>().sqrt();
         let sa = &mut self.seen_a;
         sa.reset(n);
+        // |y_p| once per state (in z until z is made of it)
+        for (z, y) in sa.z.iter_mut().zip(&self.y) {
+            *z = y.abs();
+        }
         for t in &self.terms {
-            sa.d[t.a] += t.g.abs() * tau.min(2.0 / t.omega.re.abs()) * self.y[t.b].abs() * inv0;
+            sa.d[t.a] += t.gabs * tau.min(2.0 / t.omega.re.abs()) * sa.z[t.b] * inv0;
         }
         let mut c = [0.0f64; 3];
         for p in 0..n {
-            sa.z[p] = self.wnorm[p].min(self.y[p].abs() * inv0 + sa.d[p]);
+            sa.z[p] = self.wnorm[p].min(sa.z[p] * inv0 + sa.d[p]);
             sa.zh[p] = sa.z[p];
             let j = self.lay.lpos[p];
             for (i, ci) in c.iter_mut().enumerate() {
@@ -1879,7 +1886,7 @@ impl Kernel {
         let sa = &self.seen_a;
         fit(&mut self.dvar, n);
         for t in &self.terms {
-            self.dvar[t.a] += t.g.abs() * sa.z[t.b];
+            self.dvar[t.a] += t.gabs * sa.z[t.b];
         }
         for p in 0..n {
             self.dvar[p] = tau * (self.lam[p].im.abs() * sa.z[p] + self.dvar[p]);
@@ -1887,7 +1894,7 @@ impl Kernel {
         let conv = 2.0 * (sa.c * unit).max(1.0);
         self.tw.clear();
         for t in &self.terms {
-            self.tw.push(conv * self.colnorm[t.a] * term_bound(t.g.abs(), t.omega.re.abs(), self.lam[t.a].im.abs(), sa.z[t.b], self.dvar[t.b], tau));
+            self.tw.push(conv * self.colnorm[t.a] * term_bound(t.gabs, t.omega.re.abs(), self.lam[t.a].im.abs(), sa.z[t.b], self.dvar[t.b], tau));
         }
         let ringc = 2.0 * sa.c * unit;
         self.rw.clear();
@@ -2093,13 +2100,13 @@ impl Kernel {
         fit(&mut self.dvar, n);
         for (t, &off) in self.terms.iter().zip(&self.off) {
             if off {
-                self.dvar[t.a] += t.g.abs() * s.z[t.b];
+                self.dvar[t.a] += t.gabs * s.z[t.b];
             }
         }
         let mut walk = 0.0;
         for (t, &off) in self.terms.iter().zip(&self.off) {
             if off {
-                walk += self.colnorm[t.a] * term_bound(t.g.abs(), t.omega.re.abs(), self.lam[t.a].im.abs(), s.z[t.b], s.d[t.b] + span * self.dvar[t.b], span);
+                walk += self.colnorm[t.a] * term_bound(t.gabs, t.omega.re.abs(), self.lam[t.a].im.abs(), s.z[t.b], s.d[t.b] + span * self.dvar[t.b], span);
             }
         }
         let walk = 2.0 * (s.c * unit).max(1.0) * walk;
