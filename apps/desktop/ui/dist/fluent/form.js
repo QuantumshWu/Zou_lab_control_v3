@@ -1,7 +1,7 @@
 import { assign, element, labelColumnWidth, setText, setTitle, token } from "./dom.js";
 import { fontOf, measurer, setMiddle, wholeText } from "./elide.js";
 import { comboFace, hintWidest } from "./combo.js";
-import { SpinBox, approximateText, decimals } from "./spin.js";
+import { SpinBox, approximateText, decimals, numberText } from "./spin.js";
 import { TreeCombo } from "./tree_combo.js";
 import { Segmented, setChecked, switchButton } from "./toggles.js";
 import { PathEdit } from "./info_pane.js";
@@ -23,7 +23,7 @@ export function firstStep(spec) {
     // Twelve significant digits: a reading converted between units carries no float dust into its step;
     // an inexact conversion's carries the digits its ≈ rounding shows, not the ones it hides.
     const shown = typeof spec.value !== "number" ? NaN : spec.inexact ? Number(approximateText(String(spec.value), spec.unit ?? "", null).replace(/^≈ /, ""))
-        : Number(spec.value.toPrecision(12));
+        : Number(Number(numberText(spec.value)).toPrecision(12));
     return Number.isFinite(shown) && shown !== 0 ? 10 ** -decimals(shown) : 1;
 }
 /** One shape for both owners: a workbench field says `required` and
@@ -377,7 +377,7 @@ export class Field {
     respell(value) {
         this.authoredValue = value;
         if (this.input instanceof HTMLInputElement)
-            this.input.value = value === null ? "" : String(value);
+            this.input.value = value === null ? "" : typeof value === "number" ? numberText(value) : String(value);
         this.spin?.refresh();
     }
     showValue() {
@@ -414,7 +414,7 @@ export class Field {
             const rows = this.spec.kind === "rows" ? shown : null;
             // A pair is one fact written "y, x"; the owner reads the text back.
             const text = rows ? `${rows.length} row${rows.length === 1 ? "" : "s"}` : shown === null ? "" : this.spec.text !== undefined && shown === this.spec.value ? this.spec.text
-                : Array.isArray(shown) ? shown.join(", ") : String(shown);
+                : Array.isArray(shown) ? shown.join(", ") : typeof shown === "number" ? numberText(shown) : String(shown);
             assign(this.input, "readOnly", this.spec.kind === "rows");
             if ((this.spin ? this.spin.text : this.input.value) !== text)
                 this.input.value = text;

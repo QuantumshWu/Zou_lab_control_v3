@@ -29,6 +29,11 @@
 //        (SCROLL_X), and one taller than its box unless a declared scroll area (SCROLL_Y).  A box that cuts its
 //        content (overflow hidden, an ellipsis) is not a scroll bar.
 //  (viii) a splitter's handle stands clear of its two panes, and each pane is at least its least size.
+//  (ix)  a number box shows no digits past its number's spelling: never more significant digits than the fewest
+//        that give the number back at twelve (float dust: 0.30000000000000004 is 0.3) or, for a 32-bit float read
+//        back from a device, give that 32-bit float back (0.10000000149011612 is 0.1).  Fewer (a box rounding a long
+//        decimal to its width, "≈ 0.1") is fine.  `numberTails(root)` checks this rule alone (a page without
+//        fluent's styles).
 //
 // A page opens each of its popups and dialogs and checks again: they are their own layer for (i), and (vi), (vii)
 // look inside them as anywhere.
@@ -335,10 +340,33 @@
   }
 
   /** Rules (i), (ii), (iv)-(viii) under `root`; `ignore` drops failures whose words match it (each a reason given). */
+  /** Rule (ix): no number box shows digits past its number's spelling. */
+  function numberTails(root = document) {
+    const failures = [];
+    const significant = text => text.replace(/^[+-]/, "").replace(/e.*$/i, "").replace(".", "").replace(/^0+/, "").length;
+    for (const input of root.querySelectorAll?.(".spin > input, input.number") ?? []) {
+      if (!input.isConnected || input.hidden) continue;
+      const text = input.value.trim();
+      if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(text)) continue;
+      const value = Number(text);
+      if (!Number.isFinite(value)) continue;
+      // The number's spelling: at twelve digits, and a 32-bit float's own where it is one and shorter.
+      let spelled = String(Number(value.toPrecision(12)));
+      if (Math.fround(value) === value) {
+        for (let digits = 1; digits <= 9; digits++) {
+          const short = String(Number(value.toPrecision(digits)));
+          if (Math.fround(Number(short)) === value) { if (short.length < spelled.length) spelled = short; break; }
+        }
+      }
+      if (significant(text) > significant(spelled)) failures.push(`(ix) ${describe(input)} shows ${text}: its number is ${spelled}`);
+    }
+    return failures;
+  }
+
   function check(root = document, options = {}) {
-    const failures = [...overlaps(root), ...centred(root), ...seated(root), ...baselines(root), ...contained(root), ...scrolls(root), ...splits(root)];
+    const failures = [...overlaps(root), ...centred(root), ...seated(root), ...baselines(root), ...contained(root), ...scrolls(root), ...splits(root), ...numberTails(root)];
     return options.ignore ? failures.filter(failure => !options.ignore.some(pattern => pattern.test(failure))) : failures;
   }
 
-  window.visualInvariants = { check, textPlace, samePlace, texts };
+  window.visualInvariants = { check, textPlace, samePlace, texts, numberTails };
 })();

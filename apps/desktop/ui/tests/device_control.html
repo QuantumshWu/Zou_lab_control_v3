@@ -2,6 +2,7 @@
 <meta charset="utf-8">
 <title>Device Control Live regression tests</title>
 <pre id="result">pending</pre>
+<script src="visual_invariants.js"></script>
 <script type="module">
 // Run with tools/test_ui.ps1. No native transport is used: every device command is recorded here.
 import {DeviceControlView} from '../dist/views/device_control.js';
@@ -139,6 +140,26 @@ try {
  await check('float dust is shown clean, without ≈',async()=>{
    const t=setup({live:false,fields:[{unit:'V',current:.1+.2,desired:.1+.2}]});await fitted();
    equal(t.input().value,'0.3','dust');t.input().focus();equal(t.input().value,'0.30000000000000004','focus');
+ });
+ await check('a field with no step read back as a 32-bit float (a camera gain): a wheel notch, an arrow and a step button never show the widening digits',async()=>{
+   // Pylon's Gain: the camera's own bounds, no step (dB's natural 0.1), each write answered with the register read back.
+   const t=setup({fields:[{name:'gain',label:'Gain',unit:'dB',step:null,minimum:0,maximum:24,current:0,desired:0,current_text:'0 dB',limits_text:'0–24 dB'}]});await fitted();
+   const tails=what=>{const failures=window.visualInvariants.numberTails(t.view.root);assert(!failures.length,`${what}: ${failures.join(' | ')}`)};
+   const readBack=()=>{const sent=t.writes().at(-1);t.ack(sent.id,Math.fround(sent.value))};
+   t.input().focus();t.input().dispatchEvent(new WheelEvent('wheel',{deltaY:-100,bubbles:true,cancelable:true}));
+   equal(t.input().value,'0.1','a wheel notch');await wait();equal(t.writes().map(c=>c.value),[0.1],'sent');
+   readBack();equal(t.input().value,'0.1','read back while focused');tails('after the wheel');
+   t.input().dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowUp',bubbles:true,cancelable:true}));
+   equal(t.input().value,'0.2','an arrow, from the 32-bit reading');await wait();readBack();equal(t.input().value,'0.2','read back');tails('after the arrow');
+   t.row().querySelector('[aria-label="Increase"]').click();
+   equal(t.input().value,'0.3','a step button');await wait();readBack();equal(t.input().value,'0.3','read back');tails('after the step button');
+   t.input().blur();await fitted();equal(t.input().value,'0.3','left');tails('left');
+   equal(t.writes().map(c=>c.value),[0.1,0.2,0.3],'every step on the decimal grid');
+   // A reading the window opens on, the box not focused: the 32-bit float's own spelling too.
+   const u=setup({fields:[{name:'gain',label:'Gain',unit:'dB',step:null,minimum:0,maximum:24,current:Math.fround(12.3),desired:Math.fround(12.3),current_text:'12.3 dB',limits_text:'0–24 dB'}]});
+   await fitted();equal(u.input().value,'12.3','a reading');assert(!window.visualInvariants.numberTails(u.view.root).length,'a reading shows the widening digits');
+   u.input().focus();equal(u.input().value,'12.3','focused, it is edited as 12.3');
+   u.input().dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown',bubbles:true,cancelable:true}));equal(u.input().value,'12.2','a step from it, on the grid');
  });
  await check('removing and recreating a field cancels its previous queued edits',async()=>{
    const t=setup();t.type('2');await wait();t.type('3');await wait();

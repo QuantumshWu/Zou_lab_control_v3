@@ -77,8 +77,24 @@ function fittedDecimal(text, room, width, low, high) {
     }
     return shown;
 }
+/** A number's spelling: the fewest digits that give it back -- and a 32-bit float's (a camera's gain read
+ * back from its register: 0.10000000149011612, the 32-bit float nearest 0.1) the fewest that give that 32-bit
+ * float back, "0.1": the digits past them are the widening to 64 bits, not the reading's.  A number that is no
+ * 32-bit float (179.9999999997) is spelled as it is.  Twin of zlc_core::units::spelling. */
+export function numberText(value) {
+    const plain = String(value);
+    if (!Number.isFinite(value) || Math.fround(value) !== value)
+        return plain;
+    for (let digits = 1; digits <= 9; digits++) {
+        const text = String(Number(value.toPrecision(digits)));
+        if (Math.fround(Number(text)) === value)
+            return text.length < plain.length ? text : plain;
+    }
+    return plain;
+}
 /** The ≈ rule (twin of zlc_core::units::approximate, by which Device Control's
- * reading and limits are written): a number whose shortest spelling has at most
+ * reading and limits are written): a 32-bit float is shown by its own spelling
+ * (`numberText`: 0.10000000149011612 is 0.1); a number whose shortest spelling has at most
  * 12 significant digits is shown as written; a longer one that reads the same at
  * 12 and 14 significant digits is float dust (0.30000000000000004), shown at 12;
  * any other is an inexact conversion's result (a logarithm, √2, a load), shown
@@ -89,6 +105,10 @@ export function approximateText(text, unit, step) {
     const value = Number(text);
     if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(text.trim()) || !Number.isFinite(value))
         return text;
+    // A 32-bit float read back is its own spelling, never a rounding (no ≈).
+    const spelled = numberText(value);
+    if (spelled !== String(value))
+        return spelled;
     // The shortest round-trip digits' count and the leading digit's exponent.
     const digits = (number) => {
         const [mantissa = "", exponent = "0"] = Math.abs(number).toExponential().split("e");
