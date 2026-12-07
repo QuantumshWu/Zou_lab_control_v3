@@ -1219,13 +1219,26 @@ fn term_bound(g: f64, re_omega: f64, im_la: f64, zb: f64, db: f64, span: f64) ->
 }
 
 /// The indices of `keys` into `order`, largest key first, equal keys by index (the stable order), sorted on the
-/// keys copied beside them (`keyed`, contiguous) rather than through the index.
-fn fastest_first(keys: impl Iterator<Item = f64>, keyed: &mut Vec<(f64, usize)>, order: &mut Vec<usize>) {
+/// keys copied beside them (`keyed`, contiguous) rather than through the index: key and index packed into one integer
+/// (`total_key`, inverted for largest first, the index below it), so the sort compares integers.
+fn fastest_first(keys: impl Iterator<Item = f64>, keyed: &mut Vec<u128>, order: &mut Vec<usize>) {
     keyed.clear();
-    keyed.extend(keys.enumerate().map(|(i, k)| (k, i)));
-    keyed.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    keyed.extend(keys.enumerate().map(|(i, k)| ((!total_key(k) as u128) << 64) | i as u128));
+    keyed.sort_unstable();
     order.clear();
-    order.extend(keyed.iter().map(|k| k.1));
+    order.extend(keyed.iter().map(|&k| k as u64 as usize));
+}
+
+/// The key of f64 as an unsigned integer in `f64::total_cmp`'s order: negatives (sign set) inverted whole, the rest
+/// with the sign bit set.
+#[inline]
+fn total_key(x: f64) -> u64 {
+    let b = x.to_bits();
+    if b >> 63 == 1 {
+        !b
+    } else {
+        b | (1 << 63)
+    }
 }
 
 /// The most entries of `order`, smallest `sig` first, whose sum fits `left`: moved to the front of `order`, their
@@ -1476,7 +1489,7 @@ pub(crate) struct Kernel {
     form_t: Vec<C64>,
     form_v: Vec<C64>,
     cands: Vec<f64>,
-    keyed: Vec<(f64, usize)>,
+    keyed: Vec<u128>,
     /// Per Filon pair the earlier pair turning the other way (its envelope the conjugate), else usize::MAX; `fpos` a
     /// pair place's Filon pair while it is made (`allocate`).
     filon_opp: Vec<usize>,
@@ -1898,16 +1911,14 @@ impl Kernel {
             }
         }
         // the kick entries ranked by their bound, for the Fenwick sums
-        self.order.clear();
-        self.order.extend(0..nk);
-        {
-            let sig = &self.sig;
-            self.order.sort_by(|&i, &j| sig[i].total_cmp(&sig[j]));
-        }
+        // (bound, index) packed into one integer: the stable order by bound, compared as integers
+        self.keyed.clear();
+        self.keyed.extend(self.sig[..nk].iter().enumerate().map(|(i, &s)| ((total_key(s) as u128) << 64) | i as u128));
+        self.keyed.sort_unstable();
         self.krank.clear();
         self.krank.resize(nk, 0);
-        for (r, &i) in self.order.iter().enumerate() {
-            self.krank[i] = r + 1;
+        for (r, &k) in self.keyed.iter().enumerate() {
+            self.krank[k as u64 as usize] = r + 1;
         }
         fit(&mut self.fen_n, nk + 1);
         fit(&mut self.fen_s, nk + 1);
