@@ -280,10 +280,9 @@ pub struct SplitLayout {
     pub dressings: Vec<(u32, u32, u32)>,
     /// The products' terms, ½(S_k V_k′ − V_k′ S_k) element by element: (target value cell, S entry, V value cell, ±½).
     pub product_terms: Vec<(u32, u32, u32, f64)>,
-    /// Per product term its target's place among the products' targets (the deviation's per-target sums), and their
-    /// number.
-    pub product_targets: Vec<u32>,
-    pub targets: usize,
+    /// The most terms on one product target and on one dressing target (the deviation's carry bounds a target's sum
+    /// by them).
+    pub crowd: [u32; 2],
     /// The dressings' terms, L′ = L − L·S element by element (`Dressing`).
     pub dressing: Dressing,
     /// Every between-parts generator value cell on every slot, zeroed (values and gradients) after the products.

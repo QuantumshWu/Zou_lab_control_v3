@@ -59,8 +59,7 @@ fn flat_two_level(g: f64, delta: f64, gamma: f64) -> (crate::node::flat::Node, s
         // S V: (0,1)(1,0) → (0,0), (1,0)(0,1) → (1,1); −V S: (0,1)(1,0) → (0,0), (1,0)(0,1) → (1,1).
         product_terms: vec![(0, 0, 2, 0.5), (3, 1, 1, 0.5), (0, 1, 1, -0.5), (3, 0, 2, -0.5)],
         dressing: super::Dressing::new(vec![(0, 1, 1)]),
-        product_targets: vec![0, 1, 0, 1],
-        targets: 2,
+        crowd: [2, 1],
         between: vec![1, 2],
     };
     (node, layout, split)
